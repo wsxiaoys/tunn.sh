@@ -13,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"tunn.sh/internal/proxyutil"
 )
 
 const (
@@ -499,18 +501,10 @@ func (s *MixedServer) isSelfUDPTarget(target TargetAddr) bool {
 		return false
 	}
 	ap, ok := udpAddrToAddrPort(udpConn.LocalAddr())
-	if !ok || ap.Port() != target.Port {
+	if !ok {
 		return false
 	}
-	h := strings.TrimRight(strings.ToLower(stripBrackets(host)), ".")
-	if h == "" {
-		return false
-	}
-	if h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.EqualFold(h, ap.Addr().String()) {
-		return true
-	}
-	ip, err := netip.ParseAddr(h)
-	return err == nil && ip.Unmap().IsLoopback()
+	return proxyutil.IsSelfTarget(host, int(target.Port), ap.Addr().String(), int(ap.Port()))
 }
 
 func (s *MixedServer) udpReadLoop(udpConn *net.UDPConn) {

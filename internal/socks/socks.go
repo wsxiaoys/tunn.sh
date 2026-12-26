@@ -40,6 +40,7 @@ import (
 	"tunn.sh/internal/exitroute"
 	"tunn.sh/internal/httprewrite"
 	"tunn.sh/internal/naming"
+	"tunn.sh/internal/proxyutil"
 )
 
 const (
@@ -107,6 +108,17 @@ type Config struct {
 	// degrades so the caller can exclude that peer relay on subsequent dials.
 	OnExitPeerRelayDegraded func(node exit.ExitNode, relayName string)
 
+	// DirectHosts optionally specifies hostnames, literal IPs, or CIDRs (e.g.
+	// the relay host and STUN hosts) that always route direct without entering
+	// the exit tunnel. Hostnames are also asynchronously resolved into the
+	// bypass IP set.
+	DirectHosts []string
+
+	// ResolveDirect optionally overrides DNS resolution used when seeding
+	// DirectHosts into the bypass IP set. Defaults to
+	// net.DefaultResolver.LookupNetIP(ctx, "ip", host).
+	ResolveDirect func(ctx context.Context, host string) ([]netip.Addr, error)
+
 	// NoAuth disables SOCKS5 RFC 1929 and HTTP Proxy-Authorization checks on
 	// the loopback listener. Zero value (false) enforces per-start random
 	// credentials.
@@ -130,6 +142,8 @@ type Server struct {
 	nodePool   *exitdial.NodePool
 	exitClient *exit.Client
 	exitRouter *exitroute.Router
+	bypassIPs  *proxyutil.BypassIPSet
+	seedDone   <-chan struct{}
 	directDial func(network, address string, timeout time.Duration) (net.Conn, error)
 
 	ctx    context.Context
@@ -194,6 +208,19 @@ func Start(cfg Config) (*Server, error) {
 		OnPeerRelayDegraded: cfg.OnExitPeerRelayDegraded,
 		Log:                 logw,
 	}
+	exitRouter := exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll})
+	bypassIPs := proxyutil.NewBypassIPSet(cfg.ResolveDirect)
+	var seedDone <-chan struct{}
+	if len(cfg.DirectHosts) > 0 {
+		norm := make([]string, 0, len(cfg.DirectHosts))
+		for _, raw := range cfg.DirectHosts {
+			if h := proxyutil.NormalizeDirectHost(raw); h != "" {
+				norm = append(norm, h)
+			}
+		}
+		exitRouter.SetDirectHosts(norm)
+		seedDone = bypassIPs.SeedHosts(ctx, cfg.DirectHosts)
+	}
 	s := &Server{
 		ln: ln, user: user, pass: pass, noAuth: cfg.NoAuth, dialer: d,
 		nodePool: exitdial.NewNodePool(exitdial.NodePoolConfig{
@@ -201,7 +228,9 @@ func Start(cfg Config) (*Server, error) {
 			DialTimeout: func() time.Duration { return nodeDialTimeout },
 		}),
 		exitClient: exit.NewClient(exitClientCfg),
-		exitRouter: exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+		exitRouter: exitRouter,
+		bypassIPs:  bypassIPs,
+		seedDone:   seedDone,
 		directDial: net.DialTimeout,
 		ctx:        ctx, cancel: cancel, log: logw,
 		conns:        map[net.Conn]*activeConn{},
@@ -444,6 +473,9 @@ func (s *Server) Close() error {
 		_ = s.exitClient.Close()
 	}
 	s.wg.Wait()
+	if s.seedDone != nil {
+		<-s.seedDone
+	}
 	return err
 }
 
@@ -526,6 +558,32 @@ func (s *Server) handle(c net.Conn) {
 	httprewrite.Splice(bc, nil, remote, 0)
 }
 
+// AddBypassIP adds ip to the server's always-direct bypass set so traffic to
+// tunnel endpoints (relay, STUN, external AMP/peer relays) routes direct
+// instead of entering the exit tunnel.
+func (s *Server) AddBypassIP(ip netip.Addr) {
+	if s == nil || s.bypassIPs == nil {
+		return
+	}
+	s.bypassIPs.AddIP(ip)
+}
+
+// IsBypassIP reports whether ip is currently in the server's always-direct
+// bypass set (either via DirectHosts, AddBypassIP, or the active exit's
+// RemoteIP).
+func (s *Server) IsBypassIP(ip netip.Addr) bool {
+	if s == nil || !ip.IsValid() || ip.Zone() != "" {
+		return false
+	}
+	u := ip.Unmap()
+	if s.exitClient != nil {
+		if rip := s.exitClient.RemoteIP(); rip.IsValid() && rip.Zone() == "" && rip.Unmap() == u {
+			return true
+		}
+	}
+	return s.bypassIPs != nil && s.bypassIPs.Contains(u)
+}
+
 // isSelfTarget reports whether host:port targets this Server's own bound
 // loopback port, preventing local proxy-to-self connection loops.
 func (s *Server) isSelfTarget(host, port string) bool {
@@ -538,45 +596,7 @@ func (s *Server) isSelfTarget(host, port string) bool {
 	if ln == nil {
 		return false
 	}
-	_, boundPortStr, err := net.SplitHostPort(ln.Addr().String())
-	if err != nil {
-		return false
-	}
-	boundPort, err := strconv.ParseUint(boundPortStr, 10, 16)
-	if err != nil || boundPort == 0 {
-		return false
-	}
-	reqPort, err := strconv.ParseUint(strings.TrimSpace(port), 10, 16)
-	if err != nil || reqPort != boundPort {
-		return false
-	}
-	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
-	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
-		h = h[1 : len(h)-1]
-	}
-	if h == "localhost" {
-		return true
-	}
-	ip, err := netip.ParseAddr(h)
-	return err == nil && ip.Unmap().IsLoopback()
-}
-
-// isActiveExitIP reports whether host is a literal IP matching the active exit
-// node's own remote IP (preventing hairpinning on NAT/EIP hosts).
-func (s *Server) isActiveExitIP(host string) bool {
-	if s.exitClient == nil {
-		return false
-	}
-	exitIP := s.exitClient.RemoteIP()
-	if !exitIP.IsValid() {
-		return false
-	}
-	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
-	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
-		h = h[1 : len(h)-1]
-	}
-	ip, err := netip.ParseAddr(h)
-	return err == nil && ip.Zone() == "" && ip.Unmap() == exitIP
+	return proxyutil.IsSelfTargetAddr(host, port, ln.Addr().String())
 }
 
 // shouldUseExit reports whether host should route through the active exit node.
@@ -584,10 +604,15 @@ func (s *Server) shouldUseExit(host string) bool {
 	if s.exitClient == nil || s.exitClient.SelectedNode().Name == "" {
 		return false
 	}
-	if s.isActiveExitIP(host) {
+	h := proxyutil.NormalizeHost(host)
+	if ip, err := netip.ParseAddr(h); err == nil && ip.Zone() == "" {
+		if s.IsBypassIP(ip) {
+			return false
+		}
+	} else if s.bypassIPs != nil && s.bypassIPs.ContainsHost(h) {
 		return false
 	}
-	return s.exitRouter != nil && s.exitRouter.Match(host) == exitroute.ActionExit
+	return s.exitRouter != nil && s.exitRouter.Match(h) == exitroute.ActionExit
 }
 
 // open routes one request: a ".tunn" host goes to its node's loopback, public

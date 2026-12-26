@@ -840,7 +840,7 @@ func TestRejectsSelfConnection(t *testing.T) {
 		t.Fatalf("Atoi(%q): %v", portStr, err)
 	}
 
-	for _, host := range []string{"127.0.0.1", "localhost", "LOCALHOST.", "::1", "::ffff:127.0.0.1"} {
+	for _, host := range []string{"127.0.0.1", "localhost", "LOCALHOST.", "sub.localhost", "a.b.LOCALHOST.", "::1", "::ffff:127.0.0.1"} {
 		c, m := greet(t, addr, methodUserPass)
 		if m != methodUserPass {
 			t.Fatalf("greet(%s): method = 0x%02x, want 0x%02x", host, m, methodUserPass)
@@ -863,6 +863,51 @@ func TestRejectsSelfConnection(t *testing.T) {
 	}
 	if s.isSelfTarget("127.0.0.1", strconv.Itoa(port+1)) {
 		t.Errorf("isSelfTarget(127.0.0.1, %d) = true, want false", port+1)
+	}
+}
+
+// TestRejectsEmptySOCKS5Domain verifies that a SOCKS5 CONNECT with a
+// zero-length ATYP=0x03 domain (or unsupported ATYP) receives
+// repAddrNotSupported (0x08).
+func TestRejectsEmptySOCKS5Domain(t *testing.T) {
+	t.Parallel()
+	s := startSocks(t, testSigner(t), nil)
+	addr := s.Addr()
+
+	cases := []struct {
+		name string
+		req  []byte
+	}{
+		{
+			name: "empty domain",
+			req:  []byte{socksVersion, cmdConnect, 0x00, atypDomain, 0x00, 0x00, 80},
+		},
+		{
+			name: "unsupported atyp",
+			req:  []byte{socksVersion, cmdConnect, 0x00, 0x09, 0x00, 80},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, m := greet(t, addr, methodUserPass)
+			defer c.Close()
+			if m != methodUserPass {
+				t.Fatalf("greet: method = 0x%02x, want 0x%02x", m, methodUserPass)
+			}
+			if st := authenticate(t, c, s.Username(), s.Password()); st != 0x00 {
+				t.Fatalf("auth: status = 0x%02x, want 0x%02x", st, 0x00)
+			}
+			if _, err := c.Write(tc.req); err != nil {
+				t.Fatalf("write request: %v", err)
+			}
+			var rep [10]byte
+			if _, err := io.ReadFull(c, rep[:]); err != nil {
+				t.Fatalf("read reply: %v", err)
+			}
+			if rep[0] != socksVersion || rep[1] != repAddrNotSupported {
+				t.Fatalf("reply = %x, want rep=0x%02x (repAddrNotSupported)", rep[:2], repAddrNotSupported)
+			}
+		})
 	}
 }
 

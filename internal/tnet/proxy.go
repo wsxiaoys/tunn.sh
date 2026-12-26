@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/device/exitdial"
+	"tunn.sh/internal/proxyutil"
 	"tunn.sh/internal/socks"
+	"tunn.sh/internal/x/stun"
 )
 
 // Proxy is an unauthenticated loopback-only mixed SOCKS5/HTTP proxy backed by
@@ -102,6 +105,7 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 	}
 	gen := c.authGen
 	pairCtx := c.pairCtx
+	relay := c.relay
 	nodes := toNodeEntries(c.nodes)
 	c.mu.RUnlock()
 
@@ -119,6 +123,8 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 		ExitDirectDial:     c.DialExitDirect,
 		ExitDegradedRelays: c.degradedRelays,
 		OnExitReset:        c.ClearExitDegraded,
+		DirectHosts:        proxyDirectHosts(relay),
+		ResolveDirect:      c.proxyResolveDirect(),
 		NoAuth:             true,
 	})
 	if err != nil {
@@ -137,6 +143,9 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 		c.mu.Unlock()
 		_ = srv.Close()
 		return nil, ErrNotPaired
+	}
+	for ip := range c.bypassIPs {
+		srv.AddBypassIP(ip)
 	}
 	c.proxies[p] = struct{}{}
 	c.mu.Unlock()
@@ -212,6 +221,63 @@ func (p *Proxy) resetExit() {
 	if p != nil && p.srv != nil {
 		p.srv.ResetExit()
 	}
+}
+
+func (p *Proxy) addBypassIP(ip netip.Addr) {
+	if p != nil && p.srv != nil {
+		p.srv.AddBypassIP(ip)
+	}
+}
+
+// proxyDirectHosts returns the deduplicated list of control-plane hosts (the
+// configured relay plus default STUN servers) that should always route direct
+// instead of entering an active exit tunnel.
+func proxyDirectHosts(relay string) []string {
+	capHint := len(stun.DefaultSecondaries) + 1
+	hosts := make([]string, 0, capHint)
+	seen := make(map[string]struct{}, capHint)
+	add := func(raw string) {
+		h := proxyutil.NormalizeDirectHost(raw)
+		if h == "" {
+			return
+		}
+		if _, dup := seen[h]; dup {
+			return
+		}
+		seen[h] = struct{}{}
+		hosts = append(hosts, h)
+	}
+	add(relay)
+	for _, raw := range stun.DefaultSecondaries {
+		add(raw)
+	}
+	return hosts
+}
+
+func (c *Client) proxyResolveDirect() func(ctx context.Context, host string) ([]netip.Addr, error) {
+	if c.resolveDirect != nil {
+		fn := c.resolveDirect
+		return func(ctx context.Context, host string) ([]netip.Addr, error) {
+			ip, err := fn(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			if !ip.IsValid() {
+				return nil, nil
+			}
+			return []netip.Addr{ip}, nil
+		}
+	}
+	if c.resolver != nil {
+		getRes := c.resolver
+		return func(ctx context.Context, host string) ([]netip.Addr, error) {
+			if r := getRes(); r != nil {
+				return r.LookupNetIP(ctx, "ip", host)
+			}
+			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		}
+	}
+	return nil
 }
 
 // Close stops the proxy listener, closes active connections, and waits for the

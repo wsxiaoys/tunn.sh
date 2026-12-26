@@ -7,8 +7,9 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/netip"
 	"time"
+
+	"tunn.sh/internal/proxyutil"
 )
 
 // SOCKS5 wire constants (RFC 1928).
@@ -67,36 +68,11 @@ func (s *MixedServer) handleSOCKS5(conn net.Conn, br *bufio.Reader) {
 	cmd := req[1]
 	atyp := req[3]
 
-	var host string
-	switch atyp {
-	case AtypIPv4:
-		var raw [4]byte
-		if _, err := io.ReadFull(br, raw[:]); err != nil {
-			return
-		}
-		host = netip.AddrFrom4(raw).String()
-	case AtypDomain:
-		var lb [1]byte
-		if _, err := io.ReadFull(br, lb[:]); err != nil {
-			return
-		}
-		if lb[0] == 0 {
+	host, err := proxyutil.ReadSOCKS5Addr(br, atyp)
+	if err != nil {
+		if errors.Is(err, proxyutil.ErrUnsupportedAddrType) || errors.Is(err, proxyutil.ErrEmptyDomain) {
 			writeSOCKS5Reply(conn, socks5RepAddrNotSupported)
-			return
 		}
-		dom := make([]byte, lb[0])
-		if _, err := io.ReadFull(br, dom); err != nil {
-			return
-		}
-		host = string(dom)
-	case AtypIPv6:
-		var raw [16]byte
-		if _, err := io.ReadFull(br, raw[:]); err != nil {
-			return
-		}
-		host = netip.AddrFrom16(raw).String()
-	default:
-		writeSOCKS5Reply(conn, socks5RepAddrNotSupported)
 		return
 	}
 

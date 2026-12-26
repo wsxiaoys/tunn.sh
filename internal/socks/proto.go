@@ -11,6 +11,7 @@ import (
 	"strconv"
 
 	"tunn.sh/internal/httprewrite"
+	"tunn.sh/internal/proxyutil"
 )
 
 // SOCKS5 constants (RFC 1928 §3, RFC 1929 §2).
@@ -157,9 +158,12 @@ func (s *Server) readRequest(c net.Conn) (request, error) {
 	if head[1] != cmdConnect {
 		return request{}, &socksError{code: repCommandNotSupported, msg: fmt.Sprintf("unsupported command 0x%02x", head[1])}
 	}
-	host, err := readAddr(c, head[3])
+	host, err := proxyutil.ReadSOCKS5Addr(c, head[3])
 	if err != nil {
-		return request{}, &socksError{code: repAddrNotSupported, msg: err.Error()}
+		if errors.Is(err, proxyutil.ErrUnsupportedAddrType) || errors.Is(err, proxyutil.ErrEmptyDomain) {
+			return request{}, &socksError{code: repAddrNotSupported, msg: err.Error()}
+		}
+		return request{}, err
 	}
 	var port [2]byte
 	if _, err := io.ReadFull(c, port[:]); err != nil {
@@ -169,35 +173,6 @@ func (s *Server) readRequest(c net.Conn) (request, error) {
 		host: httprewrite.NormalizeHost(host),
 		port: strconv.Itoa(int(binary.BigEndian.Uint16(port[:]))),
 	}, nil
-}
-
-// readAddr reads a DST.ADDR of the given address type (RFC 1928 §5).
-func readAddr(c net.Conn, atyp byte) (string, error) {
-	switch atyp {
-	case atypIPv4:
-		var b [4]byte
-		if _, err := io.ReadFull(c, b[:]); err != nil {
-			return "", err
-		}
-		return net.IP(b[:]).String(), nil
-	case atypIPv6:
-		var b [16]byte
-		if _, err := io.ReadFull(c, b[:]); err != nil {
-			return "", err
-		}
-		return net.IP(b[:]).String(), nil
-	case atypDomain:
-		var n [1]byte
-		if _, err := io.ReadFull(c, n[:]); err != nil {
-			return "", err
-		}
-		b := make([]byte, int(n[0]))
-		if _, err := io.ReadFull(c, b); err != nil {
-			return "", err
-		}
-		return string(b), nil
-	}
-	return "", fmt.Errorf("unsupported address type 0x%02x", atyp)
 }
 
 // writeReply writes a SOCKS5 reply with the conventional 0.0.0.0:0 bound
