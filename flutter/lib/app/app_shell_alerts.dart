@@ -2,14 +2,10 @@ part of 'app_shell.dart';
 
 extension _AppShellAlerts on _AppShellState {
   void _dismissWatchedTargetAlert() {
-    if (!_terminalPageOpen ||
-        _browserPageOpen ||
-        _roomInfoPageOpen ||
-        _networkDiagnosticsPageOpen ||
-        _dialRecorderPageOpen) {
+    if (!_routeState.isTerminalTopmost) {
       return;
     }
-    final session = widget.workspaceController.activeSession;
+    final session = _workspaceController.activeSession;
     if (session == null) return;
     final watchedTab =
         session.switchingTabId ??
@@ -20,28 +16,16 @@ extension _AppShellAlerts on _AppShellState {
     }
   }
 
-  bool get _isRoomPageVisible =>
-      !_terminalPageOpen &&
-      !_browserPageOpen &&
-      !_demoPageOpen &&
-      !_roomInfoPageOpen &&
-      !_networkDiagnosticsPageOpen &&
-      !_dialRecorderPageOpen;
-
   bool get _shouldSuppressAllAlerts =>
       !_resumeCoordinator.isForeground ||
-      _demoPageOpen ||
-      (_isRoomPageVisible && _navigationCoordinator.selectedTab == 0);
+      _routeState.isPageOpen(AppShellPage.demo) ||
+      (_routeState.isRootVisible && _navigationCoordinator.selectedTab == 0);
 
   bool _isWatchingAlertTarget(String nodeName, String tab) {
-    if (!_terminalPageOpen ||
-        _browserPageOpen ||
-        _roomInfoPageOpen ||
-        _networkDiagnosticsPageOpen ||
-        _dialRecorderPageOpen) {
+    if (!_routeState.isTerminalTopmost) {
       return false;
     }
-    final session = widget.workspaceController.activeSession;
+    final session = _workspaceController.activeSession;
     if (session == null || session.host.name != nodeName) {
       return false;
     }
@@ -53,7 +37,7 @@ extension _AppShellAlerts on _AppShellState {
   }
 
   void _syncInAppAlerts() {
-    final controller = widget.roomController;
+    final controller = _roomController;
     _alertController.ingestSnapshot(
       status: controller.status,
       room: controller.room,
@@ -76,7 +60,7 @@ extension _AppShellAlerts on _AppShellState {
     return ListenableBuilder(
       listenable: Listenable.merge([
         _alertController,
-        widget.themeController,
+        _themeController,
       ]),
       builder: (context, _) {
         return Positioned(
@@ -86,7 +70,7 @@ extension _AppShellAlerts on _AppShellState {
           child: InAppAlertBanner(
             alert: _alertController.currentAlert,
             overflowCount: _alertController.overflowCount,
-            palette: widget.themeController.palette,
+            palette: _themeController.palette,
             onTapAlert: _navigationCoordinator.handleAlertTap,
             onTapOverflow: _navigationCoordinator.handleAlertOverflow,
             onDismiss: _alertController.dismiss,

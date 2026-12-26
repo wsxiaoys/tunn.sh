@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/app/shell_bottom_nav_bar.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
@@ -33,12 +32,10 @@ void main() {
     LiveActivityController? liveActivityController,
   }) => buildAppShell(
     roomController: controller,
-    deps: AppShellDeps(
-      inboxRepository: inboxRepo,
-      roomWatch: roomWatch,
-      liveActivityController: liveActivityController,
-      clock: () => DateTime.utc(2026, 12, 5, 12),
-    ),
+    inboxRepository: inboxRepo,
+    roomWatch: roomWatch,
+    liveActivityController: liveActivityController,
+    clock: () => DateTime.utc(2026, 12, 5, 12),
   );
 
   testWidgets(
@@ -617,9 +614,7 @@ void main() {
         tester,
         roomController: controller,
         theme: theme,
-        deps: AppShellDeps(
-          inboxRepository: KvInboxRepository(MemoryKvStore()),
-        ),
+        inboxRepository: KvInboxRepository(MemoryKvStore()),
         frames: 15,
       );
 

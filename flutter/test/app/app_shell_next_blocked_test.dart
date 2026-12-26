@@ -154,10 +154,8 @@ void main() {
         terminalRepository: terminalRepo,
         workspaceController: workspace,
         themeController: themeController,
-        deps: AppShellDeps(
-          inboxRepository: inboxRepo,
-          clock: () => DateTime.utc(2026, 12, 10, 10, 5),
-        ),
+        inboxRepository: inboxRepo,
+        clock: () => DateTime.utc(2026, 12, 10, 10, 5),
         frames: 15,
         step: const Duration(milliseconds: 25),
       );
@@ -310,11 +308,9 @@ void main() {
         terminalRepository: terminalRepo,
         workspaceController: workspace,
         themeController: themeController,
-        deps: AppShellDeps(
-          inboxRepository: inboxRepo,
-          clock: () => DateTime.utc(2026, 12, 10, 10, 5),
-          onTerminalOpenObserved: openCalls.add,
-        ),
+        inboxRepository: inboxRepo,
+        clock: () => DateTime.utc(2026, 12, 10, 10, 5),
+        onTerminalOpenObserved: openCalls.add,
         frames: 15,
         step: const Duration(milliseconds: 25),
       );

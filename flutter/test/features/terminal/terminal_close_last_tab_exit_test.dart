@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/domain/terminal_event.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
@@ -772,10 +771,8 @@ void main() {
           buildAppShell(
             roomController: roomController,
             terminalRepository: terminalRepo,
-            deps: AppShellDeps(
-              inboxRepository: inboxRepo,
-              clock: () => DateTime.utc(2026, 12, 15, 10),
-            ),
+            inboxRepository: inboxRepo,
+            clock: () => DateTime.utc(2026, 12, 15, 10),
           ),
         );
         await settleAppShell(tester, frames: 15);
@@ -1015,10 +1012,8 @@ void main() {
             roomController: roomController,
             workspaceController: workspace,
             terminalRepository: terminalRepo,
-            deps: AppShellDeps(
-              inboxRepository: inboxRepo,
-              clock: () => DateTime.utc(2026, 12, 15, 10),
-            ),
+            inboxRepository: inboxRepo,
+            clock: () => DateTime.utc(2026, 12, 15, 10),
           ),
         );
         await settleAppShell(tester, frames: 15);

@@ -4,7 +4,6 @@ import 'dart:isolate';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
@@ -105,7 +104,7 @@ void main() {
       roomController: controller,
       terminalRepository: repo,
       workspaceController: workspace,
-      deps: AppShellDeps(roomWatch: roomWatch),
+      roomWatch: roomWatch,
       frames: 10,
     );
     if (openRoom) {
@@ -650,10 +649,8 @@ void main() {
         workspaceController: workspace,
         themeController: themeController,
         browserStorage: browserStorage,
-        deps: AppShellDeps(
-          roomWatch: roomWatch,
-          relayHostKey: relayHostKey,
-        ),
+        roomWatch: roomWatch,
+        relayHostKey: relayHostKey,
       );
 
       await tester.pumpWidget(

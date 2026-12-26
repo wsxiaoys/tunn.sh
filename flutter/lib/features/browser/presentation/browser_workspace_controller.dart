@@ -14,6 +14,7 @@ import 'package:tunn_app/features/browser/presentation/browser_tab_state.dart';
 import 'package:tunn_app/features/browser/presentation/exit_network_coordinator.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 export 'package:tunn_app/features/browser/presentation/browser_library_state.dart';
 export 'package:tunn_app/features/browser/presentation/browser_proxy_state.dart';
@@ -21,12 +22,13 @@ export 'package:tunn_app/features/browser/presentation/browser_tab.dart';
 export 'package:tunn_app/features/browser/presentation/browser_tab_scope.dart';
 export 'package:tunn_app/features/browser/presentation/browser_tab_state.dart';
 
-/// The room-wide Browser workspace: the room's SOCKS5 proxy lifecycle, the
-/// bookmarks and recent URLs, and the open tabs.
+/// The room-wide Browser workspace: the room's SOCKS5 proxy & System VPN
+/// lifecycle, the bookmarks and recent URLs, and the open tabs.
 ///
-/// It is owned by the room shell (like `TerminalWorkspaceController`) and lives
-/// past any single Browser page, so switching back to Room or Terminal keeps
-/// every tab's `WKWebView` alive; it is disposed only with the shell.
+/// It is owned by the composition root (like `TerminalWorkspaceController`) and
+/// lives past any single Browser page, so switching back to Room or Terminal
+/// keeps every tab's `WKWebView` alive; it is disposed only with the app
+/// dependencies.
 ///
 /// State is split into three independent [ChangeNotifier] sub-states by change
 /// frequency — [proxyState], [tabState], and [libraryState] — so widgets can
@@ -34,20 +36,21 @@ export 'package:tunn_app/features/browser/presentation/browser_tab_state.dart';
 /// attached directly to [BrowserWorkspaceController] still receive forwarded
 /// notifications from all three sub-states.
 ///
-/// Callers with a workspace handle should access active-page, zoom, find,
-/// chrome, bookmark, recent, floating-tab, or detailed VPN properties directly
-/// on [tabState], [rootTabState], [proxyState], or [libraryState].
+/// All runtime `BrowserSocksProxy` and `SystemVpnService` mutations are owned
+/// exclusively by the internal [ExitNetworkCoordinator].
 class BrowserWorkspaceController extends ChangeNotifier {
   factory BrowserWorkspaceController({
-    required Future<TunnSocksEndpoint> Function() startProxy,
+    RoomController? roomController,
+    String relayHostKey = '',
     BrowserSocksProxy? socksProxy,
     SystemVpnService? systemVpn,
+    Future<TunnSocksEndpoint> Function()? startProxy,
     SystemVpnStartConfig? Function(String exitNode)? buildVpnStartConfig,
     BrowserWebViewDriver Function()? createDriver,
     BrowserStorage? storage,
     BrowserViewPool? browserViews,
   }) {
-    final proxyState = BrowserProxyState(startProxy: startProxy);
+    final proxyState = BrowserProxyState();
     final libraryState = BrowserLibraryState(storage: storage);
     final rootTabState = BrowserTabState(
       createDriver: createDriver,
@@ -59,9 +62,12 @@ class BrowserWorkspaceController extends ChangeNotifier {
       proxyState: proxyState,
       tabState: rootTabState,
       libraryState: libraryState,
+      roomController: roomController,
+      relayHostKey: relayHostKey,
       storage: storage,
       socksProxy: socksProxy,
       systemVpn: systemVpn,
+      startProxy: startProxy,
       buildVpnStartConfig: buildVpnStartConfig,
     );
     return BrowserWorkspaceController._(
@@ -163,6 +169,46 @@ class BrowserWorkspaceController extends ChangeNotifier {
     _exitCoordinator.onNodesUpdated(nodes);
   }
 
+  /// Synchronizes room target, nodes, SOCKS5 proxy, and System VPN state with
+  /// the configured `RoomController`.
+  void syncRoom() => _exitCoordinator.syncRoom();
+
+  /// Updates the room controller, SOCKS5 proxy, or relay host-key override on
+  /// the underlying network coordinator.
+  void updateNetworkConfig({
+    RoomController? roomController,
+    BrowserSocksProxy? socksProxy,
+    bool updateSocksProxy = false,
+    String? relayHostKey,
+  }) => _exitCoordinator.updateNetworkConfig(
+    roomController: roomController,
+    socksProxy: socksProxy,
+    updateSocksProxy: updateSocksProxy,
+    relayHostKey: relayHostKey,
+  );
+
+  /// Builds the [SystemVpnStartConfig] for [exitNode] using the current room
+  /// target, nodes, routing policy, and effective Host-rewrite origins.
+  SystemVpnStartConfig? buildVpnStartConfig(String exitNode) =>
+      _exitCoordinator.buildVpnStartConfig(exitNode);
+
+  /// Stops the SOCKS5 proxy (if running) and resets cached proxy state so a
+  /// future open starts a fresh listener cleanly.
+  void stopSocksProxy() => _exitCoordinator.stopSocksProxy();
+
+  /// Single unified teardown when leaving a room: stops the SOCKS5 proxy,
+  /// stops any active System VPN, clears room nodes, and closes all tabs.
+  void teardownRoom() => _exitCoordinator.teardownRoom();
+
+  /// Triggers an off-UI-thread SOCKS5 proxy reset if running, returning `true`
+  /// iff a background reset was launched. Directly updates [proxyState] and
+  /// open tabs if the loopback port rebinds while [isStillCurrent] is true.
+  bool resetSocksProxyInBackground({
+    required bool Function() isStillCurrent,
+  }) => _exitCoordinator.resetSocksProxyInBackground(
+    isStillCurrent: isStillCurrent,
+  );
+
   /// The startup state of the proxy the tabs route through.
   BrowserProxyStatus get status => proxyState.status;
 
@@ -208,8 +254,8 @@ class BrowserWorkspaceController extends ChangeNotifier {
       _exitCoordinator.selectExitNode(nodeName);
 
   /// Re-applies any selected SOCKS exit node to the running proxy.
-  Future<String?> syncExitNodeToProxy({BrowserSocksProxy? socksProxy}) =>
-      _exitCoordinator.syncExitNodeToProxy(socksProxy: socksProxy);
+  Future<String?> syncExitNodeToProxy() =>
+      _exitCoordinator.syncExitNodeToProxy();
 
   /// Clears any selected exit node back to [BrowserExitStatus.off].
   void clearExitSelection() => _exitCoordinator.clearExitSelection();
@@ -314,15 +360,8 @@ class BrowserWorkspaceController extends ChangeNotifier {
 
   /// Re-points the running proxy's endpoint after a foreground resume re-bound
   /// its loopback listener on a new port.
-  Future<void> updateProxyEndpoint(TunnSocksEndpoint endpoint) async {
-    if (!proxyState.updateEndpoint(endpoint)) {
-      return;
-    }
-    if (proxyState.isSystemVpnActive) {
-      return;
-    }
-    await rootTabState.updateProxyOnTabs(endpoint);
-  }
+  Future<void> updateProxyEndpoint(TunnSocksEndpoint endpoint) =>
+      _exitCoordinator.updateProxyEndpoint(endpoint);
 
   /// Opens a new tab in this workspace's active tab scope.
   BrowserTab newTab({

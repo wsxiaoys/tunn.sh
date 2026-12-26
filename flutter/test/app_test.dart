@@ -20,18 +20,24 @@ void main() {
       InMemoryRoomRepository(),
       FakeRoomClient(),
     );
-    await tester.pumpWidget(
-      TunnApp(
-        themeController: themeController,
-        roomController: roomController,
-        terminalRepository: FakeTerminalRepository.noNetwork(),
-        workspaceController: TerminalWorkspaceController(
-          FakeTerminalRepository.noNetwork(),
-        ),
-        sftpRepository: NoNetworkSftpRepository(),
-        browserStorage: BrowserStorageRepository(MemoryKvStore()),
-      ),
+    final terminalRepo = FakeTerminalRepository.noNetwork();
+    final workspaceController = TerminalWorkspaceController(terminalRepo);
+    final deps = AppDependencies.create(
+      themeController: themeController,
+      roomController: roomController,
+      terminalRepository: terminalRepo,
+      workspaceController: workspaceController,
+      sftpRepository: NoNetworkSftpRepository(),
+      browserStorage: BrowserStorageRepository(MemoryKvStore()),
     );
+    addTearDown(() {
+      deps.dispose();
+      workspaceController.dispose();
+      roomController.dispose();
+      themeController.dispose();
+    });
+
+    await tester.pumpWidget(TunnApp(deps: deps));
 
     await tester.pumpAndSettle();
 

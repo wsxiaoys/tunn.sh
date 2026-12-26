@@ -1,11 +1,11 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
+import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
@@ -98,18 +98,20 @@ void main() {
       final terminalRepo = FakeTerminalRepository.noNetwork();
       final workspaceController = TerminalWorkspaceController(terminalRepo);
       addTearDown(workspaceController.dispose);
-
-      await tester.pumpWidget(
-        TunnApp(
-          themeController: ThemeController(InMemoryThemePreferences()),
-          roomController: roomController,
-          terminalRepository: terminalRepo,
-          workspaceController: workspaceController,
-          sftpRepository: NoNetworkSftpRepository(),
-          browserStorage: BrowserStorageRepository(MemoryKvStore()),
-          socksProxy: proxy,
-        ),
+      final themeController = ThemeController(InMemoryThemePreferences());
+      addTearDown(themeController.dispose);
+      final deps = AppDependencies.create(
+        themeController: themeController,
+        roomController: roomController,
+        terminalRepository: terminalRepo,
+        workspaceController: workspaceController,
+        sftpRepository: NoNetworkSftpRepository(),
+        browserStorage: BrowserStorageRepository(MemoryKvStore()),
+        socksProxy: proxy,
       );
+      addTearDown(deps.dispose);
+
+      await tester.pumpWidget(TunnApp(deps: deps));
       await settleAppShell(tester);
 
       // Open Browser so the SOCKS5 proxy starts against the pinned relay.
@@ -126,8 +128,8 @@ void main() {
       // Reset relay host key: RoomController sets hostKey="" and notifies
       // synchronously BEFORE fetchRoom re-pins the same pinnedKey via TOFU.
       // Because TunnApp does not pass a stale relayHostKey override into
-      // AppShellDeps, SocksSyncCoordinator immediately sees "" (restarts to
-      // 55002), and then restarts again to 55003 when TOFU re-pins pinnedKey.
+      // AppDependencies, ExitNetworkCoordinator immediately sees "" (restarts
+      // to 55002), and then restarts again to 55003 when TOFU re-pins pinnedKey.
       await roomController.clearRelayHostKey();
       await settleAppShell(tester, frames: 5);
 
@@ -163,7 +165,7 @@ void main() {
   );
 
   testWidgets(
-    'AppShell.didUpdateWidget syncs SocksSyncCoordinator after update when deps.relayHostKey or deps.socksProxy changes',
+    'AppShell.didUpdateWidget syncs network config after update when deps.relayHostKey or deps.socksProxy changes',
     (tester) async {
       final backend1 = _SequentialSocksBackend(basePort: 56000);
       final proxy1 = TunnSocksProxy(backend1);
@@ -186,7 +188,15 @@ void main() {
       final workspaceController = TerminalWorkspaceController(terminalRepo);
       addTearDown(workspaceController.dispose);
       final themeController = ThemeController(InMemoryThemePreferences());
+      addTearDown(themeController.dispose);
       final browserStorage = BrowserStorageRepository(MemoryKvStore());
+      final browserWorkspace = BrowserWorkspaceController(
+        roomController: roomController,
+        socksProxy: proxy1,
+        relayHostKey: 'ssh-ed25519 KEY-A',
+        storage: browserStorage,
+      );
+      addTearDown(browserWorkspace.dispose);
 
       final relayHostKeyOverride = ValueNotifier<String>('ssh-ed25519 KEY-A');
       final proxyOverride = ValueNotifier<TunnSocksProxy>(proxy1);
@@ -206,10 +216,9 @@ void main() {
               themeController: themeController,
               sftpRepository: NoNetworkSftpRepository(),
               browserStorage: browserStorage,
-              deps: AppShellDeps(
-                socksProxy: proxyOverride.value,
-                relayHostKey: relayHostKeyOverride.value,
-              ),
+              browserWorkspace: browserWorkspace,
+              socksProxy: proxyOverride.value,
+              relayHostKey: relayHostKeyOverride.value,
             );
           },
         ),
@@ -225,7 +234,7 @@ void main() {
       expect(browserPage.workspace.endpoint?.addr, '127.0.0.1:56001');
 
       // Updating deps.relayHostKey alone (no RoomController notification) must
-      // call sync() AFTER update(...) and restart the proxy.
+      // call syncRoom() AFTER updateNetworkConfig(...) and restart the proxy.
       relayHostKeyOverride.value = 'ssh-ed25519 KEY-B';
       await settleAppShell(tester, frames: 5);
 
@@ -236,8 +245,8 @@ void main() {
       expect(browserPage.workspace.endpoint?.addr, '127.0.0.1:56002');
 
       // Swapping deps.socksProxy to an already-running replacement proxy must
-      // also call sync() AFTER update(...) so the replacement restarts against
-      // the current room target.
+      // also call syncRoom() AFTER updateNetworkConfig(...) so the replacement
+      // restarts against the current room target.
       final backend2 = _SequentialSocksBackend(basePort: 57000);
       final proxy2 = TunnSocksProxy(backend2)
         ..start(relay: 'stale.example', user: 'tunn.sh', keyPem: 'OLD');

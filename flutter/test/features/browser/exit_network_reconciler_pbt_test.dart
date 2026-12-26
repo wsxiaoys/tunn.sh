@@ -541,7 +541,32 @@ void main() {
               },
             );
 
-            final proxyState = BrowserProxyState(
+            final proxyState = BrowserProxyState();
+
+            final driverFactory = FakeBrowserDriverFactory();
+            final tabState = BrowserTabState(createDriver: driverFactory.call);
+            final libraryState = BrowserLibraryState();
+            final storage = BrowserStorageRepository(MemoryKvStore());
+
+            var hostKeySeq = 1;
+            List<RoomNode> currentNodes = [
+              for (final name in nodeNames)
+                RoomNode(
+                  name: name,
+                  status: NodeStatus.online,
+                  relay: true,
+                  hostKey: 'ssh-ed25519 KEY_${name}_$hostKeySeq',
+                ),
+            ];
+            libraryState.updateNodes(currentNodes);
+
+            final coordinator = ExitNetworkCoordinator(
+              proxyState: proxyState,
+              tabState: tabState,
+              libraryState: libraryState,
+              storage: storage,
+              socksProxy: socksProxy,
+              systemVpn: vpn,
               startProxy: () {
                 final completer = Completer<TunnSocksEndpoint>();
                 pendingOps.add(
@@ -570,32 +595,6 @@ void main() {
                 );
                 return completer.future;
               },
-            );
-
-            final driverFactory = FakeBrowserDriverFactory();
-            final tabState = BrowserTabState(createDriver: driverFactory.call);
-            final libraryState = BrowserLibraryState();
-            final storage = BrowserStorageRepository(MemoryKvStore());
-
-            var hostKeySeq = 1;
-            List<RoomNode> currentNodes = [
-              for (final name in nodeNames)
-                RoomNode(
-                  name: name,
-                  status: NodeStatus.online,
-                  relay: true,
-                  hostKey: 'ssh-ed25519 KEY_${name}_$hostKeySeq',
-                ),
-            ];
-            libraryState.updateNodes(currentNodes);
-
-            final coordinator = ExitNetworkCoordinator(
-              proxyState: proxyState,
-              tabState: tabState,
-              libraryState: libraryState,
-              storage: storage,
-              socksProxy: socksProxy,
-              systemVpn: vpn,
               buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
                 relay: 'tunn.sh',
                 user: 'tunn',
@@ -1012,9 +1011,7 @@ void main() {
       )..profileInstalled = true;
       addTearDown(vpn.close);
 
-      final proxyState = BrowserProxyState(
-        startProxy: () async => testSocksEndpoint,
-      );
+      final proxyState = BrowserProxyState();
       addTearDown(proxyState.dispose);
       final tabState = BrowserTabState();
       addTearDown(tabState.dispose);

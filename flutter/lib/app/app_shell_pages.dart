@@ -4,7 +4,8 @@ extension _AppShellPages on _AppShellState {
   Widget _roomPage(RoomController controller) {
     final selectedTab = _navigationCoordinator.selectedTab;
     final inboxCount = _inboxCoordinator.badgeCount;
-    if (_navigationCoordinator.pendingBrowserHubFocus && !_webHubSheetOpen) {
+    if (_navigationCoordinator.pendingBrowserHubFocus &&
+        !_routeState.isModalOpen(AppShellModal.webHubSheet)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || !_navigationCoordinator.pendingBrowserHubFocus) {
           return;
@@ -26,7 +27,7 @@ extension _AppShellPages on _AppShellState {
             builder: (context, _) => RoomPage(
               controller: controller,
               hasOpenWork: _hasOpenWork,
-              palette: widget.themeController.palette,
+              palette: _themeController.palette,
               section: _navigationCoordinator.roomSection,
               onSectionChanged: _navigationCoordinator.setRoomSection,
               onOpenTerminal: _openTerminal,
@@ -81,38 +82,11 @@ extension _AppShellPages on _AppShellState {
   }
 
   void _openFeedback() {
-    final parentCallback = widget.deps.onSendFeedback;
-    if (parentCallback != null) {
-      parentCallback();
-      return;
-    }
     final host =
         _feedbackHostKey.currentState ??
         FeedbackScreenshotHost.maybeOf(context);
     if (host != null) {
       unawaited(host.openFeedbackSheet());
     }
-  }
-
-  String _buildRedactedDiagnostics() {
-    final room = widget.roomController.room;
-    final totalNodes = room?.nodes.length ?? 0;
-    final onlineNodes = room?.nodes.where((n) => n.online).length ?? 0;
-    final sessions = widget.workspaceController.sessions.length;
-    return 'room=${widget.roomController.status.name}, '
-        'nodes=$onlineNodes/$totalNodes online, '
-        'sessions=$sessions, '
-        'browserTabs=${_browserWorkspace.tabCount}';
-  }
-
-  Future<DebugLogAttachment?> _buildDebugLogAttachment() async {
-    await _debugLogStore.refresh();
-    final file = _debugLogStore.latestFile;
-    if (file == null) return null;
-    return DebugLogAttachment(
-      fileName: file.name,
-      sizeBytes: file.sizeBytes,
-      content: file.content,
-    );
   }
 }

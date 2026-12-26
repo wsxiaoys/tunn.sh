@@ -24,7 +24,11 @@ void main() {
     room: 'ab12',
     self: 'meng',
     nodes: [
-      RoomNode(name: 'laptop', status: NodeStatus.online, hostKey: 'ssh-ed25519 LAPTOP'),
+      RoomNode(
+        name: 'laptop',
+        status: NodeStatus.online,
+        hostKey: 'ssh-ed25519 LAPTOP',
+      ),
     ],
   );
 
@@ -73,6 +77,7 @@ void main() {
       InMemoryRoomRepository(paired: true),
       roomClient,
     );
+    addTearDown(roomController.dispose);
 
     FakeTerminalRepository? countingRepo;
     final SshTerminalRepository terminalRepo;
@@ -108,20 +113,23 @@ void main() {
       onStart: () => events.add('room_watch_start'),
     );
 
-    await tester.pumpWidget(
-      TunnApp(
-        themeController: ThemeController(InMemoryThemePreferences()),
-        roomController: roomController,
-        terminalRepository: terminalRepo,
-        workspaceController: workspaceController,
-        sftpRepository: NoNetworkSftpRepository(),
-        browserStorage: BrowserStorageRepository(MemoryKvStore()),
-        socksProxy: socksProxy,
-        resetRelay: resetRelay == null ? null : () => resetRelay(events),
-        dialLibrary: dialLibrary,
-        roomWatch: watchSource,
-      ),
+    final themeController = ThemeController(InMemoryThemePreferences());
+    addTearDown(themeController.dispose);
+    final deps = AppDependencies.create(
+      themeController: themeController,
+      roomController: roomController,
+      terminalRepository: terminalRepo,
+      workspaceController: workspaceController,
+      sftpRepository: NoNetworkSftpRepository(),
+      browserStorage: BrowserStorageRepository(MemoryKvStore()),
+      socksProxy: socksProxy,
+      resetRelay: resetRelay == null ? null : () => resetRelay(events),
+      dialLibrary: dialLibrary,
+      roomWatch: watchSource,
     );
+    addTearDown(deps.dispose);
+
+    await tester.pumpWidget(TunnApp(deps: deps));
     await pumpUntilCondition(
       tester,
       () => roomClient.fetchCount >= 1 && watchSource.handles.isNotEmpty,

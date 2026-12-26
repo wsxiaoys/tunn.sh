@@ -81,9 +81,7 @@ class _FakeSystemVpnService implements SystemVpnService {
   _FakeSystemVpnService vpn,
 })
 _createHarness(SystemVpnSnapshot initial) {
-  final proxyState = BrowserProxyState(
-    startProxy: () async => testSocksEndpoint,
-  );
+  final proxyState = BrowserProxyState();
   final tabState = BrowserTabState();
   final libraryState = BrowserLibraryState();
   final vpn = _FakeSystemVpnService(initial);
@@ -92,6 +90,7 @@ _createHarness(SystemVpnSnapshot initial) {
     tabState: tabState,
     libraryState: libraryState,
     systemVpn: vpn,
+    startProxy: () async => testSocksEndpoint,
   );
   return (proxyState: proxyState, coordinator: coordinator, vpn: vpn);
 }
@@ -491,9 +490,7 @@ void main() {
               ? pendingExit1.future
               : Future<String>.value('idle');
 
-          final proxyState1 = BrowserProxyState(
-            startProxy: () async => testSocksEndpoint,
-          );
+          final proxyState1 = BrowserProxyState();
           final coord1 = ExitNetworkCoordinator(
             proxyState: proxyState1,
             tabState: BrowserTabState(),
@@ -534,9 +531,7 @@ void main() {
               ? pendingExit2.future
               : Future<String>.value('idle');
 
-          final proxyState2 = BrowserProxyState(
-            startProxy: () async => testSocksEndpoint,
-          );
+          final proxyState2 = BrowserProxyState();
           final coord2 = ExitNetworkCoordinator(
             proxyState: proxyState2,
             tabState: BrowserTabState(),
@@ -625,9 +620,7 @@ void main() {
           final startCompleter = Completer<SystemVpnSnapshot>();
           vpn.onStart = (_) => startCompleter.future;
 
-          final proxyState = BrowserProxyState(
-            startProxy: () async => testSocksEndpoint,
-          );
+          final proxyState = BrowserProxyState();
           final coordinator = ExitNetworkCoordinator(
             proxyState: proxyState,
             tabState: BrowserTabState(),

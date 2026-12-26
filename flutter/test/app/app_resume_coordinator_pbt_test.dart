@@ -259,15 +259,26 @@ void main() {
               lastPhase2RelayCompletedSnapshot = totalRelayResetsCompleted;
             }
 
-            void onSocksEndpointChanged(TunnSocksEndpoint _) {
-              endpointChangedCount += 1;
-              recordPostDisposeIfNeeded('onSocksEndpointChanged');
+            bool resetSocksProxy({required bool Function() isStillCurrent}) {
+              if (!socksProxy.isRunning) return false;
+              final beforeAddr = socksProxy.endpoint?.addr;
+              unawaited(() async {
+                try {
+                  final ep = await socksProxy.resetAsync();
+                  if (!isStillCurrent()) return;
+                  if (beforeAddr != null && ep.addr != beforeAddr) {
+                    endpointChangedCount += 1;
+                    recordPostDisposeIfNeeded('onSocksEndpointChanged');
+                  }
+                } catch (_) {}
+              }());
+              return true;
             }
 
             final coordinator = AppResumeCoordinator(
               roomController: roomController,
               workspaceController: workspace,
-              socksProxy: socksProxy,
+              resetSocksProxy: resetSocksProxy,
               dialLibrary: dialBackend,
               resetRelay: resetRelay,
               latencyTracker: latencyTracker,
@@ -278,7 +289,6 @@ void main() {
               onBackground: onBackground,
               onResumedAfterReset: onResumedAfterReset,
               onForegroundNetworkReset: onForegroundNetworkReset,
-              onSocksEndpointChanged: onSocksEndpointChanged,
             );
 
             trace.add('init(state=$initialLifecycle)');
@@ -461,7 +471,7 @@ void main() {
                   coordinator.update(
                     roomController: roomController,
                     workspaceController: workspace,
-                    socksProxy: socksProxy,
+                    resetSocksProxy: resetSocksProxy,
                     dialLibrary: dialBackend,
                     resetRelay: resetRelay,
                     latencyTracker: latencyTracker,
@@ -483,7 +493,6 @@ void main() {
                       onBackground: onBackground,
                       onResumedAfterReset: onResumedAfterReset,
                       onForegroundNetworkReset: onForegroundNetworkReset,
-                      onSocksEndpointChanged: onSocksEndpointChanged,
                     );
                     shellAttached = false;
                   } else {
@@ -491,7 +500,6 @@ void main() {
                       onBackground: onBackground,
                       onResumedAfterReset: onResumedAfterReset,
                       onForegroundNetworkReset: onForegroundNetworkReset,
-                      onSocksEndpointChanged: onSocksEndpointChanged,
                     );
                     shellAttached = true;
                   }
@@ -523,7 +531,6 @@ void main() {
                 onBackground: onBackground,
                 onResumedAfterReset: onResumedAfterReset,
                 onForegroundNetworkReset: onForegroundNetworkReset,
-                onSocksEndpointChanged: onSocksEndpointChanged,
               );
               shellAttached = true;
             }
@@ -616,7 +623,7 @@ void main() {
                   coordinator.update(
                     roomController: roomController,
                     workspaceController: workspace,
-                    socksProxy: socksProxy,
+                    resetSocksProxy: resetSocksProxy,
                     dialLibrary: dialBackend,
                     resetRelay: resetRelay,
                     connectivity: activeConn,
@@ -715,7 +722,6 @@ void main() {
               phase2WhileResetActive = true;
             }
           },
-          onSocksEndpointChanged: (_) {},
         );
 
         // Fire two foreground network changes back-to-back.

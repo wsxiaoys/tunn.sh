@@ -6,14 +6,15 @@ extension _AppShellInbox on _AppShellState {
     Widget buildPage({required bool showDeniedHint}) => InboxPage(
       controller: controller,
       hasOpenWork: _hasOpenWork,
-      palette: widget.themeController.palette,
+      palette: _themeController.palette,
       entries: _inboxCoordinator.entries,
       actions: InboxPageActions(
         onMarkRead: _inboxCoordinator.markRead,
         onMarkUnread: _inboxCoordinator.markUnread,
         onMarkAllRead: _inboxCoordinator.markAllRead,
         onOpenItem: _onOpenInboxItem,
-        onOpenRoomTab: () => _navigationCoordinator.navigateToRoom(section: RoomSection.agents),
+        onOpenRoomTab: () =>
+            _navigationCoordinator.navigateToRoom(section: RoomSection.agents),
         onOpenAppearance: _openAppearance,
         onOpenNetwork: () => unawaited(_openNetwork()),
         networkSubtitle: formatNetworkSummary(

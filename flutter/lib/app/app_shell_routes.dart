@@ -2,9 +2,8 @@ part of 'app_shell.dart';
 
 extension _AppShellRoutes on _AppShellState {
   Future<void> _openWebHub({bool focusAddress = false}) async {
-    if (_webHubSheetOpen || !mounted) return;
-    _webHubSheetOpen = true;
-    try {
+    if (!mounted) return;
+    await _routeState.runModal(AppShellModal.webHubSheet, () async {
       await showBrowserHubSheet(
         context,
         workspace: _browserWorkspace,
@@ -12,9 +11,7 @@ extension _AppShellRoutes on _AppShellState {
         onOpenDiagnostics: () => unawaited(_openNetworkDiagnostics()),
         focusAddress: focusAddress,
       );
-    } finally {
-      _webHubSheetOpen = false;
-    }
+    });
   }
 
   Future<void> _openNodeWeb(RoomNode node) async {
@@ -36,10 +33,11 @@ extension _AppShellRoutes on _AppShellState {
     if (!mounted) {
       return;
     }
-    if (_terminalPageOpen && _terminalRoute != null) {
-      final route = _terminalRoute!;
+    final terminalRoute = _routeState.routeFor(AppShellPage.terminal);
+    if (_routeState.isPageOpen(AppShellPage.terminal) &&
+        terminalRoute != null) {
       Navigator.of(context).popUntil(
-        (candidate) => identical(candidate, route) || candidate.isFirst,
+        (candidate) => identical(candidate, terminalRoute) || candidate.isFirst,
       );
       _navigationCoordinator.runPreparingTerminal(() {
         _navigationCoordinator.prepareTerminalSession(node);
@@ -58,8 +56,8 @@ extension _AppShellRoutes on _AppShellState {
     if (!node.online || agent.tab.isEmpty) {
       return false;
     }
-    final host = widget.roomController.hostFor(node);
-    return widget.workspaceController.closeAgentTab(
+    final host = _roomController.hostFor(node);
+    return _workspaceController.closeAgentTab(
       host,
       agent.tab,
       snapshotAgents: node.agents,
@@ -74,45 +72,45 @@ extension _AppShellRoutes on _AppShellState {
     String? previewTimestamp,
     AgentState? previewAlertState,
   }) async {
-    if (_terminalPageOpen) return;
-    widget.deps.onTerminalOpenObserved?.call((
-      node: node,
-      initialTabId: initialTabId,
-      expectBlocked: expectBlocked,
-      previewSnippet: previewSnippet,
-      previewTimestamp: previewTimestamp,
-      previewAlertState: previewAlertState,
-    ));
-    _terminalPageOpen = true;
-    _navigationCoordinator.runPreparingTerminal(() {
-      _navigationCoordinator.prepareTerminalSession(
-        node,
+    final ran = await _routeState.runPage(AppShellPage.terminal, () async {
+      widget.deps.onTerminalOpenObserved?.call((
+        node: node,
         initialTabId: initialTabId,
         expectBlocked: expectBlocked,
         previewSnippet: previewSnippet,
         previewTimestamp: previewTimestamp,
         previewAlertState: previewAlertState,
-      );
+      ));
+      _navigationCoordinator.runPreparingTerminal(() {
+        _navigationCoordinator.prepareTerminalSession(
+          node,
+          initialTabId: initialTabId,
+          expectBlocked: expectBlocked,
+          previewSnippet: previewSnippet,
+          previewTimestamp: previewTimestamp,
+          previewAlertState: previewAlertState,
+        );
+      });
+      _dismissWatchedTargetAlert();
+      _inboxCoordinator.maybeAutoReadViewedTab();
+      _syncBlockedTargets();
+      await _pushTerminalRoute();
     });
-    _dismissWatchedTargetAlert();
-    _inboxCoordinator.maybeAutoReadViewedTab();
-    _syncBlockedTargets();
-    await _pushTerminalRoute();
+    if (ran) {
+      _navigationCoordinator.handleTerminalClosed(
+        inboxUnreadCount: mounted ? _inboxCoordinator.badgeCount : null,
+      );
+    }
   }
 
   void _handleLastTabCloseRolledBack(TerminalSessionController session) {
     if (!mounted ||
-        !widget.workspaceController.sessions.contains(session) ||
+        !_workspaceController.sessions.contains(session) ||
         session.lastTabClosed) {
       return;
     }
     final failureMessage = session.tabActionFailure;
-    if (_terminalPageOpen ||
-        _browserPageOpen ||
-        _roomInfoPageOpen ||
-        _networkDiagnosticsPageOpen ||
-        _dialRecorderPageOpen ||
-        _demoPageOpen) {
+    if (!_routeState.isRootVisible) {
       return;
     }
     unawaited(
@@ -128,38 +126,43 @@ extension _AppShellRoutes on _AppShellState {
     String? failureMessage,
   }) async {
     if (!mounted ||
-        _terminalPageOpen ||
-        !widget.workspaceController.sessions.contains(session) ||
+        !_workspaceController.sessions.contains(session) ||
         session.lastTabClosed) {
       return;
     }
-    _terminalPageOpen = true;
-    _navigationCoordinator.runPreparingTerminal(() {
-      widget.workspaceController.activate(session);
-      session.requestSnapToBottom();
-    });
-    _dismissWatchedTargetAlert();
-    _inboxCoordinator.maybeAutoReadViewedTab();
-    _syncBlockedTargets();
-    if (failureMessage != null && failureMessage.isNotEmpty) {
-      final messenger = ScaffoldMessenger.maybeOf(context);
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) {
-          return;
-        }
-        showTunnToastForMessenger(messenger, failureMessage);
+    final ran = await _routeState.runPage(AppShellPage.terminal, () async {
+      _navigationCoordinator.runPreparingTerminal(() {
+        _workspaceController.activate(session);
+        session.requestSnapToBottom();
       });
+      _dismissWatchedTargetAlert();
+      _inboxCoordinator.maybeAutoReadViewedTab();
+      _syncBlockedTargets();
+      if (failureMessage != null && failureMessage.isNotEmpty) {
+        final messenger = ScaffoldMessenger.maybeOf(context);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) {
+            return;
+          }
+          showTunnToastForMessenger(messenger, failureMessage);
+        });
+      }
+      await _pushTerminalRoute();
+    });
+    if (ran) {
+      _navigationCoordinator.handleTerminalClosed(
+        inboxUnreadCount: mounted ? _inboxCoordinator.badgeCount : null,
+      );
     }
-    await _pushTerminalRoute();
   }
 
   Future<void> _pushTerminalRoute() async {
     _syncTerminalBackTooltip();
     final route = MaterialPageRoute<void>(
       builder: (_) => TerminalPage(
-        workspace: widget.workspaceController,
-        themeController: widget.themeController,
-        sftpRepository: widget.sftpRepository,
+        workspace: _workspaceController,
+        themeController: _themeController,
+        sftpRepository: _sftpRepository,
         deps: TerminalPageDeps(
           draftStore: _composeDraftStore,
           backTooltip: _terminalBackTooltip.value,
@@ -170,21 +173,12 @@ extension _AppShellRoutes on _AppShellState {
               _floatingBrowserCoordinator.commentSender = sender,
           blockedTargets: _blockedTargets,
           onSelectBlockedTarget: _onSelectBlockedTarget,
-          screenshotEvents:
-              (widget.deps.screenshotSignal ?? _defaultScreenshotSignal)
-                  .onScreenshot,
+          screenshotEvents: widget.deps.screenshotSignal.onScreenshot,
         ),
       ),
     );
-    _terminalRoute = route;
+    _routeState.attachRoute(AppShellPage.terminal, route);
     await Navigator.of(context).push(route);
-    _terminalPageOpen = false;
-    if (identical(_terminalRoute, route)) {
-      _terminalRoute = null;
-    }
-    _navigationCoordinator.handleTerminalClosed(
-      inboxUnreadCount: mounted ? _inboxCoordinator.badgeCount : null,
-    );
   }
 
   /// Opens [url] in the unified room Browser from a tap on a terminal-printed
@@ -200,7 +194,7 @@ extension _AppShellRoutes on _AppShellState {
     String url, {
     bool initialCommentMode = false,
   }) async {
-    if (_browserPageOpen) return;
+    if (_routeState.isPageOpen(AppShellPage.browser)) return;
     final launch = _floatingBrowserCoordinator.prepareOpenTerminalUrl(
       url,
       initialCommentMode: initialCommentMode,
@@ -218,7 +212,7 @@ extension _AppShellRoutes on _AppShellState {
   }
 
   Future<void> _restoreFloatedBrowserItem(TerminalFloatingItem item) async {
-    if (_browserPageOpen || !mounted) return;
+    if (_routeState.isPageOpen(AppShellPage.browser) || !mounted) return;
     final launch = _floatingBrowserCoordinator.prepareRestoreFloatedItem(item);
     if (launch == null || launch.floatNodeId == null) return;
     await _openBrowser(
@@ -233,24 +227,23 @@ extension _AppShellRoutes on _AppShellState {
   /// the room's live sessions or its store, so a reviewer can exercise the
   /// client with no room, key or node.
   Future<void> _openDemo() async {
-    if (_demoPageOpen) return;
-    _demoPageOpen = true;
-    _alertController.dismiss();
-    _watchCoordinator.sync();
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => DemoTerminalPage(
-          themeController: widget.themeController,
-          terminalRepository: DemoSshTerminalRepository(
-            fallback: widget.terminalRepository,
+    final ran = await _routeState.runPage(AppShellPage.demo, () async {
+      _alertController.dismiss();
+      _watchCoordinator.sync();
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => DemoTerminalPage(
+            themeController: _themeController,
+            terminalRepository: DemoSshTerminalRepository(
+              fallback: _terminalRepository,
+            ),
+            sftpRepository: const DemoSftpRepository(),
+            target: demoRoomTarget,
           ),
-          sftpRepository: const DemoSftpRepository(),
-          target: demoRoomTarget,
         ),
-      ),
-    );
-    _demoPageOpen = false;
-    if (mounted) {
+      );
+    });
+    if (ran && mounted) {
       _watchCoordinator.sync();
     }
   }
@@ -266,109 +259,102 @@ extension _AppShellRoutes on _AppShellState {
     String? floatNodeId,
     bool expandFromFloat = false,
   }) async {
-    if (_browserPageOpen) return;
-    _browserPageOpen = true;
-    _activeFloatingBrowserNodeId = floatNodeId;
-    unawaited(_browserWorkspace.ensureProxy());
+    final ran = await _routeState.runPage(
+      AppShellPage.browser,
+      floatingBrowserNodeId: floatNodeId,
+      () async {
+        unawaited(_browserWorkspace.ensureProxy());
 
-    final BrowserWorkspaceController? scopedWorkspace = floatNodeId == null
-        ? null
-        : _browserWorkspace.scopedForFloatingNode(floatNodeId);
-    final pageWorkspace = scopedWorkspace ?? _browserWorkspace;
+        final BrowserWorkspaceController? scopedWorkspace = floatNodeId == null
+            ? null
+            : _browserWorkspace.scopedForFloatingNode(floatNodeId);
+        final pageWorkspace = scopedWorkspace ?? _browserWorkspace;
 
-    var floating = false;
-    late final Route<void> route;
+        var floating = false;
+        late final Route<void> route;
 
-    Future<void> handleFloatToTerminal() async {
-      if (floatNodeId == null || floating || !mounted || !route.isCurrent) {
-        return;
-      }
-      floating = true;
-      try {
-        final floated = await _floatingBrowserCoordinator.floatActiveTab(
-          nodeId: floatNodeId,
-          pageWorkspace: pageWorkspace,
-          canStillFloat: () => mounted && route.isCurrent,
-        );
-        if (floated && route.isCurrent && mounted) {
-          if (route is TerminalFloatablePageRoute<void>) {
-            route.markPopAsFloat();
+        Future<void> handleFloatToTerminal() async {
+          if (floatNodeId == null || floating || !mounted || !route.isCurrent) {
+            return;
           }
-          Navigator.of(context).pop();
-        }
-      } finally {
-        floating = false;
-      }
-    }
-
-    Widget buildBrowserPage(BuildContext _) => BrowserPage(
-      workspace: pageWorkspace,
-      disposeWorkspace: scopedWorkspace != null,
-      roomController: widget.roomController,
-      palette: widget.themeController.palette,
-      onExitToHub: _navigationCoordinator.exitBrowserToHub,
-      onLastTabClosed: floatNodeId == null
-          ? null
-          : () {
-              if (!mounted || !route.isActive) return;
-              if (route.isCurrent) {
-                unawaited(Navigator.of(context).maybePop());
-              } else {
-                var passedBrowserRoute = false;
-                Navigator.of(context).popUntil((candidate) {
-                  if (passedBrowserRoute) return true;
-                  if (identical(candidate, route)) {
-                    passedBrowserRoute = true;
-                    return false;
-                  }
-                  return candidate.isFirst;
-                });
+          floating = true;
+          try {
+            final floated = await _floatingBrowserCoordinator.floatActiveTab(
+              nodeId: floatNodeId,
+              pageWorkspace: pageWorkspace,
+              canStillFloat: () => mounted && route.isCurrent,
+            );
+            if (floated && route.isCurrent && mounted) {
+              if (route is TerminalFloatablePageRoute<void>) {
+                route.markPopAsFloat();
               }
-            },
-      onOpenDiagnostics: () => unawaited(_openNetworkDiagnostics()),
-      onFloatToTerminal: floatNodeId == null
-          ? null
-          : () => unawaited(handleFloatToTerminal()),
-      onSendComments: floatNodeId == null
-          ? null
-          : (tab, comments, {summary}) =>
-                _floatingBrowserCoordinator.sendComments(
-                  nodeId: floatNodeId,
-                  tab: tab,
-                  comments: comments,
-                  summary: summary,
-                  floatToTerminal: handleFloatToTerminal,
-                ),
+              Navigator.of(context).pop();
+            }
+          } finally {
+            floating = false;
+          }
+        }
+
+        Widget buildBrowserPage(BuildContext _) => BrowserPage(
+          workspace: pageWorkspace,
+          disposeWorkspace: scopedWorkspace != null,
+          roomController: _roomController,
+          palette: _themeController.palette,
+          onExitToHub: _navigationCoordinator.exitBrowserToHub,
+          onLastTabClosed: floatNodeId == null
+              ? null
+              : () {
+                  if (!mounted || !route.isActive) return;
+                  if (route.isCurrent) {
+                    unawaited(Navigator.of(context).maybePop());
+                  } else {
+                    var passedBrowserRoute = false;
+                    Navigator.of(context).popUntil((candidate) {
+                      if (passedBrowserRoute) return true;
+                      if (identical(candidate, route)) {
+                        passedBrowserRoute = true;
+                        return false;
+                      }
+                      return candidate.isFirst;
+                    });
+                  }
+                },
+          onOpenDiagnostics: () => unawaited(_openNetworkDiagnostics()),
+          onFloatToTerminal: floatNodeId == null
+              ? null
+              : () => unawaited(handleFloatToTerminal()),
+          onSendComments: floatNodeId == null
+              ? null
+              : (tab, comments, {summary}) =>
+                    _floatingBrowserCoordinator.sendComments(
+                      nodeId: floatNodeId,
+                      tab: tab,
+                      comments: comments,
+                      summary: summary,
+                      floatToTerminal: handleFloatToTerminal,
+                    ),
+        );
+
+        route = floatNodeId != null
+            ? TerminalFloatablePageRoute<void>(
+                builder: buildBrowserPage,
+                expandFromFloat: expandFromFloat,
+                floatTargetAlignment: () {
+                  final fw = _workspaceController.floatingWindows;
+                  return terminalFloatingTargetAlignment(
+                    fw.edge,
+                    fw.verticalFraction,
+                  );
+                },
+              )
+            : MaterialPageRoute<void>(builder: buildBrowserPage);
+
+        _routeState.attachRoute(AppShellPage.browser, route);
+        await Navigator.of(context).push(route);
+      },
     );
 
-    route = floatNodeId != null
-        ? TerminalFloatablePageRoute<void>(
-            builder: buildBrowserPage,
-            expandFromFloat: expandFromFloat,
-            floatTargetAlignment: () {
-              final fw = widget.workspaceController.floatingWindows;
-              return terminalFloatingTargetAlignment(
-                fw.edge,
-                fw.verticalFraction,
-              );
-            },
-          )
-        : MaterialPageRoute<void>(builder: buildBrowserPage);
-
-    _browserRoute = route;
-    try {
-      await Navigator.of(context).push(route);
-    } finally {
-      if (identical(_browserRoute, route)) {
-        _browserRoute = null;
-      }
-      _browserPageOpen = false;
-      if (_activeFloatingBrowserNodeId == floatNodeId) {
-        _activeFloatingBrowserNodeId = null;
-      }
-    }
-
-    if (mounted) {
+    if (ran && mounted) {
       _dismissWatchedTargetAlert();
       _inboxCoordinator.maybeAutoReadViewedTab();
     }
@@ -387,32 +373,31 @@ extension _AppShellRoutes on _AppShellState {
   /// device-global netcheck runs on open, and each online node is pinged only
   /// on demand.
   Future<void> _openNetworkDiagnostics() async {
-    if (_networkDiagnosticsPageOpen || !mounted) return;
-    _networkDiagnosticsPageOpen = true;
-    try {
-      await Navigator.of(context, rootNavigator: true).push(
-        MaterialPageRoute<void>(
-          builder: (_) => NetworkDiagnosticsPage(
-            roomController: widget.roomController,
-            palette: widget.themeController.palette,
-            netcheckProbe:
-                widget.deps.netcheckProbe ?? const _UnavailableNetcheckProbe(),
-            pingProbe: widget.deps.pingProbe ?? const _UnavailablePingProbe(),
-            debugLogStore: _debugLogStore,
-            dialProbe: widget.deps.dialLibrary != null
-                ? TunnDialProbe(NativeTunnDial(widget.deps.dialLibrary!))
-                : null,
-            onSubmitDialRecorderFeedback: _submitDialRecorderFeedback,
-            relayHostKey: _effectiveRelayHostKey,
+    if (!mounted) return;
+    final ran = await _routeState.runPage(
+      AppShellPage.networkDiagnostics,
+      () async {
+        await Navigator.of(context, rootNavigator: true).push(
+          MaterialPageRoute<void>(
+            builder: (_) => NetworkDiagnosticsPage(
+              roomController: _roomController,
+              palette: _themeController.palette,
+              netcheckProbe: widget.deps.netcheckProbe,
+              pingProbe: widget.deps.pingProbe,
+              debugLogStore: _debugLogStore,
+              dialProbe: widget.deps.dialLibrary != null
+                  ? TunnDialProbe(NativeTunnDial(widget.deps.dialLibrary!))
+                  : null,
+              onSubmitDialRecorderFeedback: _submitDialRecorderFeedback,
+              relayHostKey: _effectiveRelayHostKey,
+            ),
           ),
-        ),
-      );
-    } finally {
-      _networkDiagnosticsPageOpen = false;
-      if (mounted) {
-        _dismissWatchedTargetAlert();
-        _inboxCoordinator.maybeAutoReadViewedTab();
-      }
+        );
+      },
+    );
+    if (ran && mounted) {
+      _dismissWatchedTargetAlert();
+      _inboxCoordinator.maybeAutoReadViewedTab();
     }
   }
 
@@ -424,7 +409,7 @@ extension _AppShellRoutes on _AppShellState {
     }
     await showThemeSheet(
       context: context,
-      controller: widget.themeController,
+      controller: _themeController,
       extraSection: showLiveActivity
           ? LiveActivitySection(controller: liveActivity)
           : null,
@@ -433,20 +418,19 @@ extension _AppShellRoutes on _AppShellState {
 
   /// Opens the Members page from the room header card.
   Future<void> _openRoomInfo() async {
-    if (_roomInfoPageOpen) return;
-    _roomInfoPageOpen = true;
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => RoomInfoPage(
-          roomController: widget.roomController,
-          palette: widget.themeController.palette,
-          managementController: _managementController,
-          onRoomClosed: () => unawaited(_handleRoomClosed()),
+    final ran = await _routeState.runPage(AppShellPage.roomInfo, () async {
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => RoomInfoPage(
+            roomController: _roomController,
+            palette: _themeController.palette,
+            managementController: _managementController,
+            onRoomClosed: () => unawaited(_handleRoomClosed()),
+          ),
         ),
-      ),
-    );
-    _roomInfoPageOpen = false;
-    if (mounted) {
+      );
+    });
+    if (ran && mounted) {
       _dismissWatchedTargetAlert();
       _inboxCoordinator.maybeAutoReadViewedTab();
     }
@@ -454,17 +438,15 @@ extension _AppShellRoutes on _AppShellState {
 
   /// Opens the Dial recorder diagnostic page (typically via deep link).
   Future<void> _openDialRecorder({NetworkDiagnosticDeepLink? launch}) async {
-    if (_dialRecorderPageOpen || !mounted) return;
-    _dialRecorderPageOpen = true;
-    try {
+    if (!mounted) return;
+    final ran = await _routeState.runPage(AppShellPage.dialRecorder, () async {
       await Navigator.of(context).push(
         MaterialPageRoute<void>(
           builder: (_) => DialRecorderPage(
-            roomController: widget.roomController,
-            palette: widget.themeController.palette,
-            netcheckProbe:
-                widget.deps.netcheckProbe ?? const _UnavailableNetcheckProbe(),
-            pingProbe: widget.deps.pingProbe ?? const _UnavailablePingProbe(),
+            roomController: _roomController,
+            palette: _themeController.palette,
+            netcheckProbe: widget.deps.netcheckProbe,
+            pingProbe: widget.deps.pingProbe,
             dialProbe: widget.deps.dialLibrary != null
                 ? TunnDialProbe(NativeTunnDial(widget.deps.dialLibrary!))
                 : null,
@@ -478,12 +460,10 @@ extension _AppShellRoutes on _AppShellState {
           ),
         ),
       );
-    } finally {
-      _dialRecorderPageOpen = false;
-      if (mounted) {
-        _dismissWatchedTargetAlert();
-        _inboxCoordinator.maybeAutoReadViewedTab();
-      }
+    });
+    if (ran && mounted) {
+      _dismissWatchedTargetAlert();
+      _inboxCoordinator.maybeAutoReadViewedTab();
     }
   }
 
@@ -492,15 +472,14 @@ extension _AppShellRoutes on _AppShellState {
   ) {
     return submitDialRecorderFeedback(
       payload: payload,
-      feedbackService: widget.deps.feedbackService ?? _defaultFeedbackService,
-      screenshotSignal:
-          widget.deps.screenshotSignal ?? _defaultScreenshotSignal,
+      feedbackService: widget.deps.feedbackService,
+      screenshotSignal: widget.deps.screenshotSignal,
     );
   }
 
   /// Tears down all room-scoped live resources when leaving a room: stops the
-  /// room's SOCKS5 proxy, clears compose drafts and inbox filter state, closes
-  /// all live terminal sessions and browser tabs,
+  /// room's SOCKS5 proxy and any active System VPN, clears compose drafts and
+  /// inbox filter state, closes all live terminal sessions and browser tabs,
   /// and drops the live node map.
   ///
   /// Invoked on every path that leaves a room — Room menu disconnect,
@@ -513,22 +492,21 @@ extension _AppShellRoutes on _AppShellState {
   /// leave a room await `disconnect()` separately after this helper returns.
   void _teardownRoomWorkspace() {
     _lastLiveNodeAgentsMap = const <String, List<RoomAgent>>{};
-    _socksSyncCoordinator.stopProxy();
+    _browserWorkspace.teardownRoom();
     _composeDraftStore.clear().ignore();
     _navigationCoordinator.suppressTerminalCloseRedirect();
     _navigationCoordinator.resetInboxFilter();
     _navigationCoordinator.resetRoomSection();
-    unawaited(widget.workspaceController.closeAll());
-    unawaited(_browserWorkspace.closeAllTabs(includeFloating: true));
+    unawaited(_workspaceController.closeAll());
   }
 
   Future<void> _createRoom(RoomManagementService service) async {
     await service.createRoom();
-    await widget.roomController.connect();
+    await _roomController.connect();
   }
 
   Future<void> _handleRoomClosed() async {
-    if (mounted && _roomInfoPageOpen) {
+    if (mounted && _routeState.isPageOpen(AppShellPage.roomInfo)) {
       Navigator.of(context).pop();
     }
     _managementController?.clearRoomState();
@@ -536,15 +514,16 @@ extension _AppShellRoutes on _AppShellState {
   }
 
   /// Disconnects from the room: tears down the active room's workspace (SOCKS5
-  /// proxy, compose drafts, terminal sessions, browser tabs) and returns to
-  /// onboarding at once (via [RoomController.disconnect], which persists the
-  /// disconnected state), while every live terminal session and browser tab is
-  /// torn down in the background so a slow SSH close never freezes the UI.
+  /// proxy, System VPN, compose drafts, terminal sessions, browser tabs) and
+  /// returns to onboarding at once (via [RoomController.disconnect], which
+  /// persists the disconnected state), while every live terminal session and
+  /// browser tab is torn down in the background so a slow SSH close never
+  /// freezes the UI.
   Future<void> _disconnect() async {
     _teardownRoomWorkspace();
     if (mounted) {
       Navigator.of(context).popUntil((route) => route.isFirst);
     }
-    await widget.roomController.disconnect();
+    await _roomController.disconnect();
   }
 }
