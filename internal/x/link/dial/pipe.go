@@ -277,6 +277,20 @@ type resumeConn struct {
 // carries the half-close, never the underlying resume VirtualConn.
 func (c *resumeConn) CloseWrite() error { return nil }
 
+// IsResumeConn reports that this connection is backed by a resumable session
+// without transport-level half-close semantics.
+func (c *resumeConn) IsResumeConn() bool { return true }
+
+// IsResumeConn reports whether c is a resumable connection returned by Dial.
+// Unlike direct or bare relay connections, a resume connection does not support
+// transport-level half-close (CloseWrite is a no-op), so callers splicing stdio
+// must close c on stdin EOF to flush frameClose instead of waiting for remote
+// EOF after CloseWrite.
+func IsResumeConn(c net.Conn) bool {
+	rc, ok := c.(interface{ IsResumeConn() bool })
+	return ok && rc.IsResumeConn()
+}
+
 // resumeCloseFlushTimeout bounds how long resumeConn.Close waits for the
 // resume session to deliver frameClose and observe peer teardown before
 // cancelling the session context.

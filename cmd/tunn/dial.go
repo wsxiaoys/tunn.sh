@@ -7,7 +7,10 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/signal"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"tunn.sh/internal/device"
 	"tunn.sh/internal/device/cli"
@@ -39,8 +42,10 @@ func runDial(args []string, stderr io.Writer) int {
 	if len(sshCmd) == 0 {
 		sshCmd = []string{"ssh"}
 	}
+	ctx, stopSignals := signal.NotifyContext(context.Background(), dialShutdownSignals()...)
+	defer stopSignals()
 	if cli.IsRelayTarget(*relay, target, sshCmd) {
-		err := cli.DialRelayHost(context.Background(), cli.RelayHostConfig{
+		err := cli.DialRelayHost(ctx, cli.RelayHostConfig{
 			Relay:  *relay,
 			Target: target,
 			Port:   port,
@@ -49,6 +54,9 @@ func runDial(args []string, stderr io.Writer) int {
 			Stdout: os.Stdout,
 		})
 		if err != nil {
+			if ctx.Err() != nil {
+				return 0
+			}
 			fmt.Fprintln(stderr, dialErrorLine(err))
 			return exitErr
 		}
@@ -58,7 +66,6 @@ func runDial(args []string, stderr io.Writer) int {
 	stateDir := env.StateDir()
 	khPath := knownhosts.Path(env.DataDir())
 	tracker := newDialSessionTracker(stateDir, target, port)
-	defer tracker.Close()
 	cfg := dial.Config{
 		Relay:  *relay,
 		Target: target,
@@ -82,13 +89,30 @@ func runDial(args []string, stderr io.Writer) int {
 		},
 	}
 	device.ApplyDialEnv(&cfg, cacheDir, stateDir)
-	conn, err := dial.Dial(context.Background(), cfg)
+	return runDialSession(ctx, func(dctx context.Context) (net.Conn, error) {
+		return dial.Dial(dctx, cfg)
+	}, tracker, os.Stdin, os.Stdout, stderr)
+}
+
+func runDialSession(
+	ctx context.Context,
+	dialFn func(context.Context) (net.Conn, error),
+	tracker *dialSessionTracker,
+	stdin io.Reader,
+	stdout io.Writer,
+	stderr io.Writer,
+) int {
+	defer tracker.Close()
+	conn, err := dialFn(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return 0
+		}
 		fmt.Fprintln(stderr, dialErrorLine(err))
 		return exitErr
 	}
 	tracker.EnsureWritten()
-	if err := spliceStdio(conn, os.Stdin, os.Stdout); err != nil {
+	if err := spliceStdio(ctx, conn, stdin, stdout); err != nil {
 		fmt.Fprintln(stderr, dialErrorLine(err))
 		return exitErr
 	}
@@ -96,19 +120,60 @@ func runDial(args []string, stderr io.Writer) int {
 }
 
 // spliceStdio copies OpenSSH's stdin/stdout to conn until the remote side
-// closes. On stdin EOF it half-closes conn (via CloseWrite when supported). It
-// does NOT wait for the stdin copy goroutine after remote EOF: on an abrupt
-// disconnect (e.g. revocation), OpenSSH will not close stdin until the
-// ProxyCommand exits and closes stdout.
-func spliceStdio(conn net.Conn, stdin io.Reader, stdout io.Writer) error {
-	defer conn.Close()
+// closes, ctx is cancelled by a termination signal, or stdin reaches EOF on a
+// resume connection. On stdin EOF for non-resume connections it half-closes
+// conn (via CloseWrite when supported) so stdout can finish draining. On resume
+// connections, CloseWrite is a no-op so stdin EOF closes conn instead (flushing
+// frameClose via CloseWithFlush). It does NOT wait for the stdin copy goroutine
+// after remote EOF: on an abrupt disconnect (e.g. revocation), OpenSSH will not
+// close stdin until the ProxyCommand exits and closes stdout.
+func spliceStdio(ctx context.Context, conn net.Conn, stdin io.Reader, stdout io.Writer) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var (
+		closeOnce  sync.Once
+		closeDone  = make(chan struct{})
+		localClose atomic.Bool
+	)
+	closeConn := func() {
+		closeOnce.Do(func() {
+			defer close(closeDone)
+			_ = conn.Close()
+		})
+		<-closeDone
+	}
+	defer closeConn()
+
+	if ctx.Err() != nil {
+		localClose.Store(true)
+		return nil
+	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		localClose.Store(true)
+		closeConn()
+	})
+	defer stopCancel()
+
+	isResume := dial.IsResumeConn(conn)
 	go func() {
-		_, _ = io.Copy(conn, stdin)
+		_, copyErr := io.Copy(conn, stdin)
+		if isResume {
+			if copyErr == nil {
+				localClose.Store(true)
+				closeConn()
+			}
+			return
+		}
 		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
 	}()
+
 	_, err := io.Copy(stdout, conn)
+	if err != nil && (localClose.Load() || ctx.Err() != nil) {
+		return nil
+	}
 	return err
 }
 
