@@ -75,20 +75,20 @@ func TestPickRelays(t *testing.T) {
 			Candidates: []link.Candidate{cand("srflx", "192.0.2.9", 10)}},
 	}
 
-	got := pickRelays(peers, "a", "b", an, 10)
+	got := pickRelays(peers, "a", "b", an, 10, nil)
 	want := []string{"colocated", "lan", "direct", "region", "farOld", "farNew", "farDarwin"}
 	if !samePick(got, want...) {
 		t.Fatalf("pick order = %v; want %v", pickKeys(got), want)
 	}
 
-	if got := pickRelays(peers, "a", "b", an, 2); !samePick(got, "colocated", "lan") {
+	if got := pickRelays(peers, "a", "b", an, 2, nil); !samePick(got, "colocated", "lan") {
 		t.Fatalf("top-2 = %v; want [colocated lan]", pickKeys(got))
 	}
 
 	// A node with no srflx and no co-location is unpickable (it could not be
 	// reached to relay through).
 	lonely := relayPeer{Key: "lonely", Kinds: relayKind, Candidates: []link.Candidate{cand("host", "10.9.9.9", 1)}}
-	if got := pickRelays([]relayPeer{lonely}, "", "", an, 10); len(got) != 0 {
+	if got := pickRelays([]relayPeer{lonely}, "", "", an, 10, nil); len(got) != 0 {
 		t.Fatalf("an unreachable node was picked: %+v", got)
 	}
 }
@@ -134,7 +134,7 @@ func TestPickRelaysRegionAffinityBeatsUptime(t *testing.T) {
 		{Key: "nrtNew", Kinds: relayKind, Region: "nrt", Platform: "linux/amd64", Since: now.Add(time.Hour),
 			Candidates: []link.Candidate{cand("host", "203.0.113.11", 2), cand("srflx", "203.0.113.11", 2)}},
 	}
-	if got := pickRelays(peers, "", "", an, 10); !samePick(got, "nrtNew", "fraOld") {
+	if got := pickRelays(peers, "", "", an, 10, nil); !samePick(got, "nrtNew", "fraOld") {
 		t.Fatalf("pick order = %v; want [nrtNew fraOld]", pickKeys(got))
 	}
 }
@@ -156,7 +156,7 @@ func TestPickRelaysRegionAffinityOrder(t *testing.T) {
 		{Key: "fra", Kinds: relayKind, Region: "fra", Platform: "linux/amd64", Since: now,
 			Candidates: []link.Candidate{cand("host", "203.0.113.22", 3), cand("srflx", "203.0.113.22", 3)}},
 	}
-	if got := pickRelays(peers, "", "", an, 10); !samePick(got, "sin", "nrt", "fra") {
+	if got := pickRelays(peers, "", "", an, 10, nil); !samePick(got, "sin", "nrt", "fra") {
 		t.Fatalf("pick order = %v; want [sin nrt fra]", pickKeys(got))
 	}
 }
@@ -180,7 +180,7 @@ func TestPickRelaysRegionAffinityTier3(t *testing.T) {
 		{Key: "near", Kinds: relayKind, Region: "nrt", Platform: "darwin/arm64", Since: now.Add(time.Hour),
 			Candidates: []link.Candidate{cand("srflx", "192.0.2.32", 2)}},
 	}
-	if got := pickRelays(peers, "", "", an, 10); !samePick(got, "near", "far") {
+	if got := pickRelays(peers, "", "", an, 10, nil); !samePick(got, "near", "far") {
 		t.Fatalf("pick order = %v; want [near far]", pickKeys(got))
 	}
 }
@@ -222,7 +222,7 @@ func TestMeshPickRelays(t *testing.T) {
 	// The caller presents its own srflx candidate (cone NAT), so it can punch
 	// the cone-NAT relay and the relay is offered.
 	callerCands := []link.Candidate{{Type: "srflx", Host: "198.51.100.1", Port: 40001}}
-	got := f.m.PickRelays(f.room, f.cpu, f.gpu, "198.51.100.1", callerCands, 2)
+	got := f.m.PickRelays(f.room, f.cpu, f.gpu, "198.51.100.1", callerCands, 2, nil)
 	if len(got) != 1 || got[0].Key != relayKey || got[0].Name != "relay" {
 		t.Fatalf("PickRelays = %+v; want only the relay node", got)
 	}
@@ -233,7 +233,7 @@ func TestMeshPickRelays(t *testing.T) {
 	// A symmetric caller (no srflx of its own) cannot punch a cone-NAT relay:
 	// the pick must be empty so the caller reports "no peer relay available"
 	// instead of stalling on an unreachable relay.
-	if got := f.m.PickRelays(f.room, f.cpu, f.gpu, "198.51.100.1", nil, 2); len(got) != 0 {
+	if got := f.m.PickRelays(f.room, f.cpu, f.gpu, "198.51.100.1", nil, 2, nil); len(got) != 0 {
 		t.Fatalf("a symmetric caller was offered a cone-NAT relay: %+v", got)
 	}
 }
@@ -256,7 +256,7 @@ func TestPickRelaysSkipsEmptyCandidates(t *testing.T) {
 		aAddrs:  hostAddrs("127.0.0.1", nil),
 		bAddrs:  hostAddrs("127.0.0.1", nil),
 	}
-	if got := pickRelays(peers, "caller", "target", an, 2); len(got) != 0 {
+	if got := pickRelays(peers, "caller", "target", an, 2, nil); len(got) != 0 {
 		t.Fatalf("pickRelays offered a relay with 0 candidates: %+v", got)
 	}
 }
@@ -441,7 +441,7 @@ func TestPickRelaysLegReachability(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got := pickRelays(c.peers, "", "", c.an, 10)
+			got := pickRelays(c.peers, "", "", c.an, 10, nil)
 			if !samePick(got, c.want...) {
 				t.Fatalf("pick = %v; want %v", pickKeys(got), c.want)
 			}
@@ -542,20 +542,44 @@ func TestPickRelaysExcludePromotesThirdBeforeCap(t *testing.T) {
 
 	callerCands := []link.Candidate{{Type: "srflx", Host: "198.51.100.1", Port: 40001}}
 
-	top2 := f.m.PickRelays(f.room, f.cpu, f.gpu, "198.51.100.1", callerCands, 2)
+	top2 := f.m.PickRelays(f.room, f.cpu, f.gpu, "198.51.100.1", callerCands, 2, nil)
 	if len(top2) != 2 {
 		t.Fatalf("top2 = %+v, want 2 relays", top2)
 	}
 
 	// Exclude the top 2 (with whitespace and different case) -> 3rd relay is promoted.
-	promoted := f.m.PickRelays(f.room, f.cpu, f.gpu, "198.51.100.1", callerCands, 2,
-		" "+top2[0].Name+" ",
-		"RELAY-"+top2[1].Name[len("relay-"):],
-	)
+	_, exSet := NormalizeRelayExclude([]string{
+		" " + top2[0].Name + " ",
+		"RELAY-" + top2[1].Name[len("relay-"):],
+	}, 32, 128)
+	promoted := f.m.PickRelays(f.room, f.cpu, f.gpu, "198.51.100.1", callerCands, 2, exSet)
 	if len(promoted) != 1 {
 		t.Fatalf("promoted = %+v, want 1 remaining relay", promoted)
 	}
 	if promoted[0].Name == top2[0].Name || promoted[0].Name == top2[1].Name {
 		t.Fatalf("promoted relay %q was in excluded set [%q, %q]", promoted[0].Name, top2[0].Name, top2[1].Name)
+	}
+}
+
+func TestNormalizeRelayExclude(t *testing.T) {
+	t.Parallel()
+
+	names, set := NormalizeRelayExclude([]string{
+		"", "   ", " Relay-A ", "relay-a", "RELAY-A", "Relay-B", "too-long-name", "Relay-C",
+	}, 2, 8)
+	if len(names) != 2 || names[0] != "Relay-A" || names[1] != "Relay-B" {
+		t.Fatalf("names = %v, want [Relay-A Relay-B]", names)
+	}
+	if len(set) != 2 {
+		t.Fatalf("set = %v, want 2 keys", set)
+	}
+	if _, ok := set["relay-a"]; !ok {
+		t.Fatalf("set missing lowercase relay-a: %v", set)
+	}
+	if _, ok := set["relay-b"]; !ok {
+		t.Fatalf("set missing lowercase relay-b: %v", set)
+	}
+	if n, s := NormalizeRelayExclude([]string{"", "  "}, 32, 128); n != nil || s != nil {
+		t.Fatalf("all-blank NormalizeRelayExclude = (%v, %v), want (nil, nil)", n, s)
 	}
 }

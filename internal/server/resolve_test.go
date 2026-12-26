@@ -46,7 +46,7 @@ func TestResolveInfo(t *testing.T) {
 	waitFor(t, "nodes online", func() bool { return len(s.Mesh.Online(room.ID)) == 2 })
 
 	resolve := func(key, target string) proto.SignalResp {
-		return s.handleSignal(t.Context(), key, "", proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: target})
+		return s.handleSignalOne(t.Context(), key, "", proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: target})
 	}
 
 	t.Run("authorized", func(t *testing.T) {

@@ -250,20 +250,31 @@ func (p *signalMux) readLoop(up signalUpstream) {
 	}
 }
 
-// dispatch routes one upstream response to its caller, rewriting the id back to
-// the caller's local id.
+// dispatch routes one upstream response frame to its caller, rewriting the id
+// back to the caller's local id. Intermediate streaming frames (resp.More)
+// leave the pending entry active until the terminal frame arrives or the caller
+// disconnects.
 func (p *signalMux) dispatch(resp proto.SignalResp) {
+	upID := resp.ID
 	p.mu.Lock()
-	pr, ok := p.pending[resp.ID]
-	if ok {
-		delete(p.pending, resp.ID)
+	pr, ok := p.pending[upID]
+	if ok && !resp.More {
+		delete(p.pending, upID)
 	}
 	p.mu.Unlock()
 	if !ok {
 		return // response for a request we already failed or never tracked
 	}
 	resp.ID = pr.id
-	_ = pr.conn.writeResp(resp)
+	if err := pr.conn.writeResp(resp); err != nil {
+		if resp.More {
+			p.mu.Lock()
+			delete(p.pending, upID)
+			p.mu.Unlock()
+		}
+		_ = pr.conn.Close()
+		return
+	}
 	p.touch()
 }
 

@@ -141,9 +141,6 @@ type Server struct {
 	execClient    *http.Client
 	ticketKey     []byte
 
-	ampNegCacheMu sync.Mutex
-	ampNegCache   map[ampNegCacheKey]time.Time
-
 	wakeGroup   singleflight.Group
 	wakeTimeout time.Duration
 }

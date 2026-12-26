@@ -19,7 +19,8 @@ import (
 
 // relaySignalMux is one live `signal` session on a pooled relay connection. It
 // writes SignalReq lines and routes the out-of-order SignalResp lines back to
-// their callers by ID.
+// their callers by ID, supporting both single-response and multi-frame
+// streaming (More: true ... More: false) operations.
 type relaySignalMux struct {
 	sess   *ssh.Session
 	stdin  io.WriteCloser
@@ -28,17 +29,78 @@ type relaySignalMux struct {
 
 	mu      sync.Mutex
 	nextID  uint64
-	pending map[uint64]chan signalResult
+	pending map[uint64]*signalWaiter
 	dead    error
 
 	writeMu  sync.Mutex
 	closeOne sync.Once
 }
 
-// signalResult is one response (or the mux's death) delivered to a caller.
-type signalResult struct {
-	resp proto.SignalResp
-	err  error
+// signalWaiter decouples readLoop from caller consumption so a slow, stopped,
+// or canceled streaming caller can never block dispatch for sibling RPCs on
+// the shared mux.
+type signalWaiter struct {
+	mu     sync.Mutex
+	queue  []proto.SignalResp
+	err    error
+	closed bool
+	notify chan struct{}
+}
+
+func newSignalWaiter() *signalWaiter {
+	return &signalWaiter{notify: make(chan struct{}, 1)}
+}
+
+func (w *signalWaiter) deliver(resp proto.SignalResp) {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return
+	}
+	w.queue = append(w.queue, resp)
+	w.mu.Unlock()
+	select {
+	case w.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (w *signalWaiter) fail(err error) {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return
+	}
+	if w.err == nil {
+		w.err = err
+	}
+	w.mu.Unlock()
+	select {
+	case w.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (w *signalWaiter) close() {
+	w.mu.Lock()
+	w.closed = true
+	w.queue = nil
+	w.mu.Unlock()
+}
+
+func (w *signalWaiter) pop() (proto.SignalResp, bool, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.queue) > 0 {
+		resp := w.queue[0]
+		w.queue[0] = proto.SignalResp{}
+		w.queue = w.queue[1:]
+		if len(w.queue) == 0 {
+			w.queue = nil
+		}
+		return resp, true, nil
+	}
+	return proto.SignalResp{}, false, w.err
 }
 
 // newRelaySignalMux opens the `signal` session on cl.
@@ -71,21 +133,12 @@ func newRelaySignalMux(cl *ssh.Client) (*relaySignalMux, error) {
 		stdin:   stdin,
 		stdout:  bufio.NewReader(stdout),
 		errb:    errb,
-		pending: map[uint64]chan signalResult{},
+		pending: map[uint64]*signalWaiter{},
 	}
 	go m.readLoop()
 	return m, nil
 }
 
-// do issues one signaling op over the mux and waits for its response.
-//
-// parentCtx is the caller's context and opCtx is the per-op timeout derived
-// from parentCtx. If parentCtx ends (whether Canceled or DeadlineExceeded, e.g.
-// probeUpgrade's short upgradeWindow), do returns errSessionAbandoned and
-// removes its pending entry without touching the shared mux or connection. Only
-// when opCtx expires while parentCtx is still live does do close the mux and
-// report errRelayConnStalled so withRelay retires the stalled connection and
-// retries once on a fresh dial.
 // signalPayload marshals an op payload to raw JSON; a nil payload is empty.
 func signalPayload(v any) (json.RawMessage, error) {
 	if v == nil {
@@ -98,28 +151,57 @@ func signalPayload(v any) (json.RawMessage, error) {
 	return b, nil
 }
 
+// do issues one single-response signaling op over the mux and waits for its
+// terminal response.
 func (m *relaySignalMux) do(parentCtx, opCtx context.Context, op, target string, payload any) (proto.SignalResp, error) {
-	if err := parentCtx.Err(); err != nil {
-		return proto.SignalResp{}, fmt.Errorf("%w: %w", errSessionAbandoned, err)
-	}
-	if err := opCtx.Err(); err != nil {
-		return proto.SignalResp{}, fmt.Errorf("%w: %w", errRelayConnStalled, err)
-	}
-	raw, err := signalPayload(payload)
+	var last proto.SignalResp
+	err := m.doStream(parentCtx, opCtx, op, target, payload, func(resp proto.SignalResp) bool {
+		last = resp
+		return true
+	})
 	if err != nil {
 		return proto.SignalResp{}, err
 	}
-	ch := make(chan signalResult, 1)
+	return last, nil
+}
+
+// doStream issues one signaling op over the mux and invokes onResp for each
+// SignalResp frame while resp.More is true, stopping cleanly on the terminal
+// frame (More == false) or when onResp returns false.
+//
+// parentCtx is the caller's context and opCtx is the per-op timeout derived
+// from parentCtx. If parentCtx ends (whether Canceled or DeadlineExceeded, e.g.
+// probeUpgrade's short upgradeWindow), doStream returns errSessionAbandoned and
+// removes its pending entry without touching the shared mux or connection. Only
+// when opCtx expires while parentCtx is still live does doStream close the mux
+// and report errRelayConnStalled so withRelay retires the stalled connection
+// and retries once on a fresh dial.
+func (m *relaySignalMux) doStream(parentCtx, opCtx context.Context, op, target string, payload any, onResp func(proto.SignalResp) bool) error {
+	if err := parentCtx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", errSessionAbandoned, err)
+	}
+	if err := opCtx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", errRelayConnStalled, err)
+	}
+	raw, err := signalPayload(payload)
+	if err != nil {
+		return err
+	}
+	w := newSignalWaiter()
 	m.mu.Lock()
 	if m.dead != nil {
 		err := m.dead
 		m.mu.Unlock()
-		return proto.SignalResp{}, err
+		return err
 	}
 	m.nextID++
 	id := m.nextID
-	m.pending[id] = ch
+	m.pending[id] = w
 	m.mu.Unlock()
+	defer func() {
+		m.remove(id)
+		w.close()
+	}()
 
 	req := proto.SignalReq{ID: id, Op: op, Target: target, Payload: raw}
 	writeDone := make(chan error, 1)
@@ -135,50 +217,62 @@ func (m *relaySignalMux) do(parentCtx, opCtx context.Context, op, target string,
 	select {
 	case err = <-writeDone:
 		if err != nil {
-			m.remove(id)
 			if perr := parentCtx.Err(); perr != nil {
-				return proto.SignalResp{}, fmt.Errorf("%w: %w", errSessionAbandoned, perr)
+				return fmt.Errorf("%w: %w", errSessionAbandoned, perr)
 			}
 			if oerr := opCtx.Err(); oerr != nil {
 				serr := fmt.Errorf("%w: %w", errRelayConnStalled, oerr)
 				m.stall(serr)
-				return proto.SignalResp{}, serr
+				return serr
 			}
 			m.mu.Lock()
 			derr := m.dead
 			m.mu.Unlock()
 			if derr != nil {
-				return proto.SignalResp{}, derr
+				return derr
 			}
-			return proto.SignalResp{}, err
+			return err
 		}
 	case <-opCtx.Done():
-		m.remove(id)
 		if perr := parentCtx.Err(); perr != nil {
-			return proto.SignalResp{}, fmt.Errorf("%w: %w", errSessionAbandoned, perr)
+			return fmt.Errorf("%w: %w", errSessionAbandoned, perr)
 		}
 		serr := fmt.Errorf("%w: %w", errRelayConnStalled, opCtx.Err())
 		m.stall(serr)
-		return proto.SignalResp{}, serr
+		return serr
 	}
 
-	select {
-	case r := <-ch:
-		if r.err != nil {
-			return proto.SignalResp{}, r.err
+	for {
+		for {
+			resp, ok, derr := w.pop()
+			if ok {
+				if resp.Error == proto.SignalUnavailable {
+					return errors.New(proto.SignalUnavailable)
+				}
+				keepGoing := true
+				if onResp != nil {
+					keepGoing = onResp(resp)
+				}
+				if !resp.More || !keepGoing {
+					return nil
+				}
+				continue
+			}
+			if derr != nil {
+				return derr
+			}
+			break
 		}
-		if r.resp.Error == proto.SignalUnavailable {
-			return proto.SignalResp{}, errors.New(proto.SignalUnavailable)
+		select {
+		case <-w.notify:
+		case <-opCtx.Done():
+			if perr := parentCtx.Err(); perr != nil {
+				return fmt.Errorf("%w: %w", errSessionAbandoned, perr)
+			}
+			serr := fmt.Errorf("%w: %w", errRelayConnStalled, opCtx.Err())
+			m.stall(serr)
+			return serr
 		}
-		return r.resp, nil
-	case <-opCtx.Done():
-		m.remove(id)
-		if perr := parentCtx.Err(); perr != nil {
-			return proto.SignalResp{}, fmt.Errorf("%w: %w", errSessionAbandoned, perr)
-		}
-		serr := fmt.Errorf("%w: %w", errRelayConnStalled, opCtx.Err())
-		m.stall(serr)
-		return proto.SignalResp{}, serr
 	}
 }
 
@@ -201,16 +295,18 @@ func (m *relaySignalMux) readLoop() {
 	}
 }
 
-// dispatch delivers one response to its caller.
+// dispatch delivers one response frame to its caller. Intermediate frames
+// (resp.More == true) leave pending[resp.ID] active until the terminal frame
+// arrives or the caller cancels / stops early.
 func (m *relaySignalMux) dispatch(resp proto.SignalResp) {
 	m.mu.Lock()
-	ch, ok := m.pending[resp.ID]
-	if ok {
+	w, ok := m.pending[resp.ID]
+	if ok && !resp.More {
 		delete(m.pending, resp.ID)
 	}
 	m.mu.Unlock()
 	if ok {
-		ch <- signalResult{resp: resp}
+		w.deliver(resp)
 	}
 }
 
@@ -221,10 +317,10 @@ func (m *relaySignalMux) fail(err error) {
 		m.dead = err
 	}
 	pend := m.pending
-	m.pending = map[uint64]chan signalResult{}
+	m.pending = map[uint64]*signalWaiter{}
 	m.mu.Unlock()
-	for _, ch := range pend {
-		ch <- signalResult{err: err}
+	for _, w := range pend {
+		w.fail(err)
 	}
 }
 

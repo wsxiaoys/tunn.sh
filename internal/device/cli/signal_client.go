@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -93,34 +94,73 @@ func signalPayload(v any) (json.RawMessage, error) {
 	return b, nil
 }
 
-// request issues one signaling op to the relay through the local signal proxy,
-// spawning the proxy if none is warm. An op that ran returns a SignalResp whose
-// OK reflects the application result.
+// request issues one single-response signaling op to the relay through the
+// local signal proxy, spawning the proxy if none is warm. An op that ran
+// returns a SignalResp whose OK reflects the application result.
 func (c signalClient) request(ctx context.Context, relay, op, target string, payload any) (proto.SignalResp, error) {
-	raw, err := signalPayload(payload)
+	var last proto.SignalResp
+	err := c.requestStream(ctx, relay, op, target, payload, func(resp proto.SignalResp) bool {
+		last = resp
+		return true
+	})
 	if err != nil {
 		return proto.SignalResp{}, err
 	}
+	return last, nil
+}
+
+// requestStream issues one streaming signaling op through the local signal
+// proxy, spawning the proxy if none is warm, and invokes onResp for each
+// SignalResp frame until a terminal frame (More == false) arrives or onResp
+// returns false. If the proxy failed before delivering any frame, requestStream
+// spawns a fresh proxy and retries once; mid-stream failures return the error
+// directly without re-issuing the request.
+func (c signalClient) requestStream(ctx context.Context, relay, op, target string, payload any, onResp func(proto.SignalResp) bool) error {
+	raw, err := signalPayload(payload)
+	if err != nil {
+		return err
+	}
 	sock := c.socketPath(relay)
 	req := proto.SignalReq{ID: 1, Op: op, Target: target, Payload: raw}
-	if resp, err := signalRoundTrip(ctx, sock, req); err == nil {
-		return resp, nil
+	emitted, err := signalRoundTripStream(ctx, sock, req, onResp)
+	if err == nil {
+		return nil
 	}
-	if err := ctx.Err(); err != nil {
-		return proto.SignalResp{}, err
+	if emitted {
+		return err
+	}
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
 	}
 	if err := c.spawn(ctx, relay, sock); err != nil {
-		return proto.SignalResp{}, err
+		return err
 	}
-	return signalRoundTrip(ctx, sock, req)
+	_, err = signalRoundTripStream(ctx, sock, req, onResp)
+	return err
 }
 
 // signalRoundTrip dials the proxy socket and exchanges one request/response.
 func signalRoundTrip(ctx context.Context, sock string, req proto.SignalReq) (proto.SignalResp, error) {
+	var last proto.SignalResp
+	_, err := signalRoundTripStream(ctx, sock, req, func(resp proto.SignalResp) bool {
+		last = resp
+		return true
+	})
+	if err != nil {
+		return proto.SignalResp{}, err
+	}
+	return last, nil
+}
+
+// signalRoundTripStream dials the proxy socket, writes req, and reads
+// SignalResp frames until a terminal frame (More == false) arrives, onResp
+// returns false, or the connection fails / ctx is canceled. It returns whether
+// at least one frame was delivered to onResp.
+func signalRoundTripStream(ctx context.Context, sock string, req proto.SignalReq, onResp func(proto.SignalResp) bool) (bool, error) {
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unix", sock)
 	if err != nil {
-		return proto.SignalResp{}, err
+		return false, err
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
@@ -132,21 +172,32 @@ func signalRoundTrip(ctx context.Context, sock string, req proto.SignalReq) (pro
 	_ = conn.SetDeadline(deadline)
 	if err := proto.WriteSignalReq(conn, req); err != nil {
 		if ctx.Err() != nil {
-			return proto.SignalResp{}, ctx.Err()
+			return false, ctx.Err()
 		}
-		return proto.SignalResp{}, err
+		return false, err
 	}
-	var resp proto.SignalResp
-	if err := proto.ReadSignalResp(conn, &resp); err != nil {
-		if ctx.Err() != nil {
-			return proto.SignalResp{}, ctx.Err()
+	br := bufio.NewReader(conn)
+	emitted := false
+	for {
+		var resp proto.SignalResp
+		if err := proto.ReadSignalResp(br, &resp); err != nil {
+			if ctx.Err() != nil {
+				return emitted, ctx.Err()
+			}
+			return emitted, err
 		}
-		return proto.SignalResp{}, err
+		if resp.Error == proto.SignalUnavailable {
+			return emitted, errors.New(proto.SignalUnavailable)
+		}
+		emitted = true
+		keepGoing := true
+		if onResp != nil {
+			keepGoing = onResp(resp)
+		}
+		if !resp.More || !keepGoing {
+			return emitted, nil
+		}
 	}
-	if resp.Error == proto.SignalUnavailable {
-		return proto.SignalResp{}, errors.New(proto.SignalUnavailable)
-	}
-	return resp, nil
 }
 
 // retire asks an existing warm signal proxy for relay to tear down if it

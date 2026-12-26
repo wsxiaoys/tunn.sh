@@ -314,7 +314,7 @@ func TestWake501FallbackMatchesPlainOffline(t *testing.T) {
 			oc501.Reason, oc501.Message, ocPlain.Reason, wantMsg)
 	}
 	// Also verify signal resolve maps 501 back to ErrCodeOffline.
-	resp := f.s.handleSignal(t.Context(), f.adminKey, "127.0.0.1", proto.SignalReq{
+	resp := f.s.handleSignalOne(t.Context(), f.adminKey, "127.0.0.1", proto.SignalReq{
 		ID: 1, Op: proto.SignalOpResolve, Target: f.nodeName,
 	})
 	if resp.OK || resp.Code != "offline" {
@@ -546,7 +546,7 @@ func TestWakeResolvePunchRelayAndCancel(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		})
 
-		resp := f.s.handleSignal(t.Context(), f.adminKey, "127.0.0.1", proto.SignalReq{
+		resp := f.s.handleSignalOne(t.Context(), f.adminKey, "127.0.0.1", proto.SignalReq{
 			ID: 1, Op: proto.SignalOpResolve, Target: f.nodeName,
 		})
 		mu.Lock()
@@ -700,7 +700,7 @@ func TestWakeResolvePunchRelayAndCancel(t *testing.T) {
 		if _, err := f.s.punchExchange(t.Context(), f.adminKey, f.nodeName, append(append([]byte(nil), punchPayload...), '\n')); err == nil || err.Error() != wantBody {
 			t.Fatalf("punchExchange 429 err = %v, want %q", err, wantBody)
 		}
-		punchResp := f.s.handleSignal(t.Context(), f.adminKey, "127.0.0.1", proto.SignalReq{
+		punchResp := f.s.handleSignalOne(t.Context(), f.adminKey, "127.0.0.1", proto.SignalReq{
 			ID: 1, Op: proto.SignalOpPunch, Target: f.nodeName, Payload: punchPayload,
 		})
 		if punchResp.OK || punchResp.Error != wantBody {
@@ -714,7 +714,7 @@ func TestWakeResolvePunchRelayAndCancel(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		relayResp := f.s.handleSignal(t.Context(), f.adminKey, "127.0.0.1", proto.SignalReq{
+		relayResp := f.s.handleSignalOne(t.Context(), f.adminKey, "127.0.0.1", proto.SignalReq{
 			ID: 2, Op: proto.SignalOpRelay, Target: f.nodeName, Payload: relayPayload,
 		})
 		if relayResp.OK || relayResp.Error != wantBody {

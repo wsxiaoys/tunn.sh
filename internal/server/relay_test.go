@@ -1,8 +1,8 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"runtime"
 	"strings"
@@ -139,15 +139,25 @@ func TestRelaySameEdge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sigResp := s.handleSignal(t.Context(), store.KeyString(adminPK), "198.51.100.5", proto.SignalReq{
+	resps := s.handleSignalCollect(t.Context(), store.KeyString(adminPK), "198.51.100.5", proto.SignalReq{
 		ID: 1, Op: proto.SignalOpRelay, Target: "gpu", Payload: payload,
 	})
-	if !sigResp.OK {
-		t.Fatalf("signal relay = %+v", sigResp)
+	if len(resps) != 2 {
+		t.Fatalf("signal relay emitted %d frames, want 2 (1 More:true + 1 terminal): %+v", len(resps), resps)
+	}
+	if !resps[0].OK || !resps[0].More {
+		t.Fatalf("frame 0 = %+v, want OK=true More=true", resps[0])
+	}
+	if !resps[1].OK || resps[1].More {
+		t.Fatalf("frame 1 = %+v, want OK=true More=false", resps[1])
+	}
+	var term link.RelayResp
+	if err := json.Unmarshal(resps[1].Payload, &term); err != nil || !term.OK || len(term.Relays) != 0 {
+		t.Fatalf("terminal payload = %q (%v), want OK=true with no duplicate relays", resps[1].Payload, err)
 	}
 	var resp link.RelayResp
-	if err := json.Unmarshal(sigResp.Payload, &resp); err != nil {
-		t.Fatalf("relay response %q: %v", sigResp.Payload, err)
+	if err := json.Unmarshal(resps[0].Payload, &resp); err != nil {
+		t.Fatalf("relay response %q: %v", resps[0].Payload, err)
 	}
 	if !resp.OK || len(resp.Relays) != 1 || resp.Relays[0].Name != "relay" || resp.Relays[0].Token == "" {
 		t.Fatalf("RelayResp = %+v", resp)
@@ -202,7 +212,7 @@ func TestRelayCrossEdge(t *testing.T) {
 	// B's presence view must show both of A's nodes before a pick can see them.
 	waitFor(t, "b sees the nodes", func() bool { return len(b.Mesh.Online(room.ID)) == 2 })
 
-	resp, err := b.relaySignal(t.Context(), adminKey, "198.51.100.5", "gpu", coneCallerReq())
+	resp, err := b.relaySignalCollect(t.Context(), adminKey, "198.51.100.5", "gpu", coneCallerReq())
 	if err != nil {
 		t.Fatalf("relaySignal: %v", err)
 	}
@@ -232,7 +242,7 @@ func TestRelayErrors(t *testing.T) {
 
 	adminKey := store.KeyString(adminPK)
 	start := time.Now()
-	sigResp := s.handleSignal(t.Context(), adminKey, "198.51.100.5", proto.SignalReq{
+	sigResp := s.handleSignalOne(t.Context(), adminKey, "198.51.100.5", proto.SignalReq{
 		ID: 1, Op: proto.SignalOpRelay, Target: "gpu",
 	})
 	if d := time.Since(start); d > time.Second {
@@ -250,19 +260,19 @@ func TestRelayErrors(t *testing.T) {
 	}
 
 	_, strangerKey := sessionKeyPair(t)
-	if r := s.handleSignal(t.Context(), strangerKey, "198.51.100.6", proto.SignalReq{
+	if r := s.handleSignalOne(t.Context(), strangerKey, "198.51.100.6", proto.SignalReq{
 		ID: 2, Op: proto.SignalOpRelay, Target: "gpu",
 	}); r.OK || !strings.Contains(r.Error, mesh.ErrDenied.Error()) || r.Code != link.ErrCodeDenied {
 		t.Fatalf("stranger relay = %+v, want denied", r)
 	}
 
-	if r := s.handleSignal(t.Context(), adminKey, "198.51.100.5", proto.SignalReq{
+	if r := s.handleSignalOne(t.Context(), adminKey, "198.51.100.5", proto.SignalReq{
 		ID: 3, Op: proto.SignalOpRelay, Target: "",
 	}); r.OK || r.Code != link.ErrCodeBadTarget {
 		t.Fatalf("empty target relay = %+v, want bad_target", r)
 	}
 
-	if r := s.handleSignal(t.Context(), adminKey, "198.51.100.5", proto.SignalReq{
+	if r := s.handleSignalOne(t.Context(), adminKey, "198.51.100.5", proto.SignalReq{
 		ID: 4, Op: proto.SignalOpRelay, Target: "gpu", Payload: []byte("{bad"),
 	}); r.OK || !strings.Contains(r.Error, "relay:") {
 		t.Fatalf("malformed payload relay = %+v, want error", r)
@@ -307,7 +317,7 @@ func TestRelayTimeoutCleanup(t *testing.T) {
 	waitFor(t, "both nodes online", func() bool { return len(s.Mesh.Online(room)) == 2 })
 
 	start := time.Now()
-	resp, err := s.relaySignal(t.Context(), store.KeyString(adminPK), "198.51.100.5", "gpu", coneCallerReq())
+	resp, err := s.relaySignalCollect(t.Context(), store.KeyString(adminPK), "198.51.100.5", "gpu", coneCallerReq())
 	if err != nil {
 		t.Fatalf("relaySignal: %v", err)
 	}
@@ -379,7 +389,7 @@ func TestRelaySignalsTargetConcurrently(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := s.relaySignal(t.Context(), store.KeyString(adminPK), "198.51.100.5", "gpu", coneCallerReq())
+		_, err := s.relaySignalCollect(t.Context(), store.KeyString(adminPK), "198.51.100.5", "gpu", coneCallerReq())
 		done <- err
 	}()
 
@@ -424,7 +434,7 @@ func TestRelayReturnsOfferBeforeTargetAck(t *testing.T) {
 	})
 
 	start := time.Now()
-	resp, err := s.relaySignal(t.Context(), store.KeyString(adminPK), "198.51.100.5", "gpu", coneCallerReq())
+	resp, err := s.relaySignalCollect(t.Context(), store.KeyString(adminPK), "198.51.100.5", "gpu", coneCallerReq())
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("relaySignal: %v", err)
@@ -444,14 +454,11 @@ func TestRelayReturnsOfferBeforeTargetAck(t *testing.T) {
 	}
 }
 
-// TestSetupRelaysReturnsAfterFirstOffer proves a ready relay is not stalled by
-// a silent second candidate: the response comes back near the merge window, not
-// after relayTimeout.
-func TestSetupRelaysReturnsAfterFirstOffer(t *testing.T) {
-	old := relayMergeWindow
-	relayMergeWindow = 40 * time.Millisecond
-	defer func() { relayMergeWindow = old }()
-
+// TestRelayStreamEmitsFastOfferBeforeSlowPeer proves a ready relay is emitted
+// immediately as a More:true frame while a slower sibling is still in flight,
+// and the slower sibling streams in afterward followed by the terminal frame.
+func TestRelayStreamEmitsFastOfferBeforeSlowPeer(t *testing.T) {
+	t.Parallel()
 	s, sessB, adminPK, relays := relayPairServer(t, "relay-fast", "relay-slow")
 	serveRelayNode(sessB, nil)
 	serveRelayNode(relays["relay-fast"], nil)
@@ -467,31 +474,64 @@ func TestSetupRelaysReturnsAfterFirstOffer(t *testing.T) {
 		return relayAckOK
 	})
 
-	type result struct {
-		resp link.RelayResp
-		err  error
-	}
+	frames := make(chan proto.SignalResp, 8)
+	done := make(chan struct{})
 	start := time.Now()
-	done := make(chan result, 1)
 	go func() {
-		resp, err := s.relaySignal(t.Context(), store.KeyString(adminPK), "198.51.100.5", "gpu", coneCallerReq())
-		done <- result{resp, err}
+		defer close(done)
+		s.relaySignalStream(t.Context(), store.KeyString(adminPK), "198.51.100.5", "gpu", coneCallerReq(), 7, func(resp proto.SignalResp) error {
+			frames <- resp
+			return nil
+		})
 	}()
-	var res result
+
+	var f1 proto.SignalResp
 	select {
-	case res = <-done:
-		if res.err != nil {
-			t.Fatalf("relaySignal: %v", res.err)
-		}
+	case f1 = <-frames:
 		if d := time.Since(start); d > time.Second {
-			t.Fatalf("relaySignal took %v with a slow second relay; want it back near the merge window", d)
+			t.Fatalf("first frame took %v with a slow second relay; want immediate emit", d)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("relaySignal did not return while a second relay was still setting up: it waited for every relay")
+		t.Fatal("fast relay frame was not emitted while slow relay was still pending")
 	}
-	if !res.resp.OK || len(res.resp.Relays) != 1 || res.resp.Relays[0].Name != "relay-fast" {
-		t.Fatalf("RelayResp = %+v; want just the fast relay", res.resp)
+	if f1.ID != 7 || !f1.OK || !f1.More {
+		t.Fatalf("frame 1 = %+v, want ID=7 OK=true More=true", f1)
 	}
+	var rr1 link.RelayResp
+	if err := json.Unmarshal(f1.Payload, &rr1); err != nil || !rr1.OK || len(rr1.Relays) != 1 || rr1.Relays[0].Name != "relay-fast" {
+		t.Fatalf("frame 1 payload = %+v (%v), want relay-fast", rr1, err)
+	}
+
+	// Unblock the slow relay and verify it streams as a second More:true frame,
+	// followed by the terminal More:false frame.
+	release()
+	var f2, f3 proto.SignalResp
+	select {
+	case f2 = <-frames:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow relay frame")
+	}
+	if f2.ID != 7 || !f2.OK || !f2.More {
+		t.Fatalf("frame 2 = %+v, want ID=7 OK=true More=true", f2)
+	}
+	var rr2 link.RelayResp
+	if err := json.Unmarshal(f2.Payload, &rr2); err != nil || !rr2.OK || len(rr2.Relays) != 1 || rr2.Relays[0].Name != "relay-slow" {
+		t.Fatalf("frame 2 payload = %+v (%v), want relay-slow", rr2, err)
+	}
+
+	select {
+	case f3 = <-frames:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for terminal frame")
+	}
+	if f3.ID != 7 || !f3.OK || f3.More {
+		t.Fatalf("frame 3 = %+v, want ID=7 OK=true More=false", f3)
+	}
+	var rr3 link.RelayResp
+	if err := json.Unmarshal(f3.Payload, &rr3); err != nil || !rr3.OK {
+		t.Fatalf("frame 3 payload = %+v (%v), want OK=true", rr3, err)
+	}
+	<-done
 }
 
 // relayLeakRounds is how many setupRelays rounds a leak test runs before it
@@ -524,7 +564,14 @@ func assertNoRelayLeak(t *testing.T, s *Server, adminPK ssh.PublicKey) {
 	t.Helper()
 	adminKey := store.KeyString(adminPK)
 	call := func() {
-		_, _ = s.relaySignal(t.Context(), adminKey, "198.51.100.5", "gpu", coneCallerReq())
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s.relaySignalStream(ctx, adminKey, "198.51.100.5", "gpu", coneCallerReq(), 1, func(resp proto.SignalResp) error {
+			if resp.More {
+				cancel()
+			}
+			return nil
+		})
 	}
 	call()
 	settleGoroutines()
@@ -566,43 +613,4 @@ func TestSetupRelaysNoGoroutineLeakOnRelayFailure(t *testing.T) {
 	serveRelayNodeHook(sessB, nil, ackAfter(250*time.Millisecond))
 	serveRelayNodeHook(relays["relay-refuse"], nil, func(link.RelayControl) relayNodeAck { return relayAckRefuse })
 	assertNoRelayLeak(t, s, adminPK)
-}
-
-func TestAmpNegCacheBounded(t *testing.T) {
-	// Not t.Parallel(): overrides package-level ampNow.
-	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
-	origNow := ampNow
-	ampNow = func() time.Time { return now }
-	t.Cleanup(func() { ampNow = origNow })
-
-	s := &Server{}
-
-	// Fill cache to capacity: half expire in 10s, half expire in 100s.
-	for i := range maxAmpNegCacheEntries {
-		ttl := 100
-		if i < maxAmpNegCacheEntries/2 {
-			ttl = 10
-		}
-		s.setAmpNegCache("up", fmt.Sprintf("room-%d", i), ttl)
-	}
-	if got := len(s.ampNegCache); got != maxAmpNegCacheEntries {
-		t.Fatalf("len(ampNegCache) = %d, want %d", got, maxAmpNegCacheEntries)
-	}
-
-	// Advance clock past the 10s TTL and insert one new entry: sweep must evict
-	// all expired entries so the map shrinks well below the cap.
-	now = now.Add(20 * time.Second)
-	s.setAmpNegCache("up", "room-after-sweep", 100)
-	wantAfterSweep := maxAmpNegCacheEntries/2 + 1
-	if got := len(s.ampNegCache); got != wantAfterSweep {
-		t.Fatalf("len(ampNegCache) after sweep = %d, want %d", got, wantAfterSweep)
-	}
-
-	// Fill back up with live entries and overflow by 10: hard cap must hold.
-	for i := range maxAmpNegCacheEntries + 10 {
-		s.setAmpNegCache("up", fmt.Sprintf("live-%d", i), 200)
-	}
-	if got := len(s.ampNegCache); got > maxAmpNegCacheEntries {
-		t.Fatalf("len(ampNegCache) = %d, exceeds maxAmpNegCacheEntries=%d", got, maxAmpNegCacheEntries)
-	}
 }

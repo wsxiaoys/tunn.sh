@@ -215,3 +215,40 @@ func TestWelcomeSignalStreamAndStreamHeaderRoundTrip(t *testing.T) {
 		t.Fatalf("following SignalReq = %+v", req)
 	}
 }
+
+func TestSignalRespMoreRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	// Intermediate frame (More: true) encodes "more":true and round-trips.
+	var inter bytes.Buffer
+	payload := json.RawMessage(`{"ok":true,"relays":[{"name":"r1"}]}`)
+	if err := WriteSignalResp(&inter, SignalResp{ID: 9, OK: true, More: true, Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(inter.String(), `"more":true`) {
+		t.Fatalf("More=true wire = %q, want \"more\":true", inter.String())
+	}
+	var gotInter SignalResp
+	if err := ReadSignalResp(&inter, &gotInter); err != nil {
+		t.Fatal(err)
+	}
+	if gotInter.ID != 9 || !gotInter.OK || !gotInter.More || string(gotInter.Payload) != string(payload) {
+		t.Fatalf("More=true round-trip = %+v", gotInter)
+	}
+
+	// Terminal frame (More: false) omits "more" and round-trips with More=false.
+	var term bytes.Buffer
+	if err := WriteSignalResp(&term, SignalResp{ID: 9, OK: true, Payload: json.RawMessage(`{"ok":true}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(term.String(), `"more"`) {
+		t.Fatalf("More=false wire = %q, want \"more\" omitted", term.String())
+	}
+	var gotTerm SignalResp
+	if err := ReadSignalResp(&term, &gotTerm); err != nil {
+		t.Fatal(err)
+	}
+	if gotTerm.ID != 9 || !gotTerm.OK || gotTerm.More {
+		t.Fatalf("More=false round-trip = %+v", gotTerm)
+	}
+}
