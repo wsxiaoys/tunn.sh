@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1121,7 +1120,7 @@ func TestApplyCwdLabelAndDirExpansion(t *testing.T) {
 	if tabs[0].Workspace != "" || tabs[0].WorkspaceLabel != "" || tabs[0].Cwd != "~/Projects/api" || tabs[0].CwdLabel != "api" {
 		t.Errorf("tab[0] = (ws=%q wsLbl=%q cwd=%q cwdLbl=%q)", tabs[0].Workspace, tabs[0].WorkspaceLabel, tabs[0].Cwd, tabs[0].CwdLabel)
 	}
-	wantRoot := filepath.FromSlash("/")
+	wantRoot := "/"
 	if tabs[1].Workspace != "" || tabs[1].Cwd != wantRoot || tabs[1].CwdLabel != wantRoot {
 		t.Errorf("tab[1] = (ws=%q cwd=%q cwdLbl=%q)", tabs[1].Workspace, tabs[1].Cwd, tabs[1].CwdLabel)
 	}
@@ -1284,9 +1283,6 @@ func TestHerdrCwdLabelAndApp(t *testing.T) {
 
 func TestTildePath(t *testing.T) {
 	t.Parallel()
-	if runtime.GOOS == "windows" {
-		t.Skip("tildePath prefix check uses POSIX '/' separator")
-	}
 	cases := []struct {
 		dir  string
 		home string

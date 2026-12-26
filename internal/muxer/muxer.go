@@ -467,9 +467,9 @@ func tildePath(cleanDir, home string) string {
 	if cleanDir == "" {
 		return ""
 	}
-	cleanDir = filepath.Clean(cleanDir)
+	cleanDir = filepath.ToSlash(filepath.Clean(cleanDir))
 	if home != "" {
-		cleanHome := filepath.Clean(home)
+		cleanHome := filepath.ToSlash(filepath.Clean(home))
 		if cleanHome != "/" {
 			if cleanDir == cleanHome {
 				return "~"
