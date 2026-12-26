@@ -16,14 +16,21 @@ import (
 )
 
 // shortStateDir returns candidate when its daemon.sock path fits comfortably
-// under macOS's 104-byte sun_path limit (or on Windows), otherwise minting a
-// short unique directory under /tmp that is removed on test cleanup.
+// under the ~108-byte sun_path limit, otherwise minting a short unique
+// directory under the system temp dir that is removed on test cleanup.
+// Windows' AF_UNIX shares the same sun_path limit, and a Windows per-test
+// t.TempDir() path (C:\Users\RUNNER~1\AppData\Local\Temp\Test…\001) is
+// routinely longer than that, so it must be shortened there too.
 func shortStateDir(t *testing.T, candidate string) string {
 	t.Helper()
-	if runtime.GOOS == "windows" || len(filepath.Join(candidate, "daemon.sock")) < 100 {
+	if len(filepath.Join(candidate, "daemon.sock")) < 100 {
 		return candidate
 	}
-	dir, err := os.MkdirTemp("/tmp", "tunn-")
+	base := "/tmp"
+	if runtime.GOOS == "windows" {
+		base = ""
+	}
+	dir, err := os.MkdirTemp(base, "tunn-")
 	if err != nil {
 		t.Fatal(err)
 	}
