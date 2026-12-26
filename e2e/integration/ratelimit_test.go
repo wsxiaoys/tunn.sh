@@ -17,7 +17,7 @@ import (
 // have independent buckets. The rate is set well above the default so the test
 // stays fast; the burst is the real one.
 func TestNodeRateLimit(t *testing.T) {
-	const bytesPerSec = 1_000_000
+	const bytesPerSec = 10_000_000
 	const burst = tunnmesh.DefaultNodeBurst
 	const past = 2 * bytesPerSec // 2 s shaped at bytesPerSec
 	m := newMeshOpts(t, func(ms []member) []member { return ms }, false,
@@ -61,7 +61,7 @@ func TestNodeRateLimit(t *testing.T) {
 		}
 	})
 
-	// Refill gpu's 1 MB bucket (1s at 1 MB/s) before measuring from a full bucket.
+	// Refill gpu's 10 MB bucket (1s at 10 MB/s) before measuring from a full bucket.
 	time.Sleep(1200 * time.Millisecond)
 
 	t.Run("upload past the burst is shaped", func(t *testing.T) {
