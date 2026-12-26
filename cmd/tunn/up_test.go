@@ -1161,9 +1161,9 @@ func freeNonEphemeralLoopbackPort() (string, bool) {
 	if _, err := fmt.Sscanf(strings.TrimSpace(string(raw)), "%d %d", &lo, &hi); err != nil || lo <= 0 || hi < lo {
 		return "", false
 	}
-	below := max(0, min(lo, 65536)-1024)
+	below := max(0, min(lo, 65535)-1024)
 	aboveStart := max(hi+1, 1024)
-	above := max(0, 65535-aboveStart+1)
+	above := max(0, 65534-aboveStart+1)
 	total := below + above
 	if total == 0 {
 		return "", false
@@ -1175,6 +1175,9 @@ func freeNonEphemeralLoopbackPort() (string, bool) {
 			port = 1024 + idx
 		} else {
 			port = aboveStart + (idx - below)
+		}
+		if port < 1 || port > 65534 {
+			continue
 		}
 		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 		if err == nil {
@@ -1190,13 +1193,27 @@ func freeLoopbackPort(t *testing.T) string {
 	if port, ok := freeNonEphemeralLoopbackPort(); ok {
 		return port
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for range 16 {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		ln.Close()
+		if port >= 1 && port <= 65534 {
+			return fmt.Sprintf("%d", port)
+		}
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	ln.Close()
-	return fmt.Sprintf("%d", port)
+	t.Fatalf("freeLoopbackPort: failed to allocate port in [1, 65534]")
+	return ""
+}
+
+func isBindAddrInUse(code int, log string) bool {
+	if code != exitErr {
+		return false
+	}
+	return strings.Contains(log, "bind: address already in use") ||
+		strings.Contains(log, "bind: Only one usage of each socket address")
 }
 
 func runDaemonRetryBind(t *testing.T, logPath string) (int, string, []byte) {
@@ -1219,7 +1236,7 @@ func runDaemonRetryBind(t *testing.T, logPath string) (int, string, []byte) {
 			attemptLog = string(data[offset:])
 		}
 		lastAttemptLog = attemptLog
-		if strings.Contains(attemptLog, "bind: address already in use") {
+		if isBindAddrInUse(code, attemptLog) {
 			continue
 		}
 		return code, errb.String(), data
