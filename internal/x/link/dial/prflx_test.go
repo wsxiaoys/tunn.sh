@@ -162,7 +162,12 @@ func (prflxPipeDuplex) CloseWrite() error { return nil }
 
 func TestRelayFirstRacePrflxCarryover(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// Relay wins instantly so dt's carryover clock starts at ~t=0. Once a
+	// PunchPing is observed, the 1-RTT prflx dial takes ~20-50ms, so 2s
+	// carryover gives >10x headroom; the prior flake was a dropped pre-arm
+	// 10ms ping burst (now retransmitted every 20ms), not the budget.
+	const carryover = 2 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), carryover+3*time.Second)
 	defer cancel()
 
 	key := testHostKey(t)
@@ -179,7 +184,7 @@ func TestRelayFirstRacePrflxCarryover(t *testing.T) {
 			Log:              io.Discard,
 			HeadStart:        10 * time.Millisecond,
 			WanWindow:        300 * time.Millisecond,
-			CarryoverTimeout: 2 * time.Second,
+			CarryoverTimeout: carryover,
 			startRelayFn: func(_ context.Context, ch chan<- *winner) {
 				ch <- &winner{kind: "relay", rw: prflxPipeDuplex{c1}}
 			},
@@ -224,10 +229,13 @@ func TestRelayFirstRacePrflxCarryover(t *testing.T) {
 
 	callerAddr := r.packetConn().LocalAddr().(*net.UDPAddr)
 	pingTarget := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: callerAddr.Port}
-	sendPingAndWaitPong(t, node.Sim, pingTarget, tok)
+	pingCtx, pingCancel := context.WithCancel(ctx)
+	defer pingCancel()
+	go sendPingUntilCancel(pingCtx, node.Sim, pingTarget, tok)
 
 	select {
 	case cw, ok := <-carry:
+		pingCancel()
 		if !ok || cw == nil {
 			t.Fatalf("carry closed without prflx winner (ok=%v)", ok)
 		}
@@ -235,7 +243,9 @@ func TestRelayFirstRacePrflxCarryover(t *testing.T) {
 		if cw.kind != "direct-wan" {
 			t.Fatalf("carry winner kind = %q, want direct-wan", cw.kind)
 		}
-	case <-time.After(3 * time.Second):
+	// +1s gives the tracker close/cancel a scheduling margin under -race load.
+	case <-time.After(carryover + time.Second):
+		pingCancel()
 		t.Fatal("timed out waiting for prflx carryover winner")
 	}
 }
