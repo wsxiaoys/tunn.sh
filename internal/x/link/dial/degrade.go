@@ -81,11 +81,18 @@ type directHealth struct {
 	suspectRTT   time.Duration
 	lossSuspect  bool
 	qconn        *quic.Conn
-	prevSent     uint64
-	prevLost     uint64
-	prevWinSent  uint64
-	prevWinLost  uint64
-	hasStats     bool
+	tr           *pathscore.DegradeTracker
+}
+
+func (h *directHealth) trackerLocked() *pathscore.DegradeTracker {
+	if h.tr == nil {
+		h.tr = pathscore.NewDegradeTracker(pathscore.DegradeConfig{
+			MinPackets:          DirectDegradeMinPackets,
+			LazyAnchor:          true,
+			CarryPrevWindowLoss: true,
+		})
+	}
+	return h.tr
 }
 
 func (r *runner) degradeCheckInterval() time.Duration {
@@ -141,6 +148,10 @@ func (r *runner) resetDirectHealth(qconn *quic.Conn, initialRTT time.Duration, r
 		stats = qconn.ConnectionStats()
 		hasStats = true
 	}
+	var baseline time.Duration
+	if !rttPending && initialRTT > 0 {
+		baseline = initialRTT
+	}
 	r.health.mu.Lock()
 	r.health.gen++
 	r.health.baseRTT = 0
@@ -151,19 +162,16 @@ func (r *runner) resetDirectHealth(qconn *quic.Conn, initialRTT time.Duration, r
 	r.health.suspectRTT = 0
 	r.health.lossSuspect = false
 	r.health.qconn = qconn
-	r.health.hasStats = hasStats
-	r.health.prevWinSent = 0
-	r.health.prevWinLost = 0
+	tr := r.health.trackerLocked()
 	if hasStats {
-		r.health.prevSent = stats.PacketsSent
-		r.health.prevLost = stats.PacketsLost
+		tr.Anchor(connStatsFromQUIC(stats), baseline)
 	} else {
-		r.health.prevSent = 0
-		r.health.prevLost = 0
+		tr.Reset()
 	}
-	if !rttPending && initialRTT > 0 {
-		r.health.baseRTT = initialRTT
-		r.health.lastRTT = initialRTT
+	if baseline > 0 {
+		tr.ObserveBaselineRTT(baseline)
+		r.health.baseRTT = tr.BaselineRTT()
+		r.health.lastRTT = baseline
 		r.health.lastSampleAt = r.clockNow()
 	}
 	r.health.mu.Unlock()
@@ -231,94 +239,55 @@ func (r *runner) clearSuspectLocked() {
 	r.health.suspect = false
 	r.health.suspectRTT = 0
 	r.health.lossSuspect = false
+	if r.health.tr != nil {
+		r.health.tr.ResetSuspect()
+	}
 }
 
-// evalStatsWindowLocked checks the live QUIC connection's cumulative packet
-// counters when at least DirectDegradeMinPackets packets have been sent since
-// the prior baseline. Because QUIC declares packet loss ~1 RTT/PTO after send,
-// it also checks the combined (previous + current) window when newly declared
-// losses arrive in a smaller follow-up tick. r.health.mu must be held.
-func (r *runner) evalStatsWindowLocked(curRTT time.Duration) (enough, lossBad bool, smoothedRTT, latestRTT time.Duration) {
+func (r *runner) recordDirectRTTLocked(rtt time.Duration) {
+	tr := r.health.trackerLocked()
+	tr.ObserveBaselineRTT(rtt)
+	r.health.baseRTT = tr.BaselineRTT()
+	r.health.lastRTT = rtt
+	r.health.lastSampleAt = r.clockNow()
+}
+
+// sampleConnStatsLocked delegates QUIC stats window, 2-window delayed-loss
+// carry, RTT baseline, and silent-blackhole evaluation to
+// pathscore.DegradeTracker. r.health.mu must be held.
+func (r *runner) sampleConnStatsLocked(stats pathscore.ConnStats, probeRTT time.Duration) pathscore.DegradeEval {
 	h := &r.health
-	if h.qconn == nil {
-		return false, false, 0, 0
+	tr := h.trackerLocked()
+	if probeRTT > stats.LatestRTT {
+		stats.LatestRTT = probeRTT
 	}
-	stats := h.qconn.ConnectionStats()
-	if !h.hasStats {
-		h.prevSent = stats.PacketsSent
-		h.prevLost = stats.PacketsLost
-		h.prevWinSent = 0
-		h.prevWinLost = 0
-		h.hasStats = true
-		return false, false, stats.SmoothedRTT, stats.LatestRTT
-	}
-	if stats.PacketsSent < h.prevSent {
-		h.prevSent = stats.PacketsSent
-		h.prevLost = stats.PacketsLost
-		h.prevWinSent = 0
-		h.prevWinLost = 0
-		h.lastLossRate = 0
-		return false, false, stats.SmoothedRTT, stats.LatestRTT
-	}
-	deltaSent := stats.PacketsSent - h.prevSent
-	var deltaLost uint64
-	if stats.PacketsLost > h.prevLost {
-		deltaLost = stats.PacketsLost - h.prevLost
-	}
-	evalRTT := max(curRTT, stats.SmoothedRTT, stats.LatestRTT)
-	isLossBad := func(lost, sent uint64) bool {
-		if sent == 0 {
-			return false
-		}
-		return pathscore.IsLossDegraded(float64(lost)/float64(sent), evalRTT)
-	}
-	if deltaSent < DirectDegradeMinPackets {
-		combSent := h.prevWinSent + deltaSent
-		if deltaLost > 0 && combSent >= DirectDegradeMinPackets && isLossBad(h.prevWinLost+deltaLost, combSent) {
-			h.lastLossRate = float64(h.prevWinLost+deltaLost) / float64(combSent)
-			h.prevSent = stats.PacketsSent
-			h.prevLost = stats.PacketsLost
-			h.prevWinSent = 0
-			h.prevWinLost = 0
-			return true, true, stats.SmoothedRTT, stats.LatestRTT
-		}
-		return false, false, stats.SmoothedRTT, stats.LatestRTT
-	}
-	rate := float64(deltaLost) / float64(deltaSent)
-	lossBad = isLossBad(deltaLost, deltaSent)
-	if h.prevWinSent > 0 && deltaLost > 0 {
-		combRate := float64(h.prevWinLost+deltaLost) / float64(h.prevWinSent+deltaSent)
-		if combRate > rate {
-			rate = combRate
-		}
-		if !lossBad {
-			lossBad = isLossBad(h.prevWinLost+deltaLost, h.prevWinSent+deltaSent)
-		}
-	}
-	h.lastLossRate = rate
-	h.prevSent = stats.PacketsSent
-	h.prevLost = stats.PacketsLost
-	if lossBad {
-		h.prevWinSent = 0
-		h.prevWinLost = 0
-	} else {
-		h.prevWinSent = deltaSent
-		h.prevWinLost = deltaLost
-	}
-	return true, lossBad, stats.SmoothedRTT, stats.LatestRTT
+	ev := tr.Sample(stats)
+	h.baseRTT = tr.BaselineRTT()
+	h.lastLossRate = ev.LossRate
+	return ev
 }
 
 func (r *runner) pollStatsLocked() {
+	r.pollStatsWithRTTLocked(0)
+}
+
+func (r *runner) pollStatsWithRTTLocked(probeRTT time.Duration) {
 	h := &r.health
-	enough, lossBad, smoothed, latest := r.evalStatsWindowLocked(h.lastRTT)
-	if !enough && h.qconn == nil {
+	if h.qconn == nil {
 		return
 	}
-	curRTT := max(h.lastRTT, smoothed, latest)
-	rttBad := isRTTSuspect(smoothed, h.baseRTT) || isRTTSuspect(latest, h.baseRTT)
-	if (enough && lossBad) || rttBad {
+	r.pollConnStatsLocked(connStatsFromQUIC(h.qconn.ConnectionStats()), probeRTT)
+}
+
+func (r *runner) pollConnStatsLocked(stats pathscore.ConnStats, probeRTT time.Duration) {
+	h := &r.health
+	ev := r.sampleConnStatsLocked(stats, probeRTT)
+	curRTT := max(h.lastRTT, stats.SmoothedRTT, stats.LatestRTT)
+	lossBad := ev.Evaluated && ev.LossDegraded
+	rttBad := isRTTSuspect(stats.SmoothedRTT, h.baseRTT) || isRTTSuspect(stats.LatestRTT, h.baseRTT)
+	if lossBad || rttBad {
 		h.suspect = true
-		if enough && lossBad {
+		if lossBad {
 			h.lossSuspect = true
 		}
 		if curRTT > h.suspectRTT {
@@ -334,11 +303,8 @@ func (r *runner) syncDirectConnLocked(qconn *quic.Conn) {
 	stats := qconn.ConnectionStats()
 	r.health.qconn = qconn
 	r.health.lastLossRate = 0
-	r.health.prevSent = stats.PacketsSent
-	r.health.prevLost = stats.PacketsLost
-	r.health.prevWinSent = 0
-	r.health.prevWinLost = 0
-	r.health.hasStats = true
+	tr := r.health.trackerLocked()
+	tr.Anchor(connStatsFromQUIC(stats), tr.BaselineRTT())
 }
 
 func (r *runner) observeDirectRTT(rtt time.Duration) {
@@ -358,18 +324,14 @@ func (r *runner) observeDirectRTT(rtt time.Duration) {
 	activeConn := r.currentHealthPipe().activeConn()
 	r.health.mu.Lock()
 	r.syncDirectConnLocked(activeConn)
-	if r.health.baseRTT <= 0 || rtt < r.health.baseRTT {
-		r.health.baseRTT = rtt
-	}
-	r.health.lastRTT = rtt
-	r.health.lastSampleAt = r.clockNow()
+	r.recordDirectRTTLocked(rtt)
 	if isRTTSuspect(rtt, r.health.baseRTT) {
 		r.health.suspect = true
 		if rtt > r.health.suspectRTT {
 			r.health.suspectRTT = rtt
 		}
 	}
-	r.pollStatsLocked()
+	r.pollStatsWithRTTLocked(rtt)
 	wake := r.health.suspect
 	r.health.mu.Unlock()
 	if wake {
@@ -451,17 +413,24 @@ func (r *runner) confirmPathDegradation(ctx context.Context, cl *resume.Client, 
 			return directDegradeInfo{}, true, false
 		}
 		r.syncDirectConnLocked(activeConn)
-		if r.health.baseRTT <= 0 || rtt < r.health.baseRTT {
-			r.health.baseRTT = rtt
-		}
-		r.health.lastRTT = rtt
-		r.health.lastSampleAt = r.clockNow()
-		baseRTT := r.health.baseRTT
+		r.recordDirectRTTLocked(rtt)
 
-		enough, lossBad, smoothed, latest := r.evalStatsWindowLocked(rtt)
-		rttSuspect := isRTTSuspect(rtt, baseRTT) || isRTTSuspect(smoothed, baseRTT) || isRTTSuspect(latest, baseRTT)
+		var (
+			ev      pathscore.DegradeEval
+			stats   quic.ConnectionStats
+			hasConn bool
+		)
+		if r.health.qconn != nil {
+			stats = r.health.qconn.ConnectionStats()
+			hasConn = true
+			ev = r.sampleConnStatsLocked(connStatsFromQUIC(stats), rtt)
+		}
+		baseRTT := r.health.baseRTT
+		enough := hasConn && ev.Evaluated
+		lossBad := enough && ev.LossDegraded
+		rttSuspect := isRTTSuspect(rtt, baseRTT) || isRTTSuspect(stats.SmoothedRTT, baseRTT) || isRTTSuspect(stats.LatestRTT, baseRTT)
 		if rttSuspect || lossBad {
-			effRTT := max(rtt, smoothed, latest)
+			effRTT := max(rtt, stats.SmoothedRTT, stats.LatestRTT)
 			if lossBad && suspectRTT > effRTT {
 				effRTT = suspectRTT
 			}
