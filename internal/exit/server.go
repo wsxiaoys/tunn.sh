@@ -92,6 +92,10 @@ type Server struct {
 	// and DNS cache TTL. Used by tests; production leaves it nil.
 	Now func() time.Time
 
+	// onUDPTargetRejected is an optional test hook invoked when udpNATManager
+	// drops a datagram whose target fails egress validation or DNS filtering.
+	onUDPTargetRejected func(target TargetAddr, err error)
+
 	activeUDPSessions atomic.Int64
 }
 

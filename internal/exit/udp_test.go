@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"io"
 	"net"
@@ -418,9 +419,12 @@ func TestUDPNATEchoFragmentationCtrlCloseAndGuard(t *testing.T) {
 
 	publicAddr := &net.UDPAddr{IP: net.IPv4(93, 184, 216, 34), Port: 5353}
 	var lastDst atomic.Pointer[net.UDPAddr]
+	var listenCalls atomic.Int32
+	rejectedTargets := make(chan error, 16)
 
 	srv := &Server{
 		ListenUDP: func() (net.PacketConn, error) {
+			listenCalls.Add(1)
 			pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 			if err != nil {
 				return nil, err
@@ -431,6 +435,12 @@ func TestUDPNATEchoFragmentationCtrlCloseAndGuard(t *testing.T) {
 				reportAddr: publicAddr,
 				onWrite:    func(dst *net.UDPAddr) { lastDst.Store(dst) },
 			}, nil
+		},
+		onUDPTargetRejected: func(_ TargetAddr, err error) {
+			select {
+			case rejectedTargets <- err:
+			default:
+			}
 		},
 	}
 
@@ -459,7 +469,7 @@ func TestUDPNATEchoFragmentationCtrlCloseAndGuard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenUDP: %v", err)
 	}
-	for _, bad := range []struct {
+	badTargets := []struct {
 		host string
 		port uint16
 	}{
@@ -473,14 +483,27 @@ func TestUDPNATEchoFragmentationCtrlCloseAndGuard(t *testing.T) {
 		{"224.0.0.1", 5353},
 		{"fe80::1%lo", 53},
 		{"93.184.216.34", 0}, // port 0 rejected
-	} {
+	}
+	for _, bad := range badTargets {
 		if err := uGuard.SendTo(bad.host, bad.port, []byte("blocked")); err != nil {
 			t.Fatalf("SendTo(%s:%d): %v", bad.host, bad.port, err)
 		}
 	}
-	time.Sleep(100 * time.Millisecond)
+	for i := range badTargets {
+		select {
+		case err := <-rejectedTargets:
+			if !errors.Is(err, ErrAddrNotAllowed) {
+				t.Fatalf("blocked target %d rejected with %v, want ErrAddrNotAllowed", i, err)
+			}
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for blocked target %d/%d rejection", i+1, len(badTargets))
+		}
+	}
 	if got := srv.ActiveUDPSessions(); got != 0 {
 		t.Fatalf("ActiveUDPSessions() after blocked targets = %d, want 0", got)
+	}
+	if got := listenCalls.Load(); got != 0 {
+		t.Fatalf("ListenUDP calls after blocked targets = %d, want 0", got)
 	}
 	_ = uGuard.Close()
 
@@ -639,6 +662,7 @@ func TestUDPDNSCacheAndIPv4Preference(t *testing.T) {
 	var lookups atomic.Int32
 	var lastDst atomic.Pointer[net.UDPAddr]
 	var privateDstWrites atomic.Int32
+	privateRejected := make(chan error, 1)
 	srv := &Server{
 		UDPDNSCacheTTL: 30 * time.Second,
 		Now:            nowFn,
@@ -669,6 +693,14 @@ func TestUDPDNSCacheAndIPv4Preference(t *testing.T) {
 				},
 			}, nil
 		},
+		onUDPTargetRejected: func(target TargetAddr, err error) {
+			if target.ATYP == AtypDomain && target.Domain == "private.example" {
+				select {
+				case privateRejected <- err:
+				default:
+				}
+			}
+		},
 	}
 
 	key := newTestSigner(t)
@@ -696,13 +728,17 @@ func TestUDPDNSCacheAndIPv4Preference(t *testing.T) {
 
 	// Domain resolving to private IP must be dropped silently (0 sockets).
 	_ = u.SendTo("private.example", 53, []byte("nope"))
-	eventually(t, 2*time.Second, "private.example DNS lookup", func() bool {
-		return lookups.Load() >= 1
-	})
-	// Negative assertion: lookups increments on LookupIP entry before
-	// resolveAndForwardAsync filters the result, so wait briefly for any
-	// erroneous post-lookup session creation or write to surface.
-	time.Sleep(30 * time.Millisecond)
+	select {
+	case err := <-privateRejected:
+		if !errors.Is(err, ErrAddrNotAllowed) {
+			t.Fatalf("private.example rejection err = %v, want ErrAddrNotAllowed", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for private.example async rejection")
+	}
+	if lookups.Load() < 1 {
+		t.Fatalf("lookups = %d, want >= 1", lookups.Load())
+	}
 	if srv.ActiveUDPSessions() != 0 {
 		t.Fatalf("ActiveUDPSessions() after private domain = %d, want 0", srv.ActiveUDPSessions())
 	}
@@ -752,8 +788,10 @@ func TestPreAuthDatagramsNotProcessed(t *testing.T) {
 	defer stopEcho()
 
 	var writes atomic.Int32
+	var listenCalls atomic.Int32
 	srv := &Server{
 		ListenUDP: func() (net.PacketConn, error) {
+			listenCalls.Add(1)
 			pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 			if err != nil {
 				return nil, err
@@ -766,15 +804,23 @@ func TestPreAuthDatagramsNotProcessed(t *testing.T) {
 		},
 	}
 
-	cc, _, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
+	authReached := make(chan struct{})
+	releaseAuth := make(chan struct{})
+	var authOnce, releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseAuth) }) }
+
+	cc, hostPub, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
 		return ServeOptions{
 			PrefaceTimeout: 5 * time.Second,
 			AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool {
+				authOnce.Do(func() { close(authReached) })
+				<-releaseAuth
 				return false // auth will fail
 			},
 		}
 	})
 	defer cleanup()
+	defer release()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -802,21 +848,47 @@ func TestPreAuthDatagramsNotProcessed(t *testing.T) {
 		t.Fatalf("SendDatagram(pre-auth): %v", err)
 	}
 
-	// Wait briefly while Stream 0 is still unauthenticated; node must NOT read or forward it.
-	time.Sleep(150 * time.Millisecond)
-	if srv.ActiveUDPSessions() != 0 || writes.Load() != 0 {
-		t.Fatalf("pre-auth datagram was processed: active=%d writes=%d", srv.ActiveUDPSessions(), writes.Load())
+	// Follow with an unauthorized Stream 0 auth proof as a deterministic QUIC
+	// barrier: once AuthAndRegister runs on the server, the preceding datagram
+	// has flushed while Stream 0 is still unauthenticated.
+	unauthKey := newTestSigner(t)
+	payload := BuildAuthPayload(hostPub, chal[2:])
+	sig, err := unauthKey.Sign(rand.Reader, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAuthProofs(st0, []authProof{{
+		PubKey: unauthKey.PublicKey().Marshal(),
+		Sig:    ssh.Marshal(sig),
+	}}); err != nil {
+		t.Fatal(err)
 	}
 
-	// Now fail auth and verify connection closes without ever processing the datagram.
-	_ = st0.Close()
+	select {
+	case <-authReached:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for server to reach AuthAndRegister")
+	}
+	if srv.ActiveUDPSessions() != 0 || writes.Load() != 0 || listenCalls.Load() != 0 {
+		t.Fatalf("pre-auth datagram was processed: active=%d writes=%d listens=%d", srv.ActiveUDPSessions(), writes.Load(), listenCalls.Load())
+	}
+
+	// Release auth to fail and verify connection closes without ever processing the datagram.
+	release()
+	var status [1]byte
+	if _, err := io.ReadFull(st0, status[:]); err != nil {
+		t.Fatalf("read auth failure status: %v", err)
+	}
+	if status[0] != StatusErrAuth {
+		t.Fatalf("auth status = 0x%02x, want StatusErrAuth (0x%02x)", status[0], StatusErrAuth)
+	}
 	select {
 	case <-cc.Context().Done():
 	case <-time.After(2 * time.Second):
-		t.Fatal("conn did not close after aborted auth")
+		t.Fatal("conn did not close after failed auth")
 	}
-	if srv.ActiveUDPSessions() != 0 || writes.Load() != 0 {
-		t.Fatalf("pre-auth datagram was processed on close: active=%d writes=%d", srv.ActiveUDPSessions(), writes.Load())
+	if srv.ActiveUDPSessions() != 0 || writes.Load() != 0 || listenCalls.Load() != 0 {
+		t.Fatalf("pre-auth datagram was processed on close: active=%d writes=%d listens=%d", srv.ActiveUDPSessions(), writes.Load(), listenCalls.Load())
 	}
 }
 

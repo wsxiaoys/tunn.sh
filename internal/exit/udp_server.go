@@ -147,6 +147,9 @@ func (m *udpNATManager) handleDatagram(ctx context.Context, raw []byte) {
 	// UDP sessions.
 	dstIP, resolved, err := m.resolveUDPTargetFast(ctx, target)
 	if err != nil {
+		if m.srv.onUDPTargetRejected != nil {
+			m.srv.onUDPTargetRejected(target, err)
+		}
 		return
 	}
 	if !resolved {
@@ -191,6 +194,9 @@ func (m *udpNATManager) resolveAndForwardAsync(ctx context.Context, sessionID ui
 
 		dstIP, err := m.resolveAndCacheDomain(ctx, target)
 		if err != nil {
+			if m.srv.onUDPTargetRejected != nil {
+				m.srv.onUDPTargetRejected(target, err)
+			}
 			return
 		}
 		m.forwardToSession(ctx, sessionID, dstIP, target.Port, payloadCopy)

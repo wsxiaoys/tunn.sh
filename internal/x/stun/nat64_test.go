@@ -19,10 +19,7 @@ func TestResolveDualNAT64(t *testing.T) {
 	}
 	t.Cleanup(netiface.SetNAT64ForTest(pfx))
 
-	origResolve := resolveUDPAddr
-	t.Cleanup(func() { resolveUDPAddr = origResolve })
-
-	resolveUDPAddr = func(ctx context.Context, network, address string) (*net.UDPAddr, error) {
+	r := resolver{resolveUDPAddr: func(ctx context.Context, network, address string) (*net.UDPAddr, error) {
 		switch {
 		case network == "udp4" && address == "stun-a.example:3478":
 			return &net.UDPAddr{IP: net.IPv4(198, 51, 100, 11), Port: 3478}, nil
@@ -41,9 +38,9 @@ func TestResolveDualNAT64(t *testing.T) {
 		default:
 			return resolveUDPAddrCtx(ctx, network, address)
 		}
-	}
+	}}
 
-	v4, _, err := ResolveDual(t.Context(), "192.0.2.10:3478", []string{
+	v4, _, err := r.resolveDual(t.Context(), "192.0.2.10:3478", []string{
 		"stun-a.example:3478",
 		"stun-dns64.example:3478",
 		"stun-native-v6.example:3478",
