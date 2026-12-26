@@ -17,6 +17,7 @@ import (
 	"tunn.sh/internal/exitroute"
 	"tunn.sh/internal/httprewrite"
 	"tunn.sh/internal/naming"
+	"tunn.sh/internal/proxyutil"
 )
 
 const (
@@ -113,8 +114,8 @@ type MixedServer struct {
 	transport      *http.Transport
 	udpIdleTimeout time.Duration
 
-	bypassMu            sync.RWMutex
-	bypassIPs           map[netip.Addr]struct{}
+	bypassIPs           *proxyutil.BypassIPSet
+	seedDone            <-chan struct{}
 	directUDPResolveSem chan struct{}
 
 	ctx    context.Context
@@ -161,7 +162,7 @@ func NewMixedServer(cfg MixedConfig) (*MixedServer, error) {
 		logw:                logw,
 		router:              router,
 		udpIdleTimeout:      udpIdle,
-		bypassIPs:           make(map[netip.Addr]struct{}),
+		bypassIPs:           proxyutil.NewBypassIPSet(cfg.ResolveDirect),
 		directUDPResolveSem: make(chan struct{}, maxDirectUDPResolves),
 		ctx:                 ctx,
 		cancel:              cancel,
@@ -173,12 +174,12 @@ func NewMixedServer(cfg MixedConfig) (*MixedServer, error) {
 	if len(cfg.DirectHosts) > 0 {
 		norm := make([]string, 0, len(cfg.DirectHosts))
 		for _, raw := range cfg.DirectHosts {
-			if h := normalizeDirectHost(raw); h != "" {
+			if h := proxyutil.NormalizeDirectHost(raw); h != "" {
 				norm = append(norm, h)
 			}
 		}
 		router.SetDirectHosts(norm)
-		s.seedDirectHosts(norm)
+		s.seedDone = s.bypassIPs.SeedHosts(ctx, cfg.DirectHosts)
 	}
 	s.transport = &http.Transport{
 		DialContext:        s.dialHTTPUpstream,
@@ -339,6 +340,9 @@ func (s *MixedServer) Close() error {
 	if s.closed {
 		s.mu.Unlock()
 		s.wg.Wait()
+		if s.seedDone != nil {
+			<-s.seedDone
+		}
 		return nil
 	}
 	s.closed = true
@@ -364,6 +368,9 @@ func (s *MixedServer) Close() error {
 	}
 	s.transport.CloseIdleConnections()
 	s.wg.Wait()
+	if s.seedDone != nil {
+		<-s.seedDone
+	}
 	return err
 }
 
@@ -432,35 +439,7 @@ func (s *MixedServer) isSelfTarget(host string, port uint16) bool {
 	if ln == nil {
 		return false
 	}
-	boundHost, boundPortStr, err := net.SplitHostPort(ln.Addr().String())
-	if err != nil {
-		return false
-	}
-	boundPort, err := strconv.ParseUint(boundPortStr, 10, 16)
-	if err != nil || uint16(boundPort) != port {
-		return false
-	}
-	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
-	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
-		h = h[1 : len(h)-1]
-	}
-	if h == "" {
-		return false
-	}
-	if h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.EqualFold(h, boundHost) {
-		return true
-	}
-	ip, err := netip.ParseAddr(h)
-	return err == nil && ip.Unmap().IsLoopback()
-}
-
-func normalizeDirectHost(raw string) string {
-	h := strings.TrimSpace(raw)
-	if hostOnly, _, err := net.SplitHostPort(h); err == nil {
-		h = hostOnly
-	}
-	h = stripBrackets(h)
-	return strings.ToLower(strings.TrimRight(h, "."))
+	return proxyutil.IsSelfTargetAddr(host, strconv.Itoa(int(port)), ln.Addr().String())
 }
 
 func stripBrackets(host string) string {
@@ -478,62 +457,14 @@ func (s *MixedServer) resolveDirect(ctx context.Context, host string) ([]netip.A
 	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 }
 
-func (s *MixedServer) seedDirectHosts(hosts []string) {
-	if len(hosts) == 0 {
-		return
-	}
-	var toResolve []string
-	seen := make(map[string]struct{}, len(hosts))
-	for _, raw := range hosts {
-		h := normalizeDirectHost(raw)
-		if h == "" {
-			continue
-		}
-		if ip, err := netip.ParseAddr(h); err == nil {
-			if ip.Zone() == "" {
-				s.AddBypassIP(ip)
-			}
-			continue
-		}
-		if _, dup := seen[h]; dup {
-			continue
-		}
-		seen[h] = struct{}{}
-		toResolve = append(toResolve, h)
-	}
-	if len(toResolve) == 0 || !s.tryAddWG() {
-		return
-	}
-	go func() {
-		defer s.wg.Done()
-		for _, host := range toResolve {
-			if s.ctx.Err() != nil {
-				return
-			}
-			rctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
-			addrs, err := s.resolveDirect(rctx, host)
-			cancel()
-			if err != nil {
-				continue
-			}
-			for _, ip := range addrs {
-				s.AddBypassIP(ip)
-			}
-		}
-	}()
-}
-
 // AddBypassIP adds ip to the server's always-direct bypass set so traffic to
 // tunnel endpoints (external AMP/peer relays, exit candidates) routes direct
 // instead of entering the exit tunnel.
 func (s *MixedServer) AddBypassIP(ip netip.Addr) {
-	if s == nil || !ip.IsValid() || ip.Zone() != "" {
+	if s == nil || s.bypassIPs == nil {
 		return
 	}
-	u := ip.Unmap()
-	s.bypassMu.Lock()
-	s.bypassIPs[u] = struct{}{}
-	s.bypassMu.Unlock()
+	s.bypassIPs.AddIP(ip)
 }
 
 // IsBypassIP reports whether ip is currently in the server's always-direct
@@ -549,18 +480,17 @@ func (s *MixedServer) IsBypassIP(ip netip.Addr) bool {
 			return true
 		}
 	}
-	s.bypassMu.RLock()
-	_, ok := s.bypassIPs[u]
-	s.bypassMu.RUnlock()
-	return ok
+	return s.bypassIPs != nil && s.bypassIPs.Contains(u)
 }
 
 func (s *MixedServer) shouldRouteDirect(host string) bool {
-	h := strings.TrimRight(stripBrackets(host), ".")
+	h := proxyutil.NormalizeHost(host)
 	if ip, err := netip.ParseAddr(h); err == nil && ip.Zone() == "" {
 		if s.IsBypassIP(ip) {
 			return true
 		}
+	} else if s.bypassIPs != nil && s.bypassIPs.ContainsHost(h) {
+		return true
 	}
 	return s.router.Match(h) == exitroute.ActionDirect
 }
@@ -605,34 +535,6 @@ func (s *MixedServer) dialHTTPUpstream(ctx context.Context, _, addr string) (net
 	return s.dialTarget(ctx, host, uint16(p))
 }
 
-type bufferedConn struct {
-	net.Conn
-	br *bufio.Reader
-}
-
-func (c *bufferedConn) Read(p []byte) (int, error) {
-	return c.br.Read(p)
-}
-
-func (c *bufferedConn) CloseWrite() error {
-	type closeWriter interface {
-		CloseWrite() error
-	}
-	if cw, ok := c.Conn.(closeWriter); ok {
-		return cw.CloseWrite()
-	}
-	return nil
-}
-
-func closeWrite(c net.Conn) {
-	type closeWriter interface {
-		CloseWrite() error
-	}
-	if cw, ok := c.(closeWriter); ok {
-		_ = cw.CloseWrite()
-	}
-}
-
 const mixedHalfCloseGrace = 5 * time.Second
 
 type tunnTunnelEntry struct {
@@ -665,6 +567,12 @@ func (s *MixedServer) RefreshTunnRewrite() {
 }
 
 func (s *MixedServer) spliceTunnel(conn net.Conn, br *bufio.Reader, upstream net.Conn, host string, port uint16) {
+	stop := context.AfterFunc(s.ctx, func() {
+		_ = conn.Close()
+		_ = upstream.Close()
+	})
+	defer stop()
+
 	if hasTunnSuffix(host) {
 		if node, ok := naming.ParseTunnHost(host); ok {
 			origHost := node + naming.TargetSuffix
@@ -685,35 +593,10 @@ func (s *MixedServer) spliceTunnel(conn net.Conn, br *bufio.Reader, upstream net
 				s.mu.Unlock()
 			}()
 			if rewrite {
-				stop := context.AfterFunc(s.ctx, func() {
-					_ = conn.Close()
-					_ = upstream.Close()
-				})
-				defer stop()
 				httprewrite.SpliceOrRewriteHTTPWithIdle(conn, br, upstream, origHost, strconv.Itoa(int(port)), mixedHalfCloseGrace)
 				return
 			}
 		}
 	}
-	spliceConns(s.ctx, &bufferedConn{Conn: conn, br: br}, upstream)
-}
-
-func spliceConns(ctx context.Context, client, upstream net.Conn) {
-	if ctx != nil {
-		stop := context.AfterFunc(ctx, func() {
-			_ = client.Close()
-			_ = upstream.Close()
-		})
-		defer stop()
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_, _ = io.Copy(upstream, client)
-		closeWrite(upstream)
-	}()
-	_, _ = io.Copy(client, upstream)
-	closeWrite(client)
-	_ = client.SetReadDeadline(time.Now().Add(mixedHalfCloseGrace))
-	<-done
+	httprewrite.Splice(&httprewrite.BufConn{Conn: conn, R: br}, nil, upstream, mixedHalfCloseGrace)
 }

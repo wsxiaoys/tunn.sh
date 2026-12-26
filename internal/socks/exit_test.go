@@ -3,6 +3,7 @@ package socks
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -810,4 +811,140 @@ func TestStartSharesExitDegradedRelaysLedger(t *testing.T) {
 	if got := shared.Excluded("tokyo-vps"); len(got) != 0 {
 		t.Fatalf("shared.Excluded after SetExit(\"\") = %v, want empty", got)
 	}
+}
+
+func TestDirectHostsAndBypassIPBypassExit(t *testing.T) {
+	t.Parallel()
+
+	signer := testSigner(t)
+	fn := startFakeNode(t, signer.PublicKey())
+	exitEchoAddr := startEcho(t)
+	directEchoAddr := startEcho(t)
+
+	relayResolvedIP := netip.MustParseAddr("198.51.100.10")
+	literalBypassIP := netip.MustParseAddr("198.51.100.99")
+	cidrMemberIP := netip.MustParseAddr("203.0.113.42")
+	dynamicBypassIP := netip.MustParseAddr("198.51.100.55")
+
+	sess := &fakeExitSession{backend: exitEchoAddr}
+	var (
+		mu          sync.Mutex
+		directCalls []string
+	)
+	resetCalls := func() {
+		mu.Lock()
+		directCalls = nil
+		mu.Unlock()
+		sess.mu.Lock()
+		sess.targets = nil
+		sess.mu.Unlock()
+	}
+	getCalls := func() ([]string, []string) {
+		mu.Lock()
+		d := append([]string(nil), directCalls...)
+		mu.Unlock()
+		return d, sess.dialed()
+	}
+
+	s, err := Start(Config{
+		Dialer:      noopDialer{},
+		Nodes:       []NodeEntry{{Name: "tokyo-vps", HostKey: fn.hostKeyLine}},
+		DirectHosts: []string{"relay.tunn.test:2222", "198.51.100.99", "203.0.113.0/24"},
+		ResolveDirect: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			if host == "relay.tunn.test" {
+				return []netip.Addr{relayResolvedIP}, nil
+			}
+			return nil, fmt.Errorf("unexpected lookup %q", host)
+		},
+		ExitDial: func(ctx context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+			return exit.DialResult{
+				Session:  sess,
+				PathKind: "direct-wan",
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	s.directDial = func(network, address string, timeout time.Duration) (net.Conn, error) {
+		mu.Lock()
+		directCalls = append(directCalls, address)
+		mu.Unlock()
+		return net.DialTimeout(network, directEchoAddr, timeout)
+	}
+
+	if _, err := s.SetExit(context.Background(), "tokyo-vps"); err != nil {
+		t.Fatalf("SetExit: %v", err)
+	}
+
+	// Literal IP and CIDR entries are seeded synchronously.
+	if !s.IsBypassIP(literalBypassIP) {
+		t.Fatalf("IsBypassIP(%s) = false, want true", literalBypassIP)
+	}
+	if !s.IsBypassIP(cidrMemberIP) {
+		t.Fatalf("IsBypassIP(%s) = false, want true", cidrMemberIP)
+	}
+
+	// Wait for async DirectHosts DNS seeding to populate relayResolvedIP.
+	deadline := time.Now().Add(2 * time.Second)
+	for !s.IsBypassIP(relayResolvedIP) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for async DirectHosts seeding of %s", relayResolvedIP)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Dynamic AddBypassIP adds endpoint IP at runtime.
+	s.AddBypassIP(dynamicBypassIP)
+	if !s.IsBypassIP(dynamicBypassIP) {
+		t.Fatalf("IsBypassIP(%s) = false after AddBypassIP", dynamicBypassIP)
+	}
+
+	dialAndCheck := func(host string, port int, wantDirect bool) {
+		t.Helper()
+		resetCalls()
+		c, m := greet(t, s.Addr(), methodUserPass)
+		defer c.Close()
+		if m != methodUserPass {
+			t.Fatalf("greet(%s): method = 0x%02x", host, m)
+		}
+		if st := authenticate(t, c, s.Username(), s.Password()); st != 0x00 {
+			t.Fatalf("auth(%s): status = 0x%02x", host, st)
+		}
+		if rep := connect(t, c, host, port); rep != repSuccess {
+			t.Fatalf("CONNECT %s:%d rep = 0x%02x, want 0x00", host, port, rep)
+		}
+		msg := "ping-" + host
+		if _, err := io.WriteString(c, msg); err != nil {
+			t.Fatalf("write %s: %v", host, err)
+		}
+		got := make([]byte, len(msg))
+		if _, err := io.ReadFull(c, got); err != nil {
+			t.Fatalf("read %s: %v", host, err)
+		}
+		dCalls, eCalls := getCalls()
+		if wantDirect {
+			if len(dCalls) != 1 || len(eCalls) != 0 {
+				t.Fatalf("%s:%d expected direct only, got direct=%v exit=%v", host, port, dCalls, eCalls)
+			}
+		} else {
+			if len(dCalls) != 0 || len(eCalls) != 1 {
+				t.Fatalf("%s:%d expected exit only, got direct=%v exit=%v", host, port, dCalls, eCalls)
+			}
+		}
+	}
+
+	// DirectHosts, resolved IPs, CIDRs, and AddBypassIP targets bypass exit.
+	dialAndCheck("relay.tunn.test", 443, true)
+	dialAndCheck(relayResolvedIP.String(), 443, true)
+	dialAndCheck(literalBypassIP.String(), 22, true)
+	dialAndCheck(cidrMemberIP.String(), 443, true)
+	dialAndCheck(dynamicBypassIP.String(), 443, true)
+	dialAndCheck("::ffff:"+dynamicBypassIP.String(), 443, true)
+
+	// Public non-bypassed targets still route through exit.
+	dialAndCheck("example.com", 443, false)
+	dialAndCheck("1.1.1.1", 443, false)
 }

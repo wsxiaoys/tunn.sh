@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"runtime"
 	"strconv"
@@ -943,5 +944,73 @@ func TestProxyResetClearsExitDegraded(t *testing.T) {
 	}
 	if excl := c.ExitDegradedRelays().Excluded("exit-box"); len(excl) != 0 {
 		t.Fatalf("ExitDegradedRelays after Logout = %v, want empty", excl)
+	}
+}
+
+func TestListenProxySeedsRelayDirectHostsAndBypassIP(t *testing.T) {
+	t.Parallel()
+	signer, _ := newEd25519Signer(t)
+
+	relayIP := netip.MustParseAddr("198.51.100.77")
+	ampIP := netip.MustParseAddr("203.0.113.88")
+
+	var (
+		mu         sync.Mutex
+		bypassSeen []netip.Addr
+	)
+	c, err := Open(context.Background(), Config{
+		Relay:  "relay.custom.test:2222",
+		Signer: signer,
+		ResolveDirect: func(ctx context.Context, host string) (netip.Addr, error) {
+			if host == "relay.custom.test" {
+				return relayIP, nil
+			}
+			return netip.Addr{}, fmt.Errorf("unexpected host %q", host)
+		},
+		OnBypassIP: func(ip netip.Addr) {
+			mu.Lock()
+			bypassSeen = append(bypassSeen, ip)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer c.Close()
+
+	p1, err := c.ListenProxy(context.Background(), "")
+	if err != nil {
+		t.Fatalf("ListenProxy p1: %v", err)
+	}
+	defer p1.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !p1.srv.IsBypassIP(relayIP) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for relay IP %s to seed into proxy bypass set", relayIP)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Dynamic OnBypassIP propagates both to Config.OnBypassIP and active proxies.
+	c.handleBypassIP(ampIP)
+	if !p1.srv.IsBypassIP(ampIP) {
+		t.Fatalf("p1.srv.IsBypassIP(%s) = false after handleBypassIP", ampIP)
+	}
+	mu.Lock()
+	gotSeen := append([]netip.Addr(nil), bypassSeen...)
+	mu.Unlock()
+	if len(gotSeen) != 1 || gotSeen[0] != ampIP {
+		t.Fatalf("Config.OnBypassIP received %v, want [%s]", gotSeen, ampIP)
+	}
+
+	// A proxy started after handleBypassIP immediately inherits recorded bypass IPs.
+	p2, err := c.ListenProxy(context.Background(), "")
+	if err != nil {
+		t.Fatalf("ListenProxy p2: %v", err)
+	}
+	defer p2.Close()
+	if !p2.srv.IsBypassIP(ampIP) {
+		t.Fatalf("p2.srv.IsBypassIP(%s) = false, want true (inherited)", ampIP)
 	}
 }
