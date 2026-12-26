@@ -150,6 +150,14 @@ func (h *Handler) SetEnabled(enabled bool) {
 // Enabled reports whether *.tunn forwarding is currently enabled.
 func (h *Handler) Enabled() bool { return h.enabled.Load() }
 
+// ActiveConns reports the number of active forwarded *.tunn connections.
+func (h *Handler) ActiveConns() int {
+	if h == nil || h.pool == nil {
+		return 0
+	}
+	return h.pool.activeConns()
+}
+
 // SetPACProxyAddr sets the loopback proxy address advertised by /proxy.pac
 // (e.g. "127.0.0.1:22880"). Safe to call concurrently with PAC requests.
 func (h *Handler) SetPACProxyAddr(proxyAddr string) {

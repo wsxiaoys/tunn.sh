@@ -89,7 +89,21 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 	exitClient := exit.NewClient(exitCfg)
 	defer exitClient.Close()
 
+	var localPrefsMu sync.Mutex
+	localPersistPrefs := func(mutate func(*prefs.Prefs)) error {
+		localPrefsMu.Lock()
+		defer localPrefsMu.Unlock()
+		dataDir := env.DataDir()
+		p, err := prefs.Load(dataDir)
+		if err != nil {
+			return err
+		}
+		mutate(&p)
+		return prefs.Save(dataDir, p)
+	}
+
 	rt := newUpRuntime(actualAddr, actualPort, exitClient, cfg, ring, logWriter, initialWebEnabled)
+	rt.persistPrefs = localPersistPrefs
 	secured := localSecurityMiddleware(actualPort, rt.buildMux())
 
 	proxyHandler, err := upNewProxyHandler(webproxy.Config{
@@ -385,17 +399,17 @@ type upRuntime struct {
 	proxy      *webproxy.Handler
 	shutdownCh chan struct{}
 
+	prefsMu      sync.Mutex
+	persistPrefs func(func(*prefs.Prefs)) error
+
 	webMu      sync.Mutex
 	webEnabled bool
 	pacResult  sysproxy.ApplyResult
 
-	exitOpMu           sync.Mutex
-	exitMu             sync.Mutex
-	exitEnabled        bool
-	exitNodes          []exitNodeInfo
-	exitNodesErr       string
-	exitNodesFetchedAt time.Time
-	exitNodesInFlight  *exitNodesFetchCall
+	exitOpMu    sync.Mutex
+	exitMu      sync.Mutex
+	exitEnabled bool
+	roomCache   *roomInfoCache
 
 	promptMu sync.Mutex
 	prompts  map[string]rewritePrompt
@@ -433,6 +447,21 @@ func newUpRuntime(
 		rt.logPath = daemonLogFilePath()
 	}
 	return rt
+}
+
+func (rt *upRuntime) updatePrefs(mutate func(*prefs.Prefs)) error {
+	if rt.persistPrefs != nil {
+		return rt.persistPrefs(mutate)
+	}
+	rt.prefsMu.Lock()
+	defer rt.prefsMu.Unlock()
+	dataDir := env.DataDir()
+	p, err := prefs.Load(dataDir)
+	if err != nil {
+		return err
+	}
+	mutate(&p)
+	return prefs.Save(dataDir, p)
 }
 
 func (rt *upRuntime) applyInitialPAC() {

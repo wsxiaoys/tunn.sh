@@ -48,8 +48,11 @@ const (
 	windowsSystemDeviceErr = "device/PAC cannot be enabled under a Windows --system (S4U) service; re-run `tunn connect --session` or install as a non-elevated logon task"
 	noPanelDeviceErr       = "device/PAC cannot be enabled when the daemon is running with --no-panel"
 	panelUnavailableErr    = "device/PAC cannot be enabled because the panel port was unavailable at daemon startup; restart the daemon with an available --port"
-	roomRolesCacheTTL      = 30 * time.Second
 )
+
+// nodeStopTimeout bounds how long stopNodeLocked waits for the cancelled Node
+// goroutine to exit before proceeding. Var so unit tests can shrink it.
+var nodeStopTimeout = 5 * time.Second
 
 // daemonSupervisorConfig configures the unified `tunn _daemon` supervisor.
 type daemonSupervisorConfig struct {
@@ -123,12 +126,9 @@ type daemonSupervisor struct {
 	sigCancel   context.CancelFunc
 	sigDone     chan struct{}
 
-	// Cached room roles from `ssh <relay> info --json` (fail-open when nil).
-	rolesMu        sync.Mutex
-	roomRoles      *roomRoles
-	rolesRelay     string
-	rolesFetchedAt time.Time
-	rolesInFlight  bool
+	// Unified room info cache from `ssh <relay> info --json` (shared with
+	// upRuntime so status roles and exit/topology peers ride one poll).
+	roomCache *roomInfoCache
 
 	// Fatal/exit propagation when Node exits on its own with Device stopped.
 	exitCodeMu sync.Mutex
@@ -218,6 +218,8 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		sigGrace:     newResumeGraceSignal(stderr),
 	}
 	defer d.sigGrace.Stop()
+
+	d.roomCache = newRoomInfoCache(d.shutdownCh, d.effectiveRelay)
 
 	d.pingRT = &upRuntime{
 		relay:        d.effectiveRelay(),
@@ -481,6 +483,16 @@ func (d *daemonSupervisor) buildNodeConfig(applyOverrides bool) node.Config {
 	cfg.SkipDaemonLock = true
 	cfg.SignalOpener = d.signalOpener
 	cfg.Log = d.nodeLog
+	cfg.BusyCheck = d.isDeviceBusy
+	if d.cfg.PanelPortSet && d.cfg.PanelPortOverride > 0 {
+		cfg.ExtraDaemonArgs = append(cfg.ExtraDaemonArgs, "--port", strconv.Itoa(d.cfg.PanelPortOverride))
+	}
+	if d.cfg.NoPanel {
+		cfg.ExtraDaemonArgs = append(cfg.ExtraDaemonArgs, "--no-panel")
+	}
+	if d.cfg.LogPath != "" {
+		cfg.ExtraDaemonArgs = append(cfg.ExtraDaemonArgs, "--log", d.cfg.LogPath)
+	}
 	cfg.OnDirectListener = func(l *listener.Listener) {
 		d.sigGrace.attach(l)
 	}
@@ -528,6 +540,7 @@ func (d *daemonSupervisor) startNodeLocked(applyOverrides bool) {
 		if d.nodeDone == nodeDone {
 			d.nodeRunning = false
 			d.nodeCancel = nil
+			d.nodeDone = nil
 		}
 		d.nodeMu.Unlock()
 		d.syncSignalMux()
@@ -577,15 +590,23 @@ func (d *daemonSupervisor) stopNodeLocked() {
 	}
 	cancel := d.nodeCancel
 	done := d.nodeDone
+	d.nodeRunning = false
+	d.nodeCancel = nil
+	d.nodeDone = nil
 	d.nodeMu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
 	if done != nil {
+		timeout := nodeStopTimeout
+		if timeout <= 0 {
+			timeout = 5 * time.Second
+		}
 		select {
 		case <-done:
-		case <-time.After(5 * time.Second):
+		case <-time.After(timeout):
+			fmt.Fprintf(d.nodeLog, "node shutdown timed out after %s; proceeding\n", timeout)
 		}
 	}
 	d.syncSignalMux()
@@ -622,6 +643,29 @@ func (d *daemonSupervisor) activeProxyHandler() *webproxy.Handler {
 		return nil
 	}
 	return d.devProxy
+}
+
+func (d *daemonSupervisor) isDeviceBusy() bool {
+	d.devMu.Lock()
+	if !d.devRunning {
+		d.devMu.Unlock()
+		return false
+	}
+	exitSrv := d.devExitSrv
+	exitClient := d.devExitClient
+	proxy := d.devProxy
+	d.devMu.Unlock()
+
+	if exitSrv != nil && exitSrv.ActiveConns() > 0 {
+		return true
+	}
+	if exitClient != nil && exitClient.ActiveStreams() > 0 {
+		return true
+	}
+	if proxy != nil && proxy.ActiveConns() > 0 {
+		return true
+	}
+	return false
 }
 
 func (d *daemonSupervisor) startDevice() error {
@@ -668,6 +712,8 @@ func (d *daemonSupervisor) startDevice() error {
 		Relay:   relay,
 		LogPath: d.logPath,
 	}, d.ring, d.deviceLog, initialPrefs.Web.Enabled)
+	rt.persistPrefs = d.persistPrefs
+	rt.roomCache = d.roomCache
 
 	proxyHandler, err := upNewProxyHandler(webproxy.Config{
 		Addr:           actualAddr,
@@ -935,63 +981,11 @@ func (d *daemonSupervisor) buildMux() *http.ServeMux {
 }
 
 func (d *daemonSupervisor) cachedRoomRoles() *roomRoles {
-	relay := d.effectiveRelay()
-
-	d.rolesMu.Lock()
-	var cp *roomRoles
-	relayChanged := d.rolesRelay != relay
-	if !relayChanged && d.roomRoles != nil {
-		r := *d.roomRoles
-		cp = &r
-	}
-	stale := relayChanged || d.rolesFetchedAt.IsZero() || time.Since(d.rolesFetchedAt) >= roomRolesCacheTTL
-	d.rolesMu.Unlock()
-
-	if stale {
-		d.refreshRoomRolesAsync()
-	}
-	return cp
+	return d.roomCache.cachedRoles(d.ctx, d.effectiveRelay())
 }
 
 func (d *daemonSupervisor) refreshRoomRolesAsync() {
-	if d.ctx.Err() != nil {
-		return
-	}
-	relay := d.effectiveRelay()
-
-	d.rolesMu.Lock()
-	if d.rolesInFlight {
-		d.rolesMu.Unlock()
-		return
-	}
-	d.rolesInFlight = true
-	d.rolesMu.Unlock()
-
-	fetchFn := upFetchRoomRoles
-	go func() {
-		defer func() {
-			d.rolesMu.Lock()
-			d.rolesInFlight = false
-			d.rolesMu.Unlock()
-		}()
-		if d.ctx.Err() != nil {
-			return
-		}
-		roles, err := fetchFn(d.ctx, relay)
-		if d.effectiveRelay() != relay {
-			return
-		}
-		d.rolesMu.Lock()
-		d.rolesRelay = relay
-		d.rolesFetchedAt = time.Now()
-		if err == nil && roles != nil {
-			cp := *roles
-			d.roomRoles = &cp
-		} else {
-			d.roomRoles = nil
-		}
-		d.rolesMu.Unlock()
-	}()
+	d.roomCache.refreshAsync(d.ctx, d.effectiveRelay())
 }
 
 func (d *daemonSupervisor) buildStatusReport() statusReport {
@@ -1090,12 +1084,17 @@ func (d *daemonSupervisor) handleDeviceExit(w http.ResponseWriter, r *http.Reque
 	if rt == nil {
 		switch r.Method {
 		case http.MethodGet:
+			refresh := r.URL.Query().Get("refresh")
+			force := refresh == "1" || strings.EqualFold(refresh, "true")
+			nodes, nodesErr := d.roomCache.refreshNodes(r.Context(), d.effectiveRelay(), force)
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(exitStatus{
-				Enabled: false,
-				Status:  "idle",
+				Enabled:         false,
+				Status:          "idle",
+				Nodes:           nodes,
+				NodesFetchError: nodesErr,
 			})
 			return
 		case http.MethodPost:

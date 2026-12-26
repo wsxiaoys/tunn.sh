@@ -377,6 +377,18 @@ func (s *MixedServer) tryAddWG() bool {
 	return true
 }
 
+// ActiveConns reports the number of live TCP connections and SOCKS5 UDP
+// associations currently being proxied through this MixedServer.
+func (s *MixedServer) ActiveConns() int {
+	s.mu.Lock()
+	n := len(s.conns)
+	s.mu.Unlock()
+	s.udpMu.Lock()
+	n += len(s.udpAssocs)
+	s.udpMu.Unlock()
+	return n
+}
+
 func (s *MixedServer) trackConn(c net.Conn) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()

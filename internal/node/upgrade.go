@@ -58,12 +58,30 @@ func (s *innerServer) busySessions() (int, time.Time) {
 			}
 		}
 	}
+	for _, tr := range s.exitInbound {
+		n++
+		t := tr.updatedAt
+		if t.IsZero() {
+			t = tr.startedAt
+		}
+		if t.IsZero() {
+			t = now
+		}
+		if t.After(last) {
+			last = t
+		}
+	}
+	busyCheck := s.busyCheck
 	s.mu.RUnlock()
 	if c, t := s.direct.BusyResumeSessions(q); c > 0 {
 		n += c
 		if t.After(last) {
 			last = t
 		}
+	}
+	if busyCheck != nil && busyCheck() {
+		n++
+		last = now
 	}
 	return n, last
 }

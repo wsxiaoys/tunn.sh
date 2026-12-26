@@ -265,11 +265,24 @@ func installWindowsDaemon(cfg Config, spec usersvc.Spec, opt usersvc.Options, lo
 	return InstallResult{Path: path, System: systemTask}, true, nil
 }
 
+func hasArgFlag(argv []string, flagName string) bool {
+	prefix := flagName + "="
+	for _, a := range argv {
+		if a == flagName || strings.HasPrefix(a, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func windowsDaemonSpec(spec usersvc.Spec, systemTask bool) usersvc.Spec {
 	winSpec := spec
 	winSpec.UnitName = windowsTaskName
 	winSpec.System = systemTask
-	winSpec.Argv = append(append([]string(nil), spec.Argv...), "--log", spec.LogPath)
+	winSpec.Argv = append([]string(nil), spec.Argv...)
+	if !hasArgFlag(winSpec.Argv, "--log") {
+		winSpec.Argv = append(winSpec.Argv, "--log", spec.LogPath)
+	}
 	return winSpec
 }
 
@@ -854,6 +867,9 @@ func daemonArgs(cfg Config, bin string) []string {
 	}
 	if cfg.NoMDNS {
 		args = append(args, "--mdns=false")
+	}
+	if len(cfg.ExtraDaemonArgs) > 0 {
+		args = append(args, cfg.ExtraDaemonArgs...)
 	}
 	return args
 }

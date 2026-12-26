@@ -104,6 +104,17 @@ type Config struct {
 	// acquire or release daemon.pid itself.
 	SkipDaemonLock bool
 
+	// BusyCheck, when non-nil, is consulted during self-upgrade idle checks.
+	// Returning true defers self-upgrade (e.g. while the unified daemon's Device
+	// subsystem has active Exit or proxy sessions).
+	BusyCheck func() bool
+
+	// ExtraDaemonArgs holds additional CLI flags appended to the `tunn _daemon`
+	// argv constructed by daemonArgs (used by the unified daemon supervisor to
+	// preserve supervisor flags such as --port, --no-panel, and --log across
+	// self-upgrade re-exec).
+	ExtraDaemonArgs []string
+
 	// hooks injects test seams without mutating package-level state. Nil in
 	// production; every accessor on *nodeHooks is nil-safe.
 	hooks *nodeHooks
@@ -323,6 +334,7 @@ func Run(ctx context.Context, cfg Config) error {
 	srv.ctx = ctx
 	srv.log = cfg.Log
 	srv.status = status
+	srv.busyCheck = cfg.BusyCheck
 
 	// Bind the direct listener (and session-resume manager) once for the
 	// process lifetime, before dialing the relay, so the candidate port is
