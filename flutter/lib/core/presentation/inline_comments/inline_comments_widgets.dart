@@ -2,9 +2,9 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/domain/inline_comment.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 
 /// Thumb-reachable floating pill that opens the inline comment composer without
 /// consuming bottom bar height.
@@ -748,7 +748,7 @@ class _ScreenshotThumbnail extends StatelessWidget {
 }
 
 /// Google Docs / Figma-style floating inline comment composer anchored over the
-/// bottom of Dev Preview, File Viewer, or Git Diff Viewer.
+/// bottom of Browser, File Viewer, or Git Diff Viewer.
 class TerminalInlineCommentPopover extends StatelessWidget {
   const TerminalInlineCommentPopover({
     required this.draft,

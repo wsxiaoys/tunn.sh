@@ -1,39 +1,38 @@
 import 'dart:collection';
 
-/// Default global cap on the number of hidden (parked) native Dev Preview
+/// Default global cap on the number of hidden (parked) native browser
 /// WebViews kept alive across all nodes and sessions.
-const int devPreviewViewPoolCap = 15;
+const int browserViewPoolCap = 15;
 
 /// Callback invoked when the pool evicts or explicitly releases a single
-/// parked native Dev Preview view identified by [tabId].
-typedef DevPreviewReleaseView = Future<void> Function(String tabId);
+/// parked native browser view identified by [tabId].
+typedef BrowserViewPoolReleaseView = Future<void> Function(String tabId);
 
-/// Callback invoked when the pool flushes every parked native Dev Preview view
+/// Callback invoked when the pool flushes every parked native browser view
 /// (e.g. room disconnect / close-all).
-typedef DevPreviewReleaseAllViews = Future<void> Function();
+typedef BrowserViewPoolReleaseAllViews = Future<void> Function();
 
-/// Pure-Dart LRU eviction policy for the in-terminal Dev Preview keep-alive
-/// view pool.
+/// Pure-Dart LRU eviction policy for the native browser keep-alive view pool.
 ///
 /// The native platform owns the parked WebView instances keyed by `tabId`,
-/// while this class owns the global cap ([devPreviewViewPoolCap]) and exact
+/// while this class owns the global cap ([browserViewPoolCap]) and exact
 /// LRU order:
-/// - Visible previews are never eviction candidates.
-/// - Hidden previews enter the LRU order at the newest end; when the hidden
-///   count exceeds [cap], the oldest hidden preview is released via
+/// - Visible views are never eviction candidates.
+/// - Hidden views enter the LRU order at the newest end; when the hidden
+///   count exceeds [cap], the oldest hidden view is released via
 ///   [releaseView] without touching any Dart tab or floating-window state.
 /// - Dead-view notifications from the native side are tracked until consumed
 ///   on the next reopen via [takeViewDead].
-class DevPreviewViewPool {
-  DevPreviewViewPool({
+class BrowserViewPool {
+  BrowserViewPool({
     required this._releaseView,
     this._releaseAllViews,
-    int cap = devPreviewViewPoolCap,
+    int cap = browserViewPoolCap,
   }) : assert(cap > 0, 'cap must be positive'),
        _cap = cap;
 
-  final DevPreviewReleaseView _releaseView;
-  final DevPreviewReleaseAllViews? _releaseAllViews;
+  final BrowserViewPoolReleaseView _releaseView;
+  final BrowserViewPoolReleaseAllViews? _releaseAllViews;
   final int _cap;
 
   final Set<String> _visible = <String>{};
@@ -42,7 +41,7 @@ class DevPreviewViewPool {
 
   int get cap => _cap;
 
-  /// How many HIDDEN preview views are parked right now.
+  /// How many HIDDEN browser views are parked right now.
   int get hiddenCount => _hidden.length;
 
   /// Hidden tab ids, oldest first (test/debug seam).
@@ -54,17 +53,17 @@ class DevPreviewViewPool {
 
   bool isDead(String tabId) => _dead.contains(tabId);
 
-  /// The preview for [tabId] is on screen: it leaves the LRU order and is never
+  /// The view for [tabId] is on screen: it leaves the LRU order and is never
   /// a release candidate.
   void markVisible(String tabId) {
     _hidden.remove(tabId);
     _visible.add(tabId);
   }
 
-  /// The preview for [tabId] stopped being on screen (route closed / minimize /
+  /// The view for [tabId] stopped being on screen (route closed / minimize /
   /// node switch / Room round-trip): it enters the LRU order at the newest end,
   /// and if that pushes the hidden population past [cap] the OLDEST hidden
-  /// preview is released via the injected callback (and only that callback).
+  /// view is released via the injected callback (and only that callback).
   /// Returns after the release completes.
   Future<void> markHidden(String tabId) async {
     _visible.remove(tabId);

@@ -3,7 +3,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
+import 'package:tunn_app/core/domain/inline_comment.dart';
 
 /// Builder override for rendering a downloaded video file in
 /// [TerminalFileViewer], primarily for tests and golden checks.

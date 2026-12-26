@@ -1,8 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_inline_comments.dart';
+import 'package:tunn_app/core/domain/inline_comment.dart';
+import 'package:tunn_app/core/presentation/inline_comments/inline_comments_widgets.dart';
 
 void main() {
   const sampleComment = TerminalInlineComment(

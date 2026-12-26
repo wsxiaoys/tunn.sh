@@ -1,5 +1,5 @@
 import 'package:flutter/foundation.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
+import 'package:tunn_app/core/domain/inline_comment.dart';
 
 /// Which horizontal edge of the terminal viewport the floating bubble docks to.
 enum TerminalFloatingDockEdge { left, right }

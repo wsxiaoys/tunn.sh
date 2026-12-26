@@ -5,12 +5,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
+import 'package:tunn_app/core/domain/inline_comment.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_compose_input_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_inline_comments.dart';
+import 'package:tunn_app/core/presentation/inline_comments/inline_comments_widgets.dart';
 import 'package:vt/vt.dart';
 
 import '../../support/terminal_doubles.dart';

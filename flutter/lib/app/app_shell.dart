@@ -3,8 +3,9 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/app/app_resume_coordinator.dart';
-import 'package:tunn_app/app/dev_preview_view_pool_channel.dart';
+import 'package:tunn_app/app/browser_view_pool_channel.dart';
 import 'package:tunn_app/app/dial_recorder_feedback.dart';
+import 'package:tunn_app/app/floating_browser_coordinator.dart';
 import 'package:tunn_app/app/inbox_coordinator.dart';
 import 'package:tunn_app/app/room_watch_coordinator.dart';
 import 'package:tunn_app/app/share_to_agent_coordinator.dart';
@@ -14,7 +15,7 @@ import 'package:tunn_app/app/socks_sync_coordinator.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/demo_mode.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
-import 'package:tunn_app/core/domain/dev_preview_view_pool.dart';
+import 'package:tunn_app/core/domain/browser_view_pool.dart';
 import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
 import 'package:tunn_app/core/platform/share_handoff_service.dart';
@@ -27,7 +28,6 @@ import 'package:tunn_app/features/alerts/presentation/in_app_alert_banner.dart';
 import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/browser/domain/browser_storage.dart';
-import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_hub_sheet.dart';
@@ -63,19 +63,15 @@ import 'package:tunn_app/features/room/presentation/room_management_controller.d
 import 'package:tunn_app/features/room/presentation/room_page.dart';
 import 'package:tunn_app/features/sftp/data/demo_sftp_repository.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
-import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart' show SftpUploadFile;
 import 'package:tunn_app/features/terminal/data/demo_ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/blocked_agent_target.dart';
 import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_upload_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_float_route.dart';
-import 'package:vt/vt.dart' show VtKey;
 
 part 'app_shell_alerts.dart';
 part 'app_shell_inbox.dart';
@@ -319,8 +315,6 @@ class AppShell extends StatefulWidget {
 class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   bool _terminalPageOpen = false;
   bool _browserPageOpen = false;
-  bool _sendingBrowserComments = false;
-  TerminalSendCommentsPrompt? _terminalCommentSender;
   bool _webHubSheetOpen = false;
   bool _demoPageOpen = false;
   bool _roomInfoPageOpen = false;
@@ -348,33 +342,33 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         disposeOwned: (store) => store.dispose(),
       );
 
-  DevPreviewViewPoolChannel? _ownedDevPreviewPoolChannel;
+  BrowserViewPoolChannel? _ownedBrowserViewPoolChannel;
 
   late final _OwnedSlot<BrowserWorkspaceController> _browserWorkspaceSlot =
       _OwnedSlot<BrowserWorkspaceController>(
         create: () {
-          late final DevPreviewViewPool pool;
-          final channel = DevPreviewViewPoolChannel(
+          late final BrowserViewPool pool;
+          final channel = BrowserViewPoolChannel(
             onViewDead: (tabId) => pool.markViewDead(tabId),
           );
-          pool = DevPreviewViewPool(
+          pool = BrowserViewPool(
             releaseView: channel.releaseView,
             releaseAllViews: channel.releaseAllViews,
           );
-          _ownedDevPreviewPoolChannel = channel;
+          _ownedBrowserViewPoolChannel = channel;
           return BrowserWorkspaceController(
             startProxy: () => _socksSyncCoordinator.ensureProxy(),
             socksProxy: widget.deps.socksProxy,
             buildVpnStartConfig: (exitNode) =>
                 _socksSyncCoordinator.buildVpnStartConfig(exitNode),
             storage: widget.browserStorage,
-            devPreviewViews: pool,
+            browserViews: pool,
           );
         },
         disposeOwned: (workspace) {
           workspace.dispose();
-          _ownedDevPreviewPoolChannel?.dispose();
-          _ownedDevPreviewPoolChannel = null;
+          _ownedBrowserViewPoolChannel?.dispose();
+          _ownedBrowserViewPoolChannel = null;
         },
       );
 
@@ -444,6 +438,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   late final InboxCoordinator _inboxCoordinator;
   late final ShellNavigationCoordinator _navigationCoordinator;
   late final ShareToAgentCoordinator _shareCoordinator;
+  late final FloatingBrowserCoordinator _floatingBrowserCoordinator;
   RoomManagementController? _managementController;
   late final ShareHandoffService _defaultShareHandoffService =
       PlatformShareHandoffService();
@@ -587,8 +582,17 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     });
     widget.roomController.addListener(_onRoomControllerChanged);
     widget.workspaceController.addListener(_onWorkspaceControllerChanged);
-    widget.workspaceController.floatingWindows.addEvictionListener(
-      _onFloatingItemEvicted,
+    _floatingBrowserCoordinator = FloatingBrowserCoordinator(
+      browserWorkspace: _browserWorkspace,
+      workspaceController: widget.workspaceController,
+      sftpRepository: widget.sftpRepository,
+      isMounted: () => mounted,
+      showToast: (message) {
+        if (mounted) {
+          showTunnToast(context, message);
+        }
+      },
+      clock: widget.deps.clock,
     );
     _inboxCoordinator.addListener(_syncBlockedTargets);
     _inboxCoordinator.addListener(_syncTerminalBackTooltip);
@@ -666,6 +670,12 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       themeController: widget.themeController,
       clock: widget.deps.clock,
     );
+    _floatingBrowserCoordinator.update(
+      browserWorkspace: _browserWorkspace,
+      workspaceController: widget.workspaceController,
+      sftpRepository: widget.sftpRepository,
+      clock: widget.deps.clock,
+    );
 
     if (oldWidget.roomController != widget.roomController ||
         oldWidget.deps.inboxRepository != widget.deps.inboxRepository) {
@@ -707,14 +717,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       oldWidget.workspaceController.removeListener(
         _onWorkspaceControllerChanged,
       );
-      oldWidget.workspaceController.floatingWindows.removeEvictionListener(
-        _onFloatingItemEvicted,
-      );
       _attachWorkspaceTabCloseHooks(widget.workspaceController);
       widget.workspaceController.addListener(_onWorkspaceControllerChanged);
-      widget.workspaceController.floatingWindows.addEvictionListener(
-        _onFloatingItemEvicted,
-      );
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
           _syncLiveNodeAgents(force: true);
@@ -827,18 +831,23 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     widget.roomController.removeListener(_onRoomControllerChanged);
     widget.workspaceController.setTabCloseHooks();
     widget.workspaceController.removeListener(_onWorkspaceControllerChanged);
-    widget.workspaceController.floatingWindows.removeEvictionListener(
-      _onFloatingItemEvicted,
-    );
     final workspace = _browserWorkspace;
+    final floatingWindows = widget.workspaceController.floatingWindows;
     final browserRoute = _browserRoute;
     final floatingNodeId = _activeFloatingBrowserNodeId;
     if (_browserPageOpen && floatingNodeId != null) {
       scheduleMicrotask(() {
         if (browserRoute != null && browserRoute.isActive) return;
-        unawaited(_cleanupUnfloatedBrowserTabs(workspace, floatingNodeId));
+        if (workspace.isDisposed) return;
+        unawaited(
+          workspace.rootTabState.closeUnfloatedTabsForNode(
+            floatingNodeId,
+            keepTabIds: floatingWindows.floatedBrowserTabIds(),
+          ),
+        );
       });
     }
+    _floatingBrowserCoordinator.dispose();
     _socksSyncSlot.dispose();
     _browserWorkspaceSlot.dispose();
     super.dispose();
@@ -897,14 +906,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _dismissWatchedTargetAlert();
     _inboxCoordinator.maybeAutoReadViewedTab();
     _syncBlockedTargets();
-  }
-
-  void _onFloatingItemEvicted(TerminalFloatingItem item) {
-    final tabId = item.browserTabId;
-    if (!item.isBrowser || tabId == null || tabId.isEmpty) {
-      return;
-    }
-    unawaited(_browserWorkspace.closeFloatingTab(tabId));
   }
 
   void _onRoomControllerChanged() {

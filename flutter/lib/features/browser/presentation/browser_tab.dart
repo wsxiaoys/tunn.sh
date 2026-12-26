@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
+import 'package:tunn_app/core/domain/inline_comment.dart';
 
 /// One open tab in the room Browser: a web-view driver plus the address the
 /// user last submitted, with a live view of the driver's navigation state.
@@ -249,31 +249,11 @@ class BrowserTab extends ChangeNotifier {
   /// when the list changed.
   void setComments(List<TerminalInlineComment> comments) {
     final next = List<TerminalInlineComment>.unmodifiable(comments);
-    if (_commentsEqual(_comments, next)) {
+    if (listEquals(_comments, next)) {
       return;
     }
     _comments = next;
     notifyListeners();
-  }
-
-  static bool _commentsEqual(
-    List<TerminalInlineComment> a,
-    List<TerminalInlineComment> b,
-  ) {
-    if (a.length != b.length) {
-      return false;
-    }
-    for (var i = 0; i < a.length; i++) {
-      if (a[i].id != b[i].id ||
-          a[i].kind != b[i].kind ||
-          a[i].targetLabel != b[i].targetLabel ||
-          a[i].anchor != b[i].anchor ||
-          a[i].comment != b[i].comment ||
-          !listEquals(a[i].screenshotBytes, b[i].screenshotBytes)) {
-        return false;
-      }
-    }
-    return true;
   }
 
   double _pageZoom = defaultPageZoom;

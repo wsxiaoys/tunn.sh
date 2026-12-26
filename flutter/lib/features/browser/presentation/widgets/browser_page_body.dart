@@ -112,7 +112,7 @@ class BrowserPageBody extends StatelessWidget {
         );
       case BrowserProxyStatus.unavailable:
         return BrowserUnavailableState(
-          message: workspace.unavailableMessage,
+          message: workspace.proxyState.unavailableMessage,
           onRetry: () => unawaited(workspace.ensureProxy()),
         );
       case BrowserProxyStatus.ready:

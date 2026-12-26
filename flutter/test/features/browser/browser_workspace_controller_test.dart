@@ -53,7 +53,7 @@ void main() {
       expect(starts, 1);
       expect(controller.status, BrowserProxyStatus.ready);
       expect(controller.endpoint, testSocksEndpoint);
-      expect(controller.proxyError, isNull);
+      expect(controller.proxyState.proxyError, isNull);
 
       // A second call is a no-op while ready.
       await controller.ensureProxy();
@@ -70,7 +70,7 @@ void main() {
 
       expect(controller.status, BrowserProxyStatus.unavailable);
       expect(controller.endpoint, isNull);
-      expect(controller.unavailableMessage, contains('engine is missing'));
+      expect(controller.proxyState.unavailableMessage, contains('engine is missing'));
     });
 
     test('re-points every live tab when a resume re-bound a new port', () async {
@@ -217,30 +217,30 @@ void main() {
     test('switchAdjacentTab steps and clamps at the boundaries', () {
       final controller = build();
       // Fewer than two tabs: a no-op.
-      expect(controller.switchAdjacentTab(1), isFalse);
+      expect(controller.tabState.switchAdjacentTab(1), isFalse);
       controller.newTab();
-      expect(controller.switchAdjacentTab(1), isFalse);
+      expect(controller.tabState.switchAdjacentTab(1), isFalse);
 
       controller.newTab();
       controller.newTab();
       expect(controller.activeIndex, 2);
 
       // At the last tab, forward is a no-op.
-      expect(controller.switchAdjacentTab(1), isFalse);
+      expect(controller.tabState.switchAdjacentTab(1), isFalse);
       expect(controller.activeIndex, 2);
 
       // Backwards steps one tab at a time and reports the move.
-      expect(controller.switchAdjacentTab(-1), isTrue);
+      expect(controller.tabState.switchAdjacentTab(-1), isTrue);
       expect(controller.activeIndex, 1);
-      expect(controller.switchAdjacentTab(-1), isTrue);
+      expect(controller.tabState.switchAdjacentTab(-1), isTrue);
       expect(controller.activeIndex, 0);
 
       // At the first tab, backwards is a no-op.
-      expect(controller.switchAdjacentTab(-1), isFalse);
+      expect(controller.tabState.switchAdjacentTab(-1), isFalse);
       expect(controller.activeIndex, 0);
 
       // Forward returns.
-      expect(controller.switchAdjacentTab(1), isTrue);
+      expect(controller.tabState.switchAdjacentTab(1), isTrue);
       expect(controller.activeIndex, 1);
     });
   });
@@ -258,8 +258,8 @@ void main() {
       expect(controller.tabCount, 1);
       expect(factory.last.loads, ['http://laptop.tunn:8080']);
       expect(controller.url, 'http://laptop.tunn:8080');
-      expect(controller.hasPage, isTrue);
-      expect(controller.recentUrls, ['http://laptop.tunn:8080']);
+      expect(controller.tabState.hasPage, isTrue);
+      expect(controller.libraryState.recentUrls, ['http://laptop.tunn:8080']);
     });
 
     test('leaves a non-node host unqualified', () async {
@@ -335,12 +335,12 @@ void main() {
       await controller.openUrl('http://d.tunn');
       await pumpEventQueue();
 
-      expect(controller.recentUrls, [
+      expect(controller.libraryState.recentUrls, [
         'http://d.tunn',
         'http://c.tunn',
         'http://b.tunn',
       ]);
-      expect(await storage.loadRecents(), controller.recentUrls);
+      expect(await storage.loadRecents(), controller.libraryState.recentUrls);
     });
   });
 
@@ -359,9 +359,9 @@ void main() {
       final controller = build(storage: storage);
       await controller.loadPersisted();
 
-      expect(controller.bookmarks.single.url, 'http://box.tunn:3000');
-      expect(controller.bookmarks.single.title, 'Box');
-      expect(controller.recentUrls, ['http://box.tunn:3000']);
+      expect(controller.libraryState.bookmarks.single.url, 'http://box.tunn:3000');
+      expect(controller.libraryState.bookmarks.single.title, 'Box');
+      expect(controller.libraryState.recentUrls, ['http://box.tunn:3000']);
     });
 
     test('survives a restart: a second workspace reads what the first wrote',
@@ -375,15 +375,15 @@ void main() {
       final second = build(storage: storage);
       await second.loadPersisted();
 
-      expect(second.recentUrls, ['http://box.tunn:3000']);
+      expect(second.libraryState.recentUrls, ['http://box.tunn:3000']);
     });
 
     test('without a storage the history stays in memory', () async {
       final controller = build();
       await controller.openUrl('http://a.tunn');
 
-      expect(controller.recentUrls, ['http://a.tunn']);
-      expect(controller.bookmarks, isEmpty);
+      expect(controller.libraryState.recentUrls, ['http://a.tunn']);
+      expect(controller.libraryState.bookmarks, isEmpty);
     });
   });
 
@@ -402,49 +402,49 @@ void main() {
         title: 'Box dev',
       );
 
-      await controller.toggleBookmark(
+      await controller.libraryState.toggleBookmark(
         url: controller.url,
         title: controller.title,
       );
 
-      expect(controller.isBookmarked('http://box.tunn:3000'), isTrue);
-      expect(controller.bookmarks.single.title, 'Box dev');
+      expect(controller.libraryState.isBookmarked('http://box.tunn:3000'), isTrue);
+      expect(controller.libraryState.bookmarks.single.title, 'Box dev');
 
-      await controller.toggleBookmark(url: controller.url);
+      await controller.libraryState.toggleBookmark(url: controller.url);
 
-      expect(controller.bookmarks, isEmpty);
-      expect(controller.isBookmarked('http://box.tunn:3000'), isFalse);
+      expect(controller.libraryState.bookmarks, isEmpty);
+      expect(controller.libraryState.isBookmarked('http://box.tunn:3000'), isFalse);
       expect(await storage.loadBookmarks(), isEmpty);
     });
 
     test('a blank URL is never pinned', () async {
       final (controller, storage) = withStorage();
 
-      await controller.toggleBookmark(url: '   ');
+      await controller.libraryState.toggleBookmark(url: '   ');
 
-      expect(controller.bookmarks, isEmpty);
+      expect(controller.libraryState.bookmarks, isEmpty);
       expect(await storage.loadBookmarks(), isEmpty);
     });
 
     test('an empty title falls back to the URL', () async {
       final (controller, _) = withStorage();
 
-      await controller.toggleBookmark(url: 'http://a.tunn:3000');
+      await controller.libraryState.toggleBookmark(url: 'http://a.tunn:3000');
 
-      expect(controller.bookmarks.single.title, 'http://a.tunn:3000');
+      expect(controller.libraryState.bookmarks.single.title, 'http://a.tunn:3000');
     });
 
     test('newest bookmark comes first and duplicates collapse', () async {
       final (controller, storage) = withStorage();
 
-      await controller.toggleBookmark(url: 'http://a.tunn', title: 'A');
-      await controller.toggleBookmark(url: 'http://b.tunn', title: 'B');
-      await controller.toggleBookmark(url: 'http://a.tunn', title: 'A');
+      await controller.libraryState.toggleBookmark(url: 'http://a.tunn', title: 'A');
+      await controller.libraryState.toggleBookmark(url: 'http://b.tunn', title: 'B');
+      await controller.libraryState.toggleBookmark(url: 'http://a.tunn', title: 'A');
 
-      expect(controller.bookmarks.map((bookmark) => bookmark.url), [
+      expect(controller.libraryState.bookmarks.map((bookmark) => bookmark.url), [
         'http://b.tunn',
       ]);
-      expect(controller.isBookmarked('http://a.tunn'), isFalse);
+      expect(controller.libraryState.isBookmarked('http://a.tunn'), isFalse);
       expect((await storage.loadBookmarks()).map((b) => b.url), [
         'http://b.tunn',
       ]);
@@ -452,31 +452,31 @@ void main() {
 
     test('removeBookmark drops one entry and persists the rest', () async {
       final (controller, storage) = withStorage();
-      await controller.toggleBookmark(url: 'http://a.tunn', title: 'A');
-      await controller.toggleBookmark(url: 'http://b.tunn', title: 'B');
+      await controller.libraryState.toggleBookmark(url: 'http://a.tunn', title: 'A');
+      await controller.libraryState.toggleBookmark(url: 'http://b.tunn', title: 'B');
 
-      await controller.removeBookmark('http://a.tunn');
+      await controller.libraryState.removeBookmark('http://a.tunn');
 
-      expect(controller.bookmarks.map((bookmark) => bookmark.url), [
+      expect(controller.libraryState.bookmarks.map((bookmark) => bookmark.url), [
         'http://b.tunn',
       ]);
       expect(await storage.loadBookmarks().then((b) => b.length), 1);
 
       // An unknown URL is a no-op.
-      await controller.removeBookmark('http://nope.tunn');
-      expect(controller.bookmarks, hasLength(1));
+      await controller.libraryState.removeBookmark('http://nope.tunn');
+      expect(controller.libraryState.bookmarks, hasLength(1));
     });
 
     test('pinning stores the given icon and opens non-fullscreen', () async {
       final (controller, storage) = withStorage();
 
-      await controller.toggleBookmark(
+      await controller.libraryState.toggleBookmark(
         url: 'http://a.tunn:3000',
         title: 'A',
         iconDataUrl: 'data:image/png;base64,AAAA',
       );
 
-      final pinned = controller.bookmarks.single;
+      final pinned = controller.libraryState.bookmarks.single;
       expect(pinned.iconDataUrl, 'data:image/png;base64,AAAA');
       expect(pinned.standalone, isFalse);
       expect(
@@ -502,7 +502,7 @@ void main() {
       ]);
       await controller.loadPersisted();
 
-      await controller.updateBookmark(
+      await controller.libraryState.updateBookmark(
         'http://b.tunn:3000',
         title: '  Laptop dev  ',
         newUrl: 'b.tunn:5173',
@@ -511,16 +511,16 @@ void main() {
 
       // Same order, same createdAt and icon; new (trimmed) name, normalized
       // URL and the fullscreen flag.
-      expect(controller.bookmarks.map((b) => b.url), [
+      expect(controller.libraryState.bookmarks.map((b) => b.url), [
         'http://a.tunn:3000',
         'http://b.tunn:5173',
       ]);
-      final edited = controller.bookmarks[1];
+      final edited = controller.libraryState.bookmarks[1];
       expect(edited.title, 'Laptop dev');
       expect(edited.standalone, isTrue);
       expect(edited.createdAt, DateTime.utc(2026, 2, 2));
       expect(edited.iconDataUrl, 'data:image/png;base64,AAAA');
-      expect(controller.isBookmarked('http://b.tunn:3000'), isFalse);
+      expect(controller.libraryState.isBookmarked('http://b.tunn:3000'), isFalse);
 
       final stored = await storage.loadBookmarks();
       expect(stored[1], edited);
@@ -528,55 +528,55 @@ void main() {
 
     test('updateBookmark ignores an unknown URL or a blank new URL', () async {
       final (controller, storage) = withStorage();
-      await controller.toggleBookmark(url: 'http://a.tunn:3000', title: 'A');
+      await controller.libraryState.toggleBookmark(url: 'http://a.tunn:3000', title: 'A');
 
-      await controller.updateBookmark(
+      await controller.libraryState.updateBookmark(
         'http://a.tunn:3000',
         title: 'B',
         newUrl: '   ',
         standalone: true,
       );
-      await controller.updateBookmark(
+      await controller.libraryState.updateBookmark(
         'http://nope.tunn',
         title: 'Nope',
         newUrl: 'http://nope.tunn',
         standalone: true,
       );
 
-      expect(controller.bookmarks.single.title, 'A');
-      expect(controller.bookmarks.single.standalone, isFalse);
+      expect(controller.libraryState.bookmarks.single.title, 'A');
+      expect(controller.libraryState.bookmarks.single.standalone, isFalse);
       expect((await storage.loadBookmarks()).single.title, 'A');
     });
 
     test('updateBookmark falls back to the URL for a blank name', () async {
       final (controller, _) = withStorage();
-      await controller.toggleBookmark(url: 'http://a.tunn:3000', title: 'A');
+      await controller.libraryState.toggleBookmark(url: 'http://a.tunn:3000', title: 'A');
 
-      await controller.updateBookmark(
+      await controller.libraryState.updateBookmark(
         'http://a.tunn:3000',
         title: '  ',
         newUrl: 'http://a.tunn:3000',
         standalone: false,
       );
 
-      expect(controller.bookmarks.single.title, 'http://a.tunn:3000');
+      expect(controller.libraryState.bookmarks.single.title, 'http://a.tunn:3000');
     });
 
     test('updateBookmark onto another bookmark URL keeps URLs unique',
         () async {
       final (controller, _) = withStorage();
-      await controller.toggleBookmark(url: 'http://a.tunn:3000', title: 'A');
-      await controller.toggleBookmark(url: 'http://b.tunn:3000', title: 'B');
+      await controller.libraryState.toggleBookmark(url: 'http://a.tunn:3000', title: 'A');
+      await controller.libraryState.toggleBookmark(url: 'http://b.tunn:3000', title: 'B');
 
-      await controller.updateBookmark(
+      await controller.libraryState.updateBookmark(
         'http://b.tunn:3000',
         title: 'B',
         newUrl: 'http://a.tunn:3000',
         standalone: false,
       );
 
-      expect(controller.bookmarks, hasLength(1));
-      expect(controller.bookmarks.single.title, 'B');
+      expect(controller.libraryState.bookmarks, hasLength(1));
+      expect(controller.libraryState.bookmarks.single.title, 'B');
     });
   });
 
@@ -588,28 +588,28 @@ void main() {
       await controller.openUrl('http://a.tunn');
       await controller.openUrl('http://b.tunn');
       await pumpEventQueue();
-      expect(controller.recentUrls, ['http://b.tunn', 'http://a.tunn']);
+      expect(controller.libraryState.recentUrls, ['http://b.tunn', 'http://a.tunn']);
 
-      await controller.removeRecent('http://b.tunn');
+      await controller.libraryState.removeRecent('http://b.tunn');
 
-      expect(controller.recentUrls, ['http://a.tunn']);
+      expect(controller.libraryState.recentUrls, ['http://a.tunn']);
       expect(await storage.loadRecents(), ['http://a.tunn']);
 
-      await controller.removeRecent('http://nope.tunn');
-      expect(controller.recentUrls, ['http://a.tunn']);
+      await controller.libraryState.removeRecent('http://nope.tunn');
+      expect(controller.libraryState.recentUrls, ['http://a.tunn']);
     });
 
     test('clearRecents empties the list but keeps the bookmarks', () async {
       final storage = BrowserStorageRepository(MemoryKvStore());
       final controller = build(storage: storage);
       await controller.openUrl('http://a.tunn');
-      await controller.toggleBookmark(url: 'http://a.tunn', title: 'A');
+      await controller.libraryState.toggleBookmark(url: 'http://a.tunn', title: 'A');
 
-      await controller.clearRecents();
+      await controller.libraryState.clearRecents();
 
-      expect(controller.recentUrls, isEmpty);
+      expect(controller.libraryState.recentUrls, isEmpty);
       expect(await storage.loadRecents(), isEmpty);
-      expect(controller.bookmarks, hasLength(1));
+      expect(controller.libraryState.bookmarks, hasLength(1));
     });
   });
 
@@ -654,10 +654,10 @@ void main() {
 
       expect(controller.url, 'http://laptop.tunn:8080/login');
       expect(controller.title, 'Sign in');
-      expect(controller.canGoBack, isTrue);
-      expect(controller.canGoForward, isTrue);
-      expect(controller.isLoading, isTrue);
-      expect(controller.progress, 0.4);
+      expect(controller.tabState.canGoBack, isTrue);
+      expect(controller.tabState.canGoForward, isTrue);
+      expect(controller.tabState.isLoading, isTrue);
+      expect(controller.tabState.progress, 0.4);
       expect(tab.id, controller.activeTab!.id);
     });
 
@@ -704,13 +704,13 @@ void main() {
       // (second) tab's zoom.
       expect(first.pageZoom, 1.0);
       expect(second.pageZoom, 1.0);
-      expect(controller.pageZoom, 1.0);
+      expect(controller.tabState.pageZoom, 1.0);
 
       await first.zoomIn();
 
       expect(first.pageZoom, 1.15);
       expect(second.pageZoom, 1.0);
-      expect(controller.pageZoom, 1.0);
+      expect(controller.tabState.pageZoom, 1.0);
       expect(factory.drivers[0].pageZooms, [1.15]);
       expect(factory.drivers[1].pageZooms, isEmpty);
 
@@ -719,12 +719,12 @@ void main() {
       expect(factory.drivers[0].pageZooms, [1.15, 1.0]);
 
       // The workspace's own stepping reaches the active tab only.
-      await controller.zoomIn();
+      await controller.tabState.zoomIn();
       expect(second.pageZoom, 1.15);
       expect(first.pageZoom, 1.0);
       expect(factory.drivers[1].pageZooms, [1.15]);
 
-      await controller.resetZoom();
+      await controller.tabState.resetZoom();
       expect(second.pageZoom, 1.0);
       expect(factory.drivers[1].pageZooms, [1.15, 1.0]);
     });
@@ -782,20 +782,20 @@ void main() {
       final controller = build();
       final tab = controller.newTab(url: 'http://a.tunn:3000');
 
-      expect(controller.chromeCollapsed, isFalse);
+      expect(controller.tabState.chromeCollapsed, isFalse);
 
       factory.drivers.single.emitChromeCollapsed(true);
       await pumpEventQueue();
       expect(tab.chromeCollapsed, isTrue);
-      expect(controller.chromeCollapsed, isTrue);
+      expect(controller.tabState.chromeCollapsed, isTrue);
 
-      controller.expandChrome();
-      expect(controller.chromeCollapsed, isFalse);
+      controller.tabState.expandChrome();
+      expect(controller.tabState.chromeCollapsed, isFalse);
 
       // The driver stays collapsed, but the tab's own state was reset.
       factory.drivers.single.emitChromeCollapsed(true);
       await pumpEventQueue();
-      expect(controller.chromeCollapsed, isTrue);
+      expect(controller.tabState.chromeCollapsed, isTrue);
     });
 
     test('find, clear-find and clear-site-data reach the active tab', () async {
@@ -806,9 +806,9 @@ void main() {
         totalMatches: 4,
       );
 
-      final result = await controller.findInPage('log', forward: false);
-      await controller.clearFindInPage();
-      await controller.clearSiteData();
+      final result = await controller.tabState.findInPage('log', forward: false);
+      await controller.tabState.clearFindInPage();
+      await controller.tabState.clearSiteData();
 
       expect(factory.drivers.single.finds, [('log', false)]);
       expect(result, const BrowserFindResult(activeMatch: 3, totalMatches: 4));
@@ -819,17 +819,17 @@ void main() {
     test('the page actions are inert with no tab open', () async {
       final controller = build();
 
-      expect(await controller.findInPage('log'), BrowserFindResult.none);
-      await controller.clearFindInPage();
-      await controller.setPageZoom(1.5);
-      await controller.zoomIn();
-      await controller.zoomOut();
-      await controller.resetZoom();
-      controller.expandChrome();
-      await controller.clearSiteData();
+      expect(await controller.tabState.findInPage('log'), BrowserFindResult.none);
+      await controller.tabState.clearFindInPage();
+      await controller.tabState.setPageZoom(1.5);
+      await controller.tabState.zoomIn();
+      await controller.tabState.zoomOut();
+      await controller.tabState.resetZoom();
+      controller.tabState.expandChrome();
+      await controller.tabState.clearSiteData();
 
-      expect(controller.pageZoom, 1.0);
-      expect(controller.chromeCollapsed, isFalse);
+      expect(controller.tabState.pageZoom, 1.0);
+      expect(controller.tabState.chromeCollapsed, isFalse);
     });
   });
 
@@ -1002,16 +1002,16 @@ void main() {
       await controller.openBookmark(bookmark);
 
       expect(controller.tabCount, 1);
-      expect(controller.activeStandalone, isTrue);
+      expect(controller.tabState.activeStandalone, isTrue);
       expect(factory.last.loads, ['http://laptop.tunn:7317']);
-      expect(controller.recentUrls.first, 'http://laptop.tunn:7317');
+      expect(controller.libraryState.recentUrls.first, 'http://laptop.tunn:7317');
 
       // A non-fullscreen bookmark opened in the same tab leaves fullscreen.
       await controller.openBookmark(
         bookmark.copyWith(url: 'http://box.tunn:3000', standalone: false),
       );
       expect(controller.tabCount, 1);
-      expect(controller.activeStandalone, isFalse);
+      expect(controller.tabState.activeStandalone, isFalse);
       expect(factory.last.loads.last, 'http://box.tunn:3000');
     });
   });
@@ -1039,7 +1039,7 @@ void main() {
         final storage = BrowserStorageRepository(MemoryKvStore());
         final controller = build(storage: storage);
         controller.newTab(url: a);
-        final floating = controller.openFloatingTab(
+        final floating = controller.rootTabState.openFloatingTab(
           nodeId: 'node-a',
           url: t1,
           commentModeEnabled: true,
@@ -1051,8 +1051,8 @@ void main() {
         expect(controller.tabs.map((t) => t.url), [a]);
         expect(controller.activeTab?.url, a);
         expect(controller.tabById(floating.id), isNull);
-        expect(controller.floatingTabCount, 1);
-        expect(controller.floatingTabById(floating.id), same(floating));
+        expect(controller.rootTabState.floatingTabCount, 1);
+        expect(controller.rootTabState.floatingTabById(floating.id), same(floating));
         expect(floating.commentModeEnabled, isTrue);
 
         // Storage persists only Room tabs.
@@ -1061,7 +1061,7 @@ void main() {
         expect(saved.activeIndex, 0);
 
         // Scoped view sees ONLY node-a's floating tabs (never Room tabs or node-b).
-        controller.openFloatingTab(nodeId: 'node-b', url: t2);
+        controller.rootTabState.openFloatingTab(nodeId: 'node-b', url: t2);
         final scopedA = controller.scopedForFloatingNode('node-a');
         expect(scopedA.tabCount, 1);
         expect(scopedA.tabs.map((t) => t.id), [floating.id]);
@@ -1071,7 +1071,7 @@ void main() {
 
         // Disposing the scoped view leaves parent & floating tabs intact.
         expect(controller.isDisposed, isFalse);
-        expect(controller.floatingTabById(floating.id), same(floating));
+        expect(controller.rootTabState.floatingTabById(floating.id), same(floating));
       },
     );
 
@@ -1080,7 +1080,7 @@ void main() {
       () async {
         final controller = build();
         controller.newTab(url: a);
-        final floating = controller.openFloatingTab(
+        final floating = controller.rootTabState.openFloatingTab(
           nodeId: 'node-a',
           url: t1,
         );
@@ -1094,11 +1094,11 @@ void main() {
         expect(controller.tabs.map((t) => t.url), [a]);
         // Node-a floating scope now has both parent and child tab.
         expect(
-          controller.floatingTabsForNode('node-a').map((t) => t.url),
+          controller.rootTabState.floatingTabsForNode('node-a').map((t) => t.url),
           [t1, t2],
         );
-        expect(controller.activeFloatingTabForNode('node-a')?.url, t2);
-        expect(controller.floatingTabById(floating.id), same(floating));
+        expect(controller.rootTabState.activeFloatingTabForNode('node-a')?.url, t2);
+        expect(controller.rootTabState.floatingTabById(floating.id), same(floating));
       },
     );
 
@@ -1107,7 +1107,7 @@ void main() {
       () async {
         final controller = build();
         controller.newTab(url: a);
-        controller.openFloatingTab(nodeId: 'node-a', url: t1);
+        controller.rootTabState.openFloatingTab(nodeId: 'node-a', url: t1);
         await pumpEventQueue();
 
         const rebound = TunnSocksEndpoint(addr: '127.0.0.1:54322');
@@ -1115,7 +1115,7 @@ void main() {
         expect(factory.drivers[0].proxyUpdates.last.$2, 54322);
         expect(factory.drivers[1].proxyUpdates.last.$2, 54322);
 
-        await controller.tabState.clearProxyOnTabs();
+        await controller.rootTabState.clearProxyOnTabs();
         expect(factory.drivers[0].proxyUpdates.last.$2, 0);
         expect(factory.drivers[1].proxyUpdates.last.$2, 0);
       },
@@ -1127,26 +1127,26 @@ void main() {
         final controller = build();
         controller.newTab(url: a);
         controller.newTab(url: b);
-        final kept = controller.openFloatingTab(nodeId: 'node-a', url: t1);
-        final dropped = controller.openFloatingTab(nodeId: 'node-a', url: t2);
+        final kept = controller.rootTabState.openFloatingTab(nodeId: 'node-a', url: t1);
+        final dropped = controller.rootTabState.openFloatingTab(nodeId: 'node-a', url: t2);
 
-        await controller.closeUnfloatedTabsForNode(
+        await controller.rootTabState.closeUnfloatedTabsForNode(
           'node-a',
           keepTabIds: {kept.id},
         );
-        expect(controller.floatingTabById(kept.id), same(kept));
-        expect(controller.floatingTabById(dropped.id), isNull);
+        expect(controller.rootTabState.floatingTabById(kept.id), same(kept));
+        expect(controller.rootTabState.floatingTabById(dropped.id), isNull);
 
         // Room Close-all never touches floating tabs.
         await controller.closeAllTabs();
         expect(controller.tabCount, 0);
-        expect(controller.floatingTabCount, 1);
-        expect(controller.floatingTabById(kept.id), same(kept));
+        expect(controller.rootTabState.floatingTabCount, 1);
+        expect(controller.rootTabState.floatingTabById(kept.id), same(kept));
 
         // Room teardown closes everything.
         await controller.closeAllTabs(includeFloating: true);
-        expect(controller.floatingTabCount, 0);
-        expect(controller.floatingTabById(kept.id), isNull);
+        expect(controller.rootTabState.floatingTabCount, 0);
+        expect(controller.rootTabState.floatingTabById(kept.id), isNull);
       },
     );
   });
@@ -1179,7 +1179,7 @@ void main() {
         expect(libraryNotifies, 0);
 
         final afterUpdate = proxyNotifies;
-        controller.resetProxy();
+        controller.proxyState.resetProxy();
         expect(proxyNotifies, afterUpdate + 1);
         expect(tabNotifies, 0);
         expect(libraryNotifies, 0);
@@ -1200,13 +1200,13 @@ void main() {
         controller.tabState.addListener(() => tabNotifies += 1);
         controller.libraryState.addListener(() => libraryNotifies += 1);
 
-        await controller.toggleBookmark(
+        await controller.libraryState.toggleBookmark(
           url: 'http://box.tunn:3000',
           title: 'Box',
         );
         expect(libraryNotifies, 1);
 
-        await controller.updateBookmark(
+        await controller.libraryState.updateBookmark(
           'http://box.tunn:3000',
           title: 'Box Dev',
           newUrl: 'http://box.tunn:3000',
@@ -1214,17 +1214,17 @@ void main() {
         );
         expect(libraryNotifies, 2);
 
-        await controller.removeBookmark('http://box.tunn:3000');
+        await controller.libraryState.removeBookmark('http://box.tunn:3000');
         expect(libraryNotifies, 3);
 
         controller.libraryState.remember('http://box.tunn:3000');
         controller.libraryState.remember('http://gpu.tunn:8080');
         expect(libraryNotifies, 5);
 
-        await controller.removeRecent('http://box.tunn:3000');
+        await controller.libraryState.removeRecent('http://box.tunn:3000');
         expect(libraryNotifies, 6);
 
-        await controller.clearRecents();
+        await controller.libraryState.clearRecents();
         expect(libraryNotifies, 7);
 
         const nodes = <RoomNode>[RoomNode(name: 'laptop', status: NodeStatus.online)];
@@ -1255,8 +1255,8 @@ void main() {
         final first = controller.newTab(url: 'http://a.tunn:3000');
         final second = controller.newTab(url: 'http://b.tunn:3000');
         controller.switchTab(first.id);
-        controller.switchAdjacentTab(1);
-        controller.setStandalone(true);
+        controller.tabState.switchAdjacentTab(1);
+        controller.tabState.setStandalone(true);
         await second.navigate('http://b.tunn:3000/next');
         factory.last.navigation.value = const BrowserNavigationState(
           url: 'http://b.tunn:3000/next',
@@ -1289,7 +1289,7 @@ void main() {
         // Blank tab: toggling standalone does not activate standaloneListenable
         // until the tab actually has a page.
         final first = controller.newTab();
-        controller.setStandalone(true);
+        controller.tabState.setStandalone(true);
         expect(controller.tabState.standaloneListenable.value, isFalse);
         expect(standaloneNotifies, 0);
 
@@ -1334,7 +1334,7 @@ void main() {
       controller.tabState.addListener(() => tabStateNotifications += 1);
 
       // No active tab -> no-op returning null.
-      expect(controller.activeRewriteHost, isFalse);
+      expect(controller.tabState.activeRewriteHost, isFalse);
       expect(controller.toggleRewriteHostForActivePage(), isNull);
       expect(tabStateNotifications, 0);
 
@@ -1343,9 +1343,9 @@ void main() {
       controller.switchTab(tabA.id);
       tabStateNotifications = 0;
 
-      expect(controller.activeRewriteHost, isFalse);
+      expect(controller.tabState.activeRewriteHost, isFalse);
       expect(
-        controller.rewriteHostEnabledForUrl('http://laptop.tunn:5173/other'),
+        controller.tabState.rewriteHostEnabledForUrl('http://laptop.tunn:5173/other'),
         isFalse,
       );
 
@@ -1353,36 +1353,36 @@ void main() {
       // and notifies tabState.
       expect(controller.toggleRewriteHostForActivePage(), isTrue);
       expect(tabStateNotifications, 1);
-      expect(controller.activeRewriteHost, isTrue);
+      expect(controller.tabState.activeRewriteHost, isTrue);
       expect(
-        controller.rewriteHostEnabledForUrl('http://LAPTOP.TUNN:5173/settings'),
+        controller.tabState.rewriteHostEnabledForUrl('http://LAPTOP.TUNN:5173/settings'),
         isTrue,
       );
       expect(
-        controller.rewriteHostEnabledForUrl('http://laptop.tunn:3000/api'),
+        controller.tabState.rewriteHostEnabledForUrl('http://laptop.tunn:3000/api'),
         isFalse,
       );
 
       // Switching to port 3000 shows OFF.
       controller.switchTab(tabB.id);
-      expect(controller.activeRewriteHost, isFalse);
+      expect(controller.tabState.activeRewriteHost, isFalse);
 
       // Switching back to port 5173 preserves ON, then toggling OFF disables it.
       controller.switchTab(tabA.id);
-      expect(controller.activeRewriteHost, isTrue);
+      expect(controller.tabState.activeRewriteHost, isTrue);
       expect(controller.toggleRewriteHostForActivePage(), isFalse);
-      expect(controller.activeRewriteHost, isFalse);
+      expect(controller.tabState.activeRewriteHost, isFalse);
     });
 
     test('returns null no-op on https://*.tunn and non-.tunn URLs', () {
       final controller = build();
       controller.newTab(url: 'https://laptop.tunn:5173');
       expect(controller.toggleRewriteHostForActivePage(), isNull);
-      expect(controller.activeRewriteHost, isFalse);
+      expect(controller.tabState.activeRewriteHost, isFalse);
 
       controller.newTab(url: 'https://example.com');
       expect(controller.toggleRewriteHostForActivePage(), isNull);
-      expect(controller.activeRewriteHost, isFalse);
+      expect(controller.tabState.activeRewriteHost, isFalse);
     });
   });
 }

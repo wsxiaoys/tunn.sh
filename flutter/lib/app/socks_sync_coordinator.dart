@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/vpn/system_vpn_service.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
@@ -27,22 +26,12 @@ class SocksSyncCoordinator {
   }) : _roomController = roomController,
        _browserWorkspace = browserWorkspace,
        _socksProxy = socksProxy,
-       _relayHostKey = relayHostKey,
-       _endpointNotifier = ValueNotifier<TunnSocksEndpoint?>(
-         socksProxy?.endpoint,
-       );
+       _relayHostKey = relayHostKey;
 
   RoomController _roomController;
   BrowserWorkspaceController _browserWorkspace;
   BrowserSocksProxy? _socksProxy;
   String _relayHostKey;
-  final ValueNotifier<TunnSocksEndpoint?> _endpointNotifier;
-
-  /// Broadcasts the active loopback SOCKS5 endpoint whenever the proxy starts,
-  /// re-binds on foreground resume, or stops.
-  ValueListenable<TunnSocksEndpoint?> get endpointListenable =>
-      _endpointNotifier;
-
   /// The target tuple `(relayAddress, identityKey, effectiveRelayHostKey)`
   /// last used by `proxy.start(...)`.
   _SocksProxyTarget? _startedTarget;
@@ -66,9 +55,6 @@ class SocksSyncCoordinator {
     if (proxyChanged) {
       _startedTarget = null;
       _socksNodesSynced = null;
-      if (!_disposed) {
-        _endpointNotifier.value = socksProxy?.endpoint;
-      }
     }
   }
 
@@ -97,7 +83,7 @@ class SocksSyncCoordinator {
     );
     _startedTarget = target;
     _socksNodesSynced = nodes;
-    final rewriteHosts = _browserWorkspace.effectiveRewriteHostOrigins;
+    final rewriteHosts = _browserWorkspace.tabState.effectiveRewriteHostOrigins;
     if (rewriteHosts.isNotEmpty) {
       try {
         proxy.setRewriteHosts(rewriteHosts);
@@ -128,8 +114,7 @@ class SocksSyncCoordinator {
       _socksProxy?.stop();
       _startedTarget = null;
       _socksNodesSynced = null;
-      _endpointNotifier.value = null;
-      _browserWorkspace.resetProxy();
+      _browserWorkspace.proxyState.resetProxy();
       unawaited(_browserWorkspace.stopSystemVpn());
       unawaited(_browserWorkspace.closeAllTabs(includeFloating: true));
       return;
@@ -144,7 +129,6 @@ class SocksSyncCoordinator {
       proxy.stop();
       _startedTarget = null;
       _socksNodesSynced = null;
-      _endpointNotifier.value = null;
       try {
         final endpoint = _startProxy(proxy);
         handleEndpointChanged(endpoint);
@@ -159,8 +143,7 @@ class SocksSyncCoordinator {
         }
         _startedTarget = null;
         _socksNodesSynced = null;
-        _endpointNotifier.value = null;
-        _browserWorkspace.resetProxy();
+          _browserWorkspace.proxyState.resetProxy();
         if (!_browserWorkspace.vpnModeEnabled &&
             _browserWorkspace.exitNodeName != null) {
           _browserWorkspace.clearExitSelection();
@@ -196,16 +179,9 @@ class SocksSyncCoordinator {
     }
     final running = proxy.endpoint;
     if (running != null) {
-      if (!_disposed) {
-        _endpointNotifier.value = running;
-      }
       return running;
     }
-    final endpoint = _startProxy(proxy);
-    if (!_disposed) {
-      _endpointNotifier.value = endpoint;
-    }
-    return endpoint;
+    return _startProxy(proxy);
   }
 
   /// Builds the [SystemVpnStartConfig] for starting the OS System VPN tunnel
@@ -229,14 +205,13 @@ class SocksSyncCoordinator {
       nodes: nodes,
       exitNode: exitNode,
       routePolicy: _browserWorkspace.exitRoute,
-      rewriteHosts: _browserWorkspace.effectiveRewriteHostOrigins,
+      rewriteHosts: _browserWorkspace.tabState.effectiveRewriteHostOrigins,
     );
   }
 
   /// Propagates a rebound loopback proxy endpoint to open browser tabs.
   void handleEndpointChanged(TunnSocksEndpoint endpoint) {
     if (_disposed) return;
-    _endpointNotifier.value = endpoint;
     unawaited(_browserWorkspace.updateProxyEndpoint(endpoint));
   }
 
@@ -250,10 +225,7 @@ class SocksSyncCoordinator {
     }
     _startedTarget = null;
     _socksNodesSynced = null;
-    if (!_disposed) {
-      _endpointNotifier.value = null;
-    }
-    _browserWorkspace.resetProxy();
+    _browserWorkspace.proxyState.resetProxy();
   }
 
   void dispose() {
@@ -261,7 +233,6 @@ class SocksSyncCoordinator {
     _socksProxy?.stop();
     _startedTarget = null;
     _socksNodesSynced = null;
-    _endpointNotifier.dispose();
   }
 
   void _reconcileSocksExitAfterRestart({

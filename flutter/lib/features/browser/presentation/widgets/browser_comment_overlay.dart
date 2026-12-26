@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_inline_comments.dart';
+import 'package:tunn_app/core/presentation/inline_comments/inline_comments_widgets.dart';
 
 /// Thumb-reachable bottom-right floating action bar inside `BrowserPage` when
 /// Comment mode is active: screenshot markup, DOM element picker, add inline

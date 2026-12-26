@@ -613,7 +613,7 @@ class NativeBrowserView extends StatefulWidget {
   /// null to leave the view blank.
   final String? initialUrl;
 
-  /// Stable tab identifier for a pooled Dev Preview view, forwarded to native
+  /// Stable tab identifier for a pooled browser view, forwarded to native
   /// `creationParams` under `'tabId'`. Omitted when null or empty so plain
   /// browser tabs continue using their per-mount platform view id.
   final String? tabId;

@@ -37,7 +37,7 @@ private final class ParkedWebViewLivenessDelegate: NSObject, WKNavigationDelegat
   }
 }
 
-/// Process-wide keep-alive pool of parked `WKWebView` instances for Dev Preview
+/// Process-wide keep-alive pool of parked `WKWebView` instances for browser
 /// tabs, keyed by the stable `tabId` forwarded in `creationParams["tabId"]`.
 ///
 /// The pool enforces no cap and keeps no LRU order of its own: Dart owns the

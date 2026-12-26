@@ -9,9 +9,9 @@ import 'package:markdown_engine_flutter/markdown_engine_flutter.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:tunn_app/app/app_resume_coordinator.dart';
 import 'package:tunn_app/app/app_shell.dart';
-import 'package:tunn_app/app/dev_preview_view_pool_channel.dart';
+import 'package:tunn_app/app/browser_view_pool_channel.dart';
 import 'package:tunn_app/app/socks_sync_coordinator.dart';
-import 'package:tunn_app/core/domain/dev_preview_view_pool.dart';
+import 'package:tunn_app/core/domain/browser_view_pool.dart';
 import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/domain/terminal_event.dart';
@@ -200,13 +200,13 @@ Future<void> main() async {
   final BrowserStorage browserStorage = BrowserStorageRepository(kvStore);
   final InboxRepository inboxRepository = KvInboxRepository(kvStore);
 
-  late final DevPreviewViewPool devPreviewViewPool;
-  final devPreviewViewPoolChannel = DevPreviewViewPoolChannel(
-    onViewDead: (tabId) => devPreviewViewPool.markViewDead(tabId),
+  late final BrowserViewPool browserViewPool;
+  final browserViewPoolChannel = BrowserViewPoolChannel(
+    onViewDead: (tabId) => browserViewPool.markViewDead(tabId),
   );
-  devPreviewViewPool = DevPreviewViewPool(
-    releaseView: devPreviewViewPoolChannel.releaseView,
-    releaseAllViews: devPreviewViewPoolChannel.releaseAllViews,
+  browserViewPool = BrowserViewPool(
+    releaseView: browserViewPoolChannel.releaseView,
+    releaseAllViews: browserViewPoolChannel.releaseAllViews,
   );
 
   late final SocksSyncCoordinator socksSyncCoordinator;
@@ -218,7 +218,7 @@ Future<void> main() async {
     buildVpnStartConfig: (exitNode) =>
         socksSyncCoordinator.buildVpnStartConfig(exitNode),
     storage: browserStorage,
-    devPreviewViews: devPreviewViewPool,
+    browserViews: browserViewPool,
   );
   socksSyncCoordinator = SocksSyncCoordinator(
     roomController: roomController,

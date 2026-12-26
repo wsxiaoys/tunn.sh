@@ -542,7 +542,7 @@ Future<void> editBrowserBookmark(
   if (draft == null) {
     return;
   }
-  await workspace.updateBookmark(
+  await workspace.libraryState.updateBookmark(
     bookmark.url,
     title: draft.name,
     newUrl: draft.url,

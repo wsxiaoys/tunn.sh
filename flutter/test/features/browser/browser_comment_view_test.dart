@@ -5,7 +5,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/core/domain/dev_preview_view_pool.dart';
+import 'package:tunn_app/core/domain/browser_view_pool.dart';
 import 'package:tunn_app/core/platform/browser_bridge.g.dart';
 import 'package:tunn_app/core/presentation/image_markup/image_markup_page.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -17,7 +17,7 @@ import 'package:tunn_app/features/browser/presentation/native_browser_view.dart'
 import 'package:tunn_app/features/browser/presentation/widgets/browser_page_actions_sheet.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
+import 'package:tunn_app/core/domain/inline_comment.dart';
 
 import '../../support/room_doubles.dart';
 import 'browser_test_support.dart';
@@ -243,7 +243,7 @@ void main() {
         FakeBrowserDriverFactory drivers,
       })
     >
-    buildHarness({DevPreviewViewPool? pool}) async {
+    buildHarness({BrowserViewPool? pool}) async {
       final room = RoomController(
         InMemoryRoomRepository(paired: true),
         FakeRoomClient(
@@ -265,7 +265,7 @@ void main() {
       final workspace = BrowserWorkspaceController(
         startProxy: () async => testSocksEndpoint,
         createDriver: drivers.call,
-        devPreviewViews: pool,
+        browserViews: pool,
       );
       await workspace.ensureProxy();
       return (room: room, workspace: workspace, drivers: drivers);
@@ -363,7 +363,7 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('page-action-standalone')));
         await tester.pumpAndSettle();
-        expect(h.workspace.activeStandalone, isTrue);
+        expect(h.workspace.tabState.activeStandalone, isTrue);
 
         await tester.tap(find.byTooltip('More'));
         await tester.pumpAndSettle();
@@ -562,10 +562,10 @@ void main() {
     );
 
     testWidgets(
-      'BrowserPage wires DevPreviewViewPool markVisible, markHidden, and takeViewDead reload on restore',
+      'BrowserPage wires BrowserViewPool markVisible, markHidden, and takeViewDead reload on restore',
       (tester) async {
         final released = <String>[];
-        final pool = DevPreviewViewPool(
+        final pool = BrowserViewPool(
           releaseView: (id) async => released.add(id),
         );
         final h = await buildHarness(pool: pool);
@@ -661,7 +661,7 @@ void main() {
           messenger.setMockMessageHandler(hostChannel(2, 'loadUrl'), null);
         });
 
-        final pool = DevPreviewViewPool(releaseView: (_) async {});
+        final pool = BrowserViewPool(releaseView: (_) async {});
         final room = RoomController(
           InMemoryRoomRepository(paired: true),
           FakeRoomClient(
@@ -682,7 +682,7 @@ void main() {
         final workspace = BrowserWorkspaceController(
           startProxy: () async => testSocksEndpoint,
           createDriver: NativeBrowserController.new,
-          devPreviewViews: pool,
+          browserViews: pool,
         );
         await workspace.ensureProxy();
         addTearDown(() {

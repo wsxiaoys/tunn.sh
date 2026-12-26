@@ -5,16 +5,7 @@ extension _BrowserPageComments on _BrowserPageState {
       widget.onSendComments != null || widget.enableCommentMode;
 
   void _hydrateCommentsForTab(BrowserTab tab) {
-    if (!_hydratedCommentTabIds.add(tab.id)) {
-      return;
-    }
-    if (tab.comments.isNotEmpty) {
-      _commentsController.reset(
-        initialComments: tab.comments,
-        scopeKey: tab.id,
-        notify: false,
-      );
-    }
+    _commentsController.hydrateScope(tab.id, tab.comments);
   }
 
   void _syncActiveTabCommentState() {

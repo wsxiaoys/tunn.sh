@@ -3,8 +3,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_inline_comments_controller.dart';
+import 'package:tunn_app/core/domain/inline_comment.dart';
+import 'package:tunn_app/core/presentation/inline_comments/inline_comments_controller.dart';
 
 TerminalInlineComment _comment(
   String id, {
@@ -434,6 +434,52 @@ void main() {
 
       controller.dispose();
     });
+
+    test(
+      'hydrateScope updates queue non-destructively without mutating drafts, tray, other scopes, or text controllers',
+      () {
+        final controller = TerminalInlineCommentsController(
+          initialComments: [_comment('comment-1')],
+          initialScope: 'tab-a',
+        );
+        controller.addComment(_comment('comment-2'), scopeKey: 'tab-b');
+        controller.summaryController.text = 'Batch summary';
+        controller.openDraft(_draft(initialText: 'Draft in progress'));
+        var notifications = 0;
+        controller.addListener(() => notifications++);
+
+        // Hydrating tab-b with a new external list preserves active draft,
+        // text controllers, tab-a, and bumps _nextSeq above comment-7.
+        controller.hydrateScope('tab-b', [_comment('comment-7')]);
+        expect(notifications, 0);
+        expect(controller.activeDraft, isNotNull);
+        expect(controller.commentController.text, 'Draft in progress');
+        expect(controller.summaryController.text, 'Batch summary');
+        expect(controller.commentsForScope('tab-a').map((c) => c.id), [
+          'comment-1',
+        ]);
+        expect(controller.commentsForScope('tab-b').map((c) => c.id), [
+          'comment-7',
+        ]);
+        expect(controller.nextCommentId(), 'comment-8');
+
+        // Re-hydrating with an equal list is a no-op even when notify: true.
+        controller.hydrateScope(
+          'tab-b',
+          [_comment('comment-7')],
+          notify: true,
+        );
+        expect(notifications, 0);
+
+        // Hydrating an empty list clears the scope cleanly.
+        controller.hydrateScope('tab-b', const [], notify: true);
+        expect(notifications, 1);
+        expect(controller.commentsForScope('tab-b'), isEmpty);
+        expect(controller.commentController.text, 'Draft in progress');
+
+        controller.dispose();
+      },
+    );
 
     test('does not dispose external summaryController, disposes owned one', () {
       final external = TextEditingController(text: 'keep alive');

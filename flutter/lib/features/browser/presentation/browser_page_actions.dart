@@ -47,27 +47,28 @@ extension _BrowserPageActions on _BrowserPageState {
   /// Opens the `⋮` page-actions sheet and runs whichever action was picked.
   Future<void> _openPageActions() async {
     final workspace = widget.workspace;
-    final pageUrl = workspace.hasPage ? workspace.url : '';
+    final tabs = workspace.tabState;
+    final pageUrl = tabs.hasPage ? tabs.url : '';
     final action = await showModalBottomSheet<BrowserPageAction>(
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
       builder: (context) => BrowserPageActionsSheet(
-        canCopyUrl: workspace.hasPage && workspace.url.isNotEmpty,
-        canUsePage: workspace.hasPage,
-        pageZoom: workspace.pageZoom,
-        canZoomIn: workspace.hasPage && workspace.canZoomIn,
-        canZoomOut: workspace.hasPage && workspace.canZoomOut,
-        standalone: workspace.activeStandalone,
-        pageTitle: workspace.hasPage ? workspace.title : '',
+        canCopyUrl: tabs.hasPage && tabs.url.isNotEmpty,
+        canUsePage: tabs.hasPage,
+        pageZoom: tabs.pageZoom,
+        canZoomIn: tabs.hasPage && tabs.canZoomIn,
+        canZoomOut: tabs.hasPage && tabs.canZoomOut,
+        standalone: tabs.activeStandalone,
+        pageTitle: tabs.hasPage ? tabs.title : '',
         pageUrl: pageUrl,
-        showRewriteHost: workspace.hasPage && isTunnHostUrl(pageUrl),
-        canRewriteHost: workspace.hasPage && isRewriteHostSupportedUrl(pageUrl),
-        rewriteHostEnabled: workspace.activeRewriteHost,
+        showRewriteHost: tabs.hasPage && isTunnHostUrl(pageUrl),
+        canRewriteHost: tabs.hasPage && isRewriteHostSupportedUrl(pageUrl),
+        rewriteHostEnabled: tabs.activeRewriteHost,
         rewriteHostTarget: rewriteHostLocalhostTarget(pageUrl),
         showFloatToTerminal: widget.onFloatToTerminal != null,
         showCommentMode: _commentsAvailable,
-        commentModeEnabled: workspace.activeCommentMode,
+        commentModeEnabled: tabs.activeCommentMode,
         commentCount: workspace.activeTab?.commentCount ?? 0,
       ),
     );
@@ -76,7 +77,7 @@ extension _BrowserPageActions on _BrowserPageState {
     }
     switch (action) {
       case BrowserPageAction.toggleStandalone:
-        workspace.setStandalone(!workspace.activeStandalone);
+        tabs.setStandalone(!tabs.activeStandalone);
         _syncChrome();
       case BrowserPageAction.floatToTerminal:
         _handleFloatToTerminal();
@@ -88,7 +89,7 @@ extension _BrowserPageActions on _BrowserPageState {
         if (enabled == null) {
           return;
         }
-        await workspace.reload();
+        await tabs.reload();
         if (!mounted) {
           return;
         }
@@ -103,11 +104,11 @@ extension _BrowserPageActions on _BrowserPageState {
       case BrowserPageAction.findInPage:
         _openFindBar();
       case BrowserPageAction.zoomIn:
-        await workspace.zoomIn();
+        await tabs.zoomIn();
       case BrowserPageAction.zoomOut:
-        await workspace.zoomOut();
+        await tabs.zoomOut();
       case BrowserPageAction.resetZoom:
-        await workspace.resetZoom();
+        await tabs.resetZoom();
       case BrowserPageAction.clearSiteData:
         await _confirmClearSiteData();
     }
@@ -140,7 +141,7 @@ extension _BrowserPageActions on _BrowserPageState {
     if (!mounted || confirmed != true) {
       return;
     }
-    await widget.workspace.clearSiteData();
+    await widget.workspace.tabState.clearSiteData();
     if (!mounted) {
       return;
     }
@@ -169,7 +170,7 @@ extension _BrowserPageActions on _BrowserPageState {
     final generation = ++_findGeneration;
     final query = _findController.text;
     if (query.isEmpty) {
-      await widget.workspace.clearFindInPage();
+      await widget.workspace.tabState.clearFindInPage();
       if (!mounted ||
           !_findVisible ||
           generation != _findGeneration ||
@@ -179,7 +180,7 @@ extension _BrowserPageActions on _BrowserPageState {
       _updateState(() => _findResult = BrowserFindResult.none);
       return;
     }
-    final result = await widget.workspace.findInPage(query, forward: forward);
+    final result = await widget.workspace.tabState.findInPage(query, forward: forward);
     if (!mounted ||
         !_findVisible ||
         generation != _findGeneration ||
