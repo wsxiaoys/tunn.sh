@@ -114,6 +114,12 @@ func (r *runner) openResume(ctx context.Context, w *winner, carry <-chan *winner
 	if r.cfg.PingInterval > 0 && r.cfg.PingInterval < rcfg.DeadTimeout {
 		rcfg.PingInterval = r.cfg.PingInterval
 	}
+	if r.cfg.WriteProbeDelay > 0 {
+		rcfg.WriteProbeDelay = r.cfg.WriteProbeDelay
+	}
+	if r.cfg.HedgeDelay > 0 {
+		rcfg.HedgeDelay = r.cfg.HedgeDelay
+	}
 	rcfg.OnRTT = r.reportLiveRTT
 	rcfg.HedgeDial = func(hctx context.Context) (net.Conn, func(), error) {
 		dctx, hcancel := context.WithCancel(sessCtx)

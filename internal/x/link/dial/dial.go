@@ -218,6 +218,12 @@ type Config struct {
 	// PingInterval overrides the resume keepalive PING interval when > 0 and
 	// less than DeadTimeout (0 = resume.ClientDefaults().PingInterval).
 	PingInterval time.Duration
+	// WriteProbeDelay overrides resume.ClientDefaults().WriteProbeDelay when > 0
+	// (0 keeps the production default).
+	WriteProbeDelay time.Duration
+	// HedgeDelay overrides resume.ClientDefaults().HedgeDelay when > 0
+	// (0 keeps the production default). Values >= ProbeTimeout disable hedging.
+	HedgeDelay time.Duration
 	// DegradeCheckInterval is how often live direct QUIC stats are polled
 	// while riding a direct path (0 = DefaultDegradeCheckInterval).
 	DegradeCheckInterval time.Duration

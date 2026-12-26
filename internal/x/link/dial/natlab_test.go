@@ -2283,6 +2283,8 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 			UpgradeCooldown:     opts.upgradeCooldown,
 			UpgradeBackoff:      opts.upgradeBackoff,
 			PingInterval:        1 * time.Second,
+			WriteProbeDelay:     5 * time.Minute,
+			HedgeDelay:          5 * time.Minute,
 			DegradeConfirmDelay: 400 * time.Millisecond,
 			RelayTransport:      tr,
 			Log:                 &h.logBuf,
