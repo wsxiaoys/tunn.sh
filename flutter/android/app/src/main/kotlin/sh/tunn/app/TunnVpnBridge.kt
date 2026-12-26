@@ -233,6 +233,9 @@ class TunnVpnBridge internal constructor(
     }
 
     override suspend fun start(config: BridgeVpnStartConfig): BridgeVpnSnapshot {
+        if (config.keyPem.isBlank()) {
+            throw VpnBridgeError("bad_args", "Missing VPN SSH key.")
+        }
         if (!isProfileInstalled()) {
             throw VpnBridgeError("not_installed", "VPN permission has not been granted.")
         }

@@ -150,7 +150,11 @@ internal object TunnVpnJson {
             ok = obj.optBoolean("ok", true),
             node = obj.optString("node", "").trim().takeIf { it.isNotEmpty() },
             status = obj.optString("status", "").trim(),
-            policy = obj.optString("policy", "").trim(),
+            policy = if (obj.has("policy") && !obj.isNull("policy")) {
+                obj.optString("policy", "").trim()
+            } else {
+                null
+            },
         )
     }
 

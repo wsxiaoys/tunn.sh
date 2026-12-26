@@ -149,6 +149,21 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 	id := fmt.Sprintf("tun-%d", tunSeq)
 	tunMu.Unlock()
 
+	// Buffer status notifications emitted during tunsession.Start until
+	// tunInstances[id] is registered so native callbacks that synchronously
+	// query tunStatus(id) or call tunStop(id) never see an unregistered id,
+	// and failed starts never emit stale notifications.
+	type statusEvent struct {
+		node   string
+		status exit.Status
+	}
+	var (
+		gateMu  sync.Mutex
+		ready   bool
+		aborted bool
+		pending []statusEvent
+	)
+
 	sessCfg := tunsession.Config{
 		Device:          dev,
 		MTU:             mtu,
@@ -165,6 +180,17 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 		Log:             logw,
 		ProtectOverride: currentTunProtectCallback,
 		OnExitStatus: func(node string, status exit.Status) {
+			gateMu.Lock()
+			if aborted {
+				gateMu.Unlock()
+				return
+			}
+			if !ready {
+				pending = append(pending, statusEvent{node: node, status: status})
+				gateMu.Unlock()
+				return
+			}
+			gateMu.Unlock()
 			if cb := currentTunStatusCallback(); cb != nil {
 				cb(id, node, string(status))
 			}
@@ -174,17 +200,54 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 	platformTUNProfile().apply(&sessCfg)
 	sess, err := tunsession.Start(sessCfg)
 	if err != nil {
+		gateMu.Lock()
+		aborted = true
+		pending = nil
+		gateMu.Unlock()
 		return errorJSON(err)
 	}
+
+	initialNode := sess.SelectedExitNode()
+	initialStatus := string(sess.ExitStatus())
 
 	tunMu.Lock()
 	tunInstances[id] = sess
 	tunMu.Unlock()
 
+	for {
+		gateMu.Lock()
+		if len(pending) == 0 {
+			ready = true
+			gateMu.Unlock()
+			break
+		}
+		batch := pending
+		pending = nil
+		gateMu.Unlock()
+
+		stopped := false
+		for _, ev := range batch {
+			if lookupTUN(id) != sess {
+				stopped = true
+				break
+			}
+			if cb := currentTunStatusCallback(); cb != nil {
+				cb(id, ev.node, string(ev.status))
+			}
+		}
+		if stopped {
+			gateMu.Lock()
+			aborted = true
+			pending = nil
+			gateMu.Unlock()
+			break
+		}
+	}
+
 	return jsonString(map[string]any{
 		"id":     id,
-		"node":   sess.SelectedExitNode(),
-		"status": string(sess.ExitStatus()),
+		"node":   initialNode,
+		"status": initialStatus,
 	})
 }
 
