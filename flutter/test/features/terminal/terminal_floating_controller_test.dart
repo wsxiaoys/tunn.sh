@@ -433,5 +433,69 @@ void main() {
         expect(ctrl.floatedBrowserTabIds(), {'tab-20'});
       },
     );
+
+    test(
+      'updateItemInPlace preserves dock order and tucked state while updating fields',
+      () {
+        final ctrl = TerminalFloatingController();
+        addTearDown(ctrl.dispose);
+
+        final now = DateTime(2026, 12, 26, 12, 0);
+        final itemA = TerminalFloatingItem(
+          id: TerminalFloatingItem.idForBrowser('tab-a'),
+          nodeId: 'node-a',
+          path: 'http://workstation-a.tunn:5173/a',
+          previewUrl: 'http://workstation-a.tunn:5173/a',
+          browserTabId: 'tab-a',
+          title: 'Tab A',
+          subtitle: 'workstation-a.tunn:5173/a',
+          kind: TerminalFloatingItemKind.browser,
+          commentModeEnabled: true,
+          floatedAt: now,
+        );
+        final itemB = TerminalFloatingItem(
+          id: TerminalFloatingItem.idForBrowser('tab-b'),
+          nodeId: 'node-a',
+          path: 'http://workstation-a.tunn:5173/b',
+          previewUrl: 'http://workstation-a.tunn:5173/b',
+          browserTabId: 'tab-b',
+          title: 'Tab B',
+          subtitle: 'workstation-a.tunn:5173/b',
+          kind: TerminalFloatingItemKind.browser,
+          commentModeEnabled: false,
+          floatedAt: now.add(const Duration(seconds: 5)),
+        );
+
+        ctrl.floatItem(itemA);
+        ctrl.floatItem(itemB);
+        ctrl.setTucked(false);
+
+        final updatedA = itemA.copyWith(
+          path: 'http://workstation-a.tunn:5173/a-updated',
+          previewUrl: 'http://workstation-a.tunn:5173/a-updated',
+          title: 'Tab A Updated',
+          commentModeEnabled: false,
+        );
+        final changed = ctrl.updateItemInPlace(
+          'node-a',
+          itemA.id,
+          updatedA,
+          notifyEviction: false,
+        );
+
+        expect(changed, isTrue);
+        expect(ctrl.tucked, isFalse);
+        final items = ctrl.itemsForNode('node-a');
+        expect(items.map((e) => e.id).toList(), [itemB.id, itemA.id]);
+        expect(items[1].title, 'Tab A Updated');
+        expect(items[1].previewUrl, 'http://workstation-a.tunn:5173/a-updated');
+        expect(items[1].commentModeEnabled, isFalse);
+
+        expect(
+          ctrl.updateItemInPlace('node-a', 'browser:missing', updatedA),
+          isFalse,
+        );
+      },
+    );
   });
 }

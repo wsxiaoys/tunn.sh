@@ -69,6 +69,7 @@ class BrowserTab extends ChangeNotifier {
   /// address a restored tab was seeded with. It backs the address bar before
   /// the web view reports its first navigation.
   String _address;
+  String _title = '';
 
   BrowserNavigationState? get _navigation => driver.navigation.value;
 
@@ -88,8 +89,15 @@ class BrowserTab extends ChangeNotifier {
     return _address;
   }
 
-  /// The current page title, or `""` before it is known.
-  String get title => _navigation?.title ?? '';
+  /// The current page title, or `""` before it is known. Preserves the last
+  /// reported title across native platform-view detach/reattach cycles.
+  String get title {
+    final navigation = _navigation;
+    if (navigation != null) {
+      return navigation.title;
+    }
+    return _title;
+  }
 
   bool get canGoBack => _navigation?.canGoBack ?? false;
 
@@ -159,6 +167,9 @@ class BrowserTab extends ChangeNotifier {
   Future<void> navigate(String url) {
     if (url.isEmpty) {
       return Future<void>.value();
+    }
+    if (url != _address) {
+      _title = '';
     }
     _address = url;
     notifyListeners();
@@ -364,9 +375,12 @@ class BrowserTab extends ChangeNotifier {
     final error = driver.error.value;
     if (navigation != null && navigation.url.isNotEmpty) {
       if (error == null) {
-        // Keep the fallback address in sync with live in-page navigations so
-        // reattaching a pooled native view never flashes an older URL.
+        // Keep the fallback address/title in sync with live in-page navigations
+        // so reattaching a pooled native view never flashes an older URL/title.
         _address = navigation.url;
+        if (navigation.title.isNotEmpty) {
+          _title = navigation.title;
+        }
       }
       if (!navigation.isLoading) {
         // The document finished: keep the connecting state off from now on.

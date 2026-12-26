@@ -209,6 +209,26 @@ extension _AppShellRoutes on _AppShellState {
         ua.port == ub.port;
   }
 
+  static bool _inlineCommentsEqual(
+    List<TerminalInlineComment> a,
+    List<TerminalInlineComment> b,
+  ) {
+    if (a.length != b.length) {
+      return false;
+    }
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].id != b[i].id ||
+          a[i].kind != b[i].kind ||
+          a[i].targetLabel != b[i].targetLabel ||
+          a[i].anchor != b[i].anchor ||
+          a[i].comment != b[i].comment ||
+          !listEquals(a[i].screenshotBytes, b[i].screenshotBytes)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   static bool _sameBrowserTargetUrl(String a, String b) {
     final ua = Uri.tryParse(a);
     final ub = Uri.tryParse(b);
@@ -486,6 +506,18 @@ extension _AppShellRoutes on _AppShellState {
             ? latestTab.title.trim()
             : (browserHostOf(tabUrl) ?? displayUrl);
         final nextId = TerminalFloatingItem.idForBrowser(latestTab.id);
+        final existing =
+            widget.workspaceController.floatingWindows.findItem(
+              floatNodeId,
+              nextId,
+            ) ??
+            (restoringItem != null && latestTab.id == initialTab?.id
+                ? widget.workspaceController.floatingWindows.findItem(
+                      floatNodeId,
+                      restoringItem.id,
+                    ) ??
+                    restoringItem
+                : null);
         if (restoringItem != null &&
             restoringItem.id != nextId &&
             latestTab.id == initialTab?.id) {
@@ -505,7 +537,7 @@ extension _AppShellRoutes on _AppShellState {
           subtitle: displayUrl,
           kind: TerminalFloatingItemKind.browser,
           commentModeEnabled: latestTab.commentModeEnabled,
-          cachedImageBytes: snapshot,
+          cachedImageBytes: snapshot ?? existing?.cachedImageBytes,
           comments: latestTab.comments,
           floatedAt: DateTime.now(),
         );
@@ -669,9 +701,9 @@ extension _AppShellRoutes on _AppShellState {
         final liveTab = (trackedTabId != null && trackedTabId.isNotEmpty)
             ? _browserWorkspace.floatingTabById(trackedTabId)
             : null;
-        if (liveTab != null) {
-          if (liveTab.url.isNotEmpty) {
-            final tabUrl = liveTab.url;
+        if (liveTab != null && restoringItem.browserTabId != liveTab.id) {
+          final tabUrl = liveTab.url;
+          if (tabUrl.isNotEmpty) {
             final displayUrl = formatBrowserDisplayUrl(tabUrl);
             final title = liveTab.title.trim().isNotEmpty
                 ? liveTab.title.trim()
@@ -679,28 +711,27 @@ extension _AppShellRoutes on _AppShellState {
             final nextId = TerminalFloatingItem.idForBrowser(liveTab.id);
             final existing = widget.workspaceController.floatingWindows
                 .findItem(floatNodeId, restoringItem.id);
-            if (restoringItem.id != nextId) {
-              widget.workspaceController.floatingWindows.removeItem(
-                floatNodeId,
-                restoringItem.id,
-                notifyEviction: false,
-              );
-            }
             final base = existing ?? restoringItem;
-            widget.workspaceController.floatingWindows.floatItem(
-              base.copyWith(
-                id: nextId,
-                path: tabUrl,
-                previewUrl: tabUrl,
-                browserTabId: liveTab.id,
-                title: title,
-                subtitle: displayUrl,
-                commentModeEnabled: liveTab.commentModeEnabled,
-                comments: liveTab.comments,
-              ),
+            final updated = base.copyWith(
+              id: nextId,
+              path: tabUrl,
+              previewUrl: tabUrl,
+              browserTabId: liveTab.id,
+              title: title,
+              subtitle: displayUrl,
+              commentModeEnabled: liveTab.commentModeEnabled,
+              comments: liveTab.comments,
             );
+            if (!widget.workspaceController.floatingWindows.updateItemInPlace(
+              floatNodeId,
+              restoringItem.id,
+              updated,
+              notifyEviction: false,
+            )) {
+              widget.workspaceController.floatingWindows.floatItem(updated);
+            }
           }
-        } else {
+        } else if (liveTab == null) {
           widget.workspaceController.floatingWindows.removeItem(
             floatNodeId,
             restoringItem.id,
@@ -708,19 +739,50 @@ extension _AppShellRoutes on _AppShellState {
           );
         }
       }
-      // Prune any floated browser cards on this node whose underlying tab was
-      // closed from TUI TabSwitcherSheet while BrowserPage was open.
+      // Sync every live floated browser card on this node in-place (preserving
+      // dock order and tuck state) and prune any card whose tab was closed
+      // while BrowserPage was open.
       final currentFloats = widget.workspaceController.floatingWindows
           .itemsForNode(floatNodeId);
       for (final item in currentFloats) {
         if (!item.isBrowser) continue;
         final tabId = item.browserTabId;
-        if (tabId == null ||
-            tabId.isEmpty ||
-            _browserWorkspace.floatingTabById(tabId) == null) {
+        final liveTab = (tabId != null && tabId.isNotEmpty)
+            ? _browserWorkspace.floatingTabById(tabId)
+            : null;
+        if (liveTab == null) {
           widget.workspaceController.floatingWindows.removeItem(
             floatNodeId,
             item.id,
+            notifyEviction: false,
+          );
+          continue;
+        }
+        final tabUrl = liveTab.url;
+        if (tabUrl.isEmpty) continue;
+        final displayUrl = formatBrowserDisplayUrl(tabUrl);
+        final title = liveTab.title.trim().isNotEmpty
+            ? liveTab.title.trim()
+            : (browserHostOf(tabUrl) ?? displayUrl);
+        final needsUpdate =
+            item.path != tabUrl ||
+            item.previewUrl != tabUrl ||
+            item.title != title ||
+            item.subtitle != displayUrl ||
+            item.commentModeEnabled != liveTab.commentModeEnabled ||
+            !_inlineCommentsEqual(item.comments, liveTab.comments);
+        if (needsUpdate) {
+          widget.workspaceController.floatingWindows.updateItemInPlace(
+            floatNodeId,
+            item.id,
+            item.copyWith(
+              path: tabUrl,
+              previewUrl: tabUrl,
+              title: title,
+              subtitle: displayUrl,
+              commentModeEnabled: liveTab.commentModeEnabled,
+              comments: liveTab.comments,
+            ),
             notifyEviction: false,
           );
         }

@@ -555,5 +555,105 @@ void main() {
       expect(find.byType(UiKitView), findsNothing);
       expect(controller.viewId, isNull);
     });
+
+    test(
+      'detachChannel preserves state, ignores mismatched viewId, and queues loadUrl until next attach',
+      () async {
+        final controller = NativeBrowserController();
+        final calls7 = <(String, List<Object?>?)>[];
+        final calls8 = <(String, List<Object?>?)>[];
+        addTearDown(() {
+          controller.dispose();
+          clearHostRecorder(7);
+          clearHostRecorder(8);
+        });
+
+        registerHostRecorder(7, calls7);
+        controller.attach(7);
+        await emit(7, 'onNavigationState', [
+          BridgeBrowserNavigationState(
+            url: 'http://workstation-a.tunn:5173/dashboard',
+            title: 'Dashboard',
+            canGoBack: false,
+            canGoForward: false,
+            isLoading: false,
+            progress: 1.0,
+          ),
+        ]);
+        await emit(7, 'onFavicon', ['data:image/png;base64,AAAA']);
+
+        // Mismatched expectedViewId leaves the channel bound.
+        controller.detachChannel(expectedViewId: 99);
+        expect(controller.viewId, 7);
+
+        // Matching detachChannel unbinds Pigeon without clearing navigation/favicon.
+        controller.detachChannel(expectedViewId: 7);
+        expect(controller.viewId, isNull);
+        expect(
+          controller.navigation.value?.url,
+          'http://workstation-a.tunn:5173/dashboard',
+        );
+        expect(controller.navigation.value?.title, 'Dashboard');
+        expect(controller.favicon.value, 'data:image/png;base64,AAAA');
+
+        // Events on the torn-down channel 7 are ignored.
+        await emit(7, 'onNavigationState', [
+          BridgeBrowserNavigationState(
+            url: 'http://workstation-a.tunn:5173/stale',
+            title: 'Stale',
+            canGoBack: false,
+            canGoForward: false,
+            isLoading: false,
+            progress: 1.0,
+          ),
+        ]);
+        expect(
+          controller.navigation.value?.url,
+          'http://workstation-a.tunn:5173/dashboard',
+        );
+
+        // Clear channel 7 handler to simulate native deinit/dispose.
+        clearHostRecorder(7);
+        calls7.clear();
+
+        // loadUrl while detached queues the URL instead of calling dead channel 7.
+        await controller.loadUrl('http://workstation-a.tunn:5173/settings');
+        expect(calls7, isEmpty);
+        expect(
+          controller.pendingLoadUrl,
+          'http://workstation-a.tunn:5173/settings',
+        );
+        expect(controller.navigation.value, isNull);
+
+        // Re-attaching on replacement viewId 8 flushes the queued loadUrl.
+        registerHostRecorder(8, calls8);
+        controller.attach(8);
+        await pumpEventQueue();
+        expect(controller.viewId, 8);
+        expect(controller.pendingLoadUrl, isNull);
+        expect(calls8.single.$1, 'loadUrl');
+        expect(calls8.single.$2, ['http://workstation-a.tunn:5173/settings']);
+      },
+    );
+
+    test(
+      'loadUrl before first attach is not queued so initial mount does not double-load',
+      () async {
+        final controller = NativeBrowserController();
+        final calls7 = <(String, List<Object?>?)>[];
+        addTearDown(() {
+          controller.dispose();
+          clearHostRecorder(7);
+        });
+
+        await controller.loadUrl('http://workstation-a.tunn:5173/initial');
+        expect(controller.pendingLoadUrl, isNull);
+
+        registerHostRecorder(7, calls7);
+        controller.attach(7);
+        await pumpEventQueue();
+        expect(calls7, isEmpty);
+      },
+    );
   });
 }

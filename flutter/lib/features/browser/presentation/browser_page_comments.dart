@@ -224,7 +224,9 @@ extension _BrowserPageComments on _BrowserPageState {
     } catch (_) {
       rawBytes = null;
     }
-    if (!mounted) {
+    if (!mounted ||
+        widget.workspace.isDisposed ||
+        widget.workspace.tabById(active.id) == null) {
       return;
     }
     if (rawBytes == null || rawBytes.isEmpty) {
@@ -238,7 +240,11 @@ extension _BrowserPageComments on _BrowserPageState {
       confirmLabel: 'Add to comments',
     );
     final pngBytes = result?.pngBytes;
-    if (!mounted || pngBytes == null || pngBytes.isEmpty) {
+    if (!mounted ||
+        widget.workspace.isDisposed ||
+        widget.workspace.tabById(active.id) == null ||
+        pngBytes == null ||
+        pngBytes.isEmpty) {
       return;
     }
     final uri = Uri.tryParse(active.url);

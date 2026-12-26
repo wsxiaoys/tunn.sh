@@ -6,12 +6,14 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/app/socks_sync_coordinator.dart';
+import 'package:tunn_app/core/platform/browser_bridge.g.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_hub_sheet.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -2035,6 +2037,415 @@ void main() {
         expect(sentPayload, contains('  Image: $uploadedPath'));
         expect(sentPayload, contains('Polish mobile header'));
         expect(termSession.sentStrings.last, '\r');
+      },
+    );
+
+    testWidgets(
+      're-tapping a floated same-origin link with a new path detaches stale NativeBrowserController channel and issues loadUrl after re-attach',
+      (tester) async {
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        String hostChannel(int viewId, String method) =>
+            'dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.$method.$viewId';
+        String flutterChannel(int viewId, String method) =>
+            'dev.flutter.pigeon.tunn_app.TunnBrowserFlutterApi.$method.$viewId';
+
+        final loads101 = <String>[];
+        final loads102 = <String>[];
+        void registerHost(int viewId, List<String> loadSink) {
+          messenger.setMockMessageHandler(hostChannel(viewId, 'loadUrl'), (
+            message,
+          ) async {
+            final decoded =
+                TunnBrowserHostApi.pigeonChannelCodec.decodeMessage(message)
+                    as List<Object?>?;
+            if (decoded != null && decoded.isNotEmpty) {
+              loadSink.add(decoded.first! as String);
+            }
+            return TunnBrowserHostApi.pigeonChannelCodec.encodeMessage(
+              <Object?>[null],
+            );
+          });
+          messenger.setMockMessageHandler(
+            hostChannel(viewId, 'takeSnapshot'),
+            (_) async => TunnBrowserHostApi.pigeonChannelCodec.encodeMessage(
+              <Object?>[null],
+            ),
+          );
+        }
+
+        void clearHost(int viewId) {
+          messenger.setMockMessageHandler(hostChannel(viewId, 'loadUrl'), null);
+          messenger.setMockMessageHandler(
+            hostChannel(viewId, 'takeSnapshot'),
+            null,
+          );
+        }
+
+        addTearDown(() {
+          clearHost(101);
+          clearHost(102);
+        });
+
+        final controller = await readyController();
+        final storage = BrowserStorageRepository(MemoryKvStore());
+        late final SocksSyncCoordinator socksSync;
+        final browserWs = BrowserWorkspaceController(
+          startProxy: () => socksSync.ensureProxy(),
+          socksProxy: proxy,
+          createDriver: NativeBrowserController.new,
+          storage: storage,
+        );
+        socksSync = SocksSyncCoordinator(
+          roomController: controller,
+          browserWorkspace: browserWs,
+          socksProxy: proxy,
+        );
+        final terminalWs = TerminalWorkspaceController(
+          FakeTerminalRepository(),
+        );
+        addTearDown(() {
+          socksSync.dispose();
+          browserWs.dispose();
+          terminalWs.dispose();
+        });
+
+        await tester.pumpWidget(
+          shell(
+            controller,
+            browserStorage: storage,
+            browserWorkspace: browserWs,
+            socksSyncCoordinator: socksSync,
+            workspaceController: terminalWs,
+          ),
+        );
+        await settle(tester);
+        await openRoomTab(tester);
+        await tester.tap(find.text('laptop'));
+        await settle(tester);
+
+        final nodeId = terminalWs.activeSession!.host.id;
+        final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
+        terminal.deps.onOpenBrowserUrl!(
+          'http://laptop.tunn:5173/dashboard',
+          initialCommentMode: true,
+        );
+        await settle(tester);
+
+        final tab = browserWs.activeFloatingTabForNode(nodeId)!;
+        final native = tab.nativeController!;
+        registerHost(101, loads101);
+        native.attach(101);
+        await messenger.handlePlatformMessage(
+          flutterChannel(101, 'onNavigationState'),
+          TunnBrowserFlutterApi.pigeonChannelCodec.encodeMessage(<Object?>[
+            BridgeBrowserNavigationState(
+              url: 'http://laptop.tunn:5173/dashboard',
+              title: 'Dev Dashboard',
+              canGoBack: false,
+              canGoForward: false,
+              isLoading: false,
+              progress: 1.0,
+            ),
+          ]),
+          (_) {},
+        );
+        await settle(tester);
+        expect(native.viewId, 101);
+
+        // Float to terminal -> unmounts BrowserPage and detaches channel 101.
+        await tester.tap(find.byKey(const ValueKey('browser-float-button')));
+        await settle(tester);
+        expect(native.viewId, isNull);
+        final floated = terminalWs.floatingWindows.itemsForNode(nodeId).single;
+        expect(floated.title, 'Dev Dashboard');
+        expect(floated.previewUrl, 'http://laptop.tunn:5173/dashboard');
+
+        // Tear down channel 101 handlers (matching native deinit/dispose).
+        clearHost(101);
+
+        // Re-tap same origin with a DIFFERENT path -> queues navigation until
+        // replacement platform view 102 attaches (no PlatformException on 101).
+        terminal.deps.onOpenBrowserUrl!(
+          'http://laptop.tunn:5173/settings?tab=2',
+          initialCommentMode: true,
+        );
+        await settle(tester);
+
+        expect(loads101, isEmpty);
+        expect(browserWs.floatingTabsForNode(nodeId), hasLength(1));
+        expect(browserWs.activeFloatingTabForNode(nodeId), same(tab));
+        expect(tab.url, 'http://laptop.tunn:5173/settings?tab=2');
+        expect(
+          native.pendingLoadUrl,
+          'http://laptop.tunn:5173/settings?tab=2',
+        );
+
+        // Replacement platform view 102 attaches -> flushes loadUrl on channel 102.
+        registerHost(102, loads102);
+        native.attach(102);
+        await tester.pumpAndSettle();
+
+        expect(native.pendingLoadUrl, isNull);
+        expect(loads102, ['http://laptop.tunn:5173/settings?tab=2']);
+      },
+    );
+
+    testWidgets(
+      'switching across multiple floated tabs on the same node syncs every floated card and badge in-place on return',
+      (tester) async {
+        final controller = await readyController();
+        final storage = BrowserStorageRepository(MemoryKvStore());
+        final drivers = FakeBrowserDriverFactory();
+        late final SocksSyncCoordinator socksSync;
+        final browserWs = BrowserWorkspaceController(
+          startProxy: () => socksSync.ensureProxy(),
+          socksProxy: proxy,
+          createDriver: drivers.call,
+          storage: storage,
+        );
+        socksSync = SocksSyncCoordinator(
+          roomController: controller,
+          browserWorkspace: browserWs,
+          socksProxy: proxy,
+        );
+        final terminalWs = TerminalWorkspaceController(
+          FakeTerminalRepository(),
+        );
+        addTearDown(() {
+          socksSync.dispose();
+          browserWs.dispose();
+          terminalWs.dispose();
+        });
+
+        await tester.pumpWidget(
+          shell(
+            controller,
+            browserStorage: storage,
+            browserWorkspace: browserWs,
+            socksSyncCoordinator: socksSync,
+            workspaceController: terminalWs,
+          ),
+        );
+        await settle(tester);
+        await openRoomTab(tester);
+        await tester.tap(find.text('laptop'));
+        await settle(tester);
+
+        final nodeId = terminalWs.activeSession!.host.id;
+        final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
+
+        // Float F1 and F2 on the same node -> dock order is [F2, F1].
+        terminal.deps.onOpenBrowserUrl!(
+          'http://laptop.tunn:5173/first',
+          initialCommentMode: true,
+        );
+        await settle(tester);
+        final tabF1 = browserWs.activeFloatingTabForNode(nodeId)!;
+        drivers.drivers.last.navigation.value = navigationState(
+          url: 'http://laptop.tunn:5173/first',
+          title: 'First App',
+        );
+        await settle(tester);
+        await tester.tap(find.byKey(const ValueKey('browser-float-button')));
+        await settle(tester);
+
+        terminal.deps.onOpenBrowserUrl!(
+          'http://laptop.tunn:5174/second',
+          initialCommentMode: true,
+        );
+        await settle(tester);
+        final tabF2 = browserWs.activeFloatingTabForNode(nodeId)!;
+        drivers.drivers.last.navigation.value = navigationState(
+          url: 'http://laptop.tunn:5174/second',
+          title: 'Second App',
+        );
+        await settle(tester);
+        await tester.tap(find.byKey(const ValueKey('browser-float-button')));
+        await settle(tester);
+
+        final initialItems = terminalWs.floatingWindows.itemsForNode(nodeId);
+        expect(initialItems.map((e) => e.browserTabId).toList(), [
+          tabF2.id,
+          tabF1.id,
+        ]);
+
+        // Flow 1 (restoringItem == null): tap a new link F3, switch to F1,
+        // add a comment + navigate + toggle Comment mode OFF on F1, press Back.
+        terminal.deps.onOpenBrowserUrl!(
+          'https://example.com/third',
+          initialCommentMode: false,
+        );
+        await settle(tester);
+        browserWs.switchFloatingTab(nodeId, tabF1.id);
+        await settle(tester);
+
+        await tester.tap(find.byKey(BrowserPage.addCommentButtonKey));
+        await settle(tester);
+        await tester.enterText(
+          find.byKey(BrowserPage.inlineCommentInputKey),
+          'Fix F1 header',
+        );
+        await tester.tap(find.byKey(BrowserPage.inlineCommentSubmitKey));
+        await settle(tester);
+
+        await tabF1.navigate('http://laptop.tunn:5173/first-updated');
+        drivers.drivers[0].navigation.value = navigationState(
+          url: 'http://laptop.tunn:5173/first-updated',
+          title: 'First Updated',
+        );
+        await settle(tester);
+
+        await tester.tap(find.byTooltip('More'));
+        await settle(tester);
+        await tester.tap(
+          find.byKey(const ValueKey('page-action-comment-mode')),
+        );
+        await settle(tester);
+
+        await tester.binding.handlePopRoute();
+        await settle(tester);
+
+        // Unfloated F3 cleaned up; dock order preserved [F2, F1]; F1 synced in-place.
+        final afterFlow1 = terminalWs.floatingWindows.itemsForNode(nodeId);
+        expect(afterFlow1.map((e) => e.browserTabId).toList(), [
+          tabF2.id,
+          tabF1.id,
+        ]);
+        final syncedF1 = afterFlow1[1];
+        expect(syncedF1.previewUrl, 'http://laptop.tunn:5173/first-updated');
+        expect(syncedF1.title, 'First Updated');
+        expect(syncedF1.commentModeEnabled, isFalse);
+        expect(syncedF1.commentCount, 1);
+
+        // Open dock -> FloatingCommentCountBadge for F1 renders "1".
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await settle(tester);
+        final badgeF1 = find.byKey(
+          TerminalFloatingDock.cardCommentBadgeKeyFor(syncedF1.id),
+        );
+        expect(badgeF1, findsOneWidget);
+        expect(
+          find.descendant(of: badgeF1, matching: find.text('1')),
+          findsOneWidget,
+        );
+
+        // Flow 2: restore F1, switch to F2, queue a comment on F2, press Back.
+        await tester.tap(
+          find.byKey(TerminalFloatingDock.cardKeyFor(syncedF1.id)),
+        );
+        await settle(tester);
+        browserWs.switchFloatingTab(nodeId, tabF2.id);
+        await settle(tester);
+
+        await tester.tap(find.byKey(BrowserPage.addCommentButtonKey));
+        await settle(tester);
+        await tester.enterText(
+          find.byKey(BrowserPage.inlineCommentInputKey),
+          'Tighten F2 spacing',
+        );
+        await tester.tap(find.byKey(BrowserPage.inlineCommentSubmitKey));
+        await settle(tester);
+
+        await tester.binding.handlePopRoute();
+        await settle(tester);
+
+        // Dock order still [F2, F1] and BOTH F2 and F1 items have commentCount == 1.
+        final afterFlow2 = terminalWs.floatingWindows.itemsForNode(nodeId);
+        expect(afterFlow2.map((e) => e.browserTabId).toList(), [
+          tabF2.id,
+          tabF1.id,
+        ]);
+        expect(afterFlow2[0].commentCount, 1);
+        expect(afterFlow2[1].commentCount, 1);
+
+        // Re-open dock (it tucked when restoring F1) -> both badges render "1".
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await settle(tester);
+        final badgeF2 = find.byKey(
+          TerminalFloatingDock.cardCommentBadgeKeyFor(afterFlow2[0].id),
+        );
+        expect(badgeF2, findsOneWidget);
+        expect(
+          find.descendant(of: badgeF2, matching: find.text('1')),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      're-floating a browser window preserves cachedImageBytes when takeSnapshot returns null',
+      (tester) async {
+        final controller = await readyController();
+        final storage = BrowserStorageRepository(MemoryKvStore());
+        final drivers = FakeBrowserDriverFactory();
+        late final SocksSyncCoordinator socksSync;
+        final browserWs = BrowserWorkspaceController(
+          startProxy: () => socksSync.ensureProxy(),
+          socksProxy: proxy,
+          createDriver: drivers.call,
+          storage: storage,
+        );
+        socksSync = SocksSyncCoordinator(
+          roomController: controller,
+          browserWorkspace: browserWs,
+          socksProxy: proxy,
+        );
+        final terminalWs = TerminalWorkspaceController(
+          FakeTerminalRepository(),
+        );
+        addTearDown(() {
+          socksSync.dispose();
+          browserWs.dispose();
+          terminalWs.dispose();
+        });
+
+        await tester.pumpWidget(
+          shell(
+            controller,
+            browserStorage: storage,
+            browserWorkspace: browserWs,
+            socksSyncCoordinator: socksSync,
+            workspaceController: terminalWs,
+          ),
+        );
+        await settle(tester);
+        await openRoomTab(tester);
+        await tester.tap(find.text('laptop'));
+        await settle(tester);
+
+        final nodeId = terminalWs.activeSession!.host.id;
+        final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
+        terminal.deps.onOpenBrowserUrl!(
+          'http://laptop.tunn:5173/preview',
+          initialCommentMode: true,
+        );
+        await settle(tester);
+
+        final savedBytes = Uint8List.fromList(const <int>[1, 2, 3, 4]);
+        drivers.drivers.single.snapshotResult = savedBytes;
+        await tester.tap(find.byKey(const ValueKey('browser-float-button')));
+        await settle(tester);
+
+        final firstFloat =
+            terminalWs.floatingWindows.itemsForNode(nodeId).single;
+        expect(firstFloat.cachedImageBytes, savedBytes);
+
+        // Restore and re-float when snapshot capture returns null.
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await settle(tester);
+        await tester.tap(
+          find.byKey(TerminalFloatingDock.cardKeyFor(firstFloat.id)),
+        );
+        await settle(tester);
+
+        drivers.drivers.single.snapshotResult = null;
+        await tester.tap(find.byKey(const ValueKey('browser-float-button')));
+        await settle(tester);
+
+        final secondFloat =
+            terminalWs.floatingWindows.itemsForNode(nodeId).single;
+        expect(secondFloat.cachedImageBytes, savedBytes);
       },
     );
   });

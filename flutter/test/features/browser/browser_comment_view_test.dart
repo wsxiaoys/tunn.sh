@@ -6,12 +6,14 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/domain/dev_preview_view_pool.dart';
+import 'package:tunn_app/core/platform/browser_bridge.g.dart';
 import 'package:tunn_app/core/presentation/image_markup/image_markup_page.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/features/browser/presentation/browser_comment_js.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_page_actions_sheet.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
@@ -623,6 +625,214 @@ void main() {
         // Closing the tab releases it from the pool.
         await h.workspace.closeTab(tab.id);
         expect(released, [tab.id]);
+      },
+    );
+
+    testWidgets(
+      'BrowserPage detaches NativeBrowserController on unmount and does not clobber native recreateFromDead on restore',
+      (tester) async {
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        String hostChannel(int viewId, String method) =>
+            'dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.$method.$viewId';
+        String flutterChannel(int viewId, String method) =>
+            'dev.flutter.pigeon.tunn_app.TunnBrowserFlutterApi.$method.$viewId';
+
+        final loadUrls1 = <String>[];
+        final loadUrls2 = <String>[];
+        void registerLoadRecorder(int viewId, List<String> sink) {
+          messenger.setMockMessageHandler(hostChannel(viewId, 'loadUrl'), (
+            message,
+          ) async {
+            final decoded =
+                TunnBrowserHostApi.pigeonChannelCodec.decodeMessage(message)
+                    as List<Object?>?;
+            if (decoded != null && decoded.isNotEmpty) {
+              sink.add(decoded.first! as String);
+            }
+            return TunnBrowserHostApi.pigeonChannelCodec.encodeMessage(
+              <Object?>[null],
+            );
+          });
+        }
+
+        addTearDown(() {
+          messenger.setMockMessageHandler(hostChannel(1, 'loadUrl'), null);
+          messenger.setMockMessageHandler(hostChannel(2, 'loadUrl'), null);
+        });
+
+        final pool = DevPreviewViewPool(releaseView: (_) async {});
+        final room = RoomController(
+          InMemoryRoomRepository(paired: true),
+          FakeRoomClient(
+            info: const RoomInfo(
+              room: 'dev-room',
+              self: 'dev',
+              nodes: [
+                RoomNode(
+                  name: 'workstation-a',
+                  platform: 'linux',
+                  status: NodeStatus.online,
+                ),
+              ],
+            ),
+          ),
+        );
+        await room.init();
+        final workspace = BrowserWorkspaceController(
+          startProxy: () async => testSocksEndpoint,
+          createDriver: NativeBrowserController.new,
+          devPreviewViews: pool,
+        );
+        await workspace.ensureProxy();
+        addTearDown(() {
+          workspace.dispose();
+          room.dispose();
+        });
+
+        final tab = workspace.newTab(
+          url: 'http://workstation-a.tunn:5173/dashboard',
+        );
+        final native = tab.nativeController!;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
+            home: BrowserPage(
+              workspace: workspace,
+              roomController: room,
+              palette: palette,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Simulate platform view 1 attaching and reporting navigation state.
+        registerLoadRecorder(1, loadUrls1);
+        native.attach(1);
+        await messenger.handlePlatformMessage(
+          flutterChannel(1, 'onNavigationState'),
+          TunnBrowserFlutterApi.pigeonChannelCodec.encodeMessage(<Object?>[
+            BridgeBrowserNavigationState(
+              url: 'http://workstation-a.tunn:5173/dashboard',
+              title: 'Dashboard',
+              canGoBack: false,
+              canGoForward: false,
+              isLoading: false,
+              progress: 1.0,
+            ),
+          ]),
+          (_) {},
+        );
+        await tester.pumpAndSettle();
+        expect(native.viewId, 1);
+        expect(tab.title, 'Dashboard');
+
+        // Unmount BrowserPage -> detaches channel 1 without losing url/title.
+        await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+        await tester.pumpAndSettle();
+        expect(native.viewId, isNull);
+        expect(pool.isHidden(tab.id), isTrue);
+        expect(tab.url, 'http://workstation-a.tunn:5173/dashboard');
+        expect(tab.title, 'Dashboard');
+
+        // Tear down channel 1 and simulate OS killing parked WebView.
+        messenger.setMockMessageHandler(hostChannel(1, 'loadUrl'), null);
+        pool.markViewDead(tab.id);
+        expect(pool.isDead(tab.id), isTrue);
+
+        // Remount BrowserPage -> consumes dead flag, marks visible, and does
+        // NOT schedule a Dart-side loadUrl that would clobber native
+        // `.recreateFromDead` / iOS `interactionState`.
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
+            home: BrowserPage(
+              workspace: workspace,
+              roomController: room,
+              palette: palette,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        registerLoadRecorder(2, loadUrls2);
+        native.attach(2);
+        await tester.pumpAndSettle();
+
+        expect(pool.isDead(tab.id), isFalse);
+        expect(pool.isVisible(tab.id), isTrue);
+        expect(loadUrls1, isEmpty);
+        expect(loadUrls2, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'closing active tab while screenshot markup sheet is open does not mutate disposed tab',
+      (tester) async {
+        final h = await buildHarness();
+        addTearDown(() {
+          h.workspace.dispose();
+          h.room.dispose();
+        });
+
+        final testPng = await tester.runAsync(_createValidTestPng);
+        final tab1 = h.workspace.newTab(
+          url: 'http://workstation-a.tunn:5173/metrics',
+          commentModeEnabled: true,
+        );
+        h.drivers.drivers[0].snapshotResult = testPng;
+        h.drivers.drivers[0].navigation.value = navigationState(
+          url: 'http://workstation-a.tunn:5173/metrics',
+          title: 'Metrics',
+        );
+        final tab2 = h.workspace.newTab(
+          url: 'http://workstation-a.tunn:5173/logs',
+          commentModeEnabled: true,
+          activate: false,
+        );
+        h.drivers.drivers[1].navigation.value = navigationState(
+          url: 'http://workstation-a.tunn:5173/logs',
+          title: 'Logs',
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
+            home: BrowserPage(
+              workspace: h.workspace,
+              roomController: h.room,
+              palette: palette,
+              enableCommentMode: true,
+              onSendComments: (_, _, {summary}) => true,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(BrowserPage.screenshotCommentButtonKey));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 150)),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(TerminalImageMarkupPage), findsOneWidget);
+
+        // Close tab1 while markup sheet is still open.
+        await h.workspace.closeTab(tab1.id);
+        await tester.pump();
+
+        // Confirming markup returns safely without mutating the closed tab.
+        await tester.tap(find.text('Add to comments'));
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 150)),
+        );
+        await tester.pumpAndSettle();
+
+        expect(tab2.commentCount, 0);
+        expect(h.workspace.tabById(tab1.id), isNull);
       },
     );
   });

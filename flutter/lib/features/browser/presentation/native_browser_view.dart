@@ -218,6 +218,8 @@ class NativeBrowserController implements BrowserWebViewDriver {
   late final _NativeBrowserFlutterApiHandler _flutterApiHandler;
   TunnBrowserHostApi? _hostApi;
   int? _viewId;
+  bool _hasAttached = false;
+  String? _pendingLoadUrl;
 
   /// Minimum and maximum page zoom bounds enforced across iOS and Android.
   static const double minPageZoom = 0.5;
@@ -256,44 +258,88 @@ class NativeBrowserController implements BrowserWebViewDriver {
   /// The id of the attached platform view, or null when none is attached.
   int? get viewId => _viewId;
 
+  /// A navigation queued while a previously-attached pooled view was detached,
+  /// to be issued as soon as [attach] binds the replacement platform view.
+  String? get pendingLoadUrl => _pendingLoadUrl;
+
+  /// Drops any queued post-reattach navigation (e.g. when native
+  /// `.recreateFromDead` is already loading `initialUrl` on a fresh mount).
+  void clearPendingLoadUrl() {
+    _pendingLoadUrl = null;
+  }
+
   /// Binds the controller to the platform view [viewId] and starts listening
-  /// for its navigation events. Re-attaching (a rebuilt view) detaches the
-  /// previous channel first.
+  /// for its navigation events. Re-attaching while still bound to an earlier
+  /// view detaches the previous channel first. Any navigation queued while
+  /// detached is flushed onto the newly attached channel.
   void attach(int viewId) {
-    detach();
+    if (_viewId != null) {
+      detachChannel();
+      navigation.value = null;
+      error.value = null;
+      favicon.value = null;
+    }
+    _hasAttached = true;
     _viewId = viewId;
     final suffix = '$viewId';
-    _hostApi = TunnBrowserHostApi(
+    final hostApi = TunnBrowserHostApi(
       binaryMessenger: _binaryMessenger,
       messageChannelSuffix: suffix,
     );
+    _hostApi = hostApi;
     TunnBrowserFlutterApi.setUp(
       _flutterApiHandler,
       binaryMessenger: _binaryMessenger,
       messageChannelSuffix: suffix,
     );
+    final pendingUrl = _pendingLoadUrl;
+    _pendingLoadUrl = null;
+    if (pendingUrl != null && pendingUrl.isNotEmpty) {
+      unawaited(hostApi.loadUrl(pendingUrl).catchError((Object _) {}));
+    }
+  }
+
+  /// Unbinds the active Pigeon channel without clearing the last reported
+  /// navigation/title/favicon snapshot or firing listener notifications.
+  ///
+  /// Used when a platform view unmounts (e.g. `BrowserPage` pops on float) so
+  /// the tab preserves its metadata for floating cards and hub lists while
+  /// ensuring subsequent commands never target a torn-down view channel.
+  /// When [expectedViewId] is provided, only detaches if currently bound to
+  /// that view id.
+  void detachChannel({int? expectedViewId}) {
+    final currentViewId = _viewId;
+    if (currentViewId == null) {
+      return;
+    }
+    if (expectedViewId != null && currentViewId != expectedViewId) {
+      return;
+    }
+    TunnBrowserFlutterApi.setUp(
+      null,
+      binaryMessenger: _binaryMessenger,
+      messageChannelSuffix: '$currentViewId',
+    );
+    _hostApi = null;
+    _viewId = null;
   }
 
   /// Unbinds the controller from its view and clears the last navigation state.
   /// Safe to call when nothing is attached.
   void detach() {
-    final currentViewId = _viewId;
-    if (currentViewId != null) {
-      TunnBrowserFlutterApi.setUp(
-        null,
-        binaryMessenger: _binaryMessenger,
-        messageChannelSuffix: '$currentViewId',
-      );
-    }
-    _hostApi = null;
-    _viewId = null;
+    _pendingLoadUrl = null;
+    detachChannel();
     navigation.value = null;
     error.value = null;
     favicon.value = null;
   }
 
-  /// Loads [url]. A no-op before [attach]. Clears any stale load error first, so
-  /// a recovered navigation does not leave the banner over a working page.
+  /// Loads [url]. Inert before the controller has ever been attached (the
+  /// initial platform view mount loads `creationParams['initialUrl']`). Once a
+  /// pooled view has been attached and later detached, queues [url] and clears
+  /// the stale navigation snapshot so the target loads as soon as [attach]
+  /// rebinds the replacement platform view. Clears any stale load error first,
+  /// so a recovered navigation does not leave the banner over a working page.
   @override
   Future<void> loadUrl(String url) async {
     error.value = null;
@@ -301,7 +347,14 @@ class NativeBrowserController implements BrowserWebViewDriver {
     // must not be pinned onto the next page.
     favicon.value = null;
     final hostApi = _hostApi;
-    if (hostApi == null) return;
+    if (hostApi == null) {
+      if (_hasAttached && url.isNotEmpty) {
+        _pendingLoadUrl = url;
+        navigation.value = null;
+      }
+      return;
+    }
+    _pendingLoadUrl = null;
     await hostApi.loadUrl(url);
   }
 
@@ -527,7 +580,7 @@ class _NativeBrowserFlutterApiHandler implements TunnBrowserFlutterApi {
 /// It renders a `UiKitView` on iOS and an `AndroidView` on Android; on any
 /// other platform it renders a placeholder, so a widget test (or a desktop
 /// build without the view registered) degrades instead of failing.
-class NativeBrowserView extends StatelessWidget {
+class NativeBrowserView extends StatefulWidget {
   const NativeBrowserView({
     super.key,
     required this.controller,
@@ -570,30 +623,64 @@ class NativeBrowserView extends StatelessWidget {
   final bool? isAndroid;
 
   @override
+  State<NativeBrowserView> createState() => _NativeBrowserViewState();
+}
+
+class _NativeBrowserViewState extends State<NativeBrowserView> {
+  int? _attachedViewId;
+
+  void _handlePlatformViewCreated(int viewId) {
+    _attachedViewId = viewId;
+    widget.controller.attach(viewId);
+  }
+
+  @override
+  void didUpdateWidget(covariant NativeBrowserView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      final viewId = _attachedViewId;
+      if (viewId != null) {
+        oldWidget.controller.detachChannel(expectedViewId: viewId);
+        widget.controller.attach(viewId);
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    final viewId = _attachedViewId;
+    _attachedViewId = null;
+    if (viewId != null) {
+      widget.controller.detachChannel(expectedViewId: viewId);
+    }
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final ios = isIOS ?? Platform.isIOS;
-    final android = isAndroid ?? Platform.isAndroid;
+    final ios = widget.isIOS ?? Platform.isIOS;
+    final android = widget.isAndroid ?? Platform.isAndroid;
     if (ios || android) {
-      final stableTabId = tabId;
+      final stableTabId = widget.tabId;
       final params = <String, Object?>{
-        'proxyHost': proxyHost,
-        'proxyPort': proxyPort,
-        'proxyUser': proxyUser,
-        'proxyPass': proxyPass,
-        if (initialUrl != null) 'initialUrl': initialUrl,
+        'proxyHost': widget.proxyHost,
+        'proxyPort': widget.proxyPort,
+        'proxyUser': widget.proxyUser,
+        'proxyPass': widget.proxyPass,
+        if (widget.initialUrl != null) 'initialUrl': widget.initialUrl,
         if (stableTabId != null && stableTabId.isNotEmpty) 'tabId': stableTabId,
       };
       if (ios) {
         return UiKitView(
           viewType: nativeBrowserViewType,
-          onPlatformViewCreated: controller.attach,
+          onPlatformViewCreated: _handlePlatformViewCreated,
           creationParams: params,
           creationParamsCodec: const StandardMessageCodec(),
         );
       }
       return AndroidView(
         viewType: nativeBrowserViewType,
-        onPlatformViewCreated: controller.attach,
+        onPlatformViewCreated: _handlePlatformViewCreated,
         creationParams: params,
         creationParamsCodec: const StandardMessageCodec(),
       );

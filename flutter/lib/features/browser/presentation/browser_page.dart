@@ -264,15 +264,25 @@ class _BrowserPageState extends State<BrowserPage>
     // it, so no `WKWebView` is created for it at startup.
     final active = workspace.activeTab!;
     if (active.hasPage) {
+      final wasAlreadyMounted = _mountedTabIds.contains(active.id);
       _mountedTabIds.add(active.id);
       if (_visiblePoolTabIds.add(active.id)) {
         final pool = workspace.devPreviewViews;
         final wasDead = pool?.takeViewDead(active.id) ?? false;
         pool?.markVisible(active.id);
-        if (wasDead &&
-            active.url.isNotEmpty &&
-            (active.nativeController == null ||
-                active.nativeController!.viewId != null)) {
+        final native = active.nativeController;
+        if (wasDead && native != null && !wasAlreadyMounted) {
+          // A fresh NativeBrowserView(initialUrl: active.url) is mounting right
+          // now, so native `.recreateFromDead` will already restore
+          // interactionState or load `initialUrl`. Drop any identical queued
+          // post-attach load to avoid a redundant reload.
+          if (native.pendingLoadUrl == active.url) {
+            native.clearPendingLoadUrl();
+          }
+        }
+        final canReloadInPlace =
+            native == null || (wasAlreadyMounted && native.viewId != null);
+        if (wasDead && active.url.isNotEmpty && canReloadInPlace) {
           final targetUrl = active.url;
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (!mounted ||
@@ -322,6 +332,9 @@ class _BrowserPageState extends State<BrowserPage>
       widget.workspace.proxyState.addListener(_onProxyChanged);
       widget.workspace.tabState.addListener(_onTabsChanged);
       if (!oldWidget.workspace.isDisposed) {
+        for (final id in _mountedTabIds) {
+          oldWidget.workspace.tabById(id)?.nativeController?.detachChannel();
+        }
         final oldPool = oldWidget.workspace.devPreviewViews;
         if (oldPool != null) {
           for (final id in _visiblePoolTabIds) {
@@ -379,6 +392,9 @@ class _BrowserPageState extends State<BrowserPage>
   void dispose() {
     _disableElementPicker(notify: false);
     if (!widget.workspace.isDisposed) {
+      for (final id in _mountedTabIds) {
+        widget.workspace.tabById(id)?.nativeController?.detachChannel();
+      }
       final pool = widget.workspace.devPreviewViews;
       if (pool != null) {
         for (final id in _visiblePoolTabIds) {
@@ -388,6 +404,7 @@ class _BrowserPageState extends State<BrowserPage>
         }
       }
     }
+    _mountedTabIds.clear();
     _visiblePoolTabIds.clear();
     _findGeneration += 1;
     final findTab = _findTab;
