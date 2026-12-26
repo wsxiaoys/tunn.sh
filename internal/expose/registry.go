@@ -442,6 +442,26 @@ func (r *Registry) Activate(rt *Route, cfg *RouteConfig) bool {
 
 // Lookup resolves hostLabel to either an active local route on this edge or a
 // remote edge_addr read from Redis.
+// LookupLocal returns the active local Route for hostLabel on this edge
+// without consulting Redis. Used by inter-edge expose handlers so forwarded
+// requests never loop to another edge.
+func (r *Registry) LookupLocal(hostLabel string) (*Route, bool) {
+	if r == nil {
+		return nil, false
+	}
+	label, err := NormalizeHostLabel(hostLabel)
+	if err != nil {
+		return nil, false
+	}
+	r.mu.Lock()
+	rt, ok := r.local[label]
+	r.mu.Unlock()
+	if !ok || !rt.active.Load() {
+		return nil, false
+	}
+	return rt, true
+}
+
 func (r *Registry) Lookup(hostLabel string) (LookupResult, bool, error) {
 	ctx, cancel := redisCtx()
 	defer cancel()

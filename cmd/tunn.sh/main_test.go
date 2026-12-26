@@ -769,3 +769,55 @@ func TestParseConfigExecUpstreams(t *testing.T) {
 		})
 	}
 }
+
+func TestParseConfigExposeDomain(t *testing.T) {
+	t.Parallel()
+
+	t.Run("default_empty", func(t *testing.T) {
+		t.Parallel()
+		var stderr bytes.Buffer
+		cfg, err := parseConfig(
+			[]string{"--rooms", "/tmp/rooms", "--key", "/tmp/host_ed25519"},
+			mapEnv(nil),
+			&stderr,
+		)
+		if err != nil {
+			t.Fatalf("parseConfig() unexpected error: %v", err)
+		}
+		if cfg.ExposeDomain != "" {
+			t.Errorf("ExposeDomain = %q, want empty", cfg.ExposeDomain)
+		}
+	})
+
+	t.Run("from_env_normalized", func(t *testing.T) {
+		t.Parallel()
+		var stderr bytes.Buffer
+		cfg, err := parseConfig(
+			[]string{"--rooms", "/tmp/rooms", "--key", "/tmp/host_ed25519"},
+			mapEnv(map[string]string{"TUNN_EXPOSE_DOMAIN": "  .Expose.Example.COM.  "}),
+			&stderr,
+		)
+		if err != nil {
+			t.Fatalf("parseConfig() unexpected error: %v", err)
+		}
+		if cfg.ExposeDomain != "expose.example.com" {
+			t.Errorf("ExposeDomain = %q, want expose.example.com", cfg.ExposeDomain)
+		}
+	})
+
+	t.Run("flag_overrides_env", func(t *testing.T) {
+		t.Parallel()
+		var stderr bytes.Buffer
+		cfg, err := parseConfig(
+			[]string{"--rooms", "/tmp/rooms", "--key", "/tmp/host_ed25519", "--expose-domain", ".Web.Example.Org"},
+			mapEnv(map[string]string{"TUNN_EXPOSE_DOMAIN": "expose.example.com"}),
+			&stderr,
+		)
+		if err != nil {
+			t.Fatalf("parseConfig() unexpected error: %v", err)
+		}
+		if cfg.ExposeDomain != "web.example.org" {
+			t.Errorf("ExposeDomain = %q, want web.example.org", cfg.ExposeDomain)
+		}
+	})
+}

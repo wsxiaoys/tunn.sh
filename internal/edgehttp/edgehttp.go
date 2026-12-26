@@ -25,6 +25,8 @@ import (
 	"github.com/coder/websocket/wsjson"
 	gossh "golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/expose"
+	"tunn.sh/internal/interedge"
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/metrics"
 	"tunn.sh/internal/naming"
@@ -55,8 +57,15 @@ type Config struct {
 	// Installer, when non-nil, serves the public HTTPS device install scripts
 	// (/install.sh, /install.ps1) and client binary downloads (/dl/{os}/{arch}).
 	Installer Installer
-	Metrics   *metrics.Metrics
-	Log       *slog.Logger
+	// ExposeDomain is the dedicated public domain for ssh -R web expose
+	// (e.g. "expose.example.com"). Empty disables expose HTTP dispatch.
+	ExposeDomain string
+	// Expose is the active expose route registry (nil disables expose lookup).
+	Expose *expose.Registry
+	// Peers dials peer edges over interedge for cross-edge expose forwarding.
+	Peers   *interedge.Pool
+	Metrics *metrics.Metrics
+	Log     *slog.Logger
 }
 
 // Server is the relay's HTTP handler.
@@ -67,6 +76,7 @@ type Server struct {
 
 // New returns the relay.
 func New(cfg Config) *Server {
+	cfg.ExposeDomain = normalizeExposeDomain(cfg.ExposeDomain)
 	return &Server{cfg: cfg, limiter: newLimiter(10, time.Minute)}
 }
 
@@ -102,7 +112,27 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc("GET /install.ps1", s.serveInstallPS1)
 		mux.HandleFunc("GET /dl/{os}/{arch}", s.serveDownload)
 	}
-	return mux
+	if s.cfg.ExposeDomain == "" {
+		return mux
+	}
+	suffix := "." + s.cfg.ExposeDomain
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := requestHost(r)
+		if host == s.cfg.ExposeDomain {
+			http.NotFound(w, r)
+			return
+		}
+		if strings.HasSuffix(host, suffix) {
+			label := strings.TrimSuffix(host, suffix)
+			if label == "" || strings.Contains(label, ".") {
+				http.NotFound(w, r)
+				return
+			}
+			s.serveExpose(w, r, label)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 // root serves the console root. An authenticated WebSocket upgrade is spliced
