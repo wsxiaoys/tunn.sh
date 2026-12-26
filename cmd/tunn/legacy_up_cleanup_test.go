@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"net"
 	"net/http"
 	"os"
@@ -249,6 +250,60 @@ func TestCleanupLegacyUpServiceDarwin(t *testing.T) {
 	}
 }
 
+func TestCleanupLegacyUpServiceUninstallErrorStillOneShot(t *testing.T) {
+	home, _ := statusEnv(t)
+	saveLegacyUpSeams(t)
+	upGOOS = "darwin"
+	upUserHome = func() (string, error) { return home, nil }
+
+	plistPath := usersvc.PlistPath(home, legacyUpLaunchLabel)
+	if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(plistPath, []byte("<plist/>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate launchd reachable (`launchctl print` succeeds) but `bootout`
+	// failing with exit 3 because the plist is already unloaded.
+	upRunService = func(name string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "bootout" {
+			return []byte("Boot-out failed: 3: No such process"), errors.New("exit status 3")
+		}
+		return nil, nil
+	}
+
+	var log bytes.Buffer
+	if migrated := cleanupLegacyUpService(&log); !migrated {
+		t.Fatalf("first cleanupLegacyUpService() = false, want true")
+	}
+	if usersvc.FileExists(plistPath) {
+		t.Fatalf("stale plist %s still exists after bootout error", plistPath)
+	}
+
+	// User later runs `tunn down` (Device.Enabled=false); a subsequent startup
+	// must be a no-op and must not re-enable Device.
+	p, err := prefs.Load(env.DataDir())
+	if err != nil {
+		t.Fatalf("prefs.Load: %v", err)
+	}
+	p.Device.Enabled = false
+	if err := prefs.Save(env.DataDir(), p); err != nil {
+		t.Fatal(err)
+	}
+
+	if migrated := cleanupLegacyUpService(&log); migrated {
+		t.Fatalf("second cleanupLegacyUpService() = true, want false (one-shot)")
+	}
+	gotPrefs, err := prefs.Load(env.DataDir())
+	if err != nil {
+		t.Fatalf("prefs.Load: %v", err)
+	}
+	if gotPrefs.Device.Enabled {
+		t.Errorf("prefs.Device.Enabled = true, want false after one-shot cleanup")
+	}
+}
+
 func TestCleanupLegacyUpServiceWindows(t *testing.T) {
 	t.Run("session task enables device", func(t *testing.T) {
 		_, state := statusEnv(t)
@@ -361,7 +416,7 @@ func TestMigrateLegacyUpOnSync(t *testing.T) {
 		}
 
 		var stderr bytes.Buffer
-		migrateLegacyUpOnSync("custom-relay.example", &stderr)
+		migrateLegacyUpOnSync("custom-relay.example", env.CacheDir(), env.StateDir(), &stderr)
 
 		if len(installed) != 1 {
 			t.Fatalf("installDaemon calls = %d, want 1", len(installed))
@@ -426,13 +481,73 @@ func TestMigrateLegacyUpOnSync(t *testing.T) {
 		}
 
 		var stderr bytes.Buffer
-		migrateLegacyUpOnSync("tunn.sh", &stderr)
+		migrateLegacyUpOnSync("tunn.sh", env.CacheDir(), env.StateDir(), &stderr)
 
 		if installCalls != 0 {
 			t.Errorf("installDaemon calls = %d, want 0 when unified daemon is already running", installCalls)
 		}
 		if usersvc.FileExists(unitPath) {
 			t.Errorf("legacy unit %s was not removed", unitPath)
+		}
+	})
+
+	t.Run("custom cache or state dir is a no-op", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			customCache bool
+			customState bool
+		}{
+			{name: "custom cache", customCache: true},
+			{name: "custom state", customState: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				home, _ := statusEnv(t)
+				saveLegacyUpSeams(t)
+				upGOOS = "linux"
+				connectGOOS = "linux"
+				upUserHome = func() (string, error) { return home, nil }
+
+				unitPath := usersvc.UnitPath(home, legacyUpUnitName)
+				if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(unitPath, []byte("[Unit]\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+
+				runCalls := 0
+				upRunService = func(string, ...string) ([]byte, error) {
+					runCalls++
+					return nil, nil
+				}
+				installCalls := 0
+				installDaemon = func(node.Config, string) (node.InstallResult, error) {
+					installCalls++
+					return node.InstallResult{}, nil
+				}
+
+				cacheDir := env.CacheDir()
+				stateDir := env.StateDir()
+				if tc.customCache {
+					cacheDir = t.TempDir()
+				}
+				if tc.customState {
+					stateDir = t.TempDir()
+				}
+
+				var stderr bytes.Buffer
+				migrateLegacyUpOnSync("tunn.sh", cacheDir, stateDir, &stderr)
+
+				if runCalls != 0 {
+					t.Errorf("upRunService calls = %d, want 0", runCalls)
+				}
+				if installCalls != 0 {
+					t.Errorf("installDaemon calls = %d, want 0", installCalls)
+				}
+				if !usersvc.FileExists(unitPath) {
+					t.Errorf("legacy unit %s should not be touched for custom dir _sync", unitPath)
+				}
+			})
 		}
 	})
 }
