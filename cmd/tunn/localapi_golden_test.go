@@ -519,6 +519,7 @@ func verifyOrUpdateContract[T any](t *testing.T, relPath string, doc contractDoc
 	if err != nil {
 		t.Fatalf("read %s (run with -update to generate): %v", relPath, err)
 	}
+	want = bytes.ReplaceAll(want, []byte("\r\n"), []byte("\n"))
 	if !bytes.Equal(got, want) {
 		t.Fatalf("%s out of date; run `go test ./cmd/tunn -run TestLocalAPIGoldenContracts -update`", relPath)
 	}
