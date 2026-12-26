@@ -304,8 +304,8 @@ func parseRoomRoles(raw []byte) (*roomRoles, error) {
 			}
 		}
 	}
-	if !isDevice && !isNode && self == "" {
-		return nil, fmt.Errorf("parse room info: missing self and devices")
+	if !isDevice && !isNode {
+		return nil, fmt.Errorf("parse room info: unable to determine device or node role")
 	}
 	return &roomRoles{
 		Device: isDevice,

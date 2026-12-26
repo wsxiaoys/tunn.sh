@@ -126,6 +126,7 @@ type daemonSupervisor struct {
 	// Cached room roles from `ssh <relay> info --json` (fail-open when nil).
 	rolesMu        sync.Mutex
 	roomRoles      *roomRoles
+	rolesRelay     string
 	rolesFetchedAt time.Time
 	rolesInFlight  bool
 
@@ -934,13 +935,16 @@ func (d *daemonSupervisor) buildMux() *http.ServeMux {
 }
 
 func (d *daemonSupervisor) cachedRoomRoles() *roomRoles {
+	relay := d.effectiveRelay()
+
 	d.rolesMu.Lock()
 	var cp *roomRoles
-	if d.roomRoles != nil {
+	relayChanged := d.rolesRelay != relay
+	if !relayChanged && d.roomRoles != nil {
 		r := *d.roomRoles
 		cp = &r
 	}
-	stale := d.rolesFetchedAt.IsZero() || time.Since(d.rolesFetchedAt) >= roomRolesCacheTTL
+	stale := relayChanged || d.rolesFetchedAt.IsZero() || time.Since(d.rolesFetchedAt) >= roomRolesCacheTTL
 	d.rolesMu.Unlock()
 
 	if stale {
@@ -953,6 +957,8 @@ func (d *daemonSupervisor) refreshRoomRolesAsync() {
 	if d.ctx.Err() != nil {
 		return
 	}
+	relay := d.effectiveRelay()
+
 	d.rolesMu.Lock()
 	if d.rolesInFlight {
 		d.rolesMu.Unlock()
@@ -961,7 +967,6 @@ func (d *daemonSupervisor) refreshRoomRolesAsync() {
 	d.rolesInFlight = true
 	d.rolesMu.Unlock()
 
-	relay := d.effectiveRelay()
 	fetchFn := upFetchRoomRoles
 	go func() {
 		defer func() {
@@ -973,12 +978,16 @@ func (d *daemonSupervisor) refreshRoomRolesAsync() {
 			return
 		}
 		roles, err := fetchFn(d.ctx, relay)
+		if d.effectiveRelay() != relay {
+			return
+		}
 		d.rolesMu.Lock()
+		d.rolesRelay = relay
 		d.rolesFetchedAt = time.Now()
 		if err == nil && roles != nil {
 			cp := *roles
 			d.roomRoles = &cp
-		} else if err != nil {
+		} else {
 			d.roomRoles = nil
 		}
 		d.rolesMu.Unlock()
