@@ -458,7 +458,7 @@ void main() {
           await pumpTerminalPage(
             tester,
             hostName: 'box',
-            deps: TerminalPageDeps(onOpenBrowserUrl: opened.add),
+            deps: TerminalPageDeps(onOpenBrowserUrl: (url, {initialCommentMode = false}) => opened.add(url)),
           );
       controller.writeTerminal(output);
       await tester.pump();

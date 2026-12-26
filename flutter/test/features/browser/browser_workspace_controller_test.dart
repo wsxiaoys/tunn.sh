@@ -1027,285 +1027,128 @@ void main() {
     });
   });
 
-  group('ephemeral tabs', () {
-    test(
-      'openEphemeralTab starts proxy lazily, is excluded from tabs/tabCount/persistence, and closes cleanly',
-      () async {
-        var proxyStarts = 0;
-        final storage = BrowserStorageRepository(MemoryKvStore());
-        final controller = build(
-          startProxy: () async {
-            proxyStarts += 1;
-            return testSocksEndpoint;
-          },
-          storage: storage,
-        );
-        controller.updateNodes(const [
-          RoomNode(name: 'workstation-a', status: NodeStatus.online, platform: 'linux'),
-        ]);
-
-        final ephemeral = controller.openEphemeralTab(
-          url: 'http://workstation-a.tunn:5173/dashboard',
-        );
-        await pumpEventQueue();
-
-        expect(proxyStarts, 1);
-        expect(controller.status, BrowserProxyStatus.ready);
-        expect(controller.ephemeralTabCount, 1);
-        expect(controller.ephemeralTab(ephemeral.id), same(ephemeral));
-        expect(ephemeral.url, 'http://workstation-a.tunn:5173/dashboard');
-
-        // Excluded from persistent tabs, tabCount, activeTab, and storage.
-        expect(controller.tabs, isEmpty);
-        expect(controller.tabCount, 0);
-        expect(controller.hasTabs, isFalse);
-        expect(controller.activeTab, isNull);
-        expect(await storage.loadTabSession(), BrowserTabSession.empty);
-
-        // Persistent tabs stay isolated from ephemeral tabs.
-        final persistent = controller.newTab(url: 'http://studio-b.tunn:3000');
-        await pumpEventQueue();
-        expect(controller.tabCount, 1);
-        expect(controller.activeTab, same(persistent));
-        expect(controller.ephemeralTabCount, 1);
-        expect(
-          await storage.loadTabSession(),
-          const BrowserTabSession(urls: ['http://studio-b.tunn:3000']),
-        );
-
-        await controller.closeEphemeralTab(ephemeral.id);
-        expect(controller.ephemeralTabCount, 0);
-        expect(controller.ephemeralTab(ephemeral.id), isNull);
-        expect(controller.tabCount, 1);
-
-        // Unknown id is a no-op.
-        await controller.closeEphemeralTab('ephemeral-missing');
-      },
-    );
-
-    test('updateProxyEndpoint propagates to ephemeral tabs too', () async {
-      final controller = build();
-      controller.newTab(url: 'http://a.tunn:3000');
-      final ephemeral = controller.openEphemeralTab(
-        url: 'http://b.tunn:5173',
-      );
-      await pumpEventQueue();
-
-      const rebound = TunnSocksEndpoint(addr: '127.0.0.1:54322');
-      await controller.updateProxyEndpoint(rebound);
-
-      final persistentDriver = factory.drivers[0];
-      final ephemeralDriver = factory.drivers[1];
-      expect(persistentDriver.proxyUpdates.last.$2, 54322);
-      expect(ephemeralDriver.proxyUpdates.last.$2, 54322);
-      expect(controller.ephemeralTab(ephemeral.id), same(ephemeral));
-    });
-
-    test(
-      'closeAllTabs preserves ephemeral tabs by default, includeEphemeral and dispose close them',
-      () async {
-        final controller = build();
-        final e1 = controller.openEphemeralTab(url: 'http://a.tunn:5173');
-        final e2 = controller.openEphemeralTab(url: 'http://a.tunn:3000');
-        controller.newTab(url: 'http://b.tunn:8080');
-        expect(controller.ephemeralTabCount, 2);
-
-        // User-facing "Close all" under Open Tabs keeps ephemeral node floats alive.
-        await controller.closeAllTabs();
-        expect(controller.tabCount, 0);
-        expect(controller.ephemeralTabCount, 2);
-        expect(controller.ephemeralTab(e1.id), same(e1));
-        expect(controller.ephemeralTab(e2.id), same(e2));
-
-        // Room disconnect / reset closes both persistent and ephemeral tabs.
-        await controller.closeAllTabs(includeEphemeral: true);
-        expect(controller.tabCount, 0);
-        expect(controller.ephemeralTabCount, 0);
-        expect(controller.ephemeralTab(e1.id), isNull);
-        expect(controller.ephemeralTab(e2.id), isNull);
-
-        final disposable = BrowserWorkspaceController(
-          startProxy: () async => testSocksEndpoint,
-          createDriver: factory.call,
-        );
-        final e3 = disposable.openEphemeralTab(url: 'http://a.tunn:4000');
-        expect(disposable.ephemeralTabCount, 1);
-        disposable.dispose();
-        expect(disposable.ephemeralTabCount, 0);
-        expect(disposable.ephemeralTab(e3.id), isNull);
-      },
-    );
-  });
-
-  group('transient tabs', () {
+  group('isolated floating tabs', () {
     const a = 'http://a.tunn:3000';
     const b = 'http://b.tunn:8080';
     const t1 = 'https://github.com/org/repo/pull/42';
     const t2 = 'https://github.com/org/repo/issues/99';
 
-    test('newTab with transient: true is excluded from persistence and preserves persisted activeIndex',
-        () async {
-      final store = CountingKvStore();
-      final storage = BrowserStorageRepository(store);
-      final controller = build(storage: storage);
+    test(
+      'floating tabs stay strictly isolated from Room tabs, tabCount, activeTab, and persisted storage',
+      () async {
+        final storage = BrowserStorageRepository(MemoryKvStore());
+        final controller = build(storage: storage);
+        controller.newTab(url: a);
+        final floating = controller.openFloatingTab(
+          nodeId: 'node-a',
+          url: t1,
+          commentModeEnabled: true,
+        );
+        await pumpEventQueue();
 
-      // Opening only a transient tab never persists anything.
-      final solo = controller.newTab(url: t1, transient: true);
-      await pumpEventQueue();
-      expect(solo.transient, isTrue);
-      expect(controller.tabCount, 1);
-      expect(controller.activeTab, same(solo));
-      expect(await storage.loadTabSession(), BrowserTabSession.empty);
-      await controller.closeTransientTabs();
-      expect(controller.tabCount, 0);
+        // Main Room workspace never sees floating tabs.
+        expect(controller.tabCount, 1);
+        expect(controller.tabs.map((t) => t.url), [a]);
+        expect(controller.activeTab?.url, a);
+        expect(controller.tabById(floating.id), isNull);
+        expect(controller.floatingTabCount, 1);
+        expect(controller.floatingTabById(floating.id), same(floating));
+        expect(floating.commentModeEnabled, isTrue);
 
-      // With persistent tabs [a, b] and activeIndex == 1, opening a transient
-      // tab keeps [a, b] with activeIndex == 1 in storage without rewriting.
-      controller.newTab(url: a);
-      controller.newTab(url: b);
-      await pumpEventQueue();
-      expect(
-        await storage.loadTabSession(),
-        const BrowserTabSession(urls: [a, b], activeIndex: 1),
-      );
-      final writesBefore = store.writesFor(BrowserStorageRepository.tabsKey);
+        // Storage persists only Room tabs.
+        final saved = await storage.loadTabSession();
+        expect(saved.urls, [a]);
+        expect(saved.activeIndex, 0);
 
-      final transient = controller.newTab(url: t1, transient: true);
-      await pumpEventQueue();
-      expect(controller.activeTab, same(transient));
-      expect(
-        await storage.loadTabSession(),
-        const BrowserTabSession(urls: [a, b], activeIndex: 1),
-      );
-      expect(store.writesFor(BrowserStorageRepository.tabsKey), writesBefore);
-    });
+        // Scoped view sees ONLY node-a's floating tabs (never Room tabs or node-b).
+        controller.openFloatingTab(nodeId: 'node-b', url: t2);
+        final scopedA = controller.scopedForFloatingNode('node-a');
+        expect(scopedA.tabCount, 1);
+        expect(scopedA.tabs.map((t) => t.id), [floating.id]);
+        expect(scopedA.activeTab, same(floating));
+        expect(scopedA.tabById(controller.activeTab!.id), isNull);
+        scopedA.dispose();
 
-    test('loadPersisted restores persistent tabs without clobbering an active transient tab',
-        () async {
-      final storage = BrowserStorageRepository(MemoryKvStore());
-      await storage.saveTabSession(
-        const BrowserTabSession(urls: [a, b], activeIndex: 1),
-      );
-      final controller = build(storage: storage);
+        // Disposing the scoped view leaves parent & floating tabs intact.
+        expect(controller.isDisposed, isFalse);
+        expect(controller.floatingTabById(floating.id), same(floating));
+      },
+    );
 
-      final transient = controller.newTab(url: t1, transient: true);
-      expect(controller.activeTab, same(transient));
+    test(
+      'target=_blank inside a floating tab stays inside the node floating scope',
+      () async {
+        final controller = build();
+        controller.newTab(url: a);
+        final floating = controller.openFloatingTab(
+          nodeId: 'node-a',
+          url: t1,
+        );
+        final floatingDriver = factory.drivers.last;
 
-      await controller.loadPersisted();
+        floatingDriver.emitOpenNewTab(t2);
+        await pumpEventQueue();
 
-      expect(controller.tabs.map((tab) => tab.url), [a, b, t1]);
-      expect(controller.activeTab, same(transient));
-      expect(controller.activeIndex, 2);
-      expect(
-        await storage.loadTabSession(),
-        const BrowserTabSession(urls: [a, b], activeIndex: 1),
-      );
-    });
+        // Room tabs remain untouched.
+        expect(controller.tabCount, 1);
+        expect(controller.tabs.map((t) => t.url), [a]);
+        // Node-a floating scope now has both parent and child tab.
+        expect(
+          controller.floatingTabsForNode('node-a').map((t) => t.url),
+          [t1, t2],
+        );
+        expect(controller.activeFloatingTabForNode('node-a')?.url, t2);
+        expect(controller.floatingTabById(floating.id), same(floating));
+      },
+    );
 
-    test('target=_blank inherits transient from its opener tab', () async {
-      final storage = BrowserStorageRepository(MemoryKvStore());
-      final controller = build(storage: storage);
+    test(
+      'updateProxyEndpoint and clearProxyOnTabs cover both Room and floating tabs',
+      () async {
+        final controller = build();
+        controller.newTab(url: a);
+        controller.openFloatingTab(nodeId: 'node-a', url: t1);
+        await pumpEventQueue();
 
-      final persistent = controller.newTab(url: a);
-      controller.newTab(url: t1, transient: true);
-      await pumpEventQueue();
+        const rebound = TunnSocksEndpoint(addr: '127.0.0.1:54322');
+        await controller.updateProxyEndpoint(rebound);
+        expect(factory.drivers[0].proxyUpdates.last.$2, 54322);
+        expect(factory.drivers[1].proxyUpdates.last.$2, 54322);
 
-      // target=_blank from a transient tab opens another transient tab.
-      factory.drivers[1].emitOpenNewTab(t2);
-      await pumpEventQueue();
-      expect(controller.tabCount, 3);
-      expect(controller.activeTab!.transient, isTrue);
-      expect(controller.activeTab!.url, t2);
-      expect(
-        await storage.loadTabSession(),
-        const BrowserTabSession(urls: [a]),
-      );
+        await controller.tabState.clearProxyOnTabs();
+        expect(factory.drivers[0].proxyUpdates.last.$2, 0);
+        expect(factory.drivers[1].proxyUpdates.last.$2, 0);
+      },
+    );
 
-      // target=_blank from a persistent tab opens a persistent tab.
-      factory.drivers[0].emitOpenNewTab(b);
-      await pumpEventQueue();
-      expect(controller.tabCount, 4);
-      expect(controller.activeTab!.transient, isFalse);
-      expect(controller.activeTab!.url, b);
-      expect(
-        await storage.loadTabSession(),
-        const BrowserTabSession(urls: [a, b], activeIndex: 1),
-      );
+    test(
+      'closeAllTabs preserves floating tabs by default; includeFloating closes both; closeUnfloatedTabsForNode keeps floated tabs',
+      () async {
+        final controller = build();
+        controller.newTab(url: a);
+        controller.newTab(url: b);
+        final kept = controller.openFloatingTab(nodeId: 'node-a', url: t1);
+        final dropped = controller.openFloatingTab(nodeId: 'node-a', url: t2);
 
-      // Closing transient tabs removes both transient tabs, leaving persistent ones.
-      await controller.closeTransientTabs();
-      expect(controller.tabs.map((tab) => tab.id), [
-        persistent.id,
-        controller.tabs.last.id,
-      ]);
-      expect(controller.tabs.map((tab) => tab.url), [a, b]);
-      expect(controller.activeTab!.url, b);
-    });
+        await controller.closeUnfloatedTabsForNode(
+          'node-a',
+          keepTabIds: {kept.id},
+        );
+        expect(controller.floatingTabById(kept.id), same(kept));
+        expect(controller.floatingTabById(dropped.id), isNull);
 
-    test('closeTransientTabs handles empty, active transient, and active persistent tabs',
-        () async {
-      final controller = build();
-      var notifications = 0;
-      controller.addListener(() => notifications += 1);
+        // Room Close-all never touches floating tabs.
+        await controller.closeAllTabs();
+        expect(controller.tabCount, 0);
+        expect(controller.floatingTabCount, 1);
+        expect(controller.floatingTabById(kept.id), same(kept));
 
-      // No-op when no transient tabs exist.
-      final first = controller.newTab(url: a);
-      final second = controller.newTab(url: b);
-      notifications = 0;
-      await controller.closeTransientTabs();
-      expect(notifications, 0);
-      expect(controller.tabCount, 2);
-      expect(controller.activeTab, same(second));
-
-      // Active tab is transient: closes all transient tabs and clamps index.
-      controller.newTab(url: t1, transient: true);
-      controller.newTab(url: t2, transient: true);
-      expect(controller.tabCount, 4);
-      expect(controller.activeTab!.transient, isTrue);
-
-      await controller.closeTransientTabs();
-      expect(controller.tabCount, 2);
-      expect(controller.tabs, [first, second]);
-      expect(controller.activeTab, same(second));
-
-      // Active tab is persistent (with transient tabs around it): keeps it active.
-      controller.newTab(url: t1, transient: true);
-      controller.switchTab(first.id);
-      expect(controller.activeTab, same(first));
-
-      await controller.closeTransientTabs();
-      expect(controller.tabCount, 2);
-      expect(controller.tabs, [first, second]);
-      expect(controller.activeTab, same(first));
-    });
-
-    test('closeTransientTabs(keepTabIds:) preserves kept transient tabs and tabById looks up tabs',
-        () async {
-      final controller = build();
-      final persistent = controller.newTab(url: a);
-      final keptTransient = controller.newTab(url: t1, transient: true);
-      final droppedTransient = controller.newTab(url: t2, transient: true);
-
-      expect(controller.tabById(persistent.id), same(persistent));
-      expect(controller.tabById(keptTransient.id), same(keptTransient));
-      expect(controller.tabById('missing-tab'), isNull);
-
-      // Keep one transient tab alive while closing the other.
-      controller.switchTab(keptTransient.id);
-      await controller.closeTransientTabs(keepTabIds: {keptTransient.id});
-
-      expect(controller.tabs, [persistent, keptTransient]);
-      expect(controller.activeTab, same(keptTransient));
-      expect(controller.tabById(keptTransient.id), same(keptTransient));
-      expect(controller.tabById(droppedTransient.id), isNull);
-
-      // Calling again with the same keepTabIds is a no-op.
-      var notifications = 0;
-      controller.addListener(() => notifications += 1);
-      await controller.closeTransientTabs(keepTabIds: {keptTransient.id});
-      expect(notifications, 0);
-      expect(controller.tabs, [persistent, keptTransient]);
-    });
+        // Room teardown closes everything.
+        await controller.closeAllTabs(includeFloating: true);
+        expect(controller.floatingTabCount, 0);
+        expect(controller.floatingTabById(kept.id), isNull);
+      },
+    );
   });
 
   group('sub-state isolation', () {

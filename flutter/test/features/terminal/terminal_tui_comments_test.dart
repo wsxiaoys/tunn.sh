@@ -5,12 +5,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_compose_input_bar.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_dev_preview_overlay.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_inline_comments.dart';
 import 'package:vt/vt.dart';
@@ -163,23 +161,22 @@ void main() {
       );
     });
 
-    test('Dev Preview formatAgentCommentsPrompt appends trimmed summary', () {
-      const session = TerminalDevPreviewSession(
-        nodeName: 'mac',
-        port: 5173,
-        comments: <TerminalDevPreviewComment>[
-          TerminalDevPreviewComment(
-            id: 'comment-1',
-            selectedText: 'ACTIVE TUNNELS',
-            selector: '.kpi .label',
-            comment: 'Shorten to TUNNELS',
-          ),
-        ],
-      );
-
+    test('formatWebPageCommentsPrompt appends trimmed summary', () {
       expect(
-        session.formatAgentCommentsPrompt(summary: 'Match mobile spacing'),
-        'Inline UI comments on http://mac.tunn:5173/dashboard:\n'
+        formatWebPageCommentsPrompt(
+          url: 'http://workstation-a.tunn:5173/dashboard',
+          comments: const <TerminalInlineComment>[
+            TerminalInlineComment(
+              id: 'comment-1',
+              kind: TerminalInlineCommentKind.text,
+              targetLabel: 'ACTIVE TUNNELS',
+              anchor: '.kpi .label',
+              comment: 'Shorten to TUNNELS',
+            ),
+          ],
+          summary: 'Match mobile spacing',
+        ),
+        'Inline UI comments on http://workstation-a.tunn:5173/dashboard:\n'
         '1. [Text] "ACTIVE TUNNELS" (.kpi .label): Shorten to TUNNELS\n\n'
         'Match mobile spacing',
       );
@@ -448,41 +445,7 @@ void main() {
       );
     });
 
-    testWidgets('Dev Preview passes summary to onSendComments', (tester) async {
-      String? capturedSummary;
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalDevPreviewOverlay(
-            session: const TerminalDevPreviewSession(
-              nodeName: 'mac',
-              port: 5173,
-            ),
-            palette: palette,
-            brightness: Brightness.dark,
-            initialComments: mockTerminalDevPreviewComments().take(1).toList(),
-            initialCommentsTrayOpen: true,
-            onSendComments: (comments, {summary}) {
-              capturedSummary = summary;
-              return true;
-            },
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
 
-      await tester.enterText(
-        find.byKey(TerminalDevPreviewOverlay.commentsSummaryFieldKey),
-        'Prioritize header polish',
-      );
-      await tester.pump();
-
-      await tester.tap(
-        find.byKey(TerminalDevPreviewOverlay.sendCommentsPillKey),
-      );
-      await tester.pumpAndSettle();
-
-      expect(capturedSummary, 'Prioritize header polish');
-    });
   });
 
   group('TerminalPage TUI select-comment flow', () {

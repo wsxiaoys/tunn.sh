@@ -131,7 +131,7 @@ class SocksSyncCoordinator {
       _endpointNotifier.value = null;
       _browserWorkspace.resetProxy();
       unawaited(_browserWorkspace.stopSystemVpn());
-      unawaited(_browserWorkspace.closeAllTabs(includeEphemeral: true));
+      unawaited(_browserWorkspace.closeAllTabs(includeFloating: true));
       return;
     }
     final proxy = _socksProxy;

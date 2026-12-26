@@ -51,7 +51,6 @@ void main() {
       );
       expect(diffItem.isDiff, isTrue);
       expect(diffItem.isFile, isFalse);
-      expect(diffItem.isDevPreview, isFalse);
       expect(diffItem.diffRepo, '/repo');
       expect(diffItem.diffStaged, isFalse);
 
@@ -273,12 +272,12 @@ void main() {
       () {
         final now = DateTime.utc(2026, 12, 11);
         final a = TerminalFloatingItem(
-          id: TerminalFloatingItem.idForDevPreview('box.tunn:5173'),
+          id: TerminalFloatingItem.idForBrowser('tab-1'),
           nodeId: 'box',
           path: 'http://box.tunn:5173',
           title: ':5173 · box',
           subtitle: 'http://box.tunn:5173',
-          kind: TerminalFloatingItemKind.devPreview,
+          kind: TerminalFloatingItemKind.browser,
           previewUrl: 'http://box.tunn:5173',
           browserTabId: 'ephemeral-1',
           floatedAt: now,
@@ -312,12 +311,12 @@ void main() {
         final now = DateTime.utc(2026, 12, 11);
         TerminalFloatingItem preview(int port, String tabId) =>
             TerminalFloatingItem(
-              id: TerminalFloatingItem.idForDevPreview('box.tunn:$port'),
+              id: TerminalFloatingItem.idForBrowser('tab-$port'),
               nodeId: 'box',
               path: 'http://box.tunn:$port',
               title: ':$port · box',
               subtitle: 'http://box.tunn:$port',
-              kind: TerminalFloatingItemKind.devPreview,
+              kind: TerminalFloatingItemKind.browser,
               previewUrl: 'http://box.tunn:$port',
               browserTabId: tabId,
               floatedAt: now,
@@ -326,7 +325,7 @@ void main() {
         // Same browserTabId update does NOT evict.
         final p1 = preview(5173, 'ephemeral-1');
         ctrl.floatItem(p1);
-        ctrl.floatItem(p1.copyWith(hmrConnected: true));
+        ctrl.floatItem(p1.copyWith(commentModeEnabled: true));
         expect(evicted, isEmpty);
 
         // Replacing same item id with a different browserTabId evicts the old one.
@@ -343,7 +342,7 @@ void main() {
         final beforeSilent = evicted.length;
         ctrl.removeItem(
           'box',
-          TerminalFloatingItem.idForDevPreview('box.tunn:3000'),
+          TerminalFloatingItem.idForBrowser('tab-3000'),
           notifyEviction: false,
         );
         expect(evicted.length, beforeSilent);
@@ -351,7 +350,7 @@ void main() {
         // removeItem (default notifyEviction: true) evicts.
         ctrl.removeItem(
           'box',
-          TerminalFloatingItem.idForDevPreview('box.tunn:3001'),
+          TerminalFloatingItem.idForBrowser('tab-3001'),
         );
         expect(evicted.last.browserTabId, 'ephemeral-extra-1');
 
@@ -392,15 +391,13 @@ void main() {
           kind: TerminalFloatingItemKind.browser,
           floatedAt: now,
         );
-        final devPreviewItem = TerminalFloatingItem(
-          id: TerminalFloatingItem.idForDevPreview('node-a.tunn:5173'),
+        final fileItem = TerminalFloatingItem(
+          id: TerminalFloatingItem.idFor('/app/README.md'),
           nodeId: 'node-a',
-          path: 'http://node-a.tunn:5173',
-          previewUrl: 'http://node-a.tunn:5173',
-          browserTabId: 'ephemeral-1',
-          title: ':5173 · node-a',
-          subtitle: 'http://node-a.tunn:5173',
-          kind: TerminalFloatingItemKind.devPreview,
+          path: '/app/README.md',
+          title: 'README.md',
+          subtitle: '/app',
+          kind: TerminalFloatingItemKind.file,
           floatedAt: now,
         );
         final browserWithoutTabId = TerminalFloatingItem(
@@ -416,14 +413,18 @@ void main() {
 
         expect(browserItemA.id, 'browser:tab-10');
         expect(browserItemA.isBrowser, isTrue);
-        expect(browserItemA.isDevPreview, isFalse);
         expect(browserItemA.isFile, isFalse);
         expect(browserItemA.isDiff, isFalse);
-        expect(devPreviewItem.isBrowser, isFalse);
+        expect(fileItem.isBrowser, isFalse);
+        expect(TerminalFloatingItemKind.values, [
+          TerminalFloatingItemKind.file,
+          TerminalFloatingItemKind.diff,
+          TerminalFloatingItemKind.browser,
+        ]);
 
         ctrl.floatItem(browserItemA);
         ctrl.floatItem(browserItemB);
-        ctrl.floatItem(devPreviewItem);
+        ctrl.floatItem(fileItem);
         ctrl.floatItem(browserWithoutTabId);
 
         expect(ctrl.floatedBrowserTabIds(), {'tab-10', 'tab-20'});

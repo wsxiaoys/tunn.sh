@@ -11,11 +11,9 @@ import 'package:tunn_app/app/share_to_agent_coordinator.dart';
 import 'package:tunn_app/app/shell_bottom_nav_bar.dart';
 import 'package:tunn_app/app/shell_navigation_coordinator.dart';
 import 'package:tunn_app/app/socks_sync_coordinator.dart';
-import 'package:tunn_app/app/terminal_dev_preview_native_bridge.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/demo_mode.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
-import 'package:tunn_app/core/domain/dev_preview_host.dart';
 import 'package:tunn_app/core/domain/dev_preview_view_pool.dart';
 import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
@@ -65,15 +63,19 @@ import 'package:tunn_app/features/room/presentation/room_management_controller.d
 import 'package:tunn_app/features/room/presentation/room_page.dart';
 import 'package:tunn_app/features/sftp/data/demo_sftp_repository.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart' show SftpUploadFile;
 import 'package:tunn_app/features/terminal/data/demo_ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/blocked_agent_target.dart';
 import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_upload_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_float_route.dart';
+import 'package:vt/vt.dart' show VtKey;
 
 part 'app_shell_alerts.dart';
 part 'app_shell_inbox.dart';
@@ -317,6 +319,8 @@ class AppShell extends StatefulWidget {
 class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   bool _terminalPageOpen = false;
   bool _browserPageOpen = false;
+  bool _sendingBrowserComments = false;
+  TerminalSendCommentsPrompt? _terminalCommentSender;
   bool _webHubSheetOpen = false;
   bool _demoPageOpen = false;
   bool _roomInfoPageOpen = false;
@@ -454,7 +458,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   Route<void>? _browserRoute;
   String? _pendingPairingDeepLink;
   NetworkDiagnosticDeepLink? _pendingDiagnosticDeepLink;
-  String? _transientPreviousActiveTabId;
+  String? _activeFloatingBrowserNodeId;
   final GlobalKey<FeedbackScreenshotHostState> _feedbackHostKey =
       GlobalKey<FeedbackScreenshotHostState>();
   late final FeedbackService _defaultFeedbackService = HttpFeedbackService();
@@ -828,10 +832,11 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     );
     final workspace = _browserWorkspace;
     final browserRoute = _browserRoute;
-    if (_browserPageOpen) {
+    final floatingNodeId = _activeFloatingBrowserNodeId;
+    if (_browserPageOpen && floatingNodeId != null) {
       scheduleMicrotask(() {
         if (browserRoute != null && browserRoute.isActive) return;
-        unawaited(_cleanupTransientBrowserTabs(workspace));
+        unawaited(_cleanupUnfloatedBrowserTabs(workspace, floatingNodeId));
       });
     }
     _socksSyncSlot.dispose();
@@ -896,17 +901,10 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   void _onFloatingItemEvicted(TerminalFloatingItem item) {
     final tabId = item.browserTabId;
-    if (tabId == null || tabId.isEmpty) {
+    if (!item.isBrowser || tabId == null || tabId.isEmpty) {
       return;
     }
-    if (item.isBrowser) {
-      final tab = _browserWorkspace.tabById(tabId);
-      if (tab != null && tab.transient) {
-        unawaited(_browserWorkspace.closeTab(tabId));
-      }
-      return;
-    }
-    unawaited(_browserWorkspace.closeEphemeralTab(tabId));
+    unawaited(_browserWorkspace.closeFloatingTab(tabId));
   }
 
   void _onRoomControllerChanged() {

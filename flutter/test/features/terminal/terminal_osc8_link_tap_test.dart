@@ -45,7 +45,7 @@ void main() {
           tester,
           session: session,
           hostName: 'box',
-          deps: TerminalPageDeps(onOpenBrowserUrl: opened.add),
+          deps: TerminalPageDeps(onOpenBrowserUrl: (url, {initialCommentMode = false}) => opened.add(url)),
         );
     expect(themeController.terminalMouseInput, isTrue);
     controller.writeTerminal(output);

@@ -7,7 +7,6 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
-import 'package:tunn_app/core/domain/dev_preview_host.dart';
 import 'package:tunn_app/core/presentation/image_markup/image_markup_page.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
@@ -17,12 +16,10 @@ import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
 import 'package:tunn_app/features/terminal/domain/blocked_agent_target.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_compose_draft_binder.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_dev_preview_bridge.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_file_path_resolver.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_inline_comments_controller.dart';
@@ -32,7 +29,6 @@ import 'package:tunn_app/features/terminal/presentation/terminal_tap_action_hand
 import 'package:tunn_app/features/terminal/presentation/terminal_upload_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/empty_terminal_state.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_dev_preview_overlay.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_float_route.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
@@ -49,7 +45,6 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 export 'package:tunn_app/features/terminal/presentation/terminal_page_deps.dart';
 
-part 'terminal_page_dev_preview.dart';
 part 'terminal_page_files_upload.dart';
 part 'terminal_page_panel_routing.dart';
 
@@ -178,20 +173,9 @@ class _TerminalPageState extends State<TerminalPage>
   bool _isSyncingDraft = false;
   String _lastComposeText = '';
   late Listenable _paneListenable;
-  String? _devPreviewNodeId;
-  String? _devPreviewFloatingItemId;
-  ValueNotifier<TerminalDevPreviewSession>? _devPreviewSessionNotifier;
-  TerminalDevPreviewWebViewBridge? _devPreviewBridge;
-  bool _devPreviewRouteOpen = false;
-  MaterialPageRoute<bool>? _devPreviewRoute;
-  bool _minimizingDevPreview = false;
-  bool _sendingDevPreviewComments = false;
   bool _exitingForLastTabClosed = false;
   late final TerminalInlineCommentsController _tuiCommentsController =
       TerminalInlineCommentsController(summaryController: _composeController);
-
-  TerminalDevPreviewSession? get _devPreviewSession =>
-      _devPreviewSessionNotifier?.value;
 
   List<BlockedAgentTarget> get _currentBlockedTargets =>
       widget.deps.blockedTargets?.value ?? const <BlockedAgentTarget>[];
@@ -223,6 +207,7 @@ class _TerminalPageState extends State<TerminalPage>
     _composeController.addListener(_handleComposeControllerChanged);
     widget.workspace.addListener(_handleWorkspaceChanged);
     widget.deps.blockedTargets?.addListener(_handleBlockedTargetsChanged);
+    widget.deps.onRegisterCommentSender?.call(_sendViewerCommentsPrompt);
     final initialActive = widget.workspace.activeSession;
     _wasActiveTabBlocked = initialActive?.isActiveTabBlocked ?? false;
     _lastScopeKey = initialActive == null
@@ -273,6 +258,11 @@ class _TerminalPageState extends State<TerminalPage>
       _paneListenable = _buildPaneListenable();
       _syncWorkspace(notifyComments: false);
     }
+    if (oldWidget.deps.onRegisterCommentSender !=
+        widget.deps.onRegisterCommentSender) {
+      oldWidget.deps.onRegisterCommentSender?.call(null);
+      widget.deps.onRegisterCommentSender?.call(_sendViewerCommentsPrompt);
+    }
     if (oldWidget.deps.blockedTargets != widget.deps.blockedTargets) {
       oldWidget.deps.blockedTargets?.removeListener(
         _handleBlockedTargetsChanged,
@@ -306,17 +296,7 @@ class _TerminalPageState extends State<TerminalPage>
 
   @override
   void dispose() {
-    if (_devPreviewRouteOpen) {
-      final tabId = _devPreviewBridge?.tabId;
-      if (tabId != null && tabId.isNotEmpty) {
-        unawaited(widget.deps.devPreviewViewPool?.markHidden(tabId));
-      }
-    }
-    _releaseDevPreviewBridge();
-    _devPreviewSessionNotifier?.dispose();
-    _devPreviewSessionNotifier = null;
-    _devPreviewNodeId = null;
-    _devPreviewFloatingItemId = null;
+    widget.deps.onRegisterCommentSender?.call(null);
     _recentScreenshotTimer?.cancel();
     unawaited(_screenshotSub?.cancel());
     WidgetsBinding.instance.removeObserver(this);
@@ -565,20 +545,7 @@ class _TerminalPageState extends State<TerminalPage>
         _snapTerminalToBottom();
       });
     }
-    if (sessionChanged &&
-        _devPreviewRouteOpen &&
-        _devPreviewRoute != null &&
-        _devPreviewNodeId != active.host.id) {
-      final routeToHide = _devPreviewRoute;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted &&
-            _devPreviewRouteOpen &&
-            identical(_devPreviewRoute, routeToHide) &&
-            routeToHide!.isCurrent) {
-          Navigator.of(context).pop(true);
-        }
-      });
-    }
+
     if (active == _focusedSession) return;
     _focusedSession?.notifyBlur();
     _focusedSession = active;
@@ -953,10 +920,7 @@ class _TerminalPageState extends State<TerminalPage>
                                     _dismissKeyboard();
                                   }
                                 },
-                                onTapUrl:
-                                    widget.deps.onOpenBrowserUrl == null &&
-                                        widget.deps.devPreviewBridgeFactory ==
-                                            null
+                                onTapUrl: widget.deps.onOpenBrowserUrl == null
                                     ? null
                                     : _handleTerminalUrlTap,
                                 onTapFilePath: (target) => unawaited(
@@ -1046,31 +1010,15 @@ class _TerminalPageState extends State<TerminalPage>
                                   _openFloatingSwitcher(activeSession),
                                 ),
                                 onDismissItem: (item) {
-                                  final matchesActive =
-                                      item.isDevPreview &&
-                                      _devPreviewNodeId ==
-                                          activeSession.host.id &&
-                                      (item.browserTabId != null
-                                          ? _devPreviewBridge?.tabId ==
-                                                item.browserTabId
-                                          : _devPreviewFloatingItemId ==
-                                                item.id);
                                   widget.workspace.floatingWindows.removeItem(
                                     activeSession.host.id,
                                     item.id,
                                   );
-                                  if (matchesActive) {
-                                    _closeDevPreview(removeFloatingItem: false);
-                                  }
                                 },
                                 onDismissItems: () {
-                                  final nodeId = activeSession.host.id;
                                   widget.workspace.floatingWindows.clearNode(
-                                    nodeId,
+                                    activeSession.host.id,
                                   );
-                                  if (_devPreviewNodeId == nodeId) {
-                                    _closeDevPreview(removeFloatingItem: false);
-                                  }
                                 },
                               ),
                             ),

@@ -12,10 +12,8 @@ import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_dev_preview_bridge.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_dev_preview_overlay.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
@@ -25,7 +23,6 @@ import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
 import '../../support/terminal_test_harness.dart';
-import 'terminal_dev_preview_test_support.dart';
 
 const String _testRepo = '/home/u/repo';
 
@@ -771,7 +768,6 @@ Specific detail sentence here.
       required SshTerminalSession session,
       String initialHostId = 'node-a',
       Size size = const Size(390, 844),
-      TerminalDevPreviewBridgeFactory? devPreviewBridgeFactory,
     }) async {
       final harness = await pumpTerminalPage(
         tester,
@@ -779,7 +775,6 @@ Specific detail sentence here.
         host: buildHost(initialHostId),
         viewportSize: size,
         deps: TerminalPageDeps(
-          devPreviewBridgeFactory: devPreviewBridgeFactory,
         ),
         wrapApp: (page) => MediaQuery(
           data: MediaQueryData(size: size),
@@ -1103,97 +1098,5 @@ Specific detail sentence here.
       },
     );
 
-    testWidgets(
-      'restored floated Dev Preview syncs PiP comment badge on Back and Send to Agent',
-      (tester) async {
-        final sftp = FakeSftpSession(home: '/home/u', listMissingAsEmpty: true);
-        final aux = ControllableAuxSession(
-          state: const TermState(cwd: '/home/u'),
-          sftpSession: sftp,
-        );
-
-        final (:workspace, themeController: _) = await pumpPage(
-          tester,
-          session: aux,
-          devPreviewBridgeFactory:
-              ({required initialUrl, required onUrlChanged, String? tabId}) =>
-                  FakeDevPreviewBridge(initialUrl: initialUrl, tabId: tabId),
-        );
-
-        // Float a Dev Preview item directly (simulating a minimized preview) and restore it.
-        const previewHost = 'node-a.tunn:5173';
-        const previewUrl = 'http://$previewHost/dashboard';
-        final previewId = TerminalFloatingItem.idForDevPreview(previewHost);
-        workspace.floatingWindows.floatItem(
-          TerminalFloatingItem(
-            id: previewId,
-            nodeId: 'node-a',
-            path: previewUrl,
-            title: ':5173 · node-a',
-            subtitle: previewUrl,
-            kind: TerminalFloatingItemKind.devPreview,
-            previewUrl: previewUrl,
-            hmrConnected: true,
-            floatedAt: DateTime.now(),
-          ),
-        );
-        await tester.pumpAndSettle();
-
-        // Restore floated Dev Preview, add 1 comment, press Back -> PiP badge shows "1".
-        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
-        await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(TerminalFloatingDock.cardKeyFor(previewId)),
-        );
-        await tester.pumpAndSettle();
-        expect(find.byType(TerminalDevPreviewOverlay), findsOneWidget);
-
-        await tester.tap(
-          find.byKey(TerminalDevPreviewOverlay.commentButtonKey),
-        );
-        await tester.pumpAndSettle();
-        await tester.enterText(
-          find.byKey(TerminalDevPreviewOverlay.inlineCommentInputKey),
-          'Tighten header spacing',
-        );
-        await tester.tap(
-          find.byKey(TerminalDevPreviewOverlay.inlineCommentSubmitKey),
-        );
-        await tester.pumpAndSettle();
-
-        await tester.tap(find.byKey(TerminalDevPreviewOverlay.backButtonKey));
-        await tester.pumpAndSettle();
-
-        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
-        await tester.pumpAndSettle();
-        final previewBadge = find.byKey(
-          TerminalFloatingDock.cardCommentBadgeKeyFor(previewId),
-        );
-        expect(previewBadge, findsOneWidget);
-        expect(
-          find.descendant(of: previewBadge, matching: find.text('1')),
-          findsOneWidget,
-        );
-
-        // Restore again, Send 1 to agent -> PiP badge clears to 0!
-        await tester.tap(
-          find.byKey(TerminalFloatingDock.cardKeyFor(previewId)),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(TerminalDevPreviewOverlay.commentsTrayTriggerKey),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(TerminalDevPreviewOverlay.sendCommentsPillKey),
-        );
-        await tester.pumpAndSettle();
-        await tester.pump(const Duration(milliseconds: 200));
-
-        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
-        await tester.pumpAndSettle();
-        expect(previewBadge, findsNothing);
-      },
-    );
   });
 }

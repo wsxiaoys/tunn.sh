@@ -7,10 +7,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_dev_preview_overlay.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_float_route.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_viewer_page.dart';
 
@@ -489,54 +487,6 @@ void main() {
                 onFloatItem: floatedItems.add,
                 floatTargetAlignment: () => targetAlignment,
               ),
-            );
-          },
-        );
-      },
-    );
-
-    testWidgets(
-      'showTerminalDevPreview markPopAsFloat shrinks while back button does not',
-      (tester) async {
-        final sessionListenable = ValueNotifier<TerminalDevPreviewSession>(
-          mockTerminalDevPreviewSession(),
-        );
-        addTearDown(sessionListenable.dispose);
-        final palette = AppPalette.values.first;
-        final targetAlignment = terminalFloatingTargetAlignment(
-          TerminalFloatingDockEdge.right,
-          0.75,
-        );
-        MaterialPageRoute<bool>? activeRoute;
-        bool? lastMinimized;
-
-        await verifyViewerFloatAndBack(
-          tester,
-          openLabel: 'Open Preview',
-          targetAlignment: targetAlignment,
-          floatButton: find.byKey(TerminalDevPreviewOverlay.floatButtonKey),
-          backButton: find.byKey(TerminalDevPreviewOverlay.backButtonKey),
-          afterFloatSettled: () => expect(lastMinimized, isTrue),
-          afterBackSettled: () => expect(lastMinimized, isFalse),
-          onOpen: (context) {
-            unawaited(
-              showTerminalDevPreview(
-                context: context,
-                sessionListenable: sessionListenable,
-                palette: palette,
-                brightness: Brightness.dark,
-                floatTargetAlignment: () => targetAlignment,
-                onRouteCreated: (route) => activeRoute = route,
-                onFloat: () {
-                  final route = activeRoute;
-                  if (route is TerminalFloatablePageRoute<bool>) {
-                    route.markPopAsFloat();
-                  }
-                  Navigator.of(context).pop(true);
-                },
-              ).then((value) {
-                lastMinimized = value;
-              }),
             );
           },
         );

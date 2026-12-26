@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -18,6 +19,7 @@ import 'package:tunn_app/features/room/presentation/inbox_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_page.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
@@ -27,6 +29,7 @@ import '../support/core_doubles.dart';
 import '../support/room_doubles.dart';
 import '../support/sftp_doubles.dart';
 import '../support/terminal_doubles.dart';
+import '../features/browser/browser_test_support.dart';
 import 'app_shell_test_support.dart';
 
 void main() {
@@ -61,9 +64,11 @@ void main() {
     BrowserWorkspaceController? browserWorkspace,
     SocksSyncCoordinator? socksSyncCoordinator,
     TerminalWorkspaceController? workspaceController,
+    FakeSftpRepository? sftpRepository,
   }) => buildAppShell(
     roomController: controller,
     workspaceController: workspaceController,
+    sftpRepository: sftpRepository,
     browserStorage: browserStorage,
     deps: AppShellDeps(
       controllers: AppShellControllers(
@@ -321,11 +326,33 @@ void main() {
   });
 
   testWidgets(
-      'opening a link from the terminal opens a transient tab that closes on return',
+      'opening a link from the terminal opens an isolated floating tab that closes on return',
       (tester) async {
     final controller = await readyController();
+    final browserStorage = BrowserStorageRepository(MemoryKvStore());
+    late final SocksSyncCoordinator socksSync;
+    final browserWs = BrowserWorkspaceController(
+      startProxy: () => socksSync.ensureProxy(),
+      storage: browserStorage,
+    );
+    socksSync = SocksSyncCoordinator(
+      roomController: controller,
+      browserWorkspace: browserWs,
+      socksProxy: proxy,
+    );
+    addTearDown(() {
+      socksSync.dispose();
+      browserWs.dispose();
+    });
 
-    await tester.pumpWidget(shell(controller));
+    await tester.pumpWidget(
+      shell(
+        controller,
+        browserStorage: browserStorage,
+        browserWorkspace: browserWs,
+        socksSyncCoordinator: socksSync,
+      ),
+    );
     await settle(tester);
     await openRoomTab(tester);
 
@@ -341,20 +368,21 @@ void main() {
 
     expect(find.byType(BrowserPage), findsOneWidget);
     final browser = tester.widget<BrowserPage>(find.byType(BrowserPage));
-    final browserWorkspace = browser.workspace;
-    expect(browserWorkspace.activeTab?.url, 'http://box.tunn:5173');
-    expect(browserWorkspace.activeTab?.transient, isTrue);
-    expect(browserWorkspace.tabCount, 1);
+    expect(browser.workspace.activeTab?.url, 'http://box.tunn:5173');
+    expect(browser.workspace.tabCount, 1);
+    // Room workspace stays strictly isolated (0 Room tabs, 1 floating tab).
+    expect(browserWs.tabCount, 0);
+    expect(browserWs.floatingTabCount, 1);
     // The Browser's SOCKS5 proxy comes up for the room.
     expect(backend.starts, hasLength(1));
 
-    // Popping back to TerminalPage closes the transient tab.
+    // Popping back to TerminalPage closes the unfloated TUI tab.
     await tester.binding.handlePopRoute();
     await settle(tester);
     expect(find.byType(BrowserPage), findsNothing);
     expect(find.byType(TerminalPage), findsOneWidget);
-    expect(browserWorkspace.tabCount, 0);
-    expect(browserWorkspace.activeTab, isNull);
+    expect(browserWs.tabCount, 0);
+    expect(browserWs.floatingTabCount, 0);
 
     // Returning to RoomPage and opening the Web Hub confirms no OPEN TABS.
     await tester.binding.handlePopRoute();
@@ -364,13 +392,15 @@ void main() {
   });
 
   testWidgets(
-      'opening a terminal link with existing persistent tabs restores the previous active tab on return',
+      'strict tab isolation: TUI BrowserPage never shows Room tabs, and Room/Inbox UI never counts or shows TUI tabs',
       (tester) async {
     final controller = await readyController();
     final browserStorage = BrowserStorageRepository(MemoryKvStore());
+    final drivers = FakeBrowserDriverFactory();
     late final SocksSyncCoordinator socksSync;
     final browserWs = BrowserWorkspaceController(
       startProxy: () => socksSync.ensureProxy(),
+      createDriver: drivers.call,
       storage: browserStorage,
     );
     socksSync = SocksSyncCoordinator(
@@ -378,15 +408,17 @@ void main() {
       browserWorkspace: browserWs,
       socksProxy: proxy,
     );
+    final terminalWs = TerminalWorkspaceController(FakeTerminalRepository());
     addTearDown(() {
       socksSync.dispose();
       browserWs.dispose();
+      terminalWs.dispose();
     });
 
-    final firstTab = browserWs.newTab(url: 'http://workstation-a.tunn:3000');
-    final secondTab = browserWs.newTab(url: 'http://build-node.tunn:8080');
-    browserWs.switchTab(firstTab.id);
-    expect(browserWs.activeTab?.id, firstTab.id);
+    final firstRoomTab = browserWs.newTab(url: 'http://workstation-a.tunn:3000');
+    final secondRoomTab = browserWs.newTab(url: 'http://build-node.tunn:8080');
+    browserWs.switchTab(firstRoomTab.id);
+    expect(browserWs.activeTab?.id, firstRoomTab.id);
 
     await tester.pumpWidget(
       shell(
@@ -394,6 +426,7 @@ void main() {
         browserStorage: browserStorage,
         browserWorkspace: browserWs,
         socksSyncCoordinator: socksSync,
+        workspaceController: terminalWs,
       ),
     );
     await settle(tester);
@@ -401,79 +434,69 @@ void main() {
     await tester.tap(find.text('laptop'));
     await settle(tester);
 
+    final nodeId = terminalWs.activeSession!.host.id;
     final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
     terminal.deps.onOpenBrowserUrl!('https://github.com/org/repo/pull/42');
     await settle(tester);
 
+    // Room workspace tabs and activeTab are untouched.
     expect(find.byType(BrowserPage), findsOneWidget);
-    expect(browserWs.tabCount, 3);
-    expect(browserWs.activeTab?.transient, isTrue);
-    expect(browserWs.activeTab?.url, 'https://github.com/org/repo/pull/42');
+    expect(browserWs.tabCount, 2);
+    expect(browserWs.activeTab?.id, firstRoomTab.id);
+    expect(browserWs.floatingTabCount, 1);
 
-    // System back closes the transient tab and restores firstTab.
+    // Inside TUI BrowserPage, badge shows ONLY 1 (TUI tab), never the 2 Room tabs!
+    final tuiBrowser = tester.widget<BrowserPage>(find.byType(BrowserPage));
+    expect(tuiBrowser.workspace.tabCount, 1);
+    expect(tabBadge('1'), findsOneWidget);
+
+    // Opening TabSwitcherSheet inside TUI BrowserPage lists ONLY the TUI tab.
+    await tester.tap(find.byTooltip('Tabs'));
+    await settle(tester);
+    expect(find.textContaining('github.com'), findsWidgets);
+    expect(find.textContaining('workstation-a'), findsNothing);
+    expect(find.textContaining('build-node'), findsNothing);
+    // Close sheet.
     await tester.binding.handlePopRoute();
     await settle(tester);
-    expect(find.byType(TerminalPage), findsOneWidget);
+
+    // target="_blank" from the TUI tab stays inside the TUI tab scope!
+    final tuiDriver = drivers.drivers.last;
+    tuiDriver.emitOpenNewTab('https://docs.example.com/guide');
+    await settle(tester);
     expect(browserWs.tabCount, 2);
-    expect(browserWs.tabs.map((tab) => tab.id), [firstTab.id, secondTab.id]);
-    expect(browserWs.activeTab?.id, firstTab.id);
-  });
+    expect(tuiBrowser.workspace.tabCount, 2);
+    expect(tabBadge('2'), findsOneWidget);
 
-  testWidgets(
-      'switching to another persistent tab inside BrowserPage keeps it active after closing transient tab on return',
-      (tester) async {
-    final controller = await readyController();
-    final browserStorage = BrowserStorageRepository(MemoryKvStore());
-    late final SocksSyncCoordinator socksSync;
-    final browserWs = BrowserWorkspaceController(
-      startProxy: () => socksSync.ensureProxy(),
-      storage: browserStorage,
-    );
-    socksSync = SocksSyncCoordinator(
-      roomController: controller,
-      browserWorkspace: browserWs,
-      socksProxy: proxy,
-    );
-    addTearDown(() {
-      socksSync.dispose();
-      browserWs.dispose();
-    });
-
-    final firstTab = browserWs.newTab(url: 'http://workstation-a.tunn:3000');
-    final secondTab = browserWs.newTab(url: 'http://build-node.tunn:8080');
-    browserWs.switchTab(firstTab.id);
-
-    await tester.pumpWidget(
-      shell(
-        controller,
-        browserStorage: browserStorage,
-        browserWorkspace: browserWs,
-        socksSyncCoordinator: socksSync,
-      ),
-    );
+    // Float the active TUI tab, then leave terminal to check Room/Inbox UI.
+    await tester.tap(find.byKey(const ValueKey('browser-float-button')));
     await settle(tester);
-    await openRoomTab(tester);
-    await tester.tap(find.text('laptop'));
-    await settle(tester);
+    expect(find.byType(TerminalPage), findsOneWidget);
+    expect(browserWs.floatingTabsForNode(nodeId), hasLength(1));
 
-    final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
-    terminal.deps.onOpenBrowserUrl!('https://github.com/org/repo/pull/42');
-    await settle(tester);
-    expect(find.byType(BrowserPage), findsOneWidget);
-    expect(browserWs.activeTab?.transient, isTrue);
-
-    // User switches to secondTab while in BrowserPage.
-    browserWs.switchTab(secondTab.id);
-    await settle(tester);
-    expect(browserWs.activeTab?.id, secondTab.id);
-
-    // Returning closes the transient tab and keeps secondTab active.
+    // Return to RoomPage -> AppBar web hub badge still shows 2 (Room tabs only).
     await tester.binding.handlePopRoute();
     await settle(tester);
-    expect(find.byType(TerminalPage), findsOneWidget);
-    expect(browserWs.tabCount, 2);
-    expect(browserWs.tabs.map((tab) => tab.id), [firstTab.id, secondTab.id]);
-    expect(browserWs.activeTab?.id, secondTab.id);
+    final badgeFinder = find.byKey(const ValueKey('room-web-hub-badge'));
+    expect(
+      find.descendant(of: badgeFinder, matching: find.text('2')),
+      findsOneWidget,
+    );
+
+    // Open Web Hub -> lists only Room tabs (never the floated TUI tab).
+    await openWebHubSheet(tester);
+    expect(find.textContaining('workstation-a'), findsWidgets);
+    expect(find.textContaining('build-node'), findsWidgets);
+    expect(find.textContaining('docs.example.com'), findsNothing);
+    expect(find.textContaining('github.com'), findsNothing);
+
+    // Close all tabs in Room Browser -> clears ONLY Room tabs, preserving the floated TUI tab!
+    await browserWs.closeAllTabs();
+    await settle(tester);
+    expect(browserWs.tabCount, 0);
+    expect(browserWs.floatingTabsForNode(nodeId), hasLength(1));
+    expect(terminalWs.floatingWindows.itemsForNode(nodeId), hasLength(1));
+    expect(secondRoomTab.url, 'http://build-node.tunn:8080');
   });
 
   testWidgets('the room Disconnect menu tears sessions, tabs and proxy down', (
@@ -996,15 +1019,16 @@ void main() {
         terminal.deps.onOpenBrowserUrl!('https://github.com/org/repo/pull/42');
         await settle(tester);
         expect(find.byType(BrowserPage), findsOneWidget);
-        expect(browserWs.tabCount, 3);
-        expect(browserWs.activeTab?.transient, isTrue);
+        expect(browserWs.tabCount, 2);
+        expect(browserWs.floatingTabCount, 1);
 
         // Unmount AppShell and BrowserPage while the hoisted browserWs stays alive.
         await tester.pumpWidget(const SizedBox());
         await tester.pump();
         await tester.pump();
 
-        // Transient tab is closed and the previous persistent tab is restored.
+        // Unfloated TUI tab is closed and Room tabs remain untouched.
+        expect(browserWs.floatingTabCount, 0);
         expect(browserWs.tabCount, 2);
         expect(
           browserWs.tabs.map((tab) => tab.id),
@@ -1081,8 +1105,8 @@ void main() {
         terminal.deps.onOpenBrowserUrl!('https://github.com/org/repo/pull/99');
         await settle(tester);
         expect(find.byType(BrowserPage), findsOneWidget);
-        expect(browserWs.tabCount, 1);
-        expect(browserWs.activeTab?.transient, isTrue);
+        expect(browserWs.tabCount, 0);
+        expect(browserWs.floatingTabCount, 1);
 
         // Swap MaterialApp.home away from AppShell while BrowserPage
         // remains pushed on MaterialApp's Navigator.
@@ -1090,19 +1114,18 @@ void main() {
         await tester.pump();
         await tester.pump();
 
-        // BrowserPage is still active on Navigator, so its transient tab must
+        // BrowserPage is still active on Navigator, so its floating tab must
         // not be yanked out from under it.
         expect(find.byType(BrowserPage), findsOneWidget);
-        expect(browserWs.tabCount, 1);
-        expect(browserWs.activeTab?.transient, isTrue);
+        expect(browserWs.floatingTabCount, 1);
 
-        // Once BrowserPage is popped, the transient tab is cleaned up even
+        // Once BrowserPage is popped, the unfloated TUI tab is cleaned up even
         // though the original AppShell state was unmounted.
         await tester.binding.handlePopRoute();
         await settle(tester);
         expect(find.byType(BrowserPage), findsNothing);
         expect(browserWs.tabCount, 0);
-        expect(browserWs.tabs, isEmpty);
+        expect(browserWs.floatingTabCount, 0);
       },
     );
 
@@ -1157,9 +1180,9 @@ void main() {
         terminal.deps.onOpenBrowserUrl!('https://github.com/org/repo/pull/42');
         await settle(tester);
         expect(find.byType(BrowserPage), findsOneWidget);
-        expect(browserWs.tabCount, 2);
-        final floatedTab = browserWs.activeTab!;
-        expect(floatedTab.transient, isTrue);
+        expect(browserWs.tabCount, 1);
+        expect(browserWs.floatingTabCount, 1);
+        final floatedTab = browserWs.activeFloatingTabForNode(nodeId)!;
 
         // Tap the float button to minimize back into the terminal dock.
         final floatBtn = find.byKey(const ValueKey('browser-float-button'));
@@ -1167,12 +1190,13 @@ void main() {
         await tester.tap(floatBtn);
         await settle(tester);
 
-        // Returned to TerminalPage; transient tab is kept alive, floating item
-        // is registered on the active node, and previous persistent tab is
-        // restored as active so regular Browser stays on the persistent tab.
+        // Returned to TerminalPage; floating tab is kept alive in isolated store,
+        // floating item is registered on the active node, and Room Browser stays
+        // untouched on the persistent tab.
         expect(find.byType(BrowserPage), findsNothing);
         expect(find.byType(TerminalPage), findsOneWidget);
-        expect(browserWs.tabById(floatedTab.id), isNotNull);
+        expect(browserWs.floatingTabById(floatedTab.id), isNotNull);
+        expect(browserWs.tabById(floatedTab.id), isNull);
         expect(browserWs.activeTab?.id, persistentTab.id);
 
         final floatedItems = terminalWs.floatingWindows.itemsForNode(nodeId);
@@ -1191,17 +1215,17 @@ void main() {
         await settle(tester);
 
         expect(find.byType(BrowserPage), findsOneWidget);
-        expect(browserWs.activeTab?.id, floatedTab.id);
+        expect(browserWs.activeFloatingTabForNode(nodeId)?.id, floatedTab.id);
 
         // Pop without floating: floated item stays in dock and tab stays alive.
         await tester.binding.handlePopRoute();
         await settle(tester);
         expect(find.byType(BrowserPage), findsNothing);
         expect(terminalWs.floatingWindows.itemsForNode(nodeId), hasLength(1));
-        expect(browserWs.tabById(floatedTab.id), isNotNull);
+        expect(browserWs.floatingTabById(floatedTab.id), isNotNull);
         expect(browserWs.activeTab?.id, persistentTab.id);
 
-        // Dismiss the floating card: closes the transient tab, keeps persistent.
+        // Dismiss the floating card: closes the isolated floating tab, keeps Room tab.
         await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
         await settle(tester);
         await tester.tap(
@@ -1212,13 +1236,13 @@ void main() {
         await settle(tester);
 
         expect(terminalWs.floatingWindows.itemsForNode(nodeId), isEmpty);
-        expect(browserWs.tabById(floatedTab.id), isNull);
+        expect(browserWs.floatingTabById(floatedTab.id), isNull);
         expect(browserWs.tabById(persistentTab.id), isNotNull);
       },
     );
 
     testWidgets(
-      'evicting a floated persistent browser tab never closes the persistent tab',
+      'closing sole TUI tab pops back to TerminalPage while keeping Room tabs untouched',
       (tester) async {
         final controller = await readyController();
         final storage = BrowserStorageRepository(MemoryKvStore());
@@ -1241,9 +1265,7 @@ void main() {
           terminalWs.dispose();
         });
 
-        final persistentTab = browserWs.newTab(
-          url: 'http://laptop.tunn:3000',
-        );
+        final roomTab = browserWs.newTab(url: 'http://laptop.tunn:3000');
 
         await tester.pumpWidget(
           shell(
@@ -1260,26 +1282,20 @@ void main() {
         await settle(tester);
 
         final nodeId = terminalWs.activeSession!.host.id;
-
-        // Open a transient link, then switch to the persistent tab and float it.
         final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
         terminal.deps.onOpenBrowserUrl!('https://example.com');
         await settle(tester);
-        browserWs.switchTab(persistentTab.id);
+
+        final tuiTab = browserWs.activeFloatingTabForNode(nodeId)!;
+        // Close the sole TUI tab inside TUI BrowserPage -> pops back to TerminalPage!
+        await browserWs.closeFloatingTab(tuiTab.id);
         await settle(tester);
 
-        await tester.tap(find.byKey(const ValueKey('browser-float-button')));
-        await settle(tester);
-
-        final floated = terminalWs.floatingWindows.itemsForNode(nodeId).single;
-        expect(floated.browserTabId, persistentTab.id);
-
-        // Dismiss the floating item -> persistent tab must remain open.
-        terminalWs.floatingWindows.removeItem(nodeId, floated.id);
-        await settle(tester);
-
-        expect(browserWs.tabById(persistentTab.id), isNotNull);
+        expect(find.byType(BrowserPage), findsNothing);
+        expect(find.byType(TerminalPage), findsOneWidget);
+        // Room tab is completely unaffected.
         expect(browserWs.tabCount, 1);
+        expect(browserWs.tabById(roomTab.id), same(roomTab));
       },
     );
 
@@ -1329,7 +1345,7 @@ void main() {
         final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
         terminal.deps.onOpenBrowserUrl!('https://example.org/docs');
         await settle(tester);
-        final transientTab = browserWs.activeTab!;
+        final floatingTab = browserWs.activeFloatingTabForNode(nodeId)!;
 
         await tester.tap(find.byKey(const ValueKey('browser-float-button')));
         await settle(tester);
@@ -1344,14 +1360,15 @@ void main() {
         await settle(tester);
         expect(find.byType(BrowserPage), findsOneWidget);
 
-        // Close that transient tab while inside BrowserPage, then pop back.
-        await browserWs.closeTab(transientTab.id);
-        await settle(tester);
-        await tester.binding.handlePopRoute();
+        // Close that floating tab while inside BrowserPage -> auto-pops back to TerminalPage and clears floating item!
+        await browserWs.closeFloatingTab(floatingTab.id);
         await settle(tester);
 
         expect(find.byType(BrowserPage), findsNothing);
+        expect(find.byType(TerminalPage), findsOneWidget);
         expect(terminalWs.floatingWindows.itemsForNode(nodeId), isEmpty);
+        // Room tab remains untouched.
+        expect(browserWs.tabCount, 1);
       },
     );
 
@@ -1419,10 +1436,10 @@ void main() {
         await settle(tester);
 
         expect(find.byType(BrowserPage), findsOneWidget);
-        final replacementTab = browserWs.activeTab!;
+        final replacementTab = browserWs.activeFloatingTabForNode(nodeId)!;
         expect(replacementTab.id, isNot('dead-tab-id'));
-        expect(replacementTab.transient, isTrue);
         expect(replacementTab.url, 'https://docs.example.com/start');
+        expect(browserWs.tabCount, 0);
 
         // Pop back without clicking float -> migrates floating item ID to new tab.
         await tester.binding.handlePopRoute();
@@ -1435,7 +1452,7 @@ void main() {
           TerminalFloatingItem.idForBrowser(replacementTab.id),
         );
         expect(itemsAfterBack.single.browserTabId, replacementTab.id);
-        expect(browserWs.tabById(replacementTab.id), isNotNull);
+        expect(browserWs.floatingTabById(replacementTab.id), isNotNull);
 
         // Repeat fallback with a second dead item and pop via Float button.
         final staleItem2 = staleItem.copyWith(
@@ -1454,7 +1471,7 @@ void main() {
         );
         await settle(tester);
 
-        final replacementTab2 = browserWs.activeTab!;
+        final replacementTab2 = browserWs.activeFloatingTabForNode(nodeId)!;
         expect(replacementTab2.id, isNot('dead-tab-id-2'));
 
         await tester.tap(find.byKey(const ValueKey('browser-float-button')));
@@ -1473,13 +1490,15 @@ void main() {
     );
 
     testWidgets(
-      'restoring floated item A, switching to tab B, and floating B preserves both A and B',
+      'restoring floated TUI tab A and switching to same-node TUI child tab B preserves both A and B while hiding Room tabs',
       (tester) async {
         final controller = await readyController();
         final storage = BrowserStorageRepository(MemoryKvStore());
+        final drivers = FakeBrowserDriverFactory();
         late final SocksSyncCoordinator socksSync;
         final browserWs = BrowserWorkspaceController(
           startProxy: () => socksSync.ensureProxy(),
+          createDriver: drivers.call,
           storage: storage,
         );
         socksSync = SocksSyncCoordinator(
@@ -1496,7 +1515,7 @@ void main() {
           terminalWs.dispose();
         });
 
-        final tabB = browserWs.newTab(url: 'https://example.org/tab-b');
+        final roomTab = browserWs.newTab(url: 'https://room.example.org/main');
 
         await tester.pumpWidget(
           shell(
@@ -1514,43 +1533,48 @@ void main() {
 
         final nodeId = terminalWs.activeSession!.host.id;
 
-        // Open transient link A and float it.
+        // Open TUI link A and float it.
         final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
         terminal.deps.onOpenBrowserUrl!('https://example.com/tab-a');
         await settle(tester);
-        final tabA = browserWs.activeTab!;
-        expect(tabA.transient, isTrue);
+        final tabA = browserWs.activeFloatingTabForNode(nodeId)!;
+        final driverA = drivers.drivers.last;
 
         await tester.tap(find.byKey(const ValueKey('browser-float-button')));
         await settle(tester);
         final itemA = terminalWs.floatingWindows.itemsForNode(nodeId).single;
         expect(itemA.browserTabId, tabA.id);
 
-        // Restore floated item A, switch to tab B, and float tab B.
+        // Restore floated item A, spawn a target="_blank" child tab B in TUI scope, and float B.
         await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
         await settle(tester);
         await tester.tap(
           find.byKey(TerminalFloatingDock.cardKeyFor(itemA.id)),
         );
         await settle(tester);
-        expect(browserWs.activeTab?.id, tabA.id);
+        expect(browserWs.activeFloatingTabForNode(nodeId)?.id, tabA.id);
 
-        browserWs.switchTab(tabB.id);
+        driverA.emitOpenNewTab('https://example.org/tab-b');
         await settle(tester);
+        final tabB = browserWs.activeFloatingTabForNode(nodeId)!;
+        expect(tabB.id, isNot(tabA.id));
+        expect(browserWs.tabCount, 1); // Room tab only!
+        expect(browserWs.floatingTabsForNode(nodeId), hasLength(2));
 
         await tester.tap(find.byKey(const ValueKey('browser-float-button')));
         await settle(tester);
 
-        // Both A and B must remain in floatingWindows, and A's transient tab
-        // must still be alive in browserWs.
+        // Both A and B remain in floatingWindows and in the isolated TUI store,
+        // while Room tab stays completely untouched.
         final items = terminalWs.floatingWindows.itemsForNode(nodeId);
         expect(items, hasLength(2));
         expect(
           items.map((item) => item.browserTabId).toSet(),
           {tabA.id, tabB.id},
         );
-        expect(browserWs.tabById(tabA.id), isNotNull);
-        expect(browserWs.tabById(tabB.id), isNotNull);
+        expect(browserWs.floatingTabById(tabA.id), isNotNull);
+        expect(browserWs.floatingTabById(tabB.id), isNotNull);
+        expect(browserWs.tabById(roomTab.id), same(roomTab));
       },
     );
 
@@ -1596,7 +1620,7 @@ void main() {
         final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
         terminal.deps.onOpenBrowserUrl!('https://example.com/initial');
         await settle(tester);
-        final tab = browserWs.activeTab!;
+        final tab = browserWs.activeFloatingTabForNode(nodeId)!;
 
         await tester.tap(find.byKey(const ValueKey('browser-float-button')));
         await settle(tester);
@@ -1624,6 +1648,393 @@ void main() {
         expect(updated.previewUrl, 'https://news.ycombinator.com/item?id=123');
         expect(updated.title, 'news.ycombinator.com');
         expect(updated.subtitle, 'news.ycombinator.com/item?id=123');
+      },
+    );
+
+    testWidgets(
+      'loopback link defaults Comment mode ON & Rewrite Host ON; non-loopback defaults OFF; Web Hub hides Comment mode',
+      (tester) async {
+        final controller = await readyController();
+        final storage = BrowserStorageRepository(MemoryKvStore());
+        final drivers = FakeBrowserDriverFactory();
+        late final SocksSyncCoordinator socksSync;
+        final browserWs = BrowserWorkspaceController(
+          startProxy: () => socksSync.ensureProxy(),
+          socksProxy: proxy,
+          createDriver: drivers.call,
+          storage: storage,
+        );
+        socksSync = SocksSyncCoordinator(
+          roomController: controller,
+          browserWorkspace: browserWs,
+          socksProxy: proxy,
+        );
+        final terminalWs = TerminalWorkspaceController(
+          FakeTerminalRepository(),
+        );
+        addTearDown(() {
+          socksSync.dispose();
+          browserWs.dispose();
+          terminalWs.dispose();
+        });
+
+        await tester.pumpWidget(
+          shell(
+            controller,
+            browserStorage: storage,
+            browserWorkspace: browserWs,
+            socksSyncCoordinator: socksSync,
+            workspaceController: terminalWs,
+          ),
+        );
+        await settle(tester);
+
+        // 1. Direct Web Hub BrowserPage (outside terminal) hides Comment mode row.
+        await openBrowser(tester, address: 'laptop:3000');
+        await tester.tap(find.byTooltip('More'));
+        await settle(tester);
+        expect(
+          find.byKey(const ValueKey('page-action-comment-mode')),
+          findsNothing,
+        );
+        // Close sheet & exit back to Room.
+        await tester.binding.handlePopRoute();
+        await settle(tester);
+        await tester.binding.handlePopRoute();
+        await settle(tester);
+
+        // 2. Open Terminal and tap loopback link (initialCommentMode: true).
+        await tester.tap(find.text('laptop'));
+        await settle(tester);
+        final nodeId = terminalWs.activeSession!.host.id;
+        final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
+        terminal.deps.onOpenBrowserUrl!(
+          'http://laptop.tunn:5173/app',
+          initialCommentMode: true,
+        );
+        await settle(tester);
+
+        expect(find.byType(BrowserPage), findsOneWidget);
+        final loopbackBrowser = tester.widget<BrowserPage>(
+          find.byType(BrowserPage),
+        );
+        expect(
+          browserWs.activeFloatingTabForNode(nodeId)!.commentModeEnabled,
+          isTrue,
+        );
+        expect(loopbackBrowser.workspace.activeRewriteHost, isTrue);
+        expect(find.byKey(BrowserPage.addCommentButtonKey), findsOneWidget);
+
+        // Toggle Comment mode OFF via ••• sheet.
+        await tester.tap(find.byTooltip('More'));
+        await settle(tester);
+        expect(
+          find.byKey(const ValueKey('page-action-comment-mode')),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('page-action-comment-mode')),
+        );
+        await settle(tester);
+        expect(
+          browserWs.activeFloatingTabForNode(nodeId)!.commentModeEnabled,
+          isFalse,
+        );
+        expect(find.byKey(BrowserPage.addCommentButtonKey), findsNothing);
+
+        // Return to terminal.
+        await tester.binding.handlePopRoute();
+        await settle(tester);
+
+        // 3. Non-loopback link defaults Comment mode OFF, toggleable ON via •••.
+        terminal.deps.onOpenBrowserUrl!(
+          'https://example.com/docs',
+          initialCommentMode: false,
+        );
+        await settle(tester);
+        expect(
+          browserWs.activeFloatingTabForNode(nodeId)!.commentModeEnabled,
+          isFalse,
+        );
+        expect(find.byKey(BrowserPage.addCommentButtonKey), findsNothing);
+
+        await tester.tap(find.byTooltip('More'));
+        await settle(tester);
+        await tester.tap(
+          find.byKey(const ValueKey('page-action-comment-mode')),
+        );
+        await settle(tester);
+        expect(
+          browserWs.activeFloatingTabForNode(nodeId)!.commentModeEnabled,
+          isTrue,
+        );
+        expect(find.byKey(BrowserPage.addCommentButtonKey), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      're-tapping an already-floated link reuses the existing tab, preserves comment state & queue, and navigates only if path changed',
+      (tester) async {
+        final controller = await readyController();
+        final storage = BrowserStorageRepository(MemoryKvStore());
+        final drivers = FakeBrowserDriverFactory();
+        late final SocksSyncCoordinator socksSync;
+        final browserWs = BrowserWorkspaceController(
+          startProxy: () => socksSync.ensureProxy(),
+          socksProxy: proxy,
+          createDriver: drivers.call,
+          storage: storage,
+        );
+        socksSync = SocksSyncCoordinator(
+          roomController: controller,
+          browserWorkspace: browserWs,
+          socksProxy: proxy,
+        );
+        final terminalWs = TerminalWorkspaceController(
+          FakeTerminalRepository(),
+        );
+        addTearDown(() {
+          socksSync.dispose();
+          browserWs.dispose();
+          terminalWs.dispose();
+        });
+
+        await tester.pumpWidget(
+          shell(
+            controller,
+            browserStorage: storage,
+            browserWorkspace: browserWs,
+            socksSyncCoordinator: socksSync,
+            workspaceController: terminalWs,
+          ),
+        );
+        await settle(tester);
+        await openRoomTab(tester);
+        await tester.tap(find.text('laptop'));
+        await settle(tester);
+
+        final nodeId = terminalWs.activeSession!.host.id;
+        final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
+        terminal.deps.onOpenBrowserUrl!(
+          'http://laptop.tunn:5173/dashboard',
+          initialCommentMode: true,
+        );
+        await settle(tester);
+
+        final tab = browserWs.activeFloatingTabForNode(nodeId)!;
+        final driver = drivers.drivers.single;
+        driver.navigation.value = navigationState(
+          url: 'http://laptop.tunn:5173/dashboard',
+          title: 'Dev App',
+        );
+        await settle(tester);
+
+        // Add a comment, then toggle Comment mode OFF before floating.
+        await tester.tap(find.byKey(BrowserPage.addCommentButtonKey));
+        await settle(tester);
+        await tester.enterText(
+          find.byKey(BrowserPage.inlineCommentInputKey),
+          'Adjust padding',
+        );
+        await tester.tap(find.byKey(BrowserPage.inlineCommentSubmitKey));
+        await settle(tester);
+        expect(tab.commentCount, 1);
+
+        await tester.tap(find.byTooltip('More'));
+        await settle(tester);
+        await tester.tap(
+          find.byKey(const ValueKey('page-action-comment-mode')),
+        );
+        await settle(tester);
+        expect(tab.commentModeEnabled, isFalse);
+
+        // Float to dock -> badge shows "1" and preserves commentModeEnabled=false.
+        await tester.tap(find.byKey(const ValueKey('browser-float-button')));
+        await settle(tester);
+        final floated = terminalWs.floatingWindows.itemsForNode(nodeId).single;
+        expect(floated.browserTabId, tab.id);
+        expect(floated.commentCount, 1);
+        expect(floated.commentModeEnabled, isFalse);
+
+        // Verify FloatingCommentCountBadge is rendered on the PiP card.
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await settle(tester);
+        final badge = find.byKey(
+          TerminalFloatingDock.cardCommentBadgeKeyFor(floated.id),
+        );
+        expect(badge, findsOneWidget);
+        expect(find.descendant(of: badge, matching: find.text('1')), findsOneWidget);
+
+        // Re-tap exact same link -> reuses existing tab with ZERO reload and preserves commentModeEnabled=false!
+        final loadsBeforeRetap = driver.loads.length;
+        terminal.deps.onOpenBrowserUrl!(
+          'http://laptop.tunn:5173/dashboard',
+          initialCommentMode: true,
+        );
+        await settle(tester);
+
+        expect(browserWs.tabs, isEmpty);
+        expect(browserWs.floatingTabsForNode(nodeId), hasLength(1));
+        expect(browserWs.activeFloatingTabForNode(nodeId), same(tab));
+        expect(driver.loads.length, loadsBeforeRetap);
+        expect(tab.commentModeEnabled, isFalse);
+        expect(tab.commentCount, 1);
+
+        // Float again, then re-tap same origin with a DIFFERENT path -> reuses tab AND navigates!
+        await tester.tap(find.byKey(const ValueKey('browser-float-button')));
+        await settle(tester);
+
+        terminal.deps.onOpenBrowserUrl!(
+          'http://laptop.tunn:5173/settings?tab=2',
+          initialCommentMode: true,
+        );
+        await settle(tester);
+
+        expect(browserWs.tabs, isEmpty);
+        expect(browserWs.floatingTabsForNode(nodeId), hasLength(1));
+        expect(browserWs.activeFloatingTabForNode(nodeId), same(tab));
+        expect(driver.loads.last, 'http://laptop.tunn:5173/settings?tab=2');
+        expect(tab.commentCount, 1);
+      },
+    );
+
+    testWidgets(
+      'sending browser comments uploads screenshot via SFTP, formats prompt, clears badge, floats back, and delivers with 120ms Enter',
+      (tester) async {
+        final controller = await readyController();
+        final storage = BrowserStorageRepository(MemoryKvStore());
+        final drivers = FakeBrowserDriverFactory();
+        late final SocksSyncCoordinator socksSync;
+        final browserWs = BrowserWorkspaceController(
+          startProxy: () => socksSync.ensureProxy(),
+          socksProxy: proxy,
+          createDriver: drivers.call,
+          storage: storage,
+        );
+        socksSync = SocksSyncCoordinator(
+          roomController: controller,
+          browserWorkspace: browserWs,
+          socksProxy: proxy,
+        );
+        final sftpSession = FakeSftpSession(home: '/home/dev');
+        final sftpRepo = FakeSftpRepository(sftpSession);
+        final termSession = FakeTerminalSession();
+        final terminalWs = TerminalWorkspaceController(
+          FakeTerminalRepository.immediate(termSession),
+        );
+        addTearDown(() {
+          socksSync.dispose();
+          browserWs.dispose();
+          terminalWs.dispose();
+        });
+
+        await tester.pumpWidget(
+          shell(
+            controller,
+            browserStorage: storage,
+            browserWorkspace: browserWs,
+            socksSyncCoordinator: socksSync,
+            workspaceController: terminalWs,
+            sftpRepository: sftpRepo,
+          ),
+        );
+        await settle(tester);
+        await openRoomTab(tester);
+        await tester.tap(find.text('laptop'));
+        await settle(tester);
+
+        final nodeId = terminalWs.activeSession!.host.id;
+        final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
+        terminal.deps.onOpenBrowserUrl!(
+          'http://laptop.tunn:5173/dashboard',
+          initialCommentMode: true,
+        );
+        await settle(tester);
+
+        final tab = browserWs.activeFloatingTabForNode(nodeId)!;
+        drivers.drivers.single.navigation.value = navigationState(
+          url: 'http://laptop.tunn:5173/dashboard',
+          title: 'Dev App',
+        );
+        // Seed a text comment + a screenshot comment with PNG bytes.
+        tab.setComments(<TerminalInlineComment>[
+          const TerminalInlineComment(
+            id: 'c-1',
+            kind: TerminalInlineCommentKind.text,
+            targetLabel: 'ACTIVE TUNNELS',
+            anchor: '.kpi .label',
+            comment: 'Shorten label',
+          ),
+          TerminalInlineComment(
+            id: 'shot-1',
+            kind: TerminalInlineCommentKind.screenshot,
+            targetLabel: 'Annotated screenshot',
+            anchor: '/dashboard',
+            comment: 'Header spacing',
+            screenshotBytes: Uint8List.fromList(const <int>[
+              0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+              0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+              0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+              0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+              0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+              0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+            ]),
+          ),
+        ]);
+        // Re-open BrowserPage or trigger tray directly (tab hydrated on init, so float & restore to exercise hydration + send).
+        await tester.tap(find.byKey(const ValueKey('browser-float-button')));
+        await settle(tester);
+        final floated = terminalWs.floatingWindows.itemsForNode(nodeId).single;
+        expect(floated.commentCount, 2);
+
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await settle(tester);
+        await tester.tap(
+          find.byKey(TerminalFloatingDock.cardKeyFor(floated.id)),
+        );
+        await settle(tester);
+
+        // Open tray, add summary, tap Send.
+        await tester.tap(find.byKey(BrowserPage.commentsTrayTriggerKey));
+        await settle(tester);
+        await tester.enterText(
+          find.byKey(BrowserPage.commentsSummaryFieldKey),
+          'Polish mobile header',
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(BrowserPage.sendCommentsButtonKey));
+        await settle(tester);
+        // Advance past the 120ms delayed Enter flush.
+        await tester.pump(const Duration(milliseconds: 160));
+
+        // Returned to TerminalPage with BrowserPage popped and floated card cleared to 0 comments.
+        expect(find.byType(BrowserPage), findsNothing);
+        expect(tab.commentCount, 0);
+        final updatedFloat =
+            terminalWs.floatingWindows.itemsForNode(nodeId).single;
+        expect(updatedFloat.commentCount, 0);
+
+        // Screenshot uploaded over SFTP and prompt + separate Enter delivered to terminal.
+        expect(sftpSession.writtenFiles, isNotEmpty);
+        final uploadedPath = sftpSession.writtenFiles.keys.single;
+        final sentPayload = termSession.sentStrings.join();
+        expect(
+          sentPayload,
+          contains('Inline UI comments on http://laptop.tunn:5173/dashboard:'),
+        );
+        expect(
+          sentPayload,
+          contains('1. [Text] "ACTIVE TUNNELS" (.kpi .label): Shorten label'),
+        );
+        expect(
+          sentPayload,
+          contains(
+            '2. [Screenshot] Annotated screenshot (/dashboard): Header spacing',
+          ),
+        );
+        expect(sentPayload, contains('  Image: $uploadedPath'));
+        expect(sentPayload, contains('Polish mobile header'));
+        expect(termSession.sentStrings.last, '\r');
       },
     );
   });

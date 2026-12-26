@@ -66,6 +66,9 @@ extension _BrowserPageActions on _BrowserPageState {
         rewriteHostEnabled: workspace.activeRewriteHost,
         rewriteHostTarget: rewriteHostLocalhostTarget(pageUrl),
         showFloatToTerminal: widget.onFloatToTerminal != null,
+        showCommentMode: _commentsAvailable,
+        commentModeEnabled: workspace.activeCommentMode,
+        commentCount: workspace.activeTab?.commentCount ?? 0,
       ),
     );
     if (!mounted || action == null) {
@@ -76,7 +79,9 @@ extension _BrowserPageActions on _BrowserPageState {
         workspace.setStandalone(!workspace.activeStandalone);
         _syncChrome();
       case BrowserPageAction.floatToTerminal:
-        widget.onFloatToTerminal?.call();
+        _handleFloatToTerminal();
+      case BrowserPageAction.toggleCommentMode:
+        _toggleCommentModeForActiveTab();
       case BrowserPageAction.toggleRewriteHost:
         final target = rewriteHostLocalhostTarget(workspace.url);
         final enabled = workspace.toggleRewriteHostForActivePage();

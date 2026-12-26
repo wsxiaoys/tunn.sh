@@ -4,12 +4,12 @@ import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 /// Which horizontal edge of the terminal viewport the floating bubble docks to.
 enum TerminalFloatingDockEdge { left, right }
 
-/// Distinguishes floated file viewers, git diffs, minimized Dev Preview
-/// sessions, and minimized external browser windows.
-enum TerminalFloatingItemKind { file, diff, devPreview, browser }
+/// Distinguishes floated file viewers, git diffs, and minimized browser
+/// windows.
+enum TerminalFloatingItemKind { file, diff, browser }
 
 /// Ephemeral snapshot of a minimized terminal file viewer, git diff viewer, or
-/// Dev Preview session docked to the edge of the terminal viewport.
+/// browser window docked to the edge of the terminal viewport.
 ///
 /// Strictly scoped to a single node ([nodeId]) so switching nodes never leaks
 /// floated items across hosts.
@@ -24,7 +24,7 @@ class TerminalFloatingItem {
     this.kind = TerminalFloatingItemKind.file,
     this.previewUrl,
     this.browserTabId,
-    this.hmrConnected = false,
+    this.commentModeEnabled = false,
     this.diffRepo,
     this.diffStaged = false,
     this.scrollOffset = 0.0,
@@ -44,10 +44,7 @@ class TerminalFloatingItem {
   static String idForDiff(String path, {required bool staged}) =>
       'diff:${staged ? 'staged' : 'unstaged'}:$path';
 
-  /// Deterministic identity for deduplicating floated Dev Preview sessions.
-  static String idForDevPreview(String hostLabel) => 'preview:$hostLabel';
-
-  /// Deterministic identity for deduplicating floated external browser windows.
+  /// Deterministic identity for deduplicating floated browser windows.
   static String idForBrowser(String tabId) => 'browser:$tabId';
 
   final String id;
@@ -58,7 +55,7 @@ class TerminalFloatingItem {
   final TerminalFloatingItemKind kind;
   final String? previewUrl;
   final String? browserTabId;
-  final bool hmrConnected;
+  final bool commentModeEnabled;
   final String? diffRepo;
   final bool diffStaged;
   final double scrollOffset;
@@ -73,7 +70,6 @@ class TerminalFloatingItem {
 
   bool get isFile => kind == TerminalFloatingItemKind.file;
   bool get isDiff => kind == TerminalFloatingItemKind.diff;
-  bool get isDevPreview => kind == TerminalFloatingItemKind.devPreview;
   bool get isBrowser => kind == TerminalFloatingItemKind.browser;
   int get commentCount => comments.length;
 
@@ -86,7 +82,7 @@ class TerminalFloatingItem {
     TerminalFloatingItemKind? kind,
     String? previewUrl,
     String? browserTabId,
-    bool? hmrConnected,
+    bool? commentModeEnabled,
     String? diffRepo,
     bool? diffStaged,
     double? scrollOffset,
@@ -108,7 +104,7 @@ class TerminalFloatingItem {
       kind: kind ?? this.kind,
       previewUrl: previewUrl ?? this.previewUrl,
       browserTabId: browserTabId ?? this.browserTabId,
-      hmrConnected: hmrConnected ?? this.hmrConnected,
+      commentModeEnabled: commentModeEnabled ?? this.commentModeEnabled,
       diffRepo: diffRepo ?? this.diffRepo,
       diffStaged: diffStaged ?? this.diffStaged,
       scrollOffset: scrollOffset ?? this.scrollOffset,
@@ -135,7 +131,7 @@ class TerminalFloatingItem {
           other.kind == kind &&
           other.previewUrl == previewUrl &&
           other.browserTabId == browserTabId &&
-          other.hmrConnected == hmrConnected &&
+          other.commentModeEnabled == commentModeEnabled &&
           other.diffRepo == diffRepo &&
           other.diffStaged == diffStaged &&
           other.scrollOffset == scrollOffset &&
@@ -158,7 +154,7 @@ class TerminalFloatingItem {
     kind,
     previewUrl,
     browserTabId,
-    hmrConnected,
+    commentModeEnabled,
     diffRepo,
     diffStaged,
     scrollOffset,

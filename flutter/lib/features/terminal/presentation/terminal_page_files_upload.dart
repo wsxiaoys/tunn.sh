@@ -100,19 +100,6 @@ extension _TerminalPageFilesUpload on _TerminalPageState {
     if (override != null) {
       return override();
     }
-    if (_devPreviewSession != null &&
-        _devPreviewRouteOpen &&
-        _devPreviewBridge != null &&
-        _devPreviewNodeId == widget.workspace.activeSession?.host.id) {
-      try {
-        final snapshot = await _devPreviewBridge!.takeSnapshot();
-        if (snapshot != null && snapshot.isNotEmpty) {
-          return snapshot;
-        }
-      } catch (_) {
-        // Fall through to RepaintBoundary capture.
-      }
-    }
     return _captureBoundaryPng();
   }
 

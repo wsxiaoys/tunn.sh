@@ -298,7 +298,7 @@ void main() {
     );
     addTearDown(coordinator.dispose);
 
-    browserWorkspace.resolveDevPreviewRewriteHost('http://a.tunn:5173');
+    browserWorkspace.registerDevPreviewOrigin('http://a.tunn:5173');
     expect(proxy.rewriteHostUpdates, isEmpty);
 
     await coordinator.ensureProxy();
@@ -336,7 +336,7 @@ void main() {
     addTearDown(coordinator.dispose);
 
     browserWorkspace.setRewriteHostForOrigin('laptop.tunn:22879', true);
-    browserWorkspace.resolveDevPreviewRewriteHost('http://mac.tunn:5173/app');
+    browserWorkspace.registerDevPreviewOrigin('http://mac.tunn:5173/app');
 
     final config = coordinator.buildVpnStartConfig('tokyo');
     expect(config, isNotNull);
@@ -377,7 +377,7 @@ void main() {
     );
     addTearDown(coordinator.dispose);
 
-    browserWorkspace.resolveDevPreviewRewriteHost('http://a.tunn:5173');
+    browserWorkspace.registerDevPreviewOrigin('http://a.tunn:5173');
     await browserWorkspace.ensureProxy();
     expect(proxy.startCalls, 1);
     expect(proxy.stopCalls, 0);
