@@ -351,14 +351,15 @@ func TestProbeUpgradeLearnNoEarlyWatchPunchAndPrflx(t *testing.T) {
 
 		// Send PunchPing from observer socket WHILE PunchResp is still in
 		// flight to prove learnNoEarly armed watchPunch before Exchange!
-		// Wall-clock assumption: under -race on a 2-vCPU runner, the dialer's
-		// readNonQUIC goroutine may need more than 1s to be scheduled and
-		// answer the PunchPing; size the budget within the 5s outer test
-		// context so a missing PunchPong still reaches the pongSeen check.
-		_, _ = obs.WriteTo(link.EncodePunchProbe(link.PunchKindPing, req.Token), pingTarget)
+		// Retransmit on every 250ms read-timeout slice: a single loopback
+		// datagram can be dropped or delayed under -race/parallel load, and we
+		// must observe PunchPong before Exchange returns (within the 5s outer
+		// test context so a missing PunchPong still reaches the pongSeen check).
+		pingPkt := link.EncodePunchProbe(link.PunchKindPing, req.Token)
 		obsDeadline := time.Now().Add(3 * time.Second)
 		buf := make([]byte, 256)
 		for time.Now().Before(obsDeadline) {
+			_, _ = obs.WriteTo(pingPkt, pingTarget)
 			step := time.Until(obsDeadline)
 			if step > 250*time.Millisecond {
 				step = 250 * time.Millisecond

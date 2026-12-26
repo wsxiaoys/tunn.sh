@@ -1004,9 +1004,19 @@ func TestInterEdgeSimCrossEdgeRelayAndPunch(t *testing.T) {
 	cfg.disableRelayFirst = true
 	cfg.callerNAT = natlab.Cone
 	cfg.targetNAT = natlab.Cone
+	// Under -race + parallel CPU load, the default 8ms one-way directLatency
+	// (16ms base RTT) can inflate to 27-40ms on direct-wan probes. Because
+	// loopback relay (~1.3ms RTT) is much faster, pathscore.ShouldSwitch
+	// (TierBonusDirectWAN=-45ms, HysteresisMinGain=25ms) rejects any
+	// direct-wan upgrade probe slower than curRTT+20ms (~21.3ms). Lowering
+	// directLatency to 2ms (4ms base RTT) keeps upgrade probes well below the
+	// acceptance threshold, while wanWindow=3s gives the initial cross-edge
+	// StreamPunch + natlab QUIC handshake headroom to win before relay starts.
+	cfg.directLatency = 2 * time.Millisecond
+	cfg.wanWindow = 3 * time.Second
 	sim := newEdgeSim(t, cfg)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	// Phase 1: cross-edge StreamPunch -> direct WAN.
@@ -1016,7 +1026,10 @@ func TestInterEdgeSimCrossEdgeRelayAndPunch(t *testing.T) {
 	}
 	defer conn.Close()
 
-	if _, ok := sim.WaitForRoute(5*time.Second, 0, "direct-wan"); !ok {
+	// Derive the route-wait cap from the sim's WAN/upgrade windows rather than
+	// a bare wall-clock constant.
+	routeWait := max(5*time.Second, 4*cfg.wanWindow+3*cfg.upgradeWindow)
+	if _, ok := sim.WaitForRoute(routeWait, 0, "direct-wan"); !ok {
 		t.Fatalf("expected cross-edge StreamPunch to establish direct-wan route, got routes=%v", sim.RouteHistory())
 	}
 
