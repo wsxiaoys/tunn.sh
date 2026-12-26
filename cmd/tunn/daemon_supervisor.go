@@ -14,7 +14,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -651,19 +650,7 @@ func (d *daemonSupervisor) startDevice() error {
 	}
 
 	exitPort := upExitPort(actualPort)
-	exitCfg := exit.ClientConfig{
-		Dial: upExitDial(relay, d.deviceLog),
-		Log:  d.deviceLog,
-	}
-	if reflect.ValueOf(upExitDial).Pointer() == reflect.ValueOf(defaultUpExitDial).Pointer() {
-		exitCfg.Dial = newUpExitDial(relay, d.deviceLog, upExitDegraded, upExitDegradedRelays, false, false, onBypassIP)
-		exitCfg.PeerRelayDial = newUpExitDial(relay, d.deviceLog, nil, upExitDegradedRelays, false, true, onBypassIP)
-		exitCfg.DirectDial = newUpExitDial(relay, d.deviceLog, upExitDegraded, nil, true, false, onBypassIP)
-		exitCfg.DegradedRelays = upExitDegradedRelays
-		exitCfg.OnReset = func() {
-			upExitDegraded.Clear()
-		}
-	}
+	exitCfg := newUpExitClientConfig(relay, d.deviceLog, onBypassIP)
 	exitClient := exit.NewClient(exitCfg)
 
 	rt := newUpRuntime(actualAddr, actualPort, exitClient, upDaemonConfig{

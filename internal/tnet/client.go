@@ -524,6 +524,8 @@ func (c *Client) NotifyNetworkChange() {
 	}
 	if d != nil {
 		d.ClearDegraded()
+	} else {
+		c.degradedRelays.Clear()
 	}
 	for _, p := range proxies {
 		p.resetExit()

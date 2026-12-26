@@ -183,10 +183,6 @@ func CleanRelayNames(names []string) []string {
 	return out
 }
 
-func cleanRelayNames(names []string) []string {
-	return CleanRelayNames(names)
-}
-
 // WithExcludePeerRelays attaches peer/amp relay names to exclude during an
 // exit dial or lateral peer-relay probe.
 func WithExcludePeerRelays(ctx context.Context, names []string) context.Context {
