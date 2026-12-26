@@ -35,6 +35,10 @@ Key terminalNewTabRecentDirKey(String path) =>
 /// Primary submit button in the New tab view.
 const terminalNewTabSubmitKey = Key('terminalNewTabSubmit');
 
+/// Optional target workspace/session badge shown in the New tab header for
+/// multi-session / multi-workspace muxers.
+const terminalNewTabWorkspaceBadgeKey = Key('terminalNewTabWorkspaceBadge');
+
 /// One choice of the new-tab launch chips: the wire [harness] value (`claude` /
 /// `codex` / `opencode` / `pi` / `antigravity`) and its display [label].
 class TerminalHarnessChoice {
@@ -105,6 +109,7 @@ class TerminalNewTabView extends StatefulWidget {
     required this.onSelectRecentDir,
     required this.promptController,
     required this.onSubmit,
+    this.targetWorkspaceLabel,
     super.key,
   });
 
@@ -124,6 +129,7 @@ class TerminalNewTabView extends StatefulWidget {
   final ValueChanged<String> onSelectRecentDir;
   final TextEditingController promptController;
   final VoidCallback onSubmit;
+  final String? targetWorkspaceLabel;
 
   @override
   State<TerminalNewTabView> createState() => _TerminalNewTabViewState();
@@ -221,13 +227,45 @@ class _TerminalNewTabViewState extends State<TerminalNewTabView> {
                   onPressed: widget.onBack,
                 ),
               Expanded(
-                child: Text(
-                  'New tab',
-                  style: TextStyle(
-                    color: foreground,
-                    fontSize: 15,
-                    fontWeight: FontWeight.w800,
-                  ),
+                child: Row(
+                  children: [
+                    Text(
+                      'New tab',
+                      style: TextStyle(
+                        color: foreground,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    if (widget.targetWorkspaceLabel != null &&
+                        widget.targetWorkspaceLabel!.isNotEmpty) ...[
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: Container(
+                          key: terminalNewTabWorkspaceBadgeKey,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 2.5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: panelElevated,
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(color: hairline),
+                          ),
+                          child: Text(
+                            widget.targetWorkspaceLabel!,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: muted,
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
               ),
             ],

@@ -829,6 +829,7 @@ class _FakeAuxSession extends ControllableAuxSession {
     String? cwd,
     String? harness,
     String? prompt,
+    String? workspace,
   }) async {
     tabCalls.add((action, id, cwd, harness));
     if (refuseTabs) {

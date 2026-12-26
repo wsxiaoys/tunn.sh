@@ -216,6 +216,7 @@ class DartSshTerminalSession
     String? cwd,
     String? harness,
     String? prompt,
+    String? workspace,
   }) async => _closed
       ? null
       : _ctrlChannel.tabAction(
@@ -224,6 +225,7 @@ class DartSshTerminalSession
           cwd: cwd,
           harness: harness,
           prompt: prompt,
+          workspace: workspace,
         );
 
   @override
