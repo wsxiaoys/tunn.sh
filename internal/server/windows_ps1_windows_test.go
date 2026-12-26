@@ -323,16 +323,20 @@ func TestWindowsPS1ConnectScriptsParse(t *testing.T) {
 	}
 	pub := Public{Host: "tunn.sh", Port: "22"}
 	scripts := map[string]string{
-		"bootstrap-ssh":      bootstrapScriptPS1(pub, cs, "", connectOpts{ps1: true, system: true, shell: "pwsh -NoLogo"}),
-		"bootstrap-https-fg": bootstrapScriptPS1(pub, cs, "https://releases.example.com/v1", connectOpts{ps1: true, foreground: true, session: true}),
-		"install-ssh":        installSnippetPS1(pub, cs, ""),
-		"install-https":      installSnippetPS1(pub, cs, "https://releases.example.com/v1"),
-		"install-http":       installSnippetHTTPPS1(pub, cs, "", "https://tunn.sh"),
-		"no-client":          noClientScriptPS1,
-		"denied":             deniedScriptPS1(pub, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest"),
-		"invite-error":       inviteErrorScriptPS1(pub, "this invite code is invalid, expired or already used"),
-		"already-node":       alreadyNodeScriptPS1(pub, "room-123", "win-box"),
-		"parse-error-line":   connectErrorLine("tunn.sh: --system and --session cannot be used together", true, 2),
+		"bootstrap-ssh":          bootstrapScriptPS1(pub, cs, "", connectOpts{ps1: true, system: true, shell: "pwsh -NoLogo"}),
+		"bootstrap-https-fg":     bootstrapScriptPS1(pub, cs, "https://releases.example.com/v1", connectOpts{ps1: true, foreground: true, session: true}),
+		"install-ssh":            installSnippetPS1(pub, cs, ""),
+		"install-https":          installSnippetPS1(pub, cs, "https://releases.example.com/v1"),
+		"install-http":           installSnippetHTTPPS1(pub, cs, "", "https://tunn.sh"),
+		"no-client":              noClientScriptPS1,
+		"denied":                 deniedScriptPS1(pub, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest"),
+		"invite-error":           inviteErrorScriptPS1(pub, "this invite code is invalid, expired or already used"),
+		"already-node":           alreadyNodeScriptPS1(pub, "room-123", "win-box"),
+		"parse-error-line":       connectErrorLine("tunn.sh: --system and --session cannot be used together", true, 2),
+		"keyless-connect":        keylessBootstrapScriptPS1(pub, buildConnectRemoteCmd(connectOpts{ps1: true, system: true, code: "K7QW2-9XM4T", name: "winbox", shell: "pwsh -NoLogo"})),
+		"keyless-connect-port":   keylessBootstrapScriptPS1(Public{Host: "example.com", Port: "2222"}, buildConnectRemoteCmd(connectOpts{ps1: true, foreground: true, shell: "echo {"})),
+		"keyless-install":        keylessBootstrapScriptPS1(pub, buildInstallRemoteCmd(true, true)),
+		"keyless-install-nodial": keylessBootstrapScriptPS1(pub, buildInstallRemoteCmd(false, true)),
 	}
 
 	for _, sh := range shells {
@@ -351,6 +355,191 @@ func TestWindowsPS1ConnectScriptsParse(t *testing.T) {
 				)
 				runPS(t, sh.exe, os.Environ(), check)
 			}
+		})
+	}
+}
+
+// TestWindowsPS1KeylessLive exercises the real keyless PowerShell bootstrapper
+// (`install --dial=false --ps1 | Out-String | iex`) against a live in-process
+// tunn.sh SSH server using real Win32-OpenSSH (`ssh.exe` and `ssh-keygen.exe`),
+// Windows PowerShell 5.1 (`powershell.exe`), and PowerShell 7 (`pwsh.exe`).
+func TestWindowsPS1KeylessLive(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("ssh"); err != nil {
+		t.Skipf("ssh not on PATH: %v", err)
+	}
+	if _, err := exec.LookPath("ssh-keygen"); err != nil {
+		t.Skipf("ssh-keygen not on PATH: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	publicAddr := "127.0.0.1:" + port
+
+	srvDir := t.TempDir()
+	srv, err := New(Config{
+		Addr:        ln.Addr().String(),
+		Public:      publicAddr,
+		HostKeyPath: filepath.Join(srvDir, "host_ed25519"),
+		RoomsDir:    filepath.Join(srvDir, "rooms"),
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	go func() { _ = srv.SSH.Serve(ln) }()
+
+	var shells []struct {
+		name string
+		exe  string
+	}
+	for _, cand := range []struct{ name, bin string }{
+		{"powershell-5.1", "powershell.exe"},
+		{"pwsh-7", "pwsh.exe"},
+	} {
+		if p, err := exec.LookPath(cand.bin); err == nil {
+			shells = append(shells, struct{ name, exe string }{cand.name, p})
+		}
+	}
+	if len(shells) == 0 {
+		t.Fatal("neither powershell.exe nor pwsh.exe found on PATH")
+	}
+
+	keylessSSH := fmt.Sprintf("ssh -F NUL -o PubkeyAuthentication=no -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -p %s 127.0.0.1", port)
+	reexecSSH := "ssh -F NUL -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o BatchMode=yes"
+
+	for _, sh := range shells {
+		sh := sh
+		t.Run(sh.name, func(t *testing.T) {
+			// 1. Fresh USERPROFILE (with a space) -> generates id_ed25519 via
+			//    ssh-keygen ProcessStartInfo (-N ""), re-execs with BatchMode=yes
+			//    (proving publickey auth), installs ProxyJump config, and keeps
+			//    env/scope isolated.
+			t.Run("fresh_home_install_no_dial", func(t *testing.T) {
+				home := filepath.Join(t.TempDir(), "dev user")
+				if err := os.MkdirAll(home, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				env := replaceEnv(os.Environ(), map[string]string{
+					"USERPROFILE":       home,
+					"HOME":              home,
+					"TUNN_SSH":          reexecSSH,
+					"TUNN_KEYGEN_RETRY": "",
+				})
+				cmd := fmt.Sprintf(
+					`$ErrorActionPreference = 'Continue'; `+
+						`%s install --dial=false --ps1 | Out-String | iex; `+
+						`Write-Output ("EAP=" + $ErrorActionPreference); `+
+						`Write-Output ("RETRY=" + $env:TUNN_KEYGEN_RETRY); `+
+						`Write-Output ("SSH=" + $env:TUNN_SSH); `+
+						`Write-Output ("LEAK_KEY=" + (Test-Path variable:key))`,
+					keylessSSH,
+				)
+				out := runPS(t, sh.exe, env, cmd)
+				for _, want := range []string{
+					"EAP=Continue",
+					"SSH=" + reexecSSH,
+					"LEAK_KEY=False",
+				} {
+					if !strings.Contains(out, want) {
+						t.Fatalf("output missing %q:\n%s", want, out)
+					}
+				}
+				if strings.Contains(out, "RETRY=1") {
+					t.Fatalf("TUNN_KEYGEN_RETRY leaked into caller env:\n%s", out)
+				}
+
+				pubBytes, err := os.ReadFile(filepath.Join(home, ".ssh", "id_ed25519.pub"))
+				if err != nil {
+					t.Fatalf("expected id_ed25519.pub created: %v", err)
+				}
+				if _, _, _, _, err := gossh.ParseAuthorizedKey(pubBytes); err != nil {
+					t.Fatalf("parse generated id_ed25519.pub: %v", err)
+				}
+				incPath := sshconfig.IncludePath(filepath.Join(home, ".ssh", "config"))
+				incBytes, err := os.ReadFile(incPath)
+				if err != nil {
+					t.Fatalf("expected tunn.conf written: %v", err)
+				}
+				if !strings.Contains(string(incBytes), "ProxyJump 127.0.0.1") {
+					t.Fatalf("tunn.conf missing ProxyJump 127.0.0.1:\n%s", incBytes)
+				}
+			})
+
+			// 2. Pre-existing id_ed25519 must not be overwritten; generates
+			//    tunn_ed25519, completes publickey re-exec, and restores TUNN_SSH.
+			t.Run("existing_key_uses_tunn_ed25519", func(t *testing.T) {
+				home := t.TempDir()
+				sshDir := filepath.Join(home, ".ssh")
+				if err := os.MkdirAll(sshDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				existingKey := filepath.Join(sshDir, "id_ed25519")
+				const sentinel = "PRE-EXISTING-WIN-KEY\n"
+				if err := os.WriteFile(existingKey, []byte(sentinel), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				env := replaceEnv(os.Environ(), map[string]string{
+					"USERPROFILE":       home,
+					"HOME":              home,
+					"TUNN_SSH":          reexecSSH,
+					"TUNN_KEYGEN_RETRY": "",
+				})
+				cmd := fmt.Sprintf(
+					`$ErrorActionPreference = 'Continue'; `+
+						`%s install --dial=false --ps1 | Out-String | iex; `+
+						`Write-Output ("RETRY=" + $env:TUNN_KEYGEN_RETRY); `+
+						`Write-Output ("SSH=" + $env:TUNN_SSH)`,
+					keylessSSH,
+				)
+				out := runPS(t, sh.exe, env, cmd)
+				if !strings.Contains(out, "SSH="+reexecSSH) || strings.Contains(out, "RETRY=1") {
+					t.Fatalf("env restoration failed:\n%s", out)
+				}
+				gotExisting, err := os.ReadFile(existingKey)
+				if err != nil || string(gotExisting) != sentinel {
+					t.Fatalf("existing id_ed25519 overwritten: err=%v got=%q", err, string(gotExisting))
+				}
+				pubBytes, err := os.ReadFile(filepath.Join(sshDir, "tunn_ed25519.pub"))
+				if err != nil {
+					t.Fatalf("expected tunn_ed25519.pub created: %v", err)
+				}
+				if _, _, _, _, err := gossh.ParseAuthorizedKey(pubBytes); err != nil {
+					t.Fatalf("parse generated tunn_ed25519.pub: %v", err)
+				}
+				incBytes, err := os.ReadFile(sshconfig.IncludePath(filepath.Join(sshDir, "config")))
+				if err != nil || !strings.Contains(string(incBytes), "ProxyJump 127.0.0.1") {
+					t.Fatalf("tunn.conf check failed: err=%v body=%q", err, string(incBytes))
+				}
+			})
+
+			// 3. TUNN_KEYGEN_RETRY=1 aborts immediately without creating .ssh.
+			t.Run("infinite_loop_guard", func(t *testing.T) {
+				home := t.TempDir()
+				env := replaceEnv(os.Environ(), map[string]string{
+					"USERPROFILE":       home,
+					"HOME":              home,
+					"TUNN_KEYGEN_RETRY": "1",
+				})
+				cmd := fmt.Sprintf(
+					`$ErrorActionPreference = 'Continue'; %s install --dial=false --ps1 | Out-String | iex`,
+					keylessSSH,
+				)
+				out, err := runPSAllowError(sh.exe, env, cmd)
+				if err == nil {
+					t.Fatalf("expected non-zero exit with TUNN_KEYGEN_RETRY=1:\n%s", out)
+				}
+				if !strings.Contains(out, "still did not offer a public key") {
+					t.Fatalf("unexpected output:\n%s", out)
+				}
+				if _, statErr := os.Stat(filepath.Join(home, ".ssh")); !os.IsNotExist(statErr) {
+					t.Fatalf("expected no .ssh created when TUNN_KEYGEN_RETRY=1 (err=%v)", statErr)
+				}
+			})
 		})
 	}
 }

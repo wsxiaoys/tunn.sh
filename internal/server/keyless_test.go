@@ -166,6 +166,90 @@ func TestKeylessAuthRejectedDuringShutdown(t *testing.T) {
 	}
 }
 
+// probeOnlySigner advertises pub so the server runs PublicKeyCallback and
+// replies PK_OK, then declines to sign so gossh.Client falls through to the
+// next AuthMethod (keyboard-interactive) on the same SSH connection.
+type probeOnlySigner struct {
+	pub       gossh.PublicKey
+	signCalls *atomic.Int32
+}
+
+func (s probeOnlySigner) PublicKey() gossh.PublicKey { return s.pub }
+func (s probeOnlySigner) Sign(io.Reader, []byte) (*gossh.Signature, error) {
+	if s.signCalls != nil {
+		s.signCalls.Add(1)
+	}
+	return nil, errors.New("declined to sign")
+}
+
+// A client that probes or spoofs an existing room member's publickey and
+// falls back to keyboard-interactive must never inherit the probed key or
+// record member presence.
+func TestKeylessSpoofedPublicKeyFallbackIsolated(t *testing.T) {
+	t.Parallel()
+	s, addr := startSSHTestServer(t)
+
+	memberSigner, memberKey := mintSigner(t)
+	if _, err := s.Mesh.Store.CreateRoom(memberKey); err != nil {
+		t.Fatal(err)
+	}
+	wrongSigner, _ := mintSigner(t)
+
+	// 1. Invalid signature on a spoofed publickey aborts the handshake even
+	// when keyboard-interactive is offered as a fallback.
+	if c, err := gossh.Dial("tcp", addr, &gossh.ClientConfig{
+		User: "tunn",
+		Auth: []gossh.AuthMethod{
+			gossh.PublicKeys(spoofSigner{
+				pub:         memberSigner.PublicKey(),
+				wrongSigner: wrongSigner,
+			}),
+			gossh.KeyboardInteractive(func(string, string, []string, []bool) ([]string, error) {
+				return nil, nil
+			}),
+		},
+		HostKeyCallback: gossh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	}); err == nil {
+		_ = c.Close()
+		t.Fatal("expected SSH dial with spoofed publickey signature to fail")
+	}
+	if on, last := s.Mesh.SSHSeen(memberKey); on || !last.IsZero() {
+		t.Fatalf("after spoofed signature: SSHSeen(member) = (%v, %v), want (false, zero)", on, last)
+	}
+
+	// 2. Publickey query probe (PK_OK from PublicKeyCallback) followed by
+	// declining to sign and falling through to keyboard-interactive on the
+	// same connection must clear any pending publickey state in permissions.
+	var probeSignCalls atomic.Int32
+	c, err := gossh.Dial("tcp", addr, &gossh.ClientConfig{
+		User: "tunn",
+		Auth: []gossh.AuthMethod{
+			gossh.PublicKeys(probeOnlySigner{pub: memberSigner.PublicKey(), signCalls: &probeSignCalls}),
+			gossh.KeyboardInteractive(func(string, string, []string, []bool) ([]string, error) {
+				return nil, nil
+			}),
+		},
+		HostKeyCallback: gossh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("probe-only pubkey + keyboard-interactive dial failed: %v", err)
+	}
+	defer c.Close()
+	if probeSignCalls.Load() == 0 {
+		t.Fatal("expected publickey query probe to succeed (PK_OK) and invoke Sign before keyboard-interactive fallback")
+	}
+
+	out, stderr, code := runSSH(t, c, "info")
+	if code != 1 || out != "" || !strings.Contains(stderr, "no SSH key was offered") {
+		t.Fatalf("probed fallback info = (code=%d, out=%q, stderr=%q), want keyless hint (exit 1)", code, out, stderr)
+	}
+	if on, last := s.Mesh.SSHSeen(memberKey); on || !last.IsZero() {
+		t.Fatalf("after probed fallback: SSHSeen(member) = (%v, %v), want (false, zero)", on, last)
+	}
+}
+
 func TestKeylessSecurityIsolation(t *testing.T) {
 	t.Parallel()
 
@@ -388,8 +472,10 @@ func TestKeylessConnectAndInstallScripts(t *testing.T) {
 					t.Errorf("%q missing %q in:\n%s", tc.cmd, want, out)
 				}
 			}
-			if shOut, err := exec.Command("sh", "-n", "-c", out).CombinedOutput(); err != nil {
-				t.Fatalf("sh -n failed for %q: %v\n%s\n%s", tc.cmd, err, shOut, out)
+			if runtime.GOOS != "windows" {
+				if shOut, err := exec.Command("sh", "-n", "-c", out).CombinedOutput(); err != nil {
+					t.Fatalf("sh -n failed for %q: %v\n%s\n%s", tc.cmd, err, shOut, out)
+				}
 			}
 		})
 	}
@@ -412,6 +498,10 @@ func TestKeylessConnectAndInstallScripts(t *testing.T) {
 			wantRemote: "install --ps1",
 		},
 		{
+			cmd:        "connect --ps1 --shell 'echo {'",
+			wantRemote: "connect --ps1 --shell 'echo {'",
+		},
+		{
 			cmd:        "install --dial=false --ps1",
 			wantRemote: "install --dial=false --ps1",
 		},
@@ -428,6 +518,7 @@ func TestKeylessConnectAndInstallScripts(t *testing.T) {
 				"$env:TUNN_KEYGEN_RETRY = $prevRetry",
 				"$env:TUNN_SSH = $prevSSH",
 				"finally {",
+				"} finally {\n  $env:TUNN_KEYGEN_RETRY = $prevRetry\n  $env:TUNN_SSH = $prevSSH\n}\n}\n",
 				`-q -t ed25519 -N "" -f `,
 				"ProcessStartInfo",
 				"tunn_ed25519",
@@ -439,6 +530,7 @@ func TestKeylessConnectAndInstallScripts(t *testing.T) {
 					t.Errorf("%q missing %q in:\n%s", tc.cmd, want, out)
 				}
 			}
+			assertBalancedPS1ScriptBlock(t, out)
 		})
 	}
 
@@ -468,6 +560,9 @@ func TestKeylessConnectAndInstallScripts(t *testing.T) {
 
 func TestKeylessCommandInjectionSafety(t *testing.T) {
 	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh test")
+	}
 	s := newSSHTestServer(t, Config{Public: "tunn.sh"})
 	addr := listenSSHTest(t, s, false).Addr().String()
 	kc := dialKeylessSSH(t, addr)
@@ -550,6 +645,9 @@ func TestKeylessCommandInjectionSafety(t *testing.T) {
 
 func TestKeylessScriptBehaviors(t *testing.T) {
 	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh test")
+	}
 	if _, err := exec.LookPath("ssh-keygen"); err != nil {
 		t.Skip("ssh-keygen not in PATH")
 	}
@@ -752,6 +850,9 @@ func TestInviteWaitStderrFeedback(t *testing.T) {
 
 func TestKeylessRealOpenSSHEndToEnd(t *testing.T) {
 	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh test")
+	}
 	sshBin, err := exec.LookPath("ssh")
 	if err != nil {
 		t.Skip("ssh binary not in PATH")
@@ -1083,5 +1184,59 @@ func TestWinArgQuote(t *testing.T) {
 		if got := winArgQuote(tc.in); got != tc.want {
 			t.Errorf("winArgQuote(%q) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+// assertBalancedPS1ScriptBlock checks that a generated PowerShell `& { ... }`
+// script opens with `& {`, ends with a closing `}` on its final non-empty line,
+// and has balanced `{` / `}` braces outside comments and single-quoted strings.
+func assertBalancedPS1ScriptBlock(t *testing.T, script string) {
+	t.Helper()
+	trimmed := strings.TrimSpace(script)
+	if !strings.HasSuffix(trimmed, "\n}") {
+		t.Fatalf("PS1 script does not end with closing `}` for outer `& {`:\n%s", script)
+	}
+	depth := 0
+	opened := false
+	inSingle := false
+	inComment := false
+	for i := 0; i < len(script); i++ {
+		c := script[i]
+		if inComment {
+			if c == '\n' {
+				inComment = false
+			}
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				if i+1 < len(script) && script[i+1] == '\'' {
+					i++ // escaped single quote in PowerShell
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		switch c {
+		case '#':
+			inComment = true
+		case '\'':
+			inSingle = true
+		case '{':
+			depth++
+			opened = true
+		case '}':
+			depth--
+			if depth < 0 {
+				t.Fatalf("PS1 script has unexpected closing `}` at byte %d:\n%s", i, script)
+			}
+		}
+	}
+	if inSingle {
+		t.Fatalf("PS1 script has unterminated single-quoted string:\n%s", script)
+	}
+	if !opened || depth != 0 {
+		t.Fatalf("PS1 script has unbalanced braces (opened=%v, final depth=%d):\n%s", opened, depth, script)
 	}
 }

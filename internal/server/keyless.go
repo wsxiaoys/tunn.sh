@@ -430,5 +430,6 @@ try {
   $env:TUNN_KEYGEN_RETRY = $prevRetry
   $env:TUNN_SSH = $prevSSH
 }
+}
 `
 }
