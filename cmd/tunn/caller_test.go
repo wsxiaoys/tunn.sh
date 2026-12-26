@@ -15,20 +15,26 @@ import (
 	"tunn.sh/internal/sshconfig"
 )
 
+// needShortStateDir reports whether candidate's daemon.sock path reaches or
+// exceeds 100 bytes and must be shortened. Windows AF_UNIX has the same
+// ~108-byte sun_path limit as macOS, so exempting Windows is wrong.
+func needShortStateDir(goos, candidate string) bool {
+	return len(filepath.Join(candidate, "daemon.sock")) >= 100
+}
+
 // shortStateDir returns candidate when its daemon.sock path fits comfortably
 // under the ~108-byte sun_path limit, otherwise minting a short unique
-// directory under the system temp dir that is removed on test cleanup.
-// Windows' AF_UNIX shares the same sun_path limit, and a Windows per-test
-// t.TempDir() path (C:\Users\RUNNER~1\AppData\Local\Temp\Test…\001) is
-// routinely longer than that, so it must be shortened there too.
+// directory under /tmp (or os.TempDir() on Windows) that is removed on test
+// cleanup. Windows AF_UNIX has the same ~108-byte sun_path limit as macOS,
+// so exempting Windows is wrong.
 func shortStateDir(t *testing.T, candidate string) string {
 	t.Helper()
-	if len(filepath.Join(candidate, "daemon.sock")) < 100 {
+	if !needShortStateDir(runtime.GOOS, candidate) {
 		return candidate
 	}
 	base := "/tmp"
 	if runtime.GOOS == "windows" {
-		base = ""
+		base = os.TempDir()
 	}
 	dir, err := os.MkdirTemp(base, "tunn-")
 	if err != nil {
@@ -335,5 +341,55 @@ func TestInstallCmdPersistsSSH443FromEnv(t *testing.T) {
 	saved, err = prefs.Load(dataDir)
 	if err != nil || saved.SSH443 {
 		t.Fatalf("saved prefs after auto re-run = %+v, err=%v; want SSH443=false", saved, err)
+	}
+}
+
+func TestShortStateDir(t *testing.T) {
+	short := "/tmp/short"
+	if needShortStateDir("linux", short) {
+		t.Fatalf("needShortStateDir(linux, %q) = true, want false", short)
+	}
+
+	// Boundary: len(filepath.Join(candidate, "daemon.sock")) == 99 vs 100.
+	under := "/tmp/" + strings.Repeat("a", 82)
+	if n := len(filepath.Join(under, "daemon.sock")); n != 99 {
+		t.Fatalf("setup under len = %d, want 99", n)
+	}
+	if needShortStateDir("linux", under) {
+		t.Fatalf("needShortStateDir(linux, len 99) = true, want false")
+	}
+
+	at := "/tmp/" + strings.Repeat("a", 83)
+	if n := len(filepath.Join(at, "daemon.sock")); n != 100 {
+		t.Fatalf("setup at len = %d, want 100", n)
+	}
+	if !needShortStateDir("linux", at) {
+		t.Fatalf("needShortStateDir(linux, len 100) = false, want true")
+	}
+	if !needShortStateDir("windows", at) {
+		t.Fatalf("needShortStateDir(windows, len 100) = false, want true")
+	}
+
+	long := filepath.Join("/tmp", strings.Repeat("x", 120))
+	if !needShortStateDir("windows", long) {
+		t.Fatalf("needShortStateDir(windows, %q) = false, want true", long)
+	}
+
+	var minted string
+	t.Run("shortens_and_cleans_up", func(t *testing.T) {
+		minted = shortStateDir(t, long)
+		if minted == long {
+			t.Fatalf("shortStateDir returned unshortened %q", minted)
+		}
+		if sockLen := len(filepath.Join(minted, "daemon.sock")); sockLen >= 100 {
+			t.Fatalf("shortened daemon.sock path len = %d, want < 100 (%q)", sockLen, minted)
+		}
+		if _, err := os.Stat(minted); err != nil {
+			t.Fatalf("minted dir %q should exist during subtest: %v", minted, err)
+		}
+	})
+
+	if _, err := os.Stat(minted); !os.IsNotExist(err) {
+		t.Fatalf("minted dir %q should be removed after subtest cleanup; os.Stat err = %v", minted, err)
 	}
 }
