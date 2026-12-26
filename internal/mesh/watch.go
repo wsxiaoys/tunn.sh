@@ -112,13 +112,34 @@ func (m *Mesh) changed(roomID string) {
 // room.changed, once applied to the store cache. roomID is "" after a
 // resync, when changes may have been missed: any room may have changed. fn
 // runs on the notifying goroutine (the TUI's action or the event
-// subscription), so it must not block for long. It is how the server
-// re-checks the caller sessions it granted; the mesh knows nothing of them.
-func (m *Mesh) OnRoomChanged(fn func(roomID string)) { m.roomChanged.Store(&fn) }
+// subscription), so it must not block for long. Multiple hooks may be
+// registered and are invoked in registration order. It is how the server
+// re-checks the caller sessions and expose routes it granted; the mesh knows
+// nothing of them.
+func (m *Mesh) OnRoomChanged(fn func(roomID string)) {
+	if fn == nil {
+		return
+	}
+	m.roomChangedMu.Lock()
+	var next []func(roomID string)
+	if cur := m.roomChanged.Load(); cur != nil {
+		next = make([]func(roomID string), len(*cur)+1)
+		copy(next, *cur)
+		next[len(*cur)] = fn
+	} else {
+		next = []func(roomID string){fn}
+	}
+	m.roomChanged.Store(&next)
+	m.roomChangedMu.Unlock()
+}
 
 func (m *Mesh) notifyRoomChanged(roomID string) {
-	if fn := m.roomChanged.Load(); fn != nil {
-		(*fn)(roomID)
+	hooks := m.roomChanged.Load()
+	if hooks == nil {
+		return
+	}
+	for _, fn := range *hooks {
+		fn(roomID)
 	}
 }
 

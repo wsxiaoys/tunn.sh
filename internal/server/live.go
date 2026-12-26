@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 
+	"tunn.sh/internal/expose"
 	"tunn.sh/internal/interedge"
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/metrics"
@@ -25,6 +26,7 @@ import (
 type live struct {
 	mesh      *mesh.Mesh
 	pair      *pair.Registry
+	expose    *expose.Registry
 	interEdge *interedge.Listener // nil without Config.EdgeAddr
 	peers     *interedge.Pool     // nil without Config.EdgeAddr
 	edgeAddr  string              // Config.EdgeAddr, resolved
@@ -33,6 +35,9 @@ type live struct {
 }
 
 func (lv *live) close() {
+	if lv.expose != nil {
+		lv.expose.Close()
+	}
 	if lv.interEdge != nil {
 		_ = lv.interEdge.Close()
 	}
@@ -108,6 +113,12 @@ func openLive(cfg Config, m *metrics.Metrics) (live, error) {
 		// A claimer waits on the mesh's change feed: an approval adds a
 		// member, a room.changed from whichever edge approved.
 		lv.pair = pair.NewRedis(c, lv.mesh.Watch)
+		lv.expose = expose.New(ctx, expose.Options{
+			Store:    st,
+			Redis:    c,
+			EdgeID:   edgeID,
+			EdgeAddr: edgeAddr,
+		})
 		lv.desc = "redis (edge " + edgeID + ")"
 		if cfg.EdgeRegion != "" {
 			lv.desc = "redis (edge " + edgeID + ", region " + cfg.EdgeRegion + ")"
@@ -118,7 +129,12 @@ func openLive(cfg Config, m *metrics.Metrics) (live, error) {
 		if err != nil {
 			return live{}, err
 		}
-		return live{mesh: mesh.New(st), pair: pair.New(), desc: "local"}, nil
+		return live{
+			mesh:   mesh.New(st),
+			pair:   pair.New(),
+			expose: expose.New(context.Background(), expose.Options{Store: st}),
+			desc:   "local",
+		}, nil
 	}
 }
 
