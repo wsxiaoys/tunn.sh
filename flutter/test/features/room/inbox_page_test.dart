@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
@@ -35,6 +37,7 @@ void main() {
     ValueChanged<InboxProjectionItem>? onOpenItem,
     VoidCallback? onOpenRoomTab,
     InboxFilter initialFilter = InboxFilter.unread,
+    InboxPushHintConfig pushHint = const InboxPushHintConfig(),
   }) {
     return MaterialApp(
       home: InboxPage(
@@ -42,6 +45,7 @@ void main() {
         hasOpenWork: () => false,
         palette: AppPalette.catppuccin,
         entries: entries,
+        pushHint: pushHint,
         actions: InboxPageActions(
           onMarkRead: onMarkRead ?? (_) {},
           onMarkUnread: onMarkUnread ?? (_) {},
@@ -1072,6 +1076,47 @@ void main() {
         find.descendant(of: offlineRow, matching: find.byType(Opacity)),
       );
       expect(offlineOpacity.opacity, closeTo(0.72, 0.001));
+    },
+  );
+
+  testWidgets(
+    'push-denied hint banner displays platform-aware settings copy on iOS, Android, and desktop fallback',
+    (tester) async {
+      final controller = await readyController(const [
+        RoomNode(name: 'workstation-a', status: NodeStatus.online),
+      ]);
+      const hint = InboxPushHintConfig(show: true);
+
+      try {
+        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+        await tester.pumpWidget(
+          wrap(controller, entries: const [], pushHint: hint),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Alerts are off in iOS Settings.'), findsOneWidget);
+
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        await tester.pumpWidget(
+          wrap(controller, entries: const [], pushHint: hint),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.text('Alerts are off in Android Settings.'),
+          findsOneWidget,
+        );
+
+        debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+        await tester.pumpWidget(
+          wrap(controller, entries: const [], pushHint: hint),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.text('Alerts are off in System Settings.'),
+          findsOneWidget,
+        );
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+      }
     },
   );
 }

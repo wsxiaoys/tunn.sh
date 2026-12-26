@@ -155,15 +155,8 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
     showTunnToast(context, 'Command copied');
   }
 
-  Future<void> _share(String text) async {
-    final handler = widget.onShare;
-    if (handler != null) {
-      handler(text);
-      return;
-    }
-    await Clipboard.setData(ClipboardData(text: text));
-    if (!mounted) return;
-    showTunnToast(context, 'Command ready to share');
+  void _share(String text) {
+    widget.onShare?.call(text);
   }
 
   Future<void> _approve() async {
@@ -320,15 +313,15 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
                 label: const Text('Copy command'),
               ),
             ),
-            const SizedBox(width: TunnSpace.sm),
-            OutlinedButton.icon(
-              key: const ValueKey('add-computer-share'),
-              onPressed: command.isEmpty
-                  ? null
-                  : () => unawaited(_share(command)),
-              icon: const Icon(Icons.ios_share_rounded, size: 18),
-              label: const Text('Share…'),
-            ),
+            if (widget.onShare != null) ...[
+              const SizedBox(width: TunnSpace.sm),
+              OutlinedButton.icon(
+                key: const ValueKey('add-computer-share'),
+                onPressed: command.isEmpty ? null : () => _share(command),
+                icon: const Icon(Icons.ios_share_rounded, size: 18),
+                label: const Text('Share…'),
+              ),
+            ],
           ],
         ),
         const SizedBox(height: TunnSpace.lg),
@@ -389,8 +382,21 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
   final TextEditingController _sshKeyController = TextEditingController();
   final TextEditingController _sshNameController = TextEditingController();
   String? _lastClaimFingerprint;
+  String? _autoStartedInviteSecret;
+  bool _startingInvite = false;
+  int _suppressingInviteNotice = 0;
+  bool _submittingSshKey = false;
   bool _closingFromAction = false;
   bool _cancelFailed = false;
+
+  bool get _hasAutoStartedDeviceInvite {
+    final secret = _autoStartedInviteSecret;
+    if (secret == null) return false;
+    final active = widget.controller.activeInvite;
+    return active != null &&
+        active.kind == InviteKind.device &&
+        active.secret == secret;
+  }
 
   @override
   void initState() {
@@ -402,11 +408,8 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
     final active = widget.controller.activeInvite;
     if (active == null || active.kind != InviteKind.device) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
-        final current = widget.controller.activeInvite;
-        if (current == null || current.kind != InviteKind.device) {
-          unawaited(widget.controller.startInvite(InviteKind.device));
-        }
+        if (!mounted || _tab != _AddDeviceTab.pairApp) return;
+        unawaited(_ensureDeviceInvite());
       });
     } else {
       _syncClaimName(active.pendingClaim);
@@ -420,6 +423,7 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.removeListener(_onControllerChanged);
       oldWidget.controller.unregisterInviteView();
+      _autoStartedInviteSecret = null;
       widget.controller.registerInviteView();
       widget.controller.addListener(_onControllerChanged);
       _syncClaimName(widget.controller.activeInvite?.pendingClaim);
@@ -438,7 +442,12 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
 
   void _onControllerChanged() {
     _syncClaimName(widget.controller.activeInvite?.pendingClaim);
-    if (_closingFromAction || !mounted || _tab != _AddDeviceTab.pairApp) return;
+    if (_closingFromAction ||
+        _suppressingInviteNotice > 0 ||
+        !mounted ||
+        _tab != _AddDeviceTab.pairApp) {
+      return;
+    }
     final notice = widget.controller.takeInviteNotice();
     if (notice != null) {
       final messenger = ScaffoldMessenger.maybeOf(context);
@@ -458,21 +467,92 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
     }
   }
 
+  Future<void> _ensureDeviceInvite() async {
+    if (!mounted ||
+        _tab != _AddDeviceTab.pairApp ||
+        _startingInvite ||
+        _suppressingInviteNotice > 0) {
+      return;
+    }
+    final current = widget.controller.activeInvite;
+    if (current != null && current.kind == InviteKind.device) {
+      _syncClaimName(current.pendingClaim);
+      return;
+    }
+    final controller = widget.controller;
+    _startingInvite = true;
+    try {
+      final started = await controller.startInvite(InviteKind.device);
+      if (started == null) return;
+      if (!mounted) {
+        if (_tab != _AddDeviceTab.pairApp &&
+            controller.activeInvite?.secret == started.secret) {
+          unawaited(_cancelUnmountedInvite(controller, started.secret));
+        }
+        return;
+      }
+      _autoStartedInviteSecret = started.secret;
+      if (_tab != _AddDeviceTab.pairApp) {
+        await _cancelAutoStartedInviteSilently();
+      }
+    } finally {
+      _startingInvite = false;
+    }
+  }
+
+  static Future<void> _cancelUnmountedInvite(
+    RoomManagementController controller,
+    String secret,
+  ) async {
+    if (controller.activeInvite?.secret != secret) return;
+    final ok = await controller.cancelInvite();
+    if (ok) {
+      controller.takeInviteNotice();
+    }
+  }
+
+  Future<void> _cancelAutoStartedInviteSilently() async {
+    if (!_hasAutoStartedDeviceInvite) return;
+    _suppressingInviteNotice += 1;
+    try {
+      final ok = await widget.controller.cancelInvite();
+      if (ok) {
+        _autoStartedInviteSecret = null;
+        widget.controller.takeInviteNotice();
+      } else if (mounted && _tab == _AddDeviceTab.sshKey) {
+        widget.controller.clearError();
+      }
+    } finally {
+      _suppressingInviteNotice -= 1;
+    }
+    if (mounted && _tab == _AddDeviceTab.pairApp) {
+      unawaited(_ensureDeviceInvite());
+    }
+  }
+
+  void _onTabSelected(_AddDeviceTab next) {
+    if (next == _tab) return;
+    widget.controller.clearError();
+    setState(() {
+      _tab = next;
+      _cancelFailed = false;
+    });
+    switch (next) {
+      case _AddDeviceTab.sshKey:
+        unawaited(_cancelAutoStartedInviteSilently());
+      case _AddDeviceTab.pairApp:
+        unawaited(_ensureDeviceInvite());
+    }
+  }
+
   Future<void> _copyLink(String link) async {
     await Clipboard.setData(ClipboardData(text: link));
     if (!mounted) return;
     showTunnToast(context, 'Pairing link copied');
   }
 
-  Future<void> _shareLink(String link) async {
-    final handler = widget.onShare;
-    if (handler != null) {
-      handler(link);
-      return;
-    }
-    await Clipboard.setData(ClipboardData(text: link));
-    if (!mounted) return;
-    showTunnToast(context, 'Pairing link ready to share');
+  void _shareLink(String link) {
+    widget.onShare?.call(link);
   }
 
   Future<void> _approveDevice() async {
@@ -482,6 +562,7 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
     try {
       final ok = await widget.controller.approveInvite(name: name);
       if (!mounted || !ok) return;
+      _autoStartedInviteSecret = null;
       widget.controller.takeInviteNotice();
       Navigator.of(context).pop();
       showTunnToastForMessenger(messenger, 'Paired $name');
@@ -496,6 +577,7 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
     try {
       final ok = await widget.controller.denyInvite();
       if (!mounted || !ok) return;
+      _autoStartedInviteSecret = null;
       widget.controller.takeInviteNotice();
       Navigator.of(context).pop();
       showTunnToastForMessenger(messenger, 'Pairing request denied');
@@ -507,6 +589,11 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
   Future<void> _cancelInvite() async {
     final messenger = ScaffoldMessenger.maybeOf(context);
     final hadActiveInvite = widget.controller.activeInvite != null;
+    if (!hadActiveInvite) {
+      widget.controller.clearError();
+      Navigator.of(context).pop();
+      return;
+    }
     _closingFromAction = true;
     try {
       final ok = await widget.controller.cancelInvite();
@@ -515,25 +602,46 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
         setState(() => _cancelFailed = true);
         return;
       }
+      _autoStartedInviteSecret = null;
       widget.controller.takeInviteNotice();
       Navigator.of(context).pop();
-      if (hadActiveInvite) {
-        showTunnToastForMessenger(messenger, 'Invite cancelled');
-      }
+      showTunnToastForMessenger(messenger, 'Invite cancelled');
     } finally {
       _closingFromAction = false;
     }
   }
 
+  Future<void> _cancelSshKey() async {
+    if (!_hasAutoStartedDeviceInvite) {
+      widget.controller.clearError();
+      Navigator.of(context).pop();
+      return;
+    }
+    await _cancelAutoStartedInviteSilently();
+    if (!mounted) return;
+    Navigator.of(context).pop();
+  }
+
   Future<void> _addSshKey() async {
     final messenger = ScaffoldMessenger.maybeOf(context);
-    final ok = await widget.controller.addSshKey(
-      publicKey: _sshKeyController.text,
-      name: _sshNameController.text,
-    );
-    if (!mounted || !ok) return;
-    Navigator.of(context).pop();
-    showTunnToastForMessenger(messenger, 'SSH key added');
+    setState(() => _submittingSshKey = true);
+    try {
+      final ok = await widget.controller.addSshKey(
+        publicKey: _sshKeyController.text,
+        name: _sshNameController.text,
+      );
+      if (!mounted || !ok) return;
+      if (_hasAutoStartedDeviceInvite) {
+        await _cancelAutoStartedInviteSilently();
+        if (!mounted) return;
+      }
+      Navigator.of(context).pop();
+      showTunnToastForMessenger(messenger, 'SSH key added');
+    } finally {
+      if (mounted) {
+        setState(() => _submittingSshKey = false);
+      }
+    }
   }
 
   @override
@@ -594,10 +702,8 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
                   ),
                 ],
                 selected: <_AddDeviceTab>{_tab},
-                onSelectionChanged: (selection) {
-                  widget.controller.clearError();
-                  setState(() => _tab = selection.first);
-                },
+                onSelectionChanged: (selection) =>
+                    _onTabSelected(selection.first),
               ),
               const SizedBox(height: TunnSpace.lg),
               if (_tab == _AddDeviceTab.pairApp)
@@ -706,15 +812,15 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
                 label: const Text('Copy link'),
               ),
             ),
-            const SizedBox(width: TunnSpace.sm),
-            OutlinedButton.icon(
-              key: const ValueKey('add-device-share'),
-              onPressed: link.isEmpty
-                  ? null
-                  : () => unawaited(_shareLink(link)),
-              icon: const Icon(Icons.ios_share_rounded, size: 18),
-              label: const Text('Share…'),
-            ),
+            if (widget.onShare != null) ...[
+              const SizedBox(width: TunnSpace.sm),
+              OutlinedButton.icon(
+                key: const ValueKey('add-device-share'),
+                onPressed: link.isEmpty ? null : () => _shareLink(link),
+                icon: const Icon(Icons.ios_share_rounded, size: 18),
+                label: const Text('Share…'),
+              ),
+            ],
           ],
         ),
         const SizedBox(height: TunnSpace.lg),
@@ -813,19 +919,9 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
         const SizedBox(height: TunnSpace.sm),
         TextButton(
           key: const ValueKey('add-device-ssh-cancel'),
-          onPressed: widget.controller.busy
-              ? null
-              : () => unawaited(_cancelInvite()),
+          onPressed: _submittingSshKey ? null : () => unawaited(_cancelSshKey()),
           child: const Text('Cancel'),
         ),
-        if (_cancelFailed) ...[
-          const SizedBox(height: TunnSpace.xs),
-          TextButton(
-            key: const ValueKey('add-device-ssh-close-anyway'),
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('Close anyway'),
-          ),
-        ],
       ],
     );
   }

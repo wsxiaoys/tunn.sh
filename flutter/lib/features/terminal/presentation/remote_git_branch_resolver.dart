@@ -40,6 +40,9 @@ class RemoteGitBranchResolver {
     String? branch;
     try {
       final result = await aux.exec(gitCmd(cwd, 'rev-parse --abbrev-ref HEAD'));
+      if (_disposed || epoch != _epoch) {
+        return;
+      }
       if (result.exitCode == 0) {
         final name = result.stdout.trim();
         if (name.isNotEmpty) {
