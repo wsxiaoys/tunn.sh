@@ -1148,6 +1148,11 @@ func TestParseRoomRoles(t *testing.T) {
 			want: &roomRoles{Device: true, Node: true},
 		},
 		{
+			name:    "legacy_relay_without_devices_field_fails_open",
+			raw:     `{"room":"r1","self":"macbook","nodes":[{"name":"box-a"}]}`,
+			wantErr: true,
+		},
+		{
 			name:    "empty_json_object",
 			raw:     `{}`,
 			wantErr: true,
