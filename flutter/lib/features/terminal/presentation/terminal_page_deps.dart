@@ -38,6 +38,8 @@ class TerminalPageDeps {
     this.screenshotEvents,
     this.captureScreenshotOverride,
     this.recentScreenshotTtl = const Duration(seconds: 30),
+    this.backTooltip = 'Room',
+    this.backTooltipListenable,
   });
 
   final ComposeDraftStore? draftStore;
@@ -82,4 +84,12 @@ class TerminalPageDeps {
 
   /// How long a captured screenshot remains armed on the upload keycap.
   final Duration recentScreenshotTtl;
+
+  /// Tooltip for the terminal header back button when [backTooltipListenable]
+  /// is null (defaults to `'Room'`).
+  final String backTooltip;
+
+  /// Optional live tooltip label for the terminal header back button (e.g.
+  /// updating from `'Inbox'` to `'Room'` when the last unread alert resolves).
+  final ValueListenable<String>? backTooltipListenable;
 }

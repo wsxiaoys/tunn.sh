@@ -13,6 +13,7 @@ class TerminalHeader extends StatelessWidget {
     required this.palette,
     required this.brightness,
     required this.onBack,
+    this.backTooltip = 'Room',
     this.onOpenFiles,
     this.onOpenTabs,
     this.onTapResuming,
@@ -27,6 +28,9 @@ class TerminalHeader extends StatelessWidget {
   final AppPalette palette;
   final Brightness brightness;
   final VoidCallback onBack;
+
+  /// Tooltip for the header back button (e.g. `'Inbox'` or `'Room'`).
+  final String backTooltip;
 
   /// Opens the in-terminal files panel; null hides the button (an older node
   /// without the files capability).
@@ -84,7 +88,7 @@ class TerminalHeader extends StatelessWidget {
             child: Row(
               children: [
                 _HeaderButton(
-                  tooltip: 'Room',
+                  tooltip: backTooltip,
                   icon: Icons.arrow_back_rounded,
                   color: foreground,
                   onPressed: onBack,

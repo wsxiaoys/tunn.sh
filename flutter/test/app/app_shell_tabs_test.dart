@@ -159,7 +159,7 @@ void main() {
   );
 
   testWidgets(
-    'tapping done marks read, removes from Unread, hides badge at zero, stays in All, and Unread empty hint switches to Room',
+    'tapping done marks read, redirects empty Unread pop to Room Agents, hides badge at zero, stays in All, and Unread empty hint switches to Room Agents',
     (tester) async {
       final store = MemoryKvStore();
       final inboxRepo = KvInboxRepository(store);
@@ -205,23 +205,25 @@ void main() {
         findsOneWidget,
       );
 
-      // Tap done row -> opens Terminal and marks entry read.
+      // Tap done row -> opens Terminal and marks entry read (badge now 0, so
+      // Terminal back button tooltip reflects 'Room').
       await tester.tap(
         find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
       );
       await settle(tester);
       expect(find.byType(TerminalPage), findsOneWidget);
+      expect(find.byTooltip('Room'), findsOneWidget);
 
-      // Pop back to Inbox -> default Unread filter is now empty ('All caught up')
-      // and badge is hidden.
+      // Pop back with 0 unread and active agents -> lands directly on Room > Agents,
+      // and Inbox badge is hidden.
       Navigator.of(tester.element(find.byType(TerminalPage))).pop();
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 500));
       expect(find.byType(TerminalPage), findsNothing);
-      expect(find.text('All caught up'), findsOneWidget);
+      expect(find.byKey(const ValueKey('room-header')), findsOneWidget);
       expect(
-        find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
-        findsNothing,
+        find.byKey(const ValueKey('room-agent-row:workstation-a:p-work')),
+        findsOneWidget,
       );
       expect(
         tester
@@ -235,6 +237,24 @@ void main() {
       expect(persisted, hasLength(1));
       expect(persisted.single.status, InboxItemStatus.read);
 
+      // Switch Room back to Nodes so we can verify the Inbox empty hint
+      // explicitly selects Room > Agents.
+      await tester.tap(find.byKey(const ValueKey('room-section-nodes')));
+      await settle(tester);
+      expect(
+        find.byKey(const ValueKey('room-agent-row:workstation-a:p-work')),
+        findsNothing,
+      );
+
+      // Switch to Inbox -> default Unread filter is empty ('All caught up').
+      await tester.tap(find.byKey(const ValueKey('nav-tab-inbox')));
+      await settle(tester);
+      expect(find.text('All caught up'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
+        findsNothing,
+      );
+
       // Switching to All filter still shows the read item.
       await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
       await settle(tester);
@@ -243,12 +263,16 @@ void main() {
         findsOneWidget,
       );
 
-      // Switch back to Unread and tap empty state hint -> switches to Room tab.
+      // Switch back to Unread and tap empty state hint -> switches to Room > Agents.
       await tester.tap(find.byKey(const ValueKey('inbox-filter-unread')));
       await settle(tester);
       await tester.tap(find.byKey(const ValueKey('inbox-zero-room-hint')));
       await settle(tester);
       expect(find.byKey(const ValueKey('room-header')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('room-agent-row:workstation-a:p-work')),
+        findsOneWidget,
+      );
 
       // When agent moves back to working, entry stays persisted with resolvedAt stamped.
       controller.applyWatchedRoom(
@@ -1008,4 +1032,298 @@ void main() {
       expect(find.text('3h'), findsOneWidget);
     },
   );
+
+  group('Inbox -> TUI return flow and back tooltip', () {
+    testWidgets(
+      'stays on Inbox Unread when unread remain, updates back tooltip live, and redirects to Room Nodes when no agents remain',
+      (tester) async {
+        final store = MemoryKvStore();
+        final inboxRepo = KvInboxRepository(store);
+        final client = FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                status: NodeStatus.online,
+                agents: [
+                  RoomAgent(
+                    tab: 'p-done-1',
+                    title: 'build-one',
+                    status: AgentStatus(state: AgentState.done),
+                    since: '2026-12-05T11:50:00Z',
+                  ),
+                  RoomAgent(
+                    tab: 'p-done-2',
+                    title: 'build-two',
+                    status: AgentStatus(state: AgentState.done),
+                    since: '2026-12-05T11:55:00Z',
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        final controller = RoomController(
+          InMemoryRoomRepository(paired: true),
+          client,
+        );
+        addTearDown(controller.dispose);
+
+        await tester.pumpWidget(
+          buildShell(controller: controller, inboxRepo: inboxRepo),
+        );
+        await settle(tester);
+
+        // Tap first of two unread items -> 1 unread remains, so back tooltip is 'Inbox'.
+        await tester.tap(
+          find.byKey(const ValueKey('inbox-item:workstation-a:p-done-1')),
+        );
+        await settle(tester);
+        expect(find.byType(TerminalPage), findsOneWidget);
+        expect(find.byTooltip('Inbox'), findsOneWidget);
+
+        // Pop back -> stays on Inbox (Unread) with p-done-2 still visible.
+        await tester.tap(find.byTooltip('Inbox'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(find.byType(TerminalPage), findsNothing);
+        expect(
+          find.byKey(const ValueKey('inbox-item:workstation-a:p-done-2')),
+          findsOneWidget,
+        );
+
+        // Tap the second (final) unread item -> 0 unread remain, tooltip is 'Room'.
+        await tester.tap(
+          find.byKey(const ValueKey('inbox-item:workstation-a:p-done-2')),
+        );
+        await settle(tester);
+        expect(find.byType(TerminalPage), findsOneWidget);
+        expect(find.byTooltip('Room'), findsOneWidget);
+
+        // While in Terminal, all agents exit on the node.
+        controller.applyWatchedRoom(
+          const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [
+              RoomNode(name: 'workstation-a', status: NodeStatus.online),
+            ],
+          ),
+        );
+        await settle(tester);
+
+        // Pop back -> redirects to Room > Nodes (not Agents) since no agents exist.
+        await tester.tap(find.byTooltip('Room'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(find.byType(TerminalPage), findsNothing);
+        expect(find.byKey(const ValueKey('room-header')), findsOneWidget);
+        expect(find.text('workstation-a'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('room-empty-agents-card')),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets(
+      'live blocked back tooltip updates from Inbox to Room when resolved in Terminal, and Room -> TUI -> pop preserves section',
+      (tester) async {
+        final store = MemoryKvStore();
+        final inboxRepo = KvInboxRepository(store);
+        final client = FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                status: NodeStatus.online,
+                agents: [
+                  RoomAgent(
+                    tab: 'p-blk',
+                    title: 'approve-deploy',
+                    status: AgentStatus(
+                      state: AgentState.blocked,
+                      kind: AgentBlockedKind.permission,
+                    ),
+                    since: '2026-12-05T11:50:00Z',
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        final controller = RoomController(
+          InMemoryRoomRepository(paired: true),
+          client,
+        );
+        addTearDown(controller.dispose);
+
+        await tester.pumpWidget(
+          buildShell(controller: controller, inboxRepo: inboxRepo),
+        );
+        await settle(tester);
+
+        await tester.tap(
+          find.byKey(const ValueKey('inbox-item:workstation-a:p-blk')),
+        );
+        await settle(tester);
+        expect(find.byType(TerminalPage), findsOneWidget);
+        // Live blocked stays in Unread -> back tooltip is 'Inbox'.
+        expect(find.byTooltip('Inbox'), findsOneWidget);
+
+        // Watcher delivers working while still in Terminal -> badge drops to 0,
+        // tooltip dynamically flips to 'Room'.
+        controller.applyWatchedRoom(
+          const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                status: NodeStatus.online,
+                agents: [
+                  RoomAgent(
+                    tab: 'p-blk',
+                    title: 'approve-deploy',
+                    status: AgentStatus(state: AgentState.working),
+                    since: '2026-12-05T11:56:00Z',
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        await settle(tester);
+        expect(find.byTooltip('Room'), findsOneWidget);
+
+        // Pop back -> lands on Room > Agents.
+        await tester.tap(find.byTooltip('Room'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(find.byType(TerminalPage), findsNothing);
+        expect(find.byKey(const ValueKey('room-header')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('room-agent-row:workstation-a:p-blk')),
+          findsOneWidget,
+        );
+
+        // Opening Terminal from Room > Agents and popping preserves Room > Agents.
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:workstation-a:p-blk')),
+        );
+        await settle(tester);
+        expect(find.byType(TerminalPage), findsOneWidget);
+        expect(find.byTooltip('Room'), findsOneWidget);
+        await tester.tap(find.byTooltip('Room'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(
+          find.byKey(const ValueKey('room-agent-row:workstation-a:p-blk')),
+          findsOneWidget,
+        );
+
+        // Switching to a different room resets RoomSection back to Nodes.
+        controller.applyWatchedRoom(
+          const RoomInfo(
+            room: 'cd34',
+            self: 'dev',
+            nodes: [
+              RoomNode(
+                name: 'workstation-b',
+                status: NodeStatus.online,
+                agents: [
+                  RoomAgent(
+                    tab: 'p-new',
+                    title: 'fresh-agent',
+                    status: AgentStatus(state: AgentState.working),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        await settle(tester);
+        expect(find.text('workstation-b'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('room-agent-row:workstation-b:p-new')),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets(
+      'tunn://inbox deep link while in Terminal opened from empty Inbox Unread lands on Inbox Unread without redirecting to Room',
+      (tester) async {
+        final store = MemoryKvStore();
+        final inboxRepo = KvInboxRepository(store);
+        final client = FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                status: NodeStatus.online,
+                agents: [
+                  RoomAgent(
+                    tab: 'p-done',
+                    title: 'build-green',
+                    status: AgentStatus(state: AgentState.done),
+                    since: '2026-12-05T11:55:00Z',
+                  ),
+                  RoomAgent(
+                    tab: 'p-work',
+                    title: 'running-tests',
+                    status: AgentStatus(state: AgentState.working),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        final controller = RoomController(
+          InMemoryRoomRepository(paired: true),
+          client,
+        );
+        addTearDown(controller.dispose);
+        final pushService = FakePushService();
+        addTearDown(pushService.dispose);
+        final liveActivity = LiveActivityController(
+          pushService: pushService,
+          relayClient: NoopPushRelayClient(),
+          roomController: controller,
+          preferences: KvLiveActivityPreferences(MemoryKvStore()),
+        );
+        addTearDown(liveActivity.dispose);
+
+        await tester.pumpWidget(
+          buildShell(
+            controller: controller,
+            inboxRepo: inboxRepo,
+            liveActivityController: liveActivity,
+          ),
+        );
+        await settle(tester);
+
+        // Open sole done item from Inbox (Unread) -> badgeCount is now 0.
+        await tester.tap(
+          find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
+        );
+        await settle(tester);
+        expect(find.byType(TerminalPage), findsOneWidget);
+
+        // Explicit tunn://inbox deep link pops Terminal and stays on Inbox (Unread).
+        pushService.deepLinkController.add(tunnInboxDeepLink);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(find.byType(TerminalPage), findsNothing);
+        expect(find.text('All caught up'), findsOneWidget);
+        expect(find.byKey(const ValueKey('inbox-filter-bar')), findsOneWidget);
+      },
+    );
+  });
 }

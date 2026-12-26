@@ -838,28 +838,61 @@ class _TerminalPageState extends State<TerminalPage>
                     children: [
                       Column(
                         children: [
-                          TerminalHeader(
-                            session: activeSession,
-                            palette: palette,
-                            brightness: brightness,
-                            onBack: () => Navigator.of(context).pop(),
-                            onOpenFiles: () =>
-                                unawaited(_openFilesPanel(activeSession)),
-                            onOpenTabs: () =>
-                                unawaited(_openTabSelector(activeSession)),
-                            onTapResuming: () => unawaited(
-                              _openRecoverySheet(
-                                activeSession,
-                                TerminalRecoveryMode.linkResuming,
+                          if (widget.deps.backTooltipListenable case final backTooltipListenable?)
+                            ValueListenableBuilder<String>(
+                              valueListenable: backTooltipListenable,
+                              builder: (context, backTooltip, _) =>
+                                  TerminalHeader(
+                                    session: activeSession,
+                                    palette: palette,
+                                    brightness: brightness,
+                                    onBack: () => Navigator.of(context).pop(),
+                                    backTooltip: backTooltip,
+                                    onOpenFiles: () => unawaited(
+                                      _openFilesPanel(activeSession),
+                                    ),
+                                    onOpenTabs: () => unawaited(
+                                      _openTabSelector(activeSession),
+                                    ),
+                                    onTapResuming: () => unawaited(
+                                      _openRecoverySheet(
+                                        activeSession,
+                                        TerminalRecoveryMode.linkResuming,
+                                      ),
+                                    ),
+                                    autoResize: widget
+                                        .themeController
+                                        .terminalAutoResize,
+                                    onToggleAutoResize: _handleAutoResizeToggle,
+                                    inputLineActive: inputLineActive,
+                                    onToggleKeyboardCompose:
+                                        _handleKeyboardComposeToggle,
+                                  ),
+                            )
+                          else
+                            TerminalHeader(
+                              session: activeSession,
+                              palette: palette,
+                              brightness: brightness,
+                              onBack: () => Navigator.of(context).pop(),
+                              backTooltip: widget.deps.backTooltip,
+                              onOpenFiles: () =>
+                                  unawaited(_openFilesPanel(activeSession)),
+                              onOpenTabs: () =>
+                                  unawaited(_openTabSelector(activeSession)),
+                              onTapResuming: () => unawaited(
+                                _openRecoverySheet(
+                                  activeSession,
+                                  TerminalRecoveryMode.linkResuming,
+                                ),
                               ),
+                              autoResize:
+                                  widget.themeController.terminalAutoResize,
+                              onToggleAutoResize: _handleAutoResizeToggle,
+                              inputLineActive: inputLineActive,
+                              onToggleKeyboardCompose:
+                                  _handleKeyboardComposeToggle,
                             ),
-                            autoResize:
-                                widget.themeController.terminalAutoResize,
-                            onToggleAutoResize: _handleAutoResizeToggle,
-                            inputLineActive: inputLineActive,
-                            onToggleKeyboardCompose:
-                                _handleKeyboardComposeToggle,
-                          ),
                           Expanded(
                             child: TerminalPane(
                               session: activeSession,

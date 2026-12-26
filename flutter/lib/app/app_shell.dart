@@ -432,6 +432,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   AppResumeCoordinator get _resumeCoordinator => _resumeSlot.value;
 
   late RoomStatus _lastRoomStatus;
+  String? _lastRoomName;
   late int _lastLiveSnapshotVersion;
   Map<String, List<RoomAgent>> _lastLiveNodeAgentsMap = const {};
 
@@ -444,6 +445,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       PlatformShareHandoffService();
   final ValueNotifier<List<BlockedAgentTarget>> _blockedTargets =
       ValueNotifier<List<BlockedAgentTarget>>(const <BlockedAgentTarget>[]);
+  final ValueNotifier<String> _terminalBackTooltip = ValueNotifier<String>(
+    'Room',
+  );
 
   OverlayEntry? _alertOverlayEntry;
   Route<void>? _terminalRoute;
@@ -464,6 +468,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _composeDraftSlot.init(widget.deps.controllers.composeDraftStore);
     _debugLogSlot.init(widget.deps.controllers.debugLogStore);
     _lastRoomStatus = widget.roomController.status;
+    _lastRoomName = widget.roomController.room?.room;
     _lastLiveSnapshotVersion = widget.roomController.liveSnapshotVersion;
     _browserWorkspaceSlot.init(widget.deps.controllers.browserWorkspace);
     _socksSyncSlot.init(widget.deps.controllers.socksSyncCoordinator);
@@ -569,8 +574,11 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       _onFloatingItemEvicted,
     );
     _inboxCoordinator.addListener(_syncBlockedTargets);
+    _inboxCoordinator.addListener(_syncTerminalBackTooltip);
+    _navigationCoordinator.addListener(_syncTerminalBackTooltip);
     _inboxCoordinator.sync();
     _syncBlockedTargets();
+    _syncTerminalBackTooltip();
     _watchCoordinator.sync();
   }
 
@@ -654,13 +662,23 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       oldWidget.roomController.removeListener(_onRoomControllerChanged);
       widget.roomController.addListener(_onRoomControllerChanged);
       _lastRoomStatus = widget.roomController.status;
+      final nextRoomName = widget.roomController.room?.room;
+      final roomSwitched =
+          _lastRoomName != null &&
+          nextRoomName != null &&
+          nextRoomName != _lastRoomName;
+      _lastRoomName = nextRoomName;
       _lastLiveSnapshotVersion = widget.roomController.liveSnapshotVersion;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
+          if (roomSwitched) {
+            _navigationCoordinator.resetRoomSection();
+          }
           _syncLiveNodeAgents(force: true);
           _syncBrowserNodes();
           _syncTerminalSnapshots();
           _syncBlockedTargets();
+          _syncTerminalBackTooltip();
         }
       });
       resyncSocks = true;
@@ -768,11 +786,14 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _shareCoordinator.dispose();
     _managementController?.dispose();
     _managementController = null;
+    _navigationCoordinator.removeListener(_syncTerminalBackTooltip);
     _navigationCoordinator.dispose();
     _watchCoordinator.dispose();
     _inboxCoordinator.removeListener(_syncBlockedTargets);
+    _inboxCoordinator.removeListener(_syncTerminalBackTooltip);
     _inboxCoordinator.dispose();
     _blockedTargets.dispose();
+    _terminalBackTooltip.dispose();
     _resumeSlot.dispose();
     widget.deps.pushController?.detachTapHandler(
       _navigationCoordinator.handlePushTap,
@@ -885,6 +906,13 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         status == RoomStatus.needsSetup) {
       _teardownRoomWorkspace();
     }
+    final nextRoomName = widget.roomController.room?.room;
+    if (_lastRoomName != null &&
+        nextRoomName != null &&
+        nextRoomName != _lastRoomName) {
+      _navigationCoordinator.resetRoomSection();
+    }
+    _lastRoomName = nextRoomName;
     if (status == RoomStatus.needsSetup) {
       _managementController?.clearRoomState();
     } else if (widget.roomController.room != null) {
@@ -896,6 +924,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _socksSyncCoordinator.sync();
     _inboxCoordinator.sync();
     _syncBlockedTargets();
+    _syncTerminalBackTooltip();
     _syncInAppAlerts();
     _inboxCoordinator.maybeAutoReadViewedTab();
     _navigationCoordinator.flushPendingPushTap();
@@ -945,6 +974,15 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     );
     if (!sameBlockedAgentTargets(_blockedTargets.value, next)) {
       _blockedTargets.value = next;
+    }
+  }
+
+  void _syncTerminalBackTooltip() {
+    final next = _navigationCoordinator.terminalBackDestinationLabel(
+      inboxUnreadCount: _inboxCoordinator.badgeCount,
+    );
+    if (_terminalBackTooltip.value != next) {
+      _terminalBackTooltip.value = next;
     }
   }
 

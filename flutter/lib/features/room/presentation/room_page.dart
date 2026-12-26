@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/domain/agent_display.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/core/presentation/agent_status_dot.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -13,6 +14,8 @@ import 'package:tunn_app/features/room/presentation/relay_host_key_dialog.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_management_controller.dart';
 import 'package:tunn_app/features/room/presentation/widgets/invite_sheet.dart';
+
+export 'package:tunn_app/features/room/domain/room_info.dart' show RoomSection;
 
 /// Callback to open a node's terminal, optionally jumping straight to a
 /// specific muxer tab (e.g. from a cross-node agent row).
@@ -44,10 +47,15 @@ class RoomPage extends StatefulWidget {
     this.activeWebTabCount = 0,
     this.onOpenWebHub,
     this.onOpenNodeWeb,
+    this.section,
+    this.onSectionChanged,
     this.managementController,
     this.clock = DateTime.now,
     super.key,
-  });
+  }) : assert(
+         (section == null) == (onSectionChanged == null),
+         'section and onSectionChanged must be provided together',
+       );
 
   final RoomController controller;
 
@@ -91,6 +99,14 @@ class RoomPage extends StatefulWidget {
   /// screen. The shell tears down live sessions and browser tabs first.
   final VoidCallback onDisconnect;
 
+  /// Optional controlled Room section (`Nodes` vs `Agents`) paired with
+  /// [onSectionChanged]. Falls back to local state starting on
+  /// [RoomSection.nodes] when omitted.
+  final RoomSection? section;
+
+  /// Called when the user switches the section bar in controlled mode.
+  final ValueChanged<RoomSection>? onSectionChanged;
+
   /// Optional room management controller for active invite banners.
   final RoomManagementController? managementController;
 
@@ -101,10 +117,19 @@ class RoomPage extends StatefulWidget {
   State<RoomPage> createState() => _RoomPageState();
 }
 
-enum _RoomSection { nodes, agents }
-
 class _RoomPageState extends State<RoomPage> {
-  _RoomSection _section = _RoomSection.nodes;
+  RoomSection _section = RoomSection.nodes;
+
+  RoomSection get _effectiveSection => widget.section ?? _section;
+
+  void _selectSection(RoomSection next) {
+    if (_effectiveSection == next) return;
+    if (widget.onSectionChanged != null) {
+      widget.onSectionChanged!(next);
+    } else {
+      setState(() => _section = next);
+    }
+  }
   final Set<String> _inFlightCloseKeys = <String>{};
   final Set<String> _closedKeys = <String>{};
   final Map<String, int> _dismissGenerations = <String, int>{};
@@ -313,12 +338,21 @@ class _RoomPageState extends State<RoomPage> {
           entry.agent.effectiveSince,
           now: now,
         ),
-        onTap: entry.node.online
+        onTap: entry.node.online || entry.node.sleeping
             ? () => widget.onOpenTerminal(
                 entry.node,
                 initialTabId: entry.agent.tab,
               )
-            : null,
+            : () {
+                ScaffoldMessenger.maybeOf(context)
+                  ?..hideCurrentSnackBar()
+                  ..showSnackBar(
+                    SnackBar(
+                      content: Text('${entry.node.name} is offline'),
+                      duration: const Duration(seconds: 2),
+                    ),
+                  );
+              },
       ),
     );
   }
@@ -371,26 +405,19 @@ class _RoomPageState extends State<RoomPage> {
             ),
           ],
           const SizedBox(height: TunnSpace.lg),
-          SegmentedButton<_RoomSection>(
-            key: const ValueKey('room-section-tabs'),
-            segments: const <ButtonSegment<_RoomSection>>[
-              ButtonSegment<_RoomSection>(
-                value: _RoomSection.nodes,
-                icon: Icon(Icons.computer_rounded, size: 18),
-                label: Text('Nodes'),
-              ),
-              ButtonSegment<_RoomSection>(
-                value: _RoomSection.agents,
-                icon: Icon(Icons.smart_toy_outlined, size: 18),
-                label: Text('Agents'),
-              ),
-            ],
-            selected: <_RoomSection>{_section},
-            onSelectionChanged: (selection) =>
-                setState(() => _section = selection.first),
+          _RoomSectionBar(
+            selected: _effectiveSection,
+            nodeCount: room.nodes.length,
+            agentCount: visibleAgents.length,
+            urgentAgentDotColor: _urgentAgentDotColor(
+              visibleAgents,
+              widget.palette,
+              theme.brightness,
+            ),
+            onSelected: _selectSection,
           ),
           const SizedBox(height: TunnSpace.lg),
-          if (_section == _RoomSection.nodes) ...[
+          if (_effectiveSection == RoomSection.nodes) ...[
             if (room.nodes.isEmpty)
               const _EmptyNodes()
             else
@@ -423,6 +450,151 @@ class _RoomPageState extends State<RoomPage> {
             ],
           ],
         ],
+      ),
+    );
+  }
+}
+
+Color? _urgentAgentDotColor(
+  List<_AgentEntry> agents,
+  AppPalette palette,
+  Brightness brightness,
+) {
+  AgentState? urgentState;
+  for (final entry in agents) {
+    final state = entry.agent.state;
+    if (state == AgentState.blocked) {
+      urgentState = AgentState.blocked;
+      break;
+    }
+    if (state == AgentState.error) {
+      urgentState = AgentState.error;
+    }
+  }
+  if (urgentState == null) return null;
+  return agentStatusColor(urgentState, palette, brightness);
+}
+
+class _RoomSectionBar extends StatelessWidget {
+  const _RoomSectionBar({
+    required this.selected,
+    required this.nodeCount,
+    required this.agentCount,
+    required this.urgentAgentDotColor,
+    required this.onSelected,
+  });
+
+  final RoomSection selected;
+  final int nodeCount;
+  final int agentCount;
+  final Color? urgentAgentDotColor;
+  final ValueChanged<RoomSection> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Container(
+      key: const ValueKey('room-section-tabs'),
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: scheme.outlineVariant.withValues(alpha: 0.5),
+          width: 0.5,
+        ),
+      ),
+      child: Row(
+        children: [
+          _buildSegment(
+            context: context,
+            section: RoomSection.nodes,
+            label: 'Nodes',
+            count: nodeCount,
+            segmentKey: const ValueKey('room-section-nodes'),
+          ),
+          _buildSegment(
+            context: context,
+            section: RoomSection.agents,
+            label: 'Agents',
+            count: agentCount,
+            urgentDotColor: urgentAgentDotColor,
+            segmentKey: const ValueKey('room-section-agents'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSegment({
+    required BuildContext context,
+    required RoomSection section,
+    required String label,
+    required int count,
+    required Key segmentKey,
+    Color? urgentDotColor,
+  }) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isSelected = selected == section;
+    final labelStyle = theme.textTheme.labelMedium?.copyWith(
+      color: isSelected ? scheme.onSurface : scheme.onSurfaceVariant,
+      fontWeight: isSelected ? FontWeight.w600 : FontWeight.w500,
+    );
+    final countStyle = theme.textTheme.labelSmall?.copyWith(
+      color: scheme.onSurfaceVariant.withValues(alpha: isSelected ? 0.85 : 0.72),
+      fontWeight: FontWeight.w500,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+    return Expanded(
+      child: Semantics(
+        button: true,
+        selected: isSelected,
+        child: Material(
+          color: isSelected ? scheme.surfaceContainerHighest : Colors.transparent,
+          borderRadius: BorderRadius.circular(7),
+          child: InkWell(
+            key: segmentKey,
+            borderRadius: BorderRadius.circular(7),
+            onTap: () => onSelected(section),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
+              child: Center(
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        label,
+                        maxLines: 1,
+                        softWrap: false,
+                        style: labelStyle,
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        '$count',
+                        maxLines: 1,
+                        softWrap: false,
+                        style: countStyle,
+                      ),
+                      if (urgentDotColor != null) ...[
+                        const SizedBox(width: 5),
+                        AgentStatusDot(
+                          key: const ValueKey(
+                            'room-section-agents-urgent-dot',
+                          ),
+                          color: urgentDotColor,
+                          size: 6,
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

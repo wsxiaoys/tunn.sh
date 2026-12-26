@@ -154,6 +154,7 @@ extension _AppShellRoutes on _AppShellState {
   }
 
   Future<void> _pushTerminalRoute() async {
+    _syncTerminalBackTooltip();
     final route = MaterialPageRoute<void>(
       builder: (_) => TerminalPage(
         workspace: widget.workspaceController,
@@ -161,6 +162,8 @@ extension _AppShellRoutes on _AppShellState {
         sftpRepository: widget.sftpRepository,
         deps: TerminalPageDeps(
           draftStore: _composeDraftStore,
+          backTooltip: _terminalBackTooltip.value,
+          backTooltipListenable: _terminalBackTooltip,
           onOpenBrowserUrl: _openTerminalUrl,
           onRestoreFloatedBrowser: _restoreFloatedBrowserItem,
           devPreviewHost: DevPreviewHost.override(
@@ -188,7 +191,9 @@ extension _AppShellRoutes on _AppShellState {
     if (identical(_terminalRoute, route)) {
       _terminalRoute = null;
     }
-    _navigationCoordinator.handleTerminalClosed();
+    _navigationCoordinator.handleTerminalClosed(
+      inboxUnreadCount: mounted ? _inboxCoordinator.badgeCount : null,
+    );
   }
 
   /// Opens [url] in a transient tab in the room Browser from a tap on a
@@ -616,7 +621,9 @@ extension _AppShellRoutes on _AppShellState {
     _lastLiveNodeAgentsMap = const <String, List<RoomAgent>>{};
     _socksSyncCoordinator.stopProxy();
     _composeDraftStore.clear().ignore();
+    _navigationCoordinator.suppressTerminalCloseRedirect();
     _navigationCoordinator.resetInboxFilter();
+    _navigationCoordinator.resetRoomSection();
     unawaited(widget.workspaceController.closeAll());
     unawaited(_browserWorkspace.closeAllTabs(includeEphemeral: true));
   }
