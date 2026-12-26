@@ -3,7 +3,6 @@ import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_inline_comments_controller.dart';
 
@@ -617,19 +616,19 @@ void main() {
     );
 
     test(
-      'editing a screenshot comment preserves screenshotBytes across DevPreview round-trip',
+      'editing a screenshot comment preserves screenshotBytes',
       () {
         final bytes = Uint8List.fromList(<int>[137, 80, 78, 71]);
-        final original = TerminalDevPreviewComment(
+        final original = TerminalInlineComment(
           id: 'comment-1',
-          selectedText: 'Annotated screenshot',
-          selector: 'viewport',
+          kind: TerminalInlineCommentKind.screenshot,
+          targetLabel: 'Annotated screenshot',
+          anchor: 'viewport',
           comment: 'Initial note',
-          targetKind: TerminalDevPreviewCommentTargetKind.screenshot,
           screenshotBytes: bytes,
         );
         final controller = TerminalInlineCommentsController(
-          initialComments: [original.toInlineComment()],
+          initialComments: [original],
         );
 
         controller.editComment(controller.comments.single);
@@ -637,16 +636,11 @@ void main() {
         final result = controller.commitDraft();
 
         expect(result.mutatedQueue, isTrue);
-        final roundTripped = TerminalDevPreviewComment.fromInlineComment(
-          controller.comments.single,
-        );
-        expect(roundTripped.id, 'comment-1');
-        expect(
-          roundTripped.targetKind,
-          TerminalDevPreviewCommentTargetKind.screenshot,
-        );
-        expect(roundTripped.comment, 'Updated note');
-        expect(roundTripped.screenshotBytes, bytes);
+        final updated = controller.comments.single;
+        expect(updated.id, 'comment-1');
+        expect(updated.kind, TerminalInlineCommentKind.screenshot);
+        expect(updated.comment, 'Updated note');
+        expect(updated.screenshotBytes, bytes);
 
         controller.dispose();
       },

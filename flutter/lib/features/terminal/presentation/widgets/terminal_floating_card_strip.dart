@@ -285,20 +285,6 @@ class FloatingPipCard extends StatelessWidget {
                           ),
                         ),
                       ),
-                      if (item.isDevPreview && item.hmrConnected)
-                        Positioned(
-                          top: 7,
-                          right: 7,
-                          child: Container(
-                            width: 8,
-                            height: 8,
-                            decoration: BoxDecoration(
-                              color: palette.success,
-                              shape: BoxShape.circle,
-                              border: Border.all(color: surface, width: 1.5),
-                            ),
-                          ),
-                        ),
                       if (item.isDiff)
                         Positioned(
                           top: 6,

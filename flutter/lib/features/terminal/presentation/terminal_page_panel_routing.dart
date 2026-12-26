@@ -27,9 +27,6 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
       rawUrl: rawUrl,
       nodeName: widget.workspace.activeSession?.host.name ?? '',
       onOpenBrowserUrl: widget.deps.onOpenBrowserUrl,
-      onOpenDevPreview: widget.deps.devPreviewBridgeFactory == null
-          ? null
-          : _openDevPreview,
     );
   }
 
@@ -204,9 +201,7 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
       palette: widget.themeController.palette,
       brightness: Theme.of(context).brightness,
       initialDirectory: initialDirectory,
-      onOpenLink:
-          widget.deps.onOpenBrowserUrl == null &&
-              widget.deps.devPreviewBridgeFactory == null
+      onOpenLink: widget.deps.onOpenBrowserUrl == null
           ? null
           : _handleTerminalUrlTap,
       onOpenNewTabInDirectory: (dir) => openTabDir = dir,
@@ -239,9 +234,7 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
       brightness: Theme.of(context).brightness,
       path: path,
       initialFloatingItem: initialFloatingItem,
-      onOpenLink:
-          widget.deps.onOpenBrowserUrl == null &&
-              widget.deps.devPreviewBridgeFactory == null
+      onOpenLink: widget.deps.onOpenBrowserUrl == null
           ? null
           : _handleTerminalUrlTap,
       onInsertPath: (quoted) => _insertQuotedPaths(session, quoted),
@@ -306,33 +299,6 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
       widget.deps.onRestoreFloatedBrowser?.call(found);
       return;
     }
-    if (found.isDevPreview) {
-      final tabId = found.browserTabId;
-      final wasDead =
-          tabId != null &&
-          tabId.isNotEmpty &&
-          (widget.deps.devPreviewViewPool?.takeViewDead(tabId) ?? false);
-      final matchesCurrent =
-          !wasDead &&
-          _devPreviewSessionNotifier != null &&
-          _devPreviewBridge != null &&
-          _devPreviewNodeId == session.host.id &&
-          (tabId != null
-              ? _devPreviewBridge!.tabId == tabId
-              : _devPreviewFloatingItemId == found.id);
-      if (matchesCurrent) {
-        unawaited(_pushDevPreviewRoute(expandFromFloat: true));
-      } else if (found.previewUrl != null && found.previewUrl!.isNotEmpty) {
-        _openDevPreview(
-          found.previewUrl!,
-          floatingItemId: found.id,
-          browserTabId: tabId,
-          forceReload: wasDead,
-          expandFromFloat: true,
-        );
-      }
-      return;
-    }
     if (found.isDiff) {
       await _openDiffViewer(session, found, expandFromFloat: true);
       return;
@@ -358,14 +324,23 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
       await _restoreFloatingItem(session, selected);
       return;
     }
-    if (mounted &&
-        _devPreviewSession != null &&
-        !_devPreviewRouteOpen &&
-        _devPreviewNodeId == session.host.id &&
-        _activeFloatedPreview(session.host.id) == null) {
-      _closeDevPreview(removeFloatingItem: false);
-    }
     _focusTerminalIfDirect();
+  }
+
+  void _syncFloatingItemComments(
+    String nodeId,
+    String itemId,
+    List<TerminalInlineComment> comments,
+  ) {
+    final existing = widget.workspace.floatingWindows.findItem(nodeId, itemId);
+    if (existing == null) {
+      return;
+    }
+    widget.workspace.floatingWindows.floatItem(
+      existing.copyWith(
+        comments: List<TerminalInlineComment>.unmodifiable(comments),
+      ),
+    );
   }
 
   void _cancelPendingComposeEnter() {

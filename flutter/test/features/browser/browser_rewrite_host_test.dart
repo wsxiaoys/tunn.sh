@@ -380,13 +380,13 @@ void main() {
 
       // Dev Preview defaults to ON for http://*.tunn and syncs to proxy.
       expect(
-        workspace.resolveDevPreviewRewriteHost('http://laptop.tunn:5173/app'),
+        workspace.registerDevPreviewOrigin('http://laptop.tunn:5173/app'),
         isTrue,
       );
       expect(jsonDecode(backend.rewriteHostUpdates.last), ['laptop.tunn:5173']);
       // HTTPS is unsupported -> false.
       expect(
-        workspace.resolveDevPreviewRewriteHost('https://laptop.tunn:5173/app'),
+        workspace.registerDevPreviewOrigin('https://laptop.tunn:5173/app'),
         isFalse,
       );
 
@@ -397,7 +397,7 @@ void main() {
       );
       expect(jsonDecode(backend.rewriteHostUpdates.last), isEmpty);
       expect(
-        workspace.resolveDevPreviewRewriteHost('http://laptop.tunn:5173/other'),
+        workspace.registerDevPreviewOrigin('http://laptop.tunn:5173/other'),
         isFalse,
       );
 
@@ -407,7 +407,7 @@ void main() {
       expect(workspace.toggleRewriteHostForActivePage(), isTrue);
       expect(jsonDecode(backend.rewriteHostUpdates.last), ['laptop.tunn:5173']);
       expect(
-        workspace.resolveDevPreviewRewriteHost('http://laptop.tunn:5173/app'),
+        workspace.registerDevPreviewOrigin('http://laptop.tunn:5173/app'),
         isTrue,
       );
 

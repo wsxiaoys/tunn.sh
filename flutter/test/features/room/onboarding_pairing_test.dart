@@ -493,12 +493,12 @@ void main() {
           ),
         );
 
-        // Open a regular tab, an ephemeral tab, and start the SOCKS5 proxy.
+        // Open a regular tab, an isolated floating tab, and start the SOCKS5 proxy.
         await browserWorkspace.openUrl('laptop.tunn:3000', inNewTab: true);
-        browserWorkspace.openEphemeralTab(url: 'laptop.tunn:8080');
+        browserWorkspace.openFloatingTab(nodeId: 'laptop', url: 'laptop.tunn:8080');
         await browserWorkspace.ensureProxy();
         expect(browserWorkspace.tabs, hasLength(1));
-        expect(browserWorkspace.ephemeralTabCount, 1);
+        expect(browserWorkspace.floatingTabCount, 1);
         expect(socksProxy.isRunning, isTrue);
 
         // Navigate to Room tab and open a live terminal session (pushes TerminalPage).
@@ -530,7 +530,7 @@ void main() {
         expect(find.byType(TerminalPage), findsOneWidget);
         expect(workspace.sessions, isNotEmpty);
         expect(browserWorkspace.tabs, hasLength(1));
-        expect(browserWorkspace.ephemeralTabCount, 1);
+        expect(browserWorkspace.floatingTabCount, 1);
         expect(socksProxy.isRunning, isTrue);
 
         // Deliver the pairing deep link again and confirm.
@@ -544,7 +544,7 @@ void main() {
         expect(find.byType(AlertDialog), findsNothing);
         expect(workspace.sessions, isEmpty);
         expect(browserWorkspace.tabs, isEmpty);
-        expect(browserWorkspace.ephemeralTabCount, 0);
+        expect(browserWorkspace.floatingTabCount, 0);
         expect(socksProxy.isRunning, isFalse);
         expect(socksBackend.stoppedAddrs, isNotEmpty);
         expect(find.byType(TerminalPage), findsNothing);

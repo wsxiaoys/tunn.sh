@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
-import 'package:tunn_app/core/domain/dev_preview_host.dart';
 import 'package:tunn_app/core/domain/dev_preview_view_pool.dart';
 import 'package:tunn_app/core/vpn/system_vpn_service.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
@@ -14,6 +13,7 @@ import 'package:tunn_app/features/browser/presentation/browser_tab_state.dart';
 import 'package:tunn_app/features/browser/presentation/exit_network_coordinator.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 
 export 'package:tunn_app/features/browser/presentation/browser_library_state.dart';
 export 'package:tunn_app/features/browser/presentation/browser_proxy_state.dart';
@@ -36,8 +36,7 @@ export 'package:tunn_app/features/browser/presentation/browser_tab_state.dart';
 /// The proxy starter, the per-tab driver factory, and the persistence layer are
 /// all injectable, so the workspace — and the tests that drive it — run with no
 /// platform view, no native engine, and no file store.
-class BrowserWorkspaceController extends ChangeNotifier
-    implements DevPreviewHost {
+class BrowserWorkspaceController extends ChangeNotifier {
   factory BrowserWorkspaceController({
     required Future<TunnSocksEndpoint> Function() startProxy,
     BrowserSocksProxy? socksProxy,
@@ -79,10 +78,27 @@ class BrowserWorkspaceController extends ChangeNotifier
     required this.tabState,
     required this.libraryState,
     required this._exitCoordinator,
-  }) {
+    bool ownsSubStates = true,
+  }) : _ownsSubStates = ownsSubStates {
     proxyState.addListener(_forwardSubState);
     tabState.addListener(_forwardSubState);
     libraryState.addListener(_forwardSubState);
+  }
+
+  /// Creates a lightweight workspace view scoped strictly to [nodeId]'s
+  /// isolated TUI floating tabs while sharing [proxyState], [libraryState],
+  /// Host-rewrite overrides, and [devPreviewViews] with this workspace.
+  /// Disposing the returned view detaches only its own listeners and never
+  /// disposes the parent workspace or any tabs.
+  BrowserWorkspaceController scopedForFloatingNode(String nodeId) {
+    return BrowserWorkspaceController._(
+      storage: _storage,
+      proxyState: proxyState,
+      tabState: tabState.scopedForFloatingNode(nodeId),
+      libraryState: libraryState,
+      exitCoordinator: _exitCoordinator,
+      ownsSubStates: false,
+    );
   }
 
   /// SOCKS5 proxy lifecycle state (`status`, `endpoint`, `proxyError`).
@@ -99,6 +115,7 @@ class BrowserWorkspaceController extends ChangeNotifier
   final BrowserStorage? _storage;
 
   final ExitNetworkCoordinator _exitCoordinator;
+  final bool _ownsSubStates;
 
   bool _storageLoaded = false;
   bool _disposed = false;
@@ -117,11 +134,6 @@ class BrowserWorkspaceController extends ChangeNotifier
 
   /// How many persistent tabs are open.
   int get tabCount => tabState.tabCount;
-
-  /// How many ephemeral tabs (e.g. in-terminal Dev Previews) are currently
-  /// alive in this workspace. Ephemeral tabs never appear in [tabs],
-  /// [tabCount], or persisted sessions.
-  int get ephemeralTabCount => tabState.ephemeralTabCount;
 
   bool get hasTabs => tabState.hasTabs;
 
@@ -244,24 +256,6 @@ class BrowserWorkspaceController extends ChangeNotifier
   /// Whether [url] is pinned, so the UI can fill or outline its star.
   bool isBookmarked(String url) => libraryState.isBookmarked(url);
 
-  @override
-  void Function(String url, {String? title})? get onBookmarkPreview =>
-      (url, {title}) => unawaited(toggleBookmark(url: url, title: title));
-
-  @override
-  bool Function(String url)? get isPreviewBookmarked => isBookmarked;
-
-  @override
-  Listenable? get previewBookmarkListenable => this;
-
-  @override
-  bool Function(String url)? get resolvePreviewRewriteHost =>
-      resolveDevPreviewRewriteHost;
-
-  @override
-  void Function(String url, bool enabled)? get onPreviewRewriteHostChanged =>
-      setRewriteHostForUrl;
-
   /// The recent URLs, most recent first.
   List<String> get recentUrls => libraryState.recentUrls;
 
@@ -359,6 +353,12 @@ class BrowserWorkspaceController extends ChangeNotifier
   /// with no tab open.
   void setStandalone(bool value) => tabState.setStandalone(value);
 
+  /// Whether Comment mode is enabled on the active tab.
+  bool get activeCommentMode => tabState.activeCommentMode;
+
+  /// Enables or disables Comment mode on the active tab.
+  void setCommentMode(bool value) => tabState.setCommentMode(value);
+
   /// The active tab's URL, or `""` when no tab is open.
   String get url => tabState.url;
 
@@ -449,9 +449,10 @@ class BrowserWorkspaceController extends ChangeNotifier
   bool rewriteHostEnabledForUrl(String url) =>
       tabState.rewriteHostEnabledForUrl(url);
 
-  /// Registers [url] as an active Dev Preview origin, syncs the running SOCKS5
-  /// proxy, and returns the effective Host-rewrite boolean.
-  bool resolveDevPreviewRewriteHost(String url) {
+  /// Registers [url] as an active loopback dev-server origin (defaulting Host
+  /// rewriting to ON unless an explicit user override exists), syncs the
+  /// running SOCKS5 proxy, and returns the effective Host-rewrite boolean.
+  bool registerDevPreviewOrigin(String url) {
     final enabled = tabState.registerDevPreviewOrigin(url);
     _exitCoordinator.syncRewriteHostsToProxy();
     return enabled;
@@ -520,27 +521,70 @@ class BrowserWorkspaceController extends ChangeNotifier
     await tabState.updateProxyOnTabs(endpoint);
   }
 
-  /// Opens an ephemeral tab (e.g. for an in-terminal Dev Preview) owned by this
-  /// workspace so its WebView survives leaving `TerminalPage`.
-  BrowserTab openEphemeralTab({required String url}) {
-    final tab = tabState.openEphemeralTab(url: url);
-    unawaited(ensureProxy());
-    return tab;
-  }
+  /// Total number of isolated TUI floating tabs alive across all nodes.
+  int get floatingTabCount => tabState.floatingTabCount;
 
-  /// Returns the live ephemeral tab with [id], or null if it has been closed
-  /// or does not exist.
-  BrowserTab? ephemeralTab(String id) => tabState.ephemeralTab(id);
+  /// Open isolated TUI floating tabs for [nodeId], in order.
+  List<BrowserTab> floatingTabsForNode(String nodeId) =>
+      tabState.floatingTabsForNode(nodeId);
 
-  /// Closes and disposes the ephemeral tab with [id]. An unknown id is a no-op.
-  Future<void> closeEphemeralTab(String id) => tabState.closeEphemeralTab(id);
+  /// Active isolated TUI floating tab for [nodeId], or null when none are open.
+  BrowserTab? activeFloatingTabForNode(String nodeId) =>
+      tabState.activeFloatingTabForNode(nodeId);
 
-  /// Opens a new tab.
+  /// Returns the live isolated TUI floating tab with [id], or null.
+  BrowserTab? floatingTabById(String id) => tabState.floatingTabById(id);
+
+  /// Opens a new isolated TUI floating tab for [nodeId].
+  BrowserTab openFloatingTab({
+    required String nodeId,
+    String? url,
+    bool activate = true,
+    bool commentModeEnabled = false,
+    List<TerminalInlineComment> initialComments =
+        const <TerminalInlineComment>[],
+  }) => tabState.openFloatingTab(
+    nodeId: nodeId,
+    url: url,
+    activate: activate,
+    commentModeEnabled: commentModeEnabled,
+    initialComments: initialComments,
+  );
+
+  /// Activates the isolated TUI floating tab [id] inside [nodeId]'s scope.
+  void switchFloatingTab(String nodeId, String id) =>
+      tabState.switchFloatingTab(nodeId, id);
+
+  /// Moves [nodeId]'s active isolated TUI floating tab by [delta].
+  bool switchAdjacentFloatingTab(String nodeId, int delta) =>
+      tabState.switchAdjacentFloatingTab(nodeId, delta);
+
+  /// Closes and disposes the isolated TUI floating tab [id].
+  Future<void> closeFloatingTab(String id) => tabState.closeFloatingTab(id);
+
+  /// Closes every floating tab on [nodeId] whose id is not in [keepTabIds].
+  Future<void> closeUnfloatedTabsForNode(
+    String nodeId, {
+    Set<String> keepTabIds = const <String>{},
+  }) => tabState.closeUnfloatedTabsForNode(nodeId, keepTabIds: keepTabIds);
+
+  /// Closes every floating tab on [nodeId].
+  Future<void> closeAllFloatingTabsForNode(String nodeId) =>
+      tabState.closeAllFloatingTabsForNode(nodeId);
+
+  /// Opens a new tab in this workspace's active tab scope.
   BrowserTab newTab({
     String? url,
     bool activate = true,
-    bool transient = false,
-  }) => tabState.newTab(url: url, activate: activate, transient: transient);
+    bool commentModeEnabled = false,
+    List<TerminalInlineComment> initialComments =
+        const <TerminalInlineComment>[],
+  }) => tabState.newTab(
+    url: url,
+    activate: activate,
+    commentModeEnabled: commentModeEnabled,
+    initialComments: initialComments,
+  );
 
   /// Makes the tab with [id] the active one.
   void switchTab(String id) => tabState.switchTab(id);
@@ -551,15 +595,10 @@ class BrowserWorkspaceController extends ChangeNotifier
   /// Closes the tab with [id].
   Future<void> closeTab(String id) => tabState.closeTab(id);
 
-  /// Closes and disposes every transient tab except those whose id is in
-  /// [keepTabIds].
-  Future<void> closeTransientTabs({
-    Set<String> keepTabIds = const <String>{},
-  }) => tabState.closeTransientTabs(keepTabIds: keepTabIds);
-
-  /// Closes every persistent tab, and optionally every ephemeral tab.
-  Future<void> closeAllTabs({bool includeEphemeral = false}) =>
-      tabState.closeAllTabs(includeEphemeral: includeEphemeral);
+  /// Closes every open tab in the main Room/Inbox scope, and optionally every
+  /// isolated TUI floating tab when [includeFloating] is true.
+  Future<void> closeAllTabs({bool includeFloating = false}) =>
+      tabState.closeAllTabs(includeFloating: includeFloating);
 
   /// Normalizes [input] (auto-qualifying a bare room node name), navigates the
   /// active tab to it — creating a tab when none is open, or always creating a
@@ -589,14 +628,21 @@ class BrowserWorkspaceController extends ChangeNotifier
 
   @override
   void dispose() {
+    if (_disposed) {
+      return;
+    }
     _disposed = true;
-    _exitCoordinator.dispose();
     proxyState.removeListener(_forwardSubState);
     tabState.removeListener(_forwardSubState);
     libraryState.removeListener(_forwardSubState);
-    proxyState.dispose();
-    tabState.dispose();
-    libraryState.dispose();
+    if (_ownsSubStates) {
+      _exitCoordinator.dispose();
+      proxyState.dispose();
+      tabState.dispose();
+      libraryState.dispose();
+    } else {
+      tabState.dispose();
+    }
     super.dispose();
   }
 }

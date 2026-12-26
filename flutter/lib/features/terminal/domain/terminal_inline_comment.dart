@@ -187,6 +187,54 @@ String formatTerminalViewerCommentsPrompt({
   return body;
 }
 
+/// Formats queued inline UI, copy, element, and screenshot comments on a web
+/// page [url] for handoff to the active terminal agent.
+String formatWebPageCommentsPrompt({
+  required String url,
+  required List<TerminalInlineComment> comments,
+  Map<String, String> uploadedScreenshotPaths = const <String, String>{},
+  String? summary,
+}) {
+  if (comments.isEmpty) {
+    return 'Inline UI comments on $url: (none)';
+  }
+  final buffer = StringBuffer()..writeln('Inline UI comments on $url:');
+  for (var i = 0; i < comments.length; i++) {
+    final item = comments[i];
+    final kindLabel = switch (item.kind) {
+      TerminalInlineCommentKind.text ||
+      TerminalInlineCommentKind.line ||
+      TerminalInlineCommentKind.hunk ||
+      TerminalInlineCommentKind.quote => 'Text',
+      TerminalInlineCommentKind.element => 'Element',
+      TerminalInlineCommentKind.screenshot => 'Screenshot',
+    };
+    final targetLabel = switch (item.kind) {
+      TerminalInlineCommentKind.text ||
+      TerminalInlineCommentKind.line ||
+      TerminalInlineCommentKind.hunk ||
+      TerminalInlineCommentKind.quote => '"${item.targetLabel}"',
+      TerminalInlineCommentKind.element ||
+      TerminalInlineCommentKind.screenshot => item.targetLabel,
+    };
+    buffer.writeln(
+      '${i + 1}. [$kindLabel] $targetLabel (${item.anchor}): ${item.comment}',
+    );
+    if (item.kind == TerminalInlineCommentKind.screenshot) {
+      final uploadedPath = uploadedScreenshotPaths[item.id];
+      if (uploadedPath != null && uploadedPath.isNotEmpty) {
+        buffer.writeln('  Image: $uploadedPath');
+      }
+    }
+  }
+  final body = buffer.toString().trimRight();
+  final trimmedSummary = summary?.trim() ?? '';
+  if (trimmedSummary.isNotEmpty) {
+    return '$body\n\n$trimmedSummary';
+  }
+  return body;
+}
+
 /// Formats queued inline comments on terminal output for handoff to the active
 /// terminal agent.
 String formatTerminalOutputCommentsPrompt({

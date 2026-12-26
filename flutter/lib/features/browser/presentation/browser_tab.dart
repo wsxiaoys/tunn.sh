@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 
 /// One open tab in the room Browser: a web-view driver plus the address the
 /// user last submitted, with a live view of the driver's navigation state.
@@ -15,8 +16,12 @@ class BrowserTab extends ChangeNotifier {
     required this.id,
     required this.driver,
     String initialUrl = '',
-    this.transient = false,
-  }) : _address = initialUrl {
+    bool commentModeEnabled = false,
+    List<TerminalInlineComment> initialComments =
+        const <TerminalInlineComment>[],
+  }) : _address = initialUrl,
+       _commentModeEnabled = commentModeEnabled,
+       _comments = List<TerminalInlineComment>.unmodifiable(initialComments) {
     driver.navigation.addListener(_onDriverChanged);
     driver.error.addListener(_onDriverChanged);
     _newTabSubscription = driver.openNewTab.listen(_onOpenNewTab);
@@ -53,11 +58,6 @@ class BrowserTab extends ChangeNotifier {
   /// The web view behind this tab.
   final BrowserWebViewDriver driver;
 
-  /// Whether this tab is transient (e.g. opened from a terminal link): it
-  /// behaves like a normal tab while [BrowserPage] is open, is never persisted
-  /// to [BrowserTabSession] storage, and is closed when leaving [BrowserPage].
-  final bool transient;
-
   StreamSubscription<String>? _newTabSubscription;
   StreamSubscription<bool>? _chromeSubscription;
 
@@ -69,6 +69,7 @@ class BrowserTab extends ChangeNotifier {
   /// address a restored tab was seeded with. It backs the address bar before
   /// the web view reports its first navigation.
   String _address;
+  String _title = '';
 
   BrowserNavigationState? get _navigation => driver.navigation.value;
 
@@ -88,8 +89,15 @@ class BrowserTab extends ChangeNotifier {
     return _address;
   }
 
-  /// The current page title, or `""` before it is known.
-  String get title => _navigation?.title ?? '';
+  /// The current page title, or `""` before it is known. Preserves the last
+  /// reported title across native platform-view detach/reattach cycles.
+  String get title {
+    final navigation = _navigation;
+    if (navigation != null) {
+      return navigation.title;
+    }
+    return _title;
+  }
 
   bool get canGoBack => _navigation?.canGoBack ?? false;
 
@@ -160,6 +168,9 @@ class BrowserTab extends ChangeNotifier {
     if (url.isEmpty) {
       return Future<void>.value();
     }
+    if (url != _address) {
+      _title = '';
+    }
     _address = url;
     notifyListeners();
     return driver.loadUrl(url);
@@ -207,6 +218,62 @@ class BrowserTab extends ChangeNotifier {
     }
     _standalone = value;
     notifyListeners();
+  }
+
+  bool _commentModeEnabled;
+
+  /// Whether the in-terminal Comment mode overlay is enabled for this tab.
+  /// Defaults to `true` for loopback dev-server links opened from TUI and
+  /// `false` for non-loopback links.
+  bool get commentModeEnabled => _commentModeEnabled;
+
+  /// Toggles Comment mode for this tab while preserving any queued [comments].
+  void setCommentModeEnabled(bool value) {
+    if (_commentModeEnabled == value) {
+      return;
+    }
+    _commentModeEnabled = value;
+    notifyListeners();
+  }
+
+  List<TerminalInlineComment> _comments;
+
+  /// Queued inline comments anchored to this tab's web page, preserved across
+  /// tab switches, Comment mode toggles, and floating/restoring.
+  List<TerminalInlineComment> get comments => _comments;
+
+  /// Number of queued inline comments for this tab.
+  int get commentCount => _comments.length;
+
+  /// Replaces the queued inline comments for this tab and notifies listeners
+  /// when the list changed.
+  void setComments(List<TerminalInlineComment> comments) {
+    final next = List<TerminalInlineComment>.unmodifiable(comments);
+    if (_commentsEqual(_comments, next)) {
+      return;
+    }
+    _comments = next;
+    notifyListeners();
+  }
+
+  static bool _commentsEqual(
+    List<TerminalInlineComment> a,
+    List<TerminalInlineComment> b,
+  ) {
+    if (a.length != b.length) {
+      return false;
+    }
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].id != b[i].id ||
+          a[i].kind != b[i].kind ||
+          a[i].targetLabel != b[i].targetLabel ||
+          a[i].anchor != b[i].anchor ||
+          a[i].comment != b[i].comment ||
+          !listEquals(a[i].screenshotBytes, b[i].screenshotBytes)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   double _pageZoom = defaultPageZoom;
@@ -305,18 +372,26 @@ class BrowserTab extends ChangeNotifier {
 
   void _onDriverChanged() {
     final navigation = _navigation;
-    if (navigation != null &&
-        !navigation.isLoading &&
-        navigation.url.isNotEmpty) {
-      // The document finished: keep the connecting state off from now on.
-      _hasRenderedContent = true;
+    final error = driver.error.value;
+    if (navigation != null && navigation.url.isNotEmpty) {
+      if (error == null) {
+        // Keep the fallback address/title in sync with live in-page navigations
+        // so reattaching a pooled native view never flashes an older URL/title.
+        _address = navigation.url;
+        if (navigation.title.isNotEmpty) {
+          _title = navigation.title;
+        }
+      }
+      if (!navigation.isLoading) {
+        // The document finished: keep the connecting state off from now on.
+        _hasRenderedContent = true;
+      }
     }
     // A navigation tick carries `estimatedProgress`, which changes far more
     // often than anything the page draws: publish it on its own notifier and
     // notify the listeners only when a discrete value moved, or every tick
     // rebuilds the whole page.
     _progress.value = progress;
-    final error = driver.error.value;
     final discrete = navigation == null
         ? null
         : (

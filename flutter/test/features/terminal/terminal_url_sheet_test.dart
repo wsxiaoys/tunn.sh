@@ -164,19 +164,19 @@ void main() {
     );
 
     testWidgets(
-      'loopback link with dev preview shows Copy secondary and Preview primary',
+      'rewritten loopback link hides External and uses unified Open primary label',
       (tester) async {
         const sheet = TerminalUrlSheet(
           url: 'http://box.tunn:5173',
           rewrittenFrom: 'http://localhost:5173',
-          preferDevPreview: true,
         );
 
         void verifyButtons() {
           expect(outlinedButtonLabeled('Copy'), findsOneWidget);
-          expect(filledButtonLabeled('Preview'), findsOneWidget);
+          expect(filledButtonLabeled('Open'), findsOneWidget);
           expect(find.text('External'), findsNothing);
-          expect(find.text('Open'), findsNothing);
+          expect(find.text('Preview'), findsNothing);
+          expect(find.text('Rewritten from http://localhost:5173'), findsOneWidget);
         }
 
         expect(
@@ -193,7 +193,7 @@ void main() {
             tester,
             sheet: sheet,
             verifyButtons: verifyButtons,
-            tapLabel: 'Preview',
+            tapLabel: 'Open',
           ),
           TerminalUrlAction.openInApp,
         );

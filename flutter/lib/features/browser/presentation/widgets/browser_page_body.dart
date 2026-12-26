@@ -92,6 +92,7 @@ class BrowserPageBody extends StatelessWidget {
       proxyUser: '',
       proxyPass: '',
       initialUrl: tab.url.isEmpty ? null : tab.url,
+      tabId: tab.id,
     );
   }
 

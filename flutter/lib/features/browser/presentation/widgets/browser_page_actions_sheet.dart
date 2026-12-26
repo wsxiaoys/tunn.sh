@@ -7,6 +7,7 @@ import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart
 enum BrowserPageAction {
   toggleStandalone,
   floatToTerminal,
+  toggleCommentMode,
   toggleRewriteHost,
   copyUrl,
   findInPage,
@@ -35,6 +36,9 @@ class BrowserPageActionsSheet extends StatelessWidget {
     this.rewriteHostEnabled = false,
     this.rewriteHostTarget,
     this.showFloatToTerminal = false,
+    this.showCommentMode = false,
+    this.commentModeEnabled = false,
+    this.commentCount = 0,
     super.key,
   });
 
@@ -75,6 +79,16 @@ class BrowserPageActionsSheet extends StatelessWidget {
   /// Whether to show the "Minimize to floating window" row (shown when opened
   /// from a terminal session).
   final bool showFloatToTerminal;
+
+  /// Whether to show the "Comment mode" toggle row (shown when opened from a
+  /// terminal session with agent comment handoff wired).
+  final bool showCommentMode;
+
+  /// Whether Comment mode is currently enabled on the active tab.
+  final bool commentModeEnabled;
+
+  /// Number of queued comments currently attached to the active tab.
+  final int commentCount;
 
   /// The zoom rendered as a whole percent, e.g. `100%`.
   String get _zoomLabel => '${(pageZoom * 100).round()}%';
@@ -150,6 +164,30 @@ class BrowserPageActionsSheet extends StatelessWidget {
                 ? () => Navigator.of(
                     context,
                   ).pop(BrowserPageAction.floatToTerminal)
+                : null,
+          ),
+        if (showCommentMode)
+          _SheetActionTile(
+            key: const ValueKey('page-action-comment-mode'),
+            enabled: canUsePage,
+            icon: Icons.chat_bubble_outline_rounded,
+            label: 'Comment mode',
+            subtitle: commentCount > 0
+                ? '$commentCount queued comment${commentCount == 1 ? '' : 's'}'
+                : 'Annotate page & send to agent',
+            trailing: Switch.adaptive(
+              key: const ValueKey('page-action-comment-mode-switch'),
+              value: canUsePage && commentModeEnabled,
+              onChanged: canUsePage
+                  ? (_) => Navigator.of(
+                      context,
+                    ).pop(BrowserPageAction.toggleCommentMode)
+                  : null,
+            ),
+            onTap: canUsePage
+                ? () => Navigator.of(
+                    context,
+                  ).pop(BrowserPageAction.toggleCommentMode)
                 : null,
           ),
         if (showRewriteHost)

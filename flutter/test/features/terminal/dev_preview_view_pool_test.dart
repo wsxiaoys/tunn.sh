@@ -231,14 +231,20 @@ void main() {
         );
         addTearDown(terminalWorkspace.dispose);
 
-        final tab1 = browserWorkspace.openEphemeralTab(
+        final tab1 = browserWorkspace.openFloatingTab(
+          nodeId: 'box',
           url: 'http://box.tunn:5173/a',
+          commentModeEnabled: true,
         );
-        final tab2 = browserWorkspace.openEphemeralTab(
+        final tab2 = browserWorkspace.openFloatingTab(
+          nodeId: 'box',
           url: 'http://box.tunn:5174/b',
+          commentModeEnabled: true,
         );
-        final tab3 = browserWorkspace.openEphemeralTab(
+        final tab3 = browserWorkspace.openFloatingTab(
+          nodeId: 'box',
           url: 'http://box.tunn:5175/c',
+          commentModeEnabled: true,
         );
 
         const comment = TerminalInlineComment(
@@ -248,45 +254,46 @@ void main() {
           anchor: 'h1.hero',
           comment: 'Tighten letter spacing',
         );
-        final item1Id = TerminalFloatingItem.idForDevPreview('box.tunn:5173');
+        final item1Id = TerminalFloatingItem.idForBrowser(tab1.id);
         terminalWorkspace.floatingWindows.floatItem(
           TerminalFloatingItem(
             id: item1Id,
             nodeId: 'box',
             path: 'http://box.tunn:5173/a',
-            title: ':5173 · box',
-            subtitle: 'http://box.tunn:5173/a',
+            title: 'box.tunn:5173',
+            subtitle: 'box.tunn:5173/a',
             floatedAt: DateTime(2026, 12, 12),
-            kind: TerminalFloatingItemKind.devPreview,
+            kind: TerminalFloatingItemKind.browser,
             previewUrl: 'http://box.tunn:5173/a',
             browserTabId: tab1.id,
-            hmrConnected: true,
+            commentModeEnabled: true,
             comments: [comment],
           ),
         );
 
-        // Hide 3 previews with cap=2 -> tab1 is LRU-released.
+        // Hide 3 tabs with cap=2 -> tab1 is LRU-released.
         await pool.markHidden(tab1.id);
         await pool.markHidden(tab2.id);
         await pool.markHidden(tab3.id);
 
         expect(released, [tab1.id]);
-        // LRU release MUST NOT close the ephemeral tab or touch float state!
-        expect(browserWorkspace.ephemeralTabCount, 3);
-        expect(browserWorkspace.ephemeralTab(tab1.id), isNotNull);
+        // LRU release MUST NOT close the floating tab or touch float state!
+        expect(browserWorkspace.tabCount, 0);
+        expect(browserWorkspace.floatingTabCount, 3);
+        expect(browserWorkspace.floatingTabById(tab1.id), isNotNull);
 
         final keptItem = terminalWorkspace.floatingWindows.findItem(
           'box',
           item1Id,
         );
         expect(keptItem, isNotNull);
-        expect(keptItem!.hmrConnected, isTrue);
+        expect(keptItem!.commentModeEnabled, isTrue);
         expect(keptItem.comments, [comment]);
 
-        // Explicit closeEphemeralTab removes the tab AND releases pooled view.
-        await browserWorkspace.closeEphemeralTab(tab2.id);
-        expect(browserWorkspace.ephemeralTabCount, 2);
-        expect(browserWorkspace.ephemeralTab(tab2.id), isNull);
+        // Explicit closeFloatingTab removes the tab AND releases pooled view.
+        await browserWorkspace.closeFloatingTab(tab2.id);
+        expect(browserWorkspace.floatingTabCount, 2);
+        expect(browserWorkspace.floatingTabById(tab2.id), isNull);
         expect(released, [tab1.id, tab2.id]);
       },
     );
@@ -313,21 +320,19 @@ void main() {
           anchor: 'button.primary',
           comment: 'Add loading spinner',
         );
-        final itemIdA = TerminalFloatingItem.idForDevPreview(
-          'node-a.tunn:5173',
-        );
+        final itemIdA = TerminalFloatingItem.idForBrowser('tab-0');
         terminalWorkspace.floatingWindows.floatItem(
           TerminalFloatingItem(
             id: itemIdA,
             nodeId: sessionA.host.id,
             path: 'http://node-a.tunn:5173/',
-            title: ':5173 · node-a',
-            subtitle: 'http://node-a.tunn:5173/',
+            title: 'node-a.tunn:5173',
+            subtitle: 'node-a.tunn:5173/',
             floatedAt: DateTime(2026, 12, 12),
-            kind: TerminalFloatingItemKind.devPreview,
+            kind: TerminalFloatingItemKind.browser,
             previewUrl: 'http://node-a.tunn:5173/',
-            browserTabId: 'ephemeral-0',
-            hmrConnected: true,
+            browserTabId: 'tab-0',
+            commentModeEnabled: true,
             comments: [commentA],
           ),
         );
@@ -340,7 +345,7 @@ void main() {
         );
         expect(afterClose, isNotNull);
         expect(afterClose!.comments, [commentA]);
-        expect(afterClose.hmrConnected, isTrue);
+        expect(afterClose.commentModeEnabled, isTrue);
 
         // closeAll() also preserves floating items unless explicitly cleared.
         await terminalWorkspace.closeAll();
@@ -356,11 +361,12 @@ void main() {
     );
 
     test(
-      'closeAllTabs(includeEphemeral: true) flushes the whole pool',
+      'closeAllTabs() preserves floating tabs while closeAllTabs(includeFloating: true) flushes the whole pool',
       () async {
+        final released = <String>[];
         var releaseAllCount = 0;
         final pool = DevPreviewViewPool(
-          releaseView: (_) async {},
+          releaseView: (id) async => released.add(id),
           releaseAllViews: () async => releaseAllCount++,
         );
         const endpoint = TunnSocksEndpoint(addr: '127.0.0.1:43210');
@@ -371,20 +377,40 @@ void main() {
         );
         addTearDown(browserWorkspace.dispose);
 
-        final tab = browserWorkspace.openEphemeralTab(
+        final roomTab = browserWorkspace.newTab(url: 'http://box.tunn:3000/');
+        final kept = browserWorkspace.openFloatingTab(
+          nodeId: 'box',
           url: 'http://box.tunn:5173/',
         );
-        await pool.markHidden(tab.id);
-        expect(pool.hiddenCount, 1);
+        final dropped = browserWorkspace.openFloatingTab(
+          nodeId: 'box',
+          url: 'http://box.tunn:5174/',
+        );
+        await pool.markHidden(roomTab.id);
+        await pool.markHidden(kept.id);
+        await pool.markHidden(dropped.id);
+        expect(pool.hiddenCount, 3);
 
+        await browserWorkspace.closeUnfloatedTabsForNode(
+          'box',
+          keepTabIds: {kept.id},
+        );
+        expect(released, [dropped.id]);
+        expect(pool.hiddenCount, 2);
+
+        // Room Close-all closes only Room tabs and keeps floating views parked.
         await browserWorkspace.closeAllTabs();
         expect(releaseAllCount, 0);
+        expect(released, [dropped.id, roomTab.id]);
+        expect(browserWorkspace.tabCount, 0);
+        expect(browserWorkspace.floatingTabCount, 1);
         expect(pool.hiddenCount, 1);
 
-        await browserWorkspace.closeAllTabs(includeEphemeral: true);
+        // Room disconnect / teardown flushes everything.
+        await browserWorkspace.closeAllTabs(includeFloating: true);
         expect(releaseAllCount, 1);
         expect(pool.hiddenCount, 0);
-        expect(browserWorkspace.ephemeralTabCount, 0);
+        expect(browserWorkspace.floatingTabCount, 0);
       },
     );
   });

@@ -456,22 +456,6 @@ void main() {
     expect(find.text('Undo'), findsNothing);
     expect(find.byType(SnackBar), findsNothing);
 
-    // Closing a transient tab via × also closes without a SnackBar.
-    browserWorkspace.newTab(
-      url: 'https://github.com/org/repo/pull/42',
-      transient: true,
-    );
-    await tester.pump();
-    await tester.tap(find.byTooltip('Tabs'));
-    await tester.pumpAndSettle();
-    expect(find.byTooltip('Close tab'), findsNWidgets(2));
-    await tester.tap(find.byTooltip('Close tab').last);
-    await tester.pumpAndSettle();
-    expect(find.byType(TabSwitcherSheet), findsNothing);
-    expect(browserWorkspace.tabCount, 1);
-    expect(browserWorkspace.activeTab?.url, 'http://b.tunn:8080');
-    expect(find.text('Undo'), findsNothing);
-    expect(find.byType(SnackBar), findsNothing);
   });
 
   testWidgets('Close all confirms with more than one tab, clears them, and exits to hub',

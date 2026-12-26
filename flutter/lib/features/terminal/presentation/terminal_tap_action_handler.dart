@@ -10,7 +10,7 @@ import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.d
 import 'package:tunn_app/features/terminal/domain/terminal_url_extractor.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_file_path_resolver.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page_deps.dart'
-    show TerminalUploadSource;
+    show TerminalOpenBrowserUrl, TerminalUploadSource;
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_sheet.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_url_sheet.dart';
@@ -60,10 +60,9 @@ Future<void> handleTerminalUrlTap({
   required BuildContext context,
   required String rawUrl,
   required String nodeName,
-  required ValueChanged<String>? onOpenBrowserUrl,
-  ValueChanged<String>? onOpenDevPreview,
+  required TerminalOpenBrowserUrl? onOpenBrowserUrl,
 }) async {
-  if (onOpenBrowserUrl == null && onOpenDevPreview == null) {
+  if (onOpenBrowserUrl == null) {
     return;
   }
   final inAppOnly = isLoopbackUrl(rawUrl);
@@ -77,8 +76,7 @@ Future<void> handleTerminalUrlTap({
       url: resolvedUrl,
       rewrittenFrom: resolvedUrl == rawUrl ? null : rawUrl,
       external: !inAppOnly,
-      preferDevPreview: inAppOnly && onOpenDevPreview != null,
-      canOpenInApp: inAppOnly || onOpenBrowserUrl != null,
+      canOpenInApp: true,
     ),
   );
   if (!context.mounted || action == null) {
@@ -86,11 +84,7 @@ Future<void> handleTerminalUrlTap({
   }
   switch (action) {
     case TerminalUrlAction.openInApp:
-      if (inAppOnly && onOpenDevPreview != null) {
-        onOpenDevPreview(resolvedUrl);
-      } else {
-        onOpenBrowserUrl?.call(resolvedUrl);
-      }
+      onOpenBrowserUrl(resolvedUrl, initialCommentMode: inAppOnly);
     case TerminalUrlAction.openExternal:
       final opened = await openExternalUrl(resolvedUrl);
       if (!opened && context.mounted) {
