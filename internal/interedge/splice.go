@@ -14,11 +14,17 @@ import (
 // and answers one Result line. Only on ResultOK does A accept the caller's
 // channel; after the two lines neither edge parses a byte.
 
+// KindExposeHTTP is the Open.Kind used to forward a public expose HTTP/WS/SSE
+// request from the ingress edge to the edge holding the active expose route
+// (Target carries the normalized host label).
+const KindExposeHTTP = "expose-http"
+
 // Open is the first line A writes on a splice stream: which node, for which
-// caller, in which room, and the stream kind (e.g. proto.StreamSSH).
+// caller, in which room, and the stream kind (e.g. proto.StreamSSH or
+// KindExposeHTTP).
 type Open struct {
 	Room   string `json:"room"`
-	Target string `json:"target"` // the node's member key
+	Target string `json:"target"` // the node's member key, or host label for KindExposeHTTP
 	Kind   string `json:"kind"`
 	Caller string `json:"caller"` // the caller's member key, re-checked by B
 }

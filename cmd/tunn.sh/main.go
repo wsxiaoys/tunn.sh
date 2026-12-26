@@ -55,8 +55,9 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 		edgeAddr   = fs.String("edge-addr", "", `this edge's private inter-edge HOST:PORT, bound and advertised verbatim, or "auto" for this host's single ULA IPv6 address (fc00::/7) on :7443; never a wildcard, needs TUNN_REDIS_URL ("" = no listener)`)
 		edgeRegion = fs.String("edge-region", "", `this edge's region, shown on the nodes whose tunnel it holds, e.g. "sin"; used with TUNN_REDIS_URL only ("" = none shown)`)
 
-		stunAddr    = fs.String("stun-addr", "", `UDP address of the optional STUN server for the direct path, e.g. "203.0.113.7:3478" ("" = off)`)
-		metricsAddr = fs.String("metrics-addr", getenv("TUNN_METRICS_ADDR"), `HTTP listen address for Prometheus /metrics (env: TUNN_METRICS_ADDR; "" = off)`)
+		stunAddr     = fs.String("stun-addr", "", `UDP address of the optional STUN server for the direct path, e.g. "203.0.113.7:3478" ("" = off)`)
+		metricsAddr  = fs.String("metrics-addr", getenv("TUNN_METRICS_ADDR"), `HTTP listen address for Prometheus /metrics (env: TUNN_METRICS_ADDR; "" = off)`)
+		exposeDomain = fs.String("expose-domain", getenv("TUNN_EXPOSE_DOMAIN"), `dedicated public domain for ssh -R web expose, e.g. "expose.example.com" (env: TUNN_EXPOSE_DOMAIN; "" = off)`)
 
 		nodeRate    = fs.Int("node-rate", mesh.DefaultNodeRate, fmt.Sprintf("bytes per second a node's relayed data streams (ssh -J) may move in aggregate, both directions together, after a %d byte burst (0 = no limit)", mesh.DefaultNodeBurst))
 		showVersion = fs.Bool("version", false, "print build version and exit")
@@ -152,6 +153,7 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 		NodeRate:         *nodeRate,
 		STUNAddr:         *stunAddr,
 		MetricsAddr:      *metricsAddr,
+		ExposeDomain:     strings.Trim(strings.ToLower(strings.TrimSpace(*exposeDomain)), "."),
 	}, nil
 }
 
@@ -283,6 +285,9 @@ func main() {
 	}
 	if srv.Metrics != nil {
 		attrs = append(attrs, "metrics_addr", cfg.MetricsAddr)
+	}
+	if srv.ExposeDomain != "" {
+		attrs = append(attrs, "expose_domain", srv.ExposeDomain)
 	}
 	slog.Info("tunn.sh listening", attrs...)
 	if srv.Web != nil {

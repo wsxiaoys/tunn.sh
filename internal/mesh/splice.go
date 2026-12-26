@@ -393,9 +393,17 @@ func (m *Mesh) ServeSplice(st *yamux.Stream, peer string) {
 		abort(st)
 		return
 	}
+	m.ServeSpliceOpen(st, peer, open)
+}
+
+// ServeSpliceOpen serves a splice stream whose Open header has already been
+// read by the caller (e.g., an inter-edge listener demultiplexing node splices
+// from expose HTTP forwarding).
+func (m *Mesh) ServeSpliceOpen(st *yamux.Stream, peer string, open interedge.Open) {
 	n, name, result := m.spliceCheck(open)
 	var ns io.ReadWriteCloser
 	if result == interedge.ResultOK {
+		var err error
 		if ns, err = m.openNode(n, open.Kind, nil); err != nil {
 			if errors.Is(err, ErrTooManyStreams) {
 				result = interedge.ResultTooManyStreams

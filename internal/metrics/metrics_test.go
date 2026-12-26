@@ -19,6 +19,7 @@ func TestNilMetricsIsSafe(t *testing.T) {
 	var m *Metrics
 
 	m.RegisterGauges(func() float64 { return 1 }, func() float64 { return 2 })
+	m.RegisterExposeGauge(func() float64 { return 4 })
 	m.IncSSHConnRejected("sshlimit")
 	m.IncSSHConnsActive("tcp22")
 	m.DecSSHConnsActive("tcp22")
@@ -32,6 +33,9 @@ func TestNilMetricsIsSafe(t *testing.T) {
 	m.IncRelayThrottled()
 	m.IncSignal("resolve", "ok")
 	m.IncPush("ios", "alert", "ok")
+	m.IncExposeRequest(200)
+	m.IncExposeRejected("auth")
+	m.AddExposeBytes(256)
 
 	if m.RedisHook() != nil {
 		t.Fatalf("nil Metrics.RedisHook() != nil")
@@ -57,6 +61,7 @@ func TestRegistryIsolationAndEdgeRegionLabel(t *testing.T) {
 	}
 
 	m1.RegisterGauges(func() float64 { return 3 }, func() float64 { return 5 })
+	m1.RegisterExposeGauge(func() float64 { return 2 })
 	m1.IncSSHConnRejected("sshlimit")
 	m1.IncRoomCreate("ok")
 	m1.IncPairAttempt("invalid")
@@ -71,6 +76,15 @@ func TestRegistryIsolationAndEdgeRegionLabel(t *testing.T) {
 	m1.IncPush("iOS", "alert", "ok")
 	m1.IncPush("Android", "dismiss", "bad_token")
 	m1.IncPush("web", "live", "error")
+	m1.IncExposeRequest(101)
+	m1.IncExposeRequest(200)
+	m1.IncExposeRequest(404)
+	m1.IncExposeRequest(502)
+	m1.IncExposeRejected("auth")
+	m1.IncExposeRejected("conflict")
+	m1.AddExposeBytes(1024)
+	m1.AddExposeBytes(0)
+	m1.AddExposeBytes(-5)
 
 	// m2 should remain independent.
 	m2.IncRoomCreate("error")
@@ -99,6 +113,14 @@ func TestRegistryIsolationAndEdgeRegionLabel(t *testing.T) {
 		`tunn_push_total{edge_region="sin",kind="alert",platform="ios",result="ok"} 1`,
 		`tunn_push_total{edge_region="sin",kind="dismiss",platform="android",result="bad_token"} 1`,
 		`tunn_push_total{edge_region="sin",kind="live",platform="unknown",result="error"} 1`,
+		`tunn_expose_sessions{edge_region="sin"} 2`,
+		`tunn_expose_requests_total{edge_region="sin",status="1xx"} 1`,
+		`tunn_expose_requests_total{edge_region="sin",status="2xx"} 1`,
+		`tunn_expose_requests_total{edge_region="sin",status="4xx"} 1`,
+		`tunn_expose_requests_total{edge_region="sin",status="5xx"} 1`,
+		`tunn_expose_rejected_total{edge_region="sin",reason="auth"} 1`,
+		`tunn_expose_rejected_total{edge_region="sin",reason="conflict"} 1`,
+		`tunn_expose_bytes_total{edge_region="sin"} 1024`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("metrics output missing %q\nbody:\n%s", want, body)
