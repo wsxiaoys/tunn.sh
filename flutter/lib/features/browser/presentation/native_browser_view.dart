@@ -191,8 +191,6 @@ abstract interface class BrowserWebViewDriver {
   Future<void> updateProxy({
     required String host,
     required int port,
-    required String user,
-    required String password,
   });
 
   /// Evaluates [script] in the page's JavaScript context and returns the
@@ -445,8 +443,6 @@ class NativeBrowserController implements BrowserWebViewDriver {
   Future<void> updateProxy({
     required String host,
     required int port,
-    required String user,
-    required String password,
   }) async {
     final hostApi = _hostApi;
     if (hostApi == null) return;
@@ -454,8 +450,6 @@ class NativeBrowserController implements BrowserWebViewDriver {
       BridgeBrowserProxyConfig(
         host: host,
         port: port,
-        user: user,
-        password: password,
       ),
     );
   }
@@ -575,7 +569,7 @@ class _NativeBrowserFlutterApiHandler implements TunnBrowserFlutterApi {
 }
 
 /// Embeds the native WebView platform view, configured to route through the
-/// room's SOCKS5 proxy ([proxyHost]:[proxyPort] with [proxyUser]/[proxyPass]).
+/// room's loopback SOCKS5 proxy ([proxyHost]:[proxyPort]).
 ///
 /// It renders a `UiKitView` on iOS and an `AndroidView` on Android; on any
 /// other platform it renders a placeholder, so a widget test (or a desktop
@@ -586,8 +580,6 @@ class NativeBrowserView extends StatefulWidget {
     required this.controller,
     required this.proxyHost,
     required this.proxyPort,
-    required this.proxyUser,
-    required this.proxyPass,
     this.initialUrl,
     this.tabId,
     this.isIOS,
@@ -602,12 +594,6 @@ class NativeBrowserView extends StatefulWidget {
 
   /// The proxy's loopback port.
   final int proxyPort;
-
-  /// The proxy's per-run username.
-  final String proxyUser;
-
-  /// The proxy's per-run password.
-  final String proxyPass;
 
   /// A URL to load as soon as the view exists (the native side loads it), or
   /// null to leave the view blank.
@@ -665,8 +651,6 @@ class _NativeBrowserViewState extends State<NativeBrowserView> {
       final params = <String, Object?>{
         'proxyHost': widget.proxyHost,
         'proxyPort': widget.proxyPort,
-        'proxyUser': widget.proxyUser,
-        'proxyPass': widget.proxyPass,
         if (widget.initialUrl != null) 'initialUrl': widget.initialUrl,
         if (stableTabId != null && stableTabId.isNotEmpty) 'tabId': stableTabId,
       };

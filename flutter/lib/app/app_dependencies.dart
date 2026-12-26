@@ -239,7 +239,7 @@ class AppDependencies {
     final networkConnectivity = NativeNetworkConnectivity(
       onInterfacesChanged: dialLibrary?.setNetworkInterfaces,
     );
-    if (dialLibrary != null) {
+    if (dialLibrary != null && defaultTargetPlatform == TargetPlatform.android) {
       networkConnectivity.startInterfaceSync();
     }
     disposers.add(() => unawaited(networkConnectivity.dispose()));

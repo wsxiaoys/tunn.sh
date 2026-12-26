@@ -49,7 +49,6 @@ class BridgeVpnStartConfig {
     required this.nodes,
     required this.exitNode,
     required this.routePolicy,
-    required this.upstreamDns,
     required this.rewriteHosts,
   });
 
@@ -60,7 +59,6 @@ class BridgeVpnStartConfig {
   final List<BridgeVpnNode> nodes;
   final String exitNode;
   final String routePolicy;
-  final String upstreamDns;
   final List<String> rewriteHosts;
 }
 

@@ -183,7 +183,6 @@ class BridgeVpnStartConfig {
     required this.nodes,
     required this.exitNode,
     required this.routePolicy,
-    required this.upstreamDns,
     required this.rewriteHosts,
   });
 
@@ -201,8 +200,6 @@ class BridgeVpnStartConfig {
 
   String routePolicy;
 
-  String upstreamDns;
-
   List<String> rewriteHosts;
 
   List<Object?> _toList() {
@@ -214,7 +211,6 @@ class BridgeVpnStartConfig {
       nodes,
       exitNode,
       routePolicy,
-      upstreamDns,
       rewriteHosts,
     ];
   }
@@ -232,8 +228,7 @@ class BridgeVpnStartConfig {
       nodes: (result[4]! as List<Object?>).cast<BridgeVpnNode>(),
       exitNode: result[5]! as String,
       routePolicy: result[6]! as String,
-      upstreamDns: result[7]! as String,
-      rewriteHosts: (result[8]! as List<Object?>).cast<String>(),
+      rewriteHosts: (result[7]! as List<Object?>).cast<String>(),
     );
   }
 
@@ -246,7 +241,7 @@ class BridgeVpnStartConfig {
     if (identical(this, other)) {
       return true;
     }
-    return _deepEquals(relay, other.relay) && _deepEquals(user, other.user) && _deepEquals(keyPem, other.keyPem) && _deepEquals(hostKeyLine, other.hostKeyLine) && _deepEquals(nodes, other.nodes) && _deepEquals(exitNode, other.exitNode) && _deepEquals(routePolicy, other.routePolicy) && _deepEquals(upstreamDns, other.upstreamDns) && _deepEquals(rewriteHosts, other.rewriteHosts);
+    return _deepEquals(relay, other.relay) && _deepEquals(user, other.user) && _deepEquals(keyPem, other.keyPem) && _deepEquals(hostKeyLine, other.hostKeyLine) && _deepEquals(nodes, other.nodes) && _deepEquals(exitNode, other.exitNode) && _deepEquals(routePolicy, other.routePolicy) && _deepEquals(rewriteHosts, other.rewriteHosts);
   }
 
   @override
@@ -255,7 +250,7 @@ class BridgeVpnStartConfig {
 
   @override
   String toString() {
-    return 'BridgeVpnStartConfig(relay: $relay, user: $user, keyPem: $keyPem, hostKeyLine: $hostKeyLine, nodes: $nodes, exitNode: $exitNode, routePolicy: $routePolicy, upstreamDns: $upstreamDns, rewriteHosts: $rewriteHosts)';
+    return 'BridgeVpnStartConfig(relay: $relay, user: $user, keyPem: $keyPem, hostKeyLine: $hostKeyLine, nodes: $nodes, exitNode: $exitNode, routePolicy: $routePolicy, rewriteHosts: $rewriteHosts)';
   }
 }
 

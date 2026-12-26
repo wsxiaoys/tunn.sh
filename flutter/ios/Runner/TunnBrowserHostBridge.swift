@@ -206,9 +206,7 @@ extension TunnBrowserPlatformView {
     // takes effect on the next navigation (or reload).
     guard let proxyConfig = BrowserProxyConfig.socksProxy(
       host: proxy.host,
-      portNumber: Int(proxy.port),
-      user: proxy.user,
-      password: proxy.password
+      portNumber: Int(proxy.port)
     ) else {
       throw BrowserBridgeError(
         code: "bad-proxy",

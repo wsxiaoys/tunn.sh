@@ -222,7 +222,6 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
     let hostKeyLine = config.hostKeyLine
     let exitNode = config.exitNode
     let routePolicy = config.routePolicy
-    let upstreamDNS = config.upstreamDns
     let nodesJSON = TunnVpnBridgeState.encodeNodesJSON(config.nodes)
     let rewriteHosts = config.rewriteHosts
 
@@ -246,7 +245,6 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
       nodesJSON: nodesJSON,
       exitNode: exitNode,
       routePolicy: routePolicy,
-      upstreamDNS: upstreamDNS,
       rewriteHosts: rewriteHosts
     )
 

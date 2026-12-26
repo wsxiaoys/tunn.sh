@@ -100,14 +100,8 @@ private class TunnBrowserPlatformView(
 
     private val tabId: String? = (params["tabId"] as? String)?.takeIf { it.isNotEmpty() }
 
-    override var proxyHost: String = (params["proxyHost"] as? String).orEmpty()
-        private set
-    override var proxyPort: Int = (params["proxyPort"] as? Number)?.toInt() ?: 0
-        private set
-    override var proxyUser: String = (params["proxyUser"] as? String).orEmpty()
-        private set
-    override var proxyPass: String = (params["proxyPass"] as? String).orEmpty()
-        private set
+    private var proxyHost: String = (params["proxyHost"] as? String).orEmpty()
+    private var proxyPort: Int = (params["proxyPort"] as? Number)?.toInt() ?: 0
 
     private var lastScrollY: Int = 0
     private var chromeCollapsed: Boolean = false
@@ -124,7 +118,6 @@ private class TunnBrowserPlatformView(
     private var pendingLoadUrl: String? = null
     private var lastRequestedUrl: String? = null
 
-    override var consecutiveProxyAuthFailures: Int = 0
     private var consecutiveRenderReloads: Int = 0
     private var lastRenderReloadElapsedMs: Long = 0L
 
@@ -323,7 +316,6 @@ private class TunnBrowserPlatformView(
 
     override fun onMainFramePageStarted(url: String?) {
         mainFrameLoadFailed = false
-        consecutiveProxyAuthFailures = 0
         isLoadingPage = true
         currentProgress = 0.1
         recordLastUrl(url)
@@ -336,7 +328,6 @@ private class TunnBrowserPlatformView(
         isLoadingPage = false
         currentProgress = 1.0
         swipeRefreshLayout.isRefreshing = false
-        consecutiveProxyAuthFailures = 0
         recordLastUrl(url)
         if (!mainFrameLoadFailed) {
             consecutiveRenderReloads = 0
@@ -422,9 +413,6 @@ private class TunnBrowserPlatformView(
     override fun updateProxyConfig(proxy: BridgeBrowserProxyConfig, onDone: () -> Unit) {
         proxyHost = proxy.host
         proxyPort = proxy.port.toInt()
-        proxyUser = proxy.user
-        proxyPass = proxy.password
-        consecutiveProxyAuthFailures = 0
         proxyReady = false
         applyProxy(onDone)
     }
@@ -459,7 +447,6 @@ private class TunnBrowserPlatformView(
         lastScrollY = 0
         chromeCollapsed = false
         mainFrameLoadFailed = false
-        consecutiveProxyAuthFailures = 0
 
         val fresh = createWebView()
         installClients(fresh)

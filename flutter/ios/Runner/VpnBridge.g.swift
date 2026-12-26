@@ -254,7 +254,6 @@ struct BridgeVpnStartConfig: Hashable, CustomStringConvertible {
   var nodes: [BridgeVpnNode]
   var exitNode: String
   var routePolicy: String
-  var upstreamDns: String
   var rewriteHosts: [String]
 
 
@@ -267,8 +266,7 @@ struct BridgeVpnStartConfig: Hashable, CustomStringConvertible {
     let nodes = pigeonVar_list[4] as! [BridgeVpnNode]
     let exitNode = pigeonVar_list[5] as! String
     let routePolicy = pigeonVar_list[6] as! String
-    let upstreamDns = pigeonVar_list[7] as! String
-    let rewriteHosts = pigeonVar_list[8] as! [String]
+    let rewriteHosts = pigeonVar_list[7] as! [String]
 
     return BridgeVpnStartConfig(
       relay: relay,
@@ -278,7 +276,6 @@ struct BridgeVpnStartConfig: Hashable, CustomStringConvertible {
       nodes: nodes,
       exitNode: exitNode,
       routePolicy: routePolicy,
-      upstreamDns: upstreamDns,
       rewriteHosts: rewriteHosts
     )
   }
@@ -291,7 +288,6 @@ struct BridgeVpnStartConfig: Hashable, CustomStringConvertible {
       nodes,
       exitNode,
       routePolicy,
-      upstreamDns,
       rewriteHosts,
     ]
   }
@@ -299,7 +295,7 @@ struct BridgeVpnStartConfig: Hashable, CustomStringConvertible {
     if Swift.type(of: lhs) != Swift.type(of: rhs) {
       return false
     }
-    return VpnBridgePigeonInternal.deepEquals(lhs.relay, rhs.relay) && VpnBridgePigeonInternal.deepEquals(lhs.user, rhs.user) && VpnBridgePigeonInternal.deepEquals(lhs.keyPem, rhs.keyPem) && VpnBridgePigeonInternal.deepEquals(lhs.hostKeyLine, rhs.hostKeyLine) && VpnBridgePigeonInternal.deepEquals(lhs.nodes, rhs.nodes) && VpnBridgePigeonInternal.deepEquals(lhs.exitNode, rhs.exitNode) && VpnBridgePigeonInternal.deepEquals(lhs.routePolicy, rhs.routePolicy) && VpnBridgePigeonInternal.deepEquals(lhs.upstreamDns, rhs.upstreamDns) && VpnBridgePigeonInternal.deepEquals(lhs.rewriteHosts, rhs.rewriteHosts)
+    return VpnBridgePigeonInternal.deepEquals(lhs.relay, rhs.relay) && VpnBridgePigeonInternal.deepEquals(lhs.user, rhs.user) && VpnBridgePigeonInternal.deepEquals(lhs.keyPem, rhs.keyPem) && VpnBridgePigeonInternal.deepEquals(lhs.hostKeyLine, rhs.hostKeyLine) && VpnBridgePigeonInternal.deepEquals(lhs.nodes, rhs.nodes) && VpnBridgePigeonInternal.deepEquals(lhs.exitNode, rhs.exitNode) && VpnBridgePigeonInternal.deepEquals(lhs.routePolicy, rhs.routePolicy) && VpnBridgePigeonInternal.deepEquals(lhs.rewriteHosts, rhs.rewriteHosts)
   }
 
   func hash(into hasher: inout Hasher) {
@@ -311,12 +307,11 @@ struct BridgeVpnStartConfig: Hashable, CustomStringConvertible {
     VpnBridgePigeonInternal.deepHash(value: nodes, hasher: &hasher)
     VpnBridgePigeonInternal.deepHash(value: exitNode, hasher: &hasher)
     VpnBridgePigeonInternal.deepHash(value: routePolicy, hasher: &hasher)
-    VpnBridgePigeonInternal.deepHash(value: upstreamDns, hasher: &hasher)
     VpnBridgePigeonInternal.deepHash(value: rewriteHosts, hasher: &hasher)
   }
 
   public var description: String {
-    return "BridgeVpnStartConfig(relay: \(String(describing: relay)), user: \(String(describing: user)), keyPem: \(String(describing: keyPem)), hostKeyLine: \(String(describing: hostKeyLine)), nodes: \(String(describing: nodes)), exitNode: \(String(describing: exitNode)), routePolicy: \(String(describing: routePolicy)), upstreamDns: \(String(describing: upstreamDns)), rewriteHosts: \(String(describing: rewriteHosts)))"
+    return "BridgeVpnStartConfig(relay: \(String(describing: relay)), user: \(String(describing: user)), keyPem: \(String(describing: keyPem)), hostKeyLine: \(String(describing: hostKeyLine)), nodes: \(String(describing: nodes)), exitNode: \(String(describing: exitNode)), routePolicy: \(String(describing: routePolicy)), rewriteHosts: \(String(describing: rewriteHosts)))"
   }
 }
 

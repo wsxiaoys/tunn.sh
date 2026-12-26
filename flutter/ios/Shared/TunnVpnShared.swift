@@ -506,7 +506,6 @@ struct TunnVpnStartConfig: Codable, Equatable {
   let nodesJSON: String
   let exitNode: String
   let routePolicy: String
-  let upstreamDNS: String
   let rewriteHosts: [String]
 
   init(
@@ -517,7 +516,6 @@ struct TunnVpnStartConfig: Codable, Equatable {
     nodesJSON: String,
     exitNode: String,
     routePolicy: String,
-    upstreamDNS: String,
     rewriteHosts: [String] = []
   ) {
     self.launchID = launchID
@@ -527,7 +525,6 @@ struct TunnVpnStartConfig: Codable, Equatable {
     self.nodesJSON = nodesJSON
     self.exitNode = exitNode
     self.routePolicy = routePolicy
-    self.upstreamDNS = upstreamDNS
     self.rewriteHosts = rewriteHosts
   }
 
@@ -540,7 +537,6 @@ struct TunnVpnStartConfig: Codable, Equatable {
     self.nodesJSON = try container.decode(String.self, forKey: .nodesJSON)
     self.exitNode = try container.decode(String.self, forKey: .exitNode)
     self.routePolicy = try container.decode(String.self, forKey: .routePolicy)
-    self.upstreamDNS = try container.decode(String.self, forKey: .upstreamDNS)
     self.rewriteHosts = try container.decodeIfPresent([String].self, forKey: .rewriteHosts) ?? []
   }
 }

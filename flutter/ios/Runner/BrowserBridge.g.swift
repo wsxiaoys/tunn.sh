@@ -337,49 +337,39 @@ struct BridgeBrowserFindResult: Hashable, CustomStringConvertible {
 struct BridgeBrowserProxyConfig: Hashable, CustomStringConvertible {
   var host: String
   var port: Int64
-  var user: String
-  var password: String
 
 
   // swift-format-ignore: AlwaysUseLowerCamelCase
   static func fromList(_ pigeonVar_list: [Any?]) -> BridgeBrowserProxyConfig? {
     let host = pigeonVar_list[0] as! String
     let port = pigeonVar_list[1] as! Int64
-    let user = pigeonVar_list[2] as! String
-    let password = pigeonVar_list[3] as! String
 
     return BridgeBrowserProxyConfig(
       host: host,
-      port: port,
-      user: user,
-      password: password
+      port: port
     )
   }
   func toList() -> [Any?] {
     return [
       host,
       port,
-      user,
-      password,
     ]
   }
   static func == (lhs: BridgeBrowserProxyConfig, rhs: BridgeBrowserProxyConfig) -> Bool {
     if Swift.type(of: lhs) != Swift.type(of: rhs) {
       return false
     }
-    return BrowserBridgePigeonInternal.deepEquals(lhs.host, rhs.host) && BrowserBridgePigeonInternal.deepEquals(lhs.port, rhs.port) && BrowserBridgePigeonInternal.deepEquals(lhs.user, rhs.user) && BrowserBridgePigeonInternal.deepEquals(lhs.password, rhs.password)
+    return BrowserBridgePigeonInternal.deepEquals(lhs.host, rhs.host) && BrowserBridgePigeonInternal.deepEquals(lhs.port, rhs.port)
   }
 
   func hash(into hasher: inout Hasher) {
     hasher.combine("BridgeBrowserProxyConfig")
     BrowserBridgePigeonInternal.deepHash(value: host, hasher: &hasher)
     BrowserBridgePigeonInternal.deepHash(value: port, hasher: &hasher)
-    BrowserBridgePigeonInternal.deepHash(value: user, hasher: &hasher)
-    BrowserBridgePigeonInternal.deepHash(value: password, hasher: &hasher)
   }
 
   public var description: String {
-    return "BridgeBrowserProxyConfig(host: \(String(describing: host)), port: \(String(describing: port)), user: \(String(describing: user)), password: \(String(describing: password)))"
+    return "BridgeBrowserProxyConfig(host: \(String(describing: host)), port: \(String(describing: port)))"
   }
 }
 

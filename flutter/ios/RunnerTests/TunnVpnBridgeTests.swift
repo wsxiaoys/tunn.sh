@@ -126,11 +126,11 @@ private final class FakePacketTunnelEngine: TunnPacketTunnelEngine {
   }
 
   var calls: [Call] = []
-  var setExitReply = #"{"ok":true,"node":"london","status":"relayed"}"#
+  var setExitReply = #"{"ok":true,"node":"london","status":"peer-relay"}"#
   var setRoutePolicyReply = #"{"ok":true,"policy":"bypass:86"}"#
   var setRewriteHostsReply = #"{"ok":true}"#
   var updateNodesReply = #"{"ok":true}"#
-  var statusReply = #"{"ok":true,"node":"tokyo","status":"direct_wan","policy":"all"}"#
+  var statusReply = #"{"ok":true,"node":"tokyo","status":"direct-wan","policy":"all"}"#
   var defaultInterfaceHistory: [(String, UInt32)] = []
   var debugLogConfigHistory: [(String, Bool)] = []
   var clearDebugLogCount: Int = 0
@@ -213,7 +213,6 @@ final class TunnVpnBridgeTests: XCTestCase {
       nodes: [BridgeVpnNode(name: "tokyo", hostKey: "ssh-ed25519 BBBB")],
       exitNode: exitNode,
       routePolicy: routePolicy,
-      upstreamDns: "1.1.1.1:53",
       rewriteHosts: rewriteHosts
     )
   }
@@ -439,7 +438,7 @@ final class TunnVpnBridgeTests: XCTestCase {
         let resp = TunnVpnIpcResponse(
           ok: true,
           node: node,
-          status: node.isEmpty ? "" : "relayed"
+          status: node.isEmpty ? "" : "peer-relay"
         )
         reply(try? JSONEncoder().encode(resp))
       default:
@@ -449,7 +448,7 @@ final class TunnVpnBridgeTests: XCTestCase {
 
     let exitSnap = try await bridge.setExit(nodeName: "london")
     XCTAssertEqual(exitSnap.exitNode, "london")
-    XCTAssertEqual(exitSnap.exitStatus, "relayed")
+    XCTAssertEqual(exitSnap.exitStatus, "peer-relay")
 
     let directSnap = try await bridge.setExit(nodeName: "")
     XCTAssertNil(directSnap.exitNode)
@@ -765,7 +764,7 @@ final class TunnVpnBridgeTests: XCTestCase {
     )
     XCTAssertTrue(statusResp.ok)
     XCTAssertEqual(statusResp.node, "tokyo")
-    XCTAssertEqual(statusResp.status, "direct_wan")
+    XCTAssertEqual(statusResp.status, "direct-wan")
     XCTAssertEqual(statusResp.policy, "all")
 
     let exitResp = controller.handleAppMessageData(
@@ -773,7 +772,7 @@ final class TunnVpnBridgeTests: XCTestCase {
     )
     XCTAssertTrue(exitResp.ok)
     XCTAssertEqual(exitResp.node, "london")
-    XCTAssertEqual(exitResp.status, "relayed")
+    XCTAssertEqual(exitResp.status, "peer-relay")
 
     let policyResp = controller.handleAppMessageData(
       try JSONEncoder().encode(TunnVpnIpcRequest(cmd: .setRoutePolicy, policy: "bypass:86"))
@@ -1130,7 +1129,7 @@ final class TunnVpnBridgeTests: XCTestCase {
     manager.fakeSession.ipcHandler = { req, reply in
       XCTAssertEqual(req.cmd, .setExit)
       let data = try? JSONEncoder().encode(
-        TunnVpnIpcResponse(ok: true, node: "london", status: "relayed")
+        TunnVpnIpcResponse(ok: true, node: "london", status: "peer-relay")
       )
       pendingSetExitReply = {
         reply(data)
@@ -1247,7 +1246,7 @@ final class TunnVpnBridgeTests: XCTestCase {
       .invalid, .disconnected, .connecting, .connected, .reasserting, .disconnecting,
     ]
     let nodes = ["", "tokyo", "london", "paris", "  tokyo  "]
-    let exitStatuses = ["", "direct", "direct-wan", "peer-relay", "relayed", "idle"]
+    let exitStatuses = ["", "direct", "direct-wan", "peer-relay", "UDP blocked", "idle"]
     let policies = ["", "all", "bypass:86", "only:86"]
     let launchIDs = ["launch-a", "launch-b", "launch-c"]
 
@@ -1430,7 +1429,7 @@ final class TunnVpnBridgeTests: XCTestCase {
       .invalid, .disconnected, .connecting, .connected, .reasserting, .disconnecting,
     ]
     let nodes = ["", "tokyo", "london"]
-    let exitStatuses = ["", "direct-wan", "peer-relay", "relayed"]
+    let exitStatuses = ["", "direct-wan", "peer-relay", "UDP blocked"]
     let launchIDs = ["launch-1", "launch-2"]
 
     for seed in UInt64(1)...UInt64(100) {
@@ -1454,7 +1453,7 @@ final class TunnVpnBridgeTests: XCTestCase {
           resp = TunnVpnIpcResponse(ok: true, node: "tokyo", status: "direct-wan", policy: "all")
         case .setExit:
           let n = req.node ?? ""
-          resp = TunnVpnIpcResponse(ok: true, node: n, status: n.isEmpty ? "" : "relayed")
+          resp = TunnVpnIpcResponse(ok: true, node: n, status: n.isEmpty ? "" : "peer-relay")
         default:
           resp = TunnVpnIpcResponse(ok: true)
         }
@@ -1798,10 +1797,10 @@ final class TunnVpnBridgeTests: XCTestCase {
           let returnError = rng.nextInt(4) == 0
           engine.setExitReply = returnError
             ? #"{"error":"exit-err"}"#
-            : #"{"ok":true,"node":"london","status":"relayed"}"#
+            : #"{"ok":true,"node":"london","status":"peer-relay"}"#
           engine.statusReply = returnError
             ? #"{"error":"status-err"}"#
-            : #"{"ok":true,"node":"tokyo","status":"direct_wan","policy":"all"}"#
+            : #"{"ok":true,"node":"tokyo","status":"direct-wan","policy":"all"}"#
           engine.setRoutePolicyReply = returnError
             ? #"{"error":"policy-err"}"#
             : #"{"ok":true,"policy":"bypass:86"}"#
@@ -1828,6 +1827,147 @@ final class TunnVpnBridgeTests: XCTestCase {
             XCTAssertEqual(engine.calls.count, prevCalls, "seed=\(seed) tunnel cmd when tunID==nil must not call engine \(trace)")
           }
         }
+      }
+    }
+  }
+
+  // MARK: - Go FFI Golden Contract (testdata/contracts/tun_ffi.json)
+
+  private func tunFFIContractURL() -> URL {
+    let testFileURL = URL(fileURLWithPath: #filePath)
+    return testFileURL
+      .deletingLastPathComponent() // RunnerTests
+      .deletingLastPathComponent() // ios
+      .deletingLastPathComponent() // flutter
+      .deletingLastPathComponent() // repo root
+      .appendingPathComponent("testdata/contracts/tun_ffi.json")
+  }
+
+  func testTunFfiGoldenContractMatchesPacketTunnelController() throws {
+    let data = try Data(contentsOf: tunFFIContractURL())
+    let doc = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: data) as? [String: Any],
+      "testdata/contracts/tun_ffi.json must decode as a JSON object"
+    )
+    XCTAssertEqual(doc["contract"] as? String, "tun_ffi")
+
+    let validStatuses = Set(try XCTUnwrap(doc["valid_exit_statuses"] as? [String]))
+    XCTAssertTrue(validStatuses.contains("direct-wan"))
+    XCTAssertTrue(validStatuses.contains("peer-relay"))
+    XCTAssertTrue(validStatuses.contains("direct"))
+    XCTAssertTrue(validStatuses.contains("idle"))
+    XCTAssertTrue(validStatuses.contains("UDP blocked"))
+
+    func wireJSONString(_ row: [String: Any]) throws -> (String, [String: Any]) {
+      let wireObj = try XCTUnwrap(row["wire"] as? [String: Any])
+      let wireData = try JSONSerialization.data(withJSONObject: wireObj)
+      let wireStr = try XCTUnwrap(String(data: wireData, encoding: .utf8))
+      return (wireStr, wireObj)
+    }
+
+    // 1. start replies (parsed by PacketTunnelProvider via TunnPacketTunnelController.parseJSONDict)
+    let startRows = try XCTUnwrap(doc["start"] as? [[String: Any]])
+    XCTAssertGreaterThanOrEqual(startRows.count, 3)
+    for row in startRows {
+      let name = row["name"] as? String ?? ""
+      let expectOK = try XCTUnwrap(row["expect_ok"] as? Bool)
+      let (wireStr, wireObj) = try wireJSONString(row)
+      let parsed = TunnPacketTunnelController.parseJSONDict(wireStr)
+      if expectOK {
+        XCTAssertNil(parsed["error"], "start/\(name)")
+        XCTAssertEqual(parsed["id"] as? String, wireObj["id"] as? String, "start/\(name)")
+        XCTAssertEqual(parsed["node"] as? String, wireObj["node"] as? String, "start/\(name)")
+        let status = try XCTUnwrap(parsed["status"] as? String, "start/\(name)")
+        XCTAssertEqual(status, wireObj["status"] as? String, "start/\(name)")
+        XCTAssertTrue(validStatuses.contains(status), "start/\(name) status \(status)")
+      } else {
+        XCTAssertEqual(parsed["error"] as? String, wireObj["error"] as? String, "start/\(name)")
+      }
+    }
+
+    let engine = FakePacketTunnelEngine()
+    let controller = TunnPacketTunnelController(engine: engine)
+    controller.activateTunnel(id: "tun-contract", initialInterfaceIndex: nil)
+
+    // 2. set_exit replies
+    let setExitRows = try XCTUnwrap(doc["set_exit"] as? [[String: Any]])
+    XCTAssertGreaterThanOrEqual(setExitRows.count, 3)
+    for row in setExitRows {
+      let name = row["name"] as? String ?? ""
+      let expectOK = try XCTUnwrap(row["expect_ok"] as? Bool)
+      let (wireStr, wireObj) = try wireJSONString(row)
+      engine.setExitReply = wireStr
+      let reqData = try JSONEncoder().encode(TunnVpnIpcRequest(cmd: .setExit, node: "london"))
+      let resp = controller.handleAppMessageData(reqData)
+      XCTAssertEqual(resp.ok, expectOK, "set_exit/\(name)")
+      if expectOK {
+        XCTAssertEqual(resp.node, wireObj["node"] as? String, "set_exit/\(name)")
+        let status = try XCTUnwrap(resp.status, "set_exit/\(name)")
+        XCTAssertEqual(status, wireObj["status"] as? String, "set_exit/\(name)")
+        XCTAssertTrue(validStatuses.contains(status), "set_exit/\(name) status \(status)")
+        XCTAssertNil(resp.error, "set_exit/\(name)")
+      } else {
+        XCTAssertEqual(resp.error, wireObj["error"] as? String, "set_exit/\(name)")
+      }
+    }
+
+    // 3. set_route_policy replies
+    let policyRows = try XCTUnwrap(doc["set_route_policy"] as? [[String: Any]])
+    XCTAssertGreaterThanOrEqual(policyRows.count, 2)
+    for row in policyRows {
+      let name = row["name"] as? String ?? ""
+      let expectOK = try XCTUnwrap(row["expect_ok"] as? Bool)
+      let (wireStr, wireObj) = try wireJSONString(row)
+      engine.setRoutePolicyReply = wireStr
+      let reqData = try JSONEncoder().encode(TunnVpnIpcRequest(cmd: .setRoutePolicy, policy: "bypass:86"))
+      let resp = controller.handleAppMessageData(reqData)
+      XCTAssertEqual(resp.ok, expectOK, "set_route_policy/\(name)")
+      if expectOK {
+        XCTAssertEqual(resp.policy, wireObj["policy"] as? String, "set_route_policy/\(name)")
+        XCTAssertNil(resp.error, "set_route_policy/\(name)")
+      } else {
+        XCTAssertEqual(resp.error, wireObj["error"] as? String, "set_route_policy/\(name)")
+      }
+    }
+
+    // 4. status replies
+    let statusRows = try XCTUnwrap(doc["status"] as? [[String: Any]])
+    XCTAssertGreaterThanOrEqual(statusRows.count, 3)
+    for row in statusRows {
+      let name = row["name"] as? String ?? ""
+      let expectOK = try XCTUnwrap(row["expect_ok"] as? Bool)
+      let (wireStr, wireObj) = try wireJSONString(row)
+      engine.statusReply = wireStr
+      let reqData = try JSONEncoder().encode(TunnVpnIpcRequest(cmd: .status))
+      let resp = controller.handleAppMessageData(reqData)
+      XCTAssertEqual(resp.ok, expectOK, "status/\(name)")
+      if expectOK {
+        XCTAssertEqual(resp.node, wireObj["node"] as? String, "status/\(name)")
+        let status = try XCTUnwrap(resp.status, "status/\(name)")
+        XCTAssertEqual(status, wireObj["status"] as? String, "status/\(name)")
+        XCTAssertTrue(validStatuses.contains(status), "status/\(name) status \(status)")
+        XCTAssertEqual(resp.policy, wireObj["policy"] as? String, "status/\(name)")
+        XCTAssertNil(resp.error, "status/\(name)")
+      } else {
+        XCTAssertEqual(resp.error, wireObj["error"] as? String, "status/\(name)")
+      }
+    }
+
+    // 5. ok / error replies
+    let okRows = try XCTUnwrap(doc["ok"] as? [[String: Any]])
+    XCTAssertGreaterThanOrEqual(okRows.count, 2)
+    for row in okRows {
+      let name = row["name"] as? String ?? ""
+      let expectOK = try XCTUnwrap(row["expect_ok"] as? Bool)
+      let (wireStr, wireObj) = try wireJSONString(row)
+      engine.updateNodesReply = wireStr
+      let reqData = try JSONEncoder().encode(TunnVpnIpcRequest(cmd: .updateNodes, nodesJSON: "[]"))
+      let resp = controller.handleAppMessageData(reqData)
+      XCTAssertEqual(resp.ok, expectOK, "ok/\(name)")
+      if expectOK {
+        XCTAssertNil(resp.error, "ok/\(name)")
+      } else {
+        XCTAssertEqual(resp.error, wireObj["error"] as? String, "ok/\(name)")
       }
     }
   }

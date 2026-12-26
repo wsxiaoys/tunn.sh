@@ -1,0 +1,225 @@
+/* GENERATED CODE - DO NOT MODIFY BY HAND
+ *
+ * Generated from cmd/libtunn/export.go by `make ffi-exports`
+ * (`go generate ./cmd/libtunn`).
+ */
+#ifndef TUNN_FFI_BINDINGS_G_H
+#define TUNN_FFI_BINDINGS_G_H
+
+#include <dlfcn.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef int (*tunn_protect_fd_fn)(int fd);
+typedef void (*tunn_tun_status_cb_fn)(const char *id, const char *node, const char *status);
+
+typedef char *(*tunn_debug_log_clear_fn)(void);
+typedef char *(*tunn_debug_log_configure_fn)(const char *dir, int32_t enabled);
+typedef void (*tunn_dial_free_fn)(char *c);
+typedef void (*tunn_dial_probe_fn)(uint64_t cID);
+typedef char *(*tunn_dial_start_fn)(
+    const char *cRelay,
+    const char *cTarget,
+    const char *cPort,
+    const char *cUser,
+    const char *cKey,
+    const char *cHostKey,
+    const char *cRoom,
+    int64_t cPortID,
+    void *cDartAPI);
+typedef void (*tunn_dial_stop_fn)(uint64_t cID);
+typedef int32_t (*tunn_dial_write_fn)(uint64_t cID, const uint8_t *cData, int32_t cLen);
+typedef char *(*tunn_ed25519_generate_fn)(const char *cRequest);
+typedef char *(*tunn_netcheck_fn)(const char *cRelay);
+typedef char *(*tunn_netiface_set_fn)(const char *cJSON);
+typedef char *(*tunn_open_room_agents_blob_fn)(
+    const char *cBlobJSON,
+    const char *cRoomID,
+    const char *cHostKey,
+    const char *cRecipientSeedB64);
+typedef char *(*tunn_pair_start_fn)(
+    const char *cLink,
+    const char *cKey,
+    const char *cLabel,
+    int64_t port,
+    void *dartAPI);
+typedef void (*tunn_pair_stop_fn)(const char *cID);
+typedef char *(*tunn_ping_fn)(
+    const char *cRelay,
+    const char *cTarget,
+    const char *cUser,
+    const char *cKey,
+    const char *cHostKey);
+typedef char *(*tunn_relay_exec_fn)(
+    const char *cRelay,
+    const char *cUser,
+    const char *cKey,
+    const char *cHostKey,
+    const char *cCmd);
+typedef char *(*tunn_relay_reset_fn)(void);
+typedef char *(*tunn_room_info_fn)(
+    const char *cRelay,
+    const char *cUser,
+    const char *cKey,
+    const char *cHostKey);
+typedef char *(*tunn_room_watch_start_fn)(
+    const char *cRelay,
+    const char *cUser,
+    const char *cKey,
+    const char *cHostKey,
+    int64_t port,
+    void *dartAPI);
+typedef void (*tunn_room_watch_stop_fn)(const char *cID);
+typedef char *(*tunn_socks_reset_fn)(const char *cAddr);
+typedef char *(*tunn_socks_set_exit_fn)(const char *cAddr, const char *cNode);
+typedef char *(*tunn_socks_set_exit_route_fn)(const char *cAddr, const char *cRoute);
+typedef char *(*tunn_socks_set_rewrite_hosts_fn)(const char *cAddr, const char *cOriginsJSON);
+typedef char *(*tunn_socks_start_fn)(
+    const char *cRelay,
+    const char *cUser,
+    const char *cKey,
+    const char *cHostKey,
+    const char *cNodesJSON);
+typedef void (*tunn_socks_stop_fn)(const char *cAddr);
+typedef char *(*tunn_socks_update_nodes_fn)(const char *cAddr, const char *cNodesJSON);
+typedef char *(*tunn_tun_set_default_interface_fn)(const char *id, unsigned int ifIndex);
+typedef char *(*tunn_tun_set_exit_fn)(const char *id, const char *nodeName);
+typedef void (*tunn_tun_set_protect_callback_fn)(tunn_protect_fd_fn fn);
+typedef char *(*tunn_tun_set_rewrite_hosts_fn)(const char *id, const char *originsJSON);
+typedef char *(*tunn_tun_set_route_policy_fn)(const char *id, const char *policy);
+typedef void (*tunn_tun_set_status_callback_fn)(tunn_tun_status_cb_fn fn);
+typedef char *(*tunn_tun_start_fn)(
+    int fd,
+    int mtu,
+    const char *relay,
+    const char *user,
+    const char *keyPEM,
+    const char *hostKeyLine,
+    const char *nodesJSON,
+    const char *exitNode,
+    const char *routePolicy,
+    const char *upstreamDNS);
+typedef char *(*tunn_tun_status_fn)(const char *id);
+typedef char *(*tunn_tun_stop_fn)(const char *id);
+typedef char *(*tunn_tun_update_nodes_fn)(const char *id, const char *nodesJSON);
+
+typedef struct {
+    tunn_debug_log_clear_fn tunn_debug_log_clear;
+    tunn_debug_log_configure_fn tunn_debug_log_configure;
+    tunn_dial_free_fn tunn_dial_free;
+    tunn_dial_probe_fn tunn_dial_probe;
+    tunn_dial_start_fn tunn_dial_start;
+    tunn_dial_stop_fn tunn_dial_stop;
+    tunn_dial_write_fn tunn_dial_write;
+    tunn_ed25519_generate_fn tunn_ed25519_generate;
+    tunn_netcheck_fn tunn_netcheck;
+    tunn_netiface_set_fn tunn_netiface_set;
+    tunn_open_room_agents_blob_fn tunn_open_room_agents_blob;
+    tunn_pair_start_fn tunn_pair_start;
+    tunn_pair_stop_fn tunn_pair_stop;
+    tunn_ping_fn tunn_ping;
+    tunn_relay_exec_fn tunn_relay_exec;
+    tunn_relay_reset_fn tunn_relay_reset;
+    tunn_room_info_fn tunn_room_info;
+    tunn_room_watch_start_fn tunn_room_watch_start;
+    tunn_room_watch_stop_fn tunn_room_watch_stop;
+    tunn_socks_reset_fn tunn_socks_reset;
+    tunn_socks_set_exit_fn tunn_socks_set_exit;
+    tunn_socks_set_exit_route_fn tunn_socks_set_exit_route;
+    tunn_socks_set_rewrite_hosts_fn tunn_socks_set_rewrite_hosts;
+    tunn_socks_start_fn tunn_socks_start;
+    tunn_socks_stop_fn tunn_socks_stop;
+    tunn_socks_update_nodes_fn tunn_socks_update_nodes;
+    tunn_tun_set_default_interface_fn tunn_tun_set_default_interface;
+    tunn_tun_set_exit_fn tunn_tun_set_exit;
+    tunn_tun_set_protect_callback_fn tunn_tun_set_protect_callback;
+    tunn_tun_set_rewrite_hosts_fn tunn_tun_set_rewrite_hosts;
+    tunn_tun_set_route_policy_fn tunn_tun_set_route_policy;
+    tunn_tun_set_status_callback_fn tunn_tun_set_status_callback;
+    tunn_tun_start_fn tunn_tun_start;
+    tunn_tun_status_fn tunn_tun_status;
+    tunn_tun_stop_fn tunn_tun_stop;
+    tunn_tun_update_nodes_fn tunn_tun_update_nodes;
+} tunn_ffi_bindings_t;
+
+static inline bool tunn_ffi_resolve_all(void *handle, tunn_ffi_bindings_t *out) {
+    if (handle == NULL || out == NULL) {
+        return false;
+    }
+    out->tunn_debug_log_clear = (tunn_debug_log_clear_fn)dlsym(handle, "tunn_debug_log_clear");
+    out->tunn_debug_log_configure = (tunn_debug_log_configure_fn)dlsym(handle, "tunn_debug_log_configure");
+    out->tunn_dial_free = (tunn_dial_free_fn)dlsym(handle, "tunn_dial_free");
+    out->tunn_dial_probe = (tunn_dial_probe_fn)dlsym(handle, "tunn_dial_probe");
+    out->tunn_dial_start = (tunn_dial_start_fn)dlsym(handle, "tunn_dial_start");
+    out->tunn_dial_stop = (tunn_dial_stop_fn)dlsym(handle, "tunn_dial_stop");
+    out->tunn_dial_write = (tunn_dial_write_fn)dlsym(handle, "tunn_dial_write");
+    out->tunn_ed25519_generate = (tunn_ed25519_generate_fn)dlsym(handle, "tunn_ed25519_generate");
+    out->tunn_netcheck = (tunn_netcheck_fn)dlsym(handle, "tunn_netcheck");
+    out->tunn_netiface_set = (tunn_netiface_set_fn)dlsym(handle, "tunn_netiface_set");
+    out->tunn_open_room_agents_blob = (tunn_open_room_agents_blob_fn)dlsym(handle, "tunn_open_room_agents_blob");
+    out->tunn_pair_start = (tunn_pair_start_fn)dlsym(handle, "tunn_pair_start");
+    out->tunn_pair_stop = (tunn_pair_stop_fn)dlsym(handle, "tunn_pair_stop");
+    out->tunn_ping = (tunn_ping_fn)dlsym(handle, "tunn_ping");
+    out->tunn_relay_exec = (tunn_relay_exec_fn)dlsym(handle, "tunn_relay_exec");
+    out->tunn_relay_reset = (tunn_relay_reset_fn)dlsym(handle, "tunn_relay_reset");
+    out->tunn_room_info = (tunn_room_info_fn)dlsym(handle, "tunn_room_info");
+    out->tunn_room_watch_start = (tunn_room_watch_start_fn)dlsym(handle, "tunn_room_watch_start");
+    out->tunn_room_watch_stop = (tunn_room_watch_stop_fn)dlsym(handle, "tunn_room_watch_stop");
+    out->tunn_socks_reset = (tunn_socks_reset_fn)dlsym(handle, "tunn_socks_reset");
+    out->tunn_socks_set_exit = (tunn_socks_set_exit_fn)dlsym(handle, "tunn_socks_set_exit");
+    out->tunn_socks_set_exit_route = (tunn_socks_set_exit_route_fn)dlsym(handle, "tunn_socks_set_exit_route");
+    out->tunn_socks_set_rewrite_hosts = (tunn_socks_set_rewrite_hosts_fn)dlsym(handle, "tunn_socks_set_rewrite_hosts");
+    out->tunn_socks_start = (tunn_socks_start_fn)dlsym(handle, "tunn_socks_start");
+    out->tunn_socks_stop = (tunn_socks_stop_fn)dlsym(handle, "tunn_socks_stop");
+    out->tunn_socks_update_nodes = (tunn_socks_update_nodes_fn)dlsym(handle, "tunn_socks_update_nodes");
+    out->tunn_tun_set_default_interface = (tunn_tun_set_default_interface_fn)dlsym(handle, "tunn_tun_set_default_interface");
+    out->tunn_tun_set_exit = (tunn_tun_set_exit_fn)dlsym(handle, "tunn_tun_set_exit");
+    out->tunn_tun_set_protect_callback = (tunn_tun_set_protect_callback_fn)dlsym(handle, "tunn_tun_set_protect_callback");
+    out->tunn_tun_set_rewrite_hosts = (tunn_tun_set_rewrite_hosts_fn)dlsym(handle, "tunn_tun_set_rewrite_hosts");
+    out->tunn_tun_set_route_policy = (tunn_tun_set_route_policy_fn)dlsym(handle, "tunn_tun_set_route_policy");
+    out->tunn_tun_set_status_callback = (tunn_tun_set_status_callback_fn)dlsym(handle, "tunn_tun_set_status_callback");
+    out->tunn_tun_start = (tunn_tun_start_fn)dlsym(handle, "tunn_tun_start");
+    out->tunn_tun_status = (tunn_tun_status_fn)dlsym(handle, "tunn_tun_status");
+    out->tunn_tun_stop = (tunn_tun_stop_fn)dlsym(handle, "tunn_tun_stop");
+    out->tunn_tun_update_nodes = (tunn_tun_update_nodes_fn)dlsym(handle, "tunn_tun_update_nodes");
+    return
+        out->tunn_debug_log_clear != NULL &&
+        out->tunn_debug_log_configure != NULL &&
+        out->tunn_dial_free != NULL &&
+        out->tunn_dial_probe != NULL &&
+        out->tunn_dial_start != NULL &&
+        out->tunn_dial_stop != NULL &&
+        out->tunn_dial_write != NULL &&
+        out->tunn_ed25519_generate != NULL &&
+        out->tunn_netcheck != NULL &&
+        out->tunn_netiface_set != NULL &&
+        out->tunn_open_room_agents_blob != NULL &&
+        out->tunn_pair_start != NULL &&
+        out->tunn_pair_stop != NULL &&
+        out->tunn_ping != NULL &&
+        out->tunn_relay_exec != NULL &&
+        out->tunn_relay_reset != NULL &&
+        out->tunn_room_info != NULL &&
+        out->tunn_room_watch_start != NULL &&
+        out->tunn_room_watch_stop != NULL &&
+        out->tunn_socks_reset != NULL &&
+        out->tunn_socks_set_exit != NULL &&
+        out->tunn_socks_set_exit_route != NULL &&
+        out->tunn_socks_set_rewrite_hosts != NULL &&
+        out->tunn_socks_start != NULL &&
+        out->tunn_socks_stop != NULL &&
+        out->tunn_socks_update_nodes != NULL &&
+        out->tunn_tun_set_default_interface != NULL &&
+        out->tunn_tun_set_exit != NULL &&
+        out->tunn_tun_set_protect_callback != NULL &&
+        out->tunn_tun_set_rewrite_hosts != NULL &&
+        out->tunn_tun_set_route_policy != NULL &&
+        out->tunn_tun_set_status_callback != NULL &&
+        out->tunn_tun_start != NULL &&
+        out->tunn_tun_status != NULL &&
+        out->tunn_tun_stop != NULL &&
+        out->tunn_tun_update_nodes != NULL;
+}
+
+#endif /* TUNN_FFI_BINDINGS_G_H */

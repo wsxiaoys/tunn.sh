@@ -58,7 +58,6 @@ final class TunnVpnTests: XCTestCase {
       nodesJSON: "[{\"name\":\"mac-mini\"}]",
       exitNode: "mac-mini",
       routePolicy: "all",
-      upstreamDNS: "1.1.1.1",
       rewriteHosts: ["localhost:3000", "127.0.0.1:8080"]
     )
 
@@ -75,7 +74,7 @@ final class TunnVpnTests: XCTestCase {
 
     // Missing launchID / rewriteHosts decode cleanly to empty defaults.
     let minimalJSON = """
-      {"relay":"relay.tunn.sh:443","user":"tunn.sh","hostKeyLine":"","nodesJSON":"[]","exitNode":"","routePolicy":"","upstreamDNS":""}
+      {"relay":"relay.tunn.sh:443","user":"tunn.sh","hostKeyLine":"","nodesJSON":"[]","exitNode":"","routePolicy":""}
       """
     let decodedMinimal = try JSONDecoder().decode(
       TunnVpnStartConfig.self,
@@ -145,7 +144,6 @@ final class TunnVpnTests: XCTestCase {
       nodesJSON: "[]",
       exitNode: "mac-mini",
       routePolicy: "all",
-      upstreamDNS: "",
       rewriteHosts: ["localhost:8080"]
     )
     try TunnVpnShared.writeStartConfig(newConfig)

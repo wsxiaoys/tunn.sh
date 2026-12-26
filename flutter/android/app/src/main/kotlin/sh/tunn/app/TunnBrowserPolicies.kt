@@ -37,10 +37,8 @@ internal data class RenderReloadDecision(
  * in-app browser.
  */
 internal object TunnBrowserPolicies {
-    const val MAX_CONSECUTIVE_PROXY_AUTH_FAILURES = 2
     const val MAX_CONSECUTIVE_RENDER_RELOADS = 2
     const val RENDER_RELOAD_WINDOW_MS = 30_000L
-    const val LOCAL_PROXY_REALM = "tunn.sh"
 
     const val MIN_PAGE_ZOOM = 0.5
     const val MAX_PAGE_ZOOM = 3.0
@@ -75,25 +73,6 @@ internal object TunnBrowserPolicies {
             return false
         }
         return true
-    }
-
-    fun isLocalProxyHost(host: String?, proxyHost: String, proxyPort: Int): Boolean {
-        if (proxyHost.isEmpty() || host.isNullOrEmpty()) return false
-        return host == proxyHost || (proxyPort > 0 && host == "$proxyHost:$proxyPort")
-    }
-
-    fun shouldProceedProxyAuth(
-        host: String?,
-        realm: String?,
-        proxyHost: String,
-        proxyPort: Int,
-        proxyUser: String,
-        consecutiveFailures: Int,
-    ): Boolean {
-        val isLocalProxy = isLocalProxyHost(host, proxyHost, proxyPort) && realm == LOCAL_PROXY_REALM
-        return isLocalProxy &&
-            proxyUser.isNotEmpty() &&
-            consecutiveFailures < MAX_CONSECUTIVE_PROXY_AUTH_FAILURES
     }
 
     fun evaluateRenderProcessReload(

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
 import 'package:tunn_app/core/platform/network_bridge.g.dart';
@@ -27,17 +28,23 @@ class NativeNetworkConnectivity implements NetworkConnectivity {
     Stream<BridgeNetworkInterfacesSnapshot> Function()? interfacesStreamFactory,
     NetworkPathChangeFilter? filter,
     void Function(String interfacesJson)? onInterfacesChanged,
+    bool? supportsInterfaceSync,
   }) : _pathStreamFactory = pathStreamFactory ?? networkPathEvents,
        _interfacesStreamFactory =
            interfacesStreamFactory ?? networkInterfacesEvents,
        _filter = filter ?? NetworkPathChangeFilter(),
-       _onInterfacesChanged = onInterfacesChanged ?? _defaultPushInterfaces;
+       _onInterfacesChanged = onInterfacesChanged ?? _defaultPushInterfaces,
+       _supportsInterfaceSync =
+           supportsInterfaceSync ??
+           (interfacesStreamFactory != null ||
+               defaultTargetPlatform == TargetPlatform.android);
 
   final Stream<BridgeNetworkPathSnapshot> Function() _pathStreamFactory;
   final Stream<BridgeNetworkInterfacesSnapshot> Function()
   _interfacesStreamFactory;
   final NetworkPathChangeFilter _filter;
   final void Function(String interfacesJson) _onInterfacesChanged;
+  final bool _supportsInterfaceSync;
   StreamController<void>? _controller;
   StreamSubscription<BridgeNetworkPathSnapshot>? _nativeSubscription;
   StreamSubscription<BridgeNetworkInterfacesSnapshot>? _interfacesSubscription;
@@ -72,7 +79,9 @@ class NativeNetworkConnectivity implements NetworkConnectivity {
   /// interface snapshot before the first dial starts and keeps it fresh across
   /// listener attach/detach cycles until [dispose]. Idempotent.
   void startInterfaceSync() {
-    if (_disposed || _interfacesSubscription != null) return;
+    if (!_supportsInterfaceSync || _disposed || _interfacesSubscription != null) {
+      return;
+    }
     _interfacesSubscription = _interfacesStreamFactory()
         .handleError(
           (Object _) {},
