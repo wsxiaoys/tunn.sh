@@ -7,12 +7,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -91,6 +93,9 @@ func startTestUnifiedDaemon(
 	}
 	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
 	upFetchExitNodes = func(context.Context, string) ([]exitNodeInfo, error) { return nil, nil }
+	if reflect.ValueOf(upFetchRoomRoles).Pointer() == reflect.ValueOf(fetchRoomRoles).Pointer() {
+		upFetchRoomRoles = func(context.Context, string) (*roomRoles, error) { return nil, nil }
+	}
 	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) {
 		return sysproxy.ApplyResult{Applied: []string{"Wi-Fi"}}, nil
 	}
@@ -793,7 +798,9 @@ func TestEnsureDaemonWindowsPersistSwitch(t *testing.T) {
 }
 
 // TestUnifiedDaemonRoleTogglePersistsPrefsAndIdleExit verifies that:
-//   - POST /v1/node/start|stop and POST /v1/device/start|stop persist prefs.json
+//   - POST /v1/node/start|stop|reload and POST /v1/device/start|stop are rejected
+//     with 403 Forbidden over TCP without mutating prefs.json or subsystem state
+//   - Those same endpoints succeed over daemon.sock and persist prefs.json
 //   - GET /v1/exit returns 200 OK idle exitStatus when Device is stopped
 //   - POST /v1/exit returns 409 Conflict when Device is stopped
 func TestUnifiedDaemonRoleTogglePersistsPrefsAndIdleExit(t *testing.T) {
@@ -811,7 +818,8 @@ func TestUnifiedDaemonRoleTogglePersistsPrefsAndIdleExit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	panelAddr, _, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
+	panelAddr, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
+	dc := newDaemonClient(sockPath)
 
 	// GET /v1/exit while Device is stopped -> 200 OK idle.
 	resp, err := http.Get("http://" + panelAddr + "/v1/exit")
@@ -838,60 +846,81 @@ func TestUnifiedDaemonRoleTogglePersistsPrefsAndIdleExit(t *testing.T) {
 		t.Fatalf("POST /v1/exit while stopped = %d, want 409", resp.StatusCode)
 	}
 
-	// POST /v1/device/start over TCP persists Device.Enabled = true.
-	resp, err = http.Post("http://"+panelAddr+"/v1/device/start", "application/json", nil)
-	if err != nil {
-		t.Fatalf("POST /v1/device/start: %v", err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("POST /v1/device/start status = %d, want 200", resp.StatusCode)
+	// All 5 lifecycle endpoints must return 403 Forbidden over TCP without
+	// mutating prefs.json or subsystem state.
+	for _, path := range []string{
+		"/v1/node/start",
+		"/v1/node/stop",
+		"/v1/node/reload",
+		"/v1/device/start",
+		"/v1/device/stop",
+	} {
+		resp, err = http.Post("http://"+panelAddr+path, "application/json", nil)
+		if err != nil {
+			t.Fatalf("TCP POST %s: %v", path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("TCP POST %s status = %d, want 403", path, resp.StatusCode)
+		}
 	}
 	saved, _ := prefs.Load(env.DataDir())
-	if !saved.Device.Enabled {
-		t.Fatalf("prefs.Device.Enabled = false after /v1/device/start, want true")
+	if !saved.Node.Enabled || saved.Device.Enabled {
+		t.Fatalf("TCP lifecycle requests mutated prefs: Node.Enabled=%v Device.Enabled=%v, want true/false",
+			saved.Node.Enabled, saved.Device.Enabled)
+	}
+	raw, ok := dc.fetchStatus()
+	if !ok {
+		t.Fatal("fetchStatus after TCP 403s failed")
+	}
+	var rep statusReport
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Running || rep.Device.Running {
+		t.Fatalf("TCP lifecycle requests mutated subsystem state: Running=%v Device.Running=%v, want true/false",
+			rep.Running, rep.Device.Running)
 	}
 
-	// POST /v1/node/stop persists Node.Enabled = false.
-	resp, err = http.Post("http://"+panelAddr+"/v1/node/stop", "application/json", nil)
-	if err != nil {
-		t.Fatalf("POST /v1/node/stop: %v", err)
+	// POST /v1/device/start over daemon.sock succeeds and persists Device.Enabled = true.
+	if _, err := dc.deviceStart(context.Background()); err != nil {
+		t.Fatalf("Unix POST /v1/device/start: %v", err)
 	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("POST /v1/node/stop status = %d, want 200", resp.StatusCode)
+	saved, _ = prefs.Load(env.DataDir())
+	if !saved.Device.Enabled {
+		t.Fatalf("prefs.Device.Enabled = false after Unix /v1/device/start, want true")
+	}
+
+	// POST /v1/node/stop over daemon.sock persists Node.Enabled = false.
+	if err := dc.nodeStop(context.Background()); err != nil {
+		t.Fatalf("Unix POST /v1/node/stop: %v", err)
 	}
 	saved, _ = prefs.Load(env.DataDir())
 	if saved.Node.Enabled {
-		t.Fatalf("prefs.Node.Enabled = true after /v1/node/stop, want false")
+		t.Fatalf("prefs.Node.Enabled = true after Unix /v1/node/stop, want false")
 	}
 
-	// POST /v1/node/start persists Node.Enabled = true.
-	resp, err = http.Post("http://"+panelAddr+"/v1/node/start", "application/json", nil)
-	if err != nil {
-		t.Fatalf("POST /v1/node/start: %v", err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("POST /v1/node/start status = %d, want 200", resp.StatusCode)
+	// POST /v1/node/start over daemon.sock persists Node.Enabled = true.
+	if err := dc.nodeStart(context.Background()); err != nil {
+		t.Fatalf("Unix POST /v1/node/start: %v", err)
 	}
 	saved, _ = prefs.Load(env.DataDir())
 	if !saved.Node.Enabled {
-		t.Fatalf("prefs.Node.Enabled = false after /v1/node/start, want true")
+		t.Fatalf("prefs.Node.Enabled = false after Unix /v1/node/start, want true")
 	}
 
-	// POST /v1/device/stop persists Device.Enabled = false.
-	resp, err = http.Post("http://"+panelAddr+"/v1/device/stop", "application/json", nil)
-	if err != nil {
-		t.Fatalf("POST /v1/device/stop: %v", err)
+	// POST /v1/node/reload over daemon.sock succeeds.
+	if err := dc.nodeReload(context.Background()); err != nil {
+		t.Fatalf("Unix POST /v1/node/reload: %v", err)
 	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("POST /v1/device/stop status = %d, want 200", resp.StatusCode)
+
+	// POST /v1/device/stop over daemon.sock persists Device.Enabled = false.
+	if _, err := dc.deviceStop(context.Background()); err != nil {
+		t.Fatalf("Unix POST /v1/device/stop: %v", err)
 	}
 	saved, _ = prefs.Load(env.DataDir())
 	if saved.Device.Enabled {
-		t.Fatalf("prefs.Device.Enabled = true after /v1/device/stop, want false")
+		t.Fatalf("prefs.Device.Enabled = true after Unix /v1/device/stop, want false")
 	}
 }
 
@@ -1089,4 +1118,159 @@ func TestUnifiedDaemonPanelPortOccupiedFailsWhenExplicitOrDevice(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestParseRoomRoles(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     string
+		want    *roomRoles
+		wantErr bool
+	}{
+		{
+			name: "device_only",
+			raw:  `{"room":"r1","self":"macbook","nodes":[{"name":"box-a"},{"name":"box-b"}],"devices":[{"name":"macbook","self":true}]}`,
+			want: &roomRoles{Device: true, Node: false},
+		},
+		{
+			name: "device_only_empty_devices_array",
+			raw:  `{"room":"r1","self":"macbook","nodes":[],"devices":[]}`,
+			want: &roomRoles{Device: true, Node: false},
+		},
+		{
+			name: "node_only",
+			raw:  `{"room":"r1","self":"box-a","nodes":[{"name":"box-a"},{"name":"box-b"}]}`,
+			want: &roomRoles{Device: false, Node: true},
+		},
+		{
+			name: "dual_role_case_insensitive",
+			raw:  `{"room":"r1","self":"Workstation","nodes":[{"name":"workstation"},{"name":"box-b"}],"devices":[{"name":"Workstation","self":true}]}`,
+			want: &roomRoles{Device: true, Node: true},
+		},
+		{
+			name:    "empty_json_object",
+			raw:     `{}`,
+			wantErr: true,
+		},
+		{
+			name:    "empty_input",
+			raw:     ``,
+			wantErr: true,
+		},
+		{
+			name:    "invalid_json",
+			raw:     `not-json`,
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseRoomRoles([]byte(tc.raw))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("parseRoomRoles(%q) = (%+v, nil), want error", tc.raw, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseRoomRoles(%q) unexpected error: %v", tc.raw, err)
+			}
+			if got == nil || *got != *tc.want {
+				t.Fatalf("parseRoomRoles(%q) = %+v, want %+v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUnifiedDaemonStatusRoomRoles(t *testing.T) {
+	t.Run("cached_roles_exposed", func(t *testing.T) {
+		statusEnv(t)
+		saveUpSeams(t)
+		upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+
+		fetched := make(chan struct{}, 1)
+		upFetchRoomRoles = func(_ context.Context, _ string) (*roomRoles, error) {
+			select {
+			case fetched <- struct{}{}:
+			default:
+			}
+			return &roomRoles{Device: true, Node: false}, nil
+		}
+
+		panelAddr, _, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
+
+		select {
+		case <-fetched:
+		case <-time.After(3 * time.Second):
+			t.Fatal("startup room roles refresh did not run")
+		}
+
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			resp, err := http.Get("http://" + panelAddr + "/v1/status")
+			if err != nil {
+				t.Fatalf("GET /v1/status: %v", err)
+			}
+			var rep statusReport
+			err = json.NewDecoder(resp.Body).Decode(&rep)
+			resp.Body.Close()
+			if err != nil {
+				t.Fatalf("decode status: %v", err)
+			}
+			if rep.RoomRoles != nil {
+				if !rep.RoomRoles.Device || rep.RoomRoles.Node {
+					t.Fatalf("RoomRoles = %+v, want {Device:true Node:false}", *rep.RoomRoles)
+				}
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("GET /v1/status never exposed cached room_roles")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	})
+
+	t.Run("omitted_when_fetch_fails", func(t *testing.T) {
+		statusEnv(t)
+		saveUpSeams(t)
+		upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+
+		fetched := make(chan struct{}, 1)
+		upFetchRoomRoles = func(_ context.Context, _ string) (*roomRoles, error) {
+			select {
+			case fetched <- struct{}{}:
+			default:
+			}
+			return nil, errors.New("ssh offline")
+		}
+
+		panelAddr, _, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
+
+		select {
+		case <-fetched:
+		case <-time.After(3 * time.Second):
+			t.Fatal("startup room roles refresh did not run")
+		}
+		time.Sleep(50 * time.Millisecond)
+
+		resp, err := http.Get("http://" + panelAddr + "/v1/status")
+		if err != nil {
+			t.Fatalf("GET /v1/status: %v", err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read status: %v", err)
+		}
+		if strings.Contains(string(body), `"room_roles"`) {
+			t.Fatalf("GET /v1/status unexpectedly included room_roles on fetch failure: %s", string(body))
+		}
+	})
 }

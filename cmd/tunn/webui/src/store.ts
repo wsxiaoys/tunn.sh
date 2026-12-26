@@ -17,14 +17,6 @@ export interface LogStreamSlice {
 export interface AppState {
   connection: ConnectionState;
   status: StatusReport | null;
-  nodeAction: {
-    busy: boolean;
-    error: string;
-  };
-  deviceAction: {
-    busy: boolean;
-    error: string;
-  };
   web: {
     busy: boolean;
     error: string;
@@ -57,14 +49,6 @@ export interface AppState {
 export const initialState: AppState = {
   connection: "connecting",
   status: null,
-  nodeAction: {
-    busy: false,
-    error: "",
-  },
-  deviceAction: {
-    busy: false,
-    error: "",
-  },
   web: {
     busy: false,
     error: "",
@@ -105,12 +89,6 @@ export const initialState: AppState = {
 export type Action =
   | { type: "STATUS_LOADED"; data: StatusReport }
   | { type: "STATUS_ERROR" }
-  | { type: "NODE_ACTION_START" }
-  | { type: "NODE_ACTION_DONE" }
-  | { type: "NODE_ACTION_ERROR"; error: string }
-  | { type: "DEVICE_ACTION_START" }
-  | { type: "DEVICE_ACTION_DONE" }
-  | { type: "DEVICE_ACTION_ERROR"; error: string }
   | { type: "WEB_TOGGLE_START" }
   | { type: "WEB_TOGGLE_DONE" }
   | { type: "WEB_TOGGLE_ERROR"; error: string }
@@ -213,42 +191,6 @@ export function reducer(state: AppState, action: Action): AppState {
       return {
         ...state,
         connection: "error",
-      };
-
-    case "NODE_ACTION_START":
-      return {
-        ...state,
-        nodeAction: { busy: true, error: "" },
-      };
-
-    case "NODE_ACTION_DONE":
-      return {
-        ...state,
-        nodeAction: { busy: false, error: "" },
-      };
-
-    case "NODE_ACTION_ERROR":
-      return {
-        ...state,
-        nodeAction: { busy: false, error: action.error },
-      };
-
-    case "DEVICE_ACTION_START":
-      return {
-        ...state,
-        deviceAction: { busy: true, error: "" },
-      };
-
-    case "DEVICE_ACTION_DONE":
-      return {
-        ...state,
-        deviceAction: { busy: false, error: "" },
-      };
-
-    case "DEVICE_ACTION_ERROR":
-      return {
-        ...state,
-        deviceAction: { busy: false, error: action.error },
       };
 
     case "WEB_TOGGLE_START":

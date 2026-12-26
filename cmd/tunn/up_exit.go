@@ -230,8 +230,8 @@ func fetchRoomNodesArgsFor(goos, relay string) []string {
 	return args
 }
 
-// fetchRoomNodes runs `ssh <relay> info --json` and parses the room node list.
-func fetchRoomNodes(ctx context.Context, relay string) ([]exitNodeInfo, error) {
+// runRoomInfoJSON runs `ssh <relay> info --json` and returns its stdout bytes.
+func runRoomInfoJSON(ctx context.Context, relay string) ([]byte, error) {
 	if strings.TrimSpace(relay) == "" {
 		relay = upDefaultRelay
 	}
@@ -255,6 +255,15 @@ func fetchRoomNodes(ctx context.Context, relay string) ([]exitNodeInfo, error) {
 		}
 		return nil, fmt.Errorf("ssh %s info --json: %w", relay, err)
 	}
+	return out, nil
+}
+
+// fetchRoomNodes runs `ssh <relay> info --json` and parses the room node list.
+func fetchRoomNodes(ctx context.Context, relay string) ([]exitNodeInfo, error) {
+	out, err := runRoomInfoJSON(ctx, relay)
+	if err != nil {
+		return nil, err
+	}
 	var payload struct {
 		Nodes []exitNodeInfo `json:"nodes"`
 	}
@@ -263,6 +272,54 @@ func fetchRoomNodes(ctx context.Context, relay string) ([]exitNodeInfo, error) {
 	}
 	sortExitNodes(payload.Nodes)
 	return payload.Nodes, nil
+}
+
+// parseRoomRoles derives the caller's room roles (device and/or node) from an
+// `ssh <relay> info --json` response.
+//
+// Per internal/server/info.go, `devices` is populated iff the caller's pub key
+// is in room.Devices (omitted for node-only callers). Per
+// internal/store/room_mutation.go, names are unique across devices and nodes
+// unless sharing the same key, so matching `self` against `nodes[].name`
+// (case-insensitively) identifies whether the key is registered as a node.
+func parseRoomRoles(raw []byte) (*roomRoles, error) {
+	var payload struct {
+		Self  string `json:"self"`
+		Nodes []struct {
+			Name string `json:"name"`
+		} `json:"nodes"`
+		Devices *[]json.RawMessage `json:"devices"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, fmt.Errorf("parse room info: %w", err)
+	}
+	self := strings.TrimSpace(payload.Self)
+	isDevice := payload.Devices != nil
+	isNode := false
+	if self != "" {
+		for _, n := range payload.Nodes {
+			if strings.EqualFold(strings.TrimSpace(n.Name), self) {
+				isNode = true
+				break
+			}
+		}
+	}
+	if !isDevice && !isNode && self == "" {
+		return nil, fmt.Errorf("parse room info: missing self and devices")
+	}
+	return &roomRoles{
+		Device: isDevice,
+		Node:   isNode,
+	}, nil
+}
+
+// fetchRoomRoles runs `ssh <relay> info --json` and parses the caller's room roles.
+func fetchRoomRoles(ctx context.Context, relay string) (*roomRoles, error) {
+	out, err := runRoomInfoJSON(ctx, relay)
+	if err != nil {
+		return nil, err
+	}
+	return parseRoomRoles(out)
 }
 
 // exitNodeRank orders relay-capable, online, non-symmetric nodes first.

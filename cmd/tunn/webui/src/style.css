@@ -1332,13 +1332,6 @@ pre,
   flex-wrap: wrap;
 }
 
-.role-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
 .critter-frame {
   width: 64px;
   height: 64px;

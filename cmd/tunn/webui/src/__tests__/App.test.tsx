@@ -1462,36 +1462,27 @@ describe("tunn up React control room", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("renders Node tab lifecycle actions and live Node logs (source=node)", async () => {
+  it("renders Node tab live logs (source=node) without WebUI lifecycle buttons", async () => {
     window.history.replaceState({}, "", "/#node");
-    let nodeRunning = true;
-    const nodeActions: string[] = [];
 
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         if (url === "/v1/status") {
           return jsonResponse(
             makeStatus({
               status: {
-                running: nodeRunning,
-                node_enabled: nodeRunning,
+                running: true,
+                node_enabled: true,
                 device_enabled: true,
-                state: nodeRunning ? "online" : "",
+                state: "online",
               },
             }),
           );
         }
         if (url.startsWith("/v1/exit")) return jsonResponse(makeExit());
         if (url === "/v1/ping") return jsonResponse({ results: {} });
-        if (url.startsWith("/v1/node/") && init?.method === "POST") {
-          const action = url.replace("/v1/node/", "");
-          nodeActions.push(action);
-          if (action === "stop") nodeRunning = false;
-          if (action === "start" || action === "reload") nodeRunning = true;
-          return jsonResponse({ running: nodeRunning });
-        }
         return jsonResponse({}, 404);
       }),
     );
@@ -1513,78 +1504,40 @@ describe("tunn up React control room", () => {
     expect(document.getElementById("tab-device-dot")).toHaveClass("ok");
     expect(document.getElementById("tab-node-dot")).toHaveClass("ok");
 
-    // Restart, Stop, then Start Node
-    fireEvent.click(screen.getByRole("button", { name: "Restart" }));
-    await waitFor(() => expect(nodeActions).toEqual(["reload"]));
-
-    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
-    await waitFor(() => expect(nodeActions).toEqual(["reload", "stop"]));
-    const startBtn = await screen.findByRole("button", { name: "Start Node" });
-
-    fireEvent.click(startBtn);
-    await waitFor(() =>
-      expect(nodeActions).toEqual(["reload", "stop", "start"]),
-    );
-    expect(await screen.findByRole("button", { name: "Stop" })).toBeInTheDocument();
+    // Node lifecycle buttons are CLI-only and absent from WebUI
+    expect(document.getElementById("node-start-btn")).not.toBeInTheDocument();
+    expect(document.getElementById("node-stop-btn")).not.toBeInTheDocument();
+    expect(document.getElementById("node-reload-btn")).not.toBeInTheDocument();
   });
 
-  it("supports Start/Stop Device actions and surfaces 409 errors on DeviceCard", async () => {
+  it("renders DeviceCard status without Start/Stop Device lifecycle buttons", async () => {
     window.history.replaceState({}, "", "/#device");
-    let deviceRunning = true;
-    let failStart = false;
 
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         if (url === "/v1/status") {
           return jsonResponse(
             makeStatus({
-              device: { running: deviceRunning },
-              status: { device_enabled: deviceRunning },
+              device: { running: true },
+              status: { device_enabled: true },
             }),
           );
         }
         if (url.startsWith("/v1/exit")) return jsonResponse(makeExit());
         if (url === "/v1/ping") return jsonResponse({ results: {} });
-        if (url === "/v1/device/stop" && init?.method === "POST") {
-          deviceRunning = false;
-          return jsonResponse({ running: false });
-        }
-        if (url === "/v1/device/start" && init?.method === "POST") {
-          if (failStart) {
-            return jsonResponse(
-              { error: "device/PAC cannot be enabled when the daemon is running with --no-panel" },
-              409,
-            );
-          }
-          deviceRunning = true;
-          return jsonResponse({ running: true });
-        }
         return jsonResponse({}, 404);
       }),
     );
 
     render(<App />);
-    const stopBtn = await screen.findByRole("button", { name: "Stop Device" });
+    await waitFor(() =>
+      expect(document.getElementById("st-dev-badge")).toHaveTextContent("Running"),
+    );
     expect(document.getElementById("tab-device-dot")).toHaveClass("ok");
-
-    fireEvent.click(stopBtn);
-    const startBtn = await screen.findByRole("button", { name: "Start Device" });
-    expect(document.getElementById("tab-device-dot")).not.toHaveClass("ok");
-
-    // Failed start displays inline error alert
-    failStart = true;
-    fireEvent.click(startBtn);
-    expect(
-      await screen.findByText(/cannot be enabled when the daemon is running with --no-panel/),
-    ).toBeInTheDocument();
-
-    // Successful start clears error and marks device running
-    failStart = false;
-    fireEvent.click(startBtn);
-    expect(await screen.findByRole("button", { name: "Stop Device" })).toBeInTheDocument();
-    expect(document.getElementById("tab-device-dot")).toHaveClass("ok");
+    expect(document.getElementById("device-start-btn")).not.toBeInTheDocument();
+    expect(document.getElementById("device-stop-btn")).not.toBeInTheDocument();
   });
 
   it("auto-selects Node tab on pure-Node machine when URL has no hash", async () => {
@@ -1618,5 +1571,315 @@ describe("tunn up React control room", () => {
     );
     expect(document.getElementById("tab-node-dot")).toHaveClass("ok");
     expect(document.getElementById("tab-device-dot")).not.toHaveClass("ok");
+  });
+
+  it("hides Node tab for device-only room role and shows Device + Topology", async () => {
+    window.history.replaceState({}, "", "/");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/v1/status") {
+          return jsonResponse(
+            makeStatus({
+              status: {
+                running: false,
+                node_enabled: false,
+                device_enabled: true,
+                room_roles: { device: true, node: false },
+              },
+              device: { running: true },
+            }),
+          );
+        }
+        if (url.startsWith("/v1/exit")) return jsonResponse(makeExit());
+        if (url === "/v1/ping") return jsonResponse({ results: {} });
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    render(<App />);
+    await waitFor(() =>
+      expect(document.getElementById("tab-node")).not.toBeInTheDocument(),
+    );
+    expect(document.getElementById("tab-topology")).toBeInTheDocument();
+    expect(document.getElementById("tab-device")).toBeInTheDocument();
+  });
+
+  it("hides Device tab for node-only room role and auto-selects Node tab", async () => {
+    window.history.replaceState({}, "", "/");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/v1/status") {
+          return jsonResponse(
+            makeStatus({
+              status: {
+                running: true,
+                node_enabled: true,
+                device_enabled: false,
+                room_roles: { device: false, node: true },
+              },
+              device: { running: false },
+            }),
+          );
+        }
+        if (url.startsWith("/v1/exit")) {
+          return jsonResponse({ enabled: false, status: "idle" });
+        }
+        if (url === "/v1/ping") return jsonResponse({ results: {} });
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    render(<App />);
+    await waitFor(() =>
+      expect(document.getElementById("tab-device")).not.toBeInTheDocument(),
+    );
+    expect(document.getElementById("tab-topology")).toBeInTheDocument();
+    expect(document.getElementById("tab-node")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+  });
+
+  it("shows all three tabs for dual-role and when room_roles is omitted (fail-open)", async () => {
+    for (const roomRoles of [{ device: true, node: true }, undefined]) {
+      cleanup();
+      window.history.replaceState({}, "", "/");
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url === "/v1/status") {
+            return jsonResponse(
+              makeStatus({
+                status: {
+                  running: false,
+                  node_enabled: false,
+                  device_enabled: false,
+                  room_roles: roomRoles,
+                },
+                device: { running: false },
+              }),
+            );
+          }
+          if (url.startsWith("/v1/exit")) {
+            return jsonResponse({ enabled: false, status: "idle" });
+          }
+          if (url === "/v1/ping") return jsonResponse({ results: {} });
+          return jsonResponse({}, 404);
+        }),
+      );
+
+      render(<App />);
+      await waitFor(() =>
+        expect(document.getElementById("conn-status")).toHaveTextContent(
+          "Connected",
+        ),
+      );
+      expect(document.getElementById("tab-topology")).toBeInTheDocument();
+      expect(document.getElementById("tab-device")).toBeInTheDocument();
+      expect(document.getElementById("tab-node")).toBeInTheDocument();
+    }
+  });
+
+  it("keeps Device or Node tab visible when that subsystem is running locally despite room_roles=false", async () => {
+    // Device running locally while room_roles.device=false
+    window.history.replaceState({}, "", "/");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/v1/status") {
+          return jsonResponse(
+            makeStatus({
+              status: {
+                running: false,
+                room_roles: { device: false, node: true },
+              },
+              device: { running: true },
+            }),
+          );
+        }
+        if (url.startsWith("/v1/exit")) return jsonResponse(makeExit());
+        if (url === "/v1/ping") return jsonResponse({ results: {} });
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    render(<App />);
+    await waitFor(() =>
+      expect(document.getElementById("conn-status")).toHaveTextContent(
+        "Connected",
+      ),
+    );
+    expect(document.getElementById("tab-device")).toBeInTheDocument();
+    expect(document.getElementById("tab-node")).toBeInTheDocument();
+
+    // Node running locally while room_roles.node=false
+    cleanup();
+    window.history.replaceState({}, "", "/");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/v1/status") {
+          return jsonResponse(
+            makeStatus({
+              status: {
+                running: true,
+                room_roles: { device: true, node: false },
+              },
+              device: { running: false },
+            }),
+          );
+        }
+        if (url.startsWith("/v1/exit")) {
+          return jsonResponse({ enabled: false, status: "idle" });
+        }
+        if (url === "/v1/ping") return jsonResponse({ results: {} });
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    render(<App />);
+    await waitFor(() =>
+      expect(document.getElementById("conn-status")).toHaveTextContent(
+        "Connected",
+      ),
+    );
+    expect(document.getElementById("tab-device")).toBeInTheDocument();
+    expect(document.getElementById("tab-node")).toBeInTheDocument();
+  });
+
+  it("falls back to Topology and updates hash when URL hash targets a hidden tab", async () => {
+    window.history.replaceState({}, "", "/#node");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/v1/status") {
+          return jsonResponse(
+            makeStatus({
+              status: {
+                running: false,
+                node_enabled: false,
+                device_enabled: true,
+                room_roles: { device: true, node: false },
+              },
+              device: { running: true },
+            }),
+          );
+        }
+        if (url.startsWith("/v1/exit")) return jsonResponse(makeExit());
+        if (url === "/v1/ping") return jsonResponse({ results: {} });
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    render(<App />);
+    await waitFor(() =>
+      expect(document.getElementById("tab-topology")).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    expect(document.getElementById("tab-node")).not.toBeInTheDocument();
+    expect(window.location.hash).toBe("#topology");
+
+    // Also verify #device fallback when device tab is hidden
+    cleanup();
+    window.history.replaceState({}, "", "/#device");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/v1/status") {
+          return jsonResponse(
+            makeStatus({
+              status: {
+                running: true,
+                node_enabled: true,
+                device_enabled: false,
+                room_roles: { device: false, node: true },
+              },
+              device: { running: false },
+            }),
+          );
+        }
+        if (url.startsWith("/v1/exit")) {
+          return jsonResponse({ enabled: false, status: "idle" });
+        }
+        if (url === "/v1/ping") return jsonResponse({ results: {} });
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    render(<App />);
+    await waitFor(() =>
+      expect(document.getElementById("tab-topology")).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    expect(document.getElementById("tab-device")).not.toBeInTheDocument();
+    expect(window.location.hash).toBe("#topology");
+  });
+
+  it("cycles keyboard navigation only through visible tabs", async () => {
+    window.history.replaceState({}, "", "/#topology");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/v1/status") {
+          return jsonResponse(
+            makeStatus({
+              status: {
+                running: true,
+                node_enabled: true,
+                device_enabled: false,
+                room_roles: { device: false, node: true },
+              },
+              device: { running: false },
+            }),
+          );
+        }
+        if (url.startsWith("/v1/exit")) {
+          return jsonResponse({ enabled: false, status: "idle" });
+        }
+        if (url === "/v1/ping") return jsonResponse({ results: {} });
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    render(<App />);
+    await waitFor(() =>
+      expect(document.getElementById("tab-device")).not.toBeInTheDocument(),
+    );
+
+    const topoTab = document.getElementById("tab-topology")!;
+    const nodeTab = document.getElementById("tab-node")!;
+    expect(topoTab).toHaveAttribute("aria-selected", "true");
+
+    // ArrowRight skips hidden Device tab and lands on Node
+    fireEvent.keyDown(topoTab, { key: "ArrowRight" });
+    expect(nodeTab).toHaveAttribute("aria-selected", "true");
+
+    // ArrowRight wraps from Node back to Topology
+    fireEvent.keyDown(nodeTab, { key: "ArrowRight" });
+    expect(topoTab).toHaveAttribute("aria-selected", "true");
+
+    // ArrowLeft from Topology wraps to Node
+    fireEvent.keyDown(topoTab, { key: "ArrowLeft" });
+    expect(nodeTab).toHaveAttribute("aria-selected", "true");
+
+    // Home goes to Topology, End goes to Node
+    fireEvent.keyDown(nodeTab, { key: "Home" });
+    expect(topoTab).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(topoTab, { key: "End" });
+    expect(nodeTab).toHaveAttribute("aria-selected", "true");
   });
 });

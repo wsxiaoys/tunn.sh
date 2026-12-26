@@ -9,6 +9,8 @@ export interface TopbarProps {
   connection: ConnectionState;
   listen?: string;
   activeTab: PanelTab;
+  showDeviceTab: boolean;
+  showNodeTab: boolean;
   deviceDotClass: string;
   nodeDotClass: string;
   themePref: ThemePref;
@@ -22,6 +24,8 @@ export function Topbar({
   connection,
   listen,
   activeTab,
+  showDeviceTab,
+  showNodeTab,
   deviceDotClass,
   nodeDotClass,
   themePref,
@@ -97,42 +101,46 @@ export function Topbar({
           >
             Topology
           </button>
-          <button
-            id="tab-device"
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={activeTab === "device"}
-            aria-controls="panel-device"
-            tabIndex={activeTab === "device" ? 0 : -1}
-            onClick={() => onSelectTab("device")}
-            onKeyDown={onTabKeyDown}
-          >
-            <span
-              className={deviceDotClass}
-              id="tab-device-dot"
-              aria-hidden="true"
-            />
-            Device
-          </button>
-          <button
-            id="tab-node"
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={activeTab === "node"}
-            aria-controls="panel-node"
-            tabIndex={activeTab === "node" ? 0 : -1}
-            onClick={() => onSelectTab("node")}
-            onKeyDown={onTabKeyDown}
-          >
-            <span
-              className={nodeDotClass}
-              id="tab-node-dot"
-              aria-hidden="true"
-            />
-            Node
-          </button>
+          {showDeviceTab && (
+            <button
+              id="tab-device"
+              type="button"
+              role="tab"
+              className="tab-btn"
+              aria-selected={activeTab === "device"}
+              aria-controls="panel-device"
+              tabIndex={activeTab === "device" ? 0 : -1}
+              onClick={() => onSelectTab("device")}
+              onKeyDown={onTabKeyDown}
+            >
+              <span
+                className={deviceDotClass}
+                id="tab-device-dot"
+                aria-hidden="true"
+              />
+              Device
+            </button>
+          )}
+          {showNodeTab && (
+            <button
+              id="tab-node"
+              type="button"
+              role="tab"
+              className="tab-btn"
+              aria-selected={activeTab === "node"}
+              aria-controls="panel-node"
+              tabIndex={activeTab === "node" ? 0 : -1}
+              onClick={() => onSelectTab("node")}
+              onKeyDown={onTabKeyDown}
+            >
+              <span
+                className={nodeDotClass}
+                id="tab-node-dot"
+                aria-hidden="true"
+              />
+              Node
+            </button>
+          )}
         </div>
 
         <div className="topbar-right">

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { DeviceCard } from "./components/DeviceCard";
 import { LogsCard } from "./components/LogsCard";
 import { NodeCard } from "./components/NodeCard";
@@ -8,8 +8,6 @@ import { Topbar, type PanelTab } from "./components/Topbar";
 import { TopologyView } from "./components/TopologyView";
 import { usePanelController } from "./controller";
 import { useTheme } from "./theme";
-
-const TAB_ORDER: PanelTab[] = ["topology", "device", "node"];
 
 function parseTabFromHash(hash: string): PanelTab {
   const normalized = hash.replace(/^#/, "").trim().toLowerCase();
@@ -41,12 +39,29 @@ export function App() {
     clearLogs,
     toggleNodeAutoScroll,
     clearNodeLogs,
-    startNode,
-    stopNode,
-    reloadNode,
-    startDevice,
-    stopDevice,
   } = usePanelController(activeTab);
+
+  const showDeviceTab =
+    !state.status?.room_roles ||
+    state.status.room_roles.device ||
+    Boolean(state.status.device?.running);
+  const showNodeTab =
+    !state.status?.room_roles ||
+    state.status.room_roles.node ||
+    Boolean(state.status.running);
+
+  const visibleTabs = useMemo<PanelTab[]>(() => {
+    const tabs: PanelTab[] = ["topology"];
+    if (showDeviceTab) tabs.push("device");
+    if (showNodeTab) tabs.push("node");
+    return tabs;
+  }, [showDeviceTab, showNodeTab]);
+
+  const effectiveTab: PanelTab =
+    (activeTab === "device" && !showDeviceTab) ||
+    (activeTab === "node" && !showNodeTab)
+      ? "topology"
+      : activeTab;
 
   useEffect(() => {
     const onHashChange = () => {
@@ -63,13 +78,26 @@ export function App() {
   // is running in pure-Node mode (Node running, Device stopped).
   useEffect(() => {
     if (userSelectedTabRef.current || !state.status) return;
-    if (state.status.running && !state.status.device?.running) {
+    if (state.status.running && !state.status.device?.running && showNodeTab) {
       userSelectedTabRef.current = true;
       setActiveTab("node");
     } else {
       userSelectedTabRef.current = true;
     }
-  }, [state.status]);
+  }, [state.status, showNodeTab]);
+
+  // Fall back to Topology when the active tab becomes hidden (including via #device / #node hash).
+  useEffect(() => {
+    if (
+      (activeTab === "device" && !showDeviceTab) ||
+      (activeTab === "node" && !showNodeTab)
+    ) {
+      setActiveTab("topology");
+      if (parseTabFromHash(window.location.hash) === activeTab) {
+        window.history.replaceState(null, "", "#topology");
+      }
+    }
+  }, [activeTab, showDeviceTab, showNodeTab]);
 
   const selectTab = useCallback((tab: PanelTab) => {
     userSelectedTabRef.current = true;
@@ -82,16 +110,17 @@ export function App() {
 
   const onTabKeyDown = useCallback(
     (e: KeyboardEvent<HTMLButtonElement>) => {
-      const idx = TAB_ORDER.indexOf(activeTab);
+      const idx = visibleTabs.indexOf(effectiveTab);
+      if (idx < 0 || visibleTabs.length === 0) return;
       let next: PanelTab | null = null;
       if (e.key === "ArrowRight") {
-        next = TAB_ORDER[(idx + 1) % TAB_ORDER.length];
+        next = visibleTabs[(idx + 1) % visibleTabs.length];
       } else if (e.key === "ArrowLeft") {
-        next = TAB_ORDER[(idx - 1 + TAB_ORDER.length) % TAB_ORDER.length];
+        next = visibleTabs[(idx - 1 + visibleTabs.length) % visibleTabs.length];
       } else if (e.key === "Home") {
-        next = TAB_ORDER[0];
+        next = visibleTabs[0];
       } else if (e.key === "End") {
-        next = TAB_ORDER[TAB_ORDER.length - 1];
+        next = visibleTabs[visibleTabs.length - 1];
       }
       if (next) {
         e.preventDefault();
@@ -99,7 +128,7 @@ export function App() {
         document.getElementById(`tab-${next}`)?.focus();
       }
     },
-    [activeTab, selectTab],
+    [effectiveTab, selectTab, visibleTabs],
   );
 
   const deviceDotClass = state.status?.device?.running
@@ -117,7 +146,9 @@ export function App() {
       <Topbar
         connection={state.connection}
         listen={state.status?.device?.listen}
-        activeTab={activeTab}
+        activeTab={effectiveTab}
+        showDeviceTab={showDeviceTab}
+        showNodeTab={showNodeTab}
         deviceDotClass={deviceDotClass}
         nodeDotClass={nodeDotClass}
         themePref={themePref}
@@ -135,7 +166,7 @@ export function App() {
           onDismiss={dismissPrompt}
         />
 
-        {activeTab === "topology" ? (
+        {effectiveTab === "topology" ? (
           <TopologyView
             status={state.status}
             exitData={state.exit.data}
@@ -144,7 +175,7 @@ export function App() {
             pingErrors={state.ping.errors}
             onPingNode={(target) => void pingNode(target)}
           />
-        ) : activeTab === "device" ? (
+        ) : effectiveTab === "device" ? (
           <div
             id="panel-device"
             role="tabpanel"
@@ -168,13 +199,7 @@ export function App() {
                 onChangeExitNode={(node) => void changeExitNode(node)}
               />
               <div className="device-right-col">
-                <DeviceCard
-                  device={state.status?.device ?? null}
-                  actionBusy={state.deviceAction.busy}
-                  actionError={state.deviceAction.error}
-                  onStart={() => void startDevice()}
-                  onStop={() => void stopDevice()}
-                />
+                <DeviceCard device={state.status?.device ?? null} />
                 <LogsCard
                   title="Device Logs"
                   lines={state.logs.lines}
@@ -194,14 +219,7 @@ export function App() {
             className="tab-panel"
           >
             <div className="device-grid">
-              <NodeCard
-                status={state.status}
-                actionBusy={state.nodeAction.busy}
-                actionError={state.nodeAction.error}
-                onStart={() => void startNode()}
-                onStop={() => void stopNode()}
-                onReload={() => void reloadNode()}
-              />
+              <NodeCard status={state.status} />
               <LogsCard
                 title="Node Logs"
                 lines={state.nodeLogs.lines}

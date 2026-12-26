@@ -48,6 +48,7 @@ const (
 	windowsSystemDeviceErr = "device/PAC cannot be enabled under a Windows --system (S4U) service; re-run `tunn connect --session` or install as a non-elevated logon task"
 	noPanelDeviceErr       = "device/PAC cannot be enabled when the daemon is running with --no-panel"
 	panelUnavailableErr    = "device/PAC cannot be enabled because the panel port was unavailable at daemon startup; restart the daemon with an available --port"
+	roomRolesCacheTTL      = 30 * time.Second
 )
 
 // daemonSupervisorConfig configures the unified `tunn _daemon` supervisor.
@@ -121,6 +122,12 @@ type daemonSupervisor struct {
 	sigAllowSSH bool
 	sigCancel   context.CancelFunc
 	sigDone     chan struct{}
+
+	// Cached room roles from `ssh <relay> info --json` (fail-open when nil).
+	rolesMu        sync.Mutex
+	roomRoles      *roomRoles
+	rolesFetchedAt time.Time
+	rolesInFlight  bool
 
 	// Fatal/exit propagation when Node exits on its own with Device stopped.
 	exitCodeMu sync.Mutex
@@ -356,6 +363,8 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 	if wantNode {
 		d.startNode(true)
 	}
+
+	d.refreshRoomRolesAsync()
 
 	fmt.Fprintf(d.panelLog, "daemon ready (sock=%s, panel=%s, node=%v, device=%v, relay=%s)\n",
 		d.sockPath, d.panelAddr, wantNode, d.isDeviceRunning(), d.effectiveRelay())
@@ -924,6 +933,58 @@ func (d *daemonSupervisor) buildMux() *http.ServeMux {
 	return mux
 }
 
+func (d *daemonSupervisor) cachedRoomRoles() *roomRoles {
+	d.rolesMu.Lock()
+	var cp *roomRoles
+	if d.roomRoles != nil {
+		r := *d.roomRoles
+		cp = &r
+	}
+	stale := d.rolesFetchedAt.IsZero() || time.Since(d.rolesFetchedAt) >= roomRolesCacheTTL
+	d.rolesMu.Unlock()
+
+	if stale {
+		d.refreshRoomRolesAsync()
+	}
+	return cp
+}
+
+func (d *daemonSupervisor) refreshRoomRolesAsync() {
+	if d.ctx.Err() != nil {
+		return
+	}
+	d.rolesMu.Lock()
+	if d.rolesInFlight {
+		d.rolesMu.Unlock()
+		return
+	}
+	d.rolesInFlight = true
+	d.rolesMu.Unlock()
+
+	relay := d.effectiveRelay()
+	fetchFn := upFetchRoomRoles
+	go func() {
+		defer func() {
+			d.rolesMu.Lock()
+			d.rolesInFlight = false
+			d.rolesMu.Unlock()
+		}()
+		if d.ctx.Err() != nil {
+			return
+		}
+		roles, err := fetchFn(d.ctx, relay)
+		d.rolesMu.Lock()
+		d.rolesFetchedAt = time.Now()
+		if err == nil && roles != nil {
+			cp := *roles
+			d.roomRoles = &cp
+		} else if err != nil {
+			d.roomRoles = nil
+		}
+		d.rolesMu.Unlock()
+	}()
+}
+
 func (d *daemonSupervisor) buildStatusReport() statusReport {
 	st := node.Status(statusConfig())
 	nodeRunning := d.isNodeRunning()
@@ -963,6 +1024,7 @@ func (d *daemonSupervisor) buildStatusReport() statusReport {
 		PanelPort:     d.panelPort,
 		NodeEnabled:   nodeRunning,
 		DeviceEnabled: d.isDeviceRunning(),
+		RoomRoles:     d.cachedRoomRoles(),
 		NotesPath:     notesPath,
 		Device:        dev,
 	}
@@ -1065,6 +1127,10 @@ func (d *daemonSupervisor) handleNodeStart(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !isUnixSocketRequest(r.Context()) {
+		writeJSONError(w, http.StatusForbidden, "forbidden: node lifecycle is only allowed over daemon.sock")
+		return
+	}
 	if err := d.persistPrefs(func(p *prefs.Prefs) { p.Node.Enabled = true }); err != nil {
 		fmt.Fprintf(d.nodeLog, "save prefs on node start failed: %v\n", err)
 	}
@@ -1079,6 +1145,10 @@ func (d *daemonSupervisor) handleNodeStop(w http.ResponseWriter, r *http.Request
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !isUnixSocketRequest(r.Context()) {
+		writeJSONError(w, http.StatusForbidden, "forbidden: node lifecycle is only allowed over daemon.sock")
 		return
 	}
 	if err := d.persistPrefs(func(p *prefs.Prefs) { p.Node.Enabled = false }); err != nil {
@@ -1097,6 +1167,10 @@ func (d *daemonSupervisor) handleNodeReload(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !isUnixSocketRequest(r.Context()) {
+		writeJSONError(w, http.StatusForbidden, "forbidden: node lifecycle is only allowed over daemon.sock")
+		return
+	}
 	d.reloadNode()
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
@@ -1108,6 +1182,10 @@ func (d *daemonSupervisor) handleDeviceStart(w http.ResponseWriter, r *http.Requ
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !isUnixSocketRequest(r.Context()) {
+		writeJSONError(w, http.StatusForbidden, "forbidden: device lifecycle is only allowed over daemon.sock")
 		return
 	}
 	if err := d.startDevice(); err != nil {
@@ -1139,6 +1217,10 @@ func (d *daemonSupervisor) handleDeviceStop(w http.ResponseWriter, r *http.Reque
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !isUnixSocketRequest(r.Context()) {
+		writeJSONError(w, http.StatusForbidden, "forbidden: device lifecycle is only allowed over daemon.sock")
 		return
 	}
 	restored, skipped, err := d.stopDevice(true)

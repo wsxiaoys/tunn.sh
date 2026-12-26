@@ -6,9 +6,7 @@ import {
   fetchRewritePrompt,
   fetchStatus,
   openLogs,
-  postDeviceAction,
   postExit,
-  postNodeAction,
   postPing,
   postRewrite,
   postWeb,
@@ -39,11 +37,6 @@ export interface PanelController {
   clearLogs: () => void;
   toggleNodeAutoScroll: () => void;
   clearNodeLogs: () => void;
-  startNode: () => Promise<void>;
-  stopNode: () => Promise<void>;
-  reloadNode: () => Promise<void>;
-  startDevice: () => Promise<void>;
-  stopDevice: () => Promise<void>;
 }
 
 export function usePanelController(activeTab: PanelTab = "topology"): PanelController {
@@ -230,49 +223,6 @@ export function usePanelController(activeTab: PanelTab = "topology"): PanelContr
     dispatch({ type: "NODE_LOGS_CLEAR" });
   }, []);
 
-  const runNodeAction = useCallback(
-    async (action: "start" | "stop" | "reload") => {
-      if (stateRef.current.nodeAction.busy) return;
-      dispatch({ type: "NODE_ACTION_START" });
-      try {
-        await postNodeAction(action);
-        await loadStatus();
-        dispatch({ type: "NODE_ACTION_DONE" });
-      } catch (err) {
-        dispatch({
-          type: "NODE_ACTION_ERROR",
-          error: `Failed to ${action} node: ${errorMessage(err)}`,
-        });
-      }
-    },
-    [loadStatus],
-  );
-
-  const startNode = useCallback(() => runNodeAction("start"), [runNodeAction]);
-  const stopNode = useCallback(() => runNodeAction("stop"), [runNodeAction]);
-  const reloadNode = useCallback(() => runNodeAction("reload"), [runNodeAction]);
-
-  const runDeviceAction = useCallback(
-    async (action: "start" | "stop") => {
-      if (stateRef.current.deviceAction.busy) return;
-      dispatch({ type: "DEVICE_ACTION_START" });
-      try {
-        await postDeviceAction(action);
-        await Promise.all([loadStatus(), loadExit(true)]);
-        dispatch({ type: "DEVICE_ACTION_DONE" });
-      } catch (err) {
-        dispatch({
-          type: "DEVICE_ACTION_ERROR",
-          error: `Failed to ${action} device: ${errorMessage(err)}`,
-        });
-      }
-    },
-    [loadStatus, loadExit],
-  );
-
-  const startDevice = useCallback(() => runDeviceAction("start"), [runDeviceAction]);
-  const stopDevice = useCallback(() => runDeviceAction("stop"), [runDeviceAction]);
-
   useEffect(() => {
     // Load rewrite prompt if ?rewrite_prompt=<id> is present.
     const params = new URLSearchParams(window.location.search);
@@ -342,10 +292,5 @@ export function usePanelController(activeTab: PanelTab = "topology"): PanelContr
     clearLogs,
     toggleNodeAutoScroll,
     clearNodeLogs,
-    startNode,
-    stopNode,
-    reloadNode,
-    startDevice,
-    stopDevice,
   };
 }

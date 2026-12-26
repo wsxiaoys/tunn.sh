@@ -14,17 +14,25 @@ import (
 	"tunn.sh/internal/prefs"
 )
 
+// roomRoles reports which room roles this machine's SSH public key holds on
+// the relay (from `ssh <relay> info --json`). Omitted when unavailable.
+type roomRoles struct {
+	Device bool `json:"device"`
+	Node   bool `json:"node"`
+}
+
 // statusReport is the shared payload for `tunn status --json` and the unified
 // daemon's `GET /v1/status`: the node daemon fields (embedded, so they keep
 // their top-level names and existing consumers keep working) plus top-level
 // unified daemon fields (`relay`, `panel_port`, `node_enabled`,
-// `device_enabled`) and the caller-side `device` section.
+// `device_enabled`, `room_roles`) and the caller-side `device` section.
 type statusReport struct {
 	node.DaemonStatus
 	Relay         string       `json:"relay,omitempty"`
 	PanelPort     int          `json:"panel_port,omitempty"`
 	NodeEnabled   bool         `json:"node_enabled"`
 	DeviceEnabled bool         `json:"device_enabled"`
+	RoomRoles     *roomRoles   `json:"room_roles,omitempty"`
 	NotesPath     string       `json:"notes_path,omitempty"`
 	Device        deviceStatus `json:"device"`
 }
