@@ -6,8 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
+	"os"
+	"runtime"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -91,18 +96,92 @@ type spliceEdge struct {
 
 func (f *redisFleet) spliceEdge(t *testing.T, id string) spliceEdge {
 	t.Helper()
-	addr := freeLoopback(t)
-	m := f.edgeAt(t, id, addr)
-	l, err := interedge.Listen(addr, id, m.ServeSplice)
-	if err != nil {
-		t.Fatal(err)
+	var (
+		edge atomic.Pointer[Mesh]
+		l    *interedge.Listener
+		addr string
+		err  error
+	)
+	for range 8 {
+		addr = freeLoopback(t)
+		l, err = interedge.Listen(addr, id, func(s *yamux.Stream, from string) {
+			m := edge.Load()
+			if m == nil {
+				s.Close()
+				return
+			}
+			m.ServeSplice(s, from)
+		})
+		if err == nil {
+			break
+		}
+		if !isAddrInUseErr(err) {
+			t.Fatal(err)
+		}
 	}
+	if err != nil {
+		t.Fatalf("interedge.Listen(%s): %v", addr, err)
+	}
+	m := f.edgeAt(t, id, addr)
+	edge.Store(m)
 	t.Cleanup(func() { l.Close() })
 	return spliceEdge{m: m, l: l, addr: addr}
 }
 
+func isAddrInUseErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "address already in use") ||
+		strings.Contains(msg, "only one usage of each socket address")
+}
+
+func freeNonEphemeralLoopbackAddr() (string, bool) {
+	if runtime.GOOS != "linux" {
+		return "", false
+	}
+	raw, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range")
+	if err != nil {
+		return "", false
+	}
+	var lo, hi int
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(raw)), "%d %d", &lo, &hi); err != nil || lo <= 0 || hi < lo {
+		return "", false
+	}
+	below := max(0, min(lo, 65535)-1024)
+	aboveStart := max(hi+1, 1024)
+	above := max(0, 65534-aboveStart+1)
+	total := below + above
+	if total == 0 {
+		return "", false
+	}
+	for range 32 {
+		idx := rand.IntN(total)
+		var port int
+		if idx < below {
+			port = 1024 + idx
+		} else {
+			port = aboveStart + (idx - below)
+		}
+		if port < 1 || port > 65534 {
+			continue
+		}
+		addr := fmt.Sprintf("127.0.0.1:%d", port)
+		ln, err := net.Listen("tcp", addr)
+		if err == nil {
+			ln.Close()
+			return addr, true
+		}
+	}
+	return "", false
+}
+
 func freeLoopback(t *testing.T) string {
 	t.Helper()
+	if addr, ok := freeNonEphemeralLoopbackAddr(); ok {
+		return addr
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
