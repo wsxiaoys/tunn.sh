@@ -20,6 +20,7 @@ import (
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/httprewrite"
+	"tunn.sh/internal/naming"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/sysproxy"
@@ -85,11 +86,14 @@ func newWebUIHandler(sub fs.FS) http.Handler {
 }
 
 // localSecurityMiddleware enforces:
-//   - 403 for any request whose Host is not 127.0.0.1:<port> or localhost:<port>
+//   - 403 for any request whose Host is not 127.0.0.1:<port>, localhost:<port>,
+//     or <self>.tunn:<port> (case-insensitive, when selfNode returns a valid
+//     single-label node name)
 //   - 403 for a mutating POST /v1/* without same-origin evidence
 //     (Sec-Fetch-Site: same-origin, matching Origin, or a non-browser client
-//     sending neither Origin nor Sec-Fetch-Site).
-func localSecurityMiddleware(port int, next http.Handler) http.Handler {
+//     sending neither Origin nor Sec-Fetch-Site). Loopback Hosts accept either
+//     loopback Origin; <self>.tunn:<port> requires Origin == "http://"+host.
+func localSecurityMiddleware(port int, next http.Handler, selfNode func() string) http.Handler {
 	portStr := strconv.Itoa(port)
 	allowedHost1 := "127.0.0.1:" + portStr
 	allowedHost2 := "localhost:" + portStr
@@ -98,7 +102,15 @@ func localSecurityMiddleware(port int, next http.Handler) http.Handler {
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := strings.ToLower(strings.TrimSpace(r.Host))
-		if host != allowedHost1 && host != allowedHost2 {
+		isLoopback := host == allowedHost1 || host == allowedHost2
+		isSelfTunn := false
+		if !isLoopback && selfNode != nil {
+			name := strings.ToLower(strings.TrimSpace(selfNode()))
+			if naming.ValidName(name) {
+				isSelfTunn = host == name+naming.TargetSuffix+":"+portStr
+			}
+		}
+		if !isLoopback && !isSelfTunn {
 			http.Error(w, "forbidden: invalid Host header", http.StatusForbidden)
 			return
 		}
@@ -109,9 +121,16 @@ func localSecurityMiddleware(port int, next http.Handler) http.Handler {
 				http.Error(w, "forbidden: cross-site request", http.StatusForbidden)
 				return
 			}
-			if origin != "" && origin != allowedOrigin1 && origin != allowedOrigin2 {
-				http.Error(w, "forbidden: cross-origin request", http.StatusForbidden)
-				return
+			if origin != "" {
+				if isLoopback {
+					if origin != allowedOrigin1 && origin != allowedOrigin2 {
+						http.Error(w, "forbidden: cross-origin request", http.StatusForbidden)
+						return
+					}
+				} else if origin != "http://"+host {
+					http.Error(w, "forbidden: cross-origin request", http.StatusForbidden)
+					return
+				}
 			}
 		}
 		next.ServeHTTP(w, r)

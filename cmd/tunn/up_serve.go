@@ -104,7 +104,7 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 
 	rt := newUpRuntime(actualAddr, actualPort, exitClient, cfg, ring, logWriter, initialWebEnabled)
 	rt.persistPrefs = localPersistPrefs
-	secured := localSecurityMiddleware(actualPort, rt.buildMux())
+	secured := localSecurityMiddleware(actualPort, rt.buildMux(), localNodeName)
 
 	proxyHandler, err := upNewProxyHandler(webproxy.Config{
 		Addr:           actualAddr,

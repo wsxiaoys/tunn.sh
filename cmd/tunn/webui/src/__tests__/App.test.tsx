@@ -18,7 +18,7 @@ import type {
   StatusReport,
 } from "../api";
 import { THEME_STORAGE_KEY } from "../theme";
-import { formatDirectLine, formatSince } from "../utils";
+import { formatDirectLine, formatSince, nodePanelUrl } from "../utils";
 
 class MockEventSource {
   static instances: MockEventSource[] = [];
@@ -2116,5 +2116,148 @@ describe("tunn up React control room", () => {
     // Attempting to submit the rewrite form must not fire a 409 POST
     fireEvent.submit(proxyCard.querySelector("#rewrite-add-form")!);
     expect(postCalls).toEqual([]);
+  });
+
+  it("validates nodePanelUrl for single-label names and rejects invalid inputs", () => {
+    expect(nodePanelUrl("alpha")).toBe("http://alpha.tunn:22879/");
+    expect(nodePanelUrl("Build-Box-1")).toBe("http://build-box-1.tunn:22879/");
+    expect(nodePanelUrl("a")).toBe("http://a.tunn:22879/");
+    expect(nodePanelUrl("")).toBeNull();
+    expect(nodePanelUrl("-leading")).toBeNull();
+    expect(nodePanelUrl("trailing-")).toBeNull();
+    expect(nodePanelUrl("a.b")).toBeNull();
+    expect(nodePanelUrl("alpha.tunn")).toBeNull();
+    expect(nodePanelUrl("alpha/path")).toBeNull();
+    expect(nodePanelUrl("alpha:123")).toBeNull();
+    expect(nodePanelUrl("bad name")).toBeNull();
+  });
+
+  it("renders clickable :22879 panel links on remote non-device nodes in Inspector and SVG map without changing selection", () => {
+    const status = makeStatus({
+      exit: {
+        enabled: true,
+        selected_node: "alpha",
+        nodes: [
+          {
+            name: "alpha",
+            status: "online",
+            platform: "linux/amd64",
+            nat: "restricted-cone",
+            relay: true,
+          },
+          {
+            name: "beta",
+            status: "online",
+            platform: "linux/amd64",
+            nat: "full-cone",
+            relay: false,
+          },
+        ],
+      },
+      status: {
+        node: "workstation-a",
+        inbound_sessions: [
+          {
+            id: "exit-1",
+            service: "exit",
+            peer: "tablet-1",
+            peer_kind: "device",
+            route: "peer-relay",
+            started_at: "2026-04-01T10:00:00Z",
+            updated_at: "2026-04-01T10:00:00Z",
+          },
+        ],
+      },
+    });
+
+    const { container } = render(
+      <TopologyView
+        status={status}
+        exitData={status.device.exit ?? null}
+        pingResults={{}}
+        pingBusyTargets={{}}
+        pingErrors={{}}
+        onPingNode={() => {}}
+      />,
+    );
+
+    const inspector = container.querySelector("#topo-inspector")!;
+    expect(inspector.querySelector("#inspector-node-name")).toHaveTextContent(
+      "alpha",
+    );
+
+    // Inspector bar shows clickable panel link alongside Ping for remote non-device node
+    const panelLink = inspector.querySelector(
+      "#inspector-panel-link",
+    ) as HTMLAnchorElement | null;
+    expect(panelLink).toBeInTheDocument();
+    expect(panelLink).toHaveAttribute("href", "http://alpha.tunn:22879/");
+    expect(panelLink).toHaveAttribute("target", "_blank");
+    expect(panelLink).toHaveAttribute("rel", "noopener noreferrer");
+    expect(
+      inspector.querySelector(".inspector-actions #inspector-ping-btn"),
+    ).toBeInTheDocument();
+
+    // SVG map renders .topo-node-link on remote non-device nodes (alpha, beta) only
+    const svgLinks = Array.from(
+      container.querySelectorAll<HTMLAnchorElement>(".topo-node-link"),
+    );
+    expect(svgLinks.map((a) => a.getAttribute("href")).sort()).toEqual([
+      "http://alpha.tunn:22879/",
+      "http://beta.tunn:22879/",
+    ]);
+    for (const a of svgLinks) {
+      expect(a).toHaveAttribute("target", "_blank");
+      expect(a).toHaveAttribute("rel", "noopener noreferrer");
+    }
+
+    // Local node and device-only peer do not have SVG panel links
+    expect(
+      container.querySelector(
+        ".topo-node-link[href=\"http://workstation-a.tunn:22879/\"]",
+      ),
+    ).toBeNull();
+    expect(
+      container.querySelector(
+        ".topo-node-link[href=\"http://tablet-1.tunn:22879/\"]",
+      ),
+    ).toBeNull();
+
+    // Clicking beta SVG panel link stops propagation so selection stays on alpha
+    const betaLink = container.querySelector(
+      ".topo-node-link[href=\"http://beta.tunn:22879/\"]",
+    )!;
+    fireEvent.click(betaLink);
+    expect(inspector.querySelector("#inspector-node-name")).toHaveTextContent(
+      "alpha",
+    );
+    fireEvent.keyDown(betaLink, { key: "Enter" });
+    expect(inspector.querySelector("#inspector-node-name")).toHaveTextContent(
+      "alpha",
+    );
+
+    // Clicking beta node plate itself still selects beta and updates Inspector link
+    fireEvent.click(screen.getByLabelText("Inspect node beta"));
+    expect(inspector.querySelector("#inspector-node-name")).toHaveTextContent(
+      "beta",
+    );
+    expect(inspector.querySelector("#inspector-panel-link")).toHaveAttribute(
+      "href",
+      "http://beta.tunn:22879/",
+    );
+
+    // Local node omits #inspector-panel-link
+    fireEvent.click(screen.getByLabelText("Inspect local node workstation-a"));
+    expect(inspector.querySelector("#inspector-node-name")).toHaveTextContent(
+      "workstation-a",
+    );
+    expect(inspector.querySelector("#inspector-panel-link")).toBeNull();
+
+    // Device-only peer omits #inspector-panel-link
+    fireEvent.click(screen.getByLabelText("Inspect node tablet-1"));
+    expect(inspector.querySelector("#inspector-node-name")).toHaveTextContent(
+      "tablet-1",
+    );
+    expect(inspector.querySelector("#inspector-panel-link")).toBeNull();
   });
 });

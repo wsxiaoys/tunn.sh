@@ -121,6 +121,7 @@ body {
 .seg-btn,
 .switch,
 .topo-node-hit,
+.topo-node-link,
 .chip-toggle {
   -webkit-tap-highlight-color: transparent;
 }
@@ -1240,6 +1241,36 @@ pre,
   outline-offset: 2px;
 }
 
+.topo-node-link {
+  cursor: pointer;
+  text-decoration: none;
+}
+
+.topo-node-link-bg {
+  fill: var(--kb-surface-muted);
+  transition: fill 120ms ease;
+}
+
+.topo-node-link-icon {
+  fill: var(--kb-ink-muted);
+  transition: fill 120ms ease;
+}
+
+.topo-node-link:hover .topo-node-link-bg,
+.topo-node-link:focus-visible .topo-node-link-bg {
+  fill: var(--kb-signal);
+}
+
+.topo-node-link:hover .topo-node-link-icon,
+.topo-node-link:focus-visible .topo-node-link-icon {
+  fill: #fbf9f4;
+}
+
+.topo-node-link:focus-visible {
+  outline: 2px solid var(--kb-signal);
+  outline-offset: 1px;
+}
+
 .topo-legend {
   display: flex;
   align-items: center;
@@ -1296,8 +1327,17 @@ pre,
   flex: 1 1 auto;
 }
 
-#inspector-ping-btn {
+.inspector-actions {
   margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.inspector-panel-link {
+  text-decoration: none;
+  white-space: nowrap;
 }
 
 .inspector-note {
@@ -1575,12 +1615,21 @@ pre,
     align-items: flex-start;
     gap: 2px;
   }
-  #inspector-ping-btn {
+  .inspector-actions {
     grid-column: 2;
     grid-row: 1;
     margin-left: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  #inspector-ping-btn,
+  .inspector-panel-link {
     height: 32px;
-    padding: 0 14px;
+    padding: 0 10px;
+    font-size: 11px;
   }
   .inspector-badges {
     grid-column: 1 / -1;

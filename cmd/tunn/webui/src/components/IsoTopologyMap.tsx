@@ -5,7 +5,7 @@ import type {
   ExitStatus,
   InboundSessionRecord,
 } from "../api";
-import { formatInboundBadge, formatRouteBadge } from "../utils";
+import { formatInboundBadge, formatRouteBadge, nodePanelUrl } from "../utils";
 import {
   ISO_TILE_H,
   ISO_TILE_W,
@@ -653,7 +653,36 @@ export function IsoTopologyMap({
     );
   });
 
-  // Compute viewBox bounds dynamically across all stations and grid routes
+  const remoteLinkW = 24;
+  const remoteMeta = new Map<
+    string,
+    { metaLine: string; panelUrl: string | null; textW: number; plateW: number }
+  >();
+  for (const node of remotes) {
+    const isOnline = node.status === "online";
+    const isSleeping = node.status === "sleeping";
+    const metaParts: string[] = [];
+    if (node.platform) metaParts.push(node.platform);
+    if (node.nat) metaParts.push(node.nat);
+    if (isSleeping) metaParts.push("sleeping");
+    else if (!isOnline) metaParts.push(node.status || "offline");
+    const metaLine = metaParts.join(" · ") || (node.relay ? "relay" : "node");
+    const panelUrl =
+      !node.isLocal && !node.isDevice ? nodePanelUrl(node.name) : null;
+    const textW = Math.max(
+      112,
+      Math.max(node.name.length * 7.2, metaLine.length * 5.8) + 20,
+    );
+    const plateW = panelUrl ? textW + remoteLinkW : textW;
+    remoteMeta.set(node.name.toLowerCase(), {
+      metaLine,
+      panelUrl,
+      textW,
+      plateW,
+    });
+  }
+
+  // Compute viewBox bounds dynamically across all stations, nameplates, and grid routes
   const allCoords = [
     relayCoord,
     localCoord,
@@ -670,6 +699,16 @@ export function IsoTopologyMap({
     maxX = Math.max(maxX, pt.x + 95);
     minY = Math.min(minY, pt.y - 72);
     maxY = Math.max(maxY, pt.y + 72);
+  }
+  for (const node of remotes) {
+    const key = node.name.toLowerCase();
+    const coord = remotePos.get(key);
+    const rm = remoteMeta.get(key);
+    if (!coord || !rm) continue;
+    const pt = iso(coord.u, coord.v, 0, cx, cy);
+    const halfPlate = rm.plateW / 2 + 12;
+    minX = Math.min(minX, pt.x - halfPlate);
+    maxX = Math.max(maxX, pt.x + halfPlate);
   }
   const vbMinX = Math.floor(minX);
   const vbMinY = Math.floor(Math.min(0, minY));
@@ -894,13 +933,16 @@ export function IsoTopologyMap({
                 ? "var(--kb-warn)"
                 : "var(--kb-ink-muted)";
 
-          const metaParts: string[] = [];
-          if (node.platform) metaParts.push(node.platform);
-          if (node.nat) metaParts.push(node.nat);
-          if (isSleeping) metaParts.push("sleeping");
-          else if (!isOnline) metaParts.push(node.status || "offline");
-          const metaLine = metaParts.join(" · ") || (node.relay ? "relay" : "node");
-          const plateW = Math.max(112, Math.max(node.name.length * 7.2, metaLine.length * 5.8) + 20);
+          const rm = remoteMeta.get(node.name.toLowerCase())!;
+          const { metaLine, panelUrl, textW, plateW } = rm;
+          const plateX = base.x - plateW / 2;
+          const plateY = base.y + 22;
+          const textCenterX = panelUrl ? plateX + textW / 2 : base.x;
+          const linkX = plateX + textW;
+          const plateStroke =
+            isSelected || node.isSelectedExit
+              ? "var(--kb-signal)"
+              : "var(--kb-border)";
 
           return (
             <g
@@ -936,17 +978,17 @@ export function IsoTopologyMap({
                 );
               })()}
               <rect
-                x={base.x - plateW / 2}
-                y={base.y + 22}
+                x={plateX}
+                y={plateY}
                 width={plateW}
                 height="30"
                 rx="2"
                 fill="var(--kb-surface)"
-                stroke={isSelected || node.isSelectedExit ? "var(--kb-signal)" : "var(--kb-border)"}
+                stroke={plateStroke}
                 strokeWidth="1"
               />
               <text
-                x={base.x}
+                x={textCenterX}
                 y={base.y + 35}
                 textAnchor="middle"
                 fill="var(--kb-ink)"
@@ -957,7 +999,7 @@ export function IsoTopologyMap({
                 {node.name}
               </text>
               <text
-                x={base.x}
+                x={textCenterX}
                 y={base.y + 47}
                 textAnchor="middle"
                 fill={node.isSelectedExit ? "var(--kb-signal)" : "var(--kb-ink-muted)"}
@@ -966,6 +1008,48 @@ export function IsoTopologyMap({
               >
                 {metaLine}
               </text>
+              {panelUrl && (
+                <a
+                  href={panelUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="topo-node-link"
+                  aria-label={`Open ${node.name} control panel (${panelUrl})`}
+                  onClick={(e) => e.stopPropagation()}
+                  onKeyDown={(e) => e.stopPropagation()}
+                >
+                  <title>{`Open ${node.name} control panel (${panelUrl})`}</title>
+                  <rect
+                    className="topo-node-link-bg"
+                    x={linkX + 0.5}
+                    y={plateY + 0.5}
+                    width={remoteLinkW - 1}
+                    height="29"
+                    rx="1.5"
+                  />
+                  <line
+                    x1={linkX}
+                    y1={plateY + 0.5}
+                    x2={linkX}
+                    y2={plateY + 29.5}
+                    stroke={plateStroke}
+                    strokeWidth="1"
+                    opacity="0.45"
+                  />
+                  <text
+                    className="topo-node-link-icon"
+                    x={linkX + remoteLinkW / 2}
+                    y={plateY + 19}
+                    textAnchor="middle"
+                    fontFamily="var(--font-display)"
+                    fontSize="12"
+                    fontWeight="700"
+                    aria-hidden="true"
+                  >
+                    ↗
+                  </text>
+                </a>
+              )}
             </g>
           );
         })}
