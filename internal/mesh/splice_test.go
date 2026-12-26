@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -96,7 +97,7 @@ type spliceEdge struct {
 func (f *redisFleet) spliceEdge(t *testing.T, id string) spliceEdge {
 	t.Helper()
 	var (
-		m    *Mesh
+		edge atomic.Pointer[Mesh]
 		l    *interedge.Listener
 		addr string
 		err  error
@@ -104,6 +105,7 @@ func (f *redisFleet) spliceEdge(t *testing.T, id string) spliceEdge {
 	for range 8 {
 		addr = freeLoopback(t)
 		l, err = interedge.Listen(addr, id, func(s *yamux.Stream, from string) {
+			m := edge.Load()
 			if m == nil {
 				s.Close()
 				return
@@ -120,7 +122,8 @@ func (f *redisFleet) spliceEdge(t *testing.T, id string) spliceEdge {
 	if err != nil {
 		t.Fatalf("interedge.Listen(%s): %v", addr, err)
 	}
-	m = f.edgeAt(t, id, addr)
+	m := f.edgeAt(t, id, addr)
+	edge.Store(m)
 	t.Cleanup(func() { l.Close() })
 	return spliceEdge{m: m, l: l, addr: addr}
 }
