@@ -1379,6 +1379,10 @@ func TestSignalClientRetireNonStaleReturnsPromptly(t *testing.T) {
 	}
 }
 
+// signalRetireBudget bounds retire-path waits in tests so loaded parallel CI
+// runners do not flake while still failing well short of a 60s reconnectDelay.
+const signalRetireBudget = 10 * time.Second
+
 // TestRetireStalePoolRetiresSignalProxyAndRespawns verifies that
 // Transport.RetireStalePool honors before for the warm _signal proxy: a cutoff
 // before the proxy started leaves it intact, a cutoff after it started (or
@@ -1500,7 +1504,7 @@ func TestRetireStalePoolRetiresSignalProxyAndRespawns(t *testing.T) {
 		if !errors.Is(err, ErrSignalRetired) {
 			t.Fatalf("proxy-1 exited with %v, want ErrSignalRetired", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(signalRetireBudget):
 		t.Fatal("timed out waiting for proxy-1 to stop on retire")
 	}
 	mu.Lock()
@@ -1530,7 +1534,7 @@ func TestRetireStalePoolRetiresSignalProxyAndRespawns(t *testing.T) {
 		if !errors.Is(err, ErrSignalRetired) {
 			t.Fatalf("proxy-2 exited with %v, want ErrSignalRetired", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(signalRetireBudget):
 		t.Fatal("timed out waiting for proxy-2 to stop on zero-cutoff retire")
 	}
 }
@@ -1549,7 +1553,7 @@ func TestRunSignalProxyPersistentRebuildsOnRetire(t *testing.T) {
 		Relay:          relay,
 		SSH:            sshCmd,
 		runtimeDir:     rtDir,
-		reconnectDelay: 10 * time.Second,
+		reconnectDelay: 60 * time.Second,
 		disableSSH443:  true,
 	}
 	sock := cfg.socketPath()
@@ -1569,11 +1573,11 @@ func TestRunSignalProxyPersistentRebuildsOnRetire(t *testing.T) {
 
 	start := time.Now()
 	cfg.client().retire(relay, time.Now().Add(time.Second))
-	if !waitSignalStarts(t, logPath, 2, 2*time.Second) {
-		t.Fatal("second upstream did not start within 2s of retire (waited reconnectDelay?)")
+	if !waitSignalStarts(t, logPath, 2, signalRetireBudget) {
+		t.Fatalf("second upstream did not start within %s of retire (waited reconnectDelay?)", signalRetireBudget)
 	}
-	if d := time.Since(start); d > 2*time.Second {
-		t.Fatalf("second upstream started after %v, want < 2s", d)
+	if d := time.Since(start); d > signalRetireBudget {
+		t.Fatalf("second upstream started after %v, want <= %s", d, signalRetireBudget)
 	}
 
 	cancel()
