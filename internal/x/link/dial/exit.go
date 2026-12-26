@@ -6,7 +6,6 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -169,12 +168,13 @@ func (e *ExitConn) Close() error {
 }
 
 // DialExitQUIC establishes a strictly QUIC-only DirectALPNExit connection to
-// cfg.Target over direct, direct-wan, or amp peer-relay paths.
+// cfg.Target over direct, direct-wan, in-room peer-relay, or external AMP
+// relay paths.
 //
-// Amp peer relays (offers with Amp == true) are allowed; in-room
-// peer relays and the central TCP relay are never used. It also never uses
-// internal/x/link/internal/resume and bypasses DirectALPN3 warm-LAN, mDNS,
-// and TLS session-ticket paths.
+// Both in-room peer relays and external AMP relays act as blind Geneve UDP
+// forwarders for end-to-end host-key-pinned DirectALPNExit QUIC; the central
+// TCP relay is never used. It also never uses internal/x/link/internal/resume
+// and bypasses DirectALPN3 warm-LAN, mDNS, and TLS session-ticket paths.
 func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 	if cfg.Log == nil {
 		cfg.Log = io.Discard
@@ -224,7 +224,7 @@ func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 
 	var skipPeerRelays map[string]bool
 	for _, raw := range cfg.ExcludePeerRelays {
-		name := strings.TrimSpace(raw)
+		name := normalizePeerRelayName(raw)
 		if name == "" {
 			continue
 		}

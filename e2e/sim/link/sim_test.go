@@ -493,7 +493,14 @@ func (r *simCentralRelay) Relay(ctx context.Context, req link.RelayReq) (link.Re
 	if err := r.waitSignal(ctx); err != nil {
 		return link.RelayResp{}, err
 	}
-	return r.sim.handlePeerRelaySignal(ctx, req)
+	return r.sim.handlePeerRelaySignal(ctx, req, nil)
+}
+
+func (r *simCentralRelay) RelayStream(ctx context.Context, req link.RelayReq, onOffer func(link.RelayOffer) bool) (link.RelayResp, error) {
+	if err := r.waitSignal(ctx); err != nil {
+		return link.RelayResp{}, err
+	}
+	return r.sim.handlePeerRelaySignal(ctx, req, onOffer)
 }
 
 // ── Peer-Relay Node ─────────────────────────────────────────────────────────
@@ -877,14 +884,17 @@ func (s *linkSim) handlePunch(ctx context.Context, req link.PunchReq) link.Punch
 	return resp
 }
 
-func (s *linkSim) handlePeerRelaySignal(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
+func (s *linkSim) handlePeerRelaySignal(ctx context.Context, req link.RelayReq, onOffer func(link.RelayOffer) bool) (link.RelayResp, error) {
 	excluded := make(map[string]bool, len(req.Exclude))
 	for _, raw := range req.Exclude {
 		if n := strings.ToLower(strings.TrimSpace(raw)); n != "" {
 			excluded[n] = true
 		}
 	}
-	var offers []link.RelayOffer
+	var (
+		offers  []link.RelayOffer
+		emitted int
+	)
 	targetCands := []link.Candidate{srflxCand(s.targetEP.PublicAddr())}
 	for _, pr := range s.peerRelays {
 		if !pr.enabled.Load() || excluded[strings.ToLower(pr.name)] {
@@ -923,17 +933,31 @@ func (s *linkSim) handlePeerRelaySignal(ctx context.Context, req link.RelayReq) 
 			}
 			continue
 		}
-		offers = append(offers, link.RelayOffer{
+		off := link.RelayOffer{
 			Name:          pr.name,
 			VNI:           vni,
 			Token:         tokA,
 			PunchToken:    punchTok,
 			TargetHostKey: s.targetKeyLine,
 			Candidates:    prCands,
-		})
+		}
+		if onOffer != nil {
+			emitted++
+			if !onOffer(off) {
+				return link.RelayResp{OK: true}, nil
+			}
+		} else {
+			offers = append(offers, off)
+		}
+	}
+	if onOffer != nil {
+		if emitted == 0 {
+			return link.RelayResp{OK: false, Code: link.ErrCodeNoRelay, Error: "no eligible peer relays"}, nil
+		}
+		return link.RelayResp{OK: true}, nil
 	}
 	if len(offers) == 0 {
-		return link.RelayResp{OK: false, Error: "no eligible peer relays"}, nil
+		return link.RelayResp{OK: false, Code: link.ErrCodeNoRelay, Error: "no eligible peer relays"}, nil
 	}
 	return link.RelayResp{OK: true, Relays: offers}, nil
 }

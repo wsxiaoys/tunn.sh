@@ -2156,3 +2156,58 @@ func TestUpgradeLoopDirectOwnsProbeBundle(t *testing.T) {
 	_ = cl.Close()
 	eventually(t, 2*time.Second, "winning probe socket closed after cl.Close", probeSock.isClosed)
 }
+
+func TestProbeDowngradePeerRelayDecoupledFromAllowRelayAndPeerRelayWindow(t *testing.T) {
+	t.Parallel()
+
+	t.Run("no_using_the_relay_log_on_failure", func(t *testing.T) {
+		t.Parallel()
+		var buf bufWriter
+		tr := newPRTransport(link.RelayResp{OK: false, Code: link.ErrCodeNoRelay, Error: "no peer relay"}, 0)
+		r := newPeerRelayRunner(t, Config{
+			Target:          "x",
+			Debug:           true,
+			Log:             &buf,
+			PeerRelayWindow: 100 * time.Millisecond,
+			UpgradeWindow:   500 * time.Millisecond,
+		}, tr)
+		w := r.probeDowngradePeerRelay(context.Background())
+		if w != nil {
+			_ = w.rw.Close()
+			t.Fatalf("probeDowngradePeerRelay = %+v, want nil", w)
+		}
+		if got := buf.String(); strings.Contains(got, "(using the relay)") {
+			t.Fatalf("probeDowngradePeerRelay falsely logged (using the relay):\n%s", got)
+		}
+	})
+
+	t.Run("slow_amp_signaling_exceeding_peerRelayWindow_succeeds", func(t *testing.T) {
+		t.Parallel()
+		prNode := startTestNode(t, testHostKey(t), "tok-slow-amp", echoBackend)
+		tr := newPRTransport(link.RelayResp{
+			OK: true,
+			Relays: []link.RelayOffer{{
+				Name:          "amp-slow",
+				Amp:           true,
+				VNI:           711,
+				Token:         "bind-slow-amp",
+				TargetHostKey: prNode.HostKeyLine,
+				PunchToken:    "tok-slow-amp",
+				Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: prNode.Port}},
+			}},
+		}, 220*time.Millisecond) // > PeerRelayWindow (80ms)
+		r := newPeerRelayRunner(t, Config{
+			Target:          "x",
+			PeerRelayWindow: 80 * time.Millisecond,
+			UpgradeWindow:   2 * time.Second,
+		}, tr)
+		w := r.probeDowngradePeerRelay(context.Background())
+		if w == nil {
+			t.Fatal("probeDowngradePeerRelay returned nil; slow AMP signaling within UpgradeWindow must not be clipped by PeerRelayWindow")
+		}
+		defer w.rw.Close()
+		if w.kind != "peer-relay" || !w.amp || w.relayName != "amp-slow" {
+			t.Fatalf("winner = %+v, want amp-slow peer-relay", w)
+		}
+	})
+}

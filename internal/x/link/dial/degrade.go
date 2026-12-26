@@ -926,23 +926,20 @@ func (r *runner) probeDowngradePeerRelayGuarded(ctx context.Context, gen, roamEp
 		skipLearn:           true,
 		customRun: func(rctx context.Context, pr *runner) (*winner, error) {
 			run := pr.newRace()
-			run.allowRelay = true
 			run.skipPeerRelays = r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow())
 			cnt := newCounter()
 			ch := make(chan *winner, 4)
-			prCh := make(chan peerRelayResp, 1)
-			go pr.signalPeerRelay(rctx, prCh, pr.callerCandidates(pr.srflx, pr.srflx6), run.excludedPeerRelays())
-
-			offers, _, ok := pr.resolvePeerRelay(rctx, prCh, nil, run)
-			var w *winner
-			if ok {
-				pr.dialPeerRelays(rctx, offers, ch, cnt, run)
-				cnt.relayStarted()
-				// Give dialing the remaining upgradeWindow budget (rctx) rather than
-				// capping to the cold-start peerRelayWindow, while still exiting early
-				// via cnt.done if all offered candidates fail.
-				w = waitRaceWinner(rctx, ch, nil, cnt.done)
-			}
+			prStream := pr.startPeerRelayStream(rctx, pr.callerCandidates(pr.srflx, pr.srflx6), run.excludedPeerRelays())
+			cnt.launch()
+			go func() {
+				defer cnt.finish()
+				// signalTimeout=0 bounds trickle signaling by rctx (UpgradeWindow)
+				// rather than cold-start peerRelayWindow, while cnt.done still exits
+				// early once the stream finishes and all offered candidates fail.
+				pr.peerRelayStage(rctx, prStream, nil, 0, false, ch, cnt, run)
+			}()
+			cnt.relayStarted()
+			w := waitRaceWinner(rctx, ch, nil, cnt.done)
 			run.abortLosers(w)
 			return w, nil
 		},

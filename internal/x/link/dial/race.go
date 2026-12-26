@@ -15,7 +15,11 @@ import (
 // window → relay fallback. The first path to become ready wins and every other
 // attempt is closed.
 func (r *runner) race(ctx context.Context, p peer) (*winner, error) {
-	w, _, err := r.runRace(ctx, p, raceOpts{allowRelay: true, allowPeerRelay: true})
+	w, _, err := r.runRace(ctx, p, raceOpts{
+		allowRelay:             true,
+		allowPeerRelay:         true,
+		peerRelaySignalTimeout: r.peerRelayWindow(),
+	})
 	return w, err
 }
 
@@ -229,8 +233,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	}
 	run.allowRelay = opts.allowRelay
 	run.acceptDirect = opts.acceptDirect
-	run.skipPeerRelay = opts.skipPeerRelay
-	run.skipPeerRelays = opts.skipPeerRelays
+	run.skipPeerRelays = normalizePeerRelaySet(opts.skipPeerRelays)
 	run.lossyNotify = make(chan struct{}, 1)
 	launched := newLaunchedSet()
 	if skipDirect.IsValid() {
@@ -363,31 +366,26 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	// reconnect might mutate.
 	peerRelay := opts.allowPeerRelay && r.peerRelayEnabled()
 	var (
-		prCh       chan peerRelayResp
-		prResignal func(context.Context) <-chan peerRelayResp
+		prStream   *peerRelayStream
+		prResignal func(context.Context) *peerRelayStream
 	)
 	if peerRelay {
 		prCands := r.callerCandidates(r.srflx, r.srflx6)
 		prExclude := run.excludedPeerRelays()
-		prCh = make(chan peerRelayResp, 1)
-		go r.signalPeerRelay(raceCtx, prCh, prCands, prExclude)
+		prStream = r.startPeerRelayStream(raceCtx, prCands, prExclude)
 		if r.exitMode {
-			prResignal = func(c context.Context) <-chan peerRelayResp {
-				ch := make(chan peerRelayResp, 1)
-				go r.signalPeerRelay(c, ch, prCands, prExclude)
-				return ch
+			prResignal = func(c context.Context) *peerRelayStream {
+				return r.startPeerRelayStream(c, prCands, prExclude)
 			}
 		}
 		if opts.eagerPeerRelay {
-			// Central-relay background upgrade probe: the session already rides
-			// the central relay, so start the peer-relay stage alongside direct
-			// instead of holding it behind wanWindow. Otherwise a slow-but-
-			// reachable direct-wan leg wins inside wanWindow, is rejected by
-			// acceptUpgrade, and starves a fast peer relay indefinitely.
+			// Central-relay background upgrade probe (and exit PeerRelayOnly):
+			// start consuming streamed peer-relay/AMP offers immediately at t=0
+			// instead of holding them behind wanWindow.
 			cnt.launch()
 			go func() {
 				defer cnt.finish()
-				r.peerRelayStage(raceCtx, prCh, prResignal, ch, cnt, run)
+				r.peerRelayStage(raceCtx, prStream, prResignal, opts.peerRelaySignalTimeout, false, ch, cnt, run)
 			}()
 		}
 	}
@@ -410,7 +408,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 			}
 		}
 		if opts.relayFirst {
-			r.escalateRelayFirst(raceCtx, dt, wanUsable, wanPunch, launched, peerRelay, prCh, ch, token, tlsx, cnt, run)
+			r.escalateRelayFirst(raceCtx, dt, wanUsable, wanPunch, launched, peerRelay, prStream, opts.peerRelaySignalTimeout, ch, token, tlsx, cnt, run)
 			return
 		}
 		if wanUsable {
@@ -430,10 +428,10 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 				}
 			}
 			if peerRelay && !opts.eagerPeerRelay {
-				// The signaling was fired above; hold the stage open for the rest
-				// of the window so a peer relay gets its chance after LAN/WAN (and
-				// before the central relay starts when allowRelay is true).
-				r.peerRelayStage(raceCtx, prCh, prResignal, ch, cnt, run)
+				// The signaling stream was fired above; dial offers as they arrive
+				// and (when allowRelay is true) hold the peer-relay window before
+				// starting the central relay.
+				r.peerRelayStage(raceCtx, prStream, prResignal, opts.peerRelaySignalTimeout, opts.allowRelay, ch, cnt, run)
 				if run.chosen.Load() != nil {
 					return
 				}

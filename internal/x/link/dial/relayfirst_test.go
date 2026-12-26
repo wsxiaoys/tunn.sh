@@ -87,9 +87,9 @@ func TestRelayFirstInstantRelay(t *testing.T) {
 	if carry == nil {
 		t.Fatal("relayFirstRace returned a nil carry; the in-flight direct attempt must be handed to pipeResume")
 	}
-	if tr.calls.Load() != 1 {
-		t.Errorf("peer-relay signaling calls = %d, want 1", tr.calls.Load())
-	}
+	eventually(t, time.Second, "peer-relay signaling to be launched concurrently", func() bool {
+		return tr.calls.Load() >= 1
+	})
 }
 
 // TestRelayFirstLanWinsWithoutRelay is the PRD's LAN head-start case: a
@@ -202,11 +202,10 @@ func TestRelayFirstShortSessionNoLeak(t *testing.T) {
 	})
 }
 
-// TestRelayFirstPeerRelayWins: an in-room relay the signaling offers and that
-// answers the caller's leg wins the initial Relay-First race with kind
-// peer-relay, and the central relay is NEVER started — the peer relay must win
-// the initial race deterministically, not just the later background upgrade.
-func TestRelayFirstPeerRelayWins(t *testing.T) {
+// TestRelayFirstPeerRelayWinsBeforeSlowCentralRelay verifies that in the
+// purely concurrent A/B/C relayFirstRace, when a peer-relay/AMP offer arrives
+// and settles before the central relay, it wins normally and aborts Track A.
+func TestRelayFirstPeerRelayWinsBeforeSlowCentralRelay(t *testing.T) {
 	t.Parallel()
 	relay := startTestNode(t, testHostKey(t), "tokA", echoBackend)
 	off := link.RelayOffer{
@@ -217,16 +216,31 @@ func TestRelayFirstPeerRelayWins(t *testing.T) {
 		PunchToken:    "tokA",
 		Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: relay.Port}},
 	}
-	tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}, 0)
+	relayStarted := make(chan struct{}, 1)
+	relayCanceled := make(chan struct{}, 1)
+	tr := &stubRelayTransport{
+		DialRelayFn: func(ctx context.Context) (duplex, error) {
+			select {
+			case relayStarted <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			select {
+			case relayCanceled <- struct{}{}:
+			default:
+			}
+			return nil, ctx.Err()
+		},
+		RelayStreamFn: func(_ context.Context, _ link.RelayReq, onOffer func(link.RelayOffer) bool) (link.RelayResp, error) {
+			onOffer(off)
+			return link.RelayResp{OK: true}, nil
+		},
+	}
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 3 * time.Second,
 	}, tr)
 
-	var relayStarts atomic.Int32
-	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayStarts.Add(1) }
-
-	// No WAN path: the peer relay is the only direct rung, so a win cannot be
-	// masked by the direct track and the carry is closed.
+	// No WAN path: the peer relay is the only direct rung, so carry is nil.
 	p := peer{cands: []link.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
@@ -235,52 +249,140 @@ func TestRelayFirstPeerRelayWins(t *testing.T) {
 	if err != nil {
 		t.Fatalf("relayFirstRace: %v", err)
 	}
+	defer w.rw.Close()
 	if w == nil || w.kind != "peer-relay" {
-		t.Fatalf("winner = %+v, want the in-room peer relay", w)
+		t.Fatalf("winner = %+v, want peer-relay", w)
 	}
 	if carry != nil {
 		t.Error("a peer-relay win handed back a carry channel with no WAN path")
 	}
-	if n := relayStarts.Load(); n != 0 {
-		t.Errorf("the central relay was started %d time(s) on a peer-relay win; want 0", n)
+	select {
+	case <-relayStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Track A (central relay) was not started concurrently at t=0")
 	}
-	defer w.rw.Close()
+	select {
+	case <-relayCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Track A (central relay) was not aborted after peer-relay won")
+	}
 }
 
-// TestRelayFirstOfferedButDeadWaitsWindow: a relay the signaling offers whose
-// leg never answers (an unreachable candidate) still gets its full window; the
-// central relay starts only after it.
-func TestRelayFirstOfferedButDeadWaitsWindow(t *testing.T) {
+// TestRelayFirstTrackAStartsAtT0WhileSignalingSlow proves 0ms edge-first
+// startup: Track A (central relay) starts immediately at t=0 after the LAN
+// head start with zero Track C gate, even when peer-relay/AMP signaling is
+// slow or offers only unreachable relays.
+func TestRelayFirstTrackAStartsAtT0WhileSignalingSlow(t *testing.T) {
 	t.Parallel()
-	off := link.RelayOffer{
-		Name:          "r1",
-		VNI:           202,
-		Token:         "tok",
-		TargetHostKey: authKeyLine(t, testHostKey(t)),
-		PunchToken:    "punch-tok",
-		Candidates:    []link.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
-	}
-	tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}, 0)
-	r := newPeerRelayRunner(t, Config{
-		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 400 * time.Millisecond,
-	}, tr)
 
-	relayCh := make(chan time.Duration, 1)
-	start := time.Now()
-	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- time.Since(start) }
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	go func() { _, _, _ = r.relayFirstRace(ctx, peer{}) }()
-
-	select {
-	case d := <-relayCh:
-		if d < 350*time.Millisecond {
-			t.Errorf("relay started after %s; the peer-relay window (~400ms) should elapse first", d)
+	t.Run("slow_signaling", func(t *testing.T) {
+		t.Parallel()
+		tr := newPRTransport(link.RelayResp{
+			OK:     true,
+			Relays: []link.RelayOffer{{Name: "slow-amp", Amp: true}},
+		}, 800*time.Millisecond)
+		r := newPeerRelayRunner(t, Config{
+			Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 600 * time.Millisecond,
+		}, tr)
+		r.cfg.startRelayFn = func(_ context.Context, ch chan<- *winner) {
+			ch <- &winner{kind: "relay", rw: nopDuplex{}}
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("the relay was never started")
-	}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		start := time.Now()
+		w, _, err := r.relayFirstRace(ctx, peer{})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("relayFirstRace: %v", err)
+		}
+		if w == nil || w.kind != "relay" {
+			t.Fatalf("winner = %+v, want relay", w)
+		}
+		if elapsed > 200*time.Millisecond {
+			t.Errorf("Track A won after %s; must start at t=0 without waiting on slow Track C signaling (800ms)", elapsed)
+		}
+	})
+
+	t.Run("dead_offer_does_not_gate_track_a", func(t *testing.T) {
+		t.Parallel()
+		off := link.RelayOffer{
+			Name:          "r1",
+			VNI:           202,
+			Token:         "tok",
+			TargetHostKey: authKeyLine(t, testHostKey(t)),
+			PunchToken:    "punch-tok",
+			Candidates:    []link.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
+		}
+		tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}, 0)
+		r := newPeerRelayRunner(t, Config{
+			Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 600 * time.Millisecond,
+		}, tr)
+
+		relayCh := make(chan time.Duration, 1)
+		start := time.Now()
+		r.cfg.startRelayFn = func(_ context.Context, ch chan<- *winner) {
+			relayCh <- time.Since(start)
+			ch <- &winner{kind: "relay", rw: nopDuplex{}}
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		w, _, err := r.relayFirstRace(ctx, peer{})
+		if err != nil || w == nil || w.kind != "relay" {
+			t.Fatalf("relayFirstRace = (%+v, %v), want relay winner", w, err)
+		}
+		select {
+		case d := <-relayCh:
+			if d > 200*time.Millisecond {
+				t.Errorf("Track A started after %s; dead Track C offer must not gate Track A", d)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Track A never started")
+		}
+	})
+
+	t.Run("track_a_fails_fast_while_amp_streams_late", func(t *testing.T) {
+		t.Parallel()
+		ampRelay := startTestNode(t, testHostKey(t), "tokAmpLate", echoBackend)
+		ampOff := link.RelayOffer{
+			Name:          "amp-late",
+			Amp:           true,
+			VNI:           209,
+			Token:         "bindAmp",
+			TargetHostKey: ampRelay.HostKeyLine,
+			PunchToken:    "tokAmpLate",
+			Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: ampRelay.Port}},
+		}
+		tr := &stubRelayTransport{
+			DialRelayFn: func(context.Context) (duplex, error) {
+				return nil, errors.New("central relay unavailable")
+			},
+			RelayStreamFn: func(ctx context.Context, _ link.RelayReq, onOffer func(link.RelayOffer) bool) (link.RelayResp, error) {
+				select {
+				case <-time.After(200 * time.Millisecond):
+				case <-ctx.Done():
+					return link.RelayResp{}, ctx.Err()
+				}
+				onOffer(ampOff)
+				return link.RelayResp{OK: true}, nil
+			},
+		}
+		r := newPeerRelayRunner(t, Config{
+			Target: "x", HeadStart: 10 * time.Millisecond, PeerRelayWindow: 100 * time.Millisecond,
+		}, tr)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		w, _, err := r.relayFirstRace(ctx, peer{})
+		if err != nil {
+			t.Fatalf("relayFirstRace failed prematurely before late AMP offer arrived: %v", err)
+		}
+		defer w.rw.Close()
+		if w.kind != "peer-relay" || !w.amp || w.relayName != "amp-late" {
+			t.Fatalf("winner = %+v, want amp-late peer-relay", w)
+		}
+	})
 }
 
 // fixedPunch is a RelayPunch that answers every exchange with a fixed response.
