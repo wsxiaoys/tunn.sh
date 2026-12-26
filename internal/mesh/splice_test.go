@@ -6,12 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"net"
-	"os"
-	"runtime"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,6 +17,7 @@ import (
 	"tunn.sh/internal/interedge"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
+	"tunn.sh/internal/testport"
 )
 
 // slowLink returns the address of a TCP proxy in front of upstream that delays
@@ -129,65 +126,12 @@ func (f *redisFleet) spliceEdge(t *testing.T, id string) spliceEdge {
 }
 
 func isAddrInUseErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "address already in use") ||
-		strings.Contains(msg, "only one usage of each socket address")
-}
-
-func freeNonEphemeralLoopbackAddr() (string, bool) {
-	if runtime.GOOS != "linux" {
-		return "", false
-	}
-	raw, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range")
-	if err != nil {
-		return "", false
-	}
-	var lo, hi int
-	if _, err := fmt.Sscanf(strings.TrimSpace(string(raw)), "%d %d", &lo, &hi); err != nil || lo <= 0 || hi < lo {
-		return "", false
-	}
-	below := max(0, min(lo, 65535)-1024)
-	aboveStart := max(hi+1, 1024)
-	above := max(0, 65534-aboveStart+1)
-	total := below + above
-	if total == 0 {
-		return "", false
-	}
-	for range 32 {
-		idx := rand.IntN(total)
-		var port int
-		if idx < below {
-			port = 1024 + idx
-		} else {
-			port = aboveStart + (idx - below)
-		}
-		if port < 1 || port > 65534 {
-			continue
-		}
-		addr := fmt.Sprintf("127.0.0.1:%d", port)
-		ln, err := net.Listen("tcp", addr)
-		if err == nil {
-			ln.Close()
-			return addr, true
-		}
-	}
-	return "", false
+	return testport.IsAddrInUse(err)
 }
 
 func freeLoopback(t *testing.T) string {
 	t.Helper()
-	if addr, ok := freeNonEphemeralLoopbackAddr(); ok {
-		return addr
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	return ln.Addr().String()
+	return testport.FreeTCPAddr(t)
 }
 
 // tcpPair is a connected loopback TCP pair: a real half-closable caller.

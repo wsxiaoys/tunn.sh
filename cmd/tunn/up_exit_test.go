@@ -25,6 +25,7 @@ import (
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/sysproxy"
+	"tunn.sh/internal/testport"
 	"tunn.sh/internal/webproxy"
 	"tunn.sh/internal/x/link/dial"
 	"tunn.sh/internal/x/stun"
@@ -92,46 +93,91 @@ func TestUpPortPlusOneDerivationAndFlags(t *testing.T) {
 		}
 	}
 
-	// Live serveUp on 127.0.0.1:23879 binds the exit Mixed proxy on 127.0.0.1:23880
-	// and reports 127.0.0.1:23880 in /v1/status without a separate exit port key on device.
+	// localDeviceStatus also derives exit port as port + 1 from prefs.json PanelPort.
+	lds := localDeviceStatus()
+	if lds.Exit == nil || lds.Exit.Listen != "127.0.0.1:23880" ||
+		lds.Exit.SOCKS5URL != "socks5h://127.0.0.1:23880" ||
+		lds.Exit.HTTPURL != "http://127.0.0.1:23880" {
+		t.Fatalf("localDeviceStatus().Exit = %+v, want 127.0.0.1:23880", lds.Exit)
+	}
+
+	// Live serveUp on a collision-safe port pair binds the exit Mixed proxy on port+1
+	// and reports port+1 in /v1/status without a separate exit port key on device.
 	upFetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
 	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	readyCh := make(chan string, 1)
-	doneCh := make(chan int, 1)
-	go func() {
-		doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
-			Mode:            daemonModeForegroundDevice,
-			PanelListenAddr: "127.0.0.1:23879",
-			RelayOverride:   "127.0.0.1:9",
-			RelaySet:        true,
-			LogPath:         daemonLogFilePath(),
-			OnReady:         func(bound, _ string) { readyCh <- bound },
-		}, &strings.Builder{})
-	}()
 
-	var bound string
-	select {
-	case bound = <-readyCh:
-	case <-time.After(5 * time.Second):
-		cancel()
-		t.Fatal("serveUp(23879) did not become ready")
-	}
-	t.Cleanup(func() {
-		cancel()
+	const maxBindAttempts = 5
+	var (
+		panelAddr string
+		exitAddr  string
+		bound     string
+		lastErr   string
+	)
+	logPath := daemonLogFilePath()
+	for range maxBindAttempts {
+		panelPort := testport.FreeTCPPortPair(t)
+		panelAddr = fmt.Sprintf("127.0.0.1:%d", panelPort)
+		exitAddr = fmt.Sprintf("127.0.0.1:%d", panelPort+1)
+
+		prevLog, _ := os.ReadFile(logPath)
+		logOffset := len(prevLog)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		readyCh := make(chan string, 1)
+		doneCh := make(chan int, 1)
+		var runErrb strings.Builder
+		go func() {
+			doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
+				Mode:            daemonModeForegroundDevice,
+				PanelListenAddr: panelAddr,
+				RelayOverride:   "127.0.0.1:9",
+				RelaySet:        true,
+				LogPath:         logPath,
+				OnReady:         func(b, _ string) { readyCh <- b },
+			}, &runErrb)
+		}()
+
 		select {
-		case <-doneCh:
+		case bound = <-readyCh:
+			t.Cleanup(func() {
+				cancel()
+				select {
+				case <-doneCh:
+				case <-time.After(5 * time.Second):
+				}
+			})
+		case code := <-doneCh:
+			cancel()
+			attemptLog := runErrb.String()
+			if data, err := os.ReadFile(logPath); err == nil {
+				if len(data) >= logOffset {
+					attemptLog += "\n" + string(data[logOffset:])
+				} else {
+					attemptLog += "\n" + string(data)
+				}
+			}
+			lastErr = fmt.Sprintf("addr=%s exit=%d log=%q", panelAddr, code, attemptLog)
+			if code == exitErr && testport.IsAddrInUseString(attemptLog) {
+				continue
+			}
+			t.Fatalf("serveUp(%s) exited before ready (%s)", panelAddr, lastErr)
 		case <-time.After(5 * time.Second):
+			cancel()
+			t.Fatalf("serveUp(%s) did not become ready", panelAddr)
 		}
-	})
-	if bound != "127.0.0.1:23879" {
-		t.Fatalf("bound = %q, want 127.0.0.1:23879", bound)
+		break
+	}
+	if bound == "" {
+		t.Fatalf("serveUp failed with bind collision after %d attempts (%s)", maxBindAttempts, lastErr)
+	}
+	if bound != panelAddr {
+		t.Fatalf("bound = %q, want %s", bound, panelAddr)
 	}
 
-	resp, err := http.Get("http://127.0.0.1:23879/v1/status")
+	resp, err := http.Get("http://" + panelAddr + "/v1/status")
 	if err != nil {
 		t.Fatalf("GET /v1/status: %v", err)
 	}
@@ -147,25 +193,17 @@ func TestUpPortPlusOneDerivationAndFlags(t *testing.T) {
 	if statusRep.Device.Exit == nil {
 		t.Fatalf("status device.exit is nil")
 	}
-	if statusRep.Device.Exit.Listen != "127.0.0.1:23880" ||
-		statusRep.Device.Exit.SOCKS5URL != "socks5h://127.0.0.1:23880" ||
-		statusRep.Device.Exit.HTTPURL != "http://127.0.0.1:23880" {
-		t.Fatalf("status device.exit = %+v, want listen/urls on 127.0.0.1:23880", statusRep.Device.Exit)
+	if statusRep.Device.Exit.Listen != exitAddr ||
+		statusRep.Device.Exit.SOCKS5URL != "socks5h://"+exitAddr ||
+		statusRep.Device.Exit.HTTPURL != "http://"+exitAddr {
+		t.Fatalf("status device.exit = %+v, want listen/urls on %s", statusRep.Device.Exit, exitAddr)
 	}
-	// Verify the Mixed proxy is actually listening on 127.0.0.1:23880.
-	c, err := net.DialTimeout("tcp", "127.0.0.1:23880", 2*time.Second)
+	// Verify the Mixed proxy is actually listening on port+1.
+	c, err := net.DialTimeout("tcp", exitAddr, 2*time.Second)
 	if err != nil {
-		t.Fatalf("dial exit proxy 127.0.0.1:23880: %v", err)
+		t.Fatalf("dial exit proxy %s: %v", exitAddr, err)
 	}
 	_ = c.Close()
-
-	// localDeviceStatus also derives exit port as port + 1 from prefs.json PanelPort.
-	lds := localDeviceStatus()
-	if lds.Exit == nil || lds.Exit.Listen != "127.0.0.1:23880" ||
-		lds.Exit.SOCKS5URL != "socks5h://127.0.0.1:23880" ||
-		lds.Exit.HTTPURL != "http://127.0.0.1:23880" {
-		t.Fatalf("localDeviceStatus().Exit = %+v, want 127.0.0.1:23880", lds.Exit)
-	}
 }
 
 type fakeExitSession struct {

@@ -6,27 +6,23 @@ import (
 	"net"
 	"testing"
 
+	"tunn.sh/internal/testport"
 	"tunn.sh/internal/x/link"
 )
 
 func TestNewFixedPort(t *testing.T) {
-	probe, err := net.ListenPacket("udp", ":0")
-	if err != nil {
-		t.Fatalf("probe udp :0: %v", err)
-	}
-	freePort := probe.LocalAddr().(*net.UDPAddr).Port
-	_ = probe.Close()
-
-	l, err := New(Config{
-		HostKey:     hostKey(t),
-		Port:        freePort,
-		StunPrimary: "off",
-		DisableMDNS: true,
-		Log:         io.Discard,
+	key := hostKey(t)
+	var freePort int
+	l := testport.RetryBind(t, 8, func() (*Listener, error) {
+		freePort = testport.FreeUDPPort(t)
+		return New(Config{
+			HostKey:     key,
+			Port:        freePort,
+			StunPrimary: "off",
+			DisableMDNS: true,
+			Log:         io.Discard,
+		})
 	})
-	if err != nil {
-		t.Fatalf("New(port=%d): %v", freePort, err)
-	}
 	defer l.Close()
 
 	if l.Port() != freePort {

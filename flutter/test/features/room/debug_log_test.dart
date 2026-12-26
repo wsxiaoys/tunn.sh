@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -533,8 +534,20 @@ void main() {
         File('${tunDir.path}/debug.2.log').writeAsStringSync(
           '09:00:00.000 [tun] oldest tun line\n',
         );
+        final refreshed = Completer<void>();
+        void onStoreChanged() {
+          if (!refreshed.isCompleted &&
+              extraConfigureCalls.length == 2 &&
+              store.files.length == 4) {
+            refreshed.complete();
+          }
+        }
+        store.addListener(onStoreChanged);
+        addTearDown(() => store.removeListener(onStoreChanged));
+
         store.setEnabled(true);
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        onStoreChanged();
+        await refreshed.future.timeout(const Duration(seconds: 5));
         expect(extraConfigureCalls, <bool>[false, true]);
         expect(store.files.map((f) => f.name).toList(), <String>[
           'debug.log',

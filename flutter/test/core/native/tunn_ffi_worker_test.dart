@@ -243,8 +243,13 @@ void main() {
         expect(pool.workerCount, 1);
         expect(pool.idleWorkerCount, 1);
 
-        // Wait for the idle timer to expire and the worker isolate to exit.
-        await Future<void>.delayed(const Duration(milliseconds: 220));
+        // Wait deterministically (bounded poll) for the idle timer to expire
+        // and the worker isolate to exit without relying on a single fixed sleep.
+        final deadline = DateTime.now().add(const Duration(seconds: 5));
+        while ((pool.workerCount > 0 || pool.idleWorkerCount > 0) &&
+            DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
         expect(pool.workerCount, 0);
         expect(pool.idleWorkerCount, 0);
 

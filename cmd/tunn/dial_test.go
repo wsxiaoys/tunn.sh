@@ -476,8 +476,8 @@ func TestSpliceStdioResumeEndToEndSequentialStdinEOF(t *testing.T) {
 			Port:           "22",
 			StunPrimary:    "off",
 			Log:            io.Discard,
-			HeadStart:      3 * time.Second,
-			LANDialTimeout: 5 * time.Second,
+			HeadStart:      8 * time.Second,
+			LANDialTimeout: 10 * time.Second,
 			RelayTransport: relay,
 			Subscribe: func(context.Context) (<-chan link.NetChange, func()) {
 				return nil, func() {}

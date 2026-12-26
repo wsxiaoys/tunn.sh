@@ -390,10 +390,10 @@ func TestProbeUpgradeLearnNoEarlyWatchPunchAndPrflx(t *testing.T) {
 		}
 
 		// Also send PunchPing from node.Sim while PunchResp is in flight so
-		// its address is buffered and handed off to raceMode!
+		// its address is buffered and handed off to raceMode! readNonQUIC calls
+		// waiter.signalPunch synchronously before sending PunchPong, so
+		// receiving PunchPong guarantees the address is already buffered.
 		sendPingAndWaitPong(t, node.Sim, pingTarget, req.Token)
-		// Brief pause so readNonQUIC buffers the address before Exchange returns.
-		time.Sleep(20 * time.Millisecond)
 
 		return link.PunchResp{
 			OK:      true,

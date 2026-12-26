@@ -27,26 +27,16 @@ import (
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/sysproxy"
+	"tunn.sh/internal/testport"
 	"tunn.sh/internal/usersvc"
 )
 
-// freeTestPanelPort returns an unused loopback TCP port in 1..65534 so tests
-// never collide with 127.0.0.1:22879 on the host.
+// freeTestPanelPort returns an unused loopback TCP port in 1..65534 (with
+// port+1 also verified free) outside the OS ephemeral range so tests never
+// collide with 127.0.0.1:22879 or parallel tests on the host.
 func freeTestPanelPort(t *testing.T) int {
 	t.Helper()
-	for range 16 {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("allocate ephemeral panel port: %v", err)
-		}
-		port := ln.Addr().(*net.TCPAddr).Port
-		_ = ln.Close()
-		if port >= 1 && port <= 65534 {
-			return port
-		}
-	}
-	t.Fatal("could not allocate ephemeral panel port <= 65534")
-	return 0
+	return testport.FreeTCPPortPair(t)
 }
 
 // occupyTestPanelPort holds a loopback TCP listener open for the duration of
@@ -80,8 +70,6 @@ func startTestUnifiedDaemon(
 	saveUpSeams(t)
 	origRunNode := runNode
 	t.Cleanup(func() { runNode = origRunNode })
-	upDefaultPort = freeTestPanelPort(t)
-
 	if nodeFn != nil {
 		runNode = nodeFn
 	} else {
@@ -115,34 +103,72 @@ func startTestUnifiedDaemon(
 		panel string
 		sock  string
 	}
-	readyCh := make(chan readyInfo, 1)
-	supCfg.OnReady = func(p, s string) {
-		readyCh <- readyInfo{panel: p, sock: s}
+	canRetryPort := !supCfg.PanelPortSet && supCfg.PanelListenAddr == ""
+	maxAttempts := 1
+	if canRetryPort {
+		maxAttempts = 5
 	}
-
-	ctx, cancelFn := context.WithCancel(context.Background())
-	doneCh := make(chan int, 1)
-	finished := make(chan struct{})
-	go func() {
-		defer close(finished)
-		doneCh <- runUnifiedDaemon(ctx, supCfg, &strings.Builder{})
-	}()
-
-	var ri readyInfo
-	select {
-	case ri = <-readyCh:
-	case <-time.After(5 * time.Second):
-		cancelFn()
-		t.Fatal("unified daemon did not become ready")
-	}
-	t.Cleanup(func() {
-		cancelFn()
-		select {
-		case <-finished:
-		case <-time.After(5 * time.Second):
+	var lastErr string
+	for range maxAttempts {
+		upDefaultPort = freeTestPanelPort(t)
+		cfg := supCfg
+		readyCh := make(chan readyInfo, 1)
+		cfg.OnReady = func(p, s string) {
+			readyCh <- readyInfo{panel: p, sock: s}
 		}
-	})
-	return ri.panel, ri.sock, cancelFn, doneCh
+		logPath := cfg.LogPath
+		if logPath == "" {
+			logPath = daemonLogFilePath()
+		}
+		prevLog, _ := os.ReadFile(logPath)
+		logOffset := len(prevLog)
+
+		ctx, cancelFn := context.WithCancel(context.Background())
+		doneCh := make(chan int, 1)
+		finished := make(chan struct{})
+		var errb strings.Builder
+		go func() {
+			defer close(finished)
+			doneCh <- runUnifiedDaemon(ctx, cfg, &errb)
+		}()
+
+		select {
+		case ri := <-readyCh:
+			t.Cleanup(func() {
+				cancelFn()
+				select {
+				case <-finished:
+				case <-time.After(5 * time.Second):
+				}
+			})
+			return ri.panel, ri.sock, cancelFn, doneCh
+		case code := <-doneCh:
+			cancelFn()
+			<-finished
+			attemptLog := errb.String()
+			if data, err := os.ReadFile(logPath); err == nil {
+				if len(data) >= logOffset {
+					attemptLog += "\n" + string(data[logOffset:])
+				} else {
+					attemptLog += "\n" + string(data)
+				}
+			}
+			lastErr = fmt.Sprintf("exit=%d log=%q", code, attemptLog)
+			if canRetryPort && code == exitErr && testport.IsAddrInUseString(attemptLog) {
+				continue
+			}
+			t.Fatalf("unified daemon exited before ready (%s)", lastErr)
+		case <-time.After(5 * time.Second):
+			cancelFn()
+			select {
+			case <-finished:
+			case <-time.After(2 * time.Second):
+			}
+			t.Fatal("unified daemon did not become ready")
+		}
+	}
+	t.Fatalf("unified daemon failed with bind collision after %d attempts (%s)", maxAttempts, lastErr)
+	return "", "", nil, nil
 }
 
 // TestUnifiedDaemonSubsystemHotLifecycle verifies Node-only, Both, hot-reload

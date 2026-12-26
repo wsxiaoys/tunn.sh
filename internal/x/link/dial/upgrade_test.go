@@ -1568,7 +1568,7 @@ func TestUpgradeLoopDirectRecoverHoldDownAndAntiOscillation(t *testing.T) {
 		UpgradeDelay:    10 * time.Millisecond,
 		UpgradeWindow:   2 * time.Second,
 		UpgradeCooldown: 200 * time.Millisecond,
-		UpgradeBackoff:  []time.Duration{50 * time.Millisecond},
+		UpgradeBackoff:  []time.Duration{75 * time.Millisecond},
 		OnRoute:         func(rt link.Route) { routes <- rt },
 	}, tr)
 	r.now = clock.Now
@@ -1605,11 +1605,11 @@ func TestUpgradeLoopDirectRecoverHoldDownAndAntiOscillation(t *testing.T) {
 	}
 
 	// Crossing UpgradeCooldown allows probes to run while direct is still ~250ms;
-	// both must be rejected and schedule UpgradeBackoff (50ms).
+	// both must be rejected and schedule UpgradeBackoff (75ms).
 	clock.Advance(1 * time.Millisecond)
-	clock.WaitForDuration(t, 50*time.Millisecond)
-	clock.Advance(50 * time.Millisecond)
-	clock.WaitForDuration(t, 50*time.Millisecond)
+	clock.WaitForDuration(t, 75*time.Millisecond)
+	clock.Advance(75 * time.Millisecond)
+	clock.WaitForDuration(t, 75*time.Millisecond)
 	if n := probes.Load(); n < 2 {
 		t.Fatalf("probed %d time(s) after hold-down, want >= 2", n)
 	}
@@ -1625,7 +1625,7 @@ func TestUpgradeLoopDirectRecoverHoldDownAndAntiOscillation(t *testing.T) {
 	// Clear impairment and advance past UpgradeBackoff; recovery to direct
 	// must succeed and clear directDegraded.
 	impaired.Store(false)
-	clock.Advance(50 * time.Millisecond)
+	clock.Advance(75 * time.Millisecond)
 	select {
 	case rt := <-routes:
 		if rt.Kind != "direct" {

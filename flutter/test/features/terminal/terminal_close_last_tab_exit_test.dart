@@ -21,6 +21,7 @@ import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 
 void main() {
   setUp(() {
@@ -304,6 +305,7 @@ void main() {
     test(
       'unexpected stream error (not closing last tab) still schedules auto-reconnect',
       () async {
+        final fake = FakeAsync();
         final first = ControllableAuxSession(
           state: const TermState(
             cwd: '/home/dev',
@@ -321,24 +323,28 @@ void main() {
         final repo = FakeTerminalRepository.counting(
           (count) => count == 0 ? first : second,
         );
-        final controller = TerminalSessionController(
-          host: buildHost('node-a'),
-          repository: repo,
-          reconnectInitialDelay: const Duration(milliseconds: 50),
+        final controller = fake.run(
+          (_) => TerminalSessionController(
+            host: buildHost('node-a'),
+            repository: repo,
+            reconnectInitialDelay: const Duration(milliseconds: 50),
+          ),
         );
-        addTearDown(controller.dispose);
+        addTearDown(() => fake.run((_) => controller.dispose()));
 
-        await controller.connect();
+        fake.run((_) => unawaited(controller.connect()));
+        await pumpFakeMicrotasks(fake);
         expect(controller.isConnected, isTrue);
 
-        first.emitStdoutError(Exception('stream reset'));
-        await Future<void>.delayed(const Duration(milliseconds: 10));
+        fake.run((_) => first.emitStdoutError(Exception('stream reset')));
+        await pumpFakeMicrotasks(fake);
 
         expect(controller.lastTabClosed, isFalse);
         expect(controller.status, TerminalConnectionStatus.failed);
         expect(controller.isReconnecting, isTrue);
 
-        await Future<void>.delayed(const Duration(milliseconds: 150));
+        fake.run((async) => async.elapse(const Duration(milliseconds: 50)));
+        await pumpFakeMicrotasks(fake);
         expect(repo.connectCount, 2);
         expect(controller.isConnected, isTrue);
       },

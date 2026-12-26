@@ -489,7 +489,18 @@ func TestRedisReconnectKicksOlderLease(t *testing.T) {
 	if got := recvKick(t, stale); got != "replaced by a newer connection with the same key" {
 		t.Fatalf("stale tunnel kicked with %q", got)
 	}
-	waitFor(t, "b drops the stale node", func() bool { return b.node(f.room, key) == nil })
+	// Node.kick schedules sess.Close() after a 200ms AfterFunc, then Serve
+	// tears down streams and runs deferred unregister. Wait on stale.done
+	// rather than polling with waitFor's 2s default, with headroom under -race.
+	const kickTeardownTimeout = 200*time.Millisecond + 10*time.Second
+	select {
+	case <-stale.done:
+	case <-time.After(kickTeardownTimeout):
+		t.Fatal("b's Serve did not finish unregistering stale node")
+	}
+	if b.node(f.room, key) != nil {
+		t.Fatal("b did not drop the stale node")
+	}
 	l, _ := leaseOf(t, b, key)
 	if l.EdgeID != "c" || !(l.Epoch > before.Epoch) {
 		t.Fatalf("lease after reconnect = %+v, want c's newer epoch", l)
@@ -526,7 +537,18 @@ func TestRedisRefreshDropsOverwrittenLease(t *testing.T) {
 	if l, _ := leaseOf(t, b, key); l.EdgeID != "c" {
 		t.Fatalf("refresh overwrote the newer lease: %+v", l)
 	}
-	waitFor(t, "b drops the stale node", func() bool { return b.node(f.room, key) == nil })
+	// Node.kick schedules sess.Close() after a 200ms AfterFunc, then Serve
+	// tears down streams and runs deferred unregister. Wait on stale.done
+	// rather than polling with waitFor's 2s default, with headroom under -race.
+	const kickTeardownTimeout = 200*time.Millisecond + 10*time.Second
+	select {
+	case <-stale.done:
+	case <-time.After(kickTeardownTimeout):
+		t.Fatal("b's Serve did not finish unregistering stale node")
+	}
+	if b.node(f.room, key) != nil {
+		t.Fatal("b did not drop the stale node")
+	}
 	if l, _ := leaseOf(t, b, key); l.EdgeID != "c" {
 		t.Fatalf("stale disconnect deleted the newer lease: %+v", l)
 	}

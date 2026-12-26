@@ -23,6 +23,7 @@ import (
 	"tunn.sh/internal/device/relayssh"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/server"
+	"tunn.sh/internal/testport"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
 	"tunn.sh/internal/x/link/listener"
@@ -359,13 +360,7 @@ type edgeSim struct {
 
 func allocLoopbackAddr(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("alloc loopback addr: %v", err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return addr
+	return testport.FreeTCPAddr(t)
 }
 
 func newEdgeSim(t *testing.T, cfg edgeSimConfig) *edgeSim {
@@ -405,7 +400,7 @@ func newEdgeSim(t *testing.T, cfg edgeSimConfig) *edgeSim {
 			hostKeyPath: filepath.Join(dir, name+"_host_ed25519"),
 			edgeAddr:    allocLoopbackAddr(t),
 		}
-		srv, ln, sshAddr := s.startEdgeLocked(e, "127.0.0.1:0")
+		srv, ln, sshAddr := s.startEdgeLocked(e, allocLoopbackAddr(t), true)
 		e.srv = srv
 		e.sshLn = ln
 		e.sshAddr = sshAddr
@@ -488,12 +483,12 @@ func newEdgeSim(t *testing.T, cfg edgeSimConfig) *edgeSim {
 	return s
 }
 
-func (s *edgeSim) startEdgeLocked(e *edgeInstance, sshBindAddr string) (*server.Server, net.Listener, string) {
+func (s *edgeSim) startEdgeLocked(e *edgeInstance, sshBindAddr string, reallocateOnCollision bool) (*server.Server, net.Listener, string) {
 	s.t.Helper()
 
 	var srv *server.Server
 	var err error
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for {
 		srv, err = server.New(server.Config{
 			RedisURL:    s.redisURL,
@@ -504,6 +499,9 @@ func (s *edgeSim) startEdgeLocked(e *edgeInstance, sshBindAddr string) (*server.
 		if err == nil {
 			break
 		}
+		if reallocateOnCollision && testport.IsAddrInUse(err) {
+			e.edgeAddr = allocLoopbackAddr(s.t)
+		}
 		if time.Now().After(deadline) {
 			s.t.Fatalf("server.New(%s, edgeAddr=%s): %v", e.name, e.edgeAddr, err)
 		}
@@ -511,11 +509,14 @@ func (s *edgeSim) startEdgeLocked(e *edgeInstance, sshBindAddr string) (*server.
 	}
 
 	var ln net.Listener
-	deadline = time.Now().Add(2 * time.Second)
+	deadline = time.Now().Add(5 * time.Second)
 	for {
 		ln, err = net.Listen("tcp", sshBindAddr)
 		if err == nil {
 			break
+		}
+		if reallocateOnCollision && testport.IsAddrInUse(err) {
+			sshBindAddr = allocLoopbackAddr(s.t)
 		}
 		if time.Now().After(deadline) {
 			_ = srv.Close()
@@ -744,7 +745,7 @@ func (s *edgeSim) RestartEdge(edgeName string) {
 	}
 
 	e.mu.Lock()
-	srv, ln, sshAddr := s.startEdgeLocked(e, e.sshAddr)
+	srv, ln, sshAddr := s.startEdgeLocked(e, e.sshAddr, false)
 	e.srv = srv
 	e.sshLn = ln
 	e.sshAddr = sshAddr

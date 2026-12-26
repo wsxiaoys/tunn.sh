@@ -408,6 +408,7 @@ void main() {
         final screenshotSignal = FakeScreenshotSignal();
         addTearDown(screenshotSignal.dispose);
 
+        final pendingUpgrade = <FakeTunnDialSession>[];
         final env = await _createRecorder(
           nodes: const [
             RoomNode(
@@ -437,7 +438,20 @@ void main() {
               rtt: Duration(milliseconds: 44),
               link: TunnelLink.up,
             );
-            Timer(const Duration(milliseconds: 20), () {
+            pendingUpgrade.add(session);
+          },
+        );
+        final recorder = env.recorder;
+        // Trigger the relay -> peer-relay transition deterministically once the
+        // recorder observes the initial relay route, avoiding a Timer vs holdDuration race.
+        void upgradeOnRelayObserved() {
+          if (pendingUpgrade.isEmpty ||
+              recorder.activeRoute?.kind != TunnelRouteKind.relay) {
+            return;
+          }
+          final session = pendingUpgrade.removeAt(0);
+          if (!session.closed) {
+            scheduleMicrotask(() {
               if (!session.closed) {
                 session.routeNotifier.value = const TunnelRoute(
                   kind: TunnelRouteKind.peerRelay,
@@ -446,9 +460,10 @@ void main() {
                 );
               }
             });
-          },
-        );
-        final recorder = env.recorder;
+          }
+        }
+        recorder.addListener(upgradeOnRelayObserved);
+        addTearDown(() => recorder.removeListener(upgradeOnRelayObserved));
 
         await recorder.start();
 
