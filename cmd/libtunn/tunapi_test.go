@@ -1004,3 +1004,93 @@ func TestTunStatusCallbackAndStop(t *testing.T) {
 		t.Fatalf("after tunStop calls = %+v, want none", got)
 	}
 }
+
+func TestTunStartStatusCallbackSeesRegisteredInstance(t *testing.T) {
+	installTunTestSeams(t,
+		func(fd, mtu int) (wgtun.Device, error) {
+			return newMockTUNDevice(mtu), nil
+		},
+		func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
+			if node.Name == "blocked" {
+				return exit.DialResult{}, exit.ErrUDPBlocked
+			}
+			return exit.DialResult{
+				Session:  stubExitSession{},
+				PathKind: "direct-wan",
+			}, nil
+		},
+	)
+
+	key, hostKey := testKeyPEM(t)
+	nodes := `[{"name":"exit-1","host_key":"` + hostKey + `"},{"name":"blocked","host_key":"` + hostKey + `"}]`
+
+	// 1. Successful start with non-empty exitNode: synchronous tunStatus(id) inside
+	//    the status callback must see the registered instance (no unknown tun instance).
+	var (
+		mu             sync.Mutex
+		callbackCount  int
+		statusInCB     map[string]any
+		registeredInCB bool
+	)
+	setTunStatusCallback(func(id, node, status string) {
+		st := decodeReply(t, tunStatus(id))
+		reg := lookupTUN(id) != nil
+		mu.Lock()
+		callbackCount++
+		statusInCB = st
+		registeredInCB = reg
+		mu.Unlock()
+	})
+
+	start := decodeReply(t, tunStart(12, 1360, "127.0.0.1:2222", "tunn", key, "", nodes, "exit-1", "bypass:86", ""))
+	id, _ := start["id"].(string)
+	if id == "" {
+		t.Fatalf("tunStart failed: %v", start)
+	}
+	t.Cleanup(func() { _ = tunStop(id) })
+
+	mu.Lock()
+	gotCount := callbackCount
+	gotStatus := statusInCB
+	gotRegistered := registeredInCB
+	mu.Unlock()
+	if gotCount != 1 {
+		t.Fatalf("callbackCount = %d, want 1", gotCount)
+	}
+	if !gotRegistered {
+		t.Fatal("lookupTUN(id) returned nil inside tunStart status callback")
+	}
+	if gotStatus["ok"] != true || gotStatus["node"] != "exit-1" || gotStatus["status"] != "direct-wan" || gotStatus["policy"] != "bypass:86" {
+		t.Fatalf("tunStatus(id) inside tunStart callback = %v, want ok:true node:exit-1 status:direct-wan policy:bypass:86", gotStatus)
+	}
+
+	// 2. Failed start (initial exit dial fails): status callback must NOT fire.
+	var failCallbackCount atomic.Int32
+	setTunStatusCallback(func(id, node, status string) {
+		failCallbackCount.Add(1)
+	})
+	failRep := decodeReply(t, tunStart(13, 1360, "127.0.0.1:2222", "tunn", key, "", nodes, "blocked", "all", ""))
+	if failRep["error"] == nil {
+		t.Fatalf("tunStart(blocked) = %v, want error", failRep)
+	}
+	if got := failCallbackCount.Load(); got != 0 {
+		t.Fatalf("status callback fired %d times on failed tunStart, want 0", got)
+	}
+
+	// 3. Re-entrant tunStop(id) inside tunStart status callback must succeed without deadlock.
+	var stopReplyInCB map[string]any
+	setTunStatusCallback(func(cbID, node, status string) {
+		stopReplyInCB = decodeReply(t, tunStop(cbID))
+	})
+	stopStart := decodeReply(t, tunStart(14, 1360, "127.0.0.1:2222", "tunn", key, "", nodes, "exit-1", "all", ""))
+	stopID, _ := stopStart["id"].(string)
+	if stopID == "" {
+		t.Fatalf("tunStart (re-entrant stop) failed: %v", stopStart)
+	}
+	if stopReplyInCB["ok"] != true {
+		t.Fatalf("tunStop(id) inside tunStart callback = %v, want ok:true", stopReplyInCB)
+	}
+	if lookupTUN(stopID) != nil {
+		t.Fatalf("instance %s still registered after re-entrant tunStop", stopID)
+	}
+}

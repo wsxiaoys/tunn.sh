@@ -180,13 +180,14 @@ internal object TunnVpnRuntime {
                     status = TunnVpnStatus.DISCONNECTED
                     exitNode = null
                     exitStatus = ""
+                    routePolicy = ""
                     lastError = e.message ?: "Failed to start VPN service."
                     failedSnap = TunnVpnSnapshot(
                         status = status,
                         profileInstalled = true,
                         exitNode = null,
                         exitStatus = "",
-                        routePolicy = routePolicy,
+                        routePolicy = "",
                         lastError = lastError,
                     )
                 }
@@ -281,11 +282,21 @@ internal object TunnVpnRuntime {
         }
         runOnWorker {
             val raw = runCatching { nativeApi.setExit(tunId, nodeName) }.getOrElse { err ->
+                reconcileAfterSetExitFailure(
+                    tunId = tunId,
+                    profileInstalled = profileInstalled,
+                    fallbackClearToDirect = false,
+                )
                 postMain { callback(Result.failure(err)) }
                 return@runOnWorker
             }
             val parsed = TunnVpnJson.parseSetExit(raw)
             if (!parsed.ok) {
+                reconcileAfterSetExitFailure(
+                    tunId = tunId,
+                    profileInstalled = profileInstalled,
+                    fallbackClearToDirect = nodeName.trim().isNotEmpty(),
+                )
                 postMain {
                     callback(Result.failure(IllegalStateException(parsed.error ?: "Failed to switch exit node.")))
                 }
@@ -573,6 +584,58 @@ internal object TunnVpnRuntime {
         }
     }
 
+    private fun reconcileAfterSetExitFailure(
+        tunId: String,
+        profileInstalled: Boolean,
+        fallbackClearToDirect: Boolean,
+    ) {
+        val statusParsed = runCatching { TunnVpnJson.parseStatus(nativeApi.status(tunId)) }.getOrNull()
+        var serviceToNotify: TunnVpnService? = null
+        var nextNotificationExit: String? = null
+        val snap: TunnVpnSnapshot? = synchronized(lock) {
+            if (activeTunId != tunId || status != TunnVpnStatus.CONNECTED) {
+                return@synchronized null
+            }
+            val prevExitNode = exitNode
+            val prevExitStatus = exitStatus
+            val prevRoutePolicy = routePolicy
+            if (statusParsed != null && statusParsed.ok) {
+                exitNode = statusParsed.node
+                exitStatus = statusParsed.status
+                if (statusParsed.policy != null) routePolicy = statusParsed.policy
+            } else if (fallbackClearToDirect) {
+                exitNode = null
+                exitStatus = ""
+            } else {
+                return@synchronized null
+            }
+            if (prevExitNode != exitNode) {
+                serviceToNotify = activeService
+                nextNotificationExit = exitNode
+            }
+            if (prevExitNode == exitNode &&
+                prevExitStatus == exitStatus &&
+                prevRoutePolicy == routePolicy
+            ) {
+                return@synchronized null
+            }
+            TunnVpnSnapshot(
+                status = status,
+                profileInstalled = profileInstalled,
+                exitNode = exitNode,
+                exitStatus = exitStatus,
+                routePolicy = routePolicy,
+                lastError = lastError,
+            )
+        }
+        serviceToNotify?.let { service ->
+            postMain { service.updateNotification(nextNotificationExit) }
+        }
+        if (snap != null) {
+            emitSnapshot(snap)
+        }
+    }
+
     private fun failPendingStart(service: TunnVpnService, pending: PendingStart, message: String) {
         var snap: TunnVpnSnapshot? = null
         synchronized(lock) {
@@ -581,13 +644,14 @@ internal object TunnVpnRuntime {
                 status = TunnVpnStatus.DISCONNECTED
                 exitNode = null
                 exitStatus = ""
+                routePolicy = ""
                 lastError = message
                 snap = TunnVpnSnapshot(
                     status = status,
                     profileInstalled = isProfileInstalled(service),
                     exitNode = null,
                     exitStatus = "",
-                    routePolicy = routePolicy,
+                    routePolicy = "",
                     lastError = message,
                 )
             }
