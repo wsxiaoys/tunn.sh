@@ -49,6 +49,10 @@ func (s *Server) refusedAtDoor(sess ssh.Session) (res store.LookupResult, ok, re
 }
 
 func (s *Server) handleSession(sess ssh.Session) {
+	if sess.PublicKey() == nil {
+		s.handleKeylessSession(sess)
+		return
+	}
 	res, ok, refused := s.refusedAtDoor(sess)
 	if refused {
 		return
@@ -203,6 +207,11 @@ func (s *Server) writeHelp(w io.Writer) {
 
 // handleNode serves the outbound tunnel of a node.
 func (s *Server) handleNode(sess ssh.Session) {
+	if sess.PublicKey() == nil {
+		fmt.Fprintln(sess.Stderr(), "tunn.sh: an SSH public key is required for the node subsystem")
+		_ = sess.Exit(1)
+		return
+	}
 	if _, _, refused := s.refusedAtDoor(sess); refused {
 		return
 	}

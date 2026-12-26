@@ -327,6 +327,14 @@ func (s *Server) initSSH(cfg Config) error {
 		wish.WithPublicKeyAuth(func(ssh.Context, ssh.PublicKey) bool {
 			return true
 		}),
+		// Keyless onboarding fallback: clients with an SSH key try publickey
+		// first (OpenSSH default PreferredAuthentications); clients with no key
+		// fall through to keyboard-interactive without prompting and enter with
+		// sess.PublicKey() == nil. Never enable NoClientAuth, which would bypass
+		// publickey for keyed clients.
+		wish.WithKeyboardInteractiveAuth(func(_ ssh.Context, _ gossh.KeyboardInteractiveChallenge) bool {
+			return s.shutdownCtx == nil || s.shutdownCtx.Err() == nil
+		}),
 		wish.WithMiddleware(func(ssh.Handler) ssh.Handler { return s.handleSession }),
 		wish.WithSubsystem(proto.Subsystem, s.handleNode),
 		wish.WithSubsystem("sftp", s.handleSFTP),

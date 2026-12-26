@@ -359,8 +359,11 @@ func ticketReason(err error, roomID string) string {
 // as the pairing dialog adds a device; here we only confirm it happened. The
 // wait is tied to the SSH session, so hanging up cancels the join.
 func (s *Server) cmdInvite(sess ssh.Session, key string, opts connectOpts) int {
-	claim := pair.Claim{Kind: pair.KindNode, Key: key, Label: opts.name, Fingerprint: fingerprint(sess.PublicKey())}
-	_, _, err := s.Pair.Claim(sess.Context(), opts.code, claim, nil)
+	fp := fingerprint(sess.PublicKey())
+	claim := pair.Claim{Kind: pair.KindNode, Key: key, Label: opts.name, Fingerprint: fp}
+	_, _, err := s.Pair.Claim(sess.Context(), opts.code, claim, func(room string) {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: waiting for approval in room %s (key %s)...\n", room, fp)
+	})
 	if err == nil {
 		if res, ok, lerr := s.Mesh.Store.Lookup(key); lerr != nil {
 			err = store.ErrUnavailable

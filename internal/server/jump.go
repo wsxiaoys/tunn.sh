@@ -31,13 +31,18 @@ func (s *Server) handleDirectTCPIP(_ *ssh.Server, conn *gossh.ServerConn, nc gos
 		}
 		return
 	}
+	key := contextKey(ctx)
+	if key == "" {
+		s.metrics.IncRelayStreamRejected("unauthorized")
+		_ = nc.Reject(gossh.Prohibited, "SSH public key required")
+		return
+	}
 	var d forwardData
 	if err := gossh.Unmarshal(nc.ExtraData(), &d); err != nil {
 		s.metrics.IncRelayStreamRejected("error")
 		_ = nc.Reject(gossh.ConnectionFailed, "bad forward request")
 		return
 	}
-	key := contextKey(ctx)
 	if _, _, err := s.Mesh.Store.Lookup(key); err != nil {
 		s.metrics.IncRelayStreamRejected("unavailable")
 		slog.Warn("ssh -J lookup failed", "err", err)
