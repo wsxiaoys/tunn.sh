@@ -1775,9 +1775,11 @@ describe("tunn up React control room", () => {
       expect(document.getElementById("tab-device")).not.toBeInTheDocument(),
     );
     expect(document.getElementById("tab-topology")).toBeInTheDocument();
-    expect(document.getElementById("tab-node")).toHaveAttribute(
-      "aria-selected",
-      "true",
+    await waitFor(() =>
+      expect(document.getElementById("tab-node")).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
     );
   });
 
