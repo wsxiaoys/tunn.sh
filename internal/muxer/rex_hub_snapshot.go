@@ -277,6 +277,8 @@ func (h *rexHub) removeBlock(blockID string) {
 	if !ok {
 		return
 	}
+	h.lastClosedBlock = blockID
+	h.lastClosedSess = b.sessionID
 	delete(h.blocks, blockID)
 	if hs, ok := h.sessionMap[b.sessionID]; ok {
 		hs.blocks = slices.DeleteFunc(hs.blocks, func(x *rexHubBlock) bool { return x.blockID == blockID })

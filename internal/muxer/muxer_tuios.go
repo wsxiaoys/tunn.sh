@@ -532,6 +532,9 @@ func (tuiosMuxer) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string,
 	if sess := tuiosSessionFlag(q.Shell); sess != "" {
 		args = append(args, "-s", sess)
 	}
+	if ws := strings.TrimSpace(opts.Workspace); ws != "" {
+		args = append(args, "--workspace", ws)
+	}
 	if d := dir(strings.TrimSpace(opts.Cwd)); d != "" {
 		args = append(args, "--cwd", d)
 	}

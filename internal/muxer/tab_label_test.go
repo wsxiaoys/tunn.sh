@@ -482,13 +482,13 @@ func TestCrossMuxerLabelSimulation(t *testing.T) {
 			t.Fatalf("rex Tabs: %v", err)
 		}
 		check(t, "rex", tabs, []wantTab{
-			{wsLabel: "~", app: "antigravity", title: "Antigravity"},
-			{wsLabel: "~", app: "antigravity", title: "Antigravity"},
-			{wsLabel: "tunn.sh", app: "", title: "bash"},
-			{wsLabel: "tunn.sh", app: "codex", title: "Fix auth"},
-			{wsLabel: "tunn.sh", app: "claude", title: "Fix login"},
-			{wsLabel: "tunn.sh", app: "pi", title: "Pi"},
-			{wsLabel: "tunn.sh", app: "", title: "deploy"},
+			{wsLabel: "", cwdLabel: "~", app: "antigravity", title: "Antigravity"},
+			{wsLabel: "", cwdLabel: "~", app: "antigravity", title: "Antigravity"},
+			{wsLabel: "", cwdLabel: "tunn.sh", app: "", title: "bash"},
+			{wsLabel: "", cwdLabel: "tunn.sh", app: "codex", title: "Fix auth"},
+			{wsLabel: "", cwdLabel: "tunn.sh", app: "claude", title: "Fix login"},
+			{wsLabel: "", cwdLabel: "tunn.sh", app: "pi", title: "Pi"},
+			{wsLabel: "", cwdLabel: "tunn.sh", app: "", title: "deploy"},
 		})
 	})
 
@@ -509,13 +509,13 @@ func TestCrossMuxerLabelSimulation(t *testing.T) {
 			t.Fatalf("hc Tabs: %v", err)
 		}
 		check(t, "hc", tabs, []wantTab{
-			{wsLabel: "~", app: "antigravity", title: "Antigravity"},
-			{wsLabel: "~", app: "antigravity", title: "Antigravity"},
-			{wsLabel: "tunn.sh", app: "", title: "bash"},
-			{wsLabel: "tunn.sh", app: "codex", title: "Fix auth"},
-			{wsLabel: "tunn.sh", app: "claude", title: "Fix login"},
-			{wsLabel: "tunn.sh", app: "pi", title: "Pi"},
-			{wsLabel: "tunn.sh", app: "", title: "deploy"},
+			{wsLabel: "", cwdLabel: "~", app: "antigravity", title: "Antigravity"},
+			{wsLabel: "", cwdLabel: "~", app: "antigravity", title: "Antigravity"},
+			{wsLabel: "", cwdLabel: "tunn.sh", app: "", title: "bash"},
+			{wsLabel: "", cwdLabel: "tunn.sh", app: "codex", title: "Fix auth"},
+			{wsLabel: "", cwdLabel: "tunn.sh", app: "claude", title: "Fix login"},
+			{wsLabel: "", cwdLabel: "tunn.sh", app: "pi", title: "Pi"},
+			{wsLabel: "", cwdLabel: "tunn.sh", app: "", title: "deploy"},
 		})
 	})
 
@@ -629,10 +629,10 @@ func TestCrossMuxerLabelSimulation(t *testing.T) {
 			t.Fatalf("zellij Tabs: %v", err)
 		}
 		check(t, "zellij", tabs, []wantTab{
-			{wsLabel: "~", app: "antigravity", title: "Antigravity"},
-			{wsLabel: "tunn.sh", app: "", title: "zsh"},
-			{wsLabel: "tunn.sh", app: "codex", title: "Codex"},
-			{wsLabel: "tunn.sh", app: "", title: "deploy"},
+			{wsLabel: "", cwdLabel: "~", app: "antigravity", title: "Antigravity"},
+			{wsLabel: "", cwdLabel: "tunn.sh", app: "", title: "zsh"},
+			{wsLabel: "", cwdLabel: "tunn.sh", app: "codex", title: "Codex"},
+			{wsLabel: "", cwdLabel: "tunn.sh", app: "", title: "deploy"},
 		})
 	})
 }

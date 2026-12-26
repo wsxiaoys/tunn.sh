@@ -186,13 +186,15 @@ void main() {
 
         final done = controller.newTab(cwd: '/work/web', harness: 'claude');
         expect(controller.tabs, hasLength(3));
-        final placeholder = controller.tabs[2];
+        final placeholder = controller.tabs[1];
         expect(
           TerminalSessionController.isPendingTabId(placeholder.id),
           isTrue,
         );
         expect(placeholder.active, isTrue);
-        expect(placeholder.workspace, '/work/web');
+        expect(placeholder.workspace, 'w1');
+        expect(placeholder.workspaceLabel, 'web');
+        expect(placeholder.cwd, '/work/web');
         expect(placeholder.title, 'claude');
         expect(controller.activeTab, placeholder);
         expect(controller.tabs.where((tab) => tab.active), hasLength(1));

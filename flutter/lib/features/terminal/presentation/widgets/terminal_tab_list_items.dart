@@ -341,6 +341,8 @@ class _TerminalTabWorkspaceBarState extends State<TerminalTabWorkspaceBar> {
   @override
   void didUpdateWidget(covariant TerminalTabWorkspaceBar oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final validIds = {for (final ws in widget.workspaces) ws.id};
+    _tabKeys.removeWhere((id, _) => !validIds.contains(id));
     if (oldWidget.selectedWorkspaceId != widget.selectedWorkspaceId) {
       _scheduleEnsureSelectedVisible();
     }
@@ -692,12 +694,21 @@ class TerminalTabRow extends StatelessWidget {
       workspaceLabel: tab.workspaceLabel,
     );
     final trimmedCwd = tab.cwd.trim();
+    final trimmedCwdLabel = tab.cwdLabel.trim();
     final rawCwdLabel = trimmedCwd.isNotEmpty
         ? fishShortenPath(trimmedCwd)
-        : tab.cwdLabel.trim();
+        : trimmedCwdLabel;
+    final cwdBase = trimmedCwd.isNotEmpty
+        ? (trimmedCwd == '~' ? '~' : baseName(trimmedCwd))
+        : trimmedCwdLabel;
+    final matchesGroup =
+        groupLabel.isNotEmpty &&
+        (rawCwdLabel == groupLabel ||
+            cwdBase == groupLabel ||
+            (trimmedCwdLabel.isNotEmpty && trimmedCwdLabel == groupLabel));
     final effectiveCwdLabel =
         rawCwdLabel.isNotEmpty &&
-            rawCwdLabel != groupLabel &&
+            !matchesGroup &&
             rawCwdLabel != display.primaryText
         ? rawCwdLabel
         : '';

@@ -42,11 +42,11 @@ type AgentStatus struct {
 // Tab is one tab of the muxer a terminal runs. ID is the muxer's own opaque
 // identifier, the one select / close take back. App is the canonical coding-
 // agent harness ID or explicit non-shell program name ("" for plain shells).
-// Workspace is the muxer's native workspace id when it has one (herdr, tuios),
-// or — via applyWorkspaceFallback — the tab's cleaned paneCwd for muxers
-// without native workspaces (hc, zellij, rex). WorkspaceLabel is the
-// workspace's human label (from `herdr workspace list` for herdr, or the folder
-// basename for paneCwd-backed workspaces); it stays empty when neither applies,
+// Workspace is the muxer's native session/workspace id when it has one (rex
+// session, herdr workspace, tuios workspace); it stays empty for single-session
+// muxers (hc, zellij) and single default rex sessions. WorkspaceLabel is the
+// native workspace/session's human label when present (from `herdr workspace
+// list` for herdr, or the rex session label); it stays empty otherwise.
 // Cwd carries the tab's tilde-collapsed working directory when known (empty
 // otherwise). CwdLabel carries the folder basename when it adds context beyond
 // WorkspaceLabel and Workspace. Status is the tab's rolled-up OSC 7501 agent
@@ -70,18 +70,22 @@ type Tab struct {
 // TabRequest is one tab action as it arrives in the ctrl "tab" request.
 //
 // Cwd is the requested starting directory for a "new" tab (honoured by all
-// muxers when it names an existing absolute directory).
+// muxers when it names an existing absolute or tilde-prefixed directory).
+//
+// Workspace optionally names the target native session/workspace for a "new"
+// tab (e.g. a rex session id/label, herdr workspace id, or tuios workspace).
 //
 // Harness names the coding agent a "new" tab should launch ("claude",
 // "codex", "opencode", "pi", "antigravity"); empty means a plain shell.
 // It is honoured only for "new", and an unknown name is an error rather than
 // a silently dead tab.
 type TabRequest struct {
-	Action  string `json:"action"`
-	ID      string `json:"id,omitempty"`
-	Cwd     string `json:"cwd,omitempty"`
-	Harness string `json:"harness,omitempty"`
-	Prompt  string `json:"prompt,omitempty"`
+	Action    string `json:"action"`
+	ID        string `json:"id,omitempty"`
+	Cwd       string `json:"cwd,omitempty"`
+	Workspace string `json:"workspace,omitempty"`
+	Harness   string `json:"harness,omitempty"`
+	Prompt    string `json:"prompt,omitempty"`
 }
 
 // Query carries the per-terminal context a Muxer needs to answer queries
@@ -100,12 +104,14 @@ type Query struct {
 
 // NewTabOpts carries optional parameters for Muxer.NewTab.
 // Cwd is the requested starting directory (applied when it names an existing
-// absolute directory); Harness names a coding agent to launch (empty for a
+// absolute or tilde-prefixed directory); Workspace optionally names the target
+// native session/workspace; Harness names a coding agent to launch (empty for a
 // plain shell); Prompt is an optional initial interactive prompt for Harness.
 type NewTabOpts struct {
-	Cwd     string
-	Harness string
-	Prompt  string
+	Cwd       string
+	Workspace string
+	Harness   string
+	Prompt    string
 }
 
 // Muxer is a terminal multiplexer the node knows how to detect, query, and
@@ -443,33 +449,16 @@ func Active(ctx context.Context, q Query) Muxer {
 	return nil
 }
 
-// Tabs queries m for its tabs and applies the uniform paneCwd -> Workspace
-// fallback, CwdLabel enrichment, and (on successful listings) per-tab status
-// memory for last-msg carry-over and stable Since timestamps.
+// Tabs queries m for its tabs and applies Cwd / CwdLabel enrichment and (on
+// successful listings) per-tab status memory for last-msg carry-over and stable
+// Since timestamps.
 func Tabs(ctx context.Context, m Muxer, q Query) ([]Tab, string, error) {
 	tabs, cwd, err := m.Tabs(ctx, q)
-	applyWorkspaceFallback(tabs)
 	applyCwdLabel(tabs)
 	if err == nil {
 		applyTabStatusMemory(m.Name(), tabs)
 	}
 	return tabs, cwd, err
-}
-
-// applyWorkspaceFallback populates Workspace and WorkspaceLabel from paneCwd
-// when a muxer left Workspace empty. Tabs that already carry a native Workspace
-// (e.g. herdr, tuios) are preserved unchanged. The user's home directory is
-// labelled "~" rather than the home directory's basename.
-func applyWorkspaceFallback(tabs []Tab) {
-	home := homeDir()
-	for i := range tabs {
-		if tabs[i].Workspace != "" || tabs[i].paneCwd == "" {
-			continue
-		}
-		clean := filepath.Clean(tabs[i].paneCwd)
-		tabs[i].Workspace = clean
-		tabs[i].WorkspaceLabel = workspaceLabelForDir(clean, home)
-	}
 }
 
 // tildePath cleans cleanDir and replaces a leading home prefix with "~".
@@ -494,11 +483,8 @@ func tildePath(cleanDir, home string) string {
 }
 
 // applyCwdLabel populates Cwd (tilde-normalized from paneCwd) and CwdLabel
-// from paneCwd when the folder basename adds context beyond WorkspaceLabel and
-// Workspace (for example tuios's numeric workspaces or a herdr workspace whose
-// pane is in a distinct directory). For muxers whose WorkspaceLabel came from
-// applyWorkspaceFallback (rex, hc, zellij), lbl matches WorkspaceLabel so
-// CwdLabel stays empty while Cwd still carries the full tilde-collapsed path.
+// (folder basename) from paneCwd for every muxer, omitting CwdLabel only when
+// it duplicates a non-empty WorkspaceLabel or Workspace.
 func applyCwdLabel(tabs []Tab) {
 	home := homeDir()
 	for i := range tabs {
@@ -677,9 +663,10 @@ func DoTabAction(ctx context.Context, q Query, req TabRequest) (string, error) {
 			return q.Unit, err
 		}
 		return m.NewTab(ctx, q, NewTabOpts{
-			Cwd:     req.Cwd,
-			Harness: req.Harness,
-			Prompt:  req.Prompt,
+			Cwd:       req.Cwd,
+			Workspace: req.Workspace,
+			Harness:   req.Harness,
+			Prompt:    req.Prompt,
 		})
 	case "close":
 		if req.ID == "" {
@@ -726,9 +713,24 @@ func headName(ctx context.Context, pid int) string {
 	return filepath.Base(strings.TrimSpace(string(out)))
 }
 
-// dir is a path only when it names a folder there; "" otherwise.
+// dir expands a leading "~" / "~/" against homeDir and returns path only when
+// it names an existing absolute directory; "" otherwise.
 func dir(path string) string {
-	if path == "" || !filepath.IsAbs(path) {
+	if path == "" {
+		return ""
+	}
+	if path == "~" || strings.HasPrefix(path, "~/") {
+		home := homeDir()
+		if home == "" {
+			return ""
+		}
+		if path == "~" {
+			path = home
+		} else {
+			path = filepath.Join(home, path[2:])
+		}
+	}
+	if !filepath.IsAbs(path) {
 		return ""
 	}
 	if info, err := os.Stat(path); err == nil && info.IsDir() {

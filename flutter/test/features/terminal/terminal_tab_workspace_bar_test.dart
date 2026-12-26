@@ -146,6 +146,11 @@ class _WorkspaceTabsController extends TerminalSessionController {
     return true;
   }
 
+  void setTabs(List<TerminalTab> next) {
+    _tabsValue = List<TerminalTab>.of(next);
+    notifyListeners();
+  }
+
   @override
   Future<bool> newTab({
     String? cwd,
@@ -296,6 +301,51 @@ void main() {
       expect(session.newTabCalls, hasLength(1));
       expect(session.newTabCalls.single.workspace, 'sess-ci');
       expect(session.newTabCalls.single.cwd, '~/Projects/api');
+    },
+  );
+
+  testWidgets(
+    'row subtitle deduplicates fish-shortened cwd against folder group label',
+    (tester) async {
+      final session = _WorkspaceTabsController(_multiSessionTabs);
+      addTearDown(session.dispose);
+
+      await tester.pumpWidget(buildHost(session));
+      await tester.tap(find.byKey(terminalTabCountButtonKey));
+      await tester.pumpAndSettle();
+
+      // Folder header shows `api`, so rows inside `~/Projects/api` must not
+      // repeat `~/P/api` in their subtitle.
+      final sheet = find.byKey(terminalTabSelectorKey);
+      expect(find.descendant(of: sheet, matching: find.text('api')), findsOneWidget);
+      expect(find.descendant(of: sheet, matching: find.textContaining('~/P/api')), findsNothing);
+      expect(find.descendant(of: sheet, matching: find.text('Drafting UI mock')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'collapses gracefully when viewed workspace loses its last tab',
+    (tester) async {
+      final session = _WorkspaceTabsController(_multiSessionTabs);
+      addTearDown(session.dispose);
+
+      await tester.pumpWidget(buildHost(session));
+      await tester.tap(find.byKey(terminalTabCountButtonKey));
+      await tester.pumpAndSettle();
+
+      // View background `ci-jobs` workspace.
+      await tester.tap(find.byKey(terminalTabWorkspaceTabKey('sess-ci')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(terminalTabRowKey('b-4')), findsOneWidget);
+
+      // Simulate both `ci-jobs` tabs closing live so only `main` remains.
+      session.setTabs(_multiSessionTabs.where((t) => t.workspace == 'sess-main').toList());
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(terminalTabWorkspaceBarKey), findsNothing);
+      expect(find.text('3 tabs · rex'), findsOneWidget);
+      expect(find.byKey(terminalTabRowKey('b-1')), findsOneWidget);
     },
   );
 }
