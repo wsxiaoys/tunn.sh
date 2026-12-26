@@ -106,6 +106,17 @@ user can inspect them, and never commit binaries to the repo.
   `tester.runAsync` so text renders cleanly, then removing the temporary test
   file) and embed them in a Before / After table in the PR body **before**
   handing the PR to the review subagent.
+- **Web UI / layout / styling changes (`cmd/tunn/webui/`, `web/`) (required):**
+  capture before/after PNG screenshots using a headless browser (e.g. headless
+  Chrome/Chromium or Playwright) rendered with deterministic, neutral
+  mock/fixture data (strictly following `### Nothing unpublished` — no real
+  hostnames, rooms, IPs, or operator values). Cover the affected viewport(s)
+  (e.g. desktop `1280×800`, plus mobile `375×812` whenever responsive layout is
+  affected). Remove any temporary capture scripts/artifacts and
+  untracked/rebuilt `dist/` assets before committing (never commit binaries or
+  build artifacts), host the PNGs via the secret GitHub Gist flow below, and
+  embed them in a Before / After table in the PR body **before** handing the PR
+  to the review subagent.
 - **TUI / CLI user-visible flows (optional):** run the real thing by hand and
   record a short **GIF** so reviewers can watch it too. Drive a throwaway local
   relay with throwaway keys — never a real room or key:
