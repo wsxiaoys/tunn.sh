@@ -272,6 +272,7 @@ func resolveDaemonBinary(cacheDir, goos string) string {
 // is explicitly requested over an existing system task, in which case it
 // replaces the scheduled task).
 func ensureDaemon(cfg node.Config, bin string) (res node.InstallResult, alreadyRunning bool, err error) {
+	cleanupLegacyUpService(cfg.Log)
 	dc := newDaemonClient(daemonSockPath())
 	if dc.probe() {
 		if connectGOOS == "windows" {

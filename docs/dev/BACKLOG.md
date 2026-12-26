@@ -302,3 +302,13 @@ Revival trigger: if upstream lands the proposed `Disconnect` method on `Conn`,
 this becomes a routine node change. A zero-cost alternative covering the
 `tunn.sh open` client (not the bare `ssh -J`) — print a hint when the remote
 closes the connection — was left undone with it.
+
+---
+
+## Remove temporary legacy tunn-up migration (after 2027-01-26)
+
+Delete the temporary pre-unified `tunn-up` / `sh.tunn.up` upgrade migration hook
+once users have had ~1 month to upgrade:
+- Remove `cmd/tunn/legacy_up_cleanup.go` and `cmd/tunn/legacy_up_cleanup_test.go`.
+- Remove the 3 call sites in `cmd/tunn/daemon_supervisor.go` (`runUnifiedDaemon`),
+  `cmd/tunn/daemon_client.go` (`ensureDaemon`), and `cmd/tunn/internal_cmds.go` (`runSync`).
