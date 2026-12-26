@@ -246,6 +246,10 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		_ = os.Remove(d.sockPath)
 	}()
 
+	if !cfg.NoPanel {
+		cleanupLegacyUpService(d.panelLog)
+	}
+
 	// Determine initial subsystems from prefs.json before binding the optional
 	// TCP panel listener so pure-Node daemons can fall back to daemon.sock-only
 	// when the default panel port is already in use by another user/process.
