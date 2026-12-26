@@ -253,8 +253,9 @@ func (s *session) writeLoop(tr net.Conn, gen uint64) {
 			s.mu.Unlock()
 			return
 		}
-		// Prefer control frames so a PONG is not stuck behind bulk data.
-		if len(s.pending) > 0 {
+		// Prefer control frames so a PONG is not stuck behind bulk data, except
+		// when CloseWithFlush is draining queued outgoing data ahead of frameClose.
+		if len(s.pending) > 0 && !(s.pending[0].typ == frameClose && s.closeWaitPeer && s.sentOffset < s.sendOffset) {
 			f := s.pending[0]
 			s.pending = s.pending[1:]
 			if f.typ == framePing {

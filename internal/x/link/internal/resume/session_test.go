@@ -1146,3 +1146,31 @@ func TestCloseGracefulAll(t *testing.T) {
 		t.Fatalf("reattach active session: got frame %d, want frameInvalid", typ)
 	}
 }
+
+func TestCloseWithFlushDrainsQueuedDataBeforeClose(t *testing.T) {
+	t.Parallel()
+	h, cl, sc, cancel := connect(t, ServerDefaults(), ClientDefaults())
+	defer cancel()
+
+	// Write bytes and immediately call CloseWithFlush without waiting for a peer
+	// reply; writeLoop must deliver all queued bytes ahead of frameClose.
+	const payload = "final-bytes-before-stdin-eof"
+	if _, err := cl.Conn().Write([]byte(payload)); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := cl.CloseWithFlush(time.Second); err != nil {
+		t.Fatalf("CloseWithFlush: %v", err)
+	}
+
+	_ = sc.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got, err := io.ReadAll(sc)
+	if err != nil {
+		t.Fatalf("server ReadAll = %v, want clean EOF", err)
+	}
+	if string(got) != payload {
+		t.Fatalf("server read = %q, want %q", got, payload)
+	}
+	if !waitFor(time.Second, func() bool { return h.m.SessionCount() == 0 }) {
+		t.Fatalf("SessionCount = %d, want 0", h.m.SessionCount())
+	}
+}
