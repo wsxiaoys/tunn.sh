@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -36,7 +37,34 @@ type Lease struct {
 	OwnerID   string    `json:"owner_id,omitempty"`
 }
 
-// Route represents one actively registered public expose route on this edge.
+// AccessLogEntry describes one HTTP request served through an expose route,
+// for streaming compact access log lines to the owning expose@ SSH session.
+type AccessLogEntry struct {
+	Time     time.Time
+	Host     string
+	Method   string
+	Path     string
+	Status   int
+	Duration time.Duration
+	Bytes    int64
+}
+
+// RouteConfig holds per-route proxy options applied from expose@ session flags.
+// Values stored on a Route are swapped atomically so readers on the HTTP path
+// never race with session activation.
+type RouteConfig struct {
+	PreserveHost  bool
+	BasicAuthUser string
+	BasicAuthPass string
+	OnAccess      func(AccessLogEntry)
+}
+
+// HasBasicAuth reports whether HTTP Basic Auth is enabled on this route.
+func (c RouteConfig) HasBasicAuth() bool {
+	return c.BasicAuthUser != "" && c.BasicAuthPass != ""
+}
+
+// Route represents one registered public expose route on this edge.
 // HostLabel, RoomID, MemberKey, EdgeAddr, and CreatedAt are immutable after
 // Register returns.
 type Route struct {
@@ -58,7 +86,39 @@ type Route struct {
 
 	edgeID     string
 	ownerToken string
+	active     atomic.Bool
+	cfg        atomic.Pointer[RouteConfig]
 	closeOnce  sync.Once
+}
+
+// Active reports whether the route is exposed to Lookup callers. Routes
+// registered with RegisterParams.Pending stay inactive until Activate is
+// called so session flags (such as --auth) take effect with zero unprotected
+// window.
+func (rt *Route) Active() bool {
+	if rt == nil {
+		return false
+	}
+	return rt.active.Load()
+}
+
+// Config returns a snapshot of the route's proxy configuration.
+func (rt *Route) Config() RouteConfig {
+	if rt == nil {
+		return RouteConfig{}
+	}
+	if c := rt.cfg.Load(); c != nil {
+		return *c
+	}
+	return RouteConfig{}
+}
+
+// LogAccess forwards entry to the route's configured OnAccess callback when
+// set. Safe to call concurrently with Activate.
+func (rt *Route) LogAccess(entry AccessLogEntry) {
+	if fn := rt.Config().OnAccess; fn != nil {
+		fn(entry)
+	}
 }
 
 // Lease returns the routing lease snapshot for rt.
@@ -89,6 +149,11 @@ type RegisterParams struct {
 	Handler   http.Handler
 	Transport http.RoundTripper
 	OnClose   func()
+	// Pending reserves the hostname locally and in Redis without making it
+	// visible to Lookup until Activate is called.
+	Pending bool
+	// Config sets the initial proxy options for the route.
+	Config RouteConfig
 }
 
 // LookupResult is the outcome of looking up an expose host label.
@@ -244,6 +309,9 @@ func (r *Registry) RegisterContext(ctx context.Context, params RegisterParams) (
 		edgeID:     r.edgeID,
 		ownerToken: token,
 	}
+	initCfg := params.Config
+	rt.cfg.Store(&initCfg)
+	rt.active.Store(!params.Pending)
 
 	r.mu.Lock()
 	if r.closed {
@@ -348,6 +416,30 @@ func (r *Registry) UnregisterRoute(rt *Route) bool {
 	return true
 }
 
+// Activate applies cfg (when non-nil) to rt and marks rt active so Lookup
+// returns it. Returns false if the registry is closed or rt is no longer the
+// registered local route for rt.HostLabel.
+func (r *Registry) Activate(rt *Route, cfg *RouteConfig) bool {
+	if r == nil || rt == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return false
+	}
+	cur, ok := r.local[rt.HostLabel]
+	if !ok || cur != rt {
+		return false
+	}
+	if cfg != nil {
+		cp := *cfg
+		rt.cfg.Store(&cp)
+	}
+	rt.active.Store(true)
+	return true
+}
+
 // Lookup resolves hostLabel to either an active local route on this edge or a
 // remote edge_addr read from Redis.
 func (r *Registry) Lookup(hostLabel string) (LookupResult, bool, error) {
@@ -364,7 +456,11 @@ func (r *Registry) LookupContext(ctx context.Context, hostLabel string) (LookupR
 	}
 	r.mu.Lock()
 	if rt, ok := r.local[label]; ok {
+		active := rt.active.Load()
 		r.mu.Unlock()
+		if !active {
+			return LookupResult{}, false, nil
+		}
 		return LookupResult{Local: rt, Lease: rt.Lease()}, true, nil
 	}
 	r.mu.Unlock()

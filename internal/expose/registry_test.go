@@ -787,3 +787,112 @@ func TestRecheckKeepsRoutesOnStoreOutage(t *testing.T) {
 		t.Fatalf("route torn down during store outage: closed=%d count=%d", closed.Load(), reg.Count())
 	}
 }
+
+func TestPendingRouteHiddenUntilActivateAndStillRevoked(t *testing.T) {
+	t.Parallel()
+
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	memberKey := testKey(t)
+	room, err := st.CreateRoom(memberKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reg := expose.New(t.Context(), expose.Options{
+		Store:         st,
+		SweepInterval: -1,
+	})
+	defer reg.Close()
+
+	rt, err := reg.Register(expose.RegisterParams{
+		RoomID:    room.ID,
+		Name:      "app",
+		MemberKey: memberKey,
+		Pending:   true,
+	})
+	if err != nil {
+		t.Fatalf("Register pending: %v", err)
+	}
+	if rt.Active() {
+		t.Fatal("pending route should not be active before Activate")
+	}
+
+	// Lookup must hide pending routes (zero unprotected window).
+	if _, ok, err := reg.Lookup(rt.HostLabel); err != nil || ok {
+		t.Fatalf("Lookup pending = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	// Duplicate registration for the same hostname must still be rejected.
+	if _, err := reg.Register(expose.RegisterParams{
+		RoomID:    room.ID,
+		Name:      "app",
+		MemberKey: memberKey,
+		Pending:   true,
+	}); !errors.Is(err, expose.ErrConflict) {
+		t.Fatalf("duplicate pending Register err = %v, want ErrConflict", err)
+	}
+
+	// Activate applies RouteConfig atomically and exposes the route.
+	var logged []expose.AccessLogEntry
+	var logMu sync.Mutex
+	ok := reg.Activate(rt, &expose.RouteConfig{
+		PreserveHost:  true,
+		BasicAuthUser: "alice",
+		BasicAuthPass: "secret",
+		OnAccess: func(e expose.AccessLogEntry) {
+			logMu.Lock()
+			logged = append(logged, e)
+			logMu.Unlock()
+		},
+	})
+	if !ok {
+		t.Fatal("Activate returned false, want true")
+	}
+	if !rt.Active() {
+		t.Fatal("route should be active after Activate")
+	}
+	res, found, err := reg.Lookup(rt.HostLabel)
+	if err != nil || !found || res.Local != rt {
+		t.Fatalf("Lookup after Activate = (%+v, %v, %v), want local route", res, found, err)
+	}
+	cfg := res.Local.Config()
+	if !cfg.PreserveHost || !cfg.HasBasicAuth() || cfg.BasicAuthUser != "alice" || cfg.BasicAuthPass != "secret" {
+		t.Fatalf("unexpected RouteConfig after Activate: %+v", cfg)
+	}
+	res.Local.LogAccess(expose.AccessLogEntry{Method: "GET", Path: "/ok", Status: 200})
+	logMu.Lock()
+	gotLogs := len(logged)
+	logMu.Unlock()
+	if gotLogs != 1 {
+		t.Fatalf("logged entries = %d, want 1", gotLogs)
+	}
+
+	// Pending route is still torn down by revocation Recheck.
+	var closed atomic.Bool
+	rt2, err := reg.Register(expose.RegisterParams{
+		RoomID:    room.ID,
+		Name:      "admin",
+		MemberKey: memberKey,
+		Pending:   true,
+		OnClose:   func() { closed.Store(true) },
+	})
+	if err != nil {
+		t.Fatalf("Register second pending: %v", err)
+	}
+	if _, err := st.CloseRoom(room.ID); err != nil {
+		t.Fatalf("CloseRoom: %v", err)
+	}
+	reg.Recheck(room.ID)
+	if !closed.Load() {
+		t.Fatal("expected pending route OnClose to run on revocation")
+	}
+	if reg.Activate(rt2, nil) {
+		t.Fatal("Activate should fail after revocation")
+	}
+	if reg.Count() != 0 {
+		t.Fatalf("Count after revocation = %d, want 0", reg.Count())
+	}
+}
