@@ -3,6 +3,7 @@ package mesh
 import (
 	"context"
 	"io"
+	"net"
 	"sync"
 	"time"
 
@@ -17,11 +18,12 @@ import (
 // data streams (StreamSSH and StreamSSHResume) unless configured otherwise:
 // all data streams to a node share one token bucket that moves
 // DefaultNodeBurst bytes unshaped, then DefaultNodeRate bytes per
-// second, both directions together.
+// second, both directions together. MaxNodeDataStreams is also shared with
+// per-session reverse-proxy upstream connection pools.
 const (
-	DefaultNodeRate    = 125_000   // 1 Mbit/s (--node-rate)
-	DefaultNodeBurst   = 1_000_000 // 1 MB: a node's first MB is never shaped - handshakes, interactive use, small transfers
-	MaxNodeDataStreams = 16        // max concurrent relayed data streams per node
+	DefaultNodeRate    = 1_250_000  // 10 Mbit/s (--node-rate)
+	DefaultNodeBurst   = 10_000_000 // 10 MB: a node's first 10 MB is never shaped - handshakes, interactive use, SPA/Vite cold loads
+	MaxNodeDataStreams = 48         // max concurrent relayed data streams per node
 )
 
 // shapeSlicesPerSecond bounds how long one wait for tokens lasts: a shaped
@@ -29,6 +31,86 @@ const (
 // so a stream that ends mid-transfer is never held up on its limiter for
 // more than 1/shapeSlicesPerSecond of a second.
 const shapeSlicesPerSecond = 20
+
+// maxReadFromBuf caps the temporary copy buffer allocated by
+// shapedStream.ReadFrom so high configured rates do not allocate
+// multi-megabyte buffers per copy.
+const maxReadFromBuf = 64 * 1024
+
+// RateLimiter is a shared token-bucket rate limiter that paces one or more
+// streams or connections in both read and write directions together. A nil
+// *RateLimiter (returned by NewRateLimiter when bytesPerSec <= 0) disables
+// shaping and returns wrapped streams and connections unchanged.
+type RateLimiter struct {
+	lim     *rate.Limiter
+	slice   int
+	metrics *metrics.Metrics
+}
+
+// NewRateLimiter returns a shared token-bucket rate limiter that allows burst
+// bytes unshaped and then paces at bytesPerSec bytes per second across all
+// wrapped streams and connections, both directions together. Returns nil when
+// bytesPerSec <= 0.
+func NewRateLimiter(bytesPerSec, burst int) *RateLimiter {
+	lim, slice := newLimiter(bytesPerSec, burst)
+	if lim == nil {
+		return nil
+	}
+	return &RateLimiter{lim: lim, slice: slice}
+}
+
+// WithMetrics returns a view of r sharing the same underlying token bucket that
+// records throttle wait events on m when non-nil. Returns nil if r is nil.
+func (r *RateLimiter) WithMetrics(m *metrics.Metrics) *RateLimiter {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	cp.metrics = m
+	return &cp
+}
+
+// WrapReadWriteCloser wraps rwc so its reads and writes share r's token bucket.
+// Cancelling ctx or calling Close on the returned stream cancels any in-flight
+// rate-limiter waits for this stream without disturbing sibling streams sharing
+// r. Returns rwc unchanged when r is nil (or disabled) or rwc is nil.
+func (r *RateLimiter) WrapReadWriteCloser(ctx context.Context, rwc io.ReadWriteCloser) io.ReadWriteCloser {
+	if r == nil || r.lim == nil || rwc == nil {
+		return rwc
+	}
+	return r.wrapStream(ctx, rwc)
+}
+
+// WrapConn wraps conn so its reads and writes share r's token bucket while
+// preserving net.Conn address and deadline methods. Cancelling ctx or calling
+// Close on the returned connection cancels any in-flight rate-limiter waits for
+// this connection without disturbing sibling connections sharing r. Returns
+// conn unchanged when r is nil (or disabled) or conn is nil.
+func (r *RateLimiter) WrapConn(ctx context.Context, conn net.Conn) net.Conn {
+	if r == nil || r.lim == nil || conn == nil {
+		return conn
+	}
+	return &shapedConn{
+		shapedStream: r.wrapStream(ctx, conn),
+		conn:         conn,
+	}
+}
+
+func (r *RateLimiter) wrapStream(ctx context.Context, rwc io.ReadWriteCloser) *shapedStream {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sctx, cancel := context.WithCancel(ctx)
+	return &shapedStream{
+		st:            rwc,
+		lim:           r.lim,
+		slice:         r.slice,
+		ctx:           sctx,
+		cancel:        cancel,
+		metrics:       r.metrics,
+		cancelOnClose: true,
+	}
+}
 
 // isDataStream reports whether kind is a relayed data stream subject to
 // per-node rate shaping and the per-node concurrent stream cap. Signaling and
@@ -109,21 +191,35 @@ func (t *trackedStream) release() {
 	})
 }
 
-// shapedStream is a node data stream whose bytes, both directions together,
-// are paced by the node's shared token bucket (Mesh.NodeRate). It wraps
-// only data streams (StreamSSH, StreamSSHResume), never the node's tunnel
-// control stream or signaling/diagnostic streams (StreamPunch, StreamRelay,
-// StreamDiag). Each shapedStream keeps its own ctx/cancel so abort cancels
-// only this stream's pending WaitN calls without disturbing other streams
-// sharing the node's limiter.
+// shapedStream is a stream whose bytes, both directions together, are paced by
+// a shared token bucket. For node tunnels it wraps only data streams
+// (StreamSSH, StreamSSHResume), never the node's tunnel control stream or
+// signaling/diagnostic streams (StreamPunch, StreamRelay, StreamDiag). Each
+// shapedStream keeps its own ctx/cancel so abort or Close cancels only this
+// stream's pending WaitN calls without disturbing other streams sharing the
+// same limiter.
 type shapedStream struct {
-	st      *yamux.Stream
-	lim     *rate.Limiter
-	slice   int // the most bytes one wait covers; never more than the burst
-	ctx     context.Context
-	cancel  context.CancelFunc
-	metrics *metrics.Metrics
+	st            io.ReadWriteCloser
+	lim           *rate.Limiter
+	slice         int // the most bytes one wait covers; never more than the burst
+	ctx           context.Context
+	cancel        context.CancelFunc
+	metrics       *metrics.Metrics
+	cancelOnClose bool
 }
+
+// shapedConn wraps a net.Conn with shapedStream pacing while forwarding
+// net.Conn address and deadline methods to the underlying connection.
+type shapedConn struct {
+	*shapedStream
+	conn net.Conn
+}
+
+func (c *shapedConn) LocalAddr() net.Addr                { return c.conn.LocalAddr() }
+func (c *shapedConn) RemoteAddr() net.Addr               { return c.conn.RemoteAddr() }
+func (c *shapedConn) SetDeadline(t time.Time) error      { return c.conn.SetDeadline(t) }
+func (c *shapedConn) SetReadDeadline(t time.Time) error  { return c.conn.SetReadDeadline(t) }
+func (c *shapedConn) SetWriteDeadline(t time.Time) error { return c.conn.SetWriteDeadline(t) }
 
 // shape paces st with its own limiter at bytesPerSec after a burst of burst
 // bytes, or returns st as is when bytesPerSec <= 0.
@@ -156,6 +252,9 @@ func shapeWithLimiterMetrics(st *yamux.Stream, lim *rate.Limiter, slice int, m *
 }
 
 func (s *shapedStream) waitN(k int) error {
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
 	if s.metrics == nil {
 		return s.lim.WaitN(s.ctx, k)
 	}
@@ -167,8 +266,11 @@ func (s *shapedStream) waitN(k int) error {
 }
 
 // Read waits for the tokens of what it read before returning it, so the
-// node's bytes are paced before they are written to the caller.
+// stream's bytes are paced before they are returned to the caller.
 func (s *shapedStream) Read(p []byte) (int, error) {
+	if err := s.ctx.Err(); err != nil {
+		return 0, err
+	}
 	if len(p) > s.slice {
 		p = p[:s.slice]
 	}
@@ -183,6 +285,9 @@ func (s *shapedStream) Read(p []byte) (int, error) {
 
 // Write waits for the tokens of each slice before writing it.
 func (s *shapedStream) Write(p []byte) (int, error) {
+	if err := s.ctx.Err(); err != nil {
+		return 0, err
+	}
 	written := 0
 	for len(p) > 0 {
 		k := min(len(p), s.slice)
@@ -203,7 +308,10 @@ func (s *shapedStream) Write(p []byte) (int, error) {
 // one slice at a time, so a caller that ends mid-transfer is seen after at
 // most one slice's wait rather than a whole copy buffer's.
 func (s *shapedStream) ReadFrom(r io.Reader) (int64, error) {
-	buf := make([]byte, s.slice)
+	if err := s.ctx.Err(); err != nil {
+		return 0, err
+	}
+	buf := make([]byte, min(s.slice, maxReadFromBuf))
 	var total int64
 	for {
 		n, err := r.Read(buf)
@@ -223,5 +331,13 @@ func (s *shapedStream) ReadFrom(r io.Reader) (int64, error) {
 	}
 }
 
-// Close is the stream's FIN: the node's output still drains back, paced.
-func (s *shapedStream) Close() error { return s.st.Close() }
+// Close closes the underlying stream. For yamux node streams, Close is a
+// half-close FIN so the node's output still drains back paced until abort
+// tears the stream down. For generic wrapped streams/connections, Close
+// cancels the rate-limiter context so pending waits end immediately.
+func (s *shapedStream) Close() error {
+	if s.cancelOnClose {
+		s.cancel()
+	}
+	return s.st.Close()
+}
