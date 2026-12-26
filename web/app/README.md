@@ -62,3 +62,27 @@ Run the Worker unit tests with Node 22+:
 ```sh
 cd web/app && npm test
 ```
+
+## Deployment
+
+Production deployments to `app.tunn.sh` run through the manual-only GitHub
+Actions workflow [`.github/workflows/worker.yml`](../../.github/workflows/worker.yml)
+(`workflow_dispatch`):
+
+```sh
+gh workflow run worker.yml --ref master
+```
+
+The workflow serializes concurrent dispatches, verifies the target commit has
+already been proved by CI via `scripts/require-proven-commit.sh` (a green
+`release.yml` run on `master`, or a green `build.yml`/`release.yml` run on
+other refs), runs `npm ci`, `npm run typecheck`, and `npm test` in `web/app`,
+and deploys with `npx wrangler deploy`.
+
+Configure the following GitHub Actions secrets in the repository before
+dispatching:
+
+- `CLOUDFLARE_API_TOKEN` (required) — Cloudflare API token with Workers
+  deployment permissions. The workflow fails loudly if unset.
+- `CLOUDFLARE_ACCOUNT_ID` (optional) — Cloudflare account ID, required when the
+  API token has access to more than one account.
