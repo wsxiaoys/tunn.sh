@@ -4,16 +4,6 @@ extension _AppShellPages on _AppShellState {
   Widget _roomPage(RoomController controller) {
     final selectedTab = _navigationCoordinator.selectedTab;
     final inboxCount = _inboxCoordinator.badgeCount;
-    if (_navigationCoordinator.pendingBrowserHubFocus &&
-        !_routeState.isModalOpen(AppShellModal.webHubSheet)) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || !_navigationCoordinator.pendingBrowserHubFocus) {
-          return;
-        }
-        _navigationCoordinator.consumeBrowserHubFocus();
-        unawaited(_openWebHub(focusAddress: true));
-      });
-    }
     return Scaffold(
       body: IndexedStack(
         index: selectedTab,
@@ -43,7 +33,14 @@ extension _AppShellPages on _AppShellState {
               onDisconnect: _disconnect,
               managementController: _managementController,
               activeWebTabCount: _browserWorkspace.tabCount,
-              onOpenWebHub: () => unawaited(_openWebHub()),
+              webSectionBuilder: (_) => RoomWebHubView(
+                workspace: _browserWorkspace,
+                onOpenBrowser: () => unawaited(_openBrowser()),
+                onOpenDiagnostics: () => unawaited(_openNetworkDiagnostics()),
+                focusAddress: _navigationCoordinator.pendingBrowserHubFocus,
+                onFocusAddressConsumed:
+                    _navigationCoordinator.consumeBrowserHubFocus,
+              ),
               onOpenNodeWeb: (node) => unawaited(_openNodeWeb(node)),
             ),
           ),

@@ -45,7 +45,7 @@ class RoomPage extends StatefulWidget {
     this.onCloseAgentTab,
     this.onSendFeedback,
     this.activeWebTabCount = 0,
-    this.onOpenWebHub,
+    this.webSectionBuilder,
     this.onOpenNodeWeb,
     this.section,
     this.onSectionChanged,
@@ -85,12 +85,13 @@ class RoomPage extends StatefulWidget {
   final VoidCallback onOpenRoomInfo;
   final VoidCallback? onSendFeedback;
 
-  /// Number of open web/browser tabs surfaced as a badge on the AppBar 🌐
-  /// button when greater than zero.
+  /// Number of open web/browser tabs surfaced as the count in the `Web`
+  /// section segment.
   final int activeWebTabCount;
 
-  /// Opens the modal Web & Browser hub sheet from the Room AppBar.
-  final VoidCallback? onOpenWebHub;
+  /// Optional inline builder for the `Web` section content (provided by
+  /// `AppShell` so `features/room` stays decoupled from `features/browser`).
+  final WidgetBuilder? webSectionBuilder;
 
   /// Opens the node's HTTP port picker directly without entering Terminal.
   final ValueChanged<RoomNode>? onOpenNodeWeb;
@@ -290,8 +291,6 @@ class _RoomPageState extends State<RoomPage> {
           networkSubtitle: widget.networkSubtitle,
           onSendFeedback: widget.onSendFeedback,
           onDisconnect: widget.onDisconnect,
-          activeWebTabCount: widget.activeWebTabCount,
-          onOpenWebHub: widget.onOpenWebHub,
           bodyOwnsInitialLoading: true,
         ),
       ),
@@ -409,6 +408,7 @@ class _RoomPageState extends State<RoomPage> {
             selected: _effectiveSection,
             nodeCount: room.nodes.length,
             agentCount: visibleAgents.length,
+            webTabCount: widget.activeWebTabCount,
             urgentAgentDotColor: _urgentAgentDotColor(
               visibleAgents,
               widget.palette,
@@ -425,7 +425,7 @@ class _RoomPageState extends State<RoomPage> {
                 _nodeCard(node),
                 const SizedBox(height: 8),
               ],
-          ] else ...[
+          ] else if (_effectiveSection == RoomSection.agents) ...[
             if (visibleAgents.isEmpty)
               const _EmptyAgents()
             else
@@ -433,6 +433,8 @@ class _RoomPageState extends State<RoomPage> {
                 _agentRow(entry: entry, now: now),
                 const SizedBox(height: 8),
               ],
+          ] else if (widget.webSectionBuilder != null) ...[
+            widget.webSectionBuilder!(context),
           ],
           if (widget.controller.errorMessage != null) ...[
             const SizedBox(height: 12),
@@ -480,6 +482,7 @@ class _RoomSectionBar extends StatelessWidget {
     required this.selected,
     required this.nodeCount,
     required this.agentCount,
+    required this.webTabCount,
     required this.urgentAgentDotColor,
     required this.onSelected,
   });
@@ -487,6 +490,7 @@ class _RoomSectionBar extends StatelessWidget {
   final RoomSection selected;
   final int nodeCount;
   final int agentCount;
+  final int webTabCount;
   final Color? urgentAgentDotColor;
   final ValueChanged<RoomSection> onSelected;
 
@@ -520,6 +524,13 @@ class _RoomSectionBar extends StatelessWidget {
             count: agentCount,
             urgentDotColor: urgentAgentDotColor,
             segmentKey: const ValueKey('room-section-agents'),
+          ),
+          _buildSegment(
+            context: context,
+            section: RoomSection.web,
+            label: 'Web',
+            count: webTabCount,
+            segmentKey: const ValueKey('room-section-web'),
           ),
         ],
       ),

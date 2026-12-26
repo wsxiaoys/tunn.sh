@@ -8,7 +8,7 @@ import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_address_bar.dart';
-import 'package:tunn_app/features/browser/presentation/widgets/browser_hub_sheet.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/room_web_hub_view.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/network_sheet.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
@@ -905,7 +905,7 @@ void main() {
           MaterialApp(
             theme: theme,
             home: Scaffold(
-              body: BrowserHubSheet(workspace: workspace, onOpenBrowser: () {}),
+              body: RoomWebHubView(workspace: workspace, onOpenBrowser: () {}),
             ),
           ),
         );
@@ -986,7 +986,7 @@ void main() {
 
         // Typing text swaps the badge for the Clear button; clearing restores it.
         await tester.enterText(
-          find.byKey(const ValueKey('browser-hub-sheet-address-input')),
+          find.byKey(const ValueKey('room-web-address-input')),
           'example.com',
         );
         await tester.pump();
