@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1148,6 +1149,102 @@ func waitForUpSignalSocket(t *testing.T, dir string, logBuf *syncBuffer) {
 	}
 }
 
+func freeNonEphemeralLoopbackPort() (string, bool) {
+	if runtime.GOOS != "linux" {
+		return "", false
+	}
+	raw, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range")
+	if err != nil {
+		return "", false
+	}
+	var lo, hi int
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(raw)), "%d %d", &lo, &hi); err != nil || lo <= 0 || hi < lo {
+		return "", false
+	}
+	below := max(0, min(lo, 65535)-1024)
+	aboveStart := max(hi+1, 1024)
+	above := max(0, 65534-aboveStart+1)
+	total := below + above
+	if total == 0 {
+		return "", false
+	}
+	for range 32 {
+		idx := rand.IntN(total)
+		var port int
+		if idx < below {
+			port = 1024 + idx
+		} else {
+			port = aboveStart + (idx - below)
+		}
+		if port < 1 || port > 65534 {
+			continue
+		}
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err == nil {
+			ln.Close()
+			return fmt.Sprintf("%d", port), true
+		}
+	}
+	return "", false
+}
+
+func freeLoopbackPort(t *testing.T) string {
+	t.Helper()
+	if port, ok := freeNonEphemeralLoopbackPort(); ok {
+		return port
+	}
+	for range 16 {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		ln.Close()
+		if port >= 1 && port <= 65534 {
+			return fmt.Sprintf("%d", port)
+		}
+	}
+	t.Fatalf("freeLoopbackPort: failed to allocate port in [1, 65534]")
+	return ""
+}
+
+func isBindAddrInUse(code int, log string) bool {
+	if code != exitErr {
+		return false
+	}
+	return strings.Contains(log, "bind: address already in use") ||
+		strings.Contains(log, "bind: Only one usage of each socket address")
+}
+
+func runDaemonRetryBind(t *testing.T, logPath string) (int, string, []byte) {
+	t.Helper()
+	const maxAttempts = 5
+	var lastAttemptLog string
+	for range maxAttempts {
+		port := freeLoopbackPort(t)
+		prev, _ := os.ReadFile(logPath)
+		offset := len(prev)
+
+		var errb strings.Builder
+		code := runDaemon([]string{"--port", port, "--log", logPath}, &errb)
+		data, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("read log file: %v", err)
+		}
+		attemptLog := string(data)
+		if len(data) >= offset {
+			attemptLog = string(data[offset:])
+		}
+		lastAttemptLog = attemptLog
+		if isBindAddrInUse(code, attemptLog) {
+			continue
+		}
+		return code, errb.String(), data
+	}
+	t.Fatalf("runDaemon failed with bind collision after %d attempts; last log: %q", maxAttempts, lastAttemptLog)
+	return 0, "", nil
+}
+
 func TestUpDaemonLogFlag(t *testing.T) {
 	statusEnv(t)
 	saveUpSeams(t)
@@ -1158,23 +1255,10 @@ func TestUpDaemonLogFlag(t *testing.T) {
 		return nil // clean exit triggers immediate return from runDaemon when device is off
 	}
 
-	// Pick a free loopback port.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := fmt.Sprintf("%d", ln.Addr().(*net.TCPAddr).Port)
-	ln.Close()
-
 	logPath := filepath.Join(t.TempDir(), "nested", "daemon.log")
-	var errb strings.Builder
-	code := runDaemon([]string{"--port", port, "--log", logPath}, &errb)
+	code, stderr, data := runDaemonRetryBind(t, logPath)
 	if code != 0 {
-		t.Fatalf("runDaemon exit = %d, want 0 (stderr %q)", code, errb.String())
-	}
-	data, err := os.ReadFile(logPath)
-	if err != nil {
-		t.Fatalf("read log file: %v", err)
+		t.Fatalf("runDaemon exit = %d, want 0 (stderr %q)", code, stderr)
 	}
 	if !strings.Contains(string(data), "daemon ready") {
 		t.Errorf("log file missing startup line: %q", string(data))
@@ -1184,12 +1268,9 @@ func TestUpDaemonLogFlag(t *testing.T) {
 	runNode = func(context.Context, node.Config) error {
 		return errors.New("boom")
 	}
-	if code := runDaemon([]string{"--port", port, "--log", logPath}, &errb); code != exitErr {
+	code, _, data = runDaemonRetryBind(t, logPath)
+	if code != exitErr {
 		t.Fatalf("runDaemon on node err = %d, want %d", code, exitErr)
-	}
-	data, err = os.ReadFile(logPath)
-	if err != nil {
-		t.Fatal(err)
 	}
 	if !strings.Contains(string(data), "boom") {
 		t.Errorf("log file missing error line: %q", string(data))
