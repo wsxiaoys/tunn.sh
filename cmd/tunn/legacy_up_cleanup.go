@@ -42,13 +42,15 @@ func cleanupLegacyUpService(log io.Writer) (migrated bool) {
 	}
 	stateDir := env.StateDir()
 
+	var legacyPath string
 	switch upGOOS {
 	case "linux":
 		home, err := upUserHome()
 		if err != nil || home == "" {
 			return false
 		}
-		if !usersvc.FileExists(usersvc.UnitPath(home, legacyUpUnitName)) {
+		legacyPath = usersvc.UnitPath(home, legacyUpUnitName)
+		if !usersvc.FileExists(legacyPath) {
 			return false
 		}
 		if _, err := usersvc.UninstallSystemd(home, legacyUpUnitName, upRunService); err != nil {
@@ -59,7 +61,8 @@ func cleanupLegacyUpService(log io.Writer) (migrated bool) {
 		if err != nil || home == "" {
 			return false
 		}
-		if !usersvc.FileExists(usersvc.PlistPath(home, legacyUpLaunchLabel)) {
+		legacyPath = usersvc.PlistPath(home, legacyUpLaunchLabel)
+		if !usersvc.FileExists(legacyPath) {
 			return false
 		}
 		if _, err := usersvc.UninstallLaunchd(home, legacyUpLaunchLabel, upRunService); err != nil {
@@ -69,7 +72,8 @@ func cleanupLegacyUpService(log io.Writer) (migrated bool) {
 		if stateDir == "" {
 			return false
 		}
-		if !usersvc.FileExists(usersvc.TaskXMLPath(stateDir, legacyUpUnitName)) {
+		legacyPath = usersvc.TaskXMLPath(stateDir, legacyUpUnitName)
+		if !usersvc.FileExists(legacyPath) {
 			return false
 		}
 		if _, err := usersvc.UninstallSchtasks(stateDir, legacyUpUnitName, upRunService); err != nil {
@@ -77,6 +81,11 @@ func cleanupLegacyUpService(log io.Writer) (migrated bool) {
 		}
 	default:
 		return false
+	}
+	// Guarantee one-shot migration even if the service manager returned an
+	// error (e.g. launchctl bootout exit 3 when the plist is already unloaded).
+	if usersvc.FileExists(legacyPath) {
+		_ = os.Remove(legacyPath)
 	}
 
 	var customPort int
@@ -121,9 +130,13 @@ func cleanupLegacyUpService(log io.Writer) (migrated bool) {
 // legacy `tunn-up` service was migrated and no unified daemon is currently
 // running (pure-`tunn up` host without `tunn connect`), it installs and starts
 // the unified daemon so the panel and local proxy come back up seamlessly.
-func migrateLegacyUpOnSync(relay string, stderr io.Writer) {
+func migrateLegacyUpOnSync(relay, cacheDir, stateDir string, stderr io.Writer) {
 	if stderr == nil {
 		stderr = io.Discard
+	}
+	if filepath.Clean(cacheDir) != filepath.Clean(env.CacheDir()) ||
+		filepath.Clean(stateDir) != filepath.Clean(env.StateDir()) {
+		return
 	}
 	if !cleanupLegacyUpService(stderr) {
 		return

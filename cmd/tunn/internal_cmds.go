@@ -40,7 +40,7 @@ func runSync(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "tunn.sh: _sync:", err)
 		return exitErr
 	}
-	migrateLegacyUpOnSync(*relay, stderr)
+	migrateLegacyUpOnSync(*relay, *cache, *state, stderr)
 	return 0
 }
 

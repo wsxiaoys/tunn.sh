@@ -246,8 +246,9 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		_ = os.Remove(d.sockPath)
 	}()
 
+	var legacyMigrated bool
 	if !cfg.NoPanel {
-		cleanupLegacyUpService(d.panelLog)
+		legacyMigrated = cleanupLegacyUpService(d.panelLog)
 	}
 
 	// Determine initial subsystems from prefs.json before binding the optional
@@ -269,6 +270,15 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		wantPort := d.effectivePanelPort()
 		listenAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(wantPort))
 		tcpLn, err = net.Listen("tcp", listenAddr)
+		if err != nil && legacyMigrated {
+			// Legacy launchctl bootout / schtasks /End can return before the old
+			// tunn-up process finishes exiting and releases the panel port.
+			deadline := time.Now().Add(2500 * time.Millisecond)
+			for err != nil && time.Now().Before(deadline) && ctx.Err() == nil {
+				time.Sleep(75 * time.Millisecond)
+				tcpLn, err = net.Listen("tcp", listenAddr)
+			}
+		}
 		if err != nil {
 			if !wantDevice && !cfg.PanelPortSet {
 				fmt.Fprintf(stderr, "tunn.sh: _daemon: warning: panel listen %s failed (%v); continuing without TCP panel (daemon.sock remains active)\n", listenAddr, err)
