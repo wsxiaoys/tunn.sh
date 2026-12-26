@@ -94,12 +94,9 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 		exitCfg.Dial = newUpExitDial(cfg.Relay, logWriter, upExitDegraded, upExitDegradedRelays, false, false, onBypassIP)
 		exitCfg.PeerRelayDial = newUpExitDial(cfg.Relay, logWriter, nil, upExitDegradedRelays, false, true, onBypassIP)
 		exitCfg.DirectDial = newUpExitDial(cfg.Relay, logWriter, upExitDegraded, nil, true, false, onBypassIP)
+		exitCfg.DegradedRelays = upExitDegradedRelays
 		exitCfg.OnReset = func() {
 			upExitDegraded.Clear()
-			upExitDegradedRelays.Clear()
-		}
-		exitCfg.OnPeerRelayDegraded = func(node exit.ExitNode, relayName string) {
-			upExitDegradedRelays.Mark(node.Name, relayName)
 		}
 	}
 	exitClient := exit.NewClient(exitCfg)

@@ -18,12 +18,12 @@ import (
 // Every entry MUST be observed leaking an internal/* type; removing a seam
 // requires shrinking this allowlist.
 var allowedInternalSeams = map[string]bool{
-	"Client.RelayPool":             true,
-	"Client.RelayTransport":        true,
-	"Client.DialExit":              true,
-	"Client.DialExitDirect":        true,
-	"Client.DialExitPeerRelay":     true,
-	"Client.MarkPeerRelayDegraded": true,
+	"Client.RelayPool":          true,
+	"Client.RelayTransport":     true,
+	"Client.DialExit":           true,
+	"Client.DialExitDirect":     true,
+	"Client.DialExitPeerRelay":  true,
+	"Client.ExitDegradedRelays": true,
 }
 
 type apiLeak struct {

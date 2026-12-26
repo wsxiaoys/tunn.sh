@@ -2,7 +2,9 @@ package exit
 
 import (
 	"context"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"tunn.sh/internal/x/link/pathscore"
@@ -14,22 +16,159 @@ func normalizeNodeKey(name string) string {
 	return n
 }
 
+func normalizeRelayName(name string) string {
+	return strings.ToLower(strings.TrimSpace(name))
+}
+
+// DegradedRelayTracker remembers per-target peer/amp relay names that suffered
+// sustained degradation, so subsequent lateral probes and redials exclude them
+// for a bounded per-relay TTL. A single tracker instance can be shared across
+// exit.Client, exitdial.Dialer, and roam/auto-migrate callbacks so all mark,
+// query, and clear paths operate on one source of truth.
+type DegradedRelayTracker struct {
+	ttl time.Duration
+
+	mu      sync.Mutex
+	now     func() time.Time
+	entries map[string]map[string]time.Time
+}
+
+// NewDegradedRelayTracker constructs a DegradedRelayTracker with the given TTL
+// (defaults to DefaultDegradedRelayTTL when ttl <= 0).
+func NewDegradedRelayTracker(ttl time.Duration) *DegradedRelayTracker {
+	if ttl <= 0 {
+		ttl = DefaultDegradedRelayTTL
+	}
+	return &DegradedRelayTracker{
+		ttl:     ttl,
+		now:     time.Now,
+		entries: make(map[string]map[string]time.Time),
+	}
+}
+
+// SetNow overrides the clock used for TTL calculations (intended for
+// deterministic unit tests). Passing nil restores time.Now.
+func (t *DegradedRelayTracker) SetNow(fn func() time.Time) {
+	if t == nil {
+		return
+	}
+	if fn == nil {
+		fn = time.Now
+	}
+	t.mu.Lock()
+	t.now = fn
+	t.mu.Unlock()
+}
+
+func (t *DegradedRelayTracker) nowTimeLocked() time.Time {
+	if t != nil && t.now != nil {
+		return t.now()
+	}
+	return time.Now()
+}
+
+// Mark records relayName as degraded for target until TTL elapses. Target and
+// relay names are normalized case-insensitively.
+func (t *DegradedRelayTracker) Mark(target, relayName string) {
+	if t == nil {
+		return
+	}
+	key := normalizeNodeKey(target)
+	name := normalizeRelayName(relayName)
+	if key == "" || name == "" {
+		return
+	}
+	ttl := t.ttl
+	if ttl <= 0 {
+		ttl = DefaultDegradedRelayTTL
+	}
+	t.mu.Lock()
+	if t.entries == nil {
+		t.entries = make(map[string]map[string]time.Time)
+	}
+	relays := t.entries[key]
+	if relays == nil {
+		relays = make(map[string]time.Time)
+		t.entries[key] = relays
+	}
+	relays[name] = t.nowTimeLocked().Add(ttl)
+	t.mu.Unlock()
+}
+
+// Excluded returns all currently active (non-expired) degraded relay names for
+// target, normalized to lowercase and sorted deterministically. Returns nil
+// when none are active.
+func (t *DegradedRelayTracker) Excluded(target string) []string {
+	if t == nil {
+		return nil
+	}
+	key := normalizeNodeKey(target)
+	if key == "" {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := t.nowTimeLocked()
+	relays := t.entries[key]
+	if len(relays) == 0 {
+		return nil
+	}
+	var out []string
+	for name, exp := range relays {
+		if !now.Before(exp) {
+			delete(relays, name)
+			continue
+		}
+		out = append(out, name)
+	}
+	if len(relays) == 0 {
+		delete(t.entries, key)
+		return nil
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Clear drops all tracked degraded peer relays across all targets.
+func (t *DegradedRelayTracker) Clear() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	clear(t.entries)
+	t.mu.Unlock()
+}
+
+// ClearTarget drops all tracked degraded peer relays for target.
+func (t *DegradedRelayTracker) ClearTarget(target string) {
+	if t == nil {
+		return
+	}
+	key := normalizeNodeKey(target)
+	if key == "" {
+		return
+	}
+	t.mu.Lock()
+	delete(t.entries, key)
+	t.mu.Unlock()
+}
+
+// DegradedRelays returns the degraded-relay tracker used by this Client.
+func (c *Client) DegradedRelays() *DegradedRelayTracker {
+	if c == nil {
+		return nil
+	}
+	return c.degradedRelays
+}
+
 func (c *Client) markRelayDegraded(node ExitNode, relayName string) {
-	name := strings.TrimSpace(relayName)
+	name := normalizeRelayName(relayName)
 	key := normalizeNodeKey(node.Name)
 	if name == "" || key == "" {
 		return
 	}
+	c.degradedRelays.Mark(node.Name, name)
 	c.mu.Lock()
-	if c.degradedRelays == nil {
-		c.degradedRelays = make(map[string]map[string]time.Time)
-	}
-	relays := c.degradedRelays[key]
-	if relays == nil {
-		relays = make(map[string]time.Time)
-		c.degradedRelays[key] = relays
-	}
-	relays[name] = c.now().Add(c.degradedRelayTTL)
 	cb := c.onPeerRelayDegraded
 	c.mu.Unlock()
 	if cb != nil {
@@ -38,28 +177,14 @@ func (c *Client) markRelayDegraded(node ExitNode, relayName string) {
 }
 
 func (c *Client) excludedRelaysFor(nodeName, extra string) []string {
-	key := normalizeNodeKey(nodeName)
-	now := c.now()
 	var names []string
-	if extra = strings.TrimSpace(extra); extra != "" {
+	if extra = normalizeRelayName(extra); extra != "" {
 		names = append(names, extra)
 	}
-	c.mu.Lock()
-	if key != "" && len(c.degradedRelays[key]) > 0 {
-		relays := c.degradedRelays[key]
-		for name, exp := range relays {
-			if !now.Before(exp) {
-				delete(relays, name)
-				continue
-			}
-			names = append(names, name)
-		}
-		if len(relays) == 0 {
-			delete(c.degradedRelays, key)
-		}
+	if c.degradedRelays != nil {
+		names = append(names, c.degradedRelays.Excluded(nodeName)...)
 	}
-	c.mu.Unlock()
-	return cleanRelayNames(names)
+	return CleanRelayNames(names)
 }
 
 func (c *Client) contextWithExcludedRelays(ctx context.Context, nodeName, extra string) context.Context {

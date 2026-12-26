@@ -94,6 +94,10 @@ type Config struct {
 	// background recovery from peer-relay.
 	ExitDirectDial exit.DialFunc
 
+	// ExitDegradedRelays optionally supplies a shared degraded-relay tracker so
+	// the proxy's exit.Client and the caller's exit dialer share a single ledger.
+	ExitDegradedRelays *exit.DegradedRelayTracker
+
 	// OnExitReset is invoked when the exit client resets its session (e.g. on
 	// network change or manual clear) so the caller can clear degraded exit
 	// tracking.
@@ -185,6 +189,7 @@ func Start(cfg Config) (*Server, error) {
 		Dial:                cfg.ExitDial,
 		PeerRelayDial:       cfg.ExitPeerRelayDial,
 		DirectDial:          cfg.ExitDirectDial,
+		DegradedRelays:      cfg.ExitDegradedRelays,
 		OnReset:             cfg.OnExitReset,
 		OnPeerRelayDegraded: cfg.OnExitPeerRelayDegraded,
 		Log:                 logw,

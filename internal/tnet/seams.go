@@ -103,13 +103,11 @@ func (c *Client) DialExitDirect(ctx context.Context, node exit.ExitNode) (exit.D
 	return dialFn(dialCtx, node)
 }
 
-// MarkPeerRelayDegraded marks relayName as degraded for node on the client's
-// exit dialer.
-func (c *Client) MarkPeerRelayDegraded(node exit.ExitNode, relayName string) {
-	c.mu.RLock()
-	d := c.dialer
-	c.mu.RUnlock()
-	if d != nil {
-		d.MarkPeerRelayDegraded(node, relayName)
+// ExitDegradedRelays returns the shared degraded-relay tracker used by this
+// client's exit dialer so exit.Client instances operate on the same ledger.
+func (c *Client) ExitDegradedRelays() *exit.DegradedRelayTracker {
+	if c == nil {
+		return nil
 	}
+	return c.degradedRelays
 }

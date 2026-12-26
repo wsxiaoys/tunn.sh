@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
-	"strings"
 	"sync"
 	"time"
 )
@@ -41,7 +40,7 @@ type Client struct {
 	probeBackoff          []time.Duration
 	minDwell              time.Duration
 	healthCheckInterval   time.Duration
-	degradedRelayTTL      time.Duration
+	degradedRelays        *DegradedRelayTracker
 	onReset               func()
 	onPeerRelayDegraded   func(node ExitNode, relayName string)
 	now                   func() time.Time
@@ -57,7 +56,6 @@ type Client struct {
 	sess               *managedSession
 	relayName          string
 	switchedAt         time.Time
-	degradedRelays     map[string]map[string]time.Time
 	retiring           map[*managedSession]struct{}
 	probeCancel        context.CancelFunc
 	remoteIP           netip.Addr
@@ -114,13 +112,14 @@ func NewClient(cfg ClientConfig) *Client {
 			healthInterval = DefaultHealthCheckInterval
 		}
 	}
-	degradedRelayTTL := cfg.DegradedRelayTTL
-	if degradedRelayTTL <= 0 {
-		degradedRelayTTL = DefaultDegradedRelayTTL
-	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
+	}
+	degradedRelays := cfg.DegradedRelays
+	if degradedRelays == nil {
+		degradedRelays = NewDegradedRelayTracker(cfg.DegradedRelayTTL)
+		degradedRelays.SetNow(nowFn)
 	}
 	logw := cfg.Log
 	if logw == nil {
@@ -136,7 +135,7 @@ func NewClient(cfg ClientConfig) *Client {
 		probeBackoff:          probeBackoff,
 		minDwell:              minDwell,
 		healthCheckInterval:   healthInterval,
-		degradedRelayTTL:      degradedRelayTTL,
+		degradedRelays:        degradedRelays,
 		onReset:               cfg.OnReset,
 		onPeerRelayDegraded:   cfg.OnPeerRelayDegraded,
 		now:                   nowFn,
@@ -499,7 +498,7 @@ func (c *Client) commitDial(res DialResult, dialErr error, opts dialCommitOpts) 
 		c.remoteIP = dialRemoteIP
 	}
 	c.status = StatusFromPathKind(res.PathKind)
-	c.relayName = strings.TrimSpace(res.RelayName)
+	c.relayName = normalizeRelayName(res.RelayName)
 	c.switchedAt = time.Time{}
 	c.lastActive = c.now()
 	c.lastErr = nil
@@ -577,7 +576,7 @@ func (c *Client) clear(onlyIf *ExitNode) {
 	c.gen++
 	prevNode := c.node.Name
 	c.node = ExitNode{}
-	clear(c.degradedRelays)
+	c.degradedRelays.Clear()
 	toClose := c.takeAllSessionsLocked()
 	c.cancelDialLocked()
 	c.remoteIP = netip.Addr{}
@@ -606,7 +605,7 @@ func (c *Client) Reset() {
 	nodeName := c.node.Name
 	hadSess := c.sess != nil
 	hadDial := c.dial != nil
-	clear(c.degradedRelays)
+	c.degradedRelays.Clear()
 	toClose := c.takeAllSessionsLocked()
 	c.cancelDialLocked()
 	c.status = StatusIdle

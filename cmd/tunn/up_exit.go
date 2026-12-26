@@ -110,6 +110,15 @@ func upExitDirectHosts() []string {
 	return hosts
 }
 
+func mergeUpExitRelayExcludes(ctx context.Context, target string, degradedRelays *exitdial.DegradedRelayTracker) []string {
+	var out []string
+	if degradedRelays != nil {
+		out = append(out, degradedRelays.Excluded(target)...)
+	}
+	out = append(out, exit.ExcludePeerRelaysFromContext(ctx)...)
+	return exit.CleanRelayNames(out)
+}
+
 func newUpExitDial(relay string, logw io.Writer, degraded *exitdial.DegradedIPTracker, degradedRelays *exitdial.DegradedRelayTracker, directOnly, peerRelayOnly bool, onBypassIP func(netip.Addr)) exit.DialFunc {
 	if strings.TrimSpace(relay) == "" {
 		relay = upDefaultRelay
@@ -150,24 +159,16 @@ func newUpExitDial(relay string, logw io.Writer, degraded *exitdial.DegradedIPTr
 					}),
 				}
 				device.ApplyDialEnv(&dcfg, env.CacheDir(), env.StateDir())
-				mergeExcludes := func() []string {
-					var out []string
-					if degradedRelays != nil {
-						out = append(out, degradedRelays.Excluded(target)...)
-					}
-					out = append(out, exit.ExcludePeerRelaysFromContext(dctx)...)
-					return out
-				}
 				if peerRelayOnly {
 					dcfg.PeerRelayOnly = true
-					dcfg.ExcludePeerRelays = mergeExcludes()
+					dcfg.ExcludePeerRelays = mergeUpExitRelayExcludes(dctx, target, degradedRelays)
 				} else {
 					dcfg.DirectOnly = directOnly
 					if degraded != nil {
 						dcfg.SkipDirectIPs = degraded.SkippedIPs(target)
 					}
 					if !directOnly {
-						dcfg.ExcludePeerRelays = mergeExcludes()
+						dcfg.ExcludePeerRelays = mergeUpExitRelayExcludes(dctx, target, degradedRelays)
 					}
 				}
 				return dcfg

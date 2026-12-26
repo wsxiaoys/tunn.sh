@@ -258,11 +258,12 @@ func TestTunSimThreeEntrypointParity(t *testing.T) {
 			{Name: "exit-a", HostKey: sim.exitA.hostKeyLine},
 			{Name: "exit-b", HostKey: sim.exitB.hostKeyLine},
 		},
-		Dialer:            rejectNodeDialer{},
-		ExitDial:          sim.dialer.DialExit,
-		ExitPeerRelayDial: sim.dialer.DialExitPeerRelay,
-		ExitDirectDial:    sim.dialer.DialExitDirect,
-		Log:               &sim.logBuf,
+		Dialer:             rejectNodeDialer{},
+		ExitDial:           sim.dialer.DialExit,
+		ExitPeerRelayDial:  sim.dialer.DialExitPeerRelay,
+		ExitDirectDial:     sim.dialer.DialExitDirect,
+		ExitDegradedRelays: sim.dialer.DegradedRelays(),
+		Log:                &sim.logBuf,
 	})
 	if err != nil {
 		t.Fatalf("socks.Start: %v", err)

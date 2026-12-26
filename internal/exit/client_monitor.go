@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/netip"
-	"strings"
 	"time"
 
 	"tunn.sh/internal/x/link/pathscore"
@@ -226,10 +225,10 @@ func (c *Client) sessionMonitorLoop(
 			return false
 		}
 		candStatus := StatusFromPathKind(out.res.PathKind)
-		candRelay := strings.TrimSpace(out.res.RelayName)
+		candRelay := normalizeRelayName(out.res.RelayName)
 		kindOK := (out.wantPeerRelay && candStatus == StatusPeerRelay) ||
 			(!out.wantPeerRelay && (candStatus == StatusDirect || candStatus == StatusDirectWAN))
-		if out.wantPeerRelay && curStatus == StatusPeerRelay && curRelayName != "" && candRelay != "" && candRelay == curRelayName {
+		if out.wantPeerRelay && curStatus == StatusPeerRelay && curRelayName != "" && candRelay != "" && candRelay == normalizeRelayName(curRelayName) {
 			kindOK = false
 		}
 		curSnap := out.curSnap
@@ -537,7 +536,7 @@ func (c *Client) swapSessionWithClose(
 	now := c.now()
 	c.sess = newMS
 	c.status = newStatus
-	c.relayName = strings.TrimSpace(newRelayName)
+	c.relayName = normalizeRelayName(newRelayName)
 	c.switchedAt = now
 	if newRemoteIP.IsValid() {
 		c.remoteIP = newRemoteIP

@@ -1358,3 +1358,21 @@ func TestUpExitDirectBypassClearsOnSwitchAndDisable(t *testing.T) {
 			capturedSrv.IsBypassIP(ipA), capturedSrv.IsBypassIP(ipB))
 	}
 }
+
+func TestMergeUpExitRelayExcludesCaseInsensitiveDedup(t *testing.T) {
+	tracker := exit.NewDegradedRelayTracker(time.Minute)
+	tracker.Mark("Exit-A", " AMP-2 ")
+	tracker.Mark("exit-a.tunn", "AMP-1")
+	ctx := exit.WithExcludePeerRelays(context.Background(), []string{"amp-1", " Amp-3 ", "AMP-2", ""})
+
+	got := mergeUpExitRelayExcludes(ctx, "exit-a.tunn", tracker)
+	if strings.Join(got, ",") != "amp-1,amp-2,amp-3" {
+		t.Fatalf("mergeUpExitRelayExcludes = %v, want [amp-1 amp-2 amp-3]", got)
+	}
+
+	tracker.Clear()
+	got = mergeUpExitRelayExcludes(context.Background(), "exit-a", tracker)
+	if len(got) != 0 {
+		t.Fatalf("mergeUpExitRelayExcludes after Clear = %v, want empty", got)
+	}
+}

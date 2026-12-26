@@ -836,13 +836,16 @@ func newTunSim(t *testing.T, opts tunSimOptions) *tunSim {
 	s.SetAMPImpairment(s.amp1, natlab.Impairment{Latency: 25 * time.Millisecond})
 	s.SetAMPImpairment(s.amp2, natlab.Impairment{Latency: 25 * time.Millisecond})
 
+	degradedRelays := exit.NewDegradedRelayTracker(5 * time.Second)
+
 	// Real exitdial.Dialer wired over fakeOSRouter-wrapped natlab sockets.
 	s.dialer = exitdial.NewDialer(exitdial.DialerConfig{
-		Relay:      "sim-relay",
-		User:       "tunn",
-		Signer:     s.clientSigner,
-		OnBypassIP: s.onBypassIP,
-		ListenUDP:  s.listenClientUDP,
+		DegradedRelays: degradedRelays,
+		Relay:          "sim-relay",
+		User:           "tunn",
+		Signer:         s.clientSigner,
+		OnBypassIP:     s.onBypassIP,
+		ListenUDP:      s.listenClientUDP,
 		NewTransport: func(rcfg relayssh.RelayClientConfig) link.RelayTransport {
 			return s.newSignalTransport(rcfg.Target)
 		},
@@ -875,14 +878,13 @@ func newTunSim(t *testing.T, opts tunSimOptions) *tunSim {
 		MinDwell:              opts.minDwell,
 		HealthCheckInterval:   opts.healthInterval,
 		ProbeBackoff:          opts.probeBackoff,
-		DegradedRelayTTL:      5 * time.Second,
+		DegradedRelays:        degradedRelays,
 		IdleTimeout:           30 * time.Second,
 		OnReset:               s.dialer.ClearDegraded,
 		OnPeerRelayDegraded: func(node exit.ExitNode, relayName string) {
 			s.mu.Lock()
 			s.degradedRelays = append(s.degradedRelays, relayName)
 			s.mu.Unlock()
-			s.dialer.MarkPeerRelayDegraded(node, relayName)
 		},
 		Log: &s.logBuf,
 	})

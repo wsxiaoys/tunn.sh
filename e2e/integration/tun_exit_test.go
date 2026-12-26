@@ -589,10 +589,12 @@ func TestE2ETUNExitTCPUDPAndDirectFallback(t *testing.T) {
 	}
 
 	exitClient := exit.NewClient(exit.ClientConfig{
-		Dial:          tnetClient.DialExit,
-		PeerRelayDial: tnetClient.DialExitPeerRelay,
-		DirectDial:    tnetClient.DialExitDirect,
-		Log:           &logBuf,
+		Dial:           tnetClient.DialExit,
+		PeerRelayDial:  tnetClient.DialExitPeerRelay,
+		DirectDial:     tnetClient.DialExitDirect,
+		DegradedRelays: tnetClient.ExitDegradedRelays(),
+		OnReset:        tnetClient.ClearExitDegraded,
+		Log:            &logBuf,
 	})
 	defer func() {
 		if !cleanedUp {

@@ -659,12 +659,9 @@ func (d *daemonSupervisor) startDevice() error {
 		exitCfg.Dial = newUpExitDial(relay, d.deviceLog, upExitDegraded, upExitDegradedRelays, false, false, onBypassIP)
 		exitCfg.PeerRelayDial = newUpExitDial(relay, d.deviceLog, nil, upExitDegradedRelays, false, true, onBypassIP)
 		exitCfg.DirectDial = newUpExitDial(relay, d.deviceLog, upExitDegraded, nil, true, false, onBypassIP)
+		exitCfg.DegradedRelays = upExitDegradedRelays
 		exitCfg.OnReset = func() {
 			upExitDegraded.Clear()
-			upExitDegradedRelays.Clear()
-		}
-		exitCfg.OnPeerRelayDegraded = func(n exit.ExitNode, relayName string) {
-			upExitDegradedRelays.Mark(n.Name, relayName)
 		}
 	}
 	exitClient := exit.NewClient(exitCfg)
