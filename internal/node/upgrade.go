@@ -27,6 +27,23 @@ const defaultQuietWindow = 2 * time.Minute
 // never be re-examined once the session falls silent.
 const defaultQuietCheck = 30 * time.Second
 
+// defaultUpgradeRetryBackoffs is the bounded backoff schedule for retrying a
+// failed auto-upgrade attempt (e.g. a transient checksum mismatch or network
+// error during a rolling deploy). Each entry is the delay before the next
+// attempt; len(defaultUpgradeRetryBackoffs) is the maximum number of retries.
+var defaultUpgradeRetryBackoffs = []time.Duration{
+	30 * time.Second,
+	2 * time.Minute,
+	5 * time.Minute,
+}
+
+func (s *innerServer) activeUpgradeRetryBackoffs() []time.Duration {
+	if s.upgradeRetryBackoffs != nil {
+		return s.upgradeRetryBackoffs
+	}
+	return defaultUpgradeRetryBackoffs
+}
+
 // idle reports whether the node is quiet: no inner SSH connection is actively
 // in use and no resumable session is. A session is busy only while it has a
 // live transport and has carried traffic within quietWindow; a session with no
@@ -140,9 +157,10 @@ func roundDur(d time.Duration) string {
 }
 
 // startQuietWatch re-checks an armed-but-deferred upgrade every quietCheck
-// until the build clears, the daemon ctx cancels, or the process re-execs. A
-// node that keeps a session open forever produces no teardown event, so this is
-// what lets an armed build fire once the session finally falls silent.
+// until the build clears, a retry backoff takes over, the daemon ctx cancels,
+// or the process re-execs. A node that keeps a session open forever produces no
+// teardown event, so this is what lets an armed build fire once the session
+// finally falls silent.
 func (s *innerServer) startQuietWatch() {
 	ctx := s.upgradeCtx()
 	if ctx.Err() != nil {
@@ -150,7 +168,7 @@ func (s *innerServer) startQuietWatch() {
 	}
 	s.mu.Lock()
 	interval := s.quietCheck
-	if s.quietWatch || interval <= 0 {
+	if s.quietWatch || interval <= 0 || s.upgradeRetryPending {
 		s.mu.Unlock()
 		return
 	}
@@ -168,7 +186,7 @@ func (s *innerServer) startQuietWatch() {
 				return
 			case <-t.C:
 				s.mu.Lock()
-				if ctx.Err() != nil || s.pendingBuild == "" {
+				if ctx.Err() != nil || s.pendingBuild == "" || s.upgradeRetryPending {
 					s.quietWatch = false
 					s.mu.Unlock()
 					return
@@ -192,11 +210,18 @@ func (s *innerServer) startQuietWatch() {
 // session that opened during the download is not replaced mid-flight — the
 // build stays armed and that session's own end retries it.
 func (s *innerServer) upgradeIfIdle() {
+	s.tryUpgradeIfIdle()
+}
+
+// tryUpgradeIfIdle attempts to start a deferred upgrade for the armed build.
+// It reports busy=true when a build is armed and eligible to run now but the
+// node currently has active sessions.
+func (s *innerServer) tryUpgradeIfIdle() (busy bool) {
 	s.mu.Lock()
 	build, cfg := s.pendingBuild, s.pendingCfg
-	if build == "" || s.upgrading {
+	if build == "" || s.upgrading || s.upgradeRetryPending {
 		s.mu.Unlock()
-		return
+		return false
 	}
 	s.upgrading = true
 	s.mu.Unlock()
@@ -207,10 +232,11 @@ func (s *innerServer) upgradeIfIdle() {
 		s.mu.Lock()
 		s.upgrading = false
 		s.mu.Unlock()
-		return
+		return true
 	}
 	s.logf("the server serves a newer client (%s…); upgrading (quiet for %s)", sumPrefix(build), s.quietFor())
 	go s.runUpgrade(cfg, build)
+	return false
 }
 
 // upgradeCtx returns the daemon lifecycle context, or context.Background() in
@@ -222,24 +248,140 @@ func (s *innerServer) upgradeCtx() context.Context {
 	return context.Background()
 }
 
-// runUpgrade downloads and installs build, then re-execs — unless a session
-// opened while the download was in flight, in which case the re-exec is skipped
-// and the build stays armed for the next teardown. A download that fails clears
-// the pending build and logs why: it is retried on the next connect or the next
-// advertised build, never in a spin loop.
-func (s *innerServer) runUpgrade(cfg Config, build string) {
-	err := upgrade(s.upgradeCtx(), cfg, build, func() bool { return !s.idle() })
+// cancelUpgradeRetryLocked cancels any scheduled retry timer goroutine and
+// clears the pending retry flag. Caller must hold s.mu.
+func (s *innerServer) cancelUpgradeRetryLocked() {
+	s.upgradeRetryGen++
+	s.upgradeRetryPending = false
+	if s.upgradeRetryStop != nil {
+		s.upgradeRetryStop()
+		s.upgradeRetryStop = nil
+	}
+}
+
+// scheduleUpgradeRetryLocked arms an asynchronous backoff timer for build.
+// When it fires, the node either starts the retry immediately (if idle) or
+// hands off to startQuietWatch (if busy). Caller must hold s.mu.
+func (s *innerServer) scheduleUpgradeRetryLocked(parentCtx context.Context, build string, delay time.Duration) {
+	s.cancelUpgradeRetryLocked()
+	gen := s.upgradeRetryGen
+	retryCtx, cancel := context.WithCancel(parentCtx)
+	s.upgradeRetryStop = cancel
+	s.upgradeRetryPending = true
+
+	go func() {
+		defer cancel()
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-retryCtx.Done():
+			s.mu.Lock()
+			if s.upgradeRetryGen == gen {
+				s.upgradeRetryPending = false
+				s.upgradeRetryStop = nil
+			}
+			s.mu.Unlock()
+			return
+		case <-timer.C:
+		}
+
+		s.mu.Lock()
+		if s.upgradeRetryGen != gen || parentCtx.Err() != nil || s.pendingBuild != build {
+			if s.upgradeRetryGen == gen {
+				s.upgradeRetryPending = false
+				s.upgradeRetryStop = nil
+			}
+			s.mu.Unlock()
+			return
+		}
+		s.upgradeRetryPending = false
+		s.upgradeRetryStop = nil
+		s.mu.Unlock()
+
+		if s.tryUpgradeIfIdle() {
+			s.startQuietWatch()
+			// Re-check once in case the busy session ended concurrently.
+			s.upgradeIfIdle()
+		}
+	}()
+}
+
+// finishUpgradeAttempt unifies post-attempt handling across both the immediate
+// (upgradeOnWelcome) and deferred (runUpgrade) upgrade paths.
+//
+// On errUpgradeAborted the build stays armed without consuming a retry attempt
+// and quiet-watch is started so an open session that later falls quiet retries
+// it. On other errors, if the armed build still matches and attempts remain, a
+// bounded asynchronous backoff retry is scheduled; once retries are exhausted
+// pendingBuild is cleared and the node waits for the next connect.
+func (s *innerServer) finishUpgradeAttempt(build string, err error) {
+	ctx := s.upgradeCtx()
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.upgrading = false
+
 	if errors.Is(err, errUpgradeAborted) {
-		return // the build stays armed: the new session's end retries the exec
+		// The build stays armed and does not count as a download failure.
+		startQuiet := s.pendingBuild != "" && ctx.Err() == nil
+		s.mu.Unlock()
+		if startQuiet {
+			s.startQuietWatch()
+		}
+		return
 	}
-	if err != nil {
-		s.logf("upgrade: %v; will retry on the next connect", err)
+
+	// A newer welcome superseded pendingBuild while this attempt was in flight:
+	// leave the newer build intact and start it instead of retrying the old one.
+	if s.pendingBuild != build {
+		startNew := s.pendingBuild != "" && !s.upgradeRetryPending && ctx.Err() == nil
+		s.mu.Unlock()
+		if startNew {
+			if s.tryUpgradeIfIdle() {
+				s.startQuietWatch()
+				s.upgradeIfIdle()
+			}
+		}
+		return
 	}
-	s.pendingBuild, s.pendingCfg = "", Config{}
+
+	if err == nil {
+		s.cancelUpgradeRetryLocked()
+		s.upgradeRetryAttempts = 0
+		s.pendingBuild, s.pendingCfg = "", Config{}
+		s.mu.Unlock()
+		return
+	}
+
+	if ctx.Err() != nil {
+		s.cancelUpgradeRetryLocked()
+		s.mu.Unlock()
+		return
+	}
+
+	backoffs := s.activeUpgradeRetryBackoffs()
+	if s.upgradeRetryAttempts >= len(backoffs) {
+		s.cancelUpgradeRetryLocked()
+		s.upgradeRetryAttempts = 0
+		s.pendingBuild, s.pendingCfg = "", Config{}
+		s.logf("upgrade: %v; retries exhausted, will retry on the next connect", err)
+		s.mu.Unlock()
+		return
+	}
+
+	delay := backoffs[s.upgradeRetryAttempts]
+	s.upgradeRetryAttempts++
+	s.logf("upgrade: %v; retrying in %s (attempt %d/%d)", err, roundDur(delay), s.upgradeRetryAttempts, len(backoffs))
+	s.scheduleUpgradeRetryLocked(ctx, build, delay)
+	s.mu.Unlock()
+}
+
+// runUpgrade downloads and installs build, then re-execs — unless a session
+// opened while the download was in flight, in which case the re-exec is skipped
+// and the build stays armed for the next teardown. On other failures it
+// schedules a bounded backoff retry via finishUpgradeAttempt.
+func (s *innerServer) runUpgrade(cfg Config, build string) {
+	err := upgrade(s.upgradeCtx(), cfg, build, func() bool { return !s.idle() })
+	s.finishUpgradeAttempt(build, err)
 }
 
 // defaultSelfBuild is the sha256 of the running tunn binary. The server puts
@@ -349,6 +491,8 @@ func isUpgradeLeft(cfg Config, build string) bool {
 // the quiet-watch ticker so the armed build is retried once the node is quiet.
 func (s *innerServer) upgradeOnWelcome(cfg Config, build string) {
 	s.mu.Lock()
+	s.cancelUpgradeRetryLocked()
+	s.upgradeRetryAttempts = 0
 	s.pendingBuild, s.pendingCfg = build, cfg
 	if s.upgrading {
 		s.mu.Unlock()
@@ -371,18 +515,7 @@ func (s *innerServer) upgradeOnWelcome(cfg Config, build string) {
 	}
 	s.logf("the server serves a newer client (%s…); upgrading (quiet for %s)", sumPrefix(build), s.quietFor())
 	err := upgrade(s.upgradeCtx(), cfg, build, func() bool { return !s.idle() })
-	s.mu.Lock()
-	s.upgrading = false
-	s.mu.Unlock()
-	if errors.Is(err, errUpgradeAborted) {
-		s.startQuietWatch()
-		return
-	}
-	if err != nil {
-		s.logf("upgrade: %v; will retry on the next connect", err)
-	}
-	// Reaching here means the exec did not replace this process: the build is
-	// still armed, so the next session teardown or connect retries it.
+	s.finishUpgradeAttempt(build, err)
 }
 
 // children is the daemon's table of started-but-not-yet-reaped child processes.

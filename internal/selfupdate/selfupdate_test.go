@@ -268,13 +268,24 @@ func TestDownloadSuccessAndMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Checksum mismatch removes temp file and leaves OLD untouched.
-	if err := Download(context.Background(), DownloadConfig{
+	// Checksum mismatch removes temp file, leaves OLD untouched, and includes got/want prefixes.
+	gotSHA := shaOf(payload)
+	err := Download(context.Background(), DownloadConfig{
 		Command:  []string{"/bin/cat", payloadPath},
 		CacheDir: dir,
 		WantSHA:  "deadbeef",
-	}); err == nil {
+	})
+	if err == nil {
 		t.Fatal("Download accepted mismatched checksum")
+	}
+	for _, wantSub := range []string{
+		"checksum mismatch for tunn client",
+		"got " + gotSHA[:12] + "…",
+		"want deadbeef…",
+	} {
+		if !strings.Contains(err.Error(), wantSub) {
+			t.Errorf("Download mismatch err = %q, want substring %q", err.Error(), wantSub)
+		}
 	}
 	assertNoTempLeft(t, dir)
 	if got, _ := os.ReadFile(bin); string(got) != "OLD" {
@@ -485,13 +496,23 @@ func TestDownloadHTTP(t *testing.T) {
 		if err := os.WriteFile(bin, []byte("KEEP"), 0o755); err != nil {
 			t.Fatal(err)
 		}
+		badWant := strings.Repeat("0", 64)
 		err := Download(context.Background(), DownloadConfig{
 			URL:      srv.URL + "/ok",
 			CacheDir: dir,
-			WantSHA:  strings.Repeat("0", 64),
+			WantSHA:  badWant,
 		})
-		if err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
-			t.Fatalf("Download(mismatch) err = %v, want checksum mismatch", err)
+		if err == nil {
+			t.Fatal("Download(mismatch) err = nil, want checksum mismatch")
+		}
+		for _, wantSub := range []string{
+			"checksum mismatch for tunn client",
+			"got " + wantSHA[:12] + "…",
+			"want " + badWant[:12] + "…",
+		} {
+			if !strings.Contains(err.Error(), wantSub) {
+				t.Errorf("Download(mismatch) err = %q, want substring %q", err.Error(), wantSub)
+			}
 		}
 		if got, _ := os.ReadFile(bin); string(got) != "KEEP" {
 			t.Errorf("bin = %q, want KEEP", got)

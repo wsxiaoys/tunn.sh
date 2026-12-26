@@ -206,9 +206,31 @@ type innerServer struct {
 	// pendingCfg is valid only while pendingBuild != "".
 	pendingBuild string
 	pendingCfg   Config
-	// upgrading is set while a deferred upgrade goroutine owns pendingBuild, so
-	// two session teardowns cannot start the same download twice.
+	// upgrading is set while an upgrade attempt owns pendingBuild, so
+	// concurrent welcomes or session teardowns cannot start two downloads.
 	upgrading bool
+
+	// upgradeRetryBackoffs overrides defaultUpgradeRetryBackoffs when non-nil
+	// (test seam).
+	upgradeRetryBackoffs []time.Duration
+
+	// upgradeRetryAttempts counts consecutive failed download/exec attempts for
+	// the currently armed pendingBuild. Reset on a new upgradeOnWelcome or once
+	// pendingBuild clears.
+	upgradeRetryAttempts int
+
+	// upgradeRetryStop cancels the currently scheduled retry timer goroutine,
+	// if any. Protected by s.mu.
+	upgradeRetryStop context.CancelFunc
+
+	// upgradeRetryGen is bumped whenever a retry timer is scheduled or
+	// cancelled so a superseded timer goroutine exits without acting.
+	upgradeRetryGen uint64
+
+	// upgradeRetryPending is true while a failed upgrade is waiting out its
+	// backoff delay, preventing quietWatch or session teardowns from bypassing
+	// the backoff schedule.
+	upgradeRetryPending bool
 
 	// exitRegistry tracks live DirectALPNExit QUIC connections by caller SSH
 	// key fingerprint so setKeys revocation immediately closes them.
