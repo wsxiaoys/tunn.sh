@@ -575,6 +575,12 @@ func defaultSimOptions(seed int64) simOptions {
 	}
 }
 
+type relaySignalRecord struct {
+	Exclude         []string
+	EligibleEnabled []string
+	NoEligibleRelay bool
+}
+
 type linkSim struct {
 	t      *testing.T
 	opts   simOptions
@@ -615,6 +621,7 @@ type linkSim struct {
 	linkStates        []bool
 	reconnects        []link.ReconnectStatus
 	routeNotify       chan struct{}
+	relaySignals      []relaySignalRecord
 }
 
 func newLinkSim(t *testing.T, opts simOptions) *linkSim {
@@ -884,13 +891,22 @@ func (s *linkSim) handlePunch(ctx context.Context, req link.PunchReq) link.Punch
 	return resp
 }
 
-func (s *linkSim) handlePeerRelaySignal(ctx context.Context, req link.RelayReq, onOffer func(link.RelayOffer) bool) (link.RelayResp, error) {
+func (s *linkSim) handlePeerRelaySignal(ctx context.Context, req link.RelayReq, onOffer func(link.RelayOffer) bool) (resp link.RelayResp, err error) {
 	excluded := make(map[string]bool, len(req.Exclude))
 	for _, raw := range req.Exclude {
 		if n := strings.ToLower(strings.TrimSpace(raw)); n != "" {
 			excluded[n] = true
 		}
 	}
+	defer func() {
+		var eligible []string
+		for _, pr := range s.peerRelays {
+			if pr.enabled.Load() && !excluded[strings.ToLower(pr.name)] {
+				eligible = append(eligible, pr.name)
+			}
+		}
+		s.recordRelaySignal(req.Exclude, eligible, !resp.OK && resp.Code == link.ErrCodeNoRelay)
+	}()
 	var (
 		offers  []link.RelayOffer
 		emitted int
@@ -1198,6 +1214,23 @@ func (s *linkSim) TriggerNetChange(reason link.NetChangeReason, fp string) {
 }
 
 // ── Route & Stats Inspection ────────────────────────────────────────────────
+
+func (s *linkSim) recordRelaySignal(exclude, eligibleEnabled []string, noEligible bool) {
+	rec := relaySignalRecord{
+		Exclude:         slices.Clone(exclude),
+		EligibleEnabled: eligibleEnabled,
+		NoEligibleRelay: noEligible,
+	}
+	s.mu.Lock()
+	s.relaySignals = append(s.relaySignals, rec)
+	s.mu.Unlock()
+}
+
+func (s *linkSim) RelaySignals() []relaySignalRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.relaySignals)
+}
 
 func (s *linkSim) RouteHistory() []link.Route {
 	s.mu.Lock()
