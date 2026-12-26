@@ -791,15 +791,15 @@ func TestTargetMetadataLocalAndRemote(t *testing.T) {
 	}
 }
 
-// Per-node concurrent data stream cap (MaxNodeDataStreams = 16):
-//   - 16 concurrent StreamSSH / StreamSSHResume streams succeed; the 17th fails
+// Per-node concurrent data stream cap (MaxNodeDataStreams = 48):
+//   - 48 concurrent StreamSSH / StreamSSHResume streams succeed; the 49th fails
 //     with ErrTooManyStreams.
 //   - Half-close (Close on the underlying stream) does not release the slot
 //     until abort tears the stream down.
 //   - Stream.Close() and Stream.Relay() teardown both release slots, with or
 //     without rate shaping enabled.
 //   - Signaling and diagnostic streams (StreamPunch, StreamRelay, StreamDiag)
-//     are neither capped nor rate-shaped even when all 16 data slots are full
+//     are neither capped nor rate-shaped even when all 48 data slots are full
 //     and the node's rate bucket is empty.
 func TestNodeDataStreamCapAndExemptions(t *testing.T) {
 	t.Parallel()
@@ -868,10 +868,10 @@ func TestNodeDataStreamCapAndExemptions(t *testing.T) {
 				}
 			}()
 
-			// 17th data stream (both SSH and SSHResume) must fail with ErrTooManyStreams.
+			// (MaxNodeDataStreams+1)th data stream (both SSH and SSHResume) must fail with ErrTooManyStreams.
 			for _, kind := range []string{proto.StreamSSH, proto.StreamSSHResume} {
 				if _, err := m.Open(tg, kind); !errors.Is(err, ErrTooManyStreams) {
-					t.Fatalf("17th %s open: %v; want ErrTooManyStreams", kind, err)
+					t.Fatalf("%dth %s open: %v; want ErrTooManyStreams", MaxNodeDataStreams+1, kind, err)
 				}
 			}
 
@@ -987,7 +987,7 @@ func TestSpliceTooManyStreamsPropagatesWithoutEvictingLease(t *testing.T) {
 	}()
 
 	if _, err := a.m.Open(tg, proto.StreamSSH); !errors.Is(err, ErrTooManyStreams) {
-		t.Fatalf("17th spliced open: %v; want ErrTooManyStreams", err)
+		t.Fatalf("%dth spliced open: %v; want ErrTooManyStreams", MaxNodeDataStreams+1, err)
 	}
 	// The lease must still be known to edge a and intact in Redis.
 	if on := a.m.Online(f.room); len(on) != 1 || on[0].Name != "gpu" {
