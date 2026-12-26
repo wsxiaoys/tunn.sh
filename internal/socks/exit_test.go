@@ -733,3 +733,81 @@ func TestExitCallbacksWired(t *testing.T) {
 		t.Fatalf("OnExitReset calls = %d, want 1", got)
 	}
 }
+
+func TestStartSharesExitDegradedRelaysLedger(t *testing.T) {
+	signer := testSigner(t)
+	fn := startFakeNode(t, signer.PublicKey())
+	exitEchoAddr := startEcho(t)
+
+	shared := exit.NewDegradedRelayTracker(time.Minute)
+	sessClosed := make(chan struct{})
+	var (
+		mu           sync.Mutex
+		lastExcludes []string
+		dialNum      atomic.Int32
+	)
+
+	s, err := Start(Config{
+		Dialer:             noopDialer{},
+		Nodes:              []NodeEntry{{Name: "tokyo-vps", HostKey: fn.hostKeyLine}},
+		ExitDegradedRelays: shared,
+		ExitDial: func(ctx context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+			mu.Lock()
+			lastExcludes = exit.ExcludePeerRelaysFromContext(ctx)
+			mu.Unlock()
+			if dialNum.Add(1) == 1 {
+				return exit.DialResult{
+					Session:   &closableFakeExitSession{fakeExitSession: &fakeExitSession{backend: exitEchoAddr}, closedCh: sessClosed},
+					PathKind:  "peer-relay",
+					RelayName: " AMP-1 ",
+				}, nil
+			}
+			return exit.DialResult{
+				Session:  &fakeExitSession{backend: exitEchoAddr},
+				PathKind: "direct",
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	if _, err := s.SetExit(context.Background(), "tokyo-vps"); err != nil {
+		t.Fatalf("SetExit: %v", err)
+	}
+
+	// Peer-relay drop marks normalized "amp-1" directly into the shared tracker.
+	close(sessClosed)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if got := shared.Excluded("tokyo-vps"); len(got) == 1 && got[0] == "amp-1" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("shared.Excluded(tokyo-vps) = %v, want [amp-1]", shared.Excluded("tokyo-vps"))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// External clear (e.g. automigrate.OnFailed) clears what socks's exitClient sees.
+	shared.Clear()
+	if _, err := s.SetExit(context.Background(), "tokyo-vps"); err != nil {
+		t.Fatalf("second SetExit: %v", err)
+	}
+	mu.Lock()
+	gotExcl := append([]string(nil), lastExcludes...)
+	mu.Unlock()
+	if len(gotExcl) != 0 {
+		t.Fatalf("SetExit after shared.Clear ExcludePeerRelays = %v, want empty", gotExcl)
+	}
+
+	// Clearing exit via SetExit("") clears the shared tracker.
+	shared.Mark("tokyo-vps", "AMP-2")
+	if _, err := s.SetExit(context.Background(), ""); err != nil {
+		t.Fatalf("SetExit clear: %v", err)
+	}
+	if got := shared.Excluded("tokyo-vps"); len(got) != 0 {
+		t.Fatalf("shared.Excluded after SetExit(\"\") = %v, want empty", got)
+	}
+}

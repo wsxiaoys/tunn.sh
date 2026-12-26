@@ -91,7 +91,7 @@ func TestDegradedIPTracker(t *testing.T) {
 func TestDegradedRelayTracker(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	tracker := NewDegradedRelayTracker(3 * time.Minute)
-	tracker.now = func() time.Time { return now }
+	tracker.SetNow(func() time.Time { return now })
 
 	var nilTracker *DegradedRelayTracker
 	nilTracker.Mark("node-a", "amp-1")
@@ -101,9 +101,11 @@ func TestDegradedRelayTracker(t *testing.T) {
 		t.Fatalf("nilTracker.Excluded = %v, want empty", got)
 	}
 
-	tracker.Mark("Exit-A", " amp-2 ")
+	tracker.Mark("Exit-A", " AMP-2 ")
+	tracker.Mark("exit-a", "amp-2")
 	now = now.Add(time.Minute)
-	tracker.Mark("exit-a.tunn", "amp-1")
+	tracker.Mark("exit-a.tunn", "AMP-1")
+	tracker.Mark("EXIT-A", " amp-1 ")
 	got := tracker.Excluded("exit-a")
 	if strings.Join(got, ",") != "amp-1,amp-2" {
 		t.Fatalf("Excluded = %v, want [amp-1 amp-2]", got)
@@ -799,5 +801,84 @@ func TestDialExitClearsDegradedTargetAndRetriesOnAutoFailure(t *testing.T) {
 	}
 	if got := tracker.SkippedIPs("exit-b"); len(got) != 1 || got[0] != ipB {
 		t.Fatalf("exit-b SkippedIPs = %v, want [%v] (other target untouched)", got, ipB)
+	}
+}
+
+func TestMergeRelayExcludesCaseInsensitiveDedup(t *testing.T) {
+	got := mergeRelayExcludes([]string{" AMP-2 ", "amp-1", ""}, []string{"AMP-1", "Amp-2", "  amp-3  "})
+	if strings.Join(got, ",") != "amp-1,amp-2,amp-3" {
+		t.Fatalf("mergeRelayExcludes = %v, want [amp-1 amp-2 amp-3]", got)
+	}
+	if got := mergeRelayExcludes(nil, []string{"", "   "}); len(got) != 0 {
+		t.Fatalf("mergeRelayExcludes(empty) = %v, want nil", got)
+	}
+}
+
+func TestDialerAndExitClientShareSingleDegradedRelayLedger(t *testing.T) {
+	shared := NewDegradedRelayTracker(3 * time.Minute)
+	d := NewDialer(DialerConfig{
+		DegradedRelays: shared,
+	})
+	if d.DegradedRelays() != shared {
+		t.Fatal("Dialer.DegradedRelays() did not return injected shared tracker")
+	}
+
+	var (
+		mu           sync.Mutex
+		lastExcludes []string
+	)
+	c := exit.NewClient(exit.ClientConfig{
+		DegradedRelays: d.DegradedRelays(),
+		Dial: func(ctx context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+			mu.Lock()
+			lastExcludes = exit.ExcludePeerRelaysFromContext(ctx)
+			mu.Unlock()
+			return exit.DialResult{
+				Session:  &closableTestExitSession{closedCh: make(chan struct{})},
+				PathKind: "direct",
+			}, nil
+		},
+	})
+	defer c.Close()
+
+	d.MarkPeerRelayDegraded(exit.ExitNode{Name: "Exit-Box"}, " AMP-1 ")
+	if got := d.ExcludedPeerRelays("exit-box.tunn"); strings.Join(got, ",") != "amp-1" {
+		t.Fatalf("ExcludedPeerRelays = %v, want [amp-1]", got)
+	}
+
+	// exit.Client sees the mark immediately.
+	if _, err := c.Select(context.Background(), exit.ExitNode{Name: "exit-box"}); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+	mu.Lock()
+	gotExcl := append([]string(nil), lastExcludes...)
+	mu.Unlock()
+	if strings.Join(gotExcl, ",") != "amp-1" {
+		t.Fatalf("exit.Client dial ExcludePeerRelays = %v, want [amp-1]", gotExcl)
+	}
+
+	// Dialer.ClearDegraded clears what exit.Client sees.
+	d.ClearDegraded()
+	if _, err := c.Select(context.Background(), exit.ExitNode{Name: "exit-box"}); err != nil {
+		t.Fatalf("Select after ClearDegraded: %v", err)
+	}
+	mu.Lock()
+	gotExcl = append([]string(nil), lastExcludes...)
+	mu.Unlock()
+	if len(gotExcl) != 0 {
+		t.Fatalf("exit.Client dial ExcludePeerRelays after Dialer.ClearDegraded = %v, want empty", gotExcl)
+	}
+
+	// exit.Client.Clear() and Reset() clear what Dialer sees.
+	d.MarkPeerRelayDegraded(exit.ExitNode{Name: "exit-box"}, "AMP-2")
+	c.Clear()
+	if got := d.ExcludedPeerRelays("exit-box"); len(got) != 0 {
+		t.Fatalf("Dialer.ExcludedPeerRelays after Client.Clear = %v, want empty", got)
+	}
+
+	d.MarkPeerRelayDegraded(exit.ExitNode{Name: "exit-box"}, "AMP-3")
+	c.Reset()
+	if got := d.ExcludedPeerRelays("exit-box"); len(got) != 0 {
+		t.Fatalf("Dialer.ExcludedPeerRelays after Client.Reset = %v, want empty", got)
 	}
 }

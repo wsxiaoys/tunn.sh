@@ -890,8 +890,8 @@ func TestProxyResetClearsExitDegraded(t *testing.T) {
 		t.Fatalf("SetExit: %v", err)
 	}
 
-	// Simulate the active peer-relay session dropping unexpectedly; socks.Start
-	// must route OnExitPeerRelayDegraded -> c.MarkPeerRelayDegraded.
+	// Simulate the active peer-relay session dropping unexpectedly; the proxy's
+	// exit.Client and c.dialer share the same degraded-relay tracker.
 	close(sessClosed)
 	deadline := time.Now().Add(2 * time.Second)
 	for {
@@ -905,11 +905,43 @@ func TestProxyResetClearsExitDegraded(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	// p.Reset() must invoke OnExitReset -> c.ClearExitDegraded().
+	// p.Reset() must clear the shared degraded-relay ledger and invoke OnExitReset.
 	if _, err := p.Reset(); err != nil {
 		t.Fatalf("p.Reset: %v", err)
 	}
 	if excl := c.dialer.ExcludedPeerRelays("exit-box"); len(excl) != 0 {
 		t.Fatalf("ExcludedPeerRelays(exit-box) after p.Reset() = %v, want empty", excl)
+	}
+
+	// Clearing exit via SetExit("") must also clear c.dialer's shared ledger.
+	c.ExitDegradedRelays().Mark("exit-box", "AMP-2")
+	if _, err := p.SetExit(context.Background(), ""); err != nil {
+		t.Fatalf("p.SetExit clear: %v", err)
+	}
+	if excl := c.dialer.ExcludedPeerRelays("exit-box"); len(excl) != 0 {
+		t.Fatalf("ExcludedPeerRelays(exit-box) after SetExit(\"\") = %v, want empty", excl)
+	}
+
+	// NotifyNetworkChange must clear c.degradedRelays even if c.dialer is nil.
+	c.ExitDegradedRelays().Mark("exit-box", "AMP-3")
+	c.mu.Lock()
+	savedDialer := c.dialer
+	c.dialer = nil
+	c.mu.Unlock()
+	c.NotifyNetworkChange()
+	c.mu.Lock()
+	c.dialer = savedDialer
+	c.mu.Unlock()
+	if excl := c.ExitDegradedRelays().Excluded("exit-box"); len(excl) != 0 {
+		t.Fatalf("ExitDegradedRelays after NotifyNetworkChange(nil dialer) = %v, want empty", excl)
+	}
+
+	// Logout must clear stale degraded-relay entries so they do not leak across rooms.
+	c.ExitDegradedRelays().Mark("exit-box", "AMP-4")
+	if err := c.Logout(context.Background()); err != nil {
+		t.Fatalf("Logout: %v", err)
+	}
+	if excl := c.ExitDegradedRelays().Excluded("exit-box"); len(excl) != 0 {
+		t.Fatalf("ExitDegradedRelays after Logout = %v, want empty", excl)
 	}
 }

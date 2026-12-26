@@ -2703,3 +2703,190 @@ func TestClientSwapSessionForceClosesOldOnSilentBlackhole(t *testing.T) {
 		t.Fatalf("newSess.closed = %d, want 0", got)
 	}
 }
+
+func TestDegradedRelayTrackerCaseInsensitiveAndCleanRelayNames(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	tracker := NewDegradedRelayTracker(3 * time.Minute)
+	tracker.SetNow(func() time.Time { return now })
+
+	var nilTracker *DegradedRelayTracker
+	nilTracker.SetNow(func() time.Time { return now })
+	nilTracker.Mark("node-a", "AMP-1")
+	nilTracker.Clear()
+	nilTracker.ClearTarget("node-a")
+	if got := nilTracker.Excluded("node-a"); len(got) != 0 {
+		t.Fatalf("nilTracker.Excluded = %v, want empty", got)
+	}
+
+	tracker.Mark("Exit-A", " AMP-2 ")
+	tracker.Mark("exit-a.tunn", "AMP-1")
+	tracker.Mark("EXIT-A", "amp-1")
+	tracker.Mark("exit-a", "  amp-1  ")
+	tracker.Mark("exit-b", "Relay-Z")
+	tracker.Mark("exit-a", "   ")
+	tracker.Mark(" .tunn ", "amp-9")
+
+	got := tracker.Excluded("EXIT-A.TUNN")
+	if strings.Join(got, ",") != "amp-1,amp-2" {
+		t.Fatalf("Excluded(EXIT-A.TUNN) = %v, want [amp-1 amp-2]", got)
+	}
+
+	// Refresh amp-1 1m later; after 2m more amp-2 expires while amp-1 remains.
+	now = now.Add(time.Minute)
+	tracker.Mark("exit-a", "Amp-1")
+	now = now.Add(2 * time.Minute)
+	got = tracker.Excluded("exit-a")
+	if strings.Join(got, ",") != "amp-1" {
+		t.Fatalf("Excluded after amp-2 expiry = %v, want [amp-1]", got)
+	}
+
+	// Mark exit-b fresh before checking ClearTarget isolation.
+	tracker.Mark("exit-b", "Relay-Z")
+
+	// ClearTarget clears only the named target.
+	tracker.ClearTarget("EXIT-A.tunn")
+	if got := tracker.Excluded("exit-a"); len(got) != 0 {
+		t.Fatalf("Excluded(exit-a) after ClearTarget = %v, want empty", got)
+	}
+	if got := tracker.Excluded("exit-b"); strings.Join(got, ",") != "relay-z" {
+		t.Fatalf("Excluded(exit-b) after ClearTarget(exit-a) = %v, want [relay-z]", got)
+	}
+
+	tracker.Clear()
+	if got := tracker.Excluded("exit-b"); len(got) != 0 {
+		t.Fatalf("Excluded(exit-b) after Clear = %v, want empty", got)
+	}
+
+	cleaned := CleanRelayNames([]string{" AMP-2 ", "amp-1", "AMP-1", "", "  ", "Amp-2"})
+	if strings.Join(cleaned, ",") != "amp-1,amp-2" {
+		t.Fatalf("CleanRelayNames = %v, want [amp-1 amp-2]", cleaned)
+	}
+	ctx := WithExcludePeerRelays(context.Background(), []string{" AMP-2 ", "amp-1", "AMP-1"})
+	if got := ExcludePeerRelaysFromContext(ctx); strings.Join(got, ",") != "amp-1,amp-2" {
+		t.Fatalf("ExcludePeerRelaysFromContext = %v, want [amp-1 amp-2]", got)
+	}
+}
+
+func TestClientSharedDegradedRelayLedgerSynchronizedClearing(t *testing.T) {
+	tracker := NewDegradedRelayTracker(3 * time.Minute)
+
+	var (
+		mu            sync.Mutex
+		lastExcludes  []string
+		probeExcludes []string
+		activeSess    *fakeStatsExitSession
+		probeCalled   = make(chan struct{}, 4)
+	)
+	c := NewClient(ClientConfig{
+		DegradedRelays:      tracker,
+		ProbeDelay:          40 * time.Millisecond,
+		HealthCheckInterval: 20 * time.Millisecond,
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			sess := newFakeStatsExitSession("amp-1", SessionStats{
+				SmoothedRTT:     40 * time.Millisecond,
+				PacketsSent:     20,
+				PacketsReceived: 20,
+			})
+			mu.Lock()
+			lastExcludes = ExcludePeerRelaysFromContext(ctx)
+			activeSess = sess
+			mu.Unlock()
+			return DialResult{
+				Session:   sess,
+				PathKind:  "peer-relay",
+				RelayName: " AMP-1 ",
+				RTT:       40 * time.Millisecond,
+			}, nil
+		},
+		PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			mu.Lock()
+			probeExcludes = ExcludePeerRelaysFromContext(ctx)
+			mu.Unlock()
+			select {
+			case probeCalled <- struct{}{}:
+			default:
+			}
+			// Return same relay with different case; acceptProbeOutcome must reject it.
+			return DialResult{
+				Session:   newFakeStatsExitSession("amp-1-dup", SessionStats{SmoothedRTT: 5 * time.Millisecond}),
+				PathKind:  "peer-relay",
+				RelayName: "amp-1",
+				RTT:       5 * time.Millisecond,
+			}, nil
+		},
+	})
+	defer c.Close()
+
+	if c.DegradedRelays() != tracker {
+		t.Fatal("Client.DegradedRelays() did not return the injected shared tracker")
+	}
+
+	node := ExitNode{Name: "Exit-Sync"}
+	if _, err := c.Select(context.Background(), node); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+
+	// Healthy lateral probe excludes active relay "amp-1" via extra without
+	// mutating the shared degraded ledger, and rejects same-relay "amp-1" (case-insensitively).
+	select {
+	case <-probeCalled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for lateral peer-relay probe")
+	}
+	mu.Lock()
+	gotProbeExcl := append([]string(nil), probeExcludes...)
+	sess1 := activeSess
+	mu.Unlock()
+	if strings.Join(gotProbeExcl, ",") != "amp-1" {
+		t.Fatalf("lateral probe ExcludePeerRelays = %v, want [amp-1]", gotProbeExcl)
+	}
+	if got := tracker.Excluded("exit-sync"); len(got) != 0 {
+		t.Fatalf("shared tracker polluted by active-relay probe exclusion: %v", got)
+	}
+
+	// Unexpected peer-relay close marks normalized "amp-1" in the shared ledger.
+	sess1.signalClosed()
+	eventually(t, 2*time.Second, "shared tracker records degraded amp-1", func() bool {
+		return strings.Join(tracker.Excluded("exit-sync.tunn"), ",") == "amp-1" && c.Status() == StatusIdle
+	})
+
+	// External clear (e.g. automigrate.OnFailed or dialer.ClearDegraded) is
+	// immediately reflected on the next exit.Client dial.
+	tracker.Clear()
+	conn, err := c.DialTCP(context.Background(), "example.com", 443)
+	if err != nil {
+		t.Fatalf("DialTCP after external tracker.Clear: %v", err)
+	}
+	_ = conn.Close()
+	mu.Lock()
+	gotAfterExtClear := append([]string(nil), lastExcludes...)
+	mu.Unlock()
+	if len(gotAfterExtClear) != 0 {
+		t.Fatalf("ExcludePeerRelays after external tracker.Clear = %v, want empty", gotAfterExtClear)
+	}
+
+	// Client.ClearIfSelected(other) does not clear; ClearIfSelected(node) clears the shared tracker.
+	tracker.Mark("Exit-Sync", "AMP-1")
+	c.ClearIfSelected(ExitNode{Name: "other-node"})
+	if got := tracker.Excluded("exit-sync"); strings.Join(got, ",") != "amp-1" {
+		t.Fatalf("ClearIfSelected(other) cleared shared tracker: %v", got)
+	}
+	c.ClearIfSelected(node)
+	if got := tracker.Excluded("exit-sync"); len(got) != 0 {
+		t.Fatalf("ClearIfSelected(selected) did not clear shared tracker: %v", got)
+	}
+
+	// Client.Clear() clears the shared tracker.
+	tracker.Mark("Exit-Sync", "AMP-2")
+	c.Clear()
+	if got := tracker.Excluded("exit-sync"); len(got) != 0 {
+		t.Fatalf("Client.Clear() did not clear shared tracker: %v", got)
+	}
+
+	// Client.Reset() clears the shared tracker.
+	tracker.Mark("Exit-Sync", "AMP-3")
+	c.Reset()
+	if got := tracker.Excluded("exit-sync"); len(got) != 0 {
+		t.Fatalf("Client.Reset() did not clear shared tracker: %v", got)
+	}
+}

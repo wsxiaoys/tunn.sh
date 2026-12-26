@@ -15,7 +15,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -86,22 +85,7 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 	}
 
 	exitPort := upExitPort(actualPort)
-	exitCfg := exit.ClientConfig{
-		Dial: upExitDial(cfg.Relay, logWriter),
-		Log:  logWriter,
-	}
-	if reflect.ValueOf(upExitDial).Pointer() == reflect.ValueOf(defaultUpExitDial).Pointer() {
-		exitCfg.Dial = newUpExitDial(cfg.Relay, logWriter, upExitDegraded, upExitDegradedRelays, false, false, onBypassIP)
-		exitCfg.PeerRelayDial = newUpExitDial(cfg.Relay, logWriter, nil, upExitDegradedRelays, false, true, onBypassIP)
-		exitCfg.DirectDial = newUpExitDial(cfg.Relay, logWriter, upExitDegraded, nil, true, false, onBypassIP)
-		exitCfg.OnReset = func() {
-			upExitDegraded.Clear()
-			upExitDegradedRelays.Clear()
-		}
-		exitCfg.OnPeerRelayDegraded = func(node exit.ExitNode, relayName string) {
-			upExitDegradedRelays.Mark(node.Name, relayName)
-		}
-	}
+	exitCfg := newUpExitClientConfig(cfg.Relay, logWriter, onBypassIP)
 	exitClient := exit.NewClient(exitCfg)
 	defer exitClient.Close()
 

@@ -42,8 +42,12 @@ type DialerConfig struct {
 	OnBypassIP           func(ip netip.Addr)
 	NewTransport         func(cfg relayssh.RelayClientConfig) link.RelayTransport
 	NodeDialTimeout      func() time.Duration
-	Log                  io.Writer
-	LogPrefix            string
+	// DegradedRelays optionally supplies a shared degraded-relay tracker so
+	// Dialer, exit.Client, and AutoMigrateOnConnected operate on one ledger.
+	// When nil, NewDialer constructs its own tracker.
+	DegradedRelays *DegradedRelayTracker
+	Log            io.Writer
+	LogPrefix      string
 }
 
 // Dialer implements NodeDialer, RawNodeDialer (for direct port-22 sshd
@@ -61,10 +65,14 @@ func NewDialer(cfg DialerConfig) *Dialer {
 	if cfg.User == "" {
 		cfg.User = "tunn"
 	}
+	degradedRelays := cfg.DegradedRelays
+	if degradedRelays == nil {
+		degradedRelays = NewDegradedRelayTracker(0)
+	}
 	return &Dialer{
 		cfg:            cfg,
 		degraded:       NewDegradedIPTracker(0),
-		degradedRelays: NewDegradedRelayTracker(0),
+		degradedRelays: degradedRelays,
 	}
 }
 
@@ -87,6 +95,15 @@ func (d *Dialer) MarkPeerRelayDegraded(node exit.ExitNode, relayName string) {
 	d.degradedRelays.Mark(node.Name, relayName)
 }
 
+// DegradedRelays returns the degraded-relay tracker used by this dialer so
+// callers (such as exit.ClientConfig.DegradedRelays) can share the same ledger.
+func (d *Dialer) DegradedRelays() *DegradedRelayTracker {
+	if d == nil {
+		return nil
+	}
+	return d.degradedRelays
+}
+
 // ExcludedPeerRelays returns the peer relay names currently marked degraded for
 // target.
 func (d *Dialer) ExcludedPeerRelays(target string) []string {
@@ -100,10 +117,10 @@ func mergeRelayExcludes(a, b []string) []string {
 	if len(a) == 0 && len(b) == 0 {
 		return nil
 	}
-	out := make([]string, 0, len(a)+len(b))
-	out = append(out, a...)
-	out = append(out, b...)
-	return out
+	merged := make([]string, 0, len(a)+len(b))
+	merged = append(merged, a...)
+	merged = append(merged, b...)
+	return exit.CleanRelayNames(merged)
 }
 
 func (d *Dialer) nodeDialTimeout() time.Duration {

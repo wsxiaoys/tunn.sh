@@ -119,23 +119,24 @@ type Client struct {
 	// outside mu; never hold mu while performing store I/O.
 	storeMu sync.Mutex
 
-	mu            sync.RWMutex
-	closed        bool
-	paired        bool
-	authGen       uint64
-	pairCtx       context.Context
-	pairCancel    context.CancelFunc
-	proxies       map[*Proxy]struct{}
-	relay         string
-	signer        ssh.Signer
-	privateKeyPEM string
-	hostKey       ssh.HostKeyCallback
-	hostKeyPin    string
-	hostKeyLine   string
-	dialer        *exitdial.Dialer
-	nodePool      *exitdial.NodePool
-	status        Status
-	nodes         []Node
+	mu             sync.RWMutex
+	closed         bool
+	paired         bool
+	authGen        uint64
+	pairCtx        context.Context
+	pairCancel     context.CancelFunc
+	proxies        map[*Proxy]struct{}
+	relay          string
+	signer         ssh.Signer
+	privateKeyPEM  string
+	hostKey        ssh.HostKeyCallback
+	hostKeyPin     string
+	hostKeyLine    string
+	degradedRelays *exitdial.DegradedRelayTracker
+	dialer         *exitdial.Dialer
+	nodePool       *exitdial.NodePool
+	status         Status
+	nodes          []Node
 
 	// Unexported test seams; production defaults are wired in Open.
 	roomInfoFn          func(ctx context.Context, cfg relayssh.RelayClientConfig) ([]byte, string, error)
@@ -290,6 +291,7 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 		pairCtx:            pairCtx,
 		pairCancel:         pairCancel,
 		proxies:            make(map[*Proxy]struct{}),
+		degradedRelays:     exitdial.NewDegradedRelayTracker(0),
 		relay:              relay,
 		signer:             signer,
 		privateKeyPEM:      privateKeyPEM,
@@ -330,6 +332,7 @@ func (c *Client) newDialer(relay string, signer ssh.Signer, hostKey ssh.HostKeyC
 		Resolver:        c.resolver,
 		ResolveDirect:   c.resolveDirect,
 		OnBypassIP:      c.onBypassIP,
+		DegradedRelays:  c.degradedRelays,
 		Log:             c.logOut,
 	})
 }
@@ -521,6 +524,8 @@ func (c *Client) NotifyNetworkChange() {
 	}
 	if d != nil {
 		d.ClearDegraded()
+	} else {
+		c.degradedRelays.Clear()
 	}
 	for _, p := range proxies {
 		p.resetExit()
@@ -535,6 +540,8 @@ func (c *Client) ClearExitDegraded() {
 	c.mu.RUnlock()
 	if d != nil {
 		d.ClearDegraded()
+	} else {
+		c.degradedRelays.Clear()
 	}
 }
 

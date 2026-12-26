@@ -3,10 +3,11 @@ package exitdial
 import (
 	"net/netip"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"tunn.sh/internal/exit"
 )
 
 // DefaultDegradedIPTTL is how long a direct exit peer IP is skipped after
@@ -15,7 +16,7 @@ const DefaultDegradedIPTTL = 3 * time.Minute
 
 // DefaultDegradedRelayTTL is how long a degraded peer/amp relay name is
 // excluded after sustained degradation on an exit session.
-const DefaultDegradedRelayTTL = 3 * time.Minute
+const DefaultDegradedRelayTTL = exit.DefaultDegradedRelayTTL
 
 // DegradedIPTracker remembers per-target direct exit peer IPs whose QUIC
 // transport exhausted source-port hopping, so subsequent redials skip all
@@ -140,117 +141,13 @@ func (t *DegradedIPTracker) ClearTarget(target string) {
 	t.mu.Unlock()
 }
 
-// DegradedRelayTracker remembers per-target peer/amp relay names that suffered
-// sustained degradation, so subsequent lateral probes and redials pass them in
-// RelayReq.Exclude for a bounded per-relay TTL.
-type DegradedRelayTracker struct {
-	ttl time.Duration
-	now func() time.Time
-
-	mu      sync.Mutex
-	entries map[string]map[string]time.Time
-}
+// DegradedRelayTracker is an alias for exit.DegradedRelayTracker so
+// exit.Client, Dialer, and AutoMigrateOnConnected share a single degraded-relay
+// ledger.
+type DegradedRelayTracker = exit.DegradedRelayTracker
 
 // NewDegradedRelayTracker constructs a DegradedRelayTracker with the given TTL
 // (defaults to DefaultDegradedRelayTTL when ttl <= 0).
 func NewDegradedRelayTracker(ttl time.Duration) *DegradedRelayTracker {
-	if ttl <= 0 {
-		ttl = DefaultDegradedRelayTTL
-	}
-	return &DegradedRelayTracker{
-		ttl:     ttl,
-		now:     time.Now,
-		entries: make(map[string]map[string]time.Time),
-	}
-}
-
-func (t *DegradedRelayTracker) nowTime() time.Time {
-	if t != nil && t.now != nil {
-		return t.now()
-	}
-	return time.Now()
-}
-
-// Mark records relayName as degraded for target until TTL elapses.
-func (t *DegradedRelayTracker) Mark(target, relayName string) {
-	if t == nil {
-		return
-	}
-	key := normalizeDegradedTarget(target)
-	name := strings.TrimSpace(relayName)
-	if key == "" || name == "" {
-		return
-	}
-	ttl := t.ttl
-	if ttl <= 0 {
-		ttl = DefaultDegradedRelayTTL
-	}
-	t.mu.Lock()
-	if t.entries == nil {
-		t.entries = make(map[string]map[string]time.Time)
-	}
-	relays := t.entries[key]
-	if relays == nil {
-		relays = make(map[string]time.Time)
-		t.entries[key] = relays
-	}
-	relays[name] = t.nowTime().Add(ttl)
-	t.mu.Unlock()
-}
-
-// Excluded returns all currently active (non-expired) degraded relay names for
-// target, sorted deterministically. Returns nil when none are active.
-func (t *DegradedRelayTracker) Excluded(target string) []string {
-	if t == nil {
-		return nil
-	}
-	key := normalizeDegradedTarget(target)
-	if key == "" {
-		return nil
-	}
-	now := t.nowTime()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	relays := t.entries[key]
-	if len(relays) == 0 {
-		return nil
-	}
-	var out []string
-	for name, exp := range relays {
-		if !now.Before(exp) {
-			delete(relays, name)
-			continue
-		}
-		out = append(out, name)
-	}
-	if len(relays) == 0 {
-		delete(t.entries, key)
-		return nil
-	}
-	sort.Strings(out)
-	return out
-}
-
-// Clear drops all tracked degraded peer relays across all targets.
-func (t *DegradedRelayTracker) Clear() {
-	if t == nil {
-		return
-	}
-	t.mu.Lock()
-	clear(t.entries)
-	t.mu.Unlock()
-}
-
-// ClearTarget drops all tracked degraded peer relays for target.
-func (t *DegradedRelayTracker) ClearTarget(target string) {
-	if t == nil {
-		return
-	}
-	key := normalizeDegradedTarget(target)
-	if key == "" {
-		return
-	}
-	t.mu.Lock()
-	delete(t.entries, key)
-	t.mu.Unlock()
+	return exit.NewDegradedRelayTracker(ttl)
 }

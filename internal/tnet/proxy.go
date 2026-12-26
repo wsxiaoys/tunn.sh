@@ -111,15 +111,15 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 	}
 
 	srv, err := socks.Start(socks.Config{
-		Log:                     logOut,
-		Nodes:                   nodes,
-		Dialer:                  &clientNodeDialer{c: c},
-		ExitDial:                c.DialExit,
-		ExitPeerRelayDial:       c.DialExitPeerRelay,
-		ExitDirectDial:          c.DialExitDirect,
-		OnExitReset:             c.ClearExitDegraded,
-		OnExitPeerRelayDegraded: c.MarkPeerRelayDegraded,
-		NoAuth:                  true,
+		Log:                logOut,
+		Nodes:              nodes,
+		Dialer:             &clientNodeDialer{c: c},
+		ExitDial:           c.DialExit,
+		ExitPeerRelayDial:  c.DialExitPeerRelay,
+		ExitDirectDial:     c.DialExitDirect,
+		ExitDegradedRelays: c.degradedRelays,
+		OnExitReset:        c.ClearExitDegraded,
+		NoAuth:             true,
 	})
 	if err != nil {
 		return nil, err
