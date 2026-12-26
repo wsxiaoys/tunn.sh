@@ -7,9 +7,9 @@ import type {
 } from "../api";
 import { normalizePingKey } from "../store";
 import {
+  aggregateDialSessions,
+  aggregateInboundSessions,
   formatExitPathHeadline,
-  formatInboundBadge,
-  formatRouteBadge,
   formatUptime,
 } from "../utils";
 import { IsoTopologyMap, buildTopoNodeList } from "./IsoTopologyMap";
@@ -94,16 +94,30 @@ export function TopologyView({
   const inspectedPing = inspectedKey ? pingResults[inspectedKey] : undefined;
   const inspectedBusy = Boolean(inspectedKey && pingBusyTargets[inspectedKey]);
   const inspectedErr = inspectedKey ? pingErrors[inspectedKey] : "";
-  const inspectedSessions = inspected
-    ? sessions.filter(
-        (s) => (s.target || "").toLowerCase() === inspected.name.toLowerCase(),
-      )
-    : [];
-  const inspectedInbound = inspected
-    ? inboundSessions.filter(
-        (s) => (s.peer || "").toLowerCase() === inspected.name.toLowerCase(),
-      )
-    : [];
+  const inspectedDialBadges = useMemo(
+    () =>
+      inspected
+        ? aggregateDialSessions(
+            sessions.filter(
+              (s) =>
+                (s.target || "").toLowerCase() === inspected.name.toLowerCase(),
+            ),
+          )
+        : [],
+    [inspected, sessions],
+  );
+  const inspectedInboundBadges = useMemo(
+    () =>
+      inspected
+        ? aggregateInboundSessions(
+            inboundSessions.filter(
+              (s) =>
+                (s.peer || "").toLowerCase() === inspected.name.toLowerCase(),
+            ),
+          )
+        : [],
+    [inspected, inboundSessions],
+  );
 
   // KPI computations
   const deviceRunning = Boolean(status?.device?.running);
@@ -324,15 +338,22 @@ export function TopologyView({
                 {inspected.relay && (
                   <span className="pill pill-signal">Exit Capable</span>
                 )}
-                {inspectedSessions.map((s) => (
-                  <span className="pill pill-info" key={s.pid}>
-                    {formatRouteBadge(s.route, s.amp)}
-                    {s.rtt_ms ? ` · ${s.rtt_ms}ms` : ""}
+                {inspectedDialBadges.map((g) => (
+                  <span
+                    className="pill pill-info"
+                    key={`out-${g.key}`}
+                    title={g.title}
+                  >
+                    {g.text}
                   </span>
                 ))}
-                {inspectedInbound.map((s) => (
-                  <span className="pill pill-ok" key={s.id}>
-                    {formatInboundBadge(s.service, s.route)}
+                {inspectedInboundBadges.map((g) => (
+                  <span
+                    className="pill pill-ok"
+                    key={`in-${g.key}`}
+                    title={g.title}
+                  >
+                    {g.text}
                   </span>
                 ))}
               </div>

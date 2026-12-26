@@ -1462,6 +1462,143 @@ describe("tunn up React control room", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("aggregates duplicate outbound and inbound session badges in Inspector with ×N counts and tooltips", () => {
+    const status = makeStatus({
+      exit: { enabled: false },
+      device: {
+        sessions: [
+          {
+            pid: 1001,
+            target: "alpha",
+            port: "22",
+            route: "direct-wan",
+            rtt_ms: 284,
+            started_at: "2026-04-01T10:00:00Z",
+            updated_at: "2026-04-01T10:00:01Z",
+          },
+          {
+            pid: 1002,
+            target: "alpha",
+            port: "22",
+            route: "direct-wan",
+            rtt_ms: 283,
+            started_at: "2026-04-01T10:01:00Z",
+            updated_at: "2026-04-01T10:01:01Z",
+          },
+          {
+            pid: 1003,
+            target: "alpha",
+            port: "22",
+            route: "peer-relay",
+            amp: true,
+            rtt_ms: 0,
+            started_at: "2026-04-01T10:02:00Z",
+            updated_at: "2026-04-01T10:02:01Z",
+          },
+          {
+            pid: 1004,
+            target: "alpha",
+            port: "22",
+            route: "peer-relay",
+            amp: true,
+            rtt_ms: 139,
+            started_at: "2026-04-01T10:03:00Z",
+            updated_at: "2026-04-01T10:03:01Z",
+          },
+          {
+            pid: 1005,
+            target: "alpha",
+            port: "22",
+            route: "relay",
+            started_at: "2026-04-01T10:04:00Z",
+            updated_at: "2026-04-01T10:04:01Z",
+          },
+          {
+            pid: 1006,
+            target: "alpha",
+            port: "22",
+            route: "relay",
+            rtt_ms: 0,
+            started_at: "2026-04-01T10:05:00Z",
+            updated_at: "2026-04-01T10:05:01Z",
+          },
+          {
+            pid: 1007,
+            target: "alpha",
+            port: "22",
+            route: "relay",
+            started_at: "2026-04-01T10:06:00Z",
+            updated_at: "2026-04-01T10:06:01Z",
+          },
+        ],
+      },
+      status: {
+        inbound_sessions: [
+          ...Array.from({ length: 5 }, (_, i) => ({
+            id: `ssh-${i + 1}`,
+            service: "ssh",
+            peer: "alpha",
+            peer_kind: "node",
+            route: "direct-wan",
+            started_at: "2026-04-01T10:06:00Z",
+            updated_at: "2026-04-01T10:06:00Z",
+          })),
+          {
+            id: "exit-1",
+            service: "exit",
+            peer: "alpha",
+            peer_kind: "node",
+            route: "peer-relay",
+            started_at: "2026-04-01T10:05:00Z",
+            updated_at: "2026-04-01T10:05:00Z",
+          },
+        ],
+      },
+    });
+
+    const { container } = render(
+      <TopologyView
+        status={status}
+        exitData={status.device.exit ?? null}
+        pingResults={{}}
+        pingBusyTargets={{}}
+        pingErrors={{}}
+        onPingNode={() => {}}
+      />,
+    );
+
+    // Header pill still shows total raw counts
+    expect(screen.getByText("7 out · 6 in")).toBeInTheDocument();
+
+    const inspector = container.querySelector("#topo-inspector")!;
+    const outPills = Array.from(inspector.querySelectorAll(".pill.pill-info"));
+    expect(outPills.map((el) => el.textContent)).toEqual([
+      "SSH · DIRECT ×2 · 283ms",
+      "SSH · AMP ×2 · 139ms",
+      "SSH · RELAY ×3",
+    ]);
+    expect(outPills[0].getAttribute("title")).toContain("2 outbound sessions");
+    expect(outPills[0].getAttribute("title")).toContain("283–284ms");
+    expect(outPills[0].getAttribute("title")).toContain("PID 1001 (284ms)");
+    expect(outPills[0].getAttribute("title")).toContain("PID 1002 (283ms)");
+    expect(outPills[1].getAttribute("title")).toContain("RTT 139ms");
+    expect(outPills[2].getAttribute("title")).toContain("3 outbound sessions");
+
+    const inPills = Array.from(inspector.querySelectorAll(".pill.pill-ok"));
+    expect(inPills.map((el) => el.textContent)).toEqual([
+      "IN · SSH · DIRECT WAN ×5",
+      "IN · EXIT · PEER RELAY",
+    ]);
+    expect(inPills[0]).toHaveAttribute(
+      "title",
+      "5 inbound SSH sessions (direct-wan)",
+    );
+    expect(inPills[1]).toHaveAttribute(
+      "title",
+      "1 inbound EXIT session (peer-relay)",
+    );
+  });
+
   it("renders Node tab live logs (source=node) without WebUI lifecycle buttons", async () => {
     window.history.replaceState({}, "", "/#node");
 

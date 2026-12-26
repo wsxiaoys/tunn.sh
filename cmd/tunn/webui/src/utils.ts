@@ -1,3 +1,5 @@
+import type { DialSessionRecord, InboundSessionRecord } from "./api";
+
 export const MAX_VISIBLE_INTERFACES = 5;
 export const COPY_FEEDBACK_MS = 1400;
 export const STATUS_POLL_MS = 3000;
@@ -183,4 +185,146 @@ export function formatInboundBadge(service?: string, route?: string): string {
       break;
   }
   return `IN · ${svc} · ${rt}`;
+}
+
+const MAX_TOOLTIP_SESSIONS = 6;
+
+function isPositiveRtt(rtt?: number): rtt is number {
+  return typeof rtt === "number" && Number.isFinite(rtt) && rtt > 0;
+}
+
+export interface AggregatedDialSession {
+  key: string;
+  label: string;
+  count: number;
+  rttMs?: number;
+  minRttMs?: number;
+  maxRttMs?: number;
+  text: string;
+  title: string;
+}
+
+export function aggregateDialSessions(
+  sessions: DialSessionRecord[],
+): AggregatedDialSession[] {
+  const groups = new Map<
+    string,
+    {
+      label: string;
+      sessions: DialSessionRecord[];
+      minRttMs?: number;
+      maxRttMs?: number;
+    }
+  >();
+
+  for (const s of sessions) {
+    const label = formatRouteBadge(s.route, s.amp);
+    let group = groups.get(label);
+    if (!group) {
+      group = { label, sessions: [] };
+      groups.set(label, group);
+    }
+    group.sessions.push(s);
+    if (isPositiveRtt(s.rtt_ms)) {
+      group.minRttMs =
+        group.minRttMs === undefined
+          ? s.rtt_ms
+          : Math.min(group.minRttMs, s.rtt_ms);
+      group.maxRttMs =
+        group.maxRttMs === undefined
+          ? s.rtt_ms
+          : Math.max(group.maxRttMs, s.rtt_ms);
+    }
+  }
+
+  return Array.from(groups.values()).map((g) => {
+    const count = g.sessions.length;
+    const rttMs = g.minRttMs;
+    const countSuffix = count > 1 ? ` \u00d7${count}` : "";
+    const rttSuffix = rttMs !== undefined ? ` · ${rttMs}ms` : "";
+    const text = `${g.label}${countSuffix}${rttSuffix}`;
+
+    const parts: string[] = [
+      `${count} outbound ${count === 1 ? "session" : "sessions"} (${g.label})`,
+    ];
+    if (g.minRttMs !== undefined) {
+      if (g.maxRttMs !== undefined && g.maxRttMs !== g.minRttMs) {
+        parts.push(`RTT ${g.minRttMs}\u2013${g.maxRttMs}ms`);
+      } else if (count > 1) {
+        parts.push(`RTT ${g.minRttMs}ms`);
+      }
+    }
+
+    const details = g.sessions.slice(0, MAX_TOOLTIP_SESSIONS).map((s) => {
+      const pidLabel = `PID ${s.pid}`;
+      return isPositiveRtt(s.rtt_ms) ? `${pidLabel} (${s.rtt_ms}ms)` : pidLabel;
+    });
+    const remaining = count - details.length;
+    if (remaining > 0) {
+      details.push(`+${remaining} more`);
+    }
+    if (details.length > 0) {
+      parts.push(details.join(", "));
+    }
+
+    return {
+      key: g.label,
+      label: g.label,
+      count,
+      rttMs,
+      minRttMs: g.minRttMs,
+      maxRttMs: g.maxRttMs,
+      text,
+      title: parts.join(" · "),
+    };
+  });
+}
+
+export interface AggregatedInboundSession {
+  key: string;
+  label: string;
+  count: number;
+  text: string;
+  title: string;
+}
+
+export function aggregateInboundSessions(
+  sessions: InboundSessionRecord[],
+): AggregatedInboundSession[] {
+  const groups = new Map<
+    string,
+    {
+      label: string;
+      service: string;
+      route: string;
+      count: number;
+    }
+  >();
+
+  for (const s of sessions) {
+    const label = formatInboundBadge(s.service, s.route);
+    const existing = groups.get(label);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      groups.set(label, {
+        label,
+        service: (s.service || "ssh").toUpperCase(),
+        route: s.route || "active",
+        count: 1,
+      });
+    }
+  }
+
+  return Array.from(groups.values()).map((g) => {
+    const text = g.count > 1 ? `${g.label} \u00d7${g.count}` : g.label;
+    const title = `${g.count} inbound ${g.service} ${g.count === 1 ? "session" : "sessions"} (${g.route})`;
+    return {
+      key: g.label,
+      label: g.label,
+      count: g.count,
+      text,
+      title,
+    };
+  });
 }
