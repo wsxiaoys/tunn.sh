@@ -139,7 +139,7 @@ void main() {
     await settle(tester);
     expect(backend.starts, isEmpty);
 
-    // Opening the Web Hub sheet does NOT start the proxy.
+    // Opening the Room Web section does NOT start the proxy.
     await openWebSection(tester);
     expect(backend.starts, isEmpty);
     expect(proxy.isRunning, isFalse);
@@ -793,6 +793,60 @@ void main() {
         expect(find.byType(BrowserPage), findsNothing);
         expect(find.byType(RoomPage), findsOneWidget);
         expect(find.byType(RoomWebHubView), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'Tabs -> New tab focuses inline address bar when BrowserPage was opened from a Nodes card shortcut (newly mounted RoomWebHubView)',
+      (tester) async {
+        final controller = await readyController();
+
+        await tester.pumpWidget(shell(controller));
+        await settle(tester);
+        await openRoomTab(tester);
+        expect(find.byType(RoomWebHubView), findsNothing);
+
+        // Open BrowserPage from the online node card's globe shortcut while on Nodes.
+        await tester.tap(find.byKey(const ValueKey('room-node-web:laptop')));
+        await settle(tester);
+        await tester.tap(find.text('3000'));
+        await settle(tester);
+        expect(find.byType(BrowserPage), findsOneWidget);
+
+        // Tabs -> New tab mounts RoomWebHubView and focuses the inline URL input.
+        await tester.tap(find.byTooltip('Tabs'));
+        await settle(tester);
+        await tester.tap(find.text('New tab'));
+        await settle(tester);
+        expect(find.byType(BrowserPage), findsNothing);
+        expect(find.byType(RoomPage), findsOneWidget);
+        expect(find.byType(RoomWebHubView), findsOneWidget);
+
+        final inputFinder = find.byKey(
+          const ValueKey('room-web-address-input'),
+        );
+        final addressFocus = tester.widget<TextField>(inputFinder).focusNode!;
+        expect(addressFocus.hasFocus, isTrue);
+
+        // Switching to Inbox tab unfocuses the offstage RoomWebHubView input.
+        await tester.tap(find.byKey(const ValueKey('nav-tab-inbox')));
+        await settle(tester);
+        expect(addressFocus.hasFocus, isFalse);
+        expect(tester.testTextInput.isVisible, isFalse);
+
+        // Return to Room Web, focus input again, then switch to Nodes -> unfocused.
+        await openRoomTab(tester);
+        await tester.tap(inputFinder);
+        await tester.pump();
+        expect(
+          tester.widget<TextField>(inputFinder).focusNode!.hasFocus,
+          isTrue,
+        );
+        expect(tester.testTextInput.isVisible, isTrue);
+        await tester.tap(find.byKey(const ValueKey('room-section-nodes')));
+        await settle(tester);
+        expect(find.byType(RoomWebHubView), findsNothing);
+        expect(tester.testTextInput.isVisible, isFalse);
       },
     );
 

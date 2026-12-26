@@ -100,8 +100,8 @@ class RoomPage extends StatefulWidget {
   /// screen. The shell tears down live sessions and browser tabs first.
   final VoidCallback onDisconnect;
 
-  /// Optional controlled Room section (`Nodes` vs `Agents`) paired with
-  /// [onSectionChanged]. Falls back to local state starting on
+  /// Optional controlled Room section (`Nodes`, `Agents`, or `Web`) paired
+  /// with [onSectionChanged]. Falls back to local state starting on
   /// [RoomSection.nodes] when omitted.
   final RoomSection? section;
 
@@ -125,6 +125,9 @@ class _RoomPageState extends State<RoomPage> {
 
   void _selectSection(RoomSection next) {
     if (_effectiveSection == next) return;
+    if (_effectiveSection == RoomSection.web) {
+      FocusManager.instance.primaryFocus?.unfocus();
+    }
     if (widget.onSectionChanged != null) {
       widget.onSectionChanged!(next);
     } else {
@@ -163,6 +166,10 @@ class _RoomPageState extends State<RoomPage> {
   @override
   void didUpdateWidget(covariant RoomPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if ((oldWidget.section ?? _section) == RoomSection.web &&
+        _effectiveSection != RoomSection.web) {
+      FocusManager.instance.primaryFocus?.unfocus();
+    }
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.removeListener(_onControllerChanged);
       widget.controller.addListener(_onControllerChanged);

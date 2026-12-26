@@ -37,7 +37,10 @@ extension _AppShellPages on _AppShellState {
                 workspace: _browserWorkspace,
                 onOpenBrowser: () => unawaited(_openBrowser()),
                 onOpenDiagnostics: () => unawaited(_openNetworkDiagnostics()),
-                focusAddress: _navigationCoordinator.pendingBrowserHubFocus,
+                isActive: selectedTab == 1,
+                focusAddress:
+                    selectedTab == 1 &&
+                    _navigationCoordinator.pendingBrowserHubFocus,
                 onFocusAddressConsumed:
                     _navigationCoordinator.consumeBrowserHubFocus,
               ),

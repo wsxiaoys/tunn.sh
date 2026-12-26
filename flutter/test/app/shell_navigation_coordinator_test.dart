@@ -474,6 +474,29 @@ void main() {
       expect(harness.popToRootCalls(), 2);
     });
 
+    test('leaving Room Web section or Room tab clears pendingBrowserHubFocus', () async {
+      final harness = await createCoordinator();
+      final coordinator = harness.coordinator;
+
+      coordinator.exitBrowserToHub(focusAddress: true);
+      expect(coordinator.pendingBrowserHubFocus, isTrue);
+
+      coordinator.setRoomSection(RoomSection.nodes);
+      expect(coordinator.pendingBrowserHubFocus, isFalse);
+
+      coordinator.exitBrowserToHub(focusAddress: true);
+      expect(coordinator.pendingBrowserHubFocus, isTrue);
+
+      coordinator.selectTab(0);
+      expect(coordinator.pendingBrowserHubFocus, isFalse);
+
+      coordinator.exitBrowserToHub(focusAddress: true);
+      expect(coordinator.pendingBrowserHubFocus, isTrue);
+
+      coordinator.navigateToInboxTab();
+      expect(coordinator.pendingBrowserHubFocus, isFalse);
+    });
+
     test('navigateToInboxTab resets filter from another tab, on tab 0, via alert overflow, and via push tap fallback', () async {
       final harness = await createCoordinator();
       final coordinator = harness.coordinator;

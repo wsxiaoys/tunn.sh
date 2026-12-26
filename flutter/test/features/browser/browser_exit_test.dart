@@ -890,7 +890,7 @@ void main() {
     });
   });
 
-  group('BrowserHubSheet exit badge', () {
+  group('RoomWebHubView exit badge', () {
     testWidgets(
       'shows direct/active icon in URL bar, updates workspace, and survives dismiss',
       (tester) async {

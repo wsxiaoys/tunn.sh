@@ -202,7 +202,7 @@ void main() {
   );
 
   testWidgets(
-    'BrowserHubSheet URL bar exit pill continues to open shared NetworkSheet',
+    'RoomWebHubView URL bar exit pill continues to open shared NetworkSheet',
     (tester) async {
       final client = FakeRoomClient(
         info: const RoomInfo(room: 'ab12', self: 'test-user', nodes: roomNodes),

@@ -17,6 +17,7 @@ class RoomWebHubView extends StatefulWidget {
     required this.workspace,
     required this.onOpenBrowser,
     this.onOpenDiagnostics,
+    this.isActive = true,
     this.focusAddress = false,
     this.onFocusAddressConsumed,
     super.key,
@@ -26,8 +27,14 @@ class RoomWebHubView extends StatefulWidget {
   final VoidCallback onOpenBrowser;
   final VoidCallback? onOpenDiagnostics;
 
-  /// When true, focuses the address bar on the next frame and invokes
-  /// [onFocusAddressConsumed].
+  /// Whether this view is currently visible in its parent shell (e.g. `false`
+  /// while another root tab is active inside an `IndexedStack`). Transitioning
+  /// to `false` dismisses any active address-bar focus so the soft keyboard
+  /// does not linger over non-input views.
+  final bool isActive;
+
+  /// When true (and [isActive] is true), focuses the address bar on the next
+  /// frame and invokes [onFocusAddressConsumed].
   final bool focusAddress;
   final VoidCallback? onFocusAddressConsumed;
 
@@ -38,6 +45,7 @@ class RoomWebHubView extends StatefulWidget {
 class _RoomWebHubViewState extends State<RoomWebHubView> {
   final TextEditingController _addressController = TextEditingController();
   final FocusNode _addressFocus = FocusNode();
+  bool _focusScheduled = false;
 
   @override
   void initState() {
@@ -48,15 +56,21 @@ class _RoomWebHubViewState extends State<RoomWebHubView> {
   @override
   void didUpdateWidget(covariant RoomWebHubView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.focusAddress && !oldWidget.focusAddress) {
+    if (oldWidget.isActive && !widget.isActive) {
+      _addressFocus.unfocus();
+    } else if (widget.isActive &&
+        widget.focusAddress &&
+        (!oldWidget.focusAddress || !oldWidget.isActive)) {
       _maybeScheduleFocus();
     }
   }
 
   void _maybeScheduleFocus() {
-    if (!widget.focusAddress) return;
+    if (!widget.isActive || !widget.focusAddress || _focusScheduled) return;
+    _focusScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
+      _focusScheduled = false;
+      if (!mounted || !widget.isActive) return;
       widget.onFocusAddressConsumed?.call();
       _addressFocus.requestFocus();
     });
@@ -84,6 +98,7 @@ class _RoomWebHubViewState extends State<RoomWebHubView> {
   }
 
   void _openTab(BrowserTab tab) {
+    _addressFocus.unfocus();
     widget.workspace.switchTab(tab.id);
     widget.onOpenBrowser();
   }
@@ -103,6 +118,7 @@ class _RoomWebHubViewState extends State<RoomWebHubView> {
   }
 
   void _openBookmark(BrowserBookmark bookmark) {
+    _addressFocus.unfocus();
     final target = _normalizeForMatch(bookmark.url);
     for (final tab in widget.workspace.tabs) {
       if (_normalizeForMatch(tab.url) == target) {
@@ -117,15 +133,19 @@ class _RoomWebHubViewState extends State<RoomWebHubView> {
   }
 
   void _openRecent(String url) {
+    _addressFocus.unfocus();
     unawaited(widget.workspace.openUrl(url, inNewTab: true));
     widget.onOpenBrowser();
   }
 
-  Future<void> _openExitSheet() => showWorkspaceNetworkSheet(
-    context,
-    workspace: widget.workspace,
-    onOpenDiagnostics: widget.onOpenDiagnostics,
-  );
+  Future<void> _openExitSheet() {
+    _addressFocus.unfocus();
+    return showWorkspaceNetworkSheet(
+      context,
+      workspace: widget.workspace,
+      onOpenDiagnostics: widget.onOpenDiagnostics,
+    );
+  }
 
   @override
   Widget build(BuildContext context) {

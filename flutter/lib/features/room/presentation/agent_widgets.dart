@@ -327,7 +327,7 @@ class AgentListRow extends StatelessWidget {
 enum RoomMenuAction { network, appearance, feedback, disconnect }
 
 /// Shared AppBar actions (Refresh + Network / Appearance / Send feedback /
-/// Disconnect menu) for the Room, Inbox, and Browser tabs.
+/// Disconnect menu) for the Room and Inbox tabs.
 ///
 /// Pass [bodyOwnsInitialLoading] = true when the tab renders a full-surface
 /// loading overlay while `controller.room == null`, so the AppBar refresh
