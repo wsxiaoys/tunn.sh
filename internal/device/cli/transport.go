@@ -93,7 +93,10 @@ type Transport struct {
 	stderrSeen       chan struct{}
 }
 
-var _ link.RelayTransport = (*Transport)(nil)
+var (
+	_ link.RelayTransport       = (*Transport)(nil)
+	_ link.RelayStreamTransport = (*Transport)(nil)
+)
 
 // NewTransport builds the desktop transport from cfg. It performs zero network
 // I/O; :22 vs :443 ProxyCommand resolution happens lazily on first relay use
@@ -257,22 +260,67 @@ func (p *signalRelayPunch) Close() error {
 	return nil
 }
 
-// Relay runs the in-room peer-relay signaling over the warm `_signal` proxy.
-func (t *Transport) Relay(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
+// RelayStream runs peer-relay / AMP signaling over the warm `_signal` proxy,
+// invoking onOffer for each offer as it streams in from the relay.
+func (t *Transport) RelayStream(ctx context.Context, req link.RelayReq, onOffer func(link.RelayOffer) bool) (link.RelayResp, error) {
 	ctx, cancel := context.WithTimeout(ctx, link.RelaySignalTimeout)
 	defer cancel()
-	resp, err := t.signal.request(ctx, t.relay, proto.SignalOpRelay, t.target, req)
+	var (
+		term    link.RelayResp
+		appErr  error
+		stopped bool
+	)
+	err := t.signal.requestStream(ctx, t.relay, proto.SignalOpRelay, t.target, req, func(resp proto.SignalResp) bool {
+		if !resp.OK {
+			appErr = link.NewSignalError(resp.Code, resp.Error)
+			return false
+		}
+		var frame link.RelayResp
+		if err := json.Unmarshal(resp.Payload, &frame); err != nil {
+			appErr = fmt.Errorf("relay: %w", err)
+			return false
+		}
+		if len(frame.Relays) > 0 && onOffer != nil {
+			for _, off := range frame.Relays {
+				if !onOffer(off) {
+					stopped = true
+					return false
+				}
+			}
+		}
+		if !resp.More {
+			term = frame
+		}
+		return true
+	})
+	if appErr != nil {
+		return link.RelayResp{}, appErr
+	}
 	if err != nil {
 		return link.RelayResp{}, err
 	}
-	if !resp.OK {
-		return link.RelayResp{}, link.NewSignalError(resp.Code, resp.Error)
+	if stopped {
+		return link.RelayResp{OK: true}, nil
 	}
-	var out link.RelayResp
-	if err := json.Unmarshal(resp.Payload, &out); err != nil {
-		return link.RelayResp{}, fmt.Errorf("relay: %w", err)
+	return term, nil
+}
+
+// Relay runs peer-relay / AMP signaling over the warm `_signal` proxy,
+// aggregating all streamed offers until the terminal response.
+func (t *Transport) Relay(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
+	var offers []link.RelayOffer
+	term, err := t.RelayStream(ctx, req, func(off link.RelayOffer) bool {
+		offers = append(offers, off)
+		return true
+	})
+	if err != nil {
+		return link.RelayResp{}, err
 	}
-	return out, nil
+	if len(offers) > 0 {
+		term.OK = true
+		term.Relays = offers
+	}
+	return term, nil
 }
 
 // DialRelay starts the relay fallback (`ssh -W`) and blocks until the path is

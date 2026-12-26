@@ -23,8 +23,8 @@ import (
 	"tunn.sh/internal/x/link"
 )
 
-// maxRelays is how many in-room relays the server signals in parallel: the
-// caller races them and keeps the first that works.
+// maxRelays is how many in-room relays (and how many external AMP relays) the
+// server arms in parallel: the caller races them and keeps the first that works.
 const maxRelays = 2
 
 const (
@@ -42,37 +42,14 @@ const (
 // shorten it.
 var relayTimeout = 5 * time.Second
 
-// relayMergeWindow is how long setupRelays keeps collecting offers after the
-// first relay confirms, so another relay that is nearly ready is folded in
-// without ever making the caller wait on a slow one. It is a variable so a
-// test can shorten it.
-var relayMergeWindow = 80 * time.Millisecond
-
 // externalRelayTimeout bounds the upstream POST /v1/amp query for amp relays,
-// covering a cold edge→svc connection plus one TCP retransmit. It is a
+// covering a cold edge->svc connection plus one TCP retransmit. It is a
 // variable so a test can shorten it.
 var externalRelayTimeout = 2 * time.Second
 
 // externalRelayMaxBody caps the response body read from an exec upstream's
 // amp query.
 const externalRelayMaxBody = 16 << 10
-
-// maxAmpNegCacheTTL caps the negative-cache duration honoured from an amp
-// upstream's cache_ttl_sec response field.
-const maxAmpNegCacheTTL = 300 * time.Second
-
-// maxAmpNegCacheEntries bounds the size of Server.ampNegCache so a flood of
-// rooms cannot grow the negative-cache map without limit.
-const maxAmpNegCacheEntries = 4096
-
-// ampNow returns the current time for amp negative-cache expiry checks. It is
-// a variable so tests can advance time without sleeping.
-var ampNow = time.Now
-
-type ampNegCacheKey struct {
-	upstream string
-	roomID   string
-}
 
 type ampCaller struct {
 	PublicIP   string           `json:"public_ip"`
@@ -103,8 +80,7 @@ type externalRelay struct {
 }
 
 type ampResponse struct {
-	Relays      []externalRelay `json:"relays"`
-	CacheTTLSec int             `json:"cache_ttl_sec,omitempty"`
+	Relays []externalRelay `json:"relays"`
 }
 
 // clientIP is the observed TCP source IP of a connection, as a bare unmapped
@@ -168,22 +144,6 @@ func (s *Server) relayTarget(ctx context.Context, caller, arg string) (*mesh.Tar
 	return t, nil
 }
 
-// relaySignal runs the in-room peer-relay signaling for a caller's target over
-// the multiplexed `signal` stream: it authorizes the caller, picks up to
-// maxRelays in-room relays and signals each relay R and the target B over
-// StreamRelay in parallel, answering with one RelayResp naming the relays the
-// caller may race (or a "no peer relay available" error after a single round
-// trip). ip is the caller's observed source IP (the proximity anchor in a relay
-// pick).
-func (s *Server) relaySignal(ctx context.Context, caller, ip, arg string, req link.RelayReq) (link.RelayResp, error) {
-	t, err := s.relayTarget(ctx, caller, arg)
-	if err != nil {
-		return link.RelayResp{}, err
-	}
-	_, host, _ := resolveTarget(arg)
-	return s.relayOffers(ctx, caller, ip, host, t, req), nil
-}
-
 const (
 	// maxRelayExclude caps how many unique relay names a caller may pass in
 	// RelayReq.Exclude so an untrusted caller cannot inflate allocations or
@@ -193,56 +153,83 @@ const (
 	maxRelayExcludeNameLen = 128
 )
 
-func cleanExclude(in []string) []string {
-	if len(in) == 0 {
-		return nil
-	}
-	capHint := min(len(in), maxRelayExclude)
-	seen := make(map[string]struct{}, capHint)
-	out := make([]string, 0, capHint)
-	for _, name := range in {
-		name = strings.TrimSpace(name)
-		if name == "" || len(name) > maxRelayExcludeNameLen {
-			continue
-		}
-		key := strings.ToLower(name)
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		seen[key] = struct{}{}
-		out = append(out, name)
-		if len(out) >= maxRelayExclude {
-			break
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
+func cleanExclude(in []string) ([]string, map[string]struct{}) {
+	return mesh.NormalizeRelayExclude(in, maxRelayExclude, maxRelayExcludeNameLen)
 }
 
-// relayOffers picks the in-room relays for a resolved target and arms them,
-// merging any amp relays returned by exec upstreams advertising ExecCapAmp.
-func (s *Server) relayOffers(ctx context.Context, caller, ip, hostB string, t *mesh.Target, req link.RelayReq) link.RelayResp {
-	exclude := cleanExclude(req.Exclude)
+// relaySignalStream authorizes caller against arg, runs all picked in-room
+// peer-relay setups and all ExecCapAmp upstream POST /v1/amp queries
+// concurrently, emits each ready offer immediately as a More:true frame, and
+// finishes with a terminal More:false frame.
+func (s *Server) relaySignalStream(ctx context.Context, caller, ip, arg string, req link.RelayReq, reqID uint64, emit func(proto.SignalResp) error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	t, err := s.relayTarget(ctx, caller, arg)
+	if err != nil {
+		_ = emit(proto.SignalResp{ID: reqID, Error: err.Error(), Code: signalErrorCode(err)})
+		return
+	}
+	_, hostB, _ := resolveTarget(arg)
+
+	excludeNames, excludeSet := cleanExclude(req.Exclude)
+	sigTimeout := relayTimeout
+	extTimeout := externalRelayTimeout
+
+	streamCtx, streamCancel := context.WithCancel(ctx)
+	defer streamCancel()
+
 	var (
-		extCh       chan []externalRelay
-		extCtx      context.Context
-		extCancel   context.CancelFunc
-		mergeWindow time.Duration
-		sigTimeout  time.Duration
-		start       time.Time
+		emitMu  sync.Mutex
+		emitted int
 	)
+	emitOffers := func(offers []link.RelayOffer) {
+		if len(offers) == 0 {
+			return
+		}
+		b, err := json.Marshal(link.RelayResp{OK: true, Relays: offers})
+		if err != nil {
+			return
+		}
+		emitMu.Lock()
+		defer emitMu.Unlock()
+		if streamCtx.Err() != nil {
+			return
+		}
+		if err := emit(proto.SignalResp{ID: reqID, OK: true, More: true, Payload: b}); err != nil {
+			streamCancel()
+			return
+		}
+		emitted += len(offers)
+	}
+
+	var wg sync.WaitGroup
+
+	// Pick and arm in-room peer relays (for both SSH and Exit traffic).
+	peers := s.Mesh.PickRelays(t.Room(), caller, t.NodeKey(), ip, req.Candidates, maxRelays, excludeSet)
+	for _, p := range peers {
+		wg.Add(1)
+		go func(p mesh.RelayPeer) {
+			defer wg.Done()
+			offer, ok := s.setupRelay(ctx, streamCtx, caller, hostB, t, p, req.Candidates, sigTimeout)
+			if !ok || streamCtx.Err() != nil {
+				return
+			}
+			emitOffers([]link.RelayOffer{offer})
+		}(p)
+	}
+
+	// Query all configured ExecCapAmp upstreams concurrently without canceling
+	// them when an in-room relay confirms first.
 	if len(s.execUpstreams) > 0 && s.execClient != nil {
 		if nodeName, err := mesh.ParseTarget(hostB); err == nil {
-			now := ampNow()
-			if ampNames := s.ampUpstreamsToQuery(t.Room(), now); len(ampNames) > 0 {
+			if ampNames := s.ampUpstreamsToQuery(); len(ampNames) > 0 {
 				anchors := s.Mesh.RelayAnchors(t.Room(), t.NodeKey(), ip, req.Candidates)
 				ampReq := ampRequest{
 					User:    ExecCapAmp,
 					RoomID:  t.Room(),
 					Exit:    req.Exit,
-					Exclude: exclude,
+					Exclude: excludeNames,
 					From: ampCaller{
 						PublicIP:   anchors.Caller.PublicIP,
 						Region:     anchors.Caller.Region,
@@ -255,183 +242,85 @@ func (s *Server) relayOffers(ctx context.Context, caller, ip, hostB string, t *m
 						Candidates: anchors.Callee.Candidates,
 					},
 				}
-				extTimeout := externalRelayTimeout
-				mergeWindow = relayMergeWindow
-				sigTimeout = relayTimeout
-				baseCtx := ctx
-				if baseCtx == nil {
-					baseCtx = context.Background()
-				}
-				extCtx, extCancel = context.WithTimeout(baseCtx, extTimeout)
-				defer extCancel()
-				start = time.Now()
-				extCh = make(chan []externalRelay, 1)
-				go func() {
-					extCh <- s.queryAmpUpstreams(extCtx, ampNames, ampReq, extTimeout)
-				}()
-			}
-		}
-	}
-
-	var offers []link.RelayOffer
-	if !req.Exit {
-		peers := s.Mesh.PickRelays(t.Room(), caller, t.NodeKey(), ip, req.Candidates, maxRelays, exclude...)
-		offers = s.setupRelays(ctx, caller, hostB, t, peers, req.Candidates)
-	}
-
-	if extCh != nil {
-		var extRelays []externalRelay
-		if len(offers) > 0 {
-			select {
-			case extRelays = <-extCh:
-			default:
-				if rem := mergeWindow - time.Since(start); rem > 0 {
-					timer := time.NewTimer(rem)
-					select {
-					case extRelays = <-extCh:
-					case <-timer.C:
-					case <-extCtx.Done():
+				var (
+					ampMu    sync.Mutex
+					ampSeen  = make(map[string]struct{}, maxRelays)
+					ampCount int
+				)
+				for _, name := range ampNames {
+					upstream := s.execUpstreams[name]
+					if upstream == nil {
+						continue
 					}
-					timer.Stop()
+					wg.Add(1)
+					go func(name string, upstream *ExecUpstream) {
+						defer wg.Done()
+						list := s.queryAmpRelaysTimeout(streamCtx, name, upstream, ampReq, extTimeout)
+						if len(list) == 0 || streamCtx.Err() != nil {
+							return
+						}
+						var accepted []externalRelay
+						ampMu.Lock()
+						for _, r := range list {
+							if ampCount >= maxRelays {
+								break
+							}
+							if len(excludeSet) > 0 {
+								if _, skip := excludeSet[strings.ToLower(strings.TrimSpace(r.Name))]; skip {
+									continue
+								}
+							}
+							addrKey := net.JoinHostPort(strings.ToLower(r.Host), strconv.Itoa(r.Port))
+							if _, dup := ampSeen[addrKey]; dup {
+								continue
+							}
+							ampSeen[addrKey] = struct{}{}
+							ampCount++
+							accepted = append(accepted, r)
+						}
+						ampMu.Unlock()
+						if len(accepted) == 0 || streamCtx.Err() != nil {
+							return
+						}
+						offers := s.setupExternalRelays(ctx, caller, hostB, t, accepted, sigTimeout)
+						emitOffers(offers)
+					}(name, upstream)
 				}
 			}
-		} else {
-			extRelays = <-extCh
-		}
-		if len(extRelays) > 0 {
-			offers = append(offers, s.setupExternalRelays(ctx, caller, hostB, t, extRelays, sigTimeout)...)
 		}
 	}
 
-	if len(offers) == 0 {
-		s.metrics.IncSignal("peer_relay_arm", "no_relay")
-		return link.RelayResp{Error: "no peer relay available", Code: link.ErrCodeNoRelay}
+	wg.Wait()
+
+	if streamCtx.Err() != nil {
+		return
 	}
-	s.metrics.IncSignal("peer_relay_arm", "ok")
-	return link.RelayResp{OK: true, Relays: offers}
+	var term link.RelayResp
+	if emitted == 0 {
+		s.metrics.IncSignal("peer_relay_arm", "no_relay")
+		term = link.RelayResp{Error: "no peer relay available", Code: link.ErrCodeNoRelay}
+	} else {
+		s.metrics.IncSignal("peer_relay_arm", "ok")
+		term = link.RelayResp{OK: true}
+	}
+	b, err := json.Marshal(term)
+	if err != nil {
+		_ = emit(proto.SignalResp{ID: reqID, Error: err.Error()})
+		return
+	}
+	_ = emit(proto.SignalResp{ID: reqID, OK: true, Payload: b})
 }
 
-func (s *Server) ampUpstreamsToQuery(roomID string, now time.Time) []string {
+func (s *Server) ampUpstreamsToQuery() []string {
 	var names []string
 	for name, upstream := range s.execUpstreams {
 		if !upstream.hasCap(ExecCapAmp) {
-			continue
-		}
-		if s.ampNegCached(name, roomID, now) {
 			continue
 		}
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	return names
-}
-
-func (s *Server) ampNegCached(upstreamName, roomID string, now time.Time) bool {
-	s.ampNegCacheMu.Lock()
-	defer s.ampNegCacheMu.Unlock()
-	if len(s.ampNegCache) == 0 {
-		return false
-	}
-	key := ampNegCacheKey{upstream: upstreamName, roomID: roomID}
-	exp, ok := s.ampNegCache[key]
-	if !ok {
-		return false
-	}
-	if now.Before(exp) {
-		return true
-	}
-	delete(s.ampNegCache, key)
-	return false
-}
-
-func (s *Server) setAmpNegCache(upstreamName, roomID string, ttlSec int) {
-	if ttlSec <= 0 {
-		return
-	}
-	if maxSec := int(maxAmpNegCacheTTL / time.Second); ttlSec > maxSec {
-		ttlSec = maxSec
-	}
-	now := ampNow()
-	ttl := time.Duration(ttlSec) * time.Second
-	exp := now.Add(ttl)
-	key := ampNegCacheKey{upstream: upstreamName, roomID: roomID}
-	s.ampNegCacheMu.Lock()
-	defer s.ampNegCacheMu.Unlock()
-	if s.ampNegCache == nil {
-		s.ampNegCache = make(map[ampNegCacheKey]time.Time)
-	}
-	if _, exists := s.ampNegCache[key]; !exists && len(s.ampNegCache) >= maxAmpNegCacheEntries {
-		for k, e := range s.ampNegCache {
-			if !now.Before(e) {
-				delete(s.ampNegCache, k)
-			}
-		}
-		if len(s.ampNegCache) >= maxAmpNegCacheEntries {
-			var (
-				evictKey ampNegCacheKey
-				evictExp time.Time
-				first    = true
-			)
-			for k, e := range s.ampNegCache {
-				if first || e.Before(evictExp) {
-					evictKey = k
-					evictExp = e
-					first = false
-				}
-			}
-			if !first {
-				delete(s.ampNegCache, evictKey)
-			}
-		}
-	}
-	s.ampNegCache[key] = exp
-}
-
-func (s *Server) queryAmpUpstreams(ctx context.Context, names []string, payload ampRequest, timeout time.Duration) []externalRelay {
-	results := make([][]externalRelay, len(names))
-	var wg sync.WaitGroup
-	for i, name := range names {
-		upstream := s.execUpstreams[name]
-		if upstream == nil {
-			continue
-		}
-		wg.Add(1)
-		go func(i int, name string, upstream *ExecUpstream) {
-			defer wg.Done()
-			results[i] = s.queryAmpRelaysTimeout(ctx, name, upstream, payload, timeout)
-		}(i, name, upstream)
-	}
-	wg.Wait()
-
-	var excluded map[string]bool
-	for _, name := range payload.Exclude {
-		if norm := strings.ToLower(strings.TrimSpace(name)); norm != "" {
-			if excluded == nil {
-				excluded = make(map[string]bool, len(payload.Exclude))
-			}
-			excluded[norm] = true
-		}
-	}
-
-	merged := make([]externalRelay, 0, maxRelays)
-	seen := make(map[string]bool, maxRelays)
-	for _, list := range results {
-		for _, r := range list {
-			if len(excluded) > 0 && excluded[strings.ToLower(strings.TrimSpace(r.Name))] {
-				continue
-			}
-			addrKey := net.JoinHostPort(strings.ToLower(r.Host), strconv.Itoa(r.Port))
-			if seen[addrKey] {
-				continue
-			}
-			seen[addrKey] = true
-			merged = append(merged, r)
-			if len(merged) >= maxRelays {
-				return merged
-			}
-		}
-	}
-	return merged
 }
 
 func (s *Server) queryAmpRelaysTimeout(ctx context.Context, upstreamName string, upstream *ExecUpstream, payload ampRequest, timeout time.Duration) []externalRelay {
@@ -487,9 +376,6 @@ func (s *Server) queryAmpRelaysTimeout(ctx context.Context, upstreamName string,
 		valid = append(valid, r)
 	}
 	if len(valid) == 0 {
-		if len(payload.Exclude) == 0 {
-			s.setAmpNegCache(upstreamName, payload.RoomID, parsed.CacheTTLSec)
-		}
 		return nil
 	}
 	return valid
@@ -500,7 +386,7 @@ func isValidExternalRelayHost(host string) bool {
 	return err == nil && addr.Zone() == ""
 }
 
-func (s *Server) setupExternalRelays(ctx context.Context, caller, hostB string, tB *mesh.Target, relays []externalRelay, timeout time.Duration) []link.RelayOffer {
+func (s *Server) setupExternalRelays(bCtx context.Context, caller, hostB string, tB *mesh.Target, relays []externalRelay, timeout time.Duration) []link.RelayOffer {
 	offers := make([]link.RelayOffer, 0, len(relays))
 	for _, r := range relays {
 		vni := newRelayVNI()
@@ -520,7 +406,7 @@ func (s *Server) setupExternalRelays(ctx context.Context, caller, hostB string, 
 		cands := []link.Candidate{{Type: "host", Host: r.Host, Port: r.Port}}
 
 		go func(vni uint32, cands []link.Candidate, tokB, punchTok string) {
-			stB, err := s.openRelay(ctx, caller, hostB, tB, link.RelayControl{
+			stB, err := s.openRelay(bCtx, caller, hostB, tB, link.RelayControl{
 				Role:           "target",
 				VNI:            vni,
 				RelayCands:     cands,
@@ -546,87 +432,13 @@ func (s *Server) setupExternalRelays(ctx context.Context, caller, hostB string, 
 	return offers
 }
 
-// setupRelays arms each picked relay in parallel and returns the offers that
-// succeeded. It does not wait for every relay: once the first offer is in, it
-// keeps collecting for relayMergeWindow (to fold in another nearly-ready
-// relay) and then returns, so a slow or timing-out relay never stalls a ready
-// one for relayTimeout. A relay that is still working when setupRelays returns
-// finishes in its own bounded goroutine, so it neither leaks nor blocks the
-// caller. Offers are returned in the picker's best-first order regardless of
-// arrival order.
-func (s *Server) setupRelays(ctx context.Context, caller, hostB string, tB *mesh.Target, peers []mesh.RelayPeer, aCands []link.Candidate) []link.RelayOffer {
-	n := len(peers)
-	if n == 0 {
-		return nil
-	}
-	type result struct {
-		idx   int
-		offer link.RelayOffer
-		ok    bool
-	}
-	// A buffered channel sized to the peer count means a setup goroutine that
-	// finishes after setupRelays has returned never blocks on its send.
-	ch := make(chan result, n)
-	for i, p := range peers {
-		go func(i int, p mesh.RelayPeer) {
-			offer, ok := s.setupRelay(ctx, caller, hostB, tB, p, aCands)
-			ch <- result{idx: i, offer: offer, ok: ok}
-		}(i, p)
-	}
-
-	var (
-		got       = make([]bool, n)
-		at        = make([]link.RelayOffer, n)
-		count     int
-		remaining = n
-		window    <-chan time.Time
-		timer     *time.Timer
-	)
-	for remaining > 0 {
-		select {
-		case r := <-ch:
-			remaining--
-			if r.ok && !got[r.idx] {
-				got[r.idx] = true
-				at[r.idx] = r.offer
-				count++
-			}
-			// The first confirmation opens a short merge window; if every
-			// relay has already answered, the loop simply ends.
-			if count > 0 && remaining > 0 && timer == nil {
-				timer = time.NewTimer(relayMergeWindow)
-				window = timer.C
-			}
-		case <-window:
-			remaining = 0
-		case <-ctx.Done():
-			remaining = 0
-		}
-	}
-	if timer != nil {
-		timer.Stop()
-	}
-	if ctx.Err() != nil {
-		return nil
-	}
-	if count == 0 {
-		return nil
-	}
-	offers := make([]link.RelayOffer, 0, count)
-	for i := 0; i < n; i++ {
-		if got[i] {
-			offers = append(offers, at[i])
-		}
-	}
-	return offers
-}
-
-// setupRelay arms one relay R for a caller ↔ target B pairing: it mints the
+// setupRelay arms one relay R for a caller <-> target B pairing: it mints the
 // two tokens and signals R (open the pairing slot) and B (dial R) concurrently.
 // R's confirmation gates the offer — it is the relay the caller's own leg dials
 // and pins — so the caller never waits on B's round trip; B's leg is under way
-// in its own bounded goroutine by then.
-func (s *Server) setupRelay(ctx context.Context, caller, hostB string, tB *mesh.Target, p mesh.RelayPeer, aCands []link.Candidate) (link.RelayOffer, bool) {
+// in its own bounded goroutine by then (using bCtx so returning the offer does
+// not cancel B's arming).
+func (s *Server) setupRelay(bCtx, rCtx context.Context, caller, hostB string, tB *mesh.Target, p mesh.RelayPeer, aCands []link.Candidate, timeout time.Duration) (link.RelayOffer, bool) {
 	// The relay node is reached as the caller reaches any other node (the
 	// same Allowed check): a node caller can only relay through a node it may
 	// reach, a device through any.
@@ -640,18 +452,13 @@ func (s *Server) setupRelay(ctx context.Context, caller, hostB string, tB *mesh.
 	if vni == 0 || tokA == "" || tokB == "" || punchTok == "" {
 		return link.RelayOffer{}, false
 	}
-	// Read the bound once, here in setupRelay's own goroutine: a test that
-	// shortens relayTimeout joins this goroutine, so the read cannot race the
-	// restore, and the B goroutine below carries the value instead of reading
-	// the var itself.
-	timeout := relayTimeout
 
 	// Signal B in parallel with R. The goroutine is bounded by timeout
 	// (openRelay closes the stream on its timer) and closes its own stream, so
 	// it never leaks whether or not R confirms; a B that fails or is torn down
 	// leaves R's slot unused and the caller simply never uses that token.
 	go func() {
-		stB, err := s.openRelay(ctx, caller, hostB, tB, link.RelayControl{
+		stB, err := s.openRelay(bCtx, caller, hostB, tB, link.RelayControl{
 			Role:           "target",
 			VNI:            vni,
 			RelayCands:     tR.Candidates(),
@@ -664,7 +471,7 @@ func (s *Server) setupRelay(ctx context.Context, caller, hostB string, tB *mesh.
 		}
 	}()
 
-	stR, err := s.openRelay(ctx, caller, hostR, tR, link.RelayControl{
+	stR, err := s.openRelay(rCtx, caller, hostR, tR, link.RelayControl{
 		Role:                  "relay",
 		VNI:                   vni,
 		TokenA:                tokA,

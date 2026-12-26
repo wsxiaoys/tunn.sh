@@ -53,7 +53,7 @@ flowchart LR
 | --- | --- | --- |
 | **Interactive sessions & files** | Terminal I/O, shell commands, environment variables, SFTP file contents, and SSH agent forwarding traffic. | Connection timing, source IPs, which caller reached which node, and byte volume when using the central relay fallback. |
 | **Port forwarding & `tunn up`** | Loopback HTTP/HTTPS/WebSocket traffic forwarded via `ssh -L`, `ssh -D`, `tunn up`, or the in-app browser. | None beyond the outer SSH tunnel metadata above (local loopback targets are only visible inside the encrypted SSH channel). |
-| **Exit Node & Mobile System VPN** | Outbound TCP/UDP payloads and target destinations routed over end-to-end `tunn-exit/1` QUIC (pinned to the exit node's `host_ed25519`), either directly or via a blind external AMP Geneve UDP forwarder. Exit traffic never traverses the central TCP relay or an in-room peer relay. | Direct-link and external AMP relay signaling metadata only (which caller requested candidates/AMP relays for which exit node, plus sanitized caller/callee public network anchors—public IP, region, and public candidates—sent to configured AMP upstreams, and outer UDP endpoints/byte volume when an AMP relay is used). |
+| **Exit Node & Mobile System VPN** | Outbound TCP/UDP payloads and target destinations routed over end-to-end `tunn-exit/1` QUIC (pinned to the exit node's `host_ed25519`), either directly or via a blind in-room peer relay or external AMP Geneve UDP forwarder. Exit traffic never traverses the central TCP relay. | Direct-link and peer/AMP relay signaling metadata only (which caller requested candidates or peer/AMP relays for which exit node, plus sanitized caller/callee public network anchors—public IP, region, and public candidates—sent to configured AMP upstreams, and outer UDP endpoints/byte volume when a peer or AMP relay is used). |
 | **Identity & keys** | SSH private keys (device, app, and node `host_ed25519` private keys never leave their host). | SSH public keys and SHA-256 fingerprints, room membership, and member roles (`ssh`, `app`, `node`). |
 | **Node directory & presence** | Local filesystem, `~/.config/tunn.sh/NOTES.md` Markdown body (read only over E2EE SSH), running processes, or shell contents. | Node names, optional `NOTES.md` YAML frontmatter `description:` (up to 240 runes, cached for up to 30 days while offline), OS/arch platform, NAT class, holding-edge region, online/offline status, and direct-link candidates during signaling. |
 | **Device pairing** | Pairing URL secret in the `#fragment` is never sent in HTTP `GET` requests to the web origin; the app presents it only over the `/v1/pair` WebSocket after signing a challenge. | Pending pairing claims (device public key, fingerprint, label) while awaiting TUI approval, and pairing rate-limit counters by IP. |
@@ -112,9 +112,9 @@ flowchart LR
   `~/.local/share/tunn.sh/known_hosts`, preventing LAN spoofing from poisoning
   the managed `known_hosts` file.
 - **Peer-relay & external AMP relay blindness (Geneve UDP forwarding):** When
-  direct LAN/WAN fails or degrades, an in-room peer relay (for SSH) or an
-  external AMP relay (for SSH or Exit Node) forwards **Geneve-encapsulated UDP
-  packets** blindly without terminating QUIC or TLS. Caller and target still
+  direct LAN/WAN fails or degrades, an in-room peer relay or an external AMP
+  relay (for SSH or Exit Node) forwards **Geneve-encapsulated UDP packets**
+  blindly without terminating QUIC or TLS. Caller and target still
   perform the QUIC TLS 1.3 handshake **end-to-end** with each other, pinning the
   target node's `host_ed25519` key:
   - For in-room peer relays, the control plane arms a 24-bit Geneve VNI slot
@@ -220,16 +220,16 @@ content:
   pivoting to other hosts on the node's network.
 - **Exit Node (`tunn-exit/1`):** A room node can serve as an outbound internet
   Exit Node over a dedicated QUIC ALPN (`tunn-exit/1`):
-  - **Host-key-pinned QUIC, direct or via external AMP relay:** Exit connections
+  - **Host-key-pinned QUIC, direct or via peer/AMP relay:** Exit connections
     reuse the node's host-key-pinned QUIC listener (`pinTLS`), one-time punch
     token SNI, and an isolated TLS config with `SessionTicketsDisabled` (so
     0-RTT never applies to exit connections). Exit traffic never falls back to
-    the central TCP relay or an in-room peer relay, but may traverse an
-    external AMP Geneve UDP forwarder (`RelayOffer.Amp == true`, including
-    fallback on high RTT or port-hop exhaustion) while keeping `tunn-exit/1`
-    QUIC TLS 1.3 end-to-end between caller and exit node. Nodes started with
-    `--peer-relay=false` / `TUNN_PEER_RELAY=false` do not advertise or serve
-    Exit Node connections.
+    the central TCP relay, but may traverse either an in-room peer relay or an
+    external AMP relay as a blind Geneve UDP forwarder (including fallback on
+    high RTT or port-hop exhaustion) while keeping `tunn-exit/1` QUIC TLS 1.3
+    end-to-end between caller and exit node with Stream 0 SSH authentication.
+    Nodes started with `--peer-relay=false` / `TUNN_PEER_RELAY=false` do not
+    advertise or serve Exit Node connections.
   - **Stream 0 SSH-key challenge-response authentication:** Any extra stream
     opened before authentication completes immediately closes the connection.
     On Stream 0, the node issues a 32-byte random nonce and the caller signs

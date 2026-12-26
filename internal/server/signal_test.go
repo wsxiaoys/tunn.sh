@@ -729,3 +729,59 @@ func TestNodeUplinkSignalStreamConcurrencyCap(t *testing.T) {
 		return r.OK && r.ID == 11
 	})
 }
+
+// handleSignalCollect invokes s.handleSignal and returns every emitted frame
+// in order.
+func (s *Server) handleSignalCollect(ctx context.Context, key, ip string, req proto.SignalReq) []proto.SignalResp {
+	var out []proto.SignalResp
+	s.handleSignal(ctx, key, ip, req, func(resp proto.SignalResp) error {
+		out = append(out, resp)
+		return nil
+	})
+	return out
+}
+
+// handleSignalOne invokes s.handleSignal for a single-response op (or a relay
+// op expected to emit one terminal frame) and returns that response.
+func (s *Server) handleSignalOne(ctx context.Context, key, ip string, req proto.SignalReq) proto.SignalResp {
+	resps := s.handleSignalCollect(ctx, key, ip, req)
+	if len(resps) == 0 {
+		return proto.SignalResp{}
+	}
+	return resps[len(resps)-1]
+}
+
+// relaySignalCollect invokes s.relaySignalStream, collects all streamed offers
+// across More:true frames plus the terminal More:false frame, and returns the
+// aggregated RelayResp (or signal-level error).
+func (s *Server) relaySignalCollect(ctx context.Context, caller, ip, arg string, req link.RelayReq) (link.RelayResp, error) {
+	var (
+		offers []link.RelayOffer
+		term   link.RelayResp
+		sigErr error
+	)
+	s.relaySignalStream(ctx, caller, ip, arg, req, 1, func(resp proto.SignalResp) error {
+		if !resp.OK {
+			sigErr = link.NewSignalError(resp.Code, resp.Error)
+			return nil
+		}
+		var frame link.RelayResp
+		if err := json.Unmarshal(resp.Payload, &frame); err != nil {
+			sigErr = err
+			return nil
+		}
+		offers = append(offers, frame.Relays...)
+		if !resp.More {
+			term = frame
+		}
+		return nil
+	})
+	if sigErr != nil {
+		return link.RelayResp{}, sigErr
+	}
+	if len(offers) > 0 {
+		term.OK = true
+		term.Relays = offers
+	}
+	return term, nil
+}

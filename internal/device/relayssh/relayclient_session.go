@@ -221,3 +221,16 @@ func (c *RelayClient) signalOp(rc *relayConn, parentCtx context.Context, timeout
 	defer cancel()
 	return m.do(parentCtx, opCtx, op, target, payload)
 }
+
+// signalOpStream issues one streaming signaling op over the connection's
+// multiplexed `signal` stream, delivering each SignalResp frame to onResp until
+// a terminal frame (More == false) arrives or onResp returns false.
+func (c *RelayClient) signalOpStream(rc *relayConn, parentCtx context.Context, timeout time.Duration, op, target string, payload any, onResp func(proto.SignalResp) bool) error {
+	m, err := rc.ensureMux(parentCtx)
+	if err != nil {
+		return err
+	}
+	opCtx, cancel := context.WithTimeout(parentCtx, timeout)
+	defer cancel()
+	return m.doStream(parentCtx, opCtx, op, target, payload, onResp)
+}

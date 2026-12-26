@@ -26,7 +26,7 @@ const maxSignalInflight = 16
 // punch, and peer-relay signaling. It reads NDJSON SignalReq lines until the
 // caller half-closes (EOF) or the session's context ends, runs each request in
 // its own goroutine (bounded by maxSignalInflight) via resolveInfo,
-// punchExchange, and relaySignal, and writes each SignalResp back as it
+// punchExchange, and relaySignalStream, and writes each SignalResp back as it
 // completes — out of order, matched by id, with writes serialized so concurrent
 // responses never interleave.
 func (s *Server) cmdSignal(sess ssh.Session) int {
@@ -78,41 +78,51 @@ func (s *Server) ServeSignalStream(ctx context.Context, key, ip string, rw io.Re
 			wg.Wait()
 			return
 		}
-		wg.Add(1)
-		go func(req proto.SignalReq) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			resp := s.handleSignal(ctx, key, ip, req)
+		emit := func(resp proto.SignalResp) error {
 			wmu.Lock()
 			err := proto.WriteSignalResp(rw, resp)
 			wmu.Unlock()
 			if err != nil {
 				_ = rw.Close()
 			}
+			return err
+		}
+		wg.Add(1)
+		go func(req proto.SignalReq) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			s.handleSignal(ctx, key, ip, req, emit)
 		}(req)
 	}
 	wg.Wait()
 }
 
-// handleSignal runs one signal request and builds its response. An op that ran
-// returns OK with the op's payload; a failure sets Error and leaves OK false, so
-// the caller can tell an application error (this op) from the signal path being
-// unusable (the proxy reports proto.SignalUnavailable instead).
-func (s *Server) handleSignal(ctx context.Context, key, ip string, req proto.SignalReq) proto.SignalResp {
+// handleSignal runs one signal request and emits one or more response frames
+// through the serialized emit callback. Single-response ops emit one terminal
+// frame (More: false); streaming ops such as SignalOpRelay emit zero or more
+// intermediate frames (More: true) followed by a terminal frame (More: false).
+// An op that ran sets OK true with the op's payload; a failure sets Error and
+// leaves OK false, so the caller can tell an application error (this op) from
+// the signal path being unusable (the proxy reports proto.SignalUnavailable
+// instead).
+func (s *Server) handleSignal(ctx context.Context, key, ip string, req proto.SignalReq, emit func(proto.SignalResp) error) {
 	resp := proto.SignalResp{ID: req.ID}
 	switch req.Op {
 	case proto.SignalOpResolve:
 		info, err := s.resolveInfo(ctx, key, req.Target)
 		if err != nil {
 			resp.Error, resp.Code = err.Error(), signalErrorCode(err)
-			return resp
+			_ = emit(resp)
+			return
 		}
 		b, err := json.Marshal(info)
 		if err != nil {
 			resp.Error = err.Error()
-			return resp
+			_ = emit(resp)
+			return
 		}
 		resp.OK, resp.Payload = true, b
+		_ = emit(resp)
 
 	case proto.SignalOpPunch:
 		// The relay never parses the PunchReq: forward the caller's opaque
@@ -122,9 +132,11 @@ func (s *Server) handleSignal(ctx context.Context, key, ip string, req proto.Sig
 		line, err := s.punchExchange(ctx, key, req.Target, reqLine)
 		if err != nil {
 			resp.Error, resp.Code = err.Error(), signalErrorCode(err)
-			return resp
+			_ = emit(resp)
+			return
 		}
 		resp.OK, resp.Payload = true, line
+		_ = emit(resp)
 
 	case proto.SignalOpRelay:
 		var rreq link.RelayReq
@@ -132,25 +144,16 @@ func (s *Server) handleSignal(ctx context.Context, key, ip string, req proto.Sig
 			if err := json.Unmarshal(req.Payload, &rreq); err != nil {
 				s.metrics.IncSignal("peer_relay_arm", "error")
 				resp.Error = "relay: " + err.Error()
-				return resp
+				_ = emit(resp)
+				return
 			}
 		}
-		rr, err := s.relaySignal(ctx, key, ip, req.Target, rreq)
-		if err != nil {
-			resp.Error, resp.Code = err.Error(), signalErrorCode(err)
-			return resp
-		}
-		b, err := json.Marshal(rr)
-		if err != nil {
-			resp.Error = err.Error()
-			return resp
-		}
-		resp.OK, resp.Payload = true, b
+		s.relaySignalStream(ctx, key, ip, req.Target, rreq, req.ID, emit)
 
 	default:
 		resp.Error = fmt.Sprintf("unknown signal op %q", req.Op)
+		_ = emit(resp)
 	}
-	return resp
 }
 
 // signalErrorCode maps a server/mesh error to its structured proto.ErrCode*
