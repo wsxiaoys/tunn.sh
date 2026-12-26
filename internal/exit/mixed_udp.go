@@ -546,7 +546,7 @@ func (s *MixedServer) udpReadLoop(udpConn *net.UDPConn) {
 		// Always send STUN probes (UDP/3478) directly so NAT detection and P2P
 		// hole-punching measure the real WAN mapping instead of the exit node's
 		// IP, even when the target host (e.g. tunn.sh) routes through the exit.
-		if target.Port == stunUDPPort || s.shouldRouteDirect(targetHost) {
+		if target.Port == stunUDPPort || s.ShouldRouteDirect(targetHost) {
 			assoc.sendDirect(target, payload, udpConn)
 			continue
 		}

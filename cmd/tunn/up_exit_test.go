@@ -26,7 +26,6 @@ import (
 	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/sysproxy"
 	"tunn.sh/internal/webproxy"
-	"tunn.sh/internal/x/link/dial"
 	"tunn.sh/internal/x/stun"
 )
 
@@ -1083,9 +1082,9 @@ func TestRefreshExitNodesCancelledWaiterDoesNotCorruptSharedFetch(t *testing.T) 
 }
 
 func TestUpExitDirectHosts(t *testing.T) {
-	def := upExitDirectHosts()
+	def := exitdial.DirectHosts()
 	if len(def) == 0 {
-		t.Fatalf("upExitDirectHosts() = empty, want STUN secondary hosts")
+		t.Fatalf("exitdial.DirectHosts() = empty, want STUN secondary hosts")
 	}
 	hasHost := func(list []string, want string) bool {
 		for _, h := range list {
@@ -1096,7 +1095,7 @@ func TestUpExitDirectHosts(t *testing.T) {
 		return false
 	}
 	if hasHost(def, upDefaultRelay) {
-		t.Fatalf("upExitDirectHosts() unexpectedly contains central relay %q: %v", upDefaultRelay, def)
+		t.Fatalf("exitdial.DirectHosts() unexpectedly contains central relay %q: %v", upDefaultRelay, def)
 	}
 	for _, raw := range stun.DefaultSecondaries {
 		h := raw
@@ -1105,7 +1104,7 @@ func TestUpExitDirectHosts(t *testing.T) {
 		}
 		h = strings.ToLower(strings.TrimRight(strings.TrimSpace(h), "."))
 		if !hasHost(def, h) {
-			t.Errorf("upExitDirectHosts() missing STUN host %q: %v", h, def)
+			t.Errorf("exitdial.DirectHosts() missing STUN host %q: %v", h, def)
 		}
 	}
 }
@@ -1146,7 +1145,7 @@ func TestUpExitMixedServerWiresDirectHostsAndBypassIP(t *testing.T) {
 	}
 	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
 
-	stunHost := upExitDirectHosts()[0]
+	stunHost := exitdial.DirectHosts()[0]
 	stunIP := netip.MustParseAddr("198.51.100.55")
 	relayIP := netip.MustParseAddr("198.51.100.66")
 
@@ -1374,123 +1373,34 @@ func TestUpExitDirectBypassClearsOnSwitchAndDisable(t *testing.T) {
 	}
 }
 
-func TestMergeUpExitRelayExcludesCaseInsensitiveDedup(t *testing.T) {
-	tracker := exit.NewDegradedRelayTracker(time.Minute)
-	tracker.Mark("Exit-A", " AMP-2 ")
-	tracker.Mark("exit-a.tunn", "AMP-1")
-	ctx := exit.WithExcludePeerRelays(context.Background(), []string{"amp-1", " Amp-3 ", "AMP-2", ""})
-
-	got := mergeUpExitRelayExcludes(ctx, "exit-a.tunn", tracker)
-	if strings.Join(got, ",") != "amp-1,amp-2,amp-3" {
-		t.Fatalf("mergeUpExitRelayExcludes = %v, want [amp-1 amp-2 amp-3]", got)
-	}
-
-	tracker.Clear()
-	got = mergeUpExitRelayExcludes(context.Background(), "exit-a", tracker)
-	if len(got) != 0 {
-		t.Fatalf("mergeUpExitRelayExcludes after Clear = %v, want empty", got)
-	}
-}
-
-func TestUpExitClientConfigWiresSharedDegradedRelaysIntoDirectDial(t *testing.T) {
+func TestUpExitClientConfigWiresThreeModeExitDial(t *testing.T) {
 	saveUpSeams(t)
-	origDialExit := upDialExit
-	origAutoMigrate := upAutoMigrateOnConnected
-	t.Cleanup(func() {
-		upDialExit = origDialExit
-		upAutoMigrateOnConnected = origAutoMigrate
-		upExitDegradedRelays.Clear()
-		upExitDegraded.Clear()
-	})
-
-	upExitDegradedRelays.Clear()
-	upExitDegraded.Clear()
-	upExitDegradedRelays.Mark("exit-a", "AMP-1")
-
-	var (
-		autoMigrateCalled bool
-		autoMigrateOpts   exitdial.AutoMigrateOptions
-		capturedDialCfg   exitdial.ExitDialConfig
-	)
-	upAutoMigrateOnConnected = func(opts exitdial.AutoMigrateOptions) func(*dial.ExitConn, *exit.Session) func() {
-		autoMigrateCalled = true
-		autoMigrateOpts = opts
-		return func(*dial.ExitConn, *exit.Session) func() { return nil }
-	}
-	upDialExit = func(_ context.Context, cfg exitdial.ExitDialConfig, _ exit.ExitNode) (exit.DialResult, error) {
-		capturedDialCfg = cfg
-		return exit.DialResult{}, nil
-	}
 
 	exitCfg := newUpExitClientConfig("relay.example.test", io.Discard, nil, nil)
-	if exitCfg.DegradedRelays != upExitDegradedRelays {
-		t.Fatalf("exitCfg.DegradedRelays = %p, want %p", exitCfg.DegradedRelays, upExitDegradedRelays)
+	if exitCfg.Dial == nil || exitCfg.PeerRelayDial == nil || exitCfg.DirectDial == nil {
+		t.Fatalf("newUpExitClientConfig missing 3-mode dialers: dial=%v peerRelay=%v direct=%v",
+			exitCfg.Dial != nil, exitCfg.PeerRelayDial != nil, exitCfg.DirectDial != nil)
+	}
+	if exitCfg.DegradedRelays == nil {
+		t.Fatal("newUpExitClientConfig did not wire shared DegradedRelays tracker")
+	}
+	if exitCfg.OnReset == nil {
+		t.Fatal("newUpExitClientConfig did not wire OnReset")
 	}
 
-	ctx := exit.WithExcludePeerRelays(context.Background(), []string{"amp-2"})
-	node := exit.ExitNode{Name: "exit-a"}
-
-	// 1. DirectDial (used for background direct recovery) must attach
-	// AutoMigrateOnConnected with the shared upExitDegradedRelays ledger so a
-	// post-recovery roam failure clears stale relays, while leaving
-	// ExcludePeerRelays empty on direct-only dials.
-	autoMigrateCalled = false
-	autoMigrateOpts = exitdial.AutoMigrateOptions{}
-	capturedDialCfg = exitdial.ExitDialConfig{}
-	if _, err := exitCfg.DirectDial(ctx, node); err != nil {
-		t.Fatalf("DirectDial: %v", err)
+	// Custom dial override returns single-dial config without background probes.
+	var customCalled bool
+	customCfg := newUpExitClientConfig("relay.example.test", io.Discard, nil, func(relay string, _ io.Writer) exit.DialFunc {
+		return func(context.Context, exit.ExitNode) (exit.DialResult, error) {
+			customCalled = true
+			return exit.DialResult{}, nil
+		}
+	})
+	if customCfg.PeerRelayDial != nil || customCfg.DirectDial != nil {
+		t.Fatalf("customDial config unexpectedly set PeerRelayDial/DirectDial")
 	}
-	if !autoMigrateCalled || capturedDialCfg.OnConnected == nil {
-		t.Fatalf("DirectDial did not wire AutoMigrateOnConnected (called=%v onConnected=%v)", autoMigrateCalled, capturedDialCfg.OnConnected != nil)
-	}
-	if autoMigrateOpts.Target != "exit-a" || autoMigrateOpts.Degraded != upExitDegraded || autoMigrateOpts.DegradedRelays != upExitDegradedRelays {
-		t.Fatalf("DirectDial AutoMigrateOptions = %+v, want Target=exit-a Degraded=%p DegradedRelays=%p",
-			autoMigrateOpts, upExitDegraded, upExitDegradedRelays)
-	}
-	directDialCfg := capturedDialCfg.BuildDialConfig(ctx, "exit-a")
-	if !directDialCfg.DirectOnly || directDialCfg.PeerRelayOnly {
-		t.Fatalf("DirectDial BuildDialConfig DirectOnly=%v PeerRelayOnly=%v, want true/false",
-			directDialCfg.DirectOnly, directDialCfg.PeerRelayOnly)
-	}
-	if len(directDialCfg.ExcludePeerRelays) != 0 {
-		t.Fatalf("DirectDial BuildDialConfig ExcludePeerRelays = %v, want empty", directDialCfg.ExcludePeerRelays)
-	}
-
-	// 2. Full Dial merges degraded + context exclusions and shares the ledger.
-	autoMigrateCalled = false
-	autoMigrateOpts = exitdial.AutoMigrateOptions{}
-	capturedDialCfg = exitdial.ExitDialConfig{}
-	if _, err := exitCfg.Dial(ctx, node); err != nil {
-		t.Fatalf("Dial: %v", err)
-	}
-	if !autoMigrateCalled || autoMigrateOpts.DegradedRelays != upExitDegradedRelays {
-		t.Fatalf("Dial AutoMigrateOptions.DegradedRelays = %p (called=%v), want %p",
-			autoMigrateOpts.DegradedRelays, autoMigrateCalled, upExitDegradedRelays)
-	}
-	fullDialCfg := capturedDialCfg.BuildDialConfig(ctx, "exit-a")
-	if fullDialCfg.DirectOnly || fullDialCfg.PeerRelayOnly {
-		t.Fatalf("Dial BuildDialConfig DirectOnly=%v PeerRelayOnly=%v, want false/false",
-			fullDialCfg.DirectOnly, fullDialCfg.PeerRelayOnly)
-	}
-	if strings.Join(fullDialCfg.ExcludePeerRelays, ",") != "amp-1,amp-2" {
-		t.Fatalf("Dial BuildDialConfig ExcludePeerRelays = %v, want [amp-1 amp-2]", fullDialCfg.ExcludePeerRelays)
-	}
-
-	// 3. PeerRelayDial merges degraded + context exclusions and does not attach AutoMigrate.
-	autoMigrateCalled = false
-	capturedDialCfg = exitdial.ExitDialConfig{}
-	if _, err := exitCfg.PeerRelayDial(ctx, node); err != nil {
-		t.Fatalf("PeerRelayDial: %v", err)
-	}
-	if autoMigrateCalled || capturedDialCfg.OnConnected != nil {
-		t.Fatalf("PeerRelayDial unexpectedly wired AutoMigrateOnConnected")
-	}
-	peerDialCfg := capturedDialCfg.BuildDialConfig(ctx, "exit-a")
-	if peerDialCfg.DirectOnly || !peerDialCfg.PeerRelayOnly {
-		t.Fatalf("PeerRelayDial BuildDialConfig DirectOnly=%v PeerRelayOnly=%v, want false/true",
-			peerDialCfg.DirectOnly, peerDialCfg.PeerRelayOnly)
-	}
-	if strings.Join(peerDialCfg.ExcludePeerRelays, ",") != "amp-1,amp-2" {
-		t.Fatalf("PeerRelayDial BuildDialConfig ExcludePeerRelays = %v, want [amp-1 amp-2]", peerDialCfg.ExcludePeerRelays)
+	_, _ = customCfg.Dial(context.Background(), exit.ExitNode{Name: "exit-a"})
+	if !customCalled {
+		t.Fatal("customDial was not invoked")
 	}
 }

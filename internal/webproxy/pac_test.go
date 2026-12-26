@@ -328,7 +328,14 @@ func TestMixedProxyTunnHTTPHandlerPreservesRewritePromptAndUpgrade(t *testing.T)
 		DialTunn: func(ctx context.Context, node string, port uint16) (net.Conn, error) {
 			return h.DialNode(ctx, node, int(port))
 		},
-		TunnHTTPHandler: h,
+		ShouldRewriteTunn: func(host string, port uint16) bool {
+			return h.ShouldRewriteHost(host, int(port))
+		},
+		OnTunnHTTPResponse: h.RecordRecentOrigin,
+		OnTunnHostRejected: h.HandleHostRejection,
+		FormatTunnHTTPError: func(node string, port uint16, err error) (int, string, string) {
+			return h.FormatDialError(node, int(port), err)
+		},
 	})
 	if err != nil {
 		t.Fatalf("NewMixedServer: %v", err)

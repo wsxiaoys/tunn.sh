@@ -29,7 +29,6 @@ import (
 	"tunn.sh/internal/tnet"
 	"tunn.sh/internal/tun"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/stun"
 )
 
 const (
@@ -41,7 +40,7 @@ const (
 // room-node and exit-node dialing.
 type Client interface {
 	DialContext(ctx context.Context, network, addr string) (net.Conn, error)
-	DialExit(ctx context.Context, node exit.ExitNode) (exit.DialResult, error)
+	ExitClientConfig(logw io.Writer, onStatusChange func(exit.ExitNode, exit.Status)) exit.ClientConfig
 	SetNodes(nodes []tnet.Node)
 	NotifyNetworkChange()
 	Close() error
@@ -224,18 +223,6 @@ func Start(cfg Config) (*Session, error) {
 	}
 	s.client = client
 
-	var peerRelayDial exit.DialFunc
-	if prd, ok := client.(interface {
-		DialExitPeerRelay(ctx context.Context, node exit.ExitNode) (exit.DialResult, error)
-	}); ok {
-		peerRelayDial = prd.DialExitPeerRelay
-	}
-	var directDial exit.DialFunc
-	if dd, ok := client.(interface {
-		DialExitDirect(ctx context.Context, node exit.ExitNode) (exit.DialResult, error)
-	}); ok {
-		directDial = dd.DialExitDirect
-	}
 	var onStatusChange func(exit.ExitNode, exit.Status)
 	if cfg.OnExitStatus != nil {
 		cb := cfg.OnExitStatus
@@ -243,31 +230,12 @@ func Start(cfg Config) (*Session, error) {
 			cb(node.Name, status)
 		}
 	}
-	var onReset func()
-	if cr, ok := client.(interface{ ClearExitDegraded() }); ok {
-		onReset = cr.ClearExitDegraded
-	}
-	var degradedRelays *exit.DegradedRelayTracker
-	if dr, ok := client.(interface {
-		ExitDegradedRelays() *exit.DegradedRelayTracker
-	}); ok {
-		degradedRelays = dr.ExitDegradedRelays()
-	}
-	s.exitClient = exit.NewClient(exit.ClientConfig{
-		Dial:           client.DialExit,
-		PeerRelayDial:  peerRelayDial,
-		DirectDial:     directDial,
-		DegradedRelays: degradedRelays,
-		OnStatusChange: onStatusChange,
-		OnReset:        onReset,
-		Log:            logw,
-	})
+	s.exitClient = exit.NewClient(client.ExitClientConfig(logw, onStatusChange))
 	s.UpdateNodes(cfg.Nodes)
 
-	directHosts := defaultDirectHosts()
 	router := exitroute.New(cfg.RoutePolicy)
-	router.SetDirectHosts(directHosts)
-	engineDirectHosts := appendDirectHost(directHosts, cfg.Relay)
+	router.SetDirectHosts(exitdial.DirectHosts())
+	engineDirectHosts := exitdial.DirectHosts(cfg.Relay)
 	eng, err := tun.Start(tun.Config{
 		Device:                  cfg.Device,
 		MTU:                     cfg.MTU,
@@ -547,40 +515,6 @@ func (s *Session) Close() {
 			_ = s.client.Close()
 		}
 	})
-}
-
-// defaultDirectHosts builds the list of dedicated STUN server hostnames whose
-// IPs are pre-seeded as always-direct so NAT detection never hairpins through
-// the exit node even when OS-cached DNS IPs are reused.
-func defaultDirectHosts() []string {
-	hosts := make([]string, 0, len(stun.DefaultSecondaries))
-	for _, raw := range stun.DefaultSecondaries {
-		h := strings.TrimSpace(raw)
-		if hostOnly, _, err := net.SplitHostPort(h); err == nil {
-			h = hostOnly
-		}
-		h = strings.TrimSpace(h)
-		if h != "" {
-			hosts = append(hosts, h)
-		}
-	}
-	return hosts
-}
-
-// appendDirectHost returns a copy of base with raw's host (port and IPv6
-// brackets stripped) appended when non-empty.
-func appendDirectHost(base []string, raw string) []string {
-	out := make([]string, len(base), len(base)+1)
-	copy(out, base)
-	h := strings.TrimSpace(raw)
-	if hostOnly, _, err := net.SplitHostPort(h); err == nil {
-		h = hostOnly
-	}
-	h = strings.Trim(strings.TrimSpace(h), "[]")
-	if h != "" {
-		out = append(out, h)
-	}
-	return out
 }
 
 func logEnabled(w io.Writer) bool {

@@ -12,9 +12,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/device/exitdial"
-	"tunn.sh/internal/proxyutil"
 	"tunn.sh/internal/socks"
-	"tunn.sh/internal/x/stun"
 )
 
 // Proxy is an unauthenticated loopback-only mixed SOCKS5/HTTP proxy backed by
@@ -115,17 +113,13 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 	}
 
 	srv, err := socks.Start(socks.Config{
-		Log:                logOut,
-		Nodes:              nodes,
-		Dialer:             &clientNodeDialer{c: c},
-		ExitDial:           c.DialExit,
-		ExitPeerRelayDial:  c.DialExitPeerRelay,
-		ExitDirectDial:     c.DialExitDirect,
-		ExitDegradedRelays: c.degradedRelays,
-		OnExitReset:        c.ClearExitDegraded,
-		DirectHosts:        proxyDirectHosts(relay),
-		ResolveDirect:      c.proxyResolveDirect(),
-		NoAuth:             true,
+		Log:              logOut,
+		Nodes:            nodes,
+		Dialer:           &clientNodeDialer{c: c},
+		ExitClientConfig: c.ExitClientConfig(logOut, nil),
+		DirectHosts:      exitdial.DirectHosts(relay),
+		ResolveDirect:    c.proxyResolveDirect(),
+		NoAuth:           true,
 	})
 	if err != nil {
 		return nil, err
@@ -227,31 +221,6 @@ func (p *Proxy) addBypassIP(ip netip.Addr) {
 	if p != nil && p.srv != nil {
 		p.srv.AddBypassIP(ip)
 	}
-}
-
-// proxyDirectHosts returns the deduplicated list of control-plane hosts (the
-// configured relay plus default STUN servers) that should always route direct
-// instead of entering an active exit tunnel.
-func proxyDirectHosts(relay string) []string {
-	capHint := len(stun.DefaultSecondaries) + 1
-	hosts := make([]string, 0, capHint)
-	seen := make(map[string]struct{}, capHint)
-	add := func(raw string) {
-		h := proxyutil.NormalizeDirectHost(raw)
-		if h == "" {
-			return
-		}
-		if _, dup := seen[h]; dup {
-			return
-		}
-		seen[h] = struct{}{}
-		hosts = append(hosts, h)
-	}
-	add(relay)
-	for _, raw := range stun.DefaultSecondaries {
-		add(raw)
-	}
-	return hosts
 }
 
 func (c *Client) proxyResolveDirect() func(ctx context.Context, host string) ([]netip.Addr, error) {
