@@ -39,14 +39,10 @@ func TestRewriteHTTPAndPolicyPrecedence(t *testing.T) {
 	_, portStr, _ := net.SplitHostPort(backend.Listener.Addr().String())
 
 	sp := &fakeSpawner{}
-	srv, err := Start(Config{
+	srv := startTestProxy(t, Config{
 		Addr:  "127.0.0.1:0",
 		spawn: sp.spawn,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
 
 	client := proxyClient(srv.Addr())
 	client.CheckRedirect = func(*http.Request, []*http.Request) error {
@@ -167,15 +163,11 @@ func TestRewriteWebSocketUpgrade(t *testing.T) {
 	}()
 
 	sp := &fakeSpawner{}
-	srv, err := Start(Config{
+	srv := startTestProxy(t, Config{
 		Addr:         "127.0.0.1:0",
 		RewriteRules: map[string]bool{"*": true},
 		spawn:        sp.spawn,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
 
 	conn, err := net.Dial("tcp", srv.Addr())
 	if err != nil {
@@ -246,15 +238,11 @@ func TestConnectOpaquePassthroughWhenRewriteEnabled(t *testing.T) {
 	}()
 
 	sp := &fakeSpawner{}
-	srv, err := Start(Config{
+	srv := startTestProxy(t, Config{
 		Addr:         "127.0.0.1:0",
 		RewriteRules: map[string]bool{"*": true},
 		spawn:        sp.spawn,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
 
 	conn, err := net.Dial("tcp", srv.Addr())
 	if err != nil {
@@ -348,7 +336,7 @@ func TestHostRejectionRefreshPrompt(t *testing.T) {
 		rejs  []HostRejection
 	)
 	sp := &fakeSpawner{}
-	srv, err := Start(Config{
+	srv := startTestProxy(t, Config{
 		Addr:  "127.0.0.1:0",
 		spawn: sp.spawn,
 		OnHostRejected: func(hr HostRejection) string {
@@ -358,10 +346,6 @@ func TestHostRejectionRefreshPrompt(t *testing.T) {
 			return "http://127.0.0.1:22879/?rewrite_prompt=abc123"
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
 
 	client := proxyClient(srv.Addr())
 	origin := "laptop.tunn:" + portStr

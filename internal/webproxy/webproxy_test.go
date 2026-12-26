@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"tunn.sh/internal/exit"
 	"tunn.sh/internal/httprewrite"
 	"tunn.sh/internal/netmon"
 )
@@ -219,18 +220,91 @@ func serveSocksConn(c net.Conn) {
 
 // --- harness ----------------------------------------------------------------
 
-func newTestServer(t *testing.T, opts fakeOpts, idle time.Duration) (*Server, *fakeSpawner) {
+type testProxyServer struct {
+	handler    *Handler
+	exitClient *exit.Client
+	mixed      *exit.MixedServer
+	pacSrv     *httptest.Server
+	addr       string
+	done       chan error
+	closeOnce  sync.Once
+}
+
+func (s *testProxyServer) Addr() string   { return s.addr }
+func (s *testProxyServer) PACURL() string { return s.pacSrv.URL + PACPath }
+func (s *testProxyServer) Close() error {
+	s.closeOnce.Do(func() {
+		_ = s.mixed.Close()
+		<-s.done
+		_ = s.exitClient.Close()
+		s.pacSrv.Close()
+		_ = s.handler.Close()
+	})
+	return nil
+}
+
+func startTestProxy(t *testing.T, cfg Config) *testProxyServer {
+	t.Helper()
+	if cfg.Addr == "" {
+		cfg.Addr = "127.0.0.1:0"
+	}
+	h, err := NewHandler(cfg, nil)
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+	exitClient := exit.NewClient(exit.ClientConfig{})
+	mixed, err := exit.NewMixedServer(exit.MixedConfig{
+		Addr:   "127.0.0.1:0",
+		Client: exitClient,
+		DialTunn: func(ctx context.Context, node string, port uint16) (net.Conn, error) {
+			return h.DialNode(ctx, node, int(port))
+		},
+		ShouldRewriteTunn: func(host string, port uint16) bool {
+			return h.ShouldRewriteHost(host, int(port))
+		},
+		OnTunnHTTPResponse: h.RecordRecentOrigin,
+		OnTunnHostRejected: h.HandleHostRejection,
+		FormatTunnHTTPError: func(node string, port uint16, err error) (int, string, string) {
+			return h.FormatDialError(node, int(port), err)
+		},
+	})
+	if err != nil {
+		_ = exitClient.Close()
+		_ = h.Close()
+		t.Fatalf("NewMixedServer: %v", err)
+	}
+	ln, err := mixed.Listen()
+	if err != nil {
+		_ = mixed.Close()
+		_ = exitClient.Close()
+		_ = h.Close()
+		t.Fatalf("mixed.Listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	h.SetPACProxyAddr(addr)
+	pacSrv := httptest.NewServer(h)
+	done := make(chan error, 1)
+	go func() { done <- mixed.Serve(ln) }()
+	s := &testProxyServer{
+		handler:    h,
+		exitClient: exitClient,
+		mixed:      mixed,
+		pacSrv:     pacSrv,
+		addr:       addr,
+		done:       done,
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+func newTestServer(t *testing.T, opts fakeOpts, idle time.Duration) (*testProxyServer, *fakeSpawner) {
 	t.Helper()
 	fs := &fakeSpawner{opts: opts}
-	s, err := Start(Config{
+	s := startTestProxy(t, Config{
 		Addr:        "127.0.0.1:0",
 		IdleTimeout: idle,
 		spawn:       fs.spawn,
 	})
-	if err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
 	return s, fs
 }
 
@@ -280,7 +354,7 @@ func waitFor(t *testing.T, d time.Duration, fn func() bool) {
 	}
 }
 
-func (s *Server) poolNodeCount() int {
+func (s *testProxyServer) poolNodeCount() int {
 	s.handler.pool.mu.Lock()
 	defer s.handler.pool.mu.Unlock()
 	return len(s.handler.pool.nodes)
@@ -348,14 +422,14 @@ func TestForbiddenTargets(t *testing.T) {
 			t.Fatalf("GET %s: %v", host, err)
 		}
 		resp.Body.Close()
-		if resp.StatusCode != http.StatusForbidden {
-			t.Errorf("HTTP %s status = %d, want 403", host, resp.StatusCode)
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Errorf("HTTP %s status = %d, want 502", host, resp.StatusCode)
 		}
 	}
 	for _, host := range []string{"example.com", "a.b.tunn", ".tunn"} {
 		line := rawStatusLine(t, s.Addr(), fmt.Sprintf("CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n", host, host))
-		if !strings.Contains(line, "403") {
-			t.Errorf("CONNECT %s status = %q, want 403", host, strings.TrimSpace(line))
+		if !strings.Contains(line, "502") {
+			t.Errorf("CONNECT %s status = %q, want 502", host, strings.TrimSpace(line))
 		}
 	}
 	if n := fs.count(); n != 0 {
@@ -671,40 +745,33 @@ func TestBadGatewayPortRefused(t *testing.T) {
 	}
 }
 
-func TestParseTarget(t *testing.T) {
+func TestDialNodeValidation(t *testing.T) {
 	t.Parallel()
-	cases := []struct {
-		hostport string
-		defPort  int
-		wantOK   bool
-		wantNode string
-		wantPort int
-	}{
-		{"laptop.tunn:8080", 80, true, "laptop", 8080},
-		{"Laptop.TUNN.", 80, true, "laptop", 80},
-		{"laptop.tunn", 443, true, "laptop", 443},
-		{"example.com:80", 80, false, "", 0},
-		{".tunn:80", 80, false, "", 0},
-		{"a.b.tunn:80", 80, false, "", 0},
-		{"-f.tunn:80", 80, false, "", 0},
-		{"-oProxyCommand=id.tunn:443", 443, false, "", 0},
-		{"foo@bar.tunn:80", 80, false, "", 0},
-		{"node+gpu.tunn:80", 80, false, "", 0},
-		{"laptop.tunn:0", 80, false, "", 0},
-		{"laptop.tunn:99999", 80, false, "", 0},
+	fs := &fakeSpawner{}
+	h, err := NewHandler(Config{Addr: "127.0.0.1:0", spawn: fs.spawn}, nil)
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
 	}
-	for _, tc := range cases {
-		got, ok := parseTarget(tc.hostport, tc.defPort)
-		if ok != tc.wantOK {
-			t.Errorf("parseTarget(%q) ok = %v, want %v", tc.hostport, ok, tc.wantOK)
-			continue
+	defer h.Close()
+
+	bad := []struct {
+		node string
+		port int
+	}{
+		{"", 80},
+		{"a.b", 80},
+		{"-bad", 80},
+		{"laptop", 0},
+		{"laptop", 65536},
+		{"laptop", -1},
+	}
+	for _, tc := range bad {
+		if _, err := h.DialNode(context.Background(), tc.node, tc.port); err == nil {
+			t.Errorf("DialNode(%q, %d) = nil, want error", tc.node, tc.port)
 		}
-		if !ok {
-			continue
-		}
-		if got.node != tc.wantNode || got.port != tc.wantPort {
-			t.Errorf("parseTarget(%q) = %+v, want node=%q port=%d", tc.hostport, got, tc.wantNode, tc.wantPort)
-		}
+	}
+	if fs.count() != 0 {
+		t.Errorf("invalid DialNode calls spawned %d backends, want 0", fs.count())
 	}
 }
 
@@ -897,13 +964,13 @@ func withWebWatch(t *testing.T) *fakeWatch {
 	return fw
 }
 
-func backendOf(s *Server, node string) *nodeBackend {
+func backendOf(s *testProxyServer, node string) *nodeBackend {
 	s.handler.pool.mu.Lock()
 	defer s.handler.pool.mu.Unlock()
 	return s.handler.pool.nodes[node]
 }
 
-func backendProc(s *Server, node string) *fakeProcess {
+func backendProc(s *testProxyServer, node string) *fakeProcess {
 	b := backendOf(s, node)
 	if b == nil {
 		return nil
@@ -1048,7 +1115,7 @@ func TestMountedHandlerRouting(t *testing.T) {
 		_, _ = io.WriteString(w, "fallback:"+gotBody)
 	})
 
-	addr, _, fs, _ := mountHandler(t, fakeOpts{}, fallback)
+	addr, h, fs, _ := mountHandler(t, fakeOpts{}, fallback)
 
 	// 1. PACPath is served directly with the mounted listener's address.
 	pacResp, err := http.Get("http://" + addr + PACPath)
@@ -1064,7 +1131,7 @@ func TestMountedHandlerRouting(t *testing.T) {
 		t.Errorf("PAC body missing PROXY %s: %s", addr, pacBody)
 	}
 
-	// 2. Non-proxy origin-form request reaches fallback with body & headers intact.
+	// 2. Non-PAC origin-form request reaches fallback with body & headers intact.
 	req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/v1/echo?k=v", strings.NewReader("payload-123"))
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
@@ -1089,31 +1156,12 @@ func TestMountedHandlerRouting(t *testing.T) {
 		t.Errorf("fallback request spawned %d backends, want 0", n)
 	}
 
-	// 3. Non-*.tunn absolute-URI proxy request still answers 403 (not routed to fallback).
-	pclient := proxyClient(addr)
-	forbResp, err := pclient.Get("http://example.com:8080/v1/echo")
+	// 3. DialNode routes *.tunn through the pooled spawn seam.
+	c, err := h.DialNode(context.Background(), "laptop", backendPort)
 	if err != nil {
-		t.Fatalf("GET example.com: %v", err)
+		t.Fatalf("DialNode: %v", err)
 	}
-	forbResp.Body.Close()
-	if forbResp.StatusCode != http.StatusForbidden {
-		t.Errorf("non-.tunn proxy status = %d, want 403", forbResp.StatusCode)
-	}
-
-	// 4. *.tunn proxy request is forwarded through the spawn seam.
-	proxResp, err := pclient.Get(fmt.Sprintf("http://laptop.tunn:%d/hello", backendPort))
-	if err != nil {
-		t.Fatalf("GET *.tunn: %v", err)
-	}
-	proxBody, _ := io.ReadAll(proxResp.Body)
-	proxResp.Body.Close()
-	if proxResp.StatusCode != http.StatusOK {
-		t.Fatalf("*.tunn status = %d, want 200", proxResp.StatusCode)
-	}
-	want := fmt.Sprintf("proxied:laptop.tunn:%d/hello", backendPort)
-	if string(proxBody) != want {
-		t.Errorf("*.tunn body = %q, want %q", proxBody, want)
-	}
+	_ = c.Close()
 	if n := fs.count(); n != 1 {
 		t.Errorf("spawns = %d, want 1", n)
 	}
@@ -1136,49 +1184,24 @@ func TestHandlerSetEnabledToggle(t *testing.T) {
 		t.Fatal("fresh Handler.Enabled() = false, want true")
 	}
 
-	pclient := proxyClient(addr)
-	targetURL := fmt.Sprintf("http://laptop.tunn:%d/", backendPort)
-
-	// Warm up one pooled child.
-	resp, err := pclient.Get(targetURL)
+	// Warm up one pooled child via DialNode.
+	c, err := h.DialNode(context.Background(), "laptop", backendPort)
 	if err != nil {
-		t.Fatalf("initial GET: %v", err)
+		t.Fatalf("initial DialNode: %v", err)
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("initial status = %d, want 200", resp.StatusCode)
-	}
+	_ = c.Close()
 	first := fs.first()
 	if first == nil {
 		t.Fatal("expected a spawned backend")
 	}
 
-	// Disable forwarding: idle child is evicted/killed, proxy requests get 403,
-	// no new child is spawned, and PAC + fallback stay reachable.
+	// Disable forwarding: idle child is evicted/killed while PAC + fallback stay reachable.
 	h.SetEnabled(false)
 	if h.Enabled() {
-		t.Fatal("Enabled() = true after SetEnabled(false)")
+		t.Fatal("Handler.Enabled() = true after SetEnabled(false)")
 	}
 	waitFor(t, 5*time.Second, func() bool { return first.Killed() })
 
-	disResp, err := pclient.Get(targetURL)
-	if err != nil {
-		t.Fatalf("disabled HTTP GET: %v", err)
-	}
-	disResp.Body.Close()
-	if disResp.StatusCode != http.StatusForbidden {
-		t.Errorf("disabled HTTP status = %d, want 403", disResp.StatusCode)
-	}
-	connLine := rawStatusLine(t, addr, fmt.Sprintf("CONNECT laptop.tunn:%d HTTP/1.1\r\nHost: laptop.tunn:%d\r\n\r\n", backendPort, backendPort))
-	if !strings.Contains(connLine, "403") {
-		t.Errorf("disabled CONNECT status = %q, want 403", strings.TrimSpace(connLine))
-	}
-	if n := fs.count(); n != 1 {
-		t.Errorf("disabled requests spawned %d total backends, want 1", n)
-	}
-
-	// PACPath still answers 200.
 	pacResp, err := http.Get("http://" + addr + PACPath)
 	if err != nil {
 		t.Fatalf("GET PAC while disabled: %v", err)
@@ -1188,31 +1211,26 @@ func TestHandlerSetEnabledToggle(t *testing.T) {
 		t.Errorf("PAC status while disabled = %d, want 200", pacResp.StatusCode)
 	}
 
-	// Fallback still answers 200.
-	uiResp, err := http.Get("http://" + addr + "/v1/status")
+	fbResp, err := http.Get("http://" + addr + "/ui")
 	if err != nil {
 		t.Fatalf("GET fallback while disabled: %v", err)
 	}
-	uiBody, _ := io.ReadAll(uiResp.Body)
-	uiResp.Body.Close()
-	if uiResp.StatusCode != http.StatusOK || string(uiBody) != "ui-ok" {
-		t.Errorf("fallback while disabled: status=%d body=%q, want 200 ui-ok", uiResp.StatusCode, uiBody)
+	fbBody, _ := io.ReadAll(fbResp.Body)
+	fbResp.Body.Close()
+	if fbResp.StatusCode != http.StatusOK || string(fbBody) != "ui-ok" {
+		t.Errorf("fallback while disabled: status=%d body=%q", fbResp.StatusCode, fbBody)
 	}
 
-	// Re-enable forwarding on the same handler.
+	// Re-enable and confirm DialNode spawns a fresh child.
 	h.SetEnabled(true)
 	if !h.Enabled() {
-		t.Fatal("Enabled() = false after SetEnabled(true)")
+		t.Fatal("Handler.Enabled() = false after SetEnabled(true)")
 	}
-	reResp, err := pclient.Get(targetURL)
+	c2, err := h.DialNode(context.Background(), "laptop", backendPort)
 	if err != nil {
-		t.Fatalf("re-enabled GET: %v", err)
+		t.Fatalf("re-enabled DialNode: %v", err)
 	}
-	reBody, _ := io.ReadAll(reResp.Body)
-	reResp.Body.Close()
-	if reResp.StatusCode != http.StatusOK || string(reBody) != "upstream-ok" {
-		t.Fatalf("re-enabled resp: status=%d body=%q, want 200 upstream-ok", reResp.StatusCode, reBody)
-	}
+	_ = c2.Close()
 	if n := fs.count(); n != 2 {
 		t.Errorf("spawns after re-enable = %d, want 2", n)
 	}
@@ -1231,13 +1249,11 @@ func TestMountedHandlerCloseLeavesListenerServingFallback(t *testing.T) {
 	})
 
 	addr, h, fs, _ := mountHandler(t, fakeOpts{}, fallback)
-
-	resp, err := proxyClient(addr).Get(fmt.Sprintf("http://laptop.tunn:%d/", backendPort))
+	c, err := h.DialNode(context.Background(), "laptop", backendPort)
 	if err != nil {
-		t.Fatalf("GET *.tunn: %v", err)
+		t.Fatalf("DialNode: %v", err)
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	_ = c.Close()
 
 	first := fs.first()
 	if first == nil {
@@ -1260,7 +1276,6 @@ func TestMountedHandlerCloseLeavesListenerServingFallback(t *testing.T) {
 		t.Fatalf("fallback after Close: status=%d body=%q, want 200 still-alive", fbResp.StatusCode, fbBody)
 	}
 }
-
 func tcpLoopbackPair(t *testing.T) (net.Conn, net.Conn) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1356,7 +1371,7 @@ func TestPoolConnHalfCloseAndBoundedSplice(t *testing.T) {
 		spliceDone := make(chan struct{})
 		go func() {
 			defer close(spliceDone)
-			httprewrite.Splice(proxyClient, nil, remote, hijackHalfCloseGrace)
+			httprewrite.Splice(proxyClient, nil, remote, 5*time.Second)
 		}()
 
 		if _, err := io.WriteString(clientConn, "ping"); err != nil {
@@ -1496,9 +1511,9 @@ func TestPoolCloseWhileSpawnInFlightKillsProcess(t *testing.T) {
 	}
 }
 
-// TestHandleHTTPCancelStalledUpstreamDropsActive verifies that cancelling
-// r.Context() while an upstream HTTP server is stalled unblocks handleHTTP
-// promptly and releases the backend's active reference count back to 0.
+// TestHandleHTTPCancelStalledUpstreamDropsActive verifies that closing a
+// MixedServer while an upstream HTTP *.tunn request is stalled unblocks the
+// request promptly and releases the backend's active reference count back to 0.
 func TestHandleHTTPCancelStalledUpstreamDropsActive(t *testing.T) {
 	reqArrived := make(chan struct{}, 1)
 	releaseUpstream := make(chan struct{})
@@ -1518,21 +1533,16 @@ func TestHandleHTTPCancelStalledUpstreamDropsActive(t *testing.T) {
 	}
 
 	sp := &fakeSpawner{}
-	h, err := NewHandler(Config{Addr: "127.0.0.1:0", spawn: sp.spawn}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.Close()
-
-	reqCtx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	req := httptest.NewRequest(http.MethodGet, "http://gpu.tunn:"+portStr+"/stall", nil).WithContext(reqCtx)
-	rec := httptest.NewRecorder()
+	srv := startTestProxy(t, Config{Addr: "127.0.0.1:0", spawn: sp.spawn})
 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		h.ServeHTTP(rec, req)
+		client := proxyClient(srv.Addr())
+		resp, err := client.Get("http://gpu.tunn:" + portStr + "/stall")
+		if err == nil {
+			_ = resp.Body.Close()
+		}
 	}()
 
 	select {
@@ -1541,9 +1551,9 @@ func TestHandleHTTPCancelStalledUpstreamDropsActive(t *testing.T) {
 		t.Fatal("timed out waiting for request to reach stalled upstream")
 	}
 
-	h.pool.mu.Lock()
-	b := h.pool.nodes["gpu"]
-	h.pool.mu.Unlock()
+	srv.handler.pool.mu.Lock()
+	b := srv.handler.pool.nodes["gpu"]
+	srv.handler.pool.mu.Unlock()
 	if b == nil {
 		t.Fatal("expected pooled backend for node gpu")
 	}
@@ -1551,22 +1561,20 @@ func TestHandleHTTPCancelStalledUpstreamDropsActive(t *testing.T) {
 		t.Fatalf("backend active while stalled = %d, want 1", got)
 	}
 
-	cancel()
+	_ = srv.mixed.Close()
 
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("handleHTTP hung after r.Context() cancellation")
+		t.Fatal("mixed proxy hung after Close")
 	}
 
-	if got := backendActive(b); got != 0 {
-		t.Fatalf("backend active after cancel = %d, want 0", got)
-	}
+	waitFor(t, 2*time.Second, func() bool { return backendActive(b) == 0 })
 }
 
 // TestHandleConnectPreservesPipelinedBytes verifies that bytes pipelined by a
 // client immediately after the CONNECT request headers are forwarded through
-// the tunnel rather than dropped by Hijack().
+// the tunnel rather than dropped.
 func TestHandleConnectPreservesPipelinedBytes(t *testing.T) {
 	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -1591,11 +1599,7 @@ func TestHandleConnectPreservesPipelinedBytes(t *testing.T) {
 	}
 
 	sp := &fakeSpawner{}
-	srv, err := Start(Config{Addr: "127.0.0.1:0", spawn: sp.spawn})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
+	srv := startTestProxy(t, Config{Addr: "127.0.0.1:0", spawn: sp.spawn})
 
 	conn, err := net.DialTimeout("tcp", srv.Addr(), 2*time.Second)
 	if err != nil {
@@ -1604,8 +1608,6 @@ func TestHandleConnectPreservesPipelinedBytes(t *testing.T) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 
-	// Send CONNECT request and pipelined payload in a single write so net/http's
-	// buffered reader captures the payload before Hijack().
 	raw := fmt.Sprintf("CONNECT gpu.tunn:%s HTTP/1.1\r\nHost: gpu.tunn:%s\r\n\r\npipelined-hello", portStr, portStr)
 	if _, err := io.WriteString(conn, raw); err != nil {
 		t.Fatal(err)

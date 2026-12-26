@@ -804,16 +804,6 @@ func TestDialExitClearsDegradedTargetAndRetriesOnAutoFailure(t *testing.T) {
 	}
 }
 
-func TestMergeRelayExcludesCaseInsensitiveDedup(t *testing.T) {
-	got := mergeRelayExcludes([]string{" AMP-2 ", "amp-1", ""}, []string{"AMP-1", "Amp-2", "  amp-3  "})
-	if strings.Join(got, ",") != "amp-1,amp-2,amp-3" {
-		t.Fatalf("mergeRelayExcludes = %v, want [amp-1 amp-2 amp-3]", got)
-	}
-	if got := mergeRelayExcludes(nil, []string{"", "   "}); len(got) != 0 {
-		t.Fatalf("mergeRelayExcludes(empty) = %v, want nil", got)
-	}
-}
-
 func TestDialerAndExitClientShareSingleDegradedRelayLedger(t *testing.T) {
 	shared := NewDegradedRelayTracker(3 * time.Minute)
 	d := NewDialer(DialerConfig{

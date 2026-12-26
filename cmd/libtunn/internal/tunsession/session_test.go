@@ -106,6 +106,14 @@ func (f *fakeClient) DialExit(ctx context.Context, node exit.ExitNode) (exit.Dia
 	return exit.DialResult{}, errors.New("unused")
 }
 
+func (f *fakeClient) ExitClientConfig(logw io.Writer, onStatusChange func(exit.ExitNode, exit.Status)) exit.ClientConfig {
+	return exit.ClientConfig{
+		Dial:           f.DialExit,
+		OnStatusChange: onStatusChange,
+		Log:            logw,
+	}
+}
+
 func (f *fakeClient) SetNodes(nodes []tnet.Node) {
 	f.mu.Lock()
 	f.setNodesLog = append(f.setNodesLog, slices.Clone(nodes))
@@ -851,11 +859,10 @@ func TestSessionRelayHostDirectHostsAndBypassCallback(t *testing.T) {
 		t.Fatalf("expected external relay IP %s to be bypassed after OnBypassIP", extRelayIP)
 	}
 
-	// Verify appendDirectHost strips ports and IPv6 brackets without mutating base.
-	base := []string{"stun.cloudflare.com"}
-	got := appendDirectHost(base, "[2001:db8::22]:22")
-	if len(base) != 1 || len(got) != 2 || got[1] != "2001:db8::22" {
-		t.Fatalf("appendDirectHost = %v (base=%v), want [stun.cloudflare.com 2001:db8::22]", got, base)
+	// Verify exitdial.DirectHosts strips ports and IPv6 brackets.
+	got := exitdial.DirectHosts("[2001:db8::22]:22")
+	if len(got) == 0 || got[0] != "2001:db8::22" {
+		t.Fatalf("exitdial.DirectHosts = %v, want leading 2001:db8::22", got)
 	}
 }
 
@@ -1263,12 +1270,11 @@ type sharedDegradedFakeClient struct {
 	degradedRelays *exit.DegradedRelayTracker
 }
 
-func (c *sharedDegradedFakeClient) ExitDegradedRelays() *exit.DegradedRelayTracker {
-	return c.degradedRelays
-}
-
-func (c *sharedDegradedFakeClient) ClearExitDegraded() {
-	c.degradedRelays.Clear()
+func (c *sharedDegradedFakeClient) ExitClientConfig(logw io.Writer, onStatusChange func(exit.ExitNode, exit.Status)) exit.ClientConfig {
+	cfg := c.fakeClient.ExitClientConfig(logw, onStatusChange)
+	cfg.DegradedRelays = c.degradedRelays
+	cfg.OnReset = c.degradedRelays.Clear
+	return cfg
 }
 
 func TestSessionSharesClientDegradedRelayLedger(t *testing.T) {

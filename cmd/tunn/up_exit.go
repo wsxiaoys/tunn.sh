@@ -24,7 +24,6 @@ import (
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/winconsole"
 	"tunn.sh/internal/x/link/dial"
-	"tunn.sh/internal/x/stun"
 )
 
 const (
@@ -69,135 +68,51 @@ func defaultExitListenAddr(port int) string {
 	return net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 }
 
-var (
-	upExitDegraded       = exitdial.NewDegradedIPTracker(0)
-	upExitDegradedRelays = exitdial.NewDegradedRelayTracker(0)
-
-	upDialExit               = exitdial.DialExit
-	upAutoMigrateOnConnected = exitdial.AutoMigrateOnConnected
-)
-
 func newUpExitClientConfig(
 	relay string,
 	logw io.Writer,
 	onBypassIP func(netip.Addr),
 	customDial func(relay string, logw io.Writer) exit.DialFunc,
 ) exit.ClientConfig {
-	if customDial != nil {
-		return exit.ClientConfig{
-			Dial: customDial(relay, logw),
-			Log:  logw,
-		}
-	}
-	return exit.ClientConfig{
-		Dial:           newUpExitDial(relay, logw, upExitDegraded, upExitDegradedRelays, false, false, onBypassIP),
-		PeerRelayDial:  newUpExitDial(relay, logw, nil, upExitDegradedRelays, false, true, onBypassIP),
-		DirectDial:     newUpExitDial(relay, logw, upExitDegraded, upExitDegradedRelays, true, false, onBypassIP),
-		DegradedRelays: upExitDegradedRelays,
-		OnReset: func() {
-			upExitDegraded.Clear()
-		},
-		Log: logw,
-	}
-}
-
-// upExitDirectHosts builds the normalized list of always-direct STUN
-// secondary hosts passed to exit.MixedServer so STUN probes measure the
-// host's real WAN mapping instead of the exit node's IP. The central relay
-// (e.g. tunn.sh) is intentionally omitted so users can browse tunn.sh through
-// the exit proxy; STUN UDP/3478 to any host is forced direct at the UDP
-// layer, and tunn up excludes its own MixedServer listener from ssh443 proxy
-// selection to prevent self-proxy loops.
-func upExitDirectHosts() []string {
-	hosts := make([]string, 0, len(stun.DefaultSecondaries))
-	seen := make(map[string]struct{}, len(stun.DefaultSecondaries))
-	for _, raw := range stun.DefaultSecondaries {
-		h := strings.TrimSpace(raw)
-		if hostOnly, _, err := net.SplitHostPort(h); err == nil {
-			h = hostOnly
-		}
-		h = strings.Trim(strings.TrimSpace(h), "[]")
-		h = strings.ToLower(strings.TrimRight(h, "."))
-		if h == "" {
-			continue
-		}
-		if _, dup := seen[h]; dup {
-			continue
-		}
-		seen[h] = struct{}{}
-		hosts = append(hosts, h)
-	}
-	return hosts
-}
-
-func mergeUpExitRelayExcludes(ctx context.Context, target string, degradedRelays *exitdial.DegradedRelayTracker) []string {
-	var out []string
-	if degradedRelays != nil {
-		out = append(out, degradedRelays.Excluded(target)...)
-	}
-	out = append(out, exit.ExcludePeerRelaysFromContext(ctx)...)
-	return exit.CleanRelayNames(out)
-}
-
-func newUpExitDial(relay string, logw io.Writer, degraded *exitdial.DegradedIPTracker, degradedRelays *exitdial.DegradedRelayTracker, directOnly, peerRelayOnly bool, onBypassIP func(netip.Addr)) exit.DialFunc {
 	if strings.TrimSpace(relay) == "" {
 		relay = upDefaultRelay
 	}
 	if logw == nil {
 		logw = io.Discard
 	}
-	signerSource := newDesktopExitSignerSource(relay)
-	return func(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
-		sshCmd := strings.Fields(os.Getenv("TUNN_SSH"))
-		if len(sshCmd) == 0 {
-			sshCmd = []string{"ssh"}
+	if customDial != nil {
+		return exit.ClientConfig{
+			Dial: customDial(relay, logw),
+			Log:  logw,
 		}
-		var onConnected func(ec *dial.ExitConn, sess *exit.Session) func()
-		if !peerRelayOnly {
-			onConnected = upAutoMigrateOnConnected(exitdial.AutoMigrateOptions{
-				Target:         node.Name,
-				Degraded:       degraded,
-				DegradedRelays: degradedRelays,
-				SubscribeRoam:  netmon.Subscribe,
-				Log:            logw,
-				LogPrefix:      "tunn up",
-			})
-		}
-		return upDialExit(ctx, exitdial.ExitDialConfig{
-			BuildDialConfig: func(dctx context.Context, target string) dial.Config {
-				dcfg := dial.Config{
-					Relay:          relay,
-					Target:         target,
-					Port:           "22",
-					Log:            logw,
-					OnPeerEndpoint: onBypassIP,
-					RelayTransport: cli.NewTransport(cli.TransportConfig{
-						Relay:  relay,
-						Target: target,
-						Port:   "22",
-						SSH:    sshCmd,
-					}),
-				}
-				device.ApplyDialEnv(&dcfg, env.CacheDir(), env.StateDir())
-				if peerRelayOnly {
-					dcfg.PeerRelayOnly = true
-					dcfg.ExcludePeerRelays = mergeUpExitRelayExcludes(dctx, target, degradedRelays)
-				} else {
-					dcfg.DirectOnly = directOnly
-					if degraded != nil {
-						dcfg.SkipDirectIPs = degraded.SkippedIPs(target)
-					}
-					if !directOnly {
-						dcfg.ExcludePeerRelays = mergeUpExitRelayExcludes(dctx, target, degradedRelays)
-					}
-				}
-				return dcfg
-			},
-			SignerSource: signerSource,
-			OnConnected:  onConnected,
-			Degraded:     degraded,
-		}, node)
 	}
+	return exitdial.NewExitClientConfig(exitdial.ExitClientOptions{
+		BuildDialConfig: func(_ context.Context, target string) dial.Config {
+			sshCmd := strings.Fields(os.Getenv("TUNN_SSH"))
+			if len(sshCmd) == 0 {
+				sshCmd = []string{"ssh"}
+			}
+			dcfg := dial.Config{
+				Relay:          relay,
+				Target:         target,
+				Port:           "22",
+				Log:            logw,
+				OnPeerEndpoint: onBypassIP,
+				RelayTransport: cli.NewTransport(cli.TransportConfig{
+					Relay:  relay,
+					Target: target,
+					Port:   "22",
+					SSH:    sshCmd,
+				}),
+			}
+			device.ApplyDialEnv(&dcfg, env.CacheDir(), env.StateDir())
+			return dcfg
+		},
+		SignerSource:  newDesktopExitSignerSource(relay),
+		SubscribeRoam: netmon.Subscribe,
+		Log:           logw,
+		LogPrefix:     "tunn up",
+	})
 }
 
 // fetchRoomNodesArgsFor builds the OpenSSH arguments for `ssh <relay> info --json`.

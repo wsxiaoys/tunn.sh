@@ -24,6 +24,7 @@ var allowedInternalSeams = map[string]bool{
 	"Client.DialExitDirect":     true,
 	"Client.DialExitPeerRelay":  true,
 	"Client.ExitDegradedRelays": true,
+	"Client.ExitClientConfig":   true,
 }
 
 type apiLeak struct {

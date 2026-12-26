@@ -13,6 +13,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/device/exitdial"
+	"tunn.sh/internal/exit"
 )
 
 // blockingDialer simulates a black-holed node dial: Dial blocks until its ctx
@@ -93,23 +94,23 @@ func TestNodeDialIsBounded(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = s.Close() })
 
-	// 1. Direct openNode check: must return a typed *socksError (not a bare ctx error).
+	// 1. Direct dialTunn check: must return a typed *exit.SOCKS5ReplyError (not a bare ctx error).
 	openDone := make(chan error, 1)
 	go func() {
-		_, err := s.openNode("laptop", "80")
+		_, err := s.dialTunn(context.Background(), "laptop", 80)
 		openDone <- err
 	}()
 	select {
 	case err := <-openDone:
-		var se *socksError
+		var se *exit.SOCKS5ReplyError
 		if !errors.As(err, &se) {
-			t.Fatalf("openNode err = %T (%v), want *socksError", err, err)
+			t.Fatalf("dialTunn err = %T (%v), want *exit.SOCKS5ReplyError", err, err)
 		}
-		if se.code != repHostUnreachable {
-			t.Fatalf("openNode code = %#x, want %#x (repHostUnreachable)", se.code, repHostUnreachable)
+		if se.Code != repHostUnreachable {
+			t.Fatalf("dialTunn code = %#x, want %#x (repHostUnreachable)", se.Code, repHostUnreachable)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatalf("openNode wedged past watchdog (bound=%v)", bound)
+		t.Fatalf("dialTunn wedged past watchdog (bound=%v)", bound)
 	}
 
 	// 2. End-to-end SOCKS5 CONNECT over the loopback listener.

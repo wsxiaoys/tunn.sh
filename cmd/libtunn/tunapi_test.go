@@ -98,6 +98,14 @@ func (f *fakeTunClient) DialExit(ctx context.Context, node exit.ExitNode) (exit.
 	return exit.DialResult{}, errors.New("unused")
 }
 
+func (f *fakeTunClient) ExitClientConfig(logw io.Writer, onStatusChange func(exit.ExitNode, exit.Status)) exit.ClientConfig {
+	return exit.ClientConfig{
+		Dial:           f.DialExit,
+		OnStatusChange: onStatusChange,
+		Log:            logw,
+	}
+}
+
 func (f *fakeTunClient) SetNodes(nodes []tnet.Node) {
 	if f.setNodesFn != nil {
 		f.setNodesFn(nodes)
@@ -568,6 +576,14 @@ func (b *blockingTunClient) DialContext(ctx context.Context, _, _ string) (net.C
 	<-dctx.Done()
 	b.errCh <- dctx.Err()
 	return nil, dctx.Err()
+}
+
+func (b *blockingTunClient) ExitClientConfig(logw io.Writer, onStatusChange func(exit.ExitNode, exit.Status)) exit.ClientConfig {
+	return exit.ClientConfig{
+		Dial:           b.DialExit,
+		OnStatusChange: onStatusChange,
+		Log:            logw,
+	}
 }
 
 func (b *blockingTunClient) DialExit(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {

@@ -329,6 +329,10 @@ func (s *MixedServer) handleSOCKS5UDPAssociate(conn net.Conn, br *bufio.Reader, 
 		_ = writeSOCKS5Reply(conn, socks5RepGeneralFailure)
 		return
 	}
+	if s.cfg.Client == nil {
+		_ = writeSOCKS5Reply(conn, socks5ReplyForErr(ErrNoExitNode))
+		return
+	}
 
 	dialCtx, dialCancel := context.WithTimeout(s.ctx, mixedHandshakeTimeout)
 	udpSess, err := s.cfg.Client.OpenUDP(dialCtx)
@@ -546,7 +550,7 @@ func (s *MixedServer) udpReadLoop(udpConn *net.UDPConn) {
 		// Always send STUN probes (UDP/3478) directly so NAT detection and P2P
 		// hole-punching measure the real WAN mapping instead of the exit node's
 		// IP, even when the target host (e.g. tunn.sh) routes through the exit.
-		if target.Port == stunUDPPort || s.shouldRouteDirect(targetHost) {
+		if target.Port == stunUDPPort || s.ShouldRouteDirect(targetHost) {
 			assoc.sendDirect(target, payload, udpConn)
 			continue
 		}

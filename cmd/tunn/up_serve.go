@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"tunn.sh/internal/device/exitdial"
 	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
@@ -70,11 +71,15 @@ func setupUpExitServer(
 		DialTunn: func(ctx context.Context, node string, port uint16) (net.Conn, error) {
 			return proxyHandler.DialNode(ctx, node, int(port))
 		},
-		TunnHTTPHandler: proxyHandler,
 		ShouldRewriteTunn: func(host string, port uint16) bool {
 			return proxyHandler.ShouldRewriteHost(host, int(port))
 		},
-		DirectHosts: upExitDirectHosts(),
+		OnTunnHTTPResponse: proxyHandler.RecordRecentOrigin,
+		OnTunnHostRejected: proxyHandler.HandleHostRejection,
+		FormatTunnHTTPError: func(node string, port uint16, err error) (int, string, string) {
+			return proxyHandler.FormatDialError(node, int(port), err)
+		},
+		DirectHosts: exitdial.DirectHosts(),
 		Log:         logWriter,
 	})
 	if err != nil {
