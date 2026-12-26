@@ -109,6 +109,7 @@ class _RecordingAuxSession extends ControllableAuxSession {
     String? cwd,
     String? harness,
     String? prompt,
+    String? workspace,
   }) async {
     if (action == TerminalTabAction.newTab) {
       newTabCalls.add(
@@ -121,6 +122,7 @@ class _RecordingAuxSession extends ControllableAuxSession {
       cwd: cwd,
       harness: harness,
       prompt: prompt,
+      workspace: workspace,
     );
   }
 }
