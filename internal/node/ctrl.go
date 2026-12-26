@@ -17,6 +17,7 @@ import (
 type connState struct {
 	mu    sync.Mutex
 	shell *session
+	fp    string // authenticated caller key fingerprint (SHA256:...); immutable after creation
 }
 
 func (c *connState) setShell(s *session) {

@@ -279,6 +279,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 	// Inject room ID, live-counts opt-in, and authorized recipients BEFORE
 	// attaching the control stream so the initial sealed agent snapshot has
 	// them populated.
+	srv.setRoom(w.Room)
 	srv.agents.setRoom(w.Room, w.Name)
 	direct.SetRoom(w.Room, w.Name)
 	srv.agents.setLiveCounts(w.LiveCounts)
