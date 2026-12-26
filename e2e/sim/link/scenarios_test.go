@@ -3,7 +3,6 @@ package linksim
 import (
 	"context"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 
@@ -393,8 +392,30 @@ func TestLinkSimRoamUnderBidirectionalLoad(t *testing.T) {
 		if n := sim.targetLn.ResumeSessionCount(); n != 1 {
 			t.Fatalf("ResumeSessionCount = %d, want 1", n)
 		}
-		if logs := sim.logBuf.String(); strings.Contains(logs, "no eligible peer relays") {
-			t.Fatalf("single-peer-relay roam hit signaling storm (no eligible peer relays):\n%s", logs)
+		// Verify no genuine signaling-storm or spurious all-excluded failure:
+		// 1) Zero "no eligible peer relays" replies when at least one enabled
+		//    peer relay was not in req.Exclude (i.e. the server had a relay to
+		//    offer and failed to offer it). When the single active peer relay IS
+		//    excluded by pathController.skippedPeerRelays during a background
+		//    probe, "no eligible peer relays" is expected and harmless.
+		// 2) Total Relay() calls stay bounded. Over -count=20, the observed max
+		//    was 2 (initial arm + post-roam re-dial). Each background upgrade
+		//    probe on the peer-relay tier issues at most 1 Relay() call per
+		//    upgradeBackoff step ("upgrade: no faster path (...), backoff 250ms",
+		//    then 500ms), and downgrade probes at most 1 per degradeBackoff step
+		//    (400ms, 800ms). A bound of 10 gives 5x headroom over the observed
+		//    max for loaded CI runners while still catching a signaling storm.
+		signals := sim.RelaySignals()
+		for i, sig := range signals {
+			if sig.NoEligibleRelay && len(sig.EligibleEnabled) > 0 {
+				t.Fatalf("unexpected no eligible peer relays reply on Relay #%d: exclude=%v eligible=%v\n%s",
+					i, sig.Exclude, sig.EligibleEnabled, sim.logBuf.String())
+			}
+		}
+		const maxRelaySignals = 10
+		if len(signals) > maxRelaySignals {
+			t.Fatalf("Relay() signal count = %d, want <= %d (signals=%+v)\n%s",
+				len(signals), maxRelaySignals, signals, sim.logBuf.String())
 		}
 		_ = conn.Close()
 		drv.WaitReader()
