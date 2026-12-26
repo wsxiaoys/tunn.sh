@@ -14,6 +14,16 @@ export function capitalize(s: string): string {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
+const NODE_PANEL_PORT = 22879;
+const SINGLE_LABEL_NODE_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i;
+
+export function nodePanelUrl(name: string): string | null {
+  if (!name || !SINGLE_LABEL_NODE_RE.test(name)) {
+    return null;
+  }
+  return `http://${name.toLowerCase()}.tunn:${NODE_PANEL_PORT}/`;
+}
+
 export function isSafeTunnHTTPURL(raw: string): boolean {
   try {
     const u = new URL(raw);

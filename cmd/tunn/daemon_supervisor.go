@@ -130,6 +130,12 @@ type daemonSupervisor struct {
 	// upRuntime so status roles and exit/topology peers ride one poll).
 	roomCache *roomInfoCache
 
+	// Short-TTL cache for the local node name used by localSecurityMiddleware
+	// so incoming <self>.tunn requests do not re-read daemon.json on every hit.
+	selfNodeMu    sync.Mutex
+	selfNodeCache string
+	selfNodeAt    time.Time
+
 	// Fatal/exit propagation when Node exits on its own with Device stopped.
 	exitCodeMu sync.Mutex
 	exitCode   int
@@ -320,7 +326,7 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 
 	var tcpSrv *http.Server
 	if tcpLn != nil {
-		secured := localSecurityMiddleware(d.panelPort, mux)
+		secured := localSecurityMiddleware(d.panelPort, mux, d.selfNodeName)
 		panelHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodConnect && !r.URL.IsAbs() && r.URL.Host == "" && r.URL.Path == webproxy.PACPath {
 				if ph := d.activeProxyHandler(); ph != nil {
@@ -978,6 +984,35 @@ func (d *daemonSupervisor) buildMux() *http.ServeMux {
 	}
 	mux.Handle("/", newWebUIHandler(sub))
 	return mux
+}
+
+const (
+	selfNodeCacheTTL      = 5 * time.Second
+	selfNodeEmptyCacheTTL = 1 * time.Second
+)
+
+func (d *daemonSupervisor) selfNodeName() string {
+	now := time.Now()
+	d.selfNodeMu.Lock()
+	if !d.selfNodeAt.IsZero() {
+		ttl := selfNodeCacheTTL
+		if d.selfNodeCache == "" {
+			ttl = selfNodeEmptyCacheTTL
+		}
+		if now.Sub(d.selfNodeAt) < ttl {
+			name := d.selfNodeCache
+			d.selfNodeMu.Unlock()
+			return name
+		}
+	}
+	d.selfNodeMu.Unlock()
+
+	name := localNodeName()
+	d.selfNodeMu.Lock()
+	d.selfNodeCache = name
+	d.selfNodeAt = now
+	d.selfNodeMu.Unlock()
+	return name
 }
 
 func (d *daemonSupervisor) cachedRoomRoles() *roomRoles {

@@ -11,6 +11,7 @@ import {
   aggregateInboundSessions,
   formatExitPathHeadline,
   formatUptime,
+  nodePanelUrl,
 } from "../utils";
 import { IsoTopologyMap, buildTopoNodeList } from "./IsoTopologyMap";
 import { StatusLamp } from "./StatusLamp";
@@ -358,19 +359,44 @@ export function TopologyView({
                 ))}
               </div>
 
-              {!inspected.isLocal &&
-                !inspected.isDevice &&
-                inspected.canPing !== false && (
-                <button
-                  id="inspector-ping-btn"
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={inspectedBusy}
-                  onClick={() => onPingNode(inspected.name)}
-                >
-                  {inspectedBusy ? "Pinging…" : "Ping"}
-                </button>
-              )}
+              {(() => {
+                const panelUrl =
+                  !inspected.isLocal && !inspected.isDevice
+                    ? nodePanelUrl(inspected.name)
+                    : null;
+                const canPing =
+                  !inspected.isLocal &&
+                  !inspected.isDevice &&
+                  inspected.canPing !== false;
+                if (!panelUrl && !canPing) return null;
+                return (
+                  <div className="inspector-actions">
+                    {panelUrl && (
+                      <a
+                        id="inspector-panel-link"
+                        className="btn inspector-panel-link"
+                        href={panelUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title={panelUrl}
+                      >
+                        Panel :22879 ↗
+                      </a>
+                    )}
+                    {canPing && (
+                      <button
+                        id="inspector-ping-btn"
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={inspectedBusy}
+                        onClick={() => onPingNode(inspected.name)}
+                      >
+                        {inspectedBusy ? "Pinging…" : "Ping"}
+                      </button>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
 
             {inspected.note && (

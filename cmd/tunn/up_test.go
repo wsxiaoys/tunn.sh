@@ -1372,7 +1372,7 @@ func TestUpRewritePromptAndOpenRedirectValidation(t *testing.T) {
 
 	// Start mux via httptest to verify GET /v1/web/rewrite-prompt.
 	mux := rt.buildMux()
-	srv := localSecurityMiddleware(22879, mux)
+	srv := localSecurityMiddleware(22879, mux, nil)
 
 	rec := &responseCapture{header: make(http.Header)}
 	req, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:22879/v1/web/rewrite-prompt?id="+id, nil)
@@ -1503,4 +1503,149 @@ func TestWebUIHandlerPlaceholderAndBundle(t *testing.T) {
 			t.Fatalf("POST / status = %d, want 405", postRec.Code)
 		}
 	})
+}
+
+func TestLocalSecurityMiddlewareSelfTunnHost(t *testing.T) {
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	cases := []struct {
+		name         string
+		selfNode     func() string
+		method       string
+		path         string
+		host         string
+		origin       string
+		secFetchSite string
+		wantStatus   int
+	}{
+		{
+			name:       "GET /v1/status allows self.tunn host",
+			selfNode:   func() string { return "buildbox" },
+			method:     http.MethodGet,
+			path:       "/v1/status",
+			host:       "buildbox.tunn:22879",
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "GET /v1/status allows self.tunn host case-insensitively",
+			selfNode:   func() string { return "BuildBox" },
+			method:     http.MethodGet,
+			path:       "/v1/status",
+			host:       "BUILDBOX.TUNN:22879",
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "GET /v1/status rejects other.tunn host",
+			selfNode:   func() string { return "buildbox" },
+			method:     http.MethodGet,
+			path:       "/v1/status",
+			host:       "other.tunn:22879",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "GET /v1/status rejects self.tunn when selfNode is nil",
+			selfNode:   nil,
+			method:     http.MethodGet,
+			path:       "/v1/status",
+			host:       "buildbox.tunn:22879",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "GET /v1/status rejects self.tunn when selfNode returns empty",
+			selfNode:   func() string { return "" },
+			method:     http.MethodGet,
+			path:       "/v1/status",
+			host:       "buildbox.tunn:22879",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "GET /v1/status rejects self.tunn when selfNode returns invalid multi-label name",
+			selfNode:   func() string { return "bad.name" },
+			method:     http.MethodGet,
+			path:       "/v1/status",
+			host:       "bad.name.tunn:22879",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:         "POST /v1/exit allows same-origin self.tunn",
+			selfNode:     func() string { return "buildbox" },
+			method:       http.MethodPost,
+			path:         "/v1/exit",
+			host:         "buildbox.tunn:22879",
+			origin:       "http://buildbox.tunn:22879",
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusOK,
+		},
+		{
+			name:         "POST /v1/exit rejects loopback Origin on self.tunn Host",
+			selfNode:     func() string { return "buildbox" },
+			method:       http.MethodPost,
+			path:         "/v1/exit",
+			host:         "buildbox.tunn:22879",
+			origin:       "http://127.0.0.1:22879",
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusForbidden,
+		},
+		{
+			name:         "POST /v1/exit rejects localhost Origin on self.tunn Host",
+			selfNode:     func() string { return "buildbox" },
+			method:       http.MethodPost,
+			path:         "/v1/exit",
+			host:         "buildbox.tunn:22879",
+			origin:       "http://localhost:22879",
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusForbidden,
+		},
+		{
+			name:         "POST /v1/exit rejects self.tunn Origin on loopback Host",
+			selfNode:     func() string { return "buildbox" },
+			method:       http.MethodPost,
+			path:         "/v1/exit",
+			host:         "127.0.0.1:22879",
+			origin:       "http://buildbox.tunn:22879",
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusForbidden,
+		},
+		{
+			name:         "POST /v1/exit rejects cross-site Sec-Fetch-Site on self.tunn Host",
+			selfNode:     func() string { return "buildbox" },
+			method:       http.MethodPost,
+			path:         "/v1/exit",
+			host:         "buildbox.tunn:22879",
+			origin:       "http://buildbox.tunn:22879",
+			secFetchSite: "cross-site",
+			wantStatus:   http.StatusForbidden,
+		},
+		{
+			name:         "POST /v1/exit preserves loopback Origin interoperability",
+			selfNode:     func() string { return "buildbox" },
+			method:       http.MethodPost,
+			path:         "/v1/exit",
+			host:         "127.0.0.1:22879",
+			origin:       "http://localhost:22879",
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusOK,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := localSecurityMiddleware(22879, okHandler, tc.selfNode)
+			req := httptest.NewRequest(tc.method, "http://"+tc.host+tc.path, nil)
+			req.Host = tc.host
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.secFetchSite != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.secFetchSite)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body=%q)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+		})
+	}
 }
