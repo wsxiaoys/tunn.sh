@@ -276,6 +276,12 @@ func (s *Server) initMetrics(cfg Config, m *metrics.Metrics) {
 		func() float64 { return float64(s.Mesh.HeldNodes()) },
 		func() float64 { return float64(s.callers.Count()) },
 	)
+	m.RegisterExposeGauge(func() float64 {
+		if s.Expose == nil {
+			return 0
+		}
+		return float64(s.Expose.Count())
+	})
 	metricsMux := http.NewServeMux()
 	metricsMux.Handle("GET /metrics", m.Handler())
 	s.Metrics = &http.Server{
@@ -460,6 +466,7 @@ func (s *Server) initWeb(cfg Config, m *metrics.Metrics) error {
 	rel := edgehttp.New(edgehttp.Config{Mesh: s.Mesh, Pair: s.Pair, Origins: origins,
 		Jump: s.Public.Jump(), IPHeader: cfg.WebIPHeader, EdgeRegion: cfg.EdgeRegion,
 		HandleSSH: s.HandleConn, Metrics: m,
+		ExposeDomain: s.ExposeDomain, Expose: s.Expose, Peers: s.Peers,
 		Installer: httpInstaller{pub: s.Public, clients: s.clients, dlBaseURL: s.DownloadBaseURL}})
 	s.Web = &http.Server{
 		Addr:              cfg.WebAddr,

@@ -196,13 +196,16 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 		return false, nil
 	}
 	if s.ExposeDomain == "" || s.Expose == nil {
+		s.metrics.IncExposeRejected("disabled")
 		return false, nil
 	}
 	if ctx.User() != exposeUser {
+		s.metrics.IncExposeRejected("auth")
 		return false, nil
 	}
 	key := contextKey(ctx)
 	if key == "" {
+		s.metrics.IncExposeRejected("auth")
 		return false, nil
 	}
 	res, ok, err := s.Mesh.Store.Lookup(key)
@@ -210,7 +213,12 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 		slog.Warn("expose tcpip-forward store lookup failed", "err", err)
 		return false, nil
 	}
+	if !ok {
+		s.metrics.IncExposeRejected("auth")
+		return false, nil
+	}
 	if !expose.MemberAllowed(res, ok, res.Room.ID) {
+		s.metrics.IncExposeRejected("restricted")
 		return false, nil
 	}
 
@@ -220,6 +228,7 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 		return false, nil
 	}
 	if reqPayload.BindPort > 65535 {
+		s.metrics.IncExposeRejected("invalid_name")
 		return false, nil
 	}
 	replyPort := reqPayload.BindPort
@@ -242,6 +251,7 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 	}
 	if _, dup := st.forwards[fwdKey]; dup {
 		st.mu.Unlock()
+		s.metrics.IncExposeRejected("conflict")
 		return false, nil
 	}
 	alreadyActivated := st.activated
@@ -275,6 +285,12 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 	})
 	if err != nil {
 		tr.CloseIdleConnections()
+		switch {
+		case errors.Is(err, expose.ErrConflict):
+			s.metrics.IncExposeRejected("conflict")
+		case errors.Is(err, expose.ErrInvalidName), errors.Is(err, expose.ErrInvalidRoomID):
+			s.metrics.IncExposeRejected("invalid_name")
+		}
 		slog.Info("expose tcpip-forward rejected", "room", res.Room.ID, "bind", reqPayload.BindAddr, "err", err)
 		return false, nil
 	}

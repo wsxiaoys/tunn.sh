@@ -163,7 +163,8 @@ A few `tunn.sh`-specific behaviors to know:
   is `localhost`, the node probes IPv4 (`127.0.0.1`) and then IPv6 (`::1`), so
   `::1`-bound dev servers (such as Node or Vite) work automatically.
   Non-loopback targets are rejected, and reverse port forwarding (`-R`) is not
-  supported.
+  supported on nodes (to expose a local HTTP service publicly through the edge
+  server, see [Expose a local web app publicly](#expose-a-local-web-app-publicly-ssh--r)).
 - **Remote-SSH editors:** the embedded SSH server handles SFTP, local port
   forwarding, and OpenSSH keepalives (`keepalive@openssh.com`), so VS Code
   Remote-SSH, Cursor, and Zed work over direct QUIC or relay without extra
@@ -233,6 +234,51 @@ routed (multi-label names like `a.b.tunn` are rejected).
   (keeping the panel and persistent signal socket running), or run `tunn down`
   to restore only the system PAC settings that `tunn` applied and stop and
   remove the user service.
+
+### Expose a local web app publicly (`ssh -R`)
+
+When your `tunn.sh` server has a dedicated public expose domain configured
+(`--expose-domain expose.example.com` / `TUNN_EXPOSE_DOMAIN`), any room device
+or unrestricted node can expose a local HTTP, WebSocket, or SSE service to the
+public web using standard OpenSSH `-R` — with no extra client install:
+
+```sh
+# 1. Default room URL (https://<room-id>.expose.example.com)
+ssh -R 80:127.0.0.1:3000 expose@tunn.sh
+
+# 2. Named / multi-service URLs in the same room
+ssh -R web:80:127.0.0.1:3000 -R api:80:127.0.0.1:8080 expose@tunn.sh
+# -> https://web-<room-id>.expose.example.com
+# -> https://api-<room-id>.expose.example.com
+
+# 3. Session options: preserve public Host header, require Basic Auth, set TTL
+ssh -R 80:127.0.0.1:3000 expose@tunn.sh -- --preserve-host --auth user:pass --ttl 4h
+```
+
+Without `-N`, `expose@tunn.sh` prints the assigned `https://` URLs and streams a
+compact live access log until you press **Ctrl-C** (or `--ttl` expires). Use
+`ssh -N -R 80:127.0.0.1:3000 expose@tunn.sh` for headless/background forwarding
+with defaults. By default, `Host` is rewritten to `localhost` so local dev
+servers (Vite, Next.js, Astro) work without DNS-rebinding errors; pass
+`--preserve-host` to forward the public `Host` header unchanged.
+
+To expose an HTTP service running on **another node** in your room:
+
+```sh
+# Option A (recommended, direct from the target node — no laptop hop):
+ssh -t builder.tunn 'ssh -R app:80:127.0.0.1:8765 expose@tunn.sh'
+# -> https://app-<room-id>.expose.example.com
+
+# Option B (via your laptop, works even if the target node is restricted):
+ssh -fNL 18765:127.0.0.1:8765 builder.tunn
+ssh -R app:80:127.0.0.1:18765 expose@tunn.sh
+```
+
+Public expose is an **opt-in L7 TLS-terminating reverse proxy** on the edge
+server (outside the E2EE blind-relay path used by `<node>.tunn` and `tunn up`).
+All incoming `X-Tunn-*` headers from public clients are stripped before reaching
+your backend, and revoking or restricting the forwarding key immediately tears
+down the tunnel. See [Security & Threat Model](security-model.md) for details.
 
 ## 5. Access from a phone or Mac
 
