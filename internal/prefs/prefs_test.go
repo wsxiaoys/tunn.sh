@@ -1,10 +1,15 @@
 package prefs
 
 import (
+	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestLoadMissingReturnsDefault(t *testing.T) {
@@ -329,5 +334,203 @@ func TestNodeDeviceRelayDefaultsAndRoundTrip(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, full) {
 		t.Fatalf("round-trip full: got %+v, want %+v", got, full)
+	}
+}
+
+func TestUpdateBasicsAndAbortOnError(t *testing.T) {
+	dir := t.TempDir()
+
+	if _, err := Update("", func(*Prefs) error { return nil }); err == nil {
+		t.Fatal("Update with empty dataDir succeeded, want error")
+	}
+	if _, err := Update(dir, nil); err == nil {
+		t.Fatal("Update with nil fn succeeded, want error")
+	}
+
+	// Seed via Update and verify normalization and return value.
+	got, err := Update(dir, func(p *Prefs) error {
+		p.Relay = "relay.example.test:2222"
+		p.Node.Enabled = true
+		p.Web.Rewrite = map[string]bool{
+			"VITE.TUNN:5173": true,
+			"not-valid":      true,
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Update seed: %v", err)
+	}
+	if !got.Node.Enabled || got.Relay != "relay.example.test:2222" {
+		t.Fatalf("Update returned %+v", got)
+	}
+	if want := map[string]bool{"vite.tunn:5173": true}; !reflect.DeepEqual(got.Web.Rewrite, want) {
+		t.Fatalf("Update returned Rewrite=%+v, want %+v", got.Web.Rewrite, want)
+	}
+
+	// Returning a sentinel error aborts without modifying disk.
+	errAbort := errors.New("abort")
+	_, err = Update(dir, func(p *Prefs) error {
+		p.Device.Enabled = true
+		return errAbort
+	})
+	if !errors.Is(err, errAbort) {
+		t.Fatalf("Update abort err = %v, want %v", err, errAbort)
+	}
+	after, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load after abort: %v", err)
+	}
+	if after.Device.Enabled {
+		t.Fatal("aborted Update wrote Device.Enabled=true to disk")
+	}
+}
+
+func TestUpdateConcurrentGoroutinesDisjointFields(t *testing.T) {
+	dir := t.TempDir()
+	const nOrigins = 12
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, nOrigins+4)
+	run := func(fn func(*Prefs) error) {
+		defer wg.Done()
+		if _, err := Update(dir, fn); err != nil {
+			errCh <- err
+		}
+	}
+
+	wg.Add(nOrigins + 4)
+	go run(func(p *Prefs) error {
+		time.Sleep(5 * time.Millisecond)
+		p.Node.Enabled = true
+		p.Node.Shell = "rex"
+		return nil
+	})
+	go run(func(p *Prefs) error {
+		time.Sleep(5 * time.Millisecond)
+		p.Device.Enabled = true
+		p.PanelPort = 23879
+		return nil
+	})
+	go run(func(p *Prefs) error {
+		time.Sleep(5 * time.Millisecond)
+		p.Web.Enabled = true
+		return nil
+	})
+	go run(func(p *Prefs) error {
+		time.Sleep(5 * time.Millisecond)
+		p.Relay = "relay.example.test:2222"
+		p.SSH443 = true
+		return nil
+	})
+	for i := range nOrigins {
+		origin := fmt.Sprintf("node-%d.tunn:%d", i, 3000+i)
+		go run(func(p *Prefs) error {
+			if p.Web.Rewrite == nil {
+				p.Web.Rewrite = make(map[string]bool)
+			}
+			p.Web.Rewrite[origin] = true
+			return nil
+		})
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent Update failed: %v", err)
+	}
+
+	got, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !got.Node.Enabled || got.Node.Shell != "rex" ||
+		!got.Device.Enabled || got.PanelPort != 23879 ||
+		!got.Web.Enabled || got.Relay != "relay.example.test:2222" || !got.SSH443 {
+		t.Fatalf("disjoint fields clobbered: %+v", got)
+	}
+	if len(got.Web.Rewrite) != nOrigins {
+		t.Fatalf("Web.Rewrite has %d entries, want %d: %+v", len(got.Web.Rewrite), nOrigins, got.Web.Rewrite)
+	}
+	for i := range nOrigins {
+		origin := fmt.Sprintf("node-%d.tunn:%d", i, 3000+i)
+		if !got.Web.Rewrite[origin] {
+			t.Errorf("Web.Rewrite missing %q", origin)
+		}
+	}
+}
+
+func TestUpdateCrossProcessHelper(t *testing.T) {
+	dir := os.Getenv("TUNN_TEST_PREFS_UPDATE_DIR")
+	field := os.Getenv("TUNN_TEST_PREFS_UPDATE_FIELD")
+	if dir == "" || field == "" {
+		return
+	}
+	_, err := Update(dir, func(p *Prefs) error {
+		// Hold the lock briefly so overlapping processes contend on flock.
+		time.Sleep(15 * time.Millisecond)
+		switch field {
+		case "node":
+			p.Node.Enabled = true
+			p.Node.Shell = "tmux"
+		case "device":
+			p.Device.Enabled = true
+			p.PanelPort = 23456
+		case "web":
+			p.Web.Enabled = true
+			if p.Web.Rewrite == nil {
+				p.Web.Rewrite = make(map[string]bool)
+			}
+			p.Web.Rewrite["app.tunn:5173"] = true
+		case "relay":
+			p.Relay = "relay.example.test:2222"
+			p.SSH443 = true
+		default:
+			return fmt.Errorf("unknown field %q", field)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("helper Update(%s): %v", field, err)
+	}
+}
+
+func TestUpdateCrossProcessDisjointFields(t *testing.T) {
+	if os.Getenv("TUNN_TEST_PREFS_UPDATE_DIR") != "" {
+		return
+	}
+	dir := t.TempDir()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	fields := []string{"node", "device", "web", "relay"}
+	cmds := make([]*exec.Cmd, len(fields))
+	for i, f := range fields {
+		cmd := exec.Command(exe, "-test.run=^TestUpdateCrossProcessHelper$")
+		cmd.Env = append(os.Environ(),
+			"TUNN_TEST_PREFS_UPDATE_DIR="+dir,
+			"TUNN_TEST_PREFS_UPDATE_FIELD="+f,
+		)
+		cmds[i] = cmd
+	}
+	for _, cmd := range cmds {
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start helper: %v", err)
+		}
+	}
+	for i, cmd := range cmds {
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("helper %s failed: %v", fields[i], err)
+		}
+	}
+
+	got, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !got.Node.Enabled || got.Node.Shell != "tmux" ||
+		!got.Device.Enabled || got.PanelPort != 23456 ||
+		!got.Web.Enabled || !got.Web.Rewrite["app.tunn:5173"] ||
+		got.Relay != "relay.example.test:2222" || !got.SSH443 {
+		t.Fatalf("cross-process Update clobbered disjoint fields: %+v", got)
 	}
 }

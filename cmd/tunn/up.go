@@ -23,7 +23,7 @@ import (
 )
 
 // The caller-side `tunn up` / `tunn down` commands, backed by the unified
-// `tunn _daemon` supervisor (or standalone foreground `serveUp` for `tunn up -f`).
+// `tunn _daemon` supervisor (including foreground device mode for `tunn up -f`).
 const (
 	// upDefaultRelay is the default relay address when unset in prefs.json.
 	upDefaultRelay = prefs.DefaultRelay
@@ -109,13 +109,15 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 	if foreground {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		cfg := upDaemonConfig{
-			Addr:       addr,
-			Relay:      effRelay,
-			Log:        stderr,
-			LogPath:    daemonLogFilePath(),
-			Foreground: true,
-			OnReady: func(bound string) {
+		supCfg := daemonSupervisorConfig{
+			Mode:              daemonModeForegroundDevice,
+			RelayOverride:     effRelay,
+			RelaySet:          true,
+			PanelPortOverride: effPort,
+			PanelPortSet:      true,
+			LogPath:           daemonLogFilePath(),
+			ExtraLog:          stderr,
+			OnReady: func(bound, _ string) {
 				panelURL := "http://" + bound + "/"
 				fmt.Fprintln(stdout, "✔ tunn up (foreground)")
 				fmt.Fprintf(stdout, "  panel:   %s\n", panelURL)
@@ -126,7 +128,7 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 				}
 			},
 		}
-		return serveUp(ctx, cfg, stderr)
+		return runUnifiedDaemon(ctx, supCfg, stderr)
 	}
 
 	if isWindowsSystemDaemon() {
@@ -134,18 +136,43 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 		return exitErr
 	}
 
-	// Persist device.enabled=true (and explicit --relay / --port) in prefs.json
-	// before starting or signalling the unified daemon.
-	p.Device.Enabled = true
-	if relaySet {
-		p.Relay = effRelay
-	}
-	if portSet {
-		p.PanelPort = effPort
-	}
-	if err := prefs.Save(dataDir, p); err != nil {
-		fmt.Fprintln(stderr, "tunn.sh: up: prefs:", err)
-		return exitErr
+	// When the unified daemon is already live on daemon.sock, dc.deviceStart()
+	// owns persisting device.enabled=true under its flock-backed update, so only
+	// flush explicit --relay / --port overrides here. When starting/installing
+	// fresh, persist device.enabled=true first so the new daemon boots Device.
+	if newDaemonClient(daemonSockPath()).probe() {
+		if relaySet || portSet {
+			updated, err := prefs.Update(dataDir, func(cur *prefs.Prefs) error {
+				if relaySet {
+					cur.Relay = effRelay
+				}
+				if portSet {
+					cur.PanelPort = effPort
+				}
+				return nil
+			})
+			if err != nil {
+				fmt.Fprintln(stderr, "tunn.sh: up: prefs:", err)
+				return exitErr
+			}
+			p = updated
+		}
+	} else {
+		updated, err := prefs.Update(dataDir, func(cur *prefs.Prefs) error {
+			cur.Device.Enabled = true
+			if relaySet {
+				cur.Relay = effRelay
+			}
+			if portSet {
+				cur.PanelPort = effPort
+			}
+			return nil
+		})
+		if err != nil {
+			fmt.Fprintln(stderr, "tunn.sh: up: prefs:", err)
+			return exitErr
+		}
+		p = updated
 	}
 
 	cfg := nodeConfig(effRelay, p.Node.Shell, !p.Node.PeerRelay, !p.Node.MDNS, p.Node.DirectPort)
@@ -261,13 +288,10 @@ func runDown(args []string, stderr io.Writer) int {
 	// locally on the offline fallback path, reloading fresh prefs first so we
 	// never clobber concurrent edits with a stale snapshot.
 	if !daemonLive && (hadDevicePref || prefsExistsErr == nil) {
-		fresh, err := prefs.Load(dataDir)
-		if err != nil {
-			fmt.Fprintln(stderr, "tunn.sh: down: prefs:", err)
-			return exitErr
-		}
-		fresh.Device.Enabled = false
-		if err := prefs.Save(dataDir, fresh); err != nil {
+		if _, err := prefs.Update(dataDir, func(cur *prefs.Prefs) error {
+			cur.Device.Enabled = false
+			return nil
+		}); err != nil {
 			fmt.Fprintln(stderr, "tunn.sh: down: prefs:", err)
 			return exitErr
 		}

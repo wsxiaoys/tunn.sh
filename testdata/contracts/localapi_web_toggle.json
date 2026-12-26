@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "contract": "localapi_web_toggle",
+  "cases": [
+    {
+      "name": "enabled_active",
+      "description": "POST /v1/web enabled=true applied cleanly to OS proxy interfaces",
+      "wire": {
+        "enabled": true,
+        "pac_url": "http://127.0.0.1:22879/proxy.pac",
+        "pac_state": "active",
+        "applied": [
+          "Wi-Fi",
+          "Ethernet"
+        ]
+      }
+    },
+    {
+      "name": "enabled_conflict",
+      "description": "POST /v1/web enabled=true encountered existing proxy slot conflict with target, kind, and detail",
+      "wire": {
+        "enabled": true,
+        "pac_url": "http://127.0.0.1:22879/proxy.pac",
+        "pac_state": "conflict",
+        "conflicts": [
+          {
+            "target": "Wi-Fi",
+            "kind": "pac",
+            "detail": "Auto Proxy URL already set to http://127.0.0.1:8080/pac"
+          }
+        ]
+      }
+    },
+    {
+      "name": "enabled_unsupported",
+      "description": "POST /v1/web enabled=true on a platform without automatic system PAC support",
+      "wire": {
+        "enabled": true,
+        "pac_url": "http://127.0.0.1:22879/proxy.pac",
+        "pac_state": "unsupported",
+        "unsupported": true,
+        "unsupported_reason": "no supported desktop proxy backend"
+      }
+    },
+    {
+      "name": "disabled_off",
+      "description": "POST /v1/web enabled=false restored owned slots and skipped modified ones",
+      "wire": {
+        "enabled": false,
+        "pac_url": "http://127.0.0.1:22879/proxy.pac",
+        "pac_state": "off",
+        "restored": [
+          "Wi-Fi"
+        ],
+        "skipped": [
+          "Ethernet"
+        ]
+      }
+    }
+  ]
+}

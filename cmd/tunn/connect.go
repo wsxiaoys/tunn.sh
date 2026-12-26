@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -22,7 +21,6 @@ import (
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/skill"
 	"tunn.sh/internal/sshconfig"
-	"tunn.sh/internal/x/link/listener"
 )
 
 // Test seams for runConnect / runDaemon.
@@ -131,7 +129,25 @@ func runConnect(args []string, stderr io.Writer) int {
 	}
 
 	if foreground {
-		return runDaemonLoop(cfg, stderr, true)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		supCfg := daemonSupervisorConfig{
+			Mode:               daemonModeForegroundNode,
+			RelayOverride:      cfg.Server,
+			RelaySet:           true,
+			ShellOverride:      cfg.Shell,
+			ShellSet:           true,
+			PeerRelayOverride:  !cfg.NoRelay,
+			PeerRelaySet:       true,
+			MDNSOverride:       !cfg.NoMDNS,
+			MDNSSet:            true,
+			DirectPortOverride: cfg.DirectPort,
+			DirectPortSet:      true,
+			NoPanel:            true,
+			SkipLogFile:        true,
+			ExtraLog:           stderr,
+		}
+		return runUnifiedDaemon(ctx, supCfg, stderr)
 	}
 
 	// Step 1: ask which command a plain `ssh <node>.tunn` login should run.
@@ -169,15 +185,21 @@ func runConnect(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "tunn.sh: cancelled")
 		return exitErr
 	}
-	if relaySet {
-		chosen.Relay = strings.TrimSpace(*relay)
-	}
-	chosen.Node.Enabled = true
-	chosen.Node.Shell = cfg.Shell
-	chosen.Node.PeerRelay = !cfg.NoRelay
-	chosen.Node.MDNS = !cfg.NoMDNS
-	chosen.Node.DirectPort = cfg.DirectPort
-	if err := prefs.Save(cfg.DataDir, chosen); err != nil {
+	if _, err := prefs.Update(cfg.DataDir, func(cur *prefs.Prefs) error {
+		cur.SSHConfig = chosen.SSHConfig
+		cur.Skill = chosen.Skill
+		cur.AutoUpdate = chosen.AutoUpdate
+		cur.SSH443 = chosen.SSH443
+		if relaySet {
+			cur.Relay = strings.TrimSpace(*relay)
+		}
+		cur.Node.Enabled = true
+		cur.Node.Shell = cfg.Shell
+		cur.Node.PeerRelay = !cfg.NoRelay
+		cur.Node.MDNS = !cfg.NoMDNS
+		cur.Node.DirectPort = cfg.DirectPort
+		return nil
+	}); err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: prefs:", err)
 		return exitErr
 	}
@@ -372,60 +394,6 @@ func runDaemon(args []string, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return runUnifiedDaemon(ctx, supCfg, stderr)
-}
-
-// runDaemonLoop is the single foreground node loop shared by `tunn _daemon`
-// (and its temporary `daemon` alias) and `tunn connect -f`. When
-// requirePrefsFile is true (`connect -f`), the managed ssh block is only
-// refreshed if prefs.json already exists, so a debug/CI run on a machine that
-// never ran `connect` does not write ~/.ssh/config out of prefs.Default().
-func runDaemonLoop(cfg node.Config, stderr io.Writer, requirePrefsFile bool) int {
-	refreshSSH := true
-	if requirePrefsFile {
-		if cfg.DataDir == "" {
-			refreshSSH = false
-		} else if _, err := os.Stat(prefs.Path(cfg.DataDir)); err != nil {
-			refreshSSH = false
-		}
-	}
-	if refreshSSH {
-		if p, _ := prefs.Load(cfg.DataDir); p.SSHConfig {
-			if _, err := node.InstallSSHConfig(cfg); err != nil {
-				fmt.Fprintln(stderr, "tunn.sh: ssh config:", err)
-			}
-		}
-	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	sigGrace := newResumeGraceSignal(stderr)
-	defer sigGrace.Stop()
-	prevOnDirect := cfg.OnDirectListener
-	cfg.OnDirectListener = func(l *listener.Listener) {
-		sigGrace.attach(l)
-		if prevOnDirect != nil {
-			prevOnDirect(l)
-		}
-	}
-	if err := runNode(ctx, cfg); err != nil {
-		fmt.Fprintln(stderr, err)
-		var fatal *node.FatalError
-		var running *node.DaemonRunningError
-		if errors.As(err, &fatal) || errors.As(err, &running) {
-			// Refused, not failed: another daemon already holds this cache
-			// dir's lock, or tunn.sh will not have us (revoked, replaced, room
-			// closed). Retrying is pointless, so exit 0 and let each
-			// supervisor's restart-on-failure rule (systemd Restart=on-failure,
-			// launchd KeepAlive{SuccessfulExit:false}) leave the node down.
-			// That is the one rule both platforms share — neither an exit code
-			// nor an exit-code allowlist is needed, and launchd has no
-			// equivalent of RestartPreventExitStatus anyway. The stderr line
-			// above is the signal; the exit code means "nothing left to do".
-			return 0
-		}
-		return exitErr
-	}
-	return 0
 }
 
 // resolveDirectPort resolves the direct UDP listen port from --direct-port and

@@ -1,0 +1,308 @@
+{
+  "version": 1,
+  "contract": "localapi_status",
+  "cases": [
+    {
+      "name": "unified_connected_with_exit_and_sessions",
+      "description": "Unified daemon running both connected Node and Device with active PAC, peer-relay exit, rewrite rules, and inbound/outbound sessions",
+      "wire": {
+        "running": true,
+        "pid": 4242,
+        "mode": "systemd",
+        "unit_path": "/home/dev/.config/systemd/user/tunn.service",
+        "state_dir": "/home/dev/.local/state/tunn",
+        "log_path": "/home/dev/.local/state/tunn/daemon.log",
+        "binary": "/home/dev/.cache/tunn.sh/tunn",
+        "state": "connected",
+        "room": "calm-otter-42",
+        "node": "workstation-a",
+        "relay": "tunn.sh",
+        "transport": ":22",
+        "nat": "cone",
+        "direct_port": 41641,
+        "candidates": 4,
+        "shell": "rex",
+        "since": "2026-04-01T10:00:00Z",
+        "inbound_sessions": [
+          {
+            "id": "in-ssh-1",
+            "service": "ssh",
+            "peer": "workstation-b",
+            "peer_kind": "node",
+            "fp": "SHA256:fixtureNodeFP",
+            "route": "direct-lan",
+            "started_at": "2026-04-01T10:05:00Z",
+            "updated_at": "2026-04-01T10:05:30Z"
+          },
+          {
+            "id": "in-exit-1",
+            "service": "exit",
+            "peer": "laptop-a",
+            "peer_kind": "device",
+            "device": "laptop-a",
+            "route": "peer-relay",
+            "started_at": "2026-04-01T10:06:00Z",
+            "updated_at": "2026-04-01T10:06:15Z"
+          }
+        ],
+        "panel_port": 22879,
+        "node_enabled": true,
+        "device_enabled": true,
+        "room_roles": {
+          "device": true,
+          "node": true
+        },
+        "notes_path": "/home/dev/.config/tunn.sh/NOTES.md",
+        "device": {
+          "installed": true,
+          "running": true,
+          "mode": "systemd",
+          "unit_path": "/home/dev/.config/systemd/user/tunn.service",
+          "listen": "127.0.0.1:22879",
+          "panel_url": "http://127.0.0.1:22879/",
+          "relay": "tunn.sh",
+          "log_path": "/home/dev/.local/state/tunn/daemon.log",
+          "web_enabled": true,
+          "rewrite": {
+            "*": false,
+            "workstation-b.tunn:5173": true
+          },
+          "recent_origins": [
+            {
+              "origin": "workstation-b.tunn:5173",
+              "last_status": 403,
+              "rewrite_enabled": true
+            }
+          ],
+          "pac": "http://127.0.0.1:22879/proxy.pac",
+          "pac_state": "active",
+          "applied": [
+            "Wi-Fi",
+            "Ethernet"
+          ],
+          "exit": {
+            "enabled": true,
+            "selected_node": "exit-box",
+            "status": "peer-relay",
+            "listen": "127.0.0.1:22880",
+            "socks5_url": "socks5h://127.0.0.1:22880",
+            "http_url": "http://127.0.0.1:22880",
+            "nodes": [
+              {
+                "name": "exit-box",
+                "status": "online",
+                "platform": "linux/amd64",
+                "note": "Primary exit relay in calm-otter-42",
+                "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExitBoxFixtureKey",
+                "nat": "cone",
+                "relay": true
+              },
+              {
+                "name": "backup-exit",
+                "status": "online",
+                "platform": "darwin/arm64",
+                "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBackupExitFixtureKey",
+                "nat": "symmetric",
+                "relay": true
+              },
+              {
+                "name": "workstation-b",
+                "status": "online",
+                "platform": "linux/arm64"
+              }
+            ]
+          },
+          "sessions": [
+            {
+              "pid": 9001,
+              "target": "workstation-b",
+              "port": "22",
+              "route": "direct-wan",
+              "rtt_ms": 15,
+              "started_at": "2026-04-01T10:01:00Z",
+              "updated_at": "2026-04-01T10:01:30Z"
+            },
+            {
+              "pid": 9002,
+              "target": "exit-box",
+              "port": "22",
+              "route": "peer-relay",
+              "amp": true,
+              "rtt_ms": 24,
+              "started_at": "2026-04-01T10:02:00Z",
+              "updated_at": "2026-04-01T10:02:30Z"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "reconnecting_with_pac_conflict_and_udp_blocked_exit",
+      "description": "Node reconnecting over :443 fallback while Device reports a system proxy conflict (including kind) and UDP blocked exit",
+      "wire": {
+        "running": true,
+        "pid": 4242,
+        "mode": "launchd",
+        "unit_path": "/Users/dev/Library/LaunchAgents/sh.tunn.node.plist",
+        "state_dir": "/Users/dev/Library/Application Support/tunn.sh/state",
+        "log_path": "/Users/dev/Library/Application Support/tunn.sh/state/daemon.log",
+        "binary": "/Users/dev/.cache/tunn.sh/tunn",
+        "state": "reconnecting",
+        "relay": "tunn.sh",
+        "transport": ":443 fallback",
+        "last_error": "dial tcp: connection refused",
+        "retry_in": "8s",
+        "panel_port": 22879,
+        "node_enabled": true,
+        "device_enabled": true,
+        "room_roles": {
+          "device": true,
+          "node": true
+        },
+        "notes_path": "/Users/dev/.config/tunn.sh/NOTES.md",
+        "device": {
+          "installed": true,
+          "running": true,
+          "mode": "launchd",
+          "unit_path": "/Users/dev/Library/LaunchAgents/sh.tunn.node.plist",
+          "listen": "127.0.0.1:22879",
+          "panel_url": "http://127.0.0.1:22879/",
+          "relay": "tunn.sh",
+          "log_path": "/Users/dev/Library/Application Support/tunn.sh/state/daemon.log",
+          "web_enabled": true,
+          "pac": "http://127.0.0.1:22879/proxy.pac",
+          "pac_state": "conflict",
+          "conflicts": [
+            {
+              "target": "Wi-Fi",
+              "kind": "http",
+              "detail": "HTTP proxy already enabled (127.0.0.1:7890)"
+            }
+          ],
+          "exit": {
+            "enabled": true,
+            "selected_node": "exit-box",
+            "status": "UDP blocked",
+            "last_error": "exit: UDP blocked",
+            "listen": "127.0.0.1:22880",
+            "socks5_url": "socks5h://127.0.0.1:22880",
+            "http_url": "http://127.0.0.1:22880",
+            "nodes": [
+              {
+                "name": "exit-box",
+                "status": "online",
+                "platform": "linux/amd64",
+                "note": "Primary exit relay in calm-otter-42",
+                "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExitBoxFixtureKey",
+                "nat": "cone",
+                "relay": true
+              },
+              {
+                "name": "backup-exit",
+                "status": "online",
+                "platform": "darwin/arm64",
+                "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBackupExitFixtureKey",
+                "nat": "symmetric",
+                "relay": true
+              },
+              {
+                "name": "workstation-b",
+                "status": "online",
+                "platform": "linux/arm64"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "foreground_device_only_node_stopped",
+      "description": "Standalone foreground `tunn up -f` with Node stopped and unsupported OS PAC backend",
+      "wire": {
+        "running": false,
+        "pid": 0,
+        "mode": "none",
+        "state_dir": "/home/dev/.local/state/tunn",
+        "log_path": "/home/dev/.local/state/tunn/daemon.log",
+        "binary": "/usr/local/bin/tunn",
+        "relay": "tunn.sh",
+        "panel_port": 23879,
+        "node_enabled": false,
+        "device_enabled": true,
+        "room_roles": {
+          "device": true,
+          "node": false
+        },
+        "notes_path": "/home/dev/.config/tunn.sh/NOTES.md",
+        "device": {
+          "installed": false,
+          "running": true,
+          "mode": "foreground",
+          "listen": "127.0.0.1:23879",
+          "panel_url": "http://127.0.0.1:23879/",
+          "relay": "tunn.sh",
+          "log_path": "/home/dev/.local/state/tunn/daemon.log",
+          "web_enabled": true,
+          "pac": "http://127.0.0.1:23879/proxy.pac",
+          "pac_state": "unsupported",
+          "unsupported": true,
+          "unsupported_reason": "Automatic system PAC is unavailable on this desktop",
+          "exit": {
+            "enabled": false,
+            "status": "idle",
+            "listen": "127.0.0.1:23880",
+            "socks5_url": "socks5h://127.0.0.1:23880",
+            "http_url": "http://127.0.0.1:23880"
+          }
+        }
+      }
+    },
+    {
+      "name": "pure_node_device_stopped",
+      "description": "Unified daemon running Node only with Device subsystem stopped",
+      "wire": {
+        "running": true,
+        "pid": 5150,
+        "mode": "systemd",
+        "unit_path": "/home/dev/.config/systemd/user/tunn.service",
+        "state_dir": "/home/dev/.local/state/tunn",
+        "log_path": "/home/dev/.local/state/tunn/daemon.log",
+        "binary": "/home/dev/.cache/tunn.sh/tunn",
+        "state": "connected",
+        "room": "calm-otter-42",
+        "node": "workstation-a",
+        "relay": "tunn.sh",
+        "transport": ":22",
+        "since": "2026-04-01T10:00:00Z",
+        "panel_port": 22879,
+        "node_enabled": true,
+        "device_enabled": false,
+        "room_roles": {
+          "device": false,
+          "node": true
+        },
+        "notes_path": "/home/dev/.config/tunn.sh/NOTES.md",
+        "device": {
+          "installed": true,
+          "running": false,
+          "mode": "systemd",
+          "unit_path": "/home/dev/.config/systemd/user/tunn.service",
+          "listen": "127.0.0.1:22879",
+          "panel_url": "http://127.0.0.1:22879/",
+          "relay": "tunn.sh",
+          "log_path": "/home/dev/.local/state/tunn/daemon.log",
+          "web_enabled": false,
+          "pac": "http://127.0.0.1:22879/proxy.pac",
+          "pac_state": "off",
+          "exit": {
+            "enabled": false,
+            "status": "idle",
+            "listen": "127.0.0.1:22880",
+            "socks5_url": "socks5h://127.0.0.1:22880",
+            "http_url": "http://127.0.0.1:22880"
+          }
+        }
+      }
+    }
+  ]
+}

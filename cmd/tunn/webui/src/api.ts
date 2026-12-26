@@ -1,6 +1,19 @@
 export interface Conflict {
-  target?: string;
-  detail?: string;
+  target: string;
+  kind: string;
+  detail: string;
+}
+
+export interface WebToggleResp {
+  enabled: boolean;
+  pac_url: string;
+  pac_state: string;
+  applied?: string[];
+  conflicts?: Conflict[];
+  unsupported?: boolean;
+  unsupported_reason?: string;
+  restored?: string[];
+  skipped?: string[];
 }
 
 export interface RecentOrigin {
@@ -188,14 +201,16 @@ export async function fetchStatus(): Promise<StatusReport> {
   return (await res.json()) as StatusReport;
 }
 
-export async function postWeb(enabled: boolean): Promise<unknown> {
+export async function postWeb(enabled: boolean): Promise<WebToggleResp> {
   const res = await fetch("/v1/web", {
     method: "POST",
     cache: "no-store",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ enabled }),
   });
-  const body = (await res.json().catch(() => ({}))) as { error?: string };
+  const body = (await res.json().catch(() => ({}))) as WebToggleResp & {
+    error?: string;
+  };
   if (!res.ok) {
     throw new ApiHttpError(res.status, body.error || `HTTP ${res.status}`);
   }

@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -105,20 +106,23 @@ func cleanupLegacyUpService(log io.Writer) (migrated bool) {
 	}
 
 	if dataDir := env.DataDir(); dataDir != "" {
-		p, _ := prefs.Load(dataDir)
-		changed := false
-		if customPort >= 1 && customPort <= 65534 && p.PanelPort == 0 {
-			p.PanelPort = customPort
-			changed = true
-		}
-		if !(upGOOS == "windows" && node.IsSystemTask(stateDir)) && !p.Device.Enabled {
-			p.Device.Enabled = true
-			changed = true
-		}
-		if changed {
-			if err := prefs.Save(dataDir, p); err != nil {
-				fmt.Fprintf(log, "tunn.sh: legacy tunn-up cleanup: save prefs: %v\n", err)
+		errNoChange := errors.New("no change")
+		if _, err := prefs.Update(dataDir, func(p *prefs.Prefs) error {
+			changed := false
+			if customPort >= 1 && customPort <= 65534 && p.PanelPort == 0 {
+				p.PanelPort = customPort
+				changed = true
 			}
+			if !(upGOOS == "windows" && node.IsSystemTask(stateDir)) && !p.Device.Enabled {
+				p.Device.Enabled = true
+				changed = true
+			}
+			if !changed {
+				return errNoChange
+			}
+			return nil
+		}); err != nil && !errors.Is(err, errNoChange) {
+			fmt.Fprintf(log, "tunn.sh: legacy tunn-up cleanup: save prefs: %v\n", err)
 		}
 	}
 

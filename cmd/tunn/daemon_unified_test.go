@@ -92,13 +92,8 @@ func startTestUnifiedDaemon(
 		}
 	}
 	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
-	if reflect.ValueOf(upFetchRoomInfo).Pointer() == reflect.ValueOf(fetchRoomInfo).Pointer() {
-		if reflect.ValueOf(upFetchExitNodes).Pointer() == reflect.ValueOf(fetchRoomNodes).Pointer() {
-			upFetchExitNodes = func(context.Context, string) ([]exitNodeInfo, error) { return nil, nil }
-		}
-		if reflect.ValueOf(upFetchRoomRoles).Pointer() == reflect.ValueOf(fetchRoomRoles).Pointer() {
-			upFetchRoomRoles = func(context.Context, string) (*roomRoles, error) { return nil, nil }
-		}
+	if upFetchRoomInfo == nil && supCfg.Deps.FetchRoomInfo == nil {
+		supCfg.Deps.FetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
 	}
 	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) {
 		return sysproxy.ApplyResult{Applied: []string{"Wi-Fi"}}, nil
@@ -1152,14 +1147,14 @@ func TestParseRoomRoles(t *testing.T) {
 			want: &roomRoles{Device: true, Node: true},
 		},
 		{
-			name:    "legacy_relay_without_devices_field_fails_open",
-			raw:     `{"room":"r1","self":"macbook","nodes":[{"name":"box-a"}]}`,
-			wantErr: true,
+			name: "legacy_relay_without_devices_field_fails_open",
+			raw:  `{"room":"r1","self":"macbook","nodes":[{"name":"box-a"}]}`,
+			want: nil,
 		},
 		{
-			name:    "empty_json_object",
-			raw:     `{}`,
-			wantErr: true,
+			name: "empty_json_object",
+			raw:  `{}`,
+			want: nil,
 		},
 		{
 			name:    "empty_input",
@@ -1175,18 +1170,24 @@ func TestParseRoomRoles(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := parseRoomRoles([]byte(tc.raw))
+			info, err := parseRoomInfo([]byte(tc.raw))
 			if tc.wantErr {
 				if err == nil {
-					t.Fatalf("parseRoomRoles(%q) = (%+v, nil), want error", tc.raw, got)
+					t.Fatalf("parseRoomInfo(%q) = (%+v, nil), want error", tc.raw, info)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("parseRoomRoles(%q) unexpected error: %v", tc.raw, err)
+				t.Fatalf("parseRoomInfo(%q) unexpected error: %v", tc.raw, err)
 			}
-			if got == nil || *got != *tc.want {
-				t.Fatalf("parseRoomRoles(%q) = %+v, want %+v", tc.raw, got, tc.want)
+			if tc.want == nil {
+				if info.Roles != nil {
+					t.Fatalf("parseRoomInfo(%q).Roles = %+v, want nil", tc.raw, info.Roles)
+				}
+				return
+			}
+			if info.Roles == nil || *info.Roles != *tc.want {
+				t.Fatalf("parseRoomInfo(%q).Roles = %+v, want %+v", tc.raw, info.Roles, tc.want)
 			}
 		})
 	}
@@ -1202,12 +1203,12 @@ func TestUnifiedDaemonStatusRoomRoles(t *testing.T) {
 		}
 
 		fetched := make(chan struct{}, 1)
-		upFetchRoomRoles = func(_ context.Context, _ string) (*roomRoles, error) {
+		upFetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
 			select {
 			case fetched <- struct{}{}:
 			default:
 			}
-			return &roomRoles{Device: true, Node: false}, nil
+			return roomInfo{Roles: &roomRoles{Device: true, Node: false}}, nil
 		}
 
 		panelAddr, _, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
@@ -1252,12 +1253,12 @@ func TestUnifiedDaemonStatusRoomRoles(t *testing.T) {
 		}
 
 		fetched := make(chan struct{}, 1)
-		upFetchRoomRoles = func(_ context.Context, _ string) (*roomRoles, error) {
+		upFetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
 			select {
 			case fetched <- struct{}{}:
 			default:
 			}
-			return nil, errors.New("ssh offline")
+			return roomInfo{}, errors.New("ssh offline")
 		}
 
 		panelAddr, _, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)

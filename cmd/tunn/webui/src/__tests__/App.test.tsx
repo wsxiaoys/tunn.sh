@@ -96,24 +96,24 @@ function makeStatus(overrides?: {
     mode: "systemd",
     unit_path: "/home/alice/.config/systemd/user/tunn.service",
     state_dir: "/home/alice/.local/state/tunn",
-    log_path: "/home/alice/.local/state/tunn/node.log",
+    log_path: "/home/alice/.local/state/tunn/daemon.log",
     notes_path: "/home/alice/.config/tunn.sh/NOTES.md",
     binary: "/usr/local/bin/tunn",
-    state: "online",
+    state: "connected",
     node: "workstation-a",
     room: "test-room",
     relay: "tunn.sh",
-    transport: "quic",
+    transport: ":22",
     ...overrides?.status,
     device: {
       installed: true,
       running: true,
       mode: "systemd",
-      unit_path: "/home/alice/.config/systemd/user/tunn-up.service",
+      unit_path: "/home/alice/.config/systemd/user/tunn.service",
       listen: "127.0.0.1:22879",
       panel_url: "http://127.0.0.1:22879/",
       relay: "tunn.sh",
-      log_path: "/home/alice/.local/state/tunn/up.log",
+      log_path: "/home/alice/.local/state/tunn/daemon.log",
       web_enabled: false,
       pac: "http://127.0.0.1:22879/proxy.pac",
       pac_state: "off",
@@ -424,11 +424,11 @@ describe("tunn up React control room", () => {
       "true",
     );
     expect(screen.getByRole("heading", { name: "Node" })).toBeInTheDocument();
-    expect(screen.getByText("Online")).toBeInTheDocument();
+    expect(document.getElementById("st-node-badge")).toHaveTextContent("Connected");
     expect(screen.getByText("pid 1234")).toBeInTheDocument();
     expect(screen.getByText("workstation-a")).toBeInTheDocument();
     expect(screen.getByText("test-room")).toBeInTheDocument();
-    expect(screen.getByText("quic")).toBeInTheDocument();
+    expect(screen.getByText(":22")).toBeInTheDocument();
     expect(screen.getByText("~/.config/tunn.sh/NOTES.md")).toBeInTheDocument();
     expect(
       screen.queryByRole("region", { name: "Proxy" }),
@@ -458,7 +458,11 @@ describe("tunn up React control room", () => {
           }
           const body = JSON.parse(String(init.body)) as { enabled: boolean };
           webEnabled = body.enabled;
-          return jsonResponse({ enabled: webEnabled });
+          return jsonResponse({
+            enabled: webEnabled,
+            pac_url: "http://127.0.0.1:22879/proxy.pac",
+            pac_state: webEnabled ? "active" : "off",
+          });
         }
         return jsonResponse({}, 404);
       },
@@ -929,7 +933,7 @@ describe("tunn up React control room", () => {
         node: "workstation-a",
         room: "test-room",
         relay: "tunn.sh",
-        transport: ":443",
+        transport: ":443 fallback",
         nat: "cone",
         direct_port: 54321,
         candidates: 3,
@@ -939,7 +943,7 @@ describe("tunn up React control room", () => {
         unit_path: "/Users/alice/Library/LaunchAgents/sh.tunn.node.plist",
         binary: "/Users/alice/.local/bin/tunn",
         state_dir: "/Users/alice/.local/state/tunn",
-        log_path: "/Users/alice/.local/state/tunn/node.log",
+        log_path: "/Users/alice/.local/state/tunn/daemon.log",
         notes_path: "/Users/alice/.config/tunn.sh/NOTES.md",
       },
     });
@@ -966,7 +970,7 @@ describe("tunn up React control room", () => {
     expect(document.getElementById("st-node-badge")).toHaveClass("pill-ok");
     expect(screen.getByText("pid 4242")).toBeInTheDocument();
     expect(screen.getByText("test-room")).toBeInTheDocument();
-    expect(screen.getByText(":443")).toBeInTheDocument();
+    expect(screen.getByText(":443 fallback")).toBeInTheDocument();
     expect(
       screen.getByText("cone · udp :54321 (3 candidates)"),
     ).toBeInTheDocument();
@@ -974,7 +978,7 @@ describe("tunn up React control room", () => {
     expect(screen.getByTitle(sinceISO)).toBeInTheDocument();
     expect(screen.getByText("~/.local/bin/tunn")).toBeInTheDocument();
     expect(screen.getByText("~/.local/state/tunn")).toBeInTheDocument();
-    expect(screen.getByText("~/.local/state/tunn/node.log")).toBeInTheDocument();
+    expect(screen.getByText("~/.local/state/tunn/daemon.log")).toBeInTheDocument();
     expect(screen.getByText("~/.config/tunn.sh/NOTES.md")).toBeInTheDocument();
     expect(document.getElementById("tab-node-dot")).toHaveClass("ok");
     unmount();
@@ -1613,7 +1617,7 @@ describe("tunn up React control room", () => {
                 running: true,
                 node_enabled: true,
                 device_enabled: true,
-                state: "online",
+                state: "connected",
               },
             }),
           );

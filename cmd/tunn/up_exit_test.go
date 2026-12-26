@@ -94,6 +94,7 @@ func TestUpPortPlusOneDerivationAndFlags(t *testing.T) {
 
 	// Live serveUp on 127.0.0.1:23879 binds the exit Mixed proxy on 127.0.0.1:23880
 	// and reports 127.0.0.1:23880 in /v1/status without a separate exit port key on device.
+	upFetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
 	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -102,12 +103,13 @@ func TestUpPortPlusOneDerivationAndFlags(t *testing.T) {
 	readyCh := make(chan string, 1)
 	doneCh := make(chan int, 1)
 	go func() {
-		doneCh <- serveUp(ctx, upDaemonConfig{
-			Addr:       "127.0.0.1:23879",
-			Relay:      "127.0.0.1:9",
-			LogPath:    daemonLogFilePath(),
-			Foreground: true,
-			OnReady:    func(bound string) { readyCh <- bound },
+		doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
+			Mode:            daemonModeForegroundDevice,
+			PanelListenAddr: "127.0.0.1:23879",
+			RelayOverride:   "127.0.0.1:9",
+			RelaySet:        true,
+			LogPath:         daemonLogFilePath(),
+			OnReady:         func(bound, _ string) { readyCh <- bound },
 		}, &strings.Builder{})
 	}()
 
@@ -202,14 +204,14 @@ func TestUpExitLocalAPIAndMixedProxy(t *testing.T) {
 	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
 
 	var fetchCalls atomic.Int32
-	upFetchExitNodes = func(_ context.Context, _ string) ([]exitNodeInfo, error) {
+	upFetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
 		fetchCalls.Add(1)
-		return []exitNodeInfo{
+		return roomInfo{Nodes: []exitNodeInfo{
 			{Name: "plain", Status: "online", Relay: false, HostKey: "hk-plain"},
 			{Name: "sym-node", Status: "online", Relay: true, NAT: "symmetric", HostKey: "hk-sym"},
 			{Name: "offline-relay", Status: "offline", Relay: true, HostKey: "hk-off"},
 			{Name: "gpu", Status: "online", Relay: true, NAT: "full-cone", HostKey: "hk-gpu"},
-		}, nil
+		}}, nil
 	}
 
 	var dialCalls atomic.Int32
@@ -254,12 +256,13 @@ func TestUpExitLocalAPIAndMixedProxy(t *testing.T) {
 	doneCh := make(chan int, 1)
 	var stderr strings.Builder
 	go func() {
-		doneCh <- serveUp(ctx, upDaemonConfig{
-			Addr:       "127.0.0.1:0",
-			Relay:      "127.0.0.1:9",
-			LogPath:    daemonLogFilePath(),
-			Foreground: true,
-			OnReady:    func(bound string) { readyCh <- bound },
+		doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
+			Mode:            daemonModeForegroundDevice,
+			PanelListenAddr: "127.0.0.1:0",
+			RelayOverride:   "127.0.0.1:9",
+			RelaySet:        true,
+			LogPath:         daemonLogFilePath(),
+			OnReady:         func(bound, _ string) { readyCh <- bound },
 		}, &stderr)
 	}()
 
@@ -436,6 +439,7 @@ func TestUpExitBindFailureReturnsExitErr(t *testing.T) {
 	statusEnv(t)
 	saveUpSeams(t)
 
+	upFetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
 	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -444,10 +448,12 @@ func TestUpExitBindFailureReturnsExitErr(t *testing.T) {
 	upExitListenAddr = func(int) string { return "0.0.0.0:22880" }
 
 	var stderr strings.Builder
-	code := serveUp(context.Background(), upDaemonConfig{
-		Addr:    "127.0.0.1:0",
-		Relay:   "127.0.0.1:9",
-		LogPath: daemonLogFilePath(),
+	code := runUnifiedDaemon(context.Background(), daemonSupervisorConfig{
+		Mode:            daemonModeForegroundDevice,
+		PanelListenAddr: "127.0.0.1:0",
+		RelayOverride:   "127.0.0.1:9",
+		RelaySet:        true,
+		LogPath:         daemonLogFilePath(),
 	}, &stderr)
 	if code != exitErr {
 		t.Fatalf("serveUp with non-loopback exit addr = %d, want %d (stderr %q)", code, exitErr, stderr.String())
@@ -469,11 +475,11 @@ func TestUpExitToggleDoesNotModifyPAC(t *testing.T) {
 		return ctx.Err()
 	}
 	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
-	upFetchExitNodes = func(_ context.Context, _ string) ([]exitNodeInfo, error) {
-		return []exitNodeInfo{
+	upFetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
+		return roomInfo{Nodes: []exitNodeInfo{
 			{Name: "gpu", Status: "online", Relay: true, NAT: "full-cone", HostKey: "hk-gpu"},
 			{Name: "sym-node", Status: "online", Relay: true, NAT: "symmetric", HostKey: "hk-sym"},
-		}, nil
+		}}, nil
 	}
 	upExitDial = func(_ string, _ io.Writer) exit.DialFunc {
 		return func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
@@ -507,12 +513,13 @@ func TestUpExitToggleDoesNotModifyPAC(t *testing.T) {
 	doneCh := make(chan int, 1)
 	var stderr strings.Builder
 	go func() {
-		doneCh <- serveUp(ctx, upDaemonConfig{
-			Addr:       "127.0.0.1:0",
-			Relay:      "127.0.0.1:9",
-			LogPath:    daemonLogFilePath(),
-			Foreground: true,
-			OnReady:    func(bound string) { readyCh <- bound },
+		doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
+			Mode:            daemonModeForegroundDevice,
+			PanelListenAddr: "127.0.0.1:0",
+			RelayOverride:   "127.0.0.1:9",
+			RelaySet:        true,
+			LogPath:         daemonLogFilePath(),
+			OnReady:         func(bound, _ string) { readyCh <- bound },
 		}, &stderr)
 	}()
 
@@ -711,8 +718,8 @@ func TestUpExitExcludesLocalNode(t *testing.T) {
 		t.Fatalf("defaultExitNode = (%+v, %v), want peer-relay", best, ok)
 	}
 
-	upFetchExitNodes = func(context.Context, string) ([]exitNodeInfo, error) {
-		return rawNodes, nil
+	upFetchRoomInfo = func(context.Context, string) (roomInfo, error) {
+		return roomInfo{Nodes: rawNodes}, nil
 	}
 	upExitDial = func(string, io.Writer) exit.DialFunc {
 		return func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
@@ -725,12 +732,13 @@ func TestUpExitExcludesLocalNode(t *testing.T) {
 	doneCh := make(chan int, 1)
 	var stderr strings.Builder
 	go func() {
-		doneCh <- serveUp(ctx, upDaemonConfig{
-			Addr:       "127.0.0.1:0",
-			Relay:      "127.0.0.1:9",
-			LogPath:    daemonLogFilePath(),
-			Foreground: true,
-			OnReady:    func(bound string) { readyCh <- bound },
+		doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
+			Mode:            daemonModeForegroundDevice,
+			PanelListenAddr: "127.0.0.1:0",
+			RelayOverride:   "127.0.0.1:9",
+			RelaySet:        true,
+			LogPath:         daemonLogFilePath(),
+			OnReady:         func(bound, _ string) { readyCh <- bound },
 		}, &stderr)
 	}()
 	var addr string
@@ -802,6 +810,7 @@ func TestUpExitMixedServerWiresDialTunnToWebProxy(t *testing.T) {
 	statusEnv(t)
 	saveUpSeams(t)
 
+	upFetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
 	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -822,12 +831,13 @@ func TestUpExitMixedServerWiresDialTunnToWebProxy(t *testing.T) {
 	doneCh := make(chan int, 1)
 	var stderr strings.Builder
 	go func() {
-		doneCh <- serveUp(ctx, upDaemonConfig{
-			Addr:       "127.0.0.1:0",
-			Relay:      "127.0.0.1:9",
-			LogPath:    daemonLogFilePath(),
-			Foreground: true,
-			OnReady:    func(bound string) { readyCh <- bound },
+		doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
+			Mode:            daemonModeForegroundDevice,
+			PanelListenAddr: "127.0.0.1:0",
+			RelayOverride:   "127.0.0.1:9",
+			RelaySet:        true,
+			LogPath:         daemonLogFilePath(),
+			OnReady:         func(bound, _ string) { readyCh <- bound },
 		}, &stderr)
 	}()
 
@@ -944,14 +954,14 @@ func TestRefreshExitNodesDeduplicatesConcurrentCalls(t *testing.T) {
 		var fetchCalls atomic.Int32
 		started := make(chan struct{}, 4)
 		release := make(chan struct{})
-		upFetchExitNodes = func(_ context.Context, _ string) ([]exitNodeInfo, error) {
+		upFetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
 			fetchCalls.Add(1)
 			started <- struct{}{}
 			<-release
-			return []exitNodeInfo{
+			return roomInfo{Nodes: []exitNodeInfo{
 				{Name: "plain", Status: "online", Relay: false},
 				{Name: "gpu", Status: "online", Relay: true, NAT: "full-cone"},
-			}, nil
+			}}, nil
 		}
 
 		rt := &upRuntime{
@@ -1003,17 +1013,17 @@ func TestRefreshExitNodesCancelledWaiterDoesNotCorruptSharedFetch(t *testing.T) 
 		var fetchCtxErr atomic.Value
 		started := make(chan struct{}, 2)
 		release := make(chan struct{})
-		upFetchExitNodes = func(ctx context.Context, _ string) ([]exitNodeInfo, error) {
+		upFetchRoomInfo = func(ctx context.Context, _ string) (roomInfo, error) {
 			fetchCalls.Add(1)
 			started <- struct{}{}
 			<-release
 			if err := ctx.Err(); err != nil {
 				fetchCtxErr.Store(err)
-				return nil, err
+				return roomInfo{}, err
 			}
-			return []exitNodeInfo{
+			return roomInfo{Nodes: []exitNodeInfo{
 				{Name: "gpu", Status: "online", Relay: true, NAT: "full-cone"},
-			}, nil
+			}}, nil
 		}
 
 		rt := &upRuntime{
@@ -1129,6 +1139,7 @@ func TestUpExitMixedServerWiresDirectHostsAndBypassIP(t *testing.T) {
 	t.Setenv(ssh443.ExcludeProxyEnv, "")
 	_ = os.Unsetenv(ssh443.ExcludeProxyEnv)
 
+	upFetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
 	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -1167,12 +1178,13 @@ func TestUpExitMixedServerWiresDirectHostsAndBypassIP(t *testing.T) {
 	doneCh := make(chan int, 1)
 	var stderr strings.Builder
 	go func() {
-		doneCh <- serveUp(ctx, upDaemonConfig{
-			Addr:       "127.0.0.1:0",
-			Relay:      "relay.example.test:2222",
-			LogPath:    daemonLogFilePath(),
-			Foreground: true,
-			OnReady:    func(bound string) { readyCh <- bound },
+		doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
+			Mode:            daemonModeForegroundDevice,
+			PanelListenAddr: "127.0.0.1:0",
+			RelayOverride:   "relay.example.test:2222",
+			RelaySet:        true,
+			LogPath:         daemonLogFilePath(),
+			OnReady:         func(bound, _ string) { readyCh <- bound },
 		}, &stderr)
 	}()
 
@@ -1255,11 +1267,11 @@ func TestUpExitDirectBypassClearsOnSwitchAndDisable(t *testing.T) {
 		return ctx.Err()
 	}
 	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
-	upFetchExitNodes = func(_ context.Context, _ string) ([]exitNodeInfo, error) {
-		return []exitNodeInfo{
+	upFetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
+		return roomInfo{Nodes: []exitNodeInfo{
 			{Name: "exit-a", Status: "online", Relay: true, NAT: "full-cone", HostKey: "hk-a"},
 			{Name: "exit-b", Status: "online", Relay: true, NAT: "full-cone", HostKey: "hk-b"},
-		}, nil
+		}}, nil
 	}
 
 	ipA := netip.MustParseAddr("93.184.216.34")
@@ -1291,12 +1303,13 @@ func TestUpExitDirectBypassClearsOnSwitchAndDisable(t *testing.T) {
 	doneCh := make(chan int, 1)
 	var stderr strings.Builder
 	go func() {
-		doneCh <- serveUp(ctx, upDaemonConfig{
-			Addr:       "127.0.0.1:0",
-			Relay:      "relay.example.test:2222",
-			LogPath:    daemonLogFilePath(),
-			Foreground: true,
-			OnReady:    func(bound string) { readyCh <- bound },
+		doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
+			Mode:            daemonModeForegroundDevice,
+			PanelListenAddr: "127.0.0.1:0",
+			RelayOverride:   "relay.example.test:2222",
+			RelaySet:        true,
+			LogPath:         daemonLogFilePath(),
+			OnReady:         func(bound, _ string) { readyCh <- bound },
 		}, &stderr)
 	}()
 
@@ -1409,7 +1422,7 @@ func TestUpExitClientConfigWiresSharedDegradedRelaysIntoDirectDial(t *testing.T)
 		return exit.DialResult{}, nil
 	}
 
-	exitCfg := newUpExitClientConfig("relay.example.test", io.Discard, nil)
+	exitCfg := newUpExitClientConfig("relay.example.test", io.Discard, nil, nil)
 	if exitCfg.DegradedRelays != upExitDegradedRelays {
 		t.Fatalf("exitCfg.DegradedRelays = %p, want %p", exitCfg.DegradedRelays, upExitDegradedRelays)
 	}

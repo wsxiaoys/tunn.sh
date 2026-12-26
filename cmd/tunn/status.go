@@ -28,7 +28,6 @@ type roomRoles struct {
 // `device_enabled`, `room_roles`) and the caller-side `device` section.
 type statusReport struct {
 	node.DaemonStatus
-	Relay         string       `json:"relay,omitempty"`
 	PanelPort     int          `json:"panel_port,omitempty"`
 	NodeEnabled   bool         `json:"node_enabled"`
 	DeviceEnabled bool         `json:"device_enabled"`
@@ -44,13 +43,11 @@ func buildStatusReport(dev deviceStatus) statusReport {
 	}
 	st := node.Status(statusConfig())
 	p, _ := prefs.Load(env.DataDir())
-	relay := st.Relay
-	if relay == "" {
-		relay = p.EffectiveRelay()
+	if st.Relay == "" {
+		st.Relay = p.EffectiveRelay()
 	}
 	return statusReport{
 		DaemonStatus:  st,
-		Relay:         relay,
 		PanelPort:     p.EffectivePanelPort(),
 		NodeEnabled:   p.Node.Enabled || st.Running,
 		DeviceEnabled: p.Device.Enabled || dev.Running,
@@ -89,9 +86,6 @@ func statusCmd(args []string, stdout, stderr io.Writer) int {
 	if ok {
 		var rep statusReport
 		if err := json.Unmarshal(raw, &rep); err == nil {
-			if rep.DaemonStatus.Relay == "" {
-				rep.DaemonStatus.Relay = rep.Relay
-			}
 			if *jsonOut {
 				if _, err := stdout.Write(raw); err != nil {
 					fmt.Fprintln(stderr, "tunn.sh: status:", err)

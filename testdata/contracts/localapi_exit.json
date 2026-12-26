@@ -1,0 +1,225 @@
+{
+  "version": 1,
+  "contract": "localapi_exit",
+  "cases": [
+    {
+      "name": "idle_with_sorted_nodes",
+      "description": "Idle exit status with relay-capable and non-relay room nodes",
+      "wire": {
+        "enabled": false,
+        "status": "idle",
+        "listen": "127.0.0.1:22880",
+        "socks5_url": "socks5h://127.0.0.1:22880",
+        "http_url": "http://127.0.0.1:22880",
+        "nodes": [
+          {
+            "name": "exit-box",
+            "status": "online",
+            "platform": "linux/amd64",
+            "note": "Primary exit relay",
+            "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExitBoxFixtureKey",
+            "nat": "cone",
+            "relay": true
+          },
+          {
+            "name": "backup-exit",
+            "status": "online",
+            "platform": "darwin/arm64",
+            "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBackupExitFixtureKey",
+            "nat": "symmetric",
+            "relay": true
+          },
+          {
+            "name": "offline-exit",
+            "status": "offline",
+            "platform": "linux/amd64",
+            "relay": true
+          },
+          {
+            "name": "workstation-b",
+            "status": "online",
+            "platform": "linux/arm64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "direct_active",
+      "description": "Active exit session over direct QUIC",
+      "wire": {
+        "enabled": true,
+        "selected_node": "exit-box",
+        "status": "direct",
+        "listen": "127.0.0.1:22880",
+        "socks5_url": "socks5h://127.0.0.1:22880",
+        "http_url": "http://127.0.0.1:22880",
+        "nodes": [
+          {
+            "name": "exit-box",
+            "status": "online",
+            "platform": "linux/amd64",
+            "note": "Primary exit relay",
+            "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExitBoxFixtureKey",
+            "nat": "cone",
+            "relay": true
+          },
+          {
+            "name": "backup-exit",
+            "status": "online",
+            "platform": "darwin/arm64",
+            "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBackupExitFixtureKey",
+            "nat": "symmetric",
+            "relay": true
+          },
+          {
+            "name": "offline-exit",
+            "status": "offline",
+            "platform": "linux/amd64",
+            "relay": true
+          },
+          {
+            "name": "workstation-b",
+            "status": "online",
+            "platform": "linux/arm64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "direct_wan_active",
+      "description": "Active exit session over direct-wan QUIC",
+      "wire": {
+        "enabled": true,
+        "selected_node": "exit-box",
+        "status": "direct-wan",
+        "listen": "127.0.0.1:22880",
+        "socks5_url": "socks5h://127.0.0.1:22880",
+        "http_url": "http://127.0.0.1:22880",
+        "nodes": [
+          {
+            "name": "exit-box",
+            "status": "online",
+            "platform": "linux/amd64",
+            "note": "Primary exit relay",
+            "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExitBoxFixtureKey",
+            "nat": "cone",
+            "relay": true
+          },
+          {
+            "name": "backup-exit",
+            "status": "online",
+            "platform": "darwin/arm64",
+            "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBackupExitFixtureKey",
+            "nat": "symmetric",
+            "relay": true
+          },
+          {
+            "name": "offline-exit",
+            "status": "offline",
+            "platform": "linux/amd64",
+            "relay": true
+          },
+          {
+            "name": "workstation-b",
+            "status": "online",
+            "platform": "linux/arm64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "peer_relay_active",
+      "description": "Active exit session over peer-relay (AMP/GENEVE)",
+      "wire": {
+        "enabled": true,
+        "selected_node": "exit-box",
+        "status": "peer-relay",
+        "listen": "127.0.0.1:22880",
+        "socks5_url": "socks5h://127.0.0.1:22880",
+        "http_url": "http://127.0.0.1:22880",
+        "nodes": [
+          {
+            "name": "exit-box",
+            "status": "online",
+            "platform": "linux/amd64",
+            "note": "Primary exit relay",
+            "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExitBoxFixtureKey",
+            "nat": "cone",
+            "relay": true
+          },
+          {
+            "name": "backup-exit",
+            "status": "online",
+            "platform": "darwin/arm64",
+            "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBackupExitFixtureKey",
+            "nat": "symmetric",
+            "relay": true
+          },
+          {
+            "name": "offline-exit",
+            "status": "offline",
+            "platform": "linux/amd64",
+            "relay": true
+          },
+          {
+            "name": "workstation-b",
+            "status": "online",
+            "platform": "linux/arm64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "udp_blocked_with_error",
+      "description": "Selected exit node unreachable over UDP",
+      "wire": {
+        "enabled": true,
+        "selected_node": "backup-exit",
+        "status": "UDP blocked",
+        "last_error": "exit: UDP blocked",
+        "listen": "127.0.0.1:22880",
+        "socks5_url": "socks5h://127.0.0.1:22880",
+        "http_url": "http://127.0.0.1:22880",
+        "nodes": [
+          {
+            "name": "exit-box",
+            "status": "online",
+            "platform": "linux/amd64",
+            "note": "Primary exit relay",
+            "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExitBoxFixtureKey",
+            "nat": "cone",
+            "relay": true
+          },
+          {
+            "name": "backup-exit",
+            "status": "online",
+            "platform": "darwin/arm64",
+            "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBackupExitFixtureKey",
+            "nat": "symmetric",
+            "relay": true
+          },
+          {
+            "name": "offline-exit",
+            "status": "offline",
+            "platform": "linux/amd64",
+            "relay": true
+          },
+          {
+            "name": "workstation-b",
+            "status": "online",
+            "platform": "linux/arm64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "nodes_fetch_error",
+      "description": "Idle exit status when room node discovery failed",
+      "wire": {
+        "enabled": false,
+        "status": "idle",
+        "nodes_fetch_error": "ssh tunn.sh info --json: connection refused"
+      }
+    }
+  ]
+}

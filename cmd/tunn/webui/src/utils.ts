@@ -57,10 +57,8 @@ export function exitStatusVariant(status: string): PillVariant {
   switch (status) {
     case "direct":
     case "direct-wan":
-    case "direct-lan":
       return "ok";
     case "peer-relay":
-    case "amp":
       return "signal";
     case "UDP blocked":
       return "warn";
@@ -78,16 +76,12 @@ export function formatExitPathHeadline(
   }
   switch (status) {
     case "direct":
-    case "direct-lan":
     case "direct-wan":
       return { label: "DIRECT QUIC", variant: "ok" };
     case "peer-relay":
-    case "amp":
       return { label: "AMP · GENEVE", variant: "signal" };
     case "UDP blocked":
       return { label: "UDP BLOCKED", variant: "warn" };
-    case "connecting":
-      return { label: "CONNECTING", variant: "warn" };
     default:
       return { label: (status || "IDLE").toUpperCase(), variant: "muted" };
   }

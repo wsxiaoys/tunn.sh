@@ -22,7 +22,8 @@ var upDefaultPort = webproxy.DefaultPort
 // is always panel port + 1.
 func upExitPort(port int) int { return port + 1 }
 
-// Test seams. Real installs use the defaults.
+// Test seams. Real installs use the defaults (nil optional seams fall back to
+// production implementations without reflection-based dispatch).
 var (
 	upGOOS          = runtime.GOOS
 	upExecutable    = os.Executable
@@ -60,18 +61,15 @@ var (
 	// exit proxy. Tests can return "127.0.0.1:0" to avoid colliding on 22880.
 	upExitListenAddr = defaultExitListenAddr
 
-	// upExitDial builds the exit.DialFunc used by the device runtime's exit.Client.
-	upExitDial = defaultUpExitDial
+	// upExitDial, when non-nil, overrides the exit.DialFunc used by the device
+	// runtime's exit.Client. When nil, production multi-path exit dialing
+	// (direct / peer-relay / auto-migrate) is used.
+	upExitDial func(relay string, logw io.Writer) exit.DialFunc
 
-	// upFetchExitNodes fetches the room node list via `ssh <relay> info --json`.
-	upFetchExitNodes = fetchRoomNodes
-
-	// upFetchRoomRoles fetches the caller's room roles via `ssh <relay> info --json`.
-	upFetchRoomRoles = fetchRoomRoles
-
-	// upFetchRoomInfo fetches both caller room roles and room nodes in one
-	// `ssh <relay> info --json` call.
-	upFetchRoomInfo = fetchRoomInfo
+	// upFetchRoomInfo, when non-nil, overrides room-info discovery
+	// (`ssh <relay> info --json`) for both caller roles and room nodes.
+	// When nil, fetchRoomInfo is used.
+	upFetchRoomInfo func(ctx context.Context, relay string) (roomInfo, error)
 
 	// upNewExitServer constructs the loopback MixedServer (HTTP + SOCKS5 TCP).
 	upNewExitServer = exit.NewMixedServer
@@ -102,8 +100,6 @@ type upSeams struct {
 	DefaultPort     int
 	ExitListenAddr  func(port int) string
 	ExitDial        func(relay string, logw io.Writer) exit.DialFunc
-	FetchExitNodes  func(ctx context.Context, relay string) ([]exitNodeInfo, error)
-	FetchRoomRoles  func(ctx context.Context, relay string) (*roomRoles, error)
 	FetchRoomInfo   func(ctx context.Context, relay string) (roomInfo, error)
 	NewExitServer   func(cfg exit.MixedConfig) (*exit.MixedServer, error)
 	LocalNodeName   func() string
@@ -128,8 +124,6 @@ func currentUpSeams() upSeams {
 		DefaultPort:     upDefaultPort,
 		ExitListenAddr:  upExitListenAddr,
 		ExitDial:        upExitDial,
-		FetchExitNodes:  upFetchExitNodes,
-		FetchRoomRoles:  upFetchRoomRoles,
 		FetchRoomInfo:   upFetchRoomInfo,
 		NewExitServer:   upNewExitServer,
 		LocalNodeName:   upLocalNodeName,
@@ -154,8 +148,6 @@ func applyUpSeams(s upSeams) {
 	upDefaultPort = s.DefaultPort
 	upExitListenAddr = s.ExitListenAddr
 	upExitDial = s.ExitDial
-	upFetchExitNodes = s.FetchExitNodes
-	upFetchRoomRoles = s.FetchRoomRoles
 	upFetchRoomInfo = s.FetchRoomInfo
 	upNewExitServer = s.NewExitServer
 	upLocalNodeName = s.LocalNodeName

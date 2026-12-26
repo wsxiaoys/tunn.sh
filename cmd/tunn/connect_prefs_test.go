@@ -280,3 +280,77 @@ func TestConnectForegroundSkipsInstallAndPrefs(t *testing.T) {
 		})
 	}
 }
+
+func TestConnectAndInstallPreserveConcurrentPrefsDuringPrompt(t *testing.T) {
+	home, _ := statusEnv(t)
+	dataDir := filepath.Join(home, "data")
+
+	origShell, origSetup, origDaemon, origWarm := chooseShell, chooseSetup, installDaemon, warmSignal
+	t.Cleanup(func() {
+		chooseShell, chooseSetup, installDaemon, warmSignal = origShell, origSetup, origDaemon, origWarm
+	})
+
+	chooseShell = func(string) (string, bool, error) { return "", true, nil }
+	installDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
+		return node.InstallResult{Path: "/tmp/tunn.service"}, nil
+	}
+	warmSignal = func(context.Context, string) error { return nil }
+
+	// Simulate another process (e.g. live daemon handling WebUI toggle) updating
+	// Device/Web/PanelPort in prefs.json while the user sits inside chooseSetup.
+	chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+		if _, err := prefs.Update(dataDir, func(cur *prefs.Prefs) error {
+			cur.Device.Enabled = true
+			cur.PanelPort = 23879
+			cur.Web.Enabled = true
+			cur.Web.Rewrite = map[string]bool{"vite.tunn:5173": true}
+			return nil
+		}); err != nil {
+			t.Errorf("concurrent prefs.Update failed: %v", err)
+		}
+		initial.SSHConfig = false
+		initial.Skill = false
+		initial.AutoUpdate = true
+		return initial, true, false, nil
+	}
+
+	var out, errb strings.Builder
+	if code := run([]string{"connect", "--shell", "zsh"}, &out, &errb); code != 0 {
+		t.Fatalf("connect exit = %d, want 0 (stderr=%q)", code, errb.String())
+	}
+	got, err := prefs.Load(dataDir)
+	if err != nil {
+		t.Fatalf("prefs.Load after connect: %v", err)
+	}
+	if !got.Node.Enabled || got.Node.Shell != "zsh" ||
+		!got.Device.Enabled || got.PanelPort != 23879 ||
+		!got.Web.Enabled || !got.Web.Rewrite["vite.tunn:5173"] {
+		t.Fatalf("connect clobbered concurrent prefs: %+v", got)
+	}
+
+	// Same check for runInstall: mutates only setup fields, preserving Node/Device/Web/PanelPort.
+	chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+		if _, err := prefs.Update(dataDir, func(cur *prefs.Prefs) error {
+			cur.Relay = "relay.example.test:2222"
+			return nil
+		}); err != nil {
+			t.Errorf("concurrent prefs.Update during install failed: %v", err)
+		}
+		initial.SSHConfig = false
+		initial.Skill = false
+		initial.AutoUpdate = false
+		return initial, true, false, nil
+	}
+	errb.Reset()
+	if code := run([]string{"install"}, &out, &errb); code != 0 {
+		t.Fatalf("install exit = %d, want 0 (stderr=%q)", code, errb.String())
+	}
+	got, err = prefs.Load(dataDir)
+	if err != nil {
+		t.Fatalf("prefs.Load after install: %v", err)
+	}
+	if got.AutoUpdate || got.Relay != "relay.example.test:2222" ||
+		!got.Node.Enabled || !got.Device.Enabled || got.PanelPort != 23879 || !got.Web.Enabled {
+		t.Fatalf("install clobbered concurrent prefs: %+v", got)
+	}
+}
