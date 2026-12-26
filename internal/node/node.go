@@ -384,6 +384,9 @@ func Run(ctx context.Context, cfg Config) error {
 	if initName == "" {
 		initName = strings.TrimSpace(os.Getenv("TUNN_NODE"))
 	}
+	if initRoom != "" {
+		srv.setRoom(initRoom)
+	}
 	if initRoom != "" || initName != "" {
 		direct.SetRoom(initRoom, initName)
 	}

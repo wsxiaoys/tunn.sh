@@ -162,6 +162,7 @@ type innerServer struct {
 	keys     map[string]bool               // ssh wire-format public keys
 	fps      map[string]bool               // SHA256 fingerprints of authorized keys (for conn tracking)
 	peerInfo map[string]proto.PeerIdentity // caller identity parsed from authorized_keys comments, keyed by fp
+	room     string                        // node room ID (from config/env or relay TypeWelcome)
 
 	// sshConns are the active inner SSH connections, keyed by the caller's key
 	// fingerprint. The relay terminates *relayed* sessions on revocation, but a
@@ -266,6 +267,33 @@ func newInnerServer(hostKey ed25519.PrivateKey, shell string) *innerServer {
 	}
 	s.cfg.AddHostKey(signer)
 	return s
+}
+
+// setRoom records the node's current room ID for identity headers injected on
+// forwarded HTTP requests.
+func (s *innerServer) setRoom(room string) {
+	room = strings.TrimSpace(room)
+	s.mu.Lock()
+	s.room = room
+	s.mu.Unlock()
+}
+
+// callerIdentity resolves the live identity tuple (name, room, key) for an
+// authenticated caller fingerprint under s.mu.RLock(). Name prefers Node then
+// Device (matching inbound session display naming) and is empty when unset;
+// room is empty when the node has no room state yet.
+func (s *innerServer) callerIdentity(fp string) (name, room, key string) {
+	key = fp
+	s.mu.RLock()
+	id := s.peerInfo[fp]
+	room = s.room
+	s.mu.RUnlock()
+	if id.Node != "" {
+		name = id.Node
+	} else if id.Device != "" {
+		name = id.Device
+	}
+	return name, room, key
 }
 
 // setKeys replaces the authorized caller keys. Inner SSH connections of keys
@@ -743,7 +771,11 @@ func (s *innerServer) serveConn(c net.Conn) {
 	if r := listener.ConnRouteKind(c); r != "" {
 		s.updateSSHRoute(sc, r)
 	}
-	cs := &connState{} // Bind the resumed session (if this conn is one) to the caller's key
+	fp := ""
+	if sc.Permissions != nil {
+		fp = sc.Permissions.Extensions["fp"]
+	}
+	cs := &connState{fp: fp} // Bind the resumed session (if this conn is one) to the caller's key
 	// fingerprint, so setKeys can revoke it — active or detached — when the
 	// key is removed. A bare (non-resume) conn has no VirtualConn to bind.
 	s.bindSSHResumeOwner(c, sc)
@@ -822,19 +854,11 @@ func (s *innerServer) forward(nc ssh.NewChannel, cs *connState) {
 		return
 	}
 	go ssh.DiscardRequests(reqs)
-	done := make(chan struct{})
-	go func() {
-		_, _ = io.Copy(c, ch)
-		if tc, ok := c.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		}
-		close(done)
-	}()
-	_, _ = io.Copy(ch, c)
-	_ = ch.CloseWrite()
-	<-done
-	_ = ch.Close()
-	_ = c.Close()
+	var fp string
+	if cs != nil {
+		fp = cs.fp
+	}
+	s.forwardConn(ch, c, d.Host, port, fp)
 }
 
 func isLoopback(host string) bool {
@@ -855,13 +879,21 @@ const loopbackDialTimeout = 2500 * time.Millisecond
 // IP literal is dialed as-is and "localhost" probes IPv4 then IPv6 rather than
 // hardcoding 127.0.0.1. isLoopback has already vetted the host.
 func dialLoopback(host string, port int) (net.Conn, error) {
+	return dialLoopbackContext(context.Background(), host, port)
+}
+
+func dialLoopbackContext(ctx context.Context, host string, port int) (net.Conn, error) {
 	p := strconv.Itoa(port)
+	d := net.Dialer{Timeout: loopbackDialTimeout}
 	if host == "localhost" {
-		c, err4 := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", p), loopbackDialTimeout)
+		c, err4 := d.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", p))
 		if err4 == nil {
 			return c, nil
 		}
-		c, err6 := net.DialTimeout("tcp", net.JoinHostPort("::1", p), loopbackDialTimeout)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		c, err6 := d.DialContext(ctx, "tcp", net.JoinHostPort("::1", p))
 		if err6 == nil {
 			return c, nil
 		}
@@ -872,7 +904,7 @@ func dialLoopback(host string, port int) (net.Conn, error) {
 		// Unreachable: forward rejects a non-loopback host first.
 		return nil, fmt.Errorf("not a loopback address: %q", host)
 	}
-	return net.DialTimeout("tcp", net.JoinHostPort(ip.String(), p), loopbackDialTimeout)
+	return d.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), p))
 }
 
 // loadOrCreateHostKey keeps a persistent ed25519 host key in the node's data
