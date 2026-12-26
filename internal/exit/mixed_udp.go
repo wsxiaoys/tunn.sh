@@ -329,6 +329,10 @@ func (s *MixedServer) handleSOCKS5UDPAssociate(conn net.Conn, br *bufio.Reader, 
 		_ = writeSOCKS5Reply(conn, socks5RepGeneralFailure)
 		return
 	}
+	if s.cfg.Client == nil {
+		_ = writeSOCKS5Reply(conn, socks5ReplyForErr(ErrNoExitNode))
+		return
+	}
 
 	dialCtx, dialCancel := context.WithTimeout(s.ctx, mixedHandshakeTimeout)
 	udpSess, err := s.cfg.Client.OpenUDP(dialCtx)

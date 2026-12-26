@@ -165,6 +165,7 @@ type MixedServer struct {
 
 	mu          sync.Mutex
 	ln          net.Listener
+	lnGen       uint64
 	udpConn     *net.UDPConn
 	udpStarted  bool
 	closed      bool
@@ -368,7 +369,14 @@ func (s *MixedServer) Serve(ln net.Listener) error {
 		s.mu.Unlock()
 		return ErrMixedServerClosed
 	}
+	if s.lnGen > 0 {
+		// Reset() already took over listener lifecycle before Serve(ln)
+		// started; exit cleanly without clobbering the rebound listener.
+		s.mu.Unlock()
+		return nil
+	}
 	s.ln = ln
+	gen := s.lnGen
 	var (
 		udpConn  *net.UDPConn
 		startUDP bool
@@ -399,16 +407,16 @@ func (s *MixedServer) Serve(ln net.Listener) error {
 		}(udpConn)
 	}
 
-	return s.acceptLoop(ln)
+	return s.acceptLoop(ln, gen)
 }
 
-func (s *MixedServer) acceptLoop(ln net.Listener) error {
+func (s *MixedServer) acceptLoop(ln net.Listener, gen uint64) error {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			s.mu.Lock()
 			closed := s.closed
-			replaced := s.ln != ln
+			replaced := s.ln != ln || s.lnGen != gen
 			s.mu.Unlock()
 			if closed || replaced {
 				return nil
@@ -442,12 +450,17 @@ func (s *MixedServer) Reset() (string, error) {
 		s.mu.Unlock()
 		return "", ErrMixedServerClosed
 	}
+	s.lnGen++
+	gen := s.lnGen
 	oldLn := s.ln
 	oldUDP := s.udpConn
 	prevAddr := s.addr
 	if oldLn != nil {
 		prevAddr = oldLn.Addr().String()
 	}
+	s.ln = nil
+	s.udpConn = nil
+	s.udpStarted = false
 	active := make([]net.Conn, 0, len(s.conns))
 	for c := range s.conns {
 		active = append(active, c)
@@ -515,10 +528,10 @@ func (s *MixedServer) Reset() (string, error) {
 			s.udpReadLoop(uc)
 		}(newUDP)
 	}
-	go func(ln net.Listener) {
+	go func(ln net.Listener, gen uint64) {
 		defer s.wg.Done()
-		_ = s.acceptLoop(ln)
-	}(newLn)
+		_ = s.acceptLoop(ln, gen)
+	}(newLn, gen)
 
 	return newLn.Addr().String(), nil
 }

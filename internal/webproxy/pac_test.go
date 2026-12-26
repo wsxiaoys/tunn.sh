@@ -271,9 +271,11 @@ func TestMixedProxyRoutesTunnThroughWebProxyDialNode(t *testing.T) {
 }
 
 // TestMixedProxyTunnHTTPHandlerPreservesRewritePromptAndUpgrade proves that
-// wiring webproxy.Handler into exit.MixedServer via TunnHTTPHandler preserves
-// Host-header rewriting, X-Tunn-Rewrite-Host, RecentOrigins, OnHostRejected
-// prompts, and WebSocket Upgrade on the unified 22880 proxy.
+// wiring webproxy.Handler callbacks (DialTunn, ShouldRewriteTunn,
+// OnTunnHTTPResponse, OnTunnHostRejected, FormatTunnHTTPError) into
+// exit.MixedServer preserves Host-header rewriting, X-Tunn-Rewrite-Host,
+// RecentOrigins, OnHostRejected prompts, and WebSocket Upgrade on the unified
+// 22880 proxy.
 func TestMixedProxyTunnHTTPHandlerPreservesRewritePromptAndUpgrade(t *testing.T) {
 	nodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
