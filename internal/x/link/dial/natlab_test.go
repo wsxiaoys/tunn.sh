@@ -3664,3 +3664,140 @@ func (s *syncBuffer) String() string {
 	defer s.mu.Unlock()
 	return s.b.String()
 }
+
+// TestStunTimeoutCallerBlindDirectWAN proves that when STUN times out
+// (NATStunTimeout, srflx == nil) while general UDP still reaches a cone /
+// static-DNAT / port-forwarded node that only advertises private host + public
+// IPv4 srflx candidates, live dial succeeds over direct-wan instead of skipping
+// WAN and falling back to the relay. Explicit stun-disabled (NATDisabled) stays
+// on the relay.
+func TestStunTimeoutCallerBlindDirectWAN(t *testing.T) {
+	t.Parallel()
+
+	runCase := func(t *testing.T, stunPrimary, stunSecondary string, seedPeerCache bool, wantRoute string) {
+		t.Helper()
+		w := natlab.New(29)
+		key := testHostKey(t)
+		sshPub, err := ssh.NewPublicKey(key.Public())
+		if err != nil {
+			t.Fatal(err)
+		}
+		hostKeyLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+
+		// Caller behind a cone NAT; node behind a public/static-DNAT endpoint
+		// that accepts unsolicited inbound UDP but only advertises a private
+		// host candidate + public IPv4 srflx candidate.
+		callerEP := w.Add("caller", natlab.Cone)
+		nodeEP := w.Add("node", natlab.Public)
+		defer callerEP.Close()
+		defer nodeEP.Close()
+
+		_ = startSim(t, key, "", nodeEP, nil, echoBackend)
+
+		nodeCands := []link.Candidate{
+			{Type: "host", Host: "10.0.0.2", Port: int(nodeEP.PublicAddr().Port())},
+			candOf("srflx", nodeEP.PublicAddr()),
+		}
+
+		var (
+			punchMu    sync.Mutex
+			punchCands []link.Candidate
+			routeMu    sync.Mutex
+			gotRoute   string
+		)
+
+		tr := newNatlabRelayTransport(
+			func(req link.PunchReq) (link.PunchResp, error) {
+				punchMu.Lock()
+				punchCands = append([]link.Candidate(nil), req.Candidates...)
+				punchMu.Unlock()
+				return link.PunchResp{
+					OK:         true,
+					HostKey:    hostKeyLine,
+					Candidates: nodeCands,
+				}, nil
+			},
+			nil,
+			nil,
+		)
+
+		store := newMemCacheStore()
+		if seedPeerCache {
+			(&peerCache{store: store}).put("relay\x00node.tunn", peerCacheEntry{
+				Candidates: nodeCands,
+				HostKey:    hostKeyLine,
+			})
+		}
+
+		var out strings.Builder
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		err = runDialSplice(ctx, Config{
+			Relay:          "relay",
+			Target:         "node.tunn",
+			Port:           "22",
+			StunPrimary:    stunPrimary,
+			StunSecondary:  stunSecondary,
+			Cache:          store,
+			HeadStart:      50 * time.Millisecond,
+			WanWindow:      1500 * time.Millisecond,
+			RelayTransport: tr,
+			Log:            io.Discard,
+			OnRoute: func(rt link.Route) {
+				routeMu.Lock()
+				gotRoute = rt.Kind
+				routeMu.Unlock()
+			},
+			newSocket: func() (net.PacketConn, error) { return callerEP, nil },
+			startRelayFn: func(_ context.Context, ch chan<- *winner) {
+				c, srv := net.Pipe()
+				go func() {
+					buf := make([]byte, 4096)
+					n, _ := srv.Read(buf)
+					if n > 0 {
+						_, _ = srv.Write(buf[:n])
+					}
+					_ = srv.Close()
+				}()
+				ch <- &winner{kind: "relay", rw: relayDuplex{c}}
+			},
+		}, strings.NewReader("blind-wan\n"), &out)
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if out.String() != "blind-wan\n" {
+			t.Fatalf("echo = %q, want %q", out.String(), "blind-wan\n")
+		}
+		routeMu.Lock()
+		rk := gotRoute
+		routeMu.Unlock()
+		if rk != wantRoute {
+			t.Fatalf("route kind = %q, want %q", rk, wantRoute)
+		}
+		punchMu.Lock()
+		cands := punchCands
+		punchMu.Unlock()
+		for _, c := range cands {
+			if c.Type == "srflx" {
+				t.Fatalf("expected no caller srflx in PunchReq, got %+v", cands)
+			}
+		}
+	}
+
+	t.Run("stun_timeout_direct_wan", func(t *testing.T) {
+		t.Parallel()
+		// 192.0.2.7 / 192.0.2.8 (RFC 5737 TEST-NET-1) are unregistered on the
+		// virtual WAN, so STUN packets drop silently -> NATStunTimeout.
+		runCase(t, "192.0.2.7:3478", "192.0.2.8:3478", false, "direct-wan")
+	})
+
+	t.Run("stun_timeout_with_peer_cache_direct_wan", func(t *testing.T) {
+		t.Parallel()
+		runCase(t, "192.0.2.7:3478", "192.0.2.8:3478", true, "direct-wan")
+	})
+
+	t.Run("stun_disabled_skips_direct_wan", func(t *testing.T) {
+		t.Parallel()
+		runCase(t, "off", "off", false, "relay")
+	})
+}
