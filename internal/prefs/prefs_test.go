@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -45,8 +46,8 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stat: %v", err)
 	}
-	if fi.Mode().Perm()&0o444 != 0o444 {
-		t.Errorf("mode = %o, want readable 0644", fi.Mode().Perm())
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
+		t.Errorf("mode = %o, want 0600", fi.Mode().Perm())
 	}
 }
 
@@ -532,5 +533,190 @@ func TestUpdateCrossProcessDisjointFields(t *testing.T) {
 		!got.Web.Enabled || !got.Web.Rewrite["app.tunn:5173"] ||
 		got.Relay != "relay.example.test:2222" || !got.SSH443 {
 		t.Fatalf("cross-process Update clobbered disjoint fields: %+v", got)
+	}
+}
+
+func TestNormalizeExposeTarget(t *testing.T) {
+	t.Parallel()
+	good := []struct {
+		in   string
+		want string
+	}{
+		{"3000", "127.0.0.1:3000"},
+		{":3000", "127.0.0.1:3000"},
+		{" 8080 ", "127.0.0.1:8080"},
+		{"127.0.0.1:3000", "127.0.0.1:3000"},
+		{"localhost:5173", "localhost:5173"},
+		{"[::1]:3000", "[::1]:3000"},
+		{"1", "127.0.0.1:1"},
+		{"65535", "127.0.0.1:65535"},
+	}
+	for _, tc := range good {
+		got, err := NormalizeExposeTarget(tc.in)
+		if err != nil {
+			t.Errorf("NormalizeExposeTarget(%q) unexpected err: %v", tc.in, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("NormalizeExposeTarget(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	bad := []string{
+		"",
+		"   ",
+		"0",
+		"65536",
+		"-1",
+		"+3000",
+		"abc",
+		"127.0.0.1:0",
+		"127.0.0.1:70000",
+		"127.0.0.1:http",
+		"127.0.0.1:",
+		"bad host:3000",
+		"127.0.0.1:3000\n",
+	}
+	for _, in := range bad {
+		if got, err := NormalizeExposeTarget(in); err == nil {
+			t.Errorf("NormalizeExposeTarget(%q) = %q, want error", in, got)
+		}
+	}
+}
+
+func TestNormalizeExposeRulesValidationAndDuplicates(t *testing.T) {
+	t.Parallel()
+
+	rules, err := NormalizeExposeRules([]ExposeRule{
+		{Name: "", Target: "3000"},
+		{Name: " Web-UI ", Target: ":8080", PreserveHost: true, Auth: "alice:s3cr3t"},
+		{Name: "API", Target: "localhost:9000"},
+	})
+	if err != nil {
+		t.Fatalf("NormalizeExposeRules valid: %v", err)
+	}
+	want := []ExposeRule{
+		{Name: "", Target: "127.0.0.1:3000"},
+		{Name: "web-ui", Target: "127.0.0.1:8080", PreserveHost: true, Auth: "alice:s3cr3t"},
+		{Name: "api", Target: "localhost:9000"},
+	}
+	if !reflect.DeepEqual(rules, want) {
+		t.Fatalf("got %+v, want %+v", rules, want)
+	}
+
+	// Duplicate names (case-insensitive) and duplicate default route rejected.
+	if _, err := NormalizeExposeRules([]ExposeRule{
+		{Name: "web", Target: "3000"},
+		{Name: "WEB", Target: "4000"},
+	}); err == nil {
+		t.Fatal("expected error for duplicate case-insensitive name")
+	}
+	if _, err := NormalizeExposeRules([]ExposeRule{
+		{Name: "", Target: "3000"},
+		{Name: "   ", Target: "4000"},
+	}); err == nil {
+		t.Fatal("expected error for duplicate default route")
+	}
+
+	// Invalid names rejected.
+	for _, badName := range []string{"-bad", "bad-", "bad.name", "bad_name", "a b"} {
+		if _, err := NormalizeExposeRule(ExposeRule{Name: badName, Target: "3000"}); err == nil {
+			t.Errorf("NormalizeExposeRule(name=%q): expected error", badName)
+		}
+	}
+
+	// Invalid auth formats rejected.
+	for _, badAuth := range []string{"nocolon", ":pass", "user:", ":", "u:p\n"} {
+		if _, err := NormalizeExposeRule(ExposeRule{Target: "3000", Auth: badAuth}); err == nil {
+			t.Errorf("NormalizeExposeRule(auth=%q): expected error", badAuth)
+		}
+	}
+}
+
+func TestExposeRoundTripCloneUpsertRemoveAndMode0600(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	// Pre-create a world-readable prefs.json to verify Save/Update tightens it to 0600.
+	if err := os.WriteFile(Path(dir), []byte(`{"ssh_config":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	updated, err := Update(dir, func(p *Prefs) error {
+		var uerr error
+		p.Expose, _, uerr = UpsertExposeRule(p.Expose, ExposeRule{
+			Name:         "",
+			Target:       "3000",
+			PreserveHost: true,
+			Auth:         "dev:secret-pass",
+		})
+		if uerr != nil {
+			return uerr
+		}
+		p.Expose, _, uerr = UpsertExposeRule(p.Expose, ExposeRule{
+			Name:   "API",
+			Target: ":8080",
+		})
+		return uerr
+	})
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(Path(dir))
+		if err != nil {
+			t.Fatalf("Stat: %v", err)
+		}
+		if fi.Mode().Perm() != 0o600 {
+			t.Fatalf("prefs.json mode = %o, want 0600", fi.Mode().Perm())
+		}
+	}
+
+	loaded, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !reflect.DeepEqual(loaded, updated) {
+		t.Fatalf("loaded = %+v, want %+v", loaded, updated)
+	}
+	if len(loaded.Expose) != 2 || loaded.Expose[0].Target != "127.0.0.1:3000" || loaded.Expose[1].Name != "api" {
+		t.Fatalf("unexpected Expose rules: %+v", loaded.Expose)
+	}
+
+	// Clone must deep-copy Expose slice.
+	cloned := loaded.Clone()
+	cloned.Expose[0].Target = "127.0.0.1:9999"
+	if loaded.Expose[0].Target != "127.0.0.1:3000" {
+		t.Fatalf("Clone aliased Expose slice: loaded[0].Target = %q", loaded.Expose[0].Target)
+	}
+
+	// Upsert replaces existing rule by normalized name.
+	next, norm, err := UpsertExposeRule(loaded.Expose, ExposeRule{Name: "API", Target: "9090"})
+	if err != nil {
+		t.Fatalf("UpsertExposeRule replace: %v", err)
+	}
+	if norm.Name != "api" || norm.Target != "127.0.0.1:9090" || len(next) != 2 || next[1].Target != "127.0.0.1:9090" {
+		t.Fatalf("UpsertExposeRule replace got %+v", next)
+	}
+
+	// Remove by name.
+	afterRm, removed := RemoveExposeRule(next, "API")
+	if !removed || len(afterRm) != 1 || afterRm[0].Name != "" {
+		t.Fatalf("RemoveExposeRule(API) = (%+v, %v)", afterRm, removed)
+	}
+	afterRm2, removed2 := RemoveExposeRule(afterRm, "")
+	if !removed2 || afterRm2 != nil {
+		t.Fatalf("RemoveExposeRule(default) = (%+v, %v)", afterRm2, removed2)
+	}
+
+	// Save rejects invalid Expose rules without clobbering existing prefs.json.
+	badPrefs := loaded.Clone()
+	badPrefs.Expose = append(badPrefs.Expose, ExposeRule{Name: "bad.name", Target: "3000"})
+	if err := Save(dir, badPrefs); err == nil {
+		t.Fatal("Save invalid Expose: expected error, got nil")
+	}
+	stillGood, err := Load(dir)
+	if err != nil || !reflect.DeepEqual(stillGood, loaded) {
+		t.Fatalf("Save invalid Expose clobbered prefs.json: got %+v, err=%v", stillGood, err)
 	}
 }

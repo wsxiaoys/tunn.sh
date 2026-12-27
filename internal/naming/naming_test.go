@@ -55,3 +55,28 @@ func TestValidName(t *testing.T) {
 		}
 	}
 }
+
+func TestValidDNSLabel(t *testing.T) {
+	t.Parallel()
+	for label, want := range map[string]bool{
+		"a":                                   true,
+		"0":                                   true,
+		"web":                                 true,
+		"api-v2":                              true,
+		strings.Repeat("a", MaxDNSLabelLen):   true,
+		strings.Repeat("a", MaxDNSLabelLen+1): false,
+		"":                                    false,
+		"-":                                   false,
+		"-web":                                false,
+		"web-":                                false,
+		"Web":                                 false,
+		"web_1":                               false,
+		"a.b":                                 false,
+		"web app":                             false,
+		"w\u00e9b":                            false,
+	} {
+		if got := ValidDNSLabel(label); got != want {
+			t.Errorf("ValidDNSLabel(%q) = %v, want %v", label, got, want)
+		}
+	}
+}

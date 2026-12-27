@@ -25,6 +25,7 @@ func logsCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	n := fs.Int("n", 50, "number of trailing lines to print")
 	nodeOnly := fs.Bool("node", false, "show only node subsystem logs")
 	deviceOnly := fs.Bool("device", false, "show only device subsystem logs")
+	exposeOnly := fs.Bool("expose", false, "show only expose subsystem logs")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
 	}
@@ -32,8 +33,18 @@ func logsCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "usage: "+usageLogs)
 		return exitUsage
 	}
-	if *nodeOnly && *deviceOnly {
-		fmt.Fprintln(stderr, "tunn.sh: logs: --node and --device cannot be used together")
+	selected := 0
+	if *nodeOnly {
+		selected++
+	}
+	if *deviceOnly {
+		selected++
+	}
+	if *exposeOnly {
+		selected++
+	}
+	if selected > 1 {
+		fmt.Fprintln(stderr, "tunn.sh: logs: --node, --device, and --expose cannot be used together")
 		return exitUsage
 	}
 
@@ -42,6 +53,8 @@ func logsCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		source = logSourceNode
 	} else if *deviceOnly {
 		source = logSourceDevice
+	} else if *exposeOnly {
+		source = logSourceExpose
 	}
 
 	// Prefer the live unified daemon's control socket when reachable.

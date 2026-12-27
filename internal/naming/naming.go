@@ -18,6 +18,9 @@ import (
 // MaxName is the longest member name.
 const MaxName = 32
 
+// MaxDNSLabelLen is the RFC 1035/1123 maximum length of a single DNS label.
+const MaxDNSLabelLen = 63
+
 // TargetSuffix is the canonical one-token target suffix for room nodes
 // (`<name>.tunn`), shared across SSH config, ProxyJump/ProxyCommand resolution,
 // and the SOCKS/web proxies.
@@ -29,6 +32,26 @@ var nameRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$`)
 
 // ValidName reports whether name is a valid member name.
 func ValidName(name string) bool { return nameRE.MatchString(name) }
+
+// ValidDNSLabel reports whether s is a non-empty lowercase ASCII DNS label of
+// at most MaxDNSLabelLen bytes: [a-z0-9] with optional interior -.
+func ValidDNSLabel(s string) bool {
+	if len(s) == 0 || len(s) > MaxDNSLabelLen {
+		return false
+	}
+	if s[0] == '-' || s[len(s)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isDigit && c != '-' {
+			return false
+		}
+	}
+	return true
+}
 
 // ParseTunnHost reports whether host is a valid single-label <node>.tunn
 // domain (case-insensitive, ignoring a trailing root dot) and returns the
