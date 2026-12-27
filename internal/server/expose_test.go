@@ -243,10 +243,14 @@ func TestExposeBindAddrMappingPortZeroAndConflicts(t *testing.T) {
 	}
 	defer lnDefault.Close()
 
-	// Another connection attempting the same default route is rejected.
-	c2 := dialSSHAs(t, addr, "expose", signer)
+	// Another room member attempting the same default route is rejected.
+	otherSigner, otherKey := mintSigner(t)
+	if _, err := s.Mesh.AddDevice(room.ID, otherKey, "other-dev"); err != nil {
+		t.Fatal(err)
+	}
+	c2 := dialSSHAs(t, addr, "expose", otherSigner)
 	if _, err := c2.Listen("tcp", "0.0.0.0:80"); err == nil {
-		t.Fatal("expected second connection default route conflict to be rejected")
+		t.Fatal("expected different member default route conflict to be rejected")
 	}
 
 	// Wait for -N grace activation and verify HTTP request works over Web:0 (original case preserved on wire!).
@@ -939,5 +943,139 @@ func TestExposeInvalidSessionBeforeForwardClosesConnState(t *testing.T) {
 	}
 	if s.Expose.Count() != 0 {
 		t.Fatalf("Expose.Count() = %d, want 0", s.Expose.Count())
+	}
+}
+
+func TestExposeSameMemberReconnectTakeoverAndSameConnDuplicateGuard(t *testing.T) {
+	origGrace := exposeGraceWindow
+	exposeGraceWindow = 30 * time.Millisecond
+	t.Cleanup(func() { exposeGraceWindow = origGrace })
+
+	s, addr := startExposeTestServer(t, Config{ExposeDomain: "expose.example.com"})
+
+	signer1, key1 := mintSigner(t)
+	room, err := s.Mesh.Store.CreateRoom(key1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer2, key2 := mintSigner(t)
+	if _, err := s.Mesh.AddDevice(room.ID, key2, "device-2"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Conn 1 establishes -R web:80:... and stays open (simulating half-open TCP).
+	c1 := dialSSHAs(t, addr, "expose", signer1)
+	ln1, err := c1.Listen("tcp", "web:80")
+	if err != nil {
+		t.Fatalf("conn1 Listen web:80: %v", err)
+	}
+	defer ln1.Close()
+	startForwardedHTTPServer(t, ln1, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "backend-1")
+	}))
+
+	webLabel := "web-" + room.ID
+	var rt1 *expose.Route
+	waitForExposeCond(t, "web route active on conn1", 2*time.Second, func() bool {
+		res, ok, err := s.Expose.Lookup(webLabel)
+		if err == nil && ok && res.Local != nil {
+			rt1 = res.Local
+			return true
+		}
+		return false
+	})
+
+	// 2. Different member key in the same room is still rejected with conflict.
+	cOther := dialSSHAs(t, addr, "expose", signer2)
+	if _, err := cOther.Listen("tcp", "web:80"); err == nil {
+		t.Fatal("expected different member key to be rejected with conflict")
+	}
+	if res, ok, err := s.Expose.Lookup(webLabel); err != nil || !ok || res.Local != rt1 {
+		t.Fatalf("conn1 route disturbed by different-member conflict: (%+v, %v, %v)", res, ok, err)
+	}
+
+	// 3. Conn 2 with the SAME member key connects and sends -R web:80:... -> succeeds immediately!
+	c2 := dialSSHAs(t, addr, "expose", signer1)
+	ln2, err := c2.Listen("tcp", "web:80")
+	if err != nil {
+		t.Fatalf("conn2 same-member takeover Listen web:80: %v", err)
+	}
+	defer ln2.Close()
+	startForwardedHTTPServer(t, ln2, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "backend-2")
+	}))
+
+	// Conn 1 must be closed by the takeover.
+	c1Closed := make(chan error, 1)
+	go func() { c1Closed <- c1.Wait() }()
+	select {
+	case <-c1Closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for stale conn1 SSH connection to close after takeover")
+	}
+
+	// Route must activate for conn2 and serve backend-2; count stays 1.
+	var rt2 *expose.Route
+	waitForExposeCond(t, "web route active on conn2", 2*time.Second, func() bool {
+		res, ok, err := s.Expose.Lookup(webLabel)
+		if err == nil && ok && res.Local != nil && res.Local != rt1 {
+			rt2 = res.Local
+			return true
+		}
+		return false
+	})
+	if s.Expose.Count() != 1 {
+		t.Fatalf("Expose.Count() = %d, want 1", s.Expose.Count())
+	}
+	resp, err := (&http.Client{Transport: rt2.Transport, Timeout: 5 * time.Second}).Get("http://localhost/")
+	if err != nil {
+		t.Fatalf("HTTP GET after takeover: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "backend-2" {
+		t.Fatalf("HTTP response after takeover = (%d, %q), want (200, backend-2)", resp.StatusCode, string(body))
+	}
+
+	// 4. Same SSH connection requesting two forwards mapping to the same default
+	// label (127.0.0.1:80 and 0.0.0.0:80) must reject the second forward with
+	// conflict and keep both the first forward and the SSH connection alive.
+	lnDefault, err := c2.Listen("tcp", "127.0.0.1:80")
+	if err != nil {
+		t.Fatalf("conn2 Listen 127.0.0.1:80: %v", err)
+	}
+	defer lnDefault.Close()
+	startForwardedHTTPServer(t, lnDefault, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "default-alive")
+	}))
+
+	if _, err := c2.Listen("tcp", "0.0.0.0:80"); err == nil {
+		t.Fatal("expected same-connection duplicate default forward (0.0.0.0:80) to be rejected")
+	}
+	if _, err := c2.Listen("tcp", "WEB:8080"); err == nil {
+		t.Fatal("expected same-connection duplicate named forward (WEB:8080) to be rejected")
+	}
+
+	// Verify conn2 is still alive and both its routes still serve traffic.
+	var rtDefault *expose.Route
+	waitForExposeCond(t, "default route still active on conn2", 2*time.Second, func() bool {
+		res, ok, err := s.Expose.Lookup(room.ID)
+		if err == nil && ok && res.Local != nil {
+			rtDefault = res.Local
+			return true
+		}
+		return false
+	})
+	if s.Expose.Count() != 2 {
+		t.Fatalf("Expose.Count() = %d, want 2", s.Expose.Count())
+	}
+	resp, err = (&http.Client{Transport: rtDefault.Transport, Timeout: 5 * time.Second}).Get("http://localhost/")
+	if err != nil {
+		t.Fatalf("HTTP GET default route after rejected duplicate: %v", err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "default-alive" {
+		t.Fatalf("default route response = (%d, %q), want (200, default-alive)", resp.StatusCode, string(body))
 	}
 }

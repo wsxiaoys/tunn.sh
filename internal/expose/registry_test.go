@@ -88,17 +88,18 @@ func TestLocalRegisterLookupConflictAndUnregister(t *testing.T) {
 		t.Fatalf("HostLabel = %q, want %q", rtNamed.HostLabel, "web-"+roomID)
 	}
 
-	// Local conflict (case-insensitive).
+	// Local conflict for a different room member (case-insensitive).
+	otherMemberKey := testKey(t)
 	if _, err := reg.Register(expose.RegisterParams{
 		RoomID:    roomID,
 		Name:      "WEB",
-		MemberKey: memberKey,
+		MemberKey: otherMemberKey,
 	}); !errors.Is(err, expose.ErrConflict) {
 		t.Fatalf("duplicate named Register err = %v, want ErrConflict", err)
 	}
 	if _, err := reg.Register(expose.RegisterParams{
 		RoomID:    roomID,
-		MemberKey: memberKey,
+		MemberKey: otherMemberKey,
 	}); !errors.Is(err, expose.ErrConflict) {
 		t.Fatalf("duplicate default Register err = %v, want ErrConflict", err)
 	}
@@ -156,22 +157,25 @@ func TestLocalConcurrentRegisterConflict(t *testing.T) {
 	defer reg.Close()
 
 	const workers = 16
-	key := testKey(t)
+	keys := make([]string, workers)
+	for i := range keys {
+		keys[i] = testKey(t)
+	}
 	var (
 		wg        sync.WaitGroup
 		succeeded atomic.Int32
 		conflicts atomic.Int32
 	)
 	start := make(chan struct{})
-	for range workers {
+	for i := range workers {
 		wg.Add(1)
-		go func() {
+		go func(memberKey string) {
 			defer wg.Done()
 			<-start
 			_, err := reg.Register(expose.RegisterParams{
 				RoomID:    "brisk-fox-234567",
 				Name:      "app",
-				MemberKey: key,
+				MemberKey: memberKey,
 			})
 			switch {
 			case err == nil:
@@ -181,7 +185,7 @@ func TestLocalConcurrentRegisterConflict(t *testing.T) {
 			default:
 				t.Errorf("unexpected Register error: %v", err)
 			}
-		}()
+		}(keys[i])
 	}
 	close(start)
 	wg.Wait()
@@ -308,19 +312,19 @@ func TestRedisConcurrentCrossEdgeRegisterRace(t *testing.T) {
 	edgeB := expose.New(t.Context(), expose.Options{Redis: c, EdgeID: "edge-b", EdgeAddr: "10.0.0.2:7443", SweepInterval: -1})
 	defer edgeB.Close()
 
-	key := testKey(t)
+	keys := []string{testKey(t), testKey(t)}
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	var wins, conflicts atomic.Int32
-	for _, reg := range []*expose.Registry{edgeA, edgeB} {
+	for i, reg := range []*expose.Registry{edgeA, edgeB} {
 		wg.Add(1)
-		go func(r *expose.Registry) {
+		go func(r *expose.Registry, memberKey string) {
 			defer wg.Done()
 			<-start
 			_, err := r.Register(expose.RegisterParams{
 				RoomID:    "keen-hawk-789abc",
 				Name:      "demo",
-				MemberKey: key,
+				MemberKey: memberKey,
 			})
 			switch {
 			case err == nil:
@@ -330,7 +334,7 @@ func TestRedisConcurrentCrossEdgeRegisterRace(t *testing.T) {
 			default:
 				t.Errorf("unexpected error: %v", err)
 			}
-		}(reg)
+		}(reg, keys[i])
 	}
 	close(start)
 	wg.Wait()
@@ -825,14 +829,14 @@ func TestPendingRouteHiddenUntilActivateAndStillRevoked(t *testing.T) {
 		t.Fatalf("Lookup pending = (%v, %v), want (false, nil)", ok, err)
 	}
 
-	// Duplicate registration for the same hostname must still be rejected.
+	// Different member attempting the same pending hostname must still be rejected.
 	if _, err := reg.Register(expose.RegisterParams{
 		RoomID:    room.ID,
 		Name:      "app",
-		MemberKey: memberKey,
+		MemberKey: testKey(t),
 		Pending:   true,
 	}); !errors.Is(err, expose.ErrConflict) {
-		t.Fatalf("duplicate pending Register err = %v, want ErrConflict", err)
+		t.Fatalf("different-member pending Register err = %v, want ErrConflict", err)
 	}
 
 	// Activate applies RouteConfig atomically and exposes the route.
@@ -894,5 +898,356 @@ func TestPendingRouteHiddenUntilActivateAndStillRevoked(t *testing.T) {
 	}
 	if reg.Count() != 0 {
 		t.Fatalf("Count after revocation = %d, want 0", reg.Count())
+	}
+}
+
+func TestSameMemberLocalTakeoverAndDifferentMemberConflict(t *testing.T) {
+	t.Parallel()
+
+	for _, withRedis := range []bool{false, true} {
+		name := "local_only"
+		if withRedis {
+			name = "redis_backed"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var (
+				mr *miniredis.Miniredis
+				c  *redis.Client
+			)
+			if withRedis {
+				mr = miniredis.RunT(t)
+				c = redis.NewClient(&redis.Options{Addr: mr.Addr()})
+				t.Cleanup(func() { _ = c.Close() })
+			}
+
+			reg := expose.New(t.Context(), expose.Options{
+				Redis:         c,
+				EdgeID:        "edge-a",
+				EdgeAddr:      "10.0.0.1:7443",
+				SweepInterval: -1,
+			})
+			defer reg.Close()
+
+			const roomID = "amber-lynx-234567"
+			member1 := testKey(t)
+			member2 := testKey(t)
+
+			var oldClosed atomic.Int32
+			var newClosed atomic.Int32
+			var rt1 *expose.Route
+			var err error
+			rt1, err = reg.Register(expose.RegisterParams{
+				RoomID:    roomID,
+				Name:      "web",
+				MemberKey: member1,
+				OnClose: func() {
+					oldClosed.Add(1)
+					// Re-entrant UnregisterRoute on the replaced route must be a safe no-op.
+					if rt1 != nil && reg.UnregisterRoute(rt1) {
+						t.Errorf("UnregisterRoute(old) inside OnClose returned true, want false")
+					}
+				},
+			})
+			if err != nil {
+				t.Fatalf("Register rt1: %v", err)
+			}
+			oldLease := rt1.Lease()
+
+			// Same (room_id, member_key) takes over immediately (case-insensitive room/name).
+			rt2, err := reg.Register(expose.RegisterParams{
+				RoomID:    strings.ToUpper(roomID),
+				Name:      "WEB",
+				MemberKey: member1,
+				OnClose:   func() { newClosed.Add(1) },
+			})
+			if err != nil {
+				t.Fatalf("same-member takeover Register: %v", err)
+			}
+			if oldClosed.Load() != 1 {
+				t.Fatalf("old route OnClose count = %d, want 1", oldClosed.Load())
+			}
+			if newClosed.Load() != 0 {
+				t.Fatalf("new route OnClose count = %d, want 0", newClosed.Load())
+			}
+			if reg.Count() != 1 {
+				t.Fatalf("Count = %d, want 1", reg.Count())
+			}
+
+			res, ok, err := reg.Lookup(rt2.HostLabel)
+			if err != nil || !ok || res.Local != rt2 {
+				t.Fatalf("Lookup after takeover = (%+v, %v, %v), want rt2=%p", res, ok, err, rt2)
+			}
+
+			// Subsequent UnregisterRoute(old) must not disturb rt2 or delete its Redis lease.
+			if reg.UnregisterRoute(rt1) {
+				t.Fatal("UnregisterRoute(old) = true, want false")
+			}
+			if res, ok, err := reg.Lookup(rt2.HostLabel); err != nil || !ok || res.Local != rt2 {
+				t.Fatalf("Lookup after UnregisterRoute(old) = (%+v, %v, %v), want rt2", res, ok, err)
+			}
+			if withRedis {
+				rkey := expose.RedisLeaseKey(rt2.HostLabel)
+				raw, err := mr.Get(rkey)
+				if err != nil {
+					t.Fatalf("Redis lease missing after takeover/UnregisterRoute(old): %v", err)
+				}
+				var stored expose.Lease
+				if err := json.Unmarshal([]byte(raw), &stored); err != nil {
+					t.Fatalf("unmarshal lease: %v", err)
+				}
+				if stored.OwnerID == "" || stored.OwnerID == oldLease.OwnerID || stored.OwnerID != rt2.Lease().OwnerID {
+					t.Fatalf("stored owner_id = %q, want new owner %q (old %q)", stored.OwnerID, rt2.Lease().OwnerID, oldLease.OwnerID)
+				}
+			}
+
+			// Different member in the same room is still rejected with ErrConflict.
+			if _, err := reg.Register(expose.RegisterParams{
+				RoomID:    roomID,
+				Name:      "web",
+				MemberKey: member2,
+			}); !errors.Is(err, expose.ErrConflict) {
+				t.Fatalf("different member Register err = %v, want ErrConflict", err)
+			}
+			if newClosed.Load() != 0 {
+				t.Fatalf("new route unexpectedly closed after rejected different-member Register")
+			}
+			if res, ok, err := reg.Lookup(rt2.HostLabel); err != nil || !ok || res.Local != rt2 {
+				t.Fatalf("Lookup after conflict = (%+v, %v, %v), want rt2", res, ok, err)
+			}
+		})
+	}
+}
+
+func TestRedisCrossEdgeSameMemberTakeoverAndConflict(t *testing.T) {
+	t.Parallel()
+
+	mr := miniredis.RunT(t)
+	c := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = c.Close() })
+
+	edgeA := expose.New(t.Context(), expose.Options{
+		Redis:         c,
+		EdgeID:        "edge-a",
+		EdgeAddr:      "10.0.0.1:7443",
+		SweepInterval: -1,
+	})
+	defer edgeA.Close()
+
+	edgeB := expose.New(t.Context(), expose.Options{
+		Redis:         c,
+		EdgeID:        "edge-b",
+		EdgeAddr:      "10.0.0.2:7443",
+		SweepInterval: -1,
+	})
+	defer edgeB.Close()
+
+	const roomID = "brisk-otter-456789"
+	member1 := testKey(t)
+	member2 := testKey(t)
+
+	var closedA atomic.Int32
+	rtA, err := edgeA.Register(expose.RegisterParams{
+		RoomID:    roomID,
+		Name:      "app",
+		MemberKey: member1,
+		OnClose:   func() { closedA.Add(1) },
+	})
+	if err != nil {
+		t.Fatalf("edgeA Register: %v", err)
+	}
+	label := rtA.HostLabel
+	rkey := expose.RedisLeaseKey(label)
+
+	// Edge B registers the same label for the same member1 -> succeeds immediately.
+	rtB, err := edgeB.Register(expose.RegisterParams{
+		RoomID:    roomID,
+		Name:      "APP",
+		MemberKey: member1,
+	})
+	if err != nil {
+		t.Fatalf("edgeB same-member takeover Register: %v", err)
+	}
+
+	// Redis lease now points to edgeB with a fresh owner_id.
+	raw, err := mr.Get(rkey)
+	if err != nil {
+		t.Fatalf("miniredis Get: %v", err)
+	}
+	var stored expose.Lease
+	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
+		t.Fatalf("unmarshal lease: %v", err)
+	}
+	if stored.EdgeID != "edge-b" || stored.EdgeAddr != "10.0.0.2:7443" || stored.OwnerID != rtB.Lease().OwnerID {
+		t.Fatalf("unexpected taken-over lease: %+v", stored)
+	}
+	if ttl := mr.TTL(rkey); ttl != expose.DefaultLeaseTTL {
+		t.Fatalf("TTL after takeover = %v, want %v", ttl, expose.DefaultLeaseTTL)
+	}
+
+	// Lookup on Edge B resolves locally to rtB.
+	resB, ok, err := edgeB.Lookup(label)
+	if err != nil || !ok || resB.Local != rtB {
+		t.Fatalf("edgeB Lookup = (%+v, %v, %v), want local rtB", resB, ok, err)
+	}
+
+	// Edge A RefreshLeases detects owner_id mismatch, evicts stale rtA, and invokes OnClose.
+	if !edgeA.RefreshLeases() {
+		t.Fatal("edgeA.RefreshLeases() = false, want true")
+	}
+	if closedA.Load() != 1 {
+		t.Fatalf("rtA OnClose count = %d, want 1", closedA.Load())
+	}
+	if edgeA.Count() != 0 {
+		t.Fatalf("edgeA.Count() = %d, want 0", edgeA.Count())
+	}
+
+	// Lookup on Edge A now resolves remotely to Edge B.
+	resA, ok, err := edgeA.Lookup(label)
+	if err != nil || !ok || resA.Local != nil || resA.RemoteEdgeAddr != "10.0.0.2:7443" {
+		t.Fatalf("edgeA Lookup after refresh = (%+v, %v, %v), want remote edge-b", resA, ok, err)
+	}
+
+	// Late UnregisterRoute(rtA) does not disturb Edge B's lease.
+	if edgeA.UnregisterRoute(rtA) {
+		t.Fatal("edgeA.UnregisterRoute(rtA) = true, want false")
+	}
+	if !mr.Exists(rkey) {
+		t.Fatal("Edge B lease deleted by late UnregisterRoute(rtA)")
+	}
+
+	// Cross-edge conflict: Edge A holds a route for member1, Edge B tries with member2 -> ErrConflict.
+	var closedA2 atomic.Int32
+	rtA2, err := edgeA.Register(expose.RegisterParams{
+		RoomID:    roomID,
+		Name:      "api",
+		MemberKey: member1,
+		OnClose:   func() { closedA2.Add(1) },
+	})
+	if err != nil {
+		t.Fatalf("edgeA Register api: %v", err)
+	}
+	apiKey := expose.RedisLeaseKey(rtA2.HostLabel)
+	rawBefore, _ := mr.Get(apiKey)
+
+	if _, err := edgeB.Register(expose.RegisterParams{
+		RoomID:    roomID,
+		Name:      "api",
+		MemberKey: member2,
+	}); !errors.Is(err, expose.ErrConflict) {
+		t.Fatalf("edgeB different-member Register err = %v, want ErrConflict", err)
+	}
+	if closedA2.Load() != 0 {
+		t.Fatal("edgeA route unexpectedly closed on different-member conflict")
+	}
+	if rawAfter, _ := mr.Get(apiKey); rawAfter != rawBefore {
+		t.Fatalf("Redis lease mutated on conflict: got %s, want %s", rawAfter, rawBefore)
+	}
+
+	// Unparseable or malformed existing Redis leases must fail with ErrConflict (never overwritten).
+	for i, badVal := range []string{"not-json", "null", "{}", `{"room_id":123,"member_key":"x"}`} {
+		badName := "bad" + string(rune('a'+i))
+		badLabel := badName + "-" + roomID
+		badRedisKey := expose.RedisLeaseKey(badLabel)
+		mr.Set(badRedisKey, badVal)
+		if _, err := edgeB.Register(expose.RegisterParams{
+			RoomID:    roomID,
+			Name:      badName,
+			MemberKey: member1,
+		}); !errors.Is(err, expose.ErrConflict) {
+			t.Fatalf("malformed lease %q: Register err = %v, want ErrConflict", badVal, err)
+		}
+		if got, _ := mr.Get(badRedisKey); got != badVal {
+			t.Fatalf("malformed lease %q was mutated to %q", badVal, got)
+		}
+	}
+
+	// Case-insensitive room_id match in Redis allows same-member takeover.
+	upperLabel := "ci-" + roomID
+	upperLease, _ := json.Marshal(expose.Lease{
+		EdgeID:    "edge-old",
+		EdgeAddr:  "10.0.0.9:7443",
+		RoomID:    strings.ToUpper(roomID),
+		MemberKey: member1,
+		CreatedAt: time.Now().UTC(),
+		OwnerID:   "old-owner",
+	})
+	mr.Set(expose.RedisLeaseKey(upperLabel), string(upperLease))
+	if _, err := edgeB.Register(expose.RegisterParams{
+		RoomID:    roomID,
+		Name:      "ci",
+		MemberKey: member1,
+	}); err != nil {
+		t.Fatalf("case-insensitive room_id takeover failed: %v", err)
+	}
+}
+
+func TestRedisErrorDuringLocalTakeoverKeepsExistingRoute(t *testing.T) {
+	t.Parallel()
+
+	mr := miniredis.RunT(t)
+	c := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = c.Close() })
+
+	reg := expose.New(t.Context(), expose.Options{
+		Redis:         c,
+		EdgeID:        "edge-a",
+		EdgeAddr:      "10.0.0.1:7443",
+		SweepInterval: -1,
+	})
+	defer reg.Close()
+
+	const roomID = "steady-ibis-567890"
+	member := testKey(t)
+
+	var closed atomic.Int32
+	rt1, err := reg.Register(expose.RegisterParams{
+		RoomID:    roomID,
+		Name:      "web",
+		MemberKey: member,
+		OnClose:   func() { closed.Add(1) },
+	})
+	if err != nil {
+		t.Fatalf("Register rt1: %v", err)
+	}
+	rkey := expose.RedisLeaseKey(rt1.HostLabel)
+	rawBefore, _ := mr.Get(rkey)
+
+	// Simulate transient Redis failure during same-member local takeover.
+	mr.SetError("ERR simulated redis outage")
+	_, err = reg.Register(expose.RegisterParams{
+		RoomID:    roomID,
+		Name:      "web",
+		MemberKey: member,
+	})
+	mr.SetError("")
+
+	if err == nil {
+		t.Fatal("expected Redis error during takeover, got nil")
+	}
+	if errors.Is(err, expose.ErrConflict) {
+		t.Fatalf("expected transient Redis error, got ErrConflict: %v", err)
+	}
+
+	// Existing route and its Redis lease must remain completely intact and unclosed.
+	if closed.Load() != 0 {
+		t.Fatalf("rt1 OnClose count = %d, want 0", closed.Load())
+	}
+	if reg.Count() != 1 {
+		t.Fatalf("Count = %d, want 1", reg.Count())
+	}
+	res, ok, err := reg.Lookup(rt1.HostLabel)
+	if err != nil || !ok || res.Local != rt1 {
+		t.Fatalf("Lookup after failed takeover = (%+v, %v, %v), want rt1", res, ok, err)
+	}
+	if rawAfter, _ := mr.Get(rkey); rawAfter != rawBefore {
+		t.Fatalf("Redis lease changed after failed takeover: got %s, want %s", rawAfter, rawBefore)
+	}
+	if !reg.RefreshLeases() {
+		t.Fatal("RefreshLeases after Redis recovery returned false, want true")
+	}
+	if closed.Load() != 0 {
+		t.Fatalf("rt1 unexpectedly closed on RefreshLeases after recovery")
 	}
 }

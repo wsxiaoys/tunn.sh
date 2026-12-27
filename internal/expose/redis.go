@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -67,20 +68,51 @@ func (r *Registry) leaseTTLSeconds() int {
 	return secs
 }
 
-// acquireLease atomically claims tunn:expose:<label> with SET NX EX.
-func (r *Registry) acquireLease(ctx context.Context, label string, lease Lease) error {
+// acquireExposeLeaseScript atomically claims KEYS[1] with payload ARGV[1] and
+// TTL ARGV[2] seconds. It succeeds if KEYS[1] does not exist (returning 1), or
+// if KEYS[1] decodes cleanly as a JSON lease with matching room_id (lowercased)
+// equal to ARGV[3] and member_key equal to ARGV[4] (same-member reconnect
+// takeover, returning 2). Otherwise it leaves KEYS[1] untouched and returns 0.
+var acquireExposeLeaseScript = redis.NewScript(`
+local cur = redis.call('GET', KEYS[1])
+if not cur then
+  redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+  return 1
+end
+local ok, decoded = pcall(cjson.decode, cur)
+if ok and type(decoded) == 'table' and type(decoded.room_id) == 'string' and type(decoded.member_key) == 'string' then
+  if ARGV[3] ~= '' and ARGV[4] ~= '' and string.lower(decoded.room_id) == ARGV[3] and decoded.member_key == ARGV[4] then
+    redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+    return 2
+  end
+end
+return 0
+`)
+
+// acquireLease atomically claims tunn:expose:<label>, allowing the same
+// (room_id, member_key) to take over an existing lease. It reports whether an
+// existing Redis lease was overwritten.
+func (r *Registry) acquireLease(ctx context.Context, label string, lease Lease) (bool, error) {
 	payload, err := json.Marshal(lease)
 	if err != nil {
-		return fmt.Errorf("expose: marshal lease: %w", err)
+		return false, fmt.Errorf("expose: marshal lease: %w", err)
 	}
-	ok, err := r.redis.SetNX(ctx, RedisLeaseKey(label), payload, r.leaseTTL).Result()
+	res, err := acquireExposeLeaseScript.Run(
+		ctx,
+		r.redis,
+		[]string{RedisLeaseKey(label)},
+		payload,
+		r.leaseTTLSeconds(),
+		strings.ToLower(lease.RoomID),
+		lease.MemberKey,
+	).Int()
 	if err != nil {
-		return fmt.Errorf("expose: acquire lease: %w", err)
+		return false, fmt.Errorf("expose: acquire lease: %w", err)
 	}
-	if !ok {
-		return ErrConflict
+	if res == 0 {
+		return false, ErrConflict
 	}
-	return nil
+	return res == 2, nil
 }
 
 // readLease fetches and decodes tunn:expose:<label> from Redis.
