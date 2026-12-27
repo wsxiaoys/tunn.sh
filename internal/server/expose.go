@@ -109,6 +109,7 @@ type exposeConnState struct {
 	logCh           chan expose.AccessLogEntry
 	dynamicCh       chan string
 	forwards        map[exposeForwardKey]*exposeForwardEntry
+	pendingLabels   map[string]struct{}
 	order           []exposeForwardKey
 }
 
@@ -153,11 +154,12 @@ func (s *Server) getOrCreateExposeConnState(ctx ssh.Context, sshConn *gossh.Serv
 		return st
 	}
 	st := &exposeConnState{
-		sshConn:  sshConn,
-		connCtx:  ctx,
-		limiter:  s.newExposeLimiter(),
-		doneCh:   make(chan struct{}),
-		forwards: make(map[exposeForwardKey]*exposeForwardEntry),
+		sshConn:       sshConn,
+		connCtx:       ctx,
+		limiter:       s.newExposeLimiter(),
+		doneCh:        make(chan struct{}),
+		forwards:      make(map[exposeForwardKey]*exposeForwardEntry),
+		pendingLabels: make(map[string]struct{}),
 	}
 	ctx.SetValue(exposeConnCtxKey{}, st)
 	go func() {
@@ -243,20 +245,56 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 
 	st := s.getOrCreateExposeConnState(ctx, sshConn)
 	fwdKey := exposeForwardKey{bindAddr: reqPayload.BindAddr, bindPort: replyPort}
+	bindName := exposeBindName(reqPayload.BindAddr)
+	targetLabel, labelErr := expose.BuildHostLabel(res.Room.ID, bindName)
 
 	st.mu.Lock()
 	if st.closed {
 		st.mu.Unlock()
 		return false, nil
 	}
+	if labelErr != nil {
+		st.mu.Unlock()
+		switch {
+		case errors.Is(labelErr, expose.ErrInvalidName), errors.Is(labelErr, expose.ErrInvalidRoomID):
+			s.metrics.IncExposeRejected("invalid_name")
+		}
+		slog.Info("expose tcpip-forward rejected", "room", res.Room.ID, "bind", reqPayload.BindAddr, "err", labelErr)
+		return false, nil
+	}
 	if _, dup := st.forwards[fwdKey]; dup {
 		st.mu.Unlock()
 		s.metrics.IncExposeRejected("conflict")
+		slog.Info("expose tcpip-forward rejected", "room", res.Room.ID, "bind", reqPayload.BindAddr, "err", expose.ErrConflict)
 		return false, nil
 	}
+	if _, busy := st.pendingLabels[targetLabel]; busy {
+		st.mu.Unlock()
+		s.metrics.IncExposeRejected("conflict")
+		slog.Info("expose tcpip-forward rejected", "room", res.Room.ID, "bind", reqPayload.BindAddr, "err", expose.ErrConflict)
+		return false, nil
+	}
+	for _, entry := range st.forwards {
+		if entry.route != nil && entry.route.HostLabel == targetLabel {
+			st.mu.Unlock()
+			s.metrics.IncExposeRejected("conflict")
+			slog.Info("expose tcpip-forward rejected", "room", res.Room.ID, "bind", reqPayload.BindAddr, "err", expose.ErrConflict)
+			return false, nil
+		}
+	}
+	st.pendingLabels[targetLabel] = struct{}{}
 	alreadyActivated := st.activated
 	initCfg := st.routeConfigLocked()
 	st.mu.Unlock()
+
+	pendingLabelCleared := false
+	defer func() {
+		if !pendingLabelCleared {
+			st.mu.Lock()
+			delete(st.pendingLabels, targetLabel)
+			st.mu.Unlock()
+		}
+	}()
 
 	tr := s.newExposeTransport(ctx, sshConn, st.limiter, reqPayload.BindAddr, replyPort)
 	var revoked atomic.Bool
@@ -276,7 +314,7 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 
 	rt, err := s.Expose.Register(expose.RegisterParams{
 		RoomID:    res.Room.ID,
-		Name:      exposeBindName(reqPayload.BindAddr),
+		Name:      bindName,
 		MemberKey: key,
 		Transport: tr,
 		OnClose:   onClose,
@@ -296,6 +334,8 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 	}
 
 	st.mu.Lock()
+	delete(st.pendingLabels, targetLabel)
+	pendingLabelCleared = true
 	if st.closed || revoked.Load() {
 		st.mu.Unlock()
 		s.Expose.UnregisterRoute(rt)
