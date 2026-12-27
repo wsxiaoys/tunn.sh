@@ -25,6 +25,7 @@ const MAX_DISCORD_EMBED_TOTAL = 6000;
 const MAX_DISCORD_THREAD_NAME_LENGTH = 100;
 const EMBED_TITLE = "tunn.sh mobile feedback";
 const DIAGNOSTICS_TRUNCATION_MARKER = "… (truncated — full text in diagnostics.txt)";
+const EMPTY_DIAL_PROBE_MESSAGE = "[dial-probe] 0 node(s), 0 round(s)";
 
 const ALLOWED_IMAGE_EXT: Record<string, string> = {
   "image/png": "png",
@@ -136,6 +137,18 @@ function deriveThreadName(message: string, meta: FeedbackMeta): string {
   const fallback =
     metaParts.length > 0 ? `${EMBED_TITLE} (${metaParts.join(" ")})` : EMBED_TITLE;
   return truncateField(fallback, MAX_DISCORD_THREAD_NAME_LENGTH);
+}
+
+function isEmptyDialProbe(
+  message: string,
+  screenshots: readonly { blob: Blob; ext: string }[],
+  debugLog: { blob: Blob; filename: string } | undefined,
+): boolean {
+  return (
+    message === EMPTY_DIAL_PROBE_MESSAGE &&
+    screenshots.length === 0 &&
+    debugLog === undefined
+  );
 }
 
 function parseMeta(raw: string): FeedbackMeta {
@@ -324,6 +337,14 @@ async function handleFeedback(request: Request, env: Env): Promise<Response> {
       { error: "message or screenshot is required" },
       400,
     );
+  }
+
+  // Drop empty 0-node/0-round dial-probe reports triggered by the Google Play
+  // Pre-launch report Robo crawler on the cloud emulator Google sdk_gphone64_arm64.
+  // Acknowledge with 200 without relaying to Discord so automated crawls do not
+  // spam #user-feedback while real reports with logs or screenshots still pass through.
+  if (isEmptyDialProbe(message, screenshots, debugLog)) {
+    return feedbackJsonResponse({ ok: true }, 200);
   }
 
   const fields: DiscordEmbedField[] = [];

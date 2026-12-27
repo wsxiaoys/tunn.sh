@@ -754,4 +754,111 @@ describe("POST /feedback", () => {
     assert.ok(!attachedText.includes("\n"));
     assert.ok(attachedText.length <= 128 * 1024);
   });
+
+  it("drops 0-node/0-round empty dial-probe submissions with 200 without calling Discord", async () => {
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls++;
+      return new Response(null, { status: 204 });
+    };
+
+    const roboMeta = JSON.stringify({
+      platform: "android",
+      osVersion: "16",
+      appVersion: "1.5.0",
+      buildNumber: "1854",
+      deviceModel: "Google sdk_gphone64_arm64",
+      diagnostics: "10:04:16.470 No online nodes in room to probe.",
+    });
+
+    const resp = await worker.fetch(
+      makeFeedbackRequest({
+        message: "[dial-probe] 0 node(s), 0 round(s)",
+        meta: roboMeta,
+      }),
+      makeEnv(),
+    );
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get("Cache-Control"), "no-store");
+    assert.deepEqual(await resp.json(), { ok: true });
+    assert.equal(fetchCalls, 0);
+
+    // Zero-size log part is ignored by parsing (debugLog === undefined), so it is also dropped.
+    const emptyLog = new File([], "debug.log", { type: "text/plain" });
+    const respEmptyLog = await worker.fetch(
+      makeFeedbackRequest({
+        message: "[dial-probe] 0 node(s), 0 round(s)",
+        meta: roboMeta,
+        log: emptyLog,
+      }),
+      makeEnv(),
+    );
+    assert.equal(respEmptyLog.status, 200);
+    assert.deepEqual(await respEmptyLog.json(), { ok: true });
+    assert.equal(fetchCalls, 0);
+  });
+
+  it("forwards 0-node/0-round dial-probe submissions when a non-empty log or screenshot is attached", async () => {
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls++;
+      return new Response(null, { status: 204 });
+    };
+
+    const logFile = new File(["10:04:16.470 probe trace\n"], "debug.log", {
+      type: "text/plain",
+    });
+    const respWithLog = await worker.fetch(
+      makeFeedbackRequest({
+        message: "[dial-probe] 0 node(s), 0 round(s)",
+        log: logFile,
+      }),
+      makeEnv(),
+    );
+    assert.equal(respWithLog.status, 200);
+    assert.deepEqual(await respWithLog.json(), { ok: true });
+    assert.equal(fetchCalls, 1);
+
+    const png = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "shot.png", {
+      type: "image/png",
+    });
+    const respWithShot = await worker.fetch(
+      makeFeedbackRequest({
+        message: "[dial-probe] 0 node(s), 0 round(s)",
+        screenshot: png,
+      }),
+      makeEnv(),
+    );
+    assert.equal(respWithShot.status, 200);
+    assert.deepEqual(await respWithShot.json(), { ok: true });
+    assert.equal(fetchCalls, 2);
+  });
+
+  it("forwards non-empty dial-probe and ordinary feedback messages unchanged", async () => {
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls++;
+      return new Response(null, { status: 204 });
+    };
+
+    const respOneRound = await worker.fetch(
+      makeFeedbackRequest({
+        message: "[dial-probe] 0 node(s), 1 round(s)",
+      }),
+      makeEnv(),
+    );
+    assert.equal(respOneRound.status, 200);
+    assert.deepEqual(await respOneRound.json(), { ok: true });
+    assert.equal(fetchCalls, 1);
+
+    const respOrdinary = await worker.fetch(
+      makeFeedbackRequest({
+        message: "Normal user feedback message",
+      }),
+      makeEnv(),
+    );
+    assert.equal(respOrdinary.status, 200);
+    assert.deepEqual(await respOrdinary.json(), { ok: true });
+    assert.equal(fetchCalls, 2);
+  });
 });
