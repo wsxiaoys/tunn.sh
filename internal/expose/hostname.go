@@ -8,11 +8,12 @@ import (
 	"fmt"
 	"strings"
 
+	"tunn.sh/internal/naming"
 	"tunn.sh/internal/store"
 )
 
 // MaxLabelLen is the RFC 1035/1123 maximum length of a single DNS label.
-const MaxLabelLen = 63
+const MaxLabelLen = naming.MaxDNSLabelLen
 
 // Sentinel errors returned by Registry operations and hostname validation.
 var (
@@ -23,31 +24,11 @@ var (
 	ErrClosed        = errors.New("expose: registry is closed")
 )
 
-// isDNSLabel reports whether s is a non-empty lowercase ASCII DNS label of at
-// most MaxLabelLen bytes: [a-z0-9] with optional interior -.
-func isDNSLabel(s string) bool {
-	if len(s) == 0 || len(s) > MaxLabelLen {
-		return false
-	}
-	if s[0] == '-' || s[len(s)-1] == '-' {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		isLower := c >= 'a' && c <= 'z'
-		isDigit := c >= '0' && c <= '9'
-		if !isLower && !isDigit && c != '-' {
-			return false
-		}
-	}
-	return true
-}
-
 // ValidateName normalizes a non-empty bind name to lowercase and checks that
 // it is a valid DNS label (1..63 chars of [a-z0-9-], no leading or trailing -).
 func ValidateName(name string) (string, error) {
 	norm := strings.ToLower(name)
-	if !isDNSLabel(norm) {
+	if !naming.ValidDNSLabel(norm) {
 		return "", fmt.Errorf("%w: %q", ErrInvalidName, name)
 	}
 	return norm, nil
@@ -57,7 +38,7 @@ func ValidateName(name string) (string, error) {
 // is a valid single DNS label (1..63 chars of [a-z0-9-], no leading/trailing -).
 func NormalizeHostLabel(label string) (string, error) {
 	norm := strings.ToLower(label)
-	if !isDNSLabel(norm) {
+	if !naming.ValidDNSLabel(norm) {
 		return "", fmt.Errorf("%w: %q", ErrInvalidName, label)
 	}
 	return norm, nil
@@ -73,7 +54,7 @@ func NormalizeHostLabel(label string) (string, error) {
 // the resulting label exceeds MaxLabelLen (63) characters.
 func BuildHostLabel(roomID, name string) (string, error) {
 	normRoom := strings.ToLower(roomID)
-	if !isDNSLabel(normRoom) {
+	if !naming.ValidDNSLabel(normRoom) {
 		return "", fmt.Errorf("%w: %q", ErrInvalidRoomID, roomID)
 	}
 	if name == "" {

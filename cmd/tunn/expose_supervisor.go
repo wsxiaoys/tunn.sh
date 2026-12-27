@@ -256,6 +256,7 @@ func (s *exposeSupervisor) Sync(rules []prefs.ExposeRule) {
 		desired[norm.Name] = norm
 	}
 
+	curRelay := strings.TrimSpace(s.cfg.Relay())
 	var toStop []*exposeWorker
 	s.mu.Lock()
 	if s.closed {
@@ -264,7 +265,7 @@ func (s *exposeSupervisor) Sync(rules []prefs.ExposeRule) {
 	}
 	for name, w := range s.workers {
 		want, ok := desired[name]
-		if !ok || w.rule != want {
+		if !ok || w.rule != want || w.activeRelay() != curRelay {
 			delete(s.workers, name)
 			toStop = append(toStop, w)
 		}
@@ -287,6 +288,7 @@ func (s *exposeSupervisor) Upsert(rule prefs.ExposeRule) *exposeWorker {
 		return nil
 	}
 
+	curRelay := strings.TrimSpace(s.cfg.Relay())
 	var old *exposeWorker
 	s.mu.Lock()
 	if s.closed {
@@ -295,7 +297,7 @@ func (s *exposeSupervisor) Upsert(rule prefs.ExposeRule) *exposeWorker {
 	}
 	if existing, ok := s.workers[norm.Name]; ok {
 		st := existing.snapshot()
-		if existing.rule == norm && (st.State == exposeStateConnected || st.State == exposeStateStarting) {
+		if existing.rule == norm && existing.activeRelay() == curRelay && (st.State == exposeStateConnected || st.State == exposeStateStarting) {
 			s.mu.Unlock()
 			return existing
 		}
@@ -308,6 +310,7 @@ func (s *exposeSupervisor) Upsert(rule prefs.ExposeRule) *exposeWorker {
 		s.stopWorkers([]*exposeWorker{old})
 	}
 
+	curRelay = strings.TrimSpace(s.cfg.Relay())
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -316,7 +319,7 @@ func (s *exposeSupervisor) Upsert(rule prefs.ExposeRule) *exposeWorker {
 	s.ensureNetmonLocked()
 	// Re-check in case another goroutine upserted the same name while stopping old.
 	if existing, ok := s.workers[norm.Name]; ok {
-		if existing.rule == norm {
+		if existing.rule == norm && existing.activeRelay() == curRelay {
 			s.mu.Unlock()
 			return existing
 		}
@@ -324,13 +327,14 @@ func (s *exposeSupervisor) Upsert(rule prefs.ExposeRule) *exposeWorker {
 		delete(s.workers, norm.Name)
 		s.mu.Unlock()
 		s.stopWorkers([]*exposeWorker{old})
+		curRelay = strings.TrimSpace(s.cfg.Relay())
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
 			return nil
 		}
 	}
-	w := newExposeWorker(s.ctx, norm, s.cfg)
+	w := newExposeWorker(s.ctx, norm, curRelay, s.cfg)
 	s.workers[norm.Name] = w
 	s.mu.Unlock()
 
@@ -474,6 +478,7 @@ type exposeWorker struct {
 	netCh  chan netmon.Change
 
 	mu           sync.Mutex
+	relay        string
 	state        string
 	url          string
 	lastError    string
@@ -483,7 +488,7 @@ type exposeWorker struct {
 	notifyCh     chan struct{}
 }
 
-func newExposeWorker(parentCtx context.Context, rule prefs.ExposeRule, cfg exposeSupervisorConfig) *exposeWorker {
+func newExposeWorker(parentCtx context.Context, rule prefs.ExposeRule, relay string, cfg exposeSupervisorConfig) *exposeWorker {
 	ctx, cancel := context.WithCancel(parentCtx)
 	return &exposeWorker{
 		rule:     rule,
@@ -492,9 +497,16 @@ func newExposeWorker(parentCtx context.Context, rule prefs.ExposeRule, cfg expos
 		cancel:   cancel,
 		done:     make(chan struct{}),
 		netCh:    make(chan netmon.Change, 1),
+		relay:    strings.TrimSpace(relay),
 		state:    exposeStateStarting,
 		notifyCh: make(chan struct{}),
 	}
+}
+
+func (w *exposeWorker) activeRelay() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.relay
 }
 
 func (w *exposeWorker) label() string {
@@ -609,7 +621,10 @@ func (w *exposeWorker) run() {
 		default:
 		}
 
-		relay = w.cfg.Relay()
+		relay = strings.TrimSpace(w.cfg.Relay())
+		w.mu.Lock()
+		w.relay = relay
+		w.mu.Unlock()
 		sshCmd := w.cfg.SSH()
 		spec := buildExposeSSHSpec(w.rule, relay, sshCmd, useFallback, w.cfg.SSH443URL, w.cfg.Executable)
 

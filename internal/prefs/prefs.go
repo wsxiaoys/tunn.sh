@@ -16,9 +16,9 @@ import (
 	"strings"
 
 	"tunn.sh/internal/atomicfile"
-	"tunn.sh/internal/expose"
 	"tunn.sh/internal/flock"
 	"tunn.sh/internal/httprewrite"
+	"tunn.sh/internal/naming"
 )
 
 // FileName is the preferences file stored inside DataDir.
@@ -63,13 +63,17 @@ type ExposeRule struct {
 
 // NormalizeExposeName normalizes an expose route name (lowercase, trimmed).
 // Empty name denotes the default room URL and is returned as "".
-// Non-empty names are validated via expose.ValidateName.
+// Non-empty names must be a valid single DNS label (naming.ValidDNSLabel).
 func NormalizeExposeName(name string) (string, error) {
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" {
 		return "", nil
 	}
-	return expose.ValidateName(trimmed)
+	norm := strings.ToLower(trimmed)
+	if !naming.ValidDNSLabel(norm) {
+		return "", fmt.Errorf("expose: invalid bind name (must be lowercase a-z, 0-9, -, no leading/trailing -, total label <= %d chars): %q", naming.MaxDNSLabelLen, trimmed)
+	}
+	return norm, nil
 }
 
 // NormalizeExposeTarget validates and normalizes an expose target:

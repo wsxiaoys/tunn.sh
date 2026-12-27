@@ -505,6 +505,86 @@ func TestExposeSupervisorSiblingIsolation(t *testing.T) {
 	}
 }
 
+func TestExposeSupervisorUpsertRestartsOnRelayChange(t *testing.T) {
+	t.Parallel()
+
+	var relayMu sync.Mutex
+	currentRelay := "relay-a.example.test"
+
+	var startsMu sync.Mutex
+	var seenRelays []string
+	var procs []*fakeExposeProc
+
+	sup := newExposeSupervisor(context.Background(), exposeSupervisorConfig{
+		Relay: func() string {
+			relayMu.Lock()
+			defer relayMu.Unlock()
+			return currentRelay
+		},
+		DataDir:      func() string { return t.TempDir() },
+		SSH:          func() []string { return []string{"ssh"} },
+		SSH443Policy: func(string) string { return "never" },
+		Netmon: func(ctx context.Context) (<-chan netmon.Change, func()) {
+			return make(chan netmon.Change), func() {}
+		},
+		Start: func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
+			p := newFakeExposeProc()
+			startsMu.Lock()
+			seenRelays = append(seenRelays, spec.Relay)
+			procs = append(procs, p)
+			startsMu.Unlock()
+			go func() {
+				p.writeStdout("  https://room." + spec.Relay + "\n")
+				<-ctx.Done()
+				p.finish(ctx.Err())
+			}()
+			return p, nil
+		},
+		StopWait: time.Second,
+	})
+	defer sup.StopAll()
+
+	rule := prefs.ExposeRule{Target: "127.0.0.1:3000"}
+	sup.Upsert(rule)
+	st, ok := sup.WaitInitial(context.Background(), "", 2*time.Second)
+	if !ok || st.State != exposeStateConnected || st.URL != "https://room.relay-a.example.test" {
+		t.Fatalf("initial status = (%+v, %v), want connected on relay-a", st, ok)
+	}
+
+	// Re-upserting identical rule on the same relay reuses the active worker.
+	sup.Upsert(rule)
+	startsMu.Lock()
+	if len(seenRelays) != 1 {
+		startsMu.Unlock()
+		t.Fatalf("same-relay upsert started %d workers, want 1", len(seenRelays))
+	}
+	firstProc := procs[0]
+	startsMu.Unlock()
+
+	// Switching relay and re-upserting the same rule restarts on the new relay.
+	relayMu.Lock()
+	currentRelay = "relay-b.example.test:2222"
+	relayMu.Unlock()
+
+	sup.Upsert(rule)
+	st, ok = sup.WaitInitial(context.Background(), "", 2*time.Second)
+	if !ok || st.State != exposeStateConnected || st.URL != "https://room.relay-b.example.test:2222" {
+		t.Fatalf("post-relay-change status = (%+v, %v), want connected on relay-b", st, ok)
+	}
+
+	select {
+	case <-firstProc.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("previous worker on relay-a was not stopped after relay change")
+	}
+
+	startsMu.Lock()
+	defer startsMu.Unlock()
+	if len(seenRelays) != 2 || seenRelays[0] != "relay-a.example.test" || seenRelays[1] != "relay-b.example.test:2222" {
+		t.Fatalf("seenRelays = %v, want [relay-a.example.test relay-b.example.test:2222]", seenRelays)
+	}
+}
+
 func TestExposeCLIParsingAndForegroundMode(t *testing.T) {
 	statusEnv(t)
 
@@ -589,9 +669,6 @@ func TestExposeCLIParsingAndForegroundMode(t *testing.T) {
 		t.Fatalf("foreground stdout = %q, want assigned URL", out.String())
 	}
 	// Foreground mode must NOT persist anything to prefs.json.
-	p, err := prefs.Load(t.TempDir())
-	_ = p
-	_ = err
 	dataPrefs, _ := prefs.Load(statusConfig().DataDir)
 	if len(dataPrefs.Expose) != 0 {
 		t.Fatalf("foreground mode mutated prefs.json: %+v", dataPrefs.Expose)
