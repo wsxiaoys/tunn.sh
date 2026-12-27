@@ -235,7 +235,7 @@ routed (multi-label names like `a.b.tunn` are rejected).
   to restore only the system PAC settings that `tunn` applied and stop and
   remove the user service.
 
-### Expose a local web app publicly (`ssh -R`)
+### Expose a local web app publicly (`tunn expose` & `ssh -R`)
 
 When your `tunn.sh` server has a dedicated public expose domain configured
 (`--expose-domain expose.example.com` / `TUNN_EXPOSE_DOMAIN`), any room device
@@ -256,7 +256,37 @@ ssh -R 80:127.0.0.1:3000 expose@tunn.sh -- --preserve-host --auth user:pass --tt
 ```
 
 Without `-N`, `expose@tunn.sh` prints the assigned `https://` URLs and streams a
-compact live access log until you press **Ctrl-C** (or `--ttl` expires). Use
+compact live access log until you press **Ctrl-C** (or `--ttl` expires).
+
+For persistent, auto-reconnecting background tunnels managed by the unified
+desktop `tunn` daemon (with automatic `:443` fallback, sleep/wake & Wi-Fi roam
+reconnect, and `prefs.json` persistence — without requiring Node or Device mode
+to be enabled), use `tunn expose`:
+
+```sh
+# Persist & start a background expose route (default room URL)
+tunn expose 3000
+
+# Named route with Basic Auth and preserved Host header
+tunn expose 127.0.0.1:8080 --name api --preserve-host --auth user:pass
+
+# Foreground mode (runs in terminal; Ctrl-C stops; does not persist to prefs)
+tunn expose -f 3000 --name preview
+
+# Inspect live URLs, states, and logs
+tunn expose ls
+tunn expose ls --json
+tunn logs --expose
+
+# Remove one route (empty or "default" for the unnamed room route) or all
+tunn expose rm api
+tunn expose rm default
+tunn expose rm --all
+```
+
+Removing the last expose route automatically stops the daemon if neither Node
+(`tunn connect`) nor Device (`tunn up`) is enabled. Conversely, `tunn down` and
+`tunn disconnect` keep the daemon running while expose routes remain active. Use
 `ssh -N -R 80:127.0.0.1:3000 expose@tunn.sh` for headless/background forwarding
 with defaults. By default, `Host` is rewritten to `localhost` so local dev
 servers (Vite, Next.js, Astro) work without DNS-rebinding errors; pass

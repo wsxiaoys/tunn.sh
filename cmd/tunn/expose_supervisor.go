@@ -1,0 +1,1029 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"runtime"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"tunn.sh/internal/env"
+	"tunn.sh/internal/netmon"
+	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/ssh443"
+	"tunn.sh/internal/ssh443/sshresolve"
+	"tunn.sh/internal/winconsole"
+)
+
+const (
+	exposeStateStarting     = "starting"
+	exposeStateConnected    = "connected"
+	exposeStateReconnecting = "reconnecting"
+	exposeStateError        = "error"
+	exposeStateStopped      = "stopped"
+
+	defaultExposeInitialBackoff = 1 * time.Second
+	defaultExposeMaxBackoff     = 30 * time.Second
+	defaultExposeHealthyReset   = 30 * time.Second
+	defaultExposeStopWait       = 3 * time.Second
+)
+
+// exposeStatus is the live runtime status of a single expose rule returned over
+// LocalAPI (`GET /v1/expose`, `POST /v1/expose/add`, `GET /v1/status`).
+// Plaintext Basic Auth credentials are NEVER included — only HasAuth.
+type exposeStatus struct {
+	Name         string     `json:"name,omitempty"`
+	Target       string     `json:"target"`
+	URL          string     `json:"url,omitempty"`
+	State        string     `json:"state"`
+	PreserveHost bool       `json:"preserve_host,omitempty"`
+	HasAuth      bool       `json:"has_auth,omitempty"`
+	LastError    string     `json:"last_error,omitempty"`
+	Since        *time.Time `json:"since,omitempty"`
+	Restarts     int        `json:"restarts"`
+}
+
+// exposeListResp is the JSON envelope for `GET /v1/expose` and `tunn expose ls --json`.
+type exposeListResp struct {
+	Rules []exposeStatus `json:"rules"`
+}
+
+// exposeProcess abstracts one running `ssh -R` subprocess for unit testing.
+type exposeProcess interface {
+	Stdout() io.Reader
+	Stderr() io.Reader
+	Wait() error
+}
+
+// exposeRunSpec describes one `ssh -R` attempt constructed by the supervisor.
+type exposeRunSpec struct {
+	Rule     prefs.ExposeRule
+	Relay    string
+	SSHBin   string
+	Args     []string
+	Fallback bool
+}
+
+// exposeStarter starts one `ssh -R` attempt under ctx.
+type exposeStarter func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error)
+
+type osExposeProcess struct {
+	cmd    *exec.Cmd
+	stdout io.ReadCloser
+	stderr io.ReadCloser
+}
+
+func (p *osExposeProcess) Stdout() io.Reader { return p.stdout }
+func (p *osExposeProcess) Stderr() io.Reader { return p.stderr }
+func (p *osExposeProcess) Wait() error       { return p.cmd.Wait() }
+
+func startOSExposeProcess(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
+	cmd := exec.CommandContext(ctx, spec.SSHBin, spec.Args...)
+	winconsole.HideWindow(cmd)
+	setExposeCmdCancel(cmd)
+	cmd.Stdin = nil
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		_ = stdout.Close()
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdout.Close()
+		_ = stderr.Close()
+		return nil, err
+	}
+	return &osExposeProcess{cmd: cmd, stdout: stdout, stderr: stderr}, nil
+}
+
+// exposeSupervisorConfig configures an exposeSupervisor. Zero/nil fields take
+// production defaults.
+type exposeSupervisorConfig struct {
+	Relay         func() string
+	DataDir       func() string
+	SSH           func() []string
+	Log           io.Writer
+	Foreground    bool
+	ForegroundOut io.Writer
+	ForegroundErr io.Writer
+
+	Start          exposeStarter
+	Netmon         func(ctx context.Context) (<-chan netmon.Change, func())
+	SSH443Policy   func(dataDir string) string
+	SSH443URL      func(relay string) (string, bool)
+	Executable     func() (string, error)
+	InitialBackoff time.Duration
+	MaxBackoff     time.Duration
+	HealthyReset   time.Duration
+	StopWait       time.Duration
+}
+
+func (c exposeSupervisorConfig) withDefaults() exposeSupervisorConfig {
+	if c.Relay == nil {
+		c.Relay = func() string {
+			p, _ := prefs.Load(env.DataDir())
+			return p.EffectiveRelay()
+		}
+	}
+	if c.DataDir == nil {
+		c.DataDir = env.DataDir
+	}
+	if c.SSH == nil {
+		c.SSH = func() []string { return strings.Fields(os.Getenv("TUNN_SSH")) }
+	}
+	if c.Log == nil {
+		c.Log = io.Discard
+	}
+	if c.Start == nil {
+		c.Start = startOSExposeProcess
+	}
+	if c.Netmon == nil {
+		c.Netmon = netmon.Subscribe
+	}
+	if c.SSH443Policy == nil {
+		c.SSH443Policy = ssh443.SSH443ModeForDir
+	}
+	if c.SSH443URL == nil {
+		c.SSH443URL = ssh443.SSH443URL
+	}
+	if c.Executable == nil {
+		c.Executable = os.Executable
+	}
+	if c.InitialBackoff <= 0 {
+		c.InitialBackoff = defaultExposeInitialBackoff
+	}
+	if c.MaxBackoff <= 0 {
+		c.MaxBackoff = defaultExposeMaxBackoff
+	}
+	if c.HealthyReset <= 0 {
+		c.HealthyReset = defaultExposeHealthyReset
+	}
+	if c.StopWait <= 0 {
+		c.StopWait = defaultExposeStopWait
+	}
+	return c
+}
+
+// exposeSupervisor manages one independent supervised `ssh -R` worker per
+// ExposeRule, sharing a single netmon subscription for wake/roam fast reconnect.
+type exposeSupervisor struct {
+	cfg    exposeSupervisorConfig
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	mu      sync.Mutex
+	closed  bool
+	workers map[string]*exposeWorker
+
+	netmonOnce sync.Once
+	netmonDone chan struct{}
+}
+
+func newExposeSupervisor(parentCtx context.Context, cfg exposeSupervisorConfig) *exposeSupervisor {
+	cfg = cfg.withDefaults()
+	ctx, cancel := context.WithCancel(parentCtx)
+	return &exposeSupervisor{
+		cfg:     cfg,
+		ctx:     ctx,
+		cancel:  cancel,
+		workers: make(map[string]*exposeWorker),
+	}
+}
+
+func (s *exposeSupervisor) ensureNetmonLocked() {
+	s.netmonOnce.Do(func() {
+		done := make(chan struct{})
+		s.netmonDone = done
+		changes, unsub := s.cfg.Netmon(s.ctx)
+		go func() {
+			defer close(done)
+			if unsub != nil {
+				defer unsub()
+			}
+			if changes == nil {
+				<-s.ctx.Done()
+				return
+			}
+			for {
+				select {
+				case <-s.ctx.Done():
+					return
+				case ch, ok := <-changes:
+					if !ok {
+						return
+					}
+					s.broadcastNetChange(ch)
+				}
+			}
+		}()
+	})
+}
+
+func (s *exposeSupervisor) broadcastNetChange(ch netmon.Change) {
+	s.mu.Lock()
+	workers := make([]*exposeWorker, 0, len(s.workers))
+	for _, w := range s.workers {
+		workers = append(workers, w)
+	}
+	s.mu.Unlock()
+	for _, w := range workers {
+		w.notifyNetChange(ch)
+	}
+}
+
+// Sync reconciles active workers to match rules. Workers whose config is
+// unchanged are kept undisturbed; removed rules are stopped; new or updated
+// rules are started.
+func (s *exposeSupervisor) Sync(rules []prefs.ExposeRule) {
+	desired := make(map[string]prefs.ExposeRule, len(rules))
+	for _, r := range rules {
+		norm, err := prefs.NormalizeExposeRule(r)
+		if err != nil {
+			continue
+		}
+		desired[norm.Name] = norm
+	}
+
+	var toStop []*exposeWorker
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	for name, w := range s.workers {
+		want, ok := desired[name]
+		if !ok || w.rule != want {
+			delete(s.workers, name)
+			toStop = append(toStop, w)
+		}
+	}
+	s.mu.Unlock()
+
+	s.stopWorkers(toStop)
+
+	for _, r := range desired {
+		s.Upsert(r)
+	}
+}
+
+// Upsert starts a worker for rule or replaces an existing worker with the same
+// Name if its configuration changed (or if it is currently in error/reconnecting
+// state). Sibling workers for other names are never touched.
+func (s *exposeSupervisor) Upsert(rule prefs.ExposeRule) *exposeWorker {
+	norm, err := prefs.NormalizeExposeRule(rule)
+	if err != nil {
+		return nil
+	}
+
+	var old *exposeWorker
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	if existing, ok := s.workers[norm.Name]; ok {
+		st := existing.snapshot()
+		if existing.rule == norm && (st.State == exposeStateConnected || st.State == exposeStateStarting) {
+			s.mu.Unlock()
+			return existing
+		}
+		old = existing
+		delete(s.workers, norm.Name)
+	}
+	s.mu.Unlock()
+
+	if old != nil {
+		s.stopWorkers([]*exposeWorker{old})
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.ensureNetmonLocked()
+	// Re-check in case another goroutine upserted the same name while stopping old.
+	if existing, ok := s.workers[norm.Name]; ok {
+		if existing.rule == norm {
+			s.mu.Unlock()
+			return existing
+		}
+		old = existing
+		delete(s.workers, norm.Name)
+		s.mu.Unlock()
+		s.stopWorkers([]*exposeWorker{old})
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return nil
+		}
+	}
+	w := newExposeWorker(s.ctx, norm, s.cfg)
+	s.workers[norm.Name] = w
+	s.mu.Unlock()
+
+	go w.run()
+	return w
+}
+
+// Remove stops and removes the worker for name (trimmed, lowercased), waiting
+// briefly for its ssh child to exit. Sibling workers are untouched.
+func (s *exposeSupervisor) Remove(name string) bool {
+	key := strings.ToLower(strings.TrimSpace(name))
+	s.mu.Lock()
+	w, ok := s.workers[key]
+	if ok {
+		delete(s.workers, key)
+	}
+	s.mu.Unlock()
+	if !ok {
+		return false
+	}
+	s.stopWorkers([]*exposeWorker{w})
+	return true
+}
+
+// RemoveAll stops and removes all active expose workers.
+func (s *exposeSupervisor) RemoveAll() int {
+	s.mu.Lock()
+	all := make([]*exposeWorker, 0, len(s.workers))
+	for name, w := range s.workers {
+		all = append(all, w)
+		delete(s.workers, name)
+	}
+	s.mu.Unlock()
+	s.stopWorkers(all)
+	return len(all)
+}
+
+// StopAll terminates all workers and stops the supervisor's netmon listener.
+func (s *exposeSupervisor) StopAll() {
+	s.mu.Lock()
+	s.closed = true
+	all := make([]*exposeWorker, 0, len(s.workers))
+	for name, w := range s.workers {
+		all = append(all, w)
+		delete(s.workers, name)
+	}
+	netDone := s.netmonDone
+	s.mu.Unlock()
+
+	s.cancel()
+	s.stopWorkers(all)
+	if netDone != nil {
+		select {
+		case <-netDone:
+		case <-time.After(s.cfg.StopWait):
+		}
+	}
+}
+
+func (s *exposeSupervisor) stopWorkers(workers []*exposeWorker) {
+	if len(workers) == 0 {
+		return
+	}
+	for _, w := range workers {
+		w.stop()
+	}
+	deadline := time.NewTimer(s.cfg.StopWait)
+	defer deadline.Stop()
+	for _, w := range workers {
+		select {
+		case <-w.done:
+		case <-deadline.C:
+			return
+		}
+	}
+}
+
+// Count returns the number of active managed expose rules.
+func (s *exposeSupervisor) Count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.workers)
+}
+
+// List returns live statuses for all active workers in deterministic order
+// (default "" route first, then alphabetical by Name). Returns nil when empty.
+func (s *exposeSupervisor) List() []exposeStatus {
+	s.mu.Lock()
+	if len(s.workers) == 0 {
+		s.mu.Unlock()
+		return nil
+	}
+	workers := make([]*exposeWorker, 0, len(s.workers))
+	for _, w := range s.workers {
+		workers = append(workers, w)
+	}
+	s.mu.Unlock()
+
+	out := make([]exposeStatus, 0, len(workers))
+	for _, w := range workers {
+		out = append(out, w.snapshot())
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+// Get returns the current status for name, if present.
+func (s *exposeSupervisor) Get(name string) (exposeStatus, bool) {
+	key := strings.ToLower(strings.TrimSpace(name))
+	s.mu.Lock()
+	w, ok := s.workers[key]
+	s.mu.Unlock()
+	if !ok {
+		return exposeStatus{}, false
+	}
+	return w.snapshot(), true
+}
+
+// WaitInitial waits up to timeout (or ctx cancellation) for the worker named
+// name to either become connected with a URL or surface an initial error.
+func (s *exposeSupervisor) WaitInitial(ctx context.Context, name string, timeout time.Duration) (exposeStatus, bool) {
+	key := strings.ToLower(strings.TrimSpace(name))
+	s.mu.Lock()
+	w, ok := s.workers[key]
+	s.mu.Unlock()
+	if !ok {
+		return exposeStatus{}, false
+	}
+	return w.waitInitial(ctx, timeout), true
+}
+
+// exposeWorker supervises one `ssh -R` subprocess for a single ExposeRule.
+type exposeWorker struct {
+	rule   prefs.ExposeRule
+	cfg    exposeSupervisorConfig
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+	netCh  chan netmon.Change
+
+	mu           sync.Mutex
+	state        string
+	url          string
+	lastError    string
+	since        *time.Time
+	restarts     int
+	firstSettled bool
+	notifyCh     chan struct{}
+}
+
+func newExposeWorker(parentCtx context.Context, rule prefs.ExposeRule, cfg exposeSupervisorConfig) *exposeWorker {
+	ctx, cancel := context.WithCancel(parentCtx)
+	return &exposeWorker{
+		rule:     rule,
+		cfg:      cfg,
+		ctx:      ctx,
+		cancel:   cancel,
+		done:     make(chan struct{}),
+		netCh:    make(chan netmon.Change, 1),
+		state:    exposeStateStarting,
+		notifyCh: make(chan struct{}),
+	}
+}
+
+func (w *exposeWorker) label() string {
+	if w.rule.Name == "" {
+		return "default"
+	}
+	return w.rule.Name
+}
+
+func (w *exposeWorker) stop() {
+	w.cancel()
+}
+
+func (w *exposeWorker) notifyNetChange(ch netmon.Change) {
+	select {
+	case w.netCh <- ch:
+	default:
+		// Replace any unread stale event with the latest one.
+		select {
+		case <-w.netCh:
+		default:
+		}
+		select {
+		case w.netCh <- ch:
+		default:
+		}
+	}
+}
+
+func (w *exposeWorker) snapshot() exposeStatus {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var sinceCopy *time.Time
+	if w.since != nil {
+		t := *w.since
+		sinceCopy = &t
+	}
+	return exposeStatus{
+		Name:         w.rule.Name,
+		Target:       w.rule.Target,
+		URL:          w.url,
+		State:        w.state,
+		PreserveHost: w.rule.PreserveHost,
+		HasAuth:      w.rule.Auth != "",
+		LastError:    w.lastError,
+		Since:        sinceCopy,
+		Restarts:     w.restarts,
+	}
+}
+
+func (w *exposeWorker) broadcastLocked() {
+	close(w.notifyCh)
+	w.notifyCh = make(chan struct{})
+}
+
+func (w *exposeWorker) waitInitial(ctx context.Context, timeout time.Duration) exposeStatus {
+	if timeout <= 0 {
+		return w.snapshot()
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		w.mu.Lock()
+		settled := (w.state == exposeStateConnected && w.url != "") || w.state == exposeStateError || (w.firstSettled && w.lastError != "")
+		ch := w.notifyCh
+		w.mu.Unlock()
+		if settled {
+			return w.snapshot()
+		}
+		select {
+		case <-ch:
+		case <-w.done:
+			return w.snapshot()
+		case <-timer.C:
+			return w.snapshot()
+		case <-ctx.Done():
+			return w.snapshot()
+		}
+	}
+}
+
+func (w *exposeWorker) logf(format string, args ...any) {
+	msg := redactExposeText(fmt.Sprintf(format, args...), w.rule.Auth)
+	fmt.Fprintf(w.cfg.Log, "expose(%s): %s\n", w.label(), strings.TrimRight(msg, "\r\n"))
+}
+
+func (w *exposeWorker) resetSSH443(relay string) (useFallback, triedFallback bool) {
+	mode := w.cfg.SSH443Policy(w.cfg.DataDir())
+	_, applies := w.cfg.SSH443URL(relay)
+	if mode == "always" && applies {
+		return true, true
+	}
+	return false, false
+}
+
+func (w *exposeWorker) run() {
+	defer close(w.done)
+
+	initBackoff := w.cfg.InitialBackoff
+	backoff := initBackoff
+	relay := w.cfg.Relay()
+	useFallback, triedFallback := w.resetSSH443(relay)
+	attemptNum := 0
+
+	for {
+		if w.ctx.Err() != nil {
+			return
+		}
+		// Drain any stale netmon event queued before this attempt starts.
+		select {
+		case <-w.netCh:
+		default:
+		}
+
+		relay = w.cfg.Relay()
+		sshCmd := w.cfg.SSH()
+		spec := buildExposeSSHSpec(w.rule, relay, sshCmd, useFallback, w.cfg.SSH443URL, w.cfg.Executable)
+
+		if attemptNum > 0 {
+			w.mu.Lock()
+			w.restarts++
+			w.mu.Unlock()
+		}
+		attemptNum++
+
+		w.logf("starting %s %s", spec.SSHBin, strings.Join(redactExposeArgs(spec.Args), " "))
+
+		startTime := time.Now()
+		res := w.runAttempt(spec)
+
+		if w.ctx.Err() != nil {
+			return
+		}
+
+		if res.netTriggered {
+			w.logf("reconnecting immediately after network change (%s)", res.netReason)
+			w.mu.Lock()
+			w.state = exposeStateReconnecting
+			w.url = ""
+			w.since = nil
+			w.lastError = ""
+			w.broadcastLocked()
+			w.mu.Unlock()
+			backoff = initBackoff
+			useFallback, triedFallback = w.resetSSH443(relay)
+			continue
+		}
+
+		// Direct :22 failure before connecting in auto mode -> immediate :443 fallback
+		// unless the server itself rejected auth/forward/disabled/restricted.
+		if !res.connected && !res.nonRetryable {
+			mode := w.cfg.SSH443Policy(w.cfg.DataDir())
+			_, applies := w.cfg.SSH443URL(relay)
+			if mode == "auto" && !triedFallback && applies {
+				triedFallback = true
+				useFallback = true
+				w.logf("could not reach %s over :22 (%s); retrying over :443", relay, res.errMsg)
+				continue
+			}
+		}
+
+		if res.connected && time.Since(startTime) >= w.cfg.HealthyReset {
+			backoff = initBackoff
+		}
+
+		nextState := exposeStateReconnecting
+		if res.nonRetryable {
+			nextState = exposeStateError
+		}
+		w.mu.Lock()
+		w.state = nextState
+		w.url = ""
+		w.since = nil
+		w.lastError = res.errMsg
+		w.firstSettled = true
+		w.broadcastLocked()
+		w.mu.Unlock()
+
+		// In foreground mode, exit immediately on permanent server refusals
+		// (disabled, restricted, auth, invalid) rather than looping silently.
+		if w.cfg.Foreground && res.nonRetryable && res.errCode != "conflict" {
+			if w.cfg.ForegroundErr != nil {
+				fmt.Fprintf(w.cfg.ForegroundErr, "tunn.sh: expose: %s\n", res.errMsg)
+			}
+			return
+		}
+
+		w.logf("%s (%s); retrying in %s", nextState, res.errMsg, backoff)
+		if w.cfg.Foreground && w.cfg.ForegroundErr != nil {
+			fmt.Fprintf(w.cfg.ForegroundErr, "tunn.sh: expose: %s (%s); retrying in %s\n", nextState, res.errMsg, backoff)
+		}
+
+		// Sleep for backoff, waking early on netmon event or cancellation.
+		timer := time.NewTimer(backoff)
+		wokeByNet := false
+		select {
+		case <-w.ctx.Done():
+			timer.Stop()
+			return
+		case ch := <-w.netCh:
+			timer.Stop()
+			wokeByNet = true
+			w.logf("network changed (%s); reconnecting now", ch.Reason)
+		case <-timer.C:
+		}
+
+		if wokeByNet {
+			backoff = initBackoff
+			useFallback, triedFallback = w.resetSSH443(w.cfg.Relay())
+		} else {
+			backoff *= 2
+			if backoff > w.cfg.MaxBackoff {
+				backoff = w.cfg.MaxBackoff
+			}
+			useFallback, triedFallback = w.resetSSH443(w.cfg.Relay())
+		}
+	}
+}
+
+type exposeAttemptResult struct {
+	connected    bool
+	nonRetryable bool
+	errCode      string
+	errMsg       string
+	netTriggered bool
+	netReason    netmon.Reason
+}
+
+func (w *exposeWorker) runAttempt(spec exposeRunSpec) exposeAttemptResult {
+	attemptCtx, attemptCancel := context.WithCancel(w.ctx)
+	defer attemptCancel()
+
+	proc, err := w.cfg.Start(attemptCtx, spec)
+	if err != nil {
+		msg := redactExposeText(err.Error(), w.rule.Auth)
+		return exposeAttemptResult{errMsg: msg}
+	}
+
+	attemptDone := make(chan struct{})
+	var netTriggered atomic.Bool
+	var netReason atomic.Value
+	go func() {
+		select {
+		case <-attemptDone:
+		case <-attemptCtx.Done():
+		case ch := <-w.netCh:
+			netReason.Store(ch.Reason)
+			netTriggered.Store(true)
+			attemptCancel()
+		}
+	}()
+
+	var connected atomic.Bool
+	var stderrMu sync.Mutex
+	var stderrLines []string
+
+	var wg sync.WaitGroup
+	if stdout := proc.Stdout(); stdout != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sc := bufio.NewScanner(stdout)
+			sc.Buffer(make([]byte, 0, 16*1024), 256*1024)
+			for sc.Scan() {
+				line := redactExposeText(sc.Text(), w.rule.Auth)
+				if u := parseExposeURL(line); u != "" {
+					now := time.Now()
+					connected.Store(true)
+					w.mu.Lock()
+					w.state = exposeStateConnected
+					w.url = u
+					w.since = &now
+					w.lastError = ""
+					w.firstSettled = true
+					w.broadcastLocked()
+					w.mu.Unlock()
+				}
+				if trimmed := strings.TrimSpace(line); trimmed != "" {
+					w.logf("%s", trimmed)
+				}
+				if w.cfg.Foreground && w.cfg.ForegroundOut != nil {
+					fmt.Fprintln(w.cfg.ForegroundOut, line)
+				}
+			}
+		}()
+	}
+
+	if stderr := proc.Stderr(); stderr != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sc := bufio.NewScanner(stderr)
+			sc.Buffer(make([]byte, 0, 16*1024), 256*1024)
+			for sc.Scan() {
+				line := redactExposeText(strings.TrimSpace(sc.Text()), w.rule.Auth)
+				if line == "" {
+					continue
+				}
+				stderrMu.Lock()
+				if len(stderrLines) < 32 {
+					stderrLines = append(stderrLines, line)
+				}
+				stderrMu.Unlock()
+				w.logf("%s", line)
+				if w.cfg.Foreground && w.cfg.ForegroundErr != nil {
+					fmt.Fprintln(w.cfg.ForegroundErr, line)
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	waitErr := proc.Wait()
+	close(attemptDone)
+
+	if netTriggered.Load() {
+		reason, _ := netReason.Load().(netmon.Reason)
+		return exposeAttemptResult{
+			connected:    connected.Load(),
+			netTriggered: true,
+			netReason:    reason,
+		}
+	}
+
+	stderrMu.Lock()
+	captured := append([]string(nil), stderrLines...)
+	stderrMu.Unlock()
+
+	code, msg, nonRetryable := classifyExposeError(captured, waitErr, w.rule.Auth)
+	return exposeAttemptResult{
+		connected:    connected.Load(),
+		nonRetryable: nonRetryable,
+		errCode:      code,
+		errMsg:       msg,
+	}
+}
+
+// buildExposeSSHSpec builds the stock OpenSSH invocation for one ExposeRule.
+func buildExposeSSHSpec(
+	rule prefs.ExposeRule,
+	relay string,
+	sshCmd []string,
+	fallback bool,
+	ssh443URLFn func(string) (string, bool),
+	exeFn func() (string, error),
+) exposeRunSpec {
+	sshBin := "ssh"
+	var args []string
+	if len(sshCmd) > 0 {
+		sshBin = sshCmd[0]
+		if len(sshCmd) > 1 {
+			args = append(args, sshCmd[1:]...)
+		}
+	}
+	host, port := ssh443.SplitRelay(relay)
+	if host == "" {
+		host = prefs.DefaultRelay
+	}
+
+	args = append(args,
+		"-T",
+		"-o", "ExitOnForwardFailure=yes",
+		"-o", "BatchMode=yes",
+		"-o", "ServerAliveInterval=15",
+		"-o", "ServerAliveCountMax=3",
+	)
+	if fallback {
+		args = append(args, "-o", "ProxyCommand="+exposeSSH443ProxyCommand(sshCmd, relay, ssh443URLFn, exeFn))
+	} else {
+		args = append(args, "-o", "ProxyCommand=none")
+	}
+	if port != "" {
+		args = append(args, "-p", port)
+	}
+
+	fwdSpec := "80:" + rule.Target
+	if rule.Name != "" {
+		fwdSpec = rule.Name + ":80:" + rule.Target
+	}
+	args = append(args, "-R", fwdSpec)
+	args = append(args, "expose@"+host)
+
+	if rule.PreserveHost || rule.Auth != "" {
+		args = append(args, "--")
+		if rule.PreserveHost {
+			args = append(args, "--preserve-host")
+		}
+		if rule.Auth != "" {
+			args = append(args, "--auth", quoteRemoteArg(rule.Auth))
+		}
+	}
+
+	return exposeRunSpec{
+		Rule:     rule,
+		Relay:    relay,
+		SSHBin:   sshBin,
+		Args:     args,
+		Fallback: fallback,
+	}
+}
+
+func exposeSSH443ProxyCommand(
+	sshCmd []string,
+	relay string,
+	ssh443URLFn func(string) (string, bool),
+	exeFn func() (string, error),
+) string {
+	exe := ""
+	if exeFn != nil {
+		exe, _ = exeFn()
+	}
+	if exe == "" {
+		if runtime.GOOS == "windows" {
+			exe = "tunn.exe"
+		} else {
+			exe = "tunn"
+		}
+	}
+	u := ""
+	if ssh443URLFn != nil {
+		u, _ = ssh443URLFn(relay)
+	}
+	if u == "" {
+		host, _ := ssh443.SplitRelay(relay)
+		u = "wss://" + host + ":443"
+	}
+	ids := ssh443.IdentityFlags(sshCmd)
+	host, port := ssh443.SplitRelay(relay)
+	if id := sshresolve.ResolveIdentity(sshCmd, host, port); id != "" && !slices.Contains(ids, id) {
+		ids = append(ids, id)
+	}
+	return ssh443.ProxyCommand(exe, u, ids)
+}
+
+// quoteRemoteArg POSIX-quotes s when it contains whitespace or shell quote
+// characters so charm.land/ssh's shlex command parser recovers s verbatim.
+func quoteRemoteArg(s string) string {
+	if s != "" && !strings.ContainsAny(s, " \t\n'\"\\") {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// parseExposeURL extracts an assigned public URL from an `expose@` banner line
+// (e.g. "  https://<label>.expose.example.com").
+func parseExposeURL(line string) string {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "https://") && !strings.HasPrefix(trimmed, "http://") {
+		return ""
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
+		return ""
+	}
+	return fields[0]
+}
+
+// redactExposeArgs returns a copy of args with any `--auth` credential password
+// redacted so it is safe to log.
+func redactExposeArgs(args []string) []string {
+	out := make([]string, len(args))
+	copy(out, args)
+	for i := 0; i < len(out); i++ {
+		switch {
+		case out[i] == "--auth" && i+1 < len(out):
+			out[i+1] = redactAuthValue(out[i+1])
+			i++
+		case strings.HasPrefix(out[i], "--auth="):
+			val := strings.TrimPrefix(out[i], "--auth=")
+			out[i] = "--auth=" + redactAuthValue(val)
+		}
+	}
+	return out
+}
+
+func redactAuthValue(val string) string {
+	raw := strings.Trim(val, "'")
+	if user, _, ok := strings.Cut(raw, ":"); ok && user != "" {
+		return user + ":<redacted>"
+	}
+	return "<redacted>"
+}
+
+// redactExposeText removes plaintext basic-auth passwords from log lines and
+// error messages.
+func redactExposeText(s, auth string) string {
+	if s == "" || auth == "" {
+		return s
+	}
+	user, pass, ok := strings.Cut(auth, ":")
+	replacement := "<redacted>"
+	if ok && user != "" {
+		replacement = user + ":<redacted>"
+	}
+	quoted := quoteRemoteArg(auth)
+	if quoted != auth {
+		s = strings.ReplaceAll(s, quoted, replacement)
+	}
+	s = strings.ReplaceAll(s, auth, replacement)
+	if ok && len(pass) >= 4 {
+		s = strings.ReplaceAll(s, pass, "<redacted>")
+	}
+	return s
+}
+
+func classifyExposeError(stderrLines []string, waitErr error, auth string) (code, msg string, nonRetryable bool) {
+	for _, line := range stderrLines {
+		low := strings.ToLower(line)
+		switch {
+		case strings.Contains(low, "public expose is disabled"):
+			return "disabled", line, true
+		case strings.Contains(low, "restricted nodes cannot expose"):
+			return "restricted", line, true
+		case strings.Contains(low, "not in a room"), strings.Contains(low, "permission denied"):
+			return "auth", line, true
+		case strings.Contains(low, "unknown argument"), strings.Contains(low, "must be in non-empty"):
+			return "invalid", line, true
+		case strings.Contains(low, "remote port forwarding failed"):
+			return "conflict", line + " (route conflict, restricted key, or expose disabled on server)", true
+		}
+	}
+	if len(stderrLines) > 0 {
+		return "", stderrLines[len(stderrLines)-1], false
+	}
+	if waitErr != nil {
+		if errors.Is(waitErr, context.Canceled) {
+			return "", "cancelled", false
+		}
+		return "", redactExposeText(waitErr.Error(), auth), false
+	}
+	return "", "ssh exited", false
+}

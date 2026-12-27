@@ -96,6 +96,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runUp(args[1:], stdout, stderr)
 	case "down":
 		return runDown(args[1:], stderr)
+	case "expose":
+		return runExpose(args[1:], stdout, stderr)
 	case "_daemon", "daemon":
 		return runDaemon(args[1:], stderr)
 	case "_ssh443":
@@ -119,7 +121,7 @@ const (
 	usageInstall    = "tunn install [--relay <host[:port]>]"
 	usageDial       = "tunn dial [--relay <host[:port]>] <target> [port]"
 	usageStatus     = "tunn status [--json]"
-	usageLogs       = "tunn logs [-f] [-n N] [--node|--device]"
+	usageLogs       = "tunn logs [-f] [-n N] [--node|--device|--expose]"
 	usageDisconnect = "tunn disconnect"
 	usageNetcheck   = "tunn netcheck [--relay <host[:port]>] [--json]"
 	usagePing       = "tunn ping [--relay <host[:port]>] [--count N] [--bw] [--json] <node>"
@@ -140,6 +142,7 @@ func usageTo(w io.Writer) {
 	for _, line := range []string{
 		usageConnect, usageInstall, usageDial, usageStatus, usageLogs,
 		usageDisconnect, usageNetcheck, usagePing, usageUp, usageDown,
+		usageExpose, usageExposeList, usageExposeRm,
 		usageVersion,
 	} {
 		fmt.Fprintln(w, "  "+line)

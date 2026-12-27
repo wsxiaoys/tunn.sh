@@ -24,6 +24,7 @@ import (
 	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
+	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/sysproxy"
@@ -89,6 +90,8 @@ type daemonDeps struct {
 	RestorePAC      func(statePath string) ([]string, []string, error)
 	LoadPACState    func(statePath string) (sysproxy.State, bool, error)
 	PingRun         func(ctx context.Context, relay, target string, logw io.Writer) (ping.PingResult, error)
+	ExposeStart     exposeStarter
+	ExposeNetmon    func(ctx context.Context) (<-chan netmon.Change, func())
 }
 
 func (d daemonDeps) resolve() daemonDeps {
@@ -174,6 +177,7 @@ type daemonSupervisor struct {
 	nodeLog   io.Writer
 	deviceLog io.Writer
 	panelLog  io.Writer
+	exposeLog io.Writer
 
 	panelAddr string
 	panelPort int
@@ -203,6 +207,9 @@ type daemonSupervisor struct {
 	devProxy          *webproxy.Handler
 	devRestoreExclude func()
 	devExitErrDone    chan struct{}
+
+	// Expose subsystem state (daemon-managed `ssh -R` reverse tunnels).
+	exposeSup *exposeSupervisor
 
 	// Built-in SignalMux state.
 	sigOpMu     sync.Mutex
@@ -320,6 +327,7 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		nodeLog:      ring.TaggedWriter(logSourceNode, fileOut),
 		deviceLog:    ring.TaggedWriter(logSourceDevice, fileOut),
 		panelLog:     ring.TaggedWriter(logSourcePanel, fileOut),
+		exposeLog:    ring.TaggedWriter(logSourceExpose, fileOut),
 		sockPath:     sockPath,
 		signalOpener: node.NewSignalOpener(),
 		sigGrace:     newResumeGraceSignal(stderr),
@@ -327,6 +335,15 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 	defer d.sigGrace.Stop()
 
 	d.roomCache = newRoomInfoCache(d.shutdownCh, d.effectiveRelay, d.deps.FetchRoomInfo, d.deps.LocalNodeName)
+	if cfg.Mode == daemonModeUnified {
+		d.exposeSup = newExposeSupervisor(ctx, exposeSupervisorConfig{
+			Relay:   d.effectiveRelay,
+			DataDir: env.DataDir,
+			Log:     d.exposeLog,
+			Start:   d.deps.ExposeStart,
+			Netmon:  d.deps.ExposeNetmon,
+		})
+	}
 
 	d.pingRT = &upRuntime{
 		relay:        d.effectiveRelay(),
@@ -374,6 +391,7 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 
 	// Determine initial subsystems for the active role mode.
 	var wantNode, wantDevice bool
+	var initExpose []prefs.ExposeRule
 	switch cfg.Mode {
 	case daemonModeForegroundDevice:
 		wantDevice = true
@@ -383,7 +401,8 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		p, _ := prefs.Load(env.DataDir())
 		wantNode = p.Node.Enabled
 		wantDevice = p.Device.Enabled
-		if !wantNode && !wantDevice {
+		initExpose = p.Expose
+		if !wantNode && !wantDevice && len(initExpose) == 0 {
 			wantNode = true
 		}
 	}
@@ -495,7 +514,7 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		if err := d.startDevice(); err != nil {
 			fmt.Fprintf(d.deviceLog, "startup device failed: %v\n", err)
 			fmt.Fprintf(stderr, "tunn.sh: _daemon: device: %v\n", err)
-			if !wantNode {
+			if !wantNode && len(initExpose) == 0 {
 				d.shutdown(unixSrv, tcpSrv, false)
 				return exitErr
 			}
@@ -504,13 +523,16 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 	if wantNode {
 		d.startNode(true)
 	}
+	if len(initExpose) > 0 && d.exposeSup != nil {
+		d.exposeSup.Sync(initExpose)
+	}
 
 	if unixLn != nil || tcpLn != nil {
 		d.refreshRoomRolesAsync()
 	}
 
-	fmt.Fprintf(d.panelLog, "daemon ready (sock=%s, panel=%s, node=%v, device=%v, relay=%s)\n",
-		d.sockPath, d.panelAddr, wantNode, d.isDeviceRunning(), d.effectiveRelay())
+	fmt.Fprintf(d.panelLog, "daemon ready (sock=%s, panel=%s, node=%v, device=%v, expose=%d, relay=%s)\n",
+		d.sockPath, d.panelAddr, wantNode, d.isDeviceRunning(), d.exposeCount(), d.effectiveRelay())
 
 	if cfg.OnReady != nil {
 		cfg.OnReady(d.panelAddr, d.sockPath)
@@ -565,6 +587,11 @@ func (d *daemonSupervisor) shutdown(unixSrv, tcpSrv *http.Server, restorePAC boo
 	}
 	httpWG.Wait()
 	shutCancel()
+
+	// Stop Expose reverse tunnels cleanly so the server unregisters routes promptly.
+	if d.exposeSup != nil {
+		d.exposeSup.StopAll()
+	}
 
 	// Stop SignalMux so callers fail fast.
 	d.stopSignalMux()
@@ -718,8 +745,8 @@ func (d *daemonSupervisor) startNodeLocked(applyOverrides bool) {
 			fmt.Fprintf(d.nodeLog, "node exited: %v\n", err)
 			fmt.Fprintln(d.stderr, err)
 		}
-		// If Device is still running, keep the daemon alive for Device.
-		if d.isDeviceRunning() {
+		// If Device or Expose is still active, keep the daemon alive.
+		if d.isDeviceRunning() || d.exposeCount() > 0 {
 			return
 		}
 		// Node-only daemon whose node loop terminated on its own: propagate exit code
@@ -1152,6 +1179,9 @@ func (d *daemonSupervisor) buildMux() *http.ServeMux {
 	mux.HandleFunc("/v1/node/reload", d.handleNodeReload)
 	mux.HandleFunc("/v1/device/start", d.handleDeviceStart)
 	mux.HandleFunc("/v1/device/stop", d.handleDeviceStop)
+	mux.HandleFunc("/v1/expose", d.handleExposeList)
+	mux.HandleFunc("/v1/expose/add", d.handleExposeAdd)
+	mux.HandleFunc("/v1/expose/remove", d.handleExposeRemove)
 	mux.HandleFunc("/v1/daemon/shutdown", d.handleDaemonShutdown)
 
 	sub, err := fs.Sub(uiFS, "webui/dist")
@@ -1250,6 +1280,7 @@ func (d *daemonSupervisor) buildStatusReport() statusReport {
 		RoomRoles:     d.cachedRoomRoles(),
 		NotesPath:     notesPath,
 		Device:        dev,
+		Expose:        d.exposeList(),
 	}
 }
 
@@ -1482,4 +1513,213 @@ func (d *daemonSupervisor) handleDaemonShutdown(w http.ResponseWriter, r *http.R
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(map[string]bool{"shutting_down": true})
 	go d.cancel()
+}
+
+func (d *daemonSupervisor) exposeCount() int {
+	if d.exposeSup == nil {
+		return 0
+	}
+	return d.exposeSup.Count()
+}
+
+func (d *daemonSupervisor) exposeList() []exposeStatus {
+	if d.exposeSup == nil {
+		return nil
+	}
+	return d.exposeSup.List()
+}
+
+type exposeAddReq struct {
+	Name         string `json:"name,omitempty"`
+	Target       string `json:"target"`
+	PreserveHost bool   `json:"preserve_host,omitempty"`
+	Auth         string `json:"auth,omitempty"`
+	WaitMs       int    `json:"wait_ms,omitempty"`
+}
+
+type exposeRemoveReq struct {
+	Name string `json:"name,omitempty"`
+	All  bool   `json:"all,omitempty"`
+}
+
+type exposeRemoveResp struct {
+	Removed         int  `json:"removed"`
+	RemainingExpose int  `json:"remaining_expose"`
+	NodeRunning     bool `json:"node_running"`
+	DeviceRunning   bool `json:"device_running"`
+	AnyActive       bool `json:"any_active"`
+}
+
+func (d *daemonSupervisor) handleExposeList(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	rules := d.exposeList()
+	if rules == nil {
+		rules = []exposeStatus{}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(exposeListResp{Rules: rules})
+}
+
+func (d *daemonSupervisor) handleExposeAdd(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !isUnixSocketRequest(r.Context()) {
+		writeJSONError(w, http.StatusForbidden, "forbidden: expose lifecycle is only allowed over daemon.sock")
+		return
+	}
+	if d.exposeSup == nil {
+		writeJSONError(w, http.StatusConflict, "expose supervisor is unavailable")
+		return
+	}
+	var req exposeAddReq
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON request body")
+		return
+	}
+	rule, err := prefs.NormalizeExposeRule(prefs.ExposeRule{
+		Name:         req.Name,
+		Target:       req.Target,
+		PreserveHost: req.PreserveHost,
+		Auth:         req.Auth,
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	d.prefsMu.Lock()
+	_, persistErr := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
+		updated, _, uerr := prefs.UpsertExposeRule(p.Expose, rule)
+		if uerr != nil {
+			return uerr
+		}
+		p.Expose = updated
+		return nil
+	})
+	d.prefsMu.Unlock()
+	if persistErr != nil {
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("save prefs: %v", persistErr))
+		return
+	}
+
+	wkr := d.exposeSup.Upsert(rule)
+	if wkr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "daemon is shutting down")
+		return
+	}
+
+	waitDur := 5 * time.Second
+	if req.WaitMs < 0 {
+		waitDur = 0
+	} else if req.WaitMs > 0 {
+		waitDur = time.Duration(req.WaitMs) * time.Millisecond
+		if waitDur > 15*time.Second {
+			waitDur = 15 * time.Second
+		}
+	}
+	st := wkr.waitInitial(r.Context(), waitDur)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(st)
+}
+
+func (d *daemonSupervisor) handleExposeRemove(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !isUnixSocketRequest(r.Context()) {
+		writeJSONError(w, http.StatusForbidden, "forbidden: expose lifecycle is only allowed over daemon.sock")
+		return
+	}
+	if d.exposeSup == nil {
+		writeJSONError(w, http.StatusConflict, "expose supervisor is unavailable")
+		return
+	}
+	var req exposeRemoveReq
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON request body")
+		return
+	}
+
+	var removed int
+	if req.All {
+		d.prefsMu.Lock()
+		var had int
+		_, persistErr := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
+			had = len(p.Expose)
+			p.Expose = nil
+			return nil
+		})
+		d.prefsMu.Unlock()
+		if persistErr != nil {
+			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("save prefs: %v", persistErr))
+			return
+		}
+		stopped := d.exposeSup.RemoveAll()
+		removed = max(had, stopped)
+	} else {
+		normName, err := prefs.NormalizeExposeName(req.Name)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		// Allow "default" to target the unnamed room route when no rule is
+		// literally named "default".
+		if normName == "default" {
+			if _, hasLiteral := d.exposeSup.Get("default"); !hasLiteral {
+				p, _ := prefs.Load(env.DataDir())
+				foundLiteral := false
+				for _, er := range p.Expose {
+					if er.Name == "default" {
+						foundLiteral = true
+						break
+					}
+				}
+				if !foundLiteral {
+					normName = ""
+				}
+			}
+		}
+		var removedPref bool
+		d.prefsMu.Lock()
+		_, persistErr := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
+			p.Expose, removedPref = prefs.RemoveExposeRule(p.Expose, normName)
+			return nil
+		})
+		d.prefsMu.Unlock()
+		if persistErr != nil {
+			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("save prefs: %v", persistErr))
+			return
+		}
+		removedWorker := d.exposeSup.Remove(normName)
+		if removedPref || removedWorker {
+			removed = 1
+		}
+	}
+
+	remaining := d.exposeCount()
+	nodeRunning := d.isNodeRunning()
+	devRunning := d.isDeviceRunning()
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(exposeRemoveResp{
+		Removed:         removed,
+		RemainingExpose: remaining,
+		NodeRunning:     nodeRunning,
+		DeviceRunning:   devRunning,
+		AnyActive:       remaining > 0 || nodeRunning || devRunning,
+	})
 }

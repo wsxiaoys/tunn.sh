@@ -90,6 +90,10 @@ func (c *daemonClient) probe() bool {
 }
 
 func (c *daemonClient) post(ctx context.Context, path string, reqBody any, respOut any) error {
+	return c.postTimeout(ctx, path, reqBody, respOut, 15*time.Second)
+}
+
+func (c *daemonClient) postTimeout(ctx context.Context, path string, reqBody any, respOut any, timeout time.Duration) error {
 	var bodyReader io.Reader
 	if reqBody != nil {
 		b, err := json.Marshal(reqBody)
@@ -105,7 +109,7 @@ func (c *daemonClient) post(ctx context.Context, path string, reqBody any, respO
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	client := c.httpClient(15 * time.Second)
+	client := c.httpClient(timeout)
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -167,6 +171,49 @@ type deviceStopResp struct {
 func (c *daemonClient) deviceStop(ctx context.Context) (deviceStopResp, error) {
 	var out deviceStopResp
 	err := c.post(ctx, "/v1/device/stop", nil, &out)
+	return out, err
+}
+
+func (c *daemonClient) exposeList(ctx context.Context) (exposeListResp, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://daemon/v1/expose", nil)
+	if err != nil {
+		return exposeListResp{}, err
+	}
+	client := c.httpClient(10 * time.Second)
+	resp, err := client.Do(req)
+	if err != nil {
+		return exposeListResp{}, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return exposeListResp{}, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var errObj struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(raw, &errObj) == nil && errObj.Error != "" {
+			return exposeListResp{}, errors.New(errObj.Error)
+		}
+		return exposeListResp{}, fmt.Errorf("/v1/expose: %s", resp.Status)
+	}
+	var out exposeListResp
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return exposeListResp{}, err
+	}
+	return out, nil
+}
+
+func (c *daemonClient) exposeAdd(ctx context.Context, req exposeAddReq) (exposeStatus, error) {
+	var out exposeStatus
+	err := c.postTimeout(ctx, "/v1/expose/add", req, &out, 20*time.Second)
+	return out, err
+}
+
+func (c *daemonClient) exposeRemove(ctx context.Context, req exposeRemoveReq) (exposeRemoveResp, error) {
+	var out exposeRemoveResp
+	err := c.post(ctx, "/v1/expose/remove", req, &out)
 	return out, err
 }
 
