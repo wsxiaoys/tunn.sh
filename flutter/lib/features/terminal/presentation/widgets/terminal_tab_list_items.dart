@@ -397,7 +397,7 @@ class _TerminalTabListViewState extends State<TerminalTabListView> {
       child: SingleChildScrollView(
         key: _viewportKey,
         controller: _scrollController,
-        padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
+        padding: const EdgeInsets.fromLTRB(12, 2, 12, 10),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -435,11 +435,6 @@ class _TerminalTabListViewState extends State<TerminalTabListView> {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (sectionIndex > 0)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(8, 10, 8, 2),
-            child: Divider(height: 1, color: hairline),
-          ),
         KeyedSubtree(
           key: _sectionKeyFor(ws.id),
           child: _WorkspaceSectionHeader(
@@ -447,8 +442,8 @@ class _TerminalTabListViewState extends State<TerminalTabListView> {
             workspace: ws,
             foreground: foreground,
             muted: muted,
-            compactBottom: grouped,
-            topPadding: sectionIndex == 0 ? 4 : 6,
+            hairline: hairline,
+            topPadding: sectionIndex == 0 ? 2 : 10,
             onNewTab: grouped
                 ? null
                 : () => widget.onOpenNewTab(cwd: null, workspaceId: ws.id),
@@ -461,7 +456,8 @@ class _TerminalTabListViewState extends State<TerminalTabListView> {
               label: groups[groupIndex].label,
               palette: widget.palette,
               brightness: widget.brightness,
-              topPadding: groupIndex == 0 ? 0 : 8,
+              topPadding: groupIndex == 0 ? 0 : 6,
+              compact: true,
               newTabKey: terminalTabSelectorGroupNewTabKey(
                 groups[groupIndex].workspace,
                 workspaceId: ws.id,
@@ -497,7 +493,7 @@ class _WorkspaceSectionHeader extends StatelessWidget {
     required this.workspace,
     required this.foreground,
     required this.muted,
-    required this.compactBottom,
+    required this.hairline,
     required this.topPadding,
     this.onNewTab,
     super.key,
@@ -506,7 +502,7 @@ class _WorkspaceSectionHeader extends StatelessWidget {
   final TerminalTabWorkspace workspace;
   final Color foreground;
   final Color muted;
-  final bool compactBottom;
+  final Color hairline;
   final double topPadding;
   final VoidCallback? onNewTab;
 
@@ -514,54 +510,66 @@ class _WorkspaceSectionHeader extends StatelessWidget {
   Widget build(BuildContext context) {
     final label = workspace.displayLabel;
     return Padding(
-      padding: EdgeInsets.fromLTRB(
-        8,
-        topPadding,
-        4,
-        onNewTab != null ? 2 : (compactBottom ? 0 : 6),
-      ),
-      child: Row(
-        children: [
-          Flexible(
-            child: Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: foreground.withValues(alpha: 0.88),
-                fontSize: 13,
-                fontWeight: FontWeight.w700,
-                letterSpacing: 0.1,
+      padding: EdgeInsets.fromLTRB(8, topPadding, onNewTab != null ? 10 : 8, 2),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final maxLabelWidth = constraints.maxWidth.isFinite
+              ? constraints.maxWidth * 0.6
+              : 180.0;
+          return Row(
+            children: [
+              ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: maxLabelWidth),
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: foreground.withValues(alpha: 0.78),
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.2,
+                  ),
+                ),
               ),
-            ),
-          ),
-          const SizedBox(width: 6),
-          Text(
-            '${workspace.tabs.length}',
-            style: TextStyle(
-              color: muted.withValues(alpha: 0.78),
-              fontSize: 11.5,
-              fontWeight: FontWeight.w600,
-              fontFeatures: const [FontFeature.tabularFigures()],
-            ),
-          ),
-          if (onNewTab != null) ...[
-            const Spacer(),
-            IconButton(
-              key: terminalTabSelectorGroupNewTabKey(
-                '',
-                workspaceId: workspace.id,
+              const SizedBox(width: 5),
+              Text(
+                '${workspace.tabs.length}',
+                style: TextStyle(
+                  color: muted.withValues(alpha: 0.72),
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
               ),
-              tooltip: 'New tab in $label',
-              onPressed: onNewTab,
-              iconSize: 18,
-              visualDensity: VisualDensity.compact,
-              padding: EdgeInsets.zero,
-              constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-              icon: Icon(Icons.add_rounded, color: muted),
-            ),
-          ],
-        ],
+              const SizedBox(width: 8),
+              Expanded(
+                child: Divider(height: 1, thickness: 1, color: hairline),
+              ),
+              if (onNewTab != null) ...[
+                const SizedBox(width: 6),
+                IconButton(
+                  key: terminalTabSelectorGroupNewTabKey(
+                    '',
+                    workspaceId: workspace.id,
+                  ),
+                  tooltip: 'New tab in $label',
+                  onPressed: onNewTab,
+                  iconSize: 17,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 28,
+                    minHeight: 28,
+                  ),
+                  style: const ButtonStyle(
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  icon: Icon(Icons.add_rounded, color: muted),
+                ),
+              ],
+            ],
+          );
+        },
       ),
     );
   }
@@ -759,7 +767,7 @@ class _TerminalTabWorkspaceBarState extends State<TerminalTabWorkspaceBar> {
       child: SingleChildScrollView(
         key: terminalTabWorkspaceBarKey,
         scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
         child: Row(
           children: [
             for (var i = 0; i < widget.workspaces.length; i += 1) ...[
@@ -832,7 +840,7 @@ class _WorkspaceAnchorTag extends StatelessWidget {
         key: terminalTabWorkspaceTabKey(workspace.id),
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -842,7 +850,7 @@ class _WorkspaceAnchorTag extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
                   color: selected ? foreground : muted,
-                  fontSize: 13,
+                  fontSize: 12.5,
                   fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
                 ),
               ),
@@ -853,17 +861,17 @@ class _WorkspaceAnchorTag extends StatelessWidget {
                   color: selected
                       ? foreground.withValues(alpha: 0.68)
                       : muted.withValues(alpha: 0.72),
-                  fontSize: 11.5,
+                  fontSize: 11,
                   fontWeight: FontWeight.w600,
                   fontFeatures: const [FontFeature.tabularFigures()],
                 ),
               ),
               if (alertColor != null) ...[
-                const SizedBox(width: 6),
+                const SizedBox(width: 5),
                 AgentStatusDot(
                   key: terminalTabWorkspaceAlertDotKey(workspace.id),
                   color: alertColor,
-                  size: 6.5,
+                  size: 6,
                 ),
               ],
             ],
@@ -928,6 +936,7 @@ class TerminalTabWorkspaceHeader extends StatelessWidget {
     required this.brightness,
     required this.onNewTab,
     this.topPadding = 10,
+    this.compact = false,
     this.newTabKey,
     super.key,
   });
@@ -948,6 +957,10 @@ class TerminalTabWorkspaceHeader extends StatelessWidget {
   /// multi-workspace section header).
   final double topPadding;
 
+  /// Uses a slimmer 28px trailing `+` button and tighter bottom padding when
+  /// nested beneath a multi-workspace divider-header.
+  final bool compact;
+
   /// Optional disambiguated key for the `+` button in multi-workspace lists.
   final Key? newTabKey;
 
@@ -957,7 +970,7 @@ class TerminalTabWorkspaceHeader extends StatelessWidget {
         ? label
         : (workspace.isEmpty ? 'Other' : workspace);
     return Padding(
-      padding: EdgeInsets.fromLTRB(8, topPadding, 4, 4),
+      padding: EdgeInsets.fromLTRB(8, topPadding, compact ? 10 : 4, compact ? 2 : 4),
       child: Row(
         children: [
           Expanded(
@@ -977,10 +990,17 @@ class TerminalTabWorkspaceHeader extends StatelessWidget {
             key: newTabKey ?? terminalTabSelectorGroupNewTabKey(workspace),
             tooltip: 'New tab in $text',
             onPressed: onNewTab,
-            iconSize: 18,
-            visualDensity: VisualDensity.compact,
+            iconSize: compact ? 17 : 18,
+            visualDensity: compact ? null : VisualDensity.compact,
             padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+            constraints: compact
+                ? const BoxConstraints(minWidth: 28, minHeight: 28)
+                : const BoxConstraints(minWidth: 32, minHeight: 32),
+            style: compact
+                ? const ButtonStyle(
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  )
+                : null,
             icon: Icon(
               Icons.add_rounded,
               color: palette.mutedForegroundFor(brightness),

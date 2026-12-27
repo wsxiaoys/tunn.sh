@@ -659,6 +659,73 @@ void main() {
   );
 
   testWidgets(
+    'workspace section headers fuse label and inline divider cleanly including flat workspaces',
+    (tester) async {
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = const Size(390, 844);
+      addTearDown(tester.view.reset);
+
+      final tabs = <TerminalTab>[
+        const TerminalTab(
+          id: 'l-1',
+          title: 'agents',
+          workspace: 'ws-long',
+          workspaceLabel: 'very-long-workspace-session-name-that-truncates',
+          active: true,
+        ),
+        const TerminalTab(
+          id: 'l-2',
+          title: 'deploy',
+          workspace: 'ws-scratch',
+          workspaceLabel: 'scratch',
+        ),
+      ];
+      final session = _WorkspaceTabsController(tabs, cwd: null);
+      addTearDown(session.dispose);
+
+      await tester.pumpWidget(buildHost(session));
+      await tester.tap(find.byKey(terminalTabCountButtonKey));
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      for (final wsId in ['ws-long', 'ws-scratch']) {
+        final section = find.byKey(terminalTabWorkspaceSectionKey(wsId));
+        expect(section, findsOneWidget);
+        // Each section header fuses an inline hairline Divider inside the row.
+        expect(
+          find.descendant(of: section, matching: find.byType(Divider)),
+          findsOneWidget,
+        );
+        // Flat workspace renders its inline `+` inside the same fused row.
+        expect(
+          find.descendant(
+            of: section,
+            matching: find.byKey(
+              terminalTabSelectorGroupNewTabKey('', workspaceId: wsId),
+            ),
+          ),
+          findsOneWidget,
+        );
+      }
+      // Inside the scrollable multi-workspace list, the only Dividers are the
+      // fused inline dividers inside the two workspace section headers (no
+      // separate standalone inter-section Divider).
+      final listScroll = find.descendant(
+        of: find.byKey(terminalTabSelectorKey),
+        matching: find.byWidgetPredicate(
+          (w) =>
+              w is SingleChildScrollView &&
+              w.scrollDirection == Axis.vertical,
+        ),
+      );
+      expect(
+        find.descendant(of: listScroll, matching: find.byType(Divider)),
+        findsNWidgets(2),
+      );
+    },
+  );
+
+  testWidgets(
     'collapses gracefully when viewed workspace loses its last tab',
     (tester) async {
       final session = _WorkspaceTabsController(_multiSessionTabs);
