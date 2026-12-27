@@ -278,8 +278,8 @@ func (r *Registry) WatchRoomChanges(n RoomChangeNotifier) {
 }
 
 // Register validates the room-scoped hostname, reserves it locally and in
-// Redis (atomically via SET NX EX when Redis is configured), and stores the
-// active local route.
+// Redis (allowing atomic same-member reconnect takeover when Redis is
+// configured), and stores the active local route.
 func (r *Registry) Register(params RegisterParams) (*Route, error) {
 	ctx, cancel := redisCtx()
 	defer cancel()
@@ -318,13 +318,15 @@ func (r *Registry) RegisterContext(ctx context.Context, params RegisterParams) (
 		r.mu.Unlock()
 		return nil, ErrClosed
 	}
-	if _, exists := r.local[label]; exists {
-		r.mu.Unlock()
-		return nil, ErrConflict
-	}
 	if _, busy := r.pending[label]; busy {
 		r.mu.Unlock()
 		return nil, ErrConflict
+	}
+	if cur, exists := r.local[label]; exists {
+		if cur.RoomID != rt.RoomID || cur.MemberKey != rt.MemberKey {
+			r.mu.Unlock()
+			return nil, ErrConflict
+		}
 	}
 	r.pending[label] = struct{}{}
 	genBefore := r.recheckGen
@@ -339,8 +341,11 @@ func (r *Registry) RegisterContext(ctx context.Context, params RegisterParams) (
 		}
 	}()
 
+	var redisTookOver bool
 	if r.redis != nil {
-		if err := r.acquireLease(ctx, label, rt.Lease()); err != nil {
+		var err error
+		redisTookOver, err = r.acquireLease(ctx, label, rt.Lease())
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -357,10 +362,17 @@ func (r *Registry) RegisterContext(ctx context.Context, params RegisterParams) (
 		}
 		return nil, ErrClosed
 	}
+	replaced := r.local[label]
 	r.local[label] = rt
 	needRecheck := r.st != nil && r.recheckGen != genBefore
 	r.mu.Unlock()
 
+	if replaced != nil || redisTookOver {
+		slog.Info("expose route taken over by reconnecting member", "host", label, "room", rt.RoomID)
+	}
+	if replaced != nil {
+		replaced.invokeClose()
+	}
 	if needRecheck {
 		r.Recheck(rt.RoomID)
 	}

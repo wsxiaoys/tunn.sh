@@ -867,8 +867,12 @@ func TestExposeE2EMetrics(t *testing.T) {
 	label := "metrics-" + room.ID
 	waitForRouteActive(t, srv, label)
 
-	// conflict (same bind name on second connection)
-	cDev2 := dialSSHAs(t, sshAddr, "expose", devSigner)
+	// conflict (different room member attempting the same bind name)
+	dev2Signer, dev2Key := mintSigner(t)
+	if _, err := srv.Mesh.AddDevice(room.ID, dev2Key, "dev2"); err != nil {
+		t.Fatal(err)
+	}
+	cDev2 := dialSSHAs(t, sshAddr, "expose", dev2Signer)
 	if _, err := cDev2.Listen("tcp", "metrics:80"); err == nil {
 		t.Fatal("expected conflict rejection")
 	}
@@ -924,4 +928,176 @@ func TestExposeE2EMetrics(t *testing.T) {
 	waitForExposeCond(t, "sessions gauge drops to 0", 3*time.Second, func() bool {
 		return gatherMetricValue(t, srv, "tunn_expose_sessions", nil) == 0
 	})
+}
+
+// 10. Same-edge reconnect lease takeover E2E: same member takes over an active
+// route immediately, closes the stale old SSH connection, serves HTTP from the
+// new backend, keeps tunn_expose_sessions accurate, rejects same-connection
+// duplicate aliases, and still rejects different room members with conflict.
+func TestExposeE2ESameEdgeReconnectTakeover(t *testing.T) {
+	origGrace := exposeGraceWindow
+	exposeGraceWindow = 20 * time.Millisecond
+	t.Cleanup(func() { exposeGraceWindow = origGrace })
+
+	srv, sshAddr, webAddr := startExposeE2EServer(t, Config{
+		MetricsAddr:  "127.0.0.1:0",
+		ExposeDomain: testExposeDomain,
+	})
+	devSigner, devKey := mintSigner(t)
+	room, err := srv.Mesh.Store.CreateRoom(devKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherSigner, otherKey := mintSigner(t)
+	if _, err := srv.Mesh.AddDevice(room.ID, otherKey, "other-dev"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Conn 1 establishes -R web:80:... and stays open.
+	c1, _ := openExposeTunnel(t, srv, sshAddr, devSigner, "web:80", "", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "conn1-backend")
+	}))
+	label := "web-" + room.ID
+	host := label + "." + testExposeDomain
+	waitForRouteActive(t, srv, label)
+
+	resp, body := doExposeRequest(t, nil, webAddr, host, http.MethodGet, "/", nil, nil)
+	if resp.StatusCode != http.StatusOK || body != "conn1-backend" {
+		t.Fatalf("conn1 GET = (%d, %q), want (200, conn1-backend)", resp.StatusCode, body)
+	}
+	if got := gatherMetricValue(t, srv, "tunn_expose_sessions", nil); got != 1 {
+		t.Fatalf("tunn_expose_sessions = %v, want 1", got)
+	}
+
+	// Same connection duplicate alias rejected without self-evicting conn1.
+	if _, err := c1.Listen("tcp", "WEB:8080"); err == nil {
+		t.Fatal("expected same-connection duplicate forward to be rejected")
+	}
+	// Different member in same room rejected with conflict.
+	cOther := dialSSHAs(t, sshAddr, "expose", otherSigner)
+	if _, err := cOther.Listen("tcp", "web:80"); err == nil {
+		t.Fatal("expected different member forward to be rejected with conflict")
+	}
+
+	// Conn 2 with same member key takes over immediately.
+	_, _ = openExposeTunnel(t, srv, sshAddr, devSigner, "web:80", "--preserve-host", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "conn2-backend:%s", r.Host)
+	}))
+
+	// Stale conn1 is closed automatically.
+	c1Closed := make(chan error, 1)
+	go func() { c1Closed <- c1.Wait() }()
+	select {
+	case <-c1Closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for stale conn1 to close after same-edge takeover")
+	}
+
+	waitForRouteActive(t, srv, label)
+	resp, body = doExposeRequest(t, nil, webAddr, host, http.MethodGet, "/", nil, nil)
+	want := "conn2-backend:" + host
+	if resp.StatusCode != http.StatusOK || body != want {
+		t.Fatalf("after takeover GET = (%d, %q), want (200, %q)", resp.StatusCode, body, want)
+	}
+	if got := gatherMetricValue(t, srv, "tunn_expose_sessions", nil); got != 1 {
+		t.Fatalf("tunn_expose_sessions after takeover = %v, want 1", got)
+	}
+}
+
+// 11. Cross-edge reconnect takeover E2E between two Server instances sharing
+// miniredis: conn 1 on Edge A, conn 2 (same member key) on Edge B -> Edge B
+// succeeds immediately, Edge A evicts conn 1 on lease refresh, and HTTP
+// requests to both Edge A (via interedge) and Edge B serve conn 2's backend.
+func TestExposeE2ECrossEdgeReconnectTakeover(t *testing.T) {
+	origGrace := exposeGraceWindow
+	exposeGraceWindow = 20 * time.Millisecond
+	t.Cleanup(func() { exposeGraceWindow = origGrace })
+
+	mr := miniredis.RunT(t)
+	addrA, addrB := freeEdgeAddr(t), freeEdgeAddr(t)
+
+	edgeA, sshAddrA, webAddrA := startExposeE2EServer(t, Config{
+		RedisURL:     "redis://" + mr.Addr(),
+		EdgeAddr:     addrA,
+		ExposeDomain: testExposeDomain,
+	})
+	edgeB, sshAddrB, webAddrB := startExposeE2EServer(t, Config{
+		RedisURL:     "redis://" + mr.Addr(),
+		EdgeAddr:     addrB,
+		ExposeDomain: testExposeDomain,
+	})
+
+	signer1, key1 := mintSigner(t)
+	room, err := edgeA.Mesh.Store.CreateRoom(key1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer2, key2 := mintSigner(t)
+	if _, err := edgeA.Mesh.AddDevice(room.ID, key2, "other-dev"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Conn 1 establishes tunnel on Edge A.
+	c1, _ := openExposeTunnel(t, edgeA, sshAddrA, signer1, "app:80", "", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "edgeA-conn1")
+	}))
+	label := "app-" + room.ID
+	host := label + "." + testExposeDomain
+	waitForRouteActive(t, edgeA, label)
+
+	resp, body := doExposeRequest(t, nil, webAddrA, host, http.MethodGet, "/", nil, nil)
+	if resp.StatusCode != http.StatusOK || body != "edgeA-conn1" {
+		t.Fatalf("initial edgeA GET = (%d, %q), want (200, edgeA-conn1)", resp.StatusCode, body)
+	}
+	resp, body = doExposeRequest(t, nil, webAddrB, host, http.MethodGet, "/", nil, nil)
+	if resp.StatusCode != http.StatusOK || body != "edgeA-conn1" {
+		t.Fatalf("initial edgeB->edgeA GET = (%d, %q), want (200, edgeA-conn1)", resp.StatusCode, body)
+	}
+
+	// Different member key on Edge B is still rejected with conflict.
+	cOther := dialSSHAs(t, sshAddrB, "expose", signer2)
+	if _, err := cOther.Listen("tcp", "app:80"); err == nil {
+		t.Fatal("expected different member key on Edge B to be rejected with conflict")
+	}
+
+	// Conn 2 with the SAME member key connects to Edge B and takes over immediately.
+	_, _ = openExposeTunnel(t, edgeB, sshAddrB, signer1, "app:80", "", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "edgeB-conn2")
+	}))
+	waitForRouteActive(t, edgeB, label)
+
+	// HTTP requests to Edge B immediately serve conn 2's backend.
+	resp, body = doExposeRequest(t, nil, webAddrB, host, http.MethodGet, "/", nil, nil)
+	if resp.StatusCode != http.StatusOK || body != "edgeB-conn2" {
+		t.Fatalf("edgeB GET after takeover = (%d, %q), want (200, edgeB-conn2)", resp.StatusCode, body)
+	}
+
+	// Edge A's next RefreshLeases tick detects owner_id mismatch, evicts conn 1,
+	// and closes conn 1's stale SSH connection.
+	if !edgeA.Expose.RefreshLeases() {
+		t.Fatal("edgeA.Expose.RefreshLeases() = false, want true")
+	}
+	c1Closed := make(chan error, 1)
+	go func() { c1Closed <- c1.Wait() }()
+	select {
+	case <-c1Closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for stale conn1 on Edge A to close after RefreshLeases")
+	}
+	if edgeA.Expose.Count() != 0 {
+		t.Fatalf("edgeA.Expose.Count() = %d, want 0", edgeA.Expose.Count())
+	}
+	if edgeB.Expose.Count() != 1 {
+		t.Fatalf("edgeB.Expose.Count() = %d, want 1", edgeB.Expose.Count())
+	}
+
+	// HTTP requests to BOTH Edge A (via interedge) and Edge B serve conn 2's backend.
+	resp, body = doExposeRequest(t, nil, webAddrA, host, http.MethodGet, "/", nil, nil)
+	if resp.StatusCode != http.StatusOK || body != "edgeB-conn2" {
+		t.Fatalf("edgeA->edgeB GET after takeover = (%d, %q), want (200, edgeB-conn2)", resp.StatusCode, body)
+	}
+	resp, body = doExposeRequest(t, nil, webAddrB, host, http.MethodGet, "/", nil, nil)
+	if resp.StatusCode != http.StatusOK || body != "edgeB-conn2" {
+		t.Fatalf("edgeB GET after refresh = (%d, %q), want (200, edgeB-conn2)", resp.StatusCode, body)
+	}
 }
