@@ -148,6 +148,7 @@ _pumpCoordinatorHost(
   Future<SftpSession> Function()? onOpenSftp,
   bool failTerminalConnect = false,
   List<RoomNode>? nodes,
+  List<TermHarness>? availableHarnesses,
 }) async {
   final shareService = _FakeShareHandoffService(pendingShare: pendingShare);
   addTearDown(shareService.dispose);
@@ -172,10 +173,10 @@ _pumpCoordinatorHost(
   await roomController.init();
 
   final auxSession = _RecordingAuxSession(
-    state: const TermState(
+    state: TermState(
       cwd: '/home/dev/project',
       muxer: 'herdr',
-      tabs: <TerminalTab>[
+      tabs: const <TerminalTab>[
         TerminalTab(
           id: 'tab-1',
           title: 'Claude Code',
@@ -183,10 +184,12 @@ _pumpCoordinatorHost(
           cwd: '/home/dev/project',
         ),
       ],
-      harnesses: <TermHarness>[
-        TermHarness(id: 'claude', label: 'Claude Code'),
-        TermHarness(id: 'codex', label: 'Codex'),
-      ],
+      harnesses:
+          availableHarnesses ??
+          const <TermHarness>[
+            TermHarness(id: 'claude', label: 'Claude Code'),
+            TermHarness(id: 'codex', label: 'Codex'),
+          ],
     ),
     sftpSession: auxSftpSession,
     onOpenSftp: onOpenSftp,
@@ -938,6 +941,50 @@ void main() {
           'Inspect logs on sleeping box',
         );
         expect(harness.shareService.cleanedBatchIds, ['batch-sleeping']);
+      },
+    );
+
+    testWidgets(
+      'buildNodeOptions does not fall back to default harnesses for a live session with empty availableHarnesses',
+      (tester) async {
+        final sftpRepo = FakeSftpRepository.callback(
+          (_) => FakeSftpSession(home: '/home/dev'),
+        );
+        final harness = await _pumpCoordinatorHost(
+          tester,
+          sftpRepository: sftpRepo,
+          availableHarnesses: const <TermHarness>[],
+          nodes: const <RoomNode>[
+            RoomNode(name: 'workstation-a', status: NodeStatus.online),
+            RoomNode(name: 'build-box', status: NodeStatus.online),
+            RoomNode(name: 'now-sandbox', status: NodeStatus.sleeping),
+          ],
+        );
+
+        // Pre-connect workstation-a so it has a live session with 0 harnesses.
+        final liveNode = harness.roomController.room!.nodes.firstWhere(
+          (n) => n.name == 'workstation-a',
+        );
+        final session = harness.workspace.open(
+          harness.roomController.hostFor(liveNode),
+          snapshotAgents: liveNode.agents,
+        );
+        await tester.runAsync(session.connect);
+        await _pumpUntil(
+          tester,
+          () => session.isConnected && session.isSessionAlive && session.hasCtrl,
+        );
+        expect(session.availableHarnesses, isEmpty);
+
+        final options = harness.coordinator.buildNodeOptions();
+        final liveOpt = options.firstWhere((n) => n.name == 'workstation-a');
+        final unconnectedOpt = options.firstWhere((n) => n.name == 'build-box');
+        final sleepingOpt = options.firstWhere((n) => n.name == 'now-sandbox');
+
+        expect(liveOpt.harnesses, isEmpty);
+        expect(liveOpt.codingAgentHarnesses, isEmpty);
+        expect(unconnectedOpt.codingAgentHarnesses, isNotEmpty);
+        expect(sleepingOpt.codingAgentHarnesses, isNotEmpty);
       },
     );
   });

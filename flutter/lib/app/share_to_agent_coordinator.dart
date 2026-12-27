@@ -315,12 +315,17 @@ class ShareToAgentCoordinator {
           session.isConnected &&
           !session.isUsingSnapshotTabs;
 
-      final harnesses = (session != null && session.availableHarnesses.isNotEmpty)
-          ? <String>[
+      final reportedHarnesses = session == null
+          ? const <String>[]
+          : <String>[
               for (final harness in session.availableHarnesses)
                 if (harness.id.trim().isNotEmpty) harness.id.trim(),
-            ]
-          : defaultShareToAgentHarnesses;
+            ];
+      final harnesses = hasLiveSession
+          ? reportedHarnesses
+          : (reportedHarnesses.isNotEmpty
+                ? reportedHarnesses
+                : defaultShareToAgentHarnesses);
 
       final home = session?.filesCache.peekHome;
       final supportsCwd = hasLiveSession ? session.muxer.isNotEmpty : true;
@@ -335,7 +340,7 @@ class ShareToAgentCoordinator {
         isOnline: node.online,
         isSleeping: node.sleeping,
         isRecent: isRecent,
-        harnesses: harnesses.isEmpty ? defaultShareToAgentHarnesses : harnesses,
+        harnesses: harnesses,
         recentDirs: recentDirs,
         home: home,
         supportsCwd: supportsCwd,

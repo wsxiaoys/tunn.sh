@@ -29,12 +29,12 @@ export 'package:tunn_app/features/terminal/presentation/widgets/terminal_new_tab
         TerminalHarnessChoice,
         TerminalNewTabView,
         defaultNewTabHarness,
+        terminalHarnessChoices,
         terminalNewTabBackKey,
         terminalNewTabBrowseKey,
         terminalNewTabDirectoryFieldKey,
         terminalNewTabDirectoryPillKey,
         terminalNewTabHarnessKey,
-        terminalNewTabHarnesses,
         terminalNewTabPromptFieldKey,
         terminalNewTabRecentDirKey,
         terminalNewTabSubmitKey,
@@ -355,7 +355,7 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
 
   String _effectiveHarness() {
     final choices = terminalHarnessChoices(widget.session);
-    if (_selectedHarness.isEmpty) {
+    if (_selectedHarness.isEmpty || choices.isEmpty) {
       return '';
     }
     for (final c in choices) {
