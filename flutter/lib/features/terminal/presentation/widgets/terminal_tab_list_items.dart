@@ -74,6 +74,61 @@ class TerminalTabListView extends StatelessWidget {
     return muxer.isEmpty ? '$count $noun' : '$count $noun · $muxer';
   }
 
+  Widget _buildWorkspaceTabList({
+    Key? key,
+    required List<TerminalTab> tabs,
+    required bool hasMultiWorkspace,
+    required Color muted,
+    bool? primary,
+  }) {
+    if (tabs.isEmpty) {
+      return Padding(
+        key: key,
+        padding: const EdgeInsets.all(20),
+        child: Text('No tabs', style: TextStyle(color: muted)),
+      );
+    }
+    final groups = groupTerminalTabsByFolder(tabs);
+    final grouped = groups.length > 1 || groups.first.workspace.isNotEmpty;
+    return ListView(
+      key: key,
+      shrinkWrap: true,
+      primary: primary,
+      padding: EdgeInsets.fromLTRB(
+        12,
+        hasMultiWorkspace ? 4 : 0,
+        12,
+        8,
+      ),
+      children: [
+        for (final group in groups) ...[
+          if (grouped)
+            TerminalTabWorkspaceHeader(
+              workspace: group.workspace,
+              label: group.label,
+              palette: palette,
+              brightness: brightness,
+              onNewTab: () => onOpenNewTab(group.workspace),
+            ),
+          for (final tab in group.tabs)
+            TerminalTabRow(
+              tab: tab,
+              palette: palette,
+              brightness: brightness,
+              now: now,
+              groupLabel: grouped
+                  ? (group.label.isNotEmpty ? group.label : group.workspace)
+                  : '',
+              confirmCloseBeforeDismiss:
+                  session.isCtrlDegraded || !session.isConnected,
+              onSelect: () => onSelectTab(tab),
+              onClose: () => onCloseTab(tab.id),
+            ),
+        ],
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final foreground = palette.foregroundFor(brightness);
@@ -82,19 +137,15 @@ class TerminalTabListView extends StatelessWidget {
 
     final allTabs = session.tabs;
     final hasMultiWorkspace = workspaces.length > 1;
+    var selectedIndex = 0;
     TerminalTabWorkspace? selectedWorkspace;
     if (hasMultiWorkspace) {
-      for (final item in workspaces) {
-        if (item.id == selectedWorkspaceId) {
-          selectedWorkspace = item;
-          break;
-        }
-      }
-      selectedWorkspace ??= workspaces.first;
+      final index = workspaces.indexWhere(
+        (item) => item.id == selectedWorkspaceId,
+      );
+      selectedIndex = index >= 0 ? index : 0;
+      selectedWorkspace = workspaces[selectedIndex];
     }
-    final visibleTabs = selectedWorkspace?.tabs ?? allTabs;
-    final groups = groupTerminalTabsByFolder(visibleTabs);
-    final grouped = groups.length > 1 || groups.first.workspace.isNotEmpty;
     final actionError = session.tabActionFailure;
 
     return Column(
@@ -138,47 +189,27 @@ class TerminalTabListView extends StatelessWidget {
             ),
           ),
         Flexible(
-          child: visibleTabs.isEmpty
-              ? Padding(
-                  padding: const EdgeInsets.all(20),
-                  child: Text('No tabs', style: TextStyle(color: muted)),
-                )
-              : ListView(
-                  shrinkWrap: true,
-                  padding: EdgeInsets.fromLTRB(
-                    12,
-                    hasMultiWorkspace ? 4 : 0,
-                    12,
-                    8,
-                  ),
+          child: hasMultiWorkspace && selectedWorkspace != null
+              // Defaults to AlignmentDirectional.topStart so shorter
+              // workspaces stay top-aligned below the workspace bar while
+              // sizing the sheet to the tallest workspace.
+              ? IndexedStack(
+                  index: selectedIndex,
                   children: [
-                    for (final group in groups) ...[
-                      if (grouped)
-                        TerminalTabWorkspaceHeader(
-                          workspace: group.workspace,
-                          label: group.label,
-                          palette: palette,
-                          brightness: brightness,
-                          onNewTab: () => onOpenNewTab(group.workspace),
-                        ),
-                      for (final tab in group.tabs)
-                        TerminalTabRow(
-                          tab: tab,
-                          palette: palette,
-                          brightness: brightness,
-                          now: now,
-                          groupLabel: grouped
-                              ? (group.label.isNotEmpty
-                                    ? group.label
-                                    : group.workspace)
-                              : '',
-                          confirmCloseBeforeDismiss:
-                              session.isCtrlDegraded || !session.isConnected,
-                          onSelect: () => onSelectTab(tab),
-                          onClose: () => onCloseTab(tab.id),
-                        ),
-                    ],
+                    for (final ws in workspaces)
+                      _buildWorkspaceTabList(
+                        key: ValueKey('workspace-list:${ws.id}'),
+                        tabs: ws.tabs,
+                        hasMultiWorkspace: true,
+                        muted: muted,
+                        primary: false,
+                      ),
                   ],
+                )
+              : _buildWorkspaceTabList(
+                  tabs: allTabs,
+                  hasMultiWorkspace: false,
+                  muted: muted,
                 ),
         ),
         Divider(height: 1, color: hairline),
