@@ -386,9 +386,12 @@ func clientBuild(cfg Config) *proto.ClientBuild {
 
 // advertisedStreams is the stream-kind set a node puts in its hello: the base
 // kinds it always serves (StreamSSHResume only when resume is enabled; the
-// diagnostic stream always), plus the in-room peer-relay capability when its
-// direct listener has a bound UDP port and it has not opted out
-// (--peer-relay=false). A node without the capability is never picked as R.
+// diagnostic stream always), plus StreamRelay when its direct listener has a
+// bound UDP port and it has not opted out (--peer-relay=false). Advertising
+// StreamRelay signals willingness to serve as an in-room peer relay R (and
+// exit node), so omitting it keeps the node out of PickRelays and info's relay
+// flag; the node still advertises StreamPunch and accepts StreamRelay with
+// Role "target" so callers can reach it via AMP or an in-room peer relay.
 // Resume is advertised exactly when the listener's resume manager is active, so
 // the punch's PunchResp.Resume and this set agree.
 func advertisedStreams(direct *listener.Listener, noRelay, resume bool) []string {

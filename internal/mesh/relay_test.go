@@ -583,3 +583,77 @@ func TestNormalizeRelayExclude(t *testing.T) {
 		t.Fatalf("all-blank NormalizeRelayExclude = (%v, %v), want (nil, nil)", n, s)
 	}
 }
+
+// TestPickRelaysExcludesPunchOnlyNodes verifies that a node advertising
+// StreamPunch without StreamRelay (matching --peer-relay=false) is never
+// selected as an in-room peer relay R, even when it has a direct public IP.
+func TestPickRelaysExcludesPunchOnlyNodes(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	an := relayAnchors{
+		aPublic:   "198.51.100.1",
+		aAddrs:    hostAddrs("198.51.100.1", nil),
+		aHasSrflx: true,
+		bPublic:   "203.0.113.9",
+		bAddrs:    hostAddrs("203.0.113.9", nil),
+		bHasSrflx: true,
+	}
+	peers := []relayPeer{
+		{
+			Key:      "no-relay-public",
+			Name:     "no-relay-public",
+			Kinds:    []string{proto.StreamSSH, proto.StreamPunch, proto.StreamDiag},
+			Platform: "linux/amd64",
+			Since:    now,
+			Candidates: []link.Candidate{
+				cand("host", "203.0.113.50", 40001),
+				cand("srflx", "203.0.113.50", 40001),
+			},
+		},
+		{
+			Key:      "eligible-relay",
+			Name:     "eligible-relay",
+			Kinds:    []string{proto.StreamSSH, proto.StreamPunch, proto.StreamRelay, proto.StreamDiag},
+			Platform: "linux/amd64",
+			Since:    now.Add(time.Minute),
+			Candidates: []link.Candidate{
+				cand("srflx", "192.0.2.10", 40002),
+			},
+		},
+	}
+	if got := pickRelays(peers, "caller", "target", an, 10, nil); !samePick(got, "eligible-relay") {
+		t.Fatalf("pickRelays = %v; want only [eligible-relay]", pickKeys(got))
+	}
+
+	// Also exercise Mesh.PickRelays end-to-end with only a punch-only peer.
+	f := newFixture(t)
+	connectHelloIP(t, f.m, f.cpu, relayHello(40001), "198.51.100.1")
+	connectHelloIP(t, f.m, f.gpu, proto.Msg{
+		Type:       proto.TypeHello,
+		Platform:   "linux/amd64",
+		HostKey:    "ssh-ed25519 AAAATarget",
+		Streams:    []string{proto.StreamSSH, proto.StreamPunch, proto.StreamDiag},
+		Candidates: []link.Candidate{cand("srflx", "203.0.113.9", 40002)},
+	}, "203.0.113.9")
+
+	noRelayKey := newKey(t)
+	if _, err := f.m.AddNode(f.room, noRelayKey, "no-relay-peer"); err != nil {
+		t.Fatal(err)
+	}
+	connectHelloIP(t, f.m, noRelayKey, proto.Msg{
+		Type:     proto.TypeHello,
+		Platform: "linux/amd64",
+		HostKey:  "ssh-ed25519 AAAANoRelay",
+		Streams:  []string{proto.StreamSSH, proto.StreamPunch, proto.StreamDiag},
+		Candidates: []link.Candidate{
+			cand("host", "203.0.113.50", 40003),
+			cand("srflx", "203.0.113.50", 40003),
+		},
+	}, "203.0.113.50")
+	waitOnline(t, f.m, f.room, 3)
+
+	callerCands := []link.Candidate{cand("srflx", "198.51.100.1", 40001)}
+	if got := f.m.PickRelays(f.room, f.cpu, f.gpu, "198.51.100.1", callerCands, 2, nil); len(got) != 0 {
+		t.Fatalf("Mesh.PickRelays selected --peer-relay=false node: %+v", got)
+	}
+}

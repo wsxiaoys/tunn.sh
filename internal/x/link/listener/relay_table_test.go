@@ -287,6 +287,34 @@ func TestHandleRelayRoles(t *testing.T) {
 	}
 }
 
+func TestHandleRelayDisabledPeerRelayAllowsTarget(t *testing.T) {
+	t.Parallel()
+	dl, err := New(Config{
+		HostKey:          hostKey(t),
+		Stun:             StunConfig{Primary: "off"},
+		DisablePeerRelay: true,
+		DisableExit:      true,
+		DisableMDNS:      true,
+		DisableResume:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = dl.Close() })
+
+	if resp, _ := dl.HandleRelay(t.Context(), link.RelayControl{Role: "relay", VNI: 77, TokenA: "sa", TokenB: "sb"}); resp.OK || resp.Error != "relay disabled" {
+		t.Fatalf("Role=relay with DisablePeerRelay=true = %+v; want {OK:false Error:relay disabled}", resp)
+	}
+	if resp, cleanup := dl.HandleRelay(t.Context(), link.RelayControl{Role: "target", VNI: 77, Token: "tb", PunchToken: "punch-no-relay"}); !resp.OK || cleanup == nil {
+		t.Fatalf("Role=target with DisablePeerRelay=true = %+v; want OK=true", resp)
+	} else {
+		cleanup()
+	}
+	if !dl.tokens.valid("punch-no-relay") {
+		t.Fatal("target PunchToken was not admitted into tokenTable when DisablePeerRelay=true")
+	}
+}
+
 func TestRelayTableConcurrentRace(t *testing.T) {
 	t.Parallel()
 	tt := newRelayTable(2*time.Second, 5*time.Second, 32)

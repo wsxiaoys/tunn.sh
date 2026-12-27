@@ -59,6 +59,20 @@ func (t *Target) Serves(kind string) bool {
 	return slices.Contains(t.lease.Kinds, kind)
 }
 
+// acceptsStream reports whether a node whose advertised capabilities match
+// serves may accept a server-opened stream of kind. Every kind requires
+// explicit advertisement via serves(kind) except proto.StreamRelay: advertising
+// StreamRelay signals willingness to serve as an in-room peer relay R (and exit
+// node) and is omitted when --peer-relay=false, while every node advertising
+// proto.StreamPunch still accepts StreamRelay with Role "target" so callers can
+// reach it via AMP or an in-room peer relay.
+func acceptsStream(serves func(string) bool, kind string) bool {
+	if kind == proto.StreamRelay {
+		return serves(proto.StreamRelay) || serves(proto.StreamPunch)
+	}
+	return serves(kind)
+}
+
 // Candidates returns the node's current direct-link candidates (ip:port):
 // read off the node when this edge holds it (so a live refresh is seen at
 // once), else the lease the holding edge wrote (so a caller on any edge
@@ -206,7 +220,7 @@ func (m *Mesh) OpenWithPayload(t *Target, kind string, payload []byte) (*Stream,
 	if t.node != nil {
 		return m.openLocal(t, t.node, kind, payload)
 	}
-	if !t.Serves(kind) {
+	if !acceptsStream(t.Serves, kind) {
 		return nil, errUnsupported(kind)
 	}
 	l := *t.lease
@@ -270,7 +284,7 @@ var errNodeGone = errors.New("node tunnel closed")
 // limiter (m.NodeRate), on the holding edge only. Signaling and diagnostic
 // streams are neither capped nor shaped.
 func (m *Mesh) openNode(n *Node, kind string, payload []byte) (io.ReadWriteCloser, error) {
-	if !n.Serves(kind) {
+	if !acceptsStream(n.Serves, kind) {
 		return nil, errUnsupported(kind)
 	}
 	data := isDataStream(kind)
@@ -439,7 +453,7 @@ func (m *Mesh) spliceCheck(o interedge.Open) (n *Node, name, result string) {
 	if n = m.node(res.Room.ID, target.Key); n == nil {
 		return nil, target.Name, interedge.ResultOffline
 	}
-	if !n.Serves(o.Kind) {
+	if !acceptsStream(n.Serves, o.Kind) {
 		return nil, target.Name, interedge.ResultUnsupported
 	}
 	return n, target.Name, interedge.ResultOK
