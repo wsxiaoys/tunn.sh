@@ -298,38 +298,69 @@ void main() {
       expect(find.byKey(terminalTabSelectorKey), findsNothing);
     });
 
-    testWidgets('herdr multi-workspace tabs render in the top underline bar', (
-      tester,
-    ) async {
-      await openSheet(tester, muxer: 'herdr', tabs: _herdrTabs);
+    testWidgets(
+      'herdr multi-workspace renders anchor tags and all sections in one unified list',
+      (tester) async {
+        await openSheet(tester, muxer: 'herdr', tabs: _herdrTabs);
 
-      expect(find.byKey(terminalTabWorkspaceBarKey), findsOneWidget);
-      expect(find.byKey(terminalTabWorkspaceTabKey('webapp')), findsOneWidget);
-      expect(find.byKey(terminalTabWorkspaceTabKey('infra')), findsOneWidget);
-      // Active tab (`deploy`) lives in `infra`, so `infra` is selected first.
-      expect(find.text('deploy'), findsOneWidget);
-      expect(find.text('agents'), findsNothing);
+        expect(find.byKey(terminalTabWorkspaceBarKey), findsOneWidget);
+        expect(find.byKey(terminalTabWorkspaceTabKey('webapp')), findsOneWidget);
+        expect(find.byKey(terminalTabWorkspaceTabKey('infra')), findsOneWidget);
+        expect(
+          find.byKey(terminalTabWorkspaceSectionKey('webapp')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(terminalTabWorkspaceSectionKey('infra')),
+          findsOneWidget,
+        );
 
-      await tester.tap(find.byKey(terminalTabWorkspaceTabKey('webapp')));
-      await tester.pumpAndSettle();
-      final agents = tester.getRect(find.text('agents'));
-      final shell = tester.getRect(find.text('shell'));
-      expect(agents.top, lessThan(shell.top));
-      expect(find.text('deploy'), findsNothing);
-    });
+        // Unified list keeps all workspaces visible at once with zero height jump.
+        expect(find.text('deploy'), findsOneWidget);
+        expect(find.text('agents'), findsOneWidget);
+        final heightBefore =
+            tester.getSize(find.byKey(terminalTabSelectorKey)).height;
 
-    testWidgets('workspace underline tabs show labels, not opaque ids', (
+        await tester.tap(find.byKey(terminalTabWorkspaceTabKey('webapp')));
+        await tester.pumpAndSettle();
+        final heightAfter =
+            tester.getSize(find.byKey(terminalTabSelectorKey)).height;
+        expect(heightAfter, heightBefore);
+
+        final agents = tester.getRect(find.text('agents'));
+        final shell = tester.getRect(find.text('shell'));
+        expect(agents.top, lessThan(shell.top));
+        expect(find.text('deploy'), findsOneWidget);
+      },
+    );
+
+    testWidgets('workspace anchor tags and section headers show labels, not opaque ids', (
       tester,
     ) async {
       await openSheet(tester, muxer: 'herdr', tabs: _labelledHerdrTabs);
 
-      expect(find.text('Web App'), findsOneWidget);
-      expect(find.text('Infra'), findsOneWidget);
-      // The opaque ids never reach the tab labels.
+      final bar = find.byKey(terminalTabWorkspaceBarKey);
+      expect(find.descendant(of: bar, matching: find.text('Web App')), findsOneWidget);
+      expect(find.descendant(of: bar, matching: find.text('Infra')), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(terminalTabWorkspaceSectionKey('w1F')),
+          matching: find.text('Web App'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(terminalTabWorkspaceSectionKey('w2F')),
+          matching: find.text('Infra'),
+        ),
+        findsOneWidget,
+      );
+      // The opaque ids never reach the tag or section labels.
       expect(find.text('w1F'), findsNothing);
       expect(find.text('w2F'), findsNothing);
       // A workspace whose tabs carry no label falls back to its id.
-      expect(find.text('w3F'), findsOneWidget);
+      expect(find.descendant(of: bar, matching: find.text('w3F')), findsOneWidget);
     });
 
     testWidgets(

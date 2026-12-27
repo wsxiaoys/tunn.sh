@@ -10,10 +10,15 @@ import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dar
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tab_snapshot_helpers.dart';
 
-/// One workspace group's `+` in the sheet: opens the in-sheet New tab view
-/// prefilled with that workspace/folder.
-Key terminalTabSelectorGroupNewTabKey(String workspace) =>
-    Key('terminalTabSelectorGroupNew:$workspace');
+/// One workspace/folder group's `+` in the sheet: opens the in-sheet New tab
+/// view prefilled with that folder (and native [workspaceId] when rendered
+/// inside a multi-workspace unified list).
+Key terminalTabSelectorGroupNewTabKey(
+  String workspace, {
+  String? workspaceId,
+}) => workspaceId == null || workspaceId.isEmpty
+    ? Key('terminalTabSelectorGroupNew:$workspace')
+    : Key('terminalTabSelectorGroupNew:$workspaceId:$workspace');
 
 /// One tab's row in the sheet.
 Key terminalTabRowKey(String id) => Key('terminalTabRow:$id');
@@ -27,21 +32,26 @@ Key terminalTabStatusDotKey(String id) => Key('terminalTabStatusDot:$id');
 /// The inline tab-action failure banner inside the tab sheet.
 const terminalTabActionErrorKey = Key('terminalTabActionError');
 
-/// The horizontal scrollable workspace/session underline tab bar replacing the
+/// The horizontal scrollable workspace/session anchor tag bar replacing the
 /// sheet title row when 2+ native workspaces/sessions exist.
 const terminalTabWorkspaceBarKey = Key('terminalTabWorkspaceBar');
 
-/// One workspace/session tab item in [TerminalTabWorkspaceBar].
+/// One workspace/session anchor tag item in [TerminalTabWorkspaceBar].
 Key terminalTabWorkspaceTabKey(String workspaceId) =>
     Key('terminalTabWorkspaceTab:$workspaceId');
 
-/// The urgent status dot inside a workspace/session tab item.
+/// The urgent status dot inside a workspace/session anchor tag item.
 Key terminalTabWorkspaceAlertDotKey(String workspaceId) =>
     Key('terminalTabWorkspaceAlertDot:$workspaceId');
 
-/// The live tabs list view inside the tab selector bottom sheet: header,
-/// action-error banner, grouped tab rows, and bottom footer bar.
-class TerminalTabListView extends StatelessWidget {
+/// One workspace/session section header inside the multi-workspace unified list.
+Key terminalTabWorkspaceSectionKey(String workspaceId) =>
+    Key('terminalTabWorkspaceSection:$workspaceId');
+
+/// The live tabs list view inside the tab selector bottom sheet: header (or
+/// horizontal anchor tag bar when 2+ native workspaces exist), action-error
+/// banner, unified/grouped tab rows, and bottom footer bar.
+class TerminalTabListView extends StatefulWidget {
   const TerminalTabListView({
     required this.session,
     required this.palette,
@@ -64,38 +74,221 @@ class TerminalTabListView extends StatelessWidget {
   final Widget footer;
   final ValueChanged<TerminalTab> onSelectTab;
   final Future<bool> Function(String tabId) onCloseTab;
-  final ValueChanged<String?> onOpenNewTab;
+  final void Function({String? cwd, String? workspaceId}) onOpenNewTab;
   final List<TerminalTabWorkspace> workspaces;
   final String? selectedWorkspaceId;
   final ValueChanged<String>? onSelectWorkspace;
+
+  @override
+  State<TerminalTabListView> createState() => _TerminalTabListViewState();
+}
+
+class _TerminalTabListViewState extends State<TerminalTabListView> {
+  static const double _scrollSpyTopThreshold = 24.0;
+  static const Duration _jumpDuration = Duration(milliseconds: 220);
+
+  final ScrollController _scrollController = ScrollController();
+  final GlobalKey _viewportKey = GlobalKey();
+  final Map<String, GlobalKey> _sectionKeys = <String, GlobalKey>{};
+
+  bool _suppressScrollSpy = false;
+  int _jumpGeneration = 0;
+
+  GlobalKey _sectionKeyFor(String workspaceId) =>
+      _sectionKeys.putIfAbsent(workspaceId, GlobalKey.new);
 
   static String _title(String muxer, int count) {
     final noun = count == 1 ? 'tab' : 'tabs';
     return muxer.isEmpty ? '$count $noun' : '$count $noun · $muxer';
   }
 
+  TerminalTabWorkspace? _resolveSelectedWorkspace(
+    List<TerminalTabWorkspace> workspaces,
+  ) {
+    if (workspaces.length <= 1) {
+      return null;
+    }
+    for (final item in workspaces) {
+      if (item.id == widget.selectedWorkspaceId) {
+        return item;
+      }
+    }
+    for (final item in workspaces) {
+      if (item.hasActive) {
+        return item;
+      }
+    }
+    return workspaces.first;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.workspaces.length > 1) {
+      _scheduleInitialAlignment();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant TerminalTabListView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final validIds = {for (final ws in widget.workspaces) ws.id};
+    _sectionKeys.removeWhere((id, _) => !validIds.contains(id));
+    if (oldWidget.workspaces.length > 1 && widget.workspaces.length <= 1) {
+      _jumpGeneration += 1;
+      _suppressScrollSpy = false;
+    } else if (oldWidget.workspaces.length <= 1 &&
+        widget.workspaces.length > 1) {
+      _scheduleInitialAlignment();
+    }
+  }
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  void _scheduleInitialAlignment() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || widget.workspaces.length <= 1) {
+        return;
+      }
+      final selected = _resolveSelectedWorkspace(widget.workspaces);
+      if (selected == null || selected.id == widget.workspaces.first.id) {
+        return;
+      }
+      _jumpToWorkspace(selected.id, animate: false);
+    });
+  }
+
+  void _handleAnchorTap(String workspaceId) {
+    widget.onSelectWorkspace?.call(workspaceId);
+    _jumpToWorkspace(workspaceId, animate: true);
+  }
+
+  void _jumpToWorkspace(String workspaceId, {required bool animate}) {
+    if (!_scrollController.hasClients) {
+      return;
+    }
+    final position = _scrollController.position;
+    if (position.maxScrollExtent <= 0) {
+      return;
+    }
+    final index = widget.workspaces.indexWhere((ws) => ws.id == workspaceId);
+    if (index < 0) {
+      return;
+    }
+    final generation = ++_jumpGeneration;
+    _suppressScrollSpy = true;
+
+    Future<void> finishJump() async {
+      if (mounted && _jumpGeneration == generation) {
+        _suppressScrollSpy = false;
+      }
+    }
+
+    if (index == 0) {
+      if (animate) {
+        unawaited(
+          _scrollController
+              .animateTo(
+                0,
+                duration: _jumpDuration,
+                curve: Curves.easeOutCubic,
+              )
+              .whenComplete(finishJump),
+        );
+      } else {
+        _scrollController.jumpTo(0);
+        _suppressScrollSpy = false;
+      }
+      return;
+    }
+
+    final sectionContext = _sectionKeys[workspaceId]?.currentContext;
+    if (sectionContext == null) {
+      _suppressScrollSpy = false;
+      return;
+    }
+    unawaited(
+      Scrollable.ensureVisible(
+        sectionContext,
+        duration: animate ? _jumpDuration : Duration.zero,
+        curve: Curves.easeOutCubic,
+      ).whenComplete(finishJump),
+    );
+  }
+
+  bool _handleScrollNotification(ScrollNotification notification) {
+    if (widget.workspaces.length <= 1 ||
+        notification.metrics.axis != Axis.vertical) {
+      return false;
+    }
+    // If the user begins dragging mid-jump, immediately hand control back to
+    // scroll-spy so manual scrolling stays responsive.
+    if (notification is ScrollStartNotification &&
+        notification.dragDetails != null &&
+        _suppressScrollSpy) {
+      _jumpGeneration += 1;
+      _suppressScrollSpy = false;
+    }
+    if (_suppressScrollSpy || notification is! ScrollUpdateNotification) {
+      return false;
+    }
+    final metrics = notification.metrics;
+    if (metrics.maxScrollExtent <= 0) {
+      return false;
+    }
+    final detectedId = _detectVisibleWorkspaceId(metrics);
+    if (detectedId != null && detectedId != widget.selectedWorkspaceId) {
+      widget.onSelectWorkspace?.call(detectedId);
+    }
+    return false;
+  }
+
+  String? _detectVisibleWorkspaceId(ScrollMetrics metrics) {
+    if (widget.workspaces.isEmpty) {
+      return null;
+    }
+    if (metrics.pixels >= metrics.maxScrollExtent - 2.0) {
+      return widget.workspaces.last.id;
+    }
+    final viewportRender = _viewportKey.currentContext?.findRenderObject();
+    if (viewportRender is! RenderBox || !viewportRender.attached) {
+      return null;
+    }
+    String candidate = widget.workspaces.first.id;
+    for (final ws in widget.workspaces) {
+      final sectionRender = _sectionKeys[ws.id]?.currentContext
+          ?.findRenderObject();
+      if (sectionRender is! RenderBox || !sectionRender.attached) {
+        continue;
+      }
+      final topInViewport = sectionRender
+          .localToGlobal(Offset.zero, ancestor: viewportRender)
+          .dy;
+      if (topInViewport <= _scrollSpyTopThreshold) {
+        candidate = ws.id;
+      } else {
+        break;
+      }
+    }
+    return candidate;
+  }
+
   @override
   Widget build(BuildContext context) {
+    final palette = widget.palette;
+    final brightness = widget.brightness;
     final foreground = palette.foregroundFor(brightness);
     final muted = palette.mutedForegroundFor(brightness);
     final hairline = palette.hairlineFor(brightness);
 
-    final allTabs = session.tabs;
-    final hasMultiWorkspace = workspaces.length > 1;
-    TerminalTabWorkspace? selectedWorkspace;
-    if (hasMultiWorkspace) {
-      for (final item in workspaces) {
-        if (item.id == selectedWorkspaceId) {
-          selectedWorkspace = item;
-          break;
-        }
-      }
-      selectedWorkspace ??= workspaces.first;
-    }
-    final visibleTabs = selectedWorkspace?.tabs ?? allTabs;
-    final groups = groupTerminalTabsByFolder(visibleTabs);
-    final grouped = groups.length > 1 || groups.first.workspace.isNotEmpty;
-    final actionError = session.tabActionFailure;
+    final allTabs = widget.session.tabs;
+    final hasMultiWorkspace = widget.workspaces.length > 1;
+    final selectedWorkspace = _resolveSelectedWorkspace(widget.workspaces);
+    final actionError = widget.session.tabActionFailure;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -103,17 +296,17 @@ class TerminalTabListView extends StatelessWidget {
       children: [
         if (hasMultiWorkspace && selectedWorkspace != null)
           TerminalTabWorkspaceBar(
-            workspaces: workspaces,
+            workspaces: widget.workspaces,
             selectedWorkspaceId: selectedWorkspace.id,
             palette: palette,
             brightness: brightness,
-            onSelectWorkspace: onSelectWorkspace,
+            onSelectWorkspace: _handleAnchorTap,
           )
         else
           Padding(
             padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
             child: Text(
-              _title(session.muxer, allTabs.length),
+              _title(widget.session.muxer, allTabs.length),
               style: TextStyle(
                 color: foreground,
                 fontSize: 15,
@@ -138,52 +331,238 @@ class TerminalTabListView extends StatelessWidget {
             ),
           ),
         Flexible(
-          child: visibleTabs.isEmpty
+          child: allTabs.isEmpty
               ? Padding(
                   padding: const EdgeInsets.all(20),
                   child: Text('No tabs', style: TextStyle(color: muted)),
                 )
-              : ListView(
-                  shrinkWrap: true,
-                  padding: EdgeInsets.fromLTRB(
-                    12,
-                    hasMultiWorkspace ? 4 : 0,
-                    12,
-                    8,
-                  ),
-                  children: [
-                    for (final group in groups) ...[
-                      if (grouped)
-                        TerminalTabWorkspaceHeader(
-                          workspace: group.workspace,
-                          label: group.label,
-                          palette: palette,
-                          brightness: brightness,
-                          onNewTab: () => onOpenNewTab(group.workspace),
-                        ),
-                      for (final tab in group.tabs)
-                        TerminalTabRow(
-                          tab: tab,
-                          palette: palette,
-                          brightness: brightness,
-                          now: now,
-                          groupLabel: grouped
-                              ? (group.label.isNotEmpty
-                                    ? group.label
-                                    : group.workspace)
-                              : '',
-                          confirmCloseBeforeDismiss:
-                              session.isCtrlDegraded || !session.isConnected,
-                          onSelect: () => onSelectTab(tab),
-                          onClose: () => onCloseTab(tab.id),
-                        ),
-                    ],
-                  ],
-                ),
+              : hasMultiWorkspace
+              ? _buildMultiWorkspaceList(
+                  foreground: foreground,
+                  muted: muted,
+                  hairline: hairline,
+                )
+              : _buildSingleWorkspaceList(allTabs),
         ),
         Divider(height: 1, color: hairline),
-        footer,
+        widget.footer,
       ],
+    );
+  }
+
+  Widget _buildSingleWorkspaceList(List<TerminalTab> allTabs) {
+    final groups = groupTerminalTabsByFolder(allTabs);
+    final grouped = groups.length > 1 || groups.first.workspace.isNotEmpty;
+    return ListView(
+      shrinkWrap: true,
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+      children: [
+        for (final group in groups) ...[
+          if (grouped)
+            TerminalTabWorkspaceHeader(
+              workspace: group.workspace,
+              label: group.label,
+              palette: widget.palette,
+              brightness: widget.brightness,
+              onNewTab: () => widget.onOpenNewTab(cwd: group.workspace),
+            ),
+          for (final tab in group.tabs)
+            TerminalTabRow(
+              tab: tab,
+              palette: widget.palette,
+              brightness: widget.brightness,
+              now: widget.now,
+              groupLabel: grouped
+                  ? (group.label.isNotEmpty ? group.label : group.workspace)
+                  : '',
+              confirmCloseBeforeDismiss:
+                  widget.session.isCtrlDegraded || !widget.session.isConnected,
+              onSelect: () => widget.onSelectTab(tab),
+              onClose: () => widget.onCloseTab(tab.id),
+            ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildMultiWorkspaceList({
+    required Color foreground,
+    required Color muted,
+    required Color hairline,
+  }) {
+    final confirmClose =
+        widget.session.isCtrlDegraded || !widget.session.isConnected;
+    return NotificationListener<ScrollNotification>(
+      onNotification: _handleScrollNotification,
+      child: SingleChildScrollView(
+        key: _viewportKey,
+        controller: _scrollController,
+        padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            for (
+              var sectionIndex = 0;
+              sectionIndex < widget.workspaces.length;
+              sectionIndex += 1
+            )
+              _buildWorkspaceSection(
+                ws: widget.workspaces[sectionIndex],
+                sectionIndex: sectionIndex,
+                foreground: foreground,
+                muted: muted,
+                hairline: hairline,
+                confirmClose: confirmClose,
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildWorkspaceSection({
+    required TerminalTabWorkspace ws,
+    required int sectionIndex,
+    required Color foreground,
+    required Color muted,
+    required Color hairline,
+    required bool confirmClose,
+  }) {
+    final groups = groupTerminalTabsByFolder(ws.tabs);
+    final grouped = groups.length > 1 || groups.first.workspace.isNotEmpty;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (sectionIndex > 0)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(8, 10, 8, 2),
+            child: Divider(height: 1, color: hairline),
+          ),
+        KeyedSubtree(
+          key: _sectionKeyFor(ws.id),
+          child: _WorkspaceSectionHeader(
+            key: terminalTabWorkspaceSectionKey(ws.id),
+            workspace: ws,
+            foreground: foreground,
+            muted: muted,
+            compactBottom: grouped,
+            topPadding: sectionIndex == 0 ? 4 : 6,
+            onNewTab: grouped
+                ? null
+                : () => widget.onOpenNewTab(cwd: null, workspaceId: ws.id),
+          ),
+        ),
+        for (var groupIndex = 0; groupIndex < groups.length; groupIndex += 1) ...[
+          if (grouped)
+            TerminalTabWorkspaceHeader(
+              workspace: groups[groupIndex].workspace,
+              label: groups[groupIndex].label,
+              palette: widget.palette,
+              brightness: widget.brightness,
+              topPadding: groupIndex == 0 ? 0 : 8,
+              newTabKey: terminalTabSelectorGroupNewTabKey(
+                groups[groupIndex].workspace,
+                workspaceId: ws.id,
+              ),
+              onNewTab: () => widget.onOpenNewTab(
+                cwd: groups[groupIndex].workspace,
+                workspaceId: ws.id,
+              ),
+            ),
+          for (final tab in groups[groupIndex].tabs)
+            TerminalTabRow(
+              tab: tab,
+              palette: widget.palette,
+              brightness: widget.brightness,
+              now: widget.now,
+              groupLabel: grouped
+                  ? (groups[groupIndex].label.isNotEmpty
+                        ? groups[groupIndex].label
+                        : groups[groupIndex].workspace)
+                  : '',
+              confirmCloseBeforeDismiss: confirmClose,
+              onSelect: () => widget.onSelectTab(tab),
+              onClose: () => widget.onCloseTab(tab.id),
+            ),
+        ],
+      ],
+    );
+  }
+}
+
+class _WorkspaceSectionHeader extends StatelessWidget {
+  const _WorkspaceSectionHeader({
+    required this.workspace,
+    required this.foreground,
+    required this.muted,
+    required this.compactBottom,
+    required this.topPadding,
+    this.onNewTab,
+    super.key,
+  });
+
+  final TerminalTabWorkspace workspace;
+  final Color foreground;
+  final Color muted;
+  final bool compactBottom;
+  final double topPadding;
+  final VoidCallback? onNewTab;
+
+  @override
+  Widget build(BuildContext context) {
+    final label = workspace.displayLabel;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        8,
+        topPadding,
+        4,
+        onNewTab != null ? 2 : (compactBottom ? 0 : 6),
+      ),
+      child: Row(
+        children: [
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: foreground.withValues(alpha: 0.88),
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 0.1,
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            '${workspace.tabs.length}',
+            style: TextStyle(
+              color: muted.withValues(alpha: 0.78),
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+          if (onNewTab != null) ...[
+            const Spacer(),
+            IconButton(
+              key: terminalTabSelectorGroupNewTabKey(
+                '',
+                workspaceId: workspace.id,
+              ),
+              tooltip: 'New tab in $label',
+              onPressed: onNewTab,
+              iconSize: 18,
+              visualDensity: VisualDensity.compact,
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+              icon: Icon(Icons.add_rounded, color: muted),
+            ),
+          ],
+        ],
+      ),
     );
   }
 }
@@ -304,7 +683,7 @@ List<TerminalTabGroup> groupTerminalTabsByFolder(List<TerminalTab> tabs) {
   ];
 }
 
-/// Zero-extra-row horizontal scrollable underline tab bar replacing the sheet
+/// Zero-extra-row horizontal scrollable anchor tag bar replacing the sheet
 /// title row when 2+ native workspaces/sessions exist.
 class TerminalTabWorkspaceBar extends StatefulWidget {
   const TerminalTabWorkspaceBar({
@@ -380,18 +759,19 @@ class _TerminalTabWorkspaceBarState extends State<TerminalTabWorkspaceBar> {
       child: SingleChildScrollView(
         key: terminalTabWorkspaceBarKey,
         scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 16),
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
         child: Row(
           children: [
             for (var i = 0; i < widget.workspaces.length; i += 1) ...[
-              if (i > 0) const SizedBox(width: 14),
-              _WorkspaceUnderlineTab(
+              if (i > 0) const SizedBox(width: 8),
+              _WorkspaceAnchorTag(
                 key: _keyFor(widget.workspaces[i].id),
                 workspace: widget.workspaces[i],
                 selected:
                     widget.workspaces[i].id == widget.selectedWorkspaceId,
                 foreground: foreground,
                 muted: muted,
+                hairline: hairline,
                 palette: widget.palette,
                 brightness: widget.brightness,
                 onTap: widget.onSelectWorkspace == null
@@ -407,12 +787,13 @@ class _TerminalTabWorkspaceBarState extends State<TerminalTabWorkspaceBar> {
   }
 }
 
-class _WorkspaceUnderlineTab extends StatelessWidget {
-  const _WorkspaceUnderlineTab({
+class _WorkspaceAnchorTag extends StatelessWidget {
+  const _WorkspaceAnchorTag({
     required this.workspace,
     required this.selected,
     required this.foreground,
     required this.muted,
+    required this.hairline,
     required this.palette,
     required this.brightness,
     required this.onTap,
@@ -423,77 +804,71 @@ class _WorkspaceUnderlineTab extends StatelessWidget {
   final bool selected;
   final Color foreground;
   final Color muted;
+  final Color hairline;
   final AppPalette palette;
   final Brightness brightness;
   final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
+    final isDark = brightness == Brightness.dark;
     final alertColor = workspace.hasBlocked
         ? agentStatusDotColor(AgentState.blocked, palette, brightness)
         : workspace.hasError
         ? agentStatusDotColor(AgentState.error, palette, brightness)
         : null;
+    final surfaceColor = selected
+        ? foreground.withValues(alpha: isDark ? 0.14 : 0.10)
+        : palette.panelElevatedFor(brightness);
+    final borderColor = selected
+        ? foreground.withValues(alpha: isDark ? 0.45 : 0.40)
+        : (isDark ? hairline : foreground.withValues(alpha: 0.14));
 
-    return InkWell(
-      key: terminalTabWorkspaceTabKey(workspace.id),
-      onTap: onTap,
-      borderRadius: const BorderRadius.vertical(top: Radius.circular(6)),
-      child: Stack(
-        alignment: Alignment.bottomCenter,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(4, 2, 4, 10),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  workspace.displayLabel,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: selected ? foreground : muted,
-                    fontSize: 15,
-                    fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
-                  ),
+    return Material(
+      color: surfaceColor,
+      shape: StadiumBorder(side: BorderSide(color: borderColor)),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        key: terminalTabWorkspaceTabKey(workspace.id),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                workspace.displayLabel,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: selected ? foreground : muted,
+                  fontSize: 13,
+                  fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
                 ),
-                const SizedBox(width: 5),
-                Text(
-                  '${workspace.tabs.length}',
-                  style: TextStyle(
-                    color: selected
-                        ? foreground.withValues(alpha: 0.62)
-                        : muted.withValues(alpha: 0.72),
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
-                ),
-                if (alertColor != null) ...[
-                  const SizedBox(width: 6),
-                  AgentStatusDot(
-                    key: terminalTabWorkspaceAlertDotKey(workspace.id),
-                    color: alertColor,
-                    size: 7,
-                  ),
-                ],
-              ],
-            ),
-          ),
-          Positioned(
-            left: 2,
-            right: 2,
-            bottom: 0,
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 140),
-              height: 2,
-              decoration: BoxDecoration(
-                color: selected ? foreground : Colors.transparent,
-                borderRadius: BorderRadius.circular(1),
               ),
-            ),
+              const SizedBox(width: 5),
+              Text(
+                '${workspace.tabs.length}',
+                style: TextStyle(
+                  color: selected
+                      ? foreground.withValues(alpha: 0.68)
+                      : muted.withValues(alpha: 0.72),
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+              if (alertColor != null) ...[
+                const SizedBox(width: 6),
+                AgentStatusDot(
+                  key: terminalTabWorkspaceAlertDotKey(workspace.id),
+                  color: alertColor,
+                  size: 6.5,
+                ),
+              ],
+            ],
           ),
-        ],
+        ),
       ),
     );
   }
@@ -552,6 +927,8 @@ class TerminalTabWorkspaceHeader extends StatelessWidget {
     required this.palette,
     required this.brightness,
     required this.onNewTab,
+    this.topPadding = 10,
+    this.newTabKey,
     super.key,
   });
 
@@ -567,13 +944,20 @@ class TerminalTabWorkspaceHeader extends StatelessWidget {
   /// Opens a new tab in this workspace.
   final VoidCallback onNewTab;
 
+  /// Top padding above the folder header row (tighter directly beneath a
+  /// multi-workspace section header).
+  final double topPadding;
+
+  /// Optional disambiguated key for the `+` button in multi-workspace lists.
+  final Key? newTabKey;
+
   @override
   Widget build(BuildContext context) {
     final text = label.isNotEmpty
         ? label
         : (workspace.isEmpty ? 'Other' : workspace);
     return Padding(
-      padding: const EdgeInsets.fromLTRB(8, 10, 4, 4),
+      padding: EdgeInsets.fromLTRB(8, topPadding, 4, 4),
       child: Row(
         children: [
           Expanded(
@@ -590,7 +974,7 @@ class TerminalTabWorkspaceHeader extends StatelessWidget {
             ),
           ),
           IconButton(
-            key: terminalTabSelectorGroupNewTabKey(workspace),
+            key: newTabKey ?? terminalTabSelectorGroupNewTabKey(workspace),
             tooltip: 'New tab in $text',
             onPressed: onNewTab,
             iconSize: 18,

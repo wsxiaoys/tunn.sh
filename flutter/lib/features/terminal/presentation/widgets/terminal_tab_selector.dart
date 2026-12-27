@@ -61,6 +61,7 @@ export 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_lis
         terminalTabStatusDotKey,
         terminalTabWorkspaceAlertDotKey,
         terminalTabWorkspaceBarKey,
+        terminalTabWorkspaceSectionKey,
         terminalTabWorkspaceTabKey;
 
 /// The tab selector bottom sheet.
@@ -320,7 +321,11 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
     return null;
   }
 
-  void _prepareNewTab({String? cwd, TerminalTabWorkspace? targetWorkspace}) {
+  void _prepareNewTab({
+    String? cwd,
+    TerminalTabWorkspace? targetWorkspace,
+    bool fallbackToQuickLaunchCwd = true,
+  }) {
     _userEditedDir = false;
     _promptController.clear();
     _hasPrompt = false;
@@ -333,8 +338,10 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
       final String initialDir;
       if (cwd != null && _isFolderPathLike(cwd)) {
         initialDir = cwd.startsWith('/') ? normalizeFolderPath(cwd) : cwd;
-      } else {
+      } else if (fallbackToQuickLaunchCwd) {
         initialDir = _quickLaunchCwd(targetWorkspace: targetWorkspace) ?? '';
+      } else {
+        initialDir = '';
       }
       _setDirectoryText(
         initialDir.isEmpty
@@ -346,9 +353,21 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
     }
   }
 
-  void _openNewTabView({String? cwd, TerminalTabWorkspace? targetWorkspace}) {
+  void _openNewTabView({
+    String? cwd,
+    TerminalTabWorkspace? targetWorkspace,
+    String? selectWorkspaceId,
+    bool fallbackToQuickLaunchCwd = true,
+  }) {
     setState(() {
-      _prepareNewTab(cwd: cwd, targetWorkspace: targetWorkspace);
+      if (selectWorkspaceId != null && selectWorkspaceId.isNotEmpty) {
+        _selectedWorkspaceId = selectWorkspaceId;
+      }
+      _prepareNewTab(
+        cwd: cwd,
+        targetWorkspace: targetWorkspace,
+        fallbackToQuickLaunchCwd: fallbackToQuickLaunchCwd,
+      );
       _view = _TabSelectorView.newTab;
     });
   }
@@ -668,14 +687,35 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
       footer: footer,
       workspaces: workspaces,
       selectedWorkspaceId: selectedWorkspace?.id,
-      onSelectWorkspace: (workspaceId) =>
-          setState(() => _selectedWorkspaceId = workspaceId),
+      onSelectWorkspace: (workspaceId) {
+        if (_selectedWorkspaceId != workspaceId) {
+          setState(() => _selectedWorkspaceId = workspaceId);
+        }
+      },
       onSelectTab: (tab) => unawaited(_selectTab(context, tab)),
       onCloseTab: widget.session.closeTab,
-      onOpenNewTab: (folderCwd) => _openNewTabView(
-        cwd: folderCwd ?? _quickLaunchCwd(targetWorkspace: selectedWorkspace),
-        targetWorkspace: selectedWorkspace,
-      ),
+      onOpenNewTab: ({String? cwd, String? workspaceId}) {
+        TerminalTabWorkspace? target = selectedWorkspace;
+        if (workspaceId != null && workspaceId.isNotEmpty) {
+          for (final ws in workspaces) {
+            if (ws.id == workspaceId) {
+              target = ws;
+              break;
+            }
+          }
+        }
+        final hasExplicitWorkspace =
+            workspaceId != null && workspaceId.isNotEmpty;
+        _openNewTabView(
+          cwd: cwd,
+          targetWorkspace: target,
+          selectWorkspaceId: workspaceId,
+          // Flat multi-workspace header `+` passes `cwd: null` explicitly so
+          // the new tab lands in that workspace without borrowing another
+          // workspace's active directory.
+          fallbackToQuickLaunchCwd: !hasExplicitWorkspace || cwd != null,
+        );
+      },
     );
   }
 }
