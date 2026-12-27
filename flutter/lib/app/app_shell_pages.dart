@@ -36,7 +36,6 @@ extension _AppShellPages on _AppShellState {
               webSectionBuilder: (_) => RoomWebHubView(
                 workspace: _browserWorkspace,
                 onOpenBrowser: () => unawaited(_openBrowser()),
-                onOpenDiagnostics: () => unawaited(_openNetworkDiagnostics()),
                 isActive: selectedTab == 1,
                 focusAddress:
                     selectedTab == 1 &&

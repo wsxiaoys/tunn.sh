@@ -41,7 +41,6 @@ extension _BrowserPageActions on _BrowserPageState {
   Future<void> _openExitPicker() => showWorkspaceNetworkSheet(
     context,
     workspace: widget.workspace,
-    onOpenDiagnostics: widget.onOpenDiagnostics,
   );
 
   /// Opens the `⋮` page-actions sheet and runs whichever action was picked.

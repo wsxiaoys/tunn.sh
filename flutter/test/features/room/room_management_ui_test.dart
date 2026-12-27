@@ -1119,6 +1119,7 @@ void main() {
         await harness.init();
         addTearDown(harness.dispose);
 
+        var diagnosticsCallbackCount = 0;
         var closedCallbackCount = 0;
 
         await tester.pumpWidget(
@@ -1127,6 +1128,7 @@ void main() {
               roomController: harness.roomController,
               managementController: harness.managementController,
               palette: AppPalette.catppuccin,
+              onOpenDiagnostics: () => diagnosticsCallbackCount += 1,
               onRoomClosed: () => closedCallbackCount += 1,
             ),
           ),
@@ -1275,14 +1277,43 @@ void main() {
         await tester.tapAt(const Offset(10, 10));
         await tester.pumpAndSettle();
 
+        // Overflow menu: Network diagnostics sits above Close room.
+        await tester.tap(
+          find.byKey(const ValueKey('members-overflow-menu')),
+        );
+        await tester.pumpAndSettle();
+        final diagItem = find.byKey(
+          const ValueKey('members-overflow-network-diagnostics'),
+        );
+        final closeItem = find.byKey(
+          const ValueKey('members-overflow-close-room'),
+        );
+        expect(diagItem, findsOneWidget);
+        expect(closeItem, findsOneWidget);
+        expect(
+          tester.getTopLeft(diagItem).dy,
+          lessThan(tester.getTopLeft(closeItem).dy),
+        );
+        final diagText = tester.widget<Text>(
+          find.descendant(of: diagItem, matching: find.byType(Text)),
+        );
+        final closeText = tester.widget<Text>(
+          find.descendant(of: closeItem, matching: find.byType(Text)),
+        );
+        final scheme = Theme.of(tester.element(diagItem)).colorScheme;
+        expect(diagText.style?.color, isNull);
+        expect(closeText.style?.color, scheme.error);
+
+        await tester.tap(diagItem);
+        await tester.pumpAndSettle();
+        expect(diagnosticsCallbackCount, 1);
+
         // Overflow menu: Close room requires typing exact room ID.
         await tester.tap(
           find.byKey(const ValueKey('members-overflow-menu')),
         );
         await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(const ValueKey('members-overflow-close-room')),
-        );
+        await tester.tap(closeItem);
         await tester.pumpAndSettle();
 
         final submitFinder = find.byKey(
@@ -1312,6 +1343,76 @@ void main() {
         );
         expect(harness.managementController.roomClosed, isTrue);
         expect(closedCallbackCount, 1);
+      },
+    );
+
+    testWidgets(
+      'shows Network diagnostics without Close room when managementController is null',
+      (tester) async {
+        final harness = _ControlPlaneHarness();
+        await harness.init();
+        addTearDown(harness.dispose);
+
+        var diagnosticsOpened = 0;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: RoomInfoPage(
+              roomController: harness.roomController,
+              palette: AppPalette.catppuccin,
+              onOpenDiagnostics: () => diagnosticsOpened += 1,
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(
+          find.byKey(const ValueKey('members-overflow-menu')),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('members-overflow-menu')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey('members-overflow-network-diagnostics')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('members-overflow-close-room')),
+          findsNothing,
+        );
+
+        await tester.tap(
+          find.byKey(const ValueKey('members-overflow-network-diagnostics')),
+        );
+        await tester.pumpAndSettle();
+        expect(diagnosticsOpened, 1);
+      },
+    );
+
+    testWidgets(
+      'hides overflow menu when both managementController and onOpenDiagnostics are null',
+      (tester) async {
+        final harness = _ControlPlaneHarness();
+        await harness.init();
+        addTearDown(harness.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: RoomInfoPage(
+              roomController: harness.roomController,
+              palette: AppPalette.catppuccin,
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(
+          find.byKey(const ValueKey('members-overflow-menu')),
+          findsNothing,
+        );
       },
     );
   });

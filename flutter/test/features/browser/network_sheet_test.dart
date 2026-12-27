@@ -6,6 +6,7 @@ import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/core/vpn/system_vpn_service.dart';
 import 'package:tunn_app/features/browser/presentation/browser_proxy_state.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/browser_page_actions_sheet.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/network_sheet.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 
@@ -948,76 +949,40 @@ void main() {
     );
 
     testWidgets(
-      'shows Network diagnostics row only when onOpenDiagnostics is provided and dismisses sheet before invoking it',
+      'does not render a Network diagnostics row or divider',
       (tester) async {
-        var diagnosticsOpened = 0;
-
         await tester.pumpWidget(
           MaterialApp(
             home: Scaffold(
               body: Builder(
-                builder: (context) => Column(
-                  children: [
-                    ElevatedButton(
-                      onPressed: () => unawaited(
-                        showNetworkSheet(
-                          context,
-                          state: const NetworkSheetStateData(
-                            nodes: _sampleNodes,
-                            selectedNodeName: null,
-                            status: BrowserExitStatus.off,
-                          ),
-                        ),
+                builder: (context) => ElevatedButton(
+                  onPressed: () => unawaited(
+                    showNetworkSheet(
+                      context,
+                      state: const NetworkSheetStateData(
+                        nodes: _sampleNodes,
+                        selectedNodeName: null,
+                        status: BrowserExitStatus.off,
                       ),
-                      child: const Text('Without diagnostics'),
                     ),
-                    ElevatedButton(
-                      onPressed: () => unawaited(
-                        showNetworkSheet(
-                          context,
-                          state: const NetworkSheetStateData(
-                            nodes: _sampleNodes,
-                            selectedNodeName: null,
-                            status: BrowserExitStatus.off,
-                          ),
-                          callbacks: NetworkSheetCallbacks(
-                            onOpenDiagnostics: () => diagnosticsOpened += 1,
-                          ),
-                        ),
-                      ),
-                      child: const Text('With diagnostics'),
-                    ),
-                  ],
+                  ),
+                  child: const Text('Open network'),
                 ),
               ),
             ),
           ),
         );
 
-        await tester.tap(find.text('Without diagnostics'));
+        await tester.tap(find.text('Open network'));
         await tester.pumpAndSettle();
+
+        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
         expect(
           find.byKey(const ValueKey('network-sheet-diagnostics')),
           findsNothing,
         );
-        await tester.tapAt(const Offset(10, 10));
-        await tester.pumpAndSettle();
-
-        await tester.tap(find.text('With diagnostics'));
-        await tester.pumpAndSettle();
-        expect(
-          find.byKey(const ValueKey('network-sheet-diagnostics')),
-          findsOneWidget,
-        );
-        expect(find.text('Network diagnostics'), findsOneWidget);
-
-        await tester.tap(
-          find.byKey(const ValueKey('network-sheet-diagnostics')),
-        );
-        await tester.pumpAndSettle();
-
-        expect(diagnosticsOpened, 1);
-        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsNothing);
+        expect(find.text('Network diagnostics'), findsNothing);
+        expect(find.byType(BrowserSheetDivider), findsNothing);
       },
     );
   });

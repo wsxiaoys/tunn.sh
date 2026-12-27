@@ -16,7 +16,6 @@ class RoomWebHubView extends StatefulWidget {
   const RoomWebHubView({
     required this.workspace,
     required this.onOpenBrowser,
-    this.onOpenDiagnostics,
     this.isActive = true,
     this.focusAddress = false,
     this.onFocusAddressConsumed,
@@ -25,7 +24,6 @@ class RoomWebHubView extends StatefulWidget {
 
   final BrowserWorkspaceController workspace;
   final VoidCallback onOpenBrowser;
-  final VoidCallback? onOpenDiagnostics;
 
   /// Whether this view is currently visible in its parent shell (e.g. `false`
   /// while another root tab is active inside an `IndexedStack`). Transitioning
@@ -143,7 +141,6 @@ class _RoomWebHubViewState extends State<RoomWebHubView> {
     return showWorkspaceNetworkSheet(
       context,
       workspace: widget.workspace,
-      onOpenDiagnostics: widget.onOpenDiagnostics,
     );
   }
 

@@ -6,6 +6,7 @@ import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/agent_widgets.dart';
 import 'package:tunn_app/features/room/presentation/network_diagnostics_page.dart';
+import 'package:tunn_app/features/room/presentation/room_info_page.dart';
 import 'package:tunn_app/features/room/presentation/room_page.dart';
 
 import '../support/room_doubles.dart';
@@ -253,7 +254,7 @@ void main() {
   );
 
   testWidgets(
-    'Network sheet opens NetworkDiagnosticsPage from Inbox, Room, and RoomWebHubView',
+    'Network sheet does not expose Network diagnostics from Inbox, Room, or RoomWebHubView',
     (tester) async {
       final client = FakeRoomClient(
         info: const RoomInfo(room: 'ab12', self: 'test-user', nodes: roomNodes),
@@ -270,43 +271,100 @@ void main() {
       );
       await settleAppShell(tester);
 
-      // 1. From Inbox overflow menu -> Network -> Network diagnostics.
+      // 1. From Inbox overflow menu -> Network.
       await tester.tap(find.byIcon(Icons.more_vert));
       await settleAppShell(tester);
       await tester.tap(find.byKey(const ValueKey('room-menu-network')));
       await settleAppShell(tester);
-      await tester.tap(find.byKey(const ValueKey('network-sheet-diagnostics')));
+      expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('network-sheet-diagnostics')),
+        findsNothing,
+      );
+      expect(find.text('Network diagnostics'), findsNothing);
+      await tester.tapAt(const Offset(10, 10));
       await settleAppShell(tester);
 
-      expect(find.byType(NetworkDiagnosticsPage), findsOneWidget);
-      expect(find.text('Network diagnostics'), findsOneWidget);
-      await tester.pageBack();
-      await settleAppShell(tester);
-      expect(find.byType(NetworkDiagnosticsPage), findsNothing);
-
-      // 2. From Room overflow menu -> Network -> Network diagnostics.
+      // 2. From Room overflow menu -> Network.
       await openRoomTab(tester);
       await tester.tap(find.byIcon(Icons.more_vert));
       await settleAppShell(tester);
       await tester.tap(find.byKey(const ValueKey('room-menu-network')));
       await settleAppShell(tester);
-      await tester.tap(find.byKey(const ValueKey('network-sheet-diagnostics')));
+      expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('network-sheet-diagnostics')),
+        findsNothing,
+      );
+      expect(find.text('Network diagnostics'), findsNothing);
+      await tester.tapAt(const Offset(10, 10));
       await settleAppShell(tester);
 
-      expect(find.byType(NetworkDiagnosticsPage), findsOneWidget);
-      await tester.pageBack();
-      await settleAppShell(tester);
-      expect(find.byType(NetworkDiagnosticsPage), findsNothing);
-
-      // 3. From RoomWebHubView URL bar exit pill -> Network -> Network diagnostics.
+      // 3. From RoomWebHubView URL bar exit pill -> Network.
       await tester.tap(find.byKey(const ValueKey('room-section-web')));
       await settleAppShell(tester);
       await tester.tap(find.byKey(const ValueKey('hub-exit-badge')));
       await settleAppShell(tester);
-      await tester.tap(find.byKey(const ValueKey('network-sheet-diagnostics')));
+      expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('network-sheet-diagnostics')),
+        findsNothing,
+      );
+      expect(find.text('Network diagnostics'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Room header card opens Members and overflow menu navigates to NetworkDiagnosticsPage and back to Members',
+    (tester) async {
+      final client = FakeRoomClient(
+        info: const RoomInfo(room: 'ab12', self: 'test-user', nodes: roomNodes),
+      );
+      final roomController = await readyRoomController(client: client);
+      addTearDown(roomController.dispose);
+
+      await tester.pumpWidget(
+        buildAppShell(
+          roomController: roomController,
+          netcheckProbe: FakeNetcheckProbe(),
+          pingProbe: FakePingProbe(),
+        ),
+      );
+      await settleAppShell(tester);
+
+      await openRoomTab(tester);
+      await tester.tap(find.byKey(const ValueKey('room-header')));
+      await settleAppShell(tester);
+
+      expect(find.byType(RoomInfoPage), findsOneWidget);
+      expect(find.text('Members'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('members-overflow-menu')));
+      await settleAppShell(tester);
+      expect(
+        find.byKey(const ValueKey('members-overflow-network-diagnostics')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('members-overflow-network-diagnostics')),
+      );
       await settleAppShell(tester);
 
       expect(find.byType(NetworkDiagnosticsPage), findsOneWidget);
+      expect(find.text('Network diagnostics'), findsOneWidget);
+
+      // Navigating back pops NetworkDiagnosticsPage and returns to Members.
+      await tester.pageBack();
+      await settleAppShell(tester);
+      expect(find.byType(NetworkDiagnosticsPage), findsNothing);
+      expect(find.byType(RoomInfoPage), findsOneWidget);
+      expect(find.text('Members'), findsOneWidget);
+
+      // Navigating back again returns to the Room tab.
+      await tester.pageBack();
+      await settleAppShell(tester);
+      expect(find.byType(RoomInfoPage), findsNothing);
+      expect(find.byType(RoomPage), findsOneWidget);
     },
   );
 }
