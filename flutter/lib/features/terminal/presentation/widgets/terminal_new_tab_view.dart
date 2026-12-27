@@ -48,37 +48,30 @@ class TerminalHarnessChoice {
   final String label;
 }
 
-/// The coding agents a new tab can start. Claude leads the list so it is the
-/// default when the node reports no agent in any tab; the rest follow
-/// alphabetical by label. The wire values are the node's fixed launch list.
-const terminalNewTabHarnesses = <TerminalHarnessChoice>[
-  TerminalHarnessChoice('claude', 'Claude Code'),
-  TerminalHarnessChoice('antigravity', 'Antigravity'),
-  TerminalHarnessChoice('codex', 'Codex'),
-  TerminalHarnessChoice('opencode', 'OpenCode'),
-  TerminalHarnessChoice('pi', 'Pi'),
-];
-
-/// The launchable harnesses for [session]: the node's advertised installed list
-/// when present, or the static 5-item fallback for older nodes that omit
-/// `harnesses`.
+/// The launchable coding-agent harnesses for [session]: the node's advertised
+/// installed list, or an empty list when the node reports no coding agents
+/// (leaving only Shell in the picker).
 List<TerminalHarnessChoice> terminalHarnessChoices(
   TerminalSessionController session,
 ) {
   final reported = session.availableHarnesses;
   if (reported.isEmpty) {
-    return terminalNewTabHarnesses;
+    return const <TerminalHarnessChoice>[];
   }
   return [for (final h in reported) TerminalHarnessChoice(h.id, h.label)];
 }
 
-/// The agent a new tab starts by default: the most recently launched agent
-/// when this node offers it, otherwise the first available agent.
+/// The target a new tab starts by default: the most recently launched agent
+/// when this node offers it, otherwise the first available agent, or Shell
+/// (`harness: ''`) when the node advertises no coding agents.
 TerminalHarnessChoice defaultNewTabHarness(
   TerminalSessionController session, {
   String? lastUsedHarness,
 }) {
   final choices = terminalHarnessChoices(session);
+  if (choices.isEmpty) {
+    return const TerminalHarnessChoice('', 'Shell');
+  }
   if (lastUsedHarness != null && lastUsedHarness.isNotEmpty) {
     for (final choice in choices) {
       if (choice.harness == lastUsedHarness) {

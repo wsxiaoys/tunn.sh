@@ -3,8 +3,9 @@ import 'dart:typed_data';
 import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/features/sftp/domain/upload_path.dart';
 
-/// Default coding-agent harness ids used when a node does not report an
-/// explicit list. Shell (`''`) is intentionally excluded.
+/// Default coding-agent harness ids used when a node has no live session yet
+/// (for example, an unconnected or sleeping node). Shell (`''`) is
+/// intentionally excluded.
 const defaultShareToAgentHarnesses = <String>[
   'claude',
   'antigravity',
@@ -132,7 +133,7 @@ class ShareToAgentNodeOption {
     required this.isOnline,
     this.isSleeping = false,
     this.isRecent = false,
-    this.harnesses = const <String>[],
+    this.harnesses = defaultShareToAgentHarnesses,
     this.recentDirs = const <String>[],
     this.home,
     this.supportsCwd = true,
@@ -160,8 +161,8 @@ class ShareToAgentNodeOption {
   final String? uploadDirectory;
 
   /// Coding-agent harnesses available on this node (strictly excluding Shell),
-  /// deduplicated case-insensitively. Falls back to
-  /// [defaultShareToAgentHarnesses] when none are reported.
+  /// deduplicated case-insensitively. Returns an empty list when the node
+  /// reports no coding agents.
   List<String> get codingAgentHarnesses {
     final filtered = <String>[];
     final seen = <String>{};
@@ -171,9 +172,6 @@ class ShareToAgentNodeOption {
         continue;
       }
       filtered.add(id);
-    }
-    if (filtered.isEmpty) {
-      return defaultShareToAgentHarnesses;
     }
     return List<String>.unmodifiable(filtered);
   }

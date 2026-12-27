@@ -159,6 +159,48 @@ class ShareToAgentNoOnlineNodesBanner extends StatelessWidget {
   }
 }
 
+class ShareToAgentNoAgentsBanner extends StatelessWidget {
+  const ShareToAgentNoAgentsBanner({
+    required this.nodeName,
+    required this.foreground,
+    required this.muted,
+    required this.hairline,
+    required this.panelElevated,
+    super.key,
+  });
+
+  final String nodeName;
+  final Color foreground;
+  final Color muted;
+  final Color hairline;
+  final Color panelElevated;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      key: shareToAgentNoAgentsKey,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: panelElevated,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: hairline),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.smart_toy_outlined, size: 18, color: muted),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              'No coding agents available on $nodeName.',
+              style: TextStyle(color: foreground, fontSize: 12, height: 1.35),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class ShareToAgentUploadingBanner extends StatelessWidget {
   const ShareToAgentUploadingBanner({
     required this.count,

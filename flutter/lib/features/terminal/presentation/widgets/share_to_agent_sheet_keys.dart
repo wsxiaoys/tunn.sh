@@ -13,6 +13,9 @@ Key shareToAgentNodeKey(String nodeName) => Key('shareToAgentNode:$nodeName');
 /// Empty-state banner shown when no nodes are online.
 const shareToAgentNoOnlineNodesKey = Key('shareToAgentNoOnlineNodes');
 
+/// Empty-state banner shown when the selected node reports zero coding agents.
+const shareToAgentNoAgentsKey = Key('shareToAgentNoAgents');
+
 /// Attachment preview card for [attachmentId].
 Key shareToAgentAttachmentKey(String attachmentId) =>
     Key('shareToAgentAttachment:$attachmentId');
