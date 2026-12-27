@@ -306,7 +306,6 @@ extension _AppShellRoutes on _AppShellState {
                     });
                   }
                 },
-          onOpenDiagnostics: () => unawaited(_openNetworkDiagnostics()),
           onFloatToTerminal: floatNodeId == null
               ? null
               : () => unawaited(handleFloatToTerminal()),
@@ -352,13 +351,12 @@ extension _AppShellRoutes on _AppShellState {
     await showWorkspaceNetworkSheet(
       context,
       workspace: _browserWorkspace,
-      onOpenDiagnostics: () => unawaited(_openNetworkDiagnostics()),
     );
   }
 
-  /// Opens the global Network diagnostics page from the Network sheet: the
-  /// device-global netcheck runs on open, and each online node is pinged only
-  /// on demand.
+  /// Opens the global Network diagnostics page from the Members page overflow
+  /// menu: the device-global netcheck runs on open, and each online node is
+  /// pinged only on demand.
   Future<void> _openNetworkDiagnostics() async {
     if (!mounted) return;
     final ran = await _routeState.runPage(
@@ -412,6 +410,7 @@ extension _AppShellRoutes on _AppShellState {
             roomController: _roomController,
             palette: _themeController.palette,
             managementController: _managementController,
+            onOpenDiagnostics: () => unawaited(_openNetworkDiagnostics()),
             onRoomClosed: () => unawaited(_handleRoomClosed()),
           ),
         ),

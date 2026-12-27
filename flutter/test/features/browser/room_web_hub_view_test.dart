@@ -49,7 +49,6 @@ void main() {
   Widget wrapHub(
     BrowserWorkspaceController workspace, {
     VoidCallback? onOpenBrowser,
-    VoidCallback? onOpenDiagnostics,
     bool isActive = true,
     bool focusAddress = false,
     VoidCallback? onFocusAddressConsumed,
@@ -61,7 +60,6 @@ void main() {
           child: RoomWebHubView(
             workspace: workspace,
             onOpenBrowser: onOpenBrowser ?? () {},
-            onOpenDiagnostics: onOpenDiagnostics,
             isActive: isActive,
             focusAddress: focusAddress,
             onFocusAddressConsumed: onFocusAddressConsumed,
@@ -142,19 +140,21 @@ void main() {
   );
 
   testWidgets(
-    'exit-node badge opens NetworkSheet, updates exit selection, and invokes onOpenDiagnostics',
+    'exit-node badge opens NetworkSheet without diagnostics and updates exit selection',
     (tester) async {
       final workspace = await makeWorkspace();
-      var diagnosticsOpens = 0;
 
-      await tester.pumpWidget(
-        wrapHub(workspace, onOpenDiagnostics: () => diagnosticsOpens++),
-      );
+      await tester.pumpWidget(wrapHub(workspace));
       await tester.pumpAndSettle();
 
       await tester.tap(find.byKey(const ValueKey('hub-exit-badge')));
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('network-sheet-diagnostics')),
+        findsNothing,
+      );
+      expect(find.text('Network diagnostics'), findsNothing);
 
       // Select exit node.
       await tester.tap(find.byKey(const ValueKey('network-exit-node-row')));
@@ -163,16 +163,10 @@ void main() {
       await tester.pumpAndSettle();
       expect(workspace.exitNodeName, 'workstation-a');
 
-      // Dismiss sheet and reopen to trigger diagnostics callback.
+      // Dismiss sheet cleanly.
       await tester.tapAt(const Offset(10, 10));
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('browser-exit-sheet')), findsNothing);
-
-      await tester.tap(find.byKey(const ValueKey('hub-exit-badge')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('network-sheet-diagnostics')));
-      await tester.pumpAndSettle();
-      expect(diagnosticsOpens, 1);
     },
   );
 

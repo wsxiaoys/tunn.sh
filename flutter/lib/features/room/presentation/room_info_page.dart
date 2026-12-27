@@ -8,13 +8,14 @@ import 'package:tunn_app/features/room/presentation/room_management_controller.d
 import 'package:tunn_app/features/room/presentation/widgets/room_members_view.dart';
 
 /// The Members page, opened from the room header card: manages the room's
-/// computers (Nodes) and authorized client devices (Devices), with destructive
-/// room closure in the AppBar overflow menu.
+/// computers (Nodes) and authorized client devices (Devices), with Network
+/// diagnostics and destructive room closure in the AppBar overflow menu.
 class RoomInfoPage extends StatefulWidget {
   const RoomInfoPage({
     required this.roomController,
     required this.palette,
     this.managementController,
+    this.onOpenDiagnostics,
     this.onRoomClosed,
     super.key,
   });
@@ -26,6 +27,9 @@ class RoomInfoPage extends StatefulWidget {
   /// the room.
   final RoomManagementController? managementController;
 
+  /// Invoked when the user opens Network diagnostics from the overflow menu.
+  final VoidCallback? onOpenDiagnostics;
+
   /// Invoked when the user closes the room from the overflow menu.
   final VoidCallback? onRoomClosed;
 
@@ -33,7 +37,7 @@ class RoomInfoPage extends StatefulWidget {
   State<RoomInfoPage> createState() => _RoomInfoPageState();
 }
 
-enum _MembersOverflowAction { closeRoom }
+enum _MembersOverflowAction { networkDiagnostics, closeRoom }
 
 class _RoomInfoPageState extends State<RoomInfoPage> {
   RoomMembersTab _tab = RoomMembersTab.nodes;
@@ -46,33 +50,44 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
       appBar: AppBar(
         title: const Text('Members'),
         actions: [
-          if (mgmt != null)
+          if (widget.onOpenDiagnostics != null || mgmt != null)
             PopupMenuButton<_MembersOverflowAction>(
               key: const ValueKey('members-overflow-menu'),
               tooltip: 'More actions',
               icon: const Icon(Icons.more_vert_rounded),
               onSelected: (action) {
                 switch (action) {
+                  case _MembersOverflowAction.networkDiagnostics:
+                    widget.onOpenDiagnostics?.call();
                   case _MembersOverflowAction.closeRoom:
-                    unawaited(
-                      showCloseRoomDialog(
-                        context,
-                        controller: mgmt,
-                        roomId: widget.roomController.room?.room,
-                        onRoomClosed: widget.onRoomClosed,
-                      ),
-                    );
+                    if (mgmt != null) {
+                      unawaited(
+                        showCloseRoomDialog(
+                          context,
+                          controller: mgmt,
+                          roomId: widget.roomController.room?.room,
+                          onRoomClosed: widget.onRoomClosed,
+                        ),
+                      );
+                    }
                 }
               },
               itemBuilder: (context) => [
-                PopupMenuItem<_MembersOverflowAction>(
-                  key: const ValueKey('members-overflow-close-room'),
-                  value: _MembersOverflowAction.closeRoom,
-                  child: Text(
-                    'Close room',
-                    style: TextStyle(color: scheme.error),
+                if (widget.onOpenDiagnostics != null)
+                  const PopupMenuItem<_MembersOverflowAction>(
+                    key: ValueKey('members-overflow-network-diagnostics'),
+                    value: _MembersOverflowAction.networkDiagnostics,
+                    child: Text('Network diagnostics'),
                   ),
-                ),
+                if (mgmt != null)
+                  PopupMenuItem<_MembersOverflowAction>(
+                    key: const ValueKey('members-overflow-close-room'),
+                    value: _MembersOverflowAction.closeRoom,
+                    child: Text(
+                      'Close room',
+                      style: TextStyle(color: scheme.error),
+                    ),
+                  ),
               ],
             ),
         ],

@@ -56,7 +56,6 @@ class BrowserPage extends StatefulWidget {
     this.quickPorts = defaultBrowserPorts,
     this.onExitToHub,
     this.onLastTabClosed,
-    this.onOpenDiagnostics,
     this.onFloatToTerminal,
     this.enableCommentMode = false,
     this.onSendComments,
@@ -121,9 +120,6 @@ class BrowserPage extends StatefulWidget {
   /// When omitted, closing the last tab falls back to [onExitToHub] (or pops
   /// this route if [onExitToHub] is also null).
   final VoidCallback? onLastTabClosed;
-
-  /// Opens the global Network diagnostics page from the Browser's Network sheet.
-  final VoidCallback? onOpenDiagnostics;
 
   /// Minimizes the current page into the terminal's floating dock. Null when
   /// opened outside a terminal session, hiding the float control.

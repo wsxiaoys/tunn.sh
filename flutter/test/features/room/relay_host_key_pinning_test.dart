@@ -342,18 +342,22 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
         await tester.pumpAndSettle();
 
-        // 2. Open Network sheet -> Network diagnostics and ping the node -> PingProbe receives pinned key.
-        await tester.tap(find.byIcon(Icons.more_vert));
+        // 2. Open Room header card -> Members -> overflow menu -> Network diagnostics and ping the node -> PingProbe receives pinned key.
+        await tester.tap(find.byKey(const ValueKey('room-header')));
         await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const ValueKey('room-menu-network')));
+        await tester.tap(find.byKey(const ValueKey('members-overflow-menu')));
         await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const ValueKey('network-sheet-diagnostics')));
+        await tester.tap(
+          find.byKey(const ValueKey('members-overflow-network-diagnostics')),
+        );
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('room-info-ping-gpu')));
         await tester.pumpAndSettle();
         expect(pingProbe.relayHostKeys, [pinnedRelayKey]);
 
-        // Pop Network diagnostics back to Room tab.
+        // Pop Network diagnostics back to Members, then back to Room tab.
+        await tester.pageBack();
+        await tester.pumpAndSettle();
         await tester.pageBack();
         await tester.pumpAndSettle();
 

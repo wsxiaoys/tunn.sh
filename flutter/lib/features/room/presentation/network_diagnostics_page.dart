@@ -31,10 +31,10 @@ const _relayUsername = 'tunn.sh';
 /// phone's Wi-Fi or NAT table (which would distort the very RTTs it measures).
 const defaultMaxConcurrentPings = 3;
 
-/// Global Network diagnostics page, opened from the Network sheet: the
-/// device-global `netcheck` reading (this device's NAT class, mapped endpoint,
-/// and relay round-trip), a `tunn ping` four-route comparison per online node,
-/// and debug log controls.
+/// Global Network diagnostics page, opened from the Members page overflow
+/// menu: the device-global `netcheck` reading (this device's NAT class, mapped
+/// endpoint, and relay round-trip), a `tunn ping` four-route comparison per
+/// online node, and debug log controls.
 ///
 /// Only the netcheck runs when the page opens. Each online node gets a card
 /// that waits for an explicit Ping: a ping holds a relay session and sprays
