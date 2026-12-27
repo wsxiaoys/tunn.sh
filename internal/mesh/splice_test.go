@@ -953,3 +953,123 @@ func TestSpliceTooManyStreamsPropagatesWithoutEvictingLease(t *testing.T) {
 		return true
 	})
 }
+
+// A node advertising StreamPunch without StreamRelay (matching --peer-relay=false)
+// still accepts StreamRelay streams (for Role "target" signaling) on both local
+// and cross-edge splices while Node.Serves(StreamRelay) and Target.Serves(StreamRelay)
+// remain false. A legacy node advertising only StreamSSH still fails fast with
+// ErrUnsupported / interedge.ResultUnsupported.
+func TestStreamRelayAllowedWithStreamPunchOnly(t *testing.T) {
+	t.Parallel()
+	f := newRedisFleet(t)
+	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
+
+	noRelayKey, legacyKey := newKey(t), newKey(t)
+	if _, err := b.m.AddNode(f.room, noRelayKey, "gpu"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.m.AddNode(f.room, legacyKey, "legacy"); err != nil {
+		t.Fatal(err)
+	}
+
+	noRelayNode := connectHello(t, b.m, noRelayKey, proto.Msg{
+		Type:     proto.TypeHello,
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH, proto.StreamPunch, proto.StreamDiag},
+	})
+	legacyNode := connectHello(t, b.m, legacyKey, proto.Msg{
+		Type:     proto.TypeHello,
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH},
+	})
+	waitFor(t, "both leases on b", func() bool {
+		l1, ok1 := leaseOf(t, b.m, noRelayKey)
+		l2, ok2 := leaseOf(t, b.m, legacyKey)
+		return ok1 && l1.EdgeID == "b" && ok2 && l2.EdgeID == "b"
+	})
+	waitFor(t, "a sees both nodes", func() bool { return len(a.m.Online(f.room)) == 2 })
+
+	nodeStreams(noRelayNode, func(kind string, st net.Conn) {
+		line, err := bufio.NewReader(st).ReadString('\n')
+		if err != nil {
+			st.Close()
+			return
+		}
+		fmt.Fprintf(st, "%s|%s", kind, line)
+		st.Close()
+	})
+	nodeStreams(legacyNode, func(_ string, st net.Conn) {
+		st.Close()
+	})
+
+	// Local --peer-relay=false target: Serves(StreamRelay) stays false,
+	// yet OpenWithPayload(StreamRelay) succeeds.
+	localTG, err := b.m.Resolve(f.admin, "gpu.tunn")
+	if err != nil || localTG.node == nil {
+		t.Fatalf("local resolve gpu: %+v, %v", localTG, err)
+	}
+	if localTG.Serves(proto.StreamRelay) || localTG.node.Serves(proto.StreamRelay) {
+		t.Fatalf("Serves(StreamRelay) = true on punch-only node; want false")
+	}
+	st, err := b.m.OpenWithPayload(localTG, proto.StreamRelay, []byte("local-target\n"))
+	if err != nil {
+		t.Fatalf("local OpenWithPayload(StreamRelay): %v", err)
+	}
+	out, err := io.ReadAll(st)
+	st.Close()
+	if err != nil || string(out) != "relay|local-target\n" {
+		t.Fatalf("local StreamRelay reply = %q, %v; want %q", out, err, "relay|local-target\n")
+	}
+
+	// Cross-edge --peer-relay=false target: Serves(StreamRelay) stays false,
+	// spliceCheck returns ResultOK, and OpenWithPayload(StreamRelay) succeeds.
+	remoteTG, err := a.m.Resolve(f.admin, "gpu.tunn")
+	if err != nil || remoteTG.node != nil {
+		t.Fatalf("remote resolve gpu: %+v, %v", remoteTG, err)
+	}
+	if remoteTG.Serves(proto.StreamRelay) {
+		t.Fatalf("remote Target.Serves(StreamRelay) = true; want false")
+	}
+	if _, _, res := b.m.spliceCheck(interedge.Open{
+		Room:   f.room,
+		Target: noRelayKey,
+		Kind:   proto.StreamRelay,
+		Caller: f.admin,
+	}); res != interedge.ResultOK {
+		t.Fatalf("spliceCheck(StreamRelay) on punch-only node = %q; want %q", res, interedge.ResultOK)
+	}
+	st, err = a.m.OpenWithPayload(remoteTG, proto.StreamRelay, []byte("remote-target\n"))
+	if err != nil {
+		t.Fatalf("remote OpenWithPayload(StreamRelay): %v", err)
+	}
+	out, err = io.ReadAll(st)
+	st.Close()
+	if err != nil || string(out) != "relay|remote-target\n" {
+		t.Fatalf("remote StreamRelay reply = %q, %v; want %q", out, err, "relay|remote-target\n")
+	}
+
+	// Legacy node advertising only StreamSSH: rejected on local open, remote open,
+	// and direct inter-edge spliceCheck.
+	localLegacy, err := b.m.Resolve(f.admin, "legacy.tunn")
+	if err != nil {
+		t.Fatalf("local resolve legacy: %v", err)
+	}
+	if _, err := b.m.OpenWithPayload(localLegacy, proto.StreamRelay, []byte("x\n")); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("local OpenWithPayload(StreamRelay) on ssh-only node = %v; want ErrUnsupported", err)
+	}
+	remoteLegacy, err := a.m.Resolve(f.admin, "legacy.tunn")
+	if err != nil {
+		t.Fatalf("remote resolve legacy: %v", err)
+	}
+	if _, err := a.m.OpenWithPayload(remoteLegacy, proto.StreamRelay, []byte("x\n")); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("remote OpenWithPayload(StreamRelay) on ssh-only node = %v; want ErrUnsupported", err)
+	}
+	if _, _, res := b.m.spliceCheck(interedge.Open{
+		Room:   f.room,
+		Target: legacyKey,
+		Kind:   proto.StreamRelay,
+		Caller: f.admin,
+	}); res != interedge.ResultUnsupported {
+		t.Fatalf("spliceCheck(StreamRelay) on ssh-only node = %q; want %q", res, interedge.ResultUnsupported)
+	}
+}

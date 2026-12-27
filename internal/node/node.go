@@ -62,9 +62,12 @@ type Config struct {
 	StunPrimary   string
 	StunSecondary string
 
-	// NoRelay opts a node out of serving as an in-room peer relay (rung 3):
-	// it does not advertise the StreamRelay capability, so the server never
-	// picks it as R. Set by `tunn connect --peer-relay=false` / TUNN_PEER_RELAY=0.
+	// NoRelay opts a node out of serving as an in-room peer relay R (and exit
+	// node): it omits StreamRelay from its hello so the server never picks it
+	// as R or advertises it as a relay/exit candidate. The node still
+	// advertises StreamPunch and accepts StreamRelay with Role "target" so
+	// callers can reach it via AMP or an in-room peer relay. Set by
+	// `tunn connect --peer-relay=false` / TUNN_PEER_RELAY=0.
 	NoRelay bool
 
 	// NoMDNS opts a node out of mDNS LAN peer advertising/discovery. Set by

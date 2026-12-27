@@ -201,11 +201,15 @@ const (
 	// it only when resume is enabled. The caller requests it with the
 	// ResumeTargetPrefix marker on the relay's `ssh -W` target.
 	StreamSSHResume = "ssh-resume"
-	// StreamRelay is in-room peer-relay signaling: the server opens one to an
-	// eligible relay node R (RelayControl Role "relay") and one to the target
-	// node B (Role "target"), each carrying one JSON line and expecting one
-	// back (RelayControlResp). A node advertises it in its hello only when its
-	// direct listener is enabled and it did not opt out (--peer-relay=false).
+	// StreamRelay is peer-relay and AMP relay signaling: the server opens one
+	// to an eligible in-room relay node R (RelayControl Role "relay") and one
+	// to the target node B (Role "target"), each carrying one JSON line and
+	// expecting one back (RelayControlResp). Advertising StreamRelay in hello
+	// means the node is willing to serve as an in-room peer relay R (and exit
+	// node) and is omitted when its direct listener is disabled or it opts out
+	// (--peer-relay=false). Every node advertising StreamPunch still accepts
+	// StreamRelay with Role "target" so callers can reach it via AMP or an
+	// in-room peer relay.
 	StreamRelay = "relay"
 	// StreamDiag is an active diagnostic session: the server opens one to a
 	// node and proxies the caller's bytes to it, and the node serves the

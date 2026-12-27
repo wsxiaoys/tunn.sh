@@ -414,9 +414,11 @@ func (s *Server) setupExternalRelays(bCtx context.Context, caller, hostB string,
 				PunchToken:     punchTok,
 				BindLifetimeMs: relayBindLifetimeMs,
 			}, timeout)
-			if err == nil {
-				stB.Close()
+			if err != nil {
+				slog.Debug("amp relay target arm failed", "host", hostB, "vni", vni, "err", err)
+				return
 			}
+			stB.Close()
 		}(vni, cands, tokB, punchTok)
 
 		offers = append(offers, link.RelayOffer{
@@ -466,9 +468,11 @@ func (s *Server) setupRelay(bCtx, rCtx context.Context, caller, hostB string, tB
 			PunchToken:     punchTok,
 			BindLifetimeMs: relayBindLifetimeMs,
 		}, timeout)
-		if err == nil {
-			stB.Close()
+		if err != nil {
+			slog.Debug("peer relay target arm failed", "host", hostB, "vni", vni, "err", err)
+			return
 		}
+		stB.Close()
 	}()
 
 	stR, err := s.openRelay(rCtx, caller, hostR, tR, link.RelayControl{
@@ -510,6 +514,9 @@ func (s *Server) setupRelay(bCtx, rCtx context.Context, caller, hostB string, tB
 // the same timeout bound. The wait is bounded by timeout: on the timer it
 // closes the stream, which unblocks the read.
 func (s *Server) openRelay(ctx context.Context, caller, host string, t *mesh.Target, ctrl link.RelayControl, timeout time.Duration) (*mesh.Stream, error) {
+	if ctrl.Role == "relay" && !t.Serves(proto.StreamRelay) {
+		return nil, mesh.Unsupported(proto.StreamRelay)
+	}
 	var buf bytes.Buffer
 	if err := proto.WriteRelayLine(&buf, ctrl); err != nil {
 		return nil, err
@@ -531,6 +538,9 @@ func (s *Server) openRelay(ctx context.Context, caller, host string, t *mesh.Tar
 		t, err = s.Mesh.Resolve(caller, host)
 		if err != nil {
 			return nil, err
+		}
+		if ctrl.Role == "relay" && !t.Serves(proto.StreamRelay) {
+			return nil, mesh.Unsupported(proto.StreamRelay)
 		}
 		st, err = s.Mesh.OpenWithPayload(t, proto.StreamRelay, payload)
 	}

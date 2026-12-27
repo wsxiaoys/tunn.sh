@@ -192,3 +192,59 @@ func TestAdvertisedStreams(t *testing.T) {
 		t.Error("--peer-relay=false still advertised the relay capability")
 	}
 }
+
+// TestNoRelayAcceptsTargetAndRejectsRelay verifies that a node configured with
+// NoRelay: true (DisablePeerRelay: true, DisableExit: true) omits StreamRelay
+// from advertisedStreams, rejects Role "relay" with "relay disabled", and still
+// handles Role "target" (both control ack and end-to-end Geneve SSH).
+func TestNoRelayAcceptsTargetAndRejectsRelay(t *testing.T) {
+	t.Parallel()
+	r := newInnerServer(hostKey(t), "")
+	dlR := startNodeListener(t, r)
+
+	b := newInnerServer(hostKey(t), "")
+	good := signer(t)
+	b.setKeys([]string{string(ssh.MarshalAuthorizedKey(good.PublicKey()))})
+	dlB := startNodeListener(t, b, func(c *listener.Config) {
+		c.DisablePeerRelay = true
+		c.DisableExit = true
+	})
+
+	streams := advertisedStreams(dlB, true, false)
+	if !slices.Contains(streams, proto.StreamPunch) {
+		t.Fatalf("advertisedStreams(noRelay=true) missing StreamPunch: %v", streams)
+	}
+	if slices.Contains(streams, proto.StreamRelay) {
+		t.Fatalf("advertisedStreams(noRelay=true) unexpectedly included StreamRelay: %v", streams)
+	}
+
+	if resp := armViaRelay(t, b, link.RelayControl{Role: "relay", VNI: 77, TokenA: "sa", TokenB: "sb"}); resp.OK || resp.Error != "relay disabled" {
+		t.Fatalf("Role=relay on NoRelay node = %+v; want {OK:false Error:relay disabled}", resp)
+	}
+
+	const vni = uint32(0x333333)
+	if resp := armViaRelay(t, r, link.RelayControl{Role: "relay", VNI: vni, TokenA: "noRelA", TokenB: "noRelB"}); !resp.OK {
+		t.Fatalf("arm relay slot on R: %+v", resp)
+	}
+	if resp := armViaRelay(t, b, link.RelayControl{
+		Role:       "target",
+		VNI:        vni,
+		RelayCands: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: dlR.Port()}},
+		Token:      "noRelB",
+		PunchToken: "punchNoRel",
+	}); !resp.OK {
+		t.Fatalf("Role=target on NoRelay node refused: %+v", resp)
+	}
+
+	cl, err := dialGeneveSSH(t, dlR, vni, "noRelA", b, "punchNoRel", 0, good)
+	if err != nil {
+		t.Fatalf("relayed SSH to NoRelay target failed: %v", err)
+	}
+	s, err := cl.NewSession()
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	if out, err := s.Output("echo ok"); err != nil || strings.TrimSpace(string(out)) != "ok" {
+		t.Fatalf("relayed session output = %q, %v; want ok", out, err)
+	}
+}
