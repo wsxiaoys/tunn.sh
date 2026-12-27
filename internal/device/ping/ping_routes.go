@@ -163,16 +163,16 @@ func (p *pinger) routeLAN(ctx context.Context, info proto.ResolveInfo) routeAtte
 // toward directly and the route reports why rather than burning a window on it —
 // EXCEPT when the caller is non-symmetric and presented its own srflx (IPv4 or
 // IPv6): the node can reach that srflx and open the path from its side, so the
-// reverse punch is attempted (see dial.CanReversePunch). A symmetric caller can
-// still reach a cone node: it omits its per-destination srflx, sprays probes at
-// the node's srflx, and relies on the node's handleProbe pong to the observed
-// source to open the path and trigger the dial. That works only when the node's
+// reverse punch is attempted (see dial.CanReversePunch). A symmetric or
+// stun-timeout caller (see dial.AllowBlindWAN) can still reach a non-symmetric
+// node: it omits its own srflx, sprays probes at the node's srflx, and relies
+// on static DNAT, port-forwarding, full-cone NAT, or the node's handleProbe
+// pong to open the path and trigger the dial. That works only when the node's
 // NAT does not filter by source port: the node's servePunch can open a pinhole
-// only for the (ip,port) the caller advertised, but a symmetric caller's real
-// mapping toward the node is a different port, so a port-restricted-cone node
-// still drops the caller's first punch. STUN's "cone" verdict proves
+// only for the (ip,port) the caller advertised, so a port-restricted-cone node
+// still drops a blind caller's first punch. STUN's "cone" verdict proves
 // endpoint-independent mapping (EIM) only — it does not reveal filtering — so
-// this route stays best-effort on the caller-symmetric side.
+// this route stays best-effort on the blind-WAN side.
 //
 // When Resolve already named the node's srflx candidates and host key, the punch
 // is opened with a caller-minted token and the known srflx candidates are dialed
@@ -181,7 +181,7 @@ func (p *pinger) routeLAN(ctx context.Context, info proto.ResolveInfo) routeAtte
 // back to the classic punch-then-dial order.
 func (p *pinger) routeWAN(ctx context.Context, srflx *link.Candidate, callerClass string, info proto.ResolveInfo) routeAttempt {
 	r := RouteResult{Route: RouteWAN}
-	ipv4PunchUsable := info.NAT != stun.NATSymmetric && (srflx != nil || callerClass == stun.NATSymmetric)
+	ipv4PunchUsable := info.NAT != stun.NATSymmetric && (srflx != nil || dial.AllowBlindWAN(callerClass))
 	reversePunchUsable := info.NAT == stun.NATSymmetric && dial.CanReversePunch(callerClass, srflx, p.srflx6)
 	selectWAN := func(cands []link.Candidate) []link.Candidate {
 		return p.prober.SelectWANCandidates(ctx, cands, ipv4PunchUsable, srflx)
@@ -191,7 +191,7 @@ func (p *pinger) routeWAN(ctx context.Context, srflx *link.Candidate, callerClas
 		switch {
 		case info.NAT == stun.NATSymmetric:
 			return skippedAttempt(r, "node symmetric NAT")
-		case srflx == nil && callerClass != stun.NATSymmetric:
+		case srflx == nil && !dial.AllowBlindWAN(callerClass):
 			return skippedAttempt(r, "no caller srflx")
 		case info.Candidates != nil:
 			return skippedAttempt(r, "no node srflx")
