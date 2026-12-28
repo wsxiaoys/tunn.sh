@@ -20,6 +20,7 @@ import (
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/skill"
+	"tunn.sh/internal/ssh443"
 )
 
 const syncTestHelperArg = "-tunn-sync-helper="
@@ -521,5 +522,32 @@ func TestRunAppliesWithDownloadURL(t *testing.T) {
 	}
 	if string(got) != string(body) {
 		t.Errorf("<cache>/tunn = %q, want %q", got, body)
+	}
+}
+
+func TestRunCachesCallerFP(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("TUNN_SYNC", "")
+	dir := evalTempDir(t)
+
+	old := execPath
+	t.Cleanup(func() { execPath = old })
+	execPath = func() (string, error) { return filepath.Join(dir, "nonexistent-tunn"), nil }
+
+	const wantFP = "SHA256:sync-seeded-caller-fp"
+	resp, _ := json.Marshal(struct {
+		Build    string `json:"build"`
+		Room     string `json:"room"`
+		CallerFP string `json:"caller_fp"`
+	}{Build: "", Room: "test-room-1", CallerFP: wantFP})
+
+	ssh := []string{testExe(t), syncTestHelperArg + "sync-inline", string(resp), "--"}
+	if err := Run(context.Background(), Config{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: ssh}); err != nil {
+		t.Fatalf("Run = %v", err)
+	}
+	if got := ssh443.LoadCachedCallerFP(dir, "tunn.sh"); got != wantFP {
+		t.Fatalf("LoadCachedCallerFP = %q, want %q", got, wantFP)
 	}
 }

@@ -53,7 +53,8 @@ func (s *Server) cmdSyncWithLookup(sess ssh.Session, args []string, res store.Lo
 		Build       string `json:"build"`
 		DownloadURL string `json:"download_url,omitempty"`
 		Room        string `json:"room"`
-	}{Build: build, DownloadURL: downloadURL, Room: res.Room.ID}); err != nil {
+		CallerFP    string `json:"caller_fp,omitempty"`
+	}{Build: build, DownloadURL: downloadURL, Room: res.Room.ID, CallerFP: res.Fingerprint()}); err != nil {
 		return 1
 	}
 	return 0

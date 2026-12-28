@@ -174,6 +174,14 @@ type ExitDialConfig struct {
 	// function is invoked when the returned ConnSession is closed.
 	OnConnected func(ec *dial.ExitConn, sess *exit.Session) func()
 
+	// OnAuthSuccess is an optional hook invoked when exit.DialSession
+	// authenticates with a non-empty signer SHA-256 fingerprint.
+	OnAuthSuccess func(fp string)
+
+	// OnAuthFailure is an optional hook invoked when exit.DialSession fails
+	// with exit.ErrAuth (e.g. to clear a stale cached caller fingerprint).
+	OnAuthFailure func(err error)
+
 	// Degraded, when non-nil, is cleared for target if an auto-mode dial
 	// (neither DirectOnly nor PeerRelayOnly) fails while skipping direct IPs
 	// via SkipDirectIPs, and the dial is retried once without SkipDirectIPs.
@@ -226,11 +234,18 @@ func DialExit(ctx context.Context, cfg ExitDialConfig, node exit.ExitNode) (exit
 	}
 	sess, err := exit.DialSession(ctx, ec.Conn, nil, cfg.SignerSource)
 	if err != nil {
+		if errors.Is(err, exit.ErrAuth) && cfg.OnAuthFailure != nil {
+			cfg.OnAuthFailure(err)
+		}
 		if !(errors.Is(err, context.Canceled) && ctx.Err() != nil) {
 			logf(cfg.Log, cfg.LogPrefix, "dial exit auth failed target=%s err=%v", target, err)
 		}
 		_ = ec.Close()
 		return exit.DialResult{}, err
+	}
+	authFP := sess.AuthFingerprint()
+	if authFP != "" && cfg.OnAuthSuccess != nil {
+		cfg.OnAuthSuccess(authFP)
 	}
 	sess.SetPathKind(ec.PathKind)
 	var (
@@ -271,6 +286,7 @@ func DialExit(ctx context.Context, cfg ExitDialConfig, node exit.ExitNode) (exit
 		RemoteIP:      remoteIP,
 		RTT:           rtt,
 		HandshakeLost: handshakeLost,
+		AuthFP:        authFP,
 	}, nil
 }
 

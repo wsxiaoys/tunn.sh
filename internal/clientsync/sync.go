@@ -27,6 +27,7 @@ import (
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/skill"
+	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/winconsole"
 	"tunn.sh/internal/x/link"
 )
@@ -119,9 +120,13 @@ func Run(ctx context.Context, cfg Config) error {
 		Build       string `json:"build"`
 		DownloadURL string `json:"download_url"`
 		Room        string `json:"room"`
+		CallerFP    string `json:"caller_fp"`
 	}
 	if err := json.Unmarshal(out, &resp); err != nil {
 		return fail(fmt.Errorf("sync: %w", err))
+	}
+	if fp := strings.TrimSpace(resp.CallerFP); fp != "" {
+		_ = ssh443.SaveCachedCallerFP(state, cfg.Relay, fp)
 	}
 
 	if p.Skill && resp.Room != "" {

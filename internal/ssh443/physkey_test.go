@@ -836,3 +836,227 @@ func TestIsWindowsNamedPipe(t *testing.T) {
 		}
 	}
 }
+
+// countingMockAgent wraps a list of ssh.Signers in an ssh-agent server and
+// counts Sign() invocations per public key (by SHA-256 fingerprint).
+type countingMockAgent struct {
+	mockSignerAgent
+	counts map[string]*atomic.Int64
+}
+
+func startCountingMockAgent(t *testing.T, signers ...ssh.Signer) (string, *countingMockAgent) {
+	t.Helper()
+	counts := make(map[string]*atomic.Int64, len(signers))
+	for _, s := range signers {
+		counts[ssh.FingerprintSHA256(s.PublicKey())] = &atomic.Int64{}
+	}
+	ag := &countingMockAgent{
+		mockSignerAgent: mockSignerAgent{signers: signers},
+		counts:          counts,
+	}
+	dir, err := os.MkdirTemp("", "tunn-cag-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "a.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = agent.ServeAgent(ag, c)
+			}(c)
+		}
+	}()
+	return sock, ag
+}
+
+func (a *countingMockAgent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
+	return a.SignWithFlags(key, data, 0)
+}
+
+func (a *countingMockAgent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
+	if c, ok := a.counts[ssh.FingerprintSHA256(key)]; ok {
+		c.Add(1)
+	}
+	return a.mockSignerAgent.SignWithFlags(key, data, flags)
+}
+
+func (a *countingMockAgent) SignCount(s ssh.Signer) int64 {
+	if c, ok := a.counts[ssh.FingerprintSHA256(s.PublicKey())]; ok {
+		return c.Load()
+	}
+	return 0
+}
+
+func (a *countingMockAgent) ResetCounts() {
+	for _, c := range a.counts {
+		c.Store(0)
+	}
+}
+
+func startEdgeHTTPAuthServer(t *testing.T, authorized ...ssh.PublicKey) string {
+	t.Helper()
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	room, err := st.CreateRoom(store.KeyString(authorized[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, pk := range authorized[1:] {
+		if _, err := st.EnrollDevice(room.ID, store.KeyString(pk), "dev-"+string(rune('a'+i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eh := edgehttp.New(edgehttp.Config{
+		Mesh:      mesh.New(st),
+		HandleSSH: func(c net.Conn) { _ = c.Close() },
+	}).Handler()
+	srv := httptest.NewServer(http.HandlerFunc(eh.ServeHTTP))
+	t.Cleanup(srv.Close)
+	return "ws" + strings.TrimPrefix(srv.URL, "http")
+}
+
+// TestSSH443HardwareKeyE2EAndDecoyAssertions verifies end-to-end :443 WS auth
+// with a counting mock ssh-agent hosting an authorized hardware key
+// (ecdsa-sha2-nistp256 or synthetic sk-ssh-ed25519@openssh.com with flags=0x01)
+// alongside 2+ unauthorized decoy keys (including a decoy sk-* key):
+//   - Initial dial authenticates and caches the matched fingerprint.
+//   - Subsequent dials call Sign() 0 times on ALL decoy keys.
+//   - Rotating/revoking the cached key on the server falls back cleanly,
+//     authenticates with the new key, updates the cache, and subsequent dials
+//     call Sign() 0 times on old/decoy keys.
+func TestSSH443HardwareKeyE2EAndDecoyAssertions(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name        string
+		makeAuthKey func(t *testing.T) ssh.Signer
+		makeRotKey  func(t *testing.T) ssh.Signer
+	}{
+		{
+			name: "ecdsa_nistp256_authorized_then_rotate_to_sk",
+			makeAuthKey: func(t *testing.T) ssh.Signer {
+				_, s := newTestECDSASigner(t)
+				return s
+			},
+			makeRotKey: func(t *testing.T) ssh.Signer {
+				return newSyntheticSKEd25519Signer(t, 0x01, 42)
+			},
+		},
+		{
+			name: "sk_ed25519_authorized_then_rotate_to_ecdsa",
+			makeAuthKey: func(t *testing.T) ssh.Signer {
+				return newSyntheticSKEd25519Signer(t, 0x01, 7)
+			},
+			makeRotKey: func(t *testing.T) ssh.Signer {
+				_, s := newTestECDSASigner(t)
+				return s
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			stateDir := t.TempDir()
+			home := t.TempDir()
+
+			authKey := tc.makeAuthKey(t)
+			rotKey := tc.makeRotKey(t)
+			_, decoyECDSA := newTestECDSASigner(t)
+			decoySK := newSyntheticSKEd25519Signer(t, 0x01, 99)
+
+			// Place decoys FIRST in the agent to ensure ordering + cache do real work.
+			sock, ag := startCountingMockAgent(t, decoySK, decoyECDSA, authKey, rotKey)
+
+			dialOpts := DialOptions{
+				Relay:    "tunn.sh",
+				StateDir: stateDir,
+				SignerOptions: &CallerSignerOptions{
+					UserHome: func() (string, error) { return home, nil },
+					Getenv:   func(string) string { return "" },
+					RunSSHG: func(_ context.Context, _ []string, _ string) ([]byte, error) {
+						return []byte("identityagent " + sock + "\n"), nil
+					},
+				},
+			}
+
+			wsURL1 := startEdgeHTTPAuthServer(t, authKey.PublicKey())
+
+			// 1. First dial succeeds and caches authKey fingerprint.
+			conn, err := DialWithOptions(ctx, wsURL1, dialOpts)
+			if err != nil {
+				t.Fatalf("first DialWithOptions: %v", err)
+			}
+			_ = conn.Close()
+			authFP := ssh.FingerprintSHA256(authKey.PublicKey())
+			if got := LoadCachedCallerFP(stateDir, "tunn.sh"); got != authFP {
+				t.Fatalf("cached FP after dial 1 = %q, want %q", got, authFP)
+			}
+
+			// 2. Subsequent dial hits cached authKey directly: 0 Sign() calls on ALL decoys!
+			ag.ResetCounts()
+			conn, err = DialWithOptions(ctx, wsURL1, dialOpts)
+			if err != nil {
+				t.Fatalf("cached DialWithOptions: %v", err)
+			}
+			_ = conn.Close()
+			if got := ag.SignCount(authKey); got != 1 {
+				t.Fatalf("cached dial authKey Sign() = %d, want 1", got)
+			}
+			for label, decoy := range map[string]ssh.Signer{
+				"decoyECDSA": decoyECDSA,
+				"decoySK":    decoySK,
+				"rotKey":     rotKey,
+			} {
+				if got := ag.SignCount(decoy); got != 0 {
+					t.Fatalf("cached dial %s Sign() = %d, want 0", label, got)
+				}
+			}
+
+			// 3. Server revokes/rotates authKey -> rotKey: dial recovers cleanly and updates cache.
+			wsURL2 := startEdgeHTTPAuthServer(t, rotKey.PublicKey())
+			ag.ResetCounts()
+			conn, err = DialWithOptions(ctx, wsURL2, dialOpts)
+			if err != nil {
+				t.Fatalf("rotated DialWithOptions: %v", err)
+			}
+			_ = conn.Close()
+			rotFP := ssh.FingerprintSHA256(rotKey.PublicKey())
+			if got := LoadCachedCallerFP(stateDir, "tunn.sh"); got != rotFP {
+				t.Fatalf("cached FP after rotation = %q, want %q", got, rotFP)
+			}
+
+			// 4. Subsequent dial after rotation calls Sign() 0 times on revoked authKey and all decoys.
+			ag.ResetCounts()
+			conn, err = DialWithOptions(ctx, wsURL2, dialOpts)
+			if err != nil {
+				t.Fatalf("post-rotation cached DialWithOptions: %v", err)
+			}
+			_ = conn.Close()
+			if got := ag.SignCount(rotKey); got != 1 {
+				t.Fatalf("post-rotation cached dial rotKey Sign() = %d, want 1", got)
+			}
+			for label, decoy := range map[string]ssh.Signer{
+				"revokedAuthKey": authKey,
+				"decoyECDSA":     decoyECDSA,
+				"decoySK":        decoySK,
+			} {
+				if got := ag.SignCount(decoy); got != 0 {
+					t.Fatalf("post-rotation cached dial %s Sign() = %d, want 0", label, got)
+				}
+			}
+		})
+	}
+}

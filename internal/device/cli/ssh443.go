@@ -24,12 +24,13 @@ const (
 
 // RelayHostConfig configures DialRelayHost.
 type RelayHostConfig struct {
-	Relay  string
-	Target string
-	Port   string
-	SSH    []string
-	Stdin  io.Reader
-	Stdout io.Writer
+	Relay     string
+	Target    string
+	Port      string
+	SSH       []string
+	Stdin     io.Reader
+	Stdout    io.Writer
+	TouchHint io.Writer
 
 	// dialTCP overrides the direct TCP :22 dialer in tests (nil uses net.Dialer).
 	dialTCP func(ctx context.Context, addr string) (net.Conn, error)
@@ -45,6 +46,7 @@ type SSH443AutoConfig struct {
 	SSH        []string
 	Stdin      io.Reader
 	Stdout     io.Writer
+	TouchHint  io.Writer
 
 	// Test seams (nil uses production dialers).
 	dialTCP func(ctx context.Context, addr string) (net.Conn, error)
@@ -144,6 +146,7 @@ func ProxySSH443Auto(ctx context.Context, cfg SSH443AutoConfig) error {
 			SSH:            cfg.SSH,
 			Identities:     explicitIDs,
 			HintIdentities: hintIDs,
+			TouchHint:      cfg.TouchHint,
 		})
 	}
 	conn, usedWS, err := ssh443.DialSSH443AutoResult(ctx, dialTCP, dialWS)
@@ -250,6 +253,7 @@ func DialRelayHost(ctx context.Context, cfg RelayHostConfig) error {
 			SSH:            cfg.SSH,
 			Identities:     explicitIDs,
 			HintIdentities: hintIDs,
+			TouchHint:      cfg.TouchHint,
 		})
 	}
 

@@ -214,6 +214,9 @@ type DialResult struct {
 	RemoteIP      netip.Addr
 	RTT           time.Duration
 	HandshakeLost uint64
+	// AuthFP optionally records the SHA-256 SSH public-key fingerprint that
+	// authenticated the exit session, forwarded to ClientConfig.OnAuthSuccess.
+	AuthFP string
 }
 
 // DialFunc establishes an authenticated exit session to node.
@@ -280,6 +283,10 @@ type ClientConfig struct {
 	ReapInterval time.Duration
 	// Now optionally overrides time.Now (for tests).
 	Now func() time.Time
+	// OnAuthSuccess is optionally invoked outside c.mu when an exit dial
+	// authenticates with a non-empty DialResult.AuthFP (e.g. to persist the
+	// matched caller key fingerprint for subsequent 1-key fast-path reconnects).
+	OnAuthSuccess func(fp string)
 	// OnStatusChange is called outside c.mu whenever (node.Name, status) changes.
 	OnStatusChange func(node ExitNode, status Status)
 	// Log receives optional diagnostic lines; nil discards them.
