@@ -578,7 +578,8 @@ data class BridgePushAlertDismissEvent (
 data class BridgeSharedPushKeychain (
   val x25519Priv: String,
   val roomId: String,
-  val nodes: Map<String, String>
+  val nodes: Map<String, String>,
+  val hwKeyId: String? = null
 )
  {
   companion object {
@@ -586,7 +587,8 @@ data class BridgeSharedPushKeychain (
       val x25519Priv = pigeonVar_list[0] as String
       val roomId = pigeonVar_list[1] as String
       val nodes = pigeonVar_list[2] as Map<String, String>
-      return BridgeSharedPushKeychain(x25519Priv, roomId, nodes)
+      val hwKeyId = pigeonVar_list[3] as String?
+      return BridgeSharedPushKeychain(x25519Priv, roomId, nodes, hwKeyId)
     }
   }
   fun toList(): List<Any?> {
@@ -594,6 +596,7 @@ data class BridgeSharedPushKeychain (
       x25519Priv,
       roomId,
       nodes,
+      hwKeyId,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -604,7 +607,7 @@ data class BridgeSharedPushKeychain (
       return true
     }
     val other = other as BridgeSharedPushKeychain
-    return PushBridgePigeonUtils.deepEquals(this.x25519Priv, other.x25519Priv) && PushBridgePigeonUtils.deepEquals(this.roomId, other.roomId) && PushBridgePigeonUtils.deepEquals(this.nodes, other.nodes)
+    return PushBridgePigeonUtils.deepEquals(this.x25519Priv, other.x25519Priv) && PushBridgePigeonUtils.deepEquals(this.roomId, other.roomId) && PushBridgePigeonUtils.deepEquals(this.nodes, other.nodes) && PushBridgePigeonUtils.deepEquals(this.hwKeyId, other.hwKeyId)
   }
 
   override fun hashCode(): Int {
@@ -612,10 +615,11 @@ data class BridgeSharedPushKeychain (
     result = 31 * result + PushBridgePigeonUtils.deepHash(this.x25519Priv)
     result = 31 * result + PushBridgePigeonUtils.deepHash(this.roomId)
     result = 31 * result + PushBridgePigeonUtils.deepHash(this.nodes)
+    result = 31 * result + PushBridgePigeonUtils.deepHash(this.hwKeyId)
     return result
   }
   override fun toString(): String {
-    return "BridgeSharedPushKeychain(x25519Priv=$x25519Priv, roomId=$roomId, nodes=$nodes)"
+    return "BridgeSharedPushKeychain(x25519Priv=$x25519Priv, roomId=$roomId, nodes=$nodes, hwKeyId=$hwKeyId)"
   }
 }
 

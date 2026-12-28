@@ -21,6 +21,7 @@ class MainActivity : FlutterFragmentActivity() {
     private val feedbackBridge: TunnFeedbackBridge by lazy { TunnFeedbackBridge(this) }
     private val shareBridge: TunnShareBridge by lazy { TunnShareBridge(this) }
     private val vpnBridge: TunnVpnBridge by lazy { TunnVpnBridge(this) }
+    private val keyBridge: TunnKeyBridge by lazy { TunnKeyBridge() }
     private var privacyOverlay: View? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -45,6 +46,7 @@ class MainActivity : FlutterFragmentActivity() {
         networkPathMonitor.register(flutterEngine)
         feedbackBridge.register(flutterEngine)
         vpnBridge.register(flutterEngine)
+        keyBridge.register(flutterEngine)
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
@@ -52,6 +54,7 @@ class MainActivity : FlutterFragmentActivity() {
         TunnBrowserViewPoolHostApi.setUp(messenger, null)
         TunnBrowserViewPool.detach()
         TunnExternalUrlHostApi.setUp(messenger, null)
+        keyBridge.detach()
         vpnBridge.detach()
         feedbackBridge.detach()
         networkPathMonitor.detach()

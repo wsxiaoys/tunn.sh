@@ -4,6 +4,7 @@ import FlutterMacOS
 class MainFlutterWindow: NSWindow {
   private let networkPathMonitor = TunnNetworkPathMonitor()
   private let externalUrlBridge = TunnExternalUrlBridge()
+  private let keyBridge = TunnKeyBridge()
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -17,6 +18,8 @@ class MainFlutterWindow: NSWindow {
       binaryMessenger: flutterViewController.engine.binaryMessenger,
       api: externalUrlBridge
     )
+    keyBridge.register(binaryMessenger: flutterViewController.engine.binaryMessenger)
+    TunnHardwareLibtunnCallbacks.register()
 
     super.awakeFromNib()
   }
