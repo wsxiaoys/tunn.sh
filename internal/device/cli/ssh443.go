@@ -129,19 +129,26 @@ func ProxySSH443Auto(ctx context.Context, cfg SSH443AutoConfig) error {
 		return d.DialContext(dctx, "tcp", addr)
 	}
 	dialWS := func(dctx context.Context) (net.Conn, error) {
-		ids := append([]string(nil), cfg.Identities...)
+		explicitIDs := append([]string(nil), cfg.Identities...)
 		for _, id := range ssh443.IdentityFlags(cfg.SSH) {
-			if !slices.Contains(ids, id) {
-				ids = append(ids, id)
+			if !slices.Contains(explicitIDs, id) {
+				explicitIDs = append(explicitIDs, id)
 			}
 		}
-		if id := resolveSSHIdentity(cfg.SSH, idHost, targetPort); id != "" && !slices.Contains(ids, id) {
-			ids = append(ids, id)
+		var hintIDs []string
+		if id := resolveSSHIdentity(cfg.SSH, idHost, targetPort); id != "" && !slices.Contains(explicitIDs, id) {
+			hintIDs = append(hintIDs, id)
 		}
 		if cfg.dialWS != nil {
+			ids := append(append([]string(nil), explicitIDs...), hintIDs...)
 			return cfg.dialWS(dctx, cfg.WSURL, ids)
 		}
-		return ssh443.DialWithIdentities(dctx, cfg.WSURL, ids)
+		return ssh443.DialWithOptions(dctx, cfg.WSURL, ssh443.DialOptions{
+			Relay:          cfg.Relay,
+			SSH:            cfg.SSH,
+			Identities:     explicitIDs,
+			HintIdentities: hintIDs,
+		})
 	}
 	conn, err := ssh443.DialSSH443Auto(ctx, dialTCP, dialWS)
 	if err != nil {
@@ -230,11 +237,17 @@ func DialRelayHost(ctx context.Context, cfg RelayHostConfig) error {
 		return d.DialContext(dctx, "tcp", addr)
 	}
 	dialWS := func(dctx context.Context) (net.Conn, error) {
-		ids := ssh443.IdentityFlags(cfg.SSH)
-		if id := resolveSSHIdentity(cfg.SSH, relayHost, targetPort); id != "" && !slices.Contains(ids, id) {
-			ids = append(ids, id)
+		explicitIDs := ssh443.IdentityFlags(cfg.SSH)
+		var hintIDs []string
+		if id := resolveSSHIdentity(cfg.SSH, relayHost, targetPort); id != "" && !slices.Contains(explicitIDs, id) {
+			hintIDs = append(hintIDs, id)
 		}
-		return ssh443.DialWithIdentities(dctx, wsURL, ids)
+		return ssh443.DialWithOptions(dctx, wsURL, ssh443.DialOptions{
+			Relay:          cfg.Relay,
+			SSH:            cfg.SSH,
+			Identities:     explicitIDs,
+			HintIdentities: hintIDs,
+		})
 	}
 
 	var (

@@ -2,11 +2,15 @@ package edgehttp
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"encoding/base64"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -61,6 +65,102 @@ func rsaSigner(t *testing.T) gossh.Signer {
 	return s
 }
 
+// ecdsaP256Signer returns a fresh ECDSA P-256 SSH signer (Secretive / TPM).
+func ecdsaP256Signer(t *testing.T) gossh.Signer {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := gossh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+type testSKSigner struct {
+	pub     gossh.PublicKey
+	edPriv  ed25519.PrivateKey
+	ecPriv  *ecdsa.PrivateKey
+	app     string
+	flags   byte
+	counter uint32
+}
+
+func skEd25519Signer(t *testing.T, flags byte, counter uint32) *testSKSigner {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const app = "ssh:"
+	wire := gossh.Marshal(struct {
+		Name        string
+		KeyBytes    []byte
+		Application string
+	}{gossh.KeyAlgoSKED25519, []byte(pub), app})
+	sshPub, err := gossh.ParsePublicKey(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &testSKSigner{pub: sshPub, edPriv: priv, app: app, flags: flags, counter: counter}
+}
+
+func skECDSAP256Signer(t *testing.T, flags byte, counter uint32) *testSKSigner {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const app = "ssh:"
+	wire := gossh.Marshal(struct {
+		Name        string
+		ID          string
+		Key         []byte
+		Application string
+	}{gossh.KeyAlgoSKECDSA256, "nistp256", elliptic.Marshal(elliptic.P256(), priv.PublicKey.X, priv.PublicKey.Y), app})
+	sshPub, err := gossh.ParsePublicKey(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &testSKSigner{pub: sshPub, ecPriv: priv, app: app, flags: flags, counter: counter}
+}
+
+func (s *testSKSigner) PublicKey() gossh.PublicKey { return s.pub }
+
+func (s *testSKSigner) Sign(r io.Reader, data []byte) (*gossh.Signature, error) {
+	appDigest := sha256.Sum256([]byte(s.app))
+	dataDigest := sha256.Sum256(data)
+	original := gossh.Marshal(struct {
+		AppDigest  []byte `ssh:"rest"`
+		Flags      byte
+		Counter    uint32
+		DataDigest []byte `ssh:"rest"`
+	}{appDigest[:], s.flags, s.counter, dataDigest[:]})
+	rest := gossh.Marshal(struct {
+		Flags   byte
+		Counter uint32
+	}{s.flags, s.counter})
+	if s.edPriv != nil {
+		return &gossh.Signature{
+			Format: gossh.KeyAlgoSKED25519,
+			Blob:   ed25519.Sign(s.edPriv, original),
+			Rest:   rest,
+		}, nil
+	}
+	digest := sha256.Sum256(original)
+	rv, sv, err := ecdsa.Sign(r, s.ecPriv, digest[:])
+	if err != nil {
+		return nil, err
+	}
+	return &gossh.Signature{
+		Format: gossh.KeyAlgoSKECDSA256,
+		Blob:   gossh.Marshal(struct{ R, S *big.Int }{rv, sv}),
+		Rest:   rest,
+	}, nil
+}
+
 // upgradeRequest is a GET / WebSocket upgrade as the root handler sees it.
 func upgradeRequest() *http.Request {
 	r := httptest.NewRequest(http.MethodGet, "https://tunn.sh/", nil)
@@ -88,6 +188,22 @@ func TestSSHUpgradeAuth(t *testing.T) {
 	}
 	rsaMember := rsaSigner(t)
 	if _, err := st.AddNode(room.ID, store.KeyString(rsaMember.PublicKey()), "rsa-laptop"); err != nil {
+		t.Fatal(err)
+	}
+	ecdsaMember := ecdsaP256Signer(t)
+	if _, err := st.AddNode(room.ID, store.KeyString(ecdsaMember.PublicKey()), "secretive-mac"); err != nil {
+		t.Fatal(err)
+	}
+	skEdUP := skEd25519Signer(t, 0x01, 100)
+	skEdNoUP := *skEdUP
+	skEdNoUP.flags = 0x00
+	if _, err := st.AddNode(room.ID, store.KeyString(skEdUP.PublicKey()), "yubikey-ed"); err != nil {
+		t.Fatal(err)
+	}
+	skECUP := skECDSAP256Signer(t, 0x01, 200)
+	skECNoUP := *skECUP
+	skECNoUP.flags = 0x00
+	if _, err := st.AddNode(room.ID, store.KeyString(skECUP.PublicKey()), "yubikey-ec"); err != nil {
 		t.Fatal(err)
 	}
 	device := signer(t)
@@ -118,6 +234,11 @@ func TestSSHUpgradeAuth(t *testing.T) {
 		{"admin key", signed(admin, ts(0)), true},
 		{"node key", signed(node, ts(0)), true},
 		{"rsa key", signed(rsaMember, ts(0)), true},
+		{"ecdsa-sha2-nistp256 key (Secretive/TPM)", signed(ecdsaMember, ts(0)), true},
+		{"sk-ssh-ed25519 flags=0x01 (UP set)", signed(skEdUP, ts(0)), true},
+		{"sk-ssh-ed25519 flags=0x00 (UP missing)", signed(&skEdNoUP, ts(0)), false},
+		{"sk-ecdsa-sha2-nistp256 flags=0x01 (UP set)", signed(skECUP, ts(0)), true},
+		{"sk-ecdsa-sha2-nistp256 flags=0x00 (UP missing)", signed(&skECNoUP, ts(0)), false},
 		{"rsa-sha2-256 key", func() *http.Request {
 			r := upgradeRequest()
 			as, ok := rsaMember.(gossh.AlgorithmSigner)
