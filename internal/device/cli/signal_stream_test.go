@@ -221,7 +221,7 @@ func TestCLISignalStreamUpstreamEOFMidStream(t *testing.T) {
 
 func TestResolveCachesCallerFP(t *testing.T) {
 	stateDir := t.TempDir()
-	rtDir := t.TempDir()
+	rtDir := shortTempDir(t, "sigrt")
 	tr := &Transport{
 		relay:    "tunn.sh",
 		target:   "gpu.tunn",

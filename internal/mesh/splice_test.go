@@ -535,7 +535,9 @@ func connectPunchNode(t *testing.T, m *Mesh, key, edgeID string) *fakeNode {
 // strictly below 1.6×RTT, so writing the payload after ReadResult — the old,
 // two-RTT shape — fails this test deterministically.
 func TestOpenWithPayloadSavesSpliceRoundTrip(t *testing.T) {
-	t.Parallel()
+	// Not t.Parallel(): asserts a strict wall-clock RTT budget (< 1.6×RTT = 320ms);
+	// running alongside 130+ parallel -race mesh tests can starve goroutine
+	// scheduling on 3-vCPU CI runners and push open+reply past 320ms.
 	const delay = 100 * time.Millisecond
 	const rtt = 2 * delay
 
@@ -561,10 +563,14 @@ func TestOpenWithPayloadSavesSpliceRoundTrip(t *testing.T) {
 	l := *tg.lease
 	l.EdgeAddr = slowLink(t, b.addr, delay)
 	tg.lease = &l
-	// Warm the inter-edge session (dial + hello) outside the measurement, so the
-	// timing is the splice's own round trip and not the first-connect handshake.
+	// Warm the inter-edge session (dial + hello) and b's live store cache
+	// outside the measurement, so the timing is the splice's own round trip
+	// and not the first-connect handshake or a cold Redis lookup.
 	if _, err := a.m.peers.Session(context.Background(), l.EdgeAddr); err != nil {
 		t.Fatalf("warm inter-edge session: %v", err)
+	}
+	if _, ok, err := b.m.Store.Lookup(f.admin); err != nil || !ok {
+		t.Fatalf("warm b store cache: ok=%v err=%v", ok, err)
 	}
 
 	start := time.Now()
