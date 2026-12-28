@@ -26,16 +26,18 @@ import (
 // upgrade, the session carries on over the direct leg, and the command runs to
 // completion with intact output.
 func TestUpgradeRelayToDirect(t *testing.T) {
+	t.Parallel()
 	m := newDirectMesh(t, server.Config{})
 	m.startNode()
 
-	t.Setenv("TUNN_DEBUG", "1")
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "relay-pids")
 	switchFile := filepath.Join(dir, "use-real-punch")
 	home := m.resumeCallerHome(t, switchFile, pidFile)
 
-	run := m.startSSH(home, "gpu.tunn", "sh -c 'echo A; sleep 4; echo B'")
+	run := m.startInteractiveSSH(home, "gpu.tunn", "sh -c 'echo A; cat'", []string{
+		"TUNN_DEBUG=1",
+	})
 
 	// The session must open on the relay first: the punch answers with an
 	// unreachable candidate, so a `ssh -W` relay child is spawned.
@@ -54,6 +56,15 @@ func TestUpgradeRelayToDirect(t *testing.T) {
 	waitCond(t, 25*time.Second, "background upgrade relay → direct", func() bool {
 		return strings.Contains(run.errb.String(), "upgraded relay → direct")
 	})
+
+	// Confirm the upgraded direct leg carries traffic cleanly, then close stdin.
+	if _, err := run.stdin.WriteString("B\n"); err != nil {
+		t.Fatalf("write marker B: %v", err)
+	}
+	waitCond(t, 15*time.Second, "marker B echoed over upgraded direct leg", func() bool {
+		return strings.Contains(run.out.String(), "B\n")
+	})
+	_ = run.stdin.Close()
 
 	res := run.wait(t)
 	if res.code != 0 || !strings.Contains(res.stdout, "A") || !strings.Contains(res.stdout, "B") {

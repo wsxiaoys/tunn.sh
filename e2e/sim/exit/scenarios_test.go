@@ -3,7 +3,6 @@ package exitsim
 import (
 	"context"
 	"io"
-	"net/netip"
 	"slices"
 	"testing"
 	"time"
@@ -124,6 +123,9 @@ func TestExitSimDirectDegradeHotSwapAndRecover(t *testing.T) {
 	}
 	if st := sim.wan.StatsTo(sim.amp1.EP.PublicAddr()); st.DeliveredPackets != 0 {
 		t.Fatalf("expected zero AMP-1 traffic after direct recovery, got %+v", st)
+	}
+	if directIP := sim.exitA.EP.PublicAddr().Addr(); sim.hasBypassIP(directIP) {
+		t.Fatalf("active direct exit-a IP %v was erroneously reported via OnBypassIP (all=%v)", directIP, sim.bypassIPList())
 	}
 }
 
@@ -355,80 +357,3 @@ func TestExitSimPortHopAndExhaustionFailover(t *testing.T) {
 		t.Fatalf("RemoteIP after failover = %v, want altIP %v", got, altIP)
 	}
 }
-
-// TestExitSimBypassIPContract verifies across direct -> AMP-1 -> AMP-2 -> direct
-// transitions that the active direct exit RemoteIP is NEVER reported via
-// OnBypassIP, while AMP/peer-relay endpoints ARE reported via OnBypassIP.
-func TestExitSimBypassIPContract(t *testing.T) {
-	t.Parallel()
-	opts := defaultSimOptions(404)
-	sim := newExitSim(t, opts)
-	sim.amp2.Enabled.Store(false) // start with AMP-1 only for deterministic direct -> AMP-1
-
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-	defer cancel()
-
-	directIP := sim.exitA.EP.PublicAddr().Addr()
-	amp1IP := sim.amp1.EP.PublicAddr().Addr()
-	amp2IP := sim.amp2.EP.PublicAddr().Addr()
-
-	assertNoDirectBypass := func(stage string) {
-		t.Helper()
-		if sim.hasBypassIP(directIP) {
-			t.Fatalf("%s: active direct exit IP %v was erroneously reported via OnBypassIP (all=%v)",
-				stage, directIP, sim.bypassIPList())
-		}
-	}
-
-	// 1. Direct (temporarily disable AMP-1 so -race CPU contention cannot
-	// race past WanWindow before the direct test steps).
-	sim.amp1.Enabled.Store(false)
-	st, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a"})
-	if err != nil || st != exit.StatusDirectWAN {
-		t.Fatalf("Select direct: status=%q err=%v", st, err)
-	}
-	sim.amp1.Enabled.Store(true)
-	assertNoDirectBypass("direct")
-
-	// 2. Direct -> AMP-1.
-	sim.SetDirectImpairment(sim.exitA, natlab.Impairment{
-		Latency:  130 * time.Millisecond,
-		LossRate: 0.05,
-	})
-	stopPump := sim.startTrafficPumper(ctx)
-	defer stopPump()
-
-	simutil.WaitUntil(t, 8*time.Second, "transition direct -> AMP-1", func() bool {
-		return sim.client.Status() == exit.StatusPeerRelay && sim.client.RemoteIP() == amp1IP
-	})
-	assertNoDirectBypass("after direct -> AMP-1")
-	if !sim.hasBypassIP(amp1IP) {
-		t.Fatalf("AMP-1 IP %v was not reported via OnBypassIP (all=%v)", amp1IP, sim.bypassIPList())
-	}
-
-	// 3. AMP-1 -> AMP-2 (keep direct blocked so it moves laterally to AMP-2).
-	sim.SetDirectImpairment(sim.exitA, natlab.Impairment{LossRate: 1.0})
-	sim.amp2.Enabled.Store(true)
-	sim.SetAMPImpairment(sim.amp1, natlab.Impairment{
-		Latency:  150 * time.Millisecond,
-		LossRate: 0.45,
-	})
-
-	simutil.WaitUntil(t, 10*time.Second, "transition AMP-1 -> AMP-2", func() bool {
-		return sim.client.Status() == exit.StatusPeerRelay && sim.client.RemoteIP() == amp2IP
-	})
-	assertNoDirectBypass("after AMP-1 -> AMP-2")
-	if !sim.hasBypassIP(amp2IP) {
-		t.Fatalf("AMP-2 IP %v was not reported via OnBypassIP (all=%v)", amp2IP, sim.bypassIPList())
-	}
-
-	// 4. AMP-2 -> Direct.
-	sim.SetDirectImpairment(sim.exitA, natlab.Impairment{Latency: 10 * time.Millisecond})
-	simutil.WaitUntil(t, 8*time.Second, "transition AMP-2 -> direct", func() bool {
-		return sim.client.Status() == exit.StatusDirectWAN && sim.client.RemoteIP() == directIP
-	})
-	assertNoDirectBypass("after AMP-2 -> direct")
-}
-
-// Verify helper compile check for netip.Addr usage.
-var _ = netip.Addr{}

@@ -609,10 +609,9 @@ type linkSim struct {
 
 	mu           sync.Mutex
 	targetNAT    natlab.NATKind
-	routes       []link.Route
+	routes       *simutil.RouteTracker
 	linkStates   []bool
 	reconnects   []link.ReconnectStatus
-	routeNotify  chan struct{}
 	relaySignals []relaySignalRecord
 }
 
@@ -630,7 +629,7 @@ func newLinkSim(t *testing.T, opts simOptions) *linkSim {
 		targetNAT:   opts.targetNAT,
 		probeCh:     make(chan struct{}, 16),
 		netChangeCh: make(chan link.NetChange, 16),
-		routeNotify: make(chan struct{}, 64),
+		routes:      simutil.NewRouteTracker(),
 	}
 	s.nextVNI.Store(0x2000)
 
@@ -812,15 +811,7 @@ func (s *linkSim) Dial(ctx context.Context) (net.Conn, error) {
 			var once sync.Once
 			return out, func() { once.Do(func() { close(done) }) }
 		},
-		OnRoute: func(rt link.Route) {
-			s.mu.Lock()
-			s.routes = append(s.routes, rt)
-			s.mu.Unlock()
-			select {
-			case s.routeNotify <- struct{}{}:
-			default:
-			}
-		},
+		OnRoute: s.routes.Record,
 		OnLink: func(up bool) {
 			s.mu.Lock()
 			s.linkStates = append(s.linkStates, up)
@@ -1030,26 +1021,9 @@ func (s *linkSim) RelaySignals() []relaySignalRecord {
 	return slices.Clone(s.relaySignals)
 }
 
-func (s *linkSim) RouteHistory() []link.Route {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return slices.Clone(s.routes)
-}
-
-func (s *linkSim) CurrentRoute() link.Route {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.routes) == 0 {
-		return link.Route{}
-	}
-	return s.routes[len(s.routes)-1]
-}
-
-func (s *linkSim) RouteCount() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.routes)
-}
+func (s *linkSim) RouteHistory() []link.Route { return s.routes.History() }
+func (s *linkSim) CurrentRoute() link.Route   { return s.routes.Current() }
+func (s *linkSim) RouteCount() int            { return s.routes.Count() }
 
 func (s *linkSim) LinkStateHistory() []bool {
 	s.mu.Lock()
@@ -1103,46 +1077,12 @@ func (s *linkSim) WaitForLinkState(afterIdx int, want bool, timeout time.Duratio
 }
 
 func (s *linkSim) WaitForRoute(timeout time.Duration, afterIdx int, wantKinds ...string) (link.Route, bool) {
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
-	for {
-		s.mu.Lock()
-		for i := afterIdx; i < len(s.routes); i++ {
-			rt := s.routes[i]
-			if slices.Contains(wantKinds, rt.Kind) {
-				s.mu.Unlock()
-				return rt, true
-			}
-		}
-		s.mu.Unlock()
-		select {
-		case <-s.routeNotify:
-		case <-deadline.C:
-			return link.Route{}, false
-		}
-	}
+	return s.routes.WaitFor(timeout, afterIdx, wantKinds...)
 }
 
 // WaitForCurrentRoute waits until the most recent route's Kind is one of wantKinds.
 func (s *linkSim) WaitForCurrentRoute(timeout time.Duration, wantKinds ...string) (link.Route, bool) {
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
-	for {
-		s.mu.Lock()
-		if len(s.routes) > 0 {
-			cur := s.routes[len(s.routes)-1]
-			if slices.Contains(wantKinds, cur.Kind) {
-				s.mu.Unlock()
-				return cur, true
-			}
-		}
-		s.mu.Unlock()
-		select {
-		case <-s.routeNotify:
-		case <-deadline.C:
-			return link.Route{}, false
-		}
-	}
+	return s.routes.WaitForCurrent(timeout, wantKinds...)
 }
 
 func (s *linkSim) ClientStatsTo(dst netip.AddrPort) natlab.FlowStats {

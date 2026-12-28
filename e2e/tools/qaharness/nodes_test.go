@@ -24,6 +24,7 @@ func envToMap(env []string) map[string]string {
 }
 
 func TestManagedNodeEnvIsolation(t *testing.T) {
+	t.Parallel()
 	baseEnv := []string{
 		"PATH=/usr/local/bin:/usr/bin",
 		"HOME=/host/home",

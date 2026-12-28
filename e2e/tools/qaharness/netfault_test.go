@@ -38,6 +38,7 @@ func startEchoServer(t *testing.T) string {
 }
 
 func TestNetFaultCleanAndSlowAndDrop(t *testing.T) {
+	t.Parallel()
 	echoAddr := startEchoServer(t)
 	logPath := filepath.Join(t.TempDir(), "netfault.jsonl")
 
@@ -132,6 +133,7 @@ func TestNetFaultCleanAndSlowAndDrop(t *testing.T) {
 }
 
 func TestNetFaultTCPBlackholeExistingConns(t *testing.T) {
+	t.Parallel()
 	echoAddr := startEchoServer(t)
 	logPath := filepath.Join(t.TempDir(), "netfault.jsonl")
 
@@ -242,6 +244,7 @@ func TestNetFaultTCPBlackholeExistingConns(t *testing.T) {
 }
 
 func TestNetFaultImpairRateLimitAndClearOnProfile(t *testing.T) {
+	t.Parallel()
 	echoAddr := startEchoServer(t)
 	logPath := filepath.Join(t.TempDir(), "netfault.jsonl")
 
@@ -341,6 +344,7 @@ func TestNetFaultImpairRateLimitAndClearOnProfile(t *testing.T) {
 }
 
 func TestNetFaultDropWithRST(t *testing.T) {
+	t.Parallel()
 	echoAddr := startEchoServer(t)
 	logPath := filepath.Join(t.TempDir(), "netfault.jsonl")
 

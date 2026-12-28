@@ -10,7 +10,6 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,382 +17,14 @@ import (
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
-	wgtun "golang.zx2c4.com/wireguard/tun"
-	"gvisor.dev/gvisor/pkg/buffer"
-	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
-	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
-	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
-	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
-	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
-	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 
+	"tunn.sh/e2e/sim/simutil"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/exitroute"
 	"tunn.sh/internal/server"
 	"tunn.sh/internal/tnet"
 	"tunn.sh/internal/tun"
 )
-
-type e2eSyncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *e2eSyncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *e2eSyncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-// e2ePipeTUN is an in-memory wireguard-go tun.Device bridged to a gVisor
-// channel.Endpoint so e2e tests can drive a real tun.Engine without OS utun
-// privileges.
-type e2ePipeTUN struct {
-	rxCh      chan []byte
-	txCh      chan []byte
-	events    chan wgtun.Event
-	mtu       int
-	closeOnce sync.Once
-	closed    chan struct{}
-}
-
-func newE2EPipeTUN(mtu int) *e2ePipeTUN {
-	return &e2ePipeTUN{
-		rxCh:   make(chan []byte, 256),
-		txCh:   make(chan []byte, 256),
-		events: make(chan wgtun.Event, 1),
-		mtu:    mtu,
-		closed: make(chan struct{}),
-	}
-}
-
-func (p *e2ePipeTUN) File() *os.File { return nil }
-
-func (p *e2ePipeTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
-	select {
-	case <-p.closed:
-		return 0, os.ErrClosed
-	case pkt := <-p.rxCh:
-		n := copy(bufs[0][offset:], pkt)
-		sizes[0] = n
-		return 1, nil
-	}
-}
-
-func (p *e2ePipeTUN) Write(bufs [][]byte, offset int) (int, error) {
-	written := 0
-	for _, b := range bufs {
-		if offset > len(b) {
-			continue
-		}
-		cp := make([]byte, len(b)-offset)
-		copy(cp, b[offset:])
-		select {
-		case <-p.closed:
-			return written, os.ErrClosed
-		case p.txCh <- cp:
-			written++
-		}
-	}
-	return written, nil
-}
-
-func (p *e2ePipeTUN) MTU() (int, error)          { return p.mtu, nil }
-func (p *e2ePipeTUN) Name() (string, error)      { return "e2e-pipe-tun", nil }
-func (p *e2ePipeTUN) Events() <-chan wgtun.Event { return p.events }
-func (p *e2ePipeTUN) BatchSize() int             { return 1 }
-
-func (p *e2ePipeTUN) Close() error {
-	p.closeOnce.Do(func() {
-		close(p.closed)
-		close(p.events)
-	})
-	return nil
-}
-
-// e2eTUNClientStack wraps a client-side gVisor stack connected via a
-// channel.Endpoint to an e2ePipeTUN feeding tun.Engine.
-type e2eTUNClientStack struct {
-	stack  *stack.Stack
-	ep     *channel.Endpoint
-	dev    *e2ePipeTUN
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
-
-	closeOnce sync.Once
-}
-
-func newE2ETUNClientStack(t *testing.T, dev *e2ePipeTUN, mtu int) *e2eTUNClientStack {
-	t.Helper()
-
-	s := stack.New(stack.Options{
-		NetworkProtocols: []stack.NetworkProtocolFactory{
-			ipv4.NewProtocolWithOptions(ipv4.Options{
-				AllowExternalLoopbackTraffic: true,
-			}),
-			ipv6.NewProtocolWithOptions(ipv6.Options{
-				AllowExternalLoopbackTraffic: true,
-			}),
-		},
-		TransportProtocols: []stack.TransportProtocolFactory{
-			tcp.NewProtocol,
-			udp.NewProtocol,
-		},
-	})
-
-	ep := channel.New(256, uint32(mtu), "")
-	if err := s.CreateNIC(1, ep); err != nil {
-		s.Close()
-		t.Fatalf("client CreateNIC: %s", err)
-	}
-	if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{
-		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: netip.MustParsePrefix("10.0.0.2/24"),
-	}, stack.AddressProperties{}); err != nil {
-		s.Close()
-		t.Fatalf("client AddProtocolAddress v4: %s", err)
-	}
-	if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{
-		Protocol:          ipv6.ProtocolNumber,
-		AddressWithPrefix: netip.MustParsePrefix("fd00::2/64"),
-	}, stack.AddressProperties{}); err != nil {
-		s.Close()
-		t.Fatalf("client AddProtocolAddress v6: %s", err)
-	}
-	s.SetRouteTable([]tcpip.Route{
-		{Destination: header.IPv4EmptySubnet, NIC: 1},
-		{Destination: header.IPv6EmptySubnet, NIC: 1},
-	})
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cs := &e2eTUNClientStack{
-		stack:  s,
-		ep:     ep,
-		dev:    dev,
-		cancel: cancel,
-	}
-
-	// Client stack -> tun.Engine
-	cs.wg.Add(1)
-	go func() {
-		defer cs.wg.Done()
-		for {
-			pkt := ep.ReadContext(ctx)
-			if pkt == nil {
-				return
-			}
-			raw := make([]byte, 0, pkt.Size())
-			for _, slice := range pkt.AsSlices() {
-				raw = append(raw, slice...)
-			}
-			pkt.DecRef()
-			if len(raw) == 0 {
-				continue
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-dev.closed:
-				return
-			case dev.rxCh <- raw:
-			}
-		}
-	}()
-
-	// tun.Engine -> Client stack
-	cs.wg.Add(1)
-	go func() {
-		defer cs.wg.Done()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-dev.closed:
-				return
-			case raw := <-dev.txCh:
-				if len(raw) == 0 {
-					continue
-				}
-				var proto tcpip.NetworkProtocolNumber
-				switch header.IPVersion(raw) {
-				case header.IPv4Version:
-					proto = header.IPv4ProtocolNumber
-				case header.IPv6Version:
-					proto = header.IPv6ProtocolNumber
-				default:
-					continue
-				}
-				pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
-					Payload: buffer.MakeWithData(raw),
-				})
-				ep.InjectInbound(proto, pkt)
-				pkt.DecRef()
-			}
-		}
-	}()
-
-	return cs
-}
-
-func (cs *e2eTUNClientStack) Close() {
-	cs.closeOnce.Do(func() {
-		cs.cancel()
-		cs.ep.Close()
-		cs.stack.Close()
-		cs.stack.Wait()
-		_ = cs.dev.Close()
-		cs.wg.Wait()
-	})
-}
-
-func (cs *e2eTUNClientStack) dialTCP(ctx context.Context, ip netip.Addr, port uint16) (*gonet.TCPConn, error) {
-	addr := tcpip.FullAddress{
-		NIC:  1,
-		Addr: tcpip.AddrFromSlice(ip.AsSlice()),
-		Port: port,
-	}
-	proto := ipv4.ProtocolNumber
-	if ip.Is6() {
-		proto = ipv6.ProtocolNumber
-	}
-	return gonet.DialContextTCP(ctx, cs.stack, addr, proto)
-}
-
-func (cs *e2eTUNClientStack) dialUDP(ip netip.Addr, port uint16) (*gonet.UDPConn, error) {
-	raddr := &tcpip.FullAddress{
-		NIC:  1,
-		Addr: tcpip.AddrFromSlice(ip.AsSlice()),
-		Port: port,
-	}
-	proto := ipv4.ProtocolNumber
-	if ip.Is6() {
-		proto = ipv6.ProtocolNumber
-	}
-	return gonet.DialUDP(cs.stack, nil, raddr, proto)
-}
-
-func (cs *e2eTUNClientStack) queryDNS(t *testing.T, domain string, qtype dnsmessage.Type) dnsmessage.Message {
-	t.Helper()
-	conn, err := cs.dialUDP(tun.DefaultDNSAddr, 53)
-	if err != nil {
-		t.Fatalf("dialUDP DNS: %v", err)
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-
-	name := domain
-	if !strings.HasSuffix(name, ".") {
-		name += "."
-	}
-	dnsName, err := dnsmessage.NewName(name)
-	if err != nil {
-		t.Fatalf("dnsmessage.NewName(%q): %v", name, err)
-	}
-	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
-		ID:               0x4242,
-		RecursionDesired: true,
-	})
-	if err := b.StartQuestions(); err != nil {
-		t.Fatal(err)
-	}
-	if err := b.Question(dnsmessage.Question{
-		Name:  dnsName,
-		Type:  qtype,
-		Class: dnsmessage.ClassINET,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := b.Finish()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := conn.Write(raw); err != nil {
-		t.Fatalf("write DNS query: %v", err)
-	}
-
-	buf := make([]byte, 4096)
-	n, err := conn.Read(buf)
-	if err != nil {
-		t.Fatalf("read DNS response: %v", err)
-	}
-	var msg dnsmessage.Message
-	if err := msg.Unpack(buf[:n]); err != nil {
-		t.Fatalf("unpack DNS response: %v", err)
-	}
-	if len(msg.Answers) == 0 {
-		t.Fatalf("DNS response for %q (%v) has 0 answers (rcode=%v)", domain, qtype, msg.Header.RCode)
-	}
-	return msg
-}
-
-func (cs *e2eTUNClientStack) queryDNSA(t *testing.T, domain string) netip.Addr {
-	t.Helper()
-	msg := cs.queryDNS(t, domain, dnsmessage.TypeA)
-	a, ok := msg.Answers[0].Body.(*dnsmessage.AResource)
-	if !ok {
-		t.Fatalf("DNS A answer for %q is %T, want *dnsmessage.AResource", domain, msg.Answers[0].Body)
-	}
-	return netip.AddrFrom4(a.A)
-}
-
-func (cs *e2eTUNClientStack) queryDNSAAAA(t *testing.T, domain string) netip.Addr {
-	t.Helper()
-	msg := cs.queryDNS(t, domain, dnsmessage.TypeAAAA)
-	aaaa, ok := msg.Answers[0].Body.(*dnsmessage.AAAAResource)
-	if !ok {
-		t.Fatalf("DNS AAAA answer for %q is %T, want *dnsmessage.AAAAResource", domain, msg.Answers[0].Body)
-	}
-	return netip.AddrFrom16(aaaa.AAAA)
-}
-
-func startE2ETCPEcho(t *testing.T, network, addr string) (string, func()) {
-	t.Helper()
-	ln, err := net.Listen(network, addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				_, _ = io.Copy(c, c)
-			}(c)
-		}
-	}()
-	return ln.Addr().String(), func() { _ = ln.Close() }
-}
-
-func startE2EUDPEchoV6(t *testing.T) (*net.UDPAddr, func()) {
-	t.Helper()
-	pc, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
-	if err != nil {
-		t.Fatal(err)
-	}
-	go func() {
-		buf := make([]byte, 65536)
-		for {
-			n, raddr, err := pc.ReadFromUDP(buf)
-			if err != nil {
-				return
-			}
-			_, _ = pc.WriteToUDP(buf[:n], raddr)
-		}
-	}()
-	return pc.LocalAddr().(*net.UDPAddr), func() { _ = pc.Close() }
-}
 
 func startE2EMockUpstreamDNS(t *testing.T, answerV4 [4]byte, answerV6 [16]byte) (string, func()) {
 	t.Helper()
@@ -468,8 +99,7 @@ func TestE2ETUNExitTCPUDPAndDirectFallback(t *testing.T) {
 	m := newDirectMesh(t, server.Config{})
 
 	// Local echo servers backing the real exit node's outbound DialTCP/ListenUDP.
-	exitTCPEchoAddr, stopExitTCPEcho := startE2ETCPEcho(t, "tcp4", "127.0.0.1:0")
-	defer stopExitTCPEcho()
+	exitTCPEchoAddr := simutil.StartTCPEcho(t, "tcp4", "127.0.0.1:0", "")
 	exitUDPEchoAddr, stopExitUDPEcho := startE2EUDPEcho(t)
 	defer stopExitUDPEcho()
 
@@ -477,10 +107,8 @@ func TestE2ETUNExitTCPUDPAndDirectFallback(t *testing.T) {
 	// exitClient.Clear(). Using ::1 (which is NOT in eng.bypassIPs, unlike
 	// 127.0.0.1 from DirectHosts/relayAddr) ensures TCP and UDP genuinely
 	// traverse router.Match -> ActionExit && !exitActive() -> ActionDirect.
-	directTCPEchoAddr, stopDirectTCPEcho := startE2ETCPEcho(t, "tcp6", "[::1]:0")
-	defer stopDirectTCPEcho()
-	directUDPEchoAddr, stopDirectUDPEcho := startE2EUDPEchoV6(t)
-	defer stopDirectUDPEcho()
+	directTCPEchoAddr := simutil.StartTCPEcho(t, "tcp6", "[::1]:0", "")
+	directUDPAP := simutil.StartUDPEcho(t, "udp6", &net.UDPAddr{IP: net.IPv6loopback}, "")
 
 	// Mock direct upstream DNS returning 127.0.0.1 (A) and ::1 (AAAA) for
 	// ActionDirect lookups.
@@ -521,7 +149,7 @@ func TestE2ETUNExitTCPUDPAndDirectFallback(t *testing.T) {
 	callerSigner := loadSSHSigner(t, m.adminKey)
 	relayAddr := fmt.Sprintf("127.0.0.1:%d", m.holderPort)
 
-	var logBuf e2eSyncBuffer
+	var logBuf simutil.SyncBuffer
 	var engPtr atomic.Pointer[tun.Engine]
 	var bypassMu sync.Mutex
 	reportedBypassIPs := make(map[netip.Addr]struct{})
@@ -602,8 +230,8 @@ func TestE2ETUNExitTCPUDPAndDirectFallback(t *testing.T) {
 		}
 	}()
 
-	dev := newE2EPipeTUN(tun.DefaultMTU)
-	clientStack := newE2ETUNClientStack(t, dev, tun.DefaultMTU)
+	dev := simutil.NewPipeTUN(tun.DefaultMTU, "e2e-pipe-tun", nil)
+	clientStack := simutil.NewTUNClientStack(t, dev, tun.DefaultMTU)
 	defer func() {
 		if !cleanedUp {
 			clientStack.Close()
@@ -645,7 +273,10 @@ func TestE2ETUNExitTCPUDPAndDirectFallback(t *testing.T) {
 	}
 
 	// 1. Fake-IP DNS + real Exit TCP & UDP round-trip.
-	fakeIP := clientStack.queryDNSA(t, "echo.example.com")
+	fakeIP, err := clientStack.QueryDNSA(ctx, "echo.example.com")
+	if err != nil {
+		t.Fatalf("QueryDNSA(echo.example.com): %v", err)
+	}
 	if !tun.DefaultFakeIPPrefix.Contains(fakeIP) {
 		t.Fatalf("Fake-IP %v not in %v", fakeIP, tun.DefaultFakeIPPrefix)
 	}
@@ -657,9 +288,9 @@ func TestE2ETUNExitTCPUDPAndDirectFallback(t *testing.T) {
 	}
 
 	// Real Exit TCP echo through <fakeIP>:80 -> tun.Engine -> exit.Client -> exit.Server.
-	tcpConn, err := clientStack.dialTCP(ctx, fakeIP, 80)
+	tcpConn, err := clientStack.DialTCP(ctx, fakeIP, 80)
 	if err != nil {
-		t.Fatalf("clientStack.dialTCP(%v:80): %v", fakeIP, err)
+		t.Fatalf("clientStack.DialTCP(%v:80): %v", fakeIP, err)
 	}
 	_ = tcpConn.SetDeadline(time.Now().Add(10 * time.Second))
 	tcpMsg := []byte("hello-tun-exit-tcp")
@@ -682,9 +313,9 @@ func TestE2ETUNExitTCPUDPAndDirectFallback(t *testing.T) {
 	}
 
 	// Real Exit UDP echo through <fakeIP>:5353 -> tun.Engine -> exit.Client -> exit.Server.
-	udpConn, err := clientStack.dialUDP(fakeIP, 5353)
+	udpConn, err := clientStack.DialUDP(fakeIP, 5353)
 	if err != nil {
-		t.Fatalf("clientStack.dialUDP(%v:5353): %v", fakeIP, err)
+		t.Fatalf("clientStack.DialUDP(%v:5353): %v", fakeIP, err)
 	}
 	_ = udpConn.SetDeadline(time.Now().Add(10 * time.Second))
 	udpMsg := []byte("hello-tun-exit-udp")
@@ -739,7 +370,10 @@ func TestE2ETUNExitTCPUDPAndDirectFallback(t *testing.T) {
 	// With exit cleared, an ActionExit domain must bypass Fake-IP allocation and
 	// resolve via UpstreamDNS directly to ::1 (which is NOT in eng.bypassIPs,
 	// so TCP/UDP must traverse router.Match -> ActionExit && !exitActive()).
-	directIP := clientStack.queryDNSAAAA(t, "fallback.example.com")
+	directIP, err := clientStack.QueryDNSAAAA(ctx, "fallback.example.com")
+	if err != nil {
+		t.Fatalf("QueryDNSAAAA(fallback.example.com): %v", err)
+	}
 	if tun.DefaultFakeIPPrefix.Contains(directIP) {
 		t.Fatalf("DNS after exitClient.Clear() returned Fake-IP %v, want direct IP ::1", directIP)
 	}
@@ -752,7 +386,7 @@ func TestE2ETUNExitTCPUDPAndDirectFallback(t *testing.T) {
 
 	// Direct TCP echo succeeds without touching exitSrv.
 	directTCPAP := netip.MustParseAddrPort(directTCPEchoAddr)
-	directTCPConn, err := clientStack.dialTCP(ctx, directIP, directTCPAP.Port())
+	directTCPConn, err := clientStack.DialTCP(ctx, directIP, directTCPAP.Port())
 	if err != nil {
 		t.Fatalf("direct fallback dialTCP(%v:%d): %v", directIP, directTCPAP.Port(), err)
 	}
@@ -774,8 +408,7 @@ func TestE2ETUNExitTCPUDPAndDirectFallback(t *testing.T) {
 	}
 
 	// Direct UDP echo succeeds without touching exitSrv.
-	directUDPAP := directUDPEchoAddr.AddrPort()
-	directUDPConn, err := clientStack.dialUDP(directIP, directUDPAP.Port())
+	directUDPConn, err := clientStack.DialUDP(directIP, directUDPAP.Port())
 	if err != nil {
 		t.Fatalf("direct fallback dialUDP(%v:%d): %v", directIP, directUDPAP.Port(), err)
 	}

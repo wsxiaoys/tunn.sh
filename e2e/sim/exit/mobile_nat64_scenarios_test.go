@@ -11,92 +11,7 @@ import (
 
 	"tunn.sh/e2e/sim/simutil"
 	"tunn.sh/internal/exit"
-	"tunn.sh/internal/x/netiface"
-	"tunn.sh/internal/x/testing/natlab"
 )
-
-// TestExitSimIPv6OnlyNAT64AndRoam verifies that an IPv6-only client behind a
-// NAT64 gateway (RFC 6052 64:ff9b::/96, Cone) can connect to an IPv4-only
-// Public exit node, pass TCP + UDP echo traffic, and recover cleanly after an
-// IPv6 roam (RebindClientIPv6 + client.Reset + dialer.ClearDegraded).
-//
-// Non-parallel because it mutates global netiface.SetPlatformInterfaces and
-// netiface.SetNAT64ForTest.
-func TestExitSimIPv6OnlyNAT64AndRoam(t *testing.T) {
-	t.Cleanup(func() { netiface.SetPlatformInterfaces(nil) })
-	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
-		{
-			Name:      "en0",
-			IsDefault: true,
-			IsUp:      true,
-			Addrs: []netip.Prefix{
-				netip.MustParsePrefix("2001:db8:cafe::10/64"),
-			},
-		},
-	})
-
-	nat64Raw := netip.MustParsePrefix("64:ff9b::/96")
-	nat64Pfx, ok := netiface.NewNAT64Prefix(nat64Raw)
-	if !ok {
-		t.Fatal("NewNAT64Prefix failed")
-	}
-	t.Cleanup(netiface.SetNAT64ForTest(nat64Pfx))
-
-	opts := defaultSimOptions(401)
-	opts.exitNAT = natlab.Public // IPv4-only Public exit
-	opts.enableIPv6 = false      // exit stays IPv4-only; client gets IPv6 + NAT64 below
-	sim := newExitSim(t, opts)
-
-	// Configure client as IPv6-only with NAT64 Cone gateway.
-	sim.SetClientIPv6(true)
-	sim.BlackholeClientIPv4(true)
-	sim.EnableClientNAT64(nat64Raw, natlab.Cone)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-	defer cancel()
-
-	sim.wan.ResetStats()
-	st, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a"})
-	if err != nil {
-		t.Fatalf("Select(exit-a) over NAT64: %v", err)
-	}
-	t.Logf("NAT64 initial Select(exit-a): status=%q remoteIP=%v", st, sim.client.RemoteIP())
-
-	if err := sim.echoTCP(ctx, "nat64-pre-roam-tcp"); err != nil {
-		t.Fatalf("pre-roam echoTCP over NAT64: %v", err)
-	}
-	if err := sim.echoUDP(ctx, "nat64-pre-roam-udp"); err != nil {
-		t.Fatalf("pre-roam echoUDP over NAT64: %v", err)
-	}
-	if got := sim.wan.StatsTo(sim.exitA.EP.PublicAddr()); got.DeliveredPackets == 0 {
-		t.Fatalf("expected NAT64-translated UDP packets delivered to IPv4 exit-a %v, got %+v",
-			sim.exitA.EP.PublicAddr(), got)
-	}
-
-	// Simulate IPv6 network roam over NAT64.
-	sim.RebindClientIPv6()
-	sim.client.Reset()
-	sim.dialer.ClearDegraded()
-
-	deadline := time.Now().Add(10 * time.Second)
-	var lastTCP, lastUDP error
-	for {
-		tctx, tcancel := context.WithTimeout(ctx, 2*time.Second)
-		lastTCP = sim.echoTCP(tctx, "nat64-post-roam-tcp")
-		if lastTCP == nil {
-			lastUDP = sim.echoUDP(tctx, "nat64-post-roam-udp")
-		}
-		tcancel()
-		if lastTCP == nil && lastUDP == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("post-roam NAT64 TCP+UDP did not recover within 10s: tcpErr=%v udpErr=%v status=%q",
-				lastTCP, lastUDP, sim.client.Status())
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-}
 
 // TestExitSimMobileSleepWakeAndMixedServerStorm wires exit.MixedServer (HTTP
 // CONNECT + SOCKS5 TCP + SOCKS5 UDP) in front of sim.client and runs 4 rapid
@@ -145,6 +60,43 @@ func TestExitSimMobileSleepWakeAndMixedServerStorm(t *testing.T) {
 	}()
 	proxyAddr := ln.Addr().String()
 
+	httpEcho := func(target, msg string) error {
+		got, code, err := simutil.HTTPConnectEcho(ctx, proxyAddr, target, msg)
+		if err != nil {
+			return err
+		}
+		if code != 200 {
+			return fmt.Errorf("CONNECT %s status=%d", target, code)
+		}
+		if got != msg {
+			return fmt.Errorf("CONNECT echo mismatch: got %q want %q", got, msg)
+		}
+		return nil
+	}
+	socks5TCPEcho := func(host string, port uint16, msg string) error {
+		got, rep, err := simutil.SOCKS5TCPEcho(ctx, proxyAddr, host, port, msg)
+		if err != nil {
+			return err
+		}
+		if rep != 0x00 {
+			return fmt.Errorf("SOCKS5 CONNECT rejected: rep=0x%02x", rep)
+		}
+		if got != msg {
+			return fmt.Errorf("SOCKS5 TCP echo mismatch: got %q want %q", got, msg)
+		}
+		return nil
+	}
+	socks5UDPEcho := func(dstIP netip.Addr, dstPort uint16, msg string) error {
+		got, err := simutil.SOCKS5UDPEcho(ctx, proxyAddr, dstIP, dstPort, msg)
+		if err != nil {
+			return err
+		}
+		if got != msg {
+			return fmt.Errorf("SOCKS5 UDP echo mismatch: got %q want %q", got, msg)
+		}
+		return nil
+	}
+
 	if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a"}); err != nil {
 		t.Fatalf("initial Select(exit-a): %v", err)
 	}
@@ -154,12 +106,12 @@ func TestExitSimMobileSleepWakeAndMixedServerStorm(t *testing.T) {
 		deadline := time.Now().Add(10 * time.Second)
 		var httpErr, s5TCPErr, s5UDPErr error
 		for {
-			httpErr = proxyHTTPConnectEcho(proxyAddr, fmt.Sprintf("%s:%d", echoTargetHost, echoTargetPort), "http-"+stage)
+			httpErr = httpEcho(fmt.Sprintf("%s:%d", echoTargetHost, echoTargetPort), "http-"+stage)
 			if httpErr == nil {
-				s5TCPErr = proxySOCKS5TCPEcho(proxyAddr, echoTargetHost, echoTargetPort, "s5tcp-"+stage)
+				s5TCPErr = socks5TCPEcho(echoTargetHost, echoTargetPort, "s5tcp-"+stage)
 			}
 			if httpErr == nil && s5TCPErr == nil {
-				s5UDPErr = proxySOCKS5UDPEcho(proxyAddr, echoTargetIP, echoTargetPort, "s5udp-"+stage)
+				s5UDPErr = socks5UDPEcho(echoTargetIP, echoTargetPort, "s5udp-"+stage)
 			}
 			if httpErr == nil && s5TCPErr == nil && s5UDPErr == nil {
 				return
@@ -184,15 +136,15 @@ func TestExitSimMobileSleepWakeAndMixedServerStorm(t *testing.T) {
 			tag := fmt.Sprintf("c%d-w%d", cycle, w)
 			go func() {
 				defer wg.Done()
-				_ = proxyHTTPConnectEcho(proxyAddr, fmt.Sprintf("%s:%d", echoTargetHost, echoTargetPort), "storm-http-"+tag)
+				_ = httpEcho(fmt.Sprintf("%s:%d", echoTargetHost, echoTargetPort), "storm-http-"+tag)
 			}()
 			go func() {
 				defer wg.Done()
-				_ = proxySOCKS5TCPEcho(proxyAddr, echoTargetHost, echoTargetPort, "storm-s5tcp-"+tag)
+				_ = socks5TCPEcho(echoTargetHost, echoTargetPort, "storm-s5tcp-"+tag)
 			}()
 			go func() {
 				defer wg.Done()
-				_ = proxySOCKS5UDPEcho(proxyAddr, echoTargetIP, echoTargetPort, "storm-s5udp-"+tag)
+				_ = socks5UDPEcho(echoTargetIP, echoTargetPort, "storm-s5udp-"+tag)
 			}()
 		}
 

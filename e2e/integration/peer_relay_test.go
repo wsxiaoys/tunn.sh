@@ -153,6 +153,7 @@ func waitCond(t *testing.T, d time.Duration, msg string, cond func() bool) {
 // central relay's `ssh -W` leg is never opened, and the relay data plane carries
 // no session bytes.
 func TestPeerRelaySymmetricNAT(t *testing.T) {
+	t.Parallel()
 	m := newDirectMesh(t, server.Config{})
 	rn := m.addRoomNode(t, "relay1")
 	m.startNode()          // the target B ("gpu")
@@ -163,12 +164,15 @@ func TestPeerRelaySymmetricNAT(t *testing.T) {
 	// Disable relay-first so the sequential LAN -> WAN -> peer-relay -> relay
 	// escalation runs deterministically on localhost (where 0ms edge-first
 	// relayFirstRace starts central TCP relay concurrently at t=0).
-	t.Setenv("TUNN_DEBUG", "1")
-	t.Setenv("TUNN_RELAY_FIRST", "0")
 	pidFile := filepath.Join(t.TempDir(), "relay-pids")
 	home := m.resumeCallerHome(t, "", pidFile)
 
-	r := m.ssh(home, "gpu.tunn", "echo peer-relay-ok")
+	r := m.sshEnv(home, "gpu.tunn", "echo peer-relay-ok", []string{
+		"TUNN_STUN=off",
+		"TUNN_STUN_SECONDARY=off",
+		"TUNN_DEBUG=1",
+		"TUNN_RELAY_FIRST=0",
+	})
 	if r.code != 0 || !strings.Contains(r.stdout, "peer-relay-ok") {
 		t.Fatalf("peer-relay ssh: %+v", r)
 	}
@@ -189,17 +193,19 @@ func TestPeerRelaySymmetricNAT(t *testing.T) {
 // the SAME session over the central relay: the command runs to completion with
 // both markers and a clean exit, and a relay `ssh -W` leg was opened.
 func TestPeerRelayFailoverToRelay(t *testing.T) {
+	t.Parallel()
 	m := newDirectMesh(t, server.Config{})
 	rn := m.addRoomNode(t, "relay1")
 	m.startNode()
 	m.startRoomNode(t, rn)
 
-	t.Setenv("TUNN_DEBUG", "1")
-	t.Setenv("TUNN_RELAY_FIRST", "0")
 	pidFile := filepath.Join(t.TempDir(), "relay-pids")
 	home := m.resumeCallerHome(t, "", pidFile)
 
-	run := m.startSSH(home, "gpu.tunn", "sh -c 'echo A; sleep 30; echo B'")
+	run := m.startInteractiveSSH(home, "gpu.tunn", "sh -c 'echo A; cat'", []string{
+		"TUNN_DEBUG=1",
+		"TUNN_RELAY_FIRST=0",
+	})
 	// Confirm the session opened over the in-room relay (no central relay leg)
 	// and its first marker arrived before the relay is killed.
 	waitCond(t, 15*time.Second, "session to open over the peer relay", func() bool {
@@ -211,6 +217,16 @@ func TestPeerRelayFailoverToRelay(t *testing.T) {
 
 	m.stopRoomNode(t, rn)
 
+	// Send marker B over stdin now that the peer relay is stopped; writing
+	// triggers failover to the central relay and echoes B back once reattached.
+	if _, err := run.stdin.WriteString("B\n"); err != nil {
+		t.Fatalf("write marker B: %v", err)
+	}
+	waitCond(t, 25*time.Second, "marker B echoed after central relay failover", func() bool {
+		return strings.Contains(run.out.String(), "B\n")
+	})
+	_ = run.stdin.Close()
+
 	res := run.wait(t)
 	if res.code != 0 || !strings.Contains(res.stdout, "A") || !strings.Contains(res.stdout, "B") {
 		t.Fatalf("session did not survive the relay kill: %+v", res)
@@ -218,13 +234,15 @@ func TestPeerRelayFailoverToRelay(t *testing.T) {
 	if n := pidCount(t, pidFile); n < 1 {
 		t.Fatalf("the session did not fail over to the central relay (no ssh -W child recorded)")
 	}
-	// Killing the peer relay can either trigger a proactive live degrade swap
-	// ("degraded peer-relay (...) → relay") or a post-drop reconnect
-	// ("reattached over relay"); both preserve the same resume session over the
-	// central relay.
+	// Killing the peer relay can trigger a proactive live degrade swap
+	// ("degraded peer-relay (...) → relay"), a write-triggered hedged reattach
+	// ("hedged reattach over relay"), or a post-drop reconnect
+	// ("reattached over relay"); all three preserve the same resume session
+	// over the central relay.
 	reattached := strings.Contains(res.stderr, "reattached over relay")
+	hedgedReattach := strings.Contains(res.stderr, "hedged reattach over relay")
 	degradedToRelay := strings.Contains(res.stderr, "degraded peer-relay") && strings.Contains(res.stderr, "→ relay")
-	if !reattached && !degradedToRelay {
+	if !reattached && !hedgedReattach && !degradedToRelay {
 		t.Fatalf("the session did not fail over to the central relay; dial stderr:\n%s", res.stderr)
 	}
 }

@@ -12,6 +12,7 @@ import (
 )
 
 func TestWriteHerdrNoOnboardingConfig(t *testing.T) {
+	t.Parallel()
 	cfgDir := t.TempDir()
 	if err := writeHerdrNoOnboardingConfig(cfgDir); err != nil {
 		t.Fatalf("writeHerdrNoOnboardingConfig: %v", err)
@@ -27,6 +28,7 @@ func TestWriteHerdrNoOnboardingConfig(t *testing.T) {
 }
 
 func TestWriteTuiosTerminalModeConfig(t *testing.T) {
+	t.Parallel()
 	cfgDir := t.TempDir()
 	if err := writeTuiosTerminalModeConfig(cfgDir); err != nil {
 		t.Fatalf("writeTuiosTerminalModeConfig: %v", err)
@@ -42,6 +44,7 @@ func TestWriteTuiosTerminalModeConfig(t *testing.T) {
 }
 
 func TestParseTuiosWindowTotal(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		raw     string
@@ -72,6 +75,7 @@ func TestParseTuiosWindowTotal(t *testing.T) {
 }
 
 func TestStripEnvPrefixes(t *testing.T) {
+	t.Parallel()
 	base := []string{
 		"PATH=/usr/bin",
 		"HC_SCOPE=abc",
@@ -89,6 +93,7 @@ func TestStripEnvPrefixes(t *testing.T) {
 }
 
 func TestXDGSandbox(t *testing.T) {
+	t.Parallel()
 	sb, err := newXDGSandbox("test", "tqa-test-*")
 	if err != nil {
 		t.Fatalf("newXDGSandbox: %v", err)
@@ -131,6 +136,7 @@ func TestXDGSandbox(t *testing.T) {
 }
 
 func TestDaemonProcPrematureExit(t *testing.T) {
+	t.Parallel()
 	dir, err := os.MkdirTemp("/tmp", "tqa-dp-*")
 	if err != nil {
 		t.Fatalf("mkdirtemp: %v", err)
@@ -165,6 +171,7 @@ func TestDaemonProcPrematureExit(t *testing.T) {
 }
 
 func TestDaemonProcTimeoutAndStop(t *testing.T) {
+	t.Parallel()
 	// Timeout path: kills process, closes logFile, removes dir.
 	dir, err := os.MkdirTemp("/tmp", "tqa-dp-*")
 	if err != nil {
@@ -220,6 +227,7 @@ func TestDaemonProcTimeoutAndStop(t *testing.T) {
 }
 
 func TestUDPControlNilMessages(t *testing.T) {
+	t.Parallel()
 	for _, msg := range []string{"udp fault proxy not attached", "wan node not started"} {
 		h := udpControl(func() *UDPFaultProxy { return nil }, msg, (*UDPFaultProxy).handleStatus)
 		rec := httptest.NewRecorder()

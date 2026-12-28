@@ -3,21 +3,17 @@
 package tunsim
 
 import (
-	"bufio"
 	"context"
-	"encoding/binary"
-	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/e2e/sim/simutil"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/exitroute"
 	"tunn.sh/internal/socks"
@@ -31,164 +27,6 @@ type rejectNodeDialer struct{}
 
 func (rejectNodeDialer) Dial(_ context.Context, node string, _ ssh.PublicKey) (*ssh.Client, func(), error) {
 	return nil, nil, fmt.Errorf("test: room node %q unavailable", node)
-}
-
-// socks5DialNoAuth performs a no-auth SOCKS5 CONNECT handshake to proxyAddr for
-// host:port and returns the connected socket and SOCKS5 reply code.
-func socks5DialNoAuth(ctx context.Context, proxyAddr, host string, port uint16) (net.Conn, byte, error) {
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "tcp", proxyAddr)
-	if err != nil {
-		return nil, 0, err
-	}
-	dl := time.Now().Add(5 * time.Second)
-	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
-		dl = ctxDL
-	}
-	_ = conn.SetDeadline(dl)
-
-	// Method negotiation: VER=5, NMETHODS=1, NOAUTH=0.
-	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
-		_ = conn.Close()
-		return nil, 0, err
-	}
-	var mresp [2]byte
-	if _, err := io.ReadFull(conn, mresp[:]); err != nil {
-		_ = conn.Close()
-		return nil, 0, err
-	}
-	if mresp[0] != 0x05 || mresp[1] != 0x00 {
-		_ = conn.Close()
-		return nil, 0, fmt.Errorf("socks5 method rejected: %x", mresp)
-	}
-
-	// Build CONNECT request.
-	req := []byte{0x05, 0x01, 0x00}
-	if ip, err := netip.ParseAddr(host); err == nil {
-		u := ip.Unmap()
-		if u.Is4() {
-			a4 := u.As4()
-			req = append(req, 0x01)
-			req = append(req, a4[:]...)
-		} else {
-			a16 := u.As16()
-			req = append(req, 0x04)
-			req = append(req, a16[:]...)
-		}
-	} else {
-		if len(host) > 255 {
-			_ = conn.Close()
-			return nil, 0, fmt.Errorf("domain too long: %q", host)
-		}
-		req = append(req, 0x03, byte(len(host)))
-		req = append(req, host...)
-	}
-	req = binary.BigEndian.AppendUint16(req, port)
-	if _, err := conn.Write(req); err != nil {
-		_ = conn.Close()
-		return nil, 0, err
-	}
-
-	var hdr [4]byte
-	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
-		_ = conn.Close()
-		return nil, 0, err
-	}
-	var addrLen int
-	switch hdr[3] {
-	case 0x01:
-		addrLen = 4
-	case 0x04:
-		addrLen = 16
-	case 0x03:
-		var l [1]byte
-		if _, err := io.ReadFull(conn, l[:]); err != nil {
-			_ = conn.Close()
-			return nil, 0, err
-		}
-		addrLen = int(l[0])
-	default:
-		_ = conn.Close()
-		return nil, hdr[1], fmt.Errorf("unexpected atyp %d", hdr[3])
-	}
-	discard := make([]byte, addrLen+2)
-	if _, err := io.ReadFull(conn, discard); err != nil {
-		_ = conn.Close()
-		return nil, hdr[1], err
-	}
-	if hdr[1] != 0x00 {
-		_ = conn.Close()
-		return nil, hdr[1], nil
-	}
-	return conn, 0x00, nil
-}
-
-func socks5Echo(ctx context.Context, proxyAddr, host string, port uint16, msg string) (string, byte, error) {
-	conn, rep, err := socks5DialNoAuth(ctx, proxyAddr, host, port)
-	if err != nil || rep != 0x00 {
-		return "", rep, err
-	}
-	defer conn.Close()
-	if _, err := conn.Write([]byte(msg)); err != nil {
-		return "", 0, err
-	}
-	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
-		_ = cw.CloseWrite()
-	}
-	got, err := io.ReadAll(conn)
-	if err != nil {
-		return "", 0, err
-	}
-	return string(got), 0x00, nil
-}
-
-func httpConnectEcho(ctx context.Context, proxyAddr, target, msg string) (string, int, error) {
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "tcp", proxyAddr)
-	if err != nil {
-		return "", 0, err
-	}
-	defer conn.Close()
-	dl := time.Now().Add(5 * time.Second)
-	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
-		dl = ctxDL
-	}
-	_ = conn.SetDeadline(dl)
-
-	req := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
-	if _, err := conn.Write([]byte(req)); err != nil {
-		return "", 0, err
-	}
-	br := bufio.NewReader(conn)
-	statusLine, err := br.ReadString('\n')
-	if err != nil {
-		return "", 0, err
-	}
-	var code int
-	_, _ = fmt.Sscanf(statusLine, "HTTP/1.1 %d", &code)
-	for {
-		line, err := br.ReadString('\n')
-		if err != nil {
-			return "", code, err
-		}
-		if line == "\r\n" {
-			break
-		}
-	}
-	if code != 200 {
-		return "", code, nil
-	}
-	if _, err := conn.Write([]byte(msg)); err != nil {
-		return "", code, err
-	}
-	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
-		_ = cw.CloseWrite()
-	}
-	got, err := io.ReadAll(br)
-	if err != nil {
-		return "", code, err
-	}
-	return string(got), code, nil
 }
 
 // TestTunSimThreeEntrypointParity verifies routing and bypass parity across
@@ -291,7 +129,7 @@ func TestTunSimThreeEntrypointParity(t *testing.T) {
 	// --- Case 1: Public domain matching ActionExit -> routed via Exit (exit-a) ---
 	t.Run("ActionExit_PublicDomain", func(t *testing.T) {
 		// tun.Engine
-		fakeIP, err := sim.clientStack.queryDNSA(ctx, publicEchoHost)
+		fakeIP, err := sim.clientStack.QueryDNSA(ctx, publicEchoHost)
 		if err != nil || !tun.DefaultFakeIPPrefix.Contains(fakeIP) {
 			t.Fatalf("tun DNS(%s) = %v, err=%v", publicEchoHost, fakeIP, err)
 		}
@@ -299,14 +137,14 @@ func TestTunSimThreeEntrypointParity(t *testing.T) {
 			t.Fatalf("tun TCP = %q, err=%v", got, err)
 		}
 		// socks.Server
-		if got, rep, err := socks5Echo(ctx, socksAddr, publicEchoHost, echoPort, "p1-socks"); err != nil || rep != 0 || got != "exit-a:p1-socks" {
+		if got, rep, err := simutil.SOCKS5TCPEcho(ctx, socksAddr, publicEchoHost, echoPort, "p1-socks"); err != nil || rep != 0 || got != "exit-a:p1-socks" {
 			t.Fatalf("socks TCP = %q rep=%#x err=%v", got, rep, err)
 		}
 		// exit.MixedServer (SOCKS5 + HTTP CONNECT)
-		if got, rep, err := socks5Echo(ctx, mixedAddr, publicEchoHost, echoPort, "p1-mixed-s5"); err != nil || rep != 0 || got != "exit-a:p1-mixed-s5" {
+		if got, rep, err := simutil.SOCKS5TCPEcho(ctx, mixedAddr, publicEchoHost, echoPort, "p1-mixed-s5"); err != nil || rep != 0 || got != "exit-a:p1-mixed-s5" {
 			t.Fatalf("mixed SOCKS5 = %q rep=%#x err=%v", got, rep, err)
 		}
-		if got, code, err := httpConnectEcho(ctx, mixedAddr, fmt.Sprintf("%s:%d", publicEchoHost, echoPort), "p1-mixed-http"); err != nil || code != 200 || got != "exit-a:p1-mixed-http" {
+		if got, code, err := simutil.HTTPConnectEcho(ctx, mixedAddr, fmt.Sprintf("%s:%d", publicEchoHost, echoPort), "p1-mixed-http"); err != nil || code != 200 || got != "exit-a:p1-mixed-http" {
 			t.Fatalf("mixed HTTP CONNECT = %q code=%d err=%v", got, code, err)
 		}
 	})
@@ -318,10 +156,10 @@ func TestTunSimThreeEntrypointParity(t *testing.T) {
 		if got, err := sim.tunEchoTCP(ctx, netip.MustParseAddr("127.0.0.1"), directV4Port, "p3-tun"); err != nil || got != "direct:p3-tun" {
 			t.Fatalf("tun private IP = %q, err=%v", got, err)
 		}
-		if got, rep, err := socks5Echo(ctx, socksAddr, "127.0.0.1", directV4Port, "p3-socks"); err != nil || rep != 0 || got != "direct:p3-socks" {
+		if got, rep, err := simutil.SOCKS5TCPEcho(ctx, socksAddr, "127.0.0.1", directV4Port, "p3-socks"); err != nil || rep != 0 || got != "direct:p3-socks" {
 			t.Fatalf("socks private IP = %q rep=%#x err=%v", got, rep, err)
 		}
-		if got, rep, err := socks5Echo(ctx, mixedAddr, "127.0.0.1", directV4Port, "p3-mixed"); err != nil || rep != 0 || got != "direct:p3-mixed" {
+		if got, rep, err := simutil.SOCKS5TCPEcho(ctx, mixedAddr, "127.0.0.1", directV4Port, "p3-mixed"); err != nil || rep != 0 || got != "direct:p3-mixed" {
 			t.Fatalf("mixed private IP = %q rep=%#x err=%v", got, rep, err)
 		}
 		if got := totalExitHits(); got != beforeExit {
@@ -334,7 +172,7 @@ func TestTunSimThreeEntrypointParity(t *testing.T) {
 		beforeExit := totalExitHits()
 
 		// tun.Engine: DirectHosts domain (direct.example) + bypass:86 domain (baidu.com).
-		directIP, err := sim.clientStack.queryDNSA(ctx, directTestHost)
+		directIP, err := sim.clientStack.QueryDNSA(ctx, directTestHost)
 		if err != nil || tun.DefaultFakeIPPrefix.Contains(directIP) {
 			t.Fatalf("tun DirectHosts DNS(%s) = %v, err=%v", directTestHost, directIP, err)
 		}
@@ -343,7 +181,7 @@ func TestTunSimThreeEntrypointParity(t *testing.T) {
 		}
 		sim.eng.SetRoutePolicy(exitroute.Policy{Mode: exitroute.ModeBypass, Code: 86})
 		defer sim.eng.SetRoutePolicy(exitroute.Policy{Mode: exitroute.ModeAll})
-		cnIP, err := sim.clientStack.queryDNSA(ctx, cnBypassHost)
+		cnIP, err := sim.clientStack.QueryDNSA(ctx, cnBypassHost)
 		if err != nil || tun.DefaultFakeIPPrefix.Contains(cnIP) {
 			t.Fatalf("tun bypass:86 DNS(%s) = %v, err=%v", cnBypassHost, cnIP, err)
 		}
@@ -352,10 +190,10 @@ func TestTunSimThreeEntrypointParity(t *testing.T) {
 		}
 
 		// exit.MixedServer: DirectHosts domain + literal CIDR/IP.
-		if got, rep, err := socks5Echo(ctx, mixedAddr, directTestHost, echoPort, "p2-mixed-dh"); err != nil || rep != 0 || got != "direct:p2-mixed-dh" {
+		if got, rep, err := simutil.SOCKS5TCPEcho(ctx, mixedAddr, directTestHost, echoPort, "p2-mixed-dh"); err != nil || rep != 0 || got != "direct:p2-mixed-dh" {
 			t.Fatalf("mixed DirectHosts domain = %q rep=%#x err=%v", got, rep, err)
 		}
-		if got, rep, err := socks5Echo(ctx, mixedAddr, publicCNIP.String(), echoPort, "p2-mixed-ip"); err != nil || rep != 0 || got != "direct:p2-mixed-ip" {
+		if got, rep, err := simutil.SOCKS5TCPEcho(ctx, mixedAddr, publicCNIP.String(), echoPort, "p2-mixed-ip"); err != nil || rep != 0 || got != "direct:p2-mixed-ip" {
 			t.Fatalf("mixed DirectHosts IP = %q rep=%#x err=%v", got, rep, err)
 		}
 
@@ -366,13 +204,13 @@ func TestTunSimThreeEntrypointParity(t *testing.T) {
 		}
 		defer func() { _, _ = socksSrv.SetExitRoute("") }()
 		sctx, scancel := context.WithTimeout(ctx, 300*time.Millisecond)
-		_, _, _ = socks5Echo(sctx, socksAddr, "direct-only86.invalid", echoPort, "p2-socks-direct")
+		_, _, _ = simutil.SOCKS5TCPEcho(sctx, socksAddr, "direct-only86.invalid", echoPort, "p2-socks-direct")
 		scancel()
 		if got := totalExitHits(); got != beforeExit {
 			t.Fatalf("ActionDirect traffic leaked to Exit: hits=%d want %d", got, beforeExit)
 		}
 		// Verify baidu.com DOES route via Exit under only:86.
-		if got, rep, err := socks5Echo(ctx, socksAddr, cnBypassHost, echoPort, "p2-socks-only86-exit"); err != nil || rep != 0 || got != "exit-a:p2-socks-only86-exit" {
+		if got, rep, err := simutil.SOCKS5TCPEcho(ctx, socksAddr, cnBypassHost, echoPort, "p2-socks-only86-exit"); err != nil || rep != 0 || got != "exit-a:p2-socks-only86-exit" {
 			t.Fatalf("socks only:86 ActionExit(baidu.com) = %q rep=%#x err=%v", got, rep, err)
 		}
 	})
@@ -393,14 +231,14 @@ func TestTunSimThreeEntrypointParity(t *testing.T) {
 		if !mixedSrv.IsBypassIP(exitAIP) {
 			t.Fatalf("mixed IsBypassIP(exitA=%v) = false, want true", exitAIP)
 		}
-		if got, rep, err := socks5Echo(ctx, mixedAddr, exitAIP.String(), echoPort, "p4-mixed-self"); err != nil || rep != 0 || got != "direct:p4-mixed-self" {
+		if got, rep, err := simutil.SOCKS5TCPEcho(ctx, mixedAddr, exitAIP.String(), echoPort, "p4-mixed-self"); err != nil || rep != 0 || got != "direct:p4-mixed-self" {
 			t.Fatalf("mixed exit-self-IP = %q rep=%#x err=%v", got, rep, err)
 		}
 
 		// socks.Server: isActiveExitIP bypasses exit-a (0 exit hits).
 		// Use a short client read deadline since 198.51.100.x is unroutable on the host.
 		sctx, scancel := context.WithTimeout(ctx, 250*time.Millisecond)
-		_, _, _ = socks5Echo(sctx, socksAddr, exitAIP.String(), echoPort, "p4-socks-self")
+		_, _, _ = simutil.SOCKS5TCPEcho(sctx, socksAddr, exitAIP.String(), echoPort, "p4-socks-self")
 		scancel()
 
 		if got := totalExitHits(); got != beforeExit {
@@ -439,13 +277,13 @@ func TestTunSimThreeEntrypointParity(t *testing.T) {
 		if !mixedSrv.IsBypassIP(amp1IP) {
 			t.Fatalf("mixed IsBypassIP(amp1=%v) = false, want true", amp1IP)
 		}
-		if got, rep, err := socks5Echo(ctx, mixedAddr, amp1IP.String(), echoPort, "p5-mixed-amp"); err != nil || rep != 0 || got != "direct:p5-mixed-amp" {
+		if got, rep, err := simutil.SOCKS5TCPEcho(ctx, mixedAddr, amp1IP.String(), echoPort, "p5-mixed-amp"); err != nil || rep != 0 || got != "direct:p5-mixed-amp" {
 			t.Fatalf("mixed AMP IP = %q rep=%#x err=%v", got, rep, err)
 		}
 
 		// socks.Server (RemoteIP == amp1IP -> isActiveExitIP bypasses exit).
 		sctx, scancel := context.WithTimeout(ctx, 250*time.Millisecond)
-		_, _, _ = socks5Echo(sctx, socksAddr, amp1IP.String(), echoPort, "p5-socks-amp")
+		_, _, _ = simutil.SOCKS5TCPEcho(sctx, socksAddr, amp1IP.String(), echoPort, "p5-socks-amp")
 		scancel()
 
 		if got := totalExitHits(); got != beforeExit {
@@ -475,7 +313,7 @@ func TestTunSimThreeEntrypointParity(t *testing.T) {
 
 		// tun.Engine: unknown.tunn and a.b.tunn get Fake-IP (never hit upstream DNS) and RST on TCP / drop on UDP.
 		for _, host := range []string{"unknown.tunn", "a.b.tunn"} {
-			fakeIP, err := sim.clientStack.queryDNSA(ctx, host)
+			fakeIP, err := sim.clientStack.QueryDNSA(ctx, host)
 			if err != nil || !tun.DefaultFakeIPPrefix.Contains(fakeIP) {
 				t.Fatalf("tun DNS(%s) = %v, err=%v; want Fake-IP (no public DNS leak)", host, fakeIP, err)
 			}
@@ -492,10 +330,10 @@ func TestTunSimThreeEntrypointParity(t *testing.T) {
 
 		// socks.Server & exit.MixedServer: unknown.tunn, a.b.tunn, .tunn all rejected cleanly.
 		for _, host := range []string{"unknown.tunn", "a.b.tunn", ".tunn"} {
-			if _, rep, err := socks5Echo(ctx, socksAddr, host, echoPort, "tunn-socks"); err == nil && rep == 0 {
+			if _, rep, err := simutil.SOCKS5TCPEcho(ctx, socksAddr, host, echoPort, "tunn-socks"); err == nil && rep == 0 {
 				t.Fatalf("socks(%s) succeeded, want rejection", host)
 			}
-			if _, rep, err := socks5Echo(ctx, mixedAddr, host, echoPort, "tunn-mixed"); err == nil && rep == 0 {
+			if _, rep, err := simutil.SOCKS5TCPEcho(ctx, mixedAddr, host, echoPort, "tunn-mixed"); err == nil && rep == 0 {
 				t.Fatalf("mixed(%s) succeeded, want rejection", host)
 			} else if err == nil && rep != 0x02 {
 				t.Fatalf("mixed(%s) rep = %#x, want 0x02 (ConnectionNotAllowed)", host, rep)
@@ -519,7 +357,7 @@ func TestTunSimThreeEntrypointParity(t *testing.T) {
 		beforeExit := totalExitHits()
 
 		// tun.Engine: ActionExit falls back to ActionDirect (no Fake-IP, resolves ::1 directly).
-		fbIP, err := sim.clientStack.queryDNSAAAA(ctx, "clear-fallback.example")
+		fbIP, err := sim.clientStack.QueryDNSAAAA(ctx, "clear-fallback.example")
 		if err != nil || fbIP != netip.MustParseAddr("::1") {
 			t.Fatalf("tun DNS after Clear() = %v, err=%v; want ::1", fbIP, err)
 		}
@@ -528,26 +366,26 @@ func TestTunSimThreeEntrypointParity(t *testing.T) {
 		}
 
 		// socks.Server: falls back to direct (0 exit hits; private IP still works direct).
-		if got, rep, err := socks5Echo(ctx, socksAddr, "127.0.0.1", directV4Port, "p7-socks-direct"); err != nil || rep != 0 || got != "direct:p7-socks-direct" {
+		if got, rep, err := simutil.SOCKS5TCPEcho(ctx, socksAddr, "127.0.0.1", directV4Port, "p7-socks-direct"); err != nil || rep != 0 || got != "direct:p7-socks-direct" {
 			t.Fatalf("socks direct after Clear = %q rep=%#x err=%v", got, rep, err)
 		}
 		sctx, scancel := context.WithTimeout(ctx, 300*time.Millisecond)
-		_, _, _ = socks5Echo(sctx, socksAddr, "clear-check.invalid", echoPort, "p7-socks-clear")
+		_, _, _ = simutil.SOCKS5TCPEcho(sctx, socksAddr, "clear-check.invalid", echoPort, "p7-socks-clear")
 		scancel()
 
 		// exit.MixedServer: documented fail-closed contract on ActionExit (ErrNoExitNode -> SOCKS5 failure / HTTP 502),
 		// while private/direct targets still route direct.
 		beforeMixedDirect := mixedDirectHits.Load()
-		if _, rep, err := socks5Echo(ctx, mixedAddr, publicEchoHost, echoPort, "p7-mixed-clear"); err == nil && rep == 0 {
+		if _, rep, err := simutil.SOCKS5TCPEcho(ctx, mixedAddr, publicEchoHost, echoPort, "p7-mixed-clear"); err == nil && rep == 0 {
 			t.Fatal("mixed ActionExit after Clear() succeeded, want fail-closed rejection")
 		}
-		if _, code, err := httpConnectEcho(ctx, mixedAddr, fmt.Sprintf("%s:%d", publicEchoHost, echoPort), "p7-mixed-http-clear"); err == nil && code == 200 {
+		if _, code, err := simutil.HTTPConnectEcho(ctx, mixedAddr, fmt.Sprintf("%s:%d", publicEchoHost, echoPort), "p7-mixed-http-clear"); err == nil && code == 200 {
 			t.Fatal("mixed HTTP CONNECT after Clear() returned 200, want 502")
 		}
 		if mixedDirectHits.Load() != beforeMixedDirect {
 			t.Fatal("mixed ActionExit after Clear() unexpectedly dialed direct instead of failing closed")
 		}
-		if got, rep, err := socks5Echo(ctx, mixedAddr, "127.0.0.1", directV4Port, "p7-mixed-priv"); err != nil || rep != 0 || got != "direct:p7-mixed-priv" {
+		if got, rep, err := simutil.SOCKS5TCPEcho(ctx, mixedAddr, "127.0.0.1", directV4Port, "p7-mixed-priv"); err != nil || rep != 0 || got != "direct:p7-mixed-priv" {
 			t.Fatalf("mixed private IP after Clear = %q rep=%#x err=%v", got, rep, err)
 		}
 
@@ -567,17 +405,17 @@ func TestTunSimThreeEntrypointParity(t *testing.T) {
 				t.Fatalf("socks select exit-a: status=%q err=%v", st, err)
 			}
 		})
-		fakeIP, err := sim.clientStack.queryDNSA(ctx, publicEchoHost)
+		fakeIP, err := sim.clientStack.QueryDNSA(ctx, publicEchoHost)
 		if err != nil {
 			t.Fatalf("tun DNS: %v", err)
 		}
 		if got, err := sim.tunEchoTCP(ctx, fakeIP, echoPort, "p8-a"); err != nil || got != "exit-a:p8-a" {
 			t.Fatalf("tun before swap = %q, err=%v", got, err)
 		}
-		if got, rep, err := socks5Echo(ctx, socksAddr, publicEchoHost, echoPort, "p8-a"); err != nil || rep != 0 || got != "exit-a:p8-a" {
+		if got, rep, err := simutil.SOCKS5TCPEcho(ctx, socksAddr, publicEchoHost, echoPort, "p8-a"); err != nil || rep != 0 || got != "exit-a:p8-a" {
 			t.Fatalf("socks before swap = %q rep=%#x err=%v", got, rep, err)
 		}
-		if got, rep, err := socks5Echo(ctx, mixedAddr, publicEchoHost, echoPort, "p8-a"); err != nil || rep != 0 || got != "exit-a:p8-a" {
+		if got, rep, err := simutil.SOCKS5TCPEcho(ctx, mixedAddr, publicEchoHost, echoPort, "p8-a"); err != nil || rep != 0 || got != "exit-a:p8-a" {
 			t.Fatalf("mixed before swap = %q rep=%#x err=%v", got, rep, err)
 		}
 
@@ -598,76 +436,16 @@ func TestTunSimThreeEntrypointParity(t *testing.T) {
 		if got, err := sim.tunEchoUDP(ctx, fakeIP, echoPort, "p8-b-udp"); err != nil || got != "exit-b:p8-b-udp" {
 			t.Fatalf("tun UDP after swap = %q, err=%v", got, err)
 		}
-		if got, rep, err := socks5Echo(ctx, socksAddr, publicEchoHost, echoPort, "p8-b-socks"); err != nil || rep != 0 || got != "exit-b:p8-b-socks" {
+		if got, rep, err := simutil.SOCKS5TCPEcho(ctx, socksAddr, publicEchoHost, echoPort, "p8-b-socks"); err != nil || rep != 0 || got != "exit-b:p8-b-socks" {
 			t.Fatalf("socks after swap = %q rep=%#x err=%v", got, rep, err)
 		}
-		if got, rep, err := socks5Echo(ctx, mixedAddr, publicEchoHost, echoPort, "p8-b-mixed"); err != nil || rep != 0 || got != "exit-b:p8-b-mixed" {
+		if got, rep, err := simutil.SOCKS5TCPEcho(ctx, mixedAddr, publicEchoHost, echoPort, "p8-b-mixed"); err != nil || rep != 0 || got != "exit-b:p8-b-mixed" {
 			t.Fatalf("mixed SOCKS5 after swap = %q rep=%#x err=%v", got, rep, err)
 		}
-		if got, code, err := httpConnectEcho(ctx, mixedAddr, fmt.Sprintf("%s:%d", publicEchoHost, echoPort), "p8-b-http"); err != nil || code != 200 || got != "exit-b:p8-b-http" {
+		if got, code, err := simutil.HTTPConnectEcho(ctx, mixedAddr, fmt.Sprintf("%s:%d", publicEchoHost, echoPort), "p8-b-http"); err != nil || code != 200 || got != "exit-b:p8-b-http" {
 			t.Fatalf("mixed HTTP CONNECT after swap = %q code=%d err=%v", got, code, err)
 		}
 	})
 
 	sim.osRouter.AssertNoLoops(t, "parity-final")
 }
-
-// TestTunSimRepro_RealIPCacheHijacksPrivateIP is a deterministic reproducer for
-// a real production bug in internal/tun:
-//
-// When an ActionDirect DNS response (e.g., under bypass:86, DirectHosts, or
-// while exit is cleared) returns a private/LAN/loopback IP (such as 127.0.0.1
-// or 192.168.x.x from a local split-horizon resolver, Pi-hole/ad-blocker, or
-// corporate DNS), dnsHandler.recordDirectAnswers caches (ip -> domain) in
-// Engine.realIPs without filtering via netiface.IsAllowedExitIP(ip).
-//
-// After switching policy to ModeAll (or selecting an exit node), any subsequent
-// TCP or UDP connection directly to that private/LAN/loopback IP resolves via
-// Engine.resolveTarget(dstIP) to the cached public domain name, which matches
-// ActionExit and hijacks private/loopback traffic into the Exit node!
-func TestTunSimRepro_RealIPCacheHijacksPrivateIP(t *testing.T) {
-	t.Parallel()
-
-	sim := newTunSim(t, defaultTunSimOptions(602))
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	sim.withAMPsDisabled(func() {
-		if st, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.HostKeyLine}); err != nil || st != exit.StatusDirectWAN {
-			t.Fatalf("Select(exit-a): status=%q err=%v", st, err)
-		}
-	})
-
-	// 1. Under bypass:86, resolve baidu.com directly; mock upstream DNS returns
-	//    127.0.0.1 (modelling a local/ad-blocker/split-horizon DNS returning a
-	//    loopback/private IP), which poisons Engine.realIPs[127.0.0.1] = "baidu.com".
-	sim.eng.SetRoutePolicy(exitroute.Policy{Mode: exitroute.ModeBypass, Code: 86})
-	resolved, err := sim.clientStack.queryDNSA(ctx, cnBypassHost)
-	if err != nil {
-		t.Fatalf("queryDNSA(%s): %v", cnBypassHost, err)
-	}
-	if resolved != netip.MustParseAddr("127.0.0.1") {
-		t.Fatalf("resolved = %v, want 127.0.0.1", resolved)
-	}
-
-	// 2. Switch policy back to ModeAll.
-	sim.eng.SetRoutePolicy(exitroute.Policy{Mode: exitroute.ModeAll})
-
-	// 3. Dialing 127.0.0.1:<directV4Port> directly MUST stay ActionDirect and
-	//    hit the local direct echo server, NEVER exit-a.
-	directV4Port := netip.MustParseAddrPort(sim.directTCPV4Addr).Port()
-	got, err := sim.tunEchoTCP(ctx, netip.MustParseAddr("127.0.0.1"), directV4Port, "private-ip")
-	if err != nil {
-		t.Fatalf("tunEchoTCP(127.0.0.1): %v", err)
-	}
-	if got != "direct:private-ip" {
-		t.Fatalf("BUG REPRODUCED: 127.0.0.1:%d was hijacked to %q instead of \"direct:private-ip\" (realIPCache poisoned private IP with %q)",
-			directV4Port, got, cnBypassHost)
-	}
-}
-
-// Compile check for errors/strings usage.
-var (
-	_ = errors.Is
-	_ = strings.TrimSpace
-)

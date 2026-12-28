@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"math/rand"
 	"net/netip"
-	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -21,56 +19,6 @@ import (
 	"tunn.sh/internal/x/testing/natlab"
 )
 
-func parseTunChaosConfig(t *testing.T) (seeds []int64, steps int) {
-	t.Helper()
-	seeds = []int64{2001, 2002, 2003}
-	steps = 12
-
-	if raw := strings.TrimSpace(os.Getenv("TUNSIM_SEED")); raw != "" {
-		v, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil {
-			t.Fatalf("invalid TUNSIM_SEED %q: %v", raw, err)
-		}
-		seeds = []int64{v}
-	} else if raw := strings.TrimSpace(os.Getenv("TUNSIM_SEEDS")); raw != "" {
-		if strings.Contains(raw, ",") {
-			var parsed []int64
-			for _, part := range strings.Split(raw, ",") {
-				part = strings.TrimSpace(part)
-				if part == "" {
-					continue
-				}
-				v, err := strconv.ParseInt(part, 10, 64)
-				if err != nil {
-					t.Fatalf("invalid TUNSIM_SEEDS entry %q: %v", part, err)
-				}
-				parsed = append(parsed, v)
-			}
-			if len(parsed) > 0 {
-				seeds = parsed
-			}
-		} else {
-			n, err := strconv.Atoi(raw)
-			if err != nil || n <= 0 {
-				t.Fatalf("invalid TUNSIM_SEEDS count %q: %v", raw, err)
-			}
-			seeds = make([]int64, n)
-			for i := 0; i < n; i++ {
-				seeds[i] = int64(2001 + i)
-			}
-		}
-	}
-
-	if raw := strings.TrimSpace(os.Getenv("TUNSIM_STEPS")); raw != "" {
-		n, err := strconv.Atoi(raw)
-		if err != nil || n <= 0 {
-			t.Fatalf("invalid TUNSIM_STEPS %q: %v", raw, err)
-		}
-		steps = n
-	}
-	return seeds, steps
-}
-
 // TestTunSimChaos runs seeded randomized chaos sequences across the full TUN
 // dataplane + Fake OS Router + exitroute + exit.Client + exitdial + natlab
 // stack.
@@ -78,7 +26,7 @@ func parseTunChaosConfig(t *testing.T) (seeds []int64, steps int) {
 // Default in CI: 3 seeds x 12 steps.
 // Local soak: TUNSIM_SEEDS=20 TUNSIM_STEPS=15 go test -race -count=1 ./e2e/sim/tun -run TestTunSimChaos
 func TestTunSimChaos(t *testing.T) {
-	seeds, steps := parseTunChaosConfig(t)
+	seeds, steps := simutil.ParseChaosConfig(t, "TUNSIM", []int64{2001, 2002, 2003}, 12)
 	for _, seed := range seeds {
 		seed := seed
 		t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {
@@ -161,7 +109,7 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 			dom := domains[i%len(domains)]
 			i++
 			bctx, bcancel := context.WithTimeout(bgCtx, 350*time.Millisecond)
-			ip, err := sim.clientStack.queryDNSA(bctx, dom)
+			ip, err := sim.clientStack.QueryDNSA(bctx, dom)
 			if err == nil && ip.IsValid() {
 				port := echoPort
 				if ip == netip.MustParseAddr("127.0.0.1") {
@@ -293,7 +241,7 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 					defer wg.Done()
 					bctx, bcancel := context.WithTimeout(ctx, 600*time.Millisecond)
 					defer bcancel()
-					ip, err := sim.clientStack.queryDNSA(bctx, domain)
+					ip, err := sim.clientStack.QueryDNSA(bctx, domain)
 					if err != nil || !ip.IsValid() {
 						return
 					}
@@ -400,7 +348,7 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 					defer wg.Done()
 					bctx, bcancel := context.WithTimeout(ctx, 350*time.Millisecond)
 					defer bcancel()
-					ip, err := sim.clientStack.queryDNSA(bctx, domain)
+					ip, err := sim.clientStack.QueryDNSA(bctx, domain)
 					if err != nil || !ip.IsValid() {
 						return
 					}
@@ -427,7 +375,7 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 					defer wg.Done()
 					bctx, bcancel := context.WithTimeout(ctx, 350*time.Millisecond)
 					defer bcancel()
-					ip, err := sim.clientStack.queryDNSA(bctx, domain)
+					ip, err := sim.clientStack.QueryDNSA(bctx, domain)
 					if err != nil || !ip.IsValid() {
 						return
 					}
@@ -485,7 +433,7 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 	var lastErr error
 	for {
 		cctx, ccancel := context.WithTimeout(ctx, 2*time.Second)
-		fakeIP, err := sim.clientStack.queryDNSA(cctx, publicEchoHost)
+		fakeIP, err := sim.clientStack.QueryDNSA(cctx, publicEchoHost)
 		if err == nil && !tun.DefaultFakeIPPrefix.Contains(fakeIP) {
 			err = fmt.Errorf("expected Fake-IP, got %v", fakeIP)
 		}

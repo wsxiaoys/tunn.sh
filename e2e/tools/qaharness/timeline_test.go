@@ -8,6 +8,7 @@ import (
 )
 
 func TestBuildTimelinePreservesMuxerState(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	nodeLog := strings.Join([]string{
 		"[muxer-state] herdr tabs: tab-1, tab-2",
@@ -39,6 +40,7 @@ func TestBuildTimelinePreservesMuxerState(t *testing.T) {
 }
 
 func TestBuildTimelineDeduplicatesAssertFail(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	events := strings.Join([]string{
 		`{"ts":"2026-12-06T06:00:01Z","event":"step","detail":"start"}`,
@@ -72,6 +74,7 @@ func TestBuildTimelineDeduplicatesAssertFail(t *testing.T) {
 }
 
 func TestBuildTimelineRendersLegacyAndStructuredEvents(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	events := strings.Join([]string{
 		`{"ts":"2026-12-06T06:01:00.123Z","event":"step","detail":"connect"}`,
@@ -112,6 +115,7 @@ func TestBuildTimelineRendersLegacyAndStructuredEvents(t *testing.T) {
 }
 
 func TestRunMainSkipsUnknownMuxer(t *testing.T) {
+	t.Parallel()
 	outDir := filepath.Join(t.TempDir(), "skip-out")
 	code := runMain([]string{"--muxer", "nonexistent-muxer", "--net", "clean", "--out", outDir})
 	if code != 0 {
@@ -144,6 +148,7 @@ func TestRunMainSkipsUnknownMuxer(t *testing.T) {
 // an untriaged regression. It also covers that the annotation stays absent on
 // other muxers and on a PASS.
 func TestWriteReportNoKnownGaps(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		muxer string
@@ -171,6 +176,7 @@ func TestWriteReportNoKnownGaps(t *testing.T) {
 }
 
 func TestScanNodeLogForFatalAndTimelinePreservation(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cleanPath := filepath.Join(dir, "clean.log")
 	if err := os.WriteFile(cleanPath, []byte("connected as qa-node\n[harness] node process pid=1\n"), 0o644); err != nil {

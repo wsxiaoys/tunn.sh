@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -512,10 +511,9 @@ type baseServerSim struct {
 	mu            sync.Mutex
 	probeChs      []chan struct{}
 	netChangeSubs []chan link.NetChange
-	routes        []link.Route
+	routes        *simutil.RouteTracker
 	linkStates    []bool
 	reconnects    []link.ReconnectStatus
-	routeNotify   chan struct{}
 }
 
 func (b *baseServerSim) initBase(t *testing.T, opts simOptions) {
@@ -531,7 +529,7 @@ func (b *baseServerSim) initBase(t *testing.T, opts simOptions) {
 	b.clients = simutil.NewClientPool(wan, simutil.ClientPoolOptions{DefaultLatency: opts.directLatency, NAT: opts.callerNAT})
 	b.nodes = make(map[string]*simNode)
 	b.pool = &relayssh.RelayPool{}
-	b.routeNotify = make(chan struct{}, 128)
+	b.routes = simutil.NewRouteTracker()
 	b.stunPrimary = wan.STUN(netip.AddrFrom4([4]byte{192, 0, 2, 10}))
 	b.stunSecondary = wan.STUN(netip.AddrFrom4([4]byte{192, 0, 2, 11}))
 }
@@ -712,13 +710,7 @@ func (s *baseServerSim) dialClientOnAddr(ctx context.Context, clientName, addr s
 			return ch, unsub
 		},
 		OnRoute: func(rt link.Route) {
-			s.mu.Lock()
-			s.routes = append(s.routes, rt)
-			s.mu.Unlock()
-			select {
-			case s.routeNotify <- struct{}{}:
-			default:
-			}
+			s.routes.Record(rt)
 			if onRoute != nil {
 				onRoute(rt)
 			}
@@ -788,31 +780,10 @@ func (s *baseServerSim) Roam() {
 	}
 }
 
-func (s *baseServerSim) RouteHistory() []link.Route {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return slices.Clone(s.routes)
-}
+func (s *baseServerSim) RouteHistory() []link.Route { return s.routes.History() }
 
 func (s *baseServerSim) WaitForRoute(timeout time.Duration, afterIdx int, wantKinds ...string) (link.Route, bool) {
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
-	for {
-		s.mu.Lock()
-		for i := afterIdx; i < len(s.routes); i++ {
-			rt := s.routes[i]
-			if slices.Contains(wantKinds, rt.Kind) {
-				s.mu.Unlock()
-				return rt, true
-			}
-		}
-		s.mu.Unlock()
-		select {
-		case <-s.routeNotify:
-		case <-deadline.C:
-			return link.Route{}, false
-		}
-	}
+	return s.routes.WaitFor(timeout, afterIdx, wantKinds...)
 }
 
 func (s *baseServerSim) ActivePeerRelay() string {
