@@ -1,6 +1,6 @@
 # iPad / wide-screen support — Flutter client additions
 
-Status: **implemented on the Flutter client** (last updated 2026-12-22).
+Status: **implemented on the Flutter client** (last updated 2026-12-28).
 
 This document records the iPad/wide-screen surface added to the Flutter client:
 a native tablet shell for iPadOS (`TargetPlatform.iOS`) and the supporting
@@ -37,12 +37,15 @@ Phone/Android parity is enforced inside shared widgets as well: behavior that
 changes for iPad is gated on `shellLayoutClassOf(context).isTablet` (or
 `isTabletShellWindow` / `isAdaptiveSheetWide`). iPhones and Android keep the
 master behavior — 40px header row / 59px header, original onboarding copy and
-full-width column, original tab labels/status dots and Appearance controls, the
-720dp files-panel drawer breakpoint, and routing `showTunnAdaptiveSheet` to the
-original `showModalBottomSheet` flags. The iPad keyboard-bar preference is OFF
-by default, while compact phones and iPad Slide Over always keep the bar (master
-behavior); the keyboard-bar toggle button (header icon and Appearance switch)
-is iPad-only. The `RoomWatchCoordinator` is unchanged from master.
+full-width column, original Appearance controls, the 720dp files-panel drawer
+breakpoint, and routing `showTunnAdaptiveSheet` to the original
+`showModalBottomSheet` flags. Tab titles resolve through the same
+`resolveTerminalTabDisplay` / `resolveAgentRowDisplay` rule on phone and iPad;
+labels are not prefixed or ordinal-decorated on iPad. The terminal shortcut
+keyboard bar is always visible on iPad with no show/hide header icon or
+Appearance switch; compact phones/Android keep master behavior. Fit Width is
+not forced on iPad: it follows the saved preference and the header Fit Width
+toggle. The `RoomWatchCoordinator` is unchanged from master.
 
 ## Shell and navigation
 
@@ -51,9 +54,14 @@ is iPad-only. The `RoomWatchCoordinator` is unchanged from master.
 - Sidebar widths: docked **320dp** default, resizable in `[260, 400]`;
   double-tapping the resize handle resets it to **320dp**. The portrait/slide-over
   sidebar is capped at `min(340dp, 85% of window width)`.
-- `WorkspaceNavCluster` appears whenever the sidebar is not shown inline:
-  sidebar toggle plus an Inbox button carrying the shared unread pill. Inbox is
-  a first-class entry above Appearance in the sidebar footer.
+- The 56dp `WideSidebarRail` is the collapsed navigation surface: whenever a
+  terminal is visible in `tabletOverlay` (portrait) or the sidebar is collapsed
+  in `tabletDocked`, it shows the sidebar toggle, Inbox badge, node initial
+  tiles with status/attention badges, Quick Switcher, Appearance and a
+  light/dark toggle. A 1dp hairline separates it from the terminal; the portrait
+  overlay slides over it without shifting the rail or terminal. The header's
+  `WorkspaceNavCluster` is hidden while the rail is present.
+- Inbox remains an entry above Appearance in the expanded sidebar footer.
 - `TabletSidebarOverlay` is the left slide-over used in `tabletOverlay` while a
   terminal is visible: scrim dismissal, left-edge swipe to open, focus
   save/restore, and overlay dismissal when a node/tab is selected.
@@ -65,9 +73,10 @@ is iPad-only. The `RoomWatchCoordinator` is unchanged from master.
   without the sidebar's working/blocked/last-tab confirmation, awaits the close
   RPC, and shows a failure toast instead of silently dropping errors.
 - Adaptive modals (`usesFloatingModals`) use floating dialogs for pickers/actions
-  and right drawers of **400dp** (Inbox), **420dp** (Web Hub) and **440dp**
-  (SFTP Files). Appearance (`520×680`, surface key `appearance-wide-dialog`),
-  Network (`maxWidth: 480`, `useRootNavigator: true`), Inbox, Web Hub, SFTP Files
+  and right drawers of **400dp** (Inbox), **420dp** (Web) and **440dp**
+  (SFTP Files). The wide shell opens master's `RoomWebHubView` in the Web
+  drawer from the sidebar room action. Appearance (`520×680`, surface key
+  `appearance-wide-dialog`), Network (`maxWidth: 480`, `useRootNavigator: true`), Inbox, Web, SFTP Files
   and other browser/terminal sheets go through `showTunnAdaptiveSheet`. The
   Quick Switcher is a horizontally centered, top-anchored `showDialog`
   (`Alignment.topCenter`, `insetPadding: EdgeInsets.fromLTRB(32, 72, 32, 48)`,
@@ -86,7 +95,9 @@ is iPad-only. The `RoomWatchCoordinator` is unchanged from master.
   (`Direct` / exit node / `VPN · …` / `System VPN`) above `Send feedback` and
   `Disconnect`, matching the Room/Inbox menus.
 - Quick Switcher is reachable from `Cmd+K`, the sidebar brand-row search button
-  (`wide-sidebar-quick-switch`), and the empty-workspace `Switch node` button.
+  (`wide-sidebar-quick-switch`), the slim rail search button, and the
+  empty-workspace `Switch node` button. The header Search button is temporarily
+  removed; the header Close-pane button is also temporarily removed.
   It lists online and sleeping nodes plus sleeping-node agents, with the shared
   `sleeps · wakes on connect` subtitle (and `· <node>:<location>` for agents),
   so sleeping targets can be woken from search. Rows use a 44dp minimum height
@@ -136,14 +147,14 @@ and, when the session has tabs, a 44×44 `+ New tab` button.
 - Node rows are 48dp tall, with an 8dp leading inset, a 24dp icon well
   (7dp radius, 15dp computer icon + 9dp online/offline dot) and 8dp before the
   name/subtitle (title starts at card-local 40dp / sidebar-global 50dp).
-  Trailing actions are ordered `[web] [+] [chevron]`: the inline globe
-  (`wide-node-web-<node>`, 44×44dp), the inline `+`
+  Trailing actions are ordered `[+] [chevron]`: the inline `+`
   (`wide-node-new-tab-<node>`, 44×44dp, shown on online nodes when a muxer is
   available and omitted on a connected plain shell without a muxer), and the
-  disclosure chevron (`wide-node-toggle-<node>`, 44×48dp).
+  disclosure chevron (`wide-node-toggle-<node>`, 44×48dp). The node Web-UI
+  action lives in the iPad terminal header instead of the sidebar row.
 - **Childless nodes reserve the same trailing disclosure slot** as an empty
-  box, so `+`, globe buttons and attention badges line up vertically across
-  every node row even when one node has no leaves.
+  box, so `+` buttons and attention badges line up vertically across every node
+  row even when one node has no leaves.
 - Each **expanded node** wraps its node row and leaves in one soft, borderless
   group card (`wide-node-group-<node>`, 10dp radius, foreground tint at 3.2%
   light / 3.8% dark, 8dp between groups). Collapsed or childless nodes draw no
@@ -158,16 +169,24 @@ and, when the session has tabs, a 44×44 `+ New tab` button.
   edge.
 - The active leaf is marked by a tinted pill (no leading accent bar); a
   collapsed active node takes the active highlight over from its hidden leaf.
-- Labels use shared disambiguation (`terminal_tab_labels.dart`): `cwdLabel`, then
-  `workspaceLabel`, then path basename, then `#N`; generic `Pi` labels are
-  qualified once (`Pi · coding`, not `Pi · coding · coding`).
+- The `NODES` header carries an `All / Active / Attention` filter strip
+  (`wide-sidebar-node-filter`, 44dp tap height, selected semantics). `Active`
+  keeps online nodes; `Attention` keeps nodes with blocked/error attention.
+  An empty result shows `wide-sidebar-filter-empty`.
+- Leaf titles use the same `resolveTerminalTabDisplay` /
+  `resolveAgentRowDisplay` rule as iOS phone (and the header chip), with no
+  iPad-only prefix, qualifier or `#N` ordinal. Leaves are two lines tall
+  (48dp + 2dp gap): line 1 is the title plus status/time, line 2 is the muted
+  cwd/location. Blocked/error rows show generic `Blocked` / `Error` pills with
+  the precise agent message in the tooltip; working rows show optional `NN%`
+  plus a ring dot; done uses a soft dot. Leaf scrollers cap at 250dp (275dp for
+  the active touch node).
 
 ### Leaf tail metadata and close actions
 
-- All leaf rows share the same right edge: relative time (11px tabular
-  figures, min 24dp, right-aligned) is flush right; when present, the status
-  dot sits immediately left of the time (`timeStatusGap = 6dp`). No row shows
-  an inline `×`.
+- All leaf rows share the same right edge: line 1 ends with the status
+  pill/dot and relative time (11px tabular figures, min 24dp, right-aligned);
+  line 2 keeps the muted location. No row shows an inline `×`.
 - Close actions apply to **all live leaves, active or inactive**:
   - swipe left (`Dismissible`, `endToStart`, 40% threshold) to reveal the red
     `× Close` background; the sliding content is clipped to the pill radius so
@@ -199,9 +218,10 @@ and, when the session has tabs, a 44×44 `+ New tab` button.
   connect`) so tapping wakes them, while offline rows are dimmed and
   non-interactive. Status uses the three-state room model (online / sleeping /
   offline).
-- **Globe button** (`wide-node-web-<node>`): online rows only; opens
-  `BrowserPortSheet` with common ports (`3000`, `5173`, `8000`, `8080`) and a
-  custom-port field, then opens `http://<node>.tunn:<port>` in the in-app
+- **Node Web-UI button** (`terminal_header_node_web`): the header globe action
+  replaces the old sidebar row globe; shown for an online active node on iPad.
+  It opens `BrowserPortSheet` with common ports (`3000`, `5173`, `8000`, `8080`)
+  and a custom-port field, then opens `http://<node>.tunn:<port>` in the in-app
   browser as a new browser tab. It does not modify any server port or create an
   SSH terminal tab.
 - **Disclosure chevron**: expands/collapses that node's leaf list; childless
@@ -209,27 +229,39 @@ and, when the session has tabs, a 44×44 `+ New tab` button.
 
 ## Terminal header and badges
 
-- The iPad header shows a compact current-tab chip (`TerminalCurrentTabChip`)
-  only while the sidebar is not inline (collapsed or floating) and the session
-  has tabs. It shows the harness/terminal icon, shared tab label, status dot
-  and tab count (the count badge appears only when there is more than one tab
-  and switches to the blocked colour when another tab is blocked); tapping it
-  reveals the sidebar focused on that tab. It never closes a tab and never opens
-  All tabs; it has a 44dp minimum tap height.
-- The header also provides a 44×44 `+ New tab` action on iPad when the session
-  has a muxer or tabs (`hasTabs`; plain shells get no `+`). The header keeps
-  horizontal swipe to switch to the previous/next tab.
-- Route (`Direct · 1ms` / `Resuming`) and current-tab badges share one
+- The iPad header stays two rows (48dp title row + meta row). Whenever the
+  session has tabs it shows the `node / tab` breadcrumb: node title, `/`,
+  `TerminalCurrentTabChip`, and the route pill. The breadcrumb and full route
+  label (including latency, e.g. `Direct · 8ms` / `Peer relay · 24ms`;
+  `Resuming` when the link is down) are never hidden or latency-truncated to
+  fit; the node title and tab chip ellipsize instead. The chip shows the
+  canonical `resolveTerminalTabDisplay` title (same as the sidebar and phone),
+  harness/terminal icon, status dot and blocked tint — no visible tab count or
+  sequence badge. When squeezed it drops the dot first, then the icon, before
+  the label; tapping it reveals the sidebar focused on that tab. It never
+  closes a tab and never opens All tabs; it has a 44dp minimum tap height.
+- The header carries the `+ New tab` action on iPad when the session has a
+  muxer or tabs (`hasTabs`; plain shells get no `+`), preserves horizontal swipe
+  to switch tabs, and shows the node Web-UI globe
+  (`terminal_header_node_web`) after Files for an online active node. The
+  previous header Search/Quick-Switcher and Close-pane buttons are
+  temporarily removed; Quick Switcher remains on the sidebar/rail search and
+  `Cmd+K`.
+- iPad spacing gives the title cluster room: 8dp trailing padding, at least
+  12dp between the route pill and the next cluster, 8dp after the attention
+  pill, and 4dp between action buttons. Below a 640dp title-row width,
+  Fit Width / Input line / Files move into a 44dp More menu
+  (`terminal_header_overflow`); 744dp portrait and wider keep every action
+  visible. Phones keep the original spacing and actions.
+- Route (`Direct · 8ms` / `Resuming`) and current-tab badges share one
   `TerminalHeaderBadge` visual system: 28dp pill, 8dp radius, 12px/w600 labels
   with tabular figures, 10dp title gap and 8dp badge gap. Tappable badges center
-  the 28dp pill inside a 44dp touch target.
-- The header keyboard icon is an iPad-only temporary show/hide override for the
-  shortcut keyboard bar; it does not write the Appearance preference, and
-  changing `Show virtual keyboard bar` in Appearance clears the temporary
-  override. Phones and iPad Slide Over always show the keyboard bar and have no
-  keyboard-bar toggle button (the Input line/compose control remains). On iPad
-  the header's Back/New tab/Input line/keyboard-bar/Files/Close pane controls
-  all use 44×44 touch targets (40×40 on phone).
+  the 28dp pill inside a 44dp touch target. The blocked-agent attention pill
+  counts blocked jump targets (not errors) and jumps to the next blocked
+  agent/tab; sidebar Attention still includes blocked and error rows.
+- On iPad the header's Back/New tab/Fit width/Input line/Files/Web controls all
+  use 44×44 touch targets (40×40 on phone). The Fit Width toggle is shown
+  (not just forced on), and there is no keyboard-bar toggle.
 
 ## Terminal and input on iPad
 
@@ -237,11 +269,11 @@ and, when the session has tabs, a 44×44 `+ New tab` button.
   and `tabletDocked`); rotation keeps the embedded session alive and re-claims
   the muxer PTY size leadership (e.g. `hc`, via `notifyFocus(force: true)`).
   Only the compact phone shell pushes `TerminalPage` as a route.
-- Wide embedded terminals force Fit Width on; the header Fit-width toggle is
-  hidden on wide embedded iPad. Once sessions exist, `TerminalPage` owns the
-  effective auto-resize value. Shrinking from the embedded workspace into compact
-  Split View / Slide Over re-syncs the compact theme Fit Width preference
-  (`AppShell._reconcileTerminalPresentation`), and growing back re-forces it on.
+- Fit Width is not forced on for iPad: the embedded terminal uses the saved
+  `terminalAutoResize` preference and the header Fit-width toggle is available.
+  `TerminalPage` still owns the effective auto-resize value for the embedded
+  session; compact Split View / Slide Over keeps the same preference instead of
+  being overridden.
 - `showTerminalNewTabFlow` is shared by the three iPad new-tab entry points
   (sidebar `+`, header `+` and `Cmd+T`): it checks control-channel degradation
   / snapshot tabs and opens the recovery sheet first, otherwise opens the New
@@ -258,53 +290,35 @@ and, when the session has tabs, a 44×44 `+ New tab` button.
 - The shell Scaffold uses `resizeToAvoidBottomInset: false`; the embedded
   `TerminalPage` owns the soft-keyboard inset (keyboard bar, dismiss control,
   locked PTY rows) so the keyboard does not strip view insets from the body.
-- The upload entry lives only on the iPad/wide embedded Input line
-  (`TerminalPaneInput.showComposeUpload`, wired from `TerminalPage.embedded`)
-  as a trailing menu (`terminal_compose_upload_button`) with two items:
-  **Photo / Screenshot** (`terminal_compose_upload_photo`, reusing the upload-tap
-  handler: recent-screenshot markup when armed, otherwise the photo picker) and
-  **Choose File** (`terminal_compose_upload_file`). Compact phone Input line has
-  no upload menu and keeps its original Material/padding chrome.
-- The shortcut keyboard bar (`Show virtual keyboard bar` in Appearance):
-  - **iPad tablet default is OFF** (`terminalShowKeyboardBar = false`), unless
-    the user explicitly enables it. Compact phones and iPad Slide Over
-    (`!isTablet`) **always keep the bar** regardless of the preference, matching
-    master: Esc/Tab/Ctrl/Alt/arrows, the herdr `[N]` tab selector, and the
-    upload key remain available. Only iPad tablet windows expose the
-    keyboard-bar show/hide controls (header icon + Appearance switch).
-  - Defaults are not written by unrelated preference saves;
-    `terminalShowKeyboardBarExplicit` is false until a choice is saved. Window
-    resizes (Split View / Stage Manager) re-evaluate the iPad form factor
-    without turning the bar on; entering compact Slide Over restores the bar.
-  - Preference storage uses `tunn.terminal_show_keyboard_bar.v2`; explicit v2
-    choices persist and are honored on iPad tablet windows. Legacy `v1=false` is
-    preserved; old auto-saved legacy `v1=true` maps to the OFF iPad default.
-    Legacy `v1` values count as explicit storage and are migrated to `v2` (with
-    the legacy key deleted) on the next save; an explicit `v2` value always wins
-    over `v1`.
-  - While the active tab is blocked, the blocked keypad still surfaces even
-    when the bar preference is OFF; compact layouts have no toggle and always
-    keep the blocked keypad reachable, while the iPad header icon can hide it
-    temporarily per prompt.
-  - The iPad keyboard bar omits the herdr `[N]` tab selector but keeps the
-    literal `Tab` key.
+- The iPad Input line no longer carries a trailing upload menu
+  (`showComposeUpload` is not wired on iPad); upload stays on the shortcut
+  keyboard bar's upload keycap (recent-screenshot markup when armed, otherwise
+  the picker), matching the compact chrome.
+- The shortcut keyboard bar is **always visible on iPad**; there is no
+  show/hide toggle in the header or Appearance (the Appearance keyboard-rows
+  editor remains). Compact phones and iPad Slide Over keep master behavior:
+  Esc/Tab/Ctrl/Alt/arrows, the herdr `[N]` tab selector, and the upload key
+  remain available. While the active tab is blocked, the blocked keypad
+  surfaces as before. The iPad keyboard bar omits the herdr `[N]` tab selector
+  but keeps the literal `Tab` key. Legacy `terminalShowKeyboardBar` storage and
+  migration remain for compatibility, but the UI no longer exposes a toggle.
 
 ## Verification and tooling
 
 Primary widget/integration coverage:
 
 - `flutter/test/app/ipad_tablet_shell_test.dart` — layout classes, rotation,
-  overlay/docked sidebar, split-view reconciliation, hardware shortcuts,
-  keyboard-bar toggles (hidden `[N]`, kept literal `Tab`, header temporary
-  override), iPad-only upload entry, 12dp iPad pane gutter vs edge-to-edge
-  compact route.
+  overlay/docked sidebar + slim rail, split-view reconciliation, hardware
+  shortcuts, header breadcrumb/route latency/attention/More menu, tablet Web
+  drawer, 12dp iPad pane gutter vs edge-to-edge compact route.
 - `flutter/test/app/ipad_touch_and_keyboard_test.dart` — touch targets
   (including wide-dialog close >=44dp and Inbox drawer), soft keyboard inset
   (Input line/Raw modes, CJK input), touch flows, orientation state.
 - `flutter/test/app/ipad_sidebar_tab_management_test.dart` — sidebar tree
-  geometry (room block, reading spine, reserved chevron slot), tail time and
-  dot alignment, all-live-leaf swipe and long-press close, per-node `+`, inline
-  globe targets, disambiguation.
+  geometry (room block, reading spine, reserved chevron slot), filter strip,
+  two-line leaf pills (generic Blocked/Error, folder line 2), tail alignment,
+  all-live-leaf swipe and long-press close, per-node `+`, canonical tab titles
+  aligned with phone/header.
 - `flutter/test/app/app_shell_in_app_alerts_test.dart` — wide workspace and
   embedded-terminal alerts, viewed-tab suppression, Inbox drawer suppression.
 - `flutter/test/app/app_shell_room_teardown_test.dart` — teardown/disconnect
@@ -313,27 +327,25 @@ Primary widget/integration coverage:
   live status sync.
 - `flutter/test/features/browser/network_sheet_test.dart` — Network sheet
   summary, host-rewrite sub-view, adaptive wide dialog.
-- `flutter/test/core/theme_sheet_test.dart` — Appearance sheet controls,
-  keyboard row editor, and compact phones hiding the iPad-only switches.
-- `flutter/test/features/terminal/terminal_tab_labels_test.dart` — shared tab
-  label disambiguation.
+- `flutter/test/core/theme_sheet_test.dart` — Appearance sheet controls and
+  keyboard row editor (the keyboard-bar switch is removed).
+- `flutter/test/features/terminal/terminal_tab_display_test.dart` — canonical
+  tab-title resolution shared by phone, sidebar, header chip and tab selector.
 - `flutter/test/features/terminal/terminal_files_panel_test.dart` — files panel
   presentation, including the 720dp right-drawer breakpoint on non-iPad wide
   viewports.
 - `flutter/test/features/terminal/terminal_status_test.dart` — phone header
   geometry regression (40px row / 59px total header).
 - `flutter/test/features/terminal/terminal_page_test.dart` — compact phone
-  always keeps the keyboard bar (Esc/Tab/Ctrl/Alt, `[N]`, upload) even with the
-  iPad preference OFF, keeps the Input line/compose control, and has no
-  keyboard-bar toggle button.
+  keyboard bar (Esc/Tab/Ctrl/Alt, `[N]`, upload), Input line/compose control,
+  and no keyboard-bar toggle button on any layout.
 - `flutter/test/core/adaptive_modal_sheet_test.dart` — iPad floating dialog and
   right drawer vs compact bottom sheet.
-- `flutter/test/core/theme_controller_window_size_test.dart` — keyboard-bar
-  default stays off across iPad/phone window sizes and explicit choices
-  persist.
+- `flutter/test/core/theme_controller_window_size_test.dart` — terminal
+  window-size preference behavior across iPad/phone sizes.
 - `flutter/test/core/theme_preferences_repository_test.dart` — preference
-  defaults, keyboard-row migration and persistence, plus keyboard-bar
-  `v1→v2` migration and OFF default.
+  defaults, keyboard-row migration and persistence, and legacy keyboard-bar
+  preference migration.
 - `flutter/test/features/room/onboarding_wide_test.dart` — iPad landscape
   two-column, iPad portrait single-column, and iPhone landscape keeping the
   master full-width single column and phone copy.
@@ -356,7 +368,7 @@ flutter test --no-pub \
   test/features/browser/network_sheet_test.dart \
   test/features/browser/browser_page_test.dart \
   test/features/room/onboarding_wide_test.dart \
-  test/features/terminal/terminal_tab_labels_test.dart \
+  test/features/terminal/terminal_tab_display_test.dart \
   test/features/terminal/terminal_files_panel_test.dart \
   test/features/terminal/terminal_status_test.dart \
   test/features/terminal/terminal_narrow_layout_test.dart \
@@ -373,8 +385,9 @@ flutter test --no-pub \
 - Always-overlay portrait sidebar (sidebar as a drawer even with no terminal
   visible) was discussed but is not implemented; current `tabletOverlay`
   behavior is inline while idle, slide-over when a terminal is visible.
-- Tab rename/reorder (protocol work), searchable All-tabs panel, workspace
-  grouping, sidebar width persistence and a blocked-only filter are deferred.
+- Tab rename/reorder (protocol work), a searchable All-tabs panel, sidebar
+  width persistence, and re-adding the temporarily removed header Search /
+  Close-pane buttons are deferred/open.
 - iPad embedded `WKWebView` dev preview, separate zoom controls and a right-click
   close menu are deferred follow-ups.
 
@@ -392,14 +405,15 @@ flutter test --no-pub \
 | Slide-over sidebar + edge swipe | `flutter/lib/app/tablet_sidebar_overlay.dart` |
 | Sidebar toggle + Inbox cluster | `flutter/lib/app/workspace_nav_cluster.dart` |
 | Header, route/tab badges, current-tab chip | `flutter/lib/features/terminal/presentation/widgets/terminal_header.dart`, `terminal_header_badge.dart`, `terminal_current_tab_chip.dart` |
-| Shared tab labels | `flutter/lib/features/terminal/domain/terminal_tab_labels.dart` |
-| Node globe / port picker / in-app browser URL | `flutter/lib/features/browser/presentation/browser_home_widgets.dart`, `flutter/lib/app/app_shell_routes.dart` |
+| Canonical tab display title | `flutter/lib/features/terminal/domain/terminal_tab_display.dart`, `flutter/lib/core/domain/agent_display.dart` |
+| Node Web action / port picker / in-app browser URL | `flutter/lib/features/terminal/presentation/widgets/terminal_header.dart`, `flutter/lib/features/browser/presentation/browser_home_widgets.dart`, `flutter/lib/app/app_shell_routes.dart` |
+| Wide Web hub drawer | `flutter/lib/app/app_shell_routes.dart` (`RoomWebHubView`) |
 | Terminal embedded / Fit Width / keyboard bar | `flutter/lib/features/terminal/presentation/terminal_page.dart`, `widgets/terminal_pane.dart`, `widgets/terminal_pane_params.dart` |
 | Wide terminal gutter | `flutter/lib/features/terminal/presentation/widgets/terminal_surface.dart` |
 | Wide tab selector / new-tab dialog | `flutter/lib/features/terminal/presentation/widgets/terminal_tab_selector.dart` |
 | Terminal preference sync / Fit Width ownership | `flutter/lib/main.dart` |
 | Shared new-tab flow + recovery pre-check | `flutter/lib/features/terminal/presentation/terminal_new_tab_flow.dart` |
-| Wide Input line upload entry / phone chrome | `flutter/lib/features/terminal/presentation/widgets/terminal_compose_input_bar.dart` |
+| Input line / keyboard-bar upload chrome | `flutter/lib/features/terminal/presentation/widgets/terminal_compose_input_bar.dart` |
 | Wide dialog chrome (44dp Back/Close) | `flutter/lib/features/terminal/presentation/widgets/terminal_new_tab_view.dart`, `terminal_folder_browser_view.dart`, `terminal_tab_list_items.dart` |
 | Onboarding breakpoint guard | `flutter/lib/features/room/presentation/onboarding_page.dart` |
 | Keyboard-bar defaults, reactive window size + explicit/v1→v2 migration | `flutter/lib/core/theme/theme_preferences_repository.dart`, `theme_controller.dart`, `flutter/lib/app/app_shell.dart` |
