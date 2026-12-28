@@ -2,15 +2,21 @@ package sh.tunn.app
 
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.BinaryMessenger
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
- * Safe placeholder [KeyBridge] host implementation for Android until T-126
- * implements Android StrongBox / TEE Keystore backing.
- *
- * Reports `isHardwareKeySupported() == false` so Dart cleanly falls back to
- * software Ed25519 keys, and fails closed on hardware-key operations.
+ * Pigeon [KeyBridge] host implementation delegating to Android StrongBox / TEE
+ * Keystore via [HardwareKeyStore] on [ioDispatcher] so Keystore binder IPC
+ * never stalls the Flutter UI thread.
  */
-class TunnKeyBridge : KeyBridge {
+class TunnKeyBridge internal constructor(
+    private val store: HardwareKeyStoreApi = HardwareKeyStore,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+) : KeyBridge {
+    constructor() : this(store = HardwareKeyStore, ioDispatcher = Dispatchers.IO)
+
     private var messenger: BinaryMessenger? = null
 
     fun register(flutterEngine: FlutterEngine) {
@@ -24,38 +30,60 @@ class TunnKeyBridge : KeyBridge {
         messenger = null
     }
 
-    override suspend fun isHardwareKeySupported(): Boolean = false
-
-    override suspend fun generateHardwareKey(keyId: String): HardwareKeyInfo {
-        throw KeyBridgeError(
-            code = "hardware_unsupported",
-            message = "Android hardware keystore is not yet implemented.",
-            details = null,
-        )
+    override suspend fun isHardwareKeySupported(): Boolean = withContext(ioDispatcher) {
+        store.isHardwareKeySupported()
     }
 
-    override suspend fun getHardwarePublicKey(keyId: String): HardwareKeyInfo? = null
-
-    override suspend fun signHardwareKey(keyId: String, payload: ByteArray): ByteArray {
-        throw KeyBridgeError(
-            code = "hardware_unsupported",
-            message = "Android hardware keystore is not yet implemented.",
-            details = null,
-        )
+    override suspend fun generateHardwareKey(keyId: String): HardwareKeyInfo = runBridgeCall {
+        toBridgeInfo(store.generateHardwareKey(keyId))
     }
+
+    override suspend fun getHardwarePublicKey(keyId: String): HardwareKeyInfo? = runBridgeCall {
+        store.getHardwarePublicKey(keyId)?.let(::toBridgeInfo)
+    }
+
+    override suspend fun signHardwareKey(keyId: String, payload: ByteArray): ByteArray =
+        runBridgeCall {
+            store.signHardwareKey(keyId, payload)
+        }
 
     override suspend fun ecdhHardwareKey(
         keyId: String,
         peerUncompressedPub65: ByteArray,
-    ): ByteArray {
-        throw KeyBridgeError(
-            code = "hardware_unsupported",
-            message = "Android hardware keystore is not yet implemented.",
-            details = null,
-        )
+    ): ByteArray = runBridgeCall {
+        store.ecdhHardwareKey(keyId, peerUncompressedPub65)
     }
 
     override suspend fun deleteHardwareKey(keyId: String) {
-        // Safe no-op while Android hardware keystore is unimplemented.
+        runBridgeCall {
+            store.deleteHardwareKey(keyId)
+        }
     }
+
+    private suspend fun <T> runBridgeCall(block: () -> T): T = withContext(ioDispatcher) {
+        try {
+            block()
+        } catch (e: HardwareKeyStoreException) {
+            throw KeyBridgeError(
+                code = e.code,
+                message = e.message,
+                details = null,
+            )
+        } catch (e: KeyBridgeError) {
+            throw e
+        } catch (e: Throwable) {
+            throw KeyBridgeError(
+                code = "hardware_key_error",
+                message = e.message ?: e.javaClass.simpleName,
+                details = null,
+            )
+        }
+    }
+
+    private fun toBridgeInfo(record: HardwareKeyRecord): HardwareKeyInfo = HardwareKeyInfo(
+        keyId = record.keyId,
+        publicKeyOpenSSH = record.publicKeyOpenSSH,
+        fingerprintSha256 = record.fingerprintSha256,
+        backing = record.backing,
+    )
 }

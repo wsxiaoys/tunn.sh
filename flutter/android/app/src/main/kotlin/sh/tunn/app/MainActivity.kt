@@ -31,6 +31,7 @@ class MainActivity : FlutterFragmentActivity() {
             // blocking user screenshots or screen capture.
             setRecentsScreenshotEnabled(false)
         }
+        TunnHardwareLibtunnCallbacks.register()
         pushBridge.handleIntent(intent)
         shareBridge.handleIntent(intent)
     }
@@ -47,6 +48,7 @@ class MainActivity : FlutterFragmentActivity() {
         feedbackBridge.register(flutterEngine)
         vpnBridge.register(flutterEngine)
         keyBridge.register(flutterEngine)
+        TunnHardwareLibtunnCallbacks.register()
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
