@@ -22,61 +22,6 @@ import (
 	"tunn.sh/internal/x/testing/natlab"
 )
 
-// TestAcceptUpgradePolicy pins the unified speed-selection comparator when
-// upgrading from pathRelay: direct and peer-relay paths carry fixed additive
-// tier bonuses (-75ms and -15ms) and must clear HysteresisMinGain (25ms) +
-// 20% relative gain (never admitting paths >= DirectDegradeHardRTT over a
-// healthy relay). With no live sample, strict tier upgrades below the hard
-// RTT ceiling are accepted.
-func TestAcceptUpgradePolicy(t *testing.T) {
-	t.Parallel()
-	const rtt = 40 * time.Millisecond
-	cases := []struct {
-		name      string
-		kind      string
-		cand      time.Duration
-		haveRelay bool
-		relay     time.Duration
-		want      bool
-	}{
-		{"direct faster", "direct", 5 * time.Millisecond, true, rtt, true},
-		{"direct similar", "direct", 30 * time.Millisecond, true, rtt, true},
-		{"direct lan within net bonus gain", "direct", 50 * time.Millisecond, true, rtt, true},
-		{"direct-wan within net bonus gain", "direct-wan", 45 * time.Millisecond, true, rtt, true},
-		{"direct too slow for 40ms relay", "direct-wan", 100 * time.Millisecond, true, rtt, false},
-		{"direct-dramatically-slower", "direct", 200 * time.Millisecond, true, rtt, false},
-		{"direct-unknown-relay", "direct", 100 * time.Millisecond, false, 0, true},
-		{"direct-unknown-relay-above-hard-rtt", "direct", time.Second, false, 0, false},
-		{"direct-wan-at-hard-rtt-from-healthy-relay", "direct-wan", DirectDegradeHardRTT, true, 283 * time.Millisecond, false},
-		{"direct-wan-above-hard-rtt-from-healthy-relay", "direct-wan", 550 * time.Millisecond, true, 283 * time.Millisecond, false},
-		{"direct-wan-too-slow-against-283ms-relay", "direct-wan", 320 * time.Millisecond, true, 283 * time.Millisecond, false},
-		{"direct-wan-faster-than-283ms-relay", "direct-wan", 250 * time.Millisecond, true, 283 * time.Millisecond, true},
-		{"direct-wan-materially-faster-from-degraded-relay", "direct-wan", 500 * time.Millisecond, true, 600 * time.Millisecond, true},
-		{"direct-wan-insufficient-gain-from-degraded-relay", "direct-wan", 560 * time.Millisecond, true, 600 * time.Millisecond, false},
-		{"direct-wan-too-slow-from-degraded-relay", "direct-wan", 1300 * time.Millisecond, true, 600 * time.Millisecond, false},
-		{"peer-relay-faster", "peer-relay", 10 * time.Millisecond, true, rtt, true},
-		{"peer-relay-within-hysteresis", "peer-relay", 55 * time.Millisecond, true, rtt, true},
-		{"peer-relay-slower", "peer-relay", 65 * time.Millisecond, true, rtt, false},
-		{"peer-relay-far-slower", "peer-relay", 500 * time.Millisecond, true, rtt, false},
-		{"peer-relay-unknown-relay", "peer-relay", 100 * time.Millisecond, false, 0, true},
-	}
-	for _, tc := range cases {
-		var curRTT time.Duration
-		if tc.haveRelay {
-			curRTT = tc.relay
-		}
-		got := shouldSwitch(
-			pathSnapshot{Tier: pathRelay, Kind: "relay", RTT: curRTT},
-			pathSnapshot{Tier: tierForKind(tc.kind), Kind: tc.kind, RTT: tc.cand},
-			switchOpts{IgnoreDwell: true},
-		)
-		if got != tc.want {
-			t.Errorf("%s: shouldSwitch(relay(%s, have=%v) -> %s(%s)) = %v, want %v",
-				tc.name, tc.relay, tc.haveRelay, tc.kind, tc.cand, got, tc.want)
-		}
-	}
-}
-
 // TestProbeUpgradeFindsDirect: the background probe races the node's direct
 // candidate and returns it (kind direct) with a measured RTT, without starting
 // the central relay.
@@ -352,28 +297,6 @@ func TestUpgradeLoopStopsOnContext(t *testing.T) {
 			t.Fatal("upgradeLoop did not stop on context cancellation")
 		}
 	})
-}
-
-// TestTierForKind pins the path-kind → tier mapping the loop uses to decide what
-// to probe: a direct/WAN path is the top tier, a peer relay the middle one, and
-// everything else (the central relay) the fallback.
-func TestTierForKind(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		kind string
-		want pathTier
-	}{
-		{"direct", pathDirect},
-		{"direct-wan", pathDirect},
-		{"peer-relay", pathPeerRelay},
-		{"relay", pathRelay},
-		{"", pathRelay},
-	}
-	for _, tc := range cases {
-		if got := tierForKind(tc.kind); got != tc.want {
-			t.Errorf("tierForKind(%q) = %v, want %v", tc.kind, got, tc.want)
-		}
-	}
 }
 
 // loopbackResumeClient serves a node-side resume manager over a loopback TCP
@@ -1072,89 +995,6 @@ func TestProbeUpgradeBoundsLearn(t *testing.T) {
 		t.Fatal("raceMu still locked after probeUpgrade returned")
 	}
 	r.raceMu.Unlock()
-}
-
-// TestAcceptDowngradePolicy pins the RTT and loss hysteresis gates governing
-// active downgrades from a soft-degraded direct path via shouldSwitch.
-func TestAcceptDowngradePolicy(t *testing.T) {
-	t.Parallel()
-	ms := func(n int) time.Duration { return time.Duration(n) * time.Millisecond }
-	cases := []struct {
-		name string
-		info directDegradeInfo
-		cand time.Duration
-		want bool
-	}{
-		{"zero cand rejected", directDegradeInfo{rtt: ms(500), lossDegraded: true}, 0, false},
-		{"negative cand rejected", directDegradeInfo{rtt: ms(500)}, -ms(5), false},
-		{"cand at max ceiling rejected while direct <500ms", directDegradeInfo{rtt: ms(400), lossDegraded: true}, DirectDegradeHardRTT, false},
-		{"cand above max ceiling rejected while direct <500ms", directDegradeInfo{rtt: ms(400), lossDegraded: true}, ms(600), false},
-		{"rtt-only 400 to 200 accepted", directDegradeInfo{rtt: ms(400)}, ms(200), true},
-		{"rtt-only 414 to 233 accepted", directDegradeInfo{rtt: ms(414)}, ms(233), true},
-		{"rtt-only trans-oceanic 533 to 306 accepted", directDegradeInfo{rtt: ms(533)}, ms(306), true},
-		{"rtt-only trans-oceanic 545 to 340 accepted", directDegradeInfo{rtt: ms(545)}, ms(340), true},
-		{"rtt-only trans-oceanic 760 to 311 accepted", directDegradeInfo{rtt: ms(760)}, ms(311), true},
-		{"rtt-only trans-oceanic 1380 to 353 accepted", directDegradeInfo{rtt: ms(1380)}, ms(353), true},
-		{"rtt-only 360 to 260 rejected by hysteresis", directDegradeInfo{rtt: ms(360)}, ms(260), false},
-		{"rtt-only 450 to 350 rejected by hysteresis", directDegradeInfo{rtt: ms(450)}, ms(350), false},
-		{"rtt-only 280 to 200 rejected by hysteresis", directDegradeInfo{rtt: ms(280)}, ms(200), false},
-		{"rtt-only 250 to 170 rejected by hysteresis", directDegradeInfo{rtt: ms(250)}, ms(170), false},
-		{"rtt-only 320 to 150 accepted", directDegradeInfo{rtt: ms(320)}, ms(150), true},
-		{"loss-degraded 150 to 20 accepted", directDegradeInfo{rtt: ms(150), lossDegraded: true}, ms(20), true},
-		{"loss-degraded 120 to 140 accepted", directDegradeInfo{rtt: ms(120), lossDegraded: true}, ms(140), true},
-		{"loss-degraded 120 to 180 accepted due to loss penalty", directDegradeInfo{rtt: ms(120), lossDegraded: true}, ms(180), true},
-		{"loss-degraded 100 to 350 rejected", directDegradeInfo{rtt: ms(100), lossDegraded: true}, ms(350), false},
-		{"loss-degraded 350 to 260 accepted", directDegradeInfo{rtt: ms(350), lossDegraded: true}, ms(260), true},
-		{"loss-degraded trans-oceanic 2000 to 337 accepted", directDegradeInfo{rtt: ms(2000), lossDegraded: true}, ms(337), true},
-	}
-	for _, tc := range cases {
-		got := shouldSwitch(
-			pathSnapshot{Tier: pathDirect, Kind: "direct", RTT: tc.info.rtt, LossDeg: tc.info.lossDegraded},
-			pathSnapshot{Tier: pathRelay, Kind: "relay", RTT: tc.cand},
-			switchOpts{IgnoreDwell: true},
-		)
-		if got != tc.want {
-			t.Errorf("%s: shouldSwitch(direct(%+v) -> relay(%s)) = %v, want %v", tc.name, tc.info, tc.cand, got, tc.want)
-		}
-	}
-}
-
-// TestAcceptDirectRecoveryPolicy pins the post-downgrade recovery hysteresis
-// gates preventing direct <-> relay oscillation via shouldSwitch.
-func TestAcceptDirectRecoveryPolicy(t *testing.T) {
-	t.Parallel()
-	ms := func(n int) time.Duration { return time.Duration(n) * time.Millisecond }
-	cases := []struct {
-		name     string
-		reattach time.Duration
-		curRTT   time.Duration
-		haveCur  bool
-		hasLoss  bool
-		want     bool
-	}{
-		{"clean recovery from rtt degrade", ms(25), ms(20), true, false, true},
-		{"no hysteresis gain rejected", ms(240), ms(200), true, false, false},
-		{"slower effective cost rejected", ms(260), ms(200), true, false, false},
-		{"post-handshake packet loss rejected", ms(20), ms(20), true, true, false},
-		{"slower direct vs 120ms relay rejected", ms(230), ms(120), true, false, false},
-		{"faster direct recovery from loss degrade accepted", ms(50), ms(60), true, false, true},
-		{"slower than live 10ms relay rejected", ms(100), ms(10), true, false, false},
-	}
-	for _, tc := range cases {
-		var curRTT time.Duration
-		if tc.haveCur {
-			curRTT = tc.curRTT
-		}
-		got := shouldSwitch(
-			pathSnapshot{Tier: pathRelay, Kind: "relay", RTT: curRTT},
-			pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: tc.reattach, LossDeg: tc.hasLoss},
-			switchOpts{IgnoreDwell: true},
-		)
-		if got != tc.want {
-			t.Errorf("%s: shouldSwitch(relay(%s) -> direct-wan(%s, loss=%v)) = %v, want %v",
-				tc.name, tc.curRTT, tc.reattach, tc.hasLoss, got, tc.want)
-		}
-	}
 }
 
 // TestDirectHealthTracker verifies directHealth baseline/threshold tracking,

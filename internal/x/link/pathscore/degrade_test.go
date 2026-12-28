@@ -322,4 +322,105 @@ func TestDegradeTracker(t *testing.T) {
 			t.Fatalf("carried counters after counter reset = (%d,%d), want (0,0)", tr.prevWinSent, tr.prevWinLost)
 		}
 	})
+
+	t.Run("transient_spike_recovery_idle_preserves_suspect_and_zero_recv_no_false_silent", func(t *testing.T) {
+		var tr DegradeTracker
+		tr.Anchor(ConnStats{PacketsSent: 0, PacketsLost: 0}, 0)
+
+		// Healthy window sets baselineRTT = 40ms.
+		ev := tr.Sample(ConnStats{SmoothedRTT: ms(40), PacketsSent: 25, PacketsLost: 0})
+		if !ev.Evaluated || !ev.Healthy || tr.BaselineRTT() != ms(40) {
+			t.Fatalf("healthy window = %+v baseline=%v", ev, tr.BaselineRTT())
+		}
+
+		// 1st suspect window (40% severe loss).
+		ev = tr.Sample(ConnStats{SmoothedRTT: ms(50), PacketsSent: 50, PacketsLost: 10})
+		if !ev.Suspect || ev.Trigger || tr.SuspectWindows() != 1 {
+			t.Fatalf("1st suspect = %+v suspectWindows=%d", ev, tr.SuspectWindows())
+		}
+
+		// Idle tick while suspectWindows==1 must not reset or trigger.
+		ev = tr.Sample(ConnStats{SmoothedRTT: ms(50), PacketsSent: 50, PacketsLost: 10})
+		if ev.Evaluated || ev.Trigger || tr.SuspectWindows() != 1 {
+			t.Fatalf("idle after suspect = %+v suspectWindows=%d", ev, tr.SuspectWindows())
+		}
+
+		// Healthy recovery window resets suspectWindows and improves baselineRTT.
+		ev = tr.Sample(ConnStats{SmoothedRTT: ms(25), PacketsSent: 75, PacketsLost: 10})
+		if ev.Suspect || ev.Trigger || tr.SuspectWindows() != 0 || tr.BaselineRTT() != ms(25) {
+			t.Fatalf("recovery = %+v suspect=%d base=%v", ev, tr.SuspectWindows(), tr.BaselineRTT())
+		}
+
+		// Synthetic PacketsReceived==0 throughout never false-triggers silent blackhole.
+		var zeroRecv DegradeTracker
+		zeroRecv.Anchor(ConnStats{PacketsSent: 10, PacketsReceived: 0}, ms(20))
+		ev1 := zeroRecv.Sample(ConnStats{SmoothedRTT: ms(20), PacketsSent: 30, PacketsReceived: 0})
+		ev2 := zeroRecv.Sample(ConnStats{SmoothedRTT: ms(20), PacketsSent: 50, PacketsReceived: 0})
+		if ev1.Suspect || ev1.Silent || ev2.Suspect || ev2.Silent || ev2.Trigger {
+			t.Fatalf("zero PacketsReceived false-triggered: ev1=%+v ev2=%+v", ev1, ev2)
+		}
+	})
+
+	t.Run("two_window_nonsilent_trigger_and_latest_rtt_fallback", func(t *testing.T) {
+		// 1. Severe loss (30% at low 30ms RTT) requires 2 consecutive windows to trigger.
+		var sev DegradeTracker
+		sev.Anchor(ConnStats{PacketsSent: 0, PacketsReceived: 10}, ms(30))
+		ev1 := sev.Sample(ConnStats{SmoothedRTT: ms(30), PacketsSent: 30, PacketsLost: 9, PacketsReceived: 31})
+		if !ev1.Evaluated || !ev1.Suspect || !ev1.LossDegraded || ev1.Trigger {
+			t.Fatalf("severe loss window 1 = %+v, want suspect/lossDegraded without trigger", ev1)
+		}
+		ev2 := sev.Sample(ConnStats{SmoothedRTT: ms(30), PacketsSent: 60, PacketsLost: 18, PacketsReceived: 52})
+		if !ev2.Evaluated || !ev2.Suspect || !ev2.LossDegraded || !ev2.Trigger {
+			t.Fatalf("severe loss window 2 = %+v, want Trigger=true", ev2)
+		}
+
+		// 2. Moderate loss (25%) using LatestRTT with SmoothedRTT==0:
+		// healthy below DegradeLossMinRTT (80ms), 2-window trigger at DegradeLossMinRTT (100ms).
+		var mod DegradeTracker
+		mod.Anchor(ConnStats{PacketsSent: 0, PacketsReceived: 10}, ms(40))
+		evLow := mod.Sample(ConnStats{LatestRTT: ms(80), PacketsSent: 20, PacketsLost: 5, PacketsReceived: 25})
+		if !evLow.Evaluated || !evLow.Healthy || evLow.LossDegraded || evLow.Trigger || evLow.RTT != ms(80) {
+			t.Fatalf("moderate loss below RTT gate = %+v, want healthy with RTT=80ms", evLow)
+		}
+		evM1 := mod.Sample(ConnStats{LatestRTT: ms(100), PacketsSent: 40, PacketsLost: 10, PacketsReceived: 40})
+		if !evM1.Evaluated || !evM1.Suspect || !evM1.LossDegraded || evM1.Trigger || evM1.RTT != ms(100) {
+			t.Fatalf("moderate loss window 1 = %+v, want suspect/lossDegraded RTT=100ms", evM1)
+		}
+		evM2 := mod.Sample(ConnStats{LatestRTT: ms(100), PacketsSent: 60, PacketsLost: 15, PacketsReceived: 55})
+		if !evM2.Evaluated || !evM2.Suspect || !evM2.LossDegraded || !evM2.Trigger || evM2.RTT != ms(100) {
+			t.Fatalf("moderate loss window 2 = %+v, want Trigger=true RTT=100ms", evM2)
+		}
+
+		// 3. RTT baseline doubling: 300ms vs 120ms triggers in 2 windows; 350ms vs 200ms stays healthy.
+		var dbl DegradeTracker
+		dbl.Anchor(ConnStats{PacketsSent: 0, PacketsReceived: 10}, ms(120))
+		evR1 := dbl.Sample(ConnStats{SmoothedRTT: ms(300), PacketsSent: 20, PacketsReceived: 30})
+		if !evR1.Evaluated || !evR1.Suspect || evR1.LossDegraded || evR1.Trigger {
+			t.Fatalf("RTT doubled window 1 = %+v, want suspect without trigger", evR1)
+		}
+		evR2 := dbl.Sample(ConnStats{SmoothedRTT: ms(300), PacketsSent: 40, PacketsReceived: 50})
+		if !evR2.Evaluated || !evR2.Suspect || evR2.LossDegraded || !evR2.Trigger {
+			t.Fatalf("RTT doubled window 2 = %+v, want Trigger=true", evR2)
+		}
+
+		var nonDbl DegradeTracker
+		nonDbl.Anchor(ConnStats{PacketsSent: 0, PacketsReceived: 10}, ms(200))
+		evH1 := nonDbl.Sample(ConnStats{SmoothedRTT: ms(350), PacketsSent: 20, PacketsReceived: 30})
+		evH2 := nonDbl.Sample(ConnStats{SmoothedRTT: ms(350), PacketsSent: 40, PacketsReceived: 50})
+		if !evH1.Healthy || evH1.Suspect || !evH2.Healthy || evH2.Suspect || evH2.Trigger {
+			t.Fatalf("non-doubled 350ms vs 200ms = (%+v, %+v), want healthy", evH1, evH2)
+		}
+
+		// 4. Hard RTT ceiling (500ms) triggers in 2 windows even when < 2x baseline (260ms).
+		var hard DegradeTracker
+		hard.Anchor(ConnStats{PacketsSent: 0, PacketsReceived: 10}, ms(260))
+		evC1 := hard.Sample(ConnStats{SmoothedRTT: ms(500), PacketsSent: 20, PacketsReceived: 30})
+		if !evC1.Evaluated || !evC1.Suspect || evC1.Trigger {
+			t.Fatalf("hard RTT window 1 = %+v, want suspect without trigger", evC1)
+		}
+		evC2 := hard.Sample(ConnStats{SmoothedRTT: ms(500), PacketsSent: 40, PacketsReceived: 50})
+		if !evC2.Evaluated || !evC2.Suspect || evC2.LossDegraded || !evC2.Trigger {
+			t.Fatalf("hard RTT window 2 = %+v, want Trigger=true", evC2)
+		}
+	})
 }

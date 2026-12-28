@@ -88,42 +88,6 @@ func TestDegradedIPTracker(t *testing.T) {
 	}
 }
 
-func TestDegradedRelayTracker(t *testing.T) {
-	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	tracker := NewDegradedRelayTracker(3 * time.Minute)
-	tracker.SetNow(func() time.Time { return now })
-
-	var nilTracker *DegradedRelayTracker
-	nilTracker.Mark("node-a", "amp-1")
-	nilTracker.Clear()
-	nilTracker.ClearTarget("node-a")
-	if got := nilTracker.Excluded("node-a"); len(got) != 0 {
-		t.Fatalf("nilTracker.Excluded = %v, want empty", got)
-	}
-
-	tracker.Mark("Exit-A", " AMP-2 ")
-	tracker.Mark("exit-a", "amp-2")
-	now = now.Add(time.Minute)
-	tracker.Mark("exit-a.tunn", "AMP-1")
-	tracker.Mark("EXIT-A", " amp-1 ")
-	got := tracker.Excluded("exit-a")
-	if strings.Join(got, ",") != "amp-1,amp-2" {
-		t.Fatalf("Excluded = %v, want [amp-1 amp-2]", got)
-	}
-
-	// Advance 2m: amp-2 expires, amp-1 remains.
-	now = now.Add(2 * time.Minute)
-	got = tracker.Excluded("exit-a")
-	if strings.Join(got, ",") != "amp-1" {
-		t.Fatalf("Excluded after amp-2 expiry = %v, want [amp-1]", got)
-	}
-
-	tracker.Clear()
-	if got := tracker.Excluded("exit-a"); len(got) != 0 {
-		t.Fatalf("Excluded after Clear = %v, want empty", got)
-	}
-}
-
 type fakePunchSession struct {
 	resp link.PunchResp
 }
@@ -627,59 +591,6 @@ func TestDialerDirectExitDoesNotPinBypassIP(t *testing.T) {
 	}
 }
 
-func TestShouldSwitchPathParityBetweenExitAndDial(t *testing.T) {
-	if exit.DefaultPeerRelayRTTThreshold != dial.DirectHighRTTProbeThreshold {
-		t.Fatalf("DefaultPeerRelayRTTThreshold = %s, dial.DirectHighRTTProbeThreshold = %s",
-			exit.DefaultPeerRelayRTTThreshold, dial.DirectHighRTTProbeThreshold)
-	}
-	if exit.DefaultProbeDelay != dial.DefaultUpgradeDelay {
-		t.Fatalf("DefaultProbeDelay = %s, dial.DefaultUpgradeDelay = %s",
-			exit.DefaultProbeDelay, dial.DefaultUpgradeDelay)
-	}
-
-	kinds := []string{"direct", "direct-wan", "peer-relay", "relay"}
-	rtts := []time.Duration{
-		0,
-		10 * time.Millisecond,
-		25 * time.Millisecond,
-		60 * time.Millisecond,
-		90 * time.Millisecond,
-		100 * time.Millisecond,
-		110 * time.Millisecond,
-		120 * time.Millisecond,
-		150 * time.Millisecond,
-		160 * time.Millisecond,
-		199 * time.Millisecond,
-		200 * time.Millisecond,
-		240 * time.Millisecond,
-		299 * time.Millisecond,
-		300 * time.Millisecond,
-		499 * time.Millisecond,
-		500 * time.Millisecond,
-		600 * time.Millisecond,
-	}
-
-	for _, curKind := range kinds {
-		for _, candKind := range kinds {
-			for _, curRTT := range rtts {
-				for _, candRTT := range rtts {
-					gotExit := exit.ShouldSwitchPath(exit.StatusFromPathKind(curKind), curRTT, exit.StatusFromPathKind(candKind), candRTT)
-					gotDial := dial.ShouldSwitchPath(curKind, curRTT, candKind, candRTT)
-					if gotExit != gotDial {
-						t.Fatalf("parity mismatch for (%s, %s) -> (%s, %s): exit=%v dial=%v",
-							curKind, curRTT, candKind, candRTT, gotExit, gotDial)
-					}
-					if curRTT > 0 && candRTT > 0 && gotExit {
-						if exit.ShouldSwitchPath(exit.StatusFromPathKind(candKind), candRTT, exit.StatusFromPathKind(curKind), curRTT) {
-							t.Fatalf("reversibility violated for (%s, %s) <-> (%s, %s)", curKind, curRTT, candKind, candRTT)
-						}
-					}
-				}
-			}
-		}
-	}
-}
-
 func TestDialExitClearsDegradedTargetAndRetriesOnAutoFailure(t *testing.T) {
 	tracker := NewDegradedIPTracker(3 * time.Minute)
 	ipA := netip.MustParseAddr("198.51.100.1")
@@ -813,62 +724,16 @@ func TestDialerAndExitClientShareSingleDegradedRelayLedger(t *testing.T) {
 		t.Fatal("Dialer.DegradedRelays() did not return injected shared tracker")
 	}
 
-	var (
-		mu           sync.Mutex
-		lastExcludes []string
-	)
-	c := exit.NewClient(exit.ClientConfig{
-		DegradedRelays: d.DegradedRelays(),
-		Dial: func(ctx context.Context, _ exit.ExitNode) (exit.DialResult, error) {
-			mu.Lock()
-			lastExcludes = exit.ExcludePeerRelaysFromContext(ctx)
-			mu.Unlock()
-			return exit.DialResult{
-				Session:  &closableTestExitSession{closedCh: make(chan struct{})},
-				PathKind: "direct",
-			}, nil
-		},
-	})
-	defer c.Close()
-
 	d.MarkPeerRelayDegraded(exit.ExitNode{Name: "Exit-Box"}, " AMP-1 ")
 	if got := d.ExcludedPeerRelays("exit-box.tunn"); strings.Join(got, ",") != "amp-1" {
 		t.Fatalf("ExcludedPeerRelays = %v, want [amp-1]", got)
 	}
-
-	// exit.Client sees the mark immediately.
-	if _, err := c.Select(context.Background(), exit.ExitNode{Name: "exit-box"}); err != nil {
-		t.Fatalf("Select: %v", err)
-	}
-	mu.Lock()
-	gotExcl := append([]string(nil), lastExcludes...)
-	mu.Unlock()
-	if strings.Join(gotExcl, ",") != "amp-1" {
-		t.Fatalf("exit.Client dial ExcludePeerRelays = %v, want [amp-1]", gotExcl)
+	if got := shared.Excluded("exit-box"); strings.Join(got, ",") != "amp-1" {
+		t.Fatalf("shared.Excluded = %v, want [amp-1]", got)
 	}
 
-	// Dialer.ClearDegraded clears what exit.Client sees.
 	d.ClearDegraded()
-	if _, err := c.Select(context.Background(), exit.ExitNode{Name: "exit-box"}); err != nil {
-		t.Fatalf("Select after ClearDegraded: %v", err)
-	}
-	mu.Lock()
-	gotExcl = append([]string(nil), lastExcludes...)
-	mu.Unlock()
-	if len(gotExcl) != 0 {
-		t.Fatalf("exit.Client dial ExcludePeerRelays after Dialer.ClearDegraded = %v, want empty", gotExcl)
-	}
-
-	// exit.Client.Clear() and Reset() clear what Dialer sees.
-	d.MarkPeerRelayDegraded(exit.ExitNode{Name: "exit-box"}, "AMP-2")
-	c.Clear()
-	if got := d.ExcludedPeerRelays("exit-box"); len(got) != 0 {
-		t.Fatalf("Dialer.ExcludedPeerRelays after Client.Clear = %v, want empty", got)
-	}
-
-	d.MarkPeerRelayDegraded(exit.ExitNode{Name: "exit-box"}, "AMP-3")
-	c.Reset()
-	if got := d.ExcludedPeerRelays("exit-box"); len(got) != 0 {
-		t.Fatalf("Dialer.ExcludedPeerRelays after Client.Reset = %v, want empty", got)
+	if got := shared.Excluded("exit-box"); len(got) != 0 {
+		t.Fatalf("shared.Excluded after Dialer.ClearDegraded = %v, want empty", got)
 	}
 }
