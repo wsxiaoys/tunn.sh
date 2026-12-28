@@ -15,6 +15,7 @@ import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_page.dart';
+import 'package:tunn_app/features/room/presentation/widgets/room_node_group_card.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 import '../../support/room_doubles.dart';
@@ -1270,6 +1271,202 @@ void main() {
         closeCompleter.complete(false);
         await tester.pumpAndSettle();
         expect(find.byType(SnackBar), findsNothing);
+      },
+    );
+  });
+
+  group('restricted node indicator', () {
+    testWidgets(
+      'renders compact lock icon with tooltip across Tier 1, Tier 2, Sleeping, and Offline rows and hides it for unrestricted nodes',
+      (tester) async {
+        tester.view.physicalSize = const Size(420, 1200);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final controller = await createReadyRoomController(
+          nodes: [
+            RoomNode(
+              name: 'build-box',
+              status: NodeStatus.online,
+              platform: 'linux/arm64',
+              note: 'CI runner',
+              restricted: true,
+              agents: [
+                testRoomAgent('t-1', AgentState.working, title: 'run-ci'),
+              ],
+            ),
+            RoomNode(
+              name: 'workstation-a',
+              status: NodeStatus.online,
+              platform: 'linux/amd64',
+              agents: [
+                testRoomAgent('t-2', AgentState.idle, title: 'shell'),
+              ],
+            ),
+            const RoomNode(
+              name: 'staging-box',
+              status: NodeStatus.online,
+              platform: 'linux/amd64',
+              restricted: true,
+            ),
+            const RoomNode(
+              name: 'dev-east',
+              status: NodeStatus.online,
+              platform: 'darwin/arm64',
+            ),
+            const RoomNode(
+              name: 'sandbox-01',
+              status: NodeStatus.sleeping,
+              restricted: true,
+            ),
+            const RoomNode(
+              name: 'sandbox-open',
+              status: NodeStatus.sleeping,
+            ),
+            const RoomNode(
+              name: 'archive-01',
+              status: NodeStatus.offline,
+              restricted: true,
+            ),
+            const RoomNode(
+              name: 'archive-open',
+              status: NodeStatus.offline,
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          wrapRoomPage(
+            controller,
+            pinnedNodes: const {'build-box'},
+            onTogglePinNode: (_) {},
+            onOpenNodeWeb: (_) {},
+          ),
+        );
+        await tester.pump();
+        await tester.tap(
+          find.byKey(const ValueKey('room-section-sleeping-toggle')),
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('room-section-offline-toggle')),
+        );
+        await tester.pump();
+
+        // No plain-text Restricted label anywhere in Room rows.
+        expect(find.text('Restricted'), findsNothing);
+
+        // Restricted nodes across all tiers show the lock icon + tooltip + semantics.
+        for (final name in [
+          'build-box',
+          'staging-box',
+          'sandbox-01',
+          'archive-01',
+        ]) {
+          final indicator = find.byKey(ValueKey('room-node-restricted:$name'));
+          expect(indicator, findsOneWidget);
+          expect(
+            tester.widget(indicator),
+            isA<RoomNodeRestrictedIndicator>(),
+          );
+          final tooltip = tester.widget<Tooltip>(
+            find.descendant(of: indicator, matching: find.byType(Tooltip)),
+          );
+          expect(tooltip.message, RoomNodeRestrictedIndicator.tooltipMessage);
+          final icon = tester.widget<Icon>(
+            find.descendant(of: indicator, matching: find.byType(Icon)),
+          );
+          expect(icon.icon, Icons.lock_outline_rounded);
+          expect(icon.semanticLabel, 'Restricted');
+        }
+
+        // Unrestricted nodes across all tiers show no indicator.
+        for (final name in [
+          'workstation-a',
+          'dev-east',
+          'sandbox-open',
+          'archive-open',
+        ]) {
+          expect(
+            find.byKey(ValueKey('room-node-restricted:$name')),
+            findsNothing,
+          );
+        }
+
+        // Pinned + restricted node renders [name] [lock] [pin] in order.
+        final lockRect = tester.getRect(
+          find.byKey(const ValueKey('room-node-restricted:build-box')),
+        );
+        final pinRect = tester.getRect(
+          find.byKey(const ValueKey('room-node-pin:build-box')),
+        );
+        expect(lockRect.right, lessThan(pinRect.left));
+
+        // Offline restricted indicator inherits the row's 0.55 dimmed Opacity.
+        final offlineOpacity = tester.widget<Opacity>(
+          find
+              .ancestor(
+                of: find.byKey(
+                  const ValueKey('room-node-restricted:archive-01'),
+                ),
+                matching: find.byType(Opacity),
+              )
+              .first,
+        );
+        expect(offlineOpacity.opacity, 0.55);
+      },
+    );
+
+    testWidgets(
+      'pinned + restricted long node name ellipsizes cleanly without overflow at 360px and 1.3x text scale',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 800);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+        tester.platformDispatcher.textScaleFactorTestValue = 1.3;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+
+        const longName =
+            'very-long-restricted-and-pinned-node-hostname-that-must-ellipsize';
+        final controller = await createReadyRoomController(
+          nodes: [
+            RoomNode(
+              name: longName,
+              status: NodeStatus.online,
+              platform: 'linux/amd64',
+              note: 'long note for narrow mobile viewport testing',
+              restricted: true,
+              agents: [
+                testRoomAgent('t-1', AgentState.idle, title: 'shell'),
+              ],
+            ),
+            const RoomNode(
+              name: 'another-very-long-restricted-compact-online-hostname-example',
+              status: NodeStatus.online,
+              platform: 'linux/arm64',
+              restricted: true,
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          wrapRoomPage(
+            controller,
+            pinnedNodes: const {longName},
+            onTogglePinNode: (_) {},
+            onOpenNodeWeb: (_) {},
+          ),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+
+        final lockFinder = find.byKey(
+          const ValueKey('room-node-restricted:$longName'),
+        );
+        final pinFinder = find.byKey(const ValueKey('room-node-pin:$longName'));
+        expect(lockFinder, findsOneWidget);
+        expect(pinFinder, findsOneWidget);
+        expect(tester.getRect(lockFinder).right, lessThan(tester.getRect(pinFinder).left));
+        expect(tester.getRect(pinFinder).right, lessThanOrEqualTo(360));
       },
     );
   });

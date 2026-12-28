@@ -68,6 +68,30 @@ class RoomNodeStatusIndicator extends StatelessWidget {
   }
 }
 
+/// Compact lock icon shown inline beside a restricted node's name in both
+/// the Room page and Members view.
+class RoomNodeRestrictedIndicator extends StatelessWidget {
+  const RoomNodeRestrictedIndicator({this.size = 13, super.key});
+
+  static const String tooltipMessage =
+      'Restricted — accepts connections, cannot reach other nodes';
+
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: tooltipMessage,
+      child: Icon(
+        Icons.lock_outline_rounded,
+        size: size,
+        color: Theme.of(context).colorScheme.onSurfaceVariant,
+        semanticLabel: 'Restricted',
+      ),
+    );
+  }
+}
+
 /// Compact node row used inside grouped containers (Tier 2 online nodes,
 /// expanded Sleeping/Offline sections, and the header of [RoomNodeGroupCard]).
 class RoomCompactNodeRow extends StatelessWidget {
@@ -153,6 +177,12 @@ class RoomCompactNodeRow extends StatelessWidget {
                             ),
                           ),
                         ),
+                        if (node.restricted) ...[
+                          const SizedBox(width: 5),
+                          RoomNodeRestrictedIndicator(
+                            key: ValueKey('room-node-restricted:${node.name}'),
+                          ),
+                        ],
                         if (isPinned) ...[
                           const SizedBox(width: 5),
                           Tooltip(

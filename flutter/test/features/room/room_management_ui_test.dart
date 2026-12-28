@@ -15,6 +15,7 @@ import 'package:tunn_app/features/room/presentation/room_info_page.dart';
 import 'package:tunn_app/features/room/presentation/room_management_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_page.dart';
 import 'package:tunn_app/features/room/presentation/widgets/invite_sheet.dart';
+import 'package:tunn_app/features/room/presentation/widgets/room_node_group_card.dart';
 
 import '../../support/mock_room_management_service.dart';
 import '../../support/room_doubles.dart';
@@ -776,10 +777,34 @@ void main() {
         expect(find.text('Members'), findsOneWidget);
         expect(find.byKey(const ValueKey('room-info-tabs')), findsOneWidget);
         expect(find.text('DANGER ZONE'), findsNothing);
+        final restrictedIndicator = find.byKey(
+          const ValueKey('member-node-restricted:build-box'),
+        );
+        expect(restrictedIndicator, findsOneWidget);
         expect(
-          find.byKey(const ValueKey('member-node-restricted:build-box')),
+          tester.widget(restrictedIndicator),
+          isA<RoomNodeRestrictedIndicator>(),
+        );
+        expect(
+          find.descendant(
+            of: restrictedIndicator,
+            matching: find.byIcon(Icons.lock_outline_rounded),
+          ),
           findsOneWidget,
         );
+        expect(
+          tester
+              .widget<Tooltip>(
+                find.descendant(
+                  of: restrictedIndicator,
+                  matching: find.byType(Tooltip),
+                ),
+              )
+              .message,
+          RoomNodeRestrictedIndicator.tooltipMessage,
+        );
+        // No plain-text Restricted label in Members list rows.
+        expect(find.text('Restricted'), findsNothing);
         expect(
           find.byKey(const ValueKey('member-node-restricted:workstation-a')),
           findsNothing,
@@ -943,6 +968,59 @@ void main() {
         );
         await tester.pump();
         expect(find.byKey(const ValueKey('members-overflow-menu')), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'long restricted node name ellipsizes cleanly without overflow at 360px and 1.3x text scale',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 800);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+        tester.platformDispatcher.textScaleFactorTestValue = 1.3;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+
+        const longName =
+            'very-long-restricted-member-node-hostname-that-must-ellipsize';
+        final h = _ControlPlaneHarness(
+          nodes: const [
+            RoomNode(
+              name: longName,
+              status: NodeStatus.online,
+              platform: 'linux/amd64',
+              note: 'primary restricted build worker',
+              restricted: true,
+            ),
+            RoomNode(
+              name: 'workstation-a',
+              status: NodeStatus.online,
+              platform: 'linux/amd64',
+            ),
+          ],
+        );
+        await h.init();
+        addTearDown(h.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: RoomInfoPage(
+              roomController: h.roomController,
+              managementController: h.managementController,
+              palette: AppPalette.catppuccin,
+              onOpenDiagnostics: () {},
+              onRoomClosed: () {},
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+
+        final indicator = find.byKey(
+          const ValueKey('member-node-restricted:$longName'),
+        );
+        expect(indicator, findsOneWidget);
+        expect(tester.getRect(indicator).right, lessThanOrEqualTo(360));
+        expect(find.text('Restricted'), findsNothing);
       },
     );
   });
