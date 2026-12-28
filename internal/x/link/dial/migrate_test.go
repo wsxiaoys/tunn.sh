@@ -1,77 +1,21 @@
 package dial
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"io"
 	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/quic-go/quic-go"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/internal/resume"
 )
-
-// trackingPacketConn wraps a net.PacketConn to record packet activity,
-// optional blackholing (drops all outgoing packets and blocks reads until
-// closed), and close notifications.
-type trackingPacketConn struct {
-	net.PacketConn
-	blackhole atomic.Bool
-	writes    atomic.Int64
-	reads     atomic.Int64
-	closed    chan struct{}
-	closeOnce sync.Once
-}
-
-func newTrackingPacketConn(pc net.PacketConn, blackhole bool) *trackingPacketConn {
-	t := &trackingPacketConn{
-		PacketConn: pc,
-		closed:     make(chan struct{}),
-	}
-	t.blackhole.Store(blackhole)
-	return t
-}
-
-func (c *trackingPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	for {
-		n, addr, err := c.PacketConn.ReadFrom(p)
-		if err != nil {
-			return 0, nil, err
-		}
-		if c.blackhole.Load() {
-			continue
-		}
-		c.reads.Add(1)
-		return n, addr, nil
-	}
-}
-
-func (c *trackingPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	if c.blackhole.Load() {
-		return len(p), nil
-	}
-	n, err := c.PacketConn.WriteTo(p, addr)
-	if err == nil {
-		c.writes.Add(1)
-	}
-	return n, err
-}
-
-func (c *trackingPacketConn) Close() error {
-	c.closeOnce.Do(func() { close(c.closed) })
-	return c.PacketConn.Close()
-}
-
-func (c *trackingPacketConn) isClosed() bool {
-	select {
-	case <-c.closed:
-		return true
-	default:
-		return false
-	}
-}
 
 // TestActiveMigrateDirectSuccess proves that a Probe signal while on a live
 // direct QUIC path migrates the existing QUIC connection in 1-RTT onto a fresh
@@ -212,7 +156,7 @@ func TestActiveMigrateSkippedWhenNotDirect(t *testing.T) {
 	startRelay := func(ctx context.Context, ch chan<- *winner) {
 		c1, c2 := net.Pipe()
 		go func() { _ = mgr.Serve(c2) }()
-		ch <- &winner{kind: "relay", rw: pipeDuplexResume{c1}}
+		ch <- &winner{kind: "relay", rw: pipeDuplex{c1}}
 	}
 
 	var migrated atomic.Int32
@@ -551,5 +495,250 @@ func TestB5AndH1ActiveMigrateResetsPortHopsAndSeedsProbeRTT(t *testing.T) {
 		if hopBase != hopRTT {
 			t.Fatalf("health.baseRTT after port-hop = %s, want %s", hopBase, hopRTT)
 		}
+	})
+}
+
+// startEchoQUICServer starts a loopback QUIC server with datagrams enabled that
+// echoes streams and datagrams back to the client.
+func startEchoQUICServer(t *testing.T, wantToken string) (pub []byte, addr *net.UDPAddr, cleanup func()) {
+	t.Helper()
+	edPub, _, _, tlsConf := fakeExitCertAndTLS(t, wantToken)
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := &quic.Transport{Conn: pc}
+	ln, err := tr.Listen(tlsConf, &quic.Config{EnableDatagrams: true})
+	if err != nil {
+		_ = tr.Close()
+		_ = pc.Close()
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		for {
+			c, err := ln.Accept(ctx)
+			if err != nil {
+				return
+			}
+			// Echo streams.
+			go func(c *quic.Conn) {
+				for {
+					st, err := c.AcceptStream(ctx)
+					if err != nil {
+						return
+					}
+					go func(st *quic.Stream) {
+						defer st.Close()
+						_, _ = io.Copy(st, st)
+					}(st)
+				}
+			}(c)
+			// Echo datagrams.
+			go func(c *quic.Conn) {
+				for {
+					dg, err := c.ReceiveDatagram(ctx)
+					if err != nil {
+						return
+					}
+					_ = c.SendDatagram(dg)
+				}
+			}(c)
+		}
+	}()
+	return edPub, pc.LocalAddr().(*net.UDPAddr), func() {
+		cancel()
+		_ = ln.Close()
+		_ = tr.Close()
+		_ = pc.Close()
+	}
+}
+
+func assertQUICStreamEcho(t *testing.T, qconn *quic.Conn, msg string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	st, err := qconn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("OpenStreamSync: %v", err)
+	}
+	if _, err := st.Write([]byte(msg)); err != nil {
+		t.Fatalf("stream Write: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("stream Close: %v", err)
+	}
+	got, err := io.ReadAll(st)
+	if err != nil {
+		t.Fatalf("stream ReadAll: %v", err)
+	}
+	if !bytes.Equal(got, []byte(msg)) {
+		t.Fatalf("stream echo = %q, want %q", got, msg)
+	}
+}
+
+func assertQUICDatagramEcho(t *testing.T, qconn *quic.Conn, msg string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := qconn.SendDatagram([]byte(msg)); err != nil {
+		t.Fatalf("SendDatagram: %v", err)
+	}
+	got, err := qconn.ReceiveDatagram(ctx)
+	if err != nil {
+		t.Fatalf("ReceiveDatagram: %v", err)
+	}
+	if !bytes.Equal(got, []byte(msg)) {
+		t.Fatalf("datagram echo = %q, want %q", got, msg)
+	}
+}
+
+func dialTestQUICClient(t *testing.T, tok string) (*quic.Conn, *trackingPacketConn, *quic.Transport, func()) {
+	t.Helper()
+	pub, addr, stopSrv := startEchoQUICServer(t, tok)
+	rawPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		stopSrv()
+		t.Fatal(err)
+	}
+	pc := newTrackingPacketConn(rawPC, false)
+	tr := &quic.Transport{Conn: pc}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	qconn, err := tr.Dial(ctx, addr, pinTLSExit(pub, tok), quicConfig())
+	if err != nil {
+		_ = tr.Close()
+		_ = pc.Close()
+		stopSrv()
+		t.Fatalf("tr.Dial: %v", err)
+	}
+	return qconn, pc, tr, func() {
+		_ = qconn.CloseWithError(0, "")
+		_ = tr.Close()
+		_ = pc.Close()
+		stopSrv()
+	}
+}
+
+func TestProbeAndSwitchQUICPathOutcomes(t *testing.T) {
+	t.Parallel()
+	t.Run("success", func(t *testing.T) {
+		t.Parallel()
+		qconn, origPC, _, cleanup := dialTestQUICClient(t, "prim-success-tok-123456")
+		defer cleanup()
+		assertQUICStreamEcho(t, qconn, "before-switch")
+
+		var newPC *trackingPacketConn
+		var retired int
+		res := probeAndSwitchQUICPath(context.Background(), qconn, quicMigrateOpts{
+			bind: func() (net.PacketConn, error) {
+				newPC = newTrackingPacketConn(mustLoopback(t), false)
+				return newPC, nil
+			},
+			timeout: 2 * time.Second,
+			retire:  func(*quic.Transport, net.PacketConn) { retired++ },
+		})
+		if res.status != quicMigrateSuccess {
+			t.Fatalf("status = %v (err=%v), want quicMigrateSuccess", res.status, res.err)
+		}
+		defer func() {
+			_ = qconn.CloseWithError(0, "")
+			_ = res.newTR.Close()
+			_ = res.newPC.Close()
+		}()
+		if res.probeRTT <= 0 || retired != 0 || origPC.isClosed() || res.oldAddr == newPC.LocalAddr().String() {
+			t.Fatalf("unexpected success invariants: rtt=%v retired=%d origClosed=%v old=%s new=%s",
+				res.probeRTT, retired, origPC.isClosed(), res.oldAddr, newPC.LocalAddr())
+		}
+		assertQUICStreamEcho(t, qconn, "after-switch")
+		assertQUICDatagramEcho(t, qconn, "dgram-after-switch")
+		if newPC.writes.Load() == 0 || newPC.reads.Load() == 0 {
+			t.Fatalf("new socket saw writes=%d reads=%d, want >0 both", newPC.writes.Load(), newPC.reads.Load())
+		}
+	})
+
+	for _, tc := range []struct {
+		name       string
+		tok        string
+		blackhole  bool
+		timeout    time.Duration
+		rejectGate bool
+		wantStatus quicMigrateStatus
+		wantErr    bool
+		echoMsg    string
+	}{
+		{"gate_reject_retires_without_killing_conn", "prim-gate-tok-12345678", false, 2 * time.Second, true, quicMigrateGateRejected, false, "alive-after-gate-reject"},
+		{"probe_fail_retires_without_killing_conn", "prim-fail-tok-12345678", true, 150 * time.Millisecond, false, quicMigrateProbeFailed, true, "alive-after-probe-timeout"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			qconn, _, _, cleanup := dialTestQUICClient(t, tc.tok)
+			defer cleanup()
+			var (
+				mu      sync.Mutex
+				retTR   *quic.Transport
+				retPC   net.PacketConn
+				retCnt  int
+				gateRTT time.Duration
+			)
+			opts := quicMigrateOpts{
+				bind: func() (net.PacketConn, error) {
+					return newTrackingPacketConn(mustLoopback(t), tc.blackhole), nil
+				},
+				timeout: tc.timeout,
+				retire: func(tr *quic.Transport, pc net.PacketConn) {
+					mu.Lock()
+					retCnt++
+					retTR, retPC = tr, pc
+					mu.Unlock()
+				},
+			}
+			if tc.rejectGate {
+				opts.gate = func(rtt time.Duration) bool { gateRTT = rtt; return false }
+			}
+			res := probeAndSwitchQUICPath(context.Background(), qconn, opts)
+			defer func() {
+				_ = qconn.CloseWithError(0, "")
+				if retTR != nil {
+					_ = retTR.Close()
+				}
+				if retPC != nil {
+					_ = retPC.Close()
+				}
+			}()
+			if res.status != tc.wantStatus {
+				t.Fatalf("status = %v (err=%v), want %v", res.status, res.err, tc.wantStatus)
+			}
+			if tc.rejectGate && (gateRTT <= 0 || res.probeRTT != gateRTT) {
+				t.Fatalf("probeRTT=%v gateRTT=%v, want equal > 0", res.probeRTT, gateRTT)
+			}
+			if tc.wantErr && res.err == nil {
+				t.Fatal("expected non-nil probe error")
+			}
+			if retCnt != 1 || retTR == nil || retPC == nil || retPC.(*trackingPacketConn).isClosed() {
+				t.Fatalf("retire state invalid: cnt=%d tr=%v pc=%v", retCnt, retTR, retPC)
+			}
+			if qconn.Context().Err() != nil {
+				t.Fatalf("qconn died: %v", qconn.Context().Err())
+			}
+			assertQUICStreamEcho(t, qconn, tc.echoMsg)
+		})
+	}
+
+	t.Run("same_local_addr_skip", func(t *testing.T) {
+		t.Parallel()
+		qconn, origPC, _, cleanup := dialTestQUICClient(t, "prim-same-tok-12345678")
+		defer cleanup()
+		var retCnt int
+		res := probeAndSwitchQUICPath(context.Background(), qconn, quicMigrateOpts{
+			bind:    func() (net.PacketConn, error) { return origPC, nil },
+			timeout: 2 * time.Second,
+			retire:  func(*quic.Transport, net.PacketConn) { retCnt++ },
+		})
+		if res.status != quicMigrateSameLocalAddr || !errors.Is(res.err, errSameLocalAddr) || retCnt != 0 || origPC.isClosed() {
+			t.Fatalf("same-addr skip invalid: status=%v err=%v retCnt=%d closed=%v", res.status, res.err, retCnt, origPC.isClosed())
+		}
+		assertQUICStreamEcho(t, qconn, "alive-after-same-addr")
 	})
 }

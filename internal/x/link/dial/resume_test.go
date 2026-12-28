@@ -21,6 +21,7 @@ import (
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/internal/resume"
 	"tunn.sh/internal/x/link/listener"
+	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/testing/natlab"
 )
 
@@ -528,63 +529,6 @@ func TestRunResumeRebindsBrokenUDPSocketOnRedial(t *testing.T) {
 	<-h.done
 }
 
-// blackholeDuplex wraps a duplex so once blackholed it silently drops writes
-// and blocks reads until Close (no FIN/RST).
-type blackholeDuplex struct {
-	duplex
-	bh     atomic.Bool
-	closed chan struct{}
-	once   sync.Once
-}
-
-func newBlackholeDuplex(d duplex) *blackholeDuplex {
-	return &blackholeDuplex{duplex: d, closed: make(chan struct{})}
-}
-
-func (b *blackholeDuplex) blackhole() { b.bh.Store(true) }
-
-func (b *blackholeDuplex) Read(p []byte) (int, error) {
-	if b.bh.Load() {
-		<-b.closed
-		return 0, io.EOF
-	}
-	type res struct {
-		n   int
-		err error
-	}
-	ch := make(chan res, 1)
-	go func() {
-		n, err := b.duplex.Read(p)
-		ch <- res{n, err}
-	}()
-	select {
-	case r := <-ch:
-		if b.bh.Load() {
-			<-b.closed
-			return 0, io.EOF
-		}
-		return r.n, r.err
-	case <-b.closed:
-		return 0, io.EOF
-	}
-}
-
-func (b *blackholeDuplex) Write(p []byte) (int, error) {
-	if b.bh.Load() {
-		return len(p), nil
-	}
-	return b.duplex.Write(p)
-}
-
-func (b *blackholeDuplex) Close() error {
-	b.once.Do(func() { close(b.closed) })
-	return b.duplex.Close()
-}
-
-type pipeDuplexResume struct{ net.Conn }
-
-func (pipeDuplexResume) CloseWrite() error { return nil }
-
 // dummyPacketConn is an in-memory net.PacketConn whose ReadFrom blocks on a
 // channel instead of an OS socket, keeping quic.Transport durably blocked in
 // synctest bubbles and unblocking promptly on Close or SetReadDeadline.
@@ -633,7 +577,7 @@ func TestRunResumeBlackholeRecoveryWithProbe(t *testing.T) {
 			mu.Lock()
 			dials++
 			n := dials
-			var d duplex = pipeDuplexResume{c1}
+			var d duplex = pipeDuplex{c1}
 			if n == 1 {
 				bh := newBlackholeDuplex(d)
 				firstBH = bh
@@ -748,7 +692,7 @@ func TestRunResumeRebindUDPFailsFallsBackToRelay(t *testing.T) {
 			<-ready
 			_ = h.mgr.Serve(c2)
 		}()
-		ch <- &winner{kind: "relay", rw: pipeDuplexResume{c1}}
+		ch <- &winner{kind: "relay", rw: pipeDuplex{c1}}
 	}
 
 	probeCh := make(chan struct{})
@@ -825,7 +769,7 @@ func TestRedialEarlyWinnerDefersRouteReport(t *testing.T) {
 			learnPeer: func(ctx context.Context) (peer, error) {
 				r.earlyW = &winner{
 					kind: "direct-wan",
-					rw:   pipeDuplexResume{c1},
+					rw:   pipeDuplex{c1},
 					rtt:  14 * time.Millisecond,
 				}
 				return peer{resume: true}, nil
@@ -904,7 +848,7 @@ func TestRedialRebindsUDPAndRetiresStaleRelayPool(t *testing.T) {
 			learnPeer: func(ctx context.Context) (peer, error) {
 				r.earlyW = &winner{
 					kind: "direct",
-					rw:   pipeDuplexResume{c1},
+					rw:   pipeDuplex{c1},
 					rtt:  8 * time.Millisecond,
 				}
 				return peer{resume: true}, nil
@@ -1021,7 +965,7 @@ func TestRedialWithReasonRetireStalePoolPolicy(t *testing.T) {
 					learnPeer: func(ctx context.Context) (peer, error) {
 						r.earlyW = &winner{
 							kind: "direct",
-							rw:   pipeDuplexResume{c1},
+							rw:   pipeDuplex{c1},
 							rtt:  8 * time.Millisecond,
 						}
 						return peer{resume: true}, nil
@@ -1144,10 +1088,10 @@ func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
 
 			call1 := newGatedCall(nil, errors.New("late dial error"))
 			if lateWin {
-				call1.rw = pipeDuplexResume{lateC1}
+				call1.rw = pipeDuplex{lateC1}
 				call1.err = nil
 			}
-			win2 := pipeDuplexResume{winC1}
+			win2 := pipeDuplex{winC1}
 			call2 := newGatedCall(win2, nil)
 
 			tr := newGatedRelayTransport([]*gatedRelayCall{call1, call2})
@@ -1405,7 +1349,7 @@ func TestHedgeFallbackPublishesRouteBeforeLinkUp(t *testing.T) {
 					c, srv := net.Pipe()
 					go func() { _ = mgr.Serve(softClose{srv}) }()
 					select {
-					case ch <- &winner{kind: "relay", rw: relayDuplex{c}}:
+					case ch <- &winner{kind: "relay", rw: pipeDuplex{c}}:
 					case <-rctx.Done():
 						_ = c.Close()
 					}
@@ -1526,7 +1470,7 @@ func TestRedialFastCentralRelaySkipsLearnAndPeerRelay(t *testing.T) {
 	var peerRelayCalls atomic.Int32
 	tr := &stubRelayTransport{
 		DialRelayFn: func(ctx context.Context) (duplex, error) {
-			return pipeDuplexResume{c1}, nil
+			return pipeDuplex{c1}, nil
 		},
 		RelayFn: func(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
 			peerRelayCalls.Add(1)
@@ -1592,7 +1536,7 @@ func TestRaceRedialSkipsPeerRelayAndWanWindow(t *testing.T) {
 	var peerRelayCalls atomic.Int32
 	tr := &stubRelayTransport{
 		DialRelayFn: func(ctx context.Context) (duplex, error) {
-			return pipeDuplexResume{c1}, nil
+			return pipeDuplex{c1}, nil
 		},
 		RelayFn: func(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
 			peerRelayCalls.Add(1)
@@ -2421,5 +2365,489 @@ func TestUDPTransportDetectsAsyncCloseAndRebinds(t *testing.T) {
 		if got := binds.Load(); got < 3 {
 			t.Fatalf("socket binds = %d, want >= 3 (rebound after dying during learn)", got)
 		}
+	})
+}
+
+// TestQuicPipeCloseUnblocksFlowControlBlockedWriterPromptly verifies that
+// quicPipe.Close is a prompt abort path: it does not wait 250ms for the peer
+// to close the connection, and it wakes a goroutine blocked in Write on QUIC
+// flow control via SetWriteDeadline(time.Now()).
+func TestQuicPipeCloseUnblocksFlowControlBlockedWriterPromptly(t *testing.T) {
+	t.Parallel()
+
+	key := testHostKey(t)
+	releaseServer := make(chan struct{})
+	t.Cleanup(func() { close(releaseServer) })
+
+	node := startTestNode(t, key, "tok-abort", func(c net.Conn) {
+		defer c.Close()
+		// Never read so the client exhausts the stream flow-control window.
+		<-releaseServer
+	})
+
+	r := newPeerRelayRunner(t, Config{Target: "x", Log: io.Discard}, &stubRelayTransport{})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := r.initUDP(ctx, &r.waiter); err != nil {
+		t.Fatalf("initUDP: %v", err)
+	}
+	t.Cleanup(r.shutdownUDP)
+
+	qconn, err := r.dialQUIC(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: node.Port}, pinTLSDirect(key.Public().(ed25519.PublicKey), "tok-abort", 0), quicConfig(), false)
+	if err != nil {
+		t.Fatalf("dialQUIC: %v", err)
+	}
+	st, err := qconn.OpenStreamSync(ctx)
+	if err != nil {
+		_ = qconn.CloseWithError(0, "")
+		t.Fatalf("OpenStreamSync: %v", err)
+	}
+
+	qp := &quicPipe{st: st, conn: qconn}
+	// Safety deadline so a regression that forgets SetWriteDeadline cannot hang
+	// the test indefinitely.
+	_ = qp.SetWriteDeadline(time.Now().Add(5 * time.Second))
+
+	var (
+		writesDone     atomic.Int64
+		writeEnteredAt atomic.Int64
+		inWrite        atomic.Bool
+		writeErrCh     = make(chan error, 1)
+	)
+	go func() {
+		chunk := make([]byte, 64<<10)
+		for {
+			writeEnteredAt.Store(time.Now().UnixNano())
+			inWrite.Store(true)
+			_, werr := qp.Write(chunk)
+			inWrite.Store(false)
+			if werr != nil {
+				writeErrCh <- werr
+				return
+			}
+			writesDone.Add(1)
+		}
+	}()
+
+	// Wait until the writer goroutine has remained inside a single qp.Write call
+	// for >= 100ms (stalled on QUIC flow control, not transiently preempted).
+	deadline := time.NewTimer(4 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	blocked := false
+	for !blocked {
+		select {
+		case werr := <-writeErrCh:
+			_ = qp.Close()
+			t.Fatalf("writer exited unexpectedly before blocking on flow control: %v", werr)
+		case <-deadline.C:
+			_ = qp.Close()
+			t.Fatalf("writer never blocked on flow control (writesDone=%d)", writesDone.Load())
+		case <-ticker.C:
+			n := writesDone.Load()
+			entered := writeEnteredAt.Load()
+			if n > 0 && inWrite.Load() && entered > 0 &&
+				time.Since(time.Unix(0, entered)) >= 100*time.Millisecond &&
+				writesDone.Load() == n {
+				blocked = true
+			}
+		}
+	}
+
+	closeStart := time.Now()
+	if err := qp.Close(); err != nil {
+		t.Fatalf("quicPipe.Close: %v", err)
+	}
+	// 500ms / 1s give generous -race CI headroom while still staying far below
+	// the 5s safety write deadline if SetWriteDeadline were omitted.
+	closeElapsed := time.Since(closeStart)
+	if closeElapsed >= 500*time.Millisecond {
+		t.Fatalf("quicPipe.Close took %v, want < 500ms (no unconditional flush wait)", closeElapsed)
+	}
+
+	select {
+	case werr := <-writeErrCh:
+		if werr == nil {
+			t.Fatal("blocked Write returned nil error after Close")
+		}
+		if unblocked := time.Since(closeStart); unblocked >= time.Second {
+			t.Fatalf("blocked Write took %v to unblock after Close, want < 1s", unblocked)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("blocked Write did not unblock after quicPipe.Close")
+	}
+}
+
+// TestResumeCloseFlushesFrameCloseAgainstRealListener exercises the real
+// listener.Listener + handleQUIC path to verify that closing a direct-QUIC
+// resume connection delivers frameClose and tears down both sides in ~1 RTT
+// without a 250ms mutual standoff, and that 70 sequential connections do not
+// exhaust MaxSessions (64).
+func TestResumeCloseFlushesFrameCloseAgainstRealListener(t *testing.T) {
+	// Not t.Parallel(): 70 sequential QUIC handshakes under -race should not
+	// contend with the sister 70-conn test or other parallel QUIC tests.
+
+	key := testHostKey(t)
+	handlerDone := make(chan time.Time, 8)
+	dl, dlCtx := startRealListener(t, key, func(_ context.Context, c net.Conn) {
+		defer c.Close()
+		_, _ = io.Copy(c, c)
+		handlerDone <- time.Now()
+	})
+
+	dialReal := func(tok string) net.Conn {
+		t.Helper()
+		dl.HandlePunch(dlCtx, link.PunchReq{Token: tok})
+		logBuf := &bufWriter{}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		conn, err := Dial(ctx, Config{
+			Relay:          "relay",
+			Target:         "gpu.tunn",
+			Port:           "22",
+			StunPrimary:    "off",
+			Log:            logBuf,
+			Debug:          true,
+			HeadStart:      3 * time.Second,
+			LANDialTimeout: 5 * time.Second,
+			learnPeer: func(context.Context) (peer, error) {
+				return peer{
+					resume:  true,
+					hostPub: key.Public().(ed25519.PublicKey),
+					cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: dl.Port()}},
+					token:   tok,
+				}, nil
+			},
+			RelayTransport: newFailingRelayTransport(),
+			Subscribe: func(context.Context) (<-chan link.NetChange, func()) {
+				return nil, func() {}
+			},
+		})
+		if err != nil {
+			busy, _ := dl.BusyResumeSessions(time.Minute)
+			t.Fatalf("Dial(%s) failed (busy=%d): %v\nlog:\n%s", tok, busy, err, logBuf.String())
+		}
+		return conn
+	}
+
+	// Single-connection latency check: must complete well below the 250ms
+	// standoff bound on both client Close() and server OnStream handler exit.
+	{
+		conn := dialReal("tok-real-latency")
+		const msg = "hello-real-listener"
+		if _, err := io.WriteString(conn, msg); err != nil {
+			_ = conn.Close()
+			t.Fatalf("Write: %v", err)
+		}
+		buf := make([]byte, len(msg))
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			_ = conn.Close()
+			t.Fatalf("ReadFull: %v", err)
+		}
+		if string(buf) != msg {
+			_ = conn.Close()
+			t.Fatalf("echo = %q, want %q", buf, msg)
+		}
+
+		closeStart := time.Now()
+		if err := conn.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		// Generous 1s CI/-race budget still catches hung closes and 15m GraceTTL leaks.
+		closeElapsed := time.Since(closeStart)
+		if closeElapsed >= time.Second {
+			t.Fatalf("conn.Close() took %v, want < 1s", closeElapsed)
+		}
+
+		select {
+		case doneAt := <-handlerDone:
+			if handlerElapsed := doneAt.Sub(closeStart); handlerElapsed >= time.Second {
+				t.Fatalf("OnStream handler exited %v after Close, want < 1s", handlerElapsed)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for OnStream handler to exit after Close")
+		}
+
+		eventually(t, 2*time.Second, "listener BusyResumeSessions == 0 after Close", func() bool {
+			n, _ := dl.BusyResumeSessions(time.Minute)
+			return n == 0
+		})
+	}
+
+	// Sequential 70-connection check against the same real Listener
+	// (ServerDefaults MaxSessions=64, DefaultGraceTTL=15m).
+	const totalConns = 70
+	for i := range totalConns {
+		conn := dialReal(fmt.Sprintf("tok-real-seq-%02d", i))
+		msg := fmt.Sprintf("seq-%02d", i)
+		if _, err := io.WriteString(conn, msg); err != nil {
+			_ = conn.Close()
+			t.Fatalf("iter %d: Write: %v", i+1, err)
+		}
+		buf := make([]byte, len(msg))
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			_ = conn.Close()
+			t.Fatalf("iter %d: ReadFull: %v", i+1, err)
+		}
+		if string(buf) != msg {
+			_ = conn.Close()
+			t.Fatalf("iter %d: echo = %q, want %q", i+1, buf, msg)
+		}
+		if err := conn.Close(); err != nil {
+			t.Fatalf("iter %d: Close: %v", i+1, err)
+		}
+		select {
+		case <-handlerDone:
+		case <-time.After(time.Second):
+			t.Fatalf("iter %d: OnStream handler did not exit after Close", i+1)
+		}
+		eventually(t, time.Second, fmt.Sprintf("iter %d/%d: BusyResumeSessions == 0", i+1, totalConns), func() bool {
+			n, _ := dl.BusyResumeSessions(time.Minute)
+			return n == 0
+		})
+	}
+}
+
+// TestResumeConnCloseFlushesBeforeCancel pins the ordering in resumeConn.Close:
+// CloseWithFlush must run before cancel(). The underlying transport closes as
+// soon as the session context is cancelled, so inverting the order would tear
+// down the pipe before frameClose is delivered and leave the server session
+// detached for DefaultGraceTTL (15m).
+func TestResumeConnCloseFlushesBeforeCancel(t *testing.T) {
+	t.Parallel()
+
+	mgr := resume.NewManager(resume.ServerDefaults())
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	go func() {
+		for {
+			vc, err := mgr.Accept()
+			if err != nil {
+				return
+			}
+			go func(c *resume.VirtualConn) {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}(vc)
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	var dialCount atomic.Int32
+	cl, err := resume.NewClient(func() (net.Conn, error) {
+		if dialCount.Add(1) > 1 {
+			return nil, net.ErrClosed
+		}
+		c, s := net.Pipe()
+		go func() { _ = mgr.Serve(s) }()
+		// Tie the client transport lifetime directly to ctx so cancelling ctx
+		// before CloseWithFlush immediately drops the pipe.
+		go func() {
+			<-ctx.Done()
+			_ = c.Close()
+		}()
+		return c, nil
+	}, resume.ClientDefaults())
+	if err != nil {
+		t.Fatalf("resume.NewClient: %v", err)
+	}
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- cl.Run(ctx) }()
+
+	select {
+	case <-cl.Ready():
+	case err := <-runDone:
+		t.Fatalf("cl.Run exited before Ready: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for cl.Ready")
+	}
+
+	// Echo one byte to ensure OPEN/OK has completed on both sides.
+	if _, err := cl.Conn().Write([]byte("x")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	var b [1]byte
+	_ = cl.Conn().SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.ReadFull(cl.Conn(), b[:]); err != nil {
+		t.Fatalf("ReadFull: %v", err)
+	}
+	if mgr.SessionCount() != 1 {
+		t.Fatalf("SessionCount = %d, want 1", mgr.SessionCount())
+	}
+
+	closedUpgrade := make(chan struct{})
+	close(closedUpgrade)
+	rc := &resumeConn{
+		Conn:        cl.Conn(),
+		cl:          cl,
+		r:           &runner{cfg: Config{Log: io.Discard}},
+		cancel:      cancel,
+		runDone:     runDone,
+		upgradeDone: closedUpgrade,
+		bgWG:        &sync.WaitGroup{},
+		closed:      make(chan struct{}),
+	}
+
+	if err := rc.Close(); err != nil {
+		t.Fatalf("resumeConn.Close: %v", err)
+	}
+
+	eventually(t, 2*time.Second, "mgr.SessionCount() == 0 after resumeConn.Close", func() bool {
+		return mgr.SessionCount() == 0
+	})
+}
+
+// TestPipeResumeNoGoroutineLeakOnEOF verifies that when a resume conn exits
+// normally on remote EOF and is closed while the caller's setup context stays
+// uncancelled, no background goroutine leaks waiting on ctx.Done().
+//
+// Inside testing/synctest.Test, any goroutine spawned in the bubble that is
+// still blocked when the bubble returns fails the test immediately.
+func TestPipeResumeNoGoroutineLeakOnEOF(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		// Keep parentCtx uncancelled across the entire synctest bubble so a
+		// leaked goroutine waiting on parentCtx.Done() stays blocked and trips
+		// synctest's goroutine-leak detector.
+		parentCtx, parentCancel := context.WithCancel(context.Background())
+		_ = parentCancel
+
+		mgr := resume.NewManager(resume.ServerDefaults())
+		defer mgr.Close()
+
+		cConn, sConn := net.Pipe()
+		defer sConn.Close()
+
+		out := &bufWriter{}
+
+		go func() {
+			_ = mgr.Serve(sConn)
+		}()
+		go func() {
+			vc, err := mgr.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = io.WriteString(vc, "bye")
+			out.waitFor(1, time.Second)
+			_ = vc.Close()
+		}()
+
+		r := &runner{
+			cfg: Config{
+				Log: io.Discard,
+				Subscribe: func(context.Context) (<-chan link.NetChange, func()) {
+					return nil, func() {}
+				},
+			},
+			localAddrsFn: func() []netiface.Addr { return nil },
+			upgradeKick:  make(chan struct{}, 1),
+			degradeWake:  make(chan struct{}, 1),
+		}
+
+		w := &winner{
+			kind: "direct",
+			rw:   pipeDuplex{cConn},
+		}
+		conn, err := r.openResume(parentCtx, w, nil)
+		if err != nil {
+			t.Fatalf("openResume returned %v, want nil", err)
+		}
+		// CloseWrite on a resume conn must be a strict no-op returning nil
+		// (never closing the session).
+		cw, ok := conn.(interface{ CloseWrite() error })
+		if !ok {
+			t.Fatal("resume conn does not implement CloseWrite() error")
+		}
+		if err := cw.CloseWrite(); err != nil {
+			t.Fatalf("CloseWrite returned %v, want nil", err)
+		}
+		if _, err := io.Copy(out, conn); err != nil {
+			t.Fatalf("Copy returned %v, want nil", err)
+		}
+		if err := conn.Close(); err != nil {
+			t.Fatalf("Close returned %v, want nil", err)
+		}
+		if got := out.String(); got != "bye" {
+			t.Fatalf("stdout = %q, want %q", got, "bye")
+		}
+		// Close mgr and sConn before the bubble returns so server-side
+		// goroutines exit cleanly; parentCtx remains uncancelled.
+		_ = mgr.Close()
+		_ = sConn.Close()
+		synctest.Wait()
+	})
+}
+
+// TestOpenResumeSurvivesSetupCtxCancel verifies the two-context lifecycle:
+// cancelling the setup ctx passed to openResume after it returns does NOT tear
+// down the live session; conn.Close() tears down all background goroutines
+// synchronously with zero leaks.
+func TestOpenResumeSurvivesSetupCtxCancel(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		setupCtx, setupCancel := context.WithCancel(context.Background())
+
+		mgr := resume.NewManager(resume.ServerDefaults())
+		defer mgr.Close()
+
+		cConn, sConn := net.Pipe()
+		defer sConn.Close()
+
+		go func() { _ = mgr.Serve(sConn) }()
+		go func() {
+			vc, err := mgr.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = io.Copy(vc, vc)
+			_ = vc.Close()
+		}()
+
+		r := &runner{
+			cfg: Config{
+				Log: io.Discard,
+				Subscribe: func(context.Context) (<-chan link.NetChange, func()) {
+					return nil, func() {}
+				},
+			},
+			localAddrsFn: func() []netiface.Addr { return nil },
+			upgradeKick:  make(chan struct{}, 1),
+			degradeWake:  make(chan struct{}, 1),
+		}
+
+		w := &winner{kind: "direct", rw: pipeDuplex{cConn}}
+		conn, err := r.openResume(setupCtx, w, nil)
+		if err != nil {
+			t.Fatalf("openResume: %v", err)
+		}
+
+		// Cancel setupCtx immediately after openResume returns.
+		setupCancel()
+
+		// Session must still echo bytes cleanly.
+		if _, err := io.WriteString(conn, "still-alive"); err != nil {
+			t.Fatalf("Write after setupCtx cancel: %v", err)
+		}
+		buf := make([]byte, len("still-alive"))
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			t.Fatalf("ReadFull after setupCtx cancel: %v", err)
+		}
+		if string(buf) != "still-alive" {
+			t.Fatalf("got %q, want %q", buf, "still-alive")
+		}
+
+		if err := conn.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		_ = mgr.Close()
+		_ = sConn.Close()
+		synctest.Wait()
 	})
 }

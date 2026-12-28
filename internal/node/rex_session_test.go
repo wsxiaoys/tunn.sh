@@ -12,35 +12,6 @@ import (
 	"tunn.sh/internal/muxer/muxertest"
 )
 
-func newProtoTestSession(t *testing.T, shell string, cols, rows uint32) (*session, *fakeSSHChannel) {
-	t.Helper()
-	srv := newInnerServer(hostKey(t), shell)
-	ch := newFakeSSHChannel()
-	sess := &session{
-		srv:  srv,
-		ch:   ch,
-		pty:  &ptyRequest{Term: "xterm-256color", Cols: cols, Rows: rows},
-		done: make(chan struct{}),
-	}
-	return sess, ch
-}
-
-func hangupAndWait(t *testing.T, sess *session) {
-	t.Helper()
-	sess.hangup()
-	select {
-	case <-sess.done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("session did not finish after hangup")
-	}
-}
-
-func sessionSelectedUnit(sess *session) string {
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	return sess.selectedUnit
-}
-
 func TestSessionProtoSourcePumpResizeAndRetarget(t *testing.T) {
 	t.Parallel()
 	src := &fakeProtoSource{}

@@ -14,7 +14,6 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
-
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
@@ -318,4 +317,73 @@ func (c *nodeGeneveTestClient) dial(ctx context.Context, rAddr *net.UDPAddr, vni
 		InitialPacketSize:       1200,
 		HandshakeIdleTimeout:    15 * time.Second,
 	})
+}
+
+// armViaRelay drives one RelayControl through srv.serveRelay over an in-memory
+// pipe and returns the node's answer, exactly as the server's armRelay does.
+func armViaRelay(t *testing.T, srv *innerServer, ctrl link.RelayControl) link.RelayControlResp {
+	t.Helper()
+	node, caller := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.serveRelay(node)
+	}()
+	if err := proto.WriteRelayLine(caller, ctrl); err != nil {
+		t.Fatal(err)
+	}
+	var resp link.RelayControlResp
+	if err := proto.ReadRelayLine(caller, &resp); err != nil {
+		t.Fatalf("read relay resp: %v", err)
+	}
+	_ = caller.Close()
+	<-done
+	return resp
+}
+
+func dialGeneveSSH(t *testing.T, dlR *listener.Listener, vni uint32, tokA string, b *innerServer, punchTok string, flags byte, key ssh.Signer) (*ssh.Client, error) {
+	t.Helper()
+	cl := newNodeGeneveTestClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	rAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dlR.Port()}
+	conn, err := cl.dial(ctx, rAddr, vni, tokA, b.hostPriv, punchTok, flags, "")
+	if err != nil {
+		return nil, err
+	}
+	st, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		_ = conn.CloseWithError(0, "")
+		return nil, err
+	}
+	sc, chans, reqs, err := ssh.NewClientConn(&nodeQUICStreamConn{Stream: st, conn: conn}, "tunn.sh", &ssh.ClientConfig{
+		User:            "x",
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(key)},
+		HostKeyCallback: ssh.FixedHostKey(b.hostKey.PublicKey()),
+	})
+	if err != nil {
+		_ = st.Close()
+		_ = conn.CloseWithError(0, "")
+		return nil, err
+	}
+	sshCl := ssh.NewClient(sc, chans, reqs)
+	t.Cleanup(func() { _ = sshCl.Close() })
+	return sshCl, nil
+}
+
+// armPeerRelayPair arms both the relay slot on r and the target slot on b.
+func armPeerRelayPair(t *testing.T, r *innerServer, dlR *listener.Listener, b *innerServer, vni uint32, tokA, tokB, punchTok string) {
+	t.Helper()
+	if resp := armViaRelay(t, r, link.RelayControl{Role: "relay", VNI: vni, TokenA: tokA, TokenB: tokB}); !resp.OK {
+		t.Fatalf("arm relay slot: %+v", resp)
+	}
+	if resp := armViaRelay(t, b, link.RelayControl{
+		Role:       "target",
+		VNI:        vni,
+		RelayCands: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: dlR.Port()}},
+		Token:      tokB,
+		PunchToken: punchTok,
+	}); !resp.OK {
+		t.Fatalf("arm target: %+v", resp)
+	}
 }

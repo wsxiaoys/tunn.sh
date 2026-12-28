@@ -2,8 +2,11 @@ package node
 
 import (
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A child terminal must not inherit tunn.sh's own variables or the markers of
@@ -197,5 +200,136 @@ func TestBuildEnvSSHClientAddrForms(t *testing.T) {
 				t.Errorf("SSH_CONNECTION = %q, want %q", got, tc.wantConn)
 			}
 		})
+	}
+}
+
+// withTerminfo points the terminfo lookup at one directory for a test,
+// holding an entry for each named type (in the subdirectory its first byte
+// names). It keeps the test independent of the host's terminfo database.
+func withTerminfo(t *testing.T, terms ...string) {
+	t.Helper()
+	dir := t.TempDir()
+	for _, term := range terms {
+		sub := filepath.Join(dir, string(term[0]))
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sub, term), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := terminfoDirs
+	terminfoDirs = func() []string { return []string{dir} }
+	t.Cleanup(func() { terminfoDirs = old })
+}
+
+func TestResolveTerm(t *testing.T) {
+	cases := []struct {
+		name  string
+		avail []string
+		in    string
+		want  string
+	}{
+		{"keeps_known", []string{"xterm-ghostty"}, "xterm-ghostty", "xterm-ghostty"},
+		{"falls_back_to_256color", []string{"xterm-256color"}, "xterm-ghostty", "xterm-256color"},
+		{"falls_back_to_xterm", []string{"xterm"}, "xterm-ghostty", "xterm"},
+		{"passes_through_dumb", []string{"xterm-256color"}, "dumb", "dumb"},
+		{"passes_through_empty", []string{"xterm-256color"}, "", ""},
+		{"xterm_last_resort", nil, "wezterm", "xterm"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			withTerminfo(t, tc.avail...)
+			if got := resolveTerm(tc.in); got != tc.want {
+				t.Errorf("resolveTerm(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// A type whose first byte is not alphanumeric is filed under a hex-named
+// subdirectory; the lookup finds it there too.
+func TestHasTerminfoHexSubdir(t *testing.T) {
+	dir := t.TempDir()
+	term := "@weird"
+	seedFile(t, filepath.Join(dir, "40", term), "x")
+	old := terminfoDirs
+	terminfoDirs = func() []string { return []string{dir} }
+	t.Cleanup(func() { terminfoDirs = old })
+	if !hasTerminfo(term) {
+		t.Errorf("hasTerminfo(%q) = false, want true", term)
+	}
+}
+
+// The resolved type is what the child's environment carries.
+func TestBuildEnvResolvesTerm(t *testing.T) {
+	withTerminfo(t, "xterm-256color")
+	env := buildEnv(nil, &ptyRequest{Term: "xterm-ghostty"}, "", nil)
+	var got string
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok && k == "TERM" {
+			got = v
+		}
+	}
+	if got != "xterm-256color" {
+		t.Errorf("child TERM = %q, want xterm-256color", got)
+	}
+}
+
+// TUNN_RESUME_GRACE_TTL is parsed by the node (os.Getenv is forbidden under
+// internal/x), so the env parsing — valid, trimmed, invalid, zero and negative
+// values — is pinned here. Zero means "use listener/resume defaults".
+func TestParseResumeGraceTTL(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want time.Duration
+	}{
+		{"unset", "", 0},
+		{"valid_short", "2s", 2 * time.Second},
+		{"valid_very_short", "100ms", 100 * time.Millisecond},
+		{"valid_large", "10m", 10 * time.Minute},
+		{"trimmed", " 2s ", 2 * time.Second},
+		{"invalid_not-a-duration", "not-a-duration", 0},
+		{"invalid_0s", "0s", 0},
+		{"invalid_negative", "-2s", 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TUNN_RESUME_GRACE_TTL", tc.raw)
+			if got := parseResumeGraceTTL(); got != tc.want {
+				t.Fatalf("parseResumeGraceTTL(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+// Without forwarding the node's own SSH_AUTH_SOCK is left alone; with it, the
+// inherited socket is stripped so the forwarded one is the only one exported.
+func TestBuildEnvAgentSock(t *testing.T) {
+	const authSock = "SSH_AUTH_SOCK"
+	t.Setenv(authSock, "/node/own/agent.sock")
+
+	// value reports how many times SSH_AUTH_SOCK appears in env and its last
+	// value (os/exec uses the last for a duplicate key).
+	value := func(env []string) (int, string) {
+		n, last := 0, ""
+		for _, kv := range env {
+			if k, v, ok := strings.Cut(kv, "="); ok && k == authSock {
+				n++
+				last = v
+			}
+		}
+		return n, last
+	}
+
+	// No forwarding: the node's own value passes through untouched.
+	if n, v := value(buildEnv(nil, nil, "", nil)); n != 1 || v != "/node/own/agent.sock" {
+		t.Fatalf("without forwarding: %s x%d = %q; want the node's own once", authSock, n, v)
+	}
+
+	// Forwarding: exactly one, and it is the forwarded socket.
+	if n, v := value(buildEnv(nil, nil, "/forwarded/agent.sock", nil)); n != 1 || v != "/forwarded/agent.sock" {
+		t.Fatalf("with forwarding: %s x%d = %q; want the forwarded one once", authSock, n, v)
 	}
 }

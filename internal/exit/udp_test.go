@@ -450,12 +450,16 @@ type mockDatagramConn struct {
 	sent    [][]byte
 	calls   int
 	failAll bool // if true, always return DatagramTooLargeError with decreasing maxSize
+	failErr error
 }
 
 func (m *mockDatagramConn) SendDatagram(p []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.calls++
+	if m.failErr != nil {
+		return m.failErr
+	}
 	if m.failAll {
 		return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: int64(len(p) - 10)}
 	}
@@ -581,6 +585,36 @@ func (c *redirectUDPPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	return n, addr, err
 }
 
+func newRedirectListenUDP(echoAddr, reportAddr *net.UDPAddr, onWrite func(*net.UDPAddr), onListen func()) func() (net.PacketConn, error) {
+	return func() (net.PacketConn, error) {
+		if onListen != nil {
+			onListen()
+		}
+		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			return nil, err
+		}
+		return &redirectUDPPacketConn{
+			UDPConn:    pc,
+			echoAddr:   echoAddr,
+			reportAddr: reportAddr,
+			onWrite:    onWrite,
+		}, nil
+	}
+}
+
+func sendAndExpectUDPEcho(t *testing.T, ctx context.Context, u *UDPSession, host string, port uint16, payload string) (TargetAddr, []byte) {
+	t.Helper()
+	if err := u.SendTo(host, port, []byte(payload)); err != nil {
+		t.Fatalf("SendTo(%s:%d, %q): %v", host, port, payload, err)
+	}
+	src, got, err := u.Receive(ctx)
+	if err != nil {
+		t.Fatalf("Receive(%q): %v", payload, err)
+	}
+	return src, got
+}
+
 func startLocalUDPEcho(t *testing.T) (*net.UDPAddr, func()) {
 	t.Helper()
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -619,19 +653,7 @@ func TestUDPNATEchoFragmentationCtrlCloseAndGuard(t *testing.T) {
 	rejectedTargets := make(chan error, 16)
 
 	srv := &Server{
-		ListenUDP: func() (net.PacketConn, error) {
-			listenCalls.Add(1)
-			pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-			if err != nil {
-				return nil, err
-			}
-			return &redirectUDPPacketConn{
-				UDPConn:    pc,
-				echoAddr:   echoAddr,
-				reportAddr: publicAddr,
-				onWrite:    func(dst *net.UDPAddr) { lastDst.Store(dst) },
-			}, nil
-		},
+		ListenUDP: newRedirectListenUDP(echoAddr, publicAddr, func(dst *net.UDPAddr) { lastDst.Store(dst) }, func() { listenCalls.Add(1) }),
 		onUDPTargetRejected: func(_ TargetAddr, err error) {
 			select {
 			case rejectedTargets <- err:
@@ -752,31 +774,16 @@ func TestUDPIdleReclaimAndRevocationAndCap(t *testing.T) {
 	echoAddr, stopEcho := startLocalUDPEcho(t)
 	defer stopEcho()
 
-	var nowMu sync.Mutex
-	curNow := time.Unix(1_700_000_000, 0)
-	nowFn := func() time.Time {
-		nowMu.Lock()
-		defer nowMu.Unlock()
-		return curNow
-	}
-	advance := func(d time.Duration) {
-		nowMu.Lock()
-		curNow = curNow.Add(d)
-		nowMu.Unlock()
-	}
+	clk := newTestClock(time.Unix(1_700_000_000, 0))
+	nowFn := clk.Now
+	advance := clk.Advance
 
 	reg := NewRegistry()
 	srv := &Server{
 		MaxUDPSessions: 2,
 		UDPIdleTimeout: 50 * time.Millisecond,
 		Now:            nowFn,
-		ListenUDP: func() (net.PacketConn, error) {
-			pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-			if err != nil {
-				return nil, err
-			}
-			return &redirectUDPPacketConn{UDPConn: pc, echoAddr: echoAddr}, nil
-		},
+		ListenUDP:      newRedirectListenUDP(echoAddr, nil, nil, nil),
 	}
 
 	key := newTestSigner(t)
@@ -847,13 +854,8 @@ func TestUDPDNSCacheAndIPv4Preference(t *testing.T) {
 	echoAddr, stopEcho := startLocalUDPEcho(t)
 	defer stopEcho()
 
-	var nowMu sync.Mutex
-	curNow := time.Unix(1_700_000_000, 0)
-	nowFn := func() time.Time {
-		nowMu.Lock()
-		defer nowMu.Unlock()
-		return curNow
-	}
+	clk := newTestClock(time.Unix(1_700_000_000, 0))
+	nowFn := clk.Now
 
 	var lookups atomic.Int32
 	var lastDst atomic.Pointer[net.UDPAddr]
@@ -873,22 +875,12 @@ func TestUDPDNSCacheAndIPv4Preference(t *testing.T) {
 				netip.MustParseAddr("93.184.216.34"),
 			}, nil
 		},
-		ListenUDP: func() (net.PacketConn, error) {
-			pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-			if err != nil {
-				return nil, err
+		ListenUDP: newRedirectListenUDP(echoAddr, nil, func(dst *net.UDPAddr) {
+			if dst != nil && dst.IP.String() == "10.0.0.5" {
+				privateDstWrites.Add(1)
 			}
-			return &redirectUDPPacketConn{
-				UDPConn:  pc,
-				echoAddr: echoAddr,
-				onWrite: func(dst *net.UDPAddr) {
-					if dst != nil && dst.IP.String() == "10.0.0.5" {
-						privateDstWrites.Add(1)
-					}
-					lastDst.Store(dst)
-				},
-			}, nil
-		},
+			lastDst.Store(dst)
+		}, nil),
 		onUDPTargetRejected: func(target TargetAddr, err error) {
 			if target.ATYP == AtypDomain && target.Domain == "private.example" {
 				select {
@@ -965,9 +957,7 @@ func TestUDPDNSCacheAndIPv4Preference(t *testing.T) {
 	}
 
 	// After 31s, cache expires and LookupIP is called again.
-	nowMu.Lock()
-	curNow = curNow.Add(31 * time.Second)
-	nowMu.Unlock()
+	clk.Advance(31 * time.Second)
 	_ = u.SendTo("example.com", 53, []byte("q3"))
 	if _, _, err := u.Receive(ctx); err != nil {
 		t.Fatalf("Receive q3: %v", err)
@@ -986,18 +976,7 @@ func TestPreAuthDatagramsNotProcessed(t *testing.T) {
 	var writes atomic.Int32
 	var listenCalls atomic.Int32
 	srv := &Server{
-		ListenUDP: func() (net.PacketConn, error) {
-			listenCalls.Add(1)
-			pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-			if err != nil {
-				return nil, err
-			}
-			return &redirectUDPPacketConn{
-				UDPConn:  pc,
-				echoAddr: echoAddr,
-				onWrite:  func(*net.UDPAddr) { writes.Add(1) },
-			}, nil
-		},
+		ListenUDP: newRedirectListenUDP(echoAddr, nil, func(*net.UDPAddr) { writes.Add(1) }, func() { listenCalls.Add(1) }),
 	}
 
 	authReached := make(chan struct{})
@@ -1088,28 +1067,11 @@ func TestPreAuthDatagramsNotProcessed(t *testing.T) {
 	}
 }
 
-type fakeDatagramConn struct {
-	mu      sync.Mutex
-	failErr error
-	sent    [][]byte
-}
-
-func (f *fakeDatagramConn) SendDatagram(p []byte) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.failErr != nil {
-		return f.failErr
-	}
-	cp := make([]byte, len(p))
-	copy(cp, p)
-	f.sent = append(f.sent, cp)
-	return nil
-}
-
 func TestDatagramSenderSetPathKindResetsSizeAndUnsupported(t *testing.T) {
 	t.Parallel()
 
-	fc := &fakeDatagramConn{
+	fc := &mockDatagramConn{
+		maxSize: 65536,
 		failErr: &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 0},
 	}
 	s := newDatagramSender(fc, DefaultUDPMaxDatagramDirect)
@@ -1192,13 +1154,7 @@ func TestUDPNATManagerNonBlockingDNS(t *testing.T) {
 				return nil, errors.New("unexpected host: " + host)
 			}
 		},
-		ListenUDP: func() (net.PacketConn, error) {
-			pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-			if err != nil {
-				return nil, err
-			}
-			return &redirectUDPPacketConn{UDPConn: pc, echoAddr: echoAddr}, nil
-		},
+		ListenUDP: newRedirectListenUDP(echoAddr, nil, nil, nil),
 	}
 
 	key := newTestSigner(t)

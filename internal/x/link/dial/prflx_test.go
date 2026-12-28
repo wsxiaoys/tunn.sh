@@ -160,10 +160,6 @@ func TestRaceModePrflxAndPunchPong(t *testing.T) {
 	}
 }
 
-type prflxPipeDuplex struct{ net.Conn }
-
-func (prflxPipeDuplex) CloseWrite() error { return nil }
-
 func TestRelayFirstRacePrflxCarryover(t *testing.T) {
 	t.Parallel()
 	// Relay wins instantly so dt's carryover clock starts at ~t=0. Once a
@@ -190,7 +186,7 @@ func TestRelayFirstRacePrflxCarryover(t *testing.T) {
 			WanWindow:        300 * time.Millisecond,
 			CarryoverTimeout: carryover,
 			startRelayFn: func(_ context.Context, ch chan<- *winner) {
-				ch <- &winner{kind: "relay", rw: prflxPipeDuplex{c1}}
+				ch <- &winner{kind: "relay", rw: pipeDuplex{c1}}
 			},
 		},
 		transport:  newFakePrflxRelayTransport(nil),

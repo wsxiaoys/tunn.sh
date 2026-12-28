@@ -27,6 +27,14 @@ type ctrlClient struct {
 	r *bufio.Reader
 }
 
+func dialPipeCtrl(t *testing.T, prov ctrlProvider) *ctrlClient {
+	t.Helper()
+	c1, c2 := net.Pipe()
+	t.Cleanup(func() { _ = c1.Close() })
+	go serveCtrl(c2, prov)
+	return &ctrlClient{c: c1, r: bufio.NewReader(c1)}
+}
+
 func openCtrl(t *testing.T, cl *ssh.Client) *ctrlClient {
 	t.Helper()
 	c, err := cl.Dial("tcp", "tunn.ctrl:0")
@@ -49,26 +57,12 @@ func (cc *ctrlClient) send(t *testing.T, req string) string {
 	return strings.TrimSpace(line)
 }
 
-// newCtrlServer starts an inner server with one authorized key and dials it,
-// returning the client connection.
-func newCtrlServer(t *testing.T) *ssh.Client {
-	t.Helper()
-	srv := newInnerServer(hostKey(t), "")
-	k := signer(t)
-	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
-	cl, err := dial(t, srv, k)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return cl
-}
-
 // tunn.ctrl:0 opens and answers {"op":"state"} with the TermState object:
 // the status sample always, and no folder / muxer / tabs until a shell is
 // running.
 func TestCtrlStateNoShell(t *testing.T) {
 	t.Parallel()
-	cc := openCtrl(t, newCtrlServer(t))
+	cc := func() *ctrlClient { c, _ := dialAuthed(t, ""); return openCtrl(t, c) }()
 	reply := cc.send(t, `{"op":"state"}`)
 	var st struct {
 		Cwd   string `json:"cwd"`
@@ -100,7 +94,7 @@ func TestCtrlStateNoShell(t *testing.T) {
 // tracks it: the temp dir after the shell cds there.
 func TestCtrlStateShell(t *testing.T) {
 	t.Setenv("SHELL", "/bin/sh")
-	cl := newCtrlServer(t)
+	cl, _ := dialAuthed(t, "")
 
 	dir := t.TempDir()
 	// macOS makes /var a symlink to /private/var; the node reports the
@@ -164,7 +158,7 @@ func TestCtrlStateShell(t *testing.T) {
 // working.
 func TestCtrlTabNoShell(t *testing.T) {
 	t.Parallel()
-	cc := openCtrl(t, newCtrlServer(t))
+	cc := func() *ctrlClient { c, _ := dialAuthed(t, ""); return openCtrl(t, c) }()
 	var got struct {
 		Error string `json:"error"`
 	}
@@ -180,7 +174,7 @@ func TestCtrlTabNoShell(t *testing.T) {
 // keeps working; blank lines are ignored.
 func TestCtrlBadRequests(t *testing.T) {
 	t.Parallel()
-	cc := openCtrl(t, newCtrlServer(t))
+	cc := func() *ctrlClient { c, _ := dialAuthed(t, ""); return openCtrl(t, c) }()
 	if got := cc.send(t, `{"op":"nope"}`); got != `{"error":"unknown op"}` {
 		t.Fatalf("unknown op reply = %q", got)
 	}
@@ -207,7 +201,7 @@ func TestCtrlBadRequests(t *testing.T) {
 // tunn.ctrl on a non-zero port is not loopback and stays rejected.
 func TestCtrlNonZeroPortRejected(t *testing.T) {
 	t.Parallel()
-	cl := newCtrlServer(t)
+	cl, _ := dialAuthed(t, "")
 	if c, err := cl.Dial("tcp", "tunn.ctrl:80"); err == nil {
 		c.Close()
 		t.Fatal("tunn.ctrl:80 accepted; should be rejected as non-loopback")
@@ -219,7 +213,7 @@ func TestCtrlNonZeroPortRejected(t *testing.T) {
 // after the shell prints the OSC 7501 report the contract used to surface.
 func TestCtrlStatePlainShellHasNoAgentStatus(t *testing.T) {
 	t.Setenv("SHELL", "/bin/sh")
-	cl := newCtrlServer(t)
+	cl, _ := dialAuthed(t, "")
 
 	sess, err := cl.NewSession()
 	if err != nil {
@@ -309,7 +303,7 @@ func readCtrlUntil(r io.Reader, marker string, timeout time.Duration) (string, e
 func TestCtrlFocusAndBlur(t *testing.T) {
 	t.Parallel()
 	// No shell: both ops return {} cleanly.
-	cc := openCtrl(t, newCtrlServer(t))
+	cc := func() *ctrlClient { c, _ := dialAuthed(t, ""); return openCtrl(t, c) }()
 	if got := cc.send(t, `{"op":"focus"}`); got != `{}` {
 		t.Fatalf("focus with no shell = %q, want {}", got)
 	}
@@ -324,11 +318,7 @@ func TestCtrlFocusAndBlur(t *testing.T) {
 	cs := &connState{}
 	cs.setShell(sess)
 
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	go serveCtrl(c2, cs)
-
-	client := &ctrlClient{c: c1, r: bufio.NewReader(c1)}
+	client := dialPipeCtrl(t, cs)
 	if got := client.send(t, `{"op":"focus"}`); got != `{}` {
 		t.Fatalf("focus reply = %q, want {}", got)
 	}
@@ -360,11 +350,7 @@ func TestCtrlFocusAndBlurTimeout(t *testing.T) {
 	cs := &connState{}
 	cs.setShell(sess)
 
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	go serveCtrl(c2, cs)
-
-	client := &ctrlClient{c: c1, r: bufio.NewReader(c1)}
+	client := dialPipeCtrl(t, cs)
 
 	t0 := time.Now()
 	focusReply := client.send(t, `{"op":"focus"}`)
@@ -459,11 +445,7 @@ func (f *fakeCtrlProvider) tabAction(req tabRequest) error {
 func TestCtrlTabCwdAndHarness(t *testing.T) {
 	t.Parallel()
 	p := &fakeCtrlProvider{}
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	go serveCtrl(c2, p)
-
-	client := &ctrlClient{c: c1, r: bufio.NewReader(c1)}
+	client := dialPipeCtrl(t, p)
 	reply := client.send(t, `{"op":"tab","action":"new","cwd":"/work/repo","harness":"claude"}`)
 	var st TermState
 	if err := json.Unmarshal([]byte(reply), &st); err != nil {
@@ -496,11 +478,7 @@ func TestCtrlTabCwdAndHarness(t *testing.T) {
 func TestCtrlTabPromptForwardsJSON(t *testing.T) {
 	t.Parallel()
 	p := &fakeCtrlProvider{}
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	go serveCtrl(c2, p)
-
-	client := &ctrlClient{c: c1, r: bufio.NewReader(c1)}
+	client := dialPipeCtrl(t, p)
 	reply := client.send(t, `{"op":"tab","action":"new","cwd":"/tmp/work","harness":"claude","prompt":"fix the tests\nplease"}`)
 	if !strings.Contains(reply, `"muxer":"herdr"`) {
 		t.Fatalf("unexpected reply: %q", reply)
@@ -521,11 +499,7 @@ func TestCtrlTabPromptForwardsJSON(t *testing.T) {
 	cs := &connState{}
 	cs.setShell(sess)
 
-	p1, p2 := net.Pipe()
-	defer p1.Close()
-	go serveCtrl(p2, cs)
-
-	c2Client := &ctrlClient{c: p1, r: bufio.NewReader(p1)}
+	c2Client := dialPipeCtrl(t, cs)
 	errReply := c2Client.send(t, `{"op":"tab","action":"new","prompt":"no harness"}`)
 	if !strings.Contains(errReply, `"error":"prompt requires a coding agent harness"`) {
 		t.Fatalf("prompt without harness reply = %q, want error", errReply)
@@ -535,7 +509,7 @@ func TestCtrlTabPromptForwardsJSON(t *testing.T) {
 func TestCtrlReleaseSizeAndStateGeometry(t *testing.T) {
 	t.Parallel()
 	// No shell: release_size returns {} cleanly.
-	cc := openCtrl(t, newCtrlServer(t))
+	cc := func() *ctrlClient { c, _ := dialAuthed(t, ""); return openCtrl(t, c) }()
 	if got := cc.send(t, `{"op":"release_size"}`); got != `{}` {
 		t.Fatalf("release_size with no shell = %q, want {}", got)
 	}
@@ -548,11 +522,7 @@ func TestCtrlReleaseSizeAndStateGeometry(t *testing.T) {
 	cs := &connState{}
 	cs.setShell(sess)
 
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	go serveCtrl(c2, cs)
-
-	client := &ctrlClient{c: c1, r: bufio.NewReader(c1)}
+	client := dialPipeCtrl(t, cs)
 	if got := client.send(t, `{"op":"release_size"}`); got != `{}` {
 		t.Fatalf("release_size reply = %q, want {}", got)
 	}

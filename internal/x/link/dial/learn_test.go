@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,6 +15,7 @@ import (
 	"golang.org/x/crypto/ssh"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/internal/mdns"
+	"tunn.sh/internal/x/link/linktest"
 	"tunn.sh/internal/x/stun"
 	"tunn.sh/internal/x/testing/natlab"
 )
@@ -272,20 +272,6 @@ func TestRunPipesRelayWhenUDPInitFails(t *testing.T) {
 	}
 }
 
-type funcRelayPunch struct {
-	exchange func(link.PunchReq) (link.PunchResp, error)
-	closed   atomic.Bool
-}
-
-func (f *funcRelayPunch) Exchange(req link.PunchReq) (link.PunchResp, error) {
-	return f.exchange(req)
-}
-
-func (f *funcRelayPunch) Close() error {
-	f.closed.Store(true)
-	return nil
-}
-
 // TestLearnPeerOptsCapsStunWaitAheadOfPunchReq verifies that when UDP/3478 STUN
 // is blackholed (700ms stunGatherTimeout), learnPeerOpts caps its STUN wait at
 // stunPunchWait (~250ms) before sending PunchReq, allows blind WAN, and lets
@@ -302,8 +288,8 @@ func TestLearnPeerOptsCapsStunWaitAheadOfPunchReq(t *testing.T) {
 	var exchangeAt atomic.Int64
 	tr := &stubRelayTransport{
 		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
-			return &funcRelayPunch{
-				exchange: func(req link.PunchReq) (link.PunchResp, error) {
+			return &linktest.PunchFunc{
+				ExchangeFn: func(req link.PunchReq) (link.PunchResp, error) {
 					exchangeAt.Store(time.Now().UnixNano())
 					return link.PunchResp{
 						OK:         true,
@@ -412,8 +398,8 @@ func TestLearnPeerOptsDoesNotBlockWarmBehindStun(t *testing.T) {
 		transport: &stubRelayTransport{
 			StartPunchFn: func(punchCtx context.Context) (link.RelayPunch, error) {
 				// Return immediately so learnPeerOpts enters the STUN wait with warmCh active.
-				return &funcRelayPunch{
-					exchange: func(link.PunchReq) (link.PunchResp, error) {
+				return &linktest.PunchFunc{
+					ExchangeFn: func(link.PunchReq) (link.PunchResp, error) {
 						select {
 						case <-punchCtx.Done():
 							return link.PunchResp{}, punchCtx.Err()
@@ -471,8 +457,8 @@ func TestLearnPeerOptsDoesNotBlockMDNSBehindStun(t *testing.T) {
 			default:
 			}
 			// Return immediately so learnPeerOpts enters the STUN wait with mdnsCh active.
-			return &funcRelayPunch{
-				exchange: func(link.PunchReq) (link.PunchResp, error) {
+			return &linktest.PunchFunc{
+				ExchangeFn: func(link.PunchReq) (link.PunchResp, error) {
 					select {
 					case <-punchCtx.Done():
 						return link.PunchResp{}, punchCtx.Err()
@@ -506,36 +492,6 @@ func TestLearnPeerOptsDoesNotBlockMDNSBehindStun(t *testing.T) {
 	}
 }
 
-func startToggleStun(t *testing.T, initialDrop bool) (*net.UDPAddr, *atomic.Bool) {
-	t.Helper()
-	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = pc.Close() })
-	var drop atomic.Bool
-	drop.Store(initialDrop)
-	go func() {
-		buf := make([]byte, 1500)
-		for {
-			n, from, err := pc.ReadFromUDP(buf)
-			if err != nil {
-				return
-			}
-			msg, err := stun.Decode(buf[:n])
-			if err != nil || msg.Type != stun.BindingRequest || drop.Load() {
-				continue
-			}
-			mapped, err := netip.ParseAddrPort(from.String())
-			if err != nil {
-				continue
-			}
-			_, _ = pc.WriteToUDP(stun.EncodeBindingResponse(msg.TransactionID, mapped), from)
-		}
-	}()
-	return pc.LocalAddr().(*net.UDPAddr), &drop
-}
-
 // TestLearnPeerOptsBackToBackCancelsPriorDetachedStun verifies that a second
 // learnPeerOpts call (e.g. a cold-start retry on the same udpBundle) cancels
 // and awaits any prior detached gatherStunClass before launching a new one, so
@@ -550,8 +506,8 @@ func TestLearnPeerOptsBackToBackCancelsPriorDetachedStun(t *testing.T) {
 
 	tr := &stubRelayTransport{
 		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
-			return &funcRelayPunch{
-				exchange: func(link.PunchReq) (link.PunchResp, error) {
+			return &linktest.PunchFunc{
+				ExchangeFn: func(link.PunchReq) (link.PunchResp, error) {
 					return link.PunchResp{
 						OK:         true,
 						HostKey:    authKeyLine(t, key),

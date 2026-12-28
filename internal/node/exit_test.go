@@ -54,27 +54,6 @@ func newFakeExitRelayTransport(punchFn func(link.PunchReq) (link.PunchResp, erro
 	return f
 }
 
-func startLocalTCPEcho(t *testing.T) (string, func()) {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				_, _ = io.Copy(c, c)
-			}(c)
-		}
-	}()
-	return ln.Addr().String(), func() { _ = ln.Close() }
-}
-
 func newTestCallerKey(t *testing.T) (ssh.Signer, string) {
 	t.Helper()
 	_, priv, err := ed25519.GenerateKey(rand.Reader)

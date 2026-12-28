@@ -5,13 +5,9 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/json"
 	"errors"
 	"io"
-	"math/big"
 	"net"
 	"net/netip"
 	"strings"
@@ -30,47 +26,8 @@ import (
 
 func startFakeExitListener(t *testing.T, wantToken string) (ed25519.PublicKey, *net.UDPAddr, func()) {
 	t.Helper()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
-	tmpl := &x509.Certificate{
-		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: "fake-exit"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
-	exitTLS := &tls.Config{
-		Certificates:           []tls.Certificate{cert},
-		NextProtos:             []string{link.DirectALPNExit},
-		MinVersion:             tls.VersionTLS13,
-		SessionTicketsDisabled: true,
-	}
-	tlsConf := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{link.DirectALPNExit},
-		MinVersion:   tls.VersionTLS13,
-		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			tok, _, ok := link.ParseDirectSNI(hello.ServerName)
-			if !ok || (wantToken != "" && tok != wantToken) {
-				return nil, errors.New("bad token")
-			}
-			return exitTLS, nil
-		},
-	}
-
-	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
+	pub, _, _, tlsConf := fakeExitCertAndTLS(t, wantToken)
+	pc := mustLoopback(t)
 	tr := &quic.Transport{Conn: pc}
 	ln, err := tr.Listen(tlsConf, &quic.Config{EnableDatagrams: true})
 	if err != nil {
@@ -203,42 +160,7 @@ func TestDialExitQUICDirectWAN(t *testing.T) {
 	callerWire := callerSigner.PublicKey().Marshal()
 	callerFP := ssh.FingerprintSHA256(callerSigner.PublicKey())
 
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
-	tmpl := &x509.Certificate{
-		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: "wan-exit"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
-	exitTLS := &tls.Config{
-		Certificates:           []tls.Certificate{cert},
-		NextProtos:             []string{link.DirectALPNExit},
-		MinVersion:             tls.VersionTLS13,
-		SessionTicketsDisabled: true,
-	}
-	tlsConf := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{link.DirectALPNExit},
-		MinVersion:   tls.VersionTLS13,
-		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			gotTok, _, ok := link.ParseDirectSNI(hello.ServerName)
-			if !ok || gotTok != tok {
-				return nil, errors.New("bad token")
-			}
-			return exitTLS, nil
-		},
-	}
+	pub, _, _, tlsConf := fakeExitCertAndTLS(t, tok)
 
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -388,208 +310,119 @@ func TestDialExitQUICNoCentralRelayFallback(t *testing.T) {
 	}
 }
 
-func TestDialExitQUICExternalPeerRelay(t *testing.T) {
+func TestDialExitQUICPeerRelayOffers(t *testing.T) {
 	t.Parallel()
-	targetKey := testHostKey(t)
-	targetPub := targetKey.Public().(ed25519.PublicKey)
-	const punchTok = "exit-ext-relay-punch-tok"
+	cases := []struct {
+		name         string
+		relayName    string
+		vni          uint32
+		tok          string
+		amp          bool
+		legacyJSON   bool
+		checkMigrate bool
+		peerRelayWin time.Duration
+	}{
+		{"external_amp", "ext-relay-1", 301, "exit-ext-relay-punch-tok", true, false, true, 3 * time.Second},
+		{"in_room", "inroom-relay-1", 302, "exit-inroom-punch-tok", false, false, false, 300 * time.Millisecond},
+		{"legacy_without_amp_field", "legacy-relay", 303, "exit-legacy-punch-tok", false, true, false, 300 * time.Millisecond},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			targetKey := testHostKey(t)
+			targetPub := targetKey.Public().(ed25519.PublicKey)
+			relayPort, rxPackets := startFakeExitGeneveRelay(t, targetKey, tc.tok)
 
-	relayPort, rxPackets := startFakeExitGeneveRelay(t, targetKey, punchTok)
+			var resp link.RelayResp
+			if tc.legacyJSON {
+				rawOffer, err := json.Marshal(map[string]any{
+					"ok": true,
+					"relays": []map[string]any{{
+						"name":            tc.relayName,
+						"vni":             tc.vni,
+						"token":           "bind-" + tc.relayName,
+						"target_host_key": authKeyLine(t, targetKey),
+						"punch_token":     tc.tok,
+						"candidates":      []map[string]any{{"type": "host", "host": "127.0.0.1", "port": relayPort}},
+					}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := json.Unmarshal(rawOffer, &resp); err != nil {
+					t.Fatal(err)
+				}
+				if len(resp.Relays) != 1 || resp.Relays[0].Amp {
+					t.Fatalf("legacy unmarshal = %+v, want Amp=false", resp.Relays)
+				}
+			} else {
+				resp = link.RelayResp{
+					OK: true,
+					Relays: []link.RelayOffer{{
+						Name:          tc.relayName,
+						VNI:           tc.vni,
+						Token:         "bind-" + tc.relayName,
+						TargetHostKey: authKeyLine(t, targetKey),
+						PunchToken:    tc.tok,
+						Amp:           tc.amp,
+						Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: relayPort}},
+					}},
+				}
+			}
 
-	var (
-		mu      sync.Mutex
-		gotReqs []link.RelayReq
-	)
-	rt := newNoRelayTransport()
-	rt.RelayFn = func(_ context.Context, req link.RelayReq) (link.RelayResp, error) {
-		mu.Lock()
-		gotReqs = append(gotReqs, req)
-		mu.Unlock()
-		return link.RelayResp{
-			OK: true,
-			Relays: []link.RelayOffer{{
-				Name:          "ext-relay-1",
-				VNI:           301,
-				Token:         "bind-ext-1",
-				TargetHostKey: authKeyLine(t, targetKey),
-				PunchToken:    punchTok,
-				Amp:           true,
-				Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: relayPort}},
-			}},
-		}, nil
-	}
+			var (
+				mu      sync.Mutex
+				gotReqs []link.RelayReq
+			)
+			rt := newNoRelayTransport()
+			rt.RelayFn = func(_ context.Context, req link.RelayReq) (link.RelayResp, error) {
+				mu.Lock()
+				gotReqs = append(gotReqs, req)
+				mu.Unlock()
+				return resp, nil
+			}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			ec, err := DialExitQUIC(ctx, Config{
+				Target:          "exit-node.tunn",
+				StunPrimary:     "off",
+				HeadStart:       20 * time.Millisecond,
+				WanWindow:       20 * time.Millisecond,
+				PeerRelayWindow: tc.peerRelayWin,
+				RelayTransport:  rt,
+				learnPeer: func(context.Context) (peer, error) {
+					return peer{hostPub: targetPub, token: "direct-unused-tok"}, nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("DialExitQUIC(%s): %v", tc.name, err)
+			}
+			defer ec.Close()
 
-	ec, err := DialExitQUIC(ctx, Config{
-		Target:          "exit-node.tunn",
-		StunPrimary:     "off",
-		HeadStart:       20 * time.Millisecond,
-		WanWindow:       20 * time.Millisecond,
-		PeerRelayWindow: 3 * time.Second,
-		RelayTransport:  rt,
-		learnPeer: func(context.Context) (peer, error) {
-			return peer{hostPub: targetPub, token: "direct-unused-tok"}, nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("DialExitQUIC(external peer-relay): %v", err)
-	}
-	defer ec.Close()
-
-	if ec.PathKind != "peer-relay" {
-		t.Errorf("PathKind = %q, want peer-relay", ec.PathKind)
-	}
-	if got := ec.Conn.ConnectionState().TLS.NegotiatedProtocol; got != link.DirectALPNExit {
-		t.Errorf("NegotiatedProtocol = %q, want %q", got, link.DirectALPNExit)
-	}
-	if rxPackets.Load() == 0 {
-		t.Error("expected packets to reach external relay, got 0")
-	}
-	if rt.dialRelayCalled.Load() {
-		t.Error("central TCP relay fallback must never be called")
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	if len(gotReqs) != 1 {
-		t.Fatalf("Relay signaling calls = %d, want 1", len(gotReqs))
-	}
-	if !gotReqs[0].Exit {
-		t.Errorf("RelayReq.Exit = false, want true in exit mode")
-	}
-
-	// Peer-relay ExitConn must be treated as non-migratable.
-	if rtt, migrated, err := ec.MigrateNow(ctx); rtt != 0 || migrated || err != nil {
-		t.Errorf("MigrateNow on peer-relay = (%v, %v, %v), want (0, false, nil)", rtt, migrated, err)
-	}
-}
-
-func TestDialExitQUICAllowsInRoomRelay(t *testing.T) {
-	t.Parallel()
-	targetKey := testHostKey(t)
-	targetPub := targetKey.Public().(ed25519.PublicKey)
-	const punchTok = "exit-inroom-punch-tok"
-
-	inRoomPort, rxPackets := startFakeExitGeneveRelay(t, targetKey, punchTok)
-
-	rt := newNoRelayTransport()
-	rt.RelayFn = func(_ context.Context, req link.RelayReq) (link.RelayResp, error) {
-		if !req.Exit {
-			t.Errorf("RelayReq.Exit = false, want true")
-		}
-		return link.RelayResp{
-			OK: true,
-			Relays: []link.RelayOffer{{
-				Name:          "inroom-relay-1",
-				VNI:           302,
-				Token:         "bind-inroom-1",
-				TargetHostKey: authKeyLine(t, targetKey),
-				PunchToken:    punchTok,
-				Amp:           false,
-				Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: inRoomPort}},
-			}},
-		}, nil
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
-	ec, err := DialExitQUIC(ctx, Config{
-		Target:          "exit-node.tunn",
-		StunPrimary:     "off",
-		HeadStart:       20 * time.Millisecond,
-		WanWindow:       20 * time.Millisecond,
-		PeerRelayWindow: 300 * time.Millisecond,
-		RelayTransport:  rt,
-		learnPeer: func(context.Context) (peer, error) {
-			return peer{hostPub: targetPub, token: "direct-unused-tok"}, nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("DialExitQUIC(in-room peer-relay): %v", err)
-	}
-	defer ec.Close()
-	if ec.PathKind != "peer-relay" {
-		t.Errorf("PathKind = %q, want peer-relay", ec.PathKind)
-	}
-	if ec.RelayName != "inroom-relay-1" {
-		t.Errorf("RelayName = %q, want inroom-relay-1", ec.RelayName)
-	}
-	if got := ec.Conn.ConnectionState().TLS.NegotiatedProtocol; got != link.DirectALPNExit {
-		t.Errorf("NegotiatedProtocol = %q, want %q", got, link.DirectALPNExit)
-	}
-	if rxPackets.Load() == 0 {
-		t.Fatal("expected packets to reach in-room relay, got 0")
-	}
-	if rt.dialRelayCalled.Load() {
-		t.Fatal("central TCP relay fallback must never be called in exit mode")
-	}
-}
-
-func TestDialExitQUICAcceptsOfferWithoutAmpField(t *testing.T) {
-	t.Parallel()
-	targetKey := testHostKey(t)
-	targetPub := targetKey.Public().(ed25519.PublicKey)
-	const punchTok = "exit-legacy-punch-tok"
-
-	legacyPort, rxPackets := startFakeExitGeneveRelay(t, targetKey, punchTok)
-
-	// Simulate an offer JSON omitting the "amp" field (Amp == false in-room relay).
-	rawOffer, err := json.Marshal(map[string]any{
-		"ok": true,
-		"relays": []map[string]any{{
-			"name":            "legacy-relay",
-			"vni":             303,
-			"token":           "bind-legacy",
-			"target_host_key": authKeyLine(t, targetKey),
-			"punch_token":     punchTok,
-			"candidates":      []map[string]any{{"type": "host", "host": "127.0.0.1", "port": legacyPort}},
-		}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var legacyResp link.RelayResp
-	if err := json.Unmarshal(rawOffer, &legacyResp); err != nil {
-		t.Fatal(err)
-	}
-	if len(legacyResp.Relays) != 1 || legacyResp.Relays[0].Amp {
-		t.Fatalf("legacy unmarshal = %+v, want Amp=false", legacyResp.Relays)
-	}
-
-	rt := newNoRelayTransport()
-	rt.RelayFn = func(_ context.Context, _ link.RelayReq) (link.RelayResp, error) {
-		return legacyResp, nil
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
-	ec, err := DialExitQUIC(ctx, Config{
-		Target:          "exit-node.tunn",
-		StunPrimary:     "off",
-		HeadStart:       20 * time.Millisecond,
-		WanWindow:       20 * time.Millisecond,
-		PeerRelayWindow: 300 * time.Millisecond,
-		RelayTransport:  rt,
-		learnPeer: func(context.Context) (peer, error) {
-			return peer{hostPub: targetPub, token: "direct-unused-tok"}, nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("DialExitQUIC(in-room offer without amp field): %v", err)
-	}
-	defer ec.Close()
-	if ec.PathKind != "peer-relay" || ec.RelayName != "legacy-relay" {
-		t.Errorf("got (%q, %q), want (peer-relay, legacy-relay)", ec.PathKind, ec.RelayName)
-	}
-	if rxPackets.Load() == 0 {
-		t.Fatal("expected packets to reach relay, got 0")
-	}
-	if rt.dialRelayCalled.Load() {
-		t.Fatal("central TCP relay fallback must never be called in exit mode")
+			if ec.PathKind != "peer-relay" || ec.RelayName != tc.relayName {
+				t.Errorf("got (%q, %q), want (peer-relay, %q)", ec.PathKind, ec.RelayName, tc.relayName)
+			}
+			if got := ec.Conn.ConnectionState().TLS.NegotiatedProtocol; got != link.DirectALPNExit {
+				t.Errorf("NegotiatedProtocol = %q, want %q", got, link.DirectALPNExit)
+			}
+			if rxPackets.Load() == 0 {
+				t.Fatal("expected packets to reach peer-relay, got 0")
+			}
+			if rt.dialRelayCalled.Load() {
+				t.Fatal("central TCP relay fallback must never be called in exit mode")
+			}
+			mu.Lock()
+			if len(gotReqs) != 1 || !gotReqs[0].Exit {
+				t.Errorf("Relay signaling reqs = %+v, want 1 with Exit=true", gotReqs)
+			}
+			mu.Unlock()
+			if tc.checkMigrate {
+				if rtt, migrated, err := ec.MigrateNow(ctx); rtt != 0 || migrated || err != nil {
+					t.Errorf("MigrateNow on peer-relay = (%v, %v, %v), want (0, false, nil)", rtt, migrated, err)
+				}
+			}
+		})
 	}
 }
 

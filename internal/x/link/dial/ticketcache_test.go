@@ -37,14 +37,15 @@ type earlySim struct {
 
 func startEarlySim(t *testing.T, key ed25519.PrivateKey, ticketKey [32]byte, allow0RTT bool, d time.Duration, backend func(net.Conn)) *earlySim {
 	t.Helper()
-	real, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var pc net.PacketConn = real
+	var pc net.PacketConn = mustLoopback(t)
 	if d > 0 {
-		pc = newDelayPC(real, d)
+		pc = newDelayPC(pc, d)
 	}
+	return startEarlySimOn(t, key, ticketKey, allow0RTT, pc, backend)
+}
+
+func startEarlySimOn(t *testing.T, key ed25519.PrivateKey, ticketKey [32]byte, allow0RTT bool, pc net.PacketConn, backend func(net.Conn)) *earlySim {
+	t.Helper()
 	cert, err := selfSignedCert(key)
 	if err != nil {
 		t.Fatal(err)
@@ -70,7 +71,7 @@ func startEarlySim(t *testing.T, key ed25519.PrivateKey, ticketKey [32]byte, all
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &earlySim{port: real.LocalAddr().(*net.UDPAddr).Port, pc: pc, tr: tr, ln: ln, used: make(chan bool, 32)}
+	s := &earlySim{port: pc.LocalAddr().(*net.UDPAddr).Port, pc: pc, tr: tr, ln: ln, used: make(chan bool, 32)}
 	t.Cleanup(func() { s.close() })
 	go s.accept(backend)
 	return s
@@ -864,5 +865,81 @@ func TestEarlyDirectRace0RTTOnlyOnProvenPunchSource(t *testing.T) {
 	}
 	if r.no0RTT.Load() {
 		t.Fatal("no0RTT was set despite a healthy proven srflx path")
+	}
+}
+
+// TestEarlyLinkPreservesSeparateDeadlinesAcross0RTTRejection verifies that
+// earlyLink re-applies separate readDeadline and writeDeadline onto the
+// recovered 1-RTT stream after a 0-RTT rejection.
+func TestEarlyLinkPreservesSeparateDeadlinesAcross0RTTRejection(t *testing.T) {
+	t.Parallel()
+	const d = 20 * time.Millisecond
+	key := testHostKey(t)
+	pub := key.Public().(ed25519.PublicKey)
+	var tk1, tk2 [32]byte
+	tk1[0] = 31
+	tk2[0] = 32
+
+	simA := startEarlySim(t, key, tk1, true, d, echoBackend)
+	cacheStore := newMemCacheStore()
+	r := earlyRunner(t, d, cacheStore)
+	cache := r.ticketCacheFor(pub)
+
+	w1, _, err := echoTrip(t, r, link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: simA.port}, "tok-a", pinTLSDirectCached(pub, "tok-a", 0, cache))
+	if err != nil {
+		t.Fatalf("warm dial: %v", err)
+	}
+	_ = simA.awaitUsed(t)
+	waitTicket(t, cache)
+	_ = w1.rw.Close()
+	simA.close()
+
+	// Rotated ticket key forces 0-RTT rejection; backend drains without writing
+	// so Read must hit the preserved readDeadline (not the far writeDeadline).
+	simB := startEarlySim(t, key, tk2, true, d, func(c net.Conn) {
+		defer c.Close()
+		_, _ = io.Copy(io.Discard, c)
+	})
+	defer simB.close()
+
+	cand := link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: simB.port}
+	tlsx := pinTLSDirectCached(pub, "tok-b", 0, cache)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	w2, err := r.dialWinner(ctx, cand, "direct", "tok-b", tlsx, nil, true)
+	if err != nil {
+		t.Fatalf("dialQUIC: %v", err)
+	}
+	defer w2.rw.Close()
+	qp, ok := w2.rw.(*quicPipe)
+	if !ok || qp.early == nil {
+		t.Fatalf("expected *quicPipe with earlyLink, got %T", w2.rw)
+	}
+
+	if err := qp.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatalf("SetWriteDeadline: %v", err)
+	}
+	if err := qp.SetReadDeadline(time.Now().Add(250 * time.Millisecond)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	if _, err := qp.Write([]byte("trigger")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	start := time.Now()
+	var buf [8]byte
+	_, err = qp.Read(buf[:])
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("Read succeeded, want readDeadline timeout")
+	}
+	var ne net.Error
+	if !errors.As(err, &ne) || !ne.Timeout() {
+		t.Fatalf("Read error = %v, want net.Error timeout", err)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("Read took %s; readDeadline was not preserved across 0-RTT recovery", elapsed)
+	}
+	if u := simB.awaitUsed(t); u {
+		t.Fatal("expected 0-RTT rejection on rotated ticket key")
 	}
 }

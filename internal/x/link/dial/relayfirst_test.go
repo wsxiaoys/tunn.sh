@@ -463,7 +463,7 @@ func TestRelayFirstCarryoverSinglePunch(t *testing.T) {
 			func() (duplex, error) {
 				c, srv := net.Pipe()
 				go func() { _ = mgr.Serve(softClose{&slowConn{Conn: srv, d: 20 * time.Millisecond}}) }()
-				return relayDuplex{c}, nil
+				return pipeDuplex{c}, nil
 			},
 		)
 
@@ -615,7 +615,7 @@ func TestRelayFirstPerRaceCounterAndSeqIsolation(t *testing.T) {
 	winC1, winC2 := net.Pipe()
 	defer winC1.Close()
 	defer winC2.Close()
-	win2 := pipeDuplexResume{winC1}
+	win2 := pipeDuplex{winC1}
 	call2 := &gatedRelayCall{
 		entered: make(chan struct{}),
 		release: make(chan struct{}),

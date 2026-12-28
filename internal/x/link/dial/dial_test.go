@@ -6,7 +6,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"github.com/quic-go/quic-go"
 	"io"
 	"log"
 	"net"
@@ -18,6 +17,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/quic-go/quic-go"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/stun"
@@ -168,145 +169,75 @@ func TestStunLegs(t *testing.T) {
 	}
 }
 
-// TestRaceSkipsWanWhenNotPunchable: with no host candidates and WAN punching
-// unavailable, the race goes straight to the relay (no extra wait) instead of
-// probing the srflx.
-func TestRaceSkipsWanWhenNotPunchable(t *testing.T) {
+// TestRaceStageWindows verifies WAN-window and LAN-head-start gating across
+// punchable vs non-punchable srflx and local vs non-local host candidates.
+func TestRaceStageWindows(t *testing.T) {
 	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		r := &runner{cfg: Config{Target: "x", HeadStart: 50 * time.Millisecond, WanWindow: 700 * time.Millisecond}}
-		relayCh := make(chan struct{}, 1)
-		r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
-
-		p := peer{wan: false, cands: []link.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}
-		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-		raceDone := make(chan struct{})
-		start := time.Now()
-		go func() {
-			defer close(raceDone)
-			_, _ = r.race(ctx, p)
-		}()
-		defer func() {
-			cancel()
-			<-raceDone
-		}()
-		select {
-		case <-relayCh:
-			if d := time.Since(start); d > 400*time.Millisecond {
-				t.Errorf("relay started after %s; a non-punchable node should skip the WAN window", d)
-			}
-		case <-time.After(1 * time.Second):
-			t.Fatal("relay was not started; WAN window was not skipped")
-		}
-	})
-}
-
-// TestRaceUsesWanWindowWhenPunchable: with a punchable node and a srflx
-// candidate, the relay is deferred until the WAN window elapses (so the punch
-// gets its chance).
-func TestRaceUsesWanWindowWhenPunchable(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		r := &runner{
-			cfg:  Config{Target: "x", HeadStart: 30 * time.Millisecond, WanWindow: 300 * time.Millisecond},
-			tlsx: &tls.Config{},
-			dialFn: func(ctx context.Context, _ net.Addr, _ *tls.Config, _ *quic.Config) (*quic.Conn, error) {
-				<-ctx.Done()
-				return nil, ctx.Err()
-			},
-		}
-		relayCh := make(chan struct{}, 1)
-		r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
-
-		p := peer{wan: true, cands: []link.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}
-		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-		raceDone := make(chan struct{})
-		start := time.Now()
-		go func() {
-			defer close(raceDone)
-			_, _ = r.race(ctx, p)
-		}()
-		defer func() {
-			cancel()
-			<-raceDone
-		}()
-		select {
-		case <-relayCh:
-			d := time.Since(start)
-			if d < 300*time.Millisecond {
-				t.Errorf("relay started after %s; want the WAN window (300ms) to elapse first", d)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("relay was never started")
-		}
-	})
-}
-
-// TestRaceSkipsHeadStartWithoutLocalLan: a node on another network still
-// advertises private host addresses, but none shares a subnet with the caller,
-// so the race must not spend the head start before escalating to the relay.
-func TestRaceSkipsHeadStartWithoutLocalLan(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		r := &runner{cfg: Config{Target: "x", HeadStart: 600 * time.Millisecond}}
-		relayCh := make(chan struct{}, 1)
-		r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
-
-		// A private address that cannot share a subnet with any real interface.
-		p := peer{cands: []link.Candidate{{Type: "host", Host: "fd00:db8::1", Port: 9}}}
-		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-		raceDone := make(chan struct{})
-		start := time.Now()
-		go func() {
-			defer close(raceDone)
-			_, _ = r.race(ctx, p)
-		}()
-		defer func() {
-			cancel()
-			<-raceDone
-		}()
-		select {
-		case <-relayCh:
-			if d := time.Since(start); d > 300*time.Millisecond {
-				t.Errorf("relay started after %s; a non-local LAN candidate must not get the 600ms head start", d)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("relay was never started")
-		}
-	})
-}
-
-// TestRaceKeepsHeadStartForLocalLan: a loopback (same-host) host candidate, and
-// any candidate on a local subnet, keep the full head start so a reachable LAN
-// path wins the race before the relay is ever started.
-func TestRaceKeepsHeadStartForLocalLan(t *testing.T) {
-	t.Parallel()
-	hosts := []string{"127.0.0.1"}
+	localHosts := []string{"127.0.0.1"}
 	if local := netiface.List(); len(local) > 0 {
-		hosts = append(hosts, local[0].IP.String())
+		localHosts = append(localHosts, local[0].IP.String())
 	}
-	for _, host := range hosts {
-		t.Run(host, func(t *testing.T) {
+	type tc struct {
+		name      string
+		headStart time.Duration
+		wanWindow time.Duration
+		hangDial  bool
+		peer      peer
+		minDelay  time.Duration
+		maxDelay  time.Duration
+	}
+	cases := []tc{
+		{
+			name:      "skips_wan_when_not_punchable",
+			headStart: 50 * time.Millisecond,
+			wanWindow: 700 * time.Millisecond,
+			peer:      peer{wan: false, cands: []link.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}},
+			maxDelay:  400 * time.Millisecond,
+		},
+		{
+			name:      "uses_wan_window_when_punchable",
+			headStart: 30 * time.Millisecond,
+			wanWindow: 300 * time.Millisecond,
+			hangDial:  true,
+			peer:      peer{wan: true, cands: []link.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}},
+			minDelay:  300 * time.Millisecond,
+		},
+		{
+			name:      "skips_head_start_without_local_lan",
+			headStart: 600 * time.Millisecond,
+			peer:      peer{cands: []link.Candidate{{Type: "host", Host: "fd00:db8::1", Port: 9}}},
+			maxDelay:  300 * time.Millisecond,
+		},
+	}
+	for _, host := range localHosts {
+		cases = append(cases, tc{
+			name:      "keeps_head_start_for_local_lan/" + host,
+			headStart: 300 * time.Millisecond,
+			hangDial:  true,
+			peer:      peer{cands: []link.Candidate{{Type: "host", Host: host, Port: 9}}},
+			minDelay:  300 * time.Millisecond,
+		})
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
-				r := &runner{
-					cfg:  Config{Target: "x", HeadStart: 300 * time.Millisecond},
-					tlsx: &tls.Config{},
-					dialFn: func(ctx context.Context, _ net.Addr, _ *tls.Config, _ *quic.Config) (*quic.Conn, error) {
+				r := &runner{cfg: Config{Target: "x", HeadStart: c.headStart, WanWindow: c.wanWindow}}
+				if c.hangDial {
+					r.tlsx = &tls.Config{}
+					r.dialFn = func(ctx context.Context, _ net.Addr, _ *tls.Config, _ *quic.Config) (*quic.Conn, error) {
 						<-ctx.Done()
 						return nil, ctx.Err()
-					},
+					}
 				}
 				relayCh := make(chan struct{}, 1)
 				r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
-
-				p := peer{cands: []link.Candidate{{Type: "host", Host: host, Port: 9}}}
 				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 				raceDone := make(chan struct{})
 				start := time.Now()
 				go func() {
 					defer close(raceDone)
-					_, _ = r.race(ctx, p)
+					_, _ = r.race(ctx, c.peer)
 				}()
 				defer func() {
 					cancel()
@@ -314,8 +245,12 @@ func TestRaceKeepsHeadStartForLocalLan(t *testing.T) {
 				}()
 				select {
 				case <-relayCh:
-					if d := time.Since(start); d < 300*time.Millisecond {
-						t.Errorf("relay started after %s; a local LAN candidate should get the full 300ms head start", d)
+					d := time.Since(start)
+					if c.minDelay > 0 && d < c.minDelay {
+						t.Errorf("relay started after %s; want >= %s", d, c.minDelay)
+					}
+					if c.maxDelay > 0 && d > c.maxDelay {
+						t.Errorf("relay started after %s; want <= %s", d, c.maxDelay)
 					}
 				case <-time.After(time.Second):
 					t.Fatal("relay was never started")
@@ -671,4 +606,150 @@ func TestSocketControlInvokedAndNilNoOp(t *testing.T) {
 			t.Fatalf("got error %v, want %v", err, wantErr)
 		}
 	})
+}
+
+// TestRunnerDbgConcurrent proves (*runner).dbg serializes writes to cfg.Log:
+// with TUNN_DEBUG set and a non-thread-safe writer (*bytes.Buffer), concurrent
+// probe/relay goroutines must not race (verified under -race).
+func TestRunnerDbgConcurrent(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	r := &runner{cfg: Config{Log: &buf, Debug: true}}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				r.dbg("probe %d: attempt %d", i, j)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if buf.Len() == 0 {
+		t.Fatal("TUNN_DEBUG=1 produced no diagnostics")
+	}
+}
+
+// TestRunnerDbgOff proves the false spellings keep diagnostics off: the old
+// non-empty env-var check treated TUNN_DEBUG=0/-false as *enabled*, so this
+// pins the fix.
+func TestRunnerDbgOff(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	r := &runner{cfg: Config{Log: &buf, Debug: false}}
+	r.dbg("must not appear")
+	if buf.Len() != 0 {
+		t.Errorf("Debug=false emitted diagnostics: %q", buf.String())
+	}
+}
+
+// TestRunnerDbgDynamicSwitch verifies SetDebug(true) enables runner.dbg output
+// without Config.Debug set, and SetDebug(false) disables it again.
+// Not parallel: toggles package-global debugEnabled via SetDebug.
+func TestRunnerDbgDynamicSwitch(t *testing.T) {
+	t.Cleanup(func() { SetDebug(false) })
+
+	SetDebug(false)
+	if DebugEnabled() {
+		t.Fatal("DebugEnabled() = true after SetDebug(false)")
+	}
+
+	var buf bytes.Buffer
+	r := &runner{cfg: Config{Log: &buf}}
+
+	r.dbg("before enable")
+	if buf.Len() != 0 {
+		t.Fatalf("expected no output when disabled, got %q", buf.String())
+	}
+
+	SetDebug(true)
+	if !DebugEnabled() {
+		t.Fatal("DebugEnabled() = false after SetDebug(true)")
+	}
+	r.dbg("hello %s", "dynamic")
+	if !strings.Contains(buf.String(), "tunn.sh: hello dynamic\n") {
+		t.Fatalf("expected diagnostic line after SetDebug(true), got %q", buf.String())
+	}
+
+	buf.Reset()
+	SetDebug(false)
+	if DebugEnabled() {
+		t.Fatal("DebugEnabled() = true after SetDebug(false)")
+	}
+	r.dbg("after disable")
+	if buf.Len() != 0 {
+		t.Fatalf("expected no output after SetDebug(false), got %q", buf.String())
+	}
+}
+
+// TestRunnerWarnPunchDenied pins the one fallback line that has to appear at
+// default verbosity: a punch the relay refused for authorization must be
+// visible — whether the answer came from the signal path (the bare message) or
+// from the legacy `ssh punch` child (the relay's stderr, which carries it) —
+// while a routine direct-path miss stays silent so normal dialing is not noisy.
+func TestRunnerWarnPunchDenied(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"signal denial", link.NewSignalError(link.ErrCodeDenied, link.ErrDenied), true},
+		{"wrapped signal denial", fmt.Errorf("punch: %w", link.NewSignalError(link.ErrCodeDenied, "tunn.sh: "+link.ErrDenied)), true},
+		{"unstructured english denial", errors.New(link.ErrDenied), false},
+		{"offline target", link.NewSignalError(link.ErrCodeOffline, "node is offline"), false},
+		{"unreachable candidate", errors.New("dial: connection refused"), false},
+		{"no error", nil, false},
+	}
+	for _, tc := range cases {
+		var buf bytes.Buffer
+		r := &runner{cfg: Config{Log: &buf}}
+		r.warnPunchDenied(tc.err)
+		if got := buf.Len() > 0; got != tc.want {
+			t.Errorf("%s: logged=%v, want %v: %q", tc.name, got, tc.want, buf.String())
+		}
+		if tc.want && !strings.Contains(buf.String(), "using the relay") {
+			t.Errorf("%s: line does not say it fell back to the relay: %q", tc.name, buf.String())
+		}
+	}
+}
+
+// TestProbeQUICSuppressesCanceledLogAfterWinner verifies that probeQUIC skips
+// its debug error log when a losing probe fails with context.Canceled after a
+// winner has already been chosen, while still logging cancellations without a
+// winner and non-cancel errors.
+func TestProbeQUICSuppressesCanceledLogAfterWinner(t *testing.T) {
+	t.Parallel()
+	cand := link.Candidate{Type: "host", Host: "127.0.0.1", Port: 4433}
+
+	runCase := func(t *testing.T, hasWinner bool, dialErr error) string {
+		t.Helper()
+		var buf bytes.Buffer
+		r := newProbeRunner(t, 0)
+		r.cfg.Log = &buf
+		r.cfg.Debug = true
+		r.dialFn = func(context.Context, net.Addr, *tls.Config, *quic.Config) (*quic.Conn, error) {
+			return nil, dialErr
+		}
+		run := r.newRace()
+		if hasWinner {
+			run.chosen.Store(&winner{kind: "direct"})
+		}
+		a := &attempt{}
+		ch := make(chan *winner, 1)
+		r.probeQUIC(t.Context(), a, cand, "direct", ch, "tok", &tls.Config{}, false, nil, run)
+		return buf.String()
+	}
+
+	if got := runCase(t, true, context.Canceled); strings.Contains(got, "probe ") {
+		t.Fatalf("expected canceled probe after winner to be suppressed, got %q", got)
+	}
+	if got := runCase(t, false, context.Canceled); !strings.Contains(got, "probe 127.0.0.1:") {
+		t.Fatalf("expected canceled probe without winner to be logged, got %q", got)
+	}
+	if got := runCase(t, true, errors.New("connection refused")); !strings.Contains(got, "probe 127.0.0.1:") {
+		t.Fatalf("expected non-cancel probe error after winner to be logged, got %q", got)
+	}
 }

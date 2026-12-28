@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
-
+	"tunn.sh/internal/sshconfig"
 	"tunn.sh/internal/usersvc"
 )
 
@@ -485,152 +485,93 @@ func TestInstallDaemonChangedUnitSystemd(t *testing.T) {
 }
 
 func TestInstallDaemonSystemdLinger(t *testing.T) {
-	t.Run("linger already enabled", func(t *testing.T) {
-		h := newDaemonHarness(t, "linux")
-		h.systemd = true
-		h.linger = "yes"
-		res, err := InstallDaemon(Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}, "/cache/tunn")
-		if err != nil {
-			t.Fatalf("InstallDaemon: %v", err)
-		}
-		if !res.Linger || res.LingerDisabled {
-			t.Fatalf("result = %+v, want Linger=true LingerDisabled=false", res)
-		}
-		want := []string{
-			"systemctl --user daemon-reload",
-			"systemctl --user enable --now tunn",
-			"loginctl show-user testuser -p Linger",
-		}
-		if !slices.Equal(h.calls, want) {
-			t.Fatalf("calls = %v, want %v", h.calls, want)
-		}
-		if strings.Contains(h.logString(), "linger") {
-			t.Fatalf("unexpected linger warning: %q", h.logString())
-		}
-	})
-
-	t.Run("linger disabled then enabled", func(t *testing.T) {
-		h := newDaemonHarness(t, "linux")
-		h.systemd = true
-		h.linger = "no"
-		res, err := InstallDaemon(Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}, "/cache/tunn")
-		if err != nil {
-			t.Fatalf("InstallDaemon: %v", err)
-		}
-		if !res.Linger || res.LingerDisabled {
-			t.Fatalf("result = %+v, want Linger=true LingerDisabled=false", res)
-		}
-		want := []string{
-			"systemctl --user daemon-reload",
-			"systemctl --user enable --now tunn",
-			"loginctl show-user testuser -p Linger",
-			"loginctl enable-linger testuser",
-		}
-		if !slices.Equal(h.calls, want) {
-			t.Fatalf("calls = %v, want %v", h.calls, want)
-		}
-		if strings.Contains(h.logString(), "linger") {
-			t.Fatalf("unexpected linger warning: %q", h.logString())
-		}
-	})
-
-	t.Run("linger disabled and enable fails", func(t *testing.T) {
-		h := newDaemonHarness(t, "linux")
-		h.systemd = true
-		h.linger = "no"
-		h.lingerEnableErr = os.ErrPermission
-		res, err := InstallDaemon(Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}, "/cache/tunn")
-		if err != nil {
-			t.Fatalf("InstallDaemon: %v", err)
-		}
-		if res.Linger || !res.LingerDisabled {
-			t.Fatalf("result = %+v, want Linger=false LingerDisabled=true", res)
-		}
-		if !strings.Contains(h.logString(), "sudo loginctl enable-linger testuser") {
-			t.Fatalf("expected manual linger warning, got %q", h.logString())
-		}
-	})
-
-	t.Run("probe unknown on error", func(t *testing.T) {
-		h := newDaemonHarness(t, "linux")
-		h.systemd = true
-		h.lingerProbeErr = os.ErrNotExist
-		res, err := InstallDaemon(Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}, "/cache/tunn")
-		if err != nil {
-			t.Fatalf("InstallDaemon: %v", err)
-		}
-		if res.Linger || res.LingerDisabled {
-			t.Fatalf("result = %+v, want Linger=false LingerDisabled=false", res)
-		}
-		want := []string{
-			"systemctl --user daemon-reload",
-			"systemctl --user enable --now tunn",
-			"loginctl show-user testuser -p Linger",
-		}
-		if !slices.Equal(h.calls, want) {
-			t.Fatalf("calls = %v, want %v", h.calls, want)
-		}
-		if strings.Contains(h.logString(), "linger") {
-			t.Fatalf("unexpected linger warning on unknown probe: %q", h.logString())
-		}
-	})
-
-	t.Run("probe unknown on unexpected output", func(t *testing.T) {
-		h := newDaemonHarness(t, "linux")
-		h.systemd = true
-		h.lingerOut = "Linger=unexpected\n"
-		res, err := InstallDaemon(Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}, "/cache/tunn")
-		if err != nil {
-			t.Fatalf("InstallDaemon: %v", err)
-		}
-		if res.Linger || res.LingerDisabled {
-			t.Fatalf("result = %+v, want Linger=false LingerDisabled=false", res)
-		}
-		want := []string{
-			"systemctl --user daemon-reload",
-			"systemctl --user enable --now tunn",
-			"loginctl show-user testuser -p Linger",
-		}
-		if !slices.Equal(h.calls, want) {
-			t.Fatalf("calls = %v, want %v", h.calls, want)
-		}
-		if strings.Contains(h.logString(), "linger") {
-			t.Fatalf("unexpected linger warning on unexpected output: %q", h.logString())
-		}
-	})
-
-	t.Run("unchanged unit repairs disabled linger without systemctl verbs", func(t *testing.T) {
-		h := newDaemonHarness(t, "linux")
-		h.systemd = true
-		h.linger = "no"
-		cfg := Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}
-		if err := os.MkdirAll(filepath.Dir(h.systemdPath()), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(h.systemdPath(), []byte(usersvc.RenderSystemd(h.spec("tunn.sh"))), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		res, err := InstallDaemon(cfg, "/cache/tunn")
-		if err != nil {
-			t.Fatalf("InstallDaemon: %v", err)
-		}
-		if !res.Linger || res.LingerDisabled {
-			t.Fatalf("result = %+v, want Linger=true LingerDisabled=false", res)
-		}
-		want := []string{
-			"loginctl show-user testuser -p Linger",
-			"loginctl enable-linger testuser",
-		}
-		if !slices.Equal(h.calls, want) {
-			t.Fatalf("calls = %v, want %v", h.calls, want)
-		}
-		if len(h.detached) != 0 {
-			t.Fatalf("unchanged unit must not restart, got %v", h.detached)
-		}
-		if strings.Contains(h.logString(), "sudo loginctl") {
-			t.Fatalf("unexpected linger warning: %q", h.logString())
-		}
-	})
+	cases := []struct {
+		name            string
+		linger          string
+		lingerOut       string
+		lingerProbeErr  error
+		lingerEnableErr error
+		seedUnchanged   bool
+		wantLinger      bool
+		wantDisabled    bool
+		wantCalls       []string
+		wantLogSubstr   string
+		forbidLogSubstr string
+	}{
+		{
+			name:            "linger already enabled",
+			linger:          "yes",
+			wantLinger:      true,
+			wantCalls:       []string{"systemctl --user daemon-reload", "systemctl --user enable --now tunn", "loginctl show-user testuser -p Linger"},
+			forbidLogSubstr: "linger",
+		},
+		{
+			name:            "linger disabled then enabled",
+			linger:          "no",
+			wantLinger:      true,
+			wantCalls:       []string{"systemctl --user daemon-reload", "systemctl --user enable --now tunn", "loginctl show-user testuser -p Linger", "loginctl enable-linger testuser"},
+			forbidLogSubstr: "linger",
+		},
+		{
+			name:            "linger disabled and enable fails",
+			linger:          "no",
+			lingerEnableErr: os.ErrPermission,
+			wantDisabled:    true,
+			wantLogSubstr:   "sudo loginctl enable-linger testuser",
+		},
+		{
+			name:            "probe unknown on error",
+			lingerProbeErr:  os.ErrNotExist,
+			wantCalls:       []string{"systemctl --user daemon-reload", "systemctl --user enable --now tunn", "loginctl show-user testuser -p Linger"},
+			forbidLogSubstr: "linger",
+		},
+		{
+			name:            "probe unknown on unexpected output",
+			lingerOut:       "Linger=unexpected\n",
+			wantCalls:       []string{"systemctl --user daemon-reload", "systemctl --user enable --now tunn", "loginctl show-user testuser -p Linger"},
+			forbidLogSubstr: "linger",
+		},
+		{
+			name:            "unchanged unit repairs disabled linger without systemctl verbs",
+			linger:          "no",
+			seedUnchanged:   true,
+			wantLinger:      true,
+			wantCalls:       []string{"loginctl show-user testuser -p Linger", "loginctl enable-linger testuser"},
+			forbidLogSubstr: "sudo loginctl",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDaemonHarness(t, "linux")
+			h.systemd = true
+			h.linger = tc.linger
+			h.lingerOut = tc.lingerOut
+			h.lingerProbeErr = tc.lingerProbeErr
+			h.lingerEnableErr = tc.lingerEnableErr
+			if tc.seedUnchanged {
+				seedFile(t, h.systemdPath(), usersvc.RenderSystemd(h.spec("tunn.sh")))
+			}
+			res, err := InstallDaemon(Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}, "/cache/tunn")
+			if err != nil {
+				t.Fatalf("InstallDaemon: %v", err)
+			}
+			if res.Linger != tc.wantLinger || res.LingerDisabled != tc.wantDisabled {
+				t.Fatalf("result = %+v, want Linger=%v LingerDisabled=%v", res, tc.wantLinger, tc.wantDisabled)
+			}
+			if tc.wantCalls != nil && !slices.Equal(h.calls, tc.wantCalls) {
+				t.Fatalf("calls = %v, want %v", h.calls, tc.wantCalls)
+			}
+			if tc.seedUnchanged && len(h.detached) != 0 {
+				t.Fatalf("unchanged unit must not restart, got %v", h.detached)
+			}
+			if tc.wantLogSubstr != "" && !strings.Contains(h.logString(), tc.wantLogSubstr) {
+				t.Fatalf("log = %q, want substring %q", h.logString(), tc.wantLogSubstr)
+			}
+			if tc.forbidLogSubstr != "" && strings.Contains(h.logString(), tc.forbidLogSubstr) {
+				t.Fatalf("unexpected log substring %q in %q", tc.forbidLogSubstr, h.logString())
+			}
+		})
+	}
 }
 
 // macOS first install: bootstrap synchronously, no detached restart.
@@ -986,81 +927,73 @@ func TestStatusLaunchdPlistPresent(t *testing.T) {
 	}
 }
 
-// Disconnect on a systemd host disables+stops the unit, removes it and reloads
-// the manager, in that order.
-func TestDisconnectSystemd(t *testing.T) {
-	h := newDaemonHarness(t, "linux")
-	h.systemd = true
-	if err := os.MkdirAll(filepath.Dir(h.systemdPath()), 0o755); err != nil {
-		t.Fatal(err)
+// TestDisconnectServiceUnits verifies Disconnect across systemd (reachable and
+// unreachable) and launchd hosts.
+func TestDisconnectServiceUnits(t *testing.T) {
+	cases := []struct {
+		name           string
+		goos           string
+		systemd        bool
+		launchd        bool
+		unitContent    string
+		wantCalls      func() []string
+		unitPath       func(*daemonHarness) string
+		wantActionPath bool
+		wantAnyAction  bool
+	}{
+		{
+			name:        "systemd_reachable",
+			goos:        "linux",
+			systemd:     true,
+			unitContent: "unit",
+			wantCalls: func() []string {
+				return []string{"systemctl --user disable --now tunn", "systemctl --user daemon-reload"}
+			},
+			unitPath:       func(h *daemonHarness) string { return h.systemdPath() },
+			wantActionPath: true,
+		},
+		{
+			name:        "systemd_unreachable",
+			goos:        "linux",
+			systemd:     false,
+			unitContent: "unit",
+			wantCalls:   func() []string { return nil },
+			unitPath:    func(h *daemonHarness) string { return h.systemdPath() },
+		},
+		{
+			name:          "launchd",
+			goos:          "darwin",
+			launchd:       true,
+			unitContent:   "<plist/>",
+			wantCalls:     func() []string { return []string{fmt.Sprintf("launchctl bootout gui/%d/%s", os.Getuid(), launchLabel)} },
+			unitPath:      func(h *daemonHarness) string { return h.launchdPath() },
+			wantAnyAction: true,
+		},
 	}
-	if err := os.WriteFile(h.systemdPath(), []byte("unit"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	actions, err := Disconnect(Config{CacheDir: h.cache, StateDir: h.state})
-	if err != nil {
-		t.Fatalf("Disconnect: %v", err)
-	}
-	want := []string{
-		"systemctl --user disable --now tunn",
-		"systemctl --user daemon-reload",
-	}
-	if !slices.Equal(h.calls, want) {
-		t.Fatalf("service calls = %v, want %v", h.calls, want)
-	}
-	if _, err := os.Stat(h.systemdPath()); !os.IsNotExist(err) {
-		t.Errorf("unit file not removed (stat err = %v)", err)
-	}
-	if joined := strings.Join(actions, "\n"); !strings.Contains(joined, h.systemdPath()) {
-		t.Errorf("actions do not mention the removed unit: %v", actions)
-	}
-}
-
-// A unit present but with systemd unreachable is removed without running any
-// systemctl verb.
-func TestDisconnectSystemdUnreachable(t *testing.T) {
-	h := newDaemonHarness(t, "linux")
-	h.systemd = false
-	if err := os.MkdirAll(filepath.Dir(h.systemdPath()), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(h.systemdPath(), []byte("unit"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Disconnect(Config{CacheDir: h.cache, StateDir: h.state}); err != nil {
-		t.Fatalf("Disconnect: %v", err)
-	}
-	if len(h.calls) != 0 {
-		t.Errorf("unreachable systemd must run no verb, got %v", h.calls)
-	}
-	if _, err := os.Stat(h.systemdPath()); !os.IsNotExist(err) {
-		t.Errorf("unit file not removed (stat err = %v)", err)
-	}
-}
-
-// Disconnect on a macOS host boots the agent out and removes the plist.
-func TestDisconnectLaunchd(t *testing.T) {
-	h := newDaemonHarness(t, "darwin")
-	h.launchd = true
-	if err := os.MkdirAll(filepath.Dir(h.launchdPath()), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(h.launchdPath(), []byte("<plist/>"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	actions, err := Disconnect(Config{CacheDir: h.cache, StateDir: h.state})
-	if err != nil {
-		t.Fatalf("Disconnect: %v", err)
-	}
-	want := []string{fmt.Sprintf("launchctl bootout gui/%d/%s", os.Getuid(), launchLabel)}
-	if !slices.Equal(h.calls, want) {
-		t.Fatalf("service calls = %v, want %v", h.calls, want)
-	}
-	if _, err := os.Stat(h.launchdPath()); !os.IsNotExist(err) {
-		t.Errorf("plist not removed (stat err = %v)", err)
-	}
-	if len(actions) == 0 {
-		t.Errorf("expected actions describing the removal")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDaemonHarness(t, tc.goos)
+			h.systemd = tc.systemd
+			h.launchd = tc.launchd
+			up := tc.unitPath(h)
+			seedFile(t, up, tc.unitContent)
+			actions, err := Disconnect(Config{CacheDir: h.cache, StateDir: h.state})
+			if err != nil {
+				t.Fatalf("Disconnect: %v", err)
+			}
+			if want := tc.wantCalls(); !slices.Equal(h.calls, want) {
+				t.Fatalf("service calls = %v, want %v", h.calls, want)
+			}
+			if _, err := os.Stat(up); !os.IsNotExist(err) {
+				t.Errorf("unit file not removed (stat err = %v)", err)
+			}
+			if tc.wantActionPath && !strings.Contains(strings.Join(actions, "\n"), up) {
+				t.Errorf("actions do not mention removed unit %s: %v", up, actions)
+			}
+			if tc.wantAnyAction && len(actions) == 0 {
+				t.Errorf("expected actions describing removal")
+			}
+		})
 	}
 }
 
@@ -1217,53 +1150,38 @@ var shellUnitCases = []struct {
 // `tunn _daemon` with a bare environment, so without SHELL the node's
 // userShell() silently falls back to /bin/sh: interactive logins skip
 // ~/.zshrc / ~/.bashrc and `--shell` PATH resolution lands on the wrong shell.
-func TestInstallDaemonPreservesShell(t *testing.T) {
-	for _, tc := range shellUnitCases {
-		t.Run(tc.goos, func(t *testing.T) {
-			h := newDaemonHarness(t, tc.goos)
-			if tc.goos == "linux" {
-				h.systemd = true
-			} else {
-				h.launchd = true
-			}
-			t.Setenv("SHELL", "/bin/zsh")
-			if _, err := InstallDaemon(Config{Server: "tunn.sh"}, "/cache/tunn"); err != nil {
-				t.Fatalf("InstallDaemon: %v", err)
-			}
-			b, err := os.ReadFile(tc.path(h))
-			if err != nil {
-				t.Fatalf("read unit: %v", err)
-			}
-			if !strings.Contains(string(b), "/bin/zsh") {
-				t.Fatalf("unit does not carry SHELL:\n%s", b)
-			}
-		})
-	}
-}
-
-// An install made with no SHELL in the environment omits the entry entirely, so
-// the unit stays byte-identical to the pre-SHELL output.
-func TestInstallDaemonOmitsUnsetShell(t *testing.T) {
-	for _, tc := range shellUnitCases {
-		t.Run(tc.goos, func(t *testing.T) {
-			h := newDaemonHarness(t, tc.goos)
-			if tc.goos == "linux" {
-				h.systemd = true
-			} else {
-				h.launchd = true
-			}
-			t.Setenv("SHELL", "")
-			if _, err := InstallDaemon(Config{Server: "tunn.sh"}, "/cache/tunn"); err != nil {
-				t.Fatalf("InstallDaemon: %v", err)
-			}
-			b, err := os.ReadFile(tc.path(h))
-			if err != nil {
-				t.Fatalf("read unit: %v", err)
-			}
-			if strings.Contains(string(b), "SHELL") {
-				t.Fatalf("unit carries SHELL with none set:\n%s", b)
-			}
-		})
+// TestInstallDaemonShellEnv verifies SHELL is persisted into the rendered
+// service unit when set and omitted cleanly when unset.
+func TestInstallDaemonShellEnv(t *testing.T) {
+	for _, setShell := range []string{"/bin/zsh", ""} {
+		mode := "preserves"
+		if setShell == "" {
+			mode = "omits_unset"
+		}
+		for _, tc := range shellUnitCases {
+			t.Run(mode+"/"+tc.goos, func(t *testing.T) {
+				h := newDaemonHarness(t, tc.goos)
+				if tc.goos == "linux" {
+					h.systemd = true
+				} else {
+					h.launchd = true
+				}
+				t.Setenv("SHELL", setShell)
+				if _, err := InstallDaemon(Config{Server: "tunn.sh"}, "/cache/tunn"); err != nil {
+					t.Fatalf("InstallDaemon: %v", err)
+				}
+				b, err := os.ReadFile(tc.path(h))
+				if err != nil {
+					t.Fatalf("read unit: %v", err)
+				}
+				if setShell != "" && !strings.Contains(string(b), setShell) {
+					t.Fatalf("unit does not carry SHELL %q:\n%s", setShell, b)
+				}
+				if setShell == "" && strings.Contains(string(b), "SHELL") {
+					t.Fatalf("unit carries SHELL with none set:\n%s", b)
+				}
+			})
+		}
 	}
 }
 
@@ -1326,5 +1244,152 @@ func TestInstallDaemonFallbackKeepsSmallLog(t *testing.T) {
 	}
 	if _, err := os.Stat(backupPath(path)); !os.IsNotExist(err) {
 		t.Errorf("a log under the cap must not rotate (stat err = %v)", err)
+	}
+}
+
+func TestManagedBlockWrite(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), ".ssh", "config")
+	incPath := sshconfig.IncludePath(path)
+	user := "Host myserver\n  HostName example.com\n"
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(user), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := writeManagedBlock(path, "tunn.sh", "22", "~/.ssh/id_ed25519")
+	if err != nil || !changed {
+		t.Fatalf("first write: changed=%v err=%v", changed, err)
+	}
+	b, _ := os.ReadFile(path)
+	wantCfg := sshconfig.IncludeDirective(path) + "\n\n" + user
+	if string(b) != wantCfg {
+		t.Errorf("config mismatch:\ngot:\n%q\nwant:\n%q", string(b), wantCfg)
+	}
+	ib, err := os.ReadFile(incPath)
+	if err != nil {
+		t.Fatalf("read include file: %v", err)
+	}
+	gotInc := string(ib)
+	for _, want := range []string{
+		sshBlockStart,
+		"Host tunn.sh\n",
+		"  IdentityFile ~/.ssh/id_ed25519\n",
+		"Host *.tunn\n",
+		"  ProxyCommand",
+		sshBlockEnd,
+	} {
+		if !strings.Contains(gotInc, want) {
+			t.Errorf("missing %q in:\n%s", want, gotInc)
+		}
+	}
+	// Backed up once, to the pre-managed content.
+	bak, err := os.ReadFile(path + ".tunn.bak")
+	if err != nil || string(bak) != user {
+		t.Fatalf("backup = %q %v", bak, err)
+	}
+	// Idempotent: the same block writes nothing.
+	changed, err = writeManagedBlock(path, "tunn.sh", "22", "~/.ssh/id_ed25519")
+	if err != nil || changed {
+		t.Fatalf("second write: changed=%v err=%v", changed, err)
+	}
+	if b2, _ := os.ReadFile(path); string(b2) != wantCfg {
+		t.Fatalf("second write changed the config:\n%s", b2)
+	}
+	if ib2, _ := os.ReadFile(incPath); string(ib2) != gotInc {
+		t.Fatalf("second write changed the include file:\n%s", ib2)
+	}
+	// A new identity replaces the include file in place: still one Include, user kept.
+	changed, err = writeManagedBlock(path, "tunn.sh", "22", "~/.ssh/node")
+	if err != nil || !changed {
+		t.Fatalf("identity change: changed=%v err=%v", changed, err)
+	}
+	b3, _ := os.ReadFile(path)
+	if string(b3) != wantCfg {
+		t.Fatalf("config changed unexpectedly:\n%s", b3)
+	}
+	ib3, _ := os.ReadFile(incPath)
+	if n := strings.Count(string(ib3), sshBlockStart); n != 1 {
+		t.Fatalf("%d managed blocks:\n%s", n, ib3)
+	}
+	if !strings.Contains(string(ib3), "IdentityFile ~/.ssh/node") || strings.Contains(string(ib3), "id_ed25519") {
+		t.Fatalf("identity not replaced:\n%s", ib3)
+	}
+}
+
+// A node with no explicit key still gets both the `Host tunn.sh` and `*.tunn`
+// dial entries, but pins no key.
+func TestManagedBlockNoIdentity(t *testing.T) {
+	t.Parallel()
+	block := managedBlock("tunn.sh", "22", "")
+	if strings.Contains(block, "IdentityFile") {
+		t.Errorf("empty identity should not pin a key:\n%s", block)
+	}
+	if !strings.Contains(block, "Host tunn.sh\n  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n") {
+		t.Errorf("Host tunn.sh should dial:\n%s", block)
+	}
+	if !strings.Contains(block, "Host *.tunn\n  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n  ServerAliveInterval 0\n  UserKnownHostsFile ~/.local/share/tunn.sh/known_hosts\n") {
+		t.Errorf("*.tunn should dial with managed UserKnownHostsFile:\n%s", block)
+	}
+}
+
+func TestManagedBlockPort(t *testing.T) {
+	t.Parallel()
+	block := managedBlock("tunn.sh", "2222", "~/.ssh/id")
+	if !strings.Contains(block, "Host tunn.sh\n  Port 2222\n  IdentityFile ~/.ssh/id\n") {
+		t.Errorf("port not written:\n%s", block)
+	}
+}
+
+// identityFile reads `ssh -G` output: the first IdentityFile that exists,
+// else the first one listed.
+func TestIdentityFile(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	key := filepath.Join(dir, "id_ed25519")
+	if err := os.WriteFile(key, []byte("k"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fake := filepath.Join(dir, "ssh")
+	writeFakeSSH(t, fake, "identityfile /nope/missing", "identityfile "+key)
+	if got := identityFile([]string{"/bin/sh", fake}, "tunn.sh", "22"); got != key {
+		t.Fatalf("identityFile = %q, want %q", got, key)
+	}
+	writeFakeSSH(t, fake, "identityfile /nope/missing")
+	if got := identityFile([]string{"/bin/sh", fake}, "tunn.sh", "22"); got != "/nope/missing" {
+		t.Fatalf("fallback identityFile = %q", got)
+	}
+	if got := identityFile(nil, "tunn.sh", "22"); got != "" {
+		t.Fatalf("no ssh command should give no identity, got %q", got)
+	}
+}
+
+func TestIdentityFilePreservesTilde(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sshDir, "id_ed25519"), []byte("k"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fake := filepath.Join(home, "ssh")
+	writeFakeSSH(t, fake, "identityfile ~/.ssh/id_missing", "identityfile ~/.ssh/id_ed25519")
+	if got := identityFile([]string{"/bin/sh", fake}, "tunn.sh", "22"); got != "~/.ssh/id_ed25519" {
+		t.Fatalf("identityFile = %q, want %q (unexpanded ~ token)", got, "~/.ssh/id_ed25519")
+	}
+}
+
+func writeFakeSSH(t *testing.T, path string, lines ...string) {
+	t.Helper()
+	var b strings.Builder
+	b.WriteString("#!/bin/sh\n")
+	for _, l := range lines {
+		b.WriteString("echo '" + l + "'\n")
+	}
+	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }

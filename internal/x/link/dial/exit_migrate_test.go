@@ -2,13 +2,7 @@ package dial
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"errors"
-	"math/big"
 	"net"
 	"net/netip"
 	"sync"
@@ -20,96 +14,6 @@ import (
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 )
-
-func fakeExitCertAndTLS(t *testing.T, wantToken string) (ed25519.PublicKey, ed25519.PrivateKey, tls.Certificate, *tls.Config) {
-	t.Helper()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
-	tmpl := &x509.Certificate{
-		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: "fake-exit-migrate"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
-	exitTLS := &tls.Config{
-		Certificates:           []tls.Certificate{cert},
-		NextProtos:             []string{link.DirectALPNExit},
-		MinVersion:             tls.VersionTLS13,
-		SessionTicketsDisabled: true,
-	}
-	tlsConf := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{link.DirectALPNExit},
-		MinVersion:   tls.VersionTLS13,
-		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			tok, _, ok := link.ParseDirectSNI(hello.ServerName)
-			if !ok || (wantToken != "" && tok != wantToken) {
-				return nil, errors.New("bad token")
-			}
-			return exitTLS, nil
-		},
-	}
-	return pub, priv, cert, tlsConf
-}
-
-type exitSockPool struct {
-	mu      sync.Mutex
-	socks   []*trackingPacketConn
-	bhAt    map[int]bool // socket index (0-based) to blackhole
-	onBound func(idx int, pc *trackingPacketConn)
-}
-
-func (p *exitSockPool) newSocket() (net.PacketConn, error) {
-	raw, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		return nil, err
-	}
-	p.mu.Lock()
-	idx := len(p.socks)
-	bh := p.bhAt != nil && p.bhAt[idx]
-	tc := newTrackingPacketConn(raw, bh)
-	p.socks = append(p.socks, tc)
-	cb := p.onBound
-	p.mu.Unlock()
-	if cb != nil {
-		cb(idx, tc)
-	}
-	return tc, nil
-}
-
-func (p *exitSockPool) count() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return len(p.socks)
-}
-
-func (p *exitSockPool) get(i int) *trackingPacketConn {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.socks[i]
-}
-
-func (p *exitSockPool) assertAllClosed(t *testing.T) {
-	t.Helper()
-	p.mu.Lock()
-	socks := append([]*trackingPacketConn(nil), p.socks...)
-	p.mu.Unlock()
-	for i, s := range socks {
-		if !s.isClosed() {
-			t.Errorf("socket #%d (%s) was NOT closed after ExitConn.Close()", i, s.LocalAddr())
-		}
-	}
-}
 
 func dialTrackedExitDirect(t *testing.T, tok string, pool *exitSockPool, timeout time.Duration) (*ExitConn, func()) {
 	t.Helper()
@@ -538,23 +442,6 @@ func (f *fakeExitStats) stats() quic.ConnectionStats {
 	}
 }
 
-type exitFakeClock struct {
-	mu  sync.Mutex
-	now time.Time
-}
-
-func (c *exitFakeClock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.now
-}
-
-func (c *exitFakeClock) Advance(d time.Duration) {
-	c.mu.Lock()
-	c.now = c.now.Add(d)
-	c.mu.Unlock()
-}
-
 func TestExitConnPortHopOnSustainedDegradation(t *testing.T) {
 	t.Parallel()
 	pool := &exitSockPool{}
@@ -645,7 +532,7 @@ func TestExitConnPortHopRejectAndFailKeepAliveWithBudgetAndCooldown(t *testing.T
 	defer stopSrv()
 	defer ec.Close()
 
-	clk := &exitFakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	clk := newFakeClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 	stats := &fakeExitStats{rtt: 400 * time.Millisecond, degrade: true}
 
 	gateRejectedCh := make(chan struct{}, 4)
@@ -756,7 +643,7 @@ func TestExitConnRoamPreemptsPortHopAndResetsBudget(t *testing.T) {
 	defer stopSrv()
 	defer ec.Close()
 
-	clk := &exitFakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	clk := newFakeClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 	stats := &fakeExitStats{rtt: 400 * time.Millisecond, degrade: true}
 	roamCh := make(chan link.NetChange, 2)
 	migratedCh := make(chan time.Duration, 4)
@@ -887,7 +774,7 @@ func TestExitConnPortHopExhaustedClosesOnFinalHopFail(t *testing.T) {
 	defer stopSrv()
 	defer ec.Close()
 
-	clk := &exitFakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	clk := newFakeClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 	stats := &fakeExitStats{rtt: 400 * time.Millisecond, degrade: true}
 	gateCh := make(chan struct{}, 4)
 	type exhaustedEvent struct {
@@ -965,7 +852,7 @@ func TestExitConnPortHopExhaustedClosesOnRecurringDegradeAfterMaxHops(t *testing
 	defer stopSrv()
 	defer ec.Close()
 
-	clk := &exitFakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	clk := newFakeClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 	stats := &fakeExitStats{rtt: 380 * time.Millisecond, degrade: true}
 	hoppedCh := make(chan struct{}, 2)
 	exhaustedCh := make(chan time.Duration, 2)
@@ -1028,155 +915,106 @@ func TestExitConnPortHopExhaustedClosesOnRecurringDegradeAfterMaxHops(t *testing
 	pool.assertAllClosed(t)
 }
 
-func TestExitConnPortHopExhaustedClosesWhenRetiredCapReached(t *testing.T) {
+func TestExitConnPortHopExhaustionModes(t *testing.T) {
 	t.Parallel()
-	pool := &exitSockPool{}
-	ec, stopSrv := dialTrackedExitDirect(t, "exit-exhaust-cap-123", pool, 2*time.Second)
-	defer stopSrv()
-	defer ec.Close()
-
-	// Fill retired bundles to maxRetiredUDP so no new hop socket can be bound.
-	ec.trMu.Lock()
-	for len(ec.bundles) < maxRetiredUDP {
-		ec.bundles = append(ec.bundles, &udpBundle{})
+	cases := []struct {
+		name           string
+		tok            string
+		fillRetired    bool
+		failSocket     bool
+		silentBH       bool
+		closeOnExhaust bool
+		rejectGate     bool
+		maxHops        int
+		wantMinLoss    float64
+		wantSocks      int // >0 checks pool.count()
+	}{
+		{"retired_cap_closes", "exit-exhaust-cap-123", true, false, false, true, false, 5, 0.49, 1},
+		{"callback_without_close_keeps_conn_alive", "exit-exhaust-noclose", false, false, false, false, true, 1, 0, 0},
+		{"silent_blackhole_exhausts_without_cooldown", "exit-silent-blackhole-exhaust", false, true, true, true, false, 2, 1.0, 0},
 	}
-	ec.trMu.Unlock()
-
-	stats := &fakeExitStats{rtt: 420 * time.Millisecond, degrade: true}
-	exhaustedCh := make(chan float64, 2)
-
-	ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
-		EnablePortHop:           true,
-		PortHopInterval:         5 * time.Millisecond,
-		PortHopMaxHops:          5,
-		CloseOnPortHopExhausted: true,
-		OnPortHopExhausted: func(_ time.Duration, lossRate float64) {
-			exhaustedCh <- lossRate
-		},
-		statsFn: stats.stats,
-	})
-
-	select {
-	case lossRate := <-exhaustedCh:
-		if lossRate < 0.49 {
-			t.Fatalf("OnPortHopExhausted lossRate = %.2f, want >= 0.50", lossRate)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for OnPortHopExhausted when retiredCount >= maxRetiredUDP")
-	}
-	select {
-	case <-ec.Conn.Context().Done():
-	case <-time.After(3 * time.Second):
-		t.Fatal("ExitConn was not closed when retiredCount >= maxRetiredUDP")
-	}
-	if pool.count() != 1 {
-		t.Fatalf("sockets bound = %d, want 1 (no hop socket bound at retired cap)", pool.count())
-	}
-	if err := ec.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	pool.assertAllClosed(t)
-}
-
-func TestExitConnPortHopExhaustedCallbackWithoutClose(t *testing.T) {
-	t.Parallel()
-	pool := &exitSockPool{}
-	ec, stopSrv := dialTrackedExitDirect(t, "exit-exhaust-noclose", pool, 2*time.Second)
-	defer stopSrv()
-	defer ec.Close()
-
-	stats := &fakeExitStats{rtt: 400 * time.Millisecond, degrade: true}
-	exhaustedCh := make(chan struct{}, 4)
-
-	ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
-		EnablePortHop:           true,
-		PortHopInterval:         5 * time.Millisecond,
-		PortHopCooldown:         time.Hour,
-		PortHopMaxHops:          1,
-		CloseOnPortHopExhausted: false,
-		OnPortHopExhausted: func(time.Duration, float64) {
-			exhaustedCh <- struct{}{}
-		},
-		statsFn: stats.stats,
-		portHopGateFn: func(time.Duration, time.Duration, float64) bool {
-			return false
-		},
-	})
-
-	select {
-	case <-exhaustedCh:
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for OnPortHopExhausted")
-	}
-	if ec.Conn.Context().Err() != nil {
-		t.Fatalf("ExitConn closed despite CloseOnPortHopExhausted=false: %v", ec.Conn.Context().Err())
-	}
-	assertQUICStreamEcho(t, ec.Conn, "still-open-when-close-disabled")
-
-	if err := ec.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	pool.assertAllClosed(t)
-}
-
-func TestExitConnPortHopSilentBlackholeExhaustsWithoutCooldown(t *testing.T) {
-	t.Parallel()
-	// Under a confirmed 100% silent blackhole (PacketsSent rising,
-	// PacketsReceived flat) where a fresh source-port probe fails with a
-	// transport/timeout error, StartAutoMigrate must exhaust immediately on
-	// hop #1 instead of stalling behind the 60s PortHopCooldown.
-	pool := &exitSockPool{}
-	ec, stopSrv := dialTrackedExitDirect(t, "exit-silent-blackhole-exhaust", pool, 150*time.Millisecond)
-	defer stopSrv()
-	defer ec.Close()
-
-	// Make every new port-hop socket return an error so the probe fails cleanly.
-	ec.newSocket = func() (net.PacketConn, error) {
-		return nil, errors.New("simulated blackhole socket fail")
-	}
-
-	var sent atomic.Uint64
-	sent.Store(100)
-	exhaustedCh := make(chan float64, 2)
-
-	ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
-		EnablePortHop:           true,
-		PortHopInterval:         5 * time.Millisecond,
-		PortHopCooldown:         60 * time.Second,
-		PortHopMaxHops:          2,
-		CloseOnPortHopExhausted: true,
-		OnPortHopExhausted: func(_ time.Duration, lossRate float64) {
-			exhaustedCh <- lossRate
-		},
-		statsFn: func() quic.ConnectionStats {
-			s := sent.Add(25)
-			return quic.ConnectionStats{
-				SmoothedRTT:     20 * time.Millisecond,
-				LatestRTT:       20 * time.Millisecond,
-				MinRTT:          20 * time.Millisecond,
-				PacketsSent:     s,
-				PacketsReceived: 100, // flat -> silent blackhole
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pool := &exitSockPool{}
+			timeout := 2 * time.Second
+			if tc.silentBH {
+				timeout = 150 * time.Millisecond
 			}
-		},
-	})
+			ec, stopSrv := dialTrackedExitDirect(t, tc.tok, pool, timeout)
+			defer stopSrv()
+			defer ec.Close()
 
-	select {
-	case loss := <-exhaustedCh:
-		if loss < 1.0 {
-			t.Fatalf("OnPortHopExhausted lossRate = %.2f, want 1.0", loss)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for immediate silent-blackhole exhaustion")
+			if tc.fillRetired {
+				ec.trMu.Lock()
+				for len(ec.bundles) < maxRetiredUDP {
+					ec.bundles = append(ec.bundles, &udpBundle{})
+				}
+				ec.trMu.Unlock()
+			}
+			if tc.failSocket {
+				ec.newSocket = func() (net.PacketConn, error) {
+					return nil, errors.New("simulated blackhole socket fail")
+				}
+			}
+
+			var sent atomic.Uint64
+			sent.Store(100)
+			stats := &fakeExitStats{rtt: 420 * time.Millisecond, degrade: true}
+			statsFn := stats.stats
+			if tc.silentBH {
+				statsFn = func() quic.ConnectionStats {
+					return quic.ConnectionStats{
+						SmoothedRTT: 20 * time.Millisecond, LatestRTT: 20 * time.Millisecond, MinRTT: 20 * time.Millisecond,
+						PacketsSent: sent.Add(25), PacketsReceived: 100,
+					}
+				}
+			}
+			exhaustedCh := make(chan float64, 4)
+			mcfg := ExitMigrateConfig{
+				EnablePortHop:           true,
+				PortHopInterval:         5 * time.Millisecond,
+				PortHopCooldown:         time.Hour,
+				PortHopMaxHops:          tc.maxHops,
+				CloseOnPortHopExhausted: tc.closeOnExhaust,
+				OnPortHopExhausted:      func(_ time.Duration, lossRate float64) { exhaustedCh <- lossRate },
+				statsFn:                 statsFn,
+			}
+			if tc.rejectGate {
+				mcfg.portHopGateFn = func(time.Duration, time.Duration, float64) bool { return false }
+			}
+			ec.StartAutoMigrate(context.Background(), mcfg)
+
+			select {
+			case lossRate := <-exhaustedCh:
+				if tc.wantMinLoss > 0 && lossRate < tc.wantMinLoss {
+					t.Fatalf("OnPortHopExhausted lossRate = %.2f, want >= %.2f", lossRate, tc.wantMinLoss)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for OnPortHopExhausted")
+			}
+
+			if tc.closeOnExhaust {
+				select {
+				case <-ec.Conn.Context().Done():
+				case <-time.After(3 * time.Second):
+					t.Fatal("ExitConn was not closed on exhaustion")
+				}
+			} else {
+				if ec.Conn.Context().Err() != nil {
+					t.Fatalf("ExitConn closed despite CloseOnPortHopExhausted=false: %v", ec.Conn.Context().Err())
+				}
+				assertQUICStreamEcho(t, ec.Conn, "still-open-when-close-disabled")
+			}
+			if tc.wantSocks > 0 && pool.count() != tc.wantSocks {
+				t.Fatalf("sockets bound = %d, want %d", pool.count(), tc.wantSocks)
+			}
+			if err := ec.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			pool.assertAllClosed(t)
+		})
 	}
-	select {
-	case <-ec.Conn.Context().Done():
-	case <-time.After(3 * time.Second):
-		t.Fatal("ExitConn was not closed after silent-blackhole exhaustion")
-	}
-	if err := ec.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	pool.assertAllClosed(t)
 }
 
 func TestExitConnFailedPortHopDoesNotImpose60sCooldown(t *testing.T) {
@@ -1189,7 +1027,7 @@ func TestExitConnFailedPortHopDoesNotImpose60sCooldown(t *testing.T) {
 		defer stopSrv()
 		defer ec.Close()
 
-		clk := &exitFakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+		clk := newFakeClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 		stats := &fakeExitStats{rtt: 400 * time.Millisecond, degrade: true}
 		gateCh := make(chan struct{}, 4)
 		exhaustedCh := make(chan struct{}, 2)
@@ -1350,5 +1188,57 @@ func TestExitConnPeerRelayReactsImmediatelyToRoamCh(t *testing.T) {
 	}
 	if got := portHopStatsCalled.Load(); got != 0 {
 		t.Fatalf("port-hop statsFn called %d times on peer-relay ExitConn, want 0", got)
+	}
+}
+
+func TestExitDegradeTracker(t *testing.T) {
+	t.Parallel()
+
+	var tr exitDegradeTracker
+	tr.anchor(quic.ConnectionStats{PacketsSent: 50, PacketsReceived: 40}, 20*time.Millisecond)
+
+	// Unevaluated (idle) window returns zero exitDegradeEval.
+	if ev := tr.observe(quic.ConnectionStats{PacketsSent: 50, PacketsReceived: 40, SmoothedRTT: 20 * time.Millisecond}); ev.evaluated {
+		t.Fatalf("idle window = %+v, want unevaluated", ev)
+	}
+
+	// Silent blackhole: observe maps ev.Silent -> lossRate=1.0 on window 1 and triggers on window 2.
+	ev1 := tr.observe(quic.ConnectionStats{PacketsSent: 60, PacketsReceived: 40, SmoothedRTT: 20 * time.Millisecond})
+	if !ev1.evaluated || !ev1.suspect || ev1.trigger || ev1.lossRate != 1.0 {
+		t.Fatalf("silent window 1 = %+v, want evaluated/suspect/no-trigger/lossRate=1.0", ev1)
+	}
+	ev2 := tr.observe(quic.ConnectionStats{PacketsSent: 70, PacketsReceived: 40, SmoothedRTT: 20 * time.Millisecond})
+	if !ev2.evaluated || !ev2.suspect || !ev2.trigger || ev2.lossRate != 1.0 {
+		t.Fatalf("silent window 2 = %+v, want evaluated/suspect/trigger/lossRate=1.0", ev2)
+	}
+
+	tr.resetSuspect()
+	if tr.tr.SuspectWindows() != 0 {
+		t.Fatalf("SuspectWindows after resetSuspect = %d, want 0", tr.tr.SuspectWindows())
+	}
+}
+
+func TestShouldExitPortHop(t *testing.T) {
+	t.Parallel()
+	ms := func(n int) time.Duration { return time.Duration(n) * time.Millisecond }
+
+	cases := []struct {
+		name     string
+		curRTT   time.Duration
+		probeRTT time.Duration
+		lossRate float64
+		want     bool
+	}{
+		{"zero probeRTT rejected", ms(400), 0, 0.50, false},
+		{"severe loss accepts equal RTT below threshold", ms(80), ms(80), 0.30, true},
+		{"severe loss rejects at RTTThreshold", ms(300), ms(300), 0.30, false},
+		{"extreme RTT accepts healthy hop", ms(800), ms(250), 0.0, true},
+		{"extreme RTT rejects degraded hop", ms(800), ms(440), 0.0, false},
+	}
+	for _, tc := range cases {
+		if got := shouldExitPortHop(tc.curRTT, tc.probeRTT, tc.lossRate); got != tc.want {
+			t.Errorf("%s: shouldExitPortHop(%v, %v, %.2f) = %v, want %v",
+				tc.name, tc.curRTT, tc.probeRTT, tc.lossRate, got, tc.want)
+		}
 	}
 }

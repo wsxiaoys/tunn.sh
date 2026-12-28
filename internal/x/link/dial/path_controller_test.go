@@ -790,3 +790,74 @@ func (pc *pathController) markDirectDegraded(info directDegradeInfo, now time.Ti
 func (r *runner) markDirectDegraded(info directDegradeInfo) {
 	r.pathCtrl.markDirectDegraded(info, r.clockNow())
 }
+
+func TestHealthyHopRTT(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		probeRTT time.Duration
+		info     directDegradeInfo
+		want     bool
+	}{
+		{
+			name:     "zero probe RTT rejected",
+			probeRTT: 0,
+			info:     directDegradeInfo{rtt: 400 * time.Millisecond},
+			want:     false,
+		},
+		{
+			name:     "negative probe RTT rejected",
+			probeRTT: -10 * time.Millisecond,
+			info:     directDegradeInfo{rtt: 400 * time.Millisecond},
+			want:     false,
+		},
+		{
+			name:     "at threshold rejected",
+			probeRTT: DirectDegradeRTTThreshold,
+			info:     directDegradeInfo{rtt: 500 * time.Millisecond},
+			want:     false,
+		},
+		{
+			name:     "above threshold rejected",
+			probeRTT: DirectDegradeRTTThreshold + 50*time.Millisecond,
+			info:     directDegradeInfo{rtt: 500 * time.Millisecond},
+			want:     false,
+		},
+		{
+			name:     "below threshold with unknown direct RTT accepted",
+			probeRTT: 50 * time.Millisecond,
+			info:     directDegradeInfo{rtt: 0, lossDegraded: true},
+			want:     true,
+		},
+		{
+			name:     "below threshold and faster than degraded direct accepted",
+			probeRTT: 60 * time.Millisecond,
+			info:     directDegradeInfo{rtt: 400 * time.Millisecond},
+			want:     true,
+		},
+		{
+			name:     "below threshold and equal to degraded direct accepted",
+			probeRTT: 150 * time.Millisecond,
+			info:     directDegradeInfo{rtt: 150 * time.Millisecond, lossDegraded: true},
+			want:     true,
+		},
+		{
+			name:     "below threshold but slower than degraded direct rejected",
+			probeRTT: 200 * time.Millisecond,
+			info:     directDegradeInfo{rtt: 150 * time.Millisecond, lossDegraded: true},
+			want:     false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := shouldSwitch(
+				pathSnapshot{Tier: pathDirect, Kind: "direct", RTT: tc.info.rtt, LossDeg: tc.info.lossDegraded},
+				pathSnapshot{Tier: pathDirect, Kind: "direct", RTT: tc.probeRTT},
+				switchOpts{IgnoreDwell: true},
+			)
+			if got != tc.want {
+				t.Fatalf("shouldSwitch(direct(%+v) -> direct(%s)) = %v, want %v", tc.info, tc.probeRTT, got, tc.want)
+			}
+		})
+	}
+}

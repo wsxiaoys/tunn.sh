@@ -3,18 +3,21 @@ package dial
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"errors"
 	"io"
 	"math"
+	"net"
+	"net/netip"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/quic-go/quic-go"
-
-	"net"
-	"sync/atomic"
 	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/link/internal/resume"
 	"tunn.sh/internal/x/link/pathscore"
 	"tunn.sh/internal/x/testing/natlab"
 )
@@ -279,5 +282,363 @@ func TestDegradeHeadStartClampedToThirdOfBudget(t *testing.T) {
 	}
 	if got := r.degradeHeadStart(degradeAltDirectHeadStart, 4*time.Second); got != degradeAltDirectHeadStart {
 		t.Fatalf("degradeHeadStart(alt, 4s) = %s, want %s", got, degradeAltDirectHeadStart)
+	}
+}
+
+// newAltDirectDegradeRunner constructs a runner on degraded direct path with
+// port-hop budget exhausted so handleDirectHealth exercises alt-direct recovery.
+func newAltDirectDegradeRunner(t *testing.T, upgradeWindow time.Duration, degradedPort int, cands []link.Candidate, key ed25519.PrivateKey, onRoute func(link.Route)) (*resume.Client, *resume.Manager, *runner, *atomic.Int32, *prTransport) {
+	t.Helper()
+	cl, mgr := loopbackResumeClientDelayed(t, 260*time.Millisecond)
+	var relayDials atomic.Int32
+	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
+	r := newPeerRelayRunner(t, Config{
+		Target:               "x",
+		HeadStart:            20 * time.Millisecond,
+		UpgradeWindow:        upgradeWindow,
+		DegradeConfirmDelay:  10 * time.Millisecond,
+		DegradeCheckInterval: 20 * time.Millisecond,
+		OnRoute:              onRoute,
+		startRelayFn: pipeRelayFn(func(c net.Conn) {
+			if err := mgr.Serve(c); err != nil {
+				_ = c.Close()
+			}
+		}, &relayDials),
+		learnPeer: func(context.Context) (peer, error) {
+			return peer{
+				resume:  true,
+				hostPub: key.Public().(ed25519.PublicKey),
+				cands:   cands,
+			}, nil
+		},
+		directRemoteAddrFn: func() net.Addr {
+			return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: degradedPort}
+		},
+	}, tr)
+	r.resumeMode = true
+	r.setPathTier(pathDirect)
+	r.setRouteKind("direct")
+	r.portHops.Store(maxPortHops)
+	r.observeDirectRTT(550 * time.Millisecond)
+	return cl, mgr, r, &relayDials, tr
+}
+
+func TestDirectDegradeTriesAltDirectBeforeRelay(t *testing.T) {
+	t.Parallel()
+	key := testHostKey(t)
+	var mgrRef atomic.Pointer[resume.Manager]
+	serveMgr := func(c net.Conn) {
+		if err := mgrRef.Load().Serve(c); err != nil {
+			_ = c.Close()
+		}
+	}
+	degradedNode := startTestNode(t, key, "", serveMgr)
+	altNode := startTestNode(t, key, "", serveMgr)
+	routes := make(chan link.Route, 8)
+	cands := []link.Candidate{
+		{Type: "host", Host: "127.0.0.1", Port: degradedNode.Port},
+		{Type: "host", Host: "127.0.0.1", Port: altNode.Port},
+	}
+	cl, mgr, r, relayDials, tr := newAltDirectDegradeRunner(t, 2*time.Second, degradedNode.Port, cands, key, func(rt link.Route) { routes <- rt })
+	mgrRef.Store(mgr)
+
+	var (
+		dialMu sync.Mutex
+		dialed []netip.AddrPort
+	)
+	r.dialFn = func(ctx context.Context, addr net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+		if ap, ok := udpAddrPort(addr); ok {
+			dialMu.Lock()
+			dialed = append(dialed, ap)
+			dialMu.Unlock()
+		}
+		return r.quicTransport().Dial(ctx, addr, tlsCfg, qc)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if res := r.handleDirectHealth(ctx, cl); res != directHealthHopped {
+		t.Fatalf("handleDirectHealth = %v, want directHealthHopped", res)
+	}
+	if r.currentTier() != pathDirect || r.portHops.Load() != 0 || relayDials.Load() != 0 || tr.calls.Load() != 0 {
+		t.Fatalf("post-hop state: tier=%v portHops=%d relayDials=%d prCalls=%d", r.currentTier(), r.portHops.Load(), relayDials.Load(), tr.calls.Load())
+	}
+	degradedAP := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(degradedNode.Port))
+	altAP := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(altNode.Port))
+	dialMu.Lock()
+	gotDialed := append([]netip.AddrPort(nil), dialed...)
+	dialMu.Unlock()
+	sawAlt := false
+	for _, ap := range gotDialed {
+		if ap == degradedAP {
+			t.Fatalf("degraded remote %s was dialed during alt-direct probe: %v", degradedAP, gotDialed)
+		}
+		if ap == altAP {
+			sawAlt = true
+		}
+	}
+	if !sawAlt {
+		t.Fatalf("alt direct remote %s was not dialed: %v", altAP, gotDialed)
+	}
+	if qp := r.currentDirectPipe(); qp == nil || qp.activeConn() == nil {
+		t.Fatal("currentDirectPipe() was not updated to alt direct connection")
+	} else if gotAP, ok := udpAddrPort(qp.activeConn().RemoteAddr()); !ok || gotAP != altAP {
+		t.Fatalf("active direct remote = %v, want %s", qp.activeConn().RemoteAddr(), altAP)
+	}
+	select {
+	case rt := <-routes:
+		if rt.Kind != "direct" {
+			t.Fatalf("emitted route = %q, want direct", rt.Kind)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnRoute emission after alt-direct switch")
+	}
+}
+
+func TestDirectDegradeAltDirectRejectsLossyAndFallsThroughToRelay(t *testing.T) {
+	t.Parallel()
+	key := testHostKey(t)
+	var mgrRef atomic.Pointer[resume.Manager]
+	altNode := startTestNode(t, key, "", func(c net.Conn) {
+		if err := mgrRef.Load().Serve(c); err != nil {
+			_ = c.Close()
+		}
+	})
+	degradedPort := altNode.Port + 1
+	if degradedPort > 65535 {
+		degradedPort = altNode.Port - 1
+	}
+	cands := []link.Candidate{
+		{Type: "host", Host: "127.0.0.1", Port: degradedPort},
+		{Type: "host", Host: "127.0.0.1", Port: altNode.Port},
+	}
+	cl, mgr, r, relayDials, _ := newAltDirectDegradeRunner(t, 2*time.Second, degradedPort, cands, key, nil)
+	mgrRef.Store(mgr)
+
+	var altDials atomic.Int32
+	r.dialFn = func(ctx context.Context, addr net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+		altDials.Add(1)
+		return dialWithMultiPacketLoss(t, ctx, addr, tlsCfg, qc)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if res := r.handleDirectHealth(ctx, cl); res != directHealthDowngraded {
+		t.Fatalf("handleDirectHealth = %v, want directHealthDowngraded", res)
+	}
+	if altDials.Load() == 0 || r.currentTier() != pathRelay || relayDials.Load() != 1 {
+		t.Fatalf("state: altDials=%d tier=%v relayDials=%d", altDials.Load(), r.currentTier(), relayDials.Load())
+	}
+}
+
+func TestDirectDegradeNoAltDirectCandidatesFastFallbackToRelay(t *testing.T) {
+	t.Parallel()
+	key := testHostKey(t)
+	const degradedPort = 44444
+	cands := []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: degradedPort}}
+	cl, _, r, relayDials, _ := newAltDirectDegradeRunner(t, 8*time.Second, degradedPort, cands, key, nil)
+
+	var directDials atomic.Int32
+	r.dialFn = func(ctx context.Context, addr net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+		directDials.Add(1)
+		return r.quicTransport().Dial(ctx, addr, tlsCfg, qc)
+	}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if res := r.handleDirectHealth(ctx, cl); res != directHealthDowngraded {
+		t.Fatalf("handleDirectHealth = %v, want directHealthDowngraded", res)
+	}
+	if directDials.Load() != 0 || r.currentTier() != pathRelay || relayDials.Load() != 1 {
+		t.Fatalf("state: directDials=%d tier=%v relayDials=%d", directDials.Load(), r.currentTier(), relayDials.Load())
+	}
+	if elapsed := time.Since(start); elapsed >= 4*time.Second {
+		t.Fatalf("fallback took %v, want fast bailout well below 8s UpgradeWindow", elapsed)
+	}
+}
+
+func TestRunRaceSkipDirectAddrSkipsPrflx(t *testing.T) {
+	t.Parallel()
+
+	key := testHostKey(t)
+	skippedNode := startTestNode(t, key, "tok-skip-prflx", echoBackend)
+	altNode := startTestNode(t, key, "tok-skip-prflx", echoBackend)
+
+	var (
+		dialMu sync.Mutex
+		dialed []netip.AddrPort
+	)
+	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
+	r := newPeerRelayRunner(t, Config{
+		Target:    "x",
+		HeadStart: 20 * time.Millisecond,
+	}, tr)
+	r.token = "tok-skip-prflx"
+	r.tlsx = pinTLSDirect(key.Public().(ed25519.PublicKey), r.token, 0)
+	r.dialFn = func(ctx context.Context, addr net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+		if ap, ok := udpAddrPort(addr); ok {
+			dialMu.Lock()
+			dialed = append(dialed, ap)
+			dialMu.Unlock()
+		}
+		return r.quicTransport().Dial(ctx, addr, tlsCfg, qc)
+	}
+
+	// Pre-arm punch watcher and buffer two prflx punches: the skipped remote
+	// first, then the alternate remote.
+	punchCh, unwatch := r.waiter.watchPunchCleanup(r.token)
+	r.setPendingPunch(r.token, punchCh, unwatch)
+	r.waiter.signalPunch(r.token, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: skippedNode.Port})
+	r.waiter.signalPunch(r.token, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: altNode.Port})
+
+	skipAP := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(skippedNode.Port))
+	altAP := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(altNode.Port))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	w, _, err := r.runRace(ctx, peer{hostPub: key.Public().(ed25519.PublicKey)}, raceOpts{
+		allowRelay:     false,
+		allowPeerRelay: false,
+		skipDirectAddr: skipAP,
+	})
+	if err != nil {
+		t.Fatalf("runRace: %v", err)
+	}
+	defer w.close()
+
+	dialMu.Lock()
+	gotDialed := append([]netip.AddrPort(nil), dialed...)
+	dialMu.Unlock()
+	for _, ap := range gotDialed {
+		if ap == skipAP {
+			t.Fatalf("skipped prflx addr %s was dialed: %v", skipAP, gotDialed)
+		}
+	}
+	qp, ok := w.rw.(*quicPipe)
+	if !ok || qp.activeConn() == nil {
+		t.Fatalf("winner rw = %T, want *quicPipe with activeConn", w.rw)
+	}
+	if gotAP, ok := udpAddrPort(qp.activeConn().RemoteAddr()); !ok || gotAP != altAP {
+		t.Fatalf("winner remote = %v, want %s", qp.activeConn().RemoteAddr(), altAP)
+	}
+}
+
+// TestUpgradeLoopDirectWANHealthPeerRelayPolicy verifies both steady high-RTT
+// and soft-loss peer-relay switch policies for direct-wan vs LAN direct.
+func TestUpgradeLoopDirectWANHealthPeerRelayPolicy(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name       string
+		routeKind  string
+		oneWay     time.Duration
+		initRTT    time.Duration
+		lossRate   float64
+		wantSwitch bool
+	}{
+		{"steady-high-rtt-direct-wan-switches", "direct-wan", 120 * time.Millisecond, 240 * time.Millisecond, 0, true},
+		{"low-rtt-direct-wan-skips", "direct-wan", 40 * time.Millisecond, 80 * time.Millisecond, 0, false},
+		{"high-rtt-lan-direct-skips", "direct", 120 * time.Millisecond, 240 * time.Millisecond, 0, false},
+		// 22% soft loss (< 25% DegradeLossRate, so IsLossDegraded stays false) adds +220ms penalty
+		// leaving ~250ms candidate RTT headroom on loaded Windows CI runners (from T-136).
+		{"soft-loss-direct-wan-switches", "direct-wan", 30 * time.Millisecond, 60 * time.Millisecond, 0.22, true},
+		{"soft-loss-lan-direct-skips", "direct", 30 * time.Millisecond, 60 * time.Millisecond, 0.05, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cl, mgr := loopbackResumeClientDelayed(t, tc.oneWay)
+			prNode := startTestNode(t, testHostKey(t), "tok", func(c net.Conn) {
+				_ = mgr.Serve(c)
+			})
+			tr := newPRTransport(link.RelayResp{
+				OK:     true,
+				Relays: []link.RelayOffer{peerRelayOffer("r-fast", "tok", prNode)},
+			}, 0)
+
+			routes := make(chan link.Route, 8)
+			var logBuf bufWriter
+			t.Cleanup(func() {
+				if t.Failed() {
+					t.Logf("dial debug log:\n%s", logBuf.String())
+				}
+			})
+			cfg := Config{
+				Target:               "x",
+				LANDialTimeout:       3 * time.Second,
+				UpgradeDelay:         20 * time.Millisecond,
+				UpgradeBackoff:       []time.Duration{40 * time.Millisecond},
+				UpgradeWindow:        3 * time.Second,
+				UpgradeCooldown:      50 * time.Millisecond,
+				PeerRelayWindow:      2 * time.Second,
+				DegradeCheckInterval: 20 * time.Millisecond,
+				Log:                  &logBuf,
+				Debug:                true,
+			}
+			var clock *fakeClock
+			if tc.wantSwitch {
+				cfg.OnRoute = func(rt link.Route) { routes <- rt }
+			} else {
+				clock = newFakeClock(time.Unix(1_700_000_000, 0))
+				cfg.UpgradeDelay = 15 * time.Millisecond
+				cfg.UpgradeBackoff = []time.Duration{20 * time.Millisecond}
+				cfg.UpgradeWindow = time.Second
+				cfg.DegradeCheckInterval = 15 * time.Millisecond
+			}
+			r := newPeerRelayRunner(t, cfg, tr)
+			if clock != nil {
+				r.now = clock.Now
+				r.newTimer = clock.NewTimer
+			}
+			r.resumeMode = true
+			r.cfg.learnPeer = func(context.Context) (peer, error) { return peer{}, nil }
+			r.setPathTier(pathDirect)
+			r.setRouteKind(tc.routeKind)
+			r.resetDirectHealth(nil, tc.initRTT, false)
+			if tc.lossRate > 0 {
+				r.health.mu.Lock()
+				r.health.lastLossRate = tc.lossRate
+				r.health.mu.Unlock()
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.wantSwitch {
+				go r.upgradeLoop(ctx, cl)
+				select {
+				case rt := <-routes:
+					if rt.Kind != "peer-relay" {
+						t.Fatalf("switched to %q, want peer-relay", rt.Kind)
+					}
+					if got := r.currentTier(); got != pathPeerRelay {
+						t.Fatalf("tier = %v, want pathPeerRelay", got)
+					}
+					if tr.calls.Load() == 0 {
+						t.Fatal("expected peer-relay signaling call, got 0")
+					}
+				case <-time.After(6 * time.Second):
+					t.Fatalf("upgradeLoop did not switch %s to peer-relay", tc.name)
+				}
+				return
+			}
+
+			loopDone := make(chan struct{})
+			go func() {
+				defer close(loopDone)
+				r.upgradeLoop(ctx, cl)
+			}()
+			for range 6 {
+				clock.WaitForDuration(t, 15*time.Millisecond)
+				clock.Advance(15 * time.Millisecond)
+			}
+			clock.WaitForDuration(t, 15*time.Millisecond)
+			cancel()
+			<-loopDone
+			if got := tr.calls.Load(); got != 0 {
+				t.Fatalf("peer-relay signaling called %d time(s) for %s, want 0", got, tc.name)
+			}
+			if got := r.currentTier(); got != pathDirect {
+				t.Fatalf("tier = %v, want pathDirect", got)
+			}
+		})
 	}
 }

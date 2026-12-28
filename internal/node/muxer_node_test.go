@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -116,6 +117,9 @@ func TestTermStateContract(t *testing.T) {
 // A plain shell has no muxer: the state carries the stats sample only, and
 // the optional keys stay out of the JSON entirely.
 func TestTermStatePlainShell(t *testing.T) {
+	withLookPath(t, func(file string) (string, error) {
+		return "/usr/local/bin/" + file, nil
+	})
 	withRun(t, func(_ context.Context, name string, _ ...string) ([]byte, error) {
 		t.Fatalf("ran %q unexpectedly", name)
 		return nil, nil
@@ -133,27 +137,6 @@ func TestTermStatePlainShell(t *testing.T) {
 	}
 	if _, ok := got["stats"]; !ok {
 		t.Fatalf("state = %s, want stats", b)
-	}
-}
-
-func TestTermStateHarnessesOmittedWithoutMuxer(t *testing.T) {
-	withLookPath(t, func(file string) (string, error) {
-		return "/usr/local/bin/" + file, nil
-	})
-	withRun(t, func(_ context.Context, name string, _ ...string) ([]byte, error) {
-		t.Fatalf("ran %q unexpectedly", name)
-		return nil, nil
-	})
-	b, err := json.Marshal(termState(context.Background(), term{}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got map[string]json.RawMessage
-	if err := json.Unmarshal(b, &got); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := got["harnesses"]; ok {
-		t.Fatalf("plain-shell TermState unexpectedly included harnesses: %s", b)
 	}
 }
 
@@ -365,5 +348,154 @@ func TestSessionResizePixelsComputesCellDimensions(t *testing.T) {
 	}
 	if gotArgs["cell_width_px"] == float64(wholeW) || gotArgs["cell_height_px"] == float64(wholeH) {
 		t.Fatalf("session resizePixels leaked whole-window pixels into cell dims: %+v", gotArgs)
+	}
+}
+
+// herdrSelectPanes is what the stand-in `herdr pane list` reports: two panes in
+// one tab; herdr itself has pane A focused, and only A runs an agent.
+const herdrSelectPanes = `{"result":{"panes":[` +
+	`{"pane_id":"w1F:pA","termal_id":"term_a","tab_id":"w1F:t1","workspace_id":"w1F","focused":true,"agent":"pi"},` +
+	`{"pane_id":"w1F:pB","termal_id":"term_b","tab_id":"w1F:t1","workspace_id":"w1F","focused":false}` +
+	`]}}`
+
+const herdrSelectTabs = `{"result":{"tabs":[{"tab_id":"w1F:t1","workspace_id":"w1F","label":"1","number":1,"focused":true}]}}`
+
+// activeUnitOf is the unit the muxer query marks active — what a client's tab
+// strip highlights, and what its Chat view follows.
+func activeUnitOf(ctx context.Context, s *session) string {
+	q := s.term().muxQuery(false)
+	m := muxer.Active(ctx, q)
+	if m == nil {
+		return ""
+	}
+	tabs, _, _ := m.Tabs(ctx, q)
+	for _, u := range tabs {
+		if u.Active {
+			return u.ID
+		}
+	}
+	return ""
+}
+
+// TestHerdrStateFollowsTheClientPick: with herdr's TUI the node has no per-pane
+// focus verb, so the active unit must follow what the CLIENT picked (the app's
+// [N] tab strip), not herdr's own focus — otherwise the app's Chat view snaps to
+// whichever pane of the tab happens to run an agent.
+func TestHerdrStateFollowsTheClientPick(t *testing.T) {
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name != "herdr" {
+			return nil, errors.New("unexpected " + name)
+		}
+		if len(args) >= 2 {
+			switch args[0] + " " + args[1] {
+			case "pane list":
+				return []byte(herdrSelectPanes), nil
+			case "tab list":
+				return []byte(herdrSelectTabs), nil
+			}
+			if args[0] == "tab" || args[0] == "pane" {
+				return []byte(`{"result":{}}`), nil
+			}
+		}
+		return nil, nil
+	})
+	ctx := context.Background()
+	s := &session{srv: &innerServer{shell: "herdr"}}
+
+	if got := activeUnitOf(ctx, s); got != "w1F:pA" {
+		t.Error(fmt.Sprintf("no pick yet: active unit = %q, want herdr's focused pane w1F:pA", got))
+	}
+	if err := s.tabAction(tabRequest{Action: "select", ID: "w1F:pB"}); err != nil {
+		t.Fatal(fmt.Sprintf("select: %v", err))
+	}
+	if got := activeUnitOf(ctx, s); got != "w1F:pB" {
+		t.Error(fmt.Sprintf("after the pick: active unit = %q, want w1F:pB", got))
+	}
+	if err := s.tabAction(tabRequest{Action: "close", ID: "w1F:pB"}); err != nil {
+		t.Fatal(fmt.Sprintf("close: %v", err))
+	}
+	if got := activeUnitOf(ctx, s); got != "w1F:pA" {
+		t.Error(fmt.Sprintf("after a close: active unit = %q, want herdr's focus again", got))
+	}
+}
+
+// herdrPickPanes is what the stand-in `herdr pane list` reports: two panes of
+// one tab, herdr focused on the left one.
+const herdrPickPanes = `{"result":{"panes":[{"pane_id":"w1F:p6M","terminal_id":"term_m","tab_id":"w1F:t4K","workspace_id":"w1F","focused":true,"agent":"pi"},{"pane_id":"w1F:p6N","terminal_id":"term_n","tab_id":"w1F:t4K","workspace_id":"w1F","focused":false,"agent":"pi"}]}}`
+
+// herdrLayoutM6 is `herdr pane layout` while the left pane leads: the walk from
+// it to the right pane is one step.
+const herdrLayoutM6 = `{"result":{"layout":{"focused_pane_id":"w1F:p6M","panes":[{"focused":true,"pane_id":"w1F:p6M","rect":{"height":50,"width":32,"x":0,"y":0}},{"focused":false,"pane_id":"w1F:p6N","rect":{"height":50,"width":31,"x":32,"y":0}}],"tab_id":"w1F:t4K","workspace_id":"w1F","zoomed":false}}}`
+
+// herdrLayoutN6 is the same layout after the walk: the right pane leads.
+const herdrLayoutN6 = `{"result":{"layout":{"focused_pane_id":"w1F:p6N","panes":[{"focused":false,"pane_id":"w1F:p6M","rect":{"height":50,"width":32,"x":0,"y":0}},{"focused":true,"pane_id":"w1F:p6N","rect":{"height":50,"width":31,"x":32,"y":0}}],"tab_id":"w1F:t4K","workspace_id":"w1F","zoomed":false}}}`
+
+// herdrFocusN6 is `herdr pane focus` answering with the whole layout, so the
+// walk needs no second read.
+const herdrFocusN6 = `{"result":{"focus":{"changed":true,"focused_pane_id":"w1F:p6N","layout":{"focused_pane_id":"w1F:p6N","panes":[{"focused":false,"pane_id":"w1F:p6M","rect":{"height":50,"width":32,"x":0,"y":0}},{"focused":true,"pane_id":"w1F:p6N","rect":{"height":50,"width":31,"x":32,"y":0}}],"tab_id":"w1F:t4K","workspace_id":"w1F","zoomed":false}}}}`
+
+// herdrPickSession is the CLI stand-in a pick drives, plus the calls it saw.
+func herdrPickSession(t *testing.T, layout string) (*session, *[]string) {
+	t.Helper()
+	calls := []string{}
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		calls = append(calls, strings.Join(append([]string{name}, args...), " "))
+		if name != "herdr" {
+			return nil, errors.New("unexpected " + name)
+		}
+		if len(args) >= 2 {
+			switch args[0] + " " + args[1] {
+			case "pane list":
+				return []byte(herdrPickPanes), nil
+			case "pane layout":
+				return []byte(layout), nil
+			case "pane focus":
+				return []byte(herdrFocusN6), nil
+			case "tab focus":
+				return []byte(`{"result":{}}`), nil
+			}
+		}
+		return nil, nil
+	})
+	return &session{srv: &innerServer{shell: "herdr"}}, &calls
+}
+
+// TestHerdrSelectWalksToThePickedPane: a pick inside the tab herdr already has
+// focused still has to move that tab's own pane focus, which the CLI can only
+// do one direction at a time.
+func TestHerdrSelectWalksToThePickedPane(t *testing.T) {
+	s, calls := herdrPickSession(t, herdrLayoutM6)
+	if err := s.tabAction(tabRequest{Action: "select", ID: "w1F:p6N"}); err != nil {
+		t.Fatal(fmt.Sprintf("select: %v", err))
+	}
+	focusTab := "herdr tab focus w1F:t4K"
+	focusPane := "herdr pane focus --pane w1F:p6M --direction right"
+	first, second := -1, -1
+	for i, c := range *calls {
+		switch c {
+		case focusTab:
+			first = i
+		case focusPane:
+			second = i
+		}
+	}
+	if first < 0 || second < 0 {
+		t.Error(fmt.Sprintf("calls = %q, want both %q and %q", *calls, focusTab, focusPane))
+	} else if second < first {
+		t.Error(fmt.Sprintf("calls = %q, want the pane focus after the tab focus", *calls))
+	}
+}
+
+// TestHerdrSelectLeavesAFocusedPickAlone: nothing to walk when the picked pane
+// is the one herdr already has focused.
+func TestHerdrSelectLeavesAFocusedPickAlone(t *testing.T) {
+	s, calls := herdrPickSession(t, herdrLayoutN6)
+	if err := s.tabAction(tabRequest{Action: "select", ID: "w1F:p6N"}); err != nil {
+		t.Fatal(fmt.Sprintf("select: %v", err))
+	}
+	for _, c := range *calls {
+		if strings.HasPrefix(c, "herdr pane focus") {
+			t.Error(fmt.Sprintf("calls = %q, want no pane focus", *calls))
+		}
 	}
 }
