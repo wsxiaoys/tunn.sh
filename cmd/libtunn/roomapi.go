@@ -27,7 +27,7 @@ var roomInfoRunner = relayssh.RoomInfoWithHostKey
 // relayConfig parses the caller identity and relay pin the room-info path
 // shares with tunn_dial_start / tunn_socks_start / tunn_tun_start.
 func relayConfig(relay, keyPEM, hostKeyLine string) (relayssh.RelayClientConfig, error) {
-	signer, err := ssh.ParsePrivateKey([]byte(keyPEM))
+	signer, err := parseSigner(keyPEM)
 	if err != nil {
 		return relayssh.RelayClientConfig{}, err
 	}
