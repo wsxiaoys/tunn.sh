@@ -291,7 +291,7 @@ func isInterEdgeSessionError(sess *yamux.Session, err error) bool {
 // reads immediately (matching internal/mesh/splice.go abort semantics).
 func abortInterEdgeStream(c net.Conn) {
 	_ = c.Close()
-	_ = c.SetReadDeadline(time.Now())
+	_ = c.SetDeadline(time.Now())
 }
 
 func dialInterEdgeExpose(ctx context.Context, peers *interedge.Pool, remoteEdgeAddr string, lease expose.Lease, label string) (net.Conn, error) {
@@ -324,11 +324,12 @@ func dialInterEdgeExpose(ctx context.Context, peers *interedge.Pool, remoteEdgeA
 			}
 			return nil, err
 		}
-		deadline := time.Now().Add(exposeInterEdgeOpenTimeout)
-		if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
-			deadline = dl
-		}
-		_ = st.SetDeadline(deadline)
+		// Apply only the stream-level OpenTimeout as the yamux deadline and let
+		// context.AfterFunc enforce ctx cancellation/deadline. Clamping the
+		// yamux deadline to ctx.Deadline() races yamux's timer against ctx's
+		// own timer, allowing ReadResult to return yamux.ErrTimeout before
+		// ctx.Err() becomes context.DeadlineExceeded.
+		_ = st.SetDeadline(time.Now().Add(exposeInterEdgeOpenTimeout))
 		stopCancel := context.AfterFunc(ctx, func() {
 			abortInterEdgeStream(st)
 		})

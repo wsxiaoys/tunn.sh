@@ -208,8 +208,13 @@ func TestDownIdempotent(t *testing.T) {
 func startTestUpServer(t *testing.T, _ bool, onShutdown ...func()) (addr string, cancel context.CancelFunc, done <-chan int, signalStarts *atomic.Int32) {
 	t.Helper()
 	signalStarts = &atomic.Int32{}
+	signalStarted := make(chan struct{}, 1)
 	appDeps.Daemon.RunSignal = func(ctx context.Context, cfg cli.SignalProxyConfig) error {
 		signalStarts.Add(1)
+		select {
+		case signalStarted <- struct{}{}:
+		default:
+		}
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -245,6 +250,12 @@ func startTestUpServer(t *testing.T, _ bool, onShutdown ...func()) (addr string,
 	case <-time.After(5 * time.Second):
 		cancelFn()
 		t.Fatal("serveUp did not become ready")
+	}
+	select {
+	case <-signalStarted:
+	case <-time.After(5 * time.Second):
+		cancelFn()
+		t.Fatal("signal supervisor did not start")
 	}
 	t.Cleanup(func() {
 		cancelFn()

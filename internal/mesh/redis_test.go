@@ -929,7 +929,9 @@ func timedLookup(t *testing.T, st *store.Cache, key string) (store.Room, bool, e
 // per-attempt context bounds a blocked read at all relies on the client's
 // ContextTimeoutEnabled (store.ConnectRedis).
 func TestRedisStoreReadSurvivesDeadPooledConns(t *testing.T) {
-	t.Parallel()
+	// Not t.Parallel(): exercises real 1s/2s/3s per-attempt retry budgets;
+	// running alongside 130+ parallel -race mesh tests can starve loopback
+	// dials on 3-vCPU CI runners and exhaust attempt 3 before it connects.
 	_, p, st, room, key := storeBehindProxy(t, 2)
 	if n := p.stallOpen(); n != 2 {
 		t.Fatalf("stalled %d connections; want 2", n)
@@ -938,23 +940,23 @@ func TestRedisStoreReadSurvivesDeadPooledConns(t *testing.T) {
 	if err != nil || !ok || r.ID != room {
 		t.Fatalf("Lookup with two dead pooled connections: room %q, ok %v, %v; want room %s", r.ID, ok, err, room)
 	}
-	if took > 4500*time.Millisecond {
-		t.Fatalf("Lookup took %v; want about 3 s (1 s + 2 s attempts)", took)
+	if took > 6*time.Second {
+		t.Fatalf("Lookup took %v; want about 3 s (1 s + 2 s attempts, well under two 5 s socket timeouts)", took)
 	}
 }
 
 // One dead pooled connection costs one short attempt, not the client's 5 s
 // socket timeout before go-redis's own retry on a fresh connection.
 func TestRedisStoreReadDeadConnCostsOneAttempt(t *testing.T) {
-	t.Parallel()
+	// Not t.Parallel(): asserts wall-clock duration of the 1 s retry budget.
 	_, p, st, room, key := storeBehindProxy(t, 1)
 	p.stallOpen()
 	r, ok, err, took := timedLookup(t, st, key)
 	if err != nil || !ok || r.ID != room {
 		t.Fatalf("Lookup with a dead pooled connection: room %q, ok %v, %v; want room %s", r.ID, ok, err, room)
 	}
-	if took > 2*time.Second {
-		t.Fatalf("Lookup took %v; want about 1 s (one attempt)", took)
+	if took > 3*time.Second {
+		t.Fatalf("Lookup took %v; want about 1 s (one attempt, well under the 5 s socket timeout)", took)
 	}
 }
 
@@ -962,15 +964,15 @@ func TestRedisStoreReadDeadConnCostsOneAttempt(t *testing.T) {
 // never "not found"), once the attempts are spent and well inside
 // the store's 10 s bound.
 func TestRedisStoreReadSilentRedisUnavailable(t *testing.T) {
-	t.Parallel()
+	// Not t.Parallel(): asserts wall-clock duration of the 1s+2s+3s retry budgets.
 	_, p, st, _, key := storeBehindProxy(t, 1)
 	p.swallow.Store(true)
 	_, ok, err, took := timedLookup(t, st, key)
 	if ok || !errors.Is(err, store.ErrUnavailable) {
 		t.Fatalf("Lookup against a silent Redis: ok %v, %v; want %v", ok, err, store.ErrUnavailable)
 	}
-	if took < 6*time.Second || took > 8*time.Second {
-		t.Fatalf("Lookup took %v; want the three attempts, about 6 s", took)
+	if took < 6*time.Second || took > 9500*time.Millisecond {
+		t.Fatalf("Lookup took %v; want the three attempts (~6 s, inside the 10 s store bound)", took)
 	}
 }
 

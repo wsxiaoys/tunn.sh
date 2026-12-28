@@ -155,14 +155,23 @@ func TestUpgradeLoopSoftLossDirectWANSwitchesToPeerRelayAndSkipsLAN(t *testing.T
 		}, 0)
 
 		routes := make(chan link.Route, 8)
+		var logBuf bufWriter
+		t.Cleanup(func() {
+			if t.Failed() {
+				t.Logf("dial debug log:\n%s", logBuf.String())
+			}
+		})
 		r := newPeerRelayRunner(t, Config{
 			Target:               "x",
+			LANDialTimeout:       3 * time.Second,
 			UpgradeDelay:         20 * time.Millisecond,
 			UpgradeBackoff:       []time.Duration{40 * time.Millisecond},
-			UpgradeWindow:        2 * time.Second,
+			UpgradeWindow:        3 * time.Second,
 			UpgradeCooldown:      50 * time.Millisecond,
-			PeerRelayWindow:      time.Second,
+			PeerRelayWindow:      2 * time.Second,
 			DegradeCheckInterval: 20 * time.Millisecond,
+			Log:                  &logBuf,
+			Debug:                true,
 			OnRoute:              func(rt link.Route) { routes <- rt },
 		}, tr)
 		r.resumeMode = true
@@ -171,7 +180,11 @@ func TestUpgradeLoopSoftLossDirectWANSwitchesToPeerRelayAndSkipsLAN(t *testing.T
 		r.setRouteKind("direct-wan")
 		r.resetDirectHealth(nil, 60*time.Millisecond, false)
 		r.health.mu.Lock()
-		r.health.lastLossRate = 0.05 // 5% soft loss -> +50ms penalty
+		// 22% soft loss (< 25% DegradeLossRate, so IsLossDegraded stays false)
+		// adds a +220ms soft-loss penalty, leaving ~250ms of candidate RTT
+		// headroom so loaded Windows CI loopback QUIC spikes do not reject and
+		// 3-minute-ban r-clean on the first probe.
+		r.health.lastLossRate = 0.22
 		r.health.mu.Unlock()
 
 		ctx, cancel := context.WithCancel(context.Background())

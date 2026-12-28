@@ -109,14 +109,34 @@ func TestWindowsConPTYInteractive(t *testing.T) {
 	waitForOutput(t, &out, "WINSIZE_120x40", 15*time.Second)
 
 	// 3. Start a long sleep and interrupt it with Ctrl-C (\x03).
-	if _, err := io.WriteString(stdin, "Start-Sleep -Seconds 30; Write-Output ('NEVER_' + 'REACHED')\r\n"); err != nil {
+	if _, err := io.WriteString(stdin, "Write-Output ('SLEEP_' + 'STARTED'); Start-Sleep -Seconds 30; Write-Output ('NEVER_' + 'REACHED')\r\n"); err != nil {
 		t.Fatalf("write sleep: %v", err)
 	}
-	time.Sleep(500 * time.Millisecond)
+	waitForOutput(t, &out, "SLEEP_STARTED", 15*time.Second)
 	if _, err := stdin.Write([]byte{0x03}); err != nil {
 		t.Fatalf("write ctrl-c: %v", err)
 	}
-	time.Sleep(300 * time.Millisecond)
+	// Wait for PowerShell to finish unwinding Start-Sleep and render a fresh
+	// prompt before writing the next command; writing too early races with
+	// ConPTY/PowerShell Ctrl-C teardown and can drop the subsequent line.
+	promptRe := regexp.MustCompile(`PS [^\r\n>]*>`)
+	promptDeadline := time.NewTimer(15 * time.Second)
+	promptTicker := time.NewTicker(10 * time.Millisecond)
+	for {
+		clean := stripANSI(out.String())
+		if idx := strings.LastIndex(clean, "SLEEP_STARTED"); idx >= 0 && promptRe.MatchString(clean[idx+len("SLEEP_STARTED"):]) {
+			break
+		}
+		select {
+		case <-promptTicker.C:
+		case <-promptDeadline.C:
+			promptTicker.Stop()
+			promptDeadline.Stop()
+			t.Fatalf("timed out waiting for PowerShell prompt after Ctrl-C; output:\n%s", stripANSI(out.String()))
+		}
+	}
+	promptTicker.Stop()
+	promptDeadline.Stop()
 	if _, err := io.WriteString(stdin, "Write-Output ('AFTER_INT_' + (40 + 2))\r\n"); err != nil {
 		t.Fatalf("write after-int: %v", err)
 	}
