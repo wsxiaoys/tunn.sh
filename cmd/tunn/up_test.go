@@ -1473,6 +1473,7 @@ func (r *responseCapture) WriteHeader(statusCode int)  { r.code = statusCode }
 func (r *responseCapture) Write(b []byte) (int, error) { return r.body.Write(b) }
 
 func TestWebUIHandlerPlaceholderAndBundle(t *testing.T) {
+	t.Parallel()
 	t.Run("placeholder when index.html absent", func(t *testing.T) {
 		h := newWebUIHandler(fstest.MapFS{
 			".gitkeep": &fstest.MapFile{},
@@ -1556,6 +1557,7 @@ func TestWebUIHandlerPlaceholderAndBundle(t *testing.T) {
 }
 
 func TestLocalSecurityMiddlewareSelfTunnHost(t *testing.T) {
+	t.Parallel()
 	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})

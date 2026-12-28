@@ -138,6 +138,7 @@ func startAttachHelperChild(t *testing.T) (*exec.Cmd, <-chan error) {
 // or a close with no surviving window leaves the child untouched. It also
 // verifies that recordCmd signals a child launched while a retarget is already
 // queued.
+// Not parallel: mutates package-global muxer runContext via withRun.
 func TestSessionTabActionAttachRetarget(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -308,6 +309,7 @@ func TestSessionTabActionAttachRetarget(t *testing.T) {
 // to the restarted child via the single session-lifetime pump, writes
 // protoSwitchReset between starts, keeps the session alive, and shuts down
 // cleanly on hangup.
+// Not parallel: mutates package-global muxer runContext via withRun.
 func TestSessionRunAttachRestartsOnSelect(t *testing.T) {
 	dir := t.TempDir()
 	logFile := filepath.Join(dir, "starts.log")
@@ -469,6 +471,7 @@ func TestSessionRunAttachRestartsOnSelect(t *testing.T) {
 // non-active tab or selecting the already-focused tab), while still replacing
 // an already-queued restart in attachSwitch so a rapid switch back never lands
 // on a stale target.
+// Not parallel: mutates package-global muxer runContext via withRun.
 func TestSessionTabActionSkipsNoOpAttachRestart(t *testing.T) {
 	for _, tc := range []struct {
 		name string

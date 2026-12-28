@@ -157,13 +157,9 @@ func TestSSHHandshakeTimeout(t *testing.T) {
 		// Closing the resumed VirtualConn sends frameClose and terminates the
 		// session in the resume Manager, releasing its slot far sooner than
 		// DefaultGraceTTL (15m).
-		deadline := time.Now().Add(2 * time.Second)
-		for dl.ResumeSessionCount() != 0 && time.Now().Before(deadline) {
-			time.Sleep(10 * time.Millisecond)
-		}
-		if got := dl.ResumeSessionCount(); got != 0 {
-			t.Fatalf("ResumeSessionCount after silent peer timeout = %d, want 0", got)
-		}
+		eventually(t, 2*time.Second, "ResumeSessionCount == 0 after silent peer timeout", func() bool {
+			return dl.ResumeSessionCount() == 0
+		})
 
 		// Verify the freed resume slot is reusable for a subsequent
 		// authenticated SSH session (with the default 30s handshake timeout).

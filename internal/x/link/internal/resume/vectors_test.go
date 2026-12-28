@@ -128,6 +128,7 @@ func buildVectors(t *testing.T) vectors {
 // TestVectors keeps testdata/resume/vectors.json in sync with the Go engine as
 // a wire-format compatibility golden for internal/x/link/internal/resume.
 func TestVectors(t *testing.T) {
+	t.Parallel()
 	v := buildVectors(t)
 	got, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {

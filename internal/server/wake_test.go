@@ -1199,6 +1199,7 @@ func TestWaitForNodeAttachWakesOnlyForTargetNode(t *testing.T) {
 }
 
 func TestClientSignalTimeoutsOutlastServerWakeTimeout(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		timeout time.Duration

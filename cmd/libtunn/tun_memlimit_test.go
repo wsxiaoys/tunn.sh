@@ -8,6 +8,7 @@ import (
 )
 
 func TestApplyMemoryLimitOnce(t *testing.T) {
+	t.Parallel()
 	var (
 		once       sync.Once
 		limitCalls []int64

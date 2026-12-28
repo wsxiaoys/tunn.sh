@@ -51,6 +51,39 @@ var exposeSessionInFlightTimeout = 15 * time.Second
 // s.Expose.Register in handleExposeTCPIPForward. Always nil in production.
 var exposeBeforeRegisterHook func(roomID, bindName string)
 
+func (s *Server) getExposeGraceWindow() time.Duration {
+	if s.exposeGraceWindow > 0 {
+		return s.exposeGraceWindow
+	}
+	return exposeGraceWindow
+}
+
+func (s *Server) getExposeSessionForwardWait() time.Duration {
+	if d := time.Duration(s.exposeSessionForwardWait.Load()); d > 0 {
+		return d
+	}
+	return exposeSessionForwardWait
+}
+
+func (s *Server) setExposeSessionForwardWait(d time.Duration) {
+	s.exposeSessionForwardWait.Store(int64(d))
+}
+
+func (s *Server) getExposeBeforeRegisterHook() func(roomID, bindName string) {
+	if p := s.exposeBeforeRegisterHook.Load(); p != nil {
+		return *p
+	}
+	return exposeBeforeRegisterHook
+}
+
+func (s *Server) setExposeBeforeRegisterHook(fn func(roomID, bindName string)) {
+	if fn == nil {
+		s.exposeBeforeRegisterHook.Store(nil)
+		return
+	}
+	s.exposeBeforeRegisterHook.Store(&fn)
+}
+
 var exposeOriginPort atomic.Uint32
 
 func nextExposeOriginPort() uint32 {
@@ -371,7 +404,7 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 		go func() { _ = sshConn.Close() }()
 	}
 
-	if fn := exposeBeforeRegisterHook; fn != nil {
+	if fn := s.getExposeBeforeRegisterHook(); fn != nil {
 		fn(res.Room.ID, bindName)
 	}
 
@@ -425,7 +458,7 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 		if st.graceTimer != nil {
 			st.graceTimer.Stop()
 		}
-		st.graceTimer = time.AfterFunc(exposeGraceWindow, func() {
+		st.graceTimer = time.AfterFunc(s.getExposeGraceWindow(), func() {
 			s.activateExposeDefaults(st)
 		})
 	}
@@ -813,10 +846,10 @@ func (s *Server) waitExposeInitialForwards(ctx context.Context, st *exposeConnSt
 				inFlightTimer = time.NewTimer(exposeSessionInFlightTimeout)
 				inFlightC = inFlightTimer.C
 			}
-		} else if len(st.forwards) > 0 || st.seenForwardAttempt || arrivalExpired || exposeSessionForwardWait <= 0 {
+		} else if len(st.forwards) > 0 || st.seenForwardAttempt || arrivalExpired || s.getExposeSessionForwardWait() <= 0 {
 			return exposeWaitReady
 		} else if arrivalTimer == nil {
-			arrivalTimer = time.NewTimer(exposeSessionForwardWait)
+			arrivalTimer = time.NewTimer(s.getExposeSessionForwardWait())
 			arrivalC = arrivalTimer.C
 		}
 		ch := st.stateChanLocked()

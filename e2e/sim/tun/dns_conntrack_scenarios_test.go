@@ -295,11 +295,19 @@ func TestTunSimLongLivedStreamsAcrossSwitchAndClose(t *testing.T) {
 		return exitChunks.Load() >= 2 && directChunks.Load() >= 2 && udpEchoChunks.Load() >= 2
 	})
 
+	// Wait for at least one chunk on any long-lived stream to exercise each transition.
+	waitChunkAdvance := func(label string) {
+		before := exitChunks.Load() + directChunks.Load() + udpEchoChunks.Load()
+		simutil.WaitUntil(t, 2*time.Second, label, func() bool {
+			return exitChunks.Load()+directChunks.Load()+udpEchoChunks.Load() > before
+		})
+	}
+
 	// Transition 1: Mid-stream policy hot-swap (ModeAll -> ModeBypass -> ModeAll).
 	sim.eng.SetRoutePolicy(exitroute.Policy{Mode: exitroute.ModeBypass, Code: 86})
-	time.Sleep(80 * time.Millisecond)
+	waitChunkAdvance("stream progress under ModeBypass")
 	sim.eng.SetRoutePolicy(exitroute.Policy{Mode: exitroute.ModeAll})
-	time.Sleep(80 * time.Millisecond)
+	waitChunkAdvance("stream progress after restore to ModeAll")
 
 	// Transition 2: Mid-stream exit node switch (exit-a -> exit-b).
 	sim.withAMPsDisabled(func() {
@@ -307,7 +315,7 @@ func TestTunSimLongLivedStreamsAcrossSwitchAndClose(t *testing.T) {
 			t.Fatalf("mid-stream Select(exit-b): %v", err)
 		}
 	})
-	time.Sleep(80 * time.Millisecond)
+	waitChunkAdvance("stream progress after Select(exit-b)")
 
 	// Transition 3: Mid-stream roam (Rebind + Reset + ClearDegraded).
 	sim.RebindClientSockets()

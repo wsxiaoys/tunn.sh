@@ -47,6 +47,7 @@ func assertDetachedHiddenConsole(t *testing.T, cmd *exec.Cmd) {
 }
 
 func TestDaemonSubprocessHideWindowConsole(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("relay direct", func(t *testing.T) {

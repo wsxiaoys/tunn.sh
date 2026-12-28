@@ -140,6 +140,7 @@ func startSilentChannelSSHClient(t *testing.T) (*ssh.Client, func()) {
 // TestNodePoolResetCancelsInFlightDialImmediately verifies that Reset() never
 // blocks behind a stalled 15s node dial and immediately cancels its context.
 func TestNodePoolResetCancelsInFlightDialImmediately(t *testing.T) {
+	t.Parallel()
 	_, hk := testSignerAndHostKey(t)
 	bd := newBlockingNodeDialer()
 
@@ -185,6 +186,7 @@ func TestNodePoolResetCancelsInFlightDialImmediately(t *testing.T) {
 // UpdateNodes() immediately cancels in-flight dials for removed or
 // key-rotated nodes without blocking.
 func TestNodePoolUpdateNodesCancelsRemovedAndRotatedInFlightDial(t *testing.T) {
+	t.Parallel()
 	_, hk1 := testSignerAndHostKey(t)
 	_, hk2 := testSignerAndHostKey(t)
 	bd := newBlockingNodeDialer()
@@ -241,6 +243,7 @@ func TestNodePoolUpdateNodesCancelsRemovedAndRotatedInFlightDial(t *testing.T) {
 // cancellation and succeeds after Reset() ran, NodePool tears down the stale
 // client and returns NodeErrReplaced.
 func TestNodePoolResetRejectsLateDialSuccess(t *testing.T) {
+	t.Parallel()
 	_, hk := testSignerAndHostKey(t)
 	cl, cleanup := startSilentChannelSSHClient(t)
 	t.Cleanup(cleanup)
@@ -292,6 +295,7 @@ func (f funcDialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey
 // cl.DialContext on a half-open SSH connection (one that never answers
 // direct-tcpip channel opens) rather than hanging indefinitely.
 func TestDialSSHChannelRespectsTimeout(t *testing.T) {
+	t.Parallel()
 	cl, cleanup := startSilentChannelSSHClient(t)
 	defer cleanup()
 
@@ -315,6 +319,7 @@ func TestDialSSHChannelRespectsTimeout(t *testing.T) {
 // channel on a pooled SSH client times out, NodePool returns NodeErrChannel
 // promptly and evicts the wedged client.
 func TestNodePoolDialChannelTimeoutEvictsClient(t *testing.T) {
+	t.Parallel()
 	_, hk := testSignerAndHostKey(t)
 	cl, cleanup := startSilentChannelSSHClient(t)
 	t.Cleanup(cleanup)
@@ -353,6 +358,7 @@ func TestNodePoolDialChannelTimeoutEvictsClient(t *testing.T) {
 // wrapped) is classified as exit.ErrUDPBlocked, while other errors are left
 // untouched.
 func TestMapExitDialError(t *testing.T) {
+	t.Parallel()
 	if got := MapExitDialError(nil); got != nil {
 		t.Fatalf("MapExitDialError(nil) = %v, want nil", got)
 	}
@@ -374,6 +380,7 @@ func TestMapExitDialError(t *testing.T) {
 // while a second caller is waiting on <-done, the waiter returns
 // NodeErrReplaced promptly without starting a new dial using the old key.
 func TestNodePoolConcurrentWaiterDoesNotRedialAfterEviction(t *testing.T) {
+	t.Parallel()
 	_, hk1 := testSignerAndHostKey(t)
 	_, hk2 := testSignerAndHostKey(t)
 
@@ -472,6 +479,7 @@ func TestNodePoolConcurrentWaiterDoesNotRedialAfterEviction(t *testing.T) {
 // DialNode returns NodeErrReplaced instead of starting a new dial on the dead
 // nodeState.
 func TestNodePoolFastPathFailureDoesNotRedialAfterEviction(t *testing.T) {
+	t.Parallel()
 	_, hk1 := testSignerAndHostKey(t)
 
 	for _, tc := range []struct {
@@ -550,6 +558,7 @@ func TestNodePoolFastPathFailureDoesNotRedialAfterEviction(t *testing.T) {
 // calling DialNode with an already-cancelled context returns context.Canceled
 // without evicting a healthy pooled SSH client.
 func TestNodePoolAlreadyCancelledContextDoesNotEvictHealthyClient(t *testing.T) {
+	t.Parallel()
 	_, hk := testSignerAndHostKey(t)
 	cl, cleanup := startSilentChannelSSHClient(t)
 	t.Cleanup(cleanup)
@@ -626,6 +635,7 @@ func (r *rawFuncDialer) DialRaw(ctx context.Context, node string) (net.Conn, err
 // RawNodeDialer.DialRaw without invoking Dial/DialChannel or populating the SSH
 // client pool, while non-22 ports still use pooled Dial + DialChannel.
 func TestNodePoolPort22RoutesToDialRaw(t *testing.T) {
+	t.Parallel()
 	_, hk := testSignerAndHostKey(t)
 	cl, cleanup := startSilentChannelSSHClient(t)
 	t.Cleanup(cleanup)
@@ -705,6 +715,7 @@ func TestNodePoolPort22RoutesToDialRaw(t *testing.T) {
 // TestNodePoolPort22UnknownAndMissingHostKey verifies that port "22" preserves
 // unknown-node and missing-host-key validation before calling DialRaw.
 func TestNodePoolPort22UnknownAndMissingHostKey(t *testing.T) {
+	t.Parallel()
 	var rawCalls atomic.Int32
 	d := &rawFuncDialer{
 		dialRaw: func(_ context.Context, _ string) (net.Conn, error) {
@@ -735,6 +746,7 @@ func TestNodePoolPort22UnknownAndMissingHostKey(t *testing.T) {
 // Close(), and UpdateNodes() (removal or host-key rotation) promptly cancel an
 // in-flight port "22" raw dial and return NodeErrReplaced.
 func TestNodePoolPort22LifecycleCancelsInFlightRawDial(t *testing.T) {
+	t.Parallel()
 	_, hk1 := testSignerAndHostKey(t)
 	_, hk2 := testSignerAndHostKey(t)
 
@@ -840,6 +852,7 @@ func (c *closeTrackingConn) Close() error {
 // cancellation and returns a connection after Reset/Close/UpdateNodes, NodePool
 // closes the late connection and returns NodeErrReplaced.
 func TestNodePoolPort22RejectsLateRawConn(t *testing.T) {
+	t.Parallel()
 	_, hk1 := testSignerAndHostKey(t)
 	_, hk2 := testSignerAndHostKey(t)
 
@@ -899,6 +912,7 @@ func TestNodePoolPort22RejectsLateRawConn(t *testing.T) {
 // caller's context during a port "22" raw dial returns NodeErrDial wrapping
 // context.Canceled.
 func TestNodePoolPort22CallerCancelReturnsDialError(t *testing.T) {
+	t.Parallel()
 	_, hk := testSignerAndHostKey(t)
 	started := make(chan struct{})
 	d := &rawFuncDialer{
@@ -941,6 +955,7 @@ func TestNodePoolPort22CallerCancelReturnsDialError(t *testing.T) {
 // TestNodePoolPort22ConcurrentDialsRunInParallel verifies that concurrent port
 // "22" dials to the same node execute concurrently without blocking each other.
 func TestNodePoolPort22ConcurrentDialsRunInParallel(t *testing.T) {
+	t.Parallel()
 	_, hk := testSignerAndHostKey(t)
 
 	const n = 3
@@ -985,6 +1000,7 @@ func TestNodePoolPort22ConcurrentDialsRunInParallel(t *testing.T) {
 // configured NodeDialer does not implement RawNodeDialer, port "22" falls back
 // to the pooled Dial + DialChannel path.
 func TestNodePoolPort22FallbackWithoutRawNodeDialer(t *testing.T) {
+	t.Parallel()
 	_, hk := testSignerAndHostKey(t)
 	cl, cleanup := startSilentChannelSSHClient(t)
 	t.Cleanup(cleanup)
@@ -1140,7 +1156,7 @@ func TestDialerReportsRelayHostAndExternalRelayCandidateBypassIPs(t *testing.T) 
 // direct-tcpip requests to port 80 are accepted (echoing writes back), port
 // 9999 is explicitly rejected with ssh.ConnectionFailed (*ssh.OpenChannelError),
 // and port 8080 stalls until the server closes (for caller-cancel testing).
-func startSelectiveChannelSSHClient(t *testing.T) (*ssh.Client, func()) {
+func startSelectiveChannelSSHClient(t *testing.T) (*ssh.Client, <-chan struct{}, func()) {
 	t.Helper()
 	hostSigner, _ := testSignerAndHostKey(t)
 	clientSigner, _ := testSignerAndHostKey(t)
@@ -1156,6 +1172,7 @@ func startSelectiveChannelSSHClient(t *testing.T) (*ssh.Client, func()) {
 	if err != nil {
 		t.Fatalf("net.Listen: %v", err)
 	}
+	pending8080 := make(chan struct{}, 4)
 	srvDone := make(chan struct{})
 	go func() {
 		defer close(srvDone)
@@ -1200,6 +1217,10 @@ func startSelectiveChannelSSHClient(t *testing.T) (*ssh.Client, func()) {
 				_ = nc.Reject(ssh.ConnectionFailed, "connection refused")
 			case 8080:
 				// Intentionally leave pending so caller ctx cancellation fires.
+				select {
+				case pending8080 <- struct{}{}:
+				default:
+				}
 			default:
 				_ = nc.Reject(ssh.ConnectionFailed, "refused")
 			}
@@ -1232,7 +1253,7 @@ func startSelectiveChannelSSHClient(t *testing.T) (*ssh.Client, func()) {
 		_ = ln.Close()
 		<-srvDone
 	}
-	return cl, cleanup
+	return cl, pending8080, cleanup
 }
 
 // TestNodePoolChannelRefusalAndCallerCancelKeepClientAlive verifies that
@@ -1241,10 +1262,11 @@ func startSelectiveChannelSSHClient(t *testing.T) (*ssh.Client, func()) {
 // or disturb sibling open streams, whereas a dead-transport error (io.EOF)
 // drops the stale client and retries once on a fresh dial.
 func TestNodePoolChannelRefusalAndCallerCancelKeepClientAlive(t *testing.T) {
+	t.Parallel()
 	_, hk := testSignerAndHostKey(t)
-	cl1, cleanup1 := startSelectiveChannelSSHClient(t)
+	cl1, pending8080, cleanup1 := startSelectiveChannelSSHClient(t)
 	t.Cleanup(cleanup1)
-	cl2, cleanup2 := startSelectiveChannelSSHClient(t)
+	cl2, _, cleanup2 := startSelectiveChannelSSHClient(t)
 	t.Cleanup(cleanup2)
 
 	var dialCalls atomic.Int32
@@ -1312,7 +1334,11 @@ func TestNodePoolChannelRefusalAndCallerCancelKeepClientAlive(t *testing.T) {
 		_, err := pool.DialNode(cancelCtx, "laptop", "8080")
 		errCh <- err
 	}()
-	time.Sleep(30 * time.Millisecond)
+	select {
+	case <-pending8080:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not receive port 8080 direct-tcpip open")
+	}
 	cancel()
 
 	select {
@@ -1354,8 +1380,9 @@ func TestNodePoolChannelRefusalAndCallerCancelKeepClientAlive(t *testing.T) {
 // caller 1 initiates a singleflight node dial and cancels its context while the
 // dial is in flight, the shared dial continues for concurrent caller 2.
 func TestNodePoolSingleflightCallerCancelDoesNotAbortWaiter(t *testing.T) {
+	t.Parallel()
 	_, hk := testSignerAndHostKey(t)
-	cl, cleanup := startSelectiveChannelSSHClient(t)
+	cl, _, cleanup := startSelectiveChannelSSHClient(t)
 	t.Cleanup(cleanup)
 
 	synctest.Test(t, func(t *testing.T) {
@@ -1444,6 +1471,7 @@ func TestNodePoolSingleflightCallerCancelDoesNotAbortWaiter(t *testing.T) {
 }
 
 func TestDialSSHConnDeadlineAndCancel(t *testing.T) {
+	t.Parallel()
 	signer, _ := testSignerAndHostKey(t)
 	auth := &ssh.ClientConfig{
 		User:            "tunn",

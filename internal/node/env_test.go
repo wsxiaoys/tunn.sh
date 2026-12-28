@@ -81,6 +81,7 @@ func envOf(env []string, name string) (string, int) {
 // OpenSSH SSH_CLIENT (3 fields) and SSH_CONNECTION (4 fields), carrying the
 // connection's real endpoints. os/exec applies the last value for a duplicate
 // key, so each must appear exactly once.
+// Not parallel: mutates package-global terminfoDirs via withTerminfo.
 func TestBuildEnvSSHClientRealAddr(t *testing.T) {
 	withTerminfo(t, "xterm-256color")
 	conn := fakeConn{

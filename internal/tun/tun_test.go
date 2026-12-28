@@ -1918,6 +1918,7 @@ func TestExitLiveSelectionTransitions(t *testing.T) {
 		t.Fatalf("Phase 2 dialUDP stale: %v", err)
 	}
 	_, _ = ucStale.Write([]byte("stale"))
+	// Negative assertion: confirm stale Fake-IP UDP is dropped before DNS (which calls ProtectFD).
 	time.Sleep(50 * time.Millisecond)
 	_ = ucStale.Close()
 	if protCalls.Load() != protBeforeStale {
@@ -2395,6 +2396,7 @@ func (e *waitUntilAbortedEndpoint) Wait() { <-e.aborted }
 // stack.Wait() starts waiting) would wedge stack.Wait() forever. Deleting the
 // poll loop must turn this test red with a goroutine dump naming Wait().
 func TestEngineCloseAbortsEndpointRegisteredAfterStackClose(t *testing.T) {
+	t.Parallel()
 	gate := &closeGateTransportEndpoint{
 		abortEntered: make(chan struct{}),
 		releaseAbort: make(chan struct{}),
@@ -2478,6 +2480,7 @@ func TestEngineCloseAbortsEndpointRegisteredAfterStackClose(t *testing.T) {
 // and a blocking TransportEndpoint holds stack.Close() after its snapshot so
 // the late CreateEndpoint passes FindRoute and registers deterministically.
 func TestEngineCloseAbortsLateTCPHandshake(t *testing.T) {
+	t.Parallel()
 	dialEntered := make(chan struct{})
 	var enteredOnce sync.Once
 	stub := &blockingTransportEndpoint{

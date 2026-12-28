@@ -406,7 +406,10 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 	}
 
 	// Global invariant 1: converges to working TCP + UDP exit session within bounded time.
-	deadline := time.Now().Add(10 * time.Second)
+	convDeadline := time.NewTimer(10 * time.Second)
+	defer convDeadline.Stop()
+	convTicker := time.NewTicker(10 * time.Millisecond)
+	defer convTicker.Stop()
 	var lastTCPErr, lastUDPErr error
 	for {
 		cctx, ccancel := context.WithTimeout(ctx, 2*time.Second)
@@ -416,11 +419,12 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 		if lastTCPErr == nil && lastUDPErr == nil {
 			break
 		}
-		if time.Now().After(deadline) {
+		select {
+		case <-convTicker.C:
+		case <-convDeadline.C:
 			failf("failed to converge to working TCP+UDP after restore: tcpErr=%v udpErr=%v status=%q",
 				lastTCPErr, lastUDPErr, sim.client.Status())
 		}
-		time.Sleep(50 * time.Millisecond)
 	}
 
 	// Global invariant 2: direct exit RemoteIP never reported via OnBypassIP.
@@ -432,15 +436,19 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 	}
 	// Allow 2s headroom above sim_test's 5s UDPIdleTimeout so orphaned pre-roam
 	// QUIC connections whose CONNECTION_CLOSE was dropped by Rebind still reap.
-	reapDeadline := time.Now().Add(7 * time.Second)
+	reapDeadline := time.NewTimer(7 * time.Second)
+	defer reapDeadline.Stop()
+	reapTicker := time.NewTicker(5 * time.Millisecond)
+	defer reapTicker.Stop()
 	for {
 		a, b := sim.exitA.Srv.ActiveUDPSessions(), sim.exitB.Srv.ActiveUDPSessions()
 		if a == 0 && b == 0 {
 			break
 		}
-		if time.Now().After(reapDeadline) {
+		select {
+		case <-reapTicker.C:
+		case <-reapDeadline.C:
 			failf("ActiveUDPSessions() did not reach 0 after client.Close: exitA=%d exitB=%d", a, b)
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
 }

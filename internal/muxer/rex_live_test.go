@@ -230,20 +230,18 @@ func TestRexLiveInteractive(t *testing.T) {
 	if err := stream.ResizePixels(100, 33, 9, 18); err != nil {
 		t.Fatalf("ResizePixels(100, 33, 9, 18): %v", err)
 	}
-	time.Sleep(150 * time.Millisecond)
-	if _, err := stream.Write([]byte("stty size\r")); err != nil {
+	if _, err := stream.Write([]byte("until [ \"$(stty size)\" = \"33 100\" ]; do sleep 0.01; done; printf 'SIZE_%d_%d\\n' 33 100\r")); err != nil {
 		t.Fatalf("Write stty size: %v", err)
 	}
-	waitFor("33 100")
+	waitFor("SIZE_33_100")
 
 	if err := stream.Resize(80, 24); err != nil {
 		t.Fatalf("Resize(80, 24): %v", err)
 	}
-	time.Sleep(150 * time.Millisecond)
-	if _, err := stream.Write([]byte("stty size\r")); err != nil {
+	if _, err := stream.Write([]byte("until [ \"$(stty size)\" = \"24 80\" ]; do sleep 0.01; done; printf 'SIZE_%d_%d\\n' 24 80\r")); err != nil {
 		t.Fatalf("Write stty size 2: %v", err)
 	}
-	waitFor("24 80")
+	waitFor("SIZE_24_80")
 
 	if err := stream.Close(); err != nil {
 		t.Fatalf("Close (disown + detach): %v", err)
@@ -466,11 +464,28 @@ func TestRexLiveLargePasteChunking(t *testing.T) {
 	}
 	sockPath, rexCLI := startDisposableRexServer(t)
 
-	outFile := filepath.Join(t.TempDir(), "pasted.bin")
+	tmpDir := t.TempDir()
+	outFile := filepath.Join(tmpDir, "pasted.bin")
+	readyFile := filepath.Join(tmpDir, "raw.ready")
 	// Disable TTY echo/canonical processing so raw pasted bytes go straight to file.
-	script := fmt.Sprintf(`stty raw -echo; head -c 220000 > %q; printf 'PASTE_OK:%%s\r\n' "$(wc -c < %q)"; sleep 10`, outFile, outFile)
+	script := fmt.Sprintf(`stty raw -echo; : > %q; head -c 220000 > %q; printf 'PASTE_OK:%%s\r\n' "$(wc -c < %q)"; sleep 10`, readyFile, outFile, outFile)
 	sid, bid := muxertest.RexNewSessionCLI(t, rexCLI, "/bin/sh", "-c", script)
-	time.Sleep(250 * time.Millisecond)
+	readyDeadline := time.NewTimer(3 * time.Second)
+	readyTicker := time.NewTicker(5 * time.Millisecond)
+	for {
+		if _, err := os.Stat(readyFile); err == nil {
+			break
+		}
+		select {
+		case <-readyTicker.C:
+		case <-readyDeadline.C:
+			readyTicker.Stop()
+			readyDeadline.Stop()
+			t.Fatal("timed out waiting for raw TTY setup")
+		}
+	}
+	readyTicker.Stop()
+	readyDeadline.Stop()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()

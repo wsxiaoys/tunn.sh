@@ -103,25 +103,15 @@ func TestExitSimMobileSleepWakeAndMixedServerStorm(t *testing.T) {
 
 	assertMixedConverges := func(stage string) {
 		t.Helper()
-		deadline := time.Now().Add(10 * time.Second)
-		var httpErr, s5TCPErr, s5UDPErr error
-		for {
-			httpErr = httpEcho(fmt.Sprintf("%s:%d", echoTargetHost, echoTargetPort), "http-"+stage)
-			if httpErr == nil {
-				s5TCPErr = socks5TCPEcho(echoTargetHost, echoTargetPort, "s5tcp-"+stage)
+		simutil.WaitUntil(t, 10*time.Second, stage+" MixedServer convergence", func() bool {
+			if err := httpEcho(fmt.Sprintf("%s:%d", echoTargetHost, echoTargetPort), "http-"+stage); err != nil {
+				return false
 			}
-			if httpErr == nil && s5TCPErr == nil {
-				s5UDPErr = socks5UDPEcho(echoTargetIP, echoTargetPort, "s5udp-"+stage)
+			if err := socks5TCPEcho(echoTargetHost, echoTargetPort, "s5tcp-"+stage); err != nil {
+				return false
 			}
-			if httpErr == nil && s5TCPErr == nil && s5UDPErr == nil {
-				return
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("%s: MixedServer did not converge within 10s: http=%v s5tcp=%v s5udp=%v status=%q",
-					stage, httpErr, s5TCPErr, s5UDPErr, sim.client.Status())
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
+			return socks5UDPEcho(echoTargetIP, echoTargetPort, "s5udp-"+stage) == nil
+		})
 	}
 
 	assertMixedConverges("initial")
@@ -166,14 +156,7 @@ func TestExitSimMobileSleepWakeAndMixedServerStorm(t *testing.T) {
 	if err := sim.client.Close(); err != nil {
 		t.Fatalf("client.Close: %v", err)
 	}
-	reapDeadline := time.Now().Add(7 * time.Second)
-	for {
-		if n := sim.exitA.Srv.ActiveUDPSessions(); n == 0 {
-			break
-		}
-		if time.Now().After(reapDeadline) {
-			t.Fatalf("ActiveUDPSessions() = %d after Close, want 0", sim.exitA.Srv.ActiveUDPSessions())
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	simutil.WaitUntil(t, 7*time.Second, "ActiveUDPSessions() == 0 after Close", func() bool {
+		return sim.exitA.Srv.ActiveUDPSessions() == 0
+	})
 }

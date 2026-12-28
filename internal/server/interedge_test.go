@@ -61,6 +61,7 @@ func leaseIn(t *testing.T, mr *miniredis.Miniredis, key string) map[string]any {
 // completes the hello and learns A's edge id, and a second use reuses the
 // pooled session, which then carries B's splice to A's node.
 func TestInterEdgeTwoServers(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	addrA, addrB := freeEdgeAddr(t), freeEdgeAddr(t)
 	a, b := newRedisServer(t, mr, addrA), newRedisServer(t, mr, addrB)
@@ -163,6 +164,7 @@ func TestEdgeAddrWildcardRefused(t *testing.T) {
 // --edge-addr with the local store stops startup: with no shared directory
 // there is no peer, so the address would fail silently.
 func TestEdgeAddrNeedsRedis(t *testing.T) {
+	t.Parallel()
 	_, err := New(Config{RoomsDir: t.TempDir(), EdgeAddr: freeEdgeAddr(t), Public: "tunn.sh"})
 	if err == nil || !strings.Contains(err.Error(), "TUNN_REDIS_URL") {
 		t.Fatalf("EdgeAddr with the local store: err = %v; want refused", err)

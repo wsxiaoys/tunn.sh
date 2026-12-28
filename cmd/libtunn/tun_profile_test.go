@@ -8,6 +8,7 @@ import (
 )
 
 func TestIOSTUNProfile(t *testing.T) {
+	t.Parallel()
 	p := iosTUNProfile()
 	var cfg tunsession.Config
 	p.apply(&cfg)
@@ -42,6 +43,7 @@ func TestIOSTUNProfile(t *testing.T) {
 }
 
 func TestZeroTUNProfileLeavesDefaults(t *testing.T) {
+	t.Parallel()
 	var cfg tunsession.Config
 	(tunProfile{}).apply(&cfg)
 

@@ -128,6 +128,7 @@ func TestProbeUpgradeNoPath(t *testing.T) {
 // branch logs a single neutral debug line naming the backoff delay (without
 // claiming the central relay failed), and stays silent on control-flow exits
 // (detached session or context cancellation).
+// Not parallel: toggles package-global debugEnabled via SetDebug.
 func TestUpgradeLoopNoWinnerDebugLog(t *testing.T) {
 	t.Run("no_winner", func(t *testing.T) {
 		SetDebug(true)
@@ -359,6 +360,7 @@ func TestUpgradeLoopIdlesOnDirect(t *testing.T) {
 // On direct the loop idles; the fall back (setPathTier(pathRelay) + kickUpgrade,
 // exactly what redial does) must wake it at once and swap back onto direct.
 func TestUpgradeLoopReArmsAfterRelayFallback(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	cl, mgr := loopbackResumeClient(t)
 	node := startTestNode(t, key, "", func(c net.Conn) { _ = mgr.Serve(c) })

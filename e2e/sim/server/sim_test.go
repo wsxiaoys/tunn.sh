@@ -903,18 +903,10 @@ func (s *serverSim) startServerLocked(bindAddr string) (*server.Server, net.List
 	}
 
 	var ln net.Listener
-	deadline := time.Now().Add(2 * time.Second)
-	for {
+	simutil.WaitUntil(s.t, 2*time.Second, fmt.Sprintf("net.Listen(%s)", bindAddr), func() bool {
 		ln, err = net.Listen("tcp", bindAddr)
-		if err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			_ = srv.Close()
-			s.t.Fatalf("net.Listen(%s): %v", bindAddr, err)
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+		return err == nil
+	})
 
 	go func() { _ = srv.SSH.Serve(ln) }()
 	return srv, ln, ln.Addr().String()

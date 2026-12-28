@@ -65,6 +65,7 @@ func decodeReply(t *testing.T, s string) map[string]any {
 
 // TestSocksStartReplyShape: a valid key starts the listener, and the reply
 // carries only the loopback address (unauthenticated proxy).
+// Not parallel: shares process-global libtunnClient/socksProxies singletons.
 func TestSocksStartReplyShape(t *testing.T) {
 	t.Cleanup(resetLibtunnClient)
 	key, hostKey := testKeyPEM(t)
@@ -770,6 +771,7 @@ func sameReply(got, want map[string]any) bool {
 
 // TestRoomInfoFailures: room-info returns a JSON {"error":...} for a bad key
 // and for an unreachable relay, never a nil string and never a panic.
+// Not parallel: shares process-global libtunnClient singleton.
 func TestRoomInfoFailures(t *testing.T) {
 	key, _ := testKeyPEM(t)
 	cases := map[string]string{
@@ -807,6 +809,7 @@ func TestPingFailures(t *testing.T) {
 
 // TestRelayResetReply: dropping the pool always answers {"ok":true}, whether or
 // not anything was pooled.
+// Not parallel: resets process-global libtunnClient singleton.
 func TestRelayResetReply(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		got := decodeReply(t, relayReset())
@@ -1001,6 +1004,7 @@ func startTestSSHExecServer(t *testing.T, hostSigner ssh.Signer, onExec func(cmd
 // TestRoomInfoHostKeyPinning verifies that roomInfo reports the relay's
 // observed host key on TOFU and matching-pin calls, and rejects a mismatched
 // pin.
+// Not parallel: shares process-global libtunnClient singleton.
 func TestRoomInfoHostKeyPinning(t *testing.T) {
 	t.Cleanup(resetLibtunnClient)
 
@@ -1054,6 +1058,7 @@ func TestRoomInfoHostKeyPinning(t *testing.T) {
 // TestRelayExec verifies that relayExec runs commands over the shared relay
 // pool, returns {"ok":true,"stdout":"..."} on success, and returns
 // {"ok":false,"error":"..."} on invalid inputs or relay failures.
+// Not parallel: shares process-global libtunnClient singleton.
 func TestRelayExec(t *testing.T) {
 	t.Cleanup(resetLibtunnClient)
 
@@ -1486,6 +1491,7 @@ func TestNetifaceSet(t *testing.T) {
 // socksUpdateNodes, lookupSocks, and socksStop under the race detector,
 // verifying that socksReset does not hold socksMu across srv.Reset() and that a
 // stopped server is never re-inserted into socksServers.
+// Not parallel: shares process-global libtunnClient/socksProxies singletons.
 func TestSocksResetConcurrency(t *testing.T) {
 	key, hostKey := testKeyPEM(t)
 	nodes := `[{"name":"laptop","host_key":"` + hostKey + `"}]`

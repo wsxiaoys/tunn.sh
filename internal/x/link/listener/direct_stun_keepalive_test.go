@@ -88,6 +88,7 @@ func (s *controllableSTUN) setDrop(drop bool) {
 }
 
 func TestStunKeepaliveSteadyStateLightweight(t *testing.T) {
+	t.Parallel()
 	mapped := netip.MustParseAddrPort("198.51.100.10:41000")
 	primary := startControllableSTUN(t, mapped)
 	secondary := startControllableSTUN(t, mapped)
@@ -470,7 +471,9 @@ func TestNetworkChangedRapidEventsCancelPriorStunRefresh(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		changes <- link.NetChange{Reason: link.NetChangeIface}
 	}
-	time.Sleep(20 * time.Millisecond)
+	eventually(t, 2*time.Second, "blackholed netchange burst consumed", func() bool {
+		return len(changes) == 0 && dl.stun.refreshCount.Load() >= 2
+	})
 	primary.setMapped(mappedNew)
 	secondary.setMapped(mappedNew)
 	primary.setDrop(false)

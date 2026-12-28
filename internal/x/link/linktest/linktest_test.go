@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -57,7 +58,7 @@ func TestFakeClockTimersAndWait(t *testing.T) {
 
 	// Async arming wakes WaitForDuration and WaitForDurationRange.
 	go func() {
-		time.Sleep(10 * time.Millisecond)
+		runtime.Gosched()
 		_, s := clk.NewTimer(75 * time.Millisecond)
 		t.Cleanup(func() { s() })
 	}()

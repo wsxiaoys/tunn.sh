@@ -253,6 +253,8 @@ func TestExitUDPDirect(t *testing.T) {
 	sess.SetPathKind(ec.PathKind)
 
 	// Private / loopback targets must be dropped silently with 0 NAT sockets opened.
+	// Send them on uGuard, then immediately send a valid echo on u as a round-trip
+	// fence: by the time the valid echo returns, only u's single NAT socket may exist.
 	uGuard, err := sess.OpenUDP()
 	if err != nil {
 		t.Fatal(err)
@@ -262,11 +264,6 @@ func TestExitUDPDirect(t *testing.T) {
 			t.Fatalf("SendTo(%s): %v", bad, err)
 		}
 	}
-	time.Sleep(150 * time.Millisecond)
-	if got := exitSrv.ActiveUDPSessions(); got != 0 {
-		t.Fatalf("ActiveUDPSessions() after private targets = %d, want 0", got)
-	}
-	_ = uGuard.Close()
 
 	// Small fast-path echo + large fragmented echo (3500B > 1140B).
 	u, err := sess.OpenUDP()
@@ -284,9 +281,10 @@ func TestExitUDPDirect(t *testing.T) {
 	if !bytes.Equal(gotSmall, small) {
 		t.Fatalf("small echo = %q, want %q", gotSmall, small)
 	}
-	if exitSrv.ActiveUDPSessions() != 1 {
-		t.Fatalf("ActiveUDPSessions() = %d, want 1", exitSrv.ActiveUDPSessions())
+	if got := exitSrv.ActiveUDPSessions(); got != 1 {
+		t.Fatalf("ActiveUDPSessions() = %d, want 1 (private targets must open 0 NAT sockets)", got)
 	}
+	_ = uGuard.Close()
 
 	large := bytes.Repeat([]byte("DIRECT-FRAG-UDP-"), 220) // 3520 bytes -> 4 fragments
 	if err := u.SendTo("93.184.216.34", 5353, large); err != nil {

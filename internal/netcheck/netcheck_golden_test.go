@@ -172,6 +172,7 @@ func buildNetcheckContract() netcheckContractDoc {
 }
 
 func TestNetcheckResultGolden(t *testing.T) {
+	t.Parallel()
 	doc := buildNetcheckContract()
 	got, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {

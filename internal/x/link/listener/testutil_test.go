@@ -27,15 +27,25 @@ func hostKey(t *testing.T) ed25519.PrivateKey {
 
 func eventually(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if cond() {
+	if cond() {
+		return
+	}
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if cond() {
+				return
+			}
+		case <-deadline.C:
+			if !cond() {
+				t.Fatalf("timed out waiting for %s", desc)
+			}
 			return
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !cond() {
-		t.Fatalf("timed out waiting for %s", desc)
 	}
 }
 

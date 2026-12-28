@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -749,49 +750,55 @@ func TestRelayPipeSetReadDeadlineFallback(t *testing.T) {
 
 	t.Run("clear_deadline_cancels_timer", func(t *testing.T) {
 		t.Parallel()
-		pr, pw := io.Pipe()
-		defer pw.Close()
-		rd := &noDeadlineReader{PipeReader: pr}
-		rp := &relayPipe{br: bufio.NewReader(rd), w: nopWriteCloser{}, rd: rd}
-		defer rp.Close()
+		synctest.Test(t, func(t *testing.T) {
+			pr, pw := io.Pipe()
+			defer pw.Close()
+			rd := &noDeadlineReader{PipeReader: pr}
+			rp := &relayPipe{br: bufio.NewReader(rd), w: nopWriteCloser{}, rd: rd}
+			defer rp.Close()
 
-		if err := rp.SetReadDeadline(time.Now().Add(40 * time.Millisecond)); err != nil {
-			t.Fatalf("SetReadDeadline: %v", err)
-		}
-		if err := rp.SetReadDeadline(time.Time{}); err != nil {
-			t.Fatalf("clear SetReadDeadline: %v", err)
-		}
+			if err := rp.SetReadDeadline(time.Now().Add(40 * time.Millisecond)); err != nil {
+				t.Fatalf("SetReadDeadline: %v", err)
+			}
+			if err := rp.SetReadDeadline(time.Time{}); err != nil {
+				t.Fatalf("clear SetReadDeadline: %v", err)
+			}
 
-		time.Sleep(80 * time.Millisecond)
-		if rd.closed.Load() {
-			t.Fatal("rd was closed despite clearing deadline")
-		}
+			time.Sleep(80 * time.Millisecond)
+			synctest.Wait()
+			if rd.closed.Load() {
+				t.Fatal("rd was closed despite clearing deadline")
+			}
 
-		go func() { _, _ = pw.Write([]byte("ok")) }()
-		var buf [8]byte
-		n, err := rp.Read(buf[:])
-		if err != nil || string(buf[:n]) != "ok" {
-			t.Fatalf("Read = (%q, %v), want (%q, nil)", string(buf[:n]), err, "ok")
-		}
+			go func() { _, _ = pw.Write([]byte("ok")) }()
+			var buf [8]byte
+			n, err := rp.Read(buf[:])
+			if err != nil || string(buf[:n]) != "ok" {
+				t.Fatalf("Read = (%q, %v), want (%q, nil)", string(buf[:n]), err, "ok")
+			}
+		})
 	})
 
 	t.Run("close_cancels_pending_timer", func(t *testing.T) {
 		t.Parallel()
-		pr, pw := io.Pipe()
-		defer pw.Close()
-		rd := &noDeadlineReader{PipeReader: pr}
-		rp := &relayPipe{br: bufio.NewReader(rd), w: nopWriteCloser{}, rd: rd}
+		synctest.Test(t, func(t *testing.T) {
+			pr, pw := io.Pipe()
+			defer pw.Close()
+			rd := &noDeadlineReader{PipeReader: pr}
+			rp := &relayPipe{br: bufio.NewReader(rd), w: nopWriteCloser{}, rd: rd}
 
-		if err := rp.SetReadDeadline(time.Now().Add(40 * time.Millisecond)); err != nil {
-			t.Fatalf("SetReadDeadline: %v", err)
-		}
-		if err := rp.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
-		}
+			if err := rp.SetReadDeadline(time.Now().Add(40 * time.Millisecond)); err != nil {
+				t.Fatalf("SetReadDeadline: %v", err)
+			}
+			if err := rp.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
 
-		time.Sleep(80 * time.Millisecond)
-		if rp.readTimedOut.Load() {
-			t.Fatal("fallback timer fired after Close()")
-		}
+			time.Sleep(80 * time.Millisecond)
+			synctest.Wait()
+			if rp.readTimedOut.Load() {
+				t.Fatal("fallback timer fired after Close()")
+			}
+		})
 	})
 }

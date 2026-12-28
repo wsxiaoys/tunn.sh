@@ -13,6 +13,7 @@ import (
 )
 
 func TestRunFailsWhenFixedDirectPortOccupied(t *testing.T) {
+	t.Parallel()
 	holder, err := net.ListenPacket("udp", ":0")
 	if err != nil {
 		t.Fatalf("holder udp :0: %v", err)

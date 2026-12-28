@@ -43,6 +43,7 @@ func (c *countingConn) Write(p []byte) (int, error) {
 
 func (c *countingConn) Close() error { return nil }
 
+// Not parallel: calls testing.AllocsPerRun.
 func TestWriteLoopDataFrameFramingAndZeroPerFrameAllocs(t *testing.T) {
 	// Verify wire framing correctness across multiple chunks including >maxDataChunk.
 	sid, err := newSID()

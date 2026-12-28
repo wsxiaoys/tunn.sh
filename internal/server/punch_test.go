@@ -113,6 +113,7 @@ func TestPunchSameEdge(t *testing.T) {
 // A caller on one edge punches a node another edge holds: the punch stream is
 // spliced through the inter-edge path, and the node's answer still comes back.
 func TestPunchCrossEdge(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	addrA, addrB := freeEdgeAddr(t), freeEdgeAddr(t)
 	a, b := newRedisServer(t, mr, addrA), newRedisServer(t, mr, addrB)
@@ -256,6 +257,7 @@ func TestPunchTimeoutCleanup(t *testing.T) {
 }
 
 func TestSignalPunchAbortsOnContextCancel(t *testing.T) {
+	t.Parallel()
 	s, room, adminPK := punchServer(t)
 	s.metrics = metrics.New("")
 	gpuKey := testKey(t)
@@ -268,6 +270,7 @@ func TestSignalPunchAbortsOnContextCancel(t *testing.T) {
 		HostKey:  fakeNodeHostKey,
 	})
 
+	streamAccepted := make(chan struct{})
 	streamClosed := make(chan struct{})
 	go func() {
 		defer close(streamClosed)
@@ -279,6 +282,7 @@ func TestSignalPunchAbortsOnContextCancel(t *testing.T) {
 			st.Close()
 			return
 		}
+		close(streamAccepted)
 		_, _ = io.Copy(io.Discard, st) // stall until server closes stream on ctx cancel
 	}()
 	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room)) == 1 })
@@ -292,7 +296,12 @@ func TestSignalPunchAbortsOnContextCancel(t *testing.T) {
 			ID: 1, Op: proto.SignalOpPunch, Target: "gpu", Payload: payload,
 		})
 	}()
-	time.Sleep(40 * time.Millisecond)
+	select {
+	case <-streamAccepted:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("node never received punch stream")
+	}
 	cancel()
 
 	select {

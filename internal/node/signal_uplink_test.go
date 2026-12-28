@@ -43,7 +43,7 @@ func TestSignalOpenerDisconnectedAndNil(t *testing.T) {
 	}
 }
 
-func startFakeHandshake(t *testing.T, opener *SignalOpener, welcomeSignalStream bool) (*yamux.Session, <-chan error) {
+func startFakeHandshake(t *testing.T, opener *SignalOpener, welcomeSignalStream bool) (*yamux.Session, *innerServer, <-chan error) {
 	t.Helper()
 	clientConn, serverConn := net.Pipe()
 	clientSess, err := yamux.Client(clientConn, yamuxcfg.Config())
@@ -109,16 +109,19 @@ func startFakeHandshake(t *testing.T, opener *SignalOpener, welcomeSignalStream 
 		t.Fatalf("server send welcome: %v", err)
 	}
 
-	return serverSess, hsDone
+	return serverSess, srv, hsDone
 }
 
 func TestSignalOpenerWelcomeDisabled(t *testing.T) {
 	t.Parallel()
 	opener := NewSignalOpener()
-	serverSess, hsDone := startFakeHandshake(t, opener, false)
+	serverSess, srv, hsDone := startFakeHandshake(t, opener, false)
 
-	// Give handshake a moment to process welcome and enter accept loop.
-	time.Sleep(50 * time.Millisecond)
+	// Wait until handshake has processed TypeWelcome (setRoom runs right after SignalOpener update).
+	eventually(t, 3*time.Second, "handshake processed welcome", func() bool {
+		_, room, _ := srv.callerIdentity("")
+		return room == "test-room"
+	})
 	if opener.Available() {
 		t.Fatal("Available() = true when welcome.SignalStream == false, want false")
 	}
@@ -137,16 +140,10 @@ func TestSignalOpenerWelcomeDisabled(t *testing.T) {
 func TestSignalOpenerWelcomeEnabledRoundTripAndTeardown(t *testing.T) {
 	t.Parallel()
 	opener := NewSignalOpener()
-	serverSess, hsDone := startFakeHandshake(t, opener, true)
+	serverSess, _, hsDone := startFakeHandshake(t, opener, true)
 
 	// Wait until handshake registers the live session on opener.
-	deadline := time.Now().Add(3 * time.Second)
-	for !opener.Available() {
-		if time.Now().After(deadline) {
-			t.Fatal("SignalOpener did not become available after welcome.SignalStream == true")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	eventually(t, 3*time.Second, "SignalOpener available after welcome.SignalStream == true", opener.Available)
 
 	// Fake server accepts the client-opened StreamSignal stream, validates the
 	// header, and echoes one SignalResp.
@@ -226,15 +223,9 @@ func TestSignalOpenerWelcomeEnabledRoundTripAndTeardown(t *testing.T) {
 func TestSignalOpenerCancelAfterOpenDoesNotCloseStream(t *testing.T) {
 	t.Parallel()
 	opener := NewSignalOpener()
-	serverSess, _ := startFakeHandshake(t, opener, true)
+	serverSess, _, _ := startFakeHandshake(t, opener, true)
 
-	deadline := time.Now().Add(3 * time.Second)
-	for !opener.Available() {
-		if time.Now().After(deadline) {
-			t.Fatal("SignalOpener did not become available")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	eventually(t, 3*time.Second, "SignalOpener available", opener.Available)
 
 	const iters = 50
 	serverErr := make(chan error, 1)

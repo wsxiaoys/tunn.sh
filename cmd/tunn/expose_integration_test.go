@@ -32,6 +32,7 @@ import (
 // reconnect takeover on simulated netmon wake (no 30s conflict stall), and
 // verifies clean route unregistration on Remove.
 func TestExposeSupervisorRealOpenSSHIntegration(t *testing.T) {
+	t.Parallel()
 	sshPath, err := exec.LookPath("ssh")
 	if err != nil {
 		t.Skip("ssh binary not found on PATH")
@@ -196,14 +197,10 @@ func TestExposeSupervisorRealOpenSSHIntegration(t *testing.T) {
 	reconnectStart := time.Now()
 	netCh <- netmon.Change{Reason: netmon.ReasonWake}
 
-	deadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) {
+	waitForCond(t, 8*time.Second, "expose app reconnected", func() bool {
 		cur, exists := sup.Get("app")
-		if exists && cur.State == exposeStateConnected && cur.Restarts >= 1 && cur.URL == wantURL {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+		return exists && cur.State == exposeStateConnected && cur.Restarts >= 1 && cur.URL == wantURL
+	})
 	cur, _ := sup.Get("app")
 	if cur.State != exposeStateConnected || cur.Restarts < 1 || cur.URL != wantURL {
 		t.Fatalf("after netmon wake reconnect: %+v (took %v)\nlogs:\n%s", cur, time.Since(reconnectStart), logBuf.String())
@@ -223,13 +220,9 @@ func TestExposeSupervisorRealOpenSSHIntegration(t *testing.T) {
 		t.Fatal("Remove(app) = false, want true")
 	}
 
-	unregDeadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(unregDeadline) {
-		if srv.Expose.Count() == 0 {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	waitForCond(t, 5*time.Second, "server Expose.Count() == 0", func() bool {
+		return srv.Expose.Count() == 0
+	})
 	if srv.Expose.Count() != 0 {
 		t.Fatalf("server Expose.Count() = %d after Remove, want 0", srv.Expose.Count())
 	}

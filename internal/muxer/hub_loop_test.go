@@ -66,6 +66,7 @@ func TestCloseStopsActiveHubs(t *testing.T) {
 // a sync drain is in progress stops draining immediately instead of processing
 // all 512 buffered events against a dead connection.
 func TestHubEventLoopStopsDrainingOnConnDone(t *testing.T) {
+	t.Parallel()
 	loop := newHubEventLoop[int]()
 	connDone := make(chan struct{})
 
@@ -128,6 +129,7 @@ func TestHubEventLoopStopsDrainingOnConnDone(t *testing.T) {
 // rexHub cancels the control connection's lifecycle context immediately and
 // exits promptly even when refresh-triggering events are queued.
 func TestRexHubCloseCancelsConnContextAndExitsPromptly(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 

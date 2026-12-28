@@ -213,6 +213,7 @@ func memLogLines(raw string) []string {
 }
 
 func TestSessionPeriodicAndCloseMemLog(t *testing.T) {
+	t.Parallel()
 	logBuf := newSyncBuffer()
 	sess, err := Start(Config{
 		Device:         newMockDevice(),
@@ -260,6 +261,7 @@ func TestSessionPeriodicAndCloseMemLog(t *testing.T) {
 }
 
 func TestSessionDisabledPeriodicMemLogStillLogsOnClose(t *testing.T) {
+	t.Parallel()
 	logBuf := newSyncBuffer()
 	sess, err := Start(Config{
 		Device:         newMockDevice(),
@@ -330,6 +332,7 @@ func (w *toggleLogWriter) Write(p []byte) (int, error) {
 }
 
 func TestSessionMemLogRespectsEnabledWriter(t *testing.T) {
+	t.Parallel()
 	// 1. Disabled for entire lifetime: no periodic or Close watermark logs.
 	disabledLog := newToggleLogWriter()
 	sess1, err := Start(Config{
@@ -381,6 +384,7 @@ func TestSessionMemLogRespectsEnabledWriter(t *testing.T) {
 }
 
 func TestSessionOpenClientConfigAndLazyEngineHooks(t *testing.T) {
+	t.Parallel()
 	var captured tnet.Config
 	var preEngineResolver *net.Resolver
 	var preEngineErr error
@@ -444,6 +448,7 @@ func TestSessionOpenClientConfigAndLazyEngineHooks(t *testing.T) {
 }
 
 func TestSessionStartOpenClientErrorClosesDevice(t *testing.T) {
+	t.Parallel()
 	dev := newMockDevice()
 	logBuf := &syncBuffer{}
 	wantErr := errors.New("open boom")
@@ -472,6 +477,7 @@ func TestSessionStartOpenClientErrorClosesDevice(t *testing.T) {
 }
 
 func TestSessionStartSetsNodes(t *testing.T) {
+	t.Parallel()
 	fc := &fakeClient{}
 	hk1 := testAuthorizedKey(t)
 	hk2 := testAuthorizedKey(t)
@@ -502,6 +508,7 @@ func TestSessionStartSetsNodes(t *testing.T) {
 }
 
 func TestSessionDialNode(t *testing.T) {
+	t.Parallel()
 	type call struct {
 		network string
 		addr    string
@@ -567,6 +574,7 @@ func TestSessionDialNode(t *testing.T) {
 }
 
 func TestSessionSetExitErrors(t *testing.T) {
+	t.Parallel()
 	fc := &fakeClient{
 		dialExitFn: func(context.Context, exit.ExitNode) (exit.DialResult, error) {
 			return exit.DialResult{Session: stubExitSession{}, PathKind: "direct-wan"}, nil
@@ -599,6 +607,7 @@ func TestSessionSetExitErrors(t *testing.T) {
 }
 
 func TestSessionUpdateNodesClearsExitOnRotationOrRemoval(t *testing.T) {
+	t.Parallel()
 	fc := &fakeClient{
 		dialExitFn: func(context.Context, exit.ExitNode) (exit.DialResult, error) {
 			return exit.DialResult{Session: stubExitSession{}, PathKind: "direct-wan"}, nil
@@ -649,6 +658,7 @@ func TestSessionUpdateNodesClearsExitOnRotationOrRemoval(t *testing.T) {
 }
 
 func TestSessionSetDefaultInterfaceNotifyNetworkChange(t *testing.T) {
+	t.Parallel()
 	fc := &fakeClient{}
 	sess, err := Start(Config{
 		Device:         newMockDevice(),
@@ -679,6 +689,7 @@ func TestSessionSetDefaultInterfaceNotifyNetworkChange(t *testing.T) {
 }
 
 func TestSessionNotifyNetworkChangeResetsClientAndExitKeepingSelection(t *testing.T) {
+	t.Parallel()
 	fc := &fakeClient{
 		dialExitFn: func(context.Context, exit.ExitNode) (exit.DialResult, error) {
 			return exit.DialResult{Session: stubExitSession{}, PathKind: "direct-wan"}, nil
@@ -718,6 +729,7 @@ func TestSessionNotifyNetworkChangeResetsClientAndExitKeepingSelection(t *testin
 }
 
 func TestSessionCloseCallsClientCloseOnce(t *testing.T) {
+	t.Parallel()
 	fc := &fakeClient{}
 	sess, err := Start(Config{
 		Device:         newMockDevice(),
@@ -737,6 +749,7 @@ func TestSessionCloseCallsClientCloseOnce(t *testing.T) {
 }
 
 func TestSessionIdleMemoryRelease(t *testing.T) {
+	t.Parallel()
 	t.Run("triggers_above_threshold_even_when_logging_disabled", func(t *testing.T) {
 		var freeCalls atomic.Int32
 		freed := make(chan struct{}, 1)
@@ -840,6 +853,7 @@ func TestSessionIdleMemoryRelease(t *testing.T) {
 }
 
 func TestSessionRelayHostDirectHostsAndBypassCallback(t *testing.T) {
+	t.Parallel()
 	relayIP := netip.MustParseAddr("198.51.100.22")
 	extRelayIP := netip.MustParseAddr("38.55.96.70")
 	otherIP := netip.MustParseAddr("198.51.100.99")
@@ -907,6 +921,7 @@ func (c *sharedDegradedFakeClient) ExitClientConfig(logw io.Writer, onStatusChan
 }
 
 func TestSessionExitDegradedLedgerAndProtectOverrideWiring(t *testing.T) {
+	t.Parallel()
 	hostKeyLine := testAuthorizedKey(t)
 	shared := exit.NewDegradedRelayTracker(time.Minute)
 	var (

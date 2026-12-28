@@ -2,6 +2,7 @@ package server
 
 import (
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -82,8 +83,8 @@ func TestSSHCloseDuringAuthNoRace(t *testing.T) {
 			defer close(closeDone)
 			_ = s.Close()
 		}()
-		// Give stopAccepting a moment to close listeners before unblocking c2.
-		time.Sleep(500 * time.Microsecond)
+		// Yield so s.Close() enters stopAccepting before unblocking c2.
+		runtime.Gosched()
 		close(allowAuth)
 
 		<-closeDone

@@ -96,6 +96,7 @@ func TestOnRouteIgnoresUpgradeProbe(t *testing.T) {
 // relay and is then upgraded to a direct path reports the relay first, then the
 // upgraded kind, so the UI can move the badge when the swap lands.
 func TestOnRouteFlipsOnBackgroundUpgrade(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	mgr := resume.NewManager(resume.ServerDefaults())
 	defer mgr.Close()
@@ -178,6 +179,7 @@ func TestOnRouteFlipsOnBackgroundUpgrade(t *testing.T) {
 // against the target, OnRoute receives the true end-to-end RTT including the
 // R ↔ target hop.
 func TestOnRoutePeerRelayInitialZeroAndLiveRTT(t *testing.T) {
+	t.Parallel()
 	mgr := resume.NewManager(resume.ServerDefaults())
 	defer mgr.Close()
 	echoAndOwn(mgr, "")
@@ -256,6 +258,7 @@ func TestOnRoutePeerRelayInitialZeroAndLiveRTT(t *testing.T) {
 // subsequent live RTT samples (reportLiveRTT), while switching to direct/relay
 // resets Amp to false.
 func TestOnRoutePeerRelayAmpFlag(t *testing.T) {
+	t.Parallel()
 	mgr := resume.NewManager(resume.ServerDefaults())
 	defer mgr.Close()
 	echoAndOwn(mgr, "")

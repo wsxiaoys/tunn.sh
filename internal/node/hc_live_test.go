@@ -4,8 +4,10 @@ package node
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -44,15 +46,21 @@ func TestHCLiveStreamAndRunProto(t *testing.T) {
 	withEnviron(t, hcEnv)
 	workDir := t.TempDir()
 
+	ready1 := filepath.Join(workDir, "t1.ready")
+	ready2 := filepath.Join(workDir, "t2.ready")
 	t1 := hcLiveRunTerminalCLI(t, hcBin, hcEnv, workDir, []string{
 		"/bin/sh", "-c",
-		`i=1; while [ "$i" -le 40 ]; do printf "SB_LINE_%02d\n" "$i"; i=$((i+1)); done; echo T1_READY; exec /bin/sh`,
+		fmt.Sprintf(`i=1; while [ "$i" -le 40 ]; do printf "SB_LINE_%%02d\n" "$i"; i=$((i+1)); done; echo T1_READY; : > %q; exec /bin/sh`, ready1),
 	})
 	t2 := hcLiveRunTerminalCLI(t, hcBin, hcEnv, workDir, []string{
 		"/bin/sh", "-c",
-		`echo T2_READY; exec /bin/sh`,
+		fmt.Sprintf(`echo T2_READY; : > %q; exec /bin/sh`, ready2),
 	})
-	time.Sleep(300 * time.Millisecond)
+	eventually(t, 3*time.Second, "hc terminals printed ready banners", func() bool {
+		_, err1 := os.Stat(ready1)
+		_, err2 := os.Stat(ready2)
+		return err1 == nil && err2 == nil
+	})
 
 	ch := newFakeSSHChannel()
 	s := &session{

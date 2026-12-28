@@ -431,6 +431,7 @@ func (p *inProcResumePunch) Close() error { return nil }
 // (simulating OpenSSH ProxyCommand exits), verifying every session flushes
 // frameClose so ResumeSessionCount returns to 0 promptly.
 func TestSpliceStdioResumeEndToEndSequentialStdinEOF(t *testing.T) {
+	t.Parallel()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("GenerateKey: %v", err)
@@ -538,12 +539,8 @@ func TestSpliceStdioResumeEndToEndSequentialStdinEOF(t *testing.T) {
 			t.Fatalf("iter %d/%d: node OnStream handler did not exit after stdin EOF", i+1, totalConns)
 		}
 
-		deadline := time.Now().Add(2 * time.Second)
-		for dl.ResumeSessionCount() != 0 && time.Now().Before(deadline) {
-			time.Sleep(5 * time.Millisecond)
-		}
-		if got := dl.ResumeSessionCount(); got != 0 {
-			t.Fatalf("iter %d/%d: ResumeSessionCount = %d after stdin EOF, want 0", i+1, totalConns, got)
-		}
+		waitForCond(t, 2*time.Second, fmt.Sprintf("iter %d/%d ResumeSessionCount == 0", i+1, totalConns), func() bool {
+			return dl.ResumeSessionCount() == 0
+		})
 	}
 }

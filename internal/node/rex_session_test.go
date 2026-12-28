@@ -175,6 +175,7 @@ func TestSessionRunProtoRetargetDuringSource(t *testing.T) {
 // an unlocked drain could observe that gap, take default:, and call finish,
 // dropping the whole live session. The drain must be done under s.mu.
 func TestSessionRunProtoConcurrentSelectNoDrop(t *testing.T) {
+	t.Parallel()
 	src := &fakeProtoSource{}
 	sess, _ := newProtoTestSession(t, "rex attach", 90, 30)
 	go sess.runProto(src)

@@ -10,90 +10,93 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"tunn.sh/internal/x/link"
 )
 
 func TestPacketConnReadWriteAndDeadlines(t *testing.T) {
 	t.Parallel()
-	var (
-		mu      sync.Mutex
-		written []byte
-		dstAddr net.Addr
-	)
-	writeTo := func(p []byte, a net.Addr) (int, error) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			mu      sync.Mutex
+			written []byte
+			dstAddr net.Addr
+		)
+		writeTo := func(p []byte, a net.Addr) (int, error) {
+			mu.Lock()
+			written = append([]byte(nil), p...)
+			dstAddr = a
+			mu.Unlock()
+			return len(p), nil
+		}
+		local := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5555}
+		parentClosed := make(chan struct{})
+		pc := NewPacketConn(writeTo, func() net.Addr { return local }, parentClosed)
+		defer pc.Close()
+
+		relayAP := netip.MustParseAddrPort("198.51.100.10:4433")
+		addr := NewAddr(relayAP, 0x112233)
+
+		// WriteTo prepends 8-byte Geneve header with GeneveProtoQUIC.
+		payload := []byte("hello-quic-packet")
+		n, err := pc.WriteTo(payload, addr)
+		if err != nil || n != len(payload) {
+			t.Fatalf("WriteTo = (%d, %v); want (%d, nil)", n, err, len(payload))
+		}
 		mu.Lock()
-		written = append([]byte(nil), p...)
-		dstAddr = a
+		gotWire := written
+		gotDst := dstAddr
 		mu.Unlock()
-		return len(p), nil
-	}
-	local := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5555}
-	parentClosed := make(chan struct{})
-	pc := NewPacketConn(writeTo, func() net.Addr { return local }, parentClosed)
-	defer pc.Close()
+		et, vni, ok := link.ParseGeneveHeader(gotWire)
+		if !ok || et != link.GeneveProtoQUIC || vni != 0x112233 {
+			t.Fatalf("wire header = (%x, %x, %v)", et, vni, ok)
+		}
+		if !bytes.Equal(gotWire[link.GeneveHeaderLen:], payload) {
+			t.Fatalf("wire payload = %q; want %q", gotWire[link.GeneveHeaderLen:], payload)
+		}
+		if gotDst.String() != "198.51.100.10:4433" {
+			t.Fatalf("dst = %v; want 198.51.100.10:4433", gotDst)
+		}
 
-	relayAP := netip.MustParseAddrPort("198.51.100.10:4433")
-	addr := NewAddr(relayAP, 0x112233)
+		// Deliver and ReadFrom round-trip, verifying payload copy isolation.
+		srcBuf := []byte("incoming-quic")
+		pc.Deliver(0x112233, relayAP, srcBuf)
+		srcBuf[0] = 'X' // mutate caller buffer after Deliver
+		buf := make([]byte, 64)
+		rn, raddr, err := pc.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("ReadFrom: %v", err)
+		}
+		if string(buf[:rn]) != "incoming-quic" {
+			t.Fatalf("ReadFrom data = %q; want %q", buf[:rn], "incoming-quic")
+		}
+		if raddr.String() != addr.String() {
+			t.Fatalf("ReadFrom addr = %v; want %v", raddr, addr)
+		}
 
-	// WriteTo prepends 8-byte Geneve header with GeneveProtoQUIC.
-	payload := []byte("hello-quic-packet")
-	n, err := pc.WriteTo(payload, addr)
-	if err != nil || n != len(payload) {
-		t.Fatalf("WriteTo = (%d, %v); want (%d, nil)", n, err, len(payload))
-	}
-	mu.Lock()
-	gotWire := written
-	gotDst := dstAddr
-	mu.Unlock()
-	et, vni, ok := link.ParseGeneveHeader(gotWire)
-	if !ok || et != link.GeneveProtoQUIC || vni != 0x112233 {
-		t.Fatalf("wire header = (%x, %x, %v)", et, vni, ok)
-	}
-	if !bytes.Equal(gotWire[link.GeneveHeaderLen:], payload) {
-		t.Fatalf("wire payload = %q; want %q", gotWire[link.GeneveHeaderLen:], payload)
-	}
-	if gotDst.String() != "198.51.100.10:4433" {
-		t.Fatalf("dst = %v; want 198.51.100.10:4433", gotDst)
-	}
+		// Read deadline expiry.
+		_ = pc.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+		if _, _, err := pc.ReadFrom(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("ReadFrom after deadline = %v; want os.ErrDeadlineExceeded", err)
+		}
+		_ = pc.SetReadDeadline(time.Time{})
 
-	// Deliver and ReadFrom round-trip, verifying payload copy isolation.
-	srcBuf := []byte("incoming-quic")
-	pc.Deliver(0x112233, relayAP, srcBuf)
-	srcBuf[0] = 'X' // mutate caller buffer after Deliver
-	buf := make([]byte, 64)
-	rn, raddr, err := pc.ReadFrom(buf)
-	if err != nil {
-		t.Fatalf("ReadFrom: %v", err)
-	}
-	if string(buf[:rn]) != "incoming-quic" {
-		t.Fatalf("ReadFrom data = %q; want %q", buf[:rn], "incoming-quic")
-	}
-	if raddr.String() != addr.String() {
-		t.Fatalf("ReadFrom addr = %v; want %v", raddr, addr)
-	}
-
-	// Read deadline expiry.
-	_ = pc.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
-	if _, _, err := pc.ReadFrom(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("ReadFrom after deadline = %v; want os.ErrDeadlineExceeded", err)
-	}
-	_ = pc.SetReadDeadline(time.Time{})
-
-	// Close unblocks blocked ReadFrom with net.ErrClosed.
-	done := make(chan error, 1)
-	go func() {
-		_, _, err := pc.ReadFrom(buf)
-		done <- err
-	}()
-	time.Sleep(15 * time.Millisecond)
-	_ = pc.Close()
-	if err := <-done; !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("ReadFrom after Close = %v; want net.ErrClosed", err)
-	}
-	if _, err := pc.WriteTo(payload, addr); !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("WriteTo after Close = %v; want net.ErrClosed", err)
-	}
+		// Close unblocks blocked ReadFrom with net.ErrClosed.
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := pc.ReadFrom(buf)
+			done <- err
+		}()
+		synctest.Wait()
+		_ = pc.Close()
+		if err := <-done; !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("ReadFrom after Close = %v; want net.ErrClosed", err)
+		}
+		if _, err := pc.WriteTo(payload, addr); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("WriteTo after Close = %v; want net.ErrClosed", err)
+		}
+	})
 }
 
 func TestBinder3WayHandshakeAndLossRetry(t *testing.T) {
@@ -188,58 +191,61 @@ func TestBinder3WayHandshakeAndLossRetry(t *testing.T) {
 
 func TestBinderBindCancelStopsBackgroundRetry(t *testing.T) {
 	t.Parallel()
-	const vni = uint32(0x535353)
-	const tok = "0123456789abcdef0123456789abcdef"
-	relayAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9001}
-	var nonce [link.GeneveNonceLen]byte
-	for i := range nonce {
-		nonce[i] = byte(i + 1)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		const vni = uint32(0x535353)
+		const tok = "0123456789abcdef0123456789abcdef"
+		relayAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9001}
+		var nonce [link.GeneveNonceLen]byte
+		for i := range nonce {
+			nonce[i] = byte(i + 1)
+		}
 
-	var (
-		binder   *Binder
-		ansCount atomic.Int32
-		closedCh = make(chan struct{})
-	)
-	defer close(closedCh)
+		var (
+			binder   *Binder
+			ansCount atomic.Int32
+			closedCh = make(chan struct{})
+		)
+		defer close(closedCh)
 
-	writeTo := func(p []byte, _ net.Addr) (int, error) {
-		et, gotVNI, ok := link.ParseGeneveHeader(p)
-		if !ok || et != link.GeneveProtoControl || gotVNI != vni {
+		writeTo := func(p []byte, _ net.Addr) (int, error) {
+			et, gotVNI, ok := link.ParseGeneveHeader(p)
+			if !ok || et != link.GeneveProtoControl || gotVNI != vni {
+				return len(p), nil
+			}
+			payload := p[link.GeneveHeaderLen:]
+			switch payload[0] {
+			case link.GeneveBindReq:
+				chal := link.EncodeGeneveBindChallenge(vni, nonce)
+				go binder.HandleControl(vni, relayAddr, chal[link.GeneveHeaderLen:])
+			case link.GeneveBindAnswer:
+				// Never send BindAck so only cancel() can stop retryAnswerBG.
+				ansCount.Add(1)
+			}
 			return len(p), nil
 		}
-		payload := p[link.GeneveHeaderLen:]
-		switch payload[0] {
-		case link.GeneveBindReq:
-			chal := link.EncodeGeneveBindChallenge(vni, nonce)
-			go binder.HandleControl(vni, relayAddr, chal[link.GeneveHeaderLen:])
-		case link.GeneveBindAnswer:
-			// Never send BindAck so only cancel() can stop retryAnswerBG.
-			ansCount.Add(1)
+
+		binder = NewBinder(writeTo, closedCh)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		cancelBind, err := binder.BindCancel(ctx, relayAddr, vni, tok, false)
+		if err != nil {
+			t.Fatalf("BindCancel: %v", err)
 		}
-		return len(p), nil
-	}
+		if cancelBind == nil {
+			t.Fatal("BindCancel returned nil cancel func on success")
+		}
+		cancelBind()
+		// Calling cancelBind again must be idempotent.
+		cancelBind()
 
-	binder = NewBinder(writeTo, closedCh)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	cancelBind, err := binder.BindCancel(ctx, relayAddr, vni, tok, false)
-	if err != nil {
-		t.Fatalf("BindCancel: %v", err)
-	}
-	if cancelBind == nil {
-		t.Fatal("BindCancel returned nil cancel func on success")
-	}
-	cancelBind()
-	// Calling cancelBind again must be idempotent.
-	cancelBind()
-
-	afterCancel := ansCount.Load()
-	time.Sleep(180 * time.Millisecond)
-	if got := ansCount.Load(); got != afterCancel {
-		t.Fatalf("BindAnswer retries continued after cancelBind: before=%d after=%d", afterCancel, got)
-	}
+		afterCancel := ansCount.Load()
+		time.Sleep(180 * time.Millisecond)
+		synctest.Wait()
+		if got := ansCount.Load(); got != afterCancel {
+			t.Fatalf("BindAnswer retries continued after cancelBind: before=%d after=%d", afterCancel, got)
+		}
+	})
 }
 
 func TestBinderWaitAckRefreshesChallengeAfterRejection(t *testing.T) {

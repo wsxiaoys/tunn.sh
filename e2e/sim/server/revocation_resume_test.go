@@ -116,30 +116,16 @@ func (s *innerSSHSession) Close() {
 
 func waitTargetAuthorizedKey(t *testing.T, target *simNode, pubStr string, want bool, timeout time.Duration) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for {
-		if target.hasAuthorizedKey(pubStr) == want {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for target authorized key=%v", want)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	simutil.WaitUntil(t, timeout, fmt.Sprintf("target authorized key=%v", want), func() bool {
+		return target.hasAuthorizedKey(pubStr) == want
+	})
 }
 
 func waitResumeSessionCount(t *testing.T, target *simNode, want int, timeout time.Duration) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for {
-		if got := target.ln.ResumeSessionCount(); got == want {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for target ResumeSessionCount=%d (got %d)", want, target.ln.ResumeSessionCount())
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+	simutil.WaitUntil(t, timeout, fmt.Sprintf("target ResumeSessionCount=%d", want), func() bool {
+		return target.ln.ResumeSessionCount() == want
+	})
 }
 
 // ── Test 1: Caller Revocation Across All Transport Paths ────────────────────
@@ -424,31 +410,20 @@ func TestServerSimResumeGraceTTLExpiryAndMultiClientReconnect(t *testing.T) {
 		// reattach within ResumeGraceTTL.
 		outageStart := time.Now()
 		sim.DropNode("target")
-		dropDeadline := time.Now().Add(2 * time.Second)
-		for strings.Count(sim.logBuf.String(), "resume: transport dropped") < numClients {
-			if time.Now().After(dropDeadline) {
-				t.Fatalf("timed out waiting for all %d clients to detach; %s", numClients, diagSummary(time.Since(outageStart)))
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
+		simutil.WaitUntil(t, 2*time.Second, fmt.Sprintf("all %d clients detach", numClients), func() bool {
+			return strings.Count(sim.logBuf.String(), "resume: transport dropped") >= numClients
+		})
 		sim.ReconnectNode("target")
 
-		reattachDeadline := time.Now().Add(reconnectGraceTTL)
-		for {
-			if strings.Count(sim.logBuf.String(), "reattached over ") >= numClients &&
-				target.ln.ResumeSessionCount() == numClients {
-				break
-			}
+		simutil.WaitUntil(t, reconnectGraceTTL, fmt.Sprintf("all %d clients reattach", numClients), func() bool {
 			for _, drv := range drivers {
 				if rerr := drv.ReadErr(); rerr != nil {
 					t.Fatalf("client terminated during reconnect (%v); %s", rerr, diagSummary(time.Since(outageStart)))
 				}
 			}
-			if time.Now().After(reattachDeadline) {
-				t.Fatalf("timed out waiting for all %d clients to reattach; %s", numClients, diagSummary(time.Since(outageStart)))
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
+			return strings.Count(sim.logBuf.String(), "reattached over ") >= numClients &&
+				target.ln.ResumeSessionCount() == numClients
+		})
 		outage := time.Since(outageStart)
 		if outage >= reconnectGraceTTL {
 			t.Fatalf("outage %s exceeded ResumeGraceTTL %s; %s", outage, reconnectGraceTTL, diagSummary(outage))

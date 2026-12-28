@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -382,55 +383,57 @@ func TestNAT64SingleflightDeduplication(t *testing.T) {
 		return netip.Addr{}, false
 	}
 
-	var calls atomic.Int32
-	started := make(chan struct{}, 1)
-	release := make(chan struct{})
-	lookupNetIP = func(ctx context.Context, network, host string) ([]netip.Addr, error) {
-		calls.Add(1)
-		select {
-		case started <- struct{}{}:
-		default:
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		lookupNetIP = func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+			calls.Add(1)
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+				return []netip.Addr{netip.MustParseAddr("64:ff9b::192.0.0.170")}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}
-		select {
-		case <-release:
-			return []netip.Addr{netip.MustParseAddr("64:ff9b::192.0.0.170")}, nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
+
+		// One caller with a short timeout aborts early without canceling the shared probe.
+		shortCtx, shortCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer shortCancel()
+		if _, ok := NAT64(shortCtx); ok {
+			t.Fatal("expected shortCtx NAT64 to return false on timeout")
 		}
-	}
 
-	// One caller with a short timeout aborts early without canceling the shared probe.
-	shortCtx, shortCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer shortCancel()
-	if _, ok := NAT64(shortCtx); ok {
-		t.Fatal("expected shortCtx NAT64 to return false on timeout")
-	}
-
-	const concurrency = 16
-	var wg sync.WaitGroup
-	results := make([]NAT64Prefix, concurrency)
-	oks := make([]bool, concurrency)
-	for i := 0; i < concurrency; i++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			results[idx], oks[idx] = NAT64(context.Background())
-		}(i)
-	}
-
-	<-started
-	time.Sleep(30 * time.Millisecond)
-	close(release)
-	wg.Wait()
-
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("concurrent NAT64 lookups = %d, want 1 (singleflight)", got)
-	}
-	for i := 0; i < concurrency; i++ {
-		if !oks[i] || results[i].String() != "64:ff9b::/96" {
-			t.Fatalf("caller %d got (%s, %v), want (64:ff9b::/96, true)", i, results[i], oks[i])
+		const concurrency = 16
+		var wg sync.WaitGroup
+		results := make([]NAT64Prefix, concurrency)
+		oks := make([]bool, concurrency)
+		for i := 0; i < concurrency; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				results[idx], oks[idx] = NAT64(context.Background())
+			}(i)
 		}
-	}
+
+		<-started
+		synctest.Wait()
+		close(release)
+		wg.Wait()
+
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("concurrent NAT64 lookups = %d, want 1 (singleflight)", got)
+		}
+		for i := 0; i < concurrency; i++ {
+			if !oks[i] || results[i].String() != "64:ff9b::/96" {
+				t.Fatalf("caller %d got (%s, %v), want (64:ff9b::/96, true)", i, results[i], oks[i])
+			}
+		}
+	})
 }
 
 func TestNAT64WarmAndCached(t *testing.T) {
@@ -469,15 +472,21 @@ func TestNAT64WarmAndCached(t *testing.T) {
 	<-done
 
 	// Poll briefly for the cache write immediately after lookup returns.
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+	for {
 		if pfx, ok := NAT64Cached(); ok {
 			if pfx.String() != "64:ff9b::/96" {
 				t.Fatalf("NAT64Cached = %s, want 64:ff9b::/96", pfx)
 			}
 			return
 		}
-		time.Sleep(5 * time.Millisecond)
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			t.Fatal("NAT64Cached did not observe warmed prefix")
+		}
 	}
-	t.Fatal("NAT64Cached did not observe warmed prefix")
 }

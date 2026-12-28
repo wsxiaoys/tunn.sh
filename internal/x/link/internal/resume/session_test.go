@@ -112,6 +112,7 @@ func TestCloseFromClient(t *testing.T) {
 // TestBackpressureAndRevive fills the disconnect buffer, proves the writer
 // blocks, then reconnects and proves delivery resumes and the buffer is trimmed.
 func TestBackpressureAndRevive(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		ccfg := ClientDefaults()
 		ccfg.MaxBackup = 1024

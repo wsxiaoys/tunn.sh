@@ -208,6 +208,7 @@ func (f *staleLeaseFixture) plantStaleLease(t *testing.T, nodeKey string, stream
 }
 
 func TestWakeStaleLeaseInterEdgeSplice(t *testing.T) {
+	t.Parallel()
 	t.Run("direct_tcpip", func(t *testing.T) {
 		var (
 			mu        sync.Mutex
@@ -378,6 +379,7 @@ func TestWakeStaleLeaseInterEdgeSplice(t *testing.T) {
 }
 
 func TestWakeStaleLeaseNonWakeableAnd501(t *testing.T) {
+	t.Parallel()
 	t.Run("no_upstream", func(t *testing.T) {
 		var calls atomic.Int32
 		f := newStaleLeaseFixture(t, "", func(w http.ResponseWriter, r *http.Request) {
@@ -507,6 +509,7 @@ func plantStaleLeaseOn(t *testing.T, mr *miniredis.Miniredis, target *Server, no
 }
 
 func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
+	t.Parallel()
 	newWakerWithStalePresence := func(t *testing.T, handler http.HandlerFunc) (*staleLeaseFixture, *Server) {
 		t.Helper()
 		f := newStaleLeaseFixture(t, "now", nil)

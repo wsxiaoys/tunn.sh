@@ -915,6 +915,7 @@ func TestPortalNotOnDialPath(t *testing.T) {
 // sent from pc to its own address that loops back reports true; silence reports
 // false.
 func TestProbeHairpin(t *testing.T) {
+	t.Parallel()
 	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)

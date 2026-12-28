@@ -9,6 +9,7 @@ import (
 )
 
 func TestHCHubDefaultAttachIDPreservesLastUnit(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -71,6 +72,7 @@ func TestHCHubDefaultAttachIDPreservesLastUnit(t *testing.T) {
 }
 
 func TestRexHubDefaultAttachIDPreservesLastUnit(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 

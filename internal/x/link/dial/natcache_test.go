@@ -198,6 +198,7 @@ func gatherNow(t *testing.T, r *runner) (*link.Candidate, bool) {
 // the caller again advertises the (srflx, srflx-alt) pair. Request counters are
 // the contract — no wall-clock bound.
 func TestNATCacheSymmetricReprobesDualStun(t *testing.T) {
+	t.Parallel()
 	path := newMemCacheStore()
 	primary := startLyingCountingStun(t)
 	secondary := startLyingCountingStun(t)
@@ -233,6 +234,7 @@ func TestNATCacheSymmetricReprobesDualStun(t *testing.T) {
 // A cached "blocked" entry likewise returns (nil, false) with no STUN packets;
 // the zero request counters carry that contract without a wall-clock bound.
 func TestNATCacheBlockedBypassesStun(t *testing.T) {
+	t.Parallel()
 	path := newMemCacheStore()
 	primary := startCountingStun(t, 0)
 	secondary := startCountingStun(t, 0)
@@ -254,6 +256,7 @@ func TestNATCacheBlockedBypassesStun(t *testing.T) {
 // the secondary (whether literal IP, resolvable hostname, or unresolvable
 // hostname), yet still returns the new socket's fresh srflx mapping.
 func TestNATCacheConeHit(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name      string
 		secondary func(t *testing.T) (addr string, srv *countingStun)
@@ -311,6 +314,7 @@ func TestNATCacheConeHit(t *testing.T) {
 // silence (a drop-only blackhole from the client's view), so the test proves
 // "never contacted" from its request counter, with no wall-clock bound.
 func TestNATCachePrimaryOnlySkipsBlackholedSecondary(t *testing.T) {
+	t.Parallel()
 	path := newMemCacheStore()
 	primary := startCountingStun(t, 0)
 	blackhole := startSilentStun(t, 0)
@@ -537,6 +541,7 @@ func TestNatCacheDisabled(t *testing.T) {
 //   - when the probe goes to a silent blackhole and times out, NoHairpin IS
 //     recorded under the network key without clobbering the underlying Class.
 func TestNATCacheHairpinProbe(t *testing.T) {
+	t.Parallel()
 	const key = "fp\x00primary\x00secondary"
 
 	t.Run("hairpins does not record hairpin", func(t *testing.T) {
@@ -587,6 +592,7 @@ func TestNATCacheHairpinProbe(t *testing.T) {
 // srflx candidates while keeping different-public-IPv4 srflx, IPv6 srflx, and
 // LAN host candidates.
 func TestNATCacheHairpinHitAndFilter(t *testing.T) {
+	t.Parallel()
 	path := newMemCacheStore()
 	primary := startCountingStun(t, 0)
 	secondary := startCountingStun(t, 0)
@@ -641,6 +647,7 @@ func TestNATCacheHairpinHitAndFilter(t *testing.T) {
 // cached as natCacheCone, or subsequent dials would skip the secondaries and
 // probe only the silent primary forever.
 func TestNATCacheSkipsUnusableConeWithoutPrimaryMapping(t *testing.T) {
+	t.Parallel()
 	path := newMemCacheStore()
 	primary := startSilentStun(t, 0)
 	sec1 := startCountingStun(t, 0)
@@ -721,6 +728,7 @@ func startMappedStun(t *testing.T, mapped netip.AddrPort) *net.UDPAddr {
 // silent-primary cone gather does not trigger probeAndCacheHairpin and that
 // markNoHairpin never resurrects an expired natCacheCone entry on disk.
 func TestNATCacheSilentPrimaryDoesNotResurrectExpiredCone(t *testing.T) {
+	t.Parallel()
 	path := newMemCacheStore()
 	cache := &natCache{store: path}
 
@@ -774,6 +782,7 @@ func TestNATCacheSilentPrimaryDoesNotResurrectExpiredCone(t *testing.T) {
 }
 
 func TestNatCandidateSilentPrimaryConsensus(t *testing.T) {
+	t.Parallel()
 	a := netip.MustParseAddrPort("203.0.113.5:50000")
 	b := netip.MustParseAddrPort("203.0.113.5:50001")
 	far := netip.MustParseAddrPort("198.51.100.9:50000")
@@ -811,6 +820,7 @@ func TestNatCandidateSilentPrimaryConsensus(t *testing.T) {
 // probe secondaries AND set r.noHairpin = true, and cacheClass preserves
 // NoHairpin when refreshing the split entry.
 func TestNATCacheSplitPreservedWithNoHairpin(t *testing.T) {
+	t.Parallel()
 	path := newMemCacheStore()
 	cache := &natCache{store: path}
 	primary := startCountingStun(t, 0)
@@ -1095,6 +1105,7 @@ func TestNATCacheDoesNotPoisonBlockedOnStunTimeout(t *testing.T) {
 // natCacheBlocked) and recovers cleanly once the short TTL expires or the
 // interface fingerprint changes.
 func TestGatherStunRecoversAfterTransientTimeout(t *testing.T) {
+	t.Parallel()
 	path := newMemCacheStore()
 
 	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -1161,6 +1172,7 @@ func TestGatherStunRecoversAfterTransientTimeout(t *testing.T) {
 // so repeat dials skip IPv6 STUN (avoiding v6StunGrace/v6CacheStunTimeout
 // stalls) until natCacheV6FailTTL expires.
 func TestNATCacheV6FailureCachedShortTTL(t *testing.T) {
+	t.Parallel()
 	// Listen on dual-stack/IPv6 loopback to simulate a blackholed IPv6 STUN server.
 	v6Sink, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
 	if err != nil {

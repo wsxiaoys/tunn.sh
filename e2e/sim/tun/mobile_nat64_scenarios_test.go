@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"tunn.sh/e2e/sim/simutil"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/exitroute"
 	"tunn.sh/internal/tun"
@@ -63,39 +65,20 @@ func TestTunSimIPv6OnlyNAT64(t *testing.T) {
 
 	assertTunNAT64Traffic := func(stage string) {
 		t.Helper()
-		deadline := time.Now().Add(10 * time.Second)
-		var lastErr error
-		for {
+		simutil.WaitUntil(t, 10*time.Second, stage+" TUN DNS+TCP+UDP over NAT64", func() bool {
 			tctx, tcancel := context.WithTimeout(ctx, 2*time.Second)
+			defer tcancel()
 			fakeIP, err := sim.clientStack.QueryDNSA(tctx, publicEchoHost)
-			if err == nil && !tun.DefaultFakeIPPrefix.Contains(fakeIP) {
-				err = fmt.Errorf("expected Fake-IP, got %v", fakeIP)
+			if err != nil || !tun.DefaultFakeIPPrefix.Contains(fakeIP) {
+				return false
 			}
-			if err == nil {
-				var gotTCP string
-				gotTCP, err = sim.tunEchoTCP(tctx, fakeIP, echoPort, "tcp-"+stage)
-				if err == nil && gotTCP != "exit-a:tcp-"+stage {
-					err = fmt.Errorf("tcp echo = %q, want %q", gotTCP, "exit-a:tcp-"+stage)
-				}
+			gotTCP, err := sim.tunEchoTCP(tctx, fakeIP, echoPort, "tcp-"+stage)
+			if err != nil || gotTCP != "exit-a:tcp-"+stage {
+				return false
 			}
-			if err == nil {
-				var gotUDP string
-				gotUDP, err = sim.tunEchoUDP(tctx, fakeIP, echoPort, "udp-"+stage)
-				if err == nil && gotUDP != "exit-a:udp-"+stage {
-					err = fmt.Errorf("udp echo = %q, want %q", gotUDP, "exit-a:udp-"+stage)
-				}
-			}
-			tcancel()
-			if err == nil {
-				return
-			}
-			lastErr = err
-			if time.Now().After(deadline) {
-				t.Fatalf("%s: TUN DNS+TCP+UDP over NAT64 did not succeed within 10s: err=%v status=%q",
-					stage, lastErr, sim.client.Status())
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
+			gotUDP, err := sim.tunEchoUDP(tctx, fakeIP, echoPort, "udp-"+stage)
+			return err == nil && gotUDP == "exit-a:udp-"+stage
+		})
 	}
 
 	assertTunNAT64Traffic("pre-roam")
@@ -127,18 +110,10 @@ func TestTunSimIPv6OnlyNAT64(t *testing.T) {
 
 	// Verify clean shutdown reaps all server-side and engine sessions.
 	sim.Close()
-	reapDeadline := time.Now().Add(5 * time.Second)
-	for {
-		a := sim.exitA.Srv.ActiveUDPSessions()
+	simutil.WaitUntil(t, 5*time.Second, "all sessions reaped after Close", func() bool {
 		engStats := sim.eng.Stats()
-		if a == 0 && engStats.ActiveUDP == 0 && engStats.ActiveTCP == 0 {
-			break
-		}
-		if time.Now().After(reapDeadline) {
-			t.Fatalf("leaked sessions after Close: exitA_udp=%d eng=%+v", a, engStats)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		return sim.exitA.Srv.ActiveUDPSessions() == 0 && engStats.ActiveUDP == 0 && engStats.ActiveTCP == 0
+	})
 }
 
 // TestTunSimMobileSleepWakeStorm runs continuous background TUN DNS + TCP +
@@ -163,6 +138,7 @@ func TestTunSimMobileSleepWakeStorm(t *testing.T) {
 	// Continuous background TUN DNS + TCP + UDP traffic.
 	bgCtx, bgCancel := context.WithCancel(ctx)
 	var bgWG sync.WaitGroup
+	var bgIters atomic.Int32
 	bgWG.Add(1)
 	go func() {
 		defer bgWG.Done()
@@ -189,10 +165,11 @@ func TestTunSimMobileSleepWakeStorm(t *testing.T) {
 				_, _ = sim.tunEchoUDP(bctx, ip, udpPort, fmt.Sprintf("wake-bg-udp-%d", i))
 			}
 			bcancel()
+			bgIters.Add(1)
 			select {
 			case <-bgCtx.Done():
 				return
-			case <-time.After(25 * time.Millisecond):
+			case <-time.After(10 * time.Millisecond):
 			}
 		}
 	}()
@@ -209,7 +186,10 @@ func TestTunSimMobileSleepWakeStorm(t *testing.T) {
 	}
 
 	for cycle := 0; cycle < len(policies); cycle++ {
-		time.Sleep(60 * time.Millisecond)
+		before := bgIters.Load()
+		simutil.WaitUntil(t, 3*time.Second, fmt.Sprintf("bg traffic before cycle %d", cycle+1), func() bool {
+			return bgIters.Load() > before
+		})
 		sim.ReclaimClientUDPSockets()
 		sim.client.Reset()
 		sim.dialer.ClearDegraded()
@@ -219,7 +199,10 @@ func TestTunSimMobileSleepWakeStorm(t *testing.T) {
 		if q, leaked := sim.upstreamDNS.HasTunnQuery(); leaked {
 			t.Fatalf("cycle %d: leaked .tunn query %q to upstream DNS", cycle+1, q)
 		}
-		time.Sleep(80 * time.Millisecond)
+		after := bgIters.Load()
+		simutil.WaitUntil(t, 3*time.Second, fmt.Sprintf("bg traffic after cycle %d", cycle+1), func() bool {
+			return bgIters.Load() > after
+		})
 	}
 
 	// Stop background traffic and verify clean post-wake convergence under ModeAll.
@@ -227,39 +210,20 @@ func TestTunSimMobileSleepWakeStorm(t *testing.T) {
 	bgWG.Wait()
 	sim.eng.SetRoutePolicy(exitroute.Policy{Mode: exitroute.ModeAll})
 
-	deadline := time.Now().Add(10 * time.Second)
-	var lastErr error
-	for {
+	simutil.WaitUntil(t, 10*time.Second, "post-wake convergence", func() bool {
 		cctx, ccancel := context.WithTimeout(ctx, 2*time.Second)
+		defer ccancel()
 		fakeIP, err := sim.clientStack.QueryDNSA(cctx, publicEchoHost)
-		if err == nil && !tun.DefaultFakeIPPrefix.Contains(fakeIP) {
-			err = fmt.Errorf("expected Fake-IP, got %v", fakeIP)
+		if err != nil || !tun.DefaultFakeIPPrefix.Contains(fakeIP) {
+			return false
 		}
-		if err == nil {
-			var gotTCP string
-			gotTCP, err = sim.tunEchoTCP(cctx, fakeIP, echoPort, "post-wake-tcp")
-			if err == nil && gotTCP != "exit-a:post-wake-tcp" {
-				err = fmt.Errorf("tcp echo = %q, want %q", gotTCP, "exit-a:post-wake-tcp")
-			}
+		gotTCP, err := sim.tunEchoTCP(cctx, fakeIP, echoPort, "post-wake-tcp")
+		if err != nil || gotTCP != "exit-a:post-wake-tcp" {
+			return false
 		}
-		if err == nil {
-			var gotUDP string
-			gotUDP, err = sim.tunEchoUDP(cctx, fakeIP, echoPort, "post-wake-udp")
-			if err == nil && gotUDP != "exit-a:post-wake-udp" {
-				err = fmt.Errorf("udp echo = %q, want %q", gotUDP, "exit-a:post-wake-udp")
-			}
-		}
-		ccancel()
-		if err == nil {
-			break
-		}
-		lastErr = err
-		if time.Now().After(deadline) {
-			t.Fatalf("failed to converge after 4 sleep/wake cycles: err=%v status=%q",
-				lastErr, sim.client.Status())
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+		gotUDP, err := sim.tunEchoUDP(cctx, fakeIP, echoPort, "post-wake-udp")
+		return err == nil && gotUDP == "exit-a:post-wake-udp"
+	})
 
 	sim.osRouter.AssertNoLoops(t, "final")
 	if q, leaked := sim.upstreamDNS.HasTunnQuery(); leaked {
@@ -272,16 +236,8 @@ func TestTunSimMobileSleepWakeStorm(t *testing.T) {
 	if elapsed := time.Since(closeStart); elapsed > 5*time.Second {
 		t.Fatalf("sim.Close() took %s, want <= 5s", elapsed)
 	}
-	reapDeadline := time.Now().Add(5 * time.Second)
-	for {
-		a := sim.exitA.Srv.ActiveUDPSessions()
+	simutil.WaitUntil(t, 5*time.Second, "all sessions reaped after Close", func() bool {
 		engStats := sim.eng.Stats()
-		if a == 0 && engStats.ActiveUDP == 0 && engStats.ActiveTCP == 0 {
-			break
-		}
-		if time.Now().After(reapDeadline) {
-			t.Fatalf("leaked sessions after Close: exitA_udp=%d eng=%+v", a, engStats)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		return sim.exitA.Srv.ActiveUDPSessions() == 0 && engStats.ActiveUDP == 0 && engStats.ActiveTCP == 0
+	})
 }

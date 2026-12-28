@@ -8,6 +8,7 @@ import "testing"
 // calling C exports with nil *C.char pointers returns cleanly instead of
 // dereferencing NULL.
 func TestCGoStringAndExportsAcceptNil(t *testing.T) {
+	t.Parallel()
 	if got := cGoString(nil); got != "" {
 		t.Fatalf("cGoString(nil) = %q, want empty string", got)
 	}

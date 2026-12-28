@@ -341,16 +341,10 @@ func TestLearnPeerOptsCapsStunWaitAheadOfPunchReq(t *testing.T) {
 	// natCacheStunTimeout.
 	cacheKey := natCacheKeyForLegs("fp-cap-stun", addr, nil)
 	cache := &natCache{store: store}
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		if e, ok := cache.get(cacheKey, time.Now()); ok && e.Class == natCacheStunTimeout {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for background gatherStunClass to cache natCacheStunTimeout")
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+	eventually(t, 2*time.Second, "background gatherStunClass caches natCacheStunTimeout", func() bool {
+		e, ok := cache.get(cacheKey, time.Now())
+		return ok && e.Class == natCacheStunTimeout
+	})
 
 	// Next dial on the same network hits natCacheStunTimeout and sends PunchReq
 	// immediately (<50ms) with zero additional STUN packets.
@@ -469,8 +463,13 @@ func TestLearnPeerOptsDoesNotBlockMDNSBehindStun(t *testing.T) {
 	r.cfg.mdnsTransports = []mdns.Transport{hub.Join()}
 	stopPunch := make(chan struct{})
 	t.Cleanup(func() { close(stopPunch) })
+	punchStarted := make(chan struct{}, 1)
 	r.transport = &stubRelayTransport{
 		StartPunchFn: func(punchCtx context.Context) (link.RelayPunch, error) {
+			select {
+			case punchStarted <- struct{}{}:
+			default:
+			}
 			// Return immediately so learnPeerOpts enters the STUN wait with mdnsCh active.
 			return &funcRelayPunch{
 				exchange: func(link.PunchReq) (link.PunchResp, error) {
@@ -486,9 +485,9 @@ func TestLearnPeerOptsDoesNotBlockMDNSBehindStun(t *testing.T) {
 	}
 	r.token = newToken()
 
-	// Start advertising the mDNS peer shortly after learnPeerOpts enters the STUN wait.
+	// Start advertising the mDNS peer once learnPeerOpts enters the STUN wait.
 	go func() {
-		time.Sleep(20 * time.Millisecond)
+		<-punchStarted
 		startMDNSNodeSim(t, hub, room, "workstation-a")
 	}()
 

@@ -23,6 +23,7 @@ import (
 )
 
 func TestDaemonArgs(t *testing.T) {
+	t.Parallel()
 	got := daemonArgs(Config{Server: "tunn.sh"}, "/cache/tunn")
 	want := []string{"/cache/tunn", "_daemon", "--relay", "tunn.sh"}
 	if !slices.Equal(got, want) {
@@ -359,6 +360,7 @@ func TestInstallDaemonUnchangedUnit(t *testing.T) {
 // startDetached seam (no fake) and confirm the child leads its own session
 // (its session id is its own pid) and completes after the call returns.
 func TestStartDetachedRunsInItsOwnSession(t *testing.T) {
+	t.Parallel()
 	if marker := os.Getenv("TUNN_SID_HELPER_MARKER"); marker != "" {
 		pid := os.Getpid()
 		sid, err := unix.Getsid(0)
@@ -411,6 +413,7 @@ func TestStartDetachedRunsInItsOwnSession(t *testing.T) {
 // up its own process group (as the node's session teardown does); only a child
 // in its own session can still run its command afterwards.
 func TestStartDetachedSurvivesParentExit(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("TUNN_DETACH_HELPER") == "1" {
 		line := "sleep 1; echo alive > " + shQuote(os.Getenv("TUNN_DETACH_MARKER"))
 		if err := startDetached(line); err != nil {
@@ -821,6 +824,7 @@ func TestLockDaemonIsExclusive(t *testing.T) {
 // discriminator is the message, not the exit code: with the lock removed from
 // Run the second dials its /bin/false ssh and reports that instead.
 func TestDaemonRefusesSecondInstance(t *testing.T) {
+	t.Parallel()
 	if role := os.Getenv("TUNN_DAEMON_TEST_ROLE"); role != "" {
 		// role=first holds the lock by blocking in runOnce; role=second must
 		// be refused before it ever starts this ssh.

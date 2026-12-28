@@ -19,6 +19,7 @@ func freeUDPAddr(t *testing.T) string {
 // (or after binding STUN), it rolls back the inter-edge listener, STUN socket,
 // Redis mesh loops/client, and caller sweeper rather than leaking them.
 func TestNewRollbackOnPartialInitError(t *testing.T) {
+	t.Parallel()
 	t.Run("fail_before_server_struct", func(t *testing.T) {
 		mr := miniredis.RunT(t)
 		edgeAddr := freeEdgeAddr(t)
@@ -84,6 +85,7 @@ func TestNewRollbackOnPartialInitError(t *testing.T) {
 // TestServerShutdownStopsBackground verifies that both Drain and Close release
 // listeners and stop background Redis mesh subscriptions cleanly.
 func TestServerShutdownStopsBackground(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		stop func(*Server)

@@ -72,6 +72,7 @@ func TestDaemonDepsResolveAndSingleGOOS(t *testing.T) {
 	}
 }
 
+// Not parallel: mutates package-global appDeps via withAppDeps.
 func TestDefaultExitNodeUsesInjectedLocalName(t *testing.T) {
 	nodes := []exitNodeInfo{
 		{Name: "alpha", Status: "online", Relay: true, NAT: "cone"},

@@ -5,6 +5,7 @@ package node
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -95,7 +96,6 @@ func TestRexLiveSessionPath(t *testing.T) {
 		}
 	}
 
-	time.Sleep(200 * time.Millisecond)
 	_, _ = fmt.Fprint(stdin, "echo tunn-session-rex-ok && stty size\r")
 	waitFor("tunn-session-rex-ok")
 	waitFor("25 88")
@@ -103,9 +103,8 @@ func TestRexLiveSessionPath(t *testing.T) {
 	if err := sess.WindowChange(30, 110); err != nil {
 		t.Fatalf("WindowChange: %v", err)
 	}
-	time.Sleep(150 * time.Millisecond)
-	_, _ = fmt.Fprint(stdin, "stty size\r")
-	waitFor("30 110")
+	_, _ = stdin.Write([]byte("until [ \"$(stty size)\" = \"30 110\" ]; do sleep 0.01; done; printf 'SIZE_%d_%d\\n' 30 110\r"))
+	waitFor("SIZE_30_110")
 }
 
 // TestRexLiveReplayAndSwitch spawns an isolated rex server and verifies that
@@ -118,9 +117,15 @@ func TestRexLiveReplayAndSwitch(t *testing.T) {
 	}
 	sockPath, rexCLI := startDisposableRexServer(t)
 
-	sid, bid1 := muxertest.RexNewSessionCLI(t, rexCLI, "/bin/sh", "-c", `printf '\033[31mBLOCK_ONE_PRIOR\033[0m\r\nready> '; sleep 15`)
-	bid2 := muxertest.RexNewWindowCLI(t, rexCLI, sid, "/bin/sh", "-c", `printf '\033[?1049h\033[2J\033[3;4HBLOCK_TWO_ALT'; sleep 15`)
-	time.Sleep(300 * time.Millisecond)
+	ready1 := filepath.Join(t.TempDir(), "ready1")
+	ready2 := filepath.Join(t.TempDir(), "ready2")
+	sid, bid1 := muxertest.RexNewSessionCLI(t, rexCLI, "/bin/sh", "-c", fmt.Sprintf(`printf '\033[31mBLOCK_ONE_PRIOR\033[0m\r\nready> '; : > %q; sleep 15`, ready1))
+	bid2 := muxertest.RexNewWindowCLI(t, rexCLI, sid, "/bin/sh", "-c", fmt.Sprintf(`printf '\033[?1049h\033[2J\033[3;4HBLOCK_TWO_ALT'; : > %q; sleep 15`, ready2))
+	eventually(t, 3*time.Second, "rex blocks printed initial output", func() bool {
+		_, err1 := os.Stat(ready1)
+		_, err2 := os.Stat(ready2)
+		return err1 == nil && err2 == nil
+	})
 
 	withEnviron(t, []string{"REX_SERVER=unix://" + sockPath})
 	srv := newInnerServer(hostKey(t), "rex attach")
@@ -196,9 +201,15 @@ func TestRexLiveCloseTabKeepsSessionAlive(t *testing.T) {
 	sockPath, rexCLI := startDisposableRexServer(t)
 	withEnviron(t, []string{"REX_SERVER=unix://" + sockPath})
 
-	sid, bid1 := muxertest.RexNewSessionCLI(t, rexCLI, "/bin/sh", "-c", `printf 'LIVE_TAB_ONE\r\n'; sleep 20`)
-	bid2 := muxertest.RexNewWindowCLI(t, rexCLI, sid, "/bin/sh", "-c", `printf 'LIVE_TAB_TWO\r\n'; sleep 20`)
-	time.Sleep(300 * time.Millisecond)
+	ready1 := filepath.Join(t.TempDir(), "ready1")
+	ready2 := filepath.Join(t.TempDir(), "ready2")
+	sid, bid1 := muxertest.RexNewSessionCLI(t, rexCLI, "/bin/sh", "-c", fmt.Sprintf(`printf 'LIVE_TAB_ONE\r\n'; : > %q; sleep 20`, ready1))
+	bid2 := muxertest.RexNewWindowCLI(t, rexCLI, sid, "/bin/sh", "-c", fmt.Sprintf(`printf 'LIVE_TAB_TWO\r\n'; : > %q; sleep 20`, ready2))
+	eventually(t, 3*time.Second, "rex close-tab blocks ready", func() bool {
+		_, err1 := os.Stat(ready1)
+		_, err2 := os.Stat(ready2)
+		return err1 == nil && err2 == nil
+	})
 
 	srv := newInnerServer(hostKey(t), "rex attach")
 	ch := newFakeSSHChannel()

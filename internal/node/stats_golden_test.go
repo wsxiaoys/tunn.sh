@@ -89,6 +89,7 @@ func buildNodeStatsContract() nodeStatsContractDoc {
 }
 
 func TestNodeStatsGolden(t *testing.T) {
+	t.Parallel()
 	doc := buildNodeStatsContract()
 	got, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {

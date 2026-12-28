@@ -20,6 +20,7 @@ import (
 )
 
 func TestHandlePingGetPostAndDedupe(t *testing.T) {
+	t.Parallel()
 	var calls atomic.Int32
 	started := make(chan struct{}, 2)
 	release := make(chan struct{})
@@ -126,6 +127,7 @@ func TestHandlePingGetPostAndDedupe(t *testing.T) {
 }
 
 func TestHandlePingValidationAndErrors(t *testing.T) {
+	t.Parallel()
 	pingFn := func(_ context.Context, _, _ string, _ io.Writer) (ping.PingResult, error) {
 		return ping.PingResult{}, errors.New("target offline")
 	}

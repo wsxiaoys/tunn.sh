@@ -20,6 +20,7 @@ func (noopDialSession) Write([]byte) error { return nil }
 func (noopDialSession) Probe()             {}
 func (noopDialSession) Close() error       { return nil }
 
+// Not parallel: mutates process-global libtunnClient singleton.
 func TestLibtunnClientCanonicalKey(t *testing.T) {
 	t.Cleanup(resetLibtunnClient)
 
@@ -218,6 +219,7 @@ func TestLibtunnClientSharedAcrossEntrypoints(t *testing.T) {
 }
 
 func TestNormalizeRelayIPv6(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		in   string
 		want string

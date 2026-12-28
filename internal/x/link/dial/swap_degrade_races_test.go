@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"io"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -828,7 +829,7 @@ func TestB16EarlyLinkCloseDuringRecoveryAndConcurrentIO(t *testing.T) {
 					writeErrCh <- werr
 					return
 				}
-				time.Sleep(10 * time.Millisecond)
+				runtime.Gosched()
 			}
 			writeErrCh <- nil
 		}()

@@ -159,6 +159,7 @@ func TestLargeCatchup(t *testing.T) {
 // TestGraceTTLExpiry checks that a detached session is reaped after its grace
 // window and that a blocked writer is released.
 func TestGraceTTLExpiry(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		scfg := ServerDefaults()
 		scfg.GraceTTL = 800 * time.Millisecond
@@ -213,6 +214,7 @@ func TestGraceTTLExpiry(t *testing.T) {
 // rather than holding a slot for the full 15m GraceTTL, while an authenticated
 // session (owner attached) survives past the pre-auth window and reattaches.
 func TestPreAuthGraceTTLExpiry(t *testing.T) {
+	t.Parallel()
 	t.Run("unauthenticated_reaped_and_slot_reusable", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			scfg := ServerDefaults()

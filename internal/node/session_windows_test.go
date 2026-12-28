@@ -43,20 +43,27 @@ func (sb *syncBuffer) String() string {
 
 func waitForOutput(t *testing.T, buf *syncBuffer, substr string, timeout time.Duration) string {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
 		clean := stripANSI(buf.String())
 		if strings.Contains(clean, substr) {
 			return clean
 		}
-		time.Sleep(25 * time.Millisecond)
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			clean := stripANSI(buf.String())
+			t.Fatalf("timed out after %v waiting for %q in output:\n%s", timeout, substr, clean)
+			return ""
+		}
 	}
-	clean := stripANSI(buf.String())
-	t.Fatalf("timed out after %v waiting for %q in output:\n%s", timeout, substr, clean)
-	return ""
 }
 
 func TestWindowsConPTYInteractive(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	key := signer(t)
 	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(key.PublicKey()))})
@@ -135,6 +142,7 @@ func TestWindowsConPTYInteractive(t *testing.T) {
 }
 
 func TestWindowsConPTYJobObjectCleansOrphans(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	key := signer(t)
 	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(key.PublicKey()))})
@@ -206,6 +214,7 @@ func TestWindowsConPTYJobObjectCleansOrphans(t *testing.T) {
 }
 
 func TestWindowsExecPowerShell(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	key := signer(t)
 	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(key.PublicKey()))})
@@ -253,6 +262,7 @@ func TestWindowsExecPowerShell(t *testing.T) {
 }
 
 func TestWindowsStatsDisk(t *testing.T) {
+	t.Parallel()
 	pct := diskPercent()
 	if pct < 0 || pct > 100 {
 		t.Fatalf("diskPercent() = %d, want [0, 100]", pct)
@@ -264,6 +274,7 @@ func TestWindowsStatsDisk(t *testing.T) {
 }
 
 func TestWindowsDaemonProcessAlive(t *testing.T) {
+	t.Parallel()
 	if !defaultPIDAlive(os.Getpid()) {
 		t.Fatalf("defaultPIDAlive(self=%d) = false, want true", os.Getpid())
 	}

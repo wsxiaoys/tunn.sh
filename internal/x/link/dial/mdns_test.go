@@ -138,6 +138,7 @@ func startMDNSNodeSim(t *testing.T, hub *mdns.Hub, room, nodeName string) {
 // peercache and a dead (fast-failing) relay discovers the LAN node via mDNS and
 // establishes a direct QUIC link.
 func TestDialMDNSZeroRelayFastFail(t *testing.T) {
+	t.Parallel()
 	runMDNSZeroRelayTest(t, false)
 }
 
@@ -145,6 +146,7 @@ func TestDialMDNSZeroRelayFastFail(t *testing.T) {
 // hangs/blackholes StartPunch, passive mDNS discovery preempts it and
 // establishes a direct QUIC link promptly.
 func TestDialMDNSZeroRelayHangingRelay(t *testing.T) {
+	t.Parallel()
 	runMDNSZeroRelayTest(t, true)
 }
 
