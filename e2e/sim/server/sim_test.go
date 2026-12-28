@@ -1,13 +1,10 @@
 package serversim
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"encoding/binary"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"net"
 	"net/netip"
@@ -21,6 +18,7 @@ import (
 	"github.com/hashicorp/yamux"
 	gossh "golang.org/x/crypto/ssh"
 
+	"tunn.sh/e2e/sim/simutil"
 	"tunn.sh/internal/device/relayssh"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/server"
@@ -94,7 +92,8 @@ func defaultSimOptions(seed int64) simOptions {
 // ── Simulated Node (Real SSH Reverse Tunnel + Real listener.Listener) ───────
 
 type simNode struct {
-	sim        *serverSim
+	ctx        context.Context
+	opts       simOptions
 	name       string
 	isTarget   bool
 	sshSigner  gossh.Signer
@@ -111,11 +110,12 @@ type simNode struct {
 	authFps  map[string]bool
 	sshConns map[*gossh.ServerConn]string
 
-	mu        sync.Mutex
-	online    bool
-	sshClient *gossh.Client
-	yamuxSess *yamux.Session
-	done      chan struct{}
+	mu           sync.Mutex
+	online       bool
+	attachedEdge string
+	sshClient    *gossh.Client
+	yamuxSess    *yamux.Session
+	done         chan struct{}
 }
 
 func (n *simNode) candidates() []link.Candidate {
@@ -124,23 +124,23 @@ func (n *simNode) candidates() []link.Candidate {
 		// with the same public IP so Mesh.PickRelays recognizes directPublic()
 		// even when both caller and target are behind Symmetric NAT.
 		ap := n.ep.PublicAddr()
-		return []link.Candidate{hostCand(ap), srflxCand(ap)}
+		return []link.Candidate{simutil.HostCand(ap), simutil.SrflxCand(ap)}
 	}
-	if !n.sim.opts.directCandidates || n.ep.Kind() == natlab.Symmetric {
+	if !n.opts.directCandidates || n.ep.Kind() == natlab.Symmetric {
 		return nil
 	}
 	ap := n.ep.PublicAddr()
 	if n.ep.Kind() == natlab.Public {
-		return []link.Candidate{hostCand(ap), srflxCand(ap)}
+		return []link.Candidate{simutil.HostCand(ap), simutil.SrflxCand(ap)}
 	}
-	return []link.Candidate{srflxCand(ap)}
+	return []link.Candidate{simutil.SrflxCand(ap)}
 }
 
 func (n *simNode) natClass() string {
 	if !n.isTarget {
 		return "cone"
 	}
-	if !n.sim.opts.directCandidates || n.ep.Kind() == natlab.Symmetric {
+	if !n.opts.directCandidates || n.ep.Kind() == natlab.Symmetric {
 		return "symmetric"
 	}
 	return "cone"
@@ -164,7 +164,7 @@ func (n *simNode) streams() []string {
 	}
 }
 
-func (n *simNode) connect(addr string) error {
+func (n *simNode) connect(edgeName, addr string) error {
 	n.drop()
 
 	cfg := &gossh.ClientConfig{
@@ -175,6 +175,9 @@ func (n *simNode) connect(addr string) error {
 	}
 	cl, err := gossh.Dial("tcp", addr, cfg)
 	if err != nil {
+		if edgeName != "" {
+			return fmt.Errorf("node %s ssh dial %s (%s): %w", n.name, edgeName, addr, err)
+		}
 		return fmt.Errorf("node %s ssh dial: %w", n.name, err)
 	}
 	ch, chReqs, err := cl.OpenChannel("session", nil)
@@ -226,7 +229,9 @@ func (n *simNode) connect(addr string) error {
 		_ = cl.Close()
 		return fmt.Errorf("node %s welcome: msg=%+v err=%v", n.name, w, err)
 	}
-	n.setKeys(w.AuthorizedKeys)
+	if n.opts.innerSSHAuth {
+		n.setKeys(w.AuthorizedKeys)
+	}
 
 	done := make(chan struct{})
 	n.mu.Lock()
@@ -234,6 +239,7 @@ func (n *simNode) connect(addr string) error {
 	n.yamuxSess = sess
 	n.done = done
 	n.online = true
+	n.attachedEdge = edgeName
 	n.mu.Unlock()
 
 	go func() {
@@ -248,7 +254,9 @@ func (n *simNode) connect(addr string) error {
 				}
 				switch m.Type {
 				case proto.TypeKeys:
-					n.setKeys(m.AuthorizedKeys)
+					if n.opts.innerSSHAuth {
+						n.setKeys(m.AuthorizedKeys)
+					}
 				case proto.TypeError:
 					_ = sess.Close()
 					return
@@ -392,7 +400,7 @@ func (n *simNode) serveStream(c net.Conn) {
 	}
 	switch h.Kind {
 	case proto.StreamSSH:
-		if n.isTarget && n.sim.opts.innerSSHAuth {
+		if n.isTarget && n.opts.innerSSHAuth {
 			n.serveInnerSSH(c)
 			return
 		}
@@ -408,7 +416,7 @@ func (n *simNode) serveStream(c net.Conn) {
 			return
 		}
 		_ = c.SetReadDeadline(time.Time{})
-		resp := n.ln.HandlePunch(n.sim.ctx, req)
+		resp := n.ln.HandlePunch(n.ctx, req)
 		if resp.OK && resp.HostKey == "" {
 			resp.HostKey = n.hostPubStr
 		}
@@ -424,7 +432,7 @@ func (n *simNode) serveStream(c net.Conn) {
 			return
 		}
 		_ = c.SetReadDeadline(time.Time{})
-		resp, cleanup := n.ln.HandleRelay(n.sim.ctx, ctrl)
+		resp, cleanup := n.ln.HandleRelay(n.ctx, ctrl)
 		if err := proto.WriteRelayLine(c, resp); err != nil {
 			if cleanup != nil {
 				cleanup()
@@ -471,23 +479,21 @@ func (n *simNode) setMarkedOnline(v bool) {
 	n.mu.Unlock()
 }
 
-// ── Real-Server Control-Plane Simulator ─────────────────────────────────────
+func (n *simNode) currentEdge() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.attachedEdge
+}
 
-type serverSim struct {
+// ── Shared Server/Edge Simulator Core ───────────────────────────────────────
+
+type baseServerSim struct {
 	t      *testing.T
 	opts   simOptions
 	ctx    context.Context
 	cancel context.CancelFunc
 
 	dir         string
-	hostKeyPath string
-	roomsDir    string
-	addr        string
-
-	srvMu sync.Mutex
-	srv   *server.Server
-	srvLn net.Listener
-
 	roomID      string
 	adminSigner gossh.Signer
 	adminPubStr string
@@ -495,156 +501,57 @@ type serverSim struct {
 	wan           *natlab.WAN
 	stunPrimary   netip.AddrPort
 	stunSecondary netip.AddrPort
+	clients       *simutil.ClientPool
 
 	nodes     map[string]*simNode
 	nodeOrder []string
 
 	pool   *relayssh.RelayPool
-	logBuf syncBuffer
+	logBuf simutil.SyncBuffer
 
-	mu              sync.Mutex
-	clientEPs       []*natlab.Endpoint
-	clientPeerImp   map[netip.AddrPort]natlab.Impairment
-	peerToClientImp map[*natlab.Endpoint]natlab.Impairment
-	probeChs        []chan struct{}
-	netChangeSubs   []chan link.NetChange
-	routes          []link.Route
-	linkStates      []bool
-	reconnects      []link.ReconnectStatus
-	routeNotify     chan struct{}
+	mu            sync.Mutex
+	probeChs      []chan struct{}
+	netChangeSubs []chan link.NetChange
+	routes        []link.Route
+	linkStates    []bool
+	reconnects    []link.ReconnectStatus
+	routeNotify   chan struct{}
 }
 
-func newServerSim(t *testing.T, opts simOptions) *serverSim {
+func (b *baseServerSim) initBase(t *testing.T, opts simOptions) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
+	wan := natlab.New(opts.seed)
+	b.t = t
+	b.opts = opts
+	b.ctx = ctx
+	b.cancel = cancel
+	b.dir = t.TempDir()
+	b.wan = wan
+	b.clients = simutil.NewClientPool(wan, simutil.ClientPoolOptions{DefaultLatency: opts.directLatency, NAT: opts.callerNAT})
+	b.nodes = make(map[string]*simNode)
+	b.pool = &relayssh.RelayPool{}
+	b.routeNotify = make(chan struct{}, 128)
+	b.stunPrimary = wan.STUN(netip.AddrFrom4([4]byte{192, 0, 2, 10}))
+	b.stunSecondary = wan.STUN(netip.AddrFrom4([4]byte{192, 0, 2, 11}))
+}
 
-	dir := t.TempDir()
-	s := &serverSim{
-		t:               t,
-		opts:            opts,
-		ctx:             ctx,
-		cancel:          cancel,
-		dir:             dir,
-		hostKeyPath:     filepath.Join(dir, "host_ed25519"),
-		roomsDir:        filepath.Join(dir, "rooms"),
-		wan:             natlab.New(opts.seed),
-		nodes:           make(map[string]*simNode),
-		pool:            &relayssh.RelayPool{},
-		clientPeerImp:   make(map[netip.AddrPort]natlab.Impairment),
-		peerToClientImp: make(map[*natlab.Endpoint]natlab.Impairment),
-		routeNotify:     make(chan struct{}, 128),
-	}
-
-	s.stunPrimary = s.wan.STUN(netip.AddrFrom4([4]byte{192, 0, 2, 10}))
-	s.stunSecondary = s.wan.STUN(netip.AddrFrom4([4]byte{192, 0, 2, 11}))
-
-	// Start real internal/server.Server backed by on-disk RoomsDir so restarts
-	// preserve the room and all node/device identities.
-	srv, ln, addr := s.startServerLocked("127.0.0.1:0")
-	s.srv = srv
-	s.srvLn = ln
-	s.addr = addr
-
-	// Create room with a throwaway Ed25519 admin/caller key.
-	s.adminSigner, s.adminPubStr = mintSSHSigner(t)
-	room, err := s.srv.Mesh.Store.CreateRoom(s.adminPubStr)
-	if err != nil {
-		t.Fatalf("CreateRoom: %v", err)
-	}
-	s.roomID = room.ID
-
-	// Provision and connect target node.
-	targetNode := s.addNode("target", true, opts.targetNAT, opts.directLatency)
-	if err := targetNode.connect(s.addr); err != nil {
-		t.Fatalf("connect target: %v", err)
-	}
-	s.waitNodeOnline("target", true, 5*time.Second)
-
-	// Provision and connect peer-relay nodes (staggered slightly so Since order
-	// is deterministic: peer-relay-1 before peer-relay-2).
-	for i := 0; i < opts.numPeerRelays; i++ {
-		if i > 0 {
-			time.Sleep(5 * time.Millisecond)
-		}
-		name := fmt.Sprintf("peer-relay-%d", i+1)
-		pr := s.addNode(name, false, natlab.Public, opts.peerRelayLatency)
-		if err := pr.connect(s.addr); err != nil {
-			t.Fatalf("connect %s: %v", name, err)
-		}
-		s.waitNodeOnline(name, true, 5*time.Second)
-	}
-
-	s.SetDirectImpairment(natlab.Impairment{Latency: opts.directLatency})
+func (s *baseServerSim) cleanupBase() {
+	s.cancel()
+	_ = s.pool.Close()
 	for _, name := range s.nodeOrder {
-		if name != "target" {
-			s.SetPeerRelayImpairment(name, natlab.Impairment{Latency: opts.peerRelayLatency})
-		}
+		n := s.nodes[name]
+		n.drop()
+		_ = n.ln.Close()
+		_ = n.ep.Close()
 	}
-
-	t.Cleanup(func() {
-		if t.Failed() {
-			t.Logf("serversim logs:\n%s", s.logBuf.String())
-		}
-		cancel()
-		_ = s.pool.Close()
-		for _, name := range s.nodeOrder {
-			n := s.nodes[name]
-			n.drop()
-			_ = n.ln.Close()
-			_ = n.ep.Close()
-		}
-		s.mu.Lock()
-		eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
-		s.mu.Unlock()
-		for _, ep := range eps {
-			_ = ep.Close()
-		}
-		s.srvMu.Lock()
-		if s.srvLn != nil {
-			_ = s.srvLn.Close()
-		}
-		if s.srv != nil {
-			_ = s.srv.Close()
-		}
-		s.srvMu.Unlock()
-	})
-
-	return s
+	s.clients.CloseAll()
 }
 
-func (s *serverSim) startServerLocked(bindAddr string) (*server.Server, net.Listener, string) {
-	s.t.Helper()
-	srv, err := server.New(server.Config{
-		HostKeyPath: s.hostKeyPath,
-		RoomsDir:    s.roomsDir,
-		Public:      "tunn.sh",
-	})
-	if err != nil {
-		s.t.Fatalf("server.New: %v", err)
-	}
-
-	var ln net.Listener
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		ln, err = net.Listen("tcp", bindAddr)
-		if err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			_ = srv.Close()
-			s.t.Fatalf("net.Listen(%s): %v", bindAddr, err)
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-
-	go func() { _ = srv.SSH.Serve(ln) }()
-	return srv, ln, ln.Addr().String()
-}
-
-func (s *serverSim) addNode(name string, isTarget bool, natKind natlab.NATKind, latency time.Duration) *simNode {
+func (s *baseServerSim) addNodeOn(srv *server.Server, name string, isTarget bool, natKind natlab.NATKind, latency time.Duration) *simNode {
 	s.t.Helper()
 	sshSigner, sshPubStr := mintSSHSigner(s.t)
-	if _, err := s.srv.Mesh.AddNode(s.roomID, sshPubStr, name); err != nil {
+	if _, err := srv.Mesh.AddNode(s.roomID, sshPubStr, name); err != nil {
 		s.t.Fatalf("AddNode(%s): %v", name, err)
 	}
 
@@ -696,7 +603,8 @@ func (s *serverSim) addNode(name string, isTarget bool, natKind natlab.NATKind, 
 		s.t.Fatalf("listener.New(%s): %v", name, err)
 	}
 	n = &simNode{
-		sim:        s,
+		ctx:        s.ctx,
+		opts:       s.opts,
 		name:       name,
 		isTarget:   isTarget,
 		sshSigner:  sshSigner,
@@ -732,139 +640,9 @@ func (s *serverSim) addNode(name string, isTarget bool, natKind natlab.NATKind, 
 	return n
 }
 
-func (s *serverSim) isNodeOnline(name string) bool {
-	s.srvMu.Lock()
-	srv := s.srv
-	s.srvMu.Unlock()
-	if srv == nil {
-		return false
-	}
-	for _, info := range srv.Mesh.Online(s.roomID) {
-		if info.Name == name {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *serverSim) waitNodeOnline(name string, want bool, timeout time.Duration) {
-	s.t.Helper()
-	deadline := time.Now().Add(timeout)
-	for {
-		if s.isNodeOnline(name) == want {
-			return
-		}
-		if time.Now().After(deadline) {
-			s.t.Fatalf("timed out waiting for node %q online=%v", name, want)
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-}
-
-// RestartServer cleanly closes the current server.Server, starts a new
-// server.Server on the exact same host:port with the same host key and store,
-// and reconnects all nodes that were marked online.
-func (s *serverSim) RestartServer() {
-	s.t.Helper()
-	var toReconnect []*simNode
-	for _, name := range s.nodeOrder {
-		n := s.nodes[name]
-		if n.isMarkedOnline() {
-			toReconnect = append(toReconnect, n)
-		}
-	}
-
-	for _, n := range toReconnect {
-		n.drop()
-	}
-
-	s.srvMu.Lock()
-	oldLn := s.srvLn
-	oldSrv := s.srv
-	s.srvLn = nil
-	s.srv = nil
-	s.srvMu.Unlock()
-
-	if oldLn != nil {
-		_ = oldLn.Close()
-	}
-	if oldSrv != nil {
-		_ = oldSrv.Close()
-	}
-
-	s.srvMu.Lock()
-	srv, ln, addr := s.startServerLocked(s.addr)
-	s.srv = srv
-	s.srvLn = ln
-	s.addr = addr
-	s.srvMu.Unlock()
-
-	for _, n := range toReconnect {
-		if err := n.connect(s.addr); err != nil {
-			s.t.Fatalf("reconnect %s after server restart: %v", n.name, err)
-		}
-		s.waitNodeOnline(n.name, true, 5*time.Second)
-	}
-}
-
-// DropNode abruptly drops a node's SSH connection to internal/server and waits
-// for real server-side node eviction.
-func (s *serverSim) DropNode(name string) {
-	s.t.Helper()
-	n, ok := s.nodes[name]
-	if !ok {
-		s.t.Fatalf("unknown node %q", name)
-	}
-	n.setMarkedOnline(false)
-	n.drop()
-	s.waitNodeOnline(name, false, 5*time.Second)
-}
-
-// ReconnectNode reconnects a previously dropped node to internal/server and
-// waits until it is online again.
-func (s *serverSim) ReconnectNode(name string) {
-	s.t.Helper()
-	n, ok := s.nodes[name]
-	if !ok {
-		s.t.Fatalf("unknown node %q", name)
-	}
-	if err := n.connect(s.addr); err != nil {
-		s.t.Fatalf("reconnect node %s: %v", name, err)
-	}
-	s.waitNodeOnline(name, true, 5*time.Second)
-}
-
-func (s *serverSim) listenClientUDP(clientName string) func(string, string) (net.PacketConn, error) {
-	return func(_, _ string) (net.PacketConn, error) {
-		s.mu.Lock()
-		id := len(s.clientEPs) + 1
-		ep := s.wan.Add(fmt.Sprintf("%s-%d", clientName, id), s.opts.callerNAT)
-		ep.SetImpairment(natlab.Impairment{Latency: s.opts.directLatency})
-		for peer, imp := range s.clientPeerImp {
-			ep.SetPeerImpairment(peer, imp)
-		}
-		clientAddr := ep.PublicAddr()
-		for peerEP, imp := range s.peerToClientImp {
-			peerEP.SetPeerImpairment(clientAddr, imp)
-		}
-		s.clientEPs = append(s.clientEPs, ep)
-		s.mu.Unlock()
-		return ep, nil
-	}
-}
-
-// DialClient dials "target.tunn" through the real internal/server using a real
-// relayssh.RelayClient and dial.Dial over natlab.WAN as the room admin.
-func (s *serverSim) DialClient(ctx context.Context, name string) (net.Conn, error) {
-	return s.DialClientAs(ctx, name, s.adminSigner, s.pool, nil)
-}
-
-// DialClientAs dials "target.tunn" as the caller identified by signer, using
-// pool for central-relay SSH reuse and invoking onRoute (in addition to the
-// simulator-wide route log) when routes change.
-func (s *serverSim) DialClientAs(ctx context.Context, name string, signer gossh.Signer, pool *relayssh.RelayPool, onRoute func(link.Route)) (net.Conn, error) {
+func (s *baseServerSim) dialClientOnAddr(ctx context.Context, clientName, addr string, signer gossh.Signer, pool *relayssh.RelayPool, onRoute func(link.Route)) (net.Conn, error) {
 	rc := relayssh.NewRelayClient(relayssh.RelayClientConfig{
-		Relay:   s.addr,
+		Relay:   addr,
 		User:    "tunn",
 		Target:  "target.tunn",
 		Signer:  signer,
@@ -878,7 +656,7 @@ func (s *serverSim) DialClientAs(ctx context.Context, name string, signer gossh.
 	s.mu.Unlock()
 
 	return dial.Dial(ctx, dial.Config{
-		Relay:                 s.addr,
+		Relay:                 addr,
 		Target:                "target.tunn",
 		StunPrimary:           s.stunPrimary.String(),
 		StunSecondary:         s.stunSecondary.String(),
@@ -903,9 +681,11 @@ func (s *serverSim) DialClientAs(ctx context.Context, name string, signer gossh.
 		ActiveMigrateTimeout:  s.opts.activeMigrateTimeout,
 		ActiveMigrateCooldown: s.opts.activeMigrateCooldown,
 		CarryoverSwapDelay:    s.opts.carryoverSwapDelay,
-		ListenUDP:             s.listenClientUDP(name),
-		RelayTransport:        rc,
-		Probe:                 probeCh,
+		ListenUDP: func(_, _ string) (net.PacketConn, error) {
+			return s.clients.NewEndpoint(clientName), nil
+		},
+		RelayTransport: rc,
+		Probe:          probeCh,
 		Subscribe: func(subCtx context.Context) (<-chan link.NetChange, func()) {
 			ch := make(chan link.NetChange, 16)
 			s.mu.Lock()
@@ -956,23 +736,15 @@ func (s *serverSim) DialClientAs(ctx context.Context, name string, signer gossh.
 	})
 }
 
-func (s *serverSim) SetDirectImpairment(imp natlab.Impairment) {
+func (s *baseServerSim) SetDirectImpairment(imp natlab.Impairment) {
 	target := s.nodes["target"]
 	if target == nil {
 		return
 	}
-	targetAddr := target.ep.PublicAddr()
-	s.mu.Lock()
-	s.clientPeerImp[targetAddr] = imp
-	s.peerToClientImp[target.ep] = imp
-	for _, ep := range s.clientEPs {
-		ep.SetPeerImpairment(targetAddr, imp)
-		target.ep.SetPeerImpairment(ep.PublicAddr(), imp)
-	}
-	s.mu.Unlock()
+	s.clients.SetPairImpairment(target.ep, imp)
 }
 
-func (s *serverSim) BlackholeDirect(on bool) {
+func (s *baseServerSim) BlackholeDirect(on bool) {
 	if on {
 		s.SetDirectImpairment(natlab.Impairment{LossRate: 1.0})
 	} else {
@@ -980,22 +752,14 @@ func (s *serverSim) BlackholeDirect(on bool) {
 	}
 }
 
-func (s *serverSim) SetPeerRelayImpairment(name string, imp natlab.Impairment) {
+func (s *baseServerSim) SetPeerRelayImpairment(name string, imp natlab.Impairment) {
 	pr := s.nodes[name]
 	if pr == nil {
 		return
 	}
-	prAddr := pr.ep.PublicAddr()
-	target := s.nodes["target"]
-	s.mu.Lock()
-	s.clientPeerImp[prAddr] = imp
-	s.peerToClientImp[pr.ep] = imp
-	for _, ep := range s.clientEPs {
-		ep.SetPeerImpairment(prAddr, imp)
-		pr.ep.SetPeerImpairment(ep.PublicAddr(), imp)
-	}
-	s.mu.Unlock()
-	if target != nil {
+	s.clients.SetPairImpairment(pr.ep, imp)
+	if target := s.nodes["target"]; target != nil {
+		prAddr := pr.ep.PublicAddr()
 		pr.ep.SetPeerImpairment(target.ep.PublicAddr(), imp)
 		target.ep.SetPeerImpairment(prAddr, imp)
 	}
@@ -1003,16 +767,9 @@ func (s *serverSim) SetPeerRelayImpairment(name string, imp natlab.Impairment) {
 
 // Roam simulates a caller network change: rebinds every client UDP endpoint on
 // natlab.WAN, notifies all subscribed dialers, and triggers upgrade probes.
-func (s *serverSim) Roam() {
+func (s *baseServerSim) Roam() {
+	s.clients.RebindSockets()
 	s.mu.Lock()
-	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
-	for _, ep := range eps {
-		ep.Rebind()
-		clientAddr := ep.PublicAddr()
-		for peerEP, imp := range s.peerToClientImp {
-			peerEP.SetPeerImpairment(clientAddr, imp)
-		}
-	}
 	subs := append([]chan link.NetChange(nil), s.netChangeSubs...)
 	probes := append([]chan struct{}(nil), s.probeChs...)
 	s.mu.Unlock()
@@ -1031,13 +788,13 @@ func (s *serverSim) Roam() {
 	}
 }
 
-func (s *serverSim) RouteHistory() []link.Route {
+func (s *baseServerSim) RouteHistory() []link.Route {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Clone(s.routes)
 }
 
-func (s *serverSim) WaitForRoute(timeout time.Duration, afterIdx int, wantKinds ...string) (link.Route, bool) {
+func (s *baseServerSim) WaitForRoute(timeout time.Duration, afterIdx int, wantKinds ...string) (link.Route, bool) {
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	for {
@@ -1058,7 +815,7 @@ func (s *serverSim) WaitForRoute(timeout time.Duration, afterIdx int, wantKinds 
 	}
 }
 
-func (s *serverSim) ActivePeerRelay() string {
+func (s *baseServerSim) ActivePeerRelay() string {
 	stats := s.wan.Stats()
 	bestName := ""
 	var bestPkts uint64
@@ -1081,236 +838,232 @@ func (s *serverSim) ActivePeerRelay() string {
 	return bestName
 }
 
-// ── Bidirectional Byte-Integrity Framed Stream Driver ───────────────────────
+// ── Real-Server Control-Plane Simulator ─────────────────────────────────────
 
-var frameMagic = [4]byte{'T', 'N', 'S', 'V'}
+type serverSim struct {
+	baseServerSim
 
-const (
-	frameHeaderLen  = 4 + 8 + 4 // magic(4) + seq(8) + len(4)
-	frameTrailerLen = 4         // crc32(4)
-)
+	hostKeyPath string
+	roomsDir    string
+	addr        string
 
-func encodeFrame(seq uint64, payload []byte) []byte {
-	buf := make([]byte, frameHeaderLen+len(payload)+frameTrailerLen)
-	copy(buf[0:4], frameMagic[:])
-	binary.BigEndian.PutUint64(buf[4:12], seq)
-	binary.BigEndian.PutUint32(buf[12:16], uint32(len(payload)))
-	copy(buf[16:16+len(payload)], payload)
-	sum := crc32.ChecksumIEEE(buf[0 : 16+len(payload)])
-	binary.BigEndian.PutUint32(buf[16+len(payload):], sum)
-	return buf
+	srvMu sync.Mutex
+	srv   *server.Server
+	srvLn net.Listener
 }
 
-func makeDeterministicPayload(seq uint64, size int) []byte {
-	b := make([]byte, size)
-	x := seq*6364136223846793005 + 1442695040888963407
-	for i := range b {
-		x ^= x << 13
-		x ^= x >> 7
-		x ^= x << 17
-		b[i] = byte(x)
+func newServerSim(t *testing.T, opts simOptions) *serverSim {
+	t.Helper()
+	s := &serverSim{}
+	s.initBase(t, opts)
+	s.hostKeyPath = filepath.Join(s.dir, "host_ed25519")
+	s.roomsDir = filepath.Join(s.dir, "rooms")
+
+	// Start real internal/server.Server backed by on-disk RoomsDir so restarts
+	// preserve the room and all node/device identities.
+	srv, ln, addr := s.startServerLocked("127.0.0.1:0")
+	s.srv = srv
+	s.srvLn = ln
+	s.addr = addr
+
+	// Create room with a throwaway Ed25519 admin/caller key.
+	s.adminSigner, s.adminPubStr = mintSSHSigner(t)
+	room, err := s.srv.Mesh.Store.CreateRoom(s.adminPubStr)
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
 	}
-	return b
-}
+	s.roomID = room.ID
 
-type streamDriver struct {
-	conn net.Conn
-
-	mu           sync.Mutex
-	nextSendSeq  uint64
-	nextRecvSeq  uint64
-	bytesEchoed  uint64
-	lastAckAt    time.Time
-	integrityErr error
-	readErr      error
-	ackNotify    chan struct{}
-
-	stopCh   chan struct{}
-	stopOnce sync.Once
-	wg       sync.WaitGroup
-	started  bool
-	writeMu  sync.Mutex
-}
-
-func newStreamDriver(conn net.Conn) *streamDriver {
-	return &streamDriver{
-		conn:      conn,
-		lastAckAt: time.Now(),
-		ackNotify: make(chan struct{}, 64),
-		stopCh:    make(chan struct{}),
+	// Provision and connect target node.
+	targetNode := s.addNodeOn(s.srv, "target", true, opts.targetNAT, opts.directLatency)
+	if err := targetNode.connect("", s.addr); err != nil {
+		t.Fatalf("connect target: %v", err)
 	}
-}
+	s.waitNodeOnline("target", true, 5*time.Second)
 
-func (d *streamDriver) StartReader() {
-	d.mu.Lock()
-	if d.started {
-		d.mu.Unlock()
-		return
-	}
-	d.started = true
-	d.mu.Unlock()
-
-	d.wg.Add(1)
-	go func() {
-		defer d.wg.Done()
-		hdr := make([]byte, frameHeaderLen)
-		for {
-			if _, err := io.ReadFull(d.conn, hdr); err != nil {
-				d.recordReadErr(err)
-				return
-			}
-			if !bytes.Equal(hdr[0:4], frameMagic[:]) {
-				d.recordIntegrityErr(fmt.Errorf("frame magic mismatch: got %x want %x", hdr[0:4], frameMagic[:]))
-				return
-			}
-			seq := binary.BigEndian.Uint64(hdr[4:12])
-			plen := binary.BigEndian.Uint32(hdr[12:16])
-			if plen > 1<<20 {
-				d.recordIntegrityErr(fmt.Errorf("frame seq=%d implausible payload len=%d", seq, plen))
-				return
-			}
-			body := make([]byte, int(plen)+frameTrailerLen)
-			if _, err := io.ReadFull(d.conn, body); err != nil {
-				d.recordReadErr(err)
-				return
-			}
-			payload := body[:plen]
-			gotCRC := binary.BigEndian.Uint32(body[plen:])
-			h := crc32.NewIEEE()
-			_, _ = h.Write(hdr)
-			_, _ = h.Write(payload)
-			if wantCRC := h.Sum32(); gotCRC != wantCRC {
-				d.recordIntegrityErr(fmt.Errorf("frame seq=%d crc32 mismatch: got %08x want %08x", seq, gotCRC, wantCRC))
-				return
-			}
-
-			d.mu.Lock()
-			wantSeq := d.nextRecvSeq
-			if seq != wantSeq {
-				d.mu.Unlock()
-				d.recordIntegrityErr(fmt.Errorf("frame sequence mismatch: got seq=%d want seq=%d", seq, wantSeq))
-				return
-			}
-			wantPayload := makeDeterministicPayload(seq, int(plen))
-			if !bytes.Equal(payload, wantPayload) {
-				d.mu.Unlock()
-				d.recordIntegrityErr(fmt.Errorf("frame seq=%d payload byte corruption", seq))
-				return
-			}
-			d.nextRecvSeq++
-			d.bytesEchoed += uint64(frameHeaderLen + int(plen) + frameTrailerLen)
-			d.lastAckAt = time.Now()
-			d.mu.Unlock()
-			select {
-			case d.ackNotify <- struct{}{}:
-			default:
-			}
+	// Provision and connect peer-relay nodes (staggered slightly so Since order
+	// is deterministic: peer-relay-1 before peer-relay-2).
+	for i := 0; i < opts.numPeerRelays; i++ {
+		if i > 0 {
+			time.Sleep(5 * time.Millisecond)
 		}
-	}()
-}
-
-func (d *streamDriver) recordIntegrityErr(err error) {
-	d.mu.Lock()
-	if d.integrityErr == nil {
-		d.integrityErr = err
+		name := fmt.Sprintf("peer-relay-%d", i+1)
+		pr := s.addNodeOn(s.srv, name, false, natlab.Public, opts.peerRelayLatency)
+		if err := pr.connect("", s.addr); err != nil {
+			t.Fatalf("connect %s: %v", name, err)
+		}
+		s.waitNodeOnline(name, true, 5*time.Second)
 	}
-	d.mu.Unlock()
-	select {
-	case d.ackNotify <- struct{}{}:
-	default:
-	}
-}
 
-func (d *streamDriver) recordReadErr(err error) {
-	d.mu.Lock()
-	if d.readErr == nil {
-		d.readErr = err
-	}
-	d.mu.Unlock()
-}
-
-func (d *streamDriver) ReadErr() error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.readErr
-}
-
-func (d *streamDriver) IntegrityErr() error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.integrityErr
-}
-
-func (d *streamDriver) Stats() (sent, acked, bytesEchoed uint64, lastAck time.Time) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.nextSendSeq, d.nextRecvSeq, d.bytesEchoed, d.lastAckAt
-}
-
-func (d *streamDriver) SendFrame(payloadSize int) (uint64, error) {
-	d.writeMu.Lock()
-	defer d.writeMu.Unlock()
-	d.mu.Lock()
-	seq := d.nextSendSeq
-	d.nextSendSeq++
-	d.mu.Unlock()
-	frame := encodeFrame(seq, makeDeterministicPayload(seq, payloadSize))
-	_, err := d.conn.Write(frame)
-	return seq, err
-}
-
-func (d *streamDriver) SendBurst(count, payloadSize int, timeout time.Duration) error {
-	d.StartReader()
-	_, startAcked, _, _ := d.Stats()
-	for i := 0; i < count; i++ {
-		if _, err := d.SendFrame(payloadSize); err != nil {
-			return fmt.Errorf("send frame %d: %w", i, err)
+	s.SetDirectImpairment(natlab.Impairment{Latency: opts.directLatency})
+	for _, name := range s.nodeOrder {
+		if name != "target" {
+			s.SetPeerRelayImpairment(name, natlab.Impairment{Latency: opts.peerRelayLatency})
 		}
 	}
-	return d.WaitAcked(startAcked+uint64(count), timeout)
+
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("serversim logs:\n%s", s.logBuf.String())
+		}
+		s.cleanupBase()
+		s.srvMu.Lock()
+		if s.srvLn != nil {
+			_ = s.srvLn.Close()
+		}
+		if s.srv != nil {
+			_ = s.srv.Close()
+		}
+		s.srvMu.Unlock()
+	})
+
+	return s
 }
 
-func (d *streamDriver) WaitAcked(targetCount uint64, timeout time.Duration) error {
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
+func (s *serverSim) startServerLocked(bindAddr string) (*server.Server, net.Listener, string) {
+	s.t.Helper()
+	srv, err := server.New(server.Config{
+		HostKeyPath: s.hostKeyPath,
+		RoomsDir:    s.roomsDir,
+		Public:      "tunn.sh",
+	})
+	if err != nil {
+		s.t.Fatalf("server.New: %v", err)
+	}
+
+	var ln net.Listener
+	deadline := time.Now().Add(2 * time.Second)
 	for {
-		d.mu.Lock()
-		err := d.integrityErr
-		acked := d.nextRecvSeq
-		d.mu.Unlock()
-		if err != nil {
-			return err
+		ln, err = net.Listen("tcp", bindAddr)
+		if err == nil {
+			break
 		}
-		if acked >= targetCount {
-			return nil
+		if time.Now().After(deadline) {
+			_ = srv.Close()
+			s.t.Fatalf("net.Listen(%s): %v", bindAddr, err)
 		}
-		select {
-		case <-d.ackNotify:
-		case <-deadline.C:
-			d.mu.Lock()
-			sent := d.nextSendSeq
-			acked = d.nextRecvSeq
-			err = d.integrityErr
-			d.mu.Unlock()
-			if err != nil {
-				return err
-			}
-			return fmt.Errorf("timed out after %s waiting for acked>=%d (sent=%d acked=%d)", timeout, targetCount, sent, acked)
-		}
+		time.Sleep(15 * time.Millisecond)
 	}
+
+	go func() { _ = srv.SSH.Serve(ln) }()
+	return srv, ln, ln.Addr().String()
 }
 
-func (d *streamDriver) Close() {
-	d.stopOnce.Do(func() {
-		close(d.stopCh)
+func (s *serverSim) isNodeOnline(name string) bool {
+	s.srvMu.Lock()
+	srv := s.srv
+	s.srvMu.Unlock()
+	if srv == nil {
+		return false
+	}
+	for _, info := range srv.Mesh.Online(s.roomID) {
+		if info.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *serverSim) waitNodeOnline(name string, want bool, timeout time.Duration) {
+	s.t.Helper()
+	simutil.WaitUntil(s.t, timeout, fmt.Sprintf("node %q online=%v", name, want), func() bool {
+		return s.isNodeOnline(name) == want
 	})
 }
 
-func (d *streamDriver) WaitReader() {
-	d.wg.Wait()
+// RestartServer cleanly closes the current server.Server, starts a new
+// server.Server on the exact same host:port with the same host key and store,
+// and reconnects all nodes that were marked online.
+func (s *serverSim) RestartServer() {
+	s.t.Helper()
+	var toReconnect []*simNode
+	for _, name := range s.nodeOrder {
+		n := s.nodes[name]
+		if n.isMarkedOnline() {
+			toReconnect = append(toReconnect, n)
+		}
+	}
+
+	for _, n := range toReconnect {
+		n.drop()
+	}
+
+	s.srvMu.Lock()
+	oldLn := s.srvLn
+	oldSrv := s.srv
+	s.srvLn = nil
+	s.srv = nil
+	s.srvMu.Unlock()
+
+	if oldLn != nil {
+		_ = oldLn.Close()
+	}
+	if oldSrv != nil {
+		_ = oldSrv.Close()
+	}
+
+	s.srvMu.Lock()
+	srv, ln, addr := s.startServerLocked(s.addr)
+	s.srv = srv
+	s.srvLn = ln
+	s.addr = addr
+	s.srvMu.Unlock()
+
+	for _, n := range toReconnect {
+		if err := n.connect("", s.addr); err != nil {
+			s.t.Fatalf("reconnect %s after server restart: %v", n.name, err)
+		}
+		s.waitNodeOnline(n.name, true, 5*time.Second)
+	}
+}
+
+// DropNode abruptly drops a node's SSH connection to internal/server and waits
+// for real server-side node eviction.
+func (s *serverSim) DropNode(name string) {
+	s.t.Helper()
+	n, ok := s.nodes[name]
+	if !ok {
+		s.t.Fatalf("unknown node %q", name)
+	}
+	n.setMarkedOnline(false)
+	n.drop()
+	s.waitNodeOnline(name, false, 5*time.Second)
+}
+
+// ReconnectNode reconnects a previously dropped node to internal/server and
+// waits until it is online again.
+func (s *serverSim) ReconnectNode(name string) {
+	s.t.Helper()
+	n, ok := s.nodes[name]
+	if !ok {
+		s.t.Fatalf("unknown node %q", name)
+	}
+	if err := n.connect("", s.addr); err != nil {
+		s.t.Fatalf("reconnect node %s: %v", name, err)
+	}
+	s.waitNodeOnline(name, true, 5*time.Second)
+}
+
+// DialClient dials "target.tunn" through the real internal/server using a real
+// relayssh.RelayClient and dial.Dial over natlab.WAN as the room admin.
+func (s *serverSim) DialClient(ctx context.Context, name string) (net.Conn, error) {
+	return s.DialClientAs(ctx, name, s.adminSigner, s.pool, nil)
+}
+
+// DialClientAs dials "target.tunn" as the caller identified by signer, using
+// pool for central-relay SSH reuse and invoking onRoute (in addition to the
+// simulator-wide route log) when routes change.
+func (s *serverSim) DialClientAs(ctx context.Context, name string, signer gossh.Signer, pool *relayssh.RelayPool, onRoute func(link.Route)) (net.Conn, error) {
+	return s.dialClientOnAddr(ctx, name, s.addr, signer, pool, onRoute)
 }
 
 // ── Shared Helpers ──────────────────────────────────────────────────────────
+
+type streamDriver = simutil.StreamDriver
+
+func newStreamDriver(conn net.Conn) *streamDriver {
+	return simutil.NewStreamDriver(conn, [4]byte{'T', 'N', 'S', 'V'})
+}
 
 func mintSSHSigner(t *testing.T) (gossh.Signer, string) {
 	t.Helper()
@@ -1323,29 +1076,4 @@ func mintSSHSigner(t *testing.T) (gossh.Signer, string) {
 		t.Fatalf("ssh.NewSignerFromKey: %v", err)
 	}
 	return signer, store.KeyString(signer.PublicKey())
-}
-
-func srflxCand(ap netip.AddrPort) link.Candidate {
-	return link.Candidate{Type: "srflx", Host: ap.Addr().String(), Port: int(ap.Port())}
-}
-
-func hostCand(ap netip.AddrPort) link.Candidate {
-	return link.Candidate{Type: "host", Host: ap.Addr().String(), Port: int(ap.Port())}
-}
-
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
 }

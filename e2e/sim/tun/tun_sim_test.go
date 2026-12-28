@@ -3,11 +3,9 @@
 package tunsim
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -22,7 +20,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/net/dns/dnsmessage"
 	wgtun "golang.zx2c4.com/wireguard/tun"
@@ -37,6 +34,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 
+	"tunn.sh/e2e/sim/simutil"
 	"tunn.sh/internal/device/exitdial"
 	"tunn.sh/internal/device/relayssh"
 	"tunn.sh/internal/exit"
@@ -44,8 +42,6 @@ import (
 	"tunn.sh/internal/tun"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
-	"tunn.sh/internal/x/link/linktest"
-	"tunn.sh/internal/x/link/listener"
 	"tunn.sh/internal/x/testing/natlab"
 )
 
@@ -300,8 +296,6 @@ func (cs *simTUNClientStack) queryDNSRaw(ctx context.Context, domain string, qty
 	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
 		dl = ctxDL
 	}
-	_ = conn.SetDeadline(dl)
-
 	name := domain
 	if !strings.HasSuffix(name, ".") {
 		name += "."
@@ -328,19 +322,43 @@ func (cs *simTUNClientStack) queryDNSRaw(ctx context.Context, domain string, qty
 	if err != nil {
 		return dnsmessage.Message{}, err
 	}
-	if _, err := conn.Write(raw); err != nil {
-		return dnsmessage.Message{}, err
-	}
+
+	const attemptTimeout = 500 * time.Millisecond
 	buf := make([]byte, 4096)
-	n, err := conn.Read(buf)
-	if err != nil {
+	for {
+		now := time.Now()
+		if !now.Before(dl) {
+			if ctx.Err() != nil {
+				return dnsmessage.Message{}, ctx.Err()
+			}
+			return dnsmessage.Message{}, context.DeadlineExceeded
+		}
+		attemptDL := now.Add(attemptTimeout)
+		if dl.Before(attemptDL) {
+			attemptDL = dl
+		}
+		_ = conn.SetDeadline(attemptDL)
+		if _, err := conn.Write(raw); err != nil {
+			var netErr net.Error
+			if ctx.Err() == nil && errors.As(err, &netErr) && netErr.Timeout() && time.Now().Before(dl) {
+				continue
+			}
+			return dnsmessage.Message{}, err
+		}
+		n, err := conn.Read(buf)
+		if err == nil {
+			var msg dnsmessage.Message
+			if err := msg.Unpack(buf[:n]); err != nil {
+				return dnsmessage.Message{}, err
+			}
+			return msg, nil
+		}
+		var netErr net.Error
+		if ctx.Err() == nil && errors.As(err, &netErr) && netErr.Timeout() && time.Now().Before(dl) {
+			continue
+		}
 		return dnsmessage.Message{}, err
 	}
-	var msg dnsmessage.Message
-	if err := msg.Unpack(buf[:n]); err != nil {
-		return dnsmessage.Message{}, err
-	}
-	return msg, nil
 }
 
 func (cs *simTUNClientStack) queryDNSA(ctx context.Context, domain string) (netip.Addr, error) {
@@ -386,34 +404,6 @@ func (cs *simTUNClientStack) queryDNSAAAA(ctx context.Context, domain string) (n
 		return netip.Addr{}, fmt.Errorf("DNS AAAA for %q: unexpected %T", domain, msg.Answers[0].Body)
 	}
 	return netip.AddrFrom16(aaaa.AAAA), nil
-}
-
-type simExitNode struct {
-	name        string
-	hostPriv    ed25519.PrivateKey
-	hostPub     ed25519.PublicKey
-	hostKeyLine string
-
-	ep  *natlab.Endpoint
-	ln  *listener.Listener
-	srv *exit.Server
-
-	tcpEchoAddr string
-	tcpHits     atomic.Int64
-	udpHits     atomic.Int64
-}
-
-func (n *simExitNode) handlePunch(ctx context.Context, req link.PunchReq) link.PunchResp {
-	resp := n.ln.HandlePunch(ctx, req)
-	resp.Candidates = []link.Candidate{srflxCand(n.ep.PublicAddr())}
-	return resp
-}
-
-type simAMPNode struct {
-	name    string
-	ep      *natlab.Endpoint
-	ln      *listener.Listener
-	enabled atomic.Bool
 }
 
 type dnsFaultKind int
@@ -735,13 +725,16 @@ type tunSim struct {
 	clientSigner ssh.Signer
 	clientFP     string
 
-	exitA *simExitNode
-	exitB *simExitNode
-	exits map[string]*simExitNode
+	exitA *simutil.ExitNode
+	exitB *simutil.ExitNode
+	exits map[string]*simutil.ExitNode
 
-	amp1 *simAMPNode
-	amp2 *simAMPNode
-	amps []*simAMPNode
+	amp1 *simutil.AMPNode
+	amp2 *simutil.AMPNode
+	amps []*simutil.AMPNode
+
+	clients *simutil.ClientPool
+	signals *simutil.ExitSignalFabric
 
 	directTCPV4Addr string
 	directTCPV6Addr string
@@ -757,44 +750,33 @@ type tunSim struct {
 	clientStack *simTUNClientStack
 	eng         *tun.Engine
 
-	nextVNI atomic.Uint32
-	logBuf  syncBuffer
+	logBuf simutil.SyncBuffer
 
-	mu                sync.Mutex
-	nextClientEP      int
-	clientV6Enabled   bool
-	clientV4Blackhole bool
-	clientV6Blackhole bool
-	clientNAT64Prefix netip.Prefix
-	clientNAT64Kind   natlab.NATKind
-	clientEPs         []*natlab.Endpoint
-	clientPeerImp     map[netip.AddrPort]natlab.Impairment
-	peerToClientImp   map[*natlab.Endpoint]natlab.Impairment
-	bypassIPs         []netip.Addr
-	bypassIPSet       map[netip.Addr]bool
-	extraBypassCB     func(netip.Addr)
-	degradedRelays    []string
-	nodeDialCalls     []string
-	closed            bool
+	mu             sync.Mutex
+	bypassIPs      []netip.Addr
+	bypassIPSet    map[netip.Addr]bool
+	extraBypassCB  func(netip.Addr)
+	degradedRelays []string
+	nodeDialCalls  []string
+	closed         bool
 }
 
 func newTunSim(t *testing.T, opts tunSimOptions) *tunSim {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 
+	wan := natlab.New(opts.seed)
 	s := &tunSim{
-		t:               t,
-		ctx:             ctx,
-		cancel:          cancel,
-		wan:             natlab.New(opts.seed),
-		osRouter:        newFakeOSRouter(),
-		exits:           make(map[string]*simExitNode),
-		clientPeerImp:   make(map[netip.AddrPort]natlab.Impairment),
-		peerToClientImp: make(map[*natlab.Endpoint]natlab.Impairment),
-		bypassIPSet:     make(map[netip.Addr]bool),
-		udpIdleTimeout:  opts.udpIdleTimeout,
+		t:              t,
+		ctx:            ctx,
+		cancel:         cancel,
+		wan:            wan,
+		osRouter:       newFakeOSRouter(),
+		exits:          make(map[string]*simutil.ExitNode),
+		clients:        simutil.NewClientPool(wan, simutil.ClientPoolOptions{DefaultLatency: 10 * time.Millisecond, NAT: natlab.Cone}),
+		bypassIPSet:    make(map[netip.Addr]bool),
+		udpIdleTimeout: opts.udpIdleTimeout,
 	}
-	s.nextVNI.Store(0x2000)
 
 	s.stunPrimary = s.wan.STUN(netip.AddrFrom4([4]byte{192, 0, 2, 10}))
 	s.stunSecondary = s.wan.STUN(netip.AddrFrom4([4]byte{192, 0, 2, 11}))
@@ -813,23 +795,34 @@ func newTunSim(t *testing.T, opts tunSimOptions) *tunSim {
 	s.clientFP = ssh.FingerprintSHA256(signer.PublicKey())
 
 	// Direct echo servers (IPv4 and IPv6 loopback).
-	s.directTCPV4Addr = startTaggedTCPEcho(t, "tcp4", "127.0.0.1:0", "direct:")
-	s.directTCPV6Addr = startTaggedTCPEcho(t, "tcp6", "[::1]:0", "direct:")
-	s.directUDPV4Addr = startTaggedUDPEcho(t, "udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, "direct:")
-	s.directUDPV6Addr = startTaggedUDPEcho(t, "udp6", &net.UDPAddr{IP: net.IPv6loopback}, "direct:")
+	s.directTCPV4Addr = simutil.StartTCPEcho(t, "tcp4", "127.0.0.1:0", "direct:")
+	s.directTCPV6Addr = simutil.StartTCPEcho(t, "tcp6", "[::1]:0", "direct:")
+	s.directUDPV4Addr = simutil.StartUDPEcho(t, "udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, "direct:")
+	s.directUDPV6Addr = simutil.StartUDPEcho(t, "udp6", &net.UDPAddr{IP: net.IPv6loopback}, "direct:")
 
 	// Mock direct upstream DNS returning 127.0.0.1 (A) and ::1 (AAAA).
 	s.upstreamDNS = startMockUpstreamDNS(t, opts.seed, [4]byte{127, 0, 0, 1}, netip.MustParseAddr("::1").As16())
 
 	// Exit nodes + AMP relays.
-	s.exitA = s.newExitNode("exit-a")
-	s.exitB = s.newExitNode("exit-b")
+	newExit := func(name string) *simutil.ExitNode {
+		return simutil.NewExitNode(t, ctx, wan, simutil.ExitNodeConfig{
+			Name:           name,
+			ClientFP:       s.clientFP,
+			EchoTargetIP:   publicEchoIP,
+			EchoPrefix:     name + ":",
+			UDPIdleTimeout: s.udpIdleTimeout,
+			NAT:            natlab.Public,
+		})
+	}
+	s.exitA = newExit("exit-a")
+	s.exitB = newExit("exit-b")
 	s.exits["exit-a"] = s.exitA
 	s.exits["exit-b"] = s.exitB
 
-	s.amp1 = s.newAMPNode("amp-1")
-	s.amp2 = s.newAMPNode("amp-2")
-	s.amps = []*simAMPNode{s.amp1, s.amp2}
+	s.amp1 = simutil.NewAMPNode(t, ctx, wan, "amp-1")
+	s.amp2 = simutil.NewAMPNode(t, ctx, wan, "amp-2")
+	s.amps = []*simutil.AMPNode{s.amp1, s.amp2}
+	s.signals = simutil.NewExitSignalFabric(s.exits, s.amps, 0x2000)
 
 	s.SetDirectImpairment(s.exitA, natlab.Impairment{Latency: 10 * time.Millisecond})
 	s.SetDirectImpairment(s.exitB, natlab.Impairment{Latency: 10 * time.Millisecond})
@@ -845,9 +838,13 @@ func newTunSim(t *testing.T, opts tunSimOptions) *tunSim {
 		User:           "tunn",
 		Signer:         s.clientSigner,
 		OnBypassIP:     s.onBypassIP,
-		ListenUDP:      s.listenClientUDP,
+		ListenUDP: func(_, _ string) (net.PacketConn, error) {
+			// Client QUIC/STUN/punch/AMP sockets are protected sockets on the physical
+			// interface (mirroring SocketControl: tun.ProtectControl(protectFD)).
+			return s.osRouter.WrapPacketConn(s.clients.NewEndpoint("client"), true), nil
+		},
 		NewTransport: func(rcfg relayssh.RelayClientConfig) link.RelayTransport {
-			return s.newSignalTransport(rcfg.Target)
+			return s.signals.NewTransport(rcfg.Target)
 		},
 		ConfigureDial: func(dcfg *dial.Config) {
 			dcfg.StunPrimary = s.stunPrimary.String()
@@ -941,7 +938,6 @@ func (s *tunSim) Close() {
 		return
 	}
 	s.closed = true
-	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
 	s.mu.Unlock()
 
 	s.clientStack.Close()
@@ -949,160 +945,7 @@ func (s *tunSim) Close() {
 	s.upstreamDNS.Close()
 	_ = s.client.Close()
 	s.cancel()
-	for _, ep := range eps {
-		_ = ep.Close()
-	}
-}
-
-func (s *tunSim) newExitNode(name string) *simExitNode {
-	s.t.Helper()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		s.t.Fatalf("generate exit key %s: %v", name, err)
-	}
-	sshPub, err := ssh.NewPublicKey(pub)
-	if err != nil {
-		s.t.Fatalf("ssh pubkey %s: %v", name, err)
-	}
-	hostKeyLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
-
-	prefix := name + ":"
-	tcpAddr := startTaggedTCPEcho(s.t, "tcp4", "127.0.0.1:0", prefix)
-
-	node := &simExitNode{
-		name:        name,
-		hostPriv:    priv,
-		hostPub:     pub,
-		hostKeyLine: hostKeyLine,
-		tcpEchoAddr: tcpAddr,
-	}
-
-	exitUDPIdle := s.udpIdleTimeout
-	if exitUDPIdle <= 0 {
-		exitUDPIdle = 5 * time.Second
-	}
-	node.srv = &exit.Server{
-		DialTimeout:    3 * time.Second,
-		UDPIdleTimeout: exitUDPIdle,
-		LookupIP: func(_ context.Context, _ string) ([]netip.Addr, error) {
-			return []netip.Addr{publicEchoIP}, nil
-		},
-		DialTCP: func(ctx context.Context, _ netip.AddrPort) (net.Conn, error) {
-			node.tcpHits.Add(1)
-			var d net.Dialer
-			return d.DialContext(ctx, "tcp4", tcpAddr)
-		},
-		ListenUDP: func() (net.PacketConn, error) {
-			node.udpHits.Add(1)
-			return newTaggedEchoPacketConn(prefix), nil
-		},
-	}
-
-	ep := s.wan.Add(name, natlab.Public)
-	ep.SetImpairment(natlab.Impairment{Latency: 10 * time.Millisecond})
-	ln, err := listener.New(listener.Config{
-		HostKey:          priv,
-		StunPrimary:      "off",
-		DisableMDNS:      true,
-		DisablePeerRelay: true,
-		ListenUDP:        func(string, string) (net.PacketConn, error) { return ep, nil },
-		OnExitStream: func(ctx context.Context, conn *quic.Conn, stream0 *quic.Stream, pathKind string, onAuthSuccess func()) {
-			node.srv.ServeConn(ctx, conn, stream0, exit.ServeOptions{
-				HostPub: pub,
-				AuthAndRegister: func(_ []byte, fp string, _ *quic.Conn, _ func()) bool {
-					return fp == s.clientFP
-				},
-				OnAuthSuccess: onAuthSuccess,
-				PathKind:      pathKind,
-			})
-		},
-		Log: io.Discard,
-	})
-	if err != nil {
-		s.t.Fatalf("listener.New(%s): %v", name, err)
-	}
-	go ln.Start(s.ctx)
-	s.t.Cleanup(func() {
-		_ = ln.Close()
-		_ = ep.Close()
-	})
-	node.ep = ep
-	node.ln = ln
-	return node
-}
-
-func (s *tunSim) newAMPNode(name string) *simAMPNode {
-	s.t.Helper()
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		s.t.Fatalf("generate amp key %s: %v", name, err)
-	}
-	ep := s.wan.Add(name, natlab.Public)
-	ep.SetImpairment(natlab.Impairment{Latency: 10 * time.Millisecond})
-	ln, err := listener.New(listener.Config{
-		HostKey:     priv,
-		StunPrimary: "off",
-		DisableMDNS: true,
-		DisableExit: true,
-		ListenUDP:   func(string, string) (net.PacketConn, error) { return ep, nil },
-		Log:         io.Discard,
-	})
-	if err != nil {
-		s.t.Fatalf("listener.New(%s): %v", name, err)
-	}
-	go ln.Start(s.ctx)
-	s.t.Cleanup(func() {
-		_ = ln.Close()
-		_ = ep.Close()
-	})
-	node := &simAMPNode{
-		name: name,
-		ep:   ep,
-		ln:   ln,
-	}
-	node.enabled.Store(true)
-	return node
-}
-
-func (s *tunSim) listenClientUDP(_, _ string) (net.PacketConn, error) {
-	s.mu.Lock()
-	s.nextClientEP++
-	id := s.nextClientEP
-	v6Enabled := s.clientV6Enabled
-	v4BH := s.clientV4Blackhole
-	v6BH := s.clientV6Blackhole
-	nat64Pfx := s.clientNAT64Prefix
-	nat64Kind := s.clientNAT64Kind
-	ep := s.wan.Add(fmt.Sprintf("client-%d", id), natlab.Cone)
-	ep.SetImpairment(natlab.Impairment{Latency: 10 * time.Millisecond})
-	if v6Enabled {
-		ep.EnableIPv6(false)
-	}
-	if v4BH {
-		ep.BlackholeIPv4(true)
-	}
-	if v6BH {
-		ep.BlackholeIPv6(true)
-	}
-	if nat64Pfx.IsValid() {
-		ep.EnableNAT64(nat64Pfx, nat64Kind)
-	}
-	for peer, imp := range s.clientPeerImp {
-		ep.SetPeerImpairment(peer, imp)
-	}
-	clientAddr := ep.PublicAddr()
-	clientV6 := ep.V6Addr()
-	for peerEP, imp := range s.peerToClientImp {
-		peerEP.SetPeerImpairment(clientAddr, imp)
-		if clientV6.IsValid() {
-			peerEP.SetPeerImpairment(clientV6, imp)
-		}
-	}
-	s.clientEPs = append(s.clientEPs, ep)
-	s.mu.Unlock()
-	// Client QUIC/STUN/punch/AMP sockets are protected sockets on the physical
-	// interface (mirroring SocketControl: tun.ProtectControl(protectFD)).
-	return s.osRouter.WrapPacketConn(ep, true), nil
+	s.clients.CloseAll()
 }
 
 func (s *tunSim) onBypassIP(ip netip.Addr) {
@@ -1141,303 +984,46 @@ func (s *tunSim) getDegradedRelays() []string {
 	return slices.Clone(s.degradedRelays)
 }
 
-func (s *tunSim) SetDirectImpairment(node *simExitNode, imp natlab.Impairment) {
-	s.setEndpointPairImpairment(node.ep, imp)
+func (s *tunSim) SetDirectImpairment(node *simutil.ExitNode, imp natlab.Impairment) {
+	s.clients.SetPairImpairment(node.EP, imp)
 }
 
-func (s *tunSim) SetAMPImpairment(amp *simAMPNode, imp natlab.Impairment) {
-	s.setEndpointPairImpairment(amp.ep, imp)
+func (s *tunSim) SetAMPImpairment(amp *simutil.AMPNode, imp natlab.Impairment) {
+	s.clients.SetPairImpairment(amp.EP, imp)
 }
 
-func (s *tunSim) BlackholeDirect(node *simExitNode, on bool) {
-	node.ep.Blackhole(on)
+func (s *tunSim) BlackholeDirect(node *simutil.ExitNode, on bool) {
+	node.EP.Blackhole(on)
 }
 
-func (s *tunSim) BlackholeAMP(amp *simAMPNode, on bool) {
-	amp.ep.Blackhole(on)
+func (s *tunSim) BlackholeAMP(amp *simutil.AMPNode, on bool) {
+	amp.EP.Blackhole(on)
 }
 
-func (s *tunSim) SetDirectDownlinkImpairment(node *simExitNode, imp natlab.Impairment) {
-	s.setEndpointDownlinkImpairment(node.ep, imp)
+func (s *tunSim) SetDirectDownlinkImpairment(node *simutil.ExitNode, imp natlab.Impairment) {
+	s.clients.SetDownlinkImpairment(node.EP, imp)
 }
 
-func (s *tunSim) SetDirectUplinkImpairment(node *simExitNode, imp natlab.Impairment) {
-	s.setEndpointUplinkImpairment(node.ep, imp)
+func (s *tunSim) SetDirectUplinkImpairment(node *simutil.ExitNode, imp natlab.Impairment) {
+	s.clients.SetUplinkImpairment(node.EP, imp)
 }
 
-func (s *tunSim) SetAMPDownlinkImpairment(amp *simAMPNode, imp natlab.Impairment) {
-	s.setEndpointDownlinkImpairment(amp.ep, imp)
+func (s *tunSim) SetAMPDownlinkImpairment(amp *simutil.AMPNode, imp natlab.Impairment) {
+	s.clients.SetDownlinkImpairment(amp.EP, imp)
 }
 
-func (s *tunSim) SetAMPUplinkImpairment(amp *simAMPNode, imp natlab.Impairment) {
-	s.setEndpointUplinkImpairment(amp.ep, imp)
+func (s *tunSim) SetAMPUplinkImpairment(amp *simutil.AMPNode, imp natlab.Impairment) {
+	s.clients.SetUplinkImpairment(amp.EP, imp)
 }
 
-func (s *tunSim) setEndpointDownlinkImpairment(peerEP *natlab.Endpoint, imp natlab.Impairment) {
-	s.mu.Lock()
-	s.peerToClientImp[peerEP] = imp
-	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
-	s.mu.Unlock()
-	for _, cep := range eps {
-		peerEP.SetPeerImpairment(cep.PublicAddr(), imp)
-		if cv6 := cep.V6Addr(); cv6.IsValid() {
-			peerEP.SetPeerImpairment(cv6, imp)
-		}
-	}
-}
-
-func (s *tunSim) setEndpointUplinkImpairment(peerEP *natlab.Endpoint, imp natlab.Impairment) {
-	peerAddr := peerEP.PublicAddr()
-	peerV6 := peerEP.V6Addr()
-	s.mu.Lock()
-	s.clientPeerImp[peerAddr] = imp
-	if peerV6.IsValid() {
-		s.clientPeerImp[peerV6] = imp
-	}
-	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
-	s.mu.Unlock()
-	for _, cep := range eps {
-		cep.SetPeerImpairment(peerAddr, imp)
-		if peerV6.IsValid() {
-			cep.SetPeerImpairment(peerV6, imp)
-		}
-	}
-}
-
-func (s *tunSim) setEndpointPairImpairment(peerEP *natlab.Endpoint, imp natlab.Impairment) {
-	peerAddr := peerEP.PublicAddr()
-	peerV6 := peerEP.V6Addr()
-	s.mu.Lock()
-	s.clientPeerImp[peerAddr] = imp
-	if peerV6.IsValid() {
-		s.clientPeerImp[peerV6] = imp
-	}
-	s.peerToClientImp[peerEP] = imp
-	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
-	s.mu.Unlock()
-	for _, cep := range eps {
-		cep.SetPeerImpairment(peerAddr, imp)
-		if peerV6.IsValid() {
-			cep.SetPeerImpairment(peerV6, imp)
-		}
-		peerEP.SetPeerImpairment(cep.PublicAddr(), imp)
-		if cv6 := cep.V6Addr(); cv6.IsValid() {
-			peerEP.SetPeerImpairment(cv6, imp)
-		}
-	}
-}
-
-func (s *tunSim) RebindClientSockets() {
-	s.mu.Lock()
-	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
-	peerImps := make(map[*natlab.Endpoint]natlab.Impairment, len(s.peerToClientImp))
-	for k, v := range s.peerToClientImp {
-		peerImps[k] = v
-	}
-	s.mu.Unlock()
-	for _, cep := range eps {
-		cep.Rebind()
-		newAddr := cep.PublicAddr()
-		for peerEP, imp := range peerImps {
-			peerEP.SetPeerImpairment(newAddr, imp)
-		}
-	}
-}
-
-// SetClientIPv6 enables or disables IPv6 on all active and future client sockets.
-func (s *tunSim) SetClientIPv6(enabled bool) {
-	s.mu.Lock()
-	s.clientV6Enabled = enabled
-	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
-	peerImps := make(map[*natlab.Endpoint]natlab.Impairment, len(s.peerToClientImp))
-	for k, v := range s.peerToClientImp {
-		peerImps[k] = v
-	}
-	s.mu.Unlock()
-	for _, cep := range eps {
-		if enabled {
-			if !cep.V6Addr().IsValid() {
-				newV6 := cep.EnableIPv6(false)
-				for peerEP, imp := range peerImps {
-					peerEP.SetPeerImpairment(newV6, imp)
-				}
-			}
-		} else {
-			cep.DisableIPv6()
-		}
-	}
-}
-
-// BlackholeClientIPv4 enables or disables an IPv4-only blackhole on all active
-// and future client sockets.
-func (s *tunSim) BlackholeClientIPv4(on bool) {
-	s.mu.Lock()
-	s.clientV4Blackhole = on
-	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
-	s.mu.Unlock()
-	for _, cep := range eps {
-		cep.BlackholeIPv4(on)
-	}
-}
-
-// BlackholeClientIPv6 enables or disables an IPv6-only blackhole on all active
-// and future client sockets.
-func (s *tunSim) BlackholeClientIPv6(on bool) {
-	s.mu.Lock()
-	s.clientV6Blackhole = on
-	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
-	s.mu.Unlock()
-	for _, cep := range eps {
-		cep.BlackholeIPv6(on)
-	}
-}
-
-// RebindClientIPv6 roams IPv6 addresses on all active client sockets (when IPv6
-// is enabled), updating per-peer impairments for the new IPv6 addresses.
-func (s *tunSim) RebindClientIPv6() {
-	s.mu.Lock()
-	enabled := s.clientV6Enabled
-	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
-	peerImps := make(map[*natlab.Endpoint]natlab.Impairment, len(s.peerToClientImp))
-	for k, v := range s.peerToClientImp {
-		peerImps[k] = v
-	}
-	s.mu.Unlock()
-	if !enabled {
-		return
-	}
-	for _, cep := range eps {
-		newV6 := cep.RebindIPv6(false)
-		for peerEP, imp := range peerImps {
-			peerEP.SetPeerImpairment(newV6, imp)
-		}
-	}
-}
-
-// EnableClientNAT64 configures NAT64 on all active and future client sockets.
-func (s *tunSim) EnableClientNAT64(prefix netip.Prefix, kind natlab.NATKind) {
-	s.mu.Lock()
-	s.clientNAT64Prefix = prefix
-	s.clientNAT64Kind = kind
-	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
-	s.mu.Unlock()
-	for _, cep := range eps {
-		cep.EnableNAT64(prefix, kind)
-	}
-}
-
-// DisableClientNAT64 disables NAT64 on all active and future client sockets.
-func (s *tunSim) DisableClientNAT64() {
-	s.mu.Lock()
-	s.clientNAT64Prefix = netip.Prefix{}
-	s.clientNAT64Kind = 0
-	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
-	s.mu.Unlock()
-	for _, cep := range eps {
-		cep.DisableNAT64()
-	}
-}
-
-// ReclaimClientUDPSockets simulates iOS/Android OS reclaiming UDP sockets on
-// sleep/wake by closing all currently tracked client endpoints.
-func (s *tunSim) ReclaimClientUDPSockets() {
-	s.mu.Lock()
-	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
-	s.clientEPs = nil
-	s.mu.Unlock()
-	for _, cep := range eps {
-		_ = cep.Close()
-	}
-}
-
-func (s *tunSim) newSignalTransport(target string) link.RelayTransport {
-	nodeName := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(target)), ".tunn")
-	return &linktest.StubRelayTransport{
-		StartPunchFn: func(ctx context.Context) (link.RelayPunch, error) {
-			return &linktest.PunchFunc{
-				ExchangeFn: func(req link.PunchReq) (link.PunchResp, error) {
-					node := s.exits[nodeName]
-					if node == nil {
-						return link.PunchResp{OK: false, Error: "unknown target " + nodeName}, nil
-					}
-					return node.handlePunch(ctx, req), nil
-				},
-			}, nil
-		},
-		DialRelayFn: func(context.Context) (link.Duplex, error) {
-			return nil, errors.New("central relay disabled for exit")
-		},
-		RelayFn: func(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
-			return s.handleRelaySignal(ctx, nodeName, req)
-		},
-	}
-}
-
-func (s *tunSim) handleRelaySignal(ctx context.Context, nodeName string, req link.RelayReq) (link.RelayResp, error) {
-	node := s.exits[nodeName]
-	if node == nil {
-		return link.RelayResp{OK: false, Error: "unknown target"}, nil
-	}
-	excluded := make(map[string]bool, len(req.Exclude))
-	for _, raw := range req.Exclude {
-		if n := strings.ToLower(strings.TrimSpace(raw)); n != "" {
-			excluded[n] = true
-		}
-	}
-	var offers []link.RelayOffer
-	exitCands := []link.Candidate{srflxCand(node.ep.PublicAddr())}
-	for _, amp := range s.amps {
-		if !amp.enabled.Load() || excluded[strings.ToLower(amp.name)] {
-			continue
-		}
-		vni := s.nextVNI.Add(1)
-		tokA := randHex(16)
-		tokB := randHex(16)
-		punchTok := randHex(16)
-		ampCands := []link.Candidate{srflxCand(amp.ep.PublicAddr())}
-
-		armResp, cleanup := amp.ln.HandleRelay(ctx, link.RelayControl{
-			Role:                  "relay",
-			VNI:                   vni,
-			TokenA:                tokA,
-			TokenB:                tokB,
-			PeerACands:            req.Candidates,
-			PeerBCands:            exitCands,
-			BindLifetimeMs:        15000,
-			SteadyStateLifetimeMs: 600000,
-		})
-		if !armResp.OK {
-			continue
-		}
-		tResp, _ := node.ln.HandleRelay(ctx, link.RelayControl{
-			Role:           "target",
-			VNI:            vni,
-			Token:          tokB,
-			PunchToken:     punchTok,
-			RelayCands:     ampCands,
-			BindLifetimeMs: 15000,
-		})
-		if !tResp.OK {
-			if cleanup != nil {
-				cleanup()
-			}
-			continue
-		}
-		offers = append(offers, link.RelayOffer{
-			Name:          amp.name,
-			VNI:           vni,
-			Token:         tokA,
-			PunchToken:    punchTok,
-			TargetHostKey: node.hostKeyLine,
-			Candidates:    ampCands,
-			Amp:           true,
-		})
-	}
-	if len(offers) == 0 {
-		return link.RelayResp{OK: false, Error: "no eligible amp relays"}, nil
-	}
-	return link.RelayResp{OK: true, Relays: offers}, nil
-}
+func (s *tunSim) RebindClientSockets()                               { s.clients.RebindSockets() }
+func (s *tunSim) SetClientIPv6(enabled bool)                         { s.clients.SetIPv6(enabled) }
+func (s *tunSim) BlackholeClientIPv4(on bool)                        { s.clients.BlackholeIPv4(on) }
+func (s *tunSim) BlackholeClientIPv6(on bool)                        { s.clients.BlackholeIPv6(on) }
+func (s *tunSim) RebindClientIPv6()                                  { s.clients.RebindIPv6() }
+func (s *tunSim) EnableClientNAT64(p netip.Prefix, k natlab.NATKind) { s.clients.EnableNAT64(p, k) }
+func (s *tunSim) DisableClientNAT64()                                { s.clients.DisableNAT64() }
+func (s *tunSim) ReclaimClientUDPSockets()                           { s.clients.ReclaimSockets() }
 
 // tunEchoTCP dials ip:port through the simulated TUN client stack and returns
 // the echoed response.
@@ -1511,64 +1097,8 @@ func (s *tunSim) tunEchoUDP(ctx context.Context, ip netip.Addr, port uint16, msg
 	}
 }
 
-// startTrafficPumper drives lightweight UDP datagrams over exit.Client so QUIC
-// observes real RTT/loss deltas during degradation transitions.
 func (s *tunSim) startTrafficPumper(ctx context.Context) func() {
-	pctx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		target := exit.TargetAddr{ATYP: exit.AtypIPv4, IP: publicEchoIP, Port: echoPort}
-		payload := bytes.Repeat([]byte("P"), 256)
-		var (
-			u         exit.ExitUDPSession
-			uRemoteIP netip.Addr
-		)
-		defer func() {
-			if u != nil {
-				_ = u.Close()
-			}
-		}()
-		ticker := time.NewTicker(12 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-pctx.Done():
-				return
-			case <-ticker.C:
-				curRemote := s.client.RemoteIP()
-				if u != nil && curRemote.IsValid() && uRemoteIP.IsValid() && curRemote != uRemoteIP {
-					_ = u.Close()
-					u = nil
-				}
-				if u == nil {
-					dctx, dcancel := context.WithTimeout(pctx, 500*time.Millisecond)
-					sess, err := s.client.OpenUDP(dctx)
-					dcancel()
-					if err != nil {
-						continue
-					}
-					u = sess
-					uRemoteIP = s.client.RemoteIP()
-					go func(us exit.ExitUDPSession) {
-						for {
-							if _, _, err := us.Receive(pctx); err != nil {
-								return
-							}
-						}
-					}(u)
-				}
-				if err := u.SendTarget(target, payload); err != nil {
-					_ = u.Close()
-					u = nil
-				}
-			}
-		}
-	}()
-	return func() {
-		cancel()
-		<-done
-	}
+	return simutil.StartExitTrafficPumper(ctx, s.client, publicEchoIP, echoPort)
 }
 
 // TestTunSimLifecycleAndNoLoop exercises the full tun.Engine + Fake-IP +
@@ -1576,11 +1106,11 @@ func (s *tunSim) startTrafficPumper(ctx context.Context) func() {
 //
 //	Direct Exit (exit-a) -> high RTT degrade -> hot-swap AMP-1 -> AMP-1 degrade
 func (s *tunSim) withAMPsDisabled(fn func()) {
-	prev1 := s.amp1.enabled.Swap(false)
-	prev2 := s.amp2.enabled.Swap(false)
+	prev1 := s.amp1.Enabled.Swap(false)
+	prev2 := s.amp2.Enabled.Swap(false)
 	defer func() {
-		s.amp1.enabled.Store(prev1)
-		s.amp2.enabled.Store(prev2)
+		s.amp1.Enabled.Store(prev1)
+		s.amp2.Enabled.Store(prev2)
 	}()
 	fn()
 }
@@ -1595,15 +1125,15 @@ func TestTunSimLifecycleAndNoLoop(t *testing.T) {
 	t.Parallel()
 
 	sim := newTunSim(t, defaultTunSimOptions(501))
-	sim.amp2.enabled.Store(false) // deterministic direct -> AMP-1 first
+	sim.amp2.Enabled.Store(false) // deterministic direct -> AMP-1 first
 
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 
-	exitAIP := sim.exitA.ep.PublicAddr().Addr()
-	exitBIP := sim.exitB.ep.PublicAddr().Addr()
-	amp1IP := sim.amp1.ep.PublicAddr().Addr()
-	amp2IP := sim.amp2.ep.PublicAddr().Addr()
+	exitAIP := sim.exitA.EP.PublicAddr().Addr()
+	exitBIP := sim.exitB.EP.PublicAddr().Addr()
+	amp1IP := sim.amp1.EP.PublicAddr().Addr()
+	amp2IP := sim.amp2.EP.PublicAddr().Addr()
 
 	assertNoDirectPinned := func(stage string) {
 		t.Helper()
@@ -1645,7 +1175,7 @@ func TestTunSimLifecycleAndNoLoop(t *testing.T) {
 		err error
 	)
 	sim.withAMPsDisabled(func() {
-		st, err = sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.hostKeyLine})
+		st, err = sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.HostKeyLine})
 	})
 	if err != nil || st != exit.StatusDirectWAN {
 		t.Fatalf("Phase 1 Select(exit-a): status=%q err=%v", st, err)
@@ -1666,7 +1196,7 @@ func TestTunSimLifecycleAndNoLoop(t *testing.T) {
 		LossRate: 0.05,
 	})
 	stopPump := sim.startTrafficPumper(ctx)
-	waitUntil(t, 8*time.Second, "hot-swap direct -> AMP-1", func() bool {
+	simutil.WaitUntil(t, 8*time.Second, "hot-swap direct -> AMP-1", func() bool {
 		return sim.client.Status() == exit.StatusPeerRelay && sim.client.RemoteIP() == amp1IP
 	})
 	assertNoDirectPinned("phase2-amp1")
@@ -1682,12 +1212,12 @@ func TestTunSimLifecycleAndNoLoop(t *testing.T) {
 
 	// Phase 3: AMP-1 degrade -> lateral switch to AMP-2.
 	sim.SetDirectImpairment(sim.exitA, natlab.Impairment{LossRate: 1.0})
-	sim.amp2.enabled.Store(true)
+	sim.amp2.Enabled.Store(true)
 	sim.SetAMPImpairment(sim.amp1, natlab.Impairment{
 		Latency:  150 * time.Millisecond,
 		LossRate: 0.45,
 	})
-	waitUntil(t, 10*time.Second, "lateral switch AMP-1 -> AMP-2", func() bool {
+	simutil.WaitUntil(t, 10*time.Second, "lateral switch AMP-1 -> AMP-2", func() bool {
 		return sim.client.Status() == exit.StatusPeerRelay && sim.client.RemoteIP() == amp2IP
 	})
 	stopPump()
@@ -1759,7 +1289,7 @@ func TestTunSimLifecycleAndNoLoop(t *testing.T) {
 
 	// Phase 6: Swap exit node (exit-a -> exit-b).
 	sim.withAMPsDisabled(func() {
-		st, err = sim.client.Select(ctx, exit.ExitNode{Name: "exit-b", HostKey: sim.exitB.hostKeyLine})
+		st, err = sim.client.Select(ctx, exit.ExitNode{Name: "exit-b", HostKey: sim.exitB.HostKeyLine})
 	})
 	if err != nil || st != exit.StatusDirectWAN {
 		t.Fatalf("phase6 Select(exit-b): status=%q err=%v", st, err)
@@ -1775,8 +1305,8 @@ func TestTunSimLifecycleAndNoLoop(t *testing.T) {
 	sim.osRouter.AssertNoLoops(t, "phase6-exitb")
 
 	// Phase 7: Clear exit -> Direct fallback.
-	exitAHitsBefore := sim.exitA.tcpHits.Load() + sim.exitA.udpHits.Load()
-	exitBHitsBefore := sim.exitB.tcpHits.Load() + sim.exitB.udpHits.Load()
+	exitAHitsBefore := sim.exitA.TCPHits.Load() + sim.exitA.UDPHits.Load()
+	exitBHitsBefore := sim.exitB.TCPHits.Load() + sim.exitB.UDPHits.Load()
 	sim.client.Clear()
 	if sim.eng.IsBypassIP(exitBIP) {
 		t.Fatalf("phase7: eng.IsBypassIP(exitB=%v) = true after Clear(), want false", exitBIP)
@@ -1810,8 +1340,8 @@ func TestTunSimLifecycleAndNoLoop(t *testing.T) {
 	if err != nil || gotFBV6UDP != "direct:fb-udp" {
 		t.Fatalf("phase7: fallback UDP = %q, err=%v", gotFBV6UDP, err)
 	}
-	if sim.exitA.tcpHits.Load()+sim.exitA.udpHits.Load() != exitAHitsBefore ||
-		sim.exitB.tcpHits.Load()+sim.exitB.udpHits.Load() != exitBHitsBefore {
+	if sim.exitA.TCPHits.Load()+sim.exitA.UDPHits.Load() != exitAHitsBefore ||
+		sim.exitB.TCPHits.Load()+sim.exitB.UDPHits.Load() != exitBHitsBefore {
 		t.Fatalf("phase7: exit node received traffic after Clear()")
 	}
 	if sim.osRouter.ProtectedFDs() == 0 {
@@ -1821,220 +1351,13 @@ func TestTunSimLifecycleAndNoLoop(t *testing.T) {
 
 	// Phase 8: Clean shutdown + zero leaked UDP sessions.
 	sim.Close()
-	waitUntil(t, 5*time.Second, "all exit server UDP sessions reaped", func() bool {
-		return sim.exitA.srv.ActiveUDPSessions() == 0 && sim.exitB.srv.ActiveUDPSessions() == 0
+	simutil.WaitUntil(t, 5*time.Second, "all exit server UDP sessions reaped", func() bool {
+		return sim.exitA.Srv.ActiveUDPSessions() == 0 && sim.exitB.Srv.ActiveUDPSessions() == 0
 	})
 	if st := sim.eng.Stats(); st.ActiveUDP != 0 || st.ActiveTCP != 0 {
 		t.Fatalf("phase8: engine leaked active sessions after Close: %+v", st)
 	}
 	sim.osRouter.AssertNoLoops(t, "phase8-final")
-}
-
-// --- shared helpers ---
-
-func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for {
-		if cond() {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out after %s waiting for %s", timeout, desc)
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-}
-
-func srflxCand(ap netip.AddrPort) link.Candidate {
-	return link.Candidate{Type: "srflx", Host: ap.Addr().String(), Port: int(ap.Port())}
-}
-
-func randHex(n int) string {
-	b := make([]byte, n)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
-}
-
-func startTaggedTCPEcho(t *testing.T, network, addr, prefix string) string {
-	t.Helper()
-	ln, err := net.Listen(network, addr)
-	if err != nil {
-		t.Fatalf("listen %s %s: %v", network, addr, err)
-	}
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(conn net.Conn) {
-				defer conn.Close()
-				buf := make([]byte, 4096)
-				for {
-					n, err := conn.Read(buf)
-					if n > 0 {
-						out := append([]byte(prefix), buf[:n]...)
-						if _, werr := conn.Write(out); werr != nil {
-							return
-						}
-					}
-					if err != nil {
-						return
-					}
-				}
-			}(c)
-		}
-	}()
-	t.Cleanup(func() { _ = ln.Close() })
-	return ln.Addr().String()
-}
-
-func startTaggedUDPEcho(t *testing.T, network string, laddr *net.UDPAddr, prefix string) netip.AddrPort {
-	t.Helper()
-	pc, err := net.ListenUDP(network, laddr)
-	if err != nil {
-		t.Fatalf("listen %s: %v", network, err)
-	}
-	go func() {
-		buf := make([]byte, 65536)
-		for {
-			n, raddr, err := pc.ReadFromUDP(buf)
-			if err != nil {
-				return
-			}
-			out := append([]byte(prefix), buf[:n]...)
-			_, _ = pc.WriteToUDP(out, raddr)
-		}
-	}()
-	t.Cleanup(func() { _ = pc.Close() })
-	return pc.LocalAddr().(*net.UDPAddr).AddrPort()
-}
-
-type taggedEchoPacketConn struct {
-	prefix string
-	inbox  chan taggedEchoDgram
-	closed chan struct{}
-	ddl    chan struct{}
-	once   sync.Once
-	mu     sync.Mutex
-	rdl    time.Time
-}
-
-type taggedEchoDgram struct {
-	data []byte
-	from net.Addr
-}
-
-func newTaggedEchoPacketConn(prefix string) *taggedEchoPacketConn {
-	return &taggedEchoPacketConn{
-		prefix: prefix,
-		inbox:  make(chan taggedEchoDgram, 256),
-		closed: make(chan struct{}),
-		ddl:    make(chan struct{}, 1),
-	}
-}
-
-func (c *taggedEchoPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	select {
-	case <-c.closed:
-		return 0, net.ErrClosed
-	default:
-	}
-	out := make([]byte, len(c.prefix)+len(p))
-	copy(out, c.prefix)
-	copy(out[len(c.prefix):], p)
-	select {
-	case c.inbox <- taggedEchoDgram{data: out, from: addr}:
-	default:
-	}
-	return len(p), nil
-}
-
-func (c *taggedEchoPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	for {
-		c.mu.Lock()
-		dl := c.rdl
-		c.mu.Unlock()
-
-		var timer *time.Timer
-		var timeout <-chan time.Time
-		if !dl.IsZero() {
-			d := time.Until(dl)
-			if d <= 0 {
-				return 0, nil, echoTimeoutErr{}
-			}
-			timer = time.NewTimer(d)
-			timeout = timer.C
-		}
-		select {
-		case <-c.closed:
-			if timer != nil {
-				timer.Stop()
-			}
-			return 0, nil, net.ErrClosed
-		case <-c.ddl:
-			if timer != nil {
-				timer.Stop()
-			}
-			continue
-		case <-timeout:
-			return 0, nil, echoTimeoutErr{}
-		case dg := <-c.inbox:
-			if timer != nil {
-				timer.Stop()
-			}
-			n := copy(p, dg.data)
-			return n, dg.from, nil
-		}
-	}
-}
-
-func (c *taggedEchoPacketConn) Close() error {
-	c.once.Do(func() { close(c.closed) })
-	return nil
-}
-
-func (c *taggedEchoPacketConn) LocalAddr() net.Addr {
-	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 53000}
-}
-
-func (c *taggedEchoPacketConn) SetDeadline(t time.Time) error      { return c.SetReadDeadline(t) }
-func (c *taggedEchoPacketConn) SetWriteDeadline(t time.Time) error { return nil }
-func (c *taggedEchoPacketConn) SetReadDeadline(t time.Time) error {
-	c.mu.Lock()
-	c.rdl = t
-	c.mu.Unlock()
-	select {
-	case c.ddl <- struct{}{}:
-	default:
-	}
-	return nil
-}
-
-type echoTimeoutErr struct{}
-
-func (echoTimeoutErr) Error() string   { return "taggedEchoPacketConn: timeout" }
-func (echoTimeoutErr) Timeout() bool   { return true }
-func (echoTimeoutErr) Temporary() bool { return true }
-
-var _ net.Error = echoTimeoutErr{}
-
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
 }
 
 type dropFirstWritePacketConn struct {
@@ -2057,8 +1380,8 @@ func TestTunSimEchoUDPRetriesDroppedDatagram(t *testing.T) {
 	sim := newTunSim(t, defaultTunSimOptions(502))
 
 	var writes, drops atomic.Int64
-	origListenUDP := sim.exitA.srv.ListenUDP
-	sim.exitA.srv.ListenUDP = func() (net.PacketConn, error) {
+	origListenUDP := sim.exitA.Srv.ListenUDP
+	sim.exitA.Srv.ListenUDP = func() (net.PacketConn, error) {
 		pc, err := origListenUDP()
 		if err != nil {
 			return nil, err
@@ -2074,7 +1397,7 @@ func TestTunSimEchoUDPRetriesDroppedDatagram(t *testing.T) {
 	defer cancel()
 
 	sim.withAMPsDisabled(func() {
-		if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.hostKeyLine}); err != nil {
+		if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.HostKeyLine}); err != nil {
 			t.Fatalf("Select(exit-a): %v", err)
 		}
 	})

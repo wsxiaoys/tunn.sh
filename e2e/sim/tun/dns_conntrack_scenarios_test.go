@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/net/dns/dnsmessage"
 
+	"tunn.sh/e2e/sim/simutil"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/exitroute"
 	"tunn.sh/internal/tun"
@@ -47,7 +48,7 @@ func TestTunSimDNSFaultsAndRecovery(t *testing.T) {
 	defer cancel()
 
 	sim.withAMPsDisabled(func() {
-		if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.hostKeyLine}); err != nil {
+		if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.HostKeyLine}); err != nil {
 			t.Fatalf("Select(exit-a): %v", err)
 		}
 	})
@@ -180,9 +181,9 @@ func TestTunSimDNSFaultsAndRecovery(t *testing.T) {
 	sim.osRouter.AssertNoLoops(t, "dns-faults-final")
 	closeSimPromptly(t, sim, 5*time.Second)
 
-	waitUntil(t, 3*time.Second, "all sessions reaped after DNS fault test", func() bool {
+	simutil.WaitUntil(t, 3*time.Second, "all sessions reaped after DNS fault test", func() bool {
 		st := sim.eng.Stats()
-		return sim.exitA.srv.ActiveUDPSessions() == 0 && st.ActiveUDP == 0 && st.ActiveTCP == 0
+		return sim.exitA.Srv.ActiveUDPSessions() == 0 && st.ActiveUDP == 0 && st.ActiveTCP == 0
 	})
 }
 
@@ -201,7 +202,7 @@ func TestTunSimFakeIPPoolChurnAndEviction(t *testing.T) {
 	defer cancel()
 
 	sim.withAMPsDisabled(func() {
-		if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.hostKeyLine}); err != nil {
+		if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.HostKeyLine}); err != nil {
 			t.Fatalf("Select(exit-a): %v", err)
 		}
 	})
@@ -272,9 +273,9 @@ func TestTunSimFakeIPPoolChurnAndEviction(t *testing.T) {
 	sim.osRouter.AssertNoLoops(t, "fakeip-churn-final")
 	closeSimPromptly(t, sim, 5*time.Second)
 
-	waitUntil(t, 3*time.Second, "all sessions reaped after Fake-IP churn", func() bool {
+	simutil.WaitUntil(t, 3*time.Second, "all sessions reaped after Fake-IP churn", func() bool {
 		st := sim.eng.Stats()
-		return sim.exitA.srv.ActiveUDPSessions() == 0 && st.ActiveUDP == 0 && st.ActiveTCP == 0
+		return sim.exitA.Srv.ActiveUDPSessions() == 0 && st.ActiveUDP == 0 && st.ActiveTCP == 0
 	})
 }
 
@@ -294,7 +295,7 @@ func TestTunSimUDPConntrackSaturationAndIdleReap(t *testing.T) {
 	defer cancel()
 
 	sim.withAMPsDisabled(func() {
-		if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.hostKeyLine}); err != nil {
+		if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.HostKeyLine}); err != nil {
 			t.Fatalf("Select(exit-a): %v", err)
 		}
 	})
@@ -369,8 +370,8 @@ func TestTunSimUDPConntrackSaturationAndIdleReap(t *testing.T) {
 
 	// Let all sessions go idle and verify BOTH tun.Engine and exit.Server idle
 	// reapers reclaim every session without closing the engine.
-	waitUntil(t, 4*time.Second, "idle reap of all tun.Engine and exit.Server UDP sessions", func() bool {
-		return sim.eng.Stats().ActiveUDP == 0 && sim.exitA.srv.ActiveUDPSessions() == 0
+	simutil.WaitUntil(t, 4*time.Second, "idle reap of all tun.Engine and exit.Server UDP sessions", func() bool {
+		return sim.eng.Stats().ActiveUDP == 0 && sim.exitA.Srv.ActiveUDPSessions() == 0
 	})
 
 	// Fresh UDP sessions on both paths must work cleanly after full idle reap.
@@ -384,9 +385,9 @@ func TestTunSimUDPConntrackSaturationAndIdleReap(t *testing.T) {
 	sim.osRouter.AssertNoLoops(t, "udp-conntrack-reap-final")
 	closeSimPromptly(t, sim, 5*time.Second)
 
-	waitUntil(t, 3*time.Second, "all sessions reaped after Close", func() bool {
+	simutil.WaitUntil(t, 3*time.Second, "all sessions reaped after Close", func() bool {
 		st := sim.eng.Stats()
-		return sim.exitA.srv.ActiveUDPSessions() == 0 && st.ActiveUDP == 0 && st.ActiveTCP == 0
+		return sim.exitA.Srv.ActiveUDPSessions() == 0 && st.ActiveUDP == 0 && st.ActiveTCP == 0
 	})
 }
 
@@ -403,7 +404,7 @@ func TestTunSimLongLivedStreamsAcrossSwitchAndClose(t *testing.T) {
 	defer cancel()
 
 	sim.withAMPsDisabled(func() {
-		if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.hostKeyLine}); err != nil {
+		if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.HostKeyLine}); err != nil {
 			t.Fatalf("Select(exit-a): %v", err)
 		}
 	})
@@ -550,7 +551,7 @@ func TestTunSimLongLivedStreamsAcrossSwitchAndClose(t *testing.T) {
 	}()
 
 	// Wait until initial chunks are flowing on all paths before triggering mid-stream transitions.
-	waitUntil(t, 4*time.Second, "initial long-lived stream chunks", func() bool {
+	simutil.WaitUntil(t, 4*time.Second, "initial long-lived stream chunks", func() bool {
 		return exitChunks.Load() >= 2 && directChunks.Load() >= 2 && udpEchoChunks.Load() >= 2
 	})
 
@@ -562,7 +563,7 @@ func TestTunSimLongLivedStreamsAcrossSwitchAndClose(t *testing.T) {
 
 	// Transition 2: Mid-stream exit node switch (exit-a -> exit-b).
 	sim.withAMPsDisabled(func() {
-		if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-b", HostKey: sim.exitB.hostKeyLine}); err != nil {
+		if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-b", HostKey: sim.exitB.HostKeyLine}); err != nil {
 			t.Fatalf("mid-stream Select(exit-b): %v", err)
 		}
 	})
@@ -574,7 +575,7 @@ func TestTunSimLongLivedStreamsAcrossSwitchAndClose(t *testing.T) {
 	sim.dialer.ClearDegraded()
 
 	// Verify new streams converge cleanly on exit-b.
-	waitUntil(t, 6*time.Second, "convergence on exit-b after mid-stream transitions", func() bool {
+	simutil.WaitUntil(t, 6*time.Second, "convergence on exit-b after mid-stream transitions", func() bool {
 		cctx, ccancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 		defer ccancel()
 		newFakeIP, err := sim.clientStack.queryDNSA(cctx, publicEchoHost)
@@ -614,10 +615,10 @@ func TestTunSimLongLivedStreamsAcrossSwitchAndClose(t *testing.T) {
 	sim.osRouter.AssertNoLoops(t, "long-lived-streams-final")
 	closeSimPromptly(t, sim, 5*time.Second)
 
-	waitUntil(t, 4*time.Second, "all sessions reaped after long-lived streams test", func() bool {
+	simutil.WaitUntil(t, 4*time.Second, "all sessions reaped after long-lived streams test", func() bool {
 		st := sim.eng.Stats()
-		return sim.exitA.srv.ActiveUDPSessions() == 0 &&
-			sim.exitB.srv.ActiveUDPSessions() == 0 &&
+		return sim.exitA.Srv.ActiveUDPSessions() == 0 &&
+			sim.exitB.Srv.ActiveUDPSessions() == 0 &&
 			st.ActiveUDP == 0 &&
 			st.ActiveTCP == 0
 	})

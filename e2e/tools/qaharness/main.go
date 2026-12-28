@@ -26,8 +26,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
-	"tunn.sh/e2e/internal/port"
 	"tunn.sh/internal/server"
+	"tunn.sh/internal/testport"
 )
 
 // EnvManifest is written to <out>/env.json for the Dart QA test (or any
@@ -131,12 +131,12 @@ func runMain(args []string) int {
 
 	// 1. Start isolated local tunn.sh relay with on-disk RoomsDir so
 	// POST /relay/restart preserves room & member state across restarts.
-	relayPort, err := port.Get()
+	relayPort, err := testport.Get()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "qaharness: port.Get:", err)
+		fmt.Fprintln(os.Stderr, "qaharness: testport.Get:", err)
 		return 1
 	}
-	defer port.Release(relayPort)
+	defer testport.Release(relayPort)
 	relayAddr := fmt.Sprintf("127.0.0.1:%d", relayPort)
 	roomsDir := filepath.Join(scratchDir, "rooms")
 	if err := os.MkdirAll(roomsDir, 0o700); err != nil {

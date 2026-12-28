@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"tunn.sh/e2e/sim/simutil"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/x/testing/natlab"
 )
@@ -35,7 +37,7 @@ func TestExitSimAMPMidSessionHardBlackhole(t *testing.T) {
 
 	// Force initial session onto AMP-1 (direct unavailable, AMP-2 disabled initially).
 	sim.SetDirectImpairment(sim.exitA, natlab.Impairment{LossRate: 1.0})
-	sim.amp2.enabled.Store(false)
+	sim.amp2.Enabled.Store(false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -44,9 +46,9 @@ func TestExitSimAMPMidSessionHardBlackhole(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Select(exit-a via AMP-1): %v", err)
 	}
-	if st != exit.StatusPeerRelay || sim.client.RemoteIP() != sim.amp1.ep.PublicAddr().Addr() {
+	if st != exit.StatusPeerRelay || sim.client.RemoteIP() != sim.amp1.EP.PublicAddr().Addr() {
 		t.Fatalf("initial status=%q remote=%v, want peer-relay on AMP-1 (%v)",
-			st, sim.client.RemoteIP(), sim.amp1.ep.PublicAddr().Addr())
+			st, sim.client.RemoteIP(), sim.amp1.EP.PublicAddr().Addr())
 	}
 	if err := sim.echoTCP(ctx, "amp1-before-blackhole"); err != nil {
 		t.Fatalf("echoTCP before blackhole: %v", err)
@@ -54,7 +56,7 @@ func TestExitSimAMPMidSessionHardBlackhole(t *testing.T) {
 
 	// Enable healthy AMP-2 (same 25ms latency as AMP-1 had before crash), then
 	// hard-blackhole AMP-1 mid-session while traffic is actively pumped.
-	sim.amp2.enabled.Store(true)
+	sim.amp2.Enabled.Store(true)
 	blackholedAt := time.Now()
 	sim.BlackholeAMP(sim.amp1, true)
 
@@ -66,7 +68,7 @@ func TestExitSimAMPMidSessionHardBlackhole(t *testing.T) {
 	// healthy AMP-2.
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		if sim.client.RemoteIP() == sim.amp2.ep.PublicAddr().Addr() {
+		if sim.client.RemoteIP() == sim.amp2.EP.PublicAddr().Addr() {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
@@ -76,12 +78,12 @@ func TestExitSimAMPMidSessionHardBlackhole(t *testing.T) {
 	degraded := sim.getDegradedRelays()
 	t.Logf("AMP-1 hard blackhole after %s: status=%q remoteIP=%v amp1=%v amp2=%v degradedRelays=%v relayCalls=%d",
 		elapsed.Round(time.Millisecond), sim.client.Status(), sim.client.RemoteIP(),
-		sim.amp1.ep.PublicAddr().Addr(), sim.amp2.ep.PublicAddr().Addr(),
+		sim.amp1.EP.PublicAddr().Addr(), sim.amp2.EP.PublicAddr().Addr(),
 		degraded, len(sim.getRelayCalls()))
 
-	if sim.client.RemoteIP() != sim.amp2.ep.PublicAddr().Addr() {
+	if sim.client.RemoteIP() != sim.amp2.EP.PublicAddr().Addr() {
 		t.Fatalf("stalled on 100%%-blackholed AMP-1 for %s (status=%q remoteIP=%v degradedRelays=%v); failed to fail over to healthy AMP-2 (%v)",
-			elapsed.Round(time.Millisecond), sim.client.Status(), sim.client.RemoteIP(), degraded, sim.amp2.ep.PublicAddr().Addr())
+			elapsed.Round(time.Millisecond), sim.client.Status(), sim.client.RemoteIP(), degraded, sim.amp2.EP.PublicAddr().Addr())
 	}
 	if !slices.Contains(degraded, "amp-1") {
 		t.Fatalf("expected amp-1 to be marked degraded, got degradedRelays=%v", degraded)
@@ -103,8 +105,8 @@ func TestExitSimAsymmetricDownlinkLoss(t *testing.T) {
 	opts.minDwell = 200 * time.Millisecond
 	opts.healthInterval = 80 * time.Millisecond
 	sim := newExitSim(t, opts)
-	sim.amp1.enabled.Store(false)
-	sim.amp2.enabled.Store(false)
+	sim.amp1.Enabled.Store(false)
+	sim.amp2.Enabled.Store(false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -116,7 +118,7 @@ func TestExitSimAsymmetricDownlinkLoss(t *testing.T) {
 	if st != exit.StatusDirectWAN {
 		t.Fatalf("initial status=%q, want %q", st, exit.StatusDirectWAN)
 	}
-	sim.amp1.enabled.Store(true)
+	sim.amp1.Enabled.Store(true)
 	if err := sim.echoTCP(ctx, "asym-before"); err != nil {
 		t.Fatalf("echoTCP before: %v", err)
 	}
@@ -163,8 +165,8 @@ func TestExitSimAsymmetricDownlinkLossLowRTT(t *testing.T) {
 	opts.minDwell = 200 * time.Millisecond
 	opts.healthInterval = 80 * time.Millisecond
 	sim := newExitSim(t, opts)
-	sim.amp1.enabled.Store(false)
-	sim.amp2.enabled.Store(false)
+	sim.amp1.Enabled.Store(false)
+	sim.amp2.Enabled.Store(false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -173,7 +175,7 @@ func TestExitSimAsymmetricDownlinkLossLowRTT(t *testing.T) {
 	if err != nil || st != exit.StatusDirectWAN {
 		t.Fatalf("Select(exit-a): st=%q err=%v", st, err)
 	}
-	sim.amp1.enabled.Store(true)
+	sim.amp1.Enabled.Store(true)
 	if err := sim.echoTCP(ctx, "asym-lowrtt-before"); err != nil {
 		t.Fatalf("echoTCP before: %v", err)
 	}
@@ -215,8 +217,8 @@ func TestExitSimSilent5TupleBlackhole(t *testing.T) {
 	opts.portHopCooldown = 120 * time.Millisecond
 	opts.healthInterval = 80 * time.Millisecond
 	sim := newExitSim(t, opts)
-	sim.amp1.enabled.Store(false)
-	sim.amp2.enabled.Store(false)
+	sim.amp1.Enabled.Store(false)
+	sim.amp2.Enabled.Store(false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -235,7 +237,7 @@ func TestExitSimSilent5TupleBlackhole(t *testing.T) {
 	// Blackhole ONLY existing 5-tuples on exit-a; fresh client source ports
 	// pass cleanly at baseline 10ms latency.
 	blackholedAt := time.Now()
-	blocked := sim.exitA.ep.BlackholeExistingFlows()
+	blocked := sim.exitA.EP.BlackholeExistingFlows()
 	if len(blocked) == 0 {
 		t.Fatalf("expected at least one existing client flow to blackhole")
 	}
@@ -282,7 +284,7 @@ func TestExitSimMixedServerIntegration(t *testing.T) {
 	opts := defaultSimOptions(504)
 	opts.withSecondExit = true
 	sim := newExitSim(t, opts)
-	sim.amp2.enabled.Store(false)
+	sim.amp2.Enabled.Store(false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -309,12 +311,7 @@ func TestExitSimMixedServerIntegration(t *testing.T) {
 	}
 
 	// Local direct TCP echo server for verifying direct-routed targets.
-	directLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen direct echo: %v", err)
-	}
-	go serveTCPEcho(directLn)
-	t.Cleanup(func() { _ = directLn.Close() })
+	directEchoAddr := simutil.StartTCPEcho(t, "tcp", "127.0.0.1:0", "")
 
 	// Create MixedServer wired in front of sim.client.
 	mixed, err := exit.NewMixedServer(exit.MixedConfig{
@@ -324,13 +321,13 @@ func TestExitSimMixedServerIntegration(t *testing.T) {
 		DirectDial: func(dctx context.Context, network, addr string) (net.Conn, error) {
 			recordDirect(addr)
 			var d net.Dialer
-			return d.DialContext(dctx, "tcp", directLn.Addr().String())
+			return d.DialContext(dctx, "tcp", directEchoAddr)
 		},
 		ResolveDirect: func(_ context.Context, host string) ([]netip.Addr, error) {
 			return []netip.Addr{echoTargetIP}, nil
 		},
 		ListenDirectUDP: func() (net.PacketConn, error) {
-			return newEchoPacketConn(), nil
+			return simutil.NewEchoPacketConn(""), nil
 		},
 		Log: &sim.logBuf,
 	})
@@ -351,13 +348,13 @@ func TestExitSimMixedServerIntegration(t *testing.T) {
 
 	// Select exit-a over direct-wan (temporarily disable AMPs so -race CPU
 	// contention cannot race past WanWindow before the direct test steps).
-	sim.amp1.enabled.Store(false)
-	sim.amp2.enabled.Store(false)
+	sim.amp1.Enabled.Store(false)
+	sim.amp2.Enabled.Store(false)
 	st, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a"})
 	if err != nil || st != exit.StatusDirectWAN {
 		t.Fatalf("Select(exit-a): st=%q err=%v", st, err)
 	}
-	sim.amp1.enabled.Store(true)
+	sim.amp1.Enabled.Store(true)
 
 	// 1. HTTP CONNECT to public host routes through Exit (not direct).
 	sim.wan.ResetStats()
@@ -367,7 +364,7 @@ func TestExitSimMixedServerIntegration(t *testing.T) {
 	if hasDirectDial(echoTargetHost) {
 		t.Fatalf("public host %s should route through exit, not direct", echoTargetHost)
 	}
-	if got := sim.wan.StatsTo(sim.exitA.ep.PublicAddr()); got.DeliveredPackets == 0 {
+	if got := sim.wan.StatsTo(sim.exitA.EP.PublicAddr()); got.DeliveredPackets == 0 {
 		t.Fatalf("expected HTTP CONNECT traffic to flow over natlab exit-a, got %+v", got)
 	}
 
@@ -431,7 +428,7 @@ func TestExitSimMixedServerIntegration(t *testing.T) {
 	})
 	stopPump := sim.startTrafficPumper(ctx)
 	defer stopPump()
-	waitUntil(t, 8*time.Second, "switch to AMP-1 for bypass check", func() bool {
+	simutil.WaitUntil(t, 8*time.Second, "switch to AMP-1 for bypass check", func() bool {
 		return sim.client.Status() == exit.StatusPeerRelay
 	})
 	stopPump()
@@ -439,7 +436,7 @@ func TestExitSimMixedServerIntegration(t *testing.T) {
 	for _, ip := range sim.bypassIPList() {
 		mixed.AddBypassIP(ip)
 	}
-	amp1IP := sim.amp1.ep.PublicAddr().Addr()
+	amp1IP := sim.amp1.EP.PublicAddr().Addr()
 	if !mixed.IsBypassIP(amp1IP) {
 		t.Fatalf("expected AMP-1 IP %v in MixedServer bypass set", amp1IP)
 	}
@@ -453,16 +450,16 @@ func TestExitSimMixedServerIntegration(t *testing.T) {
 	// 9. Live exit node hot-swap (exit-a -> exit-b) through MixedServer without
 	// restarting MixedServer.
 	sim.SetDirectImpairment(sim.exitA, natlab.Impairment{Latency: 10 * time.Millisecond})
-	sim.amp1.enabled.Store(false)
+	sim.amp1.Enabled.Store(false)
 	if st, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-b"}); err != nil || st != exit.StatusDirectWAN {
 		t.Fatalf("Select(exit-b): st=%q err=%v", st, err)
 	}
-	sim.amp1.enabled.Store(true)
+	sim.amp1.Enabled.Store(true)
 	sim.wan.ResetStats()
 	if err := proxyHTTPConnectEcho(proxyAddr, echoTargetHost+":9000", "after-swap-exit-b"); err != nil {
 		t.Fatalf("HTTP CONNECT after swap to exit-b: %v", err)
 	}
-	if got := sim.wan.StatsTo(sim.exitB.ep.PublicAddr()); got.DeliveredPackets == 0 {
+	if got := sim.wan.StatsTo(sim.exitB.EP.PublicAddr()); got.DeliveredPackets == 0 {
 		t.Fatalf("expected traffic to exit-b after swap, got %+v", got)
 	}
 
@@ -612,7 +609,6 @@ func proxySOCKS5UDPEcho(proxyAddr string, dstIP netip.Addr, dstPort uint16, msg 
 		return err
 	}
 	defer udpConn.Close()
-	_ = udpConn.SetDeadline(time.Now().Add(4 * time.Second))
 
 	// SOCKS5 UDP header: RSV(2)=0, FRAG=0, ATYP=1(IPv4), DST.ADDR(4), DST.PORT(2), DATA.
 	ip4 := dstIP.As4()
@@ -621,21 +617,42 @@ func proxySOCKS5UDPEcho(proxyAddr string, dstIP netip.Addr, dstPort uint16, msg 
 	pkt = append(pkt, ip4[:]...)
 	pkt = binary.BigEndian.AppendUint16(pkt, dstPort)
 	pkt = append(pkt, msg...)
-	if _, err := udpConn.Write(pkt); err != nil {
-		return err
-	}
 
+	dl := time.Now().Add(4 * time.Second)
+	const attemptTimeout = 500 * time.Millisecond
 	buf := make([]byte, 2048)
-	n, err := udpConn.Read(buf)
-	if err != nil {
+	for {
+		now := time.Now()
+		if !now.Before(dl) {
+			return context.DeadlineExceeded
+		}
+		attemptDL := now.Add(attemptTimeout)
+		if dl.Before(attemptDL) {
+			attemptDL = dl
+		}
+		_ = udpConn.SetDeadline(attemptDL)
+		if _, err := udpConn.Write(pkt); err != nil {
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() && time.Now().Before(dl) {
+				continue
+			}
+			return err
+		}
+		n, err := udpConn.Read(buf)
+		if err == nil {
+			if n < 10 {
+				return fmt.Errorf("short SOCKS5 UDP reply: %d bytes", n)
+			}
+			payload := buf[10:n]
+			if !bytes.Equal(payload, []byte(msg)) {
+				return fmt.Errorf("SOCKS5 UDP echo mismatch: got %q want %q", payload, msg)
+			}
+			return nil
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() && time.Now().Before(dl) {
+			continue
+		}
 		return err
 	}
-	if n < 10 {
-		return fmt.Errorf("short SOCKS5 UDP reply: %d bytes", n)
-	}
-	payload := buf[10:n]
-	if !bytes.Equal(payload, []byte(msg)) {
-		return fmt.Errorf("SOCKS5 UDP echo mismatch: got %q want %q", payload, msg)
-	}
-	return nil
 }

@@ -618,6 +618,8 @@ func TestLinkSimBulkUploadSurvivesLiveUpgradeAndDrop(t *testing.T) {
 	swapDone := make(chan struct{})
 	dropReady := make(chan struct{})
 	dropDone := make(chan struct{})
+	serverRelease := make(chan struct{})
+	defer close(serverRelease)
 	type recvResult struct {
 		sum []byte
 		n   int
@@ -632,7 +634,7 @@ func TestLinkSimBulkUploadSurvivesLiveUpgradeAndDrop(t *testing.T) {
 	opts.upgradeDelay = 100 * time.Millisecond
 	opts.upgradeCooldown = 150 * time.Millisecond
 	opts.upgradeBackoff = []time.Duration{150 * time.Millisecond, 250 * time.Millisecond}
-	opts.onStream = func(_ context.Context, c net.Conn) {
+	opts.onStream = func(sctx context.Context, c net.Conn) {
 		h := sha256.New()
 		buf := make([]byte, 64<<10)
 		var total int
@@ -661,6 +663,12 @@ func TestLinkSimBulkUploadSurvivesLiveUpgradeAndDrop(t *testing.T) {
 			}
 		}
 		recvCh <- recvResult{sum: h.Sum(nil), n: total}
+		// Hold server stream open until the test verifies ResumeSessionCount(),
+		// avoiding a race with OnStream's deferred c.Close().
+		select {
+		case <-serverRelease:
+		case <-sctx.Done():
+		}
 	}
 	sim := newLinkSim(t, opts)
 

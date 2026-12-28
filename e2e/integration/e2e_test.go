@@ -25,7 +25,7 @@ import (
 	"testing"
 	"time"
 
-	"tunn.sh/e2e/internal/port"
+	"tunn.sh/internal/testport"
 )
 
 var serverBin, clientBin string
@@ -110,15 +110,10 @@ const host = "tunnsrv" // resolved via the per-identity ssh config
 // it is a separate process, so a drawn-and-closed ephemeral number is up for
 // grabs by any other `go test` (the release run, a dispatcher worker's own
 // worktree) until that server binds it — the TOCTOU behind the "relay: bind:
-// address already in use" / "server did not start" flakes. See e2e/internal/port.
+// address already in use" / "server did not start" flakes. See internal/testport.
 func freePort(t *testing.T) int {
 	t.Helper()
-	p, err := port.Get()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { port.Release(p) })
-	return p
+	return testport.FreeTCPPort(t)
 }
 
 // startServer runs the server binary with args (and any extra env), capturing

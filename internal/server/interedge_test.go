@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,17 +11,13 @@ import (
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/testport"
 )
 
 // freeEdgeAddr is a loopback HOST:PORT nothing listens on.
 func freeEdgeAddr(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	return ln.Addr().String()
+	return testport.FreeTCPAddr(t)
 }
 
 // newRedisServer builds a server on mr with inter-edge address edgeAddr.
