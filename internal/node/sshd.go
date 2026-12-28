@@ -21,6 +21,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/atomicfile"
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/netmon"
@@ -163,6 +164,11 @@ type innerServer struct {
 	// auto mode chose :443), so Run preserves the working transport across
 	// non-roam reconnects.
 	lastConnectedFallback atomic.Bool
+
+	// rotateAttempted limits automatic legacy-key rotation to at most one
+	// attempt per process lifetime so a server refusal (e.g. ErrKeyTaken)
+	// never causes a retry loop.
+	rotateAttempted atomic.Bool
 
 	mu       sync.RWMutex
 	keys     map[string]bool               // ssh wire-format public keys
@@ -946,6 +952,34 @@ func dialLoopbackContext(ctx context.Context, host string, port int) (net.Conn, 
 	return d.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), p))
 }
 
+// HostKeyPath returns the path to the node's persistent ed25519 host key
+// (<dataDir>/host_ed25519), or "" when dataDir is empty.
+func HostKeyPath(dataDir string) string {
+	if strings.TrimSpace(dataDir) == "" {
+		return ""
+	}
+	return filepath.Join(dataDir, "host_ed25519")
+}
+
+// EnsureHostKey loads or generates the node's persistent ed25519 host key at
+// <dataDir>/host_ed25519 (mode 0600 OpenSSH private key PEM) and returns its
+// path, private key, and SSH public key.
+func EnsureHostKey(dataDir string) (path string, priv ed25519.PrivateKey, pub ssh.PublicKey, err error) {
+	path = HostKeyPath(dataDir)
+	if path == "" {
+		return "", nil, nil, errors.New("host key: empty data dir")
+	}
+	priv, err = loadOrCreateHostKey(dataDir)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	pub, err = ssh.NewPublicKey(priv.Public())
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return path, priv, pub, nil
+}
+
 // loadOrCreateHostKey keeps a persistent ed25519 host key in the node's data
 // dir ($data, e.g. ~/.local/share/tunn.sh/host_ed25519) so callers'
 // known_hosts stay valid across reconnects — and survive clearing the state
@@ -978,11 +1012,7 @@ func loadOrCreateHostKey(dir string) (ed25519.PrivateKey, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, pem.EncodeToMemory(block), 0o600); err != nil {
-		return nil, err
-	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := atomicfile.Write(path, "host_ed25519.*.tmp", pem.EncodeToMemory(block), 0o600); err != nil {
 		return nil, err
 	}
 	return priv, nil

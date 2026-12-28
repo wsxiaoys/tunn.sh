@@ -76,6 +76,9 @@ func ssh443AutoProxyCommand(cfg Config) string {
 // relay — so a node whose key is pinned in ~/.ssh/config still authenticates
 // the upgrade, not just one using the agent or a default key.
 func ssh443Identities(cfg Config) []string {
+	if useHostKeyActive(cfg) {
+		return []string{HostKeyPath(cfg.DataDir)}
+	}
 	ids := ssh443.IdentityFlags(cfg.SSH)
 	host, port := splitServer(cfg.Server)
 	if id := sshresolve.ResolveIdentity(cfg.SSH, host, port); id != "" && !slices.Contains(ids, id) {
