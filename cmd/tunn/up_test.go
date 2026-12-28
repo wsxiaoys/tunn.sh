@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/device/cli"
+	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
@@ -207,6 +208,15 @@ func TestDownIdempotent(t *testing.T) {
 // a cancel func, and the exit code chan.
 func startTestUpServer(t *testing.T, _ bool, onShutdown ...func()) (addr string, cancel context.CancelFunc, done <-chan int, signalStarts *atomic.Int32) {
 	t.Helper()
+	var shutdownFn func()
+	if len(onShutdown) > 0 {
+		shutdownFn = onShutdown[0]
+	}
+	return startTestUpServerWithRelay(t, "127.0.0.1:9", shutdownFn)
+}
+
+func startTestUpServerWithRelay(t *testing.T, relay string, onShutdown func()) (addr string, cancel context.CancelFunc, done <-chan int, signalStarts *atomic.Int32) {
+	t.Helper()
 	signalStarts = &atomic.Int32{}
 	signalStarted := make(chan struct{}, 1)
 	appDeps.Daemon.RunSignal = func(ctx context.Context, cfg cli.SignalProxyConfig) error {
@@ -223,33 +233,29 @@ func startTestUpServer(t *testing.T, _ bool, onShutdown ...func()) (addr string,
 		appDeps.Daemon.FetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
 	}
 
-	var shutdownFn func()
-	if len(onShutdown) > 0 {
-		shutdownFn = onShutdown[0]
-	}
-
 	ctx, cancelFn := context.WithCancel(context.Background())
 	readyCh := make(chan string, 1)
 	doneCh := make(chan int, 1)
 	finished := make(chan struct{})
+	var stderr syncBuffer
 	go func() {
 		defer close(finished)
 		doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
 			Mode:            daemonModeForegroundDevice,
 			PanelListenAddr: "127.0.0.1:0",
-			RelayOverride:   "127.0.0.1:9",
+			RelayOverride:   relay,
 			RelaySet:        true,
 			LogPath:         daemonLogFilePath(),
 			OnReady:         func(bound, _ string) { readyCh <- bound },
-			OnShutdown:      shutdownFn,
-		}, &strings.Builder{})
+			OnShutdown:      onShutdown,
+		}, &stderr)
 	}()
 
 	select {
 	case addr = <-readyCh:
 	case <-time.After(5 * time.Second):
 		cancelFn()
-		t.Fatal("serveUp did not become ready")
+		t.Fatalf("serveUp did not become ready (stderr %q)", stderr.String())
 	}
 	select {
 	case <-signalStarted:
@@ -265,6 +271,63 @@ func startTestUpServer(t *testing.T, _ bool, onShutdown ...func()) (addr string,
 		}
 	})
 	return addr, cancelFn, doneCh, signalStarts
+}
+
+func getJSON[T any](t *testing.T, rawURL string) T {
+	t.Helper()
+	resp, err := http.Get(rawURL)
+	if err != nil {
+		t.Fatalf("GET %s: %v", rawURL, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("GET %s status = %d: %s", rawURL, resp.StatusCode, b)
+	}
+	var out T
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode GET %s: %v", rawURL, err)
+	}
+	return out
+}
+
+func postJSONRaw(t *testing.T, rawURL, body string, headers map[string]string) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, rawURL, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("NewRequest POST %s: %v", rawURL, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST %s: %v", rawURL, err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	return resp.StatusCode, b
+}
+
+func assertUnifiedRoutesTunn(t *testing.T, exitAddr, stage string) {
+	t.Helper()
+	c := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: exitAddr})},
+		Timeout:   2 * time.Second,
+	}
+	resp, err := c.Get("http://box.tunn:8080/hello")
+	if err != nil {
+		t.Fatalf("%s: proxied GET *.tunn to unified proxy: %v", stage, err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("%s: read unified proxy response body: %v", stage, err)
+	}
+	if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(body), "<title>502 Bad Gateway · tunn</title>") {
+		t.Fatalf("%s: unified proxy status = %d (body %q), want 502 webproxy page", stage, resp.StatusCode, string(body))
+	}
 }
 
 // Foreground lifecycle: web_enabled starts false, POST /v1/web flips proxy
@@ -397,47 +460,11 @@ func TestUpForegroundLifecycleAndToggle(t *testing.T) {
 		t.Fatalf("proxied GET to panel port status = %d, want 403", resp.StatusCode)
 	}
 
-	stResp, err := http.Get(baseURL + "/v1/status")
-	if err != nil {
-		t.Fatalf("GET /v1/status: %v", err)
-	}
-	var initRep statusReport
-	if err := json.NewDecoder(stResp.Body).Decode(&initRep); err != nil {
-		stResp.Body.Close()
-		t.Fatalf("decode /v1/status: %v", err)
-	}
-	stResp.Body.Close()
+	initRep := getJSON[statusReport](t, baseURL+"/v1/status")
 	if initRep.Device.Exit == nil || initRep.Device.Exit.Listen == "" {
 		t.Fatalf("status device.exit = %+v, want non-empty listen", initRep.Device.Exit)
 	}
-	unifiedProxyClient := &http.Client{
-		Transport: &http.Transport{
-			Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: initRep.Device.Exit.Listen}),
-		},
-		Timeout: 2 * time.Second,
-	}
-	assertUnifiedRoutesTunn := func(stage string) {
-		t.Helper()
-		resp, err := unifiedProxyClient.Get("http://box.tunn:8080/hello")
-		if err != nil {
-			t.Fatalf("%s: proxied GET *.tunn to unified proxy: %v", stage, err)
-		}
-		body, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			t.Fatalf("%s: read unified proxy response body: %v", stage, err)
-		}
-		if resp.StatusCode == http.StatusForbidden {
-			t.Fatalf("%s: unified proxy rejected *.tunn with 403", stage)
-		}
-		if resp.StatusCode != http.StatusBadGateway {
-			t.Fatalf("%s: unified proxy status = %d, want %d (body %q)", stage, resp.StatusCode, http.StatusBadGateway, string(body))
-		}
-		if !strings.Contains(string(body), "<title>502 Bad Gateway · tunn</title>") {
-			t.Fatalf("%s: unified proxy 502 body missing webproxy marker: %q", stage, string(body))
-		}
-	}
-	assertUnifiedRoutesTunn("while PAC off")
+	assertUnifiedRoutesTunn(t, initRep.Device.Exit.Listen, "while PAC off")
 
 	// 4. POST /v1/web {"enabled":true} applies System PAC.
 	postToggle := func(enabled bool) webToggleResp {
@@ -471,14 +498,14 @@ func TestUpForegroundLifecycleAndToggle(t *testing.T) {
 	}
 
 	// While System PAC is ON, unified proxy continues forwarding *.tunn.
-	assertUnifiedRoutesTunn("while PAC on")
+	assertUnifiedRoutesTunn(t, initRep.Device.Exit.Listen, "while PAC on")
 
 	// 5. POST /v1/web {"enabled":false} restores System PAC; unified proxy still forwards *.tunn.
 	offResp := postToggle(false)
 	if offResp.Enabled || offResp.PACState != "off" || restored.Load() != 1 {
 		t.Fatalf("toggle off resp = %+v, restored = %d", offResp, restored.Load())
 	}
-	assertUnifiedRoutesTunn("after PAC disable")
+	assertUnifiedRoutesTunn(t, initRep.Device.Exit.Listen, "after PAC disable")
 
 	// 6. `/` and `/v1/status` still answer, and `_signal` was never restarted.
 	if resp, err := http.Get(baseURL + "/v1/status"); err != nil || resp.StatusCode != 200 {
@@ -605,28 +632,8 @@ func TestUpWebTogglePACErrorKeepsStateCoherent(t *testing.T) {
 		t.Fatalf("prefs.json after failed enable = (%+v, %v), want web.enabled=false", p, err)
 	}
 
-	// Unified proxy still accepts *.tunn forwarding (not 403; fails dialing box.tunn with 502).
 	if rep.Device.Exit != nil && rep.Device.Exit.Listen != "" {
-		unifiedURL, _ := url.Parse("http://" + rep.Device.Exit.Listen)
-		unifiedClient := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(unifiedURL)}}
-		presp, err := unifiedClient.Get("http://box.tunn/")
-		if err != nil {
-			t.Fatal(err)
-		}
-		pbody, err := io.ReadAll(presp.Body)
-		presp.Body.Close()
-		if err != nil {
-			t.Fatalf("read unified proxy response body: %v", err)
-		}
-		if presp.StatusCode == http.StatusForbidden {
-			t.Fatalf("unified proxy status after failed enable = 403, want forwarding attempt (non-403)")
-		}
-		if presp.StatusCode != http.StatusBadGateway {
-			t.Fatalf("unified proxy status after failed enable = %d, want %d (body %q)", presp.StatusCode, http.StatusBadGateway, string(pbody))
-		}
-		if !strings.Contains(string(pbody), "<title>502 Bad Gateway · tunn</title>") {
-			t.Fatalf("unified proxy 502 body missing webproxy marker: %q", string(pbody))
-		}
+		assertUnifiedRoutesTunn(t, rep.Device.Exit.Listen, "after failed enable")
 	}
 
 	// 2. Now enable succeeds, then disable fails with RestorePAC error -> 500, stays enabled everywhere.
@@ -1187,21 +1194,12 @@ func waitForUpSignalSocket(t *testing.T, dir string, logBuf *syncBuffer) {
 	}
 }
 
-func freeLoopbackPort(t *testing.T) string {
-	t.Helper()
-	return fmt.Sprintf("%d", testport.FreeTCPPortPair(t))
-}
-
-func isBindAddrInUse(code int, log string) bool {
-	return code == exitErr && testport.IsAddrInUseString(log)
-}
-
 func runDaemonRetryBind(t *testing.T, logPath string) (int, string, []byte) {
 	t.Helper()
 	const maxAttempts = 5
 	var lastAttemptLog string
 	for range maxAttempts {
-		port := freeLoopbackPort(t)
+		port := fmt.Sprintf("%d", testport.FreeTCPPortPair(t))
 		prev, _ := os.ReadFile(logPath)
 		offset := len(prev)
 
@@ -1216,7 +1214,7 @@ func runDaemonRetryBind(t *testing.T, logPath string) (int, string, []byte) {
 			attemptLog = string(data[offset:])
 		}
 		lastAttemptLog = attemptLog
-		if isBindAddrInUse(code, attemptLog) {
+		if code == exitErr && testport.IsAddrInUseString(attemptLog) {
 			continue
 		}
 		return code, errb.String(), data
@@ -1228,8 +1226,6 @@ func runDaemonRetryBind(t *testing.T, logPath string) (int, string, []byte) {
 func TestUpDaemonLogFlag(t *testing.T) {
 	statusEnv(t)
 	withAppDeps(t)
-	origRunNode := appDeps.Daemon.RunNode
-	t.Cleanup(func() { appDeps.Daemon.RunNode = origRunNode })
 
 	appDeps.Daemon.RunNode = func(context.Context, node.Config) error {
 		return nil // clean exit triggers immediate return from runDaemon when device is off
@@ -1435,15 +1431,15 @@ func TestUpRewritePromptAndOpenRedirectValidation(t *testing.T) {
 	mux := (&daemonSupervisor{devRunning: true, devRT: rt}).buildMux()
 	srv := localSecurityMiddleware(22879, mux, nil)
 
-	rec := &responseCapture{header: make(http.Header)}
+	rec := httptest.NewRecorder()
 	req, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:22879/v1/web/rewrite-prompt?id="+id, nil)
 	req.Host = "127.0.0.1:22879"
 	srv.ServeHTTP(rec, req)
-	if rec.code != http.StatusOK {
-		t.Fatalf("GET /v1/web/rewrite-prompt status = %d, want 200 (body=%s)", rec.code, rec.body.String())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/web/rewrite-prompt status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
 	}
 	var got rewritePrompt
-	if err := json.NewDecoder(&rec.body).Decode(&got); err != nil {
+	if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
 		t.Fatal(err)
 	}
 	if got.Origin != "laptop.tunn:5173" || got.URL != "http://laptop.tunn:5173/dashboard?tab=1" || got.Status != 403 {
@@ -1451,12 +1447,12 @@ func TestUpRewritePromptAndOpenRedirectValidation(t *testing.T) {
 	}
 
 	// Unknown ID returns 404.
-	rec404 := &responseCapture{header: make(http.Header)}
+	rec404 := httptest.NewRecorder()
 	req404, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:22879/v1/web/rewrite-prompt?id=nonexistent", nil)
 	req404.Host = "127.0.0.1:22879"
 	srv.ServeHTTP(rec404, req404)
-	if rec404.code != http.StatusNotFound {
-		t.Fatalf("unknown prompt status = %d, want 404", rec404.code)
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("unknown prompt status = %d, want 404", rec404.Code)
 	}
 
 	// Expired prompt returns 404.
@@ -1466,22 +1462,12 @@ func TestUpRewritePromptAndOpenRedirectValidation(t *testing.T) {
 	rt.prompts[id] = p
 	rt.promptMu.Unlock()
 
-	recExp := &responseCapture{header: make(http.Header)}
+	recExp := httptest.NewRecorder()
 	srv.ServeHTTP(recExp, req)
-	if recExp.code != http.StatusNotFound {
-		t.Fatalf("expired prompt status = %d, want 404", recExp.code)
+	if recExp.Code != http.StatusNotFound {
+		t.Fatalf("expired prompt status = %d, want 404", recExp.Code)
 	}
 }
-
-type responseCapture struct {
-	header http.Header
-	code   int
-	body   bytes.Buffer
-}
-
-func (r *responseCapture) Header() http.Header         { return r.header }
-func (r *responseCapture) WriteHeader(statusCode int)  { r.code = statusCode }
-func (r *responseCapture) Write(b []byte) (int, error) { return r.body.Write(b) }
 
 func TestWebUIHandlerPlaceholderAndBundle(t *testing.T) {
 	t.Parallel()
@@ -1791,4 +1777,174 @@ func startUnifiedDaemonWithRetry(
 	}
 	t.Fatalf("unified daemon failed with bind collision after %d attempts (%s)", maxAttempts, lastErr)
 	return "", "", nil, nil
+}
+
+// ── LocalAPI /v1/ping & status report (folded from up_ping_test.go) ────────
+
+func TestHandlePingGetPostAndDedupe(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+
+	pingFn := func(_ context.Context, _ string, target string, _ io.Writer) (ping.PingResult, error) {
+		calls.Add(1)
+		started <- struct{}{}
+		<-release
+		return ping.PingResult{
+			Target:    target,
+			CallerNAT: "cone",
+			NodeNAT:   "cone",
+			Verdict:   "direct-wan",
+			Routes: []ping.RouteResult{
+				{Route: ping.RouteLAN, Status: ping.StatusSkipped, Detail: "no lan"},
+				{Route: ping.RouteWAN, Status: ping.StatusOK, AvgMs: 12.4, MinMs: 11.1, P95Ms: 14.0, Count: 3},
+				{Route: ping.RoutePeer, Status: ping.StatusOK, Amp: true, AvgMs: 19.2, Count: 3},
+				{Route: ping.RouteRelay, Status: ping.StatusOK, AvgMs: 38.5, Count: 3},
+			},
+		}, nil
+	}
+
+	rt := newUpRuntime("127.0.0.1:22879", 22879, nil, "tunn.sh", "", false, newLogRing(16), io.Discard, false, daemonDeps{PingRun: pingFn})
+	mux := (&daemonSupervisor{cfg: daemonSupervisorConfig{RelayOverride: "tunn.sh", RelaySet: true}, pingRT: rt, devRunning: true, devRT: rt}).buildMux()
+
+	// Initial GET returns empty results map.
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/ping", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/ping status = %d, want 200", rec.Code)
+	}
+	var initBody struct {
+		Results map[string]ping.PingResult `json:"results"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &initBody); err != nil {
+		t.Fatalf("decode GET /v1/ping: %v", err)
+	}
+	if initBody.Results == nil || len(initBody.Results) != 0 {
+		t.Fatalf("expected empty results map, got %+v", initBody.Results)
+	}
+
+	// Concurrent POSTs for same target (with and without .tunn) must deduplicate.
+	var wg sync.WaitGroup
+	codes := make([]int, 2)
+	bodies := make([][]byte, 2)
+	targets := []string{`{"target":"build-box"}`, `{"target":"build-box.tunn"}`}
+
+	runPost := func(idx int) {
+		defer wg.Done()
+		r := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/ping", strings.NewReader(targets[idx]))
+		mux.ServeHTTP(r, req)
+		codes[idx] = r.Code
+		bodies[idx] = r.Body.Bytes()
+	}
+
+	wg.Add(1)
+	go runPost(0)
+	// Wait until request 0 is actively inside upPingRun so pingInFlight["build-box"] is populated.
+	<-started
+
+	wg.Add(1)
+	go runPost(1)
+	// Let request 1 join the in-flight call before releasing.
+	select {
+	case <-started:
+		t.Fatal("second request spawned a duplicate upPingRun")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	wg.Wait()
+
+	if calls.Load() != 1 {
+		t.Fatalf("upPingRun called %d times, want 1 (in-flight dedupe)", calls.Load())
+	}
+	for i := range 2 {
+		if codes[i] != http.StatusOK {
+			t.Fatalf("POST[%d] status = %d, want 200 (body=%s)", i, codes[i], string(bodies[i]))
+		}
+		var res ping.PingResult
+		if err := json.Unmarshal(bodies[i], &res); err != nil {
+			t.Fatalf("decode POST[%d]: %v", i, err)
+		}
+		if res.Target != "build-box" || len(res.Routes) != 4 {
+			t.Fatalf("unexpected POST[%d] result: %+v", i, res)
+		}
+	}
+
+	// Subsequent GET returns the cached result.
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/ping", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/ping after POST status = %d, want 200", rec.Code)
+	}
+	var cached struct {
+		Results map[string]ping.PingResult `json:"results"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &cached); err != nil {
+		t.Fatalf("decode cached GET: %v", err)
+	}
+	if got, ok := cached.Results["build-box"]; !ok || got.Verdict != "direct-wan" {
+		t.Fatalf("expected cached build-box result, got %+v", cached.Results)
+	}
+}
+
+func TestHandlePingValidationAndErrors(t *testing.T) {
+	t.Parallel()
+	pingFn := func(_ context.Context, _, _ string, _ io.Writer) (ping.PingResult, error) {
+		return ping.PingResult{}, errors.New("target offline")
+	}
+
+	rt := newUpRuntime("127.0.0.1:22879", 22879, nil, "tunn.sh", "", false, newLogRing(16), io.Discard, false, daemonDeps{PingRun: pingFn})
+	mux := (&daemonSupervisor{cfg: daemonSupervisorConfig{RelayOverride: "tunn.sh", RelaySet: true}, pingRT: rt, devRunning: true, devRT: rt}).buildMux()
+
+	badBodies := []string{
+		`{}`,
+		`{"target":""}`,
+		`{"target":"bad target"}`,
+		`{"target":"../etc/passwd"}`,
+		`{"target":"-v"}`,
+		`{"target":"--help"}`,
+		`{"target":"."}`,
+		`{"target":".."}`,
+		`{"target":".tunn"}`,
+		`{"target":"a..b"}`,
+		`{"target":"trailing."}`,
+		`{"target":"` + strings.Repeat("a", 129) + `"}`,
+	}
+	for _, b := range badBodies {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/ping", bytes.NewBufferString(b)))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("POST %s status = %d, want 400", b, rec.Code)
+		}
+	}
+
+	// Valid target that fails ping returns 502.
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/ping", strings.NewReader(`{"target":"exit-box"}`)))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("POST failing ping status = %d, want 502", rec.Code)
+	}
+}
+
+func TestStatusReportIncludesNotesPathAndSessions(t *testing.T) {
+	cfgDir := t.TempDir()
+	stateDir := t.TempDir()
+	t.Setenv("TUNN_CONFIG", cfgDir)
+	t.Setenv("TUNN_STATE", stateDir)
+
+	tracker := newDialSessionTrackerWithPID(stateDir, os.Getpid(), "workstation-a.tunn", "22")
+	tracker.EnsureWritten()
+	defer tracker.Close()
+
+	rt := newUpRuntime("127.0.0.1:22879", 22879, nil, "tunn.sh", "", false, newLogRing(16), io.Discard, false, daemonDeps{})
+	rep := buildStatusReport(rt.deviceStatus())
+
+	wantNotes := filepath.Join(cfgDir, "NOTES.md")
+	if rep.NotesPath != wantNotes {
+		t.Fatalf("NotesPath = %q, want %q", rep.NotesPath, wantNotes)
+	}
+	if len(rep.Device.Sessions) != 1 || rep.Device.Sessions[0].Target != "workstation-a" {
+		t.Fatalf("Device.Sessions = %+v, want [workstation-a]", rep.Device.Sessions)
+	}
 }

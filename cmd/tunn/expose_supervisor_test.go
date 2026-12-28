@@ -196,16 +196,8 @@ func TestExposeSupervisorLifecycleAndRedaction(t *testing.T) {
 	var starts atomic.Int32
 	procReady := make(chan *fakeExposeProc, 4)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	sup := newExposeSupervisor(ctx, exposeSupervisorConfig{
-		Relay:          func() string { return "tunn.sh" },
-		DataDir:        func() string { return "" },
-		SSH:            func() []string { return []string{"ssh"} },
+	sup := newTestExposeSupervisor(t, exposeSupervisorConfig{
 		Log:            &logBuf,
-		SSH443Policy:   func(string) string { return "off" },
-		Netmon:         func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
 		InitialBackoff: 15 * time.Millisecond,
 		MaxBackoff:     60 * time.Millisecond,
 		HealthyReset:   50 * time.Millisecond,
@@ -221,7 +213,6 @@ func TestExposeSupervisorLifecycleAndRedaction(t *testing.T) {
 			return p, nil
 		},
 	})
-	defer sup.StopAll()
 
 	sup.Upsert(prefs.ExposeRule{
 		Name:   "web",
@@ -289,16 +280,9 @@ func TestExposeSupervisor443FallbackAndErrorClassification(t *testing.T) {
 		var specs []exposeRunSpec
 		var mu sync.Mutex
 
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-
-		sup := newExposeSupervisor(ctx, exposeSupervisorConfig{
-			Relay:          func() string { return "tunn.sh" },
-			DataDir:        func() string { return "" },
-			SSH:            func() []string { return []string{"ssh"} },
+		sup := newTestExposeSupervisor(t, exposeSupervisorConfig{
 			SSH443Policy:   func(string) string { return "auto" },
 			SSH443URL:      func(string) (string, bool) { return "wss://tunn.sh:443", true },
-			Netmon:         func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
 			InitialBackoff: 5 * time.Second, // long backoff proves :443 retry is immediate
 			Start: func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
 				mu.Lock()
@@ -320,7 +304,6 @@ func TestExposeSupervisor443FallbackAndErrorClassification(t *testing.T) {
 				return p, nil
 			},
 		})
-		defer sup.StopAll()
 
 		sup.Upsert(prefs.ExposeRule{Name: "web", Target: "127.0.0.1:3000"})
 		st, ok := sup.WaitInitial(context.Background(), "web", 2*time.Second)
@@ -338,15 +321,9 @@ func TestExposeSupervisor443FallbackAndErrorClassification(t *testing.T) {
 		t.Parallel()
 		var attempts atomic.Int32
 
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-
-		sup := newExposeSupervisor(ctx, exposeSupervisorConfig{
-			Relay:          func() string { return "tunn.sh" },
-			DataDir:        func() string { return "" },
+		sup := newTestExposeSupervisor(t, exposeSupervisorConfig{
 			SSH443Policy:   func(string) string { return "auto" },
 			SSH443URL:      func(string) (string, bool) { return "wss://tunn.sh:443", true },
-			Netmon:         func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
 			InitialBackoff: 5 * time.Second,
 			Start: func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
 				attempts.Add(1)
@@ -358,7 +335,6 @@ func TestExposeSupervisor443FallbackAndErrorClassification(t *testing.T) {
 				return p, nil
 			},
 		})
-		defer sup.StopAll()
 
 		sup.Upsert(prefs.ExposeRule{Name: "app", Target: "127.0.0.1:3000"})
 		st, ok := sup.WaitInitial(context.Background(), "app", 2*time.Second)
@@ -372,6 +348,29 @@ func TestExposeSupervisor443FallbackAndErrorClassification(t *testing.T) {
 			t.Fatalf("attempts = %d, want 1 (must not trigger :443 fallback on server refusal)", attempts.Load())
 		}
 	})
+}
+
+func newTestExposeSupervisor(t *testing.T, cfg exposeSupervisorConfig) *exposeSupervisor {
+	t.Helper()
+	if cfg.Relay == nil {
+		cfg.Relay = func() string { return "tunn.sh" }
+	}
+	if cfg.DataDir == nil {
+		cfg.DataDir = func() string { return "" }
+	}
+	if cfg.SSH == nil {
+		cfg.SSH = func() []string { return []string{"ssh"} }
+	}
+	if cfg.SSH443Policy == nil {
+		cfg.SSH443Policy = func(string) string { return "off" }
+	}
+	if cfg.Netmon == nil {
+		cfg.Netmon = func(context.Context) (<-chan netmon.Change, func()) { return nil, nil }
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	sup := newExposeSupervisor(ctx, cfg)
+	t.Cleanup(func() { sup.StopAll(); cancel() })
+	return sup
 }
 
 func waitForCond(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
@@ -405,13 +404,7 @@ func TestExposeSupervisorNetmonFastReconnect(t *testing.T) {
 	procCh := make(chan *fakeExposeProc, 8)
 	var attempt atomic.Int32
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	sup := newExposeSupervisor(ctx, exposeSupervisorConfig{
-		Relay:          func() string { return "tunn.sh" },
-		DataDir:        func() string { return "" },
-		SSH443Policy:   func(string) string { return "off" },
+	sup := newTestExposeSupervisor(t, exposeSupervisorConfig{
 		InitialBackoff: 10 * time.Second, // huge backoff to prove netmon wakes immediately
 		MaxBackoff:     30 * time.Second,
 		Netmon: func(context.Context) (<-chan netmon.Change, func()) {
@@ -436,7 +429,6 @@ func TestExposeSupervisorNetmonFastReconnect(t *testing.T) {
 			return p, nil
 		},
 	})
-	defer sup.StopAll()
 
 	sup.Upsert(prefs.ExposeRule{Name: "web", Target: "127.0.0.1:3000"})
 	<-procCh // attempt 1 fails
@@ -488,14 +480,7 @@ func TestExposeSupervisorSiblingIsolation(t *testing.T) {
 	startsByName := map[string]int{}
 	activeProcs := map[string]*fakeExposeProc{}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	sup := newExposeSupervisor(ctx, exposeSupervisorConfig{
-		Relay:        func() string { return "tunn.sh" },
-		DataDir:      func() string { return "" },
-		SSH443Policy: func(string) string { return "off" },
-		Netmon:       func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
+	sup := newTestExposeSupervisor(t, exposeSupervisorConfig{
 		Start: func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
 			p := newFakeExposeProc()
 			mu.Lock()
@@ -510,7 +495,6 @@ func TestExposeSupervisorSiblingIsolation(t *testing.T) {
 			return p, nil
 		},
 	})
-	defer sup.StopAll()
 
 	sup.Upsert(prefs.ExposeRule{Name: "web", Target: "127.0.0.1:3000"})
 	sup.Upsert(prefs.ExposeRule{Name: "api", Target: "127.0.0.1:8080"})
@@ -752,14 +736,8 @@ func TestExposeSupervisorExponentialBackoffAndReset(t *testing.T) {
 		var attempt atomic.Int32
 		doneCh := make(chan struct{})
 
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-
-		sup := newExposeSupervisor(ctx, exposeSupervisorConfig{
-			Relay:          func() string { return "tunn.sh" },
-			DataDir:        func() string { return "" },
+		sup := newTestExposeSupervisor(t, exposeSupervisorConfig{
 			SSH443Policy:   func(string) string { return "off" },
-			Netmon:         func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
 			InitialBackoff: 60 * time.Millisecond,
 			MaxBackoff:     200 * time.Millisecond,
 			HealthyReset:   80 * time.Millisecond,
@@ -793,7 +771,6 @@ func TestExposeSupervisorExponentialBackoffAndReset(t *testing.T) {
 				return p, nil
 			},
 		})
-		defer sup.StopAll()
 
 		sup.Upsert(prefs.ExposeRule{Name: "web", Target: "127.0.0.1:3000"})
 		select {

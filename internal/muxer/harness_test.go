@@ -1,7 +1,10 @@
 package muxer
 
 import (
+	"encoding/json"
 	"errors"
+	"os"
+	"reflect"
 	"slices"
 	"testing"
 )
@@ -13,54 +16,80 @@ func withLookPath(t *testing.T, fn func(string) (string, error)) {
 	t.Cleanup(func() { lookPath = prev })
 }
 
+func TestHarnessRegistryMatchesTunnCtrlContract(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile("../../testdata/contracts/tunn_ctrl.json")
+	if err != nil {
+		t.Fatalf("read tunn_ctrl.json: %v", err)
+	}
+	var doc struct {
+		Version   int           `json:"version"`
+		Contract  string        `json:"contract"`
+		Harnesses []HarnessInfo `json:"harnesses"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal tunn_ctrl.json: %v", err)
+	}
+	if doc.Version != 1 || doc.Contract != "tunn_ctrl" {
+		t.Fatalf("unexpected contract header: version=%d contract=%q", doc.Version, doc.Contract)
+	}
+	got := CanonicalHarnesses()
+	if !reflect.DeepEqual(got, doc.Harnesses) || len(got) != 5 {
+		t.Fatalf("CanonicalHarnesses() = %+v, want 5 matching %+v", got, doc.Harnesses)
+	}
+	for _, h := range got {
+		if label := harnessDisplayLabel(h.ID); label != h.Label {
+			t.Errorf("harnessDisplayLabel(%q) = %q, want %q", h.ID, label, h.Label)
+		}
+		if argv, err := harnessCommand(h.ID, ""); err != nil || len(argv) != 1 {
+			t.Errorf("harnessCommand(%q, %q) = (%v, %v), want 1-arg command", h.ID, "", argv, err)
+		}
+	}
+}
+
 func TestAvailableHarnesses(t *testing.T) {
-	t.Run("all installed preserves registry order", func(t *testing.T) {
-		withLookPath(t, func(file string) (string, error) {
-			return "/usr/local/bin/" + file, nil
-		})
-		got := AvailableHarnesses()
-		want := []HarnessInfo{
-			{ID: "claude", Label: "Claude Code"},
-			{ID: "antigravity", Label: "Antigravity"},
-			{ID: "codex", Label: "Codex"},
-			{ID: "opencode", Label: "OpenCode"},
-			{ID: "pi", Label: "Pi"},
-		}
-		if len(got) != len(want) {
-			t.Fatalf("AvailableHarnesses = %+v, want %+v", got, want)
-		}
-		for i := range want {
-			if got[i] != want[i] {
-				t.Errorf("AvailableHarnesses[%d] = %+v, want %+v", i, got[i], want[i])
+	cases := []struct {
+		name  string
+		avail func(string) bool
+		want  []HarnessInfo
+	}{
+		{
+			name:  "all installed preserves registry order",
+			avail: func(string) bool { return true },
+			want: []HarnessInfo{
+				{ID: "claude", Label: "Claude Code"},
+				{ID: "antigravity", Label: "Antigravity"},
+				{ID: "codex", Label: "Codex"},
+				{ID: "opencode", Label: "OpenCode"},
+				{ID: "pi", Label: "Pi"},
+			},
+		},
+		{
+			name:  "subset checks LaunchCmd including agy for antigravity",
+			avail: func(file string) bool { return file == "agy" || file == "pi" },
+			want: []HarnessInfo{
+				{ID: "antigravity", Label: "Antigravity"},
+				{ID: "pi", Label: "Pi"},
+			},
+		},
+		{
+			name:  "none installed returns nil",
+			avail: func(string) bool { return false },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			withLookPath(t, func(file string) (string, error) {
+				if tc.avail(file) {
+					return "/opt/bin/" + file, nil
+				}
+				return "", errors.New("not found")
+			})
+			if got := AvailableHarnesses(); !slices.Equal(got, tc.want) {
+				t.Fatalf("AvailableHarnesses = %+v, want %+v", got, tc.want)
 			}
-		}
-	})
-
-	t.Run("subset checks LaunchCmd including agy for antigravity", func(t *testing.T) {
-		withLookPath(t, func(file string) (string, error) {
-			if file == "agy" || file == "pi" {
-				return "/opt/bin/" + file, nil
-			}
-			return "", errors.New("not found")
 		})
-		got := AvailableHarnesses()
-		want := []HarnessInfo{
-			{ID: "antigravity", Label: "Antigravity"},
-			{ID: "pi", Label: "Pi"},
-		}
-		if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
-			t.Fatalf("AvailableHarnesses = %+v, want %+v", got, want)
-		}
-	})
-
-	t.Run("none installed returns nil", func(t *testing.T) {
-		withLookPath(t, func(string) (string, error) {
-			return "", errors.New("not found")
-		})
-		if got := AvailableHarnesses(); len(got) != 0 {
-			t.Fatalf("AvailableHarnesses = %+v, want empty", got)
-		}
-	})
+	}
 }
 
 func TestHarnessCommandAllowlist(t *testing.T) {
@@ -80,19 +109,16 @@ func TestHarnessCommandAllowlist(t *testing.T) {
 		{"codex", "", []string{"codex"}, false},
 		{"opencode", "", []string{"opencode"}, false},
 		{"pi", "", []string{"pi"}, false},
-		// Initial interactive prompts per harness (trimmed).
 		{"claude", "  explain main.go  ", []string{"claude", "--", "explain main.go"}, false},
 		{"antigravity", "explain main.go", []string{"agy", "--prompt-interactive", "explain main.go"}, false},
 		{"codex", "explain main.go", []string{"codex", "--", "explain main.go"}, false},
 		{"opencode", "explain main.go", []string{"opencode", "--prompt", "explain main.go"}, false},
 		{"pi", "explain main.go", []string{"pi", "--", "explain main.go"}, false},
-		// Edge-case prompt content: leading dash, quotes, spaces, multiline.
 		{"claude", "--help", []string{"claude", "--", "--help"}, false},
 		{"antigravity", "-v it's \"quoted\"\nline two", []string{"agy", "--prompt-interactive", "-v it's \"quoted\"\nline two"}, false},
 		{"codex", "line 1\nline 2", []string{"codex", "--", "line 1\nline 2"}, false},
 		{"opencode", "-p 'hello'", []string{"opencode", "--prompt", "-p 'hello'"}, false},
 		{"pi", "--model foo", []string{"pi", "--", "--model foo"}, false},
-		// Aliases and unknown display names must not pass the launch allowlist.
 		{"agy", "", nil, true},
 		{"claude-code", "", nil, true},
 		{"cursor", "", nil, true},
@@ -136,27 +162,16 @@ func TestShellJoin(t *testing.T) {
 
 func TestDisplayHarnessPassthrough(t *testing.T) {
 	t.Parallel()
-	cases := []struct {
-		in, want string
-	}{
-		{"", ""},
-		{"   ", ""},
-		{"Claude-Code", "claude"},
-		{"AGY", "antigravity"},
-		{"codex-cli", "codex"},
-		{"open-code", "opencode"},
-		{"pi-coding-agent", "pi"},
-		// Unknown OSC 7501 app names pass through lowercased for read-only display.
-		{"Cursor", "cursor"},
-		{"  Aider  ", "aider"},
-	}
-	for _, tc := range cases {
+	for _, tc := range []struct{ in, want string }{
+		{"", ""}, {"   ", ""}, {"Claude-Code", "claude"}, {"AGY", "antigravity"},
+		{"codex-cli", "codex"}, {"open-code", "opencode"}, {"pi-coding-agent", "pi"},
+		{"Cursor", "cursor"}, {"  Aider  ", "aider"},
+	} {
 		if got := displayHarness(tc.in); got != tc.want {
 			t.Errorf("displayHarness(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 
-	// Herdr herdrPaneHarness passes unknown agent names through.
 	hp := rawPaneStatus{PaneID: "w1:p1", TabID: "w1:t1", Agent: "Aider"}
 	if got := hp.herdrPaneHarness(); got != "aider" {
 		t.Errorf("herdrPaneHarness() = %q, want %q", got, "aider")

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -113,10 +114,7 @@ func TestRedisShardedWatchZeroCrossRoomWakeups(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nodeA := newKey(t)
-	if _, err := edgeA.AddNode(f.room, nodeA, "node-a"); err != nil {
-		t.Fatal(err)
-	}
+	nodeA := f.addNode(t, edgeA, "node-a")
 	nodeB := newKey(t)
 	if _, err := edgeA.AddNode(roomB.ID, nodeB, "node-b"); err != nil {
 		t.Fatal(err)
@@ -233,11 +231,13 @@ func TestRedisBusConsumeStaysResponsiveDuringAsyncOnResync(t *testing.T) {
 
 	// Build a Mesh wired like NewRedis, but with short pub/sub ping intervals
 	// and a gated Store.Room that blocks reconcileRoom across multiple PING/PONG cycles.
-	gStore := &gatedRoomStoreWithResult{
-		Store:   st,
-		room:    fullRoom,
-		entered: reconcileEntered,
-		release: releaseReconcile,
+	gStore := &gatedRoomStore{
+		Store:       st,
+		roomID:      fullRoom.ID,
+		resultRoom:  fullRoom,
+		returnFound: true,
+		entered:     reconcileEntered,
+		release:     releaseReconcile,
 	}
 	m := New(gStore)
 	dir := newRedisDirectory(c, "a", "a.internal:7443", "")
@@ -377,9 +377,7 @@ func (h *cmdCountHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis
 // GET calls) regardless of device count in the room.
 func TestHasLiveSubscriberUsesSingleBatchedMGet(t *testing.T) {
 	t.Parallel()
-	mr := miniredis.RunT(t)
-	c := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { c.Close() })
+	_, c := newMiniredisClient(t)
 	hook := &cmdCountHook{}
 	c.AddHook(hook)
 
@@ -445,9 +443,7 @@ func TestHasLiveSubscriberUsesSingleBatchedMGet(t *testing.T) {
 // :seen keys) instead of SCAN tunn:node:*.
 func TestReadPresenceScansEdgeNodeSetsNotNodeKeyspace(t *testing.T) {
 	t.Parallel()
-	mr := miniredis.RunT(t)
-	c := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { c.Close() })
+	mr, c := newMiniredisClient(t)
 	hook := &cmdCountHook{}
 	c.AddHook(hook)
 
@@ -495,10 +491,7 @@ func TestRedisRefreshSucceedsUnderContinuousChurn(t *testing.T) {
 	a := f.edge(t, "a")
 	dir := a.nodes.(*redisDirectory)
 
-	healthyKey := newKey(t)
-	if _, err := a.AddNode(f.room, healthyKey, "healthy"); err != nil {
-		t.Fatal(err)
-	}
+	healthyKey := f.addNode(t, a, "healthy")
 	dir.put(&Node{Room: f.room, Key: healthyKey, Kinds: []string{proto.StreamSSH}})
 	f.mr.SetTTL(redisNodeKey(healthyKey), 5*time.Second)
 
@@ -544,9 +537,7 @@ func TestRedisRefreshSucceedsUnderContinuousChurn(t *testing.T) {
 // with ZERO Redis GETs on misses while d.live is true.
 func TestLivePresenceAvoidsRedisGetOnMiss(t *testing.T) {
 	t.Parallel()
-	mr := miniredis.RunT(t)
-	c := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { c.Close() })
+	_, c := newMiniredisClient(t)
 	hook := &cmdCountHook{}
 	c.AddHook(hook)
 
@@ -574,28 +565,6 @@ func TestLivePresenceAvoidsRedisGetOnMiss(t *testing.T) {
 		t.Fatalf("live presence miss fired %d Redis GETs, want 0", gets)
 	}
 
-}
-
-type gatedRoomStoreWithResult struct {
-	store.Store
-	room    store.Room
-	entered chan struct{}
-	release chan struct{}
-}
-
-func (g *gatedRoomStoreWithResult) Room(id string) (store.Room, bool, error) {
-	if id != g.room.ID {
-		return g.Store.Room(id)
-	}
-	select {
-	case g.entered <- struct{}{}:
-	default:
-	}
-	select {
-	case <-g.release:
-	case <-time.After(5 * time.Second):
-	}
-	return g.room, true, nil
 }
 
 type gateAfterMGetHook struct {
@@ -697,5 +666,30 @@ func TestRedisResyncPresenceDoesNotInstallStaleRemoteOverLocalPut(t *testing.T) 
 	}
 	if !hasRemote || remoteLease.EdgeID != "edge-b" {
 		t.Fatalf("remoteOnlyKey presence = (%+v, %v), want edge-b", remoteLease, hasRemote)
+	}
+}
+
+// ── Room change hooks (folded from watch_test.go) ───────────────────────────
+
+func TestOnRoomChangedMultipleHooks(t *testing.T) {
+	t.Parallel()
+
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := New(st)
+
+	var order []string
+	m.OnRoomChanged(nil) // ignored safely
+	m.OnRoomChanged(func(roomID string) { order = append(order, "first:"+roomID) })
+	m.OnRoomChanged(func(roomID string) { order = append(order, "second:"+roomID) })
+
+	m.notifyRoomChanged("room-1")
+	m.notifyRoomChanged("")
+
+	want := []string{"first:room-1", "second:room-1", "first:", "second:"}
+	if !slices.Equal(order, want) {
+		t.Fatalf("hook invocation order = %v, want %v", order, want)
 	}
 }

@@ -21,16 +21,8 @@ import (
 func saveLegacyUpSeams(t *testing.T) {
 	t.Helper()
 	withAppDeps(t)
-	origHome := upUserHome
-	origRun := upRunService
-	origInstall := appDeps.InstallDaemon
-	origConnectGOOS := appDeps.GOOS
-	t.Cleanup(func() {
-		upUserHome = origHome
-		upRunService = origRun
-		appDeps.InstallDaemon = origInstall
-		appDeps.GOOS = origConnectGOOS
-	})
+	origHome, origRun := upUserHome, upRunService
+	t.Cleanup(func() { upUserHome, upRunService = origHome, origRun })
 }
 
 func TestCleanupLegacyUpServiceNoOp(t *testing.T) {
@@ -71,12 +63,7 @@ func TestCleanupLegacyUpServiceLinux(t *testing.T) {
 	upUserHome = func() (string, error) { return home, nil }
 
 	unitPath := usersvc.UnitPath(home, legacyUpUnitName)
-	if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(unitPath, []byte("[Unit]\nDescription=legacy\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeTestFile(t, unitPath, "[Unit]\nDescription=legacy\n", 0o644)
 
 	// Seed legacy state files plus web-pac.json (which must never be touched).
 	if err := os.MkdirAll(state, 0o755); err != nil {
@@ -169,12 +156,7 @@ func TestCleanupLegacyUpServicePreservesExistingPanelPort(t *testing.T) {
 	upRunService = func(string, ...string) ([]byte, error) { return nil, nil }
 
 	unitPath := usersvc.UnitPath(home, legacyUpUnitName)
-	if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(unitPath, []byte("[Unit]\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeTestFile(t, unitPath, "[Unit]\n", 0o644)
 	if err := os.MkdirAll(state, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -210,12 +192,7 @@ func TestCleanupLegacyUpServiceDarwin(t *testing.T) {
 	upUserHome = func() (string, error) { return home, nil }
 
 	plistPath := usersvc.PlistPath(home, legacyUpLaunchLabel)
-	if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(plistPath, []byte("<plist/>"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeTestFile(t, plistPath, "<plist/>", 0o644)
 
 	var cmds []string
 	upRunService = func(name string, args ...string) ([]byte, error) {
@@ -257,12 +234,7 @@ func TestCleanupLegacyUpServiceUninstallErrorStillOneShot(t *testing.T) {
 	upUserHome = func() (string, error) { return home, nil }
 
 	plistPath := usersvc.PlistPath(home, legacyUpLaunchLabel)
-	if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(plistPath, []byte("<plist/>"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeTestFile(t, plistPath, "<plist/>", 0o644)
 
 	// Simulate launchd reachable (`launchctl print` succeeds) but `bootout`
 	// failing with exit 3 because the plist is already unloaded.
@@ -401,12 +373,7 @@ func TestMigrateLegacyUpOnSync(t *testing.T) {
 		appDeps.Executable = func() (string, error) { return "/opt/tunn", nil }
 
 		unitPath := usersvc.UnitPath(home, legacyUpUnitName)
-		if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(unitPath, []byte("[Unit]\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		writeTestFile(t, unitPath, "[Unit]\n", 0o644)
 
 		var installed []node.Config
 		appDeps.InstallDaemon = func(cfg node.Config, _ string) (node.InstallResult, error) {
@@ -440,12 +407,7 @@ func TestMigrateLegacyUpOnSync(t *testing.T) {
 		upRunService = func(string, ...string) ([]byte, error) { return nil, nil }
 
 		unitPath := usersvc.UnitPath(home, legacyUpUnitName)
-		if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(unitPath, []byte("[Unit]\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		writeTestFile(t, unitPath, "[Unit]\n", 0o644)
 
 		// Start a minimal Unix socket server answering GET /v1/status with 200.
 		sockPath := daemonSockPath()
@@ -505,12 +467,7 @@ func TestMigrateLegacyUpOnSync(t *testing.T) {
 				upUserHome = func() (string, error) { return home, nil }
 
 				unitPath := usersvc.UnitPath(home, legacyUpUnitName)
-				if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(unitPath, []byte("[Unit]\n"), 0o644); err != nil {
-					t.Fatal(err)
-				}
+				writeTestFile(t, unitPath, "[Unit]\n", 0o644)
 
 				runCalls := 0
 				upRunService = func(string, ...string) ([]byte, error) {

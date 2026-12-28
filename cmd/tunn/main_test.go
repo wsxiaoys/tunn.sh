@@ -42,9 +42,7 @@ func TestUsageListsStatusAndDisconnect(t *testing.T) {
 // summary, and — crucially — no files created.
 func TestStatusStopped(t *testing.T) {
 	_, state := statusEnv(t)
-	prevFetch := appDeps.FetchUpStatus
-	appDeps.FetchUpStatus = func(string) ([]byte, bool) { return nil, false }
-	t.Cleanup(func() { appDeps.FetchUpStatus = prevFetch })
+	withAppDeps(t).FetchUpStatus = func(string) ([]byte, bool) { return nil, false }
 	var out, errb strings.Builder
 	if code := statusCmd(nil, &out, &errb); code != exitErr {
 		t.Fatalf("status exit = %d, want %d (stderr %q)", code, exitErr, errb.String())
@@ -67,9 +65,7 @@ func TestStatusStopped(t *testing.T) {
 // `tunn status --json` emits one parseable object with the documented fields.
 func TestStatusJSON(t *testing.T) {
 	_, state := statusEnv(t)
-	prevFetch := appDeps.FetchUpStatus
-	appDeps.FetchUpStatus = func(string) ([]byte, bool) { return nil, false }
-	t.Cleanup(func() { appDeps.FetchUpStatus = prevFetch })
+	withAppDeps(t).FetchUpStatus = func(string) ([]byte, bool) { return nil, false }
 	var out, errb strings.Builder
 	if code := statusCmd([]string{"--json"}, &out, &errb); code != exitErr {
 		t.Fatalf("status --json exit = %d, want %d", code, exitErr)
@@ -398,8 +394,7 @@ func TestLogsSystemdUsesJournalctl(t *testing.T) {
 	if err := os.WriteFile(unit, []byte("[Unit]\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	prev := appDeps.RunJournalctl
-	t.Cleanup(func() { appDeps.RunJournalctl = prev })
+	withAppDeps(t)
 	var got []string
 	appDeps.RunJournalctl = func(_ context.Context, args []string, _, _ io.Writer) error {
 		got = append([]string(nil), args...)
@@ -677,8 +672,7 @@ func TestTopLevelVersion(t *testing.T) {
 // entry below to wantCode: exitUsage, wantRun: false.
 func TestDaemonAliasDispatch(t *testing.T) {
 	statusEnv(t)
-	origRunNode := appDeps.Daemon.RunNode
-	t.Cleanup(func() { appDeps.Daemon.RunNode = origRunNode })
+	withAppDeps(t)
 
 	cases := []struct {
 		verb     string

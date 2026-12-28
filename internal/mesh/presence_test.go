@@ -2,6 +2,7 @@ package mesh
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -72,13 +73,7 @@ func TestPresenceRemoteNodeOnline(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
-	gpu, mac := newKey(t), newKey(t)
-	if _, err := a.AddNode(f.room, gpu, "gpu"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.AddNode(f.room, mac, "mac"); err != nil {
-		t.Fatal(err)
-	}
+	gpu, mac := f.addNode(t, a, "gpu"), f.addNode(t, a, "mac")
 	connectNode(t, a, mac) // held by a itself
 	gen := a.Generation()
 	n := connectGPU(t, b, gpu)
@@ -111,10 +106,7 @@ func TestPresenceRevokedMemberDisappears(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
-	gpu := newKey(t)
-	if _, err := a.AddNode(f.room, gpu, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	gpu := f.addNode(t, a, "gpu")
 	connectGPU(t, b, gpu)
 	waitOnlineNames(t, a, f.room, "gpu")
 
@@ -137,10 +129,7 @@ func TestPresenceResyncFromLeases(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	b := f.edge(t, "b")
-	gpu := newKey(t)
-	if _, err := b.AddNode(f.room, gpu, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	gpu := f.addNode(t, b, "gpu")
 	connectGPU(t, b, gpu)
 
 	c := f.edge(t, "c") // subscribes after gpu's node.online
@@ -151,10 +140,7 @@ func TestPresenceResyncFromLeases(t *testing.T) {
 
 	// A phantom: another edge's node.online without a lease behind it.
 	cd := c.nodes.(*redisDirectory)
-	phantom := newKey(t)
-	if _, err := b.AddNode(f.room, phantom, "ghost"); err != nil {
-		t.Fatal(err)
-	}
+	phantom := f.addNode(t, b, "ghost")
 	cd.nodeOnline(phantom, nodeLease{EdgeID: "dead", EdgeAddr: "dead.internal:7443", Epoch: newEpoch(), Room: f.room})
 	waitOnlineNames(t, c, f.room, "ghost", "gpu")
 	cd.resyncPresence()
@@ -176,13 +162,7 @@ func TestPresenceNeedsInterEdgeAddresses(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	a, b, noAddr := f.edge(t, "a"), f.edge(t, "b"), f.edgeAt(t, "n", "")
-	gpu, mac := newKey(t), newKey(t)
-	if _, err := a.AddNode(f.room, gpu, "gpu"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.AddNode(f.room, mac, "mac"); err != nil {
-		t.Fatal(err)
-	}
+	gpu, mac := f.addNode(t, a, "gpu"), f.addNode(t, a, "mac")
 	connectGPU(t, b, gpu)
 	connectGPU(t, noAddr, mac)
 	waitOnlineNames(t, a, f.room, "gpu")
@@ -202,26 +182,11 @@ func TestPresenceNodeMovesHere(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
-	gpu := newKey(t)
-	if _, err := a.AddNode(f.room, gpu, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	gpu := f.addNode(t, a, "gpu")
 	old := connectGPU(t, b, gpu)
 	waitOnlineNames(t, a, f.room, "gpu")
 	connectGPU(t, a, gpu)
-	if got := recvKick(t, old); got != "replaced by a newer connection with the same key" {
-		t.Fatalf("b's tunnel kicked with %q", got)
-	}
-	// Node.kick schedules sess.Close() after a 200ms AfterFunc, then Serve
-	// tears down streams and runs deferred unregister (which removes the local
-	// entry and publishes node.offline). Wait on old.done rather than polling
-	// with the 2s waitFor default, with headroom for 200ms + teardown under -race.
-	const kickTeardownTimeout = 200*time.Millisecond + 10*time.Second
-	select {
-	case <-old.done:
-	case <-time.After(kickTeardownTimeout):
-		t.Fatal("b's Serve did not finish unregistering")
-	}
+	waitKickAndUnregister(t, old, "replaced by a newer connection with the same key")
 	if b.node(f.room, gpu) != nil {
 		t.Fatal("b did not drop its tunnel")
 	}
@@ -252,10 +217,7 @@ func TestPresenceForgottenOnSpliceOffline(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
-	gpu := newKey(t)
-	if _, err := a.m.AddNode(f.room, gpu, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	gpu := f.addNode(t, a.m, "gpu")
 	connectGPU(t, b.m, gpu)
 	waitOnlineNames(t, a.m, f.room, "gpu")
 
@@ -280,10 +242,7 @@ func TestPresenceIgnoresOlderRegistrationThanLocal(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	a := f.edge(t, "a")
-	gpu := newKey(t)
-	if _, err := a.AddNode(f.room, gpu, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	gpu := f.addNode(t, a, "gpu")
 	stale := nodeLease{EdgeID: "b", EdgeAddr: "b.internal:7443", Epoch: newEpoch(), Room: f.room}
 	n := connectGPU(t, a, gpu)
 	if a.nodes.(*redisDirectory).nodeOnline(gpu, stale) {
@@ -302,13 +261,7 @@ func TestPresenceLeaseCarriesRegion(t *testing.T) {
 	f := newRedisFleet(t)
 	a := f.edgeIn(t, "a", "a.internal:7443", "")
 	b := f.edgeIn(t, "b", "b.internal:7443", "sin")
-	gpu, mac := newKey(t), newKey(t)
-	if _, err := a.AddNode(f.room, gpu, "gpu"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.AddNode(f.room, mac, "mac"); err != nil {
-		t.Fatal(err)
-	}
+	gpu, mac := f.addNode(t, a, "gpu"), f.addNode(t, a, "mac")
 	connectGPU(t, b, gpu)
 	connectLeased(t, a, mac)
 
@@ -339,10 +292,7 @@ func TestPresencePeriodicResyncDropsPhantom(t *testing.T) {
 
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
-	gpu := newKey(t)
-	if _, err := a.AddNode(f.room, gpu, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	gpu := f.addNode(t, a, "gpu")
 	connectGPU(t, a, gpu)
 	waitOnlineNames(t, b, f.room, "gpu") // b sees a's node
 
@@ -356,10 +306,7 @@ func TestRedisNodeRegistrationAndHoldsNode(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
-	gpu := newKey(t)
-	if _, err := a.AddNode(f.room, gpu, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	gpu := f.addNode(t, a, "gpu")
 
 	if a.HoldsNode(f.room, gpu) {
 		t.Fatal("HoldsNode before connect = true, want false")
@@ -464,5 +411,234 @@ func TestRedisNodeRegistrationAndHoldsNode(t *testing.T) {
 	}
 	if got := tStale.LeaseEpoch(); got != reg1 {
 		t.Fatalf("stale Target.LeaseEpoch() = %q, want %q", got, reg1)
+	}
+}
+
+// ── Node note caching and atomic lease updates (folded from notes_test.go) ──
+
+func TestLocalNoteHelloUpdateAndCache(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	gpuKey := f.gpu
+
+	// 1. Connect with initial note in TypeHello.
+	n1 := connectHello(t, f.m, gpuKey, proto.Msg{
+		Type:     proto.TypeHello,
+		Version:  proto.Version,
+		Platform: "linux/amd64",
+		Note:     "  gpu:   training\nbox  ",
+	})
+	online := f.m.Online(f.room)
+	if len(online) != 1 || online[0].Note != "gpu: training box" {
+		t.Fatalf("Online after hello = %+v, want Note=%q", online, "gpu: training box")
+	}
+	if got := f.m.LastNotes([]string{gpuKey})[gpuKey]; got != "gpu: training box" {
+		t.Fatalf("LastNotes after hello = %q, want %q", got, "gpu: training box")
+	}
+
+	// 2. Live TypeNote update wakes Watch() and updates Online + LastNotes.
+	watch := f.m.Watch()
+	if err := n1.ctrl.Send(proto.Msg{Type: proto.TypeNote, Note: "updated: H100"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-watch:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Watch() did not wake on TypeNote")
+	}
+	if online := f.m.Online(f.room); len(online) != 1 || online[0].Note != "updated: H100" {
+		t.Fatalf("Online after TypeNote = %+v, want Note=%q", online, "updated: H100")
+	}
+	if got := f.m.LastNotes([]string{gpuKey})[gpuKey]; got != "updated: H100" {
+		t.Fatalf("LastNotes after TypeNote = %q, want %q", got, "updated: H100")
+	}
+
+	// 3. Disconnect keeps cached LastNotes for offline display.
+	_ = n1.sess.Close()
+	waitFor(t, "offline", func() bool { return len(f.m.Online(f.room)) == 0 })
+	if got := f.m.LastNotes([]string{gpuKey})[gpuKey]; got != "updated: H100" {
+		t.Fatalf("LastNotes after disconnect = %q, want %q", got, "updated: H100")
+	}
+
+	// 4. Reconnect with empty note clears cached LastNotes.
+	n2 := connectHello(t, f.m, gpuKey, proto.Msg{
+		Type:     proto.TypeHello,
+		Version:  proto.Version,
+		Platform: "linux/amd64",
+	})
+	if online := f.m.Online(f.room); len(online) != 1 || online[0].Note != "" {
+		t.Fatalf("Online after empty hello = %+v, want empty note", online)
+	}
+	if got := f.m.LastNotes([]string{gpuKey})[gpuKey]; got != "" {
+		t.Fatalf("LastNotes after empty hello = %q, want empty", got)
+	}
+
+	// 5. Revoking a node deletes its cached LastNotes.
+	if err := n2.ctrl.Send(proto.Msg{Type: proto.TypeNote, Note: "will be revoked"}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "cached note before revoke", func() bool { return f.m.LastNotes([]string{gpuKey})[gpuKey] == "will be revoked" })
+	if err := f.m.RemoveNode(f.room, "gpu"); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.m.LastNotes([]string{gpuKey})[gpuKey]; got != "" {
+		t.Fatalf("LastNotes after RemoveNode = %q, want empty", got)
+	}
+}
+
+func TestRedisNotePresenceAndTTLCache(t *testing.T) {
+	t.Parallel()
+	f := newRedisFleet(t)
+	a, b := f.edge(t, "a"), f.edge(t, "b")
+	gpuKey := f.addNode(t, a, "gpu")
+	fencePubSub(t, a, b)
+
+	// 1. Node connects to edge A with initial note; edge B sees it via presence,
+	//    and Redis stores tunn:node:<key>:note with a 30d TTL.
+	n1 := connectHello(t, a, gpuKey, proto.Msg{
+		Type:     proto.TypeHello,
+		Version:  proto.Version,
+		Platform: "linux/amd64",
+		Note:     "gpu: A100",
+	})
+	waitFor(t, "edge B sees initial note", func() bool {
+		on := b.Online(f.room)
+		return len(on) == 1 && on[0].Note == "gpu: A100"
+	})
+	noteKey := redisNodeNoteKey(gpuKey)
+	if got, err := f.mr.Get(noteKey); err != nil || got != "gpu: A100" {
+		t.Fatalf("redis %s = (%q, %v), want %q", noteKey, got, err, "gpu: A100")
+	}
+	if ttl := f.mr.TTL(noteKey); ttl < 29*24*time.Hour || ttl > 30*24*time.Hour {
+		t.Fatalf("redis %s TTL = %v, want ~30d", noteKey, ttl)
+	}
+
+	// 2. Live TypeNote update propagates to edge B's presence view and wakes Watch().
+	watchB := b.Watch()
+	if err := n1.ctrl.Send(proto.Msg{Type: proto.TypeNote, Note: "gpu: H100"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-watchB:
+	case <-time.After(2 * time.Second):
+		t.Fatal("edge B Watch() did not wake on peer TypeNote")
+	}
+	waitFor(t, "edge B sees updated note", func() bool {
+		on := b.Online(f.room)
+		return len(on) == 1 && on[0].Note == "gpu: H100"
+	})
+	if got, err := f.mr.Get(noteKey); err != nil || got != "gpu: H100" {
+		t.Fatalf("redis %s after TypeNote = (%q, %v), want %q", noteKey, got, err, "gpu: H100")
+	}
+
+	// 3. Disconnect removes lease, but edge B's LastNotes still reads cached note.
+	_ = n1.sess.Close()
+	waitFor(t, "edge B sees offline", func() bool { return len(b.Online(f.room)) == 0 })
+	if got := b.LastNotes([]string{gpuKey})[gpuKey]; got != "gpu: H100" {
+		t.Fatalf("b.LastNotes after disconnect = %q, want %q", got, "gpu: H100")
+	}
+
+	// 4. Clearing note via TypeNote deletes the Redis key.
+	n2 := connectHello(t, a, gpuKey, proto.Msg{
+		Type:     proto.TypeHello,
+		Version:  proto.Version,
+		Platform: "linux/amd64",
+		Note:     "gpu: H100",
+	})
+	if err := n2.ctrl.Send(proto.Msg{Type: proto.TypeNote, Note: ""}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "redis note key deleted", func() bool { return !f.mr.Exists(noteKey) })
+
+	// 5. Revoking the node deletes tunn:node:<key>:note.
+	if err := n2.ctrl.Send(proto.Msg{Type: proto.TypeNote, Note: "temp note"}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "redis note key restored", func() bool { return f.mr.Exists(noteKey) })
+	if err := a.RemoveNode(f.room, "gpu"); err != nil {
+		t.Fatal(err)
+	}
+	if f.mr.Exists(noteKey) {
+		t.Fatalf("redis %s still exists after RemoveNode", noteKey)
+	}
+}
+
+func TestRedisAtomicNoteUpdateAndStaleEpoch(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name         string
+		updatedNote  string
+		staleNote    string
+		wantStaleRet bool
+		apply        func(a *Mesh, n *Node) bool
+	}{
+		{
+			name:         "updateLease",
+			updatedNote:  "gpu: H100",
+			staleNote:    "stale-edge-note",
+			wantStaleRet: false,
+			apply:        func(a *Mesh, n *Node) bool { return a.nodes.updateLease(n) },
+		},
+		{
+			name:         "refresh",
+			updatedNote:  "gpu: B200",
+			staleNote:    "stale-refresh-note",
+			wantStaleRet: true,
+			apply:        func(a *Mesh, _ *Node) bool { return a.nodes.(*redisDirectory).refresh() },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newRedisFleet(t)
+			a := f.edge(t, "a")
+			gpuKey := f.addNode(t, a, "gpu")
+			_ = connectHello(t, a, gpuKey, proto.Msg{
+				Type: proto.TypeHello, Version: proto.Version, Platform: "linux/amd64", Note: "gpu: A100",
+			})
+			n := a.nodes.get(f.room, gpuKey)
+			if n == nil {
+				t.Fatal("node not registered in local directory")
+			}
+
+			n.setNote(tc.updatedNote)
+			if !tc.apply(a, n) {
+				t.Fatalf("%s returned false, want true", tc.name)
+			}
+			noteKey := redisNodeNoteKey(gpuKey)
+			if got, err := f.mr.Get(noteKey); err != nil || got != tc.updatedNote {
+				t.Fatalf("redis %s = (%q, %v), want %q", noteKey, got, err, tc.updatedNote)
+			}
+			l, ok := leaseOf(t, a, gpuKey)
+			if !ok || l.Note != tc.updatedNote {
+				t.Fatalf("lease = (%+v, %v), want Note=%q", l, ok, tc.updatedNote)
+			}
+
+			// Strictly newer epoch in Redis rejects stale writes to both lease and note key.
+			newerLease := l
+			newerLease.Epoch = epoch(fmt.Sprintf("%019d-%016x", time.Now().Add(time.Second).UnixNano(), 1))
+			newerLease.Note = "newer-edge-note"
+			newerJSON, err := json.Marshal(newerLease)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.mr.Set(redisNodeKey(gpuKey), string(newerJSON)); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.mr.Set(noteKey, "newer-edge-note"); err != nil {
+				t.Fatal(err)
+			}
+
+			n.setNote(tc.staleNote)
+			if got := tc.apply(a, n); got != tc.wantStaleRet {
+				t.Fatalf("%s(stale) = %v, want %v", tc.name, got, tc.wantStaleRet)
+			}
+			if gotLease, ok := leaseOf(t, a, gpuKey); !ok || gotLease.Epoch != newerLease.Epoch || gotLease.Note != "newer-edge-note" {
+				t.Fatalf("lease after stale %s = (%+v, %v), want Epoch=%q Note=newer-edge-note", tc.name, gotLease, ok, newerLease.Epoch)
+			}
+			if got, err := f.mr.Get(noteKey); err != nil || got != "newer-edge-note" {
+				t.Fatalf("redis %s after stale %s = (%q, %v), want newer-edge-note", noteKey, tc.name, got, err)
+			}
+		})
 	}
 }

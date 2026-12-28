@@ -1,18 +1,24 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"tunn.sh/internal/device/ping"
+	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/sshconfig"
+	"tunn.sh/internal/usersvc"
 )
 
 // needShortStateDir reports whether candidate's daemon.sock path reaches or
@@ -65,26 +71,7 @@ func statusEnv(t *testing.T) (home, state string) {
 // waitFor polls cond until it holds or the test times out.
 func waitFor(t *testing.T, cond func() bool) {
 	t.Helper()
-	if cond() {
-		return
-	}
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	timer := time.NewTimer(5 * time.Second)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ticker.C:
-			if cond() {
-				return
-			}
-		case <-timer.C:
-			if cond() {
-				return
-			}
-			t.Fatal("condition not met within 5s")
-		}
-	}
+	waitForCond(t, 5*time.Second, "condition", cond)
 }
 
 func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {
@@ -93,10 +80,7 @@ func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {
 	cfg := filepath.Join(home, ".ssh", "config")
 	skillFile := filepath.Join(home, ".agents", "skills", "tunn", "SKILL.md")
 
-	origChoose, origFetch, origWarm := appDeps.ChooseSetup, appDeps.FetchRoom, appDeps.WarmSignal
-	t.Cleanup(func() {
-		appDeps.ChooseSetup, appDeps.FetchRoom, appDeps.WarmSignal = origChoose, origFetch, origWarm
-	})
+	withAppDeps(t)
 
 	warmed := ""
 	appDeps.WarmSignal = func(_ context.Context, relay string) error { warmed = relay; return nil }
@@ -218,10 +202,7 @@ func TestInstallCmdCancelDoesNotModifyAnything(t *testing.T) {
 	dataDir := filepath.Join(home, "data")
 	cfg := filepath.Join(home, ".ssh", "config")
 
-	origChoose, origFetch, origWarm := appDeps.ChooseSetup, appDeps.FetchRoom, appDeps.WarmSignal
-	t.Cleanup(func() {
-		appDeps.ChooseSetup, appDeps.FetchRoom, appDeps.WarmSignal = origChoose, origFetch, origWarm
-	})
+	withAppDeps(t)
 
 	appDeps.ChooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		return initial, true, true, nil
@@ -252,10 +233,7 @@ func TestInstallCmdCancelDoesNotModifyAnything(t *testing.T) {
 
 func TestInstallCmdSkillFetchWarningIsNonFatal(t *testing.T) {
 	statusEnv(t)
-	origChoose, origFetch, origWarm := appDeps.ChooseSetup, appDeps.FetchRoom, appDeps.WarmSignal
-	t.Cleanup(func() {
-		appDeps.ChooseSetup, appDeps.FetchRoom, appDeps.WarmSignal = origChoose, origFetch, origWarm
-	})
+	withAppDeps(t)
 
 	appDeps.ChooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		return initial, false, false, nil
@@ -281,10 +259,7 @@ func TestInstallCmdPersistsSSH443FromEnv(t *testing.T) {
 	home, _ := statusEnv(t)
 	dataDir := filepath.Join(home, "data")
 
-	origChoose, origFetch, origWarm := appDeps.ChooseSetup, appDeps.FetchRoom, appDeps.WarmSignal
-	t.Cleanup(func() {
-		appDeps.ChooseSetup, appDeps.FetchRoom, appDeps.WarmSignal = origChoose, origFetch, origWarm
-	})
+	withAppDeps(t)
 
 	appDeps.ChooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		return initial, false, false, nil
@@ -397,4 +372,287 @@ func TestShortStateDir(t *testing.T) {
 	if _, err := os.Stat(minted); !os.IsNotExist(err) {
 		t.Fatalf("minted dir %q should be removed after subtest cleanup; os.Stat err = %v", minted, err)
 	}
+}
+
+// assertContainsAll fails if got does not contain every substring in wants.
+func assertContainsAll(t *testing.T, label, got string, wants ...string) {
+	t.Helper()
+	for _, w := range wants {
+		if !strings.Contains(got, w) {
+			t.Errorf("%s missing %q:\n%s", label, w, got)
+		}
+	}
+}
+
+// writeTestFile creates parent directories and writes content to path.
+func writeTestFile(t *testing.T, path, content string, perm os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), perm); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ── syncBuffer (folded from syncbuffer_test.go) ────────────────────────────
+
+// syncBuffer is a writer safe to hand a follow goroutine while the test reads it.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// ── Dependency injection seams (folded from deps_test.go) ──────────────────
+
+// withAppDeps snapshots appDeps, restores it via t.Cleanup, and returns a
+// pointer to the active bundle so a test can override fields without
+// per-seam save/restore boilerplate.
+func withAppDeps(t *testing.T) *cliDeps {
+	t.Helper()
+	orig := appDeps
+	t.Cleanup(func() { appDeps = orig })
+	return &appDeps
+}
+
+func TestDaemonDepsResolveAndSingleGOOS(t *testing.T) {
+	deps := withAppDeps(t)
+	deps.GOOS = "windows"
+	deps.DefaultPort = 23456
+	deps.Daemon.LocalNodeName = func() string { return "  Self-Box  " }
+
+	resolved := (daemonDeps{}).resolve()
+	if resolved.GOOS != "windows" {
+		t.Fatalf("resolved.GOOS = %q, want windows", resolved.GOOS)
+	}
+	if resolved.DefaultPort != 23456 {
+		t.Fatalf("resolved.DefaultPort = %d, want 23456", resolved.DefaultPort)
+	}
+	if got := resolved.LocalNodeName(); got != "  Self-Box  " {
+		t.Fatalf("resolved.LocalNodeName() = %q", got)
+	}
+	if resolved.ApplyPAC == nil || resolved.RestorePAC == nil || resolved.LoadPACState == nil || resolved.PingRun == nil {
+		t.Fatal("resolved daemonDeps left production defaults nil")
+	}
+
+	// Explicit daemonDeps overrides beat appDeps.
+	custom := (daemonDeps{
+		GOOS:        "linux",
+		DefaultPort: 24567,
+		LocalNodeName: func() string {
+			return "override-box"
+		},
+		PingRun: func(context.Context, string, string, io.Writer) (ping.PingResult, error) {
+			return ping.PingResult{Target: "custom"}, nil
+		},
+	}).resolve()
+	if custom.GOOS != "linux" || custom.DefaultPort != 24567 || custom.LocalNodeName() != "override-box" {
+		t.Fatalf("explicit daemonDeps override lost: %+v", custom)
+	}
+	if res, _ := custom.PingRun(context.Background(), "", "", nil); res.Target != "custom" {
+		t.Fatalf("custom.PingRun = %+v, want Target=custom", res)
+	}
+
+	// Single canonical GOOS drives isWindowsSystemDaemon for both CLI and daemonDeps.
+	stateDir := t.TempDir()
+	t.Setenv("TUNN_STATE", stateDir)
+	if err := os.WriteFile(usersvc.TaskXMLPath(stateDir, "tunn-node"), []byte("<Task><Triggers><BootTrigger></BootTrigger></Triggers></Task>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !appDeps.isWindowsSystemDaemon() || !resolved.isWindowsSystemDaemon() {
+		t.Fatal("expected isWindowsSystemDaemon=true for windows + S4U task")
+	}
+	if custom.isWindowsSystemDaemon() {
+		t.Fatal("expected isWindowsSystemDaemon=false when daemonDeps.GOOS=linux")
+	}
+}
+
+// Not parallel: mutates package-global appDeps via withAppDeps.
+func TestDefaultExitNodeUsesInjectedLocalName(t *testing.T) {
+	nodes := []exitNodeInfo{
+		{Name: "alpha", Status: "online", Relay: true, NAT: "cone"},
+		{Name: "beta", Status: "online", Relay: true, NAT: "cone"},
+	}
+	// Injected local node name is skipped regardless of any global state.
+	got, ok := defaultExitNode(nodes, " ALPHA ")
+	if !ok || got.Name != "beta" {
+		t.Fatalf("defaultExitNode(nodes, ALPHA) = (%+v, %v), want beta", got, ok)
+	}
+	got, ok = defaultExitNode(nodes, "")
+	if !ok || got.Name != "alpha" {
+		t.Fatalf("defaultExitNode(nodes, %q) = (%+v, %v), want alpha", "", got, ok)
+	}
+}
+
+// ── Connect startup & Windows persist flags (folded from connect_linger/windows_flags_test.go) ──
+
+func TestConnectStartupDescription(t *testing.T) {
+	withAppDeps(t)
+
+	statusEnv(t)
+
+	appDeps.ChooseShell = func(string) (string, bool, error) {
+		return "", true, nil
+	}
+	appDeps.ChooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+		p.SSHConfig = false
+		p.Skill = false
+		return p, false, false, nil
+	}
+
+	for _, tc := range []struct {
+		name   string
+		goos   string
+		res    node.InstallResult
+		want   string
+		forbid []string
+	}{
+		{
+			name: "linux linger enabled",
+			goos: "linux",
+			res: node.InstallResult{
+				Path:   "/home/testuser/.config/systemd/user/tunn.service",
+				Linger: true,
+			},
+			want: "starts at boot · survives sign-out · reconnects automatically",
+		},
+		{
+			name: "linux linger unknown",
+			goos: "linux",
+			res: node.InstallResult{
+				Path:   "/home/testuser/.config/systemd/user/tunn.service",
+				Linger: false,
+			},
+			want:   "starts at login · reconnects automatically",
+			forbid: []string{"survives sign-out", "stops when you log out"},
+		},
+		{
+			name: "linux linger disabled",
+			goos: "linux",
+			res: node.InstallResult{
+				Path:           "/home/testuser/.config/systemd/user/tunn.service",
+				LingerDisabled: true,
+			},
+			want:   "starts at login · stops when you log out · reconnects automatically",
+			forbid: []string{"survives sign-out"},
+		},
+		{
+			name: "windows system task unchanged",
+			goos: "windows",
+			res: node.InstallResult{
+				Path:   `C:\state\tunn-node.task.xml`,
+				System: true,
+			},
+			want: "starts at boot · survives sign-out · reconnects automatically",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			appDeps.GOOS = tc.goos
+			appDeps.InstallDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
+				return tc.res, nil
+			}
+			var stderr bytes.Buffer
+			if code := runConnect([]string{"--relay", ""}, &stderr); code != 0 {
+				t.Fatalf("code = %d, stderr=%q", code, stderr.String())
+			}
+			out := stderr.String()
+			if !strings.Contains(out, tc.want) {
+				t.Errorf("stderr missing %q:\n%s", tc.want, out)
+			}
+			for _, f := range tc.forbid {
+				if strings.Contains(out, f) {
+					t.Errorf("stderr unexpectedly contains %q:\n%s", f, out)
+				}
+			}
+		})
+	}
+}
+
+func TestConnectPersistFlags(t *testing.T) {
+	withAppDeps(t)
+
+	statusEnv(t)
+
+	t.Run("system and session mutually exclusive", func(t *testing.T) {
+		appDeps.GOOS = "windows"
+		var stderr bytes.Buffer
+		if code := runConnect([]string{"--system", "--session"}, &stderr); code != exitUsage {
+			t.Fatalf("code = %d, want %d; stderr=%q", code, exitUsage, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "cannot be used together") {
+			t.Errorf("stderr = %q, want mutual-exclusion error", stderr.String())
+		}
+	})
+
+	t.Run("system rejected on non-Windows", func(t *testing.T) {
+		appDeps.GOOS = "linux"
+		var stderr bytes.Buffer
+		if code := runConnect([]string{"--system"}, &stderr); code != exitUsage {
+			t.Fatalf("code = %d, want %d; stderr=%q", code, exitUsage, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "only supported on Windows") {
+			t.Errorf("stderr = %q, want Windows-only error", stderr.String())
+		}
+	})
+
+	t.Run("windows skips shell picker and forwards persist mode", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			args    []string
+			want    node.PersistMode
+			sysRes  bool
+			wantMsg string
+		}{
+			{"auto", []string{"--relay", ""}, node.PersistAuto, false, "starts at login"},
+			{"system", []string{"--relay", "", "--system"}, node.PersistSystem, true, "starts at boot"},
+			{"session", []string{"--relay", "", "--session"}, node.PersistSession, false, "starts at login"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				appDeps.GOOS = "windows"
+				shellCalled := false
+				appDeps.ChooseShell = func(string) (string, bool, error) {
+					shellCalled = true
+					return "", false, nil
+				}
+				appDeps.ChooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+					p.SSHConfig = false
+					p.Skill = false
+					return p, false, false, nil
+				}
+				var gotCfg node.Config
+				appDeps.InstallDaemon = func(cfg node.Config, _ string) (node.InstallResult, error) {
+					gotCfg = cfg
+					return node.InstallResult{Path: `C:\state\tunn-node.task.xml`, System: tc.sysRes}, nil
+				}
+				var stderr bytes.Buffer
+				if code := runConnect(tc.args, &stderr); code != 0 {
+					t.Fatalf("code = %d, stderr=%q", code, stderr.String())
+				}
+				if shellCalled {
+					t.Error("chooseShell should be skipped on Windows")
+				}
+				if gotCfg.Persist != tc.want {
+					t.Errorf("cfg.Persist = %q, want %q", gotCfg.Persist, tc.want)
+				}
+				if !strings.Contains(stderr.String(), tc.wantMsg) {
+					t.Errorf("stderr missing %q:\n%s", tc.wantMsg, stderr.String())
+				}
+				if !strings.Contains(stderr.String(), "connect --ps1") {
+					t.Errorf("Windows reinstall hint missing connect --ps1:\n%s", stderr.String())
+				}
+			})
+		}
+	})
 }

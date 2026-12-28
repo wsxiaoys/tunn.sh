@@ -31,16 +31,7 @@ func readTuiosFixture(t *testing.T, name string) []byte {
 // TestTuiosProviderRegistry pins tuios's registration as a pipe-a-TUI provider,
 // its attach form, its TUIOS_ nesting-env stripping, and its socket re-export.
 func TestTuiosProviderRegistry(t *testing.T) {
-	var found *Provider
-	for i := range muxers {
-		if muxers[i].Name() == "tuios" {
-			found = &muxers[i]
-			break
-		}
-	}
-	if found == nil {
-		t.Fatal("tuios provider not registered in muxers")
-	}
+	found := findProvider(t, "tuios")
 	if found.kind != kindPipeTUI {
 		t.Errorf("tuios kind = %q, want %q", found.kind, kindPipeTUI)
 	}

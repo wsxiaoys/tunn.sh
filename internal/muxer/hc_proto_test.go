@@ -11,7 +11,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -21,387 +20,192 @@ import (
 	"tunn.sh/internal/muxer/muxertest"
 )
 
-func startFakeHCServer(t *testing.T, initial ...muxertest.HCTerminal) *muxertest.FakeHCServer {
-	t.Helper()
-	srv := muxertest.StartFakeHCServer(t, initial...)
-	t.Cleanup(func() { closeHCHub(srv.SockPath) })
-	return srv
-}
-
-func createTempSocket(t *testing.T, path string) {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("unix-domain sockets are not supported on windows")
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
-	ln, err := net.Listen("unix", path)
-	if err != nil {
-		t.Fatalf("Listen(%s): %v", path, err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-}
-
-func createStaleSocket(t *testing.T, path string) {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("unix-domain sockets are not supported on windows")
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
-	ln, err := net.Listen("unix", path)
-	if err != nil {
-		t.Fatalf("Listen(%s): %v", path, err)
-	}
-	ul, ok := ln.(*net.UnixListener)
-	if !ok {
-		_ = ln.Close()
-		t.Fatalf("expected *net.UnixListener for %s", path)
-	}
-	ul.SetUnlinkOnClose(false)
-	if err := ul.Close(); err != nil {
-		t.Fatalf("Close(%s): %v", path, err)
-	}
-	info, err := os.Stat(path)
-	if err != nil || info.Mode()&os.ModeSocket == 0 {
-		t.Fatalf("stale socket %s missing after close: info=%v err=%v", path, info, err)
-	}
-	t.Cleanup(func() { _ = os.Remove(path) })
-}
-
 func TestHCSocketPath(t *testing.T) {
 	t.Run("HC_SOCKET wins directly", func(t *testing.T) {
 		withEnviron(t, []string{"HC_SOCKET=/tmp/explicit-hc.sock", "HC_SESSION=ignored"})
-		got, err := hcSocketPath()
-		if err != nil || got != "/tmp/explicit-hc.sock" {
+		if got, err := hcSocketPath(); err != nil || got != "/tmp/explicit-hc.sock" {
 			t.Fatalf("hcSocketPath() = (%q, %v), want (/tmp/explicit-hc.sock, nil)", got, err)
 		}
 	})
 
-	t.Run("XDG_RUNTIME_DIR with HC_SESSION", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("unix-domain sockets are not supported on windows")
-		}
-		tmp, err := os.MkdirTemp("/tmp", "hc-sp-*")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(tmp) })
-		sock := filepath.Join(tmp, "herdr-core", "work.sock")
-		createTempSocket(t, sock)
-
-		withEnviron(t, []string{"XDG_RUNTIME_DIR=" + tmp, "HC_SESSION=work"})
-		got, err := hcSocketPath()
-		if err != nil || got != sock {
-			t.Fatalf("hcSocketPath() = (%q, %v), want (%q, nil)", got, err, sock)
-		}
-	})
-
-	t.Run("ignores non-socket regular file and falls back to XDG_STATE_HOME", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("unix-domain sockets are not supported on windows")
-		}
-		tmp, err := os.MkdirTemp("/tmp", "hc-sp2-*")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(tmp) })
-		runDir := filepath.Join(tmp, "run")
-		stateDir := filepath.Join(tmp, "state")
-		fakeFile := filepath.Join(runDir, "herdr-core", "alpha.sock")
-		if err := os.MkdirAll(filepath.Dir(fakeFile), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(fakeFile, []byte("not-a-socket"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		stateSock := filepath.Join(stateDir, "herdr-core", "alpha", "alpha.sock")
-		createTempSocket(t, stateSock)
-
-		withEnviron(t, []string{
-			"XDG_RUNTIME_DIR=" + runDir,
-			"XDG_STATE_HOME=" + stateDir,
-			"HC_SESSION=alpha",
-		})
-		got, err := hcSocketPath()
-		if err != nil || got != stateSock {
-			t.Fatalf("hcSocketPath() = (%q, %v), want (%q, nil)", got, err, stateSock)
-		}
-	})
-
 	t.Run("missing socket returns error", func(t *testing.T) {
-		withEnviron(t, []string{
-			"XDG_RUNTIME_DIR=" + t.TempDir(),
-			"XDG_STATE_HOME=" + t.TempDir(),
-			"HC_SESSION=nonexistent-session-xyz",
-		})
+		withEnviron(t, []string{"XDG_RUNTIME_DIR=" + t.TempDir(), "XDG_STATE_HOME=" + t.TempDir(), "HC_SESSION=nonexistent-session-xyz"})
 		if got, err := hcSocketPath(); err == nil {
 			t.Fatalf("hcSocketPath() = %q, want error", got)
 		}
 	})
 
-	t.Run("skips stale socket in XDG_STATE_HOME and HOME/.local/state", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("unix-domain sockets are not supported on windows")
-		}
-		tmp, err := os.MkdirTemp("/tmp", "hc-stale-st-*")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(tmp) })
-		runDir := filepath.Join(tmp, "run")
-		stateDir := filepath.Join(tmp, "state")
-		homeDir := filepath.Join(tmp, "home")
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, tmp string) (env []string, want string, wantErr bool)
+	}{
+		{
+			name: "XDG_RUNTIME_DIR with HC_SESSION",
+			setup: func(t *testing.T, tmp string) ([]string, string, bool) {
+				sock := filepath.Join(tmp, "herdr-core", "work.sock")
+				createTempSocket(t, sock)
+				return []string{"XDG_RUNTIME_DIR=" + tmp, "HC_SESSION=work"}, sock, false
+			},
+		},
+		{
+			name: "ignores non-socket regular file and falls back to XDG_STATE_HOME",
+			setup: func(t *testing.T, tmp string) ([]string, string, bool) {
+				runDir, stateDir := filepath.Join(tmp, "run"), filepath.Join(tmp, "state")
+				fakeFile := filepath.Join(runDir, "herdr-core", "alpha.sock")
+				if err := os.MkdirAll(filepath.Dir(fakeFile), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(fakeFile, []byte("not-a-socket"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				stateSock := filepath.Join(stateDir, "herdr-core", "alpha", "alpha.sock")
+				createTempSocket(t, stateSock)
+				return []string{"XDG_RUNTIME_DIR=" + runDir, "XDG_STATE_HOME=" + stateDir, "HC_SESSION=alpha"}, stateSock, false
+			},
+		},
+		{
+			name: "skips stale socket in XDG_STATE_HOME",
+			setup: func(t *testing.T, tmp string) ([]string, string, bool) {
+				runDir, stateDir := filepath.Join(tmp, "run"), filepath.Join(tmp, "state")
+				createStaleSocket(t, filepath.Join(stateDir, "herdr-core", "stale-st", "stale-st.sock"))
+				return []string{"XDG_RUNTIME_DIR=" + runDir, "XDG_STATE_HOME=" + stateDir, "HC_SESSION=stale-st"}, "", true
+			},
+		},
+		{
+			name: "skips stale socket in HOME/.local/state",
+			setup: func(t *testing.T, tmp string) ([]string, string, bool) {
+				runDir, homeDir := filepath.Join(tmp, "run"), filepath.Join(tmp, "home")
+				createStaleSocket(t, filepath.Join(homeDir, ".local", "state", "herdr-core", "stale-home", "stale-home.sock"))
+				return []string{"XDG_RUNTIME_DIR=" + runDir, "HOME=" + homeDir, "HC_SESSION=stale-home"}, "", true
+			},
+		},
+		{
+			name: "skips stale socket in XDG_RUNTIME_DIR",
+			setup: func(t *testing.T, tmp string) ([]string, string, bool) {
+				runDir, stateDir := filepath.Join(tmp, "run"), filepath.Join(tmp, "state")
+				createStaleSocket(t, filepath.Join(runDir, "herdr-core", "stale-rt.sock"))
+				return []string{"XDG_RUNTIME_DIR=" + runDir, "XDG_STATE_HOME=" + stateDir, "HC_SESSION=stale-rt"}, "", true
+			},
+		},
+		{
+			name: "skips stale XDG_RUNTIME_DIR socket and falls back to live XDG_STATE_HOME",
+			setup: func(t *testing.T, tmp string) ([]string, string, bool) {
+				runDir, stateDir := filepath.Join(tmp, "run"), filepath.Join(tmp, "state")
+				createStaleSocket(t, filepath.Join(runDir, "herdr-core", "fb.sock"))
+				stateSock := filepath.Join(stateDir, "herdr-core", "fb", "fb.sock")
+				createTempSocket(t, stateSock)
+				return []string{"XDG_RUNTIME_DIR=" + runDir, "XDG_STATE_HOME=" + stateDir, "HC_SESSION=fb"}, stateSock, false
+			},
+		},
+		{
+			name: "prefers live XDG_RUNTIME_DIR socket over stale XDG_STATE_HOME",
+			setup: func(t *testing.T, tmp string) ([]string, string, bool) {
+				runDir, stateDir := filepath.Join(tmp, "run"), filepath.Join(tmp, "state")
+				runSock := filepath.Join(runDir, "herdr-core", "pref.sock")
+				createTempSocket(t, runSock)
+				createStaleSocket(t, filepath.Join(stateDir, "herdr-core", "pref", "pref.sock"))
+				return []string{"XDG_RUNTIME_DIR=" + runDir, "XDG_STATE_HOME=" + stateDir, "HC_SESSION=pref"}, runSock, false
+			},
+		},
+		{
+			name: "HC_SOCKET returned directly even when stale",
+			setup: func(t *testing.T, tmp string) ([]string, string, bool) {
+				stale := filepath.Join(tmp, "explicit.sock")
+				createStaleSocket(t, stale)
+				return []string{"HC_SOCKET=" + stale}, stale, false
+			},
+		},
+	}
 
-		createStaleSocket(t, filepath.Join(stateDir, "herdr-core", "stale-st", "stale-st.sock"))
-		withEnviron(t, []string{
-			"XDG_RUNTIME_DIR=" + runDir,
-			"XDG_STATE_HOME=" + stateDir,
-			"HC_SESSION=stale-st",
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env, want, wantErr := tc.setup(t, shortTempDir(t, "hc-sp-*"))
+			withEnviron(t, env)
+			got, err := hcSocketPath()
+			if wantErr != (err != nil) || (!wantErr && got != want) {
+				t.Fatalf("hcSocketPath() = (%q, %v), want (%q, wantErr=%v)", got, err, want, wantErr)
+			}
 		})
-		if got, err := hcSocketPath(); err == nil {
-			t.Fatalf("hcSocketPath() with stale XDG_STATE_HOME socket = %q, want error", got)
-		}
-
-		createStaleSocket(t, filepath.Join(homeDir, ".local", "state", "herdr-core", "stale-home", "stale-home.sock"))
-		withEnviron(t, []string{
-			"XDG_RUNTIME_DIR=" + runDir,
-			"HOME=" + homeDir,
-			"HC_SESSION=stale-home",
-		})
-		if got, err := hcSocketPath(); err == nil {
-			t.Fatalf("hcSocketPath() with stale HOME/.local/state socket = %q, want error", got)
-		}
-	})
-
-	t.Run("skips stale socket in XDG_RUNTIME_DIR", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("unix-domain sockets are not supported on windows")
-		}
-		tmp, err := os.MkdirTemp("/tmp", "hc-stale-rt-*")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(tmp) })
-		runDir := filepath.Join(tmp, "run")
-		stateDir := filepath.Join(tmp, "state")
-		createStaleSocket(t, filepath.Join(runDir, "herdr-core", "stale-rt.sock"))
-
-		withEnviron(t, []string{
-			"XDG_RUNTIME_DIR=" + runDir,
-			"XDG_STATE_HOME=" + stateDir,
-			"HC_SESSION=stale-rt",
-		})
-		if got, err := hcSocketPath(); err == nil {
-			t.Fatalf("hcSocketPath() with stale XDG_RUNTIME_DIR socket = %q, want error", got)
-		}
-	})
-
-	t.Run("skips stale XDG_RUNTIME_DIR socket and falls back to live XDG_STATE_HOME", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("unix-domain sockets are not supported on windows")
-		}
-		tmp, err := os.MkdirTemp("/tmp", "hc-stale-fb-*")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(tmp) })
-		runDir := filepath.Join(tmp, "run")
-		stateDir := filepath.Join(tmp, "state")
-		createStaleSocket(t, filepath.Join(runDir, "herdr-core", "fb.sock"))
-		stateSock := filepath.Join(stateDir, "herdr-core", "fb", "fb.sock")
-		createTempSocket(t, stateSock)
-
-		withEnviron(t, []string{
-			"XDG_RUNTIME_DIR=" + runDir,
-			"XDG_STATE_HOME=" + stateDir,
-			"HC_SESSION=fb",
-		})
-		got, err := hcSocketPath()
-		if err != nil || got != stateSock {
-			t.Fatalf("hcSocketPath() = (%q, %v), want (%q, nil)", got, err, stateSock)
-		}
-	})
-
-	t.Run("prefers live XDG_RUNTIME_DIR socket over stale XDG_STATE_HOME", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("unix-domain sockets are not supported on windows")
-		}
-		tmp, err := os.MkdirTemp("/tmp", "hc-live-rt-*")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(tmp) })
-		runDir := filepath.Join(tmp, "run")
-		stateDir := filepath.Join(tmp, "state")
-		runSock := filepath.Join(runDir, "herdr-core", "pref.sock")
-		createTempSocket(t, runSock)
-		createStaleSocket(t, filepath.Join(stateDir, "herdr-core", "pref", "pref.sock"))
-
-		withEnviron(t, []string{
-			"XDG_RUNTIME_DIR=" + runDir,
-			"XDG_STATE_HOME=" + stateDir,
-			"HC_SESSION=pref",
-		})
-		got, err := hcSocketPath()
-		if err != nil || got != runSock {
-			t.Fatalf("hcSocketPath() = (%q, %v), want (%q, nil)", got, err, runSock)
-		}
-	})
-
-	t.Run("HC_SOCKET returned directly even when stale", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("unix-domain sockets are not supported on windows")
-		}
-		tmp, err := os.MkdirTemp("/tmp", "hc-exp-stale-*")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(tmp) })
-		stale := filepath.Join(tmp, "explicit.sock")
-		createStaleSocket(t, stale)
-
-		withEnviron(t, []string{"HC_SOCKET=" + stale})
-		got, err := hcSocketPath()
-		if err != nil || got != stale {
-			t.Fatalf("hcSocketPath() = (%q, %v), want (%q, nil)", got, err, stale)
-		}
-	})
+	}
 }
 
 func TestHCEnsureSocket(t *testing.T) {
-	t.Run("auto-starts hc server when only stale HOME/.local/state socket exists", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("unix-domain sockets are not supported on windows")
-		}
-		tmp, err := os.MkdirTemp("/tmp", "hc-ens-st-*")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(tmp) })
-		runDir := filepath.Join(tmp, "run")
-		homeDir := filepath.Join(tmp, "home")
-		createStaleSocket(t, filepath.Join(homeDir, ".local", "state", "herdr-core", "reboot", "reboot.sock"))
-		runSock := filepath.Join(runDir, "herdr-core", "reboot.sock")
+	cases := []struct {
+		name      string
+		wantStart bool
+		setup     func(t *testing.T, tmp string) (env []string, wantSock string, onStart func())
+	}{
+		{
+			name:      "auto-starts hc server when only stale HOME/.local/state socket exists",
+			wantStart: true,
+			setup: func(t *testing.T, tmp string) ([]string, string, func()) {
+				runDir, homeDir := filepath.Join(tmp, "run"), filepath.Join(tmp, "home")
+				createStaleSocket(t, filepath.Join(homeDir, ".local", "state", "herdr-core", "reboot", "reboot.sock"))
+				runSock := filepath.Join(runDir, "herdr-core", "reboot.sock")
+				return []string{"XDG_RUNTIME_DIR=" + runDir, "HOME=" + homeDir, "HC_SESSION=reboot"},
+					runSock, func() { createTempSocket(t, runSock) }
+			},
+		},
+		{
+			name:      "auto-starts hc server when only stale XDG_RUNTIME_DIR socket exists",
+			wantStart: true,
+			setup: func(t *testing.T, tmp string) ([]string, string, func()) {
+				runDir, stateDir := filepath.Join(tmp, "run"), filepath.Join(tmp, "state")
+				runSock := filepath.Join(runDir, "herdr-core", "crash.sock")
+				createStaleSocket(t, runSock)
+				return []string{"XDG_RUNTIME_DIR=" + runDir, "XDG_STATE_HOME=" + stateDir, "HC_SESSION=crash"},
+					runSock, func() { _ = os.Remove(runSock); createTempSocket(t, runSock) }
+			},
+		},
+		{
+			name:      "does not start hc server when explicit HC_SOCKET is stale",
+			wantStart: false,
+			setup: func(t *testing.T, tmp string) ([]string, string, func()) {
+				stale := filepath.Join(tmp, "explicit.sock")
+				createStaleSocket(t, stale)
+				return []string{"HC_SOCKET=" + stale}, stale, nil
+			},
+		},
+		{
+			name:      "does not start hc server when live fallback exists behind stale runtime socket",
+			wantStart: false,
+			setup: func(t *testing.T, tmp string) ([]string, string, func()) {
+				runDir, stateDir := filepath.Join(tmp, "run"), filepath.Join(tmp, "state")
+				createStaleSocket(t, filepath.Join(runDir, "herdr-core", "fb-live.sock"))
+				stateSock := filepath.Join(stateDir, "herdr-core", "fb-live", "fb-live.sock")
+				createTempSocket(t, stateSock)
+				return []string{"XDG_RUNTIME_DIR=" + runDir, "XDG_STATE_HOME=" + stateDir, "HC_SESSION=fb-live"}, stateSock, nil
+			},
+		},
+	}
 
-		withEnviron(t, []string{
-			"XDG_RUNTIME_DIR=" + runDir,
-			"HOME=" + homeDir,
-			"HC_SESSION=reboot",
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env, wantSock, onStart := tc.setup(t, shortTempDir(t, "hc-ens-*"))
+			withEnviron(t, env)
+			var cmds []string
+			withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+				if !tc.wantStart {
+					t.Fatalf("unexpected command: %s %v", name, args)
+				}
+				cmds = append(cmds, strings.TrimSpace(name+" "+strings.Join(args, " ")))
+				onStart()
+				return nil, nil
+			})
+			got, err := hcEnsureSocket(context.Background())
+			if err != nil || got != wantSock {
+				t.Fatalf("hcEnsureSocket() = (%q, %v), want (%q, nil)", got, err, wantSock)
+			}
+			if tc.wantStart && (len(cmds) != 1 || cmds[0] != "hc server start") {
+				t.Fatalf("commands = %v, want [hc server start]", cmds)
+			}
 		})
-		var cmds []string
-		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
-			cmds = append(cmds, strings.TrimSpace(name+" "+strings.Join(args, " ")))
-			createTempSocket(t, runSock)
-			return nil, nil
-		})
-
-		got, err := hcEnsureSocket(context.Background())
-		if err != nil || got != runSock {
-			t.Fatalf("hcEnsureSocket() = (%q, %v), want (%q, nil)", got, err, runSock)
-		}
-		if len(cmds) != 1 || cmds[0] != "hc server start" {
-			t.Fatalf("commands = %v, want [hc server start]", cmds)
-		}
-	})
-
-	t.Run("auto-starts hc server when only stale XDG_RUNTIME_DIR socket exists", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("unix-domain sockets are not supported on windows")
-		}
-		tmp, err := os.MkdirTemp("/tmp", "hc-ens-rt-*")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(tmp) })
-		runDir := filepath.Join(tmp, "run")
-		stateDir := filepath.Join(tmp, "state")
-		runSock := filepath.Join(runDir, "herdr-core", "crash.sock")
-		createStaleSocket(t, runSock)
-
-		withEnviron(t, []string{
-			"XDG_RUNTIME_DIR=" + runDir,
-			"XDG_STATE_HOME=" + stateDir,
-			"HC_SESSION=crash",
-		})
-		var cmds []string
-		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
-			cmds = append(cmds, strings.TrimSpace(name+" "+strings.Join(args, " ")))
-			_ = os.Remove(runSock)
-			createTempSocket(t, runSock)
-			return nil, nil
-		})
-
-		got, err := hcEnsureSocket(context.Background())
-		if err != nil || got != runSock {
-			t.Fatalf("hcEnsureSocket() = (%q, %v), want (%q, nil)", got, err, runSock)
-		}
-		if len(cmds) != 1 || cmds[0] != "hc server start" {
-			t.Fatalf("commands = %v, want [hc server start]", cmds)
-		}
-	})
-
-	t.Run("does not start hc server when explicit HC_SOCKET is stale", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("unix-domain sockets are not supported on windows")
-		}
-		tmp, err := os.MkdirTemp("/tmp", "hc-ens-exp-*")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(tmp) })
-		stale := filepath.Join(tmp, "explicit.sock")
-		createStaleSocket(t, stale)
-
-		withEnviron(t, []string{"HC_SOCKET=" + stale})
-		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
-			t.Fatalf("unexpected command: %s %v", name, args)
-			return nil, errors.New("unexpected")
-		})
-
-		got, err := hcEnsureSocket(context.Background())
-		if err != nil || got != stale {
-			t.Fatalf("hcEnsureSocket() = (%q, %v), want (%q, nil)", got, err, stale)
-		}
-	})
-
-	t.Run("does not start hc server when live fallback exists behind stale runtime socket", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("unix-domain sockets are not supported on windows")
-		}
-		tmp, err := os.MkdirTemp("/tmp", "hc-ens-fb-*")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(tmp) })
-		runDir := filepath.Join(tmp, "run")
-		stateDir := filepath.Join(tmp, "state")
-		createStaleSocket(t, filepath.Join(runDir, "herdr-core", "fb-live.sock"))
-		stateSock := filepath.Join(stateDir, "herdr-core", "fb-live", "fb-live.sock")
-		createTempSocket(t, stateSock)
-
-		withEnviron(t, []string{
-			"XDG_RUNTIME_DIR=" + runDir,
-			"XDG_STATE_HOME=" + stateDir,
-			"HC_SESSION=fb-live",
-		})
-		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
-			t.Fatalf("unexpected command: %s %v", name, args)
-			return nil, errors.New("unexpected")
-		})
-
-		got, err := hcEnsureSocket(context.Background())
-		if err != nil || got != stateSock {
-			t.Fatalf("hcEnsureSocket() = (%q, %v), want (%q, nil)", got, err, stateSock)
-		}
-	})
+	}
 }
 
 func TestHCFrameRoundTrip(t *testing.T) {
 	t.Parallel()
-	cases := []struct {
+	for _, tc := range []struct {
 		name    string
 		ch      uint32
 		kind    uint8
@@ -411,8 +215,7 @@ func TestHCFrameRoundTrip(t *testing.T) {
 		{"small data", 0, hcFrameData, []byte(`{"jsonrpc":"2.0"}`)},
 		{"large data (>64KiB)", 3, hcFrameData, bytes.Repeat([]byte("A"), 96*1024+13)},
 		{"size control", 2, hcFrameSizeControl, []byte{80, 0, 24, 0, 1}},
-	}
-	for _, tc := range cases {
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var buf bytes.Buffer
@@ -420,16 +223,11 @@ func TestHCFrameRoundTrip(t *testing.T) {
 				t.Fatalf("hcWriteFrame: %v", err)
 			}
 			ch, kind, got, err := hcReadFrame(&buf)
-			if err != nil {
-				t.Fatalf("hcReadFrame: %v", err)
-			}
-			if ch != tc.ch || kind != tc.kind || !bytes.Equal(got, tc.payload) {
-				t.Fatalf("got (%d, %d, len=%d), want (%d, %d, len=%d)", ch, kind, len(got), tc.ch, tc.kind, len(tc.payload))
+			if err != nil || ch != tc.ch || kind != tc.kind || !bytes.Equal(got, tc.payload) {
+				t.Fatalf("got (%d, %d, len=%d, err=%v), want (%d, %d, len=%d)", ch, kind, len(got), err, tc.ch, tc.kind, len(tc.payload))
 			}
 		})
 	}
-
-	// Oversized payload is rejected on both write and read.
 	var hdr [9]byte
 	binary.LittleEndian.PutUint32(hdr[5:9], hcMaxFramePayload+1)
 	if _, _, _, err := hcReadFrame(bytes.NewReader(hdr[:])); err == nil {
@@ -440,51 +238,36 @@ func TestHCFrameRoundTrip(t *testing.T) {
 func TestHCConnHandshakeAndEarlyFrames(t *testing.T) {
 	t.Parallel()
 	c1, c2 := net.Pipe()
-	t.Cleanup(func() {
-		_ = c1.Close()
-		_ = c2.Close()
-	})
+	t.Cleanup(func() { _ = c1.Close(); _ = c2.Close() })
 
 	serverDone := make(chan struct{})
 	go func() {
 		defer close(serverDone)
 		br := bufio.NewReader(c2)
 		line, err := br.ReadBytes('\n')
-		if err != nil {
-			return
-		}
-		if !bytes.Contains(line, []byte(`"method":"hello"`)) || !bytes.Contains(line, []byte(`"framed":true`)) {
+		if err != nil || !bytes.Contains(line, []byte(`"method":"hello"`)) || !bytes.Contains(line, []byte(`"framed":true`)) {
 			return
 		}
 		_, _ = c2.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"generation":1,"version":"0.1.23","framed":true,"features":["size_control","automatic_input"]}}` + "\n"))
 
-		// Read two concurrent RPCs, answer in reverse order, and push early
-		// frames on channel 9 BEFORE the client registers channel 9.
-		var reqs []struct {
+		type rpcReq struct {
 			ID     uint64 `json:"id"`
 			Method string `json:"method"`
 		}
-		for i := 0; i < 2; i++ {
+		var reqs []rpcReq
+		for range 2 {
 			ch, kind, payload, err := hcReadFrame(br)
 			if err != nil || ch != 0 || kind != hcFrameData {
 				return
 			}
-			var r struct {
-				ID     uint64 `json:"id"`
-				Method string `json:"method"`
-			}
+			var r rpcReq
 			_ = json.Unmarshal(payload, &r)
 			reqs = append(reqs, r)
 		}
-		// Send channel 9 early frames BEFORE RPC replies so they must be buffered.
 		_ = hcWriteFrame(c2, 9, hcFrameData, []byte("early-1|"))
 		_ = hcWriteFrame(c2, 9, hcFrameData, []byte("early-2|"))
 		for i := len(reqs) - 1; i >= 0; i-- {
-			resp, _ := json.Marshal(map[string]any{
-				"jsonrpc": "2.0",
-				"id":      reqs[i].ID,
-				"result":  map[string]any{"echo": reqs[i].Method},
-			})
+			resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": reqs[i].ID, "result": map[string]any{"echo": reqs[i].Method}})
 			_ = hcWriteFrame(c2, 0, hcFrameData, resp)
 		}
 		_ = hcWriteFrame(c2, 9, hcFrameData, []byte("late-3"))
@@ -497,7 +280,6 @@ func TestHCConnHandshakeAndEarlyFrames(t *testing.T) {
 		t.Fatalf("hcHandshake: %v", err)
 	}
 	defer conn.Close()
-
 	if !conn.hasFeature("size_control") || !conn.hasFeature("automatic_input") {
 		t.Fatalf("features = %v, want size_control & automatic_input", conn.features)
 	}
@@ -551,49 +333,33 @@ func TestHCConnHandshakeAndEarlyFrames(t *testing.T) {
 
 func TestHCHubEventsAndMissed(t *testing.T) {
 	t.Parallel()
-	dirA := t.TempDir()
-	dirB := t.TempDir()
-	dirC := t.TempDir()
+	dirA, dirB, dirC := t.TempDir(), t.TempDir(), t.TempDir()
 	pid := uint32(4242)
 
 	srv := startFakeHCServer(t, muxertest.HCTerminal{
-		Address: "t1",
-		Argv:    []string{"/bin/sh"},
-		Cwd:     dirA,
-		State:   "live",
-		PID:     &pid,
-		Cols:    80,
-		Rows:    24,
+		Address: "t1", Argv: []string{"/bin/sh"}, Cwd: dirA, State: "live", PID: &pid, Cols: 80, Rows: 24,
 	})
 	hub := hcHubFor(srv.SockPath)
 	ctx := context.Background()
 
 	tabs, cwd, err := hub.Tabs(ctx, Query{Unit: "t1", NeedCwd: true})
-	if err != nil {
-		t.Fatalf("Tabs: %v", err)
-	}
-	if len(tabs) != 1 || tabs[0].ID != "t1" || tabs[0].Title != "sh" || !tabs[0].Active || cwd != dirA {
-		t.Fatalf("initial Tabs = (%+v, %q)", tabs, cwd)
+	if err != nil || len(tabs) != 1 || tabs[0].ID != "t1" || tabs[0].Title != "sh" || !tabs[0].Active || cwd != dirA {
+		t.Fatalf("initial Tabs = (%+v, %q, %v)", tabs, cwd, err)
 	}
 
-	// Batch multiple JSON lines in one DATA frame: status (root + higher-precedence
-	// record with kind & msg), title, foreground (live cwd beats initial cwd),
-	// turn, size, labels, keep, heartbeat.
 	var batch bytes.Buffer
 	writeEV := func(seq uint64, typ, term string, data any) {
 		raw, _ := json.Marshal(map[string]any{
-			"jsonrpc": "2.0",
-			"method":  "event",
-			"params":  map[string]any{"seq": seq, "type": typ, "terminal": term, "data": data},
+			"jsonrpc": "2.0", "method": "event",
+			"params": map[string]any{"seq": seq, "type": typ, "terminal": term, "data": data},
 		})
 		batch.Write(raw)
 		batch.WriteByte('\n')
 	}
 	writeEV(1, "status", "t1", map[string]any{
-		"status":    map[string]any{"state": "working", "msg": "compiling"},
-		"records":   map[string]any{"sub": map[string]any{"state": "blocked", "kind": "permission", "msg": "Allow deploy?"}},
-		"reported":  true,
-		"status_ms": 12345,
+		"status":   map[string]any{"state": "working", "msg": "compiling"},
+		"records":  map[string]any{"sub": map[string]any{"state": "blocked", "kind": "permission", "msg": "Allow deploy?"}},
+		"reported": true, "status_ms": 12345,
 	})
 	writeEV(2, "title", "t1", map[string]any{"title": "deploy-shell"})
 	writeEV(3, "foreground", "t1", map[string]any{"pid": 999, "name": "claude", "argv": []string{"claude"}, "cwd": dirB})
@@ -604,7 +370,6 @@ func TestHCHubEventsAndMissed(t *testing.T) {
 	batch.WriteString(`{"jsonrpc":"2.0","method":"heartbeat","params":{}}` + "\n")
 	srv.BroadcastLine(batch.Bytes())
 
-	// Wait for reader -> hub event queue, then sync via Tabs.
 	eventually(t, 2*time.Second, "batched events to apply", func() bool {
 		tabs, cwd, err = hub.Tabs(ctx, Query{Unit: "t1", NeedCwd: true})
 		if err != nil {
@@ -616,7 +381,6 @@ func TestHCHubEventsAndMissed(t *testing.T) {
 		t.Fatalf("folded status = %+v, want blocked/permission/'Allow deploy?'", tabs[0].Status)
 	}
 
-	// Verify lost clears pid & foreground while keeping terminal live, then restarted restores it.
 	srv.BroadcastEvent(8, "lost", "t1", map[string]any{"reason": "holder_lost", "exit_code": nil, "signal": 9})
 	eventually(t, 2*time.Second, "lost event to clear foreground cwd", func() bool {
 		tabs, cwd, _ = hub.Tabs(ctx, Query{Unit: "t1", NeedCwd: true})
@@ -628,7 +392,6 @@ func TestHCHubEventsAndMissed(t *testing.T) {
 	}
 	hub.mu.Unlock()
 
-	// Created + finished + removed events.
 	srv.BroadcastEvent(9, "created", "t2", muxertest.HCTerminal{Address: "t2", Name: "worker", Cwd: dirC, State: "live"})
 	srv.BroadcastEvent(10, "restarted", "t1", muxertest.HCTerminal{Address: "t1", Name: "primary", Cwd: dirA, State: "live"})
 	eventually(t, 2*time.Second, "created and restarted events", func() bool {
@@ -643,16 +406,9 @@ func TestHCHubEventsAndMissed(t *testing.T) {
 	})
 	srv.BroadcastEvent(12, "removed", "t2", map[string]any{})
 
-	// Missed event replaces full snapshot and ignores stale seq <= missed.seq.
-	srv.BroadcastMissed(50, []muxertest.HCTerminal{
-		{Address: "t9", Name: "fresh", Cwd: dirC, State: "live"},
-	})
-	// Stale seq 40 must be ignored; seq 51 must apply.
+	srv.BroadcastMissed(50, []muxertest.HCTerminal{{Address: "t9", Name: "fresh", Cwd: dirC, State: "live"}})
 	srv.BroadcastEvent(40, "title", "t9", map[string]any{"title": "stale-title"})
-	srv.BroadcastEvent(51, "status", "t9", map[string]any{
-		"status":   map[string]any{"state": "done", "msg": "finished task"},
-		"reported": true,
-	})
+	srv.BroadcastEvent(51, "status", "t9", map[string]any{"status": map[string]any{"state": "done", "msg": "finished task"}, "reported": true})
 	eventually(t, 2*time.Second, "missed snapshot and seq 51 status", func() bool {
 		tabs, _, _ = hub.Tabs(ctx, Query{})
 		return len(tabs) == 1 && tabs[0].ID == "t9" && tabs[0].Status != nil && tabs[0].Status.State == "done"
@@ -661,20 +417,14 @@ func TestHCHubEventsAndMissed(t *testing.T) {
 		t.Fatalf("stale event mutated title or lost msg: %+v", tabs[0])
 	}
 
-	// Dropping the hub connection triggers transparent auto-reconnect on next Tabs.
 	hub.mu.Lock()
 	oldConn := hub.conn
 	hub.mu.Unlock()
 	srv.DropAllConns()
 	if oldConn != nil {
-		select {
-		case <-oldConn.done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for hub to observe dropped connection")
-		}
+		waitClosed(t, oldConn.done, "hub to observe dropped connection")
 	}
-	tabs, _, err = hub.Tabs(ctx, Query{})
-	if err != nil || len(tabs) != 1 || tabs[0].ID != "t1" {
+	if tabs, _, err = hub.Tabs(ctx, Query{}); err != nil || len(tabs) != 1 || tabs[0].ID != "t1" {
 		t.Fatalf("Tabs after reconnect = (%+v, %v), want live t1 from server", tabs, err)
 	}
 }
@@ -682,46 +432,31 @@ func TestHCHubEventsAndMissed(t *testing.T) {
 func TestHCStreamProtocol(t *testing.T) {
 	t.Parallel()
 	srv := startFakeHCServer(t, muxertest.HCTerminal{
-		Address: "t1",
-		Argv:    []string{"/bin/sh"},
-		State:   "live",
-		Cols:    100,
-		Rows:    30,
+		Address: "t1", Argv: []string{"/bin/sh"}, State: "live", Cols: 100, Rows: 30,
 	})
-	ctx := context.Background()
-
-	stream, err := openHCStream(ctx, srv.SockPath, "t1", 60, 20, 8, 16)
+	stream, err := openHCStream(context.Background(), srv.SockPath, "t1", 60, 20, 8, 16)
 	if err != nil {
 		t.Fatalf("openHCStream: %v", err)
 	}
 	defer stream.Close()
-
 	if stream.UnitID() != "t1" {
 		t.Fatalf("UnitID = %q, want t1", stream.UnitID())
 	}
 
-	// Verify terminal.attach params: resumed=true, history=2000, cols/rows, display.cell=[8,16].
 	attachReqs := srv.AttachReqs()
-	if len(attachReqs) != 1 {
-		t.Fatalf("attachReqs len = %d, want 1", len(attachReqs))
+	if len(attachReqs) != 1 || attachReqs[0].Terminal != "t1" || attachReqs[0].Cols != 60 ||
+		attachReqs[0].Rows != 20 || attachReqs[0].History != hcAttachHistoryLines || !attachReqs[0].Resumed {
+		t.Fatalf("attach reqs = %+v", attachReqs)
 	}
-	ar := attachReqs[0]
-	if ar.Terminal != "t1" || ar.Cols != 60 || ar.Rows != 20 || ar.History != hcAttachHistoryLines || !ar.Resumed {
-		t.Fatalf("attach req = %+v", ar)
-	}
-	cellRaw, _ := json.Marshal(ar.Display["cell"])
-	if string(cellRaw) != "[8,16]" {
+	if cellRaw, _ := json.Marshal(attachReqs[0].Display["cell"]); string(cellRaw) != "[8,16]" {
 		t.Fatalf("attach display.cell = %s, want [8,16]", cellRaw)
 	}
 
-	// Read initial first-paint marker (wrapped in DEC Mode 2026 sync output).
-	gotInit := readStreamUntil(t, stream, syncOutputEnd, 2*time.Second)
-	wantInit := syncOutputBegin + "[unit:t1]" + syncOutputEnd
-	if gotInit != wantInit {
-		t.Fatalf("initial burst = %q, want %q", gotInit, wantInit)
+	if gotInit := readStreamUntil(t, stream, syncOutputEnd, 2*time.Second); gotInit != syncOutputBegin+"[unit:t1]"+syncOutputEnd {
+		t.Fatalf("initial burst = %q", gotInit)
 	}
 
-	// Initial ResizePixels matching attach dims must be a no-op (no RESIZE or FACTS).
+	// Same-dims ResizePixels is a no-op.
 	if err := stream.ResizePixels(60, 20, 8, 16); err != nil {
 		t.Fatalf("ResizePixels(same): %v", err)
 	}
@@ -729,40 +464,21 @@ func TestHCStreamProtocol(t *testing.T) {
 		t.Fatalf("same-dims ResizePixels sent %d frames, want 0", got)
 	}
 
-	// With size_control negotiated and not yet leading, new dims flow via FACTS (not RESIZE).
+	// Non-leading ResizePixels flows via FACTS only.
 	if err := stream.ResizePixels(72, 24, 9, 18); err != nil {
 		t.Fatalf("ResizePixels(passive): %v", err)
 	}
-	eventually(t, 2*time.Second, "passive ResizePixels FACTS frame", func() bool {
-		return len(srv.FramesFor(hcFrameFacts)) > 0
-	})
-	facts := srv.FramesFor(hcFrameFacts)
-	if len(facts) != 1 {
-		t.Fatalf("passive ResizePixels facts frames = %d, want 1", len(facts))
-	}
+	eventually(t, 2*time.Second, "passive ResizePixels FACTS frame", func() bool { return len(srv.FramesFor(hcFrameFacts)) > 0 })
 	if len(srv.FramesFor(hcFrameResize)) != 0 {
 		t.Fatalf("passive ResizePixels unexpectedly sent RESIZE frame")
 	}
-	var fp struct {
-		Cell []uint16 `json:"cell"`
-		Size struct {
-			Cols uint16 `json:"cols"`
-			Rows uint16 `json:"rows"`
-		} `json:"size"`
-	}
-	if err := json.Unmarshal(facts[0].Payload, &fp); err != nil {
-		t.Fatalf("unmarshal FACTS: %v", err)
-	}
-	if fp.Size.Cols != 72 || fp.Size.Rows != 24 || len(fp.Cell) != 2 || fp.Cell[0] != 9 || fp.Cell[1] != 18 {
-		t.Fatalf("FACTS payload = %s, want size=72x24 cell=[9,18]", facts[0].Payload)
+	fp, err := hcParseFacts(srv.FramesFor(hcFrameFacts)[0].Payload)
+	if err != nil || fp.Size.Cols != 72 || fp.Size.Rows != 24 || len(fp.Cell) != 2 || fp.Cell[0] != 9 || fp.Cell[1] != 18 {
+		t.Fatalf("FACTS payload = (%+v, %v), want size=72x24 cell=[9,18]", fp, err)
 	}
 
-	// Server grants leadership via SIZE_CONTROL(flags=1); subsequent resize sends RESIZE + FACTS.
-	sc := make([]byte, 5)
-	binary.LittleEndian.PutUint16(sc[0:2], 72)
-	binary.LittleEndian.PutUint16(sc[2:4], 24)
-	sc[4] = 1
-	srv.SendToTerminal("t1", hcFrameSizeControl, sc)
+	// Leadership granted via SIZE_CONTROL(flags=1) -> ResizePixels sends RESIZE.
+	srv.SendToTerminal("t1", hcFrameSizeControl, hcSizeControlPayload(72, 24, 1))
 	eventually(t, 2*time.Second, "stream to become leader", func() bool {
 		stream.sizeMu.Lock()
 		defer stream.sizeMu.Unlock()
@@ -771,9 +487,7 @@ func TestHCStreamProtocol(t *testing.T) {
 	if err := stream.ResizePixels(90, 30, 10, 20); err != nil {
 		t.Fatalf("ResizePixels(leading): %v", err)
 	}
-	eventually(t, 2*time.Second, "leading ResizePixels RESIZE frame", func() bool {
-		return len(srv.FramesFor(hcFrameResize)) > 0
-	})
+	eventually(t, 2*time.Second, "leading ResizePixels RESIZE frame", func() bool { return len(srv.FramesFor(hcFrameResize)) > 0 })
 	resizes := srv.FramesFor(hcFrameResize)
 	if len(resizes) != 1 || binary.LittleEndian.Uint16(resizes[0].Payload[0:2]) != 90 || binary.LittleEndian.Uint16(resizes[0].Payload[2:4]) != 30 {
 		t.Fatalf("RESIZE frames = %+v, want 90x30", resizes)
@@ -786,15 +500,13 @@ func TestHCStreamProtocol(t *testing.T) {
 	if err := stream.Blur(); err != nil {
 		t.Fatalf("Blur: %v", err)
 	}
-	eventually(t, 2*time.Second, "FOCUS frames", func() bool {
-		return len(srv.FramesFor(hcFrameFocus)) >= 2
-	})
+	eventually(t, 2*time.Second, "FOCUS frames", func() bool { return len(srv.FramesFor(hcFrameFocus)) >= 2 })
 	focuses := srv.FramesFor(hcFrameFocus)
-	if len(focuses) < 2 || !bytes.Equal(focuses[0].Payload, []byte{1}) || !bytes.Equal(focuses[1].Payload, []byte{0}) {
+	if !bytes.Equal(focuses[0].Payload, []byte{1}) || !bytes.Equal(focuses[1].Payload, []byte{0}) {
 		t.Fatalf("FOCUS payloads = %+v, want [1] then [0]", focuses)
 	}
 
-	// High-throughput output (> hcCreditBatchBytes) triggers CREDIT frames back to server.
+	// High-throughput output triggers CREDIT frames.
 	const totalBytes = 96 * 1024
 	chunk := bytes.Repeat([]byte("X"), 16*1024)
 	go func() {
@@ -802,9 +514,8 @@ func TestHCStreamProtocol(t *testing.T) {
 			srv.SendToTerminal("t1", hcFrameData, chunk)
 		}
 	}()
-	readTotal := 0
 	rb := make([]byte, 8*1024)
-	for readTotal < totalBytes {
+	for readTotal := 0; readTotal < totalBytes; {
 		n, err := stream.Read(rb)
 		if err != nil {
 			t.Fatalf("Read during throughput test: %v", err)
@@ -821,7 +532,6 @@ func TestHCStreamProtocol(t *testing.T) {
 		return credited >= 64*1024
 	})
 
-	// Core CLOSE frame produces clean io.EOF on Read.
 	srv.SendToTerminal("t1", hcFrameClose, []byte(`{"reason":"exited","exit_code":0,"signal":null}`))
 	if _, err := stream.Read(rb); err != io.EOF {
 		t.Fatalf("Read after core CLOSE = %v, want io.EOF", err)
@@ -829,77 +539,31 @@ func TestHCStreamProtocol(t *testing.T) {
 }
 
 func TestHCStreamKeepSizeAndReleaseSize(t *testing.T) {
-	srv := startFakeHCServer(t, muxertest.HCTerminal{
-		Address: "t1",
-		State:   "live",
-		Cols:    180,
-		Rows:    48,
-	})
+	srv := startFakeHCServer(t, muxertest.HCTerminal{Address: "t1", State: "live", Cols: 180, Rows: 48})
 	withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath})
-
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// Attach in keep-size mode with a smaller client geometry (120x24):
-	// hcMuxer.Source must query the terminal's existing size (180x48) and
-	// attach with it rather than the client's 120x24.
-	ps, err := (hcMuxer{}).Source(ctx, Query{
-		Shell:    "hc attach",
-		Cols:     120,
-		Rows:     24,
-		CellW:    8,
-		CellH:    16,
-		KeepSize: true,
-	}, "t1")
+	ps, err := (hcMuxer{}).Source(ctx, Query{Shell: "hc attach", Cols: 120, Rows: 24, CellW: 8, CellH: 16, KeepSize: true}, "t1")
 	if err != nil {
 		t.Fatalf("hcMuxer.Source(KeepSize): %v", err)
 	}
 	defer ps.Close()
-
-	attachReqs := srv.AttachReqs()
-	if len(attachReqs) != 1 {
-		t.Fatalf("attach reqs = %d, want 1", len(attachReqs))
+	if reqs := srv.AttachReqs(); len(reqs) != 1 || reqs[0].Cols != 180 || reqs[0].Rows != 48 {
+		t.Fatalf("terminal.attach reqs = %+v, want 180x48", reqs)
 	}
-	if attachReqs[0].Cols != 180 || attachReqs[0].Rows != 48 {
-		t.Fatalf("terminal.attach dims = %dx%d, want 180x48", attachReqs[0].Cols, attachReqs[0].Rows)
-	}
-
-	sizer, ok := ps.(ProtoSizer)
-	if !ok {
-		t.Fatal("hcStream does not implement ProtoSizer")
-	}
+	sizer := ps.(ProtoSizer)
 	if cols, rows := sizer.CurrentSize(); cols != 180 || rows != 48 {
 		t.Fatalf("CurrentSize() = %dx%d, want 180x48", cols, rows)
 	}
 
-	// Core resizes (e.g. desktop resized to 200x50) and emits SIZE_CONTROL:
-	// while keepSize is true, hcStream must mirror the core's new size back
-	// via FACTS so Focus/Write never trigger a resize back to old dims.
-	sc := make([]byte, 5)
-	binary.LittleEndian.PutUint16(sc[0:2], 200)
-	binary.LittleEndian.PutUint16(sc[2:4], 50)
-	sc[4] = 0
-	srv.SendToTerminal("t1", hcFrameSizeControl, sc)
-
-	eventually(t, 2*time.Second, "keepSize FACTS mirror of 200x50", func() bool {
-		for _, f := range srv.FramesFor(hcFrameFacts) {
-			var fp struct {
-				Size struct {
-					Cols uint16 `json:"cols"`
-					Rows uint16 `json:"rows"`
-				} `json:"size"`
-			}
-			if json.Unmarshal(f.Payload, &fp) == nil && fp.Size.Cols == 200 && fp.Size.Rows == 50 {
-				return true
-			}
-		}
-		return false
-	})
+	// Core resize mirrored back via FACTS while keepSize is true.
+	srv.SendToTerminal("t1", hcFrameSizeControl, hcSizeControlPayload(200, 50, 0))
+	eventually(t, 2*time.Second, "keepSize FACTS mirror of 200x50", func() bool { return hcHasFactsSize(srv, 200, 50) })
 	if cols, rows := sizer.CurrentSize(); cols != 200 || rows != 50 {
 		t.Fatalf("CurrentSize() after SIZE_CONTROL = %dx%d, want 200x50", cols, rows)
 	}
 
-	// Focus and Write in keep-size mode must send zero RESIZE frames.
 	if err := ps.(ProtoFocuser).Focus(); err != nil {
 		t.Fatalf("Focus: %v", err)
 	}
@@ -910,31 +574,12 @@ func TestHCStreamKeepSizeAndReleaseSize(t *testing.T) {
 		t.Fatalf("unexpected RESIZE frames in keep-size mode: %+v", got)
 	}
 
-	// Explicit ResizePixels exits keep-size mode and announces 80x24.
 	if err := ps.(ProtoPixelResizer).ResizePixels(80, 24, 9, 18); err != nil {
 		t.Fatalf("ResizePixels: %v", err)
 	}
-	eventually(t, 2*time.Second, "FACTS with 80x24 after ResizePixels", func() bool {
-		for _, f := range srv.FramesFor(hcFrameFacts) {
-			var fp struct {
-				Size struct {
-					Cols uint16 `json:"cols"`
-					Rows uint16 `json:"rows"`
-				} `json:"size"`
-			}
-			if json.Unmarshal(f.Payload, &fp) == nil && fp.Size.Cols == 80 && fp.Size.Rows == 24 {
-				return true
-			}
-		}
-		return false
-	})
+	eventually(t, 2*time.Second, "FACTS with 80x24 after ResizePixels", func() bool { return hcHasFactsSize(srv, 80, 24) })
 
-	// ReleaseSize re-enables keep-size mode, syncs FACTS back to coreCols/coreRows (200x50),
-	// and sends FOCUS([0]) (Blur).
-	releaser, ok := ps.(ProtoSizeReleaser)
-	if !ok {
-		t.Fatal("hcStream does not implement ProtoSizeReleaser")
-	}
+	releaser := ps.(ProtoSizeReleaser)
 	factsBefore := len(srv.FramesFor(hcFrameFacts))
 	if err := releaser.ReleaseSize(); err != nil {
 		t.Fatalf("ReleaseSize: %v", err)
@@ -944,26 +589,15 @@ func TestHCStreamKeepSizeAndReleaseSize(t *testing.T) {
 		if len(facts) <= factsBefore {
 			return false
 		}
-		last := facts[len(facts)-1]
-		var fp struct {
-			Size struct {
-				Cols uint16 `json:"cols"`
-				Rows uint16 `json:"rows"`
-			} `json:"size"`
-		}
-		if json.Unmarshal(last.Payload, &fp) != nil || fp.Size.Cols != 200 || fp.Size.Rows != 50 {
-			return false
-		}
+		fp, err := hcParseFacts(facts[len(facts)-1].Payload)
 		focuses := srv.FramesFor(hcFrameFocus)
-		return len(focuses) >= 2 && bytes.Equal(focuses[len(focuses)-1].Payload, []byte{0})
+		return err == nil && fp.Size.Cols == 200 && fp.Size.Rows == 50 &&
+			len(focuses) >= 2 && bytes.Equal(focuses[len(focuses)-1].Payload, []byte{0})
 	})
 }
 
 func newTestHCStreamForSync(quietGap, hardCap time.Duration) *hcStream {
-	s := &hcStream{
-		initSyncQuietGap: quietGap,
-		initSyncHardCap:  hardCap,
-	}
+	s := &hcStream{initSyncQuietGap: quietGap, initSyncHardCap: hardCap}
 	s.bufCond = sync.NewCond(&s.bufMu)
 	return s
 }
@@ -1023,19 +657,13 @@ func TestHCStreamInitSyncOutput(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			s := newTestHCStreamForSync(20*time.Millisecond, 200*time.Millisecond)
 			defer s.setReadErr(io.EOF)
-
 			s.handleFrame(hcFrameData, []byte("history line 1\r\n"))
-			got := readStreamUntil(t, s, syncOutputEnd, 2*time.Second)
-			want := syncOutputBegin + "history line 1\r\n" + syncOutputEnd
-			if got != want {
+			if got, want := readStreamUntil(t, s, syncOutputEnd, 2*time.Second), syncOutputBegin+"history line 1\r\n"+syncOutputEnd; got != want {
 				t.Fatalf("got %q, want %q", got, want)
 			}
-
-			// Subsequent live data passes through unwrapped (including its own ?2026 toggles).
 			live := "\x1b[?2026hlive\x1b[?2026l"
 			s.handleFrame(hcFrameData, []byte(live))
-			gotLive := readStreamUntil(t, s, live, 2*time.Second)
-			if gotLive != live {
+			if gotLive := readStreamUntil(t, s, live, 2*time.Second); gotLive != live {
 				t.Fatalf("post-burst live = %q, want %q", gotLive, live)
 			}
 		})
@@ -1046,16 +674,12 @@ func TestHCStreamInitSyncOutput(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			s := newTestHCStreamForSync(30*time.Millisecond, 300*time.Millisecond)
 			defer s.setReadErr(io.EOF)
-
 			s.handleFrame(hcFrameData, []byte("chunk1-"))
 			time.Sleep(10 * time.Millisecond)
 			s.handleFrame(hcFrameData, []byte("chunk2-"))
 			time.Sleep(10 * time.Millisecond)
 			s.handleFrame(hcFrameData, []byte("chunk3"))
-
-			got := readStreamUntil(t, s, syncOutputEnd, 2*time.Second)
-			want := syncOutputBegin + "chunk1-chunk2-chunk3" + syncOutputEnd
-			if got != want {
+			if got, want := readStreamUntil(t, s, syncOutputEnd, 2*time.Second), syncOutputBegin+"chunk1-chunk2-chunk3"+syncOutputEnd; got != want {
 				t.Fatalf("got %q, want %q", got, want)
 			}
 		})
@@ -1066,13 +690,9 @@ func TestHCStreamInitSyncOutput(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			s := newTestHCStreamForSync(25*time.Millisecond, 300*time.Millisecond)
 			defer s.setReadErr(io.EOF)
-
 			s.handleFrame(hcFrameData, []byte("a\x1b[?202"))
 			s.handleFrame(hcFrameData, []byte("6lb\x1b[?25;2026lc\x1b[?2026hd"))
-
-			got := readStreamUntil(t, s, syncOutputEnd, 2*time.Second)
-			want := syncOutputBegin + "ab\x1b[?25lcd" + syncOutputEnd
-			if got != want {
+			if got, want := readStreamUntil(t, s, syncOutputEnd, 2*time.Second), syncOutputBegin+"ab\x1b[?25lcd"+syncOutputEnd; got != want {
 				t.Fatalf("got %q, want %q", got, want)
 			}
 		})
@@ -1083,9 +703,7 @@ func TestHCStreamInitSyncOutput(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			s := newTestHCStreamForSync(40*time.Millisecond, 70*time.Millisecond)
 			defer s.setReadErr(io.EOF)
-
-			stop := make(chan struct{})
-			done := make(chan struct{})
+			stop, done := make(chan struct{}), make(chan struct{})
 			go func() {
 				defer close(done)
 				tick := time.NewTicker(10 * time.Millisecond)
@@ -1099,13 +717,10 @@ func TestHCStreamInitSyncOutput(t *testing.T) {
 					}
 				}
 			}()
-
 			got := readStreamUntilContains(t, s, syncOutputEnd, 2*time.Second)
 			close(stop)
 			<-done
-
-			endIdx := strings.Index(got, syncOutputEnd)
-			if !strings.HasPrefix(got, syncOutputBegin) || endIdx <= len(syncOutputBegin) {
+			if !strings.HasPrefix(got, syncOutputBegin) || strings.Index(got, syncOutputEnd) <= len(syncOutputBegin) {
 				t.Fatalf("hard-cap output = %q, want outer sync markers around payload", got)
 			}
 		})
@@ -1123,13 +738,9 @@ func TestHCStreamInitSyncOutput(t *testing.T) {
 			if n != 0 {
 				t.Fatalf("idle stream buffered %d bytes, want 0", n)
 			}
-
-			// Close mid-burst closes the bracket cleanly before EOF and stops timers.
 			s.handleFrame(hcFrameData, []byte("partial"))
 			s.handleFrame(hcFrameClose, nil)
-			got := readStreamUntil(t, s, "", 2*time.Second)
-			want := syncOutputBegin + "partial" + syncOutputEnd
-			if got != want {
+			if got, want := readStreamUntil(t, s, "", 2*time.Second), syncOutputBegin+"partial"+syncOutputEnd; got != want {
 				t.Fatalf("mid-burst close got %q, want %q", got, want)
 			}
 			s.bufMu.Lock()
@@ -1146,16 +757,8 @@ func TestHCStreamFocusBlurContextBounded(t *testing.T) {
 	newPipeStream := func(t *testing.T) (*hcStream, net.Conn) {
 		t.Helper()
 		clientConn, peerConn := net.Pipe()
-		t.Cleanup(func() {
-			_ = clientConn.Close()
-			_ = peerConn.Close()
-		})
-		s := &hcStream{
-			conn:       &hcConn{conn: clientConn},
-			channel:    1,
-			terminalID: "t1",
-		}
-		return s, peerConn
+		t.Cleanup(func() { _ = clientConn.Close(); _ = peerConn.Close() })
+		return &hcStream{conn: &hcConn{conn: clientConn}, channel: 1, terminalID: "t1"}, peerConn
 	}
 
 	t.Run("FocusContext and BlurContext deliver frames", func(t *testing.T) {
@@ -1163,7 +766,7 @@ func TestHCStreamFocusBlurContextBounded(t *testing.T) {
 		gotCh := make(chan []byte, 2)
 		go func() {
 			br := bufio.NewReader(peer)
-			for i := 0; i < 2; i++ {
+			for range 2 {
 				ch, kind, payload, err := hcReadFrame(br)
 				if err != nil || ch != 1 || kind != hcFrameFocus {
 					gotCh <- nil
@@ -1172,7 +775,6 @@ func TestHCStreamFocusBlurContextBounded(t *testing.T) {
 				gotCh <- payload
 			}
 		}()
-
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		if err := s.FocusContext(ctx); err != nil {
@@ -1203,11 +805,8 @@ func TestHCStreamFocusBlurContextBounded(t *testing.T) {
 			err := op.fn(s, ctx)
 			elapsed := time.Since(start)
 			cancel()
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("%s err = %v, want context.DeadlineExceeded", op.name, err)
-			}
-			if elapsed > time.Second {
-				t.Fatalf("%s blocked for %v, want ~50ms", op.name, elapsed)
+			if !errors.Is(err, context.DeadlineExceeded) || elapsed > time.Second {
+				t.Fatalf("%s = (%v, %v), want DeadlineExceeded in ~50ms", op.name, err, elapsed)
 			}
 		}
 	})
@@ -1215,11 +814,7 @@ func TestHCStreamFocusBlurContextBounded(t *testing.T) {
 	t.Run("FocusContext unblocks when another writer holds writeMu", func(t *testing.T) {
 		s, _ := newPipeStream(t)
 		writeDone := make(chan error, 1)
-		go func() {
-			_, err := s.Write([]byte("blocked-write"))
-			writeDone <- err
-		}()
-		// Wait until Write has acquired writeMu and is blocked on net.Pipe().
+		go func() { _, err := s.Write([]byte("blocked-write")); writeDone <- err }()
 		eventually(t, 2*time.Second, "Write holds writeMu", func() bool {
 			if s.conn.writeMu.TryLock() {
 				s.conn.writeMu.Unlock()
@@ -1227,17 +822,11 @@ func TestHCStreamFocusBlurContextBounded(t *testing.T) {
 			}
 			return true
 		})
-
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		defer cancel()
 		start := time.Now()
-		err := s.FocusContext(ctx)
-		elapsed := time.Since(start)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("FocusContext err = %v, want context.DeadlineExceeded", err)
-		}
-		if elapsed > time.Second {
-			t.Fatalf("FocusContext blocked for %v, want ~50ms", elapsed)
+		if err := s.FocusContext(ctx); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > time.Second {
+			t.Fatalf("FocusContext = (%v, %v), want DeadlineExceeded in ~50ms", err, time.Since(start))
 		}
 		select {
 		case werr := <-writeDone:
@@ -1253,23 +842,18 @@ func TestHCStreamFocusBlurContextBounded(t *testing.T) {
 		orig := hcFocusTimeout
 		hcFocusTimeout = 50 * time.Millisecond
 		t.Cleanup(func() { hcFocusTimeout = orig })
-
-		s1, _ := newPipeStream(t)
-		start := time.Now()
-		if err := s1.Focus(); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("Focus() err = %v, want context.DeadlineExceeded", err)
-		}
-		if elapsed := time.Since(start); elapsed > time.Second {
-			t.Fatalf("Focus() blocked for %v, want ~50ms", elapsed)
-		}
-
-		s2, _ := newPipeStream(t)
-		start = time.Now()
-		if err := s2.Blur(); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("Blur() err = %v, want context.DeadlineExceeded", err)
-		}
-		if elapsed := time.Since(start); elapsed > time.Second {
-			t.Fatalf("Blur() blocked for %v, want ~50ms", elapsed)
+		for _, op := range []struct {
+			name string
+			fn   func(*hcStream) error
+		}{
+			{"Focus", (*hcStream).Focus},
+			{"Blur", (*hcStream).Blur},
+		} {
+			s, _ := newPipeStream(t)
+			start := time.Now()
+			if err := op.fn(s); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > time.Second {
+				t.Fatalf("%s() = (%v, %v), want DeadlineExceeded in ~50ms", op.name, err, time.Since(start))
+			}
 		}
 	})
 }

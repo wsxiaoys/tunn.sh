@@ -102,7 +102,7 @@ func (f *redisFleet) spliceEdge(t *testing.T, id string) spliceEdge {
 		err  error
 	)
 	for range 8 {
-		addr = freeLoopback(t)
+		addr = testport.FreeTCPAddr(t)
 		l, err = interedge.Listen(addr, id, func(s *yamux.Stream, from string) {
 			m := edge.Load()
 			if m == nil {
@@ -120,7 +120,7 @@ func (f *redisFleet) spliceEdge(t *testing.T, id string) spliceEdge {
 		if err == nil {
 			break
 		}
-		if !isAddrInUseErr(err) {
+		if !testport.IsAddrInUse(err) {
 			t.Fatal(err)
 		}
 	}
@@ -131,15 +131,6 @@ func (f *redisFleet) spliceEdge(t *testing.T, id string) spliceEdge {
 	edge.Store(m)
 	t.Cleanup(func() { l.Close() })
 	return spliceEdge{m: m, l: l, addr: addr}
-}
-
-func isAddrInUseErr(err error) bool {
-	return testport.IsAddrInUse(err)
-}
-
-func freeLoopback(t *testing.T) string {
-	t.Helper()
-	return testport.FreeTCPAddr(t)
 }
 
 // tcpPair is a connected loopback TCP pair: a real half-closable caller.
@@ -198,10 +189,7 @@ func TestSpliceRelaysWithHalfClose(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
-	key := newKey(t)
-	if _, err := b.m.AddNode(f.room, key, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	key := f.addNode(t, b.m, "gpu")
 	n := connectLeased(t, b.m, key)
 	nodeStreams(n, func(kind string, st net.Conn) {
 		got, _ := io.Copy(io.Discard, st) // to the caller's EOF
@@ -254,10 +242,7 @@ func TestSpliceLocalFastPathHasNoHop(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
-	key := newKey(t)
-	if _, err := a.m.AddNode(f.room, key, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	key := f.addNode(t, a.m, "gpu")
 	connectLeased(t, a.m, key)
 	tg, err := a.m.Resolve(f.admin, "gpu.tunn")
 	if err != nil || tg.node == nil {
@@ -281,10 +266,7 @@ func TestSpliceStaleLease(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	a, b, c := f.spliceEdge(t, "a"), f.spliceEdge(t, "b"), f.spliceEdge(t, "c")
-	key := newKey(t)
-	if _, err := c.m.AddNode(f.room, key, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	key := f.addNode(t, c.m, "gpu")
 	n := connectLeased(t, c.m, key)
 	staleB := nodeLease{EdgeID: "b", EdgeAddr: b.addr, Epoch: "0", Kinds: []string{proto.StreamSSH}}
 
@@ -324,7 +306,7 @@ func TestSpliceStaleLease(t *testing.T) {
 	}
 
 	// A lease naming an edge nothing listens for: offline, not a hang.
-	gone := nodeLease{EdgeID: "gone", EdgeAddr: freeLoopback(t), Epoch: "0", Kinds: []string{proto.StreamSSH}}
+	gone := nodeLease{EdgeID: "gone", EdgeAddr: testport.FreeTCPAddr(t), Epoch: "0", Kinds: []string{proto.StreamSSH}}
 	raw, _ = json.Marshal(gone)
 	f.mr.Set(redisNodeKey(key), string(raw))
 	tg, err = a.m.Resolve(f.admin, "gpu.tunn")
@@ -380,7 +362,7 @@ func TestSpliceRecheckRevalidatesRevision(t *testing.T) {
 	f.mr.HSet("tunn:rooms", f.room, strconv.FormatUint(room.Rev, 10))
 	f.mr.Del("tunn:key:" + ops)
 
-	if cached, _, _ := b.m.Store.Room(f.room); !hasMember(cached, ops) {
+	if cached, _, _ := b.m.Store.Room(f.room); !cached.HasKey(ops) {
 		t.Fatal("b's RAM copy already lost ops; the test needs it stale")
 	}
 	// b's live cache still lists the caller, so the splice is granted: the
@@ -397,7 +379,7 @@ func TestSpliceRecheckRevalidatesRevision(t *testing.T) {
 	f.mr.Publish(redisEvents, string(ev))
 	waitFor(t, "b applies the revocation", func() bool {
 		cached, _, _ := b.m.Store.Room(f.room)
-		return !hasMember(cached, ops)
+		return !cached.HasKey(ops)
 	})
 	if _, err := a.m.Open(context.Background(), tg, proto.StreamSSH); !errors.Is(err, ErrDenied) {
 		t.Fatalf("splice for a removed caller after its revocation event: %v; want ErrDenied from b's re-check", err)
@@ -405,10 +387,6 @@ func TestSpliceRecheckRevalidatesRevision(t *testing.T) {
 }
 
 func redisRoomKeyForTest(id string) string { return "tunn:room:" + id }
-
-func hasMember(r store.Room, key string) bool {
-	return r.HasKey(key)
-}
 
 // hashicorp/yamux v0.1.2 has no stream reset: Close is a FIN that leaves a
 // Read blocked on the same stream waiting for the far side's FIN. abort's
@@ -464,10 +442,7 @@ func TestLiveStreamsCountsSplicedSessionOnBothEdges(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
-	key := newKey(t)
-	if _, err := b.m.AddNode(f.room, key, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	key := f.addNode(t, b.m, "gpu")
 	n := connectLeased(t, b.m, key)
 	nodeEOF := make(chan struct{}, 4)
 	nodeStreams(n, func(_ string, st net.Conn) {
@@ -566,10 +541,7 @@ func TestOpenWithPayloadSavesSpliceRoundTrip(t *testing.T) {
 
 	f := newRedisFleet(t)
 	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
-	key := newKey(t)
-	if _, err := b.m.AddNode(f.room, key, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	key := f.addNode(t, b.m, "gpu")
 	n := connectPunchNode(t, b.m, key, "b")
 	nodeStreams(n, func(kind string, st net.Conn) {
 		line, err := bufio.NewReader(st).ReadString('\n')
@@ -629,10 +601,7 @@ func TestOpenWithPayloadReplaysOnStaleLease(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	a, b, c := f.spliceEdge(t, "a"), f.spliceEdge(t, "b"), f.spliceEdge(t, "c")
-	key := newKey(t)
-	if _, err := c.m.AddNode(f.room, key, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	key := f.addNode(t, c.m, "gpu")
 	n := connectPunchNode(t, c.m, key, "c")
 	nodeStreams(n, func(_ string, st net.Conn) {
 		line, err := bufio.NewReader(st).ReadString('\n')
@@ -682,22 +651,9 @@ func TestTargetMetadataLocalAndRemote(t *testing.T) {
 	t.Parallel()
 
 	// Local target via Mesh.Resolve.
-	st, err := store.Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := New(st)
+	f := newFixture(t)
+	m, adminKey, nodeKey, room := f.m, f.admin, f.gpu, store.Room{ID: f.room}
 	m.region = "us-west"
-
-	adminKey := newKey(t)
-	nodeKey := newKey(t)
-	room, err := st.CreateRoom(adminKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.AddNode(room.ID, nodeKey, "gpu"); err != nil {
-		t.Fatal(err)
-	}
 	n := &Node{
 		Room:  room.ID,
 		Key:   nodeKey,
@@ -766,20 +722,9 @@ func TestNodeDataStreamCapAndExemptions(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			st, err := store.Open("")
-			if err != nil {
-				t.Fatal(err)
-			}
-			m := New(st)
+			f := newFixture(t)
+			m, admin, key := f.m, f.admin, f.gpu
 			m.NodeRate, m.NodeBurst = tc.rate, tc.burst
-			admin, key := newKey(t), newKey(t)
-			room, err := st.CreateRoom(admin)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := m.AddNode(room.ID, key, "gpu"); err != nil {
-				t.Fatal(err)
-			}
 			n := connectHello(t, m, key, proto.Msg{
 				Type:     proto.TypeHello,
 				Platform: "linux/amd64",
@@ -908,10 +853,7 @@ func TestSpliceTooManyStreamsPropagatesWithoutEvictingLease(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
-	key := newKey(t)
-	if _, err := b.m.AddNode(f.room, key, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	key := f.addNode(t, b.m, "gpu")
 	n := connectLeased(t, b.m, key)
 	nodeStreams(n, func(_ string, conn net.Conn) {
 		_, _ = io.Copy(io.Discard, conn)
@@ -973,13 +915,7 @@ func TestStreamRelayAllowedWithStreamPunchOnly(t *testing.T) {
 	f := newRedisFleet(t)
 	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
 
-	noRelayKey, legacyKey := newKey(t), newKey(t)
-	if _, err := b.m.AddNode(f.room, noRelayKey, "gpu"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := b.m.AddNode(f.room, legacyKey, "legacy"); err != nil {
-		t.Fatal(err)
-	}
+	noRelayKey, legacyKey := f.addNode(t, b.m, "gpu"), f.addNode(t, b.m, "legacy")
 
 	noRelayNode := connectHello(t, b.m, noRelayKey, proto.Msg{
 		Type:     proto.TypeHello,
@@ -1091,13 +1027,7 @@ func TestSpliceTimeoutDoesNotKillSharedSession(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
-	key1, key2 := newKey(t), newKey(t)
-	if _, err := b.m.AddNode(f.room, key1, "healthy"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := b.m.AddNode(f.room, key2, "stalled"); err != nil {
-		t.Fatal(err)
-	}
+	key1, key2 := f.addNode(t, b.m, "healthy"), f.addNode(t, b.m, "stalled")
 	n1 := connectLeased(t, b.m, key1)
 	n2 := connectLeased(t, b.m, key2)
 
@@ -1146,7 +1076,7 @@ func TestSpliceTimeoutDoesNotKillSharedSession(t *testing.T) {
 	stallCh := make(chan struct{})
 	defer close(stallCh)
 	var handled atomic.Int32
-	customLn, err := interedge.Listen(freeLoopback(t), "custom-b", func(st *yamux.Stream, peer string) {
+	customLn, err := interedge.Listen(testport.FreeTCPAddr(t), "custom-b", func(st *yamux.Stream, peer string) {
 		if handled.Add(1) == 2 {
 			// Second stream stalls past caller/stream deadline without sending Result.
 			<-stallCh
@@ -1240,16 +1170,8 @@ func TestOpenNodeWriteDeadlineFailsFast(t *testing.T) {
 	nodeOpenTimeout = 80 * time.Millisecond
 	defer func() { nodeOpenTimeout = old }()
 
-	st, err := store.Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := New(st)
-	admin := newKey(t)
-	room, err := m.Store.CreateRoom(admin)
-	if err != nil {
-		t.Fatal(err)
-	}
+	f := newFixture(t)
+	m, admin, room := f.m, f.admin, store.Room{ID: f.room}
 	nodeKey := newKey(t)
 	if _, err := m.AddNode(room.ID, nodeKey, "stalled"); err != nil {
 		t.Fatal(err)
@@ -1324,7 +1246,7 @@ func TestInterEdgeControlStreamsIsolatedFromBulkDataSessions(t *testing.T) {
 		mu        sync.Mutex
 		kindAddrs = map[string]map[string]bool{}
 	)
-	ln, err := interedge.Listen(freeLoopback(t), "peer-b", func(st *yamux.Stream, peer string) {
+	ln, err := interedge.Listen(testport.FreeTCPAddr(t), "peer-b", func(st *yamux.Stream, peer string) {
 		open, err := interedge.ReadOpen(st)
 		if err != nil {
 			abort(st)

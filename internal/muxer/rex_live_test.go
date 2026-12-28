@@ -16,6 +16,43 @@ import (
 	"tunn.sh/internal/muxer/muxertest"
 )
 
+func readRexStreamOutput(stream *rexStream) <-chan string {
+	outCh := make(chan string, 64)
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, err := stream.Read(buf)
+			if n > 0 {
+				outCh <- string(buf[:n])
+			}
+			if err != nil {
+				close(outCh)
+				return
+			}
+		}
+	}()
+	return outCh
+}
+
+func waitRexStreamContains(t *testing.T, buf *strings.Builder, outCh <-chan string, needle string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.After(timeout)
+	for {
+		if strings.Contains(buf.String(), needle) {
+			return
+		}
+		select {
+		case chunk, ok := <-outCh:
+			if !ok {
+				t.Fatalf("stream closed before seeing %q; got:\n%s", needle, buf.String())
+			}
+			buf.WriteString(chunk)
+		case <-deadline:
+			t.Fatalf("timed out waiting for %q; got:\n%s", needle, buf.String())
+		}
+	}
+}
+
 func startDisposableRexServer(t *testing.T) (sockPath string, rexCLI func(args ...string) []byte) {
 	t.Helper()
 	sockPath, rexCLI = muxertest.StartDisposableRexServer(t)
@@ -187,40 +224,9 @@ func TestRexLiveInteractive(t *testing.T) {
 	t.Logf("connected: api_revision=%d client_id=%s nonce=0x%016x session=%s block=%s",
 		stream.apiRevision, stream.clientID, stream.nonce, stream.sessionID, stream.blockID)
 
-	var outBuf bytes.Buffer
-	outCh := make(chan string, 64)
-	go func() {
-		buf := make([]byte, 4096)
-		for {
-			n, err := stream.Read(buf)
-			if n > 0 {
-				outCh <- string(buf[:n])
-			}
-			if err != nil {
-				close(outCh)
-				return
-			}
-		}
-	}()
-
-	waitFor := func(needle string) string {
-		t.Helper()
-		deadline := time.After(5 * time.Second)
-		for {
-			if strings.Contains(outBuf.String(), needle) {
-				return outBuf.String()
-			}
-			select {
-			case chunk, ok := <-outCh:
-				if !ok {
-					t.Fatalf("stream closed before seeing %q; got:\n%s", needle, outBuf.String())
-				}
-				outBuf.WriteString(chunk)
-			case <-deadline:
-				t.Fatalf("timed out waiting for %q; got:\n%s", needle, outBuf.String())
-			}
-		}
-	}
+	var outBuf strings.Builder
+	outCh := readRexStreamOutput(stream)
+	waitFor := func(needle string) { waitRexStreamContains(t, &outBuf, outCh, needle, 5*time.Second) }
 
 	if _, err := stream.Write([]byte("echo rex-attach-ok\r")); err != nil {
 		t.Fatalf("Write echo: %v", err)
@@ -296,39 +302,12 @@ func TestRexLiveLargeScrollbackReplay(t *testing.T) {
 	}
 
 	// Stream must remain healthy after large replay.
-	outCh := make(chan string, 32)
-	go func() {
-		buf := make([]byte, 4096)
-		for {
-			n, err := stream.Read(buf)
-			if n > 0 {
-				outCh <- string(buf[:n])
-			}
-			if err != nil {
-				close(outCh)
-				return
-			}
-		}
-	}()
+	var got strings.Builder
+	outCh := readRexStreamOutput(stream)
 	if _, err := stream.Write([]byte("echo STILL_ALIVE_AFTER_LARGE_REPLAY\r")); err != nil {
 		t.Fatalf("Write after large replay: %v", err)
 	}
-	var got strings.Builder
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if strings.Contains(got.String(), "STILL_ALIVE_AFTER_LARGE_REPLAY") {
-			return
-		}
-		select {
-		case chunk, ok := <-outCh:
-			if !ok {
-				t.Fatalf("stream closed unexpectedly after large replay; got=%q", got.String())
-			}
-			got.WriteString(chunk)
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
-	t.Fatalf("timed out waiting for post-replay echo; got=%q", got.String())
+	waitRexStreamContains(t, &got, outCh, "STILL_ALIVE_AFTER_LARGE_REPLAY", 5*time.Second)
 }
 
 // TestRexLiveDynamicOwnership verifies multi-client ownership against real rex
@@ -470,22 +449,10 @@ func TestRexLiveLargePasteChunking(t *testing.T) {
 	// Disable TTY echo/canonical processing so raw pasted bytes go straight to file.
 	script := fmt.Sprintf(`stty raw -echo; : > %q; head -c 220000 > %q; printf 'PASTE_OK:%%s\r\n' "$(wc -c < %q)"; sleep 10`, readyFile, outFile, outFile)
 	sid, bid := muxertest.RexNewSessionCLI(t, rexCLI, "/bin/sh", "-c", script)
-	readyDeadline := time.NewTimer(3 * time.Second)
-	readyTicker := time.NewTicker(5 * time.Millisecond)
-	for {
-		if _, err := os.Stat(readyFile); err == nil {
-			break
-		}
-		select {
-		case <-readyTicker.C:
-		case <-readyDeadline.C:
-			readyTicker.Stop()
-			readyDeadline.Stop()
-			t.Fatal("timed out waiting for raw TTY setup")
-		}
-	}
-	readyTicker.Stop()
-	readyDeadline.Stop()
+	eventually(t, 3*time.Second, "raw TTY setup", func() bool {
+		_, err := os.Stat(readyFile)
+		return err == nil
+	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -496,45 +463,14 @@ func TestRexLiveLargePasteChunking(t *testing.T) {
 	}
 	defer stream.Close()
 
-	outCh := make(chan string, 64)
-	go func() {
-		buf := make([]byte, 4096)
-		for {
-			n, err := stream.Read(buf)
-			if n > 0 {
-				outCh <- string(buf[:n])
-			}
-			if err != nil {
-				close(outCh)
-				return
-			}
-		}
-	}()
-
+	var got strings.Builder
+	outCh := readRexStreamOutput(stream)
 	payload := bytes.Repeat([]byte("A1B2C3D4E5"), 22000) // 220,000 bytes (> 128 KiB chunk)
 	n, err := stream.Write(payload)
 	if err != nil || n != len(payload) {
 		t.Fatalf("Write(220KB) = (%d, %v), want (%d, nil)", n, err, len(payload))
 	}
-
-	var got strings.Builder
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if strings.Contains(got.String(), "PASTE_OK:") {
-			break
-		}
-		select {
-		case chunk, ok := <-outCh:
-			if !ok {
-				t.Fatalf("stream closed before PASTE_OK; got=%q", got.String())
-			}
-			got.WriteString(chunk)
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
-	if !strings.Contains(got.String(), "PASTE_OK:") {
-		t.Fatalf("timed out waiting for PASTE_OK; got=%q", got.String())
-	}
+	waitRexStreamContains(t, &got, outCh, "PASTE_OK:", 10*time.Second)
 	written, err := os.ReadFile(outFile)
 	if err != nil {
 		t.Fatalf("read pasted file: %v", err)
@@ -553,10 +489,7 @@ func TestRexLiveHubEventDriven(t *testing.T) {
 	}
 	sockPath, rexCLI := startDisposableRexServer(t)
 	withEnviron(t, []string{"REX_SERVER=unix://" + sockPath})
-	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
-		t.Fatalf("unexpected CLI subprocess during rexHub live test: %s %v", name, args)
-		return nil, fmt.Errorf("unexpected subprocess")
-	})
+	forbidSubprocess(t)
 
 	sid, bid1 := muxertest.RexNewSessionCLI(t, rexCLI, "/bin/sh")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
