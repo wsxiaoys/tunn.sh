@@ -14,6 +14,7 @@ import 'package:tunn_app/features/browser/presentation/browser_surface_state.dar
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_address_bar.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/browser_page_actions_sheet.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 
 import 'browser_widget_test_support.dart';
@@ -560,6 +561,7 @@ void main() {
           find.ancestor(of: find.text(label), matching: find.byType(ListTile)),
         )
         .enabled;
+    expect(enabled('Reload'), isFalse);
     expect(enabled('Copy URL'), isFalse);
     expect(enabled('Find in page'), isFalse);
     expect(enabled('Page zoom'), isFalse);
@@ -1246,6 +1248,189 @@ void main() {
     expect(lastTabClosedCalls, 1);
     expect(exits, isEmpty);
   });
+
+  testWidgets(
+    'More sheet Reload / Stop loading works across normal, fullscreen, loading, error, and disabled states',
+    (tester) async {
+      // 1. Direct sheet with canUsePage == false: Reload tile is disabled and
+      // cannot pop an action.
+      var popped = false;
+      BrowserPageAction? picked;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: testBrowserTheme(),
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: Center(
+                child: ElevatedButton(
+                  onPressed: () async {
+                    picked = await showModalBottomSheet<BrowserPageAction>(
+                      context: context,
+                      builder: (_) => const BrowserPageActionsSheet(
+                        canCopyUrl: false,
+                        canUsePage: false,
+                        pageZoom: 1.0,
+                        canZoomIn: false,
+                        canZoomOut: false,
+                        standalone: false,
+                        pageTitle: '',
+                        pageUrl: '',
+                      ),
+                    );
+                    popped = true;
+                  },
+                  child: const Text('Open sheet'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Open sheet'));
+      await tester.pumpAndSettle();
+
+      final disabledReload = find.byKey(const ValueKey('page-action-reload'));
+      expect(disabledReload, findsOneWidget);
+      final disabledTile = tester.widget<ListTile>(
+        find.descendant(of: disabledReload, matching: find.byType(ListTile)),
+      );
+      expect(disabledTile.enabled, isFalse);
+      expect(disabledTile.onTap, isNull);
+      await tester.tap(disabledReload, warnIfMissed: false);
+      await tester.pumpAndSettle();
+      expect(popped, isFalse);
+      expect(picked, isNull);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox.shrink());
+
+      // 2. Normal mode: Reload is at the top above Copy URL and reloads tab.
+      final browserWorkspace = await pumpBrowser(
+        tester,
+        url: 'http://workstation-a.tunn:3000',
+        nodes: const [
+          RoomNode(name: 'workstation-a', status: NodeStatus.online),
+        ],
+      );
+      factory.last.navigation.value = navigationState(
+        url: 'http://workstation-a.tunn:3000',
+        title: 'Dashboard',
+      );
+      await tester.pump();
+
+      await tester.tap(find.byTooltip('More'));
+      await tester.pumpAndSettle();
+      final reloadRow = find.byKey(const ValueKey('page-action-reload'));
+      expect(reloadRow, findsOneWidget);
+      expect(
+        find.descendant(of: reloadRow, matching: find.text('Reload')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: reloadRow,
+          matching: find.byIcon(Icons.refresh_rounded),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        tester.getTopLeft(reloadRow).dy,
+        lessThan(tester.getTopLeft(find.text('Copy URL')).dy),
+      );
+      await tester.tap(reloadRow);
+      await tester.pumpAndSettle();
+      expect(factory.last.reloads, 1);
+
+      // 3. Fullscreen mode: Reload works and keeps standalone active.
+      browserWorkspace.tabState.setStandalone(true);
+      await tester.pumpAndSettle();
+      expect(browserWorkspace.tabState.activeStandalone, isTrue);
+      expect(find.byKey(const ValueKey('browser-top-chrome')), findsNothing);
+
+      await tester.tap(find.byTooltip('More'));
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(of: reloadRow, matching: find.text('Reload')),
+        findsOneWidget,
+      );
+      expect(
+        tester.getTopLeft(reloadRow).dy,
+        lessThan(tester.getTopLeft(find.text('Copy URL')).dy),
+      );
+      await tester.tap(reloadRow);
+      await tester.pumpAndSettle();
+      expect(factory.last.reloads, 2);
+      expect(browserWorkspace.tabState.activeStandalone, isTrue);
+      expect(find.byKey(const ValueKey('browser-top-chrome')), findsNothing);
+
+      // 4. While loading: shows Stop loading (Icons.close_rounded), and tapping
+      // calls stopLoading() without triggering a reload even if load completes
+      // before the tap.
+      factory.last.navigation.value = navigationState(
+        url: 'http://workstation-a.tunn:3000',
+        title: 'Dashboard',
+        isLoading: true,
+        progress: 0.4,
+      );
+      await tester.pump();
+
+      await tester.tap(find.byTooltip('More'));
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(of: reloadRow, matching: find.text('Stop loading')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: reloadRow,
+          matching: find.byIcon(Icons.close_rounded),
+        ),
+        findsOneWidget,
+      );
+
+      // Simulate page finishing load while the sheet is still open.
+      factory.last.navigation.value = navigationState(
+        url: 'http://workstation-a.tunn:3000',
+        title: 'Dashboard',
+      );
+      await tester.pump();
+
+      await tester.tap(reloadRow);
+      await tester.pumpAndSettle();
+      expect(factory.last.stops, 1);
+      expect(factory.last.reloads, 2);
+      expect(browserWorkspace.tabState.activeStandalone, isTrue);
+
+      // 5. Load error in fullscreen: Reload delegates to retry() and preserves
+      // standalone mode.
+      factory.last.error.value = const BrowserLoadError(
+        url: 'http://workstation-a.tunn:3000',
+        code: browserCannotConnectToHostErrorCode,
+        message: 'Could not connect to the server.',
+      );
+      await tester.pump();
+
+      await tester.tap(find.byTooltip('More'));
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(of: reloadRow, matching: find.text('Reload')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: reloadRow,
+          matching: find.byIcon(Icons.refresh_rounded),
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(reloadRow);
+      await tester.pumpAndSettle();
+      expect(factory.last.clears, 1);
+      expect(factory.last.loads.last, 'http://workstation-a.tunn:3000');
+      expect(factory.last.reloads, 2);
+      expect(browserWorkspace.tabState.activeStandalone, isTrue);
+    },
+  );
 
   testWidgets(
     'progress ticks, library updates, and regular tab switches do not rebuild AppBar/body/Scaffold',

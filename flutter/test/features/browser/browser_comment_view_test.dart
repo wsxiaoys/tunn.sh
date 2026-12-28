@@ -169,6 +169,7 @@ void main() {
                 onPressed: () async {
                   result = await showModalBottomSheet<BrowserPageAction>(
                     context: context,
+                    isScrollControlled: true,
                     builder: (_) => const BrowserPageActionsSheet(
                       canCopyUrl: true,
                       canUsePage: true,

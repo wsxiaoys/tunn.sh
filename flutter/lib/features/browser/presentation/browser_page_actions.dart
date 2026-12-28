@@ -48,6 +48,12 @@ extension _BrowserPageActions on _BrowserPageState {
     final workspace = widget.workspace;
     final tabs = workspace.tabState;
     final pageUrl = tabs.hasPage ? tabs.url : '';
+    final showStopAction = resolveBrowserSurfaceState(
+      proxyStatus: workspace.status,
+      hasTabs: workspace.tabs.isNotEmpty,
+      addressEditing: _addressEditing,
+      activeTab: workspace.activeTab,
+    ).showStopAction;
     final action = await showModalBottomSheet<BrowserPageAction>(
       context: context,
       showDragHandle: true,
@@ -55,6 +61,7 @@ extension _BrowserPageActions on _BrowserPageState {
       builder: (context) => BrowserPageActionsSheet(
         canCopyUrl: tabs.hasPage && tabs.url.isNotEmpty,
         canUsePage: tabs.hasPage,
+        showStopAction: showStopAction,
         pageZoom: tabs.pageZoom,
         canZoomIn: tabs.hasPage && tabs.canZoomIn,
         canZoomOut: tabs.hasPage && tabs.canZoomOut,
@@ -75,6 +82,10 @@ extension _BrowserPageActions on _BrowserPageState {
       return;
     }
     switch (action) {
+      case BrowserPageAction.reload:
+        await _reloadActive();
+      case BrowserPageAction.stopLoading:
+        await _stopActive();
       case BrowserPageAction.toggleStandalone:
         tabs.setStandalone(!tabs.activeStandalone);
         _syncChrome();
