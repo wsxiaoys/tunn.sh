@@ -54,9 +54,9 @@ scope and phases, and is removed once shipped (git history keeps the record).
   would require reimplementing OpenSSH `~/.ssh/config` semantics (`Include`,
   `Match`, `ProxyJump`, `IdentityAgent`, hardware keys, `known_hosts`). Keep
   native `x/crypto/ssh` strictly as an optional fallback for slim containers
-  lacking `openssh-client` (see `tunn expose` below).
+  lacking `openssh-client` (see the ephemeral container / Pod node item below).
 - **Warm LAN `dialTicketWinner` opening stream before `HandshakeComplete()`** —
-  verified on `quic-go v0.66.0` that waiting for `HandshakeComplete()` +
+  verified on `quic-go v0.66.0` (currently `v0.67.0` in `go.mod`) that waiting for `HandshakeComplete()` +
   `DidResume` is required by the warm-start contract: ticket-only SNI carries
   no punch token, so returning early from `DialEarly` lets a blackholed cached
   IP or a node with a rotated ticket key false-win `ticketDirectRace` and skip
@@ -64,11 +64,13 @@ scope and phases, and is removed once shipped (git history keeps the record).
 
 ---
 
-## Ephemeral container / Pod node (`tunn expose`)
+## Ephemeral container / Pod node (command name TBD)
 
 Expose a running Docker container or Kubernetes Pod as a temporary room node
-(`tunn expose docker <container>` / `tunn expose k8s <pod>`) without rebuilding
-the image, installing `sshd`, or leaving keys inside the container.
+(e.g. `tunn <subcommand> docker <container>` / `tunn <subcommand> k8s <pod>` —
+command name TBD, explicitly avoiding the shipped public web `tunn expose`
+subcommand in `cmd/tunn/expose.go`) without rebuilding the image, installing
+`sshd`, or leaving keys inside the container.
 
 **Why `--shell` is not enough.** Today `tunn connect -f --shell 'docker exec -it
 <c> sh'` only covers interactive PTY logins: SSH `exec` ignores `--shell` and
@@ -214,7 +216,7 @@ Related: `internal/server/drain.go`, `internal/interedge/interedge.go`,
 
 Deferred items from the December 2026 codebase-wide technical debt review — worth doing on demand, not urgent:
 
-- **Split remaining large Go packages & Flutter files on demand**: On the Go side, `internal/muxer`, `internal/x/link/dial`, `internal/node`, `internal/server`, and `internal/push` have been split/decomposed; remaining >1k-LOC non-test/non-generated Go files include `internal/x/link/internal/resume/session.go` and `internal/x/stun/conn.go`. On the Flutter side, `app_palette.dart`, `app_shell.dart`, `browser_page.dart`, `theme_sheet.dart`, `terminal_video_player.dart`, `room_info_page.dart`, `terminal_floating_dock.dart`, `terminal_dev_preview_overlay.dart`, and `inbox_page.dart` have been split/decomposed; remaining >1k-LOC non-generated Dart files include `terminal_file_viewer.dart`, `terminal_page.dart`, `feedback_sheet.dart`, `viewport_render_object.dart`, and `terminal_inline_comments.dart`.
+- **Split remaining large Go packages & Flutter files on demand**: On the Go side, `internal/muxer`, `internal/x/link/dial`, `internal/node`, `internal/server`, and `internal/push` have been split/decomposed; remaining >1k-LOC non-test/non-generated Go files include `internal/x/link/internal/resume/session.go` and `internal/x/stun/conn.go`. On the Flutter side, `app_palette.dart`, `app_shell.dart`, `browser_page.dart`, `theme_sheet.dart`, `terminal_video_player.dart`, `room_info_page.dart`, `terminal_floating_dock.dart`, `terminal_dev_preview_overlay.dart`, and `inbox_page.dart` have been split/decomposed; remaining >1k-LOC non-generated Dart files include `terminal_file_viewer.dart`, `terminal_page.dart`, `feedback_sheet.dart`, `viewport_render_object.dart`, and `flutter/lib/core/presentation/inline_comments/inline_comments_widgets.dart`.
 - **Third-party fork hygiene & build scripts**: Document/upstream `dartssh2_conduit` fork deltas, and remove the private `markdown_engine_flutter/src/built_in_mermaid.dart` import when exported upstream.
 - **Flutter `material_ui` migration**: Migrate `package:flutter/material.dart` imports to `package:material_ui/material_ui.dart` once the ecosystem stabilizes.
 

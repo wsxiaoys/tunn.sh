@@ -10,7 +10,7 @@ Instead, report vulnerabilities privately through [GitHub Security Advisories](h
 
 When submitting a report, please include:
 
-- **Affected component** (relay server, `tunn` CLI/dialer, Flutter native app, or web client)
+- **Affected component** (relay server, `tunn` CLI/dialer, Flutter native app, local `tunn up` web UI, or `web/app` pairing site)
 - **Reproduction steps** or a proof of concept
 - **Impact assessment** (what an attacker could achieve)
 - **Version / commit** where you observed the issue, if known

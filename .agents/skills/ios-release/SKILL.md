@@ -9,7 +9,9 @@ description: >-
 
 # Releasing the tunn.sh iOS client
 
-`make release-ios` is the whole release. The command line's source of truth is
+`make release-ios` is the release entry point — runnable locally on macOS or
+through the manual GitHub Actions workflow `.github/workflows/ios.yml`
+(`ios-testflight`, `workflow_dispatch`). The command line's source of truth is
 `scripts/release-ios.sh` and the `release-ios` target in the `Makefile`. Run
 `scripts/release-ios.sh --help` before trusting any paraphrase, including this
 one.
@@ -41,8 +43,8 @@ Go) `go test ./... -count=1`.
 The Mac is for artifacts, not for the merge gate — `make dial-lib-ios`,
 `flutter build ipa`, export, and upload.
 
-- **The transport is not a verdict.** `ssh laptop.tunn` can fail briefly while
-  re-registering (`no path to laptop.tunn`); retry the transport instead of
+- **The transport is not a verdict.** `ssh <mac-node>.tunn` can fail briefly while
+  re-registering (`no path to <mac-node>.tunn`); retry the transport instead of
   reporting a failed gate.
 - **What the Linux gate cannot see, so the release run checks:** the
   archive-time strip emptying the export trie (`xcrun dyld_info -exports` on
@@ -50,6 +52,33 @@ The Mac is for artifacts, not for the merge gate — `make dial-lib-ios`,
   Assets Validation`.
 
 ## 2. Releasing
+
+### Option A: GitHub Actions (`ios-testflight`)
+
+Trigger `.github/workflows/ios.yml` manually (`workflow_dispatch`, optional
+`build_number` input; serialized via the `ios-testflight` concurrency group):
+
+```sh
+gh workflow run ios.yml --ref master
+# optional build number override:
+gh workflow run ios.yml --ref master -f build_number=<n>
+```
+
+The `ios-testflight` job runs on `xcode-27` and:
+1. checks `scripts/require-proven-commit.sh` (requiring a green `release.yml`
+   run on `master`, or a green `build.yml`/`release.yml` run on other refs);
+2. asserts the iOS SDK is 27+, runs `make dial-lib-ios`, imports the Apple
+   Distribution certificate into a temporary keychain, and writes
+   `flutter/ios/Flutter/Signing.xcconfig` from the certificate's team ID;
+3. runs `make release-ios` with manual signing (`TUNN_IOS_*PROFILE_NAME`),
+   `TUNN_IOS_SKIP_DIAL=1` (since `make dial-lib-ios` already ran), and
+   `/usr/bin` first on `PATH`, then asserts the upload-confirmation line in the
+   log;
+4. uploads `ios-dsym-<build_number>` artifacts (`Runner.xcarchive/dSYMs/`,
+   90-day retention) for crash symbolication and deletes the temporary keychain
+   and staged secret files.
+
+### Option B: Local macOS (`make release-ios`)
 
 Run on macOS with Xcode (after sourcing your operator-local env file; see
 [references/signing-setup.md](references/signing-setup.md)):
@@ -72,7 +101,7 @@ make release-ios              # build, export the .ipa, upload to TestFlight
   per TestFlight upload). `TUNN_IOS_BUILD_NAME` / `TUNN_IOS_BUILD_NUMBER`
   override both (numeric).
 - **Artifacts:** `flutter/build/ios/archive/Runner.xcarchive` and
-  `flutter/build/ios/ipa/*.ipa`.
+  `flutter/build/ios/ipa/*.ipa` (plus `ios-dsym-<build_number>` in CI).
 - **Signing split:** with `TUNN_IOS_PROFILE_NAME` unset, signing uses Xcode's
   signed-in team account and the API key only authenticates upload. With
   `TUNN_IOS_PROFILE_NAME` (and optional extension `*_PROFILE_NAME` vars) set,

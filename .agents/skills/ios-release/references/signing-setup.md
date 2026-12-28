@@ -61,7 +61,9 @@ export TUNN_ASC_KEY_ISSUER=<ISSUER_ID>
 
 - The script stages a `0600` copy of the `.p8` at
   `~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8` if not already on the
-  uploader search path.
+  uploader search path; `scripts/release-ios.sh`'s `EXIT` cleanup trap
+  automatically removes that staged copy when the run finishes (leaving any
+  pre-existing file at that path untouched).
 - `TUNN_IOS_APP_ID` (optional) prints a direct TestFlight link.
 - `TUNN_IOS_UPLOADER` selects `altool` (default) or `itms`.
 

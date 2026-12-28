@@ -47,7 +47,7 @@ Base on the latest **local** `master` (it can be ahead of `origin`).
 
 ## 4. Implement in a subagent
 
-Run the implementation in a **background subagent**, so the main Pi session
+Run the implementation in a **background subagent**, so the main session
 stays interactive: the parent sets the design, answers questions, and reviews,
 while the child writes the code. Launch the child against the worktree (`cwd` =
 the worktree path) and let it run async; the parent does the review and the PR.
@@ -203,7 +203,7 @@ report the PR URL, and **stop** — no merge, no deploy.
 ### Merging (only when told)
 
 Confirm the PR is no longer a draft (`gh pr ready <n>` if still draft), then run
-`gh pr merge <n> --rebase`. From a worktree its local step can error because
+`gh pr merge <n> --squash`. From a worktree its local step can error because
 `master` is checked out in the main checkout, but the remote merge has already
 happened: verify with `gh pr view <n> --json state,mergedAt,mergeCommit`, then
 delete the branch, fast-forward the main checkout's `master`, and remove the

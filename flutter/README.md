@@ -8,17 +8,20 @@ lives in the tunn.sh monorepo under `./flutter` so its protocol changes
 
 ## What's here
 
-- SSH terminal sessions with saved machine profiles, tag and search filters,
-  sorting, and tabbed workspaces.
-- Multiplexer tab switching and agent integration for `herdr`, `zellij`, `tuios`,
-  `hc`, and `rex`.
-- SFTP browser for navigating, downloading, uploading, renaming, and deleting files,
-  plus Git Changes and Docs views.
-- In-app browser for remote loopback web services (`<node>.tunn:<port>`).
-- OpenSSH private-key authentication (including passphrase-protected keys).
-- SSH bastion/jump-host support (`ssh -J`-style two-hop connections).
-- Import or generate an `ed25519` key on device, with optional passphrase
-  encryption and one-tap public-key copy/export.
+- Room-backed **3-tab shell**: **Inbox** (live agent stream across nodes),
+  **Room** (node → agent hierarchy with pinned nodes and room management), and
+  **Web** (in-app loopback browser for `<node>.tunn:<port>` with Bookmarks).
+- Direct QUIC + resumable SSH terminal sessions via the embedded `tunn dial`
+  engine (with automatic relay fallback), multiplexer tab/pane switching, and
+  OSC 7501 agent status for `herdr`, `zellij`, `tuios`, `hc`, and `rex`.
+- SFTP browser for navigating, downloading, uploading, renaming, and deleting
+  files, plus **Git Changes** diffs (with inline comments) and **Docs** views.
+- Optional **Exit Node / System VPN** (`NEPacketTunnelProvider` on iOS,
+  `VpnService` on Android).
+- End-to-end encrypted **Push notifications** and opt-in **Live Activities /
+  Live Status** for coding-agent alerts.
+- On-device Ed25519 key identity stored in the platform Keychain/Keystore
+  (create a room directly or pair with an existing room via QR code / link).
 - Trusted host-key management with explicit fingerprint review.
 - Built-in terminal themes, font sizing, palette choices, and on-screen key row.
 
@@ -185,7 +188,7 @@ Tick these on the device after `flutter run -d <device-id>`:
 
 ## Testing
 
-- Reuse or extend a double from `test/support/` (`core_doubles.dart`, `feedback_doubles.dart`, `push_doubles.dart`, `room_doubles.dart`, `sftp_doubles.dart`, `terminal_doubles.dart`, `mock_room_management_service.dart`) instead of writing a private `_Fake…` in the test file.
+- Reuse or extend shared doubles and helpers from `test/support/` (`core_doubles.dart`, `feedback_doubles.dart`, `push_doubles.dart`, `room_doubles.dart`, `sftp_doubles.dart`, `terminal_doubles.dart`, `vpn_doubles.dart`, `mock_room_management_service.dart`, `pump_helpers.dart`, `terminal_test_harness.dart`, `native_test_helpers.dart`, `golden_vectors.dart`, `test_ssh_key.dart`) instead of writing a private `_Fake…` or bespoke harness in the test file.
 - Do not sleep on wall time in a widget test — use `package:fake_async`, a completion seam, or an injected clock.
 - Keep one `pump…`/`settle` helper per test file and call it from every `testWidgets` in that file.
 

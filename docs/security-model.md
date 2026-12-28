@@ -55,7 +55,7 @@ flowchart LR
 | **Port forwarding & `tunn up`** | Loopback HTTP/HTTPS/WebSocket traffic forwarded via `ssh -L`, `ssh -D`, `tunn up`, or the in-app browser. | None beyond the outer SSH tunnel metadata above (local loopback targets are only visible inside the encrypted SSH channel). |
 | **Public web expose (`ssh -R`, opt-in)** | Local services not forwarded with `-R`, and SSH private keys. | **Plaintext HTTP/WebSocket/SSE traffic** on explicitly forwarded `-R` routes (outside the E2EE blind-relay invariant), public route hostnames (`<name>-<hmac8>.<expose-domain>`, derived via a server-keyed HMAC over `(room.ID, name)` without exposing `room.ID`), Basic Auth credentials when `--auth` is set, and request/byte telemetry. Disabled unless `--expose-domain` / `TUNN_EXPOSE_DOMAIN` is configured. |
 | **Exit Node & Mobile System VPN** | Outbound TCP/UDP payloads and target destinations routed over end-to-end `tunn-exit/1` QUIC (pinned to the exit node's `host_ed25519`), either directly or via a blind in-room peer relay or external AMP Geneve UDP forwarder. Exit traffic never traverses the central TCP relay. | Direct-link and peer/AMP relay signaling metadata only (which caller requested candidates or peer/AMP relays for which exit node, plus sanitized caller/callee public network anchors—public IP, region, and public candidates—sent to configured AMP upstreams, and outer UDP endpoints/byte volume when a peer or AMP relay is used). |
-| **Identity & keys** | SSH private keys (device, app, and node `host_ed25519` private keys never leave their host). | SSH public keys and SHA-256 fingerprints, room membership, and member roles (`ssh`, `app`, `node`). |
+| **Identity & keys** | SSH private keys (device and node `host_ed25519` private keys never leave their host). | SSH public keys and SHA-256 fingerprints, room membership, and member roles (`device`, `node`, and optional `Restricted` flag on nodes). |
 | **Node directory & presence** | Local filesystem, `~/.config/tunn.sh/NOTES.md` Markdown body (read only over E2EE SSH), running processes, or shell contents. | Node names, optional `NOTES.md` YAML frontmatter `description:` (up to 240 runes, cached for up to 30 days while offline), OS/arch platform, NAT class, holding-edge region, online/offline status, and direct-link candidates during signaling. |
 | **Device pairing** | Pairing URL secret in the `#fragment` is never sent in HTTP `GET` requests to the web origin; the app presents it only over the `/v1/pair` WebSocket after signing a challenge. | Pending pairing claims (device public key, fingerprint, label) while awaiting TUI approval, and pairing rate-limit counters by IP. |
 | **Push alerts (E2EE)** | Alert payload plaintext: agent app name, state, title, message, workspace, and terminal snippet. Both the relay and APNs/FCM receive only opaque ciphertext, signature, and a per-recipient wrapped DEK. | Push routing metadata: recipient device fingerprint, APNs/FCM device push token, platform (`ios`/`android`), environment (`prod`/`sandbox`), room ID, node name, node `host_ed25519` public key, and opaque alert ID. |
@@ -168,7 +168,7 @@ flowchart LR
 
 - **Node invite codes (`KindNode`):** Single-use, 10-minute TTL, 10-character
   Crockford base32 code (50 bits of entropy, formatted `XXXXX-XXXXX`). The
-  joining node submits its public key; an authorized `ssh` device in the room
+  joining node submits its public key; an authorized `device` key in the room
   must explicitly approve or deny the SHA-256 fingerprint in the TUI.
 - **App/device pairing (`KindDevice`):** Single-use, 5-minute TTL, 128-bit
   random URL-safe secret placed in the URL `#fragment` so browsers never send
@@ -454,7 +454,7 @@ We prefer to be explicit about where trust still exists today:
 | Blind punch signaling & host-key resolution | [internal/server/punch.go](../internal/server/punch.go), [internal/server/resolve.go](../internal/server/resolve.go) |
 | `:443` WebSocket fallback & signed `X-Tunn-Auth` upgrade | [internal/ssh443/ssh443.go](../internal/ssh443/ssh443.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go) |
 | Session resume 1-RTT HMAC-SHA256 reattach & owner revocation | [internal/x/link/internal/resume/proto.go](../internal/x/link/internal/resume/proto.go), [internal/x/link/internal/resume/manager.go](../internal/x/link/internal/resume/manager.go) |
-| Room roles (`ssh`, `app`, `node`) & membership store | [internal/store/store.go](../internal/store/store.go) |
+| Room roles (`device`, `node`, optional `Restricted`) & membership store | [internal/store/store.go](../internal/store/store.go) |
 | Device pairing (`#fragment` token, challenge signature) & node invite codes | [internal/pair/pair.go](../internal/pair/pair.go), [internal/relayproto/relayproto.go](../internal/relayproto/relayproto.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go) |
 | E2EE push alert sealing (X25519 + HKDF-SHA256 + ChaCha20-Poly1305 + Ed25519 sig) | [internal/node/alert.go](../internal/node/alert.go) |
 | Relay push dispatch (APNs/FCM) & opt-in desensitized Live Summary | [internal/push/router.go](../internal/push/router.go), [internal/push/apns.go](../internal/push/apns.go), [internal/push/fcm.go](../internal/push/fcm.go), [internal/push/live.go](../internal/push/live.go), [internal/server/push.go](../internal/server/push.go) |

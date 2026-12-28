@@ -48,9 +48,11 @@ analytics.
 ## No accounts, no sign-in
 
 The app has no account system and no sign-in. On first launch it generates an
-Ed25519 key pair on the device. Pairing happens from the devices tab by scanning
-the QR code that `ssh tunn.sh` prints on a machine the user owns, or by pasting
-its pairing link. Nothing is registered anywhere; no email address or account is
+Ed25519 key pair on the device and lands on the **Get started** (**Connect your
+machines**) screen, where the user can tap **Create a room** to start a new
+room directly with this device's key, or tap **Join an existing room** to pair
+from the devices tab of `ssh tunn.sh` by scanning its QR code or pasting its
+pairing link. Nothing is registered anywhere; no email address or account is
 collected.
 
 ## Demo path (please use this to review the app)
@@ -59,8 +61,9 @@ Because real use needs a room and a machine the user owns, the app ships an
 in-app **demo** that makes its core screens reachable with no room, no key, no
 network and no account. The submitted build includes the demo by default.
 
-1. Open the app. First launch shows the **Join your room** screen.
-2. Tap **Try the demo** below the pairing buttons.
+1. Open the app. First launch shows the **Get started** (**Connect your
+   machines**) screen with **Create a room** and **Join an existing room**.
+2. Tap **Try the demo** below those options.
 3. The terminal opens on a scripted local session. Type — or use the input line
    at the bottom — `help`, `ls`, `ssh tunn.sh info`. The banner states it is a
    local demo session with no network and no servers; it echoes input and
@@ -84,25 +87,27 @@ appears on the demo path.
 
 ### Permissions and why they exist
 
-Camera: only when the user taps **Scan QR** to pair a room (or captures a file
-to upload over SFTP). Photo library: only to choose files to upload over SFTP.
-Local Network: only after pairing a room, for direct LAN QUIC connections to the
-user's machines. Notifications: only after a room is paired, for agent alerts.
-VPN configuration (`NEPacketTunnelProvider`): only if the user explicitly
-toggles **System VPN** in Network settings after pairing a room. None of these
-is needed for the demo.
+Camera: only when the user taps **Scan QR code** (under **Join an existing
+room**) to pair a room, or captures a file to upload over SFTP. Photo library:
+only to choose files to upload over SFTP. Location
+(`NSLocationWhenInUseUsageDescription`): tunn.sh does not use your location,
+but file selection providers may require this permission. Local Network: only
+after pairing a room, for direct LAN QUIC connections to the user's machines.
+Notifications: only after a room is paired, for agent alerts. VPN configuration
+(`NEPacketTunnelProvider`): only if the user explicitly toggles **System VPN**
+in Network settings after pairing a room. None of these is needed for the demo.
 
 ## The real product, and why it cannot be exercised from review
 
 The real client connects over SSH to machines the user owns, normally direct
 peer-to-peer and through the room's relay when a direct path is unavailable. A
 review device has no room and no node, so the terminal, the file browser and the
-browser tab all depend on external state that a reviewer does not have. The demo
-above is the substitute.
+**Web** tab (the third tab alongside **Inbox** and **Room**) all depend on
+external state that a reviewer does not have. The demo above is the substitute.
 
-### The browser tab and the ATS exception
+### The Web tab and the ATS exception
 
-The app's Browser (`WKWebView`) opens plain-HTTP developer services running on
+The app's **Web** tab browser (`WKWebView`) opens plain-HTTP developer services running on
 the user's own machines (`http://<node>.tunn:<port>`, forwarded over SSH through
 an in-app loopback SOCKS5 proxy or the optional System VPN) as well as
 user-entered web URLs. Because `WKWebView` must load plain-HTTP developer
