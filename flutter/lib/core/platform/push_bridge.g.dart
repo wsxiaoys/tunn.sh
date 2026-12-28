@@ -547,6 +547,7 @@ class BridgeSharedPushKeychain {
     required this.x25519Priv,
     required this.roomId,
     required this.nodes,
+    this.hwKeyId,
   });
 
   String x25519Priv;
@@ -555,11 +556,14 @@ class BridgeSharedPushKeychain {
 
   Map<String, String> nodes;
 
+  String? hwKeyId;
+
   List<Object?> _toList() {
     return <Object?>[
       x25519Priv,
       roomId,
       nodes,
+      hwKeyId,
     ];
   }
 
@@ -572,6 +576,7 @@ class BridgeSharedPushKeychain {
       x25519Priv: result[0]! as String,
       roomId: result[1]! as String,
       nodes: (result[2]! as Map<Object?, Object?>).cast<String, String>(),
+      hwKeyId: result[3] as String?,
     );
   }
 
@@ -584,7 +589,7 @@ class BridgeSharedPushKeychain {
     if (identical(this, other)) {
       return true;
     }
-    return _deepEquals(x25519Priv, other.x25519Priv) && _deepEquals(roomId, other.roomId) && _deepEquals(nodes, other.nodes);
+    return _deepEquals(x25519Priv, other.x25519Priv) && _deepEquals(roomId, other.roomId) && _deepEquals(nodes, other.nodes) && _deepEquals(hwKeyId, other.hwKeyId);
   }
 
   @override
@@ -593,7 +598,7 @@ class BridgeSharedPushKeychain {
 
   @override
   String toString() {
-    return 'BridgeSharedPushKeychain(x25519Priv: $x25519Priv, roomId: $roomId, nodes: $nodes)';
+    return 'BridgeSharedPushKeychain(x25519Priv: $x25519Priv, roomId: $roomId, nodes: $nodes, hwKeyId: $hwKeyId)';
   }
 }
 
