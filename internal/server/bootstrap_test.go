@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,7 +15,37 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"tunn.sh/internal/sshconfig"
 )
+
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func assertShSyntax(t *testing.T, label, script string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return
+	}
+	cmd := exec.Command("sh", "-n")
+	cmd.Stdin = strings.NewReader(script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%s failed sh -n: %v\n%s\n%s", label, err, out, script)
+	}
+}
+
+func writeFakeClients(t *testing.T, files map[string][]byte) string {
+	t.Helper()
+	dir := t.TempDir()
+	for name, data := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
 
 func TestPublic(t *testing.T) {
 	t.Parallel()
@@ -31,33 +63,25 @@ func TestPublic(t *testing.T) {
 
 func TestBootstrapScript(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
+	dir := writeFakeClients(t, map[string][]byte{"tunn-linux-amd64": []byte("bin")})
 	bin := filepath.Join(dir, "tunn-linux-amd64")
-	os.WriteFile(bin, []byte("bin"), 0o755)
 	cs := newClientSet()
 	cs.add("linux/amd64", bin)
 	s := bootstrapScript(ParsePublic("example.com:2222"), cs, "", connectOpts{})
-	for _, want := range []string{
-		`'linux/amd64') sum=` + cs.byPlatform["linux/amd64"].sum(),
+	assertContainsAll(t, "bootstrapScript", s,
+		`'linux/amd64') sum=`+cs.byPlatform["linux/amd64"].sum(),
 		`download "$platform" </dev/null`,
-		"--relay 'example.com:2222'", `bin="$cache/tunn"`,
+		"--relay 'example.com:2222'",
+		`bin="$cache/tunn"`,
 		`suffix=${name#tunn-}`,
-	} {
-		if !strings.Contains(s, want) {
-			t.Errorf("script missing %q:\n%s", want, s)
-		}
-	}
-	// No versioned filename: one stable path (macOS TCC). The client stays a
-	// regular file — the PATH link points AT it, never the other way round.
+		`link=${HOME:-}/.local/bin/tunn`,
+		`ln -s "$bin" "$link"`,
+		`exec "$bin" connect --relay`,
+	)
 	if strings.Contains(s, `tunn-$sum`) || strings.Contains(s, `ln -s "$cache/tunn"`) {
 		t.Errorf("script still writes a versioned path or symlinks $cache/tunn:\n%s", s)
 	}
-	if !strings.Contains(s, `link=${HOME:-}/.local/bin/tunn`) || !strings.Contains(s, `ln -s "$bin" "$link"`) {
-		t.Errorf("script does not put tunn on PATH:\n%s", s)
-	}
-	if !strings.Contains(s, `exec "$bin" connect --relay`) {
-		t.Errorf("default script should exec connect:\n%s", s)
-	}
+
 	fg := bootstrapScript(ParsePublic("example.com:2222"), cs, "", connectOpts{foreground: true})
 	if !strings.Contains(fg, `exec "$bin" _daemon --relay`) {
 		t.Errorf("foreground script should exec _daemon:\n%s", fg)
@@ -65,75 +89,38 @@ func TestBootstrapScript(t *testing.T) {
 	if regexp.MustCompile(`\bdaemon\b`).MatchString(fg) {
 		t.Errorf("foreground script should not mention bare daemon verb:\n%s", fg)
 	}
+
 	cs.add("darwin/arm64", bin)
 	multi := bootstrapScript(ParsePublic("example.com:2222"), cs, "", connectOpts{})
-	for _, want := range []string{
-		`'darwin/arm64') sum=`, `'linux/amd64') sum=`,
-		`available: darwin/arm64, linux/amd64`, `download "$platform" </dev/null`,
-	} {
-		if !strings.Contains(multi, want) {
-			t.Errorf("multi-platform script missing %q:\n%s", want, multi)
-		}
-	}
-	missing := bootstrapScript(ParsePublic("tunn.sh"), newClientSet(), "", connectOpts{})
+	assertContainsAll(t, "multi-platform", multi,
+		`'darwin/arm64') sum=`,
+		`'linux/amd64') sum=`,
+		`available: darwin/arm64, linux/amd64`,
+		`download "$platform" </dev/null`,
+	)
+
 	// An invite code is server-only: it never reaches the bootstrapper.
 	if withCode := bootstrapScript(ParsePublic("tunn.sh"), cs, "", connectOpts{code: "K7QW29XM4T"}); strings.Contains(withCode, "K7QW29XM4T") || strings.Contains(withCode, "--code") {
 		t.Errorf("the bootstrapper leaked the invite code:\n%s", withCode)
 	}
-	for _, script := range []string{
-		s, multi, missing,
-		deniedScript(ParsePublic("tunn.sh"), "ssh-ed25519 AAAA"),
-		inviteErrorScript(ParsePublic("tunn.sh"), "nope"),
-		alreadyNodeScript(ParsePublic("tunn.sh"), "room-b", "gpu"),
-		alreadyNodeScript(ParsePublic("tunn.sh"), "room-b", ""),
-	} {
-		if out, err := exec.Command("sh", "-n", "-c", script).CombinedOutput(); err != nil {
-			t.Fatalf("sh -n: %v\n%s\n%s", err, out, script)
-		}
-	}
-	// Both served installers pre-warm the persistent signal stream, best
-	// effort, exporting TUNN_CACHE and the FULL relay (host:port — not just the
-	// host), so the first caller resolve/punch is fast and reaches a non-22
-	// relay.
+
 	dial := installSnippet(ParsePublic("example.com:2222"), cs, "")
 	warm := `_signal --relay 'example.com:2222' --warm`
-	for _, tc := range []struct{ name, script, want string }{
-		{"bootstrapper", s, `TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache "$bin" ` + warm},
-		{"dial installer", dial, `TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache "$cache/tunn" ` + warm},
-	} {
-		if !strings.Contains(tc.script, tc.want) {
-			t.Errorf("%s does not pre-warm the signal stream:\nwant %q\n%s", tc.name, tc.want, tc.script)
-		}
-	}
-	for _, script := range []string{dial, installSnippet(ParsePublic("tunn.sh"), newClientSet(), "")} {
-		if out, err := exec.Command("sh", "-n", "-c", script).CombinedOutput(); err != nil {
-			t.Fatalf("dial installer sh -n: %v\n%s\n%s", err, out, script)
-		}
-	}
-}
+	assertContainsAll(t, "bootstrapper warm", s, `TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache "$bin" `+warm)
+	assertContainsAll(t, "dial installer warm", dial, `TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache "$cache/tunn" `+warm)
 
-func TestLoadClientSet(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	for _, name := range []string{
-		"tunn-linux-amd64", "tunn-linux-arm64", "tunn-darwin-arm64",
-		"tunn-windows-amd64.exe", "tunn-windows-arm64.exe",
-		"tunn-windows-amd64", "tunn-linux-amd64.exe",
-		"SHA256SUMS", "tunn.sh-linux-amd64", "tunn-linux-amd64.sha256",
+	for name, script := range map[string]string{
+		"default":      s,
+		"multi":        multi,
+		"missing":      bootstrapScript(ParsePublic("tunn.sh"), newClientSet(), "", connectOpts{}),
+		"denied":       deniedScript(ParsePublic("tunn.sh"), "ssh-ed25519 AAAA"),
+		"inviteErr":    inviteErrorScript(ParsePublic("tunn.sh"), "nope"),
+		"alreadyNamed": alreadyNodeScript(ParsePublic("tunn.sh"), "room-b", "gpu"),
+		"alreadyEmpty": alreadyNodeScript(ParsePublic("tunn.sh"), "room-b", ""),
+		"dial":         dial,
+		"dialEmpty":    installSnippet(ParsePublic("tunn.sh"), newClientSet(), ""),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	cs, err := loadClientSet("", dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, want := cs.list(), "darwin/arm64, linux/amd64, linux/arm64, windows/amd64, windows/arm64"; got != want {
-		t.Fatalf("platforms = %q, want %q", got, want)
-	}
-	if _, err := loadClientSet("", filepath.Join(dir, "missing")); err == nil {
-		t.Fatal("missing clients dir should fail")
+		assertShSyntax(t, name, script)
 	}
 }
 
@@ -156,46 +143,6 @@ func TestSplitWords(t *testing.T) {
 	}
 }
 
-func TestParseConnectArgs(t *testing.T) {
-	t.Parallel()
-	for _, c := range []struct {
-		raw        string
-		foreground bool
-		shell      string
-		code       string
-	}{
-		{`connect`, false, "", ""},
-		{`connect --foreground`, true, "", ""},
-		// ssh joins argv with spaces: the quotes are gone remotely.
-		{`connect --shell herdr --session default`, false, "herdr --session default", ""},
-		{`connect --foreground --shell herdr`, true, "herdr", ""},
-		{`connect --shell herdr --foreground`, true, "herdr", ""},
-		// Quoted for the remote side: used verbatim.
-		{`connect --shell 'herdr --session "a b" $X'`, false, `herdr --session "a b" $X`, ""},
-		{`connect --shell=zellij`, false, "zellij", ""},
-		// Several words: the raw text, quotes and $ intact.
-		{`connect --shell echo 'a b' "it's" $((1+1)) --foreground`, true, `echo 'a b' "it's" $((1+1))`, ""},
-		{`connect --shell echo CUSTOM $((20+1))`, false, `echo CUSTOM $((20+1))`, ""},
-		// An invite code is normalized, and --shell stops at it.
-		{`connect --code K7QW2-9XM4T`, false, "", "K7QW29XM4T"},
-		{`connect --code k7qw2-9xm4t --foreground`, true, "", "K7QW29XM4T"},
-		{`connect --code=K7QW2-9XM4T`, false, "", "K7QW29XM4T"},
-		{`connect --shell herdr --code K7QW2-9XM4T`, false, "herdr", "K7QW29XM4T"},
-	} {
-		o, err := parseConnectArgs(c.raw)
-		if err != nil || o.foreground != c.foreground || o.shell != c.shell || o.code != c.code {
-			t.Errorf("%s: %+v %v, want foreground=%v shell=%q code=%q", c.raw, o, err, c.foreground, c.shell, c.code)
-		}
-	}
-	// --daemon and --no-daemon were both removed (clean break, no alias): each
-	// is now an unknown flag.
-	for _, bad := range []string{`connect --shell`, `connect --nope`, `connect --daemon`, `connect --no-daemon`, `connect --shell --no-daemon`, `connect --shell 'x`, `connect --code`} {
-		if _, err := parseConnectArgs(bad); err == nil {
-			t.Errorf("%s: accepted", bad)
-		}
-	}
-}
-
 // The bootstrapper lands the client at the single stable path $cache/tunn as
 // a regular file, replacing a legacy symlink, and prunes the older
 // tunn-<sha256> copies there (each was a distinct app to macOS's TCC).
@@ -209,8 +156,7 @@ func TestBootstrapStableInstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	cs := newClientSet()
-	platform := runtime.GOOS + "/" + runtime.GOARCH
-	cs.add(platform, clientBin)
+	cs.add(runtime.GOOS+"/"+runtime.GOARCH, clientBin)
 
 	cache := filepath.Join(dir, "cache")
 	if err := os.MkdirAll(cache, 0o755); err != nil {
@@ -224,7 +170,6 @@ func TestBootstrapStableInstall(t *testing.T) {
 		t.Skipf("symlink: %v", err)
 	}
 
-	// A fake ssh that serves the payload for `… download <platform>`.
 	binDir := filepath.Join(dir, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -256,9 +201,8 @@ func TestBootstrapStableInstall(t *testing.T) {
 		t.Fatal("$cache/tunn is still a symlink")
 	}
 	if got, err := os.ReadFile(filepath.Join(cache, "tunn")); err != nil || !bytes.Equal(got, payload) {
-		t.Fatalf("installed binary = %q, %v; want the payload", got, err)
+		t.Fatalf("installed binary = %q, %v; want payload", got, err)
 	}
-	// And it is linked onto PATH, pointing at the stable cache path.
 	if target, err := os.Readlink(filepath.Join(home, ".local", "bin", "tunn")); err != nil || target != filepath.Join(cache, "tunn") {
 		t.Fatalf("PATH link = %q, %v; want -> %s", target, err, filepath.Join(cache, "tunn"))
 	}
@@ -266,26 +210,20 @@ func TestBootstrapStableInstall(t *testing.T) {
 		t.Fatalf("legacy %s not pruned: %v", filepath.Base(legacy), err)
 	}
 	if _, err := os.Stat(marker); err != nil {
-		t.Fatalf("the installed client did not run: %v", err)
+		t.Fatalf("installed client did not run: %v", err)
 	}
 }
 
-// The --shell value survives the bootstrapper's quoting: run the script's
-// final exec line through sh with a fake tunn that prints its argv.
 func TestBootstrapShellQuoting(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	bin := filepath.Join(dir, "tunn-x")
-	os.WriteFile(bin, []byte("bin"), 0o755)
+	dir := writeFakeClients(t, map[string][]byte{"tunn-x": []byte("bin")})
 	cs := newClientSet()
-	cs.add("linux/amd64", bin)
+	cs.add("linux/amd64", filepath.Join(dir, "tunn-x"))
 	for _, shell := range []string{"herdr", `herdr --session "a b"`, `it's $HOME; echo pwned`, "`id`"} {
 		script := bootstrapScript(ParsePublic("tunn.sh"), cs, "", connectOpts{shell: shell})
-		var last string
-		for _, l := range strings.Split(strings.TrimSpace(script), "\n") {
-			last = l
-		}
-		if !strings.Contains(last, "exec \"$bin\" connect") {
+		lines := strings.Split(strings.TrimSpace(script), "\n")
+		last := lines[len(lines)-1]
+		if !strings.Contains(last, `exec "$bin" connect`) {
 			t.Fatalf("last line: %q", last)
 		}
 		cmd := exec.Command("sh", "-c", `bin=./printargs; ssh_cmd=ssh; cache=/c; printargs() { :; }; `+
@@ -301,10 +239,6 @@ func TestBootstrapShellQuoting(t *testing.T) {
 	}
 }
 
-// clientLink puts the client on PATH ($HOME/.local/bin/tunn -> $cache/tunn) but
-// never clobbers what it did not create: an absent name is created, our own (or
-// a dangling) link is re-pointed, and a real binary or another tool's link is
-// left alone. A missing client links nothing.
 func TestClientLink(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -329,91 +263,79 @@ func TestClientLink(t *testing.T) {
 			t.Fatalf("clientLink: %v\n%s", err, out)
 		}
 	}
-	target := func() string {
+	assertTarget := func(want string) {
 		t.Helper()
 		got, err := os.Readlink(link)
-		if err != nil {
-			t.Fatalf("readlink %s: %v", link, err)
+		if err != nil || got != want {
+			t.Fatalf("readlink = (%q, %v), want %q", got, err, want)
 		}
-		return got
 	}
 
-	run() // absent: created
-	if got := target(); got != bin {
-		t.Fatalf("created link = %q, want %q", got, bin)
-	}
-	run() // already ours: unchanged
-	if got := target(); got != bin {
-		t.Fatalf("second run link = %q, want %q", got, bin)
-	}
+	run()
+	assertTarget(bin)
+	run() // idempotent
+	assertTarget(bin)
 
-	// A stale (dangling) link under the cache is re-pointed.
-	os.Remove(link)
+	// Stale dangling link under cache is re-pointed.
+	_ = os.Remove(link)
 	if err := os.Symlink(filepath.Join(cache, "tunn-gone"), link); err != nil {
 		t.Fatal(err)
 	}
 	run()
-	if got := target(); got != bin {
-		t.Fatalf("stale link = %q, want %q", got, bin)
-	}
+	assertTarget(bin)
 
-	// Another tool's link is left alone.
-	os.Remove(link)
+	// Foreign link is left alone.
+	_ = os.Remove(link)
 	foreign := filepath.Join(dir, "other-tunn")
 	if err := os.Symlink(foreign, link); err != nil {
 		t.Fatal(err)
 	}
 	run()
-	if got := target(); got != foreign {
-		t.Fatalf("foreign link was clobbered: %q", got)
-	}
+	assertTarget(foreign)
 
-	// A real (dev/package-managed) binary is left alone.
-	os.Remove(link)
+	// Real binary is left alone.
+	_ = os.Remove(link)
 	dev := []byte("#!/bin/sh\necho dev\n")
 	if err := os.WriteFile(link, dev, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	run()
 	if got, err := os.ReadFile(link); err != nil || !bytes.Equal(got, dev) {
-		t.Fatalf("dev binary was clobbered: %q, %v", got, err)
+		t.Fatalf("dev binary clobbered: %q, %v", got, err)
 	}
 
-	// A missing client links nothing: no dangling `tunn` on PATH.
-	os.Remove(link)
-	os.Remove(bin)
+	// Missing client links nothing.
+	_ = os.Remove(link)
+	_ = os.Remove(bin)
 	run()
 	if _, err := os.Lstat(link); !os.IsNotExist(err) {
 		t.Fatalf("missing client still linked: %v", err)
 	}
 }
 
-func TestInstallSnippetPS1(t *testing.T) {
+func TestInstallSnippetPS1AndUpgradeStructure(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	amd64Bin := filepath.Join(dir, "tunn-windows-amd64.exe")
-	arm64Bin := filepath.Join(dir, "tunn-windows-arm64.exe")
-	linuxBin := filepath.Join(dir, "tunn-linux-amd64")
-	for _, p := range []string{amd64Bin, arm64Bin, linuxBin} {
-		if err := os.WriteFile(p, []byte("bin-"+filepath.Base(p)), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
+	dir := writeFakeClients(t, map[string][]byte{
+		"tunn-windows-amd64.exe": []byte("bin-tunn-windows-amd64.exe"),
+		"tunn-windows-arm64.exe": []byte("bin-tunn-windows-arm64.exe"),
+		"tunn-linux-amd64":       []byte("bin-tunn-linux-amd64"),
+	})
 	cs := newClientSet()
-	cs.add("windows/amd64", amd64Bin)
-	cs.add("windows/arm64", arm64Bin)
-	cs.add("linux/amd64", linuxBin)
+	cs.add("windows/amd64", filepath.Join(dir, "tunn-windows-amd64.exe"))
+	cs.add("windows/arm64", filepath.Join(dir, "tunn-windows-arm64.exe"))
+	cs.add("linux/amd64", filepath.Join(dir, "tunn-linux-amd64"))
+	pub := ParsePublic("example.com:2222")
 
-	s := installSnippetPS1(ParsePublic("example.com:2222"), cs, "")
-	for _, want := range []string{
+	s := installSnippetPS1(pub, cs, "")
+	assertContainsAll(t, "installSnippetPS1", s,
 		"\n& {\n",
 		"$ErrorActionPreference = 'Stop'",
 		"$env:PROCESSOR_ARCHITEW6432",
 		"$env:PROCESSOR_ARCHITECTURE",
 		"$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($cache)",
 		"$env:TUNN_SSH -and $env:TUNN_SSH.Trim()",
-		"'windows/amd64' = '" + cs.byPlatform["windows/amd64"].sum() + "'",
-		"'windows/arm64' = '" + cs.byPlatform["windows/arm64"].sum() + "'",
+		"'windows/amd64' = '"+cs.byPlatform["windows/amd64"].sum()+"'",
+		"'windows/arm64' = '"+cs.byPlatform["windows/arm64"].sum()+"'",
 		"keeping existing tunn.exe",
 		"New-Object System.Diagnostics.ProcessStartInfo",
 		"[System.Diagnostics.Process]::Start($psi)",
@@ -429,30 +351,62 @@ func TestInstallSnippetPS1(t *testing.T) {
 		"ProxyJump example.com",
 		"[Text.UTF8Encoding]::new($false)",
 		"\n'@\n",
-	} {
-		if !strings.Contains(s, want) {
-			t.Errorf("installSnippetPS1 missing %q:\n%s", want, s)
-		}
+	)
+	if !strings.HasSuffix(s, "\n}\n") || strings.Index(s, "& {") > strings.Index(s, "$ErrorActionPreference = 'Stop'") {
+		t.Errorf("installSnippetPS1 scriptblock scoping invalid:\n%s", s)
 	}
-	if !strings.HasSuffix(s, "\n}\n") {
-		t.Errorf("installSnippetPS1 must end with closing scriptblock:\n%s", s)
-	}
-	if strings.Index(s, "& {") > strings.Index(s, "$ErrorActionPreference = 'Stop'") {
-		t.Errorf("$ErrorActionPreference must be scoped inside & { ... }:\n%s", s)
-	}
-	// Only windows/* entries belong in the PowerShell checksum table.
 	if strings.Contains(s, "'linux/amd64'") {
 		t.Errorf("installSnippetPS1 included non-windows platform:\n%s", s)
 	}
 
-	// POSIX connect bootstrapper must exclude windows/* (device-only) from its
-	// case list and available platforms message.
-	sh := bootstrapScript(ParsePublic("example.com:2222"), cs, "", connectOpts{})
+	// POSIX connect bootstrapper must exclude windows/* platforms.
+	sh := bootstrapScript(pub, cs, "", connectOpts{})
 	if strings.Contains(sh, "windows/amd64") || strings.Contains(sh, "windows/arm64") {
-		t.Errorf("POSIX bootstrapScript must not advertise windows platforms:\n%s", sh)
+		t.Errorf("POSIX bootstrapScript advertised windows platforms:\n%s", sh)
 	}
 	if !strings.Contains(sh, "available: linux/amd64") {
-		t.Errorf("POSIX bootstrapScript missing linux/amd64 in available list:\n%s", sh)
+		t.Errorf("POSIX bootstrapScript missing linux/amd64:\n%s", sh)
+	}
+
+	// Upgrade structure across all 5 PowerShell script generators.
+	for _, tc := range []struct {
+		name   string
+		script string
+	}{
+		{"bootstrap-ssh", bootstrapScriptPS1(pub, cs, "", connectOpts{ps1: true})},
+		{"bootstrap-https", bootstrapScriptPS1(pub, cs, "https://releases.example.com/v1", connectOpts{ps1: true})},
+		{"install-ssh", s},
+		{"install-https", installSnippetPS1(pub, cs, "https://releases.example.com/v1")},
+		{"install-http-endpoint", installSnippetHTTPPS1(pub, cs, "", "https://tunn.sh")},
+	} {
+		t.Run("ps1_upgrade/"+tc.name, func(t *testing.T) {
+			if strings.Contains(tc.script, `$bak = "$bin.old"`) {
+				t.Errorf("%s contains fixed backup assignment", tc.name)
+			}
+			assertContainsAll(t, tc.name, tc.script,
+				`$bak = "$bin.old.$PID"`,
+				"could not move locked $bin aside:",
+				"could not move new binary into ${bin}:",
+				".old*",
+				"could not replace tunn.exe",
+				"could not fetch the tunn client",
+				"$got = Get-TunnSha256 $tmp",
+				"$need = $false",
+				"failed to upgrade tunn.exe",
+				"checksum mismatch for tunn client; $fallbackMsg",
+			)
+			fetchErrIdx := strings.Index(tc.script, "could not fetch the tunn client")
+			installIdx := strings.Index(tc.script, "$got = Get-TunnSha256 $tmp")
+			replaceErrIdx := strings.Index(tc.script, "could not replace tunn.exe")
+			if !(fetchErrIdx >= 0 && installIdx > fetchErrIdx && replaceErrIdx > installIdx) {
+				t.Errorf("%s ordering invalid: fetch=%d install=%d replace=%d", tc.name, fetchErrIdx, installIdx, replaceErrIdx)
+			}
+			guardIdx := strings.Index(tc.script, "failed to upgrade tunn.exe")
+			execIdx := strings.Index(tc.script, "& $bin ")
+			if !(guardIdx >= 0 && execIdx > guardIdx) {
+				t.Errorf("%s upgrade guard must precede & $bin: guard=%d exec=%d", tc.name, guardIdx, execIdx)
+			}
+		})
 	}
 }
 
@@ -468,8 +422,6 @@ func TestScriptsWithDownloadBaseURL(t *testing.T) {
 	}
 	marker := filepath.Join(t.TempDir(), "ran")
 	payload := "#!/bin/sh\necho \"$@\" > " + shq(marker) + "\n"
-	sumArr := sha256.Sum256([]byte(payload))
-	sum := hex.EncodeToString(sumArr[:])
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/"+fn {
@@ -481,55 +433,510 @@ func TestScriptsWithDownloadBaseURL(t *testing.T) {
 	defer ts.Close()
 
 	cs := newClientSet()
-	cs.addSum(platform, fn, sum)
+	cs.addSum(platform, fn, sha256Hex([]byte(payload)))
 	cs.addSum("windows/amd64", "tunn-windows-amd64.exe", strings.Repeat("a", 64))
 	pub := ParsePublic("example.com:2222")
 
-	// Check syntax and content of connect, install, and install --ps1 scripts.
 	connectSh := bootstrapScript(pub, cs, ts.URL, connectOpts{})
 	installSh := installSnippet(pub, cs, ts.URL)
 	installPS1 := installSnippetPS1(pub, cs, ts.URL)
 
 	for name, script := range map[string]string{"connect": connectSh, "install": installSh} {
-		if !strings.Contains(script, `url='`+ts.URL+`'"/tunn-$os-$arch"`) {
-			t.Errorf("%s script missing HTTPS download URL:\n%s", name, script)
-		}
+		assertContainsAll(t, name, script, `url='`+ts.URL+`'"/tunn-$os-$arch"`)
 		if strings.Contains(script, `download "$platform"`) {
-			t.Errorf("%s script should not use ssh download when dlBaseURL is set:\n%s", name, script)
+			t.Errorf("%s should not use ssh download when dlBaseURL is set", name)
 		}
-		cmd := exec.Command("sh", "-n")
-		cmd.Stdin = strings.NewReader(script)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("%s script failed sh -n: %v\n%s", name, err, out)
-		}
+		assertShSyntax(t, name, script)
 	}
-	if !strings.Contains(installPS1, "$ProgressPreference = 'SilentlyContinue'") {
-		t.Errorf("installSnippetPS1 missing $ProgressPreference:\n%s", installPS1)
-	}
-	if !strings.Contains(installPS1, `Invoke-WebRequest -UseBasicParsing`) {
-		t.Errorf("installSnippetPS1 missing Invoke-WebRequest:\n%s", installPS1)
-	}
-	if !strings.Contains(installPS1, `$url = '`+ts.URL+`' + "/tunn-windows-$arch.exe"`) {
-		t.Errorf("installSnippetPS1 missing direct dlBaseURL:\n%s", installPS1)
-	}
+	assertContainsAll(t, "installPS1", installPS1,
+		"$ProgressPreference = 'SilentlyContinue'",
+		"Invoke-WebRequest -UseBasicParsing",
+		`$url = '`+ts.URL+`' + "/tunn-windows-$arch.exe"`,
+	)
 	if strings.Contains(installPS1, "download $platform") {
-		t.Errorf("installSnippetPS1 should not use ssh download when dlBaseURL is set:\n%s", installPS1)
+		t.Errorf("installPS1 should not use ssh download when dlBaseURL is set")
 	}
 
-	// Actually execute connectSh against the mock release server.
-	cache := t.TempDir()
-	home := t.TempDir()
 	cmd := exec.Command("sh")
 	cmd.Stdin = strings.NewReader(connectSh)
-	cmd.Env = append(os.Environ(), "HOME="+home, "TUNN_CACHE="+cache)
+	cmd.Env = append(os.Environ(), "HOME="+t.TempDir(), "TUNN_CACHE="+t.TempDir())
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("connectSh execution failed: %v\n%s", err, out)
 	}
 	got, err := os.ReadFile(marker)
-	if err != nil {
-		t.Fatalf("downloaded client did not execute: %v", err)
+	if err != nil || !strings.Contains(string(got), "connect --relay example.com:2222") {
+		t.Fatalf("downloaded client marker = (%q, %v), want connect --relay example.com:2222", string(got), err)
 	}
-	if !strings.Contains(string(got), "connect --relay example.com:2222") {
-		t.Errorf("downloaded client args = %q, want connect --relay example.com:2222", string(got))
+}
+
+// ── cmdInstall (POSIX & PowerShell) ────────────────────────────────────────
+
+func TestCmdInstall(t *testing.T) {
+	t.Parallel()
+	s := &Server{Public: ParsePublic("tunn.sh"), clients: newClientSet()}
+
+	sess := &testSSHSession{}
+	if code := s.cmdInstall(sess, nil); code != 0 {
+		t.Fatalf("cmdInstall = %d, want 0", code)
+	}
+	got := sess.out.String()
+	assertContainsAll(t, "default install", got,
+		sshconfig.BlockStart,
+		"Host *.tunn",
+		"  ProxyJump tunn.sh",
+		"install | sh",
+		`exec "$cache/tunn" install --relay 'tunn.sh'`,
+		`link=${HOME:-}/.local/bin/tunn`,
+	)
+	if strings.Contains(got, "ProxyCommand") || strings.Contains(got, "IdentityFile") {
+		t.Errorf("default install should use ProxyJump without IdentityFile:\n%s", got)
+	}
+	assertShSyntax(t, "cmdInstall", got)
+
+	for _, args := range [][]string{{"--dial"}, {"--dial=true"}} {
+		d := &testSSHSession{}
+		if code := s.cmdInstall(d, args); code != 0 || !strings.Contains(d.out.String(), `exec "$cache/tunn" install --relay 'tunn.sh'`) {
+			t.Errorf("%v = (%d, %q)", args, code, d.out.String())
+		}
+	}
+
+	plain := &testSSHSession{}
+	if code := s.cmdInstall(plain, []string{"--dial=false"}); code != 0 {
+		t.Fatalf("--dial=false = %d, want 0", code)
+	}
+	if !strings.Contains(plain.out.String(), "  ProxyJump tunn.sh") || strings.Contains(plain.out.String(), "ProxyCommand") || strings.Contains(plain.out.String(), `exec "$cache/tunn"`) {
+		t.Errorf("--dial=false unexpected:\n%s", plain.out.String())
+	}
+
+	// PowerShell variants on custom port.
+	sPort := &Server{Public: ParsePublic("tunn.sh:2222"), clients: newClientSet()}
+	psDial := &testSSHSession{}
+	if code := sPort.cmdInstall(psDial, []string{"--ps1"}); code != 0 || !strings.Contains(psDial.out.String(), "& $bin install --relay 'tunn.sh:2222'") {
+		t.Errorf("--ps1 = (%d, %q, %q)", code, psDial.out.String(), psDial.err.String())
+	}
+	psJump := &testSSHSession{}
+	if code := sPort.cmdInstall(psJump, []string{"--ps1", "--dial=false"}); code != 0 || psJump.out.String() != sshconfig.SnippetPS1("tunn.sh", "2222", "") {
+		t.Errorf("--ps1 --dial=false = (%d, %q)", code, psJump.out.String())
+	}
+
+	for _, args := range [][]string{{"--bogus"}, {"extra"}} {
+		u := &testSSHSession{}
+		if code := s.cmdInstall(u, args); code != 2 || !strings.Contains(u.err.String(), "usage: install [--dial=false] [--ps1]") {
+			t.Errorf("%v = (%d, %q), want exit 2 usage", args, code, u.err.String())
+		}
+	}
+}
+
+// ── ClientSet, SHA256SUMS, DownloadBaseURL & HTTP install endpoints ────────
+
+func TestLoadClientSetAndSHA256SUMS(t *testing.T) {
+	t.Parallel()
+
+	t.Run("dir_filtering", func(t *testing.T) {
+		t.Parallel()
+		dir := writeFakeClients(t, map[string][]byte{
+			"tunn-linux-amd64": []byte("x"), "tunn-linux-arm64": []byte("x"), "tunn-darwin-arm64": []byte("x"),
+			"tunn-windows-amd64.exe": []byte("x"), "tunn-windows-arm64.exe": []byte("x"),
+			"tunn-windows-amd64": []byte("x"), "tunn-linux-amd64.exe": []byte("x"),
+			"SHA256SUMS": []byte("x"), "tunn.sh-linux-amd64": []byte("x"), "tunn-linux-amd64.sha256": []byte("x"),
+		})
+		cs, err := loadClientSet("", dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := cs.list(), "darwin/arm64, linux/amd64, linux/arm64, windows/amd64, windows/arm64"; got != want {
+			t.Fatalf("platforms = %q, want %q", got, want)
+		}
+		if _, err := loadClientSet("", filepath.Join(dir, "missing")); err == nil {
+			t.Fatal("missing clients dir should fail")
+		}
+	})
+
+	t.Run("advertises_local_build", func(t *testing.T) {
+		t.Parallel()
+		dir := writeFakeClients(t, map[string][]byte{"tunn-linux-amd64": []byte("fake tunn client\n")})
+		s := newSSHTestServer(t, Config{RoomsDir: t.TempDir(), ClientsDir: dir})
+		if sum, ok := s.Mesh.ClientSum("linux/amd64"); !ok || len(sum) != 64 {
+			t.Fatalf("ClientSum(linux/amd64) = %q, %v; want sha256", sum, ok)
+		}
+		if _, ok := s.Mesh.ClientSum("linux/arm64"); ok {
+			t.Fatal("ClientSum reported absent platform")
+		}
+		if s.DownloadBaseURL != "" || s.Mesh.ClientDownloadURL("linux/amd64") != "" {
+			t.Errorf("DownloadBaseURL = %q, ClientDownloadURL = %q, want empty", s.DownloadBaseURL, s.Mesh.ClientDownloadURL("linux/amd64"))
+		}
+	})
+
+	t.Run("sha256sums_only_mode", func(t *testing.T) {
+		t.Parallel()
+		linuxSum, winSum, serverSum := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)
+		manifest := "# comment\n\n" + serverSum + "  tunn.sh-linux-amd64\n" +
+			strings.ToUpper(linuxSum) + "  tunn-linux-amd64\n" + winSum + " *tunn-windows-amd64.exe\n"
+		dir := writeFakeClients(t, map[string][]byte{"SHA256SUMS": []byte(manifest)})
+		s := newSSHTestServer(t, Config{RoomsDir: t.TempDir(), ClientsDir: dir})
+		if s.DownloadBaseURL != DefaultDownloadBaseURL {
+			t.Fatalf("DownloadBaseURL = %q, want %q", s.DownloadBaseURL, DefaultDownloadBaseURL)
+		}
+		if got, ok := s.Mesh.ClientSum("linux/amd64"); !ok || got != linuxSum {
+			t.Errorf("linux sum = (%q, %v), want %q", got, ok, linuxSum)
+		}
+		if got, ok := s.Mesh.ClientSum("windows/amd64"); !ok || got != winSum {
+			t.Errorf("windows sum = (%q, %v), want %q", got, ok, winSum)
+		}
+		if got := s.Mesh.ClientDownloadURL("linux/amd64"); got != DefaultDownloadBaseURL+"/tunn-linux-amd64" {
+			t.Errorf("linux URL = %q", got)
+		}
+		if got := s.Mesh.ClientDownloadURL("windows/amd64"); got != DefaultDownloadBaseURL+"/tunn-windows-amd64.exe" {
+			t.Errorf("windows URL = %q", got)
+		}
+		if got := s.Mesh.ClientDownloadURL("darwin/arm64"); got != "" {
+			t.Errorf("absent platform URL = %q, want empty", got)
+		}
+	})
+
+	t.Run("on_disk_overrides_sha256sums", func(t *testing.T) {
+		t.Parallel()
+		diskPayload := []byte("on-disk-client-binary")
+		manifest := strings.Repeat("f", 64) + "  tunn-linux-amd64\n" + strings.Repeat("e", 64) + "  tunn-darwin-arm64\n"
+		dir := writeFakeClients(t, map[string][]byte{"tunn-linux-amd64": diskPayload, "SHA256SUMS": []byte(manifest)})
+		cs, err := loadClientSet("", dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !cs.hasLocalFiles() {
+			t.Fatal("hasLocalFiles() = false, want true")
+		}
+		if c, ok := cs.get("linux/amd64"); !ok || c.sum() != sha256Hex(diskPayload) {
+			t.Errorf("linux sum = %q, want on-disk %q", c.sum(), sha256Hex(diskPayload))
+		}
+		if c, ok := cs.get("darwin/arm64"); !ok || c.sum() != strings.Repeat("e", 64) {
+			t.Errorf("darwin sum = %q, want manifest entry", c.sum())
+		}
+	})
+
+	t.Run("errors", func(t *testing.T) {
+		t.Parallel()
+		if _, err := loadClientSet("", t.TempDir()); err == nil {
+			t.Fatal("expected error for empty clientsDir")
+		}
+		for name, manifest := range map[string]string{
+			"only_server": strings.Repeat("a", 64) + "  tunn.sh-linux-amd64\n",
+			"bad_hex":     "not-a-sha256  tunn-linux-amd64\n",
+		} {
+			dir := writeFakeClients(t, map[string][]byte{"SHA256SUMS": []byte(manifest)})
+			if _, err := loadClientSet("", dir); err == nil {
+				t.Errorf("%s: expected error", name)
+			}
+		}
+	})
+}
+
+func TestDownloadBaseURLValidation(t *testing.T) {
+	t.Parallel()
+	for _, u := range []string{
+		"ftp://example.com/releases",
+		"https://",
+		"https://user:pass@example.com/releases",
+		"https://example.com/releases?foo=bar",
+		"https://example.com/releases#frag",
+		"https://example.com/releases\nrm -rf /",
+		"https://example.com/releases with space",
+	} {
+		if _, err := New(Config{
+			RoomsDir: t.TempDir(), HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"), Public: "tunn.sh", DownloadBaseURL: u,
+		}); err == nil {
+			t.Errorf("New accepted invalid DownloadBaseURL %q", u)
+		}
+	}
+	s := newSSHTestServer(t, Config{RoomsDir: t.TempDir(), DownloadBaseURL: "https://example.com/dl/"})
+	if s.DownloadBaseURL != "https://example.com/dl" {
+		t.Errorf("DownloadBaseURL = %q, want trimmed", s.DownloadBaseURL)
+	}
+}
+
+func TestHTTPInstallEndpointsAndE2E(t *testing.T) {
+	t.Parallel()
+	hostName := "tunn-" + runtime.GOOS + "-" + runtime.GOARCH
+	if runtime.GOOS == "windows" {
+		hostName += ".exe"
+	}
+	hostScript := []byte("#!/bin/sh\necho \"$@\" > \"$TUNN_TEST_OUT\"\necho \"TUNN_CACHE=$TUNN_CACHE\" >> \"$TUNN_TEST_OUT\"\n")
+	winBytes := []byte("MZ-fake-windows-amd64-binary")
+	files := map[string][]byte{
+		"tunn-linux-amd64":       []byte("elf-fake-linux-amd64-binary"),
+		"tunn-darwin-arm64":      []byte("macho-fake-darwin-arm64-binary"),
+		"tunn-windows-amd64.exe": winBytes,
+	}
+	files[hostName] = hostScript
+	clientsDir := writeFakeClients(t, files)
+
+	srv := newSSHTestServer(t, Config{Addr: "127.0.0.1:2222", WebAddr: "127.0.0.1:0", ClientsDir: clientsDir})
+	ts := httptest.NewServer(srv.Web.Handler)
+	defer ts.Close()
+
+	httpGet := func(path string) (int, http.Header, []byte) {
+		t.Helper()
+		resp, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, resp.Header, b
+	}
+
+	// 1. GET /dl/{os}/{arch}
+	for _, tc := range []struct {
+		path string
+		want []byte
+	}{
+		{"/dl/windows/amd64", winBytes},
+		{"/dl/" + runtime.GOOS + "/" + runtime.GOARCH, hostScript},
+	} {
+		code, hdr, got := httpGet(tc.path)
+		if code != http.StatusOK || string(got) != string(tc.want) || hdr.Get("Content-Type") != "application/octet-stream" {
+			t.Fatalf("GET %s = (%d, ct=%q, len=%d)", tc.path, code, hdr.Get("Content-Type"), len(got))
+		}
+	}
+	if code, _, _ := httpGet("/dl/freebsd/amd64"); code != http.StatusNotFound {
+		t.Errorf("GET /dl/freebsd/amd64 = %d, want 404", code)
+	}
+
+	// 2. GET /install.sh
+	code, _, shBytes := httpGet("/install.sh")
+	if code != http.StatusOK {
+		t.Fatalf("GET /install.sh = %d, want 200", code)
+	}
+	shScript := string(shBytes)
+	assertContainsAll(t, "/install.sh", shScript,
+		"#!/bin/sh", "curl -fsSL "+ts.URL+"/install.sh | sh", sha256Hex(hostScript),
+		"/dl/$os/$arch", "curl -fsSL", "wget -qO", `exec "$cache/tunn" install --relay 'tunn.sh'`,
+	)
+	if strings.Contains(shScript, "windows/amd64") || strings.Contains(shScript, `download "$platform"`) {
+		t.Errorf("/install.sh unexpected content:\n%s", shScript)
+	}
+	assertShSyntax(t, "/install.sh", shScript)
+
+	if runtime.GOOS != "windows" {
+		if _, err := exec.LookPath("curl"); err == nil {
+			home := t.TempDir()
+			cache := filepath.Join(home, ".cache", "tunn.sh")
+			if err := os.MkdirAll(cache, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			oldVersioned := filepath.Join(cache, "tunn-"+strings.Repeat("a", 64))
+			if err := os.WriteFile(oldVersioned, []byte("old"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			outFile := filepath.Join(home, "invoked.txt")
+			cmd := exec.Command("sh")
+			cmd.Stdin = strings.NewReader(shScript)
+			cmd.Env = append(os.Environ(), "HOME="+home, "TUNN_CACHE="+cache, "TUNN_TEST_OUT="+outFile)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("e2e /install.sh failed: %v\n%s", err, out)
+			}
+			if gotBin, err := os.ReadFile(filepath.Join(cache, "tunn")); err != nil || string(gotBin) != string(hostScript) {
+				t.Errorf("installed binary mismatch: err=%v", err)
+			}
+			if _, err := os.Stat(oldVersioned); !os.IsNotExist(err) {
+				t.Errorf("old versioned binary was not cleaned up")
+			}
+			if target, err := os.Readlink(filepath.Join(home, ".local", "bin", "tunn")); err != nil || target != filepath.Join(cache, "tunn") {
+				t.Errorf("symlink = (%q, %v), want %q", target, err, filepath.Join(cache, "tunn"))
+			}
+			if invoked, err := os.ReadFile(outFile); err != nil || !strings.Contains(string(invoked), "install --relay tunn.sh") {
+				t.Errorf("tunn invocation = (%q, %v)", string(invoked), err)
+			}
+		}
+	}
+
+	// 3. GET /install.ps1
+	code, _, ps1Bytes := httpGet("/install.ps1")
+	if code != http.StatusOK {
+		t.Fatalf("GET /install.ps1 = %d, want 200", code)
+	}
+	ps1Script := string(ps1Bytes)
+	assertContainsAll(t, "/install.ps1", ps1Script,
+		"irm "+ts.URL+"/install.ps1 | iex", "\n& {\n", "$ErrorActionPreference = 'Stop'",
+		"$ProgressPreference = 'SilentlyContinue'", "'windows/amd64' = '"+sha256Hex(winBytes)+"'",
+		"[Net.SecurityProtocolType]::Tls12", "Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmp",
+		`/dl/windows/$arch`, `& $bin install --relay 'tunn.sh'`, "}\n",
+	)
+	if strings.Contains(ps1Script, "linux/amd64") || strings.Contains(ps1Script, "darwin/arm64") {
+		t.Errorf("/install.ps1 included unix platform:\n%s", ps1Script)
+	}
+}
+
+func TestHTTPInstallFallbackSanitizeAndDownloadBaseURL(t *testing.T) {
+	t.Parallel()
+
+	t.Run("fallback_when_no_client", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX sh test")
+		}
+		srv := newSSHTestServer(t, Config{Addr: "127.0.0.1:2222", WebAddr: "127.0.0.1:0"})
+		ts := httptest.NewServer(srv.Web.Handler)
+		defer ts.Close()
+
+		resp, err := http.Get(ts.URL + "/install.sh")
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		home := t.TempDir()
+		cmd := exec.Command("sh")
+		cmd.Stdin = strings.NewReader(string(body))
+		cmd.Env = append(os.Environ(), "HOME="+home)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("fallback /install.sh failed: %v\n%s", err, out)
+		}
+		cfg, err := os.ReadFile(filepath.Join(home, ".ssh", "config"))
+		if err != nil {
+			t.Fatalf("missing ~/.ssh/config: %v", err)
+		}
+		absInc := filepath.ToSlash(filepath.Join(home, ".ssh", "config.d", "tunn.conf"))
+		hasInc := false
+		for _, line := range strings.Split(string(cfg), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "Include config.d/tunn.conf" || line == "Include "+absInc || line == `Include "`+absInc+`"` {
+				hasInc = true
+				break
+			}
+		}
+		if !hasInc {
+			t.Errorf("~/.ssh/config missing Include:\n%s", cfg)
+		}
+		if incCfg, err := os.ReadFile(filepath.Join(home, ".ssh", "config.d", "tunn.conf")); err != nil || !strings.Contains(string(incCfg), "ProxyJump tunn.sh") {
+			t.Errorf("tunn.conf = (%q, %v), want ProxyJump tunn.sh", string(incCfg), err)
+		}
+	})
+
+	t.Run("sanitizes_newlines", func(t *testing.T) {
+		t.Parallel()
+		pub := ParsePublic("tunn.sh")
+		if sh := installSnippetHTTP(pub, nil, "", "https://tunn.sh\nrm -rf /"); strings.Contains(sh, "\nrm -rf /") {
+			t.Errorf("newline injected into installSnippetHTTP:\n%s", sh)
+		}
+		if ps1 := installSnippetHTTPPS1(pub, nil, "", "https://tunn.sh\r\nWrite-Host pwned"); strings.Contains(ps1, "\nWrite-Host pwned") {
+			t.Errorf("newline injected into installSnippetHTTPPS1:\n%s", ps1)
+		}
+	})
+
+	t.Run("download_base_url", func(t *testing.T) {
+		t.Parallel()
+		manifest := strings.Repeat("a", 64) + "  tunn-linux-amd64\n" + strings.Repeat("b", 64) + "  tunn-windows-amd64.exe\n"
+		dir := writeFakeClients(t, map[string][]byte{"SHA256SUMS": []byte(manifest)})
+		const dlBase = "https://releases.example.com/prod"
+		srv := newSSHTestServer(t, Config{Addr: "127.0.0.1:2222", WebAddr: "127.0.0.1:0", ClientsDir: dir, DownloadBaseURL: dlBase})
+		ts := httptest.NewServer(srv.Web.Handler)
+		defer ts.Close()
+
+		noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		for _, tc := range []struct{ path, wantLoc string }{
+			{"/dl/linux/amd64", dlBase + "/tunn-linux-amd64"},
+			{"/dl/windows/amd64", dlBase + "/tunn-windows-amd64.exe"},
+		} {
+			resp, err := noRedirect.Get(ts.URL + tc.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != tc.wantLoc || resp.Header.Get("Cache-Control") != "no-store" {
+				t.Errorf("GET %s = (%d loc=%q cc=%q), want (302 %q no-store)", tc.path, resp.StatusCode, resp.Header.Get("Location"), resp.Header.Get("Cache-Control"), tc.wantLoc)
+			}
+		}
+
+		resp, err := http.Get(ts.URL + "/install.sh")
+		if err != nil {
+			t.Fatal(err)
+		}
+		shBody, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if !strings.Contains(string(shBody), `url='`+dlBase+`'"/tunn-$os-$arch"`) || strings.Contains(string(shBody), "/dl/$os/$arch") {
+			t.Errorf("/install.sh dlBaseURL mismatch:\n%s", shBody)
+		}
+
+		resp, err = http.Get(ts.URL + "/install.ps1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ps1Body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if !strings.Contains(string(ps1Body), `$url = '`+dlBase+`' + "/tunn-windows-$arch.exe"`) || strings.Contains(string(ps1Body), "/dl/windows/$arch") {
+			t.Errorf("/install.ps1 dlBaseURL mismatch:\n%s", ps1Body)
+		}
+	})
+}
+
+// ── cmdSync & cmdDownload ──────────────────────────────────────────────────
+
+type syncReply struct {
+	Build       string `json:"build"`
+	DownloadURL string `json:"download_url"`
+	Room        string `json:"room"`
+}
+
+func TestCmdSyncAndDownload(t *testing.T) {
+	t.Parallel()
+	s, roomID, adminPK, _ := newLocalMeshServer(t)
+	dir := writeFakeClients(t, map[string][]byte{"tunn-linux-amd64": []byte("fake tunn client\n")})
+	cs := newClientSet()
+	cs.add("linux/amd64", filepath.Join(dir, "tunn-linux-amd64"))
+	s.clients = cs
+
+	runSync := func(args []string) syncReply {
+		t.Helper()
+		sess := &testSSHSession{pk: adminPK}
+		if code := s.cmdSync(sess, args); code != 0 {
+			t.Fatalf("cmdSync(%v) = %d, stderr %q", args, code, sess.err.String())
+		}
+		var got syncReply
+		if err := json.Unmarshal(sess.out.Bytes(), &got); err != nil {
+			t.Fatalf("unmarshal %q: %v", sess.out.String(), err)
+		}
+		return got
+	}
+
+	// Known platform without DownloadBaseURL.
+	got := runSync([]string{"linux/amd64"})
+	if want := cs.byPlatform["linux/amd64"].sum(); got.Build != want || got.Build == "" || got.Room != roomID || got.DownloadURL != "" {
+		t.Errorf("sync linux/amd64 = %+v, want build=%q room=%q", got, want, roomID)
+	}
+
+	// Unknown platform returns empty build/url with room ID.
+	got = runSync([]string{"plan9/mips"})
+	if got.Build != "" || got.DownloadURL != "" || got.Room != roomID {
+		t.Errorf("sync plan9/mips = %+v, want empty build/url room=%q", got, roomID)
+	}
+
+	// With DownloadBaseURL configured, sync includes download_url and cmdDownload refuses.
+	s.DownloadBaseURL = "https://github.com/wsxiaoys/tunn.sh/releases/download/prod"
+	wantURL := s.DownloadBaseURL + "/tunn-linux-amd64"
+	got = runSync([]string{"linux/amd64"})
+	if got.DownloadURL != wantURL {
+		t.Errorf("download_url = %q, want %q", got.DownloadURL, wantURL)
+	}
+	dlSess := &testSSHSession{pk: adminPK}
+	if code := s.cmdDownload(dlSess, []string{"linux/amd64"}); code != 1 || dlSess.out.Len() != 0 || !strings.Contains(dlSess.err.String(), wantURL) {
+		t.Errorf("cmdDownload = (%d, out=%d, err=%q), want exit 1 mentioning %q", code, dlSess.out.Len(), dlSess.err.String(), wantURL)
+	}
+
+	// Usage error (missing platform) -> exit 2.
+	usageSess := &testSSHSession{pk: adminPK}
+	if code := s.cmdSync(usageSess, nil); code != 2 || !strings.Contains(usageSess.err.String(), "usage") {
+		t.Errorf("cmdSync(nil) = (%d, %q), want exit 2 usage", code, usageSess.err.String())
+	}
+
+	// Key not in any room -> refused.
+	strangerPK, _ := sessionKeyPair(t)
+	authSess := &testSSHSession{pk: strangerPK}
+	if code := s.cmdSync(authSess, []string{"linux/amd64"}); code == 0 || !strings.Contains(authSess.err.String(), "not in a room") {
+		t.Errorf("cmdSync(stranger) = (%d, %q), want non-zero not in a room", code, authSess.err.String())
 	}
 }

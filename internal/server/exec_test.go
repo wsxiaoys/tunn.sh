@@ -63,6 +63,44 @@ func verifyExecEd25519Signature(t *testing.T, pubKey ed25519.PublicKey, method, 
 	}
 }
 
+type capturedExecReq struct {
+	path string
+	ts   string
+	sig  string
+	xff  string
+	body []byte
+}
+
+func newCaptureExecUpstream(t *testing.T, reply string) (*httptest.Server, *atomic.Int32, func() capturedExecReq) {
+	t.Helper()
+	var mu sync.Mutex
+	var last capturedExecReq
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		last = capturedExecReq{
+			path: r.URL.Path,
+			ts:   r.Header.Get("X-Tunn-Timestamp"),
+			sig:  r.Header.Get("X-Tunn-Signature"),
+			xff:  r.Header.Get("X-Forwarded-For"),
+			body: body,
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, reply)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &hits, func() capturedExecReq {
+		mu.Lock()
+		defer mu.Unlock()
+		cp := last
+		cp.body = append([]byte(nil), last.body...)
+		return cp
+	}
+}
+
 func TestExecConfigValidation(t *testing.T) {
 	t.Parallel()
 	newCfg := func(upstreams map[string]ExecUpstreamSpec) Config {
@@ -105,16 +143,8 @@ func TestExecConfigValidation(t *testing.T) {
 	})
 
 	for _, badUser := range []string{
-		"",
-		"Ops",
-		"UPPER",
-		"has space",
-		"-leading",
-		"_leading",
-		"bad.dot",
-		"bad/slash",
-		"bad@at",
-		"bad:colon",
+		"", "Ops", "UPPER", "has space", "-leading", "_leading",
+		"bad.dot", "bad/slash", "bad@at", "bad:colon",
 	} {
 		t.Run("bad_user_"+badUser, func(t *testing.T) {
 			t.Parallel()
@@ -126,15 +156,9 @@ func TestExecConfigValidation(t *testing.T) {
 	}
 
 	for _, bad := range []string{
-		"",
-		"ftp://exec.example",
-		"not-a-url",
-		"https://",
-		"https://user:pass@exec.example",
-		"https://exec.example#frag",
-		"https://exec.example/prefix",
-		"https://exec.example?foo=bar",
-		"https://exec.example/?foo=bar",
+		"", "ftp://exec.example", "not-a-url", "https://",
+		"https://user:pass@exec.example", "https://exec.example#frag",
+		"https://exec.example/prefix", "https://exec.example?foo=bar", "https://exec.example/?foo=bar",
 	} {
 		t.Run("bad_url_"+bad, func(t *testing.T) {
 			t.Parallel()
@@ -150,31 +174,11 @@ func TestExecConfigValidation(t *testing.T) {
 		spec ExecUpstreamSpec
 		want string
 	}{
-		{
-			name: "unknown_cap",
-			spec: ExecUpstreamSpec{URL: "https://ops.example", Ticket: true, Caps: []string{"bogus"}},
-			want: "unknown cap",
-		},
-		{
-			name: "removed_relays_cap",
-			spec: ExecUpstreamSpec{URL: "https://ops.example", Ticket: true, Caps: []string{"relays"}},
-			want: "unknown cap",
-		},
-		{
-			name: "duplicate_cap",
-			spec: ExecUpstreamSpec{URL: "https://ops.example", Ticket: true, Caps: []string{ExecCapTouch, ExecCapTouch}},
-			want: "duplicate cap",
-		},
-		{
-			name: "caps_without_ticket",
-			spec: ExecUpstreamSpec{URL: "https://ops.example", Ticket: false, Caps: []string{ExecCapTouch}},
-			want: "caps require ticket",
-		},
-		{
-			name: "touch_and_amp_without_ticket",
-			spec: ExecUpstreamSpec{URL: "https://ops.example", Ticket: false, Caps: []string{ExecCapTouch, ExecCapAmp}},
-			want: "caps require ticket",
-		},
+		{"unknown_cap", ExecUpstreamSpec{URL: "https://ops.example", Ticket: true, Caps: []string{"bogus"}}, "unknown cap"},
+		{"removed_relays_cap", ExecUpstreamSpec{URL: "https://ops.example", Ticket: true, Caps: []string{"relays"}}, "unknown cap"},
+		{"duplicate_cap", ExecUpstreamSpec{URL: "https://ops.example", Ticket: true, Caps: []string{ExecCapTouch, ExecCapTouch}}, "duplicate cap"},
+		{"caps_without_ticket", ExecUpstreamSpec{URL: "https://ops.example", Ticket: false, Caps: []string{ExecCapTouch}}, "caps require ticket"},
+		{"touch_and_amp_without_ticket", ExecUpstreamSpec{URL: "https://ops.example", Ticket: false, Caps: []string{ExecCapTouch, ExecCapAmp}}, "caps require ticket"},
 	} {
 		t.Run("bad_spec_"+tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -230,19 +234,14 @@ func TestExecSSHUnconfiguredFallsThrough(t *testing.T) {
 	t.Parallel()
 	s, addr := startSSHTestServer(t)
 	sshSigner, sshKey := mintSigner(t)
-	if _, err := s.Mesh.Store.CreateRoom(sshKey); err != nil {
-		t.Fatal(err)
-	}
+	mustCreateRoom(t, s, sshKey)
 
 	// Unconfigured username falls through to normal room/command behavior instead of returning "not configured".
 	cl := dialSSHAs(t, addr, "ops", sshSigner)
-	out, errOut, code := runSSH(t, cl, "help")
-	if code != 0 || errOut != "" || !strings.Contains(out, "tunn.sh") {
+	if out, errOut, code := runSSH(t, cl, "help"); code != 0 || errOut != "" || !strings.Contains(out, "tunn.sh") {
 		t.Errorf("ops@ help when unconfigured = (%d, %q, %q), want normal help output", code, out, errOut)
 	}
-
-	out, errOut, code = runSSH(t, cl, "status")
-	if code != 2 || out != "" || !strings.Contains(errOut, `unknown command "status"`) {
+	if out, errOut, code := runSSH(t, cl, "status"); code != 2 || out != "" || !strings.Contains(errOut, `unknown command "status"`) {
 		t.Errorf("ops@ status when unconfigured = (%d, %q, %q), want exit 2 unknown command", code, out, errOut)
 	}
 }
@@ -250,109 +249,53 @@ func TestExecSSHUnconfiguredFallsThrough(t *testing.T) {
 func TestExecSSHMultiUpstream(t *testing.T) {
 	t.Parallel()
 
-	type capturedReq struct {
-		path string
-		ts   string
-		sig  string
-		body []byte
-	}
-	var mu sync.Mutex
-	var alphaReq, betaReq capturedReq
-	var alphaHits, betaHits atomic.Int32
-
-	alphaUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		alphaHits.Add(1)
-		body, _ := io.ReadAll(r.Body)
-		mu.Lock()
-		alphaReq = capturedReq{
-			path: r.URL.Path,
-			ts:   r.Header.Get("X-Tunn-Timestamp"),
-			sig:  r.Header.Get("X-Tunn-Signature"),
-			body: body,
-		}
-		mu.Unlock()
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "from alpha\n")
-	}))
-	t.Cleanup(alphaUpstream.Close)
-
-	betaUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		betaHits.Add(1)
-		body, _ := io.ReadAll(r.Body)
-		mu.Lock()
-		betaReq = capturedReq{
-			path: r.URL.Path,
-			ts:   r.Header.Get("X-Tunn-Timestamp"),
-			sig:  r.Header.Get("X-Tunn-Signature"),
-			body: body,
-		}
-		mu.Unlock()
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "from beta\n")
-	}))
-	t.Cleanup(betaUpstream.Close)
+	alphaSrv, alphaHits, alphaLast := newCaptureExecUpstream(t, "from alpha\n")
+	betaSrv, betaHits, betaLast := newCaptureExecUpstream(t, "from beta\n")
 
 	s := newSSHTestServer(t, Config{
 		ExecUpstreams: map[string]ExecUpstreamSpec{
-			"alpha": {URL: alphaUpstream.URL, Ticket: true, Caps: []string{ExecCapTouch}},
-			"beta":  {URL: betaUpstream.URL, Ticket: true, Caps: []string{ExecCapTouch}},
+			"alpha": {URL: alphaSrv.URL, Ticket: true, Caps: []string{ExecCapTouch}},
+			"beta":  {URL: betaSrv.URL, Ticket: true, Caps: []string{ExecCapTouch}},
 		},
 	})
 	hostPub := sshHostEd25519PublicKey(t, s)
 	addr := listenSSHTest(t, s, false).Addr().String()
 
 	sshSigner, sshKey := mintSigner(t)
-	room, err := s.Mesh.Store.CreateRoom(sshKey)
-	if err != nil {
-		t.Fatal(err)
-	}
+	room := mustCreateRoom(t, s, sshKey)
 
-	// alpha@ routes to alphaUpstream with user="alpha".
-	alphaCl := dialSSHAs(t, addr, "alpha", sshSigner)
-	out, errOut, code := runSSH(t, alphaCl, "run --one")
-	if code != 0 || out != "from alpha\n" || errOut != "" {
-		t.Fatalf("alpha@ = (%d, %q, %q), want (0, %q, \"\")", code, out, errOut, "from alpha\n")
-	}
-	if alphaHits.Load() != 1 || betaHits.Load() != 0 {
-		t.Fatalf("hits after alpha@ = (alpha=%d, beta=%d), want (1, 0)", alphaHits.Load(), betaHits.Load())
-	}
-	mu.Lock()
-	gotAlpha := alphaReq
-	mu.Unlock()
-	verifyExecEd25519Signature(t, hostPub, http.MethodPost, "/v1/exec", gotAlpha.ts, gotAlpha.body, gotAlpha.sig)
-	var alphaPayload execRequest
-	if err := json.Unmarshal(gotAlpha.body, &alphaPayload); err != nil {
-		t.Fatal(err)
-	}
-	if alphaPayload.User != "alpha" || alphaPayload.RoomID != room.ID || !strings.HasPrefix(alphaPayload.Ticket, "tk_") {
-		t.Errorf("alpha payload = %+v, want user=alpha room=%s ticket=tk_...", alphaPayload, room.ID)
-	}
-
-	// beta@ routes to betaUpstream with user="beta".
-	betaCl := dialSSHAs(t, addr, "beta", sshSigner)
-	out, errOut, code = runSSH(t, betaCl, "deploy")
-	if code != 0 || out != "from beta\n" || errOut != "" {
-		t.Fatalf("beta@ = (%d, %q, %q), want (0, %q, \"\")", code, out, errOut, "from beta\n")
-	}
-	if alphaHits.Load() != 1 || betaHits.Load() != 1 {
-		t.Fatalf("hits after beta@ = (alpha=%d, beta=%d), want (1, 1)", alphaHits.Load(), betaHits.Load())
-	}
-	mu.Lock()
-	gotBeta := betaReq
-	mu.Unlock()
-	verifyExecEd25519Signature(t, hostPub, http.MethodPost, "/v1/exec", gotBeta.ts, gotBeta.body, gotBeta.sig)
-	var betaPayload execRequest
-	if err := json.Unmarshal(gotBeta.body, &betaPayload); err != nil {
-		t.Fatal(err)
-	}
-	if betaPayload.User != "beta" || betaPayload.RoomID != room.ID || !strings.HasPrefix(betaPayload.Ticket, "tk_") {
-		t.Errorf("beta payload = %+v, want user=beta room=%s ticket=tk_...", betaPayload, room.ID)
+	for _, tc := range []struct {
+		user       string
+		cmd        string
+		wantOut    string
+		wantAlpha  int32
+		wantBeta   int32
+		getCapture func() capturedExecReq
+	}{
+		{"alpha", "run --one", "from alpha\n", 1, 0, alphaLast},
+		{"beta", "deploy", "from beta\n", 1, 1, betaLast},
+	} {
+		cl := dialSSHAs(t, addr, tc.user, sshSigner)
+		if out, errOut, code := runSSH(t, cl, tc.cmd); code != 0 || out != tc.wantOut || errOut != "" {
+			t.Fatalf("%s@ = (%d, %q, %q), want (0, %q, \"\")", tc.user, code, out, errOut, tc.wantOut)
+		}
+		if alphaHits.Load() != tc.wantAlpha || betaHits.Load() != tc.wantBeta {
+			t.Fatalf("hits after %s@ = (alpha=%d, beta=%d), want (%d, %d)", tc.user, alphaHits.Load(), betaHits.Load(), tc.wantAlpha, tc.wantBeta)
+		}
+		got := tc.getCapture()
+		verifyExecEd25519Signature(t, hostPub, http.MethodPost, "/v1/exec", got.ts, got.body, got.sig)
+		var payload execRequest
+		if err := json.Unmarshal(got.body, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.User != tc.user || payload.RoomID != room.ID || !strings.HasPrefix(payload.Ticket, "tk_") {
+			t.Errorf("%s payload = %+v, want user=%s room=%s ticket=tk_...", tc.user, payload, tc.user, room.ID)
+		}
 	}
 
 	// Unconfigured username gamma@ falls through to normal SSH behavior without hitting either upstream.
 	gammaCl := dialSSHAs(t, addr, "gamma", sshSigner)
-	out, errOut, code = runSSH(t, gammaCl, "help")
-	if code != 0 || errOut != "" || !strings.Contains(out, "tunn.sh") {
+	if out, errOut, code := runSSH(t, gammaCl, "help"); code != 0 || errOut != "" || !strings.Contains(out, "tunn.sh") {
 		t.Errorf("gamma@ help = (%d, %q, %q), want normal help output", code, out, errOut)
 	}
 	if alphaHits.Load() != 1 || betaHits.Load() != 1 {
@@ -369,14 +312,8 @@ func TestExecSSHConfigured(t *testing.T) {
 	var mode atomic.Value
 	mode.Store("ok")
 
-	var (
-		mu      sync.Mutex
-		gotPath string
-		gotTS   string
-		gotSig  string
-		gotXFF  string
-		gotBody []byte
-	)
+	var mu sync.Mutex
+	var got capturedExecReq
 	streamStarted := make(chan struct{}, 1)
 	streamCanceled := make(chan struct{}, 1)
 
@@ -384,11 +321,13 @@ func TestExecSSHConfigured(t *testing.T) {
 		hits.Add(1)
 		body, _ := io.ReadAll(r.Body)
 		mu.Lock()
-		gotPath = r.URL.Path
-		gotTS = r.Header.Get("X-Tunn-Timestamp")
-		gotSig = r.Header.Get("X-Tunn-Signature")
-		gotXFF = r.Header.Get("X-Forwarded-For")
-		gotBody = body
+		got = capturedExecReq{
+			path: r.URL.Path,
+			ts:   r.Header.Get("X-Tunn-Timestamp"),
+			sig:  r.Header.Get("X-Tunn-Signature"),
+			xff:  r.Header.Get("X-Forwarded-For"),
+			body: body,
+		}
 		mu.Unlock()
 
 		switch mode.Load().(string) {
@@ -440,6 +379,13 @@ func TestExecSSHConfigured(t *testing.T) {
 		}
 	}))
 	t.Cleanup(upstream.Close)
+	lastCapture := func() capturedExecReq {
+		mu.Lock()
+		defer mu.Unlock()
+		cp := got
+		cp.body = append([]byte(nil), got.body...)
+		return cp
+	}
 
 	s := newSSHTestServer(t, Config{
 		ExecUpstreams: map[string]ExecUpstreamSpec{
@@ -450,255 +396,183 @@ func TestExecSSHConfigured(t *testing.T) {
 	addr := listenSSHTest(t, s, false).Addr().String()
 
 	sshSigner, sshKey := mintSigner(t)
-	room, err := s.Mesh.Store.CreateRoom(sshKey)
-	if err != nil {
-		t.Fatal(err)
-	}
+	room := mustCreateRoom(t, s, sshKey)
 	enrolledSigner, enrolledKey := mintSigner(t)
-	if _, err := s.Mesh.EnrollDevice(room.ID, enrolledKey, "iphone"); err != nil {
-		t.Fatal(err)
-	}
+	mustEnrollDevice(t, s, room.ID, enrolledKey, "iphone")
 	nodeSigner, nodeKey := mintSigner(t)
-	if _, err := s.Mesh.AddNode(room.ID, nodeKey, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	mustAddNode(t, s, room.ID, nodeKey, "gpu")
 	unknownSigner, _ := mintSigner(t)
 
-	// Unknown key is refused before hitting upstream.
-	{
-		cl := dialSSHAs(t, addr, testUser, unknownSigner)
-		out, errOut, code := runSSH(t, cl, "status")
-		if code != 1 || out != "" || !strings.Contains(errOut, "create a room") {
-			t.Errorf("unknown key exec = (%d, %q, %q), want exit 1 create a room", code, out, errOut)
+	// Unknown and node-only keys are refused before hitting upstream.
+	for _, tc := range []struct {
+		name    string
+		signer  gossh.Signer
+		wantErr string
+	}{
+		{"unknown key", unknownSigner, "create a room"},
+		{"node key", nodeSigner, "device key"},
+	} {
+		cl := dialSSHAs(t, addr, testUser, tc.signer)
+		if out, errOut, code := runSSH(t, cl, "status"); code != 1 || out != "" || !strings.Contains(errOut, tc.wantErr) {
+			t.Errorf("%s exec = (%d, %q, %q), want exit 1 containing %q", tc.name, code, out, errOut, tc.wantErr)
 		}
 		if hits.Load() != 0 {
-			t.Errorf("unknown key hit upstream (%d times)", hits.Load())
-		}
-	}
-
-	// Node-only key is refused before hitting upstream.
-	{
-		cl := dialSSHAs(t, addr, testUser, nodeSigner)
-		out, errOut, code := runSSH(t, cl, "status")
-		if code != 1 || out != "" || !strings.Contains(errOut, "device key") {
-			t.Errorf("node key exec = (%d, %q, %q), want exit 1 device key", code, out, errOut)
-		}
-		if hits.Load() != 0 {
-			t.Errorf("node key hit upstream (%d times)", hits.Load())
+			t.Errorf("%s hit upstream (%d times)", tc.name, hits.Load())
 		}
 	}
 
 	// Enrolled device is allowed to invoke exec upstream.
-	{
-		mode.Store("ok")
-		cl := dialSSHAs(t, addr, testUser, enrolledSigner)
-		out, errOut, code := runSSH(t, cl, "status")
-		if code != 0 || out != "exec stdout\n" || errOut != "" {
-			t.Errorf("enrolled device exec = (%d, %q, %q), want (0, %q, \"\")", code, out, errOut, "exec stdout\n")
-		}
+	mode.Store("ok")
+	if out, errOut, code := runSSH(t, dialSSHAs(t, addr, testUser, enrolledSigner), "status"); code != 0 || out != "exec stdout\n" || errOut != "" {
+		t.Errorf("enrolled device exec = (%d, %q, %q), want (0, %q, \"\")", code, out, errOut, "exec stdout\n")
 	}
 
 	cl := dialSSHAs(t, addr, testUser, sshSigner)
 
 	// 200 OK with args: verify Ed25519 signature, headers, and JSON body.
-	{
-		mode.Store("ok")
-		out, errOut, code := runSSH(t, cl, "launch --size large")
-		if code != 0 || out != "exec stdout\n" || errOut != "" {
-			t.Fatalf("exec 200 = (%d, %q, %q), want (0, %q, \"\")", code, out, errOut, "exec stdout\n")
-		}
-		mu.Lock()
-		path, ts, sig, xff, body := gotPath, gotTS, gotSig, gotXFF, append([]byte(nil), gotBody...)
-		mu.Unlock()
-		if path != "/v1/exec" {
-			t.Errorf("path = %q, want /v1/exec", path)
-		}
-		tsInt, err := strconv.ParseInt(ts, 10, 64)
-		if err != nil {
-			t.Fatalf("X-Tunn-Timestamp = %q: %v", ts, err)
-		}
-		if diff := time.Now().Unix() - tsInt; diff < -10 || diff > 10 {
-			t.Errorf("X-Tunn-Timestamp %d too far from now", tsInt)
-		}
-		verifyExecEd25519Signature(t, hostPub, http.MethodPost, "/v1/exec", ts, body, sig)
+	mode.Store("ok")
+	if out, errOut, code := runSSH(t, cl, "launch --size large"); code != 0 || out != "exec stdout\n" || errOut != "" {
+		t.Fatalf("exec 200 = (%d, %q, %q), want (0, %q, \"\")", code, out, errOut, "exec stdout\n")
+	}
+	req := lastCapture()
+	if req.path != "/v1/exec" {
+		t.Errorf("path = %q, want /v1/exec", req.path)
+	}
+	tsInt, err := strconv.ParseInt(req.ts, 10, 64)
+	if err != nil {
+		t.Fatalf("X-Tunn-Timestamp = %q: %v", req.ts, err)
+	}
+	if diff := time.Now().Unix() - tsInt; diff < -10 || diff > 10 {
+		t.Errorf("X-Tunn-Timestamp %d too far from now", tsInt)
+	}
+	verifyExecEd25519Signature(t, hostPub, http.MethodPost, "/v1/exec", req.ts, req.body, req.sig)
 
-		var payload map[string]any
-		if err := json.Unmarshal(body, &payload); err != nil {
-			t.Fatalf("unmarshal body %q: %v", string(body), err)
-		}
-		if len(payload) != 4 {
-			t.Errorf("payload keys = %v, want exactly user, room_id, ticket, args", payload)
-		}
-		if payload["user"] != testUser {
-			t.Errorf("user = %v, want %q", payload["user"], testUser)
-		}
-		if payload["room_id"] != room.ID {
-			t.Errorf("room_id = %v, want %q", payload["room_id"], room.ID)
-		}
-		if tk, _ := payload["ticket"].(string); !strings.HasPrefix(tk, "tk_") {
-			t.Errorf("ticket = %q, want tk_ prefix", tk)
-		}
-		if xff != "127.0.0.1" {
-			t.Errorf("X-Forwarded-For = %q, want 127.0.0.1", xff)
-		}
-		var typed struct {
-			Args []string `json:"args"`
-		}
-		if err := json.Unmarshal(body, &typed); err != nil {
-			t.Fatal(err)
-		}
-		wantArgs := []string{"launch", "--size", "large"}
-		if strings.Join(typed.Args, "\x00") != strings.Join(wantArgs, "\x00") {
-			t.Errorf("args = %#v, want %#v", typed.Args, wantArgs)
-		}
+	var payload map[string]any
+	if err := json.Unmarshal(req.body, &payload); err != nil {
+		t.Fatalf("unmarshal body %q: %v", string(req.body), err)
+	}
+	if len(payload) != 4 || payload["user"] != testUser || payload["room_id"] != room.ID {
+		t.Errorf("payload = %v, want exact keys user=%q room_id=%q ticket args", payload, testUser, room.ID)
+	}
+	if tk, _ := payload["ticket"].(string); !strings.HasPrefix(tk, "tk_") {
+		t.Errorf("ticket = %q, want tk_ prefix", tk)
+	}
+	if req.xff != "127.0.0.1" {
+		t.Errorf("X-Forwarded-For = %q, want 127.0.0.1", req.xff)
+	}
+	var typed struct {
+		Args []string `json:"args"`
+	}
+	if err := json.Unmarshal(req.body, &typed); err != nil {
+		t.Fatal(err)
+	}
+	wantArgs := []string{"launch", "--size", "large"}
+	if strings.Join(typed.Args, "\x00") != strings.Join(wantArgs, "\x00") {
+		t.Errorf("args = %#v, want %#v", typed.Args, wantArgs)
 	}
 
 	// Empty args marshal as [] rather than null.
-	{
-		mode.Store("ok")
-		_, _, code := runSSH(t, cl, "")
-		if code != 0 {
-			t.Fatalf("exec (empty args) code = %d, want 0", code)
-		}
-		mu.Lock()
-		body := string(gotBody)
-		mu.Unlock()
-		if !strings.Contains(body, `"args":[]`) {
-			t.Errorf("empty args body = %s, want \"args\":[]", body)
-		}
+	mode.Store("ok")
+	if _, _, code := runSSH(t, cl, ""); code != 0 {
+		t.Fatalf("exec (empty args) code = %d, want 0", code)
+	}
+	if body := string(lastCapture().body); !strings.Contains(body, `"args":[]`) {
+		t.Errorf("empty args body = %s, want \"args\":[]", body)
 	}
 
-	// 200 OK with X-Exit-Code trailer overrides exit code.
-	{
-		mode.Store("ok-trailer")
-		out, errOut, code := runSSH(t, cl, "check")
-		if code != 3 || out != "partial stdout\n" || errOut != "" {
-			t.Errorf("exec 200 trailer = (%d, %q, %q), want (3, %q, \"\")", code, out, errOut, "partial stdout\n")
-		}
-	}
-
-	// 400 Bad Request -> stderr, exit 2.
-	{
-		mode.Store("bad-request")
-		out, errOut, code := runSSH(t, cl, "--bogus")
-		if code != 2 || out != "" || errOut != "bad args\n" {
-			t.Errorf("exec 400 = (%d, %q, %q), want (2, \"\", %q)", code, out, errOut, "bad args\n")
-		}
-	}
-
-	// 402 Payment Required -> stderr, exit 1.
-	{
-		mode.Store("payment-required")
-		out, errOut, code := runSSH(t, cl, "launch")
-		if code != 1 || out != "" || errOut != "payment required\n" {
-			t.Errorf("exec 402 = (%d, %q, %q), want (1, \"\", %q)", code, out, errOut, "payment required\n")
-		}
-	}
-
-	// 500 Internal Server Error -> stderr, exit 1.
-	{
-		mode.Store("internal-error")
-		out, errOut, code := runSSH(t, cl, "status")
-		if code != 1 || out != "" || errOut != "upstream exploded\n" {
-			t.Errorf("exec 500 = (%d, %q, %q), want (1, \"\", %q)", code, out, errOut, "upstream exploded\n")
+	// Upstream HTTP status codes and X-Exit-Code trailer mapping.
+	for _, tc := range []struct {
+		mode     string
+		cmd      string
+		wantCode int
+		wantOut  string
+		wantErr  string
+	}{
+		{"ok-trailer", "check", 3, "partial stdout\n", ""},
+		{"bad-request", "--bogus", 2, "", "bad args\n"},
+		{"payment-required", "launch", 1, "", "payment required\n"},
+		{"internal-error", "status", 1, "", "upstream exploded\n"},
+	} {
+		mode.Store(tc.mode)
+		if out, errOut, code := runSSH(t, cl, tc.cmd); code != tc.wantCode || out != tc.wantOut || errOut != tc.wantErr {
+			t.Errorf("exec %s = (%d, %q, %q), want (%d, %q, %q)", tc.mode, code, out, errOut, tc.wantCode, tc.wantOut, tc.wantErr)
 		}
 	}
 
 	// 200 OK truncated mid-stream -> exit 1 with generic error, no upstream URL leak.
-	{
-		mode.Store("mid-stream-eof")
-		out, errOut, code := runSSH(t, cl, "logs")
-		if code != 1 || out != "partial" || !strings.Contains(errOut, testUser+" stream interrupted") {
-			t.Errorf("exec mid-stream EOF = (%d, %q, %q), want (1, %q, stderr containing %q)", code, out, errOut, "partial", testUser+" stream interrupted")
-		}
-		if strings.Contains(errOut, upstream.URL) {
-			t.Errorf("mid-stream EOF stderr leaked upstream URL: %q", errOut)
-		}
+	mode.Store("mid-stream-eof")
+	if out, errOut, code := runSSH(t, cl, "logs"); code != 1 || out != "partial" || !strings.Contains(errOut, testUser+" stream interrupted") {
+		t.Errorf("exec mid-stream EOF = (%d, %q, %q), want (1, %q, stderr containing %q)", code, out, errOut, "partial", testUser+" stream interrupted")
+	} else if strings.Contains(errOut, upstream.URL) {
+		t.Errorf("mid-stream EOF stderr leaked upstream URL: %q", errOut)
 	}
 
 	// Client closing SSH session cancels the upstream HTTP request.
-	{
-		mode.Store("block-until-cancel")
-		cancelCl := dialSSHAs(t, addr, testUser, sshSigner)
-		sess, err := cancelCl.NewSession()
-		if err != nil {
-			t.Fatal(err)
-		}
-		stdout, err := sess.StdoutPipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := sess.Start("follow"); err != nil {
-			t.Fatal(err)
-		}
-		buf := make([]byte, len("started\n"))
-		if _, err := io.ReadFull(stdout, buf); err != nil {
-			t.Fatalf("read initial stream chunk: %v", err)
-		}
-		select {
-		case <-streamStarted:
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for upstream stream to start")
-		}
-		_ = sess.Close()
-		_ = cancelCl.Close()
-		select {
-		case <-streamCanceled:
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for upstream request cancellation")
-		}
+	mode.Store("block-until-cancel")
+	cancelCl := dialSSHAs(t, addr, testUser, sshSigner)
+	sess, err := cancelCl.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := sess.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Start("follow"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(stdout, make([]byte, len("started\n"))); err != nil {
+		t.Fatalf("read initial stream chunk: %v", err)
+	}
+	select {
+	case <-streamStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for upstream stream to start")
+	}
+	_ = sess.Close()
+	_ = cancelCl.Close()
+	select {
+	case <-streamCanceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for upstream request cancellation")
 	}
 
 	// Trailing slash in ExecUpstreams still posts to /v1/exec with valid Ed25519 signature.
-	{
-		mode.Store("ok")
-		sSlash := newSSHTestServer(t, Config{
-			ExecUpstreams: map[string]ExecUpstreamSpec{
-				testUser: {URL: upstream.URL + "/", Ticket: true, Caps: []string{ExecCapTouch}},
-			},
-		})
-		slashPub := sshHostEd25519PublicKey(t, sSlash)
-		addrSlash := listenSSHTest(t, sSlash, false).Addr().String()
-		slashSigner, slashKey := mintSigner(t)
-		if _, err := sSlash.Mesh.Store.CreateRoom(slashKey); err != nil {
-			t.Fatal(err)
-		}
-		clSlash := dialSSHAs(t, addrSlash, testUser, slashSigner)
-		out, errOut, code := runSSH(t, clSlash, "status")
-		if code != 0 || out != "exec stdout\n" || errOut != "" {
-			t.Fatalf("exec with trailing slash = (%d, %q, %q), want (0, %q, \"\")", code, out, errOut, "exec stdout\n")
-		}
-		mu.Lock()
-		path, ts, sig, body := gotPath, gotTS, gotSig, append([]byte(nil), gotBody...)
-		mu.Unlock()
-		if path != "/v1/exec" {
-			t.Errorf("trailing slash path = %q, want /v1/exec", path)
-		}
-		verifyExecEd25519Signature(t, slashPub, http.MethodPost, "/v1/exec", ts, body, sig)
+	mode.Store("ok")
+	sSlash := newSSHTestServer(t, Config{
+		ExecUpstreams: map[string]ExecUpstreamSpec{
+			testUser: {URL: upstream.URL + "/", Ticket: true, Caps: []string{ExecCapTouch}},
+		},
+	})
+	slashPub := sshHostEd25519PublicKey(t, sSlash)
+	addrSlash := listenSSHTest(t, sSlash, false).Addr().String()
+	slashSigner, slashKey := mintSigner(t)
+	mustCreateRoom(t, sSlash, slashKey)
+	if out, errOut, code := runSSH(t, dialSSHAs(t, addrSlash, testUser, slashSigner), "status"); code != 0 || out != "exec stdout\n" || errOut != "" {
+		t.Fatalf("exec with trailing slash = (%d, %q, %q), want (0, %q, \"\")", code, out, errOut, "exec stdout\n")
 	}
+	slashReq := lastCapture()
+	if slashReq.path != "/v1/exec" {
+		t.Errorf("trailing slash path = %q, want /v1/exec", slashReq.path)
+	}
+	verifyExecEd25519Signature(t, slashPub, http.MethodPost, "/v1/exec", slashReq.ts, slashReq.body, slashReq.sig)
 
 	// Missing execSigner fails closed without contacting upstream.
-	{
-		sNoKey := newSSHTestServer(t, Config{
-			ExecUpstreams: map[string]ExecUpstreamSpec{
-				testUser: {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}},
-			},
-		})
-		sNoKey.execSigner = nil
-		addrNoKey := listenSSHTest(t, sNoKey, false).Addr().String()
-		noKeySigner, noKeyPub := mintSigner(t)
-		if _, err := sNoKey.Mesh.Store.CreateRoom(noKeyPub); err != nil {
-			t.Fatal(err)
-		}
-		beforeHits := hits.Load()
-		clNoKey := dialSSHAs(t, addrNoKey, testUser, noKeySigner)
-		out, errOut, code := runSSH(t, clNoKey, "status")
-		if code != 1 || out != "" || !strings.Contains(errOut, testUser+" service unavailable") {
-			t.Errorf("exec without signer = (%d, %q, %q), want (1, \"\", stderr containing %q)", code, out, errOut, testUser+" service unavailable")
-		}
-		if hits.Load() != beforeHits {
-			t.Errorf("exec without signer contacted upstream (%d -> %d)", beforeHits, hits.Load())
-		}
+	sNoKey := newSSHTestServer(t, Config{
+		ExecUpstreams: map[string]ExecUpstreamSpec{
+			testUser: {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}},
+		},
+	})
+	sNoKey.execSigner = nil
+	addrNoKey := listenSSHTest(t, sNoKey, false).Addr().String()
+	noKeySigner, noKeyPub := mintSigner(t)
+	mustCreateRoom(t, sNoKey, noKeyPub)
+	beforeHits := hits.Load()
+	if out, errOut, code := runSSH(t, dialSSHAs(t, addrNoKey, testUser, noKeySigner), "status"); code != 1 || out != "" || !strings.Contains(errOut, testUser+" service unavailable") {
+		t.Errorf("exec without signer = (%d, %q, %q), want (1, \"\", stderr containing %q)", code, out, errOut, testUser+" service unavailable")
+	}
+	if hits.Load() != beforeHits {
+		t.Errorf("exec without signer contacted upstream (%d -> %d)", beforeHits, hits.Load())
 	}
 }
 
@@ -716,12 +590,8 @@ func TestExecSSHTransportError(t *testing.T) {
 	addr := listenSSHTest(t, s, false).Addr().String()
 
 	sshSigner, sshKey := mintSigner(t)
-	if _, err := s.Mesh.Store.CreateRoom(sshKey); err != nil {
-		t.Fatal(err)
-	}
-	cl := dialSSHAs(t, addr, "ops", sshSigner)
-
-	out, errOut, code := runSSH(t, cl, "status")
+	mustCreateRoom(t, s, sshKey)
+	out, errOut, code := runSSH(t, dialSSHAs(t, addr, "ops", sshSigner), "status")
 	if code != 1 || out != "" || !strings.Contains(errOut, "ops service unavailable") {
 		t.Fatalf("exec transport error = (%d, %q, %q), want exit 1 with ops service unavailable", code, out, errOut)
 	}
@@ -733,80 +603,49 @@ func TestExecSSHTransportError(t *testing.T) {
 func TestExecSSHTicketPermission(t *testing.T) {
 	t.Parallel()
 
-	var (
-		mu         sync.Mutex
-		gotReq     execRequest
-		gotRawBody []byte
-	)
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		var parsed execRequest
-		_ = json.Unmarshal(body, &parsed)
-		mu.Lock()
-		gotReq = parsed
-		gotRawBody = body
-		mu.Unlock()
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "ok\n")
-	}))
-	t.Cleanup(upstream.Close)
+	upstream, _, lastCapture := newCaptureExecUpstream(t, "ok\n")
 
-	t.Run("ticket_false_skips_mint_and_sends_empty", func(t *testing.T) {
-		s := newSSHTestServer(t, Config{
-			ExecUpstreams: map[string]ExecUpstreamSpec{
-				"cmd": {URL: upstream.URL, Ticket: false},
-			},
+	for _, tc := range []struct {
+		name           string
+		user           string
+		ticket         bool
+		clearTicketKey bool
+	}{
+		{"ticket_false_skips_mint_and_sends_empty", "cmd", false, true},
+		{"ticket_true_mints_non_empty_ticket", "ops", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSSHTestServer(t, Config{
+				ExecUpstreams: map[string]ExecUpstreamSpec{
+					tc.user: {URL: upstream.URL, Ticket: tc.ticket},
+				},
+			})
+			if tc.clearTicketKey {
+				s.ticketKey = nil
+			}
+			addr := listenSSHTest(t, s, false).Addr().String()
+			sshSigner, sshKey := mintSigner(t)
+			room := mustCreateRoom(t, s, sshKey)
+			if out, errOut, code := runSSH(t, dialSSHAs(t, addr, tc.user, sshSigner), "status"); code != 0 || out != "ok\n" || errOut != "" {
+				t.Fatalf("%s status = (%d, %q, %q), want (0, %q, \"\")", tc.user, code, out, errOut, "ok\n")
+			}
+			raw := lastCapture().body
+			var req execRequest
+			if err := json.Unmarshal(raw, &req); err != nil {
+				t.Fatal(err)
+			}
+			if tc.ticket {
+				if !strings.HasPrefix(req.Ticket, "tk_") {
+					t.Errorf("Ticket = %q, want tk_ prefix", req.Ticket)
+				}
+			} else if req.Ticket != "" {
+				t.Errorf("Ticket = %q, want empty (raw body: %s)", req.Ticket, string(raw))
+			}
+			if req.User != tc.user || req.RoomID != room.ID {
+				t.Errorf("req = %+v, want User=%s RoomID=%s", req, tc.user, room.ID)
+			}
 		})
-		// Clear ticketKey so any attempt to mint a ticket would fail deterministically.
-		s.ticketKey = nil
-		addr := listenSSHTest(t, s, false).Addr().String()
-
-		sshSigner, sshKey := mintSigner(t)
-		room, err := s.Mesh.Store.CreateRoom(sshKey)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cl := dialSSHAs(t, addr, "cmd", sshSigner)
-		out, errOut, code := runSSH(t, cl, "status")
-		if code != 0 || out != "ok\n" || errOut != "" {
-			t.Fatalf("cmd status with Ticket=false and nil ticketKey = (%d, %q, %q), want (0, %q, \"\")", code, out, errOut, "ok\n")
-		}
-		mu.Lock()
-		req := gotReq
-		raw := string(gotRawBody)
-		mu.Unlock()
-		if req.Ticket != "" {
-			t.Errorf("Ticket = %q, want empty (raw body: %s)", req.Ticket, raw)
-		}
-		if req.User != "cmd" || req.RoomID != room.ID {
-			t.Errorf("req = %+v, want User=cmd RoomID=%s", req, room.ID)
-		}
-	})
-
-	t.Run("ticket_true_mints_non_empty_ticket", func(t *testing.T) {
-		s := newSSHTestServer(t, Config{
-			ExecUpstreams: map[string]ExecUpstreamSpec{
-				"ops": {URL: upstream.URL, Ticket: true},
-			},
-		})
-		addr := listenSSHTest(t, s, false).Addr().String()
-
-		sshSigner, sshKey := mintSigner(t)
-		if _, err := s.Mesh.Store.CreateRoom(sshKey); err != nil {
-			t.Fatal(err)
-		}
-		cl := dialSSHAs(t, addr, "ops", sshSigner)
-		out, errOut, code := runSSH(t, cl, "status")
-		if code != 0 || out != "ok\n" || errOut != "" {
-			t.Fatalf("ops status with Ticket=true = (%d, %q, %q), want (0, %q, \"\")", code, out, errOut, "ok\n")
-		}
-		mu.Lock()
-		req := gotReq
-		mu.Unlock()
-		if !strings.HasPrefix(req.Ticket, "tk_") {
-			t.Errorf("Ticket = %q, want tk_ prefix", req.Ticket)
-		}
-	})
+	}
 }
 
 func TestExecHTTPClientEnablesHTTP2(t *testing.T) {
@@ -831,8 +670,7 @@ func TestExecHTTPClientEnablesHTTP2(t *testing.T) {
 
 	trClone := tr.Clone()
 	trClone.TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
-	h2Client := &http.Client{Transport: trClone}
-	resp, err := h2Client.Get(srv.URL)
+	resp, err := (&http.Client{Transport: trClone}).Get(srv.URL)
 	if err != nil {
 		t.Fatalf("HTTP/2 GET failed: %v", err)
 	}
