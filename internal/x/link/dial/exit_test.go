@@ -515,7 +515,7 @@ func startFakeExitGeneveRelay(t *testing.T, targetKey ed25519.PrivateKey, wantTo
 						_, _ = pc.WriteTo(link.EncodeGeneveBindChallenge(vni, nonce), addr)
 					}
 				case link.GeneveBindAnswer:
-					if got, ok := link.DecodeGeneveBindAnswer(payload); ok && got == nonce {
+					if got, _, ok := link.DecodeGeneveBindAnswer(payload); ok && got == nonce {
 						_, _ = pc.WriteTo(link.EncodeGeneveBindAck(vni), addr)
 					}
 				}

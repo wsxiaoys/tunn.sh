@@ -189,3 +189,83 @@ func TestBindRelayShutdownAbortsInFlight(t *testing.T) {
 		t.Fatal("bindRelay did not abort on shutdown promptly")
 	}
 }
+
+// TestBindRelayCtxMultiCandidateDoesNotSelfUnbind proves that when multiple
+// relay candidates in bindRelayCtx reach the same relay VNI (e.g. LAN + WAN
+// hairpin), the second candidate completing Bind does NOT send GeneveUnbind
+// and destroy the winning VNI slot.
+func TestBindRelayCtxMultiCandidateDoesNotSelfUnbind(t *testing.T) {
+	t.Parallel()
+	dlB := startListener(t, hostKey(t), StunConfig{Primary: "off"})
+
+	const vni = uint32(0x667788)
+	const bindTok = "target-multi-cand"
+
+	unbinds := make(chan string, 8)
+	var fixedNonce [link.GeneveNonceLen]byte
+	copy(fixedNonce[:], []byte("fedcba9876543210"))
+
+	startFakeRelay := func() int {
+		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = pc.Close() })
+		go func() {
+			buf := make([]byte, 2048)
+			for {
+				n, from, err := pc.ReadFromUDP(buf)
+				if err != nil {
+					return
+				}
+				proto, pktVNI, ok := link.ParseGeneveHeader(buf[:n])
+				if !ok || proto != link.GeneveProtoControl || pktVNI != vni {
+					continue
+				}
+				payload := buf[link.GeneveHeaderLen:n]
+				if len(payload) == 0 {
+					continue
+				}
+				switch payload[0] {
+				case link.GeneveBindReq:
+					if chal := link.EncodeGeneveBindChallenge(vni, fixedNonce); chal != nil {
+						_, _ = pc.WriteToUDP(chal, from)
+					}
+				case link.GeneveBindAnswer:
+					if ack := link.EncodeGeneveBindAck(vni); ack != nil {
+						_, _ = pc.WriteToUDP(ack, from)
+					}
+				case link.GeneveUnbind:
+					if tok, ok := link.DecodeGeneveUnbind(payload); ok {
+						select {
+						case unbinds <- tok:
+						default:
+						}
+					}
+				}
+			}
+		}()
+		return pc.LocalAddr().(*net.UDPAddr).Port
+	}
+
+	port1 := startFakeRelay()
+	port2 := startFakeRelay()
+
+	dlB.bindRelay(link.RelayControl{
+		Role:           "target",
+		VNI:            vni,
+		Token:          bindTok,
+		PunchToken:     "target-punch",
+		BindLifetimeMs: 5000,
+		RelayCands: []link.Candidate{
+			{Type: "host", Host: "127.0.0.1", Port: port1},
+			{Type: "host", Host: "127.0.0.1", Port: port2},
+		},
+	})
+
+	select {
+	case tok := <-unbinds:
+		t.Fatalf("bindRelayCtx emitted unexpected GeneveUnbind(%q) for sibling candidate", tok)
+	case <-time.After(150 * time.Millisecond):
+	}
+}

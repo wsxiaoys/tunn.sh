@@ -1,10 +1,15 @@
 package interedge
 
 import (
+	"bufio"
+	"context"
 	"errors"
 	"net"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/hashicorp/yamux"
 )
 
 // A peer whose very first dial fails must still be prunable: Session records
@@ -21,12 +26,12 @@ func TestPoolPrunesPeerWhoseFirstDialFailed(t *testing.T) {
 	dead := freeAddr(t) // nothing listens: the first dial fails
 	p := NewPool("a")
 	defer p.Close()
-	if _, err := p.Session(dead); err == nil || errors.Is(err, ErrBackoff) {
+	if _, err := p.Session(context.Background(), dead); err == nil || errors.Is(err, ErrBackoff) {
 		t.Fatalf("first dial to a dead address: err = %v; want a dial error", err)
 	}
 
 	backing := freeAddr(t) // a second dead peer, still in backoff at prune time
-	if _, err := p.Session(backing); err == nil || errors.Is(err, ErrBackoff) {
+	if _, err := p.Session(context.Background(), backing); err == nil || errors.Is(err, ErrBackoff) {
 		t.Fatalf("first dial to a dead address: err = %v; want a dial error", err)
 	}
 
@@ -88,7 +93,7 @@ func TestPoolHungDialDoesNotBlockHealthyPeer(t *testing.T) {
 	dialDone := make(chan struct{})
 	go func() {
 		defer close(dialDone)
-		_, _ = p.Session(hungLn.Addr().String())
+		_, _ = p.Session(context.Background(), hungLn.Addr().String())
 	}()
 
 	var hungConn net.Conn
@@ -110,7 +115,7 @@ func TestPoolHungDialDoesNotBlockHealthyPeer(t *testing.T) {
 	}
 	ch := make(chan res, 1)
 	go func() {
-		s, err := p.Session(healthy.Addr().String())
+		s, err := p.Session(context.Background(), healthy.Addr().String())
 		ch <- res{s, err}
 	}()
 
@@ -124,5 +129,185 @@ func TestPoolHungDialDoesNotBlockHealthyPeer(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("Session(healthy) blocked on hung dial to peer A")
+	}
+}
+
+func TestPoolSessionHonorsCallerContextCancel(t *testing.T) {
+	t.Parallel()
+	hungLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hungLn.Close()
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		if c, err := hungLn.Accept(); err == nil {
+			accepted <- c
+		}
+	}()
+
+	p := NewPool("a")
+	defer p.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = p.Session(ctx, hungLn.Addr().String())
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Session with short ctx: err = %v, want context.DeadlineExceeded", err)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("Session took %v after ctx deadline, want < 1s", d)
+	}
+
+	select {
+	case c := <-accepted:
+		_ = c.Close()
+	case <-time.After(time.Second):
+	}
+}
+
+func TestPoolCloseDoesNotBlockBehindStuckDial(t *testing.T) {
+	t.Parallel()
+	hungLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hungLn.Close()
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		if c, err := hungLn.Accept(); err == nil {
+			accepted <- c
+		}
+	}()
+
+	p := NewPool("a")
+	dialErr := make(chan error, 1)
+	go func() {
+		_, err := p.Session(context.Background(), hungLn.Addr().String())
+		dialErr <- err
+	}()
+
+	var hungConn net.Conn
+	select {
+	case hungConn = <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for pool to connect to hung peer")
+	}
+	defer hungConn.Close()
+
+	closeDone := make(chan struct{})
+	start := time.Now()
+	go func() {
+		p.Close()
+		close(closeDone)
+	}()
+
+	select {
+	case <-closeDone:
+		if d := time.Since(start); d > time.Second {
+			t.Fatalf("Pool.Close blocked %v behind stuck dial, want < 1s", d)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Pool.Close blocked behind stuck dial")
+	}
+
+	select {
+	case err := <-dialErr:
+		if err == nil {
+			t.Fatal("Session succeeded after Pool.Close, want error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight Session did not unblock after Pool.Close")
+	}
+}
+
+func TestPoolCloseRacesWithRunDialDoesNotLeakSession(t *testing.T) {
+	t.Parallel()
+	// Stress the TOCTOU window where runDial finishes dialing just as Pool.Close
+	// marks peers closed. Every completed session must be closed and never
+	// stored on pr.sess after Pool.Close returns.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var srvMu sync.Mutex
+	var srvSessions []*yamux.Session
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				r := bufio.NewReaderSize(c, maxHello)
+				if _, err := readHello(r); err != nil {
+					_ = c.Close()
+					return
+				}
+				if err := writeHello(c, hello{Version: Version, Edge: "b"}); err != nil {
+					_ = c.Close()
+					return
+				}
+				sess, err := yamux.Server(bufConn{Conn: c, r: r}, yamuxConfig())
+				if err != nil {
+					_ = c.Close()
+					return
+				}
+				srvMu.Lock()
+				srvSessions = append(srvSessions, sess)
+				srvMu.Unlock()
+			}(c)
+		}
+	}()
+	t.Cleanup(func() {
+		srvMu.Lock()
+		for _, s := range srvSessions {
+			_ = s.Close()
+		}
+		srvMu.Unlock()
+	})
+
+	addr := ln.Addr().String()
+	for i := 0; i < 40; i++ {
+		p := NewPool("a")
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = p.Session(context.Background(), addr)
+		}()
+		// Close immediately to race with runDial across TCP connect, hello, and pr.mu lock.
+		p.Close()
+		wg.Wait()
+
+		// Wait for any in-flight runDial goroutine to finish, then assert no live
+		// session remains stored in p.peers.
+		p.mu.Lock()
+		pr := p.peers[addr]
+		p.mu.Unlock()
+		if pr != nil {
+			pr.mu.Lock()
+			call := pr.dialing
+			pr.mu.Unlock()
+			if call != nil {
+				<-call.done
+			}
+			pr.mu.Lock()
+			sess := pr.sess
+			closed := pr.closed
+			pr.mu.Unlock()
+			if !closed {
+				t.Fatalf("iter %d: peer not marked closed after Pool.Close", i)
+			}
+			if sess != nil && !sess.IsClosed() {
+				_ = sess.Close()
+				t.Fatalf("iter %d: Pool.Close leaked live session on peer after runDial race", i)
+			}
+		}
 	}
 }

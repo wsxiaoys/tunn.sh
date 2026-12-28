@@ -676,6 +676,14 @@ func (u *udpTransport) bindGeneve(ctx context.Context, relayAddr *net.UDPAddr, v
 	return b.BindCancel(ctx, relayAddr, vni, token, false)
 }
 
+// unbindGeneve sends a best-effort GeneveUnbind control datagram to relayAddr
+// so the relay immediately releases its VNI forwarding slot.
+func (u *udpTransport) unbindGeneve(relayAddr *net.UDPAddr, vni uint32, token string) {
+	if b := u.geneveBindClient(); b != nil {
+		b.Unbind(relayAddr, vni, token)
+	}
+}
+
 // dialRelayQUIC opens one end-to-end QUIC connection to target B over the
 // virtual Geneve PacketConn (relayTr), addressing R on the negotiated VNI.
 func (u *udpTransport) dialRelayQUIC(ctx context.Context, addr geneve.Addr, tlsx *tls.Config, qc *quic.Config, allow0RTT bool) (*quic.Conn, error) {

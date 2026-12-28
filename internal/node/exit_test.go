@@ -364,18 +364,42 @@ func TestExitUsesInRoomPeerRelayWithoutCentralRelay(t *testing.T) {
 
 	// 2. Server (listener/ALPN): dialing DirectALPNExit over Geneve peer-relay
 	// with a valid punch token succeeds (external relays use this path), while
-	// an invalid punch token is refused.
+	// an invalid punch token is refused. Arm a fresh VNI because ec.Close() above
+	// sent GeneveUnbind to release the first VNI immediately.
+	const (
+		vni2         uint32 = 43
+		callerToken2        = "caller-bind-token-43"
+		targetToken2        = "target-bind-token-43"
+		punchToken2         = "exit-peer-relay-punch-tok-2"
+	)
+	if resp, _ := dlR.HandleRelay(context.Background(), link.RelayControl{
+		Role:   "relay",
+		VNI:    vni2,
+		TokenA: callerToken2,
+		TokenB: targetToken2,
+	}); !resp.OK {
+		t.Fatalf("dlR.HandleRelay(relay vni2): %+v", resp)
+	}
+	if resp, _ := dlB.HandleRelay(context.Background(), link.RelayControl{
+		Role:       "target",
+		VNI:        vni2,
+		Token:      targetToken2,
+		PunchToken: punchToken2,
+		RelayCands: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: dlR.Port()}},
+	}); !resp.OK {
+		t.Fatalf("dlB.HandleRelay(target vni2): %+v", resp)
+	}
 	cl := newNodeGeneveTestClient(t)
 	relayAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dlR.Port()}
 	badCtx, cancelBad := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelBad()
-	if gc, err := cl.dial(badCtx, relayAddr, vni, callerToken, nil, "bad-punch-token", 0, link.DirectALPNExit); err == nil {
+	if gc, err := cl.dial(badCtx, relayAddr, vni2, callerToken2, nil, "bad-punch-token", 0, link.DirectALPNExit); err == nil {
 		_ = gc.CloseWithError(0, "")
 		t.Fatal("DirectALPNExit over Geneve peer-relay with bad punch token succeeded, want refusal")
 	}
 	gCtx, cancelG := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelG()
-	gc, err := cl.dial(gCtx, relayAddr, vni, callerToken, nil, punchToken, 0, link.DirectALPNExit)
+	gc, err := cl.dial(gCtx, relayAddr, vni2, callerToken2, nil, punchToken2, 0, link.DirectALPNExit)
 	if err != nil {
 		t.Fatalf("DirectALPNExit over Geneve peer-relay with valid punch token failed: %v", err)
 	}

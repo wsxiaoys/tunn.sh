@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"sync/atomic"
@@ -50,7 +51,11 @@ func (s *Server) cmdDiag(sess ssh.Session, args []string) int {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
 	}
-	stream, err := s.Mesh.Open(t, proto.StreamDiag)
+	var ctx context.Context = context.Background()
+	if sc := sess.Context(); sc != nil {
+		ctx = sc
+	}
+	stream, err := s.Mesh.Open(ctx, t, proto.StreamDiag)
 	if err != nil {
 		s.metrics.IncSignal("diag", signalErrorResult(err))
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)

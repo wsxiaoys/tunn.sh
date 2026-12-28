@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -347,12 +348,16 @@ func (p *Prober) Dial(ctx context.Context, tg ProbeTarget, verify func(ProbeConn
 	dctx, cancel := context.WithTimeout(ctx, tg.Timeout)
 	defer cancel()
 
-	var qconn *quic.Conn
+	var (
+		qconn  *quic.Conn
+		unbind func()
+	)
 	if tg.relay {
 		ap, ok := geneve.UDPAddrPort(addr)
 		if !ok {
 			return nil, errors.New("invalid relay address")
 		}
+		bundle := p.udp.currentBundle()
 		cancelBind, err := p.udp.bindGeneve(dctx, addr, tg.vni, tg.bindToken)
 		if err != nil {
 			return nil, wrapDialError(ctx, dctx, phaseConnect, true, errDetail, err)
@@ -360,8 +365,19 @@ func (p *Prober) Dial(ctx context.Context, tg ProbeTarget, verify func(ProbeConn
 		defer cancelBind()
 		stopBindCancel := context.AfterFunc(dctx, cancelBind)
 		defer stopBindCancel()
+		var unbindOnce sync.Once
+		unbind = func() {
+			unbindOnce.Do(func() {
+				if bundle != nil && bundle.geneveBinder != nil {
+					bundle.geneveBinder.Unbind(addr, tg.vni, tg.bindToken)
+				} else {
+					p.udp.unbindGeneve(addr, tg.vni, tg.bindToken)
+				}
+			})
+		}
 		qconn, err = p.udp.dialRelayQUIC(dctx, geneve.NewAddr(ap, tg.vni), tlsx, relayQUICConfig(), tg.Allow0RTT)
 		if err != nil {
+			unbind()
 			return nil, wrapDialError(ctx, dctx, phasePair, true, errDetail, err)
 		}
 	} else {
@@ -388,12 +404,16 @@ func (p *Prober) Dial(ctx context.Context, tg ProbeTarget, verify func(ProbeConn
 		if qc != qconn {
 			_ = qc.CloseWithError(0, "")
 		}
+		if unbind != nil {
+			unbind()
+		}
 		phase := phaseConnect
 		if tg.relay {
 			phase = phasePair
 		}
 		return nil, wrapDialError(ctx, dctx, phase, tg.relay, errDetail, err)
 	}
+	pipe.onClose = unbind
 	stopCancel()
 	return p.verifyProbePipe(ctx, dctx, pipe, tg.relay, errDetail, verify)
 }

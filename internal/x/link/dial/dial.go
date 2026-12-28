@@ -634,6 +634,9 @@ type winner struct {
 	// immediately after a completed 1-RTT QUIC handshake (0 for 0-RTT unsettled
 	// winners or non-QUIC paths).
 	handshakeLost uint64
+	// onClose runs best-effort teardown (such as sending GeneveUnbind) when a
+	// qconn-backed exit winner loses a race or is closed before ExitConn handoff.
+	onClose func()
 }
 
 func (w *winner) close() {
@@ -646,6 +649,9 @@ func (w *winner) close() {
 	}
 	if w.qconn != nil {
 		_ = w.qconn.CloseWithError(0, "")
+	}
+	if w.onClose != nil {
+		w.onClose()
 	}
 }
 

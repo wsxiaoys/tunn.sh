@@ -808,3 +808,36 @@ func TestExecSSHTicketPermission(t *testing.T) {
 		}
 	})
 }
+
+func TestExecHTTPClientEnablesHTTP2(t *testing.T) {
+	t.Parallel()
+	cl := newExecHTTPClient()
+	tr, ok := cl.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("Transport type = %T, want *http.Transport", cl.Transport)
+	}
+	if !tr.ForceAttemptHTTP2 {
+		t.Fatal("newExecHTTPClient().Transport.ForceAttemptHTTP2 = false, want true")
+	}
+
+	var gotProtoMajor int
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotProtoMajor = r.ProtoMajor
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	trClone := tr.Clone()
+	trClone.TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	h2Client := &http.Client{Transport: trClone}
+	resp, err := h2Client.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("HTTP/2 GET failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if gotProtoMajor != 2 {
+		t.Fatalf("negotiated HTTP/%d, want HTTP/2", gotProtoMajor)
+	}
+}

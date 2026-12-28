@@ -1030,3 +1030,45 @@ func TestCleanExcludeCapsAndFiltersServerSideAmp(t *testing.T) {
 		}
 	})
 }
+
+func TestRelayAmpShortCircuitsSamePublicIP(t *testing.T) {
+	t.Parallel()
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"relays":[{"name":"asia-relay","host":"198.51.100.70","port":41641}]}`)
+	}))
+	t.Cleanup(upstream.Close)
+
+	f, _ := newExternalRelayFixtureSpecsWithIP(t, map[string]ExecUpstreamSpec{
+		"amp": {URL: upstream.URL, Ticket: false, Caps: []string{ExecCapAmp}},
+	}, "", "198.51.100.55", relayHello(40001), false)
+
+	// Same public IP (direct string match and IPv4-mapped IPv6 form) skips /v1/amp completely.
+	for _, callerIP := range []string{"198.51.100.55", "::ffff:198.51.100.55"} {
+		resp, err := f.s.relaySignalCollect(t.Context(), f.adminKey, callerIP, f.nodeName, coneCallerReq())
+		if err != nil {
+			t.Fatalf("relaySignalCollect(%s): %v", callerIP, err)
+		}
+		if len(resp.Relays) != 0 {
+			t.Fatalf("samePublicIP(%s) returned %d relays, want 0", callerIP, len(resp.Relays))
+		}
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("samePublicIP queried /v1/amp %d times, want 0", got)
+	}
+
+	// Different public IP queries /v1/amp normally.
+	resp, err := f.s.relaySignalCollect(t.Context(), f.adminKey, "203.0.113.99", f.nodeName, coneCallerReq())
+	if err != nil {
+		t.Fatalf("relaySignalCollect(diff IP): %v", err)
+	}
+	if !resp.OK || len(resp.Relays) != 1 || resp.Relays[0].Name != "asia-relay" {
+		t.Fatalf("different IP RelayResp = %+v, want [asia-relay]", resp)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("different IP queried /v1/amp %d times, want 1", got)
+	}
+}

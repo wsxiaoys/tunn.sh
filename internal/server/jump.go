@@ -106,7 +106,7 @@ func (s *Server) openTarget(ctx context.Context, key, host, kind string) (*mesh.
 	if err != nil {
 		return nil, nil, err
 	}
-	st, err := s.Mesh.Open(t, kind)
+	st, err := s.Mesh.Open(ctx, t, kind)
 	if err != nil && errors.Is(err, mesh.ErrOffline) {
 		stale := t.LeaseEpoch()
 		if werr := s.wakeIfOffline(ctx, key, host, err, stale, stale != ""); werr != nil {
@@ -116,7 +116,7 @@ func (s *Server) openTarget(ctx context.Context, key, host, kind string) (*mesh.
 		if err != nil {
 			return nil, nil, err
 		}
-		st, err = s.Mesh.Open(t, kind)
+		st, err = s.Mesh.Open(ctx, t, kind)
 	}
 	return t, st, err
 }

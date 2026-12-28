@@ -819,3 +819,347 @@ func TestPeerRelayTrickleImmediateDialAndPerGroupCap(t *testing.T) {
 		}
 	})
 }
+
+func TestPeerRelayUnbindGuardRefcounting(t *testing.T) {
+	t.Parallel()
+	const vni = uint32(0x112233)
+	const tok = "tok-guard"
+
+	t.Run("sibling_timeout_does_not_unbind_inflight_sibling", func(t *testing.T) {
+		t.Parallel()
+		var unbinds atomic.Int32
+		g := newPeerRelayUnbindGuard(nil, vni, tok)
+		g.sendFn = func(_ peerRelayUnbindTarget, gotVNI uint32, gotTok string) {
+			if gotVNI != vni || gotTok != tok {
+				t.Errorf("unbind = (%x, %q), want (%x, %q)", gotVNI, gotTok, vni, tok)
+			}
+			unbinds.Add(1)
+		}
+		g.addAttempt()  // cand1
+		g.addAttempt()  // cand2
+		g.doneAttempt() // launchPeerRelay sentinel released
+
+		ap1 := netip.MustParseAddrPort("127.0.0.1:41001")
+		ap2 := netip.MustParseAddrPort("127.0.0.1:41002")
+		g.recordBound(nil, net.UDPAddrFromAddrPort(ap1), ap1)
+		g.recordBound(nil, net.UDPAddrFromAddrPort(ap2), ap2)
+
+		// cand1 times out while cand2 is still in flight -> must NOT unbind.
+		g.doneAttempt()
+		if got := unbinds.Load(); got != 0 {
+			t.Fatalf("unbinds after cand1 timeout = %d, want 0", got)
+		}
+
+		// cand2 succeeds and acquires ownership, then exits probePeerRelay.
+		releaseCand2 := g.acquireOwner()
+		g.doneAttempt()
+		if got := unbinds.Load(); got != 0 {
+			t.Fatalf("unbinds while cand2 winner alive = %d, want 0", got)
+		}
+
+		// Winner closes -> unbind fires once for each bound target (and double-close is idempotent).
+		releaseCand2()
+		releaseCand2()
+		if got := unbinds.Load(); got != 2 {
+			t.Fatalf("unbinds after winner close = %d, want 2 (1 per bound target)", got)
+		}
+	})
+
+	t.Run("lossy_fallback_superseded_by_clean_sibling", func(t *testing.T) {
+		t.Parallel()
+		var unbinds atomic.Int32
+		g := newPeerRelayUnbindGuard(nil, vni, tok)
+		g.sendFn = func(_ peerRelayUnbindTarget, _ uint32, _ string) { unbinds.Add(1) }
+		g.addAttempt()  // cand1 (lossy)
+		g.addAttempt()  // cand2 (clean)
+		g.doneAttempt() // sentinel
+
+		ap := netip.MustParseAddrPort("127.0.0.1:41003")
+		g.recordBound(nil, net.UDPAddrFromAddrPort(ap), ap)
+
+		// cand1 completes as lossyFallback -> owners=1.
+		releaseLossy := g.acquireOwner()
+		g.doneAttempt()
+		if got := unbinds.Load(); got != 0 {
+			t.Fatalf("unbinds after lossy fallback = %d, want 0", got)
+		}
+
+		// cand2 completes cleanly -> owners=2; claimWinner closes lossyFallback -> owners=1.
+		releaseClean := g.acquireOwner()
+		releaseLossy()
+		g.doneAttempt()
+		if got := unbinds.Load(); got != 0 {
+			t.Fatalf("unbinds after superseding lossy fallback = %d, want 0", got)
+		}
+
+		// Clean winner closes -> owners=0, inFlight=0 -> unbind fires once.
+		releaseClean()
+		if got := unbinds.Load(); got != 1 {
+			t.Fatalf("unbinds after clean winner close = %d, want 1", got)
+		}
+	})
+}
+
+type mockGeneveRelayCand struct {
+	pc      *net.UDPConn
+	port    int
+	unbinds chan string
+	bound   chan struct{}
+}
+
+// startMockGeneveRelayCand starts a loopback UDP socket speaking the Geneve
+// control handshake (BindReq -> BindChallenge -> BindAnswer -> BindAck) and
+// recording any GeneveUnbind packets. If targetPort > 0, it strips/adds the
+// 8-byte Geneve header to forward GeneveProtoQUIC traffic to 127.0.0.1:targetPort.
+func startMockGeneveRelayCand(t *testing.T, vni uint32, targetPort int) *mockGeneveRelayCand {
+	t.Helper()
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+
+	var targetConn *net.UDPConn
+	if targetPort > 0 {
+		targetConn, err = net.DialUDP("udp", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: targetPort})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = targetConn.Close() })
+	}
+
+	m := &mockGeneveRelayCand{
+		pc:      pc,
+		port:    pc.LocalAddr().(*net.UDPAddr).Port,
+		unbinds: make(chan string, 16),
+		bound:   make(chan struct{}),
+	}
+
+	var (
+		callerMu   sync.RWMutex
+		callerAddr *net.UDPAddr
+		boundOnce  sync.Once
+		fixedNonce [link.GeneveNonceLen]byte
+	)
+	copy(fixedNonce[:], []byte("0123456789abcdef"))
+
+	if targetConn != nil {
+		go func() {
+			buf := make([]byte, 4096)
+			for {
+				n, err := targetConn.Read(buf)
+				if err != nil {
+					return
+				}
+				callerMu.RLock()
+				dst := callerAddr
+				callerMu.RUnlock()
+				if dst == nil {
+					continue
+				}
+				pkt := make([]byte, link.GeneveHeaderLen+n)
+				link.WriteGeneveHeader(pkt[:link.GeneveHeaderLen], link.GeneveProtoQUIC, vni)
+				copy(pkt[link.GeneveHeaderLen:], buf[:n])
+				_, _ = pc.WriteToUDP(pkt, dst)
+			}
+		}()
+	}
+
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, from, err := pc.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			proto, pktVNI, ok := link.ParseGeneveHeader(buf[:n])
+			if !ok || pktVNI != vni {
+				continue
+			}
+			payload := buf[link.GeneveHeaderLen:n]
+			switch proto {
+			case link.GeneveProtoControl:
+				if len(payload) == 0 {
+					continue
+				}
+				switch payload[0] {
+				case link.GeneveBindReq:
+					if chal := link.EncodeGeneveBindChallenge(vni, fixedNonce); chal != nil {
+						_, _ = pc.WriteToUDP(chal, from)
+					}
+				case link.GeneveBindAnswer:
+					if _, _, ok := link.DecodeGeneveBindAnswer(payload); ok {
+						callerMu.Lock()
+						callerAddr = from
+						callerMu.Unlock()
+						if ack := link.EncodeGeneveBindAck(vni); ack != nil {
+							_, _ = pc.WriteToUDP(ack, from)
+						}
+						boundOnce.Do(func() { close(m.bound) })
+					}
+				case link.GeneveUnbind:
+					if tok, ok := link.DecodeGeneveUnbind(payload); ok {
+						select {
+						case m.unbinds <- tok:
+						default:
+						}
+					}
+				}
+			case link.GeneveProtoQUIC:
+				if targetConn != nil {
+					callerMu.Lock()
+					callerAddr = from
+					callerMu.Unlock()
+					_, _ = targetConn.Write(payload)
+				}
+			}
+		}
+	}()
+
+	return m
+}
+
+func TestPeerRelayMultiCandidateSharedVNIDoesNotSelfUnbind(t *testing.T) {
+	t.Parallel()
+
+	t.Run("winning_candidate_cancels_sibling_without_unbinding_until_close", func(t *testing.T) {
+		t.Parallel()
+		const vni = uint32(0x223344)
+		const bindTok = "tok-shared-win"
+
+		key := testHostKey(t)
+		node := startTestNode(t, key, "punch-shared", echoBackend)
+
+		// Both candidates belong to the SAME RelayOffer (same VNI & Token).
+		// candWin binds and forwards QUIC to node; candLose binds and stalls QUIC,
+		// so candLose is canceled when candWin wins the race.
+		candWin := startMockGeneveRelayCand(t, vni, node.Port)
+		candLose := startMockGeneveRelayCand(t, vni, 0)
+
+		tr := newPRTransport(link.RelayResp{
+			OK: true,
+			Relays: []link.RelayOffer{{
+				Name:          "relay-multi",
+				VNI:           vni,
+				Token:         bindTok,
+				TargetHostKey: node.HostKeyLine,
+				PunchToken:    "punch-shared",
+				Candidates: []link.Candidate{
+					{Type: "host", Host: "127.0.0.1", Port: candWin.port},
+					{Type: "host", Host: "127.0.0.1", Port: candLose.port},
+				},
+			}},
+		}, 0)
+		r := newPeerRelayRunner(t, Config{Target: "x"}, tr)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		w, _, err := r.runRace(ctx, peer{}, raceOpts{
+			allowRelay:     false,
+			allowPeerRelay: true,
+			eagerPeerRelay: true,
+			peerRelayOnly:  true,
+		})
+		if err != nil || w == nil {
+			t.Fatalf("runRace: w=%+v err=%v", w, err)
+		}
+
+		// Wait briefly for canceled sibling goroutine to fully unwind, and confirm
+		// neither candidate received GeneveUnbind while the winning connection is alive.
+		select {
+		case tok := <-candWin.unbinds:
+			_ = w.rw.Close()
+			t.Fatalf("candWin received premature GeneveUnbind(%q) while winner alive", tok)
+		case tok := <-candLose.unbinds:
+			_ = w.rw.Close()
+			t.Fatalf("candLose received premature GeneveUnbind(%q) while sibling winner alive", tok)
+		case <-time.After(150 * time.Millisecond):
+		}
+
+		// Confirm traffic still works on the winning connection.
+		if _, err := w.rw.Write([]byte("ping")); err != nil {
+			_ = w.rw.Close()
+			t.Fatalf("write on winner: %v", err)
+		}
+		reply := make([]byte, 4)
+		if _, err := io.ReadFull(w.rw, reply); err != nil || string(reply) != "ping" {
+			_ = w.rw.Close()
+			t.Fatalf("read on winner = (%q, %v), want (ping, nil)", string(reply), err)
+		}
+
+		// Closing the winning connection must now emit GeneveUnbind.
+		_ = w.rw.Close()
+		select {
+		case tok := <-candWin.unbinds:
+			if tok != bindTok {
+				t.Fatalf("candWin GeneveUnbind token = %q, want %q", tok, bindTok)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for GeneveUnbind on candWin after winner close")
+		}
+	})
+
+	t.Run("losing_offer_unbinds_once_all_candidates_exit", func(t *testing.T) {
+		t.Parallel()
+		const vni = uint32(0x334455)
+		const bindTok = "tok-shared-lose"
+
+		key := testHostKey(t)
+		node := startTestNode(t, key, "punch-lose", echoBackend)
+
+		// Both candidates of the losing offer bind, then stall QUIC.
+		cand1 := startMockGeneveRelayCand(t, vni, 0)
+		cand2 := startMockGeneveRelayCand(t, vni, 0)
+
+		tr := newPRTransport(link.RelayResp{
+			OK: true,
+			Relays: []link.RelayOffer{{
+				Name:          "relay-lose",
+				VNI:           vni,
+				Token:         bindTok,
+				TargetHostKey: node.HostKeyLine,
+				PunchToken:    "punch-lose",
+				Candidates: []link.Candidate{
+					{Type: "host", Host: "127.0.0.1", Port: cand1.port},
+					{Type: "host", Host: "127.0.0.1", Port: cand2.port},
+				},
+			}},
+		}, 0)
+		r := newPeerRelayRunner(t, Config{Target: "x"}, tr)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		raceDone := make(chan struct{})
+		go func() {
+			defer close(raceDone)
+			_, _, _ = r.runRace(ctx, peer{}, raceOpts{
+				allowRelay:     false,
+				allowPeerRelay: true,
+				eagerPeerRelay: true,
+				peerRelayOnly:  true,
+			})
+		}()
+
+		// Wait for both candidates to finish Geneve bind, then cancel the race.
+		for _, ch := range []chan struct{}{cand1.bound, cand2.bound} {
+			select {
+			case <-ch:
+			case <-time.After(2 * time.Second):
+				cancel()
+				t.Fatal("timed out waiting for losing offer candidate to bind")
+			}
+		}
+		cancel()
+		<-raceDone
+
+		for i, ch := range []chan string{cand1.unbinds, cand2.unbinds} {
+			select {
+			case tok := <-ch:
+				if tok != bindTok {
+					t.Fatalf("cand%d GeneveUnbind token = %q, want %q", i+1, tok, bindTok)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for GeneveUnbind on losing cand%d after all candidates exited", i+1)
+			}
+		}
+	})
+}

@@ -98,7 +98,7 @@ func TestRelayTableAntiAmplificationForwardAndRebind(t *testing.T) {
 		if !ok {
 			t.Fatalf("response was not BindChallenge")
 		}
-		ans := link.EncodeGeneveBindAnswer(vni, nonce)
+		ans := link.EncodeGeneveBindAnswer(vni, nonce, tok)
 		tt.handleControl(vni, spoof, ans[link.GeneveHeaderLen:], writeTo)
 		if len(popSent()) != 0 {
 			t.Fatal("spoofed BindAnswer was accepted")
@@ -184,7 +184,7 @@ func TestRelaySlotLifetimes(t *testing.T) {
 			req := link.EncodeGeneveBindReq(2, tok)
 			tt.handleControl(2, addr, req[link.GeneveHeaderLen:], capWrite)
 			nonce, _ := link.DecodeGeneveBindChallenge(chal[link.GeneveHeaderLen:])
-			ans := link.EncodeGeneveBindAnswer(2, nonce)
+			ans := link.EncodeGeneveBindAnswer(2, nonce, tok)
 			tt.handleControl(2, addr, ans[link.GeneveHeaderLen:], noopWrite)
 		}
 		bindFast(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 10001}, "stA")
@@ -343,7 +343,7 @@ func TestRelayTableConcurrentRace(t *testing.T) {
 				tt.handleControl(vni, addr, req[link.GeneveHeaderLen:], capWrite)
 				if len(chal) >= link.GeneveHeaderLen {
 					if nonce, ok := link.DecodeGeneveBindChallenge(chal[link.GeneveHeaderLen:]); ok {
-						ans := link.EncodeGeneveBindAnswer(vni, nonce)
+						ans := link.EncodeGeneveBindAnswer(vni, nonce, tokA)
 						tt.handleControl(vni, addr, ans[link.GeneveHeaderLen:], noopWrite)
 					}
 				}
@@ -475,8 +475,8 @@ func TestRelayTableRejectsStaleCandidateRaceAndAllowsRoaming(t *testing.T) {
 		}
 		return nonce
 	}
-	sendBindAns := func(addr *net.UDPAddr, nonce [link.GeneveNonceLen]byte) []sentPkt {
-		ans := link.EncodeGeneveBindAnswer(vni, nonce)
+	sendBindAns := func(addr *net.UDPAddr, nonce [link.GeneveNonceLen]byte, tok string) []sentPkt {
+		ans := link.EncodeGeneveBindAnswer(vni, nonce, tok)
 		tt.handleControl(vni, addr, ans[link.GeneveHeaderLen:], writeTo)
 		return popSent()
 	}
@@ -487,17 +487,17 @@ func TestRelayTableRejectsStaleCandidateRaceAndAllowsRoaming(t *testing.T) {
 	addrB := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 20), Port: 42001}
 
 	nonceB := sendBindReq(addrB, tokB)
-	if acks := sendBindAns(addrB, nonceB); len(acks) != 1 || !link.IsGeneveBindAck(acks[0].data[link.GeneveHeaderLen:]) {
+	if acks := sendBindAns(addrB, nonceB, tokB); len(acks) != 1 || !link.IsGeneveBindAck(acks[0].data[link.GeneveHeaderLen:]) {
 		t.Fatalf("B bind failed: %+v", acks)
 	}
 
 	nonce1 := sendBindReq(cand1, tokA)
 	nonce2 := sendBindReq(cand2, tokA)
 
-	if acks := sendBindAns(cand1, nonce1); len(acks) != 1 || !link.IsGeneveBindAck(acks[0].data[link.GeneveHeaderLen:]) {
+	if acks := sendBindAns(cand1, nonce1, tokA); len(acks) != 1 || !link.IsGeneveBindAck(acks[0].data[link.GeneveHeaderLen:]) {
 		t.Fatalf("cand1 bind failed: %+v", acks)
 	}
-	if acks := sendBindAns(cand2, nonce2); len(acks) != 0 {
+	if acks := sendBindAns(cand2, nonce2, tokA); len(acks) != 0 {
 		t.Fatalf("stale race BindAnswer from cand2 drew %d packet(s), want 0", len(acks))
 	}
 	pkt1 := makeQUICPkt("cand1-live")
@@ -514,7 +514,7 @@ func TestRelayTableRejectsStaleCandidateRaceAndAllowsRoaming(t *testing.T) {
 	nonce2Late := sendBindReq(cand2, tokA)
 	tt.forward(vni, cand1, makeQUICPkt("cand1-active-quic"), writeTo)
 	_ = popSent()
-	if acks := sendBindAns(cand2, nonce2Late); len(acks) != 0 {
+	if acks := sendBindAns(cand2, nonce2Late, tokA); len(acks) != 0 {
 		t.Fatalf("BindAnswer from cand2 while cand1 actively forwarding drew %d packet(s), want 0", len(acks))
 	}
 	tt.forward(vni, addrB, makeQUICPkt("b-still-cand1"), writeTo)
@@ -523,7 +523,7 @@ func TestRelayTableRejectsStaleCandidateRaceAndAllowsRoaming(t *testing.T) {
 	}
 
 	nonceRoam := sendBindReq(roamA, tokA)
-	if acks := sendBindAns(roamA, nonceRoam); len(acks) != 1 || !link.IsGeneveBindAck(acks[0].data[link.GeneveHeaderLen:]) {
+	if acks := sendBindAns(roamA, nonceRoam, tokA); len(acks) != 1 || !link.IsGeneveBindAck(acks[0].data[link.GeneveHeaderLen:]) {
 		t.Fatalf("legitimate roaming rebind failed: %+v", acks)
 	}
 	tt.forward(vni, addrB, makeQUICPkt("b-to-roamA"), writeTo)
@@ -599,11 +599,63 @@ func TestRelayTableInstallAndBindLongTokens(t *testing.T) {
 		if !ok {
 			t.Fatal("response was not BindChallenge")
 		}
-		ans := link.EncodeGeneveBindAnswer(vni, nonce)
+		ans := link.EncodeGeneveBindAnswer(vni, nonce, peer.tok)
 		tt.handleControl(vni, peer.addr, ans[link.GeneveHeaderLen:], writeTo)
 		acks := popSent()
 		if len(acks) != 1 || !link.IsGeneveBindAck(acks[0][link.GeneveHeaderLen:]) {
 			t.Fatalf("BindAnswer did not draw BindAck: %d packet(s)", len(acks))
 		}
+	}
+}
+
+func TestRelayTableGeneveUnbindFreesSlotImmediately(t *testing.T) {
+	t.Parallel()
+	tt := newRelayTable(5*time.Second, 10*time.Minute, 8)
+	defer tt.Close()
+
+	const vni = uint32(0x556677)
+	tokA := "0123456789abcdef0123456789abcdef"
+	tokB := "fedcba9876543210fedcba9876543210"
+	if _, ok := tt.install(vni, tokA, tokB, nil, nil, 0, 0); !ok {
+		t.Fatal("install failed")
+	}
+
+	var sent [][]byte
+	writeTo := func(p []byte, _ net.Addr) (int, error) {
+		sent = append(sent, append([]byte(nil), p...))
+		return len(p), nil
+	}
+	addrA := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 1), Port: 41001}
+	addrB := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 2), Port: 41002}
+	stranger := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 9), Port: 49999}
+
+	for _, peer := range []struct {
+		addr *net.UDPAddr
+		tok  string
+	}{{addrA, tokA}, {addrB, tokB}} {
+		sent = nil
+		req := link.EncodeGeneveBindReq(vni, peer.tok)
+		tt.handleControl(vni, peer.addr, req[link.GeneveHeaderLen:], writeTo)
+		nonce, _ := link.DecodeGeneveBindChallenge(sent[0][link.GeneveHeaderLen:])
+		sent = nil
+		ans := link.EncodeGeneveBindAnswer(vni, nonce, peer.tok)
+		tt.handleControl(vni, peer.addr, ans[link.GeneveHeaderLen:], writeTo)
+	}
+	if tt.activeCount() != 1 {
+		t.Fatalf("activeCount = %d, want 1", tt.activeCount())
+	}
+
+	// Wrong token or wrong source address must NOT remove the slot.
+	sent = nil
+	tt.handleControl(vni, stranger, link.EncodeGeneveUnbind(vni, tokA)[link.GeneveHeaderLen:], writeTo)
+	tt.handleControl(vni, addrA, link.EncodeGeneveUnbind(vni, tokB)[link.GeneveHeaderLen:], writeTo)
+	if tt.activeCount() != 1 || len(sent) != 0 {
+		t.Fatalf("invalid unbind altered table: active=%d sent=%d", tt.activeCount(), len(sent))
+	}
+
+	// Valid unbind from bound peerA frees the slot immediately with zero response.
+	tt.handleControl(vni, addrA, link.EncodeGeneveUnbind(vni, tokA)[link.GeneveHeaderLen:], writeTo)
+	if tt.activeCount() != 0 || len(sent) != 0 {
+		t.Fatalf("after valid unbind: active=%d sent=%d, want 0, 0", tt.activeCount(), len(sent))
 	}
 }

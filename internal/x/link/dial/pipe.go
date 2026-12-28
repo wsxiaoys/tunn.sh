@@ -396,6 +396,9 @@ type quicPipe struct {
 	early   *earlyLink
 	onWrite func() // test-only hook invoked before writing to the stream
 
+	onCloseOnce sync.Once
+	onClose     func()
+
 	bundleMu  sync.Mutex
 	bundles   []*udpBundle
 	localAddr string
@@ -586,6 +589,9 @@ func (p *quicPipe) Close() error {
 		err = p.early.close()
 	} else {
 		err = closeQUICStreamAndConn(p.st, p.conn)
+	}
+	if p.onClose != nil {
+		p.onCloseOnce.Do(p.onClose)
 	}
 	p.bundleMu.Lock()
 	p.closed = true
