@@ -1101,3 +1101,182 @@ func TestExposeE2ECrossEdgeReconnectTakeover(t *testing.T) {
 		t.Fatalf("edgeB GET after refresh = (%d, %q), want (200, edgeB-conn2)", resp.StatusCode, body)
 	}
 }
+
+// startDelayedTCPProxy proxies TCP traffic to targetAddr, sleeping delay before
+// forwarding each client->server read to emulate cross-region Redis RTT.
+func startDelayedTCPProxy(t *testing.T, targetAddr string, delay time.Duration) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("delayed proxy listen: %v", err)
+	}
+	var (
+		mu     sync.Mutex
+		closed bool
+		conns  = make(map[net.Conn]struct{})
+		wg     sync.WaitGroup
+	)
+	track := func(c net.Conn) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if closed {
+			return false
+		}
+		conns[c] = struct{}{}
+		return true
+	}
+	untrack := func(c net.Conn) {
+		mu.Lock()
+		delete(conns, c)
+		mu.Unlock()
+	}
+	go func() {
+		for {
+			clientConn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if !track(clientConn) {
+				_ = clientConn.Close()
+				return
+			}
+			wg.Add(1)
+			go func(c net.Conn) {
+				defer wg.Done()
+				defer func() {
+					untrack(c)
+					_ = c.Close()
+				}()
+				backend, err := net.Dial("tcp", targetAddr)
+				if err != nil {
+					return
+				}
+				if !track(backend) {
+					_ = backend.Close()
+					return
+				}
+				defer func() {
+					untrack(backend)
+					_ = backend.Close()
+				}()
+				var cwg sync.WaitGroup
+				cwg.Add(2)
+				go func() {
+					defer cwg.Done()
+					buf := make([]byte, 32*1024)
+					for {
+						n, rerr := c.Read(buf)
+						if n > 0 {
+							time.Sleep(delay)
+							if _, werr := backend.Write(buf[:n]); werr != nil {
+								_ = c.Close()
+								_ = backend.Close()
+								return
+							}
+						}
+						if rerr != nil {
+							_ = backend.Close()
+							return
+						}
+					}
+				}()
+				go func() {
+					defer cwg.Done()
+					_, _ = io.Copy(c, backend)
+					_ = c.Close()
+				}()
+				cwg.Wait()
+			}(clientConn)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		closed = true
+		for c := range conns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+		wg.Wait()
+	})
+	return ln.Addr().String()
+}
+
+// 12. Pipelined tcpip-forward + expose@ session over high-latency Redis
+// (simulating cross-region edge-to-Redis RTT) waits cleanly, activates the
+// route, prints the HTTPS URL, and serves HTTP 200 through edgehttp.
+func TestExposeE2ESlowRedisPipelinedSessionRace(t *testing.T) {
+	origGrace := exposeGraceWindow
+	origWait := exposeSessionForwardWait
+	exposeGraceWindow = 5 * time.Second
+	// Shorter than the ~200ms+ cross-region Redis RTT so only in-flight
+	// forward coordination keeps the session from aborting prematurely.
+	exposeSessionForwardWait = 60 * time.Millisecond
+	t.Cleanup(func() {
+		exposeGraceWindow = origGrace
+		exposeSessionForwardWait = origWait
+	})
+
+	mr := miniredis.RunT(t)
+	slowRedisAddr := startDelayedTCPProxy(t, mr.Addr(), 120*time.Millisecond)
+
+	srv, sshAddr, webAddr := startExposeE2EServer(t, Config{
+		RedisURL:     "redis://" + slowRedisAddr,
+		EdgeAddr:     freeEdgeAddr(t),
+		ExposeDomain: testExposeDomain,
+	})
+
+	signer, key := mintSigner(t)
+	room, err := srv.Mesh.Store.CreateRoom(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c := dialSSHAs(t, sshAddr, "expose", signer)
+
+	// Pipeline tcpip-forward and session channel concurrently, mirroring OpenSSH.
+	type listenRes struct {
+		ln  net.Listener
+		err error
+	}
+	listenCh := make(chan listenRes, 1)
+	go func() {
+		ln, err := c.Listen("tcp", "xregion:80")
+		listenCh <- listenRes{ln: ln, err: err}
+	}()
+
+	sess, err := c.NewSession()
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer sess.Close()
+	stdout, err := sess.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
+	if err := sess.Start(""); err != nil {
+		t.Fatalf("sess.Start: %v", err)
+	}
+
+	lres := <-listenCh
+	if lres.err != nil {
+		t.Fatalf("Listen xregion:80: %v", lres.err)
+	}
+	defer lres.ln.Close()
+	startForwardedHTTPServer(t, lres.ln, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "cross-region-ok")
+	}))
+
+	banner, _ := readExposeBanner(t, stdout, 5*time.Second)
+	label := "xregion-" + room.ID
+	wantURL := "https://" + label + "." + testExposeDomain
+	if !strings.Contains(banner, wantURL) {
+		t.Fatalf("banner missing %q:\n%s", wantURL, banner)
+	}
+
+	host := label + "." + testExposeDomain
+	resp, body := doExposeRequest(t, nil, webAddr, host, http.MethodGet, "/", nil, nil)
+	if resp.StatusCode != http.StatusOK || body != "cross-region-ok" {
+		t.Fatalf("HTTP GET %s = (%d, %q), want (200, cross-region-ok)", host, resp.StatusCode, body)
+	}
+}

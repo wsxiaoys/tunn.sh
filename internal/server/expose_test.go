@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -9,13 +10,16 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"charm.land/ssh"
 	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/expose"
 	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/store"
 )
 
 func startExposeTestServer(t *testing.T, cfg Config) (*Server, string) {
@@ -1078,4 +1082,841 @@ func TestExposeSameMemberReconnectTakeoverAndSameConnDuplicateGuard(t *testing.T
 	if resp.StatusCode != http.StatusOK || string(body) != "default-alive" {
 		t.Fatalf("default route response = (%d, %q), want (200, default-alive)", resp.StatusCode, string(body))
 	}
+}
+
+// lookupHookStore wraps a store.Store so tests can observe or delay Lookup
+// calls (simulating cross-region Redis RTT on Store.Lookup).
+type lookupHookStore struct {
+	store.Store
+	onLookup func(key string)
+}
+
+func (s *lookupHookStore) Lookup(key string) (store.LookupResult, bool, error) {
+	if s.onLookup != nil {
+		s.onLookup(key)
+	}
+	return s.Store.Lookup(key)
+}
+
+// exposeTestCtx is a minimal ssh.Context supporting Lock/Unlock/SetValue/Value
+// and cancellation for deterministic direct handler concurrency tests.
+type exposeTestCtx struct {
+	ssh.Context
+	ctx    context.Context
+	user   string
+	mu     sync.Mutex
+	values sync.Map
+}
+
+func newExposeTestCtx(ctx context.Context, user string, pk ssh.PublicKey, conn *gossh.ServerConn) *exposeTestCtx {
+	c := &exposeTestCtx{
+		ctx:  ctx,
+		user: user,
+	}
+	c.values.Store(ssh.ContextKeyPublicKey, pk)
+	c.values.Store(ssh.ContextKeyConn, conn)
+	return c
+}
+
+func (c *exposeTestCtx) Deadline() (time.Time, bool) { return c.ctx.Deadline() }
+func (c *exposeTestCtx) Done() <-chan struct{}       { return c.ctx.Done() }
+func (c *exposeTestCtx) Err() error                  { return c.ctx.Err() }
+func (c *exposeTestCtx) User() string                { return c.user }
+func (c *exposeTestCtx) Lock()                       { c.mu.Lock() }
+func (c *exposeTestCtx) Unlock()                     { c.mu.Unlock() }
+func (c *exposeTestCtx) SetValue(k, v any)           { c.values.Store(k, v) }
+func (c *exposeTestCtx) Value(k any) any {
+	if v, ok := c.values.Load(k); ok {
+		return v
+	}
+	return c.ctx.Value(k)
+}
+
+// exposeTestSession is a minimal ssh.Session capturing stdout/stderr and exit
+// code for direct handleExposeSession concurrency tests.
+type exposeTestSession struct {
+	ssh.Session
+	ctx      ssh.Context
+	cmd      []string
+	mu       sync.Mutex
+	stdout   bytes.Buffer
+	stderr   bytes.Buffer
+	exitCode int
+	exited   bool
+	onWrite  func(string)
+}
+
+func (f *exposeTestSession) Context() ssh.Context                    { return f.ctx }
+func (f *exposeTestSession) Command() []string                       { return f.cmd }
+func (f *exposeTestSession) Pty() (ssh.Pty, <-chan ssh.Window, bool) { return ssh.Pty{}, nil, false }
+func (f *exposeTestSession) Signals(chan<- ssh.Signal)               {}
+func (f *exposeTestSession) Stderr() io.ReadWriter                   { return &f.stderr }
+func (f *exposeTestSession) Exit(code int) error {
+	f.mu.Lock()
+	f.exitCode = code
+	f.exited = true
+	f.mu.Unlock()
+	return nil
+}
+func (f *exposeTestSession) Write(p []byte) (int, error) {
+	f.mu.Lock()
+	n, err := f.stdout.Write(p)
+	cb := f.onWrite
+	cur := f.stdout.String()
+	f.mu.Unlock()
+	if cb != nil {
+		cb(cur)
+	}
+	return n, err
+}
+
+func (f *exposeTestSession) stdoutString() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stdout.String()
+}
+
+func readExposeBanner(t *testing.T, r io.Reader, timeout time.Duration) (string, <-chan string) {
+	t.Helper()
+	lineCh := make(chan string, 64)
+	go func() {
+		defer close(lineCh)
+		sc := bufio.NewScanner(r)
+		for sc.Scan() {
+			lineCh <- sc.Text()
+		}
+	}()
+	var banner strings.Builder
+	deadline := time.After(timeout)
+	for {
+		select {
+		case line, ok := <-lineCh:
+			if !ok {
+				t.Fatalf("stdout closed before banner completed; got:\n%s", banner.String())
+			}
+			banner.WriteString(line + "\n")
+			if strings.Contains(line, "Press Ctrl-C") {
+				return banner.String(), lineCh
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for expose banner; got:\n%s", banner.String())
+		}
+	}
+}
+
+func TestExposeSessionWaitsForSlowStoreLookup(t *testing.T) {
+	origGrace := exposeGraceWindow
+	origWait := exposeSessionForwardWait
+	exposeGraceWindow = 5 * time.Second
+	// Deliberately shorter than the 250ms Store.Lookup delay so only in-flight
+	// forward tracking (not the arrival grace timer) allows the session to succeed.
+	exposeSessionForwardWait = 80 * time.Millisecond
+	t.Cleanup(func() {
+		exposeGraceWindow = origGrace
+		exposeSessionForwardWait = origWait
+	})
+
+	s, addr := startExposeTestServer(t, Config{ExposeDomain: "expose.example.com"})
+	signer, key := mintSigner(t)
+	room, err := s.Mesh.Store.CreateRoom(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c := dialSSHAs(t, addr, "expose", signer)
+
+	// After SSH auth completes, wrap Store.Lookup so the first Lookup (from
+	// handleExposeTCPIPForward) signals fwdInLookup and blocks for 250ms while
+	// the session's own Lookup returns immediately.
+	fwdInLookup := make(chan struct{})
+	var armed atomic.Bool
+	var delayedOnce sync.Once
+	s.Mesh.Store = &lookupHookStore{
+		Store: s.Mesh.Store,
+		onLookup: func(string) {
+			if !armed.Load() {
+				return
+			}
+			delayedOnce.Do(func() {
+				close(fwdInLookup)
+				time.Sleep(250 * time.Millisecond)
+			})
+		},
+	}
+	armed.Store(true)
+
+	type listenRes struct {
+		ln  net.Listener
+		err error
+	}
+	listenCh := make(chan listenRes, 1)
+	go func() {
+		ln, err := c.Listen("tcp", "slowlookup:80")
+		listenCh <- listenRes{ln: ln, err: err}
+	}()
+
+	select {
+	case <-fwdInLookup:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for tcpip-forward to enter Store.Lookup")
+	}
+
+	// Open and start the expose@ session WHILE tcpip-forward is blocked in Lookup.
+	sess, err := c.NewSession()
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer sess.Close()
+	stdout, err := sess.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
+	if err := sess.Start("--preserve-host"); err != nil {
+		t.Fatalf("sess.Start: %v", err)
+	}
+
+	lres := <-listenCh
+	if lres.err != nil {
+		t.Fatalf("Listen slowlookup:80: %v", lres.err)
+	}
+	defer lres.ln.Close()
+	startForwardedHTTPServer(t, lres.ln, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "slow-lookup-ok")
+	}))
+
+	banner, _ := readExposeBanner(t, stdout, 3*time.Second)
+	label := "slowlookup-" + room.ID
+	wantURL := "https://" + label + ".expose.example.com"
+	if !strings.Contains(banner, wantURL) {
+		t.Fatalf("banner missing %q:\n%s", wantURL, banner)
+	}
+
+	res, ok, err := s.Expose.Lookup(label)
+	if err != nil || !ok || res.Local == nil {
+		t.Fatalf("Lookup(%q) = (%+v, %v, %v), want active route", label, res, ok, err)
+	}
+	if !res.Local.Config().PreserveHost {
+		t.Fatal("expected PreserveHost=true from session flags")
+	}
+	resp, err := (&http.Client{Transport: res.Local.Transport, Timeout: 5 * time.Second}).Get("http://localhost/")
+	if err != nil {
+		t.Fatalf("HTTP GET: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "slow-lookup-ok" {
+		t.Fatalf("HTTP response = (%d, %q), want (200, slow-lookup-ok)", resp.StatusCode, string(body))
+	}
+}
+
+func TestExposeSessionWaitsForSlowRegister(t *testing.T) {
+	origGrace := exposeGraceWindow
+	origWait := exposeSessionForwardWait
+	origHook := exposeBeforeRegisterHook
+	exposeGraceWindow = 5 * time.Second
+	exposeSessionForwardWait = 80 * time.Millisecond
+	t.Cleanup(func() {
+		exposeGraceWindow = origGrace
+		exposeSessionForwardWait = origWait
+		exposeBeforeRegisterHook = origHook
+	})
+
+	s, addr := startExposeTestServer(t, Config{ExposeDomain: "expose.example.com"})
+	signer, key := mintSigner(t)
+	room, err := s.Mesh.Store.CreateRoom(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inRegister := make(chan struct{})
+	var once sync.Once
+	exposeBeforeRegisterHook = func(_, _ string) {
+		once.Do(func() { close(inRegister) })
+		time.Sleep(250 * time.Millisecond)
+	}
+
+	c := dialSSHAs(t, addr, "expose", signer)
+	type listenRes struct {
+		ln  net.Listener
+		err error
+	}
+	listenCh := make(chan listenRes, 1)
+	go func() {
+		ln, err := c.Listen("tcp", "slowreg:80")
+		listenCh <- listenRes{ln: ln, err: err}
+	}()
+
+	select {
+	case <-inRegister:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for tcpip-forward to reach Expose.Register")
+	}
+
+	// Open and start the session WHILE tcpip-forward is blocked in Register.
+	sess, err := c.NewSession()
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer sess.Close()
+	stdout, err := sess.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
+	if err := sess.Start("--auth alice:secret"); err != nil {
+		t.Fatalf("sess.Start: %v", err)
+	}
+
+	lres := <-listenCh
+	if lres.err != nil {
+		t.Fatalf("Listen slowreg:80: %v", lres.err)
+	}
+	defer lres.ln.Close()
+	startForwardedHTTPServer(t, lres.ln, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "slow-register-ok")
+	}))
+
+	banner, _ := readExposeBanner(t, stdout, 3*time.Second)
+	label := "slowreg-" + room.ID
+	wantURL := "https://" + label + ".expose.example.com"
+	if !strings.Contains(banner, wantURL) {
+		t.Fatalf("banner missing %q:\n%s", wantURL, banner)
+	}
+
+	res, ok, err := s.Expose.Lookup(label)
+	if err != nil || !ok || res.Local == nil {
+		t.Fatalf("Lookup(%q) = (%+v, %v, %v), want active route", label, res, ok, err)
+	}
+	cfg := res.Local.Config()
+	if !cfg.HasBasicAuth() || cfg.BasicAuthUser != "alice" || cfg.BasicAuthPass != "secret" {
+		t.Fatalf("unexpected route auth config: %+v", cfg)
+	}
+	resp, err := (&http.Client{Transport: res.Local.Transport, Timeout: 5 * time.Second}).Get("http://localhost/")
+	if err != nil {
+		t.Fatalf("HTTP GET: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "slow-register-ok" {
+		t.Fatalf("HTTP response = (%d, %q), want (200, slow-register-ok)", resp.StatusCode, string(body))
+	}
+}
+
+func TestExposeSessionCatchesDelayedTCPIPForward(t *testing.T) {
+	origGrace := exposeGraceWindow
+	origWait := exposeSessionForwardWait
+	origHook := exposeBeforeRegisterHook
+	exposeGraceWindow = 5 * time.Second
+	exposeSessionForwardWait = 250 * time.Millisecond
+	t.Cleanup(func() {
+		exposeGraceWindow = origGrace
+		exposeSessionForwardWait = origWait
+		exposeBeforeRegisterHook = origHook
+	})
+
+	// Make Register slower than exposeSessionForwardWait to also verify that
+	// once the delayed tcpip-forward arrives at ~50ms, the arrival timer is
+	// canceled and the session waits cleanly for Register to complete.
+	exposeBeforeRegisterHook = func(_, _ string) {
+		time.Sleep(300 * time.Millisecond)
+	}
+
+	s, addr := startExposeTestServer(t, Config{ExposeDomain: "expose.example.com"})
+	signer, key := mintSigner(t)
+	room, err := s.Mesh.Store.CreateRoom(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c := dialSSHAs(t, addr, "expose", signer)
+
+	// Start the expose@ session BEFORE sending tcpip-forward.
+	sess, err := c.NewSession()
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer sess.Close()
+	stdout, err := sess.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
+	if err := sess.Start("--preserve-host"); err != nil {
+		t.Fatalf("sess.Start: %v", err)
+	}
+
+	// Send tcpip-forward ~50ms after the session started (within exposeSessionForwardWait).
+	time.Sleep(50 * time.Millisecond)
+	ln, err := c.Listen("tcp", "late:80")
+	if err != nil {
+		t.Fatalf("Listen late:80: %v", err)
+	}
+	defer ln.Close()
+	startForwardedHTTPServer(t, ln, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "late-forward-ok")
+	}))
+
+	banner, _ := readExposeBanner(t, stdout, 3*time.Second)
+	label := "late-" + room.ID
+	wantURL := "https://" + label + ".expose.example.com"
+	if !strings.Contains(banner, wantURL) {
+		t.Fatalf("banner missing %q:\n%s", wantURL, banner)
+	}
+
+	res, ok, err := s.Expose.Lookup(label)
+	if err != nil || !ok || res.Local == nil {
+		t.Fatalf("Lookup(%q) = (%+v, %v, %v), want active route", label, res, ok, err)
+	}
+	resp, err := (&http.Client{Transport: res.Local.Transport, Timeout: 5 * time.Second}).Get("http://localhost/")
+	if err != nil {
+		t.Fatalf("HTTP GET: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "late-forward-ok" {
+		t.Fatalf("HTTP response = (%d, %q), want (200, late-forward-ok)", resp.StatusCode, string(body))
+	}
+}
+
+func TestExposeRejectedForwardExitsSessionPromptly(t *testing.T) {
+	origWait := exposeSessionForwardWait
+	// Long arrival grace window so any accidental wait would be unmistakable.
+	exposeSessionForwardWait = 3 * time.Second
+	t.Cleanup(func() { exposeSessionForwardWait = origWait })
+
+	s, addr := startExposeTestServer(t, Config{ExposeDomain: "expose.example.com"})
+	signer1, key1 := mintSigner(t)
+	room, err := s.Mesh.Store.CreateRoom(key1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer2, key2 := mintSigner(t)
+	if _, err := s.Mesh.AddDevice(room.ID, key2, "other-dev"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Invalid name rejected before session starts -> session exits immediately.
+	c1 := dialSSHAs(t, addr, "expose", signer1)
+	if _, err := c1.Listen("tcp", "bad_name:80"); err == nil {
+		t.Fatal("expected bad_name:80 to be rejected")
+	}
+	start := time.Now()
+	_, stderr, code := runSSH(t, c1, "")
+	elapsed := time.Since(start)
+	if code != 1 || !strings.Contains(stderr, "no forwarded ports") {
+		t.Fatalf("rejected-invalid session = (code=%d, stderr=%q), want code 1 and no forwarded ports", code, stderr)
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("rejected-invalid session took %v, want immediate exit (<< %v)", elapsed, exposeSessionForwardWait)
+	}
+
+	// 2. Conflict rejected WHILE session is waiting -> session wakes immediately.
+	cOwner := dialSSHAs(t, addr, "expose", signer1)
+	lnOwner, err := cOwner.Listen("tcp", "taken:80")
+	if err != nil {
+		t.Fatalf("owner Listen taken:80: %v", err)
+	}
+	defer lnOwner.Close()
+
+	c2 := dialSSHAs(t, addr, "expose", signer2)
+	sessDone := make(chan struct {
+		stderr string
+		code   int
+	}, 1)
+	start = time.Now()
+	go func() {
+		_, se, ec := runSSH(t, c2, "")
+		sessDone <- struct {
+			stderr string
+			code   int
+		}{stderr: se, code: ec}
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+	if _, err := c2.Listen("tcp", "taken:80"); err == nil {
+		t.Fatal("expected conflicting taken:80 to be rejected")
+	}
+
+	select {
+	case res := <-sessDone:
+		elapsed = time.Since(start)
+		if res.code != 1 || !strings.Contains(res.stderr, "no forwarded ports") {
+			t.Fatalf("conflict session = (code=%d, stderr=%q), want code 1 and no forwarded ports", res.code, res.stderr)
+		}
+		if elapsed > 1*time.Second {
+			t.Fatalf("conflict session took %v, want prompt exit (<< %v)", elapsed, exposeSessionForwardWait)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for session to exit after rejected conflict forward")
+	}
+}
+
+func TestExposeMultipleForwardsWithSlowRegistration(t *testing.T) {
+	origGrace := exposeGraceWindow
+	origWait := exposeSessionForwardWait
+	origHook := exposeBeforeRegisterHook
+	exposeGraceWindow = 5 * time.Second
+	exposeSessionForwardWait = 80 * time.Millisecond
+	t.Cleanup(func() {
+		exposeGraceWindow = origGrace
+		exposeSessionForwardWait = origWait
+		exposeBeforeRegisterHook = origHook
+	})
+
+	// Part 1: Two concurrent in-flight handleExposeTCPIPForward calls block in
+	// Register simultaneously while handleExposeSession waits -> BOTH URLs
+	// appear inside the initial "tunn.sh expose active:" banner before
+	// "Press Ctrl-C to stop.".
+	t.Run("concurrent_in_flight_banner", func(t *testing.T) {
+		s, _ := startExposeTestServer(t, Config{ExposeDomain: "expose.example.com"})
+		signer, key := mintSigner(t)
+		room, err := s.Mesh.Store.CreateRoom(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, ok, err := s.Mesh.Store.Lookup(key)
+		if err != nil || !ok {
+			t.Fatalf("Lookup: (%v, %v)", ok, err)
+		}
+
+		bothInRegister := make(chan struct{})
+		releaseRegister := make(chan struct{})
+		var arrived atomic.Int32
+		exposeBeforeRegisterHook = func(_, _ string) {
+			if arrived.Add(1) == 2 {
+				close(bothInRegister)
+			}
+			<-releaseRegister
+		}
+
+		connCtx, cancelConn := context.WithCancel(context.Background())
+		defer cancelConn()
+		sshCtx := newExposeTestCtx(connCtx, exposeUser, signer.PublicKey(), &gossh.ServerConn{})
+
+		var fwdWG sync.WaitGroup
+		for _, bind := range []string{"web", "api"} {
+			fwdWG.Add(1)
+			go func(b string) {
+				defer fwdWG.Done()
+				ok, _ := s.handleExposeTCPIPForward(sshCtx, nil, &gossh.Request{
+					Type:    "tcpip-forward",
+					Payload: gossh.Marshal(&tcpipForwardRequest{BindAddr: b, BindPort: 80}),
+				})
+				if !ok {
+					t.Errorf("handleExposeTCPIPForward(%q) = false, want true", b)
+				}
+			}(bind)
+		}
+
+		select {
+		case <-bothInRegister:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for both forwards to reach Register")
+		}
+
+		bannerDone := make(chan struct{})
+		var bannerOnce sync.Once
+		sess := &exposeTestSession{
+			ctx: sshCtx,
+			onWrite: func(out string) {
+				if strings.Contains(out, "Press Ctrl-C") {
+					bannerOnce.Do(func() { close(bannerDone) })
+				}
+			},
+		}
+		sessDone := make(chan struct{})
+		go func() {
+			defer close(sessDone)
+			s.handleExposeSession(sess, res, true)
+		}()
+
+		// Give handleExposeSession time to enter waitExposeInitialForwards,
+		// confirm it does NOT print the banner prematurely, then release both.
+		time.Sleep(60 * time.Millisecond)
+		select {
+		case <-bannerDone:
+			t.Fatalf("banner printed while forwards were still in flight:\n%s", sess.stdoutString())
+		default:
+		}
+		close(releaseRegister)
+
+		select {
+		case <-bannerDone:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for multi-route banner; got:\n%s", sess.stdoutString())
+		}
+
+		banner := sess.stdoutString()
+		webURL := "https://web-" + room.ID + ".expose.example.com"
+		apiURL := "https://api-" + room.ID + ".expose.example.com"
+		if !strings.Contains(banner, "tunn.sh expose active:") {
+			t.Fatalf("banner missing header:\n%s", banner)
+		}
+		if !strings.Contains(banner, webURL) || !strings.Contains(banner, apiURL) {
+			t.Fatalf("banner missing one of (%q, %q):\n%s", webURL, apiURL, banner)
+		}
+		ctrlCIdx := strings.Index(banner, "Press Ctrl-C")
+		if strings.Index(banner, webURL) > ctrlCIdx || strings.Index(banner, apiURL) > ctrlCIdx {
+			t.Fatalf("expected both URLs before Press Ctrl-C:\n%s", banner)
+		}
+
+		cancelConn()
+		fwdWG.Wait()
+		select {
+		case <-sessDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for handleExposeSession to exit on cancel")
+		}
+		// Ensure conn cleanup unregisters routes before t.Cleanup calls s.Expose.Close().
+		waitForExposeCond(t, "concurrent test routes cleaned up", 2*time.Second, func() bool {
+			return s.Expose.Count() == 0
+		})
+	})
+
+	// Part 2: Pipelined real SSH connection with two -R forwards and slow
+	// registration -> both URLs appear in session stdout and serve HTTP 200.
+	t.Run("pipelined_real_ssh", func(t *testing.T) {
+		exposeBeforeRegisterHook = func(_, _ string) {
+			time.Sleep(150 * time.Millisecond)
+		}
+		s, addr := startExposeTestServer(t, Config{ExposeDomain: "expose.example.com"})
+		signer, key := mintSigner(t)
+		room, err := s.Mesh.Store.CreateRoom(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		c := dialSSHAs(t, addr, "expose", signer)
+		type lres struct {
+			name string
+			ln   net.Listener
+			err  error
+		}
+		listenCh := make(chan lres, 2)
+		for _, name := range []string{"web", "api"} {
+			go func(n string) {
+				ln, err := c.Listen("tcp", n+":80")
+				listenCh <- lres{name: n, ln: ln, err: err}
+			}(name)
+		}
+
+		sess, err := c.NewSession()
+		if err != nil {
+			t.Fatalf("NewSession: %v", err)
+		}
+		defer sess.Close()
+		stdout, err := sess.StdoutPipe()
+		if err != nil {
+			t.Fatalf("StdoutPipe: %v", err)
+		}
+		if err := sess.Start(""); err != nil {
+			t.Fatalf("sess.Start: %v", err)
+		}
+
+		for i := 0; i < 2; i++ {
+			r := <-listenCh
+			if r.err != nil {
+				t.Fatalf("Listen %s:80: %v", r.name, r.err)
+			}
+			defer r.ln.Close()
+			name := r.name
+			startForwardedHTTPServer(t, r.ln, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, "ok:"+name)
+			}))
+		}
+
+		banner, lineCh := readExposeBanner(t, stdout, 3*time.Second)
+		webLabel := "web-" + room.ID
+		apiLabel := "api-" + room.ID
+		webURL := "https://" + webLabel + ".expose.example.com"
+		apiURL := "https://" + apiLabel + ".expose.example.com"
+
+		out := banner
+		deadline := time.After(3 * time.Second)
+		for !strings.Contains(out, webURL) || !strings.Contains(out, apiURL) {
+			select {
+			case line, ok := <-lineCh:
+				if !ok {
+					t.Fatalf("stdout closed before both URLs appeared:\n%s", out)
+				}
+				out += line + "\n"
+			case <-deadline:
+				t.Fatalf("timed out waiting for both URLs (%q, %q); got:\n%s", webURL, apiURL, out)
+			}
+		}
+
+		for _, tc := range []struct {
+			label string
+			want  string
+		}{
+			{webLabel, "ok:web"},
+			{apiLabel, "ok:api"},
+		} {
+			res, ok, err := s.Expose.Lookup(tc.label)
+			if err != nil || !ok || res.Local == nil {
+				t.Fatalf("Lookup(%q) = (%+v, %v, %v), want active route", tc.label, res, ok, err)
+			}
+			resp, err := (&http.Client{Transport: res.Local.Transport, Timeout: 5 * time.Second}).Get("http://localhost/")
+			if err != nil {
+				t.Fatalf("HTTP GET %s: %v", tc.label, err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || string(body) != tc.want {
+				t.Fatalf("HTTP GET %s = (%d, %q), want (200, %q)", tc.label, resp.StatusCode, string(body), tc.want)
+			}
+		}
+	})
+}
+
+func TestExposeNoForwardFailsAfterGraceWait(t *testing.T) {
+	origWait := exposeSessionForwardWait
+	exposeSessionForwardWait = 50 * time.Millisecond
+	t.Cleanup(func() { exposeSessionForwardWait = origWait })
+
+	s, addr := startExposeTestServer(t, Config{ExposeDomain: "expose.example.com"})
+	signer, key := mintSigner(t)
+	if _, err := s.Mesh.Store.CreateRoom(key); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Genuinely no -R waits ~exposeSessionForwardWait then reports usage and exits 1.
+	c := dialSSHAs(t, addr, "expose", signer)
+	start := time.Now()
+	_, stderr, code := runSSH(t, c, "")
+	elapsed := time.Since(start)
+	if code != 1 || !strings.Contains(stderr, "no forwarded ports") || !strings.Contains(stderr, "Usage:") {
+		t.Fatalf("no -R session = (code=%d, stderr=%q), want code 1 with usage", code, stderr)
+	}
+	if elapsed < 40*time.Millisecond {
+		t.Fatalf("no -R session returned in %v, expected >= 40ms grace wait", elapsed)
+	}
+
+	// 2. --help and invalid flags bypass the wait completely (immediate return).
+	exposeSessionForwardWait = 3 * time.Second
+	cHelp := dialSSHAs(t, addr, "expose", signer)
+	start = time.Now()
+	stdout, _, code := runSSH(t, cHelp, "--help")
+	if code != 0 || !strings.Contains(stdout, "--preserve-host") {
+		t.Fatalf("--help = (code=%d, stdout=%q), want code 0", code, stdout)
+	}
+	if time.Since(start) > 1*time.Second {
+		t.Fatalf("--help waited %v, expected immediate return", time.Since(start))
+	}
+
+	cBad := dialSSHAs(t, addr, "expose", signer)
+	start = time.Now()
+	_, _, code = runSSH(t, cBad, "--not-a-flag")
+	if code != 2 {
+		t.Fatalf("bad flag exit code = %d, want 2", code)
+	}
+	if time.Since(start) > 1*time.Second {
+		t.Fatalf("bad flag waited %v, expected immediate return", time.Since(start))
+	}
+}
+
+func TestExposeSessionCancelWhileWaitingForBlockedForward(t *testing.T) {
+	origGrace := exposeGraceWindow
+	origWait := exposeSessionForwardWait
+	origHook := exposeBeforeRegisterHook
+	exposeGraceWindow = 5 * time.Second
+	exposeSessionForwardWait = 500 * time.Millisecond
+	t.Cleanup(func() {
+		exposeGraceWindow = origGrace
+		exposeSessionForwardWait = origWait
+		exposeBeforeRegisterHook = origHook
+	})
+
+	s, addr := startExposeTestServer(t, Config{ExposeDomain: "expose.example.com"})
+	signer, key := mintSigner(t)
+	if _, err := s.Mesh.Store.CreateRoom(key); err != nil {
+		t.Fatal(err)
+	}
+
+	// Subtest 1: Direct session context cancellation while waitExposeInitialForwards
+	// is waiting on an in-flight forward exits immediately without leaking.
+	t.Run("context_cancel", func(t *testing.T) {
+		st := &exposeConnState{
+			doneCh:           make(chan struct{}),
+			inFlightForwards: 1,
+			forwards:         make(map[exposeForwardKey]*exposeForwardEntry),
+			pendingLabels:    make(map[string]struct{}),
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		resCh := make(chan exposeWaitResult, 1)
+		go func() {
+			resCh <- s.waitExposeInitialForwards(ctx, st)
+		}()
+
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+
+		select {
+		case res := <-resCh:
+			if res != exposeWaitCtxCanceled {
+				t.Fatalf("waitExposeInitialForwards = %v, want exposeWaitCtxCanceled", res)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("waitExposeInitialForwards did not exit on context cancel")
+		}
+	})
+
+	// Subtest 2: Client disconnects over real SSH while tcpip-forward is
+	// blocked in Register and handleExposeSession is waiting -> both exit
+	// cleanly and leave 0 registered routes.
+	t.Run("ssh_disconnect", func(t *testing.T) {
+		inRegister := make(chan struct{})
+		releaseRegister := make(chan struct{})
+		var once sync.Once
+		exposeBeforeRegisterHook = func(_, _ string) {
+			once.Do(func() { close(inRegister) })
+			<-releaseRegister
+		}
+
+		c := dialSSHAs(t, addr, "expose", signer)
+		listenDone := make(chan error, 1)
+		go func() {
+			ln, err := c.Listen("tcp", "blocked:80")
+			if ln != nil {
+				_ = ln.Close()
+			}
+			listenDone <- err
+		}()
+
+		select {
+		case <-inRegister:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for tcpip-forward to block before Register")
+		}
+
+		sess, err := c.NewSession()
+		if err != nil {
+			t.Fatalf("NewSession: %v", err)
+		}
+		if err := sess.Start(""); err != nil {
+			t.Fatalf("sess.Start: %v", err)
+		}
+		sessDone := make(chan error, 1)
+		go func() { sessDone <- sess.Wait() }()
+
+		// Give handleExposeSession a moment to enter the wait loop, then disconnect.
+		time.Sleep(40 * time.Millisecond)
+		_ = c.Close()
+
+		select {
+		case <-sessDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for blocked expose session to exit on disconnect")
+		}
+
+		// Release the blocked Register goroutine and confirm clean exit with 0 routes.
+		close(releaseRegister)
+		select {
+		case <-listenDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for blocked tcpip-forward goroutine to exit")
+		}
+
+		waitForExposeCond(t, "0 expose routes after disconnect", 2*time.Second, func() bool {
+			return s.Expose.Count() == 0
+		})
+	})
 }

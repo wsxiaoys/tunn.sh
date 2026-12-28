@@ -36,6 +36,21 @@ const (
 // Mutable in tests for fast deterministic verification.
 var exposeGraceWindow = 500 * time.Millisecond
 
+// exposeSessionForwardWait is how long an expose@ session waits for a pipelined
+// tcpip-forward request to arrive when the session goroutine is scheduled
+// before handleExposeTCPIPForward enters. Mutable in tests for fast
+// deterministic verification.
+var exposeSessionForwardWait = 500 * time.Millisecond
+
+// exposeSessionInFlightTimeout bounds how long an expose@ session waits for
+// already-received in-flight tcpip-forward requests (e.g. slow cross-region
+// Store.Lookup + Expose.Register) to finish. Mutable in tests.
+var exposeSessionInFlightTimeout = 15 * time.Second
+
+// exposeBeforeRegisterHook is an optional test hook invoked right before
+// s.Expose.Register in handleExposeTCPIPForward. Always nil in production.
+var exposeBeforeRegisterHook func(roomID, bindName string)
+
 var exposeOriginPort atomic.Uint32
 
 func nextExposeOriginPort() uint32 {
@@ -98,19 +113,40 @@ type exposeConnState struct {
 	doneCh     chan struct{}
 	ttlExpired atomic.Bool
 
-	mu              sync.Mutex
-	closed          bool
-	sessionSeen     bool
-	sessionAttached bool
-	activated       bool
-	opts            exposeSessionOpts
-	graceTimer      *time.Timer
-	ttlTimer        *time.Timer
-	logCh           chan expose.AccessLogEntry
-	dynamicCh       chan string
-	forwards        map[exposeForwardKey]*exposeForwardEntry
-	pendingLabels   map[string]struct{}
-	order           []exposeForwardKey
+	mu                 sync.Mutex
+	closed             bool
+	sessionSeen        bool
+	sessionAttached    bool
+	activated          bool
+	inFlightForwards   int
+	seenForwardAttempt bool
+	stateCh            chan struct{}
+	opts               exposeSessionOpts
+	graceTimer         *time.Timer
+	ttlTimer           *time.Timer
+	logCh              chan expose.AccessLogEntry
+	dynamicCh          chan string
+	forwards           map[exposeForwardKey]*exposeForwardEntry
+	pendingLabels      map[string]struct{}
+	order              []exposeForwardKey
+}
+
+// stateChanLocked returns the current broadcast channel for exposeConnState
+// transitions. Caller must hold st.mu.
+func (st *exposeConnState) stateChanLocked() <-chan struct{} {
+	if st.stateCh == nil {
+		st.stateCh = make(chan struct{})
+	}
+	return st.stateCh
+}
+
+// notifyStateLocked wakes all waiters observing exposeConnState transitions.
+// Caller must hold st.mu.
+func (st *exposeConnState) notifyStateLocked() {
+	if st.stateCh != nil {
+		close(st.stateCh)
+		st.stateCh = nil
+	}
 }
 
 func (st *exposeConnState) routeConfigLocked() expose.RouteConfig {
@@ -210,6 +246,35 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 		s.metrics.IncExposeRejected("auth")
 		return false, nil
 	}
+	sshConn, ok := ctx.Value(ssh.ContextKeyConn).(*gossh.ServerConn)
+	if !ok || sshConn == nil {
+		return false, nil
+	}
+
+	// Claim connection state and record this in-flight forward attempt before
+	// any blocking I/O (Store.Lookup / Expose.Register) so a concurrently
+	// pipelined expose@ session waits instead of seeing an empty st.forwards.
+	st := s.getOrCreateExposeConnState(ctx, sshConn)
+	st.mu.Lock()
+	if st.closed {
+		st.mu.Unlock()
+		return false, nil
+	}
+	st.inFlightForwards++
+	st.seenForwardAttempt = true
+	st.notifyStateLocked()
+	st.mu.Unlock()
+
+	inFlightDone := false
+	defer func() {
+		if !inFlightDone {
+			st.mu.Lock()
+			st.inFlightForwards--
+			st.notifyStateLocked()
+			st.mu.Unlock()
+		}
+	}()
+
 	res, ok, err := s.Mesh.Store.Lookup(key)
 	if err != nil {
 		slog.Warn("expose tcpip-forward store lookup failed", "err", err)
@@ -237,13 +302,6 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 	if replyPort == 0 {
 		replyPort = exposeDefaultBindPort
 	}
-
-	sshConn, ok := ctx.Value(ssh.ContextKeyConn).(*gossh.ServerConn)
-	if !ok || sshConn == nil {
-		return false, nil
-	}
-
-	st := s.getOrCreateExposeConnState(ctx, sshConn)
 	fwdKey := exposeForwardKey{bindAddr: reqPayload.BindAddr, bindPort: replyPort}
 	bindName := exposeBindName(reqPayload.BindAddr)
 	targetLabel, labelErr := expose.BuildHostLabel(res.Room.ID, bindName)
@@ -312,6 +370,10 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 		go func() { _ = sshConn.Close() }()
 	}
 
+	if fn := exposeBeforeRegisterHook; fn != nil {
+		fn(res.Room.ID, bindName)
+	}
+
 	rt, err := s.Expose.Register(expose.RegisterParams{
 		RoomID:    res.Room.ID,
 		Name:      bindName,
@@ -372,6 +434,9 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 		default:
 		}
 	}
+	st.inFlightForwards--
+	inFlightDone = true
+	st.notifyStateLocked()
 	st.mu.Unlock()
 
 	slog.Info("expose forward registered", "host", rt.HostLabel, "room", res.Room.ID, "port", replyPort, "pending", !rt.Active())
@@ -469,6 +534,7 @@ func (s *Server) cleanupExposeConn(st *exposeConnState) {
 	}
 	st.forwards = nil
 	st.order = nil
+	st.notifyStateLocked()
 	close(st.doneCh)
 	st.mu.Unlock()
 
@@ -681,6 +747,96 @@ func parseExposeSessionArgs(args []string) (opts exposeSessionOpts, showHelp boo
 	return opts, false, nil
 }
 
+type exposeWaitResult int
+
+const (
+	exposeWaitReady       exposeWaitResult = iota // caller holds st.mu
+	exposeWaitDone                                // st.doneCh closed
+	exposeWaitCtxCanceled                         // session context canceled
+	exposeWaitShutdown                            // server shutting down
+	exposeWaitTimeout                             // safety ceiling exceeded while waiting for in-flight forward
+)
+
+// waitExposeInitialForwards coordinates an expose@ session with concurrently
+// pipelined tcpip-forward requests:
+//   - While any tcpip-forward is in flight (Store.Lookup / Expose.Register),
+//     wait until all in-flight forwards complete (bounded by ctx, st.doneCh,
+//     server shutdown, and exposeSessionInFlightTimeout).
+//   - If no forward has arrived or been attempted yet, wait up to
+//     exposeSessionForwardWait in case the session goroutine was scheduled
+//     ahead of handleExposeTCPIPForward; stop that timer as soon as a forward
+//     arrives.
+//   - If a forward attempt already finished and failed (seenForwardAttempt &&
+//     inFlightForwards == 0 && len(forwards) == 0), return immediately.
+//
+// When exposeWaitReady is returned, st.mu is held by the caller. For all other
+// results, st.mu is not held.
+func (s *Server) waitExposeInitialForwards(ctx context.Context, st *exposeConnState) exposeWaitResult {
+	shutdown := s.lifecycleContext()
+
+	var (
+		arrivalTimer   *time.Timer
+		arrivalC       <-chan time.Time
+		arrivalExpired bool
+
+		inFlightTimer *time.Timer
+		inFlightC     <-chan time.Time
+	)
+	stopArrival := func() {
+		if arrivalTimer != nil {
+			arrivalTimer.Stop()
+			arrivalTimer = nil
+			arrivalC = nil
+		}
+	}
+	stopInFlight := func() {
+		if inFlightTimer != nil {
+			inFlightTimer.Stop()
+			inFlightTimer = nil
+			inFlightC = nil
+		}
+	}
+	defer stopArrival()
+	defer stopInFlight()
+
+	for {
+		st.mu.Lock()
+		if st.closed {
+			return exposeWaitReady
+		}
+		if st.inFlightForwards > 0 {
+			stopArrival()
+			if inFlightTimer == nil && exposeSessionInFlightTimeout > 0 {
+				inFlightTimer = time.NewTimer(exposeSessionInFlightTimeout)
+				inFlightC = inFlightTimer.C
+			}
+		} else if len(st.forwards) > 0 || st.seenForwardAttempt || arrivalExpired || exposeSessionForwardWait <= 0 {
+			return exposeWaitReady
+		} else if arrivalTimer == nil {
+			arrivalTimer = time.NewTimer(exposeSessionForwardWait)
+			arrivalC = arrivalTimer.C
+		}
+		ch := st.stateChanLocked()
+		st.mu.Unlock()
+
+		select {
+		case <-ch:
+		case <-arrivalC:
+			stopArrival()
+			arrivalExpired = true
+		case <-inFlightC:
+			slog.Warn("expose session timed out waiting for in-flight tcpip-forward")
+			return exposeWaitTimeout
+		case <-st.doneCh:
+			return exposeWaitDone
+		case <-ctx.Done():
+			return exposeWaitCtxCanceled
+		case <-shutdown.Done():
+			return exposeWaitShutdown
+		}
+	}
+}
+
 // handleExposeSession serves SSH sessions for `expose@tunn.sh`: parses optional
 // flags, activates pending `-R` forwards immediately, prints assigned URLs, and
 // streams compact access log lines until Ctrl-C, TTL expiry, or disconnect.
@@ -753,13 +909,34 @@ func (s *Server) handleExposeSession(sess ssh.Session, res store.LookupResult, o
 		return
 	}
 
-	logCh := make(chan expose.AccessLogEntry, exposeAccessLogBuffer)
-	dynamicCh := make(chan string, 16)
+	switch s.waitExposeInitialForwards(sess.Context(), st) {
+	case exposeWaitReady:
+		// st.mu is held by caller.
+	case exposeWaitDone:
+		_ = sess.Exit(0)
+		return
+	case exposeWaitCtxCanceled:
+		return
+	case exposeWaitShutdown:
+		s.cleanupExposeConn(st)
+		_ = sess.Exit(0)
+		return
+	case exposeWaitTimeout:
+		s.cleanupExposeConn(st)
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: timed out waiting for forwarded ports%s", nl)
+		_ = sess.Exit(1)
+		return
+	}
 
-	st.mu.Lock()
 	if st.closed {
 		st.mu.Unlock()
 		_ = sess.Exit(0)
+		return
+	}
+	if st.sessionAttached {
+		st.mu.Unlock()
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: an expose session is already active on this connection%s", nl)
+		_ = sess.Exit(1)
 		return
 	}
 	if len(st.forwards) == 0 {
@@ -770,6 +947,9 @@ func (s *Server) handleExposeSession(sess ssh.Session, res store.LookupResult, o
 		_ = sess.Exit(1)
 		return
 	}
+
+	logCh := make(chan expose.AccessLogEntry, exposeAccessLogBuffer)
+	dynamicCh := make(chan string, 16)
 	st.opts = opts
 	st.logCh = logCh
 	st.dynamicCh = dynamicCh
