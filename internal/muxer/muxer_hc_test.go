@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -269,6 +270,157 @@ func TestHCEnsureAttachUnit(t *testing.T) {
 			t.Fatalf("zero-state commands = %v, want [hc server start]", started)
 		}
 	})
+
+	t.Run("stale state socket triggers hc server start and attaches to live server", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix-domain sockets are not supported on windows")
+		}
+		tmp, err := os.MkdirTemp("/tmp", "hc-att-stale-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+		runDir := filepath.Join(tmp, "run")
+		homeDir := filepath.Join(tmp, "home")
+		createStaleSocket(t, filepath.Join(homeDir, ".local", "state", "herdr-core", "att-stale", "att-stale.sock"))
+		runSock := filepath.Join(runDir, "herdr-core", "att-stale.sock")
+		t.Cleanup(func() { closeHCHub(runSock) })
+
+		withEnviron(t, []string{
+			"XDG_RUNTIME_DIR=" + runDir,
+			"HOME=" + homeDir,
+			"HC_SESSION=att-stale",
+		})
+		var started []string
+		var srv *muxertest.FakeHCServer
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			started = append(started, strings.TrimSpace(name+" "+strings.Join(args, " ")))
+			srv = startFakeHCServer(t)
+			if err := os.MkdirAll(filepath.Dir(runSock), 0o755); err != nil {
+				return nil, err
+			}
+			if err := os.Symlink(srv.SockPath, runSock); err != nil {
+				return nil, err
+			}
+			return nil, nil
+		})
+
+		ctx := context.Background()
+		got, err := (hcMuxer{}).ensureAttachUnit(ctx, Query{Shell: "hc attach"})
+		if err != nil || got != "" {
+			t.Fatalf("ensureAttachUnit = (%q, %v), want (\"\", nil)", got, err)
+		}
+		if len(started) != 1 || started[0] != "hc server start" {
+			t.Fatalf("commands = %v, want [hc server start]", started)
+		}
+		tabs, _, err := (hcMuxer{}).Tabs(ctx, Query{Shell: "hc attach"})
+		if err != nil || len(tabs) != 1 {
+			t.Fatalf("Tabs after stale-socket autostart = (%+v, %v), want 1 terminal", tabs, err)
+		}
+	})
+}
+
+// TestHCSocketSwitchAcrossCandidates verifies hcMuxer (Tabs, Source, NewTab)
+// and hcHubFor do not get pinned to a dead/stale socket when herdr-core stops
+// at one candidate path and restarts at another (and back again).
+func TestHCSocketSwitchAcrossCandidates(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix-domain sockets are not supported on windows")
+	}
+	tmp, err := os.MkdirTemp("/tmp", "hc-sw-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+	runDir := filepath.Join(tmp, "run")
+	stateDir := filepath.Join(tmp, "state")
+	runSock := filepath.Join(runDir, "herdr-core", "switch.sock")
+	stateSock := filepath.Join(stateDir, "herdr-core", "switch", "switch.sock")
+	t.Cleanup(func() {
+		closeHCHub(runSock)
+		closeHCHub(stateSock)
+	})
+	withEnviron(t, []string{
+		"XDG_RUNTIME_DIR=" + runDir,
+		"XDG_STATE_HOME=" + stateDir,
+		"HC_SESSION=switch",
+	})
+
+	ctx := context.Background()
+	q := Query{Shell: "hc attach", Cols: 80, Rows: 24}
+
+	// Phase 1: live server at XDG_STATE_HOME socket.
+	srv1 := startFakeHCServer(t, muxertest.HCTerminal{Address: "t-state-1", Argv: []string{"sh"}, State: "live"})
+	if err := os.MkdirAll(filepath.Dir(stateSock), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(srv1.SockPath, stateSock); err != nil {
+		t.Fatal(err)
+	}
+	tabs, _, err := (hcMuxer{}).Tabs(ctx, q)
+	if err != nil || len(tabs) != 1 || tabs[0].ID != "t-state-1" {
+		t.Fatalf("phase 1 Tabs = (%+v, %v), want [t-state-1]", tabs, err)
+	}
+
+	// Phase 2: srv1 stops leaving stale stateSock; srv2 starts at runSock.
+	srv1.Close()
+	_ = os.Remove(stateSock)
+	createStaleSocket(t, stateSock)
+
+	srv2 := startFakeHCServer(t, muxertest.HCTerminal{Address: "t-run-2", Argv: []string{"sh"}, State: "live"})
+	if err := os.MkdirAll(filepath.Dir(runSock), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(srv2.SockPath, runSock); err != nil {
+		t.Fatal(err)
+	}
+	tabs, _, err = (hcMuxer{}).Tabs(ctx, q)
+	if err != nil || len(tabs) != 1 || tabs[0].ID != "t-run-2" {
+		t.Fatalf("phase 2 Tabs = (%+v, %v), want [t-run-2]", tabs, err)
+	}
+	stream, err := (hcMuxer{}).Source(ctx, q, "t-run-2")
+	if err != nil {
+		t.Fatalf("phase 2 Source = %v", err)
+	}
+	_ = stream.Close()
+
+	// Phase 3: srv2 stops leaving stale runSock; srv3 restarts at stateSock
+	// (reusing the previously cached hcHub key for stateSock).
+	srv2.Close()
+	_ = os.Remove(runSock)
+	createStaleSocket(t, runSock)
+
+	srv3 := startFakeHCServer(t, muxertest.HCTerminal{Address: "t-state-3", Argv: []string{"sh"}, State: "live"})
+	_ = os.Remove(stateSock)
+	if err := os.Symlink(srv3.SockPath, stateSock); err != nil {
+		t.Fatal(err)
+	}
+	tabs, _, err = (hcMuxer{}).Tabs(ctx, q)
+	if err != nil || len(tabs) != 1 || tabs[0].ID != "t-state-3" {
+		t.Fatalf("phase 3 Tabs = (%+v, %v), want [t-state-3]", tabs, err)
+	}
+
+	// Phase 4: srv3 stops leaving only stale sockets; NewTab auto-starts srv4.
+	srv3.Close()
+	_ = os.Remove(stateSock)
+	createStaleSocket(t, stateSock)
+	var started []string
+	withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+		started = append(started, strings.TrimSpace(name+" "+strings.Join(args, " ")))
+		srv4 := startFakeHCServer(t)
+		_ = os.Remove(runSock)
+		if err := os.Symlink(srv4.SockPath, runSock); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	})
+	id, err := (hcMuxer{}).NewTab(ctx, q, NewTabOpts{})
+	if err != nil || id == "" {
+		t.Fatalf("phase 4 NewTab = (%q, %v), want created terminal id", id, err)
+	}
+	if len(started) != 1 || started[0] != "hc server start" {
+		t.Fatalf("phase 4 commands = %v, want [hc server start]", started)
+	}
 }
 
 func TestHCRichStatusTitleProgressSinceAndApp(t *testing.T) {
