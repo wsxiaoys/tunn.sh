@@ -9,13 +9,12 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"errors"
 	"io"
-	"math/big"
 	"net"
 	"net/netip"
+	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,109 +24,6 @@ import (
 	"golang.org/x/crypto/ssh"
 	"tunn.sh/internal/x/link"
 )
-
-func testQUICPair(t *testing.T, srv *Server, optsFn func(hostPub ed25519.PublicKey) ServeOptions) (*quic.Conn, ed25519.PublicKey, func()) {
-	t.Helper()
-	hostPub, hostPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
-	tmpl := &x509.Certificate{
-		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: "test-exit"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, hostPub, hostPriv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: hostPriv}
-	srvTLS := &tls.Config{
-		Certificates:           []tls.Certificate{cert},
-		NextProtos:             []string{link.DirectALPNExit},
-		MinVersion:             tls.VersionTLS13,
-		SessionTicketsDisabled: true,
-	}
-	cliTLS := &tls.Config{
-		InsecureSkipVerify:     true,
-		NextProtos:             []string{link.DirectALPNExit},
-		MinVersion:             tls.VersionTLS13,
-		SessionTicketsDisabled: true,
-	}
-
-	spc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	str := &quic.Transport{Conn: spc}
-	ln, err := str.Listen(srvTLS, &quic.Config{
-		MaxIncomingStreams: 513,
-		EnableDatagrams:    true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		sc, err := ln.Accept(ctx)
-		if err != nil {
-			return
-		}
-		st0, err := sc.AcceptStream(ctx)
-		if err != nil {
-			_ = sc.CloseWithError(0, "")
-			return
-		}
-		opts := optsFn(hostPub)
-		opts.HostPub = hostPub
-		srv.ServeConn(ctx, sc, st0, opts)
-	}()
-
-	cpc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctr := &quic.Transport{Conn: cpc}
-	dctx, dcancel := context.WithTimeout(ctx, 5*time.Second)
-	defer dcancel()
-	cc, err := ctr.Dial(dctx, spc.LocalAddr(), cliTLS, &quic.Config{EnableDatagrams: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	cleanup := func() {
-		_ = cc.CloseWithError(0, "")
-		cancel()
-		_ = ln.Close()
-		wg.Wait()
-		_ = ctr.Close()
-		_ = cpc.Close()
-		_ = str.Close()
-		_ = spc.Close()
-	}
-	return cc, hostPub, cleanup
-}
-
-func newTestSigner(t *testing.T) ssh.Signer {
-	t.Helper()
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s, err := ssh.NewSignerFromKey(priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return s
-}
 
 func staticSigners(signers ...ssh.Signer) SignerSource {
 	return func(context.Context) ([]ssh.Signer, func(), error) {
@@ -711,7 +607,7 @@ func TestDialAllowedTCPHappyEyeballs(t *testing.T) {
 					<-releaseLate
 					c1, c2 := net.Pipe()
 					_ = c2.Close()
-					return &closeNotifyConn{Conn: c1, onClose: func() { close(lateClosed) }}, nil
+					return &closeTrackingConn{Conn: c1, onClose: func() { close(lateClosed) }}, nil
 				}
 				c1, c2 := net.Pipe()
 				_ = c2.Close()
@@ -734,21 +630,6 @@ func TestDialAllowedTCPHappyEyeballs(t *testing.T) {
 			t.Fatal("late-winning losing socket was not closed")
 		}
 	})
-}
-
-type closeNotifyConn struct {
-	net.Conn
-	once    sync.Once
-	onClose func()
-}
-
-func (c *closeNotifyConn) Close() error {
-	c.once.Do(func() {
-		if c.onClose != nil {
-			c.onClose()
-		}
-	})
-	return c.Conn.Close()
 }
 
 func TestMaxTCPStreamsCap(t *testing.T) {
@@ -896,161 +777,57 @@ func TestCtxCancelWithoutDeadline(t *testing.T) {
 
 	t.Run("DialSession", func(t *testing.T) {
 		t.Parallel()
-		hostPub, hostPriv, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
-		tmpl := &x509.Certificate{
-			SerialNumber: serial,
-			Subject:      pkix.Name{CommonName: "stalled-exit"},
-			NotBefore:    time.Now().Add(-time.Hour),
-			NotAfter:     time.Now().Add(time.Hour),
-			KeyUsage:     x509.KeyUsageDigitalSignature,
-			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		}
-		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, hostPub, hostPriv)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: hostPriv}
-		spc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer spc.Close()
-		str := &quic.Transport{Conn: spc}
-		defer str.Close()
-		ln, err := str.Listen(&tls.Config{
-			Certificates:           []tls.Certificate{cert},
-			NextProtos:             []string{link.DirectALPNExit},
-			MinVersion:             tls.VersionTLS13,
-			SessionTicketsDisabled: true,
-		}, &quic.Config{EnableDatagrams: true})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer ln.Close()
-
-		srvCtx, cancelSrv := context.WithCancel(context.Background())
-		defer cancelSrv()
 		helloRead := make(chan struct{})
-		go func() {
-			sc, err := ln.Accept(srvCtx)
+		cc, hostPub, cleanup := testQUICRawPair(t, func(ctx context.Context, sc *quic.Conn, _ ed25519.PublicKey) {
+			st0, err := sc.AcceptStream(ctx)
 			if err != nil {
 				return
 			}
-			st0, err := sc.AcceptStream(srvCtx)
-			if err != nil {
-				return
-			}
-			// Read hello and stall without replying.
 			var hello [2]byte
 			_, _ = io.ReadFull(st0, hello[:])
 			close(helloRead)
-			<-srvCtx.Done()
-		}()
+			<-ctx.Done()
+		})
+		defer cleanup()
 
-		cpc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer cpc.Close()
-		ctr := &quic.Transport{Conn: cpc}
-		defer ctr.Close()
-
-		dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer dcancel()
-		cc, err := ctr.Dial(dctx, spc.LocalAddr(), &tls.Config{
-			InsecureSkipVerify:     true,
-			NextProtos:             []string{link.DirectALPNExit},
-			MinVersion:             tls.VersionTLS13,
-			SessionTicketsDisabled: true,
-		}, &quic.Config{EnableDatagrams: true})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer cc.CloseWithError(0, "")
-
-		// Cancelable context WITHOUT a deadline; cancel once the server has
-		// received the client hello and is stalling on the reply.
 		reqCtx, reqCancel := context.WithCancel(context.Background())
 		defer reqCancel()
-
 		errCh := make(chan error, 1)
 		go func() {
 			_, err := DialSession(reqCtx, cc, hostPub, staticSigners(newTestSigner(t)))
 			errCh <- err
 		}()
-		select {
-		case <-helloRead:
-			reqCancel()
-		case <-time.After(2 * time.Second):
-			t.Fatal("server never received DialSession hello")
-		}
-		select {
-		case err := <-errCh:
-			if !errors.Is(err, context.Canceled) {
-				t.Fatalf("DialSession = %v, want context.Canceled", err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("DialSession did not abort on context cancellation without deadline")
+		waitClosed(t, helloRead, 2*time.Second, "DialSession hello")
+		reqCancel()
+		if err := recvWithin(t, errCh, 2*time.Second, "DialSession cancel"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("DialSession = %v, want context.Canceled", err)
 		}
 	})
 
 	t.Run("DialTCP", func(t *testing.T) {
 		t.Parallel()
-		key := newTestSigner(t)
 		dialEntered := make(chan struct{})
 		srv := &Server{
 			DialTCP: func(ctx context.Context, _ netip.AddrPort) (net.Conn, error) {
 				close(dialEntered)
-				// Stall until server context ends.
 				<-ctx.Done()
 				return nil, ctx.Err()
 			},
 		}
-		cc, hostPub, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
-			return ServeOptions{
-				PrefaceTimeout: 5 * time.Second,
-				AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool {
-					return true
-				},
-			}
-		})
+		sess, cleanup := dialTestSession(t, srv)
 		defer cleanup()
 
-		authCtx, authCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer authCancel()
-		sess, err := DialSession(authCtx, cc, hostPub, staticSigners(key))
-		if err != nil {
-			t.Fatalf("DialSession: %v", err)
-		}
-		defer sess.Close()
-
-		// Cancelable context WITHOUT a deadline; cancel once the server's
-		// DialTCP handler is blocked.
 		dialCtx, dialCancel := context.WithCancel(context.Background())
 		defer dialCancel()
-
 		errCh := make(chan error, 1)
 		go func() {
 			_, err := sess.DialTCP(dialCtx, "93.184.216.34", 80)
 			errCh <- err
 		}()
-		select {
-		case <-dialEntered:
-			dialCancel()
-		case <-time.After(2 * time.Second):
-			t.Fatal("server DialTCP was never entered")
-		}
-		select {
-		case err := <-errCh:
-			if !errors.Is(err, context.Canceled) {
-				t.Fatalf("DialTCP = %v, want context.Canceled", err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("DialTCP did not abort on context cancellation without deadline")
+		waitClosed(t, dialEntered, 2*time.Second, "server DialTCP")
+		dialCancel()
+		if err := recvWithin(t, errCh, 2*time.Second, "DialTCP cancel"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("DialTCP = %v, want context.Canceled", err)
 		}
 	})
 }
@@ -1087,23 +864,491 @@ func TestDialSessionAuthHandshakeBoundedOnUnboundedContext(t *testing.T) {
 	}
 }
 
-func eventually(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+// blackholeUDPProxy forwards loopback UDP packets between a QUIC client and
+// server, allowing tests to toggle a silent bidirectional blackhole without
+// closing either endpoint socket.
+type blackholeUDPProxy struct {
+	conn *net.UDPConn
+	srv  *net.UDPAddr
+	drop atomic.Bool
+	done chan struct{}
+}
+
+func newBlackholeUDPProxy(t *testing.T, srvAddr *net.UDPAddr) *blackholeUDPProxy {
 	t.Helper()
-	if cond() {
-		return
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
 	}
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
-	ticker := time.NewTicker(5 * time.Millisecond)
-	defer ticker.Stop()
+	p := &blackholeUDPProxy{
+		conn: pc,
+		srv:  srvAddr,
+		done: make(chan struct{}),
+	}
+	go p.loop()
+	return p
+}
+
+func (p *blackholeUDPProxy) Addr() *net.UDPAddr {
+	return p.conn.LocalAddr().(*net.UDPAddr)
+}
+
+func (p *blackholeUDPProxy) loop() {
+	defer close(p.done)
+	buf := make([]byte, 65536)
+	var cliAddr *net.UDPAddr
 	for {
-		select {
-		case <-ticker.C:
-			if cond() {
+		n, from, err := p.conn.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		isServer := from.Port == p.srv.Port && from.IP.Equal(p.srv.IP)
+		if !isServer {
+			cliAddr = from
+		}
+		if p.drop.Load() {
+			continue
+		}
+		if isServer {
+			if cliAddr != nil {
+				_, _ = p.conn.WriteToUDP(buf[:n], cliAddr)
+			}
+		} else {
+			_, _ = p.conn.WriteToUDP(buf[:n], p.srv)
+		}
+	}
+}
+
+func (p *blackholeUDPProxy) Close() {
+	_ = p.conn.Close()
+	<-p.done
+}
+
+type realQUICExitHarness struct {
+	client    *Client
+	proxy     *blackholeUDPProxy
+	dialCount atomic.Int32
+	sessMu    sync.Mutex
+	lastSess  *Session
+	cleanup   func()
+}
+
+func (h *realQUICExitHarness) LastSession() *Session {
+	h.sessMu.Lock()
+	defer h.sessMu.Unlock()
+	return h.lastSess
+}
+
+func newRealQUICExitHarness(t *testing.T, dialTCPFn func(ctx context.Context, ap netip.AddrPort) (net.Conn, error)) *realQUICExitHarness {
+	t.Helper()
+	cert, hostPub := selfSignedEd25519Cert(t)
+	key := newTestSigner(t)
+
+	srvTLS := &tls.Config{
+		Certificates:           []tls.Certificate{cert},
+		NextProtos:             []string{link.DirectALPNExit},
+		MinVersion:             tls.VersionTLS13,
+		SessionTicketsDisabled: true,
+	}
+	cliTLS := &tls.Config{
+		InsecureSkipVerify:     true,
+		NextProtos:             []string{link.DirectALPNExit},
+		MinVersion:             tls.VersionTLS13,
+		SessionTicketsDisabled: true,
+	}
+
+	spc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	str := &quic.Transport{Conn: spc}
+	ln, err := str.Listen(srvTLS, &quic.Config{
+		MaxIncomingStreams: 513,
+		EnableDatagrams:    true,
+		MaxIdleTimeout:     30 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Server{
+		DialTCP: dialTCPFn,
+	}
+
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	var srvWG sync.WaitGroup
+	srvWG.Add(1)
+	go func() {
+		defer srvWG.Done()
+		for {
+			sc, err := ln.Accept(srvCtx)
+			if err != nil {
 				return
 			}
-		case <-deadline.C:
-			t.Fatalf("timed out after %v waiting for %s", timeout, desc)
+			srvWG.Add(1)
+			go func(sc *quic.Conn) {
+				defer srvWG.Done()
+				st0, err := sc.AcceptStream(srvCtx)
+				if err != nil {
+					_ = sc.CloseWithError(0, "")
+					return
+				}
+				srv.ServeConn(srvCtx, sc, st0, ServeOptions{
+					HostPub:        hostPub,
+					PrefaceTimeout: 5 * time.Second,
+					AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool {
+						return true
+					},
+				})
+			}(sc)
+		}
+	}()
+
+	proxy := newBlackholeUDPProxy(t, spc.LocalAddr().(*net.UDPAddr))
+
+	var (
+		transMu    sync.Mutex
+		transports []*quic.Transport
+		udpConns   []*net.UDPConn
+	)
+
+	h := &realQUICExitHarness{proxy: proxy}
+	h.client = NewClient(ClientConfig{
+		IdleTimeout:         time.Hour,
+		ProbeDelay:          time.Hour,
+		HealthCheckInterval: time.Hour,
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			h.dialCount.Add(1)
+			cpc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				return DialResult{}, err
+			}
+			ctr := &quic.Transport{Conn: cpc}
+			cc, err := ctr.Dial(ctx, proxy.Addr(), cliTLS, &quic.Config{
+				EnableDatagrams: true,
+				MaxIdleTimeout:  30 * time.Second,
+			})
+			if err != nil {
+				_ = ctr.Close()
+				_ = cpc.Close()
+				return DialResult{}, err
+			}
+			sess, err := DialSession(ctx, cc, hostPub, staticSigners(key))
+			if err != nil {
+				_ = cc.CloseWithError(0, "")
+				_ = ctr.Close()
+				_ = cpc.Close()
+				return DialResult{}, err
+			}
+			transMu.Lock()
+			transports = append(transports, ctr)
+			udpConns = append(udpConns, cpc)
+			transMu.Unlock()
+
+			h.sessMu.Lock()
+			h.lastSess = sess
+			h.sessMu.Unlock()
+
+			return DialResult{Session: sess, PathKind: "direct"}, nil
+		},
+	})
+
+	h.cleanup = func() {
+		h.client.Close()
+		proxy.Close()
+		srvCancel()
+		_ = ln.Close()
+		srvWG.Wait()
+		transMu.Lock()
+		for _, tr := range transports {
+			_ = tr.Close()
+		}
+		for _, pc := range udpConns {
+			_ = pc.Close()
+		}
+		transMu.Unlock()
+		_ = str.Close()
+		_ = spc.Close()
+	}
+	return h
+}
+
+func verifyEagerEcho(t *testing.T, c *Client) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := c.DialTCPEager(ctx, "93.184.216.34", 443)
+	if err != nil {
+		t.Fatalf("DialTCPEager(echo): %v", err)
+	}
+	defer conn.Close()
+	msg := []byte("hello-eager-quic")
+	if _, err := conn.Write(msg); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatalf("ReadFull: %v", err)
+	}
+	if !bytes.Equal(got, msg) {
+		t.Fatalf("echo = %q, want %q", got, msg)
+	}
+}
+
+func assertDeadlineTimeoutErr(t *testing.T, err error) {
+	t.Helper()
+	var ne net.Error
+	if !errors.Is(err, os.ErrDeadlineExceeded) || !errors.As(err, &ne) || !ne.Timeout() {
+		t.Fatalf("Read err = %v, want os.ErrDeadlineExceeded net.Error timeout", err)
+	}
+}
+
+func newSelectedEagerQUICCase(t *testing.T) (*realQUICExitHarness, *Session, *atomic.Bool, chan struct{}) {
+	t.Helper()
+	echoAddr, closeEcho := startLocalTCPEcho(t)
+	t.Cleanup(closeEcho)
+	var hang atomic.Bool
+	entered := make(chan struct{}, 1)
+	h := newRealQUICExitHarness(t, func(ctx context.Context, _ netip.AddrPort) (net.Conn, error) {
+		if hang.Load() {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", echoAddr)
+	})
+	t.Cleanup(h.cleanup)
+	selCtx, selCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer selCancel()
+	if _, err := h.client.Select(selCtx, ExitNode{Name: "tokyo"}); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+	return h, h.LastSession(), &hang, entered
+}
+
+func assertEagerSessionReused(t *testing.T, h *realQUICExitHarness, sess *Session, hang *atomic.Bool, reason string) {
+	t.Helper()
+	if got := h.client.Status(); got != StatusDirect {
+		t.Fatalf("Status = %q, want %q (%s)", got, StatusDirect, reason)
+	}
+	if err := sess.Conn().Context().Err(); err != nil {
+		t.Fatalf("underlying QUIC conn unexpectedly closed (%s): %v", reason, err)
+	}
+	hang.Store(false)
+	verifyEagerEcho(t, h.client)
+	if got := h.dialCount.Load(); got != 1 {
+		t.Fatalf("dialCount = %d, want 1 (session should be reused)", got)
+	}
+}
+
+func TestClientDialTCPEagerRealQUIC(t *testing.T) {
+	t.Parallel()
+
+	t.Run("status_deadline_alive_session_not_evicted", func(t *testing.T) {
+		t.Parallel()
+		h, sess, hang, entered := newSelectedEagerQUICCase(t)
+		hang.Store(true)
+		dialCtx, dialCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer dialCancel()
+		conn, err := h.client.DialTCPEager(dialCtx, "93.184.216.34", 443)
+		if err != nil {
+			t.Fatalf("DialTCPEager: %v", err)
+		}
+		recvWithin(t, entered, 2*time.Second, "server DialTCP entered")
+		var buf [16]byte
+		_, rerr := conn.Read(buf[:])
+		_ = conn.Close()
+		assertDeadlineTimeoutErr(t, rerr)
+		assertEagerSessionReused(t, h, sess, hang, "statusDeadline on alive session")
+	})
+
+	t.Run("user_read_deadline_before_status_not_evicted", func(t *testing.T) {
+		t.Parallel()
+		h, sess, hang, _ := newSelectedEagerQUICCase(t)
+		verifyEagerEcho(t, h.client)
+		hang.Store(true)
+		dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer dialCancel()
+
+		for _, drop := range []bool{false, true} {
+			h.proxy.drop.Store(drop)
+			conn, err := h.client.DialTCPEager(dialCtx, "93.184.216.34", 443)
+			if err != nil {
+				t.Fatalf("DialTCPEager(drop=%v): %v", drop, err)
+			}
+			if err := conn.SetReadDeadline(time.Now().Add(40 * time.Millisecond)); err != nil {
+				t.Fatalf("SetReadDeadline: %v", err)
+			}
+			var buf [16]byte
+			_, rerr := conn.Read(buf[:])
+			_ = conn.Close()
+			h.proxy.drop.Store(false)
+			assertDeadlineTimeoutErr(t, rerr)
+			if got := h.client.Status(); got != StatusDirect || sess.Conn().Context().Err() != nil {
+				t.Fatalf("drop=%v evicted live session: status=%q connErr=%v", drop, got, sess.Conn().Context().Err())
+			}
+		}
+		assertEagerSessionReused(t, h, sess, hang, "user SetReadDeadline")
+	})
+
+	t.Run("local_close_while_waiting_status_not_evicted", func(t *testing.T) {
+		t.Parallel()
+		h, sess, hang, entered := newSelectedEagerQUICCase(t)
+		hang.Store(true)
+		dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer dialCancel()
+		conn, err := h.client.DialTCPEager(dialCtx, "93.184.216.34", 443)
+		if err != nil {
+			t.Fatalf("DialTCPEager: %v", err)
+		}
+		readStarted := make(chan struct{})
+		readErrCh := make(chan error, 1)
+		go func() {
+			close(readStarted)
+			var buf [16]byte
+			_, err := conn.Read(buf[:])
+			readErrCh <- err
+		}()
+		recvWithin(t, entered, 2*time.Second, "server DialTCP entered")
+		<-readStarted
+		runtime.Gosched()
+		if err := conn.Close(); err != nil {
+			t.Fatalf("conn.Close: %v", err)
+		}
+		if rerr := recvWithin(t, readErrCh, 2*time.Second, "Read unblock after Close"); rerr == nil {
+			t.Fatal("Read unexpectedly succeeded after local Close")
+		}
+		assertEagerSessionReused(t, h, sess, hang, "local stream Close")
+	})
+
+	t.Run("silently_dead_session_status_deadline_evicted", func(t *testing.T) {
+		t.Parallel()
+		h, sess, _, _ := newSelectedEagerQUICCase(t)
+		verifyEagerEcho(t, h.client)
+		h.proxy.drop.Store(true)
+
+		dialCtx, dialCancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer dialCancel()
+		conn, err := h.client.DialTCPEager(dialCtx, "93.184.216.34", 443)
+		if err != nil {
+			t.Fatalf("DialTCPEager: %v", err)
+		}
+		var buf [16]byte
+		_, rerr := conn.Read(buf[:])
+		_ = conn.Close()
+		assertDeadlineTimeoutErr(t, rerr)
+		if got := h.client.Status(); got != StatusIdle {
+			t.Fatalf("Status = %q, want %q (silently dead session should be evicted)", got, StatusIdle)
+		}
+		if err := sess.Conn().Context().Err(); err == nil {
+			t.Fatal("evicted session QUIC conn was not closed")
+		}
+	})
+
+	t.Run("single_stream_reset_alive_conn_not_evicted", func(t *testing.T) {
+		t.Parallel()
+		cc, hostPub, cleanup := testQUICRawPair(t, func(ctx context.Context, sc *quic.Conn, _ ed25519.PublicKey) {
+			st0, err := sc.AcceptStream(ctx)
+			if err != nil {
+				return
+			}
+			var hdr [2]byte
+			if _, err := io.ReadFull(st0, hdr[:]); err != nil {
+				return
+			}
+			if _, err := readAuthProofs(st0); err != nil {
+				return
+			}
+			if _, err := st0.Write([]byte{StatusOK}); err != nil {
+				return
+			}
+			st1, err := sc.AcceptStream(ctx)
+			if err != nil {
+				return
+			}
+			_, _ = ReadTCPRequest(st1)
+			st1.CancelWrite(42)
+			st1.CancelRead(42)
+			<-ctx.Done()
+			_ = sc.CloseWithError(0, "")
+		})
+		defer cleanup()
+
+		key := newTestSigner(t)
+		var sess *Session
+		c := NewClient(ClientConfig{
+			IdleTimeout:         time.Hour,
+			ProbeDelay:          time.Hour,
+			HealthCheckInterval: time.Hour,
+			Dial: func(ctx context.Context, _ ExitNode) (DialResult, error) {
+				s, err := DialSession(ctx, cc, hostPub, staticSigners(key))
+				if err != nil {
+					return DialResult{}, err
+				}
+				sess = s
+				return DialResult{Session: s, PathKind: "direct"}, nil
+			},
+		})
+		defer c.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := c.Select(ctx, ExitNode{Name: "tokyo"}); err != nil {
+			t.Fatalf("Select: %v", err)
+		}
+		conn, err := c.DialTCPEager(ctx, "93.184.216.34", 443)
+		if err != nil {
+			t.Fatalf("DialTCPEager: %v", err)
+		}
+		var buf [16]byte
+		_, rerr := conn.Read(buf[:])
+		_ = conn.Close()
+
+		var se *quic.StreamError
+		if !errors.As(rerr, &se) {
+			t.Fatalf("Read err = %v, want *quic.StreamError", rerr)
+		}
+		if got := c.Status(); got != StatusDirect || sess.Conn().Context().Err() != nil {
+			t.Fatalf("single-stream reset evicted live QUIC session: status=%q connErr=%v", got, sess.Conn().Context().Err())
+		}
+	})
+}
+
+type mockTimeoutNetErr struct{}
+
+func (mockTimeoutNetErr) Error() string   { return "mock timeout" }
+func (mockTimeoutNetErr) Timeout() bool   { return true }
+func (mockTimeoutNetErr) Temporary() bool { return true }
+
+func TestErrorClassificationForEviction(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		err            error
+		wantDeadline   bool
+		wantFatalAlive bool
+		wantFatalDead  bool
+	}{
+		{"context.DeadlineExceeded", context.DeadlineExceeded, true, false, false},
+		{"os.ErrDeadlineExceeded", os.ErrDeadlineExceeded, true, false, false},
+		{"net.Error timeout", mockTimeoutNetErr{}, true, false, false},
+		{"quic.IdleTimeoutError", &quic.IdleTimeoutError{}, false, true, true},
+		{"quic.HandshakeTimeoutError", &quic.HandshakeTimeoutError{}, false, true, true},
+		{"local StreamError", &quic.StreamError{StreamID: 4, ErrorCode: 0, Remote: false}, false, false, true},
+		{"remote StreamError", &quic.StreamError{StreamID: 4, ErrorCode: 42, Remote: true}, false, false, true},
+	} {
+		if got := isDeadlineError(tc.err); got != tc.wantDeadline {
+			t.Errorf("isDeadlineError(%s) = %v, want %v", tc.name, got, tc.wantDeadline)
+		}
+		if got := isSessionFatalErrorForConn(tc.err, true); got != tc.wantFatalAlive {
+			t.Errorf("isSessionFatalErrorForConn(%s, alive=true) = %v, want %v", tc.name, got, tc.wantFatalAlive)
+		}
+		if got := isSessionFatalErrorForConn(tc.err, false); got != tc.wantFatalDead {
+			t.Errorf("isSessionFatalErrorForConn(%s, alive=false) = %v, want %v", tc.name, got, tc.wantFatalDead)
 		}
 	}
 }

@@ -15,56 +15,14 @@ import (
 	"time"
 )
 
-type fakeExitSession struct {
-	node      string
-	dialCalls atomic.Int32
-	closed    atomic.Int32
-	dialTCPFn func(ctx context.Context, host string, port uint16) (net.Conn, error)
-	openUDPFn func() (ExitUDPSession, error)
-}
-
-func (f *fakeExitSession) DialTCP(ctx context.Context, host string, port uint16) (net.Conn, error) {
-	f.dialCalls.Add(1)
-	if f.dialTCPFn != nil {
-		return f.dialTCPFn(ctx, host, port)
-	}
-	c1, c2 := net.Pipe()
-	go func() {
-		defer c2.Close()
-		_, _ = fmt.Fprintf(c2, "%s:%s:%d", f.node, host, port)
-	}()
-	return c1, nil
-}
-
-func (f *fakeExitSession) OpenUDPSession() (ExitUDPSession, error) {
-	if f.openUDPFn != nil {
-		return f.openUDPFn()
-	}
-	return nil, ErrDatagramsUnsupported
-}
-
-func (f *fakeExitSession) Close() error {
-	f.closed.Add(1)
-	return nil
-}
-
 func TestClientLifecycleConnectReapAndLazyRedial(t *testing.T) {
 	t.Parallel()
+	clk := newTestClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	nowFn, advance := clk.Now, clk.Advance
 	var (
 		mu       sync.Mutex
-		now      = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 		sessions []*fakeExitSession
 	)
-	nowFn := func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return now
-	}
-	advance := func(d time.Duration) {
-		mu.Lock()
-		now = now.Add(d)
-		mu.Unlock()
-	}
 
 	c := NewClient(ClientConfig{
 		IdleTimeout:  15 * time.Minute,
@@ -349,41 +307,14 @@ func TestClientEvictsDeadSessionOnTransportError(t *testing.T) {
 	}
 }
 
-type fakeRemoteIPSession struct {
-	fakeExitSession
-	mu       sync.Mutex
-	remoteIP netip.Addr
-}
-
-func (f *fakeRemoteIPSession) RemoteIP() netip.Addr {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.remoteIP
-}
-
-func (f *fakeRemoteIPSession) setRemoteIP(ip netip.Addr) {
-	f.mu.Lock()
-	f.remoteIP = ip
-	f.mu.Unlock()
-}
-
 func TestClientRemoteIPLifecycle(t *testing.T) {
 	t.Parallel()
+	clk := newTestClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	nowFn, advance := clk.Now, clk.Advance
 	var (
 		mu      sync.Mutex
-		now     = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 		liveMap = make(map[string]*fakeRemoteIPSession)
 	)
-	nowFn := func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return now
-	}
-	advance := func(d time.Duration) {
-		mu.Lock()
-		now = now.Add(d)
-		mu.Unlock()
-	}
 
 	ipA := netip.MustParseAddr("93.184.216.34")
 	ipB := netip.MustParseAddr("93.184.216.35")
@@ -709,14 +640,12 @@ func TestClientHighRTTDirectWANHotSwapsToPeerRelayWithGracefulDrain(t *testing.T
 		Log:          &logBuf,
 		ProbeDelay:   10 * time.Millisecond,
 		ProbeBackoff: []time.Duration{20 * time.Millisecond},
-		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-			return DialResult{
-				Session:  directSess,
-				PathKind: "direct-wan",
-				RemoteIP: netip.MustParseAddr("198.51.100.10"),
-				RTT:      240 * time.Millisecond,
-			}, nil
-		},
+		Dial: staticDial(DialResult{
+			Session:  directSess,
+			PathKind: "direct-wan",
+			RemoteIP: netip.MustParseAddr("198.51.100.10"),
+			RTT:      240 * time.Millisecond,
+		}),
 		PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
 			close(probeStarted)
 			<-releaseProbe
@@ -798,14 +727,12 @@ func TestClientLowRTTDirectWANDoesNotProbePeerRelay(t *testing.T) {
 		c := NewClient(ClientConfig{
 			ProbeDelay:   10 * time.Millisecond,
 			ProbeBackoff: []time.Duration{20 * time.Millisecond},
-			Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-				return DialResult{
-					Session:  directSess,
-					PathKind: "direct-wan",
-					RemoteIP: netip.MustParseAddr("198.51.100.10"),
-					RTT:      80 * time.Millisecond, // < 100ms threshold
-				}, nil
-			},
+			Dial: staticDial(DialResult{
+				Session:  directSess,
+				PathKind: "direct-wan",
+				RemoteIP: netip.MustParseAddr("198.51.100.10"),
+				RTT:      80 * time.Millisecond, // < 100ms threshold
+			}),
 			PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
 				probeCalls.Add(1)
 				return DialResult{
@@ -872,13 +799,11 @@ func TestClientPeerRelayProbeRejectedWhenInsufficientMarginOrLossy(t *testing.T)
 				PeerRelayRTTThreshold: tc.threshold,
 				ProbeDelay:            10 * time.Millisecond,
 				ProbeBackoff:          []time.Duration{5 * time.Second},
-				Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-					return DialResult{
-						Session:  directSess,
-						PathKind: "direct-wan",
-						RTT:      tc.directRTT,
-					}, nil
-				},
+				Dial: staticDial(DialResult{
+					Session:  directSess,
+					PathKind: "direct-wan",
+					RTT:      tc.directRTT,
+				}),
 				PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
 					defer probeOnce.Do(func() { close(probeDone) })
 					return DialResult{
@@ -921,14 +846,12 @@ func TestClientPeerRelayUpgradesToFasterDirectAndDoesNotOscillate(t *testing.T) 
 		c := NewClient(ClientConfig{
 			ProbeDelay:   10 * time.Millisecond,
 			ProbeBackoff: []time.Duration{15 * time.Millisecond},
-			Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-				return DialResult{
-					Session:  relaySess,
-					PathKind: "peer-relay",
-					RemoteIP: netip.MustParseAddr("203.0.113.20"),
-					RTT:      120 * time.Millisecond, // curCost = 80ms
-				}, nil
-			},
+			Dial: staticDial(DialResult{
+				Session:  relaySess,
+				PathKind: "peer-relay",
+				RemoteIP: netip.MustParseAddr("203.0.113.20"),
+				RTT:      120 * time.Millisecond, // curCost = 80ms
+			}),
 			DirectDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
 				n := directAttempts.Add(1)
 				if n == 1 {
@@ -1111,12 +1034,8 @@ func TestClientOnStatusChangeTransitions(t *testing.T) {
 				RTT:      220 * time.Millisecond,
 			}, nil
 		},
-		PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-			return DialResult{
-				Session:  &fakeExitSession{node: node.Name + "-pr"},
-				PathKind: "peer-relay",
-				RTT:      60 * time.Millisecond,
-			}, nil
+		PeerRelayDial: func(_ context.Context, node ExitNode) (DialResult, error) {
+			return DialResult{Session: &fakeExitSession{node: node.Name + "-pr"}, PathKind: "peer-relay", RTT: 60 * time.Millisecond}, nil
 		},
 		OnStatusChange: func(node ExitNode, status Status) {
 			mu.Lock()
@@ -1133,8 +1052,15 @@ func TestClientOnStatusChangeTransitions(t *testing.T) {
 	}
 	eventually(t, 2*time.Second, "swapSession peer-relay notification", func() bool {
 		mu.Lock()
-		defer mu.Unlock()
-		return len(events) >= 2 && events[len(events)-1] == (statusEvent{node: "exit-a", status: StatusPeerRelay})
+		done := len(events) >= 2 && events[len(events)-1] == (statusEvent{node: "exit-a", status: StatusPeerRelay})
+		mu.Unlock()
+		if !done {
+			return false
+		}
+		c.mu.Lock()
+		running := c.notifyRunning
+		c.mu.Unlock()
+		return !running
 	})
 	got := takeEvents()
 	want := []statusEvent{
@@ -1307,11 +1233,8 @@ func TestClientOnStatusChangeReentrantAndConcurrent(t *testing.T) {
 	)
 
 	c = NewClient(ClientConfig{
-		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-			return DialResult{
-				Session:  &fakeExitSession{node: node.Name},
-				PathKind: "direct-wan",
-			}, nil
+		Dial: func(_ context.Context, node ExitNode) (DialResult, error) {
+			return DialResult{Session: &fakeExitSession{node: node.Name}, PathKind: "direct-wan"}, nil
 		},
 		OnStatusChange: func(node ExitNode, status Status) {
 			// Re-entering Status() and State() must not deadlock.
@@ -1400,158 +1323,58 @@ func TestClientOnStatusChangePanicResetsNotifyRunning(t *testing.T) {
 	}
 }
 
-type fakeStatsExitSession struct {
-	fakeExitSession
-	mu         sync.Mutex
-	stats      SessionStats
-	hasStats   bool
-	statsCalls atomic.Int32
-	closedCh   chan struct{}
-	chOnce     sync.Once
-}
-
-func newFakeStatsExitSession(node string, st SessionStats) *fakeStatsExitSession {
-	return &fakeStatsExitSession{
-		fakeExitSession: fakeExitSession{node: node},
-		stats:           st,
-		hasStats:        true,
-		closedCh:        make(chan struct{}),
-	}
-}
-
-func (f *fakeStatsExitSession) setStats(st SessionStats) int32 {
-	f.mu.Lock()
-	f.stats = st
-	n := f.statsCalls.Load()
-	f.mu.Unlock()
-	return n
-}
-
-func (f *fakeStatsExitSession) Stats() (SessionStats, bool) {
-	f.mu.Lock()
-	st, hasStats := f.stats, f.hasStats
-	f.statsCalls.Add(1)
-	f.mu.Unlock()
-	return st, hasStats
-}
-
-func (f *fakeStatsExitSession) Closed() <-chan struct{} {
-	return f.closedCh
-}
-
-func (f *fakeStatsExitSession) signalClosed() {
-	f.chOnce.Do(func() { close(f.closedCh) })
-}
-
-func TestClientDirectWANLowInitialRTTClimbsAndTriggersPeerRelayProbe(t *testing.T) {
+func TestClientDirectWANHealthTriggersPeerRelayProbe(t *testing.T) {
 	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		directSess := newFakeStatsExitSession("direct-wan", SessionStats{
-			SmoothedRTT: 40 * time.Millisecond,
-			PacketsSent: 10,
+	t.Run("rtt_climbs_from_low_initial", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			directSess := newFakeStatsExitSession("direct-wan", SessionStats{SmoothedRTT: 40 * time.Millisecond, PacketsSent: 10})
+			var prProbes atomic.Int32
+			c := NewClient(ClientConfig{
+				ProbeDelay:          15 * time.Millisecond,
+				HealthCheckInterval: 10 * time.Millisecond,
+				ProbeBackoff:        []time.Duration{20 * time.Millisecond},
+				Dial:                staticDial(DialResult{Session: directSess, PathKind: "direct-wan", RTT: 40 * time.Millisecond}),
+				PeerRelayDial: func(context.Context, ExitNode) (DialResult, error) {
+					prProbes.Add(1)
+					return DialResult{Session: &fakeExitSession{node: "amp-1"}, PathKind: "peer-relay", RelayName: "amp-1", RTT: 80 * time.Millisecond}, nil
+				},
+			})
+			defer c.Close()
+			if _, err := c.Select(context.Background(), ExitNode{Name: "exit-climb"}); err != nil {
+				t.Fatalf("Select: %v", err)
+			}
+			time.Sleep(50 * time.Millisecond)
+			synctest.Wait()
+			if got := prProbes.Load(); got != 0 {
+				t.Fatalf("PeerRelayDial called %d times while RTT=40ms, want 0", got)
+			}
+			directSess.setStats(SessionStats{SmoothedRTT: 160 * time.Millisecond, PacketsSent: 20})
+			time.Sleep(25 * time.Millisecond)
+			synctest.Wait()
+			if c.Status() != StatusPeerRelay || directSess.closed.Load() != 1 {
+				t.Fatalf("expected switch to peer-relay and closed directSess; status=%q closed=%d", c.Status(), directSess.closed.Load())
+			}
 		})
-		relaySess := &fakeExitSession{node: "amp-1"}
+	})
 
-		var prProbes atomic.Int32
+	t.Run("soft_loss_at_low_rtt", func(t *testing.T) {
+		t.Parallel()
+		directSess := newFakeStatsExitSession("direct-wan", SessionStats{SmoothedRTT: 80 * time.Millisecond, PacketsSent: 100})
 		c := NewClient(ClientConfig{
 			ProbeDelay:          15 * time.Millisecond,
 			HealthCheckInterval: 10 * time.Millisecond,
 			ProbeBackoff:        []time.Duration{20 * time.Millisecond},
-			Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-				return DialResult{
-					Session:  directSess,
-					PathKind: "direct-wan",
-					RTT:      40 * time.Millisecond, // < 100ms initially
-				}, nil
-			},
-			PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-				prProbes.Add(1)
-				return DialResult{
-					Session:   relaySess,
-					PathKind:  "peer-relay",
-					RelayName: "amp-1",
-					RTT:       80 * time.Millisecond,
-				}, nil
-			},
+			Dial:                staticDial(DialResult{Session: directSess, PathKind: "direct-wan", RTT: 80 * time.Millisecond}),
+			PeerRelayDial:       staticDial(DialResult{Session: &fakeExitSession{node: "amp-clean"}, PathKind: "peer-relay", RelayName: "amp-clean", RTT: 80 * time.Millisecond}),
 		})
 		defer c.Close()
-
-		if _, err := c.Select(context.Background(), ExitNode{Name: "exit-climb"}); err != nil {
+		if _, err := c.Select(context.Background(), ExitNode{Name: "exit-softloss"}); err != nil {
 			t.Fatalf("Select: %v", err)
 		}
-
-		// While RTT stays at 40ms (< 100ms) with 0% loss, no peer-relay probe fires.
-		time.Sleep(50 * time.Millisecond)
-		synctest.Wait()
-		if got := prProbes.Load(); got != 0 {
-			t.Fatalf("PeerRelayDial called %d times while RTT=40ms, want 0", got)
-		}
-
-		// RTT climbs to 160ms (>= 100ms) -> triggers peer-relay probe and switches to 80ms amp-1.
-		directSess.setStats(SessionStats{
-			SmoothedRTT: 160 * time.Millisecond,
-			PacketsSent: 20,
-		})
-
-		// Next health tick (10ms) arms ProbeDelay (15ms), switching to peer-relay.
-		time.Sleep(25 * time.Millisecond)
-		synctest.Wait()
-		if c.Status() != StatusPeerRelay || directSess.closed.Load() != 1 {
-			t.Fatalf("expected switch to peer-relay and closed directSess; status=%q closed=%d", c.Status(), directSess.closed.Load())
-		}
-	})
-}
-
-func TestClientDirectWANSoftLossTriggersPeerRelayProbe(t *testing.T) {
-	t.Parallel()
-	// Starts at 80ms (< 100ms), then experiences 5% soft loss (>= 3%).
-	// Soft-loss penalty adds +50ms to direct-wan (effectiveCost = 80 - 45 + 50 = 85ms),
-	// so an 80ms clean peer-relay (effectiveCost = 40ms, gain = 45ms >= 25ms & >= 20% of 80ms) wins!
-	directSess := newFakeStatsExitSession("direct-wan", SessionStats{
-		SmoothedRTT: 80 * time.Millisecond,
-		PacketsSent: 100,
-		PacketsLost: 0,
-	})
-	relaySess := &fakeExitSession{node: "amp-clean"}
-
-	c := NewClient(ClientConfig{
-		ProbeDelay:          15 * time.Millisecond,
-		HealthCheckInterval: 10 * time.Millisecond,
-		ProbeBackoff:        []time.Duration{20 * time.Millisecond},
-		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-			return DialResult{
-				Session:  directSess,
-				PathKind: "direct-wan",
-				RTT:      80 * time.Millisecond,
-			}, nil
-		},
-		PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-			return DialResult{
-				Session:   relaySess,
-				PathKind:  "peer-relay",
-				RelayName: "amp-clean",
-				RTT:       80 * time.Millisecond,
-			}, nil
-		},
-	})
-	defer c.Close()
-
-	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-softloss"}); err != nil {
-		t.Fatalf("Select: %v", err)
-	}
-	eventually(t, 2*time.Second, "initial stats anchor", func() bool {
-		return directSess.statsCalls.Load() >= 2
-	})
-
-	// Inject 5% packet loss (5 lost out of 100 sent) while RTT remains 80ms.
-	directSess.setStats(SessionStats{
-		SmoothedRTT: 80 * time.Millisecond,
-		PacketsSent: 200,
-		PacketsLost: 5,
-	})
-
-	eventually(t, 2*time.Second, "switch to peer-relay on 5% soft loss", func() bool {
-		return c.Status() == StatusPeerRelay
+		eventually(t, 2*time.Second, "initial stats anchor", func() bool { return directSess.statsCalls.Load() >= 2 })
+		directSess.setStats(SessionStats{SmoothedRTT: 80 * time.Millisecond, PacketsSent: 200, PacketsLost: 5})
+		eventually(t, 2*time.Second, "switch to peer-relay on 5% soft loss", func() bool { return c.Status() == StatusPeerRelay })
 	})
 }
 
@@ -1628,14 +1451,12 @@ func TestClientPeerRelayDegradationMarksExcludedAndSwitchesLaterally(t *testing.
 				degradedEvents = append(degradedEvents, node.Name+":"+relayName)
 				mu.Unlock()
 			},
-			Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-				return DialResult{
-					Session:   relay1,
-					PathKind:  "peer-relay",
-					RelayName: "amp-1",
-					RTT:       60 * time.Millisecond,
-				}, nil
-			},
+			Dial: staticDial(DialResult{
+				Session:   relay1,
+				PathKind:  "peer-relay",
+				RelayName: "amp-1",
+				RTT:       60 * time.Millisecond,
+			}),
 			PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
 				excl := ExcludePeerRelaysFromContext(ctx)
 				mu.Lock()
@@ -1706,21 +1527,17 @@ func TestClientMinDwellBlocksImmediateSecondSwitchAndResetCallsOnReset(t *testin
 			OnReset: func() {
 				resetCalls.Add(1)
 			},
-			Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-				return DialResult{
-					Session:  directSess,
-					PathKind: "direct-wan",
-					RTT:      200 * time.Millisecond,
-				}, nil
-			},
-			PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-				return DialResult{
-					Session:   relay1,
-					PathKind:  "peer-relay",
-					RelayName: "amp-1",
-					RTT:       100 * time.Millisecond,
-				}, nil
-			},
+			Dial: staticDial(DialResult{
+				Session:  directSess,
+				PathKind: "direct-wan",
+				RTT:      200 * time.Millisecond,
+			}),
+			PeerRelayDial: staticDial(DialResult{
+				Session:   relay1,
+				PathKind:  "peer-relay",
+				RelayName: "amp-1",
+				RTT:       100 * time.Millisecond,
+			}),
 			DirectDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
 				directProbes.Add(1)
 				return DialResult{
@@ -1776,14 +1593,12 @@ func TestClientHealthyPeerRelayLateralSwitchExcludesActiveRelay(t *testing.T) {
 	c := NewClient(ClientConfig{
 		ProbeDelay:   10 * time.Millisecond,
 		ProbeBackoff: []time.Duration{20 * time.Millisecond},
-		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-			return DialResult{
-				Session:   relay1,
-				PathKind:  "peer-relay",
-				RelayName: "amp-slow",
-				RTT:       150 * time.Millisecond,
-			}, nil
-		},
+		Dial: staticDial(DialResult{
+			Session:   relay1,
+			PathKind:  "peer-relay",
+			RelayName: "amp-slow",
+			RTT:       150 * time.Millisecond,
+		}),
 		PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
 			mu.Lock()
 			if len(excluded) == 0 {
@@ -1817,56 +1632,58 @@ func TestClientHealthyPeerRelayLateralSwitchExcludesActiveRelay(t *testing.T) {
 	}
 }
 
-func TestEvictActiveSessionDoesNotStealRetiringRefcount(t *testing.T) {
+func TestClientRetiringSessionLifecycle(t *testing.T) {
 	t.Parallel()
-	oldSess := &fakeExitSession{node: "old"}
-	newSess := &fakeExitSession{node: "new"}
+	setup := func(t *testing.T, node string) (*Client, *fakeExitSession, *fakeExitSession, net.Conn, *managedSession, uint64) {
+		t.Helper()
+		oldSess := &fakeExitSession{node: node}
+		newSess := &fakeExitSession{node: node}
+		c := newSelectedClient(t, node, DialResult{Session: oldSess, PathKind: string(StatusDirectWAN), RTT: 100 * time.Millisecond})
+		conn, err := c.DialTCP(context.Background(), "example.com", 443)
+		if err != nil {
+			t.Fatalf("DialTCP: %v", err)
+		}
+		c.mu.Lock()
+		oldMS, oldGen := c.sess, c.gen
+		c.mu.Unlock()
+		return c, oldSess, newSess, conn, oldMS, oldGen
+	}
 
-	c := NewClient(ClientConfig{
-		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-			return DialResult{Session: oldSess, PathKind: "direct-wan", RTT: 100 * time.Millisecond}, nil
-		},
+	t.Run("evict_active_does_not_steal_retiring_refcount", func(t *testing.T) {
+		t.Parallel()
+		c, oldSess, newSess, conn, oldMS, oldGen := setup(t, "exit-ref")
+		c.swapSession(oldGen, oldMS, newSess, StatusPeerRelay, "amp-1", netip.MustParseAddr("203.0.113.10"), 50*time.Millisecond, 100*time.Millisecond)
+		if evicted := c.evictActiveSession(oldGen, oldMS, errSessionClosed); evicted {
+			t.Fatal("evictActiveSession returned true for retiring session, want false")
+		}
+		if oldSess.closed.Load() != 0 {
+			t.Fatalf("oldSess closed prematurely while stream active: %d", oldSess.closed.Load())
+		}
+		c.mu.Lock()
+		gotActive := oldMS.active
+		_, stillRetiring := c.retiring[oldMS]
+		c.mu.Unlock()
+		if gotActive != 1 || !stillRetiring {
+			t.Fatalf("retiring state mutated: active=%d retiring=%v, want 1/true", gotActive, stillRetiring)
+		}
+		_ = conn.Close()
+		if oldSess.closed.Load() != 1 {
+			t.Fatalf("oldSess.closed after stream close = %d, want 1", oldSess.closed.Load())
+		}
 	})
-	defer c.Close()
 
-	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-ref"}); err != nil {
-		t.Fatalf("Select: %v", err)
-	}
-
-	// Hold an active TCP stream on oldSess so swapSession puts it in c.retiring with active=1.
-	conn, err := c.DialTCP(context.Background(), "example.com", 443)
-	if err != nil {
-		t.Fatalf("DialTCP: %v", err)
-	}
-
-	c.mu.Lock()
-	oldMS := c.sess
-	oldGen := c.gen
-	c.mu.Unlock()
-
-	c.swapSession(oldGen, oldMS, newSess, StatusPeerRelay, "amp-1", netip.MustParseAddr("203.0.113.10"), 50*time.Millisecond, 100*time.Millisecond)
-
-	// Calling evictActiveSession for the superseded/retiring oldMS must be a no-op:
-	// it must NOT decrement oldMS.active or close oldSess while the stream is open.
-	if evicted := c.evictActiveSession(oldGen, oldMS, errSessionClosed); evicted {
-		t.Fatal("evictActiveSession returned true for retiring session, want false")
-	}
-	if oldSess.closed.Load() != 0 {
-		t.Fatalf("oldSess closed prematurely while stream active: %d", oldSess.closed.Load())
-	}
-	c.mu.Lock()
-	gotActive := oldMS.active
-	_, stillRetiring := c.retiring[oldMS]
-	c.mu.Unlock()
-	if gotActive != 1 || !stillRetiring {
-		t.Fatalf("retiring state mutated: active=%d retiring=%v, want active=1 retiring=true", gotActive, stillRetiring)
-	}
-
-	// Closing the stream releases the last refcount and closes oldSess cleanly.
-	_ = conn.Close()
-	if oldSess.closed.Load() != 1 {
-		t.Fatalf("oldSess.closed after stream close = %d, want 1", oldSess.closed.Load())
-	}
+	t.Run("force_close_old_on_silent_blackhole_no_double_close", func(t *testing.T) {
+		t.Parallel()
+		c, oldSess, newSess, conn, oldMS, oldGen := setup(t, "exit-a")
+		c.swapSessionWithClose(oldGen, oldMS, newSess, StatusPeerRelay, "amp-1", netip.MustParseAddr("198.51.100.2"), 70*time.Millisecond, 20*time.Millisecond, true)
+		if got := oldSess.closed.Load(); got != 1 {
+			t.Fatalf("oldSess.closed immediately after forceCloseOld = %d, want 1", got)
+		}
+		_ = conn.Close()
+		if got := oldSess.closed.Load(); got != 1 || newSess.closed.Load() != 0 {
+			t.Fatalf("after stream release: old.closed=%d new.closed=%d, want 1/0", got, newSess.closed.Load())
+		}
+	})
 }
 
 func TestClientPeerRelayPersistentDegradationRespectsBackoff(t *testing.T) {
@@ -1883,14 +1700,12 @@ func TestClientPeerRelayPersistentDegradationRespectsBackoff(t *testing.T) {
 			ProbeDelay:          500 * time.Millisecond,
 			HealthCheckInterval: 10 * time.Millisecond,
 			ProbeBackoff:        []time.Duration{250 * time.Millisecond},
-			Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-				return DialResult{
-					Session:   relay1,
-					PathKind:  "peer-relay",
-					RelayName: "amp-1",
-					RTT:       60 * time.Millisecond,
-				}, nil
-			},
+			Dial: staticDial(DialResult{
+				Session:   relay1,
+				PathKind:  "peer-relay",
+				RelayName: "amp-1",
+				RTT:       60 * time.Millisecond,
+			}),
 			PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
 				prProbes.Add(1)
 				return DialResult{}, errors.New("no alternate amp relay")
@@ -1971,14 +1786,12 @@ func TestClientPeerRelaySilentBlackholeFailsOverToHealthyAMP(t *testing.T) {
 			degradedEvents = append(degradedEvents, node.Name+":"+relayName)
 			mu.Unlock()
 		},
-		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-			return DialResult{
-				Session:   relay1,
-				PathKind:  "peer-relay",
-				RelayName: "amp-1",
-				RTT:       50 * time.Millisecond,
-			}, nil
-		},
+		Dial: staticDial(DialResult{
+			Session:   relay1,
+			PathKind:  "peer-relay",
+			RelayName: "amp-1",
+			RTT:       50 * time.Millisecond,
+		}),
 		PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
 			excl := ExcludePeerRelaysFromContext(ctx)
 			mu.Lock()
@@ -2235,14 +2048,12 @@ func TestClientPeerRelayDegradedCallbackFiresOnceWhileEmergencyInFlight(t *testi
 			OnPeerRelayDegraded: func(node ExitNode, relayName string) {
 				degradedCalls.Add(1)
 			},
-			Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-				return DialResult{
-					Session:   relay1,
-					PathKind:  "peer-relay",
-					RelayName: "amp-1",
-					RTT:       40 * time.Millisecond,
-				}, nil
-			},
+			Dial: staticDial(DialResult{
+				Session:   relay1,
+				PathKind:  "peer-relay",
+				RelayName: "amp-1",
+				RTT:       40 * time.Millisecond,
+			}),
 			DirectDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
 				select {
 				case probeStarted <- struct{}{}:
@@ -2319,13 +2130,11 @@ func TestClientCloseWaitsForInFlightProbeGoroutines(t *testing.T) {
 		HealthCheckInterval:   50 * time.Millisecond,
 		PeerRelayRTTThreshold: 100 * time.Millisecond,
 		PeerRelayProbeTimeout: 5 * time.Second,
-		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-			return DialResult{
-				Session:  sess,
-				PathKind: "direct-wan",
-				RTT:      250 * time.Millisecond,
-			}, nil
-		},
+		Dial: staticDial(DialResult{
+			Session:  sess,
+			PathKind: "direct-wan",
+			RTT:      250 * time.Millisecond,
+		}),
 		PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
 			close(probeEntered)
 			<-ctx.Done()
@@ -2728,47 +2537,6 @@ func TestClientLazyRedialWaitersShareFailureWithoutStampede(t *testing.T) {
 	})
 }
 
-func TestClientSwapSessionForceClosesOldOnSilentBlackhole(t *testing.T) {
-	t.Parallel()
-	oldSess := &fakeExitSession{node: "exit-a"}
-	newSess := &fakeExitSession{node: "exit-a"}
-	c := NewClient(ClientConfig{
-		Dial: func(context.Context, ExitNode) (DialResult, error) {
-			return DialResult{Session: oldSess, PathKind: string(StatusDirectWAN)}, nil
-		},
-	})
-	defer c.Close()
-
-	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-a"}); err != nil {
-		t.Fatalf("Select: %v", err)
-	}
-	// Hold an active stream on oldSess so oldMS.active == 1.
-	conn, err := c.DialTCP(context.Background(), "example.com", 443)
-	if err != nil {
-		t.Fatalf("DialTCP: %v", err)
-	}
-
-	c.mu.Lock()
-	oldMS := c.sess
-	oldGen := c.gen
-	c.mu.Unlock()
-
-	// forceCloseOld=true (used on silent blackhole failover) must close oldSess
-	// immediately even while oldMS.active > 0, and subsequent stream release must
-	// not double-close oldSess.
-	c.swapSessionWithClose(oldGen, oldMS, newSess, StatusPeerRelay, "amp-1", netip.MustParseAddr("198.51.100.2"), 70*time.Millisecond, 20*time.Millisecond, true)
-	if got := oldSess.closed.Load(); got != 1 {
-		t.Fatalf("oldSess.closed = %d immediately after forceCloseOld swap, want 1", got)
-	}
-	_ = conn.Close()
-	if got := oldSess.closed.Load(); got != 1 {
-		t.Fatalf("oldSess.closed = %d after stream release, want 1 (no double-close)", got)
-	}
-	if got := newSess.closed.Load(); got != 0 {
-		t.Fatalf("newSess.closed = %d, want 0", got)
-	}
-}
-
 func TestDegradedRelayTrackerCaseInsensitiveAndCleanRelayNames(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
@@ -2958,36 +2726,6 @@ func TestClientSharedDegradedRelayLedgerSynchronizedClearing(t *testing.T) {
 	}
 }
 
-type stubClientUDPSession struct{}
-
-func (stubClientUDPSession) ID() uint16                          { return 1 }
-func (stubClientUDPSession) SendTarget(TargetAddr, []byte) error { return nil }
-func (stubClientUDPSession) Receive(ctx context.Context) (TargetAddr, []byte, error) {
-	<-ctx.Done()
-	return TargetAddr{}, nil, ctx.Err()
-}
-func (stubClientUDPSession) Close() error { return nil }
-
-type statsFakeExitSession struct {
-	*fakeExitSession
-	statsFn     func() (SessionStats, bool)
-	dialEagerFn func(ctx context.Context, host string, port uint16) (net.Conn, error)
-}
-
-func (s *statsFakeExitSession) Stats() (SessionStats, bool) {
-	if s.statsFn != nil {
-		return s.statsFn()
-	}
-	return SessionStats{}, false
-}
-
-func (s *statsFakeExitSession) DialTCPEager(ctx context.Context, host string, port uint16) (net.Conn, error) {
-	if s.dialEagerFn != nil {
-		return s.dialEagerFn(ctx, host, port)
-	}
-	return s.DialTCP(ctx, host, port)
-}
-
 func TestClientStaleSessionTransparentRetryOnce(t *testing.T) {
 	t.Parallel()
 
@@ -2999,14 +2737,14 @@ func TestClientStaleSessionTransparentRetryOnce(t *testing.T) {
 			t.Run(op, func(t *testing.T) {
 				t.Parallel()
 				var dialCount atomic.Int32
-				var firstSess *statsFakeExitSession
+				var firstSess *fakeStatsExitSession
 				var failFirst atomic.Bool
 
 				c := NewClient(ClientConfig{
 					Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
 						n := dialCount.Add(1)
-						s := &statsFakeExitSession{
-							fakeExitSession: &fakeExitSession{
+						s := &fakeStatsExitSession{
+							fakeExitSession: fakeExitSession{
 								dialTCPFn: func(ctx context.Context, host string, port uint16) (net.Conn, error) {
 									if n == 1 && failFirst.Load() {
 										return nil, fatalErr
@@ -3019,7 +2757,7 @@ func TestClientStaleSessionTransparentRetryOnce(t *testing.T) {
 									if n == 1 && failFirst.Load() {
 										return nil, fatalErr
 									}
-									return stubClientUDPSession{}, nil
+									return newFakeExitUDPSession(1, nil), nil
 								},
 							},
 						}
@@ -3105,115 +2843,57 @@ func TestClientStaleSessionTransparentRetryOnce(t *testing.T) {
 
 func TestClientDeadlineExceededPacketsReceivedEviction(t *testing.T) {
 	t.Parallel()
-
-	t.Run("evicts_silently_dead_session_when_packets_received_frozen", func(t *testing.T) {
-		t.Parallel()
-		var nowMu sync.Mutex
-		curNow := time.Unix(1_700_000_000, 0)
-		nowFn := func() time.Time {
-			nowMu.Lock()
-			defer nowMu.Unlock()
-			return curNow
-		}
-		advance := func(d time.Duration) {
-			nowMu.Lock()
-			curNow = curNow.Add(d)
-			nowMu.Unlock()
-		}
-
-		var sess *statsFakeExitSession
-		c := NewClient(ClientConfig{
-			Now: nowFn,
-			Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-				sess = &statsFakeExitSession{
-					fakeExitSession: &fakeExitSession{
-						dialTCPFn: func(ctx context.Context, host string, port uint16) (net.Conn, error) {
-							advance(500 * time.Millisecond)
-							return nil, context.DeadlineExceeded
+	for _, tc := range []struct {
+		name       string
+		rxDelta    uint64
+		wantClosed int32
+		wantStatus Status
+	}{
+		{"evicts_silently_dead_session_when_packets_received_frozen", 0, 1, StatusIdle},
+		{"preserves_live_session_when_packets_received_advances", 3, 0, StatusDirectWAN},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			clk := newTestClock(time.Unix(1_700_000_000, 0))
+			var rx atomic.Uint64
+			rx.Store(10)
+			var sess *fakeStatsExitSession
+			c := NewClient(ClientConfig{
+				Now: clk.Now,
+				Dial: func(context.Context, ExitNode) (DialResult, error) {
+					sess = &fakeStatsExitSession{
+						fakeExitSession: fakeExitSession{
+							dialTCPFn: func(context.Context, string, uint16) (net.Conn, error) {
+								clk.Advance(500 * time.Millisecond)
+								rx.Add(tc.rxDelta)
+								return nil, context.DeadlineExceeded
+							},
 						},
-					},
-					statsFn: func() (SessionStats, bool) {
-						return SessionStats{
-							SmoothedRTT:     50 * time.Millisecond,
-							PacketsSent:     20,
-							PacketsReceived: 10, // frozen
-						}, true
-					},
-				}
-				return DialResult{Session: sess, PathKind: "direct-wan"}, nil
-			},
-		})
-		defer c.Close()
-
-		if _, err := c.Select(context.Background(), ExitNode{Name: "tokyo"}); err != nil {
-			t.Fatalf("Select: %v", err)
-		}
-		// Simulate caller deadline expiring during DialTCP.
-		dctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		if _, err := c.DialTCP(dctx, "example.com", 443); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("DialTCP err = %v, want DeadlineExceeded", err)
-		}
-		if sess.closed.Load() != 1 {
-			t.Fatalf("silently dead session was not evicted (closed=%d)", sess.closed.Load())
-		}
-	})
-
-	t.Run("preserves_live_session_when_packets_received_advances", func(t *testing.T) {
-		t.Parallel()
-		var nowMu sync.Mutex
-		curNow := time.Unix(1_700_000_000, 0)
-		nowFn := func() time.Time {
-			nowMu.Lock()
-			defer nowMu.Unlock()
-			return curNow
-		}
-		advance := func(d time.Duration) {
-			nowMu.Lock()
-			curNow = curNow.Add(d)
-			nowMu.Unlock()
-		}
-
-		var rx atomic.Uint64
-		rx.Store(10)
-		var sess *statsFakeExitSession
-		c := NewClient(ClientConfig{
-			Now: nowFn,
-			Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-				sess = &statsFakeExitSession{
-					fakeExitSession: &fakeExitSession{
-						dialTCPFn: func(ctx context.Context, host string, port uint16) (net.Conn, error) {
-							advance(500 * time.Millisecond)
-							rx.Add(3) // QUIC traffic still flowing; target was slow
-							return nil, context.DeadlineExceeded
+						statsFn: func() (SessionStats, bool) {
+							return SessionStats{SmoothedRTT: 50 * time.Millisecond, PacketsSent: 20, PacketsReceived: rx.Load()}, true
 						},
-					},
-					statsFn: func() (SessionStats, bool) {
-						return SessionStats{
-							SmoothedRTT:     50 * time.Millisecond,
-							PacketsSent:     20,
-							PacketsReceived: rx.Load(),
-						}, true
-					},
-				}
-				return DialResult{Session: sess, PathKind: "direct-wan"}, nil
-			},
-		})
-		defer c.Close()
+					}
+					return DialResult{Session: sess, PathKind: "direct-wan"}, nil
+				},
+			})
+			defer c.Close()
 
-		if _, err := c.Select(context.Background(), ExitNode{Name: "tokyo"}); err != nil {
-			t.Fatalf("Select: %v", err)
-		}
-		if _, err := c.DialTCP(context.Background(), "example.com", 443); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("DialTCP err = %v, want DeadlineExceeded", err)
-		}
-		if sess.closed.Load() != 0 {
-			t.Fatalf("live session was falsely evicted when PacketsReceived progressed")
-		}
-		if c.Status() != StatusDirectWAN {
-			t.Fatalf("status = %q, want direct-wan", c.Status())
-		}
-	})
+			if _, err := c.Select(context.Background(), ExitNode{Name: "tokyo"}); err != nil {
+				t.Fatalf("Select: %v", err)
+			}
+			dctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if _, err := c.DialTCP(dctx, "example.com", 443); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("DialTCP err = %v, want DeadlineExceeded", err)
+			}
+			if got := sess.closed.Load(); got != tc.wantClosed {
+				t.Fatalf("sess.closed = %d, want %d", got, tc.wantClosed)
+			}
+			if got := c.Status(); got != tc.wantStatus {
+				t.Fatalf("status = %q, want %q", got, tc.wantStatus)
+			}
+		})
+	}
 }
 
 func TestClientSelectOrClear(t *testing.T) {
@@ -3281,22 +2961,6 @@ func TestClientSelectOrClear(t *testing.T) {
 	})
 }
 
-type roamClosableFakeSession struct {
-	*fakeExitSession
-	closedCh   chan struct{}
-	closeOnce  sync.Once
-	roamClosed atomic.Bool
-}
-
-func (s *roamClosableFakeSession) Closed() <-chan struct{} { return s.closedCh }
-
-func (s *roamClosableFakeSession) ClosedByRoam() bool { return s.roamClosed.Load() }
-
-func (s *roamClosableFakeSession) Close() error {
-	s.closeOnce.Do(func() { close(s.closedCh) })
-	return s.fakeExitSession.Close()
-}
-
 func TestClientDirectWANEmergencyProbeOnDegradedTriggerBypassesBackoff(t *testing.T) {
 	t.Parallel()
 
@@ -3310,8 +2974,8 @@ func TestClientDirectWANEmergencyProbeOnDegradedTriggerBypassesBackoff(t *testin
 			PacketsReceived: 20,
 		}
 	)
-	directSess := &statsFakeExitSession{
-		fakeExitSession: &fakeExitSession{node: "direct-wan"},
+	directSess := &fakeStatsExitSession{
+		fakeExitSession: fakeExitSession{node: "direct-wan"},
 		statsFn: func() (SessionStats, bool) {
 			statsMu.Lock()
 			defer statsMu.Unlock()
@@ -3334,13 +2998,11 @@ func TestClientDirectWANEmergencyProbeOnDegradedTriggerBypassesBackoff(t *testin
 		ProbeDelay:            10 * time.Millisecond,
 		ProbeBackoff:          []time.Duration{2 * time.Minute}, // huge normal backoff!
 		MinDwell:              time.Minute,
-		Dial: func(context.Context, ExitNode) (DialResult, error) {
-			return DialResult{
-				Session:  directSess,
-				PathKind: "direct-wan",
-				RTT:      220 * time.Millisecond,
-			}, nil
-		},
+		Dial: staticDial(DialResult{
+			Session:  directSess,
+			PathKind: "direct-wan",
+			RTT:      220 * time.Millisecond,
+		}),
 		PeerRelayDial: func(context.Context, ExitNode) (DialResult, error) {
 			n := probeCalls.Add(1)
 			if n == 1 {
@@ -3413,21 +3075,20 @@ func TestClientPeerRelayRoamCloseDoesNotPoisonDegradedRelayTracker(t *testing.T)
 	t.Parallel()
 
 	tracker := NewDegradedRelayTracker(time.Minute)
-	sess := &roamClosableFakeSession{
-		fakeExitSession: &fakeExitSession{node: "amp-roam"},
+	sess := &fakeStatsExitSession{
+		closeSignalsCh:  true,
+		fakeExitSession: fakeExitSession{node: "amp-roam"},
 		closedCh:        make(chan struct{}),
 	}
 
 	c := NewClient(ClientConfig{
 		DegradedRelays: tracker,
-		Dial: func(context.Context, ExitNode) (DialResult, error) {
-			return DialResult{
-				Session:   sess,
-				PathKind:  "peer-relay",
-				RelayName: "amp-healthy-1",
-				RTT:       25 * time.Millisecond,
-			}, nil
-		},
+		Dial: staticDial(DialResult{
+			Session:   sess,
+			PathKind:  "peer-relay",
+			RelayName: "amp-healthy-1",
+			RTT:       25 * time.Millisecond,
+		}),
 	})
 	defer c.Close()
 

@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -20,31 +19,8 @@ import (
 	"time"
 
 	"tunn.sh/internal/httprewrite"
+	"tunn.sh/internal/naming"
 )
-
-func startTestMixedServer(t *testing.T, client *Client) (*MixedServer, string) {
-	t.Helper()
-	srv, err := NewMixedServer(MixedConfig{
-		Addr:   "127.0.0.1:0",
-		Client: client,
-	})
-	if err != nil {
-		t.Fatalf("NewMixedServer: %v", err)
-	}
-	ln, err := srv.Listen()
-	if err != nil {
-		t.Fatalf("Listen: %v", err)
-	}
-	done := make(chan error, 1)
-	go func() {
-		done <- srv.Serve(ln)
-	}()
-	t.Cleanup(func() {
-		_ = srv.Close()
-		<-done
-	})
-	return srv, ln.Addr().String()
-}
 
 func TestMixedProxyRejectsNonLoopbackBind(t *testing.T) {
 	t.Parallel()
@@ -103,15 +79,7 @@ func TestMixedProxyHTTPConnectTunnel(t *testing.T) {
 			},
 		}
 	)
-	c := NewClient(ClientConfig{
-		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-			return DialResult{Session: dialSess, PathKind: "direct"}, nil
-		},
-	})
-	defer c.Close()
-	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-a"}); err != nil {
-		t.Fatalf("Select: %v", err)
-	}
+	c := newSelectedClient(t, "exit-a", DialResult{Session: dialSess, PathKind: "direct"})
 
 	_, addr := startTestMixedServer(t, c)
 
@@ -181,15 +149,7 @@ func TestMixedProxyHTTPPlainKeepAlive(t *testing.T) {
 		},
 	}
 
-	c := NewClient(ClientConfig{
-		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-			return DialResult{Session: sess, PathKind: "direct"}, nil
-		},
-	})
-	defer c.Close()
-	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-a"}); err != nil {
-		t.Fatalf("Select: %v", err)
-	}
+	c := newSelectedClient(t, "exit-a", DialResult{Session: sess, PathKind: "direct"})
 
 	_, addr := startTestMixedServer(t, c)
 
@@ -363,43 +323,6 @@ func TestMixedProxyHTTPPlainKeepAlive(t *testing.T) {
 	})
 }
 
-func socks5Connect(t *testing.T, proxyAddr string, cmd byte, domain string, port uint16) (net.Conn, byte) {
-	t.Helper()
-	conn, err := net.Dial("tcp", proxyAddr)
-	if err != nil {
-		t.Fatalf("Dial proxy: %v", err)
-	}
-	// Greeting: VER=5, NMETHODS=1, METHOD=0x00 (no auth).
-	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
-		t.Fatalf("write greeting: %v", err)
-	}
-	var gResp [2]byte
-	if _, err := io.ReadFull(conn, gResp[:]); err != nil {
-		t.Fatalf("read greeting resp: %v", err)
-	}
-	if gResp[0] != 0x05 || gResp[1] != 0x00 {
-		t.Fatalf("greeting resp = %x, want 0500", gResp)
-	}
-
-	// Request with ATYP=0x03 (domain).
-	req := make([]byte, 0, 5+len(domain)+2)
-	req = append(req, 0x05, cmd, 0x00, AtypDomain, byte(len(domain)))
-	req = append(req, domain...)
-	req = binary.BigEndian.AppendUint16(req, port)
-	if _, err := conn.Write(req); err != nil {
-		t.Fatalf("write req: %v", err)
-	}
-
-	var rep [10]byte
-	if _, err := io.ReadFull(conn, rep[:]); err != nil {
-		t.Fatalf("read reply: %v", err)
-	}
-	if rep[0] != 0x05 {
-		t.Fatalf("reply ver = 0x%02x, want 0x05", rep[0])
-	}
-	return conn, rep[1]
-}
-
 func TestMixedProxySOCKS5DomainConnectAndUDPAssociate(t *testing.T) {
 	t.Parallel()
 	var (
@@ -427,15 +350,7 @@ func TestMixedProxySOCKS5DomainConnectAndUDPAssociate(t *testing.T) {
 			return c1, nil
 		},
 	}
-	c := NewClient(ClientConfig{
-		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-			return DialResult{Session: sess, PathKind: "direct"}, nil
-		},
-	})
-	defer c.Close()
-	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-a"}); err != nil {
-		t.Fatalf("Select: %v", err)
-	}
+	c := newSelectedClient(t, "exit-a", DialResult{Session: sess, PathKind: "direct"})
 
 	_, addr := startTestMixedServer(t, c)
 
@@ -484,6 +399,43 @@ func TestMixedProxySOCKS5DomainConnectAndUDPAssociate(t *testing.T) {
 	}
 }
 
+func assertAllProtocolsRejected(t *testing.T, proxyAddr, host string, httpPort, socksPort uint16, wantSOCKSRep byte, wantHTTPBodySubstr string, beforeEach func(), afterEach func(label string)) {
+	t.Helper()
+	if beforeEach != nil {
+		beforeEach()
+	}
+	sc, rep := socks5Connect(t, proxyAddr, socks5CmdConnect, host, socksPort)
+	_ = sc.Close()
+	if (wantSOCKSRep == 0 && rep == socks5RepSuccess) || (wantSOCKSRep != 0 && rep != wantSOCKSRep) {
+		t.Fatalf("SOCKS5 CONNECT %q:%d rep = 0x%02x, want 0x%02x", host, socksPort, rep, wantSOCKSRep)
+	}
+	if afterEach != nil {
+		afterEach("SOCKS5 CONNECT " + host)
+	}
+
+	target := net.JoinHostPort(host, fmt.Sprintf("%d", httpPort))
+	for _, tc := range []struct {
+		label, method, raw string
+	}{
+		{"HTTP CONNECT ", http.MethodConnect, fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)},
+		{"plain HTTP ", http.MethodGet, fmt.Sprintf("GET http://%s/test HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", target, target)},
+	} {
+		if beforeEach != nil {
+			beforeEach()
+		}
+		resp, body := proxyRawHTTP(t, proxyAddr, tc.raw, tc.method)
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("%s%q status = %d, want 502 (body %q)", tc.label, host, resp.StatusCode, body)
+		}
+		if wantHTTPBodySubstr != "" && !strings.Contains(body, wantHTTPBodySubstr) {
+			t.Fatalf("%s%q body = %q, want substring %q", tc.label, host, body, wantHTTPBodySubstr)
+		}
+		if afterEach != nil {
+			afterEach(tc.label + host)
+		}
+	}
+}
+
 func TestMixedProxyNoExitSelectedAndTunnRejected(t *testing.T) {
 	t.Parallel()
 	c := NewClient(ClientConfig{
@@ -492,69 +444,14 @@ func TestMixedProxyNoExitSelectedAndTunnRejected(t *testing.T) {
 		},
 	})
 	defer c.Close()
-
 	_, addr := startTestMixedServer(t, c)
 
-	// No exit node selected -> HTTP CONNECT 502, plain HTTP 502, SOCKS5 error.
-	for _, raw := range []string{
-		"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
-		"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
-	} {
-		conn, err := net.Dial("tcp", addr)
-		if err != nil {
-			t.Fatalf("Dial: %v", err)
-		}
-		_, _ = io.WriteString(conn, raw)
-		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-		if err != nil {
-			_ = conn.Close()
-			t.Fatalf("ReadResponse: %v", err)
-		}
-		body, _ := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		_ = conn.Close()
-		if resp.StatusCode != http.StatusBadGateway {
-			t.Fatalf("no-exit HTTP status = %d (body=%q), want 502", resp.StatusCode, string(body))
-		}
-	}
-	sConn, rep := socks5Connect(t, addr, socks5CmdConnect, "example.com", 443)
-	_ = sConn.Close()
-	if rep == socks5RepSuccess {
-		t.Fatalf("no-exit SOCKS5 rep = 0x00, want error")
-	}
+	assertAllProtocolsRejected(t, addr, "example.com", 443, 443, 0, "", nil, nil)
 
-	// Select an exit node, then verify *.tunn is rejected with "not routed" in both HTTP and SOCKS5.
 	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-a"}); err != nil {
 		t.Fatalf("Select: %v", err)
 	}
-
-	for _, raw := range []string{
-		"CONNECT laptop.tunn:8080 HTTP/1.1\r\nHost: laptop.tunn:8080\r\n\r\n",
-		"GET http://laptop.tunn:8080/health HTTP/1.1\r\nHost: laptop.tunn:8080\r\n\r\n",
-	} {
-		conn, err := net.Dial("tcp", addr)
-		if err != nil {
-			t.Fatalf("Dial: %v", err)
-		}
-		_, _ = io.WriteString(conn, raw)
-		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-		if err != nil {
-			_ = conn.Close()
-			t.Fatalf("ReadResponse: %v", err)
-		}
-		body, _ := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		_ = conn.Close()
-		if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(body), "not routed") {
-			t.Fatalf("*.tunn HTTP: status=%d body=%q, want 502 with 'not routed'", resp.StatusCode, string(body))
-		}
-	}
-
-	tConn, tRep := socks5Connect(t, addr, socks5CmdConnect, "laptop.tunn", 8080)
-	_ = tConn.Close()
-	if tRep != socks5RepConnectionNotAllowed {
-		t.Fatalf("*.tunn SOCKS5 rep = 0x%02x, want 0x02 (not allowed)", tRep)
-	}
+	assertAllProtocolsRejected(t, addr, "laptop.tunn", 8080, 8080, socks5RepConnectionNotAllowed, "not routed", nil, nil)
 }
 
 func TestMixedProxyNodeSwapKeepsListenerOpen(t *testing.T) {
@@ -719,7 +616,7 @@ func TestMixedProxyTunnHTTPKeepAliveFramingAndHostRejection(t *testing.T) {
 	c := NewClient(ClientConfig{})
 	defer c.Close()
 
-	srv, err := NewMixedServer(MixedConfig{
+	srv, addr := startMixedServer(t, MixedConfig{
 		Addr:   "127.0.0.1:0",
 		Client: c,
 		DialTunn: func(ctx context.Context, node string, port uint16) (net.Conn, error) {
@@ -744,20 +641,7 @@ func TestMixedProxyTunnHTTPKeepAliveFramingAndHostRejection(t *testing.T) {
 			return http.StatusBadGateway, "text/html; charset=utf-8", fmt.Sprintf("<h1>offline:%s:%d</h1>", node, port)
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewMixedServer: %v", err)
-	}
-	ln, err := srv.Listen()
-	if err != nil {
-		t.Fatalf("Listen: %v", err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- srv.Serve(ln) }()
-	t.Cleanup(func() {
-		_ = srv.Close()
-		<-done
-	})
-	addr := ln.Addr().String()
+	_ = srv
 
 	// 1. Keep-alive connection reuse across POST + chunked GET + HEAD + 204 + Host rejection.
 	conn, err := net.Dial("tcp", addr)
@@ -892,76 +776,23 @@ func TestMixedProxyTunnHTTPKeepAliveFramingAndHostRejection(t *testing.T) {
 }
 func TestMixedProxyRejectsSelfTargetLocally(t *testing.T) {
 	t.Parallel()
-	var (
-		mu        sync.Mutex
-		dialCalls int
-	)
+	var dialCalls atomic.Int32
 	sess := &fakeExitSession{
 		node: "exit-a",
-		dialTCPFn: func(ctx context.Context, host string, port uint16) (net.Conn, error) {
-			mu.Lock()
-			dialCalls++
-			mu.Unlock()
+		dialTCPFn: func(_ context.Context, host string, port uint16) (net.Conn, error) {
+			dialCalls.Add(1)
 			return nil, fmt.Errorf("unexpected exit dial to %s:%d", host, port)
 		},
 	}
-	c := NewClient(ClientConfig{
-		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-			return DialResult{Session: sess, PathKind: "direct"}, nil
-		},
-	})
-	defer c.Close()
-	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-a"}); err != nil {
-		t.Fatalf("Select: %v", err)
-	}
-
+	c := newSelectedClient(t, "exit-a", DialResult{Session: sess, PathKind: "direct"})
 	srv, addr := startTestMixedServer(t, c)
 	port := uint16(srv.Addr().(*net.TCPAddr).Port)
 
 	for _, targetHost := range []string{"127.0.0.1", "localhost", "LOCALHOST.", "sub.localhost", "SUB.LOCALHOST.", "::1", "::ffff:127.0.0.1"} {
-		// 1. SOCKS5 CONNECT to self -> repConnectionNotAllowed (0x02)
-		sc, rep := socks5Connect(t, addr, socks5CmdConnect, targetHost, port)
-		_ = sc.Close()
-		if rep != socks5RepConnectionNotAllowed {
-			t.Errorf("SOCKS5 CONNECT %s:%d rep = 0x%02x, want 0x%02x", targetHost, port, rep, socks5RepConnectionNotAllowed)
-		}
-
-		// 2. HTTP CONNECT to self -> 502 Bad Gateway
-		hc, err := net.Dial("tcp", addr)
-		if err != nil {
-			t.Fatalf("Dial HTTP CONNECT: %v", err)
-		}
-		target := net.JoinHostPort(targetHost, fmt.Sprintf("%d", port))
-		_, _ = fmt.Fprintf(hc, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
-		resp, err := http.ReadResponse(bufio.NewReader(hc), &http.Request{Method: http.MethodConnect})
-		_ = hc.Close()
-		if err != nil {
-			t.Fatalf("HTTP CONNECT %s ReadResponse: %v", target, err)
-		}
-		if resp.StatusCode != http.StatusBadGateway {
-			t.Errorf("HTTP CONNECT %s status = %d, want 502", target, resp.StatusCode)
-		}
-
-		// 3. Plain HTTP forward to self -> 502 Bad Gateway
-		fc, err := net.Dial("tcp", addr)
-		if err != nil {
-			t.Fatalf("Dial HTTP forward: %v", err)
-		}
-		_, _ = fmt.Fprintf(fc, "GET http://%s/ HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", target, target)
-		fresp, err := http.ReadResponse(bufio.NewReader(fc), &http.Request{Method: http.MethodGet})
-		_ = fc.Close()
-		if err != nil {
-			t.Fatalf("HTTP forward %s ReadResponse: %v", target, err)
-		}
-		if fresp.StatusCode != http.StatusBadGateway {
-			t.Errorf("HTTP forward %s status = %d, want 502", target, fresp.StatusCode)
-		}
+		assertAllProtocolsRejected(t, addr, targetHost, port, port, socks5RepConnectionNotAllowed, "", nil, nil)
 	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	if dialCalls != 0 {
-		t.Fatalf("exit session DialTCP called %d times for self-targets, want 0", dialCalls)
+	if dialCalls.Load() != 0 {
+		t.Fatalf("exit session DialTCP called %d times for self-targets, want 0", dialCalls.Load())
 	}
 }
 
@@ -1051,7 +882,7 @@ func TestMixedProxyExitSelfIPBypass(t *testing.T) {
 	})
 	defer c.Close()
 
-	srv, err := NewMixedServer(MixedConfig{
+	srv, proxyAddr := startMixedServer(t, MixedConfig{
 		Addr:   "127.0.0.1:0",
 		Client: c,
 		DirectDial: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -1062,20 +893,7 @@ func TestMixedProxyExitSelfIPBypass(t *testing.T) {
 			return makeEchoPipe("direct", portStr == "80"), nil
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewMixedServer: %v", err)
-	}
-	ln, err := srv.Listen()
-	if err != nil {
-		t.Fatalf("Listen: %v", err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- srv.Serve(ln) }()
-	t.Cleanup(func() {
-		_ = srv.Close()
-		<-done
-	})
-	proxyAddr := ln.Addr().String()
+	_ = srv
 
 	// Select exit-pub-1 (93.184.216.34).
 	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-pub-1"}); err != nil {
@@ -1340,7 +1158,7 @@ func TestMixedProxyDirectRoutingAndBypassIP(t *testing.T) {
 	relayResolvedIP := netip.MustParseAddr("198.51.100.10")
 	ampRelayIP := netip.MustParseAddr("203.0.113.42")
 
-	srv, err := NewMixedServer(MixedConfig{
+	srv, proxyAddr := startMixedServer(t, MixedConfig{
 		Addr:        "127.0.0.1:0",
 		Client:      c,
 		DirectHosts: []string{"relay.tunn.test:2222", "198.51.100.99"},
@@ -1357,20 +1175,7 @@ func TestMixedProxyDirectRoutingAndBypassIP(t *testing.T) {
 			return makeEcho("direct"), nil
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewMixedServer: %v", err)
-	}
-	ln, err := srv.Listen()
-	if err != nil {
-		t.Fatalf("Listen: %v", err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- srv.Serve(ln) }()
-	t.Cleanup(func() {
-		_ = srv.Close()
-		<-done
-	})
-	proxyAddr := ln.Addr().String()
+	_ = srv
 
 	// Wait for async DirectHosts DNS seeding to populate relayResolvedIP.
 	eventually(t, 2*time.Second, "DirectHosts resolved IP seeded", func() bool {
@@ -1432,147 +1237,50 @@ func TestMixedProxyDirectRoutingAndBypassIP(t *testing.T) {
 func TestMixedProxyRejectsInvalidTunnHostsLocally(t *testing.T) {
 	t.Parallel()
 	var (
-		mu            sync.Mutex
-		exitCalls     []string
-		directCalls   []string
-		tunnDialCalls []string
-		tunnHTTPCalls []string
+		mu                                    sync.Mutex
+		exitCalls, directCalls, tunnDialCalls []string
 	)
 	resetCalls := func() {
 		mu.Lock()
-		exitCalls = nil
-		directCalls = nil
-		tunnDialCalls = nil
-		tunnHTTPCalls = nil
+		exitCalls, directCalls, tunnDialCalls = nil, nil, nil
 		mu.Unlock()
 	}
-	assertNoUpstreamCalls := func(t *testing.T, label string) {
-		t.Helper()
+	assertNoUpstream := func(label string) {
 		mu.Lock()
 		defer mu.Unlock()
-		if len(exitCalls) != 0 || len(directCalls) != 0 || len(tunnDialCalls) != 0 || len(tunnHTTPCalls) != 0 {
-			t.Fatalf("%s invoked upstream dialer: exit=%v direct=%v dialTunn=%v tunnHTTP=%v",
-				label, exitCalls, directCalls, tunnDialCalls, tunnHTTPCalls)
+		if len(exitCalls) != 0 || len(directCalls) != 0 || len(tunnDialCalls) != 0 {
+			t.Fatalf("%s invoked upstream dialer: exit=%v direct=%v dialTunn=%v", label, exitCalls, directCalls, tunnDialCalls)
 		}
 	}
-
-	c := NewClient(ClientConfig{
-		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-			return DialResult{
-				Session: &fakeExitSession{
-					node: node.Name,
-					dialTCPFn: func(ctx context.Context, host string, port uint16) (net.Conn, error) {
-						mu.Lock()
-						exitCalls = append(exitCalls, net.JoinHostPort(host, fmt.Sprintf("%d", port)))
-						mu.Unlock()
-						return nil, fmt.Errorf("unexpected exit dial %s:%d", host, port)
-					},
-				},
-				PathKind: "direct-wan",
-			}, nil
+	c := newSelectedClient(t, "exit-a", DialResult{
+		Session: &fakeExitSession{
+			node: "exit-a",
+			dialTCPFn: func(_ context.Context, host string, port uint16) (net.Conn, error) {
+				mu.Lock()
+				exitCalls = append(exitCalls, net.JoinHostPort(host, fmt.Sprintf("%d", port)))
+				mu.Unlock()
+				return nil, fmt.Errorf("unexpected exit dial %s:%d", host, port)
+			},
 		},
+		PathKind: "direct-wan",
 	})
-	defer c.Close()
-	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-a"}); err != nil {
-		t.Fatalf("Select: %v", err)
-	}
-
-	srv, err := NewMixedServer(MixedConfig{
-		Addr:   "127.0.0.1:0",
+	_, proxyAddr := startMixedServer(t, MixedConfig{
 		Client: c,
-		DialTunn: func(ctx context.Context, node string, port uint16) (net.Conn, error) {
+		DialTunn: func(_ context.Context, node string, port uint16) (net.Conn, error) {
 			mu.Lock()
 			tunnDialCalls = append(tunnDialCalls, fmt.Sprintf("%s:%d", node, port))
 			mu.Unlock()
 			return nil, fmt.Errorf("unexpected DialTunn %s:%d", node, port)
 		},
-		DirectDial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		DirectDial: func(_ context.Context, _, addr string) (net.Conn, error) {
 			mu.Lock()
 			directCalls = append(directCalls, addr)
 			mu.Unlock()
 			return nil, fmt.Errorf("unexpected direct dial %s", addr)
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewMixedServer: %v", err)
-	}
-	ln, err := srv.Listen()
-	if err != nil {
-		t.Fatalf("Listen: %v", err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- srv.Serve(ln) }()
-	t.Cleanup(func() {
-		_ = srv.Close()
-		<-done
-	})
-	proxyAddr := ln.Addr().String()
-
-	badHosts := []string{
-		"a.b.tunn",
-		"sub.node.tunn.",
-		".tunn",
-		".tunn.",
-		"-bad.tunn",
-		"bad_label.tunn",
-		"A.B.TUNN",
-	}
-
-	for _, host := range badHosts {
-		// 1. SOCKS5 CONNECT
-		resetCalls()
-		sc, rep := socks5Connect(t, proxyAddr, socks5CmdConnect, host, 8080)
-		_ = sc.Close()
-		if rep != socks5RepConnectionNotAllowed {
-			t.Fatalf("SOCKS5 CONNECT %q rep = 0x%02x, want 0x%02x", host, rep, socks5RepConnectionNotAllowed)
-		}
-		assertNoUpstreamCalls(t, "SOCKS5 CONNECT "+host)
-
-		// 2. HTTP CONNECT
-		resetCalls()
-		hc, err := net.Dial("tcp", proxyAddr)
-		if err != nil {
-			t.Fatalf("Dial HTTP CONNECT %q: %v", host, err)
-		}
-		_, _ = fmt.Fprintf(hc, "CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n", host, host)
-		hresp, err := http.ReadResponse(bufio.NewReader(hc), &http.Request{Method: http.MethodConnect})
-		if err != nil {
-			_ = hc.Close()
-			t.Fatalf("HTTP CONNECT %q ReadResponse: %v", host, err)
-		}
-		hbody, _ := io.ReadAll(hresp.Body)
-		_ = hresp.Body.Close()
-		_ = hc.Close()
-		if hresp.StatusCode != http.StatusBadGateway {
-			t.Fatalf("HTTP CONNECT %q status = %d, want 502 (body %q)", host, hresp.StatusCode, string(hbody))
-		}
-		if !strings.Contains(string(hbody), "invalid .tunn host") {
-			t.Fatalf("HTTP CONNECT %q body = %q, want invalid .tunn host error", host, string(hbody))
-		}
-		assertNoUpstreamCalls(t, "HTTP CONNECT "+host)
-
-		// 3. Plain HTTP forward
-		resetCalls()
-		fc, err := net.Dial("tcp", proxyAddr)
-		if err != nil {
-			t.Fatalf("Dial plain HTTP %q: %v", host, err)
-		}
-		_, _ = fmt.Fprintf(fc, "GET http://%s:8080/test HTTP/1.1\r\nHost: %s:8080\r\nConnection: close\r\n\r\n", host, host)
-		fresp, err := http.ReadResponse(bufio.NewReader(fc), &http.Request{Method: http.MethodGet})
-		if err != nil {
-			_ = fc.Close()
-			t.Fatalf("plain HTTP %q ReadResponse: %v", host, err)
-		}
-		fbody, _ := io.ReadAll(fresp.Body)
-		_ = fresp.Body.Close()
-		_ = fc.Close()
-		if fresp.StatusCode != http.StatusBadGateway {
-			t.Fatalf("plain HTTP %q status = %d, want 502 (body %q)", host, fresp.StatusCode, string(fbody))
-		}
-		if !strings.Contains(string(fbody), "invalid .tunn host") {
-			t.Fatalf("plain HTTP %q body = %q, want invalid .tunn host error", host, string(fbody))
-		}
-		assertNoUpstreamCalls(t, "plain HTTP "+host)
+	for _, host := range []string{"a.b.tunn", "sub.node.tunn.", ".tunn", ".tunn.", "-bad.tunn", "bad_label.tunn", "A.B.TUNN"} {
+		assertAllProtocolsRejected(t, proxyAddr, host, 8080, 8080, socks5RepConnectionNotAllowed, "invalid .tunn host", resetCalls, assertNoUpstream)
 	}
 }
 
@@ -1613,16 +1321,6 @@ func TestStripHopByHopHeaders(t *testing.T) {
 	if got := h.Get("X-End-To-End"); got != "keep-me" {
 		t.Errorf("X-End-To-End = %q, want %q", got, "keep-me")
 	}
-}
-
-type closeTrackingConn struct {
-	net.Conn
-	closed atomic.Bool
-}
-
-func (c *closeTrackingConn) Close() error {
-	c.closed.Store(true)
-	return c.Conn.Close()
 }
 
 func TestMixedServerCloseUnblocksSilentConnectUpstreams(t *testing.T) {
@@ -1915,81 +1613,55 @@ func TestMixedProxyRewritesTunnTunnelHTTP(t *testing.T) {
 		return conn, bufio.NewReader(conn)
 	}
 
+	openTunnel := func(t *testing.T, mode string, port uint16) (net.Conn, *bufio.Reader) {
+		t.Helper()
+		if mode == "http-connect" {
+			return openHTTPConnect(t, fmt.Sprintf("hel1.tunn:%d", port))
+		}
+		return openSOCKS5(t, "hel1.tunn", port)
+	}
+
 	for _, mode := range []string{"http-connect", "socks5-connect"} {
-		t.Run(mode+"_rewrite_on", func(t *testing.T) {
-			rewriteEnabled.Store(true)
-			var conn net.Conn
-			var br *bufio.Reader
-			if mode == "http-connect" {
-				conn, br = openHTTPConnect(t, fmt.Sprintf("hel1.tunn:%d", portNum))
-			} else {
-				conn, br = openSOCKS5(t, "hel1.tunn", portNum)
+		for _, rewriteOn := range []bool{true, false} {
+			suffix := "_rewrite_off"
+			if rewriteOn {
+				suffix = "_rewrite_on"
 			}
-			defer conn.Close()
+			t.Run(mode+suffix, func(t *testing.T) {
+				rewriteEnabled.Store(rewriteOn)
+				conn, br := openTunnel(t, mode, portNum)
+				defer conn.Close()
 
-			reqRaw := fmt.Sprintf("GET / HTTP/1.1\r\nHost: hel1.tunn:%d\r\nOrigin: http://hel1.tunn:%d\r\nConnection: close\r\n\r\n", portNum, portNum)
-			if _, err := io.WriteString(conn, reqRaw); err != nil {
-				t.Fatalf("write HTTP request: %v", err)
-			}
-			resp, err := http.ReadResponse(br, nil)
-			if err != nil {
-				t.Fatalf("ReadResponse: %v", err)
-			}
-			body, _ := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
+				reqRaw := fmt.Sprintf("GET / HTTP/1.1\r\nHost: hel1.tunn:%d\r\nOrigin: http://hel1.tunn:%d\r\nConnection: close\r\n\r\n", portNum, portNum)
+				if _, err := io.WriteString(conn, reqRaw); err != nil {
+					t.Fatalf("write HTTP request: %v", err)
+				}
+				resp, err := http.ReadResponse(br, nil)
+				if err != nil {
+					t.Fatalf("ReadResponse: %v", err)
+				}
+				body, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
 
-			wantLH := fmt.Sprintf("localhost:%d", portNum)
-			if string(body) != "host="+wantLH {
-				t.Fatalf("body = %q, want %q", string(body), "host="+wantLH)
-			}
-			mu.Lock()
-			gotHost, gotOrigin := lastHost, lastOrigin
-			mu.Unlock()
-			if gotHost != wantLH {
-				t.Fatalf("upstream Host = %q, want %q", gotHost, wantLH)
-			}
-			if gotOrigin != "http://"+wantLH {
-				t.Fatalf("upstream Origin = %q, want %q", gotOrigin, "http://"+wantLH)
-			}
-			if got := resp.Header.Get("X-Tunn-Rewrite-Host"); got != wantLH {
-				t.Fatalf("X-Tunn-Rewrite-Host = %q, want %q", got, wantLH)
-			}
-			wantLoc := fmt.Sprintf("http://hel1.tunn:%d/next", portNum)
-			if got := resp.Header.Get("Location"); got != wantLoc {
-				t.Fatalf("Location = %q, want %q", got, wantLoc)
-			}
-		})
-
-		t.Run(mode+"_rewrite_off", func(t *testing.T) {
-			rewriteEnabled.Store(false)
-			var conn net.Conn
-			var br *bufio.Reader
-			if mode == "http-connect" {
-				conn, br = openHTTPConnect(t, fmt.Sprintf("hel1.tunn:%d", portNum))
-			} else {
-				conn, br = openSOCKS5(t, "hel1.tunn", portNum)
-			}
-			defer conn.Close()
-
-			reqRaw := fmt.Sprintf("GET / HTTP/1.1\r\nHost: hel1.tunn:%d\r\nConnection: close\r\n\r\n", portNum)
-			if _, err := io.WriteString(conn, reqRaw); err != nil {
-				t.Fatalf("write HTTP request: %v", err)
-			}
-			resp, err := http.ReadResponse(br, nil)
-			if err != nil {
-				t.Fatalf("ReadResponse: %v", err)
-			}
-			body, _ := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-
-			wantOrig := fmt.Sprintf("hel1.tunn:%d", portNum)
-			if string(body) != "host="+wantOrig {
-				t.Fatalf("body = %q, want %q", string(body), "host="+wantOrig)
-			}
-			if got := resp.Header.Get("X-Tunn-Rewrite-Host"); got != "" {
-				t.Fatalf("unexpected X-Tunn-Rewrite-Host = %q when rewrite is off", got)
-			}
-		})
+				if rewriteOn {
+					wantLH := fmt.Sprintf("localhost:%d", portNum)
+					mu.Lock()
+					gotHost, gotOrigin := lastHost, lastOrigin
+					mu.Unlock()
+					wantLoc := fmt.Sprintf("http://hel1.tunn:%d/next", portNum)
+					if string(body) != "host="+wantLH || gotHost != wantLH || gotOrigin != "http://"+wantLH ||
+						resp.Header.Get("X-Tunn-Rewrite-Host") != wantLH || resp.Header.Get("Location") != wantLoc {
+						t.Fatalf("rewrite ON mismatch: body=%q host=%q orig=%q xhdr=%q loc=%q",
+							body, gotHost, gotOrigin, resp.Header.Get("X-Tunn-Rewrite-Host"), resp.Header.Get("Location"))
+					}
+				} else {
+					wantOrig := fmt.Sprintf("hel1.tunn:%d", portNum)
+					if string(body) != "host="+wantOrig || resp.Header.Get("X-Tunn-Rewrite-Host") != "" {
+						t.Fatalf("rewrite OFF mismatch: body=%q xhdr=%q", body, resp.Header.Get("X-Tunn-Rewrite-Host"))
+					}
+				}
+			})
+		}
 	}
 
 	t.Run("http-connect_non_http_spliced_untouched", func(t *testing.T) {
@@ -2219,268 +1891,156 @@ func TestMixedProxyRewritesTunnTunnelHTTP(t *testing.T) {
 	})
 }
 
-func TestMixedServerResetWhileServing(t *testing.T) {
+func TestMixedServerReset(t *testing.T) {
 	t.Parallel()
 	for _, disableUDP := range []bool{false, true} {
-		name := "tcp_and_udp"
+		mode := "tcp_and_udp"
 		if disableUDP {
-			name = "tcp_only"
+			mode = "tcp_only"
 		}
-		t.Run(name, func(t *testing.T) {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			echoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.WriteString(w, "ok:"+r.URL.Path)
 			}))
-			defer echoSrv.Close()
+			t.Cleanup(echoSrv.Close)
 			echoAddr := echoSrv.Listener.Addr().String()
 
-			srv, err := NewMixedServer(MixedConfig{
-				Addr:             "127.0.0.1:0",
-				DirectWhenNoExit: true,
-				DisableUDP:       disableUDP,
-				DirectDial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-					return (&net.Dialer{}).DialContext(ctx, network, echoAddr)
-				},
-			})
-			if err != nil {
-				t.Fatalf("NewMixedServer: %v", err)
-			}
-			ln, err := srv.Listen()
-			if err != nil {
-				t.Fatalf("Listen: %v", err)
-			}
-
-			serveErrCh := make(chan error, 1)
-			go func() {
-				serveErrCh <- srv.Serve(ln)
-			}()
-
-			checkProxy := func(proxyAddr, path string) {
+			newSrv := func(t *testing.T, autoServe bool) (*MixedServer, net.Listener, chan error) {
 				t.Helper()
-				conn, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
+				srv, err := NewMixedServer(MixedConfig{
+					Addr:             "127.0.0.1:0",
+					DirectWhenNoExit: true,
+					DisableUDP:       disableUDP,
+					DirectDial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+						return (&net.Dialer{}).DialContext(ctx, network, echoAddr)
+					},
+				})
 				if err != nil {
-					t.Fatalf("dial proxy %s: %v", proxyAddr, err)
+					t.Fatalf("NewMixedServer: %v", err)
 				}
-				defer conn.Close()
-				_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-				_, err = fmt.Fprintf(conn, "GET http://example.com%s HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n", path)
+				ln, err := srv.Listen()
 				if err != nil {
-					t.Fatalf("write request: %v", err)
+					t.Fatalf("Listen: %v", err)
 				}
-				resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-				if err != nil {
-					t.Fatalf("ReadResponse: %v", err)
+				serveErr := make(chan error, 1)
+				if autoServe {
+					go func() { serveErr <- srv.Serve(ln) }()
 				}
-				body, _ := io.ReadAll(resp.Body)
-				_ = resp.Body.Close()
-				if resp.StatusCode != http.StatusOK || string(body) != "ok:"+path {
-					t.Fatalf("proxy %s response = %d %q, want 200 %q", proxyAddr, resp.StatusCode, string(body), "ok:"+path)
+				return srv, ln, serveErr
+			}
+			checkProxy := func(t *testing.T, proxyAddr, path string) {
+				t.Helper()
+				req := fmt.Sprintf("GET http://example.com%s HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n", path)
+				resp, body := proxyRawHTTP(t, proxyAddr, req, "")
+				if resp.StatusCode != http.StatusOK || body != "ok:"+path {
+					t.Fatalf("proxy %s = (%d, %q), want (200, ok:%s)", proxyAddr, resp.StatusCode, body, path)
 				}
 			}
-
-			checkProxy(ln.Addr().String(), "/before-reset")
-
-			addr1, err := srv.Reset()
-			if err != nil {
-				t.Fatalf("Reset #1: %v", err)
-			}
-			if addr1 == "" {
-				t.Fatal("Reset #1 returned empty addr")
-			}
-
-			select {
-			case err := <-serveErrCh:
-				if err != nil {
-					t.Fatalf("Serve(ln) returned %v after Reset, want nil", err)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("Serve(ln) did not exit promptly after Reset")
-			}
-
-			checkProxy(addr1, "/after-reset-1")
-
-			addr2, err := srv.Reset()
-			if err != nil {
-				t.Fatalf("Reset #2: %v", err)
-			}
-			checkProxy(addr2, "/after-reset-2")
-
-			closeDone := make(chan error, 1)
-			go func() { closeDone <- srv.Close() }()
-			select {
-			case err := <-closeDone:
-				if err != nil {
+			closePromptly := func(t *testing.T, srv *MixedServer) {
+				t.Helper()
+				ch := make(chan error, 1)
+				go func() { ch <- srv.Close() }()
+				if err := recvWithin(t, ch, 2*time.Second, "srv.Close()"); err != nil {
 					t.Fatalf("Close: %v", err)
 				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("Close() hung after Reset")
 			}
-		})
-	}
-}
 
-func TestMixedServerResetBeforeServeStarts(t *testing.T) {
-	t.Parallel()
-	for _, disableUDP := range []bool{false, true} {
-		name := "tcp_and_udp"
-		if disableUDP {
-			name = "tcp_only"
-		}
-		t.Run(name, func(t *testing.T) {
-			echoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				_, _ = io.WriteString(w, "rebound:"+r.URL.Path)
-			}))
-			defer echoSrv.Close()
-			echoAddr := echoSrv.Listener.Addr().String()
-
-			srv, err := NewMixedServer(MixedConfig{
-				Addr:             "127.0.0.1:0",
-				DirectWhenNoExit: true,
-				DisableUDP:       disableUDP,
-				DirectDial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-					return (&net.Dialer{}).DialContext(ctx, network, echoAddr)
-				},
+			t.Run("while_serving", func(t *testing.T) {
+				t.Parallel()
+				srv, ln, serveErr := newSrv(t, true)
+				checkProxy(t, ln.Addr().String(), "/before-reset")
+				addr1, err := srv.Reset()
+				if err != nil || addr1 == "" {
+					t.Fatalf("Reset #1 = (%q, %v)", addr1, err)
+				}
+				if err := recvWithin(t, serveErr, 2*time.Second, "Serve(ln) exit after Reset"); err != nil {
+					t.Fatalf("Serve(ln) returned %v, want nil", err)
+				}
+				checkProxy(t, addr1, "/after-reset-1")
+				addr2, err := srv.Reset()
+				if err != nil {
+					t.Fatalf("Reset #2: %v", err)
+				}
+				checkProxy(t, addr2, "/after-reset-2")
+				closePromptly(t, srv)
 			})
-			if err != nil {
-				t.Fatalf("NewMixedServer: %v", err)
-			}
-			ln, err := srv.Listen()
-			if err != nil {
-				t.Fatalf("Listen: %v", err)
-			}
 
-			// Simulate Reset() running before the Serve(ln) goroutine acquires s.mu.
-			newAddr, err := srv.Reset()
-			if err != nil {
-				t.Fatalf("Reset before Serve: %v", err)
-			}
-			if newAddr == "" {
-				t.Fatal("Reset before Serve returned empty addr")
-			}
-
-			// Late Serve(ln) must exit cleanly without clobbering the rebound listener.
-			if err := srv.Serve(ln); err != nil {
-				t.Fatalf("late Serve(ln) returned %v, want nil", err)
-			}
-
-			conn, err := net.DialTimeout("tcp", newAddr, 2*time.Second)
-			if err != nil {
-				t.Fatalf("dial rebound proxy %s: %v", newAddr, err)
-			}
-			_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-			_, err = io.WriteString(conn, "GET http://example.com/check HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
-			if err != nil {
-				_ = conn.Close()
-				t.Fatalf("write request: %v", err)
-			}
-			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-			if err != nil {
-				_ = conn.Close()
-				t.Fatalf("ReadResponse: %v", err)
-			}
-			body, _ := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			_ = conn.Close()
-			if resp.StatusCode != http.StatusOK || string(body) != "rebound:/check" {
-				t.Fatalf("rebound response = %d %q, want 200 %q", resp.StatusCode, string(body), "rebound:/check")
-			}
-
-			closeDone := make(chan error, 1)
-			go func() { closeDone <- srv.Close() }()
-			select {
-			case err := <-closeDone:
-				if err != nil {
-					t.Fatalf("Close: %v", err)
+			t.Run("before_serve_starts", func(t *testing.T) {
+				t.Parallel()
+				srv, ln, _ := newSrv(t, false)
+				newAddr, err := srv.Reset()
+				if err != nil || newAddr == "" {
+					t.Fatalf("Reset before Serve = (%q, %v)", newAddr, err)
 				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("Close() hung after Reset-before-Serve")
-			}
+				if err := srv.Serve(ln); err != nil {
+					t.Fatalf("late Serve(ln) = %v, want nil", err)
+				}
+				checkProxy(t, newAddr, "/check")
+				closePromptly(t, srv)
+			})
+
+			t.Run("rebinds_reclaimed_listener", func(t *testing.T) {
+				t.Parallel()
+				srv, ln, serveErr := newSrv(t, true)
+				defer closePromptly(t, srv)
+				origAddr := ln.Addr().String()
+				checkProxy(t, origAddr, "/before")
+				_ = ln.Close()
+				recvWithin(t, serveErr, 2*time.Second, "Serve exit after external close")
+				got, err := srv.Reset()
+				if err != nil || got != origAddr || srv.Addr().String() != origAddr {
+					t.Fatalf("Reset = (%q, %v) srv.Addr=%q, want %q", got, err, srv.Addr(), origAddr)
+				}
+				checkProxy(t, origAddr, "/after-rebind")
+			})
+
+			t.Run("occupied_port_falls_back_to_ephemeral", func(t *testing.T) {
+				t.Parallel()
+				srv, ln, serveErr := newSrv(t, true)
+				defer closePromptly(t, srv)
+				origAddr := ln.Addr().String()
+				checkProxy(t, origAddr, "/before-fallback")
+				_ = ln.Close()
+				recvWithin(t, serveErr, 2*time.Second, "Serve exit after external close")
+				blocker, err := net.Listen("tcp", origAddr)
+				if err != nil {
+					t.Fatalf("occupy %s: %v", origAddr, err)
+				}
+				defer blocker.Close()
+				got, err := srv.Reset()
+				if err != nil || got == origAddr || !strings.HasPrefix(got, "127.0.0.1:") || srv.Addr().String() != got {
+					t.Fatalf("Reset fallback = (%q, %v) srv.Addr=%q, want fresh 127.0.0.1 port != %q", got, err, srv.Addr(), origAddr)
+				}
+				checkProxy(t, got, "/after-fallback")
+			})
 		})
 	}
 }
 
 func TestMixedServerSOCKS5UDPAssociateNilClientDirectWhenNoExit(t *testing.T) {
 	t.Parallel()
-	echoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	echoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "direct-ok")
 	}))
 	defer echoSrv.Close()
 	echoAddr := echoSrv.Listener.Addr().String()
 
-	srv, err := NewMixedServer(MixedConfig{
-		Addr:             "127.0.0.1:0",
+	_, proxyAddr := startMixedServer(t, MixedConfig{
 		DirectWhenNoExit: true,
-		DisableUDP:       false,
 		DirectDial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, network, echoAddr)
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewMixedServer: %v", err)
-	}
-	ln, err := srv.Listen()
-	if err != nil {
-		t.Fatalf("Listen: %v", err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- srv.Serve(ln) }()
-	t.Cleanup(func() {
-		_ = srv.Close()
-		<-done
-	})
 
-	addr := ln.Addr().String()
-
-	// Send SOCKS5 UDP ASSOCIATE with wildcard IPv4 0.0.0.0:0.
-	// With Client == nil and DirectWhenNoExit == true, the server must reply
-	// cleanly with a SOCKS5 error (0x01 General Failure) instead of panicking.
-	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
-	if err != nil {
-		t.Fatalf("dial proxy: %v", err)
+	conn, rep, _ := socks5UDPAssociate(t, proxyAddr, "0.0.0.0", 0)
+	_ = conn.Close()
+	if rep != socks5RepGeneralFailure {
+		t.Fatalf("UDP ASSOCIATE with nil Client: rep = 0x%02x, want 0x%02x", rep, socks5RepGeneralFailure)
 	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-
-	if _, err := conn.Write([]byte{socks5Ver, 1, socks5MethodNoAuth}); err != nil {
-		t.Fatalf("write greeting: %v", err)
-	}
-	var methodResp [2]byte
-	if _, err := io.ReadFull(conn, methodResp[:]); err != nil {
-		t.Fatalf("read greeting reply: %v", err)
-	}
-	if methodResp != [2]byte{socks5Ver, socks5MethodNoAuth} {
-		t.Fatalf("method reply = %x, want 0500", methodResp)
-	}
-
-	req := []byte{socks5Ver, socks5CmdUDPAssociate, 0x00, AtypIPv4, 0, 0, 0, 0, 0, 0}
-	if _, err := conn.Write(req); err != nil {
-		t.Fatalf("write UDP ASSOCIATE: %v", err)
-	}
-	var rep [10]byte
-	if _, err := io.ReadFull(conn, rep[:]); err != nil {
-		t.Fatalf("read UDP ASSOCIATE reply: %v", err)
-	}
-	if rep[0] != socks5Ver || rep[1] != socks5RepGeneralFailure {
-		t.Fatalf("UDP ASSOCIATE reply = %x, want ver=0x05 rep=0x%02x", rep, socks5RepGeneralFailure)
-	}
-
-	// Verify the server is still healthy and serves a direct HTTP request.
-	hConn, err := net.DialTimeout("tcp", addr, 2*time.Second)
-	if err != nil {
-		t.Fatalf("dial proxy after UDP ASSOCIATE: %v", err)
-	}
-	defer hConn.Close()
-	_ = hConn.SetDeadline(time.Now().Add(3 * time.Second))
-	if _, err := io.WriteString(hConn, "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"); err != nil {
-		t.Fatalf("write HTTP request: %v", err)
-	}
-	resp, err := http.ReadResponse(bufio.NewReader(hConn), nil)
-	if err != nil {
-		t.Fatalf("ReadResponse: %v", err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || string(body) != "direct-ok" {
-		t.Fatalf("follow-up HTTP response = %d %q, want 200 direct-ok", resp.StatusCode, string(body))
+	resp, body := proxyRawHTTP(t, proxyAddr, "GET http://example.com/health HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n", "")
+	if resp.StatusCode != http.StatusOK || body != "direct-ok" {
+		t.Fatalf("post-UDP-error HTTP = (%d, %q), want (200, direct-ok)", resp.StatusCode, body)
 	}
 }
 
@@ -2938,17 +2498,13 @@ func TestMixedProxySetExitRouteAndErrNoExitNodeFallback(t *testing.T) {
 func TestMixedProxyPlainHTTPTunnRewrite(t *testing.T) {
 	t.Parallel()
 	var (
-		mu       sync.Mutex
-		lastHost string
-		lastOrig string
-		lastRef  string
+		mu                          sync.Mutex
+		lastHost, lastOrig, lastRef string
+		portStr                     string
 	)
-	var portStr string
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		lastHost = r.Host
-		lastOrig = r.Header.Get("Origin")
-		lastRef = r.Header.Get("Referer")
+		lastHost, lastOrig, lastRef = r.Host, r.Header.Get("Origin"), r.Header.Get("Referer")
 		mu.Unlock()
 		switch r.URL.Path {
 		case "/redirect-local":
@@ -2972,15 +2528,12 @@ func TestMixedProxyPlainHTTPTunnRewrite(t *testing.T) {
 	_, portStr, _ = net.SplitHostPort(backend.Listener.Addr().String())
 	backendAddr := backend.Listener.Addr().String()
 
-	var (
-		rewriteEnabled atomic.Bool
-		rejCount       atomic.Int32
-	)
+	var rewriteEnabled atomic.Bool
+	var rejCount atomic.Int32
 	c := NewClient(ClientConfig{})
 	defer c.Close()
 
-	srv, err := NewMixedServer(MixedConfig{
-		Addr:   "127.0.0.1:0",
+	_, addr := startMixedServer(t, MixedConfig{
 		Client: c,
 		DialTunn: func(ctx context.Context, node string, _ uint16) (net.Conn, error) {
 			if node != "gpu" {
@@ -2996,241 +2549,853 @@ func TestMixedProxyPlainHTTPTunnRewrite(t *testing.T) {
 			return "http://127.0.0.1:22879/?rewrite_prompt=abc"
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewMixedServer: %v", err)
-	}
-	ln, err := srv.Listen()
-	if err != nil {
-		t.Fatalf("Listen: %v", err)
-	}
-	serveDone := make(chan error, 1)
-	go func() { serveDone <- srv.Serve(ln) }()
-	t.Cleanup(func() {
-		_ = srv.Close()
-		<-serveDone
-	})
-	addr := ln.Addr().String()
-
-	doPlain := func(t *testing.T, path, origin, referer, secFetchDest string) *http.Response {
-		t.Helper()
-		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
-		if err != nil {
-			t.Fatalf("dial proxy: %v", err)
-		}
-		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-		var b strings.Builder
-		fmt.Fprintf(&b, "GET http://gpu.tunn:%s%s HTTP/1.1\r\nHost: gpu.tunn:%s\r\nConnection: close\r\n", portStr, path, portStr)
-		if origin != "" {
-			fmt.Fprintf(&b, "Origin: %s\r\n", origin)
-		}
-		if referer != "" {
-			fmt.Fprintf(&b, "Referer: %s\r\n", referer)
-		}
-		if secFetchDest != "" {
-			fmt.Fprintf(&b, "Sec-Fetch-Dest: %s\r\n", secFetchDest)
-		}
-		b.WriteString("\r\n")
-		if _, err := io.WriteString(conn, b.String()); err != nil {
-			t.Fatalf("write request: %v", err)
-		}
-		resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
-		if err != nil {
-			t.Fatalf("ReadResponse(%s): %v", path, err)
-		}
-		_, _ = io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		return resp
-	}
 
 	wantLH := "localhost:" + portStr
-
-	// 1. Rewrite ON: rewrites same-origin Host/Origin/Referer, localhost/127.0.0.1 Location,
-	// preserves third-party Origin/Referer & external Location, sets X-Tunn-Rewrite-Host,
-	// and suppresses OnTunnHostRejected / Refresh / Cache-Control: no-store.
-	rewriteEnabled.Store(true)
-	resp := doPlain(t, "/redirect-local", "http://gpu.tunn:"+portStr, "http://gpu.tunn:"+portStr+"/page", "")
-	mu.Lock()
-	gotHost, gotOrig, gotRef := lastHost, lastOrig, lastRef
-	mu.Unlock()
-	if gotHost != wantLH || gotOrig != "http://"+wantLH || gotRef != "http://"+wantLH+"/page" {
-		t.Fatalf("rewrite ON request headers = (%q, %q, %q), want localhost:%s", gotHost, gotOrig, gotRef, portStr)
-	}
-	if got := resp.Header.Get("Location"); got != "http://gpu.tunn:"+portStr+"/after" {
-		t.Fatalf("rewrite ON localhost Location = %q, want http://gpu.tunn:%s/after", got, portStr)
-	}
-	if got := resp.Header.Get("X-Tunn-Rewrite-Host"); got != wantLH {
-		t.Fatalf("rewrite ON X-Tunn-Rewrite-Host = %q, want %q", got, wantLH)
-	}
-
-	resp = doPlain(t, "/redirect-ip", "https://third.example", "https://third.example/ref", "")
-	mu.Lock()
-	gotOrig, gotRef = lastOrig, lastRef
-	mu.Unlock()
-	if gotOrig != "https://third.example" || gotRef != "https://third.example/ref" {
-		t.Fatalf("third-party Origin/Referer modified: (%q, %q)", gotOrig, gotRef)
-	}
-	if got := resp.Header.Get("Location"); got != "http://gpu.tunn:"+portStr+"/after-ip" {
-		t.Fatalf("rewrite ON 127.0.0.1 Location = %q, want http://gpu.tunn:%s/after-ip", got, portStr)
+	tunnOrigin := "http://gpu.tunn:" + portStr
+	cases := []struct {
+		name                                              string
+		rewrite                                           bool
+		path, origin, referer, secFetchDest               string
+		wantStatus                                        int
+		wantHost, wantOrig, wantRef, wantLoc, wantHdrHost string
+		wantRejCount                                      int32
+		wantRefresh, wantCC                               string
+	}{
+		{"on_redirect_local", true, "/redirect-local", tunnOrigin, tunnOrigin + "/page", "", http.StatusFound, wantLH, "http://" + wantLH, "http://" + wantLH + "/page", tunnOrigin + "/after", wantLH, 0, "", ""},
+		{"on_redirect_ip_third_party", true, "/redirect-ip", "https://third.example", "https://third.example/ref", "", http.StatusFound, wantLH, "https://third.example", "https://third.example/ref", tunnOrigin + "/after-ip", wantLH, 0, "", ""},
+		{"on_redirect_ext", true, "/redirect-ext", "", "", "", http.StatusFound, wantLH, "", "", "https://example.com/out", wantLH, 0, "", ""},
+		{"on_reject_suppressed", true, "/reject", "", "", "document", http.StatusForbidden, wantLH, "", "", "", wantLH, 0, "", ""},
+		{"off_redirect_local", false, "/redirect-local", tunnOrigin, tunnOrigin + "/page", "", http.StatusFound, "gpu.tunn:" + portStr, tunnOrigin, tunnOrigin + "/page", "http://localhost:" + portStr + "/after", "", 0, "", ""},
+		{"off_reject_prompts", false, "/reject", "", "", "document", http.StatusForbidden, "gpu.tunn:" + portStr, "", "", "", "", 1, "3; url=http://127.0.0.1:22879/?rewrite_prompt=abc", "no-store"},
 	}
 
-	resp = doPlain(t, "/redirect-ext", "", "", "")
-	if got := resp.Header.Get("Location"); got != "https://example.com/out" {
-		t.Fatalf("external Location modified: %q", got)
-	}
-
-	resp = doPlain(t, "/reject", "", "", "document")
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("rewrite ON /reject status = %d, want 403", resp.StatusCode)
-	}
-	if rejCount.Load() != 0 || resp.Header.Get("Refresh") != "" || resp.Header.Get("Cache-Control") != "" {
-		t.Fatalf("rewrite ON did not suppress rejection prompt: calls=%d refresh=%q cc=%q",
-			rejCount.Load(), resp.Header.Get("Refresh"), resp.Header.Get("Cache-Control"))
-	}
-	if got := resp.Header.Get("X-Tunn-Rewrite-Host"); got != wantLH {
-		t.Fatalf("rewrite ON /reject X-Tunn-Rewrite-Host = %q, want %q", got, wantLH)
-	}
-
-	// 2. Rewrite OFF: headers/Location pass untouched, no X-Tunn-Rewrite-Host, and
-	// host rejection invokes OnTunnHostRejected + Refresh + Cache-Control: no-store.
-	rewriteEnabled.Store(false)
-	resp = doPlain(t, "/redirect-local", "http://gpu.tunn:"+portStr, "http://gpu.tunn:"+portStr+"/page", "")
-	mu.Lock()
-	gotHost, gotOrig, gotRef = lastHost, lastOrig, lastRef
-	mu.Unlock()
-	if gotHost != "gpu.tunn:"+portStr || gotOrig != "http://gpu.tunn:"+portStr || gotRef != "http://gpu.tunn:"+portStr+"/page" {
-		t.Fatalf("rewrite OFF request headers = (%q, %q, %q), want untouched gpu.tunn", gotHost, gotOrig, gotRef)
-	}
-	if got := resp.Header.Get("Location"); got != "http://localhost:"+portStr+"/after" {
-		t.Fatalf("rewrite OFF Location = %q, want untouched localhost", got)
-	}
-	if got := resp.Header.Get("X-Tunn-Rewrite-Host"); got != "" {
-		t.Fatalf("rewrite OFF unexpected X-Tunn-Rewrite-Host = %q", got)
-	}
-
-	resp = doPlain(t, "/reject", "", "", "document")
-	if rejCount.Load() != 1 {
-		t.Fatalf("rewrite OFF OnTunnHostRejected calls = %d, want 1", rejCount.Load())
-	}
-	if got := resp.Header.Get("Refresh"); got != "3; url=http://127.0.0.1:22879/?rewrite_prompt=abc" {
-		t.Fatalf("rewrite OFF Refresh = %q", got)
-	}
-	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
-		t.Fatalf("rewrite OFF Cache-Control = %q, want no-store", got)
+	for _, tc := range cases {
+		rewriteEnabled.Store(tc.rewrite)
+		var b strings.Builder
+		fmt.Fprintf(&b, "GET http://gpu.tunn:%s%s HTTP/1.1\r\nHost: gpu.tunn:%s\r\nConnection: close\r\n", portStr, tc.path, portStr)
+		if tc.origin != "" {
+			fmt.Fprintf(&b, "Origin: %s\r\n", tc.origin)
+		}
+		if tc.referer != "" {
+			fmt.Fprintf(&b, "Referer: %s\r\n", tc.referer)
+		}
+		if tc.secFetchDest != "" {
+			fmt.Fprintf(&b, "Sec-Fetch-Dest: %s\r\n", tc.secFetchDest)
+		}
+		b.WriteString("\r\n")
+		resp, _ := proxyRawHTTP(t, addr, b.String(), http.MethodGet)
+		mu.Lock()
+		gotHost, gotOrig, gotRef := lastHost, lastOrig, lastRef
+		mu.Unlock()
+		if resp.StatusCode != tc.wantStatus || gotHost != tc.wantHost || gotOrig != tc.wantOrig || gotRef != tc.wantRef ||
+			resp.Header.Get("Location") != tc.wantLoc || resp.Header.Get("X-Tunn-Rewrite-Host") != tc.wantHdrHost ||
+			rejCount.Load() != tc.wantRejCount || resp.Header.Get("Refresh") != tc.wantRefresh || resp.Header.Get("Cache-Control") != tc.wantCC {
+			t.Fatalf("%s mismatch: status=%d host=%q orig=%q ref=%q loc=%q xhdr=%q rej=%d refresh=%q cc=%q",
+				tc.name, resp.StatusCode, gotHost, gotOrig, gotRef, resp.Header.Get("Location"),
+				resp.Header.Get("X-Tunn-Rewrite-Host"), rejCount.Load(), resp.Header.Get("Refresh"), resp.Header.Get("Cache-Control"))
+		}
 	}
 }
 
-// TestMixedServerResetRebindsReclaimedListenerAndFallsBack verifies that
-// MixedServer.Reset() rebinds the previous address after an external listener
-// reclaim and falls back to a fresh ephemeral loopback port when the previous
-// port is occupied.
-func TestMixedServerResetRebindsReclaimedListenerAndFallsBack(t *testing.T) {
+func TestParseTunnHostStrictSingleLabel(t *testing.T) {
 	t.Parallel()
-	for _, disableUDP := range []bool{false, true} {
-		name := "tcp_and_udp"
-		if disableUDP {
-			name = "tcp_only"
+	cases := []struct {
+		host     string
+		wantNode string
+		wantOK   bool
+	}{
+		{"gpu.tunn", "gpu", true},
+		{"My-Box.TUNN.", "my-box", true},
+		{"node1.tunn", "node1", true},
+		{".tunn", "", false},
+		{"a.b.tunn", "", false},
+		{"-bad.tunn", "", false},
+		{"bad@host.tunn", "", false},
+		{"example.com", "", false},
+		{"127.0.0.1", "", false},
+	}
+	for _, tc := range cases {
+		got, ok := naming.ParseTunnHost(tc.host)
+		if ok != tc.wantOK || got != tc.wantNode {
+			t.Errorf("naming.ParseTunnHost(%q) = (%q, %v), want (%q, %v)", tc.host, got, ok, tc.wantNode, tc.wantOK)
 		}
-		t.Run(name, func(t *testing.T) {
-			echoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				_, _ = io.WriteString(w, "ok:"+r.URL.Path)
-			}))
-			defer echoSrv.Close()
-			echoAddr := echoSrv.Listener.Addr().String()
+	}
+}
 
-			newSrv := func(t *testing.T) (*MixedServer, net.Listener, chan error) {
-				t.Helper()
-				srv, err := NewMixedServer(MixedConfig{
-					Addr:             "127.0.0.1:0",
-					DirectWhenNoExit: true,
-					DisableUDP:       disableUDP,
-					DirectDial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-						return (&net.Dialer{}).DialContext(ctx, network, echoAddr)
-					},
-				})
-				if err != nil {
-					t.Fatalf("NewMixedServer: %v", err)
-				}
-				ln, err := srv.Listen()
-				if err != nil {
-					t.Fatalf("Listen: %v", err)
-				}
-				serveErr := make(chan error, 1)
-				go func() { serveErr <- srv.Serve(ln) }()
-				t.Cleanup(func() { _ = srv.Close() })
-				return srv, ln, serveErr
-			}
+func TestMixedProxyDialTunnRoutingIndependentOfExit(t *testing.T) {
+	t.Parallel()
+	// No exit node selected on client: public hosts fail, *.tunn succeeds via DialTunn.
+	c := NewClient(ClientConfig{})
+	defer c.Close()
 
-			checkProxy := func(t *testing.T, proxyAddr, path string) {
-				t.Helper()
-				c, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
+	var (
+		mu         sync.Mutex
+		tunnDialed []string
+	)
+	srv, addr := startMixedServer(t, MixedConfig{
+		Addr:   "127.0.0.1:0",
+		Client: c,
+		DialTunn: func(ctx context.Context, node string, port uint16) (net.Conn, error) {
+			mu.Lock()
+			tunnDialed = append(tunnDialed, node)
+			mu.Unlock()
+			c1, c2 := net.Pipe()
+			go func() {
+				defer c2.Close()
+				br := bufio.NewReader(c2)
+				req, err := http.ReadRequest(br)
 				if err != nil {
-					t.Fatalf("dial %s: %v", proxyAddr, err)
+					return
 				}
-				defer c.Close()
-				_ = c.SetDeadline(time.Now().Add(3 * time.Second))
-				_, _ = fmt.Fprintf(c, "GET http://example.com%s HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n", path)
-				resp, err := http.ReadResponse(bufio.NewReader(c), nil)
-				if err != nil {
-					t.Fatalf("ReadResponse(%s): %v", path, err)
-				}
-				body, _ := io.ReadAll(resp.Body)
-				_ = resp.Body.Close()
-				if resp.StatusCode != http.StatusOK || string(body) != "ok:"+path {
-					t.Fatalf("proxy %s = (%d, %q), want (200, ok:%s)", proxyAddr, resp.StatusCode, string(body), path)
-				}
-			}
+				_, _ = io.Copy(io.Discard, req.Body)
+				_ = req.Body.Close()
+				body := "tunn:" + node
+				_, _ = io.WriteString(c2, "HTTP/1.1 200 OK\r\nContent-Length: "+string(rune('0'+len(body)))+"\r\n\r\n"+body)
+			}()
+			return c1, nil
+		},
+	})
+	_ = srv
 
-			t.Run("rebinds_reclaimed_listener", func(t *testing.T) {
-				srv, ln, serveErr := newSrv(t)
-				origAddr := ln.Addr().String()
-				checkProxy(t, origAddr, "/before")
+	// 1. Plain HTTP to gpu.tunn:8080 succeeds without any exit node selected.
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	_, _ = io.WriteString(conn, "GET http://gpu.tunn:8080/ HTTP/1.1\r\nHost: gpu.tunn:8080\r\nConnection: close\r\n\r\n")
+	raw, _ := io.ReadAll(conn)
+	_ = conn.Close()
+	if !strings.Contains(string(raw), "200 OK") || !strings.Contains(string(raw), "tunn:gpu") {
+		t.Fatalf("plain HTTP gpu.tunn response = %q, want 200 OK + tunn:gpu", string(raw))
+	}
 
-				// Simulate OS reclaiming the listening socket.
-				_ = ln.Close()
-				select {
-				case <-serveErr:
-				case <-time.After(2 * time.Second):
-					t.Fatal("Serve did not exit after external listener close")
-				}
+	// 2. Public host fails cleanly with 502 because no exit node is selected.
+	conn2, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	_, _ = io.WriteString(conn2, "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+	raw2, _ := io.ReadAll(conn2)
+	_ = conn2.Close()
+	if !strings.Contains(string(raw2), "502 Bad Gateway") {
+		t.Fatalf("public host without exit = %q, want 502", string(raw2))
+	}
 
-				got, err := srv.Reset()
-				if err != nil {
-					t.Fatalf("Reset: %v", err)
-				}
-				if got != origAddr || srv.Addr().String() != origAddr {
-					t.Fatalf("Reset addr = %q (srv.Addr=%q), want reclaimed %q", got, srv.Addr(), origAddr)
-				}
-				checkProxy(t, origAddr, "/after-rebind")
+	// 3. Multi-label a.b.tunn does NOT hit DialTunn (fails with 502 / no exit).
+	conn3, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	_, _ = io.WriteString(conn3, "GET http://a.b.tunn:8080/ HTTP/1.1\r\nHost: a.b.tunn:8080\r\nConnection: close\r\n\r\n")
+	raw3, _ := io.ReadAll(conn3)
+	_ = conn3.Close()
+	if !strings.Contains(string(raw3), "502 Bad Gateway") {
+		t.Fatalf("multi-label a.b.tunn = %q, want 502", string(raw3))
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(tunnDialed) != 1 || tunnDialed[0] != "gpu" {
+		t.Fatalf("tunnDialed = %v, want [gpu]", tunnDialed)
+	}
+}
+
+type fakeDirectUDPConn struct {
+	sentCh   chan fakeDirectUDPPacket
+	recvCh   chan fakeDirectUDPPacket
+	closedCh chan struct{}
+	once     sync.Once
+}
+
+type fakeDirectUDPPacket struct {
+	addr    *net.UDPAddr
+	payload []byte
+	err     error
+}
+
+func newFakeDirectUDPConn() *fakeDirectUDPConn {
+	return &fakeDirectUDPConn{
+		sentCh:   make(chan fakeDirectUDPPacket, 32),
+		recvCh:   make(chan fakeDirectUDPPacket, 32),
+		closedCh: make(chan struct{}),
+	}
+}
+
+func (f *fakeDirectUDPConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	select {
+	case msg := <-f.recvCh:
+		if msg.err != nil {
+			return 0, nil, msg.err
+		}
+		n := copy(p, msg.payload)
+		return n, msg.addr, nil
+	case <-f.closedCh:
+		return 0, nil, net.ErrClosed
+	}
+}
+
+func (f *fakeDirectUDPConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	select {
+	case <-f.closedCh:
+		return 0, net.ErrClosed
+	default:
+	}
+	ua, _ := addr.(*net.UDPAddr)
+	cp := append([]byte(nil), p...)
+	select {
+	case f.sentCh <- fakeDirectUDPPacket{addr: ua, payload: cp}:
+		return len(p), nil
+	case <-f.closedCh:
+		return 0, net.ErrClosed
+	}
+}
+
+func (f *fakeDirectUDPConn) Close() error {
+	f.once.Do(func() { close(f.closedCh) })
+	return nil
+}
+
+func (f *fakeDirectUDPConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321}
+}
+func (f *fakeDirectUDPConn) SetDeadline(time.Time) error      { return nil }
+func (f *fakeDirectUDPConn) SetReadDeadline(time.Time) error  { return nil }
+func (f *fakeDirectUDPConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestMixedProxySOCKS5UDPAssociateRoundTripAndCleanup(t *testing.T) {
+	t.Parallel()
+	var (
+		nextID   atomic.Uint32
+		mu       sync.Mutex
+		sessions []*fakeExitUDPSession
+		closedID = make(chan uint16, 8)
+	)
+	fakeSess := &fakeExitSession{
+		node: "exit-udp",
+		openUDPFn: func() (ExitUDPSession, error) {
+			id := uint16(nextID.Add(1))
+			u := newFakeExitUDPSession(id, func(cid uint16) {
+				closedID <- cid
 			})
+			mu.Lock()
+			sessions = append(sessions, u)
+			mu.Unlock()
+			return u, nil
+		},
+	}
+	c := newSelectedClient(t, "exit-udp", DialResult{Session: fakeSess, PathKind: "direct"})
 
-			t.Run("occupied_port_falls_back_to_ephemeral", func(t *testing.T) {
-				srv, ln, serveErr := newSrv(t)
-				origAddr := ln.Addr().String()
-				checkProxy(t, origAddr, "/before-fallback")
+	srv, proxyAddr := startMixedServer(t, MixedConfig{
+		Addr:   "127.0.0.1:0",
+		Client: c,
+		ListenDirectUDP: func() (net.PacketConn, error) {
+			return newFakeDirectUDPConn(), nil
+		},
+	})
+	_ = srv
+	if srv.UDPAddr() == nil || srv.UDPAddr().String() != proxyAddr {
+		t.Fatalf("UDPAddr = %v, want matching TCP addr %s", srv.UDPAddr(), proxyAddr)
+	}
 
-				_ = ln.Close()
-				select {
-				case <-serveErr:
-				case <-time.After(2 * time.Second):
-					t.Fatal("Serve did not exit after external listener close")
-				}
+	// Open client UDP socket and associate with pinned loopback addr.
+	clientPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer clientPC.Close()
+	clientAP := clientPC.LocalAddr().(*net.UDPAddr).AddrPort()
 
-				blocker, err := net.Listen("tcp", origAddr)
-				if err != nil {
-					t.Fatalf("occupy %s: %v", origAddr, err)
-				}
-				defer blocker.Close()
+	ctrlConn, rep, bndAP := socks5UDPAssociate(t, proxyAddr, clientAP.Addr().String(), clientAP.Port())
+	if rep != socks5RepSuccess {
+		ctrlConn.Close()
+		t.Fatalf("UDP ASSOCIATE rep = 0x%02x, want 0x00", rep)
+	}
+	if bndAP.String() != proxyAddr {
+		ctrlConn.Close()
+		t.Fatalf("BND addr = %s, want %s", bndAP, proxyAddr)
+	}
 
-				got, err := srv.Reset()
-				if err != nil {
-					t.Fatalf("Reset fallback: %v", err)
-				}
-				if got == origAddr || !strings.HasPrefix(got, "127.0.0.1:") || srv.Addr().String() != got {
-					t.Fatalf("Reset fallback addr = %q (srv.Addr=%q), want fresh 127.0.0.1 port != %q", got, srv.Addr(), origAddr)
-				}
-				checkProxy(t, got, "/after-fallback")
-			})
-		})
+	mu.Lock()
+	if len(sessions) != 1 {
+		mu.Unlock()
+		t.Fatalf("opened UDP sessions = %d, want 1", len(sessions))
+	}
+	u1 := sessions[0]
+	mu.Unlock()
+
+	// 1. Send public IPv4 UDP datagram through relay -> fake exit transport sees it.
+	wantTarget := TargetAddr{ATYP: AtypIPv4, IP: netip.MustParseAddr("1.1.1.1"), Port: 53}
+	pkt := buildSOCKS5UDPPacket(t, wantTarget, []byte("dns-query"))
+	if _, err := clientPC.WriteToUDPAddrPort(pkt, bndAP); err != nil {
+		t.Fatalf("WriteToUDPAddrPort: %v", err)
+	}
+	select {
+	case got := <-u1.sentCh:
+		if got.target != wantTarget || string(got.payload) != "dns-query" {
+			t.Fatalf("exit got (%+v, %q), want (%+v, dns-query)", got.target, string(got.payload), wantTarget)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for datagram on fake exit transport")
+	}
+
+	// 2. Fake exit transport sends reply -> client receives SOCKS5 UDP response header.
+	replySrc := TargetAddr{ATYP: AtypIPv4, IP: netip.MustParseAddr("1.1.1.1"), Port: 53}
+	u1.recvCh <- fakeUDPDatagram{target: replySrc, payload: []byte("dns-reply")}
+
+	_ = clientPC.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 2048)
+	n, _, err := clientPC.ReadFromUDPAddrPort(buf)
+	if err != nil {
+		t.Fatalf("ReadFromUDPAddrPort: %v", err)
+	}
+	gotSrc, gotPayload, err := parseSOCKS5UDPRequest(buf[:n])
+	if err != nil {
+		t.Fatalf("parseSOCKS5UDPRequest reply: %v", err)
+	}
+	if gotSrc != replySrc || string(gotPayload) != "dns-reply" {
+		t.Fatalf("client got (%+v, %q), want (%+v, dns-reply)", gotSrc, string(gotPayload), replySrc)
+	}
+
+	// 3. Datagrams targeting *.tunn or non-public literals are dropped (never reach exit).
+	droppedTargets := []TargetAddr{
+		{ATYP: AtypDomain, Domain: "gpu.tunn", Port: 53},
+		{ATYP: AtypIPv4, IP: netip.MustParseAddr("127.0.0.1"), Port: 53},
+		{ATYP: AtypIPv4, IP: netip.MustParseAddr("10.0.0.1"), Port: 53},
+		{ATYP: AtypIPv4, IP: netip.MustParseAddr("192.168.1.1"), Port: 53},
+		{ATYP: AtypIPv4, IP: netip.MustParseAddr("169.254.169.254"), Port: 53},
+		{ATYP: AtypIPv4, IP: netip.MustParseAddr("100.64.0.1"), Port: 53},
+		{ATYP: AtypIPv6, IP: netip.MustParseAddr("::1"), Port: 53},
+		{ATYP: AtypIPv6, IP: netip.MustParseAddr("fe80::1"), Port: 53},
+		{ATYP: AtypIPv6, IP: netip.MustParseAddr("fc00::1"), Port: 53},
+	}
+	for _, dt := range droppedTargets {
+		dp := buildSOCKS5UDPPacket(t, dt, []byte("drop-me"))
+		_, _ = clientPC.WriteToUDPAddrPort(dp, bndAP)
+	}
+	// Send a valid domain target right after as a fence: only the domain should arrive.
+	fenceTarget := TargetAddr{ATYP: AtypDomain, Domain: "dns.example.com", Port: 53}
+	_, _ = clientPC.WriteToUDPAddrPort(buildSOCKS5UDPPacket(t, fenceTarget, []byte("fence")), bndAP)
+	select {
+	case got := <-u1.sentCh:
+		if got.target != fenceTarget || string(got.payload) != "fence" {
+			t.Fatalf("expected fence target, got disallowed datagram (%+v, %q)", got.target, string(got.payload))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for fence datagram")
+	}
+
+	// 4. Datagram from a different unauthorized UDP socket is ignored.
+	roguePC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("rogue ListenUDP: %v", err)
+	}
+	defer roguePC.Close()
+	_, _ = roguePC.WriteToUDPAddrPort(buildSOCKS5UDPPacket(t, wantTarget, []byte("rogue")), bndAP)
+	select {
+	case got := <-u1.sentCh:
+		t.Fatalf("rogue datagram was forwarded: %+v", got)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// 5. Concurrent second association (wildcard 0.0.0.0:0) works alongside the first.
+	ctrl2, rep2, bnd2 := socks5UDPAssociate(t, proxyAddr, "0.0.0.0", 0)
+	if rep2 != socks5RepSuccess {
+		ctrl2.Close()
+		t.Fatalf("2nd UDP ASSOCIATE rep = 0x%02x, want 0x00", rep2)
+	}
+	client2PC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("client2 ListenUDP: %v", err)
+	}
+	defer client2PC.Close()
+
+	mu.Lock()
+	u2 := sessions[1]
+	mu.Unlock()
+
+	_, _ = client2PC.WriteToUDPAddrPort(buildSOCKS5UDPPacket(t, wantTarget, []byte("from-2")), bnd2)
+	select {
+	case got := <-u2.sentCh:
+		if string(got.payload) != "from-2" {
+			t.Fatalf("u2 got %q, want from-2", string(got.payload))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for u2 datagram")
+	}
+
+	// 6. Closing TCP control socket sends CtrlCloseUDP (closes ExitUDPSession).
+	_ = ctrlConn.Close()
+	select {
+	case cid := <-closedID:
+		if cid != u1.ID() {
+			t.Fatalf("closed SessionID = %d, want %d", cid, u1.ID())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for CtrlCloseUDP / ExitUDPSession.Close on control socket close")
+	}
+
+	_ = ctrl2.Close()
+	select {
+	case cid := <-closedID:
+		if cid != u2.ID() {
+			t.Fatalf("closed 2nd SessionID = %d, want %d", cid, u2.ID())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for 2nd ExitUDPSession.Close")
+	}
+}
+
+func TestMixedProxySOCKS5UDPAssociateRejections(t *testing.T) {
+	t.Parallel()
+	// 1. No exit node selected -> rejected cleanly.
+	noExitClient := NewClient(ClientConfig{})
+	defer noExitClient.Close()
+	_, noExitAddr := startTestMixedServer(t, noExitClient)
+
+	c0, rep0, _ := socks5UDPAssociate(t, noExitAddr, "0.0.0.0", 0)
+	_ = c0.Close()
+	if rep0 == socks5RepSuccess {
+		t.Fatalf("UDP ASSOCIATE with no exit node succeeded, want failure rep")
+	}
+
+	// 2. With exit node selected, *.tunn and non-public literal targets are rejected with 0x02.
+	fakeSess := &fakeExitSession{
+		node: "exit-a",
+		openUDPFn: func() (ExitUDPSession, error) {
+			return newFakeExitUDPSession(1, nil), nil
+		},
+	}
+	c := newSelectedClient(t, "exit-a", DialResult{Session: fakeSess, PathKind: "direct"})
+	_, addr := startTestMixedServer(t, c)
+
+	badTargets := []struct {
+		host string
+		port uint16
+	}{
+		{"gpu.tunn", 53},
+		{"a.b.tunn", 53},
+		{"10.0.0.1", 53},
+		{"192.168.1.1", 53},
+		{"169.254.169.254", 53},
+		{"100.64.0.1", 53},
+		{"fe80::1", 53},
+		{"fc00::1", 53},
+		{"localhost", 53},
+	}
+	for _, tc := range badTargets {
+		conn, rep, _ := socks5UDPAssociate(t, addr, tc.host, tc.port)
+		_ = conn.Close()
+		if rep != socks5RepConnectionNotAllowed {
+			t.Errorf("UDP ASSOCIATE(%s:%d) rep = 0x%02x, want 0x02", tc.host, tc.port, rep)
+		}
+	}
+}
+
+func TestMixedProxySOCKS5UDPAssociateIdleCleanup(t *testing.T) {
+	t.Parallel()
+	closedCh := make(chan uint16, 1)
+	fakeSess := &fakeExitSession{
+		node: "exit-idle",
+		openUDPFn: func() (ExitUDPSession, error) {
+			return newFakeExitUDPSession(7, func(id uint16) {
+				closedCh <- id
+			}), nil
+		},
+	}
+	c := newSelectedClient(t, "exit-idle", DialResult{Session: fakeSess, PathKind: "direct"})
+
+	srv, _ := startMixedServer(t, MixedConfig{
+		Addr:           "127.0.0.1:0",
+		Client:         c,
+		UDPIdleTimeout: 60 * time.Millisecond,
+	})
+	ln := srv
+
+	ctrl, rep, _ := socks5UDPAssociate(t, ln.Addr().String(), "0.0.0.0", 0)
+	defer ctrl.Close()
+	if rep != socks5RepSuccess {
+		t.Fatalf("UDP ASSOCIATE rep = 0x%02x, want 0x00", rep)
+	}
+
+	select {
+	case cid := <-closedCh:
+		if cid != 7 {
+			t.Fatalf("idle closed SessionID = %d, want 7", cid)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for idle UDP association cleanup")
+	}
+}
+
+func TestMixedProxySOCKS5UDPAssociateUpstreamSessionClose(t *testing.T) {
+	t.Parallel()
+	u := newFakeExitUDPSession(9, nil)
+	fakeSess := &fakeExitSession{
+		node: "exit-drop",
+		openUDPFn: func() (ExitUDPSession, error) {
+			return u, nil
+		},
+	}
+	c := newSelectedClient(t, "exit-drop", DialResult{Session: fakeSess, PathKind: "direct"})
+
+	srv, proxyAddr := startTestMixedServer(t, c)
+	ctrl, rep, _ := socks5UDPAssociate(t, proxyAddr, "0.0.0.0", 0)
+	defer ctrl.Close()
+	if rep != socks5RepSuccess {
+		t.Fatalf("UDP ASSOCIATE rep = 0x%02x, want 0x00", rep)
+	}
+
+	// Simulate upstream exit UDP session dying (e.g. QUIC conn dropped / Clear).
+	_ = u.Close()
+
+	// The SOCKS5 TCP control connection must close promptly.
+	_ = ctrl.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var b [1]byte
+	if _, err := ctrl.Read(b[:]); err == nil {
+		t.Fatal("expected SOCKS5 TCP control connection to close after upstream UDP session close")
+	}
+
+	// Association must be unregistered from MixedServer.
+	eventually(t, 2*time.Second, "dead UDP association to be unregistered", func() bool {
+		srv.udpMu.Lock()
+		n := len(srv.udpAssocs)
+		srv.udpMu.Unlock()
+		return n == 0
+	})
+}
+
+func TestListenLoopbackTCPAndUDPRetriesEphemeralUDPBindFailures(t *testing.T) {
+	const forcedFailures = 64
+	origListenPacket := listenPacket
+	t.Cleanup(func() {
+		listenPacket = origListenPacket
+	})
+
+	var attempts int
+	listenPacket = func(network, address string) (net.PacketConn, error) {
+		attempts++
+		if attempts <= forcedFailures {
+			return nil, errors.New("bind: An attempt was made to access a socket in a way forbidden by its access permissions.")
+		}
+		return origListenPacket(network, address)
+	}
+
+	ln, udpConn, err := listenLoopbackTCPAndUDP("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listenLoopbackTCPAndUDP failed after %d attempts: %v", attempts, err)
+	}
+	t.Cleanup(func() {
+		_ = ln.Close()
+		_ = udpConn.Close()
+	})
+
+	_, tcpPort, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort(tcp %q): %v", ln.Addr().String(), err)
+	}
+	_, udpPort, err := net.SplitHostPort(udpConn.LocalAddr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort(udp %q): %v", udpConn.LocalAddr().String(), err)
+	}
+	if tcpPort != udpPort {
+		t.Fatalf("tcp port %s != udp port %s", tcpPort, udpPort)
+	}
+}
+
+func TestMixedProxySOCKS5UDPAssociateDirectRouting(t *testing.T) {
+	t.Parallel()
+	exitRemoteIP := netip.MustParseAddr("93.184.216.34")
+	ampRelayIP := netip.MustParseAddr("203.0.113.77")
+	relayDomainIP := netip.MustParseAddr("198.51.100.20")
+	stunDomainIP := netip.MustParseAddr("198.51.100.30")
+
+	u1 := newFakeExitUDPSession(1, nil)
+	fakeSess := &fakeExitSession{
+		node: "exit-udp-direct",
+		openUDPFn: func() (ExitUDPSession, error) {
+			return u1, nil
+		},
+	}
+	c := NewClient(ClientConfig{
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			return DialResult{
+				Session:  fakeSess,
+				PathKind: "direct-wan",
+				RemoteIP: exitRemoteIP,
+			}, nil
+		},
+	})
+	defer c.Close()
+	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-udp-direct"}); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+
+	directPC := newFakeDirectUDPConn()
+	srv, proxyAddr := startMixedServer(t, MixedConfig{
+		Addr:        "127.0.0.1:0",
+		Client:      c,
+		DirectHosts: []string{"relay.tunn.test:2222"},
+		ResolveDirect: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			switch host {
+			case "relay.tunn.test":
+				return []netip.Addr{relayDomainIP}, nil
+			case "stun.cloudflare.com":
+				return []netip.Addr{stunDomainIP}, nil
+			default:
+				return nil, errors.New("unexpected resolve: " + host)
+			}
+		},
+		ListenDirectUDP: func() (net.PacketConn, error) {
+			return directPC, nil
+		},
+	})
+	_ = srv
+
+	eventually(t, 2*time.Second, "relayDomainIP seeded", func() bool {
+		return srv.IsBypassIP(relayDomainIP)
+	})
+	srv.AddBypassIP(ampRelayIP)
+
+	clientPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer clientPC.Close()
+	clientAP := clientPC.LocalAddr().(*net.UDPAddr).AddrPort()
+
+	ctrlConn, rep, bndAP := socks5UDPAssociate(t, proxyAddr, clientAP.Addr().String(), clientAP.Port())
+	if rep != socks5RepSuccess {
+		ctrlConn.Close()
+		t.Fatalf("UDP ASSOCIATE rep = 0x%02x, want 0x00", rep)
+	}
+	defer ctrlConn.Close()
+
+	// Helper to send a datagram and verify it arrived on directPC with expected IP:port,
+	// then inject a reply and verify the client receives it.
+	expectDirectRoundTrip := func(name string, target TargetAddr, wantIP netip.Addr, wantPort uint16) {
+		t.Helper()
+		payload := []byte("req-" + name)
+		pkt := buildSOCKS5UDPPacket(t, target, payload)
+		if _, err := clientPC.WriteToUDPAddrPort(pkt, bndAP); err != nil {
+			t.Fatalf("%s write: %v", name, err)
+		}
+		select {
+		case got := <-directPC.sentCh:
+			if got.addr == nil || got.addr.AddrPort() != netip.AddrPortFrom(wantIP, wantPort) || string(got.payload) != string(payload) {
+				t.Fatalf("%s directPC got (%v, %q), want (%s:%d, %q)", name, got.addr, string(got.payload), wantIP, wantPort, string(payload))
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s timed out waiting for direct UDP packet", name)
+		}
+
+		// Inject direct reply and verify round-trip back to SOCKS5 client.
+		replyBody := []byte("resp-" + name)
+		directPC.recvCh <- fakeDirectUDPPacket{
+			addr:    net.UDPAddrFromAddrPort(netip.AddrPortFrom(wantIP, wantPort)),
+			payload: replyBody,
+		}
+		_ = clientPC.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 2048)
+		n, _, err := clientPC.ReadFromUDPAddrPort(buf)
+		if err != nil {
+			t.Fatalf("%s client read reply: %v", name, err)
+		}
+		gotSrc, gotPayload, err := parseSOCKS5UDPRequest(buf[:n])
+		if err != nil {
+			t.Fatalf("%s parse reply: %v", name, err)
+		}
+		wantSrc := TargetAddr{ATYP: AtypIPv4, IP: wantIP, Port: wantPort}
+		if gotSrc != wantSrc || string(gotPayload) != string(replyBody) {
+			t.Fatalf("%s client reply = (%+v, %q), want (%+v, %q)", name, gotSrc, string(gotPayload), wantSrc, string(replyBody))
+		}
+	}
+
+	// 1. AddBypassIP (amp relay IP) -> direct.
+	expectDirectRoundTrip("amp-ip", TargetAddr{ATYP: AtypIPv4, IP: ampRelayIP, Port: 443}, ampRelayIP, 443)
+	// 2. Active exit RemoteIP -> direct.
+	expectDirectRoundTrip("exit-remote-ip", TargetAddr{ATYP: AtypIPv4, IP: exitRemoteIP, Port: 443}, exitRemoteIP, 443)
+	// 3. DirectHosts relay domain -> direct via ResolveDirect.
+	expectDirectRoundTrip("relay-domain", TargetAddr{ATYP: AtypDomain, Domain: "relay.tunn.test", Port: 443}, relayDomainIP, 443)
+	// 4. DirectHosts resolved IP literal -> direct.
+	expectDirectRoundTrip("relay-ip", TargetAddr{ATYP: AtypIPv4, IP: relayDomainIP, Port: 443}, relayDomainIP, 443)
+	// 5. Built-in STUN host -> direct via ResolveDirect.
+	expectDirectRoundTrip("stun-host", TargetAddr{ATYP: AtypDomain, Domain: "stun.cloudflare.com", Port: 3478}, stunDomainIP, 3478)
+
+	// 6. Self-UDP targets (IP and *.localhost) are dropped (neither directPC nor exit session receives them).
+	for _, selfTarget := range []TargetAddr{
+		{ATYP: AtypIPv4, IP: netip.MustParseAddr("127.0.0.1"), Port: bndAP.Port()},
+		{ATYP: AtypDomain, Domain: "sub.localhost", Port: bndAP.Port()},
+		{ATYP: AtypDomain, Domain: "SUB.LOCALHOST.", Port: bndAP.Port()},
+	} {
+		_, _ = clientPC.WriteToUDPAddrPort(buildSOCKS5UDPPacket(t, selfTarget, []byte("self")), bndAP)
+	}
+
+	// 7. Regular public target still routes through ExitUDPSession (also acts as a fence).
+	pubTarget := TargetAddr{ATYP: AtypIPv4, IP: netip.MustParseAddr("1.1.1.1"), Port: 53}
+	if _, err := clientPC.WriteToUDPAddrPort(buildSOCKS5UDPPacket(t, pubTarget, []byte("pub-udp")), bndAP); err != nil {
+		t.Fatalf("pub write: %v", err)
+	}
+	select {
+	case got := <-u1.sentCh:
+		if got.target != pubTarget || string(got.payload) != "pub-udp" {
+			t.Fatalf("exit session got (%+v, %q), want (%+v, pub-udp)", got.target, string(got.payload), pubTarget)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for public UDP packet on exit session")
+	}
+	select {
+	case extra := <-directPC.sentCh:
+		t.Fatalf("unexpected extra direct UDP packet: %+v", extra)
+	default:
+	}
+
+	// Closing control connection closes directPC cleanly.
+	_ = ctrlConn.Close()
+	select {
+	case <-directPC.closedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("directPC was not closed when SOCKS5 UDP association closed")
+	}
+}
+
+func TestMixedProxySOCKS5UDPAssociateDirectRecvSurvivesTransientError(t *testing.T) {
+	t.Parallel()
+	ampRelayIP := netip.MustParseAddr("203.0.113.88")
+	u1 := newFakeExitUDPSession(1, nil)
+	fakeSess := &fakeExitSession{
+		node: "exit-udp-transient",
+		openUDPFn: func() (ExitUDPSession, error) {
+			return u1, nil
+		},
+	}
+	c := newSelectedClient(t, "exit-udp-transient", DialResult{Session: fakeSess, PathKind: "direct-wan"})
+
+	directPC := newFakeDirectUDPConn()
+	srv, _ := startMixedServer(t, MixedConfig{
+		Addr:   "127.0.0.1:0",
+		Client: c,
+		ListenDirectUDP: func() (net.PacketConn, error) {
+			return directPC, nil
+		},
+	})
+	ln := srv
+
+	srv.AddBypassIP(ampRelayIP)
+
+	clientPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer clientPC.Close()
+	clientAP := clientPC.LocalAddr().(*net.UDPAddr).AddrPort()
+
+	ctrlConn, rep, bndAP := socks5UDPAssociate(t, ln.Addr().String(), clientAP.Addr().String(), clientAP.Port())
+	if rep != socks5RepSuccess {
+		ctrlConn.Close()
+		t.Fatalf("UDP ASSOCIATE rep = 0x%02x, want 0x00", rep)
+	}
+	defer ctrlConn.Close()
+
+	// Trigger lazy directPC creation by sending one direct UDP packet.
+	target := TargetAddr{ATYP: AtypIPv4, IP: ampRelayIP, Port: 443}
+	if _, err := clientPC.WriteToUDPAddrPort(buildSOCKS5UDPPacket(t, target, []byte("ping")), bndAP); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	select {
+	case <-directPC.sentCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for direct UDP packet")
+	}
+
+	// Inject a transient ReadFrom error (e.g. WSAECONNRESET on Windows), followed
+	// by a valid reply packet. The receive pump must survive and deliver the reply.
+	directPC.recvCh <- fakeDirectUDPPacket{err: errors.New("transient ICMP port unreachable")}
+	directPC.recvCh <- fakeDirectUDPPacket{
+		addr:    net.UDPAddrFromAddrPort(netip.AddrPortFrom(ampRelayIP, 443)),
+		payload: []byte("pong-after-transient"),
+	}
+
+	_ = clientPC.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 2048)
+	n, _, err := clientPC.ReadFromUDPAddrPort(buf)
+	if err != nil {
+		t.Fatalf("ReadFromUDPAddrPort after transient error: %v", err)
+	}
+	gotSrc, gotPayload, err := parseSOCKS5UDPRequest(buf[:n])
+	if err != nil {
+		t.Fatalf("parseSOCKS5UDPRequest: %v", err)
+	}
+	if gotSrc != target || string(gotPayload) != "pong-after-transient" {
+		t.Fatalf("got (%+v, %q), want (%+v, pong-after-transient)", gotSrc, string(gotPayload), target)
+	}
+}
+
+func TestMixedProxySOCKS5UDPAssociateSTUNPortDirect(t *testing.T) {
+	t.Parallel()
+	tunnIP := netip.MustParseAddr("198.51.100.42")
+	u1 := newFakeExitUDPSession(1, nil)
+	c := newSelectedClient(t, "exit-udp-stun", DialResult{
+		Session: &fakeExitSession{
+			node:      "exit-udp-stun",
+			openUDPFn: func() (ExitUDPSession, error) { return u1, nil },
+		},
+		PathKind: "direct-wan",
+	})
+
+	directPC := newFakeDirectUDPConn()
+	_, proxyAddr := startMixedServer(t, MixedConfig{
+		Client: c,
+		ResolveDirect: func(_ context.Context, host string) ([]netip.Addr, error) {
+			if host == "tunn.sh" {
+				return []netip.Addr{tunnIP}, nil
+			}
+			return nil, errors.New("unexpected resolve: " + host)
+		},
+		ListenDirectUDP: func() (net.PacketConn, error) { return directPC, nil },
+	})
+
+	clientPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer clientPC.Close()
+	clientAP := clientPC.LocalAddr().(*net.UDPAddr).AddrPort()
+	ctrlConn, rep, bndAP := socks5UDPAssociate(t, proxyAddr, clientAP.Addr().String(), clientAP.Port())
+	if rep != socks5RepSuccess {
+		ctrlConn.Close()
+		t.Fatalf("UDP ASSOCIATE rep = 0x%02x, want 0x00", rep)
+	}
+	defer ctrlConn.Close()
+
+	for _, tc := range []struct {
+		target     TargetAddr
+		payload    string
+		wantDirect bool
+	}{
+		{TargetAddr{ATYP: AtypDomain, Domain: "tunn.sh", Port: stunUDPPort}, "stun-domain", true},
+		{TargetAddr{ATYP: AtypIPv4, IP: tunnIP, Port: stunUDPPort}, "stun-ip", true},
+		{TargetAddr{ATYP: AtypDomain, Domain: "tunn.sh", Port: 443}, "quic-domain", false},
+		{TargetAddr{ATYP: AtypIPv4, IP: tunnIP, Port: 443}, "quic-ip", false},
+	} {
+		if _, err := clientPC.WriteToUDPAddrPort(buildSOCKS5UDPPacket(t, tc.target, []byte(tc.payload)), bndAP); err != nil {
+			t.Fatalf("write %+v: %v", tc.target, err)
+		}
+		if tc.wantDirect {
+			got := recvWithin(t, directPC.sentCh, 2*time.Second, "direct STUN packet "+tc.payload)
+			wantAP := netip.AddrPortFrom(tunnIP, stunUDPPort)
+			if got.addr == nil || got.addr.AddrPort() != wantAP || string(got.payload) != tc.payload {
+				t.Fatalf("directPC got (%v, %q), want (%s, %q)", got.addr, string(got.payload), wantAP, tc.payload)
+			}
+		} else {
+			got := recvWithin(t, u1.sentCh, 2*time.Second, "exit UDP packet "+tc.payload)
+			if got.target != tc.target || string(got.payload) != tc.payload {
+				t.Fatalf("exit session got (%+v, %q), want (%+v, %q)", got.target, string(got.payload), tc.target, tc.payload)
+			}
+		}
+	}
+	select {
+	case extra := <-directPC.sentCh:
+		t.Fatalf("unexpected direct UDP packet for non-3478 target: %+v", extra)
+	default:
 	}
 }

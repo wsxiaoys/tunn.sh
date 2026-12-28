@@ -7,10 +7,8 @@ package dial
 // the resume engine over an impaired (latency + loss) link.
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -48,12 +46,6 @@ func natStunServers(w *natlab.WAN) (primary, secondary string) {
 	b := w.STUN(netip.AddrFrom4([4]byte{192, 0, 2, 11}))
 	return a.String(), b.String()
 }
-
-// relayDuplex is a net.Pipe-backed duplex, so a fake relay winner can carry the
-// caller's bytes when no direct path is available.
-type relayDuplex struct{ net.Conn }
-
-func (relayDuplex) CloseWrite() error { return nil }
 
 // TestWANPunchThroughConeNATs punches a real UDP hole through two separate
 // Port-Restricted Cone NATs on the virtual WAN: the caller's QUIC spray opens
@@ -376,7 +368,7 @@ func TestUpgradeToDirectOverWAN(t *testing.T) {
 				startRelayFn: func(_ context.Context, ch chan<- *winner) {
 					c, srv := net.Pipe()
 					go func() { _ = mgr.Serve(softClose{&slowConn{Conn: srv, d: 20 * time.Millisecond}}) }()
-					ch <- &winner{kind: "relay", rw: relayDuplex{c}}
+					ch <- &winner{kind: "relay", rw: pipeDuplex{c}}
 				},
 			}, pr, out)
 		}()
@@ -677,7 +669,7 @@ func TestRelayFirstIPv6Carryover(t *testing.T) {
 				startRelayFn: func(_ context.Context, ch chan<- *winner) {
 					c, srv := net.Pipe()
 					go func() { _ = mgr.Serve(softClose{&slowConn{Conn: srv, d: 20 * time.Millisecond}}) }()
-					ch <- &winner{kind: "relay", rw: relayDuplex{c}}
+					ch <- &winner{kind: "relay", rw: pipeDuplex{c}}
 				},
 			}, pr, out)
 		}()
@@ -989,53 +981,6 @@ func newNatlabRelayTransport(
 	}
 }
 
-// startNatlabEarlySim starts a rung-3 0-RTT-capable QUIC listener on a natlab
-// endpoint with an explicit TLS session ticket key, so restarting on a new
-// endpoint with a rotated ticket key exercises real 0-RTT rejection + 1-RTT
-// recovery.
-func startNatlabEarlySim(t *testing.T, key ed25519.PrivateKey, ticketKey [32]byte, pc net.PacketConn, backend func(net.Conn)) *earlySim {
-	t.Helper()
-	cert, err := selfSignedCert(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	v3 := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{link.DirectALPN3},
-		MinVersion:   tls.VersionTLS13,
-	}
-	v3.SetSessionTicketKeys([][32]byte{ticketKey})
-	tr := &quic.Transport{Conn: pc}
-	ln, err := tr.ListenEarly(&tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS13,
-		NextProtos:   []string{link.DirectALPN3},
-		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
-			if !hasALPN3(h.SupportedProtos) {
-				return nil, errors.New("sim: unsupported ALPN")
-			}
-			tok, _, ok := link.ParseDirectSNI(h.ServerName)
-			if !ok || tok == "" {
-				return nil, errors.New("sim: no punch token in SNI")
-			}
-			return v3, nil
-		},
-	}, &quic.Config{Allow0RTT: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := &earlySim{
-		port: pc.LocalAddr().(*net.UDPAddr).Port,
-		pc:   pc,
-		tr:   tr,
-		ln:   ln,
-		used: make(chan bool, 32),
-	}
-	t.Cleanup(func() { s.close() })
-	go s.accept(backend)
-	return s
-}
-
 // ── Wave 2 natlab tests ─────────────────────────────────────────────────────
 
 // TestNatlabRelayFirstCarryoverOverConeNAT proves the Relay-First carryover
@@ -1137,7 +1082,7 @@ func TestNatlabRelayFirstCarryoverOverConeNAT(t *testing.T) {
 				startRelayFn: func(_ context.Context, ch chan<- *winner) {
 					c, srv := net.Pipe()
 					go func() { _ = mgr.Serve(softClose{&slowConn{Conn: srv, d: 20 * time.Millisecond}}) }()
-					ch <- &winner{kind: "relay", rw: relayDuplex{c}}
+					ch <- &winner{kind: "relay", rw: pipeDuplex{c}}
 				},
 			}, pr, out)
 		}()
@@ -1290,7 +1235,7 @@ func TestNatlabAcceptUpgradeRejectsSlowDirect(t *testing.T) {
 				startRelayFn: func(_ context.Context, ch chan<- *winner) {
 					c, srv := net.Pipe()
 					go func() { _ = mgr.Serve(softClose{&slowConn{Conn: srv, d: degradeDefaultRelayDelay}}) }()
-					ch <- &winner{kind: "relay", rw: relayDuplex{c}}
+					ch <- &winner{kind: "relay", rw: pipeDuplex{c}}
 				},
 			}, pr, out)
 		}()
@@ -1437,7 +1382,7 @@ func TestNatlabAsymmetricOnewayBlackhole(t *testing.T) {
 						c, srv := net.Pipe()
 						go func() { _ = mgr.Serve(softClose{srv}) }()
 						select {
-						case ch <- &winner{kind: "relay", rw: relayDuplex{c}}:
+						case ch <- &winner{kind: "relay", rw: pipeDuplex{c}}:
 						case <-rctx.Done():
 							_ = c.Close()
 						}
@@ -1626,7 +1571,7 @@ func TestNatlabStalePeerCacheAndTicketRecovery(t *testing.T) {
 
 	var ticketKey1 [32]byte
 	ticketKey1[0] = 0x11
-	sim1 := startNatlabEarlySim(t, key, ticketKey1, nodeEP1, echoBackend)
+	sim1 := startEarlySimOn(t, key, ticketKey1, true, nodeEP1, echoBackend)
 
 	tr1 := newNatlabRelayTransport(
 		func(link.PunchReq) (link.PunchResp, error) {
@@ -1691,7 +1636,7 @@ func TestNatlabStalePeerCacheAndTicketRecovery(t *testing.T) {
 
 	var ticketKey2 [32]byte
 	ticketKey2[0] = 0x22
-	_ = startNatlabEarlySim(t, key, ticketKey2, nodeEP2, echoBackend)
+	_ = startEarlySimOn(t, key, ticketKey2, true, nodeEP2, echoBackend)
 
 	tr2 := newNatlabRelayTransport(
 		func(link.PunchReq) (link.PunchResp, error) {
@@ -1890,7 +1835,7 @@ func newDirectFallbackHarness(t *testing.T, opts directFallbackOpts) *directFall
 				}
 				go func() { _ = mgr.Serve(softClose{srvConn}) }()
 				select {
-				case ch <- &winner{kind: "relay", rw: relayDuplex{c}}:
+				case ch <- &winner{kind: "relay", rw: pipeDuplex{c}}:
 				case <-rctx.Done():
 					_ = c.Close()
 				}
@@ -2051,7 +1996,7 @@ type degradeHarness struct {
 	routeKinds []string
 	routeCh    chan struct{}
 	downs      atomic.Int32
-	logBuf     syncBuffer
+	logBuf     bufWriter
 	eventsMu   sync.Mutex
 	events     []string
 
@@ -2273,7 +2218,7 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 					_ = mgr.Serve(softClose{srvConn})
 				}()
 				select {
-				case ch <- &winner{kind: "relay", rw: relayDuplex{c}}:
+				case ch <- &winner{kind: "relay", rw: pipeDuplex{c}}:
 				case <-rctx.Done():
 					_ = c.Close()
 				}
@@ -2761,77 +2706,6 @@ func TestNatlabDegradePortHopFallsBackToRelayWhenFreshPortThrottled(t *testing.T
 	})
 }
 
-func TestHealthyHopRTT(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		name     string
-		probeRTT time.Duration
-		info     directDegradeInfo
-		want     bool
-	}{
-		{
-			name:     "zero probe RTT rejected",
-			probeRTT: 0,
-			info:     directDegradeInfo{rtt: 400 * time.Millisecond},
-			want:     false,
-		},
-		{
-			name:     "negative probe RTT rejected",
-			probeRTT: -10 * time.Millisecond,
-			info:     directDegradeInfo{rtt: 400 * time.Millisecond},
-			want:     false,
-		},
-		{
-			name:     "at threshold rejected",
-			probeRTT: DirectDegradeRTTThreshold,
-			info:     directDegradeInfo{rtt: 500 * time.Millisecond},
-			want:     false,
-		},
-		{
-			name:     "above threshold rejected",
-			probeRTT: DirectDegradeRTTThreshold + 50*time.Millisecond,
-			info:     directDegradeInfo{rtt: 500 * time.Millisecond},
-			want:     false,
-		},
-		{
-			name:     "below threshold with unknown direct RTT accepted",
-			probeRTT: 50 * time.Millisecond,
-			info:     directDegradeInfo{rtt: 0, lossDegraded: true},
-			want:     true,
-		},
-		{
-			name:     "below threshold and faster than degraded direct accepted",
-			probeRTT: 60 * time.Millisecond,
-			info:     directDegradeInfo{rtt: 400 * time.Millisecond},
-			want:     true,
-		},
-		{
-			name:     "below threshold and equal to degraded direct accepted",
-			probeRTT: 150 * time.Millisecond,
-			info:     directDegradeInfo{rtt: 150 * time.Millisecond, lossDegraded: true},
-			want:     true,
-		},
-		{
-			name:     "below threshold but slower than degraded direct rejected",
-			probeRTT: 200 * time.Millisecond,
-			info:     directDegradeInfo{rtt: 150 * time.Millisecond, lossDegraded: true},
-			want:     false,
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := shouldSwitch(
-				pathSnapshot{Tier: pathDirect, Kind: "direct", RTT: tc.info.rtt, LossDeg: tc.info.lossDegraded},
-				pathSnapshot{Tier: pathDirect, Kind: "direct", RTT: tc.probeRTT},
-				switchOpts{IgnoreDwell: true},
-			)
-			if got != tc.want {
-				t.Fatalf("shouldSwitch(direct(%+v) -> direct(%s)) = %v, want %v", tc.info, tc.probeRTT, got, tc.want)
-			}
-		})
-	}
-}
-
 // TestSymmetricCallerPortStrideDirectWAN drives a real symmetric caller
 // against a Port-Restricted Cone node over natlab. The caller's dual-STUN
 // probe yields (p1, p2) which it advertises in PunchReq.Candidates as "srflx"
@@ -2936,7 +2810,7 @@ func TestSymmetricCallerPortStrideDirectWAN(t *testing.T) {
 		startRelayFn: func(_ context.Context, ch chan<- *winner) {
 			c, srv := net.Pipe()
 			go echoBackend(srv)
-			ch <- &winner{kind: "relay", rw: relayDuplex{c}}
+			ch <- &winner{kind: "relay", rw: pipeDuplex{c}}
 		},
 	}, strings.NewReader("sym-stride\n"), &out)
 	if err != nil {
@@ -3009,7 +2883,7 @@ func TestNatlabQUIC0RTTFirstEchoSingleRTT(t *testing.T) {
 
 		var ticketKey [32]byte
 		ticketKey[0] = 0x42
-		sim := startNatlabEarlySim(t, key, ticketKey, nodeEP, func(c net.Conn) {
+		sim := startEarlySimOn(t, key, ticketKey, true, nodeEP, func(c net.Conn) {
 			_ = mgr.Serve(softClose{c})
 		})
 		defer sim.close()
@@ -3515,7 +3389,7 @@ func newRoam443FakeTransport(punchResp link.PunchResp, refuseDirect, block22 *at
 				defer serverSide.Close()
 				f.serveFallback(serverSide)
 			}()
-			return pipeDuplexResume{clientSide}, nil
+			return pipeDuplex{clientSide}, nil
 		},
 		RelayFn: func(context.Context, link.RelayReq) (link.RelayResp, error) {
 			return link.RelayResp{OK: false}, nil
@@ -3535,24 +3409,6 @@ func (f *roam443FakeTransport) sever22() {
 	for _, c := range conns {
 		_ = c.Close()
 	}
-}
-
-// syncBuffer is an io.Writer over a bytes.Buffer guarded by a mutex.
-type syncBuffer struct {
-	mu sync.Mutex
-	b  bytes.Buffer
-}
-
-func (s *syncBuffer) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.Write(p)
-}
-
-func (s *syncBuffer) String() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.String()
 }
 
 // TestStunTimeoutCallerBlindDirectWAN proves that when STUN times out
@@ -3649,7 +3505,7 @@ func TestStunTimeoutCallerBlindDirectWAN(t *testing.T) {
 					}
 					_ = srv.Close()
 				}()
-				ch <- &winner{kind: "relay", rw: relayDuplex{c}}
+				ch <- &winner{kind: "relay", rw: pipeDuplex{c}}
 			},
 		}, strings.NewReader("blind-wan\n"), &out)
 		if err != nil {

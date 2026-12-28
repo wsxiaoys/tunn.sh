@@ -1364,46 +1364,24 @@ func TestSelfUpgradeRefreshStaleLaunchd(t *testing.T) {
 // (d) With no unit on disk (detached fallback), selfUpgrade creates no unit
 // and runs no service-manager verbs or detached scripts.
 func TestSelfUpgradeRefreshNoUnit(t *testing.T) {
-	t.Run("linux", func(t *testing.T) {
-		h := newDaemonHarness(t, "linux")
-		var execCalled bool
-		cfg := upgradeRefreshConfig(h, &execCalled)
-		if err := selfUpgrade(cfg, "bbbb"); err != nil {
-			t.Fatalf("selfUpgrade: %v", err)
-		}
-		if !execCalled {
-			t.Fatal("execSelf was not called")
-		}
-		if _, err := os.Stat(h.systemdPath()); !os.IsNotExist(err) {
-			t.Errorf("systemd unit must not be created when absent (stat err = %v)", err)
-		}
-		if len(h.calls) != 0 {
-			t.Errorf("expected no service verbs, got %v", h.calls)
-		}
-		if len(h.detached) != 0 {
-			t.Errorf("expected no detached scripts, got %v", h.detached)
-		}
-	})
-	t.Run("darwin", func(t *testing.T) {
-		h := newDaemonHarness(t, "darwin")
-		var execCalled bool
-		cfg := upgradeRefreshConfig(h, &execCalled)
-		if err := selfUpgrade(cfg, "bbbb"); err != nil {
-			t.Fatalf("selfUpgrade: %v", err)
-		}
-		if !execCalled {
-			t.Fatal("execSelf was not called")
-		}
-		if _, err := os.Stat(h.launchdPath()); !os.IsNotExist(err) {
-			t.Errorf("launchd plist must not be created when absent (stat err = %v)", err)
-		}
-		if len(h.calls) != 0 {
-			t.Errorf("expected no service verbs, got %v", h.calls)
-		}
-		if len(h.detached) != 0 {
-			t.Errorf("expected no detached scripts, got %v", h.detached)
-		}
-	})
+	for _, tc := range shellUnitCases {
+		t.Run(tc.goos, func(t *testing.T) {
+			h := newDaemonHarness(t, tc.goos)
+			var execCalled bool
+			if err := selfUpgrade(upgradeRefreshConfig(h, &execCalled), "bbbb"); err != nil {
+				t.Fatalf("selfUpgrade: %v", err)
+			}
+			if !execCalled {
+				t.Fatal("execSelf was not called")
+			}
+			if _, err := os.Stat(tc.path(h)); !os.IsNotExist(err) {
+				t.Errorf("unit must not be created when absent (stat err = %v)", err)
+			}
+			if len(h.calls) != 0 || len(h.detached) != 0 {
+				t.Errorf("unexpected service/detached calls: verbs=%v detached=%v", h.calls, h.detached)
+			}
+		})
+	}
 }
 
 // (e) A failed unit refresh (e.g. daemon-reload fails) must not abort the

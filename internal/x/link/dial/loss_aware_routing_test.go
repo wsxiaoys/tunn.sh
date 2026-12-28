@@ -1121,7 +1121,7 @@ func TestPeerRelayNotBannedDuringMinDwell(t *testing.T) {
 			_ = mgr.Serve(&slowConn{Conn: initSrv, d: 120 * time.Millisecond})
 		}()
 		carry := make(chan *winner, 1)
-		carry <- &winner{kind: "peer-relay", relayName: "r-init", rw: pipeDuplexResume{initConn}, rtt: 240 * time.Millisecond}
+		carry <- &winner{kind: "peer-relay", relayName: "r-init", rw: pipeDuplex{initConn}, rtt: 240 * time.Millisecond}
 
 		done := r.startUpgradeWithCarry(ctx, cl, carry)
 

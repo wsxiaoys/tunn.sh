@@ -1300,20 +1300,23 @@ func TestSendDismissesDropsRoomMismatchAndClearsWhenNoRecipients(t *testing.T) {
 	})
 }
 
-func TestCollectAlertsDwellBaseWindow(t *testing.T) {
-	t.Parallel()
+func newDwellObserver(t *testing.T, now *time.Time, hostActive func() bool) *agentObserver {
+	t.Helper()
 	_, hostPriv, _, _ := testEd25519Pair(t)
-
-	base := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
-	now := base
 	obs := newAgentObserver("herdr", hostPriv, io.Discard)
-	obs.now = func() time.Time { return now }
-	obs.hostActive = func() bool { return false }
-
-	// Seed empty baseline.
+	obs.now = func() time.Time { return *now }
+	obs.hostActive = hostActive
 	if got := obs.collectAlerts(nil); got != nil {
 		t.Fatalf("baseline = %+v, want nil", got)
 	}
+	return obs
+}
+
+func TestCollectAlertsDwellBaseWindow(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	now := base
+	obs := newDwellObserver(t, &now, func() bool { return false })
 
 	since := base.Format(time.RFC3339)
 	snap := []proto.Agent{
@@ -1351,16 +1354,12 @@ func TestCollectAlertsDwellBaseWindow(t *testing.T) {
 
 func TestCollectAlertsDwellExtendedWindow(t *testing.T) {
 	t.Parallel()
-	_, hostPriv, _, _ := testEd25519Pair(t)
 	base := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 
 	t.Run("host_active_extends_window", func(t *testing.T) {
 		t.Parallel()
 		now := base.Add(15 * time.Second)
-		obs := newAgentObserver("herdr", hostPriv, io.Discard)
-		obs.now = func() time.Time { return now }
-		obs.hostActive = func() bool { return true }
-		obs.collectAlerts(nil)
+		obs := newDwellObserver(t, &now, func() bool { return true })
 
 		snap := []proto.Agent{
 			{Tab: "p-15s", State: "blocked", Kind: "permission", Since: base.Format(time.RFC3339)},
@@ -1392,10 +1391,7 @@ func TestCollectAlertsDwellExtendedWindow(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			now := base.Add(15 * time.Second)
-			obs := newAgentObserver("herdr", hostPriv, io.Discard)
-			obs.now = func() time.Time { return now }
-			obs.hostActive = tc.hostActive
-			obs.collectAlerts(nil)
+			obs := newDwellObserver(t, &now, tc.hostActive)
 
 			got := obs.collectAlerts([]proto.Agent{
 				{Tab: "p-15s", State: "blocked", Kind: "permission", Since: base.Format(time.RFC3339)},
@@ -1409,7 +1405,6 @@ func TestCollectAlertsDwellExtendedWindow(t *testing.T) {
 
 func TestCollectAlertsDwellApprovalNoAlertNoDismiss(t *testing.T) {
 	t.Parallel()
-	_, hostPriv, _, _ := testEd25519Pair(t)
 	base := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 
 	for _, tc := range []struct {
@@ -1428,10 +1423,7 @@ func TestCollectAlertsDwellApprovalNoAlertNoDismiss(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			now := base.Add(15 * time.Second)
-			obs := newAgentObserver("herdr", hostPriv, io.Discard)
-			obs.now = func() time.Time { return now }
-			obs.hostActive = func() bool { return true }
-			obs.collectAlerts(nil)
+			obs := newDwellObserver(t, &now, func() bool { return true })
 
 			// Held under active window.
 			if got := obs.collectAlerts([]proto.Agent{
@@ -1502,14 +1494,9 @@ func TestCollectAlertsHostActiveProbeCallCount(t *testing.T) {
 
 func TestCollectAlertsDwellHeldDoesNotConsumeBurstBudget(t *testing.T) {
 	t.Parallel()
-	_, hostPriv, _, _ := testEd25519Pair(t)
 	base := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
-
 	now := base.Add(40 * time.Second)
-	obs := newAgentObserver("herdr", hostPriv, io.Discard)
-	obs.now = func() time.Time { return now }
-	obs.hostActive = func() bool { return false }
-	obs.collectAlerts(nil)
+	obs := newDwellObserver(t, &now, func() bool { return false })
 
 	// 3 young blocked candidates (would otherwise fill maxAlertsPerTick=3 ahead
 	// of error) + 1 ready error candidate: young ones are filtered out first so

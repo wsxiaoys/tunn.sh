@@ -86,22 +86,26 @@ func stubWindowsDaemonSeams(t *testing.T) (calls *[]string, detached *[]string, 
 	return &c, &d, fail
 }
 
+func newWinTestConfig(t *testing.T, persist PersistMode, log *bytes.Buffer) Config {
+	t.Helper()
+	return Config{
+		Server:   "tunn.sh",
+		SSH:      []string{"ssh"},
+		CacheDir: t.TempDir(),
+		StateDir: t.TempDir(),
+		DataDir:  t.TempDir(),
+		Persist:  persist,
+		Log:      log,
+	}
+}
+
 func TestInstallDaemonWindowsModes(t *testing.T) {
 	t.Run("auto elevated installs S4U BootTrigger", func(t *testing.T) {
 		calls, detached, _ := stubWindowsDaemonSeams(t)
 		isElevated = func() bool { return true }
-		stateDir := t.TempDir()
-		cacheDir := t.TempDir()
 		var log bytes.Buffer
-		cfg := Config{
-			Server:   "tunn.sh",
-			SSH:      []string{"ssh"},
-			CacheDir: cacheDir,
-			StateDir: stateDir,
-			DataDir:  t.TempDir(),
-			Persist:  PersistAuto,
-			Log:      &log,
-		}
+		cfg := newWinTestConfig(t, PersistAuto, &log)
+		cacheDir := cfg.CacheDir
 		res, err := InstallDaemon(cfg, filepath.Join(cacheDir, "tunn.exe"))
 		if err != nil {
 			t.Fatalf("InstallDaemon: %v", err)
@@ -137,18 +141,9 @@ func TestInstallDaemonWindowsModes(t *testing.T) {
 	t.Run("auto non-elevated installs session task with hint", func(t *testing.T) {
 		_, _, _ = stubWindowsDaemonSeams(t)
 		isElevated = func() bool { return false }
-		stateDir := t.TempDir()
-		cacheDir := t.TempDir()
 		var log bytes.Buffer
-		cfg := Config{
-			Server:   "tunn.sh",
-			SSH:      []string{"ssh"},
-			CacheDir: cacheDir,
-			StateDir: stateDir,
-			DataDir:  t.TempDir(),
-			Persist:  PersistAuto,
-			Log:      &log,
-		}
+		cfg := newWinTestConfig(t, PersistAuto, &log)
+		cacheDir := cfg.CacheDir
 		res, err := InstallDaemon(cfg, filepath.Join(cacheDir, "tunn.exe"))
 		if err != nil {
 			t.Fatalf("InstallDaemon: %v", err)
@@ -170,15 +165,7 @@ func TestInstallDaemonWindowsModes(t *testing.T) {
 	t.Run("system non-elevated errors without downgrade", func(t *testing.T) {
 		calls, detached, _ := stubWindowsDaemonSeams(t)
 		isElevated = func() bool { return false }
-		cfg := Config{
-			Server:   "tunn.sh",
-			SSH:      []string{"ssh"},
-			CacheDir: t.TempDir(),
-			StateDir: t.TempDir(),
-			DataDir:  t.TempDir(),
-			Persist:  PersistSystem,
-			Log:      &bytes.Buffer{},
-		}
+		cfg := newWinTestConfig(t, PersistSystem, &bytes.Buffer{})
 		_, err := InstallDaemon(cfg, `C:\tunn.exe`)
 		if err == nil || !strings.Contains(err.Error(), "Administrator") {
 			t.Fatalf("err = %v, want actionable Administrator error", err)
@@ -192,15 +179,7 @@ func TestInstallDaemonWindowsModes(t *testing.T) {
 		_, _, _ = stubWindowsDaemonSeams(t)
 		isElevated = func() bool { return true }
 		var log bytes.Buffer
-		cfg := Config{
-			Server:   "tunn.sh",
-			SSH:      []string{"ssh"},
-			CacheDir: t.TempDir(),
-			StateDir: t.TempDir(),
-			DataDir:  t.TempDir(),
-			Persist:  PersistSession,
-			Log:      &log,
-		}
+		cfg := newWinTestConfig(t, PersistSession, &log)
 		res, err := InstallDaemon(cfg, `C:\tunn.exe`)
 		if err != nil {
 			t.Fatalf("InstallDaemon: %v", err)

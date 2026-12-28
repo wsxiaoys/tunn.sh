@@ -18,6 +18,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/link/internal/geneve"
 	"tunn.sh/internal/x/link/internal/resume"
 	"tunn.sh/internal/x/testing/natlab"
 )
@@ -130,7 +131,8 @@ func TestProbeUpgradeNoPath(t *testing.T) {
 // (detached session or context cancellation).
 // Not parallel: toggles package-global debugEnabled via SetDebug.
 func TestUpgradeLoopNoWinnerDebugLog(t *testing.T) {
-	t.Run("no_winner", func(t *testing.T) {
+	runCase := func(t *testing.T, upgradeWin time.Duration, setup func(r *runner), drive func(clock *fakeClock, cancel context.CancelFunc)) string {
+		t.Helper()
 		SetDebug(true)
 		t.Cleanup(func() { SetDebug(false) })
 
@@ -142,33 +144,35 @@ func TestUpgradeLoopNoWinnerDebugLog(t *testing.T) {
 		r := newPeerRelayRunner(t, Config{
 			Target: "x", Log: &buf,
 			HeadStart: 20 * time.Millisecond, PeerRelayWindow: 50 * time.Millisecond,
-			UpgradeDelay: 10 * time.Millisecond, UpgradeWindow: 50 * time.Millisecond,
+			UpgradeDelay: 10 * time.Millisecond, UpgradeWindow: upgradeWin,
 			UpgradeCooldown: 20 * time.Millisecond,
 			UpgradeBackoff:  []time.Duration{25 * time.Millisecond},
 		}, tr)
 		r.now = clock.Now
 		r.newTimer = clock.NewTimer
-		r.cfg.learnPeer = func(context.Context) (peer, error) {
-			return peer{cands: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: 9}}}, nil
-		}
+		setup(r)
 
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
 		go func() { r.upgradeLoop(ctx, cl); close(done) }()
-
 		clock.WaitForDuration(t, 10*time.Millisecond)
 		clock.Advance(10 * time.Millisecond)
-		// Wait until the loop arms the post-failure backoff timer.
-		clock.WaitForDuration(t, 25*time.Millisecond)
-		cancel()
+		drive(clock, cancel)
 		<-done
+		return buf.String()
+	}
 
-		got := buf.String()
-		if !strings.Contains(got, "upgrade: no faster path") {
-			t.Fatalf("expected debug log to contain %q, got:\n%s", "upgrade: no faster path", got)
-		}
-		if !strings.Contains(got, "backoff 25ms") {
-			t.Fatalf("expected debug log to include backoff delay, got:\n%s", got)
+	t.Run("no_winner", func(t *testing.T) {
+		got := runCase(t, 50*time.Millisecond, func(r *runner) {
+			r.cfg.learnPeer = func(context.Context) (peer, error) {
+				return peer{cands: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: 9}}}, nil
+			}
+		}, func(clock *fakeClock, cancel context.CancelFunc) {
+			clock.WaitForDuration(t, 25*time.Millisecond)
+			cancel()
+		})
+		if !strings.Contains(got, "upgrade: no faster path") || !strings.Contains(got, "backoff 25ms") {
+			t.Fatalf("expected neutral no-winner + backoff 25ms line, got:\n%s", got)
 		}
 		if strings.Contains(got, "relay failed") {
 			t.Fatalf("debug log falsely claimed central relay failed on allowRelay=false race:\n%s", got)
@@ -177,10 +181,7 @@ func TestUpgradeLoopNoWinnerDebugLog(t *testing.T) {
 
 	t.Run("no_path_error_neutral", func(t *testing.T) {
 		got := upgradeNoWinnerReason(&noPathError{target: "gpu.tunn"})
-		if strings.Contains(got, "relay failed") {
-			t.Fatalf("upgradeNoWinnerReason echoed relay clause: %q", got)
-		}
-		if got != "no candidate answered" {
+		if strings.Contains(got, "relay failed") || got != "no candidate answered" {
 			t.Fatalf("upgradeNoWinnerReason(&noPathError) = %q, want %q", got, "no candidate answered")
 		}
 		if got := upgradeNoWinnerReason(nil); got != "no candidate answered" {
@@ -192,79 +193,33 @@ func TestUpgradeLoopNoWinnerDebugLog(t *testing.T) {
 	})
 
 	t.Run("detached_silent", func(t *testing.T) {
-		SetDebug(true)
-		t.Cleanup(func() { SetDebug(false) })
-
-		cl, _ := loopbackResumeClient(t)
-		clock := newFakeClock(time.Unix(1_700_000_000, 0))
-		tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
-
-		var buf bytes.Buffer
-		r := newPeerRelayRunner(t, Config{
-			Target: "x", Log: &buf,
-			HeadStart: 20 * time.Millisecond, PeerRelayWindow: 50 * time.Millisecond,
-			UpgradeDelay: 10 * time.Millisecond, UpgradeWindow: 200 * time.Millisecond,
-			UpgradeCooldown: 20 * time.Millisecond,
-			UpgradeBackoff:  []time.Duration{25 * time.Millisecond},
-		}, tr)
-		r.now = clock.Now
-		r.newTimer = clock.NewTimer
-		r.detachAt.Store(1)
-
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan struct{})
-		go func() { r.upgradeLoop(ctx, cl); close(done) }()
-
-		clock.WaitForDuration(t, 10*time.Millisecond)
-		clock.Advance(10 * time.Millisecond)
-		clock.WaitForDuration(t, 25*time.Millisecond)
-		cancel()
-		<-done
-
-		if got := buf.String(); strings.Contains(got, "upgrade: no faster path") {
+		got := runCase(t, 200*time.Millisecond, func(r *runner) {
+			r.detachAt.Store(1)
+		}, func(clock *fakeClock, cancel context.CancelFunc) {
+			clock.WaitForDuration(t, 25*time.Millisecond)
+			cancel()
+		})
+		if strings.Contains(got, "upgrade: no faster path") {
 			t.Fatalf("detached control-flow exit must not log no-winner line, got:\n%s", got)
 		}
 	})
 
 	t.Run("canceled_silent", func(t *testing.T) {
-		SetDebug(true)
-		t.Cleanup(func() { SetDebug(false) })
-
-		cl, _ := loopbackResumeClient(t)
-		clock := newFakeClock(time.Unix(1_700_000_000, 0))
-		tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
-
-		var buf bytes.Buffer
 		inProbe := make(chan struct{}, 1)
-		r := newPeerRelayRunner(t, Config{
-			Target: "x", Log: &buf,
-			HeadStart: 20 * time.Millisecond, PeerRelayWindow: 50 * time.Millisecond,
-			UpgradeDelay: 10 * time.Millisecond, UpgradeWindow: 200 * time.Millisecond,
-			UpgradeCooldown: 20 * time.Millisecond,
-			UpgradeBackoff:  []time.Duration{25 * time.Millisecond},
-		}, tr)
-		r.now = clock.Now
-		r.newTimer = clock.NewTimer
-		r.cfg.learnPeer = func(ctx context.Context) (peer, error) {
-			select {
-			case inProbe <- struct{}{}:
-			default:
+		got := runCase(t, 200*time.Millisecond, func(r *runner) {
+			r.cfg.learnPeer = func(ctx context.Context) (peer, error) {
+				select {
+				case inProbe <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				return peer{}, ctx.Err()
 			}
-			<-ctx.Done()
-			return peer{}, ctx.Err()
-		}
-
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan struct{})
-		go func() { r.upgradeLoop(ctx, cl); close(done) }()
-
-		clock.WaitForDuration(t, 10*time.Millisecond)
-		clock.Advance(10 * time.Millisecond)
-		<-inProbe
-		cancel()
-		<-done
-
-		if got := buf.String(); strings.Contains(got, "upgrade: no faster path") {
+		}, func(_ *fakeClock, cancel context.CancelFunc) {
+			<-inProbe
+			cancel()
+		})
+		if strings.Contains(got, "upgrade: no faster path") {
 			t.Fatalf("canceled control-flow exit must not log no-winner line, got:\n%s", got)
 		}
 	})
@@ -1167,7 +1122,7 @@ func pipeRelayFn(serve func(net.Conn), calls *atomic.Int32) func(context.Context
 		c, srv := net.Pipe()
 		go serve(srv)
 		select {
-		case ch <- &winner{kind: "relay", rw: relayDuplex{c}}:
+		case ch <- &winner{kind: "relay", rw: pipeDuplex{c}}:
 		case <-rctx.Done():
 			_ = c.Close()
 		}
@@ -2024,4 +1979,296 @@ func TestUpgradeLoopDirectHoldAllowsPeerRelayUpgrade(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
+	t.Parallel()
+
+	key := testHostKey(t)
+	hostKeyLine := authKeyLine(t, key)
+
+	t.Run("OnlyActiveOffered", func(t *testing.T) {
+		t.Parallel()
+		sim := startSimV3(t, key, "tok-r1", true, 5*time.Millisecond, 5*time.Second, echoBackend, nil)
+		tr := newPRTransport(link.RelayResp{
+			OK: true,
+			Relays: []link.RelayOffer{{
+				Name:          "r1",
+				Token:         "bind-r1",
+				VNI:           101,
+				PunchToken:    "tok-r1",
+				TargetHostKey: hostKeyLine,
+				Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim.Port}},
+			}},
+		}, 0)
+		r := newPeerRelayRunner(t, Config{
+			Target:          "x",
+			PeerRelayWindow: 800 * time.Millisecond,
+			UpgradeWindow:   200 * time.Millisecond,
+			learnPeer: func(context.Context) (peer, error) {
+				return peer{hostPub: key.Public().(ed25519.PublicKey), resume: true}, nil
+			},
+		}, tr)
+		var dialCalls atomic.Int32
+		r.dialFn = func(ctx context.Context, addr net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+			dialCalls.Add(1)
+			return r.quicTransport().Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: sim.Port}, tlsCfg, qc)
+		}
+		r.setPathTier(pathPeerRelay)
+		r.pathCtrl.setActivePeerRelay("r1")
+
+		start := time.Now()
+		w, err := r.probeUpgradeOpts(context.Background(), true, nil)
+		elapsed := time.Since(start)
+		if w != nil {
+			_ = w.rw.Close()
+			t.Fatalf("probeUpgradeOpts unexpectedly returned winner %+v", w)
+		}
+		if err == nil {
+			t.Fatal("probeUpgradeOpts returned nil error with nil winner")
+		}
+		if got := dialCalls.Load(); got != 0 {
+			t.Fatalf("peer-relay dial calls = %d, want 0 (active relay r1 must be skipped)", got)
+		}
+		if elapsed >= 600*time.Millisecond {
+			t.Fatalf("probeUpgradeOpts took %s; should return without waiting full peerRelayWindow (800ms)", elapsed)
+		}
+	})
+
+	t.Run("ActiveAndAlternativeOffered", func(t *testing.T) {
+		t.Parallel()
+		sim1 := startSimV3(t, key, "tok-r1", true, 5*time.Millisecond, 5*time.Second, echoBackend, nil)
+		sim2 := startSimV3(t, key, "tok-r2", true, 5*time.Millisecond, 5*time.Second, echoBackend, nil)
+		tr := newPRTransport(link.RelayResp{
+			OK: true,
+			Relays: []link.RelayOffer{
+				{
+					Name:          "r1",
+					Token:         "bind-r1",
+					VNI:           101,
+					PunchToken:    "tok-r1",
+					TargetHostKey: hostKeyLine,
+					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim1.Port}},
+				},
+				{
+					Name:          "r2",
+					Token:         "bind-r2",
+					VNI:           102,
+					PunchToken:    "tok-r2",
+					TargetHostKey: hostKeyLine,
+					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim2.Port}},
+				},
+			},
+		}, 0)
+		r := newPeerRelayRunner(t, Config{
+			Target:          "x",
+			PeerRelayWindow: 800 * time.Millisecond,
+			UpgradeWindow:   2 * time.Second,
+			learnPeer: func(context.Context) (peer, error) {
+				return peer{hostPub: key.Public().(ed25519.PublicKey), resume: true}, nil
+			},
+		}, tr)
+		var (
+			dialMu   sync.Mutex
+			dialVNIs []uint32
+		)
+		r.dialFn = func(ctx context.Context, addr net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+			ga, ok := addr.(geneve.Addr)
+			if !ok {
+				t.Errorf("unexpected addr type %T", addr)
+				return nil, context.Canceled
+			}
+			dialMu.Lock()
+			dialVNIs = append(dialVNIs, ga.VNI)
+			dialMu.Unlock()
+			port := sim1.Port
+			if ga.VNI == 102 {
+				port = sim2.Port
+			}
+			return r.quicTransport().Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}, tlsCfg, qc)
+		}
+		r.setPathTier(pathPeerRelay)
+		r.pathCtrl.setActivePeerRelay("r1")
+
+		w, err := r.probeUpgradeOpts(context.Background(), true, nil)
+		if err != nil || w == nil {
+			t.Fatalf("probeUpgradeOpts = (%v, %v), want r2 winner", w, err)
+		}
+		defer func() { _ = w.rw.Close() }()
+
+		if w.kind != "peer-relay" || w.relayName != "r2" {
+			t.Fatalf("winner = {kind:%q relayName:%q}, want peer-relay/r2", w.kind, w.relayName)
+		}
+		dialMu.Lock()
+		gotVNIs := append([]uint32(nil), dialVNIs...)
+		dialMu.Unlock()
+		if len(gotVNIs) != 1 || gotVNIs[0] != 102 {
+			t.Fatalf("dialed VNIs = %v, want [102] (r1 VNI 101 must be skipped)", gotVNIs)
+		}
+
+		r.pathCtrl.commitSwap(w, time.Now())
+		if got := r.pathCtrl.activePeerRelayName(); got != "r2" {
+			t.Fatalf("activePeerRelayName after lateral swap = %q, want r2", got)
+		}
+	})
+
+	t.Run("FreshBundleAllowsActiveAfterRoam", func(t *testing.T) {
+		t.Parallel()
+		sim1 := startSimV3(t, key, "tok-r1", true, 5*time.Millisecond, 5*time.Second, echoBackend, nil)
+
+		tr := newPRTransport(link.RelayResp{
+			OK: true,
+			Relays: []link.RelayOffer{
+				{
+					Name:          "r1",
+					Token:         "bind-r1",
+					VNI:           201,
+					PunchToken:    "tok-r1",
+					TargetHostKey: hostKeyLine,
+					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim1.Port}},
+				},
+			},
+		}, 0)
+		pool := &exitSockPool{}
+		r := newPeerRelayRunner(t, Config{
+			Target:          "x",
+			PeerRelayWindow: 800 * time.Millisecond,
+			UpgradeWindow:   2 * time.Second,
+			newSocket:       pool.newSocket,
+			learnPeer: func(context.Context) (peer, error) {
+				return peer{hostPub: key.Public().(ed25519.PublicKey), resume: true}, nil
+			},
+		}, tr)
+		var (
+			dialMu   sync.Mutex
+			dialVNIs []uint32
+		)
+		mockPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mockTR := &quic.Transport{Conn: mockPC}
+		t.Cleanup(func() {
+			_ = mockTR.Close()
+			_ = mockPC.Close()
+		})
+		r.dialFn = func(ctx context.Context, addr net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+			ga, ok := addr.(geneve.Addr)
+			if !ok {
+				t.Errorf("unexpected addr type %T", addr)
+				return nil, context.Canceled
+			}
+			dialMu.Lock()
+			dialVNIs = append(dialVNIs, ga.VNI)
+			dialMu.Unlock()
+			return mockTR.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: sim1.Port}, tlsCfg, qc)
+		}
+		initialPC := r.packetConn()
+		r.setPathTier(pathPeerRelay)
+		r.pathCtrl.setActivePeerRelay("r1")
+		r.pathCtrl.initFP("wifi-1")
+		r.pathCtrl.onRoamEvent(roamEvent{
+			source: roamSourceNetmon,
+			kind:   link.NetChangeIface,
+			fp:     "cell-1",
+			at:     time.Unix(1_700_000_000, 0),
+		}, roamPolicyCfg{migrateCooldown: DefaultActiveMigrateCooldown, upgradeCooldown: DefaultUpgradeCooldown})
+
+		w, err := r.probeUpgradeOpts(context.Background(), true, nil)
+		if err != nil || w == nil {
+			t.Fatalf("probeUpgradeOpts = (%v, %v), want r1 winner after roam", w, err)
+		}
+
+		if w.kind != "peer-relay" || w.relayName != "r1" {
+			_ = w.rw.Close()
+			t.Fatalf("winner = {kind:%q relayName:%q}, want peer-relay/r1", w.kind, w.relayName)
+		}
+		dialMu.Lock()
+		gotVNIs := append([]uint32(nil), dialVNIs...)
+		dialMu.Unlock()
+		if len(gotVNIs) != 1 || gotVNIs[0] != 201 {
+			_ = w.rw.Close()
+			t.Fatalf("dialed VNIs = %v, want [201] (active relay r1 must be allowed after roam)", gotVNIs)
+		}
+		// Winning probe must not touch r.udpTransport.
+		if r.packetConn() != initialPC {
+			_ = w.rw.Close()
+			t.Fatal("r.packetConn() changed during probeUpgradeOpts")
+		}
+
+		if pool.count() != 1 {
+			_ = w.rw.Close()
+			t.Fatalf("probe sockets bound = %d, want 1", pool.count())
+		}
+		probeSock1 := pool.get(0)
+		if probeSock1.isClosed() {
+			_ = w.rw.Close()
+			t.Fatal("winning probe socket closed while quicPipe is still open")
+		}
+
+		// Commit swap: peerRelayBoundEpoch catches up so r1 is skipped again.
+		r.pathCtrl.commitSwap(w, time.Unix(1_700_000_001, 0))
+		if r.pathCtrl.isPeerRelayRoamStale() {
+			_ = w.rw.Close()
+			t.Fatal("isPeerRelayRoamStale = true after commitSwap, want false")
+		}
+
+		// Closing w.rw must automatically tear down its owned *udpBundle.
+		_ = w.rw.Close()
+		if !probeSock1.isClosed() {
+			t.Fatal("winning probe socket was not closed when quicPipe.Close ran")
+		}
+
+		// A subsequent non-roam probe binds a fresh bundle and dials r2.
+		tr.resp = link.RelayResp{
+			OK: true,
+			Relays: []link.RelayOffer{
+				{
+					Name:          "r2",
+					Token:         "bind-r2",
+					VNI:           202,
+					PunchToken:    "tok-r1",
+					TargetHostKey: hostKeyLine,
+					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim1.Port}},
+				},
+			},
+		}
+		w2, err := r.probeUpgradeOpts(context.Background(), true, nil)
+		if err != nil || w2 == nil {
+			t.Fatalf("subsequent non-roam probe = (%v, %v), want r2 winner", w2, err)
+		}
+		_ = w2.rw.Close()
+		if pool.count() != 2 || !pool.get(1).isClosed() {
+			t.Fatalf("second probe socket count=%d closed=%v, want 2/true", pool.count(), pool.count() >= 2 && pool.get(1).isClosed())
+		}
+	})
+
+	t.Run("BindFailureKeepsRoamStaleWithoutTouchingRunnerUDP", func(t *testing.T) {
+		t.Parallel()
+		r := newPeerRelayRunner(t, Config{Target: "x"}, newPRTransport(link.RelayResp{}, 0))
+		r.udpTransport.listenUDP = func(network, address string) (net.PacketConn, error) {
+			return nil, errors.New("injected bind failure")
+		}
+		initialPC := r.packetConn()
+		r.setPathTier(pathPeerRelay)
+		r.pathCtrl.setActivePeerRelay("r1")
+		r.pathCtrl.initFP("wifi-1")
+		r.pathCtrl.onRoamEvent(roamEvent{
+			source: roamSourceNetmon,
+			kind:   link.NetChangeIface,
+			fp:     "cell-1",
+			at:     time.Unix(1_700_000_000, 0),
+		}, roamPolicyCfg{migrateCooldown: DefaultActiveMigrateCooldown, upgradeCooldown: DefaultUpgradeCooldown})
+
+		w, err := r.probeUpgradeOpts(context.Background(), true, nil)
+		if err == nil || w != nil {
+			t.Fatalf("probeUpgradeOpts = (%v, %v), want bind error", w, err)
+		}
+		if !r.pathCtrl.isPeerRelayRoamStale() {
+			t.Fatal("isPeerRelayRoamStale = false after failed probe bind, want true")
+		}
+		if r.packetConn() != initialPC {
+			t.Fatal("r.packetConn() changed on failed probe bind")
+		}
+	})
 }

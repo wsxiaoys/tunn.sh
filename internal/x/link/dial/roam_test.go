@@ -121,7 +121,7 @@ func TestPreflightSkipUnreachableLANMigrate(t *testing.T) {
 				}
 				c, s := net.Pipe()
 				go func() { _ = h.mgr.Serve(s) }()
-				ch <- &winner{kind: "relay", rw: relayDuplex{c}}
+				ch <- &winner{kind: "relay", rw: pipeDuplex{c}}
 			}
 			cfg.onActiveMigrate = func(bool) { migrateCalled.Add(1) }
 		},
@@ -259,7 +259,7 @@ func TestNonBlockingProbeNowOnUDPBlackhole(t *testing.T) {
 			cfg.startRelayFn = func(_ context.Context, ch chan<- *winner) {
 				c, s := net.Pipe()
 				go func() { _ = h.mgr.Serve(s) }()
-				ch <- &winner{kind: "relay", rw: relayDuplex{c}}
+				ch <- &winner{kind: "relay", rw: pipeDuplex{c}}
 			}
 		},
 	})
@@ -1430,6 +1430,133 @@ func TestRoamEpochMatrix(t *testing.T) {
 			if gotNetmonFirst != gotProbeFirst {
 				t.Errorf("order-dependence detected: netmon-first=%+v != probe-first=%+v", gotNetmonFirst, gotProbeFirst)
 			}
+		})
+	}
+}
+
+func TestRoamNonDirectDefersKickUpgradeUntilProbeAlive(t *testing.T) {
+	t.Parallel()
+
+	for _, tier := range []pathTier{pathRelay, pathPeerRelay} {
+		t.Run(tier.String(), func(t *testing.T) {
+			t.Parallel()
+
+			t.Run("BlackholedLinkDoesNotKickUpgrade", func(t *testing.T) {
+				t.Parallel()
+				mgr := resume.NewManager(resume.ServerDefaults())
+				t.Cleanup(func() { _ = mgr.Close() })
+				echoAndOwn(mgr, "")
+
+				var (
+					mu       sync.Mutex
+					firstTr  *blackholeDuplex
+					dialN    atomic.Int32
+					detached = make(chan struct{}, 1)
+				)
+				cfg := resume.ClientDefaults()
+				cfg.PingInterval = time.Hour
+				cfg.DeadTimeout = time.Hour
+				cfg.ProbeTimeout = 150 * time.Millisecond
+				cfg.HedgeDelay = -1
+				cfg.Backoff = []time.Duration{5 * time.Second}
+
+				cl, err := resume.NewClient(func() (net.Conn, error) {
+					if dialN.Add(1) > 1 {
+						return nil, context.DeadlineExceeded
+					}
+					c, s := net.Pipe()
+					sc := newBlackholeDuplex(pipeDuplex{c})
+					mu.Lock()
+					firstTr = sc
+					mu.Unlock()
+					go func() { _ = mgr.Serve(s) }()
+					return sc, nil
+				}, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				go func() { _ = cl.Run(ctx) }()
+				<-cl.Ready()
+				t.Cleanup(func() { _ = cl.Close() })
+
+				// Confirm OPEN/OK by writing/reading a byte before blackholing.
+				if _, err := cl.Conn().Write([]byte("x")); err != nil {
+					t.Fatal(err)
+				}
+				buf := make([]byte, 1)
+				if _, err := cl.Conn().Read(buf); err != nil {
+					t.Fatal(err)
+				}
+
+				r := newPeerRelayRunner(t, Config{Target: "x"}, &stubRelayTransport{})
+				r.setPathTier(tier)
+				r.pathCtrl.initFP("net-1")
+
+				cl.OnTransport(func(up bool) {
+					if !up {
+						r.pathCtrl.onLinkDown()
+						select {
+						case detached <- struct{}{}:
+						default:
+						}
+					}
+				})
+				defer cl.OnTransport(nil)
+
+				// Blackhole the transport and trigger a newEpoch roam.
+				mu.Lock()
+				firstTr.blackhole()
+				mu.Unlock()
+
+				r.handleRoamEvent(ctx, cl, roamEvent{
+					source: roamSourceNetmon,
+					kind:   link.NetChangeIface,
+					fp:     "net-2",
+					at:     time.Now(),
+				})
+
+				// Wait for ProbeTimeout to sever the blackholed transport.
+				select {
+				case <-detached:
+				case <-time.After(3 * time.Second):
+					t.Fatal("timed out waiting for blackholed link to detach")
+				}
+
+				select {
+				case <-r.upgradeKick:
+					t.Fatal("upgradeKick unexpectedly fired on blackholed non-direct roam")
+				default:
+				}
+			})
+
+			t.Run("LiveLinkKicksUpgradeAfterPong", func(t *testing.T) {
+				t.Parallel()
+				cl, _ := loopbackResumeClientWithConfig(t, 0, func(cfg *resume.Config) {
+					cfg.PingInterval = time.Hour
+					cfg.DeadTimeout = time.Hour
+					cfg.ProbeTimeout = 500 * time.Millisecond
+					cfg.HedgeDelay = -1
+				})
+
+				r := newPeerRelayRunner(t, Config{Target: "x"}, &stubRelayTransport{})
+				r.setPathTier(tier)
+				r.pathCtrl.initFP("net-1")
+
+				r.handleRoamEvent(context.Background(), cl, roamEvent{
+					source: roamSourceNetmon,
+					kind:   link.NetChangeIface,
+					fp:     "net-2",
+					at:     time.Now(),
+				})
+
+				select {
+				case <-r.upgradeKick:
+				case <-time.After(3 * time.Second):
+					t.Fatal("upgradeKick did not fire after live PONG on non-direct roam")
+				}
+			})
 		})
 	}
 }
