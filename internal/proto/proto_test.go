@@ -1410,22 +1410,25 @@ func TestConnRecvBoundsLine(t *testing.T) {
 
 func TestRotateKeyMessagesAndTranscript(t *testing.T) {
 	t.Parallel()
-	// TypeWelcome with RotateChallenge round-trips; empty RotateChallenge is omitted.
-	w := Msg{Type: TypeWelcome, Version: Version, Room: "r1", Name: "n1", RotateChallenge: "nonce123"}
+	// TypeWelcome with NodeKey and RotateChallenge round-trips; empty values are omitted.
+	w := Msg{Type: TypeWelcome, Version: Version, Room: "r1", Name: "n1", NodeKey: "ssh-ed25519 AAAA", RotateChallenge: "nonce123"}
 	b, err := json.Marshal(w)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"node_key":"ssh-ed25519 AAAA"`) {
+		t.Fatalf("welcome JSON missing node_key: %s", b)
 	}
 	if !strings.Contains(string(b), `"rotate_challenge":"nonce123"`) {
 		t.Fatalf("welcome JSON missing rotate_challenge: %s", b)
 	}
 	var gotW Msg
-	if err := json.Unmarshal(b, &gotW); err != nil || gotW.RotateChallenge != "nonce123" {
+	if err := json.Unmarshal(b, &gotW); err != nil || gotW.NodeKey != w.NodeKey || gotW.RotateChallenge != "nonce123" {
 		t.Fatalf("unmarshal welcome = (%+v, %v)", gotW, err)
 	}
 	bEmpty, err := json.Marshal(Msg{Type: TypeWelcome, Version: Version, Room: "r1", Name: "n1"})
-	if err != nil || strings.Contains(string(bEmpty), "rotate_challenge") {
-		t.Fatalf("empty RotateChallenge must be omitted: %s (%v)", bEmpty, err)
+	if err != nil || strings.Contains(string(bEmpty), "rotate_challenge") || strings.Contains(string(bEmpty), "node_key") {
+		t.Fatalf("empty NodeKey/RotateChallenge must be omitted: %s (%v)", bEmpty, err)
 	}
 
 	// TypeRotateKey & TypeRotateKeyAck round-trip cleanly.

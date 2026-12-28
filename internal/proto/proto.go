@@ -171,6 +171,11 @@ type Msg struct {
 	// welcome
 	Room string `json:"room,omitempty"`
 	Name string `json:"name,omitempty"`
+	// NodeKey is the normalized authorized_keys public key the node authenticated
+	// with on this connection. Additive and omitempty: an old node ignores it and
+	// an old server omits it. Needed by nodes computing RotateKeyTranscript
+	// without inspecting OpenSSH's negotiated identity.
+	NodeKey string `json:"node_key,omitempty"`
 	// Build is the sha256 of the tunn client the server serves for this
 	// node's platform, so the node can replace itself when the server
 	// publishes a newer build. "" when the server has none for the platform.

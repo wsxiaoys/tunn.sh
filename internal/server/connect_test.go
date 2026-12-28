@@ -735,8 +735,8 @@ func TestConnectEnrollOnlyEdgeCases(t *testing.T) {
 		t.Fatalf("ecdsa Lookup = (%+v, %v, %v), want empty HostKey", lr, ok, err)
 	}
 
-	// 4. Already-enrolled node passing --enroll-only --ticket or --code fails cleanly
-	//    without consuming the invite.
+	// 4. Already-enrolled node passing --enroll-only --code fails cleanly
+	//    without consuming the invite; non-enroll-only --ticket still emits alreadyNodeScript.
 	link := h.s.Pair.Create(h.room.ID, pair.KindNode)
 	t.Cleanup(link.Cancel)
 	if out, stderr, code := runSSH(t, dialSSH(t, h.addr, ecSigner), "connect --enroll-only --code "+link.Secret); code != 1 || out != "" || !strings.Contains(stderr, "already enrolled") {
@@ -745,13 +745,100 @@ func TestConnectEnrollOnlyEdgeCases(t *testing.T) {
 	if _, pending := link.Pending(); pending || link.Done() {
 		t.Fatal("already-node enroll-only consumed invite")
 	}
-	if out, stderr, code := runSSH(t, dialSSH(t, h.addr, ecSigner), "connect --enroll-only --ticket "+reusable); code != 1 || out != "" || !strings.Contains(stderr, "already enrolled") {
-		t.Fatalf("already-node enroll-only --ticket = (%d, out=%q, err=%q)", code, out, stderr)
+	if out, stderr, code := runSSH(t, dialSSH(t, h.addr, ecSigner), "connect --ticket "+reusable); code != 0 || stderr != "" || !strings.Contains(out, "already enrolled") {
+		t.Fatalf("already-node non-enroll-only --ticket = (%d, out=%q, err=%q)", code, out, stderr)
 	}
 
-	// 5. Keyless --enroll-only fails closed with exit 1 on stderr.
+	// 5. Same-room --enroll-only --ticket on an already-enrolled node is idempotent
+	//    (supports Device re-running `ssh tunn.sh connect | sh` with existing host_ed25519),
+	//    supports --name rename, and backfills empty HostKey for Ed25519 keys.
+	curRoom, ok, err := h.s.Mesh.Store.Room(h.room.ID)
+	if err != nil || !ok {
+		t.Fatalf("Room = (%+v, %v, %v)", curRoom, ok, err)
+	}
+	sameRoomSingleUse, err := h.s.mintTicket(h.room.ID, curRoom.Rev, "", 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, stderr, code = runSSH(t, dialSSH(t, h.addr, ecSigner), "connect --enroll-only --ticket "+sameRoomSingleUse)
+	if code != 0 || stderr != "" {
+		t.Fatalf("same-room already-node enroll-only --ticket = (%d, err=%q, out=%q)", code, stderr, out)
+	}
+	var erSame enrollResult
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &erSame); err != nil || erSame.Name != "ecdsa-node" || erSame.Room != h.room.ID || !erSame.Restricted {
+		t.Fatalf("same-room enrollResult = (%+v, %v, raw=%q)", erSame, err, out)
+	}
+	afterRoom, ok, err := h.s.Mesh.Store.Room(h.room.ID)
+	if err != nil || !ok || afterRoom.Rev != curRoom.Rev {
+		t.Fatalf("same-room idempotent re-enroll bumped rev: before=%d after=%d (ok=%v err=%v)", curRoom.Rev, afterRoom.Rev, ok, err)
+	}
+
+	// Same-room --enroll-only --ticket with --name renames the existing node.
+	out, stderr, code = runSSH(t, dialSSH(t, h.addr, ecSigner), "connect --enroll-only --ticket "+sameRoomSingleUse+" --name ecdsa-renamed")
+	if code != 0 || stderr != "" {
+		t.Fatalf("same-room already-node enroll-only --ticket --name = (%d, err=%q, out=%q)", code, stderr, out)
+	}
+	var erRenamed enrollResult
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &erRenamed); err != nil || erRenamed.Name != "ecdsa-renamed" || erRenamed.Room != h.room.ID {
+		t.Fatalf("renamed enrollResult = (%+v, %v, raw=%q)", erRenamed, err, out)
+	}
+	if lr, ok, err := h.s.Mesh.Store.Lookup(ecKey); err != nil || !ok || !lr.IsNode() || lr.Node.Name != "ecdsa-renamed" {
+		t.Fatalf("renamed Lookup = (%+v, %v, %v), want ecdsa-renamed", lr, ok, err)
+	}
+
+	// Same-room --enroll-only --ticket with an existing Ed25519 node whose HostKey is empty backfills HostKey.
+	edSigner, edKey := mintSigner(t)
+	if _, err := h.s.Mesh.EnrollNode(h.room.ID, edKey, store.EnrollNodeOptions{Name: "ed-legacy", Restricted: true}); err != nil {
+		t.Fatal(err)
+	}
+	curRoom, _, _ = h.s.Mesh.Store.Room(h.room.ID)
+	edTicket, err := h.s.mintTicket(h.room.ID, curRoom.Rev, "", 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, stderr, code = runSSH(t, dialSSH(t, h.addr, edSigner), "connect --enroll-only --ticket "+edTicket)
+	if code != 0 || stderr != "" {
+		t.Fatalf("ed-legacy enroll-only --ticket = (%d, err=%q, out=%q)", code, stderr, out)
+	}
+	if lr, ok, err := h.s.Mesh.Store.Lookup(edKey); err != nil || !ok || !lr.IsNode() || lr.Node.HostKey != edKey {
+		t.Fatalf("ed-legacy HostKey backfill = (%+v, %v, %v), want HostKey=%q", lr, ok, err, edKey)
+	}
+	// Same-room rename to a name already used by another node fails cleanly.
+	out, stderr, code = runSSH(t, dialSSH(t, h.addr, ecSigner), "connect --enroll-only --ticket "+reusable+" --name ed-legacy")
+	if code != 1 || out != "" || !strings.Contains(stderr, "already used") {
+		t.Fatalf("same-room rename clash = (%d, out=%q, err=%q)", code, out, stderr)
+	}
+
+	// 6. Cross-room --enroll-only --ticket on an already-enrolled node is rejected with ErrKeyTaken.
+	_, otherAdminKey := mintSigner(t)
+	otherRoom, err := h.s.Mesh.Store.CreateRoom(otherAdminKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherTicket, err := h.s.mintTicket(otherRoom.ID, otherRoom.Rev, "", 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, stderr, code := runSSH(t, dialSSH(t, h.addr, ecSigner), "connect --enroll-only --ticket "+otherTicket); code != 1 || out != "" || !strings.Contains(stderr, "already belongs to room "+h.room.ID) {
+		t.Fatalf("cross-room already-node enroll-only --ticket = (%d, out=%q, err=%q)", code, out, stderr)
+	}
+
+	// 7. Keyless --enroll-only fails closed with exit 1 on stderr.
 	kc := dialKeylessSSH(t, h.addr)
 	if out, stderr, code := runSSH(t, kc, "connect --enroll-only --code "+link.Secret); code != 1 || out != "" || !strings.Contains(stderr, "SSH public key") {
 		t.Fatalf("keyless enroll-only = (%d, out=%q, err=%q)", code, out, stderr)
+	}
+
+	// 8. Unknown SSH key can download local binaries over SSH when DownloadBaseURL == "",
+	//    while keyless download remains refused.
+	dir := writeFakeClients(t, map[string][]byte{"tunn-linux-amd64": []byte("ssh-dl-binary\n")})
+	cs := newClientSet()
+	cs.add("linux/amd64", filepath.Join(dir, "tunn-linux-amd64"))
+	h.s.clients = cs
+	if out, stderr, code := runSSH(t, uc, "download linux/amd64"); code != 0 || stderr != "" || out != "ssh-dl-binary\n" {
+		t.Fatalf("unknown-key ssh download (local) = (%d, out=%q, err=%q)", code, out, stderr)
+	}
+	if out, stderr, code := runSSH(t, kc, "download linux/amd64"); code != 1 || out != "" || !strings.Contains(stderr, "no SSH key") {
+		t.Fatalf("keyless ssh download = (%d, out=%q, err=%q)", code, out, stderr)
 	}
 }

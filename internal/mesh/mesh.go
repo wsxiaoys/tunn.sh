@@ -445,7 +445,7 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 	defer m.unregister(n)
 	if err := n.pushWelcome(proto.Msg{
 		Type: proto.TypeWelcome, Version: proto.Version,
-		Room: room.ID, Name: nd.Name,
+		Room: room.ID, Name: nd.Name, NodeKey: n.Key,
 		Build:           build,
 		DownloadURL:     downloadURL,
 		SignalStream:    !nd.Restricted && m.getSignalHandler() != nil,

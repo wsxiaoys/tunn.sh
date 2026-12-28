@@ -926,7 +926,16 @@ func TestCmdSyncAndDownload(t *testing.T) {
 		t.Errorf("sync plan9/mips = %+v, want empty build/url room=%q", got, roomID)
 	}
 
-	// With DownloadBaseURL configured, sync includes download_url and cmdDownload refuses.
+	// Unknown SSH key can download local binaries when DownloadBaseURL == ""
+	// (needed so `connect --code <code> | sh` works before host_ed25519 is enrolled).
+	strangerPK, _ := sessionKeyPair(t)
+	strangerDL := &testSSHSession{pk: strangerPK}
+	if code := s.cmdDownload(strangerDL, []string{"linux/amd64"}); code != 0 || strangerDL.out.String() != "fake tunn client\n" || strangerDL.err.Len() != 0 {
+		t.Errorf("cmdDownload(stranger, local) = (%d, out=%q, err=%q), want exit 0 with binary", code, strangerDL.out.String(), strangerDL.err.String())
+	}
+
+	// With DownloadBaseURL configured, sync includes download_url and cmdDownload
+	// refuses both room members and unknown SSH keys.
 	s.DownloadBaseURL = "https://github.com/wsxiaoys/tunn.sh/releases/download/prod"
 	wantURL := s.DownloadBaseURL + "/tunn-linux-amd64"
 	got = runSync([]string{"linux/amd64"})
@@ -937,6 +946,10 @@ func TestCmdSyncAndDownload(t *testing.T) {
 	if code := s.cmdDownload(dlSess, []string{"linux/amd64"}); code != 1 || dlSess.out.Len() != 0 || !strings.Contains(dlSess.err.String(), wantURL) {
 		t.Errorf("cmdDownload = (%d, out=%d, err=%q), want exit 1 mentioning %q", code, dlSess.out.Len(), dlSess.err.String(), wantURL)
 	}
+	strangerDLBase := &testSSHSession{pk: strangerPK}
+	if code := s.cmdDownload(strangerDLBase, []string{"linux/amd64"}); code != 1 || strangerDLBase.out.Len() != 0 || !strings.Contains(strangerDLBase.err.String(), wantURL) {
+		t.Errorf("cmdDownload(stranger, dlBaseURL) = (%d, out=%d, err=%q), want exit 1 mentioning %q", code, strangerDLBase.out.Len(), strangerDLBase.err.String(), wantURL)
+	}
 
 	// Usage error (missing platform) -> exit 2.
 	usageSess := &testSSHSession{pk: adminPK}
@@ -944,8 +957,7 @@ func TestCmdSyncAndDownload(t *testing.T) {
 		t.Errorf("cmdSync(nil) = (%d, %q), want exit 2 usage", code, usageSess.err.String())
 	}
 
-	// Key not in any room -> refused.
-	strangerPK, _ := sessionKeyPair(t)
+	// Key not in any room -> sync still refused.
 	authSess := &testSSHSession{pk: strangerPK}
 	if code := s.cmdSync(authSess, []string{"linux/amd64"}); code == 0 || !strings.Contains(authSess.err.String(), "not in a room") {
 		t.Errorf("cmdSync(stranger) = (%d, %q), want non-zero not in a room", code, authSess.err.String())

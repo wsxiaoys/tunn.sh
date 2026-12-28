@@ -1573,6 +1573,9 @@ func TestRotateKeyProtocol(t *testing.T) {
 		if mac.w.RotateChallenge == "" {
 			t.Fatal("TypeWelcome missing RotateChallenge")
 		}
+		if mac.w.NodeKey != f.mac {
+			t.Fatalf("TypeWelcome NodeKey = %q, want %q", mac.w.NodeKey, f.mac)
+		}
 
 		// Verify legacy node with HostKey != Key connects cleanly.
 		newSigner, newKey := newSignerAndKey(t)
@@ -1580,7 +1583,7 @@ func TestRotateKeyProtocol(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		sig := signRotateKey(t, newSigner, f.room, f.mac, newKey, mac.w.RotateChallenge)
+		sig := signRotateKey(t, newSigner, f.room, mac.w.NodeKey, newKey, mac.w.RotateChallenge)
 		if err := mac.ctrl.Send(proto.Msg{
 			Type:      proto.TypeRotateKey,
 			NewKey:    newKey,
@@ -1618,8 +1621,8 @@ func TestRotateKeyProtocol(t *testing.T) {
 		_ = mac.sess.Close()
 		<-mac.done
 		macNew := connectNode(t, f.m, newKey)
-		if macNew.w.Type != proto.TypeWelcome || macNew.w.Name != "mac" {
-			t.Fatalf("reconnect with newKey welcome = %+v", macNew.w)
+		if macNew.w.Type != proto.TypeWelcome || macNew.w.Name != "mac" || macNew.w.NodeKey != newKey {
+			t.Fatalf("reconnect with newKey welcome = %+v, want NodeKey=%q", macNew.w, newKey)
 		}
 		if macNew.w.RotateChallenge == "" || macNew.w.RotateChallenge == mac.w.RotateChallenge {
 			t.Fatalf("expected fresh per-connection RotateChallenge, got %q", macNew.w.RotateChallenge)
@@ -1635,6 +1638,9 @@ func TestRotateKeyProtocol(t *testing.T) {
 		}
 		gpu := connectNode(t, f.m, f.gpu)
 		devNode := connectNode(t, f.m, f.admin)
+		if devNode.w.NodeKey != f.admin {
+			t.Fatalf("dual TypeWelcome NodeKey = %q, want %q", devNode.w.NodeKey, f.admin)
+		}
 
 		// Rotate to an ECDSA key (non-Ed25519) to verify algorithm-agnostic verification.
 		ecSigner, ecKey := newECDSASignerAndKey(t)

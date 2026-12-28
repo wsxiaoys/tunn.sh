@@ -264,8 +264,11 @@ func (s *Server) cmdConnect(sess ssh.Session, res store.LookupResult, ok bool) i
 		}
 		fmt.Fprint(sess, connectScript(s.Public, s.clients, s.DownloadBaseURL, opts))
 		return 0
-	case ok && res.IsNode() && hasJoin:
+	case ok && res.IsNode() && hasJoin && !(opts.enrollOnly && opts.ticket != ""):
 		// Already a node in a room: refuse --code/--ticket without consuming it.
+		// Same-room --enroll-only --ticket is allowed through to cmdTicket so
+		// Device self-enroll re-runs stay idempotent (while cross-room tickets
+		// still fail with ErrKeyTaken inside cmdTicket).
 		if opts.enrollOnly {
 			fmt.Fprintf(sess.Stderr(), "tunn.sh: this machine's SSH key is already enrolled as node %s in room %s\n", res.Node.Name, res.Room.ID)
 			return 1
@@ -298,7 +301,7 @@ func (s *Server) cmdConnect(sess ssh.Session, res store.LookupResult, ok bool) i
 		fmt.Fprint(sess, connectScript(s.Public, s.clients, s.DownloadBaseURL, opts))
 		return 0
 	case opts.ticket != "":
-		return s.cmdTicket(sess, key, opts)
+		return s.cmdTicket(sess, key, opts, res, ok)
 	}
 	// An unknown key without a code: the plain denial. (A device without a
 	// code mints a self-enroll ticket above.)
@@ -314,7 +317,7 @@ func (s *Server) cmdConnect(sess ssh.Session, res store.LookupResult, ok bool) i
 // shell script ending in `exit 1` on stdout and return SSH exit code 0 so the
 // `ssh tunn.sh connect --ticket ... | sh` bootstrap pipeline executes the
 // script and surfaces the human-readable error on stderr with shell exit 1.
-func (s *Server) cmdTicket(sess ssh.Session, key string, opts connectOpts) int {
+func (s *Server) cmdTicket(sess ssh.Session, key string, opts connectOpts, existing store.LookupResult, hasExisting bool) int {
 	fail := func(reason string) int {
 		if opts.enrollOnly {
 			fmt.Fprintf(sess.Stderr(), "tunn.sh: %s\n", reason)
@@ -357,6 +360,17 @@ func (s *Server) cmdTicket(sess ssh.Session, key string, opts connectOpts) int {
 		s.metrics.IncPairAttempt(ticketErrorResult(err))
 		roomID := s.inviteRoomID(err, key)
 		return fail(ticketReason(err, roomID))
+	}
+	// Same-room --enroll-only --ticket re-runs on an already-enrolled node are
+	// idempotent; honor an explicit --name rename request here too (without
+	// touching freshly enrolled nodes whose --name may have been suffixed on clash).
+	if opts.enrollOnly && hasExisting && existing.IsNode() && existing.Room.ID == claims.RoomID && opts.name != "" && opts.name != nd.Name {
+		updated, uerr := s.Mesh.UpdateNode(claims.RoomID, nd.Name, opts.name)
+		if uerr != nil {
+			s.metrics.IncPairAttempt(ticketErrorResult(uerr))
+			return fail(ticketReason(uerr, ""))
+		}
+		nd = updated
 	}
 	s.metrics.IncPairAttempt("ok")
 	if opts.enrollOnly {
@@ -527,23 +541,21 @@ func inviteReason(err error, roomID string) string {
 	return err.Error()
 }
 
+// cmdDownload streams the locally served client binary for <os>/<arch> over
+// SSH when DownloadBaseURL is empty. It accepts any SSH-keyed caller without
+// requiring prior room membership so `ssh <host> connect --code <code> | sh`
+// can fetch `tunn` before local `tunn connect --code` enrolls host_ed25519
+// (client binaries are already public over HTTP; keyless sessions are still
+// refused in handleKeylessSession, and DownloadBaseURL != "" refuses SSH
+// download unconditionally).
 func (s *Server) cmdDownload(sess ssh.Session, args []string) int {
-	_, ok, err := s.Mesh.Store.Lookup(sessionKey(sess))
-	if err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
-		return 1
-	}
-	return s.cmdDownloadWithLookup(sess, args, ok)
-}
-
-func (s *Server) cmdDownloadWithLookup(sess ssh.Session, args []string, ok bool) int {
-	if !ok {
-		fmt.Fprintln(sess.Stderr(), "tunn.sh: permission denied")
-		return 1
-	}
 	if len(args) != 1 {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: usage: download <os>/<arch>")
 		return 2
+	}
+	if s.clients == nil {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: no tunn client for %s on this server\n", args[0])
+		return 1
 	}
 	c, ok := s.clients.get(args[0])
 	if !ok {
