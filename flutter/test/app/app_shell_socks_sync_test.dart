@@ -17,6 +17,7 @@ import 'package:tunn_app/main.dart';
 
 import '../support/core_doubles.dart';
 import '../support/room_doubles.dart';
+import '../support/vpn_doubles.dart';
 import '../support/sftp_doubles.dart';
 import '../support/terminal_doubles.dart';
 import 'app_shell_test_support.dart';
@@ -266,7 +267,14 @@ void main() {
     (tester) async {
       final backend = _SequentialSocksBackend(basePort: 58000);
       final proxy = TunnSocksProxy(backend);
-      final vpn = _RecordingSystemVpnService();
+      final vpn = FakeSystemVpnService(
+        currentState: const SystemVpnSnapshot(
+          status: SystemVpnStatus.connected,
+          profileInstalled: true,
+          exitNodeName: 'laptop',
+          exitStatus: 'direct-wan',
+        ),
+      );
       addTearDown(vpn.close);
 
       final client = FakeRoomClient(
@@ -340,53 +348,3 @@ void main() {
   );
 }
 
-class _RecordingSystemVpnService implements SystemVpnService {
-  final StreamController<SystemVpnSnapshot> _controller =
-      StreamController<SystemVpnSnapshot>.broadcast();
-  final List<List<Map<String, String>>> updateNodesCalls = [];
-
-  Future<void> close() => _controller.close();
-
-  @override
-  Future<SystemVpnSnapshot> getState() async => const SystemVpnSnapshot(
-    status: SystemVpnStatus.connected,
-    profileInstalled: true,
-    exitNodeName: 'laptop',
-    exitStatus: 'direct-wan',
-  );
-
-  @override
-  Future<SystemVpnInstallResult> installProfile() async =>
-      SystemVpnInstallResult.installed;
-
-  @override
-  Future<SystemVpnSnapshot> start(SystemVpnStartConfig config) async =>
-      getState();
-
-  @override
-  Future<void> stop() async {}
-
-  @override
-  Future<void> updateNodes(List<Map<String, String>> nodes) async {
-    updateNodesCalls.add(nodes);
-  }
-
-  @override
-  Future<SystemVpnSnapshot> setExit(String nodeName) async => getState();
-
-  @override
-  Future<void> setRoutePolicy(String policy) async {}
-
-  @override
-  Future<void> setRewriteHosts(List<String> origins) async {}
-
-  @override
-  Future<String?> configureTunnelDebugLog({required bool enabled}) async =>
-      null;
-
-  @override
-  Future<void> clearTunnelDebugLog() async {}
-
-  @override
-  Stream<SystemVpnSnapshot> get stateStream => _controller.stream;
-}

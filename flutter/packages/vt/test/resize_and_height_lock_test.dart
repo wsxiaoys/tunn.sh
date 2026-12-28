@@ -27,6 +27,8 @@ Widget _buildApp({
   double keyboardInset = 0.0,
   double? stableViewportHeight,
   EdgeInsets? padding,
+  EdgeInsets mediaQueryPadding = EdgeInsets.zero,
+  TerminalStyle? textStyle,
   GlobalKey<VtTerminalViewState>? viewKey,
   GlobalKey? repaintBoundaryKey,
   Size? repaintBoundarySize,
@@ -46,6 +48,7 @@ Widget _buildApp({
       keyboardInset: keyboardInset,
       stableViewportHeight: stableViewportHeight,
       padding: padding,
+      textStyle: textStyle ?? const TerminalStyle(),
       repaint: repaint,
       onResize: onResize,
     ),
@@ -66,7 +69,10 @@ Widget _buildApp({
   return WidgetsApp(
     color: const Color(0xFF000000),
     builder: (context, _) => MediaQuery(
-      data: MediaQuery.of(context).copyWith(devicePixelRatio: devicePixelRatio),
+      data: MediaQuery.of(context).copyWith(
+        devicePixelRatio: devicePixelRatio,
+        padding: mediaQueryPadding,
+      ),
       child: Align(alignment: Alignment.topLeft, child: child),
     ),
   );
@@ -1081,4 +1087,419 @@ void main() {
       },
     );
   }
+
+  testWidgets(
+    'vertical MediaQuery padding does not skew pixelHeight relative to rows',
+    (tester) async {
+      const boxSize = Size(400, 300);
+      const verticalPadding = EdgeInsets.only(top: 59, bottom: 34);
+      const dpr = 3.0;
+
+      final resizes = <_ResizeEvent>[];
+      final terminal = VtTerminal(cols: 80, rows: 24);
+      final viewKey = GlobalKey<VtTerminalViewState>();
+      addTearDown(terminal.dispose);
+
+      await tester.pumpWidget(
+        _buildApp(
+          terminal: terminal,
+          devicePixelRatio: dpr,
+          mediaQueryPadding: verticalPadding,
+          viewKey: viewKey,
+          onResize: (c, r, pw, ph) => resizes.add((
+            columns: c,
+            rows: r,
+            pixelWidth: pw,
+            pixelHeight: ph,
+          )),
+        ),
+      );
+      await tester.pump();
+
+      expect(resizes, isNotEmpty);
+      final event = resizes.first;
+      final cellSize = viewKey.currentState!.cellSize;
+      expect(event.pixelWidth, (event.columns * cellSize.width * dpr).round());
+      expect(event.pixelHeight, (event.rows * cellSize.height * dpr).round());
+      expect(event.pixelHeight, lessThan((boxSize.height * dpr).round()));
+      expect(
+        event.pixelWidth ~/ event.columns,
+        (cellSize.width * dpr).round(),
+      );
+      expect(
+        event.pixelHeight ~/ event.rows,
+        (cellSize.height * dpr).round(),
+      );
+    },
+  );
+
+  testWidgets(
+    'updating MediaQuery devicePixelRatio re-emits scaled physical pixels while preserving lockMainBufferHeight',
+    (tester) async {
+      final resizes = <_ResizeEvent>[];
+      final terminal = VtTerminal(cols: 80, rows: 24);
+      final viewKey = GlobalKey<VtTerminalViewState>();
+      addTearDown(terminal.dispose);
+
+      final dprNotifier = ValueNotifier<double>(2.0);
+      addTearDown(dprNotifier.dispose);
+      final sizeNotifier = ValueNotifier<Size>(const Size(400, 300));
+      addTearDown(sizeNotifier.dispose);
+      final keyboardInsetNotifier = ValueNotifier<double>(0.0);
+      addTearDown(keyboardInsetNotifier.dispose);
+
+      await tester.pumpWidget(
+        ListenableBuilder(
+          listenable: Listenable.merge([
+            dprNotifier,
+            sizeNotifier,
+            keyboardInsetNotifier,
+          ]),
+          builder: (_, _) => _buildApp(
+            terminal: terminal,
+            devicePixelRatio: dprNotifier.value,
+            size: sizeNotifier.value,
+            lockMainBufferHeight: true,
+            keyboardInset: keyboardInsetNotifier.value,
+            viewKey: viewKey,
+            onResize: (c, r, pw, ph) => resizes.add((
+              columns: c,
+              rows: r,
+              pixelWidth: pw,
+              pixelHeight: ph,
+            )),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final cellSize = viewKey.currentState!.cellSize;
+      expect(resizes.length, 1);
+      final first = resizes.single;
+      expect(first.rows, greaterThanOrEqualTo(12));
+      expect(first.pixelWidth, (first.columns * cellSize.width * 2.0).round());
+      expect(first.pixelHeight, (first.rows * cellSize.height * 2.0).round());
+      expect(terminal.widthPx, greaterThan(0));
+      expect(terminal.heightPx, greaterThan(0));
+
+      // Shrink visible height while lockMainBufferHeight is active: grid rows
+      // must stay locked to the taller height.
+      sizeNotifier.value = const Size(400, 180);
+      keyboardInsetNotifier.value = 300.0 - 180.0;
+      await tester.pump();
+      expect(resizes.length, 1);
+
+      // Pure DPR change must re-emit updated physical pixels while preserving
+      // the locked grid height.
+      dprNotifier.value = 3.0;
+      await tester.pump();
+
+      expect(resizes.length, 2);
+      final second = resizes.last;
+      expect(second.columns, first.columns);
+      expect(second.rows, first.rows);
+      expect(second.pixelWidth, (first.columns * cellSize.width * 3.0).round());
+      expect(second.pixelHeight, (first.rows * cellSize.height * 3.0).round());
+      expect(terminal.cols, first.columns);
+      expect(terminal.rows, first.rows);
+    },
+  );
+
+  testWidgets(
+    'lockMainBufferHeight: sparse main buffer does not scroll past content into trailing blank rows on keyboard shrink',
+    (tester) async {
+      final terminal = VtTerminal(cols: 80, rows: 24);
+      final scrollController = ScrollController();
+      final repaint = ValueNotifier<int>(0);
+      final layoutNotifier = ValueNotifier<({Size size, double keyboardInset})>(
+        (size: const Size(390, 600), keyboardInset: 0.0),
+      );
+      addTearDown(() {
+        scrollController.dispose();
+        repaint.dispose();
+        layoutNotifier.dispose();
+        terminal.dispose();
+      });
+
+      await tester.pumpWidget(
+        ValueListenableBuilder<({Size size, double keyboardInset})>(
+          valueListenable: layoutNotifier,
+          builder: (_, layout, _) => _buildApp(
+            terminal: terminal,
+            devicePixelRatio: 2.0,
+            size: layout.size,
+            lockMainBufferHeight: true,
+            keyboardInset: layout.keyboardInset,
+            scrollController: scrollController,
+            repaint: repaint,
+            onResize: (_, _, _, _) {},
+          ),
+        ),
+      );
+      await tester.pump();
+
+      for (var i = 0; i < 4; i++) {
+        _write(terminal, 'prompt $i\r\n');
+      }
+      repaint.value++;
+      await tester.pump();
+      final fullRows = terminal.rows;
+      expect(fullRows, greaterThan(15));
+
+      layoutNotifier.value = (size: const Size(390, 260), keyboardInset: 340.0);
+      await tester.pump();
+      expect(terminal.rows, fullRows);
+      expect(scrollController.offset, 0.0);
+      expect(scrollController.position.maxScrollExtent, 0.0);
+    },
+  );
+
+  testWidgets(
+    'lockMainBufferHeight: increasing textStyle line height with unchanged cols still shrinks rows',
+    (tester) async {
+      final terminal = VtTerminal(cols: 80, rows: 24);
+      final lineHeightNotifier = ValueNotifier<double>(1.0);
+      addTearDown(() {
+        lineHeightNotifier.dispose();
+        terminal.dispose();
+      });
+
+      await tester.pumpWidget(
+        ValueListenableBuilder<double>(
+          valueListenable: lineHeightNotifier,
+          builder: (_, lineHeight, _) => _buildApp(
+            terminal: terminal,
+            devicePixelRatio: 2.0,
+            size: const Size(390, 600),
+            lockMainBufferHeight: true,
+            textStyle: TerminalStyle(fontSize: 13, height: lineHeight),
+            onResize: (_, _, _, _) {},
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final initialCols = terminal.cols;
+      final initialRows = terminal.rows;
+
+      lineHeightNotifier.value = 2.0;
+      await tester.pump();
+      expect(terminal.cols, initialCols);
+      expect(terminal.rows, lessThan(initialRows));
+    },
+  );
+
+  testWidgets(
+    'lockMainBufferHeight: scrollback with cleared viewport stays reachable without scrolling into blank trailing rows',
+    (tester) async {
+      final terminal = VtTerminal(cols: 80, rows: 24)
+        ..scrollbackMaxBytes = null
+        ..scrollbackMaxLines = 10000;
+      final scrollController = ScrollController();
+      final viewKey = GlobalKey<VtTerminalViewState>();
+      final repaint = ValueNotifier<int>(0);
+      final layoutNotifier = ValueNotifier<({Size size, double keyboardInset})>(
+        (size: const Size(390, 600), keyboardInset: 0.0),
+      );
+      addTearDown(() {
+        scrollController.dispose();
+        repaint.dispose();
+        layoutNotifier.dispose();
+        terminal.dispose();
+      });
+
+      await tester.pumpWidget(
+        ValueListenableBuilder<({Size size, double keyboardInset})>(
+          valueListenable: layoutNotifier,
+          builder: (_, layout, _) => _buildApp(
+            terminal: terminal,
+            devicePixelRatio: 2.0,
+            size: layout.size,
+            lockMainBufferHeight: true,
+            keyboardInset: layout.keyboardInset,
+            viewKey: viewKey,
+            scrollController: scrollController,
+            repaint: repaint,
+            onResize: (_, _, _, _) {},
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final buf = StringBuffer();
+      for (var i = 0; i < 100; i++) {
+        buf.write('hist $i\r\n');
+      }
+      buf.write('\x1b[2J\x1b[Hprompt> ');
+      _write(terminal, buf.toString());
+      repaint.value++;
+      await tester.pump();
+
+      final fullRows = terminal.rows;
+      expect(terminal.scrollbackRows, greaterThan(0));
+
+      layoutNotifier.value = (size: const Size(390, 300), keyboardInset: 300.0);
+      await tester.pump();
+      expect(terminal.rows, fullRows);
+      expect(scrollController.position.maxScrollExtent, greaterThan(0));
+      expect(
+        scrollController.offset,
+        closeTo(scrollController.position.maxScrollExtent, 0.5),
+      );
+      final cellHeight = viewKey.currentState!.cellSize.height;
+      final fullTerminalExtent = terminal.totalRows * cellHeight - 300;
+      expect(
+        scrollController.position.maxScrollExtent,
+        lessThan(fullTerminalExtent - cellHeight),
+      );
+    },
+  );
+
+  testWidgets(
+    'lockMainBufferHeight: fresh non-const TerminalStyle on keyboard rebuild keeps rows locked while fontSize change resizes',
+    (tester) async {
+      final resizes = <(int, int)>[];
+      final terminal = VtTerminal(cols: 80, rows: 24)
+        ..scrollbackMaxBytes = null
+        ..scrollbackMaxLines = 10000;
+      final scrollController = ScrollController();
+      final repaint = ValueNotifier<int>(0);
+      final heightNotifier = ValueNotifier<double>(600.0);
+      final insetNotifier = ValueNotifier<double>(0.0);
+      final fontSizeNotifier = ValueNotifier<double>(13.0);
+      addTearDown(() {
+        scrollController.dispose();
+        repaint.dispose();
+        heightNotifier.dispose();
+        insetNotifier.dispose();
+        fontSizeNotifier.dispose();
+        terminal.dispose();
+      });
+
+      final buf = StringBuffer();
+      for (var i = 0; i < 120; i++) {
+        buf.write('line $i\r\n');
+      }
+      _write(terminal, buf.toString());
+
+      await tester.pumpWidget(
+        ListenableBuilder(
+          listenable: Listenable.merge([
+            heightNotifier,
+            insetNotifier,
+            fontSizeNotifier,
+          ]),
+          builder: (_, _) => _buildApp(
+            terminal: terminal,
+            devicePixelRatio: 2.0,
+            size: Size(390, heightNotifier.value),
+            lockMainBufferHeight: true,
+            keyboardInset: insetNotifier.value,
+            scrollController: scrollController,
+            repaint: repaint,
+            // Intentionally non-const to mirror TerminalSurface.build().
+            textStyle: TerminalStyle(fontSize: fontSizeNotifier.value),
+            onResize: (w, h, _, _) => resizes.add((w, h)),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(resizes.length, 1);
+      final (initialCols, initialRows) = resizes.single;
+
+      for (final h in [520.0, 420.0, 320.0, 260.0, 320.0, 420.0, 520.0, 600.0]) {
+        heightNotifier.value = h;
+        insetNotifier.value = 600.0 - h;
+        await tester.pump();
+        expect(resizes, [(initialCols, initialRows)]);
+        expect(terminal.rows, initialRows);
+        expect(
+          scrollController.offset,
+          closeTo(scrollController.position.maxScrollExtent, 0.5),
+        );
+      }
+
+      fontSizeNotifier.value = 16.0;
+      await tester.pump();
+      expect(resizes.length, 2);
+      expect(terminal.cols, lessThan(initialCols));
+      expect(terminal.rows, lessThan(initialRows));
+    },
+  );
+
+  testWidgets(
+    'lockMainBufferHeight: entering alt buffer while keyboard is up resizes immediately, exiting stays shrunk, and width change syncs',
+    (tester) async {
+      final resizes = <_ResizeEvent>[];
+      final terminal = VtTerminal(cols: 80, rows: 24);
+      final scrollController = ScrollController();
+      final layoutNotifier = ValueNotifier<({Size size, double keyboardInset})>(
+        (size: const Size(390, 600), keyboardInset: 0.0),
+      );
+      final repaint = ValueNotifier<int>(0);
+      addTearDown(() {
+        scrollController.dispose();
+        layoutNotifier.dispose();
+        repaint.dispose();
+        terminal.dispose();
+      });
+
+      await tester.pumpWidget(
+        ValueListenableBuilder<({Size size, double keyboardInset})>(
+          valueListenable: layoutNotifier,
+          builder: (_, layout, _) => _buildApp(
+            terminal: terminal,
+            devicePixelRatio: 2.0,
+            size: layout.size,
+            lockMainBufferHeight: true,
+            keyboardInset: layout.keyboardInset,
+            scrollController: scrollController,
+            repaint: repaint,
+            onResize: (c, r, pw, ph) => resizes.add((
+              columns: c,
+              rows: r,
+              pixelWidth: pw,
+              pixelHeight: ph,
+            )),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(resizes.length, 1);
+      final initial = resizes.single;
+
+      // Shrink height in main buffer -> locked, no resize.
+      layoutNotifier.value = (size: const Size(390, 300), keyboardInset: 100.0);
+      await tester.pump();
+      expect(resizes.length, 1);
+
+      // Entering alt buffer while keyboard is up (with no subsequent layout
+      // change) -> immediately syncs to shrunk rows.
+      _write(terminal, '\x1b[?1049h');
+      repaint.value++;
+      await tester.pump();
+      expect(resizes.length, 2);
+      expect(resizes.last.columns, initial.columns);
+      expect(resizes.last.rows, lessThan(initial.rows));
+
+      // Exiting alt buffer while keyboard is still up stays at shrunk rows;
+      // dismissing keyboard afterwards restores full rows.
+      _write(terminal, '\x1b[?1049l');
+      repaint.value++;
+      await tester.pump();
+      expect(terminal.rows, lessThan(initial.rows));
+
+      layoutNotifier.value = (size: const Size(390, 600), keyboardInset: 0.0);
+      await tester.pump();
+      expect(terminal.rows, initial.rows);
+
+      // Width change (e.g. rotation) while shrunk -> syncs both width and height.
+      layoutNotifier.value = (size: const Size(520, 300), keyboardInset: 0.0);
+      await tester.pump();
+      expect(terminal.cols, greaterThan(initial.columns));
+      expect(terminal.rows, lessThan(initial.rows));
+    },
+  );
 }

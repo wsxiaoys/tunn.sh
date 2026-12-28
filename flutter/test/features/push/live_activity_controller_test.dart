@@ -20,35 +20,6 @@ import '../../support/room_doubles.dart';
 import '../../support/terminal_doubles.dart';
 import '../../support/test_ssh_key.dart';
 
-class _GatedPushService extends FakePushService {
-  _GatedPushService({super.status});
-
-  int isSupportedCalls = 0;
-  Completer<bool>? isSupportedGate;
-  Completer<PushStatus>? getStatusGate;
-
-  @override
-  Future<bool> isLiveActivitySupported() async {
-    isSupportedCalls += 1;
-    final gate = isSupportedGate;
-    if (gate != null) {
-      isSupportedGate = null;
-      return gate.future;
-    }
-    return super.isLiveActivitySupported();
-  }
-
-  @override
-  Future<PushStatus> getStatus() async {
-    final gate = getStatusGate;
-    if (gate != null) {
-      getStatusGate = null;
-      return gate.future;
-    }
-    return super.getStatus();
-  }
-}
-
 RoomIdentity _makeIdentity() {
   final generated = const TestSshKeyService().generateEd25519(
     comment: 'tunn-mobile',
@@ -941,7 +912,7 @@ void main() {
     });
 
     test('concurrent load() calls share one in-flight future and do not clobber setEnabled', () async {
-      final gatedPush = _GatedPushService(
+      final gatedPush = FakePushService(
         status: const PushStatus(
           status: PushAuthorizationStatus.authorized,
         ),
@@ -1089,7 +1060,7 @@ void main() {
 
     test('handleForegroundResume gates local syncLiveActivity until relay disarm completes even when room refresh lands first', () async {
       final activeRoom = _room([_agent('t1', AgentState.working)]);
-      final gatedPush = _GatedPushService(
+      final gatedPush = FakePushService(
         status: const PushStatus(
           status: PushAuthorizationStatus.authorized,
         ),
@@ -1298,7 +1269,7 @@ void main() {
     });
 
     test('setEnabled(true) racing with handleClearIdentity never re-enables native or relay', () async {
-      final gatedPush = _GatedPushService(
+      final gatedPush = FakePushService(
         status: const PushStatus(
           status: PushAuthorizationStatus.authorized,
         ),

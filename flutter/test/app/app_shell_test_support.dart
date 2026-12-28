@@ -41,15 +41,28 @@ import '../support/terminal_doubles.dart';
 
 /// Drives a bounded number of frames for [AppShell] widget tests.
 ///
-/// The room header's NAT probe is not injected by [AppShell], so its spinner
-/// never settles under `pumpAndSettle`.
+/// With the default [FakeNetcheckProbe] injected by [buildTestAppDependencies],
+/// most screens settle without an infinite spinner, so the default call exits
+/// early once no further frames are scheduled (up to 8 × 80ms = 640ms for
+/// Material route/sheet transitions). Callers passing an explicit [frames]
+/// count without [step] keep the legacy 20ms step for deterministic timer math.
 Future<void> settleAppShell(
   WidgetTester tester, {
-  int frames = 25,
-  Duration step = const Duration(milliseconds: 20),
+  int? frames,
+  Duration? step,
 }) async {
-  for (var i = 0; i < frames; i++) {
-    await tester.pump(step);
+  final maxFrames = frames ?? 8;
+  final frameStep =
+      step ??
+      (frames == null
+          ? const Duration(milliseconds: 80)
+          : const Duration(milliseconds: 20));
+  final allowEarlyExit = frames == null && step == null;
+  for (var i = 0; i < maxFrames; i++) {
+    await tester.pump(frameStep);
+    if (allowEarlyExit && i >= 1 && !tester.binding.hasScheduledFrame) {
+      break;
+    }
   }
 }
 
@@ -146,7 +159,7 @@ AppDependencies buildTestAppDependencies({
     pushController: pushController,
     liveActivityController: liveActivityController,
     latencyTracker: latencyTracker,
-    netcheckProbe: netcheckProbe,
+    netcheckProbe: netcheckProbe ?? FakeNetcheckProbe(),
     pingProbe: pingProbe,
     dialProbe: dialProbe,
     feedbackService: feedbackService,
@@ -288,8 +301,8 @@ Future<void> mountAppShell(
   Duration alertAutoDismissAfter = InAppAlertController.defaultAutoDismissAfter,
   void Function(TerminalOpenCall call)? onTerminalOpenObserved,
   ThemeData? theme,
-  int frames = 25,
-  Duration step = const Duration(milliseconds: 20),
+  int? frames,
+  Duration? step,
 }) async {
   await tester.pumpWidget(
     buildAppShell(

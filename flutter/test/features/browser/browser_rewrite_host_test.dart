@@ -17,6 +17,7 @@ import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 import '../../support/core_doubles.dart';
+import '../../support/vpn_doubles.dart';
 import '../../support/room_doubles.dart';
 import 'browser_test_support.dart';
 
@@ -428,7 +429,7 @@ void main() {
     });
 
     test('syncs rewrite hosts to active SystemVpnService even without running SOCKS5 proxy', () async {
-      final vpn = _RewriteFakeSystemVpnService();
+      final vpn = FakeSystemVpnService();
       addTearDown(vpn.close);
 
       final workspace = BrowserWorkspaceController(
@@ -451,75 +452,12 @@ void main() {
 
       workspace.setRewriteHostForUrl('http://laptop.tunn:22879/app', true);
       await Future<void>.delayed(Duration.zero);
-      expect(vpn.rewriteHostUpdates.last, ['laptop.tunn:22879']);
+      expect(vpn.setRewriteHostsCalls.last, ['laptop.tunn:22879']);
 
       workspace.setRewriteHostForUrl('http://laptop.tunn:22879/app', false);
       await Future<void>.delayed(Duration.zero);
-      expect(vpn.rewriteHostUpdates.last, isEmpty);
+      expect(vpn.setRewriteHostsCalls.last, isEmpty);
     });
   });
 }
 
-class _RewriteFakeSystemVpnService implements SystemVpnService {
-  final List<List<String>> rewriteHostUpdates = <List<String>>[];
-  final StreamController<SystemVpnSnapshot> _controller =
-      StreamController<SystemVpnSnapshot>.broadcast();
-  SystemVpnSnapshot _state = SystemVpnSnapshot.disconnected;
-
-  Future<void> close() => _controller.close();
-
-  @override
-  Future<SystemVpnSnapshot> getState() async => _state;
-
-  @override
-  Future<SystemVpnInstallResult> installProfile() async =>
-      SystemVpnInstallResult.installed;
-
-  @override
-  Future<SystemVpnSnapshot> start(SystemVpnStartConfig config) async {
-    _state = SystemVpnSnapshot(
-      status: SystemVpnStatus.connected,
-      profileInstalled: true,
-      exitNodeName: config.exitNode,
-      exitStatus: 'direct-wan',
-    );
-    return _state;
-  }
-
-  @override
-  Future<void> stop() async {
-    _state = SystemVpnSnapshot.disconnected;
-  }
-
-  @override
-  Future<void> updateNodes(List<Map<String, String>> nodes) async {}
-
-  @override
-  Future<SystemVpnSnapshot> setExit(String nodeName) async {
-    _state = SystemVpnSnapshot(
-      status: SystemVpnStatus.connected,
-      profileInstalled: true,
-      exitNodeName: nodeName,
-      exitStatus: 'direct-wan',
-    );
-    return _state;
-  }
-
-  @override
-  Future<void> setRoutePolicy(String policy) async {}
-
-  @override
-  Future<void> setRewriteHosts(List<String> origins) async {
-    rewriteHostUpdates.add(List<String>.of(origins));
-  }
-
-  @override
-  Future<String?> configureTunnelDebugLog({required bool enabled}) async =>
-      null;
-
-  @override
-  Future<void> clearTunnelDebugLog() async {}
-
-  @override
-  Stream<SystemVpnSnapshot> get stateStream => _controller.stream;
-}

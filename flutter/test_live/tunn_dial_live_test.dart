@@ -13,7 +13,7 @@ import 'package:tunn_app/core/ssh/tunn_dial.dart';
 /// Run it on a machine that both (a) has `libtunn.dylib` built (see
 /// `make dial-lib`) and (b) holds an SSH key enrolled in the room:
 ///
-///   TUNN_DIAL_LIVE=1 flutter test test/features/terminal/tunn_dial_live_test.dart
+///   TUNN_DIAL_LIVE=1 flutter test test_live/tunn_dial_live_test.dart
 ///
 /// TUNN_DIAL_LIB / TUNN_DIAL_KEY / TUNN_DIAL_RELAY / TUNN_DIAL_NODE override the
 /// defaults (the built dylib, `~/.ssh/id_rsa`, `tunn.sh`, `tinybox`).

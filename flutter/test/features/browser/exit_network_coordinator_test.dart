@@ -3,88 +3,24 @@ import 'dart:async';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/vpn/system_vpn_service.dart';
-import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_library_state.dart';
 import 'package:tunn_app/features/browser/presentation/browser_proxy_state.dart';
 import 'package:tunn_app/features/browser/presentation/browser_tab_state.dart';
 import 'package:tunn_app/features/browser/presentation/exit_network_coordinator.dart';
 
+import '../../support/vpn_doubles.dart';
 import 'browser_test_support.dart';
-
-class _FakeSystemVpnService implements SystemVpnService {
-  _FakeSystemVpnService(this.currentState);
-
-  SystemVpnSnapshot currentState;
-  Future<SystemVpnSnapshot> Function(SystemVpnStartConfig config)? onStart;
-  Future<SystemVpnSnapshot> Function(String nodeName)? onSetExit;
-  Future<void> Function(String policy)? onSetRoutePolicy;
-  final List<String> setRoutePolicyCalls = <String>[];
-  final StreamController<SystemVpnSnapshot> _controller =
-      StreamController<SystemVpnSnapshot>.broadcast();
-
-  void emit(SystemVpnSnapshot snapshot) {
-    currentState = snapshot;
-    _controller.add(snapshot);
-  }
-
-  Future<void> close() => _controller.close();
-
-  @override
-  Future<SystemVpnSnapshot> getState() async => currentState;
-
-  @override
-  Future<SystemVpnInstallResult> installProfile() async =>
-      SystemVpnInstallResult.installed;
-
-  @override
-  Future<SystemVpnSnapshot> start(SystemVpnStartConfig config) async =>
-      onStart != null ? onStart!(config) : currentState;
-
-  @override
-  Future<void> stop() async {
-    currentState = const SystemVpnSnapshot(
-      status: SystemVpnStatus.disconnected,
-      profileInstalled: true,
-    );
-  }
-
-  @override
-  Future<void> updateNodes(List<Map<String, String>> nodes) async {}
-
-  @override
-  Future<SystemVpnSnapshot> setExit(String nodeName) async =>
-      onSetExit != null ? onSetExit!(nodeName) : currentState;
-
-  @override
-  Future<void> setRoutePolicy(String policy) async {
-    setRoutePolicyCalls.add(policy);
-    if (onSetRoutePolicy != null) return onSetRoutePolicy!(policy);
-  }
-
-  @override
-  Future<void> setRewriteHosts(List<String> origins) async {}
-
-  @override
-  Future<String?> configureTunnelDebugLog({required bool enabled}) async =>
-      null;
-
-  @override
-  Future<void> clearTunnelDebugLog() async {}
-
-  @override
-  Stream<SystemVpnSnapshot> get stateStream => _controller.stream;
-}
 
 ({
   BrowserProxyState proxyState,
   ExitNetworkCoordinator coordinator,
-  _FakeSystemVpnService vpn,
+  FakeSystemVpnService vpn,
 })
 _createHarness(SystemVpnSnapshot initial) {
   final proxyState = BrowserProxyState();
   final tabState = BrowserTabState();
   final libraryState = BrowserLibraryState();
-  final vpn = _FakeSystemVpnService(initial);
+  final vpn = FakeSystemVpnService(currentState: initial);
   final coordinator = ExitNetworkCoordinator(
     proxyState: proxyState,
     tabState: tabState,
@@ -93,61 +29,6 @@ _createHarness(SystemVpnSnapshot initial) {
     startProxy: () async => testSocksEndpoint,
   );
   return (proxyState: proxyState, coordinator: coordinator, vpn: vpn);
-}
-
-class _FakeSocksProxy implements BrowserSocksProxy {
-  bool running = true;
-  TunnSocksEndpoint? currentEndpoint = testSocksEndpoint;
-  Future<String> Function(String nodeName)? onSetExitAsync;
-  final List<String> exitCalls = <String>[];
-  final List<String> routeCalls = <String>[];
-
-  @override
-  TunnSocksEndpoint? get endpoint => running ? currentEndpoint : null;
-
-  @override
-  bool get isRunning => running;
-
-  @override
-  TunnSocksEndpoint start({
-    required String relay,
-    required String keyPem,
-    String relayHostKey = '',
-    List<SocksNode> nodes = const [],
-  }) {
-    running = true;
-    currentEndpoint ??= testSocksEndpoint;
-    return currentEndpoint!;
-  }
-
-  @override
-  void updateNodes(List<SocksNode> nodes) {}
-
-  @override
-  void setRewriteHosts(List<String> origins) {}
-
-  @override
-  Future<String> setExitAsync(String nodeName) {
-    exitCalls.add(nodeName);
-    if (onSetExitAsync != null) return onSetExitAsync!(nodeName);
-    return Future<String>.value(nodeName.isEmpty ? 'idle' : 'direct-wan');
-  }
-
-  @override
-  void setExitRoute(String route) {
-    routeCalls.add(route);
-  }
-
-  @override
-  TunnSocksEndpoint reset() => currentEndpoint ?? testSocksEndpoint;
-
-  @override
-  Future<TunnSocksEndpoint> resetAsync() async => reset();
-
-  @override
-  void stop() {
-    running = false;
-  }
 }
 
 void main() {
@@ -483,7 +364,7 @@ void main() {
       () {
         fakeAsync((async) {
           // Case 1: Proxy stops/restarts after clearExitSelection before stale RPC completes.
-          final proxy1 = _FakeSocksProxy();
+          final proxy1 = FakeSocksProxy(initialEndpoint: testSocksEndpoint);
           final pendingExit1 = Completer<String>();
           proxy1.onSetExitAsync = (node) => node == 'tokyo'
               ? pendingExit1.future
@@ -502,7 +383,7 @@ void main() {
             coord1.selectExitNode('tokyo').then((value) => firstResult = value),
           );
           async.flushMicrotasks();
-          expect(proxy1.exitCalls, ['tokyo']);
+          expect(proxy1.exitUpdates, ['tokyo']);
 
           // Proxy stopped (e.g. relay/identity changed) + clearExitSelection.
           proxy1.stop();
@@ -524,7 +405,7 @@ void main() {
 
           // Case 2: Proxy stays running on the same endpoint -> late completion
           // triggers reconciliation to clear the live proxy back to "".
-          final proxy2 = _FakeSocksProxy();
+          final proxy2 = FakeSocksProxy(initialEndpoint: testSocksEndpoint);
           final pendingExit2 = Completer<String>();
           proxy2.onSetExitAsync = (node) => node == 'tokyo'
               ? pendingExit2.future
@@ -554,7 +435,7 @@ void main() {
 
           pendingExit2.complete('direct-wan');
           async.flushMicrotasks();
-          expect(proxy2.exitCalls, ['tokyo', '']);
+          expect(proxy2.exitUpdates, ['tokyo', '']);
           expect(proxyState2.exitNodeName, isNull);
           expect(proxyState2.observed.socksActiveExit, isNull);
           expect(proxyState2.exitStatus, BrowserExitStatus.off);
@@ -610,8 +491,8 @@ void main() {
       'hydratePersisted racing with in-flight VPN start respects live intent and syncs hydrated route without clobbering',
       () {
         fakeAsync((async) {
-          final vpn = _FakeSystemVpnService(
-            const SystemVpnSnapshot(
+          final vpn = FakeSystemVpnService(
+            currentState: const SystemVpnSnapshot(
               status: SystemVpnStatus.disconnected,
               profileInstalled: true,
             ),
