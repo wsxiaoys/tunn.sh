@@ -1178,3 +1178,177 @@ func TestExitConnPortHopSilentBlackholeExhaustsWithoutCooldown(t *testing.T) {
 	}
 	pool.assertAllClosed(t)
 }
+
+func TestExitConnFailedPortHopDoesNotImpose60sCooldown(t *testing.T) {
+	t.Parallel()
+
+	t.Run("gate_rejected_hop_retries_in_short_cooldown_not_60s", func(t *testing.T) {
+		t.Parallel()
+		pool := &exitSockPool{}
+		ec, stopSrv := dialTrackedExitDirect(t, "exit-short-fail-cd-12", pool, 2*time.Second)
+		defer stopSrv()
+		defer ec.Close()
+
+		clk := &exitFakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+		stats := &fakeExitStats{rtt: 400 * time.Millisecond, degrade: true}
+		gateCh := make(chan struct{}, 4)
+		exhaustedCh := make(chan struct{}, 2)
+
+		ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
+			EnablePortHop:           true,
+			PortHopInterval:         5 * time.Millisecond,
+			PortHopCooldown:         60 * time.Second,
+			PortHopMaxHops:          2,
+			CloseOnPortHopExhausted: true,
+			OnPortHopExhausted:      func(time.Duration, float64) { exhaustedCh <- struct{}{} },
+			statsFn:                 stats.stats,
+			nowFn:                   clk.Now,
+			portHopGateFn: func(time.Duration, time.Duration, float64) bool {
+				gateCh <- struct{}{}
+				return false
+			},
+		})
+
+		// Hop #1 gate-rejected.
+		select {
+		case <-gateCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for hop #1")
+		}
+		// Wait until StartAutoMigrate finishes processing hop #1 outcome (ticks
+		// resume once inFlight==false and portHopCooldownUntil is armed at t0).
+		ticksAfterHop1 := stats.ticks.Load()
+		eventually(t, 2*time.Second, "post-hop1 ticks", func() bool {
+			return stats.ticks.Load() >= ticksAfterHop1+2
+		})
+
+		// Advance clock by only 4s (<< 60s PortHopCooldown): hop #2 MUST run and exhaust!
+		clk.Advance(defaultPortHopFailCooldown + time.Second)
+		select {
+		case <-gateCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("hop #2 did not retry after short fail cooldown (stalled behind 60s cooldown)")
+		}
+		select {
+		case <-exhaustedCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("OnPortHopExhausted did not fire after hop #2 rejection")
+		}
+		select {
+		case <-ec.Conn.Context().Done():
+		case <-time.After(3 * time.Second):
+			t.Fatal("ExitConn was not closed after exhaustion")
+		}
+	})
+
+	t.Run("transport_error_hop_exhausts_immediately_without_cooldown", func(t *testing.T) {
+		t.Parallel()
+		pool := &exitSockPool{}
+		ec, stopSrv := dialTrackedExitDirect(t, "exit-err-exhaust-1234", pool, 150*time.Millisecond)
+		defer stopSrv()
+		defer ec.Close()
+
+		ec.newSocket = func() (net.PacketConn, error) {
+			return nil, errors.New("simulated bind failure")
+		}
+		stats := &fakeExitStats{rtt: 400 * time.Millisecond, degrade: true}
+		exhaustedCh := make(chan struct{}, 2)
+
+		ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
+			EnablePortHop:           true,
+			PortHopInterval:         5 * time.Millisecond,
+			PortHopCooldown:         60 * time.Second,
+			PortHopMaxHops:          2,
+			CloseOnPortHopExhausted: true,
+			OnPortHopExhausted:      func(time.Duration, float64) { exhaustedCh <- struct{}{} },
+			statsFn:                 stats.stats,
+		})
+
+		select {
+		case <-exhaustedCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("transport-error hop #1 did not exhaust immediately")
+		}
+		select {
+		case <-ec.Conn.Context().Done():
+		case <-time.After(3 * time.Second):
+			t.Fatal("ExitConn was not closed on transport-error hop exhaustion")
+		}
+	})
+}
+
+func TestExitConnPeerRelayReactsImmediatelyToRoamCh(t *testing.T) {
+	t.Parallel()
+	const tok = "exit-pr-roam-tok"
+	targetKey := testHostKey(t)
+	relayPort, _ := startFakeExitGeneveRelay(t, targetKey, tok)
+
+	rt := newNoRelayTransport()
+	rt.RelayStreamFn = func(_ context.Context, _ link.RelayReq, onOffer func(link.RelayOffer) bool) (link.RelayResp, error) {
+		onOffer(link.RelayOffer{
+			Name:          "amp-roam-1",
+			VNI:           650,
+			Token:         "bind-roam-1",
+			TargetHostKey: authKeyLine(t, targetKey),
+			PunchToken:    tok,
+			Amp:           true,
+			Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: relayPort}},
+		})
+		return link.RelayResp{OK: true}, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ec, err := DialExitQUIC(ctx, Config{
+		Target:         "exit-pr-roam.tunn",
+		StunPrimary:    "off",
+		PeerRelayOnly:  true,
+		RelayTransport: rt,
+	})
+	if err != nil {
+		t.Fatalf("DialExitQUIC: %v", err)
+	}
+	defer ec.Close()
+	if ec.PathKind != "peer-relay" {
+		t.Fatalf("PathKind = %q, want peer-relay", ec.PathKind)
+	}
+	if ec.ClosedByRoam() {
+		t.Fatal("ClosedByRoam() = true before roam")
+	}
+
+	roamCh := make(chan link.NetChange, 1)
+	failedCh := make(chan error, 1)
+	var portHopStatsCalled atomic.Int32
+	ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
+		RoamCh:          roamCh,
+		EnablePortHop:   true, // must be ignored on peer-relay
+		PortHopInterval: 5 * time.Millisecond,
+		CloseOnRoamFail: true,
+		OnFailed:        func(err error) { failedCh <- err },
+		statsFn: func() quic.ConnectionStats {
+			portHopStatsCalled.Add(1)
+			return quic.ConnectionStats{}
+		},
+	})
+
+	roamCh <- link.NetChange{Reason: link.NetChangeIface, Fingerprint: "wifi->5g"}
+	select {
+	case err := <-failedCh:
+		if err == nil {
+			t.Fatal("OnFailed got nil error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("peer-relay ExitConn did not trigger OnFailed on RoamCh")
+	}
+	select {
+	case <-ec.Conn.Context().Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("peer-relay ExitConn did not close immediately on RoamCh")
+	}
+	if !ec.ClosedByRoam() {
+		t.Fatal("ClosedByRoam() = false after roam close, want true")
+	}
+	if got := portHopStatsCalled.Load(); got != 0 {
+		t.Fatalf("port-hop statsFn called %d times on peer-relay ExitConn, want 0", got)
+	}
+}

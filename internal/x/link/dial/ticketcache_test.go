@@ -630,7 +630,7 @@ func TestTicketCacheRoundTripIgnoresSessionKey(t *testing.T) {
 func TestTicketCacheCorruptFileDegrades(t *testing.T) {
 	t.Parallel()
 	store := newMemCacheStore()
-	store.setRaw(ticketCacheNamespace, []byte("{not json"))
+	store.SetRaw(ticketCacheNamespace, []byte("{not json"))
 	c := &ticketCache{store: store, key: "k"}
 	if _, ok := c.Get("x"); ok {
 		t.Fatal("a corrupt blob must degrade to a miss, not an error")

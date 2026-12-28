@@ -1866,19 +1866,46 @@ func TestQuicPipeOwnBundleLifecycle(t *testing.T) {
 		t.Fatal("detachBundle returned nil")
 	}
 	qp := &quicPipe{st: st, conn: qconn}
-	qp.ownBundle(b)
+	if !qp.ownBundle(b) {
+		t.Fatal("ownBundle(b) returned false on open quicPipe")
+	}
+	if n := qp.bundleCount(); n != 1 {
+		t.Fatalf("bundleCount = %d, want 1", n)
+	}
+
+	// Attach a second bundle to verify multi-bundle ownership and teardown.
+	extraPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("ListenUDP(extra): %v", err)
+	}
+	extraSock := newTrackingPacketConn(extraPC, false)
+	if !qp.ownBundle(newTransportBundle(nil, extraSock)) {
+		t.Fatal("ownBundle(extra) returned false on open quicPipe")
+	}
+	if n := qp.bundleCount(); n != 2 {
+		t.Fatalf("bundleCount = %d, want 2", n)
+	}
 
 	if probeSock.isClosed() {
 		t.Fatal("probeSock closed prematurely while quicPipe is live")
+	}
+	if extraSock.isClosed() {
+		t.Fatal("extraSock closed prematurely while quicPipe is live")
 	}
 	if b.ctx.Err() != nil {
 		t.Fatalf("bundle ctx canceled prematurely: %v", b.ctx.Err())
 	}
 
-	// Closing qp tears down stream, qconn, and owned bundle.
+	// Closing qp tears down stream, qconn, and all owned bundles.
 	_ = qp.Close()
 	if !probeSock.isClosed() {
 		t.Fatal("probeSock was not closed by quicPipe.Close")
+	}
+	if !extraSock.isClosed() {
+		t.Fatal("extraSock was not closed by quicPipe.Close")
+	}
+	if n := qp.bundleCount(); n != 0 {
+		t.Fatalf("bundleCount after Close = %d, want 0", n)
 	}
 	select {
 	case <-b.closed:
@@ -1891,16 +1918,21 @@ func TestQuicPipeOwnBundleLifecycle(t *testing.T) {
 	// Second Close is idempotent.
 	_ = qp.Close()
 
-	// Attaching a bundle to an already-closed quicPipe closes it immediately.
+	// Attaching a bundle to an already-closed quicPipe returns false and closes it immediately.
 	pc2, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	sock2 := newTrackingPacketConn(pc2, false)
 	b2 := wireUDP(ctx, sock2, nil)
-	qp.ownBundle(b2)
+	if qp.ownBundle(b2) {
+		t.Fatal("ownBundle returned true on closed quicPipe")
+	}
 	if !sock2.isClosed() {
 		t.Fatal("ownBundle on already-closed quicPipe did not close bundle immediately")
+	}
+	if n := qp.bundleCount(); n != 0 {
+		t.Fatalf("bundleCount after late ownBundle = %d, want 0", n)
 	}
 }
 
@@ -2062,4 +2094,107 @@ func TestProbeDowngradePeerRelayDecoupledFromAllowRelayAndPeerRelayWindow(t *tes
 			t.Fatalf("winner = %+v, want amp-slow peer-relay", w)
 		}
 	})
+}
+
+func TestUpgradeLoopDirectHoldAllowsPeerRelayUpgrade(t *testing.T) {
+	t.Parallel()
+	// Live central relay has 150ms one-way delay (300ms RTT), peer-relay is fast loopback.
+	cl, mgr := loopbackResumeClientDelayed(t, 150*time.Millisecond)
+	prNode := startTestNode(t, testHostKey(t), "tok-hold-pr", func(c net.Conn) {
+		_ = mgr.Serve(softClose{c})
+	})
+
+	tr := newPRTransport(link.RelayResp{
+		OK:     true,
+		Relays: []link.RelayOffer{peerRelayOffer("amp-during-hold", "tok-hold-pr", prNode)},
+	}, 0)
+
+	var directLearnCalls atomic.Int32
+	routes := make(chan link.Route, 8)
+	clock := newFakeClock(time.Unix(1_700_000_000, 0))
+	r := newPeerRelayRunner(t, Config{
+		Target:          "x",
+		UpgradeDelay:    10 * time.Millisecond,
+		UpgradeWindow:   2 * time.Second,
+		UpgradeCooldown: 30 * time.Second,
+		OnRoute:         func(rt link.Route) { routes <- rt },
+		learnPeer: func(context.Context) (peer, error) {
+			directLearnCalls.Add(1)
+			return peer{}, errors.New("must not dial direct during directHoldRemaining")
+		},
+	}, tr)
+	r.now = clock.Now
+	r.newTimer = clock.NewTimer
+	r.resumeMode = true
+	r.setPathTier(pathRelay)
+	r.setRouteKind("relay")
+	// Active 30s direct-degrade hold!
+	r.markDirectDegraded(directDegradeInfo{rtt: 600 * time.Millisecond})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.upgradeLoop(ctx, cl)
+	}()
+
+	// Advance just past UpgradeDelay (10ms) — still 29.99s left in directHoldRemaining!
+	clock.WaitForDuration(t, 10*time.Millisecond)
+	clock.Advance(10 * time.Millisecond)
+
+	select {
+	case rt := <-routes:
+		if rt.Kind != "peer-relay" {
+			t.Fatalf("upgraded to %q, want peer-relay during directHoldRemaining", rt.Kind)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("upgradeLoop stalled on central relay during directHoldRemaining instead of upgrading to peer-relay")
+	}
+	if r.currentTier() != pathPeerRelay {
+		t.Fatalf("tier = %v, want pathPeerRelay", r.currentTier())
+	}
+	if got := directLearnCalls.Load(); got != 0 {
+		t.Fatalf("learnPeer called %d times during directHoldRemaining, want 0", got)
+	}
+	cancel()
+	<-done
+}
+
+func TestProbeDowngradePeerRelayNeverCopiesParentSRFLX(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu       sync.Mutex
+		gotCands []link.Candidate
+	)
+	tr := &stubRelayTransport{
+		RelayStreamFn: func(_ context.Context, req link.RelayReq, _ func(link.RelayOffer) bool) (link.RelayResp, error) {
+			mu.Lock()
+			gotCands = append([]link.Candidate(nil), req.Candidates...)
+			mu.Unlock()
+			return link.RelayResp{OK: true}, nil
+		},
+	}
+
+	r := newPeerRelayRunner(t, Config{
+		Target:        "x",
+		StunPrimary:   "off",
+		UpgradeWindow: 500 * time.Millisecond,
+	}, tr)
+	r.srflx = &link.Candidate{Type: "srflx", Host: "198.51.100.42", Port: 54321}
+	r.srflx6 = &link.Candidate{Type: "srflx", Host: "2001:db8::42", Port: 54321}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = r.probeDowngradePeerRelay(ctx)
+
+	mu.Lock()
+	cands := append([]link.Candidate(nil), gotCands...)
+	mu.Unlock()
+	for _, c := range cands {
+		if c.Host == "198.51.100.42" || c.Host == "2001:db8::42" || c.Port == 54321 {
+			t.Fatalf("probeDowngradePeerRelay advertised parent socket srflx candidate %+v on fresh ephemeral socket", c)
+		}
+	}
 }

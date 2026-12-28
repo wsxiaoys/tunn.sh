@@ -1699,3 +1699,83 @@ func TestLocalSecurityMiddlewareSelfTunnHost(t *testing.T) {
 		})
 	}
 }
+
+// startUnifiedDaemonWithRetry launches runUnifiedDaemon in-process and retries
+// up to 5 times when canRetryPort is true and a port bind collision occurs.
+// prepareCfg is called on each attempt with a freshly reserved free port pair.
+func startUnifiedDaemonWithRetry(
+	t *testing.T,
+	canRetryPort bool,
+	prepareCfg func(port int) daemonSupervisorConfig,
+) (panelAddr, sockPath string, cancel context.CancelFunc, done <-chan int) {
+	t.Helper()
+	type readyInfo struct {
+		panel string
+		sock  string
+	}
+	maxAttempts := 1
+	if canRetryPort {
+		maxAttempts = 5
+	}
+	var lastErr string
+	for range maxAttempts {
+		port := testport.FreeTCPPortPair(t)
+		cfg := prepareCfg(port)
+		readyCh := make(chan readyInfo, 1)
+		cfg.OnReady = func(p, s string) {
+			readyCh <- readyInfo{panel: p, sock: s}
+		}
+		logPath := cfg.LogPath
+		if logPath == "" {
+			logPath = daemonLogFilePath()
+		}
+		prevLog, _ := os.ReadFile(logPath)
+		logOffset := len(prevLog)
+
+		ctx, cancelFn := context.WithCancel(context.Background())
+		doneCh := make(chan int, 1)
+		finished := make(chan struct{})
+		var errb strings.Builder
+		go func() {
+			defer close(finished)
+			doneCh <- runUnifiedDaemon(ctx, cfg, &errb)
+		}()
+
+		select {
+		case ri := <-readyCh:
+			t.Cleanup(func() {
+				cancelFn()
+				select {
+				case <-finished:
+				case <-time.After(5 * time.Second):
+				}
+			})
+			return ri.panel, ri.sock, cancelFn, doneCh
+		case code := <-doneCh:
+			cancelFn()
+			<-finished
+			attemptLog := errb.String()
+			if data, err := os.ReadFile(logPath); err == nil {
+				if len(data) >= logOffset {
+					attemptLog += "\n" + string(data[logOffset:])
+				} else {
+					attemptLog += "\n" + string(data)
+				}
+			}
+			lastErr = fmt.Sprintf("exit=%d log=%q", code, attemptLog)
+			if canRetryPort && code == exitErr && testport.IsAddrInUseString(attemptLog) {
+				continue
+			}
+			t.Fatalf("unified daemon exited before ready (%s)", lastErr)
+		case <-time.After(5 * time.Second):
+			cancelFn()
+			select {
+			case <-finished:
+			case <-time.After(2 * time.Second):
+			}
+			t.Fatal("unified daemon did not become ready")
+		}
+	}
+	t.Fatalf("unified daemon failed with bind collision after %d attempts (%s)", maxAttempts, lastErr)
+	return "", "", nil, nil
+}

@@ -1163,3 +1163,232 @@ func TestPeerRelayMultiCandidateSharedVNIDoesNotSelfUnbind(t *testing.T) {
 		}
 	})
 }
+
+func TestPeerRelayInRaceRTTGatingAndRejectionCooldown(t *testing.T) {
+	t.Parallel()
+
+	t.Run("slow_peer_relay_rejected_in_race_lets_faster_offer_win_and_enters_cooldown", func(t *testing.T) {
+		t.Parallel()
+		key := testHostKey(t)
+		hostKeyLine := authKeyLine(t, key)
+		slowSim := startSimV3(t, key, "tok-slow", true, 120*time.Millisecond, 5*time.Second, echoBackend, nil)
+		fastSim := startSimV3(t, key, "tok-fast", true, 2*time.Millisecond, 5*time.Second, echoBackend, nil)
+
+		tr := &stubRelayTransport{
+			RelayStreamFn: func(ctx context.Context, _ link.RelayReq, onOffer func(link.RelayOffer) bool) (link.RelayResp, error) {
+				onOffer(link.RelayOffer{
+					Name:          "r-slow",
+					VNI:           601,
+					Token:         "bind-slow",
+					TargetHostKey: hostKeyLine,
+					PunchToken:    "tok-slow",
+					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: slowSim.Port}},
+				})
+				// Delay fast offer slightly so slow finishes or races concurrently;
+				// in-race RTT gating must reject r-slow (~240ms) vs 50ms relay and
+				// let r-fast (~4ms) win.
+				select {
+				case <-time.After(350 * time.Millisecond):
+				case <-ctx.Done():
+					return link.RelayResp{}, ctx.Err()
+				}
+				onOffer(link.RelayOffer{
+					Name:          "r-fast",
+					VNI:           602,
+					Token:         "bind-fast",
+					TargetHostKey: hostKeyLine,
+					PunchToken:    "tok-fast",
+					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: fastSim.Port}},
+				})
+				return link.RelayResp{OK: true}, nil
+			},
+		}
+
+		clock := newFakeClock(time.Unix(1_700_000_000, 0))
+		r := newPeerRelayRunner(t, Config{
+			Target:        "x",
+			UpgradeWindow: 3 * time.Second,
+			learnPeer:     func(context.Context) (peer, error) { return peer{hostPub: key.Public().(ed25519.PublicKey)}, nil },
+		}, tr)
+		r.now = clock.Now
+		r.setPathTier(pathRelay)
+		r.setRouteKind("relay")
+		r.dialFn = func(ctx context.Context, addr net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+			ga := addr.(geneve.Addr)
+			port := slowSim.Port
+			if ga.VNI == 602 {
+				port = fastSim.Port
+			}
+			return r.quicTransport().Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}, tlsCfg, qc)
+		}
+
+		const curRelayRTT = 50 * time.Millisecond
+		accept := func(w *winner) bool {
+			return r.pathCtrl.canSwitchTo(pathSnapshot{
+				Tier:    tierForKind(w.kind),
+				Kind:    w.kind,
+				RTT:     w.rtt,
+				LossDeg: w.isHandshakeLossy(),
+			}, curRelayRTT, true, r.minDwell(), r.clockNow())
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		w, err := r.probeUpgradeOpts(ctx, true, accept)
+		if err != nil || w == nil {
+			t.Fatalf("probeUpgradeOpts = (%v, %v), want r-fast winner", w, err)
+		}
+		defer w.close()
+		if w.relayName != "r-fast" {
+			t.Fatalf("winner relayName = %q (rtt=%s), want r-fast", w.relayName, w.rtt)
+		}
+		if w.rtt <= 0 {
+			t.Fatalf("winner rtt = %s, want > 0", w.rtt)
+		}
+		if !r.pathCtrl.isPeerRelayRejected("r-slow", clock.Now()) {
+			t.Fatal("r-slow should be recorded in rejected peer-relay cooldown")
+		}
+		skip := r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), clock.Now())
+		if !skip["r-slow"] {
+			t.Fatalf("skippedPeerRelays = %v, want r-slow included", skip)
+		}
+	})
+
+	t.Run("ErrSwapRejected_records_cooldown_excluded_on_next_probe_and_clears_on_roam", func(t *testing.T) {
+		t.Parallel()
+		// Live central relay is fast (loopback ~1ms); peer-relay r-slow2 has
+		// fast QUIC handshake (passes in-race) but slow inner hop (~120ms) so
+		// SwapTransportIf returns resume.ErrSwapRejected.
+		cl, mgr := loopbackResumeClient(t)
+		prNode := startTestNode(t, testHostKey(t), "tok-swap-rej", func(c net.Conn) {
+			_ = mgr.Serve(&slowConn{Conn: c, d: 120 * time.Millisecond})
+		})
+
+		var (
+			mu          sync.Mutex
+			seenExclude [][]string
+			callCount   atomic.Int32
+		)
+		tr := &stubRelayTransport{
+			RelayStreamFn: func(_ context.Context, req link.RelayReq, onOffer func(link.RelayOffer) bool) (link.RelayResp, error) {
+				mu.Lock()
+				seenExclude = append(seenExclude, append([]string(nil), req.Exclude...))
+				mu.Unlock()
+				if callCount.Add(1) == 1 {
+					onOffer(peerRelayOffer("r-swap-rej", "tok-swap-rej", prNode))
+				}
+				return link.RelayResp{OK: true}, nil
+			},
+		}
+
+		clock := newFakeClock(time.Unix(1_700_000_000, 0))
+		r := newPeerRelayRunner(t, Config{
+			Target:          "x",
+			UpgradeDelay:    10 * time.Millisecond,
+			UpgradeWindow:   2 * time.Second,
+			UpgradeCooldown: 30 * time.Second,
+			UpgradeBackoff:  []time.Duration{20 * time.Millisecond},
+			learnPeer:       func(context.Context) (peer, error) { return peer{}, nil },
+		}, tr)
+		r.now = clock.Now
+		r.newTimer = clock.NewTimer
+		r.setPathTier(pathRelay)
+		r.setRouteKind("relay")
+		r.pathCtrl.initFP("wifi-1")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		loopDone := make(chan struct{})
+		go func() {
+			defer close(loopDone)
+			r.upgradeLoop(ctx, cl)
+		}()
+
+		// 1st probe: r-swap-rej rejected by SwapTransportIf -> marked rejected.
+		clock.WaitForDuration(t, 10*time.Millisecond)
+		clock.Advance(10 * time.Millisecond)
+		clock.WaitForDuration(t, 20*time.Millisecond)
+		if !r.pathCtrl.isPeerRelayRejected("r-swap-rej", clock.Now()) {
+			t.Fatal("r-swap-rej was not recorded in rejection cooldown after ErrSwapRejected")
+		}
+
+		// 2nd probe: must send Exclude: ["r-swap-rej"] in RelayReq.
+		clock.Advance(20 * time.Millisecond)
+		eventually(t, 3*time.Second, "second RelayStream call", func() bool {
+			return callCount.Load() >= 2
+		})
+		cancel()
+		<-loopDone
+
+		mu.Lock()
+		secondExcl := seenExclude[1]
+		mu.Unlock()
+		if strings.Join(secondExcl, ",") != "r-swap-rej" {
+			t.Fatalf("2nd RelayReq.Exclude = %v, want [r-swap-rej]", secondExcl)
+		}
+
+		// Roam clears rejection cooldown immediately.
+		r.pathCtrl.onRoamEvent(roamEvent{
+			source: roamSourceNetmon,
+			kind:   link.NetChangeIface,
+			fp:     "cell-1",
+			at:     clock.Now(),
+		}, roamPolicyCfg{migrateCooldown: DefaultActiveMigrateCooldown, upgradeCooldown: DefaultUpgradeCooldown})
+		if r.pathCtrl.isPeerRelayRejected("r-swap-rej", clock.Now()) {
+			t.Fatal("rejection cooldown should clear on roam epoch change")
+		}
+	})
+}
+
+// TestDialPeerRelayWinnerReportsQUICRTTNotSlowHandshake proves that a
+// peer-relay winner populates winner.rtt from QUIC 1-RTT stats (excluding
+// pre-handshake Geneve bind / relay-side pairing latency) so in-race RTT
+// gating evaluates the path latency rather than slow setup overhead.
+func TestDialPeerRelayWinnerReportsQUICRTTNotSlowHandshake(t *testing.T) {
+	t.Parallel()
+	const d = 15 * time.Millisecond
+
+	key := testHostKey(t)
+	pub := key.Public().(ed25519.PublicKey)
+	sim := startSimV3(t, key, "tok-pr", true, d, 5*time.Second, echoBackend, nil)
+	r := newProbeRunner(t, d)
+	cand := link.Candidate{Type: "host", Host: "127.0.0.1", Port: sim.Port}
+
+	// Measure the harness's steady 1-RTT path latency before injecting the
+	// slow handshake so both durations are verified distinct even under
+	// parallel -race CPU contention.
+	dw, _ := probeOnce(t, r, cand, "direct", "tok-pr", pinTLSDirect(pub, "tok-pr", 0))
+	steady := dw.rtt
+	_ = dw.rw.Close()
+	if steady <= 0 {
+		t.Fatalf("steady RTT = %v, want > 0", steady)
+	}
+	slowHandshake := max(300*time.Millisecond, 5*steady)
+
+	simAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: sim.Port}
+	r.dialFn = func(ctx context.Context, _ net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+		timer := time.NewTimer(slowHandshake)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return r.quicTransport().Dial(ctx, simAddr, tlsCfg, qc)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	w, err := r.dialPeerRelayWinner(ctx, "relay-1", false, cand, 100, "", pinTLSDirect(pub, "tok-pr", 0), nil, false, nil)
+	if err != nil {
+		t.Fatalf("dialPeerRelayWinner: %v", err)
+	}
+	if w == nil {
+		t.Fatal("dialPeerRelayWinner returned nil winner with nil error")
+	}
+	defer func() { _ = w.rw.Close() }()
+
+	if w.rtt <= 0 || w.rtt >= slowHandshake {
+		t.Fatalf("peer-relay winner rtt = %v; want > 0 and < slowHandshake (%v) (steady path RTT = %v)", w.rtt, slowHandshake, steady)
+	}
+}

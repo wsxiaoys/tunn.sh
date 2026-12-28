@@ -29,21 +29,24 @@ type (
 	stubRelayTransport = linktest.StubRelayTransport
 	halfClosePipe      = linktest.HalfClosePipe
 	nopDuplex          = linktest.NopDuplex
+	memCacheStore      = linktest.MemCacheStore
 )
 
 var (
-	eventually           = linktest.Eventually
-	newFakeClock         = linktest.NewFakeClock
-	testHostKey          = linktest.TestHostKey
-	authKeyLine          = linktest.AuthKeyLine
-	selfSignedCert       = linktest.SelfSignedCert
-	echoBackend          = linktest.EchoBackend
-	startTestNode        = linktest.StartTestNode
-	startSim             = linktest.StartSim
-	startSimV3           = linktest.StartSimV3
-	newDelayPC           = linktest.NewDelayPacketConn
-	hasALPN3             = linktest.HasALPN3
-	startFakeGeneveRelay = linktest.StartFakeGeneveRelay
+	eventually               = linktest.Eventually
+	newFakeClock             = linktest.NewFakeClock
+	testHostKey              = linktest.TestHostKey
+	authKeyLine              = linktest.AuthKeyLine
+	selfSignedCert           = linktest.SelfSignedCert
+	echoBackend              = linktest.EchoBackend
+	startTestNode            = linktest.StartTestNode
+	startSim                 = linktest.StartSim
+	startSimV3               = linktest.StartSimV3
+	newDelayPC               = linktest.NewDelayPacketConn
+	hasALPN3                 = linktest.HasALPN3
+	startFakeGeneveRelay     = linktest.StartFakeGeneveRelay
+	startFakeExitGeneveRelay = linktest.StartFakeExitGeneveRelay
+	newMemCacheStore         = linktest.NewMemCacheStore
 )
 
 // fakeRelayTransport is an in-process pure-Go RelayTransport for unit tests:

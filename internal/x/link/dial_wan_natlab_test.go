@@ -16,44 +16,7 @@ import (
 	"tunn.sh/internal/x/testing/natlab"
 )
 
-type natlabMemCacheStore struct {
-	mu   sync.Mutex
-	data map[string][]byte
-}
-
-func newNatlabMemCacheStore() *natlabMemCacheStore {
-	return &natlabMemCacheStore{data: make(map[string][]byte)}
-}
-
-func (s *natlabMemCacheStore) Load(ns string) ([]byte, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	b, ok := s.data[ns]
-	if !ok {
-		return nil, nil
-	}
-	return append([]byte(nil), b...), nil
-}
-
-func (s *natlabMemCacheStore) Update(ns string, fn func([]byte) ([]byte, error)) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var cur []byte
-	if b, ok := s.data[ns]; ok {
-		cur = append([]byte(nil), b...)
-	}
-	next, err := fn(cur)
-	if err != nil {
-		return err
-	}
-	if next == nil {
-		return nil
-	}
-	s.data[ns] = append([]byte(nil), next...)
-	return nil
-}
-
-func waitNatlabTicket(t *testing.T, cache *natlabMemCacheStore) {
+func waitNatlabTicket(t *testing.T, cache *linktest.MemCacheStore) {
 	t.Helper()
 	deadline := time.NewTimer(3 * time.Second)
 	defer deadline.Stop()
@@ -115,7 +78,7 @@ func TestDialWarmWANNatlab(t *testing.T) {
 		calleeEP.SetImpairment(natlab.Impairment{Latency: 15 * time.Millisecond})
 
 		ln, _ := startNatlabListener(t, calleeEP)
-		cache := newNatlabMemCacheStore()
+		cache := linktest.NewMemCacheStore()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -238,7 +201,7 @@ func TestDialWarmWANNatlab(t *testing.T) {
 		calleeEP.SetImpairment(natlab.Impairment{Latency: 15 * time.Millisecond})
 
 		ln, _ := startNatlabListener(t, calleeEP)
-		cache := newNatlabMemCacheStore()
+		cache := linktest.NewMemCacheStore()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()

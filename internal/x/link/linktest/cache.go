@@ -1,18 +1,19 @@
-package dial
+package linktest
 
 import "sync"
 
-// memCacheStore is an in-memory link.CacheStore for dial unit tests.
-type memCacheStore struct {
+// MemCacheStore is an in-memory link.CacheStore for unit and natlab tests.
+type MemCacheStore struct {
 	mu   sync.Mutex
 	data map[string][]byte
 }
 
-func newMemCacheStore() *memCacheStore {
-	return &memCacheStore{data: make(map[string][]byte)}
+// NewMemCacheStore creates an empty in-memory CacheStore.
+func NewMemCacheStore() *MemCacheStore {
+	return &MemCacheStore{data: make(map[string][]byte)}
 }
 
-func (m *memCacheStore) Load(namespace string) ([]byte, error) {
+func (m *MemCacheStore) Load(namespace string) ([]byte, error) {
 	if m == nil {
 		return nil, nil
 	}
@@ -27,7 +28,7 @@ func (m *memCacheStore) Load(namespace string) ([]byte, error) {
 	return cp, nil
 }
 
-func (m *memCacheStore) Update(namespace string, fn func(cur []byte) ([]byte, error)) error {
+func (m *MemCacheStore) Update(namespace string, fn func(cur []byte) ([]byte, error)) error {
 	if m == nil {
 		return nil
 	}
@@ -51,7 +52,9 @@ func (m *memCacheStore) Update(namespace string, fn func(cur []byte) ([]byte, er
 	return nil
 }
 
-func (m *memCacheStore) setRaw(namespace string, b []byte) {
+// SetRaw writes raw bytes directly to a cache namespace (e.g. to seed fixtures
+// or test corrupt-JSON recovery).
+func (m *MemCacheStore) SetRaw(namespace string, b []byte) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.data == nil {

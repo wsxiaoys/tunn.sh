@@ -8,10 +8,13 @@ import (
 	"fmt"
 	"github.com/quic-go/quic-go"
 	"io"
+	"log"
 	"net"
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -471,4 +474,201 @@ func TestCandidatePartitionPublicHostAndV6Srflx(t *testing.T) {
 	if len(wp) != 1 || wp[0].Host != "198.51.100.2" {
 		t.Fatalf("wanPunchCandidates = %+v, want 198.51.100.2 srflx", wp)
 	}
+}
+
+func TestStageWindowsExitImmediatelyWhenAllProbesFail(t *testing.T) {
+	t.Parallel()
+
+	t.Run("headStart_exits_on_all_lan_fail", func(t *testing.T) {
+		t.Parallel()
+		r := &runner{
+			cfg:  Config{Target: "x", Log: io.Discard, HeadStart: 5 * time.Second, DisablePeerRelay: true},
+			tlsx: &tls.Config{},
+			dialFn: func(context.Context, net.Addr, *tls.Config, *quic.Config) (*quic.Conn, error) {
+				return nil, errors.New("fast fail")
+			},
+		}
+		relayStarted := make(chan time.Duration, 1)
+		start := time.Now()
+		r.cfg.startRelayFn = func(_ context.Context, ch chan<- *winner) {
+			relayStarted <- time.Since(start)
+			ch <- &winner{kind: "relay", rw: nopDuplex{}}
+		}
+		p := peer{cands: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: 9}}}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		w, err := r.race(ctx, p)
+		if err != nil || w == nil || w.kind != "relay" {
+			t.Fatalf("race = (%+v, %v), want relay", w, err)
+		}
+		if d := <-relayStarted; d >= 500*time.Millisecond {
+			t.Fatalf("relay started after %s; headStart (5s) should exit immediately when all LAN probes fail", d)
+		}
+	})
+
+	t.Run("wanWindow_exits_on_all_wan_fail", func(t *testing.T) {
+		t.Parallel()
+		r := &runner{
+			cfg:  Config{Target: "x", Log: io.Discard, HeadStart: 10 * time.Millisecond, WanWindow: 5 * time.Second, DisablePeerRelay: true},
+			tlsx: &tls.Config{},
+			dialFn: func(context.Context, net.Addr, *tls.Config, *quic.Config) (*quic.Conn, error) {
+				return nil, errors.New("fast fail")
+			},
+		}
+		relayStarted := make(chan time.Duration, 1)
+		start := time.Now()
+		r.cfg.startRelayFn = func(_ context.Context, ch chan<- *winner) {
+			relayStarted <- time.Since(start)
+			ch <- &winner{kind: "relay", rw: nopDuplex{}}
+		}
+		p := peer{wan: true, cands: []link.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		w, err := r.race(ctx, p)
+		if err != nil || w == nil || w.kind != "relay" {
+			t.Fatalf("race = (%+v, %v), want relay", w, err)
+		}
+		if d := <-relayStarted; d >= 500*time.Millisecond {
+			t.Fatalf("relay started after %s; wanWindow (5s) should exit immediately when all WAN probes fail", d)
+		}
+	})
+
+	t.Run("holdPeerRelay_exits_on_all_peer_relay_fail", func(t *testing.T) {
+		t.Parallel()
+		key := testHostKey(t)
+		tr := &stubRelayTransport{
+			RelayStreamFn: func(_ context.Context, _ link.RelayReq, onOffer func(link.RelayOffer) bool) (link.RelayResp, error) {
+				onOffer(link.RelayOffer{
+					Name:          "r-fail",
+					VNI:           520,
+					Token:         "bind-fail",
+					TargetHostKey: authKeyLine(t, key),
+					PunchToken:    "tok-fail",
+					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: 9}},
+				})
+				return link.RelayResp{OK: true}, nil
+			},
+		}
+		r := newPeerRelayRunner(t, Config{
+			Target:          "x",
+			HeadStart:       10 * time.Millisecond,
+			PeerRelayWindow: 5 * time.Second,
+		}, tr)
+		r.dialFn = func(context.Context, net.Addr, *tls.Config, *quic.Config) (*quic.Conn, error) {
+			return nil, errors.New("fast peer-relay fail")
+		}
+		relayStarted := make(chan time.Duration, 1)
+		start := time.Now()
+		r.cfg.startRelayFn = func(_ context.Context, ch chan<- *winner) {
+			relayStarted <- time.Since(start)
+			ch <- &winner{kind: "relay", rw: nopDuplex{}}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		w, err := r.race(ctx, peer{})
+		if err != nil || w == nil || w.kind != "relay" {
+			t.Fatalf("race = (%+v, %v), want relay", w, err)
+		}
+		if d := <-relayStarted; d >= 500*time.Millisecond {
+			t.Fatalf("relay started after %s; holdPeerRelay (5s) should exit immediately when all peer-relay probes fail", d)
+		}
+	})
+}
+
+func TestQuietStdLog(t *testing.T) {
+	prev := log.Writer()
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	var debugOnce sync.Once
+	quietStdLog(&debugOnce, true)
+	if log.Writer() != &buf {
+		t.Fatalf("debug=true overwrote log.Writer()")
+	}
+
+	var quietOnce sync.Once
+	quietStdLog(&quietOnce, false)
+	if log.Writer() != io.Discard {
+		t.Fatalf("debug=false log.Writer() = %v, want io.Discard", log.Writer())
+	}
+
+	// Second call on the same sync.Once does not clobber a later SetOutput.
+	log.SetOutput(&buf)
+	quietStdLog(&quietOnce, false)
+	if log.Writer() != &buf {
+		t.Fatalf("second quietStdLog call overwrote log.Writer()")
+	}
+}
+
+func TestSocketControlInvokedAndNilNoOp(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil is no-op", func(t *testing.T) {
+		var u udpTransport
+		pc, err := u.bind()
+		if err != nil {
+			t.Fatalf("bind with nil SocketControl: %v", err)
+		}
+		_ = pc.Close()
+
+		e := &ExitConn{}
+		pc2, err := e.bindSocket()
+		if err != nil {
+			t.Fatalf("ExitConn.bindSocket with nil SocketControl: %v", err)
+		}
+		_ = pc2.Close()
+	})
+
+	t.Run("invoked on udpTransport and ExitConn and Prober", func(t *testing.T) {
+		var calls atomic.Int32
+		ctrl := func(network, address string, c syscall.RawConn) error {
+			calls.Add(1)
+			if c == nil {
+				return errors.New("nil RawConn")
+			}
+			return nil
+		}
+
+		u := udpTransport{socketControl: ctrl}
+		pc, err := u.bind()
+		if err != nil {
+			t.Fatalf("udpTransport.bind: %v", err)
+		}
+		_ = pc.Close()
+
+		e := &ExitConn{socketControl: ctrl}
+		pc2, err := e.bindSocket()
+		if err != nil {
+			t.Fatalf("ExitConn.bindSocket: %v", err)
+		}
+		_ = pc2.Close()
+
+		p := NewProber(ProberConfig{SocketControl: ctrl})
+		if err := p.Init(context.Background()); err != nil {
+			t.Fatalf("Prober.Init: %v", err)
+		}
+		p.Close()
+
+		if got := calls.Load(); got != 3 {
+			t.Fatalf("SocketControl calls = %d, want 3", got)
+		}
+	})
+
+	t.Run("error propagates", func(t *testing.T) {
+		wantErr := errors.New("protect failed")
+		u := udpTransport{
+			socketControl: func(network, address string, c syscall.RawConn) error {
+				return wantErr
+			},
+		}
+		pc, err := u.bind()
+		if err == nil {
+			_ = pc.Close()
+			t.Fatal("expected error from SocketControl, got nil")
+		}
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("got error %v, want %v", err, wantErr)
+		}
+	})
 }

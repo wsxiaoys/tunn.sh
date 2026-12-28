@@ -21,6 +21,7 @@ import (
 	"github.com/hashicorp/yamux"
 	gossh "golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/diag"
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
@@ -1194,5 +1195,21 @@ func TestWaitForNodeAttachWakesOnlyForTargetNode(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("waitForNodeAttach did not wake when target node attached")
+	}
+}
+
+func TestClientSignalTimeoutsOutlastServerWakeTimeout(t *testing.T) {
+	cases := []struct {
+		name    string
+		timeout time.Duration
+	}{
+		{"link.PunchTimeout", link.PunchTimeout},
+		{"link.RelaySignalTimeout", link.RelaySignalTimeout},
+		{"diag.ResolveTimeout", diag.ResolveTimeout},
+	}
+	for _, tc := range cases {
+		if tc.timeout <= defaultWakeTimeout {
+			t.Errorf("%s=%v <= defaultWakeTimeout=%v: client signal budget aborts a cold wake", tc.name, tc.timeout, defaultWakeTimeout)
+		}
 	}
 }
