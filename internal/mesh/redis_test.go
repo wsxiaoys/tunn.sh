@@ -1101,6 +1101,61 @@ func TestRedisRefreshPreservesConcurrentPutAndPrunesStale(t *testing.T) {
 	}
 }
 
+// TestRedisRefreshDoesNotResurrectConcurrentRemove verifies that when a node
+// disconnects (remove()) between refresh()'s snapshot of d.held and its Redis
+// pipeline, refresh() rolls back any resurrected lease for that epoch and
+// prunes the node from tunn:edge:<id>:nodes instead of leaving a 30s zombie
+// lease, while leaving any newer re-registration untouched.
+func TestRedisRefreshDoesNotResurrectConcurrentRemove(t *testing.T) {
+	t.Parallel()
+	f := newRedisFleet(t)
+	a := f.edge(t, "a")
+	dir := a.nodes.(*redisDirectory)
+
+	keyA := newKey(t)
+	keyB := newKey(t)
+	if _, err := a.AddNode(f.room, keyA, "node-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.AddNode(f.room, keyB, "node-b"); err != nil {
+		t.Fatal(err)
+	}
+
+	nodeA := &Node{Room: f.room, Key: keyA, Kinds: []string{proto.StreamSSH}}
+	nodeB1 := &Node{Room: f.room, Key: keyB, Kinds: []string{proto.StreamSSH}}
+	dir.put(nodeA)
+	dir.put(nodeB1)
+	edgeNodesKey := redisEdgeNodesKey("a")
+
+	// Simulate nodeA disconnecting and nodeB reconnecting with a newer epoch
+	// right after refresh() snapshots d.held and before its pipeline executes.
+	var once sync.Once
+	dir.beforeRefreshTx = func() {
+		once.Do(func() {
+			dir.remove(nodeA)
+			dir.put(&Node{Room: f.room, Key: keyB, Kinds: []string{proto.StreamSSH}})
+		})
+	}
+	defer func() { dir.beforeRefreshTx = nil }()
+
+	if !dir.refresh() {
+		t.Fatal("refresh() returned false; want true")
+	}
+
+	if f.mr.Exists(redisNodeKey(keyA)) {
+		t.Fatal("refresh() resurrected lease for concurrently removed nodeA")
+	}
+	if ok, _ := f.mr.SIsMember(edgeNodesKey, keyA); ok {
+		t.Fatal("concurrently removed nodeA remained in edge node set after refresh")
+	}
+	if !f.mr.Exists(redisNodeKey(keyB)) {
+		t.Fatal("refresh() rollback deleted newer registration lease for nodeB")
+	}
+	if ok, _ := f.mr.SIsMember(edgeNodesKey, keyB); !ok {
+		t.Fatal("newer registration nodeB missing from edge node set after refresh")
+	}
+}
+
 type staleRoomStore struct {
 	store.Store
 	roomFn func(string) (store.Room, bool, error)

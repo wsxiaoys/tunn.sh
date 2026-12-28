@@ -94,6 +94,34 @@ func newStaleLeaseFixture(t *testing.T, upstreamName string, handler http.Handle
 // restores the captured lease into miniredis. Afterward, f.a resolves nodeKey as
 // a remote target on f.b, while f.b does not hold it and answers ResultOffline
 // to inter-edge splices.
+// perturbStaleLeaseEpoch flips the last hex digit of a captured lease's random
+// epoch suffix while keeping its timestamp prefix intact. Any subsequent real
+// attach still gets a strictly newer UnixNano epoch, while an async startup
+// refresh rollback for the temp node's original epoch cannot delete the
+// synthetic stale lease restored into miniredis.
+func perturbStaleLeaseEpoch(raw string) string {
+	var m map[string]any
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		return raw
+	}
+	ep, ok := m["epoch"].(string)
+	if !ok || len(ep) == 0 {
+		return raw
+	}
+	last := ep[len(ep)-1]
+	if last == '0' {
+		last = '1'
+	} else {
+		last = '0'
+	}
+	m["epoch"] = ep[:len(ep)-1] + string(last)
+	b, err := json.Marshal(m)
+	if err != nil {
+		return raw
+	}
+	return string(b)
+}
+
 func (f *staleLeaseFixture) plantStaleLease(t *testing.T, nodeKey string, streams []string) {
 	t.Helper()
 	sess, err := connectNodeErr(f.b, nodeKey, proto.Msg{
@@ -116,7 +144,7 @@ func (f *staleLeaseFixture) plantStaleLease(t *testing.T, nodeKey string, stream
 	waitFor(t, "b drops temp node and lease", func() bool {
 		return f.b.Mesh.HeldNodes() == 0 && !f.mr.Exists(leaseKey)
 	})
-	if err := f.mr.Set(leaseKey, raw); err != nil {
+	if err := f.mr.Set(leaseKey, perturbStaleLeaseEpoch(raw)); err != nil {
 		t.Fatalf("restore stale lease: %v", err)
 	}
 	f.mr.SetTTL(leaseKey, time.Minute)
@@ -420,7 +448,7 @@ func plantStaleLeaseOn(t *testing.T, mr *miniredis.Miniredis, target *Server, no
 	waitFor(t, "target drops temp node and lease", func() bool {
 		return target.Mesh.HeldNodes() == 0 && !mr.Exists(leaseKey)
 	})
-	if err := mr.Set(leaseKey, raw); err != nil {
+	if err := mr.Set(leaseKey, perturbStaleLeaseEpoch(raw)); err != nil {
 		t.Fatalf("restore stale lease: %v", err)
 	}
 	mr.SetTTL(leaseKey, time.Minute)
