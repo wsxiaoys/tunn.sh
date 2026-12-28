@@ -1,10 +1,8 @@
 import 'dart:async';
-import 'dart:math' as math;
-import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart';
+import 'package:tunn_app/core/presentation/capture_repaint_boundary.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_models.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
@@ -162,41 +160,7 @@ class FeedbackScreenshotHostState extends State<FeedbackScreenshotHost>
     if (widget.captureOverride != null) {
       return widget.captureOverride!();
     }
-    final boundaryContext = _boundaryKey.currentContext;
-    if (boundaryContext == null) return null;
-    final renderObject = boundaryContext.findRenderObject();
-    if (renderObject is! RenderRepaintBoundary) return null;
-    if (!renderObject.hasSize || renderObject.size.isEmpty) return null;
-
-    if (renderObject.debugNeedsPaint) {
-      await WidgetsBinding.instance.endOfFrame;
-      if (!mounted) return null;
-    }
-
-    const maxBytes = 2 * 1024 * 1024;
-    final devicePixelRatio = MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0;
-    final initialRatio = math.min(math.max(devicePixelRatio, 1.0), 2.0);
-    try {
-      Future<Uint8List?> renderAt(double ratio) async {
-        final image = await renderObject.toImage(pixelRatio: ratio);
-        try {
-          final byteData = await image.toByteData(
-            format: ui.ImageByteFormat.png,
-          );
-          return byteData?.buffer.asUint8List();
-        } finally {
-          image.dispose();
-        }
-      }
-
-      final bytes = await renderAt(initialRatio);
-      if (bytes != null && bytes.length > maxBytes && initialRatio > 1.0) {
-        return await renderAt(1.0);
-      }
-      return bytes;
-    } catch (_) {
-      return null;
-    }
+    return captureRepaintBoundaryPng(_boundaryKey, context: context);
   }
 
   /// Opens the feedback sheet with any [initialScreenshots], or empty when

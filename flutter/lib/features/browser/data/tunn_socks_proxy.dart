@@ -1,7 +1,10 @@
 import 'dart:convert';
 
 import 'package:tunn_app/core/app_failure.dart';
-import 'package:tunn_app/core/native/tunn_socks_library.dart';
+import 'package:tunn_app/core/native/ffi_json_envelope.dart';
+import 'package:tunn_app/core/native/tunn_ffi_isolate_ops.dart'
+    show isolateSocksReset, isolateSocksSetExit;
+import 'package:tunn_app/core/native/tunn_socks_backend.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 
 export 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
@@ -18,19 +21,11 @@ String encodeSocksNodes(List<SocksNode> nodes) =>
 ///
 /// Returns the endpoint, or throws [AppFailure] with the bridge's error.
 TunnSocksEndpoint parseTunnSocksStart(String json) {
-  final Object? decoded;
-  try {
-    decoded = jsonDecode(json);
-  } on FormatException {
-    throw const AppFailure('The tunn socks bridge returned an invalid reply.');
-  }
-  if (decoded is! Map) {
-    throw const AppFailure('The tunn socks bridge returned an invalid reply.');
-  }
-  final error = decoded['error'];
-  if (error is String && error.isNotEmpty) {
-    throw AppFailure('Could not start the tunn.sh SOCKS proxy.', error);
-  }
+  final decoded = decodeFfiJsonEnvelope(
+    json,
+    invalidMessage: 'The tunn socks bridge returned an invalid reply.',
+    errorMessage: 'Could not start the tunn.sh SOCKS proxy.',
+  );
   final addr = decoded['addr'];
   if (addr is! String || addr.isEmpty) {
     throw const AppFailure('The tunn socks bridge returned no proxy address.');
@@ -97,25 +92,13 @@ String parseTunnSocksSetExitRoute(String json) {
 
 /// Decodes a `{"ok":true[,"addr":"..."]}` reply, throwing [AppFailure] on a
 /// bridge error or a malformed/missing confirmation.
-Map<Object?, Object?> _decodeAck(String json) {
-  final Object? decoded;
-  try {
-    decoded = jsonDecode(json);
-  } on FormatException {
-    throw const AppFailure('The tunn socks bridge returned an invalid reply.');
-  }
-  if (decoded is! Map) {
-    throw const AppFailure('The tunn socks bridge returned an invalid reply.');
-  }
-  final error = decoded['error'];
-  if (error is String && error.isNotEmpty) {
-    throw AppFailure('The tunn.sh SOCKS proxy refused the request.', error);
-  }
-  if (decoded['ok'] != true) {
-    throw const AppFailure('The tunn.sh SOCKS proxy returned no confirmation.');
-  }
-  return Map<Object?, Object?>.from(decoded);
-}
+Map<String, Object?> _decodeAck(String json) => decodeFfiJsonEnvelope(
+  json,
+  invalidMessage: 'The tunn socks bridge returned an invalid reply.',
+  errorMessage: 'The tunn.sh SOCKS proxy refused the request.',
+  requireOk: true,
+  missingOkMessage: 'The tunn.sh SOCKS proxy returned no confirmation.',
+);
 
 /// Runs `tunn_socks_reset` for [addr] asynchronously (off the UI isolate in
 /// production, or via an injectable fake in tests).

@@ -45,7 +45,6 @@ class TerminalDiffView extends StatefulWidget {
     this.linkReconnecting = false,
     this.initialScrollOffset = 0,
     this.initialComments = const <TerminalInlineComment>[],
-    this.initialInlineDraft,
     this.initialCommentsTrayOpen = false,
     this.onSendComments,
     this.onCommentsChanged,
@@ -111,9 +110,6 @@ class TerminalDiffView extends StatefulWidget {
 
   /// Initial queued inline comments (e.g. restored from a floating window).
   final List<TerminalInlineComment> initialComments;
-
-  /// Optional initial inline comment draft to open immediately.
-  final TerminalInlineCommentDraft? initialInlineDraft;
 
   /// Optional initial open state for the comments review tray.
   final bool initialCommentsTrayOpen;
@@ -228,7 +224,6 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
     super.initState();
     _commentsController = TerminalInlineCommentsController(
       initialComments: widget.initialComments,
-      initialDraft: widget.initialInlineDraft,
       initialTrayOpen: widget.initialCommentsTrayOpen,
       onCommentsChanged: (comments) => widget.onCommentsChanged?.call(comments),
     );
@@ -271,46 +266,6 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
     _commentsController.dispose();
     _scrollController.dispose();
     super.dispose();
-  }
-
-  void _commitDraft({bool sendImmediately = false}) {
-    final result = _commentsController.commitDraft(
-      sendImmediately: sendImmediately,
-    );
-    final toSend = result.queuedPayloadToSend;
-    if (toSend != null) {
-      unawaited(_dispatchSendComments(toSend));
-    }
-  }
-
-  void _sendQueuedComments() {
-    final comments = _commentsController.comments;
-    if (comments.isEmpty || _commentsController.sending) {
-      return;
-    }
-    unawaited(_dispatchSendComments(comments));
-  }
-
-  Future<void> _dispatchSendComments(
-    List<TerminalInlineComment> payload,
-  ) async {
-    final callback = widget.onSendComments;
-    if (callback == null) {
-      return;
-    }
-    await _commentsController.sendQueued(
-      payload: payload,
-      onSend: (items, summary) {
-        final prompt = formatTerminalViewerCommentsPrompt(
-          displayPath: _displayPath,
-          comments: items,
-          isDiff: true,
-          staged: widget.staged,
-          summary: summary,
-        );
-        return callback(prompt, items.length);
-      },
-    );
   }
 
   void _handleTapDiffLine(ParsedDiffLine line) {
@@ -371,86 +326,33 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
     final brightness = widget.brightness;
     final foreground = palette.foregroundFor(brightness);
     final text = widget.text;
-    final comments = _commentsController.comments;
-    final activeDraft = _commentsController.activeDraft;
-    final showTray = _commentsController.showTray;
-
     return Material(
       color: palette.panelFor(brightness),
       child: SafeArea(
         child: Column(
           children: [
-            Container(
-              padding: const EdgeInsets.fromLTRB(4, 6, 4, 6),
-              decoration: BoxDecoration(
-                border: Border(
-                  bottom: BorderSide(color: palette.hairlineFor(brightness)),
-                ),
-              ),
-              child: Row(
-                children: [
-                  IconButton(
-                    tooltip: 'Back',
-                    color: foreground,
-                    visualDensity: VisualDensity.compact,
-                    icon: const Icon(Icons.arrow_back_rounded),
-                    onPressed: widget.onBack,
-                  ),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          widget.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: foreground,
-                            fontWeight: FontWeight.w700,
-                            fontSize: 14,
-                          ),
+            TerminalViewerHeader(
+              name: widget.name,
+              subtitle: widget.subtitle,
+              palette: palette,
+              brightness: brightness,
+              onBack: widget.onBack,
+              onInsert: () => widget.onInsert(widget.path),
+              minimizeButtonKey: const ValueKey('terminal-diff-viewer-minimize'),
+              onMinimize: widget.onMinimize == null
+                  ? null
+                  : () {
+                      final offset = _scrollController.hasClients
+                          ? _scrollController.offset
+                          : widget.initialScrollOffset;
+                      widget.onMinimize!(
+                        TerminalDiffViewerSnapshot(
+                          scrollOffset: offset,
+                          cachedText: widget.text,
+                          comments: _commentsController.comments,
                         ),
-                        Text(
-                          widget.subtitle,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: palette.mutedForegroundFor(brightness),
-                            fontSize: 11,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  if (widget.onMinimize != null)
-                    IconButton(
-                      key: const ValueKey('terminal-diff-viewer-minimize'),
-                      tooltip: 'Float window',
-                      color: foreground,
-                      visualDensity: VisualDensity.compact,
-                      icon: const Icon(Icons.picture_in_picture_alt_rounded),
-                      onPressed: () {
-                        final offset = _scrollController.hasClients
-                            ? _scrollController.offset
-                            : widget.initialScrollOffset;
-                        widget.onMinimize!(
-                          TerminalDiffViewerSnapshot(
-                            scrollOffset: offset,
-                            cachedText: widget.text,
-                            comments: comments,
-                          ),
-                        );
-                      },
-                    ),
-                  IconButton(
-                    tooltip: 'Insert path',
-                    color: foreground,
-                    visualDensity: VisualDensity.compact,
-                    icon: const Icon(Icons.input_rounded),
-                    onPressed: () => widget.onInsert(widget.path),
-                  ),
-                ],
-              ),
+                      );
+                    },
             ),
             Expanded(
               child: Stack(
@@ -472,27 +374,15 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
                     )
                   else
                     _diffBody(foreground),
-                  ...buildTerminalInlineCommentsOverlayLayers(
+                  ...buildTerminalViewerInlineCommentsOverlays(
                     context: context,
-                    comments: comments,
-                    activeDraft: activeDraft,
-                    showTray: showTray,
-                    sending: _commentsController.sending,
+                    controller: _commentsController,
                     palette: palette,
                     brightness: brightness,
-                    commentController: _commentsController.commentController,
-                    summaryController: _commentsController.summaryController,
-                    showTrayTrigger: true,
-                    onOpenTray: _commentsController.openTray,
-                    onCloseTray: _commentsController.closeTray,
-                    onRemoveComment: _commentsController.removeComment,
-                    onEditComment: _commentsController.editComment,
-                    onClearAll: _commentsController.clearAll,
-                    onSendComments: _sendQueuedComments,
-                    onCancelDraft: _commentsController.cancelDraft,
-                    onSaveComment: _commitDraft,
-                    onSendDraftToAgent: () =>
-                        _commitDraft(sendImmediately: true),
+                    displayPath: _displayPath,
+                    onSendComments: widget.onSendComments,
+                    isDiff: true,
+                    staged: widget.staged,
                     keys: const TerminalInlineCommentsOverlayKeys(
                       trayTriggerKey: TerminalDiffView.commentsTrayTriggerKey,
                       trayKey: TerminalDiffView.commentsTrayKey,

@@ -40,22 +40,6 @@ final _urlPattern = RegExp(r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%\-]+");
 /// has to reach it through the node's room hostname instead.
 const _loopbackHosts = {'localhost', '127.0.0.1', '0.0.0.0', '::1'};
 
-/// Returns the `http://` / `https://` URL printed under [offset], or null when
-/// the tapped cell is not part of one.
-///
-/// File paths and OSC 8 `file://` links are intentionally excluded here; use
-/// [extractTerminalTapTargetAt] to extract both URLs and file paths.
-String? extractTerminalUrlAt(
-  VtTerminal terminal,
-  VtCellOffset offset, {
-  VtFrame? frame,
-}) {
-  return switch (extractTerminalTapTargetAt(terminal, offset, frame: frame)) {
-    TerminalUrlTarget(:final url) => url,
-    _ => null,
-  };
-}
-
 /// Returns the URL or file-path target printed under [offset], or null when
 /// the tapped cell is not part of one.
 ///

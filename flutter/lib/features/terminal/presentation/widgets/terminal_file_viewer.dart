@@ -63,13 +63,6 @@ TerminalFileKind terminalFileKind(String name) {
   return TerminalFileKind.text;
 }
 
-String imageMimeType(String name) => switch (_extensionOf(name)) {
-  'png' => 'image/png',
-  'jpg' || 'jpeg' => 'image/jpeg',
-  'gif' => 'image/gif',
-  'webp' => 'image/webp',
-  _ => 'application/octet-stream',
-};
 
 /// Text unless a NUL byte shows up early on.
 bool looksBinary(Uint8List bytes) {
@@ -209,7 +202,6 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
     _showSource = snapshot?.showSource ?? false;
     _commentsController = TerminalInlineCommentsController(
       initialComments: snapshot?.comments ?? const <TerminalInlineComment>[],
-      initialDraft: widget.comments.initialInlineDraft,
       initialTrayOpen: widget.comments.initialTrayOpen,
       onCommentsChanged: (comments) =>
           widget.comments.onCommentsChanged?.call(comments),
@@ -266,7 +258,6 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
       _selectedText = '';
       _commentsController.reset(
         initialComments: snapshot?.comments ?? const <TerminalInlineComment>[],
-        initialDraft: widget.comments.initialInlineDraft,
         initialTrayOpen: widget.comments.initialTrayOpen,
         notify: false,
       );
@@ -625,44 +616,6 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
     });
   }
 
-  void _commitDraft({bool sendImmediately = false}) {
-    final result = _commentsController.commitDraft(
-      sendImmediately: sendImmediately,
-    );
-    final toSend = result.queuedPayloadToSend;
-    if (toSend != null) {
-      unawaited(_dispatchSendComments(toSend));
-    }
-  }
-
-  void _sendQueuedComments() {
-    final comments = _commentsController.comments;
-    if (comments.isEmpty || _commentsController.sending) {
-      return;
-    }
-    unawaited(_dispatchSendComments(comments));
-  }
-
-  Future<void> _dispatchSendComments(
-    List<TerminalInlineComment> payload,
-  ) async {
-    final callback = widget.comments.onSendComments;
-    if (callback == null) {
-      return;
-    }
-    await _commentsController.sendQueued(
-      payload: payload,
-      onSend: (items, summary) {
-        final prompt = formatTerminalViewerCommentsPrompt(
-          displayPath: _displayPath,
-          comments: items,
-          summary: summary,
-        );
-        return callback(prompt, items.length);
-      },
-    );
-  }
-
   void _openCodeLineDraft(int lineNumber, String lineText) {
     final target = '$_displayPath:L$lineNumber';
     _commentsController.openDraft(
@@ -767,10 +720,6 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
     final rendered =
         _kind == TerminalFileKind.markdown && !_showSource && text != null;
     final isCodeBody = _phase == _ViewerPhase.text && !rendered;
-    final comments = _commentsController.comments;
-    final activeDraft = _commentsController.activeDraft;
-    final showTray = _commentsController.showTray;
-
     return Material(
       color: palette.panelFor(brightness),
       child: SafeArea(
@@ -841,27 +790,13 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
                       controller: _scrollController,
                       child: _viewerBody(context, rendered: rendered),
                     ),
-                  ...buildTerminalInlineCommentsOverlayLayers(
+                  ...buildTerminalViewerInlineCommentsOverlays(
                     context: context,
-                    comments: comments,
-                    activeDraft: activeDraft,
-                    showTray: showTray,
-                    sending: _commentsController.sending,
+                    controller: _commentsController,
                     palette: palette,
                     brightness: brightness,
-                    commentController: _commentsController.commentController,
-                    summaryController: _commentsController.summaryController,
-                    showTrayTrigger: true,
-                    onOpenTray: _commentsController.openTray,
-                    onCloseTray: _commentsController.closeTray,
-                    onRemoveComment: _commentsController.removeComment,
-                    onEditComment: _commentsController.editComment,
-                    onClearAll: _commentsController.clearAll,
-                    onSendComments: _sendQueuedComments,
-                    onCancelDraft: _commentsController.cancelDraft,
-                    onSaveComment: _commitDraft,
-                    onSendDraftToAgent: () =>
-                        _commitDraft(sendImmediately: true),
+                    displayPath: _displayPath,
+                    onSendComments: widget.comments.onSendComments,
                     keys: const TerminalInlineCommentsOverlayKeys(
                       trayTriggerKey: TerminalFileViewer.commentsTrayTriggerKey,
                       trayKey: TerminalFileViewer.commentsTrayKey,
@@ -892,101 +827,54 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
     final palette = widget.palette;
     final brightness = widget.brightness;
     final foreground = palette.foregroundFor(brightness);
-    return Container(
-      padding: const EdgeInsets.fromLTRB(4, 6, 4, 6),
-      decoration: BoxDecoration(
-        border: Border(
-          bottom: BorderSide(color: palette.hairlineFor(brightness)),
-        ),
-      ),
-      child: Row(
-        children: [
+    return TerminalViewerHeader(
+      name: widget.file.name,
+      subtitle: widget.file.subtitle,
+      palette: palette,
+      brightness: brightness,
+      onBack: widget.actions.onBack,
+      onInsert: () => widget.actions.onInsert(widget.file.path),
+      extraActions: <Widget>[
+        if (_kind == TerminalFileKind.markdown && hasText)
           IconButton(
-            tooltip: 'Back',
+            tooltip: _showSource ? 'Preview' : 'Source',
             color: foreground,
             visualDensity: VisualDensity.compact,
-            icon: const Icon(Icons.arrow_back_rounded),
-            onPressed: widget.actions.onBack,
+            icon: Icon(
+              _showSource ? Icons.menu_book_rounded : Icons.code_rounded,
+            ),
+            onPressed: () => setState(() => _showSource = !_showSource),
           ),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  widget.file.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: foreground,
-                    fontWeight: FontWeight.w700,
-                    fontSize: 14,
-                  ),
-                ),
-                Text(
-                  widget.file.subtitle,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: palette.mutedForegroundFor(brightness),
-                    fontSize: 11,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          if (_kind == TerminalFileKind.markdown && hasText)
-            IconButton(
-              tooltip: _showSource ? 'Preview' : 'Source',
-              color: foreground,
-              visualDensity: VisualDensity.compact,
-              icon: Icon(
-                _showSource ? Icons.menu_book_rounded : Icons.code_rounded,
-              ),
-              onPressed: () => setState(() => _showSource = !_showSource),
-            ),
-          if (hasText)
-            IconButton(
-              tooltip: 'Copy contents',
-              color: foreground,
-              visualDensity: VisualDensity.compact,
-              icon: Icon(_copied ? Icons.check_rounded : Icons.copy_rounded),
-              onPressed: () => _copy(_text!),
-            ),
-          if (widget.actions.onMinimize != null)
-            IconButton(
-              key: const ValueKey('terminal-file-viewer-minimize'),
-              tooltip: 'Float window',
-              color: foreground,
-              visualDensity: VisualDensity.compact,
-              icon: const Icon(Icons.picture_in_picture_alt_rounded),
-              onPressed: () {
-                _minimizedToFloat = true;
-                final offset = _scrollController.hasClients
-                    ? _scrollController.offset
-                    : (widget.initialSnapshot?.scrollOffset ?? 0);
-                widget.actions.onMinimize!(
-                  TerminalFileViewerSnapshot(
-                    scrollOffset: offset,
-                    showSource: _showSource,
-                    cachedText: _text,
-                    cachedImageBytes: _imageBytes,
-                    cachedVideoPath: _videoPath,
-                    cachedTruncated: _truncated,
-                    cachedSize: _size,
-                    comments: _commentsController.comments,
-                  ),
-                );
-              },
-            ),
+        if (hasText)
           IconButton(
-            tooltip: 'Insert path',
+            tooltip: 'Copy contents',
             color: foreground,
             visualDensity: VisualDensity.compact,
-            icon: const Icon(Icons.input_rounded),
-            onPressed: () => widget.actions.onInsert(widget.file.path),
+            icon: Icon(_copied ? Icons.check_rounded : Icons.copy_rounded),
+            onPressed: () => _copy(_text!),
           ),
-        ],
-      ),
+      ],
+      minimizeButtonKey: const ValueKey('terminal-file-viewer-minimize'),
+      onMinimize: widget.actions.onMinimize == null
+          ? null
+          : () {
+              _minimizedToFloat = true;
+              final offset = _scrollController.hasClients
+                  ? _scrollController.offset
+                  : (widget.initialSnapshot?.scrollOffset ?? 0);
+              widget.actions.onMinimize!(
+                TerminalFileViewerSnapshot(
+                  scrollOffset: offset,
+                  showSource: _showSource,
+                  cachedText: _text,
+                  cachedImageBytes: _imageBytes,
+                  cachedVideoPath: _videoPath,
+                  cachedTruncated: _truncated,
+                  cachedSize: _size,
+                  comments: _commentsController.comments,
+                ),
+              );
+            },
     );
   }
 

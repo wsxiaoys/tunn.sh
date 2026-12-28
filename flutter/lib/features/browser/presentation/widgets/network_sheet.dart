@@ -95,7 +95,6 @@ class NetworkSheetCallbacks {
     this.onSelectExitNode,
     this.onExitRouteChanged,
     this.onToggleVpnMode,
-    this.onVpnModeChanged,
     this.onToggleRewriteHostOrigin,
   });
 
@@ -114,7 +113,6 @@ class NetworkSheetCallbacks {
   final Future<String?> Function(String? nodeName)? onSelectExitNode;
   final ValueChanged<String>? onExitRouteChanged;
   final Future<String?> Function(bool enabled)? onToggleVpnMode;
-  final ValueChanged<bool>? onVpnModeChanged;
   final void Function(String origin, bool enabled)? onToggleRewriteHostOrigin;
 }
 
@@ -437,38 +435,29 @@ class _NetworkSheetState extends State<NetworkSheet> {
       return;
     }
     final onToggle = widget.callbacks.onToggleVpnMode;
-    if (onToggle != null) {
-      setState(() {
-        _togglingVpn = true;
-        _togglingVpnTarget = nextValue;
-        _vpnError = null;
-        _failedExitNodeName = null;
-        _exitError = null;
-      });
-      try {
-        final error = await onToggle(nextValue);
-        if (!mounted) {
-          return;
-        }
-        setState(() {
-          _vpnError = (error != null && error.trim().isNotEmpty) ? error : null;
-        });
-      } finally {
-        if (mounted) {
-          setState(() => _togglingVpn = false);
-        }
-      }
+    if (onToggle == null) {
       return;
     }
-
     setState(() {
-      _vpnModeEnabled = nextValue;
+      _togglingVpn = true;
+      _togglingVpnTarget = nextValue;
       _vpnError = null;
-      if (nextValue) {
-        _vpnPermissionDenied = false;
-      }
+      _failedExitNodeName = null;
+      _exitError = null;
     });
-    widget.callbacks.onVpnModeChanged?.call(nextValue);
+    try {
+      final error = await onToggle(nextValue);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _vpnError = (error != null && error.trim().isNotEmpty) ? error : null;
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _togglingVpn = false);
+      }
+    }
   }
 
   @override

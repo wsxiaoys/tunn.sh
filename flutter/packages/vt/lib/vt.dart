@@ -71,7 +71,8 @@ export 'src/terminal_view.dart'
         VtTapTargetResolver,
         VtTerminalView,
         VtTerminalViewState,
-        VtUrlTapTarget;
+        VtUrlTapTarget,
+        decodePercentEncodedPath;
 export 'src/viewport_model.dart'
     show
         VtCellAttributes,

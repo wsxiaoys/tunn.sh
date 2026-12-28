@@ -1,6 +1,5 @@
-import 'dart:convert';
-
 import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/native/ffi_json_envelope.dart';
 import 'package:tunn_app/core/native/tunn_ffi_worker.dart';
 import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
@@ -100,19 +99,11 @@ Future<String?> isolateRoomInfo({
 /// error (a relay refusal) or a clear message when the reply is malformed or
 /// carries no room object.
 RoomInfo parseTunnRoomInfo(String json) {
-  final Object? decoded;
-  try {
-    decoded = jsonDecode(json);
-  } on FormatException {
-    throw const AppFailure('The tunn dial bridge returned an invalid reply.');
-  }
-  if (decoded is! Map) {
-    throw const AppFailure('The tunn dial bridge returned an invalid reply.');
-  }
-  final error = decoded['error'];
-  if (error is String && error.isNotEmpty) {
-    throw AppFailure('The relay refused the room request.', error);
-  }
+  final decoded = decodeFfiJsonEnvelope(
+    json,
+    invalidMessage: 'The tunn dial bridge returned an invalid reply.',
+    errorMessage: 'The relay refused the room request.',
+  );
   final output = decoded['output'];
   if (output is! String) {
     throw const AppFailure(

@@ -230,7 +230,6 @@ class _TerminalVideoPlayerState extends State<TerminalVideoPlayer> {
               controller: controller,
               title: widget.title,
               palette: widget.palette,
-              brightness: widget.brightness,
               initialMuted: _muted,
               initialSpeed: _playbackSpeed,
               onMutedChanged: _syncMuted,

@@ -145,12 +145,6 @@ class TerminalPainter {
   Size _measureCharSize() =>
       measureCellSize(_textStyle, textScaler: _textScaler);
 
-  /// Clears cached font metrics and laid-out paragraphs (e.g. after system
-  /// font changes).
-  void clearFontCache() {
-    _cellSize = _measureCharSize();
-    _paragraphCache.clear();
-  }
 
   /// Disposes cached native [Paragraph] resources.
   void dispose() {
@@ -585,76 +579,6 @@ class TerminalPainter {
     }
   }
 
-  /// Paints a single copied [row] at [offset].
-  ///
-  /// Wide characters (`CellWidth.wide`) are painted once across two cells;
-  /// their companion `CellWidth.spacerTail` (and `CellWidth.spacerHead`)
-  /// columns are skipped and issue no draw calls.
-  void paintLine(
-    Canvas canvas,
-    Offset offset,
-    VtFrameRow row, {
-    Color? defaultForeground,
-    Color? defaultBackground,
-  }) {
-    final cellWidth = _cellSize.width;
-    for (var x = 0; x < row.cells.length; x++) {
-      final width = row.widths[x];
-      if (width.isSpacer) continue;
-
-      final cellOffset = offset.translate(x * cellWidth, 0);
-      paintCell(
-        canvas,
-        cellOffset,
-        text: row.cells[x],
-        width: width,
-        foreground: row.foregrounds[x],
-        background: row.backgrounds[x],
-        defaultForeground: defaultForeground,
-        defaultBackground: defaultBackground,
-        attributes: row.attributes[x],
-      );
-    }
-  }
-
-  /// Paints a single cell's background followed by its foreground glyph.
-  void paintCell(
-    Canvas canvas,
-    Offset offset, {
-    required String text,
-    required CellWidth width,
-    Color? foreground,
-    Color? background,
-    Color? defaultForeground,
-    Color? defaultBackground,
-    VtCellAttributes attributes = VtCellAttributes.none,
-  }) {
-    if (width.isSpacer) return;
-
-    final (resolvedForeground, resolvedBackground) = _resolveCellColors(
-      text: text,
-      foreground: foreground,
-      background: background,
-      defaultForeground: defaultForeground,
-      defaultBackground: defaultBackground,
-      inverse: attributes.inverse,
-    );
-
-    paintCellBackground(
-      canvas,
-      offset,
-      width: width,
-      background: resolvedBackground,
-    );
-    paintCellForeground(
-      canvas,
-      offset,
-      text: text,
-      width: width,
-      foreground: resolvedForeground,
-      attributes: attributes,
-    );
-  }
 
   /// Paints a cell's background rectangle using [background] or falling back
   /// to [defaultBackground] / [TerminalTheme.background].

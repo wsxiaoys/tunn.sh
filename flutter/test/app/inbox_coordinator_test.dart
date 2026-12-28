@@ -271,9 +271,15 @@ void main() {
 
       // Manual markRead / markUnread / markAllRead / markOpened / markTabRead.
       final proj = coordinator.project(room);
-      final blkItem = proj.allItems.firstWhere((i) => i.entry.tab == 'tab-blk');
-      final errItem = proj.allItems.firstWhere((i) => i.entry.tab == 'tab-err');
-      final oldItem = proj.allItems.firstWhere((i) => i.entry.tab == 'tab-old');
+      final blkItem = proj.needsActionItems.firstWhere(
+        (i) => i.entry.tab == 'tab-blk',
+      );
+      final errItem = proj.needsActionItems.firstWhere(
+        (i) => i.entry.tab == 'tab-err',
+      );
+      final oldItem = proj.recentItems.firstWhere(
+        (i) => i.entry.tab == 'tab-old',
+      );
 
       // markRead refuses live blocked (!item.canMarkRead).
       coordinator.markRead(blkItem);
@@ -668,7 +674,7 @@ void main() {
       expect(coordinator.entries.single.status, InboxItemStatus.read);
 
       // User manually marks tab-1 unread again.
-      final item = coordinator.project(room).allItems.single;
+      final item = coordinator.project(room).recentItems.single;
       coordinator.markUnread(item);
       expect(coordinator.entries.single.status, InboxItemStatus.unread);
 
@@ -1109,7 +1115,7 @@ void main() {
       expect(coordinator.entries.single.status, InboxItemStatus.read);
 
       // User manually marks the resolved entry unread again.
-      final item = coordinator.project(room).allItems.single;
+      final item = coordinator.project(room).recentItems.single;
       coordinator.markUnread(item);
       expect(coordinator.entries.single.status, InboxItemStatus.unread);
 

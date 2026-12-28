@@ -84,14 +84,10 @@ class TerminalFileViewerSnapshot {
 @immutable
 class TerminalFileViewerCommentsConfig {
   const TerminalFileViewerCommentsConfig({
-    this.initialInlineDraft,
     this.initialTrayOpen = false,
     this.onSendComments,
     this.onCommentsChanged,
   });
-
-  /// Optional initial inline comment draft to open immediately.
-  final TerminalInlineCommentDraft? initialInlineDraft;
 
   /// Optional initial open state for the comments review tray.
   final bool initialTrayOpen;

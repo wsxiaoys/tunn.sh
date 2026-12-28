@@ -103,49 +103,8 @@ extension _TerminalPageFilesUpload on _TerminalPageState {
     return _captureBoundaryPng();
   }
 
-  Future<Uint8List?> _captureBoundaryPng() async {
-    final boundaryContext = _screenshotBoundaryKey.currentContext;
-    if (boundaryContext == null) {
-      return null;
-    }
-    final renderObject = boundaryContext.findRenderObject();
-    if (renderObject is! RenderRepaintBoundary) {
-      return null;
-    }
-    if (!renderObject.hasSize || renderObject.size.isEmpty) {
-      return null;
-    }
-    if (renderObject.debugNeedsPaint) {
-      await WidgetsBinding.instance.endOfFrame;
-      if (!mounted) {
-        return null;
-      }
-    }
-    const maxBytes = 2 * 1024 * 1024;
-    final devicePixelRatio = MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0;
-    final initialRatio = math.min(math.max(devicePixelRatio, 1.0), 2.0);
-    try {
-      Future<Uint8List?> renderAt(double ratio) async {
-        final image = await renderObject.toImage(pixelRatio: ratio);
-        try {
-          final byteData = await image.toByteData(
-            format: ui.ImageByteFormat.png,
-          );
-          return byteData?.buffer.asUint8List();
-        } finally {
-          image.dispose();
-        }
-      }
-
-      final bytes = await renderAt(initialRatio);
-      if (bytes != null && bytes.length > maxBytes && initialRatio > 1.0) {
-        return await renderAt(1.0);
-      }
-      return bytes;
-    } catch (_) {
-      return null;
-    }
-  }
+  Future<Uint8List?> _captureBoundaryPng() =>
+      captureRepaintBoundaryPng(_screenshotBoundaryKey, context: context);
 
   String _pasteTextFileName() {
     final now = DateTime.now();

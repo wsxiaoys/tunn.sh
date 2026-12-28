@@ -163,7 +163,6 @@ class VtFrameRow {
     this.selectionStart,
     this.selectionEnd,
     this.isWrapped = false,
-    this.isWrapContinuation = false,
     this._text,
     this._hyperlinks,
   });
@@ -212,14 +211,6 @@ class VtFrameRow {
   ///
   /// Defaults to `false`.
   final bool isWrapped;
-
-  /// The engine's own `GridRow.isWrapContinuation` flag, exposed under the
-  /// engine's name.
-  ///
-  /// Always equal to [isWrapped] on rows produced by [VtViewport.update]
-  /// ([isWrapped] is the app-parity name for the same bit). Defaults to
-  /// `false`.
-  final bool isWrapContinuation;
 
   final String? _text;
   final List<bool>? _hyperlinks;
@@ -673,7 +664,6 @@ class VtViewport {
           selectionStart: row.selectionStart,
           selectionEnd: row.selectionEnd,
           isWrapped: isWrapContinuation,
-          isWrapContinuation: isWrapContinuation,
           text: _buildRowText(cells, widths),
           hyperlinks: List<bool>.unmodifiable(hyperlinks),
         ),

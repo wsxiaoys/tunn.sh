@@ -119,16 +119,29 @@ void main() {
       expect(workspace.proxyState.vpnProfileInstalled, isFalse);
       expect(workspace.proxyState.vpnPermissionDenied, isFalse);
 
-      workspace.proxyState.setVpnPermissionDenied(true);
+      workspace.proxyState.updateState(
+        observed: workspace.proxyState.observed.copyWith(
+          vpnPermissionDenied: true,
+        ),
+      );
       expect(workspace.proxyState.vpnPermissionDenied, isTrue);
       expect(notifications, 1);
 
       // Idempotent call does not notify.
-      workspace.proxyState.setVpnPermissionDenied(true);
+      workspace.proxyState.updateState(
+        observed: workspace.proxyState.observed.copyWith(
+          vpnPermissionDenied: true,
+        ),
+      );
       expect(notifications, 1);
 
-      // Marking profile installed clears permissionDenied.
-      workspace.proxyState.markVpnProfileInstalled();
+      // Updating profile installed + clearing permissionDenied notifies once.
+      workspace.proxyState.updateState(
+        observed: workspace.proxyState.observed.copyWith(
+          vpnProfileInstalled: true,
+          vpnPermissionDenied: false,
+        ),
+      );
       expect(workspace.proxyState.vpnProfileInstalled, isTrue);
       expect(workspace.proxyState.vpnPermissionDenied, isFalse);
       expect(notifications, 2);

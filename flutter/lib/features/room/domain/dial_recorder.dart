@@ -88,15 +88,11 @@ class DialRecorderEvent {
     required this.timestamp,
     required this.message,
     this.node,
-    this.routeKind,
-    this.rttMs,
   });
 
   final DateTime timestamp;
   final String message;
   final String? node;
-  final String? routeKind;
-  final int? rttMs;
 
   /// Formats this event as a single monospace diagnostic line (`HH:MM:SS.mmm ...`).
   String formatLine() {

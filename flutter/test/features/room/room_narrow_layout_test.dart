@@ -249,7 +249,6 @@ void main() {
         expect(tester.takeException(), isNull, reason: 'pairing error');
 
         // The room fetch in flight, then a room error.
-        controller.clearPairingError();
         client.error = StateError('Could not reach the relay at tunn.sh:22');
         final gate = client.gate = Completer<void>();
         final fetch = controller.connect();

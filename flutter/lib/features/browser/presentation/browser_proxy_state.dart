@@ -161,47 +161,6 @@ class BrowserProxyState extends ChangeNotifier {
     );
   }
 
-  /// Updates the OS-level System VPN tunnel status and notifies listeners if it
-  /// changed.
-  bool setVpnStatus(SystemVpnStatus status) {
-    return updateState(observed: _observed.copyWith(vpnStatus: status));
-  }
-
-  /// Updates whether the OS VPN profile is installed and clears any prior
-  /// permission-denied state when installed.
-  bool setVpnProfileInstalled(bool installed) {
-    return updateState(
-      observed: _observed.copyWith(
-        vpnProfileInstalled: installed,
-        vpnPermissionDenied: installed ? false : _observed.vpnPermissionDenied,
-      ),
-    );
-  }
-
-  /// Marks the OS VPN profile as installed and clears any prior
-  /// permission-denied state.
-  bool markVpnProfileInstalled() => setVpnProfileInstalled(true);
-
-  /// Updates the VPN permission-denied flag and notifies listeners if it
-  /// changed.
-  bool setVpnPermissionDenied(bool denied) {
-    return updateState(
-      observed: _observed.copyWith(vpnPermissionDenied: denied),
-    );
-  }
-
-  /// Updates whether a VPN profile install or start transition is in flight.
-  bool setVpnBusy(bool busy) {
-    return updateState(vpnBusy: busy);
-  }
-
-  /// Updates the last System VPN startup/disconnect error and notifies
-  /// listeners if it changed. Normalizes empty/whitespace strings to `null`.
-  bool setVpnLastError(String? error) {
-    final trimmed = error?.trim();
-    final normalized = (trimmed == null || trimmed.isEmpty) ? null : trimmed;
-    return updateState(observed: _observed.copyWith(vpnLastError: normalized));
-  }
 
   /// Normalizes a raw exit route string (`""` or `"all"` -> `""`).
   static String normalizeExitRoute(String raw) =>
@@ -214,26 +173,6 @@ class BrowserProxyState extends ChangeNotifier {
     return updateState(intent: _intent.copyWith(exitRoute: normalized));
   }
 
-  /// Clears any selected exit node back to [BrowserExitStatus.off].
-  void clearExitSelection() {
-    updateState(
-      intent: _intent.copyWith(exitNode: null, selectedExitHostKey: null),
-    );
-  }
-
-  /// Selects an exit node by [nodeName], or clears the exit node when
-  /// [nodeName] is null or empty (local-only helper for tests without a proxy).
-  void selectExitNode(String? nodeName) {
-    final nextName = normalizeExitNode(nodeName);
-    updateState(
-      intent: _intent.copyWith(
-        exitNode: nextName,
-        selectedExitHostKey: nextName == null
-            ? null
-            : _intent.selectedExitHostKey,
-      ),
-    );
-  }
 
   /// The message shown when the proxy could not start.
   String get unavailableMessage =>

@@ -106,25 +106,6 @@ class TunnSocksLibrary implements TunnSocksBackend {
     }
   }
 
-  /// Loads the bridge by probing candidate `libtunn` locations via
-  /// [openTunnDylib]. Returns null when nothing resolves, so a build without
-  /// the engine still runs.
-  static TunnSocksLibrary? tryLoad({
-    String? overridePath,
-    bool? isIOS,
-    bool? isAndroid,
-    DynamicLibrary Function()? processLibrary,
-    DynamicLibrary Function(String path)? openLibrary,
-    Map<String, String>? environment,
-  }) => openTunnDylib(
-    tryBind,
-    overridePath: overridePath,
-    isIOS: isIOS,
-    isAndroid: isAndroid,
-    processLibrary: processLibrary,
-    openLibrary: openLibrary,
-    environment: environment,
-  );
 
   @override
   String start({

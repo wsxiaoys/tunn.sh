@@ -12,7 +12,6 @@ class WebHubPage extends StatelessWidget {
     required this.palette,
     required this.onOpenBrowser,
     required this.appBarActions,
-    this.isActive = true,
     this.focusAddress = false,
     this.onFocusAddressConsumed,
     super.key,
@@ -22,7 +21,6 @@ class WebHubPage extends StatelessWidget {
   final AppPalette palette;
   final VoidCallback onOpenBrowser;
   final List<Widget> appBarActions;
-  final bool isActive;
   final bool focusAddress;
   final VoidCallback? onFocusAddressConsumed;
 
@@ -46,7 +44,6 @@ class WebHubPage extends StatelessWidget {
             child: RoomWebHubView(
               workspace: workspace,
               onOpenBrowser: onOpenBrowser,
-              isActive: isActive,
               focusAddress: focusAddress,
               onFocusAddressConsumed: onFocusAddressConsumed,
             ),

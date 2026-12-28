@@ -13,6 +13,7 @@ import 'package:tunn_app/features/room/presentation/relay_host_key_dialog.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_management_controller.dart';
 import 'package:tunn_app/features/room/presentation/widgets/invite_sheet.dart';
+import 'package:tunn_app/features/room/presentation/widgets/room_error_state.dart';
 import 'package:tunn_app/features/room/presentation/widgets/room_node_group_card.dart';
 
 /// Callback to open a node's terminal, optionally jumping straight to a
@@ -399,7 +400,7 @@ class _RoomPageState extends State<RoomPage> {
   Widget _buildBody(BuildContext context, RoomInfo? room) {
     if (room == null) {
       if (widget.controller.status == RoomStatus.error) {
-        return _ErrorState(
+        return RoomErrorState(
           message: widget.controller.errorMessage ?? 'Could not load the room.',
           isHostKeyMismatch: widget.controller.isHostKeyMismatch,
           onRetry: widget.controller.refresh,
@@ -630,8 +631,6 @@ class _RoomPageState extends State<RoomPage> {
       node: node,
       agents: entry.agents,
       isPinned: entry.isPinned,
-      palette: widget.palette,
-      now: now,
       onOpenTerminal: () => widget.onOpenTerminal(node),
       onOpenNodeWeb: widget.onOpenNodeWeb == null
           ? null
@@ -1148,72 +1147,6 @@ class _EmptyNodes extends StatelessWidget {
                 color: theme.colorScheme.onSurfaceVariant,
                 height: 1.35,
               ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _ErrorState extends StatelessWidget {
-  const _ErrorState({
-    required this.message,
-    required this.isHostKeyMismatch,
-    required this.onRetry,
-    required this.onReenroll,
-    required this.onResetHostKey,
-  });
-
-  final String message;
-  final bool isHostKeyMismatch;
-  final VoidCallback onRetry;
-  final VoidCallback onReenroll;
-  final VoidCallback onResetHostKey;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.cloud_off_rounded, size: 40, color: colorScheme.error),
-            const SizedBox(height: 12),
-            Text(message, textAlign: TextAlign.center),
-            if (isHostKeyMismatch) ...[
-              const SizedBox(height: 8),
-              Text(
-                relayHostKeyMismatchHint,
-                key: const ValueKey('room-error-host-key-hint'),
-                textAlign: TextAlign.center,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: colorScheme.onSurfaceVariant,
-                  height: 1.35,
-                ),
-              ),
-            ],
-            const SizedBox(height: 16),
-            Wrap(
-              alignment: WrapAlignment.center,
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                TextButton(
-                  onPressed: onReenroll,
-                  child: const Text('Re-enroll'),
-                ),
-                if (isHostKeyMismatch)
-                  OutlinedButton(
-                    key: const ValueKey('room-error-reset-host-key'),
-                    onPressed: onResetHostKey,
-                    child: const Text('Reset host key'),
-                  ),
-                FilledButton(onPressed: onRetry, child: const Text('Retry')),
-              ],
             ),
           ],
         ),

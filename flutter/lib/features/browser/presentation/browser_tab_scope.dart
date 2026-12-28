@@ -64,9 +64,6 @@ abstract class BrowserTabScope extends ChangeNotifier {
   /// open.
   bool get activeCommentMode => activeTab?.commentModeEnabled ?? false;
 
-  /// Enables or disables Comment mode on the active tab. A no-op with no tab
-  /// open.
-  void setCommentMode(bool value) => activeTab?.setCommentModeEnabled(value);
 
   /// The active tab's URL, or `""` when no tab is open.
   String get url => activeTab?.url ?? '';

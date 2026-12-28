@@ -74,17 +74,6 @@ class TerminalWorkspaceController extends ChangeNotifier {
     return _sessions[_activeIndex.clamp(0, _sessions.length - 1)];
   }
 
-  bool get hasSessions => _sessions.isNotEmpty;
-
-  int get liveSessionCount => _sessions
-      .where(
-        (session) =>
-            session.status == TerminalConnectionStatus.connecting ||
-            session.status == TerminalConnectionStatus.connected,
-      )
-      .length;
-
-  bool get hasLiveSessions => liveSessionCount > 0;
 
   void setEnterSequence(TerminalEnterSequence sequence) {
     _enterSequence = sequence;

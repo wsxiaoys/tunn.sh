@@ -33,8 +33,17 @@ VtTerminal _termWithRows(int cols, List<String> rows) {
   return t;
 }
 
+String? _extractUrlAt(
+  VtTerminal terminal,
+  VtCellOffset offset, {
+  VtFrame? frame,
+}) => switch (extractTerminalTapTargetAt(terminal, offset, frame: frame)) {
+  TerminalUrlTarget(:final url) => url,
+  _ => null,
+};
+
 void main() {
-  group('extractTerminalUrlAt', () {
+  group('extractTerminalTapTargetAt (URLs)', () {
     late VtTerminal terminal;
 
     setUp(() {
@@ -45,7 +54,7 @@ void main() {
       terminal.writeText('Server running at http://localhost:5173/app\r\n');
 
       expect(
-        extractTerminalUrlAt(terminal, const VtCellOffset(20, 0)),
+        _extractUrlAt(terminal, const VtCellOffset(20, 0)),
         'http://localhost:5173/app',
       );
     });
@@ -54,9 +63,9 @@ void main() {
       terminal.writeText('nothing to see http://x.test here\r\n');
 
       // Inside the leading words, and on the word that follows the URL.
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(0, 0)), isNull);
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(5, 0)), isNull);
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(30, 0)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(0, 0)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(5, 0)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(30, 0)), isNull);
     });
 
     test('rejoins a URL wrapped across two rows', () {
@@ -66,11 +75,11 @@ void main() {
       // The URL continues onto the second row; a tap there still resolves it.
       expect(terminal.captureFrame().viewportRows[1].isWrapped, isTrue);
       expect(
-        extractTerminalUrlAt(terminal, const VtCellOffset(5, 1)),
+        _extractUrlAt(terminal, const VtCellOffset(5, 1)),
         'http://localhost:5173/some/long/path',
       );
       expect(
-        extractTerminalUrlAt(terminal, const VtCellOffset(5, 0)),
+        _extractUrlAt(terminal, const VtCellOffset(5, 0)),
         'http://localhost:5173/some/long/path',
       );
     });
@@ -79,7 +88,7 @@ void main() {
       terminal.writeText('see (http://localhost:3000).\r\n');
 
       expect(
-        extractTerminalUrlAt(terminal, const VtCellOffset(10, 0)),
+        _extractUrlAt(terminal, const VtCellOffset(10, 0)),
         'http://localhost:3000',
       );
     });
@@ -88,7 +97,7 @@ void main() {
       terminal.writeText('http://[::1]:8080\r\n');
 
       expect(
-        extractTerminalUrlAt(terminal, const VtCellOffset(8, 0)),
+        _extractUrlAt(terminal, const VtCellOffset(8, 0)),
         'http://[::1]:8080',
       );
     });
@@ -96,8 +105,8 @@ void main() {
     test('is safe past the ends of the buffer', () {
       terminal.writeText('http://localhost:5173\r\n');
 
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(0, 9999)), isNull);
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(9999, 0)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(0, 9999)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(9999, 0)), isNull);
     });
 
     test('stops at a full-width character beside trailing CJK prose', () {
@@ -105,7 +114,7 @@ void main() {
         'http://127.0.0.1:8080/（绑定 0.0.0.0, 局域网内可用本机 IP 访问）\r\n',
       );
 
-      final url = extractTerminalUrlAt(terminal, const VtCellOffset(15, 0));
+      final url = _extractUrlAt(terminal, const VtCellOffset(15, 0));
       expect(url, 'http://127.0.0.1:8080/');
       expect(rewriteLoopbackForNode(url!, 'laptop'), 'http://laptop.tunn:8080/');
     });
@@ -114,7 +123,7 @@ void main() {
       terminal.writeText('http://127.0.0.1:8080/a%20b\r\n');
 
       expect(
-        extractTerminalUrlAt(terminal, const VtCellOffset(15, 0)),
+        _extractUrlAt(terminal, const VtCellOffset(15, 0)),
         'http://127.0.0.1:8080/a%20b',
       );
     });
@@ -126,11 +135,11 @@ void main() {
 
       expect(terminal.captureFrame().viewportRows[1].isWrapped, isTrue);
       expect(
-        extractTerminalUrlAt(terminal, const VtCellOffset(4, 0)),
+        _extractUrlAt(terminal, const VtCellOffset(4, 0)),
         'https://example.com/some/very/long/path',
       );
       expect(
-        extractTerminalUrlAt(terminal, const VtCellOffset(4, 1)),
+        _extractUrlAt(terminal, const VtCellOffset(4, 1)),
         'https://example.com/some/very/long/path',
       );
     });
@@ -143,13 +152,13 @@ void main() {
 
       expect(terminal.captureFrame().viewportRows[1].isWrapped, isFalse);
       const expected = 'https://github.com/wsxiaoys/tunn.sh/pull/384/files?w=1';
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(6, 0)), expected);
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(29, 0)), expected);
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(0, 1)), expected);
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(20, 1)), expected);
+      expect(_extractUrlAt(terminal, const VtCellOffset(6, 0)), expected);
+      expect(_extractUrlAt(terminal, const VtCellOffset(29, 0)), expected);
+      expect(_extractUrlAt(terminal, const VtCellOffset(0, 1)), expected);
+      expect(_extractUrlAt(terminal, const VtCellOffset(20, 1)), expected);
       // Leading prose and trailing blank cells are not part of the link.
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(1, 0)), isNull);
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(29, 1)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(1, 0)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(29, 1)), isNull);
     });
 
     test('rejoins a multi-row (4-row) hard-wrapped URL from any row', () {
@@ -163,13 +172,13 @@ void main() {
           'https://accounts.example.com/o/oauth2/v2/auth?client_id=1234567890&scope=openid';
       for (var row = 0; row < 4; row++) {
         expect(
-          extractTerminalUrlAt(terminal, VtCellOffset(3, row)),
+          _extractUrlAt(terminal, VtCellOffset(3, row)),
           expected,
           reason: 'tap on row $row should resolve the full URL',
         );
       }
       // Prose after the URL on the last row is not a link.
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(10, 3)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(10, 3)), isNull);
     });
 
     test('rejoins a TUI-wrapped URL leaving a 1-cell right margin', () {
@@ -179,8 +188,8 @@ void main() {
       terminal.writeText('\x1b[2;1Hng/path/to/resource');
 
       const expected = 'https://example.com/a/very/long/path/to/resource';
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(5, 0)), expected);
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(5, 1)), expected);
+      expect(_extractUrlAt(terminal, const VtCellOffset(5, 0)), expected);
+      expect(_extractUrlAt(terminal, const VtCellOffset(5, 1)), expected);
     });
 
     test('rejoins an indented and bulleted TUI-wrapped URL', () {
@@ -189,10 +198,10 @@ void main() {
       terminal.writeText('\x1b[2;1H  g/indented/path?a=1');
 
       const expected = 'https://example.com/some/long/indented/path?a=1';
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(8, 0)), expected);
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(6, 1)), expected);
+      expect(_extractUrlAt(terminal, const VtCellOffset(8, 0)), expected);
+      expect(_extractUrlAt(terminal, const VtCellOffset(6, 1)), expected);
       // Tapping the leading indent spaces on row 1 is not on the URL.
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(0, 1)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(0, 1)), isNull);
     });
 
     test('rejoins a wrapped URL inside a box-bordered TUI frame', () {
@@ -201,11 +210,11 @@ void main() {
       terminal.writeText('\x1b[2;1H│ /boxed/url?x=1             │');
 
       const expected = 'https://example.com/a/long/boxed/url?x=1';
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(5, 0)), expected);
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(5, 1)), expected);
+      expect(_extractUrlAt(terminal, const VtCellOffset(5, 0)), expected);
+      expect(_extractUrlAt(terminal, const VtCellOffset(5, 1)), expected);
       // Border cells themselves never resolve to a URL.
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(0, 0)), isNull);
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(29, 0)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(0, 0)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(29, 0)), isNull);
     });
 
     test('rejoins a wrapped URL inside a tmux vertical split pane', () {
@@ -214,10 +223,10 @@ void main() {
       terminal.writeText('\x1b[2;1H/pane/path              │other-text');
 
       const expected = 'https://example.com/left/pane/path';
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(4, 0)), expected);
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(4, 1)), expected);
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(24, 0)), isNull);
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(26, 0)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(4, 0)), expected);
+      expect(_extractUrlAt(terminal, const VtCellOffset(4, 1)), expected);
+      expect(_extractUrlAt(terminal, const VtCellOffset(24, 0)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(26, 0)), isNull);
     });
 
     test('maps cell columns accurately after wide CJK and emoji characters', () {
@@ -229,13 +238,13 @@ void main() {
 
       const expected = 'https://example.com/long/path/after-cjk';
       // Tap the very last cell of row 0 (cell 39) — previously out of range!
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(39, 0)), expected);
+      expect(_extractUrlAt(terminal, const VtCellOffset(39, 0)), expected);
       // Tap the start of the URL (cell 12) and the wrapped continuation.
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(12, 0)), expected);
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(3, 1)), expected);
+      expect(_extractUrlAt(terminal, const VtCellOffset(12, 0)), expected);
+      expect(_extractUrlAt(terminal, const VtCellOffset(3, 1)), expected);
       // Tapping the CJK text before the URL returns null.
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(10, 0)), isNull);
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(11, 0)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(10, 0)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(11, 0)), isNull);
     });
 
     test('maps cell columns accurately after surrogate-pair emoji', () {
@@ -244,15 +253,15 @@ void main() {
       terminal.writeText('🔗 http://localhost:5173/app\r\n');
 
       expect(
-        extractTerminalUrlAt(terminal, const VtCellOffset(3, 0)),
+        _extractUrlAt(terminal, const VtCellOffset(3, 0)),
         'http://localhost:5173/app',
       );
       expect(
-        extractTerminalUrlAt(terminal, const VtCellOffset(27, 0)),
+        _extractUrlAt(terminal, const VtCellOffset(27, 0)),
         'http://localhost:5173/app',
       );
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(0, 0)), isNull);
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(1, 0)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(0, 0)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(1, 0)), isNull);
     });
 
     test('does not merge two separate full-width URLs on consecutive rows', () {
@@ -261,11 +270,11 @@ void main() {
       terminal.writeText('\x1b[2;1Hhttps://example.com/second-url');
 
       expect(
-        extractTerminalUrlAt(terminal, const VtCellOffset(5, 0)),
+        _extractUrlAt(terminal, const VtCellOffset(5, 0)),
         'https://example.com/first-link',
       );
       expect(
-        extractTerminalUrlAt(terminal, const VtCellOffset(5, 1)),
+        _extractUrlAt(terminal, const VtCellOffset(5, 1)),
         'https://example.com/second-url',
       );
     });
@@ -276,8 +285,8 @@ void main() {
       terminal.writeText('\x1b[2;1Hhttps://app.example/done');
 
       const expected = 'https://auth.example/go?next=https://app.example/done';
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(5, 0)), expected);
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(5, 1)), expected);
+      expect(_extractUrlAt(terminal, const VtCellOffset(5, 0)), expected);
+      expect(_extractUrlAt(terminal, const VtCellOffset(5, 1)), expected);
     });
 
     test('does not merge a short URL with unrelated text on the next row', () {
@@ -286,10 +295,10 @@ void main() {
       terminal.writeText('continuation-looking-word\r\n');
 
       expect(
-        extractTerminalUrlAt(terminal, const VtCellOffset(5, 0)),
+        _extractUrlAt(terminal, const VtCellOffset(5, 0)),
         'https://example.com/short',
       );
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(5, 1)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(5, 1)), isNull);
     });
 
     test('rejoins a 4-row soft-wrapped Google OAuth URL from every row', () {
@@ -306,7 +315,7 @@ void main() {
       expect(terminal.captureFrame().viewportRows[3].isWrapped, isTrue);
       for (var row = 0; row < 5; row++) {
         expect(
-          extractTerminalUrlAt(terminal, VtCellOffset(2, row)),
+          _extractUrlAt(terminal, VtCellOffset(2, row)),
           expected,
           reason: 'tap on soft-wrapped row $row should resolve the full URL',
         );
@@ -338,7 +347,7 @@ void main() {
             'https://www.googleapis.com/auth/userinfo.profile';
         for (var row = 0; row < 4; row++) {
           expect(
-            extractTerminalUrlAt(terminal, VtCellOffset(4, row)),
+            _extractUrlAt(terminal, VtCellOffset(4, row)),
             expected,
             reason: 'tap on row $row should resolve nested OAuth scopes',
           );
@@ -360,19 +369,19 @@ void main() {
         const expected =
             'https://auth.example.com/authorize?scope=openid,'
             'https://www.googleapis.com/auth/userinfo.email';
-        expect(extractTerminalUrlAt(terminal, const VtCellOffset(5, 0)), expected);
-        expect(extractTerminalUrlAt(terminal, const VtCellOffset(5, 1)), expected);
+        expect(_extractUrlAt(terminal, const VtCellOffset(5, 0)), expected);
+        expect(_extractUrlAt(terminal, const VtCellOffset(5, 1)), expected);
 
         // Outside a query string, comma-separated stacked URLs stay separate.
         final other = _createTerminal()..resize(31, 10);
         other.writeText('\x1b[1;1Hhttps://example.com/first-link,');
         other.writeText('\x1b[2;1Hhttps://example.com/second-url');
         expect(
-          extractTerminalUrlAt(other, const VtCellOffset(5, 0)),
+          _extractUrlAt(other, const VtCellOffset(5, 0)),
           'https://example.com/first-link',
         );
         expect(
-          extractTerminalUrlAt(other, const VtCellOffset(5, 1)),
+          _extractUrlAt(other, const VtCellOffset(5, 1)),
           'https://example.com/second-url',
         );
       },
@@ -410,7 +419,7 @@ void main() {
           'redirect_uri=http://localhost:8080/cb';
       for (var row = 0; row < 6; row++) {
         expect(
-          extractTerminalUrlAt(terminal, VtCellOffset(4, row)),
+          _extractUrlAt(terminal, VtCellOffset(4, row)),
           expected,
           reason: 'tap on word-wrapped row $row should resolve full URL',
         );
@@ -448,14 +457,14 @@ void main() {
             '/callback/complete';
         for (var row = 1; row <= 4; row++) {
           expect(
-            extractTerminalUrlAt(terminal, VtCellOffset(5, row)),
+            _extractUrlAt(terminal, VtCellOffset(5, row)),
             expected,
             reason: 'tap on boxed row $row should resolve full URL',
           );
         }
         // Border cells return null.
-        expect(extractTerminalUrlAt(terminal, const VtCellOffset(0, 1)), isNull);
-        expect(extractTerminalUrlAt(terminal, const VtCellOffset(53, 1)), isNull);
+        expect(_extractUrlAt(terminal, const VtCellOffset(0, 1)), isNull);
+        expect(_extractUrlAt(terminal, const VtCellOffset(53, 1)), isNull);
       },
     );
 
@@ -474,10 +483,10 @@ void main() {
         const expectedA =
             'https://accounts.google.com/o/oauth2/v2/auth?response_type=code'
             '&client_id=1234567890&scope=openid';
-        expect(extractTerminalUrlAt(terminal, const VtCellOffset(8, 0)), expectedA);
-        expect(extractTerminalUrlAt(terminal, const VtCellOffset(8, 1)), expectedA);
-        expect(extractTerminalUrlAt(terminal, const VtCellOffset(2, 0)), isNull);
-        expect(extractTerminalUrlAt(terminal, const VtCellOffset(2, 1)), isNull);
+        expect(_extractUrlAt(terminal, const VtCellOffset(8, 0)), expectedA);
+        expect(_extractUrlAt(terminal, const VtCellOffset(8, 1)), expectedA);
+        expect(_extractUrlAt(terminal, const VtCellOffset(2, 0)), isNull);
+        expect(_extractUrlAt(terminal, const VtCellOffset(2, 1)), isNull);
 
         // Case B: gcloud 4-space indent inside Claude Code's 5-space tool
         // output margin (indent 9 -> 5).
@@ -496,9 +505,9 @@ void main() {
             'https://accounts.google.com/o/oauth2/v2/auth?'
             'client_id=1234567890&redirect_uri=http://localhost:8080/callback'
             '&scope=openid';
-        expect(extractTerminalUrlAt(terminal, const VtCellOffset(12, 4)), expectedB);
-        expect(extractTerminalUrlAt(terminal, const VtCellOffset(10, 5)), expectedB);
-        expect(extractTerminalUrlAt(terminal, const VtCellOffset(10, 6)), expectedB);
+        expect(_extractUrlAt(terminal, const VtCellOffset(12, 4)), expectedB);
+        expect(_extractUrlAt(terminal, const VtCellOffset(10, 5)), expectedB);
+        expect(_extractUrlAt(terminal, const VtCellOffset(10, 6)), expectedB);
       },
     );
 
@@ -525,7 +534,7 @@ void main() {
         const expected = '$r0$r1$r2$r3';
         for (var row = 0; row < 4; row++) {
           expect(
-            extractTerminalUrlAt(terminal, VtCellOffset(3, row)),
+            _extractUrlAt(terminal, VtCellOffset(3, row)),
             expected,
             reason: 'tap on fixed-width row $row (including short final row) '
                 'should resolve full URL',
@@ -548,9 +557,9 @@ void main() {
         const expected =
             'https://accounts.google.com/o/oauth2/v2/auth'
             '?client_id=1234567890&scope=openid';
-        expect(extractTerminalUrlAt(quoteBar, const VtCellOffset(6, 0)), expected);
-        expect(extractTerminalUrlAt(quoteBar, const VtCellOffset(6, 1)), expected);
-        expect(extractTerminalUrlAt(quoteBar, const VtCellOffset(2, 0)), isNull);
+        expect(_extractUrlAt(quoteBar, const VtCellOffset(6, 0)), expected);
+        expect(_extractUrlAt(quoteBar, const VtCellOffset(6, 1)), expected);
+        expect(_extractUrlAt(quoteBar, const VtCellOffset(2, 0)), isNull);
 
         // 2) Markdown blockquote `>`
         final blockquote = _createTerminal()..resize(46, 10);
@@ -561,15 +570,15 @@ void main() {
           '\x1b[2;1H> th?client_id=1234567890&scope=openid',
         );
         expect(
-          extractTerminalUrlAt(blockquote, const VtCellOffset(5, 0)),
+          _extractUrlAt(blockquote, const VtCellOffset(5, 0)),
           expected,
         );
         expect(
-          extractTerminalUrlAt(blockquote, const VtCellOffset(5, 1)),
+          _extractUrlAt(blockquote, const VtCellOffset(5, 1)),
           expected,
         );
         expect(
-          extractTerminalUrlAt(blockquote, const VtCellOffset(0, 0)),
+          _extractUrlAt(blockquote, const VtCellOffset(0, 0)),
           isNull,
         );
 
@@ -579,10 +588,10 @@ void main() {
         table.writeText('\x1b[2;1H| https://accounts.google.com/o/oauth2/v2/au   |');
         table.writeText('\x1b[3;1H| th?client_id=1234567890&scope=openid         |');
         table.writeText('\x1b[4;1H+----------------------------------------------+');
-        expect(extractTerminalUrlAt(table, const VtCellOffset(5, 1)), expected);
-        expect(extractTerminalUrlAt(table, const VtCellOffset(5, 2)), expected);
-        expect(extractTerminalUrlAt(table, const VtCellOffset(0, 1)), isNull);
-        expect(extractTerminalUrlAt(table, const VtCellOffset(47, 1)), isNull);
+        expect(_extractUrlAt(table, const VtCellOffset(5, 1)), expected);
+        expect(_extractUrlAt(table, const VtCellOffset(5, 2)), expected);
+        expect(_extractUrlAt(table, const VtCellOffset(0, 1)), isNull);
+        expect(_extractUrlAt(table, const VtCellOffset(47, 1)), isNull);
       },
     );
 
@@ -603,14 +612,14 @@ void main() {
             '&state=xyz123';
         for (var row = 0; row < 4; row++) {
           expect(
-            extractTerminalUrlAt(terminal, VtCellOffset(4, row)),
+            _extractUrlAt(terminal, VtCellOffset(4, row)),
             expected,
             reason: 'tap on scrollbar row $row should resolve full URL',
           );
         }
         // Tapping directly on scrollbar cells returns null.
-        expect(extractTerminalUrlAt(terminal, const VtCellOffset(39, 0)), isNull);
-        expect(extractTerminalUrlAt(terminal, const VtCellOffset(39, 1)), isNull);
+        expect(_extractUrlAt(terminal, const VtCellOffset(39, 0)), isNull);
+        expect(_extractUrlAt(terminal, const VtCellOffset(39, 1)), isNull);
       },
     );
 
@@ -624,9 +633,9 @@ void main() {
         const expected =
             'https://accounts.google.com/o/oauth2/v2/'
             'auth?client_id=1234567890&scope=openid';
-        expect(extractTerminalUrlAt(deep, const VtCellOffset(15, 0)), expected);
-        expect(extractTerminalUrlAt(deep, const VtCellOffset(15, 1)), expected);
-        expect(extractTerminalUrlAt(deep, const VtCellOffset(4, 1)), isNull);
+        expect(_extractUrlAt(deep, const VtCellOffset(15, 0)), expected);
+        expect(_extractUrlAt(deep, const VtCellOffset(15, 1)), expected);
+        expect(_extractUrlAt(deep, const VtCellOffset(4, 1)), isNull);
 
         // Label-aligned (`  Preview: https://...`)
         final labeled = _createTerminal()..resize(52, 10);
@@ -636,10 +645,10 @@ void main() {
         labeled.writeText(
           '\x1b[2;1H           auth?client_id=1234567890&scope=openid',
         );
-        expect(extractTerminalUrlAt(labeled, const VtCellOffset(14, 0)), expected);
-        expect(extractTerminalUrlAt(labeled, const VtCellOffset(14, 1)), expected);
-        expect(extractTerminalUrlAt(labeled, const VtCellOffset(4, 0)), isNull);
-        expect(extractTerminalUrlAt(labeled, const VtCellOffset(4, 1)), isNull);
+        expect(_extractUrlAt(labeled, const VtCellOffset(14, 0)), expected);
+        expect(_extractUrlAt(labeled, const VtCellOffset(14, 1)), expected);
+        expect(_extractUrlAt(labeled, const VtCellOffset(4, 0)), isNull);
+        expect(_extractUrlAt(labeled, const VtCellOffset(4, 1)), isNull);
       },
     );
 
@@ -654,9 +663,9 @@ void main() {
         const expected =
             'https://accounts.google.com/o/oauth2/v2/auth?id=1';
         expect(terminal.captureFrame().viewportRows[1].isWrapped, isTrue);
-        expect(extractTerminalUrlAt(terminal, const VtCellOffset(12, 0)), expected);
-        expect(extractTerminalUrlAt(terminal, const VtCellOffset(4, 1)), expected);
-        expect(extractTerminalUrlAt(terminal, const VtCellOffset(0, 0)), isNull);
+        expect(_extractUrlAt(terminal, const VtCellOffset(12, 0)), expected);
+        expect(_extractUrlAt(terminal, const VtCellOffset(4, 1)), expected);
+        expect(_extractUrlAt(terminal, const VtCellOffset(0, 0)), isNull);
 
         // Even when an earlier log line also had `│` at the same column.
         final logTerm = _createTerminal()..resize(36, 10);
@@ -665,8 +674,8 @@ void main() {
           'INFO │ https://accounts.google.com/o/oauth2/v2/auth?id=1\r\n',
         );
         expect(logTerm.captureFrame().viewportRows[2].isWrapped, isTrue);
-        expect(extractTerminalUrlAt(logTerm, const VtCellOffset(12, 1)), expected);
-        expect(extractTerminalUrlAt(logTerm, const VtCellOffset(4, 2)), expected);
+        expect(_extractUrlAt(logTerm, const VtCellOffset(12, 1)), expected);
+        expect(_extractUrlAt(logTerm, const VtCellOffset(4, 2)), expected);
       },
     );
 
@@ -676,11 +685,11 @@ void main() {
       terminal.writeText('\x1b[2;1Hhttps://example.com/dir-two/  ');
 
       expect(
-        extractTerminalUrlAt(terminal, const VtCellOffset(5, 0)),
+        _extractUrlAt(terminal, const VtCellOffset(5, 0)),
         'https://example.com/dir-one/',
       );
       expect(
-        extractTerminalUrlAt(terminal, const VtCellOffset(5, 1)),
+        _extractUrlAt(terminal, const VtCellOffset(5, 1)),
         'https://example.com/dir-two/',
       );
     });
@@ -706,8 +715,8 @@ void main() {
 
         for (final (cols, rows, hitCol, expected, missCol) in cases) {
           final t = _termWithRows(cols, rows);
-          expect(extractTerminalUrlAt(t, VtCellOffset(hitCol, 0)), expected);
-          expect(extractTerminalUrlAt(t, VtCellOffset(missCol, 1)), isNull);
+          expect(_extractUrlAt(t, VtCellOffset(hitCol, 0)), expected);
+          expect(_extractUrlAt(t, VtCellOffset(missCol, 1)), isNull);
         }
       },
     );
@@ -715,27 +724,27 @@ void main() {
     test('strips unmatched trailing ] while keeping IPv6 brackets intact', () {
       terminal.writeText('link [https://example.com/foo] done\r\n');
       expect(
-        extractTerminalUrlAt(terminal, const VtCellOffset(10, 0)),
+        _extractUrlAt(terminal, const VtCellOffset(10, 0)),
         'https://example.com/foo',
       );
 
       final ipv6 = _createTerminal();
       ipv6.writeText('http://[::1]:8080 and http://[::1]\r\n');
       expect(
-        extractTerminalUrlAt(ipv6, const VtCellOffset(8, 0)),
+        _extractUrlAt(ipv6, const VtCellOffset(8, 0)),
         'http://[::1]:8080',
       );
       expect(
-        extractTerminalUrlAt(ipv6, const VtCellOffset(25, 0)),
+        _extractUrlAt(ipv6, const VtCellOffset(25, 0)),
         'http://[::1]',
       );
     });
 
     test('rejects degenerate scheme-only URLs with no host', () {
       terminal.writeText('bare https:// and http:/// and https://.\r\n');
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(6, 0)), isNull);
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(20, 0)), isNull);
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(33, 0)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(6, 0)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(20, 0)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(33, 0)), isNull);
     });
 
     test(
@@ -748,12 +757,12 @@ void main() {
             '  Network: http://192.168.1.5:5173/',
           ]);
           expect(
-            extractTerminalUrlAt(banner, const VtCellOffset(15, 0)),
+            _extractUrlAt(banner, const VtCellOffset(15, 0)),
             'http://localhost:5173/',
             reason: 'Local URL at width $width must not swallow Network:',
           );
           expect(
-            extractTerminalUrlAt(banner, const VtCellOffset(15, 1)),
+            _extractUrlAt(banner, const VtCellOffset(15, 1)),
             'http://192.168.1.5:5173/',
             reason: 'Network URL at width $width must stay intact',
           );
@@ -766,8 +775,8 @@ void main() {
         ];
         for (final (cols, rows, expected) in trailingCases) {
           final t = _termWithRows(cols, rows);
-          expect(extractTerminalUrlAt(t, const VtCellOffset(5, 0)), expected);
-          expect(extractTerminalUrlAt(t, const VtCellOffset(2, 1)), isNull);
+          expect(_extractUrlAt(t, const VtCellOffset(5, 0)), expected);
+          expect(_extractUrlAt(t, const VtCellOffset(2, 1)), isNull);
         }
       },
     );
@@ -781,21 +790,21 @@ void main() {
           bullets.writeText('\x1b[1;1H$indent- https://example.com/first-link');
           bullets.writeText('\x1b[2;1H$indent- https://example.com/second-url');
           expect(
-            extractTerminalUrlAt(
+            _extractUrlAt(
               bullets,
               VtCellOffset(indent.length + 6, 0),
             ),
             'https://example.com/first-link',
           );
           expect(
-            extractTerminalUrlAt(
+            _extractUrlAt(
               bullets,
               VtCellOffset(indent.length + 6, 1),
             ),
             'https://example.com/second-url',
           );
           expect(
-            extractTerminalUrlAt(bullets, VtCellOffset(indent.length, 1)),
+            _extractUrlAt(bullets, VtCellOffset(indent.length, 1)),
             isNull,
           );
         }
@@ -805,24 +814,24 @@ void main() {
         numbered.writeText('\x1b[1;1H1. https://example.com/first-link');
         numbered.writeText('\x1b[2;1H2. https://example.com/second-url');
         expect(
-          extractTerminalUrlAt(numbered, const VtCellOffset(8, 0)),
+          _extractUrlAt(numbered, const VtCellOffset(8, 0)),
           'https://example.com/first-link',
         );
         expect(
-          extractTerminalUrlAt(numbered, const VtCellOffset(8, 1)),
+          _extractUrlAt(numbered, const VtCellOffset(8, 1)),
           'https://example.com/second-url',
         );
-        expect(extractTerminalUrlAt(numbered, const VtCellOffset(0, 1)), isNull);
+        expect(_extractUrlAt(numbered, const VtCellOffset(0, 1)), isNull);
 
         // Shell transcript at width 32
         final shell = _createTerminal()..resize(32, 10);
         shell.writeText('\x1b[1;1H\$ curl https://example.com/paths');
         shell.writeText('\x1b[2;1H\$ ls -la');
         expect(
-          extractTerminalUrlAt(shell, const VtCellOffset(12, 0)),
+          _extractUrlAt(shell, const VtCellOffset(12, 0)),
           'https://example.com/paths',
         );
-        expect(extractTerminalUrlAt(shell, const VtCellOffset(0, 1)), isNull);
+        expect(_extractUrlAt(shell, const VtCellOffset(0, 1)), isNull);
       },
     );
 
@@ -837,8 +846,8 @@ void main() {
         ];
         for (final (cols, rows, hitCol, expected, missCol) in noJoinCases) {
           final t = _termWithRows(cols, rows);
-          expect(extractTerminalUrlAt(t, VtCellOffset(hitCol, 0)), expected);
-          expect(extractTerminalUrlAt(t, VtCellOffset(missCol, 1)), isNull);
+          expect(_extractUrlAt(t, VtCellOffset(hitCol, 0)), expected);
+          expect(_extractUrlAt(t, VtCellOffset(missCol, 1)), isNull);
         }
 
         // Split inside `://` and wrapped host dots still join cleanly.
@@ -859,7 +868,7 @@ void main() {
         for (final (cols, rows, expected) in joinCases) {
           final t = _termWithRows(cols, rows);
           for (var row = 0; row < rows.length; row++) {
-            expect(extractTerminalUrlAt(t, VtCellOffset(5, row)), expected);
+            expect(_extractUrlAt(t, VtCellOffset(5, row)), expected);
           }
         }
       },
@@ -881,10 +890,10 @@ void main() {
         );
 
         expect(
-          extractTerminalUrlAt(terminal, const VtCellOffset(10, 1)),
+          _extractUrlAt(terminal, const VtCellOffset(10, 1)),
           'https://example.com/deployments/2026/04/status-dashboard-production-east-1',
         );
-        expect(extractTerminalUrlAt(terminal, const VtCellOffset(2, 2)), isNull);
+        expect(_extractUrlAt(terminal, const VtCellOffset(2, 2)), isNull);
       },
     );
 
@@ -899,11 +908,11 @@ void main() {
         terminal.writeText('\x1b[4;1H└────────────────────────────┘');
 
         const expected = 'https://example.com/a/long/boxed/url?x=1';
-        expect(extractTerminalUrlAt(terminal, const VtCellOffset(5, 1)), expected);
-        expect(extractTerminalUrlAt(terminal, const VtCellOffset(5, 2)), expected);
-        expect(extractTerminalUrlAt(terminal, const VtCellOffset(0, 1)), isNull);
-        expect(extractTerminalUrlAt(terminal, const VtCellOffset(29, 1)), isNull);
-        expect(extractTerminalUrlAt(terminal, const VtCellOffset(29, 2)), isNull);
+        expect(_extractUrlAt(terminal, const VtCellOffset(5, 1)), expected);
+        expect(_extractUrlAt(terminal, const VtCellOffset(5, 2)), expected);
+        expect(_extractUrlAt(terminal, const VtCellOffset(0, 1)), isNull);
+        expect(_extractUrlAt(terminal, const VtCellOffset(29, 1)), isNull);
+        expect(_extractUrlAt(terminal, const VtCellOffset(29, 2)), isNull);
       },
     );
   });
@@ -970,43 +979,43 @@ void main() {
 
       expect(terminal.captureFrame().viewportRows[0].text, 'see #376 now');
       for (var x = 4; x < 8; x++) {
-        expect(extractTerminalUrlAt(terminal, VtCellOffset(x, 0)), pr);
+        expect(_extractUrlAt(terminal, VtCellOffset(x, 0)), pr);
       }
       // The cells either side of the label are not part of the link.
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(3, 0)), isNull);
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(8, 0)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(3, 0)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(8, 0)), isNull);
     });
 
     test('the same label without OSC 8 still returns null', () {
       terminal.writeText('see #376 now\r\n');
 
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(5, 0)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(5, 0)), isNull);
     });
 
     test('BEL-terminated OSC 8 with params also resolves', () {
       terminal.writeText('\x1b]8;id=pr376;$pr\x07#376\x1b]8;;\x07\r\n');
 
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(1, 0)), pr);
+      expect(_extractUrlAt(terminal, const VtCellOffset(1, 0)), pr);
     });
 
     test('a URI containing `;` is kept whole', () {
       const uri = 'https://example.com/a;b=1?x=2';
       terminal.writeText('${osc8(uri, 'link')}\r\n');
 
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(0, 0)), uri);
+      expect(_extractUrlAt(terminal, const VtCellOffset(0, 0)), uri);
     });
 
     test('the OSC 8 target wins over URL-shaped label text', () {
       terminal.writeText('${osc8(pr, 'https://example.com/other')}\r\n');
 
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(10, 0)), pr);
+      expect(_extractUrlAt(terminal, const VtCellOffset(10, 0)), pr);
     });
 
     test('a plain-text URL keeps resolving next to an OSC 8 link', () {
       terminal.writeText('${osc8(pr, '#376')} http://localhost:5173/app\r\n');
 
       expect(
-        extractTerminalUrlAt(terminal, const VtCellOffset(10, 0)),
+        _extractUrlAt(terminal, const VtCellOffset(10, 0)),
         'http://localhost:5173/app',
       );
     });
@@ -1014,15 +1023,15 @@ void main() {
     test('SGR reset inside a link does not close it', () {
       terminal.writeText('\x1b]8;;$pr\x1b\\\x1b[1m#3\x1b[0m76\x1b]8;;\x1b\\\r\n');
 
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(3, 0)), pr);
+      expect(_extractUrlAt(terminal, const VtCellOffset(3, 0)), pr);
     });
 
     test('a non-http OSC 8 target is not tappable', () {
       terminal.writeText('${osc8('mailto:a@example.com', 'mail')}\r\n');
       terminal.writeText('${osc8('file:///etc/passwd', 'file')}\r\n');
 
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(0, 0)), isNull);
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(0, 1)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(0, 0)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(0, 1)), isNull);
     });
 
     test('the link marks the frame cell so the cell distinguishes linked text', () {
@@ -1039,7 +1048,7 @@ void main() {
       terminal.writeText('${osc8(huge, '#1')}\r\n');
 
       expect(terminal.captureFrame().viewportRows[0].text, '#1');
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(0, 0)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(0, 0)), isNull);
     });
 
     test('an out-of-range offset returns null', () {
@@ -1054,8 +1063,8 @@ void main() {
       terminal.resize(20, 10);
       terminal.writeText('${osc8(pr, 'https://github.com/wsxiaoys/tunn.sh')}\r\n');
 
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(4, 0)), pr);
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(4, 1)), pr);
+      expect(_extractUrlAt(terminal, const VtCellOffset(4, 0)), pr);
+      expect(_extractUrlAt(terminal, const VtCellOffset(4, 1)), pr);
     });
   });
 
@@ -1143,7 +1152,7 @@ void main() {
         );
       }
       // extractTerminalUrlAt still excludes file:// links.
-      expect(extractTerminalUrlAt(terminal, const VtCellOffset(1, 0)), isNull);
+      expect(_extractUrlAt(terminal, const VtCellOffset(1, 0)), isNull);
     });
 
     test('matches home, absolute, explicit relative, and bare multi-segment paths', () {

@@ -243,12 +243,6 @@ class RoomController extends ChangeNotifier {
     await _repository.saveActiveInvite(null);
   }
 
-  /// Returns to onboarding without discarding the identity, so the same public
-  /// key can be re-enrolled. Kept for the error-state "Re-enroll" action;
-  /// delegates to [disconnect] so the state is persisted too.
-  void showOnboarding() {
-    unawaited(disconnect());
-  }
 
   Future<void> setRelay(RelayConfig config) async {
     _stateEpoch += 1;
@@ -360,12 +354,6 @@ class RoomController extends ChangeNotifier {
     session.cancel();
   }
 
-  /// Clears the last pairing error (the user is editing a new link).
-  void clearPairingError() {
-    if (_pairingError == null) return;
-    _pairingError = null;
-    _notify();
-  }
 
   void _endPairing(String? error) {
     _pairing = null;
@@ -394,15 +382,6 @@ class RoomController extends ChangeNotifier {
   /// refresh buttons stay quiet.
   Future<void> pullRefresh() => _refresh(trigger: RefreshTrigger.pull);
 
-  /// Applies one raw line from `info --json --watch`. Unparsable lines and
-  /// `{"error":...}` notices are ignored so a stream end never puts the room
-  /// into [RoomStatus.error] or clears the node list.
-  void applyWatchedLine(String line) {
-    if (_disposed) return;
-    final parsed = RoomInfo.tryParse(line);
-    if (parsed == null) return;
-    applyWatchedRoom(parsed);
-  }
 
   /// Applies a live `info --json --watch` snapshot (room + nodes + agents)
   /// without writing the local cache. Clears any stale error line and moves
@@ -658,31 +637,11 @@ class RoomController extends ChangeNotifier {
   static bool _sameRoomInfo(RoomInfo? a, RoomInfo? b) {
     if (identical(a, b)) return true;
     if (a == null || b == null) return false;
-    if (a.room != b.room ||
-        a.self != b.self ||
-        a.relayHostKey != b.relayHostKey ||
-        a.nodes.length != b.nodes.length ||
-        !listEquals(a.devices, b.devices)) {
-      return false;
-    }
-    for (var i = 0; i < a.nodes.length; i++) {
-      final na = a.nodes[i];
-      final nb = b.nodes[i];
-      if (na.name != nb.name ||
-          na.status != nb.status ||
-          na.platform != nb.platform ||
-          na.note != nb.note ||
-          na.restricted != nb.restricted ||
-          na.relay != nb.relay ||
-          na.nat != nb.nat ||
-          na.hostKey != nb.hostKey ||
-          na.shell != nb.shell ||
-          na.hasVerifiedAgentsSnapshot != nb.hasVerifiedAgentsSnapshot ||
-          !listEquals(na.agents, nb.agents)) {
-        return false;
-      }
-    }
-    return true;
+    return a.room == b.room &&
+        a.self == b.self &&
+        a.relayHostKey == b.relayHostKey &&
+        listEquals(a.devices, b.devices) &&
+        sameRoomNodes(a.nodes, b.nodes, includeAgents: true);
   }
 
   RoomInfo _decodeAgents(RoomInfo room) {

@@ -45,12 +45,14 @@ void main() {
     expect(workspace.sessions, hasLength(2));
     expect(duplicateFirstSession, same(firstSession));
     expect(workspace.activeSession, same(secondSession));
-    expect(workspace.liveSessionCount, 0);
+    expect(firstSession.isConnected, isFalse);
+    expect(secondSession.isConnected, isFalse);
 
     await firstSession.connect();
-    expect(workspace.liveSessionCount, 1);
+    expect(firstSession.isConnected, isTrue);
+    expect(secondSession.isConnected, isFalse);
     await secondSession.connect();
-    expect(workspace.liveSessionCount, 2);
+    expect(secondSession.isConnected, isTrue);
 
     workspace.activate(firstSession);
     expect(workspace.activeSession, same(firstSession));
@@ -58,11 +60,10 @@ void main() {
     await workspace.close(firstSession);
     expect(workspace.sessions, hasLength(1));
     expect(workspace.activeSession, same(secondSession));
-    expect(workspace.liveSessionCount, 1);
+    expect(workspace.sessions.single.isConnected, isTrue);
 
     await workspace.closeAll();
     expect(workspace.sessions, isEmpty);
-    expect(workspace.liveSessionCount, 0);
   });
 
   test('closeAll tears every session down in parallel', () async {
@@ -78,7 +79,8 @@ void main() {
     final second = workspace.open(buildHost('second'));
     await first.connect();
     await second.connect();
-    expect(workspace.liveSessionCount, 2);
+    expect(first.isConnected, isTrue);
+    expect(second.isConnected, isTrue);
 
     var finished = false;
     unawaited(workspace.closeAll().then((_) => finished = true));

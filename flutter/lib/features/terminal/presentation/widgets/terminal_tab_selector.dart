@@ -483,32 +483,9 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
     }
   }
 
-  List<String> _recentFolderSuggestions() {
-    final seen = <String>{};
-    final out = <String>[];
-    void add(String? raw) {
-      if (raw == null || raw.isEmpty) {
-        return;
-      }
-      final normalized = normalizeFolderPath(raw);
-      if (normalized.isEmpty ||
-          isTransientFolderPath(normalized) ||
-          !seen.add(normalized)) {
-        return;
-      }
-      out.add(normalized);
-    }
-
-    for (final folder in widget.recentFolders) {
-      add(folder);
-    }
-    add(widget.session.cwd);
-    add(_home);
-    if (out.length > 10) {
-      return out.sublist(0, 10);
-    }
-    return out;
-  }
+  List<String> _recentFolderSuggestions() => collectRecentFolderSuggestions(
+    <String?>[...widget.recentFolders, widget.session.cwd, _home],
+  );
 
   @override
   Widget build(BuildContext context) {

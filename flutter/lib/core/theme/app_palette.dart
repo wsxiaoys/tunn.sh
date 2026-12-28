@@ -37,9 +37,6 @@ class AppTerminalTheme {
     required this.brightMagenta,
     required this.brightCyan,
     required this.brightWhite,
-    required this.searchHitBackground,
-    required this.searchHitBackgroundCurrent,
-    required this.searchHitForeground,
   });
 
   final Color cursor;
@@ -62,9 +59,6 @@ class AppTerminalTheme {
   final Color brightMagenta;
   final Color brightCyan;
   final Color brightWhite;
-  final Color searchHitBackground;
-  final Color searchHitBackgroundCurrent;
-  final Color searchHitForeground;
 
   /// Converts to `vt`'s [TerminalTheme] for [VtTerminalView].
   TerminalTheme toVtTheme() => TerminalTheme(
@@ -299,9 +293,6 @@ extension AppPaletteDetails on AppPalette {
       ? keyActive
       : (_spec.keyActiveLight ?? hairlineFor(b));
 
-  Color get accentSoft => accent.withValues(alpha: 0.16);
-  Color get accentGlow => accent.withValues(alpha: 0.08);
-  Color get accentOnDark => Color.lerp(accent, Colors.black, 0.55)!;
 
   Color get canvasLight => _spec.canvasLight;
   Color get panelLight =>
@@ -334,10 +325,6 @@ extension AppPaletteDetails on AppPalette {
       b == Brightness.dark ? subtleForeground : subtleForegroundLight;
 
   Color terminalBackgroundFor(Brightness b) => canvasFor(b);
-  Color terminalPanelFor(Brightness b) => panelFor(b);
-  Color terminalForegroundFor(Brightness b) => foregroundFor(b);
-  Color terminalMutedForegroundFor(Brightness b) => mutedForegroundFor(b);
-  Color terminalBorderFor(Brightness b) => hairlineFor(b);
 
   AppTerminalTheme terminalThemeFor(Brightness brightness) =>
       brightness == Brightness.dark ? terminalTheme : lightTerminalTheme;

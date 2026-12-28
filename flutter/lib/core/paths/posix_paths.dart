@@ -159,6 +159,32 @@ bool isTransientFolderPath(String path) {
   return false;
 }
 
+/// Normalizes, filters out empty/transient paths, deduplicates, and caps
+/// recent-directory [candidates] to at most [maxCount] entries.
+List<String> collectRecentFolderSuggestions(
+  Iterable<String?> candidates, {
+  int maxCount = 10,
+}) {
+  final seen = <String>{};
+  final out = <String>[];
+  for (final raw in candidates) {
+    if (raw == null || raw.isEmpty) {
+      continue;
+    }
+    final normalized = normalizeFolderPath(raw);
+    if (normalized.isEmpty ||
+        isTransientFolderPath(normalized) ||
+        !seen.add(normalized)) {
+      continue;
+    }
+    out.add(normalized);
+    if (out.length >= maxCount) {
+      break;
+    }
+  }
+  return List<String>.unmodifiable(out);
+}
+
 /// Short chip labels for [paths]: `~` for [home], otherwise the folder's
 /// [baseName], disambiguating colliding basenames with `<parent>/<base>`.
 Map<String, String> disambiguatedFolderLabels(
