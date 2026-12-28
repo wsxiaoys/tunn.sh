@@ -25,6 +25,8 @@ Widget _buildApp({
   bool autoResize = true,
   bool lockMainBufferHeight = false,
   double keyboardInset = 0.0,
+  double? stableViewportHeight,
+  EdgeInsets? padding,
   GlobalKey<VtTerminalViewState>? viewKey,
   GlobalKey? repaintBoundaryKey,
   Size? repaintBoundarySize,
@@ -42,6 +44,8 @@ Widget _buildApp({
       autoResize: autoResize,
       lockMainBufferHeight: lockMainBufferHeight,
       keyboardInset: keyboardInset,
+      stableViewportHeight: stableViewportHeight,
+      padding: padding,
       repaint: repaint,
       onResize: onResize,
     ),
@@ -787,4 +791,294 @@ void main() {
       expect(resizes, isEmpty);
     },
   );
+
+  for (final autoResize in const [false, true]) {
+    testWidgets(
+      'stableViewportHeight locks primary-screen rows across transient bottom chrome '
+      'shrinks and keeps intraScrollY/stickToBottom working (autoResize: $autoResize)',
+      (tester) async {
+        const restingHeight = 360.0;
+        const padding = EdgeInsets.fromLTRB(0, 6, 0, 4);
+        const bottomPrompt = 'PROMPT> stable-height-bottom';
+
+        final resizes = <_ResizeEvent>[];
+        final terminal = VtTerminal(cols: autoResize ? 80 : 120, rows: 24);
+        final viewKey = GlobalKey<VtTerminalViewState>();
+        final scrollController = ScrollController();
+        final heightNotifier = ValueNotifier<double>(restingHeight);
+        final repaint = ValueNotifier<int>(0);
+        addTearDown(() {
+          scrollController.dispose();
+          heightNotifier.dispose();
+          repaint.dispose();
+          terminal.dispose();
+        });
+
+        await tester.pumpWidget(
+          ValueListenableBuilder<double>(
+            valueListenable: heightNotifier,
+            builder: (_, height, _) => _buildApp(
+              terminal: terminal,
+              devicePixelRatio: 2.0,
+              size: Size(400, height),
+              autoResize: autoResize,
+              lockMainBufferHeight: true,
+              stableViewportHeight: restingHeight,
+              padding: padding,
+              viewKey: viewKey,
+              scrollController: scrollController,
+              repaint: repaint,
+              onResize: (c, r, pw, ph) => resizes.add((
+                columns: c,
+                rows: r,
+                pixelWidth: pw,
+                pixelHeight: ph,
+              )),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        final lockedRows = terminal.rows;
+        final lockedCols = terminal.cols;
+        expect(lockedRows, greaterThan(12));
+        resizes.clear();
+
+        // Populate scrollback and a recognizable prompt at the bottom row.
+        for (var i = 0; i < lockedRows + 10; i++) {
+          _write(terminal, 'row-${i.toString().padLeft(2, '0')}\r\n');
+        }
+        _write(terminal, bottomPrompt);
+        repaint.value++;
+        await tester.pump();
+
+        final promptRow = terminal.cursorY;
+        expect(_viewportRowText(terminal, promptRow), bottomPrompt);
+        expect(viewKey.currentState!.isStickingToBottom, isTrue);
+
+        // Simulate compose bar ON (1 line), multi-line compose growth (2..4 lines),
+        // 2-row key drawer expansion, and collapsing back to resting height.
+        for (final h in const [
+          300.0,
+          260.0,
+          220.0,
+          174.0,
+          260.0,
+          300.0,
+          restingHeight,
+        ]) {
+          heightNotifier.value = h;
+          await tester.pump();
+
+          expect(resizes, isEmpty, reason: 'unexpected resize at height=$h');
+          expect(terminal.rows, lockedRows);
+          expect(terminal.cols, lockedCols);
+          expect(viewKey.currentState!.isStickingToBottom, isTrue);
+          expect(
+            scrollController.offset,
+            closeTo(scrollController.position.maxScrollExtent, 0.5),
+          );
+
+          final innerHeight = h - padding.vertical;
+          final bottomCell = viewKey.currentState!.localPositionToCell(
+            Offset(1, innerHeight - 1),
+          );
+          expect(bottomCell.y, promptRow);
+          expect(_viewportRowText(terminal, bottomCell.y), bottomPrompt);
+        }
+      },
+    );
+  }
+
+  testWidgets(
+    'stableViewportHeight keeps rows invariant when mounted with transient chrome open and then closed',
+    (tester) async {
+      const restingHeight = 360.0;
+      const shrunkHeight = 250.0;
+      const padding = EdgeInsets.fromLTRB(0, 6, 0, 4);
+
+      final refTerminal = VtTerminal(cols: 80, rows: 24);
+      addTearDown(refTerminal.dispose);
+      await tester.pumpWidget(
+        _buildApp(
+          terminal: refTerminal,
+          devicePixelRatio: 2.0,
+          size: const Size(400, restingHeight),
+          lockMainBufferHeight: true,
+          stableViewportHeight: restingHeight,
+          padding: padding,
+          onResize: (_, _, _, _) {},
+        ),
+      );
+      await tester.pump();
+      final rRef = refTerminal.rows;
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+
+      final resizes = <_ResizeEvent>[];
+      final terminal = VtTerminal(cols: 80, rows: 24);
+      final heightNotifier = ValueNotifier<double>(shrunkHeight);
+      addTearDown(() {
+        heightNotifier.dispose();
+        terminal.dispose();
+      });
+
+      await tester.pumpWidget(
+        ValueListenableBuilder<double>(
+          valueListenable: heightNotifier,
+          builder: (_, height, _) => _buildApp(
+            terminal: terminal,
+            devicePixelRatio: 2.0,
+            size: Size(400, height),
+            lockMainBufferHeight: true,
+            stableViewportHeight: restingHeight,
+            padding: padding,
+            onResize: (c, r, pw, ph) => resizes.add((
+              columns: c,
+              rows: r,
+              pixelWidth: pw,
+              pixelHeight: ph,
+            )),
+          ),
+        ),
+      );
+      await tester.pump();
+      resizes.clear();
+      expect(terminal.rows, rRef);
+
+      heightNotifier.value = restingHeight;
+      await tester.pump();
+      expect(terminal.rows, rRef);
+      expect(resizes, isEmpty);
+    },
+  );
+
+  for (final autoResize in const [false, true]) {
+    testWidgets(
+      'changing stableViewportHeight alongside widget height reflows rows '
+      '(including while transient chrome is open, autoResize: $autoResize)',
+      (tester) async {
+        const padding = EdgeInsets.fromLTRB(0, 6, 0, 4);
+        final resizes = <_ResizeEvent>[];
+        final terminal = VtTerminal(cols: autoResize ? 80 : 120, rows: 24);
+        final layoutNotifier =
+            ValueNotifier<({double height, double stableHeight})>((
+              height: 650.0,
+              stableHeight: 650.0,
+            ));
+        addTearDown(() {
+          layoutNotifier.dispose();
+          terminal.dispose();
+        });
+
+        await tester.pumpWidget(
+          ValueListenableBuilder<({double height, double stableHeight})>(
+            valueListenable: layoutNotifier,
+            builder: (_, layout, _) => _buildApp(
+              terminal: terminal,
+              devicePixelRatio: 2.0,
+              size: Size(858, layout.height),
+              autoResize: autoResize,
+              lockMainBufferHeight: true,
+              stableViewportHeight: layout.stableHeight,
+              padding: padding,
+              onResize: (c, r, pw, ph) => resizes.add((
+                columns: c,
+                rows: r,
+                pixelWidth: pw,
+                pixelHeight: ph,
+              )),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        final portraitRows = terminal.rows;
+        final initialCols = terminal.cols;
+        resizes.clear();
+
+        // Landscape rotation with no transient chrome open: rows reflow.
+        layoutNotifier.value = (height: 260.0, stableHeight: 260.0);
+        await tester.pump();
+        expect(resizes.length, 1);
+        expect(resizes.single.columns, initialCols);
+        expect(terminal.rows, lessThan(portraitRows));
+        final landscapeRows = terminal.rows;
+
+        // Open compose bar in landscape: rows stay locked at landscapeRows.
+        layoutNotifier.value = (height: 190.0, stableHeight: 260.0);
+        await tester.pump();
+        expect(resizes.length, 1);
+        expect(terminal.rows, landscapeRows);
+
+        // Rotate back to portrait while compose bar remains open: rows grow to portraitRows.
+        layoutNotifier.value = (height: 580.0, stableHeight: 650.0);
+        await tester.pump();
+        expect(resizes.length, 2);
+        expect(terminal.rows, portraitRows);
+
+        // Rotate to landscape while compose bar remains open: rows shrink to landscapeRows.
+        layoutNotifier.value = (height: 190.0, stableHeight: 260.0);
+        await tester.pump();
+        expect(resizes.length, 3);
+        expect(terminal.rows, landscapeRows);
+      },
+    );
+
+    testWidgets(
+      'alternate screen reflows rows across transient chrome shrink even with stableViewportHeight '
+      '(autoResize: $autoResize)',
+      (tester) async {
+        final resizes = <_ResizeEvent>[];
+        final terminal = VtTerminal(cols: autoResize ? 80 : 120, rows: 24);
+        final heightNotifier = ValueNotifier<double>(360.0);
+        final repaint = ValueNotifier<int>(0);
+        addTearDown(() {
+          heightNotifier.dispose();
+          repaint.dispose();
+          terminal.dispose();
+        });
+
+        await tester.pumpWidget(
+          ValueListenableBuilder<double>(
+            valueListenable: heightNotifier,
+            builder: (_, height, _) => _buildApp(
+              terminal: terminal,
+              devicePixelRatio: 2.0,
+              size: Size(400, height),
+              autoResize: autoResize,
+              lockMainBufferHeight: true,
+              stableViewportHeight: 360.0,
+              repaint: repaint,
+              onResize: (c, r, pw, ph) => resizes.add((
+                columns: c,
+                rows: r,
+                pixelWidth: pw,
+                pixelHeight: ph,
+              )),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        _write(terminal, '\x1b[?1049h');
+        expect(terminal.activeScreen, TerminalScreen.alternate);
+        repaint.value++;
+        await tester.pump();
+
+        final altInitialRows = terminal.rows;
+        final initialCols = terminal.cols;
+        resizes.clear();
+
+        // Compose bar shrinks visible height while stableViewportHeight stays at 360.
+        heightNotifier.value = 240.0;
+        await tester.pump();
+
+        expect(resizes.length, 1);
+        expect(resizes.single.columns, initialCols);
+        expect(terminal.rows, lessThan(altInitialRows));
+        expect(resizes.single.rows, terminal.rows);
+      },
+    );
+  }
 }

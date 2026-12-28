@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -148,193 +150,209 @@ class _TerminalPaneState extends State<TerminalPane> {
     final floatingDock = widget.floatingDock;
     final overlayState = resolveTerminalOverlayState(widget.session);
     final isLive = overlayState is TerminalOverlayLive;
+    final collapsedKeyBarHeight = TerminalKeyboardBar.collapsedHeight(
+      rows: input.keyboardRows,
+      bottomSafePadding: MediaQuery.paddingOf(context).bottom,
+    );
 
-    return Column(
-      children: [
-        Expanded(
-          child: Stack(
-            children: [
-              NotificationListener<ScrollNotification>(
-                onNotification: (notification) {
-                  if (notification.metrics.axis == Axis.vertical) {
-                    _updateScrollMetrics(notification.metrics);
-                  }
-                  return false;
-                },
-                child: NotificationListener<ScrollMetricsNotification>(
-                  onNotification: (notification) {
-                    if (notification.metrics.axis == Axis.vertical) {
-                      _updateScrollMetrics(notification.metrics);
-                    }
-                    return false;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final stableSurfaceHeight = constraints.hasBoundedHeight
+            ? math.max(
+                0.0,
+                (constraints.maxHeight + input.keyboardInset) -
+                    collapsedKeyBarHeight,
+              )
+            : null;
+        return Column(
+          children: [
+            Expanded(
+              child: Stack(
+                children: [
+                  NotificationListener<ScrollNotification>(
+                    onNotification: (notification) {
+                      if (notification.metrics.axis == Axis.vertical) {
+                        _updateScrollMetrics(notification.metrics);
+                      }
+                      return false;
+                    },
+                    child: NotificationListener<ScrollMetricsNotification>(
+                      onNotification: (notification) {
+                        if (notification.metrics.axis == Axis.vertical) {
+                          _updateScrollMetrics(notification.metrics);
+                        }
+                        return false;
+                      },
+                      child: Container(
+                        color: style.palette.terminalBackgroundFor(
+                          style.brightness,
+                        ),
+                        // One terminal page = one node. Only the active session
+                        // is mounted; the VT buffer lives on the session's
+                        // Terminal, so re-attaching repaints the scrollback.
+                        child: TerminalSurface(
+                          key: ValueKey(widget.session.host.id),
+                          session: widget.session,
+                          palette: style.palette,
+                          brightness: style.brightness,
+                          fontFamily: style.fontFamily,
+                          fontSize: style.fontSize,
+                          onFontSizeChanged: style.onFontSizeChanged,
+                          terminalMouseInput: style.terminalMouseInput,
+                          focusNode: input.focusNode,
+                          scrollController: input.scrollController,
+                          scrollToBottomSignal: input.scrollToBottomSignal,
+                          readOnly: input.inputLineActive,
+                          autoResize: style.autoResize,
+                          keyboardInset: input.keyboardInset,
+                          stableViewportHeight: stableSurfaceHeight,
+                          onTapTerminal: callbacks.onTapTerminal,
+                          onTapUrl: callbacks.onTapUrl,
+                          onTapFilePath: callbacks.onTapFilePath,
+                          onClaimPlainTextFilePath:
+                              callbacks.onClaimPlainTextFilePath,
+                          onInvalidateTapResolution:
+                              callbacks.onInvalidateTapResolution,
+                          onCommentSelection: callbacks.onCommentSelection,
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (isLive &&
+                      nextBlocked.showPill &&
+                      nextBlocked.targets.isNotEmpty &&
+                      nextBlocked.onSelectTarget != null)
+                    Positioned(
+                      left: 12,
+                      right: _showScrollToBottom
+                          ? 12 + TerminalScrollToBottomButton.size + 10
+                          : 12,
+                      bottom: 12,
+                      child: Align(
+                        alignment: _showScrollToBottom
+                            ? Alignment.bottomLeft
+                            : Alignment.bottomCenter,
+                        child: TerminalNextBlockedPill(
+                          target: nextBlocked.targets.first,
+                          remainingCount: nextBlocked.targets.length,
+                          currentNodeName: widget.session.host.name,
+                          palette: style.palette,
+                          brightness: style.brightness,
+                          onTap: nextBlocked.onSelectTarget!,
+                          onDismiss: nextBlocked.onDismissPill ?? () {},
+                        ),
+                      ),
+                    ),
+                  if (isLive)
+                    Positioned(
+                      right: 12,
+                      bottom: 12,
+                      child: TerminalScrollToBottomButton(
+                        visible: _showScrollToBottom,
+                        palette: style.palette,
+                        brightness: style.brightness,
+                        onPressed: input.onScrollToBottom,
+                      ),
+                    ),
+                  if (isLive && floatingDock.items.isNotEmpty)
+                    Positioned.fill(
+                      child: TerminalFloatingDock(
+                        items: floatingDock.items,
+                        edge: floatingDock.edge,
+                        verticalFraction: floatingDock.verticalFraction,
+                        tucked: floatingDock.tucked,
+                        avoidBottomRightButton: _showScrollToBottom,
+                        palette: style.palette,
+                        brightness: style.brightness,
+                        onDockPositionChanged: (edge, fraction) => floatingDock
+                            .onPositionChanged
+                            ?.call(edge, fraction),
+                        onTuckedChanged: (tucked) =>
+                            floatingDock.onTuckedChanged?.call(tucked),
+                        onRestoreItem: (item) =>
+                            floatingDock.onRestoreItem?.call(item),
+                        onOpenSwitcher: () =>
+                            floatingDock.onOpenSwitcher?.call(),
+                        onDismissItem: (item) =>
+                            floatingDock.onDismissItem?.call(item),
+                        onDismissAll: () => floatingDock.onDismissItems?.call(),
+                      ),
+                    ),
+                  switch (overlayState) {
+                    TerminalOverlayLive() => const SizedBox.shrink(),
+                    TerminalOverlaySwitching(
+                      :final tabTitle,
+                      :final blocker,
+                      :final isCreating,
+                      :final previewSnippet,
+                      :final previewTimestamp,
+                      :final previewAlertState,
+                    ) =>
+                      Positioned.fill(
+                        child: TerminalSwitchingOverlay(
+                          palette: style.palette,
+                          brightness: style.brightness,
+                          tabTitle: tabTitle,
+                          blocker: blocker,
+                          isCreating: isCreating,
+                          previewSnippet: previewSnippet,
+                          previewTimestamp: previewTimestamp,
+                          previewAlertState: previewAlertState,
+                        ),
+                      ),
+                    TerminalOverlayDisconnected(
+                      :final isReconnecting,
+                      :final failed,
+                    ) =>
+                      Positioned.fill(
+                        child: TerminalDisconnectedOverlay(
+                          isReconnecting: isReconnecting,
+                          failed: failed,
+                          palette: style.palette,
+                          brightness: style.brightness,
+                          onReconnect: () => widget.session
+                              .reconnectOnUserIntent(allowFailed: true),
+                        ),
+                      ),
                   },
-                  child: Container(
-                    color: style.palette.terminalBackgroundFor(
-                      style.brightness,
-                    ),
-                    // One terminal page = one node. Only the active session
-                    // is mounted; the VT buffer lives on the session's
-                    // Terminal, so re-attaching repaints the scrollback.
-                    child: TerminalSurface(
-                      key: ValueKey(widget.session.host.id),
-                      session: widget.session,
-                      palette: style.palette,
-                      brightness: style.brightness,
-                      fontFamily: style.fontFamily,
-                      fontSize: style.fontSize,
-                      onFontSizeChanged: style.onFontSizeChanged,
-                      terminalMouseInput: style.terminalMouseInput,
-                      focusNode: input.focusNode,
-                      scrollController: input.scrollController,
-                      scrollToBottomSignal: input.scrollToBottomSignal,
-                      readOnly: input.inputLineActive,
-                      autoResize: style.autoResize,
-                      keyboardInset: input.keyboardInset,
-                      onTapTerminal: callbacks.onTapTerminal,
-                      onTapUrl: callbacks.onTapUrl,
-                      onTapFilePath: callbacks.onTapFilePath,
-                      onClaimPlainTextFilePath:
-                          callbacks.onClaimPlainTextFilePath,
-                      onInvalidateTapResolution:
-                          callbacks.onInvalidateTapResolution,
-                      onCommentSelection: callbacks.onCommentSelection,
-                    ),
-                  ),
-                ),
+                ],
               ),
-              if (isLive &&
-                  nextBlocked.showPill &&
-                  nextBlocked.targets.isNotEmpty &&
-                  nextBlocked.onSelectTarget != null)
-                Positioned(
-                  left: 12,
-                  right: _showScrollToBottom
-                      ? 12 + TerminalScrollToBottomButton.size + 10
-                      : 12,
-                  bottom: 12,
-                  child: Align(
-                    alignment: _showScrollToBottom
-                        ? Alignment.bottomLeft
-                        : Alignment.bottomCenter,
-                    child: TerminalNextBlockedPill(
-                      target: nextBlocked.targets.first,
-                      remainingCount: nextBlocked.targets.length,
-                      currentNodeName: widget.session.host.name,
-                      palette: style.palette,
-                      brightness: style.brightness,
-                      onTap: nextBlocked.onSelectTarget!,
-                      onDismiss: nextBlocked.onDismissPill ?? () {},
-                    ),
-                  ),
-                ),
-              if (isLive)
-                Positioned(
-                  right: 12,
-                  bottom: 12,
-                  child: TerminalScrollToBottomButton(
-                    visible: _showScrollToBottom,
-                    palette: style.palette,
-                    brightness: style.brightness,
-                    onPressed: input.onScrollToBottom,
-                  ),
-                ),
-              if (isLive && floatingDock.items.isNotEmpty)
-                Positioned.fill(
-                  child: TerminalFloatingDock(
-                    items: floatingDock.items,
-                    edge: floatingDock.edge,
-                    verticalFraction: floatingDock.verticalFraction,
-                    tucked: floatingDock.tucked,
-                    avoidBottomRightButton: _showScrollToBottom,
-                    palette: style.palette,
-                    brightness: style.brightness,
-                    onDockPositionChanged: (edge, fraction) =>
-                        floatingDock.onPositionChanged?.call(edge, fraction),
-                    onTuckedChanged: (tucked) =>
-                        floatingDock.onTuckedChanged?.call(tucked),
-                    onRestoreItem: (item) =>
-                        floatingDock.onRestoreItem?.call(item),
-                    onOpenSwitcher: () => floatingDock.onOpenSwitcher?.call(),
-                    onDismissItem: (item) =>
-                        floatingDock.onDismissItem?.call(item),
-                    onDismissAll: () => floatingDock.onDismissItems?.call(),
-                  ),
-                ),
-              switch (overlayState) {
-                TerminalOverlayLive() => const SizedBox.shrink(),
-                TerminalOverlaySwitching(
-                  :final tabTitle,
-                  :final blocker,
-                  :final isCreating,
-                  :final previewSnippet,
-                  :final previewTimestamp,
-                  :final previewAlertState,
-                ) =>
-                  Positioned.fill(
-                    child: TerminalSwitchingOverlay(
-                      palette: style.palette,
-                      brightness: style.brightness,
-                      tabTitle: tabTitle,
-                      blocker: blocker,
-                      isCreating: isCreating,
-                      previewSnippet: previewSnippet,
-                      previewTimestamp: previewTimestamp,
-                      previewAlertState: previewAlertState,
-                    ),
-                  ),
-                TerminalOverlayDisconnected(
-                  :final isReconnecting,
-                  :final failed,
-                ) =>
-                  Positioned.fill(
-                    child: TerminalDisconnectedOverlay(
-                      isReconnecting: isReconnecting,
-                      failed: failed,
-                      palette: style.palette,
-                      brightness: style.brightness,
-                      onReconnect: () =>
-                          widget.session.reconnectOnUserIntent(
-                            allowFailed: true,
-                          ),
-                    ),
-                  ),
-              },
-            ],
-          ),
-        ),
-        if (input.inputLineActive)
-          TerminalComposeInputBar(
-            palette: style.palette,
-            brightness: style.brightness,
-            controller: input.composeController,
-            focusNode: input.composeFocusNode,
-            onSend: callbacks.onComposeSend,
-            onInsert: callbacks.onComposeInsert,
-            modifiersArmed: () =>
-                widget.session.keyboard.ctrl || widget.session.keyboard.alt,
-            onModifierChord: widget.session.sendModifierChord,
-            onImageInserted: callbacks.onComposeImageInserted,
-            onLargeTextPasted: callbacks.onComposeLargeTextPasted,
-            queuedCommentCount: input.queuedCommentCount,
-            onOpenComments: callbacks.onOpenComments,
-          ),
-        TerminalKeyboardBar(
-          controller: widget.session,
-          focusNode: input.focusNode,
-          palette: style.palette,
-          brightness: style.brightness,
-          rows: input.keyboardRows,
-          inputLineActive: input.inputLineActive,
-          keyboardUp: input.keyboardUp,
-          onOpenTabs: callbacks.onOpenTabs,
-          onDismissKeyboard: callbacks.onDismissKeyboard,
-          onDismissBlockedKeypad: callbacks.onDismissBlockedKeypad,
-          onShowBlockedKeyboard: callbacks.onShowBlockedKeyboard,
-          onUpload: callbacks.onUpload,
-          hasRecentScreenshot: input.hasRecentScreenshot,
-          onUploadLongPress: callbacks.onUploadLongPress,
-        ),
-      ],
+            ),
+            if (input.inputLineActive)
+              TerminalComposeInputBar(
+                palette: style.palette,
+                brightness: style.brightness,
+                controller: input.composeController,
+                focusNode: input.composeFocusNode,
+                onSend: callbacks.onComposeSend,
+                onInsert: callbacks.onComposeInsert,
+                modifiersArmed: () =>
+                    widget.session.keyboard.ctrl || widget.session.keyboard.alt,
+                onModifierChord: widget.session.sendModifierChord,
+                onImageInserted: callbacks.onComposeImageInserted,
+                onLargeTextPasted: callbacks.onComposeLargeTextPasted,
+                queuedCommentCount: input.queuedCommentCount,
+                onOpenComments: callbacks.onOpenComments,
+              ),
+            TerminalKeyboardBar(
+              controller: widget.session,
+              focusNode: input.focusNode,
+              palette: style.palette,
+              brightness: style.brightness,
+              rows: input.keyboardRows,
+              inputLineActive: input.inputLineActive,
+              keyboardUp: input.keyboardUp,
+              onOpenTabs: callbacks.onOpenTabs,
+              onDismissKeyboard: callbacks.onDismissKeyboard,
+              onDismissBlockedKeypad: callbacks.onDismissBlockedKeypad,
+              onShowBlockedKeyboard: callbacks.onShowBlockedKeyboard,
+              onUpload: callbacks.onUpload,
+              hasRecentScreenshot: input.hasRecentScreenshot,
+              onUploadLongPress: callbacks.onUploadLongPress,
+            ),
+          ],
+        );
+      },
     );
   }
 }

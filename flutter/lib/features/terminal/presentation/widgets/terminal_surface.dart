@@ -40,6 +40,7 @@ class TerminalSurface extends StatefulWidget {
     this.readOnly = false,
     this.autoResize = true,
     this.keyboardInset = 0,
+    this.stableViewportHeight,
     this.onTapTerminal,
     this.onTapUrl,
     this.onTapFilePath,
@@ -72,9 +73,13 @@ class TerminalSurface extends StatefulWidget {
   final bool autoResize;
 
   /// Raw bottom soft-keyboard inset read above the Scaffold, in logical pixels.
-  /// Passed to [VtTerminalView] so keyboard-driven pane height changes do not
-  /// shrink or grow the remote PTY row count.
+  /// Passed to [VtTerminalView] as fallback when [stableViewportHeight] is null.
   final double keyboardInset;
+
+  /// Resting height of this surface in logical pixels when transient bottom
+  /// chrome (soft keyboard, compose input bar, expanded key drawer, blocked
+  /// keypad) is collapsed. Forwarded to [VtTerminalView.stableViewportHeight].
+  final double? stableViewportHeight;
 
   /// Invoked on a terminal tap; used to dismiss the soft keyboard in Input line
   /// mode.
@@ -263,8 +268,22 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
       return true;
     }
     if (col <= 223 && row <= 223) {
-      final press = Uint8List.fromList([0x1B, 0x5B, 0x4D, 32, col + 32, row + 32]);
-      final release = Uint8List.fromList([0x1B, 0x5B, 0x4D, 35, col + 32, row + 32]);
+      final press = Uint8List.fromList([
+        0x1B,
+        0x5B,
+        0x4D,
+        32,
+        col + 32,
+        row + 32,
+      ]);
+      final release = Uint8List.fromList([
+        0x1B,
+        0x5B,
+        0x4D,
+        35,
+        col + 32,
+        row + 32,
+      ]);
       widget.session.sendInputBytes(press);
       widget.session.sendInputBytes(release);
       return true;
@@ -417,10 +436,12 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
       scrollToBottomSignal: widget.scrollToBottomSignal,
       autoResize: widget.autoResize,
       lockMainBufferHeight:
+          widget.stableViewportHeight != null ||
           !widget.autoResize ||
           defaultTargetPlatform == TargetPlatform.iOS ||
           defaultTargetPlatform == TargetPlatform.android,
       keyboardInset: widget.keyboardInset,
+      stableViewportHeight: widget.stableViewportHeight,
       focusNode: widget.focusNode,
       autofocus:
           _allowAutofocus &&
@@ -475,8 +496,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
         : LayoutBuilder(
             builder: (context, constraints) {
               final textScaler =
-                  MediaQuery.maybeTextScalerOf(context) ??
-                  TextScaler.noScaling;
+                  MediaQuery.maybeTextScalerOf(context) ?? TextScaler.noScaling;
               final cellWidth = TerminalPainter.measureCellSize(
                 textStyle,
                 textScaler: textScaler,
