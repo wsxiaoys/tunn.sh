@@ -3,6 +3,7 @@
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue?style=flat-square)](LICENSE)
 [![iOS](https://img.shields.io/badge/iOS-TestFlight-3B6E8C?style=flat-square&logo=apple&logoColor=white)](https://app.tunn.sh)
 [![Android](https://img.shields.io/badge/Android-APK-3B7A57?style=flat-square&logo=android&logoColor=3DDC84)](https://app.tunn.sh)
+[![Live Factory](https://img.shields.io/badge/Factory-Live-2E7D32?style=flat-square)](https://fct-npzfc2z2.tunn.rocks/)
 
 Peer-to-peer SSH for your personal rig — no VPN interface, no account; your SSH
 key is the identity.
@@ -95,6 +96,15 @@ Direct QUIC certificates are pinned to the host key learned over authenticated
 signaling and require a one-time punch token, so neither a peer relay nor the
 central relay can decrypt traffic or impersonate a node. See the
 [Security & Threat Model](docs/security-model.md) for the full design.
+
+## Built in Public
+
+`tunn.sh` is developed and maintained by a multi-agent coding factory running
+across our own `tunn.sh` room — coordinating implementation, code review, CI
+deflake, tech-debt audits, and release tracking across Linux and macOS nodes.
+
+Watch the live read-only dashboard (published directly from the room via
+`tunn expose`): **[Live Factory Floor →](https://fct-npzfc2z2.tunn.rocks/)**
 
 ## License
 
