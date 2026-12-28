@@ -326,6 +326,8 @@ func TestClientEvictsDeadSessionOnTransportError(t *testing.T) {
 	}
 
 	// 3. Subsequent DialTCP lazily re-dials via DialFunc (fresh session) and succeeds.
+	// Step 2 evicted session #1 and transparently retried once (session #2, which
+	// also saw mode=1), so this fresh lazy re-dial creates session #3.
 	mode.Store(2)
 	conn, err = c.DialTCP(context.Background(), "example.com", 443)
 	if err != nil {
@@ -335,8 +337,8 @@ func TestClientEvictsDeadSessionOnTransportError(t *testing.T) {
 	mu.Lock()
 	gotSessions := len(sessions)
 	mu.Unlock()
-	if gotSessions != 2 {
-		t.Fatalf("sessions after lazy re-dial = %d, want 2", gotSessions)
+	if gotSessions != 3 {
+		t.Fatalf("sessions after lazy re-dial = %d, want 3", gotSessions)
 	}
 	if st := c.State(); st.Status != StatusDirectWAN || st.LastError != "" {
 		t.Fatalf("state after lazy re-dial = %+v, want direct-wan and empty lastErr", st)
@@ -2918,4 +2920,262 @@ func TestClientSharedDegradedRelayLedgerSynchronizedClearing(t *testing.T) {
 	if got := tracker.Excluded("exit-sync"); len(got) != 0 {
 		t.Fatalf("Client.Reset() did not clear shared tracker: %v", got)
 	}
+}
+
+type stubClientUDPSession struct{}
+
+func (stubClientUDPSession) ID() uint16                          { return 1 }
+func (stubClientUDPSession) SendTarget(TargetAddr, []byte) error { return nil }
+func (stubClientUDPSession) Receive(ctx context.Context) (TargetAddr, []byte, error) {
+	<-ctx.Done()
+	return TargetAddr{}, nil, ctx.Err()
+}
+func (stubClientUDPSession) Close() error { return nil }
+
+type statsFakeExitSession struct {
+	*fakeExitSession
+	statsFn     func() (SessionStats, bool)
+	dialEagerFn func(ctx context.Context, host string, port uint16) (net.Conn, error)
+}
+
+func (s *statsFakeExitSession) Stats() (SessionStats, bool) {
+	if s.statsFn != nil {
+		return s.statsFn()
+	}
+	return SessionStats{}, false
+}
+
+func (s *statsFakeExitSession) DialTCPEager(ctx context.Context, host string, port uint16) (net.Conn, error) {
+	if s.dialEagerFn != nil {
+		return s.dialEagerFn(ctx, host, port)
+	}
+	return s.DialTCP(ctx, host, port)
+}
+
+func TestClientStaleSessionTransparentRetryOnce(t *testing.T) {
+	t.Parallel()
+
+	t.Run("dial_tcp_and_eager_and_udp_recover_on_single_retry", func(t *testing.T) {
+		t.Parallel()
+		fatalErr := errors.New("quic connection died")
+
+		for _, op := range []string{"DialTCP", "DialTCPEager", "OpenUDP"} {
+			t.Run(op, func(t *testing.T) {
+				t.Parallel()
+				var dialCount atomic.Int32
+				var firstSess *statsFakeExitSession
+				var failFirst atomic.Bool
+
+				c := NewClient(ClientConfig{
+					Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+						n := dialCount.Add(1)
+						s := &statsFakeExitSession{
+							fakeExitSession: &fakeExitSession{
+								dialTCPFn: func(ctx context.Context, host string, port uint16) (net.Conn, error) {
+									if n == 1 && failFirst.Load() {
+										return nil, fatalErr
+									}
+									c1, c2 := net.Pipe()
+									_ = c2.Close()
+									return c1, nil
+								},
+								openUDPFn: func() (ExitUDPSession, error) {
+									if n == 1 && failFirst.Load() {
+										return nil, fatalErr
+									}
+									return stubClientUDPSession{}, nil
+								},
+							},
+						}
+						if n == 1 {
+							firstSess = s
+						}
+						return DialResult{Session: s, PathKind: "direct-wan"}, nil
+					},
+				})
+				defer c.Close()
+
+				if _, err := c.Select(context.Background(), ExitNode{Name: "tokyo"}); err != nil {
+					t.Fatalf("Select: %v", err)
+				}
+				failFirst.Store(true)
+
+				switch op {
+				case "DialTCP":
+					conn, err := c.DialTCP(context.Background(), "example.com", 443)
+					if err != nil {
+						t.Fatalf("DialTCP did not recover via transparent retry: %v", err)
+					}
+					_ = conn.Close()
+				case "DialTCPEager":
+					conn, err := c.DialTCPEager(context.Background(), "example.com", 443)
+					if err != nil {
+						t.Fatalf("DialTCPEager did not recover via transparent retry: %v", err)
+					}
+					_ = conn.Close()
+				case "OpenUDP":
+					u, err := c.OpenUDP(context.Background())
+					if err != nil {
+						t.Fatalf("OpenUDP did not recover via transparent retry: %v", err)
+					}
+					_ = u.Close()
+				}
+
+				if got := dialCount.Load(); got != 2 {
+					t.Fatalf("dialCount = %d, want 2 (1 initial + 1 transparent retry)", got)
+				}
+				if firstSess.closed.Load() != 1 {
+					t.Fatalf("stale session close count = %d, want 1", firstSess.closed.Load())
+				}
+				if c.Status() != StatusDirectWAN {
+					t.Fatalf("status = %q, want direct-wan", c.Status())
+				}
+			})
+		}
+	})
+
+	t.Run("fresh_session_failure_does_not_loop", func(t *testing.T) {
+		t.Parallel()
+		fatalErr := errors.New("still dead")
+		var dialCount atomic.Int32
+
+		c := NewClient(ClientConfig{
+			Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+				dialCount.Add(1)
+				return DialResult{
+					Session: &fakeExitSession{
+						dialTCPFn: func(context.Context, string, uint16) (net.Conn, error) {
+							return nil, fatalErr
+						},
+					},
+					PathKind: "direct-wan",
+				}, nil
+			},
+		})
+		defer c.Close()
+
+		if _, err := c.Select(context.Background(), ExitNode{Name: "tokyo"}); err != nil {
+			t.Fatalf("Select: %v", err)
+		}
+		if _, err := c.DialTCP(context.Background(), "example.com", 443); !errors.Is(err, fatalErr) {
+			t.Fatalf("DialTCP err = %v, want fatalErr", err)
+		}
+		// 1 initial Select dial + 1 retry dial = 2 total (no infinite loop).
+		if got := dialCount.Load(); got != 2 {
+			t.Fatalf("dialCount = %d, want 2", got)
+		}
+	})
+}
+
+func TestClientDeadlineExceededPacketsReceivedEviction(t *testing.T) {
+	t.Parallel()
+
+	t.Run("evicts_silently_dead_session_when_packets_received_frozen", func(t *testing.T) {
+		t.Parallel()
+		var nowMu sync.Mutex
+		curNow := time.Unix(1_700_000_000, 0)
+		nowFn := func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return curNow
+		}
+		advance := func(d time.Duration) {
+			nowMu.Lock()
+			curNow = curNow.Add(d)
+			nowMu.Unlock()
+		}
+
+		var sess *statsFakeExitSession
+		c := NewClient(ClientConfig{
+			Now: nowFn,
+			Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+				sess = &statsFakeExitSession{
+					fakeExitSession: &fakeExitSession{
+						dialTCPFn: func(ctx context.Context, host string, port uint16) (net.Conn, error) {
+							advance(500 * time.Millisecond)
+							return nil, context.DeadlineExceeded
+						},
+					},
+					statsFn: func() (SessionStats, bool) {
+						return SessionStats{
+							SmoothedRTT:     50 * time.Millisecond,
+							PacketsSent:     20,
+							PacketsReceived: 10, // frozen
+						}, true
+					},
+				}
+				return DialResult{Session: sess, PathKind: "direct-wan"}, nil
+			},
+		})
+		defer c.Close()
+
+		if _, err := c.Select(context.Background(), ExitNode{Name: "tokyo"}); err != nil {
+			t.Fatalf("Select: %v", err)
+		}
+		// Simulate caller deadline expiring during DialTCP.
+		dctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if _, err := c.DialTCP(dctx, "example.com", 443); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("DialTCP err = %v, want DeadlineExceeded", err)
+		}
+		if sess.closed.Load() != 1 {
+			t.Fatalf("silently dead session was not evicted (closed=%d)", sess.closed.Load())
+		}
+	})
+
+	t.Run("preserves_live_session_when_packets_received_advances", func(t *testing.T) {
+		t.Parallel()
+		var nowMu sync.Mutex
+		curNow := time.Unix(1_700_000_000, 0)
+		nowFn := func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return curNow
+		}
+		advance := func(d time.Duration) {
+			nowMu.Lock()
+			curNow = curNow.Add(d)
+			nowMu.Unlock()
+		}
+
+		var rx atomic.Uint64
+		rx.Store(10)
+		var sess *statsFakeExitSession
+		c := NewClient(ClientConfig{
+			Now: nowFn,
+			Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+				sess = &statsFakeExitSession{
+					fakeExitSession: &fakeExitSession{
+						dialTCPFn: func(ctx context.Context, host string, port uint16) (net.Conn, error) {
+							advance(500 * time.Millisecond)
+							rx.Add(3) // QUIC traffic still flowing; target was slow
+							return nil, context.DeadlineExceeded
+						},
+					},
+					statsFn: func() (SessionStats, bool) {
+						return SessionStats{
+							SmoothedRTT:     50 * time.Millisecond,
+							PacketsSent:     20,
+							PacketsReceived: rx.Load(),
+						}, true
+					},
+				}
+				return DialResult{Session: sess, PathKind: "direct-wan"}, nil
+			},
+		})
+		defer c.Close()
+
+		if _, err := c.Select(context.Background(), ExitNode{Name: "tokyo"}); err != nil {
+			t.Fatalf("Select: %v", err)
+		}
+		if _, err := c.DialTCP(context.Background(), "example.com", 443); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("DialTCP err = %v, want DeadlineExceeded", err)
+		}
+		if sess.closed.Load() != 0 {
+			t.Fatalf("live session was falsely evicted when PacketsReceived progressed")
+		}
+		if c.Status() != StatusDirectWAN {
+			t.Fatalf("status = %q, want direct-wan", c.Status())
+		}
+	})
 }

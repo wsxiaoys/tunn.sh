@@ -3,7 +3,6 @@ package exit
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -18,9 +17,10 @@ import (
 )
 
 const (
-	defaultPrefaceTimeout = 5 * time.Second
-	defaultDialTimeout    = 15 * time.Second
-	noticeWriteTimeout    = 50 * time.Millisecond
+	defaultPrefaceTimeout     = 5 * time.Second
+	defaultDialTimeout        = 15 * time.Second
+	defaultHappyEyeballsDelay = 250 * time.Millisecond
+	noticeWriteTimeout        = 50 * time.Millisecond
 )
 
 // AuthAndRegisterFunc checks whether pubKeyWire (SSH wire-format public key)
@@ -68,6 +68,10 @@ type Server struct {
 
 	// DialTimeout bounds outbound TCP dials. Defaults to 15s.
 	DialTimeout time.Duration
+
+	// HappyEyeballsDelay is the RFC 8305 connection attempt delay between
+	// interleaved IP family candidates. Defaults to 250ms.
+	HappyEyeballsDelay time.Duration
 
 	// UDPIdleTimeout overrides DefaultUDPIdleTimeout (60s) when > 0.
 	UDPIdleTimeout time.Duration
@@ -129,6 +133,13 @@ func (s *Server) dialTimeout() time.Duration {
 	return defaultDialTimeout
 }
 
+func (s *Server) happyEyeballsDelay() time.Duration {
+	if s != nil && s.HappyEyeballsDelay > 0 {
+		return s.HappyEyeballsDelay
+	}
+	return defaultHappyEyeballsDelay
+}
+
 func (s *Server) udpIdleTimeout() time.Duration {
 	if s != nil && s.UDPIdleTimeout > 0 {
 		return s.UDPIdleTimeout
@@ -158,9 +169,10 @@ func (s *Server) nowFunc() func() time.Time {
 }
 
 // ServeConn handles an exit QUIC connection whose Stream 0 has already been
-// accepted (after punch-token verification). It runs Stream 0 hello + SSH auth
-// while refusing any pre-auth extra streams, and upon auth success accepts
-// Streams 1..N for outbound public TCP forwarding.
+// accepted (after punch-token verification). It runs 1-flight TLS 1.3 EKM
+// Stream 0 SSH authentication (bounded by PrefaceTimeout). Any Stream 1+
+// opened concurrently with Stream 0 waits in the QUIC incoming stream queue
+// until auth succeeds and is never served if auth fails or times out.
 func (s *Server) ServeConn(ctx context.Context, conn *quic.Conn, stream0 *quic.Stream, opts ServeOptions) {
 	if conn == nil || stream0 == nil {
 		return
@@ -178,21 +190,7 @@ func (s *Server) ServeConn(ctx context.Context, conn *quic.Conn, stream0 *quic.S
 		return
 	}
 
-	// Refuse any additional stream opened before Stream 0 auth completes.
 	authCtx, cancelAuth := context.WithTimeout(ctx, prefaceTimeout)
-	preAuthDone := make(chan struct{})
-	var preAuthViolated sync.Once
-	go func() {
-		defer close(preAuthDone)
-		extra, err := conn.AcceptStream(authCtx)
-		if err == nil {
-			preAuthViolated.Do(func() {
-				extra.CancelRead(1)
-				extra.CancelWrite(1)
-				_ = conn.CloseWithError(1, "exit: stream opened before auth")
-			})
-		}
-	}()
 
 	var (
 		s0Mu          sync.Mutex
@@ -235,7 +233,6 @@ func (s *Server) ServeConn(ctx context.Context, conn *quic.Conn, stream0 *quic.S
 
 	fp, err := s.handleStream0Auth(authCtx, conn, stream0, opts, onRevoke)
 	cancelAuth()
-	<-preAuthDone
 	if err != nil {
 		// Allow quic-go a brief window to flush the status byte on Stream 0
 		// (e.g. StatusErrAuth or StatusErrUnsupported) before tearing down
@@ -335,38 +332,38 @@ func (s *Server) handleStream0Auth(ctx context.Context, conn *quic.Conn, stream0
 	if dl, ok := ctx.Deadline(); ok {
 		_ = stream0.SetDeadline(dl)
 	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		stream0.CancelRead(0)
+		stream0.CancelWrite(0)
+	})
+	defer stopCancel()
 
-	// 1. Read client-writes-first hello: [ver=1][flags=0].
+	// 1. Read 1-flight header: [ver=1][flags].
 	var hello [2]byte
 	if _, err := io.ReadFull(stream0, hello[:]); err != nil {
 		return "", err
 	}
 	if hello[0] != ProtoVersion {
-		_, _ = stream0.Write([]byte{ProtoVersion, StatusErrUnsupported})
+		_, _ = stream0.Write([]byte{StatusErrUnsupported})
 		return "", ErrUnsupported
 	}
 
-	// 2. Mint 32-byte random nonce and write [ver=1][StatusOK][nonce 32B].
-	var challenge [2 + AuthNonceLen]byte
-	challenge[0] = ProtoVersion
-	challenge[1] = StatusOK
-	if _, err := rand.Read(challenge[2:]); err != nil {
-		return "", err
-	}
-	if _, err := stream0.Write(challenge[:]); err != nil {
-		return "", err
-	}
-
-	// 4. Read up to MaxAuthProofs (16) proofs.
+	// 2. Read up to MaxAuthProofs (16) proofs sent in the same flight.
 	proofs, err := readAuthProofs(stream0)
 	if err != nil {
 		_, _ = stream0.Write([]byte{StatusErrAuth})
 		return "", ErrAuth
 	}
 
-	payload := BuildAuthPayload(opts.HostPub, challenge[2:])
+	// 3. Derive the 32-byte connection-bound challenge via TLS 1.3 EKM.
+	challenge, err := ExportAuthChallenge(conn.ConnectionState().TLS)
+	if err != nil {
+		_, _ = stream0.Write([]byte{StatusErrAuth})
+		return "", ErrAuth
+	}
+	payload := BuildAuthPayload(opts.HostPub, challenge)
 
-	// 5. Validate each proof and atomically check + register on the first match.
+	// 4. Validate each proof and atomically check + register on the first match.
 	for _, p := range proofs {
 		pk, err := ssh.ParsePublicKey(p.PubKey)
 		if err != nil {
@@ -460,7 +457,64 @@ func (s *Server) handleTCPStream(ctx context.Context, stream *quic.Stream) {
 	spliceBidirectional(ctx, stream, tcpConn)
 }
 
+// interleaveAllowedIPs filters ips through IsAllowedExitIP (defense-in-depth),
+// deduplicates them while preserving relative order within each family, and
+// interleaves IPv6 and IPv4 candidates per RFC 8305 Section 4 starting with the
+// first allowed IP's address family.
+func interleaveAllowedIPs(ips []netip.Addr) []netip.Addr {
+	var (
+		v6   []netip.Addr
+		v4   []netip.Addr
+		seen = make(map[netip.Addr]struct{}, len(ips))
+	)
+	firstIsV6 := false
+	firstSet := false
+	for _, raw := range ips {
+		if !IsAllowedExitIP(raw) {
+			continue
+		}
+		ip := raw.Unmap()
+		if _, dup := seen[ip]; dup {
+			continue
+		}
+		seen[ip] = struct{}{}
+		if !firstSet {
+			firstIsV6 = ip.Is6()
+			firstSet = true
+		}
+		if ip.Is6() {
+			v6 = append(v6, ip)
+		} else {
+			v4 = append(v4, ip)
+		}
+	}
+	if len(v6) == 0 {
+		return v4
+	}
+	if len(v4) == 0 {
+		return v6
+	}
+	primary, secondary := v4, v6
+	if firstIsV6 {
+		primary, secondary = v6, v4
+	}
+	out := make([]netip.Addr, 0, len(primary)+len(secondary))
+	for i := 0; i < len(primary) || i < len(secondary); i++ {
+		if i < len(primary) {
+			out = append(out, primary[i])
+		}
+		if i < len(secondary) {
+			out = append(out, secondary[i])
+		}
+	}
+	return out
+}
+
 func (s *Server) dialAllowedTCP(ctx context.Context, ips []netip.Addr, port uint16) (net.Conn, error) {
+	ordered := interleaveAllowedIPs(ips)
+	if len(ordered) == 0 {
+		return nil, ErrAddrNotAllowed
+	}
 	dialFn := s.DialTCP
 	if dialFn == nil {
 		var d net.Dialer
@@ -468,18 +522,137 @@ func (s *Server) dialAllowedTCP(ctx context.Context, ips []netip.Addr, port uint
 			return d.DialContext(ctx, "tcp", ap.String())
 		}
 	}
-	var lastErr error
-	for _, ip := range ips {
-		ap := netip.AddrPortFrom(ip, port)
-		c, err := dialFn(ctx, ap)
-		if err == nil {
-			return c, nil
+	if len(ordered) == 1 {
+		return dialFn(ctx, netip.AddrPortFrom(ordered[0], port))
+	}
+
+	raceCtx, cancelRace := context.WithCancel(ctx)
+	defer cancelRace()
+
+	type dialAttemptRes struct {
+		idx  int
+		conn net.Conn
+		err  error
+	}
+	results := make(chan dialAttemptRes, len(ordered))
+
+	var (
+		wonMu sync.Mutex
+		won   bool
+	)
+	startAttempt := func(idx int) {
+		ap := netip.AddrPortFrom(ordered[idx], port)
+		go func() {
+			c, err := dialFn(raceCtx, ap)
+			if err == nil && c != nil {
+				wonMu.Lock()
+				alreadyWon := won
+				if !alreadyWon {
+					won = true
+				}
+				wonMu.Unlock()
+				if alreadyWon {
+					_ = c.Close()
+					return
+				}
+				results <- dialAttemptRes{idx: idx, conn: c}
+				return
+			}
+			if err == nil {
+				err = ErrDialFailed
+			}
+			results <- dialAttemptRes{idx: idx, err: err}
+		}()
+	}
+
+	delay := s.happyEyeballsDelay()
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	timerActive := true
+	stopTimer := func() {
+		if !timerActive {
+			return
 		}
-		lastErr = err
-		if ctx.Err() != nil {
-			break
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timerActive = false
+	}
+	armTimer := func() {
+		stopTimer()
+		timer.Reset(delay)
+		timerActive = true
+	}
+
+	startAttempt(0)
+	nextIdx := 1
+	lastLaunched := 0
+	inFlight := 1
+	var lastErr error
+
+	for inFlight > 0 || nextIdx < len(ordered) {
+		var timerCh <-chan time.Time
+		if timerActive && nextIdx < len(ordered) {
+			timerCh = timer.C
+		}
+		select {
+		case res := <-results:
+			inFlight--
+			if res.err == nil && res.conn != nil {
+				cancelRace()
+				return res.conn, nil
+			}
+			lastErr = res.err
+			// RFC 8305 fast-advance: if the latest attempt failed (or no attempts
+			// remain in flight) while more candidates exist, launch the next
+			// candidate immediately without waiting for the fallback timer.
+			if nextIdx < len(ordered) && (inFlight == 0 || res.idx == lastLaunched) {
+				lastLaunched = nextIdx
+				startAttempt(nextIdx)
+				nextIdx++
+				inFlight++
+				if nextIdx < len(ordered) {
+					armTimer()
+				} else {
+					stopTimer()
+				}
+			}
+		case <-timerCh:
+			timerActive = false
+			if nextIdx < len(ordered) {
+				lastLaunched = nextIdx
+				startAttempt(nextIdx)
+				nextIdx++
+				inFlight++
+				if nextIdx < len(ordered) {
+					armTimer()
+				}
+			}
+		case <-ctx.Done():
+			wonMu.Lock()
+			alreadyWon := won
+			won = true
+			wonMu.Unlock()
+			cancelRace()
+			if alreadyWon {
+				for {
+					res := <-results
+					if res.conn != nil {
+						_ = res.conn.Close()
+						break
+					}
+				}
+			}
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, ctx.Err()
 		}
 	}
+
 	if lastErr == nil {
 		lastErr = ErrDialFailed
 	}

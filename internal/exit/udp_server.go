@@ -76,15 +76,16 @@ type udpNATManager struct {
 }
 
 func newUDPNATManager(srv *Server, conn *quic.Conn, opts ServeOptions) *udpNATManager {
-	initialMax := opts.MaxDatagramSize
-	if initialMax <= 0 {
-		initialMax = InitialMaxDatagramSize(opts.PathKind)
-	}
 	nowFn := srv.nowFunc()
+	initialMax := InitialMaxDatagramSize(opts.PathKind)
+	sender := newDatagramSenderWithClock(conn, initialMax, nowFn)
+	if opts.MaxDatagramSize > 0 {
+		sender.SetMaxSize(opts.MaxDatagramSize)
+	}
 	return &udpNATManager{
 		srv:          srv,
 		conn:         conn,
-		sender:       newDatagramSender(conn, initialMax),
+		sender:       sender,
 		maxSessions:  srv.maxUDPSessions(),
 		idleTimeout:  srv.udpIdleTimeout(),
 		dnsCacheTTL:  srv.udpDNSCacheTTL(),

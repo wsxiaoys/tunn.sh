@@ -712,6 +712,13 @@ func (e *Engine) runExitUDPSession(sess *exitUDPSession) {
 				sess.recordOutbound(pkt)
 
 				if err := udpSess.SendTarget(targetAddr, pkt.payload); err != nil {
+					// Drop oversized UDP datagrams (e.g. QUIC DPLPMTUD probes
+					// exceeding the exit path's fragmented datagram cap) without
+					// tearing down the exit UDP NAT session, matching
+					// runDirectUDPSession's EMSGSIZE handling.
+					if errors.Is(err, exit.ErrDatagramTooLarge) {
+						continue
+					}
 					return
 				}
 			}

@@ -42,6 +42,10 @@ func (w *ConnSession) DialTCP(ctx context.Context, host string, port uint16) (ne
 	return w.sess.DialTCP(ctx, host, port)
 }
 
+func (w *ConnSession) DialTCPEager(ctx context.Context, host string, port uint16) (net.Conn, error) {
+	return w.sess.DialTCPEager(ctx, host, port)
+}
+
 func (w *ConnSession) OpenUDPSession() (exit.ExitUDPSession, error) {
 	return w.sess.OpenUDP()
 }
