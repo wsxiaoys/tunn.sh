@@ -132,7 +132,45 @@ func TestBuildExposeSSHSpecAndRedaction(t *testing.T) {
 	if !strings.Contains(defJoined, "-R 80:127.0.0.1:3000") {
 		t.Errorf("default rule forward missing in %s", defJoined)
 	}
-	if !strings.Contains(defJoined, "ProxyCommand=/usr/local/bin/tunn _ssh443") || !strings.Contains(defJoined, "wss://tunn.sh:443") {
+	// On Windows, ssh443.ProxyCommand double-quotes the executable path via
+	// winQuoteExe (internal/ssh443/proxycommand.go:106), whereas POSIX leaves
+	// unproblematic paths unquoted.
+	hasExpose443ProxyCommand := func(joined string) bool {
+		hasProxy := strings.Contains(joined, "ProxyCommand=/usr/local/bin/tunn _ssh443") ||
+			strings.Contains(joined, `ProxyCommand="/usr/local/bin/tunn" _ssh443`)
+		return hasProxy && strings.Contains(joined, "wss://tunn.sh:443")
+	}
+	for _, tc := range []struct {
+		name string
+		spec string
+		want bool
+	}{
+		{
+			name: "posix",
+			spec: "-o ProxyCommand=/usr/local/bin/tunn _ssh443 wss://tunn.sh:443",
+			want: true,
+		},
+		{
+			name: "windows",
+			spec: `-o ProxyCommand="/usr/local/bin/tunn" _ssh443 wss://tunn.sh:443`,
+			want: true,
+		},
+		{
+			name: "missing_proxy_command",
+			spec: "-o ProxyCommand=none wss://tunn.sh:443",
+			want: false,
+		},
+		{
+			name: "missing_relay_url",
+			spec: "-o ProxyCommand=/usr/local/bin/tunn _ssh443",
+			want: false,
+		},
+	} {
+		if got := hasExpose443ProxyCommand(tc.spec); got != tc.want {
+			t.Errorf("hasExpose443ProxyCommand(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	if !hasExpose443ProxyCommand(defJoined) {
 		t.Errorf(":443 ProxyCommand missing in %s", defJoined)
 	}
 	if strings.Contains(defJoined, " -- ") {
