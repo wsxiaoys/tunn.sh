@@ -586,22 +586,24 @@ class _TerminalPageState extends State<TerminalPage>
   void _handleKeyboardComposeToggle() {
     final active = widget.workspace.activeSession;
     final blocked = active?.isActiveTabBlocked ?? false;
-    if (_effectiveInputLineMode(active)) {
-      setState(() {
-        _allowInputLineWhileBlocked = false;
-        _blockedScopeKey = null;
-        _temporaryInputLineMode = false;
-      });
-      unawaited(widget.themeController.setTerminalInputLineMode(false));
+    final target = !_effectiveInputLineMode(active);
+    if (target) {
+      _allowInputLineWhileBlocked = blocked;
+      _blockedScopeKey = blocked && active != null
+          ? TerminalComposeDraftBinder.scopeKeyOf(active)
+          : null;
+      _temporaryInputLineMode = false;
     } else {
-      setState(() {
-        _allowInputLineWhileBlocked = blocked;
-        _blockedScopeKey = blocked && active != null
-            ? TerminalComposeDraftBinder.scopeKeyOf(active)
-            : null;
-        _temporaryInputLineMode = false;
-      });
-      unawaited(widget.themeController.setTerminalInputLineMode(true));
+      _allowInputLineWhileBlocked = false;
+      _blockedScopeKey = null;
+      _temporaryInputLineMode = false;
+    }
+    if (widget.themeController.terminalInputLineMode != target) {
+      unawaited(widget.themeController.setTerminalInputLineMode(target));
+    } else {
+      setState(() {});
+    }
+    if (target) {
       _dismissKeyboard();
     }
   }

@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -22,6 +23,22 @@ class ThemeController extends ChangeNotifier {
   Map<String, List<String>> _terminalRecentFolders = <String, List<String>>{};
   bool _disposed = false;
 
+  final ValueNotifier<({AppPalette palette, ThemeMode themeMode})>
+  _appThemeNotifier = ValueNotifier<({AppPalette palette, ThemeMode themeMode})>(
+    (palette: AppPalette.tunn, themeMode: ThemeMode.system),
+  );
+
+  /// Notifies only when app-wide visual theme fields ([palette] or
+  /// [themeMode]) change, ignoring terminal-only preference mutations.
+  ValueListenable<({AppPalette palette, ThemeMode themeMode})>
+  get appThemeListenable => _appThemeNotifier;
+
+  void _syncAppThemeNotifier() {
+    if (!_disposed) {
+      _appThemeNotifier.value = (palette: _palette, themeMode: _themeMode);
+    }
+  }
+
   void _notify() {
     if (!_disposed) {
       notifyListeners();
@@ -31,6 +48,7 @@ class ThemeController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _appThemeNotifier.dispose();
     super.dispose();
   }
 
@@ -75,6 +93,7 @@ class ThemeController extends ChangeNotifier {
       for (final entry in preferences.terminalRecentFolders.entries)
         entry.key: List<String>.of(entry.value),
     };
+    _syncAppThemeNotifier();
     _notify();
   }
 
@@ -83,6 +102,7 @@ class ThemeController extends ChangeNotifier {
       return;
     }
     _themeMode = mode;
+    _syncAppThemeNotifier();
     _notify();
     await _save();
   }
@@ -92,6 +112,7 @@ class ThemeController extends ChangeNotifier {
       return;
     }
     _palette = palette;
+    _syncAppThemeNotifier();
     _notify();
     await _save();
   }

@@ -170,6 +170,43 @@ void main() {
     );
   });
 
+  testWidgets('header input-line toggle schedules a single TerminalPage rebuild per tap', (
+    tester,
+  ) async {
+    await pumpInputLineTerminal(tester);
+
+    final previousRebuildCallback = debugOnRebuildDirtyWidget;
+    addTearDown(() => debugOnRebuildDirtyWidget = previousRebuildCallback);
+
+    var terminalPageRebuilds = 0;
+    var themeBuilderRebuilds = 0;
+    debugOnRebuildDirtyWidget = (element, builtOnce) {
+      if (element.widget is TerminalPage) {
+        terminalPageRebuilds += 1;
+      } else if (element.widget is Scaffold) {
+        themeBuilderRebuilds += 1;
+      }
+      previousRebuildCallback?.call(element, builtOnce);
+    };
+
+    // Hide input line: themeController notifies once, TerminalPage state does
+    // not also schedule a redundant setState rebuild.
+    await tester.tap(find.byTooltip('Hide input line'));
+    await tester.pump();
+    expect(terminalPageRebuilds, 0);
+    expect(themeBuilderRebuilds, 1);
+    expect(find.byType(TextField), findsNothing);
+
+    // Show input line again: again at most one rebuild.
+    terminalPageRebuilds = 0;
+    themeBuilderRebuilds = 0;
+    await tester.tap(find.byTooltip('Input line'));
+    await tester.pump();
+    expect(terminalPageRebuilds, 0);
+    expect(themeBuilderRebuilds, 1);
+    expect(find.byType(TextField), findsOneWidget);
+  });
+
   testWidgets(
     'input-line toggle persists across TerminalPage recreation and app restart',
     (tester) async {

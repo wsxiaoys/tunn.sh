@@ -1,9 +1,13 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 
 class AppTheme {
   const AppTheme._();
+
+  static final Map<(AppPalette, Brightness, TargetPlatform), ThemeData> _cache =
+      <(AppPalette, Brightness, TargetPlatform), ThemeData>{};
 
   static SystemUiOverlayStyle systemUiOverlayStyle(Brightness brightness) {
     final iconBrightness = brightness == Brightness.dark
@@ -25,6 +29,22 @@ class AppTheme {
   static ThemeData build({
     required Brightness brightness,
     required AppPalette palette,
+  }) {
+    final platform = defaultTargetPlatform;
+    return _cache.putIfAbsent(
+      (palette, brightness, platform),
+      () => _build(
+        brightness: brightness,
+        palette: palette,
+        platform: platform,
+      ),
+    );
+  }
+
+  static ThemeData _build({
+    required Brightness brightness,
+    required AppPalette palette,
+    required TargetPlatform platform,
   }) {
     final canvas = palette.canvasFor(brightness);
     final panel = palette.panelFor(brightness);
@@ -76,6 +96,7 @@ class AppTheme {
 
     return ThemeData(
       useMaterial3: true,
+      platform: platform,
       brightness: brightness,
       colorScheme: colorScheme,
       scaffoldBackgroundColor: canvas,
