@@ -967,9 +967,24 @@ func TestSessionExitDegradedLedgerAndProtectOverrideWiring(t *testing.T) {
 		t.Fatal("tunsession exitClient did not share client's DegradedRelayTracker")
 	}
 
-	// SetExit selects exit and UpdateNodes(nil) clears selection + shared ledger.
+	// SetExit("") clears selection + shared ledger.
 	if _, _, err := sess.SetExit(context.Background(), "tokyo-vps"); err != nil {
-		t.Fatalf("SetExit: %v", err)
+		t.Fatalf("SetExit #1: %v", err)
+	}
+	shared.Mark("tokyo-vps", "AMP-2")
+	if _, _, err := sess.SetExit(context.Background(), ""); err != nil {
+		t.Fatalf("SetExit(clear): %v", err)
+	}
+	if sess.SelectedExitNode() != "" {
+		t.Fatalf("SelectedExitNode after SetExit(\"\") = %q, want empty", sess.SelectedExitNode())
+	}
+	if got := shared.Excluded("tokyo-vps"); len(got) != 0 {
+		t.Fatalf("shared.Excluded after SetExit(\"\") = %v, want empty", got)
+	}
+
+	// Re-selecting and calling UpdateNodes(nil) also clears selection + shared ledger.
+	if _, _, err := sess.SetExit(context.Background(), "tokyo-vps"); err != nil {
+		t.Fatalf("SetExit #2: %v", err)
 	}
 	shared.Mark("tokyo-vps", "AMP-1")
 	sess.UpdateNodes(nil)

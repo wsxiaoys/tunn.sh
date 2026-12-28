@@ -231,10 +231,135 @@ func TestMixedProxyHTTPPlainKeepAlive(t *testing.T) {
 	}
 
 	mu.Lock()
-	defer mu.Unlock()
-	if len(dialedHosts) != 2 || dialedHosts[0] != "first.nonexistent.invalid:80" || dialedHosts[1] != "second.nonexistent.invalid:80" {
-		t.Fatalf("dialedHosts = %v", dialedHosts)
+	gotDialed := append([]string(nil), dialedHosts...)
+	mu.Unlock()
+	if len(gotDialed) != 2 || gotDialed[0] != "first.nonexistent.invalid:80" || gotDialed[1] != "second.nonexistent.invalid:80" {
+		t.Fatalf("dialedHosts = %v", gotDialed)
 	}
+
+	t.Run("pipelined_multi_origin_no_leak_or_hang", func(t *testing.T) {
+		// Backend 1 deliberately ignores Connection: close and keeps TCP open
+		// while recording every byte the proxy sends to it.
+		ln1, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen backend1: %v", err)
+		}
+		defer ln1.Close()
+		receivedCh := make(chan string, 1)
+		go func() {
+			c1, err := ln1.Accept()
+			if err != nil {
+				return
+			}
+			defer c1.Close()
+			_ = c1.SetDeadline(time.Now().Add(5 * time.Second))
+			var all strings.Builder
+			br1 := bufio.NewReader(c1)
+			for {
+				line, err := br1.ReadString('\n')
+				all.WriteString(line)
+				if err != nil || line == "\r\n" {
+					break
+				}
+			}
+			_, _ = io.WriteString(c1, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nfirst")
+			rest, _ := io.ReadAll(br1)
+			all.Write(rest)
+			receivedCh <- all.String()
+		}()
+
+		srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Proxy-Authorization") != "" {
+				http.Error(w, "leaked auth", http.StatusInternalServerError)
+				return
+			}
+			_, _ = io.WriteString(w, "second:"+r.URL.Path)
+		}))
+		defer srv2.Close()
+
+		ms, err := NewMixedServer(MixedConfig{
+			Addr:             "127.0.0.1:0",
+			DirectWhenNoExit: true,
+			Username:         "u",
+			Password:         "p",
+			DirectDial: func(ctx context.Context, network, target string) (net.Conn, error) {
+				var d net.Dialer
+				switch target {
+				case "first.origin.test:80":
+					return d.DialContext(ctx, network, ln1.Addr().String())
+				case "second.origin.test:80":
+					return d.DialContext(ctx, network, srv2.Listener.Addr().String())
+				default:
+					return nil, fmt.Errorf("unexpected target %q", target)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewMixedServer: %v", err)
+		}
+		ln, err := ms.Listen()
+		if err != nil {
+			t.Fatalf("Listen: %v", err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- ms.Serve(ln) }()
+		t.Cleanup(func() {
+			_ = ms.Close()
+			<-done
+		})
+
+		pc, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatalf("Dial proxy: %v", err)
+		}
+		defer pc.Close()
+		_ = pc.SetDeadline(time.Now().Add(5 * time.Second))
+
+		auth := "Basic " + base64.StdEncoding.EncodeToString([]byte("u:p"))
+		pipelined := fmt.Sprintf(
+			"GET http://first.origin.test/first HTTP/1.1\r\nHost: first.origin.test\r\nProxy-Authorization: %s\r\nProxy-Connection: keep-alive\r\n\r\n"+
+				"GET http://second.origin.test/secret HTTP/1.1\r\nHost: second.origin.test\r\nProxy-Authorization: %s\r\n\r\n",
+			auth, auth,
+		)
+		if _, err := io.WriteString(pc, pipelined); err != nil {
+			t.Fatalf("write pipelined: %v", err)
+		}
+
+		pbr := bufio.NewReader(pc)
+		r1, err := http.ReadResponse(pbr, nil)
+		if err != nil {
+			t.Fatalf("ReadResponse #1: %v", err)
+		}
+		b1, _ := io.ReadAll(r1.Body)
+		_ = r1.Body.Close()
+		if r1.StatusCode != http.StatusOK || string(b1) != "first" {
+			t.Fatalf("resp #1 = (%d, %q), want (200, first)", r1.StatusCode, string(b1))
+		}
+
+		r2, err := http.ReadResponse(pbr, nil)
+		if err != nil {
+			t.Fatalf("ReadResponse #2: %v", err)
+		}
+		b2, _ := io.ReadAll(r2.Body)
+		_ = r2.Body.Close()
+		if r2.StatusCode != http.StatusOK || string(b2) != "second:/secret" {
+			t.Fatalf("resp #2 = (%d, %q), want (200, second:/secret)", r2.StatusCode, string(b2))
+		}
+
+		select {
+		case raw1 := <-receivedCh:
+			if !strings.Contains(raw1, "GET /first HTTP/1.1") {
+				t.Fatalf("backend1 missing /first request: %q", raw1)
+			}
+			for _, forbidden := range []string{"Proxy-Authorization", "/secret", "second.origin.test"} {
+				if strings.Contains(raw1, forbidden) {
+					t.Fatalf("backend1 received leaked %q: %q", forbidden, raw1)
+				}
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("backend1 did not observe EOF from proxy (hung keep-alive upstream)")
+		}
+	})
 }
 
 func socks5Connect(t *testing.T, proxyAddr string, cmd byte, domain string, port uint16) (net.Conn, byte) {
@@ -699,6 +824,9 @@ func TestMixedProxyTunnHTTPKeepAliveFramingAndHostRejection(t *testing.T) {
 	}
 	if got := resp.Header.Get("Refresh"); got != "3; url=http://127.0.0.1:22879/?rewrite_prompt=abc" {
 		t.Fatalf("Refresh = %q, want prompt redirect", got)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
 	}
 	if !strings.Contains(string(body), "Blocked request.") {
 		t.Fatalf("reject body = %q, want original Vite body preserved", string(body))
@@ -1475,8 +1603,18 @@ func TestStripHopByHopHeaders(t *testing.T) {
 	}
 }
 
+type closeTrackingConn struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (c *closeTrackingConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
 func TestMixedServerCloseUnblocksSilentConnectUpstreams(t *testing.T) {
-	for _, mode := range []string{"http-connect", "socks5-connect", "plain-http"} {
+	for _, mode := range []string{"http-connect", "socks5-connect", "plain-http", "plain-http-tunn"} {
 		t.Run(mode, func(t *testing.T) {
 			// Upstream accepts and stays completely silent (does not echo or
 			// close on half-close), simulating an idle/blackholed tunnel.
@@ -1487,6 +1625,7 @@ func TestMixedServerCloseUnblocksSilentConnectUpstreams(t *testing.T) {
 			defer silentLn.Close()
 			releaseUpstream := make(chan struct{})
 			defer close(releaseUpstream)
+			arrived := make(chan struct{}, 1)
 			go func() {
 				for {
 					c, err := silentLn.Accept()
@@ -1495,10 +1634,40 @@ func TestMixedServerCloseUnblocksSilentConnectUpstreams(t *testing.T) {
 					}
 					go func(c net.Conn) {
 						defer c.Close()
+						if mode == "plain-http" || mode == "plain-http-tunn" {
+							br := bufio.NewReader(c)
+							for {
+								line, err := br.ReadString('\n')
+								if err != nil || line == "\r\n" {
+									break
+								}
+							}
+							select {
+							case arrived <- struct{}{}:
+							default:
+							}
+						}
 						<-releaseUpstream
 					}(c)
 				}
 			}()
+
+			var (
+				mu            sync.Mutex
+				upstreamConns []*closeTrackingConn
+			)
+			dialTracked := func(ctx context.Context) (net.Conn, error) {
+				var d net.Dialer
+				raw, err := d.DialContext(ctx, "tcp", silentLn.Addr().String())
+				if err != nil {
+					return nil, err
+				}
+				tc := &closeTrackingConn{Conn: raw}
+				mu.Lock()
+				upstreamConns = append(upstreamConns, tc)
+				mu.Unlock()
+				return tc, nil
+			}
 
 			client := NewClient(ClientConfig{})
 			defer client.Close()
@@ -1506,8 +1675,10 @@ func TestMixedServerCloseUnblocksSilentConnectUpstreams(t *testing.T) {
 				Addr:   "127.0.0.1:0",
 				Client: client,
 				DirectDial: func(ctx context.Context, _, _ string) (net.Conn, error) {
-					var d net.Dialer
-					return d.DialContext(ctx, "tcp", silentLn.Addr().String())
+					return dialTracked(ctx)
+				},
+				DialTunn: func(ctx context.Context, _ string, _ uint16) (net.Conn, error) {
+					return dialTracked(ctx)
 				},
 			})
 			if err != nil {
@@ -1563,7 +1734,20 @@ func TestMixedServerCloseUnblocksSilentConnectUpstreams(t *testing.T) {
 				if _, err := conn.Write([]byte("GET http://127.0.0.1:80/stall HTTP/1.1\r\nHost: 127.0.0.1:80\r\n\r\n")); err != nil {
 					t.Fatalf("write plain GET: %v", err)
 				}
-				time.Sleep(30 * time.Millisecond)
+				select {
+				case <-arrived:
+				case <-time.After(2 * time.Second):
+					t.Fatal("plain-http request never reached silent upstream")
+				}
+			case "plain-http-tunn":
+				if _, err := conn.Write([]byte("GET http://gpu.tunn:8080/stall HTTP/1.1\r\nHost: gpu.tunn:8080\r\n\r\n")); err != nil {
+					t.Fatalf("write plain-tunn GET: %v", err)
+				}
+				select {
+				case <-arrived:
+				case <-time.After(2 * time.Second):
+					t.Fatal("plain-http-tunn request never reached silent upstream")
+				}
 			}
 
 			closeDone := make(chan error, 1)
@@ -1575,9 +1759,20 @@ func TestMixedServerCloseUnblocksSilentConnectUpstreams(t *testing.T) {
 					t.Fatalf("MixedServer.Close: %v", err)
 				}
 			case <-time.After(2 * time.Second):
-				t.Fatal("MixedServer.Close deadlocked waiting on silent CONNECT upstream")
+				t.Fatalf("MixedServer.Close deadlocked waiting on silent %s upstream", mode)
 			}
 			<-serveDone
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(upstreamConns) == 0 {
+				t.Fatalf("expected at least one upstream conn for %s", mode)
+			}
+			for i, uc := range upstreamConns {
+				if !uc.closed.Load() {
+					t.Fatalf("upstream conn %d was not closed on MixedServer.Close (%s)", i, mode)
+				}
+			}
 		})
 	}
 }
@@ -1653,7 +1848,7 @@ func TestMixedProxyRewritesTunnTunnelHTTP(t *testing.T) {
 		Addr:   "127.0.0.1:0",
 		Client: c,
 		DialTunn: func(ctx context.Context, node string, port uint16) (net.Conn, error) {
-			if node != "hel1" {
+			if node != "hel1" && node != "other" {
 				return nil, fmt.Errorf("unexpected node %q", node)
 			}
 			return net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
@@ -1954,30 +2149,59 @@ func TestMixedProxyRewritesTunnTunnelHTTP(t *testing.T) {
 	})
 
 	t.Run("refresh_evicts_toggled_keepalive_tunnel", func(t *testing.T) {
+		sendReq := func(t *testing.T, conn net.Conn, br *bufio.Reader, host, path string) {
+			t.Helper()
+			reqRaw := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s:%d\r\n\r\n", path, host, portNum)
+			if _, err := io.WriteString(conn, reqRaw); err != nil {
+				t.Fatalf("write %s %s: %v", host, path, err)
+			}
+			resp, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatalf("read %s %s: %v", host, path, err)
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+		}
+		assertClosed := func(t *testing.T, conn net.Conn, br *bufio.Reader, label string) {
+			t.Helper()
+			buf := make([]byte, 1)
+			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			if _, err := br.Read(buf); err == nil {
+				t.Fatalf("expected %s tunnel to be closed after RefreshTunnRewrite", label)
+			}
+		}
+
+		// Open hel1.tunn (rewrite ON) and unrelated other.tunn (rewrite OFF).
 		rewriteEnabled.Store(true)
-		conn, br := openHTTPConnect(t, fmt.Sprintf("hel1.tunn:%d", portNum))
-		defer conn.Close()
+		hel1On, hel1OnBr := openHTTPConnect(t, fmt.Sprintf("hel1.tunn:%d", portNum))
+		defer hel1On.Close()
+		otherConn, otherBr := openHTTPConnect(t, fmt.Sprintf("other.tunn:%d", portNum))
+		defer otherConn.Close()
 
-		reqRaw := fmt.Sprintf("GET /before HTTP/1.1\r\nHost: hel1.tunn:%d\r\n\r\n", portNum)
-		if _, err := io.WriteString(conn, reqRaw); err != nil {
-			t.Fatalf("write before: %v", err)
-		}
-		resp, err := http.ReadResponse(br, nil)
-		if err != nil {
-			t.Fatalf("read before: %v", err)
-		}
-		_, _ = io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
+		sendReq(t, hel1On, hel1OnBr, "hel1.tunn", "/before-noop")
+		sendReq(t, otherConn, otherBr, "other.tunn", "/other-1")
 
-		// Toggle rewrite OFF and refresh; the open keep-alive tunnel must be closed.
+		// Unchanged-policy refresh must be a no-op for both tunnels.
+		srv.RefreshTunnRewrite()
+		sendReq(t, hel1On, hel1OnBr, "hel1.tunn", "/after-noop")
+		sendReq(t, otherConn, otherBr, "other.tunn", "/other-2")
+
+		// ON -> OFF evicts hel1.tunn while leaving unrelated other.tunn open.
 		rewriteEnabled.Store(false)
 		srv.RefreshTunnRewrite()
+		assertClosed(t, hel1On, hel1OnBr, "ON->OFF hel1.tunn")
+		sendReq(t, otherConn, otherBr, "other.tunn", "/other-3")
 
-		buf := make([]byte, 1)
-		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-		if _, err := br.Read(buf); err == nil {
-			t.Fatal("expected open tunnel to be closed after RefreshTunnRewrite")
-		}
+		// Open hel1.tunn while rewrite is OFF (verifying non-rewritten tunnels are tracked),
+		// then toggle OFF -> ON and confirm eviction while other.tunn remains unaffected.
+		hel1Off, hel1OffBr := openHTTPConnect(t, fmt.Sprintf("hel1.tunn:%d", portNum))
+		defer hel1Off.Close()
+		sendReq(t, hel1Off, hel1OffBr, "hel1.tunn", "/before-off-to-on")
+
+		rewriteEnabled.Store(true)
+		srv.RefreshTunnRewrite()
+		assertClosed(t, hel1Off, hel1OffBr, "OFF->ON hel1.tunn")
+		sendReq(t, otherConn, otherBr, "other.tunn", "/other-4")
 	})
 }
 
@@ -2788,4 +3012,307 @@ func TestMixedProxySetExitRouteAndErrNoExitNodeFallback(t *testing.T) {
 		t.Fatalf("ErrNoExitNode fallback directCalls = %v, want [example.com:443]", directCalls)
 	}
 	mu.Unlock()
+}
+
+// TestMixedProxyPlainHTTPTunnRewrite exercises handleHTTPTunn plain-HTTP *.tunn
+// rewriting (Host/Origin/Referer request headers, third-party preservation,
+// localhost/127.0.0.1 vs external Location rewriting, X-Tunn-Rewrite-Host, and
+// suppression of OnTunnHostRejected / Refresh / Cache-Control: no-store when
+// rewrite is enabled).
+func TestMixedProxyPlainHTTPTunnRewrite(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		lastHost string
+		lastOrig string
+		lastRef  string
+	)
+	var portStr string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		lastHost = r.Host
+		lastOrig = r.Header.Get("Origin")
+		lastRef = r.Header.Get("Referer")
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/redirect-local":
+			w.Header().Set("Location", "http://localhost:"+portStr+"/after")
+			w.WriteHeader(http.StatusFound)
+		case "/redirect-ip":
+			w.Header().Set("Location", "http://127.0.0.1:"+portStr+"/after-ip")
+			w.WriteHeader(http.StatusFound)
+		case "/redirect-ext":
+			w.Header().Set("Location", "https://example.com/out")
+			w.WriteHeader(http.StatusFound)
+		case "/reject":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `Blocked request. This host ("gpu.tunn") is not allowed. server.allowedHosts`)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer backend.Close()
+	_, portStr, _ = net.SplitHostPort(backend.Listener.Addr().String())
+	backendAddr := backend.Listener.Addr().String()
+
+	var (
+		rewriteEnabled atomic.Bool
+		rejCount       atomic.Int32
+	)
+	c := NewClient(ClientConfig{})
+	defer c.Close()
+
+	srv, err := NewMixedServer(MixedConfig{
+		Addr:   "127.0.0.1:0",
+		Client: c,
+		DialTunn: func(ctx context.Context, node string, _ uint16) (net.Conn, error) {
+			if node != "gpu" {
+				return nil, fmt.Errorf("unexpected node %q", node)
+			}
+			return (&net.Dialer{}).DialContext(ctx, "tcp", backendAddr)
+		},
+		ShouldRewriteTunn: func(host string, _ uint16) bool {
+			return rewriteEnabled.Load() && host == "gpu.tunn"
+		},
+		OnTunnHostRejected: func(httprewrite.HostRejection) string {
+			rejCount.Add(1)
+			return "http://127.0.0.1:22879/?rewrite_prompt=abc"
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMixedServer: %v", err)
+	}
+	ln, err := srv.Listen()
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-serveDone
+	})
+	addr := ln.Addr().String()
+
+	doPlain := func(t *testing.T, path, origin, referer, secFetchDest string) *http.Response {
+		t.Helper()
+		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		var b strings.Builder
+		fmt.Fprintf(&b, "GET http://gpu.tunn:%s%s HTTP/1.1\r\nHost: gpu.tunn:%s\r\nConnection: close\r\n", portStr, path, portStr)
+		if origin != "" {
+			fmt.Fprintf(&b, "Origin: %s\r\n", origin)
+		}
+		if referer != "" {
+			fmt.Fprintf(&b, "Referer: %s\r\n", referer)
+		}
+		if secFetchDest != "" {
+			fmt.Fprintf(&b, "Sec-Fetch-Dest: %s\r\n", secFetchDest)
+		}
+		b.WriteString("\r\n")
+		if _, err := io.WriteString(conn, b.String()); err != nil {
+			t.Fatalf("write request: %v", err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+		if err != nil {
+			t.Fatalf("ReadResponse(%s): %v", path, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp
+	}
+
+	wantLH := "localhost:" + portStr
+
+	// 1. Rewrite ON: rewrites same-origin Host/Origin/Referer, localhost/127.0.0.1 Location,
+	// preserves third-party Origin/Referer & external Location, sets X-Tunn-Rewrite-Host,
+	// and suppresses OnTunnHostRejected / Refresh / Cache-Control: no-store.
+	rewriteEnabled.Store(true)
+	resp := doPlain(t, "/redirect-local", "http://gpu.tunn:"+portStr, "http://gpu.tunn:"+portStr+"/page", "")
+	mu.Lock()
+	gotHost, gotOrig, gotRef := lastHost, lastOrig, lastRef
+	mu.Unlock()
+	if gotHost != wantLH || gotOrig != "http://"+wantLH || gotRef != "http://"+wantLH+"/page" {
+		t.Fatalf("rewrite ON request headers = (%q, %q, %q), want localhost:%s", gotHost, gotOrig, gotRef, portStr)
+	}
+	if got := resp.Header.Get("Location"); got != "http://gpu.tunn:"+portStr+"/after" {
+		t.Fatalf("rewrite ON localhost Location = %q, want http://gpu.tunn:%s/after", got, portStr)
+	}
+	if got := resp.Header.Get("X-Tunn-Rewrite-Host"); got != wantLH {
+		t.Fatalf("rewrite ON X-Tunn-Rewrite-Host = %q, want %q", got, wantLH)
+	}
+
+	resp = doPlain(t, "/redirect-ip", "https://third.example", "https://third.example/ref", "")
+	mu.Lock()
+	gotOrig, gotRef = lastOrig, lastRef
+	mu.Unlock()
+	if gotOrig != "https://third.example" || gotRef != "https://third.example/ref" {
+		t.Fatalf("third-party Origin/Referer modified: (%q, %q)", gotOrig, gotRef)
+	}
+	if got := resp.Header.Get("Location"); got != "http://gpu.tunn:"+portStr+"/after-ip" {
+		t.Fatalf("rewrite ON 127.0.0.1 Location = %q, want http://gpu.tunn:%s/after-ip", got, portStr)
+	}
+
+	resp = doPlain(t, "/redirect-ext", "", "", "")
+	if got := resp.Header.Get("Location"); got != "https://example.com/out" {
+		t.Fatalf("external Location modified: %q", got)
+	}
+
+	resp = doPlain(t, "/reject", "", "", "document")
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("rewrite ON /reject status = %d, want 403", resp.StatusCode)
+	}
+	if rejCount.Load() != 0 || resp.Header.Get("Refresh") != "" || resp.Header.Get("Cache-Control") != "" {
+		t.Fatalf("rewrite ON did not suppress rejection prompt: calls=%d refresh=%q cc=%q",
+			rejCount.Load(), resp.Header.Get("Refresh"), resp.Header.Get("Cache-Control"))
+	}
+	if got := resp.Header.Get("X-Tunn-Rewrite-Host"); got != wantLH {
+		t.Fatalf("rewrite ON /reject X-Tunn-Rewrite-Host = %q, want %q", got, wantLH)
+	}
+
+	// 2. Rewrite OFF: headers/Location pass untouched, no X-Tunn-Rewrite-Host, and
+	// host rejection invokes OnTunnHostRejected + Refresh + Cache-Control: no-store.
+	rewriteEnabled.Store(false)
+	resp = doPlain(t, "/redirect-local", "http://gpu.tunn:"+portStr, "http://gpu.tunn:"+portStr+"/page", "")
+	mu.Lock()
+	gotHost, gotOrig, gotRef = lastHost, lastOrig, lastRef
+	mu.Unlock()
+	if gotHost != "gpu.tunn:"+portStr || gotOrig != "http://gpu.tunn:"+portStr || gotRef != "http://gpu.tunn:"+portStr+"/page" {
+		t.Fatalf("rewrite OFF request headers = (%q, %q, %q), want untouched gpu.tunn", gotHost, gotOrig, gotRef)
+	}
+	if got := resp.Header.Get("Location"); got != "http://localhost:"+portStr+"/after" {
+		t.Fatalf("rewrite OFF Location = %q, want untouched localhost", got)
+	}
+	if got := resp.Header.Get("X-Tunn-Rewrite-Host"); got != "" {
+		t.Fatalf("rewrite OFF unexpected X-Tunn-Rewrite-Host = %q", got)
+	}
+
+	resp = doPlain(t, "/reject", "", "", "document")
+	if rejCount.Load() != 1 {
+		t.Fatalf("rewrite OFF OnTunnHostRejected calls = %d, want 1", rejCount.Load())
+	}
+	if got := resp.Header.Get("Refresh"); got != "3; url=http://127.0.0.1:22879/?rewrite_prompt=abc" {
+		t.Fatalf("rewrite OFF Refresh = %q", got)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("rewrite OFF Cache-Control = %q, want no-store", got)
+	}
+}
+
+// TestMixedServerResetRebindsReclaimedListenerAndFallsBack verifies that
+// MixedServer.Reset() rebinds the previous address after an external listener
+// reclaim and falls back to a fresh ephemeral loopback port when the previous
+// port is occupied.
+func TestMixedServerResetRebindsReclaimedListenerAndFallsBack(t *testing.T) {
+	for _, disableUDP := range []bool{false, true} {
+		name := "tcp_and_udp"
+		if disableUDP {
+			name = "tcp_only"
+		}
+		t.Run(name, func(t *testing.T) {
+			echoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, "ok:"+r.URL.Path)
+			}))
+			defer echoSrv.Close()
+			echoAddr := echoSrv.Listener.Addr().String()
+
+			newSrv := func(t *testing.T) (*MixedServer, net.Listener, chan error) {
+				t.Helper()
+				srv, err := NewMixedServer(MixedConfig{
+					Addr:             "127.0.0.1:0",
+					DirectWhenNoExit: true,
+					DisableUDP:       disableUDP,
+					DirectDial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+						return (&net.Dialer{}).DialContext(ctx, network, echoAddr)
+					},
+				})
+				if err != nil {
+					t.Fatalf("NewMixedServer: %v", err)
+				}
+				ln, err := srv.Listen()
+				if err != nil {
+					t.Fatalf("Listen: %v", err)
+				}
+				serveErr := make(chan error, 1)
+				go func() { serveErr <- srv.Serve(ln) }()
+				t.Cleanup(func() { _ = srv.Close() })
+				return srv, ln, serveErr
+			}
+
+			checkProxy := func(t *testing.T, proxyAddr, path string) {
+				t.Helper()
+				c, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
+				if err != nil {
+					t.Fatalf("dial %s: %v", proxyAddr, err)
+				}
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+				_, _ = fmt.Fprintf(c, "GET http://example.com%s HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n", path)
+				resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+				if err != nil {
+					t.Fatalf("ReadResponse(%s): %v", path, err)
+				}
+				body, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusOK || string(body) != "ok:"+path {
+					t.Fatalf("proxy %s = (%d, %q), want (200, ok:%s)", proxyAddr, resp.StatusCode, string(body), path)
+				}
+			}
+
+			t.Run("rebinds_reclaimed_listener", func(t *testing.T) {
+				srv, ln, serveErr := newSrv(t)
+				origAddr := ln.Addr().String()
+				checkProxy(t, origAddr, "/before")
+
+				// Simulate OS reclaiming the listening socket.
+				_ = ln.Close()
+				select {
+				case <-serveErr:
+				case <-time.After(2 * time.Second):
+					t.Fatal("Serve did not exit after external listener close")
+				}
+
+				got, err := srv.Reset()
+				if err != nil {
+					t.Fatalf("Reset: %v", err)
+				}
+				if got != origAddr || srv.Addr().String() != origAddr {
+					t.Fatalf("Reset addr = %q (srv.Addr=%q), want reclaimed %q", got, srv.Addr(), origAddr)
+				}
+				checkProxy(t, origAddr, "/after-rebind")
+			})
+
+			t.Run("occupied_port_falls_back_to_ephemeral", func(t *testing.T) {
+				srv, ln, serveErr := newSrv(t)
+				origAddr := ln.Addr().String()
+				checkProxy(t, origAddr, "/before-fallback")
+
+				_ = ln.Close()
+				select {
+				case <-serveErr:
+				case <-time.After(2 * time.Second):
+					t.Fatal("Serve did not exit after external listener close")
+				}
+
+				blocker, err := net.Listen("tcp", origAddr)
+				if err != nil {
+					t.Fatalf("occupy %s: %v", origAddr, err)
+				}
+				defer blocker.Close()
+
+				got, err := srv.Reset()
+				if err != nil {
+					t.Fatalf("Reset fallback: %v", err)
+				}
+				if got == origAddr || !strings.HasPrefix(got, "127.0.0.1:") || srv.Addr().String() != got {
+					t.Fatalf("Reset fallback addr = %q (srv.Addr=%q), want fresh 127.0.0.1 port != %q", got, srv.Addr(), origAddr)
+				}
+				checkProxy(t, got, "/after-fallback")
+			})
+		})
+	}
 }

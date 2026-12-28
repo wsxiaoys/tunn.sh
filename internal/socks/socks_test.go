@@ -377,7 +377,10 @@ func TestResetErrorMappingAndLifecycle(t *testing.T) {
 	t.Parallel()
 
 	hk := testHostKeyLine(t)
-	sess := &stubExitSession{}
+	var (
+		sessMu   sync.Mutex
+		sessions []*stubExitSession
+	)
 	var resetCalls atomic.Int32
 
 	s, err := Start(Config{
@@ -385,7 +388,11 @@ func TestResetErrorMappingAndLifecycle(t *testing.T) {
 		Nodes:  []NodeEntry{{Name: "tokyo-vps", HostKey: hk}},
 		ExitClientConfig: exit.ClientConfig{
 			Dial: func(context.Context, exit.ExitNode) (exit.DialResult, error) {
-				return exit.DialResult{Session: sess, PathKind: "direct"}, nil
+				st := &stubExitSession{}
+				sessMu.Lock()
+				sessions = append(sessions, st)
+				sessMu.Unlock()
+				return exit.DialResult{Session: st, PathKind: "direct"}, nil
 			},
 			OnReset: func() { resetCalls.Add(1) },
 		},
@@ -396,6 +403,9 @@ func TestResetErrorMappingAndLifecycle(t *testing.T) {
 	if _, err := s.SetExit(context.Background(), "tokyo-vps"); err != nil {
 		t.Fatalf("SetExit: %v", err)
 	}
+	sessMu.Lock()
+	sess1 := sessions[len(sessions)-1]
+	sessMu.Unlock()
 
 	addrBefore := s.Addr()
 	addrAfter, err := s.Reset()
@@ -405,12 +415,26 @@ func TestResetErrorMappingAndLifecycle(t *testing.T) {
 	if addrAfter != addrBefore || s.Addr() != addrBefore {
 		t.Fatalf("Reset addr = %q (s.Addr=%q), want %q", addrAfter, s.Addr(), addrBefore)
 	}
-	if !sess.closed.Load() || s.exitClient.SelectedNode().Name != "tokyo-vps" || resetCalls.Load() != 1 {
-		t.Fatalf("post-Reset state: closed=%v selected=%q resetCalls=%d", sess.closed.Load(), s.exitClient.SelectedNode().Name, resetCalls.Load())
+	if !sess1.closed.Load() || s.exitClient.SelectedNode().Name != "tokyo-vps" || resetCalls.Load() != 1 {
+		t.Fatalf("post-Reset state: closed=%v selected=%q resetCalls=%d", sess1.closed.Load(), s.exitClient.SelectedNode().Name, resetCalls.Load())
+	}
+
+	// Re-establish a fresh active exit session so Close() genuinely verifies tearing it down.
+	if _, err := s.SetExit(context.Background(), "tokyo-vps"); err != nil {
+		t.Fatalf("SetExit after Reset: %v", err)
+	}
+	sessMu.Lock()
+	sess2 := sessions[len(sessions)-1]
+	sessMu.Unlock()
+	if sess2 == sess1 || sess2.closed.Load() {
+		t.Fatalf("expected fresh open exit session after Reset")
 	}
 
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+	if !sess2.closed.Load() {
+		t.Fatal("Close did not close active exit session")
 	}
 	if _, err := s.Reset(); !errors.Is(err, errClosed) {
 		t.Fatalf("Reset after Close err = %v, want errClosed", err)
@@ -428,7 +452,10 @@ func TestExitAndBypassWiring(t *testing.T) {
 	hk2 := testHostKeyLine(t)
 	shared := exit.NewDegradedRelayTracker(time.Minute)
 	var resetCalls atomic.Int32
-	sess := &stubExitSession{}
+	var (
+		sessMu   sync.Mutex
+		sessions []*stubExitSession
+	)
 	literalIP := netip.MustParseAddr("198.51.100.99")
 	dynIP := netip.MustParseAddr("198.51.100.55")
 
@@ -439,7 +466,11 @@ func TestExitAndBypassWiring(t *testing.T) {
 		ExitClientConfig: exit.ClientConfig{
 			DegradedRelays: shared,
 			Dial: func(context.Context, exit.ExitNode) (exit.DialResult, error) {
-				return exit.DialResult{Session: sess, PathKind: "direct-wan"}, nil
+				st := &stubExitSession{}
+				sessMu.Lock()
+				sessions = append(sessions, st)
+				sessMu.Unlock()
+				return exit.DialResult{Session: st, PathKind: "direct-wan"}, nil
 			},
 			OnReset: func() { resetCalls.Add(1) },
 		},
@@ -473,17 +504,32 @@ func TestExitAndBypassWiring(t *testing.T) {
 		t.Fatal("nil Server.IsBypassIP returned true")
 	}
 
-	// ResetExit invokes OnReset; UpdateNodes with rotated key clears selected exit.
+	// ResetExit closes active session and invokes OnReset.
 	if _, err := s.SetExit(context.Background(), "tokyo-vps"); err != nil {
-		t.Fatalf("SetExit: %v", err)
+		t.Fatalf("SetExit #1: %v", err)
 	}
+	sessMu.Lock()
+	sess1 := sessions[len(sessions)-1]
+	sessMu.Unlock()
 	s.ResetExit()
-	if resetCalls.Load() != 1 {
-		t.Fatalf("ResetExit OnReset calls = %d, want 1", resetCalls.Load())
+	if !sess1.closed.Load() || resetCalls.Load() != 1 {
+		t.Fatalf("ResetExit: closed=%v OnReset=%d, want true/1", sess1.closed.Load(), resetCalls.Load())
+	}
+
+	// Re-establish a fresh active session so UpdateNodes key rotation genuinely verifies closing it.
+	if _, err := s.SetExit(context.Background(), "tokyo-vps"); err != nil {
+		t.Fatalf("SetExit #2: %v", err)
+	}
+	sessMu.Lock()
+	sess2 := sessions[len(sessions)-1]
+	sessMu.Unlock()
+	if sess2 == sess1 || sess2.closed.Load() {
+		t.Fatal("expected fresh open exit session before UpdateNodes")
 	}
 	s.UpdateNodes([]NodeEntry{{Name: "tokyo-vps", HostKey: hk2}})
-	if s.exitClient.SelectedNode().Name != "" {
-		t.Fatalf("SelectedNode after key rotation = %q, want empty", s.exitClient.SelectedNode().Name)
+	if s.exitClient.SelectedNode().Name != "" || !sess2.closed.Load() {
+		t.Fatalf("after key rotation: SelectedNode=%q closed=%v, want empty/true",
+			s.exitClient.SelectedNode().Name, sess2.closed.Load())
 	}
 }
 
@@ -613,5 +659,128 @@ func TestEndToEndWiringSmoke(t *testing.T) {
 	_ = bResp.Body.Close()
 	if bResp.StatusCode != http.StatusProxyAuthRequired {
 		t.Fatalf("bad creds status = %d, want 407", bResp.StatusCode)
+	}
+}
+
+// TestSetRewriteHostsEvictsActiveTunnel verifies that Server.SetRewriteHosts
+// wires through to MixedServer.RefreshTunnRewrite and closes active *.tunn
+// keep-alive tunnels whose rewrite mode toggled.
+func TestSetRewriteHostsEvictsActiveTunnel(t *testing.T) {
+	t.Parallel()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "ok:%s", r.Host)
+	}))
+	defer backend.Close()
+	_, backendPortStr, _ := net.SplitHostPort(backend.Listener.Addr().String())
+
+	signer := testSigner(t)
+	nodeAddr, nodeHK, _ := startFakeSSHNode(t, signer.PublicKey(), false)
+	s, err := Start(Config{
+		Dialer: newDirectSSHDialer(signer, nodeAddr),
+		Nodes:  []NodeEntry{{Name: "laptop", HostKey: nodeHK}},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer s.Close()
+
+	s.SetRewriteHosts([]string{"laptop.tunn:" + backendPortStr})
+
+	conn, err := net.DialTimeout("tcp", s.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	auth := "Basic " + base64.StdEncoding.EncodeToString([]byte(s.Username()+":"+s.Password()))
+	target := "laptop.tunn:" + backendPortStr
+	if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\n\r\n", target, target, auth); err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	cResp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil || cResp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT failed: resp=%v err=%v", cResp, err)
+	}
+	if _, err := fmt.Fprintf(conn, "GET /ping HTTP/1.1\r\nHost: %s\r\n\r\n", target); err != nil {
+		t.Fatalf("write GET: %v", err)
+	}
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("read GET: %v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	// Toggling rewrite OFF via SetRewriteHosts must evict the open tunnel.
+	s.SetRewriteHosts(nil)
+
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := br.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected active *.tunn tunnel to be closed after SetRewriteHosts")
+	}
+}
+
+// TestCloseCancelsInFlightNodeDial verifies that Server.Close() cancels an
+// in-flight NodePool dial cleanly without deadlocking MixedServer.Close().
+func TestCloseCancelsInFlightNodeDial(t *testing.T) {
+	t.Parallel()
+
+	hk := testHostKeyLine(t)
+	started := make(chan struct{}, 1)
+	dialErrCh := make(chan error, 1)
+
+	s, err := Start(Config{
+		Dialer: funcDialer(func(ctx context.Context, _ string, _ ssh.PublicKey) (*ssh.Client, func(), error) {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			dialErrCh <- ctx.Err()
+			return nil, nil, ctx.Err()
+		}),
+		Nodes: []NodeEntry{{Name: "laptop", HostKey: hk}},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	conn, err := net.DialTimeout("tcp", s.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer conn.Close()
+	auth := "Basic " + base64.StdEncoding.EncodeToString([]byte(s.Username()+":"+s.Password()))
+	if _, err := fmt.Fprintf(conn, "CONNECT laptop.tunn:80 HTTP/1.1\r\nHost: laptop.tunn:80\r\nProxy-Authorization: %s\r\n\r\n", auth); err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight node dial never started")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- s.Close() }()
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Server.Close: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Server.Close deadlocked with in-flight node dial")
+	}
+
+	select {
+	case err := <-dialErrCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("in-flight dial ctx err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight node dial was not cancelled by Server.Close")
 	}
 }

@@ -127,4 +127,12 @@ func TestHandleHostRejectionAndRewriteRules(t *testing.T) {
 	if got := nilH.HandleHostRejection(hr); got != "" {
 		t.Fatalf("nil handler returned %q", got)
 	}
+	noHookH, err := NewHandler(Config{Addr: "127.0.0.1:22879", spawn: (&fakeSpawner{}).spawn}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer noHookH.Close()
+	if got := noHookH.HandleHostRejection(hr); got != "" {
+		t.Fatalf("nil hook handler returned %q, want empty", got)
+	}
 }

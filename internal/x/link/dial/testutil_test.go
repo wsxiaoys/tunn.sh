@@ -31,8 +31,6 @@ type (
 	nopDuplex          = linktest.NopDuplex
 )
 
-const fakeClockWaitTimeout = linktest.FakeClockWaitTimeout
-
 var (
 	eventually           = linktest.Eventually
 	newFakeClock         = linktest.NewFakeClock

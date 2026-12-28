@@ -361,24 +361,6 @@ func (s *testProxyServer) poolNodeCount() int {
 	return len(s.handler.pool.nodes)
 }
 
-func rawStatusLine(t *testing.T, addr, request string) string {
-	t.Helper()
-	c, err := net.Dial("tcp", addr)
-	if err != nil {
-		t.Fatalf("dial proxy: %v", err)
-	}
-	defer c.Close()
-	if _, err := io.WriteString(c, request); err != nil {
-		t.Fatalf("write request: %v", err)
-	}
-	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
-	line, err := bufio.NewReader(c).ReadString('\n')
-	if err != nil {
-		t.Fatalf("read status: %v", err)
-	}
-	return line
-}
-
 // --- tests ------------------------------------------------------------------
 
 func TestPACFile(t *testing.T) {

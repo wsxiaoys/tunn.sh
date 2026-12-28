@@ -46,6 +46,20 @@ func TestDirectHealthDegradeTrackerDelegation(t *testing.T) {
 	if postResetSuspect {
 		t.Fatal("small loss tick triggered after resetDirectHealth cleared carried state")
 	}
+
+	// Single silent window is not yet LossDegraded, so pollConnStatsLocked must not mark suspect.
+	r.resetDirectHealth(nil, ms(20), false)
+	r.health.mu.Lock()
+	r.pollConnStatsLocked(pathscore.ConnStats{SmoothedRTT: ms(20), PacketsSent: 10, PacketsReceived: 10}, 0)
+	r.pollConnStatsLocked(pathscore.ConnStats{SmoothedRTT: ms(20), PacketsSent: 20, PacketsReceived: 10}, 0)
+	singleSilentSuspect := r.health.suspect || r.health.lossSuspect
+	silentWins := r.health.tr.SilentWindows()
+	silentConf := r.health.tr.SilentConfirmed()
+	r.health.mu.Unlock()
+	if singleSilentSuspect || silentWins != 1 || silentConf {
+		t.Fatalf("single silent window = (suspect=%v silentWins=%d confirmed=%v), want (false, 1, false)",
+			singleSilentSuspect, silentWins, silentConf)
+	}
 }
 
 func TestDirectHealthSilentBlackholeQUIC(t *testing.T) {

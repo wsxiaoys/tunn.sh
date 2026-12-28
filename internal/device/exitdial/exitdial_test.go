@@ -1511,3 +1511,440 @@ func TestDialSSHConnDeadlineAndCancel(t *testing.T) {
 		}
 	})
 }
+
+type closeTrackingDuplex struct {
+	*net.TCPConn
+	closed atomic.Bool
+}
+
+func (c *closeTrackingDuplex) Close() error {
+	c.closed.Store(true)
+	return c.TCPConn.Close()
+}
+
+type relayOnlyTransport struct {
+	dialRelayFn func(context.Context) (link.Duplex, error)
+}
+
+func (r *relayOnlyTransport) StartPunch(context.Context) (link.RelayPunch, error) {
+	return nil, errors.New("relay-only test transport")
+}
+
+func (r *relayOnlyTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
+	return link.RelayResp{OK: false}, nil
+}
+
+func (r *relayOnlyTransport) DialRelay(ctx context.Context) (link.Duplex, error) {
+	return r.dialRelayFn(ctx)
+}
+
+func (r *relayOnlyTransport) Close() error { return nil }
+
+// TestDialerAndNodePoolRejectHostKeyMismatch verifies that inner-node SSH dials
+// pin the advertised host key via ssh.FixedHostKey, reject mismatches, close
+// the underlying transport connection, and do not cache a client in NodePool.
+func TestDialerAndNodePoolRejectHostKeyMismatch(t *testing.T) {
+	t.Parallel()
+
+	realHostSigner, realHK := testSignerAndHostKey(t)
+	wrongHostSigner, wrongHK := testSignerAndHostKey(t)
+	clientSigner, _ := testSignerAndHostKey(t)
+
+	srvCfg := &ssh.ServerConfig{
+		PublicKeyCallback: func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) {
+			return &ssh.Permissions{}, nil
+		},
+	}
+	srvCfg.AddHostKey(realHostSigner)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+				if err != nil {
+					return
+				}
+				go ssh.DiscardRequests(reqs)
+				for nc := range chans {
+					_ = nc.Reject(ssh.Prohibited, "test")
+				}
+				_ = sc.Wait()
+			}(c)
+		}
+	}()
+
+	var (
+		mu      sync.Mutex
+		tracked []*closeTrackingDuplex
+	)
+	d := NewDialer(DialerConfig{
+		Relay:  "relay.example.test:22",
+		Signer: clientSigner,
+		Log:    io.Discard,
+		ConfigureDial: func(cfg *dial.Config) {
+			cfg.StunPrimary = "off"
+			cfg.StunSecondary = "off"
+			cfg.DisableMDNS = true
+			cfg.DisablePeerRelay = true
+			cfg.DisableUpgrade = true
+			cfg.DisablePeerCache = true
+			cfg.DisableNATCache = true
+		},
+		NewTransport: func(relayssh.RelayClientConfig) link.RelayTransport {
+			return &relayOnlyTransport{
+				dialRelayFn: func(ctx context.Context) (link.Duplex, error) {
+					var nd net.Dialer
+					raw, err := nd.DialContext(ctx, "tcp", ln.Addr().String())
+					if err != nil {
+						return nil, err
+					}
+					td := &closeTrackingDuplex{TCPConn: raw.(*net.TCPConn)}
+					mu.Lock()
+					tracked = append(tracked, td)
+					mu.Unlock()
+					return td, nil
+				},
+			}
+		},
+	})
+
+	// 1. Direct Dialer.Dial rejects mismatched host key and closes underlying transport.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cl, rel, err := d.Dial(ctx, "laptop", wrongHostSigner.PublicKey())
+	if err == nil {
+		if cl != nil {
+			_ = cl.Close()
+		}
+		if rel != nil {
+			rel()
+		}
+		t.Fatal("Dialer.Dial succeeded with mismatched host key, want error")
+	}
+	if !strings.Contains(err.Error(), "host key mismatch") {
+		t.Fatalf("Dialer.Dial mismatch err = %v, want host key mismatch", err)
+	}
+	mu.Lock()
+	if len(tracked) != 1 || !tracked[0].closed.Load() {
+		mu.Unlock()
+		t.Fatalf("underlying transport not closed after mismatch (count=%d)", len(tracked))
+	}
+	mu.Unlock()
+
+	// 2. Through NodePool, mismatched key yields NodeErrDial, closes transport, and caches nothing.
+	pool := NewNodePool(NodePoolConfig{
+		Dialer: d,
+		DialChannel: func(_ context.Context, _ *ssh.Client, _ string, _ time.Duration) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		},
+	})
+	defer pool.Close()
+	pool.UpdateNodes([]NodeEntry{{Name: "laptop", HostKey: wrongHK}})
+
+	_, err = pool.DialNode(ctx, "laptop", "80")
+	var ne *NodeError
+	if !errors.As(err, &ne) || ne.Kind != NodeErrDial {
+		t.Fatalf("NodePool.DialNode mismatch err = %v (ne=%+v), want NodeErrDial", err, ne)
+	}
+	mu.Lock()
+	if len(tracked) != 2 || !tracked[1].closed.Load() {
+		mu.Unlock()
+		t.Fatalf("NodePool underlying transport not closed after mismatch (count=%d)", len(tracked))
+	}
+	mu.Unlock()
+
+	// 3. Updating to the matching host key succeeds.
+	pool.UpdateNodes([]NodeEntry{{Name: "laptop", HostKey: realHK}})
+	c, err := pool.DialNode(ctx, "laptop", "80")
+	if err != nil {
+		t.Fatalf("NodePool.DialNode with matching host key: %v", err)
+	}
+	_ = c.Close()
+}
+
+// TestNodePoolDialTimeoutAndFailureSingleflight verifies that NodePool.DialNode
+// enforces DialTimeout against a blocking NodeDialer.Dial and coalesces
+// concurrent waiters onto one shared failing dial without redialing.
+func TestNodePoolDialTimeoutAndFailureSingleflight(t *testing.T) {
+	t.Parallel()
+
+	t.Run("dial_timeout_bounds_blocking_dial", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			_, hk := testSignerAndHostKey(t)
+			bd := newBlockingNodeDialer()
+			pool := NewNodePool(NodePoolConfig{
+				Dialer:      bd,
+				DialTimeout: func() time.Duration { return 50 * time.Millisecond },
+			})
+			defer pool.Close()
+			pool.UpdateNodes([]NodeEntry{{Name: "laptop", HostKey: hk}})
+
+			_, err := pool.DialNode(context.Background(), "laptop", "80")
+			var ne *NodeError
+			if !errors.As(err, &ne) || ne.Kind != NodeErrDial || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("DialNode timeout err = %v (ne=%+v), want NodeErrDial wrapping DeadlineExceeded", err, ne)
+			}
+		})
+	})
+
+	t.Run("failure_singleflight_coalesces_waiters", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			_, hk := testSignerAndHostKey(t)
+			started := make(chan struct{}, 4)
+			release := make(chan struct{})
+			wantErr := errors.New("dial boom")
+			var calls, inFlight, maxInFlight atomic.Int32
+
+			d := funcDialer(func(ctx context.Context, _ string, _ ssh.PublicKey) (*ssh.Client, func(), error) {
+				calls.Add(1)
+				cur := inFlight.Add(1)
+				for {
+					prev := maxInFlight.Load()
+					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				defer inFlight.Add(-1)
+				started <- struct{}{}
+				select {
+				case <-release:
+					return nil, nil, wantErr
+				case <-ctx.Done():
+					return nil, nil, ctx.Err()
+				}
+			})
+
+			pool := NewNodePool(NodePoolConfig{
+				Dialer:      d,
+				DialTimeout: func() time.Duration { return 5 * time.Second },
+			})
+			defer pool.Close()
+			pool.UpdateNodes([]NodeEntry{{Name: "laptop", HostKey: hk}})
+
+			err1 := make(chan error, 1)
+			err2 := make(chan error, 1)
+			go func() {
+				_, err := pool.DialNode(context.Background(), "laptop", "80")
+				err1 <- err
+			}()
+			<-started
+			go func() {
+				_, err := pool.DialNode(context.Background(), "laptop", "80")
+				err2 <- err
+			}()
+			synctest.Wait()
+
+			close(release)
+			for i, ch := range []chan error{err1, err2} {
+				err := <-ch
+				var ne *NodeError
+				if !errors.As(err, &ne) || ne.Kind != NodeErrDial || !errors.Is(err, wantErr) {
+					t.Fatalf("caller %d err = %v (ne=%+v), want NodeErrDial wrapping %v", i+1, err, ne, wantErr)
+				}
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("dial calls = %d, want 1", got)
+			}
+			if got := maxInFlight.Load(); got != 1 {
+				t.Fatalf("maxInFlight = %d, want 1", got)
+			}
+		})
+	})
+}
+
+// TestNodePoolUpdateNodesAndResetIdleClientLifecycle verifies that already-pooled
+// idle SSH clients are preserved across unchanged UpdateNodes and closed on
+// host-key rotation, node removal, and Reset().
+func TestNodePoolUpdateNodesAndResetIdleClientLifecycle(t *testing.T) {
+	t.Parallel()
+
+	_, hk1 := testSignerAndHostKey(t)
+	_, hk2 := testSignerAndHostKey(t)
+
+	var dialCalls, releaseCalls atomic.Int32
+	d := funcDialer(func(context.Context, string, ssh.PublicKey) (*ssh.Client, func(), error) {
+		dialCalls.Add(1)
+		cl, cleanup := startSilentChannelSSHClient(t)
+		return cl, func() {
+			releaseCalls.Add(1)
+			cleanup()
+		}, nil
+	})
+
+	pool := NewNodePool(NodePoolConfig{
+		Dialer: d,
+		DialChannel: func(_ context.Context, _ *ssh.Client, _ string, _ time.Duration) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		},
+	})
+	defer pool.Close()
+
+	pool.UpdateNodes([]NodeEntry{{Name: "laptop", HostKey: hk1}})
+
+	c, err := pool.DialNode(context.Background(), "laptop", "80")
+	if err != nil {
+		t.Fatalf("initial DialNode: %v", err)
+	}
+	_ = c.Close()
+	if dialCalls.Load() != 1 || releaseCalls.Load() != 0 {
+		t.Fatalf("after initial dial: dials=%d releases=%d, want 1/0", dialCalls.Load(), releaseCalls.Load())
+	}
+
+	// Unchanged (Name, HostKey) preserves the pooled client.
+	pool.UpdateNodes([]NodeEntry{{Name: "laptop", HostKey: hk1}})
+	if releaseCalls.Load() != 0 {
+		t.Fatalf("unchanged UpdateNodes closed pooled client: releases=%d", releaseCalls.Load())
+	}
+	c, err = pool.DialNode(context.Background(), "laptop", "80")
+	if err != nil {
+		t.Fatalf("DialNode after unchanged UpdateNodes: %v", err)
+	}
+	_ = c.Close()
+	if dialCalls.Load() != 1 {
+		t.Fatalf("unchanged UpdateNodes forced redial: dials=%d, want 1", dialCalls.Load())
+	}
+
+	// Host-key rotation closes the idle pooled client and forces a redial.
+	pool.UpdateNodes([]NodeEntry{{Name: "laptop", HostKey: hk2}})
+	if releaseCalls.Load() != 1 {
+		t.Fatalf("key rotation releases = %d, want 1", releaseCalls.Load())
+	}
+	c, err = pool.DialNode(context.Background(), "laptop", "80")
+	if err != nil {
+		t.Fatalf("DialNode after rotation: %v", err)
+	}
+	_ = c.Close()
+	if dialCalls.Load() != 2 {
+		t.Fatalf("dials after rotation = %d, want 2", dialCalls.Load())
+	}
+
+	// Reset closes the idle pooled client while keeping the node entry registered.
+	pool.Reset()
+	if releaseCalls.Load() != 2 {
+		t.Fatalf("Reset releases = %d, want 2", releaseCalls.Load())
+	}
+	c, err = pool.DialNode(context.Background(), "laptop", "80")
+	if err != nil {
+		t.Fatalf("DialNode after Reset: %v", err)
+	}
+	_ = c.Close()
+	if dialCalls.Load() != 3 {
+		t.Fatalf("dials after Reset = %d, want 3", dialCalls.Load())
+	}
+
+	// Removing the node closes its idle pooled client and rejects subsequent dials.
+	pool.UpdateNodes(nil)
+	if releaseCalls.Load() != 3 {
+		t.Fatalf("removal releases = %d, want 3", releaseCalls.Load())
+	}
+	_, err = pool.DialNode(context.Background(), "laptop", "80")
+	var ne *NodeError
+	if !errors.As(err, &ne) || ne.Kind != NodeErrUnknown {
+		t.Fatalf("DialNode after removal err = %v (ne=%+v), want NodeErrUnknown", err, ne)
+	}
+}
+
+type stubSyncExitSession struct {
+	closed atomic.Bool
+}
+
+func (s *stubSyncExitSession) DialTCP(context.Context, string, uint16) (net.Conn, error) {
+	return nil, errors.New("unused")
+}
+
+func (s *stubSyncExitSession) OpenUDPSession() (exit.ExitUDPSession, error) {
+	return nil, errors.New("unused")
+}
+
+func (s *stubSyncExitSession) Close() error {
+	s.closed.Store(true)
+	return nil
+}
+
+// TestNodePoolSyncExit verifies all SyncExit branches: nil/empty no-op,
+// unchanged key preservation, rotated key clear, unpinned key clear, and
+// removed node clear.
+func TestNodePoolSyncExit(t *testing.T) {
+	t.Parallel()
+
+	_, hk1 := testSignerAndHostKey(t)
+	_, hk2 := testSignerAndHostKey(t)
+
+	var (
+		mu       sync.Mutex
+		sessions []*stubSyncExitSession
+	)
+	ec := exit.NewClient(exit.ClientConfig{
+		Dial: func(context.Context, exit.ExitNode) (exit.DialResult, error) {
+			s := &stubSyncExitSession{}
+			mu.Lock()
+			sessions = append(sessions, s)
+			mu.Unlock()
+			return exit.DialResult{Session: s, PathKind: "direct"}, nil
+		},
+	})
+	defer ec.Close()
+
+	pool := NewNodePool(NodePoolConfig{Dialer: newBlockingNodeDialer()})
+	defer pool.Close()
+
+	// Nil client and empty selection are safe no-ops.
+	pool.SyncExit(nil)
+	pool.SyncExit(ec)
+
+	selectNode := func(hk string) *stubSyncExitSession {
+		t.Helper()
+		if _, err := ec.Select(context.Background(), exit.ExitNode{Name: "tokyo-vps", HostKey: hk}); err != nil {
+			t.Fatalf("Select: %v", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return sessions[len(sessions)-1]
+	}
+
+	// Unchanged (Name, HostKey) preserves selected exit.
+	pool.UpdateNodes([]NodeEntry{{Name: "tokyo-vps", HostKey: hk1}})
+	s1 := selectNode(hk1)
+	pool.SyncExit(ec)
+	if ec.SelectedNode().Name != "tokyo-vps" || s1.closed.Load() {
+		t.Fatalf("unchanged SyncExit cleared selection: node=%q closed=%v", ec.SelectedNode().Name, s1.closed.Load())
+	}
+
+	// Rotated host key clears selected exit.
+	pool.UpdateNodes([]NodeEntry{{Name: "tokyo-vps", HostKey: hk2}})
+	pool.SyncExit(ec)
+	if ec.SelectedNode().Name != "" || !s1.closed.Load() {
+		t.Fatalf("rotated key SyncExit did not clear: node=%q closed=%v", ec.SelectedNode().Name, s1.closed.Load())
+	}
+
+	// Unpinned (empty HostKey) clears selected exit.
+	s2 := selectNode(hk2)
+	pool.UpdateNodes([]NodeEntry{{Name: "tokyo-vps", HostKey: ""}})
+	pool.SyncExit(ec)
+	if ec.SelectedNode().Name != "" || !s2.closed.Load() {
+		t.Fatalf("unpinned key SyncExit did not clear: node=%q closed=%v", ec.SelectedNode().Name, s2.closed.Load())
+	}
+
+	// Removed node clears selected exit.
+	pool.UpdateNodes([]NodeEntry{{Name: "tokyo-vps", HostKey: hk2}})
+	s3 := selectNode(hk2)
+	pool.UpdateNodes(nil)
+	pool.SyncExit(ec)
+	if ec.SelectedNode().Name != "" || !s3.closed.Load() {
+		t.Fatalf("removed node SyncExit did not clear: node=%q closed=%v", ec.SelectedNode().Name, s3.closed.Load())
+	}
+}
