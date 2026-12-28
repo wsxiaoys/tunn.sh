@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/x/link"
 )
 
@@ -292,5 +293,59 @@ func TestCLISignalStreamUpstreamEOFMidStream(t *testing.T) {
 	}
 	if spawnCalled.Load() != 0 {
 		t.Fatalf("spawnCalled = %d, want 0 (must not respawn/retry mid-stream)", spawnCalled.Load())
+	}
+}
+
+func TestResolveCachesCallerFP(t *testing.T) {
+	stateDir := t.TempDir()
+	rtDir := t.TempDir()
+	tr := &Transport{
+		relay:    "tunn.sh",
+		target:   "gpu.tunn",
+		stateDir: stateDir,
+		signal: signalClient{
+			runtimeDir: rtDir,
+			sshCmd:     []string{"ssh"},
+		},
+	}
+	sock := tr.signal.socketPath(tr.relay)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upLocal, upRemote := net.Pipe()
+	t.Cleanup(func() { _ = upRemote.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- serveSignalMux(ctx, ln, upLocal, time.Minute, nil) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	const wantFP = "SHA256:resolve-seeded-caller-fp"
+	go func() {
+		br := bufio.NewReader(upRemote)
+		var req proto.SignalReq
+		if err := proto.ReadSignalReq(br, &req); err != nil {
+			return
+		}
+		payload, _ := json.Marshal(proto.ResolveInfo{
+			Name:       "gpu",
+			Candidates: []link.Candidate{},
+			CallerFP:   wantFP,
+		})
+		_ = proto.WriteSignalResp(upRemote, proto.SignalResp{ID: req.ID, OK: true, Payload: payload})
+	}()
+
+	info, err := tr.Resolve(t.Context())
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if info.CallerFP != wantFP {
+		t.Fatalf("Resolve CallerFP = %q, want %q", info.CallerFP, wantFP)
+	}
+	if got := ssh443.LoadCachedCallerFP(stateDir, "tunn.sh"); got != wantFP {
+		t.Fatalf("LoadCachedCallerFP = %q, want %q", got, wantFP)
 	}
 }

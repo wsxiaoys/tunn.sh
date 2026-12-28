@@ -15,6 +15,7 @@ type syncReply struct {
 	Build       string `json:"build"`
 	DownloadURL string `json:"download_url"`
 	Room        string `json:"room"`
+	CallerFP    string `json:"caller_fp"`
 }
 
 // cmdSync returns, for a keyed room member, the client sha256 for the asked
@@ -52,6 +53,9 @@ func TestCmdSync(t *testing.T) {
 	}
 	if got.Room != room.ID {
 		t.Errorf("room = %q, want %q", got.Room, room.ID)
+	}
+	if wantFP := store.KeyFingerprint(adminKey); got.CallerFP != wantFP || wantFP == "" {
+		t.Errorf("caller_fp = %q, want %q", got.CallerFP, wantFP)
 	}
 
 	// A platform the server does not serve: empty build, the room ID still comes.

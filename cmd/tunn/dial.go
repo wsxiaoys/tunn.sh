@@ -16,6 +16,7 @@ import (
 	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/knownhosts"
+	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/x/link/dial"
 )
 
@@ -46,12 +47,13 @@ func runDial(args []string, stderr io.Writer) int {
 	defer stopSignals()
 	if cli.IsRelayTarget(*relay, target, sshCmd) {
 		err := cli.DialRelayHost(ctx, cli.RelayHostConfig{
-			Relay:  *relay,
-			Target: target,
-			Port:   port,
-			SSH:    sshCmd,
-			Stdin:  os.Stdin,
-			Stdout: os.Stdout,
+			Relay:     *relay,
+			Target:    target,
+			Port:      port,
+			SSH:       sshCmd,
+			Stdin:     os.Stdin,
+			Stdout:    os.Stdout,
+			TouchHint: ssh443.TouchHintWriter(stderr),
 		})
 		if err != nil {
 			if ctx.Err() != nil {
@@ -72,10 +74,11 @@ func runDial(args []string, stderr io.Writer) int {
 		Port:   port,
 		Log:    stderr,
 		RelayTransport: cli.NewTransport(cli.TransportConfig{
-			Relay:  *relay,
-			Target: target,
-			Port:   port,
-			SSH:    sshCmd,
+			Relay:    *relay,
+			Target:   target,
+			Port:     port,
+			SSH:      sshCmd,
+			StateDir: stateDir,
 		}),
 		OnSync:  func() { cli.SpawnSync(*relay, cacheDir, stateDir) },
 		OnRoute: tracker.UpdateRoute,

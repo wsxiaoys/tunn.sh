@@ -83,8 +83,9 @@ func TestResolveInfo(t *testing.T) {
 		if !resp.OK {
 			t.Fatalf("resolve box = %+v", resp)
 		}
-		if got := string(resp.Payload); got != `{"name":"box","candidates":[],"streams":["ssh"]}` {
-			t.Fatalf("empty candidates output = %s", got)
+		wantBox := `{"name":"box","candidates":[],"streams":["ssh"],"caller_fp":"` + store.KeyFingerprint(adminKey) + `"}`
+		if got := string(resp.Payload); got != wantBox {
+			t.Fatalf("empty candidates output = %s, want %s", got, wantBox)
 		}
 	})
 

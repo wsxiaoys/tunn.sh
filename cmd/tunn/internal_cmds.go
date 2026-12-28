@@ -88,6 +88,7 @@ func runSSH443Bridge(args []string, stderr io.Writer) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	touchHint := ssh443.TouchHintWriter(stderr)
 	var err error
 	if *tcpHost != "" {
 		port := *tcpPort
@@ -104,15 +105,20 @@ func runSSH443Bridge(args []string, stderr io.Writer) int {
 				SSH:        strings.Fields(os.Getenv("TUNN_SSH")),
 				Stdin:      os.Stdin,
 				Stdout:     os.Stdout,
+				TouchHint:  touchHint,
 			})
 		} else {
-			err = ssh443.ProxyAuto(ctx, net.JoinHostPort(*tcpHost, port), rest[0], ids, os.Stdin, os.Stdout)
+			err = ssh443.ProxyAutoWithOptions(ctx, net.JoinHostPort(*tcpHost, port), rest[0], ssh443.DialOptions{
+				Identities: ids,
+				TouchHint:  touchHint,
+			}, os.Stdin, os.Stdout)
 		}
 	} else {
 		err = ssh443.ProxyWithOptions(ctx, rest[0], ssh443.DialOptions{
 			Relay:      *relay,
 			Identities: ids,
 			SSH:        strings.Fields(os.Getenv("TUNN_SSH")),
+			TouchHint:  touchHint,
 		}, os.Stdin, os.Stdout)
 	}
 	if err != nil {

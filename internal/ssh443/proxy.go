@@ -32,6 +32,10 @@ type DialOptions struct {
 	Identities     []string
 	HintIdentities []string
 	StateDir       string
+	// TouchHint, when non-nil (interactive TTY stderr only — never stdout or
+	// daemon log files), receives a concise prompt when waiting on hardware
+	// key / Touch ID confirmation.
+	TouchHint io.Writer
 	// SignerOptions, when non-nil, overrides the base CallerSignerOptions
 	// (useful for injecting test seams such as RunSSHG or DialAgent).
 	SignerOptions *CallerSignerOptions
@@ -68,7 +72,7 @@ func DialWithOptions(ctx context.Context, raw string, opts DialOptions) (net.Con
 		resolverOpts.StateDir = opts.StateDir
 	}
 
-	signers, cleanup, err := ResolveCallerSigners(ctx, resolverOpts)
+	items, cleanup, err := resolveCallerSigners(ctx, resolverOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -78,10 +82,11 @@ func DialWithOptions(ctx context.Context, raw string, opts DialOptions) (net.Con
 	cachedFP := LoadCachedCallerFP(resolverOpts.StateDir, relayKey)
 
 	var lastErr error
-	for _, sg := range signers {
+	for _, item := range items {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		sg := WrapSignerWithTouchHint(item.signer, opts.TouchHint, item.fromAgent)
 		fp := ssh.FingerprintSHA256(sg.PublicKey())
 		conn, err := DialURL(ctx, raw, sg)
 		if err != nil {
@@ -119,6 +124,11 @@ func DialWithIdentities(ctx context.Context, raw string, identities []string) (n
 // between direct TCP (tcpAddr) and the :443 WebSocket endpoint (wsURL), returning
 // the winning connection and whether :443 WebSocket won.
 func DialAutoWithIdentities(ctx context.Context, tcpAddr, wsURL string, identities []string) (net.Conn, bool, error) {
+	return DialAutoWithOptions(ctx, tcpAddr, wsURL, DialOptions{Identities: identities})
+}
+
+// DialAutoWithOptions is DialAutoWithIdentities with explicit DialOptions.
+func DialAutoWithOptions(ctx context.Context, tcpAddr, wsURL string, opts DialOptions) (net.Conn, bool, error) {
 	ctx, cancel := withHandshakeTimeout(ctx)
 	defer cancel()
 	return DialSSH443AutoResult(ctx,
@@ -126,7 +136,7 @@ func DialAutoWithIdentities(ctx context.Context, tcpAddr, wsURL string, identiti
 			return dialTCPAuto(dctx, tcpAddr)
 		},
 		func(dctx context.Context) (net.Conn, error) {
-			return DialWithIdentities(dctx, wsURL, identities)
+			return DialWithOptions(dctx, wsURL, opts)
 		},
 	)
 }
@@ -157,7 +167,12 @@ func ProxyWithOptions(ctx context.Context, raw string, opts DialOptions, stdin i
 // :443 WebSocket endpoint (wsURL) via DialAutoWithIdentities, then splices the
 // winning socket between stdin and stdout for use as an SSH ProxyCommand.
 func ProxyAuto(ctx context.Context, tcpAddr, wsURL string, identities []string, stdin io.Reader, stdout io.Writer) error {
-	conn, usedWS, err := DialAutoWithIdentities(ctx, tcpAddr, wsURL, identities)
+	return ProxyAutoWithOptions(ctx, tcpAddr, wsURL, DialOptions{Identities: identities}, stdin, stdout)
+}
+
+// ProxyAutoWithOptions is ProxyAuto with explicit DialOptions.
+func ProxyAutoWithOptions(ctx context.Context, tcpAddr, wsURL string, opts DialOptions, stdin io.Reader, stdout io.Writer) error {
+	conn, usedWS, err := DialAutoWithOptions(ctx, tcpAddr, wsURL, opts)
 	if err != nil {
 		return err
 	}

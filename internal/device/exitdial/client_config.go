@@ -83,6 +83,14 @@ type ExitClientOptions struct {
 	// StartAutoMigrate (used by tests and simulators).
 	ConfigureExitMigrate func(*dial.ExitMigrateConfig)
 
+	// OnAuthSuccess optionally forwards matched caller key fingerprints after
+	// exit Stream 0 authentication succeeds.
+	OnAuthSuccess func(fp string)
+
+	// OnAuthFailure optionally forwards exit.ErrAuth failures (e.g. to clear a
+	// stale cached caller fingerprint when all keys are rejected).
+	OnAuthFailure func(err error)
+
 	// OnStatusChange optionally forwards exit.Client status transitions.
 	OnStatusChange func(exit.ExitNode, exit.Status)
 
@@ -166,11 +174,12 @@ func NewExitClientConfig(opts ExitClientOptions) exit.ClientConfig {
 					}
 					return dcfg
 				},
-				SignerSource: opts.SignerSource,
-				OnConnected:  onConnected,
-				Degraded:     degradedForDial,
-				Log:          logw,
-				LogPrefix:    opts.LogPrefix,
+				SignerSource:  opts.SignerSource,
+				OnConnected:   onConnected,
+				OnAuthFailure: opts.OnAuthFailure,
+				Degraded:      degradedForDial,
+				Log:           logw,
+				LogPrefix:     opts.LogPrefix,
 			}, node)
 		}
 	}
@@ -180,6 +189,7 @@ func NewExitClientConfig(opts ExitClientOptions) exit.ClientConfig {
 		PeerRelayDial:  makeDial(false, true),
 		DirectDial:     makeDial(true, false),
 		DegradedRelays: degradedRelays,
+		OnAuthSuccess:  opts.OnAuthSuccess,
 		OnStatusChange: opts.OnStatusChange,
 		OnReset: func() {
 			degraded.Clear()
