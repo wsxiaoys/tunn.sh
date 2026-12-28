@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -403,6 +404,8 @@ func (r *runner) launchPeerRelay(ctx context.Context, off link.RelayOffer, ch ch
 	// and refreshes B's tickets while verifying A→R→B→R→A end-to-end.
 	const allow0RTT = false
 	offerCands := r.preparePeerRelayCandidates(ctx, off.Candidates)
+	guard := newPeerRelayUnbindGuard(r, off.VNI, off.Token)
+	defer guard.doneAttempt()
 	launched := false
 	for _, c := range orderCandidates(offerCands) {
 		timeout, ok := peerRelayTargetTimeout(r.srflx, offerCands, c)
@@ -410,26 +413,133 @@ func (r *runner) launchPeerRelay(ctx context.Context, off link.RelayOffer, ch ch
 			r.dbg("peer-relay %s: skipping unreachable %s candidate %s", off.Name, c.Type, c.Host)
 			continue
 		}
-		r.launchPeerRelayCandidate(ctx, off.Name, off.Amp, c, off.VNI, off.Token, tlsx, timeout, allow0RTT, ch, cnt, run)
+		r.launchPeerRelayCandidate(ctx, off.Name, off.Amp, c, off.VNI, off.Token, tlsx, timeout, allow0RTT, ch, cnt, run, guard)
 		launched = true
 	}
 	return launched
 }
 
-func (r *runner) launchPeerRelayCandidate(ctx context.Context, relayName string, isAmp bool, c link.Candidate, vni uint32, bindToken string, tlsx *tls.Config, timeout time.Duration, allow0RTT bool, ch chan<- *winner, cnt *counter, run *raceRun) {
+type peerRelayUnbindTarget struct {
+	bundle *udpBundle
+	addr   *net.UDPAddr
+}
+
+// peerRelayUnbindGuard coordinates GeneveUnbind across parallel candidate dials
+// belonging to one RelayOffer (one shared VNI/Token on one relay). Because all
+// candidates target the same VNI slot on the relay, an individual candidate
+// that fails, times out, or is canceled when a sibling wins must not emit
+// GeneveUnbind while any sibling attempt is still in flight or any winning
+// connection for the offer is still open. GeneveUnbind is emitted once when
+// both inFlight == 0 and owners == 0.
+type peerRelayUnbindGuard struct {
+	r         *runner
+	vni       uint32
+	bindToken string
+	sendFn    func(target peerRelayUnbindTarget, vni uint32, token string) // optional override for tests
+
+	mu       sync.Mutex
+	inFlight int
+	owners   int
+	targets  []peerRelayUnbindTarget
+	seen     map[netip.AddrPort]struct{}
+	unbound  bool
+}
+
+func newPeerRelayUnbindGuard(r *runner, vni uint32, bindToken string) *peerRelayUnbindGuard {
+	return &peerRelayUnbindGuard{
+		r:         r,
+		vni:       vni,
+		bindToken: bindToken,
+		// Sentinel count held while launchPeerRelay iterates candidates so a
+		// fast-failing first candidate cannot trigger unbind before siblings
+		// are registered.
+		inFlight: 1,
+	}
+}
+
+func (g *peerRelayUnbindGuard) addAttempt() {
+	g.mu.Lock()
+	g.inFlight++
+	g.mu.Unlock()
+}
+
+func (g *peerRelayUnbindGuard) recordBound(bundle *udpBundle, addr *net.UDPAddr, ap netip.AddrPort) {
+	key := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	g.mu.Lock()
+	if g.seen == nil {
+		g.seen = make(map[netip.AddrPort]struct{}, 2)
+	}
+	if _, dup := g.seen[key]; !dup {
+		g.seen[key] = struct{}{}
+		g.targets = append(g.targets, peerRelayUnbindTarget{bundle: bundle, addr: addr})
+	}
+	g.mu.Unlock()
+}
+
+func (g *peerRelayUnbindGuard) acquireOwner() func() {
+	g.mu.Lock()
+	g.owners++
+	g.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			g.release(false)
+		})
+	}
+}
+
+func (g *peerRelayUnbindGuard) doneAttempt() {
+	g.release(true)
+}
+
+func (g *peerRelayUnbindGuard) release(attempt bool) {
+	var targets []peerRelayUnbindTarget
+	g.mu.Lock()
+	if attempt {
+		g.inFlight--
+	} else {
+		g.owners--
+	}
+	if !g.unbound && g.inFlight == 0 && g.owners == 0 {
+		g.unbound = true
+		targets = g.targets
+		g.targets = nil
+	}
+	g.mu.Unlock()
+
+	for _, tg := range targets {
+		if g.sendFn != nil {
+			g.sendFn(tg, g.vni, g.bindToken)
+			continue
+		}
+		if tg.bundle != nil && tg.bundle.geneveBinder != nil {
+			tg.bundle.geneveBinder.Unbind(tg.addr, g.vni, g.bindToken)
+		} else if g.r != nil {
+			g.r.unbindGeneve(tg.addr, g.vni, g.bindToken)
+		}
+	}
+}
+
+func (r *runner) launchPeerRelayCandidate(ctx context.Context, relayName string, isAmp bool, c link.Candidate, vni uint32, bindToken string, tlsx *tls.Config, timeout time.Duration, allow0RTT bool, ch chan<- *winner, cnt *counter, run *raceRun, guard *peerRelayUnbindGuard) {
 	actx, acancel := context.WithTimeout(ctx, timeout)
 	a := run.register(acancel)
 	if cnt != nil {
 		cnt.launch()
 	}
-	go r.probePeerRelay(actx, a, relayName, isAmp, c, vni, bindToken, tlsx, allow0RTT, ch, cnt, run)
+	if guard != nil {
+		guard.addAttempt()
+	}
+	go r.probePeerRelay(actx, a, relayName, isAmp, c, vni, bindToken, tlsx, allow0RTT, ch, cnt, run, guard)
 }
 
-func (r *runner) probePeerRelay(ctx context.Context, a *attempt, relayName string, isAmp bool, c link.Candidate, vni uint32, bindToken string, tlsx *tls.Config, allow0RTT bool, ch chan<- *winner, cnt *counter, run *raceRun) {
+func (r *runner) probePeerRelay(ctx context.Context, a *attempt, relayName string, isAmp bool, c link.Candidate, vni uint32, bindToken string, tlsx *tls.Config, allow0RTT bool, ch chan<- *winner, cnt *counter, run *raceRun, guard *peerRelayUnbindGuard) {
+	if guard != nil {
+		defer guard.doneAttempt()
+	}
 	if cnt != nil {
 		defer cnt.finish()
 	}
-	w, err := r.dialPeerRelayWinner(ctx, relayName, isAmp, c, vni, bindToken, tlsx, func(qc *quic.Conn) { a.quic.Store(qc) }, allow0RTT)
+	w, err := r.dialPeerRelayWinner(ctx, relayName, isAmp, c, vni, bindToken, tlsx, func(qc *quic.Conn) { a.quic.Store(qc) }, allow0RTT, guard)
 	if err != nil {
 		if !(errors.Is(err, context.Canceled) && (ctx.Err() != nil || (run != nil && run.chosen.Load() != nil))) {
 			r.dbg("probe peer-relay %s: %v", c.Host, err)
@@ -452,7 +562,7 @@ func (r *runner) probePeerRelay(ctx context.Context, a *attempt, relayName strin
 	}
 }
 
-func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, isAmp bool, c link.Candidate, vni uint32, bindToken string, tlsx *tls.Config, onConn func(*quic.Conn), allow0RTT bool) (*winner, error) {
+func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, isAmp bool, c link.Candidate, vni uint32, bindToken string, tlsx *tls.Config, onConn func(*quic.Conn), allow0RTT bool, guard *peerRelayUnbindGuard) (*winner, error) {
 	if (r.relayQUICTransport() == nil && r.dialFn == nil) || tlsx == nil {
 		return nil, errors.New("no transport")
 	}
@@ -465,7 +575,12 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, isAm
 		return nil, errors.New("invalid relay address")
 	}
 	r.reportPeerEndpoint(ap.Addr())
+	var (
+		bound  bool
+		unbind func()
+	)
 	if r.dialFn == nil {
+		bundle := r.currentBundle()
 		cancelBind, err := r.bindGeneve(ctx, addr, vni, bindToken)
 		if err != nil {
 			return nil, err
@@ -473,6 +588,21 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, isAm
 		defer cancelBind()
 		stopBindCancel := context.AfterFunc(ctx, cancelBind)
 		defer stopBindCancel()
+		bound = true
+		if guard != nil {
+			guard.recordBound(bundle, addr, ap)
+		} else {
+			var unbindOnce sync.Once
+			unbind = func() {
+				unbindOnce.Do(func() {
+					if bundle != nil && bundle.geneveBinder != nil {
+						bundle.geneveBinder.Unbind(addr, vni, bindToken)
+					} else {
+						r.unbindGeneve(addr, vni, bindToken)
+					}
+				})
+			}
+		}
 	}
 	gaddr := geneve.NewAddr(ap, vni)
 	var qconn *quic.Conn
@@ -482,17 +612,24 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, isAm
 		qconn, err = r.dialRelayQUIC(ctx, gaddr, tlsx, relayQUICConfig(), allow0RTT)
 	}
 	if err != nil {
+		if unbind != nil {
+			unbind()
+		}
 		return nil, err
 	}
 	if onConn != nil {
 		onConn(qconn)
 	}
 	if r.exitMode {
+		onClose := unbind
+		if bound && guard != nil {
+			onClose = guard.acquireOwner()
+		}
 		var hsLost uint64
 		if qconn != nil && qconn.ConnectionState().TLS.HandshakeComplete {
 			hsLost = qconn.ConnectionStats().PacketsLost
 		}
-		return &winner{kind: "peer-relay", relayName: relayName, amp: isAmp, qconn: qconn, peerIP: ap.Addr(), handshakeLost: hsLost}, nil
+		return &winner{kind: "peer-relay", relayName: relayName, amp: isAmp, qconn: qconn, peerIP: ap.Addr(), handshakeLost: hsLost, onClose: onClose}, nil
 	}
 	qc := qconn
 	qconn, pipe, err := openDirectRung3(ctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)
@@ -501,7 +638,15 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, isAm
 		if qc != qconn {
 			_ = qc.CloseWithError(0, "")
 		}
+		if unbind != nil {
+			unbind()
+		}
 		return nil, err
+	}
+	if bound && guard != nil {
+		pipe.onClose = guard.acquireOwner()
+	} else {
+		pipe.onClose = unbind
 	}
 	var hsLost uint64
 	if qconn != nil && qconn.ConnectionState().TLS.HandshakeComplete {

@@ -454,6 +454,7 @@ func (l *Listener) handleQUIC(ctx context.Context, conn *quic.Conn, pathKind str
 	defer func() {
 		releaseUnauthSlot(conn.Context())
 		_ = conn.CloseWithError(0, "")
+		l.unbindTargetConn(conn.RemoteAddr())
 	}()
 	state := conn.ConnectionState()
 	if state.TLS.NegotiatedProtocol == link.DirectALPNExit {

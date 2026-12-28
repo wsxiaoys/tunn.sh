@@ -1012,7 +1012,7 @@ func memberKey(t *testing.T) string {
 // accepted, the node's banner) is what the holding edge relayed.
 func probeSplice(t *testing.T, pool *interedge.Pool, addr string, o interedge.Open) (result string, relayed []byte) {
 	t.Helper()
-	sess, err := pool.Session(addr)
+	sess, err := pool.Session(context.Background(), addr)
 	if err != nil {
 		t.Fatal(err)
 	}

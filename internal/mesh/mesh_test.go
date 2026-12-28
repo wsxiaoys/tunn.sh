@@ -1,6 +1,7 @@
 package mesh
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
@@ -461,7 +462,7 @@ func TestRelayCountsBytes(t *testing.T) {
 		io.Copy(st, st)
 		st.Close()
 	}()
-	st, err := f.m.Open(node, proto.StreamSSH)
+	st, err := f.m.Open(context.Background(), node, proto.StreamSSH)
 	if err != nil {
 		t.Fatal(err)
 	}

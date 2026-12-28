@@ -90,6 +90,7 @@ func (s *diagSession) Write(p []byte) (int, error) { return s.w.Write(p) }
 func (s *diagSession) Stderr() io.ReadWriter       { return &s.stderr }
 func (s *diagSession) PublicKey() ssh.PublicKey    { return s.pk }
 func (s *diagSession) Close() error                { return nil }
+func (s *diagSession) Context() ssh.Context        { return nil }
 
 // serveDiagNode serves every StreamDiag stream a node opens by running the real
 // diag handler, as the node's serveStream would.

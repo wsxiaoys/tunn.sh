@@ -334,7 +334,7 @@ func startFakeExitGeneveServer(t *testing.T, vni uint32, targetPriv ed25519.Priv
 						_, _ = pc.WriteTo(link.EncodeGeneveBindChallenge(gotVNI, nonce), addr)
 					}
 				case link.GeneveBindAnswer:
-					if got, ok := link.DecodeGeneveBindAnswer(payload); ok && got == nonce {
+					if got, _, ok := link.DecodeGeneveBindAnswer(payload); ok && got == nonce {
 						_, _ = pc.WriteTo(link.EncodeGeneveBindAck(gotVNI), addr)
 					}
 				}

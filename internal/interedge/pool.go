@@ -2,6 +2,7 @@ package interedge
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -42,18 +43,32 @@ type Session struct {
 // session are dropped after peerIdleTTL (see prune), so a peer that moves to
 // a new address across redeploys does not leak its old entry forever.
 type Pool struct {
-	edgeID string
+	edgeID     string
+	poolCtx    context.Context
+	poolCancel context.CancelFunc
 
 	mu     sync.Mutex
 	closed bool
 	peers  map[string]*peer
 }
 
-// peer is the pool's state for one address. Its mutex serializes dials, so
-// concurrent first uses share one session.
+// dialCall tracks one in-flight dial to a peer address so concurrent callers
+// share the attempt while each caller can independently cancel its wait, and
+// Pool.Close cancels the underlying dial without blocking behind pr.mu.
+type dialCall struct {
+	done chan struct{}
+	sess *Session
+	err  error
+}
+
+// peer is the pool's state for one address. Its mutex protects state updates
+// only (never held across network I/O), so neither prune nor Pool.Close stalls
+// behind a hung dial.
 type peer struct {
 	mu       sync.Mutex
+	closed   bool
 	sess     *Session
+	dialing  *dialCall
 	lastUsed time.Time // last Session() call served by this entry
 	failures int
 	retryAt  time.Time
@@ -62,12 +77,26 @@ type peer struct {
 
 // NewPool returns an empty pool for edge edgeID, the id it sends in hellos.
 func NewPool(edgeID string) *Pool {
-	return &Pool{edgeID: edgeID, peers: map[string]*peer{}}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Pool{
+		edgeID:     edgeID,
+		poolCtx:    ctx,
+		poolCancel: cancel,
+		peers:      map[string]*peer{},
+	}
 }
 
 // Session returns the live session to the edge at addr, dialing it if there
-// is none.
-func (p *Pool) Session(addr string) (*Session, error) {
+// is none. Caller cancellation via ctx stops waiting immediately without
+// aborting a shared in-flight dial for other callers; Pool.Close cancels all
+// in-flight dials via the pool lifecycle context.
+func (p *Pool) Session(ctx context.Context, addr string) (*Session, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	p.prune(time.Now())
 
 	p.mu.Lock()
@@ -83,17 +112,52 @@ func (p *Pool) Session(addr string) (*Session, error) {
 	p.mu.Unlock()
 
 	pr.mu.Lock()
-	defer pr.mu.Unlock()
+	if pr.closed || p.poolCtx.Err() != nil {
+		pr.mu.Unlock()
+		return nil, net.ErrClosed
+	}
 	if pr.sess != nil && !pr.sess.IsClosed() {
 		pr.lastUsed = time.Now()
-		return pr.sess, nil
+		s := pr.sess
+		pr.mu.Unlock()
+		return s, nil
 	}
 	pr.sess = nil
-	if time.Now().Before(pr.retryAt) {
-		return nil, fmt.Errorf("%w: %s: %v", ErrBackoff, addr, pr.lastErr)
+	call := pr.dialing
+	if call == nil {
+		if time.Now().Before(pr.retryAt) {
+			lastErr := pr.lastErr
+			pr.mu.Unlock()
+			return nil, fmt.Errorf("%w: %s: %v", ErrBackoff, addr, lastErr)
+		}
+		call = &dialCall{done: make(chan struct{})}
+		pr.dialing = call
+		pr.mu.Unlock()
+		go p.runDial(pr, addr, call)
+	} else {
+		pr.mu.Unlock()
 	}
-	s, err := p.dial(addr)
-	if err != nil {
+
+	select {
+	case <-call.done:
+		return call.sess, call.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-p.poolCtx.Done():
+		return nil, net.ErrClosed
+	}
+}
+
+func (p *Pool) runDial(pr *peer, addr string, call *dialCall) {
+	s, err := p.dial(p.poolCtx, addr)
+
+	var closeSess *Session
+	pr.mu.Lock()
+	closed := pr.closed || p.poolCtx.Err() != nil
+	if closed {
+		closeSess = s
+		s, err = nil, net.ErrClosed
+	} else if err != nil {
 		pr.failures++
 		pr.retryAt = time.Now().Add(backoff(pr.failures))
 		pr.lastErr = err
@@ -102,27 +166,25 @@ func (p *Pool) Session(addr string) (*Session, error) {
 		// this lastUsed stays zero, prune's !IsZero() guard never holds, and a
 		// dead address (an edge redeployed elsewhere) leaks forever.
 		pr.lastUsed = time.Now()
-		return nil, err
+	} else {
+		pr.failures, pr.retryAt, pr.lastErr = 0, time.Time{}, nil
+		pr.sess, pr.lastUsed = s, time.Now()
 	}
-	p.mu.Lock()
-	closed := p.closed
-	p.mu.Unlock()
-	if closed {
-		_ = s.Close()
-		return nil, net.ErrClosed
+	call.sess, call.err = s, err
+	pr.dialing = nil
+	pr.mu.Unlock()
+	if closeSess != nil {
+		_ = closeSess.Close()
 	}
-	pr.failures, pr.retryAt, pr.lastErr = 0, time.Time{}, nil
-	pr.sess, pr.lastUsed = s, time.Now()
-	return s, nil
+	close(call.done)
 }
 
 // prune drops peer entries whose session is gone and which have not been used
 // for peerIdleTTL, so a dead address (an edge redeployed at a new one) does
 // not sit in the map forever. It runs opportunistically on each Session call,
 // so no background goroutine is needed. A peer still in backoff keeps its
-// entry, so its pause is not reset. Peers whose mutex is currently held (e.g.
-// mid-dial) are skipped via TryLock so a slow dial to one peer never stalls
-// Session calls for healthy peers.
+// entry, so its pause is not reset. Peers currently dialing are skipped so an
+// in-flight dial is never orphaned.
 func (p *Pool) prune(now time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -130,11 +192,12 @@ func (p *Pool) prune(now time.Time) {
 		if !pr.mu.TryLock() {
 			continue
 		}
+		dialing := pr.dialing != nil
 		dead := pr.sess == nil || pr.sess.IsClosed()
 		idle := !pr.lastUsed.IsZero() && now.Sub(pr.lastUsed) >= peerIdleTTL
 		backingOff := now.Before(pr.retryAt)
 		pr.mu.Unlock()
-		if dead && idle && !backingOff {
+		if !dialing && dead && idle && !backingOff {
 			delete(p.peers, addr)
 		}
 	}
@@ -150,22 +213,36 @@ func backoff(n int) time.Duration {
 }
 
 // dial connects to the edge at addr, exchanges hellos and starts a yamux
-// client session.
-func (p *Pool) dial(addr string) (*Session, error) {
-	c, err := net.DialTimeout("tcp", addr, dialTimeout)
+// client session. ctx cancels the TCP connect and hello exchange immediately.
+func (p *Pool) dial(ctx context.Context, addr string) (*Session, error) {
+	d := &net.Dialer{Timeout: dialTimeout}
+	c, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("inter-edge: dial %s: %w", addr, err)
 	}
-	_ = c.SetDeadline(time.Now().Add(helloTimeout))
+	deadline := time.Now().Add(helloTimeout)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	_ = c.SetDeadline(deadline)
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = c.Close()
+	})
 	if err := writeHello(c, hello{Version: Version, Edge: p.edgeID}); err != nil {
+		stopCancel()
 		_ = c.Close()
 		return nil, fmt.Errorf("inter-edge: %s: %w", addr, err)
 	}
 	r := bufio.NewReaderSize(c, maxHello)
 	h, err := readHello(r)
 	if err != nil {
+		stopCancel()
 		_ = c.Close()
 		return nil, fmt.Errorf("inter-edge: %s: %w", addr, err)
+	}
+	if !stopCancel() {
+		_ = c.Close()
+		return nil, fmt.Errorf("inter-edge: %s: %w", addr, ctx.Err())
 	}
 	_ = c.SetDeadline(time.Time{})
 	sess, err := yamux.Client(bufConn{Conn: c, r: r}, yamuxConfig())
@@ -176,11 +253,13 @@ func (p *Pool) dial(addr string) (*Session, error) {
 	return &Session{Session: sess, Edge: h.Edge}, nil
 }
 
-// Close ends every pooled session and prevents subsequent Session calls from
-// dialing new ones.
+// Close ends every pooled session, cancels all in-flight dials via the pool
+// lifecycle context, and prevents subsequent Session calls from dialing new
+// ones. It never blocks behind a stuck dial.
 func (p *Pool) Close() {
 	p.mu.Lock()
 	p.closed = true
+	p.poolCancel()
 	peers := make([]*peer, 0, len(p.peers))
 	for _, pr := range p.peers {
 		peers = append(peers, pr)
@@ -188,9 +267,12 @@ func (p *Pool) Close() {
 	p.mu.Unlock()
 	for _, pr := range peers {
 		pr.mu.Lock()
-		if pr.sess != nil {
-			_ = pr.sess.Close()
-		}
+		pr.closed = true
+		s := pr.sess
+		pr.sess = nil
 		pr.mu.Unlock()
+		if s != nil {
+			_ = s.Close()
+		}
 	}
 }

@@ -1,6 +1,7 @@
 package mesh
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -264,7 +265,7 @@ func TestPresenceForgottenOnSpliceOffline(t *testing.T) {
 	if err != nil || tg.node != nil {
 		t.Fatalf("resolve on a: %+v, %v; want a remote target", tg, err)
 	}
-	if _, err := a.m.Open(tg, proto.StreamSSH); !errors.Is(err, ErrOffline) {
+	if _, err := a.m.Open(context.Background(), tg, proto.StreamSSH); !errors.Is(err, ErrOffline) {
 		t.Fatalf("open = %v; want ErrOffline", err)
 	}
 	if got := onlineNames(a.m, f.room); len(got) != 0 {

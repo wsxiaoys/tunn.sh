@@ -225,6 +225,9 @@ func (s *Server) relaySignalStream(ctx context.Context, caller, ip, arg string, 
 		if nodeName, err := mesh.ParseTarget(hostB); err == nil {
 			if ampNames := s.ampUpstreamsToQuery(); len(ampNames) > 0 {
 				anchors := s.Mesh.RelayAnchors(t.Room(), t.NodeKey(), ip, req.Candidates)
+				if samePublicIP(anchors.Caller.PublicIP, anchors.Callee.PublicIP) {
+					ampNames = nil
+				}
 				ampReq := ampRequest{
 					User:    ExecCapAmp,
 					RoomID:  t.Room(),
@@ -381,6 +384,25 @@ func (s *Server) queryAmpRelaysTimeout(ctx context.Context, upstreamName string,
 	return valid
 }
 
+// samePublicIP reports whether a and b represent the same non-empty IP address
+// (handling IPv4-mapped IPv6 forms identically to the AMP relay selector).
+func samePublicIP(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	pa, errA := netip.ParseAddr(a)
+	pb, errB := netip.ParseAddr(b)
+	if errA == nil && errB == nil {
+		return pa.Unmap() == pb.Unmap()
+	}
+	return false
+}
+
 func isValidExternalRelayHost(host string) bool {
 	addr, err := netip.ParseAddr(host)
 	return err == nil && addr.Zone() == ""
@@ -521,17 +543,17 @@ func (s *Server) openRelay(ctx context.Context, caller, host string, t *mesh.Tar
 	if err := proto.WriteRelayLine(&buf, ctrl); err != nil {
 		return nil, err
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	payload := buf.Bytes()
 	deadline := time.Now().Add(timeout)
-	st, err := s.Mesh.OpenWithPayload(t, proto.StreamRelay, payload)
+	openCtx, cancelOpen := context.WithDeadline(ctx, deadline)
+	defer cancelOpen()
+	st, err := s.Mesh.OpenWithPayload(openCtx, t, proto.StreamRelay, payload)
 	if err != nil && errors.Is(err, mesh.ErrOffline) {
-		if ctx == nil {
-			ctx = context.Background()
-		}
 		stale := t.LeaseEpoch()
-		wakeCtx, cancel := context.WithDeadline(ctx, deadline)
-		werr := s.wakeIfOffline(wakeCtx, caller, host, err, stale, stale != "")
-		cancel()
+		werr := s.wakeIfOffline(openCtx, caller, host, err, stale, stale != "")
 		if werr != nil {
 			return nil, werr
 		}
@@ -542,7 +564,7 @@ func (s *Server) openRelay(ctx context.Context, caller, host string, t *mesh.Tar
 		if ctrl.Role == "relay" && !t.Serves(proto.StreamRelay) {
 			return nil, mesh.Unsupported(proto.StreamRelay)
 		}
-		st, err = s.Mesh.OpenWithPayload(t, proto.StreamRelay, payload)
+		st, err = s.Mesh.OpenWithPayload(openCtx, t, proto.StreamRelay, payload)
 	}
 	if err != nil {
 		return nil, err

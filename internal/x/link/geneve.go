@@ -32,7 +32,7 @@ const (
 	GeneveProtoQUIC uint16 = 0x88B5
 
 	// GeneveProtoControl is the experimental EtherType for the 3-way
-	// anti-amplification Bind control exchange between a peer and relay R.
+	// anti-amplification Bind and Unbind control exchange between a peer and relay R.
 	GeneveProtoControl uint16 = 0x88B6
 
 	// GeneveMaxVNI is the maximum valid 24-bit Virtual Network Identifier.
@@ -40,23 +40,26 @@ const (
 	GeneveMaxVNI uint32 = 0xFFFFFF
 
 	// GeneveNonceLen is the byte length of the anti-amplification challenge
-	// nonce exchanged in BindChallenge and BindAnswer.
+	// nonce/cookie exchanged in BindChallenge and BindAnswer.
 	GeneveNonceLen = 16
 
-	// GeneveMaxTokenLen is the maximum length of a Geneve BindReq token. The
-	// wire length prefix is a single uint8 byte, so up to 255 bytes fit.
+	// GeneveMaxTokenLen is the maximum length of a Geneve BindReq / BindAnswer
+	// / Unbind token. The wire length prefix is a single uint8 byte, so up to
+	// 255 bytes fit.
 	GeneveMaxTokenLen = 255
 
 	// Control payload kind bytes (immediately following the 8-byte Geneve
 	// header when EtherType == GeneveProtoControl):
 	//   - BindReq:       [kind(1)][token_len(1)][token(N)]
 	//   - BindChallenge: [kind(1)][nonce(16)]
-	//   - BindAnswer:    [kind(1)][nonce(16)]
+	//   - BindAnswer:    [kind(1)][nonce(16)][token_len(1)][token(N)]
 	//   - BindAck:       [kind(1)]
+	//   - Unbind:        [kind(1)][token_len(1)][token(N)]
 	GeneveBindReq       byte = 1
 	GeneveBindChallenge byte = 2
 	GeneveBindAnswer    byte = 3
 	GeneveBindAck       byte = 4
+	GeneveUnbind        byte = 5
 )
 
 // IsGenevePacket reports whether b begins with a valid 8-byte Geneve header
@@ -160,27 +163,34 @@ func DecodeGeneveBindChallenge(payload []byte) (nonce [GeneveNonceLen]byte, ok b
 }
 
 // EncodeGeneveBindAnswer encodes a full Geneve BindAnswer datagram:
-// [Geneve header (GeneveProtoControl, vni)][GeneveBindAnswer][nonce(16)].
-// Returns nil if vni is invalid.
-func EncodeGeneveBindAnswer(vni uint32, nonce [GeneveNonceLen]byte) []byte {
-	if vni == 0 || vni > GeneveMaxVNI {
+// [Geneve header (GeneveProtoControl, vni)][GeneveBindAnswer][nonce(16)][token_len][token].
+// Returns nil if vni or token is invalid.
+func EncodeGeneveBindAnswer(vni uint32, nonce [GeneveNonceLen]byte, token string) []byte {
+	if vni == 0 || vni > GeneveMaxVNI || len(token) == 0 || len(token) > GeneveMaxTokenLen {
 		return nil
 	}
-	b := make([]byte, GeneveHeaderLen+1+GeneveNonceLen)
+	b := make([]byte, GeneveHeaderLen+1+GeneveNonceLen+1+len(token))
 	WriteGeneveHeader(b, GeneveProtoControl, vni)
 	b[GeneveHeaderLen] = GeneveBindAnswer
-	copy(b[GeneveHeaderLen+1:], nonce[:])
+	copy(b[GeneveHeaderLen+1:GeneveHeaderLen+1+GeneveNonceLen], nonce[:])
+	b[GeneveHeaderLen+1+GeneveNonceLen] = byte(len(token))
+	copy(b[GeneveHeaderLen+1+GeneveNonceLen+1:], token)
 	return b
 }
 
 // DecodeGeneveBindAnswer decodes a BindAnswer control payload (the bytes after
 // the 8-byte Geneve header).
-func DecodeGeneveBindAnswer(payload []byte) (nonce [GeneveNonceLen]byte, ok bool) {
-	if len(payload) != 1+GeneveNonceLen || payload[0] != GeneveBindAnswer {
-		return nonce, false
+func DecodeGeneveBindAnswer(payload []byte) (nonce [GeneveNonceLen]byte, token string, ok bool) {
+	const minLen = 1 + GeneveNonceLen + 2
+	if len(payload) < minLen || payload[0] != GeneveBindAnswer {
+		return nonce, "", false
 	}
-	copy(nonce[:], payload[1:])
-	return nonce, true
+	n := int(payload[1+GeneveNonceLen])
+	if n == 0 || n > GeneveMaxTokenLen || len(payload) != 1+GeneveNonceLen+1+n {
+		return nonce, "", false
+	}
+	copy(nonce[:], payload[1:1+GeneveNonceLen])
+	return nonce, string(payload[1+GeneveNonceLen+1:]), true
 }
 
 // EncodeGeneveBindAck encodes a full Geneve BindAck datagram (9 bytes total):
@@ -200,4 +210,32 @@ func EncodeGeneveBindAck(vni uint32) []byte {
 // header) is a well-formed BindAck.
 func IsGeneveBindAck(payload []byte) bool {
 	return len(payload) == 1 && payload[0] == GeneveBindAck
+}
+
+// EncodeGeneveUnbind encodes a full Geneve Unbind datagram:
+// [Geneve header (GeneveProtoControl, vni)][GeneveUnbind][token_len][token].
+// Returns nil if vni or token is invalid.
+func EncodeGeneveUnbind(vni uint32, token string) []byte {
+	if vni == 0 || vni > GeneveMaxVNI || len(token) == 0 || len(token) > GeneveMaxTokenLen {
+		return nil
+	}
+	b := make([]byte, GeneveHeaderLen+2+len(token))
+	WriteGeneveHeader(b, GeneveProtoControl, vni)
+	b[GeneveHeaderLen] = GeneveUnbind
+	b[GeneveHeaderLen+1] = byte(len(token))
+	copy(b[GeneveHeaderLen+2:], token)
+	return b
+}
+
+// DecodeGeneveUnbind decodes an Unbind control payload (the bytes after the
+// 8-byte Geneve header).
+func DecodeGeneveUnbind(payload []byte) (token string, ok bool) {
+	if len(payload) < 3 || payload[0] != GeneveUnbind {
+		return "", false
+	}
+	n := int(payload[1])
+	if n == 0 || n > GeneveMaxTokenLen || len(payload) != 2+n {
+		return "", false
+	}
+	return string(payload[2:]), true
 }

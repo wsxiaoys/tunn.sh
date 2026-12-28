@@ -85,7 +85,8 @@ func TestGeneveOrthogonalityWithPunchAndSTUN(t *testing.T) {
 	pkts := [][]byte{
 		EncodeGeneveBindReq(0x2112A4, "0123456789abcdef0123456789abcdef"),
 		EncodeGeneveBindChallenge(0x2112A4, nonce),
-		EncodeGeneveBindAnswer(0x2112A4, nonce),
+		EncodeGeneveBindAnswer(0x2112A4, nonce, "0123456789abcdef0123456789abcdef"),
+		EncodeGeneveUnbind(0x2112A4, "0123456789abcdef0123456789abcdef"),
 		EncodeGeneveBindAck(0x2112A4),
 	}
 	for i, pkt := range pkts {
@@ -146,13 +147,32 @@ func TestGeneveControlCodecs(t *testing.T) {
 	}
 
 	// BindAnswer
-	ans := EncodeGeneveBindAnswer(vni, nonce)
-	gotAns, ok := DecodeGeneveBindAnswer(ans[GeneveHeaderLen:])
-	if !ok || gotAns != nonce {
-		t.Fatalf("DecodeGeneveBindAnswer = (%x, %v); want (%x, true)", gotAns, ok, nonce)
+	ans := EncodeGeneveBindAnswer(vni, nonce, tok)
+	gotAns, gotAnsTok, ok := DecodeGeneveBindAnswer(ans[GeneveHeaderLen:])
+	if !ok || gotAns != nonce || gotAnsTok != tok {
+		t.Fatalf("DecodeGeneveBindAnswer = (%x, %q, %v); want (%x, %q, true)", gotAns, gotAnsTok, ok, nonce, tok)
 	}
-	if _, ok := DecodeGeneveBindAnswer(chal[GeneveHeaderLen:]); ok {
+	if _, _, ok := DecodeGeneveBindAnswer(chal[GeneveHeaderLen:]); ok {
 		t.Error("DecodeGeneveBindAnswer accepted BindChallenge kind")
+	}
+	if EncodeGeneveBindAnswer(vni, nonce, "") != nil {
+		t.Error("EncodeGeneveBindAnswer accepted empty token")
+	}
+
+	// Unbind
+	unbind := EncodeGeneveUnbind(vni, tok)
+	if unbind == nil {
+		t.Fatal("EncodeGeneveUnbind returned nil")
+	}
+	gotUnbindTok, ok := DecodeGeneveUnbind(unbind[GeneveHeaderLen:])
+	if !ok || gotUnbindTok != tok {
+		t.Fatalf("DecodeGeneveUnbind = (%q, %v); want (%q, true)", gotUnbindTok, ok, tok)
+	}
+	if EncodeGeneveUnbind(0, tok) != nil || EncodeGeneveUnbind(vni, "") != nil {
+		t.Error("EncodeGeneveUnbind accepted invalid input")
+	}
+	if _, ok := DecodeGeneveUnbind(req[GeneveHeaderLen:]); ok {
+		t.Error("DecodeGeneveUnbind accepted BindReq kind")
 	}
 
 	// BindAck

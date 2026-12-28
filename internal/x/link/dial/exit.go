@@ -41,6 +41,7 @@ type ExitConn struct {
 	activeLocalAddr string
 	initBundle      *udpBundle
 	bundles         []*udpBundle
+	onClose         func()
 
 	migMu     sync.Mutex
 	migClosed bool
@@ -78,6 +79,9 @@ func (e *ExitConn) closeCore() error {
 
 		if e.Conn != nil {
 			e.closeErr = e.Conn.CloseWithError(0, "")
+		}
+		if e.onClose != nil {
+			e.onClose()
 		}
 
 		if migDone != nil {
@@ -275,5 +279,6 @@ func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 		peerIP:          peerIP,
 		activeLocalAddr: initLocalAddr,
 		initBundle:      initBundle,
+		onClose:         w.onClose,
 	}, nil
 }

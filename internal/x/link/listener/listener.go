@@ -299,14 +299,15 @@ type Listener struct {
 	relayTr      *quic.Transport
 	relayLn      *quic.EarlyListener
 
-	tokens    *tokenTable
-	relays    *relayTable // Geneve VNI forwarding slots this listener arms as R
-	punch     punchTable
-	tickets   ticketKeyState
-	stun      stunState
-	mdns      mdnsState
-	admission quicAdmission
-	resume    *resume.Manager
+	tokens      *tokenTable
+	relays      *relayTable     // Geneve VNI forwarding slots this listener arms as R
+	targetBinds targetBindTable // active target-role (relay, vni) -> token for GeneveUnbind on close
+	punch       punchTable
+	tickets     ticketKeyState
+	stun        stunState
+	mdns        mdnsState
+	admission   quicAdmission
+	resume      *resume.Manager
 
 	advertise        *link.Candidate
 	prefaceTimeout   time.Duration
@@ -693,7 +694,7 @@ func (l *Listener) readNonQUIC(ctx context.Context) {
 				payload := raw[link.GeneveHeaderLen:]
 				if len(payload) > 0 {
 					switch payload[0] {
-					case link.GeneveBindReq, link.GeneveBindAnswer:
+					case link.GeneveBindReq, link.GeneveBindAnswer, link.GeneveUnbind:
 						if l.relays != nil {
 							l.relays.handleControl(vni, addr, payload, l.quicTr.WriteTo)
 						}

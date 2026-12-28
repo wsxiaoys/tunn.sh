@@ -217,7 +217,7 @@ func (s *NodeSim) answerProbes(token string) {
 							_, _ = s.Tr.WriteTo(link.EncodeGeneveBindChallenge(vni, nonce), addr)
 						}
 					case link.GeneveBindAnswer:
-						if got, ok := link.DecodeGeneveBindAnswer(payload); ok && got == nonce {
+						if got, _, ok := link.DecodeGeneveBindAnswer(payload); ok && got == nonce {
 							_, _ = s.Tr.WriteTo(link.EncodeGeneveBindAck(vni), addr)
 						}
 					}

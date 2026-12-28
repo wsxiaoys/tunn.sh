@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"net"
 	"path/filepath"
 	"testing"
@@ -87,7 +88,7 @@ func TestNodeRateFromConfig(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		st, err := s.Mesh.Open(tg, proto.StreamSSH)
+		st, err := s.Mesh.Open(context.Background(), tg, proto.StreamSSH)
 		if err != nil {
 			t.Fatal(err)
 		}
