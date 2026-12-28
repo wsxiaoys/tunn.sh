@@ -9,6 +9,9 @@ package mesh
 import (
 	"container/list"
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +26,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/yamux"
+	gossh "golang.org/x/crypto/ssh"
 	"golang.org/x/time/rate"
 
 	"tunn.sh/internal/interedge"
@@ -431,6 +435,10 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 	n.setCandidates(cleanCandidates(hello.Candidates))
 	n.setNAT(cleanNAT(hello.NAT))
 	n.setNote(proto.NormalizeNote(hello.Note))
+	rotateChallenge, err := newRotateChallenge()
+	if err != nil {
+		return fmt.Errorf("generate rotate challenge: %w", err)
+	}
 	// Register before sending TypeWelcome so a node that has received its
 	// welcome is already reachable on this edge.
 	m.register(n)
@@ -438,11 +446,12 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 	if err := n.pushWelcome(proto.Msg{
 		Type: proto.TypeWelcome, Version: proto.Version,
 		Room: room.ID, Name: nd.Name,
-		Build:          build,
-		DownloadURL:    downloadURL,
-		SignalStream:   !nd.Restricted && m.getSignalHandler() != nil,
-		AuthorizedKeys: CallerKeys(room, nd),
-		LiveCounts:     m.hasLiveSubscriberInRoom(room),
+		Build:           build,
+		DownloadURL:     downloadURL,
+		SignalStream:    !nd.Restricted && m.getSignalHandler() != nil,
+		RotateChallenge: rotateChallenge,
+		AuthorizedKeys:  CallerKeys(room, nd),
+		LiveCounts:      m.hasLiveSubscriberInRoom(room),
 	}); err != nil {
 		return err
 	}
@@ -503,6 +512,7 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 	ctrlDone := make(chan struct{})
 	go func() {
 		defer close(ctrlDone)
+		rotateAttempts := 0
 		for {
 			msg, err := ctrl.Recv()
 			if err != nil {
@@ -536,6 +546,8 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 				m.handleAlert(n, msg.Alert)
 			case proto.TypeAlertDismiss:
 				m.handleAlertDismiss(n, msg.Dismiss)
+			case proto.TypeRotateKey:
+				m.handleRotateKey(n, &rotateChallenge, &rotateAttempts, msg)
 			}
 		}
 	}()
@@ -545,6 +557,87 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 	<-acceptDone
 	streamWG.Wait()
 	return nil
+}
+
+const (
+	maxRotateKeyAttempts = 8
+	maxRotateKeySigBytes = 16 << 10
+)
+
+func newRotateChallenge() (string, error) {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b[:]), nil
+}
+
+// handleRotateKey verifies a node's proof-of-possession key rotation request
+// against the per-connection challenge, commits Store.RotateNodeKey, refreshes
+// peer caller keys, and sends TypeRotateKeyAck without tearing down the
+// session prematurely.
+func (m *Mesh) handleRotateKey(n *Node, challenge *string, attempts *int, msg proto.Msg) {
+	sendErr := func(reason string) {
+		n.control(proto.Msg{
+			Type:  proto.TypeRotateKeyAck,
+			OK:    false,
+			Error: reason,
+		})
+	}
+	if *challenge == "" {
+		sendErr("rotate challenge invalid or already used")
+		return
+	}
+	*attempts++
+	if *attempts > maxRotateKeyAttempts {
+		*challenge = ""
+		sendErr("too many key rotation attempts")
+		return
+	}
+	if msg.Challenge == "" || subtle.ConstantTimeCompare([]byte(msg.Challenge), []byte(*challenge)) != 1 {
+		sendErr("rotate challenge mismatch")
+		return
+	}
+	if msg.NewKey == "" || msg.Sig == "" || len(msg.Sig) > maxRotateKeySigBytes {
+		sendErr("missing or invalid key rotation parameters")
+		return
+	}
+	pub, _, _, _, err := gossh.ParseAuthorizedKey([]byte(strings.TrimSpace(msg.NewKey)))
+	if err != nil {
+		sendErr("invalid new public key")
+		return
+	}
+	normNewKey := store.KeyString(pub)
+	rawSig, err := base64.StdEncoding.DecodeString(msg.Sig)
+	if err != nil {
+		sendErr("invalid signature encoding")
+		return
+	}
+	var sig gossh.Signature
+	if err := gossh.Unmarshal(rawSig, &sig); err != nil || sig.Format == "" || len(sig.Blob) == 0 || len(sig.Rest) != 0 {
+		sendErr("invalid signature format")
+		return
+	}
+	transcript := proto.RotateKeyTranscript(n.Room, n.Key, normNewKey, *challenge)
+	if err := pub.Verify(transcript, &sig); err != nil {
+		sendErr("signature verification failed")
+		return
+	}
+
+	nd, isDevice, err := m.rotateNodeKey(n.Room, n.Key, normNewKey, n.Note())
+	if err != nil {
+		sendErr(err.Error())
+		return
+	}
+	// Consume the per-connection challenge so it cannot be replayed on this session.
+	*challenge = ""
+	n.control(proto.Msg{
+		Type:       proto.TypeRotateKeyAck,
+		OK:         true,
+		IsDevice:   isDevice,
+		Restricted: nd.Restricted,
+		NodeName:   nd.Name,
+	})
 }
 
 // handleAlert fans out a sealed TypeAlert from n to every registered device

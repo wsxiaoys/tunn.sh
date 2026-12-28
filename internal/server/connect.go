@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"charm.land/ssh"
+	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/naming"
 	"tunn.sh/internal/pair"
@@ -19,14 +20,23 @@ import (
 
 // connectOpts are the flags of `ssh tunn.sh connect …`.
 type connectOpts struct {
-	foreground bool
-	shell      string
-	code       string // invite code; server-only, never forwarded to the node
-	ticket     string // stateless enrollment ticket; server-only, never forwarded to the node
-	name       string // node name; server-only, never forwarded to the node
-	ps1        bool   // emit a Windows PowerShell bootstrapper instead of POSIX sh
-	system     bool   // forward --system to tunn.exe connect
-	session    bool   // forward --session to tunn.exe connect
+	foreground   bool
+	shell        string
+	code         string // invite code; forwarded to local `tunn connect --code` unless --enroll-only
+	ticket       string // stateless enrollment ticket; consumed server-side
+	enrollTicket string // server-minted self-enroll ticket forwarded as --enroll-ticket
+	name         string // node name
+	enrollOnly   bool   // perform enrollment only and emit JSON status (no bootstrap script)
+	ps1          bool   // emit a Windows PowerShell bootstrapper instead of POSIX sh
+	system       bool   // forward --system to tunn.exe connect
+	session      bool   // forward --session to tunn.exe connect
+}
+
+// enrollResult is the JSON object written to stdout by `connect --enroll-only`.
+type enrollResult struct {
+	Name       string `json:"name"`
+	Room       string `json:"room"`
+	Restricted bool   `json:"restricted"`
 }
 
 // parseConnectArgs parses `connect …` from the raw SSH exec string. ssh
@@ -46,7 +56,7 @@ func parseConnectArgs(raw string) (connectOpts, error) {
 	}
 	isFlag := func(w string) bool {
 		switch w {
-		case "--foreground", "-foreground", "--shell", "-shell", "--code", "-code", "--ticket", "-ticket", "--name", "-name", "--ps1", "-ps1", "--system", "-system", "--session", "-session":
+		case "--foreground", "-foreground", "--shell", "-shell", "--code", "-code", "--ticket", "-ticket", "--name", "-name", "--enroll-only", "-enroll-only", "--ps1", "-ps1", "--system", "-system", "--session", "-session":
 			return true
 		}
 		return strings.HasPrefix(w, "--shell=") || strings.HasPrefix(w, "-shell=") ||
@@ -73,6 +83,8 @@ func parseConnectArgs(raw string) (connectOpts, error) {
 		switch {
 		case w == "--foreground" || w == "-foreground":
 			o.foreground = true
+		case w == "--enroll-only" || w == "-enroll-only":
+			o.enrollOnly = true
 		case w == "--ps1" || w == "-ps1":
 			o.ps1 = true
 		case w == "--system" || w == "-system":
@@ -97,11 +109,17 @@ func parseConnectArgs(raw string) (connectOpts, error) {
 			i = j - 1
 		case strings.HasPrefix(w, "--code=") || strings.HasPrefix(w, "-code="):
 			_, o.code, _ = strings.Cut(w, "=")
+			if strings.TrimSpace(o.code) == "" {
+				return o, errors.New("--code needs an invite code")
+			}
 		case w == "--code" || w == "-code":
 			if i+1 >= len(words) {
 				return o, errors.New("--code needs an invite code")
 			}
 			o.code = words[i+1].s
+			if strings.TrimSpace(o.code) == "" {
+				return o, errors.New("--code needs an invite code")
+			}
 			i++
 		case strings.HasPrefix(w, "--ticket=") || strings.HasPrefix(w, "-ticket="):
 			_, o.ticket, _ = strings.Cut(w, "=")
@@ -159,6 +177,9 @@ func parseConnectArgs(raw string) (connectOpts, error) {
 	if o.system && o.session {
 		return o, errors.New("--system and --session cannot be used together")
 	}
+	if o.enrollOnly && o.code == "" && o.ticket == "" {
+		return o, errors.New("--enroll-only requires --code or --ticket")
+	}
 	return o, nil
 }
 
@@ -169,6 +190,19 @@ func wantsPS1(raw string) bool {
 		}
 	}
 	return false
+}
+
+func wantsEnrollOnly(raw string) bool {
+	for _, f := range strings.Fields(raw) {
+		if f == "--enroll-only" || f == "-enroll-only" {
+			return true
+		}
+	}
+	return false
+}
+
+func isEd25519PublicKey(pk ssh.PublicKey) bool {
+	return pk != nil && pk.Type() == gossh.KeyAlgoED25519
 }
 
 func connectErrorLine(msg string, ps1 bool, code int) string {
@@ -209,6 +243,10 @@ func connectAlreadyNodeScript(pub Public, roomID, nodeName string, ps1 bool) str
 func (s *Server) cmdConnect(sess ssh.Session, res store.LookupResult, ok bool) int {
 	opts, err := parseConnectArgs(sess.RawCommand())
 	if err != nil {
+		if wantsEnrollOnly(sess.RawCommand()) {
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
+			return 2
+		}
 		fmt.Fprint(sess, connectErrorLine("tunn.sh: "+err.Error(), wantsPS1(sess.RawCommand()), 2))
 		return 2
 	}
@@ -228,29 +266,42 @@ func (s *Server) cmdConnect(sess ssh.Session, res store.LookupResult, ok bool) i
 		return 0
 	case ok && res.IsNode() && hasJoin:
 		// Already a node in a room: refuse --code/--ticket without consuming it.
+		if opts.enrollOnly {
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: this machine's SSH key is already enrolled as node %s in room %s\n", res.Node.Name, res.Room.ID)
+			return 1
+		}
 		fmt.Fprint(sess, connectAlreadyNodeScript(s.Public, res.Room.ID, res.Node.Name, opts.ps1))
 		return 0
 	case ok && res.IsDevice() && !hasJoin:
-		// A device key already manages the room and reaches every node, so it
-		// may enroll as a node without an invite. Only an unknown key needs a
-		// code.
-		_, enrollErr := s.Mesh.EnrollNode(res.Room.ID, key, store.EnrollNodeOptions{Name: opts.name})
-		if enrollErr != nil {
-			fmt.Fprint(sess, connectErrorLine("tunn.sh: "+enrollErr.Error(), opts.ps1, 1))
+		// Mint a short-lived, single-use Restricted enrollment ticket so local
+		// `tunn connect --enroll-ticket` enrolls the machine's dedicated
+		// host_ed25519 key instead of enrolling the interactive Device key.
+		ticket, err := s.mintTicket(res.Room.ID, res.Room.Rev, "", selfEnrollTicketTTL)
+		if err != nil {
+			fmt.Fprint(sess, connectErrorLine("tunn.sh: failed to mint enrollment ticket", opts.ps1, 1))
 			return 1
 		}
+		opts.enrollTicket = ticket
 		fmt.Fprint(sess, connectScript(s.Public, s.clients, s.DownloadBaseURL, opts))
 		return 0
 	case opts.code != "":
-		// A code may be redeemed by an unknown key, or by a key already in
-		// the room as a device (this grants it node access too). Enroll
-		// decides.
-		return s.cmdInvite(sess, key, opts)
+		if opts.enrollOnly {
+			return s.cmdInvite(sess, key, opts)
+		}
+		// Validate invite code format before emitting the bootstrap script that
+		// forwards --code (and --name) to local `tunn connect --code`.
+		if !isCrockfordInviteCode(opts.code) {
+			s.metrics.IncPairAttempt("invalid")
+			fmt.Fprint(sess, connectInviteErrorScript(s.Public, inviteReason(pair.ErrInvalid, ""), opts.ps1))
+			return 0
+		}
+		fmt.Fprint(sess, connectScript(s.Public, s.clients, s.DownloadBaseURL, opts))
+		return 0
 	case opts.ticket != "":
 		return s.cmdTicket(sess, key, opts)
 	}
 	// An unknown key without a code: the plain denial. (A device without a
-	// code is enrolled above.)
+	// code mints a self-enroll ticket above.)
 	fmt.Fprint(sess, connectDeniedScript(s.Public, key, opts.ps1))
 	return 0
 }
@@ -264,19 +315,25 @@ func (s *Server) cmdConnect(sess ssh.Session, res store.LookupResult, ok bool) i
 // `ssh tunn.sh connect --ticket ... | sh` bootstrap pipeline executes the
 // script and surfaces the human-readable error on stderr with shell exit 1.
 func (s *Server) cmdTicket(sess ssh.Session, key string, opts connectOpts) int {
+	fail := func(reason string) int {
+		if opts.enrollOnly {
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: %s\n", reason)
+			return 1
+		}
+		fmt.Fprint(sess, connectInviteErrorScript(s.Public, reason, opts.ps1))
+		return 0
+	}
 	if s.ticketLimiter != nil {
 		if allowed, scope := s.ticketLimiter.allow(sess.RemoteAddr()); !allowed {
 			s.metrics.IncPairAttempt("rate_limited_" + scope)
 			slog.Warn("ticket enrollment rate limited", "scope", scope, "ip", clientIP(sess.RemoteAddr()), "fp", fingerprint(sess.PublicKey()))
-			fmt.Fprint(sess, connectInviteErrorScript(s.Public, "too many ticket attempts; please try again later", opts.ps1))
-			return 0
+			return fail("too many ticket attempts; please try again later")
 		}
 	}
 	claims, err := s.verifyTicket(opts.ticket, time.Now())
 	if err != nil {
 		s.metrics.IncPairAttempt(ticketErrorResult(err))
-		fmt.Fprint(sess, connectInviteErrorScript(s.Public, ticketReason(err, ""), opts.ps1))
-		return 0
+		return fail(ticketReason(err, ""))
 	}
 	upstream := ""
 	if claims.Upstream != "" {
@@ -284,20 +341,31 @@ func (s *Server) cmdTicket(sess ssh.Session, key string, opts connectOpts) int {
 			upstream = claims.Upstream
 		}
 	}
+	hostKey := ""
+	if opts.enrollOnly && isEd25519PublicKey(sess.PublicKey()) {
+		hostKey = key
+	}
 	nd, err := s.Mesh.EnrollNode(claims.RoomID, key, store.EnrollNodeOptions{
 		ExpectedRev:   claims.ExpectedRev,
 		Name:          opts.name,
-		Restricted:    true,
+		HostKey:       hostKey,
+		Restricted:    claims.isRestricted(),
 		Upstream:      upstream,
 		SuffixOnClash: true,
 	})
 	if err != nil {
 		s.metrics.IncPairAttempt(ticketErrorResult(err))
 		roomID := s.inviteRoomID(err, key)
-		fmt.Fprint(sess, connectInviteErrorScript(s.Public, ticketReason(err, roomID), opts.ps1))
-		return 0
+		return fail(ticketReason(err, roomID))
 	}
 	s.metrics.IncPairAttempt("ok")
+	if opts.enrollOnly {
+		return writeJSON(sess, enrollResult{
+			Name:       nd.Name,
+			Room:       claims.RoomID,
+			Restricted: nd.Restricted,
+		})
+	}
 	script := connectScript(s.Public, s.clients, s.DownloadBaseURL, opts)
 	if nd.Name != "" {
 		if after, ok := strings.CutPrefix(script, "#!/bin/sh\n"); ok {
@@ -364,20 +432,41 @@ func (s *Server) cmdInvite(sess ssh.Session, key string, opts connectOpts) int {
 	_, _, err := s.Pair.Claim(sess.Context(), opts.code, claim, func(room string) {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: waiting for approval in room %s (key %s)...\n", room, fp)
 	})
+	var enrolled store.LookupResult
 	if err == nil {
-		if res, ok, lerr := s.Mesh.Store.Lookup(key); lerr != nil {
+		res, ok, lerr := s.Mesh.Store.Lookup(key)
+		if lerr != nil {
 			err = store.ErrUnavailable
 		} else if !ok || !res.IsNode() {
 			err = errors.New("the invite did not authorize this key as a node")
+		} else {
+			enrolled = res
 		}
 	}
 	if err != nil {
 		s.metrics.IncPairAttempt(inviteErrorResult(err))
 		roomID := s.inviteRoomID(err, key)
-		fmt.Fprint(sess, connectInviteErrorScript(s.Public, inviteReason(err, roomID), opts.ps1))
+		reason := inviteReason(err, roomID)
+		if opts.enrollOnly {
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: %s\n", reason)
+			return 1
+		}
+		fmt.Fprint(sess, connectInviteErrorScript(s.Public, reason, opts.ps1))
 		return 0
 	}
+	if opts.enrollOnly && enrolled.Node.HostKey == "" && isEd25519PublicKey(sess.PublicKey()) {
+		if updated, serr := s.Mesh.Store.SetNodeHostKey(enrolled.Room.ID, key, key); serr == nil {
+			*enrolled.Node = updated
+		}
+	}
 	s.metrics.IncPairAttempt("ok")
+	if opts.enrollOnly {
+		return writeJSON(sess, enrollResult{
+			Name:       enrolled.Node.Name,
+			Room:       enrolled.Room.ID,
+			Restricted: enrolled.Node.Restricted,
+		})
+	}
 	fmt.Fprint(sess, connectScript(s.Public, s.clients, s.DownloadBaseURL, opts))
 	return 0
 }

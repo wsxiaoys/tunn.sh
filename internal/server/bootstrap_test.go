@@ -99,9 +99,18 @@ func TestBootstrapScript(t *testing.T) {
 		`download "$platform" </dev/null`,
 	)
 
-	// An invite code is server-only: it never reaches the bootstrapper.
-	if withCode := bootstrapScript(ParsePublic("tunn.sh"), cs, "", connectOpts{code: "K7QW29XM4T"}); strings.Contains(withCode, "K7QW29XM4T") || strings.Contains(withCode, "--code") {
-		t.Errorf("the bootstrapper leaked the invite code:\n%s", withCode)
+	// Deferred enrollment (--code and --enroll-ticket) forwards flags to `tunn connect`.
+	withCode := bootstrapScript(ParsePublic("tunn.sh"), cs, "", connectOpts{code: "K7QW29XM4T", name: "gpu-1"})
+	assertContainsAll(t, "bootstrapScript --code", withCode,
+		`exec "$bin" connect --relay 'tunn.sh' --code 'K7QW2-9XM4T' --name 'gpu-1'`,
+	)
+	withTicket := bootstrapScript(ParsePublic("tunn.sh"), cs, "", connectOpts{enrollTicket: "tk_abc.def", name: "macbook", foreground: true})
+	assertContainsAll(t, "bootstrapScript --enroll-ticket --foreground", withTicket,
+		`exec "$bin" connect --relay 'tunn.sh' --foreground --enroll-ticket 'tk_abc.def' --name 'macbook'`,
+	)
+	// Server-side --ticket is never leaked to the bootstrapper.
+	if srvTicket := bootstrapScript(ParsePublic("tunn.sh"), cs, "", connectOpts{ticket: "tk_server.only", name: "box"}); strings.Contains(srvTicket, "tk_server.only") || strings.Contains(srvTicket, "--name") {
+		t.Errorf("the bootstrapper leaked server-side --ticket or --name:\n%s", srvTicket)
 	}
 
 	dial := installSnippet(ParsePublic("example.com:2222"), cs, "")
@@ -112,6 +121,8 @@ func TestBootstrapScript(t *testing.T) {
 	for name, script := range map[string]string{
 		"default":      s,
 		"multi":        multi,
+		"withCode":     withCode,
+		"withTicket":   withTicket,
 		"missing":      bootstrapScript(ParsePublic("tunn.sh"), newClientSet(), "", connectOpts{}),
 		"denied":       deniedScript(ParsePublic("tunn.sh"), "ssh-ed25519 AAAA"),
 		"inviteErr":    inviteErrorScript(ParsePublic("tunn.sh"), "nope"),

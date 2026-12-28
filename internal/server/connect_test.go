@@ -1,9 +1,14 @@
 package server
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -105,6 +110,8 @@ func TestParseConnectArgs(t *testing.T) {
 		{`connect --name ` + strings.Repeat("a", 32), connectOpts{name: strings.Repeat("a", 32)}},
 		{`connect --ps1 --system --foreground --shell pwsh --name win-box`, connectOpts{ps1: true, system: true, foreground: true, shell: "pwsh", name: "win-box"}},
 		{`connect --ps1 --session --shell 'pwsh -NoLogo'`, connectOpts{ps1: true, session: true, shell: "pwsh -NoLogo"}},
+		{`connect --enroll-only --ticket tk_abc --name host-1`, connectOpts{enrollOnly: true, ticket: "tk_abc", name: "host-1"}},
+		{`connect --enroll-only --code K7QW2-9XM4T`, connectOpts{enrollOnly: true, code: "K7QW29XM4T"}},
 	} {
 		o, err := parseConnectArgs(tc.raw)
 		if err != nil || o != tc.want {
@@ -121,6 +128,7 @@ func TestParseConnectArgs(t *testing.T) {
 		`connect --name UpperCase`, `connect --name trailing-`,
 		`connect --name ` + strings.Repeat("a", 33), `connect --name foo extra`,
 		`connect --ps1 --system --session`,
+		`connect --enroll-only`, `connect --enroll-only --name foo`, `connect --code=`,
 	} {
 		if o, err := parseConnectArgs(bad); err == nil {
 			t.Errorf("%s: unexpectedly accepted as %+v", bad, o)
@@ -128,14 +136,31 @@ func TestParseConnectArgs(t *testing.T) {
 	}
 }
 
+var enrollTicketRe = regexp.MustCompile(`--enroll-ticket '(tk_[^']+)'`)
+
+func extractEnrollTicket(t *testing.T, script string) string {
+	t.Helper()
+	m := enrollTicketRe.FindStringSubmatch(script)
+	if len(m) != 2 {
+		t.Fatalf("bootstrap script missing --enroll-ticket:\n%s", script)
+	}
+	return m[1]
+}
+
 func TestConnectWithoutCode(t *testing.T) {
 	t.Parallel()
 	h := newConnectHarness(t)
 
-	// 1. Room creator device self-enrolls as a node without a code.
+	// 1. Room creator device mints a single-use Restricted self-enroll ticket
+	//    and emits --enroll-ticket without enrolling the Device key as a Node.
 	out := mustRunSSH(t, dialSSH(t, h.addr, h.adminSigner), "connect")
 	if !strings.Contains(out, `exec "$bin" connect --relay`) || strings.Contains(out, "not authorized as a node") {
 		t.Fatalf("admin connect unexpected:\n%s", out)
+	}
+	tk := extractEnrollTicket(t, out)
+	claims, err := h.s.verifyTicket(tk, time.Now())
+	if err != nil || claims.RoomID != h.room.ID || claims.ExpectedRev != h.room.Rev || !claims.isRestricted() {
+		t.Fatalf("self-enroll ticket claims = (%+v, %v), want room=%s rev=%d restricted=true", claims, err, h.room.ID, h.room.Rev)
 	}
 	room, ok, err := h.s.Mesh.Store.Room(h.room.ID)
 	if err != nil || !ok {
@@ -144,15 +169,22 @@ func TestConnectWithoutCode(t *testing.T) {
 	if _, hasDev := room.DeviceByKey(h.adminKey); !hasDev {
 		t.Fatal("admin lost device entry")
 	}
-	if _, hasNode := room.NodeByKey(h.adminKey); !hasNode {
-		t.Fatal("admin not enrolled as node")
+	if _, hasNode := room.NodeByKey(h.adminKey); hasNode {
+		t.Fatal("admin Device key must NOT be directly enrolled as a Node")
 	}
 
-	// 2. Enrolled device self-enrolls without a code.
+	// 2. Enrolled device also receives --enroll-ticket without direct Node enrollment.
 	devSigner, devKey := mintSigner(t)
 	mustEnrollDevice(t, h.s, h.room.ID, devKey, "app-ios")
-	if out := mustRunSSH(t, dialSSH(t, h.addr, devSigner), "connect"); !strings.Contains(out, `exec "$bin" connect --relay`) {
-		t.Fatalf("enrolled device connect unexpected:\n%s", out)
+	devOut := mustRunSSH(t, dialSSH(t, h.addr, devSigner), "connect --foreground --name my-mac")
+	assertContainsAll(t, "enrolled device connect", devOut,
+		`exec "$bin" connect --relay`,
+		"--foreground",
+		"--enroll-ticket ",
+		"--name 'my-mac'",
+	)
+	if lr, ok, err := h.s.Mesh.Store.Lookup(devKey); err != nil || !ok || !lr.IsDevice() || lr.IsNode() {
+		t.Fatalf("enrolled device Lookup = (%+v, %v, %v), want Device-only", lr, ok, err)
 	}
 
 	// 3. Unknown key without a code is refused with denial script and stays unenrolled.
@@ -164,6 +196,22 @@ func TestConnectWithoutCode(t *testing.T) {
 	if _, ok, err := h.s.Mesh.Store.Lookup(unknownKey); err != nil || ok {
 		t.Fatalf("unknown key Lookup = (%v, %v), want false", ok, err)
 	}
+
+	// 4. Existing legacy node (even with Node.Key != Node.HostKey) still receives
+	//    normal bootstrapper (no --enroll-ticket) and completes TypeHello cleanly.
+	legacySigner, legacyKey := mintSigner(t)
+	_, legacyHostKey := mintSigner(t)
+	if _, err := h.s.Mesh.EnrollNode(h.room.ID, legacyKey, store.EnrollNodeOptions{Name: "legacy-box", HostKey: legacyHostKey}); err != nil {
+		t.Fatal(err)
+	}
+	legacyOut := mustRunSSH(t, dialSSH(t, h.addr, legacySigner), "connect")
+	if !strings.Contains(legacyOut, `exec "$bin" connect --relay`) || strings.Contains(legacyOut, "--enroll-ticket") {
+		t.Fatalf("legacy node connect unexpected:\n%s", legacyOut)
+	}
+	connectFakeNode(t, h.s, legacyKey)
+	if lr, ok, err := h.s.Mesh.Store.Lookup(legacyKey); err != nil || !ok || !lr.IsNode() || lr.Node.Key == lr.Node.HostKey {
+		t.Fatalf("legacy node Lookup = (%+v, %v, %v), want Key != HostKey preserved", lr, ok, err)
+	}
 }
 
 func TestConnectSSHDeviceWithCodeUsesInvite(t *testing.T) {
@@ -172,18 +220,30 @@ func TestConnectSSHDeviceWithCodeUsesInvite(t *testing.T) {
 	link := h.s.Pair.Create(h.room.ID, pair.KindNode)
 	t.Cleanup(link.Cancel)
 
+	c := dialSSH(t, h.addr, h.adminSigner)
+	// Without --enroll-only, connect --code immediately forwards --code to bootstrapper
+	// without blocking or claiming the invite.
+	bootOut := mustRunSSH(t, c, "connect --code "+link.Secret)
+	assertContainsAll(t, "device connect --code bootstrap", bootOut,
+		`exec "$bin" connect --relay`,
+		"--code '"+pair.GroupCode(link.Secret)+"'",
+	)
+	if _, pending := link.Pending(); pending || link.Done() {
+		t.Fatalf("bootstrap connect --code prematurely claimed link")
+	}
+
+	// With --enroll-only, connect --enroll-only --code claims the invite and waits for decision.
 	type result struct {
 		out, stderr string
 		code        int
 	}
 	done := make(chan result, 1)
-	c := dialSSH(t, h.addr, h.adminSigner)
 	go func() {
-		out, stderr, code := runSSH(t, c, "connect --code "+link.Secret)
+		out, stderr, code := runSSH(t, c, "connect --enroll-only --code "+link.Secret)
 		done <- result{out, stderr, code}
 	}()
 
-	claim := waitPendingClaim(t, link, "connect --code did not register pending claim")
+	claim := waitPendingClaim(t, link, "connect --enroll-only --code did not register pending claim")
 	if claim.Key != h.adminKey {
 		t.Fatalf("claim key = %q, want %q", claim.Key, h.adminKey)
 	}
@@ -193,8 +253,8 @@ func TestConnectSSHDeviceWithCodeUsesInvite(t *testing.T) {
 
 	link.Deny()
 	res := <-done
-	if res.code != 0 || !strings.Contains(res.out, "the invite was denied") {
-		t.Fatalf("denied invite = %+v", res)
+	if res.code != 1 || res.out != "" || !strings.Contains(res.stderr, "the invite was denied") {
+		t.Fatalf("denied --enroll-only invite = %+v", res)
 	}
 	if lr, ok, err := h.s.Mesh.Store.Lookup(h.adminKey); err != nil || !ok || lr.IsNode() {
 		t.Fatalf("after deny, Lookup = (%+v, %v, %v); want IsNode=false", lr, ok, err)
@@ -253,27 +313,42 @@ func TestConnectInviteCodeStaysUnrestrictedAndWaitFeedback(t *testing.T) {
 	t.Parallel()
 	h := newConnectHarness(t)
 
-	// Invalid code must NOT emit "waiting for approval".
+	// Malformed code without --enroll-only returns invite error script without waiting.
 	unknownSigner, _ := mintSigner(t)
-	if out, stderr, code := runSSH(t, dialSSH(t, h.addr, unknownSigner), "connect --code 00000-00000"); code != 0 || !strings.Contains(out, "invalid, expired or already used") || strings.Contains(stderr, "waiting for approval") {
-		t.Fatalf("invalid invite = (%d, stderr=%q, out=%q)", code, stderr, out)
+	if out, stderr, code := runSSH(t, dialSSH(t, h.addr, unknownSigner), "connect --code BADCODE"); code != 0 || !strings.Contains(out, "invalid, expired or already used") || strings.Contains(stderr, "waiting for approval") {
+		t.Fatalf("malformed invite = (%d, stderr=%q, out=%q)", code, stderr, out)
+	}
+
+	// Unknown valid-format code with --enroll-only returns exit 1 and MUST NOT emit "waiting for approval".
+	if out, stderr, code := runSSH(t, dialSSH(t, h.addr, unknownSigner), "connect --enroll-only --code 00000-00000"); code != 1 || out != "" || !strings.Contains(stderr, "invalid, expired or already used") || strings.Contains(stderr, "waiting for approval") {
+		t.Fatalf("invalid --enroll-only invite = (%d, stderr=%q, out=%q)", code, stderr, out)
 	}
 
 	link := h.s.Pair.Create(h.room.ID, pair.KindNode)
 	t.Cleanup(link.Cancel)
 	nodeSigner, nodeKey := mintSigner(t)
 	c := dialSSH(t, h.addr, nodeSigner)
+
+	// Without --enroll-only, valid-format code returns bootstrapper forwarding --code immediately.
+	bootOut := mustRunSSH(t, c, "connect --code "+pair.GroupCode(link.Secret))
+	assertContainsAll(t, "bootstrap --code", bootOut,
+		"#!/bin/sh\n",
+		`exec "$bin" connect --relay`,
+		"--code '"+pair.GroupCode(link.Secret)+"'",
+	)
+
+	// With --enroll-only, blocks for approval, prints wait line on stderr, populates HostKey, and returns JSON.
 	type result struct {
 		out, stderr string
 		code        int
 	}
 	done := make(chan result, 1)
 	go func() {
-		out, stderr, code := runSSH(t, c, "connect --code "+pair.GroupCode(link.Secret))
+		out, stderr, code := runSSH(t, c, "connect --enroll-only --code "+pair.GroupCode(link.Secret))
 		done <- result{out, stderr, code}
 	}()
 
-	_ = waitPendingClaim(t, link, "connect --code did not register pending claim")
+	_ = waitPendingClaim(t, link, "connect --enroll-only --code did not register pending claim")
 	if err := link.Approve(func(cl pair.Claim) (string, error) {
 		nd, err := h.s.Mesh.EnrollNode(h.room.ID, cl.Key, store.EnrollNodeOptions{})
 		return nd.Name, err
@@ -283,11 +358,18 @@ func TestConnectInviteCodeStaysUnrestrictedAndWaitFeedback(t *testing.T) {
 
 	res := <-done
 	wantWait := fmt.Sprintf("tunn.sh: waiting for approval in room %s (key %s)...\n", h.room.ID, gossh.FingerprintSHA256(nodeSigner.PublicKey()))
-	if res.code != 0 || res.stderr != wantWait || !strings.HasPrefix(res.out, "#!/bin/sh\n") || !strings.Contains(res.out, `exec "$bin" connect --relay`) {
-		t.Fatalf("approved invite = (%d, stderr=%q, out=%q), want stderr=%q", res.code, res.stderr, res.out, wantWait)
+	if res.code != 0 || res.stderr != wantWait {
+		t.Fatalf("approved --enroll-only invite = (%d, stderr=%q, out=%q), want stderr=%q", res.code, res.stderr, res.out, wantWait)
 	}
-	if lr, ok, err := h.s.Mesh.Store.Lookup(nodeKey); err != nil || !ok || !lr.IsNode() || lr.Node.Restricted {
-		t.Fatalf("Lookup = (%+v, %v, %v), want unrestricted node", lr, ok, err)
+	var got enrollResult
+	if err := json.Unmarshal([]byte(strings.TrimSpace(res.out)), &got); err != nil {
+		t.Fatalf("unmarshal enrollResult(%q): %v", res.out, err)
+	}
+	if got.Room != h.room.ID || got.Name == "" || got.Restricted {
+		t.Fatalf("enrollResult = %+v, want room=%s unrestricted", got, h.room.ID)
+	}
+	if lr, ok, err := h.s.Mesh.Store.Lookup(nodeKey); err != nil || !ok || !lr.IsNode() || lr.Node.Restricted || lr.Node.HostKey != nodeKey {
+		t.Fatalf("Lookup = (%+v, %v, %v), want unrestricted node with HostKey == nodeKey", lr, ok, err)
 	}
 }
 
@@ -369,16 +451,24 @@ func TestConnectCodeWithName(t *testing.T) {
 		return nd.Name, err
 	}
 
-	// 1. Free name succeeds.
+	// 1. Without --enroll-only, connect --code --name emits bootstrapper forwarding both flags.
 	link := h.s.Pair.Create(h.room.ID, pair.KindNode)
 	t.Cleanup(link.Cancel)
 	nodeSigner, nodeKey := mintSigner(t)
+	bootOut := mustRunSSH(t, dialSSH(t, h.addr, nodeSigner), "connect --code "+link.Secret+" --name rig-code")
+	assertContainsAll(t, "bootstrap --code --name", bootOut,
+		`exec "$bin" connect --relay`,
+		"--code '"+pair.GroupCode(link.Secret)+"'",
+		"--name 'rig-code'",
+	)
+
+	// 2. With --enroll-only, free name succeeds with JSON output and HostKey populated.
 	done := make(chan result, 1)
 	go func() {
-		o, e, cd := runSSH(t, dialSSH(t, h.addr, nodeSigner), "connect --code "+link.Secret+" --name rig-code")
+		o, e, cd := runSSH(t, dialSSH(t, h.addr, nodeSigner), "connect --enroll-only --code "+link.Secret+" --name rig-code")
 		done <- result{o, e, cd}
 	}()
-	claim := waitPendingClaim(t, link, "connect --code --name pending claim")
+	claim := waitPendingClaim(t, link, "connect --enroll-only --code --name pending claim")
 	if claim.Label != "rig-code" || claim.Key != nodeKey {
 		t.Fatalf("claim = %+v", claim)
 	}
@@ -387,27 +477,31 @@ func TestConnectCodeWithName(t *testing.T) {
 	}
 	res := <-done
 	wantWait := "tunn.sh: waiting for approval in room " + h.room.ID + " (key " + gossh.FingerprintSHA256(nodeSigner.PublicKey()) + ")..."
-	if res.code != 0 || !strings.Contains(res.stderr, wantWait) || !strings.Contains(res.out, `exec "$bin" connect --relay`) {
+	if res.code != 0 || !strings.Contains(res.stderr, wantWait) {
 		t.Fatalf("approved = %+v", res)
 	}
-	if lr, ok, err := h.s.Mesh.Store.Lookup(nodeKey); err != nil || !ok || !lr.IsNode() || lr.Node.Name != "rig-code" {
+	var got enrollResult
+	if err := json.Unmarshal([]byte(strings.TrimSpace(res.out)), &got); err != nil || got.Name != "rig-code" || got.Room != h.room.ID || got.Restricted {
+		t.Fatalf("approved JSON = (%+v, %v, raw=%q)", got, err, res.out)
+	}
+	if lr, ok, err := h.s.Mesh.Store.Lookup(nodeKey); err != nil || !ok || !lr.IsNode() || lr.Node.Name != "rig-code" || lr.Node.HostKey != nodeKey {
 		t.Fatalf("Lookup = (%+v, %v, %v)", lr, ok, err)
 	}
 
-	// 2. Conflicting name returns readable error and does not enroll.
+	// 3. Conflicting name returns exit 1 + descriptive stderr and does not enroll.
 	link2 := h.s.Pair.Create(h.room.ID, pair.KindNode)
 	t.Cleanup(link2.Cancel)
 	node2Signer, node2Key := mintSigner(t)
 	done2 := make(chan result, 1)
 	go func() {
-		o, e, cd := runSSH(t, dialSSH(t, h.addr, node2Signer), "connect --code "+link2.Secret+" --name rig-code")
+		o, e, cd := runSSH(t, dialSSH(t, h.addr, node2Signer), "connect --enroll-only --code "+link2.Secret+" --name rig-code")
 		done2 <- result{o, e, cd}
 	}()
-	_ = waitPendingClaim(t, link2, "second connect --code --name pending claim")
+	_ = waitPendingClaim(t, link2, "second connect --enroll-only --code --name pending claim")
 	if err := link2.Approve(enrollFn); err == nil {
 		t.Fatal("Approve with conflicting name succeeded")
 	}
-	if res2 := <-done2; res2.code != 0 || !strings.Contains(res2.out, "already used in this room") || !strings.HasSuffix(strings.TrimSpace(res2.out), "exit 1") {
+	if res2 := <-done2; res2.code != 1 || res2.out != "" || !strings.Contains(res2.stderr, "already used in this room") {
 		t.Fatalf("conflicting invite = %+v", res2)
 	}
 	if _, ok, err := h.s.Mesh.Store.Lookup(node2Key); err != nil || ok {
@@ -479,23 +573,48 @@ func TestConnectRenameSelfEnrollAndNodeNameRefusal(t *testing.T) {
 		t.Fatal("unknown key enrolled")
 	}
 
-	// 6. Device self-enroll with conflicting name fails; free name enrolls and shows chosen node name (not device name) in already-node refusal.
+	// 6. Device self-enroll emits --enroll-ticket + --name without enrolling Device key;
+	//    a dedicated host_ed25519 key redeems it via --enroll-only --ticket.
+	adminC := dialSSH(t, h.addr, h.adminSigner)
+	selfOut := mustRunSSH(t, adminC, "connect --name custom-node")
+	assertContainsAll(t, "device self-enroll --name", selfOut,
+		`exec "$bin" connect --relay`,
+		"--enroll-ticket ",
+		"--name 'custom-node'",
+	)
+	if lr, _, _ := h.s.Mesh.Store.Lookup(h.adminKey); lr.IsNode() {
+		t.Fatal("admin Device key unexpectedly enrolled as Node")
+	}
+	tk := extractEnrollTicket(t, selfOut)
+	hostSigner, hostKey := mintSigner(t)
+	enrollOut, enrollErr, enrollCode := runSSH(t, dialSSH(t, h.addr, hostSigner), "connect --enroll-only --ticket "+tk+" --name custom-node")
+	if enrollCode != 0 || enrollErr != "" {
+		t.Fatalf("redeem self-enroll ticket = (%d, err=%q, out=%q)", enrollCode, enrollErr, enrollOut)
+	}
+	var er enrollResult
+	if err := json.Unmarshal([]byte(strings.TrimSpace(enrollOut)), &er); err != nil || er.Name != "custom-node" || er.Room != h.room.ID || !er.Restricted {
+		t.Fatalf("enrollResult = (%+v, %v, raw=%q)", er, err, enrollOut)
+	}
+	if lr, ok, _ := h.s.Mesh.Store.Lookup(hostKey); !ok || !lr.IsNode() || lr.Node.Name != "custom-node" || !lr.Node.Restricted || lr.Node.HostKey != hostKey {
+		t.Fatalf("enrolled host key Lookup = (%+v, %v)", lr, ok)
+	}
+	// Single-use ticket cannot be replayed by another key.
+	host2Signer, host2Key := mintSigner(t)
+	if out2, err2, code2 := runSSH(t, dialSSH(t, h.addr, host2Signer), "connect --enroll-only --ticket "+tk); code2 != 1 || out2 != "" || !strings.Contains(err2, "already been used or expired") {
+		t.Fatalf("replayed self-enroll ticket = (%d, out=%q, err=%q)", code2, out2, err2)
+	}
+	if _, ok, _ := h.s.Mesh.Store.Lookup(host2Key); ok {
+		t.Fatal("replayed ticket enrolled second key")
+	}
+	// Already-enrolled dual Device+Node still reports node name (not device name) in alreadyNodeScript.
 	before, _, _ := h.s.Mesh.Store.Lookup(h.adminKey)
 	devName := before.Device.Name
-	adminC := dialSSH(t, h.addr, h.adminSigner)
-	if out, _, code := runSSH(t, adminC, "connect --name taken-name"); code != 1 || !strings.Contains(out, "tunn.sh:") || strings.Contains(out, `exec "$bin" connect --relay`) {
-		t.Fatalf("device self-enroll conflict = (%d, %q)", code, out)
-	}
-	if lr, _, _ := h.s.Mesh.Store.Lookup(h.adminKey); lr.IsNode() {
-		t.Fatal("admin enrolled despite conflict")
-	}
-	mustRunSSH(t, adminC, "connect --name custom-node")
-	if lr, ok, _ := h.s.Mesh.Store.Lookup(h.adminKey); !ok || !lr.IsNode() || lr.Node.Name != "custom-node" {
-		t.Fatalf("admin self-enroll = (%+v, %v)", lr, ok)
+	if _, err := h.s.Mesh.EnrollNode(h.room.ID, h.adminKey, store.EnrollNodeOptions{Name: "dual-node"}); err != nil {
+		t.Fatal(err)
 	}
 	out = mustRunSSH(t, adminC, "connect --code "+link.Secret)
-	if !strings.Contains(out, h.room.ID) || !strings.Contains(out, "custom-node") || strings.Contains(out, devName) || !strings.HasSuffix(strings.TrimSpace(out), "exit 1") {
-		t.Fatalf("alreadyNodeScript should show custom-node (not %q):\n%s", devName, out)
+	if !strings.Contains(out, h.room.ID) || !strings.Contains(out, "dual-node") || strings.Contains(out, devName) || !strings.HasSuffix(strings.TrimSpace(out), "exit 1") {
+		t.Fatalf("alreadyNodeScript should show dual-node (not %q):\n%s", devName, out)
 	}
 }
 
@@ -504,29 +623,49 @@ func TestConnectPS1BootstrapFlagsAndErrorScripts(t *testing.T) {
 	h := newConnectPS1Harness(t)
 	c := dialSSH(t, h.addr, h.adminSigner)
 
+	// Device self-enroll on PS1 emits --enroll-ticket and --name without enrolling Device key.
 	out := mustRunSSH(t, c, "connect --ps1 --system --name win-dev --shell pwsh")
-	assertContainsAll(t, "PS1 bootstrapper", out,
+	assertContainsAll(t, "PS1 device bootstrapper", out,
 		"# tunn.sh bootstrapper (PowerShell)", "& {", "$ErrorActionPreference = 'Stop'",
 		"Join-Path $env:USERPROFILE '.cache\\tunn.sh'", "windows/amd64", "windows/arm64",
-		"& $bin connect --relay", "--shell 'pwsh'", "--system",
+		"& $bin connect --relay", "--enroll-ticket 'tk_", "--name 'win-dev'", "--shell 'pwsh'", "--system",
 	)
-	if strings.Contains(out, "#!/bin/sh") || strings.Contains(out, "--name") || strings.Contains(out, "--session") {
+	if strings.Contains(out, "#!/bin/sh") || strings.Contains(out, "--session") {
 		t.Errorf("PS1 bootstrapper contains unexpected text:\n%s", out)
 	}
-	if lr, ok, err := h.s.Mesh.Store.Lookup(h.adminKey); err != nil || !ok || !lr.IsNode() || lr.Node.Name != "win-dev" {
-		t.Fatalf("Lookup = (%+v, %v, %v)", lr, ok, err)
+	if lr, ok, err := h.s.Mesh.Store.Lookup(h.adminKey); err != nil || !ok || !lr.IsDevice() || lr.IsNode() {
+		t.Fatalf("Device Lookup = (%+v, %v, %v), want Device-only", lr, ok, err)
 	}
 
-	out = mustRunSSH(t, c, "connect --ps1 --foreground --session")
+	// Existing node on PS1 gets foreground+session without --enroll-ticket or --name.
+	nodeSigner, nodeKey := mintSigner(t)
+	if _, err := h.s.Mesh.EnrollNode(h.room.ID, nodeKey, store.EnrollNodeOptions{Name: "win-dev"}); err != nil {
+		t.Fatal(err)
+	}
+	nc := dialSSH(t, h.addr, nodeSigner)
+	out = mustRunSSH(t, nc, "connect --ps1 --foreground --session")
 	assertContainsAll(t, "PS1 foreground+session", out, "--foreground", "--session")
+	if strings.Contains(out, "--enroll-ticket") || strings.Contains(out, "--name") {
+		t.Errorf("existing node PS1 bootstrapper unexpected:\n%s", out)
+	}
 
 	if out, _, code := runSSH(t, c, "connect --ps1 --system --session"); code != 2 || !strings.Contains(out, "[Console]::Error.WriteLine") || !strings.Contains(out, "cannot be used together") {
 		t.Fatalf("mutually exclusive flags = (%d, %q)", code, out)
 	}
 
-	// Error scripts for unknown key, bad code, bad ticket, and already-enrolled node.
+	// Unknown key with valid --code on PS1 forwards --code and --name to tunn.exe connect.
 	unknown, _ := mintSigner(t)
 	uc := dialSSH(t, h.addr, unknown)
+	link := h.s.Pair.Create(h.room.ID, pair.KindNode)
+	t.Cleanup(link.Cancel)
+	codePS1 := mustRunSSH(t, uc, "connect --ps1 --code "+link.Secret+" --name win-remote")
+	assertContainsAll(t, "PS1 --code bootstrapper", codePS1,
+		"& $bin connect --relay",
+		"--code '"+pair.GroupCode(link.Secret)+"'",
+		"--name 'win-remote'",
+	)
+
+	// Error scripts for unknown key, bad code, bad ticket, and already-enrolled node.
 	for _, tc := range []struct {
 		name, cmd, wantSub string
 	}{
@@ -539,9 +678,7 @@ func TestConnectPS1BootstrapFlagsAndErrorScripts(t *testing.T) {
 		}
 	}
 
-	link := h.s.Pair.Create(h.room.ID, pair.KindNode)
-	t.Cleanup(link.Cancel)
-	if out, _, code := runSSH(t, c, "connect --ps1 --code "+link.Secret); code != 0 || !strings.Contains(out, "[Console]::Error.WriteLine") || !strings.Contains(out, "win-dev") || !strings.Contains(out, "connect --ps1 | Out-String | iex") {
+	if out, _, code := runSSH(t, nc, "connect --ps1 --code "+link.Secret); code != 0 || !strings.Contains(out, "[Console]::Error.WriteLine") || !strings.Contains(out, "win-dev") || !strings.Contains(out, "connect --ps1 | Out-String | iex") {
 		t.Fatalf("alreadyNode PS1 = (%d, %q)", code, out)
 	}
 
@@ -553,5 +690,68 @@ func TestConnectPS1BootstrapFlagsAndErrorScripts(t *testing.T) {
 	mustCreateRoom(t, sNoWin, noWinKey)
 	if out, _, code := runSSH(t, dialSSH(t, lnNoWin.Addr().String(), noWinSigner), "connect --ps1"); code != 0 || !strings.Contains(out, "no Windows tunn client binary") {
 		t.Fatalf("no Windows client PS1 = (%d, %q)", code, out)
+	}
+}
+
+func TestConnectEnrollOnlyEdgeCases(t *testing.T) {
+	t.Parallel()
+	h := newConnectHarness(t)
+
+	// 1. Missing --code/--ticket returns exit 2 on stderr (empty stdout).
+	unkSigner, _ := mintSigner(t)
+	uc := dialSSH(t, h.addr, unkSigner)
+	if out, stderr, code := runSSH(t, uc, "connect --enroll-only"); code != 2 || out != "" || !strings.Contains(stderr, "--enroll-only requires --code or --ticket") {
+		t.Fatalf("enroll-only without join = (%d, out=%q, err=%q)", code, out, stderr)
+	}
+
+	// 2. Invalid ticket returns exit 1 on stderr (empty stdout).
+	if out, stderr, code := runSSH(t, uc, "connect --enroll-only --ticket tk_bad.sig"); code != 1 || out != "" || !strings.Contains(stderr, "invalid") {
+		t.Fatalf("enroll-only bad ticket = (%d, out=%q, err=%q)", code, out, stderr)
+	}
+
+	// 3. Non-Ed25519 (ECDSA) key via --enroll-only --ticket enrolls with HostKey == "".
+	ecPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecSigner, err := gossh.NewSignerFromKey(ecPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecKey := store.KeyString(ecSigner.PublicKey())
+	reusable, err := h.s.mintTicket(h.room.ID, 0, "", 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, stderr, code := runSSH(t, dialSSH(t, h.addr, ecSigner), "connect --enroll-only --ticket "+reusable+" --name ecdsa-node")
+	if code != 0 || stderr != "" {
+		t.Fatalf("ecdsa enroll-only = (%d, err=%q, out=%q)", code, stderr, out)
+	}
+	var er enrollResult
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &er); err != nil || er.Name != "ecdsa-node" || er.Room != h.room.ID || !er.Restricted {
+		t.Fatalf("ecdsa enrollResult = (%+v, %v, raw=%q)", er, err, out)
+	}
+	if lr, ok, err := h.s.Mesh.Store.Lookup(ecKey); err != nil || !ok || !lr.IsNode() || lr.Node.HostKey != "" {
+		t.Fatalf("ecdsa Lookup = (%+v, %v, %v), want empty HostKey", lr, ok, err)
+	}
+
+	// 4. Already-enrolled node passing --enroll-only --ticket or --code fails cleanly
+	//    without consuming the invite.
+	link := h.s.Pair.Create(h.room.ID, pair.KindNode)
+	t.Cleanup(link.Cancel)
+	if out, stderr, code := runSSH(t, dialSSH(t, h.addr, ecSigner), "connect --enroll-only --code "+link.Secret); code != 1 || out != "" || !strings.Contains(stderr, "already enrolled") {
+		t.Fatalf("already-node enroll-only --code = (%d, out=%q, err=%q)", code, out, stderr)
+	}
+	if _, pending := link.Pending(); pending || link.Done() {
+		t.Fatal("already-node enroll-only consumed invite")
+	}
+	if out, stderr, code := runSSH(t, dialSSH(t, h.addr, ecSigner), "connect --enroll-only --ticket "+reusable); code != 1 || out != "" || !strings.Contains(stderr, "already enrolled") {
+		t.Fatalf("already-node enroll-only --ticket = (%d, out=%q, err=%q)", code, out, stderr)
+	}
+
+	// 5. Keyless --enroll-only fails closed with exit 1 on stderr.
+	kc := dialKeylessSSH(t, h.addr)
+	if out, stderr, code := runSSH(t, kc, "connect --enroll-only --code "+link.Secret); code != 1 || out != "" || !strings.Contains(stderr, "SSH public key") {
+		t.Fatalf("keyless enroll-only = (%d, out=%q, err=%q)", code, out, stderr)
 	}
 }
