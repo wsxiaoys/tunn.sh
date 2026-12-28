@@ -30,10 +30,7 @@ type bufferedHalf struct {
 }
 
 func newBufferedHalf(capBytes int) *bufferedHalf {
-	return &bufferedHalf{
-		capBytes: capBytes,
-		wake:     make(chan struct{}),
-	}
+	return &bufferedHalf{capBytes: capBytes, wake: make(chan struct{})}
 }
 
 func (h *bufferedHalf) broadcastLocked() {
@@ -58,11 +55,7 @@ func (h *bufferedHalf) write(p []byte) (int, error) {
 			}
 			return 0, net.ErrClosed
 		}
-		room := h.capBytes - len(h.buf)
-		n := len(p)
-		if n > room {
-			n = room
-		}
+		n := min(len(p), h.capBytes-len(h.buf))
 		h.buf = append(h.buf, p[:n]...)
 		h.broadcastLocked()
 		h.mu.Unlock()
@@ -213,62 +206,59 @@ func TestFrameAckCoalescing(t *testing.T) {
 func TestFrameAckClampsUnsentBytes(t *testing.T) {
 	t.Parallel()
 
-	runCase := func(t *testing.T, sentOff, wireOff, ackOff, wantAcked, wantStart uint64) {
-		t.Helper()
-		id, err := newSID()
-		if err != nil {
-			t.Fatal(err)
-		}
-		sec, err := newSecret()
-		if err != nil {
-			t.Fatal(err)
-		}
-		s := newSession(id, sec, ClientDefaults(), roleClient)
-		s.mu.Lock()
-		s.connected = true
-		s.gen = 1
-		s.out.append(make([]byte, 1000))
-		s.sendOffset = 1000
-		s.sentOffset = sentOff
-		s.wireOffset = wireOff
-		s.mu.Unlock()
+	for _, tc := range []struct {
+		name                     string
+		sentOff, wireOff, ackOff uint64
+		wantAcked, wantStart     uint64
+	}{
+		{"idle_clamps_to_sentOffset", 256, 256, 999, 256, 256},
+		{"inflight_writeAll_clamps_to_wireOffset_and_preserves_trim_floor", 256, 512, 999, 512, 256},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			id, err := newSID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			sec, err := newSecret()
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := newSession(id, sec, ClientDefaults(), roleClient)
+			s.mu.Lock()
+			s.connected = true
+			s.gen = 1
+			s.out.append(make([]byte, 1000))
+			s.sendOffset = 1000
+			s.sentOffset = tc.sentOff
+			s.wireOffset = tc.wireOff
+			s.mu.Unlock()
 
-		c1, c2 := net.Pipe()
-		done := make(chan struct{})
-		go func() {
-			s.readLoop(c2, bufio.NewReader(c2), 1)
-			close(done)
-		}()
+			c1, c2 := net.Pipe()
+			done := make(chan struct{})
+			go func() {
+				s.readLoop(c2, bufio.NewReader(c2), 1)
+				close(done)
+			}()
 
-		var pl [ackPayloadLen]byte
-		binary.BigEndian.PutUint64(pl[:], ackOff)
-		if err := writeFrame(c1, frameAck, pl[:]); err != nil {
-			t.Fatalf("writeFrame(frameAck): %v", err)
-		}
-		_ = c1.Close()
-		<-done
-		_ = c2.Close()
+			var pl [ackPayloadLen]byte
+			binary.BigEndian.PutUint64(pl[:], tc.ackOff)
+			if err := writeFrame(c1, frameAck, pl[:]); err != nil {
+				t.Fatalf("writeFrame(frameAck): %v", err)
+			}
+			_ = c1.Close()
+			<-done
+			_ = c2.Close()
 
-		s.mu.Lock()
-		gotAcked := s.peerAckedOffset
-		gotStart := s.out.start
-		s.mu.Unlock()
-		if gotAcked != wantAcked {
-			t.Fatalf("peerAckedOffset = %d, want %d", gotAcked, wantAcked)
-		}
-		if gotStart != wantStart {
-			t.Fatalf("out.start = %d, want %d", gotStart, wantStart)
-		}
+			snap := snapSession(s)
+			if snap.acked != tc.wantAcked {
+				t.Fatalf("peerAckedOffset = %d, want %d", snap.acked, tc.wantAcked)
+			}
+			if snap.outStart != tc.wantStart {
+				t.Fatalf("out.start = %d, want %d", snap.outStart, tc.wantStart)
+			}
+		})
 	}
-
-	t.Run("idle_clamps_to_sentOffset", func(t *testing.T) {
-		t.Parallel()
-		runCase(t, 256, 256, 999, 256, 256)
-	})
-	t.Run("inflight_writeAll_clamps_to_wireOffset_and_preserves_trim_floor", func(t *testing.T) {
-		t.Parallel()
-		runCase(t, 256, 512, 999, 512, 256)
-	})
 }
 
 // TestInflightBackpressureAndNeverTrimPastPeerAck proves that even over a
@@ -296,44 +286,13 @@ func TestInflightBackpressureAndNeverTrimPastPeerAck(t *testing.T) {
 		ccfg.PingInterval = 0
 		ccfg.WriteProbeDelay = 0
 
-		m := NewManager(scfg)
-		t.Cleanup(func() { _ = m.Close() })
-		srvCh := make(chan *VirtualConn, 1)
-		go func() {
-			if vc, err := m.Accept(); err == nil {
-				srvCh <- vc
+		_, cl, sc, _, _ := connectWithDial(t, scfg, ccfg, func(h *harness) DialFunc {
+			return func() (net.Conn, error) {
+				cc, srv := newBufferedPipe(transportBuf)
+				go func() { _ = h.m.Serve(srv) }()
+				return cc, nil
 			}
-		}()
-
-		cl, err := NewClient(func() (net.Conn, error) {
-			cc, sc := newBufferedPipe(transportBuf)
-			go func() { _ = m.Serve(sc) }()
-			return cc, nil
-		}, ccfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ctx, cancel := context.WithCancel(context.Background())
-		runDone := make(chan error, 1)
-		go func() { runDone <- cl.Run(ctx) }()
-		t.Cleanup(func() {
-			cancel()
-			_ = cl.Close()
-			<-runDone
 		})
-
-		select {
-		case <-cl.Ready():
-		case <-time.After(5 * time.Second):
-			t.Fatal("client never became ready")
-		}
-		sc := <-srvCh
-		if !waitFor(3*time.Second, func() bool {
-			_, openPending, _ := cl.s.connectedAndGen()
-			return !openPending
-		}) {
-			t.Fatal("client never confirmed OPEN")
-		}
 		genBefore := cl.s.genOf()
 
 		// Pause the server reader completely and push 2 MiB (> DisconnectBuf and
@@ -349,41 +308,31 @@ func TestInflightBackpressureAndNeverTrimPastPeerAck(t *testing.T) {
 		// Wait for the client to hit its inflight cap (sentOffset - peerAckedOffset == MaxBackup)
 		// and fill DisconnectBuf while the server reader is parked on MaxInbuf.
 		if !waitFor(5*time.Second, func() bool {
-			cl.s.mu.Lock()
-			inflight := cl.s.sentOffset - cl.s.peerAckedOffset
-			outSz := cl.s.out.size()
-			cl.s.mu.Unlock()
-			return inflight == clientBackup && outSz >= clientDisc
+			cs := snapSession(cl.s)
+			return cs.sent-cs.acked == clientBackup && cs.outSize >= clientDisc
 		}) {
-			cl.s.mu.Lock()
-			sent, acked, outStart, outSize := cl.s.sentOffset, cl.s.peerAckedOffset, cl.s.out.start, cl.s.out.size()
-			cl.s.mu.Unlock()
+			cs := snapSession(cl.s)
 			t.Fatalf("client did not reach expected backpressure state: sent=%d acked=%d outStart=%d outSize=%d",
-				sent, acked, outStart, outSize)
+				cs.sent, cs.acked, cs.outStart, cs.outSize)
 		}
 
 		// Verify hard invariants while stalled on the same transport generation:
 		// 1. sentOffset - peerAckedOffset <= MaxBackup
 		// 2. out.start <= peerAckedOffset <= server.recvOffset
-		cl.s.mu.Lock()
-		cSent, cAcked, cStart := cl.s.sentOffset, cl.s.peerAckedOffset, cl.s.out.start
-		cl.s.mu.Unlock()
-		sc.s.mu.Lock()
-		sRecv := sc.s.recvOffset
-		sc.s.mu.Unlock()
-		if cSent-cAcked > clientBackup {
-			t.Fatalf("inflight = %d > MaxBackup (%d)", cSent-cAcked, clientBackup)
+		cs := snapSession(cl.s)
+		ss := snapSession(sc.s)
+		if cs.sent-cs.acked > clientBackup {
+			t.Fatalf("inflight = %d > MaxBackup (%d)", cs.sent-cs.acked, clientBackup)
 		}
-		if cStart > cAcked || cStart > sRecv {
-			t.Fatalf("invariant violated: client.out.start=%d peerAcked=%d server.recv=%d", cStart, cAcked, sRecv)
+		if cs.outStart > cs.acked || cs.outStart > ss.recv {
+			t.Fatalf("invariant violated: client.out.start=%d peerAcked=%d server.recv=%d", cs.outStart, cs.acked, ss.recv)
 		}
-		if gotGen := cl.s.genOf(); gotGen != genBefore {
-			t.Fatalf("transport generation changed while stalled: got %d, want %d", gotGen, genBefore)
+		if cs.gen != genBefore {
+			t.Fatalf("transport generation changed while stalled: got %d, want %d", cs.gen, genBefore)
 		}
 
 		// Resume server reader and verify 100% byte-exact delivery.
-		got := readN(t, sc, total)
-		if !bytes.Equal(got, payload) {
+		if got := readN(t, sc, total); !bytes.Equal(got, payload) {
 			t.Fatal("payload mismatch after inflight backpressure")
 		}
 		select {
@@ -415,24 +364,13 @@ func TestInflightBackpressureAndNeverTrimPastPeerAck(t *testing.T) {
 
 		rawCli, rawSrv := newBufferedPipe(transportBuf)
 		var dials atomic.Int32
-		cl, err := NewClient(func() (net.Conn, error) {
+		cl, _, _ := startClient(t, func() (net.Conn, error) {
 			if dials.Add(1) > 1 {
 				return nil, errors.New("unexpected redial during inflight backpressure")
 			}
 			return rawCli, nil
-		}, ccfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ctx, cancel := context.WithCancel(context.Background())
-		runDone := make(chan error, 1)
-		go func() { runDone <- cl.Run(ctx) }()
-		t.Cleanup(func() {
-			cancel()
-			_ = cl.Close()
-			_ = rawSrv.Close()
-			<-runDone
-		})
+		}, ccfg, false)
+		t.Cleanup(func() { _ = rawSrv.Close() })
 
 		// Drive the raw server transport side directly so we can inspect exact
 		// frames written by client writeLoop while holding back all frameAcks.
@@ -453,15 +391,7 @@ func TestInflightBackpressureAndNeverTrimPastPeerAck(t *testing.T) {
 			t.Fatalf("writeFrame(OK): %v", err)
 		}
 
-		select {
-		case <-cl.Ready():
-		case <-time.After(5 * time.Second):
-			t.Fatal("client never became ready")
-		}
-		if !waitFor(3*time.Second, func() bool {
-			_, openPending, _ := cl.s.connectedAndGen()
-			return !openPending
-		}) {
+		if !waitFor(3*time.Second, func() bool { return !snapSession(cl.s).openPend }) {
 			t.Fatal("client never confirmed OPEN")
 		}
 		genBefore := cl.s.genOf()
@@ -493,18 +423,11 @@ func TestInflightBackpressureAndNeverTrimPastPeerAck(t *testing.T) {
 		// Confirm writeLoop is genuinely stalled at inflight == MaxBackup with
 		// unsent data queued behind it (sendOffset > sentOffset).
 		if !waitFor(3*time.Second, func() bool {
-			cl.s.mu.Lock()
-			sent := cl.s.sentOffset
-			send := cl.s.sendOffset
-			acked := cl.s.peerAckedOffset
-			outSz := cl.s.out.size()
-			cl.s.mu.Unlock()
-			return sent-acked == clientBackup && send > sent && outSz >= clientDisc
+			cs := snapSession(cl.s)
+			return cs.sent-cs.acked == clientBackup && cs.send > cs.sent && cs.outSize >= clientDisc
 		}) {
-			cl.s.mu.Lock()
-			sent, send, acked, outSz := cl.s.sentOffset, cl.s.sendOffset, cl.s.peerAckedOffset, cl.s.out.size()
-			cl.s.mu.Unlock()
-			t.Fatalf("client did not stall as expected: sent=%d send=%d acked=%d outSize=%d", sent, send, acked, outSz)
+			cs := snapSession(cl.s)
+			t.Fatalf("client did not stall as expected: sent=%d send=%d acked=%d outSize=%d", cs.sent, cs.send, cs.acked, cs.outSize)
 		}
 
 		// Queue both a frameAck and a framePing (via SampleRTT) while writeLoop
@@ -515,7 +438,7 @@ func TestInflightBackpressureAndNeverTrimPastPeerAck(t *testing.T) {
 		cl.s.queueAckLocked(wantAckOff)
 		cl.s.mu.Unlock()
 
-		rttCtx, rttCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		rttCtx, rttCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 		defer rttCancel()
 		rttCh := make(chan bool, 1)
 		go func() {
@@ -558,18 +481,15 @@ func TestInflightBackpressureAndNeverTrimPastPeerAck(t *testing.T) {
 			t.Fatal("SampleRTT did not return after PONG")
 		}
 
-		cl.s.mu.Lock()
-		gotGen := cl.s.gen
-		sent, send, acked, outStart := cl.s.sentOffset, cl.s.sendOffset, cl.s.peerAckedOffset, cl.s.out.start
-		cl.s.mu.Unlock()
-		if gotGen != genBefore {
-			t.Fatalf("transport generation changed: got %d, want %d", gotGen, genBefore)
+		cs := snapSession(cl.s)
+		if cs.gen != genBefore {
+			t.Fatalf("transport generation changed: got %d, want %d", cs.gen, genBefore)
 		}
 		if d := dials.Load(); d != 1 {
 			t.Fatalf("dials = %d, want 1", d)
 		}
-		if sent != clientBackup || send <= sent || acked != 0 || outStart != 0 {
-			t.Fatalf("unexpected state while stalled: sent=%d send=%d acked=%d outStart=%d", sent, send, acked, outStart)
+		if cs.sent != clientBackup || cs.send <= cs.sent || cs.acked != 0 || cs.outStart != 0 {
+			t.Fatalf("unexpected state while stalled: sent=%d send=%d acked=%d outStart=%d", cs.sent, cs.send, cs.acked, cs.outStart)
 		}
 
 		// Release backpressure by acknowledging received bytes and drain the
@@ -632,56 +552,23 @@ func TestBulkUploadHighBufferTransportSurvivesSwapAndDrop(t *testing.T) {
 		dropAtBytes  = 3*DefaultClientMaxBackup + DefaultClientMaxBackup/2 // 14 MiB: forced drop mid-upload
 	)
 
-	m := NewManager(ServerDefaults())
-	t.Cleanup(func() { _ = m.Close() })
-	srvCh := make(chan *VirtualConn, 1)
-	go func() {
-		if vc, err := m.Accept(); err == nil {
-			srvCh <- vc
-		}
-	}()
-
 	var (
 		mu       sync.Mutex
 		activeTr net.Conn
 		dials    atomic.Int32
 	)
-	dial := func() (net.Conn, error) {
-		dials.Add(1)
-		cc, sc := newBufferedPipe(transportBuf)
-		mu.Lock()
-		activeTr = cc
-		mu.Unlock()
-		go func() { _ = m.Serve(sc) }()
-		return cc, nil
-	}
-
 	ccfg := ClientDefaults()
-	cl, err := NewClient(dial, ccfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	runDone := make(chan error, 1)
-	go func() { runDone <- cl.Run(ctx) }()
-	t.Cleanup(func() {
-		cancel()
-		_ = cl.Close()
-		<-runDone
+	h, cl, sc, _, _ := connectWithDial(t, ServerDefaults(), ccfg, func(h *harness) DialFunc {
+		return func() (net.Conn, error) {
+			dials.Add(1)
+			cc, srv := newBufferedPipe(transportBuf)
+			mu.Lock()
+			activeTr = cc
+			mu.Unlock()
+			go func() { _ = h.m.Serve(srv) }()
+			return cc, nil
+		}
 	})
-
-	select {
-	case <-cl.Ready():
-	case <-time.After(5 * time.Second):
-		t.Fatal("client never became ready")
-	}
-	sc := <-srvCh
-	if !waitFor(3*time.Second, func() bool {
-		_, openPending, _ := cl.s.connectedAndGen()
-		return !openPending
-	}) {
-		t.Fatal("client never confirmed OPEN")
-	}
 
 	// Deterministic 20 MiB upload stream verified by incremental SHA-256 + byte
 	// count so we don't allocate redundant huge buffers.
@@ -708,18 +595,12 @@ func TestBulkUploadHighBufferTransportSurvivesSwapAndDrop(t *testing.T) {
 			case <-stopCheck:
 				return
 			case <-tk.C:
-				cl.s.mu.Lock()
-				cStart := cl.s.out.start
-				cSent := cl.s.sentOffset
-				cAcked := cl.s.peerAckedOffset
-				cl.s.mu.Unlock()
-				sc.s.mu.Lock()
-				sRecv := sc.s.recvOffset
-				sc.s.mu.Unlock()
-				if cStart > sRecv {
+				cs := snapSession(cl.s)
+				ss := snapSession(sc.s)
+				if cs.outStart > ss.recv {
 					invariantViolation.Store("client.out.start exceeded server.recvOffset")
 				}
-				if cSent > cAcked && cSent-cAcked > uint64(ccfg.MaxBackup) {
+				if cs.sent > cs.acked && cs.sent-cs.acked > uint64(ccfg.MaxBackup) {
 					invariantViolation.Store("client inflight exceeded MaxBackup")
 				}
 			}
@@ -730,12 +611,8 @@ func TestBulkUploadHighBufferTransportSurvivesSwapAndDrop(t *testing.T) {
 	writeErrCh := make(chan error, 1)
 	go func() {
 		chunk := make([]byte, 64<<10)
-		var off int
-		for off < totalBytes {
-			n := len(chunk)
-			if totalBytes-off < n {
-				n = totalBytes - off
-			}
+		for off := 0; off < totalBytes; {
+			n := min(len(chunk), totalBytes-off)
 			for i := 0; i < n; i++ {
 				chunk[i] = byte((off+i)*31 + 17)
 			}
@@ -756,8 +633,7 @@ func TestBulkUploadHighBufferTransportSurvivesSwapAndDrop(t *testing.T) {
 	go func() {
 		buf := make([]byte, 64<<10)
 		var readTotal int
-		didSwap := false
-		didDrop := false
+		didSwap, didDrop := false, false
 		for readTotal < totalBytes {
 			_ = sc.SetReadDeadline(time.Now().Add(20 * time.Second))
 			n, rerr := sc.Read(buf)
@@ -771,13 +647,11 @@ func TestBulkUploadHighBufferTransportSurvivesSwapAndDrop(t *testing.T) {
 			}
 			if !didSwap && readTotal >= swapAtBytes {
 				didSwap = true
-				// Briefly pause server reader while swap fires.
 				close(swapReady)
 				<-swapDone
 			}
 			if !didDrop && readTotal >= dropAtBytes {
 				didDrop = true
-				// Briefly pause server reader while forced drop + reconnect fires.
 				close(dropReady)
 				<-dropDone
 			}
@@ -795,9 +669,9 @@ func TestBulkUploadHighBufferTransportSurvivesSwapAndDrop(t *testing.T) {
 	}
 	time.Sleep(25 * time.Millisecond) // let client saturate inflight window while reader paused
 	newC, newS := newBufferedPipe(transportBuf)
-	go func() { _ = m.Serve(newS) }()
-	swapCtx, swapCancel := context.WithTimeout(ctx, 10*time.Second)
-	_, swapErr := cl.SwapTransportIf(swapCtx, newC, func(rtt time.Duration) bool { return true }, nil)
+	go func() { _ = h.m.Serve(newS) }()
+	swapCtx, swapCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	_, swapErr := cl.SwapTransportIf(swapCtx, newC, func(time.Duration) bool { return true }, nil)
 	swapCancel()
 	if swapErr != nil {
 		close(swapDone)
@@ -830,7 +704,6 @@ func TestBulkUploadHighBufferTransportSurvivesSwapAndDrop(t *testing.T) {
 	}
 	close(dropDone)
 
-	// Wait for both writer and reader to finish all 20 MiB.
 	if werr := <-writeErrCh; werr != nil {
 		t.Fatalf("bulk upload write failed: %v", werr)
 	}
@@ -849,7 +722,7 @@ func TestBulkUploadHighBufferTransportSurvivesSwapAndDrop(t *testing.T) {
 	if cl.s.isClosed() {
 		t.Fatalf("client session closed unexpectedly: %v", cl.s.closeErrOf())
 	}
-	if n := m.SessionCount(); n != 1 {
+	if n := h.m.SessionCount(); n != 1 {
 		t.Fatalf("SessionCount = %d, want 1", n)
 	}
 	if d := dials.Load(); d < 2 {
@@ -866,43 +739,10 @@ func TestAsymmetricMaxBackupStreaming(t *testing.T) {
 
 	scfg := ServerDefaults()
 	scfg.MaxBackup = 8 << 20 // 8 MiB server
-	ccfg := ClientDefaults()
+	ccfg := quietClientConfig()
 	ccfg.MaxBackup = 4 << 10 // 4 KiB client (2048x smaller!)
 	ccfg.DisconnectBuf = 16 << 10
-	ccfg.PingInterval = time.Hour
-	ccfg.DeadTimeout = time.Hour
 
 	_, cl, sc, _ := connect(t, scfg, ccfg)
-	cc := cl.Conn()
-
-	cData := pattern(7, total)
-	sData := pattern(13, total)
-
-	cGot := make(chan []byte, 1)
-	sGot := make(chan []byte, 1)
-	go func() { b, _ := readNErr(sc, total); cGot <- b }()
-	go func() { b, _ := readNErr(cc, total); sGot <- b }()
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() { defer wg.Done(); _, _ = cc.Write(cData) }()
-	go func() { defer wg.Done(); _, _ = sc.Write(sData) }()
-	wg.Wait()
-
-	select {
-	case b := <-cGot:
-		if !bytes.Equal(b, cData) {
-			t.Fatal("client->server asymmetric payload mismatch")
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("asymmetric client->server stream stalled")
-	}
-	select {
-	case b := <-sGot:
-		if !bytes.Equal(b, sData) {
-			t.Fatal("server->client asymmetric payload mismatch")
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("asymmetric server->client stream stalled")
-	}
+	assertBidiTransfer(t, cl.Conn(), sc, pattern(7, total), pattern(13, total), 10*time.Second, nil)
 }

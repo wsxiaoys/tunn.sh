@@ -21,81 +21,19 @@ func TestDropResumeByteExact(t *testing.T) {
 	h, cl, sc, _ := connect(t, ServerDefaults(), ClientDefaults())
 	cc := cl.Conn()
 
-	// A: client -> server, fully delivered before the drop.
-	a := pattern(0, 100000)
-	if _, err := cc.Write(a); err != nil {
-		t.Fatal(err)
-	}
-	if got := readN(t, sc, len(a)); !bytes.Equal(got, a) {
-		t.Fatal("phase A mismatch")
-	}
-
-	// S: server -> client, fully delivered before the drop.
-	s := pattern(7, 60000)
-	if _, err := sc.Write(s); err != nil {
-		t.Fatal(err)
-	}
-	if got := readN(t, cc, len(s)); !bytes.Equal(got, s) {
-		t.Fatal("phase S mismatch")
-	}
+	assertDeliverBytes(t, cc, sc, pattern(0, 100000))
+	assertDeliverBytes(t, sc, cc, pattern(7, 60000))
 
 	// Drop the link while both directions are mid-transfer: queue a large write
-	// on each side and sever the transport immediately, without waiting for the
-	// bytes to be drained. Reattach must replay exactly from wherever each side
-	// stopped.
-	b := pattern(100000, 500000)
-	s2 := pattern(200000, 300000)
-
-	readB := make(chan []byte, 1)
-	readS2 := make(chan []byte, 1)
-	go func() {
-		_ = sc.SetReadDeadline(time.Now().Add(20 * time.Second))
-		buf := make([]byte, len(b))
-		_, _ = io.ReadFull(sc, buf)
-		readB <- buf
-	}()
-	go func() {
-		_ = cc.SetReadDeadline(time.Now().Add(20 * time.Second))
-		buf := make([]byte, len(s2))
-		_, _ = io.ReadFull(cc, buf)
-		readS2 <- buf
-	}()
-
+	// on each side and sever the transport immediately. Reattach must replay
+	// exactly from wherever each side stopped.
 	beforeWire := h.wireBytes.Load()
-	var wg sync.WaitGroup
-	wg.Add(2)
-	var cerr, serr error
-	go func() { defer wg.Done(); _, cerr = cc.Write(b) }()
-	go func() { defer wg.Done(); _, serr = sc.Write(s2) }()
-	if !waitFor(2*time.Second, func() bool { return h.wireBytes.Load() > beforeWire }) {
-		t.Fatal("timed out waiting for bytes to reach the wire before cut")
-	}
-	h.cut()
-	wg.Wait()
-	if cerr != nil {
-		t.Fatalf("client write after drop: %v", cerr)
-	}
-	if serr != nil {
-		t.Fatalf("server write after drop: %v", serr)
-	}
-
-	select {
-	case x := <-readB:
-		if !bytes.Equal(x, b) {
-			t.Fatal("replayed client->server bytes mismatch")
+	assertBidiTransfer(t, cc, sc, pattern(100000, 500000), pattern(200000, 300000), 20*time.Second, func() {
+		if !waitFor(2*time.Second, func() bool { return h.wireBytes.Load() > beforeWire }) {
+			t.Fatal("timed out waiting for bytes to reach the wire before cut")
 		}
-	case <-time.After(20 * time.Second):
-		t.Fatal("timed out reading replayed client bytes")
-	}
-	select {
-	case x := <-readS2:
-		if !bytes.Equal(x, s2) {
-			t.Fatal("replayed server->client bytes mismatch")
-		}
-	case <-time.After(20 * time.Second):
-		t.Fatal("timed out reading replayed server bytes")
-	}
-
+		h.cut()
+	})
 	if cl.s.isClosed() {
 		t.Fatalf("client session closed unexpectedly: %v", cl.s.closeErrOf())
 	}
@@ -115,45 +53,11 @@ func TestLargeCatchup(t *testing.T) {
 	h, cl, sc, _ := connect(t, scfg, ccfg)
 	cc := cl.Conn()
 
-	prime := pattern(0, 4096)
-	if _, err := cc.Write(prime); err != nil {
-		t.Fatal(err)
-	}
-	readN(t, sc, len(prime))
-
+	assertDeliverBytes(t, cc, sc, pattern(0, 4096))
 	h.cut()
 
 	const big = 2 << 20
-	cdata := pattern(1, big)
-	sdata := pattern(2, big)
-
-	gotC := make(chan []byte, 1)
-	gotS := make(chan []byte, 1)
-	go func() { x, _ := readNErr(sc, big); gotC <- x }()
-	go func() { x, _ := readNErr(cc, big); gotS <- x }()
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() { defer wg.Done(); _, _ = cc.Write(cdata) }()
-	go func() { defer wg.Done(); _, _ = sc.Write(sdata) }()
-	wg.Wait()
-
-	select {
-	case x := <-gotC:
-		if !bytes.Equal(x, cdata) {
-			t.Fatal("large client->server catchup mismatch")
-		}
-	case <-time.After(30 * time.Second):
-		t.Fatal("deadlock: client->server catchup never completed")
-	}
-	select {
-	case x := <-gotS:
-		if !bytes.Equal(x, sdata) {
-			t.Fatal("large server->client catchup mismatch")
-		}
-	case <-time.After(30 * time.Second):
-		t.Fatal("deadlock: server->client catchup never completed")
-	}
+	assertBidiTransfer(t, cc, sc, pattern(1, big), pattern(2, big), 30*time.Second, nil)
 }
 
 // TestGraceTTLExpiry checks that a detached session is reaped after its grace
@@ -216,6 +120,7 @@ func TestGraceTTLExpiry(t *testing.T) {
 func TestPreAuthGraceTTLExpiry(t *testing.T) {
 	t.Parallel()
 	t.Run("unauthenticated_reaped_and_slot_reusable", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			scfg := ServerDefaults()
 			scfg.MaxSessions = 1
@@ -233,53 +138,27 @@ func TestPreAuthGraceTTLExpiry(t *testing.T) {
 			h.cut()
 			synctest.Wait()
 
-			// Advance virtual time past DefaultPreAuthGraceTTL (5s) plus the
-			// default reaper cadence (<= 15s total, far sooner than
-			// DefaultGraceTTL = 15m).
 			time.Sleep(2 * DefaultPreAuthGraceTTL)
 			synctest.Wait()
 
 			if got := h.m.SessionCount(); got != 0 {
 				t.Fatalf("SessionCount after pre-auth grace = %d, want 0", got)
 			}
-			_ = sc1.SetReadDeadline(time.Now().Add(time.Second))
-			var buf [16]byte
-			_, err := sc1.Read(buf[:])
-			if !errors.Is(err, ErrGraceExpired) {
-				t.Fatalf("read on reaped pre-auth session = %v, want ErrGraceExpired", err)
-			}
+			assertReadErr(t, sc1, time.Second, ErrGraceExpired)
 
 			cancel1()
 			_ = cl1.Close()
 
 			// The single MaxSessions=1 slot is now free for a new session.
 			h.setOffline(false)
-			cl2, err := NewClient(h.dial, ccfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			ctx2, cancel2 := context.WithCancel(context.Background())
-			go cl2.Run(ctx2)
-			t.Cleanup(func() {
-				cancel2()
-				_ = cl2.Close()
-			})
-			select {
-			case <-cl2.Ready():
-			case <-time.After(3 * time.Second):
-				t.Fatal("second client never became ready after pre-auth slot reap")
-			}
+			cl2, _, _ := startClient(t, h.dial, ccfg, false)
 			sc2 := h.serverConn(t, 3*time.Second)
-			if _, err := cl2.Conn().Write([]byte("fresh")); err != nil {
-				t.Fatalf("write on second session: %v", err)
-			}
-			if got := string(readN(t, sc2, len("fresh"))); got != "fresh" {
-				t.Fatalf("read on second session = %q, want %q", got, "fresh")
-			}
+			assertDeliver(t, cl2.Conn(), sc2, "fresh")
 		})
 	})
 
 	t.Run("authenticated_survives_past_pre_auth_window", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			scfg := ServerDefaults()
 
@@ -308,19 +187,13 @@ func TestPreAuthGraceTTLExpiry(t *testing.T) {
 				t.Fatalf("authenticated session not detached (closed=%v connected=%v)", sc.s.isClosed(), sc.s.isConnected())
 			}
 
-			// Bring the link back and confirm the session reattaches and flows.
 			h.setOffline(false)
 			if !waitFor(3*time.Second, func() bool {
 				return cl.Connected() && sc.s.isConnected()
 			}) {
 				t.Fatal("authenticated session did not reattach")
 			}
-			if _, err := cl.Conn().Write([]byte("resumed")); err != nil {
-				t.Fatalf("write after reattach: %v", err)
-			}
-			if got := string(readN(t, sc, len("resumed"))); got != "resumed" {
-				t.Fatalf("read after reattach = %q, want %q", got, "resumed")
-			}
+			assertDeliver(t, cl.Conn(), sc, "resumed")
 		})
 	})
 }
@@ -330,18 +203,6 @@ func TestPreAuthGraceTTLExpiry(t *testing.T) {
 // disconnect, BOTH client and server fill their outgoing replay buffers to
 // DisconnectBuf simultaneously; on reattach, both sides immediately replay
 // concurrently into peers whose MaxInbuf is smaller than DisconnectBuf.
-//
-// This is distinct from the existing single-direction backpressure tests:
-//   - TestIncomingBackpressureBounded: steady-state server→client only, no
-//     disconnect/reattach.
-//   - TestBackpressureKeepsSessionAlive: steady-state server→client silence
-//     past DeadTimeout, no disconnect/reattach.
-//   - TestWriteTriggeredProbeBackpressureNoFalseSever: incoming full on one
-//     side while writing a small outgoing probe payload, no disconnect/reattach
-//     and no full DisconnectBuf backlog on both sides.
-//
-// Neither side may deadlock on the peer's MaxInbuf backpressure, both payloads
-// must arrive byte-exact and in order, and no spurious sever may occur.
 func TestBidirectionalFullBacklogReplayNoDeadlock(t *testing.T) {
 	t.Parallel()
 
@@ -372,8 +233,7 @@ func TestBidirectionalFullBacklogReplayNoDeadlock(t *testing.T) {
 	clientGen0 := cl.s.genOf()
 	serverGen0 := sc.s.genOf()
 
-	// Force a disconnect window where reconnect dials fail and both sides are
-	// detached.
+	// Force a disconnect window where reconnect dials fail and both sides are detached.
 	h.setOffline(true)
 	h.cut()
 	if !waitFor(3*time.Second, func() bool {
@@ -390,32 +250,14 @@ func TestBidirectionalFullBacklogReplayNoDeadlock(t *testing.T) {
 
 	clientWriteDone := make(chan error, 1)
 	serverWriteDone := make(chan error, 1)
-	go func() {
-		_, err := cc.Write(clientPayload)
-		clientWriteDone <- err
-	}()
-	go func() {
-		_, err := sc.Write(serverPayload)
-		serverWriteDone <- err
-	}()
+	go func() { _, err := cc.Write(clientPayload); clientWriteDone <- err }()
+	go func() { _, err := sc.Write(serverPayload); serverWriteDone <- err }()
 
 	if !waitFor(3*time.Second, func() bool {
-		cl.s.mu.Lock()
-		cOut := cl.s.out.size()
-		cl.s.mu.Unlock()
-		sc.s.mu.Lock()
-		sOut := sc.s.out.size()
-		sc.s.mu.Unlock()
-		return cOut >= ccfg.DisconnectBuf && sOut >= scfg.DisconnectBuf
+		return snapSession(cl.s).outSize >= ccfg.DisconnectBuf && snapSession(sc.s).outSize >= scfg.DisconnectBuf
 	}) {
-		cl.s.mu.Lock()
-		cOut := cl.s.out.size()
-		cl.s.mu.Unlock()
-		sc.s.mu.Lock()
-		sOut := sc.s.out.size()
-		sc.s.mu.Unlock()
 		t.Fatalf("disconnect buffers did not reach cap: client=%d/%d server=%d/%d",
-			cOut, ccfg.DisconnectBuf, sOut, scfg.DisconnectBuf)
+			snapSession(cl.s).outSize, ccfg.DisconnectBuf, snapSession(sc.s).outSize, scfg.DisconnectBuf)
 	}
 	select {
 	case err := <-clientWriteDone:
@@ -438,25 +280,12 @@ func TestBidirectionalFullBacklogReplayNoDeadlock(t *testing.T) {
 	reattachServerGen := sc.s.genOf()
 	dialsAtReattach := h.dials.Load()
 
-	// Verify both sides actually hit MaxInbuf backpressure simultaneously on
-	// reattach before we start draining.
+	// Verify both sides actually hit MaxInbuf backpressure simultaneously on reattach.
 	if !waitFor(3*time.Second, func() bool {
-		cl.s.mu.Lock()
-		cInc := cl.s.inc.len()
-		cl.s.mu.Unlock()
-		sc.s.mu.Lock()
-		sInc := sc.s.inc.len()
-		sc.s.mu.Unlock()
-		return cInc >= ccfg.MaxInbuf && sInc >= scfg.MaxInbuf
+		return snapSession(cl.s).incLen >= ccfg.MaxInbuf && snapSession(sc.s).incLen >= scfg.MaxInbuf
 	}) {
-		cl.s.mu.Lock()
-		cInc := cl.s.inc.len()
-		cl.s.mu.Unlock()
-		sc.s.mu.Lock()
-		sInc := sc.s.inc.len()
-		sc.s.mu.Unlock()
 		t.Fatalf("mutual incoming backpressure not reached on reattach: clientInc=%d/%d serverInc=%d/%d",
-			cInc, ccfg.MaxInbuf, sInc, scfg.MaxInbuf)
+			snapSession(cl.s).incLen, ccfg.MaxInbuf, snapSession(sc.s).incLen, scfg.MaxInbuf)
 	}
 
 	// Drain both directions concurrently under a bounded deadline.
@@ -466,14 +295,8 @@ func TestBidirectionalFullBacklogReplayNoDeadlock(t *testing.T) {
 	}
 	clientReadDone := make(chan readRes, 1)
 	serverReadDone := make(chan readRes, 1)
-	go func() {
-		b, err := readNErr(cc, total)
-		clientReadDone <- readRes{b, err}
-	}()
-	go func() {
-		b, err := readNErr(sc, total)
-		serverReadDone <- readRes{b, err}
-	}()
+	go func() { b, err := readNErr(cc, total); clientReadDone <- readRes{b, err} }()
+	go func() { b, err := readNErr(sc, total); serverReadDone <- readRes{b, err} }()
 
 	deadline := time.NewTimer(5 * time.Second)
 	defer deadline.Stop()
@@ -510,8 +333,7 @@ func TestBidirectionalFullBacklogReplayNoDeadlock(t *testing.T) {
 			}
 			sDone = true
 		case <-deadline.C:
-			t.Fatalf("blocked writer never finished after reattach (clientDone=%v serverDone=%v)",
-				cDone, sDone)
+			t.Fatalf("blocked writer never finished after reattach (clientDone=%v serverDone=%v)", cDone, sDone)
 		}
 	}
 
@@ -540,25 +362,14 @@ func TestBidirectionalFullBacklogReplayNoDeadlock(t *testing.T) {
 		t.Fatalf("dials changed during replay/drain: %d -> %d (spurious reconnect)", dialsAtReattach, d)
 	}
 
-	// Both outgoing replay buffers must trim back to <= MaxBackup and incoming
-	// queues must be empty.
+	// Both outgoing replay buffers must trim back to <= MaxBackup and incoming queues must be empty.
 	if !waitFor(3*time.Second, func() bool {
-		cl.s.mu.Lock()
-		cOut, cInc := cl.s.out.size(), cl.s.inc.len()
-		cl.s.mu.Unlock()
-		sc.s.mu.Lock()
-		sOut, sInc := sc.s.out.size(), sc.s.inc.len()
-		sc.s.mu.Unlock()
-		return cOut <= ccfg.MaxBackup && sOut <= scfg.MaxBackup && cInc == 0 && sInc == 0
+		cs, ss := snapSession(cl.s), snapSession(sc.s)
+		return cs.outSize <= ccfg.MaxBackup && ss.outSize <= scfg.MaxBackup && cs.incLen == 0 && ss.incLen == 0
 	}) {
-		cl.s.mu.Lock()
-		cOut, cInc := cl.s.out.size(), cl.s.inc.len()
-		cl.s.mu.Unlock()
-		sc.s.mu.Lock()
-		sOut, sInc := sc.s.out.size(), sc.s.inc.len()
-		sc.s.mu.Unlock()
+		cs, ss := snapSession(cl.s), snapSession(sc.s)
 		t.Fatalf("buffers did not settle after drain: client(out=%d,inc=%d) server(out=%d,inc=%d)",
-			cOut, cInc, sOut, sInc)
+			cs.outSize, cs.incLen, ss.outSize, ss.incLen)
 	}
 }
 
@@ -567,22 +378,15 @@ func TestBidirectionalFullBacklogReplayNoDeadlock(t *testing.T) {
 // connected, including single-line sanitization and length truncation.
 func TestReconnectStateDiagnostics(t *testing.T) {
 	t.Parallel()
-	h := newHarness(t, ServerDefaults())
-
 	var dialFail atomic.Bool
 	longErr := errors.New("dial failed:\n\t" + strings.Repeat("x", 200))
-	dial := func() (net.Conn, error) {
-		if dialFail.Load() {
-			return nil, longErr
-		}
-		return h.dial()
-	}
 
-	var mu sync.Mutex
-	var states []ReconnectState
-	sawDialErr := make(chan struct{}, 1)
-	reattached := make(chan struct{}, 1)
-
+	var (
+		mu         sync.Mutex
+		states     []ReconnectState
+		sawDialErr = make(chan struct{}, 1)
+		reattached = make(chan struct{}, 1)
+	)
 	ccfg := ClientDefaults()
 	ccfg.Backoff = []time.Duration{15 * time.Millisecond}
 	ccfg.OnReconnect = func(st ReconnectState) {
@@ -603,27 +407,15 @@ func TestReconnectStateDiagnostics(t *testing.T) {
 		}
 	}
 
-	cl, err := NewClient(dial, ccfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- cl.Run(ctx) }()
-	defer func() {
-		cancel()
-		_ = cl.Close()
-		<-done
-	}()
+	h, _, _, _, _ := connectWithDial(t, ServerDefaults(), ccfg, func(h *harness) DialFunc {
+		return func() (net.Conn, error) {
+			if dialFail.Load() {
+				return nil, longErr
+			}
+			return h.dial()
+		}
+	})
 
-	select {
-	case <-cl.Ready():
-	case <-time.After(5 * time.Second):
-		t.Fatal("client never became ready")
-	}
-	_ = h.serverConn(t, 5*time.Second)
-
-	// No reconnect states should be emitted during initial OPEN.
 	mu.Lock()
 	if len(states) != 0 {
 		t.Fatalf("unexpected reconnect states during initial OPEN: %+v", states)
@@ -632,19 +424,10 @@ func TestReconnectStateDiagnostics(t *testing.T) {
 
 	dialFail.Store(true)
 	h.cut()
-
-	select {
-	case <-sawDialErr:
-	case <-time.After(5 * time.Second):
-		t.Fatal("never observed backoff with dial error")
-	}
+	waitSig(t, sawDialErr, 5*time.Second, "never observed backoff with dial error")
 
 	dialFail.Store(false)
-	select {
-	case <-reattached:
-	case <-time.After(5 * time.Second):
-		t.Fatal("never observed zero ReconnectState on reattach")
-	}
+	waitSig(t, reattached, 5*time.Second, "never observed zero ReconnectState on reattach")
 
 	mu.Lock()
 	got := append([]ReconnectState(nil), states...)
@@ -676,139 +459,67 @@ func TestReconnectStateDiagnostics(t *testing.T) {
 	}
 }
 
-// blockingWriteConn wraps a net.Conn so that once armed, Write blocks until
-// release is closed — deliberately ignoring Close(), simulating a transport
-// whose Write does not unblock promptly on Close (e.g. QUIC flow control
-// against a dead peer after a network switch).
-type blockingWriteConn struct {
-	net.Conn
-	armed        atomic.Bool
-	writeBlocked chan struct{}
-	blockedOnce  sync.Once
-	release      chan struct{}
-}
-
-func (c *blockingWriteConn) Write(p []byte) (int, error) {
-	if c.armed.Load() {
-		c.blockedOnce.Do(func() { close(c.writeBlocked) })
-		<-c.release
-		return 0, io.ErrClosedPipe
-	}
-	return c.Conn.Write(p)
-}
-
-func (c *blockingWriteConn) Close() error {
-	// Intentionally leave a blocked Write parked until release is closed;
-	// only unblock Read on the underlying pipe.
-	return c.Conn.Close()
-}
-
 // TestReattachNotBlockedByStalledPrevGenWrite verifies that a reattached gen-2
 // transport immediately delivers PONG and frameData end-to-end even while
 // gen-1's writeLoop is still blocked inside Write() on a dead transport.
 func TestReattachNotBlockedByStalledPrevGenWrite(t *testing.T) {
 	t.Parallel()
-	m := NewManager(ServerDefaults())
-	defer m.Close()
-
-	srvCh := make(chan *VirtualConn, 1)
-	go func() {
-		if vc, err := m.Accept(); err == nil {
-			srvCh <- vc
-		}
-	}()
-
 	release := make(chan struct{})
-	defer close(release)
+	t.Cleanup(func() { close(release) })
 
 	var (
-		mu       sync.Mutex
-		dialNum  int
-		gen1Srv  *blockingWriteConn
-		gen1Cli  net.Conn
-		gen2Done = make(chan struct{})
+		mu           sync.Mutex
+		dialNum      int
+		armed        atomic.Bool
+		blockedOnce  sync.Once
+		writeBlocked = make(chan struct{})
+		gen1Cli      net.Conn
+		gen2Done     = make(chan struct{})
 	)
-	dial := func() (net.Conn, error) {
-		cc, sc := net.Pipe()
-		mu.Lock()
-		dialNum++
-		n := dialNum
-		if n == 1 {
-			bw := &blockingWriteConn{
-				Conn:         sc,
-				writeBlocked: make(chan struct{}),
-				release:      release,
-			}
-			gen1Srv = bw
-			gen1Cli = cc
-			mu.Unlock()
-			go m.Serve(bw)
-			return cc, nil
-		}
-		if n == 2 {
-			close(gen2Done)
-		}
-		mu.Unlock()
-		go m.Serve(sc)
-		return cc, nil
-	}
-
 	ccfg := ClientDefaults()
 	ccfg.Backoff = []time.Duration{15 * time.Millisecond}
-	cl, err := NewClient(dial, ccfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	runDone := make(chan error, 1)
-	go func() { runDone <- cl.Run(ctx) }()
-	defer func() {
-		cancel()
-		_ = cl.Close()
-		<-runDone
-	}()
+	_, cl, srv, _, _ := connectWithDial(t, ServerDefaults(), ccfg, func(h *harness) DialFunc {
+		return func() (net.Conn, error) {
+			cc, sc := net.Pipe()
+			mu.Lock()
+			dialNum++
+			n := dialNum
+			if n == 1 {
+				gen1Cli = cc
+				mu.Unlock()
+				// Block Write indefinitely once armed, deliberately ignoring Close().
+				bw := &hookConn{
+					Conn: sc,
+					onWrite: func([]byte) (int, error, bool) {
+						if armed.Load() {
+							blockedOnce.Do(func() { close(writeBlocked) })
+							<-release
+							return 0, io.ErrClosedPipe, true
+						}
+						return 0, nil, false
+					},
+				}
+				go h.m.Serve(bw)
+				return cc, nil
+			}
+			if n == 2 {
+				close(gen2Done)
+			}
+			mu.Unlock()
+			go h.m.Serve(sc)
+			return cc, nil
+		}
+	})
 
-	select {
-	case <-cl.Ready():
-	case <-time.After(5 * time.Second):
-		t.Fatal("client never became ready")
-	}
-	var srv *VirtualConn
-	select {
-	case srv = <-srvCh:
-	case <-time.After(5 * time.Second):
-		t.Fatal("server never accepted session")
-	}
+	assertDeliver(t, srv, cl.Conn(), "before-")
 
-	// Confirm gen-1 is flowing normally first.
-	if _, err := srv.Write([]byte("before-")); err != nil {
-		t.Fatalf("srv initial write: %v", err)
-	}
-	if got := string(readN(t, cl.Conn(), len("before-"))); got != "before-" {
-		t.Fatalf("initial read = %q, want %q", got, "before-")
-	}
-
-	// Arm gen-1 server Write to block indefinitely (ignoring Close), then write
-	// from the server so gen-1's writeLoop enters Write() and parks there.
-	mu.Lock()
-	bw := gen1Srv
-	c1 := gen1Cli
-	mu.Unlock()
-	bw.armed.Store(true)
-
+	// Arm gen-1 server Write to block indefinitely, then write from the server.
+	armed.Store(true)
 	if _, err := srv.Write([]byte("during-stall-")); err != nil {
 		t.Fatalf("srv write while arming stall: %v", err)
 	}
-	select {
-	case <-bw.writeBlocked:
-	case <-time.After(5 * time.Second):
-		t.Fatal("gen-1 writeLoop never entered blocked Write")
-	}
+	waitSig(t, writeBlocked, 5*time.Second, "gen-1 writeLoop never entered blocked Write")
 
-	// Observe transport transitions so we wait until gen-2 has actually
-	// completed REATTACH (OnTransport(true) after detach) before calling
-	// SampleRTT, ensuring SampleRTT exercises gen-2 PING/PONG rather than
-	// racing reattach's own setRTT.
 	linkEv := make(chan bool, 8)
 	cl.OnTransport(func(up bool) {
 		select {
@@ -818,46 +529,39 @@ func TestReattachNotBlockedByStalledPrevGenWrite(t *testing.T) {
 	})
 	defer cl.OnTransport(nil)
 
-	// Cut client gen-1 so the client redials and reattaches on gen-2 while
-	// gen-1's server-side Write() is still blocked.
+	mu.Lock()
+	c1 := gen1Cli
+	mu.Unlock()
 	_ = c1.Close()
 
-	select {
-	case <-gen2Done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("client never dialed gen-2 transport")
-	}
+	waitSig(t, gen2Done, 5*time.Second, "client never dialed gen-2 transport")
 
-	// Wait for the detach (false) -> gen-2 reattach (true) transition.
-	reattached := false
+	// Wait for detach (false) -> gen-2 reattach (true).
 	deadline := time.After(5 * time.Second)
-	sawDown := false
-	for !reattached {
+	for sawDown := false; ; {
 		select {
 		case up := <-linkEv:
 			if !up {
 				sawDown = true
 			} else if sawDown {
-				reattached = true
+				goto reattached
 			}
 		case <-deadline:
 			t.Fatal("client never finished gen-2 reattach")
 		}
 	}
+reattached:
 
-	// Gen-2 must answer PING with PONG promptly without waiting on gen-1.
 	sampleCtx, sampleCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer sampleCancel()
 	if _, ok := cl.SampleRTT(sampleCtx); !ok {
 		t.Fatal("gen-2 SampleRTT (PING/PONG) blocked behind gen-1 Write")
 	}
 
-	// Gen-2 must also replay the in-flight bytes and deliver fresh frameData
-	// while gen-1's Write() is still blocked.
 	if _, err := srv.Write([]byte("after-reattach")); err != nil {
 		t.Fatalf("srv post-reattach write: %v", err)
 	}
-	want := "during-stall-after-reattach"
+	const want = "during-stall-after-reattach"
 	_ = cl.Conn().SetReadDeadline(time.Now().Add(3 * time.Second))
 	got := make([]byte, len(want))
 	if _, err := io.ReadFull(cl.Conn(), got); err != nil {
@@ -883,8 +587,7 @@ func TestClientRunTerminatesImmediatelyOnFatalDialError(t *testing.T) {
 	ccfg.Backoff = []time.Duration{5 * time.Millisecond}
 
 	cl, err := NewClient(func() (net.Conn, error) {
-		n := attempts.Add(1)
-		if n == 1 {
+		if attempts.Add(1) == 1 {
 			return nil, errors.New("transient dial error")
 		}
 		return nil, fatalErr
@@ -897,7 +600,6 @@ func TestClientRunTerminatesImmediatelyOnFatalDialError(t *testing.T) {
 	start := time.Now()
 	go func() { runErr <- cl.Run(context.Background()) }()
 
-	// Blocked reader must wake immediately once fatal dial error terminates Run.
 	readDone := make(chan error, 1)
 	go func() {
 		var buf [16]byte
@@ -937,6 +639,12 @@ func TestClientRunTerminatesImmediatelyOnFatalDialError(t *testing.T) {
 func TestFirstDetachHealthyTransportImmediateRedial(t *testing.T) {
 	t.Parallel()
 
+	quietBackoff := func(backoff ...time.Duration) Config {
+		cfg := quietClientConfig()
+		cfg.Backoff = backoff
+		return cfg
+	}
+
 	t.Run("healthy-with-frames-immediate-dial", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
@@ -947,10 +655,7 @@ func TestFirstDetachHealthyTransportImmediateRedial(t *testing.T) {
 				phasesMu sync.Mutex
 				phases   []string
 			)
-			cfg := ClientDefaults()
-			cfg.PingInterval = time.Hour
-			cfg.DeadTimeout = time.Hour
-			cfg.Backoff = []time.Duration{10 * time.Second, 20 * time.Second}
+			cfg := quietBackoff(10*time.Second, 20*time.Second)
 			cfg.OnReconnect = func(st ReconnectState) {
 				phasesMu.Lock()
 				phases = append(phases, st.Phase)
@@ -963,7 +668,7 @@ func TestFirstDetachHealthyTransportImmediateRedial(t *testing.T) {
 				}
 				return h.dial()
 			}, cfg)
-			h.confirmOpen() // delivers steady-state frameData -> healthy transport
+			h.confirmOpen()
 
 			cutAt := time.Now()
 			h.cut()
@@ -972,8 +677,7 @@ func TestFirstDetachHealthyTransportImmediateRedial(t *testing.T) {
 			if dialN.Load() != 2 {
 				t.Fatalf("dials = %d, want 2", dialN.Load())
 			}
-			elapsed := time.Unix(0, dial2At.Load()).Sub(cutAt)
-			if elapsed != 0 {
+			if elapsed := time.Unix(0, dial2At.Load()).Sub(cutAt); elapsed != 0 {
 				t.Fatalf("first redial after healthy detach delayed by %v, want 0s (Backoff[0]=10s)", elapsed)
 			}
 			phasesMu.Lock()
@@ -996,26 +700,16 @@ func TestFirstDetachHealthyTransportImmediateRedial(t *testing.T) {
 				dialN   atomic.Int32
 				dial2At atomic.Int64
 			)
-			cfg := ClientDefaults()
-			cfg.PingInterval = time.Hour
-			cfg.DeadTimeout = time.Hour
-			cfg.Backoff = []time.Duration{10 * time.Second}
-
 			h.start(func() (net.Conn, error) {
 				if dialN.Add(1) == 2 {
 					dial2At.Store(time.Now().UnixNano())
 				}
 				return h.dial()
-			}, cfg)
-			// Wait for initial OPEN frameOK (no steady-state frames exchanged).
-			if !waitFor(2*time.Second, func() bool {
-				_, openPending, _ := h.cl.s.connectedAndGen()
-				return !openPending
-			}) {
+			}, quietBackoff(10*time.Second))
+			if !waitFor(2*time.Second, func() bool { return !snapSession(h.cl.s).openPend }) {
 				t.Fatal("OPEN never confirmed")
 			}
 
-			// Stay idle for >= minHealthyTransportAge (1s) with zero steady-state frames.
 			time.Sleep(minHealthyTransportAge + 100*time.Millisecond)
 			cutAt := time.Now()
 			h.cut()
@@ -1024,8 +718,7 @@ func TestFirstDetachHealthyTransportImmediateRedial(t *testing.T) {
 			if dialN.Load() != 2 {
 				t.Fatalf("dials = %d, want 2", dialN.Load())
 			}
-			elapsed := time.Unix(0, dial2At.Load()).Sub(cutAt)
-			if elapsed != 0 {
+			if elapsed := time.Unix(0, dial2At.Load()).Sub(cutAt); elapsed != 0 {
 				t.Fatalf("first redial after idle >= 1s detach delayed by %v, want 0s", elapsed)
 			}
 			h.close()
@@ -1037,19 +730,12 @@ func TestFirstDetachHealthyTransportImmediateRedial(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			h := newSynctestHarness(t)
 			var dialN atomic.Int32
-			cfg := ClientDefaults()
-			cfg.PingInterval = time.Hour
-			cfg.DeadTimeout = time.Hour
-			cfg.Backoff = []time.Duration{10 * time.Second}
-
 			h.start(func() (net.Conn, error) {
 				dialN.Add(1)
 				return h.dial()
-			}, cfg)
+			}, quietBackoff(10*time.Second))
 			h.confirmOpen()
 
-			// Pre-populate hedgedCh as if a speculative hedged dial completed
-			// right as the active transport dropped.
 			hc, hs := net.Pipe()
 			h.track(hc)
 			h.serve(hs)
@@ -1082,11 +768,6 @@ func TestFirstDetachHealthyTransportImmediateRedial(t *testing.T) {
 				dial2At atomic.Int64
 				dial3At atomic.Int64
 			)
-			cfg := ClientDefaults()
-			cfg.PingInterval = time.Hour
-			cfg.DeadTimeout = time.Hour
-			cfg.Backoff = []time.Duration{3 * time.Second, 6 * time.Second}
-
 			h.start(func() (net.Conn, error) {
 				switch dialN.Add(1) {
 				case 1:
@@ -1100,15 +781,13 @@ func TestFirstDetachHealthyTransportImmediateRedial(t *testing.T) {
 				default:
 					return nil, errors.New("unexpected dial")
 				}
-			}, cfg)
+			}, quietBackoff(3*time.Second, 6*time.Second))
 			h.confirmOpen()
 
 			cutAt := time.Now()
 			h.cut()
 			synctest.Wait()
 
-			// Attempt 1 (dial #2) must fire immediately at 0ms and fail,
-			// entering Backoff[0] = 3s.
 			if got := dialN.Load(); got != 2 {
 				t.Fatalf("dials right after detach = %d, want 2", got)
 			}
@@ -1116,14 +795,12 @@ func TestFirstDetachHealthyTransportImmediateRedial(t *testing.T) {
 				t.Fatalf("Attempt 1 dial delay = %v, want 0s", d)
 			}
 
-			// After 2.9s, Attempt 2 (dial #3) must NOT have fired yet.
 			time.Sleep(2900 * time.Millisecond)
 			synctest.Wait()
 			if got := dialN.Load(); got != 2 {
 				t.Fatalf("dials before Backoff[0] elapsed = %d, want 2", got)
 			}
 
-			// After crossing 3s, Attempt 2 fires and succeeds.
 			time.Sleep(200 * time.Millisecond)
 			synctest.Wait()
 			if got := dialN.Load(); got != 3 {
@@ -1145,11 +822,6 @@ func TestFirstDetachHealthyTransportImmediateRedial(t *testing.T) {
 				dialAtMu sync.Mutex
 				dialAt   []time.Time
 			)
-			cfg := ClientDefaults()
-			cfg.PingInterval = time.Hour
-			cfg.DeadTimeout = time.Hour
-			cfg.Backoff = []time.Duration{2 * time.Second, 5 * time.Second}
-
 			h.start(func() (net.Conn, error) {
 				n := dialN.Add(1)
 				dialAtMu.Lock()
@@ -1160,22 +832,18 @@ func TestFirstDetachHealthyTransportImmediateRedial(t *testing.T) {
 					return nil, err
 				}
 				if n == 2 || n == 3 {
-					// Simulate a flapping transport that completes REATTACH
-					// (frameOK) and immediately dies in 10ms with 0 steady-state
-					// frames received.
 					go func(conn net.Conn) {
 						time.Sleep(10 * time.Millisecond)
 						_ = conn.Close()
 					}(c)
 				}
 				return c, nil
-			}, cfg)
+			}, quietBackoff(2*time.Second, 5*time.Second))
 			h.confirmOpen()
 
 			cutAt := time.Now()
 			h.cut()
 
-			// Wait for dial #4 to connect cleanly after both flaps back off.
 			if !waitFor(10*time.Second, func() bool {
 				return dialN.Load() >= 4 && h.cl.Connected()
 			}) {
@@ -1188,15 +856,12 @@ func TestFirstDetachHealthyTransportImmediateRedial(t *testing.T) {
 			if len(times) != 4 {
 				t.Fatalf("dial count = %d, want 4", len(times))
 			}
-			// Dial #2: immediate (0ms) after healthy transport #1 detached.
 			if d := times[1].Sub(cutAt); d != 0 {
 				t.Fatalf("dial #2 delay after healthy detach = %v, want 0s", d)
 			}
-			// Dial #3: transport #2 flapped after 10ms with 0 frames -> Backoff[0] (2s).
 			if gap1 := times[2].Sub(times[1]); gap1 < 2*time.Second || gap1 > 2100*time.Millisecond {
 				t.Fatalf("flap #1 gap (dial #2 -> #3) = %v, want ~2.01s (10ms + Backoff[0])", gap1)
 			}
-			// Dial #4: transport #3 flapped after 10ms with 0 frames -> Backoff[1] (5s).
 			if gap2 := times[3].Sub(times[2]); gap2 < 5*time.Second || gap2 > 5100*time.Millisecond {
 				t.Fatalf("flap #2 gap (dial #3 -> #4) = %v, want ~5.01s (10ms + Backoff[1])", gap2)
 			}

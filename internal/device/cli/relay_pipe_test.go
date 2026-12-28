@@ -17,25 +17,13 @@ import (
 	"time"
 )
 
-// exitFakeSSH returns a stand-in ssh that prints payload to stdout and exits 0
-// at once, regardless of its args. It models a short-lived `ssh -W` relay (or
-// `ssh <relay> diag`) whose remote side closes the stream immediately — the
-// shape that races the background reaper against the caller's drain.
-func exitFakeSSH(t *testing.T, payload string) []string {
+func fakeSSH(t *testing.T, mode string, params ...string) []string {
 	t.Helper()
-	return []string{testExe(t), dialCLITestHelperArg + "exit", payload, "--"}
+	cmd := append([]string{testExe(t), dialCLITestHelperArg + mode}, params...)
+	return append(cmd, "--")
 }
 
-// stderrFakeSSH returns a stand-in ssh that prints msg to stderr and exits 1 with
-// no stdout — the shape of a refused `ssh -W` (an unknown/offline/denied target),
-// whose only useful output is the server's own line.
-func stderrFakeSSH(t *testing.T, msg string) []string {
-	t.Helper()
-	return []string{testExe(t), dialCLITestHelperArg + "stderr", msg, "--"}
-}
-
-// drain bounds the read so a hang (a stream that never reaches EOF) fails the
-// test instead of blocking the whole package run.
+// drain bounds the read so a hang fails the test instead of blocking the run.
 func drain(t *testing.T, r io.Reader, d time.Duration) (string, error) {
 	t.Helper()
 	type res struct {
@@ -56,226 +44,172 @@ func drain(t *testing.T, r io.Reader, d time.Duration) (string, error) {
 	}
 }
 
-// TestDialRelaySurvivesEarlyChildExit pins the StdoutPipe + concurrent Wait
-// race: the `ssh -W` child writes its bytes and exits before the caller
-// drains, so a reaper that closes the read end (cmd.StdoutPipe's contract
-// forbids calling Wait before all reads complete) surfaces as
-// "read |0: file already closed" instead of the payload plus a clean EOF.
-func TestDialRelaySurvivesEarlyChildExit(t *testing.T) {
+// TestDialSurvivesEarlyChildExit pins the StdoutPipe + concurrent Wait race for
+// both `ssh -W` (DialRelay) and `ssh <relay> diag` (DialDiag).
+func TestDialSurvivesEarlyChildExit(t *testing.T) {
 	t.Parallel()
-	payload := "hello\nworld\n"
-	ssh := exitFakeSSH(t, payload)
-	cli := &Transport{sshCmd: ssh, relay: "relay", target: "gpu.tunn", port: "22"}
-	// A resume caller offers the stream without the banner peek, so DialRelay
-	// returns at once and every byte is drained here — the exact window the
-	// running client hits.
-	cli.SetResumeFallback(true)
+	for _, tc := range []struct {
+		name, payload string
+		dial          func(context.Context, *Transport) (io.ReadCloser, <-chan struct{}, error)
+	}{
+		{"relay", "hello\nworld\n", func(ctx context.Context, cli *Transport) (io.ReadCloser, <-chan struct{}, error) {
+			cli.SetResumeFallback(true) // skip banner peek so every byte is drained here
+			rw, err := cli.DialRelay(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			return rw, rw.(*relayPipe).waited, nil
+		}},
+		{"diag", "diag\nbytes\n", func(ctx context.Context, cli *Transport) (io.ReadCloser, <-chan struct{}, error) {
+			ds, err := cli.DialDiag(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			return ds, ds.(*diagProcess).waited, nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cli := &Transport{sshCmd: fakeSSH(t, "exit", tc.payload), relay: "relay", target: "gpu.tunn", port: "22"}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+			rc, waited, err := tc.dial(ctx, cli)
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			defer rc.Close()
 
-	rw, err := cli.DialRelay(ctx)
-	if err != nil {
-		t.Fatalf("DialRelay: %v", err)
-	}
-	defer rw.Close()
-
-	// Wait deterministically for the child to exit and background Wait to finish.
-	select {
-	case <-rw.(*relayPipe).waited:
-	case <-time.After(5 * time.Second):
-		t.Fatal("child process did not exit")
-	}
-
-	got, err := drain(t, rw, 5*time.Second)
-	if err != nil {
-		t.Fatalf("read after child exit: %v", err)
-	}
-	if got != payload {
-		t.Fatalf("read %q, want %q", got, payload)
+			select {
+			case <-waited:
+			case <-time.After(5 * time.Second):
+				t.Fatal("child process did not exit")
+			}
+			if got, err := drain(t, rc, 5*time.Second); err != nil || got != tc.payload {
+				t.Fatalf("read after child exit = (%q, %v), want %q", got, err, tc.payload)
+			}
+		})
 	}
 }
 
-// TestDialDiagSurvivesEarlyChildExit is the same pin for the `ssh <relay> diag`
-// session: the diag child exits before the caller reads, and the stream must
-// still deliver every byte and a clean EOF.
-func TestDialDiagSurvivesEarlyChildExit(t *testing.T) {
-	t.Parallel()
-	payload := "diag\nbytes\n"
-	ssh := exitFakeSSH(t, payload)
-	cli := &Transport{sshCmd: ssh, relay: "relay", target: "gpu.tunn", port: "22"}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	ds, err := cli.DialDiag(ctx)
-	if err != nil {
-		t.Fatalf("DialDiag: %v", err)
-	}
-	defer ds.Close()
-
-	select {
-	case <-ds.(*diagProcess).waited:
-	case <-time.After(5 * time.Second):
-		t.Fatal("diag child process did not exit")
-	}
-
-	got, err := drain(t, ds, 5*time.Second)
-	if err != nil {
-		t.Fatalf("read after child exit: %v", err)
-	}
-	if got != payload {
-		t.Fatalf("read %q, want %q", got, payload)
-	}
-}
-
-// TestDialRelaySurfacesStderrOnReadinessEOF pins that a refused `ssh -W` — the
-// child writes the relay's message to stderr and exits before its stdout ever
-// speaks — surfaces that message instead of a bare io.EOF, race-free against the
-// background reaper that copies stderr.
+// TestDialRelaySurfacesStderrOnReadinessEOF pins that a refused `ssh -W`
+// surfaces the relay's stderr line instead of a bare io.EOF.
 func TestDialRelaySurfacesStderrOnReadinessEOF(t *testing.T) {
 	t.Parallel()
-	msg := `tunn.sh: unknown node "gpu2" (did you mean "gpu-2"?)`
-	ssh := stderrFakeSSH(t, msg)
-	cli := &Transport{sshCmd: ssh, relay: "relay", target: "gpu2.tunn", port: "22"}
+	const msg = `tunn.sh: unknown node "gpu2" (did you mean "gpu-2"?)`
+	cli := &Transport{sshCmd: fakeSSH(t, "stderr", msg), relay: "relay", target: "gpu2.tunn", port: "22"}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	rw, err := cli.DialRelay(ctx)
-	if err == nil {
-		_ = rw.Close()
-		t.Fatal("DialRelay returned nil error; want the relay's stderr message")
-	}
-	if err.Error() != msg {
-		t.Fatalf("DialRelay error = %q, want the relay's stderr %q", err.Error(), msg)
-	}
 	if rw != nil {
+		_ = rw.Close()
 		t.Fatal("DialRelay returned a stream alongside an error")
-	}
-}
-
-func TestBaseArgsForOS(t *testing.T) {
-	t.Parallel()
-	cli := &Transport{relay: "tunn.sh:2222", proxyCmd: "tunn _ssh443 wss://tunn.sh"}
-
-	unixArgs := strings.Join(cli.baseArgsFor("linux", true, cli.proxyCmd), " ")
-	for _, want := range []string{
-		"ServerAliveInterval=15",
-		"ServerAliveCountMax=2",
-		"ControlMaster=auto",
-		"ControlPath=",
-		"ControlPersist=300",
-		"BatchMode=yes",
-		"ProxyCommand=tunn _ssh443 wss://tunn.sh",
-		"-p 2222",
-	} {
-		if !strings.Contains(unixArgs, want) {
-			t.Errorf("linux baseArgsFor missing %q: %s", want, unixArgs)
-		}
-	}
-
-	winArgs := strings.Join(cli.baseArgsFor("windows", true, cli.proxyCmd), " ")
-	for _, banned := range []string{"ControlMaster", "ControlPath", "ControlPersist"} {
-		if strings.Contains(winArgs, banned) {
-			t.Errorf("windows baseArgsFor must omit %q: %s", banned, winArgs)
-		}
-	}
-	for _, want := range []string{
-		"-T",
-		"ConnectTimeout=5",
-		"ServerAliveInterval=15",
-		"ServerAliveCountMax=2",
-		"BatchMode=yes",
-		"ProxyCommand=tunn _ssh443 wss://tunn.sh",
-		"-p 2222",
-	} {
-		if !strings.Contains(winArgs, want) {
-			t.Errorf("windows baseArgsFor missing %q: %s", want, winArgs)
-		}
-	}
-}
-
-// stallFakeSSH returns a stand-in ssh that optionally writes a line to stderr
-// and then sleeps without writing anything to stdout. ControlMaster probes
-// (`-O ...`) exit 0 at once so the test exercises a stalled `ssh -W` child.
-func stallFakeSSH(t *testing.T, stderrMsg string) []string {
-	t.Helper()
-	return []string{testExe(t), dialCLITestHelperArg + "stall", stderrMsg, "--"}
-}
-
-// TestDialRelayReadinessTimeoutWithoutPipeDeadline pins that DialRelay's
-// readiness wait unblocks promptly when a stalled `ssh -W` writes nothing to
-// stdout, even when os.Pipe().SetReadDeadline is a no-op (as on Windows).
-func TestDialRelayReadinessTimeoutWithoutPipeDeadline(t *testing.T) {
-	t.Parallel()
-	cli := &Transport{
-		sshCmd:           stallFakeSSH(t, ""),
-		relay:            "relay",
-		target:           "node-a.tunn",
-		port:             "22",
-		startTimeout:     100 * time.Millisecond,
-		skipPipeDeadline: true,
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	start := time.Now()
-	rw, err := cli.DialRelay(ctx)
-	elapsed := time.Since(start)
-	if rw != nil {
-		_ = rw.Close()
-		t.Fatal("DialRelay returned a stream on timeout")
-	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("DialRelay error = %v, want context.DeadlineExceeded", err)
-	}
-	if elapsed > 5*time.Second {
-		t.Fatalf("DialRelay took %s to time out, want well under stall duration", elapsed)
-	}
-}
-
-// TestDialRelayReadinessTimeoutSurfacesStderr pins that if a child writes a
-// diagnostic to stderr and then stalls, DialRelay still surfaces that stderr
-// line when the readiness timeout fires.
-func TestDialRelayReadinessTimeoutSurfacesStderr(t *testing.T) {
-	t.Parallel()
-	const msg = "relay: target node-b offline"
-	cli := &Transport{
-		sshCmd:           stallFakeSSH(t, msg),
-		relay:            "relay",
-		target:           "node-b.tunn",
-		port:             "22",
-		startTimeout:     150 * time.Millisecond,
-		skipPipeDeadline: true,
-		stderrSeen:       make(chan struct{}),
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	rw, err := cli.DialRelay(ctx)
-	if rw != nil {
-		_ = rw.Close()
-		t.Fatal("DialRelay returned a stream on timeout")
 	}
 	if err == nil || err.Error() != msg {
 		t.Fatalf("DialRelay error = %v, want %q", err, msg)
 	}
 }
 
+func assertArgsFlags(t *testing.T, label, joined string, want, banned []string) {
+	t.Helper()
+	for _, w := range want {
+		if !strings.Contains(joined, w) {
+			t.Errorf("%s missing %q: %s", label, w, joined)
+		}
+	}
+	for _, b := range banned {
+		if strings.Contains(joined, b) {
+			t.Errorf("%s must omit %q: %s", label, b, joined)
+		}
+	}
+}
+
+func TestBaseArgsForOS(t *testing.T) {
+	t.Parallel()
+	cli := &Transport{relay: "tunn.sh:2222", proxyCmd: "tunn _ssh443 wss://tunn.sh"}
+	common := []string{"-T", "ConnectTimeout=5", "ServerAliveInterval=15", "ServerAliveCountMax=2", "BatchMode=yes", "ProxyCommand=" + cli.proxyCmd, "-p 2222"}
+	for _, tc := range []struct {
+		goos         string
+		want, banned []string
+	}{
+		{"linux", append(common, "ControlMaster=auto", "ControlPath=", "ControlPersist=300"), nil},
+		{"windows", common, []string{"ControlMaster", "ControlPath", "ControlPersist"}},
+	} {
+		assertArgsFlags(t, tc.goos+" baseArgsFor", strings.Join(cli.baseArgsFor(tc.goos, true, cli.proxyCmd), " "), tc.want, tc.banned)
+	}
+}
+
+func TestControlMasterArgsFor(t *testing.T) {
+	t.Setenv("TUNN_RUNTIME", t.TempDir())
+	unixWant := []string{"-T", "ConnectTimeout=5", "ControlMaster=auto", "ControlPath=" + ControlSocketPath(), "ControlPersist=300", "BatchMode=yes", "-p 2222"}
+	for _, tc := range []struct {
+		goos, relay  string
+		want, banned []string
+	}{
+		{"linux", "relay.example:2222", unixWant, nil},
+		{"darwin", "relay.example:2222", unixWant, nil},
+		{"linux", "tunn.sh:22", nil, []string{"-p "}},
+		{"darwin", "tunn.sh:22", nil, []string{"-p "}},
+		{"windows", "relay.example:2222", []string{"-T", "ConnectTimeout=5", "BatchMode=yes", "-p 2222"}, []string{"ControlMaster", "ControlPath", "ControlPersist"}},
+	} {
+		assertArgsFlags(t, tc.goos+" ControlMasterArgsFor("+tc.relay+")", strings.Join(ControlMasterArgsFor(tc.goos, tc.relay), " "), tc.want, tc.banned)
+	}
+}
+
+// TestDialRelayReadinessTimeout pins readiness timeout fallback when
+// os.Pipe().SetReadDeadline is unsupported (as on Windows), returning
+// context.DeadlineExceeded when silent or the child's stderr diagnostic.
+func TestDialRelayReadinessTimeout(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, target, stderrMsg string
+		startTimeout            time.Duration
+		waitStderr              bool
+	}{
+		{"without_pipe_deadline", "node-a.tunn", "", 100 * time.Millisecond, false},
+		{"surfaces_stderr", "node-b.tunn", "relay: target node-b offline", 150 * time.Millisecond, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cli := &Transport{
+				sshCmd: fakeSSH(t, "stall", tc.stderrMsg), relay: "relay", target: tc.target, port: "22",
+				startTimeout: tc.startTimeout, skipPipeDeadline: true,
+			}
+			if tc.waitStderr {
+				cli.stderrSeen = make(chan struct{})
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			start := time.Now()
+			rw, err := cli.DialRelay(ctx)
+			elapsed := time.Since(start)
+			if rw != nil {
+				_ = rw.Close()
+				t.Fatal("DialRelay returned a stream on timeout")
+			}
+			if tc.stderrMsg != "" {
+				if err == nil || err.Error() != tc.stderrMsg {
+					t.Fatalf("DialRelay error = %v, want %q", err, tc.stderrMsg)
+				}
+			} else if !errors.Is(err, context.DeadlineExceeded) || elapsed > 5*time.Second {
+				t.Fatalf("DialRelay = (%v, %s), want DeadlineExceeded promptly", err, elapsed)
+			}
+		})
+	}
+}
+
 // TestSubprocessEnvStripsPosixFDState pins that DialRelay, startSignalUpstream,
-// signalClient.launch, and runner.syncCmd strip Win32-OpenSSH's internal
-// *_POSIX_FD_STATE environment variable before spawning child processes.
+// signalClient.launch, and syncCmd strip Win32-OpenSSH's *_POSIX_FD_STATE var.
 func TestSubprocessEnvStripsPosixFDState(t *testing.T) {
-	const fdKey = "CAFEBABE1234_POSIX_FD_STATE"
-	const keepKey = "TUNN_TEST_PRESERVE_VAR"
+	const fdKey, keepKey = "CAFEBABE1234_POSIX_FD_STATE", "TUNN_TEST_PRESERVE_VAR"
 	t.Setenv(fdKey, "01020304")
 	t.Setenv(keepKey, "ok")
 
 	dir := t.TempDir()
-	assertEnvDump := func(t *testing.T, label, outPath string) {
+	assertEnvDump := func(label, outPath string) {
 		t.Helper()
 		b, err := os.ReadFile(outPath)
 		if err != nil {
@@ -292,76 +226,59 @@ func TestSubprocessEnvStripsPosixFDState(t *testing.T) {
 
 	// 1. DialRelay
 	relayDump := filepath.Join(dir, "relay.env")
-	cli := &Transport{
-		sshCmd: []string{testExe(t), dialCLITestHelperArg + "env-dump", relayDump, "SSH-2.0-test\n", "--"},
-		relay:  "relay",
-		target: "node-a.tunn",
-		port:   "22",
-	}
+	cli := &Transport{sshCmd: fakeSSH(t, "env-dump", relayDump, "SSH-2.0-test\n"), relay: "relay", target: "node-a.tunn", port: "22"}
 	rw, err := cli.DialRelay(context.Background())
 	if err != nil {
 		t.Fatalf("DialRelay: %v", err)
 	}
 	_ = rw.Close()
-	assertEnvDump(t, "DialRelay", relayDump)
+	assertEnvDump("DialRelay", relayDump)
 
 	// 2. startSignalUpstream
 	sigDump := filepath.Join(dir, "signal_up.env")
 	cmd, up, err := startSignalUpstream(context.Background(), SignalProxyConfig{
-		Relay:         "relay",
-		SSH:           []string{testExe(t), dialCLITestHelperArg + "env-dump", sigDump, "", "--"},
-		disableSSH443: true,
+		Relay: "relay", SSH: fakeSSH(t, "env-dump", sigDump, ""), disableSSH443: true,
 	})
 	if err != nil {
 		t.Fatalf("startSignalUpstream: %v", err)
 	}
 	_ = cmd.Wait()
 	_ = up.Close()
-	assertEnvDump(t, "startSignalUpstream", sigDump)
+	assertEnvDump("startSignalUpstream", sigDump)
 
 	// 3. signalClient.launch
-	launchDump := filepath.Join(dir, "launch.env")
-	launchDone := filepath.Join(dir, "launch.done")
+	launchDump, launchDone := filepath.Join(dir, "launch.env"), filepath.Join(dir, "launch.done")
 	t.Setenv(dialCLITestHelperEnv, "launch-env-dump")
 	t.Setenv(dialCLITestDumpPath, launchDump)
 	t.Setenv(dialCLITestDonePath, launchDone)
 	exe := testExe(t)
-	sc := signalClient{
-		execFn: func() (string, error) { return exe, nil },
-	}
-	if err := sc.launch("relay", filepath.Join(dir, "test.sock")); err != nil {
+	if err := (signalClient{execFn: func() (string, error) { return exe, nil }}).launch("relay", filepath.Join(dir, "test.sock")); err != nil {
 		t.Fatalf("signalClient.launch: %v", err)
 	}
 	eventually(t, 5*time.Second, "signalClient.launch child finished", func() bool {
 		_, err := os.Stat(launchDone)
 		return err == nil
 	})
-	assertEnvDump(t, "signalClient.launch", launchDump)
+	assertEnvDump("signalClient.launch", launchDump)
 
 	// 4. syncCmd (used by SpawnSync)
-	scmd := syncCmd("/usr/local/bin/tunn", "relay", dir, dir)
 	var sawKeep bool
-	for _, entry := range scmd.Env {
+	for _, entry := range syncCmd("/usr/local/bin/tunn", "relay", dir, dir).Env {
 		k, v, _ := strings.Cut(entry, "=")
 		if strings.EqualFold(k, fdKey) {
 			t.Fatalf("syncCmd leaked %q", entry)
 		}
-		if k == keepKey && v == "ok" {
-			sawKeep = true
-		}
+		sawKeep = sawKeep || (k == keepKey && v == "ok")
 	}
 	if !sawKeep {
 		t.Fatalf("syncCmd dropped %s", keepKey)
 	}
 }
 
-// recordControlMasterFakeSSH returns a stand-in ssh that records each invocation's
-// argv to a log file, exits with checkExit on `-O check`, exits 0 on `-O exit`,
-// and prints an SSH banner and exits 0 for `-W` relay dials.
 func recordControlMasterFakeSSH(t *testing.T, checkExit int) ([]string, string) {
 	t.Helper()
 	logPath := filepath.Join(t.TempDir(), "argv.log")
-	return []string{testExe(t), dialCLITestHelperArg + "controlmaster", logPath, strconv.Itoa(checkExit), "--"}, logPath
+	return fakeSSH(t, "controlmaster", logPath, strconv.Itoa(checkExit)), logPath
 }
 
 func readArgvLog(t *testing.T, logPath string) []string {
@@ -370,137 +287,108 @@ func readArgvLog(t *testing.T, logPath string) []string {
 	if err != nil {
 		t.Fatalf("read argv log: %v", err)
 	}
-	raw := strings.TrimSpace(string(b))
-	if raw == "" {
-		return nil
+	if raw := strings.TrimSpace(string(b)); raw != "" {
+		return strings.Split(raw, "\n")
 	}
-	return strings.Split(raw, "\n")
+	return nil
 }
 
-// TestDialRelayControlMasterDeadSocketCleaned pins that when `ssh -O check`
-// reports a dead ControlMaster socket, DialRelay retires it with `ssh -O stop`
-// (never `-O exit`) on the exact same ControlPath before starting `ssh -W`.
-func TestDialRelayControlMasterDeadSocketCleaned(t *testing.T) {
+// TestDialRelayControlMasterCheck pins `ssh -O check` handling on Unix: a dead
+// socket is retired with `ssh -O stop` (never `-O exit`) on the same ControlPath
+// before `ssh -W`, while a live socket proceeds straight to `ssh -W`.
+func TestDialRelayControlMasterCheck(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("ControlMaster is not used on Windows; see TestEnsureControlMasterSkipsWindows")
 	}
 	t.Parallel()
-	ssh, logPath := recordControlMasterFakeSSH(t, 1)
-	cli := &Transport{sshCmd: ssh, relay: "tunn.sh:2222", target: "gpu.tunn", port: "22"}
+	for _, tc := range []struct {
+		name, relay, wantPort string
+		checkExit             int
+		wantOps, forbidOps    []string
+	}{
+		{"dead_socket_cleaned", "tunn.sh:2222", "-p 2222", 1, []string{"-O check", "-O stop", "-W"}, []string{"-O exit"}},
+		{"live_socket_untouched", "relay", "", 0, []string{"-O check", "-W"}, []string{"-O stop", "-O exit"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ssh, logPath := recordControlMasterFakeSSH(t, tc.checkExit)
+			cli := &Transport{sshCmd: ssh, relay: tc.relay, target: "gpu.tunn", port: "22"}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+			rw, err := cli.DialRelay(ctx)
+			if err != nil {
+				t.Fatalf("DialRelay: %v", err)
+			}
+			_ = rw.Close()
 
-	rw, err := cli.DialRelay(ctx)
-	if err != nil {
-		t.Fatalf("DialRelay: %v", err)
-	}
-	_ = rw.Close()
-
-	lines := readArgvLog(t, logPath)
-	if len(lines) != 3 {
-		t.Fatalf("got %d ssh invocations (%q), want 3 (-O check, -O stop, -W)", len(lines), lines)
-	}
-	wantCtrl := "ControlPath=" + cli.controlPath()
-	for i, op := range []string{"-O check", "-O stop"} {
-		if !strings.Contains(lines[i], op) {
-			t.Errorf("invocation %d = %q, want %q", i, lines[i], op)
-		}
-		if strings.Contains(lines[i], "-O exit") {
-			t.Errorf("invocation %d unexpectedly ran -O exit: %q", i, lines[i])
-		}
-		if !strings.Contains(lines[i], wantCtrl) {
-			t.Errorf("invocation %d = %q, want %q", i, lines[i], wantCtrl)
-		}
-		if !strings.Contains(lines[i], "-p 2222") {
-			t.Errorf("invocation %d = %q, want -p 2222", i, lines[i])
-		}
-	}
-	if !strings.Contains(lines[2], "-W") {
-		t.Errorf("invocation 2 = %q, want -W relay dial", lines[2])
+			lines := readArgvLog(t, logPath)
+			if len(lines) != len(tc.wantOps) {
+				t.Fatalf("got %d ssh invocations (%q), want %d (%v)", len(lines), lines, len(tc.wantOps), tc.wantOps)
+			}
+			wantCtrl := "ControlPath=" + cli.controlPath()
+			for i, op := range tc.wantOps {
+				want := []string{op}
+				if op != "-W" {
+					want = append(want, wantCtrl)
+					if tc.wantPort != "" {
+						want = append(want, tc.wantPort)
+					}
+				}
+				assertArgsFlags(t, "invocation "+strconv.Itoa(i), lines[i], want, tc.forbidOps)
+			}
+		})
 	}
 }
 
-// TestDialRelayReadinessTimeoutStopsControlMaster verifies that when `ssh -W`
-// hits readiness timeout, DialRelay automatically issues `ssh -O stop` on the
-// shared ControlPath so a zombie master cannot trap subsequent callers.
+// TestDialRelayReadinessTimeoutStopsControlMaster verifies that readiness
+// timeout issues `ssh -O stop` (never `-O exit`) on the shared ControlPath,
+// even when the caller context is already expired or canceled.
 func TestDialRelayReadinessTimeoutStopsControlMaster(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("ControlMaster is not used on Windows; see TestEnsureControlMasterSkipsWindows")
 	}
 	t.Parallel()
 	logPath := filepath.Join(t.TempDir(), "argv.log")
-	ssh := []string{testExe(t), dialCLITestHelperArg + "controlmaster-stall", logPath, "--"}
 	cli := &Transport{
-		sshCmd:       ssh,
-		relay:        "tunn.sh:2222",
-		target:       "gpu.tunn",
-		port:         "22",
-		startTimeout: 100 * time.Millisecond,
+		sshCmd: fakeSSH(t, "controlmaster-stall", logPath), relay: "tunn.sh:2222",
+		target: "gpu.tunn", port: "22", startTimeout: 100 * time.Millisecond,
 	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	rw, err := cli.DialRelay(ctx)
-	if rw != nil {
-		_ = rw.Close()
-		t.Fatal("DialRelay returned a stream on readiness timeout")
-	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("DialRelay error = %v, want context.DeadlineExceeded", err)
+	if rw, err := cli.DialRelay(ctx); rw != nil || !errors.Is(err, context.DeadlineExceeded) {
+		if rw != nil {
+			_ = rw.Close()
+		}
+		t.Fatalf("DialRelay = (%v, %v), want (nil, context.DeadlineExceeded)", rw, err)
 	}
 
 	lines := readArgvLog(t, logPath)
 	if len(lines) != 3 {
 		t.Fatalf("got %d ssh invocations (%q), want 3 (-O check, -W, -O stop)", len(lines), lines)
 	}
-	wantCtrl := "ControlPath=" + cli.controlPath()
-	if !strings.Contains(lines[0], "-O check") {
-		t.Errorf("invocation 0 = %q, want -O check", lines[0])
-	}
-	if !strings.Contains(lines[1], "-W") {
-		t.Errorf("invocation 1 = %q, want -W", lines[1])
-	}
-	if !strings.Contains(lines[2], "-O stop") || !strings.Contains(lines[2], wantCtrl) || !strings.Contains(lines[2], "-p 2222") {
-		t.Errorf("invocation 2 = %q, want -O stop with %s and -p 2222", lines[2], wantCtrl)
-	}
-	for i, line := range lines {
-		if strings.Contains(line, "-O exit") {
-			t.Errorf("invocation %d unexpectedly ran -O exit: %q", i, line)
-		}
-	}
+	assertArgsFlags(t, "invocation 0", lines[0], []string{"-O check"}, []string{"-O exit"})
+	assertArgsFlags(t, "invocation 1", lines[1], []string{"-W"}, []string{"-O exit"})
+	assertArgsFlags(t, "invocation 2", lines[2], []string{"-O stop", "ControlPath=" + cli.controlPath(), "-p 2222"}, []string{"-O exit"})
 
-	// Verify stopControlMaster still runs `-O stop` when the caller context is
-	// already expired or canceled (e.g. concurrent with readiness timeout).
 	for _, tc := range []struct {
 		name string
 		ctx  func() (context.Context, context.CancelFunc)
 	}{
-		{
-			name: "expired_deadline",
-			ctx: func() (context.Context, context.CancelFunc) {
-				return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-			},
-		},
-		{
-			name: "canceled",
-			ctx: func() (context.Context, context.CancelFunc) {
-				c, cancel := context.WithCancel(context.Background())
-				cancel()
-				return c, cancel
-			},
-		},
+		{"expired_deadline", func() (context.Context, context.CancelFunc) {
+			return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		}},
+		{"canceled", func() (context.Context, context.CancelFunc) {
+			c, cancel := context.WithCancel(context.Background())
+			cancel()
+			return c, cancel
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			stopLog := filepath.Join(t.TempDir(), "stop-argv.log")
-			stopCLI := &Transport{
-				sshCmd: []string{testExe(t), dialCLITestHelperArg + "controlmaster-stall", stopLog, "--"},
-				relay:  "tunn.sh:2222",
-				target: "gpu.tunn",
-				port:   "22",
-			}
+			stopCLI := &Transport{sshCmd: fakeSSH(t, "controlmaster-stall", stopLog), relay: "tunn.sh:2222", target: "gpu.tunn", port: "22"}
 			expCtx, expCancel := tc.ctx()
 			defer expCancel()
 			stopCLI.stopControlMaster(expCtx)
@@ -509,65 +397,20 @@ func TestDialRelayReadinessTimeoutStopsControlMaster(t *testing.T) {
 			if len(stopLines) != 1 {
 				t.Fatalf("got %d ssh invocations (%q), want 1 (-O stop)", len(stopLines), stopLines)
 			}
-			if !strings.Contains(stopLines[0], "-O stop") || !strings.Contains(stopLines[0], "ControlPath="+stopCLI.controlPath()) || !strings.Contains(stopLines[0], "-p 2222") {
-				t.Errorf("invocation 0 = %q, want -O stop with ControlPath and -p 2222", stopLines[0])
-			}
-			if strings.Contains(stopLines[0], "-O exit") {
-				t.Errorf("unexpected -O exit in %q", stopLines[0])
-			}
+			assertArgsFlags(t, "stop", stopLines[0], []string{"-O stop", "ControlPath=" + stopCLI.controlPath(), "-p 2222"}, []string{"-O exit"})
 		})
 	}
 }
 
-// TestDialRelayControlMasterLiveSocketUntouched pins that when `ssh -O check`
-// succeeds, DialRelay does not invoke `ssh -O exit` and proceeds straight to
-// `ssh -W`.
-func TestDialRelayControlMasterLiveSocketUntouched(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("ControlMaster is not used on Windows; see TestEnsureControlMasterSkipsWindows")
-	}
-	t.Parallel()
-	ssh, logPath := recordControlMasterFakeSSH(t, 0)
-	cli := &Transport{sshCmd: ssh, relay: "relay", target: "gpu.tunn", port: "22"}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	rw, err := cli.DialRelay(ctx)
-	if err != nil {
-		t.Fatalf("DialRelay: %v", err)
-	}
-	_ = rw.Close()
-
-	lines := readArgvLog(t, logPath)
-	if len(lines) != 2 {
-		t.Fatalf("got %d ssh invocations (%q), want 2 (-O check, -W)", len(lines), lines)
-	}
-	if !strings.Contains(lines[0], "-O check") || !strings.Contains(lines[0], "ControlPath=") {
-		t.Errorf("invocation 0 = %q, want -O check with ControlPath=", lines[0])
-	}
-	for i, line := range lines {
-		if strings.Contains(line, "-O stop") || strings.Contains(line, "-O exit") {
-			t.Errorf("invocation %d unexpectedly ran -O stop/exit on a live socket: %q", i, line)
-		}
-	}
-	if !strings.Contains(lines[1], "-W") {
-		t.Errorf("invocation 1 = %q, want -W relay dial", lines[1])
-	}
-}
-
-// TestEnsureControlMasterSkipsWindows pins that Windows (where Win32-OpenSSH
-// has no ControlMaster support) spawns no probe process at all.
+// TestEnsureControlMasterSkipsWindows pins that Windows spawns no probe process.
 func TestEnsureControlMasterSkipsWindows(t *testing.T) {
 	t.Parallel()
 	ssh, logPath := recordControlMasterFakeSSH(t, 1)
 	cli := &Transport{sshCmd: ssh, relay: "relay", target: "gpu.tunn", port: "22"}
-
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	cli.ensureControlMasterFor("windows", ctx)
-
 	if b, err := os.ReadFile(logPath); err == nil {
 		t.Fatalf("windows ensureControlMasterFor spawned ssh: %q", string(b))
 	} else if !os.IsNotExist(err) {
@@ -575,20 +418,15 @@ func TestEnsureControlMasterSkipsWindows(t *testing.T) {
 	}
 }
 
-// TestSSHArgOrder: -W is an ssh flag and must precede the relay host (BSD/macOS
-// getopt stops parsing flags at the host), whereas the punch remote command
-// must follow the host.
+// TestSSHArgOrder verifies -W precedes the relay host (BSD/macOS getopt stops at host).
 func TestSSHArgOrder(t *testing.T) {
 	t.Parallel()
-	c := &Transport{relay: "tunn.sh:2222", target: "gpu.tunn", port: "22"}
-
-	rel := c.relayArgs("")
+	rel := (&Transport{relay: "tunn.sh:2222", target: "gpu.tunn", port: "22"}).relayArgs("")
 	wIdx, hostIdx := -1, -1
 	for i, a := range rel {
 		if a == "-W" {
 			wIdx = i
-		}
-		if a == "tunn.sh" {
+		} else if a == "tunn.sh" {
 			hostIdx = i
 		}
 	}
@@ -597,28 +435,23 @@ func TestSSHArgOrder(t *testing.T) {
 	}
 }
 
-// TestControlPathFitsSunPathWithLongTMPDIR verifies that a macOS-length TMPDIR
-// (/var/folders/.../T/) does not push the ControlMaster socket path past the
-// 104-byte Unix domain socket limit once ssh expands %C (40 chars) and appends
-// its temporary bind suffix (~17 chars).
+// TestControlPathFitsSunPathWithLongTMPDIR verifies a macOS-length TMPDIR keeps
+// the expanded ControlMaster socket path under the 104-byte sun_path limit.
 func TestControlPathFitsSunPathWithLongTMPDIR(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("ControlMaster is not used on Windows; see TestEnsureControlMasterSkipsWindows")
 	}
 	t.Setenv("TMPDIR", "/var/folders/ab/cdef0123456789abcdefghijklmnop/T/")
-	c := &Transport{}
-	got := c.controlPath()
+	got := (&Transport{}).controlPath()
 	// Replace "%C" (2 bytes) with a 40-char SHA1 hex + 17-char OpenSSH temp suffix.
-	expandedLen := len(got) - 2 + 40 + 17
-	if expandedLen >= 104 {
+	if expandedLen := len(got) - 2 + 40 + 17; expandedLen >= 104 {
 		t.Fatalf("controlPath %q expands to %d bytes (>= 104-byte macOS sun_path limit)", got, expandedLen)
 	}
 }
 
 // TestRetireStalePoolResetsControlMasterEvenWhenModeUnchanged pins that
-// RetireStalePool always sets resetControlMaster = true so a Wi-Fi A (:22) ->
-// Wi-Fi B (:22) roam retires the pre-roam ControlMaster with `ssh -O stop`
-// on the next DialRelay even when the proxy mode is unchanged.
+// RetireStalePool forces `ssh -O stop` on the next DialRelay even when the
+// proxy mode is unchanged across a roam.
 func TestRetireStalePoolResetsControlMasterEvenWhenModeUnchanged(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("ControlMaster is not used on Windows; see TestEnsureControlMasterSkipsWindows")
@@ -627,26 +460,20 @@ func TestRetireStalePoolResetsControlMasterEvenWhenModeUnchanged(t *testing.T) {
 	t.Setenv(dialSSH443URLEnv, "wss://tunn.sh:443")
 
 	ssh, logPath := recordControlMasterFakeSSH(t, 0)
-	cli := NewTransport(TransportConfig{
-		Relay:  "tunn.sh",
-		Target: "gpu.tunn",
-		Port:   "22",
-		SSH:    ssh,
-	})
-
+	cli := NewTransport(TransportConfig{Relay: "tunn.sh", Target: "gpu.tunn", Port: "22", SSH: ssh})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	// 1. Initial DialRelay: normal `-O check`, then `-W` (no `-O exit`).
-	rw, err := cli.DialRelay(ctx)
-	if err != nil {
-		t.Fatalf("initial DialRelay: %v", err)
+	dialOnce := func(label string) {
+		t.Helper()
+		rw, err := cli.DialRelay(ctx)
+		if err != nil {
+			t.Fatalf("%s DialRelay: %v", label, err)
+		}
+		_ = rw.Close()
 	}
-	_ = rw.Close()
 
-	// 2. Network roam where :22 stays reachable: RetireStalePool must still
-	// force a ControlMaster reset so `ssh -W` does not attach to a half-open
-	// pre-roam master socket.
+	dialOnce("initial")
 	cli.RetireStalePool(time.Now())
 	cli.proxyMu.Lock()
 	wantReset := cli.resetControlMaster
@@ -654,32 +481,14 @@ func TestRetireStalePoolResetsControlMasterEvenWhenModeUnchanged(t *testing.T) {
 	if !wantReset {
 		t.Fatal("RetireStalePool did not set resetControlMaster = true")
 	}
-
-	rw, err = cli.DialRelay(ctx)
-	if err != nil {
-		t.Fatalf("post-roam DialRelay: %v", err)
-	}
-	_ = rw.Close()
-
-	// 3. Subsequent DialRelay without another roam: back to `-O check`, `-W`.
-	rw, err = cli.DialRelay(ctx)
-	if err != nil {
-		t.Fatalf("steady DialRelay: %v", err)
-	}
-	_ = rw.Close()
+	dialOnce("post-roam")
+	dialOnce("steady")
 
 	lines := readArgvLog(t, logPath)
-	// Expected sequence:
-	//   0: -O check
-	//   1: -W
-	//   2: -O stop  (forced reset after RetireStalePool, skipping -O check)
-	//   3: -W
-	//   4: -O check
-	//   5: -W
-	if len(lines) != 6 {
-		t.Fatalf("got %d ssh invocations (%q), want 6 (-O check, -W, -O stop, -W, -O check, -W)", len(lines), lines)
-	}
 	wantOps := []string{"-O check", "-W", "-O stop", "-W", "-O check", "-W"}
+	if len(lines) != len(wantOps) {
+		t.Fatalf("got %d ssh invocations (%q), want %d (%v)", len(lines), lines, len(wantOps), wantOps)
+	}
 	for i, op := range wantOps {
 		if !strings.Contains(lines[i], op) {
 			t.Errorf("invocation %d = %q, want %q", i, lines[i], op)
@@ -687,8 +496,7 @@ func TestRetireStalePoolResetsControlMasterEvenWhenModeUnchanged(t *testing.T) {
 	}
 }
 
-// noDeadlineReader wraps an io.PipeReader and returns os.ErrNoDeadline from
-// SetReadDeadline, mimicking os.Pipe on Windows.
+// noDeadlineReader mimics os.Pipe on Windows by returning os.ErrNoDeadline.
 type noDeadlineReader struct {
 	*io.PipeReader
 	closed atomic.Bool
@@ -705,21 +513,28 @@ type nopWriteCloser struct{}
 func (nopWriteCloser) Write(p []byte) (int, error) { return len(p), nil }
 func (nopWriteCloser) Close() error                { return nil }
 
-// TestRelayPipeSetReadDeadlineFallback verifies B9: when p.rd.SetReadDeadline
-// returns os.ErrNoDeadline, relayPipe falls back to a timer that unblocks Read
-// with os.ErrDeadlineExceeded (satisfying net.Error.Timeout()), cancels cleanly
-// on SetReadDeadline(time.Time{}), and stops cleanly on Close().
+func newNoDeadlineRelayPipe(t *testing.T) (*relayPipe, *noDeadlineReader, *io.PipeWriter) {
+	t.Helper()
+	pr, pw := io.Pipe()
+	rd := &noDeadlineReader{PipeReader: pr}
+	rp := &relayPipe{br: bufio.NewReader(rd), w: nopWriteCloser{}, rd: rd}
+	t.Cleanup(func() {
+		_ = pw.Close()
+		_ = rp.Close()
+	})
+	return rp, rd, pw
+}
+
+// TestRelayPipeSetReadDeadlineFallback verifies B9: when SetReadDeadline returns
+// os.ErrNoDeadline, relayPipe falls back to a timer that unblocks Read with
+// os.ErrDeadlineExceeded (net.Error.Timeout()), cancels on zero deadline, and
+// stops on Close().
 func TestRelayPipeSetReadDeadlineFallback(t *testing.T) {
 	t.Parallel()
 
 	t.Run("timeout_unblocks_and_returns_deadline_exceeded", func(t *testing.T) {
 		t.Parallel()
-		pr, pw := io.Pipe()
-		defer pw.Close()
-		rd := &noDeadlineReader{PipeReader: pr}
-		rp := &relayPipe{br: bufio.NewReader(rd), w: nopWriteCloser{}, rd: rd}
-		defer rp.Close()
-
+		rp, rd, _ := newNoDeadlineRelayPipe(t)
 		if err := rp.SetReadDeadline(time.Now().Add(40 * time.Millisecond)); err != nil {
 			t.Fatalf("SetReadDeadline: %v", err)
 		}
@@ -733,12 +548,9 @@ func TestRelayPipeSetReadDeadlineFallback(t *testing.T) {
 
 		select {
 		case err := <-readDone:
-			if !errors.Is(err, os.ErrDeadlineExceeded) {
-				t.Fatalf("Read err = %v, want os.ErrDeadlineExceeded", err)
-			}
 			var ne net.Error
-			if !errors.As(err, &ne) || !ne.Timeout() {
-				t.Fatalf("Read err = %v, want net.Error with Timeout()==true", err)
+			if !errors.Is(err, os.ErrDeadlineExceeded) || !errors.As(err, &ne) || !ne.Timeout() {
+				t.Fatalf("Read err = %v, want os.ErrDeadlineExceeded net.Error.Timeout()", err)
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("Read did not unblock after fallback deadline")
@@ -751,12 +563,7 @@ func TestRelayPipeSetReadDeadlineFallback(t *testing.T) {
 	t.Run("clear_deadline_cancels_timer", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
-			pr, pw := io.Pipe()
-			defer pw.Close()
-			rd := &noDeadlineReader{PipeReader: pr}
-			rp := &relayPipe{br: bufio.NewReader(rd), w: nopWriteCloser{}, rd: rd}
-			defer rp.Close()
-
+			rp, rd, pw := newNoDeadlineRelayPipe(t)
 			if err := rp.SetReadDeadline(time.Now().Add(40 * time.Millisecond)); err != nil {
 				t.Fatalf("SetReadDeadline: %v", err)
 			}
@@ -772,8 +579,7 @@ func TestRelayPipeSetReadDeadlineFallback(t *testing.T) {
 
 			go func() { _, _ = pw.Write([]byte("ok")) }()
 			var buf [8]byte
-			n, err := rp.Read(buf[:])
-			if err != nil || string(buf[:n]) != "ok" {
+			if n, err := rp.Read(buf[:]); err != nil || string(buf[:n]) != "ok" {
 				t.Fatalf("Read = (%q, %v), want (%q, nil)", string(buf[:n]), err, "ok")
 			}
 		})
@@ -782,18 +588,13 @@ func TestRelayPipeSetReadDeadlineFallback(t *testing.T) {
 	t.Run("close_cancels_pending_timer", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
-			pr, pw := io.Pipe()
-			defer pw.Close()
-			rd := &noDeadlineReader{PipeReader: pr}
-			rp := &relayPipe{br: bufio.NewReader(rd), w: nopWriteCloser{}, rd: rd}
-
+			rp, _, _ := newNoDeadlineRelayPipe(t)
 			if err := rp.SetReadDeadline(time.Now().Add(40 * time.Millisecond)); err != nil {
 				t.Fatalf("SetReadDeadline: %v", err)
 			}
 			if err := rp.Close(); err != nil {
 				t.Fatalf("Close: %v", err)
 			}
-
 			time.Sleep(80 * time.Millisecond)
 			synctest.Wait()
 			if rp.readTimedOut.Load() {

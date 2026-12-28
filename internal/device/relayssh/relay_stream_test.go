@@ -1,9 +1,7 @@
 package relayssh
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -40,79 +38,46 @@ func TestRelayClientStreamTrickleAndAggregate(t *testing.T) {
 	defer release()
 
 	srv := startStreamSignalRelay(t, func(_ int32, ch ssh.Channel) {
-		br := bufio.NewReader(ch)
-		var wmu sync.Mutex
-		write := func(resp proto.SignalResp) {
-			wmu.Lock()
-			defer wmu.Unlock()
-			_ = proto.WriteSignalResp(ch, resp)
-		}
-		for {
-			var req proto.SignalReq
-			if err := proto.ReadSignalReq(br, &req); err != nil {
-				return
-			}
+		serveSignalLoop(ch, func(req proto.SignalReq, write func(proto.SignalResp)) bool {
 			if req.Op != proto.SignalOpRelay {
-				continue
+				return true
 			}
 			go func(id uint64) {
-				p1, _ := json.Marshal(link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "r-fast"}}})
-				write(proto.SignalResp{ID: id, OK: true, More: true, Payload: p1})
+				write(signalRespOK(id, true, link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "r-fast"}}}))
 				<-releaseSecond
-				p2, _ := json.Marshal(link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "r-slow", Amp: true}}})
-				write(proto.SignalResp{ID: id, OK: true, More: true, Payload: p2})
-				pt, _ := json.Marshal(link.RelayResp{OK: true})
-				write(proto.SignalResp{ID: id, OK: true, More: false, Payload: pt})
+				write(signalRespOK(id, true, link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "r-slow", Amp: true}}}))
+				write(signalRespOK(id, false, link.RelayResp{OK: true}))
 			}(req.ID)
-		}
+			return true
+		})
 	})
 
-	pool := &RelayPool{}
-	defer pool.Close()
-	cl := NewRelayClient(srv.cfg(t, pool))
+	cl := NewRelayClient(srv.cfg(t, nil))
 
 	// 1. RelayStream delivers r-fast immediately before releaseSecond is closed.
 	gotCh := make(chan link.RelayOffer, 4)
-	done := make(chan struct {
+	type streamRes struct {
 		term link.RelayResp
 		err  error
-	}, 1)
+	}
+	done := make(chan streamRes, 1)
 	go func() {
 		term, err := cl.RelayStream(t.Context(), link.RelayReq{}, func(off link.RelayOffer) bool {
 			gotCh <- off
 			return true
 		})
-		done <- struct {
-			term link.RelayResp
-			err  error
-		}{term, err}
+		done <- streamRes{term, err}
 	}()
 
-	select {
-	case off1 := <-gotCh:
-		if off1.Name != "r-fast" || off1.Amp {
-			t.Fatalf("first offer = %+v, want r-fast Amp=false", off1)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for first streamed offer before second released")
+	if off1 := waitChan(t, gotCh, 2*time.Second, "first streamed offer"); off1.Name != "r-fast" || off1.Amp {
+		t.Fatalf("first offer = %+v, want r-fast Amp=false", off1)
 	}
-
 	release()
-	select {
-	case off2 := <-gotCh:
-		if off2.Name != "r-slow" || !off2.Amp {
-			t.Fatalf("second offer = %+v, want r-slow Amp=true", off2)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for second streamed offer")
+	if off2 := waitChan(t, gotCh, 2*time.Second, "second streamed offer"); off2.Name != "r-slow" || !off2.Amp {
+		t.Fatalf("second offer = %+v, want r-slow Amp=true", off2)
 	}
-	select {
-	case res := <-done:
-		if res.err != nil || !res.term.OK {
-			t.Fatalf("RelayStream terminal = (%+v, %v), want OK", res.term, res.err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("RelayStream did not finish after terminal frame")
+	if res := waitChan(t, done, 2*time.Second, "RelayStream terminal frame"); res.err != nil || !res.term.OK {
+		t.Fatalf("RelayStream terminal = (%+v, %v), want OK", res.term, res.err)
 	}
 
 	// 2. Legacy Relay() aggregates all streamed frames cleanly.
@@ -129,21 +94,13 @@ func TestRelayClientStreamTerminalNoRelay(t *testing.T) {
 	t.Parallel()
 
 	srv := startStreamSignalRelay(t, func(_ int32, ch ssh.Channel) {
-		br := bufio.NewReader(ch)
-		for {
-			var req proto.SignalReq
-			if err := proto.ReadSignalReq(br, &req); err != nil {
-				return
-			}
-			pt, _ := json.Marshal(link.RelayResp{Error: "no peer relay available", Code: link.ErrCodeNoRelay})
-			_ = proto.WriteSignalResp(ch, proto.SignalResp{ID: req.ID, OK: true, More: false, Payload: pt})
-		}
+		serveSignalLoop(ch, func(req proto.SignalReq, write func(proto.SignalResp)) bool {
+			write(signalRespOK(req.ID, false, link.RelayResp{Error: "no peer relay available", Code: link.ErrCodeNoRelay}))
+			return true
+		})
 	})
 
-	pool := &RelayPool{}
-	defer pool.Close()
-	cl := NewRelayClient(srv.cfg(t, pool))
-
+	cl := NewRelayClient(srv.cfg(t, nil))
 	called := 0
 	term, err := cl.RelayStream(t.Context(), link.RelayReq{}, func(link.RelayOffer) bool {
 		called++
@@ -168,46 +125,30 @@ func TestRelayClientStreamCancelAndEarlyStopKeepSharedMuxHealthy(t *testing.T) {
 
 	srv := startStreamSignalRelay(t, func(_ int32, ch ssh.Channel) {
 		muxSessions.Add(1)
-		br := bufio.NewReader(ch)
-		var wmu sync.Mutex
-		write := func(resp proto.SignalResp) {
-			wmu.Lock()
-			defer wmu.Unlock()
-			_ = proto.WriteSignalResp(ch, resp)
-		}
-		for {
-			var req proto.SignalReq
-			if err := proto.ReadSignalReq(br, &req); err != nil {
-				return
-			}
+		serveSignalLoop(ch, func(req proto.SignalReq, write func(proto.SignalResp)) bool {
 			switch req.Op {
 			case proto.SignalOpRelay:
 				go func(id uint64) {
-					p1, _ := json.Marshal(link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "r1"}}})
-					write(proto.SignalResp{ID: id, OK: true, More: true, Payload: p1})
+					write(signalRespOK(id, true, link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "r1"}}}))
 					<-releaseTail
-					p2, _ := json.Marshal(link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "r2"}}})
-					write(proto.SignalResp{ID: id, OK: true, More: true, Payload: p2})
-					pt, _ := json.Marshal(link.RelayResp{OK: true})
-					write(proto.SignalResp{ID: id, OK: true, More: false, Payload: pt})
+					write(signalRespOK(id, true, link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "r2"}}}))
+					write(signalRespOK(id, false, link.RelayResp{OK: true}))
 				}(req.ID)
 			case proto.SignalOpResolve:
 				go func(id uint64) {
-					b, _ := json.Marshal(proto.ResolveInfo{Name: "gpu", Candidates: []link.Candidate{}})
-					write(proto.SignalResp{ID: id, OK: true, Payload: b})
+					write(signalRespOK(id, false, proto.ResolveInfo{Name: "gpu", Candidates: []link.Candidate{}}))
 				}(req.ID)
 			}
-		}
+			return true
+		})
 	})
 
-	pool := &RelayPool{}
-	defer pool.Close()
-	cl := NewRelayClient(srv.cfg(t, pool))
+	cl := NewRelayClient(srv.cfg(t, nil))
 
 	// 1. Caller cancels context after receiving first More:true offer.
 	cancelCtx, cancel := context.WithCancel(t.Context())
 	gotFirst := make(chan struct{})
-	_, err := cl.RelayStream(cancelCtx, link.RelayReq{}, func(off link.RelayOffer) bool {
+	_, err := cl.RelayStream(cancelCtx, link.RelayReq{}, func(link.RelayOffer) bool {
 		close(gotFirst)
 		cancel()
 		return true
@@ -218,14 +159,13 @@ func TestRelayClientStreamCancelAndEarlyStopKeepSharedMuxHealthy(t *testing.T) {
 	}
 
 	// Sibling Resolve on the exact same shared mux must still succeed without redialing.
-	info, err := cl.Resolve(t.Context())
-	if err != nil || info.Name != "gpu" {
+	if info, err := cl.Resolve(t.Context()); err != nil || info.Name != "gpu" {
 		t.Fatalf("Resolve after canceled stream = (%+v, %v), want gpu", info, err)
 	}
 
 	// 2. Callback returns false (early stop) after first More:true offer.
 	var stoppedCount int
-	term, err := cl.RelayStream(t.Context(), link.RelayReq{}, func(off link.RelayOffer) bool {
+	term, err := cl.RelayStream(t.Context(), link.RelayReq{}, func(link.RelayOffer) bool {
 		stoppedCount++
 		return false
 	})
@@ -235,9 +175,7 @@ func TestRelayClientStreamCancelAndEarlyStopKeepSharedMuxHealthy(t *testing.T) {
 
 	// Release trailing server frames for abandoned IDs; readLoop must ignore them cleanly.
 	release()
-
-	info, err = cl.Resolve(t.Context())
-	if err != nil || info.Name != "gpu" {
+	if info, err := cl.Resolve(t.Context()); err != nil || info.Name != "gpu" {
 		t.Fatalf("Resolve after early-stop trailing frames = (%+v, %v), want gpu", info, err)
 	}
 	if got := muxSessions.Load(); got != 1 {
@@ -249,31 +187,23 @@ func TestRelayClientStreamUpstreamEOFMidStream(t *testing.T) {
 	t.Parallel()
 
 	var relayReqs atomic.Int32
-	srv := startStreamSignalRelay(t, func(connNum int32, ch ssh.Channel) {
-		br := bufio.NewReader(ch)
-		for {
-			var req proto.SignalReq
-			if err := proto.ReadSignalReq(br, &req); err != nil {
-				return
+	srv := startStreamSignalRelay(t, func(_ int32, ch ssh.Channel) {
+		serveSignalLoop(ch, func(req proto.SignalReq, write func(proto.SignalResp)) bool {
+			if req.Op != proto.SignalOpRelay {
+				return true
 			}
-			if req.Op == proto.SignalOpRelay {
-				n := relayReqs.Add(1)
-				p1, _ := json.Marshal(link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "r-before-eof"}}})
-				_ = proto.WriteSignalResp(ch, proto.SignalResp{ID: req.ID, OK: true, More: true, Payload: p1})
-				if n == 1 {
-					// Drop the stream mid-flight without sending More:false.
-					_ = ch.Close()
-					return
-				}
-				pt, _ := json.Marshal(link.RelayResp{OK: true})
-				_ = proto.WriteSignalResp(ch, proto.SignalResp{ID: req.ID, OK: true, More: false, Payload: pt})
+			n := relayReqs.Add(1)
+			write(signalRespOK(req.ID, true, link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "r-before-eof"}}}))
+			if n == 1 {
+				_ = ch.Close()
+				return false
 			}
-		}
+			write(signalRespOK(req.ID, false, link.RelayResp{OK: true}))
+			return true
+		})
 	})
 
-	pool := &RelayPool{}
-	defer pool.Close()
-	cl := NewRelayClient(srv.cfg(t, pool))
+	cl := NewRelayClient(srv.cfg(t, nil))
 
 	var got []string
 	_, err := cl.RelayStream(t.Context(), link.RelayReq{}, func(off link.RelayOffer) bool {

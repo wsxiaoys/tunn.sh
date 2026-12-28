@@ -15,6 +15,14 @@ import (
 	"tunn.sh/internal/x/link/linktest"
 )
 
+func noDirectPunch(context.Context) (link.RelayPunch, error) {
+	return &linktest.PunchFunc{
+		ExchangeFn: func(link.PunchReq) (link.PunchResp, error) {
+			return link.PunchResp{OK: false, Error: "no direct link"}, nil
+		},
+	}, nil
+}
+
 // fakeTransport stands in for the in-process relay client: its punch answers
 // with no candidates (so the race goes straight to the relay) and its DialRelay
 // dials a local echo server, so the test exercises the session wiring without a
@@ -27,13 +35,7 @@ type fakeTransport struct {
 func newFakeTransport(echoAddr string) *fakeTransport {
 	f := &fakeTransport{}
 	f.StubRelayTransport = &linktest.StubRelayTransport{
-		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
-			return &linktest.PunchFunc{
-				ExchangeFn: func(link.PunchReq) (link.PunchResp, error) {
-					return link.PunchResp{OK: false, Error: "no direct link"}, nil
-				},
-			}, nil
-		},
+		StartPunchFn: noDirectPunch,
 		DialRelayFn: func(context.Context) (link.Duplex, error) {
 			f.dialed.Add(1)
 			c, err := net.Dial("tcp", echoAddr)
@@ -48,13 +50,7 @@ func newFakeTransport(echoAddr string) *fakeTransport {
 
 func newBlockingTransport() *linktest.StubRelayTransport {
 	return &linktest.StubRelayTransport{
-		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
-			return &linktest.PunchFunc{
-				ExchangeFn: func(link.PunchReq) (link.PunchResp, error) {
-					return link.PunchResp{OK: false, Error: "no direct link"}, nil
-				},
-			}, nil
-		},
+		StartPunchFn: noDirectPunch,
 		DialRelayFn: func(ctx context.Context) (link.Duplex, error) {
 			<-ctx.Done()
 			return nil, ctx.Err()
@@ -85,63 +81,11 @@ func startEcho(t *testing.T) string {
 	return ln.Addr().String()
 }
 
-type pipeDuplex struct {
-	net.Conn
-}
-
-func (p pipeDuplex) CloseWrite() error { return nil }
-
 func withTransport(t *testing.T, tr link.RelayTransport) {
 	t.Helper()
 	old := newTransport
 	newTransport = func(Config) link.RelayTransport { return tr }
 	t.Cleanup(func() { newTransport = old })
-}
-
-type outputCapture struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-	ch  chan struct{}
-}
-
-func newOutputCapture() *outputCapture {
-	return &outputCapture{ch: make(chan struct{}, 1)}
-}
-
-func (o *outputCapture) write(chunk []byte) bool {
-	o.mu.Lock()
-	o.buf.Write(chunk)
-	o.mu.Unlock()
-	select {
-	case o.ch <- struct{}{}:
-	default:
-	}
-	return true
-}
-
-func (o *outputCapture) waitFor(t *testing.T, want string, timeout time.Duration) {
-	t.Helper()
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	for {
-		o.mu.Lock()
-		got := o.buf.String()
-		o.mu.Unlock()
-		if got == want {
-			return
-		}
-		select {
-		case <-o.ch:
-		case <-timer.C:
-			o.mu.Lock()
-			got = o.buf.String()
-			o.mu.Unlock()
-			if got == want {
-				return
-			}
-			t.Fatalf("output = %q, want %q", got, want)
-		}
-	}
 }
 
 // TestSessionServesRelayPath: a caller writing to Session.Write and calling
@@ -400,13 +344,7 @@ func (b *blackholeDuplex) Close() error {
 // CloseWrite and only unblocks Read on Close.
 func TestSessionCloseUnblocksBlackholedNonResumePipe(t *testing.T) {
 	withTransport(t, &linktest.StubRelayTransport{
-		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
-			return &linktest.PunchFunc{
-				ExchangeFn: func(link.PunchReq) (link.PunchResp, error) {
-					return link.PunchResp{OK: false, Error: "no direct link"}, nil
-				},
-			}, nil
-		},
+		StartPunchFn: noDirectPunch,
 		DialRelayFn: func(context.Context) (link.Duplex, error) {
 			return &blackholeDuplex{closed: make(chan struct{})}, nil
 		},
@@ -438,58 +376,6 @@ func TestSessionCloseUnblocksBlackholedNonResumePipe(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Session.Close hung on blackholed non-resume pipe")
 	}
-}
-
-// blackholeablePipeDuplex wraps a net.Conn so it behaves normally until
-// blackhole() is called, after which writes silently succeed and reads block
-// until Close() (no FIN/RST).
-type blackholeablePipeDuplex struct {
-	net.Conn
-	bh     atomic.Bool
-	closed chan struct{}
-	once   sync.Once
-}
-
-func newBlackholeablePipeDuplex(c net.Conn) *blackholeablePipeDuplex {
-	return &blackholeablePipeDuplex{Conn: c, closed: make(chan struct{})}
-}
-
-func (b *blackholeablePipeDuplex) blackhole()        { b.bh.Store(true) }
-func (b *blackholeablePipeDuplex) CloseWrite() error { return nil }
-func (b *blackholeablePipeDuplex) Read(p []byte) (int, error) {
-	if b.bh.Load() {
-		<-b.closed
-		return 0, io.EOF
-	}
-	type res struct {
-		n   int
-		err error
-	}
-	ch := make(chan res, 1)
-	go func() {
-		n, err := b.Conn.Read(p)
-		ch <- res{n, err}
-	}()
-	select {
-	case r := <-ch:
-		if b.bh.Load() {
-			<-b.closed
-			return 0, io.EOF
-		}
-		return r.n, r.err
-	case <-b.closed:
-		return 0, io.EOF
-	}
-}
-func (b *blackholeablePipeDuplex) Write(p []byte) (int, error) {
-	if b.bh.Load() {
-		return len(p), nil
-	}
-	return b.Conn.Write(p)
-}
-func (b *blackholeablePipeDuplex) Close() error {
-	b.once.Do(func() { close(b.closed) })
-	return b.Conn.Close()
 }
 
 // TestStartThreadsRoomToDialConfig verifies that a non-empty Config.Room
