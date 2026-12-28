@@ -117,7 +117,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 // can never drift. Every subcommand that takes --relay defaults it to "tunn.sh",
 // so it is always shown as optional.
 const (
-	usageConnect    = "tunn connect [--relay <host[:port]>] [-f|--foreground] [--peer-relay=false] [--direct-port <port>] [--shell '<cmd>'] [--system|--session]"
+	usageConnect    = "tunn connect [--relay <host[:port]>] [-f|--foreground] [--enroll-ticket <tk>|--code <code>] [--name <name>] [--peer-relay=false] [--direct-port <port>] [--shell '<cmd>'] [--system|--session]"
 	usageInstall    = "tunn install [--relay <host[:port]>]"
 	usageDial       = "tunn dial [--relay <host[:port]>] <target> [port]"
 	usageStatus     = "tunn status [--json]"

@@ -4,7 +4,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 
+	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/ssh443/sshresolve"
 	"tunn.sh/internal/sshconfig"
 )
@@ -21,17 +23,44 @@ const (
 
 // InstallSSHConfig writes ~/.ssh/config.d/tunn.conf and includes it from
 // ~/.ssh/config, returning the ~/.ssh/config path ("" when there is no home
-// directory). It is idempotent: the include file is rewritten in place, and
-// a pre-existing ~/.ssh/config is backed up to <path>.tunn.bak on first change.
+// directory). It is role-aware: when NoSSHIdentity is set (Restricted nodes
+// and Devices), IdentityFile is omitted so ~/.ssh/config / IdentityAgent works
+// without interference; when UseHostKey is active on a non-Restricted node,
+// IdentityFile points to <DataDir>/host_ed25519; otherwise it preserves legacy
+// ssh -G identity resolution.
 func InstallSSHConfig(cfg Config) (string, error) {
+	jump, port := splitServer(cfg.Server)
+	return InstallSSHConfigWithIdentity(cfg, resolvedSSHConfigIdentity(cfg, jump, port))
+}
+
+// InstallSSHConfigWithIdentity writes ~/.ssh/config.d/tunn.conf with the
+// explicit identity operand ("" writes routing directives only, with no
+// IdentityFile) and ensures ~/.ssh/config includes it.
+func InstallSSHConfigWithIdentity(cfg Config, identity string) (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		return "", err
 	}
 	jump, port := splitServer(cfg.Server)
 	path := filepath.Join(home, ".ssh", "config")
-	_, err = writeManagedBlock(path, jump, port, identityFile(cfg.SSH, jump, port))
+	_, err = writeManagedBlock(path, jump, port, identity)
 	return path, err
+}
+
+func resolvedSSHConfigIdentity(cfg Config, jump, port string) string {
+	noID := cfg.NoSSHIdentity
+	if !noID && strings.TrimSpace(cfg.DataDir) != "" {
+		if p, err := prefs.Load(cfg.DataDir); err == nil && p.Node.NoSSHIdentity {
+			noID = true
+		}
+	}
+	if noID {
+		return ""
+	}
+	if useHostKeyActive(cfg) {
+		return HostKeyPath(cfg.DataDir)
+	}
+	return identityFile(cfg.SSH, jump, port)
 }
 
 // identityFile is the key ssh would use for host: the first IdentityFile

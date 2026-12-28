@@ -76,27 +76,31 @@ const (
 // daemonSupervisorConfig configures the unified `tunn _daemon` supervisor and
 // its foreground single-role modes (`tunn up -f`, `tunn connect -f`).
 type daemonSupervisorConfig struct {
-	Mode               daemonRoleMode
-	RelayOverride      string
-	RelaySet           bool
-	ShellOverride      string
-	ShellSet           bool
-	PeerRelayOverride  bool
-	PeerRelaySet       bool
-	MDNSOverride       bool
-	MDNSSet            bool
-	DirectPortOverride int
-	DirectPortSet      bool
-	PanelPortOverride  int
-	PanelPortSet       bool
-	PanelListenAddr    string // optional explicit TCP bind addr (e.g. "127.0.0.1:0" in tests)
-	NoPanel            bool
-	LogPath            string
-	SkipLogFile        bool // skip opening rotating log file (e.g. `connect -f` logging to stderr)
-	ExtraLog           io.Writer
-	Deps               daemonDeps
-	OnReady            func(panelAddr, sockPath string)
-	OnShutdown         func()
+	Mode                  daemonRoleMode
+	RelayOverride         string
+	RelaySet              bool
+	ShellOverride         string
+	ShellSet              bool
+	PeerRelayOverride     bool
+	PeerRelaySet          bool
+	MDNSOverride          bool
+	MDNSSet               bool
+	DirectPortOverride    int
+	DirectPortSet         bool
+	UseHostKeyOverride    bool
+	UseHostKeySet         bool
+	NoSSHIdentityOverride bool
+	NoSSHIdentitySet      bool
+	PanelPortOverride     int
+	PanelPortSet          bool
+	PanelListenAddr       string // optional explicit TCP bind addr (e.g. "127.0.0.1:0" in tests)
+	NoPanel               bool
+	LogPath               string
+	SkipLogFile           bool // skip opening rotating log file (e.g. `connect -f` logging to stderr)
+	ExtraLog              io.Writer
+	Deps                  daemonDeps
+	OnReady               func(panelAddr, sockPath string)
+	OnShutdown            func()
 }
 
 type daemonSupervisor struct {
@@ -593,6 +597,15 @@ func (d *daemonSupervisor) buildNodeConfig(applyOverrides bool) node.Config {
 	}
 
 	cfg := nodeConfig(relay, shell, noRelay, noMDNS, directPort)
+	cfg.Foreground = d.cfg.Mode == daemonModeForegroundNode
+	cfg.UseHostKey = p.Node.UseHostKey
+	cfg.NoSSHIdentity = p.Node.NoSSHIdentity
+	if applyOverrides && d.cfg.UseHostKeySet {
+		cfg.UseHostKey = d.cfg.UseHostKeyOverride
+	}
+	if applyOverrides && d.cfg.NoSSHIdentitySet {
+		cfg.NoSSHIdentity = d.cfg.NoSSHIdentityOverride
+	}
 	cfg.SkipDaemonLock = true
 	cfg.SignalOpener = d.signalOpener
 	cfg.Log = d.nodeLog
