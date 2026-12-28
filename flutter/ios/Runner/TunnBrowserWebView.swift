@@ -14,7 +14,7 @@ enum TunnBrowserWebView {
   /// The factory id the Dart side asks for.
   static let viewType = "sh.tunn/browser_webview"
 
-  /// Registers the factory and the Dev Preview view-pool host channel on the
+  /// Registers the factory and the browser view-pool host channel on the
   /// engine behind [registry].
   static func register(with registry: FlutterPluginRegistry) {
     guard let registrar = registry.registrar(forPlugin: "TunnBrowserWebView") else {

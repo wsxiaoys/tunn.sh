@@ -21,25 +21,24 @@ import (
 	"time"
 
 	"tunn.sh/internal/device/cli"
-	"tunn.sh/internal/env"
+	"tunn.sh/internal/device/exitdial"
 	"tunn.sh/internal/exit"
-	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/sysproxy"
-	"tunn.sh/internal/usersvc"
+	"tunn.sh/internal/testport"
 	"tunn.sh/internal/webproxy"
 	"tunn.sh/internal/x/stun"
 )
 
 func TestUpPortPlusOneDerivationAndFlags(t *testing.T) {
-	home, _ := statusEnv(t)
+	statusEnv(t)
 	stubUpOS(t, "linux")
 
 	removedFlag := strings.Join([]string{"--exit", "port"}, "-")
 	removedKey := strings.Join([]string{"exit", "port"}, "_")
 
-	// The removed exit port flag and out-of-range --port values (including 65535,
-	// which leaves no room for port+1) exit with usage.
+	// The removed exit port flag, removed `_up` verb, and out-of-range --port
+	// values (including 65535, which leaves no room for port+1) exit with usage.
 	invalidCases := [][]string{
 		{"up", removedFlag, "22880"},
 		{"up", removedFlag, "0"},
@@ -47,10 +46,10 @@ func TestUpPortPlusOneDerivationAndFlags(t *testing.T) {
 		{"up", "--port", "65535"},
 		{"up", "--port", "70000"},
 		{"_up", removedFlag, "22880"},
-		{"_up", removedFlag, "0"},
-		{"_up", "--port", "0"},
-		{"_up", "--port", "65535"},
-		{"_up", "--port", "70000"},
+		{"_up", "--port", "22879"},
+		{"_daemon", "--port", "0"},
+		{"_daemon", "--port", "65535"},
+		{"_daemon", "--port", "70000"},
 	}
 	for _, args := range invalidCases {
 		var out, errb strings.Builder
@@ -59,8 +58,7 @@ func TestUpPortPlusOneDerivationAndFlags(t *testing.T) {
 		}
 	}
 
-	// Default --port 22879 derives exit 127.0.0.1:22880, does not write prefs.json,
-	// and does not include the removed flag in the systemd unit argv.
+	// Default --port 22879 derives exit 127.0.0.1:22880 and persists panel_port in prefs.json.
 	var out, errb strings.Builder
 	if code := runUp([]string{"--port", "22879", "--no-open"}, &out, &errb); code != 0 {
 		t.Fatalf("runUp(--port 22879) exit = %d, want 0 (stderr %q)", code, errb.String())
@@ -75,16 +73,6 @@ func TestUpPortPlusOneDerivationAndFlags(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("runUp(22879) output missing %q:\n%s", want, got)
 		}
-	}
-	if _, err := os.Stat(prefs.Path(env.DataDir())); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("runUp unexpectedly wrote prefs.json (stat err = %v)", err)
-	}
-	unitBytes, err := os.ReadFile(usersvc.UnitPath(home, upUnitName))
-	if err != nil {
-		t.Fatalf("read systemd unit: %v", err)
-	}
-	if strings.Contains(string(unitBytes), removedFlag) {
-		t.Errorf("systemd unit should not contain %s:\n%s", removedFlag, unitBytes)
 	}
 
 	// Custom --port 23879 derives exit 127.0.0.1:23880.
@@ -103,74 +91,92 @@ func TestUpPortPlusOneDerivationAndFlags(t *testing.T) {
 			t.Errorf("runUp(23879) output missing %q:\n%s", want, out.String())
 		}
 	}
-	if _, err := os.Stat(prefs.Path(env.DataDir())); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("runUp(23879) unexpectedly wrote prefs.json (stat err = %v)", err)
-	}
-	unitBytes, err = os.ReadFile(usersvc.UnitPath(home, upUnitName))
-	if err != nil {
-		t.Fatalf("read systemd unit (23879): %v", err)
-	}
-	if strings.Contains(string(unitBytes), removedFlag) {
-		t.Errorf("systemd unit (23879) should not contain %s:\n%s", removedFlag, unitBytes)
+
+	// localDeviceStatus also derives exit port as port + 1 from prefs.json PanelPort.
+	lds := localDeviceStatus()
+	if lds.Exit == nil || lds.Exit.Listen != "127.0.0.1:23880" ||
+		lds.Exit.SOCKS5URL != "socks5h://127.0.0.1:23880" ||
+		lds.Exit.HTTPURL != "http://127.0.0.1:23880" {
+		t.Fatalf("localDeviceStatus().Exit = %+v, want 127.0.0.1:23880", lds.Exit)
 	}
 
-	// Live serveUp on 127.0.0.1:23879 binds the exit Mixed proxy on 127.0.0.1:23880,
-	// writes only {"port":23879} to up.json, leaves prefs.json untouched, and reports
-	// 127.0.0.1:23880 in /v1/status without a separate exit port key on device.
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	// Live serveUp on a collision-safe port pair binds the exit Mixed proxy on port+1
+	// and reports port+1 in /v1/status without a separate exit port key on device.
+	appDeps.Daemon.FetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	readyCh := make(chan string, 1)
-	doneCh := make(chan int, 1)
-	go func() {
-		doneCh <- serveUp(ctx, upDaemonConfig{
-			Addr:       "127.0.0.1:23879",
-			Relay:      "127.0.0.1:9",
-			LogPath:    upLogPath(),
-			Foreground: true,
-			OnReady:    func(bound string) { readyCh <- bound },
-		}, &strings.Builder{})
-	}()
 
-	var bound string
-	select {
-	case bound = <-readyCh:
-	case <-time.After(5 * time.Second):
-		cancel()
-		t.Fatal("serveUp(23879) did not become ready")
-	}
-	t.Cleanup(func() {
-		cancel()
+	const maxBindAttempts = 5
+	var (
+		panelAddr string
+		exitAddr  string
+		bound     string
+		lastErr   string
+	)
+	logPath := daemonLogFilePath()
+	for range maxBindAttempts {
+		panelPort := testport.FreeTCPPortPair(t)
+		panelAddr = fmt.Sprintf("127.0.0.1:%d", panelPort)
+		exitAddr = fmt.Sprintf("127.0.0.1:%d", panelPort+1)
+
+		prevLog, _ := os.ReadFile(logPath)
+		logOffset := len(prevLog)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		readyCh := make(chan string, 1)
+		doneCh := make(chan int, 1)
+		var runErrb strings.Builder
+		go func() {
+			doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
+				Mode:            daemonModeForegroundDevice,
+				PanelListenAddr: panelAddr,
+				RelayOverride:   "127.0.0.1:9",
+				RelaySet:        true,
+				LogPath:         logPath,
+				OnReady:         func(b, _ string) { readyCh <- b },
+			}, &runErrb)
+		}()
+
 		select {
-		case <-doneCh:
+		case bound = <-readyCh:
+			t.Cleanup(func() {
+				cancel()
+				select {
+				case <-doneCh:
+				case <-time.After(5 * time.Second):
+				}
+			})
+		case code := <-doneCh:
+			cancel()
+			attemptLog := runErrb.String()
+			if data, err := os.ReadFile(logPath); err == nil {
+				if len(data) >= logOffset {
+					attemptLog += "\n" + string(data[logOffset:])
+				} else {
+					attemptLog += "\n" + string(data)
+				}
+			}
+			lastErr = fmt.Sprintf("addr=%s exit=%d log=%q", panelAddr, code, attemptLog)
+			if code == exitErr && testport.IsAddrInUseString(attemptLog) {
+				continue
+			}
+			t.Fatalf("serveUp(%s) exited before ready (%s)", panelAddr, lastErr)
 		case <-time.After(5 * time.Second):
+			cancel()
+			t.Fatalf("serveUp(%s) did not become ready", panelAddr)
 		}
-	})
-	if bound != "127.0.0.1:23879" {
-		t.Fatalf("bound = %q, want 127.0.0.1:23879", bound)
+		break
+	}
+	if bound == "" {
+		t.Fatalf("serveUp failed with bind collision after %d attempts (%s)", maxBindAttempts, lastErr)
+	}
+	if bound != panelAddr {
+		t.Fatalf("bound = %q, want %s", bound, panelAddr)
 	}
 
-	rawUp, err := os.ReadFile(upStatePath())
-	if err != nil {
-		t.Fatalf("read up.json: %v", err)
-	}
-	if strings.Contains(string(rawUp), removedKey) {
-		t.Errorf("up.json should not contain %s: %s", removedKey, rawUp)
-	}
-	var upFields map[string]any
-	if err := json.Unmarshal(rawUp, &upFields); err != nil {
-		t.Fatalf("unmarshal up.json: %v", err)
-	}
-	if len(upFields) != 1 || upFields["port"] != float64(23879) {
-		t.Fatalf("up.json fields = %v, want only port=23879", upFields)
-	}
-	if _, err := os.Stat(prefs.Path(env.DataDir())); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("serveUp unexpectedly wrote prefs.json (stat err = %v)", err)
-	}
-
-	resp, err := http.Get("http://127.0.0.1:23879/v1/status")
+	resp, err := http.Get("http://" + panelAddr + "/v1/status")
 	if err != nil {
 		t.Fatalf("GET /v1/status: %v", err)
 	}
@@ -186,40 +192,17 @@ func TestUpPortPlusOneDerivationAndFlags(t *testing.T) {
 	if statusRep.Device.Exit == nil {
 		t.Fatalf("status device.exit is nil")
 	}
-	if statusRep.Device.Exit.Listen != "127.0.0.1:23880" ||
-		statusRep.Device.Exit.SOCKS5URL != "socks5h://127.0.0.1:23880" ||
-		statusRep.Device.Exit.HTTPURL != "http://127.0.0.1:23880" {
-		t.Fatalf("status device.exit = %+v, want listen/urls on 127.0.0.1:23880", statusRep.Device.Exit)
+	if statusRep.Device.Exit.Listen != exitAddr ||
+		statusRep.Device.Exit.SOCKS5URL != "socks5h://"+exitAddr ||
+		statusRep.Device.Exit.HTTPURL != "http://"+exitAddr {
+		t.Fatalf("status device.exit = %+v, want listen/urls on %s", statusRep.Device.Exit, exitAddr)
 	}
-	// Verify the Mixed proxy is actually listening on 127.0.0.1:23880.
-	c, err := net.DialTimeout("tcp", "127.0.0.1:23880", 2*time.Second)
+	// Verify the Mixed proxy is actually listening on port+1.
+	c, err := net.DialTimeout("tcp", exitAddr, 2*time.Second)
 	if err != nil {
-		t.Fatalf("dial exit proxy 127.0.0.1:23880: %v", err)
+		t.Fatalf("dial exit proxy %s: %v", exitAddr, err)
 	}
 	_ = c.Close()
-
-	// localDeviceStatus also derives exit port as port + 1 from upListenAddr().
-	lds := localDeviceStatus()
-	if lds.Exit == nil || lds.Exit.Listen != "127.0.0.1:23880" ||
-		lds.Exit.SOCKS5URL != "socks5h://127.0.0.1:23880" ||
-		lds.Exit.HTTPURL != "http://127.0.0.1:23880" {
-		t.Fatalf("localDeviceStatus().Exit = %+v, want 127.0.0.1:23880", lds.Exit)
-	}
-}
-
-func TestUpStatePortRoundTrip(t *testing.T) {
-	statusEnv(t)
-	want := upState{Port: 22879}
-	if err := saveUpState(upStatePath(), want); err != nil {
-		t.Fatalf("saveUpState: %v", err)
-	}
-	got, ok, err := loadUpState(upStatePath())
-	if err != nil || !ok {
-		t.Fatalf("loadUpState = (%+v, %v, %v), want ok", got, ok, err)
-	}
-	if got != want {
-		t.Fatalf("loadUpState = %+v, want %+v", got, want)
-	}
 }
 
 type fakeExitSession struct {
@@ -249,28 +232,28 @@ func (f *fakeExitSession) Close() error {
 
 func TestUpExitLocalAPIAndMixedProxy(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
+	withAppDeps(t)
 
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
+	appDeps.Daemon.ExitListenAddr = func(int) string { return "127.0.0.1:0" }
 
 	var fetchCalls atomic.Int32
-	upFetchExitNodes = func(_ context.Context, _ string) ([]exitNodeInfo, error) {
+	appDeps.Daemon.FetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
 		fetchCalls.Add(1)
-		return []exitNodeInfo{
+		return roomInfo{Nodes: []exitNodeInfo{
 			{Name: "plain", Status: "online", Relay: false, HostKey: "hk-plain"},
 			{Name: "sym-node", Status: "online", Relay: true, NAT: "symmetric", HostKey: "hk-sym"},
 			{Name: "offline-relay", Status: "offline", Relay: true, HostKey: "hk-off"},
 			{Name: "gpu", Status: "online", Relay: true, NAT: "full-cone", HostKey: "hk-gpu"},
-		}, nil
+		}}, nil
 	}
 
 	var dialCalls atomic.Int32
 	var gpuSess, symSess *fakeExitSession
-	upExitDial = func(_ string, _ io.Writer) exit.DialFunc {
+	appDeps.Daemon.ExitDial = func(_ string, _ io.Writer) exit.DialFunc {
 		return func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
 			dialCalls.Add(1)
 			switch node.Name {
@@ -310,12 +293,13 @@ func TestUpExitLocalAPIAndMixedProxy(t *testing.T) {
 	doneCh := make(chan int, 1)
 	var stderr strings.Builder
 	go func() {
-		doneCh <- serveUp(ctx, upDaemonConfig{
-			Addr:       "127.0.0.1:0",
-			Relay:      "127.0.0.1:9",
-			LogPath:    upLogPath(),
-			Foreground: true,
-			OnReady:    func(bound string) { readyCh <- bound },
+		doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
+			Mode:            daemonModeForegroundDevice,
+			PanelListenAddr: "127.0.0.1:0",
+			RelayOverride:   "127.0.0.1:9",
+			RelaySet:        true,
+			LogPath:         daemonLogFilePath(),
+			OnReady:         func(bound, _ string) { readyCh <- bound },
 		}, &stderr)
 	}()
 
@@ -336,13 +320,7 @@ func TestUpExitLocalAPIAndMixedProxy(t *testing.T) {
 
 	baseURL := "http://" + addr
 
-	// 1. up.json records only the panel port.
-	st, ok, err := loadUpState(upStatePath())
-	if err != nil || !ok || st.Port <= 0 {
-		t.Fatalf("up.json = (%+v, %v, %v), want positive port", st, ok, err)
-	}
-
-	// 2. GET /v1/status includes exit state.
+	// 1. GET /v1/status includes exit state.
 	resp, err := http.Get(baseURL + "/v1/status")
 	if err != nil {
 		t.Fatalf("GET /v1/status: %v", err)
@@ -496,20 +474,23 @@ func TestUpExitLocalAPIAndMixedProxy(t *testing.T) {
 
 func TestUpExitBindFailureReturnsExitErr(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
+	withAppDeps(t)
 
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	appDeps.Daemon.FetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
 	// Non-loopback bind address must be refused by exit.NewMixedServer.
-	upExitListenAddr = func(int) string { return "0.0.0.0:22880" }
+	appDeps.Daemon.ExitListenAddr = func(int) string { return "0.0.0.0:22880" }
 
 	var stderr strings.Builder
-	code := serveUp(context.Background(), upDaemonConfig{
-		Addr:    "127.0.0.1:0",
-		Relay:   "127.0.0.1:9",
-		LogPath: upLogPath(),
+	code := runUnifiedDaemon(context.Background(), daemonSupervisorConfig{
+		Mode:            daemonModeForegroundDevice,
+		PanelListenAddr: "127.0.0.1:0",
+		RelayOverride:   "127.0.0.1:9",
+		RelaySet:        true,
+		LogPath:         daemonLogFilePath(),
 	}, &stderr)
 	if code != exitErr {
 		t.Fatalf("serveUp with non-loopback exit addr = %d, want %d (stderr %q)", code, exitErr, stderr.String())
@@ -521,23 +502,23 @@ func TestUpExitBindFailureReturnsExitErr(t *testing.T) {
 
 func TestUpExitToggleDoesNotModifyPAC(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
+	withAppDeps(t)
 	// Snapshot a nonexistent ssh binary before serveUp constructs webproxy.NewHandler,
 	// so *.tunn requests fail fast and return the webproxy 502 page.
 	t.Setenv("TUNN_SSH", "/nonexistent-ssh-for-test")
 
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
-	upFetchExitNodes = func(_ context.Context, _ string) ([]exitNodeInfo, error) {
-		return []exitNodeInfo{
+	appDeps.Daemon.ExitListenAddr = func(int) string { return "127.0.0.1:0" }
+	appDeps.Daemon.FetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
+		return roomInfo{Nodes: []exitNodeInfo{
 			{Name: "gpu", Status: "online", Relay: true, NAT: "full-cone", HostKey: "hk-gpu"},
 			{Name: "sym-node", Status: "online", Relay: true, NAT: "symmetric", HostKey: "hk-sym"},
-		}, nil
+		}}, nil
 	}
-	upExitDial = func(_ string, _ io.Writer) exit.DialFunc {
+	appDeps.Daemon.ExitDial = func(_ string, _ io.Writer) exit.DialFunc {
 		return func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
 			return exit.DialResult{Session: &fakeExitSession{}, PathKind: string(exit.StatusDirect)}, nil
 		}
@@ -548,19 +529,19 @@ func TestUpExitToggleDoesNotModifyPAC(t *testing.T) {
 		appliedURLs  []string
 		restoreCalls int
 	)
-	upApplyPAC = func(pacURL, _ string) (sysproxy.ApplyResult, error) {
+	appDeps.Daemon.ApplyPAC = func(pacURL, _ string) (sysproxy.ApplyResult, error) {
 		pacMu.Lock()
 		appliedURLs = append(appliedURLs, pacURL)
 		pacMu.Unlock()
 		return sysproxy.ApplyResult{Applied: []string{"Wi-Fi"}}, nil
 	}
-	upRestorePAC = func(_ string) ([]string, []string, error) {
+	appDeps.Daemon.RestorePAC = func(_ string) ([]string, []string, error) {
 		pacMu.Lock()
 		restoreCalls++
 		pacMu.Unlock()
 		return []string{"Wi-Fi"}, nil, nil
 	}
-	upLoadPACState = func(string) (sysproxy.State, bool, error) {
+	appDeps.Daemon.LoadPACState = func(string) (sysproxy.State, bool, error) {
 		return sysproxy.State{}, false, nil
 	}
 
@@ -569,12 +550,13 @@ func TestUpExitToggleDoesNotModifyPAC(t *testing.T) {
 	doneCh := make(chan int, 1)
 	var stderr strings.Builder
 	go func() {
-		doneCh <- serveUp(ctx, upDaemonConfig{
-			Addr:       "127.0.0.1:0",
-			Relay:      "127.0.0.1:9",
-			LogPath:    upLogPath(),
-			Foreground: true,
-			OnReady:    func(bound string) { readyCh <- bound },
+		doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
+			Mode:            daemonModeForegroundDevice,
+			PanelListenAddr: "127.0.0.1:0",
+			RelayOverride:   "127.0.0.1:9",
+			RelaySet:        true,
+			LogPath:         daemonLogFilePath(),
+			OnReady:         func(bound, _ string) { readyCh <- bound },
 		}, &stderr)
 	}()
 
@@ -749,17 +731,17 @@ func TestUpExitToggleDoesNotModifyPAC(t *testing.T) {
 
 func TestUpExitExcludesLocalNode(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
+	withAppDeps(t)
 
-	upLocalNodeName = func() string { return "self-box" }
-	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	appDeps.Daemon.LocalNodeName = func() string { return "self-box" }
+	appDeps.Daemon.ExitListenAddr = func(int) string { return "127.0.0.1:0" }
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) { return sysproxy.ApplyResult{}, nil }
-	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
-	upLoadPACState = func(string) (sysproxy.State, bool, error) { return sysproxy.State{}, false, nil }
+	appDeps.Daemon.ApplyPAC = func(string, string) (sysproxy.ApplyResult, error) { return sysproxy.ApplyResult{}, nil }
+	appDeps.Daemon.RestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
+	appDeps.Daemon.LoadPACState = func(string) (sysproxy.State, bool, error) { return sysproxy.State{}, false, nil }
 
 	rawNodes := []exitNodeInfo{
 		{Name: "self-box", Status: "online", Relay: true, NAT: "cone"},
@@ -768,15 +750,15 @@ func TestUpExitExcludesLocalNode(t *testing.T) {
 	}
 
 	// 1. defaultExitNode skips the local node even when it is first and highest-ranked.
-	best, ok := defaultExitNode(rawNodes)
+	best, ok := defaultExitNode(rawNodes, "self-box")
 	if !ok || best.Name != "peer-relay" {
 		t.Fatalf("defaultExitNode = (%+v, %v), want peer-relay", best, ok)
 	}
 
-	upFetchExitNodes = func(context.Context, string) ([]exitNodeInfo, error) {
-		return rawNodes, nil
+	appDeps.Daemon.FetchRoomInfo = func(context.Context, string) (roomInfo, error) {
+		return roomInfo{Nodes: rawNodes}, nil
 	}
-	upExitDial = func(string, io.Writer) exit.DialFunc {
+	appDeps.Daemon.ExitDial = func(string, io.Writer) exit.DialFunc {
 		return func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
 			return exit.DialResult{Session: &fakeExitSession{}, PathKind: "direct"}, nil
 		}
@@ -787,12 +769,13 @@ func TestUpExitExcludesLocalNode(t *testing.T) {
 	doneCh := make(chan int, 1)
 	var stderr strings.Builder
 	go func() {
-		doneCh <- serveUp(ctx, upDaemonConfig{
-			Addr:       "127.0.0.1:0",
-			Relay:      "127.0.0.1:9",
-			LogPath:    upLogPath(),
-			Foreground: true,
-			OnReady:    func(bound string) { readyCh <- bound },
+		doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
+			Mode:            daemonModeForegroundDevice,
+			PanelListenAddr: "127.0.0.1:0",
+			RelayOverride:   "127.0.0.1:9",
+			RelaySet:        true,
+			LogPath:         daemonLogFilePath(),
+			OnReady:         func(bound, _ string) { readyCh <- bound },
 		}, &stderr)
 	}()
 	var addr string
@@ -862,18 +845,21 @@ func TestUpExitExcludesLocalNode(t *testing.T) {
 
 func TestUpExitMixedServerWiresDialTunnToWebProxy(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
+	withAppDeps(t)
 
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	appDeps.Daemon.FetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
+	appDeps.Daemon.ExitListenAddr = func(int) string { return "127.0.0.1:0" }
 
 	var capturedDialTunn exit.DialTunnFunc
-	origNewExitServer := upNewExitServer
-	upNewExitServer = func(cfg exit.MixedConfig) (*exit.MixedServer, error) {
+	var capturedShouldRewriteTunn func(string, uint16) bool
+	origNewExitServer := appDeps.Daemon.NewExitServer
+	appDeps.Daemon.NewExitServer = func(cfg exit.MixedConfig) (*exit.MixedServer, error) {
 		capturedDialTunn = cfg.DialTunn
+		capturedShouldRewriteTunn = cfg.ShouldRewriteTunn
 		return origNewExitServer(cfg)
 	}
 
@@ -882,12 +868,13 @@ func TestUpExitMixedServerWiresDialTunnToWebProxy(t *testing.T) {
 	doneCh := make(chan int, 1)
 	var stderr strings.Builder
 	go func() {
-		doneCh <- serveUp(ctx, upDaemonConfig{
-			Addr:       "127.0.0.1:0",
-			Relay:      "127.0.0.1:9",
-			LogPath:    upLogPath(),
-			Foreground: true,
-			OnReady:    func(bound string) { readyCh <- bound },
+		doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
+			Mode:            daemonModeForegroundDevice,
+			PanelListenAddr: "127.0.0.1:0",
+			RelayOverride:   "127.0.0.1:9",
+			RelaySet:        true,
+			LogPath:         daemonLogFilePath(),
+			OnReady:         func(bound, _ string) { readyCh <- bound },
 		}, &stderr)
 	}()
 
@@ -907,6 +894,15 @@ func TestUpExitMixedServerWiresDialTunnToWebProxy(t *testing.T) {
 
 	if capturedDialTunn == nil {
 		t.Fatal("serveUp did not wire exit.MixedConfig.DialTunn")
+	}
+	if capturedShouldRewriteTunn == nil {
+		t.Fatal("serveUp did not wire exit.MixedConfig.ShouldRewriteTunn")
+	}
+	if capturedShouldRewriteTunn("hel1.tunn", 6420) {
+		t.Fatal("ShouldRewriteTunn(hel1.tunn, 6420) = true with empty prefs, want false")
+	}
+	if capturedShouldRewriteTunn("example.com", 80) {
+		t.Fatal("ShouldRewriteTunn(example.com, 80) = true, want false")
 	}
 	// Verify it delegates to webproxy.Handler.DialNode (invalid node name yields webproxy error).
 	if _, err := capturedDialTunn(context.Background(), "a.b", 8080); err == nil || !strings.Contains(err.Error(), "webproxy: invalid node name") {
@@ -989,20 +985,20 @@ func TestFetchRoomNodesArgsFor(t *testing.T) {
 }
 
 func TestRefreshExitNodesDeduplicatesConcurrentCalls(t *testing.T) {
-	saveUpSeams(t)
+	withAppDeps(t)
 
 	synctest.Test(t, func(t *testing.T) {
 		var fetchCalls atomic.Int32
 		started := make(chan struct{}, 4)
 		release := make(chan struct{})
-		upFetchExitNodes = func(_ context.Context, _ string) ([]exitNodeInfo, error) {
+		appDeps.Daemon.FetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
 			fetchCalls.Add(1)
 			started <- struct{}{}
 			<-release
-			return []exitNodeInfo{
+			return roomInfo{Nodes: []exitNodeInfo{
 				{Name: "plain", Status: "online", Relay: false},
 				{Name: "gpu", Status: "online", Relay: true, NAT: "full-cone"},
-			}, nil
+			}}, nil
 		}
 
 		rt := &upRuntime{
@@ -1047,24 +1043,24 @@ func TestRefreshExitNodesDeduplicatesConcurrentCalls(t *testing.T) {
 }
 
 func TestRefreshExitNodesCancelledWaiterDoesNotCorruptSharedFetch(t *testing.T) {
-	saveUpSeams(t)
+	withAppDeps(t)
 
 	synctest.Test(t, func(t *testing.T) {
 		var fetchCalls atomic.Int32
 		var fetchCtxErr atomic.Value
 		started := make(chan struct{}, 2)
 		release := make(chan struct{})
-		upFetchExitNodes = func(ctx context.Context, _ string) ([]exitNodeInfo, error) {
+		appDeps.Daemon.FetchRoomInfo = func(ctx context.Context, _ string) (roomInfo, error) {
 			fetchCalls.Add(1)
 			started <- struct{}{}
 			<-release
 			if err := ctx.Err(); err != nil {
 				fetchCtxErr.Store(err)
-				return nil, err
+				return roomInfo{}, err
 			}
-			return []exitNodeInfo{
+			return roomInfo{Nodes: []exitNodeInfo{
 				{Name: "gpu", Status: "online", Relay: true, NAT: "full-cone"},
-			}, nil
+			}}, nil
 		}
 
 		rt := &upRuntime{
@@ -1124,9 +1120,9 @@ func TestRefreshExitNodesCancelledWaiterDoesNotCorruptSharedFetch(t *testing.T) 
 }
 
 func TestUpExitDirectHosts(t *testing.T) {
-	def := upExitDirectHosts()
+	def := exitdial.DirectHosts()
 	if len(def) == 0 {
-		t.Fatalf("upExitDirectHosts() = empty, want STUN secondary hosts")
+		t.Fatalf("exitdial.DirectHosts() = empty, want STUN secondary hosts")
 	}
 	hasHost := func(list []string, want string) bool {
 		for _, h := range list {
@@ -1137,7 +1133,7 @@ func TestUpExitDirectHosts(t *testing.T) {
 		return false
 	}
 	if hasHost(def, upDefaultRelay) {
-		t.Fatalf("upExitDirectHosts() unexpectedly contains central relay %q: %v", upDefaultRelay, def)
+		t.Fatalf("exitdial.DirectHosts() unexpectedly contains central relay %q: %v", upDefaultRelay, def)
 	}
 	for _, raw := range stun.DefaultSecondaries {
 		h := raw
@@ -1146,7 +1142,7 @@ func TestUpExitDirectHosts(t *testing.T) {
 		}
 		h = strings.ToLower(strings.TrimRight(strings.TrimSpace(h), "."))
 		if !hasHost(def, h) {
-			t.Errorf("upExitDirectHosts() missing STUN host %q: %v", h, def)
+			t.Errorf("exitdial.DirectHosts() missing STUN host %q: %v", h, def)
 		}
 	}
 }
@@ -1176,17 +1172,18 @@ func TestExcludeUpSelfProxy(t *testing.T) {
 
 func TestUpExitMixedServerWiresDirectHostsAndBypassIP(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
+	withAppDeps(t)
 	t.Setenv(ssh443.ExcludeProxyEnv, "")
 	_ = os.Unsetenv(ssh443.ExcludeProxyEnv)
 
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	appDeps.Daemon.FetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
+	appDeps.Daemon.ExitListenAddr = func(int) string { return "127.0.0.1:0" }
 
-	stunHost := upExitDirectHosts()[0]
+	stunHost := exitdial.DirectHosts()[0]
 	stunIP := netip.MustParseAddr("198.51.100.55")
 	relayIP := netip.MustParseAddr("198.51.100.66")
 
@@ -1194,8 +1191,8 @@ func TestUpExitMixedServerWiresDirectHostsAndBypassIP(t *testing.T) {
 		capturedDirectHosts []string
 		capturedSrv         *exit.MixedServer
 	)
-	origNewExitServer := upNewExitServer
-	upNewExitServer = func(cfg exit.MixedConfig) (*exit.MixedServer, error) {
+	origNewExitServer := appDeps.Daemon.NewExitServer
+	appDeps.Daemon.NewExitServer = func(cfg exit.MixedConfig) (*exit.MixedServer, error) {
 		capturedDirectHosts = append([]string(nil), cfg.DirectHosts...)
 		// Avoid real DNS lookups in tests.
 		cfg.ResolveDirect = func(ctx context.Context, host string) ([]netip.Addr, error) {
@@ -1218,12 +1215,13 @@ func TestUpExitMixedServerWiresDirectHostsAndBypassIP(t *testing.T) {
 	doneCh := make(chan int, 1)
 	var stderr strings.Builder
 	go func() {
-		doneCh <- serveUp(ctx, upDaemonConfig{
-			Addr:       "127.0.0.1:0",
-			Relay:      "relay.example.test:2222",
-			LogPath:    upLogPath(),
-			Foreground: true,
-			OnReady:    func(bound string) { readyCh <- bound },
+		doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
+			Mode:            daemonModeForegroundDevice,
+			PanelListenAddr: "127.0.0.1:0",
+			RelayOverride:   "relay.example.test:2222",
+			RelaySet:        true,
+			LogPath:         daemonLogFilePath(),
+			OnReady:         func(bound, _ string) { readyCh <- bound },
 		}, &stderr)
 	}()
 
@@ -1299,23 +1297,23 @@ func TestUpExitMixedServerWiresDirectHostsAndBypassIP(t *testing.T) {
 
 func TestUpExitDirectBypassClearsOnSwitchAndDisable(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
+	withAppDeps(t)
 
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
-	upFetchExitNodes = func(_ context.Context, _ string) ([]exitNodeInfo, error) {
-		return []exitNodeInfo{
+	appDeps.Daemon.ExitListenAddr = func(int) string { return "127.0.0.1:0" }
+	appDeps.Daemon.FetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
+		return roomInfo{Nodes: []exitNodeInfo{
 			{Name: "exit-a", Status: "online", Relay: true, NAT: "full-cone", HostKey: "hk-a"},
 			{Name: "exit-b", Status: "online", Relay: true, NAT: "full-cone", HostKey: "hk-b"},
-		}, nil
+		}}, nil
 	}
 
 	ipA := netip.MustParseAddr("93.184.216.34")
 	ipB := netip.MustParseAddr("93.184.216.35")
-	upExitDial = func(_ string, _ io.Writer) exit.DialFunc {
+	appDeps.Daemon.ExitDial = func(_ string, _ io.Writer) exit.DialFunc {
 		return func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
 			switch node.Name {
 			case "exit-a":
@@ -1329,8 +1327,8 @@ func TestUpExitDirectBypassClearsOnSwitchAndDisable(t *testing.T) {
 	}
 
 	var capturedSrv *exit.MixedServer
-	origNewExitServer := upNewExitServer
-	upNewExitServer = func(cfg exit.MixedConfig) (*exit.MixedServer, error) {
+	origNewExitServer := appDeps.Daemon.NewExitServer
+	appDeps.Daemon.NewExitServer = func(cfg exit.MixedConfig) (*exit.MixedServer, error) {
 		cfg.ResolveDirect = func(context.Context, string) ([]netip.Addr, error) { return nil, nil }
 		srv, err := origNewExitServer(cfg)
 		capturedSrv = srv
@@ -1342,12 +1340,13 @@ func TestUpExitDirectBypassClearsOnSwitchAndDisable(t *testing.T) {
 	doneCh := make(chan int, 1)
 	var stderr strings.Builder
 	go func() {
-		doneCh <- serveUp(ctx, upDaemonConfig{
-			Addr:       "127.0.0.1:0",
-			Relay:      "relay.example.test:2222",
-			LogPath:    upLogPath(),
-			Foreground: true,
-			OnReady:    func(bound string) { readyCh <- bound },
+		doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
+			Mode:            daemonModeForegroundDevice,
+			PanelListenAddr: "127.0.0.1:0",
+			RelayOverride:   "relay.example.test:2222",
+			RelaySet:        true,
+			LogPath:         daemonLogFilePath(),
+			OnReady:         func(bound, _ string) { readyCh <- bound },
 		}, &stderr)
 	}()
 
@@ -1409,5 +1408,37 @@ func TestUpExitDirectBypassClearsOnSwitchAndDisable(t *testing.T) {
 	if capturedSrv.IsBypassIP(ipA) || capturedSrv.IsBypassIP(ipB) {
 		t.Fatalf("IsBypassIP after disable: ipA=%v ipB=%v, want false/false",
 			capturedSrv.IsBypassIP(ipA), capturedSrv.IsBypassIP(ipB))
+	}
+}
+
+func TestUpExitClientConfigWiresThreeModeExitDial(t *testing.T) {
+	withAppDeps(t)
+
+	exitCfg := newUpExitClientConfig("relay.example.test", io.Discard, nil, nil)
+	if exitCfg.Dial == nil || exitCfg.PeerRelayDial == nil || exitCfg.DirectDial == nil {
+		t.Fatalf("newUpExitClientConfig missing 3-mode dialers: dial=%v peerRelay=%v direct=%v",
+			exitCfg.Dial != nil, exitCfg.PeerRelayDial != nil, exitCfg.DirectDial != nil)
+	}
+	if exitCfg.DegradedRelays == nil {
+		t.Fatal("newUpExitClientConfig did not wire shared DegradedRelays tracker")
+	}
+	if exitCfg.OnReset == nil {
+		t.Fatal("newUpExitClientConfig did not wire OnReset")
+	}
+
+	// Custom dial override returns single-dial config without background probes.
+	var customCalled bool
+	customCfg := newUpExitClientConfig("relay.example.test", io.Discard, nil, func(relay string, _ io.Writer) exit.DialFunc {
+		return func(context.Context, exit.ExitNode) (exit.DialResult, error) {
+			customCalled = true
+			return exit.DialResult{}, nil
+		}
+	})
+	if customCfg.PeerRelayDial != nil || customCfg.DirectDial != nil {
+		t.Fatalf("customDial config unexpectedly set PeerRelayDial/DirectDial")
+	}
+	_, _ = customCfg.Dial(context.Background(), exit.ExitNode{Name: "exit-a"})
+	if !customCalled {
+		t.Fatal("customDial was not invoked")
 	}
 }

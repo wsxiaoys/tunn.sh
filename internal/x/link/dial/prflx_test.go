@@ -162,7 +162,12 @@ func (prflxPipeDuplex) CloseWrite() error { return nil }
 
 func TestRelayFirstRacePrflxCarryover(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// Relay wins instantly so dt's carryover clock starts at ~t=0. Once a
+	// PunchPing is observed, the 1-RTT prflx dial takes ~20-50ms, so 2s
+	// carryover gives >10x headroom; the prior flake was a dropped pre-arm
+	// 10ms ping burst (now retransmitted every 20ms), not the budget.
+	const carryover = 2 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), carryover+3*time.Second)
 	defer cancel()
 
 	key := testHostKey(t)
@@ -179,7 +184,7 @@ func TestRelayFirstRacePrflxCarryover(t *testing.T) {
 			Log:              io.Discard,
 			HeadStart:        10 * time.Millisecond,
 			WanWindow:        300 * time.Millisecond,
-			CarryoverTimeout: 2 * time.Second,
+			CarryoverTimeout: carryover,
 			startRelayFn: func(_ context.Context, ch chan<- *winner) {
 				ch <- &winner{kind: "relay", rw: prflxPipeDuplex{c1}}
 			},
@@ -224,10 +229,13 @@ func TestRelayFirstRacePrflxCarryover(t *testing.T) {
 
 	callerAddr := r.packetConn().LocalAddr().(*net.UDPAddr)
 	pingTarget := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: callerAddr.Port}
-	sendPingAndWaitPong(t, node.Sim, pingTarget, tok)
+	pingCtx, pingCancel := context.WithCancel(ctx)
+	defer pingCancel()
+	go sendPingUntilCancel(pingCtx, node.Sim, pingTarget, tok)
 
 	select {
 	case cw, ok := <-carry:
+		pingCancel()
 		if !ok || cw == nil {
 			t.Fatalf("carry closed without prflx winner (ok=%v)", ok)
 		}
@@ -235,7 +243,9 @@ func TestRelayFirstRacePrflxCarryover(t *testing.T) {
 		if cw.kind != "direct-wan" {
 			t.Fatalf("carry winner kind = %q, want direct-wan", cw.kind)
 		}
-	case <-time.After(3 * time.Second):
+	// +1s gives the tracker close/cancel a scheduling margin under -race load.
+	case <-time.After(carryover + time.Second):
+		pingCancel()
 		t.Fatal("timed out waiting for prflx carryover winner")
 	}
 }
@@ -351,14 +361,15 @@ func TestProbeUpgradeLearnNoEarlyWatchPunchAndPrflx(t *testing.T) {
 
 		// Send PunchPing from observer socket WHILE PunchResp is still in
 		// flight to prove learnNoEarly armed watchPunch before Exchange!
-		// Wall-clock assumption: under -race on a 2-vCPU runner, the dialer's
-		// readNonQUIC goroutine may need more than 1s to be scheduled and
-		// answer the PunchPing; size the budget within the 5s outer test
-		// context so a missing PunchPong still reaches the pongSeen check.
-		_, _ = obs.WriteTo(link.EncodePunchProbe(link.PunchKindPing, req.Token), pingTarget)
+		// Retransmit on every 250ms read-timeout slice: a single loopback
+		// datagram can be dropped or delayed under -race/parallel load, and we
+		// must observe PunchPong before Exchange returns (within the 5s outer
+		// test context so a missing PunchPong still reaches the pongSeen check).
+		pingPkt := link.EncodePunchProbe(link.PunchKindPing, req.Token)
 		obsDeadline := time.Now().Add(3 * time.Second)
 		buf := make([]byte, 256)
 		for time.Now().Before(obsDeadline) {
+			_, _ = obs.WriteTo(pingPkt, pingTarget)
 			step := time.Until(obsDeadline)
 			if step > 250*time.Millisecond {
 				step = 250 * time.Millisecond
@@ -379,10 +390,10 @@ func TestProbeUpgradeLearnNoEarlyWatchPunchAndPrflx(t *testing.T) {
 		}
 
 		// Also send PunchPing from node.Sim while PunchResp is in flight so
-		// its address is buffered and handed off to raceMode!
+		// its address is buffered and handed off to raceMode! readNonQUIC calls
+		// waiter.signalPunch synchronously before sending PunchPong, so
+		// receiving PunchPong guarantees the address is already buffered.
 		sendPingAndWaitPong(t, node.Sim, pingTarget, req.Token)
-		// Brief pause so readNonQUIC buffers the address before Exchange returns.
-		time.Sleep(20 * time.Millisecond)
 
 		return link.PunchResp{
 			OK:      true,

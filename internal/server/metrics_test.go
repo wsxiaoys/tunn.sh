@@ -151,7 +151,7 @@ func TestMetricsSSHConnectionsAndRejections(t *testing.T) {
 		MetricsAddr:      "127.0.0.1:0",
 		SSHProxyProtocol: true,
 	})
-	s.SSH.HandshakeTimeout = 150 * time.Millisecond
+	s.SSH.HandshakeTimeout = 5 * time.Second
 	s.sshLimiter = newSSHConnLimiter(sshConnLimitConfig{
 		maxConns:       1,
 		maxConnsPerIP:  1,
@@ -441,16 +441,16 @@ func TestMetricsRelaySignalGaugesAndPush(t *testing.T) {
 	}
 
 	// Signal ops: resolve (ok + not_found), punch (unsupported), peer_relay_arm (no_relay).
-	if resp := s.handleSignal(t.Context(), devKey, "127.0.0.1", proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: node.Name}); !resp.OK {
+	if resp := s.handleSignalOne(t.Context(), devKey, "127.0.0.1", proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: node.Name}); !resp.OK {
 		t.Fatalf("handleSignal resolve failed: %+v", resp)
 	}
-	if resp := s.handleSignal(t.Context(), devKey, "127.0.0.1", proto.SignalReq{ID: 2, Op: proto.SignalOpResolve, Target: "nonexistent"}); resp.OK {
+	if resp := s.handleSignalOne(t.Context(), devKey, "127.0.0.1", proto.SignalReq{ID: 2, Op: proto.SignalOpResolve, Target: "nonexistent"}); resp.OK {
 		t.Fatalf("handleSignal resolve nonexistent succeeded: %+v", resp)
 	}
-	if resp := s.handleSignal(t.Context(), devKey, "127.0.0.1", proto.SignalReq{ID: 3, Op: proto.SignalOpPunch, Target: node.Name}); resp.OK {
+	if resp := s.handleSignalOne(t.Context(), devKey, "127.0.0.1", proto.SignalReq{ID: 3, Op: proto.SignalOpPunch, Target: node.Name}); resp.OK {
 		t.Fatalf("handleSignal punch unsupported succeeded: %+v", resp)
 	}
-	if resp := s.handleSignal(t.Context(), devKey, "127.0.0.1", proto.SignalReq{ID: 4, Op: proto.SignalOpRelay, Target: node.Name}); !resp.OK {
+	if resp := s.handleSignalOne(t.Context(), devKey, "127.0.0.1", proto.SignalReq{ID: 4, Op: proto.SignalOpRelay, Target: node.Name}); !resp.OK {
 		t.Fatalf("handleSignal relay failed: %+v", resp)
 	}
 

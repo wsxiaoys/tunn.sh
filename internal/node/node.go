@@ -44,14 +44,15 @@ const (
 
 // Config configures a node.
 type Config struct {
-	Server   string      // tunn.sh address: "host" or "host:port"
-	SSH      []string    // ssh command prefix, e.g. ["ssh", "-i", "key"]
-	CacheDir string      // ~/.cache/tunn.sh — regenerable (the self-updated binary)
-	StateDir string      // ~/.local/state/tunn.sh — runtime state (daemon pid/log/status); deletable
-	DataDir  string      // ~/.local/share/tunn.sh — durable user data (host key); "" = unset
-	Shell    string      // command for plain interactive logins ("" = login shell)
-	Persist  PersistMode // Windows persistence mode (auto / system / session)
-	Log      io.Writer
+	Server    string      // tunn.sh address: "host" or "host:port"
+	SSH       []string    // ssh command prefix, e.g. ["ssh", "-i", "key"]
+	CacheDir  string      // ~/.cache/tunn.sh — regenerable (the self-updated binary)
+	StateDir  string      // ~/.local/state/tunn.sh — runtime state (daemon pid/log/status); deletable
+	DataDir   string      // ~/.local/share/tunn.sh — durable user data (host key); "" = unset
+	ConfigDir string      // ~/.config/tunn.sh — user configuration (NOTES.md); "" = unset
+	Shell     string      // command for plain interactive logins ("" = login shell)
+	Persist   PersistMode // Windows persistence mode (auto / system / session)
+	Log       io.Writer
 
 	// StunPrimary and StunSecondary configure the rung-2 STUN gather (the
 	// node's srflx mapping and symmetric-NAT check). Empty derives defaults:
@@ -61,9 +62,12 @@ type Config struct {
 	StunPrimary   string
 	StunSecondary string
 
-	// NoRelay opts a node out of serving as an in-room peer relay (rung 3):
-	// it does not advertise the StreamRelay capability, so the server never
-	// picks it as R. Set by `tunn connect --peer-relay=false` / TUNN_PEER_RELAY=0.
+	// NoRelay opts a node out of serving as an in-room peer relay R (and exit
+	// node): it omits StreamRelay from its hello so the server never picks it
+	// as R or advertises it as a relay/exit candidate. The node still
+	// advertises StreamPunch and accepts StreamRelay with Role "target" so
+	// callers can reach it via AMP or an in-room peer relay. Set by
+	// `tunn connect --peer-relay=false` / TUNN_PEER_RELAY=0.
 	NoRelay bool
 
 	// NoMDNS opts a node out of mDNS LAN peer advertising/discovery. Set by
@@ -91,6 +95,29 @@ type Config struct {
 	// listener (and its session-resume manager) is constructed.
 	OnDirectListener func(*listener.Listener)
 
+	// SignalOpener, when non-nil, is attached to the live relay yamux session
+	// whenever the server's TypeWelcome advertises SignalStream, and detached
+	// when the session ends. This lets a host (e.g. the unified local daemon's
+	// SignalMux) open StreamSignal streams over the node's existing uplink.
+	SignalOpener *SignalOpener
+
+	// SkipDaemonLock tells Run that the caller (the unified local daemon
+	// supervisor) already holds the $state/daemon.pid single-instance flock and
+	// Windows stop-event watcher for the process lifetime, so Run must not
+	// acquire or release daemon.pid itself.
+	SkipDaemonLock bool
+
+	// BusyCheck, when non-nil, is consulted during self-upgrade idle checks.
+	// Returning true defers self-upgrade (e.g. while the unified daemon's Device
+	// subsystem has active Exit or proxy sessions).
+	BusyCheck func() bool
+
+	// ExtraDaemonArgs holds additional CLI flags appended to the `tunn _daemon`
+	// argv constructed by daemonArgs (used by the unified daemon supervisor to
+	// preserve supervisor flags such as --port, --no-panel, and --log across
+	// self-upgrade re-exec).
+	ExtraDaemonArgs []string
+
 	// hooks injects test seams without mutating package-level state. Nil in
 	// production; every accessor on *nodeHooks is nil-safe.
 	hooks *nodeHooks
@@ -98,6 +125,10 @@ type Config struct {
 	// sshFallback records whether the current relay connection is riding the
 	// :443 WebSocket bridge so self-upgrade downloads take the same fallback.
 	sshFallback bool
+
+	// transportFile is an internal per-attempt temp file populated by the
+	// Happy Eyeballs `_ssh443 --tcp` ProxyCommand ("443" or "22").
+	transportFile string
 
 	// downloadURL is the HTTPS client binary URL advertised in TypeWelcome.
 	// When non-empty, downloadSelf fetches over HTTPS instead of SSH download.
@@ -130,6 +161,7 @@ type nodeHooks struct {
 	preflightCheck    func(context.Context, string) error
 	renameFile        func(string, string) error
 	reapChildren      func(time.Duration)
+	notePollInterval  time.Duration
 }
 
 func (h *nodeHooks) backoff() time.Duration {
@@ -216,6 +248,13 @@ func (h *nodeHooks) reap() func(time.Duration) {
 	return reapChildren
 }
 
+func (h *nodeHooks) notePoll() time.Duration {
+	if h != nil && h.notePollInterval > 0 {
+		return h.notePollInterval
+	}
+	return defaultNotePollInterval
+}
+
 // FatalError is a server-side refusal — revoked, replaced, room closed — so
 // retrying will not help. `tunn _daemon` exits 0 for it (see
 // cmd/tunn.runDaemon), which is how a supervisor is told to leave the node
@@ -267,13 +306,16 @@ func Run(ctx context.Context, cfg Config) error {
 		defer rl.Close()
 		cfg.Log = rl
 	}
-	lock, err := lockDaemon(cfg.StateDir)
-	if err != nil {
-		return err
+	if !cfg.SkipDaemonLock {
+		lock, err := lockDaemon(cfg.StateDir)
+		if err != nil {
+			return err
+		}
+		defer lock.release()
+		var stopEventWatch func()
+		ctx, stopEventWatch = watchStopEvent(ctx, cfg.StateDir)
+		defer stopEventWatch()
 	}
-	defer lock.release()
-	ctx, stopEventWatch := watchStopEvent(ctx, cfg.StateDir)
-	defer stopEventWatch()
 	if err := CheckIdentity(cfg); err != nil {
 		return &FatalError{Msg: err.Error()}
 	}
@@ -299,6 +341,7 @@ func Run(ctx context.Context, cfg Config) error {
 	srv.ctx = ctx
 	srv.log = cfg.Log
 	srv.status = status
+	srv.busyCheck = cfg.BusyCheck
 
 	// Bind the direct listener (and session-resume manager) once for the
 	// process lifetime, before dialing the relay, so the candidate port is
@@ -348,6 +391,9 @@ func Run(ctx context.Context, cfg Config) error {
 	if initName == "" {
 		initName = strings.TrimSpace(os.Getenv("TUNN_NODE"))
 	}
+	if initRoom != "" {
+		srv.setRoom(initRoom)
+	}
 	if initRoom != "" || initName != "" {
 		direct.SetRoom(initRoom, initName)
 	}
@@ -378,17 +424,26 @@ func Run(ctx context.Context, cfg Config) error {
 	everConnected := false
 	initBackoff := cfg.hooks.backoff()
 	backoff := initBackoff
-	// useFallback starts set when the policy forces :443; in auto mode any
-	// direct :22 failure before handshake flips it on and the node retries over
-	// :443 immediately without sleeping. On roam or backoff wake it re-arms so
-	// moving back to an open network recovers :22.
+	// useFallback starts set when the policy forces :443; in auto mode the
+	// uplink uses Happy Eyeballs (:22 250ms head start racing :443), and any
+	// direct failure before handshake also retries over :443 immediately without
+	// sleeping. The last working transport is preserved across non-roam
+	// reconnects (edge deploys / blips) and only re-armed to re-probe :22 on a
+	// genuine netmon change.
 	useFallback, triedFallback := resetSSH443(cfg)
+	lastWorkingFallback := false
 	for {
 		start := time.Now()
 		attemptConnected := false
+		srv.lastConnectedFallback.Store(useFallback)
 		err := cfg.hooks.connect()(ctx, cfg, srv, direct, &attemptConnected, useFallback)
 		if attemptConnected {
 			everConnected = true
+			lastWorkingFallback = srv.lastConnectedFallback.Load()
+			if lastWorkingFallback {
+				useFallback = true
+				triedFallback = true
+			}
 		}
 		if ctx.Err() != nil {
 			return nil
@@ -401,6 +456,7 @@ func Run(ctx context.Context, cfg Config) error {
 			// to :443 at once.
 			fmt.Fprintf(cfg.Log, "tunn.sh: relay tunnel torn down after a network change; reconnecting now\n")
 			backoff = initBackoff
+			lastWorkingFallback = false
 			useFallback, triedFallback = resetSSH443(cfg)
 			continue
 		}
@@ -449,13 +505,22 @@ func Run(ctx context.Context, cfg Config) error {
 				RetryIn:   backoff.String(),
 			})
 		}
-		if !waitReconnect(ctx, cfg.Log, &changes, &backoff, initBackoff) {
+		ok, netChanged := waitReconnect(ctx, cfg.Log, &changes, &backoff, initBackoff)
+		if !ok {
 			return nil
 		}
-		// Re-arm :22 -> :443 probing after waking from backoff or a network
-		// change so moving back to an open network recovers :22 (while a
-		// blocked :22 falls back immediately to :443 without sleeping).
-		useFallback, triedFallback = resetSSH443(cfg)
+		if netChanged {
+			// Genuine network roam (wake or interface switch): re-arm
+			// :22 -> :443 probing so moving back to an open network recovers :22.
+			lastWorkingFallback = false
+			useFallback, triedFallback = resetSSH443(cfg)
+		} else if lastWorkingFallback && ssh443Applies(cfg) && cfg.hooks.ssh443Policy(cfg.DataDir) == "auto" {
+			// Non-roam reconnect (e.g. edge deploy or transient blip): preserve
+			// the last working :443 transport so we do not regress to probing :22.
+			useFallback, triedFallback = true, true
+		} else {
+			useFallback, triedFallback = resetSSH443(cfg)
+		}
 	}
 }
 
@@ -469,13 +534,13 @@ func resetSSH443(cfg Config) (useFallback, triedFallback bool) {
 	return false, false
 }
 
-func waitReconnect(ctx context.Context, log io.Writer, changes *<-chan netmon.Change, backoff *time.Duration, initBackoff time.Duration) bool {
+func waitReconnect(ctx context.Context, log io.Writer, changes *<-chan netmon.Change, backoff *time.Duration, initBackoff time.Duration) (ok bool, netChanged bool) {
 	timer := time.NewTimer(jitterBackoff(*backoff))
 	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return false
+			return false, false
 		case ch, ok := <-watchChanges(*changes):
 			if !ok {
 				*changes = nil
@@ -486,10 +551,10 @@ func waitReconnect(ctx context.Context, log io.Writer, changes *<-chan netmon.Ch
 			// rest of the timer.
 			fmt.Fprintf(log, "tunn.sh: network changed (%s); reconnecting now\n", ch.Reason)
 			*backoff = initBackoff
-			return true
+			return true, true
 		case <-timer.C:
 			*backoff = min(*backoff*2, 30*time.Second)
-			return true
+			return true, false
 		}
 	}
 }

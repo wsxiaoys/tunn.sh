@@ -1,6 +1,19 @@
 export interface Conflict {
-  target?: string;
-  detail?: string;
+  target: string;
+  kind: string;
+  detail: string;
+}
+
+export interface WebToggleResp {
+  enabled: boolean;
+  pac_url: string;
+  pac_state: string;
+  applied?: string[];
+  conflicts?: Conflict[];
+  unsupported?: boolean;
+  unsupported_reason?: string;
+  restored?: string[];
+  skipped?: string[];
 }
 
 export interface RecentOrigin {
@@ -31,6 +44,29 @@ export interface ExitStatus {
   nodes_fetch_error?: string;
 }
 
+export interface DialSessionRecord {
+  pid: number;
+  target: string;
+  port?: string;
+  route?: string;
+  amp?: boolean;
+  rtt_ms?: number;
+  started_at: string;
+  updated_at: string;
+}
+
+export interface InboundSessionRecord {
+  id: string;
+  service: string; // "ssh" | "exit"
+  peer: string;
+  peer_kind?: string; // "node" | "device" | "unknown"
+  device?: string;
+  fp?: string;
+  route?: string;
+  started_at: string;
+  updated_at: string;
+}
+
 export interface DeviceStatus {
   installed: boolean;
   running: boolean;
@@ -50,6 +86,12 @@ export interface DeviceStatus {
   unsupported?: boolean;
   unsupported_reason?: string;
   exit?: ExitStatus;
+  sessions?: DialSessionRecord[];
+}
+
+export interface RoomRoles {
+  device: boolean;
+  node: boolean;
 }
 
 export interface StatusReport {
@@ -59,11 +101,16 @@ export interface StatusReport {
   unit_path?: string;
   state_dir: string;
   log_path: string;
+  notes_path?: string;
   binary: string;
   state?: string;
   room?: string;
   node?: string;
   relay?: string;
+  panel_port?: number;
+  node_enabled?: boolean;
+  device_enabled?: boolean;
+  room_roles?: RoomRoles;
   transport?: string;
   nat?: string;
   direct_port?: number;
@@ -72,7 +119,37 @@ export interface StatusReport {
   since?: string;
   last_error?: string;
   retry_in?: string;
+  inbound_sessions?: InboundSessionRecord[];
   device: DeviceStatus;
+}
+
+export interface PingRouteResult {
+  route: string;
+  amp?: boolean;
+  status: string;
+  detail?: string;
+  count?: number;
+  lost?: number;
+  min_ms?: number;
+  avg_ms?: number;
+  p95_ms?: number;
+  up_mbs?: number;
+  down_mbs?: number;
+  connect_ms?: number;
+  error?: string;
+}
+
+export interface PingResult {
+  target: string;
+  caller_nat?: string;
+  node_nat?: string;
+  region?: string;
+  routes: PingRouteResult[];
+  verdict: string;
+}
+
+export interface PingCacheResp {
+  results: Record<string, PingResult>;
 }
 
 export interface RewriteReq {
@@ -99,6 +176,8 @@ export interface ExitUpdateReq {
   node?: string;
 }
 
+export type LogSource = "all" | "node" | "device" | "panel";
+
 export class ApiHttpError extends Error {
   readonly status: number;
 
@@ -122,14 +201,16 @@ export async function fetchStatus(): Promise<StatusReport> {
   return (await res.json()) as StatusReport;
 }
 
-export async function postWeb(enabled: boolean): Promise<unknown> {
+export async function postWeb(enabled: boolean): Promise<WebToggleResp> {
   const res = await fetch("/v1/web", {
     method: "POST",
     cache: "no-store",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ enabled }),
   });
-  const body = (await res.json().catch(() => ({}))) as { error?: string };
+  const body = (await res.json().catch(() => ({}))) as WebToggleResp & {
+    error?: string;
+  };
   if (!res.ok) {
     throw new ApiHttpError(res.status, body.error || `HTTP ${res.status}`);
   }
@@ -188,15 +269,44 @@ export async function postExit(payload: ExitUpdateReq): Promise<ExitStatus> {
   return body;
 }
 
+export async function fetchPingCache(): Promise<Record<string, PingResult>> {
+  const res = await fetch("/v1/ping", { cache: "no-store" });
+  if (!res.ok) {
+    throw new ApiHttpError(res.status, `HTTP ${res.status}`);
+  }
+  const body = (await res.json()) as PingCacheResp;
+  return body && body.results ? body.results : {};
+}
+
+export async function postPing(target: string): Promise<PingResult> {
+  const res = await fetch("/v1/ping", {
+    method: "POST",
+    cache: "no-store",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ target }),
+  });
+  const body = (await res.json().catch(() => ({}))) as PingResult & {
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new ApiHttpError(res.status, body.error || `HTTP ${res.status}`);
+  }
+  return body;
+}
+
 export interface OpenLogsOptions {
   url?: string;
+  source?: LogSource;
   onOpen: () => void;
   onLine: (line: string) => void;
   onError: () => void;
 }
 
 export function openLogs(options: OpenLogsOptions): () => void {
-  const es = new EventSource(options.url ?? "/v1/logs?n=200&follow=1");
+  const defaultURL = options.source
+    ? `/v1/logs?n=200&follow=1&source=${encodeURIComponent(options.source)}`
+    : "/v1/logs?n=200&follow=1";
+  const es = new EventSource(options.url ?? defaultURL);
   es.onopen = () => {
     options.onOpen();
   };

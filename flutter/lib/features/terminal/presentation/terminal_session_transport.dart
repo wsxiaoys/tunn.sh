@@ -13,7 +13,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_ctrl_coordinato
 import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_reconnect_coordinator.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_connection_status.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_focus_tracker.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_io_bridge.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tunnel_route_tracker.dart';
@@ -24,7 +24,7 @@ import 'package:vt/vt.dart';
 /// error teardown, and debounced files-cache prefetching.
 class TerminalSessionTransport {
   TerminalSessionTransport({
-    required this.host,
+    required this._host,
     required this.repository,
     required this.prefetchDebounce,
     required this.keyboard,
@@ -45,7 +45,12 @@ class TerminalSessionTransport {
     required this._onLastTabClosed,
   });
 
-  final RoomTarget host;
+  RoomTarget _host;
+  RoomTarget get host => _host;
+
+  void updateHost(RoomTarget host) {
+    _host = host;
+  }
   final SshTerminalRepository repository;
   final Duration prefetchDebounce;
   final TerminalKeyboardController keyboard;
@@ -276,10 +281,10 @@ class TerminalSessionTransport {
     _disconnecting = false;
   }
 
-  Future<void> closeSessionForReconnect() async {
+  Future<void> closeSessionForReconnect({String reason = 'reconnect'}) async {
     _disconnecting = true;
     try {
-      await closeSession(reason: 'reconnect');
+      await closeSession(reason: reason);
     } finally {
       // Unconditional: a throw from the teardown must not leave
       // _disconnecting latched. connect() and disconnect() both early-return

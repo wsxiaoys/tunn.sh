@@ -32,9 +32,44 @@ func ProxyCommand(exe, url string, identities []string) string {
 	return proxyCommandFor(runtime.GOOS, exe, url, identities)
 }
 
+// ProxyCommandAuto renders the ssh ProxyCommand value that runs a Happy
+// Eyeballs race between direct TCP (tcpHost:tcpPort, typically OpenSSH's %h
+// and %p tokens so HostName/Port from ~/.ssh/config are honored) and the :443
+// endpoint (url): `<exe> _ssh443 --tcp-host <host> --tcp-port <port> [-i <id>]… <url>`.
+func ProxyCommandAuto(exe, tcpHost, tcpPort, url string, identities []string) string {
+	return proxyCommandAutoFor(runtime.GOOS, exe, tcpHost, tcpPort, url, identities)
+}
+
 func proxyCommandFor(goos, exe, url string, identities []string) string {
+	return proxyCommandWithRelayFor(goos, exe, "", "", "", url, identities)
+}
+
+func proxyCommandAutoFor(goos, exe, tcpHost, tcpPort, url string, identities []string) string {
+	return proxyCommandWithRelayFor(goos, exe, tcpHost, tcpPort, "", url, identities)
+}
+
+// AutoProxyCommand renders the ssh ProxyCommand value for CLI auto Happy
+// Eyeballs mode: `<exe> _ssh443 --tcp-host %h --tcp-port %p --relay <relay> [-i <id>]… <url>`.
+// OpenSSH expands %h and %p to the resolved relay host and port so `_ssh443`
+// can race direct TCP against the :443 WebSocket concurrently with zero
+// throwaway TCP probes and zero `ssh -G` overhead on the direct :22 fast path.
+func AutoProxyCommand(exe, relay, url string, identities []string) string {
+	return autoProxyCommandFor(runtime.GOOS, exe, relay, url, identities)
+}
+
+func autoProxyCommandFor(goos, exe, relay, url string, identities []string) string {
+	return proxyCommandWithRelayFor(goos, exe, "%h", "%p", relay, url, identities)
+}
+
+func proxyCommandWithRelayFor(goos, exe, tcpHost, tcpPort, relay, url string, identities []string) string {
 	if goos == "windows" {
 		parts := []string{winQuoteExe(strings.ReplaceAll(exe, `\`, "/")), "_ssh443"}
+		if tcpHost != "" && tcpPort != "" {
+			parts = append(parts, "--tcp-host", winQuote(tcpHost), "--tcp-port", winQuote(tcpPort))
+		}
+		if relay != "" {
+			parts = append(parts, "--relay", winQuote(relay))
+		}
 		for _, id := range identities {
 			parts = append(parts, "-i", winQuote(strings.ReplaceAll(id, `\`, "/")))
 		}
@@ -42,6 +77,12 @@ func proxyCommandFor(goos, exe, url string, identities []string) string {
 		return strings.Join(parts, " ")
 	}
 	parts := []string{shellQuote(exe), "_ssh443"}
+	if tcpHost != "" && tcpPort != "" {
+		parts = append(parts, "--tcp-host", shellQuote(tcpHost), "--tcp-port", shellQuote(tcpPort))
+	}
+	if relay != "" {
+		parts = append(parts, "--relay", shellQuote(relay))
+	}
 	for _, id := range identities {
 		parts = append(parts, "-i", shellQuote(id))
 	}

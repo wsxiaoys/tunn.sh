@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/core/domain/dev_preview_host.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
@@ -9,14 +8,12 @@ import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/browser/domain/browser_storage.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
-import 'package:tunn_app/features/browser/presentation/widgets/browser_hub_sheet.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/room_web_hub_view.dart';
 import 'package:tunn_app/features/room/domain/inbox.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/inbox_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_page.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_dev_preview_overlay.dart';
 
 import '../support/room_doubles.dart';
 
@@ -35,7 +32,7 @@ void main() {
   }
 
   testWidgets(
-    'RoomPage keeps body pure (no Web Apps section) with AppBar web hub badge and online node web shortcut',
+    'RoomPage exposes Nodes | Agents | Web section bar with web count and online node web shortcut (no AppBar web hub)',
     (tester) async {
       final controller = await readyRoom(const [
         RoomNode(name: 'workstation-a', platform: 'linux', status: NodeStatus.online),
@@ -43,7 +40,6 @@ void main() {
       ]);
       addTearDown(controller.dispose);
 
-      var hubOpens = 0;
       RoomNode? webNode;
 
       await tester.pumpWidget(
@@ -58,28 +54,25 @@ void main() {
             onOpenRoomInfo: () {},
             onDisconnect: () {},
             activeWebTabCount: 2,
-            onOpenWebHub: () => hubOpens++,
+            webSectionBuilder: (_) => const Text('Inline Web Hub'),
             onOpenNodeWeb: (node) => webNode = node,
           ),
         ),
       );
       await tester.pumpAndSettle();
 
-      // AppBar 🌐 button with neutral-styled badge count 2 (not error red).
-      final hubButton = find.byKey(const ValueKey('room-appbar-web-hub'));
-      expect(hubButton, findsOneWidget);
-      final badgeFinder = find.byKey(const ValueKey('room-web-hub-badge'));
+      // AppBar 🌐 button is removed in favor of the Room section bar's Web tab.
+      expect(find.byKey(const ValueKey('room-appbar-web-hub')), findsNothing);
+      final webSegment = find.byKey(const ValueKey('room-section-web'));
+      expect(webSegment, findsOneWidget);
       expect(
-        find.descendant(of: badgeFinder, matching: find.text('2')),
+        find.descendant(of: webSegment, matching: find.text('Web')),
         findsOneWidget,
       );
-      final badgeWidget = tester.widget<Badge>(badgeFinder);
-      final scheme = Theme.of(tester.element(badgeFinder)).colorScheme;
-      expect(badgeWidget.backgroundColor, scheme.surfaceContainerHighest);
-      expect(badgeWidget.textColor, scheme.onSurface);
-      expect(badgeWidget.backgroundColor, isNot(scheme.error));
-      await tester.tap(hubButton);
-      expect(hubOpens, 1);
+      expect(
+        find.descendant(of: webSegment, matching: find.text('2')),
+        findsOneWidget,
+      );
 
       // Room body stays pure (no Web Apps section).
       expect(find.text('WEB APPS'), findsNothing);
@@ -95,18 +88,19 @@ void main() {
       );
       await tester.tap(onlineWebBtn);
       expect(webNode?.name, 'workstation-a');
+
+      // Switching to Web renders the inline webSectionBuilder.
+      await tester.tap(webSegment);
+      await tester.pumpAndSettle();
+      expect(find.text('Inline Web Hub'), findsOneWidget);
     },
   );
 
-  testWidgets('InboxPage exposes AppBar web hub button with active tab badge', (
-    tester,
-  ) async {
+  testWidgets('InboxPage omits AppBar web hub button', (tester) async {
     final controller = await readyRoom(const [
       RoomNode(name: 'workstation-a', platform: 'linux', status: NodeStatus.online),
     ]);
     addTearDown(controller.dispose);
-
-    var hubOpens = 0;
 
     await tester.pumpWidget(
       MaterialApp(
@@ -124,29 +118,17 @@ void main() {
             onOpenRoomTab: () {},
             onOpenAppearance: () {},
             onDisconnect: () {},
-            activeWebTabCount: 1,
-            onOpenWebHub: () => hubOpens++,
           ),
         ),
       ),
     );
     await tester.pumpAndSettle();
 
-    final inboxHubBtn = find.byKey(const ValueKey('inbox-appbar-web-hub'));
-    expect(inboxHubBtn, findsOneWidget);
-    expect(
-      find.descendant(
-        of: find.byKey(const ValueKey('inbox-web-hub-badge')),
-        matching: find.text('1'),
-      ),
-      findsOneWidget,
-    );
-    await tester.tap(inboxHubBtn);
-    expect(hubOpens, 1);
+    expect(find.byKey(const ValueKey('inbox-appbar-web-hub')), findsNothing);
   });
 
   testWidgets(
-    'BrowserHubSheet labels Bookmarks with compact host subtitles and focuses existing tab instead of duplicating',
+    'RoomWebHubView labels Bookmarks with compact host subtitles and focuses existing tab instead of duplicating',
     (tester) async {
       final storage = BrowserStorageRepository(MemoryKvStore());
       await storage.saveBookmarks([
@@ -181,9 +163,11 @@ void main() {
         MaterialApp(
           theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
           home: Scaffold(
-            body: BrowserHubSheet(
-              workspace: workspace,
-              onOpenBrowser: () => browserOpened++,
+            body: SingleChildScrollView(
+              child: RoomWebHubView(
+                workspace: workspace,
+                onOpenBrowser: () => browserOpened++,
+              ),
             ),
           ),
         ),
@@ -192,7 +176,7 @@ void main() {
 
       expect(find.text('Web & Browser'), findsNothing);
       expect(
-        find.byKey(const ValueKey('browser-hub-sheet-address-input')),
+        find.byKey(const ValueKey('room-web-address-input')),
         findsOneWidget,
       );
       expect(find.text('Enter URL or node:port'), findsOneWidget);
@@ -237,7 +221,6 @@ void main() {
           theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
           home: BrowserPage(
             workspace: workspace,
-            roomController: room,
             palette: palette,
           ),
         ),
@@ -256,70 +239,4 @@ void main() {
     },
   );
 
-  testWidgets(
-    'TerminalDevPreviewPage shows compact host:port pill, omits Full Browser button, and updates Bookmark star reactively',
-    (tester) async {
-      final sessionNotifier = ValueNotifier<TerminalDevPreviewSession>(
-        const TerminalDevPreviewSession(
-          nodeName: 'workstation-a',
-          port: 5173,
-          hmrConnected: true,
-        ),
-      );
-      addTearDown(sessionNotifier.dispose);
-
-      final bookmarkedUrls = ValueNotifier<Set<String>>(<String>{});
-      addTearDown(bookmarkedUrls.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
-          home: TerminalDevPreviewPage(
-            sessionListenable: sessionNotifier,
-            palette: palette,
-            brightness: Brightness.dark,
-            devPreviewHost: DevPreviewHost.callbacks(
-              previewBookmarkListenable: bookmarkedUrls,
-              isPreviewBookmarked: (url) => bookmarkedUrls.value.contains(url),
-              onBookmarkPreview: (url, {title}) {
-                final next = Set<String>.of(bookmarkedUrls.value);
-                if (!next.add(url)) {
-                  next.remove(url);
-                }
-                bookmarkedUrls.value = next;
-              },
-            ),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      // Compact <node>:<port> pill and no Full Browser jump icon.
-      expect(
-        find.descendant(
-          of: find.byKey(TerminalDevPreviewOverlay.pillKey),
-          matching: find.text('workstation-a:5173'),
-        ),
-        findsOneWidget,
-      );
-      expect(find.byIcon(Icons.open_in_new_rounded), findsNothing);
-
-      final starBtn = find.byKey(TerminalDevPreviewOverlay.bookmarkButtonKey);
-      expect(starBtn, findsOneWidget);
-      expect(find.byIcon(Icons.star_outline_rounded), findsOneWidget);
-      expect(find.byTooltip('Bookmark'), findsOneWidget);
-
-      // Tap to bookmark -> icon and tooltip update reactively while open.
-      await tester.tap(starBtn);
-      await tester.pumpAndSettle();
-      expect(find.byIcon(Icons.star_rounded), findsOneWidget);
-      expect(find.byTooltip('Bookmarked'), findsOneWidget);
-
-      // Tap again to remove bookmark -> reverts reactively.
-      await tester.tap(starBtn);
-      await tester.pumpAndSettle();
-      expect(find.byIcon(Icons.star_outline_rounded), findsOneWidget);
-      expect(find.byTooltip('Bookmark'), findsOneWidget);
-    },
-  );
 }

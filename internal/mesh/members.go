@@ -59,7 +59,13 @@ func (m *Mesh) RemoveDevice(roomID, name string) error {
 // AddNode authorizes a node key and pushes the new caller-key sets to the
 // room's nodes.
 func (m *Mesh) AddNode(roomID, key, name string) (store.Node, error) {
-	nd, err := m.Store.AddNode(roomID, key, name)
+	return m.AddNodeWithOptions(roomID, key, store.AddNodeOptions{Name: name})
+}
+
+// AddNodeWithOptions atomically authorizes a node key with optional name and
+// restricted flag, then pushes the new caller-key sets to the room's nodes.
+func (m *Mesh) AddNodeWithOptions(roomID, key string, opts store.AddNodeOptions) (store.Node, error) {
+	nd, err := m.Store.AddNodeWithOptions(roomID, key, opts)
 	if err != nil {
 		return nd, err
 	}
@@ -79,15 +85,20 @@ func (m *Mesh) UpdateNode(roomID, name, newName string) (store.Node, error) {
 	return nd, nil
 }
 
-// SetNodeNote sets the node's free-text note and bumps the UI. The note
-// is room metadata; it does not affect access.
-func (m *Mesh) SetNodeNote(roomID, name, note string) (store.Node, error) {
-	nd, err := m.Store.SetNodeNote(roomID, name, note)
+// EditNode atomically updates a node's name and/or restricted state.
+// Caller keys are pushed when either changed, and room watchers are notified.
+func (m *Mesh) EditNode(roomID, name string, opts store.EditNodeOptions) (store.EditNodeResult, error) {
+	res, err := m.Store.EditNode(roomID, name, opts)
 	if err != nil {
-		return nd, err
+		return res, err
 	}
-	m.changed(roomID)
-	return nd, nil
+	if res.Renamed || res.RestrictedChanged {
+		m.syncKeys(roomID)
+	}
+	if res.Changed() {
+		m.changed(roomID)
+	}
+	return res, nil
 }
 
 // SetNodeRestricted sets whether node name is restricted from reaching other
@@ -122,6 +133,7 @@ func (m *Mesh) RemoveNode(roomID, name string) error {
 	if n := m.node(roomID, nd.Key); n != nil {
 		n.kick(ErrMemberRevoke.Error())
 	}
+	m.nodes.delLastNote(nd.Key)
 	m.dropSeen(nd.Key)
 	m.syncKeys(roomID)
 	m.changed(roomID)
@@ -150,6 +162,7 @@ func (m *Mesh) CloseRoom(roomID string) error {
 		m.dropSeen(d.Key)
 	}
 	for _, n := range room.Nodes {
+		m.nodes.delLastNote(n.Key)
 		m.dropSeen(n.Key)
 	}
 	for _, n := range m.nodes.inRoom(roomID) {
@@ -165,19 +178,43 @@ func (m *Mesh) CloseRoom(roomID string) error {
 // HasLiveSubscriber reports whether any device of roomID has opted into Live
 // Activity / Live Status updates.
 func (m *Mesh) HasLiveSubscriber(roomID string) bool {
-	reg, ok := m.Store.(store.PushRegistry)
-	if !ok {
+	if _, ok := m.Store.(store.PushRegistry); !ok {
 		return false
 	}
 	room, ok, err := m.Store.Room(roomID)
 	if err != nil || !ok {
 		return false
 	}
+	return m.hasLiveSubscriberInRoom(room)
+}
+
+func (m *Mesh) hasLiveSubscriberInRoom(room store.Room) bool {
+	reg, ok := m.Store.(store.PushRegistry)
+	if !ok || len(room.Devices) == 0 {
+		return false
+	}
+	fps := make([]string, 0, len(room.Devices))
 	for _, d := range room.Devices {
-		fp := d.Fingerprint()
-		if fp == "" {
-			continue
+		if fp := d.Fingerprint(); fp != "" {
+			fps = append(fps, fp)
 		}
+	}
+	if len(fps) == 0 {
+		return false
+	}
+	if batch, ok := reg.(store.PushBatchReader); ok {
+		eps, err := batch.GetPushEndpoints(fps)
+		if err != nil {
+			return false
+		}
+		for _, ep := range eps {
+			if ep.LiveEnabled {
+				return true
+			}
+		}
+		return false
+	}
+	for _, fp := range fps {
 		ep, found, err := reg.GetPushEndpoint(fp)
 		if err == nil && found && ep.LiveEnabled {
 			return true
@@ -195,12 +232,16 @@ func (m *Mesh) SyncKeys(roomID string) {
 }
 
 func (m *Mesh) syncKeys(roomID string) {
+	nodes := m.nodes.inRoom(roomID)
+	if len(nodes) == 0 {
+		return
+	}
 	room, ok, err := m.Store.Room(roomID)
 	if err != nil || !ok {
 		return
 	}
-	liveCounts := m.HasLiveSubscriber(roomID)
-	for _, n := range m.nodes.inRoom(roomID) {
+	liveCounts := m.hasLiveSubscriberInRoom(room)
+	for _, n := range nodes {
 		nd, ok := room.NodeByKey(n.Key)
 		if !ok {
 			continue // being kicked

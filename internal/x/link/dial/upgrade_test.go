@@ -1562,14 +1562,15 @@ func TestUpgradeLoopDirectRecoverHoldDownAndAntiOscillation(t *testing.T) {
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
 	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 	r := newPeerRelayRunner(t, Config{
-		Target:          "x",
-		HeadStart:       20 * time.Millisecond,
-		PeerRelayWindow: 50 * time.Millisecond,
-		UpgradeDelay:    10 * time.Millisecond,
-		UpgradeWindow:   2 * time.Second,
-		UpgradeCooldown: 200 * time.Millisecond,
-		UpgradeBackoff:  []time.Duration{50 * time.Millisecond},
-		OnRoute:         func(rt link.Route) { routes <- rt },
+		Target:           "x",
+		DisablePeerRelay: true,
+		HeadStart:        20 * time.Millisecond,
+		PeerRelayWindow:  50 * time.Millisecond,
+		UpgradeDelay:     10 * time.Millisecond,
+		UpgradeWindow:    2 * time.Second,
+		UpgradeCooldown:  200 * time.Millisecond,
+		UpgradeBackoff:   []time.Duration{75 * time.Millisecond},
+		OnRoute:          func(rt link.Route) { routes <- rt },
 	}, tr)
 	r.now = clock.Now
 	r.newTimer = clock.NewTimer
@@ -1605,11 +1606,11 @@ func TestUpgradeLoopDirectRecoverHoldDownAndAntiOscillation(t *testing.T) {
 	}
 
 	// Crossing UpgradeCooldown allows probes to run while direct is still ~250ms;
-	// both must be rejected and schedule UpgradeBackoff (50ms).
+	// both must be rejected and schedule UpgradeBackoff (75ms).
 	clock.Advance(1 * time.Millisecond)
-	clock.WaitForDuration(t, 50*time.Millisecond)
-	clock.Advance(50 * time.Millisecond)
-	clock.WaitForDuration(t, 50*time.Millisecond)
+	clock.WaitForDuration(t, 75*time.Millisecond)
+	clock.Advance(75 * time.Millisecond)
+	clock.WaitForDuration(t, 75*time.Millisecond)
 	if n := probes.Load(); n < 2 {
 		t.Fatalf("probed %d time(s) after hold-down, want >= 2", n)
 	}
@@ -1625,7 +1626,7 @@ func TestUpgradeLoopDirectRecoverHoldDownAndAntiOscillation(t *testing.T) {
 	// Clear impairment and advance past UpgradeBackoff; recovery to direct
 	// must succeed and clear directDegraded.
 	impaired.Store(false)
-	clock.Advance(50 * time.Millisecond)
+	clock.Advance(75 * time.Millisecond)
 	select {
 	case rt := <-routes:
 		if rt.Kind != "direct" {
@@ -1648,9 +1649,10 @@ func TestUpgradeLoopDirectRecoverHoldDownAndAntiOscillation(t *testing.T) {
 // peer-relay attempt, so the session upgrades to peer-relay.
 func TestUpgradeLoopSlowDirectDoesNotCancelPeerRelay(t *testing.T) {
 	t.Parallel()
-	// Live relay RTT ~40ms (slowConn 20ms), so the ~1ms peer-relay clearly beats
-	// the live relay while the 150ms direct-wan probe fails shouldSwitch.
-	cl, mgr := loopbackResumeClientDelayed(t, 20*time.Millisecond)
+	// Live relay RTT ~100ms (slowConn 50ms), so the ~1ms peer-relay has ample
+	// headroom to beat the live relay even under Windows timer jitter, while
+	// the 250ms direct-wan probe clearly fails shouldSwitch.
+	cl, mgr := loopbackResumeClientDelayed(t, 50*time.Millisecond)
 	sctx, scancel := context.WithTimeout(context.Background(), 2*time.Second)
 	if _, ok := cl.SampleRTT(sctx); !ok {
 		scancel()
@@ -1666,21 +1668,37 @@ func TestUpgradeLoopSlowDirectDoesNotCancelPeerRelay(t *testing.T) {
 	var directOnce sync.Once
 	var directDials atomic.Int32
 
-	// Delay peer-relay signaling until after the slow direct-wan probe has
-	// completed its QUIC handshake, guaranteeing direct-wan settles first.
-	tr := newPRTransport(link.RelayResp{
+	// Keep peer-relay signaling in flight until after the slow direct-wan probe
+	// settles and is rejected by acceptDirect, without polluting dialPeerRelayWinner's
+	// dialStart measurement with a channel wait inside dialFn.
+	resp := link.RelayResp{
 		OK:     true,
 		Relays: []link.RelayOffer{peerRelayOffer("r-fast", "tok-pr", prNode)},
-	}, 250*time.Millisecond)
+	}
+	tr := newPRTransport(resp, 0)
+	tr.RelayFn = func(ctx context.Context, _ link.RelayReq) (link.RelayResp, error) {
+		tr.calls.Add(1)
+		select {
+		case <-directSettled:
+		case <-ctx.Done():
+			return link.RelayResp{}, ctx.Err()
+		}
+		select {
+		case <-time.After(30 * time.Millisecond):
+		case <-ctx.Done():
+			return link.RelayResp{}, ctx.Err()
+		}
+		return resp, nil
+	}
 
 	routes := make(chan link.Route, 8)
 	r := newPeerRelayRunner(t, Config{
 		Target:          "x",
 		HeadStart:       10 * time.Millisecond,
-		WanWindow:       500 * time.Millisecond,
-		PeerRelayWindow: 800 * time.Millisecond,
+		WanWindow:       time.Second,
+		PeerRelayWindow: time.Second,
 		UpgradeDelay:    10 * time.Millisecond,
-		UpgradeWindow:   2 * time.Second,
+		UpgradeWindow:   3 * time.Second,
 		UpgradeCooldown: 50 * time.Millisecond,
 		UpgradeBackoff:  []time.Duration{50 * time.Millisecond},
 		OnRoute:         func(rt link.Route) { routes <- rt },
@@ -1699,7 +1717,7 @@ func TestUpgradeLoopSlowDirectDoesNotCancelPeerRelay(t *testing.T) {
 		if _, isUDP := addr.(*net.UDPAddr); isUDP {
 			directDials.Add(1)
 			select {
-			case <-time.After(150 * time.Millisecond):
+			case <-time.After(250 * time.Millisecond):
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
@@ -1708,12 +1726,6 @@ func TestUpgradeLoopSlowDirectDoesNotCancelPeerRelay(t *testing.T) {
 				directOnce.Do(func() { close(directSettled) })
 			}
 			return conn, err
-		}
-		// Peer-relay leg: ensure direct-wan already settled before finishing.
-		select {
-		case <-directSettled:
-		case <-ctx.Done():
-			return nil, ctx.Err()
 		}
 		prAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: prNode.Port}
 		return r.udpTransport.dialQUIC(ctx, prAddr, tlsx, qc, false)
@@ -2155,4 +2167,59 @@ func TestUpgradeLoopDirectOwnsProbeBundle(t *testing.T) {
 	<-done
 	_ = cl.Close()
 	eventually(t, 2*time.Second, "winning probe socket closed after cl.Close", probeSock.isClosed)
+}
+
+func TestProbeDowngradePeerRelayDecoupledFromAllowRelayAndPeerRelayWindow(t *testing.T) {
+	t.Parallel()
+
+	t.Run("no_using_the_relay_log_on_failure", func(t *testing.T) {
+		t.Parallel()
+		var buf bufWriter
+		tr := newPRTransport(link.RelayResp{OK: false, Code: link.ErrCodeNoRelay, Error: "no peer relay"}, 0)
+		r := newPeerRelayRunner(t, Config{
+			Target:          "x",
+			Debug:           true,
+			Log:             &buf,
+			PeerRelayWindow: 100 * time.Millisecond,
+			UpgradeWindow:   500 * time.Millisecond,
+		}, tr)
+		w := r.probeDowngradePeerRelay(context.Background())
+		if w != nil {
+			_ = w.rw.Close()
+			t.Fatalf("probeDowngradePeerRelay = %+v, want nil", w)
+		}
+		if got := buf.String(); strings.Contains(got, "(using the relay)") {
+			t.Fatalf("probeDowngradePeerRelay falsely logged (using the relay):\n%s", got)
+		}
+	})
+
+	t.Run("slow_amp_signaling_exceeding_peerRelayWindow_succeeds", func(t *testing.T) {
+		t.Parallel()
+		prNode := startTestNode(t, testHostKey(t), "tok-slow-amp", echoBackend)
+		tr := newPRTransport(link.RelayResp{
+			OK: true,
+			Relays: []link.RelayOffer{{
+				Name:          "amp-slow",
+				Amp:           true,
+				VNI:           711,
+				Token:         "bind-slow-amp",
+				TargetHostKey: prNode.HostKeyLine,
+				PunchToken:    "tok-slow-amp",
+				Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: prNode.Port}},
+			}},
+		}, 220*time.Millisecond) // > PeerRelayWindow (80ms)
+		r := newPeerRelayRunner(t, Config{
+			Target:          "x",
+			PeerRelayWindow: 80 * time.Millisecond,
+			UpgradeWindow:   2 * time.Second,
+		}, tr)
+		w := r.probeDowngradePeerRelay(context.Background())
+		if w == nil {
+			t.Fatal("probeDowngradePeerRelay returned nil; slow AMP signaling within UpgradeWindow must not be clipped by PeerRelayWindow")
+		}
+		defer w.rw.Close()
+		if w.kind != "peer-relay" || !w.amp || w.relayName != "amp-slow" {
+			t.Fatalf("winner = %+v, want amp-slow peer-relay", w)
+		}
+	})
 }

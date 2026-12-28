@@ -2,15 +2,12 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -22,16 +19,6 @@ import (
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/skill"
 	"tunn.sh/internal/sshconfig"
-	"tunn.sh/internal/x/link/listener"
-)
-
-// Test seams for runConnect / runDaemon.
-var (
-	chooseShell   = ChooseShell
-	installDaemon = node.InstallDaemon
-	runNode       = node.Run
-	connectGOOS   = runtime.GOOS
-	lookPath      = exec.LookPath
 )
 
 // validateConnectShell checks whether shell names a registered muxer that is
@@ -58,7 +45,7 @@ func validateConnectShell(shell string) (prog string, missing bool) {
 	if !known {
 		return "", false
 	}
-	if _, err := lookPath(firstWord); err != nil {
+	if _, err := appDeps.LookPath(firstWord); err != nil {
 		return prog, true
 	}
 	return prog, false
@@ -66,7 +53,7 @@ func validateConnectShell(shell string) (prog string, missing bool) {
 
 func reportMissingMuxer(stderr io.Writer, prog string) {
 	fmt.Fprintf(stderr, "tunn.sh: muxer %q is not installed (not found in PATH)\n", prog)
-	if connectGOOS == "windows" {
+	if appDeps.GOOS == "windows" {
 		fmt.Fprintf(stderr, "tunn.sh: install %s first, or re-run without --shell to use the default shell\n", prog)
 		return
 	}
@@ -97,7 +84,7 @@ func runConnect(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "tunn.sh: --system and --session cannot be used together")
 		return exitUsage
 	}
-	if (*systemFlag || *sessionFlag) && connectGOOS != "windows" {
+	if (*systemFlag || *sessionFlag) && appDeps.GOOS != "windows" {
 		fmt.Fprintln(stderr, "tunn.sh: --system and --session are only supported on Windows")
 		return exitUsage
 	}
@@ -107,9 +94,13 @@ func runConnect(args []string, stderr io.Writer) int {
 		return exitUsage
 	}
 	shellSet := false
+	relaySet := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "shell" {
+		switch f.Name {
+		case "shell":
 			shellSet = true
+		case "relay":
+			relaySet = true
 		}
 	})
 
@@ -127,14 +118,32 @@ func runConnect(args []string, stderr io.Writer) int {
 	}
 
 	if foreground {
-		return runDaemonLoop(cfg, stderr, true)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		supCfg := daemonSupervisorConfig{
+			Mode:               daemonModeForegroundNode,
+			RelayOverride:      cfg.Server,
+			RelaySet:           true,
+			ShellOverride:      cfg.Shell,
+			ShellSet:           true,
+			PeerRelayOverride:  !cfg.NoRelay,
+			PeerRelaySet:       true,
+			MDNSOverride:       !cfg.NoMDNS,
+			MDNSSet:            true,
+			DirectPortOverride: cfg.DirectPort,
+			DirectPortSet:      true,
+			NoPanel:            true,
+			SkipLogFile:        true,
+			ExtraLog:           stderr,
+		}
+		return runUnifiedDaemon(ctx, supCfg, stderr)
 	}
 
 	// Step 1: ask which command a plain `ssh <node>.tunn` login should run.
 	// On Windows, skip the muxer picker and default directly to PowerShell
 	// unless --shell was explicitly set.
-	if connectGOOS != "windows" && !shellSet && cfg.Shell == "" {
-		chosen, interactive, err := chooseShell("")
+	if appDeps.GOOS != "windows" && !shellSet && cfg.Shell == "" {
+		chosen, interactive, err := appDeps.ChooseShell("")
 		switch {
 		case err != nil:
 			fmt.Fprintln(stderr, "tunn.sh:", err)
@@ -156,7 +165,7 @@ func runConnect(args []string, stderr io.Writer) int {
 	initial, _ := prefs.Load(cfg.DataDir)
 	applySSH443Env(&initial)
 	host, port := splitRelayHostPort(cfg.Server)
-	chosen, _, cancelled, err := chooseSetup(initial, setupContext{Relay: host, Port: port})
+	chosen, _, cancelled, err := appDeps.ChooseSetup(initial, setupContext{Relay: host, Port: port})
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh:", err)
 		return exitErr
@@ -165,7 +174,21 @@ func runConnect(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "tunn.sh: cancelled")
 		return exitErr
 	}
-	if err := prefs.Save(cfg.DataDir, chosen); err != nil {
+	if _, err := prefs.Update(cfg.DataDir, func(cur *prefs.Prefs) error {
+		cur.SSHConfig = chosen.SSHConfig
+		cur.Skill = chosen.Skill
+		cur.AutoUpdate = chosen.AutoUpdate
+		cur.SSH443 = chosen.SSH443
+		if relaySet {
+			cur.Relay = strings.TrimSpace(*relay)
+		}
+		cur.Node.Enabled = true
+		cur.Node.Shell = cfg.Shell
+		cur.Node.PeerRelay = !cfg.NoRelay
+		cur.Node.MDNS = !cfg.NoMDNS
+		cur.Node.DirectPort = cfg.DirectPort
+		return nil
+	}); err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: prefs:", err)
 		return exitErr
 	}
@@ -214,25 +237,31 @@ func runConnect(args []string, stderr io.Writer) int {
 		return exitErr
 	}
 
-	bin := filepath.Join(cfg.CacheDir, selfupdate.BinaryNameFor(connectGOOS))
+	bin := filepath.Join(cfg.CacheDir, selfupdate.BinaryNameFor(appDeps.GOOS))
 	if _, err := os.Stat(bin); err != nil {
 		if exe, err := os.Executable(); err == nil {
 			bin = exe
 		}
 	}
-	res, err := installDaemon(cfg, bin)
+	res, alreadyRunning, err := ensureDaemon(cfg, bin)
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: daemon:", err)
 		return exitErr
 	}
+	if alreadyRunning {
+		if err := newDaemonClient(daemonSockPath()).nodeReload(context.Background()); err != nil {
+			fmt.Fprintln(stderr, "tunn.sh: reload node:", err)
+			return exitErr
+		}
+	}
 	what := "the login shell (" + LoginShellName() + ")"
 	reinstall := "ssh tunn.sh connect | sh"
-	if connectGOOS == "windows" {
+	if appDeps.GOOS == "windows" {
 		reinstall = "ssh tunn.sh connect --ps1 | Out-String | iex"
 	}
 	if cfg.Shell != "" {
 		what = cfg.Shell
-		if connectGOOS == "windows" {
+		if appDeps.GOOS == "windows" {
 			reinstall = "ssh tunn.sh connect --ps1 --shell '" + cfg.Shell + "' | Out-String | iex"
 		} else {
 			reinstall = "ssh tunn.sh connect --shell '" + cfg.Shell + "' | sh"
@@ -244,8 +273,20 @@ func runConnect(args []string, stderr io.Writer) int {
 	}
 	if res.Fallback {
 		noMgr := "no systemd --user / launchd here"
-		if connectGOOS == "windows" {
+		if appDeps.GOOS == "windows" {
 			noMgr = "no Windows Task Scheduler here"
+		}
+		if alreadyRunning {
+			fmt.Fprintf(stderr, "✔ reloaded node (background mode)\n"+
+				"  %s, so the daemon runs detached (log: %s)\n"+
+				"  `ssh <node>.tunn` runs: %s\n"+
+				"  ssh config   %s\n"+
+				"  agent skill  %s\n"+
+				"  auto update  %s\n"+
+				"%s"+
+				"  re-install without prompts: %s\n",
+				noMgr, filepath.Join(cfg.StateDir, "daemon.log"), what, sshStatus, skillStatus, autoStatus, ssh443Line, reinstall)
+			return 0
 		}
 		fmt.Fprintf(stderr, "✔ installed (background mode)\n"+
 			"  %s, so the node daemon runs detached (log: %s)\n"+
@@ -280,11 +321,11 @@ func runConnect(args []string, stderr io.Writer) int {
 	return 0
 }
 
-// runDaemon runs the node loop in the foreground: it is what the installed
-// autostart unit runs (`tunn _daemon --relay …`). It refreshes the managed ssh
-// block on every start (when prefs.json exists), then blocks until interrupted.
-// A second daemon on the same state dir prints the "already running" message
-// and exits 0 (see the refusal branch below).
+// runDaemon runs the unified `tunn _daemon` supervisor in the foreground: it is
+// what the installed autostart unit runs (`tunn _daemon …`). It hosts the
+// Control Plane (daemon.sock + optional 127.0.0.1:<panel_port>), Node
+// subsystem, Device subsystem, and built-in SignalMux under a single process
+// flock ($TUNN_STATE/daemon.pid).
 func runDaemon(args []string, stderr io.Writer) int {
 	fs := newFlagSet("_daemon", usageDaemonInternal, stderr)
 	relay := fs.String("relay", "tunn.sh", "tunn.sh relay address (host or host:port)")
@@ -292,6 +333,8 @@ func runDaemon(args []string, stderr io.Writer) int {
 	peerRelay := fs.Bool("peer-relay", env.Bool("TUNN_PEER_RELAY", true), "serve as an in-room peer relay when reachable")
 	mdnsFlag := fs.Bool("mdns", env.Bool("TUNN_MDNS", true), "advertise and discover LAN peers over mDNS")
 	directPort := fs.Int("direct-port", 0, "fixed UDP port for direct links (1-65535, 0 = random; env TUNN_DIRECT_PORT)")
+	port := fs.Int("port", appDeps.DefaultPort, "loopback port for the local panel and browser proxy")
+	noPanel := fs.Bool("no-panel", false, "disable the loopback HTTP panel listener (daemon.sock remains active)")
 	logPath := fs.String("log", "", "append daemon logs to this file (used by Windows Task Scheduler)")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
@@ -302,77 +345,44 @@ func runDaemon(args []string, stderr io.Writer) int {
 		return exitUsage
 	}
 
-	cfg := nodeConfig(*relay, *shell, !*peerRelay, !*mdnsFlag, dPort)
+	var supCfg daemonSupervisorConfig
+	supCfg.RelayOverride = *relay
+	supCfg.ShellOverride = *shell
+	supCfg.PeerRelayOverride = *peerRelay
+	supCfg.MDNSOverride = *mdnsFlag
+	supCfg.DirectPortOverride = dPort
+	supCfg.PanelPortOverride = *port
+	supCfg.NoPanel = *noPanel
+	supCfg.LogPath = *logPath
+
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "relay":
+			supCfg.RelaySet = true
+		case "shell":
+			supCfg.ShellSet = true
+		case "peer-relay":
+			supCfg.PeerRelaySet = true
+		case "mdns":
+			supCfg.MDNSSet = true
+		case "direct-port":
+			supCfg.DirectPortSet = true
+		case "port":
+			supCfg.PanelPortSet = true
+		}
+	})
+	if supCfg.PanelPortSet && (*port < 1 || *port > 65534) {
+		fmt.Fprintf(stderr, "tunn.sh: _daemon: invalid --port %d\n", *port)
+		return exitUsage
+	}
+
 	if *logPath != "" {
 		detachDaemonConsole()
-		if err := os.MkdirAll(filepath.Dir(*logPath), 0o755); err != nil {
-			fmt.Fprintln(stderr, "tunn.sh: log dir:", err)
-			return exitErr
-		}
-		rl, err := node.OpenRotatingLog(*logPath, node.DefaultMaxLogBytes)
-		if err != nil {
-			fmt.Fprintln(stderr, "tunn.sh: open log:", err)
-			return exitErr
-		}
-		defer rl.Close()
-		cfg.Log = rl
-		stderr = rl
-	}
-	return runDaemonLoop(cfg, stderr, false)
-}
-
-// runDaemonLoop is the single foreground node loop shared by `tunn _daemon`
-// (and its temporary `daemon` alias) and `tunn connect -f`. When
-// requirePrefsFile is true (`connect -f`), the managed ssh block is only
-// refreshed if prefs.json already exists, so a debug/CI run on a machine that
-// never ran `connect` does not write ~/.ssh/config out of prefs.Default().
-func runDaemonLoop(cfg node.Config, stderr io.Writer, requirePrefsFile bool) int {
-	refreshSSH := true
-	if requirePrefsFile {
-		if cfg.DataDir == "" {
-			refreshSSH = false
-		} else if _, err := os.Stat(prefs.Path(cfg.DataDir)); err != nil {
-			refreshSSH = false
-		}
-	}
-	if refreshSSH {
-		if p, _ := prefs.Load(cfg.DataDir); p.SSHConfig {
-			if _, err := node.InstallSSHConfig(cfg); err != nil {
-				fmt.Fprintln(stderr, "tunn.sh: ssh config:", err)
-			}
-		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	sigGrace := newResumeGraceSignal(stderr)
-	defer sigGrace.Stop()
-	prevOnDirect := cfg.OnDirectListener
-	cfg.OnDirectListener = func(l *listener.Listener) {
-		sigGrace.attach(l)
-		if prevOnDirect != nil {
-			prevOnDirect(l)
-		}
-	}
-	if err := runNode(ctx, cfg); err != nil {
-		fmt.Fprintln(stderr, err)
-		var fatal *node.FatalError
-		var running *node.DaemonRunningError
-		if errors.As(err, &fatal) || errors.As(err, &running) {
-			// Refused, not failed: another daemon already holds this cache
-			// dir's lock, or tunn.sh will not have us (revoked, replaced, room
-			// closed). Retrying is pointless, so exit 0 and let each
-			// supervisor's restart-on-failure rule (systemd Restart=on-failure,
-			// launchd KeepAlive{SuccessfulExit:false}) leave the node down.
-			// That is the one rule both platforms share — neither an exit code
-			// nor an exit-code allowlist is needed, and launchd has no
-			// equivalent of RestartPreventExitStatus anyway. The stderr line
-			// above is the signal; the exit code means "nothing left to do".
-			return 0
-		}
-		return exitErr
-	}
-	return 0
+	return runUnifiedDaemon(ctx, supCfg, stderr)
 }
 
 // resolveDirectPort resolves the direct UDP listen port from --direct-port and
@@ -420,6 +430,7 @@ func nodeConfig(relay, shell string, noRelay, noMDNS bool, directPort int) node.
 		CacheDir:   env.CacheDir(),
 		StateDir:   env.StateDir(),
 		DataDir:    env.DataDir(),
+		ConfigDir:  env.ConfigDir(),
 		Shell:      strings.TrimSpace(shell),
 		NoRelay:    noRelay,
 		NoMDNS:     noMDNS,

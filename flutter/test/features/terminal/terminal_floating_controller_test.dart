@@ -51,7 +51,6 @@ void main() {
       );
       expect(diffItem.isDiff, isTrue);
       expect(diffItem.isFile, isFalse);
-      expect(diffItem.isDevPreview, isFalse);
       expect(diffItem.diffRepo, '/repo');
       expect(diffItem.diffStaged, isFalse);
 
@@ -273,12 +272,12 @@ void main() {
       () {
         final now = DateTime.utc(2026, 12, 11);
         final a = TerminalFloatingItem(
-          id: TerminalFloatingItem.idForDevPreview('box.tunn:5173'),
+          id: TerminalFloatingItem.idForBrowser('tab-1'),
           nodeId: 'box',
           path: 'http://box.tunn:5173',
           title: ':5173 · box',
           subtitle: 'http://box.tunn:5173',
-          kind: TerminalFloatingItemKind.devPreview,
+          kind: TerminalFloatingItemKind.browser,
           previewUrl: 'http://box.tunn:5173',
           browserTabId: 'ephemeral-1',
           floatedAt: now,
@@ -312,12 +311,12 @@ void main() {
         final now = DateTime.utc(2026, 12, 11);
         TerminalFloatingItem preview(int port, String tabId) =>
             TerminalFloatingItem(
-              id: TerminalFloatingItem.idForDevPreview('box.tunn:$port'),
+              id: TerminalFloatingItem.idForBrowser('tab-$port'),
               nodeId: 'box',
               path: 'http://box.tunn:$port',
               title: ':$port · box',
               subtitle: 'http://box.tunn:$port',
-              kind: TerminalFloatingItemKind.devPreview,
+              kind: TerminalFloatingItemKind.browser,
               previewUrl: 'http://box.tunn:$port',
               browserTabId: tabId,
               floatedAt: now,
@@ -326,7 +325,7 @@ void main() {
         // Same browserTabId update does NOT evict.
         final p1 = preview(5173, 'ephemeral-1');
         ctrl.floatItem(p1);
-        ctrl.floatItem(p1.copyWith(hmrConnected: true));
+        ctrl.floatItem(p1.copyWith(commentModeEnabled: true));
         expect(evicted, isEmpty);
 
         // Replacing same item id with a different browserTabId evicts the old one.
@@ -343,7 +342,7 @@ void main() {
         final beforeSilent = evicted.length;
         ctrl.removeItem(
           'box',
-          TerminalFloatingItem.idForDevPreview('box.tunn:3000'),
+          TerminalFloatingItem.idForBrowser('tab-3000'),
           notifyEviction: false,
         );
         expect(evicted.length, beforeSilent);
@@ -351,7 +350,7 @@ void main() {
         // removeItem (default notifyEviction: true) evicts.
         ctrl.removeItem(
           'box',
-          TerminalFloatingItem.idForDevPreview('box.tunn:3001'),
+          TerminalFloatingItem.idForBrowser('tab-3001'),
         );
         expect(evicted.last.browserTabId, 'ephemeral-extra-1');
 
@@ -360,6 +359,142 @@ void main() {
         ctrl.clearNode('box');
         expect(evicted.length, beforeClear + 3);
         expect(listenerEvicted.length, evicted.length);
+      },
+    );
+
+    test(
+      'TerminalFloatingItem.idForBrowser, isBrowser, and floatedBrowserTabIds()',
+      () {
+        final ctrl = TerminalFloatingController();
+        addTearDown(ctrl.dispose);
+
+        final now = DateTime.utc(2026, 12, 24);
+        final browserItemA = TerminalFloatingItem(
+          id: TerminalFloatingItem.idForBrowser('tab-10'),
+          nodeId: 'node-a',
+          path: 'https://example.com/docs',
+          previewUrl: 'https://example.com/docs',
+          browserTabId: 'tab-10',
+          title: 'Example Docs',
+          subtitle: 'example.com/docs',
+          kind: TerminalFloatingItemKind.browser,
+          floatedAt: now,
+        );
+        final browserItemB = TerminalFloatingItem(
+          id: TerminalFloatingItem.idForBrowser('tab-20'),
+          nodeId: 'node-b',
+          path: 'https://github.com/org/repo',
+          previewUrl: 'https://github.com/org/repo',
+          browserTabId: 'tab-20',
+          title: 'GitHub',
+          subtitle: 'github.com/org/repo',
+          kind: TerminalFloatingItemKind.browser,
+          floatedAt: now,
+        );
+        final fileItem = TerminalFloatingItem(
+          id: TerminalFloatingItem.idFor('/app/README.md'),
+          nodeId: 'node-a',
+          path: '/app/README.md',
+          title: 'README.md',
+          subtitle: '/app',
+          kind: TerminalFloatingItemKind.file,
+          floatedAt: now,
+        );
+        final browserWithoutTabId = TerminalFloatingItem(
+          id: TerminalFloatingItem.idForBrowser('empty'),
+          nodeId: 'node-b',
+          path: 'https://example.org',
+          title: 'No Tab Id',
+          subtitle: 'example.org',
+          kind: TerminalFloatingItemKind.browser,
+          browserTabId: '',
+          floatedAt: now,
+        );
+
+        expect(browserItemA.id, 'browser:tab-10');
+        expect(browserItemA.isBrowser, isTrue);
+        expect(browserItemA.isFile, isFalse);
+        expect(browserItemA.isDiff, isFalse);
+        expect(fileItem.isBrowser, isFalse);
+        expect(TerminalFloatingItemKind.values, [
+          TerminalFloatingItemKind.file,
+          TerminalFloatingItemKind.diff,
+          TerminalFloatingItemKind.browser,
+        ]);
+
+        ctrl.floatItem(browserItemA);
+        ctrl.floatItem(browserItemB);
+        ctrl.floatItem(fileItem);
+        ctrl.floatItem(browserWithoutTabId);
+
+        expect(ctrl.floatedBrowserTabIds(), {'tab-10', 'tab-20'});
+
+        ctrl.removeItem('node-a', browserItemA.id);
+        expect(ctrl.floatedBrowserTabIds(), {'tab-20'});
+      },
+    );
+
+    test(
+      'updateItemInPlace preserves dock order and tucked state while updating fields',
+      () {
+        final ctrl = TerminalFloatingController();
+        addTearDown(ctrl.dispose);
+
+        final now = DateTime(2026, 12, 26, 12, 0);
+        final itemA = TerminalFloatingItem(
+          id: TerminalFloatingItem.idForBrowser('tab-a'),
+          nodeId: 'node-a',
+          path: 'http://workstation-a.tunn:5173/a',
+          previewUrl: 'http://workstation-a.tunn:5173/a',
+          browserTabId: 'tab-a',
+          title: 'Tab A',
+          subtitle: 'workstation-a.tunn:5173/a',
+          kind: TerminalFloatingItemKind.browser,
+          commentModeEnabled: true,
+          floatedAt: now,
+        );
+        final itemB = TerminalFloatingItem(
+          id: TerminalFloatingItem.idForBrowser('tab-b'),
+          nodeId: 'node-a',
+          path: 'http://workstation-a.tunn:5173/b',
+          previewUrl: 'http://workstation-a.tunn:5173/b',
+          browserTabId: 'tab-b',
+          title: 'Tab B',
+          subtitle: 'workstation-a.tunn:5173/b',
+          kind: TerminalFloatingItemKind.browser,
+          commentModeEnabled: false,
+          floatedAt: now.add(const Duration(seconds: 5)),
+        );
+
+        ctrl.floatItem(itemA);
+        ctrl.floatItem(itemB);
+        ctrl.setTucked(false);
+
+        final updatedA = itemA.copyWith(
+          path: 'http://workstation-a.tunn:5173/a-updated',
+          previewUrl: 'http://workstation-a.tunn:5173/a-updated',
+          title: 'Tab A Updated',
+          commentModeEnabled: false,
+        );
+        final changed = ctrl.updateItemInPlace(
+          'node-a',
+          itemA.id,
+          updatedA,
+          notifyEviction: false,
+        );
+
+        expect(changed, isTrue);
+        expect(ctrl.tucked, isFalse);
+        final items = ctrl.itemsForNode('node-a');
+        expect(items.map((e) => e.id).toList(), [itemB.id, itemA.id]);
+        expect(items[1].title, 'Tab A Updated');
+        expect(items[1].previewUrl, 'http://workstation-a.tunn:5173/a-updated');
+        expect(items[1].commentModeEnabled, isFalse);
+
+        expect(
+          ctrl.updateItemInPlace('node-a', 'browser:missing', updatedA),
+          isFalse,
+        );
       },
     );
   });

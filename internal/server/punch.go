@@ -36,7 +36,12 @@ func (s *Server) punchExchange(ctx context.Context, key, arg string, reqLine []b
 		s.metrics.IncSignal("punch", signalErrorResult(err))
 		return nil, err
 	}
-	stream, err := s.Mesh.OpenWithPayload(t, proto.StreamPunch, reqLine)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	openCtx, cancelOpen := context.WithTimeout(ctx, punchTimeout)
+	stream, err := s.Mesh.OpenWithPayload(openCtx, t, proto.StreamPunch, reqLine)
+	cancelOpen()
 	if err != nil && errors.Is(err, mesh.ErrOffline) {
 		stale := t.LeaseEpoch()
 		if werr := s.wakeIfOffline(ctx, key, host, err, stale, stale != ""); werr != nil {
@@ -53,13 +58,23 @@ func (s *Server) punchExchange(ctx context.Context, key, arg string, reqLine []b
 			s.metrics.IncSignal("punch", signalErrorResult(err))
 			return nil, err
 		}
-		stream, err = s.Mesh.OpenWithPayload(t, proto.StreamPunch, reqLine)
+		retryCtx, cancelRetry := context.WithTimeout(ctx, punchTimeout)
+		stream, err = s.Mesh.OpenWithPayload(retryCtx, t, proto.StreamPunch, reqLine)
+		cancelRetry()
 	}
 	if err != nil {
-		s.metrics.IncSignal("punch", signalErrorResult(err))
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			s.metrics.IncSignal("punch", "timeout")
+		} else if ctx.Err() == nil {
+			s.metrics.IncSignal("punch", signalErrorResult(err))
+		}
 		return nil, err
 	}
 	defer stream.Close()
+	stopCancel := context.AfterFunc(ctx, func() {
+		stream.Close()
+	})
+	defer stopCancel()
 	var timedOut atomic.Bool
 	timer := time.AfterFunc(punchTimeout, func() {
 		timedOut.Store(true)
@@ -68,6 +83,9 @@ func (s *Server) punchExchange(ctx context.Context, key, arg string, reqLine []b
 	defer timer.Stop()
 	line, err := proto.ReadRawLine(stream)
 	if err != nil {
+		if ctx.Err() != nil && !timedOut.Load() {
+			return nil, ctx.Err()
+		}
 		if timedOut.Load() {
 			s.metrics.IncSignal("punch", "timeout")
 		} else {

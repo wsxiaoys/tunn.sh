@@ -4,7 +4,6 @@ import android.content.Context
 import android.net.Uri
 import android.os.Handler
 import android.os.Message
-import android.webkit.HttpAuthHandler
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -27,12 +26,7 @@ class TunnBrowserWebClientsTest {
     private class FakeNavigationHost(
         override var currentWebView: WebView = mock(WebView::class.java),
         override var isDisposed: Boolean = false,
-        override var proxyHost: String = "127.0.0.1",
-        override var proxyPort: Int = 18080,
-        override var proxyUser: String = "tunn",
-        override var proxyPass: String = "secret",
     ) : TunnBrowserNavigationHost {
-        override var consecutiveProxyAuthFailures: Int = 0
         val externalUris = mutableListOf<Uri>()
         val startedUrls = mutableListOf<String?>()
         val finishedUrls = mutableListOf<String?>()
@@ -118,33 +112,6 @@ class TunnBrowserWebClientsTest {
         assertEquals(1, host.externalUris.size)
 
         assertFalse(client.shouldOverrideUrlLoading(host.currentWebView, null as WebResourceRequest?))
-    }
-
-    @Test
-    fun webViewClientProceedsProxyAuthUpToBudgetThenCancels() {
-        val host = FakeNavigationHost()
-        val client = TunnBrowserWebViewClient(host)
-
-        val h1 = mock(HttpAuthHandler::class.java)
-        client.onReceivedHttpAuthRequest(host.currentWebView, h1, "127.0.0.1", "tunn.sh")
-        verify(h1).proceed("tunn", "secret")
-        assertEquals(1, host.consecutiveProxyAuthFailures)
-
-        val h2 = mock(HttpAuthHandler::class.java)
-        client.onReceivedHttpAuthRequest(host.currentWebView, h2, "127.0.0.1:18080", "tunn.sh")
-        verify(h2).proceed("tunn", "secret")
-        assertEquals(2, host.consecutiveProxyAuthFailures)
-
-        val h3 = mock(HttpAuthHandler::class.java)
-        client.onReceivedHttpAuthRequest(host.currentWebView, h3, "127.0.0.1", "tunn.sh")
-        verify(h3).cancel()
-        verify(h3, never()).proceed("tunn", "secret")
-
-        // Non-matching host cancels even with budget available.
-        host.consecutiveProxyAuthFailures = 0
-        val h4 = mock(HttpAuthHandler::class.java)
-        client.onReceivedHttpAuthRequest(host.currentWebView, h4, "evil.example", "tunn.sh")
-        verify(h4).cancel()
     }
 
     @Test

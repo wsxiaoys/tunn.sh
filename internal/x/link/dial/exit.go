@@ -6,7 +6,6 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -26,9 +25,10 @@ type ExitConn struct {
 	PathKind  string
 	RelayName string
 
-	closeOnce sync.Once
-	closeErr  error
-	closed    atomic.Bool
+	closeOnce  sync.Once
+	closeErr   error
+	closed     atomic.Bool
+	roamClosed atomic.Bool
 
 	newSocket      func() (net.PacketConn, error)
 	listenUDP      func(network, addr string) (net.PacketConn, error)
@@ -42,6 +42,7 @@ type ExitConn struct {
 	activeLocalAddr string
 	initBundle      *udpBundle
 	bundles         []*udpBundle
+	onClose         func()
 
 	migMu     sync.Mutex
 	migClosed bool
@@ -80,6 +81,9 @@ func (e *ExitConn) closeCore() error {
 		if e.Conn != nil {
 			e.closeErr = e.Conn.CloseWithError(0, "")
 		}
+		if e.onClose != nil {
+			e.onClose()
+		}
 
 		if migDone != nil {
 			<-migDone
@@ -99,6 +103,13 @@ func (e *ExitConn) closeCore() error {
 		}
 	})
 	return e.closeErr
+}
+
+// ClosedByRoam reports whether this ExitConn was closed proactively by
+// StartAutoMigrate in response to a network roam event (rather than a path or
+// relay failure), so upper layers do not falsely poison degraded-relay caches.
+func (e *ExitConn) ClosedByRoam() bool {
+	return e != nil && e.roamClosed.Load()
 }
 
 // PeerIP returns the underlying peer IP targeted by this exit connection:
@@ -169,12 +180,13 @@ func (e *ExitConn) Close() error {
 }
 
 // DialExitQUIC establishes a strictly QUIC-only DirectALPNExit connection to
-// cfg.Target over direct, direct-wan, or amp peer-relay paths.
+// cfg.Target over direct, direct-wan, in-room peer-relay, or external AMP
+// relay paths.
 //
-// Amp peer relays (offers with Amp == true) are allowed; in-room
-// peer relays and the central TCP relay are never used. It also never uses
-// internal/x/link/internal/resume and bypasses DirectALPN3 warm-LAN, mDNS,
-// and TLS session-ticket paths.
+// Both in-room peer relays and external AMP relays act as blind Geneve UDP
+// forwarders for end-to-end host-key-pinned DirectALPNExit QUIC; the central
+// TCP relay is never used. It also never uses internal/x/link/internal/resume
+// and bypasses DirectALPN3 warm-LAN, mDNS, and TLS session-ticket paths.
 func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 	if cfg.Log == nil {
 		cfg.Log = io.Discard
@@ -207,24 +219,29 @@ func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 		}
 	}()
 
+	peerRelayOnly := cfg.PeerRelayOnly && !cfg.DirectOnly
 	r.token = newToken()
 	defer r.clearPendingPunch()
 
-	p, err := r.learnNoEarly(ctx)
-	if err != nil {
-		return nil, err
+	var p peer
+	if !peerRelayOnly {
+		var err error
+		p, err = r.learnNoEarly(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if p.token != "" {
+			r.token = p.token
+		}
+		if p.hostPub == nil {
+			return nil, errors.New("dial: exit target missing host key")
+		}
+		r.tlsx = pinTLSExit(p.hostPub, r.token)
 	}
-	if p.token != "" {
-		r.token = p.token
-	}
-	if p.hostPub == nil {
-		return nil, errors.New("dial: exit target missing host key")
-	}
-	r.tlsx = pinTLSExit(p.hostPub, r.token)
 
 	var skipPeerRelays map[string]bool
 	for _, raw := range cfg.ExcludePeerRelays {
-		name := strings.TrimSpace(raw)
+		name := normalizePeerRelayName(raw)
 		if name == "" {
 			continue
 		}
@@ -235,12 +252,13 @@ func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 	}
 
 	w, _, err := r.runRace(ctx, p, raceOpts{
-		allowRelay:     false,
-		allowPeerRelay: !cfg.DirectOnly,
-		eagerPeerRelay: cfg.PeerRelayOnly && !cfg.DirectOnly,
-		skipDirectIPs:  cfg.SkipDirectIPs,
-		skipPeerRelays: skipPeerRelays,
-		peerRelayOnly:  cfg.PeerRelayOnly && !cfg.DirectOnly,
+		allowRelay:              false,
+		allowPeerRelay:          !cfg.DirectOnly,
+		eagerPeerRelay:          !cfg.DirectOnly,
+		deferPeerRelayForDirect: !cfg.DirectOnly && !peerRelayOnly,
+		skipDirectIPs:           cfg.SkipDirectIPs,
+		skipPeerRelays:          skipPeerRelays,
+		peerRelayOnly:           peerRelayOnly,
 	})
 	if err != nil {
 		return nil, err
@@ -275,5 +293,6 @@ func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 		peerIP:          peerIP,
 		activeLocalAddr: initLocalAddr,
 		initBundle:      initBundle,
+		onClose:         w.onClose,
 	}, nil
 }

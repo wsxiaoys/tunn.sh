@@ -14,7 +14,6 @@ import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 /// The relay's SSH username for ping and dial probes.
-const String _relayUsername = 'tunn.sh';
 
 Future<void> _defaultSetWakelock(bool enabled) async {
   try {
@@ -308,6 +307,7 @@ class DialRecorderController extends ChangeNotifier {
             .toList(growable: false),
         debugLogFileName: _recordedLogContent != null ? 'debug.log' : null,
         debugLogContent: _recordedLogContent,
+        dialProbeRounds: _round,
       );
 
       await submitter(payload);
@@ -373,7 +373,6 @@ class DialRecorderController extends ChangeNotifier {
       final result = await pingProbe.run(
         relay: relay.endpoint,
         target: node.name,
-        user: _relayUsername,
         keyPem: keyPem,
         relayHostKey: effectiveRelayHostKey,
       );

@@ -196,6 +196,32 @@ func (r *runner) attachOrCloseBundle(w *winner) {
 	b.close()
 }
 
+// cancelPendingStun cancels any in-flight gatherStunClass (detached or
+// early-canceled) and waits for it to exit so a subsequent learnPeerOpts,
+// rebind, or teardown never overlaps two stunReaders on the same udpBundle.
+func (r *runner) cancelPendingStun() {
+	r.stunMu.Lock()
+	cancel := r.stunCancel
+	done := r.stunDone
+	r.stunMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+func (r *runner) closeUDP() {
+	r.cancelPendingStun()
+	r.udpTransport.closeUDP()
+}
+
+func (r *runner) shutdownUDP() {
+	r.cancelPendingStun()
+	r.udpTransport.shutdownUDP()
+}
+
 // rebind replaces the runner's UDP socket and QUIC transport so a defunct
 // socket (after mobile suspend, Wi-Fi↔5G handoff, or ENOTCONN) does not wedge
 // resume redials. Caller holds r.raceMu. If bind fails, UDP bundle stays nil
@@ -212,21 +238,33 @@ func (r *runner) rebind(ctx context.Context) {
 
 // ── peer discovery (punch) ──────────────────────────────────────────────────
 
+// AllowBlindWAN reports whether a caller with no IPv4 srflx mapping may still
+// attempt direct-wan (spray/dial) toward a non-symmetric node's IPv4 srflx
+// candidates. Both a symmetric caller and a stun-timeout caller (where STUN
+// :3478 timed out, which does not prove general UDP is blocked) can still
+// reach nodes behind static DNAT, port-forwarding, or full-cone NAT.
+// Explicit stun-disabled, udp-blocked, and unknown/unresolved states stay
+// skipped.
+func AllowBlindWAN(callerClass string) bool {
+	return callerClass == stun.NATSymmetric || callerClass == stun.NATStunTimeout
+}
+
 // wanDirectUsable reports whether the caller may race the node's WAN (srflx)
 // candidates in the session race. It mirrors routeWAN (ping_routes.go): a node
 // behind a symmetric NAT advertises no srflx candidate, so requiring a node
 // srflx already excludes symmetric nodes — there is nothing to spray at. A
-// caller may attempt direct-wan with its own srflx mapping, or, when it is
-// itself behind a symmetric NAT (srflx == nil, symmetric == true), by spraying
-// probes at the node's endpoint-independent mapping and relying on the node's
-// pong to the caller's observed source. A caller with no srflx that is NOT
-// symmetric (STUN disabled, failed, or NATUnknown) still skips, as before.
+// caller may attempt direct-wan with its own srflx mapping, or blindly when
+// AllowBlindWAN(callerClass) is true (symmetric NAT or STUN timeout) by
+// spraying probes at the node's endpoint-independent mapping and relying on
+// static DNAT, port-forwarding, full-cone NAT, or the node's pong to open the
+// caller's own pinhole. A caller with no srflx in explicit stun-disabled,
+// udp-blocked, or unknown/unresolved states still skips.
 //
 // The allowance is bounded by the node's NAT *filtering*: STUN's "cone" verdict
 // proves endpoint-independent mapping only, so a port-restricted-cone node
 // still drops the caller's first punch (no port prediction is attempted).
-func wanDirectUsable(nodeCands []link.Candidate, srflx *link.Candidate, symmetric bool) bool {
-	return len(wanPunchCandidates(nodeCands)) > 0 && (srflx != nil || symmetric)
+func wanDirectUsable(nodeCands []link.Candidate, srflx *link.Candidate, callerClass string) bool {
+	return len(wanPunchCandidates(nodeCands)) > 0 && (srflx != nil || AllowBlindWAN(callerClass))
 }
 
 // learnPeer runs the punch signaling over the relay and gathers the caller's
@@ -254,14 +292,50 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 
 	// Gather the caller's own NAT mappings (IPv4 + optional IPv6) up front so
 	// they overlap the warm race and the relay punch below. Cancel it when
-	// learnPeerOpts exits early (e.g. warm-LAN hit or error) so no orphan STUN
-	// gather lingers or races with a subsequent rebind/retry.
-	stunCtx, stunCancel := context.WithCancel(ctx)
-	defer stunCancel()
+	// learnPeerOpts exits early (e.g. warm-LAN hit, mDNS hit, or error) so no
+	// orphan STUN gather lingers or races with a subsequent rebind/retry. When
+	// learnPeerOpts proceeds past stunPunchWait and succeeds while STUN is still
+	// finishing, detachStun lets gatherStunClass finish its bounded
+	// stunGatherTimeout in the background (still bound to udpContext) to
+	// populate natCache for subsequent dials. Cancel and await any prior gather
+	// first so cold-start retries never overlap two stunReaders on the same
+	// udpBundle.
+	r.cancelPendingStun()
+
+	stunParent := ctx
+	if uctx := r.udpContext(); uctx != nil {
+		stunParent = uctx
+	}
+	stunCtx, stunCancel := context.WithCancel(stunParent)
+	stunDone := make(chan struct{})
+	r.stunMu.Lock()
+	r.stunSeq++
+	stunSeq := r.stunSeq
+	r.stunCancel = stunCancel
+	r.stunDone = stunDone
+	r.stunMu.Unlock()
+
+	detachStun := false
+	defer func() {
+		if !detachStun {
+			stunCancel()
+		}
+	}()
+	stunStart := time.Now()
 	natCh := make(chan natRes, 1)
 	go func() {
-		s4, s6, sym := r.gatherStunDual(stunCtx)
-		natCh <- natRes{srflx: s4, srflx6: s6, symmetric: sym}
+		defer close(stunDone)
+		defer func() {
+			r.stunMu.Lock()
+			if r.stunSeq == stunSeq {
+				r.stunCancel = nil
+				r.stunDone = nil
+			}
+			r.stunMu.Unlock()
+			stunCancel()
+		}()
+		s4, s6, class := r.gatherStunClass(stunCtx)
+		natCh <- natRes{srflx: s4, srflx6: s6, callerClass: class}
 	}()
 
 	// Warm direct start (ticket-only): cached LAN host and srflx-independent
@@ -303,17 +377,17 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 		mdnsCh = r.startMDNSDiscovery(mdnsCtx)
 	}
 
-	// Start ssh (ControlMaster + punch stream). When mDNS discovery is active,
-	// run StartPunch concurrently so a hanging dead relay never stalls a LAN
-	// discovery win.
-	ps, err := r.startPunchWithMDNS(ctx, mdnsCh, mdnsCancel, warm.ch)
+	// Start ssh (ControlMaster + punch stream). When mDNS or a warm direct
+	// attempt is active, run StartPunch concurrently so a hanging dead relay
+	// never stalls an early direct win.
+	ps, err := r.startPunchWithMDNS(ctx, mdnsCh, mdnsCancel, warm.ch, warm.peer)
 	if err != nil {
 		return peer{}, err
 	}
 	if ps.hasEarly {
 		return ps.earlyPeer, nil
 	}
-	pch, pcancel, mdnsCh := ps.pch, ps.cancel, ps.mdnsCh
+	pch, pcancel, mdnsCh, warmCh := ps.pch, ps.cancel, ps.mdnsCh, ps.warmCh
 
 	// closePunch closes the relay punch and releases the context its Exchange
 	// runs on. Safe to call more than once / from the background refresh.
@@ -326,8 +400,70 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 		}
 	}
 
-	nat := <-natCh
-	srflx, srflx6, symmetric := nat.srflx, nat.srflx6, nat.symmetric
+	// Wait for STUN up to stunPunchWait (measured from stunStart), selecting
+	// against warmCh, mdnsCh, and ctx.Done() so early wins never stall behind
+	// STUN and UDP/3478-blocked networks never stall PunchReq or Relay-First
+	// Track A for the full stunGatherTimeout (700ms).
+	var (
+		nat     natRes
+		natDone bool
+	)
+	select {
+	case nat = <-natCh:
+		natDone = true
+	default:
+	}
+	if !natDone {
+		if rem := stunPunchWait - time.Since(stunStart); rem > 0 {
+			stunTimer := time.NewTimer(rem)
+			for !natDone {
+				select {
+				case nat = <-natCh:
+					natDone = true
+				case w := <-warmCh:
+					warmCh = nil
+					if w != nil {
+						stunTimer.Stop()
+						r.earlyW = w
+						if mdnsCancel != nil {
+							mdnsCancel()
+						}
+						go drainMDNSResult(mdnsCh)
+						closePunch()
+						return warm.peer, nil
+					}
+				case mr := <-mdnsCh:
+					mdnsCh = nil
+					if mr.win != nil {
+						stunTimer.Stop()
+						r.earlyW = mr.win
+						go drainEarlyWinner(warmCh)
+						closePunch()
+						return mr.peer, nil
+					}
+				case <-stunTimer.C:
+					goto stunWaitDone
+				case <-ctx.Done():
+					stunTimer.Stop()
+					if mdnsCancel != nil {
+						mdnsCancel()
+					}
+					go drainEarlyWinner(warmCh)
+					go drainMDNSResult(mdnsCh)
+					closePunch()
+					return peer{}, ctx.Err()
+				}
+			}
+		stunWaitDone:
+			stunTimer.Stop()
+		}
+	}
+
+	var srflx, srflx6 *link.Candidate
+	callerClass := stun.NATStunTimeout
+	if natDone {
+		srflx, srflx6, callerClass = nat.srflx, nat.srflx6, nat.callerClass
+	}
 	r.srflx = srflx
 	r.srflx6 = srflx6
 
@@ -335,7 +471,7 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 	var cached peer
 	var hit bool
 	if allowEarly {
-		cached, hit = r.lookupColdEarlyPeer(ctx, cache, key, srflx, symmetric)
+		cached, hit = r.lookupColdEarlyPeer(ctx, cache, key, srflx, callerClass)
 	}
 
 	// Register a punch watcher before pch.Exchange on EVERY path (cold, warm,
@@ -376,7 +512,7 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 		ech:        ech,
 		earlyCh:    earlyCh,
 		earlyPeer:  cached,
-		warmCh:     warm.ch,
+		warmCh:     warmCh,
 		warmPeer:   warm.peer,
 		mdnsCh:     mdnsCh,
 		mdnsCancel: mdnsCancel,
@@ -389,7 +525,19 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 	}
 
 	closePunch()
-	p, err := r.finishPunchResp(res, srflx, symmetric, cache, key)
+	// If STUN finished while PunchReq was in flight, fold the learned mapping
+	// and NAT classification before evaluating WAN usability.
+	if !natDone {
+		select {
+		case nat = <-natCh:
+			natDone = true
+			srflx, srflx6, callerClass = nat.srflx, nat.srflx6, nat.callerClass
+			r.srflx = srflx
+			r.srflx6 = srflx6
+		default:
+		}
+	}
+	p, err := r.finishPunchResp(res, srflx, callerClass, cache, key)
 	if err != nil {
 		return peer{}, err
 	}
@@ -397,13 +545,16 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 		r.setPendingPunch(r.token, punchCh, punchUnwatch)
 		punchHandedOff = true
 	}
+	if !natDone {
+		detachStun = true
+	}
 	return p, nil
 }
 
 type natRes struct {
-	srflx     *link.Candidate
-	srflx6    *link.Candidate
-	symmetric bool
+	srflx       *link.Candidate
+	srflx6      *link.Candidate
+	callerClass string
 }
 
 type warmStart struct {
@@ -417,6 +568,7 @@ type punchStart struct {
 	pch       link.RelayPunch
 	cancel    context.CancelFunc
 	mdnsCh    <-chan mdnsResult
+	warmCh    <-chan *winner
 	earlyPeer peer
 	hasEarly  bool
 }
@@ -556,11 +708,10 @@ func (r *runner) waitMDNSFallback(ctx context.Context, mdnsCh <-chan mdnsResult)
 // mDNS LAN discovery when active so a dead or hanging relay never stalls a LAN
 // discovery win. On a non-definitive relay failure, it grants mDNS a bounded
 // fallback window before surfacing the relay error.
-func (r *runner) startPunchWithMDNS(ctx context.Context, mdnsCh <-chan mdnsResult, mdnsCancel context.CancelFunc, warmCh <-chan *winner) (punchStart, error) {
-	if mdnsCh == nil {
+func (r *runner) startPunchWithMDNS(ctx context.Context, mdnsCh <-chan mdnsResult, mdnsCancel context.CancelFunc, warmCh <-chan *winner, warmPeer peer) (punchStart, error) {
+	if mdnsCh == nil && warmCh == nil {
 		pch, err := r.transport.StartPunch(ctx)
 		if err != nil {
-			go drainEarlyWinner(warmCh)
 			return punchStart{}, err
 		}
 		return punchStart{pch: pch}, nil
@@ -575,34 +726,51 @@ func (r *runner) startPunchWithMDNS(ctx context.Context, mdnsCh <-chan mdnsResul
 
 	var pch link.RelayPunch
 	var err error
-	select {
-	case mr := <-mdnsCh:
-		mdnsCh = nil
-		if mr.win != nil {
+	for {
+		select {
+		case w := <-warmCh:
+			warmCh = nil
+			if w != nil {
+				pcancel()
+				go drainStartPunch(sch)
+				if mdnsCancel != nil {
+					mdnsCancel()
+				}
+				go drainMDNSResult(mdnsCh)
+				r.earlyW = w
+				return punchStart{earlyPeer: warmPeer, hasEarly: true}, nil
+			}
+		case mr := <-mdnsCh:
+			mdnsCh = nil
+			if mr.win != nil {
+				pcancel()
+				go drainStartPunch(sch)
+				go drainEarlyWinner(warmCh)
+				r.earlyW = mr.win
+				return punchStart{earlyPeer: mr.peer, hasEarly: true}, nil
+			}
+		case sr := <-sch:
+			pch, err = sr.pch, sr.err
+			goto punchStarted
+		case <-ctx.Done():
 			pcancel()
 			go drainStartPunch(sch)
+			if mdnsCancel != nil {
+				mdnsCancel()
+			}
 			go drainEarlyWinner(warmCh)
-			r.earlyW = mr.win
-			return punchStart{earlyPeer: mr.peer, hasEarly: true}, nil
+			go drainMDNSResult(mdnsCh)
+			return punchStart{}, ctx.Err()
 		}
-		// mDNS finished without a winner; wait for StartPunch.
-		sr := <-sch
-		pch, err = sr.pch, sr.err
-	case sr := <-sch:
-		pch, err = sr.pch, sr.err
-	case <-ctx.Done():
-		pcancel()
-		go drainStartPunch(sch)
-		mdnsCancel()
-		go drainEarlyWinner(warmCh)
-		go drainMDNSResult(mdnsCh)
-		return punchStart{}, ctx.Err()
 	}
 
+punchStarted:
 	if err != nil {
 		pcancel()
 		if definitiveRefusal(err) || mdnsCh == nil {
-			mdnsCancel()
+			if mdnsCancel != nil {
+				mdnsCancel()
+			}
 			go drainEarlyWinner(warmCh)
 			go drainMDNSResult(mdnsCh)
 			return punchStart{}, err
@@ -624,7 +792,9 @@ func (r *runner) startPunchWithMDNS(ctx context.Context, mdnsCh <-chan mdnsResul
 			go drainEarlyWinner(warmCh)
 			return punchStart{}, err
 		}
-		mdnsCancel()
+		if mdnsCancel != nil {
+			mdnsCancel()
+		}
 		go drainEarlyWinner(warmCh)
 		go drainMDNSResult(mdnsCh)
 		if ctxErr != nil {
@@ -633,17 +803,18 @@ func (r *runner) startPunchWithMDNS(ctx context.Context, mdnsCh <-chan mdnsResul
 		return punchStart{}, err
 	}
 
-	return punchStart{pch: pch, cancel: pcancel, mdnsCh: mdnsCh}, nil
+	return punchStart{pch: pch, cancel: pcancel, mdnsCh: mdnsCh, warmCh: warmCh}, nil
 }
 
 // lookupColdEarlyPeer builds a dialable peer hint from the local peer cache:
 // host candidates (reachable on our own link regardless of our own srflx) or,
-// when the caller has a srflx mapping or is behind a symmetric NAT, srflx
-// candidates (mirroring routeWAN: a symmetric caller sprays at the node's
-// endpoint-independent mapping and relies on the node's pong to the observed
-// source; STUN's "cone" proves EIM only, so a port-restricted-cone node
-// still drops the caller's first punch).
-func (r *runner) lookupColdEarlyPeer(ctx context.Context, cache *peerCache, key string, srflx *link.Candidate, symmetric bool) (peer, bool) {
+// when the caller has a srflx mapping or AllowBlindWAN(callerClass) permits
+// blind WAN probing (symmetric NAT or STUN timeout), srflx candidates
+// (mirroring routeWAN: a blind caller sprays at the node's endpoint-independent
+// mapping and relies on static DNAT, port-forwarding, full-cone NAT, or the
+// node's pong to open its pinhole; STUN's "cone" proves EIM only, so a
+// port-restricted-cone node still drops the caller's first punch).
+func (r *runner) lookupColdEarlyPeer(ctx context.Context, cache *peerCache, key string, srflx *link.Candidate, callerClass string) (peer, bool) {
 	if cache == nil {
 		return peer{}, false
 	}
@@ -656,7 +827,7 @@ func (r *runner) lookupColdEarlyPeer(ctx context.Context, cache *peerCache, key 
 		return peer{}, false
 	}
 	dc := r.prepareDirectCandidates(ctx, e.Candidates, srflx, r.noHairpin.Load())
-	wanUsable := srflx != nil || symmetric
+	wanUsable := srflx != nil || AllowBlindWAN(callerClass)
 	all := append(append([]link.Candidate(nil), dc.LAN...), dc.WANDirect...)
 	if wanUsable {
 		all = append(all, dc.WANPunch...)
@@ -843,7 +1014,7 @@ func (r *runner) claimSimultaneousEarly(pr *punchRace, res punchResult, putCache
 // finishPunchResp validates and parses the relay's PunchResp, surfaces
 // punch-denied warnings, computes WAN direct usability, and updates the peer
 // cache.
-func (r *runner) finishPunchResp(res punchResult, srflx *link.Candidate, symmetric bool, cache *peerCache, key string) (peer, error) {
+func (r *runner) finishPunchResp(res punchResult, srflx *link.Candidate, callerClass string, cache *peerCache, key string) (peer, error) {
 	if res.err != nil {
 		r.warnPunchDenied(res.err)
 		return peer{}, res.err
@@ -863,14 +1034,13 @@ func (r *runner) finishPunchResp(res punchResult, srflx *link.Candidate, symmetr
 	}
 	p := peer{cands: res.resp.Candidates, hostPub: pub, resume: res.resp.Resume}
 	// Mirror routeWAN: a node behind a symmetric NAT advertises no srflx
-	// candidate, so hasCandidateType(..., "srflx") already excludes symmetric
-	// nodes. A symmetric caller (srflx == nil, symmetric == true) may still
-	// attempt direct-wan: it omits its per-destination srflx, sprays probes at
-	// the node's endpoint-independent mapping, and relies on the node's pong to
-	// the caller's observed source. STUN's "cone" verdict proves EIM only (not
-	// filtering), so a port-restricted-cone node still drops the caller's first
-	// punch.
-	p.wan = wanDirectUsable(filterHairpinCandidates(res.resp.Candidates, srflx, r.noHairpin.Load()), srflx, symmetric)
+	// candidate, so wanPunchCandidates already excludes symmetric nodes. A
+	// caller with AllowBlindWAN(callerClass) (symmetric NAT or STUN timeout)
+	// may still attempt direct-wan with srflx == nil by spraying probes at the
+	// node's endpoint-independent mapping. STUN's "cone" verdict proves EIM
+	// only (not filtering), so a port-restricted-cone node still drops the
+	// caller's first punch.
+	p.wan = wanDirectUsable(filterHairpinCandidates(res.resp.Candidates, srflx, r.noHairpin.Load()), srflx, callerClass)
 	if cache != nil {
 		cache.put(key, peerCacheEntry{Candidates: res.resp.Candidates, HostKey: res.resp.HostKey, Resume: res.resp.Resume})
 	}
@@ -885,22 +1055,30 @@ type punchResult struct {
 }
 
 // gatherStun learns the caller's IPv4 server-reflexive mapping and whether its
-// IPv4 NAT is symmetric. Kept as a convenience wrapper over gatherStunDual for
+// IPv4 NAT is symmetric. Kept as a convenience wrapper over gatherStunClass for
 // tests that only inspect IPv4 classification.
 func (r *runner) gatherStun(ctx context.Context) (*link.Candidate, bool) {
-	s4, _, sym := r.gatherStunDual(ctx)
-	return s4, sym
+	s4, _, class := r.gatherStunClass(ctx)
+	return s4, class == stun.NATSymmetric
 }
 
 // gatherStunDual learns the caller's IPv4 server-reflexive mapping, IPv6
 // server-reflexive mapping (when the host has a local global IPv6 address),
-// and whether its IPv4 NAT is symmetric. A disabled or failing STUN returns
-// (nil, nil, false): the caller still punches for a LAN link.
+// and whether its IPv4 NAT is symmetric. Kept as a thin wrapper over
+// gatherStunClass for existing unit tests.
+func (r *runner) gatherStunDual(ctx context.Context) (*link.Candidate, *link.Candidate, bool) {
+	s4, s6, class := r.gatherStunClass(ctx)
+	return s4, s6, class == stun.NATSymmetric
+}
+
+// gatherStunClass learns the caller's IPv4 server-reflexive mapping, IPv6
+// server-reflexive mapping (when the host has a local global IPv6 address),
+// and IPv4 NAT classification (stun.NAT*).
 //
 // It consults the interface-fingerprinted short-TTL NAT cache first (see
 // natcache.go): a repeat dial on the same network skips the dual-STUN wait that
 // a blocked or throttled secondary server would otherwise cost every time.
-func (r *runner) gatherStunDual(ctx context.Context) (*link.Candidate, *link.Candidate, bool) {
+func (r *runner) gatherStunClass(ctx context.Context) (*link.Candidate, *link.Candidate, string) {
 	if r.onStunGather != nil {
 		r.onStunGather(ctx)
 	}
@@ -911,7 +1089,7 @@ func (r *runner) gatherStunDual(ctx context.Context) (*link.Candidate, *link.Can
 		RelayHost: relayHost,
 	})
 	if disabledStun(primary) {
-		return nil, nil, false
+		return nil, nil, stun.NATDisabled
 	}
 
 	// Consult the cache *before* any DNS resolution, keyed on the normalized
@@ -921,16 +1099,18 @@ func (r *runner) gatherStunDual(ctx context.Context) (*link.Candidate, *link.Can
 	// With the raw key, a warm cache decides the probe's shape — or skips it
 	// entirely — with zero resolver work, so a slow or poisoned secondary
 	// resolver never costs a dial.
+	now := time.Now()
 	cache := r.natCache()
 	var key string
 	var cached natCacheEntry
 	var hit bool
 	if cache != nil {
 		key = natCacheKeyForLegs(r.natFingerprint(), primary, secondaries)
-		cached, hit = cache.get(key, time.Now())
+		cached, hit = cache.get(key, now)
 	}
 
 	probeSecondaries := secondaries
+	v6CachedFailed := hit && cached.v6Failed(now)
 	r.noHairpin.Store(false)
 	if hit {
 		r.noHairpin.Store(cached.NoHairpin)
@@ -941,8 +1121,19 @@ func (r *runner) gatherStunDual(ctx context.Context) (*link.Candidate, *link.Can
 			// repeat dial must re-learn the fresh pair the node predicts the
 			// caller's next NAT port from. Skipping STUN would leave the caller
 			// with no srflx and force the relay fallback.
-		case natCacheBlocked:
-			return nil, r.detectSTUNV6(ctx, primary, secondaries, v6CacheStunTimeout), false
+		case natCacheBlocked, natCacheStunTimeout:
+			retClass := stun.NATUDPBlocked
+			if cached.Class == natCacheStunTimeout {
+				retClass = stun.NATStunTimeout
+			}
+			if v6CachedFailed || !r.hasRoutedPublicIPv6() {
+				return nil, nil, retClass
+			}
+			s6 := r.detectSTUNV6(ctx, primary, secondaries, v6CacheStunTimeout)
+			if s6 == nil && ctx.Err() == nil && cache != nil {
+				cache.markV6Failed(key)
+			}
+			return nil, s6, retClass
 		case natCacheCone, natCachePrimaryOnly:
 			// Query the primary only, which still yields the new socket's fresh
 			// srflx port, while the secondaries — which may stall or time out —
@@ -957,15 +1148,40 @@ func (r *runner) gatherStunDual(ctx context.Context) (*link.Candidate, *link.Can
 			// An unknown class (never served by get) is treated as a miss.
 			r.noHairpin.Store(false)
 			hit = false
+			v6CachedFailed = false
 		}
 	}
-	res, srflx, srflx6, err := r.detectSTUNDual(ctx, primary, probeSecondaries, stunGatherTimeout, v6StunGrace)
+	wantV6 := r.hasRoutedPublicIPv6() && !v6CachedFailed
+	res, srflx, srflx6, err := r.detectSTUNDualWithV6(ctx, primary, probeSecondaries, wantV6, stunGatherTimeout, v6StunGrace)
 	if err != nil {
-		// Only a canceled, expired, or unresolved probe reaches here: no verdict to cache.
-		return nil, nil, false
+		// Canceled or unresolved probes carry no cacheable verdict.
+		if errors.Is(err, errStunResolve) || ctx.Err() != nil {
+			return nil, nil, stun.NATUnknown
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			if cache != nil {
+				var v6FailedAt int64
+				if wantV6 {
+					v6FailedAt = time.Now().UnixNano()
+				} else if v6CachedFailed {
+					v6FailedAt = cached.V6FailedAt
+				}
+				cacheClassWithV6(cache, key, stun.NATStunTimeout, hit, cached, v6FailedAt)
+			}
+			return nil, nil, stun.NATStunTimeout
+		}
+		return nil, nil, stun.NATUnknown
+	}
+	var v6FailedAt int64
+	if wantV6 {
+		if srflx6 == nil {
+			v6FailedAt = time.Now().UnixNano()
+		}
+	} else if v6CachedFailed {
+		v6FailedAt = cached.V6FailedAt
 	}
 	if cache != nil && canCacheNATClass(res.V4) {
-		cacheClass(cache, key, res.V4.Class, hit, cached)
+		cacheClassWithV6(cache, key, res.V4.Class, hit, cached, v6FailedAt)
 		// On a fresh (non-hairpin) IPv4 srflx mapping, asynchronously test
 		// whether the NAT supports hairpinning. Best-effort and never blocks
 		// the dial; a non-reply records NoHairpin for subsequent dials.
@@ -981,7 +1197,11 @@ func (r *runner) gatherStunDual(ctx context.Context) (*link.Candidate, *link.Can
 			}
 		}
 	}
-	return srflx, srflx6, res.V4.Class == stun.NATSymmetric
+	class := res.V4.Class
+	if class == "" {
+		class = stun.NATUnknown
+	}
+	return srflx, srflx6, class
 }
 
 // ── race ────────────────────────────────────────────────────────────────────

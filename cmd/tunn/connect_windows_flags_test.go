@@ -10,23 +10,21 @@ import (
 )
 
 func TestConnectPersistFlags(t *testing.T) {
-	origGOOS := connectGOOS
-	origInstall := installDaemon
-	origChooseShell := chooseShell
-	origChooseSetup := chooseSetup
+	origGOOS := appDeps.GOOS
+	origInstall := appDeps.InstallDaemon
+	origChooseShell := appDeps.ChooseShell
+	origChooseSetup := appDeps.ChooseSetup
 	t.Cleanup(func() {
-		connectGOOS = origGOOS
-		installDaemon = origInstall
-		chooseShell = origChooseShell
-		chooseSetup = origChooseSetup
+		appDeps.GOOS = origGOOS
+		appDeps.InstallDaemon = origInstall
+		appDeps.ChooseShell = origChooseShell
+		appDeps.ChooseSetup = origChooseSetup
 	})
 
-	t.Setenv("TUNN_DATA", t.TempDir())
-	t.Setenv("TUNN_STATE", t.TempDir())
-	t.Setenv("TUNN_CACHE", t.TempDir())
+	statusEnv(t)
 
 	t.Run("system and session mutually exclusive", func(t *testing.T) {
-		connectGOOS = "windows"
+		appDeps.GOOS = "windows"
 		var stderr bytes.Buffer
 		if code := runConnect([]string{"--system", "--session"}, &stderr); code != exitUsage {
 			t.Fatalf("code = %d, want %d; stderr=%q", code, exitUsage, stderr.String())
@@ -37,7 +35,7 @@ func TestConnectPersistFlags(t *testing.T) {
 	})
 
 	t.Run("system rejected on non-Windows", func(t *testing.T) {
-		connectGOOS = "linux"
+		appDeps.GOOS = "linux"
 		var stderr bytes.Buffer
 		if code := runConnect([]string{"--system"}, &stderr); code != exitUsage {
 			t.Fatalf("code = %d, want %d; stderr=%q", code, exitUsage, stderr.String())
@@ -60,19 +58,19 @@ func TestConnectPersistFlags(t *testing.T) {
 			{"session", []string{"--relay", "", "--session"}, node.PersistSession, false, "starts at login"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				connectGOOS = "windows"
+				appDeps.GOOS = "windows"
 				shellCalled := false
-				chooseShell = func(string) (string, bool, error) {
+				appDeps.ChooseShell = func(string) (string, bool, error) {
 					shellCalled = true
 					return "", false, nil
 				}
-				chooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+				appDeps.ChooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 					p.SSHConfig = false
 					p.Skill = false
 					return p, false, false, nil
 				}
 				var gotCfg node.Config
-				installDaemon = func(cfg node.Config, _ string) (node.InstallResult, error) {
+				appDeps.InstallDaemon = func(cfg node.Config, _ string) (node.InstallResult, error) {
 					gotCfg = cfg
 					return node.InstallResult{Path: `C:\state\tunn-node.task.xml`, System: tc.sysRes}, nil
 				}

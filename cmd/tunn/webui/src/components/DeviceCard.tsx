@@ -30,9 +30,11 @@ export function DeviceCard({ device }: DeviceCardProps) {
     <section className="card" aria-labelledby="device-heading">
       <div className="card-head">
         <h2 id="device-heading">Device</h2>
-        <span className={`pill pill-${badgeVariant}`} id="st-dev-badge">
-          {badgeLabel}
-        </span>
+        <div className="badge-group">
+          <span className={`pill pill-${badgeVariant}`} id="st-dev-badge">
+            {badgeLabel}
+          </span>
+        </div>
       </div>
       <dl className="kv kv-hero">
         <dt>Proxy</dt>

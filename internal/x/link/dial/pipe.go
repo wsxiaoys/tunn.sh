@@ -114,6 +114,12 @@ func (r *runner) openResume(ctx context.Context, w *winner, carry <-chan *winner
 	if r.cfg.PingInterval > 0 && r.cfg.PingInterval < rcfg.DeadTimeout {
 		rcfg.PingInterval = r.cfg.PingInterval
 	}
+	if r.cfg.WriteProbeDelay > 0 {
+		rcfg.WriteProbeDelay = r.cfg.WriteProbeDelay
+	}
+	if r.cfg.HedgeDelay > 0 {
+		rcfg.HedgeDelay = r.cfg.HedgeDelay
+	}
 	rcfg.OnRTT = r.reportLiveRTT
 	rcfg.HedgeDial = func(hctx context.Context) (net.Conn, func(), error) {
 		dctx, hcancel := context.WithCancel(sessCtx)
@@ -277,6 +283,20 @@ type resumeConn struct {
 // carries the half-close, never the underlying resume VirtualConn.
 func (c *resumeConn) CloseWrite() error { return nil }
 
+// IsResumeConn reports that this connection is backed by a resumable session
+// without transport-level half-close semantics.
+func (c *resumeConn) IsResumeConn() bool { return true }
+
+// IsResumeConn reports whether c is a resumable connection returned by Dial.
+// Unlike direct or bare relay connections, a resume connection does not support
+// transport-level half-close (CloseWrite is a no-op), so callers splicing stdio
+// must close c on stdin EOF to flush frameClose instead of waiting for remote
+// EOF after CloseWrite.
+func IsResumeConn(c net.Conn) bool {
+	rc, ok := c.(interface{ IsResumeConn() bool })
+	return ok && rc.IsResumeConn()
+}
+
 // resumeCloseFlushTimeout bounds how long resumeConn.Close waits for the
 // resume session to deliver frameClose and observe peer teardown before
 // cancelling the session context.
@@ -375,6 +395,9 @@ type quicPipe struct {
 	conn    *quic.Conn
 	early   *earlyLink
 	onWrite func() // test-only hook invoked before writing to the stream
+
+	onCloseOnce sync.Once
+	onClose     func()
 
 	bundleMu  sync.Mutex
 	bundles   []*udpBundle
@@ -566,6 +589,9 @@ func (p *quicPipe) Close() error {
 		err = p.early.close()
 	} else {
 		err = closeQUICStreamAndConn(p.st, p.conn)
+	}
+	if p.onClose != nil {
+		p.onCloseOnce.Do(p.onClose)
 	}
 	p.bundleMu.Lock()
 	p.closed = true

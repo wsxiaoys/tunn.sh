@@ -2,6 +2,7 @@ package resume
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -265,15 +266,48 @@ func (m *Manager) reject(tr net.Conn, code byte) {
 	tr.Close()
 }
 
+// pickDetachedEvictionVictimLocked selects a detached session to evict when
+// m.sessions is at MaxSessions. It prefers unowned (pre-auth) detached sessions
+// over owned detached sessions, and within the same tier chooses the oldest
+// detached session (earliest detachedAt, tie-broken by SID). Active (connected)
+// sessions are never selected. Caller must hold m.mu.
+func (m *Manager) pickDetachedEvictionVictimLocked() *session {
+	var (
+		victim        *session
+		victimUnowned bool
+		victimAt      time.Time
+	)
+	for _, s := range m.sessions {
+		s.mu.Lock()
+		detached := !s.closed && !s.connected && !s.detachedAt.IsZero()
+		unowned := s.owner == ""
+		detachedAt := s.detachedAt
+		s.mu.Unlock()
+		if !detached {
+			continue
+		}
+		if victim == nil ||
+			(unowned && !victimUnowned) ||
+			(unowned == victimUnowned && (detachedAt.Before(victimAt) ||
+				(detachedAt.Equal(victimAt) && bytes.Compare(s.sid[:], victim.sid[:]) < 0))) {
+			victim = s
+			victimUnowned = unowned
+			victimAt = detachedAt
+		}
+	}
+	return victim
+}
+
 // serveOpen creates a new session. The client picks the sid and secret.
 func (m *Manager) serveOpen(tr net.Conn, br *bufio.Reader, payload []byte) error {
-	if len(payload) != SidLen+SecretLen {
+	if len(payload) != openPayloadLen {
 		m.reject(tr, codeBadFrame)
 		return errBadFrame
 	}
 	var id SID
 	copy(id[:], payload[:SidLen])
-	secret := append([]byte(nil), payload[SidLen:]...)
+	secret := append([]byte(nil), payload[SidLen:SidLen+SecretLen]...)
+	peerMaxBackup := uint64(binary.BigEndian.Uint32(payload[SidLen+SecretLen:]))
 
 	m.mu.Lock()
 	if _, ok := m.sessions[id]; ok {
@@ -281,18 +315,29 @@ func (m *Manager) serveOpen(tr net.Conn, br *bufio.Reader, payload []byte) error
 		m.reject(tr, codeBadFrame)
 		return errors.New("resume: session id already open")
 	}
+	var evicted *session
 	if len(m.sessions) >= m.cfg.MaxSessions {
-		m.mu.Unlock()
-		m.reject(tr, codeFull)
-		return ErrSessionLimit
+		evicted = m.pickDetachedEvictionVictimLocked()
+		if evicted == nil {
+			m.mu.Unlock()
+			m.reject(tr, codeFull)
+			return ErrSessionLimit
+		}
+		delete(m.sessions, evicted.sid)
 	}
 	sess := newSession(id, secret, m.cfg, roleServer)
+	sess.peerMaxBackup = peerMaxBackup
 	sess.onClose = m.forget
 	m.sessions[id] = sess
 	m.mu.Unlock()
+	if evicted != nil {
+		// Terminate outside m.mu to preserve lock order (m.mu -> s.mu;
+		// s.terminate calls s.onClose = m.forget which acquires m.mu).
+		evicted.terminate(ErrGraceExpired)
+	}
 
-	var zero [8]byte
-	if err := writeFrame(tr, frameOK, zero[:]); err != nil {
+	okPayload := encodeOKPayload(0, sess.cfg.MaxBackup)
+	if err := writeFrame(tr, frameOK, okPayload[:]); err != nil {
 		_ = tr.Close()
 		sess.terminate(err)
 		return err
@@ -354,9 +399,8 @@ func (m *Manager) serveReattach(tr net.Conn, br *bufio.Reader, payload []byte) e
 		m.reject(tr, rejectCode)
 		return ErrInvalidSession
 	}
-	var b [8]byte
-	binary.BigEndian.PutUint64(b[:], serverRecv)
-	if err := writeFrame(tr, frameOK, b[:]); err != nil {
+	okPayload := encodeOKPayload(serverRecv, sess.cfg.MaxBackup)
+	if err := writeFrame(tr, frameOK, okPayload[:]); err != nil {
 		sess.detach(gen)
 		return err
 	}

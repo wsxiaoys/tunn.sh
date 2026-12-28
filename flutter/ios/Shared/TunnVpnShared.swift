@@ -501,33 +501,27 @@ enum TunnVpnKeychainStore {
 struct TunnVpnStartConfig: Codable, Equatable {
   let launchID: String
   let relay: String
-  let user: String
   let hostKeyLine: String
   let nodesJSON: String
   let exitNode: String
   let routePolicy: String
-  let upstreamDNS: String
   let rewriteHosts: [String]
 
   init(
     launchID: String = "",
     relay: String,
-    user: String,
     hostKeyLine: String,
     nodesJSON: String,
     exitNode: String,
     routePolicy: String,
-    upstreamDNS: String,
     rewriteHosts: [String] = []
   ) {
     self.launchID = launchID
     self.relay = relay
-    self.user = user
     self.hostKeyLine = hostKeyLine
     self.nodesJSON = nodesJSON
     self.exitNode = exitNode
     self.routePolicy = routePolicy
-    self.upstreamDNS = upstreamDNS
     self.rewriteHosts = rewriteHosts
   }
 
@@ -535,12 +529,10 @@ struct TunnVpnStartConfig: Codable, Equatable {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     self.launchID = try container.decodeIfPresent(String.self, forKey: .launchID) ?? ""
     self.relay = try container.decode(String.self, forKey: .relay)
-    self.user = try container.decode(String.self, forKey: .user)
     self.hostKeyLine = try container.decode(String.self, forKey: .hostKeyLine)
     self.nodesJSON = try container.decode(String.self, forKey: .nodesJSON)
     self.exitNode = try container.decode(String.self, forKey: .exitNode)
     self.routePolicy = try container.decode(String.self, forKey: .routePolicy)
-    self.upstreamDNS = try container.decode(String.self, forKey: .upstreamDNS)
     self.rewriteHosts = try container.decodeIfPresent([String].self, forKey: .rewriteHosts) ?? []
   }
 }

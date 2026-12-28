@@ -8,7 +8,9 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -62,6 +64,18 @@ object TunnBrowserWebView {
         return decision
     }
 
+    internal fun dispatchOpenNewTab(
+        url: String,
+        parseUri: (String) -> Uri? = { runCatching { Uri.parse(it) }.getOrNull() },
+        openNewTab: (String) -> Unit,
+        openExternal: (Uri) -> Unit,
+    ): BrowserSchemeDecision = dispatchLoadUrl(
+        url = url,
+        parseUri = parseUri,
+        loadInWebView = openNewTab,
+        openExternal = openExternal,
+    )
+
     fun register(flutterEngine: FlutterEngine) {
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         TunnBrowserViewPool.attach(messenger)
@@ -100,17 +114,13 @@ private class TunnBrowserPlatformView(
 
     private val tabId: String? = (params["tabId"] as? String)?.takeIf { it.isNotEmpty() }
 
-    override var proxyHost: String = (params["proxyHost"] as? String).orEmpty()
-        private set
-    override var proxyPort: Int = (params["proxyPort"] as? Number)?.toInt() ?: 0
-        private set
-    override var proxyUser: String = (params["proxyUser"] as? String).orEmpty()
-        private set
-    override var proxyPass: String = (params["proxyPass"] as? String).orEmpty()
-        private set
+    private var proxyHost: String = (params["proxyHost"] as? String).orEmpty().trim()
+    private var proxyPort: Int = (params["proxyPort"] as? Number)?.toInt() ?: 0
 
-    private var lastScrollY: Int = 0
-    private var chromeCollapsed: Boolean = false
+    private val scrollChromeTracker = BrowserScrollChromeTracker(
+        density = context.resources?.displayMetrics?.density ?: 1f,
+        touchSlopPx = runCatching { ViewConfiguration.get(context).scaledTouchSlop.toFloat() }.getOrDefault(0f),
+    )
     override var isLoadingPage: Boolean = false
         private set
     override var currentProgress: Double = 0.0
@@ -124,7 +134,6 @@ private class TunnBrowserPlatformView(
     private var pendingLoadUrl: String? = null
     private var lastRequestedUrl: String? = null
 
-    override var consecutiveProxyAuthFailures: Int = 0
     private var consecutiveRenderReloads: Int = 0
     private var lastRenderReloadElapsedMs: Long = 0L
 
@@ -141,7 +150,7 @@ private class TunnBrowserPlatformView(
     private val dialogs = TunnBrowserDialogs(
         context = context,
         isDisposed = { disposed },
-        onOpenNewTab = bridge::emitOpenNewTab,
+        onOpenNewTab = ::handleOpenNewTabRequest,
     )
 
     override val currentWebView: WebView
@@ -173,7 +182,7 @@ private class TunnBrowserPlatformView(
             if (reused) {
                 pendingLoadUrl = null
                 lastRequestedUrl = webView.url?.takeIf { it.isNotEmpty() } ?: poolEntry?.lastUrl
-                lastScrollY = webView.scrollY
+                scrollChromeTracker.reset(scrollY = webView.scrollY, collapsed = false)
                 pageZoom = TunnBrowserPolicies.textZoomToPageZoom(webView.settings.textZoom)
                 val progress = webView.progress.coerceIn(0, 100)
                 currentProgress = TunnBrowserPolicies.normalizeProgress(progress)
@@ -294,16 +303,28 @@ private class TunnBrowserPlatformView(
                 bridge.onFindResult(activeMatchOrdinal, numberOfMatches, isDoneCounting)
             }
 
+            setOnTouchListener { _, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> scrollChromeTracker.onTouchDown(event.y)
+                    MotionEvent.ACTION_MOVE -> scrollChromeTracker.onTouchMove(
+                        y = event.y,
+                        nowElapsedMs = SystemClock.elapsedRealtime(),
+                    )
+                    MotionEvent.ACTION_UP -> scrollChromeTracker.onTouchUp(
+                        nowElapsedMs = SystemClock.elapsedRealtime(),
+                    )
+                    MotionEvent.ACTION_CANCEL -> scrollChromeTracker.onTouchCancel()
+                }
+                false
+            }
+
             setOnScrollChangeListener { _, _, scrollY, _, _ ->
-                val nextCollapsed = TunnBrowserPolicies.nextChromeCollapsed(
+                val nextCollapsed = scrollChromeTracker.onScrollChanged(
                     scrollY = scrollY,
-                    lastScrollY = lastScrollY,
-                    currentlyCollapsed = chromeCollapsed,
+                    nowElapsedMs = SystemClock.elapsedRealtime(),
                 )
-                lastScrollY = scrollY
-                if (nextCollapsed != chromeCollapsed) {
-                    chromeCollapsed = nextCollapsed
-                    bridge.emitChromeCollapsed(chromeCollapsed)
+                if (nextCollapsed != null) {
+                    bridge.emitChromeCollapsed(nextCollapsed)
                 }
             }
         }
@@ -323,9 +344,9 @@ private class TunnBrowserPlatformView(
 
     override fun onMainFramePageStarted(url: String?) {
         mainFrameLoadFailed = false
-        consecutiveProxyAuthFailures = 0
         isLoadingPage = true
         currentProgress = 0.1
+        scrollChromeTracker.onProgrammaticNavigation()
         recordLastUrl(url)
         bridge.resetFindState()
         bridge.emitFavicon(null)
@@ -336,7 +357,6 @@ private class TunnBrowserPlatformView(
         isLoadingPage = false
         currentProgress = 1.0
         swipeRefreshLayout.isRefreshing = false
-        consecutiveProxyAuthFailures = 0
         recordLastUrl(url)
         if (!mainFrameLoadFailed) {
             consecutiveRenderReloads = 0
@@ -376,6 +396,14 @@ private class TunnBrowserPlatformView(
 
     override fun onOpenNewTab(url: String) {
         bridge.emitOpenNewTab(url)
+    }
+
+    private fun handleOpenNewTabRequest(url: String) {
+        TunnBrowserWebView.dispatchOpenNewTab(
+            url = url,
+            openNewTab = bridge::emitOpenNewTab,
+            openExternal = ::openExternalUri,
+        )
     }
 
     // MARK: - TunnBrowserBridgeTarget
@@ -422,9 +450,6 @@ private class TunnBrowserPlatformView(
     override fun updateProxyConfig(proxy: BridgeBrowserProxyConfig, onDone: () -> Unit) {
         proxyHost = proxy.host
         proxyPort = proxy.port.toInt()
-        proxyUser = proxy.user
-        proxyPass = proxy.password
-        consecutiveProxyAuthFailures = 0
         proxyReady = false
         applyProxy(onDone)
     }
@@ -456,10 +481,8 @@ private class TunnBrowserPlatformView(
         isLoadingPage = false
         dialogs.dismissActive()
         bridge.resetInteractiveState()
-        lastScrollY = 0
-        chromeCollapsed = false
+        scrollChromeTracker.reset(scrollY = 0, collapsed = false)
         mainFrameLoadFailed = false
-        consecutiveProxyAuthFailures = 0
 
         val fresh = createWebView()
         installClients(fresh)
@@ -544,7 +567,7 @@ private class TunnBrowserPlatformView(
             complete()
             return
         }
-        if (proxyHost.isEmpty() || proxyPort <= 0) {
+        if (proxyHost.isEmpty() || proxyPort !in 1..65535) {
             ProxyController.getInstance().clearProxyOverride(
                 mainExecutor,
                 Runnable { complete() },

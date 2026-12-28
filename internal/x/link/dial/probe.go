@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -172,15 +173,27 @@ func (p *Prober) GatherNAT(ctx context.Context) (string, *link.Candidate, *link.
 		key = natCacheKeyForLegs(p.natFingerprint(), primary, secondaries)
 		cached, hit = cache.get(key, time.Now())
 	}
-	dual, srflx, srflx6, err := p.udp.detectSTUNDual(ctx, primary, secondaries, stunGatherTimeout, v6StunGrace)
+	wantV6 := p.udp.hasRoutedPublicIPv6()
+	dual, srflx, srflx6, err := p.udp.detectSTUNDualWithV6(ctx, primary, secondaries, wantV6, stunGatherTimeout, v6StunGrace)
 	if err != nil {
-		if errors.Is(err, errStunResolve) {
+		if errors.Is(err, errStunResolve) || ctx.Err() != nil {
 			return stun.NATUnknown, nil, nil
+		}
+		if cache != nil && errors.Is(err, context.DeadlineExceeded) {
+			var v6FailedAt int64
+			if wantV6 {
+				v6FailedAt = time.Now().UnixNano()
+			}
+			cacheClassWithV6(cache, key, stun.NATStunTimeout, hit, cached, v6FailedAt)
 		}
 		return stun.NATStunTimeout, nil, nil
 	}
 	if cache != nil && canCacheNATClass(dual.V4) {
-		cacheClass(cache, key, dual.V4.Class, hit, cached)
+		var v6FailedAt int64
+		if wantV6 && srflx6 == nil {
+			v6FailedAt = time.Now().UnixNano()
+		}
+		cacheClassWithV6(cache, key, dual.V4.Class, hit, cached, v6FailedAt)
 	}
 	class := dual.V4.Class
 	if class == "" {
@@ -347,12 +360,16 @@ func (p *Prober) Dial(ctx context.Context, tg ProbeTarget, verify func(ProbeConn
 	dctx, cancel := context.WithTimeout(ctx, tg.Timeout)
 	defer cancel()
 
-	var qconn *quic.Conn
+	var (
+		qconn  *quic.Conn
+		unbind func()
+	)
 	if tg.relay {
 		ap, ok := geneve.UDPAddrPort(addr)
 		if !ok {
 			return nil, errors.New("invalid relay address")
 		}
+		bundle := p.udp.currentBundle()
 		cancelBind, err := p.udp.bindGeneve(dctx, addr, tg.vni, tg.bindToken)
 		if err != nil {
 			return nil, wrapDialError(ctx, dctx, phaseConnect, true, errDetail, err)
@@ -360,8 +377,19 @@ func (p *Prober) Dial(ctx context.Context, tg ProbeTarget, verify func(ProbeConn
 		defer cancelBind()
 		stopBindCancel := context.AfterFunc(dctx, cancelBind)
 		defer stopBindCancel()
+		var unbindOnce sync.Once
+		unbind = func() {
+			unbindOnce.Do(func() {
+				if bundle != nil && bundle.geneveBinder != nil {
+					bundle.geneveBinder.Unbind(addr, tg.vni, tg.bindToken)
+				} else {
+					p.udp.unbindGeneve(addr, tg.vni, tg.bindToken)
+				}
+			})
+		}
 		qconn, err = p.udp.dialRelayQUIC(dctx, geneve.NewAddr(ap, tg.vni), tlsx, relayQUICConfig(), tg.Allow0RTT)
 		if err != nil {
+			unbind()
 			return nil, wrapDialError(ctx, dctx, phasePair, true, errDetail, err)
 		}
 	} else {
@@ -388,12 +416,16 @@ func (p *Prober) Dial(ctx context.Context, tg ProbeTarget, verify func(ProbeConn
 		if qc != qconn {
 			_ = qc.CloseWithError(0, "")
 		}
+		if unbind != nil {
+			unbind()
+		}
 		phase := phaseConnect
 		if tg.relay {
 			phase = phasePair
 		}
 		return nil, wrapDialError(ctx, dctx, phase, tg.relay, errDetail, err)
 	}
+	pipe.onClose = unbind
 	stopCancel()
 	return p.verifyProbePipe(ctx, dctx, pipe, tg.relay, errDetail, verify)
 }

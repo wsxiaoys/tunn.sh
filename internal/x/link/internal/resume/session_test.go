@@ -20,7 +20,7 @@ func TestMagicIsolation(t *testing.T) {
 	if !IsMagic([]byte("tunnres!")) {
 		t.Fatal("8-byte peek of our own prefix not detected")
 	}
-	if !IsMagic([]byte("tunnres!\x02whatever")) {
+	if !IsMagic([]byte("tunnres!\x03whatever")) {
 		t.Fatal("full prefix not detected")
 	}
 	if IsMagic([]byte("SSH-2.0-OpenSSH_9.0")) {
@@ -28,6 +28,9 @@ func TestMagicIsolation(t *testing.T) {
 	}
 	if IsMagic([]byte("tunnresX")) {
 		t.Fatal("wrong magic misdetected")
+	}
+	if IsMagic([]byte("tunnres!\x02")) {
+		t.Fatal("old version v2 misdetected")
 	}
 	if IsMagic([]byte("tunnres!\x01")) {
 		t.Fatal("wrong version misdetected")
@@ -386,12 +389,31 @@ func TestVirtualConnOnTransport(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		h := newSynctestHarness(t)
-		h.start(h.dial, ClientDefaults())
+		allowReattach := make(chan struct{})
+		var allowOnce sync.Once
+		releaseReattach := func() { allowOnce.Do(func() { close(allowReattach) }) }
+		var dialNum atomic.Int32
+		gatedDial := func() (net.Conn, error) {
+			if dialNum.Add(1) > 1 {
+				select {
+				case <-allowReattach:
+				case <-h.ctx.Done():
+					return nil, h.ctx.Err()
+				}
+			}
+			return h.dial()
+		}
+		h.start(gatedDial, ClientDefaults())
+		defer func() {
+			releaseReattach()
+			h.close()
+		}()
 		h.confirmOpen()
 
 		vc := h.sc.(*VirtualConn)
 		events := make(chan bool, 16)
 		vc.OnTransport(func(up bool) { events <- up })
+		defer vc.OnTransport(nil)
 
 		if got := nextTransportEvent(t, events); !got {
 			t.Fatalf("registration event = %v, want true (a live transport is reported at once)", got)
@@ -401,11 +423,10 @@ func TestVirtualConnOnTransport(t *testing.T) {
 		if got := nextTransportEvent(t, events); got {
 			t.Fatalf("event after cut = %v, want false (detached)", got)
 		}
+		releaseReattach()
 		if got := nextTransportEvent(t, events); !got {
 			t.Fatalf("event after reattach = %v, want true (back up)", got)
 		}
-		vc.OnTransport(nil)
-		h.close()
 	})
 }
 
@@ -1144,5 +1165,33 @@ func TestCloseGracefulAll(t *testing.T) {
 	}
 	if typ := attemptReattach(t, h.m, activeCl.SID(), 0, make([]byte, HMACLen)); typ != frameInvalid {
 		t.Fatalf("reattach active session: got frame %d, want frameInvalid", typ)
+	}
+}
+
+func TestCloseWithFlushDrainsQueuedDataBeforeClose(t *testing.T) {
+	t.Parallel()
+	h, cl, sc, cancel := connect(t, ServerDefaults(), ClientDefaults())
+	defer cancel()
+
+	// Write bytes and immediately call CloseWithFlush without waiting for a peer
+	// reply; writeLoop must deliver all queued bytes ahead of frameClose.
+	const payload = "final-bytes-before-stdin-eof"
+	if _, err := cl.Conn().Write([]byte(payload)); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := cl.CloseWithFlush(time.Second); err != nil {
+		t.Fatalf("CloseWithFlush: %v", err)
+	}
+
+	_ = sc.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got, err := io.ReadAll(sc)
+	if err != nil {
+		t.Fatalf("server ReadAll = %v, want clean EOF", err)
+	}
+	if string(got) != payload {
+		t.Fatalf("server read = %q, want %q", got, payload)
+	}
+	if !waitFor(time.Second, func() bool { return h.m.SessionCount() == 0 }) {
+		t.Fatalf("SessionCount = %d, want 0", h.m.SessionCount())
 	}
 }

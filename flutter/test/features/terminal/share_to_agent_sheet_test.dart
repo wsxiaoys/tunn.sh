@@ -99,6 +99,32 @@ void main() {
       expect(node.codingAgentHarnesses, <String>['claude', 'codex', 'pi']);
     });
 
+    test(
+      'returns empty codingAgentHarnesses when explicit harnesses are empty or shell-only',
+      () {
+        const emptyNode = ShareToAgentNodeOption(
+          name: 'workstation-a',
+          isOnline: true,
+          harnesses: <String>[],
+        );
+        expect(emptyNode.codingAgentHarnesses, isEmpty);
+
+        const shellOnlyNode = ShareToAgentNodeOption(
+          name: 'workstation-a',
+          isOnline: true,
+          harnesses: <String>['', '   '],
+        );
+        expect(shellOnlyNode.codingAgentHarnesses, isEmpty);
+
+        const defaultNode = ShareToAgentNodeOption(
+          name: 'now-sandbox',
+          isOnline: false,
+          isSleeping: true,
+        );
+        expect(defaultNode.codingAgentHarnesses, defaultShareToAgentHarnesses);
+      },
+    );
+
     test('composeShareToAgentPrompt joins prompt and uploaded paths cleanly', () {
       expect(
         composeShareToAgentPrompt(
@@ -974,7 +1000,7 @@ void main() {
     );
 
     testWidgets(
-      'renders sleeping node with warning dot and sleeping label while keeping it non-selectable',
+      'renders sleeping node with warning dot and sleeping label and allows selecting it while keeping offline non-selectable',
       (tester) async {
         ShareToAgentSubmission? submitted;
         const nodes = <ShareToAgentNodeOption>[
@@ -1032,12 +1058,111 @@ void main() {
           AppPalette.tunn.warningFor(Brightness.dark),
         );
 
-        // Tapping the sleeping node does not select it.
+        // Tapping the sleeping node selects it for wake-on-connect.
         await tester.tap(sleepingChip);
         await tester.pumpAndSettle();
+        // Tapping the offline node does not override the selection.
+        await tester.tap(offlineChip);
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(shareToAgentSubmitKey));
+        await tester.pumpAndSettle();
+        expect(submitted?.nodeName, 'now-sandbox');
+      },
+    );
+
+    testWidgets(
+      'auto-selects sleeping node when no online nodes are available',
+      (tester) async {
+        ShareToAgentSubmission? submitted;
+        const nodes = <ShareToAgentNodeOption>[
+          ShareToAgentNodeOption(
+            name: 'now-sandbox',
+            isOnline: false,
+            isSleeping: true,
+          ),
+          ShareToAgentNodeOption(
+            name: 'dev-mini',
+            isOnline: false,
+          ),
+        ];
+
+        await tester.pumpWidget(
+          _wrapSheet(
+            ShareToAgentSheet(
+              palette: AppPalette.tunn,
+              brightness: Brightness.dark,
+              payload: const ShareToAgentPayload(sharedText: 'Wake up'),
+              nodes: nodes,
+              onSubmit: (submission) => submitted = submission,
+              clock: _fixedClock,
+            ),
+          ),
+        );
+
+        expect(find.byKey(shareToAgentNoOnlineNodesKey), findsNothing);
+        await tester.tap(find.byKey(shareToAgentSubmitKey));
+        await tester.pumpAndSettle();
+        expect(submitted?.nodeName, 'now-sandbox');
+      },
+    );
+
+    testWidgets(
+      'handles node with zero coding agents cleanly without fallback and enables submit on switch',
+      (tester) async {
+        ShareToAgentSubmission? submitted;
+        const nodes = <ShareToAgentNodeOption>[
+          ShareToAgentNodeOption(
+            name: 'bare-box',
+            isOnline: true,
+            isRecent: true,
+            harnesses: <String>[],
+          ),
+          ShareToAgentNodeOption(
+            name: 'workstation-a',
+            isOnline: true,
+            harnesses: <String>['codex'],
+          ),
+        ];
+
+        await tester.pumpWidget(
+          _wrapSheet(
+            ShareToAgentSheet(
+              palette: AppPalette.tunn,
+              brightness: Brightness.dark,
+              payload: const ShareToAgentPayload(sharedText: 'Investigate bug'),
+              nodes: nodes,
+              onSubmit: (submission) => submitted = submission,
+              clock: _fixedClock,
+            ),
+          ),
+        );
+
+        expect(tester.takeException(), isNull);
+        expect(find.byKey(shareToAgentNoAgentsKey), findsOneWidget);
+        expect(
+          find.text('No coding agents available on bare-box.'),
+          findsOneWidget,
+        );
+        for (final id in defaultShareToAgentHarnesses) {
+          expect(find.byKey(shareToAgentHarnessKey(id)), findsNothing);
+        }
+        expect(
+          tester.widget<FilledButton>(find.byKey(shareToAgentSubmitKey)).onPressed,
+          isNull,
+        );
+
+        // Switching to a node with coding agents restores chips and enables submit.
+        await tester.tap(find.byKey(shareToAgentNodeKey('workstation-a')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(shareToAgentNoAgentsKey), findsNothing);
+        expect(find.byKey(shareToAgentHarnessKey('codex')), findsOneWidget);
+        expect(find.text('Start Codex'), findsOneWidget);
+
         await tester.tap(find.byKey(shareToAgentSubmitKey));
         await tester.pumpAndSettle();
         expect(submitted?.nodeName, 'workstation-a');
+        expect(submitted?.harness, 'codex');
       },
     );
   });

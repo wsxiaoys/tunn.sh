@@ -21,7 +21,7 @@ import (
 // binaries and stock OpenSSH:
 //  1. `ssh now@tunnsrv new` mints an enrollment ticket carrying `u: "now"`.
 //  2. A fresh node enrolls with `connect --ticket <tk> --name sb-wake` (so
-//     `Node.Upstream` is stored as `"now"`), staying offline.
+//     `Node.Upstream` is stored as `"now/sb-wake"`), staying offline.
 //  3. `ssh -J tunnsrv sb-wake echo woke-ok` triggers a signed POST /v1/exec
 //     with args `["touch", "sb-wake"]`, the test upstream starts the node
 //     daemon and returns 200 OK, and the caller's command succeeds transparently.

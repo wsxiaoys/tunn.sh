@@ -15,14 +15,12 @@ class IsolatePingProbe implements PingProbe {
   Future<PingResult> run({
     required String relay,
     required String target,
-    required String user,
     required String keyPem,
     required String relayHostKey,
   }) async {
     final raw = await _isolatePing(
       relay: relay,
       target: target,
-      user: user,
       keyPem: keyPem,
       relayHostKey: relayHostKey,
     );
@@ -33,7 +31,6 @@ class IsolatePingProbe implements PingProbe {
 Future<String> _isolatePing({
   required String relay,
   required String target,
-  required String user,
   required String keyPem,
   required String relayHostKey,
 }) {
@@ -45,7 +42,6 @@ Future<String> _isolatePing({
     return dial.ping(
       relay: relay,
       target: target,
-      user: user,
       keyPem: keyPem,
       relayHostKey: relayHostKey,
     );

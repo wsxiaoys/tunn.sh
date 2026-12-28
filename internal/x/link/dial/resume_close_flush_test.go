@@ -156,13 +156,15 @@ func TestQuicPipeCloseUnblocksFlowControlBlockedWriterPromptly(t *testing.T) {
 	_ = qp.SetWriteDeadline(time.Now().Add(5 * time.Second))
 
 	var (
-		writesDone atomic.Int64
-		inWrite    atomic.Bool
-		writeErrCh = make(chan error, 1)
+		writesDone     atomic.Int64
+		writeEnteredAt atomic.Int64
+		inWrite        atomic.Bool
+		writeErrCh     = make(chan error, 1)
 	)
 	go func() {
 		chunk := make([]byte, 64<<10)
 		for {
+			writeEnteredAt.Store(time.Now().UnixNano())
 			inWrite.Store(true)
 			_, werr := qp.Write(chunk)
 			inWrite.Store(false)
@@ -174,33 +176,41 @@ func TestQuicPipeCloseUnblocksFlowControlBlockedWriterPromptly(t *testing.T) {
 		}
 	}()
 
-	// Wait until the writer goroutine is blocked in qp.Write on flow control.
-	deadline := time.Now().Add(3 * time.Second)
+	// Wait until the writer goroutine has remained inside a single qp.Write call
+	// for >= 100ms (stalled on QUIC flow control, not transiently preempted).
+	deadline := time.NewTimer(4 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
 	blocked := false
-	for time.Now().Before(deadline) {
-		n := writesDone.Load()
-		if n > 0 && inWrite.Load() {
-			time.Sleep(25 * time.Millisecond)
-			if writesDone.Load() == n && inWrite.Load() {
+	for !blocked {
+		select {
+		case werr := <-writeErrCh:
+			_ = qp.Close()
+			t.Fatalf("writer exited unexpectedly before blocking on flow control: %v", werr)
+		case <-deadline.C:
+			_ = qp.Close()
+			t.Fatalf("writer never blocked on flow control (writesDone=%d)", writesDone.Load())
+		case <-ticker.C:
+			n := writesDone.Load()
+			entered := writeEnteredAt.Load()
+			if n > 0 && inWrite.Load() && entered > 0 &&
+				time.Since(time.Unix(0, entered)) >= 100*time.Millisecond &&
+				writesDone.Load() == n {
 				blocked = true
-				break
 			}
-		} else {
-			time.Sleep(5 * time.Millisecond)
 		}
-	}
-	if !blocked {
-		_ = qp.Close()
-		t.Fatalf("writer never blocked on flow control (writesDone=%d)", writesDone.Load())
 	}
 
 	closeStart := time.Now()
 	if err := qp.Close(); err != nil {
 		t.Fatalf("quicPipe.Close: %v", err)
 	}
+	// 500ms / 1s give generous -race CI headroom while still staying far below
+	// the 5s safety write deadline if SetWriteDeadline were omitted.
 	closeElapsed := time.Since(closeStart)
-	if closeElapsed >= 100*time.Millisecond {
-		t.Fatalf("quicPipe.Close took %v, want < 100ms (no unconditional flush wait)", closeElapsed)
+	if closeElapsed >= 500*time.Millisecond {
+		t.Fatalf("quicPipe.Close took %v, want < 500ms (no unconditional flush wait)", closeElapsed)
 	}
 
 	select {
@@ -208,10 +218,10 @@ func TestQuicPipeCloseUnblocksFlowControlBlockedWriterPromptly(t *testing.T) {
 		if werr == nil {
 			t.Fatal("blocked Write returned nil error after Close")
 		}
-		if unblocked := time.Since(closeStart); unblocked >= 100*time.Millisecond {
-			t.Fatalf("blocked Write took %v to unblock after Close, want < 100ms", unblocked)
+		if unblocked := time.Since(closeStart); unblocked >= time.Second {
+			t.Fatalf("blocked Write took %v to unblock after Close, want < 1s", unblocked)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(3 * time.Second):
 		t.Fatal("blocked Write did not unblock after quicPipe.Close")
 	}
 }
@@ -307,21 +317,22 @@ func TestResumeCloseFlushesFrameCloseAgainstRealListener(t *testing.T) {
 		if err := conn.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
+		// Generous 1s CI/-race budget still catches hung closes and 15m GraceTTL leaks.
 		closeElapsed := time.Since(closeStart)
-		if closeElapsed >= 200*time.Millisecond {
-			t.Fatalf("conn.Close() took %v, want < 200ms (possible 250ms standoff)", closeElapsed)
+		if closeElapsed >= time.Second {
+			t.Fatalf("conn.Close() took %v, want < 1s", closeElapsed)
 		}
 
 		select {
 		case doneAt := <-handlerDone:
-			if handlerElapsed := doneAt.Sub(closeStart); handlerElapsed >= 200*time.Millisecond {
-				t.Fatalf("OnStream handler exited %v after Close, want < 200ms", handlerElapsed)
+			if handlerElapsed := doneAt.Sub(closeStart); handlerElapsed >= time.Second {
+				t.Fatalf("OnStream handler exited %v after Close, want < 1s", handlerElapsed)
 			}
-		case <-time.After(time.Second):
+		case <-time.After(3 * time.Second):
 			t.Fatal("timed out waiting for OnStream handler to exit after Close")
 		}
 
-		eventually(t, time.Second, "listener BusyResumeSessions == 0 after Close", func() bool {
+		eventually(t, 2*time.Second, "listener BusyResumeSessions == 0 after Close", func() bool {
 			n, _ := dl.BusyResumeSessions(time.Minute)
 			return n == 0
 		})

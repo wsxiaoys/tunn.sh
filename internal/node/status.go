@@ -4,9 +4,25 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 )
+
+// InboundSession describes one active inbound SSH or Exit session currently
+// served by this node daemon, persisted in $state/daemon.json for `tunn status`
+// and the `tunn up` topology map.
+type InboundSession struct {
+	ID        string `json:"id"`
+	Service   string `json:"service"`             // "ssh" | "exit"
+	Peer      string `json:"peer"`                // node name, device name, or short fp fallback
+	PeerKind  string `json:"peer_kind,omitempty"` // "node" | "device" | "unknown"
+	Device    string `json:"device,omitempty"`    // populated when key is BOTH a node and a device
+	FP        string `json:"fp,omitempty"`        // SHA256 fingerprint
+	Route     string `json:"route,omitempty"`     // "direct-lan" | "direct-wan" | "peer-relay" | "relay"
+	StartedAt string `json:"started_at"`
+	UpdatedAt string `json:"updated_at"`
+}
 
 // Live-daemon connection states recorded in $state/daemon.json.
 const (
@@ -20,18 +36,19 @@ const (
 // daemon's flock is held (see Status), so a crashed daemon's stale file is
 // never reported as a live connection.
 type liveStatus struct {
-	State      string    `json:"state"`
-	Room       string    `json:"room,omitempty"`
-	Node       string    `json:"node,omitempty"`
-	Relay      string    `json:"relay,omitempty"`
-	Transport  string    `json:"transport,omitempty"`
-	NAT        string    `json:"nat,omitempty"`
-	DirectPort int       `json:"direct_port,omitempty"`
-	Candidates int       `json:"candidates,omitempty"`
-	Shell      string    `json:"shell,omitempty"`
-	Since      time.Time `json:"since,omitempty"`
-	LastError  string    `json:"last_error,omitempty"`
-	RetryIn    string    `json:"retry_in,omitempty"`
+	State           string           `json:"state"`
+	Room            string           `json:"room,omitempty"`
+	Node            string           `json:"node,omitempty"`
+	Relay           string           `json:"relay,omitempty"`
+	Transport       string           `json:"transport,omitempty"`
+	NAT             string           `json:"nat,omitempty"`
+	DirectPort      int              `json:"direct_port,omitempty"`
+	Candidates      int              `json:"candidates,omitempty"`
+	Shell           string           `json:"shell,omitempty"`
+	Since           time.Time        `json:"since,omitempty"`
+	LastError       string           `json:"last_error,omitempty"`
+	RetryIn         string           `json:"retry_in,omitempty"`
+	InboundSessions []InboundSession `json:"inbound_sessions,omitempty"`
 }
 
 // statusFilePath is the runtime status file the daemon writes into its state
@@ -87,6 +104,29 @@ func (w *statusWriter) updateDirect(nat string, port, candidates int) {
 		return
 	}
 	w.st.NAT, w.st.DirectPort, w.st.Candidates = nat, port, candidates
+	w.writeLocked()
+}
+
+// updateInboundSessions refreshes the active inbound SSH/Exit sessions list in
+// $state/daemon.json. It is a no-op unless a live connection is recorded and
+// a no-op when unchanged. Nil-safe.
+func (w *statusWriter) updateInboundSessions(sessions []InboundSession) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.st.State != stateConnected {
+		return
+	}
+	if slices.Equal(w.st.InboundSessions, sessions) {
+		return
+	}
+	if len(sessions) == 0 {
+		w.st.InboundSessions = nil
+	} else {
+		w.st.InboundSessions = append([]InboundSession(nil), sessions...)
+	}
 	w.writeLocked()
 }
 

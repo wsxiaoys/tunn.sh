@@ -1,0 +1,674 @@
+package expose
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+
+	"tunn.sh/internal/store"
+)
+
+const (
+	// DefaultLeaseTTL is how long a Redis expose lease outlives its last refresh.
+	DefaultLeaseTTL = 30 * time.Second
+	// DefaultLeaseRefresh is how often active local expose leases are renewed.
+	DefaultLeaseRefresh = 10 * time.Second
+	// DefaultSweepInterval bounds revocation lag if a route registers
+	// concurrently with a room-change notification.
+	DefaultSweepInterval = 5 * time.Second
+)
+
+// Lease is the cross-edge routing record stored in Redis at
+// tunn:expose:<host-label>.
+type Lease struct {
+	EdgeID    string    `json:"edge_id,omitempty"`
+	EdgeAddr  string    `json:"edge_addr"`
+	RoomID    string    `json:"room_id"`
+	MemberKey string    `json:"member_key"`
+	CreatedAt time.Time `json:"created_at"`
+	OwnerID   string    `json:"owner_id,omitempty"`
+}
+
+// AccessLogEntry describes one HTTP request served through an expose route,
+// for streaming compact access log lines to the owning expose@ SSH session.
+type AccessLogEntry struct {
+	Time     time.Time
+	Host     string
+	Method   string
+	Path     string
+	Status   int
+	Duration time.Duration
+	Bytes    int64
+}
+
+// RouteConfig holds per-route proxy options applied from expose@ session flags.
+// Values stored on a Route are swapped atomically so readers on the HTTP path
+// never race with session activation.
+type RouteConfig struct {
+	PreserveHost  bool
+	BasicAuthUser string
+	BasicAuthPass string
+	OnAccess      func(AccessLogEntry)
+}
+
+// HasBasicAuth reports whether HTTP Basic Auth is enabled on this route.
+func (c RouteConfig) HasBasicAuth() bool {
+	return c.BasicAuthUser != "" && c.BasicAuthPass != ""
+}
+
+// Route represents one registered public expose route on this edge.
+// HostLabel, RoomID, MemberKey, EdgeAddr, and CreatedAt are immutable after
+// Register returns.
+type Route struct {
+	HostLabel string
+	RoomID    string
+	MemberKey string
+	EdgeAddr  string
+	CreatedAt time.Time
+
+	// Handler serves HTTP/WebSocket/SSE traffic for this route when set.
+	Handler http.Handler
+	// Transport is the backing HTTP round-tripper for this route when set.
+	Transport http.RoundTripper
+
+	// OnClose tears down the backing SSH connection or route resources when
+	// invoked by revocation, lease loss, or registry shutdown. Invoked at most
+	// once.
+	OnClose func()
+
+	edgeID     string
+	ownerToken string
+	active     atomic.Bool
+	cfg        atomic.Pointer[RouteConfig]
+	closeOnce  sync.Once
+}
+
+// Active reports whether the route is exposed to Lookup callers. Routes
+// registered with RegisterParams.Pending stay inactive until Activate is
+// called so session flags (such as --auth) take effect with zero unprotected
+// window.
+func (rt *Route) Active() bool {
+	if rt == nil {
+		return false
+	}
+	return rt.active.Load()
+}
+
+// Config returns a snapshot of the route's proxy configuration.
+func (rt *Route) Config() RouteConfig {
+	if rt == nil {
+		return RouteConfig{}
+	}
+	if c := rt.cfg.Load(); c != nil {
+		return *c
+	}
+	return RouteConfig{}
+}
+
+// LogAccess forwards entry to the route's configured OnAccess callback when
+// set. Safe to call concurrently with Activate.
+func (rt *Route) LogAccess(entry AccessLogEntry) {
+	if fn := rt.Config().OnAccess; fn != nil {
+		fn(entry)
+	}
+}
+
+// Lease returns the routing lease snapshot for rt.
+func (rt *Route) Lease() Lease {
+	return Lease{
+		EdgeID:    rt.edgeID,
+		EdgeAddr:  rt.EdgeAddr,
+		RoomID:    rt.RoomID,
+		MemberKey: rt.MemberKey,
+		CreatedAt: rt.CreatedAt,
+		OwnerID:   rt.ownerToken,
+	}
+}
+
+func (rt *Route) invokeClose() {
+	rt.closeOnce.Do(func() {
+		if rt.OnClose != nil {
+			rt.OnClose()
+		}
+	})
+}
+
+// RegisterParams describes a new local expose route to register.
+type RegisterParams struct {
+	RoomID    string
+	Name      string // empty for default "<room-id>", non-empty for "<name>-<room-id>"
+	MemberKey string
+	Handler   http.Handler
+	Transport http.RoundTripper
+	OnClose   func()
+	// Pending reserves the hostname locally and in Redis without making it
+	// visible to Lookup until Activate is called.
+	Pending bool
+	// Config sets the initial proxy options for the route.
+	Config RouteConfig
+}
+
+// LookupResult is the outcome of looking up an expose host label.
+// When found, either Local != nil (hosted here) or RemoteEdgeAddr != ""
+// (hosted on another edge).
+type LookupResult struct {
+	Local          *Route
+	RemoteEdgeAddr string
+	Lease          Lease
+}
+
+// RoomChangeNotifier is satisfied by *mesh.Mesh so Registry can subscribe to
+// existing room-change and revocation events without creating a second pub/sub
+// channel.
+type RoomChangeNotifier interface {
+	OnRoomChanged(fn func(roomID string))
+}
+
+// Options configures a Registry.
+type Options struct {
+	// Store is the room store consulted by Recheck to verify member status.
+	// Nil disables revocation rechecks.
+	Store store.Store
+	// Redis enables cross-edge lease coordination and remote Lookup.
+	// Nil runs in local-only mode.
+	Redis *redis.Client
+	// EdgeID identifies this edge process (optional; used to ignore orphaned
+	// self-leases in Redis).
+	EdgeID string
+	// EdgeAddr is this edge's inter-edge dial address advertised in leases
+	// (empty when inter-edge routing is disabled).
+	EdgeAddr string
+	// LeaseTTL overrides DefaultLeaseTTL (30s) when > 0.
+	LeaseTTL time.Duration
+	// LeaseRefresh overrides DefaultLeaseRefresh (10s) when > 0.
+	LeaseRefresh time.Duration
+	// SweepInterval overrides DefaultSweepInterval (5s) when > 0.
+	// Set to a negative value to disable periodic sweep (event-driven Recheck
+	// still runs whenever invoked).
+	SweepInterval time.Duration
+}
+
+// Registry tracks active local expose routes, maintains their cross-edge Redis
+// leases, and tears down routes when owning room members are revoked or
+// restricted.
+type Registry struct {
+	st            store.Store
+	redis         *redis.Client
+	edgeID        string
+	edgeAddr      string
+	leaseTTL      time.Duration
+	leaseRefresh  time.Duration
+	sweepInterval time.Duration
+
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	mu         sync.Mutex
+	closed     bool
+	recheckGen uint64
+	local      map[string]*Route   // normalized hostLabel -> active local route
+	pending    map[string]struct{} // hostLabels currently acquiring a Redis lease
+}
+
+// New constructs a Registry and starts its background lease refresh and
+// revocation sweep loops (when Redis / Store are configured). Call Close to
+// stop background goroutines, tear down remaining routes, and delete their
+// Redis leases.
+func New(ctx context.Context, opts Options) *Registry {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ttl := opts.LeaseTTL
+	if ttl <= 0 {
+		ttl = DefaultLeaseTTL
+	}
+	refresh := opts.LeaseRefresh
+	if refresh <= 0 {
+		refresh = DefaultLeaseRefresh
+		if third := ttl / 3; third > 0 && refresh > third {
+			refresh = third
+		}
+		if refresh < 100*time.Millisecond {
+			refresh = min(ttl, 100*time.Millisecond)
+		}
+	}
+	sweep := opts.SweepInterval
+	if sweep == 0 {
+		sweep = DefaultSweepInterval
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	r := &Registry{
+		st:            opts.Store,
+		redis:         opts.Redis,
+		edgeID:        opts.EdgeID,
+		edgeAddr:      opts.EdgeAddr,
+		leaseTTL:      ttl,
+		leaseRefresh:  refresh,
+		sweepInterval: sweep,
+		cancel:        cancel,
+		local:         make(map[string]*Route),
+		pending:       make(map[string]struct{}),
+	}
+	if r.redis != nil {
+		r.wg.Add(1)
+		go r.runRefresh(runCtx)
+	}
+	if r.st != nil && r.sweepInterval > 0 {
+		r.wg.Add(1)
+		go r.runSweep(runCtx)
+	}
+	return r
+}
+
+// WatchRoomChanges hooks Recheck into n's room-change event stream.
+func (r *Registry) WatchRoomChanges(n RoomChangeNotifier) {
+	if r == nil || n == nil {
+		return
+	}
+	n.OnRoomChanged(r.Recheck)
+}
+
+// Register validates the room-scoped hostname, reserves it locally and in
+// Redis (allowing atomic same-member reconnect takeover when Redis is
+// configured), and stores the active local route.
+func (r *Registry) Register(params RegisterParams) (*Route, error) {
+	ctx, cancel := redisCtx()
+	defer cancel()
+	return r.RegisterContext(ctx, params)
+}
+
+// RegisterContext behaves like Register using ctx for Redis operations.
+func (r *Registry) RegisterContext(ctx context.Context, params RegisterParams) (*Route, error) {
+	label, err := BuildHostLabel(params.RoomID, params.Name)
+	if err != nil {
+		return nil, err
+	}
+	if params.MemberKey == "" {
+		return nil, ErrInvalidMember
+	}
+
+	token := newOwnerToken()
+	rt := &Route{
+		HostLabel:  label,
+		RoomID:     strings.ToLower(params.RoomID),
+		MemberKey:  params.MemberKey,
+		EdgeAddr:   r.edgeAddr,
+		CreatedAt:  time.Now().UTC(),
+		Handler:    params.Handler,
+		Transport:  params.Transport,
+		OnClose:    params.OnClose,
+		edgeID:     r.edgeID,
+		ownerToken: token,
+	}
+	initCfg := params.Config
+	rt.cfg.Store(&initCfg)
+	rt.active.Store(!params.Pending)
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil, ErrClosed
+	}
+	if _, busy := r.pending[label]; busy {
+		r.mu.Unlock()
+		return nil, ErrConflict
+	}
+	if cur, exists := r.local[label]; exists {
+		if cur.RoomID != rt.RoomID || cur.MemberKey != rt.MemberKey {
+			r.mu.Unlock()
+			return nil, ErrConflict
+		}
+	}
+	r.pending[label] = struct{}{}
+	genBefore := r.recheckGen
+	r.mu.Unlock()
+
+	pendingCleared := false
+	defer func() {
+		if !pendingCleared {
+			r.mu.Lock()
+			delete(r.pending, label)
+			r.mu.Unlock()
+		}
+	}()
+
+	var redisTookOver bool
+	if r.redis != nil {
+		var err error
+		redisTookOver, err = r.acquireLease(ctx, label, rt.Lease())
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	r.mu.Lock()
+	delete(r.pending, label)
+	pendingCleared = true
+	if r.closed {
+		r.mu.Unlock()
+		if r.redis != nil {
+			dctx, dcancel := redisCtx()
+			r.deleteLease(dctx, label, token)
+			dcancel()
+		}
+		return nil, ErrClosed
+	}
+	replaced := r.local[label]
+	r.local[label] = rt
+	needRecheck := r.st != nil && r.recheckGen != genBefore
+	r.mu.Unlock()
+
+	if replaced != nil || redisTookOver {
+		slog.Info("expose route taken over by reconnecting member", "host", label, "room", rt.RoomID)
+	}
+	if replaced != nil {
+		replaced.invokeClose()
+	}
+	if needRecheck {
+		r.Recheck(rt.RoomID)
+	}
+	return rt, nil
+}
+
+// Unregister removes the active local route for hostLabel and deletes its
+// Redis lease (if configured). It reports whether a local route was removed.
+func (r *Registry) Unregister(hostLabel string) bool {
+	label, err := NormalizeHostLabel(hostLabel)
+	if err != nil {
+		return false
+	}
+	r.mu.Lock()
+	rt, ok := r.local[label]
+	if ok {
+		delete(r.local, label)
+	}
+	r.mu.Unlock()
+	if !ok {
+		return false
+	}
+	if r.redis != nil {
+		ctx, cancel := redisCtx()
+		r.deleteLease(ctx, label, rt.ownerToken)
+		cancel()
+	}
+	return true
+}
+
+// UnregisterRoute removes rt only if it is still the active registration for
+// rt.HostLabel, and deletes its Redis lease. It reports whether rt was removed.
+func (r *Registry) UnregisterRoute(rt *Route) bool {
+	if rt == nil {
+		return false
+	}
+	r.mu.Lock()
+	cur, ok := r.local[rt.HostLabel]
+	if ok && cur == rt {
+		delete(r.local, rt.HostLabel)
+	} else {
+		ok = false
+	}
+	r.mu.Unlock()
+	if !ok {
+		return false
+	}
+	if r.redis != nil {
+		ctx, cancel := redisCtx()
+		r.deleteLease(ctx, rt.HostLabel, rt.ownerToken)
+		cancel()
+	}
+	return true
+}
+
+// Activate applies cfg (when non-nil) to rt and marks rt active so Lookup
+// returns it. Returns false if the registry is closed or rt is no longer the
+// registered local route for rt.HostLabel.
+func (r *Registry) Activate(rt *Route, cfg *RouteConfig) bool {
+	if r == nil || rt == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return false
+	}
+	cur, ok := r.local[rt.HostLabel]
+	if !ok || cur != rt {
+		return false
+	}
+	if cfg != nil {
+		cp := *cfg
+		rt.cfg.Store(&cp)
+	}
+	rt.active.Store(true)
+	return true
+}
+
+// Lookup resolves hostLabel to either an active local route on this edge or a
+// remote edge_addr read from Redis.
+// LookupLocal returns the active local Route for hostLabel on this edge
+// without consulting Redis. Used by inter-edge expose handlers so forwarded
+// requests never loop to another edge.
+func (r *Registry) LookupLocal(hostLabel string) (*Route, bool) {
+	if r == nil {
+		return nil, false
+	}
+	label, err := NormalizeHostLabel(hostLabel)
+	if err != nil {
+		return nil, false
+	}
+	r.mu.Lock()
+	rt, ok := r.local[label]
+	r.mu.Unlock()
+	if !ok || !rt.active.Load() {
+		return nil, false
+	}
+	return rt, true
+}
+
+func (r *Registry) Lookup(hostLabel string) (LookupResult, bool, error) {
+	ctx, cancel := redisCtx()
+	defer cancel()
+	return r.LookupContext(ctx, hostLabel)
+}
+
+// LookupContext behaves like Lookup using ctx for Redis operations.
+func (r *Registry) LookupContext(ctx context.Context, hostLabel string) (LookupResult, bool, error) {
+	label, err := NormalizeHostLabel(hostLabel)
+	if err != nil {
+		return LookupResult{}, false, nil
+	}
+	r.mu.Lock()
+	if rt, ok := r.local[label]; ok {
+		active := rt.active.Load()
+		r.mu.Unlock()
+		if !active {
+			return LookupResult{}, false, nil
+		}
+		return LookupResult{Local: rt, Lease: rt.Lease()}, true, nil
+	}
+	r.mu.Unlock()
+
+	if r.redis == nil {
+		return LookupResult{}, false, nil
+	}
+	l, ok, err := r.readLease(ctx, label)
+	if err != nil || !ok {
+		return LookupResult{}, false, err
+	}
+	// Ignore leases with no inter-edge dial address or orphaned leases naming
+	// this same edge (not present locally, so dialing it would loop).
+	if l.EdgeAddr == "" {
+		return LookupResult{}, false, nil
+	}
+	if r.edgeID != "" && l.EdgeID != "" && l.EdgeID == r.edgeID {
+		return LookupResult{}, false, nil
+	}
+	if r.edgeAddr != "" && l.EdgeAddr == r.edgeAddr {
+		return LookupResult{}, false, nil
+	}
+	return LookupResult{RemoteEdgeAddr: l.EdgeAddr, Lease: l}, true, nil
+}
+
+// Count returns the number of active local expose routes.
+func (r *Registry) Count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.local)
+}
+
+// RoutesByRoom returns a snapshot of all active local routes belonging to
+// roomID (case-insensitive).
+func (r *Registry) RoutesByRoom(roomID string) []*Route {
+	norm := strings.ToLower(roomID)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []*Route
+	for _, rt := range r.local {
+		if rt.RoomID == norm {
+			out = append(out, rt)
+		}
+	}
+	return out
+}
+
+// Recheck verifies every active local expose route in roomID (or all rooms
+// when roomID == "") against the room store. Any route whose owning member key
+// was removed from the room, became a restricted node (without device status),
+// or whose room was closed is immediately unregistered, its Redis lease
+// deleted, and its OnClose callback invoked. Store read errors keep routes
+// alive (an outage is never treated as revocation).
+func (r *Registry) Recheck(roomID string) {
+	if r == nil || r.st == nil {
+		return
+	}
+	normRoom := strings.ToLower(roomID)
+	r.mu.Lock()
+	r.recheckGen++
+	byMember := make(map[string][]*Route)
+	for _, rt := range r.local {
+		if normRoom != "" && rt.RoomID != normRoom {
+			continue
+		}
+		byMember[rt.MemberKey] = append(byMember[rt.MemberKey], rt)
+	}
+	r.mu.Unlock()
+
+	if len(byMember) == 0 {
+		return
+	}
+
+	var (
+		revoked []*Route
+		unread  error
+		kept    int
+	)
+	for memberKey, routes := range byMember {
+		res, ok, err := r.st.Lookup(memberKey)
+		if err != nil {
+			unread = err
+			kept += len(routes)
+			continue
+		}
+		for _, rt := range routes {
+			if !MemberAllowed(res, ok, rt.RoomID) {
+				revoked = append(revoked, rt)
+			}
+		}
+	}
+	if unread != nil {
+		slog.Warn("expose recheck store lookup failed", "err", unread, "kept", kept)
+	}
+	if len(revoked) == 0 {
+		return
+	}
+
+	var removed []*Route
+	r.mu.Lock()
+	for _, rt := range revoked {
+		if cur, ok := r.local[rt.HostLabel]; ok && cur == rt {
+			delete(r.local, rt.HostLabel)
+			removed = append(removed, rt)
+		}
+	}
+	r.mu.Unlock()
+
+	if len(removed) == 0 {
+		return
+	}
+	if r.redis != nil {
+		ctx, cancel := redisCtx()
+		r.deleteLeases(ctx, removed)
+		cancel()
+	}
+	for _, rt := range removed {
+		slog.Info("expose route revoked", "host", rt.HostLabel, "room", rt.RoomID)
+		rt.invokeClose()
+	}
+}
+
+func (r *Registry) runSweep(ctx context.Context) {
+	defer r.wg.Done()
+	t := time.NewTicker(r.sweepInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			r.Recheck("")
+		}
+	}
+}
+
+// Close stops background lease refresh and sweep loops, unregisters all active
+// local routes, deletes their Redis leases, and invokes each route's OnClose
+// callback. Safe to call more than once (and safe if invoked re-entrantly from
+// an OnClose callback).
+func (r *Registry) Close() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	r.closed = true
+	routes := make([]*Route, 0, len(r.local))
+	for k, rt := range r.local {
+		routes = append(routes, rt)
+		delete(r.local, k)
+	}
+	r.mu.Unlock()
+
+	if r.cancel != nil {
+		r.cancel()
+	}
+	r.wg.Wait()
+
+	if r.redis != nil && len(routes) > 0 {
+		ctx, cancel := redisCtx()
+		r.deleteLeases(ctx, routes)
+		cancel()
+	}
+	for _, rt := range routes {
+		rt.invokeClose()
+	}
+}
+
+func newOwnerToken() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b[:])
+}

@@ -210,6 +210,16 @@ func cleanHarnessTitle(title, agent string) string {
 	return title
 }
 
+// CanonicalHarnesses returns the full ordered registry of supported coding
+// agents, independent of which launcher binaries are installed on PATH.
+func CanonicalHarnesses() []HarnessInfo {
+	out := make([]HarnessInfo, len(harnesses))
+	for i, h := range harnesses {
+		out[i] = HarnessInfo{ID: h.id, Label: h.label}
+	}
+	return out
+}
+
 // AvailableHarnesses returns the registered harnesses whose launcher binary is
 // installed on PATH, in registry order.
 func AvailableHarnesses() []HarnessInfo {

@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/netip"
 	"sort"
-	"strings"
 	"time"
 
 	"tunn.sh/internal/x/link/pathscore"
@@ -125,6 +124,13 @@ type ExitSession interface {
 	Close() error
 }
 
+// eagerTCPDialer is an optional interface implemented by ExitSession
+// implementations that support optimistic 0-RTT TCP stream opening where the
+// 1-byte server status response is consumed lazily on the first Read.
+type eagerTCPDialer interface {
+	DialTCPEager(ctx context.Context, host string, port uint16) (net.Conn, error)
+}
+
 // remoteIPProvider is an optional interface implemented by ExitSession
 // wrappers that can report the live remote IP of the underlying QUIC transport.
 type remoteIPProvider interface {
@@ -157,14 +163,17 @@ type sessionClosedProvider interface {
 
 type excludePeerRelaysKey struct{}
 
-func cleanRelayNames(names []string) []string {
+// CleanRelayNames normalizes peer/amp relay names (trim + lowercase), removes
+// empty entries, deduplicates case-insensitively, and returns a
+// deterministically sorted slice (or nil when empty).
+func CleanRelayNames(names []string) []string {
 	if len(names) == 0 {
 		return nil
 	}
 	seen := make(map[string]struct{}, len(names))
 	out := make([]string, 0, len(names))
 	for _, raw := range names {
-		name := strings.TrimSpace(raw)
+		name := normalizeRelayName(raw)
 		if name == "" {
 			continue
 		}
@@ -184,7 +193,7 @@ func cleanRelayNames(names []string) []string {
 // WithExcludePeerRelays attaches peer/amp relay names to exclude during an
 // exit dial or lateral peer-relay probe.
 func WithExcludePeerRelays(ctx context.Context, names []string) context.Context {
-	cleaned := cleanRelayNames(names)
+	cleaned := CleanRelayNames(names)
 	if len(cleaned) == 0 {
 		return ctx
 	}
@@ -256,8 +265,14 @@ type ClientConfig struct {
 	// direct-wan or peer-relay session. Defaults to DefaultHealthCheckInterval (1s),
 	// or ProbeDelay when ProbeDelay > 0 && ProbeDelay < DefaultHealthCheckInterval.
 	HealthCheckInterval time.Duration
+	// DegradedRelays optionally supplies a shared degraded-relay tracker so
+	// Client, the exit dialer, and roam/auto-migrate callbacks operate on a
+	// single ledger. When nil, NewClient constructs an internal tracker using
+	// DegradedRelayTTL and Now.
+	DegradedRelays *DegradedRelayTracker
 	// DegradedRelayTTL bounds how long a degraded peer/amp relay name is
-	// excluded per target. Defaults to DefaultDegradedRelayTTL (3m).
+	// excluded per target when DegradedRelays is nil. Defaults to
+	// DefaultDegradedRelayTTL (3m).
 	DegradedRelayTTL time.Duration
 	// OnReset is optionally invoked by Client.Reset so callers can clear
 	// associated degraded IP / peer-relay caches on roam or transport reset.

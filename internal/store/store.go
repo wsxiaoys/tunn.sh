@@ -24,6 +24,8 @@ import (
 	"time"
 
 	gossh "golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/proto"
 )
 
 // Errors returned by Store.
@@ -33,7 +35,6 @@ var (
 	ErrKeyTaken    = errors.New("key already belongs to a room")
 	ErrNameTaken   = errors.New("name already used in this room")
 	ErrBadName     = errors.New("name must be 1-32 chars of a-z 0-9 -, not starting or ending with -")
-	ErrNoAccess    = errors.New("a key must be a node, a device (ssh or app), or both")
 	ErrLastDevice  = errors.New("cannot remove the room's last device key")
 	ErrRoomCreated = errors.New("key already has a room")
 	ErrRevMismatch = errors.New("store: room revision mismatch")
@@ -44,7 +45,7 @@ var (
 )
 
 // MaxNote is the longest node note, in runes.
-const MaxNote = 240
+const MaxNote = proto.MaxNote
 
 // Device is one authorized device key in a room: it manages the room and
 // reaches every node.
@@ -59,10 +60,28 @@ type Device struct {
 type Node struct {
 	Name       string    `json:"name"` // the node's address: ssh -J tunn.sh <name>
 	Key        string    `json:"key"`
-	Note       string    `json:"note,omitempty"`
+	HostKey    string    `json:"host_key,omitempty"`
 	Restricted bool      `json:"restricted,omitempty"`
-	Upstream   string    `json:"upstream,omitempty"`
+	Upstream   string    `json:"upstream,omitempty"` // "<upstream>/<upstream-name>" (legacy: "<upstream>")
 	Added      time.Time `json:"added"`
+}
+
+// UpstreamTarget splits n.Upstream into the exec upstream key and the
+// upstream-side target name (e.g. "now/sb-a1b2" -> ("now", "sb-a1b2")).
+// When n.Upstream is empty it returns ("", ""). For backward compatibility
+// with legacy persisted nodes that stored only the upstream key (e.g. "now")
+// or a trailing slash with no target name, target falls back to n.Name.
+func (n Node) UpstreamTarget() (upstream, target string) {
+	if n.Upstream == "" {
+		return "", ""
+	}
+	if before, after, ok := strings.Cut(n.Upstream, "/"); ok {
+		if after == "" {
+			return before, n.Name
+		}
+		return before, after
+	}
+	return n.Upstream, n.Name
 }
 
 // Label describes the entry for display: "device".
@@ -90,19 +109,7 @@ func keyFingerprint(key string) string {
 // NormalizeNote makes a note a single line: control characters and runs of
 // whitespace collapse to spaces, so it cannot break the `info` table or the
 // TUI, and it is capped at MaxNote runes.
-func NormalizeNote(s string) string {
-	s = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return ' '
-		}
-		return r
-	}, s)
-	s = strings.Join(strings.Fields(s), " ")
-	if r := []rune(s); len(r) > MaxNote {
-		s = strings.TrimSpace(string(r[:MaxNote]))
-	}
-	return s
-}
+func NormalizeNote(s string) string { return proto.NormalizeNote(s) }
 
 // Room is a membership and access boundary. Devices and Nodes are kept sorted
 // by Name at all times.
@@ -248,6 +255,7 @@ type Store interface {
 	Lookup(key string) (LookupResult, bool, error)
 	Room(id string) (Room, bool, error)
 	CreateRoom(keyLine string) (Room, error)
+	CreateRoomWithName(keyLine, deviceName string) (Room, error)
 
 	// Device ops: keys that manage and reach the room.
 	AddDevice(roomID, keyLine, name string) (Device, error)
@@ -257,15 +265,42 @@ type Store interface {
 
 	// Node ops: keys that run `connect`.
 	AddNode(roomID, keyLine, name string) (Node, error)
+	AddNodeWithOptions(roomID, keyLine string, opts AddNodeOptions) (Node, error)
 	UpdateNode(roomID, name, newName string) (Node, error)
-	SetNodeNote(roomID, name, note string) (Node, error)
+	EditNode(roomID, name string, opts EditNodeOptions) (EditNodeResult, error)
 	SetNodeRestricted(roomID, name string, restricted bool) (Node, error)
+	SetNodeHostKey(roomID, key, hostKey string) (Node, error)
 	RemoveNode(roomID, name string) (Node, error)
 	EnrollNode(roomID, keyLine string, opts EnrollNodeOptions) (Node, error)
 
 	CloseRoom(roomID string) (Room, error)
 	// Warnings found while loading (skipped entries, device-less rooms).
 	Warnings() []string
+}
+
+// AddNodeOptions configures Store.AddNodeWithOptions.
+type AddNodeOptions struct {
+	Name       string // "" derives the name (or reuses existing device name)
+	Restricted bool   // restricts the node from reaching other nodes
+}
+
+// EditNodeOptions configures Store.EditNode. Nil pointer fields leave the
+// corresponding attribute unchanged.
+type EditNodeOptions struct {
+	NewName    *string
+	Restricted *bool
+}
+
+// EditNodeResult reports the updated node and which attributes changed.
+type EditNodeResult struct {
+	Node              Node
+	Renamed           bool
+	RestrictedChanged bool
+}
+
+// Changed reports whether any attribute of the node changed.
+func (r EditNodeResult) Changed() bool {
+	return r.Renamed || r.RestrictedChanged
 }
 
 // EnrollNodeOptions configures Store.EnrollNode. The zero value enrolls a
@@ -275,7 +310,7 @@ type EnrollNodeOptions struct {
 	ExpectedRev   uint64 // 0 = skip revision CAS check; > 0 requires Room.Rev == ExpectedRev
 	Name          string // "" derives the name (or reuses existing device name)
 	Restricted    bool   // sets Node.Restricted for newly enrolled nodes
-	Upstream      string // optional exec upstream key for newly enrolled nodes
+	Upstream      string // optional exec upstream key (stored as "<upstream>/<upstream-name>") or pre-formatted handle for newly enrolled nodes
 	SuffixOnClash bool   // when Name is taken by another key, append a suffix instead of returning ErrNameTaken
 }
 
@@ -318,6 +353,12 @@ type PushRegistry interface {
 	// optional error. Returning PushUpdateAbort or a non-nil error commits
 	// nothing. fn may be invoked more than once under concurrent writes.
 	UpdatePushEndpoint(fp string, fn func(cur PushEndpoint, found bool) (PushEndpoint, PushUpdateAction, error)) error
+}
+
+// PushBatchReader is optionally implemented by a PushRegistry that can fetch
+// multiple push endpoints in a single batched round trip (e.g. Redis MGET).
+type PushBatchReader interface {
+	GetPushEndpoints(fps []string) (map[string]PushEndpoint, error)
 }
 
 // LiveStartClaimer provides cross-edge deduplication for iOS ActivityKit
@@ -410,7 +451,7 @@ func Open(dir string) (Store, error) {
 			if other, dup := s.byKey[k]; dup && other != r.ID {
 				return nil, fmt.Errorf("room %s node %s: key also in room %s", r.ID, n.Name, other)
 			}
-			n.Key, n.Note = k, NormalizeNote(n.Note)
+			n.Key = k
 			s.byKey[k] = r.ID
 			nodes = append(nodes, n)
 		}
@@ -522,9 +563,21 @@ func (s *Local) nextRoomID() string {
 // CreateRoom creates a new room with keyLine as its first device, named
 // after the key comment if there is one.
 func (s *Local) CreateRoom(keyLine string) (Room, error) {
+	return s.CreateRoomWithName(keyLine, "")
+}
+
+// CreateRoomWithName creates a new room with keyLine as its first device.
+// When deviceName is non-empty, it is validated and used as the first device's
+// name in the same atomic commit (Rev == 1).
+func (s *Local) CreateRoomWithName(keyLine, deviceName string) (Room, error) {
 	key, err := NormalizeKey(keyLine)
 	if err != nil {
 		return Room{}, err
+	}
+	if deviceName != "" {
+		if err := validateName(deviceName); err != nil {
+			return Room{}, err
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -546,7 +599,7 @@ func (s *Local) CreateRoom(keyLine string) (Room, error) {
 	if id == "" {
 		return Room{}, fmt.Errorf("store: could not allocate unique room id after %d attempts", maxRoomIDAttempts)
 	}
-	r := newRoom(id, key, KeyComment(keyLine), time.Now().UTC())
+	r := newRoom(id, key, KeyComment(keyLine), deviceName, time.Now().UTC())
 	s.rooms[id] = &r
 	s.byKey[key] = id
 	if err := s.saveLocked(&r); err != nil {
@@ -602,7 +655,13 @@ func (s *Local) RemoveDevice(roomID, name string) (Device, error) {
 
 // AddNode authorizes a node key in room.
 func (s *Local) AddNode(roomID, keyLine, name string) (Node, error) {
-	in, err := prepareAddNode(keyLine, name)
+	return s.AddNodeWithOptions(roomID, keyLine, AddNodeOptions{Name: name})
+}
+
+// AddNodeWithOptions atomically authorizes a node key in room with optional
+// name and restricted flag in a single revision bump.
+func (s *Local) AddNodeWithOptions(roomID, keyLine string, opts AddNodeOptions) (Node, error) {
+	in, err := prepareAddNodeWithOptions(keyLine, opts)
 	if err != nil {
 		return Node{}, err
 	}
@@ -622,10 +681,16 @@ func (s *Local) UpdateNode(roomID, name, newName string) (Node, error) {
 	})
 }
 
-// SetNodeNote sets the free-text note of the node called name ("" clears it).
-func (s *Local) SetNodeNote(roomID, name, note string) (Node, error) {
-	return mutateLocal(s, roomID, "", func(r *Room, _ string) (Node, roomDelta, error) {
-		return r.setNodeNote(name, note)
+// EditNode atomically applies any combination of rename and restricted toggle
+// to the node called name. A true no-op does not bump Room.Rev.
+func (s *Local) EditNode(roomID, name string, opts EditNodeOptions) (EditNodeResult, error) {
+	if opts.NewName != nil && *opts.NewName != name {
+		if err := validateName(*opts.NewName); err != nil {
+			return EditNodeResult{}, err
+		}
+	}
+	return mutateLocal(s, roomID, "", func(r *Room, _ string) (EditNodeResult, roomDelta, error) {
+		return r.editNode(name, opts)
 	})
 }
 
@@ -634,6 +699,15 @@ func (s *Local) SetNodeNote(roomID, name, note string) (Node, error) {
 func (s *Local) SetNodeRestricted(roomID, name string, restricted bool) (Node, error) {
 	return mutateLocal(s, roomID, "", func(r *Room, _ string) (Node, roomDelta, error) {
 		return r.setNodeRestricted(name, restricted)
+	})
+}
+
+// SetNodeHostKey persists the node's SSH host key (authorized_keys format)
+// keyed by its normalized auth key. Re-setting the same value is a no-op that
+// does not rewrite the room file or advance Room.Rev.
+func (s *Local) SetNodeHostKey(roomID, key, hostKey string) (Node, error) {
+	return mutateLocal(s, roomID, "", func(r *Room, _ string) (Node, roomDelta, error) {
+		return r.setNodeHostKey(key, hostKey)
 	})
 }
 

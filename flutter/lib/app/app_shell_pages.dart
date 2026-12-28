@@ -4,15 +4,6 @@ extension _AppShellPages on _AppShellState {
   Widget _roomPage(RoomController controller) {
     final selectedTab = _navigationCoordinator.selectedTab;
     final inboxCount = _inboxCoordinator.badgeCount;
-    if (_navigationCoordinator.pendingBrowserHubFocus && !_webHubSheetOpen) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || !_navigationCoordinator.pendingBrowserHubFocus) {
-          return;
-        }
-        _navigationCoordinator.consumeBrowserHubFocus();
-        unawaited(_openWebHub(focusAddress: true));
-      });
-    }
     return LayoutBuilder(
       builder: (context, constraints) {
         final layoutClass = resolveShellLayoutClass(
@@ -40,6 +31,20 @@ extension _AppShellPages on _AppShellState {
         }
         if (layoutClass == ShellLayoutClass.compact) {
           return _buildCompactShell(controller, selectedTab, inboxCount);
+        }
+        // The wide shell has no Room tab to host the inline Web section, so a
+        // Browser "exit to hub" with address focus opens the Web drawer.
+        if (_navigationCoordinator.pendingBrowserHubFocus &&
+            !_webHubDrawerOpen) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted ||
+                !_layoutClass.isTablet ||
+                !_navigationCoordinator.pendingBrowserHubFocus) {
+              return;
+            }
+            _navigationCoordinator.consumeBrowserHubFocus();
+            unawaited(_openWebHubDrawer(focusAddress: true));
+          });
         }
         return _buildWorkspaceShell(
           controller,
@@ -70,7 +75,9 @@ extension _AppShellPages on _AppShellState {
             builder: (context, _) => RoomPage(
               controller: controller,
               hasOpenWork: _hasOpenWork,
-              palette: widget.themeController.palette,
+              palette: _themeController.palette,
+              section: _navigationCoordinator.roomSection,
+              onSectionChanged: _navigationCoordinator.setRoomSection,
               onOpenTerminal: _openTerminal,
               onCloseAgentTab: _closeRoomAgentTab,
               onOpenAppearance: _openAppearance,
@@ -84,7 +91,16 @@ extension _AppShellPages on _AppShellState {
               onDisconnect: _disconnect,
               managementController: _managementController,
               activeWebTabCount: _browserWorkspace.tabCount,
-              onOpenWebHub: () => unawaited(_openWebHub()),
+              webSectionBuilder: (_) => RoomWebHubView(
+                workspace: _browserWorkspace,
+                onOpenBrowser: () => unawaited(_openBrowser()),
+                isActive: selectedTab == 1,
+                focusAddress:
+                    selectedTab == 1 &&
+                    _navigationCoordinator.pendingBrowserHubFocus,
+                onFocusAddressConsumed:
+                    _navigationCoordinator.consumeBrowserHubFocus,
+              ),
               onOpenNodeWeb: (node) => unawaited(_openNodeWeb(node)),
             ),
           ),
@@ -132,10 +148,12 @@ extension _AppShellPages on _AppShellState {
     final dividerColor = theme.dividerColor;
     final accentColor = theme.colorScheme.primary;
     final brightness = theme.brightness;
-    final palette = widget.themeController.palette;
-    final active = widget.workspaceController.activeSession;
+    final palette = _themeController.palette;
+    final active = _workspaceController.activeSession;
     final hasVisibleTerminal =
-        active != null && !active.lastTabClosed && !_terminalPageOpen;
+        active != null &&
+        !active.lastTabClosed &&
+        !_routeState.isPageOpen(AppShellPage.terminal);
     final isOverlay =
         layoutClass == ShellLayoutClass.tabletOverlay && hasVisibleTerminal;
     final inlineSidebar = isOverlay ? false : _sidebarVisible;
@@ -172,7 +190,7 @@ extension _AppShellPages on _AppShellState {
       return ListenableBuilder(
         listenable: Listenable.merge([
           _browserWorkspace.tabState,
-          widget.workspaceController,
+          _workspaceController,
         ]),
         builder: (context, _) {
           return WideWorkspaceSidebar(
@@ -180,8 +198,8 @@ extension _AppShellPages on _AppShellState {
             hasOpenWork: _hasOpenWork,
             palette: palette,
             inboxCount: inboxCount,
-            activeSession: widget.workspaceController.activeSession,
-            workspaceController: widget.workspaceController,
+            activeSession: _workspaceController.activeSession,
+            workspaceController: _workspaceController,
             onToggleSidebar: isOverlay ? _closeOverlaySidebar : _toggleSidebar,
             onDismissRequested: isOverlay ? _closeOverlaySidebar : null,
             presentedAsOverlay: isOverlay,
@@ -229,7 +247,7 @@ extension _AppShellPages on _AppShellState {
             activeWebTabCount: _browserWorkspace.tabCount,
             onOpenWebHub: () {
               _closeOverlaySidebar();
-              unawaited(_openWebHub());
+              unawaited(_openWebHubDrawer());
             },
             clock: widget.deps.clock,
           );
@@ -241,7 +259,7 @@ extension _AppShellPages on _AppShellState {
       return ListenableBuilder(
         listenable: Listenable.merge([
           controller,
-          widget.workspaceController,
+          _workspaceController,
           _browserWorkspace.tabState,
         ]),
         builder: (context, _) => WideSidebarRail(
@@ -250,7 +268,7 @@ extension _AppShellPages on _AppShellState {
           brightness: brightness,
           inboxCount: inboxCount,
           hasBlockedAgent: hasBlockedAgent,
-          activeSession: widget.workspaceController.activeSession,
+          activeSession: _workspaceController.activeSession,
           onToggleSidebar: _toggleSidebarForLayout,
           onOpenInbox: () {
             _closeOverlaySidebar();
@@ -269,7 +287,7 @@ extension _AppShellPages on _AppShellState {
             unawaited(_openTerminal(node, initialTabId: tabId));
           },
           onToggleTheme: () => unawaited(
-            widget.themeController.setThemeMode(
+            _themeController.setThemeMode(
               brightness == Brightness.dark ? ThemeMode.light : ThemeMode.dark,
             ),
           ),
@@ -382,39 +400,12 @@ extension _AppShellPages on _AppShellState {
   }
 
   void _openFeedback() {
-    final parentCallback = widget.deps.onSendFeedback;
-    if (parentCallback != null) {
-      parentCallback();
-      return;
-    }
     final host =
         _feedbackHostKey.currentState ??
         FeedbackScreenshotHost.maybeOf(context);
     if (host != null) {
       unawaited(host.openFeedbackSheet());
     }
-  }
-
-  String _buildRedactedDiagnostics() {
-    final room = widget.roomController.room;
-    final totalNodes = room?.nodes.length ?? 0;
-    final onlineNodes = room?.nodes.where((n) => n.online).length ?? 0;
-    final sessions = widget.workspaceController.sessions.length;
-    return 'room=${widget.roomController.status.name}, '
-        'nodes=$onlineNodes/$totalNodes online, '
-        'sessions=$sessions, '
-        'browserTabs=${_browserWorkspace.tabCount}';
-  }
-
-  Future<DebugLogAttachment?> _buildDebugLogAttachment() async {
-    await _debugLogStore.refresh();
-    final file = _debugLogStore.latestFile;
-    if (file == null) return null;
-    return DebugLogAttachment(
-      fileName: file.name,
-      sizeBytes: file.sizeBytes,
-      content: file.content,
-    );
   }
 }
 

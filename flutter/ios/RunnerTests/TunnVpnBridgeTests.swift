@@ -126,11 +126,11 @@ private final class FakePacketTunnelEngine: TunnPacketTunnelEngine {
   }
 
   var calls: [Call] = []
-  var setExitReply = #"{"ok":true,"node":"london","status":"relayed"}"#
+  var setExitReply = #"{"ok":true,"node":"london","status":"peer-relay"}"#
   var setRoutePolicyReply = #"{"ok":true,"policy":"bypass:86"}"#
   var setRewriteHostsReply = #"{"ok":true}"#
   var updateNodesReply = #"{"ok":true}"#
-  var statusReply = #"{"ok":true,"node":"tokyo","status":"direct_wan","policy":"all"}"#
+  var statusReply = #"{"ok":true,"node":"tokyo","status":"direct-wan","policy":"all"}"#
   var defaultInterfaceHistory: [(String, UInt32)] = []
   var debugLogConfigHistory: [(String, Bool)] = []
   var clearDebugLogCount: Int = 0
@@ -207,13 +207,11 @@ final class TunnVpnBridgeTests: XCTestCase {
   ) -> BridgeVpnStartConfig {
     BridgeVpnStartConfig(
       relay: "tunn.sh:22",
-      user: "",
       keyPem: keyPem,
       hostKeyLine: "ssh-ed25519 AAAA",
       nodes: [BridgeVpnNode(name: "tokyo", hostKey: "ssh-ed25519 BBBB")],
       exitNode: exitNode,
       routePolicy: routePolicy,
-      upstreamDns: "1.1.1.1:53",
       rewriteHosts: rewriteHosts
     )
   }
@@ -305,7 +303,6 @@ final class TunnVpnBridgeTests: XCTestCase {
 
     let persisted = try XCTUnwrap(TunnVpnShared.readStartConfig())
     XCTAssertEqual(persisted.launchID, writtenKeys[0].1)
-    XCTAssertEqual(persisted.user, "tunn.sh")
     XCTAssertEqual(persisted.exitNode, "tokyo")
     XCTAssertEqual(persisted.rewriteHosts, ["laptop.tunn:22879"])
   }
@@ -439,7 +436,7 @@ final class TunnVpnBridgeTests: XCTestCase {
         let resp = TunnVpnIpcResponse(
           ok: true,
           node: node,
-          status: node.isEmpty ? "" : "relayed"
+          status: node.isEmpty ? "" : "peer-relay"
         )
         reply(try? JSONEncoder().encode(resp))
       default:
@@ -449,7 +446,7 @@ final class TunnVpnBridgeTests: XCTestCase {
 
     let exitSnap = try await bridge.setExit(nodeName: "london")
     XCTAssertEqual(exitSnap.exitNode, "london")
-    XCTAssertEqual(exitSnap.exitStatus, "relayed")
+    XCTAssertEqual(exitSnap.exitStatus, "peer-relay")
 
     let directSnap = try await bridge.setExit(nodeName: "")
     XCTAssertNil(directSnap.exitNode)
@@ -511,6 +508,107 @@ final class TunnVpnBridgeTests: XCTestCase {
     } catch let err as VpnBridgeError {
       XCTAssertEqual(err.code, "not_running")
     }
+  }
+
+  @MainActor
+  func testIpcNilResponseThrowsAndSetRoutePolicyOnlyMutatesOnSuccess() async throws {
+    let store = FakeVpnManagerStore()
+    let manager = FakeVpnManager()
+    manager.fakeSession.status = .connected
+    store.manager = manager
+
+    let bridge = TunnVpnBridge(
+      managerStore: store,
+      writeKeyPEM: { _, _ in errSecSuccess }
+    )
+
+    // Seed an initial routePolicy via a successful response with explicit policy.
+    manager.fakeSession.ipcHandler = { _, reply in
+      reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true, policy: "initial:1")))
+    }
+    try await bridge.setRoutePolicy(policy: "requested:1")
+    XCTAssertEqual(bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "initial:1")
+
+    // Go canonicalizes "all" to "" in its response; an explicit empty policy must be honored.
+    manager.fakeSession.ipcHandler = { _, reply in
+      reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true, policy: "")))
+    }
+    try await bridge.setRoutePolicy(policy: "all")
+    XCTAssertEqual(bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "")
+
+    // Re-seed to verify failure paths preserve the cached routePolicy.
+    manager.fakeSession.ipcHandler = { _, reply in
+      reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true, policy: "initial:1")))
+    }
+    try await bridge.setRoutePolicy(policy: "requested:1")
+    XCTAssertEqual(bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "initial:1")
+
+    // Nil IPC reply must throw for updateNodes, setRoutePolicy, and setRewriteHosts,
+    // and must NOT mutate cached routePolicy.
+    manager.fakeSession.ipcHandler = { _, reply in
+      reply(nil)
+    }
+
+    do {
+      try await bridge.updateNodes(nodes: [BridgeVpnNode(name: "tokyo", hostKey: "k")])
+      XCTFail("Expected update_nodes_failed on nil reply")
+    } catch let err as VpnBridgeError {
+      XCTAssertEqual(err.code, "update_nodes_failed")
+    }
+
+    do {
+      try await bridge.setRoutePolicy(policy: "nil-reply")
+      XCTFail("Expected set_route_policy_failed on nil reply")
+    } catch let err as VpnBridgeError {
+      XCTAssertEqual(err.code, "set_route_policy_failed")
+    }
+    XCTAssertEqual(bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "initial:1")
+
+    do {
+      try await bridge.setRewriteHosts(origins: ["mac.tunn:5173"])
+      XCTFail("Expected set_rewrite_hosts_failed on nil reply")
+    } catch let err as VpnBridgeError {
+      XCTAssertEqual(err.code, "set_rewrite_hosts_failed")
+    }
+
+    // Error response must also preserve cached routePolicy.
+    manager.fakeSession.ipcHandler = { _, reply in
+      reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: false, error: "bad policy")))
+    }
+    do {
+      try await bridge.setRoutePolicy(policy: "bad")
+      XCTFail("Expected set_route_policy_failed")
+    } catch let err as VpnBridgeError {
+      XCTAssertEqual(err.code, "set_route_policy_failed")
+    }
+    XCTAssertEqual(bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "initial:1")
+
+    // Disconnected session must reject with not_running without mutating routePolicy.
+    manager.fakeSession.status = .disconnected
+    do {
+      try await bridge.setRoutePolicy(policy: "while-disconnected")
+      XCTFail("Expected not_running")
+    } catch let err as VpnBridgeError {
+      XCTAssertEqual(err.code, "not_running")
+    }
+    XCTAssertEqual(bridge.snapshot(status: .disconnected, profileInstalled: true).routePolicy, "initial:1")
+
+    // Stale setRoutePolicy response after status generation changes must not mutate cache.
+    manager.fakeSession.status = .connected
+    var pendingReply: ((Data?) -> Void)?
+    manager.fakeSession.ipcHandler = { _, reply in
+      pendingReply = reply
+    }
+    let inflight = Task { @MainActor in
+      try await bridge.setRoutePolicy(policy: "stale-policy")
+    }
+    await Task.yield()
+    XCTAssertNotNil(pendingReply)
+    // Simulate a status change bumping statusGeneration before the IPC reply arrives.
+    bridge.handleStatusChange(session: manager.fakeSession, profileInstalled: true)
+    pendingReply?(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true, policy: "stale-policy")))
+    try await inflight.value
+    XCTAssertEqual(bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "initial:1")
   }
 
   // MARK: - Status Notification & statusGeneration Race
@@ -664,7 +762,7 @@ final class TunnVpnBridgeTests: XCTestCase {
     )
     XCTAssertTrue(statusResp.ok)
     XCTAssertEqual(statusResp.node, "tokyo")
-    XCTAssertEqual(statusResp.status, "direct_wan")
+    XCTAssertEqual(statusResp.status, "direct-wan")
     XCTAssertEqual(statusResp.policy, "all")
 
     let exitResp = controller.handleAppMessageData(
@@ -672,7 +770,7 @@ final class TunnVpnBridgeTests: XCTestCase {
     )
     XCTAssertTrue(exitResp.ok)
     XCTAssertEqual(exitResp.node, "london")
-    XCTAssertEqual(exitResp.status, "relayed")
+    XCTAssertEqual(exitResp.status, "peer-relay")
 
     let policyResp = controller.handleAppMessageData(
       try JSONEncoder().encode(TunnVpnIpcRequest(cmd: .setRoutePolicy, policy: "bypass:86"))
@@ -1029,7 +1127,7 @@ final class TunnVpnBridgeTests: XCTestCase {
     manager.fakeSession.ipcHandler = { req, reply in
       XCTAssertEqual(req.cmd, .setExit)
       let data = try? JSONEncoder().encode(
-        TunnVpnIpcResponse(ok: true, node: "london", status: "relayed")
+        TunnVpnIpcResponse(ok: true, node: "london", status: "peer-relay")
       )
       pendingSetExitReply = {
         reply(data)
@@ -1146,7 +1244,7 @@ final class TunnVpnBridgeTests: XCTestCase {
       .invalid, .disconnected, .connecting, .connected, .reasserting, .disconnecting,
     ]
     let nodes = ["", "tokyo", "london", "paris", "  tokyo  "]
-    let exitStatuses = ["", "direct", "direct-wan", "peer-relay", "relayed", "idle"]
+    let exitStatuses = ["", "direct", "direct-wan", "peer-relay", "UDP blocked", "idle"]
     let policies = ["", "all", "bypass:86", "only:86"]
     let launchIDs = ["launch-a", "launch-b", "launch-c"]
 
@@ -1329,7 +1427,7 @@ final class TunnVpnBridgeTests: XCTestCase {
       .invalid, .disconnected, .connecting, .connected, .reasserting, .disconnecting,
     ]
     let nodes = ["", "tokyo", "london"]
-    let exitStatuses = ["", "direct-wan", "peer-relay", "relayed"]
+    let exitStatuses = ["", "direct-wan", "peer-relay", "UDP blocked"]
     let launchIDs = ["launch-1", "launch-2"]
 
     for seed in UInt64(1)...UInt64(100) {
@@ -1345,6 +1443,7 @@ final class TunnVpnBridgeTests: XCTestCase {
       store.manager = manager
       store.deferLoad = true
 
+      var deferIpcReplies = true
       var pendingIpcReplies: [(() -> Void)] = []
       manager.fakeSession.ipcHandler = { req, reply in
         let resp: TunnVpnIpcResponse
@@ -1353,12 +1452,16 @@ final class TunnVpnBridgeTests: XCTestCase {
           resp = TunnVpnIpcResponse(ok: true, node: "tokyo", status: "direct-wan", policy: "all")
         case .setExit:
           let n = req.node ?? ""
-          resp = TunnVpnIpcResponse(ok: true, node: n, status: n.isEmpty ? "" : "relayed")
+          resp = TunnVpnIpcResponse(ok: true, node: n, status: n.isEmpty ? "" : "peer-relay")
         default:
           resp = TunnVpnIpcResponse(ok: true)
         }
         let encoded = try? JSONEncoder().encode(resp)
-        pendingIpcReplies.append {
+        if deferIpcReplies {
+          pendingIpcReplies.append {
+            reply(encoded)
+          }
+        } else {
           reply(encoded)
         }
       }
@@ -1515,53 +1618,83 @@ final class TunnVpnBridgeTests: XCTestCase {
         }
       }
 
-      // Drain all remaining deferred callbacks until quiescent.
-      for _ in 0..<20 {
-        var didWork = false
+      // Switch test doubles to immediate delivery before draining so callbacks
+      // scheduled asynchronously via DispatchQueue.main.async (e.g.
+      // saveToPreferences -> loadFromPreferences, activeSession -> sendIpc) can
+      // never land in a deferred queue after the drain loop exits.
+      store.deferLoad = false
+      manager.deferSave = false
+      manager.deferReload = false
+      manager.fakeSession.deferDisconnectErrorCallback = false
+      deferIpcReplies = false
+
+      // Drain all remaining deferred callbacks and flush DispatchQueue.main
+      // turns until every launched async command has completed.
+      let drainDeadline = Date().addingTimeInterval(10.0)
+      while Date() < drainDeadline {
         while !store.pendingLoadCallbacks.isEmpty {
-          didWork = true
           let cb = store.pendingLoadCallbacks.removeFirst()
           cb(manager, nil)
         }
         while !manager.pendingSaveCallbacks.isEmpty {
-          didWork = true
           let cb = manager.pendingSaveCallbacks.removeFirst()
           cb(nil)
         }
         while !manager.pendingReloadCallbacks.isEmpty {
-          didWork = true
           let cb = manager.pendingReloadCallbacks.removeFirst()
           cb(nil)
         }
         while !pendingIpcReplies.isEmpty {
-          didWork = true
           let reply = pendingIpcReplies.removeFirst()
           reply()
         }
         while !manager.fakeSession.pendingDisconnectErrorCallbacks.isEmpty {
-          didWork = true
           let cb = manager.fakeSession.pendingDisconnectErrorCallbacks.removeFirst()
           cb(nil)
         }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+          DispatchQueue.main.async {
+            cont.resume()
+          }
+        }
         await Task.yield()
-        if !didWork { break }
+        let queuesEmpty =
+          store.pendingLoadCallbacks.isEmpty &&
+          manager.pendingSaveCallbacks.isEmpty &&
+          manager.pendingReloadCallbacks.isEmpty &&
+          pendingIpcReplies.isEmpty &&
+          manager.fakeSession.pendingDisconnectErrorCallbacks.isEmpty
+        if queuesEmpty && completedCount == launchedTasks.count {
+          break
+        }
       }
 
-      // Every launched async command MUST complete (no unresumed continuations / deadlocks).
-      for task in launchedTasks {
-        await task.value
-      }
       XCTAssertEqual(
         completedCount,
         launchedTasks.count,
-        "seed=\(seed) every async call must complete without hanging"
+        "seed=\(seed) every async call must complete without hanging \(trace)"
       )
+      // Every launched async command MUST complete (no unresumed continuations / deadlocks).
+      if completedCount == launchedTasks.count {
+        for task in launchedTasks {
+          await task.value
+        }
+      } else {
+        for task in launchedTasks {
+          task.cancel()
+        }
+      }
 
       // Final disconnect must clear stale exit metadata.
       manager.fakeSession.status = .disconnected
       bridge.handleStatusChange(session: manager.fakeSession, profileInstalled: true)
       while !manager.fakeSession.pendingDisconnectErrorCallbacks.isEmpty {
         manager.fakeSession.pendingDisconnectErrorCallbacks.removeFirst()(nil)
+      }
+      await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+        DispatchQueue.main.async {
+          cont.resume()
+        }
       }
       await Task.yield()
       let finalSnap = bridge.snapshot(status: .disconnected, profileInstalled: true)
@@ -1697,10 +1830,10 @@ final class TunnVpnBridgeTests: XCTestCase {
           let returnError = rng.nextInt(4) == 0
           engine.setExitReply = returnError
             ? #"{"error":"exit-err"}"#
-            : #"{"ok":true,"node":"london","status":"relayed"}"#
+            : #"{"ok":true,"node":"london","status":"peer-relay"}"#
           engine.statusReply = returnError
             ? #"{"error":"status-err"}"#
-            : #"{"ok":true,"node":"tokyo","status":"direct_wan","policy":"all"}"#
+            : #"{"ok":true,"node":"tokyo","status":"direct-wan","policy":"all"}"#
           engine.setRoutePolicyReply = returnError
             ? #"{"error":"policy-err"}"#
             : #"{"ok":true,"policy":"bypass:86"}"#
@@ -1727,6 +1860,232 @@ final class TunnVpnBridgeTests: XCTestCase {
             XCTAssertEqual(engine.calls.count, prevCalls, "seed=\(seed) tunnel cmd when tunID==nil must not call engine \(trace)")
           }
         }
+      }
+    }
+  }
+
+  func testPacketTunnelControllerFailsClosedOnEmptyMalformedOrUnconfirmedEngineReplies() throws {
+    let engine = FakePacketTunnelEngine()
+    let controller = TunnPacketTunnelController(engine: engine)
+    controller.activateTunnel(id: "tun-fail-closed", initialInterfaceIndex: nil)
+
+    let badReplies = [
+      "",
+      "   ",
+      "not-json",
+      "{bad",
+      "[]",
+      "null",
+      "true",
+      "{}",
+      #"{"ok":false}"#,
+      #"{"ok":"true"}"#,
+      #"{"node":"tokyo","status":"direct-wan"}"#,
+    ]
+
+    for bad in badReplies {
+      XCTAssertEqual(
+        TunnPacketTunnelController.decodeEngineResponse(bad).ok,
+        false,
+        "decodeEngineResponse must fail closed for \(bad)"
+      )
+      XCTAssertNotNil(
+        TunnPacketTunnelController.decodeEngineResponse(bad).error,
+        "decodeEngineResponse must include error for \(bad)"
+      )
+
+      engine.statusReply = bad
+      engine.setExitReply = bad
+      engine.setRoutePolicyReply = bad
+      engine.setRewriteHostsReply = bad
+      engine.updateNodesReply = bad
+
+      for cmd in [
+        TunnVpnIpcCommandType.status,
+        .setExit,
+        .setRoutePolicy,
+        .setRewriteHosts,
+        .updateNodes,
+      ] {
+        let req = TunnVpnIpcRequest(
+          cmd: cmd,
+          node: "tokyo",
+          policy: "all",
+          nodesJSON: "[]",
+          rewriteHostsJSON: "[]"
+        )
+        let resp = controller.handleAppMessageData(try JSONEncoder().encode(req))
+        XCTAssertFalse(resp.ok, "cmd=\(cmd.rawValue) must fail closed for reply \(bad)")
+        XCTAssertFalse((resp.error ?? "").isEmpty, "cmd=\(cmd.rawValue) must report error for reply \(bad)")
+      }
+    }
+
+    // parseJSONDict returns nil for empty/malformed/non-object JSON.
+    XCTAssertNil(TunnPacketTunnelController.parseJSONDict(""))
+    XCTAssertNil(TunnPacketTunnelController.parseJSONDict("{bad"))
+    XCTAssertNil(TunnPacketTunnelController.parseJSONDict("[]"))
+    XCTAssertNotNil(TunnPacketTunnelController.parseJSONDict(#"{"ok":true}"#))
+  }
+
+  // MARK: - Go FFI Golden Contract (testdata/contracts/tun_ffi.json)
+
+  private func tunFFIContractURL() -> URL {
+    let testFileURL = URL(fileURLWithPath: #filePath)
+    return testFileURL
+      .deletingLastPathComponent() // RunnerTests
+      .deletingLastPathComponent() // ios
+      .deletingLastPathComponent() // flutter
+      .deletingLastPathComponent() // repo root
+      .appendingPathComponent("testdata/contracts/tun_ffi.json")
+  }
+
+  func testTunFfiGoldenContractMatchesPacketTunnelController() throws {
+    let data = try Data(contentsOf: tunFFIContractURL())
+    let doc = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: data) as? [String: Any],
+      "testdata/contracts/tun_ffi.json must decode as a JSON object"
+    )
+    XCTAssertEqual(doc["contract"] as? String, "tun_ffi")
+
+    let validStatuses = Set(try XCTUnwrap(doc["valid_exit_statuses"] as? [String]))
+    XCTAssertTrue(validStatuses.contains("direct-wan"))
+    XCTAssertTrue(validStatuses.contains("peer-relay"))
+    XCTAssertTrue(validStatuses.contains("direct"))
+    XCTAssertTrue(validStatuses.contains("idle"))
+    XCTAssertTrue(validStatuses.contains("UDP blocked"))
+
+    func wireJSONString(_ row: [String: Any]) throws -> (String, [String: Any]) {
+      let wireObj = try XCTUnwrap(row["wire"] as? [String: Any])
+      let wireData = try JSONSerialization.data(withJSONObject: wireObj)
+      let wireStr = try XCTUnwrap(String(data: wireData, encoding: .utf8))
+      return (wireStr, wireObj)
+    }
+
+    // 1. start replies (parsed by PacketTunnelProvider via TunnPacketTunnelController.parseJSONDict)
+    let startRows = try XCTUnwrap(doc["start"] as? [[String: Any]])
+    XCTAssertGreaterThanOrEqual(startRows.count, 3)
+    for row in startRows {
+      let name = row["name"] as? String ?? ""
+      let expectOK = try XCTUnwrap(row["expect_ok"] as? Bool)
+      let (wireStr, wireObj) = try wireJSONString(row)
+      let parsed = try XCTUnwrap(TunnPacketTunnelController.parseJSONDict(wireStr), "start/\(name)")
+      if expectOK {
+        XCTAssertNil(parsed["error"], "start/\(name)")
+        XCTAssertEqual(parsed["id"] as? String, wireObj["id"] as? String, "start/\(name)")
+        XCTAssertEqual(parsed["node"] as? String, wireObj["node"] as? String, "start/\(name)")
+        let status = try XCTUnwrap(parsed["status"] as? String, "start/\(name)")
+        XCTAssertEqual(status, wireObj["status"] as? String, "start/\(name)")
+        XCTAssertTrue(validStatuses.contains(status), "start/\(name) status \(status)")
+      } else {
+        XCTAssertEqual(parsed["error"] as? String, wireObj["error"] as? String, "start/\(name)")
+      }
+    }
+
+    // 1b. nodes_json input contract (encoded by TunnVpnBridgeState.encodeNodesJSON)
+    let nodesRows = try XCTUnwrap(doc["nodes_json"] as? [[String: Any]])
+    XCTAssertGreaterThanOrEqual(nodesRows.count, 2)
+    for row in nodesRows {
+      let name = row["name"] as? String ?? ""
+      let rawNodes = try XCTUnwrap(row["nodes"] as? [[String: String]], "nodes_json/\(name)")
+      let expectedWire = try XCTUnwrap(row["wire"] as? [[String: String]], "nodes_json/\(name)")
+      let bridgeNodes = rawNodes.map { item in
+        BridgeVpnNode(name: item["name"] ?? "", hostKey: item["host_key"] ?? "")
+      }
+      let encoded = TunnVpnBridgeState.encodeNodesJSON(bridgeNodes)
+      let decoded = try XCTUnwrap(
+        JSONSerialization.jsonObject(with: Data(encoded.utf8)) as? [[String: String]],
+        "nodes_json/\(name) encoded output must be JSON array of objects"
+      )
+      XCTAssertEqual(decoded.count, expectedWire.count, "nodes_json/\(name)")
+      for (idx, gotObj) in decoded.enumerated() {
+        XCTAssertEqual(Set(gotObj.keys), Set(["name", "host_key"]), "nodes_json/\(name)[\(idx)] keys")
+        XCTAssertEqual(gotObj, expectedWire[idx], "nodes_json/\(name)[\(idx)]")
+      }
+    }
+
+    let engine = FakePacketTunnelEngine()
+    let controller = TunnPacketTunnelController(engine: engine)
+    controller.activateTunnel(id: "tun-contract", initialInterfaceIndex: nil)
+
+    // 2. set_exit replies
+    let setExitRows = try XCTUnwrap(doc["set_exit"] as? [[String: Any]])
+    XCTAssertGreaterThanOrEqual(setExitRows.count, 3)
+    for row in setExitRows {
+      let name = row["name"] as? String ?? ""
+      let expectOK = try XCTUnwrap(row["expect_ok"] as? Bool)
+      let (wireStr, wireObj) = try wireJSONString(row)
+      engine.setExitReply = wireStr
+      let reqData = try JSONEncoder().encode(TunnVpnIpcRequest(cmd: .setExit, node: "london"))
+      let resp = controller.handleAppMessageData(reqData)
+      XCTAssertEqual(resp.ok, expectOK, "set_exit/\(name)")
+      if expectOK {
+        XCTAssertEqual(resp.node, wireObj["node"] as? String, "set_exit/\(name)")
+        let status = try XCTUnwrap(resp.status, "set_exit/\(name)")
+        XCTAssertEqual(status, wireObj["status"] as? String, "set_exit/\(name)")
+        XCTAssertTrue(validStatuses.contains(status), "set_exit/\(name) status \(status)")
+        XCTAssertNil(resp.error, "set_exit/\(name)")
+      } else {
+        XCTAssertEqual(resp.error, wireObj["error"] as? String, "set_exit/\(name)")
+      }
+    }
+
+    // 3. set_route_policy replies
+    let policyRows = try XCTUnwrap(doc["set_route_policy"] as? [[String: Any]])
+    XCTAssertGreaterThanOrEqual(policyRows.count, 2)
+    for row in policyRows {
+      let name = row["name"] as? String ?? ""
+      let expectOK = try XCTUnwrap(row["expect_ok"] as? Bool)
+      let (wireStr, wireObj) = try wireJSONString(row)
+      engine.setRoutePolicyReply = wireStr
+      let reqData = try JSONEncoder().encode(TunnVpnIpcRequest(cmd: .setRoutePolicy, policy: "bypass:86"))
+      let resp = controller.handleAppMessageData(reqData)
+      XCTAssertEqual(resp.ok, expectOK, "set_route_policy/\(name)")
+      if expectOK {
+        XCTAssertEqual(resp.policy, wireObj["policy"] as? String, "set_route_policy/\(name)")
+        XCTAssertNil(resp.error, "set_route_policy/\(name)")
+      } else {
+        XCTAssertEqual(resp.error, wireObj["error"] as? String, "set_route_policy/\(name)")
+      }
+    }
+
+    // 4. status replies
+    let statusRows = try XCTUnwrap(doc["status"] as? [[String: Any]])
+    XCTAssertGreaterThanOrEqual(statusRows.count, 3)
+    for row in statusRows {
+      let name = row["name"] as? String ?? ""
+      let expectOK = try XCTUnwrap(row["expect_ok"] as? Bool)
+      let (wireStr, wireObj) = try wireJSONString(row)
+      engine.statusReply = wireStr
+      let reqData = try JSONEncoder().encode(TunnVpnIpcRequest(cmd: .status))
+      let resp = controller.handleAppMessageData(reqData)
+      XCTAssertEqual(resp.ok, expectOK, "status/\(name)")
+      if expectOK {
+        XCTAssertEqual(resp.node, wireObj["node"] as? String, "status/\(name)")
+        let status = try XCTUnwrap(resp.status, "status/\(name)")
+        XCTAssertEqual(status, wireObj["status"] as? String, "status/\(name)")
+        XCTAssertTrue(validStatuses.contains(status), "status/\(name) status \(status)")
+        XCTAssertEqual(resp.policy, wireObj["policy"] as? String, "status/\(name)")
+        XCTAssertNil(resp.error, "status/\(name)")
+      } else {
+        XCTAssertEqual(resp.error, wireObj["error"] as? String, "status/\(name)")
+      }
+    }
+
+    // 5. ok / error replies
+    let okRows = try XCTUnwrap(doc["ok"] as? [[String: Any]])
+    XCTAssertGreaterThanOrEqual(okRows.count, 2)
+    for row in okRows {
+      let name = row["name"] as? String ?? ""
+      let expectOK = try XCTUnwrap(row["expect_ok"] as? Bool)
+      let (wireStr, wireObj) = try wireJSONString(row)
+      engine.updateNodesReply = wireStr
+      let reqData = try JSONEncoder().encode(TunnVpnIpcRequest(cmd: .updateNodes, nodesJSON: "[]"))
+      let resp = controller.handleAppMessageData(reqData)
+      XCTAssertEqual(resp.ok, expectOK, "ok/\(name)")
+      if expectOK {
+        XCTAssertNil(resp.error, "ok/\(name)")
+      } else {
+        XCTAssertEqual(resp.error, wireObj["error"] as? String, "ok/\(name)")
       }
     }
   }

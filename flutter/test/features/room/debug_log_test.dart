@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -10,7 +11,7 @@ import 'package:tunn_app/features/room/domain/debug_log_store.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/debug_log_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/features/room/presentation/room_info_page.dart';
+import 'package:tunn_app/features/room/presentation/network_diagnostics_page.dart';
 
 import '../../support/room_doubles.dart';
 
@@ -79,7 +80,7 @@ void main() {
     return controller;
   }
 
-  group('RoomInfoPage debug log section', () {
+  group('NetworkDiagnosticsPage debug log section', () {
     testWidgets('shows toggle, summary, and pushes DebugLogPage', (
       tester,
     ) async {
@@ -93,7 +94,7 @@ void main() {
             brightness: Brightness.dark,
             palette: AppPalette.tunn,
           ),
-          home: RoomInfoPage(
+          home: NetworkDiagnosticsPage(
             roomController: controller,
             palette: AppPalette.tunn,
             netcheckProbe: FakeNetcheckProbe(),
@@ -247,7 +248,7 @@ void main() {
         findsOneWidget,
       );
       expect(
-        find.textContaining('Enable debug logging in Room info'),
+        find.textContaining('Enable debug logging in Network diagnostics'),
         findsOneWidget,
       );
     });
@@ -533,8 +534,20 @@ void main() {
         File('${tunDir.path}/debug.2.log').writeAsStringSync(
           '09:00:00.000 [tun] oldest tun line\n',
         );
+        final refreshed = Completer<void>();
+        void onStoreChanged() {
+          if (!refreshed.isCompleted &&
+              extraConfigureCalls.length == 2 &&
+              store.files.length == 4) {
+            refreshed.complete();
+          }
+        }
+        store.addListener(onStoreChanged);
+        addTearDown(() => store.removeListener(onStoreChanged));
+
         store.setEnabled(true);
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        onStoreChanged();
+        await refreshed.future.timeout(const Duration(seconds: 5));
         expect(extraConfigureCalls, <bool>[false, true]);
         expect(store.files.map((f) => f.name).toList(), <String>[
           'debug.log',

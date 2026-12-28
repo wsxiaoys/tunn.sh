@@ -28,6 +28,42 @@ const tunSetExitTimeout = 15 * time.Second
 // errUnknownTUN is the reply for a handle no live TUN engine owns.
 var errUnknownTUN = errors.New("unknown tun instance")
 
+type tunStartReply struct {
+	ID     string `json:"id"`
+	Node   string `json:"node"`
+	Status string `json:"status"`
+}
+
+type tunSetExitReply struct {
+	OK     bool   `json:"ok"`
+	Node   string `json:"node"`
+	Status string `json:"status"`
+}
+
+type tunSetRoutePolicyReply struct {
+	OK     bool   `json:"ok"`
+	Policy string `json:"policy"`
+}
+
+type tunStatsReply struct {
+	ActiveTCP   int64  `json:"active_tcp"`
+	TotalTCP    uint64 `json:"total_tcp"`
+	ActiveUDP   int64  `json:"active_udp"`
+	TotalUDP    uint64 `json:"total_udp"`
+	DNSQueries  uint64 `json:"dns_queries"`
+	FakeIPAlloc uint64 `json:"fake_ip_alloc"`
+	RxBytes     uint64 `json:"rx_bytes"`
+	TxBytes     uint64 `json:"tx_bytes"`
+}
+
+type tunStatusReply struct {
+	OK     bool          `json:"ok"`
+	Node   string        `json:"node"`
+	Status string        `json:"status"`
+	Policy string        `json:"policy"`
+	Stats  tunStatsReply `json:"stats"`
+}
+
 // openTUNFromFD opens an OS TUN file descriptor as a wireguard-go tun.Device.
 // Package var so unit tests can substitute an in-memory mock tun.Device.
 var openTUNFromFD = tun.OpenTUNFromFD
@@ -111,7 +147,7 @@ func tunLogf(w io.Writer, format string, args ...any) {
 // Ownership of fd (> 0) transfers unconditionally to tunStart: on any error
 // path (including argument validation before openTUNFromFD), fd is closed so
 // native callers never leak or double-close the descriptor.
-func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode, routePolicy, upstreamDNS string) string {
+func tunStart(fd, mtu int, relay, keyPEM, hostKeyLine, nodesJSON, exitNode, routePolicy, upstreamDNS string) string {
 	fdOwned := true
 	defer func() {
 		if fdOwned && fd > 0 {
@@ -119,7 +155,7 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 		}
 	}()
 
-	cfg, err := relayConfig(relay, user, keyPEM, hostKeyLine)
+	cfg, err := relayConfig(relay, keyPEM, hostKeyLine)
 	if err != nil {
 		return errorJSON(err)
 	}
@@ -149,11 +185,25 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 	id := fmt.Sprintf("tun-%d", tunSeq)
 	tunMu.Unlock()
 
+	// Buffer status notifications emitted during tunsession.Start until
+	// tunInstances[id] is registered so native callbacks that synchronously
+	// query tunStatus(id) or call tunStop(id) never see an unregistered id,
+	// and failed starts never emit stale notifications.
+	type statusEvent struct {
+		node   string
+		status exit.Status
+	}
+	var (
+		gateMu  sync.Mutex
+		ready   bool
+		aborted bool
+		pending []statusEvent
+	)
+
 	sessCfg := tunsession.Config{
 		Device:          dev,
 		MTU:             mtu,
 		Relay:           cfg.Relay,
-		User:            cfg.User,
 		Signer:          cfg.Signer,
 		HostKeyPin:      hostKeyLine,
 		Nodes:           nodes,
@@ -165,6 +215,17 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 		Log:             logw,
 		ProtectOverride: currentTunProtectCallback,
 		OnExitStatus: func(node string, status exit.Status) {
+			gateMu.Lock()
+			if aborted {
+				gateMu.Unlock()
+				return
+			}
+			if !ready {
+				pending = append(pending, statusEvent{node: node, status: status})
+				gateMu.Unlock()
+				return
+			}
+			gateMu.Unlock()
 			if cb := currentTunStatusCallback(); cb != nil {
 				cb(id, node, string(status))
 			}
@@ -174,17 +235,54 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 	platformTUNProfile().apply(&sessCfg)
 	sess, err := tunsession.Start(sessCfg)
 	if err != nil {
+		gateMu.Lock()
+		aborted = true
+		pending = nil
+		gateMu.Unlock()
 		return errorJSON(err)
 	}
+
+	initialNode := sess.SelectedExitNode()
+	initialStatus := string(sess.ExitStatus())
 
 	tunMu.Lock()
 	tunInstances[id] = sess
 	tunMu.Unlock()
 
-	return jsonString(map[string]any{
-		"id":     id,
-		"node":   sess.SelectedExitNode(),
-		"status": string(sess.ExitStatus()),
+	for {
+		gateMu.Lock()
+		if len(pending) == 0 {
+			ready = true
+			gateMu.Unlock()
+			break
+		}
+		batch := pending
+		pending = nil
+		gateMu.Unlock()
+
+		stopped := false
+		for _, ev := range batch {
+			if lookupTUN(id) != sess {
+				stopped = true
+				break
+			}
+			if cb := currentTunStatusCallback(); cb != nil {
+				cb(id, ev.node, string(ev.status))
+			}
+		}
+		if stopped {
+			gateMu.Lock()
+			aborted = true
+			pending = nil
+			gateMu.Unlock()
+			break
+		}
+	}
+
+	return jsonString(tunStartReply{
+		ID:     id,
+		Node:   initialNode,
+		Status: initialStatus,
 	})
 }
 
@@ -232,10 +330,10 @@ func tunSetExit(id, nodeName string) string {
 		return errorJSON(err)
 	}
 	tunLogf(sess.LogWriter(), "tun: set exit ok node=%s status=%s", selected, st)
-	return jsonString(map[string]any{
-		"ok":     true,
-		"node":   selected,
-		"status": string(st),
+	return jsonString(tunSetExitReply{
+		OK:     true,
+		Node:   selected,
+		Status: string(st),
 	})
 }
 
@@ -250,9 +348,9 @@ func tunSetRoutePolicy(id, policy string) string {
 	if err != nil {
 		return errorJSON(err)
 	}
-	return jsonString(map[string]any{
-		"ok":     true,
-		"policy": canonical,
+	return jsonString(tunSetRoutePolicyReply{
+		OK:     true,
+		Policy: canonical,
 	})
 }
 
@@ -283,6 +381,19 @@ func tunSetDefaultInterface(id string, ifIndex uint32) string {
 	return okJSON()
 }
 
+// tunNotifyNetworkChange notifies the running TUN engine of an underlying
+// physical network change (e.g. Android Wi-Fi <-> Cellular switch), refreshing
+// direct-host IPs, resetting pooled relay/node connections, and resetting the
+// active exit transport while preserving the selected exit node.
+func tunNotifyNetworkChange(id string) string {
+	sess := lookupTUN(id)
+	if sess == nil {
+		return errorJSON(errUnknownTUN)
+	}
+	sess.NotifyNetworkChange()
+	return okJSON()
+}
+
 // tunStatus returns a live JSON status snapshot for the running TUN engine.
 func tunStatus(id string) string {
 	sess := lookupTUN(id)
@@ -290,20 +401,20 @@ func tunStatus(id string) string {
 		return errorJSON(errUnknownTUN)
 	}
 	snap := sess.Status()
-	return jsonString(map[string]any{
-		"ok":     true,
-		"node":   snap.Node,
-		"status": string(snap.Status),
-		"policy": snap.Policy,
-		"stats": map[string]any{
-			"active_tcp":    snap.Stats.ActiveTCP,
-			"total_tcp":     snap.Stats.TotalTCP,
-			"active_udp":    snap.Stats.ActiveUDP,
-			"total_udp":     snap.Stats.TotalUDP,
-			"dns_queries":   snap.Stats.DNSQueries,
-			"fake_ip_alloc": snap.Stats.FakeIPAlloc,
-			"rx_bytes":      snap.Stats.RxBytes,
-			"tx_bytes":      snap.Stats.TxBytes,
+	return jsonString(tunStatusReply{
+		OK:     true,
+		Node:   snap.Node,
+		Status: string(snap.Status),
+		Policy: snap.Policy,
+		Stats: tunStatsReply{
+			ActiveTCP:   snap.Stats.ActiveTCP,
+			TotalTCP:    snap.Stats.TotalTCP,
+			ActiveUDP:   snap.Stats.ActiveUDP,
+			TotalUDP:    snap.Stats.TotalUDP,
+			DNSQueries:  snap.Stats.DNSQueries,
+			FakeIPAlloc: snap.Stats.FakeIPAlloc,
+			RxBytes:     snap.Stats.RxBytes,
+			TxBytes:     snap.Stats.TxBytes,
 		},
 	})
 }

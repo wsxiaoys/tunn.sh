@@ -531,7 +531,7 @@ class _EmptyLogState extends StatelessWidget {
             Text(
               enabled
                   ? 'Tunnel connection, hole-punch, and route upgrade events will appear here.'
-                  : 'Enable debug logging in Room info to capture tunnel diagnostics.',
+                  : 'Enable debug logging in Network diagnostics to capture tunnel diagnostics.',
               textAlign: TextAlign.center,
               style: theme.textTheme.bodySmall?.copyWith(color: muted),
             ),

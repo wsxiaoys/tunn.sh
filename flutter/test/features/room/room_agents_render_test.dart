@@ -105,6 +105,9 @@ void main() {
     await tester.pumpWidget(wrap(controller));
     await pumpBounded(tester);
 
+    await tester.tap(find.text('Agents'));
+    await pumpBounded(tester);
+
     final row = find.byKey(const ValueKey('room-agent-row:laptop:pane-1'));
     expect(row, findsOneWidget);
     expect(

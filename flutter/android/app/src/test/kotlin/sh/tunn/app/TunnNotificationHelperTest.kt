@@ -16,6 +16,9 @@ import org.mockito.ArgumentMatchers.anyString
 import org.mockito.Mockito.`when`
 import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.never
+import org.mockito.Mockito.times
+import org.mockito.Mockito.verify
 
 class TunnNotificationHelperTest {
 
@@ -301,5 +304,35 @@ class TunnNotificationHelperTest {
         // Missing NotificationManager service.
         `when`(context.getSystemService(Context.NOTIFICATION_SERVICE)).thenReturn(null)
         assertFalse(TunnNotificationHelper.isLiveSummaryShown(context))
+    }
+
+    @Test
+    fun showLiveSummaryNotificationSkipsNonOngoingWhenNotCurrentlyShown() {
+        val context = mock(Context::class.java)
+        val nm = mock(NotificationManager::class.java)
+        `when`(context.getSystemService(Context.NOTIFICATION_SERVICE)).thenReturn(nm)
+        `when`(nm.activeNotifications).thenReturn(emptyArray())
+
+        // Zero active agents (ongoing=false) with no existing live summary must
+        // return early without creating channels or posting an "All done" alert.
+        TunnNotificationHelper.showLiveSummaryNotification(
+            context = context,
+            working = 0,
+            blocked = 0,
+            error = 0,
+            done = 2,
+            isEnd = false,
+        )
+        TunnNotificationHelper.showLiveSummaryNotification(
+            context = context,
+            working = 0,
+            blocked = 0,
+            error = 0,
+            done = 0,
+            isEnd = true,
+        )
+
+        verify(nm, times(2)).activeNotifications
+        verify(context, never()).applicationContext
     }
 }

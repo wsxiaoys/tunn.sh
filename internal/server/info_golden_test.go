@@ -441,8 +441,8 @@ func TestRoomInfoGolden(t *testing.T) {
 		Devices: []store.Device{dev},
 		Nodes: []store.Node{
 			{Name: "build-box", Key: "k-build"},
-			{Name: "legacy-box", Key: "k-legacy", Note: "plain shell"},
-			{Name: "workstation-a", Key: "k-ws", Note: "primary dev box"},
+			{Name: "legacy-box", Key: "k-legacy"},
+			{Name: "workstation-a", Key: "k-ws"},
 		},
 	}
 	const wsSHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -453,6 +453,7 @@ func TestRoomInfoGolden(t *testing.T) {
 			Platform: "linux/amd64",
 			HostKey:  wsHostKey,
 			NAT:      stun.NATCone,
+			Note:     "primary dev box",
 			Shell:    "herdr",
 			Region:   "sjc",
 			Client: &proto.ClientBuild{
@@ -465,6 +466,7 @@ func TestRoomInfoGolden(t *testing.T) {
 			Name:     "legacy-box",
 			Key:      "k-legacy",
 			Platform: "darwin/arm64",
+			Note:     "plain shell",
 		},
 	}
 	fullBlobs := map[string]*proto.AgentsBlob{
@@ -504,13 +506,13 @@ func TestRoomInfoGolden(t *testing.T) {
 		ID:      "calm-otter-42",
 		Devices: []store.Device{dev},
 		Nodes: []store.Node{
-			{Name: "sandbox", Key: "k-sandbox", Note: "isolated runner", Restricted: true},
+			{Name: "sandbox", Key: "k-sandbox", Restricted: true},
 			{Name: "worker", Key: "k-worker"},
 		},
 	}
 	restrictedMe := store.LookupResult{Room: restrictedRoom, Device: &dev}
 	restrictedOnline := []mesh.NodeInfo{
-		{Name: "sandbox", Key: "k-sandbox", Platform: "linux/amd64"},
+		{Name: "sandbox", Key: "k-sandbox", Platform: "linux/amd64", Note: "isolated runner"},
 	}
 	restrictedWire, err := marshalInfoJSONWithAgents(restrictedRoom, restrictedMe, restrictedOnline, nil, nil)
 	if err != nil {
@@ -522,12 +524,14 @@ func TestRoomInfoGolden(t *testing.T) {
 		ID:      "calm-otter-42",
 		Devices: []store.Device{dev},
 		Nodes: []store.Node{
-			{Name: "sb-a1b2", Key: "k-sb", Note: "on-demand sandbox", Upstream: "now"},
+			{Name: "sb-a1b2", Key: "k-sb", Upstream: "now"},
 			{Name: "worker", Key: "k-worker"},
 		},
 	}
 	sleepingMe := store.LookupResult{Room: sleepingRoom, Device: &dev}
-	sleepingWire, err := marshalInfoJSONWithAgents(sleepingRoom, sleepingMe, nil, nil, func(m store.Node) bool {
+	sleepingWire, err := marshalInfoJSONWithState(sleepingRoom, sleepingMe, nil, nil, map[string]string{
+		"k-sb": "on-demand sandbox",
+	}, func(m store.Node) bool {
 		return m.Upstream == "now"
 	})
 	if err != nil {
@@ -575,7 +579,7 @@ func TestRoomInfoGolden(t *testing.T) {
 		ID:      "calm-otter-42",
 		Devices: []store.Device{dev},
 		Nodes: []store.Node{
-			{Name: "exit-box", Key: "k-exit", Note: "exit relay"},
+			{Name: "exit-box", Key: "k-exit"},
 			{Name: "worker", Key: "k-worker"},
 		},
 	}
@@ -585,6 +589,7 @@ func TestRoomInfoGolden(t *testing.T) {
 			Key:      "k-exit",
 			Platform: "linux/amd64",
 			NAT:      stun.NATCone,
+			Note:     "exit relay",
 			Kinds:    []string{proto.StreamRelay},
 		},
 		{

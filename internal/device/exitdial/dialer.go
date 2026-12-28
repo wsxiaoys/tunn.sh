@@ -42,8 +42,12 @@ type DialerConfig struct {
 	OnBypassIP           func(ip netip.Addr)
 	NewTransport         func(cfg relayssh.RelayClientConfig) link.RelayTransport
 	NodeDialTimeout      func() time.Duration
-	Log                  io.Writer
-	LogPrefix            string
+	// DegradedRelays optionally supplies a shared degraded-relay tracker so
+	// Dialer, exit.Client, and AutoMigrateOnConnected operate on one ledger.
+	// When nil, NewDialer constructs its own tracker.
+	DegradedRelays *DegradedRelayTracker
+	Log            io.Writer
+	LogPrefix      string
 }
 
 // Dialer implements NodeDialer, RawNodeDialer (for direct port-22 sshd
@@ -61,10 +65,14 @@ func NewDialer(cfg DialerConfig) *Dialer {
 	if cfg.User == "" {
 		cfg.User = "tunn"
 	}
+	degradedRelays := cfg.DegradedRelays
+	if degradedRelays == nil {
+		degradedRelays = NewDegradedRelayTracker(0)
+	}
 	return &Dialer{
 		cfg:            cfg,
 		degraded:       NewDegradedIPTracker(0),
-		degradedRelays: NewDegradedRelayTracker(0),
+		degradedRelays: degradedRelays,
 	}
 }
 
@@ -87,6 +95,15 @@ func (d *Dialer) MarkPeerRelayDegraded(node exit.ExitNode, relayName string) {
 	d.degradedRelays.Mark(node.Name, relayName)
 }
 
+// DegradedRelays returns the degraded-relay tracker used by this dialer so
+// callers (such as exit.ClientConfig.DegradedRelays) can share the same ledger.
+func (d *Dialer) DegradedRelays() *DegradedRelayTracker {
+	if d == nil {
+		return nil
+	}
+	return d.degradedRelays
+}
+
 // ExcludedPeerRelays returns the peer relay names currently marked degraded for
 // target.
 func (d *Dialer) ExcludedPeerRelays(target string) []string {
@@ -94,16 +111,6 @@ func (d *Dialer) ExcludedPeerRelays(target string) []string {
 		return nil
 	}
 	return d.degradedRelays.Excluded(target)
-}
-
-func mergeRelayExcludes(a, b []string) []string {
-	if len(a) == 0 && len(b) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(a)+len(b))
-	out = append(out, a...)
-	out = append(out, b...)
-	return out
 }
 
 func (d *Dialer) nodeDialTimeout() time.Duration {
@@ -245,64 +252,44 @@ func (d *Dialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (
 	return cl, release, nil
 }
 
+// ExitClientConfig builds a 3-mode exit.ClientConfig wired to this dialer's
+// transport builder, SSH signer, and shared degraded IP/relay trackers.
+func (d *Dialer) ExitClientConfig(logw io.Writer, onStatusChange func(exit.ExitNode, exit.Status)) exit.ClientConfig {
+	if logw == nil {
+		logw = d.cfg.Log
+	}
+	return NewExitClientConfig(ExitClientOptions{
+		BuildDialConfig: d.buildDialConfig,
+		SignerSource: func(context.Context) ([]ssh.Signer, func(), error) {
+			return []ssh.Signer{d.cfg.Signer}, nil, nil
+		},
+		Degraded:             d.degraded,
+		DegradedRelays:       d.degradedRelays,
+		ConfigureExitMigrate: d.cfg.ConfigureExitMigrate,
+		OnStatusChange:       onStatusChange,
+		Log:                  logw,
+		LogPrefix:            d.cfg.LogPrefix,
+	})
+}
+
 // DialExit establishes an authenticated QUIC exit session to node using the
 // in-process relay transport pool and the configured SSH signer.
 func (d *Dialer) DialExit(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
-	return d.dialExit(ctx, node, false, false)
+	return d.ExitClientConfig(nil, nil).Dial(ctx, node)
 }
 
 // DialExitDirect establishes an authenticated QUIC exit session to node over
 // direct candidates only (no external peer-relay), still honoring any active
 // DegradedIPTracker skip entry.
 func (d *Dialer) DialExitDirect(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
-	return d.dialExit(ctx, node, true, false)
+	return d.ExitClientConfig(nil, nil).DirectDial(ctx, node)
 }
 
 // DialExitPeerRelay establishes an authenticated QUIC exit session to node
 // exclusively via external peer-relay (skipping direct candidates and WAN
 // windows).
 func (d *Dialer) DialExitPeerRelay(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
-	return d.dialExit(ctx, node, false, true)
-}
-
-func (d *Dialer) dialExit(ctx context.Context, node exit.ExitNode, directOnly, peerRelayOnly bool) (exit.DialResult, error) {
-	signerSource := func(context.Context) ([]ssh.Signer, func(), error) {
-		return []ssh.Signer{d.cfg.Signer}, nil, nil
-	}
-	var onConnected func(ec *dial.ExitConn, sess *exit.Session) func()
-	if !peerRelayOnly {
-		onConnected = AutoMigrateOnConnected(AutoMigrateOptions{
-			Target:         node.Name,
-			Degraded:       d.degraded,
-			DegradedRelays: d.degradedRelays,
-			Configure:      d.cfg.ConfigureExitMigrate,
-			Log:            d.cfg.Log,
-			LogPrefix:      d.cfg.LogPrefix,
-		})
-	}
-	return DialExit(ctx, ExitDialConfig{
-		BuildDialConfig: func(ctx context.Context, target string) dial.Config {
-			dcfg := d.buildDialConfig(ctx, target)
-			if peerRelayOnly {
-				dcfg.PeerRelayOnly = true
-				dcfg.ExcludePeerRelays = mergeRelayExcludes(d.degradedRelays.Excluded(target), exit.ExcludePeerRelaysFromContext(ctx))
-			} else {
-				dcfg.DirectOnly = directOnly
-				if d.degraded != nil {
-					dcfg.SkipDirectIPs = d.degraded.SkippedIPs(target)
-				}
-				if !directOnly {
-					dcfg.ExcludePeerRelays = mergeRelayExcludes(d.degradedRelays.Excluded(target), exit.ExcludePeerRelaysFromContext(ctx))
-				}
-			}
-			return dcfg
-		},
-		SignerSource: signerSource,
-		OnConnected:  onConnected,
-		Degraded:     d.degraded,
-		Log:          d.cfg.Log,
-		LogPrefix:    d.cfg.LogPrefix,
-	}, node)
+	return d.ExitClientConfig(nil, nil).PeerRelayDial(ctx, node)
 }
 
 // DialSSHConn runs ssh.NewClientConn over conn with a real handshake deadline

@@ -5,26 +5,69 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/node"
+	"tunn.sh/internal/prefs"
 )
 
-// statusReport is the shared payload for `tunn status --json` and the device
-// runtime's `GET /v1/status`: the node daemon fields (embedded, so they keep
-// their top-level names and existing consumers keep working) plus the
-// caller-side device section.
+// roomRoles reports which room roles this machine's SSH public key holds on
+// the relay (from `ssh <relay> info --json`). Omitted when unavailable.
+type roomRoles struct {
+	Device bool `json:"device"`
+	Node   bool `json:"node"`
+}
+
+// statusReport is the shared payload for `tunn status --json` and the unified
+// daemon's `GET /v1/status`: the node daemon fields (embedded, so they keep
+// their top-level names and existing consumers keep working) plus top-level
+// unified daemon fields (`relay`, `panel_port`, `node_enabled`,
+// `device_enabled`, `room_roles`) and the caller-side `device` section.
 type statusReport struct {
 	node.DaemonStatus
-	Device deviceStatus `json:"device"`
+	PanelPort     int            `json:"panel_port,omitempty"`
+	NodeEnabled   bool           `json:"node_enabled"`
+	DeviceEnabled bool           `json:"device_enabled"`
+	RoomRoles     *roomRoles     `json:"room_roles,omitempty"`
+	NotesPath     string         `json:"notes_path,omitempty"`
+	Device        deviceStatus   `json:"device"`
+	Expose        []exposeStatus `json:"expose,omitempty"`
 }
 
 func buildStatusReport(dev deviceStatus) statusReport {
+	var notesPath string
+	if cfgDir := env.ConfigDir(); cfgDir != "" {
+		notesPath = filepath.Join(cfgDir, "NOTES.md")
+	}
+	st := node.Status(statusConfig())
+	p, _ := prefs.Load(env.DataDir())
+	if st.Relay == "" {
+		st.Relay = p.EffectiveRelay()
+	}
+	var exp []exposeStatus
+	if len(p.Expose) > 0 {
+		exp = make([]exposeStatus, 0, len(p.Expose))
+		for _, r := range p.Expose {
+			exp = append(exp, exposeStatus{
+				Name:         r.Name,
+				Target:       r.Target,
+				State:        exposeStateStopped,
+				PreserveHost: r.PreserveHost,
+				HasAuth:      r.Auth != "",
+			})
+		}
+	}
 	return statusReport{
-		DaemonStatus: node.Status(statusConfig()),
-		Device:       dev,
+		DaemonStatus:  st,
+		PanelPort:     p.EffectivePanelPort(),
+		NodeEnabled:   p.Node.Enabled || st.Running,
+		DeviceEnabled: p.Device.Enabled || dev.Running,
+		NotesPath:     notesPath,
+		Device:        dev,
+		Expose:        exp,
 	}
 }
 
@@ -32,14 +75,14 @@ func defaultLocalNodeName() string {
 	return strings.ToLower(strings.TrimSpace(node.Status(statusConfig()).Node))
 }
 
-// statusCmd implements `tunn status`: whether the local node daemon is running,
-// its pid, how it was installed (systemd / launchd / detached / none), the
-// paths to inspect, and the caller-side `tunn up` device state. When `tunn _up`
-// answers on its loopback listener, `tunn status --json` returns its
-// `GET /v1/status` body verbatim; otherwise statusReport is built locally with
-// the device half marked not running. It returns the exit code (0 node running,
-// 1 stopped or not installed), so a test can drive it without os.Exit, still
-// printing the status either way.
+// statusCmd implements `tunn status`: whether the local node/device daemon is
+// running, its pid, how it was installed (systemd / launchd / schtasks /
+// detached / none), the paths to inspect, and the caller-side device state.
+//
+// It prefers `GET /v1/status` over `$TUNN_STATE/daemon.sock` (which works even
+// under `--no-panel` or a custom `panel_port`), falls back to the loopback
+// panel listener (for foreground `tunn up -f`), and finally builds a local
+// read-only report from `daemon.json` + `prefs.json` when the daemon is stopped.
 func statusCmd(args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("status", usageStatus, stderr)
 	jsonOut := fs.Bool("json", false, "print the status as one JSON object")
@@ -51,7 +94,11 @@ func statusCmd(args []string, stdout, stderr io.Writer) int {
 		return exitUsage
 	}
 
-	if raw, ok := upFetchStatus(upListenAddr()); ok {
+	raw, ok := newDaemonClient(daemonSockPath()).fetchStatus()
+	if !ok {
+		raw, ok = appDeps.FetchUpStatus(upListenAddr())
+	}
+	if ok {
 		var rep statusReport
 		if err := json.Unmarshal(raw, &rep); err == nil {
 			if *jsonOut {
@@ -62,8 +109,9 @@ func statusCmd(args []string, stdout, stderr io.Writer) int {
 			} else {
 				writeStatus(stdout, rep.DaemonStatus)
 				writeDeviceStatus(stdout, rep.Device)
+				writeExposeStatus(stdout, rep.Expose)
 			}
-			if !rep.Running {
+			if !rep.Running && !rep.Device.Running && !hasLiveExpose(rep.Expose) {
 				return exitErr
 			}
 			return 0
@@ -79,8 +127,9 @@ func statusCmd(args []string, stdout, stderr io.Writer) int {
 	} else {
 		writeStatus(stdout, rep.DaemonStatus)
 		writeDeviceStatus(stdout, rep.Device)
+		writeExposeStatus(stdout, rep.Expose)
 	}
-	if !rep.Running {
+	if !rep.Running && !rep.Device.Running && !hasLiveExpose(rep.Expose) {
 		return exitErr
 	}
 	return 0
@@ -232,5 +281,35 @@ func statusConfig() node.Config {
 		StateDir: env.StateDir(),
 		DataDir:  env.DataDir(),
 		Log:      os.Stderr,
+	}
+}
+
+func hasLiveExpose(rules []exposeStatus) bool {
+	for _, r := range rules {
+		if r.State != "" && r.State != exposeStateStopped {
+			return true
+		}
+	}
+	return false
+}
+
+func writeExposeStatus(w io.Writer, rules []exposeStatus) {
+	if len(rules) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "tunn expose: %d route(s)\n", len(rules))
+	for _, r := range rules {
+		name := r.Name
+		if name == "" {
+			name = "default"
+		}
+		detail := r.State
+		if r.URL != "" {
+			detail = r.URL + " (" + r.State + ")"
+		}
+		if r.LastError != "" {
+			detail += " — " + r.LastError
+		}
+		fmt.Fprintf(w, "  %-10s %s -> %s\n", name+":", r.Target, detail)
 	}
 }

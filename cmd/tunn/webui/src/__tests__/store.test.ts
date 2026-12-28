@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { ExitStatus, StatusReport } from "../api";
-import { initialState, reducer } from "../store";
+import type { ExitStatus, PingResult, StatusReport } from "../api";
+import { MAX_LOG_LINES, initialState, reducer } from "../store";
 
 function makeExit(overrides: Partial<ExitStatus> = {}): ExitStatus {
   return {
@@ -23,19 +23,20 @@ function makeStatus(exit?: ExitStatus): StatusReport {
     pid: 4242,
     mode: "systemd",
     state_dir: "/home/alice/.local/state/tunn",
-    log_path: "/home/alice/.local/state/tunn/node.log",
+    log_path: "/home/alice/.local/state/tunn/daemon.log",
+    notes_path: "/home/alice/.config/tunn.sh/NOTES.md",
     binary: "/usr/local/bin/tunn",
-    state: "online",
-    node: "workstation",
-    room: "dev",
+    state: "connected",
+    node: "workstation-a",
+    room: "test-room",
     relay: "tunn.sh",
-    transport: "quic",
+    transport: ":22",
     device: {
       installed: true,
       running: true,
       mode: "systemd",
       listen: "127.0.0.1:22879",
-      log_path: "/home/alice/.local/state/tunn/up.log",
+      log_path: "/home/alice/.local/state/tunn/daemon.log",
       web_enabled: false,
       pac: "http://127.0.0.1:22879/proxy.pac",
       pac_state: "off",
@@ -123,5 +124,75 @@ describe("panel store reducer", () => {
       data: makeStatus(),
     });
     expect(state.exit.draftNode).toBe("beta");
+  });
+
+  it("tracks per-target ping cache, busy state, and errors", () => {
+    const sample: PingResult = {
+      target: "build-box",
+      verdict: "direct-wan",
+      routes: [
+        { route: "direct-wan", status: "ok", avg_ms: 14.2, min_ms: 12.1, p95_ms: 16.0 },
+      ],
+    };
+
+    let state = reducer(initialState, {
+      type: "PING_START",
+      target: "build-box.tunn",
+    });
+    expect(state.ping.busyTargets["build-box"]).toBe(true);
+
+    state = reducer(state, {
+      type: "PING_SUCCESS",
+      target: "build-box",
+      result: sample,
+    });
+    expect(state.ping.busyTargets["build-box"]).toBeUndefined();
+    expect(state.ping.results["build-box"]?.verdict).toBe("direct-wan");
+
+    state = reducer(state, {
+      type: "PING_ERROR",
+      target: "exit-box",
+      error: "Ping failed: offline",
+    });
+    expect(state.ping.errors["exit-box"]).toBe("Ping failed: offline");
+
+    state = reducer(state, {
+      type: "PING_CACHE_LOADED",
+      results: { "exit-box": { target: "exit-box", verdict: "relay", routes: [] } },
+    });
+    expect(state.ping.results["exit-box"]?.verdict).toBe("relay");
+    expect(state.ping.results["build-box"]?.verdict).toBe("direct-wan");
+  });
+
+  it("tracks nodeLogs independently from device logs", () => {
+    let state = reducer(initialState, { type: "NODE_LOGS_OPEN" });
+    state = reducer(state, { type: "NODE_LOGS_LINE", line: "[node] ready" });
+    expect(state.nodeLogs.streamState).toBe("live");
+    expect(state.nodeLogs.lines).toEqual(["[node] ready"]);
+    expect(state.logs.lines).toEqual([]);
+    state = reducer(state, { type: "NODE_LOGS_TOGGLE_AUTOSCROLL" });
+    expect(state.nodeLogs.autoScroll).toBe(false);
+    expect(state.logs.autoScroll).toBe(true);
+    state = reducer(state, { type: "NODE_LOGS_CLEAR" });
+    expect(state.nodeLogs.lines).toEqual([]);
+  });
+
+  it("caps logs.lines and nodeLogs.lines at MAX_LOG_LINES (1000)", () => {
+    expect(MAX_LOG_LINES).toBe(1000);
+    let state = reducer(initialState, { type: "LOGS_OPEN" });
+    state = reducer(state, { type: "NODE_LOGS_OPEN" });
+    for (let i = 0; i < MAX_LOG_LINES + 50; i++) {
+      state = reducer(state, { type: "LOGS_LINE", line: `dev-${i}` });
+      state = reducer(state, { type: "NODE_LOGS_LINE", line: `node-${i}` });
+    }
+    expect(state.logs.lines).toHaveLength(MAX_LOG_LINES);
+    expect(state.logs.lines[0]).toBe("dev-50");
+    expect(state.logs.lines[MAX_LOG_LINES - 1]).toBe(`dev-${MAX_LOG_LINES + 49}`);
+
+    expect(state.nodeLogs.lines).toHaveLength(MAX_LOG_LINES);
+    expect(state.nodeLogs.lines[0]).toBe("node-50");
+    expect(state.nodeLogs.lines[MAX_LOG_LINES - 1]).toBe(
+      `node-${MAX_LOG_LINES + 49}`,
+    );
   });
 });

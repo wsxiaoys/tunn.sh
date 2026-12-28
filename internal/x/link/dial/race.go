@@ -4,18 +4,114 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"sync"
 	"time"
 
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 )
 
+// stageTracker counts active probes launched within one race stage so a
+// head-start or hold window exits immediately once every launched probe in
+// that stage finishes.
+type stageTracker struct {
+	mu     sync.Mutex
+	active int
+	sealed bool
+	closed bool
+	done   chan struct{}
+}
+
+func newStageTracker() *stageTracker {
+	return &stageTracker{done: make(chan struct{})}
+}
+
+func (s *stageTracker) add() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.active++
+	s.mu.Unlock()
+}
+
+func (s *stageTracker) tryAdd() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.active++
+	return true
+}
+
+func (s *stageTracker) finish() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.active--
+	if s.sealed && s.active <= 0 && !s.closed {
+		s.closed = true
+		close(s.done)
+	}
+	s.mu.Unlock()
+}
+
+func (s *stageTracker) seal() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.sealed = true
+	if s.active <= 0 && !s.closed {
+		s.closed = true
+		close(s.done)
+	}
+	s.mu.Unlock()
+}
+
+// sleepStage waits up to d, returning true early if stageDone closes (all
+// probes in the stage finished) and false if ctx is canceled first.
+func sleepStage(ctx context.Context, d time.Duration, stageDone <-chan struct{}) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if stageDone != nil {
+		select {
+		case <-stageDone:
+			return true
+		default:
+		}
+	}
+	if d <= 0 {
+		return true
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-stageDone:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
 // race dials the candidates in parallel and, after each stage's window with no
 // winner, escalates: LAN head start → WAN punch window → in-room peer-relay
 // window → relay fallback. The first path to become ready wins and every other
 // attempt is closed.
 func (r *runner) race(ctx context.Context, p peer) (*winner, error) {
-	w, _, err := r.runRace(ctx, p, raceOpts{allowRelay: true, allowPeerRelay: true})
+	w, _, err := r.runRace(ctx, p, raceOpts{
+		allowRelay:             true,
+		allowPeerRelay:         true,
+		peerRelaySignalTimeout: r.peerRelayWindow(),
+	})
 	return w, err
 }
 
@@ -206,11 +302,15 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	wanUsable := !opts.peerRelayOnly && p.wan && len(wanPunch) > 0
 	wantWan := !opts.peerRelayOnly && (wanUsable || len(wanDirect) > 0)
 	wantReversePunch := !opts.peerRelayOnly && (r.srflx != nil || r.srflx6 != nil) && punchCh != nil && tlsx != nil
-	wantCarry := wantWan || wantReversePunch
+	peerRelay := opts.allowPeerRelay && r.peerRelayEnabled()
+	wantDirectCarry := wantWan || wantReversePunch
+	wantCarry := wantDirectCarry || peerRelay
 
 	var (
-		dt      *directTracker
-		handoff bool
+		dt       *directTracker
+		prCtx    context.Context
+		prCancel context.CancelFunc
+		handoff  bool
 	)
 	if opts.relayFirst {
 		dt = newDirectTracker(r.sessionCtx(ctx), r.carryoverTimeout(), wantCarry)
@@ -219,6 +319,9 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 				dt.cancel()
 			}
 		}()
+		if peerRelay {
+			prCtx, prCancel = context.WithCancel(dt.ctx)
+		}
 	}
 
 	ch := make(chan *winner, 8)
@@ -229,22 +332,36 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	}
 	run.allowRelay = opts.allowRelay
 	run.acceptDirect = opts.acceptDirect
-	run.skipPeerRelay = opts.skipPeerRelay
-	run.skipPeerRelays = opts.skipPeerRelays
+	run.onPeerRelayRejected = opts.onPeerRelayRejected
+	run.skipPeerRelays = normalizePeerRelaySet(opts.skipPeerRelays)
+	run.allowBlindPeerRelaySRFLX = opts.peerRelayOnly
 	run.lossyNotify = make(chan struct{}, 1)
+
+	lanStage := newStageTracker()
+	wanStage := newStageTracker()
+	var directStage *stageTracker
+	if opts.deferPeerRelayForDirect {
+		directStage = newStageTracker()
+		run.deferPeerRelay = true
+		run.directStageDone = directStage.done
+		run.peerRelayNotify = make(chan struct{}, 1)
+	}
+
 	launched := newLaunchedSet()
 	if skipDirect.IsValid() {
 		launched.mark(skipDirect)
 	}
 
 	for _, c := range launched.filter(orderCandidates(lan)) {
-		r.launchProbeOpts(raceCtx, c, "direct", ch, token, tlsx, r.lanDialTimeout(), false, cnt, run)
+		r.launchProbeOpts(raceCtx, c, "direct", ch, token, tlsx, r.lanDialTimeout(), false, cnt, run, lanStage, directStage)
 	}
+	lanStage.seal()
 
-	if dt != nil && wantWan {
+	if dt != nil && (wantWan || peerRelay) {
 		// Hold one count until the escalation goroutine has either launched
-		// Track B (wanPunch) or exited without launching it, so dt.done and
-		// dt.carry close strictly after every active direct track finishes.
+		// Track B (wanPunch) / Track C (peer-relay carryover) or exited without
+		// launching them, so dt.done and dt.carry close strictly after every
+		// active carryover track finishes.
 		dt.tryAdd()
 	}
 
@@ -270,18 +387,18 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 		} else {
 			r.spray(raceCtx, wanDirect, token, r.wanWindow())
 			if len(fresh) > 0 {
-				r.launchWANDirect(raceCtx, fresh, ch, token, tlsx, cnt, run)
+				r.launchWANDirect(raceCtx, fresh, ch, token, tlsx, cnt, run, wanStage, directStage)
 			}
 		}
 	}
 
 	// Dynamically dial peer-reflexive (prflx) addresses observed from incoming
 	// node PunchPings that were not already launched as static candidates. In
-	// Relay-First mode with wantCarry (either static WAN candidates or a caller
-	// srflx that can draw a reverse punch from a symmetric node), watchPunch
-	// stays active for directCtx (including carryover) until directCtx or
-	// dt.done closes.
-	if dt != nil && wantCarry && punchCh != nil {
+	// Relay-First mode with wantDirectCarry (either static WAN candidates or a
+	// caller srflx that can draw a reverse punch from a symmetric node),
+	// watchPunch stays active for directCtx (including carryover) until
+	// directCtx or dt.done closes.
+	if dt != nil && wantDirectCarry && punchCh != nil {
 		reserve := func() (func(), bool) {
 			if !dt.tryAdd() {
 				return nil, false
@@ -319,7 +436,19 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 					return false
 				}
 				r.dbg("prflx punch from %s -> dialing (%s)", ap, kind)
-				r.launchProbeOpts(raceCtx, cand, kind, ch, token, tlsx, candidateDialTimeout, false, cnt, run)
+				var prflxStages []*stageTracker
+				if wanStage.tryAdd() {
+					prflxStages = append(prflxStages, wanStage)
+				}
+				if directStage.tryAdd() {
+					prflxStages = append(prflxStages, directStage)
+				}
+				// launchProbeOpts calls add() on each stage; release our reservation
+				// right after launchProbeOpts records its own count.
+				r.launchProbeOpts(raceCtx, cand, kind, ch, token, tlsx, candidateDialTimeout, false, cnt, run, prflxStages...)
+				for _, st := range prflxStages {
+					st.finish()
+				}
 				return true
 			}
 			// Drain any prflx PunchPings already buffered during learnNoEarly
@@ -361,68 +490,72 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	// already in hand (PRD #351 P3). Snapshot the caller's candidates on the
 	// race goroutine so the signaling never reads runner state a later
 	// reconnect might mutate.
-	peerRelay := opts.allowPeerRelay && r.peerRelayEnabled()
 	var (
-		prCh       chan peerRelayResp
-		prResignal func(context.Context) <-chan peerRelayResp
+		prStream   *peerRelayStream
+		prResignal func(context.Context) *peerRelayStream
 	)
 	if peerRelay {
 		prCands := r.callerCandidates(r.srflx, r.srflx6)
 		prExclude := run.excludedPeerRelays()
-		prCh = make(chan peerRelayResp, 1)
-		go r.signalPeerRelay(raceCtx, prCh, prCands, prExclude)
+		streamCtx := raceCtx
+		if opts.relayFirst && prCtx != nil {
+			streamCtx = prCtx
+		}
+		prStream = r.startPeerRelayStream(streamCtx, prCands, prExclude)
 		if r.exitMode {
-			prResignal = func(c context.Context) <-chan peerRelayResp {
-				ch := make(chan peerRelayResp, 1)
-				go r.signalPeerRelay(c, ch, prCands, prExclude)
-				return ch
+			prResignal = func(c context.Context) *peerRelayStream {
+				return r.startPeerRelayStream(c, prCands, prExclude)
 			}
 		}
 		if opts.eagerPeerRelay {
-			// Central-relay background upgrade probe: the session already rides
-			// the central relay, so start the peer-relay stage alongside direct
-			// instead of holding it behind wanWindow. Otherwise a slow-but-
-			// reachable direct-wan leg wins inside wanWindow, is rejected by
-			// acceptUpgrade, and starves a fast peer relay indefinitely.
+			// Central-relay background upgrade probe and DialExitQUIC:
+			// start consuming streamed peer-relay/AMP offers immediately at t=0
+			// instead of holding Geneve bind + QUIC behind headStart + wanWindow.
 			cnt.launch()
 			go func() {
 				defer cnt.finish()
-				r.peerRelayStage(raceCtx, prCh, prResignal, ch, cnt, run)
+				r.peerRelayStage(raceCtx, prStream, prResignal, opts.peerRelaySignalTimeout, false, ch, cnt, run)
 			}()
 		}
 	}
 
 	go func() {
-		if dt != nil && wantWan {
+		if dt != nil && (wantWan || peerRelay) {
 			defer dt.finish()
 		}
 		// Give the LAN candidates a head start only when one of them is on the
-		// caller's own link (see lanLocal). The probes were launched above
-		// either way, so a routed VLAN/VPN candidate can still win the race;
-		// waiting on a private address we cannot reach would just tax every
-		// remote dial before WAN punching / the relay can begin.
+		// caller's own link (see lanLocal). Exit immediately if all launched LAN
+		// probes fail before headStart elapses.
 		if lanLocal {
-			if !sleepCtx(raceCtx, r.headStart()) {
+			if !sleepStage(raceCtx, r.headStart(), lanStage.done) {
+				wanStage.seal()
+				directStage.seal()
 				return
 			}
 			if run.chosen.Load() != nil {
+				wanStage.seal()
+				directStage.seal()
 				return
 			}
 		}
 		if opts.relayFirst {
-			r.escalateRelayFirst(raceCtx, dt, wanUsable, wanPunch, launched, peerRelay, prCh, ch, token, tlsx, cnt, run)
+			wanStage.seal()
+			directStage.seal()
+			r.escalateRelayFirst(raceCtx, dt, wanUsable, wanPunch, launched, peerRelay, prCtx, prCancel, prStream, opts.peerRelaySignalTimeout, ch, token, tlsx, cnt, run)
 			return
 		}
 		if wanUsable {
 			fresh := launched.filter(orderCandidates(wanPunch))
 			r.spray(raceCtx, wanPunch, token, r.wanWindow())
 			for _, c := range fresh {
-				r.launchProbe(raceCtx, c, "direct-wan", ch, token, tlsx, cnt, run)
+				r.launchProbeStages(raceCtx, c, "direct-wan", ch, token, tlsx, cnt, run, wanStage, directStage)
 			}
 		}
+		wanStage.seal()
+		directStage.seal()
 		if !opts.fastRelay {
 			if wantWan {
-				if !sleepCtx(raceCtx, r.wanWindow()) {
+				if !sleepStage(raceCtx, r.wanWindow(), wanStage.done) {
 					return
 				}
 				if run.chosen.Load() != nil {
@@ -430,10 +563,10 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 				}
 			}
 			if peerRelay && !opts.eagerPeerRelay {
-				// The signaling was fired above; hold the stage open for the rest
-				// of the window so a peer relay gets its chance after LAN/WAN (and
-				// before the central relay starts when allowRelay is true).
-				r.peerRelayStage(raceCtx, prCh, prResignal, ch, cnt, run)
+				// The signaling stream was fired above; dial offers as they arrive
+				// and (when allowRelay is true) hold the peer-relay window before
+				// starting the central relay.
+				r.peerRelayStage(raceCtx, prStream, prResignal, opts.peerRelaySignalTimeout, opts.allowRelay, ch, cnt, run)
 				if run.chosen.Load() != nil {
 					return
 				}
@@ -456,28 +589,35 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 			}
 		}
 		run.abortLosers(w)
-		if dt != nil && wantCarry && (w.kind == "relay" || w.kind == "peer-relay") {
-			// Keep the in-flight direct track (and/or reverse-punch prflx
-			// watcher) alive for the carryover swap: a peer relay can be
-			// upgraded straight to a settled direct-wan path without waiting
-			// out the upgrade loop, exactly like the relay.
-			// Retain a dedicated ref on run.carryBundle for dt so a concurrent
-			// redialWithReason closing r.bundle cannot tear down carryBundle
-			// while carryover tracks are still running, and deliverDirectWinner
-			// retains run.carryBundle directly (never a newer redial's bundle).
-			b := run.carryBundle
-			if qp, ok := w.rw.(*quicPipe); ok {
-				qp.ownBundle(b.retain())
+		if dt != nil && (w.kind == "relay" || w.kind == "peer-relay") {
+			if w.kind == "peer-relay" && prCancel != nil {
+				prCancel()
 			}
-			if b != nil {
-				b.retain()
-				dt.setOnDone(func() {
-					r.detachBundleIf(b).close()
-					b.close()
-				})
+			keepCarry := (w.kind == "relay" && wantCarry) || (w.kind == "peer-relay" && wantDirectCarry)
+			if keepCarry {
+				// Keep the in-flight carryover tracks alive: on central relay,
+				// both Track B (direct-wan / reverse punch) and Track C
+				// (peer-relay/AMP) can carry over; on peer-relay, Track B
+				// continues so direct-wan can still upgrade seamlessly.
+				b := run.carryBundle
+				if qp, ok := w.rw.(*quicPipe); ok {
+					qp.ownBundle(b.retain())
+				}
+				if b != nil {
+					b.retain()
+					dt.setOnDone(func() {
+						r.detachBundleIf(b).close()
+						b.close()
+					})
+				}
+				handoff = true
+				return w, dt.carry, nil
 			}
-			handoff = true
-			return w, dt.carry, nil
+			// No carryover needed, but retain carryBundle on a winning
+			// peer-relay quicPipe before dt cancels.
+			if qp, ok := w.rw.(*quicPipe); ok && run.carryBundle != nil {
+				qp.ownBundle(run.carryBundle.retain())
+			}
 		}
 		return w, nil, nil
 	}
@@ -486,18 +626,43 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 		lossyTimerC    <-chan time.Time
 		stopLossyTimer func() bool
 		lossyNotify    <-chan struct{} = run.lossyNotify
+
+		prHoldTimerC    <-chan time.Time
+		stopPRHoldTimer func() bool
+		prNotify        <-chan struct{} = run.peerRelayNotify
+		prDirectDone    <-chan struct{}
 	)
 	defer func() {
 		if stopLossyTimer != nil {
 			stopLossyTimer()
 		}
+		if stopPRHoldTimer != nil {
+			stopPRHoldTimer()
+		}
 	}()
+
+	promoteDeferredPR := func() (*winner, <-chan *winner, error, bool) {
+		select {
+		case w := <-ch:
+			w, carry, err := settleWinner(w)
+			return w, carry, err, true
+		default:
+		}
+		if w := run.takeDeferredPeerRelay(); w != nil {
+			w, carry, err := settleWinner(w)
+			return w, carry, err, true
+		}
+		return nil, nil, nil, false
+	}
 
 	adoptFallbackOrErr := func() (*winner, <-chan *winner, error) {
 		select {
 		case w := <-ch:
 			return settleWinner(w)
 		default:
+		}
+		if w := run.takeDeferredPeerRelay(); w != nil {
+			return settleWinner(w)
 		}
 		if w := run.takeLossyFallback(); w != nil {
 			r.dbg("race: adopting lossy %s fallback (lost=%d)", w.kind, w.handshakeLost)
@@ -521,6 +686,30 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 		select {
 		case w := <-ch:
 			return settleWinner(w)
+		case <-prNotify:
+			// A completed peer-relay/AMP winner arrived while direct candidates
+			// are still actively in flight: hold it briefly so a fast direct
+			// candidate can win, but promote immediately when all direct probes
+			// finish or the brief hold expires.
+			prNotify = nil
+			prDirectDone = run.directStageDone
+			hold := min(max(r.headStart(), r.wanWindow()), defaultExitPeerRelayDirectHold)
+			prHoldTimerC, stopPRHoldTimer = r.clockTimer(hold)
+		case <-prDirectDone:
+			prDirectDone = nil
+			prHoldTimerC = nil
+			if stopPRHoldTimer != nil {
+				stopPRHoldTimer()
+			}
+			if w, carry, err, ok := promoteDeferredPR(); ok {
+				return w, carry, err
+			}
+		case <-prHoldTimerC:
+			prDirectDone = nil
+			prHoldTimerC = nil
+			if w, carry, err, ok := promoteDeferredPR(); ok {
+				return w, carry, err
+			}
 		case <-lossyNotify:
 			// First lossy QUIC winner arrived: hold it as a fallback and arm a
 			// bounded grace window so clean in-flight candidates and/or relay
@@ -534,6 +723,9 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 				return settleWinner(w)
 			default:
 			}
+			if w := run.takeDeferredPeerRelay(); w != nil {
+				return settleWinner(w)
+			}
 			if w := run.takeLossyFallback(); w != nil {
 				r.dbg("race: adopting lossy %s fallback after grace window (lost=%d)", w.kind, w.handshakeLost)
 				return settleWinner(w)
@@ -541,9 +733,9 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 		case <-cnt.done:
 			if dt != nil && wantCarry {
 				// All LAN + relay attempts finished without a clean winner.
-				// While Track B (direct-wan) is still running, wait for it to
-				// either win on ch, finish on dt.done, or expire the lossy
-				// grace window before declaring no path.
+				// While carryover tracks (direct-wan / peer-relay) are still
+				// running, wait for them to either win on ch, finish on
+				// dt.done, or expire the lossy grace window before declaring no path.
 				for {
 					select {
 					case w := <-ch:
@@ -750,16 +942,17 @@ func (r *runner) startRelayTransport(ch chan<- *winner, cnt *counter, run *raceR
 
 // claimWinner offers a completed winner w to the race.
 //
-// A clean winner (w.handshakeLost == 0) atomically claims run.chosen and is
-// pushed onto ch immediately with zero added latency.
+// A non-lossy winner (!w.isHandshakeLossy(), i.e. w.handshakeLost < minHandshakeLossDegraded)
+// atomically claims run.chosen and is pushed onto ch immediately with zero added latency.
 //
-// A lossy QUIC winner (w.handshakeLost > 0) does NOT claim run.chosen so that
+// A lossy QUIC winner (w.isHandshakeLossy(), i.e. w.handshakeLost >= minHandshakeLossDegraded)
+// does NOT claim run.chosen so that
 // clean in-flight candidates and relay escalation continue unobstructed; when
 // run.lossyNotify is non-nil and no fallback is held yet, w is stored as
 // run.lossyFallback and lossyNotify is signaled. Returns true iff run now owns
 // w (caller must close w on false).
 func (run *raceRun) claimWinner(a *attempt, w *winner, ch chan<- *winner) bool {
-	if w.handshakeLost > 0 {
+	if w.isHandshakeLossy() {
 		run.mu.Lock()
 		if run.aborted || run.chosen.Load() != nil || run.lossyNotify == nil || run.lossyFallback != nil {
 			run.mu.Unlock()
@@ -776,6 +969,33 @@ func (run *raceRun) claimWinner(a *attempt, w *winner, ch chan<- *winner) bool {
 		}
 		return true
 	}
+	if run.deferPeerRelay && w.kind == "peer-relay" {
+		directStillActive := false
+		if run.directStageDone != nil {
+			select {
+			case <-run.directStageDone:
+			default:
+				directStillActive = true
+			}
+		}
+		if directStillActive {
+			run.mu.Lock()
+			if run.aborted || run.chosen.Load() != nil || run.peerRelayNotify == nil || run.deferredPeerRelay != nil {
+				run.mu.Unlock()
+				return false
+			}
+			run.deferredPeerRelay = w
+			if a != nil {
+				a.w.Store(w)
+			}
+			run.mu.Unlock()
+			select {
+			case run.peerRelayNotify <- struct{}{}:
+			default:
+			}
+			return true
+		}
+	}
 	run.mu.Lock()
 	if run.aborted || !run.chosen.CompareAndSwap(nil, w) {
 		run.mu.Unlock()
@@ -790,6 +1010,22 @@ func (run *raceRun) claimWinner(a *attempt, w *winner, ch chan<- *winner) bool {
 	}
 	run.mu.Unlock()
 	return true
+}
+
+// takeDeferredPeerRelay atomically promotes a held peer-relay winner to
+// run.chosen when no direct winner claimed the race.
+func (run *raceRun) takeDeferredPeerRelay() *winner {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.deferredPeerRelay == nil || run.aborted {
+		return nil
+	}
+	if !run.chosen.CompareAndSwap(nil, run.deferredPeerRelay) {
+		return nil
+	}
+	w := run.deferredPeerRelay
+	run.deferredPeerRelay = nil
+	return w
 }
 
 // takeLossyFallback atomically promotes run.lossyFallback to run.chosen when
@@ -832,6 +1068,11 @@ func (run *raceRun) abortLosers(chosen *winner) {
 		prevLossy.close()
 	}
 	run.lossyFallback = nil
+	prevDeferred := run.deferredPeerRelay
+	if prevDeferred != nil && prevDeferred != chosen {
+		prevDeferred.close()
+	}
+	run.deferredPeerRelay = nil
 	for _, a := range run.attempts {
 		if w := a.w.Load(); w != nil && w == chosen {
 			continue
@@ -840,7 +1081,7 @@ func (run *raceRun) abortLosers(chosen *winner) {
 		if c := a.quic.Load(); c != nil {
 			_ = c.CloseWithError(0, "")
 		}
-		if w := a.w.Load(); w != nil && w != prevLossy {
+		if w := a.w.Load(); w != nil && w != prevLossy && w != prevDeferred {
 			w.close()
 		}
 	}

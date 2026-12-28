@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/app/app_resume_coordinator.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -264,7 +266,7 @@ void main() {
 
         await tester.tap(tabButton);
         await tester.pumpAndSettle();
-        await tester.tap(find.byKey(terminalTabSelectorGroupNewTabKey('api')));
+        await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
         await tester.pumpAndSettle();
         final shellChip = find.byKey(terminalNewTabHarnessKey(''));
         await tester.ensureVisible(shellChip);

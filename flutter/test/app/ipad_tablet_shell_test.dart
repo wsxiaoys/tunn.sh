@@ -3,7 +3,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/app/shell_bottom_nav_bar.dart';
 import 'package:tunn_app/app/wide_workspace_sidebar.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
@@ -967,7 +966,7 @@ void main() {
         terminalRepository: FakeTerminalRepository.immediate(ws.auxSession),
         workspaceController: ws.workspace,
         themeController: themeController,
-        deps: AppShellDeps(liveActivityController: liveActivityController),
+        liveActivityController: liveActivityController,
       );
       await tester.tap(find.byKey(const ValueKey('wide-node-row-mac-studio')));
       await settleAppShell(tester, frames: 15);
@@ -1029,6 +1028,42 @@ void main() {
   );
 
   testWidgets(
+    'iPad sidebar Web action opens the room Web hub in a right drawer that closes from its header',
+    (tester) async {
+      useIosPlatform();
+      tester.view.physicalSize = ipadLandscape;
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final roomController = await readyRoomController(info: sampleRoom);
+      addTearDown(roomController.dispose);
+      final ws = makeWorkspace();
+      addTearDown(ws.workspace.dispose);
+      final themeController = await ipadThemeController();
+
+      await mountAppShell(
+        tester,
+        roomController: roomController,
+        terminalRepository: FakeTerminalRepository.immediate(ws.auxSession),
+        workspaceController: ws.workspace,
+        themeController: themeController,
+      );
+
+      await tester.tap(find.byKey(const ValueKey('wide-sidebar-web-hub')));
+      await settleAppShell(tester, frames: 25);
+      expect(find.byKey(const ValueKey('wide-web-hub-drawer')), findsOneWidget);
+      expect(find.byKey(kAdaptiveRightDrawerSurfaceKey), findsOneWidget);
+      expect(find.byKey(const ValueKey('room-web-hub-view')), findsOneWidget);
+      expect(find.byType(BottomSheet), findsNothing);
+
+      await tester.tap(find.byKey(const ValueKey('wide-web-hub-drawer-close')));
+      await settleAppShell(tester, frames: 25);
+      expect(find.byKey(const ValueKey('wide-web-hub-drawer')), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
     'iPad Inbox drawer tapping a sleeping-node reminder closes the drawer and opens its terminal',
     (tester) async {
       useIosPlatform();
@@ -1074,7 +1109,7 @@ void main() {
         terminalRepository: FakeTerminalRepository.immediate(ws.auxSession),
         workspaceController: ws.workspace,
         themeController: themeController,
-        deps: AppShellDeps(inboxRepository: inboxRepo),
+        inboxRepository: inboxRepo,
       );
 
       await tester.tap(find.byKey(const ValueKey('wide-sidebar-inbox-entry')));

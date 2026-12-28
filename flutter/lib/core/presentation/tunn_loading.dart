@@ -213,29 +213,3 @@ class TunnSurfaceOverlay extends StatelessWidget {
   }
 }
 
-/// Wrapper for floating/non-blocking banners (such as the terminal reconnecting
-/// banner) that automatically suppresses itself whenever [suppressed] is true
-/// or another modal route (such as a bottom sheet or dialog) covers the
-/// enclosing route.
-///
-/// This prevents a background page's spinner from remaining visible above a
-/// modal sheet that is displaying its own loading indicator.
-class TunnTransientBanner extends StatelessWidget {
-  const TunnTransientBanner({
-    required this.child,
-    this.suppressed = false,
-    super.key,
-  });
-
-  final Widget child;
-  final bool suppressed;
-
-  @override
-  Widget build(BuildContext context) {
-    final routeIsCurrent = ModalRoute.of(context)?.isCurrent ?? true;
-    if (suppressed || !routeIsCurrent) {
-      return const SizedBox.shrink();
-    }
-    return child;
-  }
-}

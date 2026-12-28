@@ -6,11 +6,21 @@ import 'package:tunn_app/features/room/data/native_room_management_service.dart'
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/domain/room_management.dart';
-import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 import '../../../support/room_doubles.dart';
 
 final DateTime _now = DateTime.utc(2026, 12, 20, 12);
+
+const RoomIdentity _testIdentity = RoomIdentity(
+  publicKeyOpenSsh: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey',
+  privateKeyPem: '-----BEGIN OPENSSH PRIVATE KEY-----\nTEST\n-----END OPENSSH PRIVATE KEY-----',
+  fingerprintSha256: 'SHA256:self',
+);
+
+const RelayConfig _testRelay = RelayConfig(
+  host: 'relay.test',
+  hostKey: 'ssh-ed25519 AAAA pin',
+);
 
 String _okEnvelope(Map<String, Object?> stdoutJson) =>
     jsonEncode({'ok': true, 'stdout': jsonEncode(stdoutJson)});
@@ -18,36 +28,13 @@ String _okEnvelope(Map<String, Object?> stdoutJson) =>
 String _errEnvelope(String message) =>
     jsonEncode({'ok': false, 'error': message});
 
-Future<({RoomController controller, InMemoryRoomRepository repo})>
-_makeReadyRoom({
-  String roomId = 'calm-otter-42',
-  List<RoomNode> nodes = const <RoomNode>[],
-  List<RoomDevice> devices = const <RoomDevice>[],
-}) async {
-  final repo = InMemoryRoomRepository(
-    paired: true,
-    relay: const RelayConfig(
-      host: 'relay.test',
-      hostKey: 'ssh-ed25519 AAAA pin',
-    ),
-  );
-  final client = FakeRoomClient(
-    info: RoomInfo(
-      room: roomId,
-      self: 'phone-1',
-      nodes: nodes,
-      devices: devices,
-    ),
-  );
-  final controller = RoomController(repo, client);
-  await controller.init();
-  return (controller: controller, repo: repo);
-}
-
 void main() {
   group('NativeRoomManagementService', () {
     test('sends exact control-plane commands and passes relay/identity args', () async {
-      final setup = await _makeReadyRoom(
+      final repo = InMemoryRoomRepository(paired: true, relay: _testRelay);
+      final room = RoomInfo(
+        room: 'calm-otter-42',
+        self: 'phone-1',
         nodes: const [
           RoomNode(name: 'workstation-a', status: NodeStatus.online),
         ],
@@ -56,15 +43,13 @@ void main() {
             name: 'phone-1',
             fingerprint: 'SHA256:self',
             isSelf: true,
-            addedAt: DateTime.utc(2026, 12, 1),
+            addedAt: DateTime.utc(2026, 12),
           ),
         ],
       );
-      addTearDown(setup.controller.dispose);
 
       final commands = <String>[];
       final relays = <String>[];
-      final users = <String>[];
       final hostKeys = <String>[];
       final responses = <String>[
         _okEnvelope({'room': 'new-room-99', 'self': 'phone-1', 'rev': 1}),
@@ -114,8 +99,6 @@ void main() {
         _okEnvelope({'secret': 'sec-dev-2', 'state': 'canceled'}),
         _okEnvelope({'name': 'workstation-a', 'restricted': true}),
         _okEnvelope({'name': 'workstation-a', 'restricted': false}),
-        _okEnvelope({'name': 'workstation-a', 'note': ''}),
-        _okEnvelope({'name': 'workstation-a', 'note': 'primary dev box'}),
         _okEnvelope({'name': 'workstation-b'}),
         _okEnvelope({'revoked': 'workstation-b'}),
         _okEnvelope({
@@ -131,25 +114,26 @@ void main() {
 
       var idx = 0;
       final service = NativeRoomManagementService(
-        roomController: setup.controller,
-        repository: setup.repo,
+        readRoom: () => room,
+        readIdentity: () => _testIdentity,
+        readRelay: () => _testRelay,
+        repository: repo,
         clock: () => _now,
         invoke: ({
           required relay,
-          required user,
           required keyPem,
           required relayHostKey,
           required cmd,
         }) async {
           relays.add(relay);
-          users.add(user);
           hostKeys.add(relayHostKey);
           commands.add(cmd);
           return responses[idx++];
         },
       );
 
-      // listNodes / listDevices read from RoomController and never run a command.
+      // listNodes / listDevices read from domain provider and never run a command.
+      expect(service.roomId, 'calm-otter-42');
       expect((await service.listNodes()).map((n) => n.name), ['workstation-a']);
       expect((await service.listDevices()).map((d) => d.name), ['phone-1']);
       expect(commands, isEmpty);
@@ -167,14 +151,14 @@ void main() {
         'ssh tunn.sh connect --code K7QW2-9XM4T | sh',
       );
       expect(nodeInvite1.expiresAt, DateTime.utc(2026, 12, 20, 12, 10));
-      expect(setup.repo.activeInvite, nodeInvite1);
+      expect(repo.activeInvite, nodeInvite1);
 
       final waitingStatus = await service.pollInviteStatus('sec-node-1');
       expect(waitingStatus.state, InviteState.waiting);
-      expect(setup.repo.activeInvite, nodeInvite1);
+      expect(repo.activeInvite, nodeInvite1);
 
       await service.approveInvite(name: '', restricted: true);
-      expect(setup.repo.activeInvite, isNull);
+      expect(repo.activeInvite, isNull);
 
       // second node invite + approve with name
       await service.startInvite(InviteKind.node);
@@ -187,18 +171,16 @@ void main() {
       expect(devInvite1.code, isEmpty);
       expect(devInvite1.commandOrLink, 'https://app.tunn.sh/#t=dev-token-1');
       await service.denyInvite();
-      expect(setup.repo.activeInvite, isNull);
+      expect(repo.activeInvite, isNull);
 
       // device invite + cancel
       await service.startInvite(InviteKind.device);
       await service.cancelInvite();
-      expect(setup.repo.activeInvite, isNull);
+      expect(repo.activeInvite, isNull);
 
       // node edits & revoke
       await service.setNodeRestricted('workstation-a', true);
       await service.setNodeRestricted('workstation-a', false);
-      await service.editNodeNote(name: 'workstation-a', note: '');
-      await service.editNodeNote(name: 'workstation-a', note: 'primary dev box');
       await service.renameNode(
         oldName: 'workstation-a',
         newName: 'workstation-b',
@@ -219,9 +201,9 @@ void main() {
 
       // close room wipes local cache/paired/invite
       await service.closeRoom('calm-otter-42');
-      expect(setup.repo.cachedRoom, isNull);
-      expect(setup.repo.paired, isFalse);
-      expect(setup.repo.activeInvite, isNull);
+      expect(repo.cachedRoom, isNull);
+      expect(repo.paired, isFalse);
+      expect(repo.activeInvite, isNull);
 
       expect(commands, [
         'room create --json',
@@ -236,8 +218,6 @@ void main() {
         'invite cancel sec-dev-2 --json',
         'node edit workstation-a --restricted=true --json',
         'node edit workstation-a --restricted=false --json',
-        'node edit workstation-a --note "" --json',
-        'node edit workstation-a --note "primary dev box" --json',
         'node edit workstation-a --name workstation-b --json',
         'node revoke workstation-b --json',
         'device add --key "ssh-ed25519 AAAA… comment" --name laptop --json',
@@ -246,22 +226,72 @@ void main() {
         'room close --confirm calm-otter-42 --json',
       ]);
       expect(relays.every((r) => r == 'relay.test:22'), isTrue);
-      expect(users.every((u) => u == 'tunn.sh'), isTrue);
       expect(hostKeys.every((k) => k == 'ssh-ed25519 AAAA pin'), isTrue);
     });
 
-    test('parses all invite status states and clears persisted invite on terminal states', () async {
-      final setup = await _makeReadyRoom();
-      addTearDown(setup.controller.dispose);
-
-      late Map<String, Object?> nextReply;
+    test('fails cleanly when identity is missing or relay is invalid and handles null room', () async {
+      final repo = InMemoryRoomRepository(paired: true, relay: _testRelay);
+      RoomIdentity? currentIdentity;
+      var currentRelay = _testRelay;
       final service = NativeRoomManagementService(
-        roomController: setup.controller,
-        repository: setup.repo,
+        readRoom: () => null,
+        readIdentity: () => currentIdentity,
+        readRelay: () => currentRelay,
+        repository: repo,
         clock: () => _now,
         invoke: ({
           required relay,
-          required user,
+          required keyPem,
+          required relayHostKey,
+          required cmd,
+        }) async => fail('should not invoke when identity/relay is invalid'),
+      );
+
+      expect(service.roomId, '');
+      expect(await service.listNodes(), isEmpty);
+      expect(await service.listDevices(), isEmpty);
+
+      await expectLater(
+        service.createRoom,
+        throwsA(
+          isA<AppFailure>().having(
+            (e) => e.message,
+            'message',
+            'Room identity is not ready.',
+          ),
+        ),
+      );
+
+      currentIdentity = _testIdentity;
+      currentRelay = const RelayConfig(host: '');
+      await expectLater(
+        service.createRoom,
+        throwsA(
+          isA<AppFailure>().having(
+            (e) => e.message,
+            'message',
+            'Invalid relay configuration.',
+          ),
+        ),
+      );
+    });
+
+    test('parses all invite status states and clears persisted invite on terminal states', () async {
+      final repo = InMemoryRoomRepository(paired: true, relay: _testRelay);
+
+      late Map<String, Object?> nextReply;
+      final service = NativeRoomManagementService(
+        readRoom: () => const RoomInfo(
+          room: 'calm-otter-42',
+          self: 'phone-1',
+          nodes: [],
+        ),
+        readIdentity: () => _testIdentity,
+        readRelay: () => _testRelay,
+        repository: repo,
+        clock: () => _now,
+        invoke: ({
+          required relay,
           required keyPem,
           required relayHostKey,
           required cmd,
@@ -277,7 +307,7 @@ void main() {
       );
 
       // pending with claim
-      setup.repo.activeInvite = active;
+      repo.activeInvite = active;
       nextReply = {
         'secret': 'sec-1',
         'kind': 'node',
@@ -289,10 +319,10 @@ void main() {
       expect(pending.state, InviteState.pending);
       expect(pending.claim?.fingerprint, 'SHA256:claimfp');
       expect(pending.claim?.label, 'gpu-box');
-      expect(setup.repo.activeInvite, isNotNull);
+      expect(repo.activeInvite, isNotNull);
 
       for (final terminal in ['approved', 'denied', 'canceled', 'expired']) {
-        setup.repo.activeInvite = active;
+        repo.activeInvite = active;
         nextReply = {
           'secret': 'sec-1',
           'kind': 'node',
@@ -304,22 +334,26 @@ void main() {
         if (terminal == 'approved') {
           expect(status.name, 'gpu-box');
         }
-        expect(setup.repo.activeInvite, isNull);
+        expect(repo.activeInvite, isNull);
       }
     });
 
     test('surfaces ok:false and malformed replies as AppFailure', () async {
-      final setup = await _makeReadyRoom();
-      addTearDown(setup.controller.dispose);
+      final repo = InMemoryRoomRepository(paired: true, relay: _testRelay);
 
       String? reply;
       final service = NativeRoomManagementService(
-        roomController: setup.controller,
-        repository: setup.repo,
+        readRoom: () => const RoomInfo(
+          room: 'calm-otter-42',
+          self: 'phone-1',
+          nodes: [],
+        ),
+        readIdentity: () => _testIdentity,
+        readRelay: () => _testRelay,
+        repository: repo,
         clock: () => _now,
         invoke: ({
           required relay,
-          required user,
           required keyPem,
           required relayHostKey,
           required cmd,
@@ -364,17 +398,21 @@ void main() {
     });
 
     test('addSshKey omits --name when the optional device name is blank', () async {
-      final setup = await _makeReadyRoom();
-      addTearDown(setup.controller.dispose);
+      final repo = InMemoryRoomRepository(paired: true, relay: _testRelay);
 
       final commands = <String>[];
       final service = NativeRoomManagementService(
-        roomController: setup.controller,
-        repository: setup.repo,
+        readRoom: () => const RoomInfo(
+          room: 'calm-otter-42',
+          self: 'phone-1',
+          nodes: [],
+        ),
+        readIdentity: () => _testIdentity,
+        readRelay: () => _testRelay,
+        repository: repo,
         clock: () => _now,
         invoke: ({
           required relay,
-          required user,
           required keyPem,
           required relayHostKey,
           required cmd,
@@ -398,17 +436,21 @@ void main() {
     });
 
     test('persists active invite and restores or clears expired invite', () async {
-      final setup = await _makeReadyRoom();
-      addTearDown(setup.controller.dispose);
+      final repo = InMemoryRoomRepository(paired: true, relay: _testRelay);
 
       final now = _now;
       final service1 = NativeRoomManagementService(
-        roomController: setup.controller,
-        repository: setup.repo,
+        readRoom: () => const RoomInfo(
+          room: 'calm-otter-42',
+          self: 'phone-1',
+          nodes: [],
+        ),
+        readIdentity: () => _testIdentity,
+        readRelay: () => _testRelay,
+        repository: repo,
         clock: () => now,
         invoke: ({
           required relay,
-          required user,
           required keyPem,
           required relayHostKey,
           required cmd,
@@ -422,12 +464,14 @@ void main() {
       );
 
       final created = await service1.startInvite(InviteKind.node);
-      expect(setup.repo.activeInvite, created);
+      expect(repo.activeInvite, created);
 
       // New service instance before expiry restores it.
       final service2 = NativeRoomManagementService(
-        roomController: setup.controller,
-        repository: setup.repo,
+        readRoom: () => null,
+        readIdentity: () => _testIdentity,
+        readRelay: () => _testRelay,
+        repository: repo,
         clock: () => now.add(const Duration(minutes: 2)),
       );
       final restored = await service2.restoreActiveInvite();
@@ -435,12 +479,14 @@ void main() {
 
       // After expiry, restoreActiveInvite returns null and clears persisted invite.
       final service3 = NativeRoomManagementService(
-        roomController: setup.controller,
-        repository: setup.repo,
+        readRoom: () => null,
+        readIdentity: () => _testIdentity,
+        readRelay: () => _testRelay,
+        repository: repo,
         clock: () => now.add(const Duration(minutes: 5)),
       );
       expect(await service3.restoreActiveInvite(), isNull);
-      expect(setup.repo.activeInvite, isNull);
+      expect(repo.activeInvite, isNull);
     });
   });
 }

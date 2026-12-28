@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
+import 'package:tunn_app/core/paths/posix_paths.dart';
 
 /// The three views of the files panel.
 enum TerminalFilesTab { browse, changes, docs }

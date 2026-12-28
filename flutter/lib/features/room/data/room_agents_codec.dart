@@ -9,7 +9,7 @@ import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 
 export 'package:tunn_app/features/room/domain/room_agents_decoder.dart'
-    show RoomAgentsDecoder, parseEd25519HostKey;
+    show RoomAgentsDecoder, RoomInfoAgentsDecoding, parseEd25519HostKey;
 
 TunnDialBackend? _cachedDefaultBackend;
 bool _defaultBackendLoaded = false;

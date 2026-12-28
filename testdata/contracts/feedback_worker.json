@@ -1,0 +1,160 @@
+{
+  "version": 1,
+  "contract": "feedback_worker",
+  "endpoint_path": "/feedback",
+  "method": "POST",
+  "content_type": "multipart/form-data",
+  "multipart_fields": [
+    "message",
+    "contact",
+    "meta",
+    "screenshot",
+    "log"
+  ],
+  "meta_keys": [
+    "platform",
+    "appVersion",
+    "buildNumber",
+    "osVersion",
+    "deviceModel",
+    "diagnostics",
+    "dialProbeRounds"
+  ],
+  "limits": {
+    "max_message_length": 4000,
+    "max_contact_length": 200,
+    "max_meta_length": 131072,
+    "max_screenshot_count": 4,
+    "max_screenshot_bytes": 2097152,
+    "max_total_screenshot_bytes": 6291456,
+    "max_log_bytes": 1048576,
+    "max_request_bytes": 8388608
+  },
+  "allowed_screenshot_mimes": {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp"
+  },
+  "allowed_log_mimes": [
+    "",
+    "text/plain",
+    "application/octet-stream"
+  ],
+  "responses": {
+    "ok": {
+      "status": 200,
+      "wire": {
+        "ok": true
+      }
+    },
+    "errors": [
+      {
+        "name": "bad_request",
+        "status": 400,
+        "wire": {
+          "error": "message or screenshot is required"
+        }
+      },
+      {
+        "name": "screenshot_too_large",
+        "status": 413,
+        "wire": {
+          "error": "screenshot exceeds 2 MiB limit"
+        }
+      },
+      {
+        "name": "rate_limited",
+        "status": 429,
+        "wire": {
+          "error": "too many feedback submissions; please try again in a minute"
+        }
+      },
+      {
+        "name": "upstream_failed",
+        "status": 502,
+        "wire": {
+          "error": "failed to deliver feedback"
+        }
+      },
+      {
+        "name": "not_configured",
+        "status": 503,
+        "wire": {
+          "error": "feedback endpoint not configured"
+        }
+      }
+    ]
+  },
+  "empty_dial_probe_cases": [
+    {
+      "name": "structured_zero_rounds_dropped",
+      "description": "Structured meta.dialProbeRounds == 0 without attachments is silently dropped with 200 regardless of message text",
+      "message": "[dial-probe] 0 node(s), 0 round(s) (custom copy)",
+      "meta": {
+        "platform": "android",
+        "dialProbeRounds": 0
+      },
+      "has_screenshot": false,
+      "has_log": false,
+      "expect_forwarded": false
+    },
+    {
+      "name": "structured_zero_rounds_with_log_forwarded",
+      "description": "Structured meta.dialProbeRounds == 0 with a non-empty debug log still forwards to Discord",
+      "message": "[dial-probe] 0 node(s), 0 round(s)",
+      "meta": {
+        "platform": "android",
+        "dialProbeRounds": 0
+      },
+      "has_screenshot": false,
+      "has_log": true,
+      "expect_forwarded": true
+    },
+    {
+      "name": "structured_zero_rounds_with_screenshot_forwarded",
+      "description": "Structured meta.dialProbeRounds == 0 with a screenshot still forwards to Discord",
+      "message": "[dial-probe] 0 node(s), 0 round(s)",
+      "meta": {
+        "platform": "android",
+        "dialProbeRounds": 0
+      },
+      "has_screenshot": true,
+      "has_log": false,
+      "expect_forwarded": true
+    },
+    {
+      "name": "structured_nonzero_rounds_forwarded",
+      "description": "Structured meta.dialProbeRounds > 0 forwards even if message text resembles the legacy string",
+      "message": "[dial-probe] 0 node(s), 0 round(s)",
+      "meta": {
+        "platform": "ios",
+        "dialProbeRounds": 1
+      },
+      "has_screenshot": false,
+      "has_log": false,
+      "expect_forwarded": true
+    },
+    {
+      "name": "legacy_message_without_meta_dropped",
+      "description": "Legacy mobile binaries predating meta.dialProbeRounds still drop exact 0-node/0-round message when no files are attached",
+      "message": "[dial-probe] 0 node(s), 0 round(s)",
+      "meta": {
+        "platform": "android"
+      },
+      "has_screenshot": false,
+      "has_log": false,
+      "expect_forwarded": false
+    },
+    {
+      "name": "ordinary_feedback_forwarded",
+      "description": "Ordinary user feedback without dialProbeRounds forwards normally",
+      "message": "Terminal scroll jumped after reconnect",
+      "meta": {
+        "platform": "ios"
+      },
+      "has_screenshot": false,
+      "has_log": false,
+      "expect_forwarded": true
+    }
+  ]
+}

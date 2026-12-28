@@ -2,12 +2,15 @@ package mesh
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,6 +19,7 @@ import (
 	"tunn.sh/internal/interedge"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
+	"tunn.sh/internal/testport"
 )
 
 // slowLink returns the address of a TCP proxy in front of upstream that delays
@@ -91,24 +95,45 @@ type spliceEdge struct {
 
 func (f *redisFleet) spliceEdge(t *testing.T, id string) spliceEdge {
 	t.Helper()
-	addr := freeLoopback(t)
-	m := f.edgeAt(t, id, addr)
-	l, err := interedge.Listen(addr, id, m.ServeSplice)
-	if err != nil {
-		t.Fatal(err)
+	var (
+		edge atomic.Pointer[Mesh]
+		l    *interedge.Listener
+		addr string
+		err  error
+	)
+	for range 8 {
+		addr = freeLoopback(t)
+		l, err = interedge.Listen(addr, id, func(s *yamux.Stream, from string) {
+			m := edge.Load()
+			if m == nil {
+				s.Close()
+				return
+			}
+			m.ServeSplice(s, from)
+		})
+		if err == nil {
+			break
+		}
+		if !isAddrInUseErr(err) {
+			t.Fatal(err)
+		}
 	}
+	if err != nil {
+		t.Fatalf("interedge.Listen(%s): %v", addr, err)
+	}
+	m := f.edgeAt(t, id, addr)
+	edge.Store(m)
 	t.Cleanup(func() { l.Close() })
 	return spliceEdge{m: m, l: l, addr: addr}
 }
 
+func isAddrInUseErr(err error) bool {
+	return testport.IsAddrInUse(err)
+}
+
 func freeLoopback(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	return ln.Addr().String()
+	return testport.FreeTCPAddr(t)
 }
 
 // tcpPair is a connected loopback TCP pair: a real half-closable caller.
@@ -182,7 +207,7 @@ func TestSpliceRelaysWithHalfClose(t *testing.T) {
 	if err != nil || tg.node != nil {
 		t.Fatalf("resolve on a: %+v, %v; want a remote target", tg, err)
 	}
-	st, err := a.m.Open(tg, proto.StreamSSH)
+	st, err := a.m.Open(context.Background(), tg, proto.StreamSSH)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +257,7 @@ func TestSpliceLocalFastPathHasNoHop(t *testing.T) {
 	if err != nil || tg.node == nil {
 		t.Fatalf("resolve on a: %+v, %v; want local", tg, err)
 	}
-	st, err := a.m.Open(tg, proto.StreamSSH)
+	st, err := a.m.Open(context.Background(), tg, proto.StreamSSH)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +288,7 @@ func TestSpliceStaleLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	tg.lease = &staleB
-	st, err := a.m.Open(tg, proto.StreamSSH)
+	st, err := a.m.Open(context.Background(), tg, proto.StreamSSH)
 	if err != nil {
 		t.Fatalf("open with a stale lease: %v; want the retry to reach c", err)
 	}
@@ -282,7 +307,7 @@ func TestSpliceStaleLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.m.Open(tg, proto.StreamSSH); !errors.Is(err, ErrOffline) {
+	if _, err := a.m.Open(context.Background(), tg, proto.StreamSSH); !errors.Is(err, ErrOffline) {
 		t.Fatalf("open with a lease b does not hold: %v; want ErrOffline", err)
 	}
 	if b.l.Streams() != 2 {
@@ -300,7 +325,7 @@ func TestSpliceStaleLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.m.Open(tg, proto.StreamSSH); !errors.Is(err, ErrOffline) {
+	if _, err := a.m.Open(context.Background(), tg, proto.StreamSSH); !errors.Is(err, ErrOffline) {
 		t.Fatalf("open on an unreachable edge: %v; want ErrOffline", err)
 	}
 }
@@ -325,7 +350,7 @@ func TestSpliceRecheckRevalidatesRevision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := a.m.Open(tg, proto.StreamSSH) // warms both caches with ops
+	st, err := a.m.Open(context.Background(), tg, proto.StreamSSH) // warms both caches with ops
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -354,7 +379,7 @@ func TestSpliceRecheckRevalidatesRevision(t *testing.T) {
 	}
 	// b's live cache still lists the caller, so the splice is granted: the
 	// re-check reads its own RAM, with no Redis round trip.
-	st, err = a.m.Open(tg, proto.StreamSSH)
+	st, err = a.m.Open(context.Background(), tg, proto.StreamSSH)
 	if err != nil {
 		t.Fatalf("splice before the revocation event reached b: %v; want it granted from b's RAM cache", err)
 	}
@@ -368,7 +393,7 @@ func TestSpliceRecheckRevalidatesRevision(t *testing.T) {
 		cached, _, _ := b.m.Store.Room(f.room)
 		return !hasMember(cached, ops)
 	})
-	if _, err := a.m.Open(tg, proto.StreamSSH); !errors.Is(err, ErrDenied) {
+	if _, err := a.m.Open(context.Background(), tg, proto.StreamSSH); !errors.Is(err, ErrDenied) {
 		t.Fatalf("splice for a removed caller after its revocation event: %v; want ErrDenied from b's re-check", err)
 	}
 }
@@ -453,7 +478,7 @@ func TestLiveStreamsCountsSplicedSessionOnBothEdges(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		st, err := a.m.Open(tg, proto.StreamSSH)
+		st, err := a.m.Open(context.Background(), tg, proto.StreamSSH)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -559,12 +584,12 @@ func TestOpenWithPayloadSavesSpliceRoundTrip(t *testing.T) {
 	tg.lease = &l
 	// Warm the inter-edge session (dial + hello) outside the measurement, so the
 	// timing is the splice's own round trip and not the first-connect handshake.
-	if _, err := a.m.peers.Session(l.EdgeAddr); err != nil {
+	if _, err := a.m.peers.Session(context.Background(), l.EdgeAddr); err != nil {
 		t.Fatalf("warm inter-edge session: %v", err)
 	}
 
 	start := time.Now()
-	st, err := a.m.OpenWithPayload(tg, proto.StreamPunch, []byte("punchreq\n"))
+	st, err := a.m.OpenWithPayload(context.Background(), tg, proto.StreamPunch, []byte("punchreq\n"))
 	if err != nil {
 		t.Fatalf("open with payload: %v", err)
 	}
@@ -620,7 +645,7 @@ func TestOpenWithPayloadReplaysOnStaleLease(t *testing.T) {
 	}
 	tg.lease = &stale
 
-	st, err := a.m.OpenWithPayload(tg, proto.StreamPunch, []byte("replay\n"))
+	st, err := a.m.OpenWithPayload(context.Background(), tg, proto.StreamPunch, []byte("replay\n"))
 	if err != nil {
 		t.Fatalf("open with payload on a stale lease: %v", err)
 	}
@@ -712,15 +737,15 @@ func TestTargetMetadataLocalAndRemote(t *testing.T) {
 	}
 }
 
-// Per-node concurrent data stream cap (MaxNodeDataStreams = 16):
-//   - 16 concurrent StreamSSH / StreamSSHResume streams succeed; the 17th fails
+// Per-node concurrent data stream cap (MaxNodeDataStreams = 48):
+//   - 48 concurrent StreamSSH / StreamSSHResume streams succeed; the 49th fails
 //     with ErrTooManyStreams.
 //   - Half-close (Close on the underlying stream) does not release the slot
 //     until abort tears the stream down.
 //   - Stream.Close() and Stream.Relay() teardown both release slots, with or
 //     without rate shaping enabled.
 //   - Signaling and diagnostic streams (StreamPunch, StreamRelay, StreamDiag)
-//     are neither capped nor rate-shaped even when all 16 data slots are full
+//     are neither capped nor rate-shaped even when all 48 data slots are full
 //     and the node's rate bucket is empty.
 func TestNodeDataStreamCapAndExemptions(t *testing.T) {
 	t.Parallel()
@@ -775,7 +800,7 @@ func TestNodeDataStreamCapAndExemptions(t *testing.T) {
 				if i%2 == 1 {
 					kind = proto.StreamSSHResume
 				}
-				s, err := m.Open(tg, kind)
+				s, err := m.Open(context.Background(), tg, kind)
 				if err != nil {
 					t.Fatalf("open data stream %d (%s): %v", i, kind, err)
 				}
@@ -789,10 +814,10 @@ func TestNodeDataStreamCapAndExemptions(t *testing.T) {
 				}
 			}()
 
-			// 17th data stream (both SSH and SSHResume) must fail with ErrTooManyStreams.
+			// (MaxNodeDataStreams+1)th data stream (both SSH and SSHResume) must fail with ErrTooManyStreams.
 			for _, kind := range []string{proto.StreamSSH, proto.StreamSSHResume} {
-				if _, err := m.Open(tg, kind); !errors.Is(err, ErrTooManyStreams) {
-					t.Fatalf("17th %s open: %v; want ErrTooManyStreams", kind, err)
+				if _, err := m.Open(context.Background(), tg, kind); !errors.Is(err, ErrTooManyStreams) {
+					t.Fatalf("%dth %s open: %v; want ErrTooManyStreams", MaxNodeDataStreams+1, kind, err)
 				}
 			}
 
@@ -809,7 +834,7 @@ func TestNodeDataStreamCapAndExemptions(t *testing.T) {
 			const probeSize = 32_000 // > 4× burst; would take >300ms if shaped
 			for _, kind := range []string{proto.StreamPunch, proto.StreamRelay, proto.StreamDiag} {
 				start := time.Now()
-				s, err := m.Open(tg, kind)
+				s, err := m.Open(context.Background(), tg, kind)
 				if err != nil {
 					t.Fatalf("open %s at cap: %v; want success", kind, err)
 				}
@@ -831,7 +856,7 @@ func TestNodeDataStreamCapAndExemptions(t *testing.T) {
 			if err := streams[0].st.Close(); err != nil {
 				t.Fatalf("half-close: %v", err)
 			}
-			if _, err := m.Open(tg, proto.StreamSSH); !errors.Is(err, ErrTooManyStreams) {
+			if _, err := m.Open(context.Background(), tg, proto.StreamSSH); !errors.Is(err, ErrTooManyStreams) {
 				t.Fatalf("open after half-close: %v; want ErrTooManyStreams", err)
 			}
 
@@ -840,12 +865,12 @@ func TestNodeDataStreamCapAndExemptions(t *testing.T) {
 			streams[0].Close()
 			streams[0].Close()
 			streams[0] = nil
-			replacement, err := m.Open(tg, proto.StreamSSH)
+			replacement, err := m.Open(context.Background(), tg, proto.StreamSSH)
 			if err != nil {
 				t.Fatalf("open after Stream.Close: %v", err)
 			}
 			streams[0] = replacement
-			if _, err := m.Open(tg, proto.StreamSSH); !errors.Is(err, ErrTooManyStreams) {
+			if _, err := m.Open(context.Background(), tg, proto.StreamSSH); !errors.Is(err, ErrTooManyStreams) {
 				t.Fatalf("open after double Close + replacement: %v; want ErrTooManyStreams", err)
 			}
 
@@ -861,7 +886,7 @@ func TestNodeDataStreamCapAndExemptions(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("relay did not finish")
 			}
-			s, err := m.Open(tg, proto.StreamSSHResume)
+			s, err := m.Open(context.Background(), tg, proto.StreamSSHResume)
 			if err != nil {
 				t.Fatalf("open after Stream.Relay teardown: %v", err)
 			}
@@ -893,7 +918,7 @@ func TestSpliceTooManyStreamsPropagatesWithoutEvictingLease(t *testing.T) {
 
 	streams := make([]*Stream, MaxNodeDataStreams)
 	for i := range streams {
-		s, err := a.m.Open(tg, proto.StreamSSH)
+		s, err := a.m.Open(context.Background(), tg, proto.StreamSSH)
 		if err != nil {
 			t.Fatalf("spliced open %d: %v", i, err)
 		}
@@ -907,8 +932,8 @@ func TestSpliceTooManyStreamsPropagatesWithoutEvictingLease(t *testing.T) {
 		}
 	}()
 
-	if _, err := a.m.Open(tg, proto.StreamSSH); !errors.Is(err, ErrTooManyStreams) {
-		t.Fatalf("17th spliced open: %v; want ErrTooManyStreams", err)
+	if _, err := a.m.Open(context.Background(), tg, proto.StreamSSH); !errors.Is(err, ErrTooManyStreams) {
+		t.Fatalf("%dth spliced open: %v; want ErrTooManyStreams", MaxNodeDataStreams+1, err)
 	}
 	// The lease must still be known to edge a and intact in Redis.
 	if on := a.m.Online(f.room); len(on) != 1 || on[0].Name != "gpu" {
@@ -922,11 +947,454 @@ func TestSpliceTooManyStreamsPropagatesWithoutEvictingLease(t *testing.T) {
 	streams[0].Close()
 	streams[0] = nil
 	waitFor(t, "slot released on b", func() bool {
-		s, err := a.m.Open(tg, proto.StreamSSH)
+		s, err := a.m.Open(context.Background(), tg, proto.StreamSSH)
 		if err != nil {
 			return false
 		}
 		streams[0] = s
 		return true
 	})
+}
+
+// A node advertising StreamPunch without StreamRelay (matching --peer-relay=false)
+// still accepts StreamRelay streams (for Role "target" signaling) on both local
+// and cross-edge splices while Node.Serves(StreamRelay) and Target.Serves(StreamRelay)
+// remain false. A legacy node advertising only StreamSSH still fails fast with
+// ErrUnsupported / interedge.ResultUnsupported.
+func TestStreamRelayAllowedWithStreamPunchOnly(t *testing.T) {
+	t.Parallel()
+	f := newRedisFleet(t)
+	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
+
+	noRelayKey, legacyKey := newKey(t), newKey(t)
+	if _, err := b.m.AddNode(f.room, noRelayKey, "gpu"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.m.AddNode(f.room, legacyKey, "legacy"); err != nil {
+		t.Fatal(err)
+	}
+
+	noRelayNode := connectHello(t, b.m, noRelayKey, proto.Msg{
+		Type:     proto.TypeHello,
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH, proto.StreamPunch, proto.StreamDiag},
+	})
+	legacyNode := connectHello(t, b.m, legacyKey, proto.Msg{
+		Type:     proto.TypeHello,
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH},
+	})
+	waitFor(t, "both leases on b", func() bool {
+		l1, ok1 := leaseOf(t, b.m, noRelayKey)
+		l2, ok2 := leaseOf(t, b.m, legacyKey)
+		return ok1 && l1.EdgeID == "b" && ok2 && l2.EdgeID == "b"
+	})
+	waitFor(t, "a sees both nodes", func() bool { return len(a.m.Online(f.room)) == 2 })
+
+	nodeStreams(noRelayNode, func(kind string, st net.Conn) {
+		line, err := bufio.NewReader(st).ReadString('\n')
+		if err != nil {
+			st.Close()
+			return
+		}
+		fmt.Fprintf(st, "%s|%s", kind, line)
+		st.Close()
+	})
+	nodeStreams(legacyNode, func(_ string, st net.Conn) {
+		st.Close()
+	})
+
+	// Local --peer-relay=false target: Serves(StreamRelay) stays false,
+	// yet OpenWithPayload(StreamRelay) succeeds.
+	localTG, err := b.m.Resolve(f.admin, "gpu.tunn")
+	if err != nil || localTG.node == nil {
+		t.Fatalf("local resolve gpu: %+v, %v", localTG, err)
+	}
+	if localTG.Serves(proto.StreamRelay) || localTG.node.Serves(proto.StreamRelay) {
+		t.Fatalf("Serves(StreamRelay) = true on punch-only node; want false")
+	}
+	st, err := b.m.OpenWithPayload(context.Background(), localTG, proto.StreamRelay, []byte("local-target\n"))
+	if err != nil {
+		t.Fatalf("local OpenWithPayload(StreamRelay): %v", err)
+	}
+	out, err := io.ReadAll(st)
+	st.Close()
+	if err != nil || string(out) != "relay|local-target\n" {
+		t.Fatalf("local StreamRelay reply = %q, %v; want %q", out, err, "relay|local-target\n")
+	}
+
+	// Cross-edge --peer-relay=false target: Serves(StreamRelay) stays false,
+	// spliceCheck returns ResultOK, and OpenWithPayload(StreamRelay) succeeds.
+	remoteTG, err := a.m.Resolve(f.admin, "gpu.tunn")
+	if err != nil || remoteTG.node != nil {
+		t.Fatalf("remote resolve gpu: %+v, %v", remoteTG, err)
+	}
+	if remoteTG.Serves(proto.StreamRelay) {
+		t.Fatalf("remote Target.Serves(StreamRelay) = true; want false")
+	}
+	if _, _, res := b.m.spliceCheck(interedge.Open{
+		Room:   f.room,
+		Target: noRelayKey,
+		Kind:   proto.StreamRelay,
+		Caller: f.admin,
+	}); res != interedge.ResultOK {
+		t.Fatalf("spliceCheck(StreamRelay) on punch-only node = %q; want %q", res, interedge.ResultOK)
+	}
+	st, err = a.m.OpenWithPayload(context.Background(), remoteTG, proto.StreamRelay, []byte("remote-target\n"))
+	if err != nil {
+		t.Fatalf("remote OpenWithPayload(StreamRelay): %v", err)
+	}
+	out, err = io.ReadAll(st)
+	st.Close()
+	if err != nil || string(out) != "relay|remote-target\n" {
+		t.Fatalf("remote StreamRelay reply = %q, %v; want %q", out, err, "relay|remote-target\n")
+	}
+
+	// Legacy node advertising only StreamSSH: rejected on local open, remote open,
+	// and direct inter-edge spliceCheck.
+	localLegacy, err := b.m.Resolve(f.admin, "legacy.tunn")
+	if err != nil {
+		t.Fatalf("local resolve legacy: %v", err)
+	}
+	if _, err := b.m.OpenWithPayload(context.Background(), localLegacy, proto.StreamRelay, []byte("x\n")); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("local OpenWithPayload(StreamRelay) on ssh-only node = %v; want ErrUnsupported", err)
+	}
+	remoteLegacy, err := a.m.Resolve(f.admin, "legacy.tunn")
+	if err != nil {
+		t.Fatalf("remote resolve legacy: %v", err)
+	}
+	if _, err := a.m.OpenWithPayload(context.Background(), remoteLegacy, proto.StreamRelay, []byte("x\n")); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("remote OpenWithPayload(StreamRelay) on ssh-only node = %v; want ErrUnsupported", err)
+	}
+	if _, _, res := b.m.spliceCheck(interedge.Open{
+		Room:   f.room,
+		Target: legacyKey,
+		Kind:   proto.StreamRelay,
+		Caller: f.admin,
+	}); res != interedge.ResultUnsupported {
+		t.Fatalf("spliceCheck(StreamRelay) on ssh-only node = %q; want %q", res, interedge.ResultUnsupported)
+	}
+}
+
+// A per-stream deadline expiry or caller cancellation on one inter-edge splice
+// must only abort that single stream and NEVER close the shared inter-edge
+// yamux session: concurrent cross-edge streams stay alive and subsequent opens
+// reuse the same pooled session.
+func TestSpliceTimeoutDoesNotKillSharedSession(t *testing.T) {
+	f := newRedisFleet(t)
+	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
+	key1, key2 := newKey(t), newKey(t)
+	if _, err := b.m.AddNode(f.room, key1, "healthy"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.m.AddNode(f.room, key2, "stalled"); err != nil {
+		t.Fatal(err)
+	}
+	n1 := connectLeased(t, b.m, key1)
+	n2 := connectLeased(t, b.m, key2)
+
+	// Healthy node echoes lines back.
+	nodeStreams(n1, func(_ string, st net.Conn) {
+		_, _ = io.Copy(st, st)
+		_ = st.Close()
+	})
+	// Wait for leases.
+	_, err := a.m.Resolve(f.admin, "healthy.tunn")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Open a live cross-edge stream to healthy node on the shared inter-edge session.
+	tg1, err := a.m.Resolve(f.admin, "healthy.tunn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveSt, err := a.m.Open(context.Background(), tg1, proto.StreamSSH)
+	if err != nil {
+		t.Fatalf("open healthy stream: %v", err)
+	}
+	defer liveSt.Close()
+
+	sessBefore, err := a.m.peers.Session(context.Background(), b.addr)
+	if err != nil {
+		t.Fatalf("get pooled session: %v", err)
+	}
+
+	// Verify liveSt works before triggering timeout on a second stream.
+	if _, err := liveSt.Write([]byte("before\n")); err != nil {
+		t.Fatalf("write before: %v", err)
+	}
+	buf := make([]byte, 7)
+	if _, err := io.ReadFull(liveSt, buf); err != nil || string(buf) != "before\n" {
+		t.Fatalf("read before = %q, %v", buf, err)
+	}
+
+	// Simulate a second target on a silent/slow inter-edge handler that never writes
+	// Result, by replacing b'''s splice behavior via a custom interedge listener whose
+	// first stream stays silent (causing ReadResult deadline expiry) while another
+	// stream stays active on the exact same yamux session.
+	_ = n2
+	// Test 1: caller ctx deadline expiry during ReadResult against a silent handler on a shared session.
+	stallCh := make(chan struct{})
+	defer close(stallCh)
+	var handled atomic.Int32
+	customLn, err := interedge.Listen(freeLoopback(t), "custom-b", func(st *yamux.Stream, peer string) {
+		if handled.Add(1) == 2 {
+			// Second stream stalls past caller/stream deadline without sending Result.
+			<-stallCh
+			abort(st)
+			return
+		}
+		// All other streams answer OK and echo.
+		_, err := interedge.ReadOpen(st)
+		if err != nil {
+			abort(st)
+			return
+		}
+		if err := interedge.WriteResult(st, interedge.ResultOK); err != nil {
+			abort(st)
+			return
+		}
+		_, _ = io.Copy(st, st)
+		_ = st.Close()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer customLn.Close()
+
+	customLease := nodeLease{EdgeID: "custom-b", EdgeAddr: customLn.Addr().String(), Epoch: "1", Kinds: []string{proto.StreamSSH, proto.StreamPunch}}
+	customTG := &Target{host: "custom.tunn", room: f.room, key: key1, caller: f.admin, lease: &customLease}
+
+	// Stream 1: active concurrent control stream on the shared control session.
+	s1, err := a.m.Open(context.Background(), customTG, proto.StreamPunch)
+	if err != nil {
+		t.Fatalf("open stream 1: %v", err)
+	}
+	defer s1.Close()
+
+	customSessBefore, err := a.m.peers.ControlSession(context.Background(), customLn.Addr().String())
+	if err != nil {
+		t.Fatalf("pooled custom session: %v", err)
+	}
+
+	// Stream 2: stalls in ReadResult until its 80ms deadline expires on the same shared control session.
+	timeoutCtx, cancelTimeout := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancelTimeout()
+	if _, err := a.m.Open(timeoutCtx, customTG, proto.StreamPunch); err == nil {
+		t.Fatal("stalled stream 2 unexpectedly succeeded")
+	}
+
+	// Shared session MUST still be open and identical!
+	if customSessBefore.IsClosed() {
+		t.Fatal("shared inter-edge yamux session was closed by a per-stream timeout")
+	}
+	customSessAfter, err := a.m.peers.ControlSession(context.Background(), customLn.Addr().String())
+	if err != nil {
+		t.Fatalf("pooled custom session after timeout: %v", err)
+	}
+	if customSessAfter != customSessBefore {
+		t.Fatal("shared inter-edge session was replaced after per-stream timeout")
+	}
+
+	// Concurrent Stream 1 MUST still pass traffic cleanly!
+	if _, err := s1.Write([]byte("alive\n")); err != nil {
+		t.Fatalf("stream 1 write after stream 2 timeout: %v", err)
+	}
+	buf2 := make([]byte, 6)
+	if _, err := io.ReadFull(s1, buf2); err != nil || string(buf2) != "alive\n" {
+		t.Fatalf("stream 1 read after stream 2 timeout = %q, %v; want alive", buf2, err)
+	}
+
+	// Stream 3 on the same session still succeeds immediately!
+	s3, err := a.m.Open(context.Background(), customTG, proto.StreamPunch)
+	if err != nil {
+		t.Fatalf("stream 3 after stream 2 timeout: %v", err)
+	}
+	s3.Close()
+
+	// Also check healthy liveSt on edge B is untouched.
+	if _, err := liveSt.Write([]byte("after!\n")); err != nil {
+		t.Fatalf("write after: %v", err)
+	}
+	if _, err := io.ReadFull(liveSt, buf); err != nil || string(buf) != "after!\n" {
+		t.Fatalf("read after = %q, %v", buf, err)
+	}
+	if sessBefore.IsClosed() {
+		t.Fatal("edge B pooled session closed unexpectedly")
+	}
+}
+
+// openNode enforces a bounded write deadline strictly below interedge.OpenTimeout
+// so a stalled/half-open node tunnel fails fast cleanly without hanging.
+func TestOpenNodeWriteDeadlineFailsFast(t *testing.T) {
+	old := nodeOpenTimeout
+	nodeOpenTimeout = 80 * time.Millisecond
+	defer func() { nodeOpenTimeout = old }()
+
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := New(st)
+	admin := newKey(t)
+	room, err := m.Store.CreateRoom(admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeKey := newKey(t)
+	if _, err := m.AddNode(room.ID, nodeKey, "stalled"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a yamux pair backed by an unbuffered net.Pipe whose peer side stops reading
+	// after hello so writes exceeding the stream window block until nodeOpenTimeout.
+	p1, p2 := net.Pipe()
+	defer p1.Close()
+	defer p2.Close()
+
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- m.Serve(p1, nodeKey, "") }()
+
+	cfg := yamux.DefaultConfig()
+	cfg.LogOutput = io.Discard
+	cfg.EnableKeepAlive = false
+	// Small window so a modest payload blocks in Write on the server side when peer stops reading.
+	cfg.MaxStreamWindowSize = 256 * 1024
+	clientSess, err := yamux.Client(p2, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientSess.Close()
+
+	ctrl, err := clientSess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := proto.NewConn(ctrl)
+	if err := c.Send(proto.Msg{
+		Type:     proto.TypeHello,
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH, proto.StreamPunch},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Recv(); err != nil {
+		t.Fatal(err)
+	}
+
+	waitFor(t, "stalled node online", func() bool { return len(m.Online(room.ID)) == 1 })
+
+	tg, err := m.Resolve(admin, "stalled.tunn")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Write a payload larger than yamux'''s stream window (256 KiB) while clientSess
+	// never accepts/reads streams -> st.Write blocks and must trip nodeOpenTimeout.
+	bigPayload := make([]byte, 512*1024)
+	start := time.Now()
+	_, err = m.OpenWithPayload(context.Background(), tg, proto.StreamPunch, bigPayload)
+	if !errors.Is(err, ErrOffline) {
+		t.Fatalf("OpenWithPayload on stalled node = %v, want ErrOffline", err)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("OpenWithPayload took %v, want bounded by nodeOpenTimeout (%v)", d, nodeOpenTimeout)
+	}
+}
+
+// Proves inter-edge control streams (StreamPunch, StreamRelay, StreamDiag) use
+// the dedicated ControlSession isolated from bulk data sessions (StreamSSH,
+// StreamSSHResume).
+func TestInterEdgeControlStreamsIsolatedFromBulkDataSessions(t *testing.T) {
+	t.Parallel()
+	f := newRedisFleet(t)
+	a := f.spliceEdge(t, "a")
+
+	// Track which distinct TCP connection (RemoteAddr) each splice stream kind arrives on.
+	var (
+		mu        sync.Mutex
+		kindAddrs = map[string]map[string]bool{}
+	)
+	ln, err := interedge.Listen(freeLoopback(t), "peer-b", func(st *yamux.Stream, peer string) {
+		open, err := interedge.ReadOpen(st)
+		if err != nil {
+			abort(st)
+			return
+		}
+		mu.Lock()
+		if kindAddrs[open.Kind] == nil {
+			kindAddrs[open.Kind] = map[string]bool{}
+		}
+		kindAddrs[open.Kind][st.RemoteAddr().String()] = true
+		mu.Unlock()
+		if err := interedge.WriteResult(st, interedge.ResultOK); err != nil {
+			abort(st)
+			return
+		}
+		_, _ = io.Copy(st, st)
+		_ = st.Close()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	nodeKey := newKey(t)
+	lease := nodeLease{
+		EdgeID:   "peer-b",
+		EdgeAddr: ln.Addr().String(),
+		Epoch:    "1",
+		Kinds:    []string{proto.StreamSSH, proto.StreamSSHResume, proto.StreamPunch, proto.StreamRelay, proto.StreamDiag},
+	}
+	tg := &Target{host: "peer.tunn", room: f.room, key: nodeKey, caller: f.admin, lease: &lease}
+
+	// Open control streams (multiple each) — all must share the 1 dedicated control TCP connection.
+	for _, kind := range []string{proto.StreamPunch, proto.StreamRelay, proto.StreamDiag, proto.StreamPunch, proto.StreamRelay} {
+		st, err := a.m.Open(context.Background(), tg, kind)
+		if err != nil {
+			t.Fatalf("Open(%s): %v", kind, err)
+		}
+		st.Close()
+	}
+
+	// Open bulk data streams across all stripes.
+	for range interedge.DefaultDataStripes {
+		st, err := a.m.Open(context.Background(), tg, proto.StreamSSH)
+		if err != nil {
+			t.Fatalf("Open(ssh): %v", err)
+		}
+		st.Close()
+	}
+	stRes, err := a.m.Open(context.Background(), tg, proto.StreamSSHResume)
+	if err != nil {
+		t.Fatalf("Open(ssh-resume): %v", err)
+	}
+	stRes.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	ctrlAddrs := map[string]bool{}
+	for _, kind := range []string{proto.StreamPunch, proto.StreamRelay, proto.StreamDiag} {
+		for addr := range kindAddrs[kind] {
+			ctrlAddrs[addr] = true
+		}
+	}
+	if len(ctrlAddrs) != 1 {
+		t.Fatalf("control streams used %d TCP connections (%v), want exactly 1 dedicated control session", len(ctrlAddrs), ctrlAddrs)
+	}
+	dataAddrs := map[string]bool{}
+	for _, kind := range []string{proto.StreamSSH, proto.StreamSSHResume} {
+		for addr := range kindAddrs[kind] {
+			dataAddrs[addr] = true
+		}
+	}
+	if len(dataAddrs) != interedge.DefaultDataStripes {
+		t.Fatalf("data streams used %d TCP connections (%v), want %d stripes", len(dataAddrs), dataAddrs, interedge.DefaultDataStripes)
+	}
+	for addr := range ctrlAddrs {
+		if dataAddrs[addr] {
+			t.Fatalf("control session %s was shared with bulk data streams", addr)
+		}
+	}
 }

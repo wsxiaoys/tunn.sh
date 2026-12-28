@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
@@ -13,6 +14,7 @@ import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_connection_status.dart';
 import 'package:tunn_app/features/terminal/presentation/remote_git_branch_resolver.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_ctrl_coordinator.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_ctrl_polling_policy.dart';
@@ -25,22 +27,19 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_transpo
 import 'package:tunn_app/features/terminal/presentation/terminal_tunnel_route_tracker.dart';
 import 'package:vt/vt.dart';
 
+export 'package:tunn_app/features/terminal/domain/terminal_connection_status.dart'
+    show TerminalConnectionStatus;
 export 'package:tunn_app/features/terminal/presentation/terminal_ctrl_polling_policy.dart'
     show TerminalCtrlPollingPolicy;
 export 'package:tunn_app/features/terminal/presentation/terminal_session_io_bridge.dart'
     show defaultLockedTerminalColumns;
 
-enum TerminalConnectionStatus {
-  idle,
-  connecting,
-  connected,
-  disconnected,
-  failed,
-}
-
 class TerminalSessionController extends ChangeNotifier {
+  static const Duration defaultLinkResumeHardTimeout = Duration(seconds: 8);
+  static const Duration defaultResetRelayTimeout = Duration(seconds: 2);
+
   TerminalSessionController({
-    required this.host,
+    required RoomTarget host,
     required this.repository,
     this.pollingPolicy = const TerminalCtrlPollingPolicy(),
     this.prefetchDebounce = const Duration(milliseconds: 1200),
@@ -51,6 +50,10 @@ class TerminalSessionController extends ChangeNotifier {
     this.switchResetGrace = const Duration(milliseconds: 2500),
     this.switchSyncOutputGrace = const Duration(milliseconds: 1200),
     this.linkReconnectNoticeDelay = const Duration(milliseconds: 1500),
+    this.linkResumeHardTimeout = defaultLinkResumeHardTimeout,
+    this.resetRelayTimeout = defaultResetRelayTimeout,
+    Future<void> Function()? resetRelay,
+    this.isActiveSession,
     DateTime Function() clock = DateTime.now,
     TerminalEnterSequence enterSequence = TerminalEnterSequence.cr,
     bool autoResize = true,
@@ -60,7 +63,10 @@ class TerminalSessionController extends ChangeNotifier {
     this.onLastTabCloseRolledBack,
     this.eventSink,
     this.latencyTracker,
-  }) : terminal =
+    this.resolveHostKey,
+  }) : _host = host,
+       _resetRelay = resetRelay,
+       terminal =
            VtTerminal(
                cols: autoResize ? 80 : defaultLockedTerminalColumns,
                rows: 24,
@@ -114,11 +120,13 @@ class TerminalSessionController extends ChangeNotifier {
     );
     _routeTracker = TerminalTunnelRouteTracker(
       noticeDelay: linkReconnectNoticeDelay,
+      hardTimeout: linkResumeHardTimeout,
       isDisposed: () => _disposed,
       isConnected: () => isConnected,
       onNotifyStatus: _notifyStatus,
       emitEvent: _emit,
       onLinkRestored: _ctrl.onLinkRestored,
+      onHardTimeout: _handleLinkResumeTimeout,
       onRouteRttChanged: localEcho.updateRouteRtt,
     );
     _io = TerminalSessionIoBridge(
@@ -174,6 +182,7 @@ class TerminalSessionController extends ChangeNotifier {
       onAppPaused: notifyBlur,
       onResumeAliveSession: _resumeAliveSession,
       onPrepareResumeReconnect: _focus.prepareForResumeReconnect,
+      resetRelay: _runResetRelay,
     );
     _io.configureTerminal();
     if (!terminal.isDisposed) {
@@ -187,7 +196,11 @@ class TerminalSessionController extends ChangeNotifier {
     }
   }
 
-  final RoomTarget host;
+  RoomTarget _host;
+  RoomTarget get host => _host;
+  final String? Function()? resolveHostKey;
+  final bool Function()? isActiveSession;
+  Future<void> Function()? _resetRelay;
   final SshTerminalRepository repository;
   final TerminalEventSink? eventSink;
   final ResumeLatencyTracker? latencyTracker;
@@ -231,6 +244,21 @@ class TerminalSessionController extends ChangeNotifier {
   /// link drops, so sub-second foreground wake or roam reattaches stay visually
   /// seamless.
   final Duration linkReconnectNoticeDelay;
+
+  /// Foreground-only hard budget for a detached resume link (`linkDown == true`)
+  /// before flushing pooled relay connections and falling back to a fresh
+  /// reconnect (or closing cleanly when inactive). Null disables the fallback.
+  final Duration? linkResumeHardTimeout;
+
+  /// Upper bound on best-effort `resetRelay` calls during hard-timeout fallback
+  /// and manual reconnect so a slow or hung FFI reset never stalls recovery.
+  final Duration resetRelayTimeout;
+
+  /// Wires a best-effort relay-pool reset callback when none was supplied at
+  /// construction time.
+  void configureResetRelayIfUnset(Future<void> Function() resetRelay) {
+    _resetRelay ??= resetRelay;
+  }
 
   /// The session's files cache and prefetch coordinator. Created on first use
   /// so it can bind the (overridable) [openSftp] and [exec] of this instance.
@@ -296,12 +324,12 @@ class TerminalSessionController extends ChangeNotifier {
   bool get hasCtrl => _aux != null;
 
   /// Whether the embedded dial bridge reports the resume link detached and
-  /// redialing while the session itself is still up. The SSH socket over the
-  /// loopback bridge never errors on a transport drop — the resume engine holds
-  /// the session, buffers the app's bytes and replays them on reattach — so
-  /// this is a "reconnecting" state, not a disconnect: the shell is intact and
-  /// only the engine can recover it. The UI shows a non-destructive notice and
-  /// must not tear the session down.
+  /// redialing while the session itself is still up. The resume engine holds
+  /// the session, buffers bytes, and replays them on reattach — so while
+  /// within [linkResumeHardTimeout] (and indefinitely while backgrounded) this
+  /// stays a non-destructive "resuming" state. If the link remains detached in
+  /// the foreground past [linkResumeHardTimeout], the controller runs a clean
+  /// hard fallback.
   bool get linkReconnecting =>
       _status == TerminalConnectionStatus.connected &&
       _routeTracker.linkReconnectNoticeVisible;
@@ -578,13 +606,39 @@ class TerminalSessionController extends ChangeNotifier {
           _status == TerminalConnectionStatus.disconnected ||
           _status == TerminalConnectionStatus.failed);
 
+  /// Adopts [hostKey] when this session does not yet have a pinned host key.
+  ///
+  /// A previously empty host key (for example from a sleeping node whose
+  /// presence lease had expired) becoming non-empty is adopted so the next
+  /// connect or reconnect can verify the node. An already non-empty host key is
+  /// never silently overwritten, so key rotation on an established session
+  /// stays a verification failure.
+  void updateHostKey(String hostKey) {
+    final next = hostKey.trim();
+    if (next.isEmpty || _host.hostKey.trim().isNotEmpty) {
+      return;
+    }
+    _host = _host.copyWith(hostKey: next);
+    _transport.updateHost(_host);
+  }
+
+  void _refreshHostKey() {
+    final resolved = resolveHostKey?.call();
+    if (resolved != null) {
+      updateHostKey(resolved);
+    }
+  }
+
   Future<void> connect({
     bool forceKeepSize = false,
     bool awaitInFlight = false,
-  }) => _transport.connect(
-    forceKeepSize: forceKeepSize,
-    awaitInFlight: awaitInFlight,
-  );
+  }) {
+    _refreshHostKey();
+    return _transport.connect(
+      forceKeepSize: forceKeepSize,
+      awaitInFlight: awaitInFlight,
+    );
+  }
 
   Future<void> disconnect({
     bool quiet = false,
@@ -598,6 +652,50 @@ class TerminalSessionController extends ChangeNotifier {
   /// backoff) on the underlying roaming transport, if any.
   void probeLink() => _transport.rehome();
 
+  Future<void> _runResetRelay() {
+    final reset = _resetRelay;
+    if (reset == null) {
+      return Future<void>.value();
+    }
+    return _runBoundedResetRelay(reset);
+  }
+
+  Future<void> _runBoundedResetRelay(Future<void> Function() reset) async {
+    try {
+      await reset().timeout(resetRelayTimeout);
+    } catch (_) {
+      // Best-effort: a slow or failing FFI reset must never stall recovery.
+    }
+  }
+
+  void _handleLinkResumeTimeout() {
+    if (_disposed ||
+        !isConnected ||
+        !(_routeTracker.tunnelRoute?.linkDown ?? false)) {
+      return;
+    }
+    final route = _routeTracker.tunnelRoute;
+    final isActive = isActiveSession?.call() ?? true;
+    _emit('link_resume_timeout', {
+      'timeout_ms': linkResumeHardTimeout?.inMilliseconds,
+      'route': route?.kind,
+      'phase': route?.reconnect?.phase,
+      'attempt': route?.reconnect?.attempt,
+      'has_muxer': hasMuxer,
+      'is_active': isActive,
+      'is_focused': _focus.isFocused,
+    });
+    if (!isActive) {
+      _reconnect.cancelAutoReconnect();
+      localEcho.clear(resetMute: true);
+      unawaited(
+        _transport.closeSessionForReconnect(reason: 'link_resume_timeout'),
+      );
+      return;
+    }
+    unawaited(_reconnect.handleResumeHardTimeout());
+  }
+
   /// Tears down the current transport and connects again. Used by the
   /// disconnect overlay's manual Retry — the only way back in once automatic
   /// reconnect has given up. Cancels any pending automatic attempt first.
@@ -605,10 +703,18 @@ class TerminalSessionController extends ChangeNotifier {
     if (_disposed) {
       return;
     }
+    _refreshHostKey();
     final wasFocused = _focus.isFocused;
     await disconnect();
     if (_disposed) {
       return;
+    }
+    final reset = _resetRelay;
+    if (reset != null) {
+      await _runBoundedResetRelay(reset);
+      if (_disposed) {
+        return;
+      }
     }
     if (wasFocused) {
       _focus.prepareForResumeReconnect();
@@ -690,6 +796,7 @@ class TerminalSessionController extends ChangeNotifier {
 
   /// Called when the app moves to the background or becomes inactive.
   void handleAppPaused() {
+    _routeTracker.onAppPaused();
     _reconnect.handleAppPaused();
     _ctrl.onAppPaused();
   }
@@ -698,6 +805,7 @@ class TerminalSessionController extends ChangeNotifier {
   /// transition without having backgrounded, resuming paused polling timers.
   void handleAppResumedFromInactive() {
     _ctrl.onAppResumedFromInactive();
+    _routeTracker.onAppResumed();
   }
 
   /// Called when the app returns to the foreground. On iOS the OS suspends
@@ -709,6 +817,7 @@ class TerminalSessionController extends ChangeNotifier {
   /// banner, and re-sending nothing the user had already typed.
   Future<void> handleAppResumed({bool isActive = true}) {
     _ctrl.onAppResumedFromInactive();
+    _routeTracker.onAppResumed();
     return _reconnect.handleAppResumed(isActive: isActive);
   }
 
@@ -793,10 +902,20 @@ class TerminalSessionController extends ChangeNotifier {
   /// Opens a new tab; [cwd] sets the starting directory, and [harness] starts a
   /// coding agent in it (`claude` / `codex` / `opencode` / `pi` /
   /// `antigravity`), empty for a plain shell.
-  Future<bool> newTab({String? cwd, String? harness, String? prompt}) {
+  Future<bool> newTab({
+    String? cwd,
+    String? harness,
+    String? prompt,
+    String? workspace,
+  }) {
     localEcho.clear(resetMute: true);
     resizeHold.releaseResizeHold();
-    return _ctrl.newTab(cwd: cwd, harness: harness, prompt: prompt);
+    return _ctrl.newTab(
+      cwd: cwd,
+      harness: harness,
+      prompt: prompt,
+      workspace: workspace,
+    );
   }
 
   /// Closes tab [id] on the attached muxer.
@@ -909,6 +1028,7 @@ class TerminalSessionController extends ChangeNotifier {
     _io.dispose();
     _reconnect.dispose();
     _ctrl.dispose();
+    _branchResolver.dispose();
     _routeTracker.dispose();
     _transport.dispose();
     keyboard.dispose();

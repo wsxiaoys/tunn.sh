@@ -243,10 +243,6 @@ abstract interface class RoomManagementService {
     required String oldName,
     required String newName,
   });
-  Future<void> editNodeNote({
-    required String name,
-    required String note,
-  });
   Future<void> setNodeRestricted(String name, bool restricted);
   Future<void> revokeNode(String name);
 

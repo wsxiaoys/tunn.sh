@@ -8,7 +8,7 @@ import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_address_bar.dart';
-import 'package:tunn_app/features/browser/presentation/widgets/browser_hub_sheet.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/room_web_hub_view.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/network_sheet.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
@@ -63,7 +63,6 @@ void main() {
       );
       final endpoint = proxy.start(
         relay: 'tunn.sh',
-        user: 'tunn',
         keyPem: 'k',
       );
 
@@ -117,21 +116,21 @@ void main() {
       workspace.proxyState.addListener(() => notifications += 1);
 
       expect(workspace.vpnModeEnabled, isFalse);
-      expect(workspace.vpnProfileInstalled, isFalse);
-      expect(workspace.vpnPermissionDenied, isFalse);
+      expect(workspace.proxyState.vpnProfileInstalled, isFalse);
+      expect(workspace.proxyState.vpnPermissionDenied, isFalse);
 
-      workspace.setVpnPermissionDenied(true);
-      expect(workspace.vpnPermissionDenied, isTrue);
+      workspace.proxyState.setVpnPermissionDenied(true);
+      expect(workspace.proxyState.vpnPermissionDenied, isTrue);
       expect(notifications, 1);
 
       // Idempotent call does not notify.
-      workspace.setVpnPermissionDenied(true);
+      workspace.proxyState.setVpnPermissionDenied(true);
       expect(notifications, 1);
 
       // Marking profile installed clears permissionDenied.
-      workspace.markVpnProfileInstalled();
-      expect(workspace.vpnProfileInstalled, isTrue);
-      expect(workspace.vpnPermissionDenied, isFalse);
+      workspace.proxyState.markVpnProfileInstalled();
+      expect(workspace.proxyState.vpnProfileInstalled, isTrue);
+      expect(workspace.proxyState.vpnPermissionDenied, isFalse);
       expect(notifications, 2);
 
       // Enabling VPN mode updates state and notifies.
@@ -890,7 +889,7 @@ void main() {
     });
   });
 
-  group('BrowserHubSheet exit badge', () {
+  group('RoomWebHubView exit badge', () {
     testWidgets(
       'shows direct/active icon in URL bar, updates workspace, and survives dismiss',
       (tester) async {
@@ -905,7 +904,7 @@ void main() {
           MaterialApp(
             theme: theme,
             home: Scaffold(
-              body: BrowserHubSheet(workspace: workspace, onOpenBrowser: () {}),
+              body: RoomWebHubView(workspace: workspace, onOpenBrowser: () {}),
             ),
           ),
         );
@@ -986,7 +985,7 @@ void main() {
 
         // Typing text swaps the badge for the Clear button; clearing restores it.
         await tester.enterText(
-          find.byKey(const ValueKey('browser-hub-sheet-address-input')),
+          find.byKey(const ValueKey('room-web-address-input')),
           'example.com',
         );
         await tester.pump();
@@ -1040,7 +1039,6 @@ void main() {
           theme: _darkTheme(),
           home: BrowserPage(
             workspace: workspace,
-            roomController: roomController,
             palette: AppPalette.tunn,
             tabBodyBuilder: (context, tab) => const ColoredBox(
               color: Color(0xFF101216),

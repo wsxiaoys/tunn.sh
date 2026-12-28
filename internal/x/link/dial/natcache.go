@@ -24,7 +24,11 @@ const natCacheNamespace = "nat"
 // Wi-Fi ↔ 5G switch or a new VPN misses it), and the TTL only bounds staleness
 // from a NAT that changes on the *same* link — rare, and the next probe simply
 // overwrites the stale entry.
-const natCacheTTL = 60 * time.Second
+const (
+	natCacheTTL            = 60 * time.Second
+	natCacheStunTimeoutTTL = 30 * time.Second
+	natCacheV6FailTTL      = 30 * time.Second
+)
 
 // NAT classification values the cache stores. They are coarser than the
 // stun.NAT* vocabulary because they exist to choose the *next* probe's shape:
@@ -33,27 +37,51 @@ const natCacheTTL = 60 * time.Second
 //     only.
 //   - "split": a repeat dial still queries both STUN servers while retaining
 //     the primary mapping and never degrading to symmetric.
-//   - "blocked": a repeat dial skips IPv4 STUN completely.
+//   - "blocked": a repeat dial skips IPv4 STUN completely and returns NATUDPBlocked.
+//   - "stun_timeout": a repeat dial skips IPv4 STUN for a short bounded TTL
+//     (natCacheStunTimeoutTTL, invalidated on interface fingerprint change) and
+//     returns NATStunTimeout so AllowBlindWAN stays enabled.
 //   - "symmetric": a repeat dial still queries both STUN servers.
 //
-// Hairpinning failure is tracked orthogonally via natCacheEntry.NoHairpin.
+// Hairpinning failure and IPv6 STUN blackhole are tracked orthogonally via
+// natCacheEntry.NoHairpin and natCacheEntry.V6FailedAt.
 const (
 	natCacheCone        = "cone"
 	natCachePrimaryOnly = "primary_only"
 	natCacheSplit       = "split"
 	natCacheSymmetric   = "symmetric"
 	natCacheBlocked     = "blocked"
+	natCacheStunTimeout = "stun_timeout"
 )
 
 // hairpinProbeTimeout bounds the non-blocking UDP hairpinning self-probe.
 const hairpinProbeTimeout = 300 * time.Millisecond
 
 // natCacheEntry is one cached classification: the class, whether the NAT failed
-// the hairpinning self-probe, and when it was written (Unix nanoseconds).
+// the hairpinning self-probe, when IPv6 STUN last failed (Unix nanoseconds, 0
+// when healthy or unprobed), and when the entry was written (Unix nanoseconds).
 type natCacheEntry struct {
-	Class     string `json:"class"`
-	NoHairpin bool   `json:"no_hairpin,omitempty"`
-	UpdatedAt int64  `json:"updated_at"`
+	Class      string `json:"class"`
+	NoHairpin  bool   `json:"no_hairpin,omitempty"`
+	V6FailedAt int64  `json:"v6_failed_at,omitempty"`
+	UpdatedAt  int64  `json:"updated_at"`
+}
+
+func natCacheEntryTTL(class string) time.Duration {
+	if class == natCacheStunTimeout {
+		return natCacheStunTimeoutTTL
+	}
+	return natCacheTTL
+}
+
+// v6Failed reports whether IPv6 STUN failed recently (within natCacheV6FailTTL)
+// on this network. A clock that moved backwards is treated as not failed.
+func (e natCacheEntry) v6Failed(now time.Time) bool {
+	if e.V6FailedAt == 0 {
+		return false
+	}
+	n := now.UnixNano()
+	return e.V6FailedAt <= n && n-e.V6FailedAt < int64(natCacheV6FailTTL)
 }
 
 // natCacheFile is the serialized shape: a map from cache key to entry, so
@@ -96,7 +124,7 @@ func (c *natCache) get(key string, now time.Time) (natCacheEntry, bool) {
 		return natCacheEntry{}, false
 	}
 	n := now.UnixNano()
-	if e.UpdatedAt > n || n-e.UpdatedAt >= int64(natCacheTTL) {
+	if e.UpdatedAt > n || n-e.UpdatedAt >= int64(natCacheEntryTTL(e.Class)) {
 		return natCacheEntry{}, false
 	}
 	return e, true
@@ -132,11 +160,30 @@ func (c *natCache) markNoHairpin(key string) {
 		f := decodeNatCacheFile(cur)
 		e, ok := f.Entries[key]
 		n := time.Now().UnixNano()
-		if !ok || !validNatCacheClass(e.Class) || e.UpdatedAt > n || n-e.UpdatedAt >= int64(natCacheTTL) {
+		if !ok || !validNatCacheClass(e.Class) || e.UpdatedAt > n || n-e.UpdatedAt >= int64(natCacheEntryTTL(e.Class)) {
 			return nil, nil
 		}
 		e.NoHairpin = true
 		e.UpdatedAt = n
+		f.Entries[key] = e
+		return json.Marshal(f)
+	})
+}
+
+// markV6Failed records V6FailedAt on key's existing unexpired valid cache entry
+// without overwriting its NAT Class or extending UpdatedAt.
+func (c *natCache) markV6Failed(key string) {
+	if c == nil || c.store == nil {
+		return
+	}
+	_ = c.store.Update(natCacheNamespace, func(cur []byte) ([]byte, error) {
+		f := decodeNatCacheFile(cur)
+		e, ok := f.Entries[key]
+		n := time.Now().UnixNano()
+		if !ok || !validNatCacheClass(e.Class) || e.UpdatedAt > n || n-e.UpdatedAt >= int64(natCacheEntryTTL(e.Class)) {
+			return nil, nil
+		}
+		e.V6FailedAt = n
 		f.Entries[key] = e
 		return json.Marshal(f)
 	})
@@ -172,7 +219,7 @@ func (c *natCache) load() natCacheFile {
 // validNatCacheClass reports whether s is a class the cache may serve.
 func validNatCacheClass(s string) bool {
 	switch s {
-	case natCacheCone, natCachePrimaryOnly, natCacheSplit, natCacheSymmetric, natCacheBlocked:
+	case natCacheCone, natCachePrimaryOnly, natCacheSplit, natCacheSymmetric, natCacheBlocked, natCacheStunTimeout:
 		return true
 	}
 	return false
@@ -264,27 +311,43 @@ func canCacheNATClass(v4 stun.NATResult) bool {
 // that the mapping was proven endpoint-independent. It also preserves NoHairpin
 // when refreshing a valid entry for the same key.
 func cacheClass(cache *natCache, key, class string, hit bool, cached natCacheEntry) {
+	var v6FailedAt int64
+	if hit && cached.v6Failed(time.Now()) {
+		v6FailedAt = cached.V6FailedAt
+	}
+	cacheClassWithV6(cache, key, class, hit, cached, v6FailedAt)
+}
+
+func cacheClassWithV6(cache *natCache, key, class string, hit bool, cached natCacheEntry, v6FailedAt int64) {
 	noHairpin := hit && cached.NoHairpin
 	switch class {
 	case stun.NATCone:
-		cache.putEntry(key, natCacheEntry{Class: natCacheCone, NoHairpin: noHairpin})
+		cache.putEntry(key, natCacheEntry{Class: natCacheCone, NoHairpin: noHairpin, V6FailedAt: v6FailedAt})
 	case stun.NATSplitExit:
-		cache.putEntry(key, natCacheEntry{Class: natCacheSplit, NoHairpin: noHairpin})
+		cache.putEntry(key, natCacheEntry{Class: natCacheSplit, NoHairpin: noHairpin, V6FailedAt: v6FailedAt})
 	case stun.NATSymmetric:
-		cache.putEntry(key, natCacheEntry{Class: natCacheSymmetric, NoHairpin: noHairpin})
+		cache.putEntry(key, natCacheEntry{Class: natCacheSymmetric, NoHairpin: noHairpin, V6FailedAt: v6FailedAt})
 	case stun.NATUDPBlocked:
-		cache.putEntry(key, natCacheEntry{Class: natCacheBlocked, NoHairpin: noHairpin})
+		cache.putEntry(key, natCacheEntry{Class: natCacheBlocked, NoHairpin: noHairpin, V6FailedAt: v6FailedAt})
 	case stun.NATStunTimeout:
-		// Transient STUN timeout (e.g. during an interface roam): do not cache
-		// as natCacheBlocked (which would lock out IPv4 STUN for 60s), and
-		// leave any existing non-blocked entry intact.
-		return
-	case stun.NATUnknown:
-		if hit && cached.Class == natCacheCone {
-			cache.putEntry(key, natCacheEntry{Class: natCacheCone, NoHairpin: noHairpin})
+		// Preserve an existing positive classification (e.g. cone) across a
+		// single transient timeout while updating V6FailedAt if IPv6 failed.
+		// Otherwise cache natCacheStunTimeout with a short bounded TTL
+		// (natCacheStunTimeoutTTL) so UDP/3478-blocked networks do not stall
+		// every dial while keeping AllowBlindWAN enabled.
+		if hit && cached.Class != natCacheStunTimeout && cached.Class != natCacheBlocked {
+			if v6FailedAt != 0 && v6FailedAt != cached.V6FailedAt {
+				cache.markV6Failed(key)
+			}
 			return
 		}
-		cache.putEntry(key, natCacheEntry{Class: natCachePrimaryOnly, NoHairpin: noHairpin})
+		cache.putEntry(key, natCacheEntry{Class: natCacheStunTimeout, NoHairpin: noHairpin, V6FailedAt: v6FailedAt})
+	case stun.NATUnknown:
+		if hit && cached.Class == natCacheCone {
+			cache.putEntry(key, natCacheEntry{Class: natCacheCone, NoHairpin: noHairpin, V6FailedAt: v6FailedAt})
+			return
+		}
+		cache.putEntry(key, natCacheEntry{Class: natCachePrimaryOnly, NoHairpin: noHairpin, V6FailedAt: v6FailedAt})
 	}
 }
 

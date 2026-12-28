@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/wide_workspace_sidebar.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/presentation/agent_harness_icon.dart';

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
@@ -850,9 +851,19 @@ class TerminalCtrlCoordinator {
     return _tabActions.selectTab(id, silentFailure: silentFailure);
   }
 
-  Future<bool> newTab({String? cwd, String? harness, String? prompt}) {
+  Future<bool> newTab({
+    String? cwd,
+    String? harness,
+    String? prompt,
+    String? workspace,
+  }) {
     _cancelBlockedReplyPolls();
-    return _tabActions.newTab(cwd: cwd, harness: harness, prompt: prompt);
+    return _tabActions.newTab(
+      cwd: cwd,
+      harness: harness,
+      prompt: prompt,
+      workspace: workspace,
+    );
   }
 
   Future<bool> closeTab(String id) {

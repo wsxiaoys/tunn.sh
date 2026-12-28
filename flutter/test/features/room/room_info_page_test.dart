@@ -5,7 +5,7 @@ import 'package:tunn_app/features/room/domain/netcheck_result.dart';
 import 'package:tunn_app/features/room/domain/ping_result.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/features/room/presentation/room_info_page.dart';
+import 'package:tunn_app/features/room/presentation/network_diagnostics_page.dart';
 
 import '../../support/room_doubles.dart';
 
@@ -79,7 +79,7 @@ void main() {
     String relayHostKey = '',
   }) {
     return MaterialApp(
-      home: RoomInfoPage(
+      home: NetworkDiagnosticsPage(
         roomController: controller,
         palette: AppPalette.catppuccin,
         netcheckProbe: netcheck,
@@ -123,7 +123,7 @@ void main() {
     );
     await tester.pump();
 
-    expect(find.text('Room info'), findsOneWidget);
+    expect(find.text('Network diagnostics'), findsOneWidget);
     expect(find.text('Diagnose'), findsNothing);
     expect(netcheck.relays, [controller.relayHost.host]);
     // Loading is signalled by the reload slot's spinner, not a caption: there
@@ -226,7 +226,6 @@ void main() {
     // The call carries the room's relay, identity, and the pinned key.
     final call = ping.calls.single;
     expect(call.relay, controller.relay.endpoint);
-    expect(call.user, 'tunn.sh');
     expect(call.keyPem, controller.identity!.privateKeyPem);
     expect(call.hostKey, 'ssh-ed25519 AAAArelay');
 

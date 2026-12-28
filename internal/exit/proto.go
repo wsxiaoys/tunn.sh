@@ -9,6 +9,7 @@ package exit
 
 import (
 	"crypto/ed25519"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -24,8 +25,12 @@ const (
 	// HelloFlagNone is the default flags byte on Stream 0 client hello.
 	HelloFlagNone byte = 0
 
-	// AuthNonceLen is the length in bytes of the server's random challenge nonce.
-	AuthNonceLen = 32
+	// AuthEKMLabel is the TLS 1.3 ExportKeyingMaterial label used to derive the
+	// connection-bound Stream 0 authentication challenge.
+	AuthEKMLabel = "tunn-exit/1-auth"
+
+	// AuthChallengeLen is the length in bytes of the TLS 1.3 EKM auth challenge.
+	AuthChallengeLen = 32
 
 	// MaxAuthProofs caps the number of SSH key proofs a caller may present on Stream 0.
 	MaxAuthProofs = 16
@@ -125,14 +130,29 @@ func ErrorStatus(err error) byte {
 	}
 }
 
+// ExportAuthChallenge derives the 32-byte connection-bound Stream 0 auth
+// challenge from the QUIC connection's TLS 1.3 ExportKeyingMaterial.
+func ExportAuthChallenge(state tls.ConnectionState) ([]byte, error) {
+	chal, err := state.ExportKeyingMaterial(AuthEKMLabel, nil, AuthChallengeLen)
+	if err != nil {
+		return nil, fmt.Errorf("exit: export auth challenge: %w", err)
+	}
+	if len(chal) != AuthChallengeLen {
+		return nil, fmt.Errorf("exit: unexpected auth challenge length %d", len(chal))
+	}
+	return chal, nil
+}
+
 // BuildAuthPayload builds the exact transcript signed by the caller on Stream 0:
 //
-//	"tunn-exit/1" || nodeHostPub || nonce
-func BuildAuthPayload(nodeHostPub ed25519.PublicKey, nonce []byte) []byte {
-	out := make([]byte, 0, len(link.DirectALPNExit)+len(nodeHostPub)+len(nonce))
+//	"tunn-exit/1" || nodeHostPub || challenge
+//
+// where challenge is derived from TLS 1.3 ExportKeyingMaterial(AuthEKMLabel).
+func BuildAuthPayload(nodeHostPub ed25519.PublicKey, challenge []byte) []byte {
+	out := make([]byte, 0, len(link.DirectALPNExit)+len(nodeHostPub)+len(challenge))
 	out = append(out, link.DirectALPNExit...)
 	out = append(out, nodeHostPub...)
-	out = append(out, nonce...)
+	out = append(out, challenge...)
 	return out
 }
 

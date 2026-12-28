@@ -88,9 +88,15 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 	rng := rand.New(rand.NewSource(seed))
 
 	opts := defaultSimOptions(seed)
-	// Alternate topologies across seeds: some Cone<->Cone (direct+peer-relay+relay),
-	// some Symmetric<->Symmetric (peer-relay+relay).
-	if seed%3 == 0 {
+	// Diversify topologies across seeds: Cone<->Cone, Dual-Stack IPv4+IPv6,
+	// Split-Tunnel STUN, and Symmetric<->Symmetric.
+	switch seed % 4 {
+	case 1:
+		opts.enableIPv6 = true
+		opts.v6StatefulFirewall = true
+	case 2:
+		opts.splitTunnelSTUN = true
+	case 3:
 		opts.callerNAT = natlab.Symmetric
 		opts.targetNAT = natlab.Symmetric
 		opts.directCandidates = false
@@ -155,7 +161,7 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 			failf("integrity violation before step %d: %v", step, err)
 		}
 
-		switch rng.Intn(14) {
+		switch rng.Intn(16) {
 		case 0: // Blackhole direct UDP
 			record(fmt.Sprintf("step %d: blackhole-direct(true)", step))
 			sim.BlackholeDirect(true)
@@ -338,6 +344,45 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 			sim.relay.SetDialRelayDelay(delay)
 			n := sim.relay.DropActiveConns()
 			record(fmt.Sprintf("step %d: relay-slow-dial+drop(delay=%s, dropped=%d)", step, delay, n))
+
+		case 14: // Dynamic NAT kind switch (Cone <-> Symmetric <-> Public) + NetChange + Probe
+			kinds := []natlab.NATKind{natlab.Cone, natlab.Symmetric, natlab.Public}
+			kindNames := []string{"cone", "symmetric", "public"}
+			idx := rng.Intn(len(kinds))
+			roamSeq++
+			record(fmt.Sprintf("step %d: switch-caller-nat(%s, #%d)", step, kindNames[idx], roamSeq))
+			sim.SwitchCallerNAT(kinds[idx])
+			sim.TriggerNetChange(link.NetChangeIface, fmt.Sprintf("chaos-nat-%s-%d", kindNames[idx], roamSeq))
+			sim.TriggerProbe()
+
+		case 15: // Dual-stack IPv6 dynamic fault (blackhole / rebind / disable-enable)
+			if opts.enableIPv6 {
+				switch rng.Intn(4) {
+				case 0:
+					record(fmt.Sprintf("step %d: blackhole-caller-v6(true)", step))
+					sim.BlackholeCallerIPv6(true)
+				case 1:
+					record(fmt.Sprintf("step %d: blackhole-caller-v6(false)", step))
+					sim.BlackholeCallerIPv6(false)
+				case 2:
+					roamSeq++
+					record(fmt.Sprintf("step %d: rebind-caller-v6(#%d)", step, roamSeq))
+					sim.RebindCallerIPv6()
+					sim.TriggerNetChange(link.NetChangeIface, fmt.Sprintf("chaos-v6-%d", roamSeq))
+					sim.TriggerProbe()
+				default:
+					enable := rng.Intn(2) == 1
+					record(fmt.Sprintf("step %d: set-caller-v6(%v)", step, enable))
+					sim.SetCallerIPv6(enable)
+					sim.TriggerProbe()
+				}
+			} else {
+				roamSeq++
+				record(fmt.Sprintf("step %d: switch-caller-nat-fallback(cone, #%d)", step, roamSeq))
+				sim.SwitchCallerNAT(natlab.Cone)
+				sim.TriggerNetChange(link.NetChangeIface, fmt.Sprintf("chaos-nat-cone-%d", roamSeq))
+				sim.TriggerProbe()
+			}
 		}
 
 		// Brief randomized dwell so async monitors/timers/swaps interleave.
@@ -349,6 +394,11 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 	// naturally via WriteProbeDelay / keepalive / reconnect.
 	record("restore-all-clean")
 	sim.BlackholeDirect(false)
+	sim.BlackholeCallerIPv4(false)
+	sim.BlackholeCallerIPv6(false)
+	if opts.enableIPv6 {
+		sim.SetCallerIPv6(true)
+	}
 	for _, pr := range sim.peerRelays {
 		sim.BlackholePeerRelay(pr, false)
 		sim.SetPeerRelayImpairment(pr, natlab.Impairment{Latency: opts.peerRelayLatency})

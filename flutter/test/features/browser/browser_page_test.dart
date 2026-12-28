@@ -14,9 +14,7 @@ import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
-import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
-import '../../support/room_doubles.dart';
 import 'browser_test_support.dart';
 
 void main() {
@@ -38,22 +36,13 @@ void main() {
     return controller;
   }
 
-  Future<RoomController> room(List<RoomNode> nodes) async {
-    final controller = RoomController(
-      InMemoryRoomRepository(paired: true),
-      FakeRoomClient(
-        info: RoomInfo(room: 'ab12', self: 'meng', nodes: nodes),
-      ),
-    );
-    await controller.init();
-    return controller;
-  }
 
   Widget wrap(
-    BrowserWorkspaceController browserWorkspace,
-    RoomController roomController, {
+    BrowserWorkspaceController browserWorkspace, {
     String? initialUrl,
     void Function({bool focusAddress})? onExitToHub,
+    VoidCallback? onLastTabClosed,
+    VoidCallback? onFloatToTerminal,
   }) {
     return MaterialApp(
       theme: AppTheme.build(
@@ -62,10 +51,11 @@ void main() {
       ),
       home: BrowserPage(
         workspace: browserWorkspace,
-        roomController: roomController,
         palette: AppPalette.catppuccin,
         initialUrl: initialUrl,
         onExitToHub: onExitToHub,
+        onLastTabClosed: onLastTabClosed,
+        onFloatToTerminal: onFloatToTerminal,
       ),
     );
   }
@@ -79,6 +69,8 @@ void main() {
     String? initialUrl,
     String? url,
     void Function({bool focusAddress})? onExitToHub,
+    VoidCallback? onLastTabClosed,
+    VoidCallback? onFloatToTerminal,
     bool settle = true,
   }) async {
     final browserWorkspace = workspace(
@@ -89,16 +81,17 @@ void main() {
       await browserWorkspace.loadPersisted();
     }
     await browserWorkspace.ensureProxy();
-    final roomController = await room(nodes);
+    browserWorkspace.updateNodes(nodes);
     if (url != null) {
       browserWorkspace.newTab(url: url);
     }
     await tester.pumpWidget(
       wrap(
         browserWorkspace,
-        roomController,
         initialUrl: initialUrl,
         onExitToHub: onExitToHub,
+        onLastTabClosed: onLastTabClosed,
+        onFloatToTerminal: onFloatToTerminal,
       ),
     );
     if (settle) {
@@ -156,10 +149,10 @@ void main() {
     await tester.tap(find.byTooltip('Bookmark'));
     await tester.pumpAndSettle();
 
-    expect(browserWorkspace.isBookmarked('http://box.tunn:3000'), isTrue);
+    expect(browserWorkspace.libraryState.isBookmarked('http://box.tunn:3000'), isTrue);
     expect(find.byTooltip('Remove bookmark'), findsOneWidget);
     expect(find.byIcon(Icons.star_rounded), findsOneWidget);
-    final pinned = browserWorkspace.bookmarks.single;
+    final pinned = browserWorkspace.libraryState.bookmarks.single;
     expect(pinned.iconDataUrl, _onePixelPng);
     expect(pinned.standalone, isFalse);
     final stored = (await storage.loadBookmarks()).single;
@@ -169,7 +162,7 @@ void main() {
     await tester.tap(find.byTooltip('Remove bookmark'));
     await tester.pumpAndSettle();
 
-    expect(browserWorkspace.bookmarks, isEmpty);
+    expect(browserWorkspace.libraryState.bookmarks, isEmpty);
     expect(find.byIcon(Icons.star_border_rounded), findsOneWidget);
   });
 
@@ -235,9 +228,7 @@ void main() {
         () => testSocksEndpoint,
       ),
     );
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpWidget(wrap(browserWorkspace));
     await tester.pump();
 
     expect(find.byType(CircularProgressIndicator), findsOneWidget);
@@ -448,22 +439,6 @@ void main() {
     expect(find.text('Undo'), findsNothing);
     expect(find.byType(SnackBar), findsNothing);
 
-    // Closing a transient tab via × also closes without a SnackBar.
-    browserWorkspace.newTab(
-      url: 'https://github.com/org/repo/pull/42',
-      transient: true,
-    );
-    await tester.pump();
-    await tester.tap(find.byTooltip('Tabs'));
-    await tester.pumpAndSettle();
-    expect(find.byTooltip('Close tab'), findsNWidgets(2));
-    await tester.tap(find.byTooltip('Close tab').last);
-    await tester.pumpAndSettle();
-    expect(find.byType(TabSwitcherSheet), findsNothing);
-    expect(browserWorkspace.tabCount, 1);
-    expect(browserWorkspace.activeTab?.url, 'http://b.tunn:8080');
-    expect(find.text('Undo'), findsNothing);
-    expect(find.byType(SnackBar), findsNothing);
   });
 
   testWidgets('Close all confirms with more than one tab, clears them, and exits to hub',
@@ -573,7 +548,7 @@ void main() {
   });
 
   /// Pumps the page with one loaded tab, so the page-action menu has something
-  /// to act on (`workspace.hasPage` is true and its URL is non-empty).
+  /// to act on (`workspace.tabState.hasPage` is true and its URL is non-empty).
   Future<BrowserWorkspaceController> pumpLoadedPage(
     WidgetTester tester, {
     void Function({bool focusAddress})? onExitToHub,
@@ -702,7 +677,7 @@ void main() {
       (tester) async {
     final browserWorkspace = await pumpLoadedPage(tester);
 
-    expect(browserWorkspace.pageZoom, 1.0);
+    expect(browserWorkspace.tabState.pageZoom, 1.0);
 
     await tester.tap(find.byTooltip('More'));
     await tester.pumpAndSettle();
@@ -715,7 +690,7 @@ void main() {
     // A+ steps to the next factor.
     await tester.tap(find.byTooltip('Zoom in'));
     await tester.pumpAndSettle();
-    expect(browserWorkspace.pageZoom, 1.15);
+    expect(browserWorkspace.tabState.pageZoom, 1.15);
     expect(factory.last.pageZooms, [1.15]);
 
     // Re-opening the menu reflects the new per-tab state; tapping the
@@ -725,7 +700,7 @@ void main() {
     expect(find.text('115%'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('page-zoom-reset')));
     await tester.pumpAndSettle();
-    expect(browserWorkspace.pageZoom, 1.0);
+    expect(browserWorkspace.tabState.pageZoom, 1.0);
     expect(factory.last.pageZooms, [1.15, 1.0]);
 
     // A- from 100% steps down.
@@ -733,7 +708,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('Zoom out'));
     await tester.pumpAndSettle();
-    expect(browserWorkspace.pageZoom, 0.9);
+    expect(browserWorkspace.tabState.pageZoom, 0.9);
     expect(factory.last.pageZooms, [1.15, 1.0, 0.9]);
   });
 
@@ -1413,7 +1388,7 @@ void main() {
     await tester.tap(find.text('Fullscreen'));
     await tester.pumpAndSettle();
 
-    expect(browserWorkspace.activeStandalone, isTrue);
+    expect(browserWorkspace.tabState.activeStandalone, isTrue);
     expect(find.byKey(const ValueKey('browser-top-chrome')), findsNothing);
     expect(find.byKey(const ValueKey('address-display')), findsNothing);
     expect(find.byKey(const ValueKey('standalone-pill')), findsNothing);
@@ -1447,7 +1422,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Exit fullscreen'));
     await tester.pumpAndSettle();
-    expect(browserWorkspace.activeStandalone, isFalse);
+    expect(browserWorkspace.tabState.activeStandalone, isFalse);
     expect(find.byKey(const ValueKey('browser-top-chrome')), findsOneWidget);
   });
 
@@ -1467,6 +1442,26 @@ void main() {
 
     expect(browserWorkspace.tabs, isEmpty);
     expect(exits, [false]);
+  });
+
+  testWidgets('closing the last tab invokes onLastTabClosed instead of onExitToHub when provided',
+      (tester) async {
+    final exits = <bool>[];
+    var lastTabClosedCalls = 0;
+    final browserWorkspace = await pumpBrowser(
+      tester,
+      url: 'http://workstation-a.tunn:3000',
+      onExitToHub: ({bool focusAddress = false}) => exits.add(focusAddress),
+      onLastTabClosed: () => lastTabClosedCalls += 1,
+    );
+    final tab = browserWorkspace.activeTab!;
+
+    await browserWorkspace.closeTab(tab.id);
+    await tester.pumpAndSettle();
+
+    expect(browserWorkspace.tabs, isEmpty);
+    expect(lastTabClosedCalls, 1);
+    expect(exits, isEmpty);
   });
 
   testWidgets(
@@ -1522,7 +1517,7 @@ void main() {
     await tester.tap(find.text('Fullscreen'));
     await tester.pumpAndSettle();
 
-    expect(browserWorkspace.activeStandalone, isTrue);
+    expect(browserWorkspace.tabState.activeStandalone, isTrue);
     expect(find.byKey(const ValueKey('browser-top-chrome')), findsNothing);
 
     // 2. Open Find in page (temporarily overrides standalone to show the bar).
@@ -1552,7 +1547,7 @@ void main() {
     await tester.tap(find.text('Exit fullscreen'));
     await tester.pumpAndSettle();
 
-    expect(browserWorkspace.activeStandalone, isFalse);
+    expect(browserWorkspace.tabState.activeStandalone, isFalse);
     expect(find.byKey(const ValueKey('browser-top-chrome')), findsOneWidget);
   });
 
@@ -1586,7 +1581,7 @@ void main() {
     (tester) async {
       final browserWorkspace = workspace();
       await browserWorkspace.ensureProxy();
-      final roomController = await room(const [
+      browserWorkspace.updateNodes(const [
         RoomNode(name: 'gpu', status: NodeStatus.online),
       ]);
       final first = browserWorkspace.newTab(url: 'http://gpu.tunn:3000');
@@ -1604,7 +1599,6 @@ void main() {
           ),
           home: BrowserPage(
             workspace: browserWorkspace,
-            roomController: roomController,
             palette: AppPalette.catppuccin,
             tabBodyBuilder: (context, tab) {
               tabBodyBuilds += 1;
@@ -1629,7 +1623,7 @@ void main() {
 
       // Bookmark, recent, and node mutations must NOT rebuild the tab body or
       // the outer Scaffold.
-      await browserWorkspace.toggleBookmark(
+      await browserWorkspace.libraryState.toggleBookmark(
         url: 'http://gpu.tunn:3000',
         title: 'GPU',
       );
@@ -1645,8 +1639,8 @@ void main() {
       ]);
       await tester.pump();
 
-      await browserWorkspace.removeBookmark('http://gpu.tunn:3000');
-      await browserWorkspace.clearRecents();
+      await browserWorkspace.libraryState.removeBookmark('http://gpu.tunn:3000');
+      await browserWorkspace.libraryState.clearRecents();
       await tester.pump();
 
       expect(tabBodyBuilds, buildsBeforeLibraryChanges);
@@ -1687,53 +1681,42 @@ void main() {
   );
 
   testWidgets(
-    'didUpdateWidget rebinds workspace and roomController listeners',
+    'didUpdateWidget rebinds workspace listeners cleanly',
     (tester) async {
       final workspaceA = workspace();
       final workspaceB = workspace();
       await workspaceA.ensureProxy();
       await workspaceB.ensureProxy();
+      workspaceA.updateNodes(const [
+        RoomNode(name: 'alpha', status: NodeStatus.online),
+      ]);
+      workspaceB.updateNodes(const [
+        RoomNode(name: 'beta', status: NodeStatus.online),
+      ]);
       workspaceA.newTab(url: 'http://alpha.tunn:3000');
       workspaceB.newTab(url: 'http://beta.tunn:8080');
 
-      final roomA = await room(const [RoomNode(name: 'alpha', status: NodeStatus.online)]);
-      addTearDown(roomA.dispose);
-      final roomB = await room(const [RoomNode(name: 'beta', status: NodeStatus.online)]);
-      addTearDown(roomB.dispose);
-
-      await tester.pumpWidget(wrap(workspaceA, roomA));
+      await tester.pumpWidget(wrap(workspaceA));
       await tester.pumpAndSettle();
       expect(addressText(tester), 'alpha.tunn:3000');
       expect(workspaceA.nodes.map((n) => n.name), ['alpha']);
 
-      // Swap both workspace and roomController on the existing State.
-      await tester.pumpWidget(wrap(workspaceB, roomB));
+      // Swap workspace on the existing State.
+      await tester.pumpWidget(wrap(workspaceB));
       await tester.pumpAndSettle();
       expect(addressText(tester), 'beta.tunn:8080');
       expect(workspaceB.nodes.map((n) => n.name), ['beta']);
 
-      // Mutations on the old roomController/workspace must NOT update the page
-      // or workspaceB.
-      roomA.applyWatchedRoom(
-        const RoomInfo(
-          room: 'ab12',
-          self: 'meng',
-          nodes: [RoomNode(name: 'stale', status: NodeStatus.online)],
-        ),
-      );
+      // Mutations on the old workspace must NOT update the page.
       workspaceA.newTab(url: 'http://stale.tunn:9000');
       await tester.pump();
       expect(addressText(tester), 'beta.tunn:8080');
       expect(workspaceB.nodes.map((n) => n.name), ['beta']);
 
-      // Mutations on the new roomController/workspace DO update the page.
-      roomB.applyWatchedRoom(
-        const RoomInfo(
-          room: 'ab12',
-          self: 'meng',
-          nodes: [RoomNode(name: 'gamma', status: NodeStatus.online)],
-        ),
-      );
+      // Mutations on the new workspace DO update the page.
+      workspaceB.updateNodes(const [
+        RoomNode(name: 'gamma', status: NodeStatus.online),
+      ]);
       workspaceB.newTab(url: 'http://gamma.tunn:5173');
       await tester.pump();
       expect(addressText(tester), 'gamma.tunn:5173');
@@ -1798,6 +1781,65 @@ void main() {
       expect(findCounter(tester), '1/2');
     },
   );
+
+  group('float to terminal controls', () {
+    testWidgets('hidden when onFloatToTerminal is null', (tester) async {
+      await pumpBrowser(tester, url: 'https://example.com');
+      expect(find.byKey(const ValueKey('browser-float-button')), findsNothing);
+
+      await tester.tap(find.byTooltip('More'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('page-action-float')), findsNothing);
+      expect(find.text('Minimize to floating window'), findsNothing);
+    });
+
+    testWidgets(
+      'shown in top bar and actions sheet when onFloatToTerminal is provided',
+      (tester) async {
+        var floatCalls = 0;
+        await pumpBrowser(
+          tester,
+          url: 'https://example.com/guide',
+          onFloatToTerminal: () => floatCalls += 1,
+        );
+
+        final floatBtn = find.byKey(const ValueKey('browser-float-button'));
+        expect(floatBtn, findsOneWidget);
+        await tester.tap(floatBtn);
+        await tester.pump();
+        expect(floatCalls, 1);
+
+        // Also accessible via the More page-actions sheet (e.g. in fullscreen).
+        await tester.tap(find.byTooltip('More'));
+        await tester.pumpAndSettle();
+        final sheetRow = find.byKey(const ValueKey('page-action-float'));
+        expect(sheetRow, findsOneWidget);
+        expect(find.text('Minimize to floating window'), findsOneWidget);
+        await tester.tap(sheetRow);
+        await tester.pumpAndSettle();
+        expect(floatCalls, 2);
+      },
+    );
+
+    testWidgets(
+      'float button is disabled when there is no active page URL',
+      (tester) async {
+        var floatCalls = 0;
+        await pumpBrowser(
+          tester,
+          onFloatToTerminal: () => floatCalls += 1,
+        );
+
+        final floatBtnFinder = find.byKey(
+          const ValueKey('browser-float-button'),
+        );
+        expect(floatBtnFinder, findsOneWidget);
+        final iconButton = tester.widget<IconButton>(floatBtnFinder);
+        expect(iconButton.onPressed, isNull);
+        expect(floatCalls, 0);
+      },
+    );
+  });
 }
 
 /// A valid 1×1 PNG as a `data:` URI, standing in for a captured favicon.

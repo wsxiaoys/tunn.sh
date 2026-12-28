@@ -25,6 +25,7 @@ type bindKey struct {
 type bindAttempt struct {
 	vni       uint32
 	relayAddr *net.UDPAddr
+	token     string
 
 	ready      chan struct{}
 	readyOnce  sync.Once
@@ -120,7 +121,7 @@ func (b *Binder) HandleControl(vni uint32, from net.Addr, payload []byte) {
 		default:
 		}
 		att.setNonce(nonce)
-		if ans := link.EncodeGeneveBindAnswer(vni, nonce); ans != nil {
+		if ans := link.EncodeGeneveBindAnswer(vni, nonce, att.token); ans != nil {
 			_, _ = b.writeTo(ans, from)
 		}
 		att.markReady()
@@ -166,6 +167,7 @@ func (b *Binder) BindCancel(ctx context.Context, relayAddr *net.UDPAddr, vni uin
 	att := &bindAttempt{
 		vni:       vni,
 		relayAddr: target,
+		token:     token,
 		ready:     make(chan struct{}),
 		acked:     make(chan struct{}),
 		cancel:    make(chan struct{}),
@@ -257,7 +259,7 @@ phase1:
 			if retries%phase2ReqRefreshEvery == 0 {
 				_, _ = b.writeTo(reqPkt, target)
 			} else if nonce, ok := att.getNonce(); ok {
-				if ans := link.EncodeGeneveBindAnswer(vni, nonce); ans != nil {
+				if ans := link.EncodeGeneveBindAnswer(vni, nonce, att.token); ans != nil {
 					_, _ = b.writeTo(ans, target)
 				}
 			} else {
@@ -289,12 +291,24 @@ func (b *Binder) retryAnswerBG(att *bindAttempt, cleanup func()) {
 			default:
 			}
 			if nonce, ok := att.getNonce(); ok {
-				if ans := link.EncodeGeneveBindAnswer(att.vni, nonce); ans != nil {
+				if ans := link.EncodeGeneveBindAnswer(att.vni, nonce, att.token); ans != nil {
 					_, _ = b.writeTo(ans, att.relayAddr)
 				}
 			}
 			backoff = min(backoff*2, bindMaxBackoff)
 			timer.Reset(backoff)
 		}
+	}
+}
+
+// Unbind sends a best-effort GeneveUnbind control datagram to relayAddr so the
+// relay immediately releases its VNI forwarding slot instead of waiting for
+// steady-state idle expiry.
+func (b *Binder) Unbind(relayAddr *net.UDPAddr, vni uint32, token string) {
+	if b == nil || relayAddr == nil {
+		return
+	}
+	if pkt := link.EncodeGeneveUnbind(vni, token); pkt != nil {
+		_, _ = b.writeTo(pkt, relayAddr)
 	}
 }

@@ -121,13 +121,12 @@ func TestAPNsPush200HeadersBodyAndBase64Key(t *testing.T) {
 	targetFP := "SHA256:target-fp"
 	otherDEK := "other-recipient-wrapped-dek-must-not-appear"
 	ep := Endpoint{
-		FP:          targetFP,
-		Platform:    "ios",
-		Env:         "prod",
-		Token:       "deadbeef0123456789abcdef",
-		Room:        "hazy-gecko-59",
-		Node:        "gpu",
-		HostEd25519: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey",
+		FP:       targetFP,
+		Platform: "ios",
+		Env:      "prod",
+		Token:    "deadbeef0123456789abcdef",
+		Room:     "hazy-gecko-59",
+		Node:     "gpu",
 	}
 	// Untrimmed envelope with 2 keys must be rejected by Push.
 	untrimmed := &proto.AlertEnvelope{
@@ -199,11 +198,13 @@ func TestAPNsPush200HeadersBodyAndBase64Key(t *testing.T) {
 		tunn["id"] != "alert-id-1" ||
 		tunn["room"] != "hazy-gecko-59" ||
 		tunn["node"] != "gpu" ||
-		tunn["host_ed25519"] != ep.HostEd25519 ||
 		tunn["ct"] != "Y2lwaGVydGV4dA==" ||
 		tunn["sig"] != "c2lnbmF0dXJl" ||
 		tunn["key"] != "target-dek" {
 		t.Fatalf("tunn = %+v", tunn)
+	}
+	if _, hasHostEd := tunn["host_ed25519"]; hasHostEd {
+		t.Fatalf("tunn payload must not include removed host_ed25519 field: %+v", tunn)
 	}
 	if _, hasKeys := tunn["keys"]; hasKeys {
 		t.Fatalf("tunn payload must carry singular key, not keys map: %+v", tunn)

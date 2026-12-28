@@ -89,7 +89,6 @@ object TunnNotificationHelper {
         done: Int,
         isEnd: Boolean,
     ) {
-        ensureLiveChannel(context)
         val presentation = formatLiveSummaryNotification(
             working = working,
             blocked = blocked,
@@ -97,6 +96,10 @@ object TunnNotificationHelper {
             done = done,
             isEnd = isEnd,
         )
+        if (!presentation.ongoing && !isLiveSummaryShown(context)) {
+            return
+        }
+        ensureLiveChannel(context)
 
         val launchIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP

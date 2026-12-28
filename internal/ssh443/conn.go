@@ -129,20 +129,28 @@ func (c *Conn) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// closeWriteDeadline bounds the best-effort WebSocket Close frame sent during
+// teardown so Close() never stalls behind a full or half-open TCP send buffer.
+const closeWriteDeadline = 50 * time.Millisecond
+
 // Close sends a close frame (best effort) and closes the transport. It is safe
-// to call more than once and races with a blocked Read (which returns).
+// to call more than once and races with a blocked Read or Write (which return).
 func (c *Conn) Close() error {
+	c.closeWith([]byte{0x03, 0xE8}) // 1000 normal
+	return nil
+}
+
+func (c *Conn) closeWith(code []byte) {
 	c.once.Do(func() {
-		c.stopKeepalive()
-		c.writeMu.Lock()
-		if !c.closed.Load() {
-			_ = c.writeFrameLocked(opClose, []byte{0x03, 0xE8}) // 1000 normal
-		}
 		c.closed.Store(true)
-		c.writeMu.Unlock()
+		c.stopKeepalive()
+		if c.writeMu.TryLock() {
+			_ = c.Conn.SetWriteDeadline(time.Now().Add(closeWriteDeadline))
+			_ = c.writeFrameRawLocked(opClose, code)
+			c.writeMu.Unlock()
+		}
 		_ = c.Conn.Close()
 	})
-	return nil
 }
 
 // nextMessage parses frames until one complete binary message is available in
@@ -300,18 +308,11 @@ func (c *Conn) readPayload(f frame) ([]byte, error) {
 
 // handleClose answers the peer's close frame and tears the transport down.
 func (c *Conn) handleClose(payload []byte) {
-	c.stopKeepalive()
 	echo := []byte{0x03, 0xE8} // 1000 normal closure
 	if len(payload) >= 2 {
 		echo = payload[:2]
 	}
-	c.writeMu.Lock()
-	if !c.closed.Load() {
-		_ = c.writeFrameLocked(opClose, echo)
-	}
-	c.closed.Store(true)
-	c.writeMu.Unlock()
-	_ = c.Conn.Close()
+	c.closeWith(echo)
 }
 
 func (c *Conn) writeFrame(op byte, payload []byte) error {
@@ -325,6 +326,13 @@ func (c *Conn) writeFrameLocked(op byte, payload []byte) error {
 	if c.closed.Load() {
 		return net.ErrClosed
 	}
+	return c.writeFrameRawLocked(op, payload)
+}
+
+// writeFrameRawLocked encodes and writes one masked frame without checking
+// c.closed (used by writeFrameLocked and the best-effort Close frame). The
+// caller holds writeMu.
+func (c *Conn) writeFrameRawLocked(op byte, payload []byte) error {
 	n := len(payload)
 	var hdr [14]byte
 	hdr[0] = 0x80 | op

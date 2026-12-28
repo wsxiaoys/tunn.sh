@@ -29,7 +29,6 @@ import (
 	"tunn.sh/internal/tnet"
 	"tunn.sh/internal/tun"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/stun"
 )
 
 const (
@@ -41,7 +40,7 @@ const (
 // room-node and exit-node dialing.
 type Client interface {
 	DialContext(ctx context.Context, network, addr string) (net.Conn, error)
-	DialExit(ctx context.Context, node exit.ExitNode) (exit.DialResult, error)
+	ExitClientConfig(logw io.Writer, onStatusChange func(exit.ExitNode, exit.Status)) exit.ClientConfig
 	SetNodes(nodes []tnet.Node)
 	NotifyNetworkChange()
 	Close() error
@@ -51,13 +50,9 @@ var _ Client = (*tnet.Client)(nil)
 
 // Config configures a managed TUN VPN session.
 type Config struct {
-	Device wgtun.Device
-	MTU    int
-	Relay  string
-	// User is retained for caller compatibility; tnet dials the relay as its
-	// default SSH user because the relay authorizes by key, so User is not
-	// forwarded.
-	User           string
+	Device         wgtun.Device
+	MTU            int
+	Relay          string
 	Signer         ssh.Signer
 	HostKeyPin     string
 	Nodes          []exitdial.NodeEntry
@@ -224,18 +219,6 @@ func Start(cfg Config) (*Session, error) {
 	}
 	s.client = client
 
-	var peerRelayDial exit.DialFunc
-	if prd, ok := client.(interface {
-		DialExitPeerRelay(ctx context.Context, node exit.ExitNode) (exit.DialResult, error)
-	}); ok {
-		peerRelayDial = prd.DialExitPeerRelay
-	}
-	var directDial exit.DialFunc
-	if dd, ok := client.(interface {
-		DialExitDirect(ctx context.Context, node exit.ExitNode) (exit.DialResult, error)
-	}); ok {
-		directDial = dd.DialExitDirect
-	}
 	var onStatusChange func(exit.ExitNode, exit.Status)
 	if cfg.OnExitStatus != nil {
 		cb := cfg.OnExitStatus
@@ -243,31 +226,12 @@ func Start(cfg Config) (*Session, error) {
 			cb(node.Name, status)
 		}
 	}
-	var onReset func()
-	if cr, ok := client.(interface{ ClearExitDegraded() }); ok {
-		onReset = cr.ClearExitDegraded
-	}
-	var onPeerRelayDegraded func(node exit.ExitNode, relayName string)
-	if prd, ok := client.(interface {
-		MarkPeerRelayDegraded(node exit.ExitNode, relayName string)
-	}); ok {
-		onPeerRelayDegraded = prd.MarkPeerRelayDegraded
-	}
-	s.exitClient = exit.NewClient(exit.ClientConfig{
-		Dial:                client.DialExit,
-		PeerRelayDial:       peerRelayDial,
-		DirectDial:          directDial,
-		OnStatusChange:      onStatusChange,
-		OnReset:             onReset,
-		OnPeerRelayDegraded: onPeerRelayDegraded,
-		Log:                 logw,
-	})
+	s.exitClient = exit.NewClient(client.ExitClientConfig(logw, onStatusChange))
 	s.UpdateNodes(cfg.Nodes)
 
-	directHosts := defaultDirectHosts()
 	router := exitroute.New(cfg.RoutePolicy)
-	router.SetDirectHosts(directHosts)
-	engineDirectHosts := appendDirectHost(directHosts, cfg.Relay)
+	router.SetDirectHosts(exitdial.DirectHosts())
+	engineDirectHosts := exitdial.DirectHosts(cfg.Relay)
 	eng, err := tun.Start(tun.Config{
 		Device:                  cfg.Device,
 		MTU:                     cfg.MTU,
@@ -460,29 +424,42 @@ func (s *Session) SetRewriteHosts(origins []string) {
 	}
 }
 
+// NotifyNetworkChange refreshes direct-host bypass IPs, notifies the tnet
+// client of an underlying physical network change (resetting its scoped relay
+// and node pools without blocking), and resets the active exit transport
+// (keeping the selected exit node intact).
+func (s *Session) NotifyNetworkChange() {
+	sessionLogf(s.logw, "tun: notify network change")
+	if eng := s.engine.Load(); eng != nil {
+		eng.RefreshDirectHosts()
+	}
+	if s.client != nil {
+		s.client.NotifyNetworkChange()
+	}
+	if s.exitClient != nil {
+		s.exitClient.Reset()
+	}
+}
+
 // SetDefaultInterface updates the Darwin InterfaceBinder physical interface
 // index (IP_BOUND_IF / IPV6_BOUND_IF). On an actual interface switch
-// (Wi-Fi <-> Cellular), it notifies the tnet client of the network change
-// (resetting its scoped relay and node pools without blocking) and resets the
-// active exit transport (keeping the selected exit node intact).
+// (Wi-Fi <-> Cellular), it delegates to NotifyNetworkChange to refresh direct
+// host IPs, reset scoped relay/node pools, and reset the active exit transport
+// (keeping the selected exit node intact).
 func (s *Session) SetDefaultInterface(ifIndex uint32) {
 	prev := s.binder.InterfaceIndex()
 	s.binder.SetInterfaceIndex(ifIndex)
 	willReset := prev != 0 && prev != ifIndex
 	sessionLogf(s.logw, "tun: default interface %d -> %d reset=%t", prev, ifIndex, willReset)
+	if willReset {
+		s.NotifyNetworkChange()
+		return
+	}
 	if ifIndex != 0 && prev != ifIndex {
 		if eng := s.engine.Load(); eng != nil {
 			// Re-seed direct STUN host IPs once a physical interface is bound
-			// (both on initial Darwin startup and after Wi-Fi <-> Cellular roam).
+			// on initial Darwin startup before any previous interface existed.
 			eng.RefreshDirectHosts()
-		}
-	}
-	if willReset {
-		if s.client != nil {
-			s.client.NotifyNetworkChange()
-		}
-		if s.exitClient != nil {
-			s.exitClient.Reset()
 		}
 	}
 }
@@ -547,40 +524,6 @@ func (s *Session) Close() {
 			_ = s.client.Close()
 		}
 	})
-}
-
-// defaultDirectHosts builds the list of dedicated STUN server hostnames whose
-// IPs are pre-seeded as always-direct so NAT detection never hairpins through
-// the exit node even when OS-cached DNS IPs are reused.
-func defaultDirectHosts() []string {
-	hosts := make([]string, 0, len(stun.DefaultSecondaries))
-	for _, raw := range stun.DefaultSecondaries {
-		h := strings.TrimSpace(raw)
-		if hostOnly, _, err := net.SplitHostPort(h); err == nil {
-			h = hostOnly
-		}
-		h = strings.TrimSpace(h)
-		if h != "" {
-			hosts = append(hosts, h)
-		}
-	}
-	return hosts
-}
-
-// appendDirectHost returns a copy of base with raw's host (port and IPv6
-// brackets stripped) appended when non-empty.
-func appendDirectHost(base []string, raw string) []string {
-	out := make([]string, len(base), len(base)+1)
-	copy(out, base)
-	h := strings.TrimSpace(raw)
-	if hostOnly, _, err := net.SplitHostPort(h); err == nil {
-		h = hostOnly
-	}
-	h = strings.Trim(strings.TrimSpace(h), "[]")
-	if h != "" {
-		out = append(out, h)
-	}
-	return out
 }
 
 func logEnabled(w io.Writer) bool {

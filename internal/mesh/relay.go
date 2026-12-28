@@ -123,16 +123,53 @@ func publicCandidates(in []link.Candidate) []link.Candidate {
 	return out
 }
 
+// NormalizeRelayExclude trims whitespace, drops empty or oversized names (when
+// maxNameLen > 0), deduplicates case-insensitively, and caps the result at
+// maxCount (when maxCount > 0). It returns the cleaned slice (preserving first
+// trimmed casing) alongside its lowercase lookup set so callers can share one
+// normalized exclusion set across in-room picking and external AMP filtering.
+func NormalizeRelayExclude(in []string, maxCount, maxNameLen int) ([]string, map[string]struct{}) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	capHint := len(in)
+	if maxCount > 0 && capHint > maxCount {
+		capHint = maxCount
+	}
+	seen := make(map[string]struct{}, capHint)
+	out := make([]string, 0, capHint)
+	for _, name := range in {
+		name = strings.TrimSpace(name)
+		if name == "" || (maxNameLen > 0 && len(name) > maxNameLen) {
+			continue
+		}
+		key := strings.ToLower(name)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, name)
+		if maxCount > 0 && len(out) >= maxCount {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, seen
+}
+
 // PickRelays returns up to max in-room nodes that can serve as a peer relay
 // for callerKey reaching targetKey: best first, for parallel racing. It reads
 // the room's online nodes room-wide (held here and, on Redis, held elsewhere),
-// excludes the caller and the target, and requires a node to advertise the
-// relay capability. The caller's observed TCP source IP and candidates anchor
-// the ranking; the target's are read from its own node view.
+// excludes the caller, the target, and any node whose lowercase name appears in
+// exclude (normalized via NormalizeRelayExclude), and requires a node to
+// advertise the relay capability. The caller's observed TCP source IP and
+// candidates anchor the ranking; the target's are read from its own node view.
 //
 // It returns nil when the room cannot be read or holds no eligible relay, so a
 // caller can report "no peer relay available" after one round trip.
-func (m *Mesh) PickRelays(roomID, callerKey, targetKey, callerIP string, callerCands []link.Candidate, max int, exclude ...string) []RelayPeer {
+func (m *Mesh) PickRelays(roomID, callerKey, targetKey, callerIP string, callerCands []link.Candidate, max int, exclude map[string]struct{}) []RelayPeer {
 	if max <= 0 {
 		return nil
 	}
@@ -158,7 +195,7 @@ func (m *Mesh) PickRelays(roomID, callerKey, targetKey, callerIP string, callerC
 			an.bHasSrflx = hasSrflx(peers[i].Candidates)
 		}
 	}
-	picked := pickRelays(peers, callerKey, targetKey, an, max, exclude...)
+	picked := pickRelays(peers, callerKey, targetKey, an, max, exclude)
 	var out []RelayPeer
 	for _, p := range picked {
 		if p.Name == "" {
@@ -195,29 +232,22 @@ func (m *Mesh) PickRelays(roomID, callerKey, targetKey, callerIP string, callerC
 // target's edge region, then one matching either, then the rest), then by
 // platform (linux/* before others), then by earlier Since (longer uptime). At
 // most max are returned.
-func pickRelays(peers []relayPeer, callerKey, targetKey string, an relayAnchors, max int, exclude ...string) []relayPeer {
+func pickRelays(peers []relayPeer, callerKey, targetKey string, an relayAnchors, max int, exclude map[string]struct{}) []relayPeer {
 	type ranked struct {
 		p     relayPeer
 		tier  int
 		score int
 		plat  int
 	}
-	var excluded map[string]bool
-	for _, name := range exclude {
-		if norm := strings.ToLower(strings.TrimSpace(name)); norm != "" {
-			if excluded == nil {
-				excluded = make(map[string]bool, len(exclude))
-			}
-			excluded[norm] = true
-		}
-	}
 	var rs []ranked
 	for _, p := range peers {
 		if p.Key == callerKey || p.Key == targetKey {
 			continue
 		}
-		if len(excluded) > 0 && p.Name != "" && excluded[strings.ToLower(strings.TrimSpace(p.Name))] {
-			continue
+		if len(exclude) > 0 && p.Name != "" {
+			if _, skip := exclude[strings.ToLower(strings.TrimSpace(p.Name))]; skip {
+				continue
+			}
 		}
 		if !slices.Contains(p.Kinds, proto.StreamRelay) {
 			continue

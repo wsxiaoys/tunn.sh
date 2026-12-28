@@ -322,15 +322,15 @@ func TestHCRichStatusTitleProgressSinceAndApp(t *testing.T) {
 		t.Fatalf("len(tabs) = %d, want 2", len(tabs))
 	}
 
-	if tabs[0].Title != "Fix login race" || tabs[0].App != "claude" || tabs[0].WorkspaceLabel != "api" || tabs[0].CwdLabel != "" {
-		t.Errorf("tab[0] = (title=%q app=%q wsLabel=%q cwdLabel=%q)", tabs[0].Title, tabs[0].App, tabs[0].WorkspaceLabel, tabs[0].CwdLabel)
+	if tabs[0].Title != "Fix login race" || tabs[0].App != "claude" || tabs[0].Workspace != "" || tabs[0].WorkspaceLabel != "" || tabs[0].CwdLabel != "api" {
+		t.Errorf("tab[0] = (title=%q app=%q ws=%q wsLabel=%q cwdLabel=%q)", tabs[0].Title, tabs[0].App, tabs[0].Workspace, tabs[0].WorkspaceLabel, tabs[0].CwdLabel)
 	}
 	if tabs[0].Status == nil || tabs[0].Status.Progress == nil || *tabs[0].Status.Progress != 65 || tabs[0].Status.Since != "2026-12-06T07:30:15Z" {
 		t.Errorf("tab[0].Status = %+v, want Progress=65 Since=2026-12-06T07:30:15Z", tabs[0].Status)
 	}
 
-	if tabs[1].Title != "deploy" || tabs[1].App != "codex" || tabs[1].CwdLabel != "" {
-		t.Errorf("tab[1] = (title=%q app=%q cwdLabel=%q)", tabs[1].Title, tabs[1].App, tabs[1].CwdLabel)
+	if tabs[1].Title != "deploy" || tabs[1].App != "codex" || tabs[1].Workspace != "" || tabs[1].WorkspaceLabel != "" || tabs[1].CwdLabel != "api" {
+		t.Errorf("tab[1] = (title=%q app=%q ws=%q wsLabel=%q cwdLabel=%q)", tabs[1].Title, tabs[1].App, tabs[1].Workspace, tabs[1].WorkspaceLabel, tabs[1].CwdLabel)
 	}
 	if tabs[1].Status == nil || tabs[1].Status.Progress != nil {
 		t.Errorf("tab[1].Status = %+v, want Progress=nil for out-of-range 105", tabs[1].Status)

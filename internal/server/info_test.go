@@ -70,13 +70,15 @@ func TestWriteInfoNotes(t *testing.T) {
 	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	admin := store.Device{Name: "admin", Key: "a"}
-	gpu := store.Node{Name: "gpu-1", Key: "g", Note: "gpu: training"}
-	mac := store.Node{Name: "mac", Key: "m", Note: "laptop: light work"}
+	gpu := store.Node{Name: "gpu-1", Key: "g"}
+	mac := store.Node{Name: "mac", Key: "m"}
 	room := store.Room{ID: "hazy-gecko-59", Devices: []store.Device{admin}, Nodes: []store.Node{gpu, mac}}
-	online := []mesh.NodeInfo{{Name: "gpu-1", Key: "g", Platform: "linux/amd64"}}
+	online := []mesh.NodeInfo{{Name: "gpu-1", Key: "g", Platform: "linux/amd64", Note: "gpu: training"}}
 
 	var b bytes.Buffer
-	s.writeInfo(&b, room, store.LookupResult{Room: room, Device: &admin}, online)
+	s.writeInfoWithNotes(&b, room, store.LookupResult{Room: room, Device: &admin}, online, map[string]string{
+		"m": "laptop: light work",
+	})
 	want := `room hazy-gecko-59 · you are admin (1/2 online)
 
 gpu-1   linux/amd64   gpu: training   ssh gpu-1.tunn
@@ -94,10 +96,12 @@ func TestWriteInfoLongNoteWraps(t *testing.T) {
 	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	admin := store.Device{Name: "admin", Key: "a"}
-	tiny := store.Node{Name: "tinybox", Key: "t",
-		Note: "this is a remote computer california mostly used as a test box"}
+	tiny := store.Node{Name: "tinybox", Key: "t"}
 	room := store.Room{ID: "hazy-gecko-59", Devices: []store.Device{admin}, Nodes: []store.Node{tiny}}
-	online := []mesh.NodeInfo{{Name: "tinybox", Key: "t", Platform: "linux/amd64"}}
+	online := []mesh.NodeInfo{{
+		Name: "tinybox", Key: "t", Platform: "linux/amd64",
+		Note: "this is a remote computer california mostly used as a test box",
+	}}
 
 	var b bytes.Buffer
 	s.writeInfo(&b, room, store.LookupResult{Room: room, Device: &admin}, online)
@@ -117,9 +121,9 @@ func TestWriteInfoMaxLengthNote(t *testing.T) {
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	admin := store.Device{Name: "admin", Key: "a"}
 	note := strings.Repeat("x", store.MaxNote)
-	tiny := store.Node{Name: "tinybox", Key: "t", Note: note}
+	tiny := store.Node{Name: "tinybox", Key: "t"}
 	room := store.Room{ID: "hazy-gecko-59", Devices: []store.Device{admin}, Nodes: []store.Node{tiny}}
-	online := []mesh.NodeInfo{{Name: "tinybox", Key: "t", Platform: "linux/amd64"}}
+	online := []mesh.NodeInfo{{Name: "tinybox", Key: "t", Platform: "linux/amd64", Note: note}}
 
 	var b bytes.Buffer
 	s.writeInfo(&b, room, store.LookupResult{Room: room, Device: &admin}, online)
@@ -225,7 +229,7 @@ func TestWriteInfoJSON(t *testing.T) {
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	admin := store.Device{Name: "admin", Key: "a"}
 	fullNote := strings.Repeat("x", store.MaxNote)
-	mac := store.Node{Name: "mac", Key: "m", Note: fullNote}
+	mac := store.Node{Name: "mac", Key: "m"}
 	tinybox := store.Node{Name: "tinybox", Key: "t"}
 	room := store.Room{ID: "hazy-gecko-59", Devices: []store.Device{admin}, Nodes: []store.Node{mac, tinybox}}
 	since := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
@@ -234,11 +238,13 @@ func TestWriteInfoJSON(t *testing.T) {
 		NAT: "symmetric", Shell: "zellij attach -c tunn", Region: "sjc", Since: since,
 	}}
 
-	var b bytes.Buffer
 	adminMe := store.LookupResult{Room: room, Device: &admin}
-	if code := s.writeInfoJSON(&b, room, adminMe, online); code != 0 {
-		t.Fatalf("writeInfoJSON = %d", code)
+	rawBytes, err := marshalInfoJSONWithState(room, adminMe, online, nil, map[string]string{"m": fullNote}, nil)
+	if err != nil {
+		t.Fatalf("marshalInfoJSONWithState = %v", err)
 	}
+	var b bytes.Buffer
+	b.Write(rawBytes)
 	var out infoOutput
 	if err := json.Unmarshal(b.Bytes(), &out); err != nil {
 		t.Fatalf("not JSON: %v\n%s", err, b.String())
@@ -348,17 +354,19 @@ func TestWriteInfoNetColumn(t *testing.T) {
 	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	admin := store.Device{Name: "admin", Key: "a"}
-	gpu := store.Node{Name: "gpu-1", Key: "g", Note: "training box"}
+	gpu := store.Node{Name: "gpu-1", Key: "g"}
 	macbook := store.Node{Name: "macbook", Key: "m"}
-	mini := store.Node{Name: "mini", Key: "x", Note: "home server"}
+	mini := store.Node{Name: "mini", Key: "x"}
 	room := store.Room{ID: "amber-fox-42", Devices: []store.Device{admin}, Nodes: []store.Node{gpu, macbook, mini}}
 	online := []mesh.NodeInfo{
-		{Name: "gpu-1", Key: "g", Platform: "linux/amd64", Region: "sjc", NAT: "cone", Since: time.Now().Add(-73 * time.Hour)},
+		{Name: "gpu-1", Key: "g", Platform: "linux/amd64", Note: "training box", Region: "sjc", NAT: "cone", Since: time.Now().Add(-73 * time.Hour)},
 		{Name: "macbook", Key: "m", Platform: "darwin/arm64", Region: "sin", NAT: "symmetric", Since: time.Now().Add(-4*time.Hour - 30*time.Minute)},
 	}
 
 	var b bytes.Buffer
-	s.writeInfo(&b, room, store.LookupResult{Room: room, Device: &admin}, online)
+	s.writeInfoWithNotes(&b, room, store.LookupResult{Room: room, Device: &admin}, online, map[string]string{
+		"x": "home server",
+	})
 	want := `room amber-fox-42 · you are admin (2/3 online)
 
 gpu-1     linux/amd64    sjc · cone · up 3d        training box   ssh gpu-1.tunn
@@ -936,9 +944,11 @@ func TestInfoStatus(t *testing.T) {
 		Devices: []store.Device{dev},
 		Nodes: []store.Node{
 			{Name: "now-sleep", Key: "k-now-sleep", Upstream: "now"},
-			{Name: "notouch-off", Key: "k-notouch-off", Upstream: "notouch"},
-			{Name: "rig-unconfigured", Key: "k-rig-unconfigured", Upstream: "rig", Restricted: true},
-			{Name: "now-awake", Key: "k-now-awake", Upstream: "now"},
+			{Name: "now-handle-sleep", Key: "k-now-handle-sleep", Upstream: "now/now-handle-sleep"},
+			{Name: "renamed-sleep", Key: "k-renamed-sleep", Upstream: "now/sb-a1b2"},
+			{Name: "notouch-off", Key: "k-notouch-off", Upstream: "notouch/notouch-off"},
+			{Name: "rig-unconfigured", Key: "k-rig-unconfigured", Upstream: "rig/rig-unconfigured", Restricted: true},
+			{Name: "now-awake", Key: "k-now-awake", Upstream: "now/now-awake"},
 			{Name: "plain-off", Key: "k-plain-off"},
 			{Name: "plain-on", Key: "k-plain-on"},
 		},
@@ -965,6 +975,8 @@ func TestInfoStatus(t *testing.T) {
 
 	want := map[string]string{
 		"now-sleep":        nodeStatusSleeping,
+		"now-handle-sleep": nodeStatusSleeping,
+		"renamed-sleep":    nodeStatusSleeping,
 		"notouch-off":      nodeStatusOffline,
 		"rig-unconfigured": nodeStatusOffline,
 		"now-awake":        nodeStatusOnline,
@@ -1215,5 +1227,73 @@ func TestInfoWatchDevicesAndAttachSSHNoReemit(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("watch did not exit on cancel")
+	}
+}
+
+func TestMarshalInfoJSONPersistedHostKey(t *testing.T) {
+	t.Parallel()
+	const (
+		sleepingKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISleepingHostKey"
+		offlineKey  = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOfflineHostKey"
+		persistedOn = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPersistedOnlineKey"
+		liveOn      = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILiveLeaseHostKey"
+	)
+	admin := store.Device{Name: "admin", Key: "a"}
+	sleepingNode := store.Node{Name: "now-box", Key: "s", HostKey: sleepingKey, Upstream: "now/sb-1"}
+	offlineNode := store.Node{Name: "mac", Key: "m", HostKey: offlineKey}
+	freshNode := store.Node{Name: "never-connected", Key: "f"}
+	onlineNode := store.Node{Name: "gpu", Key: "g", HostKey: persistedOn}
+	room := store.Room{
+		ID:      "hazy-gecko-59",
+		Devices: []store.Device{admin},
+		Nodes:   []store.Node{onlineNode, offlineNode, freshNode, sleepingNode},
+	}
+	online := []mesh.NodeInfo{
+		{Name: "gpu", Key: "g", Platform: "linux/amd64", HostKey: liveOn},
+	}
+	wakeable := func(m store.Node) bool {
+		up, _ := m.UpstreamTarget()
+		return up == "now"
+	}
+
+	b, err := marshalInfoJSONWithAgents(room, store.LookupResult{Room: room, Device: &admin}, online, nil, wakeable)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var out infoOutput
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]infoNode{}
+	for _, n := range out.Nodes {
+		byName[n.Name] = n
+	}
+
+	if got := byName["now-box"]; got.Status != nodeStatusSleeping || got.HostKey != sleepingKey {
+		t.Errorf("sleeping node = %+v, want status=%q host_key=%q", got, nodeStatusSleeping, sleepingKey)
+	}
+	if got := byName["mac"]; got.Status != nodeStatusOffline || got.HostKey != offlineKey {
+		t.Errorf("offline node = %+v, want status=%q host_key=%q", got, nodeStatusOffline, offlineKey)
+	}
+	if got := byName["gpu"]; got.Status != nodeStatusOnline || got.HostKey != liveOn {
+		t.Errorf("online node = %+v, want status=%q host_key=%q", got, nodeStatusOnline, liveOn)
+	}
+	if got := byName["never-connected"]; got.Status != nodeStatusOffline || got.HostKey != "" {
+		t.Errorf("never-connected node = %+v, want status=%q host_key empty", got, nodeStatusOffline)
+	}
+	// Verify omitempty: raw JSON for never-connected must not contain "host_key".
+	var raw struct {
+		Nodes []map[string]any `json:"nodes"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range raw.Nodes {
+		if n["name"] == "never-connected" {
+			if _, present := n["host_key"]; present {
+				t.Errorf("never-connected node unexpectedly serialized host_key: %v", n)
+			}
+		}
 	}
 }

@@ -646,6 +646,7 @@ class _SystemVpnRow extends StatelessWidget {
   }
 }
 
+
 class _HostRewriteRow extends StatelessWidget {
   const _HostRewriteRow({
     required this.originCount,

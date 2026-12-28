@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -8,6 +9,7 @@ import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/room/data/native_room_management_service.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/domain/room_management.dart';
 import 'package:tunn_app/features/room/presentation/onboarding_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_info_page.dart';
@@ -15,6 +17,7 @@ import 'package:tunn_app/features/room/presentation/room_management_controller.d
 import 'package:tunn_app/features/room/presentation/room_page.dart';
 import 'package:tunn_app/features/room/presentation/widgets/invite_sheet.dart';
 
+import '../../support/mock_room_management_service.dart';
 import '../../support/room_doubles.dart';
 
 final DateTime _fixedNow = DateTime.utc(2026, 4, 1, 12);
@@ -54,7 +57,9 @@ class _ControlPlaneHarness {
     );
     roomController = RoomController(repository, roomClient);
     service = NativeRoomManagementService(
-      roomController: roomController,
+      readRoom: () => roomController.room,
+      readIdentity: () => roomController.identity,
+      readRelay: () => roomController.relay,
       repository: repository,
       clock: () => _fixedNow,
       invoke: _invoke,
@@ -109,6 +114,7 @@ class _ControlPlaneHarness {
   final List<String> commands = <String>[];
   Map<String, Object?>? nextInviteStatus;
   String? inviteCreateError;
+  Completer<void>? deviceInviteCreateGate;
   String? denyError;
   String? cancelError;
 
@@ -138,7 +144,6 @@ class _ControlPlaneHarness {
 
   Future<String?> _invoke({
     required String relay,
-    required String user,
     required String keyPem,
     required String relayHostKey,
     required String cmd,
@@ -169,6 +174,10 @@ class _ControlPlaneHarness {
       });
     }
     if (cmd == 'invite create --kind device --json') {
+      final gate = deviceInviteCreateGate;
+      if (gate != null && !gate.isCompleted) {
+        await gate.future;
+      }
       if (inviteCreateError != null) return _err(inviteCreateError!);
       nextInviteStatus = {
         'secret': 'sec-dev-1',
@@ -255,10 +264,6 @@ class _ControlPlaneHarness {
       if (nameMatch != null) {
         nextName = nameMatch.group(2) ?? nameMatch.group(3) ?? nextName;
       }
-      final noteMatch = RegExp(r'--note\s+("([^"]*)"|(\S+))').firstMatch(cmd);
-      if (noteMatch != null) {
-        nextNote = noteMatch.group(2) ?? noteMatch.group(3) ?? nextNote;
-      }
       if (cmd.contains('--restricted=true')) {
         nextRestricted = true;
       } else if (cmd.contains('--restricted=false')) {
@@ -337,7 +342,7 @@ void main() {
 
   group('RoomPage management integration', () {
     testWidgets(
-      'shows empty nodes card, + Add button, and active invite banner updated by polling',
+      'shows clean empty nodes card without Add button, and active invite banner updated by polling',
       (tester) async {
         final harness = _ControlPlaneHarness(nodes: const <RoomNode>[]);
         await harness.init();
@@ -362,10 +367,14 @@ void main() {
 
         expect(
           find.byKey(const ValueKey('room-add-node-button')),
-          findsOneWidget,
+          findsNothing,
         );
         expect(
           find.byKey(const ValueKey('room-empty-add-computer')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('room-empty-nodes-card')),
           findsOneWidget,
         );
         expect(
@@ -373,18 +382,9 @@ void main() {
           findsNothing,
         );
 
-        // Start an invite via the empty-state primary button, then minimize.
-        await tester.tap(find.byKey(const ValueKey('room-empty-add-computer')));
-        await _pumpAnimation(tester);
-        expect(find.byType(AddComputerSheet), findsOneWidget);
-        expect(
-          find.text('ssh tunn.sh connect --code K7QW2-9XM4T | sh'),
-          findsOneWidget,
-        );
-
-        await tester.tap(find.byKey(const ValueKey('add-computer-minimize')));
-        await _pumpAnimation(tester);
-        expect(find.byType(AddComputerSheet), findsNothing);
+        // Start a background invite (as if started from Members and dismissed).
+        await harness.managementController.startInvite(InviteKind.node);
+        await tester.pump();
 
         // Waiting banner appears below the room header.
         expect(
@@ -409,7 +409,7 @@ void main() {
           findsOneWidget,
         );
 
-        // Tapping the banner re-opens the sheet directly in approval state.
+        // Tapping the banner opens the sheet directly in approval state.
         await tester.tap(
           find.byKey(const ValueKey('room-active-invite-banner')),
         );
@@ -648,11 +648,197 @@ void main() {
           harness.managementController.devices.map((d) => d.name),
           contains('work-laptop'),
         );
+        expect(harness.managementController.activeInvite, isNull);
+        expect(harness.commands, contains('invite cancel sec-dev-1 --json'));
       },
     );
 
     testWidgets(
-      'a terminal notice produced while minimized does not pop a newly opened sheet',
+      'AddDeviceSheet scopes pairing invite to Pair app tab, supports tab switching without duplicates, and cancels SSH key offline locally',
+      (tester) async {
+        final harness = _ControlPlaneHarness();
+        await harness.init();
+        addTearDown(harness.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => Center(
+                  child: FilledButton(
+                    onPressed: () => showAddDeviceSheet(
+                      context,
+                      controller: harness.managementController,
+                    ),
+                    child: const Text('Open'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        // Open sheet -> starts a single device invite.
+        await tester.tap(find.text('Open'));
+        await _pumpAnimation(tester);
+        expect(
+          harness.commands
+              .where((c) => c == 'invite create --kind device --json')
+              .length,
+          1,
+        );
+        expect(harness.managementController.activeInvite, isNotNull);
+
+        // Switch to SSH key -> cancels auto-started invite without popping sheet.
+        await tester.tap(find.text('SSH key'));
+        await _pumpAnimation(tester);
+        expect(find.byType(AddDeviceSheet), findsOneWidget);
+        expect(harness.managementController.activeInvite, isNull);
+        expect(
+          harness.commands.where((c) => c == 'invite cancel sec-dev-1 --json').length,
+          1,
+        );
+
+        // Switch back to Pair app -> starts one fresh invite, stays mounted.
+        await tester.tap(find.text('Pair app'));
+        await _pumpAnimation(tester);
+        expect(find.byType(AddDeviceSheet), findsOneWidget);
+        expect(harness.managementController.activeInvite, isNotNull);
+        expect(
+          harness.commands
+              .where((c) => c == 'invite create --kind device --json')
+              .length,
+          2,
+        );
+
+        // Switch to SSH key and cancel -> closes cleanly with no orphan invite.
+        await tester.tap(find.text('SSH key'));
+        await _pumpAnimation(tester);
+        expect(harness.managementController.activeInvite, isNull);
+        await tester.tap(find.byKey(const ValueKey('add-device-ssh-cancel')));
+        await _pumpAnimation(tester);
+        expect(find.byType(AddDeviceSheet), findsNothing);
+        expect(harness.managementController.activeInvite, isNull);
+
+        // Offline: invite create fails and cancel would fail over network,
+        // yet Cancel on SSH key tab pops locally with no network call or trap.
+        harness.inviteCreateError = 'tunn.sh: relay offline';
+        harness.cancelError = 'tunn.sh: relay offline';
+        final cancelsBefore = harness.commands
+            .where((c) => c.startsWith('invite cancel '))
+            .length;
+        await tester.tap(find.text('Open'));
+        await _pumpAnimation(tester);
+        await tester.tap(find.text('SSH key'));
+        await _pumpAnimation(tester);
+        await tester.tap(find.byKey(const ValueKey('add-device-ssh-cancel')));
+        await _pumpAnimation(tester);
+        expect(find.byType(AddDeviceSheet), findsNothing);
+        expect(
+          harness.commands
+              .where((c) => c.startsWith('invite cancel '))
+              .length,
+          cancelsBefore,
+        );
+
+        // Switching to SSH key while startInvite is still in flight cancels the
+        // invite once creation resolves.
+        harness.inviteCreateError = null;
+        harness.cancelError = null;
+        final gate = Completer<void>();
+        harness.deviceInviteCreateGate = gate;
+        await tester.tap(find.text('Open'));
+        await _pumpAnimation(tester);
+        await tester.tap(find.text('SSH key'));
+        await _pumpAnimation(tester);
+        gate.complete();
+        await _pumpAnimation(tester);
+        expect(find.byType(AddDeviceSheet), findsOneWidget);
+        expect(harness.managementController.activeInvite, isNull);
+        await tester.tap(find.byKey(const ValueKey('add-device-ssh-cancel')));
+        await _pumpAnimation(tester);
+        expect(find.byType(AddDeviceSheet), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'AddComputerSheet and AddDeviceSheet hide Share button when onShare is null and wire it when provided',
+      (tester) async {
+        final harness = _ControlPlaneHarness();
+        await harness.init();
+        addTearDown(harness.dispose);
+
+        final shared = <String>[];
+        ValueChanged<String>? shareHandler;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    FilledButton(
+                      onPressed: () => showAddComputerSheet(
+                        context,
+                        controller: harness.managementController,
+                        onShare: shareHandler,
+                      ),
+                      child: const Text('OpenComputer'),
+                    ),
+                    FilledButton(
+                      onPressed: () => showAddDeviceSheet(
+                        context,
+                        controller: harness.managementController,
+                        onShare: shareHandler,
+                      ),
+                      child: const Text('OpenDevice'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+
+        // onShare == null: Share button hidden on AddComputerSheet.
+        await tester.tap(find.text('OpenComputer'));
+        await _pumpAnimation(tester);
+        expect(find.byKey(const ValueKey('add-computer-share')), findsNothing);
+        await tester.tap(find.byKey(const ValueKey('add-computer-cancel')));
+        await _pumpAnimation(tester);
+
+        // onShare == null: Share button hidden on AddDeviceSheet.
+        await tester.tap(find.text('OpenDevice'));
+        await _pumpAnimation(tester);
+        expect(find.byKey(const ValueKey('add-device-share')), findsNothing);
+        await tester.tap(find.byKey(const ValueKey('add-device-cancel')));
+        await _pumpAnimation(tester);
+
+        // onShare provided: both sheets render Share… and invoke callback.
+        shareHandler = shared.add;
+        await tester.tap(find.text('OpenComputer'));
+        await _pumpAnimation(tester);
+        expect(find.byKey(const ValueKey('add-computer-share')), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('add-computer-share')));
+        await tester.pump();
+        expect(shared, ['ssh tunn.sh connect --code K7QW2-9XM4T | sh']);
+        await tester.tap(find.byKey(const ValueKey('add-computer-cancel')));
+        await _pumpAnimation(tester);
+
+        await tester.tap(find.text('OpenDevice'));
+        await _pumpAnimation(tester);
+        expect(find.byKey(const ValueKey('add-device-share')), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('add-device-share')));
+        await tester.pump();
+        expect(shared.last, 'https://app.tunn.sh/#t=real-pair-token-D4RP8');
+        await tester.tap(find.byKey(const ValueKey('add-device-cancel')));
+        await _pumpAnimation(tester);
+      },
+    );
+
+    testWidgets(
+      'a terminal notice produced while dismissed does not pop a newly opened sheet',
       (tester) async {
         final harness = _ControlPlaneHarness(nodes: const <RoomNode>[]);
         await harness.init();
@@ -675,12 +861,23 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        await tester.tap(find.byKey(const ValueKey('room-empty-add-computer')));
+        final roomContext = tester.element(find.byType(RoomPage));
+        unawaited(
+          showAddComputerSheet(
+            roomContext,
+            controller: harness.managementController,
+          ),
+        );
         await _pumpAnimation(tester);
         expect(find.byType(AddComputerSheet), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('add-computer-minimize')),
+          findsNothing,
+        );
 
-        // Minimize: only the RoomPage banner view stays registered.
-        await tester.tap(find.byKey(const ValueKey('add-computer-minimize')));
+        // Dismiss the sheet (barrier/drag dismissal): only the RoomPage banner
+        // view stays registered.
+        Navigator.of(roomContext).pop();
         await _pumpAnimation(tester);
         expect(find.byType(AddComputerSheet), findsNothing);
 
@@ -698,7 +895,12 @@ void main() {
         final createsBefore = harness.commands
             .where((c) => c == 'invite create --kind node --json')
             .length;
-        await tester.tap(find.byKey(const ValueKey('room-empty-add-computer')));
+        unawaited(
+          showAddComputerSheet(
+            roomContext,
+            controller: harness.managementController,
+          ),
+        );
         await _pumpAnimation(tester);
 
         // Sheet stays mounted and issues a fresh invite create.
@@ -749,7 +951,17 @@ void main() {
 
         // Close and re-open with invite create working; cancel failure keeps
         // the sheet open and shows the error.
-        await tester.tap(find.byKey(const ValueKey('add-computer-minimize')));
+        expect(
+          find.byKey(const ValueKey('add-computer-minimize')),
+          findsNothing,
+        );
+        expect(find.text('Cancel'), findsOneWidget);
+        expect(find.text('Cancel invite'), findsNothing);
+        // Tapping the overlay barrier does not dismiss the sheet.
+        await tester.tapAt(const Offset(10, 10));
+        await _pumpAnimation(tester);
+        expect(find.byType(AddComputerSheet), findsOneWidget);
+        Navigator.of(tester.element(find.byType(AddComputerSheet))).pop();
         await _pumpAnimation(tester);
         harness.inviteCreateError = null;
         await tester.tap(find.text('Open'));
@@ -761,6 +973,10 @@ void main() {
         expect(find.byType(AddComputerSheet), findsOneWidget);
         expect(find.textContaining('relay unreachable during cancel'), findsOneWidget);
         expect(harness.managementController.activeInvite, isNotNull);
+        expect(
+          find.byKey(const ValueKey('add-computer-close-anyway')),
+          findsOneWidget,
+        );
 
         // Retry succeeds and closes.
         harness.cancelError = null;
@@ -791,6 +1007,10 @@ void main() {
         expect(find.byType(AddComputerSheet), findsOneWidget);
         expect(find.textContaining('invite already decided'), findsOneWidget);
         expect(harness.managementController.activeInvite, isNotNull);
+        expect(
+          find.byKey(const ValueKey('invite-approval-close')),
+          findsOneWidget,
+        );
 
         harness.denyError = null;
         await tester.tap(find.byKey(const ValueKey('invite-approval-deny')));
@@ -834,7 +1054,17 @@ void main() {
         );
         expect(find.textContaining('cannot mint device invite'), findsOneWidget);
 
-        await tester.tap(find.byKey(const ValueKey('add-device-minimize')));
+        expect(
+          find.byKey(const ValueKey('add-device-minimize')),
+          findsNothing,
+        );
+        expect(find.text('Cancel'), findsOneWidget);
+        expect(find.text('Cancel invite'), findsNothing);
+        // Tapping the overlay barrier does not dismiss the sheet.
+        await tester.tapAt(const Offset(10, 10));
+        await _pumpAnimation(tester);
+        expect(find.byType(AddDeviceSheet), findsOneWidget);
+        Navigator.of(tester.element(find.byType(AddDeviceSheet))).pop();
         await _pumpAnimation(tester);
         harness.inviteCreateError = null;
         await tester.tap(find.text('Open'));
@@ -846,6 +1076,10 @@ void main() {
         expect(find.byType(AddDeviceSheet), findsOneWidget);
         expect(find.textContaining('device cancel failed'), findsOneWidget);
         expect(harness.managementController.activeInvite, isNotNull);
+        expect(
+          find.byKey(const ValueKey('add-device-close-anyway')),
+          findsOneWidget,
+        );
 
         // Pending device claim: deny failure keeps approval state open.
         harness.cancelError = null;
@@ -878,17 +1112,16 @@ void main() {
     });
   });
 
-  group('RoomInfoPage Members & Diagnostics', () {
+  group('RoomInfoPage Members', () {
     testWidgets(
-      'shows Restricted tag, edits restricted flag via Edit sheet, manages members, guards last device, and closes room',
+      'shows Nodes | Devices tabs, consolidated Edit/Revoke menus, guards last device, and closes room from overflow menu',
       (tester) async {
         final harness = _ControlPlaneHarness();
         await harness.init();
         addTearDown(harness.dispose);
 
+        var diagnosticsCallbackCount = 0;
         var closedCallbackCount = 0;
-        final netcheck = FakeNetcheckProbe.manual();
-        final ping = FakePingProbe.manual();
 
         await tester.pumpWidget(
           MaterialApp(
@@ -896,21 +1129,25 @@ void main() {
               roomController: harness.roomController,
               managementController: harness.managementController,
               palette: AppPalette.catppuccin,
-              netcheckProbe: netcheck,
-              pingProbe: ping,
+              onOpenDiagnostics: () => diagnosticsCallbackCount += 1,
               onRoomClosed: () => closedCallbackCount += 1,
             ),
           ),
         );
         await tester.pump();
 
-        // SegmentedButton defaults to Members.
+        // AppBar title is Members; SegmentedButton defaults to Nodes.
+        expect(find.text('Members'), findsOneWidget);
+        expect(find.text('Room info'), findsNothing);
         expect(find.byKey(const ValueKey('room-info-tabs')), findsOneWidget);
+        expect(find.text('Diagnostics'), findsNothing);
         expect(find.text('workstation-a'), findsOneWidget);
         expect(find.text('build-box'), findsOneWidget);
-        expect(find.text('phone-1'), findsOneWidget);
-        expect(find.text('This device'), findsOneWidget);
-        expect(find.text('laptop-1'), findsOneWidget);
+        // Devices are hidden on the Nodes tab.
+        expect(find.text('phone-1'), findsNothing);
+        // Danger zone card is removed from scroll body.
+        expect(find.text('DANGER ZONE'), findsNothing);
+        expect(find.byKey(const ValueKey('close-room-button')), findsNothing);
 
         // Restricted tag shown ONLY for build-box, not workstation-a.
         expect(
@@ -922,94 +1159,63 @@ void main() {
           findsNothing,
         );
 
-        // Edit workstation-a -> toggle Restricted ON -> Save.
+        // Node menu has ONLY Edit and Revoke (no Rename / Edit note).
         await tester.tap(
           find.byKey(const ValueKey('member-node-menu:workstation-a')),
         );
         await tester.pumpAndSettle();
+        expect(find.text('Edit'), findsOneWidget);
+        expect(find.text('Revoke'), findsOneWidget);
+        expect(find.text('Rename'), findsNothing);
+        expect(find.text('Edit note'), findsNothing);
+
+        // Edit workstation-a -> rename and toggle Restricted ON -> Save.
         await tester.tap(
           find.byKey(const ValueKey('member-node-edit:workstation-a')),
         );
         await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const ValueKey('node-edit-restricted')));
-        await tester.pump();
-        await tester.tap(find.byKey(const ValueKey('node-edit-save')));
-        await tester.pumpAndSettle();
-
-        expect(
-          harness.commands,
-          contains('node edit workstation-a --restricted=true --json'),
-        );
-        expect(
-          find.byKey(const ValueKey('member-node-restricted:workstation-a')),
-          findsOneWidget,
-        );
-
-        // Edit workstation-a -> toggle Restricted OFF -> Save.
-        await tester.tap(
-          find.byKey(const ValueKey('member-node-menu:workstation-a')),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(const ValueKey('member-node-edit:workstation-a')),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const ValueKey('node-edit-restricted')));
-        await tester.pump();
-        await tester.tap(find.byKey(const ValueKey('node-edit-save')));
-        await tester.pumpAndSettle();
-
-        expect(
-          harness.commands,
-          contains('node edit workstation-a --restricted=false --json'),
-        );
-        expect(
-          find.byKey(const ValueKey('member-node-restricted:workstation-a')),
-          findsNothing,
-        );
-
-        // Switch to Diagnostics and verify netcheck card is shown.
-        await tester.tap(find.text('Diagnostics'));
-        await _pumpAnimation(tester);
-        expect(find.text('LOCAL NETWORK'), findsOneWidget);
-        expect(
-          find.byKey(const ValueKey('room-info-netcheck')),
-          findsOneWidget,
-        );
-
-        // Switch back to Members.
-        await tester.tap(find.text('Members'));
-        await _pumpAnimation(tester);
-
-        // Rename node.
-        await tester.tap(
-          find.byKey(const ValueKey('member-node-menu:workstation-a')),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Rename'));
-        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('node-edit-note')), findsNothing);
         await tester.enterText(
-          find.byKey(const ValueKey('member-prompt-input')),
+          find.byKey(const ValueKey('node-edit-name')),
           'workstation-prime',
         );
-        await tester.tap(find.byKey(const ValueKey('member-prompt-confirm')));
+        await tester.tap(find.byKey(const ValueKey('node-edit-restricted')));
+        await tester.pump();
+        await tester.tap(find.byKey(const ValueKey('node-edit-save')));
         await tester.pumpAndSettle();
-        expect(find.text('workstation-prime'), findsOneWidget);
 
-        // Edit node note.
+        expect(find.text('workstation-prime'), findsOneWidget);
+        expect(
+          harness.commands,
+          contains('node edit workstation-prime --restricted=true --json'),
+        );
+        expect(
+          find.byKey(const ValueKey('member-node-restricted:workstation-prime')),
+          findsOneWidget,
+        );
+
+        // Edit workstation-prime -> toggle Restricted OFF -> Save.
         await tester.tap(
           find.byKey(const ValueKey('member-node-menu:workstation-prime')),
         );
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Edit note'));
-        await tester.pumpAndSettle();
-        await tester.enterText(
-          find.byKey(const ValueKey('member-prompt-input')),
-          'GPU dev box',
+        await tester.tap(
+          find.byKey(const ValueKey('member-node-edit:workstation-prime')),
         );
-        await tester.tap(find.byKey(const ValueKey('member-prompt-confirm')));
         await tester.pumpAndSettle();
-        expect(find.textContaining('GPU dev box'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('node-edit-restricted')));
+        await tester.pump();
+        await tester.tap(find.byKey(const ValueKey('node-edit-save')));
+        await tester.pumpAndSettle();
+
+        expect(
+          harness.commands,
+          contains('node edit workstation-prime --restricted=false --json'),
+        );
+        expect(
+          find.byKey(const ValueKey('member-node-restricted:workstation-prime')),
+          findsNothing,
+        );
 
         // Revoke node with confirmation dialog.
         await tester.tap(
@@ -1023,10 +1229,30 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('build-box'), findsNothing);
 
-        // Revoke second device (laptop-1).
-        await tester.ensureVisible(
+        // Switch to Devices tab.
+        await tester.tap(find.text('Devices'));
+        await _pumpAnimation(tester);
+        expect(find.text('phone-1'), findsOneWidget);
+        expect(find.text('This device'), findsOneWidget);
+        expect(find.text('laptop-1'), findsOneWidget);
+        expect(find.text('workstation-prime'), findsNothing);
+
+        // Device menu shows Edit (not Rename) and opens 'Edit device' dialog.
+        await tester.tap(
           find.byKey(const ValueKey('member-device-menu:laptop-1')),
         );
+        await tester.pumpAndSettle();
+        expect(find.text('Edit'), findsOneWidget);
+        expect(find.text('Rename'), findsNothing);
+        await tester.tap(
+          find.byKey(const ValueKey('member-device-edit:laptop-1')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Edit device'), findsOneWidget);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+
+        // Revoke second device (laptop-1).
         await tester.tap(
           find.byKey(const ValueKey('member-device-menu:laptop-1')),
         );
@@ -1038,9 +1264,6 @@ void main() {
         expect(find.text('laptop-1'), findsNothing);
 
         // With only 1 device left (phone-1), Revoke is disabled with clear subtitle.
-        await tester.ensureVisible(
-          find.byKey(const ValueKey('member-device-menu:phone-1')),
-        );
         await tester.tap(
           find.byKey(const ValueKey('member-device-menu:phone-1')),
         );
@@ -1055,11 +1278,43 @@ void main() {
         await tester.tapAt(const Offset(10, 10));
         await tester.pumpAndSettle();
 
-        // Danger zone: Close room requires typing exact room ID.
-        await tester.ensureVisible(
-          find.byKey(const ValueKey('close-room-button')),
+        // Overflow menu: Network diagnostics sits above Close room.
+        await tester.tap(
+          find.byKey(const ValueKey('members-overflow-menu')),
         );
-        await tester.tap(find.byKey(const ValueKey('close-room-button')));
+        await tester.pumpAndSettle();
+        final diagItem = find.byKey(
+          const ValueKey('members-overflow-network-diagnostics'),
+        );
+        final closeItem = find.byKey(
+          const ValueKey('members-overflow-close-room'),
+        );
+        expect(diagItem, findsOneWidget);
+        expect(closeItem, findsOneWidget);
+        expect(
+          tester.getTopLeft(diagItem).dy,
+          lessThan(tester.getTopLeft(closeItem).dy),
+        );
+        final diagText = tester.widget<Text>(
+          find.descendant(of: diagItem, matching: find.byType(Text)),
+        );
+        final closeText = tester.widget<Text>(
+          find.descendant(of: closeItem, matching: find.byType(Text)),
+        );
+        final scheme = Theme.of(tester.element(diagItem)).colorScheme;
+        expect(diagText.style?.color, isNull);
+        expect(closeText.style?.color, scheme.error);
+
+        await tester.tap(diagItem);
+        await tester.pumpAndSettle();
+        expect(diagnosticsCallbackCount, 1);
+
+        // Overflow menu: Close room requires typing exact room ID.
+        await tester.tap(
+          find.byKey(const ValueKey('members-overflow-menu')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(closeItem);
         await tester.pumpAndSettle();
 
         final submitFinder = find.byKey(
@@ -1089,6 +1344,136 @@ void main() {
         );
         expect(harness.managementController.roomClosed, isTrue);
         expect(closedCallbackCount, 1);
+      },
+    );
+
+    testWidgets(
+      'shows Network diagnostics without Close room when managementController is null',
+      (tester) async {
+        final harness = _ControlPlaneHarness();
+        await harness.init();
+        addTearDown(harness.dispose);
+
+        var diagnosticsOpened = 0;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: RoomInfoPage(
+              roomController: harness.roomController,
+              palette: AppPalette.catppuccin,
+              onOpenDiagnostics: () => diagnosticsOpened += 1,
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(
+          find.byKey(const ValueKey('members-overflow-menu')),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('members-overflow-menu')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey('members-overflow-network-diagnostics')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('members-overflow-close-room')),
+          findsNothing,
+        );
+
+        await tester.tap(
+          find.byKey(const ValueKey('members-overflow-network-diagnostics')),
+        );
+        await tester.pumpAndSettle();
+        expect(diagnosticsOpened, 1);
+      },
+    );
+
+    testWidgets(
+      'hides overflow menu when both managementController and onOpenDiagnostics are null',
+      (tester) async {
+        final harness = _ControlPlaneHarness();
+        await harness.init();
+        addTearDown(harness.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: RoomInfoPage(
+              roomController: harness.roomController,
+              palette: AppPalette.catppuccin,
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(
+          find.byKey(const ValueKey('members-overflow-menu')),
+          findsNothing,
+        );
+      },
+    );
+  });
+
+  group('InviteSheet isolated countdown timer', () {
+    testWidgets(
+      'updates countdown locally without rebuilding AddComputerSheet and stops on expiry',
+      (tester) async {
+        var now = DateTime.utc(2026, 4, 1, 12, 0, 0);
+        final invite = ActiveInvite(
+          code: 'inv-1',
+          kind: InviteKind.node,
+          commandOrLink: 'tunn join calm-otter-42',
+          expiresAt: now.add(const Duration(seconds: 2)),
+        );
+        final mgmt = RoomManagementController(
+          service: MockRoomManagementService(
+            roomId: 'calm-otter-42',
+            initialInvite: invite,
+            clock: () => now,
+          ),
+          clock: () => now,
+        );
+        await mgmt.restore();
+        addTearDown(mgmt.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(body: AddComputerSheet(controller: mgmt)),
+          ),
+        );
+        await tester.pump();
+
+        final countdownFinder = find.byKey(
+          const ValueKey('add-computer-countdown'),
+        );
+        expect(
+          find.descendant(of: countdownFinder, matching: find.text('00:02')),
+          findsOneWidget,
+        );
+
+        // Advance 1s: countdown updates to 00:01.
+        now = now.add(const Duration(seconds: 1));
+        await tester.pump(const Duration(seconds: 1));
+        expect(
+          find.descendant(of: countdownFinder, matching: find.text('00:01')),
+          findsOneWidget,
+        );
+
+        // Advance another 1s: reaches 00:00 and cancels its periodic timer cleanly.
+        now = now.add(const Duration(seconds: 1));
+        await tester.pump(const Duration(seconds: 1));
+        expect(
+          find.descendant(of: countdownFinder, matching: find.text('00:00')),
+          findsOneWidget,
+        );
+
+        // Unmount without leaking pending timers.
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
       },
     );
   });

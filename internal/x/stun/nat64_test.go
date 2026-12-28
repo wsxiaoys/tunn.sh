@@ -19,10 +19,7 @@ func TestResolveDualNAT64(t *testing.T) {
 	}
 	t.Cleanup(netiface.SetNAT64ForTest(pfx))
 
-	origResolve := resolveUDPAddr
-	t.Cleanup(func() { resolveUDPAddr = origResolve })
-
-	resolveUDPAddr = func(network, address string) (*net.UDPAddr, error) {
+	r := resolver{resolveUDPAddr: func(ctx context.Context, network, address string) (*net.UDPAddr, error) {
 		switch {
 		case network == "udp4" && address == "stun-a.example:3478":
 			return &net.UDPAddr{IP: net.IPv4(198, 51, 100, 11), Port: 3478}, nil
@@ -39,11 +36,11 @@ func TestResolveDualNAT64(t *testing.T) {
 		case network == "udp6" && address == "192.0.2.10:3478":
 			return nil, errors.New("no AAAA")
 		default:
-			return net.ResolveUDPAddr(network, address)
+			return resolveUDPAddrCtx(ctx, network, address)
 		}
-	}
+	}}
 
-	v4, _, err := ResolveDual(t.Context(), "192.0.2.10:3478", []string{
+	v4, _, err := r.resolveDual(t.Context(), "192.0.2.10:3478", []string{
 		"stun-a.example:3478",
 		"stun-dns64.example:3478",
 		"stun-native-v6.example:3478",
@@ -174,4 +171,91 @@ func TestBindAndDetectNATOverNAT64(t *testing.T) {
 			t.Errorf("destination %q is not in NAT64 prefix %s", d, pfx)
 		}
 	}
+}
+
+func TestBindLegsDoesNotDelayIPv6BehindUncachedNAT64(t *testing.T) {
+	releaseNAT64 := make(chan struct{})
+	var releaseOnce sync.Once
+	closeRelease := func() { releaseOnce.Do(func() { close(releaseNAT64) }) }
+	t.Cleanup(closeRelease)
+
+	t.Cleanup(netiface.SetNAT64DiscoveryForTest(
+		func() bool { return false }, // IPv6-only host
+		func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+			select {
+			case <-releaseNAT64:
+				return []netip.Addr{netip.MustParseAddr("64:ff9b::192.0.0.170")}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	))
+
+	v6Sent := make(chan struct{}, 1)
+	wantV6Mapped := netip.MustParseAddrPort("[2001:db8::99]:51234")
+	pc := &fakeNAT64Conn{
+		mapped:  wantV6Mapped,
+		replies: make(chan []byte, 4),
+	}
+	// Wrap fakeNAT64Conn so we can observe the exact instant IPv6 STUN fires.
+	spy := &v6SpyConn{fakeNAT64Conn: pc, onV6Write: func() {
+		select {
+		case v6Sent <- struct{}{}:
+		default:
+		}
+	}}
+
+	v6Server := &net.UDPAddr{IP: net.ParseIP("2001:db8::53"), Port: 3478}
+	c := client{
+		timeout: 150 * time.Millisecond,
+		retries: 1,
+		res: resolver{
+			resolveUDPAddr: func(ctx context.Context, network, addr string) (*net.UDPAddr, error) {
+				if network == "udp6" {
+					return v6Server, nil
+				}
+				return nil, errors.New("no v4")
+			},
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, v6Res, _ := c.bindLegs(
+			context.Background(),
+			spy,
+			[]Leg{{Server: "v4.stun.example:3478"}},
+			v6Server,
+			nil,
+			0,
+			false,
+		)
+		if v6Res.outcome.mapped != wantV6Mapped {
+			t.Errorf("v6 mapped = %v, want %v (err=%v)", v6Res.outcome.mapped, wantV6Mapped, v6Res.outcome.err)
+		}
+	}()
+
+	// IPv6 STUN must fire immediately while ipv4only.arpa is still blocked!
+	select {
+	case <-v6Sent:
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("IPv6 STUN probe was delayed behind blocked uncached NAT64 lookup")
+	}
+	closeRelease()
+	<-done
+}
+
+type v6SpyConn struct {
+	*fakeNAT64Conn
+	onV6Write func()
+}
+
+func (s *v6SpyConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if ua, ok := addr.(*net.UDPAddr); ok && ua.IP != nil && ua.IP.To4() == nil {
+		if s.onV6Write != nil {
+			s.onV6Write()
+		}
+	}
+	return s.fakeNAT64Conn.WriteTo(p, addr)
 }

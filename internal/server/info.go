@@ -78,10 +78,10 @@ func (s *Server) cmdInfoWithLookup(sess ssh.Session, args []string, res store.Lo
 }
 
 // watchInfo streams newline-delimited infoOutput JSON snapshots on sess: one
-// initial line, then a new line whenever s.Mesh.Watch() wakes (coalesced over
-// infoWatchCoalesce) or infoWatchTick fires and the rendered JSON changed.
+// initial line, then a new line whenever the room's sharded watcher wakes
+// (coalesced over infoWatchCoalesce) or infoWatchTick fires and the rendered
+// JSON changed.
 func (s *Server) watchInfo(sess ssh.Session, key string) int {
-	ch := s.Mesh.Watch()
 	res, ok, err := s.Mesh.Store.Lookup(key)
 	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
@@ -90,6 +90,26 @@ func (s *Server) watchInfo(sess ssh.Session, key string) int {
 	if !ok {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: permission denied (this key is not in a room)")
 		return 1
+	}
+	roomID := res.Room.ID
+	w := s.Mesh.WatchRoom(roomID, mesh.WatchAll)
+	defer func() { w.Close() }()
+
+	// Re-read after subscribing so no change between the initial Lookup and
+	// WatchRoom is missed.
+	res, ok, err = s.Mesh.Store.Lookup(key)
+	if err != nil {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
+		return 1
+	}
+	if !ok {
+		fmt.Fprintln(sess.Stderr(), "tunn.sh: permission denied (this key is not in a room)")
+		return 1
+	}
+	if res.Room.ID != roomID {
+		w.Close()
+		roomID = res.Room.ID
+		w = s.Mesh.WatchRoom(roomID, mesh.WatchAll)
 	}
 	online := s.Mesh.Online(res.Room.ID)
 	line, err := s.marshalInfoJSON(res.Room, res, online)
@@ -109,7 +129,7 @@ func (s *Server) watchInfo(sess ssh.Session, key string) int {
 		select {
 		case <-ctx.Done():
 			return 0
-		case <-ch:
+		case <-w.C():
 			if infoWatchCoalesce > 0 {
 				t := time.NewTimer(infoWatchCoalesce)
 				select {
@@ -121,13 +141,24 @@ func (s *Server) watchInfo(sess ssh.Session, key string) int {
 			}
 		case <-ticker.C:
 		}
-		ch = s.Mesh.Watch()
+		// Drain any coalesced wake accumulated during the debounce window
+		// before reading state; any event arriving after this point buffers
+		// into w.C() and is handled on the next iteration.
+		select {
+		case <-w.C():
+		default:
+		}
 		res, ok, err := s.Mesh.Store.Lookup(key)
 		if err != nil {
 			continue
 		}
 		if !ok {
 			return 0
+		}
+		if res.Room.ID != roomID {
+			w.Close()
+			roomID = res.Room.ID
+			w = s.Mesh.WatchRoom(roomID, mesh.WatchAll)
 		}
 		online := s.Mesh.Online(res.Room.ID)
 		line, err := s.marshalInfoJSON(res.Room, res, online)
@@ -181,10 +212,10 @@ const (
 )
 
 // infoNode is one reachable node: its name, status ("online", "sleeping", or
-// "offline"), and note always; its platform and host key while it is online.
-// Status is "sleeping" when the node is offline and backed by a configured
-// exec upstream so dialing it wakes it on demand.
-// HostKey is omitted when the node reported none.
+// "offline"), note, and last-known host key always; its platform while it is
+// online. Status is "sleeping" when the node is offline and backed by a
+// configured exec upstream so dialing it wakes it on demand.
+// HostKey is omitted when the node has never reported one.
 type infoNode struct {
 	Name       string `json:"name"`
 	Status     string `json:"status"`
@@ -234,15 +265,39 @@ func (s *Server) onlineAgents(online []mesh.NodeInfo) map[string]*proto.AgentsBl
 	return s.Mesh.Agents(keys)
 }
 
+// offlineNotes batch-reads cached last-known descriptions for nodes that are
+// currently offline or sleeping.
+func (s *Server) offlineNotes(nodes []store.Node, on map[string]mesh.NodeInfo) map[string]string {
+	if s.Mesh == nil {
+		return nil
+	}
+	var keys []string
+	for _, m := range nodes {
+		if _, ok := on[m.Key]; !ok {
+			keys = append(keys, m.Key)
+		}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	return s.Mesh.LastNotes(keys)
+}
+
 // nodeWakeable reports whether m is backed by a configured exec upstream that
 // can wake it on demand.
 func (s *Server) nodeWakeable(m store.Node) bool {
-	return m.Upstream != "" && s.execUpstreams[m.Upstream].hasCap(ExecCapTouch)
+	upstream, _ := m.UpstreamTarget()
+	return upstream != "" && s.execUpstreams[upstream].hasCap(ExecCapTouch)
 }
 
 // marshalInfoJSON builds and marshals one infoOutput JSON line.
 func (s *Server) marshalInfoJSON(room store.Room, me store.LookupResult, online []mesh.NodeInfo) ([]byte, error) {
-	return marshalInfoJSONWithAgents(room, me, online, s.onlineAgents(online), s.nodeWakeable)
+	on := make(map[string]mesh.NodeInfo, len(online))
+	for _, n := range online {
+		on[n.Key] = n
+	}
+	nodes := infoNodes(room, me)
+	return marshalInfoJSONWithState(room, me, online, s.onlineAgents(online), s.offlineNotes(nodes, on), s.nodeWakeable)
 }
 
 // trimBlobForCaller returns a copy of b containing only the caller's single
@@ -274,6 +329,10 @@ func infoNodes(room store.Room, me store.LookupResult) []store.Node {
 }
 
 func marshalInfoJSONWithAgents(room store.Room, me store.LookupResult, online []mesh.NodeInfo, blobs map[string]*proto.AgentsBlob, wakeable func(store.Node) bool) ([]byte, error) {
+	return marshalInfoJSONWithState(room, me, online, blobs, nil, wakeable)
+}
+
+func marshalInfoJSONWithState(room store.Room, me store.LookupResult, online []mesh.NodeInfo, blobs map[string]*proto.AgentsBlob, lastNotes map[string]string, wakeable func(store.Node) bool) ([]byte, error) {
 	on := map[string]mesh.NodeInfo{}
 	for _, n := range online {
 		on[n.Key] = n
@@ -297,13 +356,16 @@ func marshalInfoJSONWithAgents(room store.Room, me store.LookupResult, online []
 		n := infoNode{
 			Name:       m.Name,
 			Status:     nodeStatusOffline,
-			Note:       store.NormalizeNote(m.Note),
 			Restricted: m.Restricted,
+			HostKey:    m.HostKey,
 		}
 		if node, ok := on[m.Key]; ok {
 			n.Status = nodeStatusOnline
 			n.Platform = node.Platform
-			n.HostKey = node.HostKey
+			n.Note = proto.NormalizeNote(node.Note)
+			if node.HostKey != "" {
+				n.HostKey = node.HostKey
+			}
 			n.NAT = node.NAT
 			n.Relay = node.Serves(proto.StreamRelay)
 			n.Shell = node.Shell
@@ -316,8 +378,11 @@ func marshalInfoJSONWithAgents(room store.Room, me store.LookupResult, online []
 			if b := trimBlobForCaller(blobs[m.Key], callerFP); b != nil {
 				n.Blob = b
 			}
-		} else if wakeable != nil && wakeable(m) {
-			n.Status = nodeStatusSleeping
+		} else {
+			n.Note = proto.NormalizeNote(lastNotes[m.Key])
+			if wakeable != nil && wakeable(m) {
+				n.Status = nodeStatusSleeping
+			}
 		}
 		out.Nodes = append(out.Nodes, n)
 	}
@@ -342,6 +407,15 @@ func (s *Server) writeInfoJSON(w io.Writer, room store.Room, me store.LookupResu
 // a blank line before the next node. A note that does not fit the inline
 // column wraps in full under its node.
 func (s *Server) writeInfo(w io.Writer, room store.Room, me store.LookupResult, online []mesh.NodeInfo) {
+	on := map[string]mesh.NodeInfo{}
+	for _, n := range online {
+		on[n.Key] = n
+	}
+	nodes := infoNodes(room, me)
+	s.writeInfoWithNotes(w, room, me, online, s.offlineNotes(nodes, on))
+}
+
+func (s *Server) writeInfoWithNotes(w io.Writer, room store.Room, me store.LookupResult, online []mesh.NodeInfo, lastNotes map[string]string) {
 	on := map[string]mesh.NodeInfo{}
 	for _, n := range online {
 		on[n.Key] = n
@@ -379,16 +453,20 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.LookupResult, 
 	}
 	rows := make([]row, 0, len(nodes))
 	for _, m := range nodes {
-		r := row{name: m.Name, note: store.NormalizeNote(m.Note)}
+		r := row{name: m.Name}
 		if node, ok := on[m.Key]; ok {
+			r.note = proto.NormalizeNote(node.Note)
 			r.status = orDash(node.Platform)
 			r.net = netLabel(node)
 			r.cmd = mesh.JumpCmd(m.Name)
-		} else if s.nodeWakeable(m) {
-			r.status = nodeStatusSleeping
-			r.cmd = mesh.JumpCmd(m.Name)
 		} else {
-			r.status = nodeStatusOffline
+			r.note = proto.NormalizeNote(lastNotes[m.Key])
+			if s.nodeWakeable(m) {
+				r.status = nodeStatusSleeping
+				r.cmd = mesh.JumpCmd(m.Name)
+			} else {
+				r.status = nodeStatusOffline
+			}
 		}
 		rows = append(rows, r)
 		nameW = max(nameW, utf8.RuneCountInString(r.name))

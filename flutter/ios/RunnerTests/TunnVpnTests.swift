@@ -53,12 +53,10 @@ final class TunnVpnTests: XCTestCase {
     let config = TunnVpnStartConfig(
       launchID: "launch-1",
       relay: "relay.tunn.sh:443",
-      user: "tunn.sh",
       hostKeyLine: "relay.tunn.sh ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA",
       nodesJSON: "[{\"name\":\"mac-mini\"}]",
       exitNode: "mac-mini",
       routePolicy: "all",
-      upstreamDNS: "1.1.1.1",
       rewriteHosts: ["localhost:3000", "127.0.0.1:8080"]
     )
 
@@ -75,7 +73,7 @@ final class TunnVpnTests: XCTestCase {
 
     // Missing launchID / rewriteHosts decode cleanly to empty defaults.
     let minimalJSON = """
-      {"relay":"relay.tunn.sh:443","user":"tunn.sh","hostKeyLine":"","nodesJSON":"[]","exitNode":"","routePolicy":"","upstreamDNS":""}
+      {"relay":"relay.tunn.sh:443","hostKeyLine":"","nodesJSON":"[]","exitNode":"","routePolicy":""}
       """
     let decodedMinimal = try JSONDecoder().decode(
       TunnVpnStartConfig.self,
@@ -140,12 +138,10 @@ final class TunnVpnTests: XCTestCase {
     let newConfig = TunnVpnStartConfig(
       launchID: "launch-new",
       relay: "relay.tunn.sh:443",
-      user: "tunn.sh",
       hostKeyLine: "",
       nodesJSON: "[]",
       exitNode: "mac-mini",
       routePolicy: "all",
-      upstreamDNS: "",
       rewriteHosts: ["localhost:8080"]
     )
     try TunnVpnShared.writeStartConfig(newConfig)
@@ -367,5 +363,37 @@ final class TunnVpnTests: XCTestCase {
     XCTAssertEqual(state.lastLiveSeq, 0)
     XCTAssertNil(state.lastExitNode)
     XCTAssertEqual(state.lastExitStatus, "")
+  }
+
+  // MARK: - System upstream DNS formatting
+
+  func testFormatUpstreamDNSFiltersLoopAndPreservesDualStackOrder() {
+    let formatted = TunnPacketTunnelController.formatUpstreamDNS([
+      "198.18.0.1:53",          // TUN virtual DNS -> skip
+      "198.18.0.2",             // TUN local IP -> skip
+      "198.19.10.20:53",        // Fake-IP subnet -> skip
+      "::ffff:198.18.0.1",      // v4-mapped TUN DNS -> skip
+      "127.0.0.1:53",           // loopback -> skip
+      "::1",                    // IPv6 loopback -> skip
+      "0.0.0.0:53",             // unspecified -> skip
+      "::",                     // unspecified -> skip
+      "fe80::1%en0",            // link-local -> skip
+      "169.254.1.1",            // IPv4 link-local -> skip
+      "224.0.0.251:53",         // multicast -> skip
+      "192.168.1.1",            // keep #1
+      "2606:4700:4700::1111",   // keep #2
+      "[2001:4860:4860::8888]:5353", // keep #3 with custom port
+      "192.168.1.1:53",         // duplicate -> skip
+      "not-an-ip",              // invalid -> skip
+    ])
+    XCTAssertEqual(
+      formatted,
+      "192.168.1.1:53,[2606:4700:4700::1111]:53,[2001:4860:4860::8888]:5353,default"
+    )
+    XCTAssertEqual(
+      TunnPacketTunnelController.formatUpstreamDNS(["198.18.0.1", "127.0.0.1", "fe80::1"]),
+      ""
+    )
+    XCTAssertEqual(TunnPacketTunnelController.formatUpstreamDNS([]), "")
   }
 }

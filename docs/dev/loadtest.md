@@ -57,7 +57,7 @@ stream (the node's embedded SSH server is the far end). `--cmd` defaults to
 `cat`, so the payload is echoed and both directions carry traffic.
 
 The edge runs with `--node-rate 0`: the per-node rate limit is a policy
-knob, not the relay's cost, and it would cap the measurement at 1 Mbit/s.
+knob, not the relay's cost, and it would cap the measurement at 10 Mbit/s.
 
 ## Running it
 

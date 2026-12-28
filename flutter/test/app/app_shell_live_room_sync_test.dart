@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
@@ -168,15 +169,15 @@ void main() {
       roomController: roomController,
       terminalRepository: terminalRepo,
       workspaceController: workspace,
-      deps: AppShellDeps(
-        inboxRepository: KvInboxRepository(MemoryKvStore()),
-        clock: () => DateTime.utc(2026, 12, 11, 12),
-      ),
+      inboxRepository: KvInboxRepository(MemoryKvStore()),
+      clock: () => DateTime.utc(2026, 12, 11, 12),
       frames: 15,
     );
     beforeRoomTab?.call();
 
     await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+    await settle(tester);
+    await tester.tap(find.text('Agents'));
     await settle(tester);
     beforeOpenAgent?.call();
 
@@ -489,14 +490,14 @@ void main() {
         roomController: roomController,
         terminalRepository: terminalRepo,
         workspaceController: workspace,
-        deps: AppShellDeps(
-          inboxRepository: KvInboxRepository(MemoryKvStore()),
-          clock: () => DateTime.utc(2026, 12, 11, 12),
-        ),
+        inboxRepository: KvInboxRepository(MemoryKvStore()),
+        clock: () => DateTime.utc(2026, 12, 11, 12),
         frames: 15,
       );
 
       await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+      await settle(tester);
+      await tester.tap(find.text('Agents'));
       await settle(tester);
 
       final rowFinder = find.byKey(

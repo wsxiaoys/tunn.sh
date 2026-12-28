@@ -347,26 +347,20 @@ data class BridgeBrowserFindResult (
 /** Generated class from Pigeon that represents data sent in messages. */
 data class BridgeBrowserProxyConfig (
   val host: String,
-  val port: Long,
-  val user: String,
-  val password: String
+  val port: Long
 )
  {
   companion object {
     fun fromList(pigeonVar_list: List<Any?>): BridgeBrowserProxyConfig {
       val host = pigeonVar_list[0] as String
       val port = pigeonVar_list[1] as Long
-      val user = pigeonVar_list[2] as String
-      val password = pigeonVar_list[3] as String
-      return BridgeBrowserProxyConfig(host, port, user, password)
+      return BridgeBrowserProxyConfig(host, port)
     }
   }
   fun toList(): List<Any?> {
     return listOf(
       host,
       port,
-      user,
-      password,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -377,19 +371,17 @@ data class BridgeBrowserProxyConfig (
       return true
     }
     val other = other as BridgeBrowserProxyConfig
-    return BrowserBridgePigeonUtils.deepEquals(this.host, other.host) && BrowserBridgePigeonUtils.deepEquals(this.port, other.port) && BrowserBridgePigeonUtils.deepEquals(this.user, other.user) && BrowserBridgePigeonUtils.deepEquals(this.password, other.password)
+    return BrowserBridgePigeonUtils.deepEquals(this.host, other.host) && BrowserBridgePigeonUtils.deepEquals(this.port, other.port)
   }
 
   override fun hashCode(): Int {
     var result = javaClass.hashCode()
     result = 31 * result + BrowserBridgePigeonUtils.deepHash(this.host)
     result = 31 * result + BrowserBridgePigeonUtils.deepHash(this.port)
-    result = 31 * result + BrowserBridgePigeonUtils.deepHash(this.user)
-    result = 31 * result + BrowserBridgePigeonUtils.deepHash(this.password)
     return result
   }
   override fun toString(): String {
-    return "BridgeBrowserProxyConfig(host=$host, port=$port, user=$user, password=$password)"
+    return "BridgeBrowserProxyConfig(host=$host, port=$port)"
   }
 }
 private open class BrowserBridgePigeonCodec : StandardMessageCodec() {
@@ -786,7 +778,7 @@ class TunnBrowserFlutterApi(private val binaryMessenger: BinaryMessenger, privat
   }
 }
 /**
- * Pool-level channel for the Dev Preview keep-alive pool. Unlike
+ * Pool-level channel for the native browser keep-alive view pool. Unlike
  * [TunnBrowserHostApi] / [TunnBrowserFlutterApi] — which are PER VIEW (their
  * channel is suffixed by the platform view id) — this channel is the DEFAULT
  * (unsuffixed) channel: it addresses parked views by their stable tab id,

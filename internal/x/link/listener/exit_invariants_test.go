@@ -219,7 +219,7 @@ func TestRelayedExitQUICServedWithValidPunchToken(t *testing.T) {
 
 func TestRelayedExitQUICRefusesBadAndSpentTokens(t *testing.T) {
 	t.Parallel()
-	_, _, targetPub, handler, relayAddr, vni, tokA, punchTok := setupRelayedExitPair(t, false)
+	dlR, dlB, targetPub, handler, relayAddr, vni, tokA, punchTok := setupRelayedExitPair(t, false)
 
 	// 1. Missing punch token must be refused at TLS handshake.
 	ctx1, cancel1 := context.WithTimeout(context.Background(), 2*time.Second)
@@ -264,10 +264,30 @@ func TestRelayedExitQUICRefusesBadAndSpentTokens(t *testing.T) {
 	}
 	cleanup()
 
-	// 4. Reusing the spent punch token must be refused.
+	// 4. Reusing the spent punch token must be refused (over a fresh VNI since
+	// closing step 3'''s connection unbound the original VNI via GeneveUnbind).
+	const vni2 uint32 = 0x778898
+	const tokA2, tokB2 = "exit-relay-token-a-2", "exit-relay-token-b-2"
+	if resp, _ := dlR.HandleRelay(context.Background(), link.RelayControl{
+		Role:   "relay",
+		VNI:    vni2,
+		TokenA: tokA2,
+		TokenB: tokB2,
+	}); !resp.OK {
+		t.Fatalf("dlR.HandleRelay(relay vni2): %+v", resp)
+	}
+	if resp, _ := dlB.HandleRelay(context.Background(), link.RelayControl{
+		Role:       "target",
+		VNI:        vni2,
+		Token:      tokB2,
+		PunchToken: "unused-fresh-token",
+		RelayCands: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: dlR.Port()}},
+	}); !resp.OK {
+		t.Fatalf("dlB.HandleRelay(target vni2): %+v", resp)
+	}
 	ctx4, cancel4 := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel4()
-	if qconn2, cleanup2 := dialRelayedExit(t, ctx4, relayAddr, vni, tokA, targetPub, punchTok); qconn2 != nil {
+	if qconn2, cleanup2 := dialRelayedExit(t, ctx4, relayAddr, vni2, tokA2, targetPub, punchTok); qconn2 != nil {
 		cleanup2()
 		t.Fatal("dialRelayedExit with spent punch token succeeded, want refusal")
 	}

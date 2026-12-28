@@ -244,6 +244,7 @@ void main() {
           ),
         );
         await roomController.init();
+        workspace.updateNodes(roomController.room!.nodes);
 
         await tester.pumpWidget(
           MaterialApp(
@@ -253,7 +254,6 @@ void main() {
             ),
             home: BrowserPage(
               workspace: workspace,
-              roomController: roomController,
               palette: AppPalette.tunn,
             ),
           ),
@@ -276,7 +276,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(workspace.activeRewriteHost, isTrue);
+        expect(workspace.tabState.activeRewriteHost, isTrue);
         expect(factory.drivers.single.reloads, 1);
         expect(find.text('Host rewrite on · localhost:5173'), findsOneWidget);
         expect(
@@ -299,7 +299,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(workspace.activeRewriteHost, isFalse);
+        expect(workspace.tabState.activeRewriteHost, isFalse);
         expect(factory.drivers.single.reloads, 2);
         expect(find.text('Host rewrite off'), findsOneWidget);
         expect(
@@ -323,7 +323,7 @@ void main() {
       final proxy = TunnSocksProxy(backend);
       final workspace = BrowserWorkspaceController(
         startProxy: () async =>
-            proxy.start(relay: 'tunn.sh', user: 'u', keyPem: 'k'),
+            proxy.start(relay: 'tunn.sh', keyPem: 'k'),
         socksProxy: proxy,
         storage: storage,
         createDriver: FakeBrowserWebViewDriver.new,
@@ -332,8 +332,8 @@ void main() {
 
       // Load before proxy starts -> hydrated in memory, no proxy call yet.
       await workspace.loadPersisted();
-      expect(workspace.rewriteHostEnabledForUrl('http://laptop.tunn:5173/a'), isTrue);
-      expect(workspace.rewriteHostEnabledForUrl('http://gpu.tunn:3000/b'), isFalse);
+      expect(workspace.tabState.rewriteHostEnabledForUrl('http://laptop.tunn:5173/a'), isTrue);
+      expect(workspace.tabState.rewriteHostEnabledForUrl('http://gpu.tunn:3000/b'), isFalse);
       expect(backend.rewriteHostUpdates, isEmpty);
 
       // ensureProxy starts proxy and immediately pushes effective enabled origins.
@@ -349,7 +349,7 @@ void main() {
 
       final backend = FakeSocksBackend();
       final proxy = TunnSocksProxy(backend)
-        ..start(relay: 'tunn.sh', user: 'u', keyPem: 'k');
+        ..start(relay: 'tunn.sh', keyPem: 'k');
       final workspace = BrowserWorkspaceController(
         startProxy: () async => proxy.endpoint!,
         socksProxy: proxy,
@@ -368,7 +368,7 @@ void main() {
       final storage = BrowserStorageRepository(kv);
       final backend = FakeSocksBackend();
       final proxy = TunnSocksProxy(backend)
-        ..start(relay: 'tunn.sh', user: 'u', keyPem: 'k');
+        ..start(relay: 'tunn.sh', keyPem: 'k');
 
       final workspace = BrowserWorkspaceController(
         startProxy: () async => proxy.endpoint!,
@@ -380,13 +380,13 @@ void main() {
 
       // Dev Preview defaults to ON for http://*.tunn and syncs to proxy.
       expect(
-        workspace.resolveDevPreviewRewriteHost('http://laptop.tunn:5173/app'),
+        workspace.registerDefaultRewriteOrigin('http://laptop.tunn:5173/app'),
         isTrue,
       );
       expect(jsonDecode(backend.rewriteHostUpdates.last), ['laptop.tunn:5173']);
       // HTTPS is unsupported -> false.
       expect(
-        workspace.resolveDevPreviewRewriteHost('https://laptop.tunn:5173/app'),
+        workspace.registerDefaultRewriteOrigin('https://laptop.tunn:5173/app'),
         isFalse,
       );
 
@@ -397,17 +397,17 @@ void main() {
       );
       expect(jsonDecode(backend.rewriteHostUpdates.last), isEmpty);
       expect(
-        workspace.resolveDevPreviewRewriteHost('http://laptop.tunn:5173/other'),
+        workspace.registerDefaultRewriteOrigin('http://laptop.tunn:5173/other'),
         isFalse,
       );
 
       // Browser tab sees the same explicit override (OFF), toggling turns it ON & persists.
       workspace.newTab(url: 'http://laptop.tunn:5173/home');
-      expect(workspace.activeRewriteHost, isFalse);
+      expect(workspace.tabState.activeRewriteHost, isFalse);
       expect(workspace.toggleRewriteHostForActivePage(), isTrue);
       expect(jsonDecode(backend.rewriteHostUpdates.last), ['laptop.tunn:5173']);
       expect(
-        workspace.resolveDevPreviewRewriteHost('http://laptop.tunn:5173/app'),
+        workspace.registerDefaultRewriteOrigin('http://laptop.tunn:5173/app'),
         isTrue,
       );
 
@@ -422,7 +422,7 @@ void main() {
       addTearDown(restored.dispose);
       await restored.loadPersisted();
       expect(
-        restored.rewriteHostEnabledForUrl('http://laptop.tunn:5173/'),
+        restored.tabState.rewriteHostEnabledForUrl('http://laptop.tunn:5173/'),
         isTrue,
       );
     });
@@ -438,7 +438,6 @@ void main() {
         createDriver: FakeBrowserWebViewDriver.new,
         buildVpnStartConfig: (node) => SystemVpnStartConfig(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
           relayHostKey: 'ssh-ed25519 RELAY',
           nodes: const <Map<String, String>>[],

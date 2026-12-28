@@ -22,6 +22,60 @@ func newVirtualConn(s *session) *VirtualConn { return &VirtualConn{s: s} }
 // SID returns the session id, for logging and owner tagging.
 func (v *VirtualConn) SID() SID { return v.s.sidOf() }
 
+// RouteKind returns the classified transport route kind of the current (or
+// most recent) transport backing this logical session.
+func (v *VirtualConn) RouteKind() string { return v.s.routeOf() }
+
+// OnRouteChange registers f to be called when the logical session reattaches
+// onto a transport with a different classified route kind. Passing nil clears
+// the callback.
+func (v *VirtualConn) OnRouteChange(f func(route string)) { v.s.setRouteCallback(f) }
+
+func connRouteKind(c net.Conn) string {
+	for c != nil {
+		if rk, ok := c.(interface{ RouteKind() string }); ok {
+			return rk.RouteKind()
+		}
+		if u, ok := c.(interface{ Unwrap() net.Conn }); ok {
+			c = u.Unwrap()
+			continue
+		}
+		break
+	}
+	return ""
+}
+
+func (s *session) routeOf() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.route
+}
+
+func (s *session) setRouteCallback(f func(route string)) {
+	s.onRouteMu.Lock()
+	s.mu.Lock()
+	s.onRoute = f
+	s.mu.Unlock()
+	if f == nil {
+		s.lastNotifiedRoute = ""
+	}
+	s.onRouteMu.Unlock()
+}
+
+func (s *session) notifyRouteChange() {
+	s.onRouteMu.Lock()
+	defer s.onRouteMu.Unlock()
+	s.mu.Lock()
+	cb := s.onRoute
+	route := s.route
+	s.mu.Unlock()
+	if cb == nil || route == "" || route == s.lastNotifiedRoute {
+		return
+	}
+	s.lastNotifiedRoute = route
+	cb(route)
+}
+
 // OnTransport registers f to observe the logical session's transport coming and
 // going: f(true) as soon as a transport is installed (immediately, if one is
 // already up when f is registered, and again after every reattach) and f(false)

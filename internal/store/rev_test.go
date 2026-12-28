@@ -62,11 +62,11 @@ func testRevIncrements(t *testing.T, s Store) {
 	}
 	want++
 	check("UpdateNode")
-	if _, err := s.SetNodeNote(room.ID, "gpu", "trains models"); err != nil {
+	if _, err := s.SetNodeRestricted(room.ID, "gpu", true); err != nil {
 		t.Fatal(err)
 	}
 	want++
-	check("SetNodeNote")
+	check("SetNodeRestricted")
 	if _, err := s.RemoveNode(room.ID, "gpu"); err != nil {
 		t.Fatal(err)
 	}
@@ -246,11 +246,11 @@ func TestRedisRoomChangedInCommit(t *testing.T) {
 	if _, err := s.AddNode(room.ID, box, "gpu-2"); !errors.Is(err, ErrKeyTaken) {
 		t.Fatalf("AddNode twice: %v", err)
 	}
-	if _, err := s.SetNodeNote(room.ID, "gpu", "hi"); err != nil {
+	if _, err := s.SetNodeRestricted(room.ID, "gpu", true); err != nil {
 		t.Fatal(err)
 	}
 	if ev := nextEvent(t, events); ev.Rev != 3 {
-		t.Fatalf("event after a refused change = %+v, want the note's (rev 3)", ev)
+		t.Fatalf("event after a refused change = %+v, want the restricted change's (rev 3)", ev)
 	}
 	select {
 	case msg := <-events:
@@ -293,17 +293,17 @@ func TestRedisWatchConflictDoesNotDoubleBump(t *testing.T) {
 	room, _, _ = s.Room(room.ID)
 	events := subscribeEvents(t, mr)
 
-	// Just before a's first SetNodeNote commits, the other edge changes the
+	// Just before a's first SetNodeRestricted commits, the other edge changes the
 	// room: a's EXEC aborts and a retries.
 	first := h.count
 	h.before = func(n int) {
 		if n == first {
-			if _, err := other.SetNodeNote(room.ID, "gpu", "from b"); err != nil {
+			if _, err := other.SetNodeRestricted(room.ID, "gpu", true); err != nil {
 				t.Error(err)
 			}
 		}
 	}
-	if _, err := s.SetNodeNote(room.ID, "gpu", "from a"); err != nil {
+	if _, err := s.UpdateNode(room.ID, "gpu", "gpu-a"); err != nil {
 		t.Fatal(err)
 	}
 	if got := h.count - first; got != 2 {
@@ -311,9 +311,9 @@ func TestRedisWatchConflictDoesNotDoubleBump(t *testing.T) {
 	}
 
 	r, _, _ := s.Room(room.ID)
-	if r.Rev != room.Rev+2 || r.Nodes[0].Note != "from a" {
-		t.Fatalf("room after two changes = rev %d note %q, want rev %d note %q",
-			r.Rev, r.Nodes[0].Note, room.Rev+2, "from a")
+	if r.Rev != room.Rev+2 || r.Nodes[0].Name != "gpu-a" || !r.Nodes[0].Restricted {
+		t.Fatalf("room after two changes = rev %d name %q restricted %v, want rev %d name %q restricted true",
+			r.Rev, r.Nodes[0].Name, r.Nodes[0].Restricted, room.Rev+2, "gpu-a")
 	}
 	if rev := mr.HGet(redisRoomsKey, room.ID); rev != strconv.FormatUint(room.Rev+2, 10) {
 		t.Fatalf("tunn:rooms entry = %q, want %d", rev, room.Rev+2)

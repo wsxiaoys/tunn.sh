@@ -1,3 +1,4 @@
+import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/domain/agent_display.dart';
 import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/features/room/domain/inbox.dart';

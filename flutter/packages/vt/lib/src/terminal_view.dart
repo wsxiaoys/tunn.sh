@@ -149,8 +149,10 @@ final class VtFilePathTapTarget extends VtTapTarget {
 
 /// Resolves a [VtTapTarget] at [cell] inside [terminal], or returns `null` if
 /// no tappable target sits under that cell.
-typedef VtTapTargetResolver =
-    VtTapTarget? Function(VtTerminal terminal, VtCellOffset cell);
+typedef VtTapTargetResolver = VtTapTarget? Function(
+  VtTerminal terminal,
+  VtCellOffset cell,
+);
 
 /// Builds or customizes the [ContextMenuButtonItem] list shown in the
 /// selection toolbar. Receives the default items (`Copy`, `Select All`),
@@ -199,6 +201,7 @@ class VtTerminalView extends StatefulWidget {
     this.autoResize = true,
     this.lockMainBufferHeight = false,
     this.keyboardInset = 0.0,
+    this.stableViewportHeight,
     this.alwaysShowCursor = false,
     this.mouseCursor = SystemMouseCursors.text,
     this.scrollController,
@@ -287,19 +290,29 @@ class VtTerminalView extends StatefulWidget {
   /// cell grid.
   final bool autoResize;
 
-  /// When true, height-only viewport shrinks while on the main buffer and an
-  /// inset is present ([keyboardInset] > 0, i.e. soft-keyboard shrinks)
-  /// clip/scroll the viewport locally without shrinking [VtTerminal.rows] or
-  /// emitting a transient [onResize]. Non-inset orientation or chrome-driven
-  /// pane height changes, width changes, height growth, and alternate-screen
-  /// buffers still resize immediately. `false` by default.
+  /// When true, height-only viewport shrinks while on the main buffer and a
+  /// transient bottom inset is present (either from [stableViewportHeight] or
+  /// [keyboardInset] > 0) clip/scroll the viewport locally without shrinking
+  /// [VtTerminal.rows] or emitting a transient [onResize]. Non-transient
+  /// orientation or window height changes, width changes, height growth, and
+  /// alternate-screen buffers still resize immediately. `false` by default.
   final bool lockMainBufferHeight;
 
   /// Logical pixel height currently occluded by a soft keyboard (read above
-  /// the Scaffold). Added back to the layout height when computing grid rows
-  /// so keyboard-driven pane height changes do not reach the remote PTY while
-  /// local clipping and scrolling still use the actual pane height.
+  /// the Scaffold). Used as the transient bottom inset when
+  /// [stableViewportHeight] is `null`, so keyboard-driven pane height changes
+  /// do not reach the remote PTY while local clipping and scrolling still use
+  /// the actual pane height.
   final double keyboardInset;
+
+  /// Optional resting height of this widget in logical pixels (including
+  /// [padding]) when transient bottom chrome (soft keyboard, compose input
+  /// bar, expanded key drawer, blocked keypad) is collapsed. When non-null and
+  /// [lockMainBufferHeight] is true on the primary screen, grid rows are
+  /// computed against this resting height rather than the transiently shrunk
+  /// layout height, while local clipping and scrolling still use the actual
+  /// layout height.
+  final double? stableViewportHeight;
 
   /// When true, the cursor is painted as focused even while unfocused.
   final bool alwaysShowCursor;

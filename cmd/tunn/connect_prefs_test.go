@@ -27,22 +27,22 @@ func TestConnectRespectsSetupPrefsAndCancel(t *testing.T) {
 	dataDir := filepath.Join(home, "data")
 	cfgPath := filepath.Join(home, ".ssh", "config")
 
-	origShell, origSetup, origDaemon := chooseShell, chooseSetup, installDaemon
+	origShell, origSetup, origDaemon := appDeps.ChooseShell, appDeps.ChooseSetup, appDeps.InstallDaemon
 	t.Cleanup(func() {
-		chooseShell, chooseSetup, installDaemon = origShell, origSetup, origDaemon
+		appDeps.ChooseShell, appDeps.ChooseSetup, appDeps.InstallDaemon = origShell, origSetup, origDaemon
 	})
 
 	daemonCalls := 0
-	installDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
+	appDeps.InstallDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
 		daemonCalls++
 		return node.InstallResult{Path: "/tmp/tunn.plist"}, nil
 	}
-	chooseShell = func(string) (string, bool, error) {
+	appDeps.ChooseShell = func(string) (string, bool, error) {
 		return "", true, nil
 	}
 
 	// 1. Cancel at setup checklist -> exits non-zero before modifying anything or installing daemon.
-	chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+	appDeps.ChooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		return initial, true, true, nil
 	}
 	var out, errb strings.Builder
@@ -69,7 +69,7 @@ func TestConnectRespectsSetupPrefsAndCancel(t *testing.T) {
 	if err := skill.Install("# old skill\n"); err != nil {
 		t.Fatal(err)
 	}
-	chooseSetup = func(prefs.Prefs, setupContext) (prefs.Prefs, bool, bool, error) {
+	appDeps.ChooseSetup = func(prefs.Prefs, setupContext) (prefs.Prefs, bool, bool, error) {
 		return prefs.Prefs{SSHConfig: false, Skill: false, AutoUpdate: false}, true, false, nil
 	}
 	errb.Reset()
@@ -98,8 +98,16 @@ func TestConnectRespectsSetupPrefsAndCancel(t *testing.T) {
 		}
 	}
 	gotPrefs, err := prefs.Load(dataDir)
-	if err != nil || !reflect.DeepEqual(gotPrefs, prefs.Prefs{}) {
-		t.Fatalf("saved prefs = %+v, err=%v", gotPrefs, err)
+	wantPrefs := prefs.Prefs{
+		Node: prefs.NodePrefs{
+			Enabled:   true,
+			Shell:     "zsh",
+			PeerRelay: true,
+			MDNS:      true,
+		},
+	}
+	if err != nil || !reflect.DeepEqual(gotPrefs, wantPrefs) {
+		t.Fatalf("saved prefs = %+v, err=%v; want %+v", gotPrefs, err, wantPrefs)
 	}
 }
 
@@ -121,19 +129,19 @@ func TestConnectRefusesEncryptedIdentity(t *testing.T) {
 	}
 	t.Setenv("TUNN_SSH", "ssh -i "+keyPath)
 
-	origShell, origSetup, origDaemon := chooseShell, chooseSetup, installDaemon
+	origShell, origSetup, origDaemon := appDeps.ChooseShell, appDeps.ChooseSetup, appDeps.InstallDaemon
 	t.Cleanup(func() {
-		chooseShell, chooseSetup, installDaemon = origShell, origSetup, origDaemon
+		appDeps.ChooseShell, appDeps.ChooseSetup, appDeps.InstallDaemon = origShell, origSetup, origDaemon
 	})
 	daemonCalls := 0
-	installDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
+	appDeps.InstallDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
 		daemonCalls++
 		return node.InstallResult{Path: "/tmp/tunn.plist"}, nil
 	}
-	chooseShell = func(string) (string, bool, error) {
+	appDeps.ChooseShell = func(string) (string, bool, error) {
 		return "", true, nil
 	}
-	chooseSetup = func(prefs.Prefs, setupContext) (prefs.Prefs, bool, bool, error) {
+	appDeps.ChooseSetup = func(prefs.Prefs, setupContext) (prefs.Prefs, bool, bool, error) {
 		return prefs.Prefs{SSHConfig: false, Skill: false, AutoUpdate: false}, true, false, nil
 	}
 
@@ -154,18 +162,18 @@ func TestConnectPersistsSSH443FromEnv(t *testing.T) {
 	home, _ := statusEnv(t)
 	dataDir := filepath.Join(home, "data")
 
-	origShell, origSetup, origDaemon := chooseShell, chooseSetup, installDaemon
+	origShell, origSetup, origDaemon := appDeps.ChooseShell, appDeps.ChooseSetup, appDeps.InstallDaemon
 	t.Cleanup(func() {
-		chooseShell, chooseSetup, installDaemon = origShell, origSetup, origDaemon
+		appDeps.ChooseShell, appDeps.ChooseSetup, appDeps.InstallDaemon = origShell, origSetup, origDaemon
 	})
 
-	installDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
+	appDeps.InstallDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
 		return node.InstallResult{Path: "/tmp/tunn.plist"}, nil
 	}
-	chooseShell = func(string) (string, bool, error) {
+	appDeps.ChooseShell = func(string) (string, bool, error) {
 		return "", true, nil
 	}
-	chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+	appDeps.ChooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		// Pass through initial prefs (disabling SSHConfig/Skill to avoid touching ~/.ssh/config).
 		initial.SSHConfig = false
 		initial.Skill = false
@@ -219,26 +227,26 @@ func TestConnectForegroundSkipsInstallAndPrefs(t *testing.T) {
 			dataDir := filepath.Join(home, "data")
 			cfgPath := filepath.Join(home, ".ssh", "config")
 
-			origShell, origSetup, origDaemon, origRunNode := chooseShell, chooseSetup, installDaemon, runNode
+			origShell, origSetup, origDaemon, origRunNode := appDeps.ChooseShell, appDeps.ChooseSetup, appDeps.InstallDaemon, appDeps.Daemon.RunNode
 			t.Cleanup(func() {
-				chooseShell, chooseSetup, installDaemon, runNode = origShell, origSetup, origDaemon, origRunNode
+				appDeps.ChooseShell, appDeps.ChooseSetup, appDeps.InstallDaemon, appDeps.Daemon.RunNode = origShell, origSetup, origDaemon, origRunNode
 			})
 
 			shellCalls, setupCalls, daemonCalls, runCalls := 0, 0, 0, 0
-			chooseShell = func(string) (string, bool, error) {
+			appDeps.ChooseShell = func(string) (string, bool, error) {
 				shellCalls++
 				return "", true, nil
 			}
-			chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+			appDeps.ChooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 				setupCalls++
 				return initial, true, false, nil
 			}
-			installDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
+			appDeps.InstallDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
 				daemonCalls++
 				return node.InstallResult{Path: "/tmp/tunn.plist"}, nil
 			}
 			var gotCfg node.Config
-			runNode = func(_ context.Context, cfg node.Config) error {
+			appDeps.Daemon.RunNode = func(_ context.Context, cfg node.Config) error {
 				runCalls++
 				gotCfg = cfg
 				return nil
@@ -270,5 +278,79 @@ func TestConnectForegroundSkipsInstallAndPrefs(t *testing.T) {
 				t.Errorf("connect %s created %s on a fresh machine (stat err = %v)", flagName, cfgPath, err)
 			}
 		})
+	}
+}
+
+func TestConnectAndInstallPreserveConcurrentPrefsDuringPrompt(t *testing.T) {
+	home, _ := statusEnv(t)
+	dataDir := filepath.Join(home, "data")
+
+	origShell, origSetup, origDaemon, origWarm := appDeps.ChooseShell, appDeps.ChooseSetup, appDeps.InstallDaemon, appDeps.WarmSignal
+	t.Cleanup(func() {
+		appDeps.ChooseShell, appDeps.ChooseSetup, appDeps.InstallDaemon, appDeps.WarmSignal = origShell, origSetup, origDaemon, origWarm
+	})
+
+	appDeps.ChooseShell = func(string) (string, bool, error) { return "", true, nil }
+	appDeps.InstallDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
+		return node.InstallResult{Path: "/tmp/tunn.service"}, nil
+	}
+	appDeps.WarmSignal = func(context.Context, string) error { return nil }
+
+	// Simulate another process (e.g. live daemon handling WebUI toggle) updating
+	// Device/Web/PanelPort in prefs.json while the user sits inside chooseSetup.
+	appDeps.ChooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+		if _, err := prefs.Update(dataDir, func(cur *prefs.Prefs) error {
+			cur.Device.Enabled = true
+			cur.PanelPort = 23879
+			cur.Web.Enabled = true
+			cur.Web.Rewrite = map[string]bool{"vite.tunn:5173": true}
+			return nil
+		}); err != nil {
+			t.Errorf("concurrent prefs.Update failed: %v", err)
+		}
+		initial.SSHConfig = false
+		initial.Skill = false
+		initial.AutoUpdate = true
+		return initial, true, false, nil
+	}
+
+	var out, errb strings.Builder
+	if code := run([]string{"connect", "--shell", "zsh"}, &out, &errb); code != 0 {
+		t.Fatalf("connect exit = %d, want 0 (stderr=%q)", code, errb.String())
+	}
+	got, err := prefs.Load(dataDir)
+	if err != nil {
+		t.Fatalf("prefs.Load after connect: %v", err)
+	}
+	if !got.Node.Enabled || got.Node.Shell != "zsh" ||
+		!got.Device.Enabled || got.PanelPort != 23879 ||
+		!got.Web.Enabled || !got.Web.Rewrite["vite.tunn:5173"] {
+		t.Fatalf("connect clobbered concurrent prefs: %+v", got)
+	}
+
+	// Same check for runInstall: mutates only setup fields, preserving Node/Device/Web/PanelPort.
+	appDeps.ChooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+		if _, err := prefs.Update(dataDir, func(cur *prefs.Prefs) error {
+			cur.Relay = "relay.example.test:2222"
+			return nil
+		}); err != nil {
+			t.Errorf("concurrent prefs.Update during install failed: %v", err)
+		}
+		initial.SSHConfig = false
+		initial.Skill = false
+		initial.AutoUpdate = false
+		return initial, true, false, nil
+	}
+	errb.Reset()
+	if code := run([]string{"install"}, &out, &errb); code != 0 {
+		t.Fatalf("install exit = %d, want 0 (stderr=%q)", code, errb.String())
+	}
+	got, err = prefs.Load(dataDir)
+	if err != nil {
+		t.Fatalf("prefs.Load after install: %v", err)
+	}
+	if got.AutoUpdate || got.Relay != "relay.example.test:2222" ||
+		!got.Node.Enabled || !got.Device.Enabled || got.PanelPort != 23879 || !got.Web.Enabled {
+		t.Fatalf("install clobbered concurrent prefs: %+v", got)
 	}
 }

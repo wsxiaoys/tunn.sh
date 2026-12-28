@@ -36,7 +36,7 @@ func TestSocksSetExit(t *testing.T) {
 
 	keyPEM, hostKey := testKeyPEM(t)
 	nodes := `[{"name":"tokyo-vps","host_key":"` + hostKey + `"}]`
-	start := decodeReply(t, socksStart("127.0.0.1:2222", "tunn", keyPEM, hostKey, nodes))
+	start := decodeReply(t, socksStart("127.0.0.1:2222", keyPEM, hostKey, nodes))
 	addr, _ := start["addr"].(string)
 	if addr == "" {
 		t.Fatalf("socksStart reply = %v, want addr", start)
@@ -65,7 +65,7 @@ func TestSocksSetExitRoute(t *testing.T) {
 
 	keyPEM, hostKey := testKeyPEM(t)
 	nodes := `[{"name":"tokyo-vps","host_key":"` + hostKey + `"}]`
-	start := decodeReply(t, socksStart("127.0.0.1:2222", "tunn", keyPEM, hostKey, nodes))
+	start := decodeReply(t, socksStart("127.0.0.1:2222", keyPEM, hostKey, nodes))
 	addr, _ := start["addr"].(string)
 	if addr == "" {
 		t.Fatalf("socksStart reply = %v, want addr", start)
@@ -107,7 +107,7 @@ func TestSocksStartWiresDebugLog(t *testing.T) {
 	}
 
 	keyPEM, hostKey := testKeyPEM(t)
-	reply := decodeReply(t, socksStart("127.0.0.1:2222", "tunn.sh", keyPEM, hostKey, "[]"))
+	reply := decodeReply(t, socksStart("127.0.0.1:2222", keyPEM, hostKey, "[]"))
 	addr, _ := reply["addr"].(string)
 	if addr == "" {
 		t.Fatalf("socksStart reply = %v, want addr", reply)

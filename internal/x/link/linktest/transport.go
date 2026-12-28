@@ -97,9 +97,12 @@ type StubRelayTransport struct {
 	StartPunchFn      func(context.Context) (link.RelayPunch, error)
 	DialRelayFn       func(context.Context) (link.Duplex, error)
 	RelayFn           func(context.Context, link.RelayReq) (link.RelayResp, error)
+	RelayStreamFn     func(context.Context, link.RelayReq, func(link.RelayOffer) bool) (link.RelayResp, error)
 	RetireStalePoolFn func(time.Time)
 	Retires           atomic.Int32
 }
+
+var _ link.RelayStreamTransport = (*StubRelayTransport)(nil)
 
 func (s *StubRelayTransport) StartPunch(ctx context.Context) (link.RelayPunch, error) {
 	if s.StartPunchFn != nil {
@@ -120,6 +123,24 @@ func (s *StubRelayTransport) Relay(ctx context.Context, req link.RelayReq) (link
 		return s.RelayFn(ctx, req)
 	}
 	return link.RelayResp{Error: "no peer relay"}, nil
+}
+
+func (s *StubRelayTransport) RelayStream(ctx context.Context, req link.RelayReq, onOffer func(link.RelayOffer) bool) (link.RelayResp, error) {
+	if s.RelayStreamFn != nil {
+		return s.RelayStreamFn(ctx, req, onOffer)
+	}
+	resp, err := s.Relay(ctx, req)
+	if err != nil {
+		return link.RelayResp{}, err
+	}
+	if onOffer != nil {
+		for _, off := range resp.Relays {
+			if !onOffer(off) {
+				return link.RelayResp{OK: true}, nil
+			}
+		}
+	}
+	return resp, nil
 }
 
 func (s *StubRelayTransport) RetireStalePool(before time.Time) {

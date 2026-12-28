@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -296,6 +297,8 @@ void main() {
           frames: 10,
         );
         await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+        await tester.pump();
+        await tester.tap(find.text('Agents'));
         await tester.pump();
         await tester.tap(
           find.byKey(const ValueKey('room-agent-row:workstation-a:t2')),

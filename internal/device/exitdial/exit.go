@@ -42,6 +42,10 @@ func (w *ConnSession) DialTCP(ctx context.Context, host string, port uint16) (ne
 	return w.sess.DialTCP(ctx, host, port)
 }
 
+func (w *ConnSession) DialTCPEager(ctx context.Context, host string, port uint16) (net.Conn, error) {
+	return w.sess.DialTCPEager(ctx, host, port)
+}
+
 func (w *ConnSession) OpenUDPSession() (exit.ExitUDPSession, error) {
 	return w.sess.OpenUDP()
 }
@@ -82,6 +86,12 @@ func (w *ConnSession) Closed() <-chan struct{} {
 		return nil
 	}
 	return w.ec.Conn.Context().Done()
+}
+
+// ClosedByRoam reports whether the underlying ExitConn was closed proactively
+// due to a network roam event so exit.Client skips degraded-relay poisoning.
+func (w *ConnSession) ClosedByRoam() bool {
+	return w != nil && w.ec != nil && w.ec.ClosedByRoam()
 }
 
 func (w *ConnSession) Close() error {
@@ -197,11 +207,16 @@ func DialExit(ctx context.Context, cfg ExitDialConfig, node exit.ExitNode) (exit
 		dialQUIC = dial.DialExitQUIC
 	}
 	ec, err := dialQUIC(ctx, dcfg)
-	if err != nil && !dcfg.DirectOnly && !dcfg.PeerRelayOnly && len(dcfg.SkipDirectIPs) > 0 && ctx.Err() == nil && cfg.Degraded != nil {
-		logf(cfg.Log, cfg.LogPrefix, "dial exit retrying target=%s without degraded direct IP skip (err=%v)", target, err)
-		cfg.Degraded.ClearTarget(target)
-		dcfg.SkipDirectIPs = nil
-		ec, err = dialQUIC(ctx, dcfg)
+	if err != nil && !dcfg.DirectOnly && !dcfg.PeerRelayOnly && len(dcfg.SkipDirectIPs) > 0 && cfg.Degraded != nil {
+		if ctx.Err() == nil {
+			logf(cfg.Log, cfg.LogPrefix, "dial exit retrying target=%s without degraded direct IP skip (err=%v)", target, err)
+			cfg.Degraded.ClearTarget(target)
+			dcfg.SkipDirectIPs = nil
+			ec, err = dialQUIC(ctx, dcfg)
+		} else if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			logf(cfg.Log, cfg.LogPrefix, "dial exit clearing degraded direct IP skip for target=%s after deadline exceeded", target)
+			cfg.Degraded.ClearTarget(target)
+		}
 	}
 	if err != nil {
 		if !(errors.Is(err, context.Canceled) && ctx.Err() != nil) {

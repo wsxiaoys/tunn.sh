@@ -181,41 +181,14 @@ func hcTerminalStatusDetails(t *hcTerminal) (*AgentStatus, string, string) {
 	if t == nil {
 		return nil, "", ""
 	}
-	var (
-		best        *AgentStatus
-		statusTitle string
-		statusApp   string
-	)
+	var acc statusAccumulator
 	fold := func(src hcStatus) {
-		recTitle := strings.TrimSpace(src.Title)
-		recApp := strings.TrimSpace(src.App)
+		var stPtr *AgentStatus
 		if st, ok := newAgentStatus(src.State, src.Kind, src.Msg); ok {
 			st.Progress = normalizeProgress(src.Progress)
-			next := higherStatus(best, &st)
-			if next != best {
-				if recTitle != "" {
-					statusTitle = recTitle
-				}
-				if recApp != "" {
-					statusApp = recApp
-				}
-			} else {
-				if statusTitle == "" && recTitle != "" {
-					statusTitle = recTitle
-				}
-				if statusApp == "" && recApp != "" {
-					statusApp = recApp
-				}
-			}
-			best = next
-		} else {
-			if statusTitle == "" && recTitle != "" {
-				statusTitle = recTitle
-			}
-			if statusApp == "" && recApp != "" {
-				statusApp = recApp
-			}
+			stPtr = &st
 		}
+		acc.add(stPtr, src.App, src.Title)
 	}
 	if t.Status != nil {
 		fold(*t.Status)
@@ -230,10 +203,10 @@ func hcTerminalStatusDetails(t *hcTerminal) (*AgentStatus, string, string) {
 			fold(t.Records[k])
 		}
 	}
-	if best != nil && t.StatusMs != nil && *t.StatusMs > 0 {
-		best.Since = time.UnixMilli(int64(*t.StatusMs)).UTC().Format(time.RFC3339)
+	if acc.status != nil && t.StatusMs != nil && *t.StatusMs > 0 {
+		acc.status.Since = time.UnixMilli(int64(*t.StatusMs)).UTC().Format(time.RFC3339)
 	}
-	return best, statusTitle, statusApp
+	return acc.status, acc.title, acc.app
 }
 
 // hcTerminalAgentStatus folds both the root OSC 7501 status and all keyed

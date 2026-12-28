@@ -49,8 +49,8 @@ class ShareToAgentNodeChip extends StatelessWidget {
     final foreground = palette.foregroundFor(brightness);
     final muted = palette.mutedForegroundFor(brightness);
     final hairline = palette.hairlineFor(brightness);
-    final enabled = node.isOnline && onTap != null;
-    final textColor = !node.isOnline
+    final enabled = node.isSelectable && onTap != null;
+    final textColor = !node.isSelectable
         ? muted.withValues(alpha: 0.5)
         : (selected ? foreground : muted);
 
@@ -98,11 +98,16 @@ class ShareToAgentNodeChip extends StatelessWidget {
                 Text(
                   node.isSleeping ? 'sleeping' : 'offline',
                   style: TextStyle(
-                    color: muted.withValues(alpha: 0.45),
+                    color: node.isSleeping
+                        ? (selected
+                              ? foreground.withValues(alpha: 0.7)
+                              : muted.withValues(alpha: 0.75))
+                        : muted.withValues(alpha: 0.45),
                     fontSize: 11,
                   ),
                 ),
-              ] else if (selected) ...[
+              ],
+              if (selected) ...[
                 const SizedBox(width: 5),
                 Icon(Icons.check_rounded, size: 15, color: foreground),
               ],
@@ -145,6 +150,48 @@ class ShareToAgentNoOnlineNodesBanner extends StatelessWidget {
           Expanded(
             child: Text(
               'No online nodes available. Bring a machine online to start a new agent tab.',
+              style: TextStyle(color: foreground, fontSize: 12, height: 1.35),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class ShareToAgentNoAgentsBanner extends StatelessWidget {
+  const ShareToAgentNoAgentsBanner({
+    required this.nodeName,
+    required this.foreground,
+    required this.muted,
+    required this.hairline,
+    required this.panelElevated,
+    super.key,
+  });
+
+  final String nodeName;
+  final Color foreground;
+  final Color muted;
+  final Color hairline;
+  final Color panelElevated;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      key: shareToAgentNoAgentsKey,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: panelElevated,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: hairline),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.smart_toy_outlined, size: 18, color: muted),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              'No coding agents available on $nodeName.',
               style: TextStyle(color: foreground, fontSize: 12, height: 1.35),
             ),
           ),

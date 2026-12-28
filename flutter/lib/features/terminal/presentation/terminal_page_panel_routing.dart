@@ -27,9 +27,6 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
       rawUrl: rawUrl,
       nodeName: widget.workspace.activeSession?.host.name ?? '',
       onOpenBrowserUrl: widget.deps.onOpenBrowserUrl,
-      onOpenDevPreview: widget.deps.devPreviewBridgeFactory == null
-          ? null
-          : _openDevPreview,
     );
   }
 
@@ -217,9 +214,7 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
       palette: widget.themeController.palette,
       brightness: Theme.of(context).brightness,
       initialDirectory: initialDirectory,
-      onOpenLink:
-          widget.deps.onOpenBrowserUrl == null &&
-              widget.deps.devPreviewBridgeFactory == null
+      onOpenLink: widget.deps.onOpenBrowserUrl == null
           ? null
           : _handleTerminalUrlTap,
       onOpenNewTabInDirectory: (dir) => openTabDir = dir,
@@ -252,9 +247,7 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
       brightness: Theme.of(context).brightness,
       path: path,
       initialFloatingItem: initialFloatingItem,
-      onOpenLink:
-          widget.deps.onOpenBrowserUrl == null &&
-              widget.deps.devPreviewBridgeFactory == null
+      onOpenLink: widget.deps.onOpenBrowserUrl == null
           ? null
           : _handleTerminalUrlTap,
       onInsertPath: (quoted) => _insertQuotedPaths(session, quoted),
@@ -315,31 +308,8 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
       return;
     }
     widget.workspace.floatingWindows.setTucked(true);
-    if (found.isDevPreview) {
-      final tabId = found.browserTabId;
-      final wasDead =
-          tabId != null &&
-          tabId.isNotEmpty &&
-          (widget.deps.devPreviewViewPool?.takeViewDead(tabId) ?? false);
-      final matchesCurrent =
-          !wasDead &&
-          _devPreviewSessionNotifier != null &&
-          _devPreviewBridge != null &&
-          _devPreviewNodeId == session.host.id &&
-          (tabId != null
-              ? _devPreviewBridge!.tabId == tabId
-              : _devPreviewFloatingItemId == found.id);
-      if (matchesCurrent) {
-        unawaited(_pushDevPreviewRoute(expandFromFloat: true));
-      } else if (found.previewUrl != null && found.previewUrl!.isNotEmpty) {
-        _openDevPreview(
-          found.previewUrl!,
-          floatingItemId: found.id,
-          browserTabId: tabId,
-          forceReload: wasDead,
-          expandFromFloat: true,
-        );
-      }
+    if (found.isBrowser) {
+      widget.deps.onRestoreFloatedBrowser?.call(found);
       return;
     }
     if (found.isDiff) {
@@ -367,14 +337,23 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
       await _restoreFloatingItem(session, selected);
       return;
     }
-    if (mounted &&
-        _devPreviewSession != null &&
-        !_devPreviewRouteOpen &&
-        _devPreviewNodeId == session.host.id &&
-        _activeFloatedPreview(session.host.id) == null) {
-      _closeDevPreview(removeFloatingItem: false);
-    }
     _focusTerminalIfDirect();
+  }
+
+  void _syncFloatingItemComments(
+    String nodeId,
+    String itemId,
+    List<TerminalInlineComment> comments,
+  ) {
+    final existing = widget.workspace.floatingWindows.findItem(nodeId, itemId);
+    if (existing == null) {
+      return;
+    }
+    widget.workspace.floatingWindows.floatItem(
+      existing.copyWith(
+        comments: List<TerminalInlineComment>.unmodifiable(comments),
+      ),
+    );
   }
 
   void _cancelPendingComposeEnter() {
@@ -420,31 +399,22 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
     // concatenate onto a single line.
     _flushPendingComposeEnterIfMatching(session, scopeKey);
     _snapTerminalToBottom();
-    // Send the line, then deliver Enter as a SEPARATE write a short moment
-    // later. Some remote TUIs (e.g. Claude Code and other Ink/readline apps)
-    // classify a single terminal read that contains a long line ending in CR
-    // as a *paste* and insert the trailing CR as a literal newline instead of
-    // submitting — so a wrapping compose line silently fails to send.
-    // Delivering Enter in its own read makes it an isolated keypress that
-    // submits regardless of line length.
-    if (bracketedMultiline && (line.contains('\n') || line.contains('\r'))) {
-      session.paste(line);
-    } else {
-      session.sendText(line);
-    }
     _composeEnterSession = session;
     _composeEnterScopeKey = scopeKey;
-    _composeEnterTimer = Timer(const Duration(milliseconds: 120), () {
-      _composeEnterTimer = null;
-      _composeEnterSession = null;
-      _composeEnterScopeKey = null;
-      if (!mounted) return;
-      if (!identical(widget.workspace.activeSession, session)) return;
-      if (TerminalComposeDraftBinder.scopeKeyOf(session) != scopeKey) return;
-      if (!session.isConnected) return;
-      session.sendKey(VtKey.enter);
-      session.notifyBlockedReplySent();
-    });
+    _composeEnterTimer = sendTerminalLineWithDelayedEnter(
+      session,
+      line,
+      bracketedMultiline: bracketedMultiline,
+      onEnterTimerFired: () {
+        _composeEnterTimer = null;
+        _composeEnterSession = null;
+        _composeEnterScopeKey = null;
+      },
+      shouldSubmitEnter: () =>
+          mounted &&
+          identical(widget.workspace.activeSession, session) &&
+          TerminalComposeDraftBinder.scopeKeyOf(session) == scopeKey,
+    );
   }
 
   void _handleComposeInsert(TerminalSessionController session, String text) {

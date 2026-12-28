@@ -91,7 +91,7 @@ export function ProxyCard({
   const [pacExpanded, setPacExpanded] = useState(false);
   const [addInput, setAddInput] = useState("");
 
-  const hasStatus = device !== null;
+  const deviceRunning = Boolean(device?.running);
   const webEnabled = Boolean(device?.web_enabled);
   const pacURL = device?.pac || "";
 
@@ -114,8 +114,9 @@ export function ProxyCard({
     ? exitData.nodes.filter((n) => Boolean(n && n.relay && n.name))
     : [];
   const hasNodes = relayNodes.length > 0;
-  const selectDisabled = !exitData || exitBusy || !hasNodes;
-  const exitToggleDisabled = !exitData || exitBusy || (!exitEnabled && !hasNodes);
+  const selectDisabled = !deviceRunning || !exitData || exitBusy || !hasNodes;
+  const exitToggleDisabled =
+    !deviceRunning || !exitData || exitBusy || (!exitEnabled && !hasNodes);
 
   const exitStatusLabel =
     exitData?.status === "peer-relay" ? "amp" : exitData?.status || "idle";
@@ -140,7 +141,7 @@ export function ProxyCard({
 
   const handleAddSubmit = async (ev: FormEvent<HTMLFormElement>) => {
     ev.preventDefault();
-    if (rewriteBusy) return;
+    if (!deviceRunning || rewriteBusy) return;
     const raw = addInput.trim();
     if (!raw) return;
     const ok = await onUpdateRewrite({ origin: raw, enabled: true });
@@ -157,23 +158,37 @@ export function ProxyCard({
             <h2 id="proxy-heading">Proxy</h2>
             <span className="code-pill">SOCKS5 / HTTP</span>
           </div>
-          <p className="hint">
-            Unified local proxy on <code>{proxyAddr}</code>.{" "}
-            <code>*.tunn</code> always routes to room nodes.
+          <p className="hint" id="proxy-hint">
+            {deviceRunning ? (
+              <>
+                Unified local proxy on <code>{proxyAddr}</code>.{" "}
+                <code>*.tunn</code> always routes to room nodes.
+              </>
+            ) : (
+              <>
+                Device subsystem is stopped. Run <code>tunn up</code> to start
+                the local proxy and change proxy settings.
+              </>
+            )}
           </p>
         </div>
         <div className="badge-group">
-          <span className="pill pill-ok" id="proxy-mode-pill">
-            {exitEnabled ? "*.tunn + exit" : "*.tunn"}
+          <span
+            className={deviceRunning ? "pill pill-ok" : "pill pill-muted"}
+            id="proxy-mode-pill"
+          >
+            {deviceRunning
+              ? exitEnabled
+                ? "*.tunn + exit"
+                : "*.tunn"
+              : "Stopped"}
           </span>
         </div>
       </div>
 
-      <div className="divider" />
-
-      <dl className="kv kv-hero" id="proxy-kv">
-        <dt>SOCKS5</dt>
-        <dd>
+      <div className="endpoint-plates" id="proxy-kv">
+        <div className="endpoint-plate">
+          <span className="label">SOCKS5</span>
           <div className="copy-row">
             <span
               className="mono-trunc"
@@ -184,23 +199,22 @@ export function ProxyCard({
             </span>
             <CopyButton id="copy-exit-socks5" value={socksURL} />
           </div>
-        </dd>
-
-        <dt>HTTP</dt>
-        <dd>
+        </div>
+        <div className="endpoint-plate">
+          <span className="label">HTTP</span>
           <div className="copy-row">
             <span className="mono-trunc" id="kv-exit-http" title={httpURL}>
               {httpURL}
             </span>
             <CopyButton id="copy-exit-http" value={httpURL} />
           </div>
-        </dd>
-      </dl>
+        </div>
+      </div>
 
       <div className="divider" />
 
       <div className="proxy-section">
-        <div className="proxy-section-head">
+        <div className="switch-row">
           <div className="hero-title-group">
             <div className="title-row">
               <h3 id="pac-heading">*.tunn Web</h3>
@@ -219,7 +233,7 @@ export function ProxyCard({
               role="switch"
               aria-checked={webEnabled}
               aria-labelledby="pac-heading"
-              disabled={!hasStatus || webBusy}
+              disabled={!deviceRunning || webBusy}
               onClick={onToggleWeb}
             >
               <span className="switch-track">
@@ -335,7 +349,7 @@ export function ProxyCard({
       <div className="divider" />
 
       <div className="proxy-section">
-        <div className="proxy-section-head">
+        <div className="switch-row">
           <div className="hero-title-group">
             <div className="title-row">
               <h3 id="exit-heading">Exit Node</h3>
@@ -425,7 +439,7 @@ export function ProxyCard({
       <div className="divider" />
 
       <div className="rewrite-section">
-        <div className="rewrite-head">
+        <div className="switch-row">
           <div className="hero-title-group">
             <div className="title-row">
               <h3 id="rewrite-heading">Rewrite Host to localhost</h3>
@@ -444,7 +458,7 @@ export function ProxyCard({
               role="switch"
               aria-checked={rewriteDefault}
               aria-labelledby="rewrite-heading"
-              disabled={!hasStatus || rewriteBusy}
+              disabled={!deviceRunning || rewriteBusy}
               onClick={() => void onUpdateRewrite({ default: !rewriteDefault })}
             >
               <span className="switch-track">
@@ -462,25 +476,34 @@ export function ProxyCard({
           className="rewrite-list"
           hidden={rewriteRows.length === 0}
         >
-          {rewriteRows.map((row) => (
-            <div className="rewrite-row" key={row.origin}>
-              <div className="rewrite-row-info">
+          {rewriteRows.map((row) => {
+            const hasStatusPill =
+              row.lastStatus === 400 ||
+              row.lastStatus === 403 ||
+              row.lastStatus === 421;
+            const hasMeta = hasStatusPill || row.explicit;
+            return (
+              <div className="rewrite-row" key={row.origin}>
                 <span className="rewrite-origin" title={row.origin}>
                   {row.origin}
                 </span>
-                {(row.lastStatus === 400 ||
-                  row.lastStatus === 403 ||
-                  row.lastStatus === 421) && (
-                  <span className="pill pill-warn">HTTP {row.lastStatus}</span>
+                {hasMeta && (
+                  <div className="rewrite-row-tags">
+                    {hasStatusPill && (
+                      <span className="pill pill-warn">
+                        HTTP {row.lastStatus}
+                      </span>
+                    )}
+                    {row.explicit && (
+                      <span className="mode-badge">override</span>
+                    )}
+                  </div>
                 )}
-                {row.explicit && <span className="mode-badge">override</span>}
-              </div>
-              <div className="rewrite-row-actions">
                 {row.explicit && (
                   <button
                     type="button"
-                    className="btn btn-sm"
-                    disabled={rewriteBusy}
+                    className="btn btn-sm rewrite-reset-btn"
+                    disabled={!deviceRunning || rewriteBusy}
                     onClick={() =>
                       void onUpdateRewrite({ origin: row.origin, remove: true })
                     }
@@ -490,11 +513,11 @@ export function ProxyCard({
                 )}
                 <button
                   type="button"
-                  className="switch switch-sm"
+                  className="switch switch-sm rewrite-switch"
                   role="switch"
                   aria-checked={row.enabled}
                   aria-label={`Rewrite Host for ${row.origin}`}
-                  disabled={rewriteBusy}
+                  disabled={!deviceRunning || rewriteBusy}
                   onClick={() =>
                     void onUpdateRewrite({
                       origin: row.origin,
@@ -510,8 +533,8 @@ export function ProxyCard({
                   </span>
                 </button>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
 
         <form
@@ -526,6 +549,7 @@ export function ProxyCard({
             type="text"
             placeholder="node.tunn:5173"
             aria-label="Add origin override (node.tunn:port)"
+            disabled={!deviceRunning || rewriteBusy}
             value={addInput}
             onChange={(ev) => setAddInput(ev.target.value)}
           />
@@ -533,7 +557,7 @@ export function ProxyCard({
             id="rewrite-add-btn"
             className="btn"
             type="submit"
-            disabled={rewriteBusy}
+            disabled={!deviceRunning || rewriteBusy}
           >
             Add
           </button>

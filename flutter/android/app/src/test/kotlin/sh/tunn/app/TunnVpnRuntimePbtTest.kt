@@ -52,7 +52,7 @@ class TunnVpnRuntimePbtTest {
     @Test
     fun runtimeStatefulPbtPreservesCallbackResourceAndSplitBrainInvariants() {
         val nodes = listOf("", "tokyo", "london", "paris")
-        val exitStatuses = listOf("", "direct", "direct-wan", "peer-relay", "relayed")
+        val exitStatuses = listOf("", "idle", "direct", "direct-wan", "peer-relay", "UDP blocked")
         val policies = listOf("", "all", "bypass:86", "only:86")
 
         for (seed in 1L..100L) {
@@ -137,7 +137,6 @@ class TunnVpnRuntimePbtTest {
                 fd: Int,
                 mtu: Int,
                 relay: String,
-                user: String,
                 keyPEM: String,
                 hostKeyLine: String,
                 nodesJSON: String,
@@ -177,7 +176,7 @@ class TunnVpnRuntimePbtTest {
                 if (!nextSetExitSucceeds) {
                     return """{"error":"exit unreachable"}"""
                 }
-                val st = if (nodeName.isEmpty()) "" else "relayed"
+                val st = if (nodeName.isEmpty()) "idle" else "peer-relay"
                 return """{"ok":true,"node":"$nodeName","status":"$st"}"""
             }
 
@@ -240,13 +239,11 @@ class TunnVpnRuntimePbtTest {
                     val policy = policies[rng.nextInt(policies.size)]
                     val params = TunnVpnStartParams(
                         relay = "tunn.sh:22",
-                        user = "tunn.sh",
                         keyPEM = "TEST-KEY-$seed-$step",
                         hostKeyLine = "ssh-ed25519 AAAA",
                         nodesJSON = "[]",
                         exitNode = exitNode,
                         routePolicy = policy,
-                        upstreamDNS = "1.1.1.1:53",
                     )
                     val tracker = registerCallback("start@$step")
                     trace.add("step $step: requestStart(exit=$exitNode, policy=$policy, fgThrows=$nextStartForegroundThrows)")
@@ -481,7 +478,6 @@ class TunnVpnRuntimePbtTest {
                     fd: Int,
                     mtu: Int,
                     relay: String,
-                    user: String,
                     keyPEM: String,
                     hostKeyLine: String,
                     nodesJSON: String,
@@ -525,13 +521,11 @@ class TunnVpnRuntimePbtTest {
 
             val params = TunnVpnStartParams(
                 relay = "tunn.sh:22",
-                user = "tunn.sh",
                 keyPEM = "TEST-KEY",
                 hostKeyLine = "ssh-ed25519 AAAA",
                 nodesJSON = "[]",
                 exitNode = "tokyo",
                 routePolicy = "all",
-                upstreamDNS = "1.1.1.1:53",
             )
 
             // 1. Bring tunnel to CONNECTED.
@@ -609,7 +603,6 @@ class TunnVpnRuntimePbtTest {
                     fd: Int,
                     mtu: Int,
                     relay: String,
-                    user: String,
                     keyPEM: String,
                     hostKeyLine: String,
                     nodesJSON: String,
@@ -645,13 +638,11 @@ class TunnVpnRuntimePbtTest {
 
             val params = TunnVpnStartParams(
                 relay = "tunn.sh:22",
-                user = "tunn.sh",
                 keyPEM = "TEST-KEY",
                 hostKeyLine = "ssh-ed25519 AAAA",
                 nodesJSON = "[]",
                 exitNode = "tokyo",
                 routePolicy = "all",
-                upstreamDNS = "1.1.1.1:53",
             )
 
             var startCalls = 0
@@ -708,7 +699,6 @@ class TunnVpnRuntimePbtTest {
                     fd: Int,
                     mtu: Int,
                     relay: String,
-                    user: String,
                     keyPEM: String,
                     hostKeyLine: String,
                     nodesJSON: String,
@@ -760,13 +750,11 @@ class TunnVpnRuntimePbtTest {
 
             val params = TunnVpnStartParams(
                 relay = "tunn.sh:22",
-                user = "tunn.sh",
                 keyPEM = "TEST-KEY",
                 hostKeyLine = "ssh-ed25519 AAAA",
                 nodesJSON = "[]",
                 exitNode = "tokyo",
                 routePolicy = "all",
-                upstreamDNS = "1.1.1.1:53",
             )
 
             var startResult: Result<TunnVpnSnapshot>? = null

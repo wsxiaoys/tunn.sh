@@ -4,7 +4,7 @@ import 'dart:isolate';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/app/app_shell.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
@@ -105,7 +105,7 @@ void main() {
       roomController: controller,
       terminalRepository: repo,
       workspaceController: workspace,
-      deps: AppShellDeps(roomWatch: roomWatch),
+      roomWatch: roomWatch,
       frames: 10,
     );
     if (openRoom) {
@@ -147,6 +147,8 @@ void main() {
         ),
       );
       await settle(tester);
+      await tester.tap(find.text('Agents'));
+      await tester.pump();
       expect(find.text('claude-build'), findsOneWidget);
 
       // Stream an {"error":...} line, a stream error, and close the stream.
@@ -265,6 +267,8 @@ void main() {
       await tester.runAsync(pumpEventQueue);
       await tester.pump();
       await tester.pump();
+      await tester.tap(find.text('Agents'));
+      await tester.pump();
       expect(find.text('claude-fix'), findsOneWidget);
 
       ports.first.sendPort.send('{"error":"unexpected EOF"}');
@@ -332,6 +336,8 @@ void main() {
         terminalRepository: FakeTerminalRepository.immediate(fakeSession),
       );
 
+      await tester.tap(find.text('Agents'));
+      await tester.pump();
       await tester.tap(
         find.byKey(const ValueKey('room-agent-row:laptop:pane-2')),
       );
@@ -396,6 +402,8 @@ void main() {
         terminalRepository: FakeTerminalRepository.immediate(fakeSession),
       );
 
+      await tester.tap(find.text('Agents'));
+      await tester.pump();
       await tester.tap(
         find.byKey(const ValueKey('room-agent-row:laptop:pane-2')),
       );
@@ -472,6 +480,8 @@ void main() {
       expect(find.byType(TerminalPage), findsNothing);
 
       // Tap the agent row: reuses the existing session and selects pane-2.
+      await tester.tap(find.text('Agents'));
+      await tester.pump();
       await tester.tap(
         find.byKey(const ValueKey('room-agent-row:laptop:pane-2')),
       );
@@ -516,6 +526,8 @@ void main() {
       );
 
       // Tap agent row while pane-2 is not yet reported by the session.
+      await tester.tap(find.text('Agents'));
+      await tester.pump();
       await tester.tap(
         find.byKey(const ValueKey('room-agent-row:laptop:pane-2')),
       );
@@ -581,6 +593,8 @@ void main() {
         roomWatch: _FakeRoomWatchSource(),
       );
 
+      await tester.tap(find.text('Agents'));
+      await tester.pump();
       await tester.tap(
         find.byKey(const ValueKey('room-agent-row:laptop:pane-2')),
       );
@@ -637,10 +651,8 @@ void main() {
         workspaceController: workspace,
         themeController: themeController,
         browserStorage: browserStorage,
-        deps: AppShellDeps(
-          roomWatch: roomWatch,
-          relayHostKey: relayHostKey,
-        ),
+        roomWatch: roomWatch,
+        relayHostKey: relayHostKey,
       );
 
       await tester.pumpWidget(

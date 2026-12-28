@@ -196,7 +196,6 @@ void main() {
     test('SystemVpnStartConfig.toBridge encodes all fields', () {
       const config = SystemVpnStartConfig(
         relay: 'tunn.sh',
-        user: 'tunn.sh',
         keyPem: 'KEY',
         relayHostKey: 'ssh-ed25519 AAAA',
         nodes: [
@@ -204,12 +203,10 @@ void main() {
         ],
         exitNode: 'tokyo-vps',
         routePolicy: 'bypass:86',
-        upstreamDns: '1.1.1.1:53',
         rewriteHosts: ['laptop.tunn:22879'],
       );
       final bridge = config.toBridge();
       expect(bridge.relay, 'tunn.sh');
-      expect(bridge.user, 'tunn.sh');
       expect(bridge.keyPem, 'KEY');
       expect(bridge.hostKeyLine, 'ssh-ed25519 AAAA');
       expect(bridge.nodes.length, 1);
@@ -217,7 +214,6 @@ void main() {
       expect(bridge.nodes.first.hostKey, 'ssh-ed25519 BBBB');
       expect(bridge.exitNode, 'tokyo-vps');
       expect(bridge.routePolicy, 'bypass:86');
-      expect(bridge.upstreamDns, '1.1.1.1:53');
       expect(bridge.rewriteHosts, ['laptop.tunn:22879']);
     });
   });
@@ -245,7 +241,6 @@ void main() {
         service.start(
           const SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'k',
             relayHostKey: '',
             nodes: [],
@@ -289,7 +284,6 @@ void main() {
         final started = await service.start(
           const SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'PEM',
             relayHostKey: 'HK',
             nodes: [

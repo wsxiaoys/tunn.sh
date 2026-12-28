@@ -5,12 +5,15 @@ import (
 	"crypto/ed25519"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -54,39 +57,48 @@ func TestRelayFirstEnabled(t *testing.T) {
 // is handed back for the in-flight direct attempt.
 func TestRelayFirstInstantRelay(t *testing.T) {
 	t.Parallel()
-	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
-	r := newPeerRelayRunner(t, Config{
-		Target: "x", HeadStart: 20 * time.Millisecond,
-		WanWindow: 700 * time.Millisecond, PeerRelayWindow: 600 * time.Millisecond,
-	}, tr)
-	r.cfg.Cache = newMemCacheStore()
-	r.cfg.startRelayFn = func(_ context.Context, ch chan<- *winner) {
-		ch <- &winner{kind: "relay", rw: nopDuplex{}}
-	}
+	synctest.Test(t, func(t *testing.T) {
+		tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
+		r, shutdown := newSynctestPeerRelayRunner(t, Config{
+			Target: "x", HeadStart: 20 * time.Millisecond,
+			WanWindow: 700 * time.Millisecond, PeerRelayWindow: 600 * time.Millisecond,
+		}, tr)
+		defer shutdown()
+		r.cfg.Cache = newMemCacheStore()
+		r.cfg.startRelayFn = func(_ context.Context, ch chan<- *winner) {
+			ch <- &winner{kind: "relay", rw: nopDuplex{}}
+		}
 
-	// A blackholed WAN candidate: the direct track can never win, so the relay
-	// must win the race on its own.
-	p := peer{wan: true, cands: []link.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
+		// A blackholed WAN candidate: the direct track can never win, so the relay
+		// must win the race on its own.
+		p := peer{wan: true, cands: []link.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
 
-	start := time.Now()
-	w, carry, err := r.relayFirstRace(ctx, p)
-	if err != nil {
-		t.Fatalf("relayFirstRace: %v", err)
-	}
-	if d := time.Since(start); d > 300*time.Millisecond {
-		t.Errorf("relay won after %s; Relay-First must not wait out the WAN (700ms) + peer-relay (600ms) windows", d)
-	}
-	if w == nil || w.kind != "relay" {
-		t.Fatalf("winner = %+v, want the relay", w)
-	}
-	if carry == nil {
-		t.Fatal("relayFirstRace returned a nil carry; the in-flight direct attempt must be handed to pipeResume")
-	}
-	if tr.calls.Load() != 1 {
-		t.Errorf("peer-relay signaling calls = %d, want 1", tr.calls.Load())
-	}
+		start := time.Now()
+		w, carry, err := r.relayFirstRace(ctx, p)
+		if err != nil {
+			t.Fatalf("relayFirstRace: %v", err)
+		}
+		if d := time.Since(start); d > 300*time.Millisecond {
+			t.Errorf("relay won after %s; Relay-First must not wait out the WAN (700ms) + peer-relay (600ms) windows", d)
+		}
+		if w == nil || w.kind != "relay" {
+			t.Fatalf("winner = %+v, want the relay", w)
+		}
+		if carry == nil {
+			t.Fatal("relayFirstRace returned a nil carry; the in-flight direct attempt must be handed to pipeResume")
+		}
+		synctest.Wait()
+		if tr.calls.Load() < 1 {
+			t.Fatal("peer-relay signaling was not launched concurrently")
+		}
+		// Cancel and drain the carryover tracker cleanly before the synctest bubble exits.
+		cancel()
+		for cw := range carry {
+			cw.close()
+		}
+	})
 }
 
 // TestRelayFirstLanWinsWithoutRelay is the PRD's LAN head-start case: a
@@ -141,9 +153,17 @@ func TestRelayFirstDisabledSequential(t *testing.T) {
 			Log:       io.Discard,
 			HeadStart: 20 * time.Millisecond, WanWindow: 300 * time.Millisecond,
 			RelayTransport: tr,
+			newSocket: func() (net.PacketConn, error) {
+				pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				if err != nil {
+					return nil, err
+				}
+				return newTrackingPacketConn(pc, true), nil
+			},
 			learnPeer: func(context.Context) (peer, error) {
 				return peer{resume: true, wan: true,
-					cands: []link.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}, nil
+					hostPub: testHostKey(t).Public().(ed25519.PublicKey),
+					cands:   []link.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}, nil
 			},
 			startRelayFn: func(context.Context, chan<- *winner) { signaled <- time.Since(start) },
 		}, strings.NewReader(""), io.Discard)
@@ -199,11 +219,10 @@ func TestRelayFirstShortSessionNoLeak(t *testing.T) {
 	})
 }
 
-// TestRelayFirstPeerRelayWins: an in-room relay the signaling offers and that
-// answers the caller's leg wins the initial Relay-First race with kind
-// peer-relay, and the central relay is NEVER started — the peer relay must win
-// the initial race deterministically, not just the later background upgrade.
-func TestRelayFirstPeerRelayWins(t *testing.T) {
+// TestRelayFirstPeerRelayWinsBeforeSlowCentralRelay verifies that in the
+// purely concurrent A/B/C relayFirstRace, when a peer-relay/AMP offer arrives
+// and settles before the central relay, it wins normally and aborts Track A.
+func TestRelayFirstPeerRelayWinsBeforeSlowCentralRelay(t *testing.T) {
 	t.Parallel()
 	relay := startTestNode(t, testHostKey(t), "tokA", echoBackend)
 	off := link.RelayOffer{
@@ -214,16 +233,31 @@ func TestRelayFirstPeerRelayWins(t *testing.T) {
 		PunchToken:    "tokA",
 		Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: relay.Port}},
 	}
-	tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}, 0)
+	relayStarted := make(chan struct{}, 1)
+	relayCanceled := make(chan struct{}, 1)
+	tr := &stubRelayTransport{
+		DialRelayFn: func(ctx context.Context) (duplex, error) {
+			select {
+			case relayStarted <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			select {
+			case relayCanceled <- struct{}{}:
+			default:
+			}
+			return nil, ctx.Err()
+		},
+		RelayStreamFn: func(_ context.Context, _ link.RelayReq, onOffer func(link.RelayOffer) bool) (link.RelayResp, error) {
+			onOffer(off)
+			return link.RelayResp{OK: true}, nil
+		},
+	}
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 3 * time.Second,
 	}, tr)
 
-	var relayStarts atomic.Int32
-	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayStarts.Add(1) }
-
-	// No WAN path: the peer relay is the only direct rung, so a win cannot be
-	// masked by the direct track and the carry is closed.
+	// No WAN path: the peer relay is the only direct rung, so carry is nil.
 	p := peer{cands: []link.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
@@ -232,52 +266,140 @@ func TestRelayFirstPeerRelayWins(t *testing.T) {
 	if err != nil {
 		t.Fatalf("relayFirstRace: %v", err)
 	}
+	defer w.rw.Close()
 	if w == nil || w.kind != "peer-relay" {
-		t.Fatalf("winner = %+v, want the in-room peer relay", w)
+		t.Fatalf("winner = %+v, want peer-relay", w)
 	}
 	if carry != nil {
 		t.Error("a peer-relay win handed back a carry channel with no WAN path")
 	}
-	if n := relayStarts.Load(); n != 0 {
-		t.Errorf("the central relay was started %d time(s) on a peer-relay win; want 0", n)
+	select {
+	case <-relayStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Track A (central relay) was not started concurrently at t=0")
 	}
-	defer w.rw.Close()
+	select {
+	case <-relayCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Track A (central relay) was not aborted after peer-relay won")
+	}
 }
 
-// TestRelayFirstOfferedButDeadWaitsWindow: a relay the signaling offers whose
-// leg never answers (an unreachable candidate) still gets its full window; the
-// central relay starts only after it.
-func TestRelayFirstOfferedButDeadWaitsWindow(t *testing.T) {
+// TestRelayFirstTrackAStartsAtT0WhileSignalingSlow proves 0ms edge-first
+// startup: Track A (central relay) starts immediately at t=0 after the LAN
+// head start with zero Track C gate, even when peer-relay/AMP signaling is
+// slow or offers only unreachable relays.
+func TestRelayFirstTrackAStartsAtT0WhileSignalingSlow(t *testing.T) {
 	t.Parallel()
-	off := link.RelayOffer{
-		Name:          "r1",
-		VNI:           202,
-		Token:         "tok",
-		TargetHostKey: authKeyLine(t, testHostKey(t)),
-		PunchToken:    "punch-tok",
-		Candidates:    []link.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
-	}
-	tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}, 0)
-	r := newPeerRelayRunner(t, Config{
-		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 400 * time.Millisecond,
-	}, tr)
 
-	relayCh := make(chan time.Duration, 1)
-	start := time.Now()
-	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- time.Since(start) }
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	go func() { _, _, _ = r.relayFirstRace(ctx, peer{}) }()
-
-	select {
-	case d := <-relayCh:
-		if d < 350*time.Millisecond {
-			t.Errorf("relay started after %s; the peer-relay window (~400ms) should elapse first", d)
+	t.Run("slow_signaling", func(t *testing.T) {
+		t.Parallel()
+		tr := newPRTransport(link.RelayResp{
+			OK:     true,
+			Relays: []link.RelayOffer{{Name: "slow-amp", Amp: true}},
+		}, 800*time.Millisecond)
+		r := newPeerRelayRunner(t, Config{
+			Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 600 * time.Millisecond,
+		}, tr)
+		r.cfg.startRelayFn = func(_ context.Context, ch chan<- *winner) {
+			ch <- &winner{kind: "relay", rw: nopDuplex{}}
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("the relay was never started")
-	}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		start := time.Now()
+		w, _, err := r.relayFirstRace(ctx, peer{})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("relayFirstRace: %v", err)
+		}
+		if w == nil || w.kind != "relay" {
+			t.Fatalf("winner = %+v, want relay", w)
+		}
+		if elapsed > 200*time.Millisecond {
+			t.Errorf("Track A won after %s; must start at t=0 without waiting on slow Track C signaling (800ms)", elapsed)
+		}
+	})
+
+	t.Run("dead_offer_does_not_gate_track_a", func(t *testing.T) {
+		t.Parallel()
+		off := link.RelayOffer{
+			Name:          "r1",
+			VNI:           202,
+			Token:         "tok",
+			TargetHostKey: authKeyLine(t, testHostKey(t)),
+			PunchToken:    "punch-tok",
+			Candidates:    []link.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
+		}
+		tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}, 0)
+		r := newPeerRelayRunner(t, Config{
+			Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 600 * time.Millisecond,
+		}, tr)
+
+		relayCh := make(chan time.Duration, 1)
+		start := time.Now()
+		r.cfg.startRelayFn = func(_ context.Context, ch chan<- *winner) {
+			relayCh <- time.Since(start)
+			ch <- &winner{kind: "relay", rw: nopDuplex{}}
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		w, _, err := r.relayFirstRace(ctx, peer{})
+		if err != nil || w == nil || w.kind != "relay" {
+			t.Fatalf("relayFirstRace = (%+v, %v), want relay winner", w, err)
+		}
+		select {
+		case d := <-relayCh:
+			if d > 200*time.Millisecond {
+				t.Errorf("Track A started after %s; dead Track C offer must not gate Track A", d)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Track A never started")
+		}
+	})
+
+	t.Run("track_a_fails_fast_while_amp_streams_late", func(t *testing.T) {
+		t.Parallel()
+		ampRelay := startTestNode(t, testHostKey(t), "tokAmpLate", echoBackend)
+		ampOff := link.RelayOffer{
+			Name:          "amp-late",
+			Amp:           true,
+			VNI:           209,
+			Token:         "bindAmp",
+			TargetHostKey: ampRelay.HostKeyLine,
+			PunchToken:    "tokAmpLate",
+			Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: ampRelay.Port}},
+		}
+		tr := &stubRelayTransport{
+			DialRelayFn: func(context.Context) (duplex, error) {
+				return nil, errors.New("central relay unavailable")
+			},
+			RelayStreamFn: func(ctx context.Context, _ link.RelayReq, onOffer func(link.RelayOffer) bool) (link.RelayResp, error) {
+				select {
+				case <-time.After(200 * time.Millisecond):
+				case <-ctx.Done():
+					return link.RelayResp{}, ctx.Err()
+				}
+				onOffer(ampOff)
+				return link.RelayResp{OK: true}, nil
+			},
+		}
+		r := newPeerRelayRunner(t, Config{
+			Target: "x", HeadStart: 10 * time.Millisecond, PeerRelayWindow: 100 * time.Millisecond,
+		}, tr)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		w, _, err := r.relayFirstRace(ctx, peer{})
+		if err != nil {
+			t.Fatalf("relayFirstRace failed prematurely before late AMP offer arrived: %v", err)
+		}
+		defer w.rw.Close()
+		if w.kind != "peer-relay" || !w.amp || w.relayName != "amp-late" {
+			t.Fatalf("winner = %+v, want amp-late peer-relay", w)
+		}
+	})
 }
 
 // fixedPunch is a RelayPunch that answers every exchange with a fixed response.
@@ -312,103 +434,130 @@ func newPunchCountTransport(resp link.PunchResp, relay func() (duplex, error)) *
 // no second PunchReq from the background upgrade.
 func TestRelayFirstCarryoverSinglePunch(t *testing.T) {
 	t.Parallel()
-	w := natlab.New(22)
-	key := testHostKey(t)
-	callerEP := w.Add("caller", natlab.Cone)
-	nodeEP := w.Add("node", natlab.Public)
-	defer callerEP.Close()
-	defer nodeEP.Close()
-	// 5ms one-way latency (10ms RTT): slow enough that the synchronous 0ms
-	// in-process relay wins the initial race, while leaving wide headroom under
-	// DirectRTTMargin (50ms) so the carryover swap onto direct-wan is admitted
-	// even under -race and cross-package load. Matches the sibling
-	// TestRelayFirstIPv6Carryover / TestNatlabRelayFirstCarryoverOverConeNAT.
-	callerEP.SetImpairment(natlab.Impairment{Latency: 5 * time.Millisecond})
-	nodeEP.SetImpairment(natlab.Impairment{Latency: 5 * time.Millisecond})
-	primary, secondary := natStunServers(w)
+	synctest.Test(t, func(t *testing.T) {
+		w := natlab.New(22)
+		key := testHostKey(t)
+		callerEP := w.Add("caller", natlab.Cone)
+		nodeEP := w.Add("node", natlab.Public)
+		defer callerEP.Close()
+		defer nodeEP.Close()
+		// 5ms one-way latency (10ms RTT): slow enough that the synchronous 0ms
+		// in-process relay wins the initial race, while leaving wide headroom under
+		// DirectRTTMargin (50ms) so the carryover swap onto direct-wan is admitted
+		// even under -race and cross-package load. Matches the sibling
+		// TestRelayFirstIPv6Carryover / TestNatlabRelayFirstCarryoverOverConeNAT.
+		callerEP.SetImpairment(natlab.Impairment{Latency: 5 * time.Millisecond})
+		nodeEP.SetImpairment(natlab.Impairment{Latency: 5 * time.Millisecond})
+		primary, secondary := natStunServers(w)
 
-	mgr := resume.NewManager(resume.ServerDefaults())
-	defer mgr.Close()
-	echoAndOwn(mgr, "")
-	_ = startSim(t, key, "", nodeEP, nil, func(c net.Conn) { _ = mgr.Serve(softClose{c}) })
+		mgr := resume.NewManager(resume.ServerDefaults())
+		defer mgr.Close()
+		echoAndOwn(mgr, "")
+		_ = startSim(t, key, "", nodeEP, nil, func(c net.Conn) { _ = mgr.Serve(softClose{c}) })
 
-	tr := newPunchCountTransport(
-		link.PunchResp{
-			OK: true, HostKey: authKeyLine(t, key), Resume: true,
-			Candidates: []link.Candidate{candOf("srflx", nodeEP.PublicAddr())},
-		},
-		func() (duplex, error) {
-			c, srv := net.Pipe()
-			go func() { _ = mgr.Serve(softClose{&slowConn{Conn: srv, d: 20 * time.Millisecond}}) }()
-			return relayDuplex{c}, nil
-		},
-	)
+		tr := newPunchCountTransport(
+			link.PunchResp{
+				OK: true, HostKey: authKeyLine(t, key), Resume: true,
+				Candidates: []link.Candidate{candOf("srflx", nodeEP.PublicAddr())},
+			},
+			func() (duplex, error) {
+				c, srv := net.Pipe()
+				go func() { _ = mgr.Serve(softClose{&slowConn{Conn: srv, d: 20 * time.Millisecond}}) }()
+				return relayDuplex{c}, nil
+			},
+		)
 
-	routes := make(chan link.Route, 8)
-	pr, pw := io.Pipe()
-	out := &bufWriter{}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- runDialSplice(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22",
-			StunPrimary: primary, StunSecondary: secondary,
-			Log:       io.Discard,
-			HeadStart: 20 * time.Millisecond, WanWindow: 3 * time.Second,
-			UpgradeDelay:       60 * time.Second,
-			CarryoverTimeout:   5 * time.Second,
-			CarryoverSwapDelay: -1,
-			OnRoute:            func(rt link.Route) { routes <- rt },
-			RelayTransport:     tr,
-			newSocket:          func() (net.PacketConn, error) { return callerEP, nil },
-		}, pr, out)
-	}()
+		var (
+			mu         sync.Mutex
+			routeKinds []string
+			logBuf     bufWriter
+		)
+		routes := make(chan link.Route, 8)
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		out := &bufWriter{}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- runDialSplice(ctx, Config{
+				Relay: "relay", Target: "gpu.tunn", Port: "22",
+				StunPrimary: primary, StunSecondary: secondary,
+				Debug:              true,
+				Log:                &logBuf,
+				HeadStart:          20 * time.Millisecond,
+				WanWindow:          3 * time.Second,
+				UpgradeDelay:       60 * time.Second,
+				CarryoverTimeout:   5 * time.Second,
+				CarryoverSwapDelay: -1,
+				OnRoute: func(rt link.Route) {
+					mu.Lock()
+					routeKinds = append(routeKinds, rt.Kind)
+					mu.Unlock()
+					routes <- rt
+				},
+				RelayTransport: tr,
+				newSocket:      func() (net.PacketConn, error) { return callerEP, nil },
+			}, pr, out)
+		}()
 
-	if _, err := pw.Write([]byte("hi\n")); err != nil {
-		t.Fatal(err)
-	}
-	if !out.waitFor(len("hi\n"), 10*time.Second) {
-		t.Fatalf("no echo on the initial relay path; got %q", out.String())
-	}
-	// The session must have started on the relay so the carryover has a target.
-	select {
-	case rt := <-routes:
-		if rt.Kind != "relay" {
-			t.Fatalf("initial route = %q, want relay", rt.Kind)
+		dumpCarryoverDiag := func(reason string) string {
+			mu.Lock()
+			seen := append([]string(nil), routeKinds...)
+			mu.Unlock()
+			return fmt.Sprintf("%s; punches=%d; routes seen=%v\ndebug log:\n%s",
+				reason, tr.punches.Load(), seen, logBuf.String())
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("no initial route was reported")
-	}
-	deadline := time.After(10 * time.Second)
-	var upgraded bool
-	for !upgraded {
+
+		if _, err := pw.Write([]byte("hi\n")); err != nil {
+			t.Fatal(err)
+		}
+		if !out.waitFor(len("hi\n"), 10*time.Second) {
+			t.Fatal(dumpCarryoverDiag(fmt.Sprintf("no echo on the initial relay path; got %q", out.String())))
+		}
+		// The session must have started on the relay so the carryover has a target.
 		select {
 		case rt := <-routes:
-			if rt.Kind == "direct" || rt.Kind == "direct-wan" {
-				upgraded = true
+			if rt.Kind != "relay" {
+				t.Fatal(dumpCarryoverDiag(fmt.Sprintf("initial route = %q, want relay", rt.Kind)))
 			}
-		case <-deadline:
-			t.Fatalf("no carryover upgrade; got %q", out.String())
+		case err := <-done:
+			t.Fatal(dumpCarryoverDiag(fmt.Sprintf("runDialSplice exited before initial route: %v", err)))
+		case <-time.After(5 * time.Second):
+			t.Fatal(dumpCarryoverDiag("no initial route was reported"))
 		}
-	}
-	if _, err := pw.Write([]byte("bye\n")); err != nil {
-		t.Fatal(err)
-	}
-	if !out.waitFor(len("hi\nbye\n"), 10*time.Second) {
-		t.Fatalf("no echo after the carryover upgrade; got %q", out.String())
-	}
-	if got := out.String(); got != "hi\nbye\n" {
-		t.Fatalf("echo = %q, want %q", got, "hi\nbye\n")
-	}
-	if n := tr.punches.Load(); n != 1 {
-		t.Errorf("punch signaling ran %d time(s); the carryover must reuse the in-flight attempt (1 punch)", n)
-	}
-	if n := mgr.SessionCount(); n != 1 {
-		t.Errorf("node holds %d sessions, want 1", n)
-	}
-	cancel()
-	<-done
+		deadline := time.After(10 * time.Second)
+		var upgraded bool
+		for !upgraded {
+			select {
+			case rt := <-routes:
+				if rt.Kind == "direct" || rt.Kind == "direct-wan" {
+					upgraded = true
+				}
+			case err := <-done:
+				t.Fatal(dumpCarryoverDiag(fmt.Sprintf("runDialSplice exited before carryover upgrade: %v", err)))
+			case <-deadline:
+				t.Fatal(dumpCarryoverDiag(fmt.Sprintf("no carryover upgrade; got %q", out.String())))
+			}
+		}
+		if _, err := pw.Write([]byte("bye\n")); err != nil {
+			t.Fatal(err)
+		}
+		if !out.waitFor(len("hi\nbye\n"), 10*time.Second) {
+			t.Fatal(dumpCarryoverDiag(fmt.Sprintf("no echo after the carryover upgrade; got %q", out.String())))
+		}
+		if got := out.String(); got != "hi\nbye\n" {
+			t.Fatal(dumpCarryoverDiag(fmt.Sprintf("echo = %q, want %q", got, "hi\nbye\n")))
+		}
+		if n := tr.punches.Load(); n != 1 {
+			t.Error(dumpCarryoverDiag(fmt.Sprintf("punch signaling ran %d time(s); the carryover must reuse the in-flight attempt (1 punch)", n)))
+		}
+		if n := mgr.SessionCount(); n != 1 {
+			t.Error(dumpCarryoverDiag(fmt.Sprintf("node holds %d sessions, want 1", n)))
+		}
+		cancel()
+		<-done
+	})
 }
 
 // TestRelayFirstRaceCancelAbortsDetachedRelay verifies that cancelling ctx

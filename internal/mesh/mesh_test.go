@@ -1,6 +1,7 @@
 package mesh
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
@@ -105,16 +106,85 @@ func waitOnline(t *testing.T, m *Mesh, room string, want int) {
 	})
 }
 
+func canonicalKeyOrToken(s string) string {
+	fields := strings.Fields(s)
+	if len(fields) >= 2 {
+		return fields[0] + " " + fields[1]
+	}
+	return s
+}
+
 func sameKeys(got []string, want ...string) bool {
 	if len(got) != len(want) {
 		return false
 	}
+	normGot := make([]string, len(got))
+	for i, g := range got {
+		normGot[i] = canonicalKeyOrToken(g)
+	}
 	for _, w := range want {
-		if !slices.Contains(got, w) {
+		if !slices.Contains(normGot, canonicalKeyOrToken(w)) {
 			return false
 		}
 	}
 	return true
+}
+
+func TestCallerKeysIdentityComments(t *testing.T) {
+	t.Parallel()
+	kDev := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDeviceOnlyKey"
+	kNode := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINodeOnlyKey"
+	kBoth := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBothDeviceNodeKey"
+	kSpecial := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISpecialDeviceKey"
+	kTarget := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITargetNodeKey"
+	kRestricted := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIRestrictedNodeKey"
+
+	room := store.Room{
+		ID: "test-room",
+		Devices: []store.Device{
+			{Name: "tablet-1", Key: kDev},
+			{Name: "laptop-1", Key: kBoth},
+			{Name: "work phone & pad (2)", Key: kSpecial},
+		},
+		Nodes: []store.Node{
+			{Name: "node-a", Key: kNode},
+			{Name: "node-both", Key: kBoth},
+			{Name: "node-target", Key: kTarget},
+			{Name: "node-restricted", Key: kRestricted, Restricted: true},
+		},
+	}
+
+	got := CallerKeys(room, store.Node{Name: "node-target", Key: kTarget})
+	want := []string{
+		proto.FormatAuthorizedKey(kDev, proto.PeerIdentity{Device: "tablet-1"}),
+		proto.FormatAuthorizedKey(kBoth, proto.PeerIdentity{Node: "node-both", Device: "laptop-1"}),
+		proto.FormatAuthorizedKey(kSpecial, proto.PeerIdentity{Device: "work phone & pad (2)"}),
+		proto.FormatAuthorizedKey(kNode, proto.PeerIdentity{Node: "node-a"}),
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("CallerKeys() =\n%q\nwant:\n%q", got, want)
+	}
+
+	// When the target node's own key is also enrolled as a device, keep only
+	// its device identity and do not merge the target's own node name.
+	selfDevRoom := store.Room{
+		ID: "test-room",
+		Devices: []store.Device{
+			{Name: "self-laptop", Key: kTarget},
+		},
+		Nodes: []store.Node{
+			{Name: "node-target", Key: kTarget},
+			{Name: "node-a", Key: kNode},
+		},
+	}
+	gotSelf := CallerKeys(selfDevRoom, store.Node{Name: "node-target", Key: kTarget})
+	wantSelf := []string{
+		proto.FormatAuthorizedKey(kTarget, proto.PeerIdentity{Device: "self-laptop"}),
+		proto.FormatAuthorizedKey(kNode, proto.PeerIdentity{Node: "node-a"}),
+	}
+	if !slices.Equal(gotSelf, wantSelf) {
+		t.Fatalf("CallerKeys(self-enrolled-device) =\n%q\nwant:\n%q", gotSelf, wantSelf)
+	}
 }
 
 func TestAllowed(t *testing.T) {
@@ -392,7 +462,7 @@ func TestRelayCountsBytes(t *testing.T) {
 		io.Copy(st, st)
 		st.Close()
 	}()
-	st, err := f.m.Open(node, proto.StreamSSH)
+	st, err := f.m.Open(context.Background(), node, proto.StreamSSH)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1161,5 +1231,175 @@ func TestWelcomeDownloadURL(t *testing.T) {
 	nd2 := connectHello(t, f.m, f.cpu, proto.Msg{Type: proto.TypeHello, Platform: "plan9/mips"})
 	if nd2.w.Build != "" || nd2.w.DownloadURL != "" {
 		t.Fatalf("unknown platform welcome = (%q, %q), want empty", nd2.w.Build, nd2.w.DownloadURL)
+	}
+}
+
+func TestHelloPersistsHostKey(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	const hostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGpuHostKey"
+
+	// Connecting with HostKey persists it on the node record.
+	nd := connectHello(t, f.m, f.gpu, proto.Msg{
+		Type:     proto.TypeHello,
+		Platform: "linux/amd64",
+		HostKey:  hostKey,
+		Streams:  []string{proto.StreamSSH},
+	})
+	res, ok, err := f.m.Store.Lookup(f.gpu)
+	if err != nil || !ok || !res.IsNode() {
+		t.Fatalf("Lookup(gpu) = (%+v, %v, %v)", res, ok, err)
+	}
+	if res.Node.HostKey != hostKey {
+		t.Fatalf("persisted HostKey = %q, want %q", res.Node.HostKey, hostKey)
+	}
+	revAfterFirst := res.Room.Rev
+	nd.sess.Close()
+	<-nd.done
+
+	// Reconnecting with the same HostKey does not advance Room.Rev.
+	nd2 := connectHello(t, f.m, f.gpu, proto.Msg{
+		Type:     proto.TypeHello,
+		Platform: "linux/amd64",
+		HostKey:  hostKey,
+		Streams:  []string{proto.StreamSSH},
+	})
+	res2, _, _ := f.m.Store.Lookup(f.gpu)
+	if res2.Room.Rev != revAfterFirst {
+		t.Fatalf("unchanged HostKey reconnect advanced Rev %d -> %d", revAfterFirst, res2.Room.Rev)
+	}
+	nd2.sess.Close()
+	<-nd2.done
+
+	// Reconnecting with an empty HostKey does not clear the persisted HostKey.
+	nd3 := connectHello(t, f.m, f.gpu, proto.Msg{
+		Type:     proto.TypeHello,
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH},
+	})
+	res3, _, _ := f.m.Store.Lookup(f.gpu)
+	if res3.Node.HostKey != hostKey {
+		t.Fatalf("empty HostKey hello clobbered persisted HostKey: got %q, want %q", res3.Node.HostKey, hostKey)
+	}
+	nd3.sess.Close()
+	<-nd3.done
+}
+
+func TestServeHandshakeTimeout(t *testing.T) {
+	// Not t.Parallel(): overrides package-level handshakeTimeout.
+	orig := handshakeTimeout
+	handshakeTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { handshakeTimeout = orig })
+
+	f := newFixture(t)
+
+	t.Run("stalled_accept_stream", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		// Client establishes yamux but never opens a control stream.
+		cliSess, err := yamux.Client(c1, yamuxConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cliSess.Close()
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- f.m.Serve(c2, f.gpu, "")
+		}()
+
+		select {
+		case err := <-errCh:
+			if err == nil {
+				t.Fatal("Serve returned nil for stalled AcceptStream, want error")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Serve did not time out on stalled AcceptStream")
+		}
+	})
+
+	t.Run("stalled_hello_recv", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		cliSess, err := yamux.Client(c1, yamuxConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cliSess.Close()
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- f.m.Serve(c2, f.gpu, "")
+		}()
+
+		// Client opens the control stream but never sends hello.
+		st, err := cliSess.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		select {
+		case err := <-errCh:
+			if err == nil {
+				t.Fatal("Serve returned nil for stalled hello, want error")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Serve did not time out on stalled hello")
+		}
+	})
+}
+
+func TestEditNodeSyncKeysPolicy(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	gpuNode := connectNode(t, f.m, f.gpu)
+	waitOnline(t, f.m, f.room, 1)
+
+	ctrlCh := make(chan proto.Msg, 4)
+	go func() {
+		for {
+			msg, err := gpuNode.ctrl.Recv()
+			if err != nil {
+				return
+			}
+			ctrlCh <- msg
+		}
+	}()
+
+	// True no-op must NOT push TypeKeys or bump Rev.
+	roomBefore, _, _ := f.m.Store.Room(f.room)
+	sameName := "cpu"
+	res, err := f.m.EditNode(f.room, "cpu", store.EditNodeOptions{NewName: &sameName})
+	if err != nil || res.Changed() {
+		t.Fatalf("EditNode(no-op) = (%+v, %v), want Changed=false", res, err)
+	}
+	roomAfter, _, _ := f.m.Store.Room(f.room)
+	if roomAfter.Rev != roomBefore.Rev {
+		t.Fatalf("no-op EditNode bumped Rev %d -> %d", roomBefore.Rev, roomAfter.Rev)
+	}
+	select {
+	case msg := <-ctrlCh:
+		t.Fatalf("no-op EditNode pushed unexpected control message: %+v", msg)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Restricted toggle DOES push TypeKeys.
+	restricted := true
+	res, err = f.m.EditNode(f.room, "cpu", store.EditNodeOptions{Restricted: &restricted})
+	if err != nil || !res.RestrictedChanged {
+		t.Fatalf("EditNode(restricted) = (%+v, %v)", res, err)
+	}
+	select {
+	case msg := <-ctrlCh:
+		if msg.Type != proto.TypeKeys || !sameKeys(msg.AuthorizedKeys, f.admin, f.mac) {
+			t.Fatalf("after restrict EditNode: got %+v", msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("EditNode(restricted) did not push TypeKeys")
 	}
 }

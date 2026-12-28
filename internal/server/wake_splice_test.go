@@ -120,6 +120,19 @@ func (f *staleLeaseFixture) plantStaleLease(t *testing.T, nodeKey string, stream
 		t.Fatalf("restore stale lease: %v", err)
 	}
 	f.mr.SetTTL(leaseKey, time.Minute)
+	var parsed struct {
+		EdgeID string `json:"edge_id"`
+	}
+	if err := json.Unmarshal([]byte(raw), &parsed); err == nil && parsed.EdgeID != "" {
+		edgeKey := "tunn:edge:" + parsed.EdgeID + ":nodes"
+		_, _ = f.mr.SAdd(edgeKey, nodeKey)
+		f.mr.SetTTL(edgeKey, time.Minute)
+	}
+	// Clear the :seen key written by sess.Close(): its floored unix-second
+	// timestamp makes mesh.offline() append " for 1s" once the subtest crosses
+	// a wall-clock second boundary, breaking the exact-equality check against
+	// a plain-offline node in TestWakeStaleLeaseNonWakeableAnd501/upstream_501.
+	f.mr.Del("tunn:node:" + nodeKey + ":seen")
 }
 
 func TestWakeStaleLeaseInterEdgeSplice(t *testing.T) {
@@ -411,6 +424,14 @@ func plantStaleLeaseOn(t *testing.T, mr *miniredis.Miniredis, target *Server, no
 		t.Fatalf("restore stale lease: %v", err)
 	}
 	mr.SetTTL(leaseKey, time.Minute)
+	var parsed struct {
+		EdgeID string `json:"edge_id"`
+	}
+	if err := json.Unmarshal([]byte(raw), &parsed); err == nil && parsed.EdgeID != "" {
+		edgeKey := "tunn:edge:" + parsed.EdgeID + ":nodes"
+		_, _ = mr.SAdd(edgeKey, nodeKey)
+		mr.SetTTL(edgeKey, time.Minute)
+	}
 }
 
 func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
@@ -464,7 +485,7 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 
 		wakeDone := make(chan error, 1)
 		go func() {
-			wakeDone <- c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", c.execUpstreams["now"].URL, staleReg, true)
+			wakeDone <- c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.nodeName, c.execUpstreams["now"].URL, staleReg, true)
 		}()
 
 		select {
@@ -524,7 +545,7 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 
 		wakeDone := make(chan error, 1)
 		go func() {
-			wakeDone <- c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", c.execUpstreams["now"].URL, staleReg, true)
+			wakeDone <- c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.nodeName, c.execUpstreams["now"].URL, staleReg, true)
 		}()
 
 		select {
@@ -576,7 +597,7 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 			t.Fatalf("stale NodeRegistration = (%q, %v), want non-empty, true", staleReg, ok)
 		}
 
-		err := c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", c.execUpstreams["now"].URL, staleReg, true)
+		err := c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.nodeName, c.execUpstreams["now"].URL, staleReg, true)
 		want := "tunn.sh: " + f.nodeName + " did not wake in time"
 		if err == nil || err.Error() != want {
 			t.Fatalf("runWake with stale presence and no reattach = %v, want %q", err, want)
@@ -598,7 +619,7 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 			t.Fatal("NodeAttachable for self-naming stale lease = true, want false")
 		}
 
-		err := f.a.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.a.execUpstreams["now"].URL, "", false)
+		err := f.a.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.nodeName, f.a.execUpstreams["now"].URL, "", false)
 		want := "tunn.sh: " + f.nodeName + " did not wake in time"
 		if err == nil || err.Error() != want {
 			t.Fatalf("runWake with self-naming stale lease = %v, want %q", err, want)
@@ -632,7 +653,7 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 		})
 
 		start := time.Now()
-		err = f.a.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.a.execUpstreams["now"].URL, "", false)
+		err = f.a.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.nodeName, f.a.execUpstreams["now"].URL, "", false)
 		if err != nil {
 			t.Fatalf("runWake with already-attached remote node = %v, want nil", err)
 		}

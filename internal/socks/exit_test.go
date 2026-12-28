@@ -3,6 +3,7 @@ package socks
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -69,17 +70,19 @@ func TestExitRoutingPublicPrivateTunnAndClear(t *testing.T) {
 			{Name: "tokyo-vps", HostKey: fn.hostKeyLine},
 			{Name: "unpinned", HostKey: ""},
 		},
-		ExitDial: func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
-			mu.Lock()
-			dialedNodes = append(dialedNodes, node)
-			sess := &fakeExitSession{backend: exitEchoAddr}
-			sessions = append(sessions, sess)
-			mu.Unlock()
-			return exit.DialResult{
-				Session:  sess,
-				PathKind: "direct-wan",
-				RemoteIP: exitRemoteIP,
-			}, nil
+		ExitClientConfig: exit.ClientConfig{
+			Dial: func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
+				mu.Lock()
+				dialedNodes = append(dialedNodes, node)
+				sess := &fakeExitSession{backend: exitEchoAddr}
+				sessions = append(sessions, sess)
+				mu.Unlock()
+				return exit.DialResult{
+					Session:  sess,
+					PathKind: "direct-wan",
+					RemoteIP: exitRemoteIP,
+				}, nil
+			},
 		},
 	})
 	if err != nil {
@@ -184,12 +187,12 @@ func TestExitRoutingPublicPrivateTunnAndClear(t *testing.T) {
 		"fe80::1%en0",
 		exitRemoteIP.String(),
 	} {
-		if s.shouldUseExit(host) {
+		if s.exitClient.SelectedNode().Name != "" && !s.mixed.ShouldRouteDirect(host) {
 			t.Errorf("shouldUseExit(%q) = true, want false", host)
 		}
 	}
 	for _, host := range []string{"tunn.sh", "app.tunn.sh", "example.com", "93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"} {
-		if !s.shouldUseExit(host) {
+		if s.exitClient.SelectedNode().Name == "" || s.mixed.ShouldRouteDirect(host) {
 			t.Errorf("shouldUseExit(%q) = false, want true", host)
 		}
 	}
@@ -221,15 +224,17 @@ func TestExitResetUpdateNodesAndClose(t *testing.T) {
 	s, err := Start(Config{
 		Dialer: noopDialer{},
 		Nodes:  []NodeEntry{{Name: "tokyo-vps", HostKey: fn.hostKeyLine}},
-		ExitDial: func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
-			sess := &fakeExitSession{backend: exitEchoAddr}
-			mu.Lock()
-			sessions = append(sessions, sess)
-			mu.Unlock()
-			return exit.DialResult{
-				Session:  sess,
-				PathKind: "direct",
-			}, nil
+		ExitClientConfig: exit.ClientConfig{
+			Dial: func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
+				sess := &fakeExitSession{backend: exitEchoAddr}
+				mu.Lock()
+				sessions = append(sessions, sess)
+				mu.Unlock()
+				return exit.DialResult{
+					Session:  sess,
+					PathKind: "direct",
+				}, nil
+			},
 		},
 	})
 	if err != nil {
@@ -312,18 +317,20 @@ func TestExitFailedSetExitClearsSelectionAndHostKeyRotation(t *testing.T) {
 			{Name: "tokyo-vps", HostKey: fn1.hostKeyLine},
 			{Name: "broken-vps", HostKey: fn1.hostKeyLine},
 		},
-		ExitDial: func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
-			if node.Name == "broken-vps" {
-				return exit.DialResult{}, exit.ErrUDPBlocked
-			}
-			sess := &fakeExitSession{backend: exitEchoAddr}
-			mu.Lock()
-			sessions = append(sessions, sess)
-			mu.Unlock()
-			return exit.DialResult{
-				Session:  sess,
-				PathKind: "direct-wan",
-			}, nil
+		ExitClientConfig: exit.ClientConfig{
+			Dial: func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
+				if node.Name == "broken-vps" {
+					return exit.DialResult{}, exit.ErrUDPBlocked
+				}
+				sess := &fakeExitSession{backend: exitEchoAddr}
+				mu.Lock()
+				sessions = append(sessions, sess)
+				mu.Unlock()
+				return exit.DialResult{
+					Session:  sess,
+					PathKind: "direct-wan",
+				}, nil
+			},
 		},
 	})
 	if err != nil {
@@ -364,9 +371,10 @@ func TestExitFailedSetExitClearsSelectionAndHostKeyRotation(t *testing.T) {
 	}
 
 	// 3. Special-purpose IPv4/IPv6 prefixes stay direct (aligned with exit.IsAllowedExitIP).
+	r := exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll})
 	for _, host := range []string{"0.0.0.1", "192.0.0.1", "192.88.99.1", "240.0.0.1", "2002::1"} {
-		if s.exitRouter.Match(host) != exitroute.ActionDirect {
-			t.Errorf("exitRouter.Match(%q) = %v, want ActionDirect", host, s.exitRouter.Match(host))
+		if r.Match(host) != exitroute.ActionDirect {
+			t.Errorf("exitRouter.Match(%q) = %v, want ActionDirect", host, r.Match(host))
 		}
 	}
 }
@@ -392,16 +400,24 @@ func TestExitOpenFallsBackToDirectOnErrNoExitNode(t *testing.T) {
 	directEcho := startEcho(t)
 	_, portStr, _ := net.SplitHostPort(directEcho)
 
+	var directCalled atomic.Bool
 	var srv *Server
 	var err error
 	srv, err = Start(Config{
 		Dialer: noopDialer{},
 		Nodes:  []NodeEntry{{Name: "tokyo-vps", HostKey: fn.hostKeyLine}},
-		ExitDial: func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
-			return exit.DialResult{
-				Session:  &clearOnDialSession{client: srv.exitClient},
-				PathKind: "direct",
-			}, nil
+		ExitClientConfig: exit.ClientConfig{
+			Dial: func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+				return exit.DialResult{
+					Session:  &clearOnDialSession{client: srv.exitClient},
+					PathKind: "direct",
+				}, nil
+			},
+		},
+		DirectDial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			directCalled.Store(true)
+			var d net.Dialer
+			return d.DialContext(ctx, network, directEcho)
 		},
 	})
 	if err != nil {
@@ -413,19 +429,10 @@ func TestExitOpenFallsBackToDirectOnErrNoExitNode(t *testing.T) {
 		t.Fatalf("SetExit: %v", err)
 	}
 
-	// Simulate a domain target that does not bypass exit, where DialTCP races
-	// with Clear() and returns exit.ErrNoExitNode: open() should fall through
-	// to direct net.DialTimeout instead of returning repHostUnreachable.
-	// Using "127.0.0.1.nip.io" or testing open() directly with a host that
-	// bypasses? Instead, verify open() falls through by checking that the error
-	// is NOT a *socksError("exit dial ...") when DialTCP returns ErrNoExitNode.
-	_, openErr := srv.open(request{host: "nonexistent.invalid", port: portStr})
-	if openErr == nil {
-		return
-	}
-	var se *socksError
-	if errors.As(openErr, &se) {
-		t.Fatalf("open() returned socksError %q, expected fallthrough to direct net.DialTimeout", se.msg)
+	portNum, _ := strconv.Atoi(portStr)
+	echoVia(t, srv, "nonexistent.invalid", portNum, "fallback-direct\n")
+	if !directCalled.Load() {
+		t.Fatal("expected fallthrough to DirectDial when DialTCP returned ErrNoExitNode")
 	}
 }
 
@@ -442,18 +449,20 @@ func TestExitConcurrentSameNodeRetryPreservesHealthySession(t *testing.T) {
 	s, err := Start(Config{
 		Dialer: noopDialer{},
 		Nodes:  []NodeEntry{{Name: "tokyo-vps", HostKey: fn.hostKeyLine}},
-		ExitDial: func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
-			n := dialNum.Add(1)
-			if n == 1 {
-				close(call1Started)
-				<-releaseCall1
-				return exit.DialResult{}, exit.ErrUDPBlocked
-			}
-			healthySess = &fakeExitSession{backend: exitEchoAddr}
-			return exit.DialResult{
-				Session:  healthySess,
-				PathKind: "direct-wan",
-			}, nil
+		ExitClientConfig: exit.ClientConfig{
+			Dial: func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+				n := dialNum.Add(1)
+				if n == 1 {
+					close(call1Started)
+					<-releaseCall1
+					return exit.DialResult{}, exit.ErrUDPBlocked
+				}
+				healthySess = &fakeExitSession{backend: exitEchoAddr}
+				return exit.DialResult{
+					Session:  healthySess,
+					PathKind: "direct-wan",
+				}, nil
+			},
 		},
 	})
 	if err != nil {
@@ -513,13 +522,15 @@ func TestSetExitRouteParsingAndSplitRouting(t *testing.T) {
 	s, err := Start(Config{
 		Dialer: noopDialer{},
 		Nodes:  []NodeEntry{{Name: "tokyo-vps", HostKey: fn.hostKeyLine}},
-		ExitDial: func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
-			exitSess = &fakeExitSession{backend: exitEchoAddr}
-			return exit.DialResult{
-				Session:  exitSess,
-				PathKind: "direct-wan",
-				RemoteIP: exitRemoteIP,
-			}, nil
+		ExitClientConfig: exit.ClientConfig{
+			Dial: func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+				exitSess = &fakeExitSession{backend: exitEchoAddr}
+				return exit.DialResult{
+					Session:  exitSess,
+					PathKind: "direct-wan",
+					RemoteIP: exitRemoteIP,
+				}, nil
+			},
 		},
 	})
 	if err != nil {
@@ -527,12 +538,14 @@ func TestSetExitRouteParsingAndSplitRouting(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = s.Close() })
 
-	s.directDial = func(_, addr string, _ time.Duration) (net.Conn, error) {
+	s.directDialMu.Lock()
+	s.directDialFn = func(_ context.Context, _, addr string) (net.Conn, error) {
 		directMu.Lock()
 		directTargets = append(directTargets, addr)
 		directMu.Unlock()
 		return net.Dial("tcp", directEchoAddr)
 	}
+	s.directDialMu.Unlock()
 
 	resetCounts := func() {
 		directMu.Lock()
@@ -693,18 +706,20 @@ func TestExitCallbacksWired(t *testing.T) {
 	s, err := Start(Config{
 		Dialer: noopDialer{},
 		Nodes:  []NodeEntry{{Name: "tokyo-vps", HostKey: fn.hostKeyLine}},
-		ExitDial: func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
-			return exit.DialResult{
-				Session:   &closableFakeExitSession{fakeExitSession: &fakeExitSession{backend: exitEchoAddr}, closedCh: sessClosed},
-				PathKind:  "peer-relay",
-				RelayName: "amp-1",
-			}, nil
-		},
-		OnExitReset: func() {
-			resetCalls.Add(1)
-		},
-		OnExitPeerRelayDegraded: func(node exit.ExitNode, relayName string) {
-			degradedCh <- node.Name + ":" + relayName
+		ExitClientConfig: exit.ClientConfig{
+			Dial: func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+				return exit.DialResult{
+					Session:   &closableFakeExitSession{fakeExitSession: &fakeExitSession{backend: exitEchoAddr}, closedCh: sessClosed},
+					PathKind:  "peer-relay",
+					RelayName: "amp-1",
+				}, nil
+			},
+			OnReset: func() {
+				resetCalls.Add(1)
+			},
+			OnPeerRelayDegraded: func(node exit.ExitNode, relayName string) {
+				degradedCh <- node.Name + ":" + relayName
+			},
 		},
 	})
 	if err != nil {
@@ -732,4 +747,225 @@ func TestExitCallbacksWired(t *testing.T) {
 	if got := resetCalls.Load(); got != 1 {
 		t.Fatalf("OnExitReset calls = %d, want 1", got)
 	}
+}
+
+func TestStartSharesExitDegradedRelaysLedger(t *testing.T) {
+	signer := testSigner(t)
+	fn := startFakeNode(t, signer.PublicKey())
+	exitEchoAddr := startEcho(t)
+
+	shared := exit.NewDegradedRelayTracker(time.Minute)
+	sessClosed := make(chan struct{})
+	var (
+		mu           sync.Mutex
+		lastExcludes []string
+		dialNum      atomic.Int32
+	)
+
+	s, err := Start(Config{
+		Dialer: noopDialer{},
+		Nodes:  []NodeEntry{{Name: "tokyo-vps", HostKey: fn.hostKeyLine}},
+		ExitClientConfig: exit.ClientConfig{
+			DegradedRelays: shared,
+			Dial: func(ctx context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+				mu.Lock()
+				lastExcludes = exit.ExcludePeerRelaysFromContext(ctx)
+				mu.Unlock()
+				if dialNum.Add(1) == 1 {
+					return exit.DialResult{
+						Session:   &closableFakeExitSession{fakeExitSession: &fakeExitSession{backend: exitEchoAddr}, closedCh: sessClosed},
+						PathKind:  "peer-relay",
+						RelayName: " AMP-1 ",
+					}, nil
+				}
+				return exit.DialResult{
+					Session:  &fakeExitSession{backend: exitEchoAddr},
+					PathKind: "direct",
+				}, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	if _, err := s.SetExit(context.Background(), "tokyo-vps"); err != nil {
+		t.Fatalf("SetExit: %v", err)
+	}
+
+	// Peer-relay drop marks normalized "amp-1" directly into the shared tracker.
+	close(sessClosed)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if got := shared.Excluded("tokyo-vps"); len(got) == 1 && got[0] == "amp-1" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("shared.Excluded(tokyo-vps) = %v, want [amp-1]", shared.Excluded("tokyo-vps"))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// External clear (e.g. automigrate.OnFailed) clears what socks's exitClient sees.
+	shared.Clear()
+	if _, err := s.SetExit(context.Background(), "tokyo-vps"); err != nil {
+		t.Fatalf("second SetExit: %v", err)
+	}
+	mu.Lock()
+	gotExcl := append([]string(nil), lastExcludes...)
+	mu.Unlock()
+	if len(gotExcl) != 0 {
+		t.Fatalf("SetExit after shared.Clear ExcludePeerRelays = %v, want empty", gotExcl)
+	}
+
+	// Clearing exit via SetExit("") clears the shared tracker.
+	shared.Mark("tokyo-vps", "AMP-2")
+	if _, err := s.SetExit(context.Background(), ""); err != nil {
+		t.Fatalf("SetExit clear: %v", err)
+	}
+	if got := shared.Excluded("tokyo-vps"); len(got) != 0 {
+		t.Fatalf("shared.Excluded after SetExit(\"\") = %v, want empty", got)
+	}
+}
+
+func TestDirectHostsAndBypassIPBypassExit(t *testing.T) {
+	t.Parallel()
+
+	signer := testSigner(t)
+	fn := startFakeNode(t, signer.PublicKey())
+	exitEchoAddr := startEcho(t)
+	directEchoAddr := startEcho(t)
+
+	relayResolvedIP := netip.MustParseAddr("198.51.100.10")
+	literalBypassIP := netip.MustParseAddr("198.51.100.99")
+	cidrMemberIP := netip.MustParseAddr("203.0.113.42")
+	dynamicBypassIP := netip.MustParseAddr("198.51.100.55")
+
+	sess := &fakeExitSession{backend: exitEchoAddr}
+	var (
+		mu          sync.Mutex
+		directCalls []string
+	)
+	resetCalls := func() {
+		mu.Lock()
+		directCalls = nil
+		mu.Unlock()
+		sess.mu.Lock()
+		sess.targets = nil
+		sess.mu.Unlock()
+	}
+	getCalls := func() ([]string, []string) {
+		mu.Lock()
+		d := append([]string(nil), directCalls...)
+		mu.Unlock()
+		return d, sess.dialed()
+	}
+
+	s, err := Start(Config{
+		Dialer:      noopDialer{},
+		Nodes:       []NodeEntry{{Name: "tokyo-vps", HostKey: fn.hostKeyLine}},
+		DirectHosts: []string{"relay.tunn.test:2222", "198.51.100.99", "203.0.113.0/24"},
+		ResolveDirect: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			if host == "relay.tunn.test" {
+				return []netip.Addr{relayResolvedIP}, nil
+			}
+			return nil, fmt.Errorf("unexpected lookup %q", host)
+		},
+		ExitClientConfig: exit.ClientConfig{
+			Dial: func(ctx context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+				return exit.DialResult{
+					Session:  sess,
+					PathKind: "direct-wan",
+				}, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	s.directDialMu.Lock()
+	s.directDialFn = func(ctx context.Context, network, address string) (net.Conn, error) {
+		mu.Lock()
+		directCalls = append(directCalls, address)
+		mu.Unlock()
+		var d net.Dialer
+		return d.DialContext(ctx, network, directEchoAddr)
+	}
+	s.directDialMu.Unlock()
+
+	if _, err := s.SetExit(context.Background(), "tokyo-vps"); err != nil {
+		t.Fatalf("SetExit: %v", err)
+	}
+
+	// Literal IP and CIDR entries are seeded synchronously.
+	if !s.IsBypassIP(literalBypassIP) {
+		t.Fatalf("IsBypassIP(%s) = false, want true", literalBypassIP)
+	}
+	if !s.IsBypassIP(cidrMemberIP) {
+		t.Fatalf("IsBypassIP(%s) = false, want true", cidrMemberIP)
+	}
+
+	// Wait for async DirectHosts DNS seeding to populate relayResolvedIP.
+	deadline := time.Now().Add(2 * time.Second)
+	for !s.IsBypassIP(relayResolvedIP) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for async DirectHosts seeding of %s", relayResolvedIP)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Dynamic AddBypassIP adds endpoint IP at runtime.
+	s.AddBypassIP(dynamicBypassIP)
+	if !s.IsBypassIP(dynamicBypassIP) {
+		t.Fatalf("IsBypassIP(%s) = false after AddBypassIP", dynamicBypassIP)
+	}
+
+	dialAndCheck := func(host string, port int, wantDirect bool) {
+		t.Helper()
+		resetCalls()
+		c, m := greet(t, s.Addr(), methodUserPass)
+		defer c.Close()
+		if m != methodUserPass {
+			t.Fatalf("greet(%s): method = 0x%02x", host, m)
+		}
+		if st := authenticate(t, c, s.Username(), s.Password()); st != 0x00 {
+			t.Fatalf("auth(%s): status = 0x%02x", host, st)
+		}
+		if rep := connect(t, c, host, port); rep != repSuccess {
+			t.Fatalf("CONNECT %s:%d rep = 0x%02x, want 0x00", host, port, rep)
+		}
+		msg := "ping-" + host
+		if _, err := io.WriteString(c, msg); err != nil {
+			t.Fatalf("write %s: %v", host, err)
+		}
+		got := make([]byte, len(msg))
+		if _, err := io.ReadFull(c, got); err != nil {
+			t.Fatalf("read %s: %v", host, err)
+		}
+		dCalls, eCalls := getCalls()
+		if wantDirect {
+			if len(dCalls) != 1 || len(eCalls) != 0 {
+				t.Fatalf("%s:%d expected direct only, got direct=%v exit=%v", host, port, dCalls, eCalls)
+			}
+		} else {
+			if len(dCalls) != 0 || len(eCalls) != 1 {
+				t.Fatalf("%s:%d expected exit only, got direct=%v exit=%v", host, port, dCalls, eCalls)
+			}
+		}
+	}
+
+	// DirectHosts, resolved IPs, CIDRs, and AddBypassIP targets bypass exit.
+	dialAndCheck("relay.tunn.test", 443, true)
+	dialAndCheck(relayResolvedIP.String(), 443, true)
+	dialAndCheck(literalBypassIP.String(), 22, true)
+	dialAndCheck(cidrMemberIP.String(), 443, true)
+	dialAndCheck(dynamicBypassIP.String(), 443, true)
+	dialAndCheck("::ffff:"+dynamicBypassIP.String(), 443, true)
+
+	// Public non-bypassed targets still route through exit.
+	dialAndCheck("example.com", 443, false)
+	dialAndCheck("1.1.1.1", 443, false)
 }

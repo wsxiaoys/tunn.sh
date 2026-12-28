@@ -13,12 +13,12 @@ var (
 	upFreeConsole = upKernel32DLL.NewProc("FreeConsole")
 
 	// upJobHandle holds the Job Object handle for the process lifetime so
-	// Windows closes it only when `tunn.exe _up` exits.
+	// Windows closes it only when `tunn.exe _daemon` exits.
 	upJobHandle windows.Handle
 )
 
 // detachUpConsole detaches from any inherited console window so a Windows
-// Task Scheduler logon task running `tunn _up --log <path>` does not leave a
+// Task Scheduler logon task running `tunn _daemon --log <path>` does not leave a
 // visible console window on the user's desktop, and binds the process to a
 // kill-on-close Job Object so child ssh.exe/tunn.exe processes are cleaned up
 // atomically if Task Scheduler terminates the task via `schtasks /End`.

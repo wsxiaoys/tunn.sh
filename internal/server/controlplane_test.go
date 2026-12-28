@@ -730,7 +730,7 @@ func TestHelpAndSubcommandHelp(t *testing.T) {
 	if code != 0 || stderr != "" {
 		t.Fatalf("help = (%d, %q, %q)", code, out, stderr)
 	}
-	for _, want := range []string{"room", "node add", "device", "invite", "info [--json] [--watch]"} {
+	for _, want := range []string{"ssh tunn.sh room", "ssh tunn.sh node", "ssh tunn.sh device", "ssh tunn.sh invite", "info [--json] [--watch]"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("help missing %q:\n%s", want, out)
 		}

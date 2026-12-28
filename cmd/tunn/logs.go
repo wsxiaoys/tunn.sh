@@ -8,28 +8,71 @@ import (
 	"os/exec"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"tunn.sh/internal/node"
 )
 
-// logsCmd implements `tunn logs`: the local node daemon's recent log output,
-// routed to `journalctl --user -u tunn` on a systemd install and to
-// $state/daemon.log on launchd / detached installs, so an operator does not need
-// to know which supervisor started the node. It returns the exit code, so a test
-// can drive it without os.Exit. ctx is the base context; with -f it is wrapped
-// so SIGINT/SIGTERM (or a test's cancellation) ends the follow cleanly.
+// logsCmd implements `tunn logs [-f] [-n N] [--node|--device]`: prefers
+// `GET /v1/logs` over `$TUNN_STATE/daemon.sock` when the unified daemon is
+// running, falling back to `journalctl --user -u tunn` (on systemd installs) or
+// `$TUNN_STATE/daemon.log` when the daemon is stopped.
 func logsCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("logs", usageLogs, stderr)
 	follow := fs.Bool("f", false, "follow the log output until interrupted")
 	n := fs.Int("n", 50, "number of trailing lines to print")
+	nodeOnly := fs.Bool("node", false, "show only node subsystem logs")
+	deviceOnly := fs.Bool("device", false, "show only device subsystem logs")
+	exposeOnly := fs.Bool("expose", false, "show only expose subsystem logs")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
 	}
 	if fs.NArg() > 0 || *n <= 0 {
 		fmt.Fprintln(stderr, "usage: "+usageLogs)
 		return exitUsage
+	}
+	selected := 0
+	if *nodeOnly {
+		selected++
+	}
+	if *deviceOnly {
+		selected++
+	}
+	if *exposeOnly {
+		selected++
+	}
+	if selected > 1 {
+		fmt.Fprintln(stderr, "tunn.sh: logs: --node, --device, and --expose cannot be used together")
+		return exitUsage
+	}
+
+	source := logSourceAll
+	if *nodeOnly {
+		source = logSourceNode
+	} else if *deviceOnly {
+		source = logSourceDevice
+	} else if *exposeOnly {
+		source = logSourceExpose
+	}
+
+	// Prefer the live unified daemon's control socket when reachable.
+	dc := newDaemonClient(daemonSockPath())
+	if dc.probe() {
+		if *follow {
+			var stop context.CancelFunc
+			ctx, stop = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+			defer stop()
+		}
+		if err := dc.fetchLogs(ctx, *n, *follow, source, stdout); err != nil {
+			if *follow && ctx.Err() != nil {
+				return 0
+			}
+			fmt.Fprintln(stderr, "tunn.sh: logs:", err)
+			return exitErr
+		}
+		return 0
 	}
 
 	st := node.Status(statusConfig())
@@ -39,7 +82,11 @@ func logsCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			ctx, stop = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 			defer stop()
 		}
-		if err := logsJournal(ctx, *n, *follow, stdout, stderr); err != nil {
+		out := stdout
+		if source != logSourceAll {
+			out = &sourceFilterWriter{prefix: "[" + source + "] ", dst: stdout}
+		}
+		if err := logsJournal(ctx, *n, *follow, out, stderr); err != nil {
 			// A Ctrl-C that lands mid-follow is a clean exit, not a failure.
 			if *follow && ctx.Err() != nil {
 				return 0
@@ -51,7 +98,7 @@ func logsCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	if _, err := os.Stat(st.LogPath); err != nil {
-		fmt.Fprintf(stderr, "tunn.sh: no daemon log at %s (is the node installed?)\n", st.LogPath)
+		fmt.Fprintf(stderr, "tunn.sh: no daemon log at %s (is the daemon installed?)\n", st.LogPath)
 		return exitErr
 	}
 	if *follow {
@@ -59,17 +106,43 @@ func logsCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		ctx, stop = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 		defer stop()
 	}
-	if err := tailLog(ctx, st.LogPath, *n, *follow, stdout); err != nil {
+	out := stdout
+	if source != logSourceAll {
+		out = &sourceFilterWriter{prefix: "[" + source + "] ", dst: stdout}
+	}
+	if err := tailLog(ctx, st.LogPath, *n, *follow, out); err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: logs:", err)
 		return exitErr
 	}
 	return 0
 }
 
-// runJournalctl is the seam `tunn logs` uses on a systemd-managed node: it runs
-// journalctl and streams it to the caller's writers. A test overrides it to
-// assert the exact arguments without a systemd host.
-var runJournalctl = func(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+type sourceFilterWriter struct {
+	prefix  string
+	dst     io.Writer
+	partial string
+}
+
+func (w *sourceFilterWriter) Write(p []byte) (int, error) {
+	s := w.partial + string(p)
+	for {
+		idx := strings.IndexByte(s, '\n')
+		if idx < 0 {
+			w.partial = s
+			break
+		}
+		line := s[:idx+1]
+		s = s[idx+1:]
+		if strings.Contains(line, w.prefix) {
+			if _, err := io.WriteString(w.dst, line); err != nil {
+				return len(p), err
+			}
+		}
+	}
+	return len(p), nil
+}
+
+func defaultRunJournalctl(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	cmd := exec.CommandContext(ctx, "journalctl", args...)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
@@ -83,7 +156,7 @@ func logsJournal(ctx context.Context, n int, follow bool, stdout, stderr io.Writ
 	if follow {
 		args = append(args, "-f")
 	}
-	return runJournalctl(ctx, args, stdout, stderr)
+	return appDeps.RunJournalctl(ctx, args, stdout, stderr)
 }
 
 // tailLog writes the last n lines of path to w. When follow is set it then

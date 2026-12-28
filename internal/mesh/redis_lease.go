@@ -18,14 +18,21 @@ import (
 // ── node directory ─────────────────────────────────────────────────────────
 
 // refreshLeaseScript renews one lease (KEYS[1]) to ARGV[1] with epoch
-// ARGV[2] for ARGV[3] seconds, unless a strictly newer registration of the
-// node holds it; it returns 0 then (this edge's tunnel is stale), else 1.
+// ARGV[2] for ARGV[3] seconds, and atomically updates or clears its cached
+// note (KEYS[2]) to ARGV[4] for ARGV[5] seconds, unless a strictly newer
+// registration of the node holds the lease; it returns 0 then without
+// touching either key (this edge's tunnel is stale), else 1.
 var refreshLeaseScript = redis.NewScript(`
 local cur = redis.call('GET', KEYS[1])
 if cur and cjson.decode(cur).epoch > ARGV[2] then
   return 0
 end
 redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[3])
+if ARGV[4] ~= '' then
+  redis.call('SET', KEYS[2], ARGV[4], 'EX', ARGV[5])
+else
+  redis.call('DEL', KEYS[2])
+end
 return 1
 `)
 
@@ -138,6 +145,17 @@ func (d *redisDirectory) put(n *Node) *Node {
 	old := d.local.put(n)
 	d.held[n.Key] = heldNode{n: n, epoch: e}
 	delete(d.presence, n.Key) // this registration is the newest
+	if d.resyncActive > 0 {
+		if d.resyncForget == nil {
+			d.resyncForget = map[string]epoch{}
+		}
+		if prev, ok := d.resyncForget[n.Key]; !ok || e > prev {
+			d.resyncForget[n.Key] = e
+		}
+		if ol, ok := d.resyncOnline[n.Key]; ok && ol.Epoch <= e {
+			delete(d.resyncOnline, n.Key)
+		}
+	}
 	d.mu.Unlock()
 
 	// One MULTI/EXEC: no other client sees the lease without the node in
@@ -147,12 +165,17 @@ func (d *redisDirectory) put(n *Node) *Node {
 	_, err := d.c.TxPipelined(ctx, func(p redis.Pipeliner) error {
 		p.Set(ctx, redisNodeKey(n.Key), d.leaseJSON(n, e), leaseTTL)
 		p.Del(ctx, redisNodeSeenKey(n.Key))
+		if note := n.Note(); note != "" {
+			p.Set(ctx, redisNodeNoteKey(n.Key), note, noteCacheTTL)
+		} else {
+			p.Del(ctx, redisNodeNoteKey(n.Key))
+		}
 		deleteOlderAgentsScript.Eval(ctx, p, []string{redisNodeAgentsKey(n.Key)}, string(e))
 		p.SAdd(ctx, redisEdgeNodesKey(d.edgeID), n.Key)
 		p.Expire(ctx, redisEdgeNodesKey(d.edgeID), leaseTTL)
 		d.setEdgeAddr(ctx, p)
 		publishEvents(ctx, p,
-			meshEvent{Type: eventNodeOnline, Edge: d.edgeID, Key: n.Key, Epoch: e, Lease: &l},
+			meshEvent{Type: eventNodeOnline, Edge: d.edgeID, Room: n.Room, Key: n.Key, Epoch: e, Lease: &l},
 			meshEvent{Type: eventNodeKick, Edge: d.edgeID, Key: n.Key, OlderThan: e})
 		return nil
 	})
@@ -189,8 +212,11 @@ func (d *redisDirectory) remove(n *Node) {
 		deleteLeaseSeenScript.Eval(ctx, p, []string{redisNodeKey(n.Key), redisNodeSeenKey(n.Key)},
 			string(h.epoch), now, seenTTL)
 		deleteLeaseScript.Eval(ctx, p, []string{redisNodeAgentsKey(n.Key)}, string(h.epoch))
+		if n.Note() != "" {
+			p.Expire(ctx, redisNodeNoteKey(n.Key), noteCacheTTL)
+		}
 		p.SRem(ctx, redisEdgeNodesKey(d.edgeID), n.Key)
-		publishEvents(ctx, p, meshEvent{Type: eventNodeOffline, Edge: d.edgeID, Key: n.Key, Epoch: h.epoch})
+		publishEvents(ctx, p, meshEvent{Type: eventNodeOffline, Edge: d.edgeID, Room: n.Room, Key: n.Key, Epoch: h.epoch})
 		return nil
 	})
 	if err != nil {
@@ -212,6 +238,59 @@ func (d *redisDirectory) lastSeen(key string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return time.Unix(sec, 0), true
+}
+
+// setLastNote updates the local-directory note cache; Redis persistence is
+// handled atomically with the lease in put and refreshLeaseScript.
+func (d *redisDirectory) setLastNote(key, note string) {
+	d.local.setLastNote(key, note)
+}
+
+// lastNotes batch-reads tunn:node:<key>:note for keys in one MGET round trip.
+func (d *redisDirectory) lastNotes(keys []string) map[string]string {
+	if len(keys) == 0 {
+		return nil
+	}
+	rkeys := make([]string, len(keys))
+	for i, k := range keys {
+		rkeys[i] = redisNodeNoteKey(k)
+	}
+	ctx, cancel := redisCtx()
+	defer cancel()
+	vals, err := d.c.MGet(ctx, rkeys...).Result()
+	if err != nil {
+		slog.Warn("mesh redis mget node notes failed", "count", len(keys), "err", err)
+		return nil
+	}
+	out := make(map[string]string, len(keys))
+	for i, v := range vals {
+		if v == nil {
+			continue
+		}
+		var raw string
+		switch s := v.(type) {
+		case string:
+			raw = s
+		case []byte:
+			raw = string(s)
+		default:
+			continue
+		}
+		if note := proto.NormalizeNote(raw); note != "" {
+			out[keys[i]] = note
+		}
+	}
+	return out
+}
+
+// delLastNote deletes tunn:node:<key>:note (called when a node is revoked or a room is closed).
+func (d *redisDirectory) delLastNote(key string) {
+	d.local.delLastNote(key)
+	ctx, cancel := redisCtx()
+	defer cancel()
+	if err := d.c.Del(ctx, redisNodeNoteKey(key)).Err(); err != nil {
+		slog.Warn("mesh redis del node note failed", "err", err)
+	}
 }
 
 func (d *redisDirectory) get(roomID, key string) *Node { return d.local.get(roomID, key) }
@@ -236,10 +315,13 @@ func (d *redisDirectory) updateLease(n *Node) bool {
 		return false
 	}
 	ttl := int(leaseTTL / time.Second)
+	noteTTL := int(noteCacheTTL / time.Second)
 	ctx, cancel := redisCtx()
 	defer cancel()
-	res, err := refreshLeaseScript.Eval(ctx, d.c, []string{redisNodeKey(n.Key)},
-		d.leaseJSON(n, h.epoch), string(h.epoch), ttl).Int()
+	l := d.lease(n, h.epoch)
+	leaseBytes, _ := json.Marshal(l)
+	res, err := refreshLeaseScript.Eval(ctx, d.c, []string{redisNodeKey(n.Key), redisNodeNoteKey(n.Key)},
+		leaseBytes, string(h.epoch), ttl, l.Note, noteTTL).Int()
 	if err != nil {
 		slog.Warn("mesh redis refresh node lease failed", "room", n.Room, "err", err)
 		return false
@@ -247,8 +329,7 @@ func (d *redisDirectory) updateLease(n *Node) bool {
 	if res == 0 {
 		return false
 	}
-	l := d.lease(n, h.epoch)
-	b, _ := json.Marshal(meshEvent{Type: eventNodeOnline, Edge: d.edgeID, Key: n.Key, Epoch: h.epoch, Lease: &l})
+	b, _ := json.Marshal(meshEvent{Type: eventNodeOnline, Edge: d.edgeID, Room: n.Room, Key: n.Key, Epoch: h.epoch, Lease: &l})
 	if err := d.c.Publish(ctx, redisEvents, b).Err(); err != nil {
 		slog.Warn("mesh redis publish node refresh failed", "room", n.Room, "err", err)
 	}
@@ -295,32 +376,44 @@ func (d *redisDirectory) holder(key string) (nodeLease, bool) {
 	return l, true
 }
 
+// holderCached returns node key's remote lease from the in-memory presence
+// view without falling back to a Redis GET on miss while d.live is true.
+// When the presence view is not live (e.g. unsubscribed), it falls back to
+// holder (Redis GET).
+func (d *redisDirectory) holderCached(key string) (nodeLease, bool) {
+	d.mu.Lock()
+	if d.live {
+		l, ok := d.presence[key]
+		d.mu.Unlock()
+		if !ok || !d.shows(l) {
+			return nodeLease{}, false
+		}
+		return l, true
+	}
+	d.mu.Unlock()
+	return d.holder(key)
+}
+
 // registration returns the latest known registration epoch for key in roomID,
-// considering this edge's held node, its presence view, and the Redis lease.
-// When the presence view is live and holds a shows-qualifying entry for key,
-// it is trusted without a Redis GET (matching presenceHolder); otherwise it
-// falls back to leaseOf. Remote entries are counted only when they belong to
-// roomID and pass shows (another edge with an inter-edge address, on an edge
-// that has one too), so a stale lease naming this edge never counts as a live
-// registration.
+// considering this edge's held node, its presence view, and (when the presence
+// view is not live) the Redis lease. When d.live is true, both hits and misses
+// are served from in-memory held/presence without a Redis GET. Remote entries
+// are counted only when they belong to roomID and pass shows (another edge
+// with an inter-edge address, on an edge that has one too), so a stale lease
+// naming this edge never counts as a live registration.
 func (d *redisDirectory) registration(roomID, key string) (string, bool) {
 	var best epoch
-	liveHit := false
 	d.mu.Lock()
 	if h, ok := d.held[key]; ok && h.n.Room == roomID && h.epoch > best {
 		best = h.epoch
 	}
-	if l, ok := d.presence[key]; ok && d.shows(l) {
-		if l.Room == roomID && l.Epoch > best {
-			best = l.Epoch
-		}
-		if d.live {
-			liveHit = true
-		}
+	if l, ok := d.presence[key]; ok && d.shows(l) && l.Room == roomID && l.Epoch > best {
+		best = l.Epoch
 	}
+	live := d.live
 	d.mu.Unlock()
 
-	if !liveHit {
+	if !live && d.edgeAddr != "" {
 		if l, ok, err := d.leaseOf(key); err == nil && ok && l.Room == roomID && d.shows(l) && l.Epoch > best {
 			best = l.Epoch
 		}
@@ -375,16 +468,36 @@ func (d *redisDirectory) kickOlder(key string, olderThan epoch) {
 	}
 }
 
-// refreshMaxAttempts bounds optimistic WATCH retries when put/remove modifies
-// tunn:edge:<id>:nodes concurrently with refresh.
-const refreshMaxAttempts = 8
+// pruneStaleEdgeNodesScript removes candidate node keys from KEYS[1]
+// (tunn:edge:<id>:nodes) only when their lease key (KEYS[2..]) is missing or
+// owned by another edge (edge_id ~= ARGV[1]). This lets stale pruning run
+// outside any WATCH without ever removing a node added by a concurrent put().
+var pruneStaleEdgeNodesScript = redis.NewScript(`
+local removed = 0
+for i = 2, #KEYS do
+  local cur = redis.call('GET', KEYS[i])
+  local owned = false
+  if cur then
+    local ok, decoded = pcall(cjson.decode, cur)
+    if ok and type(decoded) == 'table' and decoded.edge_id == ARGV[1] then
+      owned = true
+    end
+  end
+  if not owned then
+    removed = removed + redis.call('SREM', KEYS[1], ARGV[i])
+  end
+end
+return removed
+`)
+
+const pruneStaleChunk = 500
 
 // refresh renews the leases of every node this edge holds, its node set and
-// its address in one transaction — a constant number of round trips per
-// edge, however many nodes it holds. A node whose lease a strictly
-// newer registration took meanwhile (a kick this edge missed) is dropped. It
-// reports whether the refresh committed, and notes the outcome so a failure
-// is an observable state (noteRefresh), not a silent slide toward expiry.
+// its address in one pipeline — with no WATCH on tunn:edge:<id>:nodes, so
+// concurrent put()/remove() churn can never abort healthy lease renewals.
+// Stale members of tunn:edge:<id>:nodes are pruned in a separate best-effort
+// pass afterwards. A node whose lease a strictly newer registration took
+// meanwhile (a kick this edge missed) is dropped.
 func (d *redisDirectory) refresh() bool {
 	ctx, cancel := redisCtx()
 	defer cancel()
@@ -399,65 +512,39 @@ func (d *redisDirectory) refresh() bool {
 		return false
 	}
 	ttl := int(leaseTTL / time.Second)
+	noteTTL := int(noteCacheTTL / time.Second)
 	edgeNodesKey := redisEdgeNodesKey(d.edgeID)
-	var (
-		held   []heldNode
-		renews []*redis.Cmd
-		err    error
-	)
-	for range refreshMaxAttempts {
-		err = d.c.Watch(ctx, func(tx *redis.Tx) error {
-			existing, serr := tx.SMembers(ctx, edgeNodesKey).Result()
-			if serr != nil && !errors.Is(serr, redis.Nil) {
-				return serr
-			}
 
-			d.mu.Lock()
-			held = make([]heldNode, 0, len(d.held))
-			for _, h := range d.held {
-				held = append(held, h)
-			}
-			var stale []any
-			for _, k := range existing {
-				if _, ok := d.held[k]; !ok {
-					stale = append(stale, k)
-				}
-			}
-			d.mu.Unlock()
-
-			if d.beforeRefreshTx != nil {
-				d.beforeRefreshTx()
-			}
-
-			renews = make([]*redis.Cmd, len(held))
-			_, perr := tx.TxPipelined(ctx, func(p redis.Pipeliner) error {
-				keys := make([]any, len(held))
-				for i, h := range held {
-					renews[i] = refreshLeaseScript.EvalSha(ctx, p, []string{redisNodeKey(h.n.Key)},
-						d.leaseJSON(h.n, h.epoch), string(h.epoch), ttl)
-					refreshAgentsScript.EvalSha(ctx, p, []string{redisNodeKey(h.n.Key), redisNodeAgentsKey(h.n.Key)},
-						string(h.epoch), ttl)
-					keys[i] = h.n.Key
-				}
-				// Reconcile the node set incrementally under WATCH instead of
-				// DEL+SAdd so a concurrent put() is never wiped, while still
-				// pruning stale keys (e.g. from a prior crash).
-				if len(stale) > 0 {
-					p.SRem(ctx, edgeNodesKey, stale...)
-				}
-				if len(keys) > 0 {
-					p.SAdd(ctx, edgeNodesKey, keys...)
-					p.Expire(ctx, edgeNodesKey, leaseTTL)
-				}
-				d.setEdgeAddr(ctx, p)
-				return nil
-			})
-			return perr
-		}, edgeNodesKey)
-		if !errors.Is(err, redis.TxFailedErr) {
-			break
-		}
+	d.mu.Lock()
+	held := make([]heldNode, 0, len(d.held))
+	for _, h := range d.held {
+		held = append(held, h)
 	}
+	d.mu.Unlock()
+
+	if d.beforeRefreshTx != nil {
+		d.beforeRefreshTx()
+	}
+
+	renews := make([]*redis.Cmd, len(held))
+	_, err := d.c.Pipelined(ctx, func(p redis.Pipeliner) error {
+		keys := make([]any, len(held))
+		for i, h := range held {
+			l := d.lease(h.n, h.epoch)
+			leaseBytes, _ := json.Marshal(l)
+			renews[i] = refreshLeaseScript.EvalSha(ctx, p, []string{redisNodeKey(h.n.Key), redisNodeNoteKey(h.n.Key)},
+				leaseBytes, string(h.epoch), ttl, l.Note, noteTTL)
+			refreshAgentsScript.EvalSha(ctx, p, []string{redisNodeKey(h.n.Key), redisNodeAgentsKey(h.n.Key)},
+				string(h.epoch), ttl)
+			keys[i] = h.n.Key
+		}
+		if len(keys) > 0 {
+			p.SAdd(ctx, edgeNodesKey, keys...)
+			p.Expire(ctx, edgeNodesKey, leaseTTL)
+		}
+		d.setEdgeAddr(ctx, p)
+		return nil
+	})
 	if err != nil {
 		slog.Warn("mesh redis refresh node leases failed", "count", len(held), "err", err)
 		d.noteRefresh(false)
@@ -473,8 +560,46 @@ func (d *redisDirectory) refresh() bool {
 			}
 		}
 	}
+	d.pruneStaleEdgeNodes(ctx, edgeNodesKey)
 	d.noteRefresh(true)
 	return true
+}
+
+// pruneStaleEdgeNodes removes stale members from edgeNodesKey (e.g. from a
+// prior crash or a disconnect that raced with refresh's SAdd) without ever
+// aborting lease renewals or removing a node added by a concurrent put().
+func (d *redisDirectory) pruneStaleEdgeNodes(ctx context.Context, edgeNodesKey string) {
+	existing, err := d.c.SMembers(ctx, edgeNodesKey).Result()
+	if err != nil || len(existing) == 0 {
+		return
+	}
+	d.mu.Lock()
+	var stale []string
+	for _, k := range existing {
+		if _, ok := d.held[k]; !ok {
+			stale = append(stale, k)
+		}
+	}
+	d.mu.Unlock()
+	if len(stale) == 0 {
+		return
+	}
+	for start := 0; start < len(stale); start += pruneStaleChunk {
+		end := min(start+pruneStaleChunk, len(stale))
+		chunk := stale[start:end]
+		keys := make([]string, 1+len(chunk))
+		argv := make([]any, 1+len(chunk))
+		keys[0] = edgeNodesKey
+		argv[0] = d.edgeID
+		for i, k := range chunk {
+			keys[i+1] = redisNodeKey(k)
+			argv[i+1] = k
+		}
+		if err := pruneStaleEdgeNodesScript.Run(ctx, d.c, keys, argv...).Err(); err != nil {
+			slog.Warn("mesh redis prune stale edge nodes failed", "count", len(chunk), "err", err)
+			return
+		}
+	}
 }
 
 // noteRefresh records a refresh outcome: a failure starts (or extends) a run

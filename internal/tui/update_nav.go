@@ -52,9 +52,16 @@ func lookup(r store.Room, key string) (entry, bool) {
 		if !hasDev {
 			e.Name, e.Key, e.Added = n.Name, n.Key, n.Added
 		}
-		e.Note, e.Node, e.Restricted = n.Note, true, n.Restricted
+		e.Node, e.Restricted = true, n.Restricted
 	}
 	return e, true
+}
+
+func (m Model) nodeNote(key string) string {
+	if n, ok := m.online[key]; ok {
+		return n.Note
+	}
+	return m.notes[key]
 }
 
 // nodes lists the room's nodes by name.
@@ -65,7 +72,7 @@ func (m Model) nodes() []entry {
 		e := entry{
 			Name:       n.Name,
 			Key:        n.Key,
-			Note:       n.Note,
+			Note:       m.nodeNote(n.Key),
 			Node:       true,
 			Restricted: n.Restricted,
 			Wakeable:   m.wakeable != nil && m.wakeable(n),
@@ -86,7 +93,7 @@ func (m Model) devices() []entry {
 	for _, d := range m.room.Devices {
 		e := entry{Name: d.Name, Key: d.Key, Kind: d.Label(), Added: d.Added}
 		if n, ok := m.room.NodeByKey(d.Key); ok {
-			e.Node, e.Note, e.Restricted = true, n.Note, n.Restricted
+			e.Node, e.Note, e.Restricted = true, m.nodeNote(n.Key), n.Restricted
 			e.Wakeable = m.wakeable != nil && m.wakeable(n)
 		}
 		out = append(out, e)
@@ -190,8 +197,6 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	case modeForm:
 		return m.formKey(msg)
-	case modeNote:
-		return m.noteKey(msg)
 	case modeConfirmRevoke, modeConfirmClose:
 		return m.confirmKey(msg)
 	case modePair:

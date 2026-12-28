@@ -84,6 +84,21 @@ class TerminalFloatingController extends ChangeNotifier {
     return items != null && items.isNotEmpty;
   }
 
+  /// Returns all non-empty `browserTabId`s across all nodes for floated
+  /// external browser items (`TerminalFloatingItemKind.browser`).
+  Set<String> floatedBrowserTabIds() {
+    final ids = <String>{};
+    for (final items in _itemsByNode.values) {
+      for (final item in items) {
+        final tabId = item.browserTabId;
+        if (item.isBrowser && tabId != null && tabId.isNotEmpty) {
+          ids.add(tabId);
+        }
+      }
+    }
+    return ids;
+  }
+
   /// Upserts [item] at the front (most recent) of its node's floating list,
   /// deduplicating by [TerminalFloatingItem.id] and evicting the oldest tail
   /// entries if the count exceeds [maxItemsPerNode]. Always collapses the dock
@@ -119,6 +134,54 @@ class TerminalFloatingController extends ChangeNotifier {
     for (final dropped in evicted) {
       _notifyEvicted(dropped);
     }
+  }
+
+  /// Updates an existing floated item for [nodeId] matching [itemId] in-place
+  /// without changing dock order or modifying [tucked]. Returns `true` when
+  /// [itemId] was found and updated, or `false` if no matching item exists.
+  bool updateItemInPlace(
+    String nodeId,
+    String itemId,
+    TerminalFloatingItem updated, {
+    bool notifyEviction = true,
+  }) {
+    final list = _itemsByNode[nodeId];
+    if (list == null) {
+      return false;
+    }
+    final index = list.indexWhere((item) => item.id == itemId);
+    if (index == -1) {
+      return false;
+    }
+    final existing = list[index];
+    final evicted = <TerminalFloatingItem>[];
+    if (updated.id != itemId) {
+      for (var i = list.length - 1; i >= 0; i--) {
+        if (i != index && list[i].id == updated.id) {
+          evicted.add(list.removeAt(i));
+        }
+      }
+      final nextIndex = list.indexWhere((item) => item.id == itemId);
+      list[nextIndex] = updated;
+    } else {
+      list[index] = updated;
+    }
+    final browserTabChanged =
+        existing.browserTabId != null &&
+        existing.browserTabId != updated.browserTabId;
+    final videoPathChanged =
+        existing.cachedVideoPath != null &&
+        existing.cachedVideoPath != updated.cachedVideoPath;
+    if (browserTabChanged || videoPathChanged) {
+      evicted.add(existing);
+    }
+    notifyListeners();
+    if (notifyEviction) {
+      for (final dropped in evicted) {
+        _notifyEvicted(dropped);
+      }
+    }
+    return true;
   }
 
   /// Returns the floated item matching [itemId] for [nodeId] without removing

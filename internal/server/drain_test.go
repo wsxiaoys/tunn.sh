@@ -6,16 +6,13 @@ import (
 	"testing"
 
 	"github.com/alicebob/miniredis/v2"
+
+	"tunn.sh/internal/testport"
 )
 
 func freeUDPAddr(t *testing.T) string {
 	t.Helper()
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pc.Close()
-	return pc.LocalAddr().String()
+	return testport.FreeUDPAddr(t)
 }
 
 // TestNewRollbackOnPartialInitError verifies that if New fails after openLive

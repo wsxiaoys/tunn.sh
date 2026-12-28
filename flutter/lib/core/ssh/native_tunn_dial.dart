@@ -19,7 +19,6 @@ import 'package:tunn_app/core/ssh/tunn_dial.dart';
 class NativeTunnDial implements TunnDial {
   NativeTunnDial(
     this._backend, {
-    this.user = 'tunn.sh',
     Pointer<Void>? dartApi,
     @visibleForTesting this._createRoute,
     @visibleForTesting ReceivePort Function()? createReceivePort,
@@ -33,7 +32,6 @@ class NativeTunnDial implements TunnDial {
 
   /// The ssh username the relay expects; tunn.sh authorizes by public key and
   /// ignores it, but the client wants a non-empty one.
-  final String user;
 
   @override
   Future<SSHSocket> connect(
@@ -53,7 +51,6 @@ class NativeTunnDial implements TunnDial {
         relay: target.relayAddress,
         target: target.target,
         port: '${target.port}',
-        user: user,
         keyPem: keyPem,
         relayHostKey: target.relayHostKey,
         room: target.room,

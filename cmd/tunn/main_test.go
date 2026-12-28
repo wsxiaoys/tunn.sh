@@ -42,9 +42,9 @@ func TestUsageListsStatusAndDisconnect(t *testing.T) {
 // summary, and — crucially — no files created.
 func TestStatusStopped(t *testing.T) {
 	_, state := statusEnv(t)
-	prevFetch := upFetchStatus
-	upFetchStatus = func(string) ([]byte, bool) { return nil, false }
-	t.Cleanup(func() { upFetchStatus = prevFetch })
+	prevFetch := appDeps.FetchUpStatus
+	appDeps.FetchUpStatus = func(string) ([]byte, bool) { return nil, false }
+	t.Cleanup(func() { appDeps.FetchUpStatus = prevFetch })
 	var out, errb strings.Builder
 	if code := statusCmd(nil, &out, &errb); code != exitErr {
 		t.Fatalf("status exit = %d, want %d (stderr %q)", code, exitErr, errb.String())
@@ -67,9 +67,9 @@ func TestStatusStopped(t *testing.T) {
 // `tunn status --json` emits one parseable object with the documented fields.
 func TestStatusJSON(t *testing.T) {
 	_, state := statusEnv(t)
-	prevFetch := upFetchStatus
-	upFetchStatus = func(string) ([]byte, bool) { return nil, false }
-	t.Cleanup(func() { upFetchStatus = prevFetch })
+	prevFetch := appDeps.FetchUpStatus
+	appDeps.FetchUpStatus = func(string) ([]byte, bool) { return nil, false }
+	t.Cleanup(func() { appDeps.FetchUpStatus = prevFetch })
 	var out, errb strings.Builder
 	if code := statusCmd([]string{"--json"}, &out, &errb); code != exitErr {
 		t.Fatalf("status --json exit = %d, want %d", code, exitErr)
@@ -398,10 +398,10 @@ func TestLogsSystemdUsesJournalctl(t *testing.T) {
 	if err := os.WriteFile(unit, []byte("[Unit]\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	prev := runJournalctl
-	t.Cleanup(func() { runJournalctl = prev })
+	prev := appDeps.RunJournalctl
+	t.Cleanup(func() { appDeps.RunJournalctl = prev })
 	var got []string
-	runJournalctl = func(_ context.Context, args []string, _, _ io.Writer) error {
+	appDeps.RunJournalctl = func(_ context.Context, args []string, _, _ io.Writer) error {
 		got = append([]string(nil), args...)
 		return nil
 	}
@@ -677,8 +677,8 @@ func TestTopLevelVersion(t *testing.T) {
 // entry below to wantCode: exitUsage, wantRun: false.
 func TestDaemonAliasDispatch(t *testing.T) {
 	statusEnv(t)
-	origRunNode := runNode
-	t.Cleanup(func() { runNode = origRunNode })
+	origRunNode := appDeps.Daemon.RunNode
+	t.Cleanup(func() { appDeps.Daemon.RunNode = origRunNode })
 
 	cases := []struct {
 		verb     string
@@ -692,13 +692,13 @@ func TestDaemonAliasDispatch(t *testing.T) {
 		t.Run(tc.verb, func(t *testing.T) {
 			var gotCfg node.Config
 			calls := 0
-			runNode = func(_ context.Context, cfg node.Config) error {
+			appDeps.Daemon.RunNode = func(_ context.Context, cfg node.Config) error {
 				calls++
 				gotCfg = cfg
 				return nil
 			}
 			var out, errb strings.Builder
-			code := run([]string{tc.verb, "--relay", "example.com:2222", "--mdns=false"}, &out, &errb)
+			code := run([]string{tc.verb, "--no-panel", "--relay", "example.com:2222", "--mdns=false"}, &out, &errb)
 			if code != tc.wantCode {
 				t.Fatalf("run(%q) exit = %d, want %d (stderr=%q)", tc.verb, code, tc.wantCode, errb.String())
 			}
@@ -745,7 +745,7 @@ func TestDaemonAliasDispatch(t *testing.T) {
 	for _, verb := range []string{"_daemon", "connect"} {
 		t.Run(verb+"_rejects_unknown_exit_flag", func(t *testing.T) {
 			called := false
-			runNode = func(_ context.Context, _ node.Config) error {
+			appDeps.Daemon.RunNode = func(_ context.Context, _ node.Config) error {
 				called = true
 				return nil
 			}

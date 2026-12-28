@@ -20,12 +20,17 @@ import (
 )
 
 const (
-	fakeIPTTL        = 5
-	realIPCacheTTL   = 10 * time.Minute
-	realIPCacheLimit = 4096
-	dnsUpstreamWait  = 5 * time.Second
-	dnsTCPIdleWait   = 10 * time.Second
-	dnsMaxUDPSize    = 4096
+	fakeIPTTL                  = 5
+	realIPCacheTTL             = 10 * time.Minute
+	realIPCacheLimit           = 4096
+	dnsUpstreamWait            = 5 * time.Second
+	dnsUDPHedgeInterval        = 500 * time.Millisecond
+	dnsUDPHedgeMaxWait         = 1000 * time.Millisecond
+	dnsUDPMaxAttempts          = 4
+	dnsTCPIdleWait             = 10 * time.Second
+	dnsMaxUDPSize              = 4096
+	defaultMaxInFlightDNSTCP   = 256
+	defaultMaxInFlightLocalDNS = 256
 )
 
 type fakeIPEntry struct {
@@ -274,16 +279,29 @@ func (c *realIPCache) Lookup(ip netip.Addr) (string, bool) {
 	return ent.domain, true
 }
 
+type parsedDNSQuery struct {
+	hdr   dnsmessage.Header
+	q     dnsmessage.Question
+	qname string
+}
+
 type dnsHandler struct {
-	router      *exitroute.Router
-	fakeIPs     *fakeIPPool
-	realIPs     *realIPCache
-	upstreamDNS string
-	protectFD   func(int) error
-	exitActive  func() bool
-	queries     *atomic.Uint64
-	fakeAllocs  *atomic.Uint64
-	logf        func(string, ...any)
+	router            *exitroute.Router
+	fakeIPs           *fakeIPPool
+	realIPs           *realIPCache
+	upstreamDNS       string
+	upstreamDNSList   []string
+	dnsAddr           netip.Addr
+	localAddr         netip.Addr
+	upstreamSem       chan struct{}
+	protectFD         func(int) error
+	exitActive        func() bool
+	queries           *atomic.Uint64
+	fakeAllocs        *atomic.Uint64
+	logf              func(string, ...any)
+	udpHedgeInterval  time.Duration
+	listenDirectUDPFn func(ctx context.Context, network string, protectFD func(int) error) (net.PacketConn, error)
+	dialDirectTCPFn   func(ctx context.Context, addr string, protectFD func(int) error) (net.Conn, error)
 }
 
 func (h *dnsHandler) log(format string, args ...any) {
@@ -292,18 +310,23 @@ func (h *dnsHandler) log(format string, args ...any) {
 	}
 }
 
-func (h *dnsHandler) HandleQuery(ctx context.Context, raw []byte, overTCP bool) ([]byte, error) {
+// handleLocal parses raw and immediately serves in-memory Fake-IP (ActionExit
+// / ActionNode) or malformed queries without acquiring upstreamSem. When the
+// query requires upstream forwarding (ActionDirect), handled is false and
+// direct contains the parsed question metadata.
+func (h *dnsHandler) handleLocal(raw []byte) (resp []byte, direct *parsedDNSQuery, handled bool, err error) {
 	if h.queries != nil {
 		h.queries.Add(1)
 	}
 	var p dnsmessage.Parser
 	hdr, err := p.Start(raw)
 	if err != nil {
-		return nil, err
+		return nil, nil, true, err
 	}
 	q, err := p.Question()
 	if err != nil {
-		return buildEmptyDNSResponse(hdr, dnsmessage.Question{}, false, dnsmessage.RCodeFormatError)
+		resp, berr := buildEmptyDNSResponse(hdr, dnsmessage.Question{}, false, dnsmessage.RCodeFormatError)
+		return resp, nil, true, berr
 	}
 
 	qname := normalizeDomain(q.Name.String())
@@ -318,28 +341,51 @@ func (h *dnsHandler) HandleQuery(ctx context.Context, raw []byte, overTCP bool) 
 			ip, ok := h.fakeIPs.Allocate(qname)
 			if !ok {
 				h.log("dns fake-ip allocation failed for %s", qname)
-				return buildEmptyDNSResponse(hdr, q, true, dnsmessage.RCodeServerFailure)
+				resp, berr := buildEmptyDNSResponse(hdr, q, true, dnsmessage.RCodeServerFailure)
+				return resp, nil, true, berr
 			}
 			if h.fakeAllocs != nil {
 				h.fakeAllocs.Add(1)
 			}
-			return buildAResponse(hdr, q, ip.As4(), fakeIPTTL)
+			resp, berr := buildAResponse(hdr, q, ip.As4(), fakeIPTTL)
+			return resp, nil, true, berr
 		}
 		// For AAAA and other RR types, return NOERROR empty answer so
 		// dual-stack clients cleanly use the IPv4 Fake-IP without stalling.
-		return buildEmptyDNSResponse(hdr, q, true, dnsmessage.RCodeSuccess)
+		resp, berr := buildEmptyDNSResponse(hdr, q, true, dnsmessage.RCodeSuccess)
+		return resp, nil, true, berr
 
 	default: // ActionDirect
-		resp, err := h.forwardUpstream(ctx, raw, overTCP)
-		if err != nil {
-			if ctx.Err() == nil {
-				h.log("dns upstream %s query %s failed: %v", h.effectiveUpstreamDNS(), qname, err)
-			}
-			return buildEmptyDNSResponse(hdr, q, true, dnsmessage.RCodeServerFailure)
-		}
-		h.recordDirectAnswers(qname, resp)
-		return resp, nil
+		return nil, &parsedDNSQuery{hdr: hdr, q: q, qname: qname}, false, nil
 	}
+}
+
+func (h *dnsHandler) handleDirect(ctx context.Context, parsed *parsedDNSQuery, raw []byte, overTCP bool) ([]byte, error) {
+	resp, err := h.forwardUpstream(ctx, raw, overTCP)
+	if err != nil {
+		if ctx.Err() == nil {
+			h.log("dns upstream %s query %s failed: %v", strings.Join(h.effectiveUpstreamDNSServers(), ","), parsed.qname, err)
+		}
+		return buildEmptyDNSResponse(parsed.hdr, parsed.q, true, dnsmessage.RCodeServerFailure)
+	}
+	h.recordDirectAnswers(parsed.qname, resp)
+	return resp, nil
+}
+
+func (h *dnsHandler) HandleQuery(ctx context.Context, raw []byte, overTCP bool) ([]byte, error) {
+	resp, direct, handled, err := h.handleLocal(raw)
+	if handled {
+		return resp, err
+	}
+	if h.upstreamSem != nil {
+		select {
+		case h.upstreamSem <- struct{}{}:
+			defer func() { <-h.upstreamSem }()
+		default:
+			return buildEmptyDNSResponse(direct.hdr, direct.q, true, dnsmessage.RCodeServerFailure)
+		}
+	}
+	return h.handleDirect(ctx, direct, raw, overTCP)
 }
 
 func (h *dnsHandler) forwardUpstream(ctx context.Context, raw []byte, overTCP bool) ([]byte, error) {
@@ -352,30 +398,134 @@ func (h *dnsHandler) forwardUpstream(ctx context.Context, raw []byte, overTCP bo
 	return h.forwardUpstreamUDP(qctx, raw)
 }
 
-// regionLocalDNS maps split-routing region codes to a local public DNS server
-// so bypassed (ActionDirect) traffic for that region resolves against local
-// GeoDNS/CDN POPs instead of an overseas default resolver.
-var regionLocalDNS = map[uint16]string{
-	86: DefaultCNUpstreamDNS,
+var (
+	defaultUpstreamDNSList = []string{
+		DefaultUpstreamDNS,
+		DefaultUpstreamDNSV6,
+		"8.8.8.8:53",
+		"[2001:4860:4860::8888]:53",
+	}
+	defaultCNUpstreamDNSList = []string{
+		DefaultCNUpstreamDNS,
+		DefaultCNUpstreamDNSV6,
+		"119.29.29.29:53",
+		"[2402:4e00::]:53",
+	}
+)
+
+// regionLocalDNSList maps split-routing region codes to dual-stack local public
+// DNS servers so bypassed (ActionDirect) traffic for that region resolves
+// against local GeoDNS/CDN POPs over both IPv4 and IPv6.
+var regionLocalDNSList = map[uint16][]string{
+	86: defaultCNUpstreamDNSList,
 }
 
-func (h *dnsHandler) effectiveUpstreamDNS() string {
-	if h.upstreamDNS != "" {
-		return h.upstreamDNS
-	}
-	if h.router != nil {
+func (h *dnsHandler) policyDefaultUpstreamDNSServers() []string {
+	if h != nil && h.router != nil {
 		p := h.router.Policy()
 		if p.Mode == exitroute.ModeBypass {
-			if localDNS, ok := regionLocalDNS[p.Code]; ok && localDNS != "" {
+			if localDNS, ok := regionLocalDNSList[p.Code]; ok && len(localDNS) > 0 {
 				return localDNS
 			}
 		}
 	}
-	return DefaultUpstreamDNS
+	return defaultUpstreamDNSList
 }
 
-func (h *dnsHandler) forwardUpstreamUDP(ctx context.Context, raw []byte) ([]byte, error) {
-	ua, err := net.ResolveUDPAddr("udp", h.effectiveUpstreamDNS())
+func (h *dnsHandler) isLoopUpstreamIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.IsValid() || ip.IsUnspecified() {
+		return true
+	}
+	if h != nil {
+		if h.dnsAddr.IsValid() && ip == h.dnsAddr.Unmap() {
+			return true
+		}
+		if h.localAddr.IsValid() && ip == h.localAddr.Unmap() {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *dnsHandler) normalizeUpstreamEntry(raw string) (string, bool) {
+	entry := strings.TrimSpace(raw)
+	if entry == "" {
+		return "", false
+	}
+	if ip, err := netip.ParseAddr(entry); err == nil {
+		ip = ip.Unmap()
+		if h.isLoopUpstreamIP(ip) {
+			return "", false
+		}
+		return net.JoinHostPort(ip.String(), "53"), true
+	}
+	if host, port, err := net.SplitHostPort(entry); err == nil {
+		if ip, err := netip.ParseAddr(host); err == nil {
+			ip = ip.Unmap()
+			if h.isLoopUpstreamIP(ip) {
+				return "", false
+			}
+			return net.JoinHostPort(ip.String(), port), true
+		}
+	}
+	return entry, true
+}
+
+func (h *dnsHandler) effectiveUpstreamDNSServers() []string {
+	var rawEntries []string
+	if h != nil {
+		if h.upstreamDNS != "" {
+			rawEntries = append(rawEntries, strings.Split(h.upstreamDNS, ",")...)
+		}
+		rawEntries = append(rawEntries, h.upstreamDNSList...)
+	}
+
+	appendDefaults := false
+	out := make([]string, 0, len(rawEntries)+4)
+	seen := make(map[string]struct{}, len(rawEntries)+4)
+	addServer := func(addr string) {
+		if _, dup := seen[addr]; dup {
+			return
+		}
+		seen[addr] = struct{}{}
+		out = append(out, addr)
+	}
+
+	for _, raw := range rawEntries {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if strings.EqualFold(trimmed, "default") {
+			appendDefaults = true
+			continue
+		}
+		if norm, ok := h.normalizeUpstreamEntry(trimmed); ok {
+			addServer(norm)
+		}
+	}
+
+	if len(out) == 0 || appendDefaults {
+		for _, def := range h.policyDefaultUpstreamDNSServers() {
+			if norm, ok := h.normalizeUpstreamEntry(def); ok {
+				addServer(norm)
+			}
+		}
+	}
+	return out
+}
+
+func (h *dnsHandler) effectiveUpstreamDNS() string {
+	servers := h.effectiveUpstreamDNSServers()
+	if len(servers) == 0 {
+		return DefaultUpstreamDNS
+	}
+	return servers[0]
+}
+
+func (h *dnsHandler) exchangeUpstreamUDP(ctx context.Context, server string, raw []byte) ([]byte, error) {
+	ua, err := net.ResolveUDPAddr("udp", server)
 	if err != nil {
 		return nil, err
 	}
@@ -387,7 +537,11 @@ func (h *dnsHandler) forwardUpstreamUDP(ctx context.Context, raw []byte) ([]byte
 			network = "udp6"
 		}
 	}
-	pc, err := listenDirectUDP(ctx, network, h.protectFD)
+	listenFn := h.listenDirectUDPFn
+	if listenFn == nil {
+		listenFn = listenDirectUDP
+	}
+	pc, err := listenFn(ctx, network, h.protectFD)
 	if err != nil {
 		return nil, err
 	}
@@ -403,20 +557,201 @@ func (h *dnsHandler) forwardUpstreamUDP(ctx context.Context, raw []byte) ([]byte
 		return nil, err
 	}
 	buf := make([]byte, dnsMaxUDPSize)
-	n, _, err := pc.ReadFrom(buf)
-	if err != nil {
-		return nil, err
+	for {
+		n, _, err := pc.ReadFrom(buf)
+		if err != nil {
+			return nil, err
+		}
+		if len(raw) >= 2 && (n < 2 || buf[0] != raw[0] || buf[1] != raw[1]) {
+			continue
+		}
+		resp := make([]byte, n)
+		copy(resp, buf[:n])
+		return resp, nil
 	}
-	return buf[:n], nil
+}
+
+func (h *dnsHandler) forwardUpstreamUDP(ctx context.Context, raw []byte) ([]byte, error) {
+	servers := h.effectiveUpstreamDNSServers()
+	if len(servers) == 0 {
+		return nil, errors.New("tun: no upstream DNS servers configured")
+	}
+	hedgeInterval := h.udpHedgeInterval
+	if hedgeInterval <= 0 {
+		hedgeInterval = dnsUDPHedgeInterval
+	}
+
+	maxAttempts := len(servers)
+	if maxAttempts < dnsUDPMaxAttempts {
+		maxAttempts = dnsUDPMaxAttempts
+	}
+	if len(servers) == 1 && maxAttempts > 3 {
+		maxAttempts = 3
+	}
+	if maxAttempts > 6 {
+		maxAttempts = 6
+	}
+
+	qctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
+
+	type udpAttemptResult struct {
+		serverIdx int
+		resp      []byte
+		err       error
+		elapsed   time.Duration
+	}
+	resCh := make(chan udpAttemptResult, maxAttempts)
+	syncFailed := make([]bool, len(servers))
+
+	launchServer := func(serverIdx int) {
+		srv := servers[serverIdx]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			start := time.Now()
+			resp, err := h.exchangeUpstreamUDP(qctx, srv, raw)
+			resCh <- udpAttemptResult{
+				serverIdx: serverIdx,
+				resp:      resp,
+				err:       err,
+				elapsed:   time.Since(start),
+			}
+		}()
+	}
+
+	nextRetryCursor := 0
+	pickRetryServer := func() int {
+		for i := 0; i < len(servers); i++ {
+			idx := (nextRetryCursor + i) % len(servers)
+			if !syncFailed[idx] {
+				nextRetryCursor = (idx + 1) % len(servers)
+				return idx
+			}
+		}
+		return -1
+	}
+
+	launched := 0
+	inFlight := 0
+	var lastErr error
+
+	launchServer(0)
+	launched = 1
+	inFlight = 1
+
+	nextHedgeDelay := hedgeInterval
+	hedgeTimer := time.NewTimer(nextHedgeDelay)
+	defer hedgeTimer.Stop()
+	hedgeCh := hedgeTimer.C
+
+	resetHedge := func(d time.Duration) {
+		if !hedgeTimer.Stop() {
+			select {
+			case <-hedgeTimer.C:
+			default:
+			}
+		}
+		hedgeTimer.Reset(d)
+		hedgeCh = hedgeTimer.C
+	}
+
+	syncFailThreshold := hedgeInterval / 4
+	if syncFailThreshold <= 0 {
+		syncFailThreshold = 10 * time.Millisecond
+	}
+
+	for inFlight > 0 {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case res := <-resCh:
+			inFlight--
+			if res.err == nil {
+				return res.resp, nil
+			}
+			lastErr = res.err
+			if res.elapsed < syncFailThreshold {
+				syncFailed[res.serverIdx] = true
+			}
+			// Advance immediately to the next untried distinct server on
+			// synchronous failure (e.g. IPv4 ENETUNREACH on IPv6-only NAT64).
+			if inFlight == 0 && launched < len(servers) {
+				launchServer(launched)
+				launched++
+				inFlight++
+				nextHedgeDelay = hedgeInterval
+				resetHedge(nextHedgeDelay)
+			}
+		case <-hedgeCh:
+			if launched < len(servers) {
+				launchServer(launched)
+				launched++
+				inFlight++
+			} else if launched < maxAttempts {
+				if retryIdx := pickRetryServer(); retryIdx >= 0 {
+					launchServer(retryIdx)
+					launched++
+					inFlight++
+				} else {
+					hedgeCh = nil
+					continue
+				}
+			} else {
+				hedgeCh = nil
+				continue
+			}
+			if launched < maxAttempts {
+				nextHedgeDelay += hedgeInterval / 2
+				if nextHedgeDelay > dnsUDPHedgeMaxWait {
+					nextHedgeDelay = dnsUDPHedgeMaxWait
+				}
+				hedgeTimer.Reset(nextHedgeDelay)
+			} else {
+				hedgeCh = nil
+			}
+		}
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("tun: upstream DNS query failed")
 }
 
 func (h *dnsHandler) forwardUpstreamTCP(ctx context.Context, raw []byte) ([]byte, error) {
-	conn, err := dialDirectTCP(ctx, h.effectiveUpstreamDNS(), h.protectFD)
-	if err != nil {
-		return nil, err
+	servers := h.effectiveUpstreamDNSServers()
+	if len(servers) == 0 {
+		return nil, errors.New("tun: no upstream DNS servers configured")
 	}
-	defer conn.Close()
+	dialFn := h.dialDirectTCPFn
+	if dialFn == nil {
+		dialFn = dialDirectTCP
+	}
+	var lastErr error
+	for _, srv := range servers {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		conn, err := dialFn(ctx, srv, h.protectFD)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		resp, err := exchangeDNSConnTCP(ctx, conn, raw)
+		_ = conn.Close()
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
 
+func exchangeDNSConnTCP(ctx context.Context, conn net.Conn, raw []byte) ([]byte, error) {
 	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopClose()
 
@@ -428,6 +763,119 @@ func (h *dnsHandler) forwardUpstreamTCP(ctx context.Context, raw []byte) ([]byte
 	}
 	return readDNSMessageTCP(conn)
 }
+
+// directDNSUDPConn adapts dnsHandler.forwardUpstreamUDP to net.Conn +
+// net.PacketConn so net.Resolver (PreferGo: true) runs dnsPacketRoundTrip with
+// the engine's full dual-stack upstream list and bounded UDP retry/hedging.
+type directDNSUDPConn struct {
+	ctx      context.Context
+	dns      *dnsHandler
+	mu       sync.Mutex
+	deadline time.Time
+	resp     []byte
+	readDone bool
+	cancel   context.CancelFunc
+	closed   bool
+}
+
+var (
+	_ net.Conn       = (*directDNSUDPConn)(nil)
+	_ net.PacketConn = (*directDNSUDPConn)(nil)
+)
+
+func newDirectDNSUDPConn(ctx context.Context, dns *dnsHandler) *directDNSUDPConn {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return &directDNSUDPConn{ctx: ctx, dns: dns}
+}
+
+func (c *directDNSUDPConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	dl := c.deadline
+	baseCtx := c.ctx
+	var reqCtx context.Context
+	var cancel context.CancelFunc
+	if !dl.IsZero() {
+		reqCtx, cancel = context.WithDeadline(baseCtx, dl)
+	} else {
+		reqCtx, cancel = context.WithTimeout(baseCtx, dnsUpstreamWait)
+	}
+	c.cancel = cancel
+	c.mu.Unlock()
+
+	defer func() {
+		cancel()
+		c.mu.Lock()
+		c.cancel = nil
+		c.mu.Unlock()
+	}()
+
+	resp, err := c.dns.forwardUpstreamUDP(reqCtx, p)
+	if err != nil {
+		return 0, err
+	}
+	c.mu.Lock()
+	c.resp = resp
+	c.readDone = false
+	c.mu.Unlock()
+	return len(p), nil
+}
+
+func (c *directDNSUDPConn) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return 0, net.ErrClosed
+	}
+	if c.readDone || len(c.resp) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, c.resp)
+	c.readDone = true
+	return n, nil
+}
+
+func (c *directDNSUDPConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, err := c.Read(p)
+	return n, c.RemoteAddr(), err
+}
+
+func (c *directDNSUDPConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	return c.Write(p)
+}
+
+func (c *directDNSUDPConn) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	cancel := c.cancel
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return nil
+}
+
+func (c *directDNSUDPConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}
+}
+func (c *directDNSUDPConn) RemoteAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 53}
+}
+
+func (c *directDNSUDPConn) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadline = t
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *directDNSUDPConn) SetReadDeadline(t time.Time) error  { return c.SetDeadline(t) }
+func (c *directDNSUDPConn) SetWriteDeadline(t time.Time) error { return c.SetDeadline(t) }
 
 func (h *dnsHandler) recordDirectAnswers(qname string, resp []byte) {
 	if h.realIPs == nil || qname == "" {

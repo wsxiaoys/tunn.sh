@@ -57,21 +57,56 @@ func (s *session) readLoop(tr net.Conn, br *bufio.Reader, gen uint64) {
 		}
 		s.lastRecv = s.clockNow()
 		s.recvSeq++
-		s.awaitingPeer = false
-		s.awaitingSince = time.Time{}
+		s.steadyRecvFrames++
+		// A PONG replying to a PING sent before the pending data write only
+		// proves the link was alive when that PING left; it must not cancel
+		// the write-triggered liveness probe for the newer write.
+		if typ != framePong || !s.awaitingPeer || len(s.pingSent) == 0 || !s.pingSent[0].Before(s.awaitingSince) {
+			s.awaitingPeer = false
+			s.awaitingSince = time.Time{}
+		}
 		s.broadcastRecvLocked()
 		switch typ {
 		case frameData:
 			s.lastData = s.lastRecv
 			s.inc.push(payload)
 			s.recvOffset += uint64(len(payload))
+			if s.recvOffset-s.lastAckedRecv >= s.ackThresholdLocked() {
+				s.queueAckLocked(s.recvOffset)
+			}
 			s.broadcastLocked()
+			s.mu.Unlock()
+		case frameAck:
+			if len(payload) == ackPayloadLen {
+				acked := binary.BigEndian.Uint64(payload)
+				// Clamp to the highest offset actually handed to the transport
+				// (sentOffset when idle, or wireOffset while writeAll is in
+				// flight so a fast ACK for the current chunk is never dropped).
+				limit := s.sentOffset
+				if s.wireOffset > limit {
+					limit = s.wireOffset
+				}
+				if acked > limit {
+					acked = limit
+				}
+				if acked > s.peerAckedOffset {
+					s.peerAckedOffset = acked
+					s.trimLocked()
+					s.broadcastLocked()
+				}
+			}
 			s.mu.Unlock()
 		case framePing:
 			s.queueLocked(frame{typ: framePong})
+			if s.recvOffset > s.lastAckedRecv {
+				s.queueAckLocked(s.recvOffset)
+			}
 			s.mu.Unlock()
 		case framePong:
 			d, ok := s.notePongLocked()
+			if s.recvOffset > s.lastAckedRecv {
+				s.queueAckLocked(s.recvOffset)
+			}
 			s.mu.Unlock()
 			if ok && s.cfg.OnRTT != nil {
 				s.cfg.OnRTT(d)
@@ -238,7 +273,7 @@ func (s *session) writeLoop(tr net.Conn, gen uint64) {
 	frameBuf := make([]byte, frameHeaderLen+maxDataChunk)
 	for {
 		s.mu.Lock()
-		for s.gen == gen && !s.closed && s.connected && len(s.pending) == 0 && s.sentOffset >= s.sendOffset {
+		for s.gen == gen && !s.closed && s.connected && !s.hasNextCtrlLocked() && s.inflightRoomLocked() == 0 {
 			wake := s.wake
 			s.mu.Unlock()
 			<-wake
@@ -248,10 +283,10 @@ func (s *session) writeLoop(tr net.Conn, gen uint64) {
 			s.mu.Unlock()
 			return
 		}
-		// Prefer control frames so a PONG is not stuck behind bulk data.
-		if len(s.pending) > 0 {
-			f := s.pending[0]
-			s.pending = s.pending[1:]
+		// Prefer control frames so a PONG or ACK is not stuck behind bulk data,
+		// except when CloseWithFlush is draining queued outgoing data ahead of
+		// frameClose.
+		if f, ok := s.popNextCtrlLocked(); ok {
 			if f.typ == framePing {
 				s.pushPingLocked(s.clockNow())
 			}
@@ -283,6 +318,9 @@ func (s *session) writeLoop(tr net.Conn, gen uint64) {
 		}
 		avail := s.out.at(s.sentOffset)
 		n := len(avail)
+		if room := s.inflightRoomLocked(); uint64(n) > room {
+			n = int(room)
+		}
 		if n > maxDataChunk {
 			n = maxDataChunk
 		}
@@ -296,6 +334,9 @@ func (s *session) writeLoop(tr net.Conn, gen uint64) {
 			case s.writeProbeCh <- struct{}{}:
 			default:
 			}
+		}
+		if end := s.sentOffset + uint64(n); end > s.wireOffset {
+			s.wireOffset = end
 		}
 		s.mu.Unlock()
 

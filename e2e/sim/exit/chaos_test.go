@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"tunn.sh/e2e/sim/simutil"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/x/testing/natlab"
 )
@@ -87,6 +88,14 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 	rng := rand.New(rand.NewSource(seed))
 
 	opts := defaultSimOptions(seed)
+	// Diversify topologies across seeds: Public IPv4, Cone exit, and Dual-Stack IPv4+IPv6.
+	switch seed % 3 {
+	case 1:
+		opts.exitNAT = natlab.Cone
+	case 2:
+		opts.enableIPv6 = true
+		opts.v6StatefulFirewall = true
+	}
 	opts.withAltDirectIP = true
 	opts.withSecondExit = true
 	opts.portHopInterval = 80 * time.Millisecond
@@ -106,7 +115,7 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 			fmt.Sprintf(format, args...), seed, steps, seed, steps, strings.Join(trace, "\n  "))
 	}
 
-	allDirectIPs := append(sim.exitA.directIPs(), sim.exitB.directIPs()...)
+	allDirectIPs := append(sim.exitA.DirectIPs(), sim.exitB.DirectIPs()...)
 	checkBypassInvariant := func(where string) {
 		for _, dip := range allDirectIPs {
 			if sim.hasBypassIP(dip) {
@@ -126,20 +135,20 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 	}
 	activeNode := "exit-a"
 
-	var pendingDirectRestore *simExitNode
+	var pendingDirectRestore *simutil.ExitNode
 
 	for step := 0; step < steps; step++ {
 		if pendingDirectRestore != nil {
 			target := pendingDirectRestore
 			pendingDirectRestore = nil
-			record(fmt.Sprintf("step %d: restore-direct-blackhole(%s)", step, target.name))
-			target.ep.Blackhole(false)
-			if target.altEP != nil {
-				target.altEP.Blackhole(false)
+			record(fmt.Sprintf("step %d: restore-direct-blackhole(%s)", step, target.Name))
+			target.EP.Blackhole(false)
+			if target.AltEP != nil {
+				target.AltEP.Blackhole(false)
 			}
 		}
 
-		switch rng.Intn(14) {
+		switch rng.Intn(17) {
 		case 0: // Degrade direct link on exit-a or exit-b
 			target := sim.exitA
 			if rng.Intn(2) == 1 {
@@ -147,7 +156,7 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 			}
 			lat := time.Duration(100+rng.Intn(120)) * time.Millisecond
 			loss := 0.05 + float64(rng.Intn(40))/100.0
-			record(fmt.Sprintf("step %d: degrade-direct(%s, lat=%s, loss=%.2f)", step, target.name, lat, loss))
+			record(fmt.Sprintf("step %d: degrade-direct(%s, lat=%s, loss=%.2f)", step, target.Name, lat, loss))
 			sim.SetDirectImpairment(target, natlab.Impairment{Latency: lat, LossRate: loss})
 
 		case 1: // Recover direct link
@@ -155,12 +164,12 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 			if rng.Intn(2) == 1 {
 				target = sim.exitB
 			}
-			record(fmt.Sprintf("step %d: recover-direct(%s)", step, target.name))
-			target.ep.Blackhole(false)
-			target.ep.ClearBlockedSources()
-			if target.altEP != nil {
-				target.altEP.Blackhole(false)
-				target.altEP.ClearBlockedSources()
+			record(fmt.Sprintf("step %d: recover-direct(%s)", step, target.Name))
+			target.EP.Blackhole(false)
+			target.EP.ClearBlockedSources()
+			if target.AltEP != nil {
+				target.AltEP.Blackhole(false)
+				target.AltEP.ClearBlockedSources()
 			}
 			sim.SetDirectImpairment(target, natlab.Impairment{Latency: 10 * time.Millisecond})
 
@@ -168,14 +177,14 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 			amp := sim.amps[rng.Intn(len(sim.amps))]
 			lat := time.Duration(120+rng.Intn(120)) * time.Millisecond
 			loss := 0.25 + float64(rng.Intn(30))/100.0
-			record(fmt.Sprintf("step %d: degrade-amp(%s, lat=%s, loss=%.2f)", step, amp.name, lat, loss))
+			record(fmt.Sprintf("step %d: degrade-amp(%s, lat=%s, loss=%.2f)", step, amp.Name, lat, loss))
 			sim.SetAMPImpairment(amp, natlab.Impairment{Latency: lat, LossRate: loss})
 
 		case 3: // Recover AMP-1 or AMP-2
 			amp := sim.amps[rng.Intn(len(sim.amps))]
-			record(fmt.Sprintf("step %d: recover-amp(%s)", step, amp.name))
-			amp.ep.Blackhole(false)
-			amp.ep.ClearBlockedSources()
+			record(fmt.Sprintf("step %d: recover-amp(%s)", step, amp.Name))
+			amp.EP.Blackhole(false)
+			amp.EP.ClearBlockedSources()
 			sim.SetAMPImpairment(amp, natlab.Impairment{Latency: 25 * time.Millisecond})
 
 		case 4: // Blackhole active client flows on active exit
@@ -183,8 +192,8 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 			if target == nil {
 				target = sim.exitA
 			}
-			blocked := target.ep.BlackholeExistingFlows()
-			record(fmt.Sprintf("step %d: blackhole-flows(%s, count=%d)", step, target.name, len(blocked)))
+			blocked := target.EP.BlackholeExistingFlows()
+			record(fmt.Sprintf("step %d: blackhole-flows(%s, count=%d)", step, target.Name, len(blocked)))
 
 		case 5: // Roam: Rebind + Reset + ClearDegraded
 			record(fmt.Sprintf("step %d: roam(rebind+reset+clear-degraded)", step))
@@ -226,7 +235,7 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 
 		case 8: // AMP hard blackhole (amp-1 or amp-2)
 			amp := sim.amps[rng.Intn(len(sim.amps))]
-			record(fmt.Sprintf("step %d: blackhole-amp(%s)", step, amp.name))
+			record(fmt.Sprintf("step %d: blackhole-amp(%s)", step, amp.Name))
 			sim.BlackholeAMP(amp, true)
 
 		case 9: // Asymmetric downlink-only or uplink-only loss (direct or AMP)
@@ -239,19 +248,19 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 					target = sim.exitB
 				}
 				if uplinkOnly {
-					record(fmt.Sprintf("step %d: asym-uplink-direct(%s, lat=%s, loss=%.2f)", step, target.name, lat, loss))
+					record(fmt.Sprintf("step %d: asym-uplink-direct(%s, lat=%s, loss=%.2f)", step, target.Name, lat, loss))
 					sim.SetDirectUplinkImpairment(target, natlab.Impairment{Latency: lat, LossRate: loss})
 				} else {
-					record(fmt.Sprintf("step %d: asym-downlink-direct(%s, lat=%s, loss=%.2f)", step, target.name, lat, loss))
+					record(fmt.Sprintf("step %d: asym-downlink-direct(%s, lat=%s, loss=%.2f)", step, target.Name, lat, loss))
 					sim.SetDirectDownlinkImpairment(target, natlab.Impairment{Latency: lat, LossRate: loss})
 				}
 			} else {
 				amp := sim.amps[rng.Intn(len(sim.amps))]
 				if uplinkOnly {
-					record(fmt.Sprintf("step %d: asym-uplink-amp(%s, lat=%s, loss=%.2f)", step, amp.name, lat, loss))
+					record(fmt.Sprintf("step %d: asym-uplink-amp(%s, lat=%s, loss=%.2f)", step, amp.Name, lat, loss))
 					sim.SetAMPUplinkImpairment(amp, natlab.Impairment{Latency: lat, LossRate: loss})
 				} else {
-					record(fmt.Sprintf("step %d: asym-downlink-amp(%s, lat=%s, loss=%.2f)", step, amp.name, lat, loss))
+					record(fmt.Sprintf("step %d: asym-downlink-amp(%s, lat=%s, loss=%.2f)", step, amp.Name, lat, loss))
 					sim.SetAMPDownlinkImpairment(amp, natlab.Impairment{Latency: lat, LossRate: loss})
 				}
 			}
@@ -309,10 +318,10 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 			if target == nil {
 				target = sim.exitA
 			}
-			record(fmt.Sprintf("step %d: hard-blackhole-direct(%s)", step, target.name))
-			target.ep.Blackhole(true)
-			if target.altEP != nil {
-				target.altEP.Blackhole(true)
+			record(fmt.Sprintf("step %d: hard-blackhole-direct(%s)", step, target.Name))
+			target.EP.Blackhole(true)
+			if target.AltEP != nil {
+				target.AltEP.Blackhole(true)
 			}
 			pendingDirectRestore = target
 			// Drive a brief traffic attempt so health/fallback reacts while blackholed.
@@ -326,7 +335,7 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 				target = sim.exitA
 			}
 			restoreIdx := rng.Intn(len(sim.amps))
-			record(fmt.Sprintf("step %d: rapid-double-amp-failover(degrade=%s, restore=%s)", step, target.name, sim.amps[restoreIdx].name))
+			record(fmt.Sprintf("step %d: rapid-double-amp-failover(degrade=%s, restore=%s)", step, target.Name, sim.amps[restoreIdx].Name))
 			sim.SetDirectImpairment(target, natlab.Impairment{Latency: 140 * time.Millisecond, LossRate: 0.35})
 			sim.BlackholeAMP(sim.amp1, true)
 			time.Sleep(time.Duration(15+rng.Intn(25)) * time.Millisecond)
@@ -372,6 +381,48 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 			}()
 			wg.Wait()
 			activeNode = sim.client.SelectedNode().Name
+
+		case 14: // Dynamic client NAT switch (Cone <-> Symmetric) + roam
+			if rng.Intn(2) == 0 {
+				record(fmt.Sprintf("step %d: switch-client-nat(symmetric)+roam", step))
+				sim.SwitchClientNAT(natlab.Symmetric)
+			} else {
+				record(fmt.Sprintf("step %d: switch-client-nat(cone)+roam", step))
+				sim.SwitchClientNAT(natlab.Cone)
+			}
+			sim.client.Reset()
+			sim.dialer.ClearDegraded()
+
+		case 15: // IPv6/IPv4 family blackhole or IPv6 rebind
+			if opts.enableIPv6 {
+				switch rng.Intn(4) {
+				case 0:
+					record(fmt.Sprintf("step %d: blackhole-client-v6(true)", step))
+					sim.BlackholeClientIPv6(true)
+				case 1:
+					record(fmt.Sprintf("step %d: blackhole-client-v6(false)", step))
+					sim.BlackholeClientIPv6(false)
+				case 2:
+					record(fmt.Sprintf("step %d: rebind-client-v6+reset", step))
+					sim.RebindClientIPv6()
+					sim.client.Reset()
+				default:
+					on := rng.Intn(2) == 1
+					record(fmt.Sprintf("step %d: blackhole-client-v4(%v)", step, on))
+					sim.BlackholeClientIPv4(on)
+				}
+			} else {
+				record(fmt.Sprintf("step %d: switch-client-nat-fallback(cone)+roam", step))
+				sim.SwitchClientNAT(natlab.Cone)
+				sim.client.Reset()
+				sim.dialer.ClearDegraded()
+			}
+
+		case 16: // Mobile sleep/wake: OS reclaims client UDP sockets + Reset + ClearDegraded
+			record(fmt.Sprintf("step %d: mobile-sleep-wake(reclaim+reset+clear-degraded)", step))
+			sim.ReclaimClientUDPSockets()
+			sim.client.Reset()
+			sim.dialer.ClearDegraded()
 		}
 
 		checkBypassInvariant(fmt.Sprintf("step %d", step))
@@ -381,18 +432,21 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 
 	// Restore clean links across the entire simulated network.
 	record("restore-all-clean")
-	for _, ex := range []*simExitNode{sim.exitA, sim.exitB} {
-		ex.ep.Blackhole(false)
-		ex.ep.ClearBlockedSources()
-		if ex.altEP != nil {
-			ex.altEP.Blackhole(false)
-			ex.altEP.ClearBlockedSources()
+	sim.BlackholeClientIPv4(false)
+	sim.BlackholeClientIPv6(false)
+	sim.SwitchClientNAT(natlab.Cone)
+	for _, ex := range []*simutil.ExitNode{sim.exitA, sim.exitB} {
+		ex.EP.Blackhole(false)
+		ex.EP.ClearBlockedSources()
+		if ex.AltEP != nil {
+			ex.AltEP.Blackhole(false)
+			ex.AltEP.ClearBlockedSources()
 		}
 		sim.SetDirectImpairment(ex, natlab.Impairment{Latency: 10 * time.Millisecond})
 	}
 	for _, amp := range sim.amps {
-		amp.ep.Blackhole(false)
-		amp.ep.ClearBlockedSources()
+		amp.EP.Blackhole(false)
+		amp.EP.ClearBlockedSources()
 		sim.SetAMPImpairment(amp, natlab.Impairment{Latency: 25 * time.Millisecond})
 	}
 	sim.dialer.ClearDegraded()
@@ -432,7 +486,7 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 	// QUIC connections whose CONNECTION_CLOSE was dropped by Rebind still reap.
 	reapDeadline := time.Now().Add(7 * time.Second)
 	for {
-		a, b := sim.exitA.srv.ActiveUDPSessions(), sim.exitB.srv.ActiveUDPSessions()
+		a, b := sim.exitA.Srv.ActiveUDPSessions(), sim.exitB.Srv.ActiveUDPSessions()
 		if a == 0 && b == 0 {
 			break
 		}

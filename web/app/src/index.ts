@@ -25,6 +25,9 @@ const MAX_DISCORD_EMBED_TOTAL = 6000;
 const MAX_DISCORD_THREAD_NAME_LENGTH = 100;
 const EMBED_TITLE = "tunn.sh mobile feedback";
 const DIAGNOSTICS_TRUNCATION_MARKER = "… (truncated — full text in diagnostics.txt)";
+// Legacy exact-string fallback for already-shipped mobile app binaries that
+// predate structured meta.dialProbeRounds.
+const LEGACY_EMPTY_DIAL_PROBE_MESSAGE = "[dial-probe] 0 node(s), 0 round(s)";
 
 const ALLOWED_IMAGE_EXT: Record<string, string> = {
   "image/png": "png",
@@ -56,6 +59,7 @@ interface FeedbackMeta {
   osVersion?: string;
   deviceModel?: string;
   diagnostics?: string;
+  dialProbeRounds?: number;
 }
 
 interface DiscordEmbedField {
@@ -138,6 +142,23 @@ function deriveThreadName(message: string, meta: FeedbackMeta): string {
   return truncateField(fallback, MAX_DISCORD_THREAD_NAME_LENGTH);
 }
 
+function isEmptyDialProbe(
+  message: string,
+  meta: FeedbackMeta,
+  screenshots: readonly { blob: Blob; ext: string }[],
+  debugLog: { blob: Blob; filename: string } | undefined,
+): boolean {
+  if (screenshots.length > 0 || debugLog !== undefined) {
+    return false;
+  }
+  if (meta.dialProbeRounds !== undefined) {
+    return meta.dialProbeRounds === 0;
+  }
+  // Legacy fallback for already-shipped app binaries that do not emit
+  // structured meta.dialProbeRounds.
+  return message === LEGACY_EMPTY_DIAL_PROBE_MESSAGE;
+}
+
 function parseMeta(raw: string): FeedbackMeta {
   if (!raw.trim()) return {};
   try {
@@ -155,6 +176,14 @@ function parseMeta(raw: string): FeedbackMeta {
     if (diagnostics && diagnostics.length > MAX_META_LENGTH) {
       diagnostics = truncateField(diagnostics, MAX_META_LENGTH);
     }
+    let dialProbeRounds: number | undefined;
+    if (
+      typeof obj.dialProbeRounds === "number" &&
+      Number.isInteger(obj.dialProbeRounds) &&
+      obj.dialProbeRounds >= 0
+    ) {
+      dialProbeRounds = obj.dialProbeRounds;
+    }
     return {
       platform: nonEmptyString(obj.platform),
       appVersion: nonEmptyString(obj.appVersion),
@@ -162,6 +191,7 @@ function parseMeta(raw: string): FeedbackMeta {
       osVersion: nonEmptyString(obj.osVersion),
       deviceModel: nonEmptyString(obj.deviceModel),
       diagnostics,
+      dialProbeRounds,
     };
   } catch {
     return {};
@@ -324,6 +354,14 @@ async function handleFeedback(request: Request, env: Env): Promise<Response> {
       { error: "message or screenshot is required" },
       400,
     );
+  }
+
+  // Drop empty 0-node/0-round dial-probe reports triggered by the Google Play
+  // Pre-launch report Robo crawler on the cloud emulator Google sdk_gphone64_arm64.
+  // Acknowledge with 200 without relaying to Discord so automated crawls do not
+  // spam #user-feedback while real reports with logs or screenshots still pass through.
+  if (isEmptyDialProbe(message, meta, screenshots, debugLog)) {
+    return feedbackJsonResponse({ ok: true }, 200);
   }
 
   const fields: DiscordEmbedField[] = [];

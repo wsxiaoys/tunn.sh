@@ -27,6 +27,9 @@ type nodeDirectory interface {
 	// holder returns the lease of node key when another edge, one with an
 	// inter-edge address, holds it; ok is false otherwise.
 	holder(key string) (l nodeLease, ok bool)
+	// holderCached is holder without a Redis GET fallback on miss while the
+	// presence view is live, avoiding Redis storms on wakeups.
+	holderCached(key string) (l nodeLease, ok bool)
 	// updateLease rewrites the shared lease of node n (its candidates
 	// changed) under its current registration, so another edge reads the new
 	// set on its next lease read without the node reconnecting. It reports
@@ -54,6 +57,13 @@ type nodeDirectory interface {
 	agentCounts(keys []string) map[string]proto.AgentCounts
 	// lastSeen returns when node key was last seen going offline, if known.
 	lastSeen(key string) (since time.Time, ok bool)
+	// setLastNote updates or clears the cached last-known note for node key.
+	setLastNote(key, note string)
+	// lastNotes batch-reads the cached last-known notes for keys in one round
+	// trip (MGET on Redis, in-memory map locally).
+	lastNotes(keys []string) map[string]string
+	// delLastNote deletes any cached last-known note for node key (e.g. on revoke).
+	delLastNote(key string)
 	// registration returns an opaque token identifying the latest known
 	// registration of key in roomID, or ("", false) when none is known.
 	registration(roomID, key string) (string, bool)
@@ -76,6 +86,7 @@ type localDirectory struct {
 	nextReg   uint64
 	agentsMap map[string]localAgents // member key → latest agent snapshot
 	seenAt    map[string]time.Time   // member key → last clean disconnect time
+	lastNote  map[string]string      // member key → last-known normalized note
 }
 
 func newLocalDirectory() *localDirectory {
@@ -84,6 +95,7 @@ func newLocalDirectory() *localDirectory {
 		regs:      map[string]uint64{},
 		agentsMap: map[string]localAgents{},
 		seenAt:    map[string]time.Time{},
+		lastNote:  map[string]string{},
 	}
 }
 
@@ -100,6 +112,11 @@ func (d *localDirectory) put(n *Node) *Node {
 	d.nextReg++
 	d.regs[n.Key] = d.nextReg
 	delete(d.seenAt, n.Key)
+	if note := n.Note(); note != "" {
+		d.lastNote[n.Key] = note
+	} else {
+		delete(d.lastNote, n.Key)
+	}
 	if old != nil {
 		delete(d.agentsMap, n.Key)
 	}
@@ -138,6 +155,37 @@ func (d *localDirectory) lastSeen(key string) (time.Time, bool) {
 	return t, ok
 }
 
+func (d *localDirectory) setLastNote(key, note string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if note != "" {
+		d.lastNote[key] = note
+	} else {
+		delete(d.lastNote, key)
+	}
+}
+
+func (d *localDirectory) lastNotes(keys []string) map[string]string {
+	if len(keys) == 0 {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make(map[string]string, len(keys))
+	for _, k := range keys {
+		if note := d.lastNote[k]; note != "" {
+			out[k] = note
+		}
+	}
+	return out
+}
+
+func (d *localDirectory) delLastNote(key string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.lastNote, key)
+}
+
 func (d *localDirectory) get(roomID, key string) *Node {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -145,11 +193,17 @@ func (d *localDirectory) get(roomID, key string) *Node {
 }
 
 // holder is always false: in one process no other edge holds a node.
-func (d *localDirectory) holder(string) (nodeLease, bool) { return nodeLease{}, false }
+func (d *localDirectory) holder(string) (nodeLease, bool)       { return nodeLease{}, false }
+func (d *localDirectory) holderCached(string) (nodeLease, bool) { return nodeLease{}, false }
 
-// updateLease is a no-op locally: in one process the node's in-memory
-// candidates are already the truth for every resolve.
-func (d *localDirectory) updateLease(*Node) bool { return true }
+// updateLease reports whether n is still the active registration for its key.
+// In one process the node's in-memory fields are already the truth for every
+// resolve, so no external lease write is needed.
+func (d *localDirectory) updateLease(n *Node) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.nodes[n.Room][n.Key] == n
+}
 
 // elsewhere is always empty: in one process no other edge holds a node.
 func (d *localDirectory) elsewhere(string) []NodeInfo { return nil }

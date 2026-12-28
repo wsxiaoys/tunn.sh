@@ -438,9 +438,21 @@ func (s *Redis) nextRoomID() string {
 // CreateRoom creates a new room with keyLine as its first device, named
 // after the key comment if there is one.
 func (s *Redis) CreateRoom(keyLine string) (Room, error) {
+	return s.CreateRoomWithName(keyLine, "")
+}
+
+// CreateRoomWithName creates a new room with keyLine as its first device.
+// When deviceName is non-empty, it is validated and used as the first device's
+// name in the same atomic transaction (Rev == 1).
+func (s *Redis) CreateRoomWithName(keyLine, deviceName string) (Room, error) {
 	key, err := NormalizeKey(keyLine)
 	if err != nil {
 		return Room{}, err
+	}
+	if deviceName != "" {
+		if err := validateName(deviceName); err != nil {
+			return Room{}, err
+		}
 	}
 	comment := KeyComment(keyLine)
 	ctx, cancel := redisCtx()
@@ -459,7 +471,7 @@ func (s *Redis) CreateRoom(keyLine string) (Room, error) {
 			} else if n > 0 {
 				return errRoomIDTaken
 			}
-			r = newRoom(id, key, comment, time.Now().UTC())
+			r = newRoom(id, key, comment, deviceName, time.Now().UTC())
 			return s.commitRoom(ctx, tx, &r, []string{key}, nil, nil)
 		}, redisKeyKey(key), redisRoomKey(id))
 		if errors.Is(err, errRoomIDTaken) {
@@ -526,7 +538,13 @@ func (s *Redis) RemoveDevice(roomID, name string) (Device, error) {
 
 // AddNode authorizes a node key in room.
 func (s *Redis) AddNode(roomID, keyLine, name string) (Node, error) {
-	in, err := prepareAddNode(keyLine, name)
+	return s.AddNodeWithOptions(roomID, keyLine, AddNodeOptions{Name: name})
+}
+
+// AddNodeWithOptions atomically authorizes a node key in room with optional
+// name and restricted flag in a single transaction.
+func (s *Redis) AddNodeWithOptions(roomID, keyLine string, opts AddNodeOptions) (Node, error) {
+	in, err := prepareAddNodeWithOptions(keyLine, opts)
 	if err != nil {
 		return Node{}, err
 	}
@@ -550,12 +568,18 @@ func (s *Redis) UpdateNode(roomID, name, newName string) (Node, error) {
 	}, redisRoomKey(roomID))
 }
 
-// SetNodeNote sets the free-text note of the node called name ("" clears it).
-func (s *Redis) SetNodeNote(roomID, name, note string) (Node, error) {
+// EditNode atomically applies any combination of rename and restricted toggle
+// to the node called name. A true no-op does not bump Room.Rev.
+func (s *Redis) EditNode(roomID, name string, opts EditNodeOptions) (EditNodeResult, error) {
+	if opts.NewName != nil && *opts.NewName != name {
+		if err := validateName(*opts.NewName); err != nil {
+			return EditNodeResult{}, err
+		}
+	}
 	ctx, cancel := redisCtx()
 	defer cancel()
-	return writeRoom(s, ctx, roomID, "", func(r *Room, _ string) (Node, roomDelta, error) {
-		return r.setNodeNote(name, note)
+	return writeRoom(s, ctx, roomID, "", func(r *Room, _ string) (EditNodeResult, roomDelta, error) {
+		return r.editNode(name, opts)
 	}, redisRoomKey(roomID))
 }
 
@@ -566,6 +590,17 @@ func (s *Redis) SetNodeRestricted(roomID, name string, restricted bool) (Node, e
 	defer cancel()
 	return writeRoom(s, ctx, roomID, "", func(r *Room, _ string) (Node, roomDelta, error) {
 		return r.setNodeRestricted(name, restricted)
+	}, redisRoomKey(roomID))
+}
+
+// SetNodeHostKey persists the node's SSH host key (authorized_keys format)
+// keyed by its normalized auth key. Re-setting the same value is a no-op that
+// does not commit or advance Room.Rev.
+func (s *Redis) SetNodeHostKey(roomID, key, hostKey string) (Node, error) {
+	ctx, cancel := redisCtx()
+	defer cancel()
+	return writeRoom(s, ctx, roomID, "", func(r *Room, _ string) (Node, roomDelta, error) {
+		return r.setNodeHostKey(key, hostKey)
 	}, redisRoomKey(roomID))
 }
 
@@ -668,6 +703,49 @@ func (s *Redis) GetPushEndpoint(fp string) (PushEndpoint, bool, error) {
 		return PushEndpoint{}, false, fmt.Errorf("push endpoint %s: %w", fp, err)
 	}
 	return ep, true, nil
+}
+
+// GetPushEndpoints batch-reads push endpoints for fps in a single Redis MGET
+// round trip. Missing or unreadable entries are omitted from the returned map.
+func (s *Redis) GetPushEndpoints(fps []string) (map[string]PushEndpoint, error) {
+	if len(fps) == 0 {
+		return nil, nil
+	}
+	rkeys := make([]string, len(fps))
+	for i, fp := range fps {
+		rkeys[i] = redisPushKey(fp)
+	}
+	ctx, cancel := redisCtx()
+	defer cancel()
+	var vals []any
+	err := readWithRetry(ctx, func(ctx context.Context) (err error) {
+		vals, err = s.c.MGet(ctx, rkeys...).Result()
+		return err
+	})
+	if err != nil {
+		return nil, unavailable(err)
+	}
+	out := make(map[string]PushEndpoint, len(fps))
+	for i, v := range vals {
+		if v == nil {
+			continue
+		}
+		var raw []byte
+		switch s := v.(type) {
+		case string:
+			raw = []byte(s)
+		case []byte:
+			raw = s
+		default:
+			continue
+		}
+		var ep PushEndpoint
+		if err := json.Unmarshal(raw, &ep); err != nil {
+			continue
+		}
+		out[fps[i]] = ep
+	}
+	return out, nil
 }
 
 // DeletePushEndpoint removes the push endpoint and any in-flight live-start

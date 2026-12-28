@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
@@ -109,52 +107,4 @@ void main() {
     });
   });
 
-  group('TunnTransientBanner', () {
-    testWidgets('auto-hides when a modal bottom sheet covers the route', (
-      tester,
-    ) async {
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Builder(
-            builder: (context) => Scaffold(
-              body: Column(
-                children: [
-                  const TunnTransientBanner(
-                    child: Text('Background banner'),
-                  ),
-                  TextButton(
-                    onPressed: () {
-                      unawaited(
-                        showModalBottomSheet<void>(
-                          context: context,
-                          builder: (_) => const SizedBox(
-                            height: 200,
-                            child: Center(child: Text('Foreground sheet')),
-                          ),
-                        ),
-                      );
-                    },
-                    child: const Text('Open sheet'),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      );
-
-      expect(find.text('Background banner'), findsOneWidget);
-
-      await tester.tap(find.text('Open sheet'));
-      await tester.pumpAndSettle();
-
-      expect(find.text('Foreground sheet'), findsOneWidget);
-      expect(find.text('Background banner'), findsNothing);
-
-      Navigator.of(tester.element(find.text('Foreground sheet'))).pop();
-      await tester.pumpAndSettle();
-
-      expect(find.text('Background banner'), findsOneWidget);
-    });
-  });
 }

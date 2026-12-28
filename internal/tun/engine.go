@@ -53,6 +53,8 @@ type Engine struct {
 	tcpSem         chan struct{}
 	udpSem         chan struct{}
 	dnsSem         chan struct{}
+	localDNSSem    chan struct{}
+	dnsTCPSem      chan struct{}
 	tcpCopyBufPool sync.Pool
 
 	udpMu             sync.Mutex
@@ -133,6 +135,8 @@ func Start(cfg Config) (*Engine, error) {
 		tcpSem:       make(chan struct{}, cfg.MaxInFlightTCP),
 		udpSem:       make(chan struct{}, cfg.MaxInFlightUDP),
 		dnsSem:       make(chan struct{}, defaultMaxInFlightDNS),
+		localDNSSem:  make(chan struct{}, defaultMaxInFlightLocalDNS),
+		dnsTCPSem:    make(chan struct{}, defaultMaxInFlightDNSTCP),
 		tcpCopyBufPool: sync.Pool{
 			New: func() any {
 				b := make([]byte, copyBufSize)
@@ -145,15 +149,19 @@ func Start(cfg Config) (*Engine, error) {
 		cancel:            cancel,
 	}
 	e.dns = &dnsHandler{
-		router:      e.router,
-		fakeIPs:     fakeIPs,
-		realIPs:     realIPs,
-		upstreamDNS: cfg.UpstreamDNS,
-		protectFD:   cfg.ProtectFD,
-		exitActive:  e.exitActive,
-		queries:     &e.dnsQueries,
-		fakeAllocs:  &e.fakeAllocs,
-		logf:        e.logf,
+		router:          e.router,
+		fakeIPs:         fakeIPs,
+		realIPs:         realIPs,
+		upstreamDNS:     cfg.UpstreamDNS,
+		upstreamDNSList: append([]string(nil), cfg.UpstreamDNSServers...),
+		dnsAddr:         cfg.DNSAddr,
+		localAddr:       cfg.LocalAddr,
+		upstreamSem:     e.dnsSem,
+		protectFD:       cfg.ProtectFD,
+		exitActive:      e.exitActive,
+		queries:         &e.dnsQueries,
+		fakeAllocs:      &e.fakeAllocs,
+		logf:            e.logf,
 	}
 
 	linkEP := newTUNLinkEndpoint(dev, cfg.MTU, &e.rxBytes, &e.txBytes)
@@ -272,15 +280,29 @@ func (e *Engine) DirectResolver() *net.Resolver {
 	return &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			addr := e.dns.effectiveUpstreamDNS()
 			if strings.HasPrefix(network, "tcp") {
-				return dialDirectTCP(ctx, addr, e.cfg.ProtectFD)
+				servers := e.dns.effectiveUpstreamDNSServers()
+				dialFn := e.dns.dialDirectTCPFn
+				if dialFn == nil {
+					dialFn = dialDirectTCP
+				}
+				var lastErr error
+				for _, addr := range servers {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					c, err := dialFn(ctx, addr, e.cfg.ProtectFD)
+					if err == nil {
+						return c, nil
+					}
+					lastErr = err
+				}
+				if lastErr == nil {
+					lastErr = errors.New("tun: no upstream DNS servers configured")
+				}
+				return nil, lastErr
 			}
-			d := net.Dialer{
-				Timeout: dnsUpstreamWait,
-				Control: ProtectControl(e.cfg.ProtectFD),
-			}
-			return d.DialContext(ctx, "udp", addr)
+			return newDirectDNSUDPConn(ctx, e.dns), nil
 		},
 	}
 }
@@ -502,12 +524,42 @@ func (e *Engine) Close() error {
 		}
 		if e.stack != nil {
 			e.stack.Close()
-			e.stack.Wait()
 		}
-		if e.linkEP != nil {
-			e.linkEP.Wait()
+
+		// A serveTCP goroutine that finished dialing just before e.cancel()
+		// may register a handshake endpoint in CreateEndpoint after
+		// stack.Close() snapshots RegisteredEndpoints. Run the entire wait
+		// chain in a goroutine and periodically abort any late-registered
+		// endpoints during stack.Wait/linkEP.Wait/wg.Wait until teardown exits.
+		teardownDone := make(chan struct{})
+		go func() {
+			if e.stack != nil {
+				e.stack.Wait()
+			}
+			if e.linkEP != nil {
+				e.linkEP.Wait()
+			}
+			e.wg.Wait()
+			close(teardownDone)
+		}()
+
+		if e.stack == nil {
+			<-teardownDone
+		} else {
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+		waitLoop:
+			for {
+				select {
+				case <-teardownDone:
+					break waitLoop
+				case <-ticker.C:
+					for _, ep := range e.stack.RegisteredEndpoints() {
+						ep.Abort()
+					}
+				}
+			}
 		}
-		e.wg.Wait()
 		e.logf("stopped")
 	})
 	return nil

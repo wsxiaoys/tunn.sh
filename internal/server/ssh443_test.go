@@ -101,13 +101,13 @@ func TestSSH443PreservesClientIP(t *testing.T) {
 
 	// A caller at wantIP (203.0.113.77) must rank ws-node first due to shared
 	// PublicIP affinity — proving sess.RemoteAddr() preserved wantIP, not 127.0.0.1.
-	picked := s.Mesh.PickRelays(room.ID, adminKey, targetNodeKey, wantIP, nil, 2)
+	picked := s.Mesh.PickRelays(room.ID, adminKey, targetNodeKey, wantIP, nil, 2, nil)
 	if len(picked) == 0 || picked[0].Name != "ws-node" {
 		t.Fatalf("PickRelays(callerIP=%s) = %+v, want ws-node first (co-located PublicIP)", wantIP, picked)
 	}
 
 	// Contrast: a caller at 198.51.100.1 ranks remote-node first.
-	pickedOther := s.Mesh.PickRelays(room.ID, adminKey, targetNodeKey, "198.51.100.1", nil, 2)
+	pickedOther := s.Mesh.PickRelays(room.ID, adminKey, targetNodeKey, "198.51.100.1", nil, 2, nil)
 	if len(pickedOther) == 0 || pickedOther[0].Name != "remote-node" {
 		t.Fatalf("PickRelays(callerIP=198.51.100.1) = %+v, want remote-node first", pickedOther)
 	}

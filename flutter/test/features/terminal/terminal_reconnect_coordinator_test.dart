@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_reconnect_coordinator.dart';
@@ -188,6 +190,106 @@ void main() {
       expect(prepared, isTrue);
       expect(connectCalls, 1);
       expect(status, TerminalConnectionStatus.connected);
+    },
+  );
+
+  test(
+    'handleResumeHardTimeout tears down, resets relay, and runs one fresh connect on success',
+    () async {
+      var status = TerminalConnectionStatus.connected;
+      final events = <String>[];
+      final coordinator = TerminalReconnectCoordinator(
+        initialDelay: const Duration(milliseconds: 10),
+        maxDelay: const Duration(milliseconds: 20),
+        maxAttempts: 3,
+        getStatus: () => status,
+        isSessionAlive: () => true,
+        closeSessionForReconnect: () async {
+          events.add('close');
+          status = TerminalConnectionStatus.disconnected;
+        },
+        markReconnectDisconnected: () =>
+            status = TerminalConnectionStatus.disconnected,
+        connect: () async {
+          events.add('connect');
+          status = TerminalConnectionStatus.connected;
+        },
+        writeTerminal: (_) {},
+        onNotifyListeners: () {},
+        onAppPaused: () {},
+        onResumeAliveSession: ({required bool isActive}) {},
+        onPrepareResumeReconnect: () {},
+        resetRelay: () async {
+          events.add('resetRelay');
+        },
+      );
+      addTearDown(coordinator.dispose);
+
+      await coordinator.handleResumeHardTimeout();
+      expect(events, ['close', 'resetRelay', 'connect']);
+      expect(status, TerminalConnectionStatus.connected);
+      expect(coordinator.isReconnecting, isFalse);
+      expect(coordinator.reconnectAttempt, 0);
+    },
+  );
+
+  test(
+    'handleResumeHardTimeout settles directly in failed without backoff loop and notifies after isReconnecting clears',
+    () {
+      fakeAsync((async) {
+        var status = TerminalConnectionStatus.connected;
+        var connectCalls = 0;
+        var resetRelayCalls = 0;
+        final observedWhileNotified = <(TerminalConnectionStatus, bool)>[];
+
+        late final TerminalReconnectCoordinator coordinator;
+        coordinator = TerminalReconnectCoordinator(
+          initialDelay: const Duration(milliseconds: 10),
+          maxDelay: const Duration(milliseconds: 20),
+          maxAttempts: 6,
+          getStatus: () => status,
+          isSessionAlive: () => true,
+          closeSessionForReconnect: () async {
+            status = TerminalConnectionStatus.disconnected;
+          },
+          markReconnectDisconnected: () =>
+              status = TerminalConnectionStatus.disconnected,
+          connect: () async {
+            connectCalls += 1;
+            status = TerminalConnectionStatus.failed;
+          },
+          writeTerminal: (_) {},
+          onNotifyListeners: () {
+            observedWhileNotified.add((status, coordinator.isReconnecting));
+          },
+          onAppPaused: () {},
+          onResumeAliveSession: ({required bool isActive}) {},
+          onPrepareResumeReconnect: () {},
+          resetRelay: () async => resetRelayCalls += 1,
+        );
+
+        try {
+          unawaited(coordinator.handleResumeHardTimeout());
+          async.flushMicrotasks();
+
+          expect(resetRelayCalls, 1);
+          expect(connectCalls, 1);
+          expect(status, TerminalConnectionStatus.failed);
+          expect(coordinator.isReconnecting, isFalse);
+          expect(coordinator.reconnectAttempt, 0);
+          expect(
+            observedWhileNotified,
+            contains((TerminalConnectionStatus.failed, false)),
+          );
+
+          // Advancing well past backoff delays must not trigger extra attempts.
+          async.elapse(const Duration(seconds: 60));
+          expect(connectCalls, 1);
+          expect(coordinator.isReconnecting, isFalse);
+        } finally {
+          coordinator.dispose();
+        }
+      });
     },
   );
 }

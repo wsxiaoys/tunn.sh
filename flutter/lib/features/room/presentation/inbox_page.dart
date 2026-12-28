@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/domain/agent_display.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
@@ -111,10 +112,6 @@ class _InboxPageState extends State<InboxPage> {
                   networkSubtitle: widget.actions.networkSubtitle,
                   onSendFeedback: widget.actions.onSendFeedback,
                   onDisconnect: widget.actions.onDisconnect,
-                  activeWebTabCount: widget.actions.activeWebTabCount,
-                  onOpenWebHub: widget.actions.onOpenWebHub,
-                  webHubButtonKey: const ValueKey('inbox-appbar-web-hub'),
-                  webHubBadgeKey: const ValueKey('inbox-web-hub-badge'),
                   bodyOwnsInitialLoading: true,
                 ),
             ],
@@ -878,6 +875,15 @@ class _PushDeniedHintBanner extends StatelessWidget {
   final VoidCallback? onOpenSettings;
   final VoidCallback? onDismiss;
 
+  String _deniedMessage() => switch (defaultTargetPlatform) {
+    TargetPlatform.iOS => 'Alerts are off in iOS Settings.',
+    TargetPlatform.android => 'Alerts are off in Android Settings.',
+    TargetPlatform.macOS ||
+    TargetPlatform.linux ||
+    TargetPlatform.windows ||
+    TargetPlatform.fuchsia => 'Alerts are off in System Settings.',
+  };
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -903,7 +909,7 @@ class _PushDeniedHintBanner extends StatelessWidget {
           const SizedBox(width: TunnSpace.sm),
           Expanded(
             child: Text(
-              'Alerts are off in iOS Settings.',
+              _deniedMessage(),
               style: theme.textTheme.bodySmall?.copyWith(
                 color: scheme.onSurfaceVariant,
               ),

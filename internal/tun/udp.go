@@ -89,6 +89,7 @@ type exitUDPSession struct {
 
 	fakeMu            sync.Mutex
 	domainToFake      map[string]netip.Addr
+	fakeToDomain      map[netip.Addr]string
 	pendingFakeByPort map[uint16][]netip.Addr
 	fakeBound         map[netip.AddrPort]struct{}
 	realSent          map[netip.AddrPort]struct{}
@@ -104,7 +105,12 @@ func (s *exitUDPSession) recordOutbound(pkt udpOutboundPkt) {
 	defer s.fakeMu.Unlock()
 
 	if pkt.isFakeIP {
-		setBoundedMap(s.domainToFake, normalizeDomain(pkt.target), pkt.dstIP, udpSessionMaxMapEntries)
+		dom := normalizeDomain(pkt.target)
+		setBoundedMap(s.domainToFake, dom, pkt.dstIP, udpSessionMaxMapEntries)
+		if s.fakeToDomain == nil {
+			s.fakeToDomain = make(map[netip.Addr]string)
+		}
+		setBoundedMap(s.fakeToDomain, pkt.dstIP, dom, udpSessionMaxMapEntries)
 		fakeAP := netip.AddrPortFrom(pkt.dstIP, pkt.dstPort)
 		if _, bound := s.fakeBound[fakeAP]; !bound {
 			q := s.pendingFakeByPort[pkt.dstPort]
@@ -155,6 +161,10 @@ func (s *exitUDPSession) removePendingFakeLocked(port uint16, fakeIP netip.Addr)
 }
 
 func (s *exitUDPSession) resolveReplySource(srcTarget exit.TargetAddr) (netip.Addr, uint16, bool) {
+	return s.resolveReplySourceWithLookup(srcTarget, nil)
+}
+
+func (s *exitUDPSession) resolveReplySourceWithLookup(srcTarget exit.TargetAddr, lookupFakeDomain func(netip.Addr) (string, bool)) (netip.Addr, uint16, bool) {
 	s.fakeMu.Lock()
 	defer s.fakeMu.Unlock()
 
@@ -180,7 +190,20 @@ func (s *exitUDPSession) resolveReplySource(srcTarget exit.TargetAddr) (netip.Ad
 	ap := netip.AddrPortFrom(ip, srcTarget.Port)
 
 	if fakeIP, ok := s.realToFake[ap]; ok {
-		return fakeIP, srcTarget.Port, true
+		stale := false
+		if lookupFakeDomain != nil {
+			if origDom, hasOrig := s.fakeToDomain[fakeIP]; hasOrig {
+				curDom, present := lookupFakeDomain(fakeIP)
+				if !present || curDom != origDom {
+					stale = true
+				}
+			}
+		}
+		if !stale {
+			return fakeIP, srcTarget.Port, true
+		}
+		delete(s.realToFake, ap)
+		delete(s.fakeBound, netip.AddrPortFrom(fakeIP, srcTarget.Port))
 	}
 	if _, wasReal := s.realSent[ap]; wasReal {
 		return ip, srcTarget.Port, true
@@ -263,8 +286,31 @@ func (e *Engine) handleUDPPacket(id stack.TransportEndpointID, pkt *stack.Packet
 	}
 
 	// Intercept UDP/53 targeting the virtual DNS IP directly (exempt from udpSem
-	// and NAT session tables, bounded by dedicated dnsSem).
+	// and NAT session tables). Instant in-memory Fake-IP (ActionExit/ActionNode)
+	// responses never consume upstream dnsSem slots so stalled ActionDirect
+	// upstreams cannot starve local DNS.
 	if dstIP == e.cfg.DNSAddr && dstPort == 53 {
+		resp, direct, handled, err := e.dns.handleLocal(payload)
+		if handled {
+			if err != nil || len(resp) == 0 {
+				return true
+			}
+			select {
+			case e.localDNSSem <- struct{}{}:
+			default:
+				return true
+			}
+			if !e.tryAddWorker() {
+				<-e.localDNSSem
+				return true
+			}
+			go func() {
+				defer e.wg.Done()
+				defer func() { <-e.localDNSSem }()
+				_ = e.writeUDPReply(e.cfg.DNSAddr, 53, srcIP, srcPort, resp)
+			}()
+			return true
+		}
 		select {
 		case e.dnsSem <- struct{}{}:
 		default:
@@ -277,7 +323,7 @@ func (e *Engine) handleUDPPacket(id stack.TransportEndpointID, pkt *stack.Packet
 		go func() {
 			defer e.wg.Done()
 			defer func() { <-e.dnsSem }()
-			resp, err := e.dns.HandleQuery(e.ctx, payload, false)
+			resp, err := e.dns.handleDirect(e.ctx, direct, payload, false)
 			if err != nil || len(resp) == 0 {
 				return
 			}
@@ -574,6 +620,7 @@ func (e *Engine) dispatchUDPExit(srcIP netip.Addr, srcPort uint16, pkt udpOutbou
 		key:               key,
 		sendCh:            make(chan udpOutboundPkt, udpSessionSendQueueSize),
 		domainToFake:      make(map[string]netip.Addr),
+		fakeToDomain:      make(map[netip.Addr]string),
 		pendingFakeByPort: make(map[uint16][]netip.Addr),
 		fakeBound:         make(map[netip.AddrPort]struct{}),
 		realSent:          make(map[netip.AddrPort]struct{}),
@@ -688,6 +735,13 @@ func (e *Engine) runExitUDPSession(sess *exitUDPSession) {
 				sess.recordOutbound(pkt)
 
 				if err := udpSess.SendTarget(targetAddr, pkt.payload); err != nil {
+					// Drop oversized UDP datagrams (e.g. QUIC DPLPMTUD probes
+					// exceeding the exit path's fragmented datagram cap) without
+					// tearing down the exit UDP NAT session, matching
+					// runDirectUDPSession's EMSGSIZE handling.
+					if errors.Is(err, exit.ErrDatagramTooLarge) {
+						continue
+					}
 					return
 				}
 			}
@@ -704,7 +758,7 @@ func (e *Engine) runExitUDPSession(sess *exitUDPSession) {
 				return
 			}
 			sess.touch()
-			replyIP, replyPort, ok := sess.resolveReplySource(srcTarget)
+			replyIP, replyPort, ok := sess.resolveReplySourceWithLookup(srcTarget, e.dns.fakeIPs.LookupIP)
 			if !ok {
 				continue
 			}

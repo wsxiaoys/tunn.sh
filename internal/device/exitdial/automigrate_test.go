@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -284,11 +285,47 @@ func TestAutoMigrateOnConnectedSkipsNonDirectAndNilConn(t *testing.T) {
 	ecRelay, _ := startLoopbackExitConnAndSession(t, "relay")
 	ecEmpty, _ := startLoopbackExitConnAndSession(t, "")
 
+	// Peer-relay ExitConn subscribes to RoamCh with EnablePortHop=false and CloseOnRoamFail=true.
+	{
+		var (
+			prSub      atomic.Bool
+			prCfg      dial.ExitMigrateConfig
+			prReleased atomic.Bool
+		)
+		roamCh := make(chan link.NetChange, 1)
+		release := AutoMigrateOnConnected(AutoMigrateOptions{
+			Target: "exit-node",
+			SubscribeRoam: func(context.Context) (<-chan link.NetChange, func()) {
+				prSub.Store(true)
+				return roamCh, func() { prReleased.Store(true) }
+			},
+			Configure: func(mcfg *dial.ExitMigrateConfig) {
+				prCfg = *mcfg
+				mcfg.RoamCh = nil
+			},
+		})(ecPeerRelay, sess)
+		if !prSub.Load() {
+			t.Fatal("peer-relay: expected SubscribeRoam to be called")
+		}
+		if release == nil {
+			t.Fatal("peer-relay: expected non-nil release func")
+		}
+		if prCfg.EnablePortHop {
+			t.Fatal("peer-relay: EnablePortHop must be false")
+		}
+		if !prCfg.CloseOnRoamFail || prCfg.RoamCh != roamCh {
+			t.Fatalf("peer-relay: CloseOnRoamFail=%v RoamCh=%v, want true and roamCh", prCfg.CloseOnRoamFail, prCfg.RoamCh)
+		}
+		release()
+		if !prReleased.Load() {
+			t.Fatal("peer-relay: release did not invoke SubscribeRoam release")
+		}
+	}
+
 	cases := []struct {
 		name string
 		ec   *dial.ExitConn
 	}{
-		{name: "peer-relay", ec: ecPeerRelay},
 		{name: "relay", ec: ecRelay},
 		{name: "empty-pathkind", ec: ecEmpty},
 		{name: "nil-exitconn", ec: nil},
@@ -317,5 +354,113 @@ func TestAutoMigrateOnConnectedSkipsNonDirectAndNilConn(t *testing.T) {
 				t.Fatalf("%s: Configure must not be called", tc.name)
 			}
 		})
+	}
+}
+
+type closableTestExitSession struct {
+	closedCh chan struct{}
+	once     sync.Once
+}
+
+func (s *closableTestExitSession) DialTCP(context.Context, string, uint16) (net.Conn, error) {
+	c1, c2 := net.Pipe()
+	_ = c2.Close()
+	return c1, nil
+}
+func (s *closableTestExitSession) OpenUDPSession() (exit.ExitUDPSession, error) {
+	return nil, errors.New("unsupported")
+}
+func (s *closableTestExitSession) Close() error {
+	s.once.Do(func() { close(s.closedCh) })
+	return nil
+}
+func (s *closableTestExitSession) Closed() <-chan struct{} { return s.closedCh }
+
+func TestAutoMigrateOnFailedClearsSharedExitClientDegradedRelays(t *testing.T) {
+	ec, sess := startLoopbackExitConnAndSession(t, "direct-wan")
+
+	degradedRelays := NewDegradedRelayTracker(time.Minute)
+	var captured dial.ExitMigrateConfig
+	onConnected := AutoMigrateOnConnected(AutoMigrateOptions{
+		Target:         "home-exit",
+		DegradedRelays: degradedRelays,
+		Configure: func(mcfg *dial.ExitMigrateConfig) {
+			captured = *mcfg
+			mcfg.EnablePortHop = false
+			mcfg.RoamCh = nil
+		},
+	})
+	_ = onConnected(ec, sess)
+
+	var (
+		mu       sync.Mutex
+		excludes [][]string
+		sess1    = &closableTestExitSession{closedCh: make(chan struct{})}
+		dialNum  atomic.Int32
+	)
+	exitClient := exit.NewClient(exit.ClientConfig{
+		DegradedRelays: degradedRelays,
+		Dial: func(ctx context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+			mu.Lock()
+			excludes = append(excludes, exit.ExcludePeerRelaysFromContext(ctx))
+			mu.Unlock()
+			if dialNum.Add(1) == 1 {
+				return exit.DialResult{
+					Session:   sess1,
+					PathKind:  "peer-relay",
+					RelayName: "AMP-1",
+				}, nil
+			}
+			return exit.DialResult{
+				Session:   &closableTestExitSession{closedCh: make(chan struct{})},
+				PathKind:  "peer-relay",
+				RelayName: "amp-2",
+			}, nil
+		},
+	})
+	defer exitClient.Close()
+
+	if _, err := exitClient.Select(context.Background(), exit.ExitNode{Name: "home-exit"}); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+
+	// Trigger peer-relay unexpected close so exit.Client marks AMP-1 degraded.
+	_ = sess1.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if got := degradedRelays.Excluded("home-exit.tunn"); len(got) == 1 && got[0] == "amp-1" && exitClient.Status() == exit.StatusIdle {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for amp-1 degraded mark; excluded=%v status=%s", degradedRelays.Excluded("home-exit.tunn"), exitClient.Status())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Before roam failure, a redial sees ["amp-1"] excluded.
+	if _, err := exitClient.Select(context.Background(), exit.ExitNode{Name: "home-exit"}); err != nil {
+		t.Fatalf("second Select: %v", err)
+	}
+	mu.Lock()
+	beforeOnFailed := append([]string(nil), excludes[1]...)
+	mu.Unlock()
+	if strings.Join(beforeOnFailed, ",") != "amp-1" {
+		t.Fatalf("dial before OnFailed ExcludePeerRelays = %v, want [amp-1]", beforeOnFailed)
+	}
+
+	// automigrate.OnFailed clears the shared ledger; the very next exit.Client
+	// dial must NOT carry stale ["amp-1"] exclusions.
+	captured.OnFailed(errors.New("roam probe timed out"))
+	if got := degradedRelays.Excluded("home-exit"); len(got) != 0 {
+		t.Fatalf("Excluded after OnFailed = %v, want empty", got)
+	}
+	if _, err := exitClient.Select(context.Background(), exit.ExitNode{Name: "home-exit"}); err != nil {
+		t.Fatalf("third Select after OnFailed: %v", err)
+	}
+	mu.Lock()
+	afterOnFailed := append([]string(nil), excludes[2]...)
+	mu.Unlock()
+	if len(afterOnFailed) != 0 {
+		t.Fatalf("dial after OnFailed ExcludePeerRelays = %v, want empty (stale ledger left behind)", afterOnFailed)
 	}
 }

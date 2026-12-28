@@ -265,16 +265,26 @@ func (p *NodePool) DialNode(ctx context.Context, node, port string) (net.Conn, e
 
 	// Fast path: reuse an already-pooled SSH client concurrently.
 	if cl := ns.current(); cl != nil {
-		if conn, err := p.dialChannel(ctx, cl, port, timeout); err == nil {
+		conn, err := p.dialChannel(ctx, cl, port, timeout)
+		if err == nil {
 			return conn, nil
+		}
+		if !isChannelTransportError(ctx, err) {
+			return nil, &NodeError{Kind: NodeErrChannel, Node: ns.entry.Name, Port: port, Err: err}
 		}
 		ns.drop(cl)
 	}
 
 	// Slow path: serialize per-node SSH dials without holding ns.mu across
 	// network I/O, so Reset/Close/UpdateNodes can cancel in-flight dials
-	// immediately.
+	// immediately. The shared dial context is derived from the node generation
+	// lifecycle context (ns.genCtx) + timeout rather than the triggering
+	// caller's ctx, so one caller cancelling a speculative request never aborts
+	// the shared P2P+SSH dial for concurrent waiters.
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, &NodeError{Kind: NodeErrDial, Node: ns.entry.Name, Err: err}
+		}
 		ns.mu.Lock()
 		if ns.closed {
 			ns.mu.Unlock()
@@ -290,14 +300,36 @@ func (p *NodePool) DialNode(ctx context.Context, node, port string) (net.Conn, e
 			if err == nil {
 				return conn, nil
 			}
-			ns.drop(cl)
+			if isChannelTransportError(ctx, err) {
+				ns.drop(cl)
+			}
 			return nil, &NodeError{Kind: NodeErrChannel, Node: ns.entry.Name, Port: port, Err: err}
 		}
 		if ns.dialing {
-			done := ns.dialDone
+			attempt := ns.dialAttempt
 			ns.mu.Unlock()
 			select {
-			case <-done:
+			case <-attempt.done:
+				if attempt.replaced {
+					return nil, &NodeError{
+						Kind: NodeErrReplaced,
+						Node: ns.entry.Name,
+						Err:  errors.New("node reset or replaced during dial"),
+					}
+				}
+				if attempt.err != nil {
+					ns.mu.Lock()
+					closed := ns.closed
+					ns.mu.Unlock()
+					if closed {
+						return nil, &NodeError{
+							Kind: NodeErrReplaced,
+							Node: ns.entry.Name,
+							Err:  errors.New("node reset or replaced during dial"),
+						}
+					}
+					return nil, &NodeError{Kind: NodeErrDial, Node: ns.entry.Name, Err: attempt.err}
+				}
 				continue
 			case <-ctx.Done():
 				return nil, &NodeError{Kind: NodeErrDial, Node: ns.entry.Name, Err: ctx.Err()}
@@ -306,58 +338,68 @@ func (p *NodePool) DialNode(ctx context.Context, node, port string) (net.Conn, e
 
 		// We are the single in-flight dialer for this node.
 		gen := ns.gen
-		dctx, cancel := context.WithTimeout(ctx, timeout)
-		done := make(chan struct{})
+		genCtx := ns.genCtx
+		dctx, cancel := context.WithTimeout(genCtx, timeout)
+		attempt := &nodeDialAttempt{done: make(chan struct{})}
 		ns.dialing = true
-		ns.dialDone = done
+		ns.dialAttempt = attempt
 		ns.dialCancel = cancel
 		ns.mu.Unlock()
 
-		cl, release, err := p.dialer.Dial(dctx, ns.entry.Name, ns.pub)
-		cancel()
+		go func() {
+			defer cancel()
+			cl, release, err := p.dialer.Dial(dctx, ns.entry.Name, ns.pub)
+			if err != nil {
+				ns.mu.Lock()
+				attempt.err = err
+				ns.dialing = false
+				ns.dialCancel = nil
+				ns.dialAttempt = nil
+				close(attempt.done)
+				ns.mu.Unlock()
+				return
+			}
 
-		if err != nil {
+			stale := !p.isCurrent(key, ns)
 			ns.mu.Lock()
+			if stale || ns.closed || ns.gen != gen {
+				attempt.replaced = true
+				ns.dialing = false
+				ns.dialCancel = nil
+				ns.dialAttempt = nil
+				ns.mu.Unlock()
+				_ = cl.Close()
+				if release != nil {
+					release()
+				}
+				close(attempt.done)
+				return
+			}
+			ns.client = cl
+			ns.release = release
 			ns.dialing = false
 			ns.dialCancel = nil
-			close(done)
-			ns.dialDone = nil
+			ns.dialAttempt = nil
+			close(attempt.done)
 			ns.mu.Unlock()
-			return nil, &NodeError{Kind: NodeErrDial, Node: ns.entry.Name, Err: err}
-		}
+		}()
 
-		stale := !p.isCurrent(key, ns)
-		ns.mu.Lock()
-		if stale || ns.closed || ns.gen != gen {
-			ns.dialing = false
-			ns.dialCancel = nil
-			close(done)
-			ns.dialDone = nil
-			ns.mu.Unlock()
-			_ = cl.Close()
-			if release != nil {
-				release()
+		select {
+		case <-attempt.done:
+			if attempt.replaced {
+				return nil, &NodeError{
+					Kind: NodeErrReplaced,
+					Node: ns.entry.Name,
+					Err:  errors.New("node reset or replaced during dial"),
+				}
 			}
-			return nil, &NodeError{
-				Kind: NodeErrReplaced,
-				Node: ns.entry.Name,
-				Err:  errors.New("node reset or replaced during dial"),
+			if attempt.err != nil {
+				return nil, &NodeError{Kind: NodeErrDial, Node: ns.entry.Name, Err: attempt.err}
 			}
+			continue
+		case <-ctx.Done():
+			return nil, &NodeError{Kind: NodeErrDial, Node: ns.entry.Name, Err: ctx.Err()}
 		}
-		ns.client = cl
-		ns.release = release
-		ns.dialing = false
-		ns.dialCancel = nil
-		close(done)
-		ns.dialDone = nil
-		ns.mu.Unlock()
-
-		conn, err := p.dialChannel(ctx, cl, port, timeout)
-		if err != nil {
-			ns.drop(cl)
-			return nil, &NodeError{Kind: NodeErrChannel, Node: ns.entry.Name, Port: port, Err: err}
-		}
-		return conn, nil
 	}
 }
 
@@ -414,21 +456,46 @@ func (p *NodePool) dialRaw(ctx context.Context, key string, ns *nodeState, rawDi
 	return conn, nil
 }
 
+// isChannelTransportError reports whether an error from opening a direct-tcpip
+// channel indicates a dead or wedged underlying SSH transport (which warrants
+// dropping the pooled *ssh.Client), rather than a remote channel refusal
+// (*ssh.OpenChannelError, proving the SSH transport is alive) or caller
+// context cancellation.
+func isChannelTransportError(callerCtx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	var openErr *ssh.OpenChannelError
+	if errors.As(err, &openErr) {
+		return false
+	}
+	if callerCtx.Err() != nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	return true
+}
+
+type nodeDialAttempt struct {
+	done     chan struct{}
+	replaced bool
+	err      error
+}
+
 type nodeState struct {
 	entry   NodeEntry
 	hostKey string
 	pub     ssh.PublicKey
 
-	mu         sync.Mutex
-	client     *ssh.Client
-	release    func()
-	gen        uint64
-	genCtx     context.Context
-	genCancel  context.CancelFunc
-	closed     bool
-	dialing    bool
-	dialDone   chan struct{}
-	dialCancel context.CancelFunc
+	mu          sync.Mutex
+	client      *ssh.Client
+	release     func()
+	gen         uint64
+	genCtx      context.Context
+	genCancel   context.CancelFunc
+	closed      bool
+	dialing     bool
+	dialAttempt *nodeDialAttempt
+	dialCancel  context.CancelFunc
 }
 
 func newNodeState(e NodeEntry) *nodeState {

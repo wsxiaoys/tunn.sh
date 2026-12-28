@@ -81,7 +81,7 @@ type spliceHarness struct {
 // an admin and node gpu, and connects gpu to B.
 func newSpliceHarness(t *testing.T) *spliceHarness {
 	t.Helper()
-	h := &spliceHarness{t: t, dir: t.TempDir(), mr: miniredis.RunT(t)}
+	h := &spliceHarness{t: t, dir: shortTempDir(t, 32), mr: miniredis.RunT(t)}
 	redisURL := "redis://" + h.mr.Addr()
 	for i := range h.ssh {
 		h.ssh[i] = freePort(t)
@@ -227,12 +227,17 @@ Host *
 func (h *spliceHarness) connectNode() {
 	h.t.Helper()
 	log := &syncBuf{}
+	stateDir := filepath.Join(h.dir, "cache-gpu")
+	dataDir := filepath.Join(h.dir, "data-gpu")
+	seedPanelPort(h.t, dataDir)
+	stopTail := tailDaemonLog(h.t, stateDir, log)
 	cmd := exec.Command("sh", "-c", fmt.Sprintf("ssh -F %s tunnsrv connect --foreground | sh", h.gpuCfg))
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+h.gpuCfg,
-		"TUNN_CACHE="+filepath.Join(h.dir, "cache-gpu"),
-		"TUNN_STATE="+filepath.Join(h.dir, "cache-gpu"),
-		"TUNN_DATA="+filepath.Join(h.dir, "data-gpu"),
+		"TUNN_CACHE="+stateDir,
+		"TUNN_STATE="+stateDir,
+		"TUNN_DATA="+dataDir,
+		"TUNN_CONFIG="+filepath.Join(h.dir, "home-gpu", ".config", "tunn.sh"),
 		"HOME="+filepath.Join(h.dir, "home-gpu"))
 	cmd.Stdout, cmd.Stderr = log, log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -243,6 +248,7 @@ func (h *spliceHarness) connectNode() {
 	h.t.Cleanup(func() {
 		syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 		cmd.Wait()
+		stopTail()
 		if h.t.Failed() {
 			h.t.Logf("node log:\n%s", log)
 		}
@@ -1006,7 +1012,7 @@ func memberKey(t *testing.T) string {
 // accepted, the node's banner) is what the holding edge relayed.
 func probeSplice(t *testing.T, pool *interedge.Pool, addr string, o interedge.Open) (result string, relayed []byte) {
 	t.Helper()
-	sess, err := pool.Session(addr)
+	sess, err := pool.Session(context.Background(), addr)
 	if err != nil {
 		t.Fatal(err)
 	}

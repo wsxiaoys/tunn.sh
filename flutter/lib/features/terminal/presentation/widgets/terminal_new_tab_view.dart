@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:tunn_app/core/presentation/agent_harness_icon.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
+import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
 /// The in-sheet New tab configurator view.
@@ -35,6 +35,10 @@ Key terminalNewTabRecentDirKey(String path) =>
 /// Primary submit button in the New tab view.
 const terminalNewTabSubmitKey = Key('terminalNewTabSubmit');
 
+/// Optional target workspace/session badge shown in the New tab header for
+/// multi-session / multi-workspace muxers.
+const terminalNewTabWorkspaceBadgeKey = Key('terminalNewTabWorkspaceBadge');
+
 /// One choice of the new-tab launch chips: the wire [harness] value (`claude` /
 /// `codex` / `opencode` / `pi` / `antigravity`) and its display [label].
 class TerminalHarnessChoice {
@@ -44,37 +48,30 @@ class TerminalHarnessChoice {
   final String label;
 }
 
-/// The coding agents a new tab can start. Claude leads the list so it is the
-/// default when the node reports no agent in any tab; the rest follow
-/// alphabetical by label. The wire values are the node's fixed launch list.
-const terminalNewTabHarnesses = <TerminalHarnessChoice>[
-  TerminalHarnessChoice('claude', 'Claude Code'),
-  TerminalHarnessChoice('antigravity', 'Antigravity'),
-  TerminalHarnessChoice('codex', 'Codex'),
-  TerminalHarnessChoice('opencode', 'OpenCode'),
-  TerminalHarnessChoice('pi', 'Pi'),
-];
-
-/// The launchable harnesses for [session]: the node's advertised installed list
-/// when present, or the static 5-item fallback for older nodes that omit
-/// `harnesses`.
+/// The launchable coding-agent harnesses for [session]: the node's advertised
+/// installed list, or an empty list when the node reports no coding agents
+/// (leaving only Shell in the picker).
 List<TerminalHarnessChoice> terminalHarnessChoices(
   TerminalSessionController session,
 ) {
   final reported = session.availableHarnesses;
   if (reported.isEmpty) {
-    return terminalNewTabHarnesses;
+    return const <TerminalHarnessChoice>[];
   }
   return [for (final h in reported) TerminalHarnessChoice(h.id, h.label)];
 }
 
-/// The agent a new tab starts by default: the most recently launched agent
-/// when this node offers it, otherwise the first available agent.
+/// The target a new tab starts by default: the most recently launched agent
+/// when this node offers it, otherwise the first available agent, or Shell
+/// (`harness: ''`) when the node advertises no coding agents.
 TerminalHarnessChoice defaultNewTabHarness(
   TerminalSessionController session, {
   String? lastUsedHarness,
 }) {
   final choices = terminalHarnessChoices(session);
+  if (choices.isEmpty) {
+    return const TerminalHarnessChoice('', 'Shell');
+  }
   if (lastUsedHarness != null && lastUsedHarness.isNotEmpty) {
     for (final choice in choices) {
       if (choice.harness == lastUsedHarness) {
@@ -105,6 +102,7 @@ class TerminalNewTabView extends StatefulWidget {
     required this.onSelectRecentDir,
     required this.promptController,
     required this.onSubmit,
+    this.targetWorkspaceLabel,
     this.wideDialog = false,
     this.onCloseDialog,
     super.key,
@@ -126,6 +124,7 @@ class TerminalNewTabView extends StatefulWidget {
   final ValueChanged<String> onSelectRecentDir;
   final TextEditingController promptController;
   final VoidCallback onSubmit;
+  final String? targetWorkspaceLabel;
   final bool wideDialog;
   final VoidCallback? onCloseDialog;
 
@@ -231,16 +230,48 @@ class _TerminalNewTabViewState extends State<TerminalNewTabView> {
                   onPressed: widget.onBack,
                 ),
               Expanded(
-                child: Text(
-                  'New tab',
-                  style: TextStyle(
-                    color: foreground,
-                    fontSize: widget.wideDialog ? 13.5 : 15,
-                    fontWeight: widget.wideDialog
-                        ? FontWeight.w700
-                        : FontWeight.w800,
-                    letterSpacing: widget.wideDialog ? -0.1 : null,
-                  ),
+                child: Row(
+                  children: [
+                    Text(
+                      'New tab',
+                      style: TextStyle(
+                        color: foreground,
+                        fontSize: widget.wideDialog ? 13.5 : 15,
+                        fontWeight: widget.wideDialog
+                            ? FontWeight.w700
+                            : FontWeight.w800,
+                        letterSpacing: widget.wideDialog ? -0.1 : null,
+                      ),
+                    ),
+                    if (widget.targetWorkspaceLabel != null &&
+                        widget.targetWorkspaceLabel!.isNotEmpty) ...[
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: Container(
+                          key: terminalNewTabWorkspaceBadgeKey,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 2.5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: panelElevated,
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(color: hairline),
+                          ),
+                          child: Text(
+                            widget.targetWorkspaceLabel!,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: muted,
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
               ),
               if (widget.wideDialog && widget.onCloseDialog != null)

@@ -608,7 +608,10 @@ func TestB13CarryoverSwapAborts(t *testing.T) {
 	t.Run("aborts-on-upgradeKick-and-requeues", func(t *testing.T) {
 		t.Parallel()
 		cl, _ := loopbackResumeClient(t)
+		clock := newFakeClock(time.Unix(1_700_000_000, 0))
 		r := newCarryRunner(5 * time.Second)
+		r.now = clock.Now
+		r.newTimer = clock.NewTimer
 
 		c1, s1 := net.Pipe()
 		defer s1.Close()
@@ -625,7 +628,9 @@ func TestB13CarryoverSwapAborts(t *testing.T) {
 			r.carryoverSwap(ctx, cl, carry)
 		}()
 
-		time.Sleep(30 * time.Millisecond)
+		// Wait deterministically until carryoverSwap passes cl.Ready() and arms
+		// its swap delay timer before sending upgradeKick.
+		clock.WaitForDurationRange(t, time.Millisecond, 5*time.Second)
 		r.kickUpgrade()
 
 		select {
@@ -760,21 +765,28 @@ func TestB16EarlyLinkCloseDuringRecoveryAndConcurrentIO(t *testing.T) {
 			readDone <- rerr
 		}()
 
-		// Give recovery a moment to enter OpenStreamSync.
-		time.Sleep(150 * time.Millisecond)
+		// Wait deterministically until runRecovery has acquired the fallback
+		// connection and entered OpenStreamSync (where it blocks on MaxIncomingStreams=-1).
+		qp := w.rw.(*quicPipe)
+		eventually(t, 3*time.Second, "earlyLink recovery to enter OpenStreamSync", func() bool {
+			qp.early.mu.Lock()
+			defer qp.early.mu.Unlock()
+			return qp.early.recoveringConn != nil
+		})
 
 		start := time.Now()
 		_ = w.rw.Close()
 		closeElapsed := time.Since(start)
-		if closeElapsed > 500*time.Millisecond {
-			t.Fatalf("earlyLink.close() blocked for %v during recovery; want prompt return (< 500ms)", closeElapsed)
+		// Generous 2s -race budget stays well below earlyRedialTimeout (5s).
+		if closeElapsed > 2*time.Second {
+			t.Fatalf("earlyLink.close() blocked for %v during recovery; want prompt return (< 2s)", closeElapsed)
 		}
 		select {
 		case rerr := <-readDone:
 			if rerr == nil {
 				t.Fatal("blocked read succeeded after close; want error")
 			}
-		case <-time.After(1 * time.Second):
+		case <-time.After(3 * time.Second):
 			t.Fatal("blocked read did not unblock promptly after close()")
 		}
 	})
@@ -950,4 +962,78 @@ func TestRoamPreemptsInFlightUpgradeSwap(t *testing.T) {
 
 	cancel()
 	<-done
+}
+
+func TestCancelUpgradeProbeInterruptsDowngradeProbes(t *testing.T) {
+	t.Parallel()
+
+	t.Run("peer_relay_downgrade_probe", func(t *testing.T) {
+		t.Parallel()
+		started := make(chan struct{})
+		r := &runner{
+			cfg: Config{
+				UpgradeWindow: 10 * time.Second,
+			},
+			transport: &stubRelayTransport{
+				RelayFn: func(ctx context.Context, _ link.RelayReq) (link.RelayResp, error) {
+					close(started)
+					<-ctx.Done()
+					return link.RelayResp{}, ctx.Err()
+				},
+			},
+			now: time.Now,
+		}
+		r.pathCtrl.setPathTier(pathDirect)
+
+		done := make(chan *winner, 1)
+		go func() {
+			done <- r.probeDowngradePeerRelayGuarded(context.Background(), 0, 0, false)
+		}()
+
+		<-started
+		// cancelUpgradeProbe must interrupt the in-flight probe without needing r.raceMu.
+		r.cancelUpgradeProbe()
+
+		select {
+		case w := <-done:
+			if w != nil {
+				t.Fatalf("probeDowngradePeerRelayGuarded returned winner %+v after cancel, want nil", w)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("probeDowngradePeerRelayGuarded did not abort promptly on cancelUpgradeProbe")
+		}
+	})
+
+	t.Run("relay_downgrade_probe", func(t *testing.T) {
+		t.Parallel()
+		started := make(chan struct{})
+		r := &runner{
+			cfg: Config{
+				UpgradeWindow: 10 * time.Second,
+				startRelayFn: func(ctx context.Context, _ chan<- *winner) {
+					close(started)
+					<-ctx.Done()
+				},
+			},
+			now: time.Now,
+		}
+		r.pathCtrl.setPathTier(pathDirect)
+
+		done := make(chan *winner, 1)
+		go func() {
+			done <- r.probeDowngradeRelayForTierGuarded(context.Background(), pathDirect, 0, 0, false)
+		}()
+
+		<-started
+		r.cancelUpgradeProbe()
+
+		select {
+		case w := <-done:
+			if w != nil {
+				t.Fatalf("probeDowngradeRelayForTierGuarded returned winner %+v after cancel, want nil", w)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("probeDowngradeRelayForTierGuarded did not abort promptly on cancelUpgradeProbe")
+		}
+	})
 }

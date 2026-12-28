@@ -154,3 +154,101 @@ func TestSignalErrorCodesAndMatching(t *testing.T) {
 		t.Errorf("RelayResp round-trip = %+v", gotRelay)
 	}
 }
+
+func TestWelcomeSignalStreamAndStreamHeaderRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	// TypeWelcome with SignalStream: true round-trips and encodes signal_stream.
+	wTrue := Msg{Type: TypeWelcome, Version: Version, Room: "r1", Name: "n1", SignalStream: true}
+	raw, err := json.Marshal(wTrue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"signal_stream":true`) {
+		t.Fatalf("marshal SignalStream=true = %s, want signal_stream:true", raw)
+	}
+	var gotTrue Msg
+	if err := json.Unmarshal(raw, &gotTrue); err != nil {
+		t.Fatal(err)
+	}
+	if !gotTrue.SignalStream {
+		t.Fatalf("unmarshal SignalStream=true: got false")
+	}
+
+	// TypeWelcome with SignalStream: false omits signal_stream (backward compatible).
+	wFalse := Msg{Type: TypeWelcome, Version: Version, Room: "r1", Name: "n1"}
+	rawFalse, err := json.Marshal(wFalse)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawFalse), "signal_stream") {
+		t.Fatalf("marshal SignalStream=false = %s, want signal_stream omitted", rawFalse)
+	}
+	var gotFalse Msg
+	if err := json.Unmarshal(rawFalse, &gotFalse); err != nil {
+		t.Fatal(err)
+	}
+	if gotFalse.SignalStream {
+		t.Fatalf("unmarshal SignalStream=false: got true")
+	}
+
+	// StreamSignal header round-trips and leaves subsequent NDJSON bytes unread.
+	var buf bytes.Buffer
+	if err := WriteStreamHeader(&buf, StreamSignal); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteSignalReq(&buf, SignalReq{ID: 42, Op: SignalOpResolve, Target: "gpu"}); err != nil {
+		t.Fatal(err)
+	}
+	hdr, err := ReadStreamHeader(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hdr.Kind != StreamSignal {
+		t.Fatalf("StreamHeader.Kind = %q, want %q", hdr.Kind, StreamSignal)
+	}
+	var req SignalReq
+	if err := ReadSignalReq(&buf, &req); err != nil {
+		t.Fatal(err)
+	}
+	if req.ID != 42 || req.Op != SignalOpResolve || req.Target != "gpu" {
+		t.Fatalf("following SignalReq = %+v", req)
+	}
+}
+
+func TestSignalRespMoreRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	// Intermediate frame (More: true) encodes "more":true and round-trips.
+	var inter bytes.Buffer
+	payload := json.RawMessage(`{"ok":true,"relays":[{"name":"r1"}]}`)
+	if err := WriteSignalResp(&inter, SignalResp{ID: 9, OK: true, More: true, Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(inter.String(), `"more":true`) {
+		t.Fatalf("More=true wire = %q, want \"more\":true", inter.String())
+	}
+	var gotInter SignalResp
+	if err := ReadSignalResp(&inter, &gotInter); err != nil {
+		t.Fatal(err)
+	}
+	if gotInter.ID != 9 || !gotInter.OK || !gotInter.More || string(gotInter.Payload) != string(payload) {
+		t.Fatalf("More=true round-trip = %+v", gotInter)
+	}
+
+	// Terminal frame (More: false) omits "more" and round-trips with More=false.
+	var term bytes.Buffer
+	if err := WriteSignalResp(&term, SignalResp{ID: 9, OK: true, Payload: json.RawMessage(`{"ok":true}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(term.String(), `"more"`) {
+		t.Fatalf("More=false wire = %q, want \"more\" omitted", term.String())
+	}
+	var gotTerm SignalResp
+	if err := ReadSignalResp(&term, &gotTerm); err != nil {
+		t.Fatal(err)
+	}
+	if gotTerm.ID != 9 || !gotTerm.OK || gotTerm.More {
+		t.Fatalf("More=false round-trip = %+v", gotTerm)
+	}
+}

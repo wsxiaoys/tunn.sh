@@ -63,8 +63,8 @@ func TestPathControllerSameEpochProbeDedupAndWakeLiveness(t *testing.T) {
 		fp:     "wifi-2",
 		at:     t0.Add(10 * time.Second),
 	}, cfg)
-	if !dec4.probeNow || dec4.tryMigrate || dec4.kickUpgrade || dec4.retirePool {
-		t.Fatalf("dec4 (same-epoch wake at 10s) = %+v, want probeNow=true only", dec4)
+	if !dec4.probeNow || !dec4.retirePool || dec4.tryMigrate || dec4.kickUpgrade {
+		t.Fatalf("dec4 (same-epoch wake at 10s) = %+v, want probeNow=true retirePool=true only", dec4)
 	}
 }
 
@@ -270,7 +270,7 @@ func TestPathControllerConcurrentRaceAndLeafLock(t *testing.T) {
 				case 1:
 					_ = pc.canSwitchTo(pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: 40 * time.Millisecond}, 90*time.Millisecond, true, DefaultMinDwell, now)
 					_ = pc.canDowngradeTo(directDegradeInfo{rtt: 400 * time.Millisecond}, pathSnapshot{Tier: pathRelay, Kind: "relay", RTT: 80 * time.Millisecond}, DefaultMinDwell, now)
-					_ = pc.recordUpgradeResult(pathDirect, outcomeRejected, now, backoffFn)
+					_ = pc.recordUpgradeResult(backoffFn)
 				case 2:
 					pc.onLinkDown()
 					_ = pc.publishRoute(&winner{kind: "direct-wan", rtt: 30 * time.Millisecond})
@@ -711,5 +711,33 @@ func TestPathControllerRouteAmpTracking(t *testing.T) {
 	pc.commitRedial(&winner{kind: "peer-relay", relayName: "inroom-1", amp: false}, false, now.Add(4*time.Second))
 	if kind, amp, _ := pc.liveRouteState(); kind != "peer-relay" || amp {
 		t.Fatalf("after commitRedial(in-room): liveRouteState = (%q, %v), want (peer-relay, false)", kind, amp)
+	}
+}
+
+func TestPathControllerPeerRelayNameNormalization(t *testing.T) {
+	t.Parallel()
+
+	var pc pathController
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+
+	pc.setPathTier(pathPeerRelay)
+	pc.setActivePeerRelay("  Relay-Alpha  ")
+	if got := pc.activePeerRelayName(); got != "relay-alpha" {
+		t.Fatalf("activePeerRelayName = %q, want %q", got, "relay-alpha")
+	}
+	if skip := pc.skippedPeerRelays(DefaultUpgradeCooldown, now); !skip["relay-alpha"] {
+		t.Fatalf("skippedPeerRelays = %v, want relay-alpha", skip)
+	}
+
+	pc.commitPeerRelayDegrade(&winner{kind: "peer-relay", relayName: " Relay-Beta "}, " RELAY-ALPHA ", directDegradeInfo{rtt: 400 * time.Millisecond}, now)
+	if got := pc.activePeerRelayName(); got != "relay-beta" {
+		t.Fatalf("activePeerRelayName after degrade = %q, want %q", got, "relay-beta")
+	}
+	if !pc.isPeerRelayDegraded("Relay-Alpha", DefaultUpgradeCooldown, now.Add(time.Second)) {
+		t.Fatal("isPeerRelayDegraded(Relay-Alpha) = false, want true")
+	}
+	skip := pc.skippedPeerRelays(DefaultUpgradeCooldown, now.Add(time.Second))
+	if !skip["relay-alpha"] || !skip["relay-beta"] {
+		t.Fatalf("skippedPeerRelays = %v, want both relay-alpha and relay-beta", skip)
 	}
 }

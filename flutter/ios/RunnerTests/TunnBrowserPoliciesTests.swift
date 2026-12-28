@@ -131,11 +131,57 @@ final class TunnBrowserPoliciesTests: XCTestCase {
 
     XCTAssertTrue(guardState.shouldReload(hasURL: true, now: t0))
     XCTAssertTrue(guardState.shouldReload(hasURL: true, now: t0.addingTimeInterval(2)))
-    // At exactly +10s from last reload (t0 + 12s), still not > 10s.
-    XCTAssertFalse(guardState.shouldReload(hasURL: true, now: t0.addingTimeInterval(12)))
-    // Past > 10s cooldown window (t0 + 12.1s), resets and allows reload.
-    XCTAssertTrue(guardState.shouldReload(hasURL: true, now: t0.addingTimeInterval(12.1)))
+    let window = BrowserTerminationReloadGuard.processTerminationReloadWindow
+    XCTAssertEqual(window, 30)
+    // At exactly +30s from last reload (t0 + 2 + window), still not > 30s.
+    XCTAssertFalse(guardState.shouldReload(hasURL: true, now: t0.addingTimeInterval(2 + window)))
+    // Past > 30s cooldown window (t0 + 2 + window + 0.1s), resets and allows reload.
+    XCTAssertTrue(guardState.shouldReload(hasURL: true, now: t0.addingTimeInterval(2 + window + 0.1)))
     XCTAssertEqual(guardState.consecutiveTerminationReloads, 1)
+  }
+
+  func testTerminationReloadGuardResetClearsCountAndTimestamp() {
+    var guardState = BrowserTerminationReloadGuard()
+    let t0 = Date(timeIntervalSince1970: 1_000)
+
+    XCTAssertTrue(guardState.shouldReload(hasURL: true, now: t0))
+    XCTAssertTrue(guardState.shouldReload(hasURL: true, now: t0.addingTimeInterval(1)))
+    XCTAssertFalse(guardState.shouldReload(hasURL: true, now: t0.addingTimeInterval(2)))
+
+    guardState.reset()
+    XCTAssertEqual(guardState.consecutiveTerminationReloads, 0)
+    XCTAssertNil(guardState.lastProcessTerminationReload)
+    XCTAssertTrue(guardState.shouldReload(hasURL: true, now: t0.addingTimeInterval(2)))
+  }
+
+  // MARK: - BrowserNavigationPolicy
+
+  func testIsValidLoadUrlMatchesAndroidValidation() {
+    XCTAssertTrue(BrowserNavigationPolicy.isValidLoadUrl("http://laptop.tunn:8080"))
+    XCTAssertTrue(BrowserNavigationPolicy.isValidLoadUrl("https://example.com/path?a=1#frag"))
+    XCTAssertTrue(BrowserNavigationPolicy.isValidLoadUrl("about:blank"))
+    XCTAssertTrue(BrowserNavigationPolicy.isValidLoadUrl("http://[::1]:8080/"))
+
+    XCTAssertFalse(BrowserNavigationPolicy.isValidLoadUrl(""))
+    XCTAssertFalse(BrowserNavigationPolicy.isValidLoadUrl("   "))
+    XCTAssertFalse(BrowserNavigationPolicy.isValidLoadUrl("http://"))
+    XCTAssertFalse(BrowserNavigationPolicy.isValidLoadUrl("https://"))
+    XCTAssertFalse(BrowserNavigationPolicy.isValidLoadUrl("https://example.com/a b"))
+    XCTAssertFalse(BrowserNavigationPolicy.isValidLoadUrl("no-scheme"))
+  }
+
+  func testSchemeDecisionClassifiesWebExternalAndBlockedSchemes() {
+    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: "https"), .allowInWebView)
+    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: "HTTP"), .allowInWebView)
+    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: "about"), .allowInWebView)
+    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: nil), .allowInWebView)
+
+    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: "mailto"), .openExternally)
+    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: "tel"), .openExternally)
+    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: "sms"), .openExternally)
+
+    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: "file"), .block)
+    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: "custom-app"), .block)
   }
 
   // MARK: - BrowserScrollChromeTracker
@@ -198,38 +244,32 @@ final class TunnBrowserPoliciesTests: XCTestCase {
 
   // MARK: - BrowserProxyConfig
 
-  func testProxyConfigBuildsValidProxyWithAndWithoutCredentials() {
+  func testProxyConfigBuildsValidProxy() {
     XCTAssertNotNil(
       BrowserProxyConfig.socksProxy(
         host: "127.0.0.1",
-        portNumber: 1080,
-        user: nil,
-        password: nil
+        portNumber: 1080
       )
     )
     XCTAssertNotNil(
       BrowserProxyConfig.socksProxy(
         host: "127.0.0.1",
-        portNumber: 65535,
-        user: "u",
-        password: "p"
+        portNumber: 65535
       )
     )
     XCTAssertNotNil(
       BrowserProxyConfig.socksProxy(from: [
         "proxyHost": "127.0.0.1",
         "proxyPort": 1080,
-        "proxyUser": "user",
-        "proxyPass": "pass",
       ])
     )
   }
 
   func testProxyConfigRejectsInvalidInputs() {
-    XCTAssertNil(BrowserProxyConfig.socksProxy(host: "", portNumber: 1080, user: nil, password: nil))
-    XCTAssertNil(BrowserProxyConfig.socksProxy(host: "127.0.0.1", portNumber: 0, user: nil, password: nil))
-    XCTAssertNil(BrowserProxyConfig.socksProxy(host: "127.0.0.1", portNumber: -1, user: nil, password: nil))
-    XCTAssertNil(BrowserProxyConfig.socksProxy(host: "127.0.0.1", portNumber: 65536, user: nil, password: nil))
+    XCTAssertNil(BrowserProxyConfig.socksProxy(host: "", portNumber: 1080))
+    XCTAssertNil(BrowserProxyConfig.socksProxy(host: "127.0.0.1", portNumber: 0))
+    XCTAssertNil(BrowserProxyConfig.socksProxy(host: "127.0.0.1", portNumber: -1))
+    XCTAssertNil(BrowserProxyConfig.socksProxy(host: "127.0.0.1", portNumber: 65536))
     XCTAssertNil(BrowserProxyConfig.socksProxy(from: [:]))
     XCTAssertNil(BrowserProxyConfig.socksProxy(from: ["proxyHost": "127.0.0.1"]))
     XCTAssertNil(BrowserProxyConfig.socksProxy(from: ["proxyPort": 1080]))
@@ -316,6 +356,12 @@ final class TunnBrowserPoliciesTests: XCTestCase {
     XCTAssertNil(TunnBrowserPlatformView.formatJavaScriptResult(nil))
     XCTAssertNil(TunnBrowserPlatformView.formatJavaScriptResult(NSNull()))
     XCTAssertEqual(TunnBrowserPlatformView.formatJavaScriptResult("hello"), "hello")
+    XCTAssertEqual(TunnBrowserPlatformView.formatJavaScriptResult(NSNumber(value: true)), "true")
+    XCTAssertEqual(TunnBrowserPlatformView.formatJavaScriptResult(NSNumber(value: false)), "false")
+    XCTAssertEqual(TunnBrowserPlatformView.formatJavaScriptResult(true), "true")
+    XCTAssertEqual(TunnBrowserPlatformView.formatJavaScriptResult(false), "false")
+    XCTAssertEqual(TunnBrowserPlatformView.formatJavaScriptResult(NSNumber(value: 1)), "1")
+    XCTAssertEqual(TunnBrowserPlatformView.formatJavaScriptResult(NSNumber(value: 0)), "0")
     XCTAssertEqual(TunnBrowserPlatformView.formatJavaScriptResult(["a": 1]), #"{"a":1}"#)
     XCTAssertEqual(TunnBrowserPlatformView.formatJavaScriptResult([1, 2, 3]), "[1,2,3]")
     XCTAssertEqual(TunnBrowserPlatformView.formatJavaScriptResult(42), "42")

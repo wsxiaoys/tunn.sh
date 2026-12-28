@@ -10,6 +10,7 @@ import (
 
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/internal/cand"
+	"tunn.sh/internal/x/netiface"
 )
 
 // punchTable tracks active punch sprays (signalled when a probe or QUIC
@@ -246,42 +247,67 @@ func (l *Listener) StopSpray(token string) {
 func (l *Listener) spray(token string, cands []link.Candidate, seen chan struct{}, stop <-chan struct{}) {
 	defer l.punch.unregister(token, seen)
 
-	ctx, cancel := context.WithTimeout(context.Background(), punchSprayDuration)
-	stopWatch := make(chan struct{})
-	go func() {
-		select {
-		case <-stop:
-			cancel()
-		case <-l.closed:
-			cancel()
-		case <-stopWatch:
-		}
-	}()
-	cands = cand.FilterRoutableLocal(cand.SynthesizeNAT64(ctx, cands))
-	close(stopWatch)
-	cancel()
-
-	var addrs []*net.UDPAddr
-	for _, c := range cands {
-		addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port)))
-		if err != nil {
-			continue
-		}
-		addrs = append(addrs, addr)
+	// Never stall the punch window behind an uncached 1.5s ipv4only.arpa probe:
+	// use any already-cached NAT64 prefix immediately and launch native IPv6 /
+	// routable candidates at t=0, while racing async NAT64 discovery if needed.
+	rawCands := cands
+	initialCands := rawCands
+	var nat64Ch chan netiface.NAT64Prefix
+	var natCancel context.CancelFunc
+	if pfx, ok := netiface.NAT64Cached(); ok {
+		initialCands = cand.SynthesizeNAT64WithPrefix(rawCands, pfx)
+	} else if cand.HasPublicIPv4(rawCands) && !netiface.HasIPv4Route() {
+		var natCtx context.Context
+		natCtx, natCancel = context.WithTimeout(context.Background(), punchSprayDuration)
+		defer natCancel()
+		nat64Ch = make(chan netiface.NAT64Prefix, 1)
+		go func() {
+			pfx, _ := netiface.NAT64(natCtx)
+			nat64Ch <- pfx
+		}()
 	}
-	if len(addrs) == 0 {
+
+	resolvedSeen := make(map[string]struct{}, len(initialCands))
+	resolveAppend := func(list []link.Candidate) []*net.UDPAddr {
+		var added []*net.UDPAddr
+		for _, c := range cand.FilterRoutableLocal(list) {
+			addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port)))
+			if err != nil {
+				continue
+			}
+			k := addr.String()
+			if _, dup := resolvedSeen[k]; dup {
+				continue
+			}
+			resolvedSeen[k] = struct{}{}
+			added = append(added, addr)
+		}
+		return added
+	}
+
+	addrs := resolveAppend(initialCands)
+	if len(addrs) == 0 && nat64Ch == nil {
 		return
 	}
 	pkt := link.EncodePunchProbe(link.PunchKindPing, token)
-	fire := func() {
-		for _, a := range addrs {
+	fireList := func(targets []*net.UDPAddr) {
+		for _, a := range targets {
 			_, _ = l.quicTr.WriteTo(pkt, a)
 		}
 	}
-	fire()
 	delay := punchSprayInitial
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
+	var timer *time.Timer
+	var timerCh <-chan time.Time
+	if len(addrs) > 0 {
+		fireList(addrs)
+		timer = time.NewTimer(delay)
+		timerCh = timer.C
+	}
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	deadline := time.NewTimer(punchSprayDuration)
 	defer deadline.Stop()
 	for {
@@ -294,8 +320,24 @@ func (l *Listener) spray(token string, cands []link.Candidate, seen chan struct{
 			return
 		case <-l.closed:
 			return
-		case <-timer.C:
-			fire()
+		case pfx := <-nat64Ch:
+			nat64Ch = nil
+			if pfx.IsValid() {
+				added := resolveAppend(cand.SynthesizeNAT64WithPrefix(rawCands, pfx))
+				if len(added) > 0 {
+					addrs = append(addrs, added...)
+					fireList(added)
+					if timer == nil {
+						timer = time.NewTimer(delay)
+						timerCh = timer.C
+					}
+				}
+			}
+			if len(addrs) == 0 {
+				return
+			}
+		case <-timerCh:
+			fireList(addrs)
 			delay *= 2
 			if delay > punchSprayInterval {
 				delay = punchSprayInterval

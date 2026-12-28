@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/app/app_shell.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
@@ -586,8 +586,13 @@ void main() {
         expect(find.byKey(terminalNextBlockedPillKey), findsOneWidget);
         expect(workspace.activeSession!.isActiveTabBlocked, isFalse);
 
-        // Advance past nextBlockedPillDuration (7s) -> post-unblock pill auto-dismisses.
-        await tester.pump(const Duration(seconds: 8));
+        // Still visible before nextBlockedPillDuration (10s) elapses.
+        await tester.pump(const Duration(seconds: 9));
+        expect(find.byKey(terminalNextBlockedPillKey), findsOneWidget);
+
+        // Advance past nextBlockedPillDuration (10s) -> post-unblock pill auto-dismisses.
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pump();
         expect(find.byKey(terminalNextBlockedPillKey), findsNothing);
       },
     );
@@ -746,16 +751,16 @@ void main() {
           roomController: roomController,
           terminalRepository: terminalRepo,
           workspaceController: workspace,
-          deps: AppShellDeps(
-            inboxRepository: KvInboxRepository(MemoryKvStore()),
-            clock: () => DateTime.utc(2026, 12, 11, 12),
-          ),
+          inboxRepository: KvInboxRepository(MemoryKvStore()),
+          clock: () => DateTime.utc(2026, 12, 11, 12),
           frames: 15,
         );
 
         // Open Terminal via Room tab -> approve-pr.
         await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
         await settleAppShell(tester, frames: 10);
+        await tester.tap(find.text('Agents'));
+        await settleAppShell(tester, frames: 5);
         await tester.tap(find.text('approve-pr'));
         await settleAppShell(tester, frames: 15);
 

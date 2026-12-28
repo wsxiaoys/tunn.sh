@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_connection_status.dart';
 
 /// Owns the terminal's automatic reconnect state machine, exponential backoff,
 /// and foreground/background lifecycle transitions.
@@ -23,7 +23,8 @@ class TerminalReconnectCoordinator {
     required this._onAppPaused,
     required this._onResumeAliveSession,
     required this._onPrepareResumeReconnect,
-  });
+    Future<void> Function()? resetRelay,
+  }) : _resetRelay = resetRelay;
 
   final Duration initialDelay;
   final Duration maxDelay;
@@ -39,11 +40,13 @@ class TerminalReconnectCoordinator {
   final VoidCallback _onAppPaused;
   final void Function({required bool isActive}) _onResumeAliveSession;
   final VoidCallback _onPrepareResumeReconnect;
+  final Future<void> Function()? _resetRelay;
 
   Timer? _reconnectTimer;
   int _reconnectAttempt = 0;
   bool _userDisconnected = false;
   bool _silentReconnect = false;
+  int _silentReconnectGeneration = 0;
   Future<void>? _silentReconnectFuture;
   bool _disposed = false;
 
@@ -81,6 +84,7 @@ class TerminalReconnectCoordinator {
   /// Records an explicit user disconnect and stops any pending reconnect.
   void onUserDisconnect() {
     _userDisconnected = true;
+    _silentReconnectGeneration += 1;
     cancelAutoReconnect();
   }
 
@@ -134,6 +138,31 @@ class TerminalReconnectCoordinator {
     }
   }
 
+  /// Handles a foreground resume hard-timeout when the underlying roaming
+  /// transport stays detached (`linkDown`) past the foreground budget.
+  ///
+  /// Tears down the wedged session cleanly, runs best-effort [_resetRelay],
+  /// and attempts one fresh [_connect]. If that connect fails, settles without
+  /// starting exponential-backoff auto-reconnect so `TerminalDisconnectedOverlay`
+  /// immediately offers the manual Reconnect button.
+  Future<void> handleResumeHardTimeout() async {
+    final inFlight = _silentReconnectFuture;
+    if (inFlight != null) {
+      await inFlight;
+      return;
+    }
+    if (_disposed ||
+        _userDisconnected ||
+        _getStatus() != TerminalConnectionStatus.connected) {
+      return;
+    }
+    cancelAutoReconnect();
+    await _reconnectSilently(beforeConnect: _resetRelay);
+    if (!_disposed) {
+      _onNotifyListeners();
+    }
+  }
+
   /// Cancels any pending automatic reconnect timer and resets attempt count.
   void cancelAutoReconnect() {
     _reconnectTimer?.cancel();
@@ -176,7 +205,9 @@ class TerminalReconnectCoordinator {
     }
   }
 
-  Future<void> _reconnectSilently() {
+  Future<void> _reconnectSilently({
+    Future<void> Function()? beforeConnect,
+  }) {
     if (_disposed) {
       return Future<void>.value();
     }
@@ -188,7 +219,7 @@ class TerminalReconnectCoordinator {
     final future = completer.future;
     _silentReconnectFuture = future;
     unawaited(
-      _runReconnectSilently().then<void>(
+      _runReconnectSilently(beforeConnect: beforeConnect).then<void>(
         (_) {
           if (identical(_silentReconnectFuture, future)) {
             _silentReconnectFuture = null;
@@ -210,12 +241,25 @@ class TerminalReconnectCoordinator {
     return future;
   }
 
-  Future<void> _runReconnectSilently() async {
+  Future<void> _runReconnectSilently({
+    Future<void> Function()? beforeConnect,
+  }) async {
+    final generation = _silentReconnectGeneration;
     _silentReconnect = true;
     try {
       await _closeSessionForReconnect();
-      if (_disposed) {
+      if (_disposed ||
+          _userDisconnected ||
+          generation != _silentReconnectGeneration) {
         return;
+      }
+      if (beforeConnect != null) {
+        await beforeConnect();
+        if (_disposed ||
+            _userDisconnected ||
+            generation != _silentReconnectGeneration) {
+          return;
+        }
       }
       _markReconnectDisconnected();
       await _connect();

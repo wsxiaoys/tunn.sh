@@ -495,6 +495,261 @@ func TestBlackholeExistingFlowsAndBlockSource(t *testing.T) {
 	}
 }
 
+func TestSwitchNATTransitionsAndStaleRoutes(t *testing.T) {
+	t.Parallel()
+	w := natlab.New(21)
+	legs := stunServers(w)
+	ep := w.Add("roamer", natlab.Cone)
+	peer := w.Add("peer", natlab.Public)
+	defer ep.Close()
+	defer peer.Close()
+
+	// Start as Cone.
+	oldCone := ep.PublicAddr()
+	if _, err := ep.WriteTo([]byte("cone"), udpAddr(peer.PublicAddr())); err != nil {
+		t.Fatalf("cone write: %v", err)
+	}
+	if got := readFrom(t, peer); got != oldCone {
+		t.Fatalf("peer saw %v, want %v", got, oldCone)
+	}
+
+	// Switch to Symmetric: stale Cone route must stop delivering, STUN sees Symmetric.
+	ep.SwitchNAT(natlab.Symmetric)
+	if ep.Kind() != natlab.Symmetric {
+		t.Fatalf("Kind() = %v, want Symmetric", ep.Kind())
+	}
+	_, _ = peer.WriteTo([]byte("to-stale-cone"), udpAddr(oldCone))
+	ep.SetReadDeadline(time.Now().Add(60 * time.Millisecond))
+	if _, _, err := ep.ReadFrom(make([]byte, 32)); !timedOut(err) {
+		t.Fatalf("stale Cone route delivered after SwitchNAT(Symmetric): err=%v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	res, err := stun.DetectNAT(ctx, ep, legs)
+	if err != nil {
+		t.Fatalf("DetectNAT(Symmetric): %v", err)
+	}
+	if res.Class != stun.NATSymmetric {
+		t.Fatalf("DetectNAT after SwitchNAT(Symmetric) = %q, want symmetric", res.Class)
+	}
+
+	// Open a Symmetric mapping to peer, then switch to Public: old Sym route drops, Public admits unsolicited.
+	_, _ = ep.WriteTo([]byte("sym"), udpAddr(peer.PublicAddr()))
+	oldSym := readFrom(t, peer)
+
+	ep.SwitchNAT(natlab.Public)
+	if ep.Kind() != natlab.Public {
+		t.Fatalf("Kind() = %v, want Public", ep.Kind())
+	}
+	_, _ = peer.WriteTo([]byte("to-stale-sym"), udpAddr(oldSym))
+	ep.SetReadDeadline(time.Now().Add(60 * time.Millisecond))
+	if _, _, err := ep.ReadFrom(make([]byte, 32)); !timedOut(err) {
+		t.Fatalf("stale Symmetric route delivered after SwitchNAT(Public): err=%v", err)
+	}
+	// Public admits unsolicited inbound.
+	_, _ = peer.WriteTo([]byte("to-public"), udpAddr(ep.PublicAddr()))
+	if got := readFrom(t, ep); got != peer.PublicAddr() {
+		t.Fatalf("public ep saw %v, want %v", got, peer.PublicAddr())
+	}
+
+	// Switch back to Cone: STUN sees Cone again.
+	ep.SwitchNAT(natlab.Cone)
+	if ep.Kind() != natlab.Cone {
+		t.Fatalf("Kind() = %v, want Cone", ep.Kind())
+	}
+	res, err = stun.DetectNAT(ctx, ep, legs)
+	if err != nil {
+		t.Fatalf("DetectNAT(Cone): %v", err)
+	}
+	if res.Class != stun.NATCone {
+		t.Fatalf("DetectNAT after SwitchNAT(Cone) = %q, want cone", res.Class)
+	}
+}
+
+func TestDisableAndRebindIPv6(t *testing.T) {
+	t.Parallel()
+	w := natlab.New(22)
+	a := w.Add("a", natlab.Cone)
+	b := w.Add("b", natlab.Cone)
+	defer a.Close()
+	defer b.Close()
+
+	aV6 := a.EnableIPv6(true)
+	bV6 := b.EnableIPv6(false)
+
+	// Open pinhole from a -> b and verify reply.
+	_, _ = a.WriteTo([]byte("hi"), udpAddr(bV6))
+	readFrom(t, b)
+	_, _ = b.WriteTo([]byte("ok"), udpAddr(aV6))
+	readFrom(t, a)
+
+	// RebindIPv6 allocates a fresh address and drops old route/pinholes.
+	aV6New := a.RebindIPv6(true)
+	if !aV6New.IsValid() || aV6New == aV6 {
+		t.Fatalf("RebindIPv6 returned %v, want distinct from %v", aV6New, aV6)
+	}
+	_, _ = b.WriteTo([]byte("old"), udpAddr(aV6))
+	_, _ = b.WriteTo([]byte("unsolicited-new"), udpAddr(aV6New))
+	a.SetReadDeadline(time.Now().Add(60 * time.Millisecond))
+	if _, _, err := a.ReadFrom(make([]byte, 32)); !timedOut(err) {
+		t.Fatalf("expected stale/unsolicited IPv6 drop after RebindIPv6, got err=%v", err)
+	}
+
+	// Re-open pinhole on new IPv6 address.
+	_, _ = a.WriteTo([]byte("reopen"), udpAddr(bV6))
+	if got := readFrom(t, b); got != aV6New {
+		t.Fatalf("b saw %v, want %v", got, aV6New)
+	}
+	_, _ = b.WriteTo([]byte("reply"), udpAddr(aV6New))
+	readFrom(t, a)
+
+	// DisableIPv6 clears address and stops delivery.
+	a.DisableIPv6()
+	if a.V6Addr().IsValid() {
+		t.Fatalf("V6Addr() = %v after DisableIPv6, want invalid", a.V6Addr())
+	}
+	_, _ = b.WriteTo([]byte("after-disable"), udpAddr(aV6New))
+	a.SetReadDeadline(time.Now().Add(60 * time.Millisecond))
+	if _, _, err := a.ReadFrom(make([]byte, 32)); !timedOut(err) {
+		t.Fatalf("expected drop after DisableIPv6, got err=%v", err)
+	}
+}
+
+func TestBlackholeIPv4AndIPv6Independent(t *testing.T) {
+	t.Parallel()
+	w := natlab.New(23)
+	a := w.Add("a", natlab.Public)
+	b := w.Add("b", natlab.Public)
+	defer a.Close()
+	defer b.Close()
+
+	aV6 := a.EnableIPv6(false)
+	bV6 := b.EnableIPv6(false)
+
+	// Blackhole IPv6 on a: IPv6 drops (both ways), IPv4 still works.
+	a.BlackholeIPv6(true)
+	_, _ = a.WriteTo([]byte("v6-drop"), udpAddr(bV6))
+	_, _ = b.WriteTo([]byte("v6-drop-in"), udpAddr(aV6))
+	a.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	if _, _, err := a.ReadFrom(make([]byte, 32)); !timedOut(err) {
+		t.Fatalf("a received IPv6 despite BlackholeIPv6(true): err=%v", err)
+	}
+	b.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	if _, _, err := b.ReadFrom(make([]byte, 32)); !timedOut(err) {
+		t.Fatalf("b received IPv6 despite a.BlackholeIPv6(true): err=%v", err)
+	}
+	_, _ = a.WriteTo([]byte("v4-ok"), udpAddr(b.PublicAddr()))
+	readFrom(t, b)
+	_, _ = b.WriteTo([]byte("v4-reply"), udpAddr(a.PublicAddr()))
+	readFrom(t, a)
+
+	// Swap: recover IPv6, blackhole IPv4 on a.
+	a.BlackholeIPv6(false)
+	a.BlackholeIPv4(true)
+	_, _ = a.WriteTo([]byte("v4-drop"), udpAddr(b.PublicAddr()))
+	_, _ = b.WriteTo([]byte("v4-drop-in"), udpAddr(a.PublicAddr()))
+	a.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	if _, _, err := a.ReadFrom(make([]byte, 32)); !timedOut(err) {
+		t.Fatalf("a received IPv4 despite BlackholeIPv4(true): err=%v", err)
+	}
+	b.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	if _, _, err := b.ReadFrom(make([]byte, 32)); !timedOut(err) {
+		t.Fatalf("b received IPv4 despite a.BlackholeIPv4(true): err=%v", err)
+	}
+	_, _ = a.WriteTo([]byte("v6-ok"), udpAddr(bV6))
+	readFrom(t, b)
+	_, _ = b.WriteTo([]byte("v6-reply"), udpAddr(aV6))
+	readFrom(t, a)
+}
+
+func TestNAT64DirectSTUNAndFiltering(t *testing.T) {
+	t.Parallel()
+	w := natlab.New(24)
+	pfx := netip.MustParsePrefix("64:ff9b::/96")
+
+	synth := func(ap4 netip.AddrPort) netip.AddrPort {
+		p16 := pfx.Addr().As16()
+		v4 := ap4.Addr().As4()
+		copy(p16[12:16], v4[:])
+		return netip.AddrPortFrom(netip.AddrFrom16(p16), ap4.Port())
+	}
+
+	client := w.Add("v6only", natlab.Cone)
+	peer := w.Add("v4peer", natlab.Public)
+	other := w.Add("v4other", natlab.Public)
+	defer client.Close()
+	defer peer.Close()
+	defer other.Close()
+
+	client.EnableIPv6(true)
+	client.BlackholeIPv4(true)
+	client.EnableNAT64(pfx, natlab.Cone)
+
+	// 1. Direct v6 -> v4 via NAT64 and v4 -> v6 reply.
+	peerSynth := synth(peer.PublicAddr())
+	if _, err := client.WriteTo([]byte("hello-nat64"), udpAddr(peerSynth)); err != nil {
+		t.Fatalf("client NAT64 write: %v", err)
+	}
+	clientMapped4 := readFrom(t, peer)
+	if !clientMapped4.Addr().Is4() {
+		t.Fatalf("peer expected IPv4 source from NAT64, got %v", clientMapped4)
+	}
+
+	// Unsolicited from other IPv4 peer to clientMapped4 is dropped by Cone pinhole.
+	_, _ = other.WriteTo([]byte("unsolicited"), udpAddr(clientMapped4))
+	client.SetReadDeadline(time.Now().Add(60 * time.Millisecond))
+	if _, _, err := client.ReadFrom(make([]byte, 32)); !timedOut(err) {
+		t.Fatalf("Cone NAT64 admitted unsolicited packet from other peer: err=%v", err)
+	}
+
+	// Reply from peer is admitted and translated back to synth64(peer).
+	if _, err := peer.WriteTo([]byte("reply-nat64"), udpAddr(clientMapped4)); err != nil {
+		t.Fatalf("peer reply: %v", err)
+	}
+	if got := readFrom(t, client); got != peerSynth {
+		t.Fatalf("client saw reply from %v, want %v", got, peerSynth)
+	}
+
+	// 2. STUN over NAT64 (Cone): both STUN servers report the same IPv4 mapping.
+	stunA := w.STUN(netip.AddrFrom4([4]byte{192, 0, 2, 20}))
+	stunB := w.STUN(netip.AddrFrom4([4]byte{192, 0, 2, 21}))
+	synthLegs := []stun.Leg{
+		{Server: stunA.String(), Addr: udpAddr(synth(stunA))},
+		{Server: stunB.String(), Addr: udpAddr(synth(stunB))},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	res, err := stun.DetectNAT(ctx, client, synthLegs)
+	if err != nil {
+		t.Fatalf("DetectNAT over Cone NAT64: %v", err)
+	}
+	if res.Class != stun.NATCone {
+		t.Fatalf("Cone NAT64 class = %q, want cone", res.Class)
+	}
+	if res.Mapped != clientMapped4 {
+		t.Fatalf("Cone NAT64 STUN mapped = %v, want %v", res.Mapped, clientMapped4)
+	}
+
+	// 3. Switch NAT64 to Symmetric: STUN sees Symmetric and per-dest filtering applies.
+	client.EnableNAT64(pfx, natlab.Symmetric)
+	res, err = stun.DetectNAT(ctx, client, synthLegs)
+	if err != nil {
+		t.Fatalf("DetectNAT over Symmetric NAT64: %v", err)
+	}
+	if res.Class != stun.NATSymmetric {
+		t.Fatalf("Symmetric NAT64 class = %q, want symmetric", res.Class)
+	}
+
+	// DisableNAT64 stops forwarding.
+	client.DisableNAT64()
+	_, _ = client.WriteTo([]byte("after-disable"), udpAddr(peerSynth))
+	peer.SetReadDeadline(time.Now().Add(60 * time.Millisecond))
+	if _, _, err := peer.ReadFrom(make([]byte, 32)); !timedOut(err) {
+		t.Fatalf("peer received packet after DisableNAT64: err=%v", err)
+	}
+}
+
 // ── helpers ─────────────────────────────────────────────────────────────────
 
 func readFrom(t *testing.T, ep *natlab.Endpoint) netip.AddrPort {

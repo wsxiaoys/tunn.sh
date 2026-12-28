@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -105,6 +106,16 @@ func (a *sshActivityConn) lastActive() time.Time {
 	return a.last
 }
 
+// inboundTrack holds live metadata for one active inbound SSH or Exit session.
+type inboundTrack struct {
+	id        string
+	service   string // "ssh" | "exit"
+	fp        string
+	route     string
+	startedAt time.Time
+	updatedAt time.Time
+}
+
 // innerServer is the embedded SSH server terminating callers' end-to-end
 // encrypted sessions. Only keys pushed by tunn.sh for this node may
 // authenticate (devices and the other nodes in the room).
@@ -147,15 +158,31 @@ type innerServer struct {
 	// Run passes a fresh per-attempt connected flag.
 	everConnected atomic.Bool
 
-	mu   sync.RWMutex
-	keys map[string]bool // ssh wire-format public keys
-	fps  map[string]bool // SHA256 fingerprints of authorized keys (for conn tracking)
+	// lastConnectedFallback records whether the most recent successful relay
+	// handshake rode the :443 WebSocket fallback (including when Happy Eyeballs
+	// auto mode chose :443), so Run preserves the working transport across
+	// non-roam reconnects.
+	lastConnectedFallback atomic.Bool
+
+	mu       sync.RWMutex
+	keys     map[string]bool               // ssh wire-format public keys
+	fps      map[string]bool               // SHA256 fingerprints of authorized keys (for conn tracking)
+	peerInfo map[string]proto.PeerIdentity // caller identity parsed from authorized_keys comments, keyed by fp
+	room     string                        // node room ID (from config/env or relay TypeWelcome)
 
 	// sshConns are the active inner SSH connections, keyed by the caller's key
 	// fingerprint. The relay terminates *relayed* sessions on revocation, but a
 	// direct (non-relay) session has no relay in its data path, so the node must
 	// close it itself in setKeys — see §5d of the direct-connect PRD.
 	sshConns map[*ssh.ServerConn]string
+
+	// sshInbound and exitInbound track active inbound SSH and Exit sessions
+	// for $state/daemon.json reporting. publishMu serializes snapshot reads
+	// and writes to s.status (lock order: publishMu -> mu).
+	publishMu   sync.Mutex
+	sshInbound  map[*ssh.ServerConn]*inboundTrack
+	exitInbound map[*quic.Conn]*inboundTrack
+	inboundSeq  atomic.Uint64
 
 	// connActive records the last inbound-byte time of each tracked inner SSH
 	// connection (keyed like sshConns), so idle() can tell a session in active
@@ -185,22 +212,59 @@ type innerServer struct {
 	// pendingCfg is valid only while pendingBuild != "".
 	pendingBuild string
 	pendingCfg   Config
-	// upgrading is set while a deferred upgrade goroutine owns pendingBuild, so
-	// two session teardowns cannot start the same download twice.
+	// upgrading is set while an upgrade attempt owns pendingBuild, so
+	// concurrent welcomes or session teardowns cannot start two downloads.
 	upgrading bool
+
+	// upgradeRetryBackoffs overrides defaultUpgradeRetryBackoffs when non-nil
+	// (test seam).
+	upgradeRetryBackoffs []time.Duration
+
+	// upgradeRetryAttempts counts consecutive failed download/exec attempts for
+	// the currently armed pendingBuild. Reset on a new upgradeOnWelcome or once
+	// pendingBuild clears.
+	upgradeRetryAttempts int
+
+	// upgradeRetryStop cancels the currently scheduled retry timer goroutine,
+	// if any. Protected by s.mu.
+	upgradeRetryStop context.CancelFunc
+
+	// upgradeRetryGen is bumped whenever a retry timer is scheduled or
+	// cancelled so a superseded timer goroutine exits without acting.
+	upgradeRetryGen uint64
+
+	// upgradeRetryPending is true while a failed upgrade is waiting out its
+	// backoff delay, preventing quietWatch or session teardowns from bypassing
+	// the backoff schedule.
+	upgradeRetryPending bool
 
 	// exitRegistry tracks live DirectALPNExit QUIC connections by caller SSH
 	// key fingerprint so setKeys revocation immediately closes them.
 	exitRegistry *exit.Registry
 
+	// busyCheck optionally reports external host activity (e.g. unified daemon
+	// Device Exit/proxy traffic) that should defer self-upgrade.
+	busyCheck func() bool
+
 	// ctx is the daemon lifecycle context, set in Run (nil in bare unit tests).
 	ctx context.Context
+
+	// now returns the current wall-clock time; nil defaults to time.Now.
+	// Overridden only by tests that assert timestamp ordering/advancement.
+	now func() time.Time
 
 	// log narrates node-side events worth a line but with no other channel. nil
 	// is silent, which is what the unit tests use.
 	log io.Writer
 
 	cfg *ssh.ServerConfig
+}
+
+func (s *innerServer) nowUTC() time.Time {
+	if s.now != nil {
+		return s.now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // logf writes one node log line, or nothing when no log is wired.
@@ -218,7 +282,10 @@ func newInnerServer(hostKey ed25519.PrivateKey, shell string) *innerServer {
 	}
 	s := &innerServer{hostKey: signer, hostPriv: hostKey, shell: shell,
 		keys: map[string]bool{}, fps: map[string]bool{},
+		peerInfo:     map[string]proto.PeerIdentity{},
 		sshConns:     map[*ssh.ServerConn]string{},
+		sshInbound:   map[*ssh.ServerConn]*inboundTrack{},
+		exitInbound:  map[*quic.Conn]*inboundTrack{},
 		connActive:   map[*ssh.ServerConn]*sshActivityConn{},
 		exitRegistry: exit.NewRegistry(),
 		quietWindow:  defaultQuietWindow,
@@ -241,21 +308,58 @@ func newInnerServer(hostKey ed25519.PrivateKey, shell string) *innerServer {
 	return s
 }
 
+// setRoom records the node's current room ID for identity headers injected on
+// forwarded HTTP requests.
+func (s *innerServer) setRoom(room string) {
+	room = strings.TrimSpace(room)
+	s.mu.Lock()
+	s.room = room
+	s.mu.Unlock()
+}
+
+// callerIdentity resolves the live identity tuple (name, room, key) for an
+// authenticated caller fingerprint under s.mu.RLock(). Name prefers Node then
+// Device (matching inbound session display naming) and is empty when unset;
+// room is empty when the node has no room state yet.
+func (s *innerServer) callerIdentity(fp string) (name, room, key string) {
+	key = fp
+	s.mu.RLock()
+	id := s.peerInfo[fp]
+	room = s.room
+	s.mu.RUnlock()
+	if id.Node != "" {
+		name = id.Node
+	} else if id.Device != "" {
+		name = id.Device
+	}
+	return name, room, key
+}
+
 // setKeys replaces the authorized caller keys. Inner SSH connections of keys
 // no longer authorized are closed at once: a revoked direct (non-relay) SSH
 // session is terminated by the node, since no relay sits in its data path.
 func (s *innerServer) setKeys(lines []string) {
 	keys := map[string]bool{}
 	fps := map[string]bool{}
+	peerInfo := map[string]proto.PeerIdentity{}
 	edKeys := map[string]ed25519.PublicKey{}
 	for _, l := range lines {
-		pk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(l))
+		pk, comment, _, _, err := ssh.ParseAuthorizedKey([]byte(l))
 		if err != nil {
 			continue
 		}
 		fp := ssh.FingerprintSHA256(pk)
 		keys[string(pk.Marshal())] = true
 		fps[fp] = true
+		id := proto.ParseAuthorizedKeyComment(comment)
+		prev := peerInfo[fp]
+		if id.Node != "" {
+			prev.Node = id.Node
+		}
+		if id.Device != "" {
+			prev.Device = id.Device
+		}
+		peerInfo[fp] = prev
 		if pk.Type() == ssh.KeyAlgoED25519 {
 			if cpk, ok := pk.(ssh.CryptoPublicKey); ok {
 				if edPub, ok := cpk.CryptoPublicKey().(ed25519.PublicKey); ok && len(edPub) == ed25519.PublicKeySize {
@@ -266,11 +370,18 @@ func (s *innerServer) setKeys(lines []string) {
 	}
 	s.mu.Lock()
 	prevFps := s.fps
-	s.keys, s.fps = keys, fps
+	s.keys, s.fps, s.peerInfo = keys, fps, peerInfo
 	var revoked []*ssh.ServerConn
 	for sc, fp := range s.sshConns {
 		if !fps[fp] {
 			revoked = append(revoked, sc)
+		}
+	}
+	exitRevoked := false
+	for qc, tr := range s.exitInbound {
+		if !fps[tr.fp] {
+			delete(s.exitInbound, qc)
+			exitRevoked = true
 		}
 	}
 	s.mu.Unlock()
@@ -299,6 +410,10 @@ func (s *innerServer) setKeys(lines []string) {
 	for _, sc := range revoked {
 		_ = sc.Close()
 	}
+	s.publishInboundSessions()
+	if exitRevoked {
+		s.upgradeIfIdle()
+	}
 }
 
 // authExitConn checks whether pubKeyWire / fp is currently authorized and, if
@@ -306,13 +421,39 @@ func (s *innerServer) setKeys(lines []string) {
 // under s.mu eliminates the setKeys revocation TOCTOU window (mirroring
 // trackConn for inner SSH connections).
 func (s *innerServer) authExitConn(pubKeyWire []byte, fp string, conn *quic.Conn, onRevoke func()) bool {
+	return s.authExitConnWithRoute(pubKeyWire, fp, conn, "", onRevoke)
+}
+
+func (s *innerServer) authExitConnWithRoute(pubKeyWire []byte, fp string, conn *quic.Conn, route string, onRevoke func()) bool {
+	now := s.nowUTC()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if !s.keys[string(pubKeyWire)] || !s.fps[fp] {
+		s.mu.Unlock()
 		return false
 	}
 	s.exitRegistry.Register(fp, conn, onRevoke)
+	if conn != nil {
+		s.exitInbound[conn] = &inboundTrack{
+			id:        fmt.Sprintf("exit-%d", s.inboundSeq.Add(1)),
+			service:   "exit",
+			fp:        fp,
+			route:     route,
+			startedAt: now,
+			updatedAt: now,
+		}
+	}
+	s.mu.Unlock()
+	s.publishInboundSessions()
 	return true
+}
+
+func (s *innerServer) untrackExitConn(fp string, conn *quic.Conn) {
+	s.exitRegistry.Unregister(fp, conn)
+	s.mu.Lock()
+	delete(s.exitInbound, conn)
+	s.mu.Unlock()
+	s.publishInboundSessions()
+	s.upgradeIfIdle()
 }
 
 // removedKey reports whether fps is missing a key that prevFps held: a caller
@@ -331,17 +472,49 @@ func removedKey(prevFps, fps map[string]bool) bool {
 // Re-checking under s.mu closes the TOCTOU window if setKeys revoked the key
 // between PublicKeyCallback and trackConn.
 func (s *innerServer) trackConn(sc *ssh.ServerConn) bool {
+	return s.trackConnWithRoute(sc, "")
+}
+
+func (s *innerServer) trackConnWithRoute(sc *ssh.ServerConn, route string) bool {
 	fp := ""
 	if sc.Permissions != nil {
 		fp = sc.Permissions.Extensions["fp"]
 	}
+	now := s.nowUTC()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if !s.fps[fp] {
+		s.mu.Unlock()
 		return false
 	}
 	s.sshConns[sc] = fp
+	s.sshInbound[sc] = &inboundTrack{
+		id:        fmt.Sprintf("ssh-%d", s.inboundSeq.Add(1)),
+		service:   "ssh",
+		fp:        fp,
+		route:     route,
+		startedAt: now,
+		updatedAt: now,
+	}
+	s.mu.Unlock()
+	s.publishInboundSessions()
 	return true
+}
+
+func (s *innerServer) updateSSHRoute(sc *ssh.ServerConn, route string) {
+	if route == "" {
+		return
+	}
+	s.mu.Lock()
+	tr, ok := s.sshInbound[sc]
+	changed := ok && tr.route != route
+	if changed {
+		tr.route = route
+		tr.updatedAt = s.nowUTC()
+	}
+	s.mu.Unlock()
+	if changed {
+		s.publishInboundSessions()
+	}
 }
 
 // untrackConn deregisters a finished inner SSH connection and, if it was the
@@ -349,9 +522,92 @@ func (s *innerServer) trackConn(sc *ssh.ServerConn) bool {
 func (s *innerServer) untrackConn(sc *ssh.ServerConn) {
 	s.mu.Lock()
 	delete(s.sshConns, sc)
+	delete(s.sshInbound, sc)
 	delete(s.connActive, sc)
 	s.mu.Unlock()
+	s.publishInboundSessions()
 	s.upgradeIfIdle()
+}
+
+// inboundSessionsSnapshot builds a deterministic snapshot of all active
+// inbound SSH and Exit sessions, sorted by StartedAt desc, Peer asc, ID asc.
+func (s *innerServer) inboundSessionsSnapshot() []InboundSession {
+	s.mu.RLock()
+	total := len(s.sshInbound) + len(s.exitInbound)
+	if total == 0 {
+		s.mu.RUnlock()
+		return nil
+	}
+	type item struct {
+		rec       InboundSession
+		startedAt time.Time
+	}
+	items := make([]item, 0, total)
+	appendTrack := func(tr *inboundTrack) {
+		id := s.peerInfo[tr.fp]
+		device := ""
+		if id.Node != "" && id.Device != "" {
+			device = id.Device
+		}
+		items = append(items, item{
+			rec: InboundSession{
+				ID:        tr.id,
+				Service:   tr.service,
+				Peer:      id.DisplayName(tr.fp),
+				PeerKind:  id.Kind(),
+				Device:    device,
+				FP:        tr.fp,
+				Route:     tr.route,
+				StartedAt: tr.startedAt.UTC().Format(time.RFC3339Nano),
+				UpdatedAt: tr.updatedAt.UTC().Format(time.RFC3339Nano),
+			},
+			startedAt: tr.startedAt,
+		})
+	}
+	for _, tr := range s.sshInbound {
+		appendTrack(tr)
+	}
+	for _, tr := range s.exitInbound {
+		appendTrack(tr)
+	}
+	s.mu.RUnlock()
+
+	sort.Slice(items, func(i, j int) bool {
+		if !items[i].startedAt.Equal(items[j].startedAt) {
+			return items[i].startedAt.After(items[j].startedAt)
+		}
+		if items[i].rec.Peer != items[j].rec.Peer {
+			return items[i].rec.Peer < items[j].rec.Peer
+		}
+		return items[i].rec.ID < items[j].rec.ID
+	})
+	out := make([]InboundSession, len(items))
+	for i, it := range items {
+		out[i] = it.rec
+	}
+	return out
+}
+
+func (s *innerServer) publishInboundSessions() {
+	if s.status == nil {
+		return
+	}
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
+	s.status.updateInboundSessions(s.inboundSessionsSnapshot())
+}
+
+// markConnected records a live relay connection in $state/daemon.json while
+// atomically carrying forward any surviving inbound sessions, serialized with
+// concurrent publishInboundSessions calls.
+func (s *innerServer) markConnected(ls liveStatus) {
+	if s.status == nil {
+		return
+	}
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
+	ls.InboundSessions = s.inboundSessionsSnapshot()
+	s.status.connected(ls)
 }
 
 // setControl records the active relay control stream (or clears it on
@@ -393,13 +649,16 @@ func (s *innerServer) exitHandler(exitSrv *exit.Server) listener.ExitHandler {
 		if srv == nil {
 			srv = &exit.Server{}
 		}
+		route := listener.ClassifyRoute(pathKind, conn.RemoteAddr())
 		srv.ServeConn(ctx, conn, stream0, exit.ServeOptions{
-			PrefaceTimeout:  directPrefaceTimeout,
-			HostPub:         hostPub,
-			AuthAndRegister: s.authExitConn,
-			Unregister:      s.exitRegistry.Unregister,
-			OnAuthSuccess:   onAuthSuccess,
-			PathKind:        pathKind,
+			PrefaceTimeout: directPrefaceTimeout,
+			HostPub:        hostPub,
+			AuthAndRegister: func(pubKeyWire []byte, fp string, c *quic.Conn, onRevoke func()) bool {
+				return s.authExitConnWithRoute(pubKeyWire, fp, c, route, onRevoke)
+			},
+			Unregister:    s.untrackExitConn,
+			OnAuthSuccess: onAuthSuccess,
+			PathKind:      pathKind,
 		})
 	})
 }
@@ -437,15 +696,16 @@ func (s *innerServer) serveStream(c net.Conn) {
 	case proto.StreamSSH:
 		// A bare `ssh` / ProxyJump / legacy `tunn dial` stream: serve the
 		// inner sshd directly, with no preface sniff and no timer.
-		s.serveConn(c)
+		s.serveConn(listener.WithRouteKind(c, "relay"))
 	case proto.StreamSSHResume:
 		// A resumed session: the caller wrote the resume magic first, so the
 		// stream goes straight to the listener's resume manager (no sniff,
 		// works at any RTT). When no listener is wired, fall back to bare sshd.
+		rc := listener.WithRouteKind(c, "relay")
 		if s.direct != nil {
-			s.direct.ServeResume(c)
+			s.direct.ServeResume(rc)
 		} else {
-			s.serveConn(c)
+			s.serveConn(rc)
 		}
 	case proto.StreamPunch:
 		s.servePunch(c)
@@ -536,14 +796,25 @@ func (s *innerServer) serveConn(c net.Conn) {
 	}
 	_ = c.SetDeadline(time.Time{})
 	defer sc.Close()
-	if !s.trackConn(sc) {
+	if !s.trackConnWithRoute(sc, listener.ConnRouteKind(c)) {
 		return
 	}
 	s.mu.Lock()
 	s.connActive[sc] = ac
 	s.mu.Unlock()
 	defer s.untrackConn(sc)
-	cs := &connState{} // Bind the resumed session (if this conn is one) to the caller's key
+	listener.OnConnRouteChange(c, func(newRoute string) {
+		s.updateSSHRoute(sc, newRoute)
+	})
+	defer listener.OnConnRouteChange(c, nil)
+	if r := listener.ConnRouteKind(c); r != "" {
+		s.updateSSHRoute(sc, r)
+	}
+	fp := ""
+	if sc.Permissions != nil {
+		fp = sc.Permissions.Extensions["fp"]
+	}
+	cs := &connState{fp: fp} // Bind the resumed session (if this conn is one) to the caller's key
 	// fingerprint, so setKeys can revoke it — active or detached — when the
 	// key is removed. A bare (non-resume) conn has no VirtualConn to bind.
 	s.bindSSHResumeOwner(c, sc)
@@ -622,19 +893,11 @@ func (s *innerServer) forward(nc ssh.NewChannel, cs *connState) {
 		return
 	}
 	go ssh.DiscardRequests(reqs)
-	done := make(chan struct{})
-	go func() {
-		_, _ = io.Copy(c, ch)
-		if tc, ok := c.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		}
-		close(done)
-	}()
-	_, _ = io.Copy(ch, c)
-	_ = ch.CloseWrite()
-	<-done
-	_ = ch.Close()
-	_ = c.Close()
+	var fp string
+	if cs != nil {
+		fp = cs.fp
+	}
+	s.forwardConn(ch, c, d.Host, port, fp)
 }
 
 func isLoopback(host string) bool {
@@ -655,13 +918,21 @@ const loopbackDialTimeout = 2500 * time.Millisecond
 // IP literal is dialed as-is and "localhost" probes IPv4 then IPv6 rather than
 // hardcoding 127.0.0.1. isLoopback has already vetted the host.
 func dialLoopback(host string, port int) (net.Conn, error) {
+	return dialLoopbackContext(context.Background(), host, port)
+}
+
+func dialLoopbackContext(ctx context.Context, host string, port int) (net.Conn, error) {
 	p := strconv.Itoa(port)
+	d := net.Dialer{Timeout: loopbackDialTimeout}
 	if host == "localhost" {
-		c, err4 := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", p), loopbackDialTimeout)
+		c, err4 := d.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", p))
 		if err4 == nil {
 			return c, nil
 		}
-		c, err6 := net.DialTimeout("tcp", net.JoinHostPort("::1", p), loopbackDialTimeout)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		c, err6 := d.DialContext(ctx, "tcp", net.JoinHostPort("::1", p))
 		if err6 == nil {
 			return c, nil
 		}
@@ -672,7 +943,7 @@ func dialLoopback(host string, port int) (net.Conn, error) {
 		// Unreachable: forward rejects a non-loopback host first.
 		return nil, fmt.Errorf("not a loopback address: %q", host)
 	}
-	return net.DialTimeout("tcp", net.JoinHostPort(ip.String(), p), loopbackDialTimeout)
+	return d.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), p))
 }
 
 // loadOrCreateHostKey keeps a persistent ed25519 host key in the node's data

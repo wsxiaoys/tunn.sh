@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { afterEach, describe, it } from "node:test";
 import worker from "../src/index.ts";
 
@@ -753,5 +754,250 @@ describe("POST /feedback", () => {
     assert.equal(attachedText, JSON.stringify(nested));
     assert.ok(!attachedText.includes("\n"));
     assert.ok(attachedText.length <= 128 * 1024);
+  });
+
+  it("drops 0-node/0-round empty dial-probe submissions with 200 without calling Discord", async () => {
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls++;
+      return new Response(null, { status: 204 });
+    };
+
+    const roboMeta = JSON.stringify({
+      platform: "android",
+      osVersion: "16",
+      appVersion: "1.5.0",
+      buildNumber: "1854",
+      deviceModel: "Google sdk_gphone64_arm64",
+      diagnostics: "10:04:16.470 No online nodes in room to probe.",
+    });
+
+    const resp = await worker.fetch(
+      makeFeedbackRequest({
+        message: "[dial-probe] 0 node(s), 0 round(s)",
+        meta: roboMeta,
+      }),
+      makeEnv(),
+    );
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get("Cache-Control"), "no-store");
+    assert.deepEqual(await resp.json(), { ok: true });
+    assert.equal(fetchCalls, 0);
+
+    // Zero-size log part is ignored by parsing (debugLog === undefined), so it is also dropped.
+    const emptyLog = new File([], "debug.log", { type: "text/plain" });
+    const respEmptyLog = await worker.fetch(
+      makeFeedbackRequest({
+        message: "[dial-probe] 0 node(s), 0 round(s)",
+        meta: roboMeta,
+        log: emptyLog,
+      }),
+      makeEnv(),
+    );
+    assert.equal(respEmptyLog.status, 200);
+    assert.deepEqual(await respEmptyLog.json(), { ok: true });
+    assert.equal(fetchCalls, 0);
+  });
+
+  it("forwards 0-node/0-round dial-probe submissions when a non-empty log or screenshot is attached", async () => {
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls++;
+      return new Response(null, { status: 204 });
+    };
+
+    const logFile = new File(["10:04:16.470 probe trace\n"], "debug.log", {
+      type: "text/plain",
+    });
+    const respWithLog = await worker.fetch(
+      makeFeedbackRequest({
+        message: "[dial-probe] 0 node(s), 0 round(s)",
+        log: logFile,
+      }),
+      makeEnv(),
+    );
+    assert.equal(respWithLog.status, 200);
+    assert.deepEqual(await respWithLog.json(), { ok: true });
+    assert.equal(fetchCalls, 1);
+
+    const png = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "shot.png", {
+      type: "image/png",
+    });
+    const respWithShot = await worker.fetch(
+      makeFeedbackRequest({
+        message: "[dial-probe] 0 node(s), 0 round(s)",
+        screenshot: png,
+      }),
+      makeEnv(),
+    );
+    assert.equal(respWithShot.status, 200);
+    assert.deepEqual(await respWithShot.json(), { ok: true });
+    assert.equal(fetchCalls, 2);
+  });
+
+  it("forwards non-empty dial-probe and ordinary feedback messages unchanged", async () => {
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls++;
+      return new Response(null, { status: 204 });
+    };
+
+    const respOneRound = await worker.fetch(
+      makeFeedbackRequest({
+        message: "[dial-probe] 0 node(s), 1 round(s)",
+      }),
+      makeEnv(),
+    );
+    assert.equal(respOneRound.status, 200);
+    assert.deepEqual(await respOneRound.json(), { ok: true });
+    assert.equal(fetchCalls, 1);
+
+    const respOrdinary = await worker.fetch(
+      makeFeedbackRequest({
+        message: "Normal user feedback message",
+      }),
+      makeEnv(),
+    );
+    assert.equal(respOrdinary.status, 200);
+    assert.deepEqual(await respOrdinary.json(), { ok: true });
+    assert.equal(fetchCalls, 2);
+  });
+});
+
+describe("feedback_worker.json shared contract", () => {
+  const contractUrl = new URL("../../../testdata/contracts/feedback_worker.json", import.meta.url);
+  const contract = JSON.parse(fs.readFileSync(contractUrl, "utf8"));
+
+  it("matches multipart fields, meta keys, MIME allowlists, and limit boundaries", async () => {
+    assert.equal(contract.version, 1);
+    assert.equal(contract.contract, "feedback_worker");
+    assert.equal(contract.endpoint_path, "/feedback");
+    assert.equal(contract.method, "POST");
+    assert.deepEqual(contract.multipart_fields, [
+      "message",
+      "contact",
+      "meta",
+      "screenshot",
+      "log",
+    ]);
+    assert.deepEqual(contract.meta_keys, [
+      "platform",
+      "appVersion",
+      "buildNumber",
+      "osVersion",
+      "deviceModel",
+      "diagnostics",
+      "dialProbeRounds",
+    ]);
+
+    let capturedForm = null;
+    globalThis.fetch = async (_url, init) => {
+      capturedForm = init.body;
+      return new Response(null, { status: 204 });
+    };
+
+    // Exercise every allowed screenshot MIME and every meta key.
+    const mimeEntries = Object.entries(contract.allowed_screenshot_mimes);
+    const shots = mimeEntries.map(
+      ([mime, ext], idx) => new File([new Uint8Array([1, 2, 3, idx])], `s${idx}.${ext}`, { type: mime }),
+    );
+    assert.ok(shots.length <= contract.limits.max_screenshot_count);
+    const logFile = new File(["log line\n"], "debug.log", { type: "text/plain" });
+    const resp = await worker.fetch(
+      makeFeedbackRequest({
+        message: "Contract test submission",
+        contact: "@tester",
+        meta: JSON.stringify({
+          platform: "ios",
+          appVersion: "1.5.0",
+          buildNumber: "42",
+          osVersion: "18.2",
+          deviceModel: "iPhone16,1",
+          diagnostics: "diag line",
+          dialProbeRounds: 1,
+        }),
+        screenshot: shots,
+        log: logFile,
+      }),
+      makeEnv(),
+    );
+    assert.equal(resp.status, contract.responses.ok.status);
+    assert.deepEqual(await resp.json(), contract.responses.ok.wire);
+    assert.ok(capturedForm instanceof FormData);
+
+    // Verify limit boundaries match contract constants.
+    const overMaxShots = Array.from(
+      { length: contract.limits.max_screenshot_count + 1 },
+      (_, i) => new File([new Uint8Array([1, 2, 3])], `s${i}.png`, { type: "image/png" }),
+    );
+    const respTooManyShots = await worker.fetch(
+      makeFeedbackRequest({ message: "hi", screenshot: overMaxShots }),
+      makeEnv(),
+    );
+    assert.equal(respTooManyShots.status, 400);
+
+    const overMaxShotBytes = new File(
+      [new Uint8Array(contract.limits.max_screenshot_bytes + 1)],
+      "huge.png",
+      { type: "image/png" },
+    );
+    const respShotBytes = await worker.fetch(
+      makeFeedbackRequest({ message: "hi", screenshot: overMaxShotBytes }),
+      makeEnv(),
+    );
+    assert.equal(respShotBytes.status, 413);
+    assert.deepEqual(await respShotBytes.json(), { error: "screenshot exceeds 2 MiB limit" });
+
+    const overMaxLogBytes = new File(
+      [new Uint8Array(contract.limits.max_log_bytes + 1)],
+      "debug.log",
+      { type: "text/plain" },
+    );
+    const respLogBytes = await worker.fetch(
+      makeFeedbackRequest({ message: "hi", log: overMaxLogBytes }),
+      makeEnv(),
+    );
+    assert.equal(respLogBytes.status, 413);
+
+    const overMaxMeta = await worker.fetch(
+      makeFeedbackRequest({
+        message: "hi",
+        meta: "x".repeat(contract.limits.max_meta_length + 1),
+      }),
+      makeEnv(),
+    );
+    assert.equal(overMaxMeta.status, 400);
+  });
+
+  it("enforces structured dialProbeRounds and legacy empty-dial-probe cases", async () => {
+    for (const tc of contract.empty_dial_probe_cases) {
+      let fetchCalls = 0;
+      globalThis.fetch = async () => {
+        fetchCalls++;
+        return new Response(null, { status: 204 });
+      };
+
+      const fields = {
+        message: tc.message,
+        meta: JSON.stringify(tc.meta),
+      };
+      if (tc.has_screenshot) {
+        fields.screenshot = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "shot.png", {
+          type: "image/png",
+        });
+      }
+      if (tc.has_log) {
+        fields.log = new File(["trace line\n"], "debug.log", { type: "text/plain" });
+      }
+
+      const resp = await worker.fetch(makeFeedbackRequest(fields), makeEnv());
+      assert.equal(resp.status, 200, `case ${tc.name}: status`);
+      assert.deepEqual(await resp.json(), { ok: true }, `case ${tc.name}: body`);
+      assert.equal(
+        fetchCalls,
+        tc.expect_forwarded ? 1 : 0,
+        `case ${tc.name}: expected forwarded=${tc.expect_forwarded}`,
+      );
+    }
   });
 });

@@ -2,8 +2,9 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
-import 'package:tunn_app/features/room/domain/room_agents_decoder.dart';
-import 'package:tunn_app/features/room/domain/room_identity.dart';
+
+/// The active section within the Room tab (`Nodes`, `Agents`, or `Web`).
+enum RoomSection { nodes, agents, web }
 
 /// The tunn.sh room as `ssh tunn.sh info --json` reports it.
 ///
@@ -118,53 +119,6 @@ class RoomInfo {
     if (relayHostKey.isNotEmpty) 'relay_host_key': relayHostKey,
   };
 
-  /// Returns a copy of this room where every node with a sealed
-  /// [RoomNode.agentsBlob] has its [RoomNode.agents] populated by verifying,
-  /// unsealing, decrypting, and validating the blob against [identity].
-  ///
-  /// Any node whose blob fails verification/decryption or is not addressed to
-  /// [identity] yields an empty agent list (fail closed). Nodes without a blob
-  /// keep their existing [RoomNode.agents] (empty for JSON-parsed nodes).
-  RoomInfo withDecodedAgents(
-    RoomIdentity identity, {
-    required RoomAgentsDecoder decoder,
-  }) {
-    final seed = decoder.identitySeed32(identity);
-    return RoomInfo(
-      room: room,
-      self: self,
-      devices: devices,
-      relayHostKey: relayHostKey,
-      nodes: [
-        for (final node in nodes)
-          if (node.agentsBlob != null)
-            _decodeNodeAgents(node, seed, decoder)
-          else
-            node,
-      ],
-    );
-  }
-
-  RoomNode _decodeNodeAgents(
-    RoomNode node,
-    Uint8List? seed,
-    RoomAgentsDecoder decoder,
-  ) {
-    if (seed == null) {
-      return node.withAgents(const <RoomAgent>[], verified: false);
-    }
-    final decoded = decoder.tryOpenRoomAgentsBlob(
-      blob: node.agentsBlob!,
-      roomId: room,
-      hostKey: node.hostKey,
-      recipientSeed: seed,
-    );
-    return node.withAgents(
-      decoded ?? const <RoomAgent>[],
-      verified: decoded != null,
-    );
-  }
-
   static Map<String, Object?>? _tryDecodeObject(String line) {
     try {
       final decoded = jsonDecode(line);
@@ -184,7 +138,7 @@ class RoomInfo {
 ///
 /// It is never parsed straight from `info --json`: the relay carries the agent
 /// list sealed inside [RoomAgentsBlob], so instances are produced only by a
-/// [RoomAgentsDecoder], after the blob has been verified and decrypted.
+/// `RoomAgentsDecoder`, after the blob has been verified and decrypted.
 class RoomAgent {
   const RoomAgent({
     required this.tab,
@@ -394,7 +348,7 @@ class RoomNode {
   final List<RoomAgent> agents;
 
   /// Raw sealed agent snapshot from `nodes[].blob`, awaiting verification and
-  /// decryption via [RoomInfo.withDecodedAgents]. Live-only: intentionally
+  /// decryption via `RoomInfoAgentsDecoding.withDecodedAgents`. Live-only: intentionally
   /// omitted from [toJson].
   final RoomAgentsBlob? agentsBlob;
 

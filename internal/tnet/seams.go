@@ -10,6 +10,7 @@ package tnet
 
 import (
 	"context"
+	"io"
 
 	"tunn.sh/internal/device/relayssh"
 	"tunn.sh/internal/exit"
@@ -103,13 +104,29 @@ func (c *Client) DialExitDirect(ctx context.Context, node exit.ExitNode) (exit.D
 	return dialFn(dialCtx, node)
 }
 
-// MarkPeerRelayDegraded marks relayName as degraded for node on the client's
-// exit dialer.
-func (c *Client) MarkPeerRelayDegraded(node exit.ExitNode, relayName string) {
-	c.mu.RLock()
-	d := c.dialer
-	c.mu.RUnlock()
-	if d != nil {
-		d.MarkPeerRelayDegraded(node, relayName)
+// ExitDegradedRelays returns the shared degraded-relay tracker used by this
+// client's exit dialer so exit.Client instances operate on the same ledger.
+func (c *Client) ExitDegradedRelays() *exit.DegradedRelayTracker {
+	if c == nil {
+		return nil
+	}
+	return c.degradedRelays
+}
+
+// ExitClientConfig builds an exit.ClientConfig wired to this client's 3-mode
+// exit dialers (auto, peer-relay, direct), shared degraded-relay ledger, and
+// reset cleanup.
+func (c *Client) ExitClientConfig(logw io.Writer, onStatusChange func(exit.ExitNode, exit.Status)) exit.ClientConfig {
+	if logw == nil {
+		logw = c.logOut
+	}
+	return exit.ClientConfig{
+		Dial:           c.DialExit,
+		PeerRelayDial:  c.DialExitPeerRelay,
+		DirectDial:     c.DialExitDirect,
+		DegradedRelays: c.degradedRelays,
+		OnStatusChange: onStatusChange,
+		OnReset:        c.ClearExitDegraded,
+		Log:            logw,
 	}
 }

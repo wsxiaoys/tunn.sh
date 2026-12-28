@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/netip"
-	"strings"
 	"time"
 
 	"tunn.sh/internal/x/link/pathscore"
@@ -41,6 +40,17 @@ func sessionClosedChan(sess ExitSession) <-chan struct{} {
 func sessionHasStats(sess ExitSession) bool {
 	_, ok := sess.(sessionStatsProvider)
 	return ok
+}
+
+type sessionRoamCloseProvider interface {
+	ClosedByRoam() bool
+}
+
+func sessionClosedByRoam(sess ExitSession) bool {
+	if rp, ok := sess.(sessionRoamCloseProvider); ok {
+		return rp.ClosedByRoam()
+	}
+	return false
 }
 
 func (c *Client) prepareProbeLocked(
@@ -226,10 +236,10 @@ func (c *Client) sessionMonitorLoop(
 			return false
 		}
 		candStatus := StatusFromPathKind(out.res.PathKind)
-		candRelay := strings.TrimSpace(out.res.RelayName)
+		candRelay := normalizeRelayName(out.res.RelayName)
 		kindOK := (out.wantPeerRelay && candStatus == StatusPeerRelay) ||
 			(!out.wantPeerRelay && (candStatus == StatusDirect || candStatus == StatusDirectWAN))
-		if out.wantPeerRelay && curStatus == StatusPeerRelay && curRelayName != "" && candRelay != "" && candRelay == curRelayName {
+		if out.wantPeerRelay && curStatus == StatusPeerRelay && curRelayName != "" && candRelay != "" && candRelay == normalizeRelayName(curRelayName) {
 			kindOK = false
 		}
 		curSnap := out.curSnap
@@ -252,7 +262,7 @@ func (c *Client) sessionMonitorLoop(
 		if kindOK && out.res.RTT > 0 && out.res.HandshakeLost == 0 && pathscore.ShouldSwitch(curSnap, candSnap, out.opts) {
 			cancelActiveProbe()
 			candRemoteIP := resolveDialRemoteIP(out.res)
-			c.swapSession(myGen, curMS, out.res.Session, candStatus, candRelay, candRemoteIP, out.res.RTT, curSnap.RTT)
+			c.swapSessionWithClose(myGen, curMS, out.res.Session, candStatus, candRelay, candRemoteIP, out.res.RTT, curSnap.RTT, curSnap.LossRate >= 1.0)
 			return true
 		}
 		_ = out.res.Session.Close()
@@ -264,7 +274,7 @@ func (c *Client) sessionMonitorLoop(
 			return
 		}
 		cancelActiveProbe()
-		if curStatus == StatusPeerRelay && curRelayName != "" {
+		if curStatus == StatusPeerRelay && curRelayName != "" && !sessionClosedByRoam(curMS.sess) {
 			c.markRelayDegraded(node, curRelayName)
 		}
 		c.evictActiveSession(myGen, curMS, errSessionClosed)
@@ -378,6 +388,30 @@ func (c *Client) sessionMonitorLoop(
 			if healthyWindow {
 				degradeAttempt = 0
 				nextDegradeProbeAt = time.Time{}
+			}
+
+			if curStatus == StatusDirectWAN && degradedTrigger {
+				stats.tr.ResetSuspect()
+				if c.peerRelayDialFn != nil && !(probePending > 0 && probeEmergency) &&
+					(nextDegradeProbeAt.IsZero() || !now.Before(nextDegradeProbeAt)) {
+					c.logf("exit: direct-wan degraded node=%s rtt=%s loss=%.0f%%",
+						node.Name, curRTT.Round(time.Millisecond), curLoss*100)
+					degradedCur := pathscore.Snapshot{
+						Kind:     string(StatusDirectWAN),
+						RTT:      curRTT,
+						LossRate: curLoss,
+						LossDeg:  pathscore.IsLossDegraded(curLoss, curRTT),
+					}
+					opts := makeSwitchOpts(now, true)
+					probeSeq++
+					probePending = 0
+					probeEmergency = true
+					probeTryRelayAfter = false
+					pctx := newProbeContext()
+					exclude := c.excludedRelaysFor(node.Name, "")
+					launchProbe(probeSeq, pctx, c.peerRelayDialFn, true, true, exclude, degradedCur, opts)
+					continue
+				}
 			}
 
 			if curStatus == StatusDirectWAN && c.peerRelayDialFn != nil {
@@ -508,6 +542,20 @@ func (c *Client) swapSession(
 	newRTT time.Duration,
 	oldRTT time.Duration,
 ) {
+	c.swapSessionWithClose(myGen, expectedOld, newSess, newStatus, newRelayName, newRemoteIP, newRTT, oldRTT, false)
+}
+
+func (c *Client) swapSessionWithClose(
+	myGen uint64,
+	expectedOld *managedSession,
+	newSess ExitSession,
+	newStatus Status,
+	newRelayName string,
+	newRemoteIP netip.Addr,
+	newRTT time.Duration,
+	oldRTT time.Duration,
+	forceCloseOld bool,
+) {
 	var (
 		closeOld    ExitSession
 		probeLaunch func()
@@ -523,7 +571,7 @@ func (c *Client) swapSession(
 	now := c.now()
 	c.sess = newMS
 	c.status = newStatus
-	c.relayName = strings.TrimSpace(newRelayName)
+	c.relayName = normalizeRelayName(newRelayName)
 	c.switchedAt = now
 	if newRemoteIP.IsValid() {
 		c.remoteIP = newRemoteIP
@@ -534,7 +582,7 @@ func (c *Client) swapSession(
 	relayName := c.relayName
 	if oldMS != nil {
 		oldMS.retiring = true
-		if oldMS.active == 0 {
+		if oldMS.active == 0 || forceCloseOld {
 			closeOld = oldMS.sess
 		} else {
 			if c.retiring == nil {

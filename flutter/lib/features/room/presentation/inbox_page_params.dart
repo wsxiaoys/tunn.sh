@@ -16,8 +16,6 @@ class InboxPageActions {
     this.onOpenNetwork,
     this.networkSubtitle,
     this.onSendFeedback,
-    this.activeWebTabCount = 0,
-    this.onOpenWebHub,
   });
 
   final ValueChanged<InboxProjectionItem> onMarkRead;
@@ -30,8 +28,6 @@ class InboxPageActions {
   final VoidCallback? onOpenNetwork;
   final String? networkSubtitle;
   final VoidCallback? onSendFeedback;
-  final int activeWebTabCount;
-  final VoidCallback? onOpenWebHub;
 }
 
 /// Configuration for the passive iOS push-denied hint banner in [InboxPage].

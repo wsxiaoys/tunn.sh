@@ -14,7 +14,6 @@ import (
 type nodeJSON struct {
 	Name        string    `json:"name"`
 	Fingerprint string    `json:"fingerprint"`
-	Note        string    `json:"note"`
 	Restricted  bool      `json:"restricted"`
 	Added       time.Time `json:"added"`
 }
@@ -23,7 +22,6 @@ func toNodeJSON(nd store.Node) nodeJSON {
 	return nodeJSON{
 		Name:        nd.Name,
 		Fingerprint: nd.Fingerprint(),
-		Note:        store.NormalizeNote(nd.Note),
 		Restricted:  nd.Restricted,
 		Added:       nd.Added,
 	}
@@ -60,7 +58,6 @@ func (s *Server) cmdNodeAdd(sess ssh.Session, res store.LookupResult, ok bool) i
 		flags: map[string]mgmtFlagKind{
 			"--key":        flagSpan,
 			"--name":       flagString,
-			"--note":       flagSpanAllowEmpty,
 			"--restricted": flagBool,
 			"--json":       flagBool,
 		},
@@ -89,24 +86,14 @@ func (s *Server) cmdNodeAdd(sess ssh.Session, res store.LookupResult, ok bool) i
 	}
 
 	roomID := res.Room.ID
-	nd, err := s.Mesh.AddNode(roomID, key, opts.str("--name"))
+	addOpts := store.AddNodeOptions{
+		Name:       opts.str("--name"),
+		Restricted: opts.flag("--restricted"),
+	}
+	nd, err := s.Mesh.AddNodeWithOptions(roomID, key, addOpts)
 	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
-	}
-	if opts.has("--note") {
-		nd, err = s.Mesh.SetNodeNote(roomID, nd.Name, opts.str("--note"))
-		if err != nil {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
-			return 1
-		}
-	}
-	if opts.flag("--restricted") {
-		nd, err = s.Mesh.SetNodeRestricted(roomID, nd.Name, true)
-		if err != nil {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
-			return 1
-		}
 	}
 
 	if opts.flag("--json") {
@@ -123,7 +110,6 @@ func (s *Server) cmdNodeEdit(sess ssh.Session, res store.LookupResult, ok bool) 
 		posName: "node name",
 		flags: map[string]mgmtFlagKind{
 			"--name":       flagString,
-			"--note":       flagSpanAllowEmpty,
 			"--restricted": flagBool,
 			"--json":       flagBool,
 		},
@@ -137,8 +123,8 @@ func (s *Server) cmdNodeEdit(sess ssh.Session, res store.LookupResult, ok bool) 
 		s.writeNodeEditHelp(sess)
 		return 0
 	}
-	if !opts.has("--name") && !opts.has("--note") && !opts.has("--restricted") {
-		fmt.Fprintln(sess.Stderr(), "tunn.sh: at least one of --name, --note, or --restricted is required")
+	if !opts.has("--name") && !opts.has("--restricted") {
+		fmt.Fprintln(sess.Stderr(), "tunn.sh: at least one of --name or --restricted is required")
 		fmt.Fprintln(sess.Stderr())
 		s.writeNodeEditHelp(sess.Stderr())
 		return 2
@@ -149,62 +135,29 @@ func (s *Server) cmdNodeEdit(sess ssh.Session, res store.LookupResult, ok bool) 
 
 	roomID := res.Room.ID
 	target := opts.arg(0)
-	curName := target
-	renamed := false
-	var nd store.Node
-
+	var editOpts store.EditNodeOptions
 	if opts.has("--name") {
-		newName := opts.str("--name")
-		if newName != curName {
-			nd, err = s.Mesh.UpdateNode(roomID, curName, newName)
-			if err != nil {
-				fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
-				return 1
-			}
-			curName = nd.Name
-			renamed = true
-		} else {
-			room, found, err := s.Mesh.Store.Room(roomID)
-			if err != nil {
-				fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
-				return 1
-			}
-			if !found {
-				fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrNoRoom)
-				return 1
-			}
-			var exists bool
-			nd, exists = room.Node(curName)
-			if !exists {
-				fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrNoMember)
-				return 1
-			}
-		}
+		v := opts.str("--name")
+		editOpts.NewName = &v
 	}
-
-	if opts.has("--note") {
-		nd, err = s.Mesh.SetNodeNote(roomID, curName, opts.str("--note"))
-		if err != nil {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
-			return 1
-		}
-	}
-
 	if opts.has("--restricted") {
-		nd, err = s.Mesh.SetNodeRestricted(roomID, curName, opts.flag("--restricted"))
-		if err != nil {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
-			return 1
-		}
+		v := opts.flag("--restricted")
+		editOpts.Restricted = &v
 	}
+	editRes, err := s.Mesh.EditNode(roomID, target, editOpts)
+	if err != nil {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
+		return 1
+	}
+	nd := editRes.Node
 
 	if opts.flag("--json") {
 		return writeJSON(sess, toNodeJSON(nd))
 	}
-	if renamed {
-		fmt.Fprintf(sess, "renamed %s -> %s\n", target, curName)
+	if editRes.Renamed {
+		fmt.Fprintf(sess, "renamed %s -> %s\n", target, nd.Name)
 	} else {
-		fmt.Fprintf(sess, "updated %s\n", curName)
+		fmt.Fprintf(sess, "updated %s\n", nd.Name)
 	}
 	return 0
 }
@@ -276,8 +229,8 @@ func (s *Server) writeNodeHelp(w io.Writer) {
 	fmt.Fprintln(w)
 	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
 	lines := [][2]string{
-		{"add [--key <pubkey>] [--name <name>] [--note <text>] [--restricted] [--json]", "authorize a node key"},
-		{"edit <name> [--name <new>] [--note <text>] [--restricted=<bool>] [--json]", "rename, annotate, or restrict a node"},
+		{"add [--key <pubkey>] [--name <name>] [--restricted] [--json]", "authorize a node key"},
+		{"edit <name> [--name <new>] [--restricted=<bool>] [--json]", "rename or restrict a node"},
 		{"revoke <name> [--json]", "revoke a node (disconnects if online)"},
 	}
 	for _, l := range lines {
@@ -288,13 +241,12 @@ func (s *Server) writeNodeHelp(w io.Writer) {
 
 func (s *Server) writeNodeAddHelp(w io.Writer) {
 	c := s.Public.SSH()
-	fmt.Fprintln(w, "usage: "+c+" node add [--key <pubkey>] [--name <name>] [--note <text>] [--restricted] [--json]")
+	fmt.Fprintln(w, "usage: "+c+" node add [--key <pubkey>] [--name <name>] [--restricted] [--json]")
 	fmt.Fprintln(w)
 	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
 	lines := [][2]string{
 		{"--key <pubkey>", "authorized_keys public key (reads one line from stdin if omitted)"},
 		{"--name <name>", "node name (derived from key comment if omitted)"},
-		{"--note <text>", "free-text note for the node"},
 		{"--restricted", "restrict the node from reaching other nodes"},
 		{"--json", "print result as JSON"},
 	}
@@ -306,12 +258,11 @@ func (s *Server) writeNodeAddHelp(w io.Writer) {
 
 func (s *Server) writeNodeEditHelp(w io.Writer) {
 	c := s.Public.SSH()
-	fmt.Fprintln(w, "usage: "+c+" node edit <name> [--name <new>] [--note <text>] [--restricted=<bool>] [--json]")
+	fmt.Fprintln(w, "usage: "+c+" node edit <name> [--name <new>] [--restricted=<bool>] [--json]")
 	fmt.Fprintln(w)
 	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
 	lines := [][2]string{
 		{"--name <new>", "rename the node (also renames the same key's device entry, if present)"},
-		{"--note <text>", `set the node's note (--note= or --note "" clears it)`},
 		{"--restricted=<bool>", "set whether the node is restricted (true or false)"},
 		{"--json", "print result as JSON"},
 	}

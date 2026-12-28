@@ -17,22 +17,18 @@ import (
 	"tunn.sh/internal/exit"
 )
 
-// Test seams for desktop exit signer discovery.
-var (
-	exitRunSSHG   = runSSHG
-	exitDialAgent = dialSSHAgent
-	exitUserHome  = os.UserHomeDir
-	exitGetenv    = os.Getenv
-)
-
 type sshGIdentityConfig struct {
 	identityAgent    string
 	identityAgentSet bool
 	identityFiles    []string
 }
 
-func buildSSHGArgs(relay string) (string, []string) {
-	sshCmd := strings.Fields(exitGetenv("TUNN_SSH"))
+func (d exitSignerDeps) buildSSHGArgs(relay string) (string, []string) {
+	getenv := d.Getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	sshCmd := strings.Fields(getenv("TUNN_SSH"))
 	if len(sshCmd) == 0 {
 		sshCmd = []string{"ssh"}
 	}
@@ -46,8 +42,8 @@ func buildSSHGArgs(relay string) (string, []string) {
 	return sshCmd[0], args
 }
 
-func runSSHG(ctx context.Context, relay string) ([]byte, error) {
-	bin, args := buildSSHGArgs(relay)
+func (d exitSignerDeps) runSSHG(ctx context.Context, relay string) ([]byte, error) {
+	bin, args := d.buildSSHGArgs(relay)
 	return exec.CommandContext(ctx, bin, args...).Output()
 }
 
@@ -100,11 +96,11 @@ func trimMatchingQuotes(s string) string {
 	return s
 }
 
-func expandSSHPath(raw, home string) string {
+func (d exitSignerDeps) expandSSHPath(raw, home string) string {
 	if raw == "" {
 		return ""
 	}
-	expanded := os.Expand(raw, exitGetenv)
+	expanded := os.Expand(raw, d.Getenv)
 	if expanded == "" {
 		return ""
 	}
@@ -117,18 +113,18 @@ func expandSSHPath(raw, home string) string {
 	return expanded
 }
 
-func resolveIdentityAgentPath(cfg sshGIdentityConfig, home string) string {
+func (d exitSignerDeps) resolveIdentityAgentPath(cfg sshGIdentityConfig, home string) string {
 	if cfg.identityAgentSet {
 		val := strings.TrimSpace(cfg.identityAgent)
 		if strings.EqualFold(val, "none") {
 			return ""
 		}
 		if val == "SSH_AUTH_SOCK" {
-			return strings.TrimSpace(exitGetenv("SSH_AUTH_SOCK"))
+			return strings.TrimSpace(d.Getenv("SSH_AUTH_SOCK"))
 		}
-		return expandSSHPath(val, home)
+		return d.expandSSHPath(val, home)
 	}
-	return strings.TrimSpace(exitGetenv("SSH_AUTH_SOCK"))
+	return strings.TrimSpace(d.Getenv("SSH_AUTH_SOCK"))
 }
 
 // newDesktopExitSignerSource returns an exit.SignerSource that discovers SSH
@@ -137,14 +133,19 @@ func resolveIdentityAgentPath(cfg sshGIdentityConfig, home string) string {
 // unencrypted IdentityFile keys. Passphrase-protected key files are skipped
 // silently without prompting.
 func newDesktopExitSignerSource(relay string) exit.SignerSource {
+	return newDesktopExitSignerSourceWithDeps(relay, appDeps.ExitSigner)
+}
+
+func newDesktopExitSignerSourceWithDeps(relay string, deps exitSignerDeps) exit.SignerSource {
+	deps = deps.resolve()
 	if strings.TrimSpace(relay) == "" {
 		relay = "tunn.sh"
 	}
 	return func(ctx context.Context) ([]ssh.Signer, func(), error) {
-		home, _ := exitUserHome()
+		home, _ := deps.UserHome()
 
 		var cfg sshGIdentityConfig
-		out, err := exitRunSSHG(ctx, relay)
+		out, err := deps.RunSSHG(ctx, relay)
 		if err == nil && len(out) > 0 {
 			cfg = parseSSHGOutput(string(out))
 		} else {
@@ -161,8 +162,8 @@ func newDesktopExitSignerSource(relay string) exit.SignerSource {
 		)
 
 		// 1. Agent signers first. Keep the socket open only if it yielded signers.
-		if agentPath := resolveIdentityAgentPath(cfg, home); agentPath != "" {
-			if rwc, derr := exitDialAgent(ctx, agentPath); derr == nil && rwc != nil {
+		if agentPath := deps.resolveIdentityAgentPath(cfg, home); agentPath != "" {
+			if rwc, derr := deps.DialAgent(ctx, agentPath); derr == nil && rwc != nil {
 				ag := agent.NewClient(rwc)
 				if agSigners, serr := ag.Signers(); serr == nil && len(agSigners) > 0 {
 					signers = append(signers, agSigners...)
@@ -176,7 +177,7 @@ func newDesktopExitSignerSource(relay string) exit.SignerSource {
 		// 2. Unencrypted identity files next (deduplicated, preserving order).
 		seen := make(map[string]struct{}, len(cfg.identityFiles))
 		for _, rawPath := range cfg.identityFiles {
-			p := expandSSHPath(rawPath, home)
+			p := deps.expandSSHPath(rawPath, home)
 			if p == "" {
 				continue
 			}

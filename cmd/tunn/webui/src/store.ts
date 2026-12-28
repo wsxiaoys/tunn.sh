@@ -1,7 +1,18 @@
-import type { ExitStatus, RewritePrompt, StatusReport } from "./api";
+import type {
+  ExitStatus,
+  PingResult,
+  RewritePrompt,
+  StatusReport,
+} from "./api";
 
 export type ConnectionState = "connecting" | "ok" | "error";
 export type StreamState = "connecting" | "live" | "reconnecting";
+
+export interface LogStreamSlice {
+  lines: string[];
+  streamState: StreamState;
+  autoScroll: boolean;
+}
 
 export interface AppState {
   connection: ConnectionState;
@@ -17,6 +28,11 @@ export interface AppState {
     draftNode: string;
     lastNodesSignature: string;
   };
+  ping: {
+    results: Record<string, PingResult>;
+    busyTargets: Record<string, boolean>;
+    errors: Record<string, string>;
+  };
   rewrite: {
     busy: boolean;
     error: string;
@@ -26,11 +42,8 @@ export interface AppState {
     busy: boolean;
     error: string;
   };
-  logs: {
-    lines: string[];
-    streamState: StreamState;
-    autoScroll: boolean;
-  };
+  logs: LogStreamSlice;
+  nodeLogs: LogStreamSlice;
 }
 
 export const initialState: AppState = {
@@ -47,6 +60,11 @@ export const initialState: AppState = {
     draftNode: "",
     lastNodesSignature: "",
   },
+  ping: {
+    results: {},
+    busyTargets: {},
+    errors: {},
+  },
   rewrite: {
     busy: false,
     error: "",
@@ -57,6 +75,11 @@ export const initialState: AppState = {
     error: "",
   },
   logs: {
+    lines: [],
+    streamState: "connecting",
+    autoScroll: true,
+  },
+  nodeLogs: {
     lines: [],
     streamState: "connecting",
     autoScroll: true,
@@ -75,6 +98,10 @@ export type Action =
   | { type: "EXIT_POST_ERROR"; error: string }
   | { type: "EXIT_POST_FINALLY" }
   | { type: "EXIT_SELECT_DRAFT"; node: string }
+  | { type: "PING_CACHE_LOADED"; results: Record<string, PingResult> }
+  | { type: "PING_START"; target: string }
+  | { type: "PING_SUCCESS"; target: string; result: PingResult }
+  | { type: "PING_ERROR"; target: string; error: string }
   | { type: "REWRITE_START" }
   | { type: "REWRITE_DONE" }
   | { type: "REWRITE_ERROR"; error: string }
@@ -86,7 +113,12 @@ export type Action =
   | { type: "LOGS_LINE"; line: string }
   | { type: "LOGS_ERROR" }
   | { type: "LOGS_CLEAR" }
-  | { type: "LOGS_TOGGLE_AUTOSCROLL" };
+  | { type: "LOGS_TOGGLE_AUTOSCROLL" }
+  | { type: "NODE_LOGS_OPEN" }
+  | { type: "NODE_LOGS_LINE"; line: string }
+  | { type: "NODE_LOGS_ERROR" }
+  | { type: "NODE_LOGS_CLEAR" }
+  | { type: "NODE_LOGS_TOGGLE_AUTOSCROLL" };
 
 function applyExitData(
   prev: AppState["exit"],
@@ -135,6 +167,19 @@ function applyExitData(
     draftNode,
     lastNodesSignature: nodesSig,
   };
+}
+
+export const MAX_LOG_LINES = 1000;
+
+function appendLogLine(lines: string[], line: string): string[] {
+  const next = [...lines, line];
+  return next.length > MAX_LOG_LINES
+    ? next.slice(next.length - MAX_LOG_LINES)
+    : next;
+}
+
+export function normalizePingKey(target: string): string {
+  return target.trim().replace(/\.tunn$/i, "").toLowerCase();
 }
 
 export function reducer(state: AppState, action: Action): AppState {
@@ -228,6 +273,64 @@ export function reducer(state: AppState, action: Action): AppState {
         },
       };
 
+    case "PING_CACHE_LOADED": {
+      const merged: Record<string, PingResult> = { ...state.ping.results };
+      for (const [k, v] of Object.entries(action.results)) {
+        merged[normalizePingKey(k)] = v;
+      }
+      return {
+        ...state,
+        ping: {
+          ...state.ping,
+          results: merged,
+        },
+      };
+    }
+
+    case "PING_START": {
+      const key = normalizePingKey(action.target);
+      const nextErrors = { ...state.ping.errors };
+      delete nextErrors[key];
+      return {
+        ...state,
+        ping: {
+          ...state.ping,
+          busyTargets: { ...state.ping.busyTargets, [key]: true },
+          errors: nextErrors,
+        },
+      };
+    }
+
+    case "PING_SUCCESS": {
+      const key = normalizePingKey(action.target);
+      const nextBusy = { ...state.ping.busyTargets };
+      delete nextBusy[key];
+      const nextErrors = { ...state.ping.errors };
+      delete nextErrors[key];
+      return {
+        ...state,
+        ping: {
+          results: { ...state.ping.results, [key]: action.result },
+          busyTargets: nextBusy,
+          errors: nextErrors,
+        },
+      };
+    }
+
+    case "PING_ERROR": {
+      const key = normalizePingKey(action.target);
+      const nextBusy = { ...state.ping.busyTargets };
+      delete nextBusy[key];
+      return {
+        ...state,
+        ping: {
+          ...state.ping,
+          busyTargets: nextBusy,
+          errors: { ...state.ping.errors, [key]: action.error },
+        },
+      };
+    }
+
     case "REWRITE_START":
       return {
         ...state,
@@ -301,7 +404,7 @@ export function reducer(state: AppState, action: Action): AppState {
         ...state,
         logs: {
           ...state.logs,
-          lines: [...state.logs.lines, action.line],
+          lines: appendLogLine(state.logs.lines, action.line),
         },
       };
 
@@ -329,6 +432,52 @@ export function reducer(state: AppState, action: Action): AppState {
         logs: {
           ...state.logs,
           autoScroll: !state.logs.autoScroll,
+        },
+      };
+
+    case "NODE_LOGS_OPEN":
+      return {
+        ...state,
+        nodeLogs: {
+          ...state.nodeLogs,
+          lines: [],
+          streamState: "live",
+        },
+      };
+
+    case "NODE_LOGS_LINE":
+      return {
+        ...state,
+        nodeLogs: {
+          ...state.nodeLogs,
+          lines: appendLogLine(state.nodeLogs.lines, action.line),
+        },
+      };
+
+    case "NODE_LOGS_ERROR":
+      return {
+        ...state,
+        nodeLogs: {
+          ...state.nodeLogs,
+          streamState: "reconnecting",
+        },
+      };
+
+    case "NODE_LOGS_CLEAR":
+      return {
+        ...state,
+        nodeLogs: {
+          ...state.nodeLogs,
+          lines: [],
+        },
+      };
+
+    case "NODE_LOGS_TOGGLE_AUTOSCROLL":
+      return {
+        ...state,
+        nodeLogs: {
+          ...state.nodeLogs,
+          autoScroll: !state.nodeLogs.autoScroll,
         },
       };
   }

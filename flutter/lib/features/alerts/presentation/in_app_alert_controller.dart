@@ -14,8 +14,10 @@ import 'package:tunn_app/features/room/presentation/room_controller.dart';
 /// deduplication, suppression, coalescing, self-healing, and auto-dismiss are
 /// all managed here without mutating Inbox acknowledgements.
 class InAppAlertController extends ChangeNotifier {
+  static const Duration defaultAutoDismissAfter = Duration(seconds: 10);
+
   InAppAlertController({
-    this.autoDismissAfter = const Duration(seconds: 5),
+    this.autoDismissAfter = defaultAutoDismissAfter,
   });
 
   final Duration autoDismissAfter;

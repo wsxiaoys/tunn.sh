@@ -66,7 +66,11 @@ const (
 	// previously emitted alert (Msg.Dismiss). Node → server only; an old server
 	// ignores an unknown type.
 	TypeAlertDismiss = "alert_dismiss"
-	TypeError        = "error" // server → node, fatal; the server hangs up
+	// TypeNote is a node → server live replacement of the node's short
+	// description parsed from ~/.config/tunn.sh/NOTES.md frontmatter (Msg.Note).
+	// An empty Note clears the node's description. An old server ignores it.
+	TypeNote  = "note"
+	TypeError = "error" // server → node, fatal; the server hangs up
 )
 
 // AgentsBlob is an end-to-end encrypted and host-signed agent snapshot carried
@@ -140,6 +144,10 @@ type Msg struct {
 	// only; additive and omitempty so an old server ignores it and an old node
 	// omits it.
 	Client *ClientBuild `json:"client,omitempty"`
+	// Note is the node's short single-line description parsed from its local
+	// ~/.config/tunn.sh/NOTES.md YAML frontmatter (`description:`). Sent in
+	// TypeHello on connect and in TypeNote on live updates ("" clears it).
+	Note string `json:"note,omitempty"`
 
 	// welcome
 	Room string `json:"room,omitempty"`
@@ -152,6 +160,10 @@ type Msg struct {
 	// Build (e.g. a GitHub Release asset). "" when the server serves binaries
 	// over SSH download instead (local dev/tests).
 	DownloadURL string `json:"download_url,omitempty"`
+	// SignalStream is true when the server accepts client-initiated
+	// StreamSignal yamux streams on this node's tunnel (non-restricted nodes
+	// only). Additive and omitempty: an old server omits it.
+	SignalStream bool `json:"signal_stream,omitempty"`
 
 	// welcome, keys: public keys (authorized_keys format) allowed to open an
 	// inner SSH session on this node.
@@ -189,11 +201,15 @@ const (
 	// it only when resume is enabled. The caller requests it with the
 	// ResumeTargetPrefix marker on the relay's `ssh -W` target.
 	StreamSSHResume = "ssh-resume"
-	// StreamRelay is in-room peer-relay signaling: the server opens one to an
-	// eligible relay node R (RelayControl Role "relay") and one to the target
-	// node B (Role "target"), each carrying one JSON line and expecting one
-	// back (RelayControlResp). A node advertises it in its hello only when its
-	// direct listener is enabled and it did not opt out (--peer-relay=false).
+	// StreamRelay is peer-relay and AMP relay signaling: the server opens one
+	// to an eligible in-room relay node R (RelayControl Role "relay") and one
+	// to the target node B (Role "target"), each carrying one JSON line and
+	// expecting one back (RelayControlResp). Advertising StreamRelay in hello
+	// means the node is willing to serve as an in-room peer relay R (and exit
+	// node) and is omitted when its direct listener is disabled or it opts out
+	// (--peer-relay=false). Every node advertising StreamPunch still accepts
+	// StreamRelay with Role "target" so callers can reach it via AMP or an
+	// in-room peer relay.
 	StreamRelay = "relay"
 	// StreamDiag is an active diagnostic session: the server opens one to a
 	// node and proxies the caller's bytes to it, and the node serves the
@@ -202,6 +218,13 @@ const (
 	// (this stream), a direct QUIC leg (DirectFlagDiag) and a peer-relay leg,
 	// so one node handler gives uniform diagnostics on every route.
 	StreamDiag = "diag"
+	// StreamSignal is a client-initiated multiplexed signaling stream over the
+	// node's existing yamux uplink: the node opens the stream, writes a
+	// StreamHeader{Kind: StreamSignal} line, and then speaks the same NDJSON
+	// SignalReq / SignalResp protocol as `ssh -T <relay> signal`. Accepted
+	// only for non-restricted nodes when the server advertised SignalStream in
+	// TypeWelcome.
+	StreamSignal = "signal"
 )
 
 // ResumeTargetPrefix marks a relayed `ssh -W` target whose node stream must be
@@ -212,7 +235,7 @@ const (
 // resume magic still stays end to end).
 const ResumeTargetPrefix = "resume+"
 
-// StreamHeader is the first line of a server-opened stream.
+// StreamHeader is the first line of a non-control yamux stream.
 type StreamHeader struct {
 	Kind string `json:"kind"`
 }
@@ -356,11 +379,44 @@ func (c *Conn) Send(m Msg) error {
 	return c.enc.Encode(m)
 }
 
+// maxControlLine bounds one control-stream JSON line read by Conn.Recv. It is
+// generous enough for large TypeWelcome/TypeKeys AuthorizedKeys lists and
+// oversized TypeAgents envelopes (which the mesh soft-drops past
+// MaxAgentsBlobBytes) while preventing unbounded memory growth from a hostile
+// peer sending a line without '\n'.
+const maxControlLine = 512 << 10
+
 // Recv reads one message.
 func (c *Conn) Recv() (Msg, error) {
-	line, err := c.r.ReadBytes('\n')
-	if err != nil && len(line) == 0 {
-		return Msg{}, err
+	var line []byte
+	for {
+		frag, err := c.r.ReadSlice('\n')
+		if err == nil {
+			if len(line)+len(frag) > maxControlLine {
+				return Msg{}, errors.New("control: line too long")
+			}
+			if len(line) == 0 {
+				line = frag
+			} else {
+				line = append(line, frag...)
+			}
+			break
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			if len(line)+len(frag) > maxControlLine {
+				return Msg{}, errors.New("control: line too long")
+			}
+			line = append(line, frag...)
+			continue
+		}
+		if len(line)+len(frag) > maxControlLine {
+			return Msg{}, errors.New("control: line too long")
+		}
+		if len(line) == 0 && len(frag) == 0 {
+			return Msg{}, err
+		}
+		line = append(line, frag...)
+		break
 	}
 	var m Msg
 	if err := json.Unmarshal(line, &m); err != nil {

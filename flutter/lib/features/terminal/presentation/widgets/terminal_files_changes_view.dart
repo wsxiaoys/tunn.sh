@@ -3,7 +3,7 @@ import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/domain/git_changes.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
+import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_docs_view.dart';
 
 /// The Changes tab body of [TerminalFilesPanel]: git branch header plus staged,

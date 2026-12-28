@@ -266,32 +266,6 @@ class MockRoomManagementService implements RoomManagementService {
   }
 
   @override
-  Future<void> editNodeNote({
-    required String name,
-    required String note,
-  }) async {
-    final index = _nodes.indexWhere((node) => node.name == name);
-    if (index == -1) {
-      throw StateError('Node "$name" was not found.');
-    }
-    final existing = _nodes[index];
-    _nodes[index] = RoomNode(
-      name: existing.name,
-      status: existing.status,
-      platform: existing.platform,
-      note: note.trim(),
-      restricted: existing.restricted,
-      relay: existing.relay,
-      nat: existing.nat,
-      hostKey: existing.hostKey,
-      shell: existing.shell,
-      agents: existing.agents,
-      agentsBlob: existing.agentsBlob,
-      hasVerifiedAgentsSnapshot: existing.hasVerifiedAgentsSnapshot,
-    );
-  }
-
-  @override
   Future<void> setNodeRestricted(String name, bool restricted) async {
     final index = _nodes.indexWhere((node) => node.name == name);
     if (index == -1) {

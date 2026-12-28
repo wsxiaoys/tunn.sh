@@ -286,8 +286,9 @@ class ShareToAgentCoordinator {
   }
 
   /// Builds the ordered node options for [ShareToAgentSheet]: online nodes
-  /// first (with the currently active/recent terminal node flagged as
-  /// `isRecent`), enriched with live metadata from any cached terminal session.
+  /// first, then wakeable sleeping nodes (each with the currently active/recent
+  /// terminal node flagged as `isRecent` promoted first), then offline nodes,
+  /// enriched with live metadata from any cached terminal session.
   @visibleForTesting
   List<ShareToAgentNodeOption> buildNodeOptions() {
     final roomNodes = _roomController.room?.nodes ?? const <RoomNode>[];
@@ -301,6 +302,7 @@ class ShareToAgentCoordinator {
     };
 
     final onlineOptions = <ShareToAgentNodeOption>[];
+    final sleepingOptions = <ShareToAgentNodeOption>[];
     final offlineOptions = <ShareToAgentNodeOption>[];
 
     for (final node in roomNodes) {
@@ -313,12 +315,17 @@ class ShareToAgentCoordinator {
           session.isConnected &&
           !session.isUsingSnapshotTabs;
 
-      final harnesses = (session != null && session.availableHarnesses.isNotEmpty)
-          ? <String>[
+      final reportedHarnesses = session == null
+          ? const <String>[]
+          : <String>[
               for (final harness in session.availableHarnesses)
                 if (harness.id.trim().isNotEmpty) harness.id.trim(),
-            ]
-          : defaultShareToAgentHarnesses;
+            ];
+      final harnesses = hasLiveSession
+          ? reportedHarnesses
+          : (reportedHarnesses.isNotEmpty
+                ? reportedHarnesses
+                : defaultShareToAgentHarnesses);
 
       final home = session?.filesCache.peekHome;
       final supportsCwd = hasLiveSession ? session.muxer.isNotEmpty : true;
@@ -333,7 +340,7 @@ class ShareToAgentCoordinator {
         isOnline: node.online,
         isSleeping: node.sleeping,
         isRecent: isRecent,
-        harnesses: harnesses.isEmpty ? defaultShareToAgentHarnesses : harnesses,
+        harnesses: harnesses,
         recentDirs: recentDirs,
         home: home,
         supportsCwd: supportsCwd,
@@ -346,6 +353,12 @@ class ShareToAgentCoordinator {
         } else {
           onlineOptions.add(option);
         }
+      } else if (node.sleeping) {
+        if (isRecent) {
+          sleepingOptions.insert(0, option);
+        } else {
+          sleepingOptions.add(option);
+        }
       } else {
         offlineOptions.add(option);
       }
@@ -353,6 +366,7 @@ class ShareToAgentCoordinator {
 
     return List<ShareToAgentNodeOption>.unmodifiable(<ShareToAgentNodeOption>[
       ...onlineOptions,
+      ...sleepingOptions,
       ...offlineOptions,
     ]);
   }
@@ -443,7 +457,7 @@ class ShareToAgentCoordinator {
     ShareToAgentSubmission submission,
     ShareToAgentProgressCallback onProgress,
   ) async {
-    final node = _findOnlineNode(submission.nodeName);
+    final node = _findReachableNode(submission.nodeName);
     if (node == null) {
       return (node: null, error: 'Node "${submission.nodeName}" is offline.');
     }
@@ -584,13 +598,13 @@ class ShareToAgentCoordinator {
     return (node: node, error: null);
   }
 
-  RoomNode? _findOnlineNode(String nodeName) {
+  RoomNode? _findReachableNode(String nodeName) {
     final nodes = _roomController.room?.nodes;
     if (nodes == null) {
       return null;
     }
     for (final node in nodes) {
-      if (node.name == nodeName && node.online) {
+      if (node.name == nodeName && (node.online || node.sleeping)) {
         return node;
       }
     }

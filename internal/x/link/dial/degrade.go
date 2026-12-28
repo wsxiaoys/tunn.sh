@@ -47,6 +47,18 @@ const (
 // lifetime may attempt before falling back to the relay downgrade.
 const maxPortHops = 2
 
+const (
+	// degradePortHopTimeout caps the source-port hop probe during active
+	// direct degradation when ActiveMigrateTimeout is not explicitly overridden.
+	degradePortHopTimeout = 1500 * time.Millisecond
+	// degradeAltDirectHeadStart bounds how long alt-direct probing runs before
+	// peer-relay / central-relay degradation fallback starts concurrently.
+	degradeAltDirectHeadStart = 700 * time.Millisecond
+	// degradePeerRelayHeadStart bounds how long peer-relay downgrade probing
+	// runs before the central-relay fallback starts concurrently.
+	degradePeerRelayHeadStart = 500 * time.Millisecond
+)
+
 // DefaultDegradeBackoff is the retry schedule after a confirmed degradation
 // could not find an acceptable relay/peer-relay swap; the last entry repeats.
 var DefaultDegradeBackoff = []time.Duration{10 * time.Second, 20 * time.Second, 30 * time.Second}
@@ -81,11 +93,18 @@ type directHealth struct {
 	suspectRTT   time.Duration
 	lossSuspect  bool
 	qconn        *quic.Conn
-	prevSent     uint64
-	prevLost     uint64
-	prevWinSent  uint64
-	prevWinLost  uint64
-	hasStats     bool
+	tr           *pathscore.DegradeTracker
+}
+
+func (h *directHealth) trackerLocked() *pathscore.DegradeTracker {
+	if h.tr == nil {
+		h.tr = pathscore.NewDegradeTracker(pathscore.DegradeConfig{
+			MinPackets:          DirectDegradeMinPackets,
+			LazyAnchor:          true,
+			CarryPrevWindowLoss: true,
+		})
+	}
+	return h.tr
 }
 
 func (r *runner) degradeCheckInterval() time.Duration {
@@ -141,6 +160,10 @@ func (r *runner) resetDirectHealth(qconn *quic.Conn, initialRTT time.Duration, r
 		stats = qconn.ConnectionStats()
 		hasStats = true
 	}
+	var baseline time.Duration
+	if !rttPending && initialRTT > 0 {
+		baseline = initialRTT
+	}
 	r.health.mu.Lock()
 	r.health.gen++
 	r.health.baseRTT = 0
@@ -151,19 +174,16 @@ func (r *runner) resetDirectHealth(qconn *quic.Conn, initialRTT time.Duration, r
 	r.health.suspectRTT = 0
 	r.health.lossSuspect = false
 	r.health.qconn = qconn
-	r.health.hasStats = hasStats
-	r.health.prevWinSent = 0
-	r.health.prevWinLost = 0
+	tr := r.health.trackerLocked()
 	if hasStats {
-		r.health.prevSent = stats.PacketsSent
-		r.health.prevLost = stats.PacketsLost
+		tr.Anchor(connStatsFromQUIC(stats), baseline)
 	} else {
-		r.health.prevSent = 0
-		r.health.prevLost = 0
+		tr.Reset()
 	}
-	if !rttPending && initialRTT > 0 {
-		r.health.baseRTT = initialRTT
-		r.health.lastRTT = initialRTT
+	if baseline > 0 {
+		tr.ObserveBaselineRTT(baseline)
+		r.health.baseRTT = tr.BaselineRTT()
+		r.health.lastRTT = baseline
 		r.health.lastSampleAt = r.clockNow()
 	}
 	r.health.mu.Unlock()
@@ -231,94 +251,55 @@ func (r *runner) clearSuspectLocked() {
 	r.health.suspect = false
 	r.health.suspectRTT = 0
 	r.health.lossSuspect = false
+	if r.health.tr != nil {
+		r.health.tr.ResetSuspect()
+	}
 }
 
-// evalStatsWindowLocked checks the live QUIC connection's cumulative packet
-// counters when at least DirectDegradeMinPackets packets have been sent since
-// the prior baseline. Because QUIC declares packet loss ~1 RTT/PTO after send,
-// it also checks the combined (previous + current) window when newly declared
-// losses arrive in a smaller follow-up tick. r.health.mu must be held.
-func (r *runner) evalStatsWindowLocked(curRTT time.Duration) (enough, lossBad bool, smoothedRTT, latestRTT time.Duration) {
+func (r *runner) recordDirectRTTLocked(rtt time.Duration) {
+	tr := r.health.trackerLocked()
+	tr.ObserveBaselineRTT(rtt)
+	r.health.baseRTT = tr.BaselineRTT()
+	r.health.lastRTT = rtt
+	r.health.lastSampleAt = r.clockNow()
+}
+
+// sampleConnStatsLocked delegates QUIC stats window, 2-window delayed-loss
+// carry, RTT baseline, and silent-blackhole evaluation to
+// pathscore.DegradeTracker. r.health.mu must be held.
+func (r *runner) sampleConnStatsLocked(stats pathscore.ConnStats, probeRTT time.Duration) pathscore.DegradeEval {
 	h := &r.health
-	if h.qconn == nil {
-		return false, false, 0, 0
+	tr := h.trackerLocked()
+	if probeRTT > stats.LatestRTT {
+		stats.LatestRTT = probeRTT
 	}
-	stats := h.qconn.ConnectionStats()
-	if !h.hasStats {
-		h.prevSent = stats.PacketsSent
-		h.prevLost = stats.PacketsLost
-		h.prevWinSent = 0
-		h.prevWinLost = 0
-		h.hasStats = true
-		return false, false, stats.SmoothedRTT, stats.LatestRTT
-	}
-	if stats.PacketsSent < h.prevSent {
-		h.prevSent = stats.PacketsSent
-		h.prevLost = stats.PacketsLost
-		h.prevWinSent = 0
-		h.prevWinLost = 0
-		h.lastLossRate = 0
-		return false, false, stats.SmoothedRTT, stats.LatestRTT
-	}
-	deltaSent := stats.PacketsSent - h.prevSent
-	var deltaLost uint64
-	if stats.PacketsLost > h.prevLost {
-		deltaLost = stats.PacketsLost - h.prevLost
-	}
-	evalRTT := max(curRTT, stats.SmoothedRTT, stats.LatestRTT)
-	isLossBad := func(lost, sent uint64) bool {
-		if sent == 0 {
-			return false
-		}
-		return pathscore.IsLossDegraded(float64(lost)/float64(sent), evalRTT)
-	}
-	if deltaSent < DirectDegradeMinPackets {
-		combSent := h.prevWinSent + deltaSent
-		if deltaLost > 0 && combSent >= DirectDegradeMinPackets && isLossBad(h.prevWinLost+deltaLost, combSent) {
-			h.lastLossRate = float64(h.prevWinLost+deltaLost) / float64(combSent)
-			h.prevSent = stats.PacketsSent
-			h.prevLost = stats.PacketsLost
-			h.prevWinSent = 0
-			h.prevWinLost = 0
-			return true, true, stats.SmoothedRTT, stats.LatestRTT
-		}
-		return false, false, stats.SmoothedRTT, stats.LatestRTT
-	}
-	rate := float64(deltaLost) / float64(deltaSent)
-	lossBad = isLossBad(deltaLost, deltaSent)
-	if h.prevWinSent > 0 && deltaLost > 0 {
-		combRate := float64(h.prevWinLost+deltaLost) / float64(h.prevWinSent+deltaSent)
-		if combRate > rate {
-			rate = combRate
-		}
-		if !lossBad {
-			lossBad = isLossBad(h.prevWinLost+deltaLost, h.prevWinSent+deltaSent)
-		}
-	}
-	h.lastLossRate = rate
-	h.prevSent = stats.PacketsSent
-	h.prevLost = stats.PacketsLost
-	if lossBad {
-		h.prevWinSent = 0
-		h.prevWinLost = 0
-	} else {
-		h.prevWinSent = deltaSent
-		h.prevWinLost = deltaLost
-	}
-	return true, lossBad, stats.SmoothedRTT, stats.LatestRTT
+	ev := tr.Sample(stats)
+	h.baseRTT = tr.BaselineRTT()
+	h.lastLossRate = ev.LossRate
+	return ev
 }
 
 func (r *runner) pollStatsLocked() {
+	r.pollStatsWithRTTLocked(0)
+}
+
+func (r *runner) pollStatsWithRTTLocked(probeRTT time.Duration) {
 	h := &r.health
-	enough, lossBad, smoothed, latest := r.evalStatsWindowLocked(h.lastRTT)
-	if !enough && h.qconn == nil {
+	if h.qconn == nil {
 		return
 	}
-	curRTT := max(h.lastRTT, smoothed, latest)
-	rttBad := isRTTSuspect(smoothed, h.baseRTT) || isRTTSuspect(latest, h.baseRTT)
-	if (enough && lossBad) || rttBad {
+	r.pollConnStatsLocked(connStatsFromQUIC(h.qconn.ConnectionStats()), probeRTT)
+}
+
+func (r *runner) pollConnStatsLocked(stats pathscore.ConnStats, probeRTT time.Duration) {
+	h := &r.health
+	ev := r.sampleConnStatsLocked(stats, probeRTT)
+	curRTT := max(h.lastRTT, stats.SmoothedRTT, stats.LatestRTT)
+	lossBad := ev.Evaluated && ev.LossDegraded
+	rttBad := isRTTSuspect(stats.SmoothedRTT, h.baseRTT) || isRTTSuspect(stats.LatestRTT, h.baseRTT)
+	if lossBad || rttBad {
 		h.suspect = true
-		if enough && lossBad {
+		if lossBad {
 			h.lossSuspect = true
 		}
 		if curRTT > h.suspectRTT {
@@ -334,11 +315,8 @@ func (r *runner) syncDirectConnLocked(qconn *quic.Conn) {
 	stats := qconn.ConnectionStats()
 	r.health.qconn = qconn
 	r.health.lastLossRate = 0
-	r.health.prevSent = stats.PacketsSent
-	r.health.prevLost = stats.PacketsLost
-	r.health.prevWinSent = 0
-	r.health.prevWinLost = 0
-	r.health.hasStats = true
+	tr := r.health.trackerLocked()
+	tr.Anchor(connStatsFromQUIC(stats), tr.BaselineRTT())
 }
 
 func (r *runner) observeDirectRTT(rtt time.Duration) {
@@ -358,18 +336,14 @@ func (r *runner) observeDirectRTT(rtt time.Duration) {
 	activeConn := r.currentHealthPipe().activeConn()
 	r.health.mu.Lock()
 	r.syncDirectConnLocked(activeConn)
-	if r.health.baseRTT <= 0 || rtt < r.health.baseRTT {
-		r.health.baseRTT = rtt
-	}
-	r.health.lastRTT = rtt
-	r.health.lastSampleAt = r.clockNow()
+	r.recordDirectRTTLocked(rtt)
 	if isRTTSuspect(rtt, r.health.baseRTT) {
 		r.health.suspect = true
 		if rtt > r.health.suspectRTT {
 			r.health.suspectRTT = rtt
 		}
 	}
-	r.pollStatsLocked()
+	r.pollStatsWithRTTLocked(rtt)
 	wake := r.health.suspect
 	r.health.mu.Unlock()
 	if wake {
@@ -451,17 +425,24 @@ func (r *runner) confirmPathDegradation(ctx context.Context, cl *resume.Client, 
 			return directDegradeInfo{}, true, false
 		}
 		r.syncDirectConnLocked(activeConn)
-		if r.health.baseRTT <= 0 || rtt < r.health.baseRTT {
-			r.health.baseRTT = rtt
-		}
-		r.health.lastRTT = rtt
-		r.health.lastSampleAt = time.Now()
-		baseRTT := r.health.baseRTT
+		r.recordDirectRTTLocked(rtt)
 
-		enough, lossBad, smoothed, latest := r.evalStatsWindowLocked(rtt)
-		rttSuspect := isRTTSuspect(rtt, baseRTT) || isRTTSuspect(smoothed, baseRTT) || isRTTSuspect(latest, baseRTT)
+		var (
+			ev      pathscore.DegradeEval
+			stats   quic.ConnectionStats
+			hasConn bool
+		)
+		if r.health.qconn != nil {
+			stats = r.health.qconn.ConnectionStats()
+			hasConn = true
+			ev = r.sampleConnStatsLocked(connStatsFromQUIC(stats), rtt)
+		}
+		baseRTT := r.health.baseRTT
+		enough := hasConn && ev.Evaluated
+		lossBad := enough && ev.LossDegraded
+		rttSuspect := isRTTSuspect(rtt, baseRTT) || isRTTSuspect(stats.SmoothedRTT, baseRTT) || isRTTSuspect(stats.LatestRTT, baseRTT)
 		if rttSuspect || lossBad {
-			effRTT := max(rtt, smoothed, latest)
+			effRTT := max(rtt, stats.SmoothedRTT, stats.LatestRTT)
 			if lossBad && suspectRTT > effRTT {
 				effRTT = suspectRTT
 			}
@@ -573,14 +554,8 @@ func (r *runner) handlePathHealth(ctx context.Context, cl *resume.Client, tier p
 		if r.directDegradeStale(gen, roamEpoch) {
 			return directHealthOK
 		}
-		if r.tryAltDirect(ctx, cl, info) {
-			return directHealthHopped
-		}
-		if r.directDegradeStale(gen, roamEpoch) {
-			return directHealthOK
-		}
-		if r.probeDowngrade(ctx, cl, info) {
-			return directHealthDowngraded
+		if res := r.recoverDirectDegrade(ctx, cl, info); res != directHealthConfirmedNoSwap {
+			return res
 		}
 	}
 	if r.directDegradeStale(gen, roamEpoch) {
@@ -598,7 +573,7 @@ func (r *runner) probePeerRelayDegrade(ctx context.Context, cl *resume.Client, i
 		if r.directDegradeStale(info.healthGen, info.roamEpoch) {
 			return false
 		}
-		if w.handshakeLost > 0 {
+		if w.isHandshakeLossy() {
 			return false
 		}
 		if tierForKind(w.kind) == pathDirect && r.directHoldRemaining(r.upgradeCooldown()) > 0 {
@@ -610,10 +585,15 @@ func (r *runner) probePeerRelayDegrade(ctx context.Context, cl *resume.Client, i
 			RTT:  w.rtt,
 		}, r.minDwell(), r.clockNow())
 	}
-	if w, err := r.probeUpgradeOpts(ctx, true, acceptDirect); err == nil && w != nil {
-		if r.trySwapPeerRelayDegrade(ctx, cl, w, info, degradedRelay) {
-			return true
-		}
+	w, fromRelay := r.probePeerRelayDegradeConcurrent(ctx, info, acceptDirect)
+	if w == nil {
+		return false
+	}
+	if r.trySwapPeerRelayDegrade(ctx, cl, w, info, degradedRelay) {
+		return true
+	}
+	if fromRelay {
+		return false
 	}
 	if ctx.Err() != nil || r.currentTier() != pathPeerRelay || !cl.Connected() || r.directDegradeStale(info.healthGen, info.roamEpoch) {
 		return false
@@ -630,16 +610,19 @@ func (r *runner) trySwapPeerRelayDegrade(ctx context.Context, cl *resume.Client,
 		return false
 	}
 	candTier := tierForKind(w.kind)
+	var dwellRejected bool
 	candRTT, swapErr := r.swapCandidate(ctx, cl, w, swapCandidateOpts{
 		checkLoss: candTier == pathDirect || candTier == pathPeerRelay,
 		stale:     func() bool { return r.directDegradeStale(info.healthGen, info.roamEpoch) },
 		accept: func(rtt time.Duration, loss swapLossInfo) bool {
-			return r.pathCtrl.canDowngradeFromTo(pathPeerRelay, info, pathSnapshot{
+			accepted, byDwell := r.pathCtrl.canDowngradeFromToDetailed(pathPeerRelay, info, pathSnapshot{
 				Tier:    candTier,
 				Kind:    w.kind,
 				RTT:     rtt,
 				LossDeg: loss.hasLoss,
 			}, r.minDwell(), r.clockNow())
+			dwellRejected = byDwell
+			return accepted
 		},
 		commit: func(w *winner) *winner {
 			return r.pathCtrl.commitPeerRelayDegrade(w, degradedRelay, info, r.clockNow())
@@ -647,6 +630,9 @@ func (r *runner) trySwapPeerRelayDegrade(ctx context.Context, cl *resume.Client,
 	})
 	if swapErr != nil {
 		if !errors.Is(swapErr, errSwapStale) {
+			if errors.Is(swapErr, resume.ErrSwapRejected) && candTier == pathPeerRelay && w.relayName != "" && !dwellRejected {
+				r.pathCtrl.markPeerRelayRejected(w.relayName, r.rejectedPeerRelayCooldown(), r.clockNow())
+			}
 			r.dbg("peer-relay degrade: %s swap failed/rejected (cand=%s vs peer-relay=%s): %v", w.kind, candRTT, info.rtt, swapErr)
 		}
 		return false
@@ -669,7 +655,13 @@ func (r *runner) tryPortHop(ctx context.Context, cl *resume.Client, info directD
 		r.dbg("degrade: source-port hop budget exhausted (%d)", maxPortHops)
 		return false
 	}
-	hopRTT, ok, contended := r.tryActiveMigrateGateEpoch(ctx, 0, true, func(probeRTT time.Duration) bool {
+	hopCtx := ctx
+	var hopCancel context.CancelFunc
+	if r.cfg.ActiveMigrateTimeout <= 0 {
+		hopCtx, hopCancel = context.WithTimeout(ctx, degradePortHopTimeout)
+		defer hopCancel()
+	}
+	hopRTT, ok, contended := r.tryActiveMigrateGateEpoch(hopCtx, 0, true, func(probeRTT time.Duration) bool {
 		if r.directDegradeStale(info.healthGen, info.roamEpoch) {
 			return false
 		}
@@ -780,7 +772,7 @@ func (r *runner) tryAltDirect(ctx context.Context, cl *resume.Client, info direc
 		if r.directDegradeStale(info.healthGen, info.roamEpoch) {
 			return false
 		}
-		if w.handshakeLost > 0 {
+		if w.isHandshakeLossy() {
 			return false
 		}
 		return shouldSwitch(
@@ -844,19 +836,548 @@ func (r *runner) trySwapAltDirect(ctx context.Context, cl *resume.Client, w *win
 	return true
 }
 
+type degradeStageKind uint8
+
+const (
+	degradeStageNone degradeStageKind = iota
+	degradeStageAltDirect
+	degradeStagePeerRelay
+	degradeStageRelay
+)
+
+type degradeCandidate struct {
+	stage degradeStageKind
+	w     *winner
+}
+
+// recoverDirectDegrade coordinates alt-direct, peer-relay, and central-relay
+// recovery after a confirmed direct degradation (and after tryPortHop) with
+// bounded stage head starts and concurrent overlap so fast alt-direct /
+// peer-relay paths retain priority without stacking 6-15+s of serial timeouts.
+func (r *runner) recoverDirectDegrade(ctx context.Context, cl *resume.Client, info directDegradeInfo) directHealthResult {
+	if ctx.Err() != nil || r.currentTier() != pathDirect || !cl.Connected() || r.directDegradeStale(info.healthGen, info.roamEpoch) {
+		return directHealthConfirmedNoSwap
+	}
+	curKind := r.currentRouteKind()
+	if curKind == "" {
+		curKind = "direct"
+	}
+	skipAddr, hasSkip := r.currentDirectRemoteAddr()
+	cand := r.probeDirectDegradeConcurrent(ctx, info, curKind, skipAddr, hasSkip)
+	if r.directDegradeStale(info.healthGen, info.roamEpoch) {
+		cand.w.close()
+		return directHealthOK
+	}
+	switch cand.stage {
+	case degradeStageAltDirect:
+		if r.trySwapAltDirect(ctx, cl, cand.w, info, curKind) {
+			return directHealthHopped
+		}
+		if r.directDegradeStale(info.healthGen, info.roamEpoch) {
+			return directHealthOK
+		}
+		if r.probeDowngrade(ctx, cl, info) {
+			return directHealthDowngraded
+		}
+	case degradeStagePeerRelay:
+		if r.trySwapDowngrade(ctx, cl, cand.w, info) {
+			return directHealthDowngraded
+		}
+		if r.directDegradeStale(info.healthGen, info.roamEpoch) {
+			return directHealthOK
+		}
+		if r.trySwapDowngrade(ctx, cl, r.probeDowngradeRelayGuarded(ctx, info.healthGen, info.roamEpoch, true), info) {
+			return directHealthDowngraded
+		}
+	case degradeStageRelay:
+		if r.trySwapDowngrade(ctx, cl, cand.w, info) {
+			return directHealthDowngraded
+		}
+	}
+	if r.directDegradeStale(info.healthGen, info.roamEpoch) {
+		return directHealthOK
+	}
+	return directHealthConfirmedNoSwap
+}
+
+func (r *runner) degradeHeadStart(base, budget time.Duration) time.Duration {
+	if budget <= 0 {
+		budget = r.upgradeWindow()
+	}
+	capHeadStart := budget / 3
+	if capHeadStart > 0 && capHeadStart < base {
+		return capHeadStart
+	}
+	return base
+}
+
+func (r *runner) runAltDirectProbeUnlocked(sessCtx, rctx context.Context, info directDegradeInfo, curKind string, skipAddr netip.AddrPort) *winner {
+	pr := r.newProbeRunner()
+	if err := pr.initUDP(r.sessionCtx(sessCtx), &pr.waiter); err != nil {
+		if r.dialFn == nil {
+			return nil
+		}
+	}
+	pr.token = newToken()
+	defer pr.clearPendingPunch()
+	var p peer
+	usedCachedPeer := false
+	if r.cfg.learnPeer == nil && r.transport == nil {
+		if len(r.lastPeer.cands) == 0 {
+			pr.shutdownUDP()
+			return nil
+		}
+		p = r.lastPeer
+		usedCachedPeer = true
+	} else {
+		lctx, lcancel := context.WithTimeout(rctx, r.upgradeWindow())
+		var err error
+		p, err = pr.learnNoEarly(lctx)
+		lcancel()
+		if rctx.Err() != nil || r.currentTier() != pathDirect || r.directDegradeStale(info.healthGen, info.roamEpoch) {
+			pr.shutdownUDP()
+			return nil
+		}
+		if err != nil {
+			if len(r.lastPeer.cands) == 0 {
+				pr.shutdownUDP()
+				return nil
+			}
+			p = r.lastPeer
+			usedCachedPeer = true
+		} else {
+			r.lastPeer = p
+		}
+	}
+	if len(filterSkipDirectAddr(p.cands, skipAddr)) == 0 {
+		pr.shutdownUDP()
+		return nil
+	}
+	if p.hostPub != nil {
+		if usedCachedPeer {
+			pr.configureCachedPeerTLS(p)
+		} else {
+			if p.token != "" {
+				pr.token = p.token
+			}
+			pr.tlsx = pinTLSDirect(p.hostPub, pr.token, pr.directFlags())
+		}
+	}
+	acceptDirect := func(w *winner) bool {
+		if r.directDegradeStale(info.healthGen, info.roamEpoch) {
+			return false
+		}
+		if w.isHandshakeLossy() {
+			return false
+		}
+		return shouldSwitch(
+			pathSnapshot{Tier: pathDirect, Kind: curKind, RTT: info.rtt, LossDeg: info.lossDegraded},
+			pathSnapshot{Tier: pathDirect, Kind: w.kind, RTT: w.rtt},
+			switchOpts{IgnoreDwell: true},
+		)
+	}
+	w, _, err := pr.runRace(rctx, p, raceOpts{
+		allowRelay:     false,
+		allowPeerRelay: false,
+		acceptDirect:   acceptDirect,
+		skipDirectAddr: skipAddr,
+	})
+	if err != nil || w == nil {
+		pr.shutdownUDP()
+		return nil
+	}
+	pr.attachOrCloseBundle(w)
+	return w
+}
+
+func (r *runner) runPeerRelayDowngradeUnlocked(sessCtx, rctx context.Context, info directDegradeInfo) *winner {
+	pr := r.newProbeRunner()
+	if err := pr.initUDP(r.sessionCtx(sessCtx), &pr.waiter); err != nil {
+		if r.dialFn == nil {
+			return nil
+		}
+	}
+	run := pr.newRace()
+	run.skipPeerRelays = r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow())
+	run.allowBlindPeerRelaySRFLX = true
+	run.acceptDirect = func(w *winner) bool {
+		if r.directDegradeStale(info.healthGen, info.roamEpoch) {
+			return false
+		}
+		return r.pathCtrl.canDowngradeTo(info, pathSnapshot{
+			Tier:    tierForKind(w.kind),
+			Kind:    w.kind,
+			RTT:     w.rtt,
+			LossDeg: w.isHandshakeLossy(),
+		}, r.minDwell(), r.clockNow())
+	}
+	run.onPeerRelayRejected = func(name string) {
+		if r.directDegradeStale(info.healthGen, info.roamEpoch) {
+			return
+		}
+		if !info.lossDegraded && info.rtt < DirectDegradeHardRTT && r.pathCtrl.dwellRemaining(r.minDwell(), r.clockNow()) > 0 {
+			return
+		}
+		r.pathCtrl.markPeerRelayRejected(name, r.rejectedPeerRelayCooldown(), r.clockNow())
+	}
+	cnt := newCounter()
+	ch := make(chan *winner, 4)
+	prStream := pr.startPeerRelayStream(rctx, pr.callerCandidates(pr.srflx, pr.srflx6), run.excludedPeerRelays())
+	cnt.launch()
+	go func() {
+		defer cnt.finish()
+		pr.peerRelayStage(rctx, prStream, nil, 0, false, ch, cnt, run)
+	}()
+	cnt.relayStarted()
+	w := waitRaceWinner(rctx, ch, nil, cnt.done)
+	run.abortLosers(w)
+	if w == nil {
+		pr.shutdownUDP()
+		return nil
+	}
+	pr.attachOrCloseBundle(w)
+	return w
+}
+
+func (r *runner) runCentralRelayDowngradeUnlocked(rctx context.Context) *winner {
+	run := r.newRace()
+	cnt := newCounter()
+	ch := make(chan *winner, 1)
+	r.startRelay(rctx, ch, cnt, run)
+	var cntDone <-chan struct{}
+	if r.cfg.startRelayFn == nil {
+		cntDone = cnt.done
+	}
+	w := waitRaceWinner(rctx, ch, nil, cntDone)
+	run.abortLosers(w)
+	return w
+}
+
+// probeDirectDegradeConcurrent runs alt-direct, peer-relay, and central-relay
+// probes under a single raceMu acquisition with bounded per-stage head starts
+// so fast higher-tier candidates preempt lower tiers while stalled stages
+// overlap concurrently instead of stacking serially.
+func (r *runner) probeDirectDegradeConcurrent(ctx context.Context, info directDegradeInfo, curKind string, skipAddr netip.AddrPort, hasSkip bool) degradeCandidate {
+	pctx, cleanup := r.beginUpgradeProbe(ctx)
+	defer cleanup()
+	if r.detachAt.Load() != 0 || r.currentTier() != pathDirect || r.directDegradeStale(info.healthGen, info.roamEpoch) {
+		return degradeCandidate{}
+	}
+	r.raceMu.Lock()
+	defer r.raceMu.Unlock()
+	if pctx.Err() != nil || r.detachAt.Load() != 0 || r.currentTier() != pathDirect || r.directDegradeStale(info.healthGen, info.roamEpoch) {
+		return degradeCandidate{}
+	}
+
+	budget := r.upgradeWindow()
+	if r.cfg.startRelayFn == nil && budget < 3*time.Second {
+		budget = 3 * time.Second
+	}
+	rctx, rcancel := context.WithTimeout(pctx, budget)
+	defer rcancel()
+
+	winCh := make(chan degradeCandidate, 3)
+	var wg sync.WaitGroup
+	launch := func(stage degradeStageKind, fn func() *winner) <-chan struct{} {
+		done := make(chan struct{})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer close(done)
+			if w := fn(); w != nil {
+				winCh <- degradeCandidate{stage: stage, w: w}
+			}
+		}()
+		return done
+	}
+	drainWinners := func(keep *winner) {
+		rcancel()
+		wg.Wait()
+		for {
+			select {
+			case c := <-winCh:
+				if c.w != nil && c.w != keep {
+					c.w.close()
+				}
+			default:
+				return
+			}
+		}
+	}
+
+	var (
+		altDone   <-chan struct{}
+		prDone    <-chan struct{}
+		relayDone <-chan struct{}
+	)
+	if hasSkip {
+		altDone = launch(degradeStageAltDirect, func() *winner {
+			return r.runAltDirectProbeUnlocked(ctx, rctx, info, curKind, skipAddr)
+		})
+		headStart := r.degradeHeadStart(degradeAltDirectHeadStart, budget)
+		t := time.NewTimer(headStart)
+		select {
+		case c := <-winCh:
+			t.Stop()
+			drainWinners(c.w)
+			return c
+		case <-altDone:
+			t.Stop()
+			select {
+			case c := <-winCh:
+				drainWinners(c.w)
+				return c
+			default:
+			}
+		case <-t.C:
+		case <-rctx.Done():
+			t.Stop()
+			drainWinners(nil)
+			return degradeCandidate{}
+		}
+	}
+
+	if !r.cfg.DisablePeerRelay {
+		prDone = launch(degradeStagePeerRelay, func() *winner {
+			return r.runPeerRelayDowngradeUnlocked(ctx, rctx, info)
+		})
+		headStart := r.degradeHeadStart(degradePeerRelayHeadStart, budget)
+		t := time.NewTimer(headStart)
+		select {
+		case c := <-winCh:
+			t.Stop()
+			drainWinners(c.w)
+			return c
+		case <-prDone:
+			t.Stop()
+			select {
+			case c := <-winCh:
+				drainWinners(c.w)
+				return c
+			default:
+			}
+		case <-t.C:
+		case <-rctx.Done():
+			t.Stop()
+			drainWinners(nil)
+			return degradeCandidate{}
+		}
+	}
+
+	relayDone = launch(degradeStageRelay, func() *winner {
+		return r.runCentralRelayDowngradeUnlocked(rctx)
+	})
+
+	allDone := make(chan struct{})
+	go func() {
+		if altDone != nil {
+			<-altDone
+		}
+		if prDone != nil {
+			<-prDone
+		}
+		if relayDone != nil {
+			<-relayDone
+		}
+		close(allDone)
+	}()
+
+	select {
+	case c := <-winCh:
+		drainWinners(c.w)
+		return c
+	case <-allDone:
+		select {
+		case c := <-winCh:
+			drainWinners(c.w)
+			return c
+		default:
+			drainWinners(nil)
+			return degradeCandidate{}
+		}
+	case <-rctx.Done():
+		drainWinners(nil)
+		return degradeCandidate{}
+	}
+}
+
+// probePeerRelayDegradeConcurrent races direct + alternate peer-relay (with a
+// bounded head start) against the central relay when riding a degraded peer
+// relay, avoiding serial UpgradeWindow stacking.
+func (r *runner) probePeerRelayDegradeConcurrent(ctx context.Context, info directDegradeInfo, acceptDirect func(*winner) bool) (*winner, bool) {
+	pctx, cleanup := r.beginUpgradeProbe(ctx)
+	defer cleanup()
+	if r.detachAt.Load() != 0 || r.currentTier() != pathPeerRelay || r.directDegradeStale(info.healthGen, info.roamEpoch) {
+		return nil, false
+	}
+	r.raceMu.Lock()
+	defer r.raceMu.Unlock()
+	if pctx.Err() != nil || r.detachAt.Load() != 0 || r.currentTier() != pathPeerRelay || r.directDegradeStale(info.healthGen, info.roamEpoch) {
+		return nil, false
+	}
+
+	budget := r.upgradeWindow()
+	if r.cfg.startRelayFn == nil && budget < 3*time.Second {
+		budget = 3 * time.Second
+	}
+	rctx, rcancel := context.WithTimeout(pctx, budget)
+	defer rcancel()
+
+	winCh := make(chan degradeCandidate, 2)
+	var wg sync.WaitGroup
+	launch := func(stage degradeStageKind, fn func() *winner) <-chan struct{} {
+		done := make(chan struct{})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer close(done)
+			if w := fn(); w != nil {
+				winCh <- degradeCandidate{stage: stage, w: w}
+			}
+		}()
+		return done
+	}
+	drainWinners := func(keep *winner) {
+		rcancel()
+		wg.Wait()
+		for {
+			select {
+			case c := <-winCh:
+				if c.w != nil && c.w != keep {
+					c.w.close()
+				}
+			default:
+				return
+			}
+		}
+	}
+
+	upgDone := launch(degradeStageAltDirect, func() *winner {
+		pr := r.newProbeRunner()
+		if err := pr.initUDP(r.sessionCtx(ctx), &pr.waiter); err != nil {
+			return nil
+		}
+		pr.token = newToken()
+		defer pr.clearPendingPunch()
+		lctx, lcancel := context.WithTimeout(rctx, r.upgradeWindow())
+		p, err := pr.learnNoEarly(lctx)
+		lcancel()
+		if rctx.Err() != nil || r.currentTier() != pathPeerRelay || r.directDegradeStale(info.healthGen, info.roamEpoch) {
+			pr.shutdownUDP()
+			return nil
+		}
+		usedCachedPeer := false
+		if err != nil {
+			if len(r.lastPeer.cands) == 0 {
+				pr.shutdownUDP()
+				return nil
+			}
+			p = r.lastPeer
+			usedCachedPeer = true
+		} else {
+			r.lastPeer = p
+		}
+		if p.hostPub != nil {
+			if usedCachedPeer {
+				pr.configureCachedPeerTLS(p)
+			} else {
+				if p.token != "" {
+					pr.token = p.token
+				}
+				pr.tlsx = pinTLSDirect(p.hostPub, pr.token, pr.directFlags())
+			}
+		}
+		w, _, rerr := pr.runRace(rctx, p, raceOpts{
+			allowRelay:     false,
+			allowPeerRelay: true,
+			eagerPeerRelay: false,
+			acceptDirect:   acceptDirect,
+			onPeerRelayRejected: func(name string) {
+				if r.directDegradeStale(info.healthGen, info.roamEpoch) {
+					return
+				}
+				if !info.lossDegraded && info.rtt < DirectDegradeHardRTT && r.pathCtrl.dwellRemaining(r.minDwell(), r.clockNow()) > 0 {
+					return
+				}
+				r.pathCtrl.markPeerRelayRejected(name, r.rejectedPeerRelayCooldown(), r.clockNow())
+			},
+			skipPeerRelays: r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow()),
+		})
+		if rerr != nil || w == nil {
+			pr.shutdownUDP()
+			return nil
+		}
+		pr.attachOrCloseBundle(w)
+		return w
+	})
+
+	headStart := r.degradeHeadStart(degradeAltDirectHeadStart, budget)
+	t := time.NewTimer(headStart)
+	select {
+	case c := <-winCh:
+		t.Stop()
+		drainWinners(c.w)
+		return c.w, false
+	case <-upgDone:
+		t.Stop()
+		select {
+		case c := <-winCh:
+			drainWinners(c.w)
+			return c.w, false
+		default:
+		}
+	case <-t.C:
+	case <-rctx.Done():
+		t.Stop()
+		drainWinners(nil)
+		return nil, false
+	}
+
+	relayDone := launch(degradeStageRelay, func() *winner {
+		return r.runCentralRelayDowngradeUnlocked(rctx)
+	})
+	allDone := make(chan struct{})
+	go func() {
+		<-upgDone
+		<-relayDone
+		close(allDone)
+	}()
+
+	select {
+	case c := <-winCh:
+		drainWinners(c.w)
+		return c.w, c.stage == degradeStageRelay
+	case <-allDone:
+		select {
+		case c := <-winCh:
+			drainWinners(c.w)
+			return c.w, c.stage == degradeStageRelay
+		default:
+			drainWinners(nil)
+			return nil, false
+		}
+	case <-rctx.Done():
+		drainWinners(nil)
+		return nil, false
+	}
+}
+
 func (r *runner) probeDowngrade(ctx context.Context, cl *resume.Client, info directDegradeInfo) bool {
 	if ctx.Err() != nil || r.currentTier() != pathDirect || !cl.Connected() || r.directDegradeStale(info.healthGen, info.roamEpoch) {
 		return false
 	}
-	if !r.cfg.DisablePeerRelay {
-		if r.trySwapDowngrade(ctx, cl, r.probeDowngradePeerRelayGuarded(ctx, info.healthGen, info.roamEpoch, true), info) {
-			return true
-		}
-	}
-	if ctx.Err() != nil || r.currentTier() != pathDirect || !cl.Connected() || r.directDegradeStale(info.healthGen, info.roamEpoch) {
+	cand := r.probeDirectDegradeConcurrent(ctx, info, "", netip.AddrPort{}, false)
+	if r.directDegradeStale(info.healthGen, info.roamEpoch) {
+		cand.w.close()
 		return false
 	}
-	return r.trySwapDowngrade(ctx, cl, r.probeDowngradeRelayGuarded(ctx, info.healthGen, info.roamEpoch, true), info)
+	if cand.w != nil && r.trySwapDowngrade(ctx, cl, cand.w, info) {
+		return true
+	}
+	if cand.stage == degradeStagePeerRelay && ctx.Err() == nil && r.currentTier() == pathDirect && cl.Connected() && !r.directDegradeStale(info.healthGen, info.roamEpoch) {
+		return r.trySwapDowngrade(ctx, cl, r.probeDowngradeRelayGuarded(ctx, info.healthGen, info.roamEpoch, true), info)
+	}
+	return false
 }
 
 func (r *runner) trySwapDowngrade(ctx context.Context, cl *resume.Client, w *winner, info directDegradeInfo) bool {
@@ -868,16 +1389,19 @@ func (r *runner) trySwapDowngrade(ctx context.Context, cl *resume.Client, w *win
 		return false
 	}
 	candTier := tierForKind(w.kind)
+	var dwellRejected bool
 	candRTT, swapErr := r.swapCandidate(ctx, cl, w, swapCandidateOpts{
 		checkLoss: candTier == pathPeerRelay,
 		stale:     func() bool { return r.directDegradeStale(info.healthGen, info.roamEpoch) },
 		accept: func(rtt time.Duration, loss swapLossInfo) bool {
-			return r.pathCtrl.canDowngradeTo(info, pathSnapshot{
+			accepted, byDwell := r.pathCtrl.canDowngradeFromToDetailed(pathDirect, info, pathSnapshot{
 				Tier:    candTier,
 				Kind:    w.kind,
 				RTT:     rtt,
 				LossDeg: loss.hasLoss,
 			}, r.minDwell(), r.clockNow())
+			dwellRejected = byDwell
+			return accepted
 		},
 		commit: func(w *winner) *winner {
 			return r.pathCtrl.commitDowngrade(w, info, r.clockNow())
@@ -885,6 +1409,9 @@ func (r *runner) trySwapDowngrade(ctx context.Context, cl *resume.Client, w *win
 	})
 	if swapErr != nil {
 		if !errors.Is(swapErr, errSwapStale) {
+			if errors.Is(swapErr, resume.ErrSwapRejected) && candTier == pathPeerRelay && w.relayName != "" && !dwellRejected {
+				r.pathCtrl.markPeerRelayRejected(w.relayName, r.rejectedPeerRelayCooldown(), r.clockNow())
+			}
 			r.dbg("downgrade: %s swap failed/rejected (cand=%s vs direct=%s): %v", w.kind, candRTT, info.rtt, swapErr)
 		}
 		return false
@@ -926,23 +1453,21 @@ func (r *runner) probeDowngradePeerRelayGuarded(ctx context.Context, gen, roamEp
 		skipLearn:           true,
 		customRun: func(rctx context.Context, pr *runner) (*winner, error) {
 			run := pr.newRace()
-			run.allowRelay = true
 			run.skipPeerRelays = r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow())
+			run.allowBlindPeerRelaySRFLX = true
 			cnt := newCounter()
 			ch := make(chan *winner, 4)
-			prCh := make(chan peerRelayResp, 1)
-			go pr.signalPeerRelay(rctx, prCh, pr.callerCandidates(pr.srflx, pr.srflx6), run.excludedPeerRelays())
-
-			offers, _, ok := pr.resolvePeerRelay(rctx, prCh, nil, run)
-			var w *winner
-			if ok {
-				pr.dialPeerRelays(rctx, offers, ch, cnt, run)
-				cnt.relayStarted()
-				// Give dialing the remaining upgradeWindow budget (rctx) rather than
-				// capping to the cold-start peerRelayWindow, while still exiting early
-				// via cnt.done if all offered candidates fail.
-				w = waitRaceWinner(rctx, ch, nil, cnt.done)
-			}
+			prStream := pr.startPeerRelayStream(rctx, pr.callerCandidates(pr.srflx, pr.srflx6), run.excludedPeerRelays())
+			cnt.launch()
+			go func() {
+				defer cnt.finish()
+				// signalTimeout=0 bounds trickle signaling by rctx (UpgradeWindow)
+				// rather than cold-start peerRelayWindow, while cnt.done still exits
+				// early once the stream finishes and all offered candidates fail.
+				pr.peerRelayStage(rctx, prStream, nil, 0, false, ch, cnt, run)
+			}()
+			cnt.relayStarted()
+			w := waitRaceWinner(rctx, ch, nil, cnt.done)
 			run.abortLosers(w)
 			return w, nil
 		},

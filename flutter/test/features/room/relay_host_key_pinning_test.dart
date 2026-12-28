@@ -5,7 +5,6 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
@@ -91,7 +90,6 @@ void main() {
       final nativeClient = NativeRoomClient(
         invoke: ({
           required String relay,
-          required String user,
           required String keyPem,
           required String relayHostKey,
         }) async {
@@ -219,7 +217,6 @@ void main() {
       final nativeClient = NativeRoomClient(
         invoke: ({
           required String relay,
-          required String user,
           required String keyPem,
           required String relayHostKey,
         }) async {
@@ -298,7 +295,7 @@ void main() {
 
   group('AppShell propagates TOFU relayHostKey', () {
     testWidgets(
-      'passes pinned relayHostKey to RoomWatch, TunnSocksProxy, and RoomInfoPage',
+      'passes pinned relayHostKey to RoomWatch, TunnSocksProxy, and NetworkDiagnosticsPage',
       (tester) async {
         final watchSource = FakeRoomWatchSource();
         final socksBackend = FakeSocksBackend();
@@ -327,12 +324,10 @@ void main() {
         await tester.pumpWidget(
           buildAppShell(
             roomController: controller,
-            deps: AppShellDeps(
-              socksProxy: socksProxy,
-              roomWatch: watchSource,
-              netcheckProbe: FakeNetcheckProbe(),
-              pingProbe: pingProbe,
-            ),
+            socksProxy: socksProxy,
+            roomWatch: watchSource,
+            netcheckProbe: FakeNetcheckProbe(),
+            pingProbe: pingProbe,
           ),
         );
         await tester.pumpAndSettle();
@@ -345,22 +340,30 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
         await tester.pumpAndSettle();
 
-        // 2. Open Room info (tap room header card) and ping the node -> PingProbe receives pinned key.
-        await tester.tap(find.text('ab12'));
+        // 2. Open Room header card -> Members -> overflow menu -> Network diagnostics and ping the node -> PingProbe receives pinned key.
+        await tester.tap(find.byKey(const ValueKey('room-header')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('members-overflow-menu')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('members-overflow-network-diagnostics')),
+        );
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('room-info-ping-gpu')));
         await tester.pumpAndSettle();
         expect(pingProbe.relayHostKeys, [pinnedRelayKey]);
 
-        // Pop Room info back to Room tab.
+        // Pop Network diagnostics back to Members, then back to Room tab.
+        await tester.pageBack();
+        await tester.pumpAndSettle();
         await tester.pageBack();
         await tester.pumpAndSettle();
 
-        // 3. Open the Web Hub sheet from Room and open a page -> TunnSocksProxy.start receives pinned key.
-        await tester.tap(find.byKey(const ValueKey('room-appbar-web-hub')));
+        // 3. Switch to the Web section in Room and open a page -> TunnSocksProxy.start receives pinned key.
+        await tester.tap(find.byKey(const ValueKey('room-section-web')));
         await tester.pumpAndSettle();
         await tester.enterText(
-          find.byKey(const ValueKey('browser-hub-sheet-address-input')),
+          find.byKey(const ValueKey('room-web-address-input')),
           'gpu:3000',
         );
         await tester.testTextInput.receiveAction(TextInputAction.go);

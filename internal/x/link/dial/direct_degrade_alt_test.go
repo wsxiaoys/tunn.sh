@@ -144,23 +144,8 @@ func TestDirectDegradeAltDirectRejectsLossyAndFallsThroughToRelay(t *testing.T) 
 		}
 	})
 
-	// Dial altNode over a UDP socket that drops the very first QUIC Initial
-	// datagram so the handshake completes with handshakeLost > 0.
-	rawPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	lossyPC := &dropPacketConn{
-		PacketConn: rawPC,
-		dropFn: func(seq int64, _ net.Addr) bool {
-			return seq == 1
-		},
-	}
-	lossyTR := &quic.Transport{Conn: lossyPC}
-	t.Cleanup(func() {
-		_ = lossyTR.Close()
-		_ = rawPC.Close()
-	})
+	// Dial altNode with deterministic multi-packet QUIC loss (>= 2 lost packets)
+	// so alt-direct is rejected by isHandshakeLossy() rather than timing out.
 
 	var (
 		altDials   atomic.Int32
@@ -198,7 +183,7 @@ func TestDirectDegradeAltDirectRejectsLossyAndFallsThroughToRelay(t *testing.T) 
 	}, tr)
 	r.dialFn = func(ctx context.Context, addr net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
 		altDials.Add(1)
-		return lossyTR.Dial(ctx, addr, tlsCfg, qc)
+		return dialWithMultiPacketLoss(t, ctx, addr, tlsCfg, qc)
 	}
 	r.resumeMode = true
 	r.setPathTier(pathDirect)

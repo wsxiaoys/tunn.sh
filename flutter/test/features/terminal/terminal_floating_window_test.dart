@@ -1520,4 +1520,79 @@ void main() {
       expect(find.byType(TerminalFileViewer), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'TerminalFloatingDock renders TerminalFloatingItemKind.browser with globe icon or captured snapshot',
+    (tester) async {
+      final now = DateTime.utc(2026, 12, 24);
+      final browserNoSnapshot = TerminalFloatingItem(
+        id: TerminalFloatingItem.idForBrowser('tab-1'),
+        nodeId: 'node-a',
+        path: 'https://docs.flutter.dev',
+        previewUrl: 'https://docs.flutter.dev',
+        browserTabId: 'tab-1',
+        title: 'Flutter Docs',
+        subtitle: 'docs.flutter.dev',
+        kind: TerminalFloatingItemKind.browser,
+        floatedAt: now,
+      );
+      final browserWithSnapshot = browserNoSnapshot.copyWith(
+        id: TerminalFloatingItem.idForBrowser('tab-2'),
+        browserTabId: 'tab-2',
+        title: 'GitHub PR',
+        cachedImageBytes: base64Decode(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+        ),
+      );
+
+      expect(
+        terminalFloatingItemIcon(browserNoSnapshot),
+        Icons.language_rounded,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 390,
+              height: 600,
+              child: TerminalFloatingDock(
+                items: [browserNoSnapshot, browserWithSnapshot],
+                edge: TerminalFloatingDockEdge.right,
+                verticalFraction: 0.4,
+                tucked: false,
+                avoidBottomRightButton: false,
+                palette: AppPalette.catppuccin,
+                brightness: Brightness.dark,
+                onDockPositionChanged: (_, _) {},
+                onTuckedChanged: (_) {},
+                onRestoreItem: (_) {},
+                onOpenSwitcher: () {},
+                onDismissItem: (_) {},
+                onDismissAll: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(
+        find.descendant(
+          of: find.byKey(TerminalFloatingDock.cardKeyFor(browserNoSnapshot.id)),
+          matching: find.byIcon(Icons.language_rounded),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(
+            TerminalFloatingDock.cardKeyFor(browserWithSnapshot.id),
+          ),
+          matching: find.byType(Image),
+        ),
+        findsOneWidget,
+      );
+    },
+  );
 }

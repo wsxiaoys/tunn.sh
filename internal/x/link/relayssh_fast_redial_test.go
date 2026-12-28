@@ -164,6 +164,15 @@ func TestFastRedialRecoversFromBlackholedPooledRelayConnAfterDetach(t *testing.T
 									case proto.SignalOpPunch:
 										var preq link.PunchReq
 										_ = json.Unmarshal(req.Payload, &preq)
+										// Model a relay-only node: drop the caller's candidates before
+										// HandlePunch so the listener does not spray punch probes at
+										// them. A spray reveals this node's UDP endpoint to the caller,
+										// which then races a direct QUIC link to it; when that direct leg
+										// wins the initial dial race (seen on Windows runners), the
+										// session never rides pooled relay conn #1 and severing conn #1
+										// cannot detach it. Stripping the candidates leaves the relay as
+										// the only reachable path.
+										preq.Candidates = nil
 										presp := ln.HandlePunch(lnCtx, preq)
 										presp.Candidates = nil
 										rawPayload, _ := json.Marshal(presp)
@@ -207,6 +216,33 @@ func TestFastRedialRecoversFromBlackholedPooledRelayConnAfterDetach(t *testing.T
 
 	linkEvents := make(chan bool, 16)
 	var dialAttempts atomic.Int32
+	var (
+		routeMu   sync.Mutex
+		routeKind string
+	)
+	routeNow := func() string {
+		routeMu.Lock()
+		defer routeMu.Unlock()
+		return routeKind
+	}
+	// requireRelayRoute asserts the live path is the central relay. The test
+	// severs pooled relay conn #1 to trigger the detach, so a link that came
+	// up on any other path (e.g. a direct QUIC leg learned from the punch
+	// spray) would silently make the detach untestable.
+	requireRelayRoute := func(phase string) {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for {
+			if got := routeNow(); got == "relay" {
+				return
+			}
+			select {
+			case <-deadline:
+				t.Fatalf("%s link is on route kind %q, want \"relay\": the test severs pooled relay conn #1 to detach it", phase, routeNow())
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
 
 	dialCtx, dialCancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer dialCancel()
@@ -221,6 +257,11 @@ func TestFastRedialRecoversFromBlackholedPooledRelayConnAfterDetach(t *testing.T
 		DisableUpgrade:   true,
 		Log:              io.Discard,
 		RelayTransport:   rc,
+		OnRoute: func(rt link.Route) {
+			routeMu.Lock()
+			routeKind = rt.Kind
+			routeMu.Unlock()
+		},
 		OnLink: func(up bool) {
 			select {
 			case linkEvents <- up:
@@ -254,6 +295,7 @@ func TestFastRedialRecoversFromBlackholedPooledRelayConnAfterDetach(t *testing.T
 		}
 	}
 	waitLink(true, 5*time.Second)
+	requireRelayRoute("initial")
 
 	if _, err := conn.Write([]byte("before-detach")); err != nil {
 		t.Fatalf("Write before detach: %v", err)
@@ -287,6 +329,7 @@ func TestFastRedialRecoversFromBlackholedPooledRelayConnAfterDetach(t *testing.T
 	// Recovery must retire conn #2 after relaySetupTimeout (5s) and dial conn #3
 	// promptly — well before the 30s keepalive interval.
 	waitLink(true, 10*time.Second)
+	requireRelayRoute("recovered")
 
 	if _, err := conn.Write([]byte("after-detach")); err != nil {
 		t.Fatalf("Write after detach: %v", err)

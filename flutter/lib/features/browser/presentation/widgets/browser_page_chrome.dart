@@ -84,6 +84,7 @@ class BrowserPageAppBar extends StatelessWidget {
     required this.onReload,
     required this.onStop,
     this.onTapExitBadge,
+    this.onFloatToTerminal,
     super.key,
   });
 
@@ -99,6 +100,7 @@ class BrowserPageAppBar extends StatelessWidget {
   final Future<void> Function() onReload;
   final Future<void> Function() onStop;
   final VoidCallback? onTapExitBadge;
+  final VoidCallback? onFloatToTerminal;
 
   BrowserSurfaceState _surfaceState() {
     return resolveBrowserSurfaceState(
@@ -132,7 +134,7 @@ class BrowserPageAppBar extends StatelessWidget {
           url: workspace.url,
           accent: palette.accentFor(Theme.of(context).brightness),
           editing: editing,
-          rewriteHostActive: workspace.activeRewriteHost,
+          rewriteHostActive: workspace.tabState.activeRewriteHost,
           exitNodeName: workspace.exitNodeName,
           onTapExitBadge: onTapExitBadge,
           onTap: onBeginEditing,
@@ -167,7 +169,7 @@ class BrowserPageAppBar extends StatelessWidget {
                 ]),
                 builder: (context, _) {
                   final url = workspace.url;
-                  final bookmarked = workspace.isBookmarked(url);
+                  final bookmarked = workspace.libraryState.isBookmarked(url);
                   return IconButton(
                     tooltip: bookmarked ? 'Remove bookmark' : 'Bookmark',
                     visualDensity: VisualDensity.compact,
@@ -179,9 +181,9 @@ class BrowserPageAppBar extends StatelessWidget {
                           ? palette.accentFor(Theme.of(context).brightness)
                           : null,
                     ),
-                    onPressed: workspace.hasPage && url.isNotEmpty
+                    onPressed: workspace.tabState.hasPage && url.isNotEmpty
                         ? () => unawaited(
-                            workspace.toggleBookmark(
+                            workspace.libraryState.toggleBookmark(
                               url: url,
                               title: workspace.title,
                               iconDataUrl: workspace.activeTab?.favicon,
@@ -205,12 +207,27 @@ class BrowserPageAppBar extends StatelessWidget {
                     icon: Icon(
                       showStop ? Icons.close_rounded : Icons.refresh_rounded,
                     ),
-                    onPressed: !workspace.hasPage
+                    onPressed: !workspace.tabState.hasPage
                         ? null
                         : () => unawaited(showStop ? onStop() : onReload()),
                   );
                 },
               ),
+              if (onFloatToTerminal != null)
+                ListenableBuilder(
+                  listenable: workspace.tabState,
+                  builder: (context, _) {
+                    final enabled =
+                        workspace.tabState.hasPage && workspace.url.isNotEmpty;
+                    return IconButton(
+                      key: const ValueKey('browser-float-button'),
+                      tooltip: 'Minimize to floating window',
+                      visualDensity: VisualDensity.compact,
+                      icon: const Icon(Icons.picture_in_picture_alt_rounded),
+                      onPressed: enabled ? onFloatToTerminal : null,
+                    );
+                  },
+                ),
             ],
       bottom: PreferredSize(
         preferredSize: const Size.fromHeight(2),
@@ -225,7 +242,7 @@ class BrowserPageAppBar extends StatelessWidget {
               height: 2,
               child: surface.showTopProgressBar
                   ? ValueListenableBuilder<double>(
-                      valueListenable: workspace.progressListenable,
+                      valueListenable: workspace.tabState.progressListenable,
                       builder: (context, progress, _) =>
                           LinearProgressIndicator(
                             minHeight: 2,
@@ -291,14 +308,14 @@ class BrowserPageToolbar extends StatelessWidget {
           BrowserToolbarIconButton(
             tooltip: 'Back',
             icon: Icons.arrow_back_ios_new_rounded,
-            onPressed: workspace.canGoBack
+            onPressed: workspace.tabState.canGoBack
                 ? () => unawaited(workspace.activeTab!.goBack())
                 : null,
           ),
           BrowserToolbarIconButton(
             tooltip: 'Forward',
             icon: Icons.arrow_forward_ios_rounded,
-            onPressed: workspace.canGoForward
+            onPressed: workspace.tabState.canGoForward
                 ? () => unawaited(workspace.activeTab!.goForward())
                 : null,
           ),
@@ -353,8 +370,8 @@ class BrowserAddressSuggestionsOverlay extends StatelessWidget {
       builder: (context, _) {
         final suggestions = browserAddressSuggestions(
           query: query,
-          bookmarks: workspace.bookmarks,
-          recents: workspace.recentUrls,
+          bookmarks: workspace.libraryState.bookmarks,
+          recents: workspace.libraryState.recentUrls,
           nodes: workspace.nodes,
         );
         if (suggestions.isEmpty) {

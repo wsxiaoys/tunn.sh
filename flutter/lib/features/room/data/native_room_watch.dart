@@ -8,10 +8,6 @@ import 'package:tunn_app/core/native/tunn_dial_library.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_watch_source.dart';
 
-/// Matches [NativeRoomClient] and [NativeTunnDial] so the watch shares the
-/// embedded engine's pooled relay connection.
-const _relayUsername = 'tunn.sh';
-
 /// Production [RoomWatchSource] backed by the embedded Go engine's
 /// `tunn_room_watch_start` / `tunn_room_watch_stop` FFI exports.
 ///
@@ -47,7 +43,6 @@ class NativeRoomWatch implements RoomWatchSource {
     try {
       reply = _backend.roomWatchStart(
         relay: relay.endpoint,
-        user: _relayUsername,
         keyPem: identity.privateKeyPem,
         relayHostKey: relayHostKey,
         port: receivePort.sendPort.nativePort,

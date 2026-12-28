@@ -22,10 +22,19 @@ import (
 // as raw bytes in Payload.
 
 // Signal op names, the value of SignalReq.Op.
+//
+// SignalOpPing is a zero-I/O liveness probe answered immediately with OK: true
+// so callers can distinguish a silently half-open relay TCP stream from a
+// healthy relay waiting on a slow cold wake. SignalOpCancel is a one-way
+// control frame carrying the target request ID in SignalReq.ID; the server
+// cancels that in-flight handler's context immediately (releasing its
+// maxSignalInflight slot) without writing a response frame.
 const (
 	SignalOpResolve = "resolve"
 	SignalOpPunch   = "punch"
 	SignalOpRelay   = "relay"
+	SignalOpPing    = "ping"
+	SignalOpCancel  = "cancel"
 )
 
 // SignalReq is one request on a signal stream. Payload is the op's request
@@ -38,13 +47,16 @@ type SignalReq struct {
 	Payload json.RawMessage `json:"payload,omitempty"`
 }
 
-// SignalResp is one response on a signal stream. Responses may be written in
-// any order; a caller matches its request by ID. OK is true when the op ran;
+// SignalResp is one response frame on a signal stream. Responses may be written
+// in any order; a caller matches its request by ID. OK is true when the op ran;
 // otherwise Error carries the reason (an application error, or the proxy's
-// SignalUnavailable marker when the signal path itself failed).
+// SignalUnavailable marker when the signal path itself failed). More is true on
+// intermediate streaming frames (e.g. trickle peer-relay offers) and false on
+// the terminal frame that closes the request.
 type SignalResp struct {
 	ID      uint64          `json:"id"`
 	OK      bool            `json:"ok"`
+	More    bool            `json:"more,omitempty"`
 	Payload json.RawMessage `json:"payload,omitempty"`
 	Error   string          `json:"error,omitempty"`
 	Code    string          `json:"code,omitempty"`

@@ -3,6 +3,7 @@ package relayssh
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -17,23 +18,99 @@ import (
 
 // ── peer-relay signaling ─────────────────────────────────────────────────────
 
-// Relay runs the in-room peer-relay signaling on the shared relay connection
-// over the multiplexed `signal` stream.
+var _ link.RelayStreamTransport = (*RelayClient)(nil)
+
+// RelayStream runs peer-relay / AMP signaling on the shared relay connection
+// over the multiplexed `signal` stream, invoking onOffer for each offer as it
+// streams in. If the cached connection fails before any offer is delivered, it
+// drops/retires that connection and retries once on a fresh dial; a mid-stream
+// failure after offers have been delivered retires/drops the dead connection
+// and returns the error without re-issuing the request.
+func (c *RelayClient) RelayStream(ctx context.Context, req link.RelayReq, onOffer func(link.RelayOffer) bool) (link.RelayResp, error) {
+	run := func(rc *relayConn) (term link.RelayResp, emitted bool, err error) {
+		var (
+			appErr  error
+			stopped bool
+		)
+		streamErr := c.signalOpStream(rc, ctx, link.RelaySignalTimeout, proto.SignalOpRelay, c.cfg.Target, req, func(resp proto.SignalResp) bool {
+			if !resp.OK {
+				appErr = link.NewSignalError(resp.Code, resp.Error)
+				return false
+			}
+			var frame link.RelayResp
+			if err := json.Unmarshal(resp.Payload, &frame); err != nil {
+				appErr = fmt.Errorf("relay: %w", err)
+				return false
+			}
+			if len(frame.Relays) > 0 {
+				emitted = true
+				if onOffer != nil {
+					for _, off := range frame.Relays {
+						if !onOffer(off) {
+							stopped = true
+							return false
+						}
+					}
+				}
+			}
+			if !resp.More {
+				term = frame
+			}
+			return true
+		})
+		if appErr != nil {
+			return link.RelayResp{}, emitted, appErr
+		}
+		if streamErr != nil {
+			return link.RelayResp{}, emitted, streamErr
+		}
+		if stopped {
+			return link.RelayResp{OK: true}, emitted, nil
+		}
+		return term, emitted, nil
+	}
+
+	rc, err := c.connect(ctx)
+	if err != nil {
+		return link.RelayResp{}, err
+	}
+	term, emitted, err := run(rc)
+	if err == nil || ctx.Err() != nil || !relayConnDead(err) {
+		return term, wrapRelayRefusal(err)
+	}
+	if errors.Is(err, errRelayConnStalled) {
+		c.cfg.Pool.retire(rc)
+	} else {
+		c.cfg.Pool.drop(rc)
+	}
+	if emitted {
+		return link.RelayResp{}, wrapRelayRefusal(err)
+	}
+	rc, err = c.connect(ctx)
+	if err != nil {
+		return link.RelayResp{}, wrapRelayRefusal(err)
+	}
+	term, _, err = run(rc)
+	return term, wrapRelayRefusal(err)
+}
+
+// Relay runs peer-relay / AMP signaling on the shared relay connection over
+// the multiplexed `signal` stream, aggregating all streamed offers until the
+// terminal response.
 func (c *RelayClient) Relay(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
-	return withRelay(c, ctx, func(rc *relayConn) (link.RelayResp, error) {
-		resp, err := c.signalOp(rc, ctx, link.RelaySignalTimeout, proto.SignalOpRelay, c.cfg.Target, req)
-		if err != nil {
-			return link.RelayResp{}, err
-		}
-		if !resp.OK {
-			return link.RelayResp{}, link.NewSignalError(resp.Code, resp.Error)
-		}
-		var out link.RelayResp
-		if err := json.Unmarshal(resp.Payload, &out); err != nil {
-			return link.RelayResp{}, fmt.Errorf("relay: %w", err)
-		}
-		return out, nil
+	var offers []link.RelayOffer
+	term, err := c.RelayStream(ctx, req, func(off link.RelayOffer) bool {
+		offers = append(offers, off)
+		return true
 	})
+	if err != nil {
+		return link.RelayResp{}, err
+	}
+	if len(offers) > 0 {
+		term.OK = true
+		term.Relays = offers
+	}
+	return term, nil
 }
 
 // DialRelay opens the relay fallback stream: a direct-tcpip channel to the

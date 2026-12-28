@@ -50,6 +50,14 @@ class PushKeyStoreTest {
             values[key] = value
             return true
         }
+
+        override fun getLong(key: String, default: Long): Long =
+            (values[key] as? Long) ?: default
+
+        override fun putLong(key: String, value: Long): Boolean {
+            values[key] = value
+            return true
+        }
     }
 
     private class FakeCipher : PushStoreCipher {

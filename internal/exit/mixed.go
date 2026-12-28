@@ -15,7 +15,9 @@ import (
 	"time"
 
 	"tunn.sh/internal/exitroute"
+	"tunn.sh/internal/httprewrite"
 	"tunn.sh/internal/naming"
+	"tunn.sh/internal/proxyutil"
 )
 
 const (
@@ -28,6 +30,9 @@ const (
 	// maxDirectUDPResolves bounds concurrent asynchronous DNS lookups for
 	// direct-routed SOCKS5 UDP domain targets.
 	maxDirectUDPResolves = 32
+
+	// defaultDirectDialTimeout bounds a direct TCP dial when DirectDial is nil.
+	defaultDirectDialTimeout = 15 * time.Second
 )
 
 // SOCKS5ProxyURL returns the socks5h:// proxy URL for addr (defaulting to DefaultMixedAddr).
@@ -50,31 +55,69 @@ func HTTPProxyURL(addr string) string {
 // proxy that has no DialTunn callback wired.
 var ErrTunnNotRouted = errors.New("exit: *.tunn target is not routed on this proxy")
 
-// DialTunnFunc is an optional callback (wired in card 4) for dialing
-// <node>.tunn:<port> targets directly to a room node without importing
-// internal/webproxy. When nil, *.tunn targets are rejected with ErrTunnNotRouted.
+// ErrMixedServerClosed is returned by Listen, Serve, or Reset after Close.
+var ErrMixedServerClosed = errors.New("exit: mixed server closed")
+
+// DialTunnFunc is an optional callback for dialing <node>.tunn:<port> targets
+// directly to a room node without importing internal/webproxy or exitdial.
+// When nil, *.tunn targets are rejected with ErrTunnNotRouted.
 type DialTunnFunc func(ctx context.Context, node string, port uint16) (net.Conn, error)
 
-// MixedConfig configures a loopback-only MixedServer (HTTP/1.1 + SOCKS5 TCP).
+// MixedConfig configures a loopback-only MixedServer (HTTP/1.1 + SOCKS5 TCP +
+// optional SOCKS5 UDP ASSOCIATE).
 type MixedConfig struct {
 	// Addr is the loopback listen address. Defaults to DefaultMixedAddr
 	// ("127.0.0.1:22880"). Non-loopback addresses are rejected before binding.
 	Addr string
-	// Client supplies outbound exit streams. Required.
+	// Client supplies outbound exit streams. Required unless DirectWhenNoExit
+	// is true.
 	Client *Client
-	// DialTunn optionally routes *.tunn:<port> TCP targets (SOCKS5 + HTTP CONNECT,
-	// and plain HTTP when TunnHTTPHandler is nil).
-	// When nil, *.tunn targets are rejected with ErrTunnNotRouted.
+	// DirectWhenNoExit, when true, routes exit-eligible targets via DirectDial
+	// whenever Client is nil, no exit node is currently selected, or DialTCP
+	// returns ErrNoExitNode. When false (default), public targets fail closed
+	// with ErrNoExitNode if no exit node is selected.
+	DirectWhenNoExit bool
+	// DisableUDP disables binding a loopback UDP socket and rejects SOCKS5
+	// UDP ASSOCIATE with CommandNotSupported (0x07).
+	DisableUDP bool
+	// Username and Password, when non-empty, require RFC 1929 SOCKS5
+	// username/password auth and HTTP Basic Proxy-Authorization on every
+	// loopback request.
+	Username string
+	Password string
+	// AcceptAnyAuth, when true and Username/Password are both empty, lets
+	// SOCKS5 clients that only offer method 0x02 (username/password) connect
+	// with any credentials in addition to method 0x00 (no auth). Ignored when
+	// Username or Password is set.
+	AcceptAnyAuth bool
+	// DialTunn optionally routes *.tunn:<port> TCP targets (SOCKS5 CONNECT,
+	// HTTP CONNECT, plain HTTP, and WebSocket upgrades). When nil, *.tunn
+	// targets are rejected with ErrTunnNotRouted.
 	DialTunn DialTunnFunc
-	// TunnHTTPHandler optionally handles plain HTTP and WebSocket Upgrade
-	// requests targeting *.tunn:<port>. When non-nil, MixedServer dispatches
-	// *.tunn non-CONNECT HTTP requests to it (supporting http.Hijacker for
-	// upgrades) so Host-header rewriting and rejection prompts are preserved.
-	TunnHTTPHandler http.Handler
+	// ShouldRewriteTunn optionally reports whether plain HTTP traffic (direct
+	// plain HTTP, WebSocket upgrade, or HTTP/1.1 inside SOCKS5/HTTP CONNECT) to
+	// a *.tunn:<port> target should have its Host/Origin/Referer/Location
+	// headers rewritten to localhost:<port>. Non-HTTP tunnelled traffic (e.g.
+	// TLS) is spliced untouched.
+	ShouldRewriteTunn func(host string, port uint16) bool
+	// OnTunnHTTPResponse is optionally invoked after reading a plain-HTTP
+	// *.tunn response with its canonical origin ("<node>.tunn:<port>") and HTTP
+	// status code.
+	OnTunnHTTPResponse func(origin string, status int)
+	// OnTunnHostRejected is optionally invoked when a top-level browser
+	// document GET to a plain-HTTP *.tunn target receives a dev-server
+	// Host-header rejection while ShouldRewriteTunn is false. Returning a
+	// non-empty URL attaches a delayed Refresh header redirecting the browser
+	// to that URL.
+	OnTunnHostRejected func(httprewrite.HostRejection) string
+	// FormatTunnHTTPError optionally formats a plain-HTTP *.tunn dial/upstream
+	// error into a custom HTTP response (status code, Content-Type, body).
+	FormatTunnHTTPError func(node string, port uint16, err error) (status int, contentType string, body string)
 	// DirectDial optionally overrides local direct TCP dialing used for
 	// connections routed direct (local/private/LAN targets, DirectHosts,
-	// bypass IPs, and the active exit node's own public IP).
-	// Defaults to (&net.Dialer{}).DialContext.
+	// bypass IPs, the active exit node's own public IP, and non-.tunn targets
+	// when DirectWhenNoExit is true).
+	// Defaults to (&net.Dialer{Timeout: 15s}).DialContext.
 	DirectDial func(ctx context.Context, network, addr string) (net.Conn, error)
 	// DirectHosts optionally specifies hostnames or literal IPs (e.g. STUN
 	// hosts) that always route direct without entering the exit tunnel.
@@ -93,33 +136,42 @@ type MixedConfig struct {
 	UDPIdleTimeout time.Duration
 	// Log receives optional diagnostic output; nil discards it.
 	Log io.Writer
+	// LogPrefix prefixes diagnostic lines written to Log (default "tunn.sh: mixed").
+	LogPrefix string
 }
 
 // MixedServer is a loopback-only unified local proxy accepting HTTP/1.1
-// (CONNECT + plain HTTP keep-alive), SOCKS5 TCP (no-auth, socks5h domain
-// semantics), and SOCKS5 UDP ASSOCIATE on a single loopback host:port.
+// (CONNECT, plain HTTP keep-alive, WebSocket upgrades), SOCKS5 TCP (no-auth or
+// RFC 1929 auth, socks5h domain semantics), and optional SOCKS5 UDP ASSOCIATE
+// on a single loopback host:port.
 type MixedServer struct {
 	cfg            MixedConfig
 	addr           string
+	logMu          sync.Mutex
 	logw           io.Writer
+	logPrefix      string
 	router         *exitroute.Router
 	transport      *http.Transport
 	udpIdleTimeout time.Duration
 
-	bypassMu            sync.RWMutex
-	bypassIPs           map[netip.Addr]struct{}
+	bypassIPs           *proxyutil.BypassIPSet
+	seedDone            <-chan struct{}
 	directUDPResolveSem chan struct{}
 
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu         sync.Mutex
-	ln         net.Listener
-	udpConn    *net.UDPConn
-	udpStarted bool
-	closed     bool
-	conns      map[net.Conn]struct{}
-	wg         sync.WaitGroup
+	resetMu sync.Mutex
+
+	mu          sync.Mutex
+	ln          net.Listener
+	lnGen       uint64
+	udpConn     *net.UDPConn
+	udpStarted  bool
+	closed      bool
+	conns       map[net.Conn]struct{}
+	tunnTunnels map[*tunnTunnelEntry]struct{}
+	wg          sync.WaitGroup
 
 	udpMu       sync.Mutex
 	udpAssocs   map[*socks5UDPAssoc]struct{}
@@ -134,12 +186,16 @@ func NewMixedServer(cfg MixedConfig) (*MixedServer, error) {
 	if err != nil {
 		return nil, err
 	}
-	if cfg.Client == nil {
+	if cfg.Client == nil && !cfg.DirectWhenNoExit {
 		return nil, errors.New("exit: MixedConfig.Client is required")
 	}
 	logw := cfg.Log
 	if logw == nil {
 		logw = io.Discard
+	}
+	logPrefix := strings.TrimSpace(cfg.LogPrefix)
+	if logPrefix == "" {
+		logPrefix = "tunn.sh: mixed"
 	}
 	udpIdle := cfg.UDPIdleTimeout
 	if udpIdle <= 0 {
@@ -151,25 +207,27 @@ func NewMixedServer(cfg MixedConfig) (*MixedServer, error) {
 		cfg:                 cfg,
 		addr:                addr,
 		logw:                logw,
+		logPrefix:           logPrefix,
 		router:              router,
 		udpIdleTimeout:      udpIdle,
-		bypassIPs:           make(map[netip.Addr]struct{}),
+		bypassIPs:           proxyutil.NewBypassIPSet(cfg.ResolveDirect),
 		directUDPResolveSem: make(chan struct{}, maxDirectUDPResolves),
 		ctx:                 ctx,
 		cancel:              cancel,
 		conns:               make(map[net.Conn]struct{}),
+		tunnTunnels:         make(map[*tunnTunnelEntry]struct{}),
 		udpAssocs:           make(map[*socks5UDPAssoc]struct{}),
 		udpByClient:         make(map[netip.AddrPort]*socks5UDPAssoc),
 	}
 	if len(cfg.DirectHosts) > 0 {
 		norm := make([]string, 0, len(cfg.DirectHosts))
 		for _, raw := range cfg.DirectHosts {
-			if h := normalizeDirectHost(raw); h != "" {
+			if h := proxyutil.NormalizeDirectHost(raw); h != "" {
 				norm = append(norm, h)
 			}
 		}
 		router.SetDirectHosts(norm)
-		s.seedDirectHosts(norm)
+		s.seedDone = s.bypassIPs.SeedHosts(ctx, cfg.DirectHosts)
 	}
 	s.transport = &http.Transport{
 		DialContext:        s.dialHTTPUpstream,
@@ -178,6 +236,32 @@ func NewMixedServer(cfg MixedConfig) (*MixedServer, error) {
 		Proxy:              nil,
 	}
 	return s, nil
+}
+
+func (s *MixedServer) requiresAuth() bool {
+	return s.cfg.Username != "" || s.cfg.Password != ""
+}
+
+// SetExitRoute updates the exit routing policy used when an exit node is
+// active (e.g. "", "all", "bypass:86", "only:86"). It returns the canonical
+// policy string ("" for ModeAll).
+func (s *MixedServer) SetExitRoute(raw string) (string, error) {
+	p, err := exitroute.ParsePolicy(raw)
+	if err != nil {
+		return "", err
+	}
+	if s.router != nil {
+		s.router.SetPolicy(p)
+	}
+	return p.String(), nil
+}
+
+// ExitRoute returns the canonical exit routing policy string ("" for ModeAll).
+func (s *MixedServer) ExitRoute() string {
+	if s.router == nil {
+		return ""
+	}
+	return s.router.Policy().String()
 }
 
 // validateLoopbackAddr enforces that addr (defaulting to DefaultMixedAddr)
@@ -207,22 +291,33 @@ func validateLoopbackAddr(raw string) (string, error) {
 	return addr, nil
 }
 
-// Listen binds the loopback TCP listener and matching UDP relay socket on the
-// same host:port without starting the accept loops.
+// Listen binds the loopback TCP listener (and matching UDP relay socket on the
+// same host:port unless DisableUDP is set) without starting the accept loops.
 func (s *MixedServer) Listen() (net.Listener, error) {
 	if _, err := validateLoopbackAddr(s.addr); err != nil {
 		return nil, err
 	}
-	ln, udpConn, err := listenLoopbackTCPAndUDP(s.addr)
+	var (
+		ln      net.Listener
+		udpConn *net.UDPConn
+		err     error
+	)
+	if s.cfg.DisableUDP {
+		ln, err = net.Listen("tcp", s.addr)
+	} else {
+		ln, udpConn, err = listenLoopbackTCPAndUDP(s.addr)
+	}
 	if err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		_ = udpConn.Close()
+		if udpConn != nil {
+			_ = udpConn.Close()
+		}
 		_ = ln.Close()
-		return nil, errors.New("exit: mixed server closed")
+		return nil, ErrMixedServerClosed
 	}
 	s.ln = ln
 	s.udpConn = udpConn
@@ -259,8 +354,8 @@ func (s *MixedServer) ListenAndServe() error {
 	return s.Serve(ln)
 }
 
-// Serve accepts connections on ln until Close is called. Rejects non-loopback
-// listeners before accepting.
+// Serve accepts connections on ln until Close is called or Reset replaces ln.
+// Rejects non-loopback listeners before accepting.
 func (s *MixedServer) Serve(ln net.Listener) error {
 	if ln == nil {
 		return errors.New("exit: nil listener")
@@ -272,40 +367,58 @@ func (s *MixedServer) Serve(ln net.Listener) error {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return errors.New("exit: mixed server closed")
+		return ErrMixedServerClosed
+	}
+	if s.lnGen > 0 {
+		// Reset() already took over listener lifecycle before Serve(ln)
+		// started; exit cleanly without clobbering the rebound listener.
+		s.mu.Unlock()
+		return nil
 	}
 	s.ln = ln
-	udpConn := s.udpConn
-	if udpConn == nil {
-		pc, err := net.ListenPacket("udp", ln.Addr().String())
-		if err != nil {
-			s.mu.Unlock()
-			return err
+	gen := s.lnGen
+	var (
+		udpConn  *net.UDPConn
+		startUDP bool
+	)
+	if !s.cfg.DisableUDP {
+		udpConn = s.udpConn
+		if udpConn == nil {
+			pc, err := net.ListenPacket("udp", ln.Addr().String())
+			if err != nil {
+				s.mu.Unlock()
+				return err
+			}
+			udpConn = pc.(*net.UDPConn)
+			s.udpConn = udpConn
 		}
-		udpConn = pc.(*net.UDPConn)
-		s.udpConn = udpConn
-	}
-	startUDP := !s.udpStarted
-	if startUDP {
-		s.udpStarted = true
-		s.wg.Add(1)
+		startUDP = !s.udpStarted
+		if startUDP {
+			s.udpStarted = true
+			s.wg.Add(1)
+		}
 	}
 	s.mu.Unlock()
 
-	if startUDP {
-		go func() {
+	if startUDP && udpConn != nil {
+		go func(uc *net.UDPConn) {
 			defer s.wg.Done()
-			s.udpReadLoop(udpConn)
-		}()
+			s.udpReadLoop(uc)
+		}(udpConn)
 	}
 
+	return s.acceptLoop(ln, gen)
+}
+
+func (s *MixedServer) acceptLoop(ln net.Listener, gen uint64) error {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			s.mu.Lock()
 			closed := s.closed
+			replaced := s.ln != ln || s.lnGen != gen
 			s.mu.Unlock()
-			if closed {
+			if closed || replaced {
 				return nil
 			}
 			return err
@@ -323,6 +436,106 @@ func (s *MixedServer) Serve(ln net.Listener) error {
 	}
 }
 
+// Reset drops every active loopback connection and UDP association, closes the
+// old listener, and re-binds on the previous loopback address (falling back to
+// 127.0.0.1:0 if the old port cannot be reused). A mobile app calls Reset on
+// foreground resume after the OS reclaims listening sockets. Returns
+// ErrMixedServerClosed if the server is already closed.
+func (s *MixedServer) Reset() (string, error) {
+	s.resetMu.Lock()
+	defer s.resetMu.Unlock()
+
+	s.mu.Lock()
+	if s.closed || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return "", ErrMixedServerClosed
+	}
+	s.lnGen++
+	gen := s.lnGen
+	oldLn := s.ln
+	oldUDP := s.udpConn
+	prevAddr := s.addr
+	if oldLn != nil {
+		prevAddr = oldLn.Addr().String()
+	}
+	s.ln = nil
+	s.udpConn = nil
+	s.udpStarted = false
+	active := make([]net.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		active = append(active, c)
+	}
+	s.mu.Unlock()
+
+	s.closeAllUDPAssocs()
+	for _, c := range active {
+		_ = c.Close()
+	}
+	s.transport.CloseIdleConnections()
+
+	if oldLn != nil {
+		_ = oldLn.Close()
+	}
+	if oldUDP != nil {
+		_ = oldUDP.Close()
+	}
+
+	var (
+		newLn  net.Listener
+		newUDP *net.UDPConn
+		err    error
+	)
+	if s.cfg.DisableUDP {
+		newLn, err = net.Listen("tcp", prevAddr)
+		if err != nil {
+			newLn, err = net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				return "", err
+			}
+		}
+	} else {
+		newLn, newUDP, err = listenLoopbackTCPAndUDP(prevAddr)
+		if err != nil {
+			newLn, newUDP, err = listenLoopbackTCPAndUDP("127.0.0.1:0")
+			if err != nil {
+				return "", err
+			}
+		}
+	}
+
+	s.mu.Lock()
+	if s.closed || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		if newUDP != nil {
+			_ = newUDP.Close()
+		}
+		_ = newLn.Close()
+		return "", ErrMixedServerClosed
+	}
+	s.ln = newLn
+	s.udpConn = newUDP
+	s.addr = newLn.Addr().String()
+	s.wg.Add(1)
+	if newUDP != nil {
+		s.udpStarted = true
+		s.wg.Add(1)
+	}
+	s.mu.Unlock()
+
+	if newUDP != nil {
+		go func(uc *net.UDPConn) {
+			defer s.wg.Done()
+			s.udpReadLoop(uc)
+		}(newUDP)
+	}
+	go func(ln net.Listener, gen uint64) {
+		defer s.wg.Done()
+		_ = s.acceptLoop(ln, gen)
+	}(newLn, gen)
+
+	return newLn.Addr().String(), nil
+}
+
 // Close closes the listener, cancels active connections, and waits for handler
 // goroutines to exit. Safe to call multiple times.
 func (s *MixedServer) Close() error {
@@ -330,6 +543,9 @@ func (s *MixedServer) Close() error {
 	if s.closed {
 		s.mu.Unlock()
 		s.wg.Wait()
+		if s.seedDone != nil {
+			<-s.seedDone
+		}
 		return nil
 	}
 	s.closed = true
@@ -355,6 +571,9 @@ func (s *MixedServer) Close() error {
 	}
 	s.transport.CloseIdleConnections()
 	s.wg.Wait()
+	if s.seedDone != nil {
+		<-s.seedDone
+	}
 	return err
 }
 
@@ -366,6 +585,18 @@ func (s *MixedServer) tryAddWG() bool {
 	}
 	s.wg.Add(1)
 	return true
+}
+
+// ActiveConns reports the number of live TCP connections and SOCKS5 UDP
+// associations currently being proxied through this MixedServer.
+func (s *MixedServer) ActiveConns() int {
+	s.mu.Lock()
+	n := len(s.conns)
+	s.mu.Unlock()
+	s.udpMu.Lock()
+	n += len(s.udpAssocs)
+	s.udpMu.Unlock()
+	return n
 }
 
 func (s *MixedServer) trackConn(c net.Conn) bool {
@@ -387,19 +618,33 @@ func (s *MixedServer) untrackConn(c net.Conn) {
 
 const mixedHandshakeTimeout = 30 * time.Second
 
+func (s *MixedServer) logf(format string, args ...any) {
+	if s.logw == nil || s.logw == io.Discard {
+		return
+	}
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
+	_, _ = fmt.Fprintf(s.logw, s.logPrefix+": "+format+"\n", args...)
+}
+
 func (s *MixedServer) handleConn(conn net.Conn) {
 	br := bufio.NewReaderSize(conn, 4096)
 	_ = conn.SetReadDeadline(time.Now().Add(mixedHandshakeTimeout))
 	first, err := br.Peek(1)
 	if err != nil {
+		s.logf("peek from %s: %v", conn.RemoteAddr(), err)
 		return
 	}
 	if first[0] == 0x05 {
 		s.handleSOCKS5(conn, br)
 		return
 	}
-	_ = conn.SetReadDeadline(time.Time{})
-	s.handleHTTP(conn, br)
+	if first[0] >= 'A' && first[0] <= 'Z' {
+		_ = conn.SetReadDeadline(time.Time{})
+		s.handleHTTP(conn, br)
+		return
+	}
+	s.logf("handshake from %s: not SOCKS5 (version 0x%02x)", conn.RemoteAddr(), first[0])
 }
 
 // hasTunnSuffix reports whether host ends with the .tunn suffix (including bare
@@ -423,35 +668,7 @@ func (s *MixedServer) isSelfTarget(host string, port uint16) bool {
 	if ln == nil {
 		return false
 	}
-	boundHost, boundPortStr, err := net.SplitHostPort(ln.Addr().String())
-	if err != nil {
-		return false
-	}
-	boundPort, err := strconv.ParseUint(boundPortStr, 10, 16)
-	if err != nil || uint16(boundPort) != port {
-		return false
-	}
-	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
-	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
-		h = h[1 : len(h)-1]
-	}
-	if h == "" {
-		return false
-	}
-	if h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.EqualFold(h, boundHost) {
-		return true
-	}
-	ip, err := netip.ParseAddr(h)
-	return err == nil && ip.Unmap().IsLoopback()
-}
-
-func normalizeDirectHost(raw string) string {
-	h := strings.TrimSpace(raw)
-	if hostOnly, _, err := net.SplitHostPort(h); err == nil {
-		h = hostOnly
-	}
-	h = stripBrackets(h)
-	return strings.ToLower(strings.TrimRight(h, "."))
+	return proxyutil.IsSelfTargetAddr(host, strconv.Itoa(int(port)), ln.Addr().String())
 }
 
 func stripBrackets(host string) string {
@@ -469,62 +686,14 @@ func (s *MixedServer) resolveDirect(ctx context.Context, host string) ([]netip.A
 	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 }
 
-func (s *MixedServer) seedDirectHosts(hosts []string) {
-	if len(hosts) == 0 {
-		return
-	}
-	var toResolve []string
-	seen := make(map[string]struct{}, len(hosts))
-	for _, raw := range hosts {
-		h := normalizeDirectHost(raw)
-		if h == "" {
-			continue
-		}
-		if ip, err := netip.ParseAddr(h); err == nil {
-			if ip.Zone() == "" {
-				s.AddBypassIP(ip)
-			}
-			continue
-		}
-		if _, dup := seen[h]; dup {
-			continue
-		}
-		seen[h] = struct{}{}
-		toResolve = append(toResolve, h)
-	}
-	if len(toResolve) == 0 || !s.tryAddWG() {
-		return
-	}
-	go func() {
-		defer s.wg.Done()
-		for _, host := range toResolve {
-			if s.ctx.Err() != nil {
-				return
-			}
-			rctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
-			addrs, err := s.resolveDirect(rctx, host)
-			cancel()
-			if err != nil {
-				continue
-			}
-			for _, ip := range addrs {
-				s.AddBypassIP(ip)
-			}
-		}
-	}()
-}
-
 // AddBypassIP adds ip to the server's always-direct bypass set so traffic to
 // tunnel endpoints (external AMP/peer relays, exit candidates) routes direct
 // instead of entering the exit tunnel.
 func (s *MixedServer) AddBypassIP(ip netip.Addr) {
-	if s == nil || !ip.IsValid() || ip.Zone() != "" {
+	if s == nil || s.bypassIPs == nil {
 		return
 	}
-	u := ip.Unmap()
-	s.bypassMu.Lock()
-	s.bypassIPs[u] = struct{}{}
-	s.bypassMu.Unlock()
+	s.bypassIPs.AddIP(ip)
 }
 
 // IsBypassIP reports whether ip is currently in the server's always-direct
@@ -540,27 +709,31 @@ func (s *MixedServer) IsBypassIP(ip netip.Addr) bool {
 			return true
 		}
 	}
-	s.bypassMu.RLock()
-	_, ok := s.bypassIPs[u]
-	s.bypassMu.RUnlock()
-	return ok
+	return s.bypassIPs != nil && s.bypassIPs.Contains(u)
 }
 
-func (s *MixedServer) shouldRouteDirect(host string) bool {
-	h := strings.TrimRight(stripBrackets(host), ".")
+// ShouldRouteDirect reports whether host bypasses the exit tunnel.
+func (s *MixedServer) ShouldRouteDirect(host string) bool {
+	h := proxyutil.NormalizeHost(host)
 	if ip, err := netip.ParseAddr(h); err == nil && ip.Zone() == "" {
 		if s.IsBypassIP(ip) {
 			return true
 		}
+	} else if s.bypassIPs != nil && s.bypassIPs.ContainsHost(h) {
+		return true
 	}
 	return s.router.Match(h) == exitroute.ActionDirect
+}
+
+func (s *MixedServer) shouldRewriteTunn(origHost string, port uint16) bool {
+	return s.cfg.ShouldRewriteTunn != nil && s.cfg.ShouldRewriteTunn(origHost, port)
 }
 
 func (s *MixedServer) directDial(ctx context.Context, network, addr string) (net.Conn, error) {
 	if s.cfg.DirectDial != nil {
 		return s.cfg.DirectDial(ctx, network, addr)
 	}
-	var d net.Dialer
+	d := net.Dialer{Timeout: defaultDirectDialTimeout}
 	return d.DialContext(ctx, network, addr)
 }
 
@@ -578,8 +751,33 @@ func (s *MixedServer) dialTarget(ctx context.Context, host string, port uint16) 
 	if s.isSelfTarget(host, port) {
 		return nil, ErrAddrNotAllowed
 	}
-	if s.shouldRouteDirect(host) {
-		return s.directDial(ctx, "tcp", net.JoinHostPort(stripBrackets(host), strconv.Itoa(int(port))))
+	if s.ShouldRouteDirect(host) {
+		c, err := s.directDial(ctx, "tcp", net.JoinHostPort(stripBrackets(host), strconv.Itoa(int(port))))
+		if err != nil {
+			return nil, &SOCKS5ReplyError{Code: SOCKS5RepConnectionRefused, Err: err}
+		}
+		return c, nil
+	}
+	if s.cfg.DirectWhenNoExit {
+		if s.cfg.Client == nil || s.cfg.Client.SelectedNode().Name == "" {
+			c, err := s.directDial(ctx, "tcp", net.JoinHostPort(stripBrackets(host), strconv.Itoa(int(port))))
+			if err != nil {
+				return nil, &SOCKS5ReplyError{Code: SOCKS5RepConnectionRefused, Err: err}
+			}
+			return c, nil
+		}
+		c, err := s.cfg.Client.DialTCP(ctx, host, port)
+		if err == nil {
+			return c, nil
+		}
+		if errors.Is(err, ErrNoExitNode) {
+			dc, derr := s.directDial(ctx, "tcp", net.JoinHostPort(stripBrackets(host), strconv.Itoa(int(port))))
+			if derr != nil {
+				return nil, &SOCKS5ReplyError{Code: SOCKS5RepConnectionRefused, Err: derr}
+			}
+			return dc, nil
+		}
+		return nil, &SOCKS5ReplyError{Code: SOCKS5RepHostUnreachable, Err: fmt.Errorf("exit dial %s:%d: %w", host, port, err)}
 	}
 	return s.cfg.Client.DialTCP(ctx, host, port)
 }
@@ -596,45 +794,85 @@ func (s *MixedServer) dialHTTPUpstream(ctx context.Context, _, addr string) (net
 	return s.dialTarget(ctx, host, uint16(p))
 }
 
-type bufferedConn struct {
-	net.Conn
-	br *bufio.Reader
-}
-
-func (c *bufferedConn) Read(p []byte) (int, error) {
-	return c.br.Read(p)
-}
-
-func (c *bufferedConn) CloseWrite() error {
-	type closeWriter interface {
-		CloseWrite() error
-	}
-	if cw, ok := c.Conn.(closeWriter); ok {
-		return cw.CloseWrite()
-	}
-	return nil
-}
-
-func closeWrite(c net.Conn) {
-	type closeWriter interface {
-		CloseWrite() error
-	}
-	if cw, ok := c.(closeWriter); ok {
-		_ = cw.CloseWrite()
-	}
-}
-
 const mixedHalfCloseGrace = 5 * time.Second
 
-func spliceConns(client, upstream net.Conn) {
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_, _ = io.Copy(upstream, client)
-		closeWrite(upstream)
-	}()
-	_, _ = io.Copy(client, upstream)
-	closeWrite(client)
-	_ = client.SetReadDeadline(time.Now().Add(mixedHalfCloseGrace))
-	<-done
+type tunnTunnelEntry struct {
+	host    string
+	port    uint16
+	rewrite bool
+	client  net.Conn
+	remote  net.Conn
+}
+
+// RefreshTunnRewrite closes any active *.tunn SOCKS5/CONNECT/Upgrade tunnels
+// whose Host-rewrite state changed under ShouldRewriteTunn so pooled keep-alive
+// connections pick up the new policy immediately.
+func (s *MixedServer) RefreshTunnRewrite() {
+	if s == nil {
+		return
+	}
+	var toClose []net.Conn
+	s.mu.Lock()
+	for entry := range s.tunnTunnels {
+		want := s.shouldRewriteTunn(entry.host, entry.port)
+		if want != entry.rewrite {
+			toClose = append(toClose, entry.client, entry.remote)
+		}
+	}
+	s.mu.Unlock()
+	for _, c := range toClose {
+		_ = c.Close()
+	}
+}
+
+func (s *MixedServer) registerTunnTunnel(origHost string, port uint16, client, remote net.Conn) (entry *tunnTunnelEntry, rewrite bool, stale bool) {
+	rewrite = s.shouldRewriteTunn(origHost, port)
+	entry = &tunnTunnelEntry{
+		host:    origHost,
+		port:    port,
+		rewrite: rewrite,
+		client:  client,
+		remote:  remote,
+	}
+	s.mu.Lock()
+	s.tunnTunnels[entry] = struct{}{}
+	s.mu.Unlock()
+	if s.shouldRewriteTunn(origHost, port) != rewrite {
+		s.unregisterTunnTunnel(entry)
+		return nil, rewrite, true
+	}
+	return entry, rewrite, false
+}
+
+func (s *MixedServer) unregisterTunnTunnel(entry *tunnTunnelEntry) {
+	if entry == nil {
+		return
+	}
+	s.mu.Lock()
+	delete(s.tunnTunnels, entry)
+	s.mu.Unlock()
+}
+
+func (s *MixedServer) spliceTunnel(conn net.Conn, br *bufio.Reader, upstream net.Conn, host string, port uint16) {
+	stop := context.AfterFunc(s.ctx, func() {
+		_ = conn.Close()
+		_ = upstream.Close()
+	})
+	defer stop()
+
+	if hasTunnSuffix(host) {
+		if node, ok := naming.ParseTunnHost(host); ok {
+			origHost := node + naming.TargetSuffix
+			entry, rewrite, stale := s.registerTunnTunnel(origHost, port, conn, upstream)
+			if stale {
+				return
+			}
+			defer s.unregisterTunnTunnel(entry)
+			if rewrite {
+				httprewrite.SpliceOrRewriteHTTPWithIdle(conn, br, upstream, origHost, strconv.Itoa(int(port)), mixedHalfCloseGrace)
+				return
+			}
+		}
+	}
+	httprewrite.Splice(&httprewrite.BufConn{Conn: conn, R: br}, nil, upstream, mixedHalfCloseGrace)
 }

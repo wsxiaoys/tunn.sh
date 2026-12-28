@@ -168,7 +168,7 @@ void main() {
         throwsA(isA<AppFailure>()),
       );
 
-      proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'k');
+      proxy.start(relay: 'tunn.sh', keyPem: 'k');
 
       backend.setExitReply =
           '{"ok":true,"node":"tokyo-vps","status":"direct-wan"}';
@@ -204,7 +204,7 @@ void main() {
           return '{"ok":true,"node":"$node","status":"direct"}';
         },
       );
-      proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'k');
+      proxy.start(relay: 'tunn.sh', keyPem: 'k');
 
       expect(await proxy.setExitAsync('frankfurt-01'), 'direct');
       expect(calls, [(backend.addr, 'frankfurt-01')]);
@@ -234,7 +234,6 @@ void main() {
         );
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'k',
         );
 
@@ -296,7 +295,6 @@ void main() {
         );
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'k',
         );
 
@@ -358,7 +356,6 @@ void main() {
         );
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'k',
         );
 
@@ -396,7 +393,7 @@ void main() {
 
         final workspace = BrowserWorkspaceController(
           startProxy: () async =>
-              proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'k'),
+              proxy.start(relay: 'tunn.sh', keyPem: 'k'),
           socksProxy: proxy,
         );
         addTearDown(workspace.dispose);
@@ -439,7 +436,7 @@ void main() {
     test('updateNodes clears selected exit node when removed from room', () async {
       final backend = FakeSocksBackend();
       final proxy = TunnSocksProxy(backend);
-      final endpoint = proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'k');
+      final endpoint = proxy.start(relay: 'tunn.sh', keyPem: 'k');
 
       final workspace = BrowserWorkspaceController(
         startProxy: () async => endpoint,
@@ -476,7 +473,6 @@ void main() {
         final proxy = TunnSocksProxy(backend);
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'k',
         );
 
@@ -544,7 +540,7 @@ void main() {
 
         final workspace = BrowserWorkspaceController(
           startProxy: () async =>
-              proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'k'),
+              proxy.start(relay: 'tunn.sh', keyPem: 'k'),
           socksProxy: proxy,
           storage: storage,
         );
@@ -591,7 +587,6 @@ void main() {
         final proxy = TunnSocksProxy(backend);
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
         );
         final vpn = _FakeSystemVpnService();
@@ -605,7 +600,6 @@ void main() {
           systemVpn: vpn,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'KEY',
             relayHostKey: 'HK',
             nodes: const [
@@ -644,7 +638,7 @@ void main() {
         expect(await workspace.toggleVpnMode(true), isNull);
         expect(vpn.installCalls, 1);
         expect(workspace.vpnModeEnabled, isFalse);
-        expect(workspace.vpnPermissionDenied, isTrue);
+        expect(workspace.proxyState.vpnPermissionDenied, isTrue);
         expect(await storage.loadVpnModeEnabled(), isFalse);
 
         // User allows VPN profile install -> clears SOCKS exit, clears browser
@@ -653,11 +647,11 @@ void main() {
         expect(await workspace.toggleVpnMode(true), isNull);
         expect(vpn.installCalls, 2);
         expect(workspace.vpnModeEnabled, isTrue);
-        expect(workspace.vpnProfileInstalled, isTrue);
-        expect(workspace.vpnPermissionDenied, isFalse);
+        expect(workspace.proxyState.vpnProfileInstalled, isTrue);
+        expect(workspace.proxyState.vpnPermissionDenied, isFalse);
         expect(await storage.loadVpnModeEnabled(), isTrue);
         expect(backend.exitCalls.last, {'addr': backend.addr, 'node': ''});
-        expect(driverFactory.last.proxyUpdates.last, ('', 0, '', ''));
+        expect(driverFactory.last.proxyUpdates.last, ('', 0));
         expect(vpn.startCalls.length, 1);
         expect(vpn.startCalls.single.exitNode, 'tokyo-vps');
         expect(workspace.exitNodeName, 'tokyo-vps');
@@ -693,7 +687,7 @@ void main() {
         expect(workspace.exitStatus, BrowserExitStatus.off);
         expect(workspace.vpnModeEnabled, isTrue);
         expect(workspace.isSystemVpnActive, isTrue);
-        expect(driverFactory.last.proxyUpdates.last, ('', 0, '', ''));
+        expect(driverFactory.last.proxyUpdates.last, ('', 0));
 
         // Turning System VPN OFF stops the tunnel and restores browser SOCKS proxy.
         expect(await workspace.toggleVpnMode(false), isNull);
@@ -714,7 +708,6 @@ void main() {
         final proxy = TunnSocksProxy(backend);
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
         );
         final vpn = _FakeSystemVpnService();
@@ -729,7 +722,6 @@ void main() {
           storage: storage,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'KEY',
             relayHostKey: 'HK',
             nodes: const [
@@ -780,7 +772,6 @@ void main() {
         final proxy = TunnSocksProxy(backend);
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
         );
         final vpn = _FakeSystemVpnService();
@@ -794,7 +785,6 @@ void main() {
           systemVpn: vpn,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'KEY',
             relayHostKey: 'HK',
             nodes: const [
@@ -837,7 +827,6 @@ void main() {
         final proxy = TunnSocksProxy(backend);
         final initialEndpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
         );
         final vpn = _FakeSystemVpnService();
@@ -851,7 +840,6 @@ void main() {
           systemVpn: vpn,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'KEY',
             relayHostKey: 'HK',
             nodes: const [
@@ -868,7 +856,7 @@ void main() {
         expect(await workspace.toggleVpnMode(true), isNull);
         expect(await workspace.selectExitNode('tokyo-vps'), isNull);
         expect(workspace.isSystemVpnActive, isTrue);
-        expect(driverFactory.last.proxyUpdates.last, ('', 0, '', ''));
+        expect(driverFactory.last.proxyUpdates.last, ('', 0));
         final updatesBeforeRebind = driverFactory.last.proxyUpdates.length;
 
         // Foreground resume re-binds SOCKS5 on a new port while VPN is active:
@@ -885,12 +873,7 @@ void main() {
 
         // Once System VPN stops, tabs receive the updated rebound endpoint.
         expect(await workspace.toggleVpnMode(false), isNull);
-        expect(driverFactory.last.proxyUpdates.last, (
-          '127.0.0.1',
-          59999,
-          '',
-          '',
-        ));
+        expect(driverFactory.last.proxyUpdates.last, ('127.0.0.1', 59999));
       },
     );
 
@@ -901,7 +884,6 @@ void main() {
         final proxy = TunnSocksProxy(backend);
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
         );
         final vpn = _FakeSystemVpnService();
@@ -915,7 +897,6 @@ void main() {
           systemVpn: vpn,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'KEY',
             relayHostKey: 'HK',
             nodes: const [
@@ -930,7 +911,7 @@ void main() {
 
         expect(await workspace.toggleVpnMode(true), isNull);
         expect(await workspace.selectExitNode('tokyo-vps'), isNull);
-        expect(workspace.vpnLastError, isNull);
+        expect(workspace.proxyState.vpnLastError, isNull);
 
         // Async failure from PacketTunnelProvider surfaces via lastError.
         vpn.emit(
@@ -945,7 +926,7 @@ void main() {
         expect(workspace.exitNodeName, isNull);
         expect(workspace.exitStatus, BrowserExitStatus.off);
         expect(
-          workspace.vpnLastError,
+          workspace.proxyState.vpnLastError,
           'tun: CreateTUNFromFile: operation not permitted',
         );
 
@@ -959,7 +940,7 @@ void main() {
           ),
         );
         await Future<void>.delayed(Duration.zero);
-        expect(workspace.vpnLastError, isNull);
+        expect(workspace.proxyState.vpnLastError, isNull);
 
         // Another async error is cleared when toggling System VPN off.
         vpn.emit(
@@ -970,10 +951,10 @@ void main() {
           ),
         );
         await Future<void>.delayed(Duration.zero);
-        expect(workspace.vpnLastError, 'Exit dial timed out');
+        expect(workspace.proxyState.vpnLastError, 'Exit dial timed out');
 
         expect(await workspace.toggleVpnMode(false), isNull);
-        expect(workspace.vpnLastError, isNull);
+        expect(workspace.proxyState.vpnLastError, isNull);
       },
     );
 
@@ -987,12 +968,11 @@ void main() {
 
         final workspace = BrowserWorkspaceController(
           startProxy: () async =>
-              proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'k'),
+              proxy.start(relay: 'tunn.sh', keyPem: 'k'),
           socksProxy: proxy,
           systemVpn: vpn,
           buildVpnStartConfig: (node) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn',
             keyPem: 'KEY',
             relayHostKey: 'ssh-ed25519 RELAY',
             nodes: const <Map<String, String>>[],
@@ -1052,7 +1032,6 @@ void main() {
         // Complete proxy startup: selectExitNode must await it and succeed.
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'k',
         );
         startCompleter.complete(endpoint);
@@ -1078,13 +1057,12 @@ void main() {
 
         final workspace = BrowserWorkspaceController(
           startProxy: () async =>
-              proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'k'),
+              proxy.start(relay: 'tunn.sh', keyPem: 'k'),
           socksProxy: proxy,
           systemVpn: vpn,
           createDriver: driverFactory.call,
           buildVpnStartConfig: (node) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn',
             keyPem: 'KEY',
             relayHostKey: 'ssh-ed25519 RELAY',
             nodes: const <Map<String, String>>[],
@@ -1237,12 +1215,11 @@ void main() {
           createDriver: FakeBrowserWebViewDriver.new,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'PEM',
             relayHostKey: 'HK',
             nodes: const [],
             exitNode: exitNode,
-            rewriteHosts: workspace.effectiveRewriteHostOrigins,
+            rewriteHosts: workspace.tabState.effectiveRewriteHostOrigins,
           ),
         );
         addTearDown(workspace.dispose);
@@ -1293,7 +1270,6 @@ void main() {
           createDriver: FakeBrowserWebViewDriver.new,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'PEM',
             relayHostKey: 'HK',
             nodes: const [],
@@ -1367,7 +1343,6 @@ void main() {
         );
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'k',
         );
 
@@ -1394,7 +1369,6 @@ void main() {
           systemVpn: vpn,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'PEM',
             relayHostKey: 'HK',
             nodes: const [],
@@ -1425,7 +1399,6 @@ void main() {
         final proxy = TunnSocksProxy(backend);
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
         );
         final vpn = _FakeSystemVpnService();
@@ -1441,7 +1414,6 @@ void main() {
           createDriver: driverFactory.call,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'KEY',
             relayHostKey: 'HK',
             nodes: const [
@@ -1466,7 +1438,7 @@ void main() {
         expect(workspace.isSystemVpnActive, isTrue);
         expect(workspace.exitNodeName, isNull);
         expect(workspace.exitStatus, BrowserExitStatus.off);
-        expect(driverFactory.last.proxyUpdates.last, ('', 0, '', ''));
+        expect(driverFactory.last.proxyUpdates.last, ('', 0));
         expect(await storage.loadVpnModeEnabled(), isTrue);
 
         // Switching from Direct System VPN to an exit node calls vpn.setExit (NOT vpn.start).
@@ -1484,7 +1456,7 @@ void main() {
         expect(workspace.exitNodeName, isNull);
         expect(workspace.exitStatus, BrowserExitStatus.off);
         expect(workspace.isSystemVpnActive, isTrue);
-        expect(driverFactory.last.proxyUpdates.last, ('', 0, '', ''));
+        expect(driverFactory.last.proxyUpdates.last, ('', 0));
       },
     );
 
@@ -1495,7 +1467,6 @@ void main() {
         final proxy = TunnSocksProxy(backend);
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
         );
         final vpn = _FakeSystemVpnService();
@@ -1510,7 +1481,6 @@ void main() {
           createDriver: driverFactory.call,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'KEY',
             relayHostKey: 'HK',
             nodes: const [
@@ -1555,7 +1525,6 @@ void main() {
           createDriver: driverFactory.call,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'KEY',
             relayHostKey: 'HK',
             nodes: const [
@@ -1623,7 +1592,6 @@ void main() {
         final proxy = TunnSocksProxy(backend);
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
         );
         final vpn = _FakeSystemVpnService()
@@ -1643,7 +1611,6 @@ void main() {
           createDriver: driverFactory.call,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'KEY',
             relayHostKey: 'HK',
             nodes: const [],
@@ -1659,7 +1626,7 @@ void main() {
         expect(workspace.vpnModeEnabled, isFalse);
         expect(workspace.vpnStatus, SystemVpnStatus.disconnected);
         expect(workspace.isSystemVpnActive, isFalse);
-        expect(workspace.vpnLastError, 'start_failed: permission denied');
+        expect(workspace.proxyState.vpnLastError, 'start_failed: permission denied');
         expect(await storage.loadVpnModeEnabled(), isFalse);
         expect(driverFactory.last.proxyUpdates.last.$1, endpoint.host);
         expect(driverFactory.last.proxyUpdates.last.$2, endpoint.port);
@@ -1732,7 +1699,7 @@ void main() {
         expect(workspace.isSystemVpnActive, isTrue);
         expect(workspace.exitNodeName, isNull);
         expect(workspace.exitStatus, BrowserExitStatus.off);
-        expect(driverFactory.last.proxyUpdates.last, ('', 0, '', ''));
+        expect(driverFactory.last.proxyUpdates.last, ('', 0));
       },
     );
 
@@ -1745,7 +1712,6 @@ void main() {
         final proxy = TunnSocksProxy(backend);
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
         );
         final vpn = _FakeSystemVpnService()
@@ -1765,7 +1731,6 @@ void main() {
           createDriver: driverFactory.call,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'KEY',
             relayHostKey: 'HK',
             nodes: const [
@@ -1808,7 +1773,6 @@ void main() {
           systemVpn: vpn,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'KEY',
             relayHostKey: 'HK',
             nodes: const [
@@ -1841,7 +1805,7 @@ void main() {
     );
 
     testWidgets(
-      'BrowserPage._syncNodes skips empty update when room is null during loading/error, but propagates on needsSetup or host key rotation',
+      'BrowserWorkspaceController.syncRoom skips empty update when room is null during loading/error, propagates once on room update or host key rotation, and tears down on needsSetup',
       (tester) async {
         final vpn = _FakeSystemVpnService()
           ..currentState = const SystemVpnSnapshot(
@@ -1852,21 +1816,24 @@ void main() {
           );
         addTearDown(vpn.close);
 
-        final workspace = BrowserWorkspaceController(
-          startProxy: () async => testSocksEndpoint,
-          systemVpn: vpn,
-        );
-        addTearDown(workspace.dispose);
-        await tester.pump();
-        expect(workspace.isSystemVpnActive, isTrue);
-        expect(workspace.exitNodeName, 'tokyo-vps');
-
         final fetchCompleter = Completer<RoomInfo>();
         final roomController = RoomController(
           InMemoryRoomRepository(paired: true),
           _DeferredRoomClient(() => fetchCompleter.future),
         );
         addTearDown(roomController.dispose);
+
+        final workspace = BrowserWorkspaceController(
+          roomController: roomController,
+          startProxy: () async => testSocksEndpoint,
+          systemVpn: vpn,
+        );
+        addTearDown(workspace.dispose);
+        roomController.addListener(workspace.syncRoom);
+        addTearDown(() => roomController.removeListener(workspace.syncRoom));
+        await tester.pump();
+        expect(workspace.isSystemVpnActive, isTrue);
+        expect(workspace.exitNodeName, 'tokyo-vps');
 
         await tester.pumpWidget(
           MaterialApp(
@@ -1876,12 +1843,12 @@ void main() {
             ),
             home: BrowserPage(
               workspace: workspace,
-              roomController: roomController,
               palette: AppPalette.tunn,
               tabBodyBuilder: (_, _) => const SizedBox.shrink(),
             ),
           ),
         );
+        workspace.syncRoom();
         await tester.pump();
 
         // Status is loading with room == null -> must NOT call updateNodes([])
@@ -1906,7 +1873,7 @@ void main() {
         expect(vpn.updateNodesCalls, isEmpty);
         expect(workspace.exitNodeName, 'tokyo-vps');
 
-        // Apply a loaded room with tokyo-vps -> propagated and exit kept.
+        // Apply a loaded room with tokyo-vps -> propagated exactly once and exit kept.
         roomController.applyWatchedRoom(
           const RoomInfo(
             room: 'r1',
@@ -1929,7 +1896,7 @@ void main() {
         ]);
         expect(workspace.exitNodeName, 'tokyo-vps');
 
-        // Rotate host key -> propagated and exit cleared.
+        // Rotate host key -> propagated once and exit cleared.
         roomController.applyWatchedRoom(
           const RoomInfo(
             room: 'r1',
@@ -1945,16 +1912,17 @@ void main() {
           ),
         );
         await tester.pump();
+        expect(vpn.updateNodesCalls, hasLength(2));
         expect(vpn.updateNodesCalls.last, [
           {'name': 'tokyo-vps', 'host_key': 'ssh-ed25519 KEY2'},
         ]);
         expect(workspace.exitNodeName, isNull);
 
-        // Disconnect (needsSetup) -> propagates empty list.
+        // Disconnect (needsSetup) -> tears down VPN and clears nodes.
         await roomController.disconnect();
         await tester.pump();
         expect(roomController.status, RoomStatus.needsSetup);
-        expect(vpn.updateNodesCalls.last, isEmpty);
+        expect(vpn.stopCalls, greaterThanOrEqualTo(1));
         expect(workspace.nodes, isEmpty);
       },
     );

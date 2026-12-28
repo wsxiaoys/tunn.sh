@@ -1,0 +1,82 @@
+name: worker-deploy
+
+# Manual-only Cloudflare Worker deploy for web/app (app.tunn.sh). Never
+# triggered on push — deployments are an explicit operator action against a
+# CI-proven commit, matching ios.yml and android.yml.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read   # to query the build and release workflows' runs
+
+# Serialize manual dispatches so concurrent runs cannot race on deploying
+# app.tunn.sh.
+concurrency:
+  group: worker-deploy
+  cancel-in-progress: false
+
+jobs:
+  worker-deploy:
+    name: deploy web/app to app.tunn.sh
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      # A Worker deploy must be a commit CI already proved. Same rule as
+      # ios-testflight and android-play: master needs a green release run, any
+      # other ref may be deployed off a green build run (release.yml only ever
+      # runs off master, so requiring a release run would make a branch deploy
+      # unsatisfiable).
+      - name: require a proven commit (master - green release, other refs - green build)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/require-proven-commit.sh
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/app/package-lock.json
+
+      - name: install web/app dependencies
+        working-directory: web/app
+        run: npm ci --no-audit --no-fund
+
+      - name: typecheck
+        working-directory: web/app
+        run: npm run typecheck
+
+      - name: test
+        working-directory: web/app
+        run: npm test
+
+      - name: deploy to Cloudflare Workers
+        working-directory: web/app
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
+            echo "::error::CLOUDFLARE_API_TOKEN secret is not set"
+            exit 1
+          fi
+          if [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
+            unset CLOUDFLARE_ACCOUNT_ID
+          fi
+          WRANGLER_SEND_METRICS=false npx wrangler deploy
+
+      - name: summarise
+        shell: bash
+        run: |
+          set -eu
+          {
+            echo "### tunn.sh web/app Worker deploy"
+            echo
+            echo "- target: \`app.tunn.sh\`"
+            echo "- ref: \`${GITHUB_REF_NAME}\`"
+            echo "- commit: \`${GITHUB_SHA}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -271,7 +271,7 @@ waitChal:
 			return ctx.Err()
 		}
 	}
-	ans := link.EncodeGeneveBindAnswer(vni, nonce)
+	ans := link.EncodeGeneveBindAnswer(vni, nonce, tok)
 	_, _ = c.tr.WriteTo(ans, rAddr)
 	for {
 		select {

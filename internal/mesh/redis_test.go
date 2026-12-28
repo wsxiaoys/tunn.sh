@@ -37,10 +37,14 @@ type redisFleet struct {
 func newRedisFleet(t *testing.T) *redisFleet {
 	t.Helper()
 	mr := miniredis.RunT(t)
-	st, err := store.OpenRedis("redis://" + mr.Addr())
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := redis.NewClient(&redis.Options{
+		Addr:         mr.Addr(),
+		DialTimeout:  15 * time.Second,
+		ReadTimeout:  15 * time.Second,
+		WriteTimeout: 15 * time.Second,
+	})
+	t.Cleanup(func() { c.Close() })
+	st := store.NewRedis(c, "")
 	f := &redisFleet{mr: mr, st: st, admin: newKey(t)}
 	r, err := st.CreateRoom(f.admin)
 	if err != nil {
@@ -68,11 +72,16 @@ func (f *redisFleet) edgeAt(t *testing.T, id, addr string) *Mesh {
 // edgeIn is edgeAt in region ("" = none).
 func (f *redisFleet) edgeIn(t *testing.T, id, addr, region string) *Mesh {
 	t.Helper()
-	c := redis.NewClient(&redis.Options{Addr: f.mr.Addr()})
+	c := redis.NewClient(&redis.Options{
+		Addr:         f.mr.Addr(),
+		DialTimeout:  15 * time.Second,
+		ReadTimeout:  15 * time.Second,
+		WriteTimeout: 15 * time.Second,
+	})
 	t.Cleanup(func() { c.Close() })
 	m := NewRedis(t.Context(), store.NewCache(store.NewRedis(c, id)), c, id, addr, region)
 	f.edges++
-	if !waitForTimeout(10*time.Second, func() bool {
+	if !waitForTimeout(20*time.Second, func() bool {
 		return f.mr.PubSubNumSub(redisEvents)[redisEvents] == f.edges && m.Generation() > 0
 	}) {
 		t.Fatalf("timed out waiting for subscribed (PubSubNumSub=%d want=%d, generation=%d)",
@@ -451,7 +460,7 @@ func TestRedisBusIgnoresOwnEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 	// b's change is published after a's, so a handles it after its own echo.
-	if _, err := b.SetNodeNote(f.room, "gpu", "hi"); err != nil {
+	if _, err := b.SetNodeRestricted(f.room, "gpu", true); err != nil {
 		t.Fatal(err)
 	}
 	fencePubSub(t, b, a)
@@ -489,7 +498,18 @@ func TestRedisReconnectKicksOlderLease(t *testing.T) {
 	if got := recvKick(t, stale); got != "replaced by a newer connection with the same key" {
 		t.Fatalf("stale tunnel kicked with %q", got)
 	}
-	waitFor(t, "b drops the stale node", func() bool { return b.node(f.room, key) == nil })
+	// Node.kick schedules sess.Close() after a 200ms AfterFunc, then Serve
+	// tears down streams and runs deferred unregister. Wait on stale.done
+	// rather than polling with waitFor's 2s default, with headroom under -race.
+	const kickTeardownTimeout = 200*time.Millisecond + 10*time.Second
+	select {
+	case <-stale.done:
+	case <-time.After(kickTeardownTimeout):
+		t.Fatal("b's Serve did not finish unregistering stale node")
+	}
+	if b.node(f.room, key) != nil {
+		t.Fatal("b did not drop the stale node")
+	}
 	l, _ := leaseOf(t, b, key)
 	if l.EdgeID != "c" || !(l.Epoch > before.Epoch) {
 		t.Fatalf("lease after reconnect = %+v, want c's newer epoch", l)
@@ -526,7 +546,18 @@ func TestRedisRefreshDropsOverwrittenLease(t *testing.T) {
 	if l, _ := leaseOf(t, b, key); l.EdgeID != "c" {
 		t.Fatalf("refresh overwrote the newer lease: %+v", l)
 	}
-	waitFor(t, "b drops the stale node", func() bool { return b.node(f.room, key) == nil })
+	// Node.kick schedules sess.Close() after a 200ms AfterFunc, then Serve
+	// tears down streams and runs deferred unregister. Wait on stale.done
+	// rather than polling with waitFor's 2s default, with headroom under -race.
+	const kickTeardownTimeout = 200*time.Millisecond + 10*time.Second
+	select {
+	case <-stale.done:
+	case <-time.After(kickTeardownTimeout):
+		t.Fatal("b's Serve did not finish unregistering stale node")
+	}
+	if b.node(f.room, key) != nil {
+		t.Fatal("b did not drop the stale node")
+	}
 	if l, _ := leaseOf(t, b, key); l.EdgeID != "c" {
 		t.Fatalf("stale disconnect deleted the newer lease: %+v", l)
 	}

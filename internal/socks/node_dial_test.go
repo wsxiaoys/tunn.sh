@@ -13,6 +13,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/device/exitdial"
+	"tunn.sh/internal/exit"
 )
 
 // blockingDialer simulates a black-holed node dial: Dial blocks until its ctx
@@ -25,10 +26,14 @@ type blockingDialer struct {
 	maxInFlight int
 	lastErr     error
 	started     chan struct{}
+	finished    chan struct{}
 }
 
 func newBlockingDialer() *blockingDialer {
-	return &blockingDialer{started: make(chan struct{}, 8)}
+	return &blockingDialer{
+		started:  make(chan struct{}, 8),
+		finished: make(chan struct{}, 8),
+	}
 }
 
 func (b *blockingDialer) Dial(ctx context.Context, _ string, _ ssh.PublicKey) (*ssh.Client, func(), error) {
@@ -52,6 +57,10 @@ func (b *blockingDialer) Dial(ctx context.Context, _ string, _ ssh.PublicKey) (*
 	b.inFlight--
 	b.lastErr = err
 	b.mu.Unlock()
+	select {
+	case b.finished <- struct{}{}:
+	default:
+	}
 	return nil, nil, err
 }
 
@@ -93,23 +102,23 @@ func TestNodeDialIsBounded(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = s.Close() })
 
-	// 1. Direct openNode check: must return a typed *socksError (not a bare ctx error).
+	// 1. Direct dialTunn check: must return a typed *exit.SOCKS5ReplyError (not a bare ctx error).
 	openDone := make(chan error, 1)
 	go func() {
-		_, err := s.openNode("laptop", "80")
+		_, err := s.dialTunn(context.Background(), "laptop", 80)
 		openDone <- err
 	}()
 	select {
 	case err := <-openDone:
-		var se *socksError
+		var se *exit.SOCKS5ReplyError
 		if !errors.As(err, &se) {
-			t.Fatalf("openNode err = %T (%v), want *socksError", err, err)
+			t.Fatalf("dialTunn err = %T (%v), want *exit.SOCKS5ReplyError", err, err)
 		}
-		if se.code != repHostUnreachable {
-			t.Fatalf("openNode code = %#x, want %#x (repHostUnreachable)", se.code, repHostUnreachable)
+		if se.Code != repHostUnreachable {
+			t.Fatalf("dialTunn code = %#x, want %#x (repHostUnreachable)", se.Code, repHostUnreachable)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatalf("openNode wedged past watchdog (bound=%v)", bound)
+		t.Fatalf("dialTunn wedged past watchdog (bound=%v)", bound)
 	}
 
 	// 2. End-to-end SOCKS5 CONNECT over the loopback listener.
@@ -130,7 +139,9 @@ func TestNodeDialIsBounded(t *testing.T) {
 
 // TestNodeDialConcurrentRequestNotWedged verifies that a second concurrent
 // request for the same node is neither wedged indefinitely behind a black-holed
-// dial nor allowed to start a second overlapping dial for that node.
+// dial nor allowed to start a second overlapping dial for that node; instead it
+// coalesces onto the single in-flight dial and receives the same
+// repHostUnreachable failure within the same bound (no second dial).
 func TestNodeDialConcurrentRequestNotWedged(t *testing.T) {
 	const bound = 200 * time.Millisecond
 	withShortNodeDialTimeout(t, bound)
@@ -179,8 +190,8 @@ func TestNodeDialConcurrentRequestNotWedged(t *testing.T) {
 	}
 
 	calls, maxInFlight, _ := bd.stats()
-	if calls != 2 {
-		t.Fatalf("dial calls = %d, want 2", calls)
+	if calls != 1 {
+		t.Fatalf("dial calls = %d, want 1", calls)
 	}
 	if maxInFlight != 1 {
 		t.Fatalf("max concurrent dials for same node = %d, want 1", maxInFlight)
@@ -362,6 +373,12 @@ func TestCloseCancelsNodeDial(t *testing.T) {
 	}
 
 	<-reqDone
+
+	select {
+	case <-bd.finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight node dial did not return after Server.Close")
+	}
 
 	_, _, lastErr := bd.stats()
 	if !errors.Is(lastErr, context.Canceled) {

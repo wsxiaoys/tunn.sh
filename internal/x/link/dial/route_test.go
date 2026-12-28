@@ -59,10 +59,16 @@ func TestOnRouteIgnoresUpgradeProbe(t *testing.T) {
 	key := testHostKey(t)
 	node := startTestNode(t, key, "", echoBackend)
 	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
+	var logBuf bufWriter
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 50 * time.Millisecond,
-		UpgradeWindow: 2 * time.Second,
-		OnRoute:       func(rt link.Route) { t.Errorf("OnRoute fired for a probe candidate: %+v", rt) },
+		LANDialTimeout: 4 * time.Second,
+		UpgradeWindow:  5 * time.Second,
+		Debug:          true,
+		Log:            &logBuf,
+		OnRoute: func(rt link.Route) {
+			t.Errorf("OnRoute fired for a probe candidate: %+v\ndebug log:\n%s", rt, logBuf.String())
+		},
 	}, tr)
 	r.cfg.learnPeer = func(context.Context) (peer, error) {
 		return peer{
@@ -71,18 +77,18 @@ func TestOnRouteIgnoresUpgradeProbe(t *testing.T) {
 		}, nil
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	w, err := r.probeUpgrade(ctx, true)
 	if err != nil {
-		t.Fatalf("probeUpgrade: %v", err)
+		t.Fatalf("probeUpgrade failed: %v\ndebug log:\n%s", err, logBuf.String())
 	}
 	if w == nil {
-		t.Fatal("probeUpgrade returned no winner")
+		t.Fatalf("probeUpgrade returned no winner\ndebug log:\n%s", logBuf.String())
 	}
 	defer w.rw.Close()
 	if w.kind != "direct" {
-		t.Fatalf("probeUpgrade kind = %q, want direct", w.kind)
+		t.Fatalf("probeUpgrade kind = %q, want direct\ndebug log:\n%s", w.kind, logBuf.String())
 	}
 }
 
@@ -136,8 +142,9 @@ func TestOnRouteFlipsOnBackgroundUpgrade(t *testing.T) {
 	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 50 * time.Millisecond,
-		UpgradeDelay: 30 * time.Millisecond, UpgradeWindow: 2 * time.Second,
-		OnRoute: func(rt link.Route) { routes <- rt },
+		UpgradeDelay: 30 * time.Millisecond, UpgradeWindow: 3 * time.Second,
+		UpgradeBackoff: []time.Duration{50 * time.Millisecond},
+		OnRoute:        func(rt link.Route) { routes <- rt },
 	}, tr)
 	r.cfg.learnPeer = func(context.Context) (peer, error) {
 		return peer{
@@ -148,7 +155,7 @@ func TestOnRouteFlipsOnBackgroundUpgrade(t *testing.T) {
 
 	go r.upgradeLoop(ctx, cl)
 
-	deadline := time.After(6 * time.Second)
+	deadline := time.After(12 * time.Second)
 	for {
 		select {
 		case rt := <-routes:
@@ -212,8 +219,8 @@ func TestOnRoutePeerRelayInitialZeroAndLiveRTT(t *testing.T) {
 		if rt.Kind != "peer-relay" {
 			t.Fatalf("initial OnRoute kind = %q, want peer-relay", rt.Kind)
 		}
-		if rt.RTT != 0 {
-			t.Fatalf("initial peer-relay OnRoute RTT = %s, want 0 (no 1-RTT sample at dial)", rt.RTT)
+		if rt.RTT <= 0 {
+			t.Fatalf("initial peer-relay OnRoute RTT = %s, want > 0 (QUIC 1-RTT sample)", rt.RTT)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("OnRoute never reported initial peer-relay winner")

@@ -99,8 +99,10 @@ class TunnCtrlClient {
     String? cwd,
     String? harness,
     String? prompt,
+    String? workspace,
   }) async {
     final trimmedPrompt = prompt?.trim();
+    final trimmedWorkspace = workspace?.trim();
     return _stateOf(
       await _request({
         'op': 'tab',
@@ -110,6 +112,8 @@ class TunnCtrlClient {
         if (harness != null && harness.isNotEmpty) 'harness': harness,
         if (trimmedPrompt != null && trimmedPrompt.isNotEmpty)
           'prompt': trimmedPrompt,
+        if (trimmedWorkspace != null && trimmedWorkspace.isNotEmpty)
+          'workspace': trimmedWorkspace,
       }),
     );
   }
@@ -426,6 +430,7 @@ class TunnCtrlChannel {
     String? cwd,
     String? harness,
     String? prompt,
+    String? workspace,
   }) async {
     final client = await _acquireClient('tab');
     if (client == null) {
@@ -438,6 +443,7 @@ class TunnCtrlChannel {
         cwd: cwd,
         harness: harness,
         prompt: prompt,
+        workspace: workspace,
       );
     } catch (error) {
       _emit('ctrl_error', {'op': 'tab', 'error': error.toString()});

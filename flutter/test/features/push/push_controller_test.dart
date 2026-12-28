@@ -90,7 +90,6 @@ void main() {
         invoke:
             ({
               required String relay,
-              required String user,
               required String keyPem,
               required String relayHostKey,
               required String cmd,
@@ -98,7 +97,6 @@ void main() {
               execCmds.add(cmd);
               execCalls.add({
                 'relay': relay,
-                'user': user,
                 'keyPem': keyPem,
                 'relayHostKey': relayHostKey,
                 'cmd': cmd,
@@ -166,7 +164,6 @@ void main() {
           'push register --platform ios --env sandbox --token deadbeef01234567',
         );
         expect(h.execCalls.single['relay'], 'tunn.sh:22');
-        expect(h.execCalls.single['user'], 'tunn.sh');
         expect(h.execCalls.single['keyPem'], h.identity.privateKeyPem);
       },
     );
@@ -181,7 +178,6 @@ void main() {
           invoke:
               ({
                 required String relay,
-                required String user,
                 required String keyPem,
                 required String relayHostKey,
                 required String cmd,
@@ -908,7 +904,6 @@ void main() {
         invoke:
             ({
               required String relay,
-              required String user,
               required String keyPem,
               required String relayHostKey,
               required String cmd,
@@ -950,7 +945,6 @@ void main() {
         invoke:
             ({
               required String relay,
-              required String user,
               required String keyPem,
               required String relayHostKey,
               required String cmd,

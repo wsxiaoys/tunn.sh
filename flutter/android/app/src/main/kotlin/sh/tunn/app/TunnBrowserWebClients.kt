@@ -7,7 +7,6 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.util.Base64
-import android.webkit.HttpAuthHandler
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
 import android.webkit.RenderProcessGoneDetail
@@ -21,11 +20,6 @@ import java.io.ByteArrayOutputStream
 internal interface TunnBrowserNavigationHost {
     val currentWebView: WebView
     val isDisposed: Boolean
-    val proxyHost: String
-    val proxyPort: Int
-    val proxyUser: String
-    val proxyPass: String
-    var consecutiveProxyAuthFailures: Int
 
     fun openExternalUri(uri: Uri)
     fun onMainFramePageStarted(url: String?)
@@ -60,29 +54,6 @@ internal class TunnBrowserWebViewClient(
                 true
             }
             BrowserSchemeDecision.BLOCK -> true
-        }
-    }
-
-    override fun onReceivedHttpAuthRequest(
-        view: WebView?,
-        handler: HttpAuthHandler?,
-        hostName: String?,
-        realm: String?,
-    ) {
-        if (handler == null) return
-        val shouldProceed = TunnBrowserPolicies.shouldProceedProxyAuth(
-            host = hostName,
-            realm = realm,
-            proxyHost = host.proxyHost,
-            proxyPort = host.proxyPort,
-            proxyUser = host.proxyUser,
-            consecutiveFailures = host.consecutiveProxyAuthFailures,
-        )
-        if (shouldProceed) {
-            host.consecutiveProxyAuthFailures += 1
-            handler.proceed(host.proxyUser, host.proxyPass)
-        } else {
-            handler.cancel()
         }
     }
 

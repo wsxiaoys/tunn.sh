@@ -8,6 +8,7 @@ import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/core/vpn/system_vpn_service.dart';
 import 'package:tunn_app/features/browser/presentation/browser_proxy_state.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/browser_page_actions_sheet.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/network_sheet.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 
@@ -983,6 +984,44 @@ void main() {
           findsOneWidget,
         );
         await tester.pumpAndSettle();
+      },
+    );
+
+    testWidgets(
+      'does not render a Network diagnostics row or divider',
+      (tester) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => ElevatedButton(
+                  onPressed: () => unawaited(
+                    showNetworkSheet(
+                      context,
+                      state: const NetworkSheetStateData(
+                        nodes: _sampleNodes,
+                        selectedNodeName: null,
+                        status: BrowserExitStatus.off,
+                      ),
+                    ),
+                  ),
+                  child: const Text('Open network'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Open network'));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('network-sheet-diagnostics')),
+          findsNothing,
+        );
+        expect(find.text('Network diagnostics'), findsNothing);
+        expect(find.byType(BrowserSheetDivider), findsNothing);
       },
     );
   });

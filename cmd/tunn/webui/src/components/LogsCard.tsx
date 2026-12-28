@@ -1,8 +1,9 @@
-import { useEffect, useRef } from "react";
+import { useLayoutEffect, useRef } from "react";
 import type { StreamState } from "../store";
 import { CopyButton } from "./CopyButton";
 
 export interface LogsCardProps {
+  title?: string;
   lines: string[];
   streamState: StreamState;
   autoScroll: boolean;
@@ -22,6 +23,7 @@ function streamLabel(state: StreamState): string {
 }
 
 export function LogsCard({
+  title = "Live Logs",
   lines,
   streamState,
   autoScroll,
@@ -31,17 +33,20 @@ export function LogsCard({
   const preRef = useRef<HTMLPreElement | null>(null);
   const logText = lines.length > 0 ? `${lines.join("\n")}\n` : "";
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (autoScroll && preRef.current) {
       preRef.current.scrollTop = preRef.current.scrollHeight;
     }
   }, [lines, autoScroll]);
 
   return (
-    <section className="card" aria-labelledby="logs-heading">
+    <section
+      className="card logs-card-stretch"
+      aria-labelledby="logs-heading"
+    >
       <div className="card-head logs-head">
         <div className="title-row">
-          <h2 id="logs-heading">Live Logs</h2>
+          <h2 id="logs-heading">{title}</h2>
           <span
             className="stream-badge"
             id="log-stream-state"
@@ -54,7 +59,7 @@ export function LogsCard({
         <div className="actions">
           <button
             id="log-autoscroll"
-            className="btn btn-toggle"
+            className="btn btn-sm btn-toggle"
             type="button"
             aria-pressed={autoScroll}
             onClick={onToggleAutoScroll}
@@ -63,13 +68,13 @@ export function LogsCard({
           </button>
           <CopyButton
             id="log-copy"
-            className="btn"
+            className="btn btn-sm"
             value={logText}
             label="Copy"
           />
           <button
             id="log-clear"
-            className="btn"
+            className="btn btn-sm"
             type="button"
             onClick={onClear}
           >

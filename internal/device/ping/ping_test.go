@@ -224,13 +224,85 @@ func TestRouteWANCallerSymmetricNodeSymmetric(t *testing.T) {
 	}
 }
 
+func TestRouteWANCallerStunTimeout(t *testing.T) {
+	t.Parallel()
+
+	t.Run("cone_node_srflx_succeeds", func(t *testing.T) {
+		t.Parallel()
+		node, _ := diagNodeKey(t, "")
+		cands := []link.Candidate{
+			{Type: "host", Host: "10.0.0.2", Port: node.Port},
+			{Type: "srflx", Host: "127.0.0.1", Port: node.Port},
+		}
+		tr := &fakePingTransport{hostKey: node.HostKeyLine, punchCands: cands}
+		p := newTestPinger(t, tr)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		info := proto.ResolveInfo{NAT: stun.NATCone, HostKey: node.HostKeyLine, Candidates: cands}
+		a := p.routeWAN(ctx, nil, stun.NATStunTimeout, info)
+		if a.live == nil {
+			t.Fatalf("routeWAN = %+v; want connected session for stun-timeout caller -> cone node", a.res)
+		}
+		got := p.measure(context.Background(), a)
+		if got.Status != StatusOK || got.Count != 1 {
+			t.Fatalf("measure(direct-wan) = %+v; want status=%s count=1", got, StatusOK)
+		}
+		if req := tr.lastPunch.Load(); req != nil && hasCandidateType(req.Candidates, "srflx") {
+			t.Fatalf("stun-timeout caller advertised srflx candidates: %+v", req.Candidates)
+		}
+	})
+
+	t.Run("symmetric_node_still_skips", func(t *testing.T) {
+		t.Parallel()
+		tr := &fakePingTransport{}
+		p := newTestPinger(t, tr)
+		got := p.routeWAN(context.Background(), nil, stun.NATStunTimeout, proto.ResolveInfo{NAT: stun.NATSymmetric})
+		if got.res.Status != StatusSkipped || got.res.Detail != "node symmetric NAT" {
+			t.Fatalf("routeWAN = %+v; want skipped node symmetric NAT", got.res)
+		}
+		if n := tr.punchCalls.Load(); n != 0 {
+			t.Fatalf("punchCalls = %d; want 0", n)
+		}
+	})
+
+	t.Run("no_node_wan_candidates_skips_no_node_srflx", func(t *testing.T) {
+		t.Parallel()
+		tr := &fakePingTransport{}
+		p := newTestPinger(t, tr)
+		got := p.routeWAN(context.Background(), nil, stun.NATStunTimeout, proto.ResolveInfo{
+			NAT:        stun.NATCone,
+			Candidates: []link.Candidate{{Type: "host", Host: "10.0.0.2", Port: 20433}},
+		})
+		if got.res.Status != StatusSkipped || got.res.Detail != "no node srflx" {
+			t.Fatalf("routeWAN = %+v; want skipped no node srflx", got.res)
+		}
+		if n := tr.punchCalls.Load(); n != 0 {
+			t.Fatalf("punchCalls = %d; want 0", n)
+		}
+	})
+}
+
 func TestRouteWANNoCallerSrflx(t *testing.T) {
 	t.Parallel()
-	tr := &fakePingTransport{}
-	p := newTestPinger(t, tr)
-	got := p.routeWAN(context.Background(), nil, stun.NATCone, proto.ResolveInfo{})
-	if got.res.Status != StatusSkipped || got.res.Detail != "no caller srflx" {
-		t.Fatalf("routeWAN = %+v; want skipped no caller srflx", got.res)
+	coneSrflx := []link.Candidate{{Type: "srflx", Host: "198.51.100.7", Port: 20433}}
+	for _, class := range []string{stun.NATCone, stun.NATUDPBlocked, stun.NATDisabled, stun.NATUnknown} {
+		t.Run(class, func(t *testing.T) {
+			t.Parallel()
+			tr := &fakePingTransport{punchCands: coneSrflx}
+			p := newTestPinger(t, tr)
+			got := p.routeWAN(context.Background(), nil, class, proto.ResolveInfo{
+				NAT:        stun.NATCone,
+				HostKey:    tr.hostKey,
+				Candidates: coneSrflx,
+			})
+			if got.res.Status != StatusSkipped || got.res.Detail != "no caller srflx" {
+				t.Fatalf("routeWAN(class=%q) = %+v; want skipped no caller srflx", class, got.res)
+			}
+			if n := tr.punchCalls.Load(); n != 0 {
+				t.Fatalf("routeWAN(class=%q) punchCalls = %d; want 0", class, n)
+			}
+		})
 	}
 }
 

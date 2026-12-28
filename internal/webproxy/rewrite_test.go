@@ -39,14 +39,10 @@ func TestRewriteHTTPAndPolicyPrecedence(t *testing.T) {
 	_, portStr, _ := net.SplitHostPort(backend.Listener.Addr().String())
 
 	sp := &fakeSpawner{}
-	srv, err := Start(Config{
+	srv := startTestProxy(t, Config{
 		Addr:  "127.0.0.1:0",
 		spawn: sp.spawn,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
 
 	client := proxyClient(srv.Addr())
 	client.CheckRedirect = func(*http.Request, []*http.Request) error {
@@ -167,15 +163,11 @@ func TestRewriteWebSocketUpgrade(t *testing.T) {
 	}()
 
 	sp := &fakeSpawner{}
-	srv, err := Start(Config{
+	srv := startTestProxy(t, Config{
 		Addr:         "127.0.0.1:0",
 		RewriteRules: map[string]bool{"*": true},
 		spawn:        sp.spawn,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
 
 	conn, err := net.Dial("tcp", srv.Addr())
 	if err != nil {
@@ -246,15 +238,11 @@ func TestConnectOpaquePassthroughWhenRewriteEnabled(t *testing.T) {
 	}()
 
 	sp := &fakeSpawner{}
-	srv, err := Start(Config{
+	srv := startTestProxy(t, Config{
 		Addr:         "127.0.0.1:0",
 		RewriteRules: map[string]bool{"*": true},
 		spawn:        sp.spawn,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
 
 	conn, err := net.Dial("tcp", srv.Addr())
 	if err != nil {
@@ -348,7 +336,7 @@ func TestHostRejectionRefreshPrompt(t *testing.T) {
 		rejs  []HostRejection
 	)
 	sp := &fakeSpawner{}
-	srv, err := Start(Config{
+	srv := startTestProxy(t, Config{
 		Addr:  "127.0.0.1:0",
 		spawn: sp.spawn,
 		OnHostRejected: func(hr HostRejection) string {
@@ -358,10 +346,6 @@ func TestHostRejectionRefreshPrompt(t *testing.T) {
 			return "http://127.0.0.1:22879/?rewrite_prompt=abc123"
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
 
 	client := proxyClient(srv.Addr())
 	origin := "laptop.tunn:" + portStr
@@ -520,4 +504,40 @@ func TestHostRejectionRefreshPrompt(t *testing.T) {
 			t.Fatalf("explicit false override still triggered Refresh: %q", resp.Header.Get("Refresh"))
 		}
 	})
+}
+
+func TestShouldRewriteHost(t *testing.T) {
+	t.Parallel()
+
+	h, err := NewHandler(Config{
+		RewriteRules: map[string]bool{
+			"*":              true,
+			"hel1.tunn:6420": false,
+		},
+	}, http.NotFoundHandler())
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+	defer h.Close()
+
+	cases := []struct {
+		host string
+		port int
+		want bool
+	}{
+		{"gpu.tunn", 5173, true},
+		{" GPU.TUNN. ", 5173, true},
+		{"hel1.tunn", 6420, false},
+		{" HEL1.TUNN. ", 6420, false},
+		{"hel1.tunn", 3000, true},
+		{"example.com", 80, false},
+		{"a.b.tunn", 80, false},
+		{"gpu.tunn", 0, false},
+		{"gpu.tunn", 65536, false},
+	}
+	for _, tc := range cases {
+		if got := h.ShouldRewriteHost(tc.host, tc.port); got != tc.want {
+			t.Errorf("ShouldRewriteHost(%q, %d) = %v, want %v", tc.host, tc.port, got, tc.want)
+		}
+	}
 }

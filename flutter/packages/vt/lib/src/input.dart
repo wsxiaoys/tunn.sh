@@ -53,8 +53,8 @@ final class VtKeyboard {
   ///
   /// Flags are never cached: mode changes written to the terminal take effect
   /// on the next [encode] call.
-  Uint8List encode(VtKeyEvent event) {
-    _syncFromTerminal();
+  Uint8List encode(VtKeyEvent event, {OptionAsAlt? optionAsAlt}) {
+    _syncFromTerminal(optionAsAlt: optionAsAlt);
     return _encoder.encode(event);
   }
 
@@ -83,10 +83,10 @@ final class VtKeyboard {
   /// Safe to call more than once.
   void dispose() => _encoder.dispose();
 
-  void _syncFromTerminal() {
+  void _syncFromTerminal({OptionAsAlt? optionAsAlt}) {
     _encoder
       ..setFromTerminal(_terminal)
-      ..configure(macosOptionAsAlt: optionAsAlt);
+      ..configure(macosOptionAsAlt: optionAsAlt ?? this.optionAsAlt);
   }
 }
 

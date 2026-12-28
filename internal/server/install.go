@@ -3,6 +3,7 @@ package server
 import (
 	"flag"
 	"fmt"
+	"io"
 	"strings"
 
 	"charm.land/ssh"
@@ -22,30 +23,38 @@ import (
 // With --dial=false it prints the pure `ProxyJump` mode instead: `Host *.tunn`
 // → `ProxyJump tunn.sh`, for a machine that must not (or cannot) run the
 // client. No IdentityFile: the caller is not enrolling a node.
-func (s *Server) cmdInstall(sess ssh.Session, args []string) int {
+func parseInstallArgs(args []string, errOut io.Writer) (dial, ps1, ok bool) {
 	fs := flag.NewFlagSet("install", flag.ContinueOnError)
-	fs.SetOutput(sess.Stderr())
+	fs.SetOutput(errOut)
 	fs.Usage = func() {
-		fmt.Fprintln(sess.Stderr(), "tunn.sh: usage: install [--dial=false] [--ps1]")
+		fmt.Fprintln(errOut, "tunn.sh: usage: install [--dial=false] [--ps1]")
 	}
-	dial := fs.Bool("dial", true, "install the tunn client and dial ProxyCommand (--dial=false writes a ProxyJump instead)")
-	ps1 := fs.Bool("ps1", false, "emit a Windows PowerShell installer instead of POSIX sh")
+	dialFlag := fs.Bool("dial", true, "install the tunn client and dial ProxyCommand (--dial=false writes a ProxyJump instead)")
+	ps1Flag := fs.Bool("ps1", false, "emit a Windows PowerShell installer instead of POSIX sh")
 	if err := fs.Parse(args); err != nil {
-		return 2
+		return false, false, false
 	}
 	if fs.NArg() != 0 {
 		fs.Usage()
+		return false, false, false
+	}
+	return *dialFlag, *ps1Flag, true
+}
+
+func (s *Server) cmdInstall(sess ssh.Session, args []string) int {
+	dial, ps1, ok := parseInstallArgs(args, sess.Stderr())
+	if !ok {
 		return 2
 	}
-	if *ps1 {
-		if *dial {
+	if ps1 {
+		if dial {
 			fmt.Fprint(sess, installSnippetPS1(s.Public, s.clients, s.DownloadBaseURL))
 			return 0
 		}
 		fmt.Fprint(sess, sshconfig.SnippetPS1(s.Public.Host, s.Public.Port, ""))
 		return 0
 	}
-	if *dial {
+	if dial {
 		fmt.Fprint(sess, installSnippet(s.Public, s.clients, s.DownloadBaseURL))
 		return 0
 	}

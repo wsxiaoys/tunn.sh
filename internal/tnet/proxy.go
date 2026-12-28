@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 
 	"golang.org/x/crypto/ssh"
@@ -102,6 +103,7 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 	}
 	gen := c.authGen
 	pairCtx := c.pairCtx
+	relay := c.relay
 	nodes := toNodeEntries(c.nodes)
 	c.mu.RUnlock()
 
@@ -111,15 +113,13 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 	}
 
 	srv, err := socks.Start(socks.Config{
-		Log:                     logOut,
-		Nodes:                   nodes,
-		Dialer:                  &clientNodeDialer{c: c},
-		ExitDial:                c.DialExit,
-		ExitPeerRelayDial:       c.DialExitPeerRelay,
-		ExitDirectDial:          c.DialExitDirect,
-		OnExitReset:             c.ClearExitDegraded,
-		OnExitPeerRelayDegraded: c.MarkPeerRelayDegraded,
-		NoAuth:                  true,
+		Log:              logOut,
+		Nodes:            nodes,
+		Dialer:           &clientNodeDialer{c: c},
+		ExitClientConfig: c.ExitClientConfig(logOut, nil),
+		DirectHosts:      exitdial.DirectHosts(relay),
+		ResolveDirect:    c.proxyResolveDirect(),
+		NoAuth:           true,
 	})
 	if err != nil {
 		return nil, err
@@ -137,6 +137,9 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 		c.mu.Unlock()
 		_ = srv.Close()
 		return nil, ErrNotPaired
+	}
+	for ip := range c.bypassIPs {
+		srv.AddBypassIP(ip)
 	}
 	c.proxies[p] = struct{}{}
 	c.mu.Unlock()
@@ -212,6 +215,38 @@ func (p *Proxy) resetExit() {
 	if p != nil && p.srv != nil {
 		p.srv.ResetExit()
 	}
+}
+
+func (p *Proxy) addBypassIP(ip netip.Addr) {
+	if p != nil && p.srv != nil {
+		p.srv.AddBypassIP(ip)
+	}
+}
+
+func (c *Client) proxyResolveDirect() func(ctx context.Context, host string) ([]netip.Addr, error) {
+	if c.resolveDirect != nil {
+		fn := c.resolveDirect
+		return func(ctx context.Context, host string) ([]netip.Addr, error) {
+			ip, err := fn(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			if !ip.IsValid() {
+				return nil, nil
+			}
+			return []netip.Addr{ip}, nil
+		}
+	}
+	if c.resolver != nil {
+		getRes := c.resolver
+		return func(ctx context.Context, host string) ([]netip.Addr, error) {
+			if r := getRes(); r != nil {
+				return r.LookupNetIP(ctx, "ip", host)
+			}
+			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		}
+	}
+	return nil
 }
 
 // Close stops the proxy listener, closes active connections, and waits for the

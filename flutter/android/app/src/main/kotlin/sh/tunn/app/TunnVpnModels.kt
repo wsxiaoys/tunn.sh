@@ -41,27 +41,22 @@ internal data class TunnVpnSnapshot(
 
 internal data class TunnVpnStartParams(
     val relay: String,
-    val user: String,
     val keyPEM: String,
     val hostKeyLine: String,
     val nodesJSON: String,
     val exitNode: String,
     val routePolicy: String,
-    val upstreamDNS: String,
     val rewriteHostsJSON: String = "[]",
 ) {
     companion object {
         fun fromBridge(config: BridgeVpnStartConfig): TunnVpnStartParams {
-            val user = config.user.takeIf { it.isNotEmpty() } ?: "tunn.sh"
             return TunnVpnStartParams(
                 relay = config.relay,
-                user = user,
                 keyPEM = config.keyPem,
                 hostKeyLine = config.hostKeyLine,
                 nodesJSON = encodeNodesJson(config.nodes),
                 exitNode = config.exitNode,
                 routePolicy = config.routePolicy,
-                upstreamDNS = config.upstreamDns,
                 rewriteHostsJSON = encodeStringListJson(config.rewriteHosts),
             )
         }
@@ -147,10 +142,14 @@ internal object TunnVpnJson {
             return TunnVpnNativeResult(ok = false, error = err)
         }
         return TunnVpnNativeResult(
-            ok = obj.optBoolean("ok", true),
+            ok = obj.optBoolean("ok", false),
             node = obj.optString("node", "").trim().takeIf { it.isNotEmpty() },
             status = obj.optString("status", "").trim(),
-            policy = obj.optString("policy", "").trim(),
+            policy = if (obj.has("policy") && !obj.isNull("policy")) {
+                obj.optString("policy", "").trim()
+            } else {
+                null
+            },
         )
     }
 
@@ -165,7 +164,11 @@ internal object TunnVpnJson {
         }
         return TunnVpnNativeResult(
             ok = obj.optBoolean("ok", false),
-            policy = obj.optString("policy", "").trim(),
+            policy = if (obj.has("policy") && !obj.isNull("policy")) {
+                obj.optString("policy", "").trim()
+            } else {
+                null
+            },
         )
     }
 

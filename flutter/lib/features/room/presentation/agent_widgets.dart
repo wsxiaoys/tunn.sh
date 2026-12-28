@@ -327,7 +327,7 @@ class AgentListRow extends StatelessWidget {
 enum RoomMenuAction { network, appearance, feedback, disconnect }
 
 /// Shared AppBar actions (Refresh + Network / Appearance / Send feedback /
-/// Disconnect menu) for the Room, Inbox, and Browser tabs.
+/// Disconnect menu) for the Room and Inbox tabs.
 ///
 /// Pass [bodyOwnsInitialLoading] = true when the tab renders a full-surface
 /// loading overlay while `controller.room == null`, so the AppBar refresh
@@ -341,28 +341,9 @@ List<Widget> buildRoomAppBarActions({
   VoidCallback? onOpenNetwork,
   String? networkSubtitle,
   VoidCallback? onSendFeedback,
-  int activeWebTabCount = 0,
-  VoidCallback? onOpenWebHub,
-  Key webHubButtonKey = const ValueKey('room-appbar-web-hub'),
-  Key webHubBadgeKey = const ValueKey('room-web-hub-badge'),
   bool bodyOwnsInitialLoading = false,
 }) {
-  final colorScheme = Theme.of(context).colorScheme;
   return [
-    if (onOpenWebHub != null)
-      IconButton(
-        key: webHubButtonKey,
-        tooltip: 'Web & browser',
-        onPressed: onOpenWebHub,
-        icon: Badge.count(
-          key: webHubBadgeKey,
-          count: activeWebTabCount,
-          isLabelVisible: activeWebTabCount > 0,
-          backgroundColor: colorScheme.surfaceContainerHighest,
-          textColor: colorScheme.onSurface,
-          child: const Icon(Icons.public_rounded),
-        ),
-      ),
     ListenableBuilder(
       listenable: controller,
       builder: (context, _) => TunnRefreshButton(

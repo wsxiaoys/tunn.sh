@@ -1,10 +1,13 @@
 package mesh
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"os"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -21,6 +24,13 @@ import (
 // relayDrain is how long a relay waits, once the node's side has ended, for
 // the caller to finish its side before both are closed.
 const relayDrain = 5 * time.Second
+
+// nodeOpenTimeout bounds writing the stream header (and optional pipelined
+// payload) on a node tunnel inside openNode. Kept strictly below
+// interedge.OpenTimeout (10s) so a half-open or stalled node tunnel fails fast
+// cleanly without triggering an inter-edge splice timeout. It is a variable so
+// tests can shorten it.
+var nodeOpenTimeout = 3 * time.Second
 
 // Target is a node Resolve authorized a caller to reach: held by this edge,
 // or by the edge its lease names.
@@ -57,6 +67,20 @@ func (t *Target) Serves(kind string) bool {
 		return t.node.Serves(kind)
 	}
 	return slices.Contains(t.lease.Kinds, kind)
+}
+
+// acceptsStream reports whether a node whose advertised capabilities match
+// serves may accept a server-opened stream of kind. Every kind requires
+// explicit advertisement via serves(kind) except proto.StreamRelay: advertising
+// StreamRelay signals willingness to serve as an in-room peer relay R (and exit
+// node) and is omitted when --peer-relay=false, while every node advertising
+// proto.StreamPunch still accepts StreamRelay with Role "target" so callers can
+// reach it via AMP or an in-room peer relay.
+func acceptsStream(serves func(string) bool, kind string) bool {
+	if kind == proto.StreamRelay {
+		return serves(proto.StreamRelay) || serves(proto.StreamPunch)
+	}
+	return serves(kind)
 }
 
 // Candidates returns the node's current direct-link candidates (ip:port):
@@ -189,8 +213,8 @@ type Stream struct {
 // The errors are those callers already map: ErrOffline, ErrDenied,
 // ErrUnsupported, ErrTooManyStreams, and store.ErrUnavailable. Close a Stream
 // that is not relayed.
-func (m *Mesh) Open(t *Target, kind string) (*Stream, error) {
-	return m.OpenWithPayload(t, kind, nil)
+func (m *Mesh) Open(ctx context.Context, t *Target, kind string) (*Stream, error) {
+	return m.OpenWithPayload(ctx, t, kind, nil)
 }
 
 // OpenWithPayload is Open with the caller's bounded first request line written
@@ -202,17 +226,23 @@ func (m *Mesh) Open(t *Target, kind string) (*Stream, error) {
 // node's first reply cost one inter-edge round trip, not two. payload is a
 // line already framed for the node (a PunchReq / RelayControl line); the edges
 // never look inside it. On a stale lease the retry replays open + payload.
-func (m *Mesh) OpenWithPayload(t *Target, kind string, payload []byte) (*Stream, error) {
-	if t.node != nil {
-		return m.openLocal(t, t.node, kind, payload)
+func (m *Mesh) OpenWithPayload(ctx context.Context, t *Target, kind string, payload []byte) (*Stream, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if !t.Serves(kind) {
+	if t.node != nil {
+		return m.openLocal(ctx, t, t.node, kind, payload)
+	}
+	if !acceptsStream(t.Serves, kind) {
 		return nil, errUnsupported(kind)
 	}
 	l := *t.lease
 	for retried := false; ; retried = true {
-		st, result, err := m.splice(l, t, kind, payload)
+		st, result, err := m.splice(ctx, l, t, kind, payload)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			slog.Warn("inter-edge splice dial failed", "edge", l.EdgeID, "addr", l.EdgeAddr, "err", err)
 			return nil, m.offline(t)
 		}
@@ -232,13 +262,13 @@ func (m *Mesh) OpenWithPayload(t *Target, kind string, payload []byte) (*Stream,
 		// to another edge; this edge never deletes a lease it does not hold,
 		// but it drops the registration from its presence view.
 		if m.nodes.forget(t.key, l.Epoch) {
-			m.bump()
+			m.nodeChanged(t.room, t.key)
 		}
 		if retried {
 			return nil, m.offline(t)
 		}
 		if n := m.node(t.room, t.key); n != nil {
-			return m.openLocal(t, n, kind, payload)
+			return m.openLocal(ctx, t, n, kind, payload)
 		}
 		next, ok := m.nodes.holder(t.key)
 		if !ok || (next.EdgeID == l.EdgeID && next.Epoch <= l.Epoch) {
@@ -249,8 +279,8 @@ func (m *Mesh) OpenWithPayload(t *Target, kind string, payload []byte) (*Stream,
 }
 
 // openLocal opens a stream of kind to t on node n's tunnel.
-func (m *Mesh) openLocal(t *Target, n *Node, kind string, payload []byte) (*Stream, error) {
-	st, err := m.openNode(n, kind, payload)
+func (m *Mesh) openLocal(ctx context.Context, t *Target, n *Node, kind string, payload []byte) (*Stream, error) {
+	st, err := m.openNode(ctx, n, kind, payload)
 	if err != nil {
 		if errors.Is(err, errNodeGone) {
 			return nil, m.offline(t)
@@ -269,8 +299,14 @@ var errNodeGone = errors.New("node tunnel closed")
 // (MaxNodeDataStreams) and shapes the stream against n's shared per-node rate
 // limiter (m.NodeRate), on the holding edge only. Signaling and diagnostic
 // streams are neither capped nor shaped.
-func (m *Mesh) openNode(n *Node, kind string, payload []byte) (io.ReadWriteCloser, error) {
-	if !n.Serves(kind) {
+func (m *Mesh) openNode(ctx context.Context, n *Node, kind string, payload []byte) (io.ReadWriteCloser, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !acceptsStream(n.Serves, kind) {
 		return nil, errUnsupported(kind)
 	}
 	data := isDataStream(kind)
@@ -284,22 +320,46 @@ func (m *Mesh) openNode(n *Node, kind string, payload []byte) (io.ReadWriteClose
 		}
 		return nil, errNodeGone
 	}
+	deadline := time.Now().Add(nodeOpenTimeout)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	_ = st.SetWriteDeadline(deadline)
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = st.SetWriteDeadline(time.Now())
+	})
 	if err := proto.WriteStreamHeader(st, kind); err != nil {
+		stopCancel()
 		abort(st)
 		if data {
 			n.releaseDataStream()
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 		return nil, errNodeGone
 	}
 	if len(payload) > 0 {
 		if _, err := st.Write(payload); err != nil {
+			stopCancel()
 			abort(st)
 			if data {
 				n.releaseDataStream()
 			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, errNodeGone
 		}
 	}
+	if !stopCancel() {
+		abort(st)
+		if data {
+			n.releaseDataStream()
+		}
+		return nil, ctx.Err()
+	}
+	_ = st.SetWriteDeadline(time.Time{})
 	if !data {
 		return st, nil
 	}
@@ -307,43 +367,138 @@ func (m *Mesh) openNode(n *Node, kind string, payload []byte) (io.ReadWriteClose
 	return &trackedStream{st: shapeWithLimiterMetrics(st, lim, slice, m.Metrics), node: n}, nil
 }
 
+func isSpliceTimeoutError(err error) bool {
+	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, yamux.ErrTimeout) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func isSpliceSessionError(sess *yamux.Session, err error) bool {
+	if sess.IsClosed() {
+		return true
+	}
+	return errors.Is(err, yamux.ErrSessionShutdown) ||
+		errors.Is(err, yamux.ErrConnectionReset) ||
+		errors.Is(err, yamux.ErrStreamsExhausted) ||
+		errors.Is(err, net.ErrClosed)
+}
+
 // splice opens a stream to the edge holding l's node and asks it for the
 // node: the result is B's answer, err a failure to reach B at all. payload, if
 // set, is written right behind the open, so B forwards it to the node as soon
 // as it has opened the node stream (one inter-edge round trip, not two).
-func (m *Mesh) splice(l nodeLease, t *Target, kind string, payload []byte) (*yamux.Stream, string, error) {
-	sess, err := m.peers.Session(l.EdgeAddr)
-	if err != nil {
-		return nil, "", err
+//
+// Per-stream deadline expirations and caller cancellations only abort the
+// single stream; they never close the shared inter-edge yamux session, which
+// is closed only on actual session/transport errors, peer mismatch, or yamux
+// keepalive failure.
+func (m *Mesh) splice(ctx context.Context, l nodeLease, t *Target, kind string, payload []byte) (*yamux.Stream, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	st, err := sess.OpenStream()
-	if err != nil {
-		return nil, "", err
-	}
-	_ = st.SetDeadline(time.Now().Add(interedge.OpenTimeout))
-	open := interedge.Open{Room: t.room, Target: t.key, Kind: kind, Caller: t.caller}
-	if err := interedge.WriteOpen(st, open); err != nil {
-		abort(st)
-		return nil, "", err
-	}
-	if len(payload) > 0 {
-		if _, err := st.Write(payload); err != nil {
-			abort(st)
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := ctx.Err(); err != nil {
 			return nil, "", err
 		}
+		var (
+			sess *interedge.Session
+			err  error
+		)
+		if isDataStream(kind) {
+			sess, err = m.peers.DataSession(ctx, l.EdgeAddr)
+		} else {
+			sess, err = m.peers.ControlSession(ctx, l.EdgeAddr)
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		// If the pooled session points to a different (e.g. draining) edge ID
+		// that previously bound l.EdgeAddr, close it so Pool.Session redials
+		// the new edge holding the lease instead of routing to the old edge.
+		if l.EdgeID != "" && sess.Edge != l.EdgeID {
+			_ = sess.Close()
+			if attempt == 0 {
+				continue
+			}
+			return nil, "", fmt.Errorf("inter-edge peer mismatch at %s: got %s, want %s", l.EdgeAddr, sess.Edge, l.EdgeID)
+		}
+		st, err := sess.OpenStream()
+		if err != nil {
+			_ = sess.Close()
+			if attempt == 0 {
+				continue
+			}
+			return nil, "", err
+		}
+		deadline := time.Now().Add(interedge.OpenTimeout)
+		if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+			deadline = dl
+		}
+		_ = st.SetDeadline(deadline)
+		stopCancel := context.AfterFunc(ctx, func() {
+			abort(st)
+		})
+		open := interedge.Open{Room: t.room, Target: t.key, Kind: kind, Caller: t.caller}
+		if err := interedge.WriteOpen(st, open); err != nil {
+			stopCancel()
+			abort(st)
+			if ctx.Err() != nil {
+				return nil, "", ctx.Err()
+			}
+			if !isSpliceTimeoutError(err) && isSpliceSessionError(sess.Session, err) {
+				_ = sess.Close()
+				if attempt == 0 {
+					continue
+				}
+			}
+			return nil, "", err
+		}
+		if len(payload) > 0 {
+			if _, err := st.Write(payload); err != nil {
+				stopCancel()
+				abort(st)
+				if ctx.Err() != nil {
+					return nil, "", ctx.Err()
+				}
+				if !isSpliceTimeoutError(err) && isSpliceSessionError(sess.Session, err) {
+					_ = sess.Close()
+					if attempt == 0 {
+						continue
+					}
+				}
+				return nil, "", err
+			}
+		}
+		result, err := interedge.ReadResult(st)
+		if err != nil {
+			stopCancel()
+			abort(st)
+			if ctx.Err() != nil {
+				return nil, "", ctx.Err()
+			}
+			if !isSpliceTimeoutError(err) && isSpliceSessionError(sess.Session, err) {
+				_ = sess.Close()
+				if attempt == 0 {
+					continue
+				}
+			}
+			return nil, "", err
+		}
+		if !stopCancel() {
+			abort(st)
+			return nil, "", ctx.Err()
+		}
+		slog.Info("inter-edge splice out", "edge", sess.Edge, "kind", kind, "node", t.host, "result", result)
+		if result != interedge.ResultOK {
+			abort(st)
+			return nil, result, nil
+		}
+		_ = st.SetDeadline(time.Time{})
+		return st, result, nil
 	}
-	result, err := interedge.ReadResult(st)
-	if err != nil {
-		abort(st)
-		return nil, "", err
-	}
-	slog.Info("inter-edge splice out", "edge", sess.Edge, "kind", kind, "node", t.host, "result", result)
-	if result != interedge.ResultOK {
-		abort(st)
-		return nil, result, nil
-	}
-	_ = st.SetDeadline(time.Time{})
-	return st, result, nil
+	return nil, "", errors.New("inter-edge splice failed")
 }
 
 // ServeSplice serves one splice stream the edge called peer opened on this
@@ -364,10 +519,18 @@ func (m *Mesh) ServeSplice(st *yamux.Stream, peer string) {
 		abort(st)
 		return
 	}
+	m.ServeSpliceOpen(st, peer, open)
+}
+
+// ServeSpliceOpen serves a splice stream whose Open header has already been
+// read by the caller (e.g., an inter-edge listener demultiplexing node splices
+// from expose HTTP forwarding).
+func (m *Mesh) ServeSpliceOpen(st *yamux.Stream, peer string, open interedge.Open) {
 	n, name, result := m.spliceCheck(open)
 	var ns io.ReadWriteCloser
 	if result == interedge.ResultOK {
-		if ns, err = m.openNode(n, open.Kind, nil); err != nil {
+		var err error
+		if ns, err = m.openNode(context.Background(), n, open.Kind, nil); err != nil {
 			if errors.Is(err, ErrTooManyStreams) {
 				result = interedge.ResultTooManyStreams
 			} else {
@@ -410,7 +573,7 @@ func (m *Mesh) spliceCheck(o interedge.Open) (n *Node, name, result string) {
 	if n = m.node(res.Room.ID, target.Key); n == nil {
 		return nil, target.Name, interedge.ResultOffline
 	}
-	if !n.Serves(o.Kind) {
+	if !acceptsStream(n.Serves, o.Kind) {
 		return nil, target.Name, interedge.ResultUnsupported
 	}
 	return n, target.Name, interedge.ResultOK

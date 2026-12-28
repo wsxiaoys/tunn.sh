@@ -217,12 +217,10 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
   @MainActor
   func start(config: BridgeVpnStartConfig) async throws -> BridgeVpnSnapshot {
     let relay = config.relay
-    let user = config.user.isEmpty ? "tunn.sh" : config.user
     let keyPEM = config.keyPem
     let hostKeyLine = config.hostKeyLine
     let exitNode = config.exitNode
     let routePolicy = config.routePolicy
-    let upstreamDNS = config.upstreamDns
     let nodesJSON = TunnVpnBridgeState.encodeNodesJSON(config.nodes)
     let rewriteHosts = config.rewriteHosts
 
@@ -241,12 +239,10 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
     let startConfig = TunnVpnStartConfig(
       launchID: launchID,
       relay: relay,
-      user: user,
       hostKeyLine: hostKeyLine,
       nodesJSON: nodesJSON,
       exitNode: exitNode,
       routePolicy: routePolicy,
-      upstreamDNS: upstreamDNS,
       rewriteHosts: rewriteHosts
     )
 
@@ -468,7 +464,17 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
         session: session,
         request: TunnVpnIpcRequest(cmd: .updateNodes, nodesJSON: nodesJSON)
       ) { response in
-        if let response = response, !response.ok {
+        guard let response = response else {
+          continuation.resume(
+            throwing: VpnBridgeError(
+              code: "update_nodes_failed",
+              message: "No response from PacketTunnel extension.",
+              details: nil
+            )
+          )
+          return
+        }
+        if !response.ok {
           continuation.resume(
             throwing: VpnBridgeError(
               code: "update_nodes_failed",
@@ -543,14 +549,35 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
 
   @MainActor
   func setRoutePolicy(policy: String) async throws {
-    state.lastRoutePolicy = policy
     let session = try await activeSession()
+    let statusGen = state.statusGeneration
+    let cmdGen = state.commandGeneration
     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
       self.sendIpc(
         session: session,
         request: TunnVpnIpcRequest(cmd: .setRoutePolicy, policy: policy)
-      ) { response in
-        if let response = response, !response.ok {
+      ) { [weak self] response in
+        guard let self = self else {
+          continuation.resume(
+            throwing: VpnBridgeError(
+              code: "cancelled",
+              message: "VPN bridge was deallocated.",
+              details: nil
+            )
+          )
+          return
+        }
+        guard let response = response else {
+          continuation.resume(
+            throwing: VpnBridgeError(
+              code: "set_route_policy_failed",
+              message: "No response from PacketTunnel extension.",
+              details: nil
+            )
+          )
+          return
+        }
+        if !response.ok {
           continuation.resume(
             throwing: VpnBridgeError(
               code: "set_route_policy_failed",
@@ -559,6 +586,15 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
             )
           )
           return
+        }
+        if self.state.statusGeneration == statusGen,
+           self.state.commandGeneration == cmdGen
+        {
+          if let responsePolicy = response.policy {
+            self.state.lastRoutePolicy = responsePolicy
+          } else {
+            self.state.lastRoutePolicy = policy
+          }
         }
         continuation.resume()
       }
@@ -574,7 +610,17 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
         session: session,
         request: TunnVpnIpcRequest(cmd: .setRewriteHosts, rewriteHostsJSON: originsJSON)
       ) { response in
-        if let response = response, !response.ok {
+        guard let response = response else {
+          continuation.resume(
+            throwing: VpnBridgeError(
+              code: "set_rewrite_hosts_failed",
+              message: "No response from PacketTunnel extension.",
+              details: nil
+            )
+          )
+          return
+        }
+        if !response.ok {
           continuation.resume(
             throwing: VpnBridgeError(
               code: "set_rewrite_hosts_failed",

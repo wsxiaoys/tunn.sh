@@ -115,11 +115,11 @@ func TestSSHProxyProtocolPreservesClientIP(t *testing.T) {
 
 	// A caller at wantIP (203.0.113.77) must rank proxy-node first due to shared
 	// PublicIP affinity — proving sess.RemoteAddr() preserved wantIP, not 127.0.0.1.
-	picked := s.Mesh.PickRelays(room.ID, adminKey, targetNodeKey, wantIP, nil, 2)
+	picked := s.Mesh.PickRelays(room.ID, adminKey, targetNodeKey, wantIP, nil, 2, nil)
 	if len(picked) == 0 || picked[0].Name != "proxy-node" {
 		t.Fatalf("PickRelays(callerIP=%s) = %+v, want proxy-node first (co-located PublicIP)", wantIP, picked)
 	}
-	pickedOther := s.Mesh.PickRelays(room.ID, adminKey, targetNodeKey, "198.51.100.1", nil, 2)
+	pickedOther := s.Mesh.PickRelays(room.ID, adminKey, targetNodeKey, "198.51.100.1", nil, 2, nil)
 	if len(pickedOther) == 0 || pickedOther[0].Name != "remote-node" {
 		t.Fatalf("PickRelays(callerIP=198.51.100.1) = %+v, want remote-node first", pickedOther)
 	}

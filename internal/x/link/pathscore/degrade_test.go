@@ -1,6 +1,7 @@
 package pathscore
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -46,7 +47,7 @@ func TestDegradeTracker(t *testing.T) {
 
 		// First silent window: Suspect & Silent, but LossRate stays 0 until confirmed.
 		ev1 := tr.Sample(ConnStats{SmoothedRTT: ms(50), PacketsSent: 30, PacketsReceived: 20})
-		if !ev1.Evaluated || !ev1.Suspect || !ev1.Silent || ev1.SilentConfirmed || ev1.Trigger || ev1.LossRate != 0 {
+		if !ev1.Evaluated || !ev1.Suspect || !ev1.Silent || ev1.SilentConfirmed || ev1.LossDegraded || ev1.Trigger || ev1.LossRate != 0 {
 			t.Fatalf("first silent window = %+v, want unconfirmed silent with loss=0", ev1)
 		}
 
@@ -62,11 +63,11 @@ func TestDegradeTracker(t *testing.T) {
 
 		// Two consecutive genuinely silent windows confirm loss=1.0 and trigger.
 		evA := tr.Sample(ConnStats{SmoothedRTT: ms(50), PacketsSent: 45, PacketsReceived: 32})
-		if !evA.Silent || evA.SilentConfirmed || evA.LossRate != 0 || evA.Trigger {
+		if !evA.Silent || evA.SilentConfirmed || evA.LossDegraded || evA.LossRate != 0 || evA.Trigger {
 			t.Fatalf("silent A = %+v, want unconfirmed silent", evA)
 		}
 		evB := tr.Sample(ConnStats{SmoothedRTT: ms(50), PacketsSent: 60, PacketsReceived: 32})
-		if !evB.Silent || !evB.SilentConfirmed || evB.LossRate != 1.0 || !evB.Trigger {
+		if !evB.Silent || !evB.SilentConfirmed || !evB.LossDegraded || evB.LossRate != 1.0 || !evB.Trigger {
 			t.Fatalf("silent B = %+v, want confirmed silent trigger with loss=1.0", evB)
 		}
 
@@ -155,14 +156,170 @@ func TestDegradeTracker(t *testing.T) {
 		// Two consecutive silent windows confirm silent blackhole (loss=1.0).
 		tr.Sample(ConnStats{SmoothedRTT: ms(20), PacketsSent: 20, PacketsReceived: 10})
 		ev := tr.Sample(ConnStats{SmoothedRTT: ms(20), PacketsSent: 30, PacketsReceived: 10})
-		if !ev.Trigger || ev.LossRate != 1.0 {
-			t.Fatalf("second silent window = %+v, want Trigger=true LossRate=1.0", ev)
+		if !ev.Trigger || !ev.LossDegraded || ev.LossRate != 1.0 {
+			t.Fatalf("second silent window = %+v, want Trigger=true LossDegraded=true LossRate=1.0", ev)
 		}
 		// Inbound progress observed via LiveSnapshot clears confirmed silent state.
 		_, loss := tr.LiveSnapshot(ConnStats{SmoothedRTT: ms(20), PacketsSent: 30, PacketsReceived: 12})
 		if loss != 0 || tr.SilentWindows() != 0 || tr.SilentConfirmed() || tr.SuspectWindows() != 0 {
 			t.Fatalf("LiveSnapshot did not clear silent state: loss=%v silent=%d confirmed=%v suspect=%d",
 				loss, tr.SilentWindows(), tr.SilentConfirmed(), tr.SuspectWindows())
+		}
+	})
+
+	t.Run("carry_prev_window_delayed_loss_in_small_followup_tick", func(t *testing.T) {
+		tr := NewDegradeTracker(DegradeConfig{
+			LazyAnchor:          true,
+			CarryPrevWindowLoss: true,
+		})
+		tr.Sample(ConnStats{SmoothedRTT: ms(30), PacketsSent: 10, PacketsReceived: 10})
+
+		// Window 1: 10 packets sent, 0 losses declared yet -> healthy, carried.
+		ev1 := tr.Sample(ConnStats{SmoothedRTT: ms(30), PacketsSent: 20, PacketsLost: 0, PacketsReceived: 18})
+		if !ev1.Evaluated || !ev1.Healthy || ev1.Suspect {
+			t.Fatalf("window 1 = %+v, want healthy", ev1)
+		}
+
+		// Small follow-up tick (deltaSent=2 < MinPackets) with loss below threshold (2/12 = 16.7%):
+		// must NOT trigger or advance window counters.
+		evLow := tr.Sample(ConnStats{SmoothedRTT: ms(30), PacketsSent: 22, PacketsLost: 2, PacketsReceived: 19})
+		if evLow.Evaluated || evLow.Suspect || evLow.LossDegraded {
+			t.Fatalf("below-threshold carry tick = %+v, want unevaluated", evLow)
+		}
+
+		// Delayed loss reaches 4/12 (33.3% >= DegradeSevereLossRate): must trigger on combined window.
+		evCarry := tr.Sample(ConnStats{SmoothedRTT: ms(30), PacketsSent: 22, PacketsLost: 4, PacketsReceived: 20})
+		wantRate := 4.0 / 12.0
+		if !evCarry.Evaluated || !evCarry.Suspect || !evCarry.LossDegraded || math.Abs(evCarry.LossRate-wantRate) > 1e-9 {
+			t.Fatalf("carry trigger = %+v, want Evaluated/Suspect/LossDegraded rate=%v", evCarry, wantRate)
+		}
+
+		// Carried counters were cleared on trigger so another small tick with no new loss does not double-count.
+		evNext := tr.Sample(ConnStats{SmoothedRTT: ms(30), PacketsSent: 24, PacketsLost: 4, PacketsReceived: 22})
+		if evNext.Evaluated || evNext.Suspect {
+			t.Fatalf("post-carry tick = %+v, want unevaluated", evNext)
+		}
+	})
+
+	t.Run("carry_prev_window_disabled_by_default", func(t *testing.T) {
+		tr := NewDegradeTracker(DegradeConfig{LazyAnchor: true})
+		tr.Sample(ConnStats{SmoothedRTT: ms(30), PacketsSent: 10, PacketsReceived: 10})
+		tr.Sample(ConnStats{SmoothedRTT: ms(30), PacketsSent: 20, PacketsLost: 0, PacketsReceived: 18})
+
+		// With CarryPrevWindowLoss=false, small follow-up tick with 4 delayed losses is skipped.
+		ev := tr.Sample(ConnStats{SmoothedRTT: ms(30), PacketsSent: 22, PacketsLost: 4, PacketsReceived: 20})
+		if ev.Evaluated || ev.Suspect || ev.LossDegraded {
+			t.Fatalf("carry disabled tick = %+v, want unevaluated", ev)
+		}
+	})
+
+	t.Run("carry_prev_window_moderate_loss_respects_rtt_gate_and_full_window_combo", func(t *testing.T) {
+		tr := NewDegradeTracker(DegradeConfig{
+			LazyAnchor:          true,
+			CarryPrevWindowLoss: true,
+		})
+		tr.Sample(ConnStats{SmoothedRTT: ms(50), PacketsSent: 0, PacketsReceived: 10})
+
+		// Window 1: 40 sent, 11 lost (27.5%) at 50ms (< 100ms gate, < 30% severe) -> healthy, carried.
+		ev1 := tr.Sample(ConnStats{SmoothedRTT: ms(50), PacketsSent: 40, PacketsLost: 11, PacketsReceived: 39})
+		if !ev1.Evaluated || !ev1.Healthy || ev1.LossDegraded {
+			t.Fatalf("window 1 = %+v, want healthy at low RTT", ev1)
+		}
+
+		// Window 2: 10 sent, 2 lost (20% alone < 25%) at 120ms (>= 100ms gate).
+		// Combined: 13/50 = 26% >= 25% -> must mark LossDegraded with combined rate.
+		ev2 := tr.Sample(ConnStats{SmoothedRTT: ms(120), PacketsSent: 50, PacketsLost: 13, PacketsReceived: 47})
+		wantRate := 13.0 / 50.0
+		if !ev2.Evaluated || !ev2.Suspect || !ev2.LossDegraded || math.Abs(ev2.LossRate-wantRate) > 1e-9 {
+			t.Fatalf("combined full window = %+v, want LossDegraded rate=%v", ev2, wantRate)
+		}
+	})
+
+	t.Run("carry_prev_window_interacts_cleanly_with_silent_blackhole", func(t *testing.T) {
+		tr := NewDegradeTracker(DegradeConfig{
+			LazyAnchor:          true,
+			CarryPrevWindowLoss: true,
+		})
+		tr.Sample(ConnStats{SmoothedRTT: ms(40), PacketsSent: 10, PacketsReceived: 10})
+
+		// Window 1 silent (10 sent, 0 recv): Suspect & Silent, not yet confirmed; carries 10 sent.
+		ev1 := tr.Sample(ConnStats{SmoothedRTT: ms(40), PacketsSent: 20, PacketsLost: 0, PacketsReceived: 10})
+		if !ev1.Evaluated || !ev1.Silent || ev1.SilentConfirmed || ev1.LossDegraded || ev1.Trigger {
+			t.Fatalf("silent window 1 = %+v, want unconfirmed silent", ev1)
+		}
+
+		// Window 2 silent (10 more sent, still 0 recv): confirms silent blackhole with loss=1.0 and clears carry.
+		ev2 := tr.Sample(ConnStats{SmoothedRTT: ms(40), PacketsSent: 30, PacketsLost: 0, PacketsReceived: 10})
+		if !ev2.Evaluated || !ev2.Silent || !ev2.SilentConfirmed || !ev2.LossDegraded || !ev2.Trigger || ev2.LossRate != 1.0 {
+			t.Fatalf("silent window 2 = %+v, want confirmed silent trigger", ev2)
+		}
+		if tr.prevWinSent != 0 || tr.prevWinLost != 0 {
+			t.Fatalf("carried counters after confirmed silent = (%d,%d), want (0,0)", tr.prevWinSent, tr.prevWinLost)
+		}
+
+		// Also verify silent window 1 followed by delayed loss declaration in small follow-up tick
+		// with inbound ACK clears silent state and confirms degradation via 2nd suspect window.
+		tr.Anchor(ConnStats{PacketsSent: 10, PacketsReceived: 10}, ms(40))
+		evS1 := tr.Sample(ConnStats{SmoothedRTT: ms(40), PacketsSent: 20, PacketsLost: 0, PacketsReceived: 10})
+		if !evS1.Silent || evS1.Trigger {
+			t.Fatalf("silent S1 = %+v, want unconfirmed silent", evS1)
+		}
+		evDelayed := tr.Sample(ConnStats{SmoothedRTT: ms(40), PacketsSent: 22, PacketsLost: 5, PacketsReceived: 12})
+		if !evDelayed.Evaluated || !evDelayed.Suspect || !evDelayed.LossDegraded || !evDelayed.Trigger || evDelayed.Silent {
+			t.Fatalf("delayed loss after silent = %+v, want Trigger+LossDegraded non-silent", evDelayed)
+		}
+		if tr.SilentWindows() != 0 || tr.SilentConfirmed() {
+			t.Fatalf("silent state after inbound ACK = (%d, %v), want (0, false)", tr.SilentWindows(), tr.SilentConfirmed())
+		}
+	})
+
+	t.Run("reset_anchor_and_counter_reset_clear_carried_state", func(t *testing.T) {
+		tr := NewDegradeTracker(DegradeConfig{
+			InitialRTT:          ms(50),
+			LazyAnchor:          true,
+			CarryPrevWindowLoss: true,
+		})
+		tr.Sample(ConnStats{SmoothedRTT: ms(50), PacketsSent: 10, PacketsReceived: 10})
+		// Populate carried window (10 sent, 0 lost).
+		tr.Sample(ConnStats{SmoothedRTT: ms(50), PacketsSent: 20, PacketsLost: 0, PacketsReceived: 20})
+		if tr.prevWinSent != 10 {
+			t.Fatalf("prevWinSent = %d, want 10", tr.prevWinSent)
+		}
+
+		// Anchor clears carried state so a subsequent small loss tick does not trigger.
+		tr.Anchor(ConnStats{PacketsSent: 20, PacketsLost: 0, PacketsReceived: 20}, ms(40))
+		if tr.prevWinSent != 0 || tr.prevWinLost != 0 {
+			t.Fatalf("carried counters after Anchor = (%d,%d), want (0,0)", tr.prevWinSent, tr.prevWinLost)
+		}
+		ev := tr.Sample(ConnStats{SmoothedRTT: ms(40), PacketsSent: 22, PacketsLost: 4, PacketsReceived: 22})
+		if ev.Evaluated || ev.Suspect {
+			t.Fatalf("small tick after Anchor = %+v, want unevaluated", ev)
+		}
+
+		// Re-populate carried window, then Reset clears everything and restores LazyAnchor + InitialRTT.
+		tr.Sample(ConnStats{SmoothedRTT: ms(40), PacketsSent: 30, PacketsLost: 0, PacketsReceived: 30})
+		if tr.prevWinSent == 0 {
+			t.Fatal("expected carried window to be populated before Reset")
+		}
+		tr.Reset()
+		if tr.prevWinSent != 0 || tr.prevWinLost != 0 || tr.anchored || tr.BaselineRTT() != ms(50) || tr.SuspectWindows() != 0 || tr.SilentWindows() != 0 {
+			t.Fatalf("state after Reset: prevWin=(%d,%d) anchored=%v base=%v suspect=%d silent=%d",
+				tr.prevWinSent, tr.prevWinLost, tr.anchored, tr.BaselineRTT(), tr.SuspectWindows(), tr.SilentWindows())
+		}
+		// First sample after Reset re-anchors lazily.
+		evReanchor := tr.Sample(ConnStats{SmoothedRTT: ms(35), PacketsSent: 100, PacketsLost: 50, PacketsReceived: 50})
+		if evReanchor.Evaluated || evReanchor.Suspect {
+			t.Fatalf("re-anchor sample after Reset = %+v, want unevaluated", evReanchor)
+		}
+
+		// Re-populate carried window, then counter reset (PacketsSent decreases) clears carried state.
+		tr.Sample(ConnStats{SmoothedRTT: ms(35), PacketsSent: 110, PacketsLost: 50, PacketsReceived: 60})
+		if tr.prevWinSent != 10 {
+			t.Fatalf("prevWinSent before counter reset = %d, want 10", tr.prevWinSent)
+		}
+		tr.Sample(ConnStats{SmoothedRTT: ms(35), PacketsSent: 5, PacketsLost: 0, PacketsReceived: 5})
+		if tr.prevWinSent != 0 || tr.prevWinLost != 0 {
+			t.Fatalf("carried counters after counter reset = (%d,%d), want (0,0)", tr.prevWinSent, tr.prevWinLost)
 		}
 	})
 }

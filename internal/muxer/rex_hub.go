@@ -72,10 +72,12 @@ type rexHub struct {
 	sockPath string
 	hubConnSlot[rexHubConn]
 
-	sessions   []string
-	sessionMap map[string]*rexHubSession
-	blocks     map[string]*rexHubBlock
-	lastUnit   string
+	sessions        []string
+	sessionMap      map[string]*rexHubSession
+	blocks          map[string]*rexHubBlock
+	lastUnit        string
+	lastClosedBlock string
+	lastClosedSess  string
 }
 
 type rexHubConn struct {

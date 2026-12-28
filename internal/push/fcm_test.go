@@ -186,13 +186,12 @@ func TestFCMPush200DataOnlyPayloadAndOAuthJWT(t *testing.T) {
 	targetFP := "SHA256:android-fp"
 	otherDEK := "other-recipient-wrapped-dek-must-not-appear"
 	ep := Endpoint{
-		FP:          targetFP,
-		Platform:    "android",
-		Env:         "prod",
-		Token:       "fCm_Tok-123:APA91bMixedCaseToken",
-		Room:        "hazy-gecko-59",
-		Node:        "gpu",
-		HostEd25519: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey",
+		FP:       targetFP,
+		Platform: "android",
+		Env:      "prod",
+		Token:    "fCm_Tok-123:APA91bMixedCaseToken",
+		Room:     "hazy-gecko-59",
+		Node:     "gpu",
 	}
 
 	// Untrimmed envelope with 2 keys must be rejected.
@@ -262,14 +261,13 @@ func TestFCMPush200DataOnlyPayloadAndOAuthJWT(t *testing.T) {
 	}
 	data := msg["data"].(map[string]any)
 	wantData := map[string]string{
-		"v":            "1",
-		"id":           "alert-id-1",
-		"room":         "hazy-gecko-59",
-		"node":         "gpu",
-		"host_ed25519": ep.HostEd25519,
-		"ct":           "Y2lwaGVydGV4dA==",
-		"sig":          "c2lnbmF0dXJl",
-		"key":          "target-dek",
+		"v":    "1",
+		"id":   "alert-id-1",
+		"room": "hazy-gecko-59",
+		"node": "gpu",
+		"ct":   "Y2lwaGVydGV4dA==",
+		"sig":  "c2lnbmF0dXJl",
+		"key":  "target-dek",
 	}
 	if len(data) != len(wantData) {
 		t.Fatalf("message.data len = %d (%+v), want %d", len(data), data, len(wantData))

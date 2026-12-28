@@ -102,7 +102,7 @@ docker:
 test:
 	$(GO) test ./... -count=1
 
-## ffi-exports: regenerate iOS export list, xcconfig, and Dart FFI bindings from cmd/libtunn/export.go
+## ffi-exports: regenerate iOS export list, xcconfig, and Dart/Swift/C FFI bindings from cmd/libtunn/export.go
 .PHONY: ffi-exports
 ffi-exports:
 	$(GO) generate ./cmd/libtunn
@@ -152,6 +152,7 @@ QA_SCENARIOS   ?=
 QA_SEED        ?=
 QA_CHAOS_STEPS ?=
 QA_OUT_ROOT    ?= /tmp/tunn-qa
+QA_REQUIRE_EXECUTED ?= 0
 FLUTTER        ?= flutter
 DART           ?= dart
 PUB_CACHE      ?=
@@ -198,6 +199,22 @@ qa: build dial-lib-linux
 		done; \
 	done; \
 	IFS="$$old_ifs"; \
+	executed=0; skipped=0; \
+	for rpt in "$(QA_OUT_ROOT)/$$ts-"*/report.md; do \
+		[ -f "$$rpt" ] || continue; \
+		if grep -q "^# QA Report: SKIP$$" "$$rpt"; then \
+			skipped=$$((skipped + 1)); \
+		else \
+			executed=$$((executed + 1)); \
+		fi; \
+	done; \
+	echo "=== QA summary: executed=$$executed skipped=$$skipped ==="; \
+	if [ "$(QA_REQUIRE_EXECUTED)" = "1" ] || [ "$(QA_REQUIRE_EXECUTED)" = "true" ] || [ "$(QA_REQUIRE_EXECUTED)" = "yes" ]; then \
+		if [ "$$executed" -eq 0 ]; then \
+			echo "QA error: 0 matrix cells executed ($$skipped skipped; install at least one muxer: hc, rex, herdr, or tuios)" >&2; \
+			rc=1; \
+		fi; \
+	fi; \
 	exit $$rc
 
 ## release-ios: build, export and upload the Flutter iOS app to TestFlight (macOS; no-op without TUNN_ASC_*)

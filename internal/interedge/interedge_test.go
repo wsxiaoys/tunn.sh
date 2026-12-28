@@ -2,6 +2,7 @@ package interedge
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -163,7 +164,7 @@ func TestPoolDialsAndReuses(t *testing.T) {
 	defer p.Close()
 	addr := l.Addr().String()
 
-	s1, err := p.Session(addr)
+	s1, err := p.Session(context.Background(), addr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +174,7 @@ func TestPoolDialsAndReuses(t *testing.T) {
 	if _, err := s1.Ping(); err != nil {
 		t.Fatalf("ping over the inter-edge session: %v", err)
 	}
-	s2, err := p.Session(addr)
+	s2, err := p.Session(context.Background(), addr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +226,7 @@ func TestPoolRefusesUnknownVersion(t *testing.T) {
 		_ = writeHello(c, hello{Version: Version + 1, Edge: "b"})
 		_, _ = io.Copy(io.Discard, c)
 	}()
-	_, err = NewPool("a").Session(ln.Addr().String())
+	_, err = NewPool("a").Session(context.Background(), ln.Addr().String())
 	if err == nil || !strings.Contains(err.Error(), "unsupported version") {
 		t.Fatalf("err = %v; want an unsupported version", err)
 	}
@@ -242,7 +243,7 @@ func TestPoolRedialsDroppedPeer(t *testing.T) {
 	}
 	p := NewPool("a")
 	defer p.Close()
-	s1, err := p.Session(addr)
+	s1, err := p.Session(context.Background(), addr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +255,7 @@ func TestPoolRedialsDroppedPeer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer l2.Close()
-	s2, err := p.Session(addr)
+	s2, err := p.Session(context.Background(), addr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +277,7 @@ func TestPoolPrunesStalePeers(t *testing.T) {
 	p := NewPool("a")
 	defer p.Close()
 	liveAddr := live.Addr().String()
-	if _, err := p.Session(liveAddr); err != nil {
+	if _, err := p.Session(context.Background(), liveAddr); err != nil {
 		t.Fatal(err)
 	}
 
@@ -285,7 +286,7 @@ func TestPoolPrunesStalePeers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dsess, err := p.Session(deadAddr)
+	dsess, err := p.Session(context.Background(), deadAddr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +304,7 @@ func TestPoolPrunesStalePeers(t *testing.T) {
 	}
 	p.mu.Unlock()
 
-	if _, err := p.Session(liveAddr); err != nil { // any Session call prunes
+	if _, err := p.Session(context.Background(), liveAddr); err != nil { // any Session call prunes
 		t.Fatal(err)
 	}
 	p.mu.Lock()
@@ -325,10 +326,10 @@ func TestPoolBacksOffFailedPeer(t *testing.T) {
 	t.Parallel()
 	addr := freeAddr(t) // nothing listens
 	p := NewPool("a")
-	if _, err := p.Session(addr); err == nil || errors.Is(err, ErrBackoff) {
+	if _, err := p.Session(context.Background(), addr); err == nil || errors.Is(err, ErrBackoff) {
 		t.Fatalf("first dial: err = %v; want a dial error", err)
 	}
-	if _, err := p.Session(addr); !errors.Is(err, ErrBackoff) {
+	if _, err := p.Session(context.Background(), addr); !errors.Is(err, ErrBackoff) {
 		t.Fatalf("immediate retry: err = %v; want ErrBackoff", err)
 	}
 	if backoff(1) != backoffMin || backoff(2) != 2*backoffMin || backoff(100) != backoffMax {
@@ -360,12 +361,8 @@ func TestHelloKeepsFollowingBytes(t *testing.T) {
 // dropPeer stops l as a dying edge does: no listener and no peer session.
 // Close alone leaves the established sessions up (a draining edge).
 func dropPeer(l *Listener) {
-	l.Close()
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	for s := range l.sessions {
-		_ = s.Close()
-	}
+	_ = l.Close()
+	l.CloseSessions()
 }
 
 // Close stops accepting but keeps the established peer sessions, so a
@@ -377,7 +374,7 @@ func TestListenerCloseKeepsSessions(t *testing.T) {
 	p := NewPool("a")
 	defer p.Close()
 	addr := l.Addr().String()
-	s, err := p.Session(addr)
+	s, err := p.Session(context.Background(), addr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -387,7 +384,7 @@ func TestListenerCloseKeepsSessions(t *testing.T) {
 	if _, err := s.Ping(); err != nil || s.IsClosed() {
 		t.Fatalf("established session after Close: ping %v, closed %v; want it up", err, s.IsClosed())
 	}
-	if _, err := NewPool("c").Session(addr); err == nil {
+	if _, err := NewPool("c").Session(context.Background(), addr); err == nil {
 		t.Fatal("new peer dial after Close succeeded; want it refused")
 	}
 	dropPeer(l)
@@ -464,5 +461,45 @@ func TestSpliceResultRoundTrip(t *testing.T) {
 	}
 	if _, err := ReadResult(strings.NewReader("bogus\n")); err == nil {
 		t.Fatal("ReadResult(bogus) = nil; want error")
+	}
+}
+
+func TestListenerCloseSessionsDropsPeers(t *testing.T) {
+	t.Parallel()
+	l := listen(t, "b")
+	p := NewPool("a")
+	defer p.Close()
+	addr := l.Addr().String()
+	s, err := p.Session(context.Background(), addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if s.IsClosed() {
+		t.Fatal("session closed on Listener.Close(); expected it to stay up until CloseSessions")
+	}
+	l.CloseSessions()
+	waitFor(t, "peer session closed after CloseSessions", func() bool { return s.IsClosed() })
+}
+
+func TestPoolRejectsSessionAfterClose(t *testing.T) {
+	t.Parallel()
+	l := listen(t, "b")
+	p := NewPool("a")
+	addr := l.Addr().String()
+
+	s1, err := p.Session(context.Background(), addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Close()
+	if !s1.IsClosed() {
+		t.Fatal("s1 still open after Pool.Close")
+	}
+	if s2, err := p.Session(context.Background(), addr); err == nil {
+		_ = s2.Close()
+		t.Fatal("Pool.Session succeeded after Pool.Close; want error")
 	}
 }

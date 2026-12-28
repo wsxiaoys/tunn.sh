@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -14,12 +15,41 @@ import (
 	"tunn.sh/internal/sshconfig"
 )
 
+// needShortStateDir reports whether candidate's daemon.sock path reaches or
+// exceeds 100 bytes and must be shortened. Windows AF_UNIX has the same
+// ~108-byte sun_path limit as macOS, so exempting Windows is wrong.
+func needShortStateDir(goos, candidate string) bool {
+	return len(filepath.Join(candidate, "daemon.sock")) >= 100
+}
+
+// shortStateDir returns candidate when its daemon.sock path fits comfortably
+// under the ~108-byte sun_path limit, otherwise minting a short unique
+// directory under /tmp (or os.TempDir() on Windows) that is removed on test
+// cleanup. Windows AF_UNIX has the same ~108-byte sun_path limit as macOS,
+// so exempting Windows is wrong.
+func shortStateDir(t *testing.T, candidate string) string {
+	t.Helper()
+	if !needShortStateDir(runtime.GOOS, candidate) {
+		return candidate
+	}
+	base := "/tmp"
+	if runtime.GOOS == "windows" {
+		base = os.TempDir()
+	}
+	dir, err := os.MkdirTemp(base, "tunn-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 // statusEnv points every dir at a fresh temporary tree so tests see a clean
 // home, state, cache, and data layout.
 func statusEnv(t *testing.T) (home, state string) {
 	t.Helper()
 	home = t.TempDir()
-	state = filepath.Join(home, "state")
+	state = shortStateDir(t, filepath.Join(home, "state"))
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("TUNN_STATE", state)
@@ -63,19 +93,19 @@ func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {
 	cfg := filepath.Join(home, ".ssh", "config")
 	skillFile := filepath.Join(home, ".agents", "skills", "tunn", "SKILL.md")
 
-	origChoose, origFetch, origWarm := chooseSetup, fetchRoom, warmSignal
+	origChoose, origFetch, origWarm := appDeps.ChooseSetup, appDeps.FetchRoom, appDeps.WarmSignal
 	t.Cleanup(func() {
-		chooseSetup, fetchRoom, warmSignal = origChoose, origFetch, origWarm
+		appDeps.ChooseSetup, appDeps.FetchRoom, appDeps.WarmSignal = origChoose, origFetch, origWarm
 	})
 
 	warmed := ""
-	warmSignal = func(_ context.Context, relay string) error { warmed = relay; return nil }
-	fetchRoom = func(_ context.Context, _ []string, _ string) (string, error) {
+	appDeps.WarmSignal = func(_ context.Context, relay string) error { warmed = relay; return nil }
+	appDeps.FetchRoom = func(_ context.Context, _ []string, _ string) (string, error) {
 		return "hazy-gecko-59", nil
 	}
 
 	// First run: all enabled.
-	chooseSetup = func(initial prefs.Prefs, ctx setupContext) (prefs.Prefs, bool, bool, error) {
+	appDeps.ChooseSetup = func(initial prefs.Prefs, ctx setupContext) (prefs.Prefs, bool, bool, error) {
 		if ctx.Relay != "example.com" || ctx.Port != "2222" {
 			t.Errorf("setupContext = %+v, want Relay=example.com Port=2222", ctx)
 		}
@@ -127,7 +157,7 @@ func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {
 	}
 
 	// Second run: uncheck everything -> removes ssh config & skill, saves all false.
-	chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+	appDeps.ChooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		if !reflect.DeepEqual(initial, prefs.Default()) {
 			t.Errorf("re-run initial = %+v, want Default()", initial)
 		}
@@ -156,12 +186,16 @@ func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {
 		t.Errorf("skill dir still exists: %v", err)
 	}
 	saved, _ = prefs.Load(dataDir)
-	if !reflect.DeepEqual(saved, prefs.Prefs{}) {
-		t.Fatalf("saved prefs after uncheck = %+v, want all false", saved)
+	wantUnchecked := prefs.Default()
+	wantUnchecked.SSHConfig = false
+	wantUnchecked.Skill = false
+	wantUnchecked.AutoUpdate = false
+	if !reflect.DeepEqual(saved, wantUnchecked) {
+		t.Fatalf("saved prefs after uncheck = %+v, want %+v", saved, wantUnchecked)
 	}
 
 	// Third run: still all false -> shows "off" instead of "removed".
-	chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+	appDeps.ChooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		return initial, true, false, nil
 	}
 	errb.Reset()
@@ -184,19 +218,19 @@ func TestInstallCmdCancelDoesNotModifyAnything(t *testing.T) {
 	dataDir := filepath.Join(home, "data")
 	cfg := filepath.Join(home, ".ssh", "config")
 
-	origChoose, origFetch, origWarm := chooseSetup, fetchRoom, warmSignal
+	origChoose, origFetch, origWarm := appDeps.ChooseSetup, appDeps.FetchRoom, appDeps.WarmSignal
 	t.Cleanup(func() {
-		chooseSetup, fetchRoom, warmSignal = origChoose, origFetch, origWarm
+		appDeps.ChooseSetup, appDeps.FetchRoom, appDeps.WarmSignal = origChoose, origFetch, origWarm
 	})
 
-	chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+	appDeps.ChooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		return initial, true, true, nil
 	}
-	fetchRoom = func(_ context.Context, _ []string, _ string) (string, error) {
+	appDeps.FetchRoom = func(_ context.Context, _ []string, _ string) (string, error) {
 		t.Error("fetchRoom must not be called when cancelled")
 		return "", nil
 	}
-	warmSignal = func(context.Context, string) error {
+	appDeps.WarmSignal = func(context.Context, string) error {
 		t.Error("warmSignal must not be called when cancelled")
 		return nil
 	}
@@ -218,18 +252,18 @@ func TestInstallCmdCancelDoesNotModifyAnything(t *testing.T) {
 
 func TestInstallCmdSkillFetchWarningIsNonFatal(t *testing.T) {
 	statusEnv(t)
-	origChoose, origFetch, origWarm := chooseSetup, fetchRoom, warmSignal
+	origChoose, origFetch, origWarm := appDeps.ChooseSetup, appDeps.FetchRoom, appDeps.WarmSignal
 	t.Cleanup(func() {
-		chooseSetup, fetchRoom, warmSignal = origChoose, origFetch, origWarm
+		appDeps.ChooseSetup, appDeps.FetchRoom, appDeps.WarmSignal = origChoose, origFetch, origWarm
 	})
 
-	chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+	appDeps.ChooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		return initial, false, false, nil
 	}
-	fetchRoom = func(_ context.Context, _ []string, _ string) (string, error) {
+	appDeps.FetchRoom = func(_ context.Context, _ []string, _ string) (string, error) {
 		return "", errors.New("not in a room")
 	}
-	warmSignal = func(context.Context, string) error { return nil }
+	appDeps.WarmSignal = func(context.Context, string) error { return nil }
 
 	var out, errb strings.Builder
 	if code := run([]string{"install"}, &out, &errb); code != 0 {
@@ -247,18 +281,18 @@ func TestInstallCmdPersistsSSH443FromEnv(t *testing.T) {
 	home, _ := statusEnv(t)
 	dataDir := filepath.Join(home, "data")
 
-	origChoose, origFetch, origWarm := chooseSetup, fetchRoom, warmSignal
+	origChoose, origFetch, origWarm := appDeps.ChooseSetup, appDeps.FetchRoom, appDeps.WarmSignal
 	t.Cleanup(func() {
-		chooseSetup, fetchRoom, warmSignal = origChoose, origFetch, origWarm
+		appDeps.ChooseSetup, appDeps.FetchRoom, appDeps.WarmSignal = origChoose, origFetch, origWarm
 	})
 
-	chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+	appDeps.ChooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		return initial, false, false, nil
 	}
-	fetchRoom = func(_ context.Context, _ []string, _ string) (string, error) {
+	appDeps.FetchRoom = func(_ context.Context, _ []string, _ string) (string, error) {
 		return "hazy-gecko-59", nil
 	}
-	warmSignal = func(context.Context, string) error { return nil }
+	appDeps.WarmSignal = func(context.Context, string) error { return nil }
 
 	// 1. TUNN_SSH_443=always persists SSH443=true and reports it in the summary.
 	t.Setenv("TUNN_SSH_443", "always")
@@ -311,5 +345,55 @@ func TestInstallCmdPersistsSSH443FromEnv(t *testing.T) {
 	saved, err = prefs.Load(dataDir)
 	if err != nil || saved.SSH443 {
 		t.Fatalf("saved prefs after auto re-run = %+v, err=%v; want SSH443=false", saved, err)
+	}
+}
+
+func TestShortStateDir(t *testing.T) {
+	short := "/tmp/short"
+	if needShortStateDir("linux", short) {
+		t.Fatalf("needShortStateDir(linux, %q) = true, want false", short)
+	}
+
+	// Boundary: len(filepath.Join(candidate, "daemon.sock")) == 99 vs 100.
+	under := "/tmp/" + strings.Repeat("a", 82)
+	if n := len(filepath.Join(under, "daemon.sock")); n != 99 {
+		t.Fatalf("setup under len = %d, want 99", n)
+	}
+	if needShortStateDir("linux", under) {
+		t.Fatalf("needShortStateDir(linux, len 99) = true, want false")
+	}
+
+	at := "/tmp/" + strings.Repeat("a", 83)
+	if n := len(filepath.Join(at, "daemon.sock")); n != 100 {
+		t.Fatalf("setup at len = %d, want 100", n)
+	}
+	if !needShortStateDir("linux", at) {
+		t.Fatalf("needShortStateDir(linux, len 100) = false, want true")
+	}
+	if !needShortStateDir("windows", at) {
+		t.Fatalf("needShortStateDir(windows, len 100) = false, want true")
+	}
+
+	long := filepath.Join("/tmp", strings.Repeat("x", 120))
+	if !needShortStateDir("windows", long) {
+		t.Fatalf("needShortStateDir(windows, %q) = false, want true", long)
+	}
+
+	var minted string
+	t.Run("shortens_and_cleans_up", func(t *testing.T) {
+		minted = shortStateDir(t, long)
+		if minted == long {
+			t.Fatalf("shortStateDir returned unshortened %q", minted)
+		}
+		if sockLen := len(filepath.Join(minted, "daemon.sock")); sockLen >= 100 {
+			t.Fatalf("shortened daemon.sock path len = %d, want < 100 (%q)", sockLen, minted)
+		}
+		if _, err := os.Stat(minted); err != nil {
+			t.Fatalf("minted dir %q should exist during subtest: %v", minted, err)
+		}
+	})
+
+	if _, err := os.Stat(minted); !os.IsNotExist(err) {
+		t.Fatalf("minted dir %q should be removed after subtest cleanup; os.Stat err = %v", minted, err)
 	}
 }

@@ -5,10 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"encoding/binary"
-	"encoding/hex"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"net"
 	"net/netip"
@@ -21,6 +18,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/e2e/sim/simutil"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
 	"tunn.sh/internal/x/link/linktest"
@@ -493,7 +491,14 @@ func (r *simCentralRelay) Relay(ctx context.Context, req link.RelayReq) (link.Re
 	if err := r.waitSignal(ctx); err != nil {
 		return link.RelayResp{}, err
 	}
-	return r.sim.handlePeerRelaySignal(ctx, req)
+	return r.sim.handlePeerRelaySignal(ctx, req, nil)
+}
+
+func (r *simCentralRelay) RelayStream(ctx context.Context, req link.RelayReq, onOffer func(link.RelayOffer) bool) (link.RelayResp, error) {
+	if err := r.waitSignal(ctx); err != nil {
+		return link.RelayResp{}, err
+	}
+	return r.sim.handlePeerRelaySignal(ctx, req, onOffer)
 }
 
 // ── Peer-Relay Node ─────────────────────────────────────────────────────────
@@ -508,11 +513,14 @@ type simPeerRelay struct {
 // ── Link Simulation Fixture ─────────────────────────────────────────────────
 
 type simOptions struct {
-	seed             int64
-	callerNAT        natlab.NATKind
-	targetNAT        natlab.NATKind
-	directCandidates bool
-	numPeerRelays    int
+	seed               int64
+	callerNAT          natlab.NATKind
+	targetNAT          natlab.NATKind
+	directCandidates   bool
+	numPeerRelays      int
+	enableIPv6         bool
+	v6StatefulFirewall bool
+	splitTunnelSTUN    bool
 
 	directLatency       time.Duration
 	peerRelayLatency    time.Duration
@@ -536,6 +544,7 @@ type simOptions struct {
 	disableRelayFirst     bool
 	disablePeerRelay      bool
 	resumeGraceTTL        time.Duration
+	onStream              func(context.Context, net.Conn)
 }
 
 func defaultSimOptions(seed int64) simOptions {
@@ -565,6 +574,12 @@ func defaultSimOptions(seed int64) simOptions {
 	}
 }
 
+type relaySignalRecord struct {
+	Exclude         []string
+	EligibleEnabled []string
+	NoEligibleRelay bool
+}
+
 type linkSim struct {
 	t      *testing.T
 	opts   simOptions
@@ -587,39 +602,55 @@ type linkSim struct {
 	probeCh     chan struct{}
 	netChangeCh chan link.NetChange
 
-	nextVNI atomic.Uint32
-	logBuf  syncBuffer
+	clients *simutil.ClientPool
 
-	mu              sync.Mutex
-	clientEPs       []*natlab.Endpoint
-	clientPeerImp   map[netip.AddrPort]natlab.Impairment
-	peerToClientImp map[*natlab.Endpoint]natlab.Impairment
-	routes          []link.Route
-	linkStates      []bool
-	reconnects      []link.ReconnectStatus
-	routeNotify     chan struct{}
+	nextVNI atomic.Uint32
+	logBuf  simutil.SyncBuffer
+
+	mu           sync.Mutex
+	targetNAT    natlab.NATKind
+	routes       []link.Route
+	linkStates   []bool
+	reconnects   []link.ReconnectStatus
+	routeNotify  chan struct{}
+	relaySignals []relaySignalRecord
 }
 
 func newLinkSim(t *testing.T, opts simOptions) *linkSim {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 
+	wan := natlab.New(opts.seed)
 	s := &linkSim{
-		t:               t,
-		opts:            opts,
-		ctx:             ctx,
-		cancel:          cancel,
-		wan:             natlab.New(opts.seed),
-		probeCh:         make(chan struct{}, 16),
-		netChangeCh:     make(chan link.NetChange, 16),
-		clientPeerImp:   make(map[netip.AddrPort]natlab.Impairment),
-		peerToClientImp: make(map[*natlab.Endpoint]natlab.Impairment),
-		routeNotify:     make(chan struct{}, 64),
+		t:           t,
+		opts:        opts,
+		ctx:         ctx,
+		cancel:      cancel,
+		wan:         wan,
+		targetNAT:   opts.targetNAT,
+		probeCh:     make(chan struct{}, 16),
+		netChangeCh: make(chan link.NetChange, 16),
+		routeNotify: make(chan struct{}, 64),
 	}
 	s.nextVNI.Store(0x2000)
 
-	s.stunPrimary = s.wan.STUN(netip.AddrFrom4([4]byte{192, 0, 2, 10}))
-	s.stunSecondary = s.wan.STUN(netip.AddrFrom4([4]byte{192, 0, 2, 11}))
+	s.stunPrimary = wan.STUN(netip.AddrFrom4([4]byte{192, 0, 2, 10}))
+	s.stunSecondary = wan.STUN(netip.AddrFrom4([4]byte{192, 0, 2, 11}))
+
+	s.clients = simutil.NewClientPool(wan, simutil.ClientPoolOptions{
+		DefaultLatency:     opts.directLatency,
+		NAT:                opts.callerNAT,
+		EnableIPv6:         opts.enableIPv6,
+		V6StatefulFirewall: opts.v6StatefulFirewall,
+		AddEndpoint: func(name string, kind natlab.NATKind) *natlab.Endpoint {
+			if opts.splitTunnelSTUN {
+				ep := wan.AddSplit(name, kind)
+				ep.ProxyRoute(s.stunSecondary)
+				return ep
+			}
+			return wan.Add(name, kind)
+		},
+	})
 
 	// Target listener with resume enabled and pure byte echo on OnStream.
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
@@ -636,6 +667,9 @@ func newLinkSim(t *testing.T, opts simOptions) *linkSim {
 
 	s.targetEP = s.wan.Add("target", opts.targetNAT)
 	s.targetEP.SetImpairment(natlab.Impairment{Latency: opts.directLatency})
+	if opts.enableIPv6 {
+		s.targetEP.EnableIPv6(opts.v6StatefulFirewall)
+	}
 
 	ln, err := listener.New(listener.Config{
 		HostKey:        priv,
@@ -644,9 +678,13 @@ func newLinkSim(t *testing.T, opts simOptions) *linkSim {
 		DisableExit:    true,
 		ResumeGraceTTL: opts.resumeGraceTTL,
 		ListenUDP:      func(string, string) (net.PacketConn, error) { return s.targetEP, nil },
-		OnStream: func(_ context.Context, c net.Conn) {
+		OnStream: func(sctx context.Context, c net.Conn) {
 			defer c.Close()
 			s.targetLn.AttachResumeOwner(c, "sim-caller")
+			if opts.onStream != nil {
+				opts.onStream(sctx, c)
+				return
+			}
 			_, _ = io.Copy(c, c)
 		},
 		Log: io.Discard,
@@ -684,12 +722,7 @@ func newLinkSim(t *testing.T, opts simOptions) *linkSim {
 			_ = pr.ep.Close()
 		}
 		s.relay.DropActiveConns()
-		s.mu.Lock()
-		eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
-		s.mu.Unlock()
-		for _, ep := range eps {
-			_ = ep.Close()
-		}
+		s.clients.CloseAll()
 	})
 
 	return s
@@ -721,20 +754,7 @@ func (s *linkSim) newPeerRelay(name string) *simPeerRelay {
 }
 
 func (s *linkSim) listenClientUDP(_, _ string) (net.PacketConn, error) {
-	s.mu.Lock()
-	id := len(s.clientEPs) + 1
-	ep := s.wan.Add(fmt.Sprintf("client-%d", id), s.opts.callerNAT)
-	ep.SetImpairment(natlab.Impairment{Latency: s.opts.directLatency})
-	for peer, imp := range s.clientPeerImp {
-		ep.SetPeerImpairment(peer, imp)
-	}
-	clientAddr := ep.PublicAddr()
-	for peerEP, imp := range s.peerToClientImp {
-		peerEP.SetPeerImpairment(clientAddr, imp)
-	}
-	s.clientEPs = append(s.clientEPs, ep)
-	s.mu.Unlock()
-	return ep, nil
+	return s.clients.NewEndpoint("client"), nil
 }
 
 func (s *linkSim) Dial(ctx context.Context) (net.Conn, error) {
@@ -816,32 +836,51 @@ func (s *linkSim) Dial(ctx context.Context) (net.Conn, error) {
 
 func (s *linkSim) handlePunch(ctx context.Context, req link.PunchReq) link.PunchResp {
 	resp := s.targetLn.HandlePunch(ctx, req)
-	if s.opts.directCandidates && s.opts.targetNAT != natlab.Symmetric {
-		resp.Candidates = []link.Candidate{srflxCand(s.targetEP.PublicAddr())}
-	} else {
+	if !s.opts.directCandidates {
 		resp.Candidates = nil
+		return resp
 	}
+	var cands []link.Candidate
+	if s.targetEP.Kind() != natlab.Symmetric {
+		cands = append(cands, simutil.SrflxCand(s.targetEP.PublicAddr()))
+	}
+	if v6 := s.targetEP.V6Addr(); v6.IsValid() {
+		cands = append(cands, simutil.HostCand(v6))
+	}
+	resp.Candidates = cands
 	return resp
 }
 
-func (s *linkSim) handlePeerRelaySignal(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
+func (s *linkSim) handlePeerRelaySignal(ctx context.Context, req link.RelayReq, onOffer func(link.RelayOffer) bool) (resp link.RelayResp, err error) {
 	excluded := make(map[string]bool, len(req.Exclude))
 	for _, raw := range req.Exclude {
 		if n := strings.ToLower(strings.TrimSpace(raw)); n != "" {
 			excluded[n] = true
 		}
 	}
-	var offers []link.RelayOffer
-	targetCands := []link.Candidate{srflxCand(s.targetEP.PublicAddr())}
+	defer func() {
+		var eligible []string
+		for _, pr := range s.peerRelays {
+			if pr.enabled.Load() && !excluded[strings.ToLower(pr.name)] {
+				eligible = append(eligible, pr.name)
+			}
+		}
+		s.recordRelaySignal(req.Exclude, eligible, !resp.OK && resp.Code == link.ErrCodeNoRelay)
+	}()
+	var (
+		offers  []link.RelayOffer
+		emitted int
+	)
+	targetCands := []link.Candidate{simutil.SrflxCand(s.targetEP.PublicAddr())}
 	for _, pr := range s.peerRelays {
 		if !pr.enabled.Load() || excluded[strings.ToLower(pr.name)] {
 			continue
 		}
 		vni := s.nextVNI.Add(1)
-		tokA := randHex(16)
-		tokB := randHex(16)
-		punchTok := randHex(16)
-		prCands := []link.Candidate{srflxCand(pr.ep.PublicAddr())}
+		tokA := simutil.RandHex(16)
+		tokB := simutil.RandHex(16)
+		punchTok := simutil.RandHex(16)
+		prCands := []link.Candidate{simutil.SrflxCand(pr.ep.PublicAddr())}
 
 		armResp, cleanup := pr.ln.HandleRelay(ctx, link.RelayControl{
 			Role:                  "relay",
@@ -870,17 +909,31 @@ func (s *linkSim) handlePeerRelaySignal(ctx context.Context, req link.RelayReq) 
 			}
 			continue
 		}
-		offers = append(offers, link.RelayOffer{
+		off := link.RelayOffer{
 			Name:          pr.name,
 			VNI:           vni,
 			Token:         tokA,
 			PunchToken:    punchTok,
 			TargetHostKey: s.targetKeyLine,
 			Candidates:    prCands,
-		})
+		}
+		if onOffer != nil {
+			emitted++
+			if !onOffer(off) {
+				return link.RelayResp{OK: true}, nil
+			}
+		} else {
+			offers = append(offers, off)
+		}
+	}
+	if onOffer != nil {
+		if emitted == 0 {
+			return link.RelayResp{OK: false, Code: link.ErrCodeNoRelay, Error: "no eligible peer relays"}, nil
+		}
+		return link.RelayResp{OK: true}, nil
 	}
 	if len(offers) == 0 {
-		return link.RelayResp{OK: false, Error: "no eligible peer relays"}, nil
+		return link.RelayResp{OK: false, Code: link.ErrCodeNoRelay, Error: "no eligible peer relays"}, nil
 	}
 	return link.RelayResp{OK: true, Relays: offers}, nil
 }
@@ -890,22 +943,13 @@ func (s *linkSim) handlePeerRelaySignal(ctx context.Context, req link.RelayReq) 
 // SetDirectImpairment applies imp symmetrically between all client sockets and
 // targetEP without affecting peer-relay or STUN flows.
 func (s *linkSim) SetDirectImpairment(imp natlab.Impairment) {
-	s.SetDirectAsymmetricImpairment(imp, imp)
+	s.clients.SetPairImpairment(s.targetEP, imp)
 }
 
 // SetDirectAsymmetricImpairment applies uplink to client->target datagrams and
 // downlink to target->client datagrams.
 func (s *linkSim) SetDirectAsymmetricImpairment(uplink, downlink natlab.Impairment) {
-	peerAddr := s.targetEP.PublicAddr()
-	s.mu.Lock()
-	s.clientPeerImp[peerAddr] = uplink
-	s.peerToClientImp[s.targetEP] = downlink
-	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
-	s.mu.Unlock()
-	for _, cep := range eps {
-		cep.SetPeerImpairment(peerAddr, uplink)
-		s.targetEP.SetPeerImpairment(cep.PublicAddr(), downlink)
-	}
+	s.clients.SetAsymmetricImpairment(s.targetEP, uplink, downlink)
 }
 
 // BlackholeDirect silently drops 100% of direct UDP datagrams between client
@@ -921,22 +965,13 @@ func (s *linkSim) BlackholeDirect(on bool) {
 // SetPeerRelayImpairment applies imp symmetrically between all client sockets
 // and the given peer relay endpoint.
 func (s *linkSim) SetPeerRelayImpairment(pr *simPeerRelay, imp natlab.Impairment) {
-	s.SetPeerRelayAsymmetricImpairment(pr, imp, imp)
+	s.clients.SetPairImpairment(pr.ep, imp)
 }
 
 // SetPeerRelayAsymmetricImpairment applies uplink to client->pr datagrams and
 // downlink to pr->client datagrams.
 func (s *linkSim) SetPeerRelayAsymmetricImpairment(pr *simPeerRelay, uplink, downlink natlab.Impairment) {
-	peerAddr := pr.ep.PublicAddr()
-	s.mu.Lock()
-	s.clientPeerImp[peerAddr] = uplink
-	s.peerToClientImp[pr.ep] = downlink
-	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
-	s.mu.Unlock()
-	for _, cep := range eps {
-		cep.SetPeerImpairment(peerAddr, uplink)
-		pr.ep.SetPeerImpairment(cep.PublicAddr(), downlink)
-	}
+	s.clients.SetAsymmetricImpairment(pr.ep, uplink, downlink)
 }
 
 // BlackholePeerRelay silently drops 100% of datagrams to/from pr.
@@ -944,23 +979,20 @@ func (s *linkSim) BlackholePeerRelay(pr *simPeerRelay, on bool) {
 	pr.ep.Blackhole(on)
 }
 
-// RebindClientSockets roams all active client NAT endpoints to fresh external
-// IPs, preserving per-peer impairments for their new addresses.
-func (s *linkSim) RebindClientSockets() {
+func (s *linkSim) RebindClientSockets()                               { s.clients.RebindSockets() }
+func (s *linkSim) SwitchCallerNAT(kind natlab.NATKind)                { s.clients.SwitchNAT(kind) }
+func (s *linkSim) BlackholeCallerIPv4(on bool)                        { s.clients.BlackholeIPv4(on) }
+func (s *linkSim) BlackholeCallerIPv6(on bool)                        { s.clients.BlackholeIPv6(on) }
+func (s *linkSim) RebindCallerIPv6()                                  { s.clients.RebindIPv6() }
+func (s *linkSim) SetCallerIPv6(enabled bool)                         { s.clients.SetIPv6(enabled) }
+func (s *linkSim) EnableCallerNAT64(p netip.Prefix, k natlab.NATKind) { s.clients.EnableNAT64(p, k) }
+
+// SwitchTargetNAT dynamically transitions targetEP to the given IPv4 NAT kind.
+func (s *linkSim) SwitchTargetNAT(kind natlab.NATKind) {
 	s.mu.Lock()
-	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
-	peerImps := make(map[*natlab.Endpoint]natlab.Impairment, len(s.peerToClientImp))
-	for k, v := range s.peerToClientImp {
-		peerImps[k] = v
-	}
+	s.targetNAT = kind
 	s.mu.Unlock()
-	for _, cep := range eps {
-		cep.Rebind()
-		newAddr := cep.PublicAddr()
-		for peerEP, imp := range peerImps {
-			peerEP.SetPeerImpairment(newAddr, imp)
-		}
-	}
+	s.clients.SwitchPeerNAT(s.targetEP, kind)
 }
 
 // TriggerProbe delivers a Probe signal to dial.Config.Probe.
@@ -980,6 +1012,23 @@ func (s *linkSim) TriggerNetChange(reason link.NetChangeReason, fp string) {
 }
 
 // ── Route & Stats Inspection ────────────────────────────────────────────────
+
+func (s *linkSim) recordRelaySignal(exclude, eligibleEnabled []string, noEligible bool) {
+	rec := relaySignalRecord{
+		Exclude:         slices.Clone(exclude),
+		EligibleEnabled: eligibleEnabled,
+		NoEligibleRelay: noEligible,
+	}
+	s.mu.Lock()
+	s.relaySignals = append(s.relaySignals, rec)
+	s.mu.Unlock()
+}
+
+func (s *linkSim) RelaySignals() []relaySignalRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.relaySignals)
+}
 
 func (s *linkSim) RouteHistory() []link.Route {
 	s.mu.Lock()
@@ -1074,287 +1123,34 @@ func (s *linkSim) WaitForRoute(timeout time.Duration, afterIdx int, wantKinds ..
 	}
 }
 
-func (s *linkSim) ClientStatsTo(dst netip.AddrPort) natlab.FlowStats {
-	s.mu.Lock()
-	clientIPs := make(map[netip.Addr]bool, len(s.clientEPs))
-	for _, ep := range s.clientEPs {
-		clientIPs[ep.PublicAddr().Addr().Unmap()] = true
-	}
-	s.mu.Unlock()
-	var sum natlab.FlowStats
-	for k, v := range s.wan.Stats() {
-		if k.Dst == dst && clientIPs[k.Src.Addr().Unmap()] {
-			sum.DeliveredPackets += v.DeliveredPackets
-			sum.DeliveredBytes += v.DeliveredBytes
-			sum.DroppedPackets += v.DroppedPackets
-			sum.DroppedBytes += v.DroppedBytes
-		}
-	}
-	return sum
-}
-
-// ── Bidirectional Byte-Integrity Framed Stream Driver ───────────────────────
-
-var frameMagic = [4]byte{'T', 'N', 'L', 'K'}
-
-const frameHeaderLen = 4 + 8 + 4 // magic(4) + seq(8) + len(4)
-const frameTrailerLen = 4        // crc32(4)
-
-func encodeFrame(seq uint64, payload []byte) []byte {
-	buf := make([]byte, frameHeaderLen+len(payload)+frameTrailerLen)
-	copy(buf[0:4], frameMagic[:])
-	binary.BigEndian.PutUint64(buf[4:12], seq)
-	binary.BigEndian.PutUint32(buf[12:16], uint32(len(payload)))
-	copy(buf[16:16+len(payload)], payload)
-	sum := crc32.ChecksumIEEE(buf[0 : 16+len(payload)])
-	binary.BigEndian.PutUint32(buf[16+len(payload):], sum)
-	return buf
-}
-
-func makeDeterministicPayload(seq uint64, size int) []byte {
-	b := make([]byte, size)
-	x := seq*6364136223846793005 + 1442695040888963407
-	for i := range b {
-		x ^= x << 13
-		x ^= x >> 7
-		x ^= x << 17
-		b[i] = byte(x)
-	}
-	return b
-}
-
-type streamDriver struct {
-	conn net.Conn
-
-	mu           sync.Mutex
-	nextSendSeq  uint64
-	nextRecvSeq  uint64
-	bytesEchoed  uint64
-	lastAckAt    time.Time
-	integrityErr error
-	ackNotify    chan struct{}
-
-	stopCh   chan struct{}
-	stopOnce sync.Once
-	wg       sync.WaitGroup
-	started  bool
-	writeMu  sync.Mutex
-}
-
-func newStreamDriver(conn net.Conn) *streamDriver {
-	return &streamDriver{
-		conn:      conn,
-		lastAckAt: time.Now(),
-		ackNotify: make(chan struct{}, 64),
-		stopCh:    make(chan struct{}),
-	}
-}
-
-// StartReader starts the continuous reader goroutine that verifies every
-// echoed frame in strict monotonic sequence with zero byte loss, duplication,
-// reordering, or corruption.
-func (d *streamDriver) StartReader() {
-	d.mu.Lock()
-	if d.started {
-		d.mu.Unlock()
-		return
-	}
-	d.started = true
-	d.mu.Unlock()
-
-	d.wg.Add(1)
-	go func() {
-		defer d.wg.Done()
-		hdr := make([]byte, frameHeaderLen)
-		for {
-			if _, err := io.ReadFull(d.conn, hdr); err != nil {
-				return
-			}
-			if !bytes.Equal(hdr[0:4], frameMagic[:]) {
-				d.recordIntegrityErr(fmt.Errorf("frame magic mismatch: got %x want %x", hdr[0:4], frameMagic[:]))
-				return
-			}
-			seq := binary.BigEndian.Uint64(hdr[4:12])
-			plen := binary.BigEndian.Uint32(hdr[12:16])
-			if plen > 1<<20 {
-				d.recordIntegrityErr(fmt.Errorf("frame seq=%d implausible payload len=%d", seq, plen))
-				return
-			}
-			body := make([]byte, int(plen)+frameTrailerLen)
-			if _, err := io.ReadFull(d.conn, body); err != nil {
-				return
-			}
-			payload := body[:plen]
-			gotCRC := binary.BigEndian.Uint32(body[plen:])
-			h := crc32.NewIEEE()
-			_, _ = h.Write(hdr)
-			_, _ = h.Write(payload)
-			if wantCRC := h.Sum32(); gotCRC != wantCRC {
-				d.recordIntegrityErr(fmt.Errorf("frame seq=%d crc32 mismatch: got %08x want %08x", seq, gotCRC, wantCRC))
-				return
-			}
-
-			d.mu.Lock()
-			wantSeq := d.nextRecvSeq
-			if seq != wantSeq {
-				d.mu.Unlock()
-				d.recordIntegrityErr(fmt.Errorf("frame sequence mismatch: got seq=%d want seq=%d (loss/dup/reorder)", seq, wantSeq))
-				return
-			}
-			wantPayload := makeDeterministicPayload(seq, int(plen))
-			if !bytes.Equal(payload, wantPayload) {
-				d.mu.Unlock()
-				d.recordIntegrityErr(fmt.Errorf("frame seq=%d payload byte corruption", seq))
-				return
-			}
-			d.nextRecvSeq++
-			d.bytesEchoed += uint64(frameHeaderLen + int(plen) + frameTrailerLen)
-			d.lastAckAt = time.Now()
-			d.mu.Unlock()
-			select {
-			case d.ackNotify <- struct{}{}:
-			default:
-			}
-		}
-	}()
-}
-
-func (d *streamDriver) recordIntegrityErr(err error) {
-	d.mu.Lock()
-	if d.integrityErr == nil {
-		d.integrityErr = err
-	}
-	d.mu.Unlock()
-	select {
-	case d.ackNotify <- struct{}{}:
-	default:
-	}
-}
-
-func (d *streamDriver) IntegrityErr() error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.integrityErr
-}
-
-func (d *streamDriver) Stats() (sent, acked, bytesEchoed uint64, lastAck time.Time) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.nextSendSeq, d.nextRecvSeq, d.bytesEchoed, d.lastAckAt
-}
-
-// SendFrame writes one integrity-checked frame and returns its sequence number.
-func (d *streamDriver) SendFrame(payloadSize int) (uint64, error) {
-	d.writeMu.Lock()
-	defer d.writeMu.Unlock()
-	d.mu.Lock()
-	seq := d.nextSendSeq
-	d.nextSendSeq++
-	d.mu.Unlock()
-	frame := encodeFrame(seq, makeDeterministicPayload(seq, payloadSize))
-	_, err := d.conn.Write(frame)
-	return seq, err
-}
-
-// WaitAcked waits until at least targetCount frames have been echoed and
-// verified with zero integrity errors.
-func (d *streamDriver) WaitAcked(targetCount uint64, timeout time.Duration) error {
+// WaitForCurrentRoute waits until the most recent route's Kind is one of wantKinds.
+func (s *linkSim) WaitForCurrentRoute(timeout time.Duration, wantKinds ...string) (link.Route, bool) {
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	for {
-		d.mu.Lock()
-		err := d.integrityErr
-		acked := d.nextRecvSeq
-		d.mu.Unlock()
-		if err != nil {
-			return err
+		s.mu.Lock()
+		if len(s.routes) > 0 {
+			cur := s.routes[len(s.routes)-1]
+			if slices.Contains(wantKinds, cur.Kind) {
+				s.mu.Unlock()
+				return cur, true
+			}
 		}
-		if acked >= targetCount {
-			return nil
-		}
+		s.mu.Unlock()
 		select {
-		case <-d.ackNotify:
+		case <-s.routeNotify:
 		case <-deadline.C:
-			d.mu.Lock()
-			sent := d.nextSendSeq
-			acked = d.nextRecvSeq
-			err = d.integrityErr
-			d.mu.Unlock()
-			if err != nil {
-				return err
-			}
-			return fmt.Errorf("timed out after %s waiting for acked>=%d (sent=%d acked=%d)", timeout, targetCount, sent, acked)
+			return link.Route{}, false
 		}
 	}
 }
 
-// StartContinuousWriter continuously writes integrity-checked frames every
-// interval until stop() is called or Write returns an error.
-func (d *streamDriver) StartContinuousWriter(interval time.Duration, payloadSize int) func() {
-	d.StartReader()
-	stop := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-d.stopCh:
-				return
-			case <-ticker.C:
-				if _, err := d.SendFrame(payloadSize); err != nil {
-					return
-				}
-			}
-		}
-	}()
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			close(stop)
-			<-done
-		})
-	}
+func (s *linkSim) ClientStatsTo(dst netip.AddrPort) natlab.FlowStats {
+	return s.clients.StatsTo(dst)
 }
 
-func (d *streamDriver) Close() {
-	d.stopOnce.Do(func() {
-		close(d.stopCh)
-	})
-}
+type streamDriver = simutil.StreamDriver
 
-func (d *streamDriver) WaitReader() {
-	d.wg.Wait()
-}
-
-// ── Shared Helpers ──────────────────────────────────────────────────────────
-
-func srflxCand(ap netip.AddrPort) link.Candidate {
-	return link.Candidate{Type: "srflx", Host: ap.Addr().String(), Port: int(ap.Port())}
-}
-
-func randHex(n int) string {
-	b := make([]byte, n)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
-}
-
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
+func newStreamDriver(conn net.Conn) *streamDriver {
+	return simutil.NewStreamDriver(conn, [4]byte{'T', 'N', 'L', 'K'})
 }

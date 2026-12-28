@@ -3,14 +3,22 @@ package dial
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
+	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/quic-go/quic-go"
 	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/link/internal/geneve"
+	"tunn.sh/internal/x/testing/natlab"
 )
 
 // prTransport is a scripted RelayTransport for the peer-relay race tests: it
@@ -84,53 +92,109 @@ func newPeerRelayRunner(t *testing.T, cfg Config, tr link.RelayTransport) *runne
 	return r
 }
 
+// newSynctestPeerRelayRunner builds a runner wired to an in-memory natlab
+// PacketConn so timing-sensitive race tests can run deterministically inside a
+// testing/synctest bubble with zero real sockets and zero leaked goroutines.
+func newSynctestPeerRelayRunner(t *testing.T, cfg Config, tr link.RelayTransport) (*runner, func()) {
+	t.Helper()
+	w := natlab.New(1)
+	ep := w.Add("caller", natlab.Cone)
+	r := &runner{
+		cfg:         cfg,
+		transport:   tr,
+		port:        "22",
+		upgradeKick: make(chan struct{}, 1),
+		degradeWake: make(chan struct{}, 1),
+	}
+	if r.cfg.Cache == nil {
+		r.cfg.Cache = newMemCacheStore()
+	}
+	b := wireUDP(context.Background(), ep, nil)
+	r.installLocked(b)
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		r.readNonQUIC(b.ctx, b.tr, b.stunCh, b.genevePC, b.geneveBinder, &r.waiter)
+	}()
+	cleanup := func() {
+		r.shutdownUDP()
+		_ = ep.Close()
+		<-readDone
+	}
+	return r, cleanup
+}
+
 // TestRaceFallsToRelayWithoutPeerRelays: a room that offers no in-room relay
 // (the signaling answers !OK) must not spend the peer-relay window — the
 // central relay starts at once (the 1-RTT fast-fail).
 func TestRaceFallsToRelayWithoutPeerRelays(t *testing.T) {
 	t.Parallel()
-	tr := newPRTransport(link.RelayResp{Error: "no peer relay available"}, 0)
-	r := newPeerRelayRunner(t, Config{Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 600 * time.Millisecond}, tr)
-	relayCh := make(chan struct{}, 1)
-	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
+	synctest.Test(t, func(t *testing.T) {
+		tr := newPRTransport(link.RelayResp{Error: "no peer relay available"}, 0)
+		r, shutdown := newSynctestPeerRelayRunner(t, Config{Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 600 * time.Millisecond}, tr)
+		defer shutdown()
+		relayCh := make(chan struct{}, 1)
+		r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
 
-	start := time.Now()
-	go func() { _, _ = r.race(context.Background(), peer{}) }()
-	select {
-	case <-relayCh:
-		if d := time.Since(start); d > 300*time.Millisecond {
-			t.Errorf("relay started after %s; a no-offer room should skip the peer-relay window", d)
+		ctx, cancel := context.WithCancel(t.Context())
+		raceDone := make(chan struct{})
+		start := time.Now()
+		go func() {
+			defer close(raceDone)
+			_, _ = r.race(ctx, peer{})
+		}()
+		defer func() {
+			cancel()
+			<-raceDone
+		}()
+		select {
+		case <-relayCh:
+			if d := time.Since(start); d > 300*time.Millisecond {
+				t.Errorf("relay started after %s; a no-offer room should skip the peer-relay window", d)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("the relay was never started")
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("the relay was never started")
-	}
-	if tr.calls.Load() != 1 {
-		t.Errorf("peer-relay signaling calls = %d, want 1", tr.calls.Load())
-	}
+		if tr.calls.Load() != 1 {
+			t.Errorf("peer-relay signaling calls = %d, want 1", tr.calls.Load())
+		}
+	})
 }
 
 // TestRaceSkipsPeerRelayWhenDisabled: TUNN_PEER_RELAY skips the stage
 // entirely — the signaling never runs.
 func TestRaceSkipsPeerRelayWhenDisabled(t *testing.T) {
 	t.Parallel()
-	tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "r", Token: "t"}}}, 0)
-	r := newPeerRelayRunner(t, Config{Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 600 * time.Millisecond, DisablePeerRelay: true}, tr)
-	relayCh := make(chan struct{}, 1)
-	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
+	synctest.Test(t, func(t *testing.T) {
+		tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "r", Token: "t"}}}, 0)
+		r, shutdown := newSynctestPeerRelayRunner(t, Config{Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 600 * time.Millisecond, DisablePeerRelay: true}, tr)
+		defer shutdown()
+		relayCh := make(chan struct{}, 1)
+		r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
 
-	start := time.Now()
-	go func() { _, _ = r.race(context.Background(), peer{}) }()
-	select {
-	case <-relayCh:
-		if d := time.Since(start); d > 200*time.Millisecond {
-			t.Errorf("relay started after %s; the disabled stage should not wait", d)
+		ctx, cancel := context.WithCancel(t.Context())
+		raceDone := make(chan struct{})
+		start := time.Now()
+		go func() {
+			defer close(raceDone)
+			_, _ = r.race(ctx, peer{})
+		}()
+		defer func() {
+			cancel()
+			<-raceDone
+		}()
+		select {
+		case <-relayCh:
+			if d := time.Since(start); d > 200*time.Millisecond {
+				t.Errorf("relay started after %s; the disabled stage should not wait", d)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("the relay was never started")
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("the relay was never started")
-	}
-	if tr.calls.Load() != 0 {
-		t.Errorf("peer-relay signaling ran with TUNN_PEER_RELAY set (%d calls)", tr.calls.Load())
-	}
+		if tr.calls.Load() != 0 {
+			t.Errorf("peer-relay signaling ran with TUNN_PEER_RELAY set (%d calls)", tr.calls.Load())
+		}
+	})
 }
 
 // TestRaceHoldsWindowWhenRelayOffered: when the signaling names a relay whose
@@ -138,46 +202,70 @@ func TestRaceSkipsPeerRelayWhenDisabled(t *testing.T) {
 // peer-relay window first.
 func TestRaceHoldsWindowWhenRelayOffered(t *testing.T) {
 	t.Parallel()
-	off := link.RelayOffer{
-		Name:          "r1",
-		VNI:           101,
-		Token:         "tok",
-		TargetHostKey: authKeyLine(t, testHostKey(t)),
-		PunchToken:    "punch-tok",
-		Candidates:    []link.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
-	}
-	tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}, 0)
-	r := newPeerRelayRunner(t, Config{Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 400 * time.Millisecond}, tr)
-	relayCh := make(chan struct{}, 1)
-	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
-
-	start := time.Now()
-	go func() { _, _ = r.race(context.Background(), peer{}) }()
-	select {
-	case <-relayCh:
-		if d := time.Since(start); d < 350*time.Millisecond {
-			t.Errorf("relay started after %s; the peer-relay window (~400ms) should elapse first", d)
+	synctest.Test(t, func(t *testing.T) {
+		off := link.RelayOffer{
+			Name:          "r1",
+			VNI:           101,
+			Token:         "tok",
+			TargetHostKey: authKeyLine(t, testHostKey(t)),
+			PunchToken:    "punch-tok",
+			Candidates:    []link.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("the relay was never started")
-	}
+		tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}, 0)
+		r, shutdown := newSynctestPeerRelayRunner(t, Config{Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 400 * time.Millisecond}, tr)
+		defer shutdown()
+		relayCh := make(chan struct{}, 1)
+		r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
+
+		ctx, cancel := context.WithCancel(t.Context())
+		raceDone := make(chan struct{})
+		start := time.Now()
+		go func() {
+			defer close(raceDone)
+			_, _ = r.race(ctx, peer{})
+		}()
+		defer func() {
+			cancel()
+			<-raceDone
+		}()
+		select {
+		case <-relayCh:
+			if d := time.Since(start); d < 350*time.Millisecond {
+				t.Errorf("relay started after %s; the peer-relay window (~400ms) should elapse first", d)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("the relay was never started")
+		}
+	})
 }
 
 // TestRaceDelaysSignalingAnswerStillFalls: when the signaling is slower than the
 // window, the stage gives up and the central relay starts.
 func TestRaceDelaysSignalingAnswerStillFalls(t *testing.T) {
 	t.Parallel()
-	tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "r", Token: "t"}}}, time.Second)
-	r := newPeerRelayRunner(t, Config{Target: "x", HeadStart: 10 * time.Millisecond, PeerRelayWindow: 200 * time.Millisecond}, tr)
-	relayCh := make(chan struct{}, 1)
-	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
+	synctest.Test(t, func(t *testing.T) {
+		tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "r", Token: "t"}}}, time.Second)
+		r, shutdown := newSynctestPeerRelayRunner(t, Config{Target: "x", HeadStart: 10 * time.Millisecond, PeerRelayWindow: 200 * time.Millisecond}, tr)
+		defer shutdown()
+		relayCh := make(chan struct{}, 1)
+		r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
 
-	go func() { _, _ = r.race(context.Background(), peer{}) }()
-	select {
-	case <-relayCh:
-	case <-time.After(2 * time.Second):
-		t.Fatal("the relay was never started")
-	}
+		ctx, cancel := context.WithCancel(t.Context())
+		raceDone := make(chan struct{})
+		go func() {
+			defer close(raceDone)
+			_, _ = r.race(ctx, peer{})
+		}()
+		defer func() {
+			cancel()
+			<-raceDone
+		}()
+		select {
+		case <-relayCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the relay was never started")
+		}
+	})
 }
 
 // TestRunPeerRelayWins: an in-room relay that answers the caller's leg wins the
@@ -263,21 +351,32 @@ func TestRunPeerRelayTop2Racing(t *testing.T) {
 // waits, but the signaling must already be in flight either way.
 func TestRaceSignalsPeerRelayImmediately(t *testing.T) {
 	t.Parallel()
-	tr := newPRTransport(link.RelayResp{Error: "no peer relay available"}, 0)
-	r := newPeerRelayRunner(t, Config{Target: "x", HeadStart: 2 * time.Second, WanWindow: 2 * time.Second}, tr)
-	r.cfg.startRelayFn = func(context.Context, chan<- *winner) {}
+	synctest.Test(t, func(t *testing.T) {
+		tr := newPRTransport(link.RelayResp{Error: "no peer relay available"}, 0)
+		r, shutdown := newSynctestPeerRelayRunner(t, Config{Target: "x", HeadStart: 2 * time.Second, WanWindow: 2 * time.Second}, tr)
+		defer shutdown()
+		r.cfg.startRelayFn = func(context.Context, chan<- *winner) {}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	start := time.Now()
-	go func() { _, _ = r.race(ctx, peer{}) }()
+		ctx, cancel := context.WithCancel(t.Context())
+		raceDone := make(chan struct{})
+		start := time.Now()
+		go func() {
+			defer close(raceDone)
+			_, _ = r.race(ctx, peer{})
+		}()
+		defer func() {
+			cancel()
+			<-raceDone
+		}()
 
-	eventually(t, time.Second, "peer-relay signaling to fire", func() bool {
-		return tr.calls.Load() > 0
+		synctest.Wait()
+		if tr.calls.Load() == 0 {
+			t.Fatal("peer-relay signaling did not fire immediately")
+		}
+		if d := time.Since(start); d > 500*time.Millisecond {
+			t.Errorf("peer-relay signaling fired after %s; want it immediate, before the 2s head start/window", d)
+		}
 	})
-	if d := time.Since(start); d > 500*time.Millisecond {
-		t.Errorf("peer-relay signaling fired after %s; want it immediate, before the 2s head start/window", d)
-	}
 }
 
 // TestPeerRelayTargetTimeoutFastFail pins the per-candidate dial policy: a host
@@ -380,46 +479,59 @@ func TestPeerRelayWarmTicketFailsOverWhenR1TargetUnbound(t *testing.T) {
 	}
 }
 
-// TestResolvePeerRelayGrantsFullWindowAfterSignaling verifies that
-// resolvePeerRelay computes the hold deadline after signaling returns with
-// offers, so holdPeerRelay grants dialPeerRelays the full peerRelayWindow
+// TestPeerRelayStageGrantsFullWindowAfterFirstOffer verifies that in
+// sequential holdWindow mode, peerRelayStage computes the hold deadline after
+// the first eligible streamed offer arrives, granting a full peerRelayWindow
 // rather than peerRelayWindow minus the signaling RTT.
-func TestResolvePeerRelayGrantsFullWindowAfterSignaling(t *testing.T) {
+func TestPeerRelayStageGrantsFullWindowAfterFirstOffer(t *testing.T) {
 	t.Parallel()
-	const (
-		window      = 200 * time.Millisecond
-		signalDelay = 100 * time.Millisecond
-	)
-	r := &runner{cfg: Config{Target: "x", PeerRelayWindow: window, Log: io.Discard}}
-	prCh := make(chan peerRelayResp, 1)
-	go func() {
-		time.Sleep(signalDelay)
-		prCh <- peerRelayResp{
-			resp: link.RelayResp{
-				OK:     true,
-				Relays: []link.RelayOffer{{Name: "r1", VNI: 1, Token: "t"}},
-			},
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			window      = 200 * time.Millisecond
+			signalDelay = 100 * time.Millisecond
+		)
+		r, shutdown := newSynctestPeerRelayRunner(t, Config{Target: "x", PeerRelayWindow: window, Log: io.Discard}, nil)
+		defer shutdown()
+		key := testHostKey(t)
+		stream := &peerRelayStream{
+			offers: make(chan link.RelayOffer, 2),
+			done:   make(chan peerRelayResp, 1),
 		}
-	}()
+		go func() {
+			time.Sleep(signalDelay)
+			stream.offers <- link.RelayOffer{
+				Name:          "r1",
+				VNI:           1,
+				Token:         "t",
+				PunchToken:    "pt",
+				TargetHostKey: authKeyLine(t, key),
+				Candidates:    []link.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
+			}
+			stream.done <- peerRelayResp{resp: link.RelayResp{OK: true}}
+			close(stream.offers)
+		}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	offers, deadline, ok := r.resolvePeerRelay(ctx, prCh, nil, nil)
-	if !ok || len(offers) != 1 {
-		t.Fatalf("resolvePeerRelay = (%d offers, ok=%v), want (1, true)", len(offers), ok)
-	}
-	holdStart := time.Now()
-	r.holdPeerRelay(ctx, deadline)
-	held := time.Since(holdStart)
-	// Without the fix, held would be ~window - signalDelay (~100ms).
-	if held < 170*time.Millisecond {
-		t.Fatalf("holdPeerRelay waited %s after signaling, want full peerRelayWindow (~%s)", held, window)
-	}
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		run := r.newRace()
+		cnt := newCounter()
+		ch := make(chan *winner, 1)
+		start := time.Now()
+		r.peerRelayStage(ctx, stream, nil, window, true, ch, cnt, run)
+		elapsed := time.Since(start)
+		run.abortLosers(nil)
+		cancel()
+		cnt.relayStarted()
+		<-cnt.done
+		// Total elapsed must cover signalDelay (100ms) + full window (200ms).
+		if elapsed < signalDelay+window {
+			t.Fatalf("peerRelayStage returned after %s, want >= %s (signalDelay + full peerRelayWindow)", elapsed, signalDelay+window)
+		}
+	})
 }
 
-func TestExtractPeerRelayOffersPreservesAmpAndFiltersSkipBeforeCap(t *testing.T) {
+func TestPeerRelayOfferGateAndNormalization(t *testing.T) {
 	t.Parallel()
-	r := &runner{cfg: Config{Target: "x", Log: io.Discard}}
 
 	offerNames := func(offs []link.RelayOffer) []string {
 		out := make([]string, len(offs))
@@ -429,25 +541,16 @@ func TestExtractPeerRelayOffersPreservesAmpAndFiltersSkipBeforeCap(t *testing.T)
 		return out
 	}
 
-	t.Run("non-exit-preserves-amp-alongside-two-in-room", func(t *testing.T) {
+	t.Run("preserves-amp-alongside-two-in-room", func(t *testing.T) {
 		t.Parallel()
-		pr := peerRelayResp{
-			resp: link.RelayResp{
-				OK: true,
-				Relays: []link.RelayOffer{
-					{Name: "room-1"},
-					{Name: "room-2"},
-					{Name: "room-3"},
-					{Name: "amp-1", Amp: true},
-					{Name: "amp-2", Amp: true},
-					{Name: "amp-3", Amp: true},
-				},
-			},
-		}
-		got, ok := r.extractPeerRelayOffers(pr, nil)
-		if !ok {
-			t.Fatal("extractPeerRelayOffers returned ok=false, want true")
-		}
+		got := selectPeerRelayOffers([]link.RelayOffer{
+			{Name: "room-1"},
+			{Name: "room-2"},
+			{Name: "room-3"},
+			{Name: "amp-1", Amp: true},
+			{Name: "amp-2", Amp: true},
+			{Name: "amp-3", Amp: true},
+		}, nil)
 		want := []string{"room-1", "room-2", "amp-1", "amp-2"}
 		names := offerNames(got)
 		if strings.Join(names, ",") != strings.Join(want, ",") {
@@ -455,44 +558,43 @@ func TestExtractPeerRelayOffersPreservesAmpAndFiltersSkipBeforeCap(t *testing.T)
 		}
 	})
 
-	t.Run("skip-filtered-before-cap", func(t *testing.T) {
+	t.Run("skip-normalized-and-filtered-before-cap", func(t *testing.T) {
 		t.Parallel()
 		run := &raceRun{
-			skipPeerRelay:  "room-1",
-			skipPeerRelays: map[string]bool{"amp-1": true},
-		}
-		pr := peerRelayResp{
-			resp: link.RelayResp{
-				OK: true,
-				Relays: []link.RelayOffer{
-					{Name: "room-1"},
-					{Name: "room-2"},
-					{Name: "room-3"},
-					{Name: "amp-1", Amp: true},
-					{Name: "amp-2", Amp: true},
-					{Name: "amp-3", Amp: true},
-				},
+			skipPeerRelays: map[string]bool{
+				"  ROOM-1 ": true,
+				"AMP-1":     true,
 			},
 		}
-		got, ok := r.extractPeerRelayOffers(pr, run)
-		if !ok {
-			t.Fatal("extractPeerRelayOffers returned ok=false, want true")
+		var gate peerRelayOfferGate
+		var kept []string
+		for _, off := range []link.RelayOffer{
+			{Name: "room-1"},
+			{Name: "room-2"},
+			{Name: "room-3"},
+			{Name: "amp-1", Amp: true},
+			{Name: "amp-2", Amp: true},
+			{Name: "amp-3", Amp: true},
+		} {
+			if gate.canAccept(off, run, nil) {
+				gate.accept(off)
+				kept = append(kept, off.Name)
+			}
 		}
 		want := []string{"room-2", "room-3", "amp-2", "amp-3"}
-		names := offerNames(got)
-		if strings.Join(names, ",") != strings.Join(want, ",") {
-			t.Fatalf("offers = %v, want %v", names, want)
+		if strings.Join(kept, ",") != strings.Join(want, ",") {
+			t.Fatalf("kept = %v, want %v", kept, want)
 		}
 	})
 
-	t.Run("excludedPeerRelays-sorted-and-sent-in-RelayReq", func(t *testing.T) {
+	t.Run("excludedPeerRelays-normalized-sorted-and-sent-in-RelayReq", func(t *testing.T) {
 		t.Parallel()
 		run := &raceRun{
-			skipPeerRelay: "z-relay",
 			skipPeerRelays: map[string]bool{
-				"a-relay": true,
-				"z-relay": true,
-				"m-relay": true,
+				" A-Relay ": true,
+				"Z-RELAY":   true,
+				"z-relay":   true,
+				"m-relay":   true,
 			},
 		}
 		gotEx := run.excludedPeerRelays()
@@ -503,17 +605,561 @@ func TestExtractPeerRelayOffersPreservesAmpAndFiltersSkipBeforeCap(t *testing.T)
 
 		var gotReq link.RelayReq
 		tr := &stubRelayTransport{
-			RelayFn: func(_ context.Context, req link.RelayReq) (link.RelayResp, error) {
+			RelayStreamFn: func(_ context.Context, req link.RelayReq, _ func(link.RelayOffer) bool) (link.RelayResp, error) {
 				gotReq = req
-				return link.RelayResp{OK: false}, nil
+				return link.RelayResp{OK: false, Code: link.ErrCodeNoRelay}, nil
 			},
 		}
 		rr := &runner{transport: tr, cfg: Config{Log: io.Discard}}
-		out := make(chan peerRelayResp, 1)
-		rr.signalPeerRelay(context.Background(), out, nil, gotEx)
-		<-out
+		stream := rr.startPeerRelayStream(context.Background(), nil, gotEx)
+		for range stream.offers {
+		}
+		<-stream.done
 		if strings.Join(gotReq.Exclude, ",") != strings.Join(wantEx, ",") {
 			t.Fatalf("RelayReq.Exclude = %v, want %v", gotReq.Exclude, wantEx)
+		}
+	})
+}
+
+// TestPeerRelayTrickleImmediateDialAndPerGroupCap verifies that peerRelayStage:
+//  1. Dials each streamed offer immediately upon arrival without waiting for
+//     later slow offers / stream completion.
+//  2. Enforces independent per-group caps (maxPeerRelays in-room AND
+//     maxPeerRelays AMP) incrementally across streamed frames.
+//  3. Reports AMP relay candidate IPs via OnPeerEndpoint as offers arrive.
+//  4. Keeps cnt.done open while the trickle stream is still in flight even if
+//     an earlier in-room offer fails fast.
+func TestPeerRelayTrickleImmediateDialAndPerGroupCap(t *testing.T) {
+	t.Parallel()
+
+	t.Run("dials_first_offer_before_slow_stream_finishes", func(t *testing.T) {
+		t.Parallel()
+		fastRelay := startTestNode(t, testHostKey(t), "tokFast", echoBackend)
+		fastOff := link.RelayOffer{
+			Name:          "room-fast",
+			VNI:           301,
+			Token:         "bindFast",
+			TargetHostKey: fastRelay.HostKeyLine,
+			PunchToken:    "tokFast",
+			Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: fastRelay.Port}},
+		}
+		ampIP := netip.MustParseAddr("198.51.100.42")
+		var (
+			epMu   sync.Mutex
+			seenEP = make(map[netip.Addr]bool)
+		)
+		tr := &stubRelayTransport{
+			RelayStreamFn: func(ctx context.Context, _ link.RelayReq, onOffer func(link.RelayOffer) bool) (link.RelayResp, error) {
+				if !onOffer(fastOff) {
+					return link.RelayResp{OK: true}, nil
+				}
+				// Simulate a slow AMP upstream taking 2s; fastOff must already be
+				// dialed and win long before this returns.
+				select {
+				case <-time.After(2 * time.Second):
+					onOffer(link.RelayOffer{
+						Name:       "amp-slow",
+						Amp:        true,
+						Candidates: []link.Candidate{{Type: "host", Host: ampIP.String(), Port: 41641}},
+					})
+					return link.RelayResp{OK: true}, nil
+				case <-ctx.Done():
+					return link.RelayResp{}, ctx.Err()
+				}
+			},
+		}
+		r := newPeerRelayRunner(t, Config{
+			Target:          "x",
+			PeerRelayWindow: 3 * time.Second,
+			OnPeerEndpoint: func(ip netip.Addr) {
+				epMu.Lock()
+				seenEP[ip] = true
+				epMu.Unlock()
+			},
+		}, tr)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		start := time.Now()
+		w, _, err := r.runRace(ctx, peer{}, raceOpts{
+			allowRelay:     false,
+			allowPeerRelay: true,
+			eagerPeerRelay: true,
+			peerRelayOnly:  true,
+		})
+		elapsed := time.Since(start)
+		if err != nil || w == nil {
+			t.Fatalf("runRace = (%+v, %v), want room-fast winner", w, err)
+		}
+		defer w.rw.Close()
+		if w.kind != "peer-relay" || w.relayName != "room-fast" {
+			t.Fatalf("winner = %+v, want room-fast", w)
+		}
+		if elapsed >= time.Second {
+			t.Fatalf("fast streamed offer took %s; should dial immediately without waiting 2s for stream completion", elapsed)
+		}
+	})
+
+	t.Run("fast_inroom_failure_does_not_close_cnt_before_late_amp_and_enforces_caps", func(t *testing.T) {
+		t.Parallel()
+		key := testHostKey(t)
+		hk := authKeyLine(t, key)
+		ampNode := startTestNode(t, key, "tokAmp2", echoBackend)
+		ampIP := netip.MustParseAddr("203.0.113.77")
+
+		var (
+			epMu     sync.Mutex
+			seenEP   = make(map[netip.Addr]bool)
+			dialMu   sync.Mutex
+			dialVNIs []uint32
+		)
+		tr := &stubRelayTransport{
+			RelayStreamFn: func(ctx context.Context, _ link.RelayReq, onOffer func(link.RelayOffer) bool) (link.RelayResp, error) {
+				// Frame 1: 3 in-room offers arrive immediately (cap = 2, so room-3 is dropped).
+				for i, vni := range []uint32{501, 502, 503} {
+					if !onOffer(link.RelayOffer{
+						Name:          "room-" + string(rune('1'+i)),
+						VNI:           vni,
+						Token:         "bind",
+						TargetHostKey: hk,
+						PunchToken:    "tok",
+						Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: 9}},
+					}) {
+						return link.RelayResp{OK: true}, nil
+					}
+				}
+				// Wait so room-1 and room-2 fail fast BEFORE AMP offers arrive.
+				select {
+				case <-time.After(180 * time.Millisecond):
+				case <-ctx.Done():
+					return link.RelayResp{}, ctx.Err()
+				}
+				// Frame 2: 3 AMP offers arrive late (cap = 2, amp-1 fails, amp-2 succeeds, amp-3 dropped).
+				onOffer(link.RelayOffer{
+					Name:          "amp-1",
+					Amp:           true,
+					VNI:           601,
+					Token:         "bind",
+					TargetHostKey: hk,
+					PunchToken:    "tok",
+					Candidates:    []link.Candidate{{Type: "host", Host: ampIP.String(), Port: 41641}},
+				})
+				onOffer(link.RelayOffer{
+					Name:          "amp-2",
+					Amp:           true,
+					VNI:           602,
+					Token:         "bind",
+					TargetHostKey: ampNode.HostKeyLine,
+					PunchToken:    "tokAmp2",
+					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: ampNode.Port}},
+				})
+				onOffer(link.RelayOffer{
+					Name:          "amp-3",
+					Amp:           true,
+					VNI:           603,
+					Token:         "bind",
+					TargetHostKey: ampNode.HostKeyLine,
+					PunchToken:    "tokAmp2",
+					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: ampNode.Port}},
+				})
+				return link.RelayResp{OK: true}, nil
+			},
+		}
+		r := newPeerRelayRunner(t, Config{
+			Target:          "x",
+			PeerRelayWindow: 60 * time.Millisecond, // shorter than 180ms AMP delay!
+			OnPeerEndpoint: func(ip netip.Addr) {
+				epMu.Lock()
+				seenEP[ip] = true
+				epMu.Unlock()
+			},
+		}, tr)
+		r.dialFn = func(ctx context.Context, addr net.Addr, tlsx *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+			ga, ok := addr.(geneve.Addr)
+			if !ok {
+				return nil, errors.New("unexpected non-geneve addr")
+			}
+			dialMu.Lock()
+			dialVNIs = append(dialVNIs, ga.VNI)
+			dialMu.Unlock()
+			if ga.VNI != 602 {
+				return nil, errors.New("fast fail")
+			}
+			return r.udpTransport.dialQUIC(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: ampNode.Port}, tlsx, qc, false)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		w, _, err := r.runRace(ctx, peer{}, raceOpts{
+			allowRelay:     false,
+			allowPeerRelay: true,
+			eagerPeerRelay: true,
+			peerRelayOnly:  true,
+			// peerRelaySignalTimeout: 0 -> follows ctx, not 60ms PeerRelayWindow!
+		})
+		if err != nil || w == nil {
+			t.Fatalf("runRace failed prematurely before late AMP offer arrived: w=%+v err=%v", w, err)
+		}
+		defer w.rw.Close()
+		if w.kind != "peer-relay" || !w.amp || w.relayName != "amp-2" {
+			t.Fatalf("winner = %+v, want amp-2", w)
+		}
+		epMu.Lock()
+		hasAmpIP := seenEP[ampIP]
+		epMu.Unlock()
+		if !hasAmpIP {
+			t.Fatalf("OnPeerEndpoint did not receive streamed AMP offer IP %v", ampIP)
+		}
+		dialMu.Lock()
+		defer dialMu.Unlock()
+		for _, vni := range dialVNIs {
+			if vni == 503 || vni == 603 {
+				t.Fatalf("capped offer VNI %d was dialed (dialVNIs=%v)", vni, dialVNIs)
+			}
+		}
+	})
+}
+
+func TestPeerRelayUnbindGuardRefcounting(t *testing.T) {
+	t.Parallel()
+	const vni = uint32(0x112233)
+	const tok = "tok-guard"
+
+	t.Run("sibling_timeout_does_not_unbind_inflight_sibling", func(t *testing.T) {
+		t.Parallel()
+		var unbinds atomic.Int32
+		g := newPeerRelayUnbindGuard(nil, vni, tok)
+		g.sendFn = func(_ peerRelayUnbindTarget, gotVNI uint32, gotTok string) {
+			if gotVNI != vni || gotTok != tok {
+				t.Errorf("unbind = (%x, %q), want (%x, %q)", gotVNI, gotTok, vni, tok)
+			}
+			unbinds.Add(1)
+		}
+		g.addAttempt()  // cand1
+		g.addAttempt()  // cand2
+		g.doneAttempt() // launchPeerRelay sentinel released
+
+		ap1 := netip.MustParseAddrPort("127.0.0.1:41001")
+		ap2 := netip.MustParseAddrPort("127.0.0.1:41002")
+		g.recordBound(nil, net.UDPAddrFromAddrPort(ap1), ap1)
+		g.recordBound(nil, net.UDPAddrFromAddrPort(ap2), ap2)
+
+		// cand1 times out while cand2 is still in flight -> must NOT unbind.
+		g.doneAttempt()
+		if got := unbinds.Load(); got != 0 {
+			t.Fatalf("unbinds after cand1 timeout = %d, want 0", got)
+		}
+
+		// cand2 succeeds and acquires ownership, then exits probePeerRelay.
+		releaseCand2 := g.acquireOwner()
+		g.doneAttempt()
+		if got := unbinds.Load(); got != 0 {
+			t.Fatalf("unbinds while cand2 winner alive = %d, want 0", got)
+		}
+
+		// Winner closes -> unbind fires once for each bound target (and double-close is idempotent).
+		releaseCand2()
+		releaseCand2()
+		if got := unbinds.Load(); got != 2 {
+			t.Fatalf("unbinds after winner close = %d, want 2 (1 per bound target)", got)
+		}
+	})
+
+	t.Run("lossy_fallback_superseded_by_clean_sibling", func(t *testing.T) {
+		t.Parallel()
+		var unbinds atomic.Int32
+		g := newPeerRelayUnbindGuard(nil, vni, tok)
+		g.sendFn = func(_ peerRelayUnbindTarget, _ uint32, _ string) { unbinds.Add(1) }
+		g.addAttempt()  // cand1 (lossy)
+		g.addAttempt()  // cand2 (clean)
+		g.doneAttempt() // sentinel
+
+		ap := netip.MustParseAddrPort("127.0.0.1:41003")
+		g.recordBound(nil, net.UDPAddrFromAddrPort(ap), ap)
+
+		// cand1 completes as lossyFallback -> owners=1.
+		releaseLossy := g.acquireOwner()
+		g.doneAttempt()
+		if got := unbinds.Load(); got != 0 {
+			t.Fatalf("unbinds after lossy fallback = %d, want 0", got)
+		}
+
+		// cand2 completes cleanly -> owners=2; claimWinner closes lossyFallback -> owners=1.
+		releaseClean := g.acquireOwner()
+		releaseLossy()
+		g.doneAttempt()
+		if got := unbinds.Load(); got != 0 {
+			t.Fatalf("unbinds after superseding lossy fallback = %d, want 0", got)
+		}
+
+		// Clean winner closes -> owners=0, inFlight=0 -> unbind fires once.
+		releaseClean()
+		if got := unbinds.Load(); got != 1 {
+			t.Fatalf("unbinds after clean winner close = %d, want 1", got)
+		}
+	})
+}
+
+type mockGeneveRelayCand struct {
+	pc      *net.UDPConn
+	port    int
+	unbinds chan string
+	bound   chan struct{}
+}
+
+// startMockGeneveRelayCand starts a loopback UDP socket speaking the Geneve
+// control handshake (BindReq -> BindChallenge -> BindAnswer -> BindAck) and
+// recording any GeneveUnbind packets. If targetPort > 0, it strips/adds the
+// 8-byte Geneve header to forward GeneveProtoQUIC traffic to 127.0.0.1:targetPort.
+func startMockGeneveRelayCand(t *testing.T, vni uint32, targetPort int) *mockGeneveRelayCand {
+	t.Helper()
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+
+	var targetConn *net.UDPConn
+	if targetPort > 0 {
+		targetConn, err = net.DialUDP("udp", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: targetPort})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = targetConn.Close() })
+	}
+
+	m := &mockGeneveRelayCand{
+		pc:      pc,
+		port:    pc.LocalAddr().(*net.UDPAddr).Port,
+		unbinds: make(chan string, 16),
+		bound:   make(chan struct{}),
+	}
+
+	var (
+		callerMu   sync.RWMutex
+		callerAddr *net.UDPAddr
+		boundOnce  sync.Once
+		fixedNonce [link.GeneveNonceLen]byte
+	)
+	copy(fixedNonce[:], []byte("0123456789abcdef"))
+
+	if targetConn != nil {
+		go func() {
+			buf := make([]byte, 4096)
+			for {
+				n, err := targetConn.Read(buf)
+				if err != nil {
+					return
+				}
+				callerMu.RLock()
+				dst := callerAddr
+				callerMu.RUnlock()
+				if dst == nil {
+					continue
+				}
+				pkt := make([]byte, link.GeneveHeaderLen+n)
+				link.WriteGeneveHeader(pkt[:link.GeneveHeaderLen], link.GeneveProtoQUIC, vni)
+				copy(pkt[link.GeneveHeaderLen:], buf[:n])
+				_, _ = pc.WriteToUDP(pkt, dst)
+			}
+		}()
+	}
+
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, from, err := pc.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			proto, pktVNI, ok := link.ParseGeneveHeader(buf[:n])
+			if !ok || pktVNI != vni {
+				continue
+			}
+			payload := buf[link.GeneveHeaderLen:n]
+			switch proto {
+			case link.GeneveProtoControl:
+				if len(payload) == 0 {
+					continue
+				}
+				switch payload[0] {
+				case link.GeneveBindReq:
+					if chal := link.EncodeGeneveBindChallenge(vni, fixedNonce); chal != nil {
+						_, _ = pc.WriteToUDP(chal, from)
+					}
+				case link.GeneveBindAnswer:
+					if _, _, ok := link.DecodeGeneveBindAnswer(payload); ok {
+						callerMu.Lock()
+						callerAddr = from
+						callerMu.Unlock()
+						if ack := link.EncodeGeneveBindAck(vni); ack != nil {
+							_, _ = pc.WriteToUDP(ack, from)
+						}
+						boundOnce.Do(func() { close(m.bound) })
+					}
+				case link.GeneveUnbind:
+					if tok, ok := link.DecodeGeneveUnbind(payload); ok {
+						select {
+						case m.unbinds <- tok:
+						default:
+						}
+					}
+				}
+			case link.GeneveProtoQUIC:
+				if targetConn != nil {
+					callerMu.Lock()
+					callerAddr = from
+					callerMu.Unlock()
+					_, _ = targetConn.Write(payload)
+				}
+			}
+		}
+	}()
+
+	return m
+}
+
+func TestPeerRelayMultiCandidateSharedVNIDoesNotSelfUnbind(t *testing.T) {
+	t.Parallel()
+
+	t.Run("winning_candidate_cancels_sibling_without_unbinding_until_close", func(t *testing.T) {
+		t.Parallel()
+		const vni = uint32(0x223344)
+		const bindTok = "tok-shared-win"
+
+		key := testHostKey(t)
+		node := startTestNode(t, key, "punch-shared", echoBackend)
+
+		// Both candidates belong to the SAME RelayOffer (same VNI & Token).
+		// candWin binds and forwards QUIC to node; candLose binds and stalls QUIC,
+		// so candLose is canceled when candWin wins the race.
+		candWin := startMockGeneveRelayCand(t, vni, node.Port)
+		candLose := startMockGeneveRelayCand(t, vni, 0)
+
+		tr := newPRTransport(link.RelayResp{
+			OK: true,
+			Relays: []link.RelayOffer{{
+				Name:          "relay-multi",
+				VNI:           vni,
+				Token:         bindTok,
+				TargetHostKey: node.HostKeyLine,
+				PunchToken:    "punch-shared",
+				Candidates: []link.Candidate{
+					{Type: "host", Host: "127.0.0.1", Port: candWin.port},
+					{Type: "host", Host: "127.0.0.1", Port: candLose.port},
+				},
+			}},
+		}, 0)
+		r := newPeerRelayRunner(t, Config{Target: "x"}, tr)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		w, _, err := r.runRace(ctx, peer{}, raceOpts{
+			allowRelay:     false,
+			allowPeerRelay: true,
+			eagerPeerRelay: true,
+			peerRelayOnly:  true,
+		})
+		if err != nil || w == nil {
+			t.Fatalf("runRace: w=%+v err=%v", w, err)
+		}
+
+		// Wait briefly for canceled sibling goroutine to fully unwind, and confirm
+		// neither candidate received GeneveUnbind while the winning connection is alive.
+		select {
+		case tok := <-candWin.unbinds:
+			_ = w.rw.Close()
+			t.Fatalf("candWin received premature GeneveUnbind(%q) while winner alive", tok)
+		case tok := <-candLose.unbinds:
+			_ = w.rw.Close()
+			t.Fatalf("candLose received premature GeneveUnbind(%q) while sibling winner alive", tok)
+		case <-time.After(150 * time.Millisecond):
+		}
+
+		// Confirm traffic still works on the winning connection.
+		if _, err := w.rw.Write([]byte("ping")); err != nil {
+			_ = w.rw.Close()
+			t.Fatalf("write on winner: %v", err)
+		}
+		reply := make([]byte, 4)
+		if _, err := io.ReadFull(w.rw, reply); err != nil || string(reply) != "ping" {
+			_ = w.rw.Close()
+			t.Fatalf("read on winner = (%q, %v), want (ping, nil)", string(reply), err)
+		}
+
+		// Closing the winning connection must now emit GeneveUnbind.
+		_ = w.rw.Close()
+		select {
+		case tok := <-candWin.unbinds:
+			if tok != bindTok {
+				t.Fatalf("candWin GeneveUnbind token = %q, want %q", tok, bindTok)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for GeneveUnbind on candWin after winner close")
+		}
+	})
+
+	t.Run("losing_offer_unbinds_once_all_candidates_exit", func(t *testing.T) {
+		t.Parallel()
+		const vni = uint32(0x334455)
+		const bindTok = "tok-shared-lose"
+
+		key := testHostKey(t)
+		node := startTestNode(t, key, "punch-lose", echoBackend)
+
+		// Both candidates of the losing offer bind, then stall QUIC.
+		cand1 := startMockGeneveRelayCand(t, vni, 0)
+		cand2 := startMockGeneveRelayCand(t, vni, 0)
+
+		tr := newPRTransport(link.RelayResp{
+			OK: true,
+			Relays: []link.RelayOffer{{
+				Name:          "relay-lose",
+				VNI:           vni,
+				Token:         bindTok,
+				TargetHostKey: node.HostKeyLine,
+				PunchToken:    "punch-lose",
+				Candidates: []link.Candidate{
+					{Type: "host", Host: "127.0.0.1", Port: cand1.port},
+					{Type: "host", Host: "127.0.0.1", Port: cand2.port},
+				},
+			}},
+		}, 0)
+		r := newPeerRelayRunner(t, Config{Target: "x"}, tr)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		raceDone := make(chan struct{})
+		go func() {
+			defer close(raceDone)
+			_, _, _ = r.runRace(ctx, peer{}, raceOpts{
+				allowRelay:     false,
+				allowPeerRelay: true,
+				eagerPeerRelay: true,
+				peerRelayOnly:  true,
+			})
+		}()
+
+		// Wait for both candidates to finish Geneve bind, then cancel the race.
+		for _, ch := range []chan struct{}{cand1.bound, cand2.bound} {
+			select {
+			case <-ch:
+			case <-time.After(2 * time.Second):
+				cancel()
+				t.Fatal("timed out waiting for losing offer candidate to bind")
+			}
+		}
+		cancel()
+		<-raceDone
+
+		for i, ch := range []chan string{cand1.unbinds, cand2.unbinds} {
+			select {
+			case tok := <-ch:
+				if tok != bindTok {
+					t.Fatalf("cand%d GeneveUnbind token = %q, want %q", i+1, tok, bindTok)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for GeneveUnbind on losing cand%d after all candidates exited", i+1)
+			}
 		}
 	})
 }

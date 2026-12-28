@@ -98,6 +98,14 @@ func (f *fakeTunClient) DialExit(ctx context.Context, node exit.ExitNode) (exit.
 	return exit.DialResult{}, errors.New("unused")
 }
 
+func (f *fakeTunClient) ExitClientConfig(logw io.Writer, onStatusChange func(exit.ExitNode, exit.Status)) exit.ClientConfig {
+	return exit.ClientConfig{
+		Dial:           f.DialExit,
+		OnStatusChange: onStatusChange,
+		Log:            logw,
+	}
+}
+
 func (f *fakeTunClient) SetNodes(nodes []tnet.Node) {
 	if f.setNodesFn != nil {
 		f.setNodesFn(nodes)
@@ -165,7 +173,7 @@ func TestTunAPILifecycle(t *testing.T) {
 	_, hostKey2 := testKeyPEM(t)
 	nodes1 := `[{"name":"tokyo-vps","host_key":"` + hostKey1 + `"},{"name":"blocked","host_key":"` + hostKey1 + `"}]`
 
-	start := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "tunn", key, hostKey1, nodes1, "", "bypass:86", "1.1.1.1:53"))
+	start := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", key, hostKey1, nodes1, "", "bypass:86", "1.1.1.1:53"))
 	id, _ := start["id"].(string)
 	if !strings.HasPrefix(id, "tun-") {
 		t.Fatalf("tunStart reply = %v, want id with tun- prefix", start)
@@ -335,7 +343,7 @@ func TestTunStartWithExitNode(t *testing.T) {
 	beforeCount := len(tunInstances)
 	tunMu.Unlock()
 
-	failReply := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "tunn", key, "", nodes, "blocked", "all", ""))
+	failReply := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", key, "", nodes, "blocked", "all", ""))
 	if failReply["error"] == nil {
 		t.Fatalf("tunStart(blocked exit) = %v, want error", failReply)
 	}
@@ -350,7 +358,7 @@ func TestTunStartWithExitNode(t *testing.T) {
 	}
 
 	// Successful initial exit selection returns handle + node + status.
-	okReply := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "tunn", key, "", nodes, "tokyo-vps", "all", ""))
+	okReply := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", key, "", nodes, "tokyo-vps", "all", ""))
 	id, _ := okReply["id"].(string)
 	if !strings.HasPrefix(id, "tun-") || okReply["node"] != "tokyo-vps" || okReply["status"] != "direct-wan" {
 		t.Fatalf("tunStart(tokyo-vps) = %v, want id/node/status", okReply)
@@ -369,16 +377,16 @@ func TestTunStartBadInputs(t *testing.T) {
 	)
 	key, _ := testKeyPEM(t)
 
-	if got := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "tunn", "not-a-key", "", "", "", "", "")); got["error"] == nil {
+	if got := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "not-a-key", "", "", "", "", "")); got["error"] == nil {
 		t.Fatalf("tunStart(bad key) = %v, want error", got)
 	}
-	if got := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "tunn", key, "", "{bad", "", "", "")); got["error"] == nil {
+	if got := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", key, "", "{bad", "", "", "")); got["error"] == nil {
 		t.Fatalf("tunStart(bad nodes) = %v, want error", got)
 	}
-	if got := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "tunn", key, "", "[]", "", "bad:policy", "")); got["error"] == nil {
+	if got := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", key, "", "[]", "", "bad:policy", "")); got["error"] == nil {
 		t.Fatalf("tunStart(bad policy) = %v, want error", got)
 	}
-	if got := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "tunn", key, "", "[]", "", "all", "")); got["error"] == nil {
+	if got := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", key, "", "[]", "", "all", "")); got["error"] == nil {
 		t.Fatalf("tunStart(openTUNFromFD err) = %v, want error", got)
 	}
 }
@@ -407,7 +415,7 @@ func TestTunStartClosesOwnedFDOnValidationError(t *testing.T) {
 
 	// Pass fds[0] to tunStart with an invalid private key; tunStart must close
 	// fds[0] unconditionally on error so callers never leak it.
-	if got := decodeReply(t, tunStart(fds[0], 1360, "127.0.0.1:2222", "tunn", "not-a-key", "", "", "", "", "")); got["error"] == nil {
+	if got := decodeReply(t, tunStart(fds[0], 1360, "127.0.0.1:2222", "not-a-key", "", "", "", "", "")); got["error"] == nil {
 		t.Fatalf("tunStart(bad key) = %v, want error", got)
 	}
 	if !slices.Contains(closed, fds[0]) {
@@ -426,7 +434,7 @@ func TestTunProtectCallbackDispatchOrder(t *testing.T) {
 	)
 
 	key, _ := testKeyPEM(t)
-	reply := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "tunn", key, "", "[]", "", "all", ""))
+	reply := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", key, "", "[]", "", "all", ""))
 	id, _ := reply["id"].(string)
 	if id == "" {
 		t.Fatalf("tunStart failed: %v", reply)
@@ -496,7 +504,7 @@ func TestTunAPIDebugLogging(t *testing.T) {
 	key, hostKey := testKeyPEM(t)
 	nodes := `[{"name":"tokyo-vps","host_key":"` + hostKey + `"},{"name":"blocked","host_key":"` + hostKey + `"}]`
 
-	reply := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "tunn", key, "", nodes, "", "bypass:86", ""))
+	reply := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", key, "", nodes, "", "bypass:86", ""))
 	id, _ := reply["id"].(string)
 	if id == "" {
 		t.Fatalf("tunStart failed: %v", reply)
@@ -570,6 +578,14 @@ func (b *blockingTunClient) DialContext(ctx context.Context, _, _ string) (net.C
 	return nil, dctx.Err()
 }
 
+func (b *blockingTunClient) ExitClientConfig(logw io.Writer, onStatusChange func(exit.ExitNode, exit.Status)) exit.ClientConfig {
+	return exit.ClientConfig{
+		Dial:           b.DialExit,
+		OnStatusChange: onStatusChange,
+		Log:            logw,
+	}
+}
+
 func (b *blockingTunClient) DialExit(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
 	return exit.DialResult{Session: stubExitSession{}, PathKind: "direct-wan"}, nil
 }
@@ -617,7 +633,7 @@ func TestTunSetDefaultInterfaceDoesNotStallBehindInFlightNodeDial(t *testing.T) 
 	key, hostKey := testKeyPEM(t)
 	nodes := `[{"name":"tokyo-vps","host_key":"` + hostKey + `"},{"name":"laptop","host_key":"` + hostKey + `"}]`
 
-	start := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "tunn", key, "", nodes, "tokyo-vps", "all", ""))
+	start := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", key, "", nodes, "tokyo-vps", "all", ""))
 	id, _ := start["id"].(string)
 	if id == "" {
 		t.Fatalf("tunStart failed: %v", start)
@@ -865,7 +881,7 @@ func TestTunSessionDialNodePort22VsDirectTCPIP(t *testing.T) {
 	key, hostKey := testKeyPEM(t)
 	nodes := `[{"name":"workstation-a","host_key":"` + hostKey + `"}]`
 
-	start := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "tunn", key, "", nodes, "", "all", ""))
+	start := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", key, "", nodes, "", "all", ""))
 	id, _ := start["id"].(string)
 	if id == "" {
 		t.Fatalf("tunStart failed: %v", start)
@@ -951,7 +967,7 @@ func TestTunStatusCallbackAndStop(t *testing.T) {
 	key, hostKey := testKeyPEM(t)
 	nodes := `[{"name":"exit-1","host_key":"` + hostKey + `"},{"name":"relay-node","host_key":"` + hostKey + `"}]`
 
-	start := decodeReply(t, tunStart(11, 1360, "127.0.0.1:2222", "tunn", key, "", nodes, "exit-1", "all", ""))
+	start := decodeReply(t, tunStart(11, 1360, "127.0.0.1:2222", key, "", nodes, "exit-1", "all", ""))
 	id, _ := start["id"].(string)
 	if id == "" {
 		t.Fatalf("tunStart failed: %v", start)
@@ -1002,5 +1018,158 @@ func TestTunStatusCallbackAndStop(t *testing.T) {
 	}
 	if got = takeCalls(); len(got) != 0 {
 		t.Fatalf("after tunStop calls = %+v, want none", got)
+	}
+}
+
+func TestTunStartStatusCallbackSeesRegisteredInstance(t *testing.T) {
+	installTunTestSeams(t,
+		func(fd, mtu int) (wgtun.Device, error) {
+			return newMockTUNDevice(mtu), nil
+		},
+		func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
+			if node.Name == "blocked" {
+				return exit.DialResult{}, exit.ErrUDPBlocked
+			}
+			return exit.DialResult{
+				Session:  stubExitSession{},
+				PathKind: "direct-wan",
+			}, nil
+		},
+	)
+
+	key, hostKey := testKeyPEM(t)
+	nodes := `[{"name":"exit-1","host_key":"` + hostKey + `"},{"name":"blocked","host_key":"` + hostKey + `"}]`
+
+	// 1. Successful start with non-empty exitNode: synchronous tunStatus(id) inside
+	//    the status callback must see the registered instance (no unknown tun instance).
+	var (
+		mu             sync.Mutex
+		callbackCount  int
+		statusInCB     map[string]any
+		registeredInCB bool
+	)
+	setTunStatusCallback(func(id, node, status string) {
+		st := decodeReply(t, tunStatus(id))
+		reg := lookupTUN(id) != nil
+		mu.Lock()
+		callbackCount++
+		statusInCB = st
+		registeredInCB = reg
+		mu.Unlock()
+	})
+
+	start := decodeReply(t, tunStart(12, 1360, "127.0.0.1:2222", key, "", nodes, "exit-1", "bypass:86", ""))
+	id, _ := start["id"].(string)
+	if id == "" {
+		t.Fatalf("tunStart failed: %v", start)
+	}
+	t.Cleanup(func() { _ = tunStop(id) })
+
+	mu.Lock()
+	gotCount := callbackCount
+	gotStatus := statusInCB
+	gotRegistered := registeredInCB
+	mu.Unlock()
+	if gotCount != 1 {
+		t.Fatalf("callbackCount = %d, want 1", gotCount)
+	}
+	if !gotRegistered {
+		t.Fatal("lookupTUN(id) returned nil inside tunStart status callback")
+	}
+	if gotStatus["ok"] != true || gotStatus["node"] != "exit-1" || gotStatus["status"] != "direct-wan" || gotStatus["policy"] != "bypass:86" {
+		t.Fatalf("tunStatus(id) inside tunStart callback = %v, want ok:true node:exit-1 status:direct-wan policy:bypass:86", gotStatus)
+	}
+
+	// 2. Failed start (initial exit dial fails): status callback must NOT fire.
+	var failCallbackCount atomic.Int32
+	setTunStatusCallback(func(id, node, status string) {
+		failCallbackCount.Add(1)
+	})
+	failRep := decodeReply(t, tunStart(13, 1360, "127.0.0.1:2222", key, "", nodes, "blocked", "all", ""))
+	if failRep["error"] == nil {
+		t.Fatalf("tunStart(blocked) = %v, want error", failRep)
+	}
+	if got := failCallbackCount.Load(); got != 0 {
+		t.Fatalf("status callback fired %d times on failed tunStart, want 0", got)
+	}
+
+	// 3. Re-entrant tunStop(id) inside tunStart status callback must succeed without deadlock.
+	var stopReplyInCB map[string]any
+	setTunStatusCallback(func(cbID, node, status string) {
+		stopReplyInCB = decodeReply(t, tunStop(cbID))
+	})
+	stopStart := decodeReply(t, tunStart(14, 1360, "127.0.0.1:2222", key, "", nodes, "exit-1", "all", ""))
+	stopID, _ := stopStart["id"].(string)
+	if stopID == "" {
+		t.Fatalf("tunStart (re-entrant stop) failed: %v", stopStart)
+	}
+	if stopReplyInCB["ok"] != true {
+		t.Fatalf("tunStop(id) inside tunStart callback = %v, want ok:true", stopReplyInCB)
+	}
+	if lookupTUN(stopID) != nil {
+		t.Fatalf("instance %s still registered after re-entrant tunStop", stopID)
+	}
+}
+
+func TestTunNotifyNetworkChange(t *testing.T) {
+	// Unknown handle returns error JSON.
+	if got := decodeReply(t, tunNotifyNetworkChange("tun-missing")); got["error"] == nil {
+		t.Fatalf("tunNotifyNetworkChange(missing) = %v, want error", got)
+	}
+
+	bc := newBlockingTunClient()
+	origOpen := openTUNFromFD
+	origCloseFD := closeOwnedTUNFD
+	origOpenClient := tunOpenClient
+	openTUNFromFD = func(fd, mtu int) (wgtun.Device, error) { return newMockTUNDevice(mtu), nil }
+	closeOwnedTUNFD = func(int) {}
+	tunOpenClient = func(tnet.Config) (tunsession.Client, error) { return bc, nil }
+	t.Cleanup(func() {
+		openTUNFromFD = origOpen
+		closeOwnedTUNFD = origCloseFD
+		tunOpenClient = origOpenClient
+		setTunProtectCallback(nil)
+		setTunStatusCallback(nil)
+	})
+
+	key, hostKey := testKeyPEM(t)
+	nodes := `[{"name":"tokyo-vps","host_key":"` + hostKey + `"},{"name":"laptop","host_key":"` + hostKey + `"}]`
+
+	start := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", key, "", nodes, "tokyo-vps", "all", ""))
+	id, _ := start["id"].(string)
+	if id == "" {
+		t.Fatalf("tunStart failed: %v", start)
+	}
+	t.Cleanup(func() { _ = tunStop(id) })
+
+	sess := lookupTUN(id)
+	dialDone := make(chan error, 1)
+	go func() {
+		_, err := sess.DialNode(context.Background(), "laptop", 8080)
+		dialDone <- err
+	}()
+	select {
+	case <-bc.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight node dial did not start within 2s")
+	}
+
+	roamStart := time.Now()
+	if got := decodeReply(t, tunNotifyNetworkChange(id)); got["ok"] != true {
+		t.Fatalf("tunNotifyNetworkChange = %v, want ok:true", got)
+	}
+	if elapsed := time.Since(roamStart); elapsed > 500*time.Millisecond {
+		t.Fatalf("tunNotifyNetworkChange blocked for %v, want <500ms", elapsed)
+	}
+	if st := decodeReply(t, tunStatus(id)); st["node"] != "tokyo-vps" || st["status"] != "idle" {
+		t.Fatalf("tunStatus after notify_network_change = %v, want node:'tokyo-vps' status:'idle'", st)
+	}
+	select {
+	case err := <-dialDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("in-flight DialNode err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight DialNode did not unblock promptly after tunNotifyNetworkChange")
 	}
 }

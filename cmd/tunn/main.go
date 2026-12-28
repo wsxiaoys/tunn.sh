@@ -96,8 +96,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runUp(args[1:], stdout, stderr)
 	case "down":
 		return runDown(args[1:], stderr)
-	case "_up":
-		return runUpDaemon(args[1:], stderr)
+	case "expose":
+		return runExpose(args[1:], stdout, stderr)
 	case "_daemon", "daemon":
 		return runDaemon(args[1:], stderr)
 	case "_ssh443":
@@ -121,7 +121,7 @@ const (
 	usageInstall    = "tunn install [--relay <host[:port]>]"
 	usageDial       = "tunn dial [--relay <host[:port]>] <target> [port]"
 	usageStatus     = "tunn status [--json]"
-	usageLogs       = "tunn logs [-f] [-n N]"
+	usageLogs       = "tunn logs [-f] [-n N] [--node|--device|--expose]"
 	usageDisconnect = "tunn disconnect"
 	usageNetcheck   = "tunn netcheck [--relay <host[:port]>] [--json]"
 	usagePing       = "tunn ping [--relay <host[:port]>] [--count N] [--bw] [--json] <node>"
@@ -131,10 +131,9 @@ const (
 
 	usageSync             = "tunn _sync [--relay <host[:port]>] [--cache <dir>] [--state <dir>]"
 	usageRefreshSSHConfig = "tunn _refresh-ssh-config [--relay <host[:port]>]"
-	usageSSH443           = "tunn _ssh443 [-i identity]... <ws|wss>://host[:port]"
+	usageSSH443           = "tunn _ssh443 [--tcp-host host --tcp-port port [--relay host[:port]]] [-i identity]... <ws|wss>://host[:port]"
 	usageSignal           = "tunn _signal [--relay <host[:port]>] [--sock <path>] [--idle <dur>] [--warm]"
-	usageUpInternal       = "tunn _up [--port 22879] [--relay <host[:port]>] [--log <path>]"
-	usageDaemonInternal   = "tunn _daemon [--relay <host[:port]>] [--peer-relay=false] [--direct-port <port>] [--shell '<cmd>'] [--log <path>]"
+	usageDaemonInternal   = "tunn _daemon [--relay <host[:port]>] [--peer-relay=false] [--direct-port <port>] [--shell '<cmd>'] [--port 22879] [--no-panel] [--log <path>]"
 )
 
 // usageTo writes the usage block, so a test can assert it without exiting.
@@ -143,6 +142,7 @@ func usageTo(w io.Writer) {
 	for _, line := range []string{
 		usageConnect, usageInstall, usageDial, usageStatus, usageLogs,
 		usageDisconnect, usageNetcheck, usagePing, usageUp, usageDown,
+		usageExpose, usageExposeList, usageExposeRm,
 		usageVersion,
 	} {
 		fmt.Fprintln(w, "  "+line)

@@ -20,6 +20,7 @@ class TerminalHeader extends StatelessWidget {
     required this.palette,
     required this.brightness,
     required this.onBack,
+    this.backTooltip = 'Room',
     this.showBackButton = true,
     this.leadingWorkspaceNav,
     this.onOpenFiles,
@@ -43,6 +44,9 @@ class TerminalHeader extends StatelessWidget {
   final AppPalette palette;
   final Brightness brightness;
   final VoidCallback onBack;
+
+  /// Tooltip for the header back button (e.g. `'Inbox'` or `'Room'`).
+  final String backTooltip;
 
   /// Whether to show the leading back button (`true` on pushed mobile routes,
   /// `false` when embedded inline in the wide workspace layout).
@@ -296,7 +300,7 @@ class TerminalHeader extends StatelessWidget {
                   children: [
                     if (showBackButton)
                       _HeaderButton(
-                        tooltip: 'Room',
+                        tooltip: backTooltip,
                         icon: Icons.arrow_back_rounded,
                         color: foreground,
                         dimension: touchDimension,

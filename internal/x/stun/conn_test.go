@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 )
@@ -431,11 +432,10 @@ func TestDetectNAT(t *testing.T) {
 			},
 		},
 		{
-			name:        "cone 2 identical and 1 differs",
-			legs:        []netip.AddrPort{a, far, a},
-			wantClass:   NATCone,
-			wantMapped:  a,
-			wantMapped2: far,
+			name:       "cone 2 identical and 1 differs",
+			legs:       []netip.AddrPort{a, far, a},
+			wantClass:  NATCone,
+			wantMapped: a,
 		},
 		{
 			name:        "cone 2 answering and 1 silent",
@@ -452,11 +452,15 @@ func TestDetectNAT(t *testing.T) {
 			wantMapped2: b,
 		},
 		{
-			name:        "symmetric 3 legs same ip different ports",
-			legs:        []netip.AddrPort{a, b, c},
-			wantClass:   NATSymmetric,
-			wantMapped:  a,
-			wantMapped2: b,
+			name:       "symmetric 3 legs same ip different ports",
+			legs:       []netip.AddrPort{a, b, c},
+			wantClass:  NATSymmetric,
+			wantMapped: a,
+			check: func(t *testing.T, res NATResult) {
+				if res.Mapped2 != b && res.Mapped2 != c {
+					t.Errorf("mapped2 = %s, want %s or %s", res.Mapped2, b, c)
+				}
+			},
 		},
 		{
 			name:        "symmetric 2 same ip different ports and 1 other ip",
@@ -829,26 +833,24 @@ func TestResolveDualCancel(t *testing.T) {
 	entered := make(chan struct{}, 2)
 	exited := make(chan struct{}, 2)
 
-	origResolve := resolveUDPAddr
-	resolveUDPAddr = func(_, _ string) (*net.UDPAddr, error) {
+	r := resolver{resolveUDPAddr: func(_ context.Context, _, _ string) (*net.UDPAddr, error) {
 		entered <- struct{}{}
 		<-release
 		exited <- struct{}{}
 		return nil, errors.New("unblocked after test")
-	}
+	}}
 	t.Cleanup(func() {
 		close(release)
 		for range 2 {
 			<-exited
 		}
-		resolveUDPAddr = origResolve
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 
 	errCh := make(chan error, 1)
 	go func() {
-		_, _, err := ResolveDual(ctx, "primary.example:3478", []string{"secondary.example:3478"}, false)
+		_, _, err := r.resolveDual(ctx, "primary.example:3478", []string{"secondary.example:3478"}, false)
 		errCh <- err
 	}()
 
@@ -869,33 +871,33 @@ func TestResolveDualCancel(t *testing.T) {
 
 func TestResolveV6Cancel(t *testing.T) {
 	release := make(chan struct{})
-	entered := make(chan struct{}, 1)
-	exited := make(chan struct{}, 1)
+	entered := make(chan struct{}, 2)
+	exited := make(chan struct{}, 2)
 
-	origResolve := resolveUDPAddr
-	resolveUDPAddr = func(_, _ string) (*net.UDPAddr, error) {
+	r := resolver{resolveUDPAddr: func(_ context.Context, _, _ string) (*net.UDPAddr, error) {
 		entered <- struct{}{}
 		<-release
 		exited <- struct{}{}
 		return nil, errors.New("unblocked after test")
-	}
+	}}
 	t.Cleanup(func() {
 		close(release)
-		<-exited
-		resolveUDPAddr = origResolve
+		for range 2 {
+			<-exited
+		}
 	})
 
 	// Already-canceled context returns nil immediately without resolving.
 	canceledCtx, cancelNow := context.WithCancel(context.Background())
 	cancelNow()
-	if got := ResolveV6(canceledCtx, "primary.example:3478", []string{"secondary.example:3478"}); got != nil {
-		t.Fatalf("ResolveV6(canceled) = %v, want nil", got)
+	if got := r.resolveV6(canceledCtx, "primary.example:3478", []string{"secondary.example:3478"}); got != nil {
+		t.Fatalf("resolveV6(canceled) = %v, want nil", got)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	resCh := make(chan *net.UDPAddr, 1)
 	go func() {
-		resCh <- ResolveV6(ctx, "primary.example:3478", []string{"secondary.example:3478"})
+		resCh <- r.resolveV6(ctx, "primary.example:3478", []string{"secondary.example:3478"})
 	}()
 
 	<-entered
@@ -1441,5 +1443,364 @@ func TestNATResultEffectiveMapped(t *testing.T) {
 				t.Errorf("EffectiveLeg() = %d, want %d", got, tc.wantLeg)
 			}
 		})
+	}
+}
+
+func TestResolveUDPAddrCtxLiteralsAndFamily(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Literal IPv4 works on udp4 and udp, rejected on udp6.
+	a4, err := resolveUDPAddrCtx(ctx, "udp4", "192.0.2.1:3478")
+	if err != nil || a4.String() != "192.0.2.1:3478" {
+		t.Fatalf("udp4 literal = (%v, %v)", a4, err)
+	}
+	if _, err := resolveUDPAddrCtx(ctx, "udp6", "192.0.2.1:3478"); err == nil {
+		t.Fatal("udp6 accepted IPv4 literal, want error")
+	}
+
+	// Literal IPv6 with %zone works on udp6 and preserves zone, rejected on udp4.
+	a6, err := resolveUDPAddrCtx(ctx, "udp6", "[fe80::1%eth0]:3478")
+	if err != nil || a6.Zone != "eth0" || a6.Port != 3478 {
+		t.Fatalf("udp6 literal with zone = (%+v, %v)", a6, err)
+	}
+	if _, err := resolveUDPAddrCtx(ctx, "udp4", "[2001:db8::1]:3478"); err == nil {
+		t.Fatal("udp4 accepted IPv6 literal, want error")
+	}
+
+	// Canceled context fails hostname lookup promptly.
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := resolveUDPAddrCtx(cctx, "udp4", "example.invalid:3478"); err == nil {
+		t.Fatal("canceled hostname lookup succeeded, want error")
+	}
+}
+
+type cancelDeadlineConn struct {
+	mu           sync.Mutex
+	deadlines    []time.Time
+	deadlineWake chan struct{}
+	reading      chan struct{}
+	readOnce     sync.Once
+}
+
+func (c *cancelDeadlineConn) WriteTo(p []byte, _ net.Addr) (int, error) { return len(p), nil }
+
+func (c *cancelDeadlineConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadlines = append(c.deadlines, t)
+	c.mu.Unlock()
+	if !t.IsZero() && !t.After(time.Now()) {
+		select {
+		case c.deadlineWake <- struct{}{}:
+		default:
+		}
+	}
+	return nil
+}
+
+func (c *cancelDeadlineConn) ReadFrom(_ []byte) (int, net.Addr, error) {
+	c.readOnce.Do(func() { close(c.reading) })
+	<-c.deadlineWake
+	return 0, nil, &timeoutErr{}
+}
+
+func TestBindRTTCancelUnblocksAndClearsDeadline(t *testing.T) {
+	t.Parallel()
+	pc := &cancelDeadlineConn{
+		deadlineWake: make(chan struct{}, 1),
+		reading:      make(chan struct{}),
+	}
+	cl := client{timeout: 30 * time.Second, retries: 1}
+	ctx, cancel := context.WithCancel(context.Background())
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, _, err := cl.bindRTT(ctx, pc, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3478})
+		errCh <- err
+	}()
+
+	<-pc.reading
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("bindRTT err = %v, want context.Canceled", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("bindRTT did not unblock promptly on context cancel")
+	}
+
+	// The final SetReadDeadline call MUST be the zero time so the reused socket
+	// is never poisoned by a late cancel nudge.
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	if len(pc.deadlines) == 0 || !pc.deadlines[len(pc.deadlines)-1].IsZero() {
+		t.Fatalf("last SetReadDeadline = %v, want zero time (all=%v)", pc.deadlines[len(pc.deadlines)-1], pc.deadlines)
+	}
+}
+
+// TestDetectNATDualConsensusEarlyExitDeadThirdLeg verifies that DetectNATDual
+// returns NATCone immediately (~20-50ms) when 2 of 3 IPv4 legs answer
+// identically while the 3rd leg drops packets, never waiting 500-1500ms.
+func TestDetectNATDualConsensusEarlyExitDeadThirdLeg(t *testing.T) {
+	t.Parallel()
+	mapped := netip.MustParseAddrPort("203.0.113.55:51000")
+	l0 := startResponder(t, fixedReply(mapped, false))
+	l1 := startResponder(t, fixedReply(mapped, false))
+	dead := blackholeAddr(t)
+	pc := clientSocket(t)
+
+	// Production-like timeout/retries (500ms * 3 = 1500ms) so waiting on the
+	// dead 3rd leg would take >=1500ms.
+	cl := client{timeout: 500 * time.Millisecond, retries: 3}
+	start := time.Now()
+	res, err := cl.detectNATDual(t.Context(), pc, legsOf(l0, l1, dead), nil, 0)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("detectNATDual: %v", err)
+	}
+	if res.V4.Class != NATCone || res.V4.Mapped != mapped {
+		t.Fatalf("V4 = %+v, want cone %s", res.V4, mapped)
+	}
+	if elapsed > 100*time.Millisecond {
+		t.Fatalf("detectNATDual took %v with 2/3 cone consensus and blackholed 3rd leg, want <100ms", elapsed)
+	}
+}
+
+// TestDetectNATDualConsensusEarlyExitHungDNSThirdLeg verifies that per-leg
+// streaming Resolve + Bind returns NATCone immediately (~20-50ms) when 2 of 3
+// IPv4 legs answer identically while the 3rd leg hangs in DNS (even if the DNS
+// lookup ignores ctx cancellation).
+func TestDetectNATDualConsensusEarlyExitHungDNSThirdLeg(t *testing.T) {
+	t.Parallel()
+	mapped := netip.MustParseAddrPort("203.0.113.56:51001")
+	l0 := startResponder(t, fixedReply(mapped, false))
+	l1 := startResponder(t, fixedReply(mapped, false))
+	pc := clientSocket(t)
+
+	releaseDNS := make(chan struct{})
+	dnsExited := make(chan struct{}, 1)
+	t.Cleanup(func() {
+		close(releaseDNS)
+		<-dnsExited
+	})
+
+	cl := client{
+		timeout: 500 * time.Millisecond,
+		retries: 3,
+		res: resolver{resolveUDPAddr: func(ctx context.Context, network, addr string) (*net.UDPAddr, error) {
+			if addr == "hung.dns.invalid:3478" {
+				<-releaseDNS
+				dnsExited <- struct{}{}
+				return nil, errors.New("dns hung")
+			}
+			return resolveUDPAddrCtx(ctx, network, addr)
+		}},
+	}
+
+	legs := []Leg{
+		{Server: l0.String()},
+		{Server: l1.String()},
+		{Server: "hung.dns.invalid:3478"},
+	}
+	start := time.Now()
+	res, err := cl.detectNATDual(t.Context(), pc, legs, nil, 0)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("detectNATDual: %v", err)
+	}
+	if res.V4.Class != NATCone || res.V4.Mapped != mapped {
+		t.Fatalf("V4 = %+v, want cone %s", res.V4, mapped)
+	}
+	if elapsed > 100*time.Millisecond {
+		t.Fatalf("detectNATDual took %v with hung DNS 3rd leg, want <100ms", elapsed)
+	}
+}
+
+// TestGatherDualPrimaryDNSFailPreservesSecondaryConsensus verifies that when
+// leg 0 fails DNS while two secondaries resolve and agree, GatherDual preserves
+// the secondaries and returns NATCone with EffectiveMapped() valid.
+func TestGatherDualPrimaryDNSFailPreservesSecondaryConsensus(t *testing.T) {
+	t.Parallel()
+	mapped := netip.MustParseAddrPort("203.0.113.57:51002")
+	s1 := startResponder(t, fixedReply(mapped, false))
+	s2 := startResponder(t, fixedReply(mapped, false))
+	pc := clientSocket(t)
+
+	cl := client{
+		timeout: 500 * time.Millisecond,
+		retries: 2,
+		res: resolver{resolveUDPAddr: func(ctx context.Context, network, addr string) (*net.UDPAddr, error) {
+			if addr == "primary.fail.invalid:3478" {
+				return nil, errors.New("no such host")
+			}
+			return resolveUDPAddrCtx(ctx, network, addr)
+		}},
+	}
+
+	start := time.Now()
+	res, err := cl.gatherDual(t.Context(), pc, "primary.fail.invalid:3478", []string{s1.String(), s2.String()}, false, 0)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("gatherDual: %v", err)
+	}
+	if res.V4.Class != NATCone {
+		t.Fatalf("V4.Class = %q, want %q", res.V4.Class, NATCone)
+	}
+	if res.V4.Mapped.IsValid() {
+		t.Fatalf("V4.Mapped = %v, want invalid when primary failed DNS", res.V4.Mapped)
+	}
+	if got := res.V4.EffectiveMapped(); got != mapped {
+		t.Fatalf("EffectiveMapped() = %v, want %v", got, mapped)
+	}
+	if idx := res.V4.EffectiveLeg(); idx != 1 || res.V4.Legs[idx].Addr == nil {
+		t.Fatalf("EffectiveLeg() = %d (legs=%+v), want 1 with non-nil Addr", idx, res.V4.Legs)
+	}
+	if !errors.Is(res.V4.Legs[0].Err, ErrResolve) {
+		t.Fatalf("Legs[0].Err = %v, want ErrResolve", res.V4.Legs[0].Err)
+	}
+	if elapsed > 100*time.Millisecond {
+		t.Fatalf("gatherDual took %v, want <100ms", elapsed)
+	}
+}
+
+// TestResolveV6Concurrent verifies that ResolveV6 resolves all candidates
+// concurrently so a hung primary AAAA lookup never blocks a fast secondary.
+func TestResolveV6Concurrent(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	exited := make(chan struct{}, 1)
+	t.Cleanup(func() {
+		close(release)
+		<-exited
+	})
+
+	r := resolver{resolveUDPAddr: func(ctx context.Context, network, addr string) (*net.UDPAddr, error) {
+		if addr == "slow-v6.invalid:3478" {
+			<-release
+			exited <- struct{}{}
+			return nil, errors.New("hung")
+		}
+		return resolveUDPAddrCtx(ctx, network, addr)
+	}}
+
+	start := time.Now()
+	got := r.resolveV6(t.Context(), "slow-v6.invalid:3478", []string{"[2001:db8::99]:3478"})
+	elapsed := time.Since(start)
+	if got == nil || got.String() != "[2001:db8::99]:3478" {
+		t.Fatalf("resolveV6 = %v, want [2001:db8::99]:3478", got)
+	}
+	if elapsed > 100*time.Millisecond {
+		t.Fatalf("resolveV6 took %v, want immediate concurrent return", elapsed)
+	}
+}
+
+// TestGatherDualDuplicateResolvedIPDoesNotFalseCone verifies that two distinct
+// hostnames resolving to the exact same IP:port cannot falsely vote NATCone.
+func TestGatherDualDuplicateResolvedIPDoesNotFalseCone(t *testing.T) {
+	t.Parallel()
+	mapped := netip.MustParseAddrPort("203.0.113.58:51003")
+	srv := startResponder(t, fixedReply(mapped, false))
+	pc := clientSocket(t)
+
+	cl := client{
+		timeout: 100 * time.Millisecond,
+		retries: 1,
+		res: resolver{resolveUDPAddr: func(_ context.Context, network, addr string) (*net.UDPAddr, error) {
+			if network == "udp4" && (addr == "alias-a.example:3478" || addr == "alias-b.example:3478") {
+				return srv, nil
+			}
+			return nil, errors.New("unexpected")
+		}},
+	}
+	res, err := cl.gatherDual(t.Context(), pc, "alias-a.example:3478", []string{"alias-b.example:3478"}, false, 0)
+	if err != nil {
+		t.Fatalf("gatherDual: %v", err)
+	}
+	if res.V4.Class != NATUnknown {
+		t.Fatalf("V4.Class = %q, want %q (duplicate resolved IP must not vote cone)", res.V4.Class, NATUnknown)
+	}
+	if len(res.V4.Legs) != 1 {
+		t.Fatalf("len(Legs) = %d, want 1 (duplicate dropped)", len(res.V4.Legs))
+	}
+}
+
+// TestGatherDualLeg0DNSTimeoutWithSilentSecondaryReturnsDeadlineExceeded
+// verifies that when parent ctx expires while leg 0 is still in DNS (returning
+// ctx.Err()) and leg 1 resolved against a silent server, GatherDual returns
+// context.DeadlineExceeded and NOT ErrResolve, so callers classify it as
+// NATStunTimeout rather than an unresolvable host.
+func TestGatherDualLeg0DNSTimeoutWithSilentSecondaryReturnsDeadlineExceeded(t *testing.T) {
+	t.Parallel()
+	silentPC, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = silentPC.Close() })
+	silentAddr := silentPC.LocalAddr().(*net.UDPAddr)
+	pc := clientSocket(t)
+
+	cl := client{
+		timeout: 500 * time.Millisecond,
+		retries: 3,
+		res: resolver{resolveUDPAddr: func(ctx context.Context, network, addr string) (*net.UDPAddr, error) {
+			if addr == "slow-primary.invalid:3478" {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return resolveUDPAddrCtx(ctx, network, addr)
+		}},
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
+	defer cancel()
+
+	_, err = cl.gatherDual(ctx, pc, "slow-primary.invalid:3478", []string{silentAddr.String()}, false, 0)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("gatherDual err = %v, want context.DeadlineExceeded", err)
+	}
+	if errors.Is(err, ErrResolve) {
+		t.Fatalf("gatherDual err = %v, must NOT wrap ErrResolve on context deadline", err)
+	}
+}
+
+// TestGatherDualSingleLegHungDNSRespectsCtxCancel verifies that single-leg
+// GatherDual does not block on a custom/hung DNS resolver that ignores ctx.
+func TestGatherDualSingleLegHungDNSRespectsCtxCancel(t *testing.T) {
+	t.Parallel()
+	releaseDNS := make(chan struct{})
+	dnsExited := make(chan struct{}, 1)
+	t.Cleanup(func() {
+		close(releaseDNS)
+		<-dnsExited
+	})
+
+	pc := clientSocket(t)
+	cl := client{
+		timeout: 500 * time.Millisecond,
+		retries: 2,
+		res: resolver{resolveUDPAddr: func(_ context.Context, _ string, _ string) (*net.UDPAddr, error) {
+			<-releaseDNS
+			dnsExited <- struct{}{}
+			return nil, errors.New("dns hung")
+		}},
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err := cl.gatherDual(ctx, pc, "hung-single.invalid:3478", nil, false, 0)
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("gatherDual err = %v, want context.DeadlineExceeded", err)
+	}
+	if errors.Is(err, ErrResolve) {
+		t.Fatalf("gatherDual err = %v, must NOT wrap ErrResolve on context deadline", err)
+	}
+	if elapsed > 250*time.Millisecond {
+		t.Fatalf("single-leg gatherDual took %v with hung DNS, want prompt ctx return", elapsed)
 	}
 }

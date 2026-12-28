@@ -149,9 +149,11 @@ func TestUnauthHandshakeCapRejectsExcessAndReleases(t *testing.T) {
 	tok1 := "cap-tok-1"
 	tok2 := "cap-tok-2"
 	tok3 := "cap-tok-3"
+	tokExcess := "cap-tok-excess"
 	dl.tokens.add(tok1)
 	dl.tokens.add(tok2)
 	dl.tokens.add(tok3)
+	dl.tokens.add(tokExcess)
 
 	// Open 2 QUIC connections without opening a stream: both pass TLS and wait
 	// in handleQUIC's AcceptStream, holding the 2 unauthenticated slots.
@@ -163,22 +165,35 @@ func TestUnauthHandshakeCapRejectsExcessAndReleases(t *testing.T) {
 	})
 
 	// A 3rd concurrent unauthenticated handshake must be rejected by ConnContext.
+	// Force X25519 so the TLS ClientHello fits in a single QUIC Initial packet:
+	// Go's default X25519MLKEM768 key share splits the ClientHello across two
+	// back-to-back Initial packets, and if packet 1 gets CONNECTION_REFUSED
+	// before the server dequeues packet 2, packet 2 can land right after c1
+	// frees its slot below and occupy a half-open unauth slot until
+	// HandshakeIdleTimeout (5s).
 	pc3, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	tr3 := &quic.Transport{Conn: pc3}
-	defer func() {
-		_ = tr3.Close()
-		_ = pc3.Close()
-	}()
-	tls3 := directClientTLS3(key.Public().(ed25519.PublicKey), tok3, link.DirectFlagDiag, nil)
-	ctx3, cancel3 := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel3()
-	if c3, err := tr3.Dial(ctx3, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}, tls3, testQUICConfig()); err == nil {
-		_ = c3.CloseWithError(0, "")
+	tls3 := directClientTLS3(key.Public().(ed25519.PublicKey), tokExcess, link.DirectFlagDiag, nil)
+	tls3.CurvePreferences = []tls.CurveID{tls.X25519}
+	ctx3, cancel3 := context.WithTimeout(context.Background(), 2*time.Second)
+	c3Rej, err := tr3.Dial(ctx3, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}, tls3, testQUICConfig())
+	cancel3()
+	_ = tr3.Close()
+	_ = pc3.Close()
+	if err == nil {
+		_ = c3Rej.CloseWithError(0, "")
 		t.Fatal("3rd unauthenticated handshake succeeded, want rejection at cap=2")
 	}
+	var te *quic.TransportError
+	if !errors.As(err, &te) || te.ErrorCode != quic.ConnectionRefused {
+		t.Fatalf("3rd unauthenticated handshake err = %v, want ConnectionRefused", err)
+	}
+	// Consume tokExcess now that tr3 is closed so even a delayed PTO retransmit
+	// from tr3 fails TLS immediately rather than holding an unauth slot.
+	dl.tokens.use(tokExcess)
 
 	// Open a stream on c1 and write a byte so handleQUIC completes auth and
 	// releases c1's unauthenticated handshake slot while c1 stays open.

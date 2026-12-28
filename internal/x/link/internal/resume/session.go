@@ -3,6 +3,7 @@ package resume
 import (
 	"context"
 	"crypto/hmac"
+	"encoding/binary"
 	"errors"
 	"net"
 	"sync"
@@ -133,13 +134,19 @@ type ReconnectState struct {
 	LastErr string // most recent non-fatal error (single-line, truncated <= 160 chars)
 }
 
-// Default caps, matching EternalTerminal's asymmetric dual-buffer model.
+// Default caps, matching EternalTerminal's asymmetric dual-buffer model while
+// giving high-BDP client->node uploads (scp, rsync, git push, port-forwards) a
+// 4 MiB in-flight window without excessive memory.
 const (
-	DefaultClientMaxBackup     = 2 << 20  // 2 MiB: client→node keystrokes
-	DefaultClientDisconnectBuf = 4 << 20  // 4 MiB
-	DefaultServerMaxBackup     = 8 << 20  // 8 MiB: node→client PTY output
+	DefaultClientMaxBackup     = 4 << 20  // 4 MiB: client→node in-flight window
+	DefaultClientDisconnectBuf = 8 << 20  // 8 MiB
+	DefaultServerMaxBackup     = 8 << 20  // 8 MiB: node→client in-flight window
 	DefaultServerDisconnectBuf = 32 << 20 // 32 MiB
 )
+
+// maxAckThreshold caps the number of received bytes between coalesced frameAck
+// control frames so bulk transfers promptly advance the sender's window.
+const maxAckThreshold = 256 << 10 // 256 KiB
 
 // DefaultMaxInbuf bounds the incoming byte queue on both sides. It is
 // direction-independent: whichever side's local consumer stalls (a paused
@@ -285,13 +292,17 @@ type session struct {
 
 	// outgoing (local app → peer): bytes the app has written, retained for
 	// replay, in offset range [out.start, sendOffset).
-	out        replayBuffer
-	sendOffset uint64 // total bytes the app has enqueued
-	sentOffset uint64 // bytes of `out` already written to the current transport
+	out             replayBuffer
+	sendOffset      uint64 // total bytes the app has enqueued
+	sentOffset      uint64 // bytes of `out` already written to the current transport
+	wireOffset      uint64 // highest `out` offset handed to writeAll on current gen
+	peerAckedOffset uint64 // highest peer recvOffset confirmed via frameAck or REATTACH/OK
 
 	// incoming (peer → local app): accepted bytes awaiting the app's Read.
-	inc        inbuf
-	recvOffset uint64 // total bytes accepted from the peer
+	inc           inbuf
+	recvOffset    uint64 // total bytes accepted from the peer
+	lastAckedRecv uint64 // highest local recvOffset queued/reported to the peer
+	peerMaxBackup uint64 // peer's advertised MaxBackup (used to size ackThreshold)
 
 	tr                net.Conn
 	gen               uint64
@@ -307,10 +318,11 @@ type session struct {
 	// awaiting the writer.
 	pending []frame
 
-	lastRecv   time.Time
-	recvSeq    uint64
-	lastData   time.Time
-	detachedAt time.Time
+	lastRecv         time.Time
+	recvSeq          uint64
+	steadyRecvFrames uint64 // count of post-handshake frames received in readLoop
+	lastData         time.Time
+	detachedAt       time.Time
 
 	// pingSent records the send timestamps of in-flight PING frames in FIFO
 	// order (bounded to maxPendingPings); matching PONGs pop the oldest entry
@@ -332,6 +344,13 @@ type session struct {
 	lastDropErr      error
 
 	owner string
+
+	route string
+	// onRouteMu serializes onRoute registration, unregistration, and async
+	// delivery (mirroring onConnMu). Lock hierarchy: onRouteMu -> mu.
+	onRouteMu         sync.Mutex
+	onRoute           func(route string)
+	lastNotifiedRoute string
 
 	readDeadline  time.Time
 	writeDeadline time.Time
@@ -428,6 +447,146 @@ func (s *session) rotateWriteProbeLocked() {
 func (s *session) queueLocked(f frame) {
 	s.pending = append(s.pending, f)
 	s.broadcastLocked()
+}
+
+// ackThresholdLocked returns the byte delta between coalesced frameAck frames.
+// It scales to peerMaxBackup/4 (clamped to [1, maxAckThreshold]) so asymmetric
+// sender/receiver MaxBackup configs never stall waiting for an ACK. mu must be
+// held.
+func (s *session) ackThresholdLocked() uint64 {
+	limit := s.peerMaxBackup
+	if limit == 0 {
+		limit = uint64(s.cfg.MaxBackup)
+	}
+	t := limit / 4
+	if t > maxAckThreshold {
+		t = maxAckThreshold
+	}
+	if t == 0 {
+		t = 1
+	}
+	return t
+}
+
+// queueAckLocked enqueues or updates in-place a coalesced frameAck(off) control
+// frame, ensuring at most one frameAck is ever queued in s.pending. mu must be
+// held.
+func (s *session) queueAckLocked(off uint64) {
+	if !s.connected || s.closed || s.openPending || s.closeSent {
+		return
+	}
+	if off <= s.lastAckedRecv {
+		return
+	}
+	s.lastAckedRecv = off
+	for i := range s.pending {
+		if s.pending[i].typ == frameAck {
+			binary.BigEndian.PutUint64(s.pending[i].payload, off)
+			s.broadcastLocked()
+			return
+		}
+	}
+	pl := make([]byte, ackPayloadLen)
+	binary.BigEndian.PutUint64(pl, off)
+	s.pending = append(s.pending, frame{typ: frameAck, payload: pl})
+	s.broadcastLocked()
+}
+
+// pruneAckLocked removes any queued frameAck whose offset is already superseded
+// by upTo (e.g. because upTo was just reported in REATTACH or frameOK). mu must
+// be held.
+func (s *session) pruneAckLocked(upTo uint64) {
+	if len(s.pending) == 0 {
+		return
+	}
+	dst := s.pending[:0]
+	for _, f := range s.pending {
+		if f.typ == frameAck && len(f.payload) == ackPayloadLen && binary.BigEndian.Uint64(f.payload) <= upTo {
+			continue
+		}
+		dst = append(dst, f)
+	}
+	for i := len(dst); i < len(s.pending); i++ {
+		s.pending[i] = frame{}
+	}
+	s.pending = dst
+}
+
+// inflightRoomLocked returns how many more outgoing data bytes writeLoop may
+// emit before hitting the unacknowledged in-flight cap (MaxBackup). Because
+// trimLocked never trims past peerAckedOffset, gating (sentOffset -
+// peerAckedOffset) <= MaxBackup guarantees s.out.start <= peer.recvOffset
+// unconditionally even over transports with 4-16+ MiB stream windows. mu must
+// be held.
+func (s *session) inflightRoomLocked() uint64 {
+	if s.sentOffset >= s.sendOffset {
+		return 0
+	}
+	maxInflight := uint64(s.cfg.MaxBackup)
+	if maxInflight == 0 {
+		maxInflight = 1
+	}
+	var inflight uint64
+	if s.sentOffset > s.peerAckedOffset {
+		inflight = s.sentOffset - s.peerAckedOffset
+	}
+	if inflight >= maxInflight {
+		return 0
+	}
+	return maxInflight - inflight
+}
+
+// hasNextCtrlLocked reports whether s.pending contains a control frame eligible
+// to send right now (holding back frameClose while closeWaitPeer is draining
+// queued outgoing data). mu must be held.
+func (s *session) hasNextCtrlLocked() bool {
+	if len(s.pending) == 0 {
+		return false
+	}
+	if s.pending[0].typ != frameClose || !s.closeWaitPeer || s.sentOffset >= s.sendOffset {
+		return true
+	}
+	for i := 1; i < len(s.pending); i++ {
+		if s.pending[i].typ != frameClose {
+			return true
+		}
+	}
+	return false
+}
+
+// popNextCtrlLocked pops the next eligible control frame from s.pending. While
+// closeWaitPeer is draining queued outgoing data ahead of frameClose,
+// frameClose stays queued while other control frames (PING/PONG/ACK) are sent
+// immediately. mu must be held.
+func (s *session) popNextCtrlLocked() (frame, bool) {
+	if len(s.pending) == 0 {
+		return frame{}, false
+	}
+	deferClose := s.closeWaitPeer && s.sentOffset < s.sendOffset
+	idx := -1
+	for i := range s.pending {
+		if deferClose && s.pending[i].typ == frameClose {
+			continue
+		}
+		idx = i
+		break
+	}
+	if idx < 0 {
+		return frame{}, false
+	}
+	f := s.pending[idx]
+	copy(s.pending[idx:], s.pending[idx+1:])
+	s.pending[len(s.pending)-1] = frame{}
+	s.pending = s.pending[:len(s.pending)-1]
+	return f, true
+}
+
+// steadyRecvFramesOf returns the number of post-handshake frames received by
+// readLoop so far.
+func (s *session) steadyRecvFramesOf() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.steadyRecvFrames
 }
 
 // isClosed reports whether the session has terminated.
@@ -607,19 +766,19 @@ func (s *session) detachWithReason(gen uint64, reason error) {
 	s.finishDetach(tr, closing)
 }
 
-// trimLocked caps the outgoing replay buffer while connected: the retained
-// window is the last MaxBackup bytes that have actually been written to the
-// transport (never dropping bytes the writer has not sent), so a reattach can
-// replay from any peer offset that is within MaxBackup of what we sent. While
-// detached, trimming is frozen (the buffer grows to DisconnectBuf and the write
-// gate then blocks). mu must be held.
+// trimLocked drops outgoing bytes that the peer has confirmed receiving into
+// its recvOffset (via frameAck or REATTACH/OK), never trimming past
+// peerAckedOffset or sentOffset. While detached or awaiting initial frameOK,
+// trimming is frozen (the buffer grows to DisconnectBuf and the write gate then
+// blocks). Because peerAckedOffset <= peer.recvOffset always holds, s.out.start
+// <= peer.recvOffset is a hard protocol invariant. mu must be held.
 func (s *session) trimLocked() {
 	if !s.connected || s.openPending {
 		return
 	}
-	var floor uint64
-	if s.sentOffset > uint64(s.cfg.MaxBackup) {
-		floor = s.sentOffset - uint64(s.cfg.MaxBackup)
+	floor := s.peerAckedOffset
+	if floor > s.sentOffset {
+		floor = s.sentOffset
 	}
 	s.out.trim(floor)
 }
@@ -651,10 +810,19 @@ func (s *session) reattachWithEpoch(tr net.Conn, peerRecv, epoch uint64, mac []b
 	s.gen++
 	gen = s.gen
 	s.tr = tr
+	var routeChanged bool
+	if r := connRouteKind(tr); r != "" && r != s.route {
+		s.route = r
+		routeChanged = true
+	}
 	s.connected = true
 	s.detachPendingGen = 0
 	s.lastDropErr = nil
+	if peerRecv > s.peerAckedOffset {
+		s.peerAckedOffset = peerRecv
+	}
 	s.sentOffset = peerRecv
+	s.wireOffset = peerRecv
 	s.trimLocked()
 	now := s.clockNow()
 	s.lastRecv = now
@@ -663,29 +831,37 @@ func (s *session) reattachWithEpoch(tr net.Conn, peerRecv, epoch uint64, mac []b
 	s.detachedAt = time.Time{}
 	s.rotateWriteProbeLocked()
 	serverRecv = s.recvOffset
+	if serverRecv > s.lastAckedRecv {
+		s.lastAckedRecv = serverRecv
+	}
+	s.pruneAckLocked(s.lastAckedRecv)
 	s.broadcastLocked()
 	s.broadcastRecvLocked()
 	s.mu.Unlock()
 	if old != nil {
 		go old.Close()
 	}
+	if routeChanged {
+		go s.notifyRouteChange()
+	}
 	s.notifyConn()
 	return gen, serverRecv, 0
 }
 
 // setReattach installs a freshly authenticated transport generation, resets the
-// send position to replayStart, trims the retained replay window back to
-// MaxBackup (revive), and returns the installed generation plus whether
-// replayStart is recoverable from the retained window.
+// send position to replayStart, trims acknowledged bytes, and returns the
+// installed generation plus whether replayStart is recoverable from the
+// retained window.
 func (s *session) setReattach(tr net.Conn, replayStart uint64) (uint64, bool) {
-	return s.setReattachHook(tr, replayStart, nil)
+	return s.setReattachHook(tr, replayStart, 0, 0, nil)
 }
 
-// setReattachHook is setReattach with an optional beforeNotify callback invoked
+// setReattachHook is setReattach with the reported receive offset (sentRecv),
+// peer's advertised MaxBackup, and an optional beforeNotify callback invoked
 // after s.mu is released (only when reattach succeeded) and strictly before
 // notifyConn() fires OnTransport(true), allowing callers to commit/park the
 // new route atomically ahead of link-up notification.
-func (s *session) setReattachHook(tr net.Conn, replayStart uint64, beforeNotify func()) (uint64, bool) {
+func (s *session) setReattachHook(tr net.Conn, replayStart, sentRecv, peerMaxBackup uint64, beforeNotify func()) (uint64, bool) {
 	s.mu.Lock()
 	if s.closed || replayStart < s.out.start || replayStart > s.sendOffset {
 		s.mu.Unlock()
@@ -695,11 +871,27 @@ func (s *session) setReattachHook(tr net.Conn, replayStart uint64, beforeNotify 
 	s.gen++
 	gen := s.gen
 	s.tr = tr
+	var routeChanged bool
+	if r := connRouteKind(tr); r != "" && r != s.route {
+		s.route = r
+		routeChanged = true
+	}
 	s.connected = true
 	s.detachPendingGen = 0
 	s.lastDropErr = nil
+	if peerMaxBackup > 0 {
+		s.peerMaxBackup = peerMaxBackup
+	}
+	if replayStart > s.peerAckedOffset {
+		s.peerAckedOffset = replayStart
+	}
 	s.sentOffset = replayStart
+	s.wireOffset = replayStart
 	s.trimLocked()
+	if sentRecv > s.lastAckedRecv {
+		s.lastAckedRecv = sentRecv
+	}
+	s.pruneAckLocked(s.lastAckedRecv)
 	now := s.clockNow()
 	s.lastRecv = now
 	s.lastData = now
@@ -711,6 +903,9 @@ func (s *session) setReattachHook(tr net.Conn, replayStart uint64, beforeNotify 
 	s.mu.Unlock()
 	if old != nil {
 		go old.Close()
+	}
+	if routeChanged {
+		go s.notifyRouteChange()
 	}
 	if beforeNotify != nil {
 		beforeNotify()
@@ -738,10 +933,14 @@ func (s *session) installOpen(tr net.Conn, pending bool) uint64 {
 	s.gen++
 	gen := s.gen
 	s.tr = tr
+	if r := connRouteKind(tr); r != "" {
+		s.route = r
+	}
 	s.connected = true
 	s.openPending = pending
 	s.lastDropErr = nil
 	s.sentOffset = 0
+	s.wireOffset = 0
 	now := s.clockNow()
 	s.lastRecv = now
 	s.lastData = now
@@ -755,12 +954,16 @@ func (s *session) installOpen(tr net.Conn, pending bool) uint64 {
 }
 
 // confirmOpen completes an optimistic 0-RTT OPEN once frameOK arrives on gen,
-// releasing send-buffer trimming and waking any waiters (e.g. SwapTransport).
-func (s *session) confirmOpen(gen uint64) bool {
+// recording the peer's MaxBackup, releasing send-buffer trimming, and waking
+// any waiters (e.g. SwapTransport).
+func (s *session) confirmOpen(gen uint64, peerMaxBackup uint64) bool {
 	s.mu.Lock()
 	if s.closed || !s.connected || s.gen != gen || !s.openPending {
 		s.mu.Unlock()
 		return false
+	}
+	if peerMaxBackup > 0 {
+		s.peerMaxBackup = peerMaxBackup
 	}
 	s.openPending = false
 	s.trimLocked()

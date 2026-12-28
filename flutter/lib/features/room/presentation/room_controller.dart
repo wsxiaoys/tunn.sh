@@ -18,10 +18,6 @@ import 'package:tunn_app/features/room/domain/room_repository.dart';
 /// `forwardLocal`) drives the two-hop connection unchanged.
 const String roomRelayHostId = 'tunn.room.relay';
 
-/// The `RoomTarget.id` a node is addressed by, so an already-open session is
-/// reused when the same node is tapped twice.
-String roomNodeHostId(String nodeName) => 'tunn.room.node.$nodeName';
-
 enum RoomStatus { loading, needsSetup, connecting, ready, error }
 
 /// Where a pairing-link onboarding stands.
@@ -402,6 +398,7 @@ class RoomController extends ChangeNotifier {
   /// `{"error":...}` notices are ignored so a stream end never puts the room
   /// into [RoomStatus.error] or clears the node list.
   void applyWatchedLine(String line) {
+    if (_disposed) return;
     final parsed = RoomInfo.tryParse(line);
     if (parsed == null) return;
     applyWatchedRoom(parsed);
@@ -411,7 +408,7 @@ class RoomController extends ChangeNotifier {
   /// without writing the local cache. Clears any stale error line and moves
   /// the room to [RoomStatus.ready].
   void applyWatchedRoom(RoomInfo room) {
-    if (_status == RoomStatus.needsSetup) return;
+    if (_disposed || _status == RoomStatus.needsSetup) return;
     _setRawRoom(_decodeAgents(room), isLiveSnapshot: true);
     _liveSnapshotVersion += 1;
     _errorMessage = null;

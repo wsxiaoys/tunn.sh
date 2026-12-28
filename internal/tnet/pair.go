@@ -349,6 +349,7 @@ gotWelcome:
 	c.hostKeyPin = newHostKeyPin
 	c.hostKeyLine = newHostKeyLine
 
+	c.degradedRelays.Clear()
 	d := c.newDialer(newRelay, signer, newHostKey, newHostKeyPin)
 	c.dialer = d
 	c.nodeDialer = d
@@ -433,6 +434,7 @@ func (c *Client) Logout(ctx context.Context) error {
 		c.hostKeyPin = ""
 		c.hostKeyLine = ""
 	}
+	c.degradedRelays.Clear()
 	d := c.newDialer(c.relay, nil, c.hostKey, c.hostKeyPin)
 	c.dialer = d
 	c.nodeDialer = d

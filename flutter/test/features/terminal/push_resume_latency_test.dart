@@ -3,8 +3,8 @@ import 'dart:async';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/app/app_resume_coordinator.dart';
-import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/app/shell_navigation_coordinator.dart';
 import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
@@ -448,13 +448,24 @@ void main() {
         final socksProxy = TunnSocksProxy(
           FakeSocksBackend(),
           resetInvoker: (_) => socksGate.future,
-        )..start(relay: 'tunn.sh', user: 'tunn.sh', keyPem: 'KEY');
+        )..start(relay: 'tunn.sh', keyPem: 'KEY');
 
         var endpointChanges = 0;
         final coordinator = AppResumeCoordinator(
           roomController: roomController,
           workspaceController: workspace,
-          socksProxy: socksProxy,
+          resetSocksProxy: ({required isStillCurrent}) {
+            if (!socksProxy.isRunning) return false;
+            final beforeAddr = socksProxy.endpoint?.addr;
+            unawaited(() async {
+              final ep = await socksProxy.resetAsync();
+              if (!isStillCurrent()) return;
+              if (beforeAddr != null && ep.addr != beforeAddr) {
+                endpointChanges += 1;
+              }
+            }());
+            return true;
+          },
           resetRelay: () async {},
           latencyTracker: tracker,
           initialState: AppLifecycleState.paused,
@@ -463,7 +474,6 @@ void main() {
         coordinator.attachShell(
           onBackground: () {},
           onResumedAfterReset: () {},
-          onSocksEndpointChanged: (_) => endpointChanges += 1,
         );
 
         coordinator.handleLifecycleState(AppLifecycleState.resumed);
@@ -530,7 +540,6 @@ void main() {
           invoke:
               ({
                 required String relay,
-                required String user,
                 required String keyPem,
                 required String relayHostKey,
                 required String cmd,
@@ -545,11 +554,9 @@ void main() {
         roomController: roomController,
         terminalRepository: terminalRepo,
         workspaceController: workspaceController,
-        deps: AppShellDeps(
-          inboxRepository: KvInboxRepository(MemoryKvStore()),
-          pushController: pushController,
-          latencyTracker: tracker,
-        ),
+        inboxRepository: KvInboxRepository(MemoryKvStore()),
+        pushController: pushController,
+        latencyTracker: tracker,
         frames: 6,
       );
 

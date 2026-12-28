@@ -29,6 +29,7 @@ abstract interface class SshSessionAux {
     String? cwd,
     String? harness,
     String? prompt,
+    String? workspace,
   });
 
   /// Signals that the terminal gained focus (`{"op":"focus"}`) over

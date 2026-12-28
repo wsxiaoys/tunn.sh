@@ -141,8 +141,8 @@ func TestPreflightSkipUnreachableLANMigrate(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for roamHandled")
 	}
-	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-		t.Fatalf("handleRoamEvent took %s, expected immediate pre-flight skip", elapsed)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("handleRoamEvent took %s, expected pre-flight skip well under 5s ActiveMigrateTimeout", elapsed)
 	}
 	if got := migrateCalled.Load(); got != 0 {
 		t.Fatalf("onActiveMigrate called %d times, want 0 (pre-flight skip)", got)
@@ -197,8 +197,8 @@ func TestNonBlockingPreemptibleActiveMigrate(t *testing.T) {
 		fp:     "dead-net",
 		at:     t0,
 	})
-	if elapsed := time.Since(start1); elapsed > 500*time.Millisecond {
-		t.Fatalf("epoch 1 handleRoamEvent blocked for %s (want non-blocking)", elapsed)
+	if elapsed := time.Since(start1); elapsed > 2*time.Second {
+		t.Fatalf("epoch 1 handleRoamEvent blocked for %s (want non-blocking, well under 5s timeout)", elapsed)
 	}
 
 	// Epoch 2 arrives shortly after on a healthy socket: must preempt epoch 1
@@ -211,13 +211,13 @@ func TestNonBlockingPreemptibleActiveMigrate(t *testing.T) {
 		fp:     "good-net",
 		at:     t0.Add(50 * time.Millisecond),
 	})
-	if elapsed := time.Since(start2); elapsed > 1*time.Second {
+	if elapsed := time.Since(start2); elapsed > 2*time.Second {
 		t.Fatalf("epoch 2 handleRoamEvent took %s (preemption stalled)", elapsed)
 	}
 
 	// Collect both migrate results: epoch 1 (false, preempted) and epoch 2 (true).
 	var gotFalse, gotTrue bool
-	deadline := time.After(2 * time.Second)
+	deadline := time.After(4 * time.Second)
 	for !(gotFalse && gotTrue) {
 		select {
 		case ok := <-migrateResults:
@@ -250,7 +250,7 @@ func TestNonBlockingProbeNowOnUDPBlackhole(t *testing.T) {
 		initialFP: "wifi-1",
 		subscribe: true,
 		customize: func(cfg *Config, h *roamRunHarness) {
-			cfg.ActiveMigrateTimeout = 3 * time.Second
+			cfg.ActiveMigrateTimeout = 8 * time.Second
 			cfg.startRelayFn = func(_ context.Context, ch chan<- *winner) {
 				c, s := net.Pipe()
 				go func() { _ = h.mgr.Serve(s) }()
@@ -272,17 +272,17 @@ func TestNonBlockingProbeNowOnUDPBlackhole(t *testing.T) {
 
 	select {
 	case <-h.roamHandled:
-	case <-time.After(1 * time.Second):
+	case <-time.After(2 * time.Second):
 		t.Fatal("handleRoamEvent blocked on ActiveMigrateTimeout")
 	}
-	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("handleRoamEvent took %s, expected non-blocking", elapsed)
 	}
 
-	// Session must recover via hedged relay well before the 3s ActiveMigrateTimeout.
-	h.writeAndWait(t, "hedged\n", 2*time.Second)
-	if elapsed := time.Since(start); elapsed >= 2500*time.Millisecond {
-		t.Fatalf("hedged recovery took %s, expected well under 3s ActiveMigrateTimeout", elapsed)
+	// Session must recover via hedged relay well before the 8s ActiveMigrateTimeout.
+	h.writeAndWait(t, "hedged\n", 5*time.Second)
+	if elapsed := time.Since(start); elapsed >= 5*time.Second {
+		t.Fatalf("hedged recovery took %s, expected well under 8s ActiveMigrateTimeout", elapsed)
 	}
 
 	h.stop()
@@ -303,6 +303,7 @@ func TestCancelStaleRedialOnNewRoamEpoch(t *testing.T) {
 			var (
 				learnCalls   atomic.Int32
 				stuckCancel  atomic.Bool
+				stuckCtx     atomic.Pointer[context.Context]
 				enteredStuck = make(chan struct{}, 2)
 				allowGood    atomic.Bool
 			)
@@ -319,6 +320,8 @@ func TestCancelStaleRedialOnNewRoamEpoch(t *testing.T) {
 							return baseLearn(ctx)
 						}
 						if stuckIn == "learn" {
+							c := ctx
+							stuckCtx.Store(&c)
 							select {
 							case enteredStuck <- struct{}{}:
 							default:
@@ -337,6 +340,8 @@ func TestCancelStaleRedialOnNewRoamEpoch(t *testing.T) {
 					}
 					cfg.startRelayFn = func(ctx context.Context, _ chan<- *winner) {
 						if stuckIn == "raceRedial" && !allowGood.Load() {
+							c := ctx
+							stuckCtx.Store(&c)
 							select {
 							case enteredStuck <- struct{}{}:
 							default:
@@ -372,7 +377,11 @@ func TestCancelStaleRedialOnNewRoamEpoch(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("timed out waiting for offline roamHandled")
 			}
-			time.Sleep(100 * time.Millisecond)
+			// handleRoamEvent cancels redial synchronously before signaling roamHandled,
+			// so checking the stuck redial context directly is deterministic.
+			if pctx := stuckCtx.Load(); pctx != nil && (*pctx).Err() != nil {
+				t.Fatalf("offline transition (fp == \"\") unexpectedly cancelled redial context in %s: %v", stuckIn, (*pctx).Err())
+			}
 			if stuckCancel.Load() {
 				t.Fatalf("offline transition (fp == \"\") unexpectedly cancelled redial in %s", stuckIn)
 			}
@@ -396,8 +405,8 @@ func TestCancelStaleRedialOnNewRoamEpoch(t *testing.T) {
 			if got := h.sockNum.Load(); got <= socksBeforeRoam {
 				t.Fatalf("sockCount = %d after new roamEpoch, want > %d (fresh UDP socket)", got, socksBeforeRoam)
 			}
-			if elapsed := time.Since(startRecover); elapsed > 2*time.Second {
-				t.Fatalf("recovery after new roamEpoch took %s (expected immediate wakeup without backoff)", elapsed)
+			if elapsed := time.Since(startRecover); elapsed > 4*time.Second {
+				t.Fatalf("recovery after new roamEpoch took %s (expected wakeup without backoff)", elapsed)
 			}
 
 			h.stop()

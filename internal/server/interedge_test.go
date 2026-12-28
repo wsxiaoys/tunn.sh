@@ -1,8 +1,8 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
-	"net"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -11,17 +11,13 @@ import (
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/testport"
 )
 
 // freeEdgeAddr is a loopback HOST:PORT nothing listens on.
 func freeEdgeAddr(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	return ln.Addr().String()
+	return testport.FreeTCPAddr(t)
 }
 
 // newRedisServer builds a server on mr with inter-edge address edgeAddr.
@@ -88,7 +84,7 @@ func TestInterEdgeTwoServers(t *testing.T) {
 	}
 	waitFor(t, "A's advertised address", func() bool { v, _ := mr.Get("tunn:edge:" + edgeA); return v == addrA })
 
-	s1, err := b.Peers.Session(addrA)
+	s1, err := b.Peers.Session(context.Background(), addrA)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +94,7 @@ func TestInterEdgeTwoServers(t *testing.T) {
 	if _, err := s1.Ping(); err != nil {
 		t.Fatalf("ping A over the inter-edge session: %v", err)
 	}
-	s2, err := b.Peers.Session(addrA)
+	s2, err := b.Peers.Session(context.Background(), addrA)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +107,7 @@ func TestInterEdgeTwoServers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("B resolves A's node: %v", err)
 	}
-	st, err := b.Mesh.Open(tg, proto.StreamSSH)
+	st, err := b.Mesh.Open(context.Background(), tg, proto.StreamSSH)
 	if err != nil {
 		t.Fatalf("B opens A's node: %v", err)
 	}

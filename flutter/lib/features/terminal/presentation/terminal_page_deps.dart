@@ -1,11 +1,10 @@
 import 'package:flutter/foundation.dart';
-import 'package:tunn_app/core/domain/dev_preview_host.dart';
-import 'package:tunn_app/core/domain/dev_preview_view_pool.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
 import 'package:tunn_app/features/terminal/domain/blocked_agent_target.dart';
 import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_dev_preview_bridge.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
 /// Which native picker the terminal's upload action should open.
 enum TerminalUploadSource {
@@ -21,40 +20,53 @@ enum TerminalUploadSource {
 typedef TerminalUploadFilePicker =
     Future<List<SftpUploadFile>?> Function(TerminalUploadSource source);
 
+/// Opens [url] in the unified room Browser from a terminal link tap.
+/// [initialCommentMode] defaults to `true` for loopback links rewritten to
+/// `<node>.tunn` and `false` for non-loopback links.
+typedef TerminalOpenBrowserUrl =
+    void Function(String url, {bool initialCommentMode});
+
+/// Sends a formatted inline-comment prompt to [session] using the terminal's
+/// compose-send flow (120ms delayed Enter flush + confirmation toast).
+typedef TerminalSendCommentsPrompt =
+    bool Function(
+      TerminalSessionController session,
+      String prompt,
+      int commentCount,
+    );
+
 /// Optional dependencies and configuration for `TerminalPage`.
 class TerminalPageDeps {
   const TerminalPageDeps({
     this.draftStore,
     this.uploadFilePicker,
     this.onOpenBrowserUrl,
-    this.devPreviewHost,
-    this.devPreviewBridgeFactory,
-    this.devPreviewViewPool,
+    this.onRestoreFloatedBrowser,
+    this.onRegisterCommentSender,
     this.blockedTargets,
     this.onSelectBlockedTarget,
-    this.nextBlockedPillDuration = const Duration(seconds: 7),
+    this.nextBlockedPillDuration = const Duration(seconds: 10),
     this.screenshotEvents,
     this.captureScreenshotOverride,
     this.recentScreenshotTtl = const Duration(seconds: 30),
+    this.backTooltip = 'Room',
+    this.backTooltipListenable,
   });
 
   final ComposeDraftStore? draftStore;
   final TerminalUploadFilePicker? uploadFilePicker;
 
-  /// Opens [url] in the room Browser. Null disables the tap-to-open flow, so a
-  /// tap on a printed URL does nothing.
-  final ValueChanged<String>? onOpenBrowserUrl;
+  /// Opens [url] in the unified room Browser. Null disables the tap-to-open
+  /// flow, so a tap on a printed URL does nothing.
+  final TerminalOpenBrowserUrl? onOpenBrowserUrl;
 
-  /// Optional host capabilities for in-terminal Dev Preview bookmarking and
-  /// per-origin `Host: localhost` rewriting.
-  final DevPreviewHost? devPreviewHost;
+  /// Restores a floated browser window in the room Browser.
+  final ValueChanged<TerminalFloatingItem>? onRestoreFloatedBrowser;
 
-  /// Optional factory that creates a live WebView bridge for the in-terminal
-  /// Dev Preview overlay. When null, loopback links open in [onOpenBrowserUrl].
-  final TerminalDevPreviewBridgeFactory? devPreviewBridgeFactory;
-
-  /// Optional global keep-alive pool for in-terminal Dev Preview views.
-  final DevPreviewViewPool? devPreviewViewPool;
+  /// Registers `TerminalPage`'s compose-send handler with the host shell so
+  /// comments submitted from `BrowserPage` deliver via the active terminal
+  /// session's 120ms Enter-flush flow. Cleared with `null` on dispose.
+  final ValueChanged<TerminalSendCommentsPrompt?>? onRegisterCommentSender;
 
   /// Ordered list of other `blocked` agents in the room (excluding the
   /// currently viewed `(node, tab)`), surfaced as a floating "Next blocked"
@@ -77,4 +89,12 @@ class TerminalPageDeps {
 
   /// How long a captured screenshot remains armed on the upload keycap.
   final Duration recentScreenshotTtl;
+
+  /// Tooltip for the terminal header back button when [backTooltipListenable]
+  /// is null (defaults to `'Room'`).
+  final String backTooltip;
+
+  /// Optional live tooltip label for the terminal header back button (e.g.
+  /// updating from `'Inbox'` to `'Room'` when the last unread alert resolves).
+  final ValueListenable<String>? backTooltipListenable;
 }

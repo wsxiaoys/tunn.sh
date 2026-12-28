@@ -2,6 +2,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/platform/external_url_opener.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
@@ -29,9 +30,7 @@ void main() {
   /// Pumps a [TerminalPage] in Input line mode with one connected session and
   /// returns the live [FakeTerminalSession] so tests can inspect what reached
   /// the wire.
-  Future<FakeTerminalSession> pumpInputLineTerminal(
-    WidgetTester tester,
-  ) async {
+  Future<FakeTerminalSession> pumpInputLineTerminal(WidgetTester tester) async {
     final session = FakeTerminalSession();
     await pumpTerminalPage(
       tester,
@@ -42,21 +41,20 @@ void main() {
     return session;
   }
 
-  testWidgets(
-    'opens in Direct mode by default without the input field',
-    (tester) async {
-      final session = FakeTerminalSession();
-      await pumpTerminalPage(tester, session: session, hostName: 'direct-mode');
+  testWidgets('opens in Direct mode by default without the input field', (
+    tester,
+  ) async {
+    final session = FakeTerminalSession();
+    await pumpTerminalPage(tester, session: session, hostName: 'direct-mode');
 
-      expect(find.byType(TextField), findsNothing);
-      expect(find.byType(TerminalKeyboardBar), findsOneWidget);
-      expect(
-        tester.widget<VtTerminalView>(find.byType(VtTerminalView)).readOnly,
-        isFalse,
-      );
-      expect(session.sent, isEmpty);
-    },
-  );
+    expect(find.byType(TextField), findsNothing);
+    expect(find.byType(TerminalKeyboardBar), findsOneWidget);
+    expect(
+      tester.widget<VtTerminalView>(find.byType(VtTerminalView)).readOnly,
+      isFalse,
+    );
+    expect(session.sent, isEmpty);
+  });
 
   testWidgets(
     'compact phone always keeps the keyboard bar (Esc/Tab/Ctrl/Alt, [N], upload) when the iPad preference is OFF, and has no header toggle',
@@ -224,6 +222,44 @@ void main() {
       'draft text',
     );
   });
+
+  testWidgets(
+    'header input-line toggle schedules a single TerminalPage rebuild per tap',
+    (tester) async {
+      await pumpInputLineTerminal(tester);
+
+      final previousRebuildCallback = debugOnRebuildDirtyWidget;
+      addTearDown(() => debugOnRebuildDirtyWidget = previousRebuildCallback);
+
+      var terminalPageRebuilds = 0;
+      var themeBuilderRebuilds = 0;
+      debugOnRebuildDirtyWidget = (element, builtOnce) {
+        if (element.widget is TerminalPage) {
+          terminalPageRebuilds += 1;
+        } else if (element.widget is Scaffold) {
+          themeBuilderRebuilds += 1;
+        }
+        previousRebuildCallback?.call(element, builtOnce);
+      };
+
+      // Hide input line: themeController notifies once, TerminalPage state does
+      // not also schedule a redundant setState rebuild.
+      await tester.tap(find.byTooltip('Hide input line'));
+      await tester.pump();
+      expect(terminalPageRebuilds, 0);
+      expect(themeBuilderRebuilds, 1);
+      expect(find.byType(TextField), findsNothing);
+
+      // Show input line again: again at most one rebuild.
+      terminalPageRebuilds = 0;
+      themeBuilderRebuilds = 0;
+      await tester.tap(find.byTooltip('Input line'));
+      await tester.pump();
+      expect(terminalPageRebuilds, 0);
+      expect(themeBuilderRebuilds, 1);
+      expect(find.byType(TextField), findsOneWidget);
+    },
+  );
 
   testWidgets(
     'input-line toggle persists across TerminalPage recreation and app restart',
@@ -520,7 +556,10 @@ void main() {
       ) = await pumpTerminalPage(
         tester,
         hostName: 'box',
-        deps: TerminalPageDeps(onOpenBrowserUrl: opened.add),
+        deps: TerminalPageDeps(
+          onOpenBrowserUrl: (url, {initialCommentMode = false}) =>
+              opened.add(url),
+        ),
       );
       controller.writeTerminal(output);
       await tester.pump();
@@ -689,8 +728,8 @@ void main() {
       controller.writeTerminal('VITE ready at http://localhost:5173\r\n');
       await tester.pump();
 
-      // Tap directly on the printed URL; with onOpenBrowserUrl omitted (null)
-      // and no devPreviewBridgeFactory, no action sheet opens.
+      // Tap directly on the printed URL; with onOpenBrowserUrl omitted (null),
+      // no action sheet opens.
       await tapCell(tester, const VtCellOffset(20, 0));
 
       expect(find.text('Open'), findsNothing);

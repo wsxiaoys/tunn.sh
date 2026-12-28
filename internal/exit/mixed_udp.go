@@ -13,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"tunn.sh/internal/proxyutil"
 )
 
 const (
@@ -327,6 +329,10 @@ func (s *MixedServer) handleSOCKS5UDPAssociate(conn net.Conn, br *bufio.Reader, 
 		_ = writeSOCKS5Reply(conn, socks5RepGeneralFailure)
 		return
 	}
+	if s.cfg.Client == nil {
+		_ = writeSOCKS5Reply(conn, socks5ReplyForErr(ErrNoExitNode))
+		return
+	}
 
 	dialCtx, dialCancel := context.WithTimeout(s.ctx, mixedHandshakeTimeout)
 	udpSess, err := s.cfg.Client.OpenUDP(dialCtx)
@@ -499,18 +505,10 @@ func (s *MixedServer) isSelfUDPTarget(target TargetAddr) bool {
 		return false
 	}
 	ap, ok := udpAddrToAddrPort(udpConn.LocalAddr())
-	if !ok || ap.Port() != target.Port {
+	if !ok {
 		return false
 	}
-	h := strings.TrimRight(strings.ToLower(stripBrackets(host)), ".")
-	if h == "" {
-		return false
-	}
-	if h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.EqualFold(h, ap.Addr().String()) {
-		return true
-	}
-	ip, err := netip.ParseAddr(h)
-	return err == nil && ip.Unmap().IsLoopback()
+	return proxyutil.IsSelfTarget(host, int(target.Port), ap.Addr().String(), int(ap.Port()))
 }
 
 func (s *MixedServer) udpReadLoop(udpConn *net.UDPConn) {
@@ -552,7 +550,7 @@ func (s *MixedServer) udpReadLoop(udpConn *net.UDPConn) {
 		// Always send STUN probes (UDP/3478) directly so NAT detection and P2P
 		// hole-punching measure the real WAN mapping instead of the exit node's
 		// IP, even when the target host (e.g. tunn.sh) routes through the exit.
-		if target.Port == stunUDPPort || s.shouldRouteDirect(targetHost) {
+		if target.Port == stunUDPPort || s.ShouldRouteDirect(targetHost) {
 			assoc.sendDirect(target, payload, udpConn)
 			continue
 		}

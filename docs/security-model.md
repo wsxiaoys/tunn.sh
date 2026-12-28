@@ -53,9 +53,10 @@ flowchart LR
 | --- | --- | --- |
 | **Interactive sessions & files** | Terminal I/O, shell commands, environment variables, SFTP file contents, and SSH agent forwarding traffic. | Connection timing, source IPs, which caller reached which node, and byte volume when using the central relay fallback. |
 | **Port forwarding & `tunn up`** | Loopback HTTP/HTTPS/WebSocket traffic forwarded via `ssh -L`, `ssh -D`, `tunn up`, or the in-app browser. | None beyond the outer SSH tunnel metadata above (local loopback targets are only visible inside the encrypted SSH channel). |
-| **Exit Node & Mobile System VPN** | Outbound TCP/UDP payloads and target destinations routed over end-to-end `tunn-exit/1` QUIC (pinned to the exit node's `host_ed25519`), either directly or via a blind external AMP Geneve UDP forwarder. Exit traffic never traverses the central TCP relay or an in-room peer relay. | Direct-link and external AMP relay signaling metadata only (which caller requested candidates/AMP relays for which exit node, plus sanitized caller/callee public network anchors—public IP, region, and public candidates—sent to configured AMP upstreams, and outer UDP endpoints/byte volume when an AMP relay is used). |
+| **Public web expose (`ssh -R`, opt-in)** | Local services not forwarded with `-R`, and SSH private keys. | **Plaintext HTTP/WebSocket/SSE traffic** on explicitly forwarded `-R` routes (outside the E2EE blind-relay invariant), public route hostnames (`<room-id>.<expose-domain>` / `<name>-<room-id>.<expose-domain>`), Basic Auth credentials when `--auth` is set, and request/byte telemetry. Disabled unless `--expose-domain` / `TUNN_EXPOSE_DOMAIN` is configured. |
+| **Exit Node & Mobile System VPN** | Outbound TCP/UDP payloads and target destinations routed over end-to-end `tunn-exit/1` QUIC (pinned to the exit node's `host_ed25519`), either directly or via a blind in-room peer relay or external AMP Geneve UDP forwarder. Exit traffic never traverses the central TCP relay. | Direct-link and peer/AMP relay signaling metadata only (which caller requested candidates or peer/AMP relays for which exit node, plus sanitized caller/callee public network anchors—public IP, region, and public candidates—sent to configured AMP upstreams, and outer UDP endpoints/byte volume when a peer or AMP relay is used). |
 | **Identity & keys** | SSH private keys (device, app, and node `host_ed25519` private keys never leave their host). | SSH public keys and SHA-256 fingerprints, room membership, and member roles (`ssh`, `app`, `node`). |
-| **Node directory & presence** | Local filesystem, running processes, or shell contents. | Node names, optional notes (up to 240 runes), OS/arch platform, NAT class, holding-edge region, online/offline status, and direct-link candidates during signaling. |
+| **Node directory & presence** | Local filesystem, `~/.config/tunn.sh/NOTES.md` Markdown body (read only over E2EE SSH), running processes, or shell contents. | Node names, optional `NOTES.md` YAML frontmatter `description:` (up to 240 runes, cached for up to 30 days while offline), OS/arch platform, NAT class, holding-edge region, online/offline status, and direct-link candidates during signaling. |
 | **Device pairing** | Pairing URL secret in the `#fragment` is never sent in HTTP `GET` requests to the web origin; the app presents it only over the `/v1/pair` WebSocket after signing a challenge. | Pending pairing claims (device public key, fingerprint, label) while awaiting TUI approval, and pairing rate-limit counters by IP. |
 | **Push alerts (E2EE)** | Alert payload plaintext: agent app name, state, title, message, workspace, and terminal snippet. Both the relay and APNs/FCM receive only opaque ciphertext, signature, and a per-recipient wrapped DEK. | Push routing metadata: recipient device fingerprint, APNs/FCM device push token, platform (`ios`/`android`), environment (`prod`/`sandbox`), room ID, node name, node `host_ed25519` public key, and opaque alert ID. |
 | **Live Activity / Live Status (opt-in)** | Tab titles, workspace paths, prompts, messages, and terminal text are never included. | Only if a paired app explicitly opts in (`push live --enabled true`): desensitized room-level agent state counts (`working`, `blocked`, `error`, `done`) forwarded to APNs/FCM. |
@@ -112,9 +113,9 @@ flowchart LR
   `~/.local/share/tunn.sh/known_hosts`, preventing LAN spoofing from poisoning
   the managed `known_hosts` file.
 - **Peer-relay & external AMP relay blindness (Geneve UDP forwarding):** When
-  direct LAN/WAN fails or degrades, an in-room peer relay (for SSH) or an
-  external AMP relay (for SSH or Exit Node) forwards **Geneve-encapsulated UDP
-  packets** blindly without terminating QUIC or TLS. Caller and target still
+  direct LAN/WAN fails or degrades, an in-room peer relay or an external AMP
+  relay (for SSH or Exit Node) forwards **Geneve-encapsulated UDP packets**
+  blindly without terminating QUIC or TLS. Caller and target still
   perform the QUIC TLS 1.3 handshake **end-to-end** with each other, pinning the
   target node's `host_ed25519` key:
   - For in-room peer relays, the control plane arms a 24-bit Geneve VNI slot
@@ -150,11 +151,11 @@ flowchart LR
   without dropping or duplicating bytes.
 - On `OPEN`, the client generates a 16-byte random session ID (`SID`) and a
   32-byte random session secret.
-- On `REATTACH` (wire protocol v2), the client sends a 1-RTT reattach frame
+- On `REATTACH` (wire protocol v3), the client sends a 1-RTT reattach frame
   containing `sid || epoch || peer_recv_off || mac`, where `epoch` is a strictly
   monotonic per-session counter and `mac` is:
   ```text
-  HMAC-SHA256(secret, "tunnres-reattach-v2" || sid || epoch || peer_recv_off)
+  HMAC-SHA256(secret, "tunnres-reattach-v3" || sid || epoch || peer_recv_off)
   ```
   The session secret is never transmitted during reattach, monotonic `epoch`
   values prevent replay without a server challenge round-trip, and the node
@@ -211,30 +212,67 @@ content:
 
 ### Port Forwarding, Exit Node & Unified Proxy Boundaries
 
-- **Loopback-only SSH forwarding, no `-R`:** The node's embedded `sshd` accepts
-  only `session` and `direct-tcpip` channels and rejects all reverse-forwarding
-  (`-R`) global requests (`handleGlobalRequests` succeeds only for
-  `keepalive@openssh.com`). Every `direct-tcpip` request (`ssh -L`, `ssh -D`,
-  or `*.tunn` browser proxy traffic) is validated by `isLoopback` and permitted
-  only to `127.0.0.1`, `::1`, or `localhost` on the node—preventing lateral
-  pivoting to other hosts on the node's network.
+- **Loopback-only SSH forwarding, no `-R` on nodes:** The node's embedded `sshd`
+  accepts only `session` and `direct-tcpip` channels and rejects all
+  reverse-forwarding (`-R`) global requests (`handleGlobalRequests` succeeds
+  only for `keepalive@openssh.com`). Every `direct-tcpip` request (`ssh -L`,
+  `ssh -D`, or `*.tunn` browser proxy traffic) is validated by `isLoopback` and
+  permitted only to `127.0.0.1`, `::1`, or `localhost` on the node—preventing
+  lateral pivoting to other hosts on the node's network.
+- **Opt-in public web expose (`ssh -R` via `expose@tunn.sh`):** When a server
+  operator enables `--expose-domain` (`TUNN_EXPOSE_DOMAIN`, disabled by
+  default), `tunn.sh` runs an **opt-in L7 TLS-terminating reverse proxy** on
+  the edge HTTP listener (`edgehttp`) for authenticated room devices and
+  unrestricted nodes (`tcpip-forward` / `forwarded-tcpip` on the edge server,
+  never on node `sshd`). Unlike node-to-node SSH, Exit Node, and `tunn up`
+  traffic, public expose **intentionally operates outside the E2EE blind-relay
+  invariant**: the edge terminates TLS, enforces Host routing and optional Basic
+  Auth, and proxies plaintext HTTP/1.1, WebSocket, and SSE streams to the
+  forwarding OpenSSH client (and over `interedge` when a request lands on a peer
+  edge):
+  - **Hard Host isolation:** Public expose is served exclusively on a dedicated
+    `--expose-domain` (for example `expose.example.com`), never on `*.tunn.sh`.
+    The top-level `edgehttp` handler dispatches requests matching
+    `<label>.<expose-domain>` exclusively to the expose reverse proxy—never
+    falling through to `/v1/pair`, `/install.sh`, `/healthz`, or the root
+    landing page—and returns `404 Not Found` for unknown, inactive, apex, or
+    multi-label hostnames without leaking room existence.
+  - **`X-Tunn-*` stripping for fail-closed backends:** Before forwarding any
+    public request, `edgehttp` strips every incoming `X-Tunn-*` header
+    (case-insensitive) and sets `X-Forwarded-Host` and
+    `X-Forwarded-Proto: https`. Backends that authenticate room callers via
+    node-injected identity headers (`X-Tunn-Key`, `X-Tunn-Name`, `X-Tunn-Room`
+    on private `<node>.tunn:<port>` connections) remain **fail-closed** when
+    exposed publicly: public callers can never spoof caller identity headers.
+  - **`Host` rewriting, Basic Auth, and revocation:** `Host` is rewritten to
+    `localhost` by default (preventing local dev-server DNS-rebinding errors;
+    pass `--preserve-host` to forward the public `Host` unchanged). Optional
+    `--auth user:pass` is verified in constant time
+    (`subtle.ConstantTimeCompare`) before forwarding, and pending `-R` routes
+    remain hidden until `expose@` session flags are applied. Unknown keys,
+    keyless clients, and restricted nodes are rejected; revoking or restricting
+    an owning key immediately tears down its active expose routes and closes the
+    backing SSH connection.
 - **Exit Node (`tunn-exit/1`):** A room node can serve as an outbound internet
   Exit Node over a dedicated QUIC ALPN (`tunn-exit/1`):
-  - **Host-key-pinned QUIC, direct or via external AMP relay:** Exit connections
+  - **Host-key-pinned QUIC, direct or via peer/AMP relay:** Exit connections
     reuse the node's host-key-pinned QUIC listener (`pinTLS`), one-time punch
     token SNI, and an isolated TLS config with `SessionTicketsDisabled` (so
     0-RTT never applies to exit connections). Exit traffic never falls back to
-    the central TCP relay or an in-room peer relay, but may traverse an
-    external AMP Geneve UDP forwarder (`RelayOffer.Amp == true`, including
-    fallback on high RTT or port-hop exhaustion) while keeping `tunn-exit/1`
-    QUIC TLS 1.3 end-to-end between caller and exit node. Nodes started with
-    `--peer-relay=false` / `TUNN_PEER_RELAY=false` do not advertise or serve
-    Exit Node connections.
-  - **Stream 0 SSH-key challenge-response authentication:** Any extra stream
-    opened before authentication completes immediately closes the connection.
-    On Stream 0, the node issues a 32-byte random nonce and the caller signs
-    `"tunn-exit/1" || nodeHostPub || nonce` with its room-authorized SSH key
-    (up to 16 proofs). On verification, the node atomically checks room
+    the central TCP relay, but may traverse either an in-room peer relay or an
+    external AMP relay as a blind Geneve UDP forwarder (including fallback on
+    high RTT or port-hop exhaustion) while keeping `tunn-exit/1` QUIC TLS 1.3
+    end-to-end between caller and exit node with Stream 0 SSH authentication.
+    Nodes started with `--peer-relay=false` / `TUNN_PEER_RELAY=false` do not
+    advertise or serve Exit Node connections.
+  - **Stream 0 SSH-key 1-flight EKM authentication:** Both sides derive a
+    32-byte connection-bound challenge from TLS 1.3 `ExportKeyingMaterial`
+    (`"tunn-exit/1-auth"`), and the caller sends `[version][flags][proofs]` in
+    one flight signing `"tunn-exit/1" || nodeHostPub || challenge` with its
+    room-authorized SSH key (up to 16 proofs). Any Stream 1+ opened
+    concurrently with Stream 0 waits in the QUIC accept queue until Stream 0
+    authentication completes (bounded by `prefaceTimeout`) and is never served
+    if authentication fails. On verification, the node atomically checks room
     membership and registers the connection in `exitRegistry` under its
     authorization lock (`authExitConn`), closing the TOCTOU window with
     `setKeys` revocation (`exitRegistry.CloseByOwner`).
@@ -380,6 +418,20 @@ We prefer to be explicit about where trust still exists today:
    services on online room nodes via the pooled `ssh -D` proxy. Isolate host
    loopback (e.g., separate network namespace) when running untrusted local
    sandboxes alongside `tunn up`.
+7. **Opt-in public expose (`ssh -R`) L7 boundary & `room.ID` / `LANAuthToken` trade-off:**
+   Exposing a local HTTP service with `ssh -R ... expose@tunn.sh` intentionally
+   terminates TLS at the edge server (`edgehttp`) outside the E2EE blind-relay
+   invariant, so the edge server sees plaintext HTTP/WebSocket/SSE payloads for
+   that tunnel. In addition, room-scoped expose URLs
+   (`https://<room-id>.<expose-domain>` and
+   `https://<name>-<room-id>.<expose-domain>`) disclose `room.ID` to anyone who
+   receives the public URL. Because `room.ID` is the hash input for
+   `mdns.LANAuthToken(room)` (`internal/x/link/internal/mdns/token.go`), an
+   attacker on the same LAN who learns a public expose URL can derive the
+   room's mDNS LAN direct-link admission token. That token only gates off-relay
+   LAN QUIC connection admission; reaching any node still requires inner SSH
+   public-key authentication with an authorized room key and pinned host-key
+   verification.
 
 ---
 
@@ -405,3 +457,4 @@ We prefer to be explicit about where trust still exists today:
 | Mobile System VPN (gVisor userspace netstack, Fake-IP DNS, OS TUN fd bridge) | [internal/tun/engine.go](../internal/tun/engine.go), [internal/tun/stack.go](../internal/tun/stack.go), [internal/tun/dns.go](../internal/tun/dns.go), [internal/tun/device.go](../internal/tun/device.go) |
 | Self-update URL prefix pinning (`DefaultAllowedURLPrefix`, `ValidateDownloadURL`, SSH fallback refusal) | [internal/selfupdate/selfupdate.go](../internal/selfupdate/selfupdate.go) |
 | Locally rendered built-in `SKILL.md` & room ID validation (`ValidRoom`, `InstallRoom`) | [internal/skill/skill.go](../internal/skill/skill.go), [internal/node/skill.go](../internal/node/skill.go), [internal/clientsync/sync.go](../internal/clientsync/sync.go), [cmd/tunn/install.go](../cmd/tunn/install.go) |
+| Opt-in public web expose (`ssh -R` edge forwarding, route leases & revocation, Host-isolated `edgehttp` proxy, `X-Tunn-*` stripping, `interedge` HTTP/WS/SSE forwarding) | [internal/expose/hostname.go](../internal/expose/hostname.go), [internal/expose/registry.go](../internal/expose/registry.go), [internal/server/expose.go](../internal/server/expose.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go), [internal/edgehttp/expose.go](../internal/edgehttp/expose.go), [internal/interedge/splice.go](../internal/interedge/splice.go) |

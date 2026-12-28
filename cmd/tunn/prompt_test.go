@@ -125,9 +125,9 @@ func TestChooseModelRejectsUnavailableMuxer(t *testing.T) {
 }
 
 func TestShellChoicesMarksUnavailableFromLookPath(t *testing.T) {
-	origLookPath := lookPath
-	t.Cleanup(func() { lookPath = origLookPath })
-	lookPath = func(file string) (string, error) {
+	origLookPath := appDeps.LookPath
+	t.Cleanup(func() { appDeps.LookPath = origLookPath })
+	appDeps.LookPath = func(file string) (string, error) {
 		if file == "zellij" {
 			return "/usr/local/bin/zellij", nil
 		}

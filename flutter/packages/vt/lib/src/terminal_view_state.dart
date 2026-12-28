@@ -393,11 +393,7 @@ class VtTerminalViewState extends State<VtTerminalView> {
   /// Installs a selection between [start] and [end] in the terminal engine.
   ///
   /// Uses [mode] if provided, otherwise [selectionMode].
-  void setSelection(
-    GridPoint start,
-    GridPoint end, {
-    VtSelectionMode? mode,
-  }) {
+  void setSelection(GridPoint start, GridPoint end, {VtSelectionMode? mode}) {
     final effectiveMode = mode ?? _selectionMode;
     _selectionMode = effectiveMode;
     final sel = widget.terminal.selectRange(
@@ -452,10 +448,7 @@ class VtTerminalViewState extends State<VtTerminalView> {
     if (sel == null) {
       return null;
     }
-    final formatter = TerminalFormatter(
-      widget.terminal,
-      unwrap: true,
-    );
+    final formatter = TerminalFormatter(widget.terminal, unwrap: true);
     try {
       return formatter.formatText(selection: sel);
     } finally {
@@ -525,9 +518,10 @@ class VtTerminalViewState extends State<VtTerminalView> {
         ? (localPosition.dx / size.width).floor().clamp(0, cols - 1)
         : 0;
     final y = size.height > 0
-        ? ((localPosition.dy + intraScrollY) / size.height)
-              .floor()
-              .clamp(0, rows - 1)
+        ? ((localPosition.dy + intraScrollY) / size.height).floor().clamp(
+            0,
+            rows - 1,
+          )
         : 0;
     return VtCellOffset(x, y);
   }
@@ -555,6 +549,10 @@ class VtTerminalViewState extends State<VtTerminalView> {
     final devicePixelRatio =
         MediaQuery.maybeDevicePixelRatioOf(context) ??
         View.of(context).devicePixelRatio;
+    final paddingVertical = widget.padding?.vertical ?? 0.0;
+    final effectiveStableViewportHeight = widget.stableViewportHeight != null
+        ? math.max(0.0, widget.stableViewportHeight! - paddingVertical)
+        : null;
 
     Widget child = NotificationListener<ScrollNotification>(
       onNotification: _handleScrollNotification,
@@ -574,6 +572,7 @@ class VtTerminalViewState extends State<VtTerminalView> {
             autoResize: widget.autoResize,
             lockMainBufferHeight: widget.lockMainBufferHeight,
             keyboardInset: widget.keyboardInset,
+            stableViewportHeight: effectiveStableViewportHeight,
             devicePixelRatio: devicePixelRatio,
             stickToBottom: _stickToBottom,
             hasOnResize: widget.onResize != null,

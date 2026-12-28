@@ -11,7 +11,7 @@ extension _AppShellInbox on _AppShellState {
     Widget buildPage({required bool showDeniedHint}) => InboxPage(
       controller: controller,
       hasOpenWork: _hasOpenWork,
-      palette: widget.themeController.palette,
+      palette: _themeController.palette,
       entries: _inboxCoordinator.entries,
       onCloseDrawer: onCloseDrawer,
       actions: InboxPageActions(
@@ -20,7 +20,10 @@ extension _AppShellInbox on _AppShellState {
         onMarkAllRead: _inboxCoordinator.markAllRead,
         onOpenItem: onOpenItemOverride ?? _onOpenInboxItem,
         onOpenRoomTab:
-            onOpenRoomTabOverride ?? () => _navigationCoordinator.selectTab(1),
+            onOpenRoomTabOverride ??
+            () => _navigationCoordinator.navigateToRoom(
+              section: RoomSection.agents,
+            ),
         onOpenAppearance: _openAppearance,
         onOpenNetwork: () => unawaited(_openNetwork()),
         networkSubtitle: formatNetworkSummary(
@@ -28,8 +31,6 @@ extension _AppShellInbox on _AppShellState {
           vpnModeEnabled: _browserWorkspace.vpnModeEnabled,
         ),
         onSendFeedback: _openFeedback,
-        activeWebTabCount: _browserWorkspace.tabCount,
-        onOpenWebHub: () => unawaited(_openWebHub()),
         onDisconnect: _disconnect,
       ),
       pushHint: InboxPushHintConfig(
@@ -66,15 +67,15 @@ extension _AppShellInbox on _AppShellState {
         widePresentation: AdaptiveWidePresentation.rightDrawer,
         drawerWidth: 400,
         wideSurfaceKey: const ValueKey('wide-inbox-drawer'),
-        backgroundColor: widget.themeController.palette.canvasFor(
+        backgroundColor: _themeController.palette.canvasFor(
           Theme.of(context).brightness,
         ),
         builder: (drawerContext) => ListenableBuilder(
           listenable: Listenable.merge([
-            widget.roomController,
+            _roomController,
             _inboxCoordinator,
             _navigationCoordinator,
-            widget.themeController,
+            _themeController.appThemeListenable,
           ]),
           builder: (context, _) => _buildInboxPage(
             controller,

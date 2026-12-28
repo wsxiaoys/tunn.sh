@@ -14,6 +14,7 @@ import (
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/internal/cand"
 	"tunn.sh/internal/x/link/internal/geneve"
+	"tunn.sh/internal/x/netiface"
 )
 
 const (
@@ -330,8 +331,17 @@ func (t *relayTable) handleControl(vni uint32, from net.Addr, payload []byte, wr
 		return true
 
 	case link.GeneveBindAnswer:
-		nonce, ok := link.DecodeGeneveBindAnswer(payload)
+		nonce, tok, ok := link.DecodeGeneveBindAnswer(payload)
 		if !ok {
+			return true
+		}
+		var tokSide relaySide
+		switch {
+		case subtle.ConstantTimeCompare([]byte(tok), []byte(slot.tokenA)) == 1:
+			tokSide = sideA
+		case subtle.ConstantTimeCompare([]byte(tok), []byte(slot.tokenB)) == 1:
+			tokSide = sideB
+		default:
 			return true
 		}
 		var (
@@ -344,7 +354,7 @@ func (t *relayTable) handleControl(vni uint32, from net.Addr, payload []byte, wr
 			if now.After(pc.expiresAt) {
 				continue
 			}
-			if pc.addr == fromAP && subtle.ConstantTimeCompare(pc.nonce[:], nonce[:]) == 1 {
+			if pc.addr == fromAP && pc.side == tokSide && subtle.ConstantTimeCompare(pc.nonce[:], nonce[:]) == 1 {
 				matched = true
 				matchedPC = pc
 				// Remove consumed challenge.
@@ -403,6 +413,20 @@ func (t *relayTable) handleControl(vni uint32, from net.Addr, payload []byte, wr
 		slot.lastActivity.Store(now.UnixNano())
 		if ack := link.EncodeGeneveBindAck(vni); ack != nil {
 			_, _ = writeTo(ack, from)
+		}
+		return true
+
+	case link.GeneveUnbind:
+		tok, ok := link.DecodeGeneveUnbind(payload)
+		if !ok {
+			return true
+		}
+		slot.mu.RLock()
+		allowA := (!slot.boundA || fromAP == slot.addrA) && subtle.ConstantTimeCompare([]byte(tok), []byte(slot.tokenA)) == 1
+		allowB := (!slot.boundB || fromAP == slot.addrB) && subtle.ConstantTimeCompare([]byte(tok), []byte(slot.tokenB)) == 1
+		slot.mu.RUnlock()
+		if allowA || allowB {
+			t.remove(vni)
 		}
 		return true
 	}
@@ -487,28 +511,67 @@ func (l *Listener) bindRelayCtx(parent context.Context, ctrl link.RelayControl) 
 		}
 	}()
 
-	cands = cand.FilterRoutableLocal(cand.SynthesizeNAT64(ctx, cands))
-	if len(cands) == 0 {
+	// Launch native IPv6 / already-routable relay binds immediately without
+	// blocking on an uncached ipv4only.arpa NAT64 probe.
+	rawCands := cands
+	initialCands := rawCands
+	needAsyncNAT64 := false
+	if pfx, ok := netiface.NAT64Cached(); ok {
+		initialCands = cand.SynthesizeNAT64WithPrefix(rawCands, pfx)
+	} else if cand.HasPublicIPv4(rawCands) && !netiface.HasIPv4Route() {
+		needAsyncNAT64 = true
+	}
+	initialCands = cand.FilterRoutableLocal(initialCands)
+	if len(initialCands) == 0 && !needAsyncNAT64 {
 		return
 	}
 
 	win := make(chan struct{}, 1)
-	var wg sync.WaitGroup
-	for _, c := range cands {
-		addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port)))
-		if err != nil {
-			continue
-		}
-		wg.Add(1)
-		go func(addr *net.UDPAddr) {
-			defer wg.Done()
-			if err := l.geneveBinder.Bind(ctx, addr, ctrl.VNI, ctrl.Token, true); err == nil {
-				select {
-				case win <- struct{}{}:
-				default:
-				}
+	var (
+		wg       sync.WaitGroup
+		seenMu   sync.Mutex
+		seenAddr = make(map[string]struct{}, len(initialCands))
+	)
+	launchCands := func(list []link.Candidate) {
+		for _, c := range list {
+			addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port)))
+			if err != nil {
+				continue
 			}
-		}(addr)
+			k := addr.String()
+			seenMu.Lock()
+			if _, dup := seenAddr[k]; dup {
+				seenMu.Unlock()
+				continue
+			}
+			seenAddr[k] = struct{}{}
+			seenMu.Unlock()
+			wg.Add(1)
+			go func(addr *net.UDPAddr) {
+				defer wg.Done()
+				if err := l.geneveBinder.Bind(ctx, addr, ctrl.VNI, ctrl.Token, true); err == nil {
+					select {
+					case win <- struct{}{}:
+						if ap, ok := geneve.UDPAddrPort(addr); ok {
+							l.targetBinds.put(geneve.NewAddr(ap, ctrl.VNI), ctrl.Token)
+						}
+					default:
+					}
+				}
+			}(addr)
+		}
+	}
+	launchCands(initialCands)
+	if needAsyncNAT64 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			pfx, ok := netiface.NAT64(ctx)
+			if !ok || ctx.Err() != nil {
+				return
+			}
+			launchCands(cand.FilterRoutableLocal(cand.SynthesizeNAT64WithPrefix(rawCands, pfx)))
+		}()
 	}
 
 	done := make(chan struct{})
@@ -524,4 +587,90 @@ func (l *Listener) bindRelayCtx(parent context.Context, ctrl link.RelayControl) 
 	case <-ctx.Done():
 	}
 	<-done
+}
+
+const (
+	maxTargetBinds = 1024
+	targetBindTTL  = 10 * time.Minute
+)
+
+type targetBindEntry struct {
+	token     string
+	createdAt time.Time
+}
+
+// targetBindTable remembers the bind token for target-role Geneve bindings so
+// handleQUIC can send a best-effort GeneveUnbind when the relayed QUIC
+// connection closes.
+type targetBindTable struct {
+	mu sync.Mutex
+	m  map[geneve.Addr]targetBindEntry
+}
+
+func (t *targetBindTable) put(addr geneve.Addr, token string) {
+	if token == "" || addr.VNI == 0 || !addr.Relay.IsValid() {
+		return
+	}
+	now := time.Now()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.m == nil {
+		t.m = make(map[geneve.Addr]targetBindEntry)
+	}
+	if len(t.m) >= maxTargetBinds {
+		for k, v := range t.m {
+			if now.Sub(v.createdAt) >= targetBindTTL {
+				delete(t.m, k)
+			}
+		}
+		if len(t.m) >= maxTargetBinds {
+			var oldestKey geneve.Addr
+			var oldestAt time.Time
+			first := true
+			for k, v := range t.m {
+				if first || v.createdAt.Before(oldestAt) {
+					oldestKey = k
+					oldestAt = v.createdAt
+					first = false
+				}
+			}
+			if !first {
+				delete(t.m, oldestKey)
+			}
+		}
+	}
+	t.m[addr] = targetBindEntry{token: token, createdAt: now}
+}
+
+func (t *targetBindTable) take(addr geneve.Addr) (string, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e, ok := t.m[addr]
+	if !ok {
+		return "", false
+	}
+	delete(t.m, addr)
+	return e.token, true
+}
+
+func (l *Listener) unbindTargetConn(remote net.Addr) {
+	if l == nil || l.geneveBinder == nil || remote == nil {
+		return
+	}
+	var ga geneve.Addr
+	switch a := remote.(type) {
+	case geneve.Addr:
+		ga = a
+	case *geneve.Addr:
+		if a == nil {
+			return
+		}
+		ga = *a
+	default:
+		return
+	}
+	ga = geneve.NewAddr(ga.Relay, ga.VNI)
+	if tok, ok := l.targetBinds.take(ga); ok {
+		l.geneveBinder.Unbind(ga.RelayUDPAddr(), ga.VNI, tok)
+	}
 }

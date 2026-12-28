@@ -149,7 +149,14 @@ func (rc *relayConn) ensureMux(ctx context.Context) (*relaySignalMux, error) {
 }
 
 func (rc *relayConn) openMux(call *muxCall) {
-	m, err := newRelaySignalMux(rc.client)
+	onStall := func() {
+		if rc.pool != nil {
+			rc.pool.retire(rc)
+		} else {
+			rc.retire()
+		}
+	}
+	m, err := newRelaySignalMux(rc.client, rc.pool, onStall)
 	var lateMux *relaySignalMux
 	rc.mu.Lock()
 	if err == nil {

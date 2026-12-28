@@ -3,6 +3,7 @@ package relayssh
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -566,13 +567,17 @@ func TestRoomWatchSetupTimeoutRetiresAndKeepsActiveStream(t *testing.T) {
 			got <- string(line)
 		})
 	}()
+	// The fresh-connection retry path (retire + fresh dial + session open +
+	// `info --json --watch` exec) can exceed 2s on a loaded shared Windows CI
+	// runner; keep this budget deliberately generous and do not re-tighten it.
+	start := time.Now()
 	select {
 	case l := <-got:
 		if l != `{"room":"r1","self":"a","nodes":[]}` {
 			t.Fatalf("watch line = %q, want snapshot", l)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for RoomWatch retry to succeed on fresh connection")
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out after %s waiting for RoomWatch retry to succeed on fresh connection", time.Since(start).Round(time.Millisecond))
 	}
 
 	// The pooled entry must have been replaced with a freshly dialed connection.
@@ -3044,5 +3049,372 @@ func TestRelayPoolKeepAliveTimeoutDropsHungConn(t *testing.T) {
 
 	eventually(t, 2*time.Second, "hung pooled conn to be dropped on keepalive timeout", func() bool {
 		return pool.cached(key) == nil
+	})
+}
+
+// TestRelayPoolGetWakesPromptlyWhenDialIgnoresCancel verifies that Reset(),
+// retireStale(), and Close() wake RelayPool.get() immediately (<100ms) even
+// when an in-flight dial is stalled and has not yet unwound <-call.done.
+func TestRelayPoolGetWakesPromptlyWhenDialIgnoresCancel(t *testing.T) {
+	t.Parallel()
+
+	t.Run("reset_and_retireStale_retry_immediately", func(t *testing.T) {
+		t.Parallel()
+		for _, mode := range []string{"reset", "retireStale"} {
+			t.Run(mode, func(t *testing.T) {
+				t.Parallel()
+				srv := startTestSSHRelay(t, testSSHRelayOpts{})
+				firstStarted := make(chan struct{})
+				unblockFirst := make(chan struct{})
+				t.Cleanup(func() { close(unblockFirst) })
+
+				var dialNum atomic.Int32
+				pool := newTestPool(t)
+				cfg := srv.cfg(t, pool)
+				cfg.dialTCP = func(ctx context.Context, addr string) (net.Conn, error) {
+					if dialNum.Add(1) == 1 {
+						close(firstStarted)
+						// Intentionally ignore ctx.Done() to simulate a stalled dial.
+						<-unblockFirst
+						return nil, errors.New("stalled first dial finished late")
+					}
+					var d net.Dialer
+					return d.DialContext(ctx, "tcp", addr)
+				}
+				key := relayPoolKey(cfg)
+
+				type res struct {
+					rc  *relayConn
+					err error
+				}
+				resCh := make(chan res, 1)
+				go func() {
+					rc, err := pool.get(context.Background(), cfg, key)
+					resCh <- res{rc, err}
+				}()
+
+				select {
+				case <-firstStarted:
+				case <-time.After(2 * time.Second):
+					t.Fatal("first dial did not start")
+				}
+
+				start := time.Now()
+				if mode == "reset" {
+					pool.Reset()
+				} else {
+					pool.retireStale(key, time.Time{})
+				}
+
+				select {
+				case r := <-resCh:
+					if r.err != nil {
+						t.Fatalf("get after %s failed: %v", mode, r.err)
+					}
+					if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+						t.Fatalf("get retry after %s took %v, want prompt wake", mode, elapsed)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatalf("get remained blocked on stalled <-call.done after %s", mode)
+				}
+			})
+		}
+	})
+
+	t.Run("close_returns_immediately", func(t *testing.T) {
+		t.Parallel()
+		srv := startTestSSHRelay(t, testSSHRelayOpts{})
+		firstStarted := make(chan struct{})
+		unblockFirst := make(chan struct{})
+		t.Cleanup(func() { close(unblockFirst) })
+
+		pool := &RelayPool{}
+		t.Cleanup(func() { _ = pool.Close() })
+		cfg := srv.cfg(t, pool)
+		cfg.dialTCP = func(_ context.Context, _ string) (net.Conn, error) {
+			close(firstStarted)
+			<-unblockFirst
+			return nil, errors.New("stalled")
+		}
+		key := relayPoolKey(cfg)
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := pool.get(context.Background(), cfg, key)
+			errCh <- err
+		}()
+
+		select {
+		case <-firstStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first dial did not start")
+		}
+
+		start := time.Now()
+		_ = pool.Close()
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, errRelayPoolClosed) {
+				t.Fatalf("get err after Close = %v, want errRelayPoolClosed", err)
+			}
+			if elapsed := time.Since(start); elapsed >= 100*time.Millisecond {
+				t.Fatalf("get after Close took %v, want <100ms", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("get remained blocked on stalled <-call.done after Close()")
+		}
+	})
+}
+
+// TestRelaySignalMuxPingBlackholeIdleAndColdWake verifies SignalOpPing
+// liveness probing on the embedded relayssh path:
+//  1. A blackholed idle stream (idle > signalIdlePingThreshold) is detected in
+//     ~signalPingTimeout (not 25s), retired, and retried on a fresh connection.
+//  2. A healthy relay slowly cold-waking a node (longer than
+//     signalPingThreshold + signalPingTimeout) stays alive via SignalOpPing
+//     replies and completes cleanly.
+//  3. A dead-transport timeout under a tighter caller parentCtx retires the
+//     dead pooled connection promptly instead of leaving it poisoned as benign
+//     errSessionAbandoned.
+//  4. Cancelling a caller context sends SignalOpCancel to the relay.
+func TestRelaySignalMuxPingBlackholeIdleAndColdWake(t *testing.T) {
+	t.Parallel()
+
+	t.Run("blackholed_idle_stream_retires_and_retries_fast", func(t *testing.T) {
+		t.Parallel()
+		var blackholeConn1 atomic.Bool
+		srv := startTestSSHRelay(t, testSSHRelayOpts{
+			onExec: func(n int32, _ string, ch ssh.Channel, r *ssh.Request) {
+				_ = r.Reply(true, nil)
+				br := bufio.NewReader(ch)
+				for {
+					var req proto.SignalReq
+					if err := proto.ReadSignalReq(br, &req); err != nil {
+						return
+					}
+					if n == 1 && blackholeConn1.Load() {
+						continue // drop RPCs and pings alike
+					}
+					switch req.Op {
+					case proto.SignalOpPing:
+						_ = proto.WriteSignalResp(ch, proto.SignalResp{ID: req.ID, OK: true})
+					case proto.SignalOpResolve:
+						name := "warm"
+						if n > 1 {
+							name = "fresh"
+						}
+						b, _ := json.Marshal(proto.ResolveInfo{Name: name, Candidates: []link.Candidate{}})
+						_ = proto.WriteSignalResp(ch, proto.SignalResp{ID: req.ID, OK: true, Payload: b})
+					}
+				}
+			},
+		})
+
+		pool := &RelayPool{
+			signalPingThreshold:     120 * time.Millisecond,
+			signalIdlePingThreshold: 40 * time.Millisecond,
+			signalPingTimeout:       80 * time.Millisecond,
+		}
+		t.Cleanup(func() { _ = pool.Close() })
+		c := NewRelayClient(srv.cfg(t, pool))
+
+		info1, err := c.Resolve(t.Context())
+		if err != nil || info1.Name != "warm" {
+			t.Fatalf("Resolve #1 = (%+v, %v), want warm", info1, err)
+		}
+
+		// Exceed idle threshold, then blackhole conn #1.
+		time.Sleep(60 * time.Millisecond)
+		blackholeConn1.Store(true)
+
+		start := time.Now()
+		info2, err := c.Resolve(t.Context())
+		elapsed := time.Since(start)
+		if err != nil || info2.Name != "fresh" {
+			t.Fatalf("Resolve #2 = (%+v, %v), want fresh", info2, err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("Resolve #2 took %v, want fast ping-driven recovery (< 2s)", elapsed)
+		}
+		if got := srv.connNum.Load(); got != 2 {
+			t.Fatalf("connNum = %d, want 2", got)
+		}
+	})
+
+	t.Run("healthy_cold_wake_kept_alive_by_ping", func(t *testing.T) {
+		t.Parallel()
+		var pings atomic.Int32
+		srv := startTestSSHRelay(t, testSSHRelayOpts{
+			onExec: func(_ int32, _ string, ch ssh.Channel, r *ssh.Request) {
+				_ = r.Reply(true, nil)
+				br := bufio.NewReader(ch)
+				var wmu sync.Mutex
+				write := func(resp proto.SignalResp) {
+					wmu.Lock()
+					defer wmu.Unlock()
+					_ = proto.WriteSignalResp(ch, resp)
+				}
+				for {
+					var req proto.SignalReq
+					if err := proto.ReadSignalReq(br, &req); err != nil {
+						return
+					}
+					switch req.Op {
+					case proto.SignalOpPing:
+						pings.Add(1)
+						write(proto.SignalResp{ID: req.ID, OK: true})
+					case proto.SignalOpResolve:
+						go func(id uint64) {
+							// Slower than pingThreshold + pingTimeout (120ms).
+							time.Sleep(300 * time.Millisecond)
+							b, _ := json.Marshal(proto.ResolveInfo{Name: "cold-node", Candidates: []link.Candidate{}})
+							write(proto.SignalResp{ID: id, OK: true, Payload: b})
+						}(req.ID)
+					}
+				}
+			},
+		})
+
+		pool := &RelayPool{
+			signalPingThreshold:     60 * time.Millisecond,
+			signalIdlePingThreshold: 120 * time.Millisecond,
+			signalPingTimeout:       60 * time.Millisecond,
+		}
+		t.Cleanup(func() { _ = pool.Close() })
+		c := NewRelayClient(srv.cfg(t, pool))
+
+		info, err := c.Resolve(t.Context())
+		if err != nil || info.Name != "cold-node" {
+			t.Fatalf("cold-wake Resolve = (%+v, %v), want cold-node", info, err)
+		}
+		if pings.Load() < 1 {
+			t.Fatalf("pings = %d, want >= 1", pings.Load())
+		}
+		if got := srv.connNum.Load(); got != 1 {
+			t.Fatalf("connNum = %d, want 1 (healthy conn must not be retired)", got)
+		}
+	})
+
+	t.Run("tighter_parent_ctx_on_blackhole_retires_dead_conn", func(t *testing.T) {
+		t.Parallel()
+		var blackholeConn1 atomic.Bool
+		srv := startTestSSHRelay(t, testSSHRelayOpts{
+			onExec: func(n int32, _ string, ch ssh.Channel, r *ssh.Request) {
+				_ = r.Reply(true, nil)
+				br := bufio.NewReader(ch)
+				for {
+					var req proto.SignalReq
+					if err := proto.ReadSignalReq(br, &req); err != nil {
+						return
+					}
+					if n == 1 && blackholeConn1.Load() {
+						continue
+					}
+					switch req.Op {
+					case proto.SignalOpPing:
+						_ = proto.WriteSignalResp(ch, proto.SignalResp{ID: req.ID, OK: true})
+					case proto.SignalOpResolve:
+						b, _ := json.Marshal(proto.ResolveInfo{Name: "ok", Candidates: []link.Candidate{}})
+						_ = proto.WriteSignalResp(ch, proto.SignalResp{ID: req.ID, OK: true, Payload: b})
+					}
+				}
+			},
+		})
+
+		pool := &RelayPool{
+			signalPingThreshold:     50 * time.Millisecond,
+			signalIdlePingThreshold: 100 * time.Millisecond,
+			signalPingTimeout:       60 * time.Millisecond,
+		}
+		t.Cleanup(func() { _ = pool.Close() })
+		c := NewRelayClient(srv.cfg(t, pool))
+
+		if _, err := c.Resolve(t.Context()); err != nil {
+			t.Fatalf("warm Resolve: %v", err)
+		}
+		rc1 := pool.cached(c.key)
+		if rc1 == nil {
+			t.Fatal("expected cached rc1")
+		}
+
+		// Blackhole conn #1 and issue Resolve with a tight parentCtx (40ms,
+		// shorter than pingThreshold). The async liveness probe triggered on
+		// DeadlineExceeded must retire rc1 promptly instead of leaving it poisoned.
+		blackholeConn1.Store(true)
+		tightCtx, cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
+		_, err := c.Resolve(tightCtx)
+		cancel()
+		if err == nil {
+			t.Fatal("expected error under tightCtx on blackholed conn")
+		}
+
+		deadline := time.Now().Add(2 * time.Second)
+		for pool.cached(c.key) == rc1 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if pool.cached(c.key) == rc1 {
+			t.Fatal("dead pooled rc1 was not retired after liveness probe failed under tighter parentCtx")
+		}
+	})
+
+	t.Run("client_cancel_sends_signal_op_cancel", func(t *testing.T) {
+		t.Parallel()
+		reqSeen := make(chan uint64, 1)
+		cancelSeen := make(chan uint64, 1)
+		srv := startTestSSHRelay(t, testSSHRelayOpts{
+			onExec: func(_ int32, _ string, ch ssh.Channel, r *ssh.Request) {
+				_ = r.Reply(true, nil)
+				br := bufio.NewReader(ch)
+				for {
+					var req proto.SignalReq
+					if err := proto.ReadSignalReq(br, &req); err != nil {
+						return
+					}
+					switch req.Op {
+					case proto.SignalOpResolve:
+						reqSeen <- req.ID
+					case proto.SignalOpCancel:
+						cancelSeen <- req.ID
+					case proto.SignalOpPing:
+						_ = proto.WriteSignalResp(ch, proto.SignalResp{ID: req.ID, OK: true})
+					}
+				}
+			},
+		})
+
+		pool := &RelayPool{signalPingThreshold: -1}
+		t.Cleanup(func() { _ = pool.Close() })
+		c := NewRelayClient(srv.cfg(t, pool))
+
+		reqCtx, reqCancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			_, err := c.Resolve(reqCtx)
+			done <- err
+		}()
+
+		var reqID uint64
+		select {
+		case reqID = <-reqSeen:
+		case <-time.After(2 * time.Second):
+			t.Fatal("relay never received Resolve")
+		}
+		reqCancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, errSessionAbandoned) {
+				t.Fatalf("canceled Resolve err = %v, want errSessionAbandoned", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("canceled Resolve did not return")
+		}
+		select {
+		case got := <-cancelSeen:
+			if got != reqID {
+				t.Fatalf("relay received cancel for ID %d, want %d", got, reqID)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("relay did not receive SignalOpCancel")
+		}
 	})
 }

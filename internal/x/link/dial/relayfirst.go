@@ -57,15 +57,16 @@ func (r *runner) carryoverTimeout() time.Duration {
 // probes running while a session exit still cancels them. done and carry close
 // strictly after every active direct track has finished.
 type directTracker struct {
-	ctx       context.Context
-	cancel    context.CancelFunc
-	mu        sync.Mutex
-	active    int
-	closed    bool
-	done      chan struct{}
-	carry     chan *winner
-	carrySent atomic.Bool
-	onDone    func()
+	ctx         context.Context
+	cancel      context.CancelFunc
+	mu          sync.Mutex
+	active      int
+	closed      bool
+	done        chan struct{}
+	carry       chan *winner
+	carrySent   atomic.Bool
+	carryPRSent atomic.Bool
+	onDone      func()
 }
 
 func newDirectTracker(parent context.Context, timeout time.Duration, wantCarry bool) *directTracker {
@@ -74,7 +75,7 @@ func newDirectTracker(parent context.Context, timeout time.Duration, wantCarry b
 		ctx:    dctx,
 		cancel: cancel,
 		done:   make(chan struct{}),
-		carry:  make(chan *winner, 1),
+		carry:  make(chan *winner, 2),
 	}
 	if !wantCarry {
 		// Neither a static WAN path nor a reverse-punch prflx path is possible:
@@ -132,23 +133,17 @@ func (d *directTracker) finish() {
 }
 
 // relayFirstRace is the Relay-First variant of raceMode. After the LAN head
-// start it races three concurrent tracks: the WAN punch + direct-wan probes
-// under a separate directCtx (Track B), the in-room peer relay (Track C), and —
-// gated on Track C resolving — the central relay (Track A). The first path to
-// settle wins the session; when that is the central relay or the peer relay,
-// the in-flight direct attempt keeps running and its settled winner is delivered
-// on the returned carry channel so pipeResume can hand the live session over
-// with a seamless SwapTransport.
+// start it races three tracks purely concurrently at t=0 with zero Track C
+// gate on Track A:
+//   - Track A: central relay (0ms edge-first startup)
+//   - Track B: WAN punch + direct-wan probes under a separate directCtx
+//   - Track C: trickle peer-relay and AMP offers dialed as they arrive
 //
-// Track C is what makes the in-room relay the initial rung, not only a
-// background upgrade (PRD #351): its signaling is fired immediately so the peer
-// relay's budget is the full peerRelayWindow, and the central relay does NOT
-// start until Track C resolves. A room that offers no relay resolves at once and
-// starts the central relay exactly as before — before the WAN direct track, so
-// the relay still wins that ordering (TestRelayFirstCarryover) and the instant
-// relay property holds (TestRelayFirstInstantRelay). A room that offers one runs
-// the WAN direct track concurrently, gets the window to connect, and a peer win
-// returns the winner with the central relay never started.
+// The first path to settle wins the session. If the central relay wins first,
+// direct-wan continues via carryover and upgradeLoop handles subsequent
+// peer-relay/AMP upgrades; if a peer-relay/AMP offer arrives and wins before
+// the central relay settles, it wins normally and aborts Track A while still
+// handing direct-wan over on carry.
 //
 // A direct (LAN or WAN) win cancels the relay and the direct budget and returns
 // exactly like the sequential race — no carry. A central-relay or peer-relay
@@ -166,9 +161,10 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 }
 
 // escalateRelayFirst runs the post-LAN escalation for a Relay-First race:
-// Track C (in-room peer relay) gates Track A (central relay), while Track B
-// (IPv4 WAN punch + direct-wan probes under dt.ctx) runs concurrently with
-// whichever relay track starts.
+// Track A (central relay), Track B (IPv4 WAN punch + direct-wan probes under
+// dt.ctx), and Track C (trickle peer-relay/AMP stream under prCtx derived from
+// dt.ctx so it participates in carryover if Track A wins first) all start
+// purely concurrently at t=0 with zero gating between them.
 func (r *runner) escalateRelayFirst(
 	raceCtx context.Context,
 	dt *directTracker,
@@ -176,7 +172,10 @@ func (r *runner) escalateRelayFirst(
 	wanPunch []link.Candidate,
 	launched *launchedSet,
 	peerRelay bool,
-	prCh <-chan peerRelayResp,
+	prCtx context.Context,
+	prCancel context.CancelFunc,
+	prStream *peerRelayStream,
+	signalTimeout time.Duration,
 	ch chan<- *winner,
 	token string,
 	tlsx *tls.Config,
@@ -199,39 +198,118 @@ func (r *runner) escalateRelayFirst(
 			}
 		}()
 	}
-	if !peerRelay {
-		// Peer relay disabled: the central relay starts at once, exactly as
-		// before Relay-First had a peer-relay track.
-		r.startRelay(raceCtx, ch, cnt, run)
-		trackB()
-		return
-	}
-	// Track C: resolve the in-room peer-relay signaling first.
-	offers, deadline, ok := r.resolvePeerRelay(raceCtx, prCh, nil, run)
-	if !ok {
-		if raceCtx.Err() != nil || run.chosen.Load() != nil {
-			return
+	if peerRelay && prStream != nil && dt.tryAdd() {
+		// Track C runs under prCtx (derived from dt.ctx) with an isolated prRun
+		// so a fast Track A central-relay win does not abort in-flight AMP /
+		// peer-relay arming; instead Track C finishes and delivers onto dt.carry
+		// for seamless carryover if direct-wan has not won first.
+		prRun := &raceRun{
+			allowRelay:     false,
+			skipPeerRelays: run.skipPeerRelays,
 		}
-		// No relay offered: start the central relay at once, exactly as before
-		// (this keeps TestRelayFirstInstantRelay's <100 ms property), then run
-		// the WAN direct track.
-		r.startRelay(raceCtx, ch, cnt, run)
-		trackB()
-		return
-	}
-	// A relay IS offered: run the WAN direct track concurrently with the peer
-	// relay, dial the relays, and hold the window before starting the central
-	// relay so a working peer relay wins the initial race deterministically
-	// instead of racing an already-connected relay.
-	trackB()
-	r.dialPeerRelays(raceCtx, offers, ch, cnt, run)
-	r.holdPeerRelay(raceCtx, deadline)
-	if raceCtx.Err() != nil || run.chosen.Load() != nil {
-		// A peer relay (or the direct track) already won; Track A never starts,
-		// so the central relay's data plane stays untouched.
-		return
+		go func() {
+			defer dt.finish()
+			defer prCancel()
+			prCnt := newCounter()
+			r.peerRelayStageDeliver(prCtx, prStream, nil, signalTimeout, false, ch, prCnt, prRun, func(a *attempt, w *winner) {
+				r.deliverPeerRelayWinner(prCtx, prCancel, a, w, run, prRun, ch, dt.carry, &dt.carryPRSent)
+			})
+			prCnt.relayStarted()
+			<-prCnt.done
+		}()
 	}
 	r.startRelay(raceCtx, ch, cnt, run)
+	trackB()
+}
+
+// deliverPeerRelayWinner handles a completed Track C peer-relay/AMP winner in
+// Relay-First mode: if no winner has claimed the session race yet it claims
+// run.chosen on ch; if Track A (central relay) already won, it publishes the
+// peer-relay winner onto carry (without canceling Track B) so carryoverSwap
+// can adopt it after carryoverSwapDelay if direct-wan does not win first.
+func (r *runner) deliverPeerRelayWinner(
+	prCtx context.Context,
+	prCancel context.CancelFunc,
+	a *attempt,
+	w *winner,
+	run *raceRun,
+	prRun *raceRun,
+	ch, carry chan<- *winner,
+	carryPRSent *atomic.Bool,
+) {
+	run.mu.Lock()
+	cur := run.chosen.Load()
+	if r.curRun.Load() != run || (run.aborted && cur == nil) {
+		run.mu.Unlock()
+		w.close()
+		return
+	}
+	if w.isHandshakeLossy() && cur == nil {
+		if run.lossyNotify != nil && run.lossyFallback == nil && prCtx.Err() == nil {
+			run.lossyFallback = w
+			if a != nil {
+				a.w.Store(w)
+			}
+			run.mu.Unlock()
+			select {
+			case run.lossyNotify <- struct{}{}:
+			default:
+			}
+			return
+		}
+		run.mu.Unlock()
+		w.close()
+		return
+	}
+	var won bool
+	if prCtx.Err() == nil {
+		won = run.chosen.CompareAndSwap(nil, w)
+		if won {
+			select {
+			case ch <- w:
+			default:
+			}
+		} else {
+			cur = run.chosen.Load()
+		}
+	}
+	run.mu.Unlock()
+	if won {
+		if a != nil {
+			a.w.Store(w)
+		}
+		prRun.abortLosers(w)
+		prCancel()
+		return
+	}
+	// Only carry over a clean peer-relay winner when the session landed on the
+	// central relay (not direct or another peer-relay).
+	if cur == nil || cur.kind != "relay" || prCtx.Err() != nil {
+		w.close()
+		return
+	}
+	if w.isHandshakeLossy() {
+		r.dbg("carryover: dropped %s winner (handshakeLost=%d)", w.kind, w.handshakeLost)
+		w.close()
+		return
+	}
+	if carryPRSent != nil && !carryPRSent.CompareAndSwap(false, true) {
+		w.close()
+		return
+	}
+	if qp, ok := w.rw.(*quicPipe); ok {
+		qp.ownBundle(run.carryBundle.retain())
+	}
+	if a != nil {
+		a.w.Store(w)
+	}
+	select {
+	case carry <- w:
+		prRun.abortLosers(w)
+		prCancel()
+	case <-prCtx.Done():
+		w.close()
+	}
 }
 
 // directTrack races the WAN punch probes against the node's srflx candidates.
@@ -286,7 +364,7 @@ func (r *runner) directTrack(ctx context.Context, cands []link.Candidate, token 
 		if w == nil {
 			continue
 		}
-		if w.handshakeLost == 0 && first == nil {
+		if !w.isHandshakeLossy() && first == nil {
 			first = w
 			if lossyFirst != nil {
 				lossyFirst.close()
@@ -328,7 +406,7 @@ func (r *runner) deliverDirectWinner(ctx context.Context, first *winner, run *ra
 		first.close()
 		return false
 	}
-	if first.handshakeLost > 0 && cur == nil {
+	if first.isHandshakeLossy() && cur == nil {
 		if run.lossyNotify != nil && run.lossyFallback == nil && ctx.Err() == nil {
 			run.lossyFallback = first
 			run.mu.Unlock()
@@ -366,7 +444,7 @@ func (r *runner) deliverDirectWinner(ctx context.Context, first *winner, run *ra
 	}
 	// Do not burn carrySent on a direct-wan candidate that already suffered
 	// handshake packet loss: a clean sibling track under dt may still finish.
-	if first.handshakeLost > 0 {
+	if first.isHandshakeLossy() {
 		r.dbg("carryover: dropped %s winner (handshakeLost=%d)", first.kind, first.handshakeLost)
 		first.close()
 		return false

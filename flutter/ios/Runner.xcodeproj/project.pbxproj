@@ -80,6 +80,7 @@
 		78F500172EC4000100C636F1 /* TunnShareExtension.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 78F500062EC4000100C636F1 /* TunnShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		78F700122EC4000100C636F1 /* TunnVpnBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F700022EC4000100C636F1 /* TunnVpnBridge.swift */; };
 		78F700152EC4000100C636F1 /* PacketTunnelProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F700032EC4000100C636F1 /* PacketTunnelProvider.swift */; };
+		78F700C22EC4000100C636F1 /* TunnFfiBindings.g.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F700C12EC4000100C636F1 /* TunnFfiBindings.g.swift */; };
 		78F700172EC4000100C636F1 /* PacketTunnel.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 78F700062EC4000100C636F1 /* PacketTunnel.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		78F700192EC4000100C636F1 /* NetworkExtension.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 78F700082EC4000100C636F1 /* NetworkExtension.framework */; };
 		78F7001A2EC4000100C636F1 /* NetworkExtension.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 78F700082EC4000100C636F1 /* NetworkExtension.framework */; };
@@ -242,6 +243,7 @@
 		78F500912EC4000100C636F1 /* ShareStagingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareStagingTests.swift; sourceTree = "<group>"; };
 		78F700022EC4000100C636F1 /* TunnVpnBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnVpnBridge.swift; sourceTree = "<group>"; };
 		78F700032EC4000100C636F1 /* PacketTunnelProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PacketTunnelProvider.swift; sourceTree = "<group>"; };
+		78F700C12EC4000100C636F1 /* TunnFfiBindings.g.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnFfiBindings.g.swift; sourceTree = "<group>"; };
 		78F700042EC4000100C636F1 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		78F700052EC4000100C636F1 /* PacketTunnel.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = PacketTunnel.entitlements; sourceTree = "<group>"; };
 		78F700062EC4000100C636F1 /* PacketTunnel.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = PacketTunnel.appex; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -375,6 +377,7 @@
 			isa = PBXGroup;
 			children = (
 				78F700032EC4000100C636F1 /* PacketTunnelProvider.swift */,
+				78F700C12EC4000100C636F1 /* TunnFfiBindings.g.swift */,
 				78F700A32EC4000100C636F1 /* TunnPacketTunnelController.swift */,
 				78F700042EC4000100C636F1 /* Info.plist */,
 				78F700052EC4000100C636F1 /* PacketTunnel.entitlements */,
@@ -815,6 +818,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				78F700152EC4000100C636F1 /* PacketTunnelProvider.swift in Sources */,
+				78F700C22EC4000100C636F1 /* TunnFfiBindings.g.swift in Sources */,
 				78F700B52EC4000100C636F1 /* TunnPacketTunnelController.swift in Sources */,
 				78F700832EC4000100C636F1 /* TunnVpnShared.swift in Sources */,
 				78F800142EC4000100C636F1 /* TunnAppIdentity.swift in Sources */,

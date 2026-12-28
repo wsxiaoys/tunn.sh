@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -23,6 +24,7 @@ type redisBus struct {
 	localBus
 	c      *redis.Client
 	edgeID string
+	subGen atomic.Uint64
 
 	// pingInterval is how often, while subscribed, the bus sends a pubsub
 	// PING, and pingTimeout how long it waits for the PONG; a PING not
@@ -38,7 +40,7 @@ type redisBus struct {
 	onRoomChanged func(roomID string, rev uint64, closed bool)
 	onKick        func(key string, olderThan epoch)
 	onNodeOnline  func(key string, l nodeLease)
-	onNodeOffline func(key string, e epoch)
+	onNodeOffline func(key string, e epoch) string
 	onLiveChanged func(roomID, fp string)
 	// onResync runs on every (re)subscribe: messages may have been missed,
 	// so the edge re-reads what it depends on (there is no replay).
@@ -86,23 +88,32 @@ func (b *redisBus) handle(payload string) {
 		if b.onRoomChanged != nil {
 			b.onRoomChanged(ev.Room, ev.Rev, ev.Closed)
 		}
-		b.publish()
+		b.roomChanged(ev.Room)
 	case eventNodeOnline:
-		if b.onNodeOnline != nil && ev.Lease != nil {
-			b.onNodeOnline(ev.Key, *ev.Lease)
+		room := ev.Room
+		if ev.Lease != nil {
+			if room == "" {
+				room = ev.Lease.Room
+			}
+			if b.onNodeOnline != nil {
+				b.onNodeOnline(ev.Key, *ev.Lease)
+			}
 		}
-		b.publish()
+		b.nodeChanged(room, ev.Key)
 	case eventNodeOffline:
+		room := ev.Room
 		if b.onNodeOffline != nil {
-			b.onNodeOffline(ev.Key, ev.Epoch)
+			if fr := b.onNodeOffline(ev.Key, ev.Epoch); room == "" {
+				room = fr
+			}
 		}
-		b.publish()
+		b.nodeChanged(room, ev.Key)
 	case eventNodeKick:
 		if b.onKick != nil {
 			b.onKick(ev.Key, ev.OlderThan)
 		}
 	case eventAgents:
-		b.publish()
+		b.agentsChanged(ev.Room)
 	case eventLive:
 		if b.onLiveChanged != nil && ev.Room != "" {
 			b.onLiveChanged(ev.Room, ev.Key)
@@ -191,8 +202,9 @@ func (b *redisBus) consume(ctx context.Context, ps *redis.PubSub, bo *redisretry
 				bo.Reset()
 				if b.onResync != nil {
 					b.onResync()
+				} else {
+					b.publishAll()
 				}
-				b.publish()
 			}
 		case *redis.Pong:
 			awaitingPong = false

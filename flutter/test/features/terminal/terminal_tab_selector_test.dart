@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/presentation/agent_harness_icon.dart';
 import 'package:tunn_app/core/presentation/agent_status_dot.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -209,7 +210,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(session.calls, [
-          (TerminalTabAction.newTab, null, null, 'claude'),
+          (TerminalTabAction.newTab, null, null, ''),
         ]);
         expect(find.byKey(terminalTabSelectorKey), findsNothing);
       },
@@ -298,52 +299,58 @@ void main() {
       expect(find.byKey(terminalTabSelectorKey), findsNothing);
     });
 
-    testWidgets('herdr tabs group under workspace headers', (tester) async {
+    testWidgets('herdr multi-workspace tabs render in the top underline bar', (
+      tester,
+    ) async {
       await openSheet(tester, muxer: 'herdr', tabs: _herdrTabs);
 
-      final webapp = tester.getRect(find.text('webapp'));
-      final infra = tester.getRect(find.text('infra'));
+      expect(find.byKey(terminalTabWorkspaceBarKey), findsOneWidget);
+      expect(find.byKey(terminalTabWorkspaceTabKey('webapp')), findsOneWidget);
+      expect(find.byKey(terminalTabWorkspaceTabKey('infra')), findsOneWidget);
+      // Active tab (`deploy`) lives in `infra`, so `infra` is selected first.
+      expect(find.text('deploy'), findsOneWidget);
+      expect(find.text('agents'), findsNothing);
+
+      await tester.tap(find.byKey(terminalTabWorkspaceTabKey('webapp')));
+      await tester.pumpAndSettle();
       final agents = tester.getRect(find.text('agents'));
       final shell = tester.getRect(find.text('shell'));
-      final deploy = tester.getRect(find.text('deploy'));
-      // webapp: agents, shell — then infra: deploy.
-      expect(webapp.top, lessThan(agents.top));
       expect(agents.top, lessThan(shell.top));
-      expect(shell.top, lessThan(infra.top));
-      expect(infra.top, lessThan(deploy.top));
+      expect(find.text('deploy'), findsNothing);
     });
 
-    testWidgets('a workspace header shows the label, not the opaque id', (
+    testWidgets('workspace underline tabs show labels, not opaque ids', (
       tester,
     ) async {
       await openSheet(tester, muxer: 'herdr', tabs: _labelledHerdrTabs);
 
       expect(find.text('Web App'), findsOneWidget);
       expect(find.text('Infra'), findsOneWidget);
-      // The opaque ids never reach the header.
+      // The opaque ids never reach the tab labels.
       expect(find.text('w1F'), findsNothing);
       expect(find.text('w2F'), findsNothing);
-      // A group whose tabs carry no label falls back to its id.
+      // A workspace whose tabs carry no label falls back to its id.
       expect(find.text('w3F'), findsOneWidget);
     });
 
     testWidgets(
-      'a group\'s + opens in-sheet New tab scoped to that workspace with orthogonal directory',
+      'switching workspace tab and tapping New in… scopes New tab to that workspace',
       (tester) async {
         final session = await openSheet(
           tester,
           muxer: 'herdr',
           cwd: '/home/u/Projects/tunn.sh',
           tabs: _herdrTabs,
+          availableHarnesses: _sampleHarnesses,
         );
 
         expect(find.byKey(terminalTabSelectorQuickAgentKey), findsOneWidget);
         expect(find.byKey(terminalTabSelectorNewTabKey), findsOneWidget);
         expect(find.text('New in…'), findsOneWidget);
 
-        await tester.tap(
-          find.byKey(terminalTabSelectorGroupNewTabKey('webapp')),
-        );
+        await tester.tap(find.byKey(terminalTabWorkspaceTabKey('webapp')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
         await tester.pumpAndSettle();
 
         expect(find.byKey(terminalNewTabViewKey), findsOneWidget);
@@ -379,6 +386,7 @@ void main() {
         tester,
         muxer: 'rex',
         cwd: '/home/u/Projects/tunn.sh',
+        availableHarnesses: _sampleHarnesses,
         tabs: const [
           TerminalTab(
             id: 'b1',
@@ -407,7 +415,10 @@ void main() {
     testWidgets('the footer New in… opens flat chips and starts picked agent', (
       tester,
     ) async {
-      final session = await openSheet(tester);
+      final session = await openSheet(
+        tester,
+        availableHarnesses: _sampleHarnesses,
+      );
 
       expect(find.byKey(terminalTabSelectorNewTabKey), findsOneWidget);
       expect(find.byKey(terminalTabSelectorGroupNewTabKey('')), findsNothing);
@@ -429,7 +440,10 @@ void main() {
     testWidgets('Shell chip sits last after agents and updates CTA label', (
       tester,
     ) async {
-      final session = await openSheet(tester);
+      final session = await openSheet(
+        tester,
+        availableHarnesses: _sampleHarnesses,
+      );
 
       await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
       await tester.pumpAndSettle();
@@ -508,6 +522,7 @@ void main() {
           tester,
           muxer: 'rex',
           cwd: '/home/u/Projects/tunn.sh',
+          availableHarnesses: _sampleHarnesses,
           sftp: sftp,
           tabs: const [
             TerminalTab(
@@ -599,6 +614,7 @@ void main() {
           tester,
           muxer: 'rex',
           cwd: '/home/u/Projects',
+          availableHarnesses: _sampleHarnesses,
           sftp: sftp,
           tabs: const [
             TerminalTab(
@@ -730,7 +746,7 @@ void main() {
       iosBottomInset(tester);
       await openSheet(tester, muxer: 'herdr', tabs: _herdrTabs);
 
-      await tester.tap(find.byKey(terminalTabSelectorGroupNewTabKey('webapp')));
+      await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
       await tester.pumpAndSettle();
 
       final submit = tester.getRect(find.byKey(terminalNewTabSubmitKey));
@@ -793,14 +809,26 @@ void main() {
   });
 
   group('defaultNewTabHarness', () {
-    test('falls back to claude when no availableHarnesses are advertised', () {
+    test('returns Shell when no availableHarnesses are advertised', () {
       final shell = _TabsController(muxer: '', tabs: const []);
       addTearDown(shell.dispose);
-      expect(defaultNewTabHarness(shell).harness, 'claude');
+      expect(terminalHarnessChoices(shell), isEmpty);
+      expect(defaultNewTabHarness(shell).harness, '');
+      expect(defaultNewTabHarness(shell).label, 'Shell');
 
       final none = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
       addTearDown(none.dispose);
-      expect(defaultNewTabHarness(none).harness, 'claude');
+      expect(terminalHarnessChoices(none), isEmpty);
+      expect(defaultNewTabHarness(none).harness, '');
+      expect(defaultNewTabHarness(none).label, 'Shell');
+      expect(
+        defaultNewTabHarness(none, lastUsedHarness: 'claude').harness,
+        '',
+      );
+      expect(
+        defaultNewTabHarness(none, lastUsedHarness: 'claude').label,
+        'Shell',
+      );
     });
 
     test('uses the first node-advertised availableHarnesses entry when present', () {
@@ -944,18 +972,97 @@ void main() {
     );
 
     testWidgets(
-      'new-tab view falls back to static 5-item list when availableHarnesses is empty',
+      'shows only Shell in new-tab view and quick-launch footer when availableHarnesses is empty',
       (tester) async {
-        await openSheet(tester);
+        var lastHarness = 'claude';
+        final session = await openSheet(
+          tester,
+          lastUsedHarness: () => lastHarness,
+          onHarnessSelected: (h) => lastHarness = h,
+        );
+
+        // Tabs footer quick-launch defaults to Shell and launches harness: ''.
+        final quickButton = find.byKey(terminalTabSelectorQuickAgentKey);
+        expect(quickButton, findsOneWidget);
+        expect(
+          find.descendant(of: quickButton, matching: find.text('Shell')),
+          findsOneWidget,
+        );
+        final quickIcon = tester.widget<AgentHarnessIcon>(
+          find.descendant(
+            of: quickButton,
+            matching: find.byType(AgentHarnessIcon),
+          ),
+        );
+        expect(quickIcon.harness, '');
+
+        await tester.tap(quickButton);
+        await tester.pumpAndSettle();
+        expect(session.calls, [
+          (TerminalTabAction.newTab, null, null, ''),
+        ]);
+        expect(lastHarness, 'claude');
+
+        // Reopen sheet and inspect New tab view.
+        await tester.tap(find.byKey(terminalTabCountButtonKey));
+        await tester.pumpAndSettle();
         await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
         await tester.pumpAndSettle();
 
-        for (final choice in terminalNewTabHarnesses) {
-          expect(
-            find.byKey(terminalNewTabHarnessKey(choice.harness)),
-            findsOneWidget,
-          );
+        expect(find.byKey(terminalNewTabHarnessKey('')), findsOneWidget);
+        for (final id in const [
+          'claude',
+          'antigravity',
+          'codex',
+          'opencode',
+          'pi',
+        ]) {
+          expect(find.byKey(terminalNewTabHarnessKey(id)), findsNothing);
         }
+        expect(find.byKey(terminalNewTabPromptFieldKey), findsNothing);
+        expect(find.text('Open Shell'), findsOneWidget);
+
+        await tester.tap(find.byKey(terminalNewTabSubmitKey));
+        await tester.pumpAndSettle();
+        expect(session.calls.last, (
+          TerminalTabAction.newTab,
+          null,
+          null,
+          '',
+        ));
+        expect(session.newTabPrompts.last, isNull);
+        expect(lastHarness, 'claude');
+      },
+    );
+
+    testWidgets(
+      'new-tab view safely falls back to Shell if availableHarnesses becomes empty live',
+      (tester) async {
+        final session = await openSheet(
+          tester,
+          availableHarnesses: const [
+            TermHarness(id: 'claude', label: 'Claude Code'),
+          ],
+        );
+        await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
+        await tester.pumpAndSettle();
+        expect(find.text('Start Claude Code'), findsOneWidget);
+        expect(find.byKey(terminalNewTabPromptFieldKey), findsOneWidget);
+
+        // Live TermState clears availableHarnesses while sheet is open.
+        session.setAvailableHarnesses(const []);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.byKey(terminalNewTabHarnessKey('claude')), findsNothing);
+        expect(find.byKey(terminalNewTabHarnessKey('')), findsOneWidget);
+        expect(find.byKey(terminalNewTabPromptFieldKey), findsNothing);
+        expect(find.text('Open Shell'), findsOneWidget);
+
+        await tester.tap(find.byKey(terminalNewTabSubmitKey));
+        await tester.pumpAndSettle();
+        expect(session.calls, [
+          (TerminalTabAction.newTab, null, null, ''),
+        ]);
       },
     );
 
@@ -986,6 +1093,7 @@ void main() {
           tester,
           muxer: 'rex',
           cwd: '/home/u/app',
+          availableHarnesses: _sampleHarnesses,
           sftp: sftp,
           recentFolders: () => const ['/home/u/other'],
           tabs: const [
@@ -1086,6 +1194,7 @@ void main() {
           tester,
           muxer: 'rex',
           cwd: '/home/u/repo',
+          availableHarnesses: _sampleHarnesses,
           sftp: sftp,
           tabs: const [
             TerminalTab(
@@ -1197,7 +1306,10 @@ void main() {
       'blank prompt and Shell submit null prompt',
       (tester) async {
         // 1. Agent with whitespace-only prompt sends prompt: null.
-        final session = await openSheet(tester);
+        final session = await openSheet(
+          tester,
+          availableHarnesses: _sampleHarnesses,
+        );
         await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
         await tester.pumpAndSettle();
         await tester.enterText(
@@ -1251,6 +1363,7 @@ void main() {
             muxer: 'herdr',
             cwd: '/home/u/Projects/very-long-workspace-folder-name',
             tabs: _herdrTabs,
+            availableHarnesses: _sampleHarnesses,
           );
           addTearDown(session.dispose);
 
@@ -1522,6 +1635,14 @@ void main() {
   });
 }
 
+const _sampleHarnesses = <TermHarness>[
+  TermHarness(id: 'claude', label: 'Claude Code'),
+  TermHarness(id: 'antigravity', label: 'Antigravity'),
+  TermHarness(id: 'codex', label: 'Codex'),
+  TermHarness(id: 'opencode', label: 'OpenCode'),
+  TermHarness(id: 'pi', label: 'Pi'),
+];
+
 const _zellijTabs = [
   TerminalTab(id: '@1', title: 'vim'),
   TerminalTab(id: '@2', title: 'zsh', active: true),
@@ -1624,11 +1745,12 @@ class _TabsController extends TerminalSessionController {
 
   final String _muxerValue;
   List<TerminalTab> _tabsValue;
-  final List<TermHarness> _availableHarnessesValue;
+  List<TermHarness> _availableHarnessesValue;
   final String? _cwdValue;
   final SftpSession? _sftpValue;
   final List<(TerminalTabAction, String?, String?, String?)> calls = [];
   final List<String?> newTabPrompts = [];
+  final List<String?> newTabWorkspaces = [];
 
   @override
   bool get isConnected => true;
@@ -1673,6 +1795,12 @@ class _TabsController extends TerminalSessionController {
     notifyListeners();
   }
 
+  /// Replaces the advertised harnesses the way a `TermState` update would.
+  void setAvailableHarnesses(List<TermHarness> harnesses) {
+    _availableHarnessesValue = harnesses;
+    notifyListeners();
+  }
+
   @override
   Future<bool> selectTab(String id, {bool silentFailure = false}) async {
     calls.add((TerminalTabAction.select, id, null, null));
@@ -1688,9 +1816,11 @@ class _TabsController extends TerminalSessionController {
     String? cwd,
     String? harness,
     String? prompt,
+    String? workspace,
   }) async {
     calls.add((TerminalTabAction.newTab, null, cwd, harness));
     newTabPrompts.add(prompt);
+    newTabWorkspaces.add(workspace);
     return true;
   }
 

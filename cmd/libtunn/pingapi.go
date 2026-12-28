@@ -41,8 +41,7 @@ const pingTimeout = 25 * time.Second
 // relay/client wiring without dialing a network.
 var pingRunner = ping.Ping
 
-func pingNode(relay, target, user, keyPEM, hostKeyLine string) string {
-	_ = user // relay authorizes by key; tnet defaults SSH user to "tunn"
+func pingNode(relay, target, keyPEM, hostKeyLine string) string {
 	if target == "" {
 		return errorJSON(errNoTarget)
 	}

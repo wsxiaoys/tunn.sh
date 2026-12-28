@@ -3,19 +3,9 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/demo_mode.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
-
-/// The README the demo's file tree carries, also printed by the demo terminal's
-/// `cat README`. Kept as one constant so the two cannot drift.
-const String demoReadme = '''
-Welcome to the tunn.sh demo.
-
-This file lives in the app, not on a server: there is no network here.
-The real client connects over SSH to machines you own and can reach.
-
-Try the terminal's `help` command to see what this demo can do.
-''';
 
 /// One node of the demo tree: a directory, or a file with its bytes.
 class _DemoNode {

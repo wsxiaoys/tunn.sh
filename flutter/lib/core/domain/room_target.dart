@@ -1,3 +1,7 @@
+/// The `RoomTarget.id` a node is addressed by, so an already-open session is
+/// reused when the same node is tapped twice.
+String roomNodeHostId(String nodeName) => 'tunn.room.node.$nodeName';
+
 /// An SSH connection target in the room: the relay itself or one of its nodes.
 ///
 /// Every target authenticates with the app's own Ed25519 [privateKey] — either

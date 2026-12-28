@@ -1,107 +1,50 @@
 import 'dart:convert';
 
 import 'package:tunn_app/core/app_failure.dart';
-import 'package:tunn_app/core/native/tunn_ffi_worker.dart';
+import 'package:tunn_app/core/native/tunn_relay_exec.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/domain/room_management.dart';
 import 'package:tunn_app/features/room/domain/room_repository.dart';
-import 'package:tunn_app/features/room/presentation/room_controller.dart';
-
-/// Matches [NativeRoomClient], [NativeTunnDial], and [NativePushRelayClient]
-/// so `tunn_relay_exec` shares the same pooled relay connection key.
-const _relayUsername = 'tunn.sh';
-
-/// Runs `tunn_relay_exec` and returns its raw JSON envelope
-/// (`{"ok":true,"stdout":"..."}` / `{"ok":false,"error":"..."}`), or null when
-/// the embedded engine is unavailable.
-typedef RoomRelayExecInvoker =
-    Future<String?> Function({
-      required String relay,
-      required String user,
-      required String keyPem,
-      required String relayHostKey,
-      required String cmd,
-    });
-
-/// Runs `tunn_relay_exec` on the shared FFI worker isolate pool, matching the
-/// call shape the push relay client uses so both ride the same pooled relay
-/// connection.
-Future<String?> isolateRoomRelayExec({
-  required String relay,
-  required String user,
-  required String keyPem,
-  required String relayHostKey,
-  required String cmd,
-}) {
-  return TunnFfiWorkerPool.instance.run((native) {
-    final dial = native?.dial;
-    if (dial == null) {
-      return null;
-    }
-    return dial.relayExec(
-      relay: relay,
-      user: user,
-      keyPem: keyPem,
-      relayHostKey: relayHostKey,
-      cmd: cmd,
-    );
-  });
-}
-
-/// Parses the JSON envelope `tunn_relay_exec` returns.
-String parseRoomRelayExec(String json) {
-  final Object? decoded;
-  try {
-    decoded = jsonDecode(json);
-  } on FormatException {
-    throw const AppFailure('The tunn dial bridge returned an invalid reply.');
-  }
-  if (decoded is! Map) {
-    throw const AppFailure('The tunn dial bridge returned an invalid reply.');
-  }
-  if (decoded['ok'] == true) {
-    final stdout = decoded['stdout'];
-    return stdout is String ? stdout : '';
-  }
-  final error = decoded['error'];
-  if (error is String && error.isNotEmpty) {
-    throw AppFailure('The relay command failed.', error);
-  }
-  throw const AppFailure('The relay command failed.');
-}
 
 /// Real SSH control-plane implementation of [RoomManagementService], running
 /// `room`, `node`, `device`, and `invite` commands over `tunn_relay_exec`.
 class NativeRoomManagementService implements RoomManagementService {
   NativeRoomManagementService({
-    required RoomController roomController,
+    required RoomInfo? Function() readRoom,
+    required RoomIdentity? Function() readIdentity,
+    required RelayConfig Function() readRelay,
     required RoomRepository repository,
-    RoomRelayExecInvoker? invoke,
+    RelayExecInvoker? invoke,
     DateTime Function()? clock,
-  }) : _roomController = roomController,
+  }) : _readRoom = readRoom,
+       _readIdentity = readIdentity,
+       _readRelay = readRelay,
        _repository = repository,
-       _invoke = invoke ?? isolateRoomRelayExec,
+       _invoke = invoke ?? isolateRelayExec,
        _clock = clock ?? DateTime.now;
 
   static final RegExp _safeArgPattern = RegExp(r'^[A-Za-z0-9_@.:/+=,-]+$');
 
-  final RoomController _roomController;
+  final RoomInfo? Function() _readRoom;
+  final RoomIdentity? Function() _readIdentity;
+  final RelayConfig Function() _readRelay;
   final RoomRepository _repository;
-  final RoomRelayExecInvoker _invoke;
+  final RelayExecInvoker _invoke;
   final DateTime Function() _clock;
 
   ActiveInvite? _activeInvite;
 
   @override
-  String get roomId => _roomController.room?.room ?? '';
+  String get roomId => _readRoom()?.room ?? '';
 
   @override
   Future<List<RoomNode>> listNodes() async =>
-      List<RoomNode>.unmodifiable(_roomController.room?.nodes ?? const []);
+      List<RoomNode>.unmodifiable(_readRoom()?.nodes ?? const []);
 
   @override
   Future<List<RoomDevice>> listDevices() async =>
-      List<RoomDevice>.unmodifiable(_roomController.room?.devices ?? const []);
+      List<RoomDevice>.unmodifiable(_readRoom()?.devices ?? const []);
 
   @override
   Future<String> createRoom() async {
@@ -283,16 +226,6 @@ class NativeRoomManagementService implements RoomManagementService {
   }
 
   @override
-  Future<void> editNodeNote({
-    required String name,
-    required String note,
-  }) async {
-    await _execJson(
-      'node edit ${_arg(name)} --note ${_arg(note.trim())} --json',
-    );
-  }
-
-  @override
   Future<void> setNodeRestricted(String name, bool restricted) async {
     final flag = restricted ? 'true' : 'false';
     await _execJson('node edit ${_arg(name)} --restricted=$flag --json');
@@ -333,17 +266,16 @@ class NativeRoomManagementService implements RoomManagementService {
   }
 
   Future<Map<String, Object?>> _execJson(String cmd) async {
-    final identity = _roomController.identity;
+    final identity = _readIdentity();
     if (identity == null) {
       throw const AppFailure('Room identity is not ready.');
     }
-    final relay = _roomController.relay;
+    final relay = _readRelay();
     if (!relay.isValid) {
       throw const AppFailure('Invalid relay configuration.');
     }
     final raw = await _invoke(
       relay: relay.endpoint,
-      user: _relayUsername,
       keyPem: identity.privateKeyPem,
       relayHostKey: relay.hostKey.trim(),
       cmd: cmd,
@@ -353,7 +285,7 @@ class NativeRoomManagementService implements RoomManagementService {
         'The embedded tunn dial engine is unavailable on this build.',
       );
     }
-    final stdout = parseRoomRelayExec(raw);
+    final stdout = parseTunnRelayExec(raw);
     return _decodeJsonObject(stdout);
   }
 

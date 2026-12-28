@@ -59,7 +59,7 @@ void main() {
             socksResetCalls += 1;
             return socksGate.future;
           },
-        )..start(relay: 'tunn.sh', user: 'tunn.sh', keyPem: 'KEY');
+        )..start(relay: 'tunn.sh', keyPem: 'KEY');
 
         final relayGate = Completer<void>();
         var relayResetCalls = 0;
@@ -72,7 +72,18 @@ void main() {
         final coordinator = AppResumeCoordinator(
           roomController: roomController,
           workspaceController: workspace,
-          socksProxy: socksProxy,
+          resetSocksProxy: ({required isStillCurrent}) {
+            if (!socksProxy.isRunning) return false;
+            final beforeAddr = socksProxy.endpoint?.addr;
+            unawaited(() async {
+              final ep = await socksProxy.resetAsync();
+              if (!isStillCurrent()) return;
+              if (beforeAddr != null && ep.addr != beforeAddr) {
+                endpointChanges.add(ep.addr);
+              }
+            }());
+            return true;
+          },
           resetRelay: () {
             relayResetCalls += 1;
             return relayGate.future;
@@ -84,7 +95,6 @@ void main() {
         coordinator.attachShell(
           onBackground: () {},
           onResumedAfterReset: () => watchRestarts += 1,
-          onSocksEndpointChanged: (ep) => endpointChanges.add(ep.addr),
         );
 
         connectivity.emitChange();
@@ -131,7 +141,7 @@ void main() {
           socksResetCalls += 1;
           return '{"ok":true,"addr":"127.0.0.1:61235"}';
         },
-      )..start(relay: 'tunn.sh', user: 'tunn.sh', keyPem: 'KEY');
+      )..start(relay: 'tunn.sh', keyPem: 'KEY');
 
       final connectivity = _FakeConnectivity();
       addTearDown(connectivity.close);
@@ -140,7 +150,11 @@ void main() {
       final coordinator = AppResumeCoordinator(
         roomController: roomController,
         workspaceController: workspace,
-        socksProxy: socksProxy,
+        resetSocksProxy: ({required isStillCurrent}) {
+          if (!socksProxy.isRunning) return false;
+          unawaited(socksProxy.resetAsync());
+          return true;
+        },
         resetRelay: () async => relayResetCalls += 1,
         connectivity: connectivity,
         initialState: AppLifecycleState.paused,
@@ -149,7 +163,6 @@ void main() {
       coordinator.attachShell(
         onBackground: () {},
         onResumedAfterReset: () => watchRestarts += 1,
-        onSocksEndpointChanged: (_) {},
       );
 
       connectivity.emitChange();
@@ -182,7 +195,7 @@ void main() {
         final socksProxy = TunnSocksProxy(
           FakeSocksBackend(),
           resetInvoker: (_) => socksGate.future,
-        )..start(relay: 'tunn.sh', user: 'tunn.sh', keyPem: 'KEY');
+        )..start(relay: 'tunn.sh', keyPem: 'KEY');
 
         final connectivity = _FakeConnectivity();
         addTearDown(connectivity.close);
@@ -192,7 +205,18 @@ void main() {
         final coordinator = AppResumeCoordinator(
           roomController: roomController,
           workspaceController: workspace,
-          socksProxy: socksProxy,
+          resetSocksProxy: ({required isStillCurrent}) {
+            if (!socksProxy.isRunning) return false;
+            final beforeAddr = socksProxy.endpoint?.addr;
+            unawaited(() async {
+              final ep = await socksProxy.resetAsync();
+              if (!isStillCurrent()) return;
+              if (beforeAddr != null && ep.addr != beforeAddr) {
+                endpointChanges += 1;
+              }
+            }());
+            return true;
+          },
           resetRelay: () => relayGate.future,
           connectivity: connectivity,
           initialState: AppLifecycleState.resumed,
@@ -201,7 +225,6 @@ void main() {
         coordinator.attachShell(
           onBackground: () {},
           onResumedAfterReset: () => watchRestarts += 1,
-          onSocksEndpointChanged: (_) => endpointChanges += 1,
         );
 
         connectivity.emitChange();
@@ -306,7 +329,6 @@ void main() {
           onBackground: () => backgroundCalls += 1,
           onResumedAfterReset: watchCoordinator.sync,
           onForegroundNetworkReset: watchCoordinator.restart,
-          onSocksEndpointChanged: (_) {},
         );
 
         connectivity.emitChange();
@@ -475,7 +497,6 @@ void main() {
               phase2SawActiveReset = true;
             }
           },
-          onSocksEndpointChanged: (_) {},
         );
 
         // Emit three foreground network changes while #1 is still in flight.
@@ -546,7 +567,6 @@ void main() {
           onBackground: () {},
           onResumedAfterReset: () => backgroundResumePhase2 += 1,
           onForegroundNetworkReset: () => foregroundPhase2 += 1,
-          onSocksEndpointChanged: (_) {},
         );
 
         // Start foreground roam #1.
@@ -627,7 +647,6 @@ void main() {
                 }
                 phase2Successes += 1;
               },
-              onSocksEndpointChanged: (_) {},
             );
 
             // First trigger: resetRelay throws (caught by _runSafely) and Phase 2

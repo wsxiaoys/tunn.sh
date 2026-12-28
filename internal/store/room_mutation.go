@@ -3,6 +3,7 @@ package store
 import (
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"tunn.sh/internal/naming"
@@ -13,7 +14,7 @@ import (
 // push endpoints to drop, and whether the room itself changed. changed is
 // false only for an idempotent no-op (an app device re-added, or an already
 // enrolled node re-enrolled), so the shell skips its commit and the revision
-// does not advance; a real change with an otherwise empty delta (SetNodeNote)
+// does not advance; a real change with an otherwise empty delta (RenameNode)
 // still sets it true.
 type roomDelta struct {
 	claim    []string
@@ -48,11 +49,15 @@ func (r Room) nameTakenByOther(name, exceptKey string) bool {
 	return false
 }
 
-// newRoom builds a room whose first device is keyLine's key, named after the
-// key's comment (or derived from the key). The caller has already normalized
-// key and checked that no room holds it and that id is free.
-func newRoom(id, key, keyComment string, now time.Time) Room {
-	name := DeriveName(keyComment, key, false)
+// newRoom builds a room whose first device is keyLine's key, named deviceName
+// when non-empty, else after the key's comment (or derived from the key). The
+// caller has already normalized key, validated deviceName (if non-empty), and
+// checked that no room holds the key and that id is free.
+func newRoom(id, key, keyComment, deviceName string, now time.Time) Room {
+	name := deviceName
+	if name == "" {
+		name = DeriveName(keyComment, key, false)
+	}
 	return Room{
 		ID:      id,
 		Created: now,
@@ -191,7 +196,7 @@ func (r *Room) removeDevice(name string) (Device, roomDelta, error) {
 	return d, roomDelta{release: release, dropPush: devicePushFP(d), changed: true}, nil
 }
 
-// addNodeInput is a validated AddNode / EnrollNode request.
+// addNodeInput is a validated AddNode / AddNodeWithOptions / EnrollNode request.
 type addNodeInput struct {
 	key           string
 	keyComment    string
@@ -211,6 +216,17 @@ func prepareAddNode(keyLine, name string) (addNodeInput, error) {
 		return addNodeInput{}, ErrBadName
 	}
 	return addNodeInput{key: key, keyComment: KeyComment(keyLine), name: name}, nil
+}
+
+// prepareAddNodeWithOptions normalizes keyLine, validates opts.Name (when
+// non-empty), and sets opts.Restricted.
+func prepareAddNodeWithOptions(keyLine string, opts AddNodeOptions) (addNodeInput, error) {
+	in, err := prepareAddNode(keyLine, opts.Name)
+	if err != nil {
+		return addNodeInput{}, err
+	}
+	in.restricted = opts.Restricted
+	return in, nil
 }
 
 // prepareEnrollNode normalizes keyLine and validates opts.Name (when non-empty) for EnrollNode.
@@ -251,7 +267,16 @@ func (r *Room) addNode(in addNodeInput, keyOwner string, now time.Time) (Node, r
 		}
 	}
 
-	n := Node{Name: name, Key: in.key, Restricted: in.restricted, Upstream: in.upstream, Added: now}
+	upstream := in.upstream
+	if upstream != "" && !strings.Contains(upstream, "/") {
+		upstreamName := in.name
+		if upstreamName == "" {
+			upstreamName = name
+		}
+		upstream = upstream + "/" + upstreamName
+	}
+
+	n := Node{Name: name, Key: in.key, Restricted: in.restricted, Upstream: upstream, Added: now}
 	r.Nodes = append(r.Nodes, n)
 	sortNodes(r.Nodes)
 
@@ -306,16 +331,47 @@ func (r *Room) updateNode(name, newName string) (Node, roomDelta, error) {
 	return n, roomDelta{changed: true}, nil
 }
 
-// setNodeNote sets the free-text note of the node called name ("" clears it).
-func (r *Room) setNodeNote(name, note string) (Node, roomDelta, error) {
+// editNode atomically applies any combination of rename and restricted toggle
+// to the node called name. A true no-op returns delta.changed == false so
+// Room.Rev is not bumped.
+func (r *Room) editNode(name string, opts EditNodeOptions) (EditNodeResult, roomDelta, error) {
 	idx := slices.IndexFunc(r.Nodes, func(n Node) bool { return n.Name == name })
 	if idx < 0 {
-		return Node{}, roomDelta{}, ErrNoMember
+		return EditNodeResult{}, roomDelta{}, ErrNoMember
 	}
 	n := r.Nodes[idx]
-	n.Note = NormalizeNote(note)
+	var res EditNodeResult
+
+	if opts.NewName != nil && *opts.NewName != n.Name {
+		if err := validateName(*opts.NewName); err != nil {
+			return EditNodeResult{}, roomDelta{}, err
+		}
+		if r.nameTakenByOther(*opts.NewName, n.Key) {
+			return EditNodeResult{}, roomDelta{}, ErrNameTaken
+		}
+		n.Name = *opts.NewName
+		res.Renamed = true
+	}
+
+	if opts.Restricted != nil && *opts.Restricted != n.Restricted {
+		n.Restricted = *opts.Restricted
+		res.RestrictedChanged = true
+	}
+
+	res.Node = n
+	if !res.Changed() {
+		return res, roomDelta{}, nil
+	}
+
 	r.Nodes[idx] = n
-	return n, roomDelta{changed: true}, nil
+	if res.Renamed {
+		sortNodes(r.Nodes)
+		if dIdx := slices.IndexFunc(r.Devices, func(d Device) bool { return d.Key == n.Key }); dIdx >= 0 {
+			r.Devices[dIdx].Name = n.Name
+			sortDevices(r.Devices)
+		}
+	}
+	return res, roomDelta{changed: true}, nil
 }
 
 // setNodeRestricted sets whether the node called name is restricted from
@@ -331,6 +387,24 @@ func (r *Room) setNodeRestricted(name string, restricted bool) (Node, roomDelta,
 		return n, roomDelta{}, nil
 	}
 	n.Restricted = restricted
+	r.Nodes[idx] = n
+	return n, roomDelta{changed: true}, nil
+}
+
+// setNodeHostKey persists the SSH host key for the node with auth key key.
+// Re-setting the same value is a no-op that does not advance Room.Rev or
+// trigger a write.
+func (r *Room) setNodeHostKey(key, hostKey string) (Node, roomDelta, error) {
+	idx := slices.IndexFunc(r.Nodes, func(n Node) bool { return n.Key == key })
+	if idx < 0 {
+		return Node{}, roomDelta{}, ErrNoMember
+	}
+	hostKey = strings.TrimSpace(hostKey)
+	n := r.Nodes[idx]
+	if n.HostKey == hostKey {
+		return n, roomDelta{}, nil
+	}
+	n.HostKey = hostKey
 	r.Nodes[idx] = n
 	return n, roomDelta{changed: true}, nil
 }

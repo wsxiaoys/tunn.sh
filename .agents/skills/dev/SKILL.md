@@ -80,10 +80,10 @@ ready or merge until Step 6 passes clean.
 
 **Open the PR as a draft and keep it draft until review has passed.** Every PR
 stays `--draft` while the review gate runs; flip it ready with `gh pr ready <n>`
-once the review verdict is clean (or immediately for trivial edits where review
-is skipped), before reporting the PR to the user. Never mark a draft ready just
-to signal "implementation done" — the flip to ready is the signal that review is
-finished.
+once the review verdict is clean (or immediately when review is skipped — e.g.
+trivial edits or mock UI PRs), before reporting the PR to the user. Never mark a
+draft ready just to signal "implementation done" — the flip to ready is the
+signal that review is finished.
 
 ### Nothing unpublished
 
@@ -106,6 +106,17 @@ user can inspect them, and never commit binaries to the repo.
   `tester.runAsync` so text renders cleanly, then removing the temporary test
   file) and embed them in a Before / After table in the PR body **before**
   handing the PR to the review subagent.
+- **Web UI / layout / styling changes (`cmd/tunn/webui/`, `web/`) (required):**
+  capture before/after PNG screenshots using a headless browser (e.g. headless
+  Chrome/Chromium or Playwright) rendered with deterministic, neutral
+  mock/fixture data (strictly following `### Nothing unpublished` — no real
+  hostnames, rooms, IPs, or operator values). Cover the affected viewport(s)
+  (e.g. desktop `1280×800`, plus mobile `375×812` whenever responsive layout is
+  affected). Remove any temporary capture scripts/artifacts and
+  untracked/rebuilt `dist/` assets before committing (never commit binaries or
+  build artifacts), host the PNGs via the secret GitHub Gist flow below, and
+  embed them in a Before / After table in the PR body **before** handing the PR
+  to the review subagent.
 - **TUI / CLI user-visible flows (optional):** run the real thing by hand and
   record a short **GIF** so reviewers can watch it too. Drive a throwaway local
   relay with throwaway keys — never a real room or key:
@@ -162,7 +173,9 @@ inline for small tweaks), rebase onto `master` again if it has moved, re-run
 tests, refresh the PR (and before/after screenshots if visuals changed), and run
 another independent review pass. Repeat until the review comes back clean with
 no blocking findings — never report the PR ready or merge with unresolved review
-issues. Skip only for trivial doc or one-line edits.
+issues. Skip for trivial doc/one-line edits and mock UI PRs (for mock UI PRs,
+still attach before/after screenshots, then flip ready right away without
+running the review subagent).
 
 **Review references** — check [`references/paired-paths.md`](references/paired-paths.md) when touching one side of a paired path, and [`references/flutter.md`](references/flutter.md) when touching `flutter/`.
 

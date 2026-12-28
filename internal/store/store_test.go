@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	gossh "golang.org/x/crypto/ssh"
 )
@@ -126,40 +127,6 @@ func TestRoomLifecycle(t *testing.T) {
 	}
 }
 
-// A node's free-text note round-trips through the room file and is capped.
-func TestSetNote(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	s, _ := Open(dir)
-	room, _ := s.CreateRoom(newKey(t))
-	box := newKey(t)
-	s.AddNode(room.ID, box, "gpu")
-
-	n, err := s.SetNodeNote(room.ID, "gpu", "  gpu:   training\n")
-	if err != nil || n.Note != "gpu: training" {
-		t.Fatalf("SetNodeNote: %+v %v", n, err)
-	}
-	if res, ok, _ := s.Lookup(box); !ok || !res.IsNode() || res.Node.Note != "gpu: training" {
-		t.Fatalf("lookup note: %+v", res)
-	}
-	if _, err := s.SetNodeNote(room.ID, "nope", "x"); !errors.Is(err, ErrNoMember) {
-		t.Fatalf("missing node: %v", err)
-	}
-	// Persisted and reloaded.
-	s2, err := Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res, ok, _ := s2.Lookup(box); !ok || !res.IsNode() || res.Node.Note != "gpu: training" {
-		t.Fatalf("reloaded note: %+v", res)
-	}
-	// Long notes are capped at MaxNote runes, not bytes.
-	n, _ = s.SetNodeNote(room.ID, "gpu", strings.Repeat("é", MaxNote+10))
-	if got := []rune(n.Note); len(got) != MaxNote {
-		t.Fatalf("capped note has %d runes", len(got))
-	}
-}
-
 func TestSetNodeRestricted(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -229,6 +196,74 @@ func TestSetNodeRestricted(t *testing.T) {
 		t.Fatalf("missing node: %v", err)
 	}
 	if _, err := s.SetNodeRestricted("no-such-room", "sandbox", true); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("missing room: %v", err)
+	}
+}
+
+func TestSetNodeHostKey(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	room, err := s.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	box := newKey(t)
+	if _, err := s.AddNode(room.ID, box, "sandbox"); err != nil {
+		t.Fatal(err)
+	}
+	r0, _, _ := s.Room(room.ID)
+	if r0.Nodes[0].HostKey != "" {
+		t.Fatalf("new node HostKey = %q, want empty", r0.Nodes[0].HostKey)
+	}
+
+	const hostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISandboxHostKey"
+	if n, err := s.SetNodeHostKey(room.ID, box, "  "+hostKey+"\n"); err != nil || n.HostKey != hostKey {
+		t.Fatalf("SetNodeHostKey: (%+v, %v), want HostKey=%q", n, err, hostKey)
+	}
+	r1, _, _ := s.Room(room.ID)
+	if r1.Rev != r0.Rev+1 {
+		t.Fatalf("SetNodeHostKey Rev = %d, want %d", r1.Rev, r0.Rev+1)
+	}
+
+	// Re-setting the unchanged host key is a no-op: neither Rev nor the room
+	// file on disk is updated.
+	roomPath := filepath.Join(dir, RoomFile(room.ID))
+	sentinel := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(roomPath, sentinel, sentinel); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.SetNodeHostKey(room.ID, box, hostKey); err != nil || n.HostKey != hostKey {
+		t.Fatalf("repeat SetNodeHostKey: (%+v, %v)", n, err)
+	}
+	r2, _, _ := s.Room(room.ID)
+	if r2.Rev != r1.Rev {
+		t.Fatalf("no-op SetNodeHostKey advanced Rev %d -> %d", r1.Rev, r2.Rev)
+	}
+	info, err := os.Stat(roomPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(sentinel) {
+		t.Fatalf("no-op SetNodeHostKey rewrote %s (modtime %v != %v)", roomPath, info.ModTime(), sentinel)
+	}
+
+	// Persisted host key round-trips through reload.
+	s2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, ok, _ := s2.Lookup(box); !ok || !res.IsNode() || res.Node.HostKey != hostKey {
+		t.Fatalf("reloaded node HostKey = %+v, want %q", res.Node, hostKey)
+	}
+
+	if _, err := s.SetNodeHostKey(room.ID, newKey(t), hostKey); !errors.Is(err, ErrNoMember) {
+		t.Fatalf("missing node: %v", err)
+	}
+	if _, err := s.SetNodeHostKey("no-such-room", box, hostKey); !errors.Is(err, ErrNoRoom) {
 		t.Fatalf("missing room: %v", err)
 	}
 }
@@ -958,11 +993,12 @@ func TestLocalTicketDoorSuffixAndUpstream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first ticket enroll: %v", err)
 	}
-	if n1.Name != "sb-a1b2" || !n1.Restricted || n1.Upstream != "now" {
-		t.Fatalf("n1 = %+v, want name=sb-a1b2 restricted=true upstream=now", n1)
+	if n1.Name != "sb-a1b2" || !n1.Restricted || n1.Upstream != "now/sb-a1b2" {
+		t.Fatalf("n1 = %+v, want name=sb-a1b2 restricted=true upstream=now/sb-a1b2", n1)
 	}
 
-	// Ticket door suffixes on name clash with another key.
+	// Ticket door suffixes on name clash with another key, preserving the
+	// pre-suffix requested name in Upstream.
 	k2 := newKey(t)
 	n2, err := s.EnrollNode(room.ID, k2, EnrollNodeOptions{
 		Name:          "sb-a1b2",
@@ -973,8 +1009,34 @@ func TestLocalTicketDoorSuffixAndUpstream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second ticket enroll: %v", err)
 	}
-	if n2.Name != "sb-a1b2-1" || !n2.Restricted || n2.Upstream != "now" {
-		t.Fatalf("n2 = %+v, want name=sb-a1b2-1 restricted=true upstream=now", n2)
+	if n2.Name != "sb-a1b2-1" || !n2.Restricted || n2.Upstream != "now/sb-a1b2" {
+		t.Fatalf("n2 = %+v, want name=sb-a1b2-1 restricted=true upstream=now/sb-a1b2", n2)
+	}
+
+	// Enrolling with empty Name formats Upstream with the derived final name.
+	k3 := newKey(t)
+	n3, err := s.EnrollNode(room.ID, k3, EnrollNodeOptions{
+		Restricted: true,
+		Upstream:   "now",
+	})
+	if err != nil {
+		t.Fatalf("derived-name enroll: %v", err)
+	}
+	if wantUp := "now/" + n3.Name; n3.Upstream != wantUp {
+		t.Fatalf("n3.Upstream = %q, want %q", n3.Upstream, wantUp)
+	}
+
+	// Pre-formatted Upstream containing "/" is kept as-is.
+	k4 := newKey(t)
+	n4, err := s.EnrollNode(room.ID, k4, EnrollNodeOptions{
+		Name:     "box-4",
+		Upstream: "now/custom-handle",
+	})
+	if err != nil {
+		t.Fatalf("pre-formatted upstream enroll: %v", err)
+	}
+	if n4.Upstream != "now/custom-handle" {
+		t.Fatalf("n4.Upstream = %q, want %q", n4.Upstream, "now/custom-handle")
 	}
 
 	// Reconnect of existing key is an idempotent no-op and preserves name & upstream.
@@ -987,8 +1049,8 @@ func TestLocalTicketDoorSuffixAndUpstream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("re-enroll k1: %v", err)
 	}
-	if n1Again.Name != "sb-a1b2" || n1Again.Upstream != "now" {
-		t.Fatalf("re-enroll k1 = %+v, want preserved name=sb-a1b2 upstream=now", n1Again)
+	if n1Again.Name != "sb-a1b2" || n1Again.Upstream != "now/sb-a1b2" {
+		t.Fatalf("re-enroll k1 = %+v, want preserved name=sb-a1b2 upstream=now/sb-a1b2", n1Again)
 	}
 
 	// Non-ticket door (SuffixOnClash=false) still rejects a taken name with ErrNameTaken.
@@ -996,13 +1058,171 @@ func TestLocalTicketDoorSuffixAndUpstream(t *testing.T) {
 		t.Fatalf("EnrollNode(taken) = %v, want ErrNameTaken", err)
 	}
 
-	// Reload from disk preserves Upstream.
+	// Renaming a node via UpdateNode preserves Upstream unchanged.
+	renamed, err := s.UpdateNode(room.ID, "sb-a1b2", "my-box")
+	if err != nil {
+		t.Fatalf("UpdateNode: %v", err)
+	}
+	if renamed.Name != "my-box" || renamed.Upstream != "now/sb-a1b2" {
+		t.Fatalf("renamed = %+v, want name=my-box upstream=now/sb-a1b2", renamed)
+	}
+
+	// Reload from disk preserves Upstream across rename.
 	s2, err := Open(dir)
 	if err != nil {
 		t.Fatalf("re-open: %v", err)
 	}
 	res, ok, err := s2.Lookup(k1)
-	if err != nil || !ok || !res.IsNode() || res.Node.Upstream != "now" {
-		t.Fatalf("reloaded Lookup(k1) = (%+v, ok=%v, err=%v), want upstream=now", res, ok, err)
+	if err != nil || !ok || !res.IsNode() || res.Node.Name != "my-box" || res.Node.Upstream != "now/sb-a1b2" {
+		t.Fatalf("reloaded Lookup(k1) = (%+v, ok=%v, err=%v), want name=my-box upstream=now/sb-a1b2", res, ok, err)
+	}
+}
+
+func TestNodeUpstreamTarget(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name         string
+		node         Node
+		wantUpstream string
+		wantTarget   string
+	}{
+		{
+			name:         "empty",
+			node:         Node{Name: "worker"},
+			wantUpstream: "",
+			wantTarget:   "",
+		},
+		{
+			name:         "legacy_without_slash",
+			node:         Node{Name: "sb-a1b2", Upstream: "now"},
+			wantUpstream: "now",
+			wantTarget:   "sb-a1b2",
+		},
+		{
+			name:         "formatted_handle",
+			node:         Node{Name: "sb-a1b2", Upstream: "now/sb-a1b2"},
+			wantUpstream: "now",
+			wantTarget:   "sb-a1b2",
+		},
+		{
+			name:         "renamed_node",
+			node:         Node{Name: "my-box", Upstream: "now/sb-a1b2"},
+			wantUpstream: "now",
+			wantTarget:   "sb-a1b2",
+		},
+		{
+			name:         "trailing_slash_fallback",
+			node:         Node{Name: "my-box", Upstream: "now/"},
+			wantUpstream: "now",
+			wantTarget:   "my-box",
+		},
+		{
+			name:         "target_with_slash",
+			node:         Node{Name: "my-box", Upstream: "now/team/sb-a1b2"},
+			wantUpstream: "now",
+			wantTarget:   "team/sb-a1b2",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotUp, gotTarget := tc.node.UpstreamTarget()
+			if gotUp != tc.wantUpstream || gotTarget != tc.wantTarget {
+				t.Fatalf("(%+v).UpstreamTarget() = (%q, %q), want (%q, %q)", tc.node, gotUp, gotTarget, tc.wantUpstream, tc.wantTarget)
+			}
+		})
+	}
+}
+
+func TestAtomicMutationsRevAndSemantics(t *testing.T) {
+	t.Parallel()
+	s, err := Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// CreateRoomWithName sets the device name atomically at Rev == 1.
+	room, err := s.CreateRoomWithName(newKey(t), "macbook")
+	if err != nil {
+		t.Fatalf("CreateRoomWithName: %v", err)
+	}
+	if room.Rev != 1 {
+		t.Fatalf("CreateRoomWithName Rev = %d, want 1", room.Rev)
+	}
+	if len(room.Devices) != 1 || room.Devices[0].Name != "macbook" {
+		t.Fatalf("CreateRoomWithName Devices = %+v, want [macbook]", room.Devices)
+	}
+	if _, err := s.CreateRoomWithName(newKey(t), "BAD_NAME"); !errors.Is(err, ErrBadName) {
+		t.Fatalf("CreateRoomWithName(bad name) = %v, want ErrBadName", err)
+	}
+
+	// AddNodeWithOptions sets name and restricted in a single Rev bump.
+	k1 := newKey(t)
+	nd, err := s.AddNodeWithOptions(room.ID, k1, AddNodeOptions{
+		Name:       "gpu-1",
+		Restricted: true,
+	})
+	if err != nil {
+		t.Fatalf("AddNodeWithOptions: %v", err)
+	}
+	if nd.Name != "gpu-1" || !nd.Restricted {
+		t.Fatalf("AddNodeWithOptions node = %+v", nd)
+	}
+	r, _, _ := s.Room(room.ID)
+	if r.Rev != 2 {
+		t.Fatalf("Rev after AddNodeWithOptions = %d, want 2", r.Rev)
+	}
+
+	// Duplicate key still returns ErrKeyTaken (never idempotent like EnrollNode).
+	if _, err := s.AddNodeWithOptions(room.ID, k1, AddNodeOptions{Name: "gpu-dup"}); !errors.Is(err, ErrKeyTaken) {
+		t.Fatalf("AddNodeWithOptions(dup key) = %v, want ErrKeyTaken", err)
+	}
+
+	// EditNode applies rename + restricted in a single Rev bump.
+	newName := "gpu-prod"
+	unrestricted := false
+	editRes, err := s.EditNode(room.ID, "gpu-1", EditNodeOptions{
+		NewName:    &newName,
+		Restricted: &unrestricted,
+	})
+	if err != nil {
+		t.Fatalf("EditNode: %v", err)
+	}
+	if !editRes.Renamed || !editRes.RestrictedChanged {
+		t.Fatalf("EditNode flags = %+v, want all true", editRes)
+	}
+	if editRes.Node.Name != "gpu-prod" || editRes.Node.Restricted {
+		t.Fatalf("EditNode node = %+v", editRes.Node)
+	}
+	r, _, _ = s.Room(room.ID)
+	if r.Rev != 3 {
+		t.Fatalf("Rev after combined EditNode = %d, want 3", r.Rev)
+	}
+
+	// True no-op EditNode does not bump Rev.
+	noopRes, err := s.EditNode(room.ID, "gpu-prod", EditNodeOptions{
+		NewName:    &newName,
+		Restricted: &unrestricted,
+	})
+	if err != nil || noopRes.Changed() {
+		t.Fatalf("EditNode(no-op) = (%+v, %v), want Changed=false", noopRes, err)
+	}
+	r, _, _ = s.Room(room.ID)
+	if r.Rev != 3 {
+		t.Fatalf("Rev after no-op EditNode = %d, want 3", r.Rev)
+	}
+
+	// Failed EditNode (bad name) leaves restricted untouched (no partial update).
+	badName := "BAD_NAME"
+	restricted := true
+	if _, err := s.EditNode(room.ID, "gpu-prod", EditNodeOptions{
+		NewName:    &badName,
+		Restricted: &restricted,
+	}); !errors.Is(err, ErrBadName) {
+		t.Fatalf("EditNode(bad name) = %v, want ErrBadName", err)
+	}
+	r, _, _ = s.Room(room.ID)
+	gotNode, _ := r.Node("gpu-prod")
+	if r.Rev != 3 || gotNode.Restricted {
+		t.Fatalf("failed EditNode partially mutated room: rev=%d node=%+v", r.Rev, gotNode)
 	}
 }

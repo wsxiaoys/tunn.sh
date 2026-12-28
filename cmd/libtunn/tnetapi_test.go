@@ -102,7 +102,7 @@ func TestLibtunnClientSharedAcrossEntrypoints(t *testing.T) {
 	nodes := `[{"name":"laptop","host_key":"` + hostKey + `"}]`
 
 	// 1. Start SOCKS proxy using bare default relay ("tunn.sh").
-	startReply := decodeReply(t, socksStart("tunn.sh", "tunn", keyPEM, hostKey, nodes))
+	startReply := decodeReply(t, socksStart("tunn.sh", keyPEM, hostKey, nodes))
 	addr, _ := startReply["addr"].(string)
 	if addr == "" {
 		t.Fatalf("socksStart reply = %v, want addr", startReply)
@@ -120,7 +120,7 @@ func TestLibtunnClientSharedAcrossEntrypoints(t *testing.T) {
 		roomInfoCfg = cfg
 		return []byte(`{"room":"r1","self":"me","nodes":[]}`), hostKey, nil
 	}
-	infoReply := decodeReply(t, roomInfo("tunn.sh:22", "tunn", keyPEM, hostKey))
+	infoReply := decodeReply(t, roomInfo("tunn.sh:22", keyPEM, hostKey))
 	if infoReply["error"] != nil {
 		t.Fatalf("roomInfo reply = %v, want success", infoReply)
 	}
@@ -141,7 +141,7 @@ func TestLibtunnClientSharedAcrossEntrypoints(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	watchReply := decodeReply(t, roomWatchStart(" TUNN.SH:22 ", "tunn", keyPEM, hostKey, func(string) bool { return true }))
+	watchReply := decodeReply(t, roomWatchStart(" TUNN.SH:22 ", keyPEM, hostKey, func(string) bool { return true }))
 	watchID, _ := watchReply["id"].(string)
 	if watchID == "" {
 		t.Fatalf("roomWatchStart reply = %v, want id", watchReply)
@@ -165,7 +165,7 @@ func TestLibtunnClientSharedAcrossEntrypoints(t *testing.T) {
 		pingCfg = cfg
 		return ping.PingResult{Target: cfg.Target}, nil
 	}
-	pingReply := decodeReply(t, pingNode("Tunn.Sh", "laptop", "tunn", keyPEM, hostKey))
+	pingReply := decodeReply(t, pingNode("Tunn.Sh", "laptop", keyPEM, hostKey))
 	if pingReply["error"] != nil {
 		t.Fatalf("pingNode reply = %v, want success", pingReply)
 	}
@@ -187,7 +187,7 @@ func TestLibtunnClientSharedAcrossEntrypoints(t *testing.T) {
 		dialCfg = cfg
 		return noopDialSession{}, nil
 	}
-	dialReply := decodeReply(t, dialStart("", "laptop.tunn", "22", "tunn", keyPEM, hostKey, "r1", nil, nil))
+	dialReply := decodeReply(t, dialStart("", "laptop.tunn", "22", keyPEM, hostKey, "r1", nil, nil))
 	if dialReply["error"] != nil {
 		t.Fatalf("dialStart reply = %v, want success", dialReply)
 	}
@@ -251,7 +251,7 @@ func TestLibtunnClientReplacementEvictsOwnedSocks(t *testing.T) {
 	nodes := `[{"name":"laptop","host_key":"` + hostKey1 + `"}]`
 
 	// Start a proxy under identity A.
-	start1 := decodeReply(t, socksStart("tunn.sh", "tunn", keyPEM1, hostKey1, nodes))
+	start1 := decodeReply(t, socksStart("tunn.sh", keyPEM1, hostKey1, nodes))
 	oldAddr, _ := start1["addr"].(string)
 	if oldAddr == "" {
 		t.Fatalf("socksStart(A) reply = %v, want addr", start1)
@@ -299,7 +299,7 @@ func TestLibtunnClientReplacementEvictsOwnedSocks(t *testing.T) {
 	}
 
 	// A fresh socksStart under A' returns a new working proxy.
-	start2 := decodeReply(t, socksStart("tunn.sh:22", "tunn", keyPEM2, hostKey2, nodes))
+	start2 := decodeReply(t, socksStart("tunn.sh:22", keyPEM2, hostKey2, nodes))
 	newAddr, _ := start2["addr"].(string)
 	if newAddr == "" {
 		t.Fatalf("socksStart(A') reply = %v, want addr", start2)
@@ -368,7 +368,7 @@ func TestSocksStartRaceWithClientReplacementAndReset(t *testing.T) {
 			defer wg.Done()
 			for i := range iterations {
 				ident := identities[(id+i)%len(identities)]
-				reply := decodeReply(t, socksStart(ident.relay, "tunn", ident.keyPEM, ident.hostKey, nodes))
+				reply := decodeReply(t, socksStart(ident.relay, ident.keyPEM, ident.hostKey, nodes))
 				if addr, ok := reply["addr"].(string); ok && addr != "" {
 					recordAddr(addr)
 				}

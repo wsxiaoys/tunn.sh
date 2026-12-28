@@ -19,6 +19,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/exit"
+	"tunn.sh/internal/testport"
 	"tunn.sh/internal/x/link"
 	tunndial "tunn.sh/internal/x/link/dial"
 	"tunn.sh/internal/x/link/linktest"
@@ -249,7 +250,7 @@ func TestExitDirectEchoGuardRevocationAndDisabled(t *testing.T) {
 	}
 }
 
-func TestExitRefusesPeerRelay(t *testing.T) {
+func TestExitUsesInRoomPeerRelayWithoutCentralRelay(t *testing.T) {
 	t.Parallel()
 	echoAddr, stopEcho := startLocalTCPEcho(t)
 	defer stopEcho()
@@ -290,16 +291,12 @@ func TestExitRefusesPeerRelay(t *testing.T) {
 		t.Fatalf("dlB.HandleRelay(target): %+v", resp)
 	}
 
-	// Bind and close a dead port for B's direct candidate so direct fails.
-	deadPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	deadPort := deadPC.LocalAddr().(*net.UDPAddr).Port
-	_ = deadPC.Close()
+	// Reserve a non-ephemeral dead UDP port for B's direct candidate so direct fails.
+	deadPort := testport.FreeUDPPort(t)
 
-	// 1. Client: DialExitQUIC signals peer-relay with Exit=true, ignores
-	// in-room offers (Amp=false), and never falls back to central TCP relay.
+	// 1. Client: DialExitQUIC signals peer-relay with Exit=true, uses
+	// in-room offers (Amp=false) as a blind Geneve forwarder with end-to-end
+	// tunn-exit/1 QUIC, and never falls back to central TCP relay.
 	var (
 		relayCalled atomic.Bool
 		sawExitReq  atomic.Bool
@@ -342,10 +339,18 @@ func TestExitRefusesPeerRelay(t *testing.T) {
 		PeerRelayWindow: 1 * time.Second,
 		RelayTransport:  rt,
 	})
-	if err == nil {
-		_ = ec.Close()
-		t.Fatal("DialExitQUIC succeeded over in-room peer-relay, want error")
+	if err != nil {
+		t.Fatalf("DialExitQUIC over in-room peer-relay failed: %v", err)
 	}
+	if ec.PathKind != "peer-relay" || ec.RelayName != "relay-r" {
+		_ = ec.Close()
+		t.Fatalf("got (%q, %q), want (peer-relay, relay-r)", ec.PathKind, ec.RelayName)
+	}
+	if got := ec.Conn.ConnectionState().TLS.NegotiatedProtocol; got != link.DirectALPNExit {
+		_ = ec.Close()
+		t.Fatalf("NegotiatedProtocol = %q, want %q", got, link.DirectALPNExit)
+	}
+	_ = ec.Close()
 	if !relayCalled.Load() || !sawExitReq.Load() {
 		t.Fatalf("relayCalled=%v sawExitReq=%v, want both true", relayCalled.Load(), sawExitReq.Load())
 	}
@@ -355,18 +360,42 @@ func TestExitRefusesPeerRelay(t *testing.T) {
 
 	// 2. Server (listener/ALPN): dialing DirectALPNExit over Geneve peer-relay
 	// with a valid punch token succeeds (external relays use this path), while
-	// an invalid punch token is refused.
+	// an invalid punch token is refused. Arm a fresh VNI because ec.Close() above
+	// sent GeneveUnbind to release the first VNI immediately.
+	const (
+		vni2         uint32 = 43
+		callerToken2        = "caller-bind-token-43"
+		targetToken2        = "target-bind-token-43"
+		punchToken2         = "exit-peer-relay-punch-tok-2"
+	)
+	if resp, _ := dlR.HandleRelay(context.Background(), link.RelayControl{
+		Role:   "relay",
+		VNI:    vni2,
+		TokenA: callerToken2,
+		TokenB: targetToken2,
+	}); !resp.OK {
+		t.Fatalf("dlR.HandleRelay(relay vni2): %+v", resp)
+	}
+	if resp, _ := dlB.HandleRelay(context.Background(), link.RelayControl{
+		Role:       "target",
+		VNI:        vni2,
+		Token:      targetToken2,
+		PunchToken: punchToken2,
+		RelayCands: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: dlR.Port()}},
+	}); !resp.OK {
+		t.Fatalf("dlB.HandleRelay(target vni2): %+v", resp)
+	}
 	cl := newNodeGeneveTestClient(t)
 	relayAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dlR.Port()}
 	badCtx, cancelBad := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelBad()
-	if gc, err := cl.dial(badCtx, relayAddr, vni, callerToken, nil, "bad-punch-token", 0, link.DirectALPNExit); err == nil {
+	if gc, err := cl.dial(badCtx, relayAddr, vni2, callerToken2, nil, "bad-punch-token", 0, link.DirectALPNExit); err == nil {
 		_ = gc.CloseWithError(0, "")
 		t.Fatal("DirectALPNExit over Geneve peer-relay with bad punch token succeeded, want refusal")
 	}
 	gCtx, cancelG := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelG()
-	gc, err := cl.dial(gCtx, relayAddr, vni, callerToken, nil, punchToken, 0, link.DirectALPNExit)
+	gc, err := cl.dial(gCtx, relayAddr, vni2, callerToken2, nil, punchToken2, 0, link.DirectALPNExit)
 	if err != nil {
 		t.Fatalf("DirectALPNExit over Geneve peer-relay with valid punch token failed: %v", err)
 	}
@@ -376,10 +405,17 @@ func TestExitRefusesPeerRelay(t *testing.T) {
 	_ = gc.CloseWithError(0, "")
 }
 
-func TestDirectALPNExitRefusesPreAuthStream1(t *testing.T) {
+func TestDirectALPNExitGatesPreAuthStream1(t *testing.T) {
 	t.Parallel()
 	_, callerAuth := newTestCallerKey(t)
-	_, dl, _, stopNode := newTestDirectNode(t, "", []string{callerAuth})
+	var dialCalls atomic.Int32
+	exitSrv := &exit.Server{
+		DialTCP: func(context.Context, netip.AddrPort) (net.Conn, error) {
+			dialCalls.Add(1)
+			return nil, errors.New("should not dial before auth")
+		},
+	}
+	_, dl, _, stopNode := newTestDirectNodeWithExit(t, "", []string{callerAuth}, true, exitSrv)
 	defer stopNode()
 
 	tok := "exit-preauth-stream1-tok"
@@ -408,7 +444,9 @@ func TestDirectALPNExitRefusesPreAuthStream1(t *testing.T) {
 	}
 	defer cc.CloseWithError(0, "")
 
-	// Open Stream 0, send hello, read challenge, do NOT finish auth.
+	// Open Stream 0 with header only, open Stream 1 concurrently, then fail
+	// Stream 0 auth with an invalid proof count (0) -> node must reject Stream 0,
+	// close conn, and never dispatch Stream 1 to DialTCP.
 	st0, err := cc.OpenStreamSync(ctx)
 	if err != nil {
 		t.Fatalf("OpenStreamSync(0): %v", err)
@@ -416,22 +454,29 @@ func TestDirectALPNExitRefusesPreAuthStream1(t *testing.T) {
 	if _, err := st0.Write([]byte{exit.ProtoVersion, exit.HelloFlagNone}); err != nil {
 		t.Fatalf("Write(hello): %v", err)
 	}
-	var chal [2 + exit.AuthNonceLen]byte
-	if _, err := io.ReadFull(st0, chal[:]); err != nil {
-		t.Fatalf("ReadFull(challenge): %v", err)
-	}
-
-	// Open Stream 1 before Stream 0 auth completes — node must refuse and close conn.
 	st1, err := cc.OpenStreamSync(ctx)
 	if err == nil {
 		req, _ := exit.EncodeTCPRequest("93.184.216.34", 80)
 		_, _ = st1.Write(req)
 	}
+	if _, err := st0.Write([]byte{0}); err != nil {
+		t.Fatalf("Write(bad proof count): %v", err)
+	}
+	var status [1]byte
+	if _, err := io.ReadFull(st0, status[:]); err != nil {
+		t.Fatalf("ReadFull(auth status): %v", err)
+	}
+	if status[0] != exit.StatusErrAuth {
+		t.Fatalf("auth status = 0x%02x, want StatusErrAuth", status[0])
+	}
 
 	select {
 	case <-cc.Context().Done():
 	case <-time.After(2 * time.Second):
-		t.Fatal("DirectALPNExit conn was not closed after opening Stream 1 pre-auth")
+		t.Fatal("DirectALPNExit conn was not closed after failed Stream 0 auth")
+	}
+	if dialCalls.Load() != 0 {
+		t.Fatalf("DialTCP called %d times without auth, want 0", dialCalls.Load())
 	}
 }
 

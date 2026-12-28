@@ -76,15 +76,16 @@ type udpNATManager struct {
 }
 
 func newUDPNATManager(srv *Server, conn *quic.Conn, opts ServeOptions) *udpNATManager {
-	initialMax := opts.MaxDatagramSize
-	if initialMax <= 0 {
-		initialMax = InitialMaxDatagramSize(opts.PathKind)
-	}
 	nowFn := srv.nowFunc()
+	initialMax := InitialMaxDatagramSize(opts.PathKind)
+	sender := newDatagramSenderWithClock(conn, initialMax, nowFn)
+	if opts.MaxDatagramSize > 0 {
+		sender.SetMaxSize(opts.MaxDatagramSize)
+	}
 	return &udpNATManager{
 		srv:          srv,
 		conn:         conn,
-		sender:       newDatagramSender(conn, initialMax),
+		sender:       sender,
 		maxSessions:  srv.maxUDPSessions(),
 		idleTimeout:  srv.udpIdleTimeout(),
 		dnsCacheTTL:  srv.udpDNSCacheTTL(),
@@ -147,6 +148,9 @@ func (m *udpNATManager) handleDatagram(ctx context.Context, raw []byte) {
 	// UDP sessions.
 	dstIP, resolved, err := m.resolveUDPTargetFast(ctx, target)
 	if err != nil {
+		if m.srv.onUDPTargetRejected != nil {
+			m.srv.onUDPTargetRejected(target, err)
+		}
 		return
 	}
 	if !resolved {
@@ -191,6 +195,9 @@ func (m *udpNATManager) resolveAndForwardAsync(ctx context.Context, sessionID ui
 
 		dstIP, err := m.resolveAndCacheDomain(ctx, target)
 		if err != nil {
+			if m.srv.onUDPTargetRejected != nil {
+				m.srv.onUDPTargetRejected(target, err)
+			}
 			return
 		}
 		m.forwardToSession(ctx, sessionID, dstIP, target.Port, payloadCopy)

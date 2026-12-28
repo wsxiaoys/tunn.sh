@@ -88,6 +88,18 @@ const DefaultActiveMigrateCooldown = 5 * time.Second
 // candidates and relay escalation compete for a clean path.
 const DefaultLossyGraceWindow = 1500 * time.Millisecond
 
+// minHandshakeLossDegraded is the minimum QUIC handshake PacketsLost count
+// treated as a degraded/lossy path. A single dropped Initial packet
+// (PacketsLost == 1) can occur under normal transient loss or ML-KEM768
+// multi-packet ClientHello fragmentation and is not treated as fatal path
+// degradation, whereas >= 2 lost packets indicates sustained handshake loss.
+const minHandshakeLossDegraded = 2
+
+// defaultExitPeerRelayDirectHold bounds how long DialExitQUIC holds an early
+// peer-relay/AMP winner while in-flight direct LAN/WAN candidates finish
+// probing, exiting immediately when all direct candidates settle.
+const defaultExitPeerRelayDirectHold = 150 * time.Millisecond
+
 // maxPeerRelays is how many in-room relays the caller races in parallel: the
 // server signals up to this many and the first whose leg completes wins.
 const maxPeerRelays = 2
@@ -116,6 +128,12 @@ const (
 	// unreachable STUN server never delays the LAN race for long: the caller
 	// punches with whatever mapping (if any) it has by then.
 	stunGatherTimeout = 700 * time.Millisecond
+	// stunPunchWait caps how long learnPeerOpts waits on STUN before sending
+	// PunchReq and allowing Relay-First Track A to proceed, so a UDP/3478-
+	// blocked network never stalls cold dials for the full stunGatherTimeout.
+	// Normal STUN answers in 20–150ms (well within this budget); when exceeded,
+	// gatherStunClass finishes in the background to populate natCache.
+	stunPunchWait = 250 * time.Millisecond
 	// v6StunGrace caps how much longer IPv6 STUN may run after IPv4 STUN
 	// finishes on the caller connect path, so a blackholed IPv6 path never
 	// stalls IPv4 dials.
@@ -218,6 +236,12 @@ type Config struct {
 	// PingInterval overrides the resume keepalive PING interval when > 0 and
 	// less than DeadTimeout (0 = resume.ClientDefaults().PingInterval).
 	PingInterval time.Duration
+	// WriteProbeDelay overrides resume.ClientDefaults().WriteProbeDelay when > 0
+	// (0 keeps the production default).
+	WriteProbeDelay time.Duration
+	// HedgeDelay overrides resume.ClientDefaults().HedgeDelay when > 0
+	// (0 keeps the production default). Values >= ProbeTimeout disable hedging.
+	HedgeDelay time.Duration
 	// DegradeCheckInterval is how often live direct QUIC stats are polled
 	// while riding a direct path (0 = DefaultDegradeCheckInterval).
 	DegradeCheckInterval time.Duration
@@ -384,7 +408,7 @@ func Dial(ctx context.Context, cfg Config) (net.Conn, error) {
 //     downgrades).
 //   - Leaf locks (never nested with each other, never call back into runner or
 //     resume.Client): logMu, udpTransport.udpMu, waiter.mu, health.mu,
-//     upgradeProbeMu, activeMigrateMu, redialMu, pathCtrl.mu.
+//     upgradeProbeMu, activeMigrateMu, redialMu, stunMu, pathCtrl.mu.
 //   - Per-race lock: raceRun.mu (independent per-race state).
 //   - Lock-free atomics: activeDirect, activePeerRelayPipe, portHops,
 //     detachAt, curRun, no0RTT, noHairpin.
@@ -481,6 +505,15 @@ type runner struct {
 	redialMu     sync.Mutex
 	redialSeq    uint64
 	redialCancel context.CancelFunc
+
+	// stunMu guards the active or detached background gatherStunClass's cancel
+	// func and completion channel (leaf lock) so a subsequent learnPeerOpts,
+	// rebind, or UDP teardown cancels and awaits any prior gather before
+	// starting a new stunReader on the same udpBundle.
+	stunMu     sync.Mutex
+	stunSeq    uint64
+	stunCancel context.CancelFunc
+	stunDone   chan struct{}
 
 	// resumeMode is set once the punch has confirmed the node supports the
 	// resume engine: the caller then holds its stdio with a resume.Client and
@@ -628,6 +661,9 @@ type winner struct {
 	// immediately after a completed 1-RTT QUIC handshake (0 for 0-RTT unsettled
 	// winners or non-QUIC paths).
 	handshakeLost uint64
+	// onClose runs best-effort teardown (such as sending GeneveUnbind) when a
+	// qconn-backed exit winner loses a race or is closed before ExitConn handoff.
+	onClose func()
 }
 
 func (w *winner) close() {
@@ -641,6 +677,16 @@ func (w *winner) close() {
 	if w.qconn != nil {
 		_ = w.qconn.CloseWithError(0, "")
 	}
+	if w.onClose != nil {
+		w.onClose()
+	}
+}
+
+// isHandshakeLossy reports whether the winner suffered multi-packet QUIC
+// handshake loss (>= minHandshakeLossDegraded). A single lost Initial packet
+// (handshakeLost == 1) is tolerated as transient loss.
+func (w *winner) isHandshakeLossy() bool {
+	return w != nil && w.handshakeLost >= minHandshakeLossDegraded
 }
 
 type attempt struct {
@@ -721,9 +767,13 @@ type raceRun struct {
 	// probe goroutine starts; when non-nil, direct/direct-wan probes that fail
 	// it are discarded without claiming chosen or aborting in-flight peers.
 	acceptDirect func(*winner) bool
-	// skipPeerRelay, when non-empty, names the currently active peer relay to
-	// omit during background upgrade probes so we never re-dial the same relay.
-	skipPeerRelay string
+	// onPeerRelayRejected is an optional callback invoked when an in-race
+	// peer-relay/AMP candidate is rejected by acceptDirect so its relay name can
+	// enter cooldown instead of starving subsequent probes.
+	onPeerRelayRejected func(relayName string)
+	// allowBlindPeerRelaySRFLX permits dialing peer-relay/AMP srflx candidates
+	// even when the caller skipped STUN (e.g. PeerRelayOnly / skipLearn).
+	allowBlindPeerRelaySRFLX bool
 	// carryBundle holds the UDP bundle used by a Relay-First race's in-flight
 	// carryover tracks. Detached from runner.udpTransport when relay/peer-relay
 	// wins so a subsequent redialWithReason cannot disturb or be retained by a
@@ -738,38 +788,75 @@ type raceRun struct {
 	// bounded grace window while letting clean candidates / relay compete.
 	lossyFallback *winner
 	lossyNotify   chan struct{}
+	// deferPeerRelay holds an early peer-relay winner while direct candidates
+	// finish (bounded by defaultExitPeerRelayDirectHold), guarded by mu.
+	deferPeerRelay    bool
+	directStageDone   <-chan struct{}
+	deferredPeerRelay *winner
+	peerRelayNotify   chan struct{}
+}
+
+func normalizePeerRelayName(name string) string {
+	return strings.ToLower(strings.TrimSpace(name))
+}
+
+func normalizePeerRelaySet(in map[string]bool) map[string]bool {
+	if len(in) == 0 {
+		return nil
+	}
+	var out map[string]bool
+	for raw, skip := range in {
+		if !skip {
+			continue
+		}
+		name := normalizePeerRelayName(raw)
+		if name == "" {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]bool, len(in))
+		}
+		out[name] = true
+	}
+	return out
 }
 
 func (run *raceRun) shouldSkipPeerRelay(name string) bool {
-	if run == nil || name == "" {
+	if run == nil || len(run.skipPeerRelays) == 0 {
 		return false
 	}
-	if run.skipPeerRelay != "" && run.skipPeerRelay == name {
+	norm := normalizePeerRelayName(name)
+	if norm == "" {
+		return false
+	}
+	if run.skipPeerRelays[norm] {
 		return true
 	}
-	return run.skipPeerRelays[name]
+	for raw, skip := range run.skipPeerRelays {
+		if skip && normalizePeerRelayName(raw) == norm {
+			return true
+		}
+	}
+	return false
 }
 
 func (run *raceRun) excludedPeerRelays() []string {
-	if run == nil {
+	if run == nil || len(run.skipPeerRelays) == 0 {
 		return nil
 	}
 	var seen map[string]struct{}
-	add := func(name string) {
-		name = strings.TrimSpace(name)
+	for raw, skip := range run.skipPeerRelays {
+		if !skip {
+			continue
+		}
+		name := normalizePeerRelayName(raw)
 		if name == "" {
-			return
+			continue
 		}
 		if seen == nil {
-			seen = make(map[string]struct{})
+			seen = make(map[string]struct{}, len(run.skipPeerRelays))
 		}
 		seen[name] = struct{}{}
-	}
-	add(run.skipPeerRelay)
-	for name, skip := range run.skipPeerRelays {
-		if skip {
-			add(name)
-		}
 	}
 	if len(seen) == 0 {
 		return nil

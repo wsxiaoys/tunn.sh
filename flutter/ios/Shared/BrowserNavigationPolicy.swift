@@ -34,6 +34,35 @@ enum BrowserNavigationPolicy {
     }
     return .block
   }
+
+  /// Validates a URL passed to `TunnBrowserHostApi.loadUrl`, matching Android's
+  /// `TunnBrowserPolicies.isValidLoadUrl`: rejects empty strings, whitespace,
+  /// invalid characters, missing schemes, and `http`/`https` URLs with no host.
+  static func isValidLoadUrl(_ urlString: String) -> Bool {
+    guard !urlString.isEmpty,
+      urlString.rangeOfCharacter(from: .whitespacesAndNewlines) == nil
+    else {
+      return false
+    }
+    let parsed: URL?
+    if #available(iOS 17.0, *) {
+      parsed = URL(string: urlString, encodingInvalidCharacters: false)
+    } else {
+      parsed = URL(string: urlString)
+    }
+    guard let url = parsed,
+      let scheme = url.scheme?.lowercased(),
+      !scheme.isEmpty
+    else {
+      return false
+    }
+    if scheme == "http" || scheme == "https" {
+      guard let host = url.host, !host.isEmpty else {
+        return false
+      }
+    }
+    return true
+  }
 }
 
 /// Wraps a WebKit JavaScript-dialog completion handler so it is invoked

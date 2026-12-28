@@ -1,5 +1,4 @@
 import 'package:flutter/foundation.dart';
-import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/vpn/system_vpn_service.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
@@ -9,18 +8,18 @@ import 'package:tunn_app/features/browser/presentation/exit_network_state.dart';
 
 export 'package:tunn_app/features/browser/presentation/exit_network_state.dart';
 
-/// Lifecycle state of the room's SOCKS5 proxy and System VPN shared by browser
-/// tabs and the Network sheet.
+/// Reactive state holder for the room's SOCKS5 proxy and System VPN shared by
+/// browser tabs and the Network sheet.
 ///
 /// Backed by immutable [NetworkIntent] (desired state) and [NetworkObserved]
 /// (runtime state), with UI-facing getters derived cleanly from both plus
 /// active transition flags. Separated from tab and library state so network
 /// transitions only notify listeners that care about proxy/VPN/exit state.
+///
+/// Runtime proxy and VPN lifecycle mutations are owned exclusively by
+/// `ExitNetworkCoordinator`; this class holds and notifies state only.
 class BrowserProxyState extends ChangeNotifier {
-  BrowserProxyState({required this.startProxy});
-
-  /// Starts (or returns the already-running) room SOCKS5 proxy.
-  final Future<TunnSocksEndpoint> Function() startProxy;
+  BrowserProxyState();
 
   NetworkIntent _intent = NetworkIntent.initial;
   NetworkObserved _observed = NetworkObserved.initial;
@@ -28,8 +27,6 @@ class BrowserProxyState extends ChangeNotifier {
   bool _vpnStarting = false;
   bool _hasSystemVpn = false;
   bool _hasSocksProxy = false;
-  int _proxyGeneration = 0;
-  Future<void>? _ensureProxyFuture;
   bool _disposed = false;
 
   /// Current desired network state (user actions / hydration / teardown).
@@ -242,67 +239,11 @@ class BrowserProxyState extends ChangeNotifier {
   String get unavailableMessage =>
       _observed.socksError ?? 'Browsing needs the embedded tunn.sh engine.';
 
-  /// Starts the room's SOCKS5 proxy (once) and records its endpoint. Idempotent
-  /// while starting or ready: a second call is a no-op. On failure the status
-  /// becomes [BrowserProxyStatus.unavailable] with [unavailableMessage] set.
-  Future<void> ensureProxy() {
-    if (_disposed || status == BrowserProxyStatus.ready) {
-      return Future<void>.value();
-    }
-    if (status == BrowserProxyStatus.starting && _ensureProxyFuture != null) {
-      return _ensureProxyFuture!;
-    }
-    final generation = ++_proxyGeneration;
-    updateState(
-      observed: _observed.copyWith(
-        socksStatus: BrowserProxyStatus.starting,
-        socksError: null,
-      ),
-    );
-    final future = () async {
-      try {
-        final endpoint = await startProxy();
-        if (_disposed || _proxyGeneration != generation) {
-          return;
-        }
-        updateState(
-          observed: _observed.copyWith(
-            socksEndpoint: endpoint,
-            socksStatus: BrowserProxyStatus.ready,
-            socksError: null,
-          ),
-        );
-      } catch (error) {
-        if (_disposed || _proxyGeneration != generation) {
-          return;
-        }
-        updateState(
-          observed: _observed.copyWith(
-            socksEndpoint: null,
-            socksError: error is AppFailure ? error.toString() : '$error',
-            socksStatus: BrowserProxyStatus.unavailable,
-          ),
-        );
-      } finally {
-        if (_proxyGeneration == generation) {
-          _ensureProxyFuture = null;
-        }
-      }
-    }();
-    if (status == BrowserProxyStatus.starting &&
-        _proxyGeneration == generation) {
-      _ensureProxyFuture = future;
-    }
-    return future;
-  }
-
   /// Resets cached proxy state back to [BrowserProxyStatus.idle] after the
   /// underlying SOCKS5 proxy is stopped (e.g. on lock or room disconnect), so
-  /// the next [ensureProxy] starts a fresh listener instead of reusing a dead
+  /// the next `ensureProxy` starts a fresh listener instead of reusing a dead
   /// endpoint.
   void resetProxy() {
-    _proxyGeneration += 1;
-    _ensureProxyFuture = null;
     updateState(
       observed: _observed.copyWith(
         socksStatus: BrowserProxyStatus.idle,

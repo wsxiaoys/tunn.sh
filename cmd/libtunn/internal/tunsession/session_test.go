@@ -106,6 +106,14 @@ func (f *fakeClient) DialExit(ctx context.Context, node exit.ExitNode) (exit.Dia
 	return exit.DialResult{}, errors.New("unused")
 }
 
+func (f *fakeClient) ExitClientConfig(logw io.Writer, onStatusChange func(exit.ExitNode, exit.Status)) exit.ClientConfig {
+	return exit.ClientConfig{
+		Dial:           f.DialExit,
+		OnStatusChange: onStatusChange,
+		Log:            logw,
+	}
+}
+
 func (f *fakeClient) SetNodes(nodes []tnet.Node) {
 	f.mu.Lock()
 	f.setNodesLog = append(f.setNodesLog, slices.Clone(nodes))
@@ -681,6 +689,45 @@ func TestSessionSetDefaultInterfaceNotifyNetworkChange(t *testing.T) {
 	}
 }
 
+func TestSessionNotifyNetworkChangeResetsClientAndExitKeepingSelection(t *testing.T) {
+	fc := &fakeClient{
+		dialExitFn: func(context.Context, exit.ExitNode) (exit.DialResult, error) {
+			return exit.DialResult{Session: stubExitSession{}, PathKind: "direct-wan"}, nil
+		},
+	}
+	hk := testAuthorizedKey(t)
+	sess, err := Start(Config{
+		Device:         newMockDevice(),
+		MTU:            1360,
+		MemLogInterval: -1,
+		Nodes:          []exitdial.NodeEntry{{Name: "tokyo-vps", HostKey: hk}},
+		OpenClient:     func(tnet.Config) (Client, error) { return fc, nil },
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer sess.Close()
+
+	node, st, err := sess.SetExit(context.Background(), "tokyo-vps")
+	if err != nil || node != "tokyo-vps" || st != exit.StatusDirectWAN {
+		t.Fatalf("SetExit(tokyo-vps) = (%q, %q, %v), want (tokyo-vps, direct-wan, nil)", node, st, err)
+	}
+
+	sess.NotifyNetworkChange()
+	if got := fc.notifyCount.Load(); got != 1 {
+		t.Fatalf("after NotifyNetworkChange: notifyCount=%d, want 1", got)
+	}
+	if sess.SelectedExitNode() != "tokyo-vps" || sess.ExitStatus() != exit.StatusIdle {
+		t.Fatalf("after NotifyNetworkChange: node=%q status=%q, want tokyo-vps/idle", sess.SelectedExitNode(), sess.ExitStatus())
+	}
+
+	// Second NotifyNetworkChange invokes client.NotifyNetworkChange again.
+	sess.NotifyNetworkChange()
+	if got := fc.notifyCount.Load(); got != 2 {
+		t.Fatalf("after second NotifyNetworkChange: notifyCount=%d, want 2", got)
+	}
+}
+
 func TestSessionCloseCallsClientCloseOnce(t *testing.T) {
 	fc := &fakeClient{}
 	sess, err := Start(Config{
@@ -851,11 +898,10 @@ func TestSessionRelayHostDirectHostsAndBypassCallback(t *testing.T) {
 		t.Fatalf("expected external relay IP %s to be bypassed after OnBypassIP", extRelayIP)
 	}
 
-	// Verify appendDirectHost strips ports and IPv6 brackets without mutating base.
-	base := []string{"stun.cloudflare.com"}
-	got := appendDirectHost(base, "[2001:db8::22]:22")
-	if len(base) != 1 || len(got) != 2 || got[1] != "2001:db8::22" {
-		t.Fatalf("appendDirectHost = %v (base=%v), want [stun.cloudflare.com 2001:db8::22]", got, base)
+	// Verify exitdial.DirectHosts strips ports and IPv6 brackets.
+	got := exitdial.DirectHosts("[2001:db8::22]:22")
+	if len(got) == 0 || got[0] != "2001:db8::22" {
+		t.Fatalf("exitdial.DirectHosts = %v, want leading 2001:db8::22", got)
 	}
 }
 
@@ -1256,4 +1302,91 @@ func TestSessionRoutesDirectWithoutExitAndAfterUpdateNodesClearsExit(t *testing.
 		t.Fatalf("DialNode calls = %v, want [laptop.tunn:2222 laptop.tunn:2222]", nodeCalls)
 	}
 	nodeMu.Unlock()
+}
+
+type sharedDegradedFakeClient struct {
+	*fakeClient
+	degradedRelays *exit.DegradedRelayTracker
+}
+
+func (c *sharedDegradedFakeClient) ExitClientConfig(logw io.Writer, onStatusChange func(exit.ExitNode, exit.Status)) exit.ClientConfig {
+	cfg := c.fakeClient.ExitClientConfig(logw, onStatusChange)
+	cfg.DegradedRelays = c.degradedRelays
+	cfg.OnReset = c.degradedRelays.Clear
+	return cfg
+}
+
+func TestSessionSharesClientDegradedRelayLedger(t *testing.T) {
+	hostKeyLine := testAuthorizedKey(t)
+	shared := exit.NewDegradedRelayTracker(time.Minute)
+
+	var (
+		mu           sync.Mutex
+		lastExcludes []string
+	)
+	fc := &sharedDegradedFakeClient{
+		degradedRelays: shared,
+		fakeClient: &fakeClient{
+			dialExitFn: func(ctx context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+				mu.Lock()
+				lastExcludes = exit.ExcludePeerRelaysFromContext(ctx)
+				mu.Unlock()
+				return exit.DialResult{
+					Session:  stubExitSession{},
+					PathKind: "direct",
+				}, nil
+			},
+		},
+	}
+
+	sess, err := Start(Config{
+		Device:      newMockDevice(),
+		MTU:         1360,
+		Relay:       "relay.test:22",
+		Nodes:       []exitdial.NodeEntry{{Name: "tokyo-vps", HostKey: hostKeyLine}},
+		RoutePolicy: exitroute.Policy{Mode: exitroute.ModeAll},
+		OpenClient: func(tnet.Config) (Client, error) {
+			return fc, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer sess.Close()
+
+	if sess.exitClient.DegradedRelays() != shared {
+		t.Fatal("tunsession exitClient did not share client's DegradedRelayTracker")
+	}
+
+	shared.Mark("tokyo-vps", " AMP-1 ")
+	if _, _, err := sess.SetExit(context.Background(), "tokyo-vps"); err != nil {
+		t.Fatalf("SetExit: %v", err)
+	}
+	mu.Lock()
+	gotExcl := append([]string(nil), lastExcludes...)
+	mu.Unlock()
+	if strings.Join(gotExcl, ",") != "amp-1" {
+		t.Fatalf("SetExit ExcludePeerRelays = %v, want [amp-1]", gotExcl)
+	}
+
+	// External clear (e.g. automigrate.OnFailed) clears what sess.exitClient sees.
+	shared.Clear()
+	if _, _, err := sess.SetExit(context.Background(), "tokyo-vps"); err != nil {
+		t.Fatalf("SetExit after shared.Clear: %v", err)
+	}
+	mu.Lock()
+	gotExcl = append([]string(nil), lastExcludes...)
+	mu.Unlock()
+	if len(gotExcl) != 0 {
+		t.Fatalf("SetExit after shared.Clear ExcludePeerRelays = %v, want empty", gotExcl)
+	}
+
+	// Clearing exit via SetExit("") clears the shared tracker.
+	shared.Mark("tokyo-vps", "AMP-2")
+	if _, _, err := sess.SetExit(context.Background(), ""); err != nil {
+		t.Fatalf("SetExit clear: %v", err)
+	}
+	if got := shared.Excluded("tokyo-vps"); len(got) != 0 {
+		t.Fatalf("shared.Excluded after SetExit(\"\") = %v, want empty", got)
+	}
 }

@@ -6,10 +6,19 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
-	"strings"
 	"sync"
 	"time"
 )
+
+const defaultLazyRedialTimeout = 10 * time.Second
+
+type dialAttempt struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+	// err and stale are written before done is closed.
+	err   error
+	stale bool
+}
 
 type managedSession struct {
 	sess     ExitSession
@@ -31,7 +40,7 @@ type Client struct {
 	probeBackoff          []time.Duration
 	minDwell              time.Duration
 	healthCheckInterval   time.Duration
-	degradedRelayTTL      time.Duration
+	degradedRelays        *DegradedRelayTracker
 	onReset               func()
 	onPeerRelayDegraded   func(node ExitNode, relayName string)
 	now                   func() time.Time
@@ -47,7 +56,6 @@ type Client struct {
 	sess               *managedSession
 	relayName          string
 	switchedAt         time.Time
-	degradedRelays     map[string]map[string]time.Time
 	retiring           map[*managedSession]struct{}
 	probeCancel        context.CancelFunc
 	remoteIP           netip.Addr
@@ -58,12 +66,12 @@ type Client struct {
 	lastNotifiedNode   string
 	lastNotifiedStatus Status
 
-	dialWait   chan struct{}
-	dialCancel context.CancelFunc
+	dial *dialAttempt
 
 	stopCh     chan struct{}
 	reaperDone chan struct{}
 	monitorWG  sync.WaitGroup
+	dialWG     sync.WaitGroup
 }
 
 // NewClient constructs a Client with the given configuration.
@@ -104,13 +112,14 @@ func NewClient(cfg ClientConfig) *Client {
 			healthInterval = DefaultHealthCheckInterval
 		}
 	}
-	degradedRelayTTL := cfg.DegradedRelayTTL
-	if degradedRelayTTL <= 0 {
-		degradedRelayTTL = DefaultDegradedRelayTTL
-	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
+	}
+	degradedRelays := cfg.DegradedRelays
+	if degradedRelays == nil {
+		degradedRelays = NewDegradedRelayTracker(cfg.DegradedRelayTTL)
+		degradedRelays.SetNow(nowFn)
 	}
 	logw := cfg.Log
 	if logw == nil {
@@ -126,7 +135,7 @@ func NewClient(cfg ClientConfig) *Client {
 		probeBackoff:          probeBackoff,
 		minDwell:              minDwell,
 		healthCheckInterval:   healthInterval,
-		degradedRelayTTL:      degradedRelayTTL,
+		degradedRelays:        degradedRelays,
 		onReset:               cfg.OnReset,
 		onPeerRelayDegraded:   cfg.OnPeerRelayDegraded,
 		now:                   nowFn,
@@ -279,6 +288,21 @@ func (c *Client) RemoteIP() netip.Addr {
 	return cached
 }
 
+// ActiveStreams reports the number of live outbound TCP/UDP streams currently
+// using the active or retiring exit sessions.
+func (c *Client) ActiveStreams() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	if c.sess != nil {
+		n += c.sess.active
+	}
+	for ms := range c.retiring {
+		n += ms.active
+	}
+	return n
+}
+
 // State returns a consistent snapshot of the selected node, status, and last error.
 func (c *Client) State() ClientState {
 	c.mu.Lock()
@@ -320,13 +344,11 @@ func (c *Client) cancelProbeLocked() {
 }
 
 func (c *Client) cancelDialLocked() {
-	if c.dialCancel != nil {
-		c.dialCancel()
-		c.dialCancel = nil
-	}
-	if c.dialWait != nil {
-		close(c.dialWait)
-		c.dialWait = nil
+	if c.dial != nil {
+		c.dial.cancel()
+		c.dial.stale = true
+		close(c.dial.done)
+		c.dial = nil
 	}
 }
 
@@ -388,10 +410,12 @@ func (c *Client) selectNode(ctx context.Context, node ExitNode, clearOnFail bool
 	c.status = StatusIdle
 	c.lastErr = nil
 
-	waitCh := make(chan struct{})
 	dialCtx, dialCancel := context.WithCancel(ctx)
-	c.dialWait = waitCh
-	c.dialCancel = dialCancel
+	attempt := &dialAttempt{
+		done:   make(chan struct{}),
+		cancel: dialCancel,
+	}
+	c.dial = attempt
 	c.mu.Unlock()
 	defer dialCancel()
 
@@ -403,7 +427,7 @@ func (c *Client) selectNode(ctx context.Context, node ExitNode, clearOnFail bool
 	out := c.commitDial(res, err, dialCommitOpts{
 		node:        node,
 		myGen:       myGen,
-		waitCh:      waitCh,
+		attempt:     attempt,
 		clearOnFail: clearOnFail,
 		logVerb:     "select",
 		logDone:     "selected",
@@ -414,7 +438,7 @@ func (c *Client) selectNode(ctx context.Context, node ExitNode, clearOnFail bool
 type dialCommitOpts struct {
 	node             ExitNode
 	myGen            uint64
-	waitCh           chan struct{}
+	attempt          *dialAttempt
 	clearOnFail      bool
 	preserveRemoteIP bool
 	claimStream      bool
@@ -436,12 +460,12 @@ func (c *Client) commitDial(res DialResult, dialErr error, opts dialCommitOpts) 
 	}
 
 	c.mu.Lock()
-	if c.dialWait == opts.waitCh {
-		close(opts.waitCh)
-		c.dialWait = nil
-		c.dialCancel = nil
-	}
 	if c.closed || c.gen != opts.myGen {
+		if c.dial == opts.attempt {
+			opts.attempt.stale = true
+			close(opts.attempt.done)
+			c.dial = nil
+		}
 		st := c.status
 		closed := c.closed
 		c.mu.Unlock()
@@ -469,6 +493,11 @@ func (c *Client) commitDial(res DialResult, dialErr error, opts dialCommitOpts) 
 		} else {
 			c.status = st
 		}
+		if c.dial == opts.attempt {
+			opts.attempt.err = dialErr
+			close(opts.attempt.done)
+			c.dial = nil
+		}
 		c.mu.Unlock()
 		c.drainNotify()
 		c.logf("exit: %s failed node=%s status=%s err=%v", opts.logVerb, opts.node.Name, st, dialErr)
@@ -484,10 +513,14 @@ func (c *Client) commitDial(res DialResult, dialErr error, opts dialCommitOpts) 
 		c.remoteIP = dialRemoteIP
 	}
 	c.status = StatusFromPathKind(res.PathKind)
-	c.relayName = strings.TrimSpace(res.RelayName)
+	c.relayName = normalizeRelayName(res.RelayName)
 	c.switchedAt = time.Time{}
 	c.lastActive = c.now()
 	c.lastErr = nil
+	if c.dial == opts.attempt {
+		close(opts.attempt.done)
+		c.dial = nil
+	}
 	c.ensureReaperLocked()
 	st := c.status
 	remoteIP := c.remoteIP
@@ -558,7 +591,7 @@ func (c *Client) clear(onlyIf *ExitNode) {
 	c.gen++
 	prevNode := c.node.Name
 	c.node = ExitNode{}
-	clear(c.degradedRelays)
+	c.degradedRelays.Clear()
 	toClose := c.takeAllSessionsLocked()
 	c.cancelDialLocked()
 	c.remoteIP = netip.Addr{}
@@ -586,8 +619,8 @@ func (c *Client) Reset() {
 	c.gen++
 	nodeName := c.node.Name
 	hadSess := c.sess != nil
-	hadDial := c.dialWait != nil
-	clear(c.degradedRelays)
+	hadDial := c.dial != nil
+	c.degradedRelays.Clear()
 	toClose := c.takeAllSessionsLocked()
 	c.cancelDialLocked()
 	c.status = StatusIdle
@@ -679,6 +712,7 @@ func (c *Client) Close() error {
 			<-doneCh
 		}
 		c.monitorWG.Wait()
+		c.dialWG.Wait()
 		return nil
 	}
 	c.closed = true
@@ -700,5 +734,6 @@ func (c *Client) Close() error {
 		<-doneCh
 	}
 	c.monitorWG.Wait()
+	c.dialWG.Wait()
 	return err
 }

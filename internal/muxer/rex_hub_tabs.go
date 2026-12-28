@@ -23,15 +23,21 @@ func (h *rexHub) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 	var tabs []Tab
 	cwd := ""
 	activeUnit := firstNonEmpty(q.Unit, h.lastUnit)
+	multiSession := len(h.sessions) >= 2
 	for _, sid := range h.sessions {
 		hs, ok := h.sessionMap[sid]
 		if !ok {
 			continue
 		}
+		ws := ""
+		wsLabel := ""
+		trimmedLabel := strings.TrimSpace(hs.label)
+		if multiSession || !isRexDefaultSessionLabel(trimmedLabel) {
+			ws = hs.sessionID
+			wsLabel = trimmedLabel
+		}
 		for _, b := range hs.blocks {
-			var status *AgentStatus
-			agentApp := ""
-			statusTitle := ""
+			var acc statusAccumulator
 			if len(b.records) > 0 {
 				keys := make([]string, 0, len(b.records))
 				for k := range b.records {
@@ -40,46 +46,22 @@ func (h *rexHub) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 				slices.Sort(keys)
 				for _, k := range keys {
 					rec := b.records[k]
-					app := rec.app()
-					recTitle := strings.TrimSpace(rec.Title)
-					if st := rec.status(); st != nil {
+					st := rec.status()
+					if st != nil {
 						st.Progress = normalizeProgress(rec.Progress)
 						st.Since = NormalizeStatusSince(rec.UpdatedAt)
-						next := higherStatus(status, st)
-						if next != status {
-							if app != "" {
-								agentApp = app
-							}
-							if recTitle != "" {
-								statusTitle = recTitle
-							}
-						} else {
-							if agentApp == "" && app != "" {
-								agentApp = app
-							}
-							if statusTitle == "" && recTitle != "" {
-								statusTitle = recTitle
-							}
-						}
-						status = next
-					} else {
-						if agentApp == "" && app != "" {
-							agentApp = app
-						}
-						if statusTitle == "" && recTitle != "" {
-							statusTitle = recTitle
-						}
 					}
+					acc.add(st, rec.app(), rec.Title)
 				}
 			}
 			row := rexSnapshotBlock{
 				BlockID:     b.blockID,
 				Label:       b.label,
 				WindowLabel: b.windowLabel,
-				StatusTitle: statusTitle,
+				StatusTitle: acc.title,
 				Title:       b.title,
 				TitleOwner:  b.titleOwner,
-				Agent:       agentApp,
+				Agent:       acc.app,
 				Pwd:         b.pwd,
 				Foreground:  b.foreground,
 				Child:       b.child,
@@ -90,12 +72,14 @@ func (h *rexHub) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 				paneCwd = dir(b.pwd)
 			}
 			tabs = append(tabs, Tab{
-				ID:      b.blockID,
-				Title:   rexBlockTitle(row),
-				App:     rexBlockApp(row),
-				Active:  active,
-				Status:  status,
-				paneCwd: paneCwd,
+				ID:             b.blockID,
+				Title:          rexBlockTitle(row),
+				App:            rexBlockApp(row),
+				Workspace:      ws,
+				WorkspaceLabel: wsLabel,
+				Active:         active,
+				Status:         acc.status,
+				paneCwd:        paneCwd,
 			})
 			if q.NeedCwd && active && paneCwd != "" {
 				cwd = paneCwd
@@ -280,7 +264,13 @@ func (h *rexHub) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string, 
 	}
 	hc.syncEvents(ctx)
 
-	sess := h.resolveSessionID(ctx, hc, rexSessionFlag(q.Shell))
+	sess := ""
+	if ws := strings.TrimSpace(opts.Workspace); ws != "" {
+		sess = h.resolveSessionID(ctx, hc, ws)
+	}
+	if sess == "" {
+		sess = h.resolveSessionID(ctx, hc, rexSessionFlag(q.Shell))
+	}
 	if sess == "" {
 		sess = h.findBlockSession(ctx, hc, firstNonEmpty(q.Unit, envLookup("REX_BLOCK")))
 	}
@@ -340,7 +330,14 @@ func (h *rexHub) CloseTab(ctx context.Context, q Query, id string) (string, erro
 
 	var nextUnit string
 	if closingActive {
-		nextUnit = neighbourUnit(h.listBlockIDs(scopeSess), id)
+		if scopeSess != "" {
+			nextUnit = neighbourUnit(h.listBlockIDs(scopeSess), id)
+		} else {
+			nextUnit = neighbourUnit(h.listBlockIDs(sess), id)
+			if nextUnit == "" {
+				nextUnit = neighbourUnit(h.listBlockIDs(""), id)
+			}
+		}
 	}
 
 	if _, err := hc.ctrl.Call(ctx, "block.close", map[string]any{
@@ -429,7 +426,23 @@ func (h *rexHub) FallbackUnit(ctx context.Context, q Query, closedUnit string) s
 	}
 	hc.syncEvents(ctx)
 	scopeSess := h.resolveSessionID(ctx, hc, rexSessionFlag(q.Shell))
-	return neighbourUnit(h.listBlockIDs(scopeSess), closedUnit)
+	if scopeSess != "" {
+		return neighbourUnit(h.listBlockIDs(scopeSess), closedUnit)
+	}
+	sess := h.findBlockSession(ctx, hc, closedUnit)
+	if sess == "" {
+		h.mu.Lock()
+		if h.lastClosedBlock == closedUnit {
+			sess = h.lastClosedSess
+		}
+		h.mu.Unlock()
+	}
+	if sess != "" {
+		if next := neighbourUnit(h.listBlockIDs(sess), closedUnit); next != "" {
+			return next
+		}
+	}
+	return neighbourUnit(h.listBlockIDs(""), closedUnit)
 }
 
 // CaptureScreen reads a bounded, read-only plain-text tail of block id via

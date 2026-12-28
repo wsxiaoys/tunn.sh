@@ -220,8 +220,9 @@ func TestRexTabsFixtures(t *testing.T) {
 		if tab.Title != w.label {
 			t.Errorf("tab[%d].Title = %q, want %q", i, tab.Title, w.label)
 		}
-		if tab.Workspace != "" {
-			t.Errorf("tab[%d].Workspace = %q, want empty", i, tab.Workspace)
+		const wantSess = "session:01a246b0-2e4e-7a97-9015-ec537bb6837b"
+		if tab.Workspace != wantSess || tab.WorkspaceLabel != "fixture" {
+			t.Errorf("tab[%d] workspace = (%q, %q), want (%q, fixture)", i, tab.Workspace, tab.WorkspaceLabel, wantSess)
 		}
 		if tab.Active != w.active {
 			t.Errorf("tab[%d] (%s) Active = %v, want %v", i, w.label, tab.Active, w.active)
@@ -859,10 +860,10 @@ func TestRexBlockTitlePriority(t *testing.T) {
 	}
 }
 
-// TestRexTabsCwdAndWorkspaceFallback verifies rexMuxer.Tabs extracts each
-// block's cwd from foreground/child process info, returns the active block's
-// cwd when needCwd is set, and feeds applyWorkspaceFallback through Tabs.
-func TestRexTabsCwdAndWorkspaceFallback(t *testing.T) {
+// TestRexTabsCwdAndSingleSession verifies rexMuxer.Tabs extracts each block's
+// cwd into Cwd/CwdLabel, returns the active block's cwd when NeedCwd is set,
+// and keeps Workspace/WorkspaceLabel empty for a single unnamed/default session.
+func TestRexTabsCwdAndSingleSession(t *testing.T) {
 	dirA := filepath.Join(t.TempDir(), "alpha")
 	dirB := filepath.Join(t.TempDir(), "beta")
 	if err := os.Mkdir(dirA, 0o755); err != nil {
@@ -905,11 +906,217 @@ func TestRexTabsCwdAndWorkspaceFallback(t *testing.T) {
 	if len(tabs) != 2 {
 		t.Fatalf("len(tabs) = %d, want 2", len(tabs))
 	}
-	if tabs[0].Title != "Antigravity" || tabs[0].Workspace != dirA || tabs[0].WorkspaceLabel != "alpha" || tabs[0].Active {
-		t.Errorf("tab[0] = %+v, want title=Antigravity workspace=%q label=alpha active=false", tabs[0], dirA)
+	if tabs[0].Title != "Antigravity" || tabs[0].Workspace != "" || tabs[0].WorkspaceLabel != "" || tabs[0].Cwd != dirA || tabs[0].CwdLabel != "alpha" || tabs[0].Active {
+		t.Errorf("tab[0] = %+v, want title=Antigravity empty workspace cwd=%q cwdLabel=alpha active=false", tabs[0], dirA)
 	}
-	if tabs[1].Title != "editor" || tabs[1].Workspace != dirB || tabs[1].WorkspaceLabel != "beta" || !tabs[1].Active {
-		t.Errorf("tab[1] = %+v, want title=editor workspace=%q label=beta active=true", tabs[1], dirB)
+	if tabs[1].Title != "editor" || tabs[1].Workspace != "" || tabs[1].WorkspaceLabel != "" || tabs[1].Cwd != dirB || tabs[1].CwdLabel != "beta" || !tabs[1].Active {
+		t.Errorf("tab[1] = %+v, want title=editor empty workspace cwd=%q cwdLabel=beta active=true", tabs[1], dirB)
+	}
+}
+
+func TestRexTabsMultiSessionWorkspace(t *testing.T) {
+	home := t.TempDir()
+	apiDir := filepath.Join(home, "Projects", "api")
+	if err := os.MkdirAll(apiDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	t.Run("multi-session emits native workspace and label", func(t *testing.T) {
+		fs := newFakeRexServer(t)
+		fs.AddSession(&muxertest.FakeRexSession{
+			SessionID: "session:main",
+			Label:     "default",
+			Blocks: []*muxertest.FakeRexBlock{
+				{BlockID: "b1", Label: "shell", Child: &rexSnapshotProcess{Name: "zsh", Cwd: apiDir}},
+			},
+		})
+		fs.AddSession(&muxertest.FakeRexSession{
+			SessionID: "session:ci",
+			Label:     "ci-jobs",
+			Blocks: []*muxertest.FakeRexBlock{
+				{BlockID: "b2", Label: "runner", Child: &rexSnapshotProcess{Name: "bash", Cwd: apiDir}},
+			},
+		})
+		withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
+
+		tabs, _, err := Tabs(context.Background(), rexMuxer{}, Query{Unit: "b1"})
+		if err != nil {
+			t.Fatalf("Tabs err = %v", err)
+		}
+		if len(tabs) != 2 {
+			t.Fatalf("len(tabs) = %d, want 2", len(tabs))
+		}
+		if tabs[0].Workspace != "session:main" || tabs[0].WorkspaceLabel != "default" || tabs[0].Cwd != "~/Projects/api" || tabs[0].CwdLabel != "api" {
+			t.Errorf("tab[0] = %+v", tabs[0])
+		}
+		if tabs[1].Workspace != "session:ci" || tabs[1].WorkspaceLabel != "ci-jobs" || tabs[1].Cwd != "~/Projects/api" || tabs[1].CwdLabel != "api" {
+			t.Errorf("tab[1] = %+v", tabs[1])
+		}
+	})
+
+	t.Run("single custom session emits workspace and label", func(t *testing.T) {
+		fs := newFakeRexServer(t)
+		fs.AddSession(&muxertest.FakeRexSession{
+			SessionID: "session:work",
+			Label:     "work",
+			Blocks: []*muxertest.FakeRexBlock{
+				{BlockID: "b1", Label: "shell", Child: &rexSnapshotProcess{Name: "zsh", Cwd: apiDir}},
+			},
+		})
+		withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
+
+		tabs, _, err := Tabs(context.Background(), rexMuxer{}, Query{Unit: "b1"})
+		if err != nil || len(tabs) != 1 {
+			t.Fatalf("Tabs = (%+v, %v)", tabs, err)
+		}
+		if tabs[0].Workspace != "session:work" || tabs[0].WorkspaceLabel != "work" || tabs[0].Cwd != "~/Projects/api" || tabs[0].CwdLabel != "api" {
+			t.Errorf("tab[0] = %+v", tabs[0])
+		}
+	})
+
+	for _, defLabel := range []string{"", "default", "Default", "Session 1a2b3c4d"} {
+		t.Run("single default session omits workspace ("+defLabel+")", func(t *testing.T) {
+			fs := newFakeRexServer(t)
+			fs.AddSession(&muxertest.FakeRexSession{
+				SessionID: "session:only",
+				Label:     defLabel,
+				Blocks: []*muxertest.FakeRexBlock{
+					{BlockID: "b1", Label: "shell", Child: &rexSnapshotProcess{Name: "zsh", Cwd: apiDir}},
+				},
+			})
+			withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
+
+			tabs, _, err := Tabs(context.Background(), rexMuxer{}, Query{Unit: "b1"})
+			if err != nil || len(tabs) != 1 {
+				t.Fatalf("Tabs = (%+v, %v)", tabs, err)
+			}
+			if tabs[0].Workspace != "" || tabs[0].WorkspaceLabel != "" || tabs[0].Cwd != "~/Projects/api" || tabs[0].CwdLabel != "api" {
+				t.Errorf("tab[0] = %+v, want empty workspace and cwdLabel=api", tabs[0])
+			}
+		})
+	}
+}
+
+func TestRexNewTabWorkspaceAndTildeCwd(t *testing.T) {
+	home := t.TempDir()
+	apiDir := filepath.Join(home, "Projects", "api")
+	if err := os.MkdirAll(apiDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	fs := newFakeRexServer(t)
+	fs.AddSession(&muxertest.FakeRexSession{
+		SessionID: "session:main",
+		Label:     "main",
+		Blocks:    []*muxertest.FakeRexBlock{{BlockID: "b-main", Label: "shell"}},
+	})
+	fs.AddSession(&muxertest.FakeRexSession{
+		SessionID: "session:ci",
+		Label:     "ci-jobs",
+		Blocks:    []*muxertest.FakeRexBlock{{BlockID: "b-ci", Label: "runner"}},
+	})
+	fs.SetNewBlockIDs("b-new-1", "b-new-2")
+	withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
+
+	// 1. By session ID + tilde cwd (overrides --shell -s session:main and active unit b-main).
+	q := Query{Shell: "rex attach -s session:main", Unit: "b-main"}
+	if _, err := DoTabAction(context.Background(), q, TabRequest{
+		Action:    "new",
+		Workspace: "session:ci",
+		Cwd:       "~/Projects/api",
+	}); err != nil {
+		t.Fatalf("new by session id: %v", err)
+	}
+	c := findRexCall(fs, "session.new_window")
+	if c == nil || c.Payload["session_id"] != "session:ci" {
+		t.Fatalf("session.new_window session_id = %v, want session:ci", c)
+	}
+	if opts := rexBlockOptions(c.Payload); opts["cwd"] != apiDir {
+		t.Fatalf("session.new_window cwd = %v, want %q", opts["cwd"], apiDir)
+	}
+
+	// 2. By session label.
+	fs.ClearCalls()
+	if _, err := DoTabAction(context.Background(), q, TabRequest{
+		Action:    "new",
+		Workspace: "ci-jobs",
+	}); err != nil {
+		t.Fatalf("new by session label: %v", err)
+	}
+	c = findRexCall(fs, "session.new_window")
+	if c == nil || c.Payload["session_id"] != "session:ci" {
+		t.Fatalf("session.new_window by label session_id = %v, want session:ci", c)
+	}
+}
+
+func TestRexCloseTabAndFallbackPreferSameSession(t *testing.T) {
+	fs := newFakeRexServer(t)
+	fs.AddSession(&muxertest.FakeRexSession{
+		SessionID: "session:a",
+		Label:     "main",
+		Blocks: []*muxertest.FakeRexBlock{
+			{BlockID: "a1", Label: "one"},
+			{BlockID: "a2", Label: "two"},
+		},
+	})
+	fs.AddSession(&muxertest.FakeRexSession{
+		SessionID: "session:b",
+		Label:     "ci-jobs",
+		Blocks: []*muxertest.FakeRexBlock{
+			{BlockID: "b1", Label: "three"},
+			{BlockID: "b2", Label: "four"},
+		},
+	})
+	withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
+
+	ctx := context.Background()
+	// Closing active a2 in unscoped mode stays in session:a (picks a1, not b1).
+	next, err := DoTabAction(ctx, Query{Shell: "rex attach", Unit: "a2"}, TabRequest{Action: "close", ID: "a2"})
+	if err != nil {
+		t.Fatalf("close a2: %v", err)
+	}
+	if next != "a1" {
+		t.Errorf("close a2 next = %q, want a1 (same session)", next)
+	}
+
+	// FallbackUnit after b2 exits (even after block_closed evicted b2) picks b1 (same session), not a1.
+	fs.BroadcastEvent(map[string]any{
+		"type": "session_event",
+		"payload": map[string]any{
+			"session_id": "session:b",
+			"event": map[string]any{
+				"type":    "block_closed",
+				"payload": map[string]any{"block_id": "b2"},
+			},
+		},
+	})
+	eventually(t, time.Second, "b2 evicted", func() bool {
+		tabs, _, err := (rexMuxer{}).Tabs(ctx, Query{})
+		if err != nil {
+			return false
+		}
+		for _, tb := range tabs {
+			if tb.ID == "b2" {
+				return false
+			}
+		}
+		return true
+	})
+	if fb := (rexMuxer{}).FallbackUnit(ctx, Query{Shell: "rex attach"}, "b2"); fb != "b1" {
+		t.Errorf("FallbackUnit(b2) = %q, want b1 (same session)", fb)
+	}
+
+	// Closing the last remaining block in session:b (b1) falls back to session:a (a1).
+	next, err = DoTabAction(ctx, Query{Shell: "rex attach", Unit: "b1"}, TabRequest{Action: "close", ID: "b1"})
+	if err != nil {
+		t.Fatalf("close b1: %v", err)
+	}
+	if next != "a1" {
+		t.Errorf("close last block in session:b next = %q, want a1 (cross-session fallback)", next)
 	}
 }
 
@@ -1071,12 +1278,12 @@ func TestRexProgramStatusRichFieldsAndMemory(t *testing.T) {
 	}
 
 	// 1. Initial poll: StatusTitle beats TerminalTitle, fractional +02:00 updated_at normalizes to UTC RFC3339,
-	//    valid progress=100 preserved, invalid progress=150 dropped, App populated, CwdLabel empty.
+	//    valid progress=100 preserved, invalid progress=150 dropped, App populated, CwdLabel populated.
 	tabs, _, err := Tabs(ctx, rexMuxer{}, Query{})
 	if err != nil || len(tabs) != 2 {
 		t.Fatalf("initial Tabs = (%+v, %v)", tabs, err)
 	}
-	if tabs[0].Title != "Refactor auth flow" || tabs[0].App != "claude" || tabs[0].CwdLabel != "" {
+	if tabs[0].Title != "Refactor auth flow" || tabs[0].App != "claude" || tabs[0].CwdLabel != "svc" {
 		t.Errorf("tab[0] = (title=%q app=%q cwdLabel=%q)", tabs[0].Title, tabs[0].App, tabs[0].CwdLabel)
 	}
 	if tabs[0].Status == nil || tabs[0].Status.State != "done" || tabs[0].Status.Msg != "Built 42 targets" ||

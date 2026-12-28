@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,33 +8,22 @@ import (
 	"io/fs"
 	"maps"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
+	"tunn.sh/internal/device"
+	"tunn.sh/internal/device/cli"
+	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/httprewrite"
+	"tunn.sh/internal/naming"
+	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/sysproxy"
 )
-
-func (rt *upRuntime) buildMux() *http.ServeMux {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/status", rt.handleStatus)
-	mux.HandleFunc("/v1/web", rt.handleWeb)
-	mux.HandleFunc("/v1/web/rewrite", rt.handleWebRewrite)
-	mux.HandleFunc("/v1/web/rewrite-prompt", rt.handleWebRewritePrompt)
-	mux.HandleFunc("/v1/exit", rt.handleExit)
-	mux.HandleFunc("/v1/logs", rt.handleLogs)
-
-	sub, err := fs.Sub(uiFS, "webui/dist")
-	if err != nil {
-		panic(err)
-	}
-	mux.Handle("/", newWebUIHandler(sub))
-	return mux
-}
 
 const webUIPlaceholderHTML = `<!doctype html>
 <html lang="en">
@@ -79,11 +67,14 @@ func newWebUIHandler(sub fs.FS) http.Handler {
 }
 
 // localSecurityMiddleware enforces:
-//   - 403 for any request whose Host is not 127.0.0.1:<port> or localhost:<port>
+//   - 403 for any request whose Host is not 127.0.0.1:<port>, localhost:<port>,
+//     or <self>.tunn:<port> (case-insensitive, when selfNode returns a valid
+//     single-label node name)
 //   - 403 for a mutating POST /v1/* without same-origin evidence
 //     (Sec-Fetch-Site: same-origin, matching Origin, or a non-browser client
-//     sending neither Origin nor Sec-Fetch-Site).
-func localSecurityMiddleware(port int, next http.Handler) http.Handler {
+//     sending neither Origin nor Sec-Fetch-Site). Loopback Hosts accept either
+//     loopback Origin; <self>.tunn:<port> requires Origin == "http://"+host.
+func localSecurityMiddleware(port int, next http.Handler, selfNode func() string) http.Handler {
 	portStr := strconv.Itoa(port)
 	allowedHost1 := "127.0.0.1:" + portStr
 	allowedHost2 := "localhost:" + portStr
@@ -92,7 +83,15 @@ func localSecurityMiddleware(port int, next http.Handler) http.Handler {
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := strings.ToLower(strings.TrimSpace(r.Host))
-		if host != allowedHost1 && host != allowedHost2 {
+		isLoopback := host == allowedHost1 || host == allowedHost2
+		isSelfTunn := false
+		if !isLoopback && selfNode != nil {
+			name := strings.ToLower(strings.TrimSpace(selfNode()))
+			if naming.ValidName(name) {
+				isSelfTunn = host == name+naming.TargetSuffix+":"+portStr
+			}
+		}
+		if !isLoopback && !isSelfTunn {
 			http.Error(w, "forbidden: invalid Host header", http.StatusForbidden)
 			return
 		}
@@ -103,28 +102,20 @@ func localSecurityMiddleware(port int, next http.Handler) http.Handler {
 				http.Error(w, "forbidden: cross-site request", http.StatusForbidden)
 				return
 			}
-			if origin != "" && origin != allowedOrigin1 && origin != allowedOrigin2 {
-				http.Error(w, "forbidden: cross-origin request", http.StatusForbidden)
-				return
+			if origin != "" {
+				if isLoopback {
+					if origin != allowedOrigin1 && origin != allowedOrigin2 {
+						http.Error(w, "forbidden: cross-origin request", http.StatusForbidden)
+						return
+					}
+				} else if origin != "http://"+host {
+					http.Error(w, "forbidden: cross-origin request", http.StatusForbidden)
+					return
+				}
 			}
 		}
 		next.ServeHTTP(w, r)
 	})
-}
-
-func (rt *upRuntime) handleStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", "GET")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	rep := buildStatusReport(rt.deviceStatus())
-	var buf bytes.Buffer
-	_ = json.NewEncoder(&buf).Encode(&rep)
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(buf.Bytes())
 }
 
 type webToggleReq struct {
@@ -173,7 +164,7 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if want {
-		res, err := upApplyPAC(pacURL, upPACStatePath())
+		res, err := rt.deps.ApplyPAC(pacURL, upPACStatePath())
 		if err != nil {
 			fmt.Fprintf(rt.logw, "tunn up: tunn web on: error: %v\n", err)
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -181,7 +172,7 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 		}
 		rt.webEnabled = true
 		rt.pacResult = res
-		if err := updateWebEnabledPref(true); err != nil {
+		if err := rt.updatePrefs(func(p *prefs.Prefs) { p.Web.Enabled = true }); err != nil {
 			fmt.Fprintf(rt.logw, "tunn up: save prefs.json failed: %v\n", err)
 		}
 		resp.Applied = res.Applied
@@ -198,7 +189,7 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 		}
 		fmt.Fprintf(rt.logw, "tunn up: tunn web enabled (pac=%s)\n", resp.PACState)
 	} else {
-		restored, skipped, err := upRestorePAC(upPACStatePath())
+		restored, skipped, err := rt.deps.RestorePAC(upPACStatePath())
 		if err != nil {
 			fmt.Fprintf(rt.logw, "tunn up: tunn web off: restore error: %v\n", err)
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -206,7 +197,7 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 		}
 		rt.webEnabled = false
 		rt.pacResult = sysproxy.ApplyResult{}
-		if err := updateWebEnabledPref(false); err != nil {
+		if err := rt.updatePrefs(func(p *prefs.Prefs) { p.Web.Enabled = false }); err != nil {
 			fmt.Fprintf(rt.logw, "tunn up: save prefs.json failed: %v\n", err)
 		}
 		resp.PACState = "off"
@@ -219,16 +210,6 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(&resp)
-}
-
-func updateWebEnabledPref(enabled bool) error {
-	dataDir := env.DataDir()
-	p, err := prefs.Load(dataDir)
-	if err != nil {
-		return err
-	}
-	p.Web.Enabled = enabled
-	return prefs.Save(dataDir, p)
 }
 
 type webRewriteReq struct {
@@ -280,38 +261,38 @@ func (rt *upRuntime) handleWebRewrite(w http.ResponseWriter, r *http.Request) {
 	default:
 	}
 
-	dataDir := env.DataDir()
-	p, err := prefs.Load(dataDir)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("load prefs: %v", err))
-		return
-	}
-	rules := maps.Clone(p.Web.Rewrite)
-	if rules == nil {
-		rules = make(map[string]bool)
-	}
-	if req.Default != nil {
-		if *req.Default {
-			rules[prefs.RewriteWildcard] = true
-		} else {
-			delete(rules, prefs.RewriteWildcard)
+	var updatedRewrite map[string]bool
+	if err := rt.updatePrefs(func(p *prefs.Prefs) {
+		rules := maps.Clone(p.Web.Rewrite)
+		if rules == nil {
+			rules = make(map[string]bool)
 		}
-	}
-	if normOrigin != "" {
-		if req.Remove {
-			delete(rules, normOrigin)
-		} else {
-			rules[normOrigin] = *req.Enabled
+		if req.Default != nil {
+			if *req.Default {
+				rules[prefs.RewriteWildcard] = true
+			} else {
+				delete(rules, prefs.RewriteWildcard)
+			}
 		}
-	}
-	p.Web.Rewrite = prefs.NormalizeRewrite(rules)
-	if err := prefs.Save(dataDir, p); err != nil {
+		if normOrigin != "" {
+			if req.Remove {
+				delete(rules, normOrigin)
+			} else {
+				rules[normOrigin] = *req.Enabled
+			}
+		}
+		p.Web.Rewrite = prefs.NormalizeRewrite(rules)
+		updatedRewrite = maps.Clone(p.Web.Rewrite)
+	}); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("save prefs: %v", err))
 		return
 	}
-	rt.proxy.SetRewriteRules(p.Web.Rewrite)
+	rt.proxy.SetRewriteRules(updatedRewrite)
+	if rt.exitSrv != nil {
+		rt.exitSrv.RefreshTunnRewrite()
+	}
 
-	out := p.Web.Rewrite
+	out := updatedRewrite
 	if out == nil {
 		out = map[string]bool{}
 	}
@@ -419,14 +400,15 @@ func (rt *upRuntime) handleExit(w http.ResponseWriter, r *http.Request) {
 		if targetName == "" && rt.exitClient != nil {
 			targetName = rt.exitClient.SelectedNode().Name
 		}
-		if local := localNodeName(); local != "" && targetName != "" && strings.EqualFold(targetName, local) {
+		local := rt.localNodeName()
+		if local != "" && targetName != "" && strings.EqualFold(targetName, local) {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("cannot use local node %q as exit node", targetName))
 			return
 		}
 		var target exitNodeInfo
 		found := false
 		if targetName == "" {
-			target, found = defaultExitNode(nodes)
+			target, found = defaultExitNode(nodes, local)
 			if !found {
 				writeJSONError(w, http.StatusBadRequest, "no relay-capable exit node available")
 				return
@@ -485,7 +467,7 @@ func (rt *upRuntime) handleExit(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (rt *upRuntime) handleLogs(w http.ResponseWriter, r *http.Request) {
+func serveLogRing(w http.ResponseWriter, r *http.Request, ring *logRing, shutdownCh <-chan struct{}) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -504,6 +486,16 @@ func (rt *upRuntime) handleLogs(w http.ResponseWriter, r *http.Request) {
 		n = upLogRingCap
 	}
 
+	source := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("source")))
+	switch source {
+	case "", logSourceAll:
+		source = logSourceAll
+	case logSourceNode, logSourceDevice, logSourcePanel, logSourceExpose:
+	default:
+		writeJSONError(w, http.StatusBadRequest, "invalid source parameter (want all, node, device, panel, or expose)")
+		return
+	}
+
 	follow := r.URL.Query().Get("follow")
 	if follow == "1" || strings.EqualFold(follow, "true") {
 		flusher, ok := w.(http.Flusher)
@@ -511,7 +503,7 @@ func (rt *upRuntime) handleLogs(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 			return
 		}
-		initial, ch, unsub := rt.ring.Subscribe(n)
+		initial, ch, unsub := ring.SubscribeSource(n, source)
 		defer unsub()
 
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -528,7 +520,7 @@ func (rt *upRuntime) handleLogs(w http.ResponseWriter, r *http.Request) {
 			select {
 			case <-r.Context().Done():
 				return
-			case <-rt.shutdownCh:
+			case <-shutdownCh:
 				return
 			case line, ok := <-ch:
 				if !ok {
@@ -540,7 +532,7 @@ func (rt *upRuntime) handleLogs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	lines := rt.ring.Snapshot(n)
+	lines := ring.SnapshotSource(n, source)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
@@ -567,13 +559,16 @@ func (rt *upRuntime) deviceStatus() deviceStatus {
 		PACState: "off",
 		Exit:     rt.exitStatusSnapshot(),
 	}
-	installed, mode, unitPath := detectInstalledUpService()
+	st := node.Status(statusConfig())
+	installed := st.Mode != "none" && st.Mode != "detached"
 	ds.Installed = installed
-	ds.UnitPath = unitPath
+	ds.UnitPath = st.UnitPath
 	if installed {
-		ds.Mode = mode
+		ds.Mode = st.Mode
 	} else if rt.foreground {
 		ds.Mode = "foreground"
+	} else {
+		ds.Mode = st.Mode
 	}
 
 	rt.webMu.Lock()
@@ -612,10 +607,182 @@ func (rt *upRuntime) deviceStatus() deviceStatus {
 		case len(res.Applied) > 0:
 			ds.PACState = "active"
 		default:
-			if _, ok, err := upLoadPACState(upPACStatePath()); err == nil && ok {
+			if _, ok, err := rt.deps.LoadPACState(upPACStatePath()); err == nil && ok {
 				ds.PACState = "active"
 			}
 		}
 	}
+	ds.Sessions = readLiveDialSessions(env.StateDir())
 	return ds
+}
+
+const upPingTimeout = 15 * time.Second
+
+type pingCall struct {
+	done chan struct{}
+	res  ping.PingResult
+	err  error
+}
+
+type pingReq struct {
+	Target string `json:"target"`
+}
+
+func isASCIIAlphaNum(c byte) bool {
+	return (c >= 'a' && c <= 'z') ||
+		(c >= 'A' && c <= 'Z') ||
+		(c >= '0' && c <= '9')
+}
+
+func validPingTarget(target string) bool {
+	if len(target) == 0 || len(target) > 128 {
+		return false
+	}
+	if !isASCIIAlphaNum(target[0]) || !isASCIIAlphaNum(target[len(target)-1]) {
+		return false
+	}
+	for i := 0; i < len(target); i++ {
+		c := target[i]
+		ok := isASCIIAlphaNum(c) || c == '-' || c == '_' || c == '.'
+		if !ok {
+			return false
+		}
+		if c == '.' && i > 0 && target[i-1] == '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func runInProcessPing(ctx context.Context, relay, target string, logw io.Writer) (ping.PingResult, error) {
+	if strings.TrimSpace(relay) == "" {
+		relay = upDefaultRelay
+	}
+	sshCmd := strings.Fields(os.Getenv("TUNN_SSH"))
+	if len(sshCmd) == 0 {
+		sshCmd = []string{"ssh"}
+	}
+	return ping.Ping(ctx, ping.PingConfig{
+		Relay:  relay,
+		Target: target,
+		Cache:  device.NewFileStore(env.CacheDir()),
+		Count:  3,
+		Log:    logw,
+		Transport: cli.NewTransport(cli.TransportConfig{
+			Relay:  relay,
+			Target: target,
+			Port:   "22",
+			SSH:    sshCmd,
+		}),
+	})
+}
+
+func (rt *upRuntime) handlePing(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		rt.pingMu.Lock()
+		results := make(map[string]ping.PingResult, len(rt.pingResults))
+		maps.Copy(results, rt.pingResults)
+		rt.pingMu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(struct {
+			Results map[string]ping.PingResult `json:"results"`
+		}{Results: results})
+		return
+
+	case http.MethodPost:
+		var req pingReq
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+		target := normalizeDialTarget(req.Target)
+		if !validPingTarget(target) {
+			writeJSONError(w, http.StatusBadRequest, "invalid target")
+			return
+		}
+
+		select {
+		case <-rt.shutdownCh:
+			writeJSONError(w, http.StatusServiceUnavailable, "shutting down")
+			return
+		default:
+		}
+
+		key := strings.ToLower(target)
+		rt.pingMu.Lock()
+		if rt.pingResults == nil {
+			rt.pingResults = make(map[string]ping.PingResult)
+		}
+		if rt.pingInFlight == nil {
+			rt.pingInFlight = make(map[string]*pingCall)
+		}
+		call := rt.pingInFlight[key]
+		if call == nil {
+			call = &pingCall{done: make(chan struct{})}
+			rt.pingInFlight[key] = call
+			relay := rt.relay
+			logw := rt.logw
+			shutdownCh := rt.shutdownCh
+			rt.pingMu.Unlock()
+
+			pingCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), upPingTimeout)
+			if shutdownCh != nil {
+				go func() {
+					select {
+					case <-shutdownCh:
+						cancel()
+					case <-pingCtx.Done():
+					}
+				}()
+			}
+
+			go func() {
+				defer cancel()
+				defer close(call.done)
+				defer func() {
+					rt.pingMu.Lock()
+					if rt.pingInFlight[key] == call {
+						delete(rt.pingInFlight, key)
+					}
+					rt.pingMu.Unlock()
+				}()
+				res, err := rt.deps.PingRun(pingCtx, relay, target, logw)
+				call.res = res
+				call.err = err
+
+				if err == nil {
+					rt.pingMu.Lock()
+					rt.pingResults[key] = res
+					rt.pingMu.Unlock()
+				}
+			}()
+		} else {
+			rt.pingMu.Unlock()
+		}
+
+		select {
+		case <-call.done:
+		case <-r.Context().Done():
+			writeJSONError(w, http.StatusRequestTimeout, "request cancelled")
+			return
+		}
+
+		if call.err != nil {
+			writeJSONError(w, http.StatusBadGateway, call.err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(call.res)
+		return
+
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
 }

@@ -865,3 +865,340 @@ func TestReattachNotBlockedByStalledPrevGenWrite(t *testing.T) {
 		t.Fatalf("gen-2 data = %q, want %q", string(got), want)
 	}
 }
+
+type testFatalErr struct{ msg string }
+
+func (e testFatalErr) Error() string { return e.msg }
+func (e testFatalErr) Fatal() bool   { return true }
+
+func TestClientRunTerminatesImmediatelyOnFatalDialError(t *testing.T) {
+	t.Parallel()
+
+	var attempts atomic.Int32
+	fatalErr := testFatalErr{msg: "permission denied"}
+	ccfg := ClientDefaults()
+	ccfg.GraceTTL = time.Minute
+	ccfg.Backoff = []time.Duration{5 * time.Millisecond}
+
+	cl, err := NewClient(func() (net.Conn, error) {
+		n := attempts.Add(1)
+		if n == 1 {
+			return nil, errors.New("transient dial error")
+		}
+		return nil, fatalErr
+	}, ccfg)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	runErr := make(chan error, 1)
+	start := time.Now()
+	go func() { runErr <- cl.Run(context.Background()) }()
+
+	// Blocked reader must wake immediately once fatal dial error terminates Run.
+	readDone := make(chan error, 1)
+	go func() {
+		var buf [16]byte
+		_, err := cl.Conn().Read(buf[:])
+		readDone <- err
+	}()
+
+	select {
+	case err := <-runErr:
+		if !errors.Is(err, fatalErr) {
+			t.Fatalf("Run err = %v, want %v", err, fatalErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Client.Run did not terminate promptly on fatal dial error")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("Client.Run took %v, want immediate termination without GraceTTL wait", d)
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Fatalf("dial attempts = %d, want 2 (1 transient retry + 1 fatal stop)", got)
+	}
+	select {
+	case err := <-readDone:
+		if err == nil {
+			t.Fatal("blocked Read returned nil after fatal termination")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked Read did not wake after fatal termination")
+	}
+}
+
+// TestFirstDetachHealthyTransportImmediateRedial verifies that Client.Run
+// immediately checks hedgedCh / dials with 0ms delay on the first detach of a
+// healthy transport (received frames OR lived >= minHealthyTransportAge), while
+// still applying Backoff[attempt] on failed redials and escalating backoff on
+// rapid zero-frame flaps.
+func TestFirstDetachHealthyTransportImmediateRedial(t *testing.T) {
+	t.Parallel()
+
+	t.Run("healthy-with-frames-immediate-dial", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			h := newSynctestHarness(t)
+			var (
+				dialN    atomic.Int32
+				dial2At  atomic.Int64
+				phasesMu sync.Mutex
+				phases   []string
+			)
+			cfg := ClientDefaults()
+			cfg.PingInterval = time.Hour
+			cfg.DeadTimeout = time.Hour
+			cfg.Backoff = []time.Duration{10 * time.Second, 20 * time.Second}
+			cfg.OnReconnect = func(st ReconnectState) {
+				phasesMu.Lock()
+				phases = append(phases, st.Phase)
+				phasesMu.Unlock()
+			}
+
+			h.start(func() (net.Conn, error) {
+				if dialN.Add(1) == 2 {
+					dial2At.Store(time.Now().UnixNano())
+				}
+				return h.dial()
+			}, cfg)
+			h.confirmOpen() // delivers steady-state frameData -> healthy transport
+
+			cutAt := time.Now()
+			h.cut()
+			synctest.Wait()
+
+			if dialN.Load() != 2 {
+				t.Fatalf("dials = %d, want 2", dialN.Load())
+			}
+			elapsed := time.Unix(0, dial2At.Load()).Sub(cutAt)
+			if elapsed != 0 {
+				t.Fatalf("first redial after healthy detach delayed by %v, want 0s (Backoff[0]=10s)", elapsed)
+			}
+			phasesMu.Lock()
+			gotPhases := append([]string(nil), phases...)
+			phasesMu.Unlock()
+			for _, p := range gotPhases {
+				if p == "backoff" {
+					t.Fatalf("unexpected backoff phase on healthy first detach: phases=%v", gotPhases)
+				}
+			}
+			h.close()
+		})
+	})
+
+	t.Run("healthy-idle-past-1s-immediate-dial", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			h := newSynctestHarness(t)
+			var (
+				dialN   atomic.Int32
+				dial2At atomic.Int64
+			)
+			cfg := ClientDefaults()
+			cfg.PingInterval = time.Hour
+			cfg.DeadTimeout = time.Hour
+			cfg.Backoff = []time.Duration{10 * time.Second}
+
+			h.start(func() (net.Conn, error) {
+				if dialN.Add(1) == 2 {
+					dial2At.Store(time.Now().UnixNano())
+				}
+				return h.dial()
+			}, cfg)
+			// Wait for initial OPEN frameOK (no steady-state frames exchanged).
+			if !waitFor(2*time.Second, func() bool {
+				_, openPending, _ := h.cl.s.connectedAndGen()
+				return !openPending
+			}) {
+				t.Fatal("OPEN never confirmed")
+			}
+
+			// Stay idle for >= minHealthyTransportAge (1s) with zero steady-state frames.
+			time.Sleep(minHealthyTransportAge + 100*time.Millisecond)
+			cutAt := time.Now()
+			h.cut()
+			synctest.Wait()
+
+			if dialN.Load() != 2 {
+				t.Fatalf("dials = %d, want 2", dialN.Load())
+			}
+			elapsed := time.Unix(0, dial2At.Load()).Sub(cutAt)
+			if elapsed != 0 {
+				t.Fatalf("first redial after idle >= 1s detach delayed by %v, want 0s", elapsed)
+			}
+			h.close()
+		})
+	})
+
+	t.Run("healthy-hedgedCh-immediate-handoff", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			h := newSynctestHarness(t)
+			var dialN atomic.Int32
+			cfg := ClientDefaults()
+			cfg.PingInterval = time.Hour
+			cfg.DeadTimeout = time.Hour
+			cfg.Backoff = []time.Duration{10 * time.Second}
+
+			h.start(func() (net.Conn, error) {
+				dialN.Add(1)
+				return h.dial()
+			}, cfg)
+			h.confirmOpen()
+
+			// Pre-populate hedgedCh as if a speculative hedged dial completed
+			// right as the active transport dropped.
+			hc, hs := net.Pipe()
+			h.track(hc)
+			h.serve(hs)
+			h.cl.hedgedCh <- hedgedResult{tr: hc}
+
+			cutAt := time.Now()
+			genBefore := h.cl.s.genOf()
+			h.cut()
+			synctest.Wait()
+
+			if !h.cl.Connected() || h.cl.s.genOf() <= genBefore {
+				t.Fatalf("client did not reattach via hedgedCh immediately (connected=%v gen=%d)", h.cl.Connected(), h.cl.s.genOf())
+			}
+			if elapsed := time.Since(cutAt); elapsed != 0 {
+				t.Fatalf("hedgedCh handoff after healthy detach took %v, want 0s", elapsed)
+			}
+			if got := dialN.Load(); got != 1 {
+				t.Fatalf("primary dial called %d times, want 1 (must reuse hedgedCh without dialing)", got)
+			}
+			h.close()
+		})
+	})
+
+	t.Run("failed-redial-applies-backoff", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			h := newSynctestHarness(t)
+			var (
+				dialN   atomic.Int32
+				dial2At atomic.Int64
+				dial3At atomic.Int64
+			)
+			cfg := ClientDefaults()
+			cfg.PingInterval = time.Hour
+			cfg.DeadTimeout = time.Hour
+			cfg.Backoff = []time.Duration{3 * time.Second, 6 * time.Second}
+
+			h.start(func() (net.Conn, error) {
+				switch dialN.Add(1) {
+				case 1:
+					return h.dial()
+				case 2:
+					dial2At.Store(time.Now().UnixNano())
+					return nil, errors.New("transient dial error")
+				case 3:
+					dial3At.Store(time.Now().UnixNano())
+					return h.dial()
+				default:
+					return nil, errors.New("unexpected dial")
+				}
+			}, cfg)
+			h.confirmOpen()
+
+			cutAt := time.Now()
+			h.cut()
+			synctest.Wait()
+
+			// Attempt 1 (dial #2) must fire immediately at 0ms and fail,
+			// entering Backoff[0] = 3s.
+			if got := dialN.Load(); got != 2 {
+				t.Fatalf("dials right after detach = %d, want 2", got)
+			}
+			if d := time.Unix(0, dial2At.Load()).Sub(cutAt); d != 0 {
+				t.Fatalf("Attempt 1 dial delay = %v, want 0s", d)
+			}
+
+			// After 2.9s, Attempt 2 (dial #3) must NOT have fired yet.
+			time.Sleep(2900 * time.Millisecond)
+			synctest.Wait()
+			if got := dialN.Load(); got != 2 {
+				t.Fatalf("dials before Backoff[0] elapsed = %d, want 2", got)
+			}
+
+			// After crossing 3s, Attempt 2 fires and succeeds.
+			time.Sleep(200 * time.Millisecond)
+			synctest.Wait()
+			if got := dialN.Load(); got != 3 {
+				t.Fatalf("dials after Backoff[0] elapsed = %d, want 3", got)
+			}
+			if gap := time.Unix(0, dial3At.Load()).Sub(time.Unix(0, dial2At.Load())); gap != 3*time.Second {
+				t.Fatalf("backoff between failed Attempt 1 and Attempt 2 = %v, want 3s", gap)
+			}
+			h.close()
+		})
+	})
+
+	t.Run("rapid-zero-frame-flap-applies-escalating-backoff", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			h := newSynctestHarness(t)
+			var (
+				dialN    atomic.Int32
+				dialAtMu sync.Mutex
+				dialAt   []time.Time
+			)
+			cfg := ClientDefaults()
+			cfg.PingInterval = time.Hour
+			cfg.DeadTimeout = time.Hour
+			cfg.Backoff = []time.Duration{2 * time.Second, 5 * time.Second}
+
+			h.start(func() (net.Conn, error) {
+				n := dialN.Add(1)
+				dialAtMu.Lock()
+				dialAt = append(dialAt, time.Now())
+				dialAtMu.Unlock()
+				c, err := h.dial()
+				if err != nil {
+					return nil, err
+				}
+				if n == 2 || n == 3 {
+					// Simulate a flapping transport that completes REATTACH
+					// (frameOK) and immediately dies in 10ms with 0 steady-state
+					// frames received.
+					go func(conn net.Conn) {
+						time.Sleep(10 * time.Millisecond)
+						_ = conn.Close()
+					}(c)
+				}
+				return c, nil
+			}, cfg)
+			h.confirmOpen()
+
+			cutAt := time.Now()
+			h.cut()
+
+			// Wait for dial #4 to connect cleanly after both flaps back off.
+			if !waitFor(10*time.Second, func() bool {
+				return dialN.Load() >= 4 && h.cl.Connected()
+			}) {
+				t.Fatalf("did not reach stable dial #4 (dialN=%d connected=%v)", dialN.Load(), h.cl.Connected())
+			}
+
+			dialAtMu.Lock()
+			times := append([]time.Time(nil), dialAt...)
+			dialAtMu.Unlock()
+			if len(times) != 4 {
+				t.Fatalf("dial count = %d, want 4", len(times))
+			}
+			// Dial #2: immediate (0ms) after healthy transport #1 detached.
+			if d := times[1].Sub(cutAt); d != 0 {
+				t.Fatalf("dial #2 delay after healthy detach = %v, want 0s", d)
+			}
+			// Dial #3: transport #2 flapped after 10ms with 0 frames -> Backoff[0] (2s).
+			if gap1 := times[2].Sub(times[1]); gap1 < 2*time.Second || gap1 > 2100*time.Millisecond {
+				t.Fatalf("flap #1 gap (dial #2 -> #3) = %v, want ~2.01s (10ms + Backoff[0])", gap1)
+			}
+			// Dial #4: transport #3 flapped after 10ms with 0 frames -> Backoff[1] (5s).
+			if gap2 := times[3].Sub(times[2]); gap2 < 5*time.Second || gap2 > 5100*time.Millisecond {
+				t.Fatalf("flap #2 gap (dial #3 -> #4) = %v, want ~5.01s (10ms + Backoff[1])", gap2)
+			}
+			h.close()
+		})
+	})
+}

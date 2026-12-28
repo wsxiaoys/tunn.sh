@@ -30,6 +30,11 @@ type DegradeConfig struct {
 	// LazyAnchor, when true, anchors the tracker on the first Sample call
 	// instead of evaluating against zero counters.
 	LazyAnchor bool
+
+	// CarryPrevWindowLoss, when true, also evaluates the combined
+	// (previous + current) packet window when newly declared losses arrive
+	// across a window boundary (~1 RTT/PTO delayed QUIC loss declaration).
+	CarryPrevWindowLoss bool
 }
 
 // DegradeEval is the outcome of a single DegradeTracker.Sample call.
@@ -38,6 +43,7 @@ type DegradeEval struct {
 	Suspect         bool
 	Trigger         bool
 	Healthy         bool
+	LossDegraded    bool
 	Silent          bool
 	SilentConfirmed bool
 	RTT             time.Duration
@@ -52,31 +58,35 @@ type DegradeEval struct {
 // or construct with NewDegradeTracker(DegradeConfig{LazyAnchor: true}) to
 // anchor on the first Sample call.
 type DegradeTracker struct {
-	initialRTT      time.Duration
-	minPackets      uint64
-	confirmWindows  int
-	lazyAnchor      bool
-	anchored        bool
-	prevSent        uint64
-	prevLost        uint64
-	prevRecv        uint64
-	sawRecv         bool
-	lastRTT         time.Duration
-	lastLossRate    float64
-	baselineRTT     time.Duration
-	suspectWindows  int
-	silentWindows   int
-	silentConfirmed bool
+	initialRTT          time.Duration
+	minPackets          uint64
+	confirmWindows      int
+	lazyAnchor          bool
+	carryPrevWindowLoss bool
+	anchored            bool
+	prevSent            uint64
+	prevLost            uint64
+	prevRecv            uint64
+	prevWinSent         uint64
+	prevWinLost         uint64
+	sawRecv             bool
+	lastRTT             time.Duration
+	lastLossRate        float64
+	baselineRTT         time.Duration
+	suspectWindows      int
+	silentWindows       int
+	silentConfirmed     bool
 }
 
 // NewDegradeTracker creates a DegradeTracker with the given configuration.
 func NewDegradeTracker(cfg DegradeConfig) *DegradeTracker {
 	t := &DegradeTracker{
-		initialRTT:     cfg.InitialRTT,
-		minPackets:     cfg.MinPackets,
-		confirmWindows: cfg.ConfirmWindows,
-		lazyAnchor:     cfg.LazyAnchor,
-		lastRTT:        cfg.InitialRTT,
+		initialRTT:          cfg.InitialRTT,
+		minPackets:          cfg.MinPackets,
+		confirmWindows:      cfg.ConfirmWindows,
+		lazyAnchor:          cfg.LazyAnchor,
+		carryPrevWindowLoss: cfg.CarryPrevWindowLoss,
+		lastRTT:             cfg.InitialRTT,
 	}
 	if cfg.InitialRTT > 0 && cfg.InitialRTT < DegradeHardRTT {
 		t.baselineRTT = cfg.InitialRTT
@@ -113,13 +123,37 @@ func (t *DegradeTracker) resolveRTT(st ConnStats) time.Duration {
 	return curRTT
 }
 
-// Anchor resets the tracker's packet counters, suspect/silent streaks, and
-// baseline RTT to st (using baselineRTT when > 0, or clearing it otherwise).
+// Reset clears all dynamic window, loss, carried-window, silent-blackhole,
+// suspect, and RTT state while preserving the tracker configuration.
+func (t *DegradeTracker) Reset() {
+	t.anchored = false
+	t.prevSent = 0
+	t.prevLost = 0
+	t.prevRecv = 0
+	t.prevWinSent = 0
+	t.prevWinLost = 0
+	t.sawRecv = false
+	t.lastRTT = t.initialRTT
+	t.lastLossRate = 0
+	t.baselineRTT = 0
+	if t.initialRTT > 0 && t.initialRTT < DegradeHardRTT {
+		t.baselineRTT = t.initialRTT
+	}
+	t.suspectWindows = 0
+	t.silentWindows = 0
+	t.silentConfirmed = false
+}
+
+// Anchor resets the tracker's packet counters, carried previous-window counters,
+// suspect/silent streaks, and baseline RTT to st (using baselineRTT when > 0,
+// or clearing it otherwise).
 func (t *DegradeTracker) Anchor(st ConnStats, baselineRTT time.Duration) {
 	t.anchored = true
 	t.prevSent = st.PacketsSent
 	t.prevLost = st.PacketsLost
 	t.prevRecv = st.PacketsReceived
+	t.prevWinSent = 0
+	t.prevWinLost = 0
 	t.sawRecv = st.PacketsReceived > 0
 	t.lastRTT = 0
 	t.lastLossRate = 0
@@ -131,6 +165,19 @@ func (t *DegradeTracker) Anchor(st ConnStats, baselineRTT time.Duration) {
 	} else {
 		t.baselineRTT = 0
 	}
+}
+
+// ObserveBaselineRTT records an externally measured RTT sample (such as a
+// dial handshake RTT or application-level ping/pong), updating baselineRTT
+// when unset or improved and refreshing the fallback lastRTT.
+func (t *DegradeTracker) ObserveBaselineRTT(rtt time.Duration) {
+	if rtt <= 0 {
+		return
+	}
+	if t.baselineRTT <= 0 || rtt < t.baselineRTT {
+		t.baselineRTT = rtt
+	}
+	t.lastRTT = rtt
 }
 
 // ResetSuspect clears the consecutive suspect-window streak without resetting
@@ -187,7 +234,9 @@ func (t *DegradeTracker) LiveSnapshot(st ConnStats) (curRTT time.Duration, lossR
 // Sample evaluates a periodic connection stats snapshot against the prior
 // anchored window. Idle or low-traffic windows (< MinPackets) are skipped
 // without mutating baselineRTT or non-silent suspectWindows so packets
-// accumulate across ticks.
+// accumulate across ticks (unless CarryPrevWindowLoss is enabled and newly
+// declared losses across the combined previous+current window trigger
+// packet-loss degradation).
 func (t *DegradeTracker) Sample(st ConnStats) DegradeEval {
 	curRTT := t.resolveRTT(st)
 	if st.PacketsReceived > 0 {
@@ -198,6 +247,8 @@ func (t *DegradeTracker) Sample(st ConnStats) DegradeEval {
 		t.prevSent = st.PacketsSent
 		t.prevLost = st.PacketsLost
 		t.prevRecv = st.PacketsReceived
+		t.prevWinSent = 0
+		t.prevWinLost = 0
 		if t.baselineRTT <= 0 && curRTT > 0 && curRTT < DegradeHardRTT {
 			t.baselineRTT = curRTT
 		}
@@ -207,24 +258,58 @@ func (t *DegradeTracker) Sample(st ConnStats) DegradeEval {
 		t.prevSent = st.PacketsSent
 		t.prevLost = st.PacketsLost
 		t.prevRecv = st.PacketsReceived
+		t.prevWinSent = 0
+		t.prevWinLost = 0
 		t.lastLossRate = 0
 		t.silentWindows = 0
 		t.silentConfirmed = false
 		return DegradeEval{RTT: curRTT}
 	}
+
+	minPackets := t.effectiveMinPackets()
+	confirmWindows := t.effectiveConfirmWindows()
 	deltaSent := st.PacketsSent - t.prevSent
-	if deltaSent < t.effectiveMinPackets() {
+	var rawDeltaLost uint64
+	if st.PacketsLost > t.prevLost {
+		rawDeltaLost = st.PacketsLost - t.prevLost
+	}
+
+	if deltaSent < minPackets {
+		if t.carryPrevWindowLoss && rawDeltaLost > 0 && t.prevWinSent > 0 {
+			combSent := t.prevWinSent + deltaSent
+			combLost := min(t.prevWinLost+rawDeltaLost, combSent)
+			combRate := float64(combLost) / float64(combSent)
+			if combSent >= minPackets && IsLossDegraded(combRate, curRTT) {
+				var deltaRecv uint64
+				if st.PacketsReceived > t.prevRecv {
+					deltaRecv = st.PacketsReceived - t.prevRecv
+				}
+				t.prevSent = st.PacketsSent
+				t.prevLost = st.PacketsLost
+				t.prevRecv = st.PacketsReceived
+				t.prevWinSent = 0
+				t.prevWinLost = 0
+				if deltaRecv > 0 {
+					t.silentWindows = 0
+					t.silentConfirmed = false
+				}
+				t.lastLossRate = combRate
+				t.suspectWindows++
+				return DegradeEval{
+					Evaluated:    true,
+					Suspect:      true,
+					Trigger:      t.suspectWindows >= confirmWindows,
+					LossDegraded: true,
+					RTT:          curRTT,
+					LossRate:     combRate,
+				}
+			}
+		}
 		t.clearSilentOnInbound(st.PacketsReceived, true)
 		return DegradeEval{RTT: curRTT, LossRate: t.lastLossRate}
 	}
 
-	var deltaLost uint64
-	if st.PacketsLost > t.prevLost {
-		deltaLost = st.PacketsLost - t.prevLost
-	}
-	if deltaLost > deltaSent {
-		deltaLost = deltaSent
-	}
+	deltaLost := min(rawDeltaLost, deltaSent)
 	var deltaRecv uint64
 	if st.PacketsReceived > t.prevRecv {
 		deltaRecv = st.PacketsReceived - t.prevRecv
@@ -233,8 +318,20 @@ func (t *DegradeTracker) Sample(st ConnStats) DegradeEval {
 	t.prevLost = st.PacketsLost
 	t.prevRecv = st.PacketsReceived
 
-	confirmWindows := t.effectiveConfirmWindows()
 	lossRate := float64(deltaLost) / float64(deltaSent)
+	lossBad := IsLossDegraded(lossRate, curRTT)
+	if t.carryPrevWindowLoss && t.prevWinSent > 0 && rawDeltaLost > 0 {
+		combSent := t.prevWinSent + deltaSent
+		combLost := min(t.prevWinLost+rawDeltaLost, combSent)
+		combRate := float64(combLost) / float64(combSent)
+		if combRate > lossRate {
+			lossRate = combRate
+		}
+		if !lossBad {
+			lossBad = IsLossDegraded(combRate, curRTT)
+		}
+	}
+
 	silentWindow := t.sawRecv && deltaRecv == 0
 	if silentWindow {
 		t.silentWindows++
@@ -247,8 +344,19 @@ func (t *DegradeTracker) Sample(st ConnStats) DegradeEval {
 		t.silentConfirmed = false
 	}
 	t.lastLossRate = lossRate
+	lossDegraded := lossBad || t.silentConfirmed
 
-	suspect := silentWindow || IsLossDegraded(lossRate, curRTT) || IsRTTSuspect(curRTT, t.baselineRTT)
+	if t.carryPrevWindowLoss {
+		if lossDegraded {
+			t.prevWinSent = 0
+			t.prevWinLost = 0
+		} else {
+			t.prevWinSent = deltaSent
+			t.prevWinLost = deltaLost
+		}
+	}
+
+	suspect := silentWindow || lossDegraded || IsRTTSuspect(curRTT, t.baselineRTT)
 	if !suspect {
 		t.suspectWindows = 0
 		if curRTT > 0 && (t.baselineRTT == 0 || curRTT < t.baselineRTT) {
@@ -267,6 +375,7 @@ func (t *DegradeTracker) Sample(st ConnStats) DegradeEval {
 		Evaluated:       true,
 		Suspect:         true,
 		Trigger:         t.suspectWindows >= confirmWindows,
+		LossDegraded:    lossDegraded,
 		Silent:          silentWindow,
 		SilentConfirmed: t.silentConfirmed,
 		RTT:             curRTT,

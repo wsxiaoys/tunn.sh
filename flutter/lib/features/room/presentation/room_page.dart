@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/domain/agent_display.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/core/presentation/agent_status_dot.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -13,6 +14,8 @@ import 'package:tunn_app/features/room/presentation/relay_host_key_dialog.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_management_controller.dart';
 import 'package:tunn_app/features/room/presentation/widgets/invite_sheet.dart';
+
+export 'package:tunn_app/features/room/domain/room_info.dart' show RoomSection;
 
 /// Callback to open a node's terminal, optionally jumping straight to a
 /// specific muxer tab (e.g. from a cross-node agent row).
@@ -26,9 +29,8 @@ typedef CloseAgentTabCallback =
     Future<bool> Function(RoomNode node, RoomAgent agent);
 
 /// The room home: the room's name, your identity in it, and the live list of
-/// nodes you can reach — the same shape `tunn.sh` renders. Tapping an
-/// online node opens a two-hop terminal; tapping the room header card opens
-/// the Room info page (the NAT/edge check and per-node route ping).
+/// nodes and agents in the room. Tapping an online node opens a two-hop
+/// terminal; tapping the room header card opens the Members page.
 class RoomPage extends StatefulWidget {
   const RoomPage({
     required this.controller,
@@ -43,13 +45,17 @@ class RoomPage extends StatefulWidget {
     this.onCloseAgentTab,
     this.onSendFeedback,
     this.activeWebTabCount = 0,
-    this.onOpenWebHub,
+    this.webSectionBuilder,
     this.onOpenNodeWeb,
+    this.section,
+    this.onSectionChanged,
     this.managementController,
-    this.onAddComputer,
     this.clock = DateTime.now,
     super.key,
-  });
+  }) : assert(
+         (section == null) == (onSectionChanged == null),
+         'section and onSectionChanged must be provided together',
+       );
 
   final RoomController controller;
 
@@ -74,17 +80,18 @@ class RoomPage extends StatefulWidget {
   /// menu (e.g. `Direct`, `tokyo-vps`, `VPN · tokyo-vps`, or `System VPN`).
   final String? networkSubtitle;
 
-  /// Opens the Room info page (netcheck + per-node ping). The room header
+  /// Opens the Members page (nodes & devices management). The room header
   /// card is its only entry.
   final VoidCallback onOpenRoomInfo;
   final VoidCallback? onSendFeedback;
 
-  /// Number of open web/browser tabs surfaced as a badge on the AppBar 🌐
-  /// button when greater than zero.
+  /// Number of open web/browser tabs surfaced as the count in the `Web`
+  /// section segment.
   final int activeWebTabCount;
 
-  /// Opens the modal Web & Browser hub sheet from the Room AppBar.
-  final VoidCallback? onOpenWebHub;
+  /// Optional inline builder for the `Web` section content (provided by
+  /// `AppShell` so `features/room` stays decoupled from `features/browser`).
+  final WidgetBuilder? webSectionBuilder;
 
   /// Opens the node's HTTP port picker directly without entering Terminal.
   final ValueChanged<RoomNode>? onOpenNodeWeb;
@@ -93,13 +100,16 @@ class RoomPage extends StatefulWidget {
   /// screen. The shell tears down live sessions and browser tabs first.
   final VoidCallback onDisconnect;
 
-  /// Optional room management controller for active invite banners and
-  /// in-app computer/device enrollment sheets.
-  final RoomManagementController? managementController;
+  /// Optional controlled Room section (`Nodes`, `Agents`, or `Web`) paired
+  /// with [onSectionChanged]. Falls back to local state starting on
+  /// [RoomSection.nodes] when omitted.
+  final RoomSection? section;
 
-  /// Optional override for the "Add a computer" / "+ Add" action. When null
-  /// and [managementController] is set, opens [AddComputerSheet] directly.
-  final VoidCallback? onAddComputer;
+  /// Called when the user switches the section bar in controlled mode.
+  final ValueChanged<RoomSection>? onSectionChanged;
+
+  /// Optional room management controller for active invite banners.
+  final RoomManagementController? managementController;
 
   /// Injectable clock for deterministic relative time formatting in tests.
   final DateTime Function() clock;
@@ -109,6 +119,21 @@ class RoomPage extends StatefulWidget {
 }
 
 class _RoomPageState extends State<RoomPage> {
+  RoomSection _section = RoomSection.nodes;
+
+  RoomSection get _effectiveSection => widget.section ?? _section;
+
+  void _selectSection(RoomSection next) {
+    if (_effectiveSection == next) return;
+    if (_effectiveSection == RoomSection.web) {
+      FocusManager.instance.primaryFocus?.unfocus();
+    }
+    if (widget.onSectionChanged != null) {
+      widget.onSectionChanged!(next);
+    } else {
+      setState(() => _section = next);
+    }
+  }
   final Set<String> _inFlightCloseKeys = <String>{};
   final Set<String> _closedKeys = <String>{};
   final Map<String, int> _dismissGenerations = <String, int>{};
@@ -141,6 +166,10 @@ class _RoomPageState extends State<RoomPage> {
   @override
   void didUpdateWidget(covariant RoomPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if ((oldWidget.section ?? _section) == RoomSection.web &&
+        _effectiveSection != RoomSection.web) {
+      FocusManager.instance.primaryFocus?.unfocus();
+    }
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.removeListener(_onControllerChanged);
       widget.controller.addListener(_onControllerChanged);
@@ -240,17 +269,6 @@ class _RoomPageState extends State<RoomPage> {
     }
   }
 
-  void _openAddComputer() {
-    final override = widget.onAddComputer;
-    if (override != null) {
-      override();
-      return;
-    }
-    final mgmt = widget.managementController;
-    if (mgmt == null) return;
-    unawaited(showAddComputerSheet(context, controller: mgmt));
-  }
-
   void _openActiveInvite(ActiveInvite invite) {
     final mgmt = widget.managementController;
     if (mgmt == null) return;
@@ -280,8 +298,6 @@ class _RoomPageState extends State<RoomPage> {
           networkSubtitle: widget.networkSubtitle,
           onSendFeedback: widget.onSendFeedback,
           onDisconnect: widget.onDisconnect,
-          activeWebTabCount: widget.activeWebTabCount,
-          onOpenWebHub: widget.onOpenWebHub,
           bodyOwnsInitialLoading: true,
         ),
       ),
@@ -328,12 +344,21 @@ class _RoomPageState extends State<RoomPage> {
           entry.agent.effectiveSince,
           now: now,
         ),
-        onTap: entry.node.online
+        onTap: entry.node.online || entry.node.sleeping
             ? () => widget.onOpenTerminal(
                 entry.node,
                 initialTabId: entry.agent.tab,
               )
-            : null,
+            : () {
+                ScaffoldMessenger.maybeOf(context)
+                  ?..hideCurrentSnackBar()
+                  ..showSnackBar(
+                    SnackBar(
+                      content: Text('${entry.node.name} is offline'),
+                      duration: const Duration(seconds: 2),
+                    ),
+                  );
+              },
       ),
     );
   }
@@ -366,8 +391,6 @@ class _RoomPageState extends State<RoomPage> {
     ];
     final now = widget.clock();
     final activeInvite = widget.managementController?.activeInvite;
-    final canAddComputer =
-        widget.managementController != null || widget.onAddComputer != null;
     return RefreshIndicator(
       color: colorScheme.primary,
       onRefresh: widget.controller.pullRefresh,
@@ -387,41 +410,38 @@ class _RoomPageState extends State<RoomPage> {
               onTap: () => _openActiveInvite(activeInvite),
             ),
           ],
-          const SizedBox(height: TunnSpace.xl),
-          if (canAddComputer)
-            TunnSectionHeader(
-              label: const TunnSectionLabel('Nodes'),
-              action: TextButton.icon(
-                key: const ValueKey('room-add-node-button'),
-                onPressed: _openAddComputer,
-                style: TextButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: TunnSpace.sm),
-                  minimumSize: const Size(0, 24),
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  visualDensity: VisualDensity.compact,
-                ),
-                icon: const Icon(Icons.add_rounded, size: 16),
-                label: const Text('Add'),
-              ),
-            )
-          else
-            const TunnSectionLabel('Nodes'),
-          const SizedBox(height: TunnSpace.md),
-          if (room.nodes.isEmpty)
-            _EmptyNodes(onAddComputer: canAddComputer ? _openAddComputer : null)
-          else
-            for (final node in room.nodes) ...[
-              _nodeCard(node),
-              const SizedBox(height: 8),
-            ],
-          if (visibleAgents.isNotEmpty) ...[
-            const SizedBox(height: TunnSpace.lg),
-            const TunnSectionLabel('Agents'),
-            const SizedBox(height: TunnSpace.md),
-            for (final entry in visibleAgents) ...[
-              _agentRow(entry: entry, now: now),
-              const SizedBox(height: 8),
-            ],
+          const SizedBox(height: TunnSpace.lg),
+          _RoomSectionBar(
+            selected: _effectiveSection,
+            nodeCount: room.nodes.length,
+            agentCount: visibleAgents.length,
+            webTabCount: widget.activeWebTabCount,
+            urgentAgentDotColor: _urgentAgentDotColor(
+              visibleAgents,
+              widget.palette,
+              theme.brightness,
+            ),
+            onSelected: _selectSection,
+          ),
+          const SizedBox(height: TunnSpace.lg),
+          if (_effectiveSection == RoomSection.nodes) ...[
+            if (room.nodes.isEmpty)
+              const _EmptyNodes()
+            else
+              for (final node in room.nodes) ...[
+                _nodeCard(node),
+                const SizedBox(height: 8),
+              ],
+          ] else if (_effectiveSection == RoomSection.agents) ...[
+            if (visibleAgents.isEmpty)
+              const _EmptyAgents()
+            else
+              for (final entry in visibleAgents) ...[
+                _agentRow(entry: entry, now: now),
+                const SizedBox(height: 8),
+              ],
+          ] else if (widget.webSectionBuilder != null) ...[
+            widget.webSectionBuilder!(context),
           ],
           if (widget.controller.errorMessage != null) ...[
             const SizedBox(height: 12),
@@ -444,11 +464,164 @@ class _RoomPageState extends State<RoomPage> {
   }
 }
 
+Color? _urgentAgentDotColor(
+  List<_AgentEntry> agents,
+  AppPalette palette,
+  Brightness brightness,
+) {
+  AgentState? urgentState;
+  for (final entry in agents) {
+    final state = entry.agent.state;
+    if (state == AgentState.blocked) {
+      urgentState = AgentState.blocked;
+      break;
+    }
+    if (state == AgentState.error) {
+      urgentState = AgentState.error;
+    }
+  }
+  if (urgentState == null) return null;
+  return agentStatusColor(urgentState, palette, brightness);
+}
+
+class _RoomSectionBar extends StatelessWidget {
+  const _RoomSectionBar({
+    required this.selected,
+    required this.nodeCount,
+    required this.agentCount,
+    required this.webTabCount,
+    required this.urgentAgentDotColor,
+    required this.onSelected,
+  });
+
+  final RoomSection selected;
+  final int nodeCount;
+  final int agentCount;
+  final int webTabCount;
+  final Color? urgentAgentDotColor;
+  final ValueChanged<RoomSection> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Container(
+      key: const ValueKey('room-section-tabs'),
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: scheme.outlineVariant.withValues(alpha: 0.5),
+          width: 0.5,
+        ),
+      ),
+      child: Row(
+        children: [
+          _buildSegment(
+            context: context,
+            section: RoomSection.nodes,
+            label: 'Nodes',
+            count: nodeCount,
+            segmentKey: const ValueKey('room-section-nodes'),
+          ),
+          _buildSegment(
+            context: context,
+            section: RoomSection.agents,
+            label: 'Agents',
+            count: agentCount,
+            urgentDotColor: urgentAgentDotColor,
+            segmentKey: const ValueKey('room-section-agents'),
+          ),
+          _buildSegment(
+            context: context,
+            section: RoomSection.web,
+            label: 'Web',
+            count: webTabCount,
+            segmentKey: const ValueKey('room-section-web'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSegment({
+    required BuildContext context,
+    required RoomSection section,
+    required String label,
+    required int count,
+    required Key segmentKey,
+    Color? urgentDotColor,
+  }) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isSelected = selected == section;
+    final labelStyle = theme.textTheme.labelMedium?.copyWith(
+      color: isSelected ? scheme.onSurface : scheme.onSurfaceVariant,
+      fontWeight: isSelected ? FontWeight.w600 : FontWeight.w500,
+    );
+    final countStyle = theme.textTheme.labelSmall?.copyWith(
+      color: scheme.onSurfaceVariant.withValues(alpha: isSelected ? 0.85 : 0.72),
+      fontWeight: FontWeight.w500,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+    return Expanded(
+      child: Semantics(
+        button: true,
+        selected: isSelected,
+        child: Material(
+          color: isSelected ? scheme.surfaceContainerHighest : Colors.transparent,
+          borderRadius: BorderRadius.circular(7),
+          child: InkWell(
+            key: segmentKey,
+            borderRadius: BorderRadius.circular(7),
+            onTap: () => onSelected(section),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
+              child: Center(
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        label,
+                        maxLines: 1,
+                        softWrap: false,
+                        style: labelStyle,
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        '$count',
+                        maxLines: 1,
+                        softWrap: false,
+                        style: countStyle,
+                      ),
+                      if (urgentDotColor != null) ...[
+                        const SizedBox(width: 5),
+                        AgentStatusDot(
+                          key: const ValueKey(
+                            'room-section-agents-urgent-dot',
+                          ),
+                          color: urgentDotColor,
+                          size: 6,
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// The room's identity card: the room name, your identity in it, and a node
-/// count summary. Tapping it opens the Room info page, which holds the
-/// device-global NAT/edge reading — so mounting the room never runs a
-/// background STUN/relay probe, and the summary carries only the node counts
-/// the room page already holds (no NAT / relay / RTT text). The card is
+/// count summary. Tapping it opens the Members page. Mounting the room never
+/// runs a background STUN/relay probe, and the summary carries only the node
+/// counts the room page already holds (no NAT / relay / RTT text). The card is
 /// deliberately icon-less on the right: the summary line is the tap hint.
 class _RoomHeader extends StatelessWidget {
   const _RoomHeader({required this.room, required this.onTap});
@@ -748,28 +921,11 @@ class _ActiveInviteBanner extends StatelessWidget {
 }
 
 class _EmptyNodes extends StatelessWidget {
-  const _EmptyNodes({this.onAddComputer});
-
-  final VoidCallback? onAddComputer;
+  const _EmptyNodes();
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final addComputer = onAddComputer;
-    if (addComputer == null) {
-      return Card(
-        elevation: 0,
-        color: theme.colorScheme.surfaceContainerHighest,
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Text(
-            'No nodes yet. On the machine you want to reach, run '
-            '`ssh tunn.sh connect | sh`.',
-            style: theme.textTheme.bodyMedium?.copyWith(height: 1.35),
-          ),
-        ),
-      );
-    }
     return Card(
       key: const ValueKey('room-empty-nodes-card'),
       elevation: 0,
@@ -787,19 +943,48 @@ class _EmptyNodes extends StatelessWidget {
             ),
             const SizedBox(height: TunnSpace.xs),
             Text(
-              'Generate a one-time command to connect a workstation or server '
-              'to this room.',
+              'Add a computer from Members, or run `ssh tunn.sh connect | sh` '
+              'on the machine you want to reach.',
               style: theme.textTheme.bodyMedium?.copyWith(
                 color: theme.colorScheme.onSurfaceVariant,
                 height: 1.35,
               ),
             ),
-            const SizedBox(height: TunnSpace.md),
-            FilledButton.icon(
-              key: const ValueKey('room-empty-add-computer'),
-              onPressed: addComputer,
-              icon: const Icon(Icons.add_rounded, size: 18),
-              label: const Text('Add a computer'),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _EmptyAgents extends StatelessWidget {
+  const _EmptyAgents();
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Card(
+      key: const ValueKey('room-empty-agents-card'),
+      elevation: 0,
+      color: theme.colorScheme.surfaceContainerHighest,
+      child: Padding(
+        padding: const EdgeInsets.all(TunnSpace.lg),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              'No active agents',
+              style: theme.textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: TunnSpace.xs),
+            Text(
+              'Agents running in your node terminals will appear here.',
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+                height: 1.35,
+              ),
             ),
           ],
         ),

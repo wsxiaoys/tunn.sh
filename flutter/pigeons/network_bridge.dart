@@ -77,5 +77,7 @@ class BridgeNetworkInterfacesSnapshot {
 abstract class TunnNetworkEventApi {
   BridgeNetworkPathSnapshot networkPathEvents();
 
+  /// Android-only interface snapshot stream (used on Android 11+ where SELinux
+  /// blocks Go's `net.Interfaces()`). Dart gates subscriptions to Android.
   BridgeNetworkInterfacesSnapshot networkInterfacesEvents();
 }

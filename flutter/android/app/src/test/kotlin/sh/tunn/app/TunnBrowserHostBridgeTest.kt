@@ -8,6 +8,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import org.mockito.Mockito.mock
@@ -25,6 +27,7 @@ class TunnBrowserHostBridgeTest {
         override val currentProgress: Double = 1.0
         var reloadRequests: Int = 0
         val requestedUrls = mutableListOf<String>()
+        val updatedProxies = mutableListOf<BridgeBrowserProxyConfig>()
 
         override fun requestLoadUrl(url: String) {
             requestedUrls.add(url)
@@ -37,6 +40,7 @@ class TunnBrowserHostBridgeTest {
         override fun stopRefreshing() = Unit
         override fun applyPageZoom(zoom: Double) = Unit
         override fun updateProxyConfig(proxy: BridgeBrowserProxyConfig, onDone: () -> Unit) {
+            updatedProxies.add(proxy)
             onDone()
         }
     }
@@ -166,5 +170,88 @@ class TunnBrowserHostBridgeTest {
         target.isDisposed = true
         bridge.loadUrl("")
         assertEquals(2, target.requestedUrls.size)
+    }
+
+    @Test
+    fun updateProxyTrimsHostAllowsClearSentinelAndRejectsBadProxy() = runBlocking {
+        val target = FakeBridgeTarget()
+        val bridge = TunnBrowserHostBridge(
+            messenger = mock(BinaryMessenger::class.java),
+            viewId = 4,
+            mainHandler = mock(Handler::class.java),
+            target = target,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+
+        val invalid = listOf(
+            BridgeBrowserProxyConfig(host = "", port = 1080L),
+            BridgeBrowserProxyConfig(host = "   ", port = 8080L),
+            BridgeBrowserProxyConfig(host = "127.0.0.1", port = 0L),
+            BridgeBrowserProxyConfig(host = "127.0.0.1", port = -1L),
+            BridgeBrowserProxyConfig(host = "127.0.0.1", port = 65536L),
+            BridgeBrowserProxyConfig(host = "127.0.0.1 bad", port = 1080L),
+        )
+        for (bad in invalid) {
+            try {
+                bridge.updateProxy(bad)
+                fail("expected BrowserBridgeError(bad-proxy) for $bad")
+            } catch (e: BrowserBridgeError) {
+                assertEquals("bad-proxy", e.code)
+            }
+        }
+        assertTrue(target.updatedProxies.isEmpty())
+
+        // Valid proxy trims host.
+        bridge.updateProxy(BridgeBrowserProxyConfig(host = "  127.0.0.1  ", port = 1080L))
+        // Explicit clear-proxy sentinel ("", 0) succeeds.
+        bridge.updateProxy(BridgeBrowserProxyConfig(host = "", port = 0L))
+        assertEquals(
+            listOf(
+                BridgeBrowserProxyConfig(host = "127.0.0.1", port = 1080L),
+                BridgeBrowserProxyConfig(host = "", port = 0L),
+            ),
+            target.updatedProxies,
+        )
+    }
+
+    @Test
+    fun clearSiteDataAwaitsRemoveAllCookiesBeforeFlushStorageAndCache() = runBlocking {
+        val wv = mock(WebView::class.java)
+        val target = FakeBridgeTarget(currentWebView = wv)
+        val steps = mutableListOf<String>()
+        var cookieCallback: ((Boolean) -> Unit)? = null
+
+        val bridge = TunnBrowserHostBridge(
+            messenger = mock(BinaryMessenger::class.java),
+            viewId = 5,
+            mainHandler = mock(Handler::class.java),
+            target = target,
+            mainDispatcher = Dispatchers.Unconfined,
+            removeAllCookies = { cb ->
+                steps.add("removeAllCookies")
+                cookieCallback = cb
+            },
+            flushCookies = { steps.add("flushCookies") },
+            deleteWebStorage = { steps.add("deleteWebStorage") },
+        )
+
+        val clearJob = async(start = CoroutineStart.UNDISPATCHED) {
+            bridge.clearSiteData()
+        }
+
+        // Must still be suspended awaiting removeAllCookies completion.
+        assertFalse(clearJob.isCompleted)
+        assertEquals(listOf("removeAllCookies"), steps)
+        verify(wv, never()).clearCache(true)
+
+        // Complete removeAllCookies callback -> coroutine resumes and finishes remaining cleanup.
+        cookieCallback!!.invoke(true)
+        clearJob.await()
+
+        assertEquals(
+            listOf("removeAllCookies", "flushCookies", "deleteWebStorage"),
+            steps,
+        )
+        verify(wv, times(1)).clearCache(true)
     }
 }

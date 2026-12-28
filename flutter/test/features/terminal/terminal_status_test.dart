@@ -4,6 +4,7 @@ import 'package:fake_async/fake_async.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
@@ -86,6 +87,57 @@ void main() {
         }
       });
     });
+
+    test(
+      'disposes branch resolver so in-flight git resolution completing after dispose is ignored',
+      () {
+        fakeAsync((async) {
+          final branchCompleter = Completer<ExecOutput>();
+          final shortHeadCalls = <String>[];
+          final session = _FakeAuxSession(
+            onExec: (cmd) {
+              if (cmd.contains('rev-parse --abbrev-ref HEAD')) {
+                return branchCompleter.future;
+              }
+              if (cmd.contains('rev-parse --short HEAD')) {
+                shortHeadCalls.add(cmd);
+              }
+              return Future.value(
+                const ExecOutput(stdout: '', stderr: '', exitCode: 1),
+              );
+            },
+          )..cwdValue = '/repo';
+          final controller = _controllerFor(session);
+          var notificationsAfterDispose = 0;
+          var disposed = false;
+          controller.addListener(() {
+            if (disposed) {
+              notificationsAfterDispose += 1;
+            }
+          });
+
+          unawaited(controller.connect());
+          async.flushMicrotasks();
+          expect(controller.gitBranch, isNull);
+
+          disposed = true;
+          controller.dispose();
+          async.flushMicrotasks();
+
+          // Completing the in-flight rev-parse after dispose must neither
+          // mutate gitBranch, notify listeners, nor trigger detached-HEAD
+          // follow-up execs.
+          branchCompleter.complete(
+            const ExecOutput(stdout: 'HEAD\n', stderr: '', exitCode: 0),
+          );
+          async.flushMicrotasks();
+
+          expect(controller.gitBranch, isNull);
+          expect(notificationsAfterDispose, 0);
+          expect(shortHeadCalls, isEmpty);
+        });
+      },
+    );
 
     test('polls node stats', () {
       fakeAsync((async) {
@@ -739,7 +791,7 @@ T _resolve<T>(FakeAsync async, Future<T> future) {
 }
 
 class _FakeAuxSession extends ControllableAuxSession {
-  _FakeAuxSession()
+  _FakeAuxSession({super.onExec})
     : super(
         defaultExecOutput: const ExecOutput(
           stdout: '',
@@ -778,6 +830,7 @@ class _FakeAuxSession extends ControllableAuxSession {
     String? cwd,
     String? harness,
     String? prompt,
+    String? workspace,
   }) async {
     tabCalls.add((action, id, cwd, harness));
     if (refuseTabs) {

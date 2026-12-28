@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"tunn.sh/e2e/sim/simutil"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/x/testing/natlab"
 )
@@ -23,11 +24,14 @@ func TestExitSimDirectDegradeHotSwapAndRecover(t *testing.T) {
 	t.Parallel()
 	opts := defaultSimOptions(101)
 	sim := newExitSim(t, opts)
-	sim.amp2.enabled.Store(false) // deterministic AMP-1 target
+	sim.amp2.Enabled.Store(false) // deterministic AMP-1 target
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
+	// Temporarily disable AMP-1 during initial Select so -race CPU contention
+	// cannot race past WanWindow before the direct-wan steps.
+	sim.amp1.Enabled.Store(false)
 	node := exit.ExitNode{Name: "exit-a"}
 	st, err := sim.client.Select(ctx, node)
 	if err != nil {
@@ -36,6 +40,7 @@ func TestExitSimDirectDegradeHotSwapAndRecover(t *testing.T) {
 	if st != exit.StatusDirectWAN {
 		t.Fatalf("initial status = %q, want %q", st, exit.StatusDirectWAN)
 	}
+	sim.amp1.Enabled.Store(true)
 	if err := sim.echoTCP(ctx, "direct-before"); err != nil {
 		t.Fatalf("initial echoTCP: %v", err)
 	}
@@ -65,7 +70,7 @@ func TestExitSimDirectDegradeHotSwapAndRecover(t *testing.T) {
 	stopPump := sim.startTrafficPumper(ctx)
 	defer stopPump()
 
-	waitUntil(t, 8*time.Second, "hot-swap from direct-wan to peer-relay (AMP-1)", func() bool {
+	simutil.WaitUntil(t, 8*time.Second, "hot-swap from direct-wan to peer-relay (AMP-1)", func() bool {
 		return sim.client.Status() == exit.StatusPeerRelay
 	})
 
@@ -87,16 +92,16 @@ func TestExitSimDirectDegradeHotSwapAndRecover(t *testing.T) {
 	if err := sim.echoUDP(ctx, "via-amp1-udp"); err != nil {
 		t.Fatalf("echoUDP via AMP-1: %v", err)
 	}
-	amp1Stats := sim.wan.StatsTo(sim.amp1.ep.PublicAddr())
+	amp1Stats := sim.wan.StatsTo(sim.amp1.EP.PublicAddr())
 	if amp1Stats.DeliveredPackets == 0 {
-		t.Fatalf("expected packets delivered to AMP-1 (%v), got %+v", sim.amp1.ep.PublicAddr(), amp1Stats)
+		t.Fatalf("expected packets delivered to AMP-1 (%v), got %+v", sim.amp1.EP.PublicAddr(), amp1Stats)
 	}
 
 	// Recover direct link to low RTT (20ms) and verify upgrade back to direct-wan.
 	sim.SetDirectImpairment(sim.exitA, natlab.Impairment{
 		Latency: 10 * time.Millisecond,
 	})
-	waitUntil(t, 8*time.Second, "upgrade back to direct-wan after recovery", func() bool {
+	simutil.WaitUntil(t, 8*time.Second, "upgrade back to direct-wan after recovery", func() bool {
 		return sim.client.Status() == exit.StatusDirectWAN
 	})
 
@@ -114,10 +119,10 @@ func TestExitSimDirectDegradeHotSwapAndRecover(t *testing.T) {
 	if err := sim.echoTCP(ctx, "direct-recovered"); err != nil {
 		t.Fatalf("echoTCP after direct recovery: %v", err)
 	}
-	if st := sim.wan.StatsTo(sim.exitA.ep.PublicAddr()); st.DeliveredPackets == 0 {
+	if st := sim.wan.StatsTo(sim.exitA.EP.PublicAddr()); st.DeliveredPackets == 0 {
 		t.Fatalf("expected direct traffic to exit-a after recovery, got %+v", st)
 	}
-	if st := sim.wan.StatsTo(sim.amp1.ep.PublicAddr()); st.DeliveredPackets != 0 {
+	if st := sim.wan.StatsTo(sim.amp1.EP.PublicAddr()); st.DeliveredPackets != 0 {
 		t.Fatalf("expected zero AMP-1 traffic after direct recovery, got %+v", st)
 	}
 }
@@ -139,7 +144,7 @@ func TestExitSimAMPLateralSwitchAndExclude(t *testing.T) {
 	// Make direct unavailable so initial Select lands on AMP-1; keep AMP-2
 	// disabled during initial Select so AMP-1 is chosen deterministically.
 	sim.SetDirectImpairment(sim.exitA, natlab.Impairment{LossRate: 1.0})
-	sim.amp2.enabled.Store(false)
+	sim.amp2.Enabled.Store(false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -154,12 +159,12 @@ func TestExitSimAMPLateralSwitchAndExclude(t *testing.T) {
 	if err := sim.echoTCP(ctx, "on-amp1"); err != nil {
 		t.Fatalf("echoTCP on AMP-1: %v", err)
 	}
-	if sim.wan.StatsTo(sim.amp1.ep.PublicAddr()).DeliveredPackets == 0 {
+	if sim.wan.StatsTo(sim.amp1.EP.PublicAddr()).DeliveredPackets == 0 {
 		t.Fatalf("expected traffic on AMP-1")
 	}
 
 	// Enable AMP-2 as a healthy alternative and severely degrade AMP-1.
-	sim.amp2.enabled.Store(true)
+	sim.amp2.Enabled.Store(true)
 	sim.SetAMPImpairment(sim.amp1, natlab.Impairment{
 		Latency:  150 * time.Millisecond,
 		LossRate: 0.45,
@@ -168,9 +173,9 @@ func TestExitSimAMPLateralSwitchAndExclude(t *testing.T) {
 	stopPump := sim.startTrafficPumper(ctx)
 	defer stopPump()
 
-	waitUntil(t, 10*time.Second, "AMP-1 marked degraded and lateral switch to AMP-2", func() bool {
+	simutil.WaitUntil(t, 10*time.Second, "AMP-1 marked degraded and lateral switch to AMP-2", func() bool {
 		return slices.Contains(sim.getDegradedRelays(), "amp-1") &&
-			sim.client.RemoteIP() == sim.amp2.ep.PublicAddr().Addr()
+			sim.client.RemoteIP() == sim.amp2.EP.PublicAddr().Addr()
 	})
 
 	// Verify control-plane Relay() received "amp-1" in Exclude and offered "amp-2".
@@ -186,11 +191,21 @@ func TestExitSimAMPLateralSwitchAndExclude(t *testing.T) {
 		t.Fatalf("expected Relay() call excluding amp-1 and offering amp-2; calls=%+v", calls)
 	}
 
-	// Confirm traffic now flows over AMP-2 (and not AMP-1). Wait briefly for
-	// any delayed in-flight CONNECTION_CLOSE packets (150ms latency) on the
-	// retiring AMP-1 leg to drain before resetting WAN stats.
+	// Confirm traffic now flows over AMP-2 (and not AMP-1). Poll until
+	// delayed in-flight CONNECTION_CLOSE packets (150ms latency) on the
+	// retiring AMP-1 leg stop arriving for a quiet window before resetting stats.
 	stopPump()
-	time.Sleep(220 * time.Millisecond)
+	lastAmp1Pkts := sim.clientStatsTo(sim.amp1.EP.PublicAddr()).DeliveredPackets
+	quietSince := time.Now()
+	simutil.WaitUntil(t, 3*time.Second, "retiring AMP-1 in-flight packets to drain", func() bool {
+		cur := sim.clientStatsTo(sim.amp1.EP.PublicAddr()).DeliveredPackets
+		if cur != lastAmp1Pkts {
+			lastAmp1Pkts = cur
+			quietSince = time.Now()
+			return false
+		}
+		return time.Since(quietSince) >= 250*time.Millisecond
+	})
 	sim.wan.ResetStats()
 	if err := sim.echoTCP(ctx, "on-amp2-tcp"); err != nil {
 		t.Fatalf("echoTCP on AMP-2: %v", err)
@@ -198,10 +213,10 @@ func TestExitSimAMPLateralSwitchAndExclude(t *testing.T) {
 	if err := sim.echoUDP(ctx, "on-amp2-udp"); err != nil {
 		t.Fatalf("echoUDP on AMP-2: %v", err)
 	}
-	if got := sim.clientStatsTo(sim.amp2.ep.PublicAddr()); got.DeliveredPackets == 0 {
+	if got := sim.clientStatsTo(sim.amp2.EP.PublicAddr()); got.DeliveredPackets == 0 {
 		t.Fatalf("expected client traffic delivered to AMP-2, got %+v", got)
 	}
-	if got := sim.clientStatsTo(sim.amp1.ep.PublicAddr()); got.DeliveredPackets != 0 {
+	if got := sim.clientStatsTo(sim.amp1.EP.PublicAddr()); got.DeliveredPackets != 0 {
 		t.Fatalf("expected zero client traffic to excluded AMP-1, got %+v", got)
 	}
 
@@ -214,7 +229,7 @@ func TestExitSimAMPLateralSwitchAndExclude(t *testing.T) {
 	stopPump2 := sim.startTrafficPumper(ctx)
 	defer stopPump2()
 
-	waitUntil(t, 8*time.Second, "AMP-2 marked degraded", func() bool {
+	simutil.WaitUntil(t, 8*time.Second, "AMP-2 marked degraded", func() bool {
 		return slices.Contains(sim.getDegradedRelays(), "amp-2")
 	})
 
@@ -245,14 +260,14 @@ func TestExitSimPortHopAndExhaustionFailover(t *testing.T) {
 	sim := newExitSim(t, opts)
 	// Disable AMPs so failover deterministically proves DegradedIPTracker
 	// skips the primary direct IP and selects exit-a's alternate direct IP.
-	sim.amp1.enabled.Store(false)
-	sim.amp2.enabled.Store(false)
+	sim.amp1.Enabled.Store(false)
+	sim.amp2.Enabled.Store(false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 
 	// Temporarily blackhole altEP during initial Select so the primary IP is chosen.
-	sim.exitA.altEP.Blackhole(true)
+	sim.exitA.AltEP.Blackhole(true)
 	st, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a"})
 	if err != nil {
 		t.Fatalf("Select(exit-a): %v", err)
@@ -260,18 +275,18 @@ func TestExitSimPortHopAndExhaustionFailover(t *testing.T) {
 	if st != exit.StatusDirectWAN {
 		t.Fatalf("initial status = %q, want %q", st, exit.StatusDirectWAN)
 	}
-	primaryIP := sim.exitA.ep.PublicAddr().Addr()
-	altIP := sim.exitA.altEP.PublicAddr().Addr()
+	primaryIP := sim.exitA.EP.PublicAddr().Addr()
+	altIP := sim.exitA.AltEP.PublicAddr().Addr()
 	if got := sim.client.RemoteIP(); got != primaryIP {
 		t.Fatalf("initial RemoteIP = %v, want primary %v", got, primaryIP)
 	}
-	sim.exitA.altEP.Blackhole(false)
+	sim.exitA.AltEP.Blackhole(false)
 
 	if err := sim.echoTCP(ctx, "before-porthop"); err != nil {
 		t.Fatalf("echoTCP before port-hop: %v", err)
 	}
 
-	origSources := sim.wan.SourcesTo(sim.exitA.ep.PublicAddr())
+	origSources := sim.wan.SourcesTo(sim.exitA.EP.PublicAddr())
 	if len(origSources) == 0 {
 		t.Fatalf("expected at least one client source recorded on exit-a")
 	}
@@ -287,13 +302,13 @@ func TestExitSimPortHopAndExhaustionFailover(t *testing.T) {
 	stopPump := sim.startTrafficPumper(ctx)
 	defer stopPump()
 
-	waitUntil(t, 10*time.Second, "port-hop recovery onto fresh source port", func() bool {
+	simutil.WaitUntil(t, 10*time.Second, "port-hop recovery onto fresh source port", func() bool {
 		hopped, _ := sim.getPortHopStats()
 		return hopped >= 1
 	})
 
 	// Verify natlab observed delivered traffic on a brand-new client source port.
-	newSources := sim.wan.SourcesTo(sim.exitA.ep.PublicAddr())
+	newSources := sim.wan.SourcesTo(sim.exitA.EP.PublicAddr())
 	foundNewSource := false
 	for _, src := range newSources {
 		if !slices.Contains(origSources, src) {
@@ -316,12 +331,12 @@ func TestExitSimPortHopAndExhaustionFailover(t *testing.T) {
 		Latency:  220 * time.Millisecond,
 		LossRate: 0.45,
 	})
-	sim.exitA.ep.SetImpairment(natlab.Impairment{
+	sim.exitA.EP.SetImpairment(natlab.Impairment{
 		Latency:  220 * time.Millisecond,
 		LossRate: 0.45,
 	})
 
-	waitUntil(t, 10*time.Second, "port-hop exhaustion and proactive eviction", func() bool {
+	simutil.WaitUntil(t, 10*time.Second, "port-hop exhaustion and proactive eviction", func() bool {
 		_, exhausted := sim.getPortHopStats()
 		return exhausted >= 1 && sim.client.Status() == exit.StatusIdle
 	})
@@ -348,14 +363,14 @@ func TestExitSimBypassIPContract(t *testing.T) {
 	t.Parallel()
 	opts := defaultSimOptions(404)
 	sim := newExitSim(t, opts)
-	sim.amp2.enabled.Store(false) // start with AMP-1 only for deterministic direct -> AMP-1
+	sim.amp2.Enabled.Store(false) // start with AMP-1 only for deterministic direct -> AMP-1
 
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 
-	directIP := sim.exitA.ep.PublicAddr().Addr()
-	amp1IP := sim.amp1.ep.PublicAddr().Addr()
-	amp2IP := sim.amp2.ep.PublicAddr().Addr()
+	directIP := sim.exitA.EP.PublicAddr().Addr()
+	amp1IP := sim.amp1.EP.PublicAddr().Addr()
+	amp2IP := sim.amp2.EP.PublicAddr().Addr()
 
 	assertNoDirectBypass := func(stage string) {
 		t.Helper()
@@ -365,11 +380,14 @@ func TestExitSimBypassIPContract(t *testing.T) {
 		}
 	}
 
-	// 1. Direct.
+	// 1. Direct (temporarily disable AMP-1 so -race CPU contention cannot
+	// race past WanWindow before the direct test steps).
+	sim.amp1.Enabled.Store(false)
 	st, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a"})
 	if err != nil || st != exit.StatusDirectWAN {
 		t.Fatalf("Select direct: status=%q err=%v", st, err)
 	}
+	sim.amp1.Enabled.Store(true)
 	assertNoDirectBypass("direct")
 
 	// 2. Direct -> AMP-1.
@@ -380,7 +398,7 @@ func TestExitSimBypassIPContract(t *testing.T) {
 	stopPump := sim.startTrafficPumper(ctx)
 	defer stopPump()
 
-	waitUntil(t, 8*time.Second, "transition direct -> AMP-1", func() bool {
+	simutil.WaitUntil(t, 8*time.Second, "transition direct -> AMP-1", func() bool {
 		return sim.client.Status() == exit.StatusPeerRelay && sim.client.RemoteIP() == amp1IP
 	})
 	assertNoDirectBypass("after direct -> AMP-1")
@@ -390,13 +408,13 @@ func TestExitSimBypassIPContract(t *testing.T) {
 
 	// 3. AMP-1 -> AMP-2 (keep direct blocked so it moves laterally to AMP-2).
 	sim.SetDirectImpairment(sim.exitA, natlab.Impairment{LossRate: 1.0})
-	sim.amp2.enabled.Store(true)
+	sim.amp2.Enabled.Store(true)
 	sim.SetAMPImpairment(sim.amp1, natlab.Impairment{
 		Latency:  150 * time.Millisecond,
 		LossRate: 0.45,
 	})
 
-	waitUntil(t, 10*time.Second, "transition AMP-1 -> AMP-2", func() bool {
+	simutil.WaitUntil(t, 10*time.Second, "transition AMP-1 -> AMP-2", func() bool {
 		return sim.client.Status() == exit.StatusPeerRelay && sim.client.RemoteIP() == amp2IP
 	})
 	assertNoDirectBypass("after AMP-1 -> AMP-2")
@@ -406,7 +424,7 @@ func TestExitSimBypassIPContract(t *testing.T) {
 
 	// 4. AMP-2 -> Direct.
 	sim.SetDirectImpairment(sim.exitA, natlab.Impairment{Latency: 10 * time.Millisecond})
-	waitUntil(t, 8*time.Second, "transition AMP-2 -> direct", func() bool {
+	simutil.WaitUntil(t, 8*time.Second, "transition AMP-2 -> direct", func() bool {
 		return sim.client.Status() == exit.StatusDirectWAN && sim.client.RemoteIP() == directIP
 	})
 	assertNoDirectBypass("after AMP-2 -> direct")

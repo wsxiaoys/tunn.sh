@@ -31,13 +31,6 @@ type setupContext struct {
 	Room  string
 }
 
-// Test seams for runInstall and runConnect.
-var (
-	chooseSetup = ChooseSetup
-	fetchRoom   = fetchRoomID
-	warmSignal  = cli.WarmSignal
-)
-
 // runInstall implements `tunn install [--relay <host[:port]>]`: asks the user
 // what tunn.sh should set up on this machine (SSH config, coding agent skill,
 // auto-update), saves their choices to <DataDir>/prefs.json, applies or
@@ -58,7 +51,7 @@ func runInstall(args []string, stderr io.Writer) int {
 	dataDir := env.DataDir()
 	initial, _ := prefs.Load(dataDir)
 	applySSH443Env(&initial)
-	chosen, _, cancelled, err := chooseSetup(initial, setupContext{Relay: host, Port: port})
+	chosen, _, cancelled, err := appDeps.ChooseSetup(initial, setupContext{Relay: host, Port: port})
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh:", err)
 		return exitErr
@@ -68,7 +61,13 @@ func runInstall(args []string, stderr io.Writer) int {
 		return exitErr
 	}
 
-	if err := prefs.Save(dataDir, chosen); err != nil {
+	if _, err := prefs.Update(dataDir, func(cur *prefs.Prefs) error {
+		cur.SSHConfig = chosen.SSHConfig
+		cur.Skill = chosen.Skill
+		cur.AutoUpdate = chosen.AutoUpdate
+		cur.SSH443 = chosen.SSH443
+		return nil
+	}); err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: prefs:", err)
 		return exitErr
 	}
@@ -109,7 +108,7 @@ func runInstall(args []string, stderr io.Writer) int {
 			sshCmd = []string{"ssh"}
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		room, err := fetchRoom(ctx, sshCmd, *relay)
+		room, err := appDeps.FetchRoom(ctx, sshCmd, *relay)
 		cancel()
 		if err != nil {
 			fmt.Fprintf(stderr, "tunn.sh: warning: could not fetch agent skill: %v\n", err)
@@ -140,10 +139,10 @@ func runInstall(args []string, stderr io.Writer) int {
 		}
 	}
 
-	_ = warmSignal(context.Background(), *relay)
+	_ = appDeps.WarmSignal(context.Background(), *relay)
 
 	binStatus := binPath
-	if runtime.GOOS == "windows" {
+	if appDeps.GOOS == "windows" {
 		binStatus += " (added to User PATH)"
 	} else if _, err := os.Lstat(filepath.Join(home, ".local", "bin", "tunn")); err == nil {
 		binStatus += " (linked ~/.local/bin/tunn)"
@@ -189,16 +188,8 @@ func splitRelayHostPort(relay string) (host, port string) {
 }
 
 func fetchRoomID(ctx context.Context, sshCmd []string, relay string) (string, error) {
-	host, port := splitRelayHostPort(relay)
-	args := []string{
-		"-T",
-		"-o", "ConnectTimeout=5",
-		"-o", "BatchMode=yes",
-	}
-	if port != "" && port != "22" {
-		args = append(args, "-p", port)
-	}
-	args = append(args, host, "sync", runtime.GOOS+"/"+runtime.GOARCH)
+	host, _ := splitRelayHostPort(relay)
+	args := append(cli.ControlMasterArgsFor(appDeps.GOOS, relay), host, "sync", runtime.GOOS+"/"+runtime.GOARCH)
 
 	cmd := exec.CommandContext(ctx, sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)
 	cmd.Env = env.SubprocessEnv()

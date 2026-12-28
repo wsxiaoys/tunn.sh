@@ -129,8 +129,6 @@ func (m Model) mainView() string {
 		body = m.helpView(W)
 	case m.mode == modeForm:
 		body = m.formView(W)
-	case m.mode == modeNote:
-		body = m.noteView(W)
 	case m.mode == modePair:
 		body = m.pairView(W)
 	case m.mode == modeAddDevice:
@@ -278,9 +276,6 @@ func (m Model) footer(W int) string {
 		if len(m.fields()) > 1 {
 			hints = append(hints, key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "next")))
 		}
-		if m.focus == fieldNote {
-			hints = append(hints, key.NewBinding(key.WithKeys("space"), key.WithHelp("space", "edit")))
-		}
 		if m.focus == fieldRestricted {
 			hints = append(hints, key.NewBinding(key.WithKeys("space"), key.WithHelp("space", "toggle")))
 		}
@@ -288,15 +283,6 @@ func (m Model) footer(W int) string {
 			hints = append(hints, key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "done")))
 		} else {
 			hints = append(hints, key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "save")), k.Back)
-		}
-	case modeNote:
-		enterDesc := "done"
-		if m.editing != "" {
-			enterDesc = "save"
-		}
-		hints = []key.Binding{
-			key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", enterDesc)),
-			key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "cancel")),
 		}
 	case modeClosed, modeConfirmClose, modeConfirmRevoke:
 		hints = nil

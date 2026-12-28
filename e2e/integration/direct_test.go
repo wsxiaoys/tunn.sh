@@ -89,9 +89,11 @@ const (
 	meshSweepBudget = 10 * time.Second
 )
 
-// meshTempDir is the direct-mesh tests' temp tree. It is t.TempDir() plus a
-// teardown guard: the cleanup below is registered AFTER t.TempDir()'s own, so
-// by LIFO it runs immediately BEFORE testing's TempDir cleanup.
+// meshTempDir is the direct-mesh tests' temp tree. It is shortTempDir(t, 32)
+// (so `<dir>/state-node/daemon.sock`, 23 bytes under dir, stays inside macOS's
+// 104-byte sun_path limit) plus a teardown guard: the cleanup below is
+// registered AFTER shortTempDir's cleanups, so by LIFO it runs immediately
+// BEFORE testing's TempDir / short-dir RemoveAll cleanup.
 //
 // testing's cleanup calls os.RemoveAll and reports an error if the tree is
 // still non-empty when it walks it. The mesh's tree is written not only by the
@@ -106,7 +108,7 @@ const (
 // gone, instead of racing testing's cleanup with those writers.
 func meshTempDir(t *testing.T) string {
 	t.Helper()
-	dir := t.TempDir()
+	dir := shortTempDir(t, 32)
 	t.Cleanup(func() { sweepMeshDir(dir) })
 	return dir
 }

@@ -3,6 +3,7 @@ import 'dart:ffi';
 import 'dart:isolate';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -14,6 +15,7 @@ import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/data/dart_ssh_terminal_repository.dart';
+import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_overlay_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
@@ -686,6 +688,557 @@ void main() {
       expect(find.text('RoomRoot'), findsNothing);
     },
   );
+
+  group('Foreground 8s resume hard fallback & manual resetRelay', () {
+    test(
+      'foreground linkDown recovering before default 8s hard timeout does not tear down or call resetRelay',
+      () {
+        fakeAsync((async) {
+          final route = ValueNotifier<TunnelRoute?>(
+            const TunnelRoute(kind: routeKind, rtt: rtt, link: TunnelLink.up),
+          );
+          final sessions = <FakeTerminalSession>[];
+          final events = <TerminalEvent>[];
+          var relayResets = 0;
+
+          final repo = FakeTerminalRepository.counting((_) {
+            final s = FakeTerminalSession(tunnelRoute: route);
+            sessions.add(s);
+            return s;
+          });
+          final controller = TerminalSessionController(
+            host: buildHost('recover-before-8s'),
+            repository: repo,
+            resetRelay: () async => relayResets += 1,
+            eventSink: events.add,
+          );
+          try {
+            expect(
+              controller.linkResumeHardTimeout,
+              const Duration(seconds: 8),
+            );
+            unawaited(controller.connect());
+            async.flushMicrotasks();
+            expect(controller.status, TerminalConnectionStatus.connected);
+
+            // Drop link and emit intermediate reconnect progress updates.
+            route.value = const TunnelRoute(
+              kind: routeKind,
+              rtt: rtt,
+              link: TunnelLink.down,
+              reconnect: TunnelReconnectInfo(phase: 'dial', attempt: 1),
+            );
+            async.elapse(const Duration(seconds: 4));
+            route.value = const TunnelRoute(
+              kind: routeKind,
+              rtt: rtt,
+              link: TunnelLink.down,
+              reconnect: TunnelReconnectInfo(phase: 'backoff', attempt: 2),
+            );
+            async.elapse(const Duration(milliseconds: 3900));
+
+            // Still under 8s total: no hard fallback yet.
+            expect(controller.status, TerminalConnectionStatus.connected);
+            expect(repo.connectCount, 1);
+            expect(sessions.single.closeCount, 0);
+            expect(relayResets, 0);
+
+            // Link returns before 8s: cancels hard-timeout countdown.
+            route.value = const TunnelRoute(
+              kind: routeKind,
+              rtt: rtt,
+              link: TunnelLink.up,
+            );
+            async.elapse(const Duration(seconds: 10));
+
+            expect(controller.status, TerminalConnectionStatus.connected);
+            expect(controller.linkReconnecting, isFalse);
+            expect(repo.connectCount, 1);
+            expect(sessions.single.closeCount, 0);
+            expect(relayResets, 0);
+            expect(
+              events.where((e) => e.kind == 'link_resume_timeout'),
+              isEmpty,
+            );
+          } finally {
+            controller.dispose();
+            route.dispose();
+          }
+        });
+      },
+    );
+
+    test(
+      'foreground linkDown exceeding 8s calls resetRelay, tears down wedged session, preserves lastKnownActiveTabId, and reconnects cleanly on success',
+      () async {
+        final fake = FakeAsync();
+        final firstRoute = ValueNotifier<TunnelRoute?>(
+          const TunnelRoute(kind: routeKind, rtt: rtt, link: TunnelLink.up),
+        );
+        final secondRoute = ValueNotifier<TunnelRoute?>(
+          const TunnelRoute(
+            kind: TunnelRouteKind.direct,
+            rtt: rtt,
+            link: TunnelLink.up,
+          ),
+        );
+        final firstSession = ControllableAuxSession(
+          route: firstRoute,
+          state: const TermState(
+            cwd: '/repo/work',
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'one'),
+              TerminalTab(id: 'tab2', title: 'two', active: true),
+            ],
+          ),
+        );
+        final secondSession = ControllableAuxSession(
+          route: secondRoute,
+          initialTabAccepted: true,
+          state: const TermState(
+            cwd: '/repo/work',
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'one'),
+              TerminalTab(id: 'tab2', title: 'two', active: true),
+            ],
+          ),
+        );
+        final events = <TerminalEvent>[];
+        var relayResets = 0;
+
+        final repo = FakeTerminalRepository.callback((host, initialTabId, i) {
+          return i == 0 ? firstSession : secondSession;
+        });
+        late final TerminalSessionController controller;
+        fake.run((_) {
+          controller = TerminalSessionController(
+            host: buildHost('hard-fallback-ok'),
+            repository: repo,
+            pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+              Duration(hours: 1),
+              cpuWarmupDelay: Duration(hours: 1),
+            ),
+            resetRelay: () async => relayResets += 1,
+            eventSink: events.add,
+          );
+          unawaited(controller.connect());
+        });
+        try {
+          await pumpFakeMicrotasks(fake);
+          expect(controller.status, TerminalConnectionStatus.connected);
+          expect(controller.activeTab?.id, 'tab2');
+
+          // Link detaches while foregrounded.
+          fake.run((async) {
+            firstRoute.value = const TunnelRoute(
+              kind: routeKind,
+              rtt: rtt,
+              link: TunnelLink.down,
+              reconnect: TunnelReconnectInfo(
+                phase: 'backoff',
+                attempt: 4,
+                lastError: 'dial timeout',
+              ),
+            );
+            // Intermediate diagnostic updates must NOT restart the 8s timer.
+            async.elapse(const Duration(seconds: 5));
+            firstRoute.value = const TunnelRoute(
+              kind: routeKind,
+              rtt: rtt,
+              link: TunnelLink.down,
+              reconnect: TunnelReconnectInfo(
+                phase: 'dial',
+                attempt: 5,
+                lastError: 'dial timeout',
+              ),
+            );
+            async.elapse(const Duration(seconds: 3));
+          });
+          await pumpFakeMicrotasks(fake);
+
+          final timeoutEvents = events
+              .where((e) => e.kind == 'link_resume_timeout')
+              .toList();
+          expect(timeoutEvents, hasLength(1));
+          expect(timeoutEvents.single.fields['timeout_ms'], 8000);
+          expect(timeoutEvents.single.fields['route'], routeKind);
+          expect(timeoutEvents.single.fields['phase'], 'dial');
+          expect(timeoutEvents.single.fields['attempt'], 5);
+          expect(timeoutEvents.single.fields['has_muxer'], isTrue);
+          expect(timeoutEvents.single.fields['is_active'], isTrue);
+
+          expect(relayResets, 1);
+          expect(firstSession.closeCount, 1);
+          expect(repo.connectCalls, hasLength(2));
+          expect(repo.connectCalls[1].initialTabId, 'tab2');
+          expect(controller.status, TerminalConnectionStatus.connected);
+          expect(controller.isReconnecting, isFalse);
+          expect(controller.linkReconnecting, isFalse);
+          expect(
+            resolveTerminalOverlayState(controller),
+            isA<TerminalOverlayLive>(),
+          );
+        } finally {
+          controller.dispose();
+          firstRoute.dispose();
+          secondRoute.dispose();
+        }
+      },
+    );
+
+    testWidgets(
+      'foreground linkDown exceeding 8s with failed fresh connect settles directly in failed with immediate Reconnect button and auto-dismisses TerminalRecoverySheet',
+      (tester) async {
+        final route = ValueNotifier<TunnelRoute?>(
+          const TunnelRoute(kind: routeKind, rtt: rtt, link: TunnelLink.up),
+        );
+        addTearDown(route.dispose);
+        final sessions = <FakeTerminalSession>[];
+        var failNextConnect = false;
+        var relayResets = 0;
+
+        final repo = FakeTerminalRepository.callback((host, initialTabId, i) {
+          if (failNextConnect) {
+            throw const AppFailure('Network unreachable');
+          }
+          final session = FakeTerminalSession(tunnelRoute: route);
+          sessions.add(session);
+          return session;
+        });
+        final workspace = TerminalWorkspaceController(
+          repo,
+          resetRelay: () async => relayResets += 1,
+        );
+        addTearDown(workspace.dispose);
+
+        final harness = await pumpTerminalPage(
+          tester,
+          workspace: workspace,
+          host: buildHost('hard-fallback-fail'),
+        );
+        final controller = harness.controller;
+        expect(controller.status, TerminalConnectionStatus.connected);
+        expect(repo.connectCalls, hasLength(1));
+
+        // Link drops in foreground -> wait 1.6s to open TerminalRecoverySheet.
+        route.value = const TunnelRoute(
+          kind: routeKind,
+          rtt: rtt,
+          link: TunnelLink.down,
+          reconnect: TunnelReconnectInfo(phase: 'dial', attempt: 2),
+        );
+        await tester.pump(const Duration(milliseconds: 1600));
+        expect(controller.linkReconnecting, isTrue);
+
+        await tester.tap(find.byType(TunnelRouteChip));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.byKey(terminalRecoverySheetKey), findsOneWidget);
+
+        // Fresh connect will fail (genuine offline / blackhole).
+        failNextConnect = true;
+
+        // Advance past remaining ~6.1s of the 8s foreground hard timeout.
+        await tester.pump(const Duration(milliseconds: 6200));
+        await tester.runAsync(pumpEventQueue);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        // Sheet auto-dismissed, wedged session torn down, relay reset once,
+        // single fresh connect failed -> settles directly in failed with
+        // isReconnecting == false and immediate Reconnect button.
+        expect(find.byKey(terminalRecoverySheetKey), findsNothing);
+        expect(sessions.single.closeCount, 1);
+        expect(relayResets, 1);
+        expect(repo.connectCalls, hasLength(2));
+        expect(controller.status, TerminalConnectionStatus.failed);
+        expect(controller.isReconnecting, isFalse);
+        expect(controller.linkReconnecting, isFalse);
+        expect(find.byType(TerminalDisconnectedOverlay), findsOneWidget);
+        expect(find.text("Couldn't connect"), findsOneWidget);
+        expect(find.widgetWithText(FilledButton, 'Reconnect'), findsOneWidget);
+
+        // No hidden exponential-backoff loop runs in the background.
+        await tester.pump(const Duration(seconds: 60));
+        expect(repo.connectCalls, hasLength(2));
+        expect(controller.status, TerminalConnectionStatus.failed);
+        expect(controller.isReconnecting, isFalse);
+
+        // Network returns and user taps Reconnect -> invokes resetRelay again
+        // and reconnects cleanly.
+        failNextConnect = false;
+        route.value = const TunnelRoute(
+          kind: routeKind,
+          rtt: rtt,
+          link: TunnelLink.up,
+        );
+        await tester.tap(find.widgetWithText(FilledButton, 'Reconnect'));
+        await tester.runAsync(pumpEventQueue);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        expect(relayResets, 2);
+        expect(repo.connectCalls, hasLength(3));
+        expect(controller.status, TerminalConnectionStatus.connected);
+        expect(find.byType(TerminalDisconnectedOverlay), findsNothing);
+      },
+    );
+
+    test(
+      'backgrounding via handleAppPaused pauses hard timeout indefinitely; returning via handleAppResumed or handleAppResumedFromInactive starts a fresh countdown',
+      () async {
+        final fake = FakeAsync();
+        final route = ValueNotifier<TunnelRoute?>(
+          const TunnelRoute(kind: routeKind, rtt: rtt, link: TunnelLink.up),
+        );
+        final sessions = <FakeTerminalSession>[];
+        var relayResets = 0;
+
+        final repo = FakeTerminalRepository.counting((_) {
+          final s = FakeTerminalSession(tunnelRoute: route);
+          sessions.add(s);
+          return s;
+        });
+        late final TerminalSessionController controller;
+        fake.run((_) {
+          controller = TerminalSessionController(
+            host: buildHost('bg-pause-preserves-grace'),
+            repository: repo,
+            resetRelay: () async => relayResets += 1,
+          );
+          unawaited(controller.connect());
+        });
+        try {
+          await pumpFakeMicrotasks(fake);
+          expect(controller.status, TerminalConnectionStatus.connected);
+
+          fake.run((async) {
+            // Drop link while foregrounded, advance 5s, then background app.
+            route.value = const TunnelRoute(
+              kind: routeKind,
+              rtt: rtt,
+              link: TunnelLink.down,
+            );
+            async.elapse(const Duration(seconds: 5));
+            controller.handleAppPaused();
+
+            // Backgrounded for 10 minutes (> 8s, well within Go 15m GraceTTL):
+            // must NEVER tear down or call resetRelay.
+            async.elapse(const Duration(minutes: 10));
+            expect(controller.status, TerminalConnectionStatus.connected);
+            expect(sessions.single.closeCount, 0);
+            expect(repo.connectCount, 1);
+            expect(relayResets, 0);
+
+            // Transient inactive -> resumed starts a fresh 8s timer (not 3s).
+            controller.handleAppResumedFromInactive();
+            async.elapse(const Duration(seconds: 5));
+            expect(controller.status, TerminalConnectionStatus.connected);
+            expect(repo.connectCount, 1);
+
+            // Background again before 8s elapses, then resume via handleAppResumed.
+            controller.handleAppPaused();
+            async.elapse(const Duration(minutes: 5));
+            expect(controller.status, TerminalConnectionStatus.connected);
+            expect(repo.connectCount, 1);
+
+            unawaited(controller.handleAppResumed());
+          });
+          await pumpFakeMicrotasks(fake);
+
+          fake.run((async) {
+            // Fresh 8s countdown: still connected at 7.9s.
+            async.elapse(const Duration(milliseconds: 7900));
+            expect(controller.status, TerminalConnectionStatus.connected);
+            expect(repo.connectCount, 1);
+            expect(relayResets, 0);
+
+            // Crossing 8s triggers hard fallback.
+            async.elapse(const Duration(milliseconds: 200));
+          });
+          await pumpFakeMicrotasks(fake);
+
+          expect(relayResets, 1);
+          expect(sessions.first.closeCount, 1);
+          expect(repo.connectCount, 2);
+          expect(controller.status, TerminalConnectionStatus.connected);
+        } finally {
+          controller.dispose();
+          route.dispose();
+        }
+      },
+    );
+
+    test(
+      'inactive workspace session hitting hard timeout closes cleanly to disconnected without dialing in background, and reconnects when activated',
+      () async {
+        final fake = FakeAsync();
+        final routeA = ValueNotifier<TunnelRoute?>(
+          const TunnelRoute(kind: routeKind, rtt: rtt, link: TunnelLink.up),
+        );
+        final routeB = ValueNotifier<TunnelRoute?>(
+          const TunnelRoute(kind: routeKind, rtt: rtt, link: TunnelLink.up),
+        );
+        final sessionsA = <FakeTerminalSession>[];
+        final sessionsB = <FakeTerminalSession>[];
+        final events = <TerminalEvent>[];
+        var relayResets = 0;
+
+        final repo = FakeTerminalRepository.callback((host, initialTabId, i) {
+          if (host.id == 'node-a') {
+            final s = FakeTerminalSession(tunnelRoute: routeA);
+            sessionsA.add(s);
+            return s;
+          }
+          final s = FakeTerminalSession(tunnelRoute: routeB);
+          sessionsB.add(s);
+          return s;
+        });
+        late final TerminalWorkspaceController workspace;
+        late final TerminalSessionController ctrlA;
+        late final TerminalSessionController ctrlB;
+        fake.run((_) {
+          workspace = TerminalWorkspaceController(
+            repo,
+            resetRelay: () async => relayResets += 1,
+            eventSink: events.add,
+          );
+          ctrlA = workspace.open(buildHost('node-a'));
+          unawaited(ctrlA.connect());
+          ctrlB = workspace.open(buildHost('node-b'));
+          unawaited(ctrlB.connect());
+        });
+        try {
+          await pumpFakeMicrotasks(fake);
+          expect(workspace.activeSession, same(ctrlB));
+          expect(ctrlA.status, TerminalConnectionStatus.connected);
+          expect(ctrlB.status, TerminalConnectionStatus.connected);
+
+          // Inactive node-a's link detaches and stays down past 8s.
+          fake.run((async) {
+            routeA.value = const TunnelRoute(
+              kind: routeKind,
+              rtt: rtt,
+              link: TunnelLink.down,
+              reconnect: TunnelReconnectInfo(phase: 'backoff', attempt: 3),
+            );
+            async.elapse(const Duration(seconds: 9));
+          });
+          await pumpFakeMicrotasks(fake);
+
+          expect(ctrlA.status, TerminalConnectionStatus.disconnected);
+          expect(ctrlA.isReconnecting, isFalse);
+          expect(sessionsA.single.closeCount, 1);
+          expect(sessionsA, hasLength(1));
+          expect(relayResets, 0);
+          expect(ctrlB.status, TerminalConnectionStatus.connected);
+          expect(sessionsB.single.closeCount, 0);
+
+          final timeoutEvents = events
+              .where((e) => e.kind == 'link_resume_timeout')
+              .toList();
+          expect(timeoutEvents, hasLength(1));
+          expect(timeoutEvents.single.fields['is_active'], isFalse);
+
+          // Advancing further must not dial node-a in the background.
+          fake.run((async) {
+            async.elapse(const Duration(seconds: 30));
+          });
+          await pumpFakeMicrotasks(fake);
+          expect(sessionsA, hasLength(1));
+
+          // Switching back to node-a triggers a fresh connect via focus/intent.
+          fake.run((_) {
+            routeA.value = const TunnelRoute(
+              kind: routeKind,
+              rtt: rtt,
+              link: TunnelLink.up,
+            );
+            workspace.activate(ctrlA);
+          });
+          await pumpFakeMicrotasks(fake);
+
+          expect(sessionsA, hasLength(2));
+          expect(ctrlA.status, TerminalConnectionStatus.connected);
+        } finally {
+          workspace.dispose();
+          routeA.dispose();
+          routeB.dispose();
+        }
+      },
+    );
+
+    test(
+      'manual reconnect invokes best-effort resetRelay and still connects when resetRelay throws or times out',
+      () async {
+        final fake = FakeAsync();
+        var mode = 'ok';
+        var resetCalls = 0;
+        final order = <String>[];
+
+        final repo = FakeTerminalRepository.callback((host, initialTabId, i) {
+          order.add('connect:$i');
+          return FakeTerminalSession();
+        });
+        late final TerminalSessionController controller;
+        fake.run((_) {
+          controller = TerminalSessionController(
+            host: buildHost('manual-reset-relay'),
+            repository: repo,
+            resetRelayTimeout: const Duration(milliseconds: 200),
+            resetRelay: () {
+              resetCalls += 1;
+              order.add('resetRelay:$mode');
+              if (mode == 'throw') {
+                return Future<void>.error(StateError('ffi reset failed'));
+              }
+              if (mode == 'hang') {
+                return Completer<void>().future;
+              }
+              return Future<void>.value();
+            },
+          );
+          unawaited(controller.connect());
+        });
+        try {
+          await pumpFakeMicrotasks(fake);
+          expect(controller.status, TerminalConnectionStatus.connected);
+          expect(resetCalls, 0);
+
+          // 1. Normal manual reconnect invokes resetRelay before connect.
+          fake.run((_) => unawaited(controller.reconnect()));
+          await pumpFakeMicrotasks(fake);
+          expect(resetCalls, 1);
+          expect(controller.status, TerminalConnectionStatus.connected);
+          expect(order, ['connect:0', 'resetRelay:ok', 'connect:1']);
+
+          // 2. Throwing resetRelay is swallowed and reconnect still succeeds.
+          mode = 'throw';
+          fake.run((_) => unawaited(controller.reconnect()));
+          await pumpFakeMicrotasks(fake);
+          expect(resetCalls, 2);
+          expect(controller.status, TerminalConnectionStatus.connected);
+          expect(order.last, 'connect:2');
+
+          // 3. Hung resetRelay is bounded by resetRelayTimeout and still connects.
+          mode = 'hang';
+          fake.run((_) => unawaited(controller.reconnect()));
+          await pumpFakeMicrotasks(fake);
+          expect(resetCalls, 3);
+          expect(order.last, 'resetRelay:hang');
+
+          fake.run((async) => async.elapse(const Duration(milliseconds: 250)));
+          await pumpFakeMicrotasks(fake);
+          expect(controller.status, TerminalConnectionStatus.connected);
+          expect(order.last, 'connect:3');
+        } finally {
+          controller.dispose();
+        }
+      },
+    );
+  });
 
   test(
     'DartSshTerminalRepository.connect bounds a hung client.shell with AppFailure timeout',

@@ -276,7 +276,7 @@ func TestStream0AuthFailures(t *testing.T) {
 		}
 	})
 
-	t.Run("pre_auth_stream_refused", func(t *testing.T) {
+	t.Run("unsupported_version", func(t *testing.T) {
 		t.Parallel()
 		cc, _, cleanup := testQUICPair(t, &Server{}, func(ed25519.PublicKey) ServeOptions {
 			return ServeOptions{
@@ -291,7 +291,63 @@ func TestStream0AuthFailures(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		// Open Stream 0 and send hello, read challenge, but do NOT finish auth.
+		st0, err := cc.OpenStreamSync(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st0.Write([]byte{0x99, HelloFlagNone}); err != nil {
+			t.Fatal(err)
+		}
+		var status [1]byte
+		if _, err := io.ReadFull(st0, status[:]); err != nil {
+			t.Fatalf("read status: %v", err)
+		}
+		if status[0] != StatusErrUnsupported {
+			t.Fatalf("status = 0x%02x, want StatusErrUnsupported", status[0])
+		}
+	})
+
+	t.Run("concurrent_stream1_waits_for_stream0_auth", func(t *testing.T) {
+		t.Parallel()
+		echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer echoLn.Close()
+		go func() {
+			for {
+				c, err := echoLn.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					_, _ = io.Copy(c, c)
+				}(c)
+			}
+		}()
+
+		key := newTestSigner(t)
+		srv := &Server{
+			DialTCP: func(ctx context.Context, _ netip.AddrPort) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "tcp", echoLn.Addr().String())
+			},
+		}
+		cc, hostPub, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
+			return ServeOptions{
+				PrefaceTimeout: 5 * time.Second,
+				AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool {
+					return true
+				},
+			}
+		})
+		defer cleanup()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		// Open Stream 0 and write header only (auth not complete yet).
 		st0, err := cc.OpenStreamSync(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -299,12 +355,93 @@ func TestStream0AuthFailures(t *testing.T) {
 		if _, err := st0.Write([]byte{ProtoVersion, HelloFlagNone}); err != nil {
 			t.Fatal(err)
 		}
-		var chal [2 + AuthNonceLen]byte
-		if _, err := io.ReadFull(st0, chal[:]); err != nil {
+
+		// Concurrently open Stream 1 and pipeline TCPRequest + payload BEFORE
+		// Stream 0 auth completes — server must NOT kill the connection.
+		st1, err := cc.OpenStreamSync(ctx)
+		if err != nil {
 			t.Fatal(err)
 		}
+		req, err := EncodeTCPRequest("93.184.216.34", 80)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pipelined := []byte("hello-concurrent-stream1")
+		if _, err := st1.Write(append(req, pipelined...)); err != nil {
+			t.Fatal(err)
+		}
+		_ = st1.Close()
 
-		// Open Stream 1 BEFORE Stream 0 auth completes — node must refuse & close conn.
+		// Now complete Stream 0 EKM auth proofs.
+		chal, err := ExportAuthChallenge(cc.ConnectionState().TLS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig, err := key.Sign(rand.Reader, BuildAuthPayload(hostPub, chal))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeAuthProofs(st0, []authProof{{
+			PubKey: key.PublicKey().Marshal(),
+			Sig:    ssh.Marshal(sig),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		var s0Status [1]byte
+		if _, err := io.ReadFull(st0, s0Status[:]); err != nil {
+			t.Fatalf("read stream 0 status: %v", err)
+		}
+		if s0Status[0] != StatusOK {
+			t.Fatalf("stream 0 status = 0x%02x, want StatusOK", s0Status[0])
+		}
+
+		// Stream 1 should now proceed and echo the pipelined payload.
+		var s1Status [1]byte
+		if _, err := io.ReadFull(st1, s1Status[:]); err != nil {
+			t.Fatalf("read stream 1 status: %v", err)
+		}
+		if s1Status[0] != StatusOK {
+			t.Fatalf("stream 1 status = 0x%02x, want StatusOK", s1Status[0])
+		}
+		got, err := io.ReadAll(st1)
+		if err != nil {
+			t.Fatalf("read stream 1 echo: %v", err)
+		}
+		if !bytes.Equal(got, pipelined) {
+			t.Fatalf("stream 1 echo = %q, want %q", got, pipelined)
+		}
+	})
+
+	t.Run("pre_auth_stream1_never_served_on_timeout", func(t *testing.T) {
+		t.Parallel()
+		var dialCalls atomic.Int32
+		srv := &Server{
+			DialTCP: func(ctx context.Context, _ netip.AddrPort) (net.Conn, error) {
+				dialCalls.Add(1)
+				return nil, errors.New("should not dial")
+			},
+		}
+		cc, _, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
+			return ServeOptions{
+				PrefaceTimeout: 150 * time.Millisecond,
+				AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool {
+					return true
+				},
+			}
+		})
+		defer cleanup()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		st0, err := cc.OpenStreamSync(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Write header only and never send auth proofs.
+		if _, err := st0.Write([]byte{ProtoVersion, HelloFlagNone}); err != nil {
+			t.Fatal(err)
+		}
 		st1, err := cc.OpenStreamSync(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -315,9 +452,303 @@ func TestStream0AuthFailures(t *testing.T) {
 		select {
 		case <-cc.Context().Done():
 		case <-time.After(2 * time.Second):
-			t.Fatal("connection was not closed when Stream 1 opened before Stream 0 auth")
+			t.Fatal("connection was not closed after PrefaceTimeout without auth")
+		}
+		if dialCalls.Load() != 0 {
+			t.Fatalf("DialTCP called %d times before auth, want 0", dialCalls.Load())
 		}
 	})
+}
+
+func TestDialTCPEagerPipeliningAndNonOKStatus(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pipelines_initial_bytes_before_status_ok", func(t *testing.T) {
+		t.Parallel()
+		echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer echoLn.Close()
+		go func() {
+			for {
+				c, err := echoLn.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					_, _ = io.Copy(c, c)
+				}(c)
+			}
+		}()
+
+		dialStarted := make(chan struct{})
+		releaseDial := make(chan struct{})
+		srv := &Server{
+			DialTCP: func(ctx context.Context, _ netip.AddrPort) (net.Conn, error) {
+				close(dialStarted)
+				select {
+				case <-releaseDial:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				var d net.Dialer
+				return d.DialContext(ctx, "tcp", echoLn.Addr().String())
+			},
+		}
+
+		cc, hostPub, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
+			return ServeOptions{
+				PrefaceTimeout:  5 * time.Second,
+				AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool { return true },
+			}
+		})
+		defer cleanup()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		sess, err := DialSession(ctx, cc, hostPub, staticSigners(newTestSigner(t)))
+		if err != nil {
+			t.Fatalf("DialSession: %v", err)
+		}
+		defer sess.Close()
+
+		// DialTCPEager must return immediately while server's DialTCP is still blocked.
+		c, err := sess.DialTCPEager(ctx, "93.184.216.34", 443)
+		if err != nil {
+			t.Fatalf("DialTCPEager: %v", err)
+		}
+		defer c.Close()
+
+		select {
+		case <-dialStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("server never started DialTCP")
+		}
+
+		// Pipeline initial bytes + half-close while server is STILL dialing.
+		payload := []byte("pipelined-tls-client-hello")
+		if _, err := c.Write(payload); err != nil {
+			t.Fatalf("Write pipelined payload: %v", err)
+		}
+		if cw, ok := c.(closeWriter); ok {
+			_ = cw.CloseWrite()
+		}
+
+		// Release server dial; first Read consumes StatusOK and receives echo.
+		close(releaseDial)
+		got, err := io.ReadAll(c)
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("echo = %q, want %q", got, payload)
+		}
+	})
+
+	t.Run("non_ok_status_surfaces_on_first_read", func(t *testing.T) {
+		t.Parallel()
+		srv := &Server{
+			DialTCP: func(context.Context, netip.AddrPort) (net.Conn, error) {
+				return nil, errors.New("connection refused")
+			},
+		}
+		cc, hostPub, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
+			return ServeOptions{
+				PrefaceTimeout:  5 * time.Second,
+				AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool { return true },
+			}
+		})
+		defer cleanup()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		sess, err := DialSession(ctx, cc, hostPub, staticSigners(newTestSigner(t)))
+		if err != nil {
+			t.Fatalf("DialSession: %v", err)
+		}
+		defer sess.Close()
+
+		c, err := sess.DialTCPEager(ctx, "93.184.216.34", 443)
+		if err != nil {
+			t.Fatalf("DialTCPEager: %v", err)
+		}
+		defer c.Close()
+
+		var buf [64]byte
+		if _, err := c.Read(buf[:]); !errors.Is(err, ErrDialFailed) {
+			t.Fatalf("first Read err = %v, want ErrDialFailed", err)
+		}
+		// Blocked address returns ErrAddrNotAllowed lazily on first Read.
+		c2, err := sess.DialTCPEager(ctx, "127.0.0.1", 80)
+		if err != nil {
+			t.Fatalf("DialTCPEager(loopback): %v", err)
+		}
+		defer c2.Close()
+		if _, err := c2.Read(buf[:]); !errors.Is(err, ErrAddrNotAllowed) {
+			t.Fatalf("first Read(loopback) err = %v, want ErrAddrNotAllowed", err)
+		}
+	})
+}
+
+func TestDialAllowedTCPHappyEyeballs(t *testing.T) {
+	t.Parallel()
+
+	v6a := netip.MustParseAddr("2606:2800:220:1:248:1893:25c8:1946")
+	v6b := netip.MustParseAddr("2606:2800:220:1:248:1893:25c8:1947")
+	v4a := netip.MustParseAddr("93.184.216.34")
+	v4b := netip.MustParseAddr("93.184.216.35")
+
+	t.Run("interleave_and_guard_filter", func(t *testing.T) {
+		t.Parallel()
+		got := interleaveAllowedIPs([]netip.Addr{
+			netip.MustParseAddr("127.0.0.1"),
+			v6a, v6b,
+			netip.MustParseAddr("::1"),
+			v4a, v4b, v6a,
+		})
+		want := []netip.Addr{v6a, v4a, v6b, v4b}
+		if len(got) != len(want) {
+			t.Fatalf("interleaveAllowedIPs = %v, want %v", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("interleaveAllowedIPs[%d] = %v, want %v (full=%v)", i, got[i], want[i], got)
+			}
+		}
+	})
+
+	t.Run("ipv6_blackhole_falls_back_to_ipv4_under_350ms_and_cancels_loser", func(t *testing.T) {
+		t.Parallel()
+		var (
+			mu         sync.Mutex
+			dialOrder  []netip.Addr
+			v6Canceled = make(chan struct{})
+			cancelOnce sync.Once
+		)
+		srv := &Server{
+			DialTCP: func(ctx context.Context, ap netip.AddrPort) (net.Conn, error) {
+				mu.Lock()
+				dialOrder = append(dialOrder, ap.Addr())
+				mu.Unlock()
+				if ap.Addr().Is6() {
+					<-ctx.Done()
+					cancelOnce.Do(func() { close(v6Canceled) })
+					return nil, ctx.Err()
+				}
+				c1, c2 := net.Pipe()
+				_ = c2.Close()
+				return c1, nil
+			},
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		start := time.Now()
+		conn, err := srv.dialAllowedTCP(ctx, []netip.Addr{v6a, v6b, v4a}, 443)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("dialAllowedTCP: %v", err)
+		}
+		_ = conn.Close()
+
+		if elapsed > 350*time.Millisecond {
+			t.Fatalf("dialAllowedTCP took %v, want <= 350ms", elapsed)
+		}
+		if elapsed < 200*time.Millisecond {
+			t.Fatalf("dialAllowedTCP took %v, expected ~250ms RFC 8305 stagger before IPv4", elapsed)
+		}
+		select {
+		case <-v6Canceled:
+		case <-time.After(time.Second):
+			t.Fatal("losing IPv6 dial context was not canceled after IPv4 won")
+		}
+		mu.Lock()
+		gotOrder := append([]netip.Addr(nil), dialOrder...)
+		mu.Unlock()
+		if len(gotOrder) != 2 || gotOrder[0] != v6a || gotOrder[1] != v4a {
+			t.Fatalf("dial order = %v, want [%v %v] (interleaved v6 then v4)", gotOrder, v6a, v4a)
+		}
+	})
+
+	t.Run("fast_advance_on_immediate_error", func(t *testing.T) {
+		t.Parallel()
+		srv := &Server{
+			DialTCP: func(ctx context.Context, ap netip.AddrPort) (net.Conn, error) {
+				if ap.Addr().Is6() {
+					return nil, errors.New("network is unreachable")
+				}
+				c1, c2 := net.Pipe()
+				_ = c2.Close()
+				return c1, nil
+			},
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		start := time.Now()
+		conn, err := srv.dialAllowedTCP(ctx, []netip.Addr{v6a, v4a}, 443)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("dialAllowedTCP: %v", err)
+		}
+		_ = conn.Close()
+		if elapsed > 100*time.Millisecond {
+			t.Fatalf("fast-advance took %v, want < 100ms", elapsed)
+		}
+	})
+
+	t.Run("late_winning_socket_is_closed", func(t *testing.T) {
+		t.Parallel()
+		lateClosed := make(chan struct{})
+		releaseLate := make(chan struct{})
+		srv := &Server{
+			HappyEyeballsDelay: 20 * time.Millisecond,
+			DialTCP: func(ctx context.Context, ap netip.AddrPort) (net.Conn, error) {
+				if ap.Addr() == v6a {
+					<-releaseLate
+					c1, c2 := net.Pipe()
+					_ = c2.Close()
+					return &closeNotifyConn{Conn: c1, onClose: func() { close(lateClosed) }}, nil
+				}
+				c1, c2 := net.Pipe()
+				_ = c2.Close()
+				return c1, nil
+			},
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		conn, err := srv.dialAllowedTCP(ctx, []netip.Addr{v6a, v4a}, 443)
+		if err != nil {
+			t.Fatalf("dialAllowedTCP: %v", err)
+		}
+		_ = conn.Close()
+		close(releaseLate)
+
+		select {
+		case <-lateClosed:
+		case <-time.After(time.Second):
+			t.Fatal("late-winning losing socket was not closed")
+		}
+	})
+}
+
+type closeNotifyConn struct {
+	net.Conn
+	once    sync.Once
+	onClose func()
+}
+
+func (c *closeNotifyConn) Close() error {
+	c.once.Do(func() {
+		if c.onClose != nil {
+			c.onClose()
+		}
+	})
+	return c.Conn.Close()
 }
 
 func TestMaxTCPStreamsCap(t *testing.T) {
@@ -622,6 +1053,38 @@ func TestCtxCancelWithoutDeadline(t *testing.T) {
 			t.Fatal("DialTCP did not abort on context cancellation without deadline")
 		}
 	})
+}
+
+func TestDialSessionAuthHandshakeBoundedOnUnboundedContext(t *testing.T) {
+	prev := dialSessionAuthTimeout
+	dialSessionAuthTimeout = 120 * time.Millisecond
+	t.Cleanup(func() { dialSessionAuthTimeout = prev })
+
+	key := newTestSigner(t)
+	done := make(chan struct{})
+	// Server stalls during auth handshake (simulates blackhole right after QUIC handshake).
+	cc, hostPub, cleanup := testQUICPair(t, &Server{}, func(ed25519.PublicKey) ServeOptions {
+		return ServeOptions{
+			PrefaceTimeout: 5 * time.Second,
+			AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool {
+				<-done
+				return false
+			},
+		}
+	})
+	defer cleanup()
+	defer close(done)
+
+	start := time.Now()
+	_, err := DialSession(context.Background(), cc, hostPub, staticSigners(key))
+	elapsed := time.Since(start)
+	var ne net.Error
+	if !errors.Is(err, context.DeadlineExceeded) && !(errors.As(err, &ne) && ne.Timeout()) {
+		t.Fatalf("DialSession err = %v, want timeout / context.DeadlineExceeded", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("DialSession took %s, want fast bounded auth timeout", elapsed)
+	}
 }
 
 func eventually(t *testing.T, timeout time.Duration, desc string, cond func() bool) {

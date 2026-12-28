@@ -35,8 +35,24 @@ func SRFLXCandidate(mapped netip.AddrPort) *link.Candidate {
 // link-local, RFC1918 private, and CGNAT 100.64/10 are skipped since NAT64
 // gateways only route public IPv4). Candidate metadata (Type, Port, etc.) is
 // preserved and duplicates against existing IPv6 candidates are omitted.
+// HasPublicIPv4 reports whether cands contains at least one globally routable
+// public IPv4 literal candidate eligible for RFC 6052 NAT64 synthesis.
+func HasPublicIPv4(cands []link.Candidate) bool {
+	for _, c := range cands {
+		ip, err := netip.ParseAddr(c.Host)
+		if err != nil {
+			continue
+		}
+		ip = ip.Unmap()
+		if ip.Is4() && netiface.IsPublic(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 func SynthesizeNAT64(ctx context.Context, cands []link.Candidate) []link.Candidate {
-	if len(cands) == 0 {
+	if !HasPublicIPv4(cands) {
 		return cands
 	}
 	pfx, ok := netiface.NAT64(ctx)

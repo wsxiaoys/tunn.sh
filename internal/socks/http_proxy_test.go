@@ -303,14 +303,16 @@ func TestHTTPProxyPlainKeepAliveNoLeakOrHang(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || string(body) != "first" {
 		t.Fatalf("first response = (%d, %q), want (200, %q)", resp.StatusCode, string(body), "first")
 	}
-	if !resp.Close {
-		t.Fatalf("resp.Close = false, want true (Connection: close on wire; headers=%v)", resp.Header)
+	// The second pipelined request targets a distinct invalid origin: it must
+	// dial independently (returning 502) and never leak onto origin 1.
+	resp2, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("read second response: %v", err)
 	}
-
-	// Proxy must close client connection cleanly after the first response (no hang, no second response).
-	var buf [1]byte
-	if n, err := br.Read(buf[:]); n != 0 || !errors.Is(err, io.EOF) {
-		t.Fatalf("expected EOF after first response, got n=%d err=%v", n, err)
+	_, _ = io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusBadGateway {
+		t.Fatalf("second response status = %d, want 502", resp2.StatusCode)
 	}
 
 	select {

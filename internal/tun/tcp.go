@@ -23,6 +23,10 @@ import (
 
 const tcpUpstreamDialTimeout = 15 * time.Second
 
+type eagerExitDialer interface {
+	DialTCPEager(ctx context.Context, host string, port uint16) (net.Conn, error)
+}
+
 func (e *Engine) resolveTarget(dstIP netip.Addr) (target string, ok bool) {
 	if e.fakeIPs.Contains(dstIP) {
 		dom, found := e.fakeIPs.LookupIP(dstIP)
@@ -61,15 +65,26 @@ func (e *Engine) handleTCP(r *tcp.ForwarderRequest) {
 		return
 	}
 
-	// Intercept TCP/53 targeting the virtual DNS IP directly.
+	// Intercept TCP/53 targeting the virtual DNS IP directly. TCP/53 connections
+	// are bounded by dnsTCPSem so idle connections never hold upstream dnsSem
+	// slots; HandleQuery acquires dnsSem only around actual ActionDirect
+	// upstream forwarding.
 	if dstIP == e.cfg.DNSAddr && dstPort == 53 {
+		select {
+		case e.dnsTCPSem <- struct{}{}:
+		default:
+			r.Complete(true)
+			return
+		}
 		if !e.tryAddWorker() {
+			<-e.dnsTCPSem
 			r.Complete(true)
 			return
 		}
 		var wq waiter.Queue
 		ep, err := r.CreateEndpoint(&wq)
 		if err != nil {
+			<-e.dnsTCPSem
 			e.wg.Done()
 			r.Complete(true)
 			return
@@ -77,7 +92,10 @@ func (e *Engine) handleTCP(r *tcp.ForwarderRequest) {
 		r.Complete(false)
 		clientConn := gonet.NewTCPConn(&wq, ep)
 		go func() {
-			defer e.wg.Done()
+			defer func() {
+				<-e.dnsTCPSem
+				e.wg.Done()
+			}()
 			e.dns.HandleTCPConn(e.ctx, clientConn)
 		}()
 		return
@@ -130,10 +148,19 @@ func (e *Engine) serveTCP(r *tcp.ForwarderRequest, dstIP netip.Addr, dstPort uin
 			r.Complete(true)
 			return
 		}
-		upstream, err = e.cfg.Exit.DialTCP(dialCtx, target, dstPort)
+		isFakeIP := e.fakeIPs.Contains(dstIP)
+		if isFakeIP {
+			if eager, ok := e.cfg.Exit.(eagerExitDialer); ok {
+				upstream, err = eager.DialTCPEager(dialCtx, target, dstPort)
+			} else {
+				upstream, err = e.cfg.Exit.DialTCP(dialCtx, target, dstPort)
+			}
+		} else {
+			upstream, err = e.cfg.Exit.DialTCP(dialCtx, target, dstPort)
+		}
 		if errors.Is(err, exit.ErrNoExitNode) {
 			// Exit node was cleared between exitActive() and DialTCP().
-			if e.fakeIPs.Contains(dstIP) {
+			if isFakeIP {
 				// Never dial an unroutable Fake-IP directly; fast-RST so
 				// the client re-resolves.
 				r.Complete(true)
@@ -181,6 +208,12 @@ func (e *Engine) serveTCP(r *tcp.ForwarderRequest, dstIP netip.Addr, dstPort uin
 		return
 	}
 
+	if e.ctx.Err() != nil {
+		_ = upstream.Close()
+		r.Complete(true)
+		return
+	}
+
 	var wq waiter.Queue
 	ep, terr := r.CreateEndpoint(&wq)
 	if terr != nil {
@@ -215,7 +248,13 @@ func (e *Engine) serveTCP(r *tcp.ForwarderRequest, dstIP netip.Addr, dstPort uin
 		}
 	}
 
-	e.spliceTCP(clientConn, upstream)
+	var abortOnce sync.Once
+	abortClient := func() {
+		if e.ctx.Err() == nil {
+			abortOnce.Do(ep.Abort)
+		}
+	}
+	e.spliceTCP(clientConn, upstream, abortClient)
 }
 
 func closeWrite(c net.Conn) {
@@ -227,22 +266,47 @@ func closeWrite(c net.Conn) {
 	}
 }
 
-func (e *Engine) spliceTCP(a, b net.Conn) {
+func copyAndAbortOnReadErr(dst, src net.Conn, buf []byte, abortDst func()) error {
+	for {
+		nr, rerr := src.Read(buf)
+		if nr > 0 {
+			nw, werr := dst.Write(buf[:nr])
+			if werr != nil || nw != nr {
+				return nil
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return nil
+			}
+			if abortDst != nil {
+				abortDst()
+			}
+			return rerr
+		}
+	}
+}
+
+func (e *Engine) spliceTCP(clientConn, upstream net.Conn, abortClient func()) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		bp := e.tcpCopyBufPool.Get().(*[]byte)
-		_, _ = io.CopyBuffer(b, a, *bp)
+		_, _ = io.CopyBuffer(upstream, clientConn, *bp)
 		e.tcpCopyBufPool.Put(bp)
-		closeWrite(b)
+		closeWrite(upstream)
 	}()
 	go func() {
 		defer wg.Done()
 		bp := e.tcpCopyBufPool.Get().(*[]byte)
-		_, _ = io.CopyBuffer(a, b, *bp)
+		err := copyAndAbortOnReadErr(clientConn, upstream, *bp, abortClient)
 		e.tcpCopyBufPool.Put(bp)
-		closeWrite(a)
+		if err != nil {
+			_ = upstream.Close()
+			return
+		}
+		closeWrite(clientConn)
 	}()
 	wg.Wait()
 }

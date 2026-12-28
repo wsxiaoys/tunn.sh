@@ -6,10 +6,10 @@ import 'package:tunn_app/core/presentation/code/code_syntax_highlighter.dart';
 import 'package:tunn_app/core/presentation/code/diff_highlight.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_inline_comments_controller.dart';
+import 'package:tunn_app/core/domain/inline_comment.dart';
+import 'package:tunn_app/core/presentation/inline_comments/inline_comments_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer_parts.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_inline_comments.dart';
+import 'package:tunn_app/core/presentation/inline_comments/inline_comments_widgets.dart';
 
 /// Snapshot of a [TerminalDiffView]'s reading position, loaded diff text, and
 /// queued inline comments, captured when minimizing the diff viewer to an
@@ -369,7 +369,6 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
   Widget build(BuildContext context) {
     final palette = widget.palette;
     final brightness = widget.brightness;
-    final dark = brightness == Brightness.dark;
     final foreground = palette.foregroundFor(brightness);
     final text = widget.text;
     final comments = _commentsController.comments;
@@ -473,93 +472,42 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
                     )
                   else
                     _diffBody(foreground),
-                  if (comments.isNotEmpty && activeDraft == null && !showTray)
-                    Positioned(
-                      right: 14,
-                      bottom: 16,
-                      child: TerminalInlineCommentsTrayTrigger(
-                        count: comments.length,
-                        palette: palette,
-                        brightness: brightness,
-                        onPressed: _commentsController.openTray,
-                        buttonKey: TerminalDiffView.commentsTrayTriggerKey,
-                      ),
+                  ...buildTerminalInlineCommentsOverlayLayers(
+                    context: context,
+                    comments: comments,
+                    activeDraft: activeDraft,
+                    showTray: showTray,
+                    sending: _commentsController.sending,
+                    palette: palette,
+                    brightness: brightness,
+                    commentController: _commentsController.commentController,
+                    summaryController: _commentsController.summaryController,
+                    showTrayTrigger: true,
+                    onOpenTray: _commentsController.openTray,
+                    onCloseTray: _commentsController.closeTray,
+                    onRemoveComment: _commentsController.removeComment,
+                    onEditComment: _commentsController.editComment,
+                    onClearAll: _commentsController.clearAll,
+                    onSendComments: _sendQueuedComments,
+                    onCancelDraft: _commentsController.cancelDraft,
+                    onSaveComment: _commitDraft,
+                    onSendDraftToAgent: () =>
+                        _commitDraft(sendImmediately: true),
+                    keys: const TerminalInlineCommentsOverlayKeys(
+                      trayTriggerKey: TerminalDiffView.commentsTrayTriggerKey,
+                      trayKey: TerminalDiffView.commentsTrayKey,
+                      summaryFieldKey: TerminalDiffView.commentsSummaryFieldKey,
+                      traySendButtonKey: TerminalDiffView.sendCommentsButtonKey,
+                      clearAllKey: TerminalDiffView.clearCommentsButtonKey,
+                      removeKeyFor: TerminalDiffView.commentRemoveKeyFor,
+                      editKeyFor: TerminalDiffView.commentEditKeyFor,
+                      popoverKey: TerminalDiffView.inlineCommentPopoverKey,
+                      inputKey: TerminalDiffView.inlineCommentInputKey,
+                      submitKey: TerminalDiffView.inlineCommentSubmitKey,
+                      popoverSendButtonKey:
+                          TerminalDiffView.sendCommentsButtonKey,
                     ),
-                  if (showTray) ...[
-                    Positioned.fill(
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: _commentsController.closeTray,
-                        child: ColoredBox(
-                          color: Colors.black.withValues(
-                            alpha: dark ? 0.36 : 0.16,
-                          ),
-                        ),
-                      ),
-                    ),
-                    Align(
-                      alignment: Alignment.bottomCenter,
-                      child: TerminalInlineCommentsReviewTray(
-                        comments: comments,
-                        palette: palette,
-                        brightness: brightness,
-                        sending: _commentsController.sending,
-                        onCollapse: _commentsController.closeTray,
-                        onRemoveComment: _commentsController.removeComment,
-                        onEditComment: _commentsController.editComment,
-                        onClearAll: _commentsController.clearAll,
-                        onSendComments: _sendQueuedComments,
-                        summaryController:
-                            _commentsController.summaryController,
-                        summaryFieldKey:
-                            TerminalDiffView.commentsSummaryFieldKey,
-                        trayKey: TerminalDiffView.commentsTrayKey,
-                        sendButtonKey: TerminalDiffView.sendCommentsButtonKey,
-                        clearAllKey: TerminalDiffView.clearCommentsButtonKey,
-                        removeKeyFor: TerminalDiffView.commentRemoveKeyFor,
-                        editKeyFor: TerminalDiffView.commentEditKeyFor,
-                      ),
-                    ),
-                  ],
-                  if (activeDraft != null) ...[
-                    Positioned.fill(
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: _commentsController.cancelDraft,
-                        child: ColoredBox(
-                          color: Colors.black.withValues(
-                            alpha: dark ? 0.34 : 0.14,
-                          ),
-                        ),
-                      ),
-                    ),
-                    Align(
-                      alignment: Alignment.bottomCenter,
-                      child: Padding(
-                        padding: EdgeInsets.fromLTRB(
-                          14,
-                          12,
-                          14,
-                          16 + MediaQuery.viewInsetsOf(context).bottom,
-                        ),
-                        child: TerminalInlineCommentPopover(
-                          draft: activeDraft,
-                          controller: _commentsController.commentController,
-                          palette: palette,
-                          brightness: brightness,
-                          sending: _commentsController.sending,
-                          onCancel: _commentsController.cancelDraft,
-                          onSaveComment: _commitDraft,
-                          onSendToAgent: () =>
-                              _commitDraft(sendImmediately: true),
-                          popoverKey: TerminalDiffView.inlineCommentPopoverKey,
-                          inputKey: TerminalDiffView.inlineCommentInputKey,
-                          submitKey: TerminalDiffView.inlineCommentSubmitKey,
-                          sendButtonKey: TerminalDiffView.sendCommentsButtonKey,
-                        ),
-                      ),
-                    ),
-                  ],
+                  ),
                 ],
               ),
             ),

@@ -1,6 +1,7 @@
 package stun
 
 import (
+	"context"
 	"errors"
 	"net"
 	"os"
@@ -129,5 +130,72 @@ func TestChanConnWriteToAndLocalAddr(t *testing.T) {
 	}
 	if err := c.Close(); err != nil {
 		t.Fatalf("Close = %v, want nil", err)
+	}
+}
+
+// Calling SetReadDeadline(time.Now()) from another goroutine must immediately
+// wake a parked ReadFrom (<20ms) instead of waiting out the original deadline.
+func TestChanConnSetReadDeadlineWakesParkedRead(t *testing.T) {
+	t.Parallel()
+	c, _, _ := newTestChanConn(make(chan Datagram), make(chan struct{}))
+	if err := c.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := c.ReadFrom(make([]byte, 8))
+		done <- err
+	}()
+
+	// Give ReadFrom a moment to park on the 5s timer, then nudge it with now.
+	time.Sleep(10 * time.Millisecond)
+	start := time.Now()
+	if err := c.SetReadDeadline(time.Now()); err != nil {
+		t.Fatalf("SetReadDeadline(now): %v", err)
+	}
+	select {
+	case err := <-done:
+		elapsed := time.Since(start)
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("ReadFrom err = %v, want os.ErrDeadlineExceeded", err)
+		}
+		if elapsed > 20*time.Millisecond {
+			t.Fatalf("ReadFrom took %v to wake after SetReadDeadline(now), want <20ms", elapsed)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("ReadFrom did not wake on SetReadDeadline(now)")
+	}
+}
+
+// bindRTT on a ChanConn must unblock immediately (<20ms) when its context is
+// canceled, proving context.AfterFunc -> SetReadDeadline(time.Now()) wakes
+// ChanConn.ReadFrom without wedging for defaultBindTimeout (500ms).
+func TestChanConnBindRTTCancelWakesImmediately(t *testing.T) {
+	t.Parallel()
+	c, _, _ := newTestChanConn(make(chan Datagram), make(chan struct{}))
+	ctx, cancel := context.WithCancel(context.Background())
+
+	errCh := make(chan error, 1)
+	go func() {
+		cl := client{timeout: 5 * time.Second, retries: 3}
+		_, _, err := cl.bindRTT(ctx, c, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3478})
+		errCh <- err
+	}()
+
+	time.Sleep(10 * time.Millisecond)
+	start := time.Now()
+	cancel()
+	select {
+	case err := <-errCh:
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("bindRTT err = %v, want context.Canceled", err)
+		}
+		if elapsed > 20*time.Millisecond {
+			t.Fatalf("bindRTT took %v to abort on ctx cancel, want <20ms", elapsed)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("bindRTT did not unblock on ctx cancel")
 	}
 }

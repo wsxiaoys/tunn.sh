@@ -41,6 +41,7 @@ jobs:
       android_test: ${{ steps.filter.outputs.android_test }}
       pbxproj: ${{ steps.filter.outputs.pbxproj }}
       ios_test: ${{ steps.filter.outputs.ios_test }}
+      macos_test: ${{ steps.filter.outputs.macos_test }}
       release_ios: ${{ steps.filter.outputs.release_ios }}
       play_upload: ${{ steps.filter.outputs.play_upload }}
       web_app: ${{ steps.filter.outputs.web_app }}
@@ -49,12 +50,17 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      - uses: actions/setup-go@v7
+        if: github.event_name != 'workflow_dispatch'
+        with:
+          go-version-file: go.mod
+          cache: true
       - id: filter
         shell: bash
         run: |
           set -euo pipefail
           emit_all_true() {
-            for out in go flutter android_test pbxproj ios_test release_ios play_upload web_app web_ui; do
+            for out in go flutter android_test pbxproj ios_test macos_test release_ios play_upload web_app web_ui; do
               echo "$out=true" >> "$GITHUB_OUTPUT"
             done
           }
@@ -80,30 +86,65 @@ jobs:
             exit 0
           fi
 
+          root_dir=$(pwd)
+          changed_dirs=$(printf '%s\n' "$files" | awk -F/ 'NF>1 { sub(/\/[^\/]+$/, ""); print } NF==1 { print "." }' | sort -u)
+
+          # Returns 0 if any changed file lives in a local module package linked by <pkg>
+          # (or if go.mod/go.sum changed), derived directly from `go list -deps`.
+          go_deps_changed() {
+            local pkg="$1"
+            if grep -qE '^(go\.mod|go\.sum)$' <<< "$files"; then
+              return 0
+            fi
+            local dep_dirs
+            dep_dirs=$(CGO_ENABLED=1 go list -f '{{if and .Module .Module.Main}}{{.Dir}}{{end}}' -deps "$pkg" | sed "s|^$root_dir/||; s|^$root_dir$|.|" | sort -u)
+            if [ -z "$dep_dirs" ]; then
+              echo "warning: empty go list -deps for $pkg; failing open" >&2
+              return 0
+            fi
+            if [ -n "$(comm -12 <(printf '%s\n' "$changed_dirs") <(printf '%s\n' "$dep_dirs"))" ]; then
+              return 0
+            fi
+            return 1
+          }
+
           go_changed=false
           flutter_changed=false
           android_test_changed=false
           pbxproj_changed=false
           ios_test_changed=false
+          macos_test_changed=false
           release_ios_changed=false
           play_upload_changed=false
           web_app_changed=false
           web_ui_changed=false
 
+          libtunn_deps_changed=false
+          if go_deps_changed ./cmd/libtunn; then
+            libtunn_deps_changed=true
+          fi
+          tunn_deps_changed=false
+          if go_deps_changed ./cmd/tunn; then
+            tunn_deps_changed=true
+          fi
+
           if grep -qEv '^(flutter|web/app|cmd/tunn/webui)/' <<< "$files"; then
             go_changed=true
           fi
-          if grep -qE '^(flutter/|cmd/libtunn/|testdata/(envelopes|contracts|relayproto)/|\.github/workflows/build\.yml$)' <<< "$files"; then
+          if [ "$libtunn_deps_changed" = "true" ] || grep -qE '^(Makefile$|flutter/|scripts/list-ffi-exports\.sh$|testdata/(envelopes|contracts|relayproto)/|\.github/workflows/build\.yml$)' <<< "$files"; then
             flutter_changed=true
           fi
-          if grep -qE '^(flutter/(android/|pigeons/|pubspec\.(yaml|lock)$)|testdata/envelopes/|\.github/workflows/build\.yml$)' <<< "$files"; then
+          if [ "$libtunn_deps_changed" = "true" ] || grep -qE '^(Makefile$|flutter/(android/|pigeons/|pubspec\.(yaml|lock)$|\.fvmrc$|tool/build_tunn_dial_android\.sh$)|scripts/(list-ffi-exports\.sh|android-ndk\.sh)$|testdata/(envelopes|contracts)/|\.github/workflows/build\.yml$)' <<< "$files"; then
             android_test_changed=true
           fi
           if grep -qE '(project\.pbxproj$|^\.github/workflows/build\.yml$)' <<< "$files"; then
             pbxproj_changed=true
           fi
-          if grep -qE '^(flutter/(ios/|shared/|pubspec\.(yaml|lock)$|tool/build_tunn_dial_ios\.sh$)|scripts/list-ffi-exports\.sh$|cmd/libtunn/|testdata/envelopes/|\.github/workflows/build\.yml$)' <<< "$files"; then
+          if [ "$libtunn_deps_changed" = "true" ] || grep -qE '^(Makefile$|flutter/(ios/|shared/|pigeons/|pubspec\.(yaml|lock)$|\.fvmrc$|tool/build_tunn_dial_ios\.sh$)|scripts/list-ffi-exports\.sh$|testdata/(envelopes|contracts)/|\.github/workflows/build\.yml$)' <<< "$files"; then
             ios_test_changed=true
+          fi
+          if [ "$libtunn_deps_changed" = "true" ] || grep -qE '^(Makefile$|flutter/(macos/|shared/|pigeons/|pubspec\.(yaml|lock)$|\.fvmrc$|tool/build_tunn_dial\.sh$)|scripts/list-ffi-exports\.sh$|testdata/(envelopes|contracts)/|\.github/workflows/build\.yml$)' <<< "$files"; then
+            macos_test_changed=true
           fi
           if grep -qE '^(scripts/release-ios\.sh|scripts/list-ffi-exports\.sh|flutter/tool/test_release_ios\.sh|flutter/pubspec\.yaml|flutter/ios/ExportOptions\.plist|flutter/ios/Runner\.xcodeproj/project\.pbxproj|flutter/ios/Flutter/.*\.xcconfig(\.example)?|flutter/ios/Runner/tunn-exports\.txt|cmd/libtunn/export\.go|\.github/workflows/(build|ios)\.yml)$' <<< "$files"; then
             release_ios_changed=true
@@ -111,10 +152,10 @@ jobs:
           if grep -qE '^(scripts/play-upload\.sh|scripts/test_play_upload\.sh|\.github/workflows/(build|android)\.yml)$' <<< "$files"; then
             play_upload_changed=true
           fi
-          if grep -qE '^(web/app/|\.github/workflows/build\.yml$)' <<< "$files"; then
+          if grep -qE '^(web/app/|testdata/contracts/|\.github/workflows/build\.yml$)' <<< "$files"; then
             web_app_changed=true
           fi
-          if grep -qE '^(cmd/tunn/webui/|cmd/tunn/up\.go$|cmd/tunn/up_localapi\.go$|cmd/tunn/up_exit\.go$|cmd/tunn/up_exit_test\.go$|cmd/tunn/up_serve\.go$|\.github/workflows/build\.yml$)' <<< "$files"; then
+          if [ "$tunn_deps_changed" = "true" ] || grep -qE '^(Makefile$|cmd/tunn/webui/|testdata/contracts/|\.github/workflows/build\.yml$)' <<< "$files"; then
             web_ui_changed=true
           fi
 
@@ -123,6 +164,7 @@ jobs:
           echo "android_test=$android_test_changed" >> "$GITHUB_OUTPUT"
           echo "pbxproj=$pbxproj_changed" >> "$GITHUB_OUTPUT"
           echo "ios_test=$ios_test_changed" >> "$GITHUB_OUTPUT"
+          echo "macos_test=$macos_test_changed" >> "$GITHUB_OUTPUT"
           echo "release_ios=$release_ios_changed" >> "$GITHUB_OUTPUT"
           echo "play_upload=$play_upload_changed" >> "$GITHUB_OUTPUT"
           echo "web_app=$web_app_changed" >> "$GITHUB_OUTPUT"
@@ -181,11 +223,11 @@ jobs:
         run: CGO_ENABLED=1 go build -buildmode=c-shared -o /tmp/libtunn.so ./cmd/libtunn
 
   macos:
-    name: go test (macos)
+    name: go & swift test (macos)
     needs: changes
-    if: needs.changes.outputs.go == 'true' || needs.changes.outputs.pbxproj == 'true'
+    if: needs.changes.outputs.go == 'true' || needs.changes.outputs.pbxproj == 'true' || needs.changes.outputs.macos_test == 'true'
     runs-on: macos-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: lint Xcode project files
@@ -193,7 +235,7 @@ jobs:
           plutil -lint flutter/ios/Runner.xcodeproj/project.pbxproj
           plutil -lint flutter/macos/Runner.xcodeproj/project.pbxproj
       - uses: actions/setup-go@v7
-        if: needs.changes.outputs.go == 'true'
+        if: needs.changes.outputs.go == 'true' || needs.changes.outputs.macos_test == 'true'
         with:
           go-version-file: go.mod
           cache: true
@@ -212,9 +254,32 @@ jobs:
       - name: go test -race (macos)
         if: needs.changes.outputs.go == 'true'
         run: go test -race ./... -count=1
-      - name: build libtunn.dylib (cgo)
-        if: needs.changes.outputs.go == 'true'
-        run: CGO_ENABLED=1 go build -buildmode=c-shared -o /tmp/libtunn.dylib ./cmd/libtunn
+      - name: build libtunn.dylib (make dial-lib)
+        if: needs.changes.outputs.go == 'true' || needs.changes.outputs.macos_test == 'true'
+        run: make dial-lib
+      - uses: subosito/flutter-action@v2
+        if: needs.changes.outputs.macos_test == 'true'
+        with:
+          flutter-version-file: flutter/.fvmrc
+          channel: stable
+          cache: true
+      - name: flutter pub get & macOS config
+        if: needs.changes.outputs.macos_test == 'true'
+        working-directory: flutter
+        run: |
+          flutter pub get
+          flutter build macos --debug --config-only
+      - name: macos swift unit tests
+        if: needs.changes.outputs.macos_test == 'true'
+        working-directory: flutter/macos
+        run: |
+          set -euo pipefail
+          xcodebuild test \
+            -workspace Runner.xcworkspace \
+            -scheme Runner \
+            -configuration Debug \
+            -destination 'platform=macOS' \
+            -parallel-testing-enabled NO
 
   ios:
     name: ios swift unit tests
@@ -253,7 +318,7 @@ jobs:
           cache: true
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.50.1'
+          flutter-version-file: flutter/.fvmrc
           channel: stable
           cache: true
       - name: flutter pub get & iOS simulator config
@@ -392,7 +457,7 @@ jobs:
           cache: true
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.50.1'
+          flutter-version-file: flutter/.fvmrc
           channel: stable
           cache: true
       - name: flutter pub get
@@ -440,6 +505,9 @@ jobs:
       - name: flutter test (packages/vt)
         working-directory: flutter/packages/vt
         run: flutter test --no-pub --concurrency=$(nproc)
+      - name: ffi bindings generated-code drift check
+        working-directory: cmd/libtunn
+        run: go run gen_exports.go -check
       - name: pigeon generated-code drift check
         working-directory: .
         run: |
@@ -454,19 +522,23 @@ jobs:
           fi
 
   android:
-    name: android kotlin unit test
+    name: android native & kotlin tests
     needs: changes
     if: needs.changes.outputs.android_test == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     defaults:
       run:
         working-directory: flutter
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.50.1'
+          flutter-version-file: flutter/.fvmrc
           channel: stable
           cache: true
       - uses: actions/setup-java@v4
@@ -474,13 +546,27 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
+      - name: verify ffi & android jni bindings
+        working-directory: .
+        run: go run ./cmd/libtunn/gen_exports.go -check
+      - name: install pinned Android NDK
+        working-directory: .
+        run: |
+          set -eu
+          ndk_home=$(scripts/android-ndk.sh install)
+          echo "ANDROID_NDK_HOME=$ndk_home" >> "$GITHUB_ENV"
+      - name: build libtunn.so (android arm64-v8a + x86_64)
+        working-directory: .
+        env:
+          ANDROID_ABIS: arm64-v8a x86_64
+        run: make dial-lib-android
       - name: flutter pub get
         run: flutter pub get
-      - name: android kotlin unit test
+      - name: android kotlin unit tests & CMake JNI build
         run: |
           flutter build apk --debug --config-only
           cd android
-          ./gradlew :app:testDebugUnitTest
+          ./gradlew :app:testDebugUnitTest :app:externalNativeBuildDebug
 
   release_ios:
     name: release-ios script test
@@ -561,8 +647,8 @@ jobs:
         run: go test ./cmd/tunn/... -count=1
 
   # Manual-only, non-blocking cross-stack QA matrix (not a required check).
-  # Muxers (hc/rex/herdr/tuios) are not installed on stock ubuntu-latest, so
-  # QA_MUXERS=auto records explicit SKIPs and exits 0 for any missing muxer.
+  # Installs a pinned herdr-core (hc) muxer binary so QA_REQUIRE_EXECUTED=1
+  # runs real matrix cells instead of skipping every muxer on stock runners.
   qa:
     name: qa matrix (manual)
     if: github.event_name == 'workflow_dispatch'
@@ -581,14 +667,53 @@ jobs:
           cache-dependency-path: cmd/tunn/webui/package-lock.json
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.50.1'
+          flutter-version-file: flutter/.fvmrc
           channel: stable
           cache: true
+      - name: cache QA muxer (hc)
+        id: cache-hc
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/tunn-qa-muxers/bin
+          key: qa-muxer-hc-0.1.23-${{ runner.os }}-${{ runner.arch }}
+      - name: install QA muxer (hc)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin_dir="$HOME/.cache/tunn-qa-muxers/bin"
+          mkdir -p "$bin_dir"
+          if [ ! -x "$bin_dir/hc" ]; then
+            hc_ver="0.1.23"
+            case "$(uname -m)" in
+              x86_64|amd64)
+                target="linux-x86_64"
+                want_sha="c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d"
+                ;;
+              arm64|aarch64)
+                target="linux-aarch64"
+                want_sha="7ea2d4a3ed1d5b8b93331f72666aabf6e219dc73c1791a84ab4ff4a6ef93483d"
+                ;;
+              *)
+                echo "::error::unsupported arch for hc: $(uname -m)"
+                exit 1
+                ;;
+            esac
+            tmp=$(mktemp -d)
+            trap 'rm -rf "$tmp"' EXIT
+            url="https://releases.herdr.dev/core/${hc_ver}/herdr-core-${target}.tar.gz"
+            curl -fsSL "$url" -o "$tmp/hc.tar.gz"
+            printf '%s  %s\n' "$want_sha" "$tmp/hc.tar.gz" | sha256sum -c -
+            tar -xzf "$tmp/hc.tar.gz" -C "$tmp"
+            install -m 0755 "$tmp/herdr-core" "$bin_dir/herdr-core"
+            ln -sf herdr-core "$bin_dir/hc"
+          fi
+          echo "$bin_dir" >> "$GITHUB_PATH"
+          "$bin_dir/hc" --version
       - name: flutter pub get
         working-directory: flutter
         run: flutter pub get
       - name: run QA matrix
-        run: make qa QA_MUXERS=auto QA_NETS=clean,slow
+        run: make qa QA_MUXERS=auto QA_NETS=clean,slow QA_REQUIRE_EXECUTED=1
       - name: upload QA evidence
         if: always()
         uses: actions/upload-artifact@v4

@@ -31,6 +31,56 @@ abstract interface class RoomAgentsDecoder {
   });
 }
 
+/// Extension decoding sealed [RoomNode.agentsBlob] entries across a [RoomInfo].
+extension RoomInfoAgentsDecoding on RoomInfo {
+  /// Returns a copy of this room where every node with a sealed
+  /// [RoomNode.agentsBlob] has its [RoomNode.agents] populated by verifying,
+  /// unsealing, decrypting, and validating the blob against [identity].
+  ///
+  /// Any node whose blob fails verification/decryption or is not addressed to
+  /// [identity] yields an empty agent list (fail closed). Nodes without a blob
+  /// keep their existing [RoomNode.agents] (empty for JSON-parsed nodes).
+  RoomInfo withDecodedAgents(
+    RoomIdentity identity, {
+    required RoomAgentsDecoder decoder,
+  }) {
+    final seed = decoder.identitySeed32(identity);
+    return RoomInfo(
+      room: room,
+      self: self,
+      devices: devices,
+      relayHostKey: relayHostKey,
+      nodes: [
+        for (final node in nodes)
+          if (node.agentsBlob != null)
+            _decodeNodeAgents(node, seed, decoder)
+          else
+            node,
+      ],
+    );
+  }
+
+  RoomNode _decodeNodeAgents(
+    RoomNode node,
+    Uint8List? seed,
+    RoomAgentsDecoder decoder,
+  ) {
+    if (seed == null) {
+      return node.withAgents(const <RoomAgent>[], verified: false);
+    }
+    final decoded = decoder.tryOpenRoomAgentsBlob(
+      blob: node.agentsBlob!,
+      roomId: room,
+      hostKey: node.hostKey,
+      recipientSeed: seed,
+    );
+    return node.withAgents(
+      decoded ?? const <RoomAgent>[],
+      verified: decoded != null,
+    );
+  }
+}
+
 /// Parses an OpenSSH `authorized_keys` line (`ssh-ed25519 <base64> [comment]`)
 /// into its raw 32-byte Ed25519 public key, or null on any format error.
 Uint8List? parseEd25519HostKey(String hostKey) {

@@ -136,9 +136,9 @@ func TestBinder3WayHandshakeAndLossRetry(t *testing.T) {
 			chal := link.EncodeGeneveBindChallenge(vni, nonce)
 			go binder.HandleControl(vni, mappedFrom, chal[link.GeneveHeaderLen:])
 		case link.GeneveBindAnswer:
-			gotNonce, ok := link.DecodeGeneveBindAnswer(payload)
-			if !ok || gotNonce != nonce {
-				t.Errorf("bad BindAnswer nonce: %x, %v", gotNonce, ok)
+			gotNonce, gotTok, ok := link.DecodeGeneveBindAnswer(payload)
+			if !ok || gotNonce != nonce || gotTok != tok {
+				t.Errorf("bad BindAnswer: nonce=%x tok=%q ok=%v", gotNonce, gotTok, ok)
 				return len(p), nil
 			}
 			// Drop the first BindAnswer to exercise BindAnswer retry.
@@ -276,8 +276,8 @@ func TestBinderWaitAckRefreshesChallengeAfterRejection(t *testing.T) {
 			chal := link.EncodeGeneveBindChallenge(vni, nonce)
 			go binder.HandleControl(vni, relayAddr, chal[link.GeneveHeaderLen:])
 		case link.GeneveBindAnswer:
-			gotNonce, ok := link.DecodeGeneveBindAnswer(payload)
-			if !ok {
+			gotNonce, gotTok, ok := link.DecodeGeneveBindAnswer(payload)
+			if !ok || gotTok != tok {
 				return len(p), nil
 			}
 			// Simulate R consuming and rejecting nonce1 (e.g. stale dataSeq
@@ -299,5 +299,43 @@ func TestBinderWaitAckRefreshesChallengeAfterRejection(t *testing.T) {
 	}
 	if got := reqCount.Load(); got < 2 {
 		t.Fatalf("reqCount = %d; want >= 2 (Phase 2 must refresh BindReq)", got)
+	}
+}
+
+func TestBinderUnbindEmitsValidControlDatagram(t *testing.T) {
+	t.Parallel()
+	const vni = uint32(0x789abc)
+	const tok = "0123456789abcdef0123456789abcdef"
+	relayAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9123}
+
+	var (
+		mu  sync.Mutex
+		got []byte
+		dst net.Addr
+	)
+	closedCh := make(chan struct{})
+	defer close(closedCh)
+	b := NewBinder(func(p []byte, a net.Addr) (int, error) {
+		mu.Lock()
+		got = append([]byte(nil), p...)
+		dst = a
+		mu.Unlock()
+		return len(p), nil
+	}, closedCh)
+
+	b.Unbind(relayAddr, vni, tok)
+
+	mu.Lock()
+	defer mu.Unlock()
+	et, gotVNI, ok := link.ParseGeneveHeader(got)
+	if !ok || et != link.GeneveProtoControl || gotVNI != vni {
+		t.Fatalf("Unbind header = (%x, %x, %v)", et, gotVNI, ok)
+	}
+	gotTok, ok := link.DecodeGeneveUnbind(got[link.GeneveHeaderLen:])
+	if !ok || gotTok != tok {
+		t.Fatalf("DecodeGeneveUnbind = (%q, %v), want (%q, true)", gotTok, ok, tok)
+	}
+	if dst.String() != relayAddr.String() {
+		t.Fatalf("Unbind dst = %v, want %v", dst, relayAddr)
 	}
 }

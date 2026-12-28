@@ -52,6 +52,19 @@ type RelayTransport interface {
 	Relay(ctx context.Context, req RelayReq) (RelayResp, error)
 }
 
+// RelayStreamTransport is an optional interface implemented by a RelayTransport
+// that streams peer-relay and external AMP offers incrementally as the server
+// arms them.
+//
+// RelayStream sends req and invokes onOffer for each RelayOffer as it arrives.
+// Returning false from onOffer stops streaming early without treating the stop
+// as an error. When the server finishes streaming, RelayStream returns the
+// terminal RelayResp (for example, OK:false with Code:ErrCodeNoRelay when zero
+// offers arrived, or OK:true when at least one offer was streamed).
+type RelayStreamTransport interface {
+	RelayStream(ctx context.Context, req RelayReq, onOffer func(RelayOffer) bool) (RelayResp, error)
+}
+
 // RelayPunch is one live punch signaling channel: the caller writes a PunchReq
 // (its one-time token and its own candidates) and reads the node's PunchResp.
 type RelayPunch interface {

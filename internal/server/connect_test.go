@@ -311,8 +311,9 @@ func TestConnectInviteCodeStaysUnrestricted(t *testing.T) {
 	})
 
 	res := <-done
-	if res.code != 0 || res.stderr != "" || !strings.Contains(res.out, `exec "$bin" connect --relay`) {
-		t.Fatalf("approved invite = (%d, stderr=%q, stdout=%q), want bootstrapScript", res.code, res.stderr, res.out)
+	wantWait := "tunn.sh: waiting for approval in room " + h.room.ID + " (key " + gossh.FingerprintSHA256(nodeSigner.PublicKey()) + ")..."
+	if res.code != 0 || !strings.Contains(res.stderr, wantWait) || !strings.Contains(res.out, `exec "$bin" connect --relay`) {
+		t.Fatalf("approved invite = (%d, stderr=%q, stdout=%q), want bootstrapScript and stderr %q", res.code, res.stderr, res.out, wantWait)
 	}
 	lr, ok, err := h.s.Mesh.Store.Lookup(nodeKey)
 	if err != nil || !ok || !lr.IsNode() {
@@ -504,8 +505,9 @@ func TestConnectCodeWithName(t *testing.T) {
 	}
 
 	res := <-done
-	if res.code != 0 || res.stderr != "" || !strings.Contains(res.out, `exec "$bin" connect --relay`) {
-		t.Fatalf("approved connect --code --name = %+v", res)
+	wantWait := "tunn.sh: waiting for approval in room " + h.room.ID + " (key " + gossh.FingerprintSHA256(nodeSigner.PublicKey()) + ")..."
+	if res.code != 0 || !strings.Contains(res.stderr, wantWait) || !strings.Contains(res.out, `exec "$bin" connect --relay`) {
+		t.Fatalf("approved connect --code --name = %+v, want stderr %q", res, wantWait)
 	}
 	lr, ok, err := h.s.Mesh.Store.Lookup(nodeKey)
 	if err != nil || !ok || !lr.IsNode() || lr.Node.Name != "rig-code" {

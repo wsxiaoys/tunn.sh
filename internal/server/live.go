@@ -6,12 +6,18 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/url"
 	"os"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/hashicorp/yamux"
+
+	"tunn.sh/internal/edgehttp"
+	"tunn.sh/internal/expose"
 	"tunn.sh/internal/interedge"
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/metrics"
@@ -25,6 +31,7 @@ import (
 type live struct {
 	mesh      *mesh.Mesh
 	pair      *pair.Registry
+	expose    *expose.Registry
 	interEdge *interedge.Listener // nil without Config.EdgeAddr
 	peers     *interedge.Pool     // nil without Config.EdgeAddr
 	edgeAddr  string              // Config.EdgeAddr, resolved
@@ -33,6 +40,9 @@ type live struct {
 }
 
 func (lv *live) close() {
+	if lv.expose != nil {
+		lv.expose.Close()
+	}
 	if lv.interEdge != nil {
 		_ = lv.interEdge.Close()
 	}
@@ -87,13 +97,25 @@ func openLive(cfg Config, m *metrics.Metrics) (live, error) {
 		// long as the process. The lease advertises edgeAddr verbatim.
 		ctx, stop := context.WithCancel(context.Background())
 		lv.mesh = mesh.NewRedis(ctx, st, c, edgeID, edgeAddr, cfg.EdgeRegion)
+		lv.expose = expose.New(ctx, expose.Options{
+			Store:    st,
+			Redis:    c,
+			EdgeID:   edgeID,
+			EdgeAddr: edgeAddr,
+		})
+		exposeEnabled := normalizeExposeDomain(cfg.ExposeDomain) != ""
 		if edgeAddr != "" {
-			// Every stream another edge opens here is a splice to a node
-			// this edge holds.
-			lv.interEdge, err = interedge.Listen(edgeAddr, edgeID, lv.mesh.ServeSplice)
+			// Streams from peer edges carry either node splices or forwarded
+			// public expose HTTP/WS/SSE requests.
+			msh := lv.mesh
+			exp := lv.expose
+			lv.interEdge, err = interedge.Listen(edgeAddr, edgeID, func(st *yamux.Stream, peer string) {
+				serveInterEdgeStream(ctx, st, peer, msh, exp, exposeEnabled, m)
+			})
 			lv.peers = lv.mesh.Peers()
 		}
 		if err != nil {
+			lv.expose.Close()
 			stop()
 			_ = c.Close()
 			return live{}, fmt.Errorf("inter-edge: %w", err)
@@ -105,9 +127,13 @@ func openLive(cfg Config, m *metrics.Metrics) (live, error) {
 				_ = c.Close()
 			})
 		}
-		// A claimer waits on the mesh's change feed: an approval adds a
-		// member, a room.changed from whichever edge approved.
-		lv.pair = pair.NewRedis(c, lv.mesh.Watch)
+		// A claimer waits on room-scoped room.changed notifications for the
+		// claimed link's room: an approval adds a member, a room.changed from
+		// whichever edge approved.
+		lv.pair = pair.NewRedis(c, func(roomID string) (<-chan struct{}, func()) {
+			w := lv.mesh.WatchRoom(roomID, mesh.WatchRoomChanged)
+			return w.C(), w.Close
+		})
 		lv.desc = "redis (edge " + edgeID + ")"
 		if cfg.EdgeRegion != "" {
 			lv.desc = "redis (edge " + edgeID + ", region " + cfg.EdgeRegion + ")"
@@ -118,8 +144,41 @@ func openLive(cfg Config, m *metrics.Metrics) (live, error) {
 		if err != nil {
 			return live{}, err
 		}
-		return live{mesh: mesh.New(st), pair: pair.New(), desc: "local"}, nil
+		return live{
+			mesh:   mesh.New(st),
+			pair:   pair.New(),
+			expose: expose.New(context.Background(), expose.Options{Store: st}),
+			desc:   "local",
+		}, nil
 	}
+}
+
+func serveInterEdgeStream(
+	ctx context.Context,
+	st *yamux.Stream,
+	peer string,
+	msh *mesh.Mesh,
+	exp *expose.Registry,
+	exposeEnabled bool,
+	m *metrics.Metrics,
+) {
+	_ = st.SetDeadline(time.Now().Add(interedge.OpenTimeout))
+	open, err := interedge.ReadOpen(st)
+	if err != nil {
+		slog.Warn("inter-edge stream read failed", "peer", peer, "err", err)
+		_ = st.Close()
+		return
+	}
+	if open.Kind == interedge.KindExposeHTTP {
+		if !exposeEnabled || exp == nil {
+			_ = interedge.WriteResult(st, interedge.ResultOffline)
+			_ = st.Close()
+			return
+		}
+		edgehttp.ServeInterEdgeExpose(ctx, st, open.Target, exp, m, slog.Default())
+		return
+	}
+	msh.ServeSpliceOpen(st, peer, open)
 }
 
 // edgeIdentity names this edge in tunn:edge:<id>. The id is the hostname

@@ -132,7 +132,7 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
     ShareToAgentNodeOption? matched;
     if (previousNode != null) {
       for (final candidate in nodes) {
-        if (candidate.name == previousNode.name && candidate.isOnline) {
+        if (candidate.name == previousNode.name && candidate.isSelectable) {
           matched = candidate;
           break;
         }
@@ -218,7 +218,7 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
   }
 
   void _selectNode(ShareToAgentNodeOption node) {
-    if (!node.isOnline || _uploading || node.name == _selectedNode?.name) {
+    if (!node.isSelectable || _uploading || node.name == _selectedNode?.name) {
       return;
     }
     final previousNode = _selectedNode;
@@ -331,7 +331,7 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
       !_uploading &&
       !_annotating &&
       _selectedNode != null &&
-      _selectedNode!.isOnline &&
+      _selectedNode!.isSelectable &&
       _selectedHarness.isNotEmpty &&
       _hasContent;
 

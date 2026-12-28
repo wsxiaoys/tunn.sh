@@ -211,7 +211,7 @@ func TestProbeNowHedgedDialHandsOffToRunOnDetach(t *testing.T) {
 		}
 
 		// Detach transport #1 while the hedged dial is still in flight, and
-		// wait until Run() exits Backoff[0] (50ms) and reaches its dial step.
+		// wait until Run() immediately reaches its dial step (0ms backoff).
 		mu.Lock()
 		c1, s1 := firstC, firstS
 		mu.Unlock()

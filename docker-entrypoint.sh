@@ -34,12 +34,14 @@
 #                 address so the mapping survives; unset = off
 #   TUNN_NODE_RATE bytes per second a node's relayed data streams (ssh -J)
 #                 may move in aggregate, both directions together,
-#                 after its first burst (default 125000; 0 = no limit)
+#                 after its first burst (default 1250000; 0 = no limit)
 #   TUNN_METRICS_ADDR HTTP listen address for Prometheus /metrics on a dedicated
 #                 internal server, e.g. ":9091" (unset = off)
 #   TUNN_EXEC_UPSTREAMS JSON object mapping SSH username to HTTP(S) upstream
 #                 origin for exec proxy routing, e.g.
 #                 '{"ops":"http://127.0.0.1:8090"}' (unset = off)
+#   TUNN_EXPOSE_DOMAIN dedicated public domain for ssh -R web expose, e.g.
+#                 "expose.example.com" (unset = off)
 #
 # tunn.sh (HTTP/WebSocket relay for the mobile app and :443 fallback):
 #   TUNN_WEB_ADDR       relay HTTP/WebSocket listen address (default :8080; empty = off)

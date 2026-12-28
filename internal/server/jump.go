@@ -23,14 +23,26 @@ type forwardData struct {
 	OriginPort uint32
 }
 
-func (s *Server) handleDirectTCPIP(_ *ssh.Server, _ *gossh.ServerConn, nc gossh.NewChannel, ctx ssh.Context) {
+func (s *Server) handleDirectTCPIP(_ *ssh.Server, conn *gossh.ServerConn, nc gossh.NewChannel, ctx ssh.Context) {
+	if s.shutdownCtx != nil && s.shutdownCtx.Err() != nil {
+		_ = nc.Reject(gossh.ConnectionFailed, "server shutting down")
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return
+	}
+	key := contextKey(ctx)
+	if key == "" {
+		s.metrics.IncRelayStreamRejected("unauthorized")
+		_ = nc.Reject(gossh.Prohibited, "SSH public key required")
+		return
+	}
 	var d forwardData
 	if err := gossh.Unmarshal(nc.ExtraData(), &d); err != nil {
 		s.metrics.IncRelayStreamRejected("error")
 		_ = nc.Reject(gossh.ConnectionFailed, "bad forward request")
 		return
 	}
-	key := contextKey(ctx)
 	if _, _, err := s.Mesh.Store.Lookup(key); err != nil {
 		s.metrics.IncRelayStreamRejected("unavailable")
 		slog.Warn("ssh -J lookup failed", "err", err)
@@ -94,7 +106,7 @@ func (s *Server) openTarget(ctx context.Context, key, host, kind string) (*mesh.
 	if err != nil {
 		return nil, nil, err
 	}
-	st, err := s.Mesh.Open(t, kind)
+	st, err := s.Mesh.Open(ctx, t, kind)
 	if err != nil && errors.Is(err, mesh.ErrOffline) {
 		stale := t.LeaseEpoch()
 		if werr := s.wakeIfOffline(ctx, key, host, err, stale, stale != ""); werr != nil {
@@ -104,7 +116,7 @@ func (s *Server) openTarget(ctx context.Context, key, host, kind string) (*mesh.
 		if err != nil {
 			return nil, nil, err
 		}
-		st, err = s.Mesh.Open(t, kind)
+		st, err = s.Mesh.Open(ctx, t, kind)
 	}
 	return t, st, err
 }

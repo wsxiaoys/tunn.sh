@@ -84,6 +84,13 @@ func SSH443URL(relay string) (string, bool) {
 // loser's context is cancelled and any late-arriving loser connection is
 // closed.
 func DialSSH443Auto(ctx context.Context, dialTCP, dialWS func(context.Context) (net.Conn, error)) (net.Conn, error) {
+	conn, _, err := DialSSH443AutoResult(ctx, dialTCP, dialWS)
+	return conn, err
+}
+
+// DialSSH443AutoResult is DialSSH443Auto, also reporting whether the winning
+// connection came from dialWS (true) or dialTCP (false).
+func DialSSH443AutoResult(ctx context.Context, dialTCP, dialWS func(context.Context) (net.Conn, error)) (net.Conn, bool, error) {
 	type result struct {
 		conn net.Conn
 		err  error
@@ -135,11 +142,11 @@ func DialSSH443Auto(ctx context.Context, dialTCP, dialWS func(context.Context) (
 	case r := <-resCh:
 		remaining--
 		if r.err == nil {
-			return r.conn, nil
+			return r.conn, r.isWS, nil
 		}
 		tcpErr = r.err
 		if ctx.Err() != nil {
-			return nil, tcpErr
+			return nil, false, tcpErr
 		}
 		startWS()
 		remaining++
@@ -149,7 +156,7 @@ func DialSSH443Auto(ctx context.Context, dialTCP, dialWS func(context.Context) (
 	case <-ctx.Done():
 		tcpCancel()
 		drainLater(remaining)
-		return nil, ctx.Err()
+		return nil, false, ctx.Err()
 	}
 
 	for remaining > 0 {
@@ -163,7 +170,7 @@ func DialSSH443Auto(ctx context.Context, dialTCP, dialWS func(context.Context) (
 					wsCancel()
 				}
 				drainLater(remaining)
-				return r.conn, nil
+				return r.conn, r.isWS, nil
 			}
 			if r.isWS {
 				wsErr = r.err
@@ -174,11 +181,11 @@ func DialSSH443Auto(ctx context.Context, dialTCP, dialWS func(context.Context) (
 			tcpCancel()
 			wsCancel()
 			drainLater(remaining)
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		}
 	}
 	if wsErr != nil {
-		return nil, wsErr
+		return nil, false, wsErr
 	}
-	return nil, tcpErr
+	return nil, false, tcpErr
 }

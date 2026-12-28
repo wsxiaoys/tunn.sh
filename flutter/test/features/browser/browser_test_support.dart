@@ -94,9 +94,8 @@ class FakeBrowserWebViewDriver implements BrowserWebViewDriver {
 
   int siteDataClears = 0;
 
-  /// Each `updateProxy` call, as `(host, port, user, password)`.
-  final List<(String, int, String, String)> proxyUpdates =
-      <(String, int, String, String)>[];
+  /// Each `updateProxy` call, as `(host, port)`.
+  final List<(String, int)> proxyUpdates = <(String, int)>[];
 
   /// Each `evaluateJavaScript` script passed to the driver, in order.
   final List<String> evaluatedScripts = <String>[];
@@ -118,14 +117,12 @@ class FakeBrowserWebViewDriver implements BrowserWebViewDriver {
   Future<void> updateProxy({
     required String host,
     required int port,
-    required String user,
-    required String password,
   }) async {
     final gate = proxyGate;
     if (gate != null) {
       await gate;
     }
-    proxyUpdates.add((host, port, user, password));
+    proxyUpdates.add((host, port));
   }
 
   @override

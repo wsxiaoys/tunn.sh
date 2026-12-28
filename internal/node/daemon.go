@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -264,11 +265,24 @@ func installWindowsDaemon(cfg Config, spec usersvc.Spec, opt usersvc.Options, lo
 	return InstallResult{Path: path, System: systemTask}, true, nil
 }
 
+func hasArgFlag(argv []string, flagName string) bool {
+	prefix := flagName + "="
+	for _, a := range argv {
+		if a == flagName || strings.HasPrefix(a, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func windowsDaemonSpec(spec usersvc.Spec, systemTask bool) usersvc.Spec {
 	winSpec := spec
 	winSpec.UnitName = windowsTaskName
 	winSpec.System = systemTask
-	winSpec.Argv = append(append([]string(nil), spec.Argv...), "--log", spec.LogPath)
+	winSpec.Argv = append([]string(nil), spec.Argv...)
+	if !hasArgFlag(winSpec.Argv, "--log") {
+		winSpec.Argv = append(winSpec.Argv, "--log", spec.LogPath)
+	}
 	return winSpec
 }
 
@@ -502,6 +516,46 @@ func psQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
+// IsSystemTask reports whether an existing Windows Task Scheduler XML for the
+// daemon in stateDir was registered as a boot-level (--system / S4U) task.
+func IsSystemTask(stateDir string) bool {
+	if stateDir == "" {
+		return false
+	}
+	return taskXMLIsSystem(usersvc.TaskXMLPath(stateDir, windowsTaskName))
+}
+
+// DaemonLock is a held single-instance lock on $state/daemon.pid.
+type DaemonLock struct{ inner *daemonLock }
+
+// Release releases the underlying flock. Safe to call on a nil receiver.
+func (l *DaemonLock) Release() {
+	if l != nil && l.inner != nil {
+		l.inner.release()
+	}
+}
+
+// LockDaemon acquires the $state/daemon.pid single-instance flock for the
+// process lifetime and records os.Getpid(). Used by the unified local daemon
+// supervisor so starting/stopping/reloading the Node subsystem in-process never
+// releases or contends on the daemon's flock.
+func LockDaemon(stateDir string) (*DaemonLock, error) {
+	l, err := lockDaemon(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	return &DaemonLock{inner: l}, nil
+}
+
+// DaemonRunning reports whether a daemon currently holds $state/daemon.pid.
+func DaemonRunning(stateDir string) bool { return daemonRunning(stateDir) }
+
+// WatchStopEvent returns a derived context cancelled when the per-state-dir
+// Windows graceful-stop Event is signalled. On Unix it is a no-op.
+func WatchStopEvent(ctx context.Context, stateDir string) (context.Context, func()) {
+	return watchStopEvent(ctx, stateDir)
+}
+
 // pidFilePath is the pid file the daemon records itself in — and the file whose
 // flock (see lockDaemon) is its single-instance lock. It lives in the state
 // dir, so it is not deleted with the cache; the name says whose lock it is.
@@ -630,18 +684,19 @@ type DaemonStatus struct {
 	// Live connection state, present only while Running and daemon.json is
 	// readable. Since is a pointer so a zero value is omitted from the JSON
 	// when the daemon is not running.
-	State      string     `json:"state,omitempty"`
-	Room       string     `json:"room,omitempty"`
-	Node       string     `json:"node,omitempty"`
-	Relay      string     `json:"relay,omitempty"`
-	Transport  string     `json:"transport,omitempty"`
-	NAT        string     `json:"nat,omitempty"`
-	DirectPort int        `json:"direct_port,omitempty"`
-	Candidates int        `json:"candidates,omitempty"`
-	Shell      string     `json:"shell,omitempty"`
-	Since      *time.Time `json:"since,omitempty"`
-	LastError  string     `json:"last_error,omitempty"`
-	RetryIn    string     `json:"retry_in,omitempty"`
+	State           string           `json:"state,omitempty"`
+	Room            string           `json:"room,omitempty"`
+	Node            string           `json:"node,omitempty"`
+	Relay           string           `json:"relay,omitempty"`
+	Transport       string           `json:"transport,omitempty"`
+	NAT             string           `json:"nat,omitempty"`
+	DirectPort      int              `json:"direct_port,omitempty"`
+	Candidates      int              `json:"candidates,omitempty"`
+	Shell           string           `json:"shell,omitempty"`
+	Since           *time.Time       `json:"since,omitempty"`
+	LastError       string           `json:"last_error,omitempty"`
+	RetryIn         string           `json:"retry_in,omitempty"`
+	InboundSessions []InboundSession `json:"inbound_sessions,omitempty"`
 }
 
 // Status inspects the local node installation: whether the daemon is running
@@ -695,6 +750,7 @@ func Status(cfg Config) DaemonStatus {
 			}
 			st.LastError = ls.LastError
 			st.RetryIn = ls.RetryIn
+			st.InboundSessions = ls.InboundSessions
 		}
 	}
 	if st.Mode == "" {
@@ -811,6 +867,9 @@ func daemonArgs(cfg Config, bin string) []string {
 	}
 	if cfg.NoMDNS {
 		args = append(args, "--mdns=false")
+	}
+	if len(cfg.ExtraDaemonArgs) > 0 {
+		args = append(args, cfg.ExtraDaemonArgs...)
 	}
 	return args
 }

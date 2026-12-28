@@ -87,12 +87,6 @@ class _PollingFakeService implements RoomManagementService {
   }) async {}
 
   @override
-  Future<void> editNodeNote({
-    required String name,
-    required String note,
-  }) async {}
-
-  @override
   Future<void> setNodeRestricted(String name, bool restricted) async {}
 
   @override
@@ -303,12 +297,13 @@ void main() {
 
         final commands = <String>[];
         final nativeService = NativeRoomManagementService(
-          roomController: roomController,
+          readRoom: () => roomController.room,
+          readIdentity: () => roomController.identity,
+          readRelay: () => roomController.relay,
           repository: repo,
           clock: () => now,
           invoke: ({
             required relay,
-            required user,
             required keyPem,
             required relayHostKey,
             required cmd,

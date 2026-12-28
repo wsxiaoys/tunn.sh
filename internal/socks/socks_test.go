@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -20,9 +21,39 @@ import (
 	"tunn.sh/internal/device"
 	"tunn.sh/internal/device/exitdial"
 	"tunn.sh/internal/device/relayssh"
+	"tunn.sh/internal/proxyutil"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/linktest"
 )
+
+// SOCKS5 wire constants used by unit tests (RFC 1928 / RFC 1929).
+const (
+	socksVersion = 0x05
+	authVersion  = 0x01
+	cmdConnect   = 0x01
+
+	methodNoAuth   = 0x00
+	methodUserPass = 0x02
+	methodNone     = 0xff
+
+	atypIPv4   = 0x01
+	atypDomain = 0x03
+	atypIPv6   = 0x04
+
+	repSuccess              = 0x00
+	repGeneralFailure       = 0x01
+	repConnectionNotAllowed = 0x02
+	repNetworkUnreachable   = 0x03
+	repHostUnreachable      = 0x04
+	repConnectionRefused    = 0x05
+	repTTLExpired           = 0x06
+	repCommandNotSupported  = 0x07
+	repAddrNotSupported     = 0x08
+)
+
+func formatBasicProxyAuth(user, pass string) string {
+	return "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
+}
 
 // ── test scaffolding ────────────────────────────────────────────────────────
 
@@ -594,21 +625,22 @@ func TestTunnTargetsRejected(t *testing.T) {
 	routeRelay(t, fn.addr)
 
 	cases := map[string]struct {
-		nodes []NodeEntry
-		host  string
+		nodes   []NodeEntry
+		host    string
+		wantRep byte
 	}{
-		"unknown node":     {[]NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}}, "ghost.tunn"},
-		"multi-label name": {[]NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}}, "a.b.tunn"},
-		"bare .tunn":       {[]NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}}, ".tunn"},
-		"no pinned key":    {[]NodeEntry{{Name: "laptop"}}, "laptop.tunn"},
+		"unknown node":     {[]NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}}, "ghost.tunn", repHostUnreachable},
+		"multi-label name": {[]NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}}, "a.b.tunn", repConnectionNotAllowed},
+		"bare .tunn":       {[]NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}}, ".tunn", repConnectionNotAllowed},
+		"no pinned key":    {[]NodeEntry{{Name: "laptop"}}, "laptop.tunn", repHostUnreachable},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			ft := routeRelay(t, fn.addr)
 			s := startSocks(t, signer, tc.nodes)
 			_, rep := via(t, s, tc.host, 8080)
-			if rep != repHostUnreachable {
-				t.Fatalf("reply = %#x, want 0x04 (host unreachable)", rep)
+			if rep != tc.wantRep {
+				t.Fatalf("reply = %#x, want %#x", rep, tc.wantRep)
 			}
 			// The target is refused before any node dial: a bare or malformed
 			// room name must never fall through to a direct dial either.
@@ -736,9 +768,7 @@ func TestResetRebindsReclaimedListener(t *testing.T) {
 
 	// The reclaim: the listening socket is gone and the accept loop has exited,
 	// exactly as a backgrounded app's listener is torn down.
-	s.lnMu.Lock()
-	_ = s.ln.Close()
-	s.lnMu.Unlock()
+	_ = s.initLn.Close()
 
 	got, err := s.Reset()
 	if err != nil {
@@ -765,9 +795,7 @@ func TestResetFallsBackToFreshPort(t *testing.T) {
 
 	addr := s.Addr()
 	// Reclaim the listener, then hold its port so it cannot be rebound.
-	s.lnMu.Lock()
-	_ = s.ln.Close()
-	s.lnMu.Unlock()
+	_ = s.initLn.Close()
 	blocker, err := net.Listen("tcp", addr)
 	if err != nil {
 		t.Fatalf("occupy %s: %v", addr, err)
@@ -840,7 +868,7 @@ func TestRejectsSelfConnection(t *testing.T) {
 		t.Fatalf("Atoi(%q): %v", portStr, err)
 	}
 
-	for _, host := range []string{"127.0.0.1", "localhost", "LOCALHOST.", "::1", "::ffff:127.0.0.1"} {
+	for _, host := range []string{"127.0.0.1", "localhost", "LOCALHOST.", "sub.localhost", "a.b.LOCALHOST.", "::1", "::ffff:127.0.0.1"} {
 		c, m := greet(t, addr, methodUserPass)
 		if m != methodUserPass {
 			t.Fatalf("greet(%s): method = 0x%02x, want 0x%02x", host, m, methodUserPass)
@@ -855,14 +883,59 @@ func TestRejectsSelfConnection(t *testing.T) {
 	}
 
 	// Numeric port comparison catches non-canonical leading-zero ports (e.g. HTTP CONNECT).
-	if !s.isSelfTarget("127.0.0.1", "0"+portStr) {
+	if !proxyutil.IsSelfTargetAddr("127.0.0.1", "0"+portStr, s.Addr()) {
 		t.Errorf("isSelfTarget(127.0.0.1, %q) = false, want true", "0"+portStr)
 	}
-	if !s.isSelfTarget("[::1]", portStr) {
+	if !proxyutil.IsSelfTargetAddr("[::1]", portStr, s.Addr()) {
 		t.Errorf("isSelfTarget([::1], %q) = false, want true", portStr)
 	}
-	if s.isSelfTarget("127.0.0.1", strconv.Itoa(port+1)) {
+	if proxyutil.IsSelfTargetAddr("127.0.0.1", strconv.Itoa(port+1), s.Addr()) {
 		t.Errorf("isSelfTarget(127.0.0.1, %d) = true, want false", port+1)
+	}
+}
+
+// TestRejectsEmptySOCKS5Domain verifies that a SOCKS5 CONNECT with a
+// zero-length ATYP=0x03 domain (or unsupported ATYP) receives
+// repAddrNotSupported (0x08).
+func TestRejectsEmptySOCKS5Domain(t *testing.T) {
+	t.Parallel()
+	s := startSocks(t, testSigner(t), nil)
+	addr := s.Addr()
+
+	cases := []struct {
+		name string
+		req  []byte
+	}{
+		{
+			name: "empty domain",
+			req:  []byte{socksVersion, cmdConnect, 0x00, atypDomain, 0x00, 0x00, 80},
+		},
+		{
+			name: "unsupported atyp",
+			req:  []byte{socksVersion, cmdConnect, 0x00, 0x09, 0x00, 80},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, m := greet(t, addr, methodUserPass)
+			defer c.Close()
+			if m != methodUserPass {
+				t.Fatalf("greet: method = 0x%02x, want 0x%02x", m, methodUserPass)
+			}
+			if st := authenticate(t, c, s.Username(), s.Password()); st != 0x00 {
+				t.Fatalf("auth: status = 0x%02x, want 0x%02x", st, 0x00)
+			}
+			if _, err := c.Write(tc.req); err != nil {
+				t.Fatalf("write request: %v", err)
+			}
+			var rep [10]byte
+			if _, err := io.ReadFull(c, rep[:]); err != nil {
+				t.Fatalf("read reply: %v", err)
+			}
+			if rep[0] != socksVersion || rep[1] != repAddrNotSupported {
+				t.Fatalf("reply = %x, want rep=0x%02x (repAddrNotSupported)", rep[:2], repAddrNotSupported)
+			}
+		})
 	}
 }
 

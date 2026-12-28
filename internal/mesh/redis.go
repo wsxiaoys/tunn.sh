@@ -53,6 +53,9 @@ const (
 	// lastSeenTTL is how long a node's last-seen timestamp outlives its
 	// disconnect in Redis so offline errors can report how long it has been away.
 	lastSeenTTL = 24 * time.Hour
+	// noteCacheTTL is how long a node's last-known NOTES.md description outlives
+	// its disconnect in Redis so sleeping/offline nodes still show it in `info`.
+	noteCacheTTL = 30 * 24 * time.Hour
 )
 
 // The background cadence's retry shape (redisretry.Policy) and the one
@@ -82,6 +85,7 @@ var presenceResyncInterval = 60 * time.Second
 func redisNodeKey(key string) string       { return redisNodePrefix + key }
 func redisNodeAgentsKey(key string) string { return redisNodePrefix + key + ":agents" }
 func redisNodeSeenKey(key string) string   { return redisNodePrefix + key + ":seen" }
+func redisNodeNoteKey(key string) string   { return redisNodePrefix + key + ":note" }
 func redisEdgeKey(id string) string        { return redisEdgePrefix + id }
 func redisEdgeNodesKey(id string) string   { return redisEdgePrefix + id + ":nodes" }
 
@@ -124,6 +128,10 @@ type nodeLease struct {
 	// a node that reported none, and an old edge that never reads it, both
 	// round-trip unchanged.
 	NAT string `json:"nat,omitempty"`
+	// Note is the node's normalized frontmatter description from its local
+	// NOTES.md, carried on the lease so every edge shows it in `info` with zero
+	// extra Redis round trips while the node is online.
+	Note string `json:"note,omitempty"`
 	// PublicIP is the node's observed TCP source IP at its holding edge, so a
 	// peer-relay pick on any edge can detect a co-located relay behind a
 	// disjoint private subnet. Additive and omitempty: an edge that never
@@ -147,7 +155,7 @@ type nodeLease struct {
 // The byte and stream counters stay at the holding edge (advisory).
 func (l nodeLease) info(key, name string) NodeInfo {
 	return NodeInfo{Name: name, Key: key, HostKey: l.HostKey, Platform: l.Platform, Shell: l.Shell,
-		Kinds: l.Kinds, NAT: l.NAT, Client: l.Client.Clone(),
+		Kinds: l.Kinds, NAT: l.NAT, Note: l.Note, Client: l.Client.Clone(),
 		Since: l.Since, EdgeID: l.EdgeID, Region: l.Region}
 }
 
@@ -214,6 +222,15 @@ type redisDirectory struct {
 	// clearPresence on a lost subscription, so from then until the next
 	// resync every holder read falls back to Redis. Guarded by mu.
 	live bool
+	// clearGen increments on every clearPresence so an in-flight async
+	// resyncPresence cannot re-enable live after the subscription dropped.
+	// resyncActive/resyncOnline/resyncForget capture live node.online and
+	// forget events that arrive while readPresence is in flight so they are
+	// merged rather than clobbered when applyPresence commits. Guarded by mu.
+	clearGen     uint64
+	resyncActive int
+	resyncOnline map[string]nodeLease
+	resyncForget map[string]epoch
 
 	// refreshFails is how many lease refreshes have failed in a row, and
 	// refreshSince is when that run began (zero when the leases are healthy).
@@ -248,7 +265,7 @@ func newRedisDirectory(c *redis.Client, edgeID, edgeAddr, region string) *redisD
 
 func (d *redisDirectory) lease(n *Node, e epoch) nodeLease {
 	return nodeLease{EdgeID: d.edgeID, EdgeAddr: d.edgeAddr, Region: d.region, Epoch: e, Kinds: n.Kinds,
-		Candidates: n.Candidates(), NAT: n.NAT(), PublicIP: n.PublicIP,
+		Candidates: n.Candidates(), NAT: n.NAT(), Note: n.Note(), PublicIP: n.PublicIP,
 		Client: n.Client.Clone(),
 		Room:   n.Room, HostKey: n.HostKey, Platform: n.Platform, Shell: n.Shell, Since: n.Since}
 }
@@ -285,7 +302,10 @@ func NewRedis(ctx context.Context, st *store.Cache, c *redis.Client, edgeID, edg
 	bus.onRoomChanged = func(roomID string, rev uint64, closed bool) { m.peerRoomChanged(st, roomID, rev, closed) }
 	bus.onKick = dir.kickOlder
 	bus.onNodeOnline = func(key string, l nodeLease) { dir.nodeOnline(key, l) }
-	bus.onNodeOffline = func(key string, e epoch) { dir.forget(key, e) }
+	bus.onNodeOffline = func(key string, e epoch) string {
+		room, _ := dir.forgetRoom(key, e)
+		return room
+	}
 	bus.onLiveChanged = func(roomID, fp string) {
 		if fp != "" {
 			if obs := m.live(); obs != nil {
@@ -295,18 +315,41 @@ func NewRedis(ctx context.Context, st *store.Cache, c *redis.Client, edgeID, edg
 		m.reconcile.schedule(roomID)
 	}
 	bus.onUnsubscribed = func() {
+		bus.subGen.Add(1)
 		st.Unsubscribed()
 		dir.clearPresence()
-		bus.publish()
+		bus.publishAll()
 	}
 	bus.onResync = func() {
-		st.Resync()
-		dir.refresh()
-		dir.resyncPresence()
-		for _, roomID := range dir.rooms() {
-			m.reconcileRoom(roomID)
-		}
-		m.notifyRoomChanged("")
+		gen := bus.subGen.Add(1)
+		m.reconcile.scheduleResync(func() {
+			if bus.subGen.Load() != gen {
+				return
+			}
+			st.Resync()
+			if bus.subGen.Load() != gen {
+				return
+			}
+			dir.refresh()
+			if bus.subGen.Load() != gen {
+				return
+			}
+			dir.resyncPresence()
+			if bus.subGen.Load() != gen {
+				return
+			}
+			for _, roomID := range dir.rooms() {
+				if bus.subGen.Load() != gen {
+					return
+				}
+				m.reconcileRoom(roomID)
+			}
+			if bus.subGen.Load() != gen {
+				return
+			}
+			m.notifyRoomChanged("")
+			bus.publishAll()
+		})
 	}
 	m.nodes, m.events = dir, bus
 	if edgeAddr != "" {

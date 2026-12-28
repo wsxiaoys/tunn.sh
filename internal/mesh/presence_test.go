@@ -1,6 +1,7 @@
 package mesh
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -211,11 +212,18 @@ func TestPresenceNodeMovesHere(t *testing.T) {
 	if got := recvKick(t, old); got != "replaced by a newer connection with the same key" {
 		t.Fatalf("b's tunnel kicked with %q", got)
 	}
-	waitFor(t, "b drops its tunnel", func() bool { return b.node(f.room, gpu) == nil })
+	// Node.kick schedules sess.Close() after a 200ms AfterFunc, then Serve
+	// tears down streams and runs deferred unregister (which removes the local
+	// entry and publishes node.offline). Wait on old.done rather than polling
+	// with the 2s waitFor default, with headroom for 200ms + teardown under -race.
+	const kickTeardownTimeout = 200*time.Millisecond + 10*time.Second
 	select {
 	case <-old.done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(kickTeardownTimeout):
 		t.Fatal("b's Serve did not finish unregistering")
+	}
+	if b.node(f.room, gpu) != nil {
+		t.Fatal("b did not drop its tunnel")
 	}
 	fencePubSub(t, b, a)
 	if got := onlineNames(a, f.room); !slices.Equal(got, []string{"gpu"}) {
@@ -257,7 +265,7 @@ func TestPresenceForgottenOnSpliceOffline(t *testing.T) {
 	if err != nil || tg.node != nil {
 		t.Fatalf("resolve on a: %+v, %v; want a remote target", tg, err)
 	}
-	if _, err := a.m.Open(tg, proto.StreamSSH); !errors.Is(err, ErrOffline) {
+	if _, err := a.m.Open(context.Background(), tg, proto.StreamSSH); !errors.Is(err, ErrOffline) {
 		t.Fatalf("open = %v; want ErrOffline", err)
 	}
 	if got := onlineNames(a.m, f.room); len(got) != 0 {

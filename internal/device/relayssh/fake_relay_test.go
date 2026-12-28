@@ -292,6 +292,10 @@ func (f *fakeRelay) serveSignal(ch ssh.Channel) {
 		}
 		resp := proto.SignalResp{ID: req.ID}
 		switch req.Op {
+		case proto.SignalOpPing:
+			resp.OK = true
+		case proto.SignalOpCancel:
+			continue
 		case proto.SignalOpPunch:
 			if f.hangPunch.Load() {
 				continue

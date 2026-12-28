@@ -281,6 +281,20 @@ func TestTuiosAgentStatusFoldsProgramStatus(t *testing.T) {
 		t.Fatalf("tuiosAgentStatus (hook) = %+v, want %+v", got, want)
 	}
 
+	// Higher-priority program_status must overwrite a lower-priority record'''s app
+	// (and title), while HarnessID still acts as fallback when program_status has no app.
+	withRun(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		return []byte(`{"state":"working","harness_id":"fallback-agent","program_status":[
+			{"state":"working","app":"aider","title":"Build","msg":"Compiling"},
+			{"state":"blocked","kind":"permission","app":"claude","title":"Approve","msg":"Allow push?"}
+		]}`), nil
+	})
+	gotMeta, gotApp, gotTitle := tuiosAgentStatusMeta(context.Background(), "work", "w")
+	wantMeta := AgentStatus{State: "blocked", Kind: "permission", Msg: "Allow push?"}
+	if gotMeta == nil || *gotMeta != wantMeta || gotApp != "claude" || gotTitle != "Approve" {
+		t.Fatalf("tuiosAgentStatusMeta = (%+v, %q, %q), want (%+v, claude, Approve)", gotMeta, gotApp, gotTitle, wantMeta)
+	}
+
 	// Verbatim capture for a plain window with state "none" returns nil.
 	noneBytes := readTuiosFixture(t, "tuios_agent_state_none.json")
 	withRun(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
@@ -506,6 +520,19 @@ func TestTuiosTabActions(t *testing.T) {
 	wantPrompt := []string{"tuios", "new-window", "-s", "work", "--cwd", work, "codex", "--", "codex", "--", "refactor parser"}
 	if len(gotArgs) != 1 || !slices.Equal(gotArgs[0], wantPrompt) {
 		t.Fatalf("tuios prompt args = %#v, want [%#v]", gotArgs, wantPrompt)
+	}
+
+	gotArgs = nil
+	if _, err := DoTabAction(ctx, tu, TabRequest{
+		Action:    "new",
+		Workspace: "2",
+		Cwd:       work,
+	}); err != nil {
+		t.Fatalf("new workspace+cwd: %v", err)
+	}
+	wantWs := []string{"tuios", "new-window", "-s", "work", "--workspace", "2", "--cwd", work}
+	if len(gotArgs) != 1 || !slices.Equal(gotArgs[0], wantWs) {
+		t.Fatalf("tuios workspace args = %#v, want [%#v]", gotArgs, wantWs)
 	}
 }
 

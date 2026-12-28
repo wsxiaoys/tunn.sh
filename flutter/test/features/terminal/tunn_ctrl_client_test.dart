@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/features/terminal/data/tunn_ctrl_client.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
@@ -169,6 +170,7 @@ void main() {
         cwd: '',
         harness: '',
         prompt: '   \n\t  ',
+        workspace: '  \t ',
       );
       await pumpEventQueue();
       expect(transport.sentLines, [
@@ -176,6 +178,27 @@ void main() {
       ]);
       transport.respond('{"muxer":"herdr","tabs":[]}\n');
       expect(await future, const TermState(muxer: 'herdr'));
+    });
+
+    test('tab new sends trimmed workspace alongside cwd and harness', () async {
+      final future = client.tabAction(
+        TerminalTabAction.newTab,
+        cwd: '~/Projects/api',
+        harness: 'claude',
+        workspace: '  sess-ci  ',
+      );
+      await pumpEventQueue();
+      expect(transport.sentLines, [
+        jsonEncode({
+          'op': 'tab',
+          'action': 'new',
+          'cwd': '~/Projects/api',
+          'harness': 'claude',
+          'workspace': 'sess-ci',
+        }),
+      ]);
+      transport.respond('{"muxer":"rex","tabs":[]}\n');
+      expect(await future, const TermState(muxer: 'rex'));
     });
 
     test('tab new sends trimmed prompt alongside cwd and harness', () async {

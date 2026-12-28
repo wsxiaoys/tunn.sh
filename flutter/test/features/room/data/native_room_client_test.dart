@@ -25,13 +25,11 @@ void main() {
         invoke:
             ({
               required String relay,
-              required String user,
               required String keyPem,
               required String relayHostKey,
             }) async {
               calls.add({
                 'relay': relay,
-                'user': user,
                 'keyPem': keyPem,
                 'relayHostKey': relayHostKey,
               });
@@ -45,7 +43,6 @@ void main() {
       expect(info.nodes.single.name, 'laptop');
       expect(calls, hasLength(1));
       expect(calls.single['relay'], 'tunn.sh:22');
-      expect(calls.single['user'], 'tunn.sh');
       expect(calls.single['keyPem'], 'KEY-PEM');
     });
 
@@ -54,7 +51,6 @@ void main() {
         invoke:
             ({
               required String relay,
-              required String user,
               required String keyPem,
               required String relayHostKey,
             }) async => '{"error":"permission denied"}',
@@ -78,7 +74,6 @@ void main() {
         invoke:
             ({
               required String relay,
-              required String user,
               required String keyPem,
               required String relayHostKey,
             }) async => null,
@@ -102,7 +97,6 @@ void main() {
         invoke:
             ({
               required String relay,
-              required String user,
               required String keyPem,
               required String relayHostKey,
             }) async {

@@ -1288,3 +1288,89 @@ func (g *gatedReadConn) Read(b []byte) (int, error) {
 	}
 	return g.Conn.Read(b)
 }
+
+// holdNextReadConn buffers one Read result from the underlying conn and holds
+// returning it until release is closed, simulating an in-flight peer frame.
+type holdNextReadConn struct {
+	net.Conn
+	arm     atomic.Bool
+	release chan struct{}
+	once    sync.Once
+}
+
+func (c *holdNextReadConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if c.arm.Load() {
+		c.once.Do(func() { <-c.release })
+	}
+	return n, err
+}
+
+// TestWriteTriggeredProbeNotCancelledByStalePong verifies that an in-flight
+// framePong replying to a PING sent before a data write does not cancel the
+// write-triggered liveness probe when the transport silently blackholes.
+func TestWriteTriggeredProbeNotCancelledByStalePong(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ccfg := ClientDefaults()
+		ccfg.PingInterval = time.Hour
+		ccfg.DeadTimeout = time.Hour
+		ccfg.WriteProbeDelay = 80 * time.Millisecond
+		ccfg.ProbeTimeout = 100 * time.Millisecond
+		ccfg.Backoff = []time.Duration{10 * time.Millisecond}
+
+		h := newSynctestHarness(t)
+		releasePong := make(chan struct{})
+		var firstConn *holdNextReadConn
+		dial := func() (net.Conn, error) {
+			c, err := h.dial()
+			if err != nil {
+				return nil, err
+			}
+			if h.dials.Load() == 1 {
+				firstConn = &holdNextReadConn{Conn: c, release: releasePong}
+				return firstConn, nil
+			}
+			return c, nil
+		}
+		h.start(dial, ccfg)
+		h.confirmOpen()
+		cc := h.cl.Conn()
+		sc := h.sc
+
+		// Arm the in-flight framePong trap on the client's first transport,
+		// then send a PING at t0. The server replies with framePong, which
+		// blocks in firstConn.Read until releasePong is closed.
+		firstConn.arm.Store(true)
+		h.cl.s.queuePing()
+		synctest.Wait()
+
+		// Advance past t0, blackhole the transport, and write application data
+		// at t1 > t0 so writeLoop arms awaitingSince = t1.
+		time.Sleep(5 * time.Millisecond)
+		h.stall()
+		start := time.Now()
+		if _, err := cc.Write([]byte("after-stall")); err != nil {
+			t.Fatalf("write during stall: %v", err)
+		}
+		synctest.Wait()
+
+		// Deliver the stale in-flight framePong (for the t0 PING) at t2 > t1.
+		time.Sleep(2 * time.Millisecond)
+		close(releasePong)
+		synctest.Wait()
+
+		got := string(readN(t, sc, len("after-stall")))
+		elapsed := time.Since(start)
+		if got != "after-stall" {
+			t.Fatalf("post-stall server read = %q, want %q", got, "after-stall")
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("recovery took %v, want < 2s (PingInterval/DeadTimeout are 1h)", elapsed)
+		}
+		if d := h.dials.Load(); d < 2 {
+			t.Fatalf("dials = %d, want >= 2 (reattach after silent stall)", d)
+		}
+		h.close()
+	})
+}

@@ -541,36 +541,7 @@ void main() {
               },
             );
 
-            final proxyState = BrowserProxyState(
-              startProxy: () {
-                final completer = Completer<TunnSocksEndpoint>();
-                pendingOps.add(
-                  _PendingOp(
-                    id: nextOpId(),
-                    kind: _PendingOpKind.proxyStart,
-                    detail: 'startProxy',
-                    completeOk: () {
-                      if (!socksProxy.isRunning) {
-                        socksProxy.start(
-                          relay: 'tunn.sh',
-                          user: 'tunn',
-                          keyPem: 'KEY',
-                        );
-                      }
-                      if (!completer.isCompleted) {
-                        completer.complete(
-                          socksProxy.endpoint ?? testSocksEndpoint,
-                        );
-                      }
-                    },
-                    completeErr: (err) {
-                      if (!completer.isCompleted) completer.completeError(err);
-                    },
-                  ),
-                );
-                return completer.future;
-              },
-            );
+            final proxyState = BrowserProxyState();
 
             final driverFactory = FakeBrowserDriverFactory();
             final tabState = BrowserTabState(createDriver: driverFactory.call);
@@ -596,9 +567,35 @@ void main() {
               storage: storage,
               socksProxy: socksProxy,
               systemVpn: vpn,
+              startProxy: () {
+                final completer = Completer<TunnSocksEndpoint>();
+                pendingOps.add(
+                  _PendingOp(
+                    id: nextOpId(),
+                    kind: _PendingOpKind.proxyStart,
+                    detail: 'startProxy',
+                    completeOk: () {
+                      if (!socksProxy.isRunning) {
+                        socksProxy.start(
+                          relay: 'tunn.sh',
+                          keyPem: 'KEY',
+                        );
+                      }
+                      if (!completer.isCompleted) {
+                        completer.complete(
+                          socksProxy.endpoint ?? testSocksEndpoint,
+                        );
+                      }
+                    },
+                    completeErr: (err) {
+                      if (!completer.isCompleted) completer.completeError(err);
+                    },
+                  ),
+                );
+                return completer.future;
+              },
               buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
                 relay: 'tunn.sh',
-                user: 'tunn',
                 keyPem: 'KEY',
                 relayHostKey: 'HK',
                 nodes: [
@@ -1012,9 +1009,7 @@ void main() {
       )..profileInstalled = true;
       addTearDown(vpn.close);
 
-      final proxyState = BrowserProxyState(
-        startProxy: () async => testSocksEndpoint,
-      );
+      final proxyState = BrowserProxyState();
       addTearDown(proxyState.dispose);
       final tabState = BrowserTabState();
       addTearDown(tabState.dispose);
@@ -1028,7 +1023,6 @@ void main() {
         systemVpn: vpn,
         buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
           relayHostKey: 'HK',
           nodes: const [],

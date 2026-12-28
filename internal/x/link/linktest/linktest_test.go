@@ -165,4 +165,31 @@ func TestStartTestNodeAndStubRelayTransport(t *testing.T) {
 	if !retireCalled.Load() || stub.Retires.Load() != 1 {
 		t.Fatalf("RetireStalePool state = (%v, %d), want (true, 1)", retireCalled.Load(), stub.Retires.Load())
 	}
+
+	// Verify StubRelayTransport.RelayStream default fallback to RelayFn and early stop.
+	stub.RelayFn = func(context.Context, link.RelayReq) (link.RelayResp, error) {
+		return link.RelayResp{
+			OK: true,
+			Relays: []link.RelayOffer{
+				{Name: "r1"},
+				{Name: "r2"},
+			},
+		}, nil
+	}
+	var gotNames []string
+	term, err := stub.RelayStream(ctx, link.RelayReq{}, func(off link.RelayOffer) bool {
+		gotNames = append(gotNames, off.Name)
+		return true
+	})
+	if err != nil || !term.OK || len(gotNames) != 2 || gotNames[0] != "r1" || gotNames[1] != "r2" {
+		t.Fatalf("RelayStream fallback = (%+v, %v, %v), want OK with [r1 r2]", term, err, gotNames)
+	}
+	gotNames = nil
+	term, err = stub.RelayStream(ctx, link.RelayReq{}, func(off link.RelayOffer) bool {
+		gotNames = append(gotNames, off.Name)
+		return false
+	})
+	if err != nil || !term.OK || len(gotNames) != 1 || gotNames[0] != "r1" {
+		t.Fatalf("RelayStream early stop = (%+v, %v, %v), want OK with [r1]", term, err, gotNames)
+	}
 }

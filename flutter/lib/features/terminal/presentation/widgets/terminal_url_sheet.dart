@@ -9,7 +9,6 @@ class TerminalUrlSheet extends StatelessWidget {
     required this.url,
     this.rewrittenFrom,
     this.external = false,
-    this.preferDevPreview = false,
     this.canOpenInApp = true,
     super.key,
   });
@@ -19,12 +18,8 @@ class TerminalUrlSheet extends StatelessWidget {
   /// True for non-loopback links, which offer Copy, External (system browser),
   /// and Open (in-app Browser, primary when [canOpenInApp] is true) on a
   /// single row; false for loopback links, which only open in the in-app
-  /// Browser or Dev Preview through the room's SOCKS5 proxy.
+  /// Browser through the room's SOCKS5 proxy.
   final bool external;
-
-  /// True when an in-app loopback URL should open in the in-terminal Dev
-  /// Preview overlay instead of the full Browser tab.
-  final bool preferDevPreview;
 
   /// True when the in-app Browser action is available for this link.
   final bool canOpenInApp;
@@ -36,10 +31,6 @@ class TerminalUrlSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final inAppIcon = preferDevPreview
-        ? Icons.web_asset_rounded
-        : Icons.language_rounded;
-    final inAppLabel = preferDevPreview ? 'Preview' : 'Open';
     return SafeArea(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
@@ -122,7 +113,7 @@ class TerminalUrlSheet extends StatelessWidget {
               Row(
                 children: [
                   // `Copy` is sized to its own content, so the primary
-                  // `Open` / `Preview` action keeps the rest of the row and
+                  // `Open` action keeps the rest of the row and
                   // stays on one line at a phone width.
                   OutlinedButton.icon(
                     onPressed: () =>
@@ -136,9 +127,9 @@ class TerminalUrlSheet extends StatelessWidget {
                       onPressed: () => Navigator.of(
                         context,
                       ).pop(TerminalUrlAction.openInApp),
-                      icon: Icon(inAppIcon),
-                      label: Text(
-                        inAppLabel,
+                      icon: const Icon(Icons.language_rounded),
+                      label: const Text(
+                        'Open',
                         maxLines: 1,
                         softWrap: false,
                         overflow: TextOverflow.ellipsis,

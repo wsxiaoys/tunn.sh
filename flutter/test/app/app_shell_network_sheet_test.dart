@@ -5,6 +5,8 @@ import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/agent_widgets.dart';
+import 'package:tunn_app/features/room/presentation/network_diagnostics_page.dart';
+import 'package:tunn_app/features/room/presentation/room_info_page.dart';
 import 'package:tunn_app/features/room/presentation/room_page.dart';
 
 import '../support/room_doubles.dart';
@@ -201,7 +203,7 @@ void main() {
   );
 
   testWidgets(
-    'BrowserHubSheet URL bar exit pill continues to open shared NetworkSheet',
+    'RoomWebHubView URL bar exit pill continues to open shared NetworkSheet',
     (tester) async {
       final client = FakeRoomClient(
         info: const RoomInfo(room: 'ab12', self: 'test-user', nodes: roomNodes),
@@ -215,7 +217,7 @@ void main() {
       await settleAppShell(tester);
 
       await openRoomTab(tester);
-      await tester.tap(find.byKey(const ValueKey('room-appbar-web-hub')));
+      await tester.tap(find.byKey(const ValueKey('room-section-web')));
       await settleAppShell(tester);
 
       expect(find.byKey(const ValueKey('hub-exit-badge')), findsOneWidget);
@@ -237,7 +239,132 @@ void main() {
 
       expect(find.byKey(const ValueKey('network-exit-node-view')), findsNothing);
       expect(find.byKey(const ValueKey('browser-exit-sheet')), findsNothing);
-      expect(find.text('frankfurt-01'), findsWidgets);
+      expect(
+        tester
+            .widget<Tooltip>(
+              find.descendant(
+                of: find.byKey(const ValueKey('hub-exit-badge')),
+                matching: find.byType(Tooltip),
+              ),
+            )
+            .message,
+        'Exit: frankfurt-01',
+      );
+    },
+  );
+
+  testWidgets(
+    'Network sheet does not expose Network diagnostics from Inbox, Room, or RoomWebHubView',
+    (tester) async {
+      final client = FakeRoomClient(
+        info: const RoomInfo(room: 'ab12', self: 'test-user', nodes: roomNodes),
+      );
+      final roomController = await readyRoomController(client: client);
+      addTearDown(roomController.dispose);
+
+      await tester.pumpWidget(
+        buildAppShell(
+          roomController: roomController,
+          netcheckProbe: FakeNetcheckProbe(),
+          pingProbe: FakePingProbe(),
+        ),
+      );
+      await settleAppShell(tester);
+
+      // 1. From Inbox overflow menu -> Network.
+      await tester.tap(find.byIcon(Icons.more_vert));
+      await settleAppShell(tester);
+      await tester.tap(find.byKey(const ValueKey('room-menu-network')));
+      await settleAppShell(tester);
+      expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('network-sheet-diagnostics')),
+        findsNothing,
+      );
+      expect(find.text('Network diagnostics'), findsNothing);
+      await tester.tapAt(const Offset(10, 10));
+      await settleAppShell(tester);
+
+      // 2. From Room overflow menu -> Network.
+      await openRoomTab(tester);
+      await tester.tap(find.byIcon(Icons.more_vert));
+      await settleAppShell(tester);
+      await tester.tap(find.byKey(const ValueKey('room-menu-network')));
+      await settleAppShell(tester);
+      expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('network-sheet-diagnostics')),
+        findsNothing,
+      );
+      expect(find.text('Network diagnostics'), findsNothing);
+      await tester.tapAt(const Offset(10, 10));
+      await settleAppShell(tester);
+
+      // 3. From RoomWebHubView URL bar exit pill -> Network.
+      await tester.tap(find.byKey(const ValueKey('room-section-web')));
+      await settleAppShell(tester);
+      await tester.tap(find.byKey(const ValueKey('hub-exit-badge')));
+      await settleAppShell(tester);
+      expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('network-sheet-diagnostics')),
+        findsNothing,
+      );
+      expect(find.text('Network diagnostics'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Room header card opens Members and overflow menu navigates to NetworkDiagnosticsPage and back to Members',
+    (tester) async {
+      final client = FakeRoomClient(
+        info: const RoomInfo(room: 'ab12', self: 'test-user', nodes: roomNodes),
+      );
+      final roomController = await readyRoomController(client: client);
+      addTearDown(roomController.dispose);
+
+      await tester.pumpWidget(
+        buildAppShell(
+          roomController: roomController,
+          netcheckProbe: FakeNetcheckProbe(),
+          pingProbe: FakePingProbe(),
+        ),
+      );
+      await settleAppShell(tester);
+
+      await openRoomTab(tester);
+      await tester.tap(find.byKey(const ValueKey('room-header')));
+      await settleAppShell(tester);
+
+      expect(find.byType(RoomInfoPage), findsOneWidget);
+      expect(find.text('Members'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('members-overflow-menu')));
+      await settleAppShell(tester);
+      expect(
+        find.byKey(const ValueKey('members-overflow-network-diagnostics')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('members-overflow-network-diagnostics')),
+      );
+      await settleAppShell(tester);
+
+      expect(find.byType(NetworkDiagnosticsPage), findsOneWidget);
+      expect(find.text('Network diagnostics'), findsOneWidget);
+
+      // Navigating back pops NetworkDiagnosticsPage and returns to Members.
+      await tester.pageBack();
+      await settleAppShell(tester);
+      expect(find.byType(NetworkDiagnosticsPage), findsNothing);
+      expect(find.byType(RoomInfoPage), findsOneWidget);
+      expect(find.text('Members'), findsOneWidget);
+
+      // Navigating back again returns to the Room tab.
+      await tester.pageBack();
+      await settleAppShell(tester);
+      expect(find.byType(RoomInfoPage), findsNothing);
+      expect(find.byType(RoomPage), findsOneWidget);
     },
   );
 }

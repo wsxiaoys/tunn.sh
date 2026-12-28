@@ -119,6 +119,12 @@ class TunnPushBridgeTest {
                 values[key] = value
                 return true
             }
+            override fun getLong(key: String, default: Long): Long =
+                (values[key] as? Long) ?: default
+            override fun putLong(key: String, value: Long): Boolean {
+                values[key] = value
+                return true
+            }
         }
         val cipher = object : PushStoreCipher {
             override fun encrypt(plaintext: ByteArray): String =
@@ -223,5 +229,67 @@ class TunnPushBridgeTest {
         assertTrue(notifier.showCalls.isEmpty())
         assertEquals(1, notifier.cancelCalls)
         assertFalse(notifier.shown)
+    }
+
+    @Test
+    fun syncLiveActivityZeroActiveIsNoOpWhenSummaryNotShown() {
+        val store = inMemoryPushKeyStore().apply { setLiveActivityEnabled(true) }
+        val notifier = FakeLiveSummaryNotifier(shown = false)
+        val bridge = makeBridge(store = store, notifier = notifier)
+
+        bridge.syncLiveActivity(
+            BridgeLiveActivityCounts(
+                working = 0L,
+                blocked = 0L,
+                error = 0L,
+                done = 3L,
+            ),
+        )
+
+        assertTrue("expected no phantom All done notification", notifier.showCalls.isEmpty())
+        assertFalse(notifier.shown)
+    }
+
+    @Test
+    fun syncLiveActivityZeroActiveUpdatesExistingSummaryWhenShown() {
+        val store = inMemoryPushKeyStore().apply { setLiveActivityEnabled(true) }
+        val notifier = FakeLiveSummaryNotifier(shown = true)
+        val bridge = makeBridge(store = store, notifier = notifier)
+
+        bridge.syncLiveActivity(
+            BridgeLiveActivityCounts(
+                working = 0L,
+                blocked = 0L,
+                error = 0L,
+                done = 2L,
+            ),
+        )
+
+        assertEquals(
+            listOf(LiveSummaryShowCall(working = 0, blocked = 0, error = 0, done = 2, isEnd = false)),
+            notifier.showCalls,
+        )
+    }
+
+    @Test
+    fun syncLiveActivityShowsWhenActiveAgentsPresent() {
+        val store = inMemoryPushKeyStore().apply { setLiveActivityEnabled(true) }
+        val notifier = FakeLiveSummaryNotifier(shown = false)
+        val bridge = makeBridge(store = store, notifier = notifier)
+
+        bridge.syncLiveActivity(
+            BridgeLiveActivityCounts(
+                working = 1L,
+                blocked = 0L,
+                error = 0L,
+                done = 0L,
+            ),
+        )
+
+        assertEquals(
+            listOf(LiveSummaryShowCall(working = 1, blocked = 0, error = 0, done = 0, isEnd = false)),
+            notifier.showCalls,
+        )
+        assertTrue(notifier.shown)
     }
 }

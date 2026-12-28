@@ -8,6 +8,7 @@ package mesh
 
 import (
 	"container/list"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -80,7 +81,10 @@ type Node struct {
 	// nat is the node's NAT classification (internal/x/stun taxonomy), from its
 	// hello and refreshed on a "candidates" control message. Behind a pointer
 	// for the same reason as cands; nil until the first hello.
-	nat     atomic.Pointer[string]
+	nat atomic.Pointer[string]
+	// note is the node's normalized frontmatter description from its local
+	// NOTES.md, from its hello and refreshed on a "note" control message.
+	note    atomic.Pointer[string]
 	Since   time.Time
 	roomRev uint64 // room revision that admitted this node (0 when unversioned)
 
@@ -113,6 +117,9 @@ type NodeInfo struct {
 	// NAT is the node's NAT classification (internal/x/stun taxonomy), "" when it
 	// reported none (an old node, or before its first gather).
 	NAT string
+	// Note is the node's normalized frontmatter description from its local
+	// NOTES.md ("" when absent).
+	Note string
 	// Client is the client build the node reported in its hello, or nil when
 	// it reported none (an old node). Its verdict against the build the fleet
 	// serves is computed at RENDER time from Platform, never stored here: the
@@ -128,10 +135,22 @@ type NodeInfo struct {
 func (n *Node) info(name string) NodeInfo {
 	return NodeInfo{
 		Name: name, Key: n.Key, HostKey: n.HostKey, Platform: n.Platform, Shell: n.Shell,
-		Kinds: n.Kinds, NAT: n.NAT(), Client: n.Client.Clone(), Since: n.Since,
+		Kinds: n.Kinds, NAT: n.NAT(), Note: n.Note(), Client: n.Client.Clone(), Since: n.Since,
 		BytesIn: n.bytesIn.Load(), BytesOut: n.bytesOut.Load(), Streams: n.streams.Load(),
 	}
 }
+
+// Note returns the node's last reported frontmatter description ("" when
+// absent). Safe to call while the node hot-updates it.
+func (n *Node) Note() string {
+	if p := n.note.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+// setNote records the node's normalized description.
+func (n *Node) setNote(note string) { n.note.Store(&note) }
 
 // NAT returns the node's last reported NAT classification ("" when it reported
 // none). Safe to call while the node hot-updates it.
@@ -240,10 +259,15 @@ type Mesh struct {
 	// "" on a local mesh.
 	edgeID, region string
 
-	// roomChanged is the hook OnRoomChanged registers; nil until then.
-	roomChanged atomic.Pointer[func(roomID string)]
+	// roomChangedMu guards appending to roomChanged; notifyRoomChanged reads
+	// the atomic slice snapshot lock-free so callbacks can run without holding
+	// any lock.
+	roomChangedMu sync.Mutex
+	roomChanged   atomic.Pointer[[]func(roomID string)]
 	// liveObserver is the hook SetLiveObserver registers; nil until then.
 	liveObserver atomic.Pointer[LiveObserver]
+	// signalHandler is the hook SetSignalHandler registers; nil until then.
+	signalHandler atomic.Pointer[SignalHandler]
 
 	// reconcile dispatches a peer's room.changed (reconcileRoom +
 	// notifyRoomChanged) off the event subscription's read goroutine; nil on
@@ -282,6 +306,59 @@ func yamuxConfig() *yamux.Config {
 	return cfg
 }
 
+// SignalHandler serves a client-initiated StreamSignal yamux stream for a
+// non-restricted node authenticated with key and observed source publicIP.
+type SignalHandler func(ctx context.Context, key, ip string, stream io.ReadWriteCloser)
+
+// SetSignalHandler registers fn to handle client-initiated StreamSignal
+// streams on non-restricted node tunnels. Passing nil disables it.
+func (m *Mesh) SetSignalHandler(fn SignalHandler) {
+	if m == nil {
+		return
+	}
+	if fn == nil {
+		m.signalHandler.Store(nil)
+		return
+	}
+	m.signalHandler.Store(&fn)
+}
+
+func (m *Mesh) getSignalHandler() SignalHandler {
+	if m == nil {
+		return nil
+	}
+	if p := m.signalHandler.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func (m *Mesh) nodeRestricted(roomID, key string) bool {
+	room, ok, err := m.Store.Room(roomID)
+	if err != nil || !ok {
+		return true
+	}
+	nd, ok := room.NodeByKey(key)
+	if !ok {
+		return true
+	}
+	return nd.Restricted
+}
+
+// handshakeTimeout bounds the initial control-stream accept and hello read on
+// a new node tunnel so a silent or half-open yamux session cannot pin a Serve
+// goroutine indefinitely. Overridable in tests.
+var handshakeTimeout = 10 * time.Second
+
+// streamHeaderTimeout bounds how long a client-initiated yamux stream may take
+// to send its one-line StreamHeader before the edge closes it.
+var streamHeaderTimeout = 5 * time.Second
+
+// maxNodeSignalStreams bounds concurrent client-initiated yamux streams
+// accepted per node session so a hostile node cannot spawn unbounded
+// goroutines.
+const maxNodeSignalStreams = 4
+
 // Serve runs a node tunnel on conn (the node's `tunn.sh` subsystem channel)
 // for the caller's key. publicIP is the node's observed TCP source IP at this
 // edge ("" when unknown); it is recorded on the node and its lease so a
@@ -293,14 +370,30 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 	}
 	defer sess.Close()
 
+	ht := handshakeTimeout
+	var hsTimer *time.Timer
+	if ht > 0 {
+		hsTimer = time.AfterFunc(ht, func() { _ = sess.Close() })
+		defer hsTimer.Stop()
+	}
+
 	st, err := sess.AcceptStream()
 	if err != nil {
 		return fmt.Errorf("accept control stream: %w", err)
 	}
+	if ht > 0 {
+		_ = st.SetReadDeadline(time.Now().Add(ht))
+	}
 	ctrl := proto.NewConn(st)
 	hello, err := ctrl.Recv()
+	if hsTimer != nil {
+		hsTimer.Stop()
+	}
 	if err != nil || hello.Type != proto.TypeHello {
 		return fmt.Errorf("expected hello: %v", err)
+	}
+	if ht > 0 {
+		_ = st.SetReadDeadline(time.Time{})
 	}
 	fail := func(e error) error {
 		_ = ctrl.Send(proto.Msg{Type: proto.TypeError, Error: e.Error()})
@@ -318,6 +411,11 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 		return fail(ErrNotNodeKey)
 	}
 	room, nd := res.Room, *res.Node
+	if hk := strings.TrimSpace(hello.HostKey); hk != "" && hk != nd.HostKey {
+		if _, err := m.Store.SetNodeHostKey(room.ID, key, hk); err == nil {
+			nd.HostKey = hk
+		}
+	}
 
 	platform := cleanPlatform(hello.Platform)
 	client := cleanClientBuild(hello.Client)
@@ -345,6 +443,7 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 	}
 	n.setCandidates(cleanCandidates(hello.Candidates))
 	n.setNAT(cleanNAT(hello.NAT))
+	n.setNote(proto.NormalizeNote(hello.Note))
 	// Register before sending TypeWelcome so a node that has received its
 	// welcome is already reachable on this edge.
 	m.register(n)
@@ -354,11 +453,61 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 		Room: room.ID, Name: nd.Name,
 		Build:          build,
 		DownloadURL:    downloadURL,
+		SignalStream:   !nd.Restricted && m.getSignalHandler() != nil,
 		AuthorizedKeys: CallerKeys(room, nd),
-		LiveCounts:     m.HasLiveSubscriber(room.ID),
+		LiveCounts:     m.hasLiveSubscriberInRoom(room),
 	}); err != nil {
 		return err
 	}
+
+	// Accept client-initiated streams (e.g. StreamSignal for non-restricted
+	// nodes). Concurrency is bounded by maxNodeSignalStreams before spawning a
+	// goroutine so a hostile node opening many streams cannot exhaust resources.
+	sht := streamHeaderTimeout
+	streamCtx, cancelStreams := context.WithCancel(context.Background())
+	defer cancelStreams()
+	var streamWG sync.WaitGroup
+	sigSem := make(chan struct{}, maxNodeSignalStreams)
+	acceptDone := make(chan struct{})
+	go func() {
+		defer close(acceptDone)
+		for {
+			st, err := sess.AcceptStream()
+			if err != nil {
+				return
+			}
+			select {
+			case sigSem <- struct{}{}:
+			default:
+				_ = st.Close()
+				continue
+			}
+			streamWG.Add(1)
+			go func(st *yamux.Stream) {
+				defer streamWG.Done()
+				defer func() { <-sigSem }()
+				defer st.Close()
+				if sht > 0 {
+					_ = st.SetReadDeadline(time.Now().Add(sht))
+				}
+				hdr, err := proto.ReadStreamHeader(st)
+				if err != nil {
+					return
+				}
+				if sht > 0 {
+					_ = st.SetReadDeadline(time.Time{})
+				}
+				if hdr.Kind != proto.StreamSignal {
+					return
+				}
+				h := m.getSignalHandler()
+				if h == nil || m.nodeRestricted(n.Room, n.Key) {
+					return
+				}
+				h(streamCtx, n.Key, n.PublicIP, st)
+			}(st)
+		}
+	}()
 
 	// The control stream stays open: a node that goes away closes it, and a
 	// node's live "candidates" refresh updates its candidates — and, on
@@ -378,10 +527,19 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 				n.setCandidates(cleanCandidates(msg.Candidates))
 				n.setNAT(cleanNAT(msg.NAT))
 				m.nodes.updateLease(n)
+			case proto.TypeNote:
+				note := proto.NormalizeNote(msg.Note)
+				if note != n.Note() {
+					n.setNote(note)
+					if m.nodes.updateLease(n) {
+						m.nodes.setLastNote(n.Key, note)
+						m.nodeChanged(n.Room, n.Key)
+					}
+				}
 			case proto.TypeAgents:
 				if agentsBlobWithinCap(msg.Blob) && (msg.Counts == nil || msg.Counts.Valid()) {
 					if m.nodes.setAgents(n, msg.Seq, msg.Blob, msg.Counts) {
-						m.bump()
+						m.agentsChanged(n.Room)
 						if obs := m.live(); obs != nil {
 							obs.Schedule(n.Room)
 						}
@@ -395,7 +553,10 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 		}
 	}()
 	<-sess.CloseChan()
+	cancelStreams()
 	<-ctrlDone
+	<-acceptDone
+	streamWG.Wait()
 	return nil
 }
 
@@ -439,13 +600,12 @@ func (m *Mesh) handleAlert(n *Node, env *proto.AlertEnvelope) {
 			Keys: map[string]string{fp: wrappedDEK},
 		}
 		m.Push.Enqueue(push.Endpoint{
-			FP:          ep.FP,
-			Platform:    ep.Platform,
-			Env:         ep.Env,
-			Token:       ep.Token,
-			Room:        n.Room,
-			Node:        targetNode.Name,
-			HostEd25519: n.HostKey,
+			FP:       ep.FP,
+			Platform: ep.Platform,
+			Env:      ep.Env,
+			Token:    ep.Token,
+			Room:     n.Room,
+			Node:     targetNode.Name,
 		}, trimmed)
 	}
 }
@@ -482,13 +642,12 @@ func (m *Mesh) handleAlertDismiss(n *Node, d *proto.AlertDismiss) {
 			continue
 		}
 		m.Push.EnqueueDismiss(push.Endpoint{
-			FP:          ep.FP,
-			Platform:    ep.Platform,
-			Env:         ep.Env,
-			Token:       ep.Token,
-			Room:        n.Room,
-			Node:        targetNode.Name,
-			HostEd25519: n.HostKey,
+			FP:       ep.FP,
+			Platform: ep.Platform,
+			Env:      ep.Env,
+			Token:    ep.Token,
+			Room:     n.Room,
+			Node:     targetNode.Name,
 		}, d)
 	}
 }
@@ -641,13 +800,13 @@ func (m *Mesh) register(n *Node) {
 	if old := m.nodes.put(n); old != nil {
 		old.kick("replaced by a newer connection with the same key")
 	}
-	m.bump()
+	m.nodeChanged(n.Room, n.Key)
 }
 
 func (m *Mesh) unregister(n *Node) {
 	m.nodes.remove(n)
 	m.held.Add(-1)
-	m.bump()
+	m.nodeChanged(n.Room, n.Key)
 	if obs := m.live(); obs != nil {
 		obs.Schedule(n.Room)
 	}
@@ -672,7 +831,7 @@ func (m *Mesh) NodeAttachable(roomID, key string) bool {
 	if m.peers == nil {
 		return false
 	}
-	l, ok := m.nodes.holder(key)
+	l, ok := m.nodes.holderCached(key)
 	return ok && l.Room == roomID
 }
 
@@ -755,4 +914,11 @@ func agentsBlobWithinCap(b *proto.AgentsBlob) bool {
 // one Redis MGET round trip on a shared mesh, or an in-memory map read locally.
 func (m *Mesh) Agents(keys []string) map[string]*proto.AgentsBlob {
 	return m.nodes.agents(keys)
+}
+
+// LastNotes batch-reads the cached last-known descriptions for the given node
+// keys (for sleeping or offline nodes): one Redis MGET round trip on a shared
+// mesh, or an in-memory map read locally.
+func (m *Mesh) LastNotes(keys []string) map[string]string {
+	return m.nodes.lastNotes(keys)
 }

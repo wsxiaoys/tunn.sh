@@ -121,12 +121,26 @@ void main() {
         },
         body: (harness) async {
           final session = harness.session;
+          // With 0ms edge-first relayFirstRace, Track A (central relay) may win
+          // initially on localhost before Track C (peer-relay) settles, in which
+          // case upgradeLoop promotes the live session to peer-relay seamlessly.
+          await qaWaitUntil(
+            () =>
+                harness.disconnectCount > 0 ||
+                !session.isConnected ||
+                (session.tunnelRoute?.kind == TunnelRouteKind.peerRelay &&
+                    session.isConnected &&
+                    !session.isCtrlDegraded),
+            timeout: const Duration(seconds: 20),
+            description: 'session to land on or upgrade to peer-relay within 20s',
+          );
           expect(
             session.tunnelRoute?.kind,
             TunnelRouteKind.peerRelay,
             reason:
-                'peer-relay-failover must land on peer-relay when direct UDP is blackholed',
+                'peer-relay-failover must reach peer-relay when direct UDP is blackholed',
           );
+          expect(harness.disconnectCount, 0);
           await qaEchoAndWait(
             harness,
             'PEER_RELAY_OK',

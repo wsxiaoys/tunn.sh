@@ -1,3 +1,4 @@
+import CoreFoundation
 import Flutter
 import UIKit
 import WebKit
@@ -80,6 +81,9 @@ extension TunnBrowserPlatformView {
     if let str = value as? String {
       return str
     }
+    if let num = value as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() {
+      return num.boolValue ? "true" : "false"
+    }
     if JSONSerialization.isValidJSONObject(value),
       let data = try? JSONSerialization.data(withJSONObject: value),
       let json = String(data: data, encoding: .utf8)
@@ -100,7 +104,9 @@ extension TunnBrowserPlatformView {
   }
 
   func loadUrl(url urlString: String) throws {
-    guard let url = URL(string: urlString) else {
+    guard BrowserNavigationPolicy.isValidLoadUrl(urlString),
+      let url = URL(string: urlString)
+    else {
       throw BrowserBridgeError(
         code: "bad-url",
         message: "loadUrl needs a valid URL string.",
@@ -120,7 +126,7 @@ extension TunnBrowserPlatformView {
   }
 
   func reload() {
-    webView.reload()
+    requestReload()
   }
 
   func stopLoading() {
@@ -187,10 +193,11 @@ extension TunnBrowserPlatformView {
 
   @MainActor
   func updateProxy(proxy: BridgeBrowserProxyConfig) throws {
-    // An empty host or non-positive port clears WKWebsiteDataStore's proxy
+    let trimmedHost = proxy.host.trimmingCharacters(in: .whitespacesAndNewlines)
+    // An empty host with port 0 clears WKWebsiteDataStore's proxy
     // configuration so traffic flows directly through the OS stack (used when
     // System VPN mode is active and handles routing at L3).
-    if proxy.host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || proxy.port <= 0 {
+    if trimmedHost.isEmpty && proxy.port == 0 {
       dataStore.proxyConfigurations = []
       return
     }
@@ -199,10 +206,8 @@ extension TunnBrowserPlatformView {
     // endpoint. WebKit reads the proxy when a load starts, so the new port
     // takes effect on the next navigation (or reload).
     guard let proxyConfig = BrowserProxyConfig.socksProxy(
-      host: proxy.host,
-      portNumber: Int(proxy.port),
-      user: proxy.user,
-      password: proxy.password
+      host: trimmedHost,
+      portNumber: Int(proxy.port)
     ) else {
       throw BrowserBridgeError(
         code: "bad-proxy",

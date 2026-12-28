@@ -733,14 +733,14 @@ func TestSealAgentsBlobExceedsCapWithManyRecipients(t *testing.T) {
 	}
 }
 
-func TestSampleMuxerTabsWorkspaceFallback(t *testing.T) {
+func TestSampleMuxerTabsWorkspaceAndCwd(t *testing.T) {
 	dirA := t.TempDir()
 	dirB := t.TempDir()
 	_, hostPriv, _, _ := testEd25519Pair(t)
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 	withTabStatusClock(t, func() time.Time { return now })
 
-	t.Run("hc propagates paneCwd workspace to proto.Agent", func(t *testing.T) {
+	t.Run("hc keeps workspace empty and propagates cwd to proto.Agent", func(t *testing.T) {
 		srv := muxertest.StartFakeHCServer(t,
 			muxertest.HCTerminal{Address: "t1", Name: "api", Cwd: dirA, State: "live", Status: &muxertest.HCStatus{State: "working"}},
 			muxertest.HCTerminal{Address: "t2", Name: "web", Cwd: dirB, State: "live", Status: &muxertest.HCStatus{State: "done"}},
@@ -757,15 +757,15 @@ func TestSampleMuxerTabsWorkspaceFallback(t *testing.T) {
 		if len(snap) != 2 {
 			t.Fatalf("len(snap) = %d, want 2: %+v", len(snap), snap)
 		}
-		if snap[0].Workspace != dirA || snap[0].WorkspaceLabel != filepath.Base(dirA) {
-			t.Errorf("snap[0] workspace = (%q, %q), want (%q, %q)", snap[0].Workspace, snap[0].WorkspaceLabel, dirA, filepath.Base(dirA))
+		if snap[0].Workspace != "" || snap[0].WorkspaceLabel != "" || snap[0].Cwd != dirA || snap[0].CwdLabel != filepath.Base(dirA) {
+			t.Errorf("snap[0] = %+v, want empty workspace and cwd=(%q, %q)", snap[0], dirA, filepath.Base(dirA))
 		}
-		if snap[1].Workspace != dirB || snap[1].WorkspaceLabel != filepath.Base(dirB) {
-			t.Errorf("snap[1] workspace = (%q, %q), want (%q, %q)", snap[1].Workspace, snap[1].WorkspaceLabel, dirB, filepath.Base(dirB))
+		if snap[1].Workspace != "" || snap[1].WorkspaceLabel != "" || snap[1].Cwd != dirB || snap[1].CwdLabel != filepath.Base(dirB) {
+			t.Errorf("snap[1] = %+v, want empty workspace and cwd=(%q, %q)", snap[1], dirB, filepath.Base(dirB))
 		}
 	})
 
-	t.Run("zellij propagates paneCwd workspace to proto.Agent", func(t *testing.T) {
+	t.Run("zellij keeps workspace empty and propagates cwd to proto.Agent", func(t *testing.T) {
 		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
 			if name == "zellij" {
 				return []byte(`[{"tab_id":1,"tab_name":"agents","is_focused":true,"pane_cwd":` + strconv.Quote(dirA) + `,"status":{"state":"working"}}]`), nil
@@ -782,8 +782,50 @@ func TestSampleMuxerTabsWorkspaceFallback(t *testing.T) {
 		if len(snap) != 1 {
 			t.Fatalf("len(snap) = %d, want 1: %+v", len(snap), snap)
 		}
-		if snap[0].Workspace != dirA || snap[0].WorkspaceLabel != filepath.Base(dirA) {
-			t.Errorf("snap[0] workspace = (%q, %q), want (%q, %q)", snap[0].Workspace, snap[0].WorkspaceLabel, dirA, filepath.Base(dirA))
+		if snap[0].Workspace != "" || snap[0].WorkspaceLabel != "" || snap[0].Cwd != dirA || snap[0].CwdLabel != filepath.Base(dirA) {
+			t.Errorf("snap[0] = %+v, want empty workspace and cwd=(%q, %q)", snap[0], dirA, filepath.Base(dirA))
+		}
+	})
+
+	t.Run("multi-session rex propagates native workspace and cwd to proto.Agent", func(t *testing.T) {
+		fs := muxertest.NewFakeRexServer(t)
+		t.Cleanup(muxer.Close)
+		fs.AddSession(&muxertest.FakeRexSession{
+			SessionID: "session:main",
+			Label:     "main",
+			Blocks: []*muxertest.FakeRexBlock{{
+				BlockID: "b1",
+				Label:   "api",
+				Child:   map[string]any{"name": "bash", "cwd": dirA},
+				Records: []map[string]any{{"state": "working", "app": "claude"}},
+			}},
+		})
+		fs.AddSession(&muxertest.FakeRexSession{
+			SessionID: "session:ci",
+			Label:     "ci-jobs",
+			Blocks: []*muxertest.FakeRexBlock{{
+				BlockID: "b2",
+				Label:   "runner",
+				Child:   map[string]any{"name": "bash", "cwd": dirB},
+				Records: []map[string]any{{"state": "blocked", "kind": "permission", "app": "codex"}},
+			}},
+		})
+		withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
+		tabs, err := sampleMuxerTabs(context.Background(), "rex attach")
+		if err != nil {
+			t.Fatalf("sampleMuxerTabs err = %v", err)
+		}
+		obs := newAgentObserver("rex attach", hostPriv, io.Discard)
+		obs.now = func() time.Time { return now }
+		snap := obs.buildSnapshot(tabs)
+		if len(snap) != 2 {
+			t.Fatalf("len(snap) = %d, want 2: %+v", len(snap), snap)
+		}
+		if snap[0].Workspace != "session:main" || snap[0].WorkspaceLabel != "main" || snap[0].Cwd != dirA || snap[0].CwdLabel != filepath.Base(dirA) {
+			t.Errorf("snap[0] = %+v", snap[0])
+		}
+		if snap[1].Workspace != "session:ci" || snap[1].WorkspaceLabel != "ci-jobs" || snap[1].Cwd != dirB || snap[1].CwdLabel != filepath.Base(dirB) {
+			t.Errorf("snap[1] = %+v", snap[1])
 		}
 	})
 

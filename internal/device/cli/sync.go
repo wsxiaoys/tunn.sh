@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"tunn.sh/internal/env"
@@ -40,6 +42,44 @@ func ControlSocketPath() string {
 		dir = runtimeDir()
 	}
 	return filepath.Join(dir, "%C")
+}
+
+func splitRelayHostPort(relay string) (host, port string) {
+	if h, p, err := net.SplitHostPort(relay); err == nil {
+		return h, p
+	}
+	return relay, ""
+}
+
+// ControlMasterArgs returns OpenSSH base arguments for running a
+// non-interactive command against relay over the shared warm ControlMaster on
+// Unix (-T, ConnectTimeout=5, ControlMaster=auto, ControlPath=ControlSocketPath(),
+// ControlPersist=300, BatchMode=yes, and -p <port> for non-22 ports). On
+// Windows, Win32-OpenSSH does not support ControlMaster, so those flags are
+// omitted. Callers append <host> and their remote command arguments.
+func ControlMasterArgs(relay string) []string {
+	return ControlMasterArgsFor(runtime.GOOS, relay)
+}
+
+// ControlMasterArgsFor is like ControlMasterArgs with an explicit target GOOS
+// so cross-platform callers and unit tests can build platform-specific argv.
+func ControlMasterArgsFor(goos, relay string) []string {
+	args := []string{
+		"-T",
+		"-o", "ConnectTimeout=5",
+	}
+	if goos != "windows" {
+		args = append(args,
+			"-o", "ControlMaster=auto",
+			"-o", "ControlPath="+ControlSocketPath(),
+			"-o", "ControlPersist=300",
+		)
+	}
+	args = append(args, "-o", "BatchMode=yes")
+	if _, port := splitRelayHostPort(relay); port != "" && port != "22" {
+		args = append(args, "-p", port)
+	}
+	return args
 }
 
 // SpawnSync starts `tunn _sync` in its own session (detached), so it survives

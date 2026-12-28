@@ -89,9 +89,8 @@ class BrowserPageBody extends StatelessWidget {
       controller: native,
       proxyHost: bypassSocks ? '' : endpoint.host,
       proxyPort: bypassSocks ? 0 : endpoint.port,
-      proxyUser: '',
-      proxyPass: '',
       initialUrl: tab.url.isEmpty ? null : tab.url,
+      tabId: tab.id,
     );
   }
 
@@ -111,7 +110,7 @@ class BrowserPageBody extends StatelessWidget {
         );
       case BrowserProxyStatus.unavailable:
         return BrowserUnavailableState(
-          message: workspace.unavailableMessage,
+          message: workspace.proxyState.unavailableMessage,
           onRetry: () => unawaited(workspace.ensureProxy()),
         );
       case BrowserProxyStatus.ready:

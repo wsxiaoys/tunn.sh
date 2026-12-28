@@ -454,6 +454,7 @@ func (l *Listener) handleQUIC(ctx context.Context, conn *quic.Conn, pathKind str
 	defer func() {
 		releaseUnauthSlot(conn.Context())
 		_ = conn.CloseWithError(0, "")
+		l.unbindTargetConn(conn.RemoteAddr())
 	}()
 	state := conn.ConnectionState()
 	if state.TLS.NegotiatedProtocol == link.DirectALPNExit {
@@ -511,7 +512,11 @@ func (l *Listener) handleQUIC(ctx context.Context, conn *quic.Conn, pathKind str
 		}
 	}()
 
-	qc := &quicStreamConn{Stream: stream, conn: conn}
+	qc := &quicStreamConn{
+		Stream: stream,
+		conn:   conn,
+		route:  ClassifyRoute(pathKind, conn.RemoteAddr()),
+	}
 	switch {
 	case flags&link.DirectFlagDiag != 0:
 		if l.onDiagStream != nil {
@@ -585,14 +590,16 @@ func (l *Listener) RotateTicketKey() {
 }
 
 // quicStreamConn adapts a QUIC stream to net.Conn: the stream's
-// Read/Write/Close/deadlines, plus the connection's addresses.
+// Read/Write/Close/deadlines, plus the connection's addresses and route kind.
 type quicStreamConn struct {
 	*quic.Stream
-	conn *quic.Conn
+	conn  *quic.Conn
+	route string
 }
 
 func (c *quicStreamConn) LocalAddr() net.Addr  { return c.conn.LocalAddr() }
 func (c *quicStreamConn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
+func (c *quicStreamConn) RouteKind() string    { return c.route }
 
 // CloseWrite half-closes the stream's write side (a QUIC FIN), so the peer
 // reads the remaining bytes and its own end while this side's Read still drains

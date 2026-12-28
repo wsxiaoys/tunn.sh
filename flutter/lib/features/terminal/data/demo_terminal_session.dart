@@ -2,8 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/demo_mode.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
-import 'package:tunn_app/features/sftp/data/demo_sftp_session.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
@@ -61,12 +62,15 @@ const String demoTerminalBanner =
 /// banner, echoes what the user types, answers the command table, and completes
 /// [done] on `exit` so the client's ordinary close path runs. It also exposes
 /// the demo's auxiliary capabilities ([SshSessionAux]): a working directory, a
-/// canned `exec`, and the bundled [DemoSftpSession] so the file browser opens.
+/// canned `exec`, and an optional [openSftp] callback so the file browser opens.
 class DemoTerminalSession implements SshTerminalSession, SshSessionAux {
-  DemoTerminalSession() {
+  DemoTerminalSession({Future<SftpSession> Function()? openSftp})
+    : _openSftp = openSftp {
     _write(demoTerminalBanner);
     _writePrompt();
   }
+
+  final Future<SftpSession> Function()? _openSftp;
 
   final StreamController<List<int>> _stdout =
       StreamController<List<int>>();
@@ -166,6 +170,7 @@ class DemoTerminalSession implements SshTerminalSession, SshSessionAux {
     String? cwd,
     String? harness,
     String? prompt,
+    String? workspace,
   }) async => null;
 
   @override
@@ -196,7 +201,15 @@ class DemoTerminalSession implements SshTerminalSession, SshSessionAux {
   }
 
   @override
-  Future<SftpSession> openSftp() async => DemoSftpSession();
+  Future<SftpSession> openSftp() {
+    final open = _openSftp;
+    if (open == null) {
+      return Future<SftpSession>.error(
+        const AppFailure('Files are not available in this demo session.'),
+      );
+    }
+    return open();
+  }
 
   // ── The scripted shell ─────────────────────────────────────────────────────
 

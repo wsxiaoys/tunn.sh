@@ -142,7 +142,7 @@ class ShareToAgentSheetBody extends StatelessWidget {
                                         node.name == nodes[i].name,
                                     palette: palette,
                                     brightness: brightness,
-                                    onTap: nodes[i].isOnline && !uploading
+                                    onTap: nodes[i].isSelectable && !uploading
                                         ? () => onSelectNode(nodes[i])
                                         : null,
                                   ),
@@ -184,6 +184,15 @@ class ShareToAgentSheetBody extends StatelessWidget {
                             brightness: brightness,
                             uploading: uploading,
                             onSelectHarness: onSelectHarness,
+                          ),
+                        ] else if (node != null) ...[
+                          const SizedBox(height: 12),
+                          ShareToAgentNoAgentsBanner(
+                            nodeName: node.name,
+                            foreground: foreground,
+                            muted: muted,
+                            hairline: hairline,
+                            panelElevated: panelElevated,
                           ),
                         ],
                         if (node != null && node.supportsCwd) ...[
@@ -240,6 +249,7 @@ class ShareToAgentSheetBody extends StatelessWidget {
             uploading: uploading,
             submitError: submitError,
             hasSelectedNode: node != null,
+            hasHarnesses: harnesses.isNotEmpty,
             hasContent: hasContent,
             hasAttachments: attachments.isNotEmpty,
             canSubmit: canSubmit,
@@ -259,6 +269,7 @@ class ShareToAgentSubmitFooter extends StatelessWidget {
     required this.uploading,
     required this.submitError,
     required this.hasSelectedNode,
+    required this.hasHarnesses,
     required this.hasContent,
     required this.hasAttachments,
     required this.canSubmit,
@@ -272,6 +283,7 @@ class ShareToAgentSubmitFooter extends StatelessWidget {
   final bool uploading;
   final String? submitError;
   final bool hasSelectedNode;
+  final bool hasHarnesses;
   final bool hasContent;
   final bool hasAttachments;
   final bool canSubmit;
@@ -303,7 +315,7 @@ class ShareToAgentSubmitFooter extends StatelessWidget {
               ),
               const SizedBox(height: 8),
             ],
-            if (!uploading && hasSelectedNode && !hasContent) ...[
+            if (!uploading && hasSelectedNode && hasHarnesses && !hasContent) ...[
               Padding(
                 padding: const EdgeInsets.only(bottom: 8),
                 child: Text(
