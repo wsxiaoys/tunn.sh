@@ -1,65 +1,86 @@
 package server
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
+	"io"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/pair"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/testport"
 )
 
-// freeEdgeAddr is a loopback HOST:PORT nothing listens on.
-func freeEdgeAddr(t *testing.T) string {
-	t.Helper()
-	return testport.FreeTCPAddr(t)
-}
-
-// newRedisServer builds a server on mr with inter-edge address edgeAddr.
-func newRedisServer(t *testing.T, mr *miniredis.Miniredis, edgeAddr string) *Server {
-	t.Helper()
-	return newRedisServerIn(t, mr, edgeAddr, "")
-}
-
-// newRedisServerIn is newRedisServer for an edge in region ("" = none).
-func newRedisServerIn(t *testing.T, mr *miniredis.Miniredis, edgeAddr, region string) *Server {
-	t.Helper()
-	s, err := New(Config{RedisURL: "redis://" + mr.Addr(), EdgeAddr: edgeAddr, EdgeRegion: region,
-		HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"), Public: "tunn.sh"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if s.InterEdge != nil {
-			s.InterEdge.Close()
-			s.Peers.Close()
+// The one switch (TUNN_REDIS_URL) wires the shared room store, live mesh, and
+// pairing to Redis across edges.
+func TestTwoServersShareLiveMesh(t *testing.T) {
+	t.Parallel()
+	mr := miniredis.RunT(t)
+	newSrv := func() *Server {
+		s := newRedisServer(t, mr, "")
+		if !strings.HasPrefix(s.Live, "redis (edge ") {
+			t.Fatalf("Live = %q; want redis", s.Live)
 		}
-	})
-	return s
-}
+		return s
+	}
+	a, b := newSrv(), newSrv()
+	if a.Live == b.Live {
+		t.Fatalf("two edges share an id: %q", a.Live)
+	}
+	waitFor(t, "both edges subscribed", func() bool { return mr.PubSubNumSub("tunn:events")["tunn:events"] == 2 })
 
-// leaseIn reads node key's lease JSON from mr, waiting until it exists.
-func leaseIn(t *testing.T, mr *miniredis.Miniredis, key string) map[string]any {
-	t.Helper()
-	var raw string
-	waitFor(t, "node lease", func() bool { raw, _ = mr.Get("tunn:node:" + key); return raw != "" })
-	var l map[string]any
-	if err := json.Unmarshal([]byte(raw), &l); err != nil {
+	admin := testKey(t)
+	room := mustCreateRoom(t, a, admin)
+	if res, ok, _ := b.Mesh.Store.Lookup(admin); !ok || res.Room.ID != room.ID || !res.IsDevice() {
+		t.Fatalf("B lookup admin: %v %+v", ok, res)
+	}
+	link := a.Pair.Create(room.ID, pair.KindDevice)
+	defer link.Cancel()
+	browser := testKey(t)
+	type result struct {
+		room, name string
+		err        error
+	}
+	got := make(chan result, 1)
+	go func() {
+		r, n, err := b.Pair.Claim(t.Context(), link.Secret, pair.Claim{Kind: pair.KindDevice, Key: browser, Label: "chrome-macos"}, nil)
+		got <- result{r, n, err}
+	}()
+	waitFor(t, "claim pending on A", func() bool { _, ok := link.Pending(); return ok })
+
+	changed := b.Mesh.Watch()
+	if err := link.Approve(func(c pair.Claim) (string, error) {
+		d, err := a.Mesh.EnrollDevice(room.ID, c.Key, c.Label)
+		return d.Name, err
+	}); err != nil {
 		t.Fatal(err)
 	}
-	return l
+	select {
+	case <-changed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("B's change feed did not fire on A's room change")
+	}
+	select {
+	case r := <-got:
+		if r.err != nil || r.room != room.ID || r.name == "" {
+			t.Fatalf("claim on B: %+v", r)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("claim on B did not resolve")
+	}
+	if res, ok, _ := b.Mesh.Store.Lookup(browser); !ok || res.Room.ID != room.ID || res.Name() == "" {
+		t.Fatalf("B lookup browser: %v %+v", ok, res)
+	}
 }
 
-// The real inter-edge transport between two server instances: A listens on its
-// --edge-addr and advertises exactly that address
-// in its node's lease; B dials the advertised address through its pool,
-// completes the hello and learns A's edge id, and a second use reuses the
-// pooled session, which then carries B's splice to A's node.
+// TestInterEdgeTwoServers verifies the real inter-edge transport: lease
+// advertising, pooled session reuse, and cross-edge splice.
 func TestInterEdgeTwoServers(t *testing.T) {
 	t.Parallel()
 	mr := miniredis.RunT(t)
@@ -70,13 +91,8 @@ func TestInterEdgeTwoServers(t *testing.T) {
 	}
 
 	admin, gpu := testKey(t), testKey(t)
-	room, err := a.Mesh.Store.CreateRoom(admin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.Mesh.AddNode(room.ID, gpu, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	room := mustCreateRoom(t, a, admin)
+	mustAddNode(t, a, room.ID, gpu, "gpu")
 	connectFakeNode(t, a, gpu)
 	lease := leaseIn(t, mr, gpu)
 	edgeA, _ := lease["edge_id"].(string)
@@ -93,17 +109,16 @@ func TestInterEdgeTwoServers(t *testing.T) {
 		t.Fatalf("peer edge = %q; want A's %q", s1.Edge, edgeA)
 	}
 	if _, err := s1.Ping(); err != nil {
-		t.Fatalf("ping A over the inter-edge session: %v", err)
+		t.Fatalf("ping A over inter-edge session: %v", err)
 	}
 	s2, err := b.Peers.Session(context.Background(), addrA)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if s2 != s1 || a.InterEdge.Accepted() != 1 {
-		t.Fatalf("second use: same session %v, A accepted %d; want the pooled session and 1", s2 == s1, a.InterEdge.Accepted())
+		t.Fatalf("second use: same=%v, accepted=%d; want pooled and 1", s2 == s1, a.InterEdge.Accepted())
 	}
 
-	// B splices to A's node: the stream is A's listener's first.
 	tg, err := b.Mesh.Resolve(admin, mesh.TargetHost("gpu"))
 	if err != nil {
 		t.Fatalf("B resolves A's node: %v", err)
@@ -118,8 +133,6 @@ func TestInterEdgeTwoServers(t *testing.T) {
 	}
 }
 
-// Without --edge-addr there is no listener, no peer pool and no advertised
-// address: the lease names the edge only, and tunn:edge:<id> is absent.
 func TestNoEdgeAddrNoListener(t *testing.T) {
 	t.Parallel()
 	mr := miniredis.RunT(t)
@@ -128,13 +141,8 @@ func TestNoEdgeAddrNoListener(t *testing.T) {
 		t.Fatal("inter-edge listener or pool without --edge-addr")
 	}
 	admin, gpu := testKey(t), testKey(t)
-	room, err := s.Mesh.Store.CreateRoom(admin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Mesh.AddNode(room.ID, gpu, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	room := mustCreateRoom(t, s, admin)
+	mustAddNode(t, s, room.ID, gpu, "gpu")
 	connectFakeNode(t, s, gpu)
 	lease := leaseIn(t, mr, gpu)
 	if _, ok := lease["edge_addr"]; ok {
@@ -147,36 +155,161 @@ func TestNoEdgeAddrNoListener(t *testing.T) {
 	}
 }
 
-// A wildcard inter-edge address stops startup: the listener is
-// unauthenticated by design, so it binds only a given address.
-func TestEdgeAddrWildcardRefused(t *testing.T) {
+func TestInterEdgeAndRedisConfigValidation(t *testing.T) {
 	t.Parallel()
 	mr := miniredis.RunT(t)
-	for _, addr := range []string{"0.0.0.0:7443", "[::]:7443", ":7443"} {
-		_, err := New(Config{RedisURL: "redis://" + mr.Addr(), EdgeAddr: addr,
-			HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"), Public: "tunn.sh"})
-		if err == nil || !strings.Contains(err.Error(), "wildcard") {
-			t.Errorf("EdgeAddr %q: err = %v; want a wildcard refusal", addr, err)
+	cases := []struct {
+		name string
+		cfg  Config
+		want string
+	}{
+		{"rooms_and_redis", Config{RoomsDir: t.TempDir(), RedisURL: "redis://127.0.0.1:1"}, "RedisURL"},
+		{"wildcard_v4", Config{RedisURL: "redis://" + mr.Addr(), EdgeAddr: "0.0.0.0:7443"}, "wildcard"},
+		{"wildcard_v6", Config{RedisURL: "redis://" + mr.Addr(), EdgeAddr: "[::]:7443"}, "wildcard"},
+		{"wildcard_empty_host", Config{RedisURL: "redis://" + mr.Addr(), EdgeAddr: ":7443"}, "wildcard"},
+		{"edge_addr_needs_redis", Config{RoomsDir: t.TempDir(), EdgeAddr: freeEdgeAddr(t)}, "TUNN_REDIS_URL"},
+		{"edge_addr_auto_needs_redis", Config{RoomsDir: t.TempDir(), EdgeAddr: "auto"}, "TUNN_REDIS_URL"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := tc.cfg
+			cfg.HostKeyPath = filepath.Join(t.TempDir(), "host_ed25519")
+			cfg.Public = "tunn.sh"
+			if _, err := New(cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("New(%s): err = %v; want error containing %q", tc.name, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestCrossEdgeInfoShowsRegion(t *testing.T) {
+	t.Parallel()
+	mr := miniredis.RunT(t)
+	a := newRedisServerIn(t, mr, freeEdgeAddr(t), "sjc")
+	b := newRedisServerIn(t, mr, freeEdgeAddr(t), "")
+	waitFor(t, "both edges subscribed", func() bool { return mr.PubSubNumSub("tunn:events")["tunn:events"] == 2 })
+
+	admin, gpu, mac := testKey(t), testKey(t), testKey(t)
+	room := mustCreateRoom(t, a, admin)
+	mustAddNode(t, a, room.ID, gpu, "gpu")
+	mustAddNode(t, a, room.ID, mac, "mac")
+	connectFakeNode(t, a, gpu)
+	connectFakeNode(t, b, mac)
+	for _, s := range []*Server{a, b} {
+		waitFor(t, "both nodes online", func() bool { return len(s.Mesh.Online(room.ID)) == 2 })
+	}
+	me, _, _ := b.Mesh.Store.Lookup(admin)
+	want := "room " + room.ID + " · you are " + me.Name() + " (2/2 online)\n\n" +
+		"gpu   linux/amd64   sjc · up <1m      ssh gpu.tunn\n\n" +
+		"mac   linux/amd64   up <1m            ssh mac.tunn\n"
+	for name, s := range map[string]*Server{"A": a, "B": b} {
+		var out bytes.Buffer
+		s.writeInfo(&out, me.Room, me, s.Mesh.Online(room.ID))
+		if out.String() != want {
+			t.Errorf("info on %s:\n%s\nwant:\n%s", name, out.String(), want)
 		}
 	}
 }
 
-// --edge-addr with the local store stops startup: with no shared directory
-// there is no peer, so the address would fail silently.
-func TestEdgeAddrNeedsRedis(t *testing.T) {
+func TestSSHSeenPresence(t *testing.T) {
 	t.Parallel()
-	_, err := New(Config{RoomsDir: t.TempDir(), EdgeAddr: freeEdgeAddr(t), Public: "tunn.sh"})
-	if err == nil || !strings.Contains(err.Error(), "TUNN_REDIS_URL") {
-		t.Fatalf("EdgeAddr with the local store: err = %v; want refused", err)
-	}
-}
 
-// auto with the local store stops startup too, before
-// any interface is read.
-func TestEdgeAddrAutoNeedsRedis(t *testing.T) {
-	t.Parallel()
-	_, err := New(Config{RoomsDir: t.TempDir(), EdgeAddr: "auto", Public: "tunn.sh"})
-	if err == nil || !strings.Contains(err.Error(), "TUNN_REDIS_URL") {
-		t.Fatalf("EdgeAddr auto with the local store: err = %v; want refused", err)
-	}
+	t.Run("ignores_unknown_keys", func(t *testing.T) {
+		t.Parallel()
+		s, addr := startSSHTestServer(t)
+		unknownSigner, unknownKey := mintSigner(t)
+		c := dialSSH(t, addr, unknownSigner)
+		if _, _, code := runSSH(t, c, ""); code != 0 {
+			t.Fatalf("unknown non-PTY shell exit = %d, want 0", code)
+		}
+		if on, last := s.Mesh.SSHSeen(unknownKey); on || !last.IsZero() {
+			t.Fatalf("while connected: SSHSeen = (%v, %v), want (false, zero)", on, last)
+		}
+		_ = c.Close()
+		if on, last := s.Mesh.SSHSeen(unknownKey); on || !last.IsZero() {
+			t.Fatalf("after disconnect: SSHSeen = (%v, %v), want (false, zero)", on, last)
+		}
+	})
+
+	t.Run("tracks_known_member", func(t *testing.T) {
+		t.Parallel()
+		s, addr := startSSHTestServer(t)
+		memberSigner, memberKey := mintSigner(t)
+		mustCreateRoom(t, s, memberKey)
+
+		c := dialSSH(t, addr, memberSigner)
+		waitFor(t, "known member connected", func() bool {
+			on, last := s.Mesh.SSHSeen(memberKey)
+			return on && !last.IsZero()
+		})
+		_ = c.Close()
+		waitFor(t, "known member disconnected with last-seen", func() bool {
+			on, last := s.Mesh.SSHSeen(memberKey)
+			return !on && !last.IsZero()
+		})
+	})
+
+	t.Run("tracks_new_room_creator", func(t *testing.T) {
+		t.Parallel()
+		s, addr := startSSHTestServer(t)
+		newSigner, newKey := mintSigner(t)
+		c := dialSSH(t, addr, newSigner)
+
+		if on, last := s.Mesh.SSHSeen(newKey); on || !last.IsZero() {
+			t.Fatalf("before PTY shell: SSHSeen = (%v, %v), want (false, zero)", on, last)
+		}
+		sess, err := c.NewSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+		if err := sess.RequestPty("xterm-256color", 24, 80, gossh.TerminalModes{}); err != nil {
+			t.Fatal(err)
+		}
+		stdin, err := sess.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		sess.Stdout, sess.Stderr = io.Discard, io.Discard
+		if err := sess.Shell(); err != nil {
+			t.Fatal(err)
+		}
+
+		waitFor(t, "new room creator connected during TUI", func() bool {
+			on, last := s.Mesh.SSHSeen(newKey)
+			return on && !last.IsZero()
+		})
+		if _, ok, err := s.Mesh.Store.Lookup(newKey); err != nil || !ok {
+			t.Fatalf("expected room created: ok=%v err=%v", ok, err)
+		}
+		_, _ = stdin.Write([]byte("q"))
+		_ = stdin.Close()
+		_ = sess.Close()
+		_ = c.Close()
+
+		waitFor(t, "new room creator disconnected with last-seen", func() bool {
+			on, last := s.Mesh.SSHSeen(newKey)
+			return !on && !last.IsZero()
+		})
+	})
+
+	t.Run("ignores_unverified_publickey_probe", func(t *testing.T) {
+		t.Parallel()
+		s, addr := startSSHTestServer(t)
+		memberSigner, memberKey := mintSigner(t)
+		mustCreateRoom(t, s, memberKey)
+		wrongSigner, _ := mintSigner(t)
+
+		c, err := gossh.Dial("tcp", addr, sshClientConfig(badAuthSigner{
+			pub:         memberSigner.PublicKey(),
+			wrongSigner: wrongSigner,
+		}))
+		if err == nil {
+			_ = c.Close()
+			t.Fatal("expected SSH dial with spoofed signature to fail")
+		}
+		if on, last := s.Mesh.SSHSeen(memberKey); on || !last.IsZero() {
+			t.Fatalf("after unverified probe: SSHSeen = (%v, %v), want (false, zero)", on, last)
+		}
+	})
 }

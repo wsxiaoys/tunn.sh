@@ -10,28 +10,11 @@ import (
 	"strings"
 	"testing"
 
-	"charm.land/ssh"
 	"github.com/pkg/sftp"
 	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/skill"
-	"tunn.sh/internal/sshconfig"
 )
-
-// keyedSession is an ssh.Session that captures stdout and stderr and reports
-// one public key. The remaining methods are promoted from the embedded (nil)
-// interface and never called.
-type keyedSession struct {
-	ssh.Session
-	pk  ssh.PublicKey
-	out bytes.Buffer
-	err bytes.Buffer
-}
-
-func (f *keyedSession) Write(p []byte) (int, error) { return f.out.Write(p) }
-func (f *keyedSession) Stderr() io.ReadWriter       { return &f.err }
-func (f *keyedSession) PublicKey() ssh.PublicKey    { return f.pk }
-func (f *keyedSession) Context() ssh.Context        { return nil }
 
 type skillsTestFixture struct {
 	s        *Server
@@ -51,25 +34,10 @@ func newSkillsTestFixture(t *testing.T) *skillsTestFixture {
 	app, appKey := mintSigner(t)
 	stranger, _ := mintSigner(t)
 
-	room, err := s.Mesh.Store.CreateRoom(deviceKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Mesh.AddNode(room.ID, nodeKey, "gpu"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Mesh.EnrollDevice(room.ID, appKey, "app-ios"); err != nil {
-		t.Fatal(err)
-	}
-	return &skillsTestFixture{
-		s:        s,
-		addr:     addr,
-		room:     room.ID,
-		device:   device,
-		node:     node,
-		app:      app,
-		stranger: stranger,
-	}
+	room := mustCreateRoom(t, s, deviceKey)
+	mustAddNode(t, s, room.ID, nodeKey, "gpu")
+	mustEnrollDevice(t, s, room.ID, appKey, "app-ios")
+	return &skillsTestFixture{s: s, addr: addr, room: room.ID, device: device, node: node, app: app, stranger: stranger}
 }
 
 func TestSkillsSFTP(t *testing.T) {
@@ -77,7 +45,6 @@ func TestSkillsSFTP(t *testing.T) {
 	f := newSkillsTestFixture(t)
 	want := skill.Markdown(f.room)
 
-	// Device, node, and paired app keys can all browse and read via SFTP as skills@.
 	for _, tc := range []struct {
 		name   string
 		signer gossh.Signer
@@ -88,42 +55,30 @@ func TestSkillsSFTP(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			c := dialSSHAs(t, f.addr, "skills", tc.signer)
-			sc, err := sftp.NewClient(c)
+			sc, err := sftp.NewClient(dialSSHAs(t, f.addr, "skills", tc.signer))
 			if err != nil {
 				t.Fatalf("sftp.NewClient: %v", err)
 			}
 			defer sc.Close()
 
-			// List / and /tunn.
 			rootEntries, err := sc.ReadDir("/")
-			if err != nil {
-				t.Fatalf("ReadDir(/): %v", err)
-			}
-			if len(rootEntries) != 1 || rootEntries[0].Name() != "tunn" || !rootEntries[0].IsDir() {
-				t.Fatalf("ReadDir(/) = %+v, want [tunn/]", rootEntries)
+			if err != nil || len(rootEntries) != 1 || rootEntries[0].Name() != "tunn" || !rootEntries[0].IsDir() {
+				t.Fatalf("ReadDir(/) = (%+v, %v)", rootEntries, err)
 			}
 			for _, dir := range []string{"/tunn", "tunn"} {
 				entries, err := sc.ReadDir(dir)
-				if err != nil {
-					t.Fatalf("ReadDir(%q): %v", dir, err)
-				}
-				if len(entries) != 1 || entries[0].Name() != "SKILL.md" || entries[0].IsDir() || entries[0].Size() != int64(len(want)) {
-					t.Fatalf("ReadDir(%q) = %+v, want [SKILL.md (%d bytes)]", dir, entries, len(want))
+				if err != nil || len(entries) != 1 || entries[0].Name() != "SKILL.md" || entries[0].IsDir() || entries[0].Size() != int64(len(want)) {
+					t.Fatalf("ReadDir(%q) = (%+v, %v)", dir, entries, err)
 				}
 			}
-
-			// Stat both relative and absolute paths.
 			for _, p := range []string{"/", ".", "/tunn", "tunn"} {
-				fi, err := sc.Stat(p)
-				if err != nil || !fi.IsDir() {
-					t.Errorf("Stat(%q) = %v, %v; want dir", p, fi, err)
+				if fi, err := sc.Stat(p); err != nil || !fi.IsDir() {
+					t.Errorf("Stat(%q) = (%v, %v); want dir", p, fi, err)
 				}
 			}
 			for _, p := range []string{"/tunn/SKILL.md", "tunn/SKILL.md"} {
-				fi, err := sc.Stat(p)
-				if err != nil || fi.IsDir() || fi.Size() != int64(len(want)) {
-					t.Errorf("Stat(%q) = %v, %v; want file of %d bytes", p, fi, err, len(want))
+				if fi, err := sc.Stat(p); err != nil || fi.IsDir() || fi.Size() != int64(len(want)) {
+					t.Errorf("Stat(%q) = (%v, %v)", p, fi, err)
 				}
 				rf, err := sc.Open(p)
 				if err != nil {
@@ -131,61 +86,44 @@ func TestSkillsSFTP(t *testing.T) {
 				}
 				b, err := io.ReadAll(rf)
 				_ = rf.Close()
-				if err != nil {
-					t.Fatalf("ReadAll(%q): %v", p, err)
-				}
-				if string(b) != want {
-					t.Errorf("Open(%q) content mismatch", p)
+				if err != nil || string(b) != want {
+					t.Errorf("Open(%q) mismatch: err=%v", p, err)
 				}
 			}
-
-			// Non-existent path returns os.ErrNotExist.
 			if _, err := sc.Stat("tunn/nope.md"); !errors.Is(err, os.ErrNotExist) {
-				t.Errorf("Stat(missing) = %v, want os.ErrNotExist", err)
+				t.Errorf("Stat(missing) = %v, want ErrNotExist", err)
 			}
 			if _, err := sc.Open("nope"); !errors.Is(err, os.ErrNotExist) {
-				t.Errorf("Open(missing) = %v, want os.ErrNotExist", err)
+				t.Errorf("Open(missing) = %v, want ErrNotExist", err)
 			}
 
-			// Read-only enforcement: all mutating operations are rejected.
-			if _, err := sc.Create("tunn/evil.md"); !os.IsPermission(err) {
-				t.Errorf("Create new file = %v, want permission denied", err)
-			}
-			if _, err := sc.Create("tunn/SKILL.md"); !os.IsPermission(err) {
-				t.Errorf("Create overwrite = %v, want permission denied", err)
-			}
-			if err := sc.Mkdir("other"); !os.IsPermission(err) {
-				t.Errorf("Mkdir = %v, want permission denied", err)
-			}
-			if err := sc.Remove("tunn/SKILL.md"); !os.IsPermission(err) {
-				t.Errorf("Remove = %v, want permission denied", err)
-			}
-			if err := sc.RemoveDirectory("tunn"); !os.IsPermission(err) {
-				t.Errorf("RemoveDirectory = %v, want permission denied", err)
-			}
-			if err := sc.Rename("tunn/SKILL.md", "tunn/other.md"); !os.IsPermission(err) {
-				t.Errorf("Rename = %v, want permission denied", err)
-			}
-			if err := sc.Chmod("tunn/SKILL.md", 0o777); !os.IsPermission(err) {
-				t.Errorf("Chmod = %v, want permission denied", err)
+			// Read-only enforcement.
+			for name, err := range map[string]error{
+				"Create new":      func() error { _, e := sc.Create("tunn/evil.md"); return e }(),
+				"Create existing": func() error { _, e := sc.Create("tunn/SKILL.md"); return e }(),
+				"Mkdir":           sc.Mkdir("other"),
+				"Remove":          sc.Remove("tunn/SKILL.md"),
+				"RemoveDirectory": sc.RemoveDirectory("tunn"),
+				"Rename":          sc.Rename("tunn/SKILL.md", "tunn/other.md"),
+				"Chmod":           sc.Chmod("tunn/SKILL.md", 0o777),
+			} {
+				if !os.IsPermission(err) {
+					t.Errorf("%s = %v, want permission denied", name, err)
+				}
 			}
 		})
 	}
 
-	// Refusal cases for SFTP subsystem.
 	for _, tc := range []struct {
-		name       string
-		user       string
-		signer     gossh.Signer
-		wantStderr string
+		name, user, wantStderr string
+		signer                 gossh.Signer
 	}{
-		{"unknown_key", "skills", f.stranger, "not in a room"},
-		{"wrong_user", "alice", f.device, "sftp is only available for skills@"},
+		{"unknown_key", "skills", "not in a room", f.stranger},
+		{"wrong_user", "alice", "sftp is only available for skills@", f.device},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			c := dialSSHAs(t, f.addr, tc.user, tc.signer)
-			sess, err := c.NewSession()
+			sess, err := dialSSHAs(t, f.addr, tc.user, tc.signer).NewSession()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -198,20 +136,13 @@ func TestSkillsSFTP(t *testing.T) {
 				t.Fatalf("RequestSubsystem(sftp): %v", err)
 			}
 			stderrBytes, _ := io.ReadAll(stderrPipe)
-			err = sess.Wait()
-			if err == nil {
-				t.Fatalf("expected sftp refusal for %s, got exit 0", tc.name)
-			}
-			if !strings.Contains(string(stderrBytes), tc.wantStderr) {
-				t.Errorf("stderr = %q, want substring %q", string(stderrBytes), tc.wantStderr)
+			if err := sess.Wait(); err == nil || !strings.Contains(string(stderrBytes), tc.wantStderr) {
+				t.Errorf("sftp %s = (err=%v, stderr=%q), want refusal containing %q", tc.name, err, string(stderrBytes), tc.wantStderr)
 			}
 		})
 	}
 }
 
-// runLegacySCP runs a legacy SCP command against c, driving the client side
-// of the SCP source protocol and returning all received files (path -> body),
-// any SCP error message, stderr, and the exit code.
 func runLegacySCP(t *testing.T, c *gossh.Client, cmd string) (files map[string]string, scpErr, stderr string, code int) {
 	t.Helper()
 	sess, err := c.NewSession()
@@ -232,8 +163,6 @@ func runLegacySCP(t *testing.T, c *gossh.Client, cmd string) (files map[string]s
 	if err := sess.Start(cmd); err != nil {
 		t.Fatal(err)
 	}
-
-	// Send initial ack for source mode (-f).
 	if strings.Contains(cmd, " -f") || strings.Contains(cmd, "f ") {
 		_, _ = stdin.Write([]byte{0})
 	}
@@ -255,8 +184,7 @@ func runLegacySCP(t *testing.T, c *gossh.Client, cmd string) (files map[string]s
 			_, _ = stdin.Write([]byte{0})
 		case 'D':
 			line, _ := br.ReadString('\n')
-			fields := strings.Fields(strings.TrimSpace(line))
-			if len(fields) >= 3 {
+			if fields := strings.Fields(strings.TrimSpace(line)); len(fields) >= 3 {
 				dirStack = append(dirStack, fields[2])
 			}
 			_, _ = stdin.Write([]byte{0})
@@ -276,7 +204,6 @@ func runLegacySCP(t *testing.T, c *gossh.Client, cmd string) (files map[string]s
 			if err != nil {
 				t.Fatalf("bad size in C record %q: %v", line, err)
 			}
-			name := fields[2]
 			_, _ = stdin.Write([]byte{0})
 			body := make([]byte, size)
 			if _, err := io.ReadFull(br, body); err != nil {
@@ -286,17 +213,17 @@ func runLegacySCP(t *testing.T, c *gossh.Client, cmd string) (files map[string]s
 				t.Fatalf("expected trailing NUL, got %d, %v", nul, err)
 			}
 			_, _ = stdin.Write([]byte{0})
-			fullPath := name
+			fullPath := fields[2]
 			if len(dirStack) > 0 {
-				fullPath = strings.Join(append(append([]string{}, dirStack...), name), "/")
+				fullPath = strings.Join(append(append([]string{}, dirStack...), fields[2]), "/")
 			}
 			files[fullPath] = string(body)
 		}
 	}
 	_ = stdin.Close()
-	waitErr := sess.Wait()
-	if waitErr != nil {
-		if ee, ok := waitErr.(*gossh.ExitError); ok {
+	if waitErr := sess.Wait(); waitErr != nil {
+		var ee *gossh.ExitError
+		if errors.As(waitErr, &ee) {
 			code = ee.ExitStatus()
 		} else {
 			code = -1
@@ -309,198 +236,84 @@ func TestSkillsLegacySCP(t *testing.T) {
 	t.Parallel()
 	f := newSkillsTestFixture(t)
 	want := skill.Markdown(f.room)
-
 	c := dialSSHAs(t, f.addr, "skills", f.device)
 
-	t.Run("recursive_tunn", func(t *testing.T) {
-		files, scpErr, stderr, code := runLegacySCP(t, c, "scp -r -f tunn")
-		if code != 0 || scpErr != "" || stderr != "" {
-			t.Fatalf("code=%d scpErr=%q stderr=%q", code, scpErr, stderr)
-		}
-		if got := files["tunn/SKILL.md"]; got != want {
-			t.Errorf("tunn/SKILL.md mismatch (got %d bytes, want %d)", len(got), len(want))
-		}
-	})
-
-	t.Run("recursive_preserve_dashdash", func(t *testing.T) {
-		files, scpErr, stderr, code := runLegacySCP(t, c, "scp -p -r -f -- tunn")
-		if code != 0 || scpErr != "" || stderr != "" {
-			t.Fatalf("code=%d scpErr=%q stderr=%q", code, scpErr, stderr)
-		}
-		if got := files["tunn/SKILL.md"]; got != want {
-			t.Errorf("tunn/SKILL.md mismatch")
-		}
-	})
-
-	t.Run("single_file", func(t *testing.T) {
-		files, scpErr, stderr, code := runLegacySCP(t, c, "scp -f tunn/SKILL.md")
-		if code != 0 || scpErr != "" || stderr != "" {
-			t.Fatalf("code=%d scpErr=%q stderr=%q", code, scpErr, stderr)
-		}
-		if got := files["SKILL.md"]; got != want {
-			t.Errorf("SKILL.md mismatch")
-		}
-	})
-
-	t.Run("recursive_dot", func(t *testing.T) {
-		files, scpErr, stderr, code := runLegacySCP(t, c, "scp -r -f .")
-		if code != 0 || scpErr != "" || stderr != "" {
-			t.Fatalf("code=%d scpErr=%q stderr=%q", code, scpErr, stderr)
-		}
-		if got := files["./tunn/SKILL.md"]; got != want {
-			t.Errorf("./tunn/SKILL.md mismatch; got keys %v", files)
-		}
-	})
-
-	t.Run("dir_without_r_rejected", func(t *testing.T) {
-		_, scpErr, _, code := runLegacySCP(t, c, "scp -f tunn")
-		if code != 1 || !strings.Contains(scpErr, "not a regular file") {
-			t.Errorf("code=%d scpErr=%q, want exit 1 + not a regular file", code, scpErr)
-		}
-	})
-
-	t.Run("sink_mode_rejected", func(t *testing.T) {
-		_, scpErr, _, code := runLegacySCP(t, c, "scp -t tunn")
-		if code != 1 || !strings.Contains(scpErr, "read-only") {
-			t.Errorf("code=%d scpErr=%q, want exit 1 + read-only", code, scpErr)
-		}
-	})
-
-	t.Run("missing_path_rejected", func(t *testing.T) {
-		_, scpErr, _, code := runLegacySCP(t, c, "scp -f does-not-exist")
-		if code != 1 || !strings.Contains(scpErr, "No such file") {
-			t.Errorf("code=%d scpErr=%q, want exit 1 + No such file", code, scpErr)
-		}
-	})
-
-	t.Run("node_key_allowed", func(t *testing.T) {
-		nc := dialSSHAs(t, f.addr, "skills", f.node)
-		files, scpErr, stderr, code := runLegacySCP(t, nc, "scp -r -f tunn")
-		if code != 0 || scpErr != "" || stderr != "" || files["tunn/SKILL.md"] != want {
-			t.Fatalf("node scp: code=%d scpErr=%q stderr=%q", code, scpErr, stderr)
-		}
-	})
-
-	t.Run("stranger_refused", func(t *testing.T) {
-		sc := dialSSHAs(t, f.addr, "skills", f.stranger)
-		_, _, stderr, code := runLegacySCP(t, sc, "scp -r -f tunn")
-		if code != 1 || !strings.Contains(stderr, "not in a room") {
-			t.Errorf("stranger scp: code=%d stderr=%q", code, stderr)
-		}
-	})
-
-	t.Run("paired_app_allowed", func(t *testing.T) {
-		ac := dialSSHAs(t, f.addr, "skills", f.app)
-		files, scpErr, stderr, code := runLegacySCP(t, ac, "scp -r -f tunn")
-		if code != 0 || scpErr != "" || stderr != "" || files["tunn/SKILL.md"] != want {
-			t.Fatalf("app scp: code=%d scpErr=%q stderr=%q", code, scpErr, stderr)
-		}
-	})
+	for _, tc := range []struct {
+		name       string
+		signer     gossh.Signer
+		cmd        string
+		wantCode   int
+		wantFile   string
+		wantSCPErr string
+		wantStderr string
+	}{
+		{"recursive_tunn", nil, "scp -r -f tunn", 0, "tunn/SKILL.md", "", ""},
+		{"recursive_preserve_dashdash", nil, "scp -p -r -f -- tunn", 0, "tunn/SKILL.md", "", ""},
+		{"single_file", nil, "scp -f tunn/SKILL.md", 0, "SKILL.md", "", ""},
+		{"recursive_dot", nil, "scp -r -f .", 0, "./tunn/SKILL.md", "", ""},
+		{"dir_without_r_rejected", nil, "scp -f tunn", 1, "", "not a regular file", ""},
+		{"sink_mode_rejected", nil, "scp -t tunn", 1, "", "read-only", ""},
+		{"missing_path_rejected", nil, "scp -f does-not-exist", 1, "", "No such file", ""},
+		{"node_key_allowed", f.node, "scp -r -f tunn", 0, "tunn/SKILL.md", "", ""},
+		{"paired_app_allowed", f.app, "scp -r -f tunn", 0, "tunn/SKILL.md", "", ""},
+		{"stranger_refused", f.stranger, "scp -r -f tunn", 1, "", "", "not in a room"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cl := c
+			if tc.signer != nil {
+				cl = dialSSHAs(t, f.addr, "skills", tc.signer)
+			}
+			files, scpErr, stderr, code := runLegacySCP(t, cl, tc.cmd)
+			if code != tc.wantCode {
+				t.Fatalf("code=%d scpErr=%q stderr=%q, want code %d", code, scpErr, stderr, tc.wantCode)
+			}
+			if tc.wantFile != "" && (scpErr != "" || stderr != "" || files[tc.wantFile] != want) {
+				t.Fatalf("file %q mismatch: scpErr=%q stderr=%q len=%d", tc.wantFile, scpErr, stderr, len(files[tc.wantFile]))
+			}
+			if tc.wantSCPErr != "" && !strings.Contains(scpErr, tc.wantSCPErr) {
+				t.Errorf("scpErr=%q, want %q", scpErr, tc.wantSCPErr)
+			}
+			if tc.wantStderr != "" && !strings.Contains(stderr, tc.wantStderr) {
+				t.Errorf("stderr=%q, want %q", stderr, tc.wantStderr)
+			}
+		})
+	}
 }
 
-func TestSkillsSessionUsage(t *testing.T) {
+func TestSkillsSessionUsageAndRemovedSubcommand(t *testing.T) {
 	t.Parallel()
 	f := newSkillsTestFixture(t)
 	f.s.Public = ParsePublic("example.com:2222")
 	wantSCP := "mkdir -p ~/.agents/skills && scp -P 2222 -r skills@example.com:tunn ~/.agents/skills/"
 
 	c := dialSSHAs(t, f.addr, "skills", f.device)
-
 	for _, cmd := range []string{"", "help", "--help", "-h"} {
-		out, stderr, code := runSSH(t, c, cmd)
-		if code != 0 || stderr != "" {
-			t.Errorf("skills@ %q: code=%d stderr=%q", cmd, code, stderr)
-		}
-		if !strings.Contains(out, "tunn") || !strings.Contains(out, wantSCP) {
-			t.Errorf("skills@ %q output missing skill/scp:\n%s", cmd, out)
-		}
+		assertContainsAll(t, "skills@ "+cmd, mustRunSSH(t, c, cmd), "tunn", wantSCP)
+	}
+	if out, stderr, code := runSSH(t, c, "bogus"); code != 2 || out != "" || !strings.Contains(stderr, `unknown command "bogus"`) || !strings.Contains(stderr, wantSCP) {
+		t.Errorf("skills@ bogus = (%d, %q, %q)", code, out, stderr)
+	}
+	assertContainsAll(t, "app skills@", mustRunSSH(t, dialSSHAs(t, f.addr, "skills", f.app), ""), "tunn", wantSCP)
+	if _, stderr, code := runSSH(t, dialSSHAs(t, f.addr, "skills", f.stranger), ""); code != 1 || !strings.Contains(stderr, "not in a room") {
+		t.Errorf("stranger skills@ = (%d, %q)", code, stderr)
 	}
 
-	out, stderr, code := runSSH(t, c, "bogus")
-	if code != 2 || out != "" || !strings.Contains(stderr, `unknown command "bogus"`) || !strings.Contains(stderr, wantSCP) {
-		t.Errorf("skills@ bogus: code=%d out=%q stderr=%q", code, out, stderr)
+	// `skill` subcommand removed; help omits skills@ usage but mentions agent skill.
+	ac := dialSSHAs(t, f.addr, "alice", f.device)
+	if out, stderr, code := runSSH(t, ac, "skill"); code != 2 || out != "" || !strings.Contains(stderr, `unknown command "skill"`) || strings.Contains(stderr, "skills@") {
+		t.Fatalf("ssh tunn.sh skill = (%d, %q, %q)", code, out, stderr)
 	}
-
-	// Paired app receives usage output on empty args.
-	ac := dialSSHAs(t, f.addr, "skills", f.app)
-	if out, stderr, code := runSSH(t, ac, ""); code != 0 || stderr != "" || !strings.Contains(out, "tunn") || !strings.Contains(out, wantSCP) {
-		t.Errorf("app skills@: code=%d stderr=%q out=%q", code, stderr, out)
-	}
-
-	// Stranger is refused even with empty args.
-	sc := dialSSHAs(t, f.addr, "skills", f.stranger)
-	if _, stderr, code := runSSH(t, sc, ""); code != 1 || !strings.Contains(stderr, "not in a room") {
-		t.Errorf("stranger skills@: code=%d stderr=%q", code, stderr)
-	}
-}
-
-func TestSkillSubcommandRemoved(t *testing.T) {
-	t.Parallel()
-	f := newSkillsTestFixture(t)
-	c := dialSSHAs(t, f.addr, "alice", f.device)
-	out, stderr, code := runSSH(t, c, "skill")
-	if code != 2 || out != "" {
-		t.Fatalf("ssh tunn.sh skill: code=%d out=%q stderr=%q; want exit 2", code, out, stderr)
-	}
-	if !strings.Contains(stderr, `unknown command "skill"`) {
-		t.Errorf("stderr missing unknown command: %q", stderr)
-	}
-	if strings.Contains(stderr, "skills@") {
-		t.Errorf("help stderr should omit skills@ usage:\n%s", stderr)
-	}
-
-	helpOut, helpErr, helpCode := runSSH(t, c, "help")
-	if helpCode != 0 || helpErr != "" {
-		t.Fatalf("ssh tunn.sh help: code=%d out=%q stderr=%q; want exit 0", helpCode, helpOut, helpErr)
-	}
-	if strings.Contains(helpOut, "skills@") {
-		t.Errorf("help should omit skills@ usage:\n%s", helpOut)
-	}
-	if !strings.Contains(helpOut, "agent skill") {
-		t.Errorf("help should still mention agent skill under install/connect:\n%s", helpOut)
-	}
-}
-
-func TestCmdInstallPS1(t *testing.T) {
-	t.Parallel()
-	s := &Server{Public: ParsePublic("tunn.sh:2222"), clients: newClientSet()}
-
-	dialSess := &keyedSession{}
-	if code := s.cmdInstall(dialSess, []string{"--ps1"}); code != 0 {
-		t.Fatalf("cmdInstall --ps1 = %d, want 0 (stderr %q)", code, dialSess.err.String())
-	}
-	if got := dialSess.out.String(); !strings.Contains(got, "& $bin install --relay 'tunn.sh:2222'") {
-		t.Errorf("cmdInstall --ps1 unexpected:\n%s", got)
-	}
-
-	jumpSess := &keyedSession{}
-	if code := s.cmdInstall(jumpSess, []string{"--ps1", "--dial=false"}); code != 0 {
-		t.Fatalf("cmdInstall --ps1 --dial=false = %d, want 0 (stderr %q)", code, jumpSess.err.String())
-	}
-	if got, want := jumpSess.out.String(), sshconfig.SnippetPS1("tunn.sh", "2222", ""); got != want {
-		t.Errorf("cmdInstall --ps1 --dial=false mismatch:\n%s\nwant:\n%s", got, want)
-	}
-
-	badSess := &keyedSession{}
-	if code := s.cmdInstall(badSess, []string{"--nope"}); code != 2 {
-		t.Fatalf("cmdInstall --nope = %d, want 2", code)
-	}
-	if !strings.Contains(badSess.err.String(), "usage: install [--dial=false] [--ps1]") {
-		t.Errorf("cmdInstall --nope stderr = %q", badSess.err.String())
+	helpOut := mustRunSSH(t, ac, "help")
+	if strings.Contains(helpOut, "skills@") || !strings.Contains(helpOut, "agent skill") {
+		t.Errorf("help unexpected:\n%s", helpOut)
 	}
 }
 
 func TestSCPReadAckBounded(t *testing.T) {
 	t.Parallel()
-	// Unterminated client error frame larger than bufio.Reader's buffer must
-	// not read unbounded input.
 	payload := "\x01" + strings.Repeat("x", 16*1024)
-	r := bufio.NewReaderSize(strings.NewReader(payload), 64)
-	err := scpReadAck(r)
-	if err == nil || !strings.Contains(err.Error(), "scp client error") {
-		t.Fatalf("scpReadAck() = %v, want scp client error", err)
-	}
-	if len(err.Error()) > 128 {
-		t.Errorf("scpReadAck error length = %d, want bounded to buffer size", len(err.Error()))
+	err := scpReadAck(bufio.NewReaderSize(strings.NewReader(payload), 64))
+	if err == nil || !strings.Contains(err.Error(), "scp client error") || len(err.Error()) > 128 {
+		t.Fatalf("scpReadAck() = %v (len=%d), want bounded scp client error", err, len(err.Error()))
 	}
 }

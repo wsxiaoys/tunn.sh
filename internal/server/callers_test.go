@@ -25,6 +25,50 @@ func testCallerSession(c *callerSessions, room, caller, node string) *atomic.Boo
 	return closed
 }
 
+// setupCallerRoom opens an in-memory store with one room and "gpu" + "peer" nodes.
+func setupCallerRoom(t *testing.T) (store.Store, string, string, string, string) {
+	t.Helper()
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin, gpu, peer := testKey(t), testKey(t), testKey(t)
+	room, err := st.CreateRoom(admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, nd := range []struct{ name, key string }{{"gpu", gpu}, {"peer", peer}} {
+		if _, err := st.AddNode(room.ID, nd.key, nd.name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return st, room.ID, admin, gpu, peer
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// captureRevocationLogs redirects slog.Default for the duration of a
+// sequential test and returns a thread-safe substring counter.
+func captureRevocationLogs(t *testing.T) func(substr string) int {
+	t.Helper()
+	var buf bytes.Buffer
+	var mu sync.Mutex
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(writerFunc(func(p []byte) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return buf.Write(p)
+	}), nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return func(substr string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return strings.Count(buf.String(), substr)
+	}
+}
+
 // A room change re-runs the admitting predicate for the room's caller
 // sessions and closes exactly those it no longer admits: the caller revoked
 // (a paired device included), the node revoked or demoted, or the room closed.
@@ -32,34 +76,20 @@ func testCallerSession(c *callerSessions, room, caller, node string) *atomic.Boo
 // removal, or the room's close ends its session.
 func TestCallerSessionsRecheckOnRoomChange(t *testing.T) {
 	t.Parallel()
-	st, err := store.Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
+	st, roomID, admin, gpu, peer := setupCallerRoom(t)
 	m := mesh.New(st)
 	c := newCallerSessions(st)
 	m.OnRoomChanged(c.recheck)
 
-	admin, ops, gpu, peer, watcher, other := testKey(t), testKey(t), testKey(t), testKey(t), testKey(t), testKey(t)
-	phone, tablet := testKey(t), testKey(t)
-	room, err := st.CreateRoom(admin)
-	if err != nil {
+	ops, watcher, other, phone, tablet := testKey(t), testKey(t), testKey(t), testKey(t), testKey(t)
+	if _, err := st.AddNode(roomID, watcher, "watcher"); err != nil {
 		t.Fatal(err)
 	}
-	for _, nd := range []struct{ name, key string }{
-		{"gpu", gpu},
-		{"peer", peer},
-		{"watcher", watcher},
-	} {
-		if _, err := st.AddNode(room.ID, nd.key, nd.name); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := st.AddDevice(room.ID, ops, "ops"); err != nil {
+	if _, err := st.AddDevice(roomID, ops, "ops"); err != nil {
 		t.Fatal(err)
 	}
 	for name, key := range map[string]string{"phone": phone, "tablet": tablet} {
-		if _, err := m.EnrollDevice(room.ID, key, name); err != nil {
+		if _, err := m.EnrollDevice(roomID, key, name); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -68,13 +98,13 @@ func TestCallerSessionsRecheckOnRoomChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	sessions := map[string]*atomic.Bool{
-		"admin":   testCallerSession(c, room.ID, admin, gpu),
-		"ops":     testCallerSession(c, room.ID, ops, gpu),
-		"peer":    testCallerSession(c, room.ID, peer, gpu),
-		"watcher": testCallerSession(c, room.ID, watcher, gpu),
+		"admin":   testCallerSession(c, roomID, admin, gpu),
+		"ops":     testCallerSession(c, roomID, ops, gpu),
+		"peer":    testCallerSession(c, roomID, peer, gpu),
+		"watcher": testCallerSession(c, roomID, watcher, gpu),
 		"other":   testCallerSession(c, otherRoom.ID, other, gpu),
-		"phone":   testCallerSession(c, room.ID, phone, gpu),
-		"tablet":  testCallerSession(c, room.ID, tablet, gpu),
+		"phone":   testCallerSession(c, roomID, phone, gpu),
+		"tablet":  testCallerSession(c, roomID, tablet, gpu),
 	}
 	want := func(step string, closed ...string) {
 		t.Helper()
@@ -85,19 +115,19 @@ func TestCallerSessionsRecheckOnRoomChange(t *testing.T) {
 		}
 	}
 
-	if _, err := m.UpdateNode(room.ID, "gpu", "gpu-renamed"); err != nil {
+	if _, err := m.UpdateNode(roomID, "gpu", "gpu-renamed"); err != nil {
 		t.Fatal(err)
 	}
 	want("node renamed")
-	if err := m.RemoveNode(room.ID, "peer"); err != nil {
+	if err := m.RemoveNode(roomID, "peer"); err != nil {
 		t.Fatal(err)
 	}
 	want("caller revoked", "peer")
-	if err := m.RemoveDevice(room.ID, "phone"); err != nil {
+	if err := m.RemoveDevice(roomID, "phone"); err != nil {
 		t.Fatal(err)
 	}
 	want("device revoked", "peer", "phone")
-	if err := m.CloseRoom(room.ID); err != nil {
+	if err := m.CloseRoom(roomID); err != nil {
 		t.Fatal(err)
 	}
 	want("room closed", "peer", "phone", "watcher", "ops", "admin", "tablet")
@@ -147,29 +177,15 @@ const testSweepInterval = 20 * time.Millisecond
 // The sweep is the bound behind the event path: a session whose
 // caller is revoked with no notification delivered at all — as when it was
 // registered after a revocation's notification took its snapshot — is
-// closed by the next sweep, and an admitted session is left alone. (This is
-// the bound, not a reproduction of that interleaving.)
+// closed by the next sweep, and an admitted session is left alone.
 func TestCallerSessionsSweepClosesWithoutNotification(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		st, err := store.Open("")
-		if err != nil {
-			t.Fatal(err)
-		}
+		st, roomID, admin, gpu, peer := setupCallerRoom(t)
 		c := newCallerSessions(st) // no Mesh, so no room-change notification ever runs
-		admin, gpu, peer := testKey(t), testKey(t), testKey(t)
-		room, err := st.CreateRoom(admin)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for name, key := range map[string]string{"gpu": gpu, "peer": peer} {
-			if _, err := st.AddNode(room.ID, key, name); err != nil {
-				t.Fatal(err)
-			}
-		}
-		revoked := testCallerSession(c, room.ID, peer, gpu)
-		kept := testCallerSession(c, room.ID, admin, gpu)
-		if _, err := st.RemoveNode(room.ID, "peer"); err != nil {
+		revoked := testCallerSession(c, roomID, peer, gpu)
+		kept := testCallerSession(c, roomID, admin, gpu)
+		if _, err := st.RemoveNode(roomID, "peer"); err != nil {
 			t.Fatal(err)
 		}
 		if revoked.Load() {
@@ -215,104 +231,61 @@ func TestCallerSessionsSweepClosesWithoutNotification(t *testing.T) {
 // the close logged, exactly once.
 func TestCallerSessionsEndOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		st, err := store.Open("")
-		if err != nil {
-			t.Fatal(err)
-		}
+		st, roomID, _, gpu, peer := setupCallerRoom(t)
 		m := mesh.New(st)
 		c := newCallerSessions(st)
 		m.OnRoomChanged(c.recheck)
-		admin, gpu, peer := testKey(t), testKey(t), testKey(t)
-		room, err := st.CreateRoom(admin)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for name, key := range map[string]string{"gpu": gpu, "peer": peer} {
-			if _, err := st.AddNode(room.ID, key, name); err != nil {
-				t.Fatal(err)
-			}
-		}
 		var closes atomic.Int32
-		c.add(room.ID, &callerSession{caller: peer, node: gpu, fingerprint: "SHA256:peer", close: func() { closes.Add(1) }})
-		var buf bytes.Buffer
-		var mu sync.Mutex
-		prev := slog.Default()
-		slog.SetDefault(slog.New(slog.NewTextHandler(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return buf.Write(p) }), nil)))
-		defer slog.SetDefault(prev)
+		c.add(roomID, &callerSession{caller: peer, node: gpu, fingerprint: "SHA256:peer", close: func() { closes.Add(1) }})
+		logCount := captureRevocationLogs(t)
 
 		stop := c.sweep(time.Millisecond)
 		defer func() {
 			stop()
 			synctest.Wait()
 		}()
-		if err := m.RemoveNode(room.ID, "peer"); err != nil {
+		if err := m.RemoveNode(roomID, "peer"); err != nil {
 			t.Fatal(err)
 		}
 		var wg sync.WaitGroup
 		for range 8 {
 			wg.Add(1)
-			go func() { defer wg.Done(); c.recheck(room.ID) }()
+			go func() { defer wg.Done(); c.recheck(roomID) }()
 		}
 		wg.Wait()
 		time.Sleep(20 * time.Millisecond)
 		synctest.Wait()
 		stop()
 		synctest.Wait()
-		mu.Lock()
-		logged := strings.Count(buf.String(), `msg="ssh -J caller revoked" fp=SHA256:peer room=`+room.ID)
-		mu.Unlock()
+		logged := logCount(`msg="ssh -J caller revoked" fp=SHA256:peer room=` + roomID)
 		if n := closes.Load(); n != 1 || logged != 1 {
 			t.Fatalf("closed %d times, logged %d times; want 1 and 1", n, logged)
 		}
 	})
 }
 
-// A revocation the event path and the sweep both missed still reaches
-// the log. The node enforces the caller keys too and can close a revoked
-// caller's session before this edge's re-check runs — its close tears the
-// caller's splice down — so the re-check finds nothing to end and would log
-// nothing. The session's own close records it (callerSessions.closed), once.
+// A revocation the event path and the sweep both missed still reaches the log.
+// The node enforces the caller keys too and can close a revoked caller's
+// session before this edge's re-check runs, so callerSessions.closed records it
+// once.
 func TestCallerSessionsClosedRecordsMissedRevocation(t *testing.T) {
-	st, err := store.Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
+	st, roomID, _, gpu, peer := setupCallerRoom(t)
 	c := newCallerSessions(st) // no Mesh: no room-change notification ever runs
-	admin, gpu, peer := testKey(t), testKey(t), testKey(t)
-	room, err := st.CreateRoom(admin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for name, key := range map[string]string{"gpu": gpu, "peer": peer} {
-		if _, err := st.AddNode(room.ID, key, name); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var buf bytes.Buffer
-	var mu sync.Mutex
-	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return buf.Write(p) }), nil)))
-	defer slog.SetDefault(prev)
-	count := func() int {
-		mu.Lock()
-		defer mu.Unlock()
-		return strings.Count(buf.String(), `msg="ssh -J caller revoked" fp=SHA256:peer room=`+room.ID)
-	}
+	logCount := captureRevocationLogs(t)
+	wantLog := `msg="ssh -J caller revoked" fp=SHA256:peer room=` + roomID
 
-	// The caller is revoked, but the re-check never runs on the session: the
-	// node closed it first. The close path records the revocation.
-	if _, err := st.RemoveNode(room.ID, "peer"); err != nil {
+	if _, err := st.RemoveNode(roomID, "peer"); err != nil {
 		t.Fatal(err)
 	}
 	sess := &callerSession{caller: peer, node: gpu, fingerprint: "SHA256:peer", close: func() {}}
-	c.add(room.ID, sess)
-	c.closed(room.ID, sess)
-	if n := count(); n != 1 {
+	c.add(roomID, sess)
+	c.closed(roomID, sess)
+	if n := logCount(wantLog); n != 1 {
 		t.Fatalf("the session's close logged the revocation %d times; want 1", n)
 	}
 	// Once only: a re-check that runs after it must not log again.
-	c.recheck(room.ID)
-	if n := count(); n != 1 {
+	c.recheck(roomID)
+	if n := logCount(wantLog); n != 1 {
 		t.Fatalf("logged %d times after a re-check; want 1", n)
 	}
 }
@@ -337,52 +310,31 @@ func (s *staleCacheStore) LookupAuthoritative(key string) (store.LookupResult, b
 // settles the audit from an authoritative read immediately so remove()
 // deregisters the session and a stale sweep recheck cannot lose or double-log.
 func TestCallerSessionsClosedReadsAuthoritativeRoom(t *testing.T) {
-	st, err := store.Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	admin, gpu, peer := testKey(t), testKey(t), testKey(t)
-	room, err := st.CreateRoom(admin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for name, key := range map[string]string{"gpu": gpu, "peer": peer} {
-		if _, err := st.AddNode(room.ID, key, name); err != nil {
-			t.Fatal(err)
-		}
-	}
+	st, roomID, _, gpu, peer := setupCallerRoom(t)
 	preRevoke, ok, err := st.Lookup(peer)
 	if err != nil || !ok {
 		t.Fatalf("pre-revocation Lookup: ok=%v err=%v", ok, err)
 	}
-	if _, err := st.RemoveNode(room.ID, "peer"); err != nil {
+	if _, err := st.RemoveNode(roomID, "peer"); err != nil {
 		t.Fatal(err)
 	}
 
 	c := newCallerSessions(&staleCacheStore{Store: st, stale: preRevoke})
 	res, ok, err := c.st.Lookup(peer)
-	if err != nil || !admits(res, ok, room.ID, gpu) {
-		t.Fatalf("stale Lookup sanity check: ok=%v err=%v admits=%v", ok, err, admits(res, ok, room.ID, gpu))
+	if err != nil || !admits(res, ok, roomID, gpu) {
+		t.Fatalf("stale Lookup sanity check: ok=%v err=%v admits=%v", ok, err, admits(res, ok, roomID, gpu))
 	}
 
-	var buf bytes.Buffer
-	var mu sync.Mutex
-	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return buf.Write(p) }), nil)))
-	defer slog.SetDefault(prev)
-	count := func() int {
-		mu.Lock()
-		defer mu.Unlock()
-		return strings.Count(buf.String(), `msg="ssh -J caller revoked" fp=SHA256:peer room=`+room.ID)
-	}
+	logCount := captureRevocationLogs(t)
+	wantLog := `msg="ssh -J caller revoked" fp=SHA256:peer room=` + roomID
 
 	closed := &atomic.Bool{}
 	sess := &callerSession{caller: peer, node: gpu, fingerprint: "SHA256:peer", close: func() { closed.Store(true) }}
-	remove := c.add(room.ID, sess)
-	c.closed(room.ID, sess)
+	remove := c.add(roomID, sess)
+	c.closed(roomID, sess)
 	remove()
 
-	if n := count(); n != 1 {
+	if n := logCount(wantLog); n != 1 {
 		t.Fatalf("after closed + remove: logged %d times; want 1", n)
 	}
 	if closed.Load() {
@@ -393,8 +345,8 @@ func TestCallerSessionsClosedReadsAuthoritativeRoom(t *testing.T) {
 	}
 
 	c.recheck("")
-	c.recheck(room.ID)
-	if n := count(); n != 1 {
+	c.recheck(roomID)
+	if n := logCount(wantLog); n != 1 {
 		t.Fatalf("after rechecks: logged %d times; want 1", n)
 	}
 	if c.Count() != 0 {
@@ -406,31 +358,14 @@ func TestCallerSessionsClosedReadsAuthoritativeRoom(t *testing.T) {
 // caller disconnected): the close path leaves it alone, and a later revocation
 // does not log a false positive for the already-finished session.
 func TestCallerSessionsClosedIgnoresNonRevocation(t *testing.T) {
-	st, err := store.Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
+	st, roomID, _, gpu, peer := setupCallerRoom(t)
 	c := newCallerSessions(st)
-	admin, gpu, peer := testKey(t), testKey(t), testKey(t)
-	room, err := st.CreateRoom(admin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for name, key := range map[string]string{"gpu": gpu, "peer": peer} {
-		if _, err := st.AddNode(room.ID, key, name); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var buf bytes.Buffer
-	var mu sync.Mutex
-	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return buf.Write(p) }), nil)))
-	defer slog.SetDefault(prev)
+	logCount := captureRevocationLogs(t)
 
 	closed := &atomic.Bool{}
 	sess := &callerSession{caller: peer, node: gpu, fingerprint: "SHA256:peer", close: func() { closed.Store(true) }}
-	remove := c.add(room.ID, sess)
-	c.closed(room.ID, sess)
+	remove := c.add(roomID, sess)
+	c.closed(roomID, sess)
 	remove()
 	if closed.Load() {
 		t.Fatal("a session whose caller is still admitted was closed")
@@ -439,17 +374,14 @@ func TestCallerSessionsClosedIgnoresNonRevocation(t *testing.T) {
 		t.Fatalf("after remove: active count = %d; want 0", c.Count())
 	}
 
-	if _, err := st.RemoveNode(room.ID, "peer"); err != nil {
+	if _, err := st.RemoveNode(roomID, "peer"); err != nil {
 		t.Fatal(err)
 	}
-	c.recheck(room.ID)
+	c.recheck(roomID)
 	if c.Count() != 0 {
 		t.Fatalf("after recheck: active count = %d; want 0", c.Count())
 	}
-	mu.Lock()
-	logged := strings.Count(buf.String(), `msg="ssh -J caller revoked"`)
-	mu.Unlock()
-	if logged != 0 {
+	if logged := logCount(`msg="ssh -J caller revoked"`); logged != 0 {
 		t.Fatalf("logged %d revocation(s) for already-finished session; want 0", logged)
 	}
 }
@@ -458,11 +390,7 @@ func TestCallerSessionsClosedIgnoresNonRevocation(t *testing.T) {
 // the caller).
 func TestCallerSessionsClosedLogsNothingOnOutage(t *testing.T) {
 	c := newCallerSessions(unavailableStore{})
-	var buf bytes.Buffer
-	var mu sync.Mutex
-	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return buf.Write(p) }), nil)))
-	defer slog.SetDefault(prev)
+	logCount := captureRevocationLogs(t)
 
 	closed := &atomic.Bool{}
 	sess := &callerSession{caller: testKey(t), node: testKey(t), fingerprint: "SHA256:peer", close: func() { closed.Store(true) }}
@@ -475,17 +403,10 @@ func TestCallerSessionsClosedLogsNothingOnOutage(t *testing.T) {
 	if c.Count() != 0 {
 		t.Fatalf("after remove: active count = %d; want 0", c.Count())
 	}
-	mu.Lock()
-	logged := strings.Count(buf.String(), `msg="ssh -J caller revoked"`)
-	mu.Unlock()
-	if logged != 0 {
+	if logged := logCount(`msg="ssh -J caller revoked"`); logged != 0 {
 		t.Fatalf("logged %d revocation(s) during store outage; want 0", logged)
 	}
 }
-
-type writerFunc func([]byte) (int, error)
-
-func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
 // A sweep that cannot read the store closes nothing.
 func TestCallerSessionsSweepKeepsSessionsOnOutage(t *testing.T) {

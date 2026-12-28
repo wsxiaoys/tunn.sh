@@ -54,8 +54,7 @@ func waitMetric(t *testing.T, s *Server, name string, wantLabels map[string]stri
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		got := gatherMetricValue(t, s, name, wantLabels)
-		if pred(got) {
+		if got := gatherMetricValue(t, s, name, wantLabels); pred(got) {
 			return got
 		}
 		select {
@@ -86,13 +85,9 @@ func TestMetricsDisabledByDefaultAndNeverOnWeb(t *testing.T) {
 	t.Parallel()
 
 	s := newSSHTestServer(t, Config{WebAddr: ":0"})
-	if s.Metrics != nil {
-		t.Fatal("s.Metrics != nil when MetricsAddr is empty")
+	if s.Metrics != nil || s.metrics != nil {
+		t.Fatalf("Metrics/metrics = (%v, %v), want both nil when MetricsAddr is empty", s.Metrics, s.metrics)
 	}
-	if s.metrics != nil {
-		t.Fatal("s.metrics != nil when MetricsAddr is empty")
-	}
-
 	rr := httptest.NewRecorder()
 	s.Web.Handler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if rr.Code != http.StatusNotFound {
@@ -112,21 +107,16 @@ func TestMetricsServerIsolation(t *testing.T) {
 		t.Fatal("s.Metrics == nil when MetricsAddr is set")
 	}
 
-	// /metrics is served on s.Metrics.
 	rr := httptest.NewRecorder()
 	s.Metrics.Handler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if rr.Code != http.StatusOK {
 		t.Fatalf("GET /metrics on Metrics = %d, want 200", rr.Code)
 	}
-	body := rr.Body.String()
-	if !strings.Contains(body, `tunn_nodes_online{edge_region="sin"} 0`) {
-		t.Errorf("GET /metrics missing tunn_nodes_online:\n%s", body)
-	}
-	if !strings.Contains(body, `tunn_callers_active{edge_region="sin"} 0`) {
-		t.Errorf("GET /metrics missing tunn_callers_active:\n%s", body)
-	}
+	assertContainsAll(t, "GET /metrics", rr.Body.String(),
+		`tunn_nodes_online{edge_region="sin"} 0`,
+		`tunn_callers_active{edge_region="sin"} 0`,
+	)
 
-	// Other paths on s.Metrics return 404.
 	for _, path := range []string{"/", "/healthz", "/v1/pair"} {
 		rr := httptest.NewRecorder()
 		s.Metrics.Handler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
@@ -135,7 +125,6 @@ func TestMetricsServerIsolation(t *testing.T) {
 		}
 	}
 
-	// /metrics is still 404 on s.Web.
 	rrWeb := httptest.NewRecorder()
 	s.Web.Handler.ServeHTTP(rrWeb, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if rrWeb.Code != http.StatusNotFound {
@@ -167,20 +156,14 @@ func TestMetricsSSHConnectionsAndRejections(t *testing.T) {
 	if got := gatherMetricValue(t, s, "tunn_ssh_conns_active", map[string]string{"transport": "tcp22"}); got != 1 {
 		t.Errorf("tunn_ssh_conns_active{tcp22} = %v, want 1", got)
 	}
-
-	// Second connection is rejected by sshlimit (maxConns=1).
-	raw2, err := net.DialTimeout("tcp", addr, time.Second)
-	if err == nil {
-		// Wait for server to close it.
+	if raw2, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
 		_ = raw2.SetReadDeadline(time.Now().Add(time.Second))
-		buf := make([]byte, 1)
-		_, _ = raw2.Read(buf)
+		_, _ = raw2.Read(make([]byte, 1))
 		_ = raw2.Close()
 	}
 	if got := waitMetric(t, s, "tunn_ssh_conn_rejected_total", map[string]string{"reason": "sshlimit"}, time.Second, func(v float64) bool { return v >= 1 }); got < 1 {
 		t.Errorf("tunn_ssh_conn_rejected_total{sshlimit} = %v, want >= 1", got)
 	}
-
 	_ = c1.Close()
 	if got := waitMetric(t, s, "tunn_ssh_conns_active", map[string]string{"transport": "tcp22"}, time.Second, func(v float64) bool { return v == 0 }); got != 0 {
 		t.Errorf("tunn_ssh_conns_active{tcp22} after close = %v, want 0", got)
@@ -195,7 +178,6 @@ func TestMetricsSSHConnectionsAndRejections(t *testing.T) {
 	_ = rawBadProxy.SetReadDeadline(time.Now().Add(time.Second))
 	_, _ = rawBadProxy.Read(make([]byte, 16))
 	_ = rawBadProxy.Close()
-
 	if got := waitMetric(t, s, "tunn_ssh_conn_rejected_total", map[string]string{"reason": "proxy_header"}, time.Second, func(v float64) bool { return v >= 1 }); got < 1 {
 		t.Errorf("tunn_ssh_conn_rejected_total{proxy_header} = %v, want >= 1", got)
 	}
@@ -215,13 +197,7 @@ func TestMetricsSSHConnectionsAndRejections(t *testing.T) {
 
 	// 4. Auth failure via corrupted publickey signature -> auth_failed.
 	goodSigner, _ := mintSigner(t)
-	_, err = gossh.Dial("tcp", addr2, &gossh.ClientConfig{
-		User:            "tunn",
-		Auth:            []gossh.AuthMethod{gossh.PublicKeys(&badSigSigner{Signer: goodSigner})},
-		HostKeyCallback: gossh.InsecureIgnoreHostKey(),
-		Timeout:         2 * time.Second,
-	})
-	if err == nil {
+	if _, err := gossh.Dial("tcp", addr2, sshClientConfig(badAuthSigner{wrongSigner: goodSigner, corrupt: true})); err == nil {
 		t.Fatal("corrupted publickey auth succeeded, want error")
 	}
 	if got := waitMetric(t, s2, "tunn_ssh_conn_rejected_total", map[string]string{"reason": "auth_failed"}, time.Second, func(v float64) bool { return v >= 1 }); got < 1 {
@@ -232,8 +208,7 @@ func TestMetricsSSHConnectionsAndRejections(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", "websocket")
-	rr := httptest.NewRecorder()
-	s.Web.Handler.ServeHTTP(rr, req)
+	s.Web.Handler.ServeHTTP(httptest.NewRecorder(), req)
 	if got := gatherMetricValue(t, s, "tunn_ssh_conn_rejected_total", map[string]string{"reason": "auth_failed"}); got < 1 {
 		t.Errorf("tunn_ssh_conn_rejected_total{auth_failed} after bad WS upgrade = %v, want >= 1", got)
 	}
@@ -274,7 +249,6 @@ func TestMetricsRoomCreatePairAndSTUN(t *testing.T) {
 	// Room creation: 1st succeeds, 2nd from same IP is rate limited.
 	s1, _ := mintSigner(t)
 	s2, _ := mintSigner(t)
-	// Connect with PTY and immediately close once created.
 	c1 := dialSSH(t, addr, s1)
 	sess1, err := c1.NewSession()
 	if err != nil {
@@ -293,9 +267,7 @@ func TestMetricsRoomCreatePairAndSTUN(t *testing.T) {
 	if got := gatherMetricValue(t, s, "tunn_room_create_total", map[string]string{"result": "ok"}); got != 1 {
 		t.Errorf("tunn_room_create_total{ok} = %v, want 1", got)
 	}
-
-	_, _, code := openTUIShellWithPTY(t, addr, s2)
-	if code == 0 {
+	if _, _, code := openTUIShellWithPTY(t, addr, s2); code == 0 {
 		t.Fatal("second room creation succeeded, want rate-limited")
 	}
 	if got := gatherMetricValue(t, s, "tunn_room_create_total", map[string]string{"result": "rate_limited_ip"}); got != 1 {
@@ -315,8 +287,7 @@ func TestMetricsRoomCreatePairAndSTUN(t *testing.T) {
 	}
 
 	// Invite attempt via SSH with invalid code -> invalid.
-	c2 := dialSSH(t, addr, s2)
-	runSSH(t, c2, "connect --code 0000-0000")
+	runSSH(t, dialSSH(t, addr, s2), "connect --code 0000-0000")
 	if got := gatherMetricValue(t, s, "tunn_pair_attempts_total", map[string]string{"result": "invalid"}); got != 1 {
 		t.Errorf("tunn_pair_attempts_total{invalid} = %v, want 1", got)
 	}
@@ -357,10 +328,7 @@ func TestMetricsRelaySignalGaugesAndPush(t *testing.T) {
 	addr := listenSSHTest(t, s, false).Addr().String()
 
 	devSigner, devKey := mintSigner(t)
-	room, err := s.Mesh.Store.CreateRoom(devKey)
-	if err != nil {
-		t.Fatal(err)
-	}
+	room := mustCreateRoom(t, s, devKey)
 	_, nodeKey := mintSigner(t)
 	node, err := s.Mesh.EnrollNode(room.ID, nodeKey, store.EnrollNodeOptions{})
 	if err != nil {
@@ -369,10 +337,7 @@ func TestMetricsRelaySignalGaugesAndPush(t *testing.T) {
 
 	// Dial as device and try direct-tcpip while node is offline -> node_offline.
 	cl := dialSSH(t, addr, devSigner)
-	_, _, err = cl.OpenChannel("direct-tcpip", gossh.Marshal(forwardData{
-		DestAddr: node.Name + ".tunn", DestPort: 22, OriginAddr: "127.0.0.1", OriginPort: 12345,
-	}))
-	if err == nil {
+	if _, err := openDirectTCPIP(cl, node.Name+".tunn"); err == nil {
 		t.Fatal("direct-tcpip to offline node succeeded, want error")
 	}
 	if got := gatherMetricValue(t, s, "tunn_relay_stream_rejected_total", map[string]string{"reason": "node_offline"}); got != 1 {
@@ -399,13 +364,10 @@ func TestMetricsRelaySignalGaugesAndPush(t *testing.T) {
 		_, _ = io.Copy(st, st)
 	}()
 
-	ch, reqs, err := cl.OpenChannel("direct-tcpip", gossh.Marshal(forwardData{
-		DestAddr: node.Name + ".tunn", DestPort: 22, OriginAddr: "127.0.0.1", OriginPort: 12346,
-	}))
+	ch, err := openDirectTCPIP(cl, node.Name+".tunn")
 	if err != nil {
 		t.Fatalf("OpenChannel direct-tcpip: %v", err)
 	}
-	go gossh.DiscardRequests(reqs)
 
 	if got := waitMetric(t, s, "tunn_callers_active", nil, time.Second, func(v float64) bool { return v == 1 }); got != 1 {
 		t.Errorf("tunn_callers_active = %v, want 1", got)
@@ -430,46 +392,37 @@ func TestMetricsRelaySignalGaugesAndPush(t *testing.T) {
 	}
 
 	waitMetric(t, s, "tunn_relay_streams_active", map[string]string{"scope": "local"}, time.Second, func(v float64) bool { return v == 0 })
-	if got := gatherMetricValue(t, s, "tunn_relay_bytes_total", map[string]string{"scope": "local", "direction": "rx"}); got < 400 {
-		t.Errorf("tunn_relay_bytes_total{local,rx} = %v, want >= 400", got)
-	}
-	if got := gatherMetricValue(t, s, "tunn_relay_bytes_total", map[string]string{"scope": "local", "direction": "tx"}); got < 400 {
-		t.Errorf("tunn_relay_bytes_total{local,tx} = %v, want >= 400", got)
+	for _, dir := range []string{"rx", "tx"} {
+		if got := gatherMetricValue(t, s, "tunn_relay_bytes_total", map[string]string{"scope": "local", "direction": dir}); got < 400 {
+			t.Errorf("tunn_relay_bytes_total{local,%s} = %v, want >= 400", dir, got)
+		}
 	}
 	if got := gatherMetricValue(t, s, "tunn_relay_throttled_total", nil); got < 1 {
 		t.Errorf("tunn_relay_throttled_total = %v, want >= 1", got)
 	}
 
 	// Signal ops: resolve (ok + not_found), punch (unsupported), peer_relay_arm (no_relay).
-	if resp := s.handleSignalOne(t.Context(), devKey, "127.0.0.1", proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: node.Name}); !resp.OK {
-		t.Fatalf("handleSignal resolve failed: %+v", resp)
-	}
-	if resp := s.handleSignalOne(t.Context(), devKey, "127.0.0.1", proto.SignalReq{ID: 2, Op: proto.SignalOpResolve, Target: "nonexistent"}); resp.OK {
-		t.Fatalf("handleSignal resolve nonexistent succeeded: %+v", resp)
-	}
-	if resp := s.handleSignalOne(t.Context(), devKey, "127.0.0.1", proto.SignalReq{ID: 3, Op: proto.SignalOpPunch, Target: node.Name}); resp.OK {
-		t.Fatalf("handleSignal punch unsupported succeeded: %+v", resp)
-	}
-	if resp := s.handleSignalOne(t.Context(), devKey, "127.0.0.1", proto.SignalReq{ID: 4, Op: proto.SignalOpRelay, Target: node.Name}); !resp.OK {
-		t.Fatalf("handleSignal relay failed: %+v", resp)
-	}
-
-	if got := gatherMetricValue(t, s, "tunn_signal_total", map[string]string{"op": "resolve", "result": "ok"}); got != 1 {
-		t.Errorf("tunn_signal_total{resolve,ok} = %v, want 1", got)
-	}
-	if got := gatherMetricValue(t, s, "tunn_signal_total", map[string]string{"op": "resolve", "result": "not_found"}); got != 1 {
-		t.Errorf("tunn_signal_total{resolve,not_found} = %v, want 1", got)
-	}
-	if got := gatherMetricValue(t, s, "tunn_signal_total", map[string]string{"op": "punch", "result": "unsupported"}); got != 1 {
-		t.Errorf("tunn_signal_total{punch,unsupported} = %v, want 1", got)
-	}
-	if got := gatherMetricValue(t, s, "tunn_signal_total", map[string]string{"op": "peer_relay_arm", "result": "no_relay"}); got != 1 {
-		t.Errorf("tunn_signal_total{peer_relay_arm,no_relay} = %v, want 1", got)
+	for i, tc := range []struct {
+		req       proto.SignalReq
+		wantOK    bool
+		metricOp  string
+		metricRes string
+	}{
+		{proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: node.Name}, true, "resolve", "ok"},
+		{proto.SignalReq{ID: 2, Op: proto.SignalOpResolve, Target: "nonexistent"}, false, "resolve", "not_found"},
+		{proto.SignalReq{ID: 3, Op: proto.SignalOpPunch, Target: node.Name}, false, "punch", "unsupported"},
+		{proto.SignalReq{ID: 4, Op: proto.SignalOpRelay, Target: node.Name}, true, "peer_relay_arm", "no_relay"},
+	} {
+		if resp := s.handleSignalOne(t.Context(), devKey, "127.0.0.1", tc.req); resp.OK != tc.wantOK {
+			t.Fatalf("signal[%d] %+v -> OK=%v, want %v (%+v)", i, tc.req, resp.OK, tc.wantOK, resp)
+		}
+		if got := gatherMetricValue(t, s, "tunn_signal_total", map[string]string{"op": tc.metricOp, "result": tc.metricRes}); got != 1 {
+			t.Errorf("tunn_signal_total{%s,%s} = %v, want 1", tc.metricOp, tc.metricRes, got)
+		}
 	}
 
 	// Push events wired via SenderOptions.OnEvent.
-	fp := &fakePushProvider{err: push.ErrBadToken}
-	sender := push.NewSender(fp, nil, push.SenderOptions{
+	sender := push.NewSender(&fakePushProvider{err: push.ErrBadToken}, nil, push.SenderOptions{
 		Workers: 1,
 		Burst:   1,
 		Rate:    rate.Every(time.Hour),
@@ -487,24 +440,7 @@ func TestMetricsRelaySignalGaugesAndPush(t *testing.T) {
 	}
 }
 
-type badSigSigner struct {
-	gossh.Signer
-}
-
-func (b *badSigSigner) Sign(rand io.Reader, data []byte) (*gossh.Signature, error) {
-	sig, err := b.Signer.Sign(rand, data)
-	if err != nil {
-		return nil, err
-	}
-	if len(sig.Blob) > 0 {
-		sig.Blob[0] ^= 0xff
-	}
-	return sig, nil
-}
-
-type fakePushProvider struct {
-	err error
-}
+type fakePushProvider struct{ err error }
 
 func (f *fakePushProvider) Push(context.Context, push.Endpoint, *proto.AlertEnvelope) error {
 	return f.err

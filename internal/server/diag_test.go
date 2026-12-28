@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"io"
 	"strings"
 	"sync"
@@ -16,9 +15,6 @@ import (
 	"tunn.sh/internal/proto"
 )
 
-// memPipe is a one-way, blocking, in-memory byte pipe: a Read waits until a
-// Write provides bytes or the pipe is closed, so it stands in for the caller's
-// ssh session stdio without needing a real socket.
 type memPipe struct {
 	mu     sync.Mutex
 	cond   *sync.Cond
@@ -65,8 +61,6 @@ func (p *memPipe) Close() error {
 	return nil
 }
 
-// duplex joins a reader and a writer into one ReadWriteCloser for the diag
-// client.
 type duplex struct {
 	io.Reader
 	io.Writer
@@ -74,26 +68,6 @@ type duplex struct {
 
 func (duplex) Close() error { return nil }
 
-// diagSession is an ssh.Session whose stdio is the caller's side of the diag
-// exchange: reads come from r (the caller's bytes) and writes go to w (the
-// node's answer). The remaining methods are stubbed as punchSession does.
-type diagSession struct {
-	ssh.Session
-	pk     ssh.PublicKey
-	r      io.Reader
-	w      io.Writer
-	stderr bytes.Buffer
-}
-
-func (s *diagSession) Read(p []byte) (int, error)  { return s.r.Read(p) }
-func (s *diagSession) Write(p []byte) (int, error) { return s.w.Write(p) }
-func (s *diagSession) Stderr() io.ReadWriter       { return &s.stderr }
-func (s *diagSession) PublicKey() ssh.PublicKey    { return s.pk }
-func (s *diagSession) Close() error                { return nil }
-func (s *diagSession) Context() ssh.Context        { return nil }
-
-// serveDiagNode serves every StreamDiag stream a node opens by running the real
-// diag handler, as the node's serveStream would.
 func serveDiagNode(sess *yamux.Session) {
 	go func() {
 		for {
@@ -111,24 +85,18 @@ func serveDiagNode(sess *yamux.Session) {
 	}()
 }
 
-// diagFixture brings up a server with an authorized gpu node (the given
-// advertised streams) and an admin caller, and returns the pieces a test needs.
 func diagFixture(t *testing.T, streams []string) (*Server, string, ssh.PublicKey, *yamux.Session) {
 	t.Helper()
-	s, room, adminPK := punchServer(t)
+	s, room, adminPK, _ := newLocalMeshServer(t)
 	gpuKey := testKey(t)
-	if _, err := s.Mesh.AddNode(room, gpuKey, "gpu"); err != nil {
-		t.Fatal(err)
-	}
-	sess, _ := connectNodeTunnel(t, s, gpuKey, proto.Msg{Platform: "linux/amd64",
-		Streams: streams, HostKey: fakeNodeHostKey})
+	mustAddNode(t, s, room, gpuKey, "gpu")
+	sess, _ := connectNodeTunnel(t, s, gpuKey, proto.Msg{
+		Platform: "linux/amd64", Streams: streams, HostKey: fakeNodeHostKey,
+	})
 	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room)) == 1 })
 	return s, room, adminPK, sess
 }
 
-// An authorized caller runs a diagnostic session against a same-edge node: the
-// echo pings and a bounded bandwidth phase round-trip over the StreamDiag proxy,
-// with no SSH session.
 func TestCmdDiagSameEdge(t *testing.T) {
 	t.Parallel()
 	s, _, adminPK, sess := diagFixture(t, []string{proto.StreamSSH, proto.StreamDiag})
@@ -137,27 +105,21 @@ func TestCmdDiagSameEdge(t *testing.T) {
 	toSrv, srvToTest := newMemPipe(), newMemPipe()
 	defer toSrv.Close()
 	defer srvToTest.Close()
-	caller := &diagSession{pk: adminPK, r: toSrv, w: srvToTest}
+	caller := &testSSHSession{pk: adminPK, r: toSrv, w: srvToTest}
 
 	code := make(chan int, 1)
 	go func() { code <- s.cmdDiag(caller, []string{"gpu"}) }()
 
 	client := diag.NewConn(duplex{Reader: srvToTest, Writer: toSrv})
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if _, err := client.Ping([]byte("diag-central")); err != nil {
 			t.Fatalf("ping %d: %v", i, err)
 		}
 	}
 	res, err := client.BwDown(60 * time.Millisecond)
-	if err != nil {
-		t.Fatalf("bw-down: %v", err)
+	if err != nil || res.Bytes <= 0 {
+		t.Fatalf("bw-down = (%+v, %v), want Bytes > 0", res, err)
 	}
-	if res.Bytes <= 0 {
-		t.Fatalf("bw-down Bytes = %d, want > 0", res.Bytes)
-	}
-
-	// End the session: the caller says bye, the node's handler returns and
-	// closes its stream, so cmdDiag returns.
 	if err := client.Bye(); err != nil {
 		t.Fatalf("bye: %v", err)
 	}
@@ -167,78 +129,62 @@ func TestCmdDiagSameEdge(t *testing.T) {
 			t.Fatalf("cmdDiag = %d, want 0", c)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("cmdDiag did not return after the caller said bye")
+		t.Fatal("cmdDiag did not return after bye")
 	}
 }
 
-// cmdDiag fails cleanly — a non-zero exit and the reason on stderr — for a node
-// without StreamDiag (an old client), an offline node, an unauthorized caller
-// and a missing argument, so a caller learns diagnostics are unsupported.
 func TestCmdDiagErrors(t *testing.T) {
+	t.Parallel()
 	s, room, adminPK, _ := diagFixture(t, []string{proto.StreamSSH})
+	mustAddNode(t, s, room, testKey(t), "cpu")
 
-	caller := &diagSession{pk: adminPK, r: newMemPipe(), w: newMemPipe()}
+	caller := &testSSHSession{pk: adminPK, r: newMemPipe(), w: newMemPipe()}
 	if code := s.cmdDiag(caller, []string{"gpu"}); code == 0 {
-		t.Fatal("diag of a node without StreamDiag succeeded")
-	}
-
-	if _, err := s.Mesh.AddNode(room, testKey(t), "cpu"); err != nil {
-		t.Fatal(err)
+		t.Fatal("diag of node without StreamDiag succeeded")
 	}
 	if code := s.cmdDiag(caller, []string{"cpu"}); code == 0 {
-		t.Fatal("diag of an offline node succeeded")
+		t.Fatal("diag of offline node succeeded")
 	}
-
-	strangerPK, _ := sessionKeyPair(t)
-	stranger := &diagSession{pk: strangerPK, r: newMemPipe(), w: newMemPipe()}
-	if code := s.cmdDiag(stranger, []string{"gpu"}); code == 0 {
-		t.Fatal("diag by a key in no room succeeded")
-	}
-	if !strings.Contains(strings.ToLower(stranger.stderr.String()), "denied") {
-		t.Fatalf("unexpected denied stderr %q", stranger.stderr.String())
-	}
-
 	if code := s.cmdDiag(caller, nil); code != 2 {
 		t.Fatalf("diag with no args = %d, want 2", code)
 	}
+
+	strangerPK, _ := sessionKeyPair(t)
+	stranger := &testSSHSession{pk: strangerPK, r: newMemPipe(), w: newMemPipe()}
+	if code := s.cmdDiag(stranger, []string{"gpu"}); code == 0 || !strings.Contains(strings.ToLower(stranger.err.String()), "denied") {
+		t.Fatalf("stranger diag = (%d, %q), want denied", code, stranger.err.String())
+	}
 }
 
-// A node that accepts the diagnostic stream and never answers does not pin it:
-// the session is bounded by diagTimeout.
+// Not t.Parallel(): mutates package-level diagTimeout.
 func TestCmdDiagTimeoutCleanup(t *testing.T) {
 	old := diagTimeout
 	diagTimeout = 150 * time.Millisecond
 	defer func() { diagTimeout = old }()
 
 	s, _, adminPK, sess := diagFixture(t, []string{proto.StreamSSH, proto.StreamDiag})
-	// Accept the stream and read it, never answer.
 	tornDown := make(chan struct{})
 	go func() {
+		defer close(tornDown)
 		st, err := sess.AcceptStream()
 		if err != nil {
-			close(tornDown)
 			return
 		}
 		if _, err := proto.ReadStreamHeader(st); err != nil {
 			st.Close()
-			close(tornDown)
 			return
 		}
-		_, _ = io.Copy(io.Discard, st) // read the pings, never answer
-		close(tornDown)
+		_, _ = io.Copy(io.Discard, st)
 	}()
 
-	toSrv, srvToTest := newMemPipe(), newMemPipe()
-	caller := &diagSession{pk: adminPK, r: toSrv, w: srvToTest}
-	// The caller sends nothing and blocks reading its answer: cmdDiag's copies
-	// must be torn down by diagTimeout.
+	caller := &testSSHSession{pk: adminPK, r: newMemPipe(), w: newMemPipe()}
 	done := make(chan int, 1)
 	start := time.Now()
 	go func() { done <- s.cmdDiag(caller, []string{"gpu"}) }()
 	select {
 	case <-done:
 	case <-time.After(3 * time.Second):
-		t.Fatal("cmdDiag did not return; diagTimeout did not tear the stream down")
+		t.Fatal("cmdDiag did not return on diagTimeout")
 	}
 	if d := time.Since(start); d > 3*time.Second {
 		t.Fatalf("cmdDiag blocked %v", d)
@@ -246,48 +192,39 @@ func TestCmdDiagTimeoutCleanup(t *testing.T) {
 	select {
 	case <-tornDown:
 	case <-time.After(time.Second):
-		t.Fatal("the node's diag stream was not torn down on timeout")
+		t.Fatal("node diag stream not torn down on timeout")
 	}
 }
 
 func TestCmdDiagMetricsAndCallerLifecycle(t *testing.T) {
 	t.Parallel()
-
 	s, room, adminPK, sess := diagFixture(t, []string{proto.StreamSSH, proto.StreamDiag})
 	s.metrics = metrics.New("")
 	s.callers = newCallerSessions(s.Mesh.Store)
 	serveDiagNode(sess)
 
-	// 1. Error paths record diag signal metrics (offline, denied).
-	if _, err := s.Mesh.AddNode(room, testKey(t), "cpu"); err != nil {
-		t.Fatal(err)
-	}
-	errCaller := &diagSession{pk: adminPK, r: newMemPipe(), w: newMemPipe()}
-	if code := s.cmdDiag(errCaller, []string{"cpu"}); code == 0 {
+	// 1. Error paths record offline & denied metrics.
+	mustAddNode(t, s, room, testKey(t), "cpu")
+	if code := s.cmdDiag(&testSSHSession{pk: adminPK, r: newMemPipe(), w: newMemPipe()}, []string{"cpu"}); code == 0 {
 		t.Fatal("diag of offline node succeeded")
 	}
 	if got := gatherMetricValue(t, s, "tunn_signal_total", map[string]string{"op": "diag", "result": "offline"}); got != 1 {
 		t.Fatalf("tunn_signal_total{diag,offline} = %v, want 1", got)
 	}
-
 	strangerPK, _ := sessionKeyPair(t)
-	stranger := &diagSession{pk: strangerPK, r: newMemPipe(), w: newMemPipe()}
-	if code := s.cmdDiag(stranger, []string{"gpu"}); code == 0 {
+	if code := s.cmdDiag(&testSSHSession{pk: strangerPK, r: newMemPipe(), w: newMemPipe()}, []string{"gpu"}); code == 0 {
 		t.Fatal("diag by stranger succeeded")
 	}
 	if got := gatherMetricValue(t, s, "tunn_signal_total", map[string]string{"op": "diag", "result": "denied"}); got != 1 {
 		t.Fatalf("tunn_signal_total{diag,denied} = %v, want 1", got)
 	}
 
-	// 2. Active diag session registers in s.callers, completes cleanly on Bye,
-	//    unregisters, and records result="ok".
+	// 2. Active diag session registers in s.callers, completes on Bye, records ok.
 	toSrv, srvToTest := newMemPipe(), newMemPipe()
 	defer toSrv.Close()
 	defer srvToTest.Close()
-	caller := &diagSession{pk: adminPK, r: toSrv, w: srvToTest}
 	done := make(chan int, 1)
-	go func() { done <- s.cmdDiag(caller, []string{"gpu"}) }()
-
+	go func() { done <- s.cmdDiag(&testSSHSession{pk: adminPK, r: toSrv, w: srvToTest}, []string{"gpu"}) }()
 	waitFor(t, "diag caller registered", func() bool { return s.callers.Count() == 1 })
 	client := diag.NewConn(duplex{Reader: srvToTest, Writer: toSrv})
 	if _, err := client.Ping([]byte("ok")); err != nil {
@@ -304,37 +241,32 @@ func TestCmdDiagMetricsAndCallerLifecycle(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("cmdDiag did not return after bye")
 	}
-	if got := s.callers.Count(); got != 0 {
-		t.Fatalf("s.callers.Count() after bye = %d, want 0", got)
+	if s.callers.Count() != 0 {
+		t.Fatalf("callers.Count() after bye = %d, want 0", s.callers.Count())
 	}
 	if got := gatherMetricValue(t, s, "tunn_signal_total", map[string]string{"op": "diag", "result": "ok"}); got != 1 {
 		t.Fatalf("tunn_signal_total{diag,ok} = %v, want 1", got)
 	}
 
-	// 3. Revoking a caller tears down its in-flight diag session via s.callers.recheck.
+	// 3. Revoking caller tears down in-flight diag session via s.callers.recheck.
 	devPK, devKey := sessionKeyPair(t)
-	if _, err := s.Mesh.EnrollDevice(room, devKey, "phone"); err != nil {
-		t.Fatal(err)
-	}
+	mustEnrollDevice(t, s, room, devKey, "phone")
 	toSrv2, srvToTest2 := newMemPipe(), newMemPipe()
 	defer toSrv2.Close()
 	defer srvToTest2.Close()
-	devCaller := &diagSession{pk: devPK, r: toSrv2, w: srvToTest2}
 	done2 := make(chan int, 1)
-	go func() { done2 <- s.cmdDiag(devCaller, []string{"gpu"}) }()
-
+	go func() { done2 <- s.cmdDiag(&testSSHSession{pk: devPK, r: toSrv2, w: srvToTest2}, []string{"gpu"}) }()
 	waitFor(t, "second diag caller registered", func() bool { return s.callers.Count() == 1 })
 	if err := s.Mesh.RemoveDevice(room, "phone"); err != nil {
 		t.Fatal(err)
 	}
 	s.callers.recheck(room)
-
 	select {
 	case <-done2:
 	case <-time.After(3 * time.Second):
 		t.Fatal("cmdDiag did not terminate when caller was revoked")
 	}
-	if got := s.callers.Count(); got != 0 {
-		t.Fatalf("s.callers.Count() after revocation = %d, want 0", got)
+	if s.callers.Count() != 0 {
+		t.Fatalf("callers.Count() after revocation = %d, want 0", s.callers.Count())
 	}
 }

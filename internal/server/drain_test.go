@@ -3,16 +3,34 @@ package server
 import (
 	"net"
 	"path/filepath"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"charm.land/ssh"
 	"github.com/alicebob/miniredis/v2"
+	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/testport"
 )
 
-func freeUDPAddr(t *testing.T) string {
+func assertAddrReleased(t *testing.T, network, addr, label string) {
 	t.Helper()
-	return testport.FreeUDPAddr(t)
+	if network == "tcp" {
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Fatalf("%s (%s) still bound: %v", label, addr, err)
+		}
+		_ = ln.Close()
+		return
+	}
+	pc, err := net.ListenPacket("udp", addr)
+	if err != nil {
+		t.Fatalf("%s (%s) still bound: %v", label, addr, err)
+	}
+	_ = pc.Close()
 }
 
 // TestNewRollbackOnPartialInitError verifies that if New fails after openLive
@@ -20,66 +38,54 @@ func freeUDPAddr(t *testing.T) string {
 // Redis mesh loops/client, and caller sweeper rather than leaking them.
 func TestNewRollbackOnPartialInitError(t *testing.T) {
 	t.Parallel()
-	t.Run("fail_before_server_struct", func(t *testing.T) {
-		mr := miniredis.RunT(t)
-		edgeAddr := freeEdgeAddr(t)
-		// ClientsDir pointing to a nonexistent directory causes loadClientSet
-		// to fail immediately after openLive has started Redis + inter-edge.
-		_, err := New(Config{
-			Addr:        "127.0.0.1:0",
-			RedisURL:    "redis://" + mr.Addr(),
-			EdgeAddr:    edgeAddr,
-			ClientsDir:  filepath.Join(t.TempDir(), "does-not-exist"),
-			HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"),
-			Public:      "tunn.sh",
+	cases := []struct {
+		name     string
+		withSTUN bool
+		mutate   func(t *testing.T, cfg *Config)
+	}{
+		{
+			name: "fail_before_server_struct",
+			mutate: func(t *testing.T, cfg *Config) {
+				cfg.ClientsDir = filepath.Join(t.TempDir(), "does-not-exist")
+			},
+		},
+		{
+			name:     "fail_after_stun_bind",
+			withSTUN: true,
+			mutate: func(_ *testing.T, cfg *Config) {
+				cfg.HostKeyPEM = []byte("dummy")
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mr := miniredis.RunT(t)
+			edgeAddr := freeEdgeAddr(t)
+			cfg := Config{
+				Addr:        "127.0.0.1:0",
+				RedisURL:    "redis://" + mr.Addr(),
+				EdgeAddr:    edgeAddr,
+				HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"),
+				Public:      "tunn.sh",
+			}
+			var stunAddr string
+			if tc.withSTUN {
+				stunAddr = freeUDPAddr(t)
+				cfg.STUNAddr = stunAddr
+			}
+			tc.mutate(t, &cfg)
+			if _, err := New(cfg); err == nil {
+				t.Fatalf("New(%s): err = nil, want error", tc.name)
+			}
+			assertAddrReleased(t, "tcp", edgeAddr, "edgeAddr after failed New")
+			if stunAddr != "" {
+				assertAddrReleased(t, "udp", stunAddr, "stunAddr after failed New")
+			}
+			waitFor(t, "redis pubsub subscribers to drop to 0", func() bool {
+				return mr.PubSubNumSub("tunn:events")["tunn:events"] == 0
+			})
 		})
-		if err == nil {
-			t.Fatal("New with missing ClientsDir: err = nil, want error")
-		}
-		// Inter-edge listener must be released.
-		ln, err := net.Listen("tcp", edgeAddr)
-		if err != nil {
-			t.Fatalf("edgeAddr %s still bound after failed New: %v", edgeAddr, err)
-		}
-		_ = ln.Close()
-		// Redis mesh subscription must be torn down.
-		waitFor(t, "redis pubsub subscribers to drop to 0", func() bool {
-			return mr.PubSubNumSub("tunn:events")["tunn:events"] == 0
-		})
-	})
-
-	t.Run("fail_after_stun_bind", func(t *testing.T) {
-		mr := miniredis.RunT(t)
-		edgeAddr := freeEdgeAddr(t)
-		stunAddr := freeUDPAddr(t)
-		// Setting both HostKeyPath and HostKeyPEM fails after openLive,
-		// caller sweeper start, and STUN socket bind.
-		_, err := New(Config{
-			Addr:        "127.0.0.1:0",
-			RedisURL:    "redis://" + mr.Addr(),
-			EdgeAddr:    edgeAddr,
-			STUNAddr:    stunAddr,
-			HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"),
-			HostKeyPEM:  []byte("dummy"),
-			Public:      "tunn.sh",
-		})
-		if err == nil {
-			t.Fatal("New with both HostKeyPath and HostKeyPEM: err = nil, want error")
-		}
-		ln, err := net.Listen("tcp", edgeAddr)
-		if err != nil {
-			t.Fatalf("edgeAddr %s still bound after failed New: %v", edgeAddr, err)
-		}
-		_ = ln.Close()
-		pc, err := net.ListenPacket("udp", stunAddr)
-		if err != nil {
-			t.Fatalf("stunAddr %s still bound after failed New: %v", stunAddr, err)
-		}
-		_ = pc.Close()
-		waitFor(t, "redis pubsub subscribers to drop to 0", func() bool {
-			return mr.PubSubNumSub("tunn:events")["tunn:events"] == 0
-		})
-	})
+	}
 }
 
 // TestServerShutdownStopsBackground verifies that both Drain and Close release
@@ -95,8 +101,7 @@ func TestServerShutdownStopsBackground(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mr := miniredis.RunT(t)
-			edgeAddr := freeEdgeAddr(t)
-			stunAddr := freeUDPAddr(t)
+			edgeAddr, stunAddr := freeEdgeAddr(t), freeUDPAddr(t)
 			s, err := New(Config{
 				Addr:        "127.0.0.1:0",
 				RedisURL:    "redis://" + mr.Addr(),
@@ -113,22 +118,138 @@ func TestServerShutdownStopsBackground(t *testing.T) {
 			})
 
 			tc.stop(s)
-			// Calling Close a second time must be a safe no-op.
-			_ = s.Close()
+			_ = s.Close() // second Close must be a safe no-op
 
-			ln, err := net.Listen("tcp", edgeAddr)
-			if err != nil {
-				t.Fatalf("edgeAddr %s still bound after %s: %v", edgeAddr, tc.name, err)
-			}
-			_ = ln.Close()
-			pc, err := net.ListenPacket("udp", stunAddr)
-			if err != nil {
-				t.Fatalf("stunAddr %s still bound after %s: %v", stunAddr, tc.name, err)
-			}
-			_ = pc.Close()
+			assertAddrReleased(t, "tcp", edgeAddr, "edgeAddr after "+tc.name)
+			assertAddrReleased(t, "udp", stunAddr, "stunAddr after "+tc.name)
 			waitFor(t, "redis pubsub subscribers to drop to 0", func() bool {
 				return mr.PubSubNumSub("tunn:events")["tunn:events"] == 0
 			})
 		})
 	}
+}
+
+// TestSSHCloseDuringAuthNoRace verifies that closing the server while an
+// already-accepted SSH connection is completing authentication does not race
+// between charm.land/ssh.(*Server).Shutdown's WaitGroup.Wait and
+// (*Server).trackConn's WaitGroup.Add.
+func TestSSHCloseDuringAuthNoRace(t *testing.T) {
+	t.Parallel()
+	signer, _ := mintSigner(t)
+
+	const rounds = 20
+	for range rounds {
+		s := newSSHTestServer(t, Config{})
+
+		var gateEnabled atomic.Bool
+		inAuth := make(chan struct{})
+		allowAuth := make(chan struct{})
+		var gateOnce sync.Once
+
+		origCfgCb := s.SSH.ServerConfigCallback
+		s.SSH.ServerConfigCallback = func(ctx ssh.Context) *gossh.ServerConfig {
+			cfg := origCfgCb(ctx)
+			origVerify := cfg.VerifiedPublicKeyCallback
+			cfg.VerifiedPublicKeyCallback = func(conn gossh.ConnMetadata, pk gossh.PublicKey, perms *gossh.Permissions, pat string) (*gossh.Permissions, error) {
+				if gateEnabled.Load() {
+					gateOnce.Do(func() {
+						close(inAuth)
+						<-allowAuth
+					})
+				}
+				if origVerify != nil {
+					return origVerify(conn, pk, perms, pat)
+				}
+				return perms, nil
+			}
+			return cfg
+		}
+
+		addr := listenSSHTest(t, s, true).Addr().String()
+		c1, err := gossh.Dial("tcp", addr, sshClientConfig(signer))
+		if err != nil {
+			t.Fatalf("dial c1: %v", err)
+		}
+
+		gateEnabled.Store(true)
+		c2Done := make(chan error, 1)
+		c2Conn := make(chan *gossh.Client, 1)
+		go func() {
+			c, err := gossh.Dial("tcp", addr, sshClientConfig(signer))
+			if c != nil {
+				c2Conn <- c
+			}
+			c2Done <- err
+		}()
+
+		select {
+		case <-inAuth:
+		case err := <-c2Done:
+			t.Fatalf("c2 exited before reaching auth gate: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for c2 to reach auth gate")
+		}
+
+		closeDone := make(chan struct{})
+		go func() {
+			defer close(closeDone)
+			_ = s.Close()
+		}()
+		runtime.Gosched()
+		close(allowAuth)
+
+		<-closeDone
+		select {
+		case err := <-c2Done:
+			if err == nil {
+				_ = (<-c2Conn).Close()
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for c2 dial")
+		}
+		_ = c1.Close()
+	}
+}
+
+// TestSSHStopAcceptingClosesListenerKeepsLiveConn verifies Drain's two-phase
+// SSH teardown: stopAccepting closes the SSH listener immediately while
+// keeping live SSH connections open until closeAll.
+func TestSSHStopAcceptingClosesListenerKeepsLiveConn(t *testing.T) {
+	t.Parallel()
+	signer, _ := mintSigner(t)
+
+	s := newSSHTestServer(t, Config{})
+	ln := testport.RetryBind(t, 8, func() (net.Listener, error) {
+		return net.Listen("tcp", testport.FreeTCPAddr(t))
+	})
+	serveLn := s.WrapSSHListener(ln)
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = s.SSH.Serve(serveLn)
+	}()
+	addr := ln.Addr().String()
+
+	c1 := dialSSH(t, addr, signer)
+	s.stopAccepting()
+
+	select {
+	case <-serveDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for SSH Serve loop to exit after stopAccepting")
+	}
+
+	if conn, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+		_ = conn.Close()
+		t.Fatal("expected dial after stopAccepting to fail, but it succeeded")
+	}
+	if _, _, err := c1.SendRequest("keepalive@openssh.com", true, nil); err != nil {
+		t.Fatalf("live SSH connection closed during stopAccepting: %v", err)
+	}
+
+	s.closeAll()
+	waitFor(t, "live SSH connection to close after closeAll", func() bool {
+		_, _, err := c1.SendRequest("keepalive@openssh.com", true, nil)
+		return err != nil
+	})
 }

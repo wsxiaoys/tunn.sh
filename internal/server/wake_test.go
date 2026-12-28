@@ -7,17 +7,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/hashicorp/yamux"
 	gossh "golang.org/x/crypto/ssh"
 
@@ -63,6 +66,91 @@ func connectNodeErr(s *Server, key string, hello proto.Msg) (*yamux.Session, err
 	return sess, nil
 }
 
+func openDirectTCPIP(cl *gossh.Client, dest string) (gossh.Channel, error) {
+	ch, reqs, err := cl.OpenChannel("direct-tcpip", gossh.Marshal(forwardData{
+		DestAddr: dest, DestPort: 22, OriginAddr: "127.0.0.1", OriginPort: 12345,
+	}))
+	if err != nil {
+		return nil, err
+	}
+	go gossh.DiscardRequests(reqs)
+	return ch, nil
+}
+
+func requireOpenChannelErr(t *testing.T, err error) *gossh.OpenChannelError {
+	t.Helper()
+	var oc *gossh.OpenChannelError
+	if !errors.As(err, &oc) {
+		t.Fatalf("expected *gossh.OpenChannelError, got %v", err)
+	}
+	return oc
+}
+
+type wakeCapture struct {
+	mu        sync.Mutex
+	calls     int
+	req       execRequest
+	sig       string
+	ts        string
+	body      []byte
+	path      string
+	method    string
+	attachErr error
+	attached  []*yamux.Session
+}
+
+func newWakeAttachHandler(t *testing.T, targetSrv func() *Server, nodeKey func() string, streams []string, onSess func(*yamux.Session)) (*wakeCapture, http.HandlerFunc) {
+	t.Helper()
+	cap := &wakeCapture{}
+	t.Cleanup(func() {
+		cap.mu.Lock()
+		defer cap.mu.Unlock()
+		for _, sess := range cap.attached {
+			_ = sess.Close()
+		}
+	})
+	return cap, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req execRequest
+		_ = json.Unmarshal(body, &req)
+		sess, err := connectNodeErr(targetSrv(), nodeKey(), proto.Msg{
+			Platform: "linux/amd64", HostKey: fakeNodeHostKey, Streams: streams,
+		})
+		if err == nil && onSess != nil {
+			onSess(sess)
+		}
+		cap.mu.Lock()
+		cap.calls++
+		cap.req = req
+		cap.sig = r.Header.Get(execSignatureHdr)
+		cap.ts = r.Header.Get(execTimestampHdr)
+		cap.body = body
+		cap.path = r.URL.Path
+		cap.method = r.Method
+		if err != nil {
+			cap.attachErr = err
+		} else {
+			cap.attached = append(cap.attached, sess)
+		}
+		cap.mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "waking\n")
+	}
+}
+
+func assertMatchesPlainOffline(t *testing.T, cl *gossh.Client, targetName, plainName string) {
+	t.Helper()
+	_, errPlain := openDirectTCPIP(cl, plainName)
+	_, errTarget := openDirectTCPIP(cl, targetName)
+	ocPlain := requireOpenChannelErr(t, errPlain)
+	ocTarget := requireOpenChannelErr(t, errTarget)
+	wantMsg := strings.ReplaceAll(ocPlain.Message, plainName, targetName)
+	if ocPlain.Reason != ocTarget.Reason || ocTarget.Message != wantMsg {
+		t.Fatalf("501 reject = (%v, %q), want same as plain offline (%v, %q)",
+			ocTarget.Reason, ocTarget.Message, ocPlain.Reason, wantMsg)
+	}
+}
+
 type wakeFixture struct {
 	s           *Server
 	addr        string
@@ -75,6 +163,11 @@ type wakeFixture struct {
 
 func newWakeFixture(t *testing.T, handler http.HandlerFunc) *wakeFixture {
 	t.Helper()
+	return newWakeFixtureWithCaps(t, true, []string{ExecCapTouch}, handler)
+}
+
+func newWakeFixtureWithCaps(t *testing.T, ticket bool, caps []string, handler http.HandlerFunc) *wakeFixture {
+	t.Helper()
 	upstream := httptest.NewServer(handler)
 	t.Cleanup(upstream.Close)
 
@@ -83,104 +176,30 @@ func newWakeFixture(t *testing.T, handler http.HandlerFunc) *wakeFixture {
 		HostKeyPath: filepath.Join(dir, "host_ed25519"),
 		RoomsDir:    filepath.Join(dir, "rooms"),
 		ExecUpstreams: map[string]ExecUpstreamSpec{
-			"now": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}},
+			"now": {URL: upstream.URL, Ticket: ticket, Caps: caps},
 		},
 	})
 	addr := listenSSHTest(t, s, false).Addr().String()
 
 	adminSigner, adminKey := mintSigner(t)
-	room, err := s.Mesh.Store.CreateRoom(adminKey)
-	if err != nil {
-		t.Fatal(err)
-	}
+	room := mustCreateRoom(t, s, adminKey)
 	_, nodeKey := mintSigner(t)
 	nd, err := s.Mesh.EnrollNode(room.ID, nodeKey, store.EnrollNodeOptions{
-		ExpectedRev:   room.Rev,
-		Name:          "sb-a1b2",
-		Restricted:    true,
-		Upstream:      "now",
-		SuffixOnClash: true,
+		ExpectedRev: room.Rev, Name: "sb-a1b2", Restricted: true, Upstream: "now", SuffixOnClash: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return &wakeFixture{
-		s:           s,
-		addr:        addr,
-		room:        room,
-		adminSigner: adminSigner,
-		adminKey:    adminKey,
-		nodeKey:     nodeKey,
-		nodeName:    nd.Name,
+		s: s, addr: addr, room: room, adminSigner: adminSigner, adminKey: adminKey, nodeKey: nodeKey, nodeName: nd.Name,
 	}
-}
-
-func openDirectTCPIP(cl *gossh.Client, dest string) (gossh.Channel, error) {
-	ch, reqs, err := cl.OpenChannel("direct-tcpip", gossh.Marshal(forwardData{
-		DestAddr:   dest,
-		DestPort:   22,
-		OriginAddr: "127.0.0.1",
-		OriginPort: 12345,
-	}))
-	if err != nil {
-		return nil, err
-	}
-	go gossh.DiscardRequests(reqs)
-	return ch, nil
 }
 
 func TestWakeHappyPathDirectTCPIP(t *testing.T) {
 	t.Parallel()
-
-	var (
-		mu        sync.Mutex
-		calls     int
-		gotReq    execRequest
-		gotSig    string
-		gotTS     string
-		gotBody   []byte
-		gotPath   string
-		gotMeth   string
-		attachErr error
-		attached  []*yamux.Session
-		f         *wakeFixture
-	)
-	t.Cleanup(func() {
-		mu.Lock()
-		defer mu.Unlock()
-		for _, sess := range attached {
-			_ = sess.Close()
-		}
-	})
-	f = newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		var req execRequest
-		_ = json.Unmarshal(body, &req)
-		sess, err := connectNodeErr(f.s, f.nodeKey, proto.Msg{
-			Platform: "linux/amd64",
-			HostKey:  fakeNodeHostKey,
-			Streams:  []string{proto.StreamSSH},
-		})
-		if err == nil {
-			echoNode(sess)
-		}
-		mu.Lock()
-		calls++
-		gotReq = req
-		gotSig = r.Header.Get(execSignatureHdr)
-		gotTS = r.Header.Get(execTimestampHdr)
-		gotBody = body
-		gotPath = r.URL.Path
-		gotMeth = r.Method
-		if err != nil {
-			attachErr = err
-		} else {
-			attached = append(attached, sess)
-		}
-		mu.Unlock()
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "waking\n")
-	})
+	var f *wakeFixture
+	cap, handler := newWakeAttachHandler(t, func() *Server { return f.s }, func() string { return f.nodeKey }, []string{proto.StreamSSH}, echoNode)
+	f = newWakeFixture(t, handler)
 
 	cl := dialSSH(t, f.addr, f.adminSigner)
 	ch, err := openDirectTCPIP(cl, f.nodeName+".tunn")
@@ -189,50 +208,32 @@ func TestWakeHappyPathDirectTCPIP(t *testing.T) {
 	}
 	defer ch.Close()
 
-	// Verify the session carries data end-to-end.
 	msg := []byte("hello woke sandbox")
 	if _, err := ch.Write(msg); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 	buf := make([]byte, len(msg))
-	if _, err := io.ReadFull(ch, buf); err != nil {
-		t.Fatalf("read: %v", err)
-	}
-	if !bytes.Equal(buf, msg) {
-		t.Fatalf("echo = %q, want %q", buf, msg)
+	if _, err := io.ReadFull(ch, buf); err != nil || !bytes.Equal(buf, msg) {
+		t.Fatalf("echo = (%q, %v), want %q", buf, err, msg)
 	}
 
-	mu.Lock()
-	defer mu.Unlock()
-	if attachErr != nil {
-		t.Fatalf("attach node: %v", attachErr)
+	cap.mu.Lock()
+	defer cap.mu.Unlock()
+	if cap.attachErr != nil || cap.calls != 1 || cap.method != http.MethodPost || cap.path != execPath {
+		t.Fatalf("capture = (attachErr=%v calls=%d %s %s)", cap.attachErr, cap.calls, cap.method, cap.path)
 	}
-	if calls != 1 {
-		t.Fatalf("upstream POST count = %d, want 1", calls)
-	}
-	if gotMeth != http.MethodPost || gotPath != execPath {
-		t.Fatalf("upstream request = %s %s, want POST %s", gotMeth, gotPath, execPath)
-	}
-	pub := sshHostEd25519PublicKey(t, f.s)
-	verifyExecEd25519Signature(t, pub, gotMeth, gotPath, gotTS, gotBody, gotSig)
-	if gotReq.User != "now" || gotReq.RoomID != f.room.ID {
-		t.Fatalf("execRequest = %+v, want user=now room_id=%s", gotReq, f.room.ID)
-	}
-	if !strings.HasPrefix(gotReq.Ticket, ticketPrefix) {
-		t.Fatalf("execRequest.Ticket = %q, want %q prefix", gotReq.Ticket, ticketPrefix)
-	}
-	if len(gotReq.Args) != 2 || gotReq.Args[0] != "touch" || gotReq.Args[1] != f.nodeName {
-		t.Fatalf("execRequest.Args = %v, want [touch %s]", gotReq.Args, f.nodeName)
+	verifyExecEd25519Signature(t, sshHostEd25519PublicKey(t, f.s), cap.method, cap.path, cap.ts, cap.body, cap.sig)
+	if cap.req.User != "now" || cap.req.RoomID != f.room.ID || !strings.HasPrefix(cap.req.Ticket, ticketPrefix) ||
+		len(cap.req.Args) != 2 || cap.req.Args[0] != "touch" || cap.req.Args[1] != f.nodeName {
+		t.Fatalf("execRequest = %+v", cap.req)
 	}
 }
 
 func TestWakeSingleflightConcurrentDialers(t *testing.T) {
 	t.Parallel()
-
 	var calls atomic.Int32
 	gate := make(chan struct{})
 	firstHit := make(chan struct{}, 1)
-
 	f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		select {
@@ -266,8 +267,6 @@ func TestWakeSingleflightConcurrentDialers(t *testing.T) {
 		}()
 	}
 
-	// Wait until the first request hits upstream, give the others a moment to
-	// pile onto the singleflight, then release and attach the node.
 	<-firstHit
 	time.Sleep(50 * time.Millisecond)
 	close(gate)
@@ -285,78 +284,45 @@ func TestWakeSingleflightConcurrentDialers(t *testing.T) {
 	}
 }
 
-func TestWake501FallbackMatchesPlainOffline(t *testing.T) {
+func TestWakeHTTPStatusHandlingAndBounds(t *testing.T) {
 	t.Parallel()
 
-	f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNotImplemented)
-		_, _ = io.WriteString(w, "touch not supported\n")
+	t.Run("501_matches_plain_offline", func(t *testing.T) {
+		t.Parallel()
+		f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotImplemented)
+			_, _ = io.WriteString(w, "touch not supported\n")
+		})
+		mustAddNode(t, f.s, f.room.ID, testKey(t), "plain-off")
+		assertMatchesPlainOffline(t, dialSSH(t, f.addr, f.adminSigner), f.nodeName, "plain-off")
+
+		resp := f.s.handleSignalOne(t.Context(), f.adminKey, "127.0.0.1", proto.SignalReq{
+			ID: 1, Op: proto.SignalOpResolve, Target: f.nodeName,
+		})
+		if resp.OK || resp.Code != "offline" {
+			t.Fatalf("signal resolve on 501 = %+v, want offline", resp)
+		}
 	})
 
-	// Add a second offline node with NO upstream to compare exact error messages.
-	_, plainKey := mintSigner(t)
-	if _, err := f.s.Mesh.AddNode(f.room.ID, plainKey, "plain-off"); err != nil {
-		t.Fatal(err)
-	}
-
-	cl := dialSSH(t, f.addr, f.adminSigner)
-	_, errPlain := openDirectTCPIP(cl, "plain-off")
-	_, err501 := openDirectTCPIP(cl, f.nodeName)
-	if errPlain == nil || err501 == nil {
-		t.Fatalf("expected offline errors: plain=%v, 501=%v", errPlain, err501)
-	}
-	var ocPlain, oc501 *gossh.OpenChannelError
-	if !errors.As(errPlain, &ocPlain) || !errors.As(err501, &oc501) {
-		t.Fatalf("expected OpenChannelError: plain=%v, 501=%v", errPlain, err501)
-	}
-	wantMsg := strings.ReplaceAll(ocPlain.Message, "plain-off", f.nodeName)
-	if ocPlain.Reason != oc501.Reason || oc501.Message != wantMsg {
-		t.Fatalf("501 reject = (%v, %q), want same as plain offline (%v, %q)",
-			oc501.Reason, oc501.Message, ocPlain.Reason, wantMsg)
-	}
-	// Also verify signal resolve maps 501 back to ErrCodeOffline.
-	resp := f.s.handleSignalOne(t.Context(), f.adminKey, "127.0.0.1", proto.SignalReq{
-		ID: 1, Op: proto.SignalOpResolve, Target: f.nodeName,
+	t.Run("410_prunes_node_and_forwards_body", func(t *testing.T) {
+		t.Parallel()
+		const wantBody = "now: sandbox sb-a1b2 was deleted"
+		f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusGone)
+			_, _ = io.WriteString(w, wantBody+"\n\n")
+		})
+		_, err := openDirectTCPIP(dialSSH(t, f.addr, f.adminSigner), f.nodeName)
+		if oc := requireOpenChannelErr(t, err); oc.Message != wantBody {
+			t.Fatalf("410 message = %q, want %q", oc.Message, wantBody)
+		}
+		room, ok, err := f.s.Mesh.Store.Room(f.room.ID)
+		if err != nil || !ok {
+			t.Fatalf("Room = (%v, %v)", ok, err)
+		}
+		if _, stillThere := room.Node(f.nodeName); stillThere {
+			t.Fatalf("node %q still present after 410 Gone", f.nodeName)
+		}
 	})
-	if resp.OK || resp.Code != "offline" {
-		t.Fatalf("signal resolve on 501 = %+v, want OK=false Code=offline", resp)
-	}
-}
-
-func TestWake410PrunesNodeAndForwardsBody(t *testing.T) {
-	t.Parallel()
-
-	const wantBody = "now: sandbox sb-a1b2 was deleted"
-	f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusGone)
-		_, _ = io.WriteString(w, wantBody+"\n\n")
-	})
-
-	cl := dialSSH(t, f.addr, f.adminSigner)
-	_, err := openDirectTCPIP(cl, f.nodeName)
-	if err == nil {
-		t.Fatal("expected error on 410 Gone")
-	}
-	var oc *gossh.OpenChannelError
-	if !errors.As(err, &oc) {
-		t.Fatalf("expected OpenChannelError, got %v", err)
-	}
-	if oc.Message != wantBody {
-		t.Fatalf("410 reject message = %q, want %q", oc.Message, wantBody)
-	}
-
-	// Read back room from store to confirm the node was pruned immediately.
-	room, ok, err := f.s.Mesh.Store.Room(f.room.ID)
-	if err != nil || !ok {
-		t.Fatalf("Room lookup = (ok=%v, err=%v)", ok, err)
-	}
-	if _, stillThere := room.Node(f.nodeName); stillThere {
-		t.Fatalf("node %q still present in room after 410 Gone", f.nodeName)
-	}
-}
-
-func TestWakeNon200ReturnsBoundedBodyImmediately(t *testing.T) {
-	t.Parallel()
 
 	for _, tc := range []struct {
 		name   string
@@ -364,399 +330,189 @@ func TestWakeNon200ReturnsBoundedBodyImmediately(t *testing.T) {
 		body   string
 		want   string
 	}{
-		{
-			name:   "429",
-			status: http.StatusTooManyRequests,
-			body:   "now: monthly free beta budget reached\n",
-			want:   "now: monthly free beta budget reached",
-		},
-		{
-			name:   "503",
-			status: http.StatusServiceUnavailable,
-			body:   "now: upstream overloaded   \r\n",
-			want:   "now: upstream overloaded",
-		},
+		{"429", http.StatusTooManyRequests, "now: monthly free beta budget reached\n", "now: monthly free beta budget reached"},
+		{"503", http.StatusServiceUnavailable, "now: upstream overloaded   \r\n", "now: upstream overloaded"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run("non200_"+tc.name, func(t *testing.T) {
 			t.Parallel()
 			f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(tc.status)
 				_, _ = io.WriteString(w, tc.body)
 			})
-			// Large wakeTimeout proves we do NOT wait for attach on non-200.
 			f.s.wakeTimeout = 30 * time.Second
-
 			start := time.Now()
-			cl := dialSSH(t, f.addr, f.adminSigner)
-			_, err := openDirectTCPIP(cl, f.nodeName)
+			_, err := openDirectTCPIP(dialSSH(t, f.addr, f.adminSigner), f.nodeName)
 			if elapsed := time.Since(start); elapsed > 5*time.Second {
-				t.Fatalf("non-200 took %v, should fail immediately without waiting", elapsed)
+				t.Fatalf("non-200 took %v, should fail immediately", elapsed)
 			}
-			var oc *gossh.OpenChannelError
-			if !errors.As(err, &oc) {
-				t.Fatalf("expected OpenChannelError, got %v", err)
-			}
-			if oc.Message != tc.want {
+			if oc := requireOpenChannelErr(t, err); oc.Message != tc.want {
 				t.Fatalf("reject message = %q, want %q", oc.Message, tc.want)
 			}
-			// Node must NOT be pruned on 429/503.
 			room, ok, err := f.s.Mesh.Store.Room(f.room.ID)
 			if err != nil || !ok {
-				t.Fatalf("Room lookup = (ok=%v, err=%v)", ok, err)
+				t.Fatalf("Room = (%v, %v)", ok, err)
 			}
 			if _, exists := room.Node(f.nodeName); !exists {
-				t.Fatalf("node %q was unexpectedly pruned on %d", f.nodeName, tc.status)
+				t.Fatalf("node %q unexpectedly pruned on %d", f.nodeName, tc.status)
 			}
 		})
 	}
-}
 
-func TestWakeTimeoutMessage(t *testing.T) {
-	t.Parallel()
-
-	f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-	f.s.wakeTimeout = 80 * time.Millisecond
-
-	cl := dialSSH(t, f.addr, f.adminSigner)
-	_, err := openDirectTCPIP(cl, f.nodeName)
-	var oc *gossh.OpenChannelError
-	if !errors.As(err, &oc) {
-		t.Fatalf("expected OpenChannelError, got %v", err)
-	}
-	want := "tunn.sh: " + f.nodeName + " did not wake in time"
-	if oc.Message != want {
-		t.Fatalf("timeout message = %q, want %q", oc.Message, want)
-	}
-}
-
-func TestWakeBodyBound4KiB(t *testing.T) {
-	t.Parallel()
-
-	bigBody := strings.Repeat("x", 100*1024)
-	f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = io.WriteString(w, bigBody)
+	t.Run("timeout_message", func(t *testing.T) {
+		t.Parallel()
+		f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+		f.s.wakeTimeout = 80 * time.Millisecond
+		_, err := openDirectTCPIP(dialSSH(t, f.addr, f.adminSigner), f.nodeName)
+		want := "tunn.sh: " + f.nodeName + " did not wake in time"
+		if oc := requireOpenChannelErr(t, err); oc.Message != want {
+			t.Fatalf("timeout message = %q, want %q", oc.Message, want)
+		}
 	})
 
-	cl := dialSSH(t, f.addr, f.adminSigner)
-	_, err := openDirectTCPIP(cl, f.nodeName)
-	var oc *gossh.OpenChannelError
-	if !errors.As(err, &oc) {
-		t.Fatalf("expected OpenChannelError, got %v", err)
-	}
-	if len(oc.Message) > wakeMaxErrorBody {
-		t.Fatalf("forwarded body len = %d, want <= %d", len(oc.Message), wakeMaxErrorBody)
-	}
-	if len(oc.Message) != wakeMaxErrorBody {
-		t.Fatalf("forwarded body len = %d, want %d", len(oc.Message), wakeMaxErrorBody)
-	}
+	t.Run("body_bound_4kib", func(t *testing.T) {
+		t.Parallel()
+		f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, strings.Repeat("x", 100*1024))
+		})
+		_, err := openDirectTCPIP(dialSSH(t, f.addr, f.adminSigner), f.nodeName)
+		if oc := requireOpenChannelErr(t, err); len(oc.Message) != wakeMaxErrorBody {
+			t.Fatalf("forwarded body len = %d, want %d", len(oc.Message), wakeMaxErrorBody)
+		}
+	})
 }
 
-func TestWakeDiagDoesNotPost(t *testing.T) {
+func TestWakeNoPostGuards(t *testing.T) {
 	t.Parallel()
-
 	var calls atomic.Int32
 	f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		w.WriteHeader(http.StatusOK)
 	})
 
-	cl := dialSSH(t, f.addr, f.adminSigner)
-	_, stderr, code := runSSH(t, cl, "diag "+f.nodeName)
-	if code == 0 || !strings.Contains(stderr, mesh.ErrOffline.Error()) {
-		t.Fatalf("diag offline = (code=%d, stderr=%q), want non-zero with ErrOffline", code, stderr)
+	// diag does not wake.
+	adminCl := dialSSH(t, f.addr, f.adminSigner)
+	if _, stderr, code := runSSH(t, adminCl, "diag "+f.nodeName); code == 0 || !strings.Contains(stderr, mesh.ErrOffline.Error()) {
+		t.Fatalf("diag offline = (%d, %q), want ErrOffline", code, stderr)
 	}
-	if got := calls.Load(); got != 0 {
-		t.Fatalf("diag triggered %d wake POSTs, want 0", got)
-	}
-}
-
-func TestWakeAuthChecksRunFirst(t *testing.T) {
-	t.Parallel()
-
-	var calls atomic.Int32
-	f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		w.WriteHeader(http.StatusOK)
-	})
-
-	// 1. Stranger key is denied without waking.
+	// Stranger, restricted node, and unknown node fail without waking.
 	stranger, _ := mintSigner(t)
-	strangerCl := dialSSH(t, f.addr, stranger)
-	if _, err := openDirectTCPIP(strangerCl, f.nodeName); err == nil {
-		t.Fatal("stranger direct-tcpip succeeded unexpectedly")
+	if _, err := openDirectTCPIP(dialSSH(t, f.addr, stranger), f.nodeName); err == nil {
+		t.Fatal("stranger direct-tcpip succeeded")
 	}
-
-	// 2. Restricted node is denied without waking.
 	restrictedSigner, restrictedKey := mintSigner(t)
 	if _, err := f.s.Mesh.EnrollNode(f.room.ID, restrictedKey, store.EnrollNodeOptions{Restricted: true}); err != nil {
 		t.Fatal(err)
 	}
-	restrictedCl := dialSSH(t, f.addr, restrictedSigner)
-	if _, err := openDirectTCPIP(restrictedCl, f.nodeName); err == nil {
-		t.Fatal("restricted node direct-tcpip succeeded unexpectedly")
+	if _, err := openDirectTCPIP(dialSSH(t, f.addr, restrictedSigner), f.nodeName); err == nil {
+		t.Fatal("restricted direct-tcpip succeeded")
 	}
-
-	// 3. Unknown node fails without waking.
-	adminCl := dialSSH(t, f.addr, f.adminSigner)
 	if _, err := openDirectTCPIP(adminCl, "no-such-node"); err == nil {
-		t.Fatal("unknown node direct-tcpip succeeded unexpectedly")
+		t.Fatal("unknown node direct-tcpip succeeded")
 	}
-
 	if got := calls.Load(); got != 0 {
-		t.Fatalf("unauthorized/unknown dials triggered %d wake POSTs, want 0", got)
+		t.Fatalf("guarded paths triggered %d wake POSTs, want 0", got)
 	}
 }
 
 func TestWakeResolvePunchRelayAndCancel(t *testing.T) {
 	t.Parallel()
 
-	t.Run("resolve_and_signal_wake", func(t *testing.T) {
+	t.Run("resolve_wake", func(t *testing.T) {
 		t.Parallel()
-		var (
-			mu        sync.Mutex
-			attachErr error
-			attached  []*yamux.Session
-			f         *wakeFixture
-		)
-		t.Cleanup(func() {
-			mu.Lock()
-			defer mu.Unlock()
-			for _, sess := range attached {
-				_ = sess.Close()
-			}
-		})
-		f = newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
-			sess, err := connectNodeErr(f.s, f.nodeKey, proto.Msg{
-				Platform: "linux/amd64",
-				HostKey:  fakeNodeHostKey,
-				Streams:  []string{proto.StreamSSH},
-			})
-			if err == nil {
-				echoNode(sess)
-			}
-			mu.Lock()
-			if err != nil {
-				attachErr = err
-			} else {
-				attached = append(attached, sess)
-			}
-			mu.Unlock()
-			w.WriteHeader(http.StatusOK)
-		})
-
+		var f *wakeFixture
+		cap, handler := newWakeAttachHandler(t, func() *Server { return f.s }, func() string { return f.nodeKey }, []string{proto.StreamSSH}, echoNode)
+		f = newWakeFixture(t, handler)
 		resp := f.s.handleSignalOne(t.Context(), f.adminKey, "127.0.0.1", proto.SignalReq{
 			ID: 1, Op: proto.SignalOpResolve, Target: f.nodeName,
 		})
-		mu.Lock()
-		err := attachErr
-		mu.Unlock()
-		if err != nil {
-			t.Fatalf("attach node: %v", err)
-		}
-		if !resp.OK {
-			t.Fatalf("signal resolve after wake failed: %+v", resp)
+		cap.mu.Lock()
+		aErr := cap.attachErr
+		cap.mu.Unlock()
+		if aErr != nil || !resp.OK {
+			t.Fatalf("resolve wake = (%+v, attachErr=%v)", resp, aErr)
 		}
 	})
 
 	t.Run("punch_wake", func(t *testing.T) {
 		t.Parallel()
 		wantResp := link.PunchResp{
-			OK:         true,
-			HostKey:    fakeNodeHostKey,
-			Candidates: []link.Candidate{{Type: "srflx", Host: "203.0.113.7", Port: 40000}},
+			OK: true, HostKey: fakeNodeHostKey, Candidates: []link.Candidate{{Type: "srflx", Host: "203.0.113.7", Port: 40000}},
 		}
-		var (
-			calls     atomic.Int32
-			mu        sync.Mutex
-			attachErr error
-			attached  []*yamux.Session
-			f         *wakeFixture
-		)
-		t.Cleanup(func() {
-			mu.Lock()
-			defer mu.Unlock()
-			for _, sess := range attached {
-				_ = sess.Close()
-			}
+		var f *wakeFixture
+		cap, handler := newWakeAttachHandler(t, func() *Server { return f.s }, func() string { return f.nodeKey }, []string{proto.StreamSSH, proto.StreamPunch}, func(sess *yamux.Session) {
+			servePunchNode(sess, wantResp, nil)
 		})
-		f = newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
-			calls.Add(1)
-			sess, err := connectNodeErr(f.s, f.nodeKey, proto.Msg{
-				Platform: "linux/amd64",
-				HostKey:  fakeNodeHostKey,
-				Streams:  []string{proto.StreamSSH, proto.StreamPunch},
-			})
-			if err == nil {
-				servePunchNode(sess, wantResp, nil)
-			}
-			mu.Lock()
-			if err != nil {
-				attachErr = err
-			} else {
-				attached = append(attached, sess)
-			}
-			mu.Unlock()
-			w.WriteHeader(http.StatusOK)
-		})
+		f = newWakeFixture(t, handler)
 
-		reqPayload, err := json.Marshal(link.PunchReq{
-			Token:      "tok",
-			Version:    1,
-			Candidates: []link.Candidate{{Type: "srflx", Host: "198.51.100.9", Port: 5000}},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		reqPayload, _ := json.Marshal(link.PunchReq{Token: "tok", Version: 1, Candidates: []link.Candidate{{Type: "srflx", Host: "198.51.100.9", Port: 5000}}})
 		line, err := f.s.punchExchange(t.Context(), f.adminKey, f.nodeName, append(reqPayload, '\n'))
-		mu.Lock()
-		aErr := attachErr
-		mu.Unlock()
-		if aErr != nil {
-			t.Fatalf("attach node: %v", aErr)
-		}
-		if err != nil {
-			t.Fatalf("punchExchange after wake: %v", err)
-		}
-		if got := calls.Load(); got != 1 {
-			t.Fatalf("wake POST count = %d, want 1", got)
+		cap.mu.Lock()
+		aErr, calls := cap.attachErr, cap.calls
+		cap.mu.Unlock()
+		if aErr != nil || err != nil || calls != 1 {
+			t.Fatalf("punch wake = (err=%v attachErr=%v calls=%d)", err, aErr, calls)
 		}
 		var gotResp link.PunchResp
-		if err := json.Unmarshal(line, &gotResp); err != nil {
-			t.Fatalf("unmarshal PunchResp %q: %v", line, err)
-		}
-		if !gotResp.OK || gotResp.HostKey != wantResp.HostKey || len(gotResp.Candidates) != 1 || gotResp.Candidates[0].Port != 40000 {
-			t.Fatalf("PunchResp = %+v, want %+v", gotResp, wantResp)
+		if err := json.Unmarshal(line, &gotResp); err != nil || !gotResp.OK || gotResp.HostKey != wantResp.HostKey || len(gotResp.Candidates) != 1 || gotResp.Candidates[0].Port != 40000 {
+			t.Fatalf("PunchResp = (%+v, %v)", gotResp, err)
 		}
 	})
 
 	t.Run("relay_wake", func(t *testing.T) {
 		t.Parallel()
-		var (
-			calls     atomic.Int32
-			mu        sync.Mutex
-			attachErr error
-			attached  []*yamux.Session
-			f         *wakeFixture
-		)
-		t.Cleanup(func() {
-			mu.Lock()
-			defer mu.Unlock()
-			for _, sess := range attached {
-				_ = sess.Close()
-			}
-		})
-		f = newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
-			calls.Add(1)
-			sess, err := connectNodeErr(f.s, f.nodeKey, proto.Msg{
-				Platform: "linux/amd64",
-				HostKey:  fakeNodeHostKey,
-				Streams:  []string{proto.StreamSSH},
-			})
-			if err == nil {
-				echoNode(sess)
-			}
-			mu.Lock()
-			if err != nil {
-				attachErr = err
-			} else {
-				attached = append(attached, sess)
-			}
-			mu.Unlock()
-			w.WriteHeader(http.StatusOK)
-		})
-
+		var f *wakeFixture
+		cap, handler := newWakeAttachHandler(t, func() *Server { return f.s }, func() string { return f.nodeKey }, []string{proto.StreamSSH}, echoNode)
+		f = newWakeFixture(t, handler)
 		target, err := f.s.relayTarget(t.Context(), f.adminKey, f.nodeName)
-		mu.Lock()
-		aErr := attachErr
-		mu.Unlock()
-		if aErr != nil {
-			t.Fatalf("attach node: %v", aErr)
-		}
-		if err != nil {
-			t.Fatalf("relayTarget after wake: %v", err)
-		}
-		if got := calls.Load(); got != 1 {
-			t.Fatalf("wake POST count = %d, want 1", got)
-		}
-		if target == nil || target.NodeKey() != f.nodeKey {
-			t.Fatalf("relayTarget = %v, want non-nil target with nodeKey %q", target, f.nodeKey)
+		cap.mu.Lock()
+		aErr, calls := cap.attachErr, cap.calls
+		cap.mu.Unlock()
+		if aErr != nil || err != nil || calls != 1 || target == nil || target.NodeKey() != f.nodeKey {
+			t.Fatalf("relayTarget wake = (target=%v err=%v attachErr=%v calls=%d)", target, err, aErr, calls)
 		}
 	})
 
-	t.Run("punch_and_relay_429_body", func(t *testing.T) {
+	t.Run("signal_429_body_direct_and_ssh_door", func(t *testing.T) {
 		t.Parallel()
 		const wantBody = "now: monthly free beta budget reached"
 		f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = io.WriteString(w, wantBody+"\n")
 		})
+		punchPayload, _ := json.Marshal(link.PunchReq{Token: "tok", Version: 1})
+		relayPayload, _ := json.Marshal(link.RelayReq{})
 
-		punchPayload, err := json.Marshal(link.PunchReq{Token: "tok", Version: 1})
-		if err != nil {
-			t.Fatal(err)
-		}
 		if _, err := f.s.punchExchange(t.Context(), f.adminKey, f.nodeName, append(append([]byte(nil), punchPayload...), '\n')); err == nil || err.Error() != wantBody {
 			t.Fatalf("punchExchange 429 err = %v, want %q", err, wantBody)
 		}
-		punchResp := f.s.handleSignalOne(t.Context(), f.adminKey, "127.0.0.1", proto.SignalReq{
-			ID: 1, Op: proto.SignalOpPunch, Target: f.nodeName, Payload: punchPayload,
-		})
-		if punchResp.OK || punchResp.Error != wantBody {
-			t.Fatalf("signal punch 429 = %+v, want OK=false Error=%q", punchResp, wantBody)
-		}
-
 		if _, err := f.s.relayTarget(t.Context(), f.adminKey, f.nodeName); err == nil || err.Error() != wantBody {
 			t.Fatalf("relayTarget 429 err = %v, want %q", err, wantBody)
 		}
-		relayPayload, err := json.Marshal(link.RelayReq{})
-		if err != nil {
-			t.Fatal(err)
+		for _, req := range []proto.SignalReq{
+			{ID: 1, Op: proto.SignalOpPunch, Target: f.nodeName, Payload: punchPayload},
+			{ID: 2, Op: proto.SignalOpRelay, Target: f.nodeName, Payload: relayPayload},
+		} {
+			if r := f.s.handleSignalOne(t.Context(), f.adminKey, "127.0.0.1", req); r.OK || r.Error != wantBody {
+				t.Fatalf("handleSignalOne(%s) 429 = %+v, want %q", req.Op, r, wantBody)
+			}
 		}
-		relayResp := f.s.handleSignalOne(t.Context(), f.adminKey, "127.0.0.1", proto.SignalReq{
-			ID: 2, Op: proto.SignalOpRelay, Target: f.nodeName, Payload: relayPayload,
-		})
-		if relayResp.OK || relayResp.Error != wantBody {
-			t.Fatalf("signal relay 429 = %+v, want OK=false Error=%q", relayResp, wantBody)
-		}
-	})
 
-	t.Run("signal_ssh_door_429_body", func(t *testing.T) {
-		t.Parallel()
-		const wantBody = "now: monthly free beta budget reached"
-		f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = io.WriteString(w, wantBody+"\n")
-		})
-		cl := dialSSH(t, f.addr, f.adminSigner)
-
-		sess, err := cl.NewSession()
-		if err != nil {
-			t.Fatalf("new signal session: %v", err)
-		}
-		defer sess.Close()
-		punchPayload, _ := json.Marshal(link.PunchReq{Token: "tok", Version: 1})
-		relayPayload, _ := json.Marshal(link.RelayReq{})
-		var inBuf, outBuf, errBuf bytes.Buffer
+		// Also verify over the real SSH `signal` door.
+		var inBuf bytes.Buffer
 		for _, req := range []proto.SignalReq{
 			{ID: 1, Op: proto.SignalOpResolve, Target: f.nodeName},
 			{ID: 2, Op: proto.SignalOpPunch, Target: f.nodeName, Payload: punchPayload},
 			{ID: 3, Op: proto.SignalOpRelay, Target: f.nodeName, Payload: relayPayload},
 		} {
-			if err := proto.WriteSignalReq(&inBuf, req); err != nil {
-				t.Fatal(err)
-			}
+			_ = proto.WriteSignalReq(&inBuf, req)
 		}
-		sess.Stdin = &inBuf
-		sess.Stdout, sess.Stderr = &outBuf, &errBuf
-		if err := sess.Run("signal"); err != nil {
-			t.Fatalf("ssh signal: %v (stderr=%q)", err, errBuf.String())
+		outStr, errStr, code := runSSHInput(t, dialSSH(t, f.addr, f.adminSigner), "signal", &inBuf)
+		if code != 0 {
+			t.Fatalf("ssh signal = (%d, stderr=%q)", code, errStr)
 		}
-
 		byID := map[uint64]proto.SignalResp{}
-		r := bytes.NewReader(outBuf.Bytes())
+		r := strings.NewReader(outStr)
 		for {
 			var resp proto.SignalResp
 			if err := proto.ReadSignalResp(r, &resp); err != nil {
@@ -765,12 +521,11 @@ func TestWakeResolvePunchRelayAndCancel(t *testing.T) {
 			byID[resp.ID] = resp
 		}
 		if len(byID) != 3 {
-			t.Fatalf("got %d signal responses, want 3: %+v", len(byID), byID)
+			t.Fatalf("got %d signal resps, want 3", len(byID))
 		}
 		for _, id := range []uint64{1, 2, 3} {
-			resp := byID[id]
-			if resp.OK || resp.Error != wantBody {
-				t.Fatalf("signal req %d 429 = %+v, want OK=false Error=%q", id, resp, wantBody)
+			if resp := byID[id]; resp.OK || resp.Error != wantBody {
+				t.Fatalf("ssh signal req %d = %+v, want %q", id, resp, wantBody)
 			}
 		}
 	})
@@ -786,7 +541,6 @@ func TestWakeResolvePunchRelayAndCancel(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		})
 		f.s.wakeTimeout = 5 * time.Second
-
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan error, 1)
 		go func() {
@@ -801,357 +555,222 @@ func TestWakeResolvePunchRelayAndCancel(t *testing.T) {
 				t.Fatalf("wakeOffline after cancel = %v, want context.Canceled", err)
 			}
 		case <-time.After(2 * time.Second):
-			t.Fatal("wakeOffline did not release promptly on caller cancel")
+			t.Fatal("wakeOffline did not release promptly on cancel")
 		}
 	})
 }
 
 func TestWakeAbortsOnServerClose(t *testing.T) {
 	t.Parallel()
-
-	t.Run("during_http_post", func(t *testing.T) {
-		t.Parallel()
-		hit := make(chan struct{}, 1)
-		release := make(chan struct{})
-		f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
-			_, _ = io.Copy(io.Discard, r.Body)
-			select {
-			case hit <- struct{}{}:
-			default:
+	for _, blockHTTP := range []bool{true, false} {
+		name := "during_attach_wait"
+		if blockHTTP {
+			name = "during_http_post"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			hit := make(chan struct{}, 1)
+			release := make(chan struct{})
+			t.Cleanup(func() { close(release) })
+			f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if !blockHTTP {
+					w.WriteHeader(http.StatusOK)
+				}
+				select {
+				case hit <- struct{}{}:
+				default:
+				}
+				if blockHTTP {
+					select {
+					case <-r.Context().Done():
+					case <-release:
+					}
+				}
+			})
+			f.s.wakeTimeout = 30 * time.Second
+			done := make(chan error, 1)
+			go func() {
+				done <- f.s.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.nodeName, f.s.execUpstreams["now"].URL, "", false)
+			}()
+			<-hit
+			if err := f.s.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
 			}
 			select {
-			case <-r.Context().Done():
-			case <-release:
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("runWake after Close (%s) = %v, want context.Canceled", name, err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("runWake did not abort promptly on Server.Close (%s)", name)
 			}
 		})
-		t.Cleanup(func() { close(release) })
-
-		done := make(chan error, 1)
-		go func() {
-			done <- f.s.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.nodeName, f.s.execUpstreams["now"].URL, "", false)
-		}()
-
-		<-hit
-		if err := f.s.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
-		}
-		select {
-		case err := <-done:
-			if !errors.Is(err, context.Canceled) {
-				t.Fatalf("runWake after Close during HTTP POST = %v, want context.Canceled", err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("runWake did not abort promptly on Server.Close during HTTP POST")
-		}
-	})
-
-	t.Run("during_attach_wait", func(t *testing.T) {
-		t.Parallel()
-		hit := make(chan struct{}, 1)
-		f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
-			select {
-			case hit <- struct{}{}:
-			default:
-			}
-		})
-		f.s.wakeTimeout = 30 * time.Second
-
-		done := make(chan error, 1)
-		go func() {
-			done <- f.s.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.nodeName, f.s.execUpstreams["now"].URL, "", false)
-		}()
-
-		<-hit
-		if err := f.s.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
-		}
-		select {
-		case err := <-done:
-			if !errors.Is(err, context.Canceled) {
-				t.Fatalf("runWake after Close during attach wait = %v, want context.Canceled", err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("runWake did not abort promptly on Server.Close during attach wait")
-		}
-	})
+	}
 }
 
-func TestWakeCapGating(t *testing.T) {
+func TestWakeCapGatingRenamedAndLegacyUpstream(t *testing.T) {
 	t.Parallel()
 
-	t.Run("no_touch_cap_skips_wake_post", func(t *testing.T) {
-		t.Parallel()
-		var hits atomic.Int32
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			hits.Add(1)
-			w.WriteHeader(http.StatusOK)
-		}))
-		t.Cleanup(upstream.Close)
-
-		dir := t.TempDir()
-		s := newSSHTestServer(t, Config{
-			HostKeyPath: filepath.Join(dir, "host_ed25519"),
-			RoomsDir:    filepath.Join(dir, "rooms"),
-			ExecUpstreams: map[string]ExecUpstreamSpec{
-				"now": {URL: upstream.URL, Ticket: false, Caps: []string{ExecCapAmp}},
-			},
+	for _, tc := range []struct {
+		name     string
+		ticket   bool
+		caps     []string
+		wakeable bool
+	}{
+		{"no_touch_cap", false, []string{ExecCapAmp}, false},
+		{"with_touch_cap", true, []string{ExecCapTouch}, true},
+	} {
+		t.Run("cap_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			var hits atomic.Int32
+			f := newWakeFixtureWithCaps(t, tc.ticket, tc.caps, func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				w.WriteHeader(http.StatusOK)
+			})
+			f.s.wakeTimeout = 100 * time.Millisecond
+			r, _, _ := f.s.Mesh.Store.Room(f.room.ID)
+			nd, _ := r.Node(f.nodeName)
+			if got := f.s.nodeWakeable(nd); got != tc.wakeable {
+				t.Fatalf("nodeWakeable = %v, want %v", got, tc.wakeable)
+			}
+			sentinel := errors.New("offline sentinel")
+			err := f.s.wakeIfOffline(t.Context(), f.adminKey, f.nodeName, sentinel, "", false)
+			if !tc.wakeable {
+				if !errors.Is(err, sentinel) || hits.Load() != 0 {
+					t.Fatalf("without touch cap: err=%v hits=%d", err, hits.Load())
+				}
+			} else {
+				if err == nil || errors.Is(err, sentinel) || !strings.Contains(err.Error(), "did not wake in time") || hits.Load() != 1 {
+					t.Fatalf("with touch cap: err=%v hits=%d", err, hits.Load())
+				}
+			}
 		})
+	}
+
+	for _, gone := range []bool{false, true} {
+		name := "renamed_ok"
+		if gone {
+			name = "renamed_410_prunes"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				mu      sync.Mutex
+				gotArgs []string
+				f       *wakeFixture
+			)
+			f = newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				var req execRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				gotArgs = append([]string(nil), req.Args...)
+				mu.Unlock()
+				if gone {
+					w.WriteHeader(http.StatusGone)
+					_, _ = io.WriteString(w, "sandbox deleted")
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				go func() {
+					if sess, err := connectNodeErr(f.s, f.nodeKey, proto.Msg{
+						Platform: "linux/amd64", HostKey: fakeNodeHostKey, Streams: []string{proto.StreamSSH},
+					}); err == nil {
+						t.Cleanup(func() { _ = sess.Close() })
+					}
+				}()
+			})
+			renamed, err := f.s.Mesh.UpdateNode(f.room.ID, f.nodeName, "my-box")
+			if err != nil || renamed.Upstream != "now/sb-a1b2" || !f.s.nodeWakeable(renamed) {
+				t.Fatalf("UpdateNode = (%+v, %v)", renamed, err)
+			}
+			err = f.s.wakeIfOffline(t.Context(), f.adminKey, "my-box", errors.New("offline"), "", false)
+			mu.Lock()
+			args := gotArgs
+			mu.Unlock()
+			if len(args) != 2 || args[0] != "touch" || args[1] != "sb-a1b2" {
+				t.Fatalf("touch args = %v, want [touch sb-a1b2]", args)
+			}
+			if !gone && err != nil {
+				t.Fatalf("wakeIfOffline(my-box) = %v, want nil", err)
+			}
+			if gone {
+				if err == nil || !strings.Contains(err.Error(), "sandbox deleted") {
+					t.Fatalf("wakeIfOffline 410 = %v", err)
+				}
+				room, ok, _ := f.s.Mesh.Store.Room(f.room.ID)
+				if _, exists := room.Node("my-box"); !ok || exists {
+					t.Fatalf("renamed node my-box still present after 410 Gone")
+				}
+			}
+		})
+	}
+
+	t.Run("legacy_upstream_format", func(t *testing.T) {
+		t.Parallel()
+		var (
+			mu      sync.Mutex
+			gotArgs []string
+			s       *Server
+		)
 		_, adminKey := mintSigner(t)
-		room, err := s.Mesh.Store.CreateRoom(adminKey)
-		if err != nil {
-			t.Fatal(err)
-		}
 		_, nodeKey := mintSigner(t)
-		nd, err := s.Mesh.EnrollNode(room.ID, nodeKey, store.EnrollNodeOptions{
-			ExpectedRev: room.Rev,
-			Name:        "sb-notouch",
-			Upstream:    "now",
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		sentinel := errors.New("offline sentinel")
-		err = s.wakeIfOffline(t.Context(), adminKey, nd.Name, sentinel, "", false)
-		if !errors.Is(err, sentinel) {
-			t.Fatalf("wakeIfOffline without touch cap = %v, want sentinel %v", err, sentinel)
-		}
-		if got := hits.Load(); got != 0 {
-			t.Fatalf("upstream POST hits = %d, want 0", got)
-		}
-		if s.nodeWakeable(nd) {
-			t.Errorf("nodeWakeable = true, want false when touch cap is absent")
-		}
-	})
-
-	t.Run("with_touch_cap_posts_touch", func(t *testing.T) {
-		t.Parallel()
-		var hits atomic.Int32
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			hits.Add(1)
-			w.WriteHeader(http.StatusOK)
-		}))
-		t.Cleanup(upstream.Close)
-
-		dir := t.TempDir()
-		s := newSSHTestServer(t, Config{
-			HostKeyPath: filepath.Join(dir, "host_ed25519"),
-			RoomsDir:    filepath.Join(dir, "rooms"),
-			ExecUpstreams: map[string]ExecUpstreamSpec{
-				"now": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}},
-			},
-		})
-		s.wakeTimeout = 100 * time.Millisecond
-		_, adminKey := mintSigner(t)
-		room, err := s.Mesh.Store.CreateRoom(adminKey)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, nodeKey := mintSigner(t)
-		nd, err := s.Mesh.EnrollNode(room.ID, nodeKey, store.EnrollNodeOptions{
-			ExpectedRev: room.Rev,
-			Name:        "sb-touch",
-			Upstream:    "now",
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		if !s.nodeWakeable(nd) {
-			t.Errorf("nodeWakeable = false, want true when touch cap is present")
-		}
-		sentinel := errors.New("offline sentinel")
-		err = s.wakeIfOffline(t.Context(), adminKey, nd.Name, sentinel, "", false)
-		if err == nil || errors.Is(err, sentinel) || !strings.Contains(err.Error(), "did not wake in time") {
-			t.Fatalf("wakeIfOffline with touch cap = %v, want wake timeout error", err)
-		}
-		if got := hits.Load(); got != 1 {
-			t.Fatalf("upstream POST hits = %d, want 1", got)
-		}
-	})
-}
-
-func TestWakeRenamedNode(t *testing.T) {
-	t.Parallel()
-
-	t.Run("ok_sends_original_upstream_handle", func(t *testing.T) {
-		t.Parallel()
-		var gotArgs []string
-		var mu sync.Mutex
-		var f *wakeFixture
-		f = newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
 			var req execRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
 			mu.Lock()
 			gotArgs = append([]string(nil), req.Args...)
 			mu.Unlock()
 			w.WriteHeader(http.StatusOK)
 			go func() {
-				sess, err := connectNodeErr(f.s, f.nodeKey, proto.Msg{
-					Platform: "linux/amd64",
-					HostKey:  fakeNodeHostKey,
-					Streams:  []string{proto.StreamSSH},
-				})
-				if err == nil {
+				if sess, err := connectNodeErr(s, nodeKey, proto.Msg{
+					Platform: "linux/amd64", HostKey: fakeNodeHostKey, Streams: []string{proto.StreamSSH},
+				}); err == nil {
 					t.Cleanup(func() { _ = sess.Close() })
 				}
 			}()
+		}))
+		t.Cleanup(upstream.Close)
+
+		dir := t.TempDir()
+		roomsDir := filepath.Join(dir, "rooms")
+		legacyRoom := store.Room{
+			ID: "calm-otter-legacy", Rev: 2, Created: time.Now().UTC(),
+			Devices: []store.Device{{Name: "dev", Key: adminKey, Added: time.Now().UTC()}},
+			Nodes:   []store.Node{{Name: "sb-legacy", Key: nodeKey, Restricted: true, Upstream: "now", Added: time.Now().UTC()}},
+		}
+		raw, _ := json.Marshal(legacyRoom)
+		if err := os.MkdirAll(roomsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(roomsDir, store.RoomFile(legacyRoom.ID)), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s = newSSHTestServer(t, Config{
+			HostKeyPath:   filepath.Join(dir, "host_ed25519"),
+			RoomsDir:      roomsDir,
+			ExecUpstreams: map[string]ExecUpstreamSpec{"now": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}}},
 		})
-
-		renamed, err := f.s.Mesh.UpdateNode(f.room.ID, f.nodeName, "my-box")
-		if err != nil {
-			t.Fatalf("UpdateNode: %v", err)
-		}
-		if renamed.Upstream != "now/sb-a1b2" {
-			t.Fatalf("renamed.Upstream = %q, want %q", renamed.Upstream, "now/sb-a1b2")
-		}
-		if !f.s.nodeWakeable(renamed) {
-			t.Fatalf("nodeWakeable(renamed) = false, want true")
-		}
-
-		sentinel := errors.New("offline")
-		if err := f.s.wakeIfOffline(t.Context(), f.adminKey, "my-box", sentinel, "", false); err != nil {
-			t.Fatalf("wakeIfOffline(my-box) = %v, want nil", err)
+		if err := s.wakeIfOffline(t.Context(), adminKey, "sb-legacy", errors.New("offline"), "", false); err != nil {
+			t.Fatalf("wakeIfOffline(sb-legacy) = %v", err)
 		}
 		mu.Lock()
 		args := gotArgs
 		mu.Unlock()
-		if len(args) != 2 || args[0] != "touch" || args[1] != "sb-a1b2" {
-			t.Fatalf("touch args = %v, want [touch sb-a1b2]", args)
-		}
-	})
-
-	t.Run("gone_prunes_renamed_node", func(t *testing.T) {
-		t.Parallel()
-		var gotArgs []string
-		var mu sync.Mutex
-		f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
-			var req execRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			mu.Lock()
-			gotArgs = append([]string(nil), req.Args...)
-			mu.Unlock()
-			w.WriteHeader(http.StatusGone)
-			_, _ = io.WriteString(w, "sandbox deleted")
-		})
-
-		if _, err := f.s.Mesh.UpdateNode(f.room.ID, f.nodeName, "my-box"); err != nil {
-			t.Fatalf("UpdateNode: %v", err)
-		}
-
-		sentinel := errors.New("offline")
-		err := f.s.wakeIfOffline(t.Context(), f.adminKey, "my-box", sentinel, "", false)
-		if err == nil || !strings.Contains(err.Error(), "sandbox deleted") {
-			t.Fatalf("wakeIfOffline(my-box) = %v, want 'sandbox deleted'", err)
-		}
-		mu.Lock()
-		args := gotArgs
-		mu.Unlock()
-		if len(args) != 2 || args[0] != "touch" || args[1] != "sb-a1b2" {
-			t.Fatalf("touch args = %v, want [touch sb-a1b2]", args)
-		}
-
-		room, ok, err := f.s.Mesh.Store.Room(f.room.ID)
-		if err != nil || !ok {
-			t.Fatalf("Room = (%v, %v)", ok, err)
-		}
-		if _, exists := room.Node("my-box"); exists {
-			t.Fatalf("renamed node my-box still present after 410 Gone")
+		if len(args) != 2 || args[0] != "touch" || args[1] != "sb-legacy" {
+			t.Fatalf("touch args = %v, want [touch sb-legacy]", args)
 		}
 	})
 }
 
-func TestWakeLegacyUpstreamFormat(t *testing.T) {
-	t.Parallel()
-	var gotArgs []string
-	var mu sync.Mutex
-	var s *Server
-	_, adminKey := mintSigner(t)
-	_, nodeKey := mintSigner(t)
-
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req execRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		mu.Lock()
-		gotArgs = append([]string(nil), req.Args...)
-		mu.Unlock()
-		w.WriteHeader(http.StatusOK)
-		go func() {
-			sess, err := connectNodeErr(s, nodeKey, proto.Msg{
-				Platform: "linux/amd64",
-				HostKey:  fakeNodeHostKey,
-				Streams:  []string{proto.StreamSSH},
-			})
-			if err == nil {
-				t.Cleanup(func() { _ = sess.Close() })
-			}
-		}()
-	}))
-	t.Cleanup(upstream.Close)
-
-	dir := t.TempDir()
-	roomsDir := filepath.Join(dir, "rooms")
-	// Pre-populate a persisted room with a legacy node whose Upstream has no "/".
-	legacyRoom := store.Room{
-		ID:      "calm-otter-legacy",
-		Rev:     2,
-		Created: time.Now().UTC(),
-		Devices: []store.Device{{Name: "dev", Key: adminKey, Added: time.Now().UTC()}},
-		Nodes:   []store.Node{{Name: "sb-legacy", Key: nodeKey, Restricted: true, Upstream: "now", Added: time.Now().UTC()}},
-	}
-	raw, err := json.Marshal(legacyRoom)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(roomsDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(roomsDir, store.RoomFile(legacyRoom.ID)), raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	s = newSSHTestServer(t, Config{
-		HostKeyPath: filepath.Join(dir, "host_ed25519"),
-		RoomsDir:    roomsDir,
-		ExecUpstreams: map[string]ExecUpstreamSpec{
-			"now": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}},
-		},
-	})
-
-	sentinel := errors.New("offline")
-	if err := s.wakeIfOffline(t.Context(), adminKey, "sb-legacy", sentinel, "", false); err != nil {
-		t.Fatalf("wakeIfOffline(sb-legacy) = %v, want nil", err)
-	}
-	mu.Lock()
-	args := gotArgs
-	mu.Unlock()
-	if len(args) != 2 || args[0] != "touch" || args[1] != "sb-legacy" {
-		t.Fatalf("touch args = %v, want [touch sb-legacy]", args)
-	}
-}
-
-// Proves waitForNodeAttach wakes only when its target nodeKey attaches, not
-// when unrelated nodes attach or emit agent updates.
 func TestWaitForNodeAttachWakesOnlyForTargetNode(t *testing.T) {
 	t.Parallel()
-	f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-
-	_, otherNodeKey := mintSigner(t)
-	if _, err := f.s.Mesh.AddNode(f.room.ID, otherNodeKey, "other-node"); err != nil {
-		t.Fatal(err)
-	}
+	f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	otherNodeKey := testKey(t)
+	mustAddNode(t, f.s, f.room.ID, otherNodeKey, "other-node")
 
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
@@ -1160,34 +779,22 @@ func TestWaitForNodeAttachWakesOnlyForTargetNode(t *testing.T) {
 		done <- f.s.waitForNodeAttach(ctx, f.room.ID, f.nodeKey, f.nodeName, "", false)
 	}()
 
-	// Attach unrelated node and wait briefly: waitForNodeAttach must stay parked.
-	otherSess, err := connectNodeErr(f.s, otherNodeKey, proto.Msg{
-		Platform: "linux/amd64",
-		HostKey:  fakeNodeHostKey,
-		Streams:  []string{proto.StreamSSH},
-	})
+	otherSess, err := connectNodeErr(f.s, otherNodeKey, proto.Msg{Platform: "linux/amd64", HostKey: fakeNodeHostKey, Streams: []string{proto.StreamSSH}})
 	if err != nil {
-		t.Fatalf("connect other node: %v", err)
+		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = otherSess.Close() })
-
 	select {
 	case err := <-done:
-		t.Fatalf("waitForNodeAttach returned early on unrelated node attach: %v", err)
+		t.Fatalf("waitForNodeAttach returned early on unrelated node: %v", err)
 	case <-time.After(80 * time.Millisecond):
 	}
 
-	// Now attach the target node: waitForNodeAttach must return promptly.
-	targetSess, err := connectNodeErr(f.s, f.nodeKey, proto.Msg{
-		Platform: "linux/amd64",
-		HostKey:  fakeNodeHostKey,
-		Streams:  []string{proto.StreamSSH},
-	})
+	targetSess, err := connectNodeErr(f.s, f.nodeKey, proto.Msg{Platform: "linux/amd64", HostKey: fakeNodeHostKey, Streams: []string{proto.StreamSSH}})
 	if err != nil {
-		t.Fatalf("connect target node: %v", err)
+		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = targetSess.Close() })
-
 	select {
 	case err := <-done:
 		if err != nil {
@@ -1200,17 +807,429 @@ func TestWaitForNodeAttachWakesOnlyForTargetNode(t *testing.T) {
 
 func TestClientSignalTimeoutsOutlastServerWakeTimeout(t *testing.T) {
 	t.Parallel()
-	cases := []struct {
-		name    string
-		timeout time.Duration
-	}{
-		{"link.PunchTimeout", link.PunchTimeout},
-		{"link.RelaySignalTimeout", link.RelaySignalTimeout},
-		{"diag.ResolveTimeout", diag.ResolveTimeout},
-	}
-	for _, tc := range cases {
-		if tc.timeout <= defaultWakeTimeout {
-			t.Errorf("%s=%v <= defaultWakeTimeout=%v: client signal budget aborts a cold wake", tc.name, tc.timeout, defaultWakeTimeout)
+	for name, timeout := range map[string]time.Duration{
+		"link.PunchTimeout":       link.PunchTimeout,
+		"link.RelaySignalTimeout": link.RelaySignalTimeout,
+		"diag.ResolveTimeout":     diag.ResolveTimeout,
+	} {
+		if timeout <= defaultWakeTimeout {
+			t.Errorf("%s=%v <= defaultWakeTimeout=%v", name, timeout, defaultWakeTimeout)
 		}
 	}
+}
+
+// ── Stale-Lease Inter-Edge Splice Wake ─────────────────────────────────────
+
+type staleLeaseFixture struct {
+	mr          *miniredis.Miniredis
+	a, b        *Server
+	addrA       string
+	room        store.Room
+	adminSigner gossh.Signer
+	adminKey    string
+	nodeKey     string
+	nodeName    string
+}
+
+func newStaleLeaseFixture(t *testing.T, upstreamName string, handler http.HandlerFunc) *staleLeaseFixture {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	var execUpstreams map[string]ExecUpstreamSpec
+	if handler != nil {
+		upstream := httptest.NewServer(handler)
+		t.Cleanup(upstream.Close)
+		execUpstreams = map[string]ExecUpstreamSpec{"now": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}}}
+	}
+	a := newSSHTestServer(t, Config{RedisURL: "redis://" + mr.Addr(), EdgeAddr: freeEdgeAddr(t), ExecUpstreams: execUpstreams})
+	b := newSSHTestServer(t, Config{RedisURL: "redis://" + mr.Addr(), EdgeAddr: freeEdgeAddr(t)})
+	addrA := listenSSHTest(t, a, false).Addr().String()
+
+	adminSigner, adminKey := mintSigner(t)
+	room := mustCreateRoom(t, a, adminKey)
+	_, nodeKey := mintSigner(t)
+	nd, err := a.Mesh.EnrollNode(room.ID, nodeKey, store.EnrollNodeOptions{
+		ExpectedRev: room.Rev, Name: "sb-stale", Restricted: true, Upstream: upstreamName, SuffixOnClash: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &staleLeaseFixture{
+		mr: mr, a: a, b: b, addrA: addrA, room: room,
+		adminSigner: adminSigner, adminKey: adminKey, nodeKey: nodeKey, nodeName: nd.Name,
+	}
+}
+
+func perturbStaleLeaseEpoch(raw string) string {
+	var m map[string]any
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		return raw
+	}
+	ep, ok := m["epoch"].(string)
+	if !ok || ep == "" {
+		return raw
+	}
+	tsStr, hexStr, ok := strings.Cut(ep, "-")
+	if !ok {
+		return raw
+	}
+	u, err := strconv.ParseUint(hexStr, 16, 64)
+	if err != nil {
+		return raw
+	}
+	if u < math.MaxUint64 {
+		m["epoch"] = fmt.Sprintf("%s-%016x", tsStr, u+1)
+	} else {
+		ts, err := strconv.ParseInt(tsStr, 10, 64)
+		if err != nil {
+			return raw
+		}
+		m["epoch"] = fmt.Sprintf("%019d-%016x", ts+1, uint64(0))
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return raw
+	}
+	return string(b)
+}
+
+func TestPerturbStaleLeaseEpochMonotonic(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ orig, want string }{
+		{"1735386600123456789-0000000000000000", "1735386600123456789-0000000000000001"},
+		{"1735386600123456789-0000000000000009", "1735386600123456789-000000000000000a"},
+		{"1735386600123456789-000000000000000f", "1735386600123456789-0000000000000010"},
+		{"1735386600123456789-123456789abcdef0", "1735386600123456789-123456789abcdef1"},
+		{"1735386600123456789-ffffffffffffffff", "1735386600123456790-0000000000000000"},
+	} {
+		var got struct {
+			Epoch string `json:"epoch"`
+		}
+		if err := json.Unmarshal([]byte(perturbStaleLeaseEpoch(fmt.Sprintf(`{"edge_id":"edge-b","epoch":%q}`, tc.orig))), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Epoch != tc.want || !(got.Epoch > tc.orig) {
+			t.Fatalf("perturb(%q) = %q, want %q (> orig)", tc.orig, got.Epoch, tc.want)
+		}
+	}
+}
+
+func plantStaleLeaseOn(t *testing.T, mr *miniredis.Miniredis, target *Server, nodeKey string, streams []string, clearSeen bool) {
+	t.Helper()
+	sess, err := connectNodeErr(target, nodeKey, proto.Msg{
+		Platform: "linux/amd64", HostKey: fakeNodeHostKey, Streams: streams,
+	})
+	if err != nil {
+		t.Fatalf("connectNodeErr for stale lease: %v", err)
+	}
+	leaseKey := "tunn:node:" + nodeKey
+	var raw string
+	waitFor(t, "initial node lease", func() bool { raw, _ = mr.Get(leaseKey); return raw != "" })
+	if err := sess.Close(); err != nil {
+		t.Fatalf("close temp node session: %v", err)
+	}
+	waitFor(t, "target drops temp node and lease", func() bool {
+		return target.Mesh.HeldNodes() == 0 && !mr.Exists(leaseKey)
+	})
+	if err := mr.Set(leaseKey, perturbStaleLeaseEpoch(raw)); err != nil {
+		t.Fatalf("restore stale lease: %v", err)
+	}
+	mr.SetTTL(leaseKey, time.Minute)
+	var parsed struct {
+		EdgeID string `json:"edge_id"`
+	}
+	if err := json.Unmarshal([]byte(raw), &parsed); err == nil && parsed.EdgeID != "" {
+		edgeKey := "tunn:edge:" + parsed.EdgeID + ":nodes"
+		_, _ = mr.SAdd(edgeKey, nodeKey)
+		mr.SetTTL(edgeKey, time.Minute)
+	}
+	if clearSeen {
+		mr.Del("tunn:node:" + nodeKey + ":seen")
+	}
+}
+
+func (f *staleLeaseFixture) plantStaleLease(t *testing.T, nodeKey string, streams []string) {
+	t.Helper()
+	plantStaleLeaseOn(t, f.mr, f.b, nodeKey, streams, true)
+}
+
+func serverHasOnlineNode(s *Server, roomID, nodeKey string) bool {
+	for _, info := range s.Mesh.Online(roomID) {
+		if info.Key == nodeKey {
+			return true
+		}
+	}
+	return false
+}
+
+func TestWakeStaleLeaseInterEdgeSplice(t *testing.T) {
+	t.Parallel()
+
+	t.Run("direct_tcpip", func(t *testing.T) {
+		var f *staleLeaseFixture
+		cap, handler := newWakeAttachHandler(t, func() *Server { return f.b }, func() string { return f.nodeKey }, []string{proto.StreamSSH}, echoNode)
+		f = newStaleLeaseFixture(t, "now", handler)
+		f.plantStaleLease(t, f.nodeKey, []string{proto.StreamSSH})
+
+		if f.a.Mesh.HeldNodes() != 0 || f.b.InterEdge.Streams() != 0 {
+			t.Fatalf("precondition failed: held=%d streams=%d", f.a.Mesh.HeldNodes(), f.b.InterEdge.Streams())
+		}
+		ch, err := openDirectTCPIP(dialSSH(t, f.addrA, f.adminSigner), f.nodeName+".tunn")
+		if err != nil {
+			t.Fatalf("openDirectTCPIP over stale lease: %v", err)
+		}
+		defer ch.Close()
+
+		msg := []byte("hello woke over stale lease")
+		if _, err := ch.Write(msg); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, len(msg))
+		if _, err := io.ReadFull(ch, buf); err != nil || !bytes.Equal(buf, msg) {
+			t.Fatalf("echo = (%q, %v)", buf, err)
+		}
+		cap.mu.Lock()
+		defer cap.mu.Unlock()
+		if cap.attachErr != nil || cap.calls != 1 || len(cap.req.Args) != 2 || cap.req.Args[0] != "touch" || cap.req.Args[1] != f.nodeName {
+			t.Fatalf("capture = (err=%v calls=%d args=%v)", cap.attachErr, cap.calls, cap.req.Args)
+		}
+		if got := f.b.InterEdge.Streams(); got != 2 {
+			t.Fatalf("b.InterEdge.Streams() = %d, want 2", got)
+		}
+	})
+
+	t.Run("punch", func(t *testing.T) {
+		wantResp := link.PunchResp{
+			OK: true, HostKey: fakeNodeHostKey, Candidates: []link.Candidate{{Type: "srflx", Host: "203.0.113.7", Port: 40000}},
+		}
+		var f *staleLeaseFixture
+		cap, handler := newWakeAttachHandler(t, func() *Server { return f.b }, func() string { return f.nodeKey }, []string{proto.StreamSSH, proto.StreamPunch}, func(sess *yamux.Session) {
+			servePunchNode(sess, wantResp, nil)
+		})
+		f = newStaleLeaseFixture(t, "now", handler)
+		f.plantStaleLease(t, f.nodeKey, []string{proto.StreamSSH, proto.StreamPunch})
+
+		reqPayload, _ := json.Marshal(link.PunchReq{Token: "tok", Version: 1, Candidates: []link.Candidate{{Type: "srflx", Host: "198.51.100.9", Port: 5000}}})
+		line, err := f.a.punchExchange(t.Context(), f.adminKey, f.nodeName, append(reqPayload, '\n'))
+		cap.mu.Lock()
+		aErr, calls, args := cap.attachErr, cap.calls, cap.req.Args
+		cap.mu.Unlock()
+		if aErr != nil || err != nil || calls != 1 || len(args) != 2 || args[0] != "touch" || args[1] != f.nodeName {
+			t.Fatalf("punch stale lease = (err=%v attachErr=%v calls=%d args=%v)", err, aErr, calls, args)
+		}
+		var gotResp link.PunchResp
+		if err := json.Unmarshal(line, &gotResp); err != nil || !gotResp.OK || gotResp.HostKey != wantResp.HostKey || len(gotResp.Candidates) != 1 || gotResp.Candidates[0].Port != 40000 {
+			t.Fatalf("PunchResp = (%+v, %v)", gotResp, err)
+		}
+		if got := f.b.InterEdge.Streams(); got != 2 {
+			t.Fatalf("b.InterEdge.Streams() = %d, want 2", got)
+		}
+	})
+}
+
+func TestWakeStaleLeaseNonWakeableAnd501(t *testing.T) {
+	t.Parallel()
+
+	t.Run("no_upstream", func(t *testing.T) {
+		var calls atomic.Int32
+		f := newStaleLeaseFixture(t, "", func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+		f.plantStaleLease(t, f.nodeKey, []string{proto.StreamSSH, proto.StreamPunch})
+
+		_, err := openDirectTCPIP(dialSSH(t, f.addrA, f.adminSigner), f.nodeName)
+		if oc := requireOpenChannelErr(t, err); oc.Reason != gossh.ConnectionFailed || !strings.Contains(oc.Message, mesh.ErrOffline.Error()) {
+			t.Fatalf("direct-tcpip reject = (%v, %q)", oc.Reason, oc.Message)
+		}
+		reqPayload, _ := json.Marshal(link.PunchReq{Token: "tok", Version: 1})
+		if _, err := f.a.punchExchange(t.Context(), f.adminKey, f.nodeName, append(reqPayload, '\n')); !errors.Is(err, mesh.ErrOffline) {
+			t.Fatalf("punchExchange err = %v, want ErrOffline", err)
+		}
+		if calls.Load() != 0 || f.b.InterEdge.Streams() < 2 {
+			t.Fatalf("calls=%d streams=%d, want 0 and >=2", calls.Load(), f.b.InterEdge.Streams())
+		}
+	})
+
+	t.Run("upstream_501", func(t *testing.T) {
+		var calls atomic.Int32
+		f := newStaleLeaseFixture(t, "now", func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusNotImplemented)
+			_, _ = io.WriteString(w, "touch not supported\n")
+		})
+		f.plantStaleLease(t, f.nodeKey, []string{proto.StreamSSH, proto.StreamPunch})
+		mustAddNode(t, f.a, f.room.ID, testKey(t), "plain-off")
+
+		assertMatchesPlainOffline(t, dialSSH(t, f.addrA, f.adminSigner), f.nodeName, "plain-off")
+		if calls.Load() != 1 || f.b.InterEdge.Streams() != 1 {
+			t.Fatalf("after 501 direct-tcpip: calls=%d streams=%d, want 1 and 1", calls.Load(), f.b.InterEdge.Streams())
+		}
+		reqPayload, _ := json.Marshal(link.PunchReq{Token: "tok", Version: 1})
+		if _, err := f.a.punchExchange(t.Context(), f.adminKey, f.nodeName, append(reqPayload, '\n')); !errors.Is(err, mesh.ErrOffline) {
+			t.Fatalf("punchExchange 501 err = %v, want ErrOffline", err)
+		}
+		if calls.Load() != 2 || f.b.InterEdge.Streams() != 2 {
+			t.Fatalf("after 501 punch: calls=%d streams=%d, want 2 and 2", calls.Load(), f.b.InterEdge.Streams())
+		}
+	})
+}
+
+func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
+	t.Parallel()
+
+	newWakerWithStalePresence := func(t *testing.T, handler http.HandlerFunc) (*staleLeaseFixture, *Server, string) {
+		t.Helper()
+		f := newStaleLeaseFixture(t, "now", nil)
+		f.plantStaleLease(t, f.nodeKey, []string{proto.StreamSSH})
+		upstream := httptest.NewServer(handler)
+		t.Cleanup(upstream.Close)
+		c := newSSHTestServer(t, Config{
+			RedisURL:      "redis://" + f.mr.Addr(),
+			EdgeAddr:      freeEdgeAddr(t),
+			ExecUpstreams: map[string]ExecUpstreamSpec{"now": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}}},
+		})
+		waitFor(t, "waker presence view loads stale lease", func() bool {
+			return serverHasOnlineNode(c, f.room.ID, f.nodeKey)
+		})
+		if f.b.Mesh.HeldNodes() != 0 || c.Mesh.HeldNodes() != 0 {
+			t.Fatalf("held nodes = (b=%d c=%d), want (0, 0)", f.b.Mesh.HeldNodes(), c.Mesh.HeldNodes())
+		}
+		staleReg, ok := c.Mesh.NodeRegistration(f.room.ID, f.nodeKey)
+		if !ok || staleReg == "" {
+			t.Fatalf("stale NodeRegistration = (%q, %v)", staleReg, ok)
+		}
+		return f, c, staleReg
+	}
+
+	for _, local := range []bool{false, true} {
+		name := "reattach_remote"
+		if local {
+			name = "reattach_local"
+		}
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			postSeen := make(chan struct{}, 1)
+			f, c, staleReg := newWakerWithStalePresence(t, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				select {
+				case postSeen <- struct{}{}:
+				default:
+				}
+				w.WriteHeader(http.StatusOK)
+			})
+			c.wakeTimeout = 3 * time.Second
+
+			wakeDone := make(chan error, 1)
+			go func() {
+				wakeDone <- c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.nodeName, c.execUpstreams["now"].URL, staleReg, true)
+			}()
+			select {
+			case <-postSeen:
+			case err := <-wakeDone:
+				t.Fatalf("runWake returned before wake POST: err=%v", err)
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for wake POST")
+			}
+			select {
+			case err := <-wakeDone:
+				t.Fatalf("runWake returned early on stale presence: err=%v", err)
+			case <-time.After(150 * time.Millisecond):
+			}
+
+			attachOn := f.b
+			if local {
+				attachOn = c
+			}
+			sess, err := connectNodeErr(attachOn, f.nodeKey, proto.Msg{Platform: "linux/amd64", HostKey: fakeNodeHostKey, Streams: []string{proto.StreamSSH}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = sess.Close() })
+			select {
+			case err := <-wakeDone:
+				if err != nil {
+					t.Fatalf("runWake after reattach = %v, want nil", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("runWake did not return after reattach")
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("wake POST count = %d, want 1", calls.Load())
+			}
+		})
+	}
+
+	t.Run("never_reattaches_timeout", func(t *testing.T) {
+		var calls atomic.Int32
+		f, c, staleReg := newWakerWithStalePresence(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+		c.wakeTimeout = 200 * time.Millisecond
+		want := "tunn.sh: " + f.nodeName + " did not wake in time"
+		if err := c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.nodeName, c.execUpstreams["now"].URL, staleReg, true); err == nil || err.Error() != want || calls.Load() != 1 {
+			t.Fatalf("runWake = (%v, calls=%d), want (%q, 1)", err, calls.Load(), want)
+		}
+	})
+
+	t.Run("stale_lease_naming_self", func(t *testing.T) {
+		var calls atomic.Int32
+		f := newStaleLeaseFixture(t, "now", func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+		plantStaleLeaseOn(t, f.mr, f.a, f.nodeKey, []string{proto.StreamSSH}, false)
+		f.a.wakeTimeout = 200 * time.Millisecond
+		if f.a.Mesh.NodeAttachable(f.room.ID, f.nodeKey) {
+			t.Fatal("NodeAttachable for self-naming stale lease = true, want false")
+		}
+		want := "tunn.sh: " + f.nodeName + " did not wake in time"
+		if err := f.a.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.nodeName, f.a.execUpstreams["now"].URL, "", false); err == nil || err.Error() != want || calls.Load() != 1 {
+			t.Fatalf("runWake = (%v, calls=%d), want (%q, 1)", err, calls.Load(), want)
+		}
+	})
+
+	t.Run("remote_attach_before_wake_no_baseline", func(t *testing.T) {
+		var calls atomic.Int32
+		f := newStaleLeaseFixture(t, "now", func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+		f.a.wakeTimeout = 3 * time.Second
+		sess, err := connectNodeErr(f.b, f.nodeKey, proto.Msg{Platform: "linux/amd64", HostKey: fakeNodeHostKey, Streams: []string{proto.StreamSSH}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = sess.Close() })
+		waitFor(t, "waker sees remote attach", func() bool {
+			_, ok := f.a.Mesh.NodeRegistration(f.room.ID, f.nodeKey)
+			return ok && f.a.Mesh.NodeAttachable(f.room.ID, f.nodeKey)
+		})
+		start := time.Now()
+		if err := f.a.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.nodeName, f.a.execUpstreams["now"].URL, "", false); err != nil || time.Since(start) > 500*time.Millisecond || calls.Load() != 0 {
+			t.Fatalf("runWake = (err=%v elapsed=%v calls=%d)", err, time.Since(start), calls.Load())
+		}
+	})
+
+	t.Run("remote_reattach_between_open_and_wake_stale_baseline", func(t *testing.T) {
+		var calls atomic.Int32
+		f, c, e0 := newWakerWithStalePresence(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+		c.wakeTimeout = 3 * time.Second
+		sess, err := connectNodeErr(f.b, f.nodeKey, proto.Msg{Platform: "linux/amd64", HostKey: fakeNodeHostKey, Streams: []string{proto.StreamSSH}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = sess.Close() })
+		waitFor(t, "waker sees newer registration epoch", func() bool {
+			reg, ok := c.Mesh.NodeRegistration(f.room.ID, f.nodeKey)
+			return ok && reg != e0
+		})
+		start := time.Now()
+		if err := c.wakeIfOffline(t.Context(), f.adminKey, f.nodeName, fmt.Errorf("probe: %w", mesh.ErrOffline), e0, true); err != nil || time.Since(start) > 500*time.Millisecond || calls.Load() != 0 {
+			t.Fatalf("wakeIfOffline = (err=%v elapsed=%v calls=%d)", err, time.Since(start), calls.Load())
+		}
+	})
 }

@@ -1,18 +1,48 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"net"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/hashicorp/yamux"
+	gossh "golang.org/x/crypto/ssh"
 	"golang.org/x/time/rate"
 
 	"tunn.sh/internal/pair"
+	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 )
+
+func mustRunSSHJSON[T any](t *testing.T, c *gossh.Client, cmd string) T {
+	t.Helper()
+	out := mustRunSSH(t, c, cmd)
+	var v T
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &v); err != nil {
+		t.Fatalf("unmarshal %q: %v (%q)", cmd, err, out)
+	}
+	return v
+}
+
+func startClaimAsync(t *testing.T, s *Server, secret string, claim pair.Claim) <-chan error {
+	t.Helper()
+	pending := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := s.Pair.Claim(context.Background(), secret, claim, func(string) { close(pending) })
+		done <- err
+	}()
+	<-pending
+	return done
+}
+
+// ── Room, Device, Node & Invite SSH CLI ────────────────────────────────────
 
 func TestRoomCreateAndClose(t *testing.T) {
 	t.Parallel()
@@ -21,93 +51,51 @@ func TestRoomCreateAndClose(t *testing.T) {
 	signer, _ := mintSigner(t)
 	c := dialSSH(t, addr, signer)
 
-	// Invalid --name -> exit 1 (ErrBadName) without creating a room.
-	out, stderr, code := runSSH(t, c, "room create --name BAD_NAME")
-	if code != 1 || out != "" || !strings.Contains(stderr, store.ErrBadName.Error()) {
+	if out, stderr, code := runSSH(t, c, "room create --name BAD_NAME"); code != 1 || out != "" || !strings.Contains(stderr, store.ErrBadName.Error()) {
 		t.Fatalf("room create bad name = (%d, %q, %q)", code, out, stderr)
 	}
 
-	// Happy path with --name and --json.
-	out, stderr, code = runSSH(t, c, "room create --name laptop --json")
-	if code != 0 || stderr != "" {
-		t.Fatalf("room create = (%d, %q, %q)", code, out, stderr)
-	}
-	var created struct {
+	type roomCreateResp struct {
 		Room string `json:"room"`
 		Self string `json:"self"`
 		Rev  uint64 `json:"rev"`
 	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &created); err != nil {
-		t.Fatalf("unmarshal room create json: %v (%q)", err, out)
-	}
+	created := mustRunSSHJSON[roomCreateResp](t, c, "room create --name laptop --json")
 	if created.Room == "" || created.Self != "laptop" || created.Rev < 1 {
 		t.Fatalf("room create json = %+v", created)
 	}
 
-	// Second create on the same key -> exit 1 (ErrRoomCreated).
-	out, stderr, code = runSSH(t, c, "room create --json")
-	if code != 1 || out != "" || !strings.Contains(stderr, store.ErrRoomCreated.Error()) {
+	if out, stderr, code := runSSH(t, c, "room create --json"); code != 1 || out != "" || !strings.Contains(stderr, store.ErrRoomCreated.Error()) {
 		t.Fatalf("second room create = (%d, %q, %q)", code, out, stderr)
 	}
-
-	// room close without --confirm -> exit 2.
-	out, stderr, code = runSSH(t, c, "room close")
-	if code != 2 || out != "" || !strings.Contains(stderr, "--confirm") {
+	if out, stderr, code := runSSH(t, c, "room close"); code != 2 || out != "" || !strings.Contains(stderr, "--confirm") {
 		t.Fatalf("room close no confirm = (%d, %q, %q)", code, out, stderr)
 	}
-
-	// room close with wrong id -> exit 1 naming required room id.
-	out, stderr, code = runSSH(t, c, "room close --confirm wrong-room-id")
-	if code != 1 || out != "" || !strings.Contains(stderr, created.Room) {
+	if out, stderr, code := runSSH(t, c, "room close --confirm wrong-room-id"); code != 1 || out != "" || !strings.Contains(stderr, created.Room) {
 		t.Fatalf("room close wrong confirm = (%d, %q, %q)", code, out, stderr)
 	}
 
-	// room close with node-only key and unknown/no-room key -> exit 1 (permission denied).
 	nodeSigner, nodeKey := mintSigner(t)
-	if _, err := s.Mesh.AddNode(created.Room, nodeKey, "worker"); err != nil {
-		t.Fatal(err)
-	}
+	mustAddNode(t, s, created.Room, nodeKey, "worker")
 	cNode := dialSSH(t, addr, nodeSigner)
-	out, stderr, code = runSSH(t, cNode, "room close --confirm "+created.Room)
-	if code != 1 || out != "" || !strings.Contains(stderr, "only a device key") {
+	if out, stderr, code := runSSH(t, cNode, "room close --confirm "+created.Room); code != 1 || out != "" || !strings.Contains(stderr, "only a device key") {
 		t.Fatalf("node-only room close = (%d, %q, %q)", code, out, stderr)
 	}
 	unknownSigner, _ := mintSigner(t)
 	cUnk := dialSSH(t, addr, unknownSigner)
-	out, stderr, code = runSSH(t, cUnk, "room close --confirm "+created.Room)
-	if code != 1 || out != "" || !strings.Contains(stderr, "permission denied") {
+	if out, stderr, code := runSSH(t, cUnk, "room close --confirm "+created.Room); code != 1 || out != "" || !strings.Contains(stderr, "permission denied") {
 		t.Fatalf("unknown key room close = (%d, %q, %q)", code, out, stderr)
 	}
 
-	// room close with right id -> closed, and key is free to room create again.
-	out, stderr, code = runSSH(t, c, "room close --confirm "+created.Room+" --json")
-	if code != 0 || stderr != "" {
-		t.Fatalf("room close = (%d, %q, %q)", code, out, stderr)
-	}
-	var closed struct {
+	closed := mustRunSSHJSON[struct {
 		Room   string `json:"room"`
 		Closed bool   `json:"closed"`
-	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &closed); err != nil {
-		t.Fatalf("unmarshal room close json: %v (%q)", err, out)
-	}
+	}](t, c, "room close --confirm "+created.Room+" --json")
 	if closed.Room != created.Room || !closed.Closed {
 		t.Fatalf("room close json = %+v", closed)
 	}
 
-	// Key is free to create a new room.
-	out, stderr, code = runSSH(t, c, "room create --json")
-	if code != 0 || stderr != "" {
-		t.Fatalf("room create after close = (%d, %q, %q)", code, out, stderr)
-	}
-	var recreated struct {
-		Room string `json:"room"`
-		Self string `json:"self"`
-		Rev  uint64 `json:"rev"`
-	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &recreated); err != nil {
-		t.Fatalf("unmarshal recreated json: %v", err)
-	}
+	recreated := mustRunSSHJSON[roomCreateResp](t, c, "room create --json")
 	if recreated.Room == "" || recreated.Room == created.Room || recreated.Self == "" || recreated.Rev != 1 {
 		t.Fatalf("recreated json = %+v", recreated)
 	}
@@ -117,27 +105,17 @@ func TestRoomCreateRateLimit(t *testing.T) {
 	t.Parallel()
 	s := newSSHTestServer(t, Config{})
 	s.roomCreateLimiter = newRoomCreateLimiter(roomCreateLimitConfig{
-		ratePerIP:   rate.Every(time.Hour),
-		burstPerIP:  2,
-		rateGlobal:  rate.Every(time.Second),
-		burstGlobal: 10,
+		ratePerIP: rate.Every(time.Hour), burstPerIP: 2, rateGlobal: rate.Every(time.Second), burstGlobal: 10,
 	})
 	addr := listenSSHTest(t, s, false).Addr().String()
 
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		signer, _ := mintSigner(t)
-		c := dialSSH(t, addr, signer)
-		_, stderr, code := runSSH(t, c, "room create --json")
-		if code != 0 {
-			t.Fatalf("create %d = (%d, %q)", i, code, stderr)
-		}
+		mustRunSSH(t, dialSSH(t, addr, signer), "room create --json")
+		_ = i
 	}
-
-	// Third create from the same loopback IP hits the limiter.
 	signer3, _ := mintSigner(t)
-	c3 := dialSSH(t, addr, signer3)
-	out, stderr, code := runSSH(t, c3, "room create --json")
-	if code != 1 || out != "" || !strings.Contains(stderr, "too many rooms created recently") {
+	if out, stderr, code := runSSH(t, dialSSH(t, addr, signer3), "room create --json"); code != 1 || out != "" || !strings.Contains(stderr, "too many rooms created recently") {
 		t.Fatalf("rate-limited room create = (%d, %q, %q)", code, out, stderr)
 	}
 }
@@ -147,102 +125,54 @@ func TestDeviceCommandsCRUD(t *testing.T) {
 	s, addr := startSSHTestServer(t)
 
 	ownerSigner, ownerKey := mintSigner(t)
-	room, err := s.Mesh.Store.CreateRoom(ownerKey)
-	if err != nil {
-		t.Fatal(err)
-	}
+	room := mustCreateRoom(t, s, ownerKey)
 	ownerName := room.Devices[0].Name
-
 	nodeSigner, nodeKey := mintSigner(t)
-	if _, err := s.Mesh.AddNode(room.ID, nodeKey, "worker"); err != nil {
-		t.Fatal(err)
-	}
+	mustAddNode(t, s, room.ID, nodeKey, "worker")
 	unknownSigner, _ := mintSigner(t)
-
 	c := dialSSH(t, addr, ownerSigner)
 
-	// Revoking the last device fails with exit 1 and close-the-room message.
-	out, stderr, code := runSSH(t, c, "device revoke "+ownerName)
-	if code != 1 || out != "" || !strings.Contains(stderr, "close the room") {
+	if out, stderr, code := runSSH(t, c, "device revoke "+ownerName); code != 1 || out != "" || !strings.Contains(stderr, "close the room") {
 		t.Fatalf("revoke last device = (%d, %q, %q)", code, out, stderr)
 	}
-
-	// Strict naming on device add: ErrBadName and ErrNameTaken.
 	k1 := testKey(t)
-	out, stderr, code = runSSH(t, c, "device add --key "+k1+" --name BAD_NAME")
-	if code != 1 || out != "" || !strings.Contains(stderr, store.ErrBadName.Error()) {
+	if out, stderr, code := runSSH(t, c, "device add --key "+k1+" --name BAD_NAME"); code != 1 || out != "" || !strings.Contains(stderr, store.ErrBadName.Error()) {
 		t.Fatalf("device add bad name = (%d, %q, %q)", code, out, stderr)
 	}
-	out, stderr, code = runSSH(t, c, "device add --key "+k1+" --name "+ownerName)
-	if code != 1 || out != "" || !strings.Contains(stderr, store.ErrNameTaken.Error()) {
+	if out, stderr, code := runSSH(t, c, "device add --key "+k1+" --name "+ownerName); code != 1 || out != "" || !strings.Contains(stderr, store.ErrNameTaken.Error()) {
 		t.Fatalf("device add taken name = (%d, %q, %q)", code, out, stderr)
 	}
 
-	// device add with --key and --json.
-	out, stderr, code = runSSH(t, c, "device add --key "+k1+" --name phone --json")
-	if code != 0 || stderr != "" {
-		t.Fatalf("device add = (%d, %q, %q)", code, out, stderr)
-	}
-	var added deviceJSON
-	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &added); err != nil {
-		t.Fatalf("unmarshal device add: %v (%q)", err, out)
-	}
+	added := mustRunSSHJSON[deviceJSON](t, c, "device add --key "+k1+" --name phone --json")
 	if added.Name != "phone" || added.Fingerprint == "" {
 		t.Fatalf("device add json = %+v", added)
 	}
 
-	// device add from stdin.
 	k2 := testKey(t)
-	out, stderr, code = runSSHWithStdin(t, c, "device add --name tablet --json", k2+"\n")
+	out, stderr, code := runSSHInput(t, c, "device add --name tablet --json", strings.NewReader(k2+"\n"))
 	if code != 0 || stderr != "" {
 		t.Fatalf("device add stdin = (%d, %q, %q)", code, out, stderr)
 	}
 	var added2 deviceJSON
-	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &added2); err != nil {
-		t.Fatalf("unmarshal device add stdin: %v", err)
-	}
-	if added2.Name != "tablet" {
-		t.Fatalf("device add stdin json = %+v", added2)
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &added2); err != nil || added2.Name != "tablet" {
+		t.Fatalf("device add stdin = (%+v, %v)", added2, err)
 	}
 
-	// device edit missing --name -> exit 2.
-	out, stderr, code = runSSH(t, c, "device edit phone")
-	if code != 2 || out != "" || !strings.Contains(stderr, "--name") {
+	if out, stderr, code := runSSH(t, c, "device edit phone"); code != 2 || out != "" || !strings.Contains(stderr, "--name") {
 		t.Fatalf("device edit no --name = (%d, %q, %q)", code, out, stderr)
 	}
-
-	// device edit --name --json.
-	out, stderr, code = runSSH(t, c, "device edit phone --name iphone --json")
-	if code != 0 || stderr != "" {
-		t.Fatalf("device edit = (%d, %q, %q)", code, out, stderr)
-	}
-	var edited deviceJSON
-	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &edited); err != nil {
-		t.Fatalf("unmarshal device edit: %v", err)
-	}
-	if edited.Name != "iphone" {
+	if edited := mustRunSSHJSON[deviceJSON](t, c, "device edit phone --name iphone --json"); edited.Name != "iphone" {
 		t.Fatalf("device edit json = %+v", edited)
 	}
-
-	// device revoke non-last device succeeds.
-	out, stderr, code = runSSH(t, c, "device revoke iphone --json")
-	if code != 0 || stderr != "" {
-		t.Fatalf("device revoke = (%d, %q, %q)", code, out, stderr)
-	}
-	var rev struct {
+	rev := mustRunSSHJSON[struct {
 		Name    string `json:"name"`
 		Revoked bool   `json:"revoked"`
-	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &rev); err != nil {
-		t.Fatalf("unmarshal device revoke: %v", err)
-	}
+	}](t, c, "device revoke iphone --json")
 	if rev.Name != "iphone" || !rev.Revoked {
 		t.Fatalf("device revoke json = %+v", rev)
 	}
 
-	// Auth gates: node-only and unknown key refused.
-	cNode := dialSSH(t, addr, nodeSigner)
-	cUnk := dialSSH(t, addr, unknownSigner)
+	cNode, cUnk := dialSSH(t, addr, nodeSigner), dialSSH(t, addr, unknownSigner)
 	for _, cmd := range []string{"device add --key " + testKey(t) + " --name d", "device edit tablet --name d2", "device revoke tablet"} {
 		if _, _, code := runSSH(t, cNode, cmd); code != 1 {
 			t.Errorf("node-only %q = %d, want 1", cmd, code)
@@ -258,38 +188,23 @@ func TestInviteCommands(t *testing.T) {
 	s, addr := startSSHTestServer(t)
 
 	ownerSigner, ownerKey := mintSigner(t)
-	room, err := s.Mesh.Store.CreateRoom(ownerKey)
-	if err != nil {
-		t.Fatal(err)
-	}
+	room := mustCreateRoom(t, s, ownerKey)
 	otherSigner, otherKey := mintSigner(t)
-	if _, err := s.Mesh.Store.CreateRoom(otherKey); err != nil {
-		t.Fatal(err)
-	}
+	mustCreateRoom(t, s, otherKey)
 	nodeSigner, nodeKey := mintSigner(t)
-	if _, err := s.Mesh.AddNode(room.ID, nodeKey, "worker"); err != nil {
-		t.Fatal(err)
-	}
+	mustAddNode(t, s, room.ID, nodeKey, "worker")
 	unknownSigner, _ := mintSigner(t)
 
 	c := dialSSH(t, addr, ownerSigner)
-	cOther := dialSSH(t, addr, otherSigner)
-	cNode := dialSSH(t, addr, nodeSigner)
-	cUnk := dialSSH(t, addr, unknownSigner)
+	cOther, cNode, cUnk := dialSSH(t, addr, otherSigner), dialSSH(t, addr, nodeSigner), dialSSH(t, addr, unknownSigner)
 
-	// Missing / invalid --kind -> exit 2.
 	for _, cmd := range []string{"invite create", "invite create --kind bogus"} {
 		if _, _, code := runSSH(t, c, cmd); code != 2 {
 			t.Errorf("%q = %d, want 2", cmd, code)
 		}
 	}
 
-	// 1) Node invite lifecycle: create -> waiting -> pending -> approve (--name, --restricted) -> approved.
-	out, stderr, code := runSSH(t, c, "invite create --kind node --json")
-	if code != 0 || stderr != "" {
-		t.Fatalf("invite create node = (%d, %q, %q)", code, out, stderr)
-	}
-	var nodeInv struct {
+	type inviteCreateResp struct {
 		Secret    string    `json:"secret"`
 		Kind      pair.Kind `json:"kind"`
 		Code      string    `json:"code"`
@@ -297,20 +212,7 @@ func TestInviteCommands(t *testing.T) {
 		Command   string    `json:"command"`
 		ExpiresAt time.Time `json:"expires_at"`
 	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &nodeInv); err != nil {
-		t.Fatalf("unmarshal node invite: %v (%q)", err, out)
-	}
-	if nodeInv.Kind != pair.KindNode || len(nodeInv.Code) != 11 || nodeInv.Code[5] != '-' || nodeInv.Link != "" || !strings.Contains(nodeInv.Command, "connect --code "+nodeInv.Code+" | sh") {
-		t.Fatalf("node invite = %+v", nodeInv)
-	}
-
-	// Lower-case dashed code resolves.
-	typedCode := strings.ToLower(nodeInv.Code)
-	out, stderr, code = runSSH(t, c, "invite status "+typedCode+" --json")
-	if code != 0 || stderr != "" {
-		t.Fatalf("invite status waiting = (%d, %q, %q)", code, out, stderr)
-	}
-	var st struct {
+	type inviteStatusResp struct {
 		Secret string    `json:"secret"`
 		Kind   pair.Kind `json:"kind"`
 		State  string    `json:"state"`
@@ -320,85 +222,40 @@ func TestInviteCommands(t *testing.T) {
 		} `json:"claim"`
 		Name string `json:"name"`
 	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &st); err != nil {
-		t.Fatalf("unmarshal status: %v", err)
+
+	// 1. Node invite lifecycle.
+	nodeInv := mustRunSSHJSON[inviteCreateResp](t, c, "invite create --kind node --json")
+	if nodeInv.Kind != pair.KindNode || len(nodeInv.Code) != 11 || nodeInv.Code[5] != '-' || nodeInv.Link != "" || !strings.Contains(nodeInv.Command, "connect --code "+nodeInv.Code+" | sh") {
+		t.Fatalf("node invite = %+v", nodeInv)
 	}
-	if st.State != pair.StateWaiting || st.Claim != nil || st.Name != "" {
+	typedCode := strings.ToLower(nodeInv.Code)
+	if st := mustRunSSHJSON[inviteStatusResp](t, c, "invite status "+typedCode+" --json"); st.State != pair.StateWaiting || st.Claim != nil || st.Name != "" {
 		t.Fatalf("waiting status = %+v", st)
 	}
-
-	// Approve while waiting -> exit 1 ("nothing is waiting").
 	if _, stderr, code := runSSH(t, c, "invite approve "+typedCode); code != 1 || !strings.Contains(stderr, "nothing is waiting") {
 		t.Fatalf("approve waiting = (%d, %q)", code, stderr)
 	}
 
-	// Claim the node invite in background.
-	joinKey := testKey(t)
-	pending := make(chan struct{})
-	claimDone := make(chan error, 1)
-	go func() {
-		_, _, err := s.Pair.Claim(context.Background(), typedCode, pair.Claim{
-			Kind:        pair.KindNode,
-			Key:         joinKey,
-			Fingerprint: "SHA256:joinfp",
-			Label:       "suggested-box",
-		}, func(string) { close(pending) })
-		claimDone <- err
-	}()
-	<-pending
-
-	// Status reports pending + claim.
-	out, stderr, code = runSSH(t, c, "invite status "+typedCode+" --json")
-	if code != 0 || stderr != "" {
-		t.Fatalf("invite status pending = (%d, %q, %q)", code, out, stderr)
-	}
-	st = struct {
-		Secret string    `json:"secret"`
-		Kind   pair.Kind `json:"kind"`
-		State  string    `json:"state"`
-		Claim  *struct {
-			Fingerprint string `json:"fingerprint"`
-			Label       string `json:"label"`
-		} `json:"claim"`
-		Name string `json:"name"`
-	}{}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &st); err != nil {
-		t.Fatalf("unmarshal pending status: %v", err)
-	}
-	if st.State != pair.StatePending || st.Claim == nil || st.Claim.Fingerprint != "SHA256:joinfp" || st.Claim.Label != "suggested-box" {
+	claimDone := startClaimAsync(t, s, typedCode, pair.Claim{
+		Kind: pair.KindNode, Key: testKey(t), Fingerprint: "SHA256:joinfp", Label: "suggested-box",
+	})
+	if st := mustRunSSHJSON[inviteStatusResp](t, c, "invite status "+typedCode+" --json"); st.State != pair.StatePending || st.Claim == nil || st.Claim.Fingerprint != "SHA256:joinfp" || st.Claim.Label != "suggested-box" {
 		t.Fatalf("pending status = %+v", st)
 	}
 
-	// Unauthorized callers (foreign room, node-only, unknown) cannot inspect or decide.
-	for _, cl := range []struct {
-		name string
-		c    interface{ Close() error }
-		run  func(string) (string, string, int)
-	}{
-		{"foreign", cOther, func(cmd string) (string, string, int) { return runSSH(t, cOther, cmd) }},
-		{"node-only", cNode, func(cmd string) (string, string, int) { return runSSH(t, cNode, cmd) }},
-		{"unknown", cUnk, func(cmd string) (string, string, int) { return runSSH(t, cUnk, cmd) }},
-	} {
+	for name, cl := range map[string]*gossh.Client{"foreign": cOther, "node-only": cNode, "unknown": cUnk} {
 		for _, sub := range []string{"status", "approve", "deny", "cancel"} {
-			if _, _, code := cl.run("invite " + sub + " " + typedCode); code != 1 {
-				t.Errorf("%s invite %s = %d, want 1", cl.name, sub, code)
+			if _, _, code := runSSH(t, cl, "invite "+sub+" "+typedCode); code != 1 {
+				t.Errorf("%s invite %s = %d, want 1", name, sub, code)
 			}
 		}
 	}
 
-	// Approve node invite with --name and --restricted.
-	out, stderr, code = runSSH(t, c, "invite approve "+typedCode+" --name gpu-box --restricted --json")
-	if code != 0 || stderr != "" {
-		t.Fatalf("invite approve node = (%d, %q, %q)", code, out, stderr)
-	}
-	var approved struct {
+	approved := mustRunSSHJSON[struct {
 		Kind        pair.Kind `json:"kind"`
 		Name        string    `json:"name"`
 		Fingerprint string    `json:"fingerprint"`
-	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &approved); err != nil {
-		t.Fatalf("unmarshal approve: %v (%q)", err, out)
-	}
+	}](t, c, "invite approve "+typedCode+" --name gpu-box --restricted --json")
 	if approved.Kind != pair.KindNode || approved.Name != "gpu-box" || approved.Fingerprint != "SHA256:joinfp" {
 		t.Fatalf("approve json = %+v", approved)
 	}
@@ -406,43 +263,18 @@ func TestInviteCommands(t *testing.T) {
 		t.Fatalf("claim err = %v", err)
 	}
 	r, _, _ := s.Mesh.Store.Room(room.ID)
-	nd, ok := r.Node("gpu-box")
-	if !ok || !nd.Restricted {
+	if nd, ok := r.Node("gpu-box"); !ok || !nd.Restricted {
 		t.Fatalf("enrolled node = (%+v, %v), want restricted gpu-box", nd, ok)
 	}
-
-	// Status after approval reports approved + name.
-	out, stderr, code = runSSH(t, c, "invite status "+typedCode+" --json")
-	if code != 0 || stderr != "" {
-		t.Fatalf("invite status approved = (%d, %q, %q)", code, out, stderr)
-	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &st); err != nil {
-		t.Fatalf("unmarshal approved status: %v", err)
-	}
-	if st.State != pair.StateApproved || st.Name != "gpu-box" {
+	if st := mustRunSSHJSON[inviteStatusResp](t, c, "invite status "+typedCode+" --json"); st.State != pair.StateApproved || st.Name != "gpu-box" {
 		t.Fatalf("approved status = %+v", st)
 	}
 
-	// 2) Device invite: link starts with AppURL, case-sensitive secret, --restricted -> exit 2, approve succeeds.
-	out, stderr, code = runSSH(t, c, "invite create --kind device --json")
-	if code != 0 || stderr != "" {
-		t.Fatalf("invite create device = (%d, %q, %q)", code, out, stderr)
-	}
-	var devInv struct {
-		Secret  string    `json:"secret"`
-		Kind    pair.Kind `json:"kind"`
-		Code    string    `json:"code"`
-		Link    string    `json:"link"`
-		Command string    `json:"command"`
-	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &devInv); err != nil {
-		t.Fatalf("unmarshal device invite: %v (%q)", err, out)
-	}
+	// 2. Device invite lifecycle.
+	devInv := mustRunSSHJSON[inviteCreateResp](t, c, "invite create --kind device --json")
 	if devInv.Kind != pair.KindDevice || devInv.Secret == "" || !strings.HasPrefix(devInv.Link, s.AppURL) || devInv.Code != "" || devInv.Command != "" {
 		t.Fatalf("device invite = %+v", devInv)
 	}
-
-	// Wrong-case device secret fails (not uppercased).
 	altSecret := strings.ToUpper(devInv.Secret)
 	if altSecret == devInv.Secret {
 		altSecret = strings.ToLower(devInv.Secret)
@@ -450,112 +282,67 @@ func TestInviteCommands(t *testing.T) {
 	if _, _, code := runSSH(t, c, "invite status "+altSecret); code != 1 {
 		t.Fatalf("wrong-case device secret status = %d, want 1", code)
 	}
-
-	// --restricted on device invite -> exit 2.
 	if _, _, code := runSSH(t, c, "invite approve "+devInv.Secret+" --restricted"); code != 2 {
 		t.Fatalf("device invite --restricted = %d, want 2", code)
 	}
 
-	// Claim and approve device invite.
-	devJoinKey := testKey(t)
-	devPending := make(chan struct{})
-	devDone := make(chan error, 1)
-	go func() {
-		_, _, err := s.Pair.Claim(context.Background(), devInv.Secret, pair.Claim{
-			Kind:        pair.KindDevice,
-			Key:         devJoinKey,
-			Fingerprint: "SHA256:devfp",
-			Label:       "iphone-app",
-		}, func(string) { close(devPending) })
-		devDone <- err
-	}()
-	<-devPending
-
-	out, stderr, code = runSSH(t, c, "invite approve "+devInv.Secret+" --json")
-	if code != 0 || stderr != "" {
-		t.Fatalf("invite approve device = (%d, %q, %q)", code, out, stderr)
-	}
+	devDone := startClaimAsync(t, s, devInv.Secret, pair.Claim{
+		Kind: pair.KindDevice, Key: testKey(t), Fingerprint: "SHA256:devfp", Label: "iphone-app",
+	})
+	mustRunSSH(t, c, "invite approve "+devInv.Secret+" --json")
 	if err := <-devDone; err != nil {
 		t.Fatalf("device claim err = %v", err)
 	}
 
-	// Device invite approve with explicit --name: invalid name -> exit 1 without consuming claim; valid name succeeds.
+	// Explicit --name validation on device invite approve.
 	dl2 := s.Pair.Create(room.ID, pair.KindDevice)
-	devJoinKey2 := testKey(t)
-	devPending2 := make(chan struct{})
-	devDone2 := make(chan error, 1)
-	go func() {
-		_, _, err := s.Pair.Claim(context.Background(), dl2.Secret, pair.Claim{
-			Kind:        pair.KindDevice,
-			Key:         devJoinKey2,
-			Fingerprint: "SHA256:devfp2",
-			Label:       "ipad",
-		}, func(string) { close(devPending2) })
-		devDone2 <- err
-	}()
-	<-devPending2
+	devDone2 := startClaimAsync(t, s, dl2.Secret, pair.Claim{
+		Kind: pair.KindDevice, Key: testKey(t), Fingerprint: "SHA256:devfp2", Label: "ipad",
+	})
 	if _, stderr, code := runSSH(t, c, "invite approve "+dl2.Secret+" --name BAD_NAME"); code != 1 || !strings.Contains(stderr, store.ErrBadName.Error()) {
 		t.Fatalf("device approve bad --name = (%d, %q)", code, stderr)
 	}
-	out, stderr, code = runSSH(t, c, "invite approve "+dl2.Secret+" --name ipad-pro --json")
-	if code != 0 || stderr != "" || !strings.Contains(out, `"name":"ipad-pro"`) {
-		t.Fatalf("device approve explicit --name = (%d, %q, %q)", code, out, stderr)
+	if out := mustRunSSH(t, c, "invite approve "+dl2.Secret+" --name ipad-pro --json"); !strings.Contains(out, `"name":"ipad-pro"`) {
+		t.Fatalf("device approve explicit --name = %q", out)
 	}
 	if err := <-devDone2; err != nil {
 		t.Fatalf("device claim 2 err = %v", err)
 	}
 
-	// Unknown flag on invite status -> exit 2.
-	out, stderr, code = runSSH(t, c, "invite status --bogus")
-	if code != 2 || out != "" || !strings.Contains(stderr, "unknown flag --bogus") {
+	if out, stderr, code := runSSH(t, c, "invite status --bogus"); code != 2 || out != "" || !strings.Contains(stderr, "unknown flag --bogus") {
 		t.Fatalf("invite status --bogus = (%d, %q, %q)", code, out, stderr)
 	}
 
-	// 3) Deny, cancel, and first-decision-wins errors.
+	// 3. Deny, cancel, and first-decision-wins errors.
 	dl := s.Pair.Create(room.ID, pair.KindDevice)
-	out, stderr, code = runSSH(t, c, "invite deny "+dl.Secret+" --json")
-	if code != 0 || stderr != "" || !strings.Contains(out, `"state":"denied"`) {
-		t.Fatalf("invite deny = (%d, %q, %q)", code, out, stderr)
+	if out := mustRunSSH(t, c, "invite deny "+dl.Secret+" --json"); !strings.Contains(out, `"state":"denied"`) {
+		t.Fatalf("invite deny = %q", out)
 	}
-	out, stderr, code = runSSH(t, c, "invite status "+dl.Secret+" --json")
-	if code != 0 || !strings.Contains(out, `"state":"denied"`) {
-		t.Fatalf("status after deny = (%d, %q, %q)", code, out, stderr)
+	if out := mustRunSSH(t, c, "invite status "+dl.Secret+" --json"); !strings.Contains(out, `"state":"denied"`) {
+		t.Fatalf("status after deny = %q", out)
 	}
-	// Canceling an already-denied invite fails with exit 1 naming the actual state (text and --json).
-	for _, cmd := range []string{"invite cancel " + dl.Secret, "invite cancel " + dl.Secret + " --json"} {
-		out, stderr, code = runSSH(t, c, cmd)
-		if code != 1 || out != "" || !strings.Contains(stderr, pair.StateDenied) {
-			t.Fatalf("%q = (%d, %q, %q), want exit 1 naming %q", cmd, code, out, stderr, pair.StateDenied)
-		}
-	}
-
 	cl := s.Pair.Create(room.ID, pair.KindDevice)
-	out, stderr, code = runSSH(t, c, "invite cancel "+cl.Secret+" --json")
-	if code != 0 || stderr != "" || !strings.Contains(out, `"state":"canceled"`) {
-		t.Fatalf("invite cancel = (%d, %q, %q)", code, out, stderr)
+	if out := mustRunSSH(t, c, "invite cancel "+cl.Secret+" --json"); !strings.Contains(out, `"state":"canceled"`) {
+		t.Fatalf("invite cancel = %q", out)
 	}
-	out, stderr, code = runSSH(t, c, "invite status "+cl.Secret+" --json")
-	if code != 0 || !strings.Contains(out, `"state":"canceled"`) {
-		t.Fatalf("status after cancel = (%d, %q, %q)", code, out, stderr)
+	if out := mustRunSSH(t, c, "invite status "+cl.Secret+" --json"); !strings.Contains(out, `"state":"canceled"`) {
+		t.Fatalf("status after cancel = %q", out)
 	}
-	// Denying an already-canceled invite fails with exit 1 naming the actual state (text and --json).
-	for _, cmd := range []string{"invite deny " + cl.Secret, "invite deny " + cl.Secret + " --json"} {
-		out, stderr, code = runSSH(t, c, cmd)
-		if code != 1 || out != "" || !strings.Contains(stderr, pair.StateCanceled) {
-			t.Fatalf("%q = (%d, %q, %q), want exit 1 naming %q", cmd, code, out, stderr, pair.StateCanceled)
-		}
-	}
-
-	// Denying or canceling an already-approved invite fails with exit 1 naming approved (text and --json).
-	for _, cmd := range []string{
-		"invite deny " + devInv.Secret,
-		"invite deny " + devInv.Secret + " --json",
-		"invite cancel " + devInv.Secret,
-		"invite cancel " + devInv.Secret + " --json",
+	for _, tc := range []struct {
+		cmd       string
+		wantState string
+	}{
+		{"invite cancel " + dl.Secret, pair.StateDenied},
+		{"invite cancel " + dl.Secret + " --json", pair.StateDenied},
+		{"invite deny " + cl.Secret, pair.StateCanceled},
+		{"invite deny " + cl.Secret + " --json", pair.StateCanceled},
+		{"invite deny " + devInv.Secret, pair.StateApproved},
+		{"invite deny " + devInv.Secret + " --json", pair.StateApproved},
+		{"invite cancel " + devInv.Secret, pair.StateApproved},
+		{"invite cancel " + devInv.Secret + " --json", pair.StateApproved},
 	} {
-		out, stderr, code = runSSH(t, c, cmd)
-		if code != 1 || out != "" || !strings.Contains(stderr, pair.StateApproved) {
-			t.Fatalf("%q = (%d, %q, %q), want exit 1 naming %q", cmd, code, out, stderr, pair.StateApproved)
+		if out, stderr, code := runSSH(t, c, tc.cmd); code != 1 || out != "" || !strings.Contains(stderr, tc.wantState) {
+			t.Fatalf("%q = (%d, %q, %q), want exit 1 naming %q", tc.cmd, code, out, stderr, tc.wantState)
 		}
 	}
 }
@@ -566,56 +353,29 @@ func TestMgmtArgsEndOfFlags(t *testing.T) {
 		minPos:  1,
 		maxPos:  1,
 		posName: "invite secret",
-		flags: map[string]mgmtFlagKind{
-			"--json": flagBool,
-			"--note": flagSpan,
-		},
+		flags:   map[string]mgmtFlagKind{"--json": flagBool, "--note": flagSpan},
 	}
 
-	// `--` makes a following `-xyz` token positional.
-	p, err := parseMgmtArgs("invite status -- -xyz", 2, spec)
-	if err != nil {
-		t.Fatalf("parseMgmtArgs(-- -xyz) err = %v", err)
+	if p, err := parseMgmtArgs("invite status -- -xyz", 2, spec); err != nil || p.help || p.arg(0) != "-xyz" || len(p.pos) != 1 {
+		t.Fatalf("(-- -xyz) = (%+v, %v)", p, err)
 	}
-	if p.help || p.arg(0) != "-xyz" || len(p.pos) != 1 {
-		t.Fatalf("parseMgmtArgs(-- -xyz) = %+v", p)
+	if p, err := parseMgmtArgs("invite status --json -- -h", 2, spec); err != nil || p.help || !p.flag("--json") || p.arg(0) != "-h" {
+		t.Fatalf("(--json -- -h) = (%+v, %v)", p, err)
 	}
-
-	// Flags before `--` are parsed normally; tokens after `--` are positional (including `-h` and `--json`).
-	p, err = parseMgmtArgs("invite status --json -- -h", 2, spec)
-	if err != nil {
-		t.Fatalf("parseMgmtArgs(--json -- -h) err = %v", err)
+	if p, err := parseMgmtArgs("invite status --note hello world -- -xyz", 2, spec); err != nil || p.str("--note") != "hello world" || p.arg(0) != "-xyz" {
+		t.Fatalf("(--note ... -- -xyz) = (%+v, %v)", p, err)
 	}
-	if p.help || !p.flag("--json") || p.arg(0) != "-h" {
-		t.Fatalf("parseMgmtArgs(--json -- -h) = %+v", p)
-	}
-
-	// Span flag stops at unquoted `--` so trailing `-xyz` becomes positional.
-	p, err = parseMgmtArgs("invite status --note hello world -- -xyz", 2, spec)
-	if err != nil {
-		t.Fatalf("parseMgmtArgs(--note ... -- -xyz) err = %v", err)
-	}
-	if p.str("--note") != "hello world" || p.arg(0) != "-xyz" {
-		t.Fatalf("parseMgmtArgs(--note ... -- -xyz) = %+v", p)
-	}
-
-	// maxPos still enforced after `--`.
 	if _, err := parseMgmtArgs("invite status -- -a -b", 2, spec); err == nil || !strings.Contains(err.Error(), "unexpected argument") {
-		t.Fatalf("parseMgmtArgs(-- -a -b) err = %v, want unexpected argument", err)
+		t.Fatalf("(-- -a -b) err = %v", err)
 	}
-
-	// Unknown flags before `--` still error.
 	for _, raw := range []string{"invite status --bogus", "invite status --bogus -- -xyz", "invite status -f -- -xyz"} {
 		if _, err := parseMgmtArgs(raw, 2, spec); err == nil || !strings.Contains(err.Error(), "unknown flag") {
-			t.Fatalf("parseMgmtArgs(%q) err = %v, want unknown flag", raw, err)
+			t.Fatalf("(%q) err = %v, want unknown flag", raw, err)
 		}
 	}
-
-	// `-h` / `--help` before `--` still triggers help.
 	for _, raw := range []string{"invite status -h -- -xyz", "invite status --help -- -xyz"} {
-		p, err := parseMgmtArgs(raw, 2, spec)
-		if err != nil || !p.help {
-			t.Fatalf("parseMgmtArgs(%q) = (%+v, %v), want help=true", raw, p, err)
+		if p, err := parseMgmtArgs(raw, 2, spec); err != nil || !p.help {
+			t.Fatalf("(%q) = (%+v, %v), want help=true", raw, p, err)
 		}
 	}
 }
@@ -623,14 +383,11 @@ func TestMgmtArgsEndOfFlags(t *testing.T) {
 func TestInviteDashLeadingSecret(t *testing.T) {
 	t.Parallel()
 	mr := miniredis.RunT(t)
-	s := newSSHTestServer(t, Config{RedisURL: "redis://" + mr.Addr()})
+	s := newRedisServer(t, mr, "")
 	addr := listenSSHTest(t, s, false).Addr().String()
 
 	ownerSigner, ownerKey := mintSigner(t)
-	room, err := s.Mesh.Store.CreateRoom(ownerKey)
-	if err != nil {
-		t.Fatal(err)
-	}
+	room := mustCreateRoom(t, s, ownerKey)
 	c := dialSSH(t, addr, ownerSigner)
 
 	seedDeviceLink := func(secret string) {
@@ -639,11 +396,7 @@ func TestInviteDashLeadingSecret(t *testing.T) {
 			Room    string    `json:"room"`
 			Kind    pair.Kind `json:"kind"`
 			Expires time.Time `json:"expires"`
-		}{
-			Room:    room.ID,
-			Kind:    pair.KindDevice,
-			Expires: time.Now().Add(pair.TTL),
-		})
+		}{Room: room.ID, Kind: pair.KindDevice, Expires: time.Now().Add(pair.TTL)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -652,116 +405,513 @@ func TestInviteDashLeadingSecret(t *testing.T) {
 		}
 	}
 
-	// 1) Status + claim + approve with a dash-leading secret via `--`.
 	approveSecret := "-dashApprove0123456789"
 	seedDeviceLink(approveSecret)
-
-	// Without `--`, a dash-leading token is still rejected as an unknown flag (exit 2).
 	if _, stderr, code := runSSH(t, c, "invite status "+approveSecret); code != 2 || !strings.Contains(stderr, "unknown flag") {
-		t.Fatalf("invite status without -- = (%d, %q), want exit 2 unknown flag", code, stderr)
+		t.Fatalf("without -- = (%d, %q), want exit 2 unknown flag", code, stderr)
 	}
-
-	out, stderr, code := runSSH(t, c, "invite status --json -- "+approveSecret)
-	if code != 0 || stderr != "" {
-		t.Fatalf("invite status -- %s = (%d, %q, %q)", approveSecret, code, out, stderr)
-	}
-	var st struct {
+	st := mustRunSSHJSON[struct {
 		Secret string    `json:"secret"`
 		Kind   pair.Kind `json:"kind"`
 		State  string    `json:"state"`
-	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &st); err != nil {
-		t.Fatalf("unmarshal status json: %v (%q)", err, out)
-	}
+	}](t, c, "invite status --json -- "+approveSecret)
 	if st.Secret != approveSecret || st.Kind != pair.KindDevice || st.State != pair.StateWaiting {
 		t.Fatalf("status json = %+v", st)
 	}
 
-	joinKey := testKey(t)
-	pending := make(chan struct{})
-	claimDone := make(chan error, 1)
-	go func() {
-		_, _, err := s.Pair.Claim(context.Background(), approveSecret, pair.Claim{
-			Kind:        pair.KindDevice,
-			Key:         joinKey,
-			Fingerprint: "SHA256:dashfp",
-			Label:       "dash-phone",
-		}, func(string) { close(pending) })
-		claimDone <- err
-	}()
-	<-pending
-
-	out, stderr, code = runSSH(t, c, "invite approve --json -- "+approveSecret)
-	if code != 0 || stderr != "" || !strings.Contains(out, `"name":"dash-phone"`) {
-		t.Fatalf("invite approve -- %s = (%d, %q, %q)", approveSecret, code, out, stderr)
+	claimDone := startClaimAsync(t, s, approveSecret, pair.Claim{
+		Kind: pair.KindDevice, Key: testKey(t), Fingerprint: "SHA256:dashfp", Label: "dash-phone",
+	})
+	if out := mustRunSSH(t, c, "invite approve --json -- "+approveSecret); !strings.Contains(out, `"name":"dash-phone"`) {
+		t.Fatalf("invite approve -- = %q", out)
 	}
 	if err := <-claimDone; err != nil {
 		t.Fatalf("claim err = %v", err)
 	}
 
-	// 2) Deny with a dash-leading secret via `--`.
 	denySecret := "-dashDeny0123456789abc"
 	seedDeviceLink(denySecret)
-	out, stderr, code = runSSH(t, c, "invite deny --json -- "+denySecret)
-	if code != 0 || stderr != "" || !strings.Contains(out, `"state":"denied"`) {
-		t.Fatalf("invite deny -- %s = (%d, %q, %q)", denySecret, code, out, stderr)
+	if out := mustRunSSH(t, c, "invite deny --json -- "+denySecret); !strings.Contains(out, `"state":"denied"`) {
+		t.Fatalf("invite deny -- = %q", out)
 	}
 
-	// 3) Cancel with a dash-leading secret via `--`.
 	cancelSecret := "-dashCancel0123456789a"
 	seedDeviceLink(cancelSecret)
-	out, stderr, code = runSSH(t, c, "invite cancel --json -- "+cancelSecret)
-	if code != 0 || stderr != "" || !strings.Contains(out, `"state":"canceled"`) {
-		t.Fatalf("invite cancel -- %s = (%d, %q, %q)", cancelSecret, code, out, stderr)
+	if out := mustRunSSH(t, c, "invite cancel --json -- "+cancelSecret); !strings.Contains(out, `"state":"canceled"`) {
+		t.Fatalf("invite cancel -- = %q", out)
 	}
 }
 
-func TestHelpAndSubcommandHelp(t *testing.T) {
+func TestHelpAndNodeDispatch(t *testing.T) {
 	t.Parallel()
 	s, addr := startSSHTestServer(t)
 
 	signer, key := mintSigner(t)
-	if _, err := s.Mesh.Store.CreateRoom(key); err != nil {
-		t.Fatal(err)
-	}
-	c := dialSSH(t, addr, signer)
+	mustCreateRoom(t, s, key)
+	unknownSigner, _ := mintSigner(t)
+	c, cu := dialSSH(t, addr, signer), dialSSH(t, addr, unknownSigner)
 
-	out, stderr, code := runSSH(t, c, "help")
-	if code != 0 || stderr != "" {
-		t.Fatalf("help = (%d, %q, %q)", code, out, stderr)
-	}
-	for _, want := range []string{"ssh tunn.sh room", "ssh tunn.sh node", "ssh tunn.sh device", "ssh tunn.sh invite", "info [--json] [--watch]"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("help missing %q:\n%s", want, out)
-		}
-	}
+	out := mustRunSSH(t, c, "help")
+	assertContainsAll(t, "help", out, "ssh tunn.sh room", "ssh tunn.sh node", "ssh tunn.sh device", "ssh tunn.sh invite", "info [--json] [--watch]")
 	if strings.Contains(out, "node <set|rm>") {
 		t.Errorf("help still contains removed node <set|rm>:\n%s", out)
 	}
 
-	// Every management command and subcommand's --help exits 0.
 	for _, cmd := range []string{
-		"room --help",
-		"room create --help",
-		"room close --help",
-		"node --help",
-		"node add --help",
-		"node edit --help",
-		"node revoke --help",
-		"device --help",
-		"device add --help",
-		"device edit --help",
-		"device revoke --help",
-		"invite --help",
-		"invite create --help",
-		"invite status --help",
-		"invite approve --help",
-		"invite deny --help",
-		"invite cancel --help",
+		"room --help", "room create --help", "room close --help",
+		"node", "node help", "node -h", "node --help",
+		"device --help", "device add --help", "device edit --help", "device revoke --help",
+		"invite --help", "invite create --help", "invite status --help", "invite approve --help", "invite deny --help", "invite cancel --help",
 	} {
-		out, stderr, code := runSSH(t, c, cmd)
-		if code != 0 || stderr != "" || out == "" {
-			t.Errorf("%q = (%d, %q, %q); want exit 0 with help on stdout", cmd, code, out, stderr)
+		if out := mustRunSSH(t, c, cmd); out == "" {
+			t.Errorf("%q returned empty stdout", cmd)
 		}
+	}
+
+	// Node subcommand help works for both room members and unknown keys.
+	for name, cl := range map[string]*gossh.Client{"device": c, "unknown": cu} {
+		for _, tc := range []struct {
+			cmd  string
+			want []string
+		}{
+			{"node add --help", []string{"node add", "--key", "--name", "--restricted", "--json"}},
+			{"node add -h", []string{"node add"}},
+			{"node edit --help", []string{"node edit <name>", "--name", "--restricted", "device entry"}},
+			{"node edit box1 -h", []string{"node edit <name>"}},
+			{"node revoke --help", []string{"node revoke <name>", "--json"}},
+			{"node revoke box1 -h", []string{"node revoke <name>"}},
+		} {
+			assertContainsAll(t, name+" "+tc.cmd, mustRunSSH(t, cl, tc.cmd), tc.want...)
+		}
+	}
+
+	for _, cmd := range []string{"node set box1 --note hi", "node rm box1", "node bogus"} {
+		if out, stderr, code := runSSH(t, c, cmd); code != 2 || out != "" || !strings.Contains(stderr, "unknown node subcommand") || !strings.Contains(stderr, "node <command>") {
+			t.Errorf("%q = (%d, %q, %q); want exit 2 with usage", cmd, code, out, stderr)
+		}
+	}
+}
+
+func TestNodeAddEditRevokeAndAuthGates(t *testing.T) {
+	t.Parallel()
+	s, addr := startSSHTestServer(t)
+	sshSigner, sshKey := mintSigner(t)
+	room := mustCreateRoom(t, s, sshKey)
+	c := dialSSH(t, addr, sshSigner)
+
+	mustNode := func(name string) store.Node {
+		t.Helper()
+		r, ok, err := s.Mesh.Store.Room(room.ID)
+		if err != nil || !ok {
+			t.Fatalf("Room = (%v, %v)", ok, err)
+		}
+		nd, ok := r.Node(name)
+		if !ok {
+			t.Fatalf("node %q not found", name)
+		}
+		return nd
+	}
+
+	k1 := testKey(t)
+	added := mustRunSSHJSON[nodeJSON](t, c, "node add --key "+k1+" --name gpu1 --restricted --json")
+	if added.Name != "gpu1" || !added.Restricted || added.Fingerprint == "" || !mustNode("gpu1").Restricted {
+		t.Fatalf("node add = %+v", added)
+	}
+
+	k2 := testKey(t)
+	out, stderr, code := runSSHInput(t, c, "node add --name stdinbox --json", strings.NewReader(k2+" extra-comment\nsecond-line-ignored\n"))
+	if code != 0 || stderr != "" {
+		t.Fatalf("node add stdin = (%d, %q, %q)", code, out, stderr)
+	}
+	var added2 nodeJSON
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &added2); err != nil || added2.Name != "stdinbox" || added2.Restricted {
+		t.Fatalf("stdin node = (%+v, %v)", added2, err)
+	}
+
+	edited := mustRunSSHJSON[nodeJSON](t, c, "node edit gpu1 --name gpu2 --restricted=false --json")
+	if edited.Name != "gpu2" || edited.Restricted {
+		t.Fatalf("node edit = %+v", edited)
+	}
+	mustRunSSH(t, c, "node edit gpu2 --restricted=true")
+	if !mustNode("gpu2").Restricted {
+		t.Fatalf("gpu2 not re-restricted")
+	}
+
+	// Dual-key rename updates both node and device; node revoke preserves device.
+	dualKey := testKey(t)
+	mustAddDevice(t, s, room.ID, dualKey, "dual")
+	mustAddNode(t, s, room.ID, dualKey, "dual")
+	if out := mustRunSSH(t, c, "node edit dual --name dual2"); out != "renamed dual -> dual2\n" {
+		t.Fatalf("dual rename = %q", out)
+	}
+	r, _, _ := s.Mesh.Store.Room(room.ID)
+	if nd, ok := r.Node("dual2"); !ok || nd.Key != dualKey {
+		t.Fatalf("dual node after rename = (%+v, %v)", nd, ok)
+	}
+	if dev, ok := r.Device("dual2"); !ok || dev.Key != dualKey {
+		t.Fatalf("dual device after rename = (%+v, %v)", dev, ok)
+	}
+	rev := mustRunSSHJSON[struct {
+		Name    string `json:"name"`
+		Revoked bool   `json:"revoked"`
+	}](t, c, "node revoke dual2 --json")
+	if rev.Name != "dual2" || !rev.Revoked {
+		t.Fatalf("revoke json = %+v", rev)
+	}
+	r, _, _ = s.Mesh.Store.Room(room.ID)
+	if _, ok := r.Node("dual2"); ok {
+		t.Fatal("dual2 node still present after revoke")
+	}
+	if _, ok := r.DeviceByKey(dualKey); !ok {
+		t.Fatal("dual2 device lost after node revoke")
+	}
+
+	// Revoking an online node disconnects it without --force.
+	connectFakeNode(t, s, k1)
+	waitFor(t, "gpu2 online", func() bool { return len(s.Mesh.Online(room.ID)) == 1 })
+	if out := mustRunSSH(t, c, "node revoke gpu2"); out != "revoked node gpu2\n" {
+		t.Fatalf("revoke online gpu2 = %q", out)
+	}
+	waitFor(t, "gpu2 disconnected", func() bool { return len(s.Mesh.Online(room.ID)) == 0 })
+
+	// Usage / flag errors (exit 2) and business errors (exit 1).
+	mustAddNode(t, s, room.ID, testKey(t), "box1")
+	mustAddNode(t, s, room.ID, testKey(t), "box2")
+	for _, tc := range []struct {
+		cmd        string
+		wantCode   int
+		wantStderr string
+	}{
+		{"node add --bogus", 2, "unknown flag --bogus"},
+		{"node add --note hi", 2, "unknown flag --note"},
+		{"node add --key", 2, "--key requires a value"},
+		{"node edit", 2, "missing node name"},
+		{"node edit box1", 2, "at least one of --name or --restricted is required"},
+		{"node edit box1 --note hi", 2, "unknown flag --note"},
+		{"node edit box1 --restricted=maybe", 2, "boolean"},
+		{"node edit box1 --bogus", 2, "unknown flag --bogus"},
+		{"node revoke", 2, "missing node name"},
+		{"node revoke box1 --force", 2, "unknown flag --force"},
+		{"node revoke box1 -f", 2, "unknown flag -f"},
+		{"node revoke box1 extra", 2, `unexpected argument "extra"`},
+		{"node edit nope --restricted=true", 1, store.ErrNoMember.Error()},
+		{"node edit box1 --name box2", 1, store.ErrNameTaken.Error()},
+		{"node edit box1 --name BAD_NAME", 1, store.ErrBadName.Error()},
+		{"node revoke ghost", 1, store.ErrNoMember.Error()},
+	} {
+		if out, stderr, code := runSSH(t, c, tc.cmd); code != tc.wantCode || out != "" || !strings.Contains(stderr, tc.wantStderr) {
+			t.Errorf("%q = (%d, %q, %q); want exit %d containing %q", tc.cmd, code, out, stderr, tc.wantCode, tc.wantStderr)
+		}
+	}
+
+	// Auth gates: node-only and unknown key -> exit 1.
+	nodeSigner, nodeKey := mintSigner(t)
+	mustAddNode(t, s, room.ID, nodeKey, "gpu")
+	unknownSigner, _ := mintSigner(t)
+	for _, tc := range []struct {
+		name       string
+		cl         *gossh.Client
+		wantStderr string
+	}{
+		{"node-only", dialSSH(t, addr, nodeSigner), "not a device"},
+		{"unknown", dialSSH(t, addr, unknownSigner), "not in a room"},
+	} {
+		for _, cmd := range []string{"node add --key " + testKey(t) + " --name x", "node edit gpu --restricted=true", "node revoke gpu"} {
+			if out, stderr, code := runSSH(t, tc.cl, cmd); code != 1 || out != "" || !strings.Contains(stderr, tc.wantStderr) {
+				t.Errorf("%s %q = (%d, %q, %q); want exit 1 containing %q", tc.name, cmd, code, out, stderr, tc.wantStderr)
+			}
+		}
+	}
+}
+
+func TestAtomicSSHMutationsSingleRev(t *testing.T) {
+	t.Parallel()
+	s, addr := startSSHTestServer(t)
+	adminSigner, _ := mintSigner(t)
+	c := dialSSH(t, addr, adminSigner)
+
+	created := mustRunSSHJSON[struct {
+		Room string `json:"room"`
+		Self string `json:"self"`
+		Rev  uint64 `json:"rev"`
+	}](t, c, "room create --name my-laptop --json")
+	if created.Self != "my-laptop" || created.Rev != 1 {
+		t.Fatalf("room create = %+v", created)
+	}
+
+	mustRunSSH(t, c, "node add --key "+testKey(t)+" --name box1 --restricted --json")
+	room, ok, err := s.Mesh.Store.Room(created.Room)
+	if err != nil || !ok || room.Rev != 2 {
+		t.Fatalf("Rev after node add = (%d, ok=%v, err=%v), want 2", room.Rev, ok, err)
+	}
+	if nd, exists := room.Node("box1"); !exists || !nd.Restricted {
+		t.Fatalf("added node = (%+v, %v)", nd, exists)
+	}
+
+	mustRunSSH(t, c, "node edit box1 --name box2 --restricted=false --json")
+	room, _, _ = s.Mesh.Store.Room(created.Room)
+	if nd, exists := room.Node("box2"); room.Rev != 3 || !exists || nd.Restricted {
+		t.Fatalf("after combined node edit: rev=%d nd=(%+v, %v)", room.Rev, nd, exists)
+	}
+
+	// True no-op node edit must not bump Rev.
+	mustRunSSH(t, c, "node edit box2 --name box2 --restricted=false --json")
+	room, _, _ = s.Mesh.Store.Room(created.Room)
+	if room.Rev != 3 {
+		t.Fatalf("Rev after no-op node edit = %d, want 3", room.Rev)
+	}
+}
+
+// ── TUI Entry Gate, PairLink & Invite Error Copy ───────────────────────────
+
+func TestTUIEntryGateAndShellDirectly(t *testing.T) {
+	t.Parallel()
+	s, addr := startSSHTestServer(t)
+
+	sshSigner, sshKey := mintSigner(t)
+	room := mustCreateRoom(t, s, sshKey)
+	bothSigner, bothKey := mintSigner(t)
+	mustAddDevice(t, s, room.ID, bothKey, "laptop")
+	mustAddNode(t, s, room.ID, bothKey, "laptop")
+	enrolledSigner, enrolledKey := mintSigner(t)
+	mustEnrollDevice(t, s, room.ID, enrolledKey, "iphone")
+	nodeSigner, nodeKey := mintSigner(t)
+	mustAddNode(t, s, room.ID, nodeKey, "gpu")
+
+	for _, c := range []struct {
+		name   string
+		signer gossh.Signer
+		open   bool
+	}{
+		{"creator device", sshSigner, true},
+		{"enrolled device", enrolledSigner, true},
+		{"device+node", bothSigner, true},
+		{"node-only", nodeSigner, false},
+	} {
+		out, stderr, code := openTUIShell(t, addr, c.signer)
+		if c.open && (code != 0 || !strings.Contains(out, "tunn.sh")) {
+			t.Errorf("%s TUI = (%d, %q, %q); want TUI", c.name, code, out, stderr)
+		}
+		if !c.open && (code != 1 || out != "" || !strings.Contains(stderr, "not a device")) {
+			t.Errorf("%s TUI = (%d, %q, %q); want exit 1 refusal", c.name, code, out, stderr)
+		}
+	}
+	if out, stderr, code := openTUIShellWithPTY(t, addr, nodeSigner); code != 1 || out != "" || !strings.Contains(stderr, "not a device") {
+		t.Errorf("node-only PTY TUI = (%d, %q, %q)", code, out, stderr)
+	}
+
+	// Direct shell() call accepts enrolled device and rejects node-only (both PTY and non-PTY).
+	sess := &testSSHSession{pk: enrolledSigner.PublicKey()}
+	s.shell(sess)
+	if sess.exitCode != 0 || !strings.Contains(sess.out.String(), "tunn.sh") {
+		t.Errorf("shell(enrolled) = (code=%d, out=%q, err=%q)", sess.exitCode, sess.out.String(), sess.err.String())
+	}
+	for _, isPty := range []bool{false, true} {
+		ns := &testSSHSession{pk: nodeSigner.PublicKey(), pty: isPty}
+		s.shell(ns)
+		if ns.exitCode != 1 || ns.out.Len() != 0 || !strings.Contains(ns.err.String(), "not a device") {
+			t.Errorf("shell(node-only, pty=%v) = (code=%d, out=%q, err=%q)", isPty, ns.exitCode, ns.out.String(), ns.err.String())
+		}
+	}
+}
+
+func TestPairLinkAndInviteErrorCopy(t *testing.T) {
+	t.Parallel()
+
+	s := newSSHTestServer(t, Config{})
+	if got := s.PairLink("s3cret"); got != "https://app.tunn.sh/#t=s3cret" || strings.Contains(got, "/pair#") || strings.Contains(got, "relay=") {
+		t.Fatalf("default PairLink = %q", got)
+	}
+	sRelay := newSSHTestServer(t, Config{RelayURL: "wss://relay.example"})
+	if got := sRelay.PairLink("s3cret"); !strings.HasPrefix(got, "https://app.tunn.sh/#") || !strings.Contains(got, "relay=wss%3A%2F%2Frelay.example") {
+		t.Fatalf("non-default PairLink = %q", got)
+	}
+
+	key := testKey(t)
+	room := mustCreateRoom(t, s, key)
+	if got := s.inviteRoomID(store.ErrKeyTaken, key); got != room.ID {
+		t.Fatalf("inviteRoomID(ErrKeyTaken) = %q, want %q", got, room.ID)
+	}
+	if reason := inviteReason(store.ErrKeyTaken, room.ID); !strings.Contains(reason, "room "+room.ID) || !strings.Contains(reason, "to release the key") {
+		t.Fatalf("inviteReason = %q", reason)
+	}
+	if got := s.inviteRoomID(pair.ErrDenied, key); got != "" {
+		t.Fatalf("inviteRoomID(ErrDenied) = %q, want empty", got)
+	}
+	if _, err := s.Mesh.Store.CloseRoom(room.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.inviteRoomID(store.ErrKeyTaken, key); got != "" {
+		t.Fatalf("inviteRoomID after CloseRoom = %q, want empty", got)
+	}
+	if got := s.inviteRoomID(store.ErrKeyTaken, testKey(t)); got != "" {
+		t.Fatalf("inviteRoomID(unknown) = %q, want empty", got)
+	}
+	if got := inviteReason(store.ErrKeyTaken, ""); got != "this machine's key already belongs to another room" {
+		t.Fatalf("inviteReason fallback = %q", got)
+	}
+}
+
+// ── Paired Device Commands & direct-tcpip Revocation ───────────────────────
+
+type deviceServer struct {
+	s      *Server
+	addr   string
+	room   string
+	device gossh.Signer
+}
+
+func newDeviceServer(t *testing.T) *deviceServer {
+	t.Helper()
+	s, addr := startSSHTestServer(t)
+	room := mustCreateRoom(t, s, testKey(t))
+	gpu := testKey(t)
+	mustAddNode(t, s, room.ID, gpu, "gpu")
+	echoNode(connectFakeNode(t, s, gpu))
+	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room.ID)) == 1 })
+
+	signer, _ := mintSigner(t)
+	d := &deviceServer{s: s, addr: addr, room: room.ID, device: signer}
+	d.pair(t)
+	return d
+}
+
+func (d *deviceServer) pair(t *testing.T) {
+	t.Helper()
+	mustEnrollDevice(t, d.s, d.room, string(gossh.MarshalAuthorizedKey(d.device.PublicKey())), "app-ios")
+}
+
+// echoNode serves a fake node's tunnel: every ssh stream is echoed back.
+func echoNode(sess *yamux.Session) {
+	go func() {
+		for {
+			st, err := sess.AcceptStream()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer st.Close()
+				if h, err := proto.ReadStreamHeader(st); err != nil || h.Kind != proto.StreamSSH {
+					return
+				}
+				_, _ = io.Copy(st, st)
+			}()
+		}
+	}()
+}
+
+func (d *deviceServer) client(t *testing.T) *gossh.Client {
+	t.Helper()
+	return dialSSH(t, d.addr, d.device)
+}
+
+func (d *deviceServer) run(t *testing.T, c *gossh.Client, cmd string) (string, string, int) {
+	t.Helper()
+	return runSSH(t, c, cmd)
+}
+
+func TestDeviceCommands(t *testing.T) {
+	t.Parallel()
+	d := newDeviceServer(t)
+	c := d.client(t)
+
+	out := mustRunSSH(t, c, "info --json")
+	info, _ := decodeInfoByName(t, []byte(strings.TrimSpace(out)))
+	if info.Room != d.room || len(info.Nodes) != 1 || info.Nodes[0].Name != "gpu" || info.Nodes[0].Status != nodeStatusOnline {
+		t.Fatalf("info --json = %+v", info)
+	}
+	if out, _, code := d.run(t, c, "help"); code != 0 || !strings.Contains(out, "tunn.sh") {
+		t.Fatalf("help = (%d, %q)", code, out)
+	}
+	if _, stderr, code := d.run(t, c, "diag"); code != 2 {
+		t.Errorf("diag with no args = (%d, %q), want 2", code, stderr)
+	}
+	if _, stderr, code := d.run(t, c, "signal"); code != 0 {
+		t.Errorf("signal EOF = (%d, %q), want 0", code, stderr)
+	}
+
+	var reqBuf bytes.Buffer
+	if err := proto.WriteSignalReq(&reqBuf, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "gpu"}); err != nil {
+		t.Fatal(err)
+	}
+	sigOut, sigErr, sigCode := runSSHInput(t, c, "signal", &reqBuf)
+	if sigCode != 0 {
+		t.Fatalf("signal resolve = (%d, stderr=%q)", sigCode, sigErr)
+	}
+	var resp proto.SignalResp
+	if err := proto.ReadSignalResp(strings.NewReader(sigOut), &resp); err != nil || !resp.OK || !strings.Contains(string(resp.Payload), `"gpu"`) {
+		t.Fatalf("signal resolve resp = (%+v, %v)", resp, err)
+	}
+
+	if out, stderr, code := d.run(t, c, ""); code != 0 || !strings.Contains(out, "tunn.sh") {
+		t.Errorf("enrolled device TUI = (%d, %q, %q)", code, out, stderr)
+	}
+	if out := mustRunSSH(t, c, "node edit gpu --restricted=true"); out != "updated gpu\n" {
+		t.Errorf("enrolled device node edit = %q", out)
+	}
+}
+
+func directTCPIP(t *testing.T, c *gossh.Client, name string) net.Conn {
+	t.Helper()
+	conn, err := c.Dial("tcp", name+":22")
+	if err != nil {
+		t.Fatalf("direct-tcpip %s: %v", name, err)
+	}
+	if _, err := conn.Write([]byte("ping\n")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 5)
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != "ping\n" {
+		t.Fatalf("echo through direct-tcpip: %q, %v", buf, err)
+	}
+	return conn
+}
+
+func ended(conn net.Conn) bool {
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, err := io.ReadAll(conn)
+	return err == nil
+}
+
+func TestDeviceDirectTCPIP(t *testing.T) {
+	t.Parallel()
+	d := newDeviceServer(t)
+	c := d.client(t)
+
+	if _, err := c.Dial("tcp", "nope:22"); err == nil {
+		t.Fatal("direct-tcpip to unknown node opened")
+	}
+
+	conn := directTCPIP(t, c, "gpu")
+	// Unrelated room change leaves device session alive.
+	if _, err := d.s.Mesh.SetNodeRestricted(d.room, "gpu", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write([]byte("more\n")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 5)
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != "more\n" {
+		t.Fatalf("device session did not survive unrelated room change: %q, %v", buf, err)
+	}
+	if err := d.s.Mesh.RemoveDevice(d.room, "app-ios"); err != nil {
+		t.Fatal(err)
+	}
+	if !ended(conn) {
+		t.Fatal("revoked device direct-tcpip session outlived revocation")
+	}
+	if _, err := c.Dial("tcp", "gpu:22"); err == nil {
+		t.Fatal("revoked device opened direct-tcpip")
+	}
+
+	d.pair(t)
+	conn = directTCPIP(t, c, "gpu")
+	if err := d.s.Mesh.CloseRoom(d.room); err != nil {
+		t.Fatal(err)
+	}
+	if !ended(conn) {
+		t.Fatal("device direct-tcpip session outlived room close")
 	}
 }
