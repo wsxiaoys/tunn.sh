@@ -59,7 +59,7 @@ extension ExitNetworkSocksLifecycle on ExitNetworkCoordinator {
     }
     final room = _roomController;
     if (room == null) return null;
-    final keyPem = room.identity?.privateKeyPem ?? '';
+    final keyPem = room.identity?.libtunnKeySpec ?? '';
     if (keyPem.trim().isEmpty) {
       return null;
     }
@@ -99,7 +99,7 @@ extension ExitNetworkSocksLifecycle on ExitNetworkCoordinator {
   TunnSocksEndpoint _startOwnedSocksProxy(BrowserSocksProxy proxy) {
     final room = _roomController;
     final target = _currentRoomTarget();
-    final keyPem = room?.identity?.privateKeyPem ?? '';
+    final keyPem = room?.identity?.libtunnKeySpec ?? '';
     final nodes = _currentSocksNodes();
     final endpoint = proxy.start(
       relay: target?.relayAddress ?? '',

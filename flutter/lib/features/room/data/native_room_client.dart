@@ -53,7 +53,7 @@ class NativeRoomClient implements RoomClient {
         : _relayHostKey;
     final raw = await _invoke(
       relay: relay.endpoint,
-      keyPem: identity.privateKeyPem,
+      keyPem: identity.libtunnKeySpec,
       relayHostKey: effectiveHostKey,
     );
     if (raw == null) {

@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/domain/hardware_key_info.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/core/ssh/ssh_client_factory.dart';
@@ -14,14 +15,19 @@ import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 class DartSshSftpRepository implements SftpRepository {
   const DartSshSftpRepository({
     this.resolveBastionHost,
+    this.hardwareKeyService,
     SshClientFactory? clientFactory,
   }) : _injectedClientFactory = clientFactory;
 
   final BastionHostResolver? resolveBastionHost;
+  final HardwareKeyService? hardwareKeyService;
   final SshClientFactory? _injectedClientFactory;
   SshClientFactory get _clientFactory =>
       _injectedClientFactory ??
-      SshClientFactory(resolveBastionHost: resolveBastionHost);
+      SshClientFactory(
+        resolveBastionHost: resolveBastionHost,
+        hardwareKeyService: hardwareKeyService,
+      );
 
   @override
   Future<SftpSession> connect(RoomTarget host) async {

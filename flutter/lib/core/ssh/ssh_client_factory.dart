@@ -6,8 +6,10 @@ import 'package:crypto/crypto.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
 import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/domain/hardware_key_info.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
+import 'package:tunn_app/core/platform/pigeon_hardware_key_service.dart';
 import 'package:tunn_app/core/ssh/bastion_ssh_socket.dart';
 import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
 import 'package:tunn_app/core/ssh/tcp_ssh_socket.dart';
@@ -28,6 +30,7 @@ class SshClientFactory {
   SshClientFactory({
     this.resolveBastionHost,
     TunnDial? tunnDial,
+    this.hardwareKeyService,
     @visibleForTesting TcpSshSocketConnector? tcpConnect,
     @visibleForTesting void Function(String message)? log,
   }) : _tunnDial = tunnDial ?? defaultTunnDial(),
@@ -36,8 +39,12 @@ class SshClientFactory {
 
   final BastionHostResolver? resolveBastionHost;
   final TunnDial? _tunnDial;
+  final HardwareKeyService? hardwareKeyService;
   final TcpSshSocketConnector _tcpConnect;
   final void Function(String message) _log;
+
+  HardwareKeyService get _resolvedHardwareKeyService =>
+      hardwareKeyService ?? defaultHardwareKeyService();
 
   Future<SSHClient> connect(RoomTarget host) async {
     SSHSocket? socket;
@@ -93,14 +100,14 @@ class SshClientFactory {
       relayHostKey: relay.hostKey,
       room: host.roomId.trim().isNotEmpty ? host.roomId : relay.roomId,
     );
-    final key = host.privateKey.trim();
-    if (target == null || key.isEmpty) {
+    final keySpec = host.libtunnKeySpec;
+    if (target == null || keySpec.isEmpty) {
       return null;
     }
     try {
       return await dial.connect(
         target,
-        keyPem: key,
+        keyPem: keySpec,
         timeout: Duration(seconds: host.connectionTimeoutSeconds),
       );
     } catch (error, stackTrace) {
@@ -188,16 +195,48 @@ class SshClientFactory {
     }
   }
 
+  @visibleForTesting
+  List<SSHKeyPair>? identitiesForTesting(RoomTarget host) =>
+      _identitiesFor(host);
+
   List<SSHKeyPair>? _identitiesFor(RoomTarget host) {
+    if (host.isHardwareKey) {
+      return <SSHKeyPair>[_hardwareKeyPairFor(host)];
+    }
     final key = host.privateKey.trim();
     if (key.isEmpty) {
       return null;
     }
     try {
-      return SSHKeyPair.fromPem(key, host.passphrase.isEmpty ? null : host.passphrase);
+      return SSHKeyPair.fromPem(
+        key,
+        host.passphrase.isEmpty ? null : host.passphrase,
+      );
     } catch (error) {
       throw AppFailure('Private key could not be loaded.', error);
     }
+  }
+
+  SSHCallbackKeyPair _hardwareKeyPairFor(RoomTarget host) {
+    final uncompressedPub = parseP256OpenSshPublicKeyUncompressed(
+      host.hardwarePublicKeyOpenSsh,
+    );
+    if (uncompressedPub == null) {
+      throw const AppFailure('Hardware public key could not be loaded.');
+    }
+    final keyId = host.hardwareKeyId.trim();
+    final signerService = _resolvedHardwareKeyService;
+    final publicKey = _HardwareEcdsaP256PublicKey(uncompressedPub);
+    return SSHCallbackKeyPair(
+      name: 'ecdsa-sha2-nistp256',
+      type: 'ecdsa-sha2-nistp256',
+      publicKey: publicKey,
+      signer: (Uint8List data) async {
+        final derSig = await signerService.signHardwareKey(keyId, data);
+        final parsed = parseEcdsaP256SignatureDer(derSig);
+        return _HardwareEcdsaP256Signature(parsed.r, parsed.s);
+      },
+    );
   }
 }
 
@@ -291,4 +330,23 @@ bool _isHostKeyVerificationError(Object error) {
       lower.contains('knownhosts: key mismatch') ||
       lower.contains('host key verification failed') ||
       lower.contains('hostkey verification failed');
+}
+
+class _HardwareEcdsaP256PublicKey implements SSHHostKey {
+  _HardwareEcdsaP256PublicKey(this.uncompressedPub65);
+
+  final Uint8List uncompressedPub65;
+
+  @override
+  Uint8List encode() => encodeSshEcdsaP256PublicKeyBlob(uncompressedPub65);
+}
+
+class _HardwareEcdsaP256Signature implements SSHSignature {
+  _HardwareEcdsaP256Signature(this.r, this.s);
+
+  final BigInt r;
+  final BigInt s;
+
+  @override
+  Uint8List encode() => encodeSshEcdsaP256SignatureBlob(r, s);
 }
