@@ -1326,7 +1326,13 @@ func TestPeerRelayNotBannedDuringMinDwell(t *testing.T) {
 
 	t.Run("upgradeLoopFrom_after_carryover_peer_relay_waits_out_MinDwell_without_banning_faster_relay", func(t *testing.T) {
 		t.Parallel()
-		cl, mgr := loopbackResumeClientDelayed(t, 45*time.Millisecond)
+		// Give the initial central relay (~360ms) and carryover peer relay r-init
+		// (~240ms) ample separation both from each other (for carryover gain) and
+		// from loopback r-fast (for lateral peer-relay gain under loaded Windows
+		// CI runners where loopback QUIC RTT can briefly spike >100ms), while
+		// keeping r-init comfortably below DirectDegradeHardRTT (500ms) so
+		// MinDwell remains enforced.
+		cl, mgr := loopbackResumeClientDelayed(t, 180*time.Millisecond)
 		fastNode := startTestNode(t, testHostKey(t), "tok-pr-fast", func(c net.Conn) {
 			_ = mgr.Serve(softClose{c})
 		})
@@ -1335,7 +1341,13 @@ func TestPeerRelayNotBannedDuringMinDwell(t *testing.T) {
 			mu         sync.Mutex
 			probeCalls atomic.Int32
 			excludes   [][]string
+			logBuf     bufWriter
 		)
+		t.Cleanup(func() {
+			if t.Failed() {
+				t.Logf("dial debug log:\n%s", logBuf.String())
+			}
+		})
 		tr := &stubRelayTransport{
 			RelayStreamFn: func(_ context.Context, req link.RelayReq, onOffer func(link.RelayOffer) bool) (link.RelayResp, error) {
 				probeCalls.Add(1)
@@ -1350,11 +1362,14 @@ func TestPeerRelayNotBannedDuringMinDwell(t *testing.T) {
 		clock := newFakeClock(time.Unix(1_700_000_000, 0))
 		r := newPeerRelayRunner(t, Config{
 			Target:             "x",
+			LANDialTimeout:     3 * time.Second,
 			UpgradeDelay:       2 * time.Second,
-			UpgradeWindow:      2 * time.Second,
+			UpgradeWindow:      5 * time.Second,
 			UpgradeCooldown:    30 * time.Second,
 			UpgradeBackoff:     []time.Duration{30 * time.Second},
 			CarryoverSwapDelay: 1500 * time.Millisecond,
+			Log:                &logBuf,
+			Debug:              true,
 			learnPeer:          func(context.Context) (peer, error) { return peer{}, nil },
 		}, tr)
 		r.now = clock.Now
@@ -1362,22 +1377,22 @@ func TestPeerRelayNotBannedDuringMinDwell(t *testing.T) {
 		r.setPathTier(pathRelay)
 		r.setRouteKind("relay")
 
-		// Wire an initial peer-relay carryover winner (r-init, ~90ms RTT).
+		// Wire an initial peer-relay carryover winner (r-init, ~240ms RTT).
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		initConn, initSrv := net.Pipe()
 		go func() {
-			_ = mgr.Serve(&slowConn{Conn: initSrv, d: 45 * time.Millisecond})
+			_ = mgr.Serve(&slowConn{Conn: initSrv, d: 120 * time.Millisecond})
 		}()
 		carry := make(chan *winner, 1)
-		carry <- &winner{kind: "peer-relay", relayName: "r-init", rw: pipeDuplexResume{initConn}, rtt: 90 * time.Millisecond}
+		carry <- &winner{kind: "peer-relay", relayName: "r-init", rw: pipeDuplexResume{initConn}, rtt: 240 * time.Millisecond}
 
 		done := r.startUpgradeWithCarry(ctx, cl, carry)
 
 		// Carryover swaps to r-init at t=1.5s (setting tierChangedAt = 1.5s).
 		clock.WaitForDuration(t, 1500*time.Millisecond)
 		clock.Advance(1500 * time.Millisecond)
-		eventually(t, 3*time.Second, "carryover swap to r-init", func() bool {
+		eventually(t, 5*time.Second, "carryover swap to r-init", func() bool {
 			return r.currentTier() == pathPeerRelay && r.pathCtrl.activePeerRelayName() == "r-init"
 		})
 		// Close carry at t=2.0s (matching DefaultCarryoverTimeout = 2.0s).
@@ -1399,7 +1414,7 @@ func TestPeerRelayNotBannedDuringMinDwell(t *testing.T) {
 
 		// Once MinDwell expires (t=6.5s), upgradeLoop probes and switches to r-fast.
 		clock.Advance(2500 * time.Millisecond)
-		eventually(t, 3*time.Second, "lateral upgrade to r-fast after MinDwell", func() bool {
+		eventually(t, 6*time.Second, "lateral upgrade to r-fast after MinDwell", func() bool {
 			return r.pathCtrl.activePeerRelayName() == "r-fast"
 		})
 		cancel()
