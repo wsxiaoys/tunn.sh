@@ -9,6 +9,9 @@ import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
+import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
+import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
+import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/push/data/kv_live_activity_preferences.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
@@ -20,6 +23,7 @@ import 'package:tunn_app/features/room/domain/room_watch_source.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 
+import '../support/core_doubles.dart';
 import '../support/push_doubles.dart';
 import '../support/room_doubles.dart';
 import 'app_shell_test_support.dart';
@@ -1190,6 +1194,116 @@ void main() {
       );
     },
   );
+
+  for (final brightness in [Brightness.dark, Brightness.light]) {
+    testWidgets(
+      'nav-web-badge uses neutral colors when unselected, primary colors when selected, hides at zero, and keeps nav-inbox-badge default (${brightness.name})',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final controller = RoomController(
+          InMemoryRoomRepository(paired: true),
+          FakeRoomClient(
+            info: const RoomInfo(
+              room: 'ab12',
+              self: 'dev',
+              nodes: [
+                RoomNode(
+                  name: 'workstation-a',
+                  status: NodeStatus.online,
+                  agents: [
+                    RoomAgent(
+                      tab: 'p-done',
+                      title: 'build-green',
+                      status: AgentStatus(state: AgentState.done),
+                      since: '2026-12-05T11:55:00Z',
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        );
+        addTearDown(controller.dispose);
+
+        final proxy = TunnSocksProxy(FakeSocksBackend());
+        final browserWs = BrowserWorkspaceController(
+          roomController: controller,
+          socksProxy: proxy,
+          storage: BrowserStorageRepository(MemoryKvStore()),
+        );
+        addTearDown(browserWs.dispose);
+
+        final theme = AppTheme.build(
+          brightness: brightness,
+          palette: AppPalette.tunn,
+        );
+        final colorScheme = theme.colorScheme;
+
+        await mountAppShell(
+          tester,
+          roomController: controller,
+          inboxRepository: KvInboxRepository(MemoryKvStore()),
+          browserWorkspace: browserWs,
+          socksProxy: proxy,
+          theme: theme,
+          clock: () => DateTime.utc(2026, 12, 5, 12),
+          frames: 15,
+        );
+
+        final webBadgeFinder = find.byKey(const ValueKey('nav-web-badge'));
+        final inboxBadgeFinder = find.byKey(const ValueKey('nav-inbox-badge'));
+
+        // Hidden when webTabCount == 0.
+        expect(tester.widget<Badge>(webBadgeFinder).isLabelVisible, isFalse);
+
+        // Open 2 web tabs while Inbox is selected (Web unselected).
+        browserWs.newTab(url: 'http://workstation-a.tunn:3000');
+        browserWs.newTab(url: 'http://workstation-a.tunn:8080');
+        await settle(tester);
+
+        final unselectedWebBadge = tester.widget<Badge>(webBadgeFinder);
+        expect(unselectedWebBadge.isLabelVisible, isTrue);
+        expect(
+          find.descendant(of: webBadgeFinder, matching: find.text('2')),
+          findsOneWidget,
+        );
+        expect(
+          unselectedWebBadge.backgroundColor,
+          colorScheme.onSurfaceVariant,
+        );
+        expect(unselectedWebBadge.textColor, colorScheme.surface);
+        expect(unselectedWebBadge.backgroundColor, isNot(colorScheme.error));
+
+        // Inbox badge remains default (Material error/onError alert styling).
+        final inboxBadge = tester.widget<Badge>(inboxBadgeFinder);
+        expect(inboxBadge.isLabelVisible, isTrue);
+        expect(inboxBadge.backgroundColor, isNull);
+        expect(inboxBadge.textColor, isNull);
+
+        // Switch to Web tab -> badge adopts primary / onPrimary theme colors.
+        await tester.tap(find.byKey(const ValueKey('nav-tab-web')));
+        await settle(tester);
+
+        final selectedWebBadge = tester.widget<Badge>(webBadgeFinder);
+        expect(selectedWebBadge.isLabelVisible, isTrue);
+        expect(
+          find.descendant(of: webBadgeFinder, matching: find.text('2')),
+          findsOneWidget,
+        );
+        expect(selectedWebBadge.backgroundColor, colorScheme.primary);
+        expect(selectedWebBadge.textColor, colorScheme.onPrimary);
+        expect(selectedWebBadge.backgroundColor, isNot(colorScheme.error));
+
+        // Inbox badge still keeps default alert styling when unselected.
+        final unselectedInboxBadge = tester.widget<Badge>(inboxBadgeFinder);
+        expect(unselectedInboxBadge.backgroundColor, isNull);
+        expect(unselectedInboxBadge.textColor, isNull);
+      },
+    );
+  }
 }
 
 class _DelayedPinnedNodesRepository implements PinnedNodesRepository {
