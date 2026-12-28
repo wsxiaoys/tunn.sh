@@ -1443,6 +1443,7 @@ final class TunnVpnBridgeTests: XCTestCase {
       store.manager = manager
       store.deferLoad = true
 
+      var deferIpcReplies = true
       var pendingIpcReplies: [(() -> Void)] = []
       manager.fakeSession.ipcHandler = { req, reply in
         let resp: TunnVpnIpcResponse
@@ -1456,7 +1457,11 @@ final class TunnVpnBridgeTests: XCTestCase {
           resp = TunnVpnIpcResponse(ok: true)
         }
         let encoded = try? JSONEncoder().encode(resp)
-        pendingIpcReplies.append {
+        if deferIpcReplies {
+          pendingIpcReplies.append {
+            reply(encoded)
+          }
+        } else {
           reply(encoded)
         }
       }
@@ -1613,53 +1618,83 @@ final class TunnVpnBridgeTests: XCTestCase {
         }
       }
 
-      // Drain all remaining deferred callbacks until quiescent.
-      for _ in 0..<20 {
-        var didWork = false
+      // Switch test doubles to immediate delivery before draining so callbacks
+      // scheduled asynchronously via DispatchQueue.main.async (e.g.
+      // saveToPreferences -> loadFromPreferences, activeSession -> sendIpc) can
+      // never land in a deferred queue after the drain loop exits.
+      store.deferLoad = false
+      manager.deferSave = false
+      manager.deferReload = false
+      manager.fakeSession.deferDisconnectErrorCallback = false
+      deferIpcReplies = false
+
+      // Drain all remaining deferred callbacks and flush DispatchQueue.main
+      // turns until every launched async command has completed.
+      let drainDeadline = Date().addingTimeInterval(10.0)
+      while Date() < drainDeadline {
         while !store.pendingLoadCallbacks.isEmpty {
-          didWork = true
           let cb = store.pendingLoadCallbacks.removeFirst()
           cb(manager, nil)
         }
         while !manager.pendingSaveCallbacks.isEmpty {
-          didWork = true
           let cb = manager.pendingSaveCallbacks.removeFirst()
           cb(nil)
         }
         while !manager.pendingReloadCallbacks.isEmpty {
-          didWork = true
           let cb = manager.pendingReloadCallbacks.removeFirst()
           cb(nil)
         }
         while !pendingIpcReplies.isEmpty {
-          didWork = true
           let reply = pendingIpcReplies.removeFirst()
           reply()
         }
         while !manager.fakeSession.pendingDisconnectErrorCallbacks.isEmpty {
-          didWork = true
           let cb = manager.fakeSession.pendingDisconnectErrorCallbacks.removeFirst()
           cb(nil)
         }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+          DispatchQueue.main.async {
+            cont.resume()
+          }
+        }
         await Task.yield()
-        if !didWork { break }
+        let queuesEmpty =
+          store.pendingLoadCallbacks.isEmpty &&
+          manager.pendingSaveCallbacks.isEmpty &&
+          manager.pendingReloadCallbacks.isEmpty &&
+          pendingIpcReplies.isEmpty &&
+          manager.fakeSession.pendingDisconnectErrorCallbacks.isEmpty
+        if queuesEmpty && completedCount == launchedTasks.count {
+          break
+        }
       }
 
-      // Every launched async command MUST complete (no unresumed continuations / deadlocks).
-      for task in launchedTasks {
-        await task.value
-      }
       XCTAssertEqual(
         completedCount,
         launchedTasks.count,
-        "seed=\(seed) every async call must complete without hanging"
+        "seed=\(seed) every async call must complete without hanging \(trace)"
       )
+      // Every launched async command MUST complete (no unresumed continuations / deadlocks).
+      if completedCount == launchedTasks.count {
+        for task in launchedTasks {
+          await task.value
+        }
+      } else {
+        for task in launchedTasks {
+          task.cancel()
+        }
+      }
 
       // Final disconnect must clear stale exit metadata.
       manager.fakeSession.status = .disconnected
       bridge.handleStatusChange(session: manager.fakeSession, profileInstalled: true)
       while !manager.fakeSession.pendingDisconnectErrorCallbacks.isEmpty {
         manager.fakeSession.pendingDisconnectErrorCallbacks.removeFirst()(nil)
+      }
+      await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+        DispatchQueue.main.async {
+          cont.resume()
+        }
       }
       await Task.yield()
       let finalSnap = bridge.snapshot(status: .disconnected, profileInstalled: true)

@@ -26,10 +26,14 @@ type blockingDialer struct {
 	maxInFlight int
 	lastErr     error
 	started     chan struct{}
+	finished    chan struct{}
 }
 
 func newBlockingDialer() *blockingDialer {
-	return &blockingDialer{started: make(chan struct{}, 8)}
+	return &blockingDialer{
+		started:  make(chan struct{}, 8),
+		finished: make(chan struct{}, 8),
+	}
 }
 
 func (b *blockingDialer) Dial(ctx context.Context, _ string, _ ssh.PublicKey) (*ssh.Client, func(), error) {
@@ -53,6 +57,10 @@ func (b *blockingDialer) Dial(ctx context.Context, _ string, _ ssh.PublicKey) (*
 	b.inFlight--
 	b.lastErr = err
 	b.mu.Unlock()
+	select {
+	case b.finished <- struct{}{}:
+	default:
+	}
 	return nil, nil, err
 }
 
@@ -365,6 +373,12 @@ func TestCloseCancelsNodeDial(t *testing.T) {
 	}
 
 	<-reqDone
+
+	select {
+	case <-bd.finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight node dial did not return after Server.Close")
+	}
 
 	_, _, lastErr := bd.stats()
 	if !errors.Is(lastErr, context.Canceled) {

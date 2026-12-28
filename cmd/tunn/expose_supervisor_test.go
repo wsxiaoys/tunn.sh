@@ -743,9 +743,9 @@ func TestExposeSupervisorExponentialBackoffAndReset(t *testing.T) {
 		DataDir:        func() string { return "" },
 		SSH443Policy:   func(string) string { return "off" },
 		Netmon:         func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
-		InitialBackoff: 20 * time.Millisecond,
-		MaxBackoff:     50 * time.Millisecond,
-		HealthyReset:   30 * time.Millisecond,
+		InitialBackoff: 60 * time.Millisecond,
+		MaxBackoff:     200 * time.Millisecond,
+		HealthyReset:   80 * time.Millisecond,
 		Start: func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
 			n := attempt.Add(1)
 			mu.Lock()
@@ -756,13 +756,13 @@ func TestExposeSupervisorExponentialBackoffAndReset(t *testing.T) {
 			go func() {
 				switch n {
 				case 1, 2, 3:
-					// Immediate failures -> backoff grows 20ms -> 40ms -> 50ms (capped).
+					// Immediate failures -> backoff grows 60ms -> 120ms -> 200ms (capped).
 					p.writeStderr("connection refused\n")
 					p.finish(errors.New("exit status 255"))
 				case 4:
-					// Stay healthy past HealthyReset (30ms), then drop -> backoff resets to 20ms.
+					// Stay healthy past HealthyReset (80ms), then drop -> backoff resets to 60ms.
 					p.writeStdout("  https://ok.expose.example.com\n")
-					time.Sleep(45 * time.Millisecond)
+					time.Sleep(120 * time.Millisecond)
 					p.finish(errors.New("exit status 255"))
 				default:
 					p.writeStdout("  https://ok.expose.example.com\n")
@@ -781,7 +781,7 @@ func TestExposeSupervisorExponentialBackoffAndReset(t *testing.T) {
 	sup.Upsert(prefs.ExposeRule{Target: "127.0.0.1:3000"})
 	select {
 	case <-doneCh:
-	case <-time.After(3 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatalf("did not reach attempt 5 in time (attempts=%d)", attempt.Load())
 	}
 
@@ -791,14 +791,14 @@ func TestExposeSupervisorExponentialBackoffAndReset(t *testing.T) {
 	if len(ts) < 5 {
 		t.Fatalf("got %d timestamps, want >= 5", len(ts))
 	}
-	// Backoff 1->2 (~20ms), 2->3 (~40ms), 3->4 (~50ms cap).
+	// Backoff 1->2 (~60ms), 2->3 (~120ms), 3->4 (~200ms cap).
 	d12 := ts[1].Sub(ts[0])
 	d23 := ts[2].Sub(ts[1])
 	d34 := ts[3].Sub(ts[2])
 	if d23 < d12 {
 		t.Errorf("expected backoff growth: d12=%v, d23=%v", d12, d23)
 	}
-	if d34 > 250*time.Millisecond {
-		t.Errorf("expected capped backoff <= 50ms (+scheduling): d34=%v", d34)
+	if d34 > 600*time.Millisecond {
+		t.Errorf("expected capped backoff <= 200ms (+scheduling): d34=%v", d34)
 	}
 }

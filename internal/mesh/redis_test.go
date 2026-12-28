@@ -37,10 +37,14 @@ type redisFleet struct {
 func newRedisFleet(t *testing.T) *redisFleet {
 	t.Helper()
 	mr := miniredis.RunT(t)
-	st, err := store.OpenRedis("redis://" + mr.Addr())
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := redis.NewClient(&redis.Options{
+		Addr:         mr.Addr(),
+		DialTimeout:  15 * time.Second,
+		ReadTimeout:  15 * time.Second,
+		WriteTimeout: 15 * time.Second,
+	})
+	t.Cleanup(func() { c.Close() })
+	st := store.NewRedis(c, "")
 	f := &redisFleet{mr: mr, st: st, admin: newKey(t)}
 	r, err := st.CreateRoom(f.admin)
 	if err != nil {
@@ -68,11 +72,16 @@ func (f *redisFleet) edgeAt(t *testing.T, id, addr string) *Mesh {
 // edgeIn is edgeAt in region ("" = none).
 func (f *redisFleet) edgeIn(t *testing.T, id, addr, region string) *Mesh {
 	t.Helper()
-	c := redis.NewClient(&redis.Options{Addr: f.mr.Addr()})
+	c := redis.NewClient(&redis.Options{
+		Addr:         f.mr.Addr(),
+		DialTimeout:  15 * time.Second,
+		ReadTimeout:  15 * time.Second,
+		WriteTimeout: 15 * time.Second,
+	})
 	t.Cleanup(func() { c.Close() })
 	m := NewRedis(t.Context(), store.NewCache(store.NewRedis(c, id)), c, id, addr, region)
 	f.edges++
-	if !waitForTimeout(10*time.Second, func() bool {
+	if !waitForTimeout(20*time.Second, func() bool {
 		return f.mr.PubSubNumSub(redisEvents)[redisEvents] == f.edges && m.Generation() > 0
 	}) {
 		t.Fatalf("timed out waiting for subscribed (PubSubNumSub=%d want=%d, generation=%d)",

@@ -223,7 +223,6 @@ func TestProxyAutoReportsTransportAndSplices(t *testing.T) {
 		HandleSSH: func(c net.Conn) {
 			defer c.Close()
 			_, _ = c.Write([]byte("SSH-2.0-spliced\r\n"))
-			_, _ = io.Copy(io.Discard, c)
 		},
 	}).Handler())
 	defer srv.Close()
@@ -239,9 +238,11 @@ func TestProxyAutoReportsTransportAndSplices(t *testing.T) {
 	reportFile := filepath.Join(t.TempDir(), "transport")
 	t.Setenv(TransportReportEnv, reportFile)
 
+	pr, pw := io.Pipe()
+	defer pw.Close()
 	var stdout bytes.Buffer
 	start := time.Now()
-	if err := ProxyAuto(context.Background(), "203.0.113.1:22", wsURL, []string{keyPath}, strings.NewReader(""), &stdout); err != nil {
+	if err := ProxyAuto(context.Background(), "203.0.113.1:22", wsURL, []string{keyPath}, pr, &stdout); err != nil {
 		t.Fatalf("ProxyAuto: %v", err)
 	}
 	if elapsed := time.Since(start); elapsed >= 800*time.Millisecond {

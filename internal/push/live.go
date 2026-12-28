@@ -381,6 +381,10 @@ func (c *LiveCoordinator) releaseStartClaim(fp string) {
 }
 
 func (c *LiveCoordinator) clearUpdateTokenAndReleaseClaim(fp, expectedToken string) {
+	// Release the cross-edge start claim before clearing LiveUpdateToken so any
+	// peer edge that observes LiveUpdateToken == "" can immediately claim a
+	// fresh LiveEventStart instead of racing against a still-held claim.
+	c.releaseStartClaim(fp)
 	if err := c.reg.UpdatePushEndpoint(fp, func(cur store.PushEndpoint, found bool) (store.PushEndpoint, store.PushUpdateAction, error) {
 		if !found || cur.LiveUpdateToken != expectedToken {
 			return store.PushEndpoint{}, store.PushUpdateAbort, nil
@@ -391,7 +395,6 @@ func (c *LiveCoordinator) clearUpdateTokenAndReleaseClaim(fp, expectedToken stri
 	}); err != nil {
 		slog.Warn("push live update token clear failed", "fp", fp, "err", err)
 	}
-	c.releaseStartClaim(fp)
 }
 
 func (c *LiveCoordinator) finishLinger(roomID, fp, expectedToken string, gen uint64) {

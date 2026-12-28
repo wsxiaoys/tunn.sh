@@ -298,18 +298,8 @@ func bindSignalListener(ctx context.Context, cfg SignalProxyConfig, requireLock 
 	if guard != nil {
 		retireExistingForTakeover(ctx, cfg.Sock)
 	}
-	_ = os.Remove(cfg.Sock)
-	ln, err := net.Listen("unix", cfg.Sock)
+	ln, err := listenAndPlaceSignalSocket(cfg.Sock)
 	if err != nil {
-		releaseGuard()
-		return nil, nil, err
-	}
-	if ul, ok := ln.(*net.UnixListener); ok {
-		ul.SetUnlinkOnClose(false)
-	}
-	if err := os.Chmod(cfg.Sock, 0o600); err != nil {
-		_ = ln.Close()
-		_ = os.Remove(cfg.Sock)
 		releaseGuard()
 		return nil, nil, err
 	}

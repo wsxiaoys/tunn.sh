@@ -5,6 +5,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"syscall"
 )
@@ -88,4 +89,26 @@ func (id socketIdentity) String() string {
 		return "none"
 	}
 	return fmt.Sprintf("vol=0x%x idx=0x%x created=0x%x", id.vol, id.idx, id.created)
+}
+
+// listenAndPlaceSignalSocket binds the Unix socket at sock on Windows.
+// Windows AF_UNIX does not support atomic rename over an existing socket file,
+// and statSocketIdentity uses GetFileInformationByHandle (volume + 64-bit NTFS
+// file index with MFT sequence number + creation time), so delete+recreate
+// already produces a distinct identity.
+func listenAndPlaceSignalSocket(sock string) (net.Listener, error) {
+	_ = os.Remove(sock)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		return nil, err
+	}
+	if ul, ok := ln.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
+	if err := os.Chmod(sock, 0o600); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(sock)
+		return nil, err
+	}
+	return ln, nil
 }

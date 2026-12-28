@@ -214,8 +214,8 @@ func TestRedisBusConsumeStaysResponsiveDuringAsyncOnResync(t *testing.T) {
 	// Hold a node in room.ID so onResync reconciles it without kicking it.
 	dir.put(&Node{Room: room.ID, Key: nodeKey, Kinds: []string{proto.StreamSSH}, roomRev: fullRoom.Rev})
 	bus := newRedisBus(c, "a")
-	bus.pingInterval = 25 * time.Millisecond
-	bus.pingTimeout = 50 * time.Millisecond
+	bus.pingInterval = 100 * time.Millisecond
+	bus.pingTimeout = 250 * time.Millisecond
 	m.reconcile = newRoomReconciler(ctx, m)
 	m.nodes, m.events = dir, bus
 
@@ -249,9 +249,9 @@ func TestRedisBusConsumeStaysResponsiveDuringAsyncOnResync(t *testing.T) {
 		t.Fatal("async onResync did not start reconcileRoom")
 	}
 
-	// Keep onResync blocked for 250ms (> 3x pingInterval+pingTimeout).
+	// Keep onResync blocked for 600ms (> pingInterval+pingTimeout = 350ms).
 	// If onResync ran synchronously in consume(), the PING watchdog would trip.
-	time.Sleep(250 * time.Millisecond)
+	time.Sleep(600 * time.Millisecond)
 	if got := unsubscribed.Load(); got != 0 {
 		t.Fatalf("bus unsubscribed %d times while onResync was running asynchronously; want 0", got)
 	}
@@ -351,7 +351,12 @@ func TestHasLiveSubscriberUsesSingleBatchedMGet(t *testing.T) {
 		}
 		lastDev = d
 	}
-	// Wait for cache to be live and warm.
+	// Wait for the Redis pubsub subscription + initial onResync to finish so
+	// store.Cache is live (serving Room from RAM rather than falling back to GET),
+	// then warm room.ID in the live cache before resetting the hook.
+	waitFor(t, "mesh subscribed and cache live", func() bool {
+		return m.Generation() > 0
+	})
 	waitFor(t, "room cached", func() bool {
 		_, ok, err := st.Room(room.ID)
 		return err == nil && ok

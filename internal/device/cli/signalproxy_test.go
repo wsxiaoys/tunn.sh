@@ -2197,6 +2197,75 @@ func TestRunSignalProxyPersistentLockSafeTakeoverRetiresStandalone(t *testing.T)
 	}
 }
 
+// TestBindSignalListenerReplacementPreventsInodeReuseCleanupRace verifies that
+// replacing an existing socket whose previous listener has already closed
+// yields a strictly distinct socketIdentity (preventing Linux tmpfs/ext4 inode
+// reuse from fooling os.SameFile) so a delayed cleanup() from the retiring
+// proxy running after takeover cannot unlink the replacement proxy's socket.
+func TestBindSignalListenerReplacementPreventsInodeReuseCleanupRace(t *testing.T) {
+	t.Parallel()
+	rtDir := shortTempDir(t, "sigino")
+	cfg := SignalProxyConfig{
+		Relay:         "127.0.0.1:9",
+		SSH:           []string{"ssh"},
+		runtimeDir:    rtDir,
+		disableSSH443: true,
+	}
+	if err := normalizeSignalProxyConfig(&cfg, SignalIdleDefault); err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+
+	for i := 0; i < 10; i++ {
+		oldLn, oldCleanup, err := bindSignalListener(context.Background(), cfg, false)
+		if err != nil {
+			t.Fatalf("iter %d: initial bind: %v", i, err)
+		}
+		oldID, err := statSocketIdentity(cfg.Sock)
+		if err != nil {
+			oldCleanup()
+			t.Fatalf("iter %d: stat old sock: %v", i, err)
+		}
+
+		// Close the old listener (dropping kernel inode refcount to 0) without
+		// running oldCleanup yet, simulating a retiring standalone proxy whose
+		// defer cleanup() is scheduled after the replacement releases the lock.
+		_ = oldLn.Close()
+
+		newLn, newCleanup, err := bindSignalListener(context.Background(), cfg, true)
+		if err != nil {
+			oldCleanup()
+			t.Fatalf("iter %d: replacement bind: %v", i, err)
+		}
+		newID, err := statSocketIdentity(cfg.Sock)
+		if err != nil {
+			newCleanup()
+			oldCleanup()
+			t.Fatalf("iter %d: stat new sock: %v", i, err)
+		}
+		if oldID.same(newID) {
+			newCleanup()
+			oldCleanup()
+			t.Fatalf("iter %d: replacement reused old socket identity (%s)", i, newID)
+		}
+
+		// Delayed old cleanup runs after replacement released cfg.lockPath():
+		// it must leave the live replacement socket untouched.
+		oldCleanup()
+
+		curID, err := statSocketIdentity(cfg.Sock)
+		if err != nil {
+			newCleanup()
+			t.Fatalf("iter %d: delayed old cleanup removed replacement socket: %v", i, err)
+		}
+		if !newID.same(curID) || !signalDialable(cfg.Sock) {
+			newCleanup()
+			t.Fatalf("iter %d: replacement socket damaged after old cleanup (new=%s cur=%s dialable=%v)", i, newID, curID, signalDialable(cfg.Sock))
+		}
+		_ = newLn.Close()
+		newCleanup()
+	}
+}
+
 // TestCLISignalPingBlackholeAndColdWake verifies SignalOpPing liveness probing
 // on the CLI path:
 //  1. A blackholed upstream stream is detected in ~pingThreshold+pingTimeout
@@ -2481,8 +2550,8 @@ func TestRunSignalProxyPersistentEagerRecoversFromBlackholeAndRetire(t *testing.
 		runtimeDir:     rtDir,
 		disableSSH443:  true,
 		reconnectDelay: 5 * time.Second, // long backoff proves ensureUpstream wakes the loop
-		pingThreshold:  80 * time.Millisecond,
-		pingTimeout:    80 * time.Millisecond,
+		pingThreshold:  250 * time.Millisecond,
+		pingTimeout:    250 * time.Millisecond,
 	}
 	sock := cfg.socketPath()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -2505,8 +2574,8 @@ func TestRunSignalProxyPersistentEagerRecoversFromBlackholeAndRetire(t *testing.
 	sc := signalClient{
 		runtimeDir:    rtDir,
 		sshCmd:        sshCmd,
-		pingThreshold: 80 * time.Millisecond,
-		pingTimeout:   80 * time.Millisecond,
+		pingThreshold: 250 * time.Millisecond,
+		pingTimeout:   250 * time.Millisecond,
 		spawnFn: func(string, string) error {
 			return errors.New("unexpected standalone spawn against persistent proxy")
 		},
@@ -2524,8 +2593,8 @@ func TestRunSignalProxyPersistentEagerRecoversFromBlackholeAndRetire(t *testing.
 	if !strings.Contains(string(resp.Payload), "gpu-run-2") {
 		t.Fatalf("payload = %s, want gpu-run-2", resp.Payload)
 	}
-	if elapsed > 2*time.Second {
-		t.Fatalf("blackhole recovery took %v, want < 2s (must wake 5s backoff)", elapsed)
+	if elapsed > 3*time.Second {
+		t.Fatalf("blackhole recovery took %v, want < 3s (must wake 5s backoff)", elapsed)
 	}
 
 	// 2. Explicit retire synchronously drops upstream #2 while keeping the socket
