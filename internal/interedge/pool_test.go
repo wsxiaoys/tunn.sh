@@ -311,3 +311,61 @@ func TestPoolCloseRacesWithRunDialDoesNotLeakSession(t *testing.T) {
 		}
 	}
 }
+
+// Proves ControlSession returns a single dedicated session completely isolated
+// from the DefaultDataStripes striped DataSession pool, and that Pool.Close
+// closes both control and data sessions.
+func TestPoolControlAndDataSessionsIsolated(t *testing.T) {
+	t.Parallel()
+	ln := listen(t, "b")
+	addr := ln.Addr().String()
+	p := NewPool("a")
+	defer p.Close()
+
+	ctrl1, err := p.ControlSession(context.Background(), addr)
+	if err != nil {
+		t.Fatalf("ControlSession 1: %v", err)
+	}
+	ctrl2, err := p.ControlSession(context.Background(), addr)
+	if err != nil {
+		t.Fatalf("ControlSession 2: %v", err)
+	}
+	if ctrl1 != ctrl2 {
+		t.Fatal("ControlSession did not reuse the dedicated control session")
+	}
+
+	dataSessions := make([]*Session, DefaultDataStripes)
+	seen := map[*Session]bool{ctrl1: true}
+	for i := range DefaultDataStripes {
+		ds, err := p.DataSession(context.Background(), addr)
+		if err != nil {
+			t.Fatalf("DataSession %d: %v", i, err)
+		}
+		if seen[ds] {
+			t.Fatalf("DataSession %d collided with control or another stripe", i)
+		}
+		seen[ds] = true
+		dataSessions[i] = ds
+	}
+	// Wrapping around reuses stripe 0.
+	dsWrap, err := p.DataSession(context.Background(), addr)
+	if err != nil {
+		t.Fatalf("DataSession wrap: %v", err)
+	}
+	if dsWrap != dataSessions[0] {
+		t.Fatal("DataSession wrap did not reuse stripe 0")
+	}
+	if got := ln.Accepted(); got != 1+DefaultDataStripes {
+		t.Fatalf("listener accepted %d sessions, want %d (1 control + %d data)", got, 1+DefaultDataStripes, DefaultDataStripes)
+	}
+
+	p.Close()
+	if !ctrl1.IsClosed() {
+		t.Fatal("Pool.Close did not close control session")
+	}
+	for i, ds := range dataSessions {
+		if !ds.IsClosed() {
+			t.Fatalf("Pool.Close did not close data session stripe %d", i)
+		}
+	}
+}

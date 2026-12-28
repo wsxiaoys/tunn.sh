@@ -194,13 +194,14 @@ func (s *Server) nodeAttachedSince(roomID, nodeKey, baseline string, hasBaseline
 }
 
 func (s *Server) waitForNodeAttach(ctx context.Context, roomID, nodeKey, nodeName, baseline string, hasBaseline bool) error {
+	w := s.Mesh.WatchNode(nodeKey)
+	defer w.Close()
 	for {
-		ch := s.Mesh.Watch()
 		if s.nodeAttachedSince(roomID, nodeKey, baseline, hasBaseline) {
 			return nil
 		}
 		select {
-		case <-ch:
+		case <-w.C():
 		case <-ctx.Done():
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				return &wakeError{msg: fmt.Sprintf("tunn.sh: %s did not wake in time", nodeName)}

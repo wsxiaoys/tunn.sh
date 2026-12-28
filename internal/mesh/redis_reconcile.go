@@ -26,6 +26,9 @@ type roomReconciler struct {
 	wake chan struct{}
 	mu   sync.Mutex
 	todo map[string]bool
+
+	resyncPending bool
+	resyncFn      func()
 }
 
 // newRoomReconciler starts the reconciler for m, running until ctx is done.
@@ -47,7 +50,21 @@ func (r *roomReconciler) schedule(roomID string) {
 	}
 }
 
-// run reconciles queued rooms until ctx is done.
+// scheduleResync queues an asynchronous full-edge resync callback on the
+// reconciler worker, coalescing overlapping resync requests so the pub/sub
+// reader goroutine never blocks on Redis reads or room reconciliation.
+func (r *roomReconciler) scheduleResync(fn func()) {
+	r.mu.Lock()
+	r.resyncFn = fn
+	r.resyncPending = true
+	r.mu.Unlock()
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
+}
+
+// run reconciles queued resyncs and rooms until ctx is done.
 func (r *roomReconciler) run(ctx context.Context) {
 	for {
 		select {
@@ -55,15 +72,24 @@ func (r *roomReconciler) run(ctx context.Context) {
 			return
 		case <-r.wake:
 		}
-		r.drain()
+		r.drain(ctx)
 	}
 }
 
-// drain reconciles every queued room, so a room re-queued during its own
-// reconcile is picked up again.
-func (r *roomReconciler) drain() {
-	for {
+// drain runs any pending resync ahead of queued room reconciliations, looping
+// so work re-queued during a pass is picked up again.
+func (r *roomReconciler) drain(ctx context.Context) {
+	for ctx.Err() == nil {
 		r.mu.Lock()
+		if r.resyncPending {
+			fn := r.resyncFn
+			r.resyncPending = false
+			r.mu.Unlock()
+			if fn != nil {
+				fn()
+			}
+			continue
+		}
 		roomID, found := "", false
 		for id := range r.todo {
 			roomID, found = id, true

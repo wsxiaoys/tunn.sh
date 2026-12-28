@@ -262,7 +262,7 @@ func (m *Mesh) OpenWithPayload(ctx context.Context, t *Target, kind string, payl
 		// to another edge; this edge never deletes a lease it does not hold,
 		// but it drops the registration from its presence view.
 		if m.nodes.forget(t.key, l.Epoch) {
-			m.bump()
+			m.nodeChanged(t.room, t.key)
 		}
 		if retried {
 			return nil, m.offline(t)
@@ -402,7 +402,15 @@ func (m *Mesh) splice(ctx context.Context, l nodeLease, t *Target, kind string, 
 		if err := ctx.Err(); err != nil {
 			return nil, "", err
 		}
-		sess, err := m.peers.Session(ctx, l.EdgeAddr)
+		var (
+			sess *interedge.Session
+			err  error
+		)
+		if isDataStream(kind) {
+			sess, err = m.peers.DataSession(ctx, l.EdgeAddr)
+		} else {
+			sess, err = m.peers.ControlSession(ctx, l.EdgeAddr)
+		}
 		if err != nil {
 			return nil, "", err
 		}

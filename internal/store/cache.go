@@ -48,12 +48,13 @@ const cacheMaxRooms = 1024
 type Cache struct {
 	*Redis
 
-	mu    sync.Mutex
-	live  bool                     // subscribed and resynced
-	seq   uint64                   // advanced by every change to the cached set; a read through warms only if it did not move
-	lru   *list.List               // of *Room, most recently used first
-	rooms map[string]*list.Element // room id → its element in lru
-	keys  map[string]string        // member key → id of the cached room listing it
+	mu       sync.Mutex
+	live     bool                     // subscribed and resynced
+	seq      uint64                   // advanced by every change to the cached set; a read through warms only if it did not move
+	unsubGen uint64                   // incremented on every Unsubscribed; prevents a stale async Resync from re-enabling live
+	lru      *list.List               // of *Room, most recently used first
+	rooms    map[string]*list.Element // room id → its element in lru
+	keys     map[string]string        // member key → id of the cached room listing it
 	// floor is the highest revision observed for a room, from an event
 	// (ApplyRoomChanged) or this edge's own commit (applyCommitted). A room
 	// below its floor is never cached again: without it a change that lands
@@ -156,6 +157,7 @@ func (c *Cache) Unsubscribed() {
 	defer c.mu.Unlock()
 	c.live = false
 	c.seq++
+	c.unsubGen++
 }
 
 // Resync runs on every (re)subscribe, after the subscription is confirmed
@@ -168,6 +170,7 @@ func (c *Cache) Resync() {
 	c.mu.Lock()
 	c.live = false
 	c.seq++
+	startUnsubGen := c.unsubGen
 	ids := make([]string, 0, len(c.rooms))
 	had := map[string]uint64{}
 	for id, e := range c.rooms {
@@ -180,6 +183,9 @@ func (c *Cache) Resync() {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.unsubGen != startUnsubGen {
+		return
+	}
 	if err != nil {
 		c.lru.Init()
 		clear(c.rooms)

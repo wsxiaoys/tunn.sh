@@ -27,6 +27,9 @@ type nodeDirectory interface {
 	// holder returns the lease of node key when another edge, one with an
 	// inter-edge address, holds it; ok is false otherwise.
 	holder(key string) (l nodeLease, ok bool)
+	// holderCached is holder without a Redis GET fallback on miss while the
+	// presence view is live, avoiding Redis storms on wakeups.
+	holderCached(key string) (l nodeLease, ok bool)
 	// updateLease rewrites the shared lease of node n (its candidates
 	// changed) under its current registration, so another edge reads the new
 	// set on its next lease read without the node reconnecting. It reports
@@ -190,7 +193,8 @@ func (d *localDirectory) get(roomID, key string) *Node {
 }
 
 // holder is always false: in one process no other edge holds a node.
-func (d *localDirectory) holder(string) (nodeLease, bool) { return nodeLease{}, false }
+func (d *localDirectory) holder(string) (nodeLease, bool)       { return nodeLease{}, false }
+func (d *localDirectory) holderCached(string) (nodeLease, bool) { return nodeLease{}, false }
 
 // updateLease reports whether n is still the active registration for its key.
 // In one process the node's in-memory fields are already the truth for every

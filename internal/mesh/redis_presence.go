@@ -5,8 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
-	"strings"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 // ── presence view ──────────────────────────────────────────────────────────
@@ -100,6 +101,17 @@ func (d *redisDirectory) nodeOnline(key string, l nodeLease) bool {
 		return false
 	}
 	d.presence[key] = l
+	if d.resyncActive > 0 {
+		if d.resyncOnline == nil {
+			d.resyncOnline = map[string]nodeLease{}
+		}
+		if prev, ok := d.resyncOnline[key]; !ok || l.Epoch >= prev.Epoch {
+			d.resyncOnline[key] = l
+		}
+		if fg, ok := d.resyncForget[key]; ok && l.Epoch > fg {
+			delete(d.resyncForget, key)
+		}
+	}
 	return true
 }
 
@@ -116,13 +128,32 @@ func leasesEqual(a, b nodeLease) bool {
 // answered that it does not hold the node. It reports whether the view
 // changed.
 func (d *redisDirectory) forget(key string, upTo epoch) bool {
+	_, changed := d.forgetRoom(key, upTo)
+	return changed
+}
+
+// forgetRoom is forget, also returning the room ID of the removed entry (if
+// any) so a peer's node.offline without a room field still scopes its wakeup.
+func (d *redisDirectory) forgetRoom(key string, upTo epoch) (room string, changed bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if cur, ok := d.presence[key]; ok && cur.Epoch <= upTo {
-		delete(d.presence, key)
-		return true
+	if d.resyncActive > 0 {
+		if d.resyncForget == nil {
+			d.resyncForget = map[string]epoch{}
+		}
+		if prev, ok := d.resyncForget[key]; !ok || upTo > prev {
+			d.resyncForget[key] = upTo
+		}
+		if ol, ok := d.resyncOnline[key]; ok && ol.Epoch <= upTo {
+			delete(d.resyncOnline, key)
+		}
 	}
-	return false
+	if cur, ok := d.presence[key]; ok && cur.Epoch <= upTo {
+		room = cur.Room
+		delete(d.presence, key)
+		return room, true
+	}
+	return "", false
 }
 
 // clearPresence empties the view and takes it out of service: from a lost
@@ -132,28 +163,34 @@ func (d *redisDirectory) clearPresence() {
 	d.mu.Lock()
 	d.presence = map[string]nodeLease{}
 	d.live = false
+	d.clearGen++
+	clear(d.resyncOnline)
+	clear(d.resyncForget)
 	d.mu.Unlock()
 }
 
-// resyncPresence rebuilds the view from the leases: one SCAN of
-// tunn:node:* (a round trip per presenceScanCount keys) and one MGET, once
-// per (re)subscribe, never per view. It is the resync the mesh prescribes:
-// pub/sub has no replay, so an edge that just (re)subscribed would otherwise
-// never hear of the nodes already online elsewhere. A failure clears it.
+// resyncPresence rebuilds the view from the live edge node sets: SCAN
+// tunn:edge:*:nodes (skipping 30d :note and 24h :seen keys), pipelined SMEMBERS,
+// and chunked MGET of tunn:node:<key>, once per (re)subscribe. A failure clears it.
 func (d *redisDirectory) resyncPresence() {
 	if d.edgeAddr == "" {
 		return
 	}
+	d.mu.Lock()
+	startClearGen := d.clearGen
+	d.resyncActive++
+	d.mu.Unlock()
+
 	view, err := d.readPresence()
 	if err != nil {
+		d.endResync()
 		// The subscribe-time resync fails closed: from a lost subscription
 		// until a rebuild succeeds, the other edges' nodes read offline here.
 		slog.Warn("mesh redis presence resync failed", "mode", "subscribe", "err", err)
 		d.clearPresence()
 		return
 	}
-	n := len(view)
-	d.applyPresence(view, true)
+	n := d.applyPresence(view, true, startClearGen)
 	slog.Info("mesh presence synced", "remote_nodes", n)
 }
 
@@ -182,67 +219,163 @@ func (d *redisDirectory) periodicResyncPresence() {
 	if d.edgeAddr == "" {
 		return
 	}
+	d.mu.Lock()
+	startClearGen := d.clearGen
+	d.resyncActive++
+	d.mu.Unlock()
+
 	view, err := d.readPresence()
 	if err != nil {
+		d.endResync()
 		slog.Warn("mesh redis presence resync failed", "mode", "periodic", "err", err)
 		return
 	}
-	d.applyPresence(view, false)
+	d.applyPresence(view, false, startClearGen)
 }
 
-// applyPresence replaces the view with view. live marks the view usable for
-// holder's RAM shortcut — a subscribe-time resync sets it; a periodic rebuild
-// leaves the shortcut as it is, so a timer tick while unsubscribed cannot
-// quietly put a stale view back in service.
-func (d *redisDirectory) applyPresence(view map[string]nodeLease, live bool) {
+func (d *redisDirectory) endResync() {
 	d.mu.Lock()
-	d.presence = view
-	if live {
-		d.live = true
+	d.resyncActive--
+	if d.resyncActive <= 0 {
+		d.resyncActive = 0
+		clear(d.resyncOnline)
+		clear(d.resyncForget)
 	}
 	d.mu.Unlock()
 }
 
+// applyPresence replaces the view with view, merging any node.online / forget
+// events observed while readPresence was in flight. live marks the view usable
+// for holder's RAM shortcut — a subscribe-time resync sets it unless
+// clearPresence ran meanwhile; a periodic rebuild leaves live unchanged.
+func (d *redisDirectory) applyPresence(view map[string]nodeLease, live bool, startClearGen uint64) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	defer func() {
+		d.resyncActive--
+		if d.resyncActive <= 0 {
+			d.resyncActive = 0
+			clear(d.resyncOnline)
+			clear(d.resyncForget)
+		}
+	}()
+	if d.clearGen != startClearGen {
+		return 0
+	}
+	for k, upTo := range d.resyncForget {
+		if cur, ok := view[k]; ok && cur.Epoch <= upTo {
+			delete(view, k)
+		}
+	}
+	for k, h := range d.held {
+		if cur, ok := view[k]; ok && cur.Epoch <= h.epoch {
+			delete(view, k)
+		}
+	}
+	for k, l := range d.resyncOnline {
+		if !d.shows(l) {
+			continue
+		}
+		if cur, ok := view[k]; !ok || l.Epoch >= cur.Epoch {
+			if h, held := d.held[k]; !held || l.Epoch >= h.epoch {
+				view[k] = l
+			}
+		}
+	}
+	d.presence = view
+	if live {
+		d.live = true
+	}
+	return len(view)
+}
+
 // presenceScanCount is the SCAN batch hint of resyncPresence.
-const presenceScanCount = 1000
+const (
+	presenceScanCount = 1000
+	presenceMGetChunk = 500
+)
 
 func (d *redisDirectory) readPresence() (map[string]nodeLease, error) {
 	ctx, cancel := redisCtx()
 	defer cancel()
-	var keys []string
+	selfEdgeNodesKey := redisEdgeNodesKey(d.edgeID)
+	seenEdgeSets := map[string]struct{}{}
+	var edgeSetKeys []string
 	for cursor := uint64(0); ; {
-		batch, next, err := d.c.Scan(ctx, cursor, redisNodePrefix+"*", presenceScanCount).Result()
+		batch, next, err := d.c.Scan(ctx, cursor, redisEdgePrefix+"*:nodes", presenceScanCount).Result()
 		if err != nil {
 			return nil, err
 		}
 		for _, k := range batch {
-			if strings.HasSuffix(k, ":agents") || strings.HasSuffix(k, ":seen") || strings.HasSuffix(k, ":note") {
+			if k == selfEdgeNodesKey {
 				continue
 			}
-			keys = append(keys, k)
+			if _, dup := seenEdgeSets[k]; dup {
+				continue
+			}
+			seenEdgeSets[k] = struct{}{}
+			edgeSetKeys = append(edgeSetKeys, k)
 		}
 		if cursor = next; cursor == 0 {
 			break
 		}
 	}
 	view := map[string]nodeLease{}
-	if len(keys) == 0 {
+	if len(edgeSetKeys) == 0 {
 		return view, nil
 	}
-	vals, err := d.c.MGet(ctx, keys...).Result()
-	if err != nil {
+
+	cmds := make([]*redis.StringSliceCmd, len(edgeSetKeys))
+	if _, err := d.c.Pipelined(ctx, func(p redis.Pipeliner) error {
+		for i, k := range edgeSetKeys {
+			cmds[i] = p.SMembers(ctx, k)
+		}
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	for i, v := range vals {
-		raw, ok := v.(string)
-		if !ok {
-			continue // expired between SCAN and MGET
+
+	seenNodes := map[string]struct{}{}
+	var nodeKeys []string
+	for _, cmd := range cmds {
+		members, err := cmd.Result()
+		if err != nil {
+			return nil, err
 		}
-		var l nodeLease
-		if err := json.Unmarshal([]byte(raw), &l); err != nil || !d.shows(l) {
-			continue
+		for _, nk := range members {
+			if _, dup := seenNodes[nk]; dup {
+				continue
+			}
+			seenNodes[nk] = struct{}{}
+			nodeKeys = append(nodeKeys, nk)
 		}
-		view[strings.TrimPrefix(keys[i], redisNodePrefix)] = l
+	}
+	if len(nodeKeys) == 0 {
+		return view, nil
+	}
+
+	for start := 0; start < len(nodeKeys); start += presenceMGetChunk {
+		end := min(start+presenceMGetChunk, len(nodeKeys))
+		chunk := nodeKeys[start:end]
+		rkeys := make([]string, len(chunk))
+		for i, nk := range chunk {
+			rkeys[i] = redisNodeKey(nk)
+		}
+		vals, err := d.c.MGet(ctx, rkeys...).Result()
+		if err != nil {
+			return nil, err
+		}
+		for i, v := range vals {
+			raw, ok := v.(string)
+			if !ok {
+				continue // expired between SMEMBERS and MGET
+			}
+			var l nodeLease
+			if err := json.Unmarshal([]byte(raw), &l); err != nil || !d.shows(l) {
+				continue
+			}
+			view[chunk[i]] = l
+		}
 	}
 	return view, nil
 }

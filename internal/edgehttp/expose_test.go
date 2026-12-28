@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -247,6 +248,10 @@ func listenInterEdgeTest(t *testing.T, edgeID string, h interedge.Handler) (*int
 func TestDialInterEdgeExposeCancelAndTimeoutIsolation(t *testing.T) {
 	releaseStall := make(chan struct{})
 	cancelOpenSeen := make(chan struct{}, 1)
+	var (
+		seenMu    sync.Mutex
+		seenAddrs = map[string]bool{}
+	)
 
 	ln, addr := listenInterEdgeTest(t, "edge-b", func(st *yamux.Stream, _ string) {
 		open, err := interedge.ReadOpen(st)
@@ -254,6 +259,9 @@ func TestDialInterEdgeExposeCancelAndTimeoutIsolation(t *testing.T) {
 			abortInterEdgeStream(st)
 			return
 		}
+		seenMu.Lock()
+		seenAddrs[st.RemoteAddr().String()] = true
+		seenMu.Unlock()
 		switch open.Target {
 		case "stall-cancel":
 			select {
@@ -302,7 +310,15 @@ func TestDialInterEdgeExposeCancelAndTimeoutIsolation(t *testing.T) {
 		}
 	}
 
-	// Establish the pooled session with an active concurrent stream that must
+	// Establish the dedicated control session first so we can verify expose
+	// streams never reuse ControlSession and stay isolated on the striped data pool.
+	ctrlBefore, err := peers.ControlSession(context.Background(), addr)
+	if err != nil {
+		t.Fatalf("peers.ControlSession before: %v", err)
+	}
+	ctrlLocalAddr := ctrlBefore.LocalAddr().String()
+
+	// Establish a pooled data session with an active concurrent stream that must
 	// remain healthy across sibling stream cancellations and timeouts.
 	liveConn, err := dialInterEdgeExpose(context.Background(), peers, addr, lease, "ok-route")
 	if err != nil {
@@ -311,22 +327,45 @@ func TestDialInterEdgeExposeCancelAndTimeoutIsolation(t *testing.T) {
 	t.Cleanup(func() { _ = liveConn.Close() })
 	assertEcho(t, liveConn, "before\n")
 
-	sessBefore, err := peers.Session(context.Background(), addr)
-	if err != nil {
-		t.Fatalf("peers.Session before: %v", err)
+	dataBefore := make(map[*interedge.Session]bool, interedge.DefaultDataStripes)
+	for i := 0; i < interedge.DefaultDataStripes; i++ {
+		s, err := peers.DataSession(context.Background(), addr)
+		if err != nil {
+			t.Fatalf("peers.DataSession before[%d]: %v", i, err)
+		}
+		if s == ctrlBefore {
+			t.Fatalf("data stripe %d unexpectedly aliased ControlSession", i)
+		}
+		dataBefore[s] = true
+	}
+	if len(dataBefore) != interedge.DefaultDataStripes {
+		t.Fatalf("distinct data stripes = %d, want %d", len(dataBefore), interedge.DefaultDataStripes)
 	}
 
 	assertSessionPreserved := func(t *testing.T, stage string) {
 		t.Helper()
-		if sessBefore.IsClosed() {
-			t.Fatalf("%s: pooled inter-edge session was closed", stage)
+		if ctrlBefore.IsClosed() {
+			t.Fatalf("%s: control inter-edge session was closed", stage)
 		}
-		sessAfter, err := peers.Session(context.Background(), addr)
-		if err != nil {
-			t.Fatalf("%s: peers.Session after: %v", stage, err)
+		for s := range dataBefore {
+			if s.IsClosed() {
+				t.Fatalf("%s: pooled inter-edge data session was closed", stage)
+			}
 		}
-		if sessAfter != sessBefore {
-			t.Fatalf("%s: pooled inter-edge session was replaced", stage)
+		for i := 0; i < interedge.DefaultDataStripes; i++ {
+			sessAfter, err := peers.DataSession(context.Background(), addr)
+			if err != nil {
+				t.Fatalf("%s: peers.DataSession after[%d]: %v", stage, i, err)
+			}
+			if !dataBefore[sessAfter] {
+				t.Fatalf("%s: pooled inter-edge data session was replaced", stage)
+			}
+		}
+		seenMu.Lock()
+		usedCtrl := seenAddrs[ctrlLocalAddr]
+		seenMu.Unlock()
+		if usedCtrl {
+			t.Fatalf("%s: expose stream routed over dedicated ControlSession (%s)", stage, ctrlLocalAddr)
 		}
 		assertEcho(t, liveConn, stage+"\n")
 

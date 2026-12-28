@@ -355,6 +355,12 @@ type PushRegistry interface {
 	UpdatePushEndpoint(fp string, fn func(cur PushEndpoint, found bool) (PushEndpoint, PushUpdateAction, error)) error
 }
 
+// PushBatchReader is optionally implemented by a PushRegistry that can fetch
+// multiple push endpoints in a single batched round trip (e.g. Redis MGET).
+type PushBatchReader interface {
+	GetPushEndpoints(fps []string) (map[string]PushEndpoint, error)
+}
+
 // LiveStartClaimer provides cross-edge deduplication for iOS ActivityKit
 // push-to-start dispatches while waiting for the device to upload its
 // LiveUpdateToken.

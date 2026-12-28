@@ -127,9 +127,13 @@ func openLive(cfg Config, m *metrics.Metrics) (live, error) {
 				_ = c.Close()
 			})
 		}
-		// A claimer waits on the mesh's change feed: an approval adds a
-		// member, a room.changed from whichever edge approved.
-		lv.pair = pair.NewRedis(c, lv.mesh.Watch)
+		// A claimer waits on room-scoped room.changed notifications for the
+		// claimed link's room: an approval adds a member, a room.changed from
+		// whichever edge approved.
+		lv.pair = pair.NewRedis(c, func(roomID string) (<-chan struct{}, func()) {
+			w := lv.mesh.WatchRoom(roomID, mesh.WatchRoomChanged)
+			return w.C(), w.Close
+		})
 		lv.desc = "redis (edge " + edgeID + ")"
 		if cfg.EdgeRegion != "" {
 			lv.desc = "redis (edge " + edgeID + ", region " + cfg.EdgeRegion + ")"

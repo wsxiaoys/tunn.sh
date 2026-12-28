@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1162,25 +1163,25 @@ func TestSpliceTimeoutDoesNotKillSharedSession(t *testing.T) {
 	}
 	defer customLn.Close()
 
-	customLease := nodeLease{EdgeID: "custom-b", EdgeAddr: customLn.Addr().String(), Epoch: "1", Kinds: []string{proto.StreamSSH}}
+	customLease := nodeLease{EdgeID: "custom-b", EdgeAddr: customLn.Addr().String(), Epoch: "1", Kinds: []string{proto.StreamSSH, proto.StreamPunch}}
 	customTG := &Target{host: "custom.tunn", room: f.room, key: key1, caller: f.admin, lease: &customLease}
 
-	// Stream 1: active concurrent stream on the shared session.
-	s1, err := a.m.Open(context.Background(), customTG, proto.StreamSSH)
+	// Stream 1: active concurrent control stream on the shared control session.
+	s1, err := a.m.Open(context.Background(), customTG, proto.StreamPunch)
 	if err != nil {
 		t.Fatalf("open stream 1: %v", err)
 	}
 	defer s1.Close()
 
-	customSessBefore, err := a.m.peers.Session(context.Background(), customLn.Addr().String())
+	customSessBefore, err := a.m.peers.ControlSession(context.Background(), customLn.Addr().String())
 	if err != nil {
 		t.Fatalf("pooled custom session: %v", err)
 	}
 
-	// Stream 2: stalls in ReadResult until its 80ms deadline expires.
+	// Stream 2: stalls in ReadResult until its 80ms deadline expires on the same shared control session.
 	timeoutCtx, cancelTimeout := context.WithTimeout(context.Background(), 80*time.Millisecond)
 	defer cancelTimeout()
-	if _, err := a.m.Open(timeoutCtx, customTG, proto.StreamSSH); err == nil {
+	if _, err := a.m.Open(timeoutCtx, customTG, proto.StreamPunch); err == nil {
 		t.Fatal("stalled stream 2 unexpectedly succeeded")
 	}
 
@@ -1188,7 +1189,7 @@ func TestSpliceTimeoutDoesNotKillSharedSession(t *testing.T) {
 	if customSessBefore.IsClosed() {
 		t.Fatal("shared inter-edge yamux session was closed by a per-stream timeout")
 	}
-	customSessAfter, err := a.m.peers.Session(context.Background(), customLn.Addr().String())
+	customSessAfter, err := a.m.peers.ControlSession(context.Background(), customLn.Addr().String())
 	if err != nil {
 		t.Fatalf("pooled custom session after timeout: %v", err)
 	}
@@ -1206,7 +1207,7 @@ func TestSpliceTimeoutDoesNotKillSharedSession(t *testing.T) {
 	}
 
 	// Stream 3 on the same session still succeeds immediately!
-	s3, err := a.m.Open(context.Background(), customTG, proto.StreamSSH)
+	s3, err := a.m.Open(context.Background(), customTG, proto.StreamPunch)
 	if err != nil {
 		t.Fatalf("stream 3 after stream 2 timeout: %v", err)
 	}
@@ -1299,5 +1300,101 @@ func TestOpenNodeWriteDeadlineFailsFast(t *testing.T) {
 	}
 	if d := time.Since(start); d > time.Second {
 		t.Fatalf("OpenWithPayload took %v, want bounded by nodeOpenTimeout (%v)", d, nodeOpenTimeout)
+	}
+}
+
+// Proves inter-edge control streams (StreamPunch, StreamRelay, StreamDiag) use
+// the dedicated ControlSession isolated from bulk data sessions (StreamSSH,
+// StreamSSHResume).
+func TestInterEdgeControlStreamsIsolatedFromBulkDataSessions(t *testing.T) {
+	t.Parallel()
+	f := newRedisFleet(t)
+	a := f.spliceEdge(t, "a")
+
+	// Track which distinct TCP connection (RemoteAddr) each splice stream kind arrives on.
+	var (
+		mu        sync.Mutex
+		kindAddrs = map[string]map[string]bool{}
+	)
+	ln, err := interedge.Listen(freeLoopback(t), "peer-b", func(st *yamux.Stream, peer string) {
+		open, err := interedge.ReadOpen(st)
+		if err != nil {
+			abort(st)
+			return
+		}
+		mu.Lock()
+		if kindAddrs[open.Kind] == nil {
+			kindAddrs[open.Kind] = map[string]bool{}
+		}
+		kindAddrs[open.Kind][st.RemoteAddr().String()] = true
+		mu.Unlock()
+		if err := interedge.WriteResult(st, interedge.ResultOK); err != nil {
+			abort(st)
+			return
+		}
+		_, _ = io.Copy(st, st)
+		_ = st.Close()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	nodeKey := newKey(t)
+	lease := nodeLease{
+		EdgeID:   "peer-b",
+		EdgeAddr: ln.Addr().String(),
+		Epoch:    "1",
+		Kinds:    []string{proto.StreamSSH, proto.StreamSSHResume, proto.StreamPunch, proto.StreamRelay, proto.StreamDiag},
+	}
+	tg := &Target{host: "peer.tunn", room: f.room, key: nodeKey, caller: f.admin, lease: &lease}
+
+	// Open control streams (multiple each) — all must share the 1 dedicated control TCP connection.
+	for _, kind := range []string{proto.StreamPunch, proto.StreamRelay, proto.StreamDiag, proto.StreamPunch, proto.StreamRelay} {
+		st, err := a.m.Open(context.Background(), tg, kind)
+		if err != nil {
+			t.Fatalf("Open(%s): %v", kind, err)
+		}
+		st.Close()
+	}
+
+	// Open bulk data streams across all stripes.
+	for range interedge.DefaultDataStripes {
+		st, err := a.m.Open(context.Background(), tg, proto.StreamSSH)
+		if err != nil {
+			t.Fatalf("Open(ssh): %v", err)
+		}
+		st.Close()
+	}
+	stRes, err := a.m.Open(context.Background(), tg, proto.StreamSSHResume)
+	if err != nil {
+		t.Fatalf("Open(ssh-resume): %v", err)
+	}
+	stRes.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	ctrlAddrs := map[string]bool{}
+	for _, kind := range []string{proto.StreamPunch, proto.StreamRelay, proto.StreamDiag} {
+		for addr := range kindAddrs[kind] {
+			ctrlAddrs[addr] = true
+		}
+	}
+	if len(ctrlAddrs) != 1 {
+		t.Fatalf("control streams used %d TCP connections (%v), want exactly 1 dedicated control session", len(ctrlAddrs), ctrlAddrs)
+	}
+	dataAddrs := map[string]bool{}
+	for _, kind := range []string{proto.StreamSSH, proto.StreamSSHResume} {
+		for addr := range kindAddrs[kind] {
+			dataAddrs[addr] = true
+		}
+	}
+	if len(dataAddrs) != interedge.DefaultDataStripes {
+		t.Fatalf("data streams used %d TCP connections (%v), want %d stripes", len(dataAddrs), dataAddrs, interedge.DefaultDataStripes)
+	}
+	for addr := range ctrlAddrs {
+		if dataAddrs[addr] {
+			t.Fatalf("control session %s was shared with bulk data streams", addr)
+		}
 	}
 }

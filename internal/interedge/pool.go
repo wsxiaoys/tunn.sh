@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/yamux"
@@ -24,6 +25,10 @@ const (
 	// a new address, so without this the map would grow once per deploy
 	// forever. A peer still in backoff is kept, so its pause survives.
 	peerIdleTTL = 10 * time.Minute
+
+	// DefaultDataStripes is the number of striped bulk-data TCP/yamux sessions
+	// maintained per peer edge, isolated from the dedicated control session.
+	DefaultDataStripes = 4
 )
 
 // ErrBackoff is returned, wrapping the last failure, while a peer that just
@@ -36,20 +41,30 @@ type Session struct {
 	Edge string // the peer's edge id, from its hello
 }
 
-// Pool keeps one yamux client session per peer edge, keyed by the peer's
-// inter-edge address. A session is dialed on first use and reused until it
-// ends (the peer closed it, or keepalive found it dead); the next use then
-// redials. A failed dial or hello backs the peer off. Entries with no live
-// session are dropped after peerIdleTTL (see prune), so a peer that moves to
-// a new address across redeploys does not leak its old entry forever.
+// dataStripes holds a fixed stripe of bulk-data peer slots for one peer edge
+// address, selected round-robin via next so bulk transfers do not contend with
+// or head-of-line block the dedicated control/signaling session.
+type dataStripes struct {
+	slots [DefaultDataStripes]*peer
+	next  atomic.Uint64
+}
+
+// Pool keeps a dedicated control/signaling yamux client session (peers) and a
+// striped pool of bulk-data yamux client sessions (dataPeers) per peer edge,
+// keyed by the peer's inter-edge address. Sessions are dialed on first use and
+// reused until they end (the peer closed them, or keepalive found them dead);
+// the next use then redials. A failed dial or hello backs the slot off. Entries
+// with no live session are dropped after peerIdleTTL (see prune), so a peer
+// that moves to a new address across redeploys does not leak its old entry.
 type Pool struct {
 	edgeID     string
 	poolCtx    context.Context
 	poolCancel context.CancelFunc
 
-	mu     sync.Mutex
-	closed bool
-	peers  map[string]*peer
+	mu        sync.Mutex
+	closed    bool
+	peers     map[string]*peer        // addr -> dedicated control/signaling session
+	dataPeers map[string]*dataStripes // addr -> striped bulk-data sessions
 }
 
 // dialCall tracks one in-flight dial to a peer address so concurrent callers
@@ -83,14 +98,22 @@ func NewPool(edgeID string) *Pool {
 		poolCtx:    ctx,
 		poolCancel: cancel,
 		peers:      map[string]*peer{},
+		dataPeers:  map[string]*dataStripes{},
 	}
 }
 
-// Session returns the live session to the edge at addr, dialing it if there
-// is none. Caller cancellation via ctx stops waiting immediately without
-// aborting a shared in-flight dial for other callers; Pool.Close cancels all
-// in-flight dials via the pool lifecycle context.
+// Session returns the dedicated control/signaling session to the edge at addr
+// (alias for ControlSession).
 func (p *Pool) Session(ctx context.Context, addr string) (*Session, error) {
+	return p.ControlSession(ctx, addr)
+}
+
+// ControlSession returns the dedicated control/signaling session to the edge
+// at addr (for non-data streams such as StreamPunch, StreamRelay, StreamDiag),
+// dialing it if there is none. Caller cancellation via ctx stops waiting
+// immediately without aborting a shared in-flight dial for other callers;
+// Pool.Close cancels all in-flight dials via the pool lifecycle context.
+func (p *Pool) ControlSession(ctx context.Context, addr string) (*Session, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -111,6 +134,42 @@ func (p *Pool) Session(ctx context.Context, addr string) (*Session, error) {
 	}
 	p.mu.Unlock()
 
+	return p.sessionFor(ctx, addr, pr)
+}
+
+// DataSession returns a bulk-data session to the edge at addr from the striped
+// data pool (for StreamSSH, StreamSSHResume, KindExposeHTTP), round-robin across
+// DefaultDataStripes independent TCP/yamux connections so bulk traffic stays
+// isolated from control/signaling streams.
+func (p *Pool) DataSession(ctx context.Context, addr string) (*Session, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	p.prune(time.Now())
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	ds := p.dataPeers[addr]
+	if ds == nil {
+		ds = &dataStripes{}
+		for i := range ds.slots {
+			ds.slots[i] = &peer{}
+		}
+		p.dataPeers[addr] = ds
+	}
+	p.mu.Unlock()
+
+	idx := (ds.next.Add(1) - 1) % uint64(len(ds.slots))
+	return p.sessionFor(ctx, addr, ds.slots[idx])
+}
+
+func (p *Pool) sessionFor(ctx context.Context, addr string, pr *peer) (*Session, error) {
 	pr.mu.Lock()
 	if pr.closed || p.poolCtx.Err() != nil {
 		pr.mu.Unlock()
@@ -185,20 +244,42 @@ func (p *Pool) runDial(pr *peer, addr string, call *dialCall) {
 // so no background goroutine is needed. A peer still in backoff keeps its
 // entry, so its pause is not reset. Peers currently dialing are skipped so an
 // in-flight dial is never orphaned.
+func peerPrunable(pr *peer, now time.Time) (prunable bool, used bool) {
+	if !pr.mu.TryLock() {
+		return false, true
+	}
+	dialing := pr.dialing != nil
+	dead := pr.sess == nil || pr.sess.IsClosed()
+	everUsed := !pr.lastUsed.IsZero()
+	idle := !everUsed || now.Sub(pr.lastUsed) >= peerIdleTTL
+	backingOff := now.Before(pr.retryAt)
+	pr.mu.Unlock()
+	return !dialing && dead && idle && !backingOff, everUsed
+}
+
 func (p *Pool) prune(now time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for addr, pr := range p.peers {
-		if !pr.mu.TryLock() {
-			continue
-		}
-		dialing := pr.dialing != nil
-		dead := pr.sess == nil || pr.sess.IsClosed()
-		idle := !pr.lastUsed.IsZero() && now.Sub(pr.lastUsed) >= peerIdleTTL
-		backingOff := now.Before(pr.retryAt)
-		pr.mu.Unlock()
-		if !dialing && dead && idle && !backingOff {
+		if prunable, used := peerPrunable(pr, now); prunable && used {
 			delete(p.peers, addr)
+		}
+	}
+	for addr, ds := range p.dataPeers {
+		allPrunable := true
+		anyUsed := false
+		for _, pr := range ds.slots {
+			prunable, used := peerPrunable(pr, now)
+			if used {
+				anyUsed = true
+			}
+			if !prunable {
+				allPrunable = false
+				break
+			}
+		}
+		if allPrunable && anyUsed {
+			delete(p.dataPeers, addr)
 		}
 	}
 }
@@ -260,9 +341,14 @@ func (p *Pool) Close() {
 	p.mu.Lock()
 	p.closed = true
 	p.poolCancel()
-	peers := make([]*peer, 0, len(p.peers))
+	peers := make([]*peer, 0, len(p.peers)+len(p.dataPeers)*DefaultDataStripes)
 	for _, pr := range p.peers {
 		peers = append(peers, pr)
+	}
+	for _, ds := range p.dataPeers {
+		for _, pr := range ds.slots {
+			peers = append(peers, pr)
+		}
 	}
 	p.mu.Unlock()
 	for _, pr := range peers {

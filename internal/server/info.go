@@ -78,10 +78,10 @@ func (s *Server) cmdInfoWithLookup(sess ssh.Session, args []string, res store.Lo
 }
 
 // watchInfo streams newline-delimited infoOutput JSON snapshots on sess: one
-// initial line, then a new line whenever s.Mesh.Watch() wakes (coalesced over
-// infoWatchCoalesce) or infoWatchTick fires and the rendered JSON changed.
+// initial line, then a new line whenever the room's sharded watcher wakes
+// (coalesced over infoWatchCoalesce) or infoWatchTick fires and the rendered
+// JSON changed.
 func (s *Server) watchInfo(sess ssh.Session, key string) int {
-	ch := s.Mesh.Watch()
 	res, ok, err := s.Mesh.Store.Lookup(key)
 	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
@@ -90,6 +90,26 @@ func (s *Server) watchInfo(sess ssh.Session, key string) int {
 	if !ok {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: permission denied (this key is not in a room)")
 		return 1
+	}
+	roomID := res.Room.ID
+	w := s.Mesh.WatchRoom(roomID, mesh.WatchAll)
+	defer func() { w.Close() }()
+
+	// Re-read after subscribing so no change between the initial Lookup and
+	// WatchRoom is missed.
+	res, ok, err = s.Mesh.Store.Lookup(key)
+	if err != nil {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
+		return 1
+	}
+	if !ok {
+		fmt.Fprintln(sess.Stderr(), "tunn.sh: permission denied (this key is not in a room)")
+		return 1
+	}
+	if res.Room.ID != roomID {
+		w.Close()
+		roomID = res.Room.ID
+		w = s.Mesh.WatchRoom(roomID, mesh.WatchAll)
 	}
 	online := s.Mesh.Online(res.Room.ID)
 	line, err := s.marshalInfoJSON(res.Room, res, online)
@@ -109,7 +129,7 @@ func (s *Server) watchInfo(sess ssh.Session, key string) int {
 		select {
 		case <-ctx.Done():
 			return 0
-		case <-ch:
+		case <-w.C():
 			if infoWatchCoalesce > 0 {
 				t := time.NewTimer(infoWatchCoalesce)
 				select {
@@ -121,13 +141,24 @@ func (s *Server) watchInfo(sess ssh.Session, key string) int {
 			}
 		case <-ticker.C:
 		}
-		ch = s.Mesh.Watch()
+		// Drain any coalesced wake accumulated during the debounce window
+		// before reading state; any event arriving after this point buffers
+		// into w.C() and is handled on the next iteration.
+		select {
+		case <-w.C():
+		default:
+		}
 		res, ok, err := s.Mesh.Store.Lookup(key)
 		if err != nil {
 			continue
 		}
 		if !ok {
 			return 0
+		}
+		if res.Room.ID != roomID {
+			w.Close()
+			roomID = res.Room.ID
+			w = s.Mesh.WatchRoom(roomID, mesh.WatchAll)
 		}
 		online := s.Mesh.Online(res.Room.ID)
 		line, err := s.marshalInfoJSON(res.Room, res, online)
