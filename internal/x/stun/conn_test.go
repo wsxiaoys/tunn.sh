@@ -1726,3 +1726,81 @@ func TestGatherDualDuplicateResolvedIPDoesNotFalseCone(t *testing.T) {
 		t.Fatalf("len(Legs) = %d, want 1 (duplicate dropped)", len(res.V4.Legs))
 	}
 }
+
+// TestGatherDualLeg0DNSTimeoutWithSilentSecondaryReturnsDeadlineExceeded
+// verifies that when parent ctx expires while leg 0 is still in DNS (returning
+// ctx.Err()) and leg 1 resolved against a silent server, GatherDual returns
+// context.DeadlineExceeded and NOT ErrResolve, so callers classify it as
+// NATStunTimeout rather than an unresolvable host.
+func TestGatherDualLeg0DNSTimeoutWithSilentSecondaryReturnsDeadlineExceeded(t *testing.T) {
+	t.Parallel()
+	silentPC, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = silentPC.Close() })
+	silentAddr := silentPC.LocalAddr().(*net.UDPAddr)
+	pc := clientSocket(t)
+
+	cl := client{
+		timeout: 500 * time.Millisecond,
+		retries: 3,
+		res: resolver{resolveUDPAddr: func(ctx context.Context, network, addr string) (*net.UDPAddr, error) {
+			if addr == "slow-primary.invalid:3478" {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return resolveUDPAddrCtx(ctx, network, addr)
+		}},
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
+	defer cancel()
+
+	_, err = cl.gatherDual(ctx, pc, "slow-primary.invalid:3478", []string{silentAddr.String()}, false, 0)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("gatherDual err = %v, want context.DeadlineExceeded", err)
+	}
+	if errors.Is(err, ErrResolve) {
+		t.Fatalf("gatherDual err = %v, must NOT wrap ErrResolve on context deadline", err)
+	}
+}
+
+// TestGatherDualSingleLegHungDNSRespectsCtxCancel verifies that single-leg
+// GatherDual does not block on a custom/hung DNS resolver that ignores ctx.
+func TestGatherDualSingleLegHungDNSRespectsCtxCancel(t *testing.T) {
+	t.Parallel()
+	releaseDNS := make(chan struct{})
+	dnsExited := make(chan struct{}, 1)
+	t.Cleanup(func() {
+		close(releaseDNS)
+		<-dnsExited
+	})
+
+	pc := clientSocket(t)
+	cl := client{
+		timeout: 500 * time.Millisecond,
+		retries: 2,
+		res: resolver{resolveUDPAddr: func(_ context.Context, _ string, _ string) (*net.UDPAddr, error) {
+			<-releaseDNS
+			dnsExited <- struct{}{}
+			return nil, errors.New("dns hung")
+		}},
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err := cl.gatherDual(ctx, pc, "hung-single.invalid:3478", nil, false, 0)
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("gatherDual err = %v, want context.DeadlineExceeded", err)
+	}
+	if errors.Is(err, ErrResolve) {
+		t.Fatalf("gatherDual err = %v, must NOT wrap ErrResolve on context deadline", err)
+	}
+	if elapsed > 250*time.Millisecond {
+		t.Fatalf("single-leg gatherDual took %v with hung DNS, want prompt ctx return", elapsed)
+	}
+}

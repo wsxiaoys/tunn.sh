@@ -668,8 +668,22 @@ func (c client) bindLegs(ctx context.Context, pc PacketConn, legs []Leg, v6Serve
 			if leg.Server == "" {
 				return []LegOutcome{{Server: leg.Server, Err: ErrNoResponse}}, v6BindResult{}, nil
 			}
+			type resolveRes struct {
+				addr *net.UDPAddr
+				err  error
+			}
+			rch := make(chan resolveRes, 1)
+			go func() {
+				a, e := c.res.resolveV4Leg(ctx, leg.Server, nat64)
+				rch <- resolveRes{addr: a, err: e}
+			}()
 			var err error
-			addr, err = c.res.resolveV4Leg(ctx, leg.Server, nat64)
+			select {
+			case rr := <-rch:
+				addr, err = rr.addr, rr.err
+			case <-ctx.Done():
+				return []LegOutcome{{Server: leg.Server, Err: ctx.Err()}}, v6BindResult{}, nil
+			}
 			if err != nil {
 				if ctx.Err() != nil {
 					return []LegOutcome{{Server: leg.Server, Err: ctx.Err()}}, v6BindResult{}, nil
@@ -798,6 +812,10 @@ func (c client) bindLegs(ctx context.Context, pc PacketConn, legs []Leg, v6Serve
 				var rerr error
 				addr, rerr = c.res.resolveV4Leg(v4Ctx, lg.Server, nat64)
 				if rerr != nil {
+					if ctx.Err() != nil {
+						legCh <- legEvent{idx: idx, err: ctx.Err()}
+						return
+					}
 					legCh <- legEvent{idx: idx, err: wrapResolveErr(lg.Server, rerr)}
 					return
 				}

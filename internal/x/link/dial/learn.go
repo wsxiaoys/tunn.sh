@@ -196,6 +196,32 @@ func (r *runner) attachOrCloseBundle(w *winner) {
 	b.close()
 }
 
+// cancelPendingStun cancels any in-flight gatherStunClass (detached or
+// early-canceled) and waits for it to exit so a subsequent learnPeerOpts,
+// rebind, or teardown never overlaps two stunReaders on the same udpBundle.
+func (r *runner) cancelPendingStun() {
+	r.stunMu.Lock()
+	cancel := r.stunCancel
+	done := r.stunDone
+	r.stunMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+func (r *runner) closeUDP() {
+	r.cancelPendingStun()
+	r.udpTransport.closeUDP()
+}
+
+func (r *runner) shutdownUDP() {
+	r.cancelPendingStun()
+	r.udpTransport.shutdownUDP()
+}
+
 // rebind replaces the runner's UDP socket and QUIC transport so a defunct
 // socket (after mobile suspend, Wi-Fi↔5G handoff, or ENOTCONN) does not wedge
 // resume redials. Caller holds r.raceMu. If bind fails, UDP bundle stays nil
@@ -271,12 +297,24 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 	// learnPeerOpts proceeds past stunPunchWait and succeeds while STUN is still
 	// finishing, detachStun lets gatherStunClass finish its bounded
 	// stunGatherTimeout in the background (still bound to udpContext) to
-	// populate natCache for subsequent dials.
+	// populate natCache for subsequent dials. Cancel and await any prior gather
+	// first so cold-start retries never overlap two stunReaders on the same
+	// udpBundle.
+	r.cancelPendingStun()
+
 	stunParent := ctx
 	if uctx := r.udpContext(); uctx != nil {
 		stunParent = uctx
 	}
 	stunCtx, stunCancel := context.WithCancel(stunParent)
+	stunDone := make(chan struct{})
+	r.stunMu.Lock()
+	r.stunSeq++
+	stunSeq := r.stunSeq
+	r.stunCancel = stunCancel
+	r.stunDone = stunDone
+	r.stunMu.Unlock()
+
 	detachStun := false
 	defer func() {
 		if !detachStun {
@@ -286,6 +324,16 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 	stunStart := time.Now()
 	natCh := make(chan natRes, 1)
 	go func() {
+		defer close(stunDone)
+		defer func() {
+			r.stunMu.Lock()
+			if r.stunSeq == stunSeq {
+				r.stunCancel = nil
+				r.stunDone = nil
+			}
+			r.stunMu.Unlock()
+			stunCancel()
+		}()
 		s4, s6, class := r.gatherStunClass(stunCtx)
 		natCh <- natRes{srflx: s4, srflx6: s6, callerClass: class}
 	}()
@@ -499,10 +547,6 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 	}
 	if !natDone {
 		detachStun = true
-		go func() {
-			<-natCh
-			stunCancel()
-		}()
 	}
 	return p, nil
 }

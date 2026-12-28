@@ -396,7 +396,7 @@ func Dial(ctx context.Context, cfg Config) (net.Conn, error) {
 //     downgrades).
 //   - Leaf locks (never nested with each other, never call back into runner or
 //     resume.Client): logMu, udpTransport.udpMu, waiter.mu, health.mu,
-//     upgradeProbeMu, activeMigrateMu, redialMu, pathCtrl.mu.
+//     upgradeProbeMu, activeMigrateMu, redialMu, stunMu, pathCtrl.mu.
 //   - Per-race lock: raceRun.mu (independent per-race state).
 //   - Lock-free atomics: activeDirect, activePeerRelayPipe, portHops,
 //     detachAt, curRun, no0RTT, noHairpin.
@@ -493,6 +493,15 @@ type runner struct {
 	redialMu     sync.Mutex
 	redialSeq    uint64
 	redialCancel context.CancelFunc
+
+	// stunMu guards the active or detached background gatherStunClass's cancel
+	// func and completion channel (leaf lock) so a subsequent learnPeerOpts,
+	// rebind, or UDP teardown cancels and awaits any prior gather before
+	// starting a new stunReader on the same udpBundle.
+	stunMu     sync.Mutex
+	stunSeq    uint64
+	stunCancel context.CancelFunc
+	stunDone   chan struct{}
 
 	// resumeMode is set once the punch has confirmed the node supports the
 	// resume engine: the caller then holds its stdio with a resume.Client and

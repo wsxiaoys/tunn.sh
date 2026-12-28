@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -491,5 +492,167 @@ func TestLearnPeerOptsDoesNotBlockMDNSBehindStun(t *testing.T) {
 	_ = r.earlyW.rw.Close()
 	if elapsed >= stunPunchWait {
 		t.Fatalf("learnPeerOpts took %v for mDNS hit with blackholed STUN, want <%v", elapsed, stunPunchWait)
+	}
+}
+
+func startToggleStun(t *testing.T, initialDrop bool) (*net.UDPAddr, *atomic.Bool) {
+	t.Helper()
+	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	var drop atomic.Bool
+	drop.Store(initialDrop)
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := pc.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			msg, err := stun.Decode(buf[:n])
+			if err != nil || msg.Type != stun.BindingRequest || drop.Load() {
+				continue
+			}
+			mapped, err := netip.ParseAddrPort(from.String())
+			if err != nil {
+				continue
+			}
+			_, _ = pc.WriteToUDP(stun.EncodeBindingResponse(msg.TransactionID, mapped), from)
+		}
+	}()
+	return pc.LocalAddr().(*net.UDPAddr), &drop
+}
+
+// TestLearnPeerOptsBackToBackCancelsPriorDetachedStun verifies that a second
+// learnPeerOpts call (e.g. a cold-start retry on the same udpBundle) cancels
+// and awaits any prior detached gatherStunClass before launching a new one, so
+// two stunReaders never overlap on the same stunPC, and that shutdownUDP also
+// cancels and awaits an in-flight detached gather.
+func TestLearnPeerOptsBackToBackCancelsPriorDetachedStun(t *testing.T) {
+	t.Parallel()
+	s1Addr, s1Drop := startToggleStun(t, true)
+	s2Addr, s2Drop := startToggleStun(t, true)
+	key := testHostKey(t)
+	nodeSrflx := link.Candidate{Type: "srflx", Host: "198.51.100.88", Port: 41001}
+
+	tr := &stubRelayTransport{
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+			return &funcRelayPunch{
+				exchange: func(link.PunchReq) (link.PunchResp, error) {
+					return link.PunchResp{
+						OK:         true,
+						HostKey:    authKeyLine(t, key),
+						Candidates: []link.Candidate{nodeSrflx},
+					}, nil
+				},
+			}, nil
+		},
+	}
+
+	r := newCacheRunner(t, nil, s1Addr.String(), s2Addr.String())
+	r.cfg.Relay = "relay"
+	r.cfg.Target = "gpu.tunn"
+	r.cfg.DisableMDNS = true
+	r.transport = tr
+	r.token = newToken()
+
+	var (
+		gatherCalls atomic.Int32
+		ctx1Ch      = make(chan context.Context, 1)
+		prevDone    atomic.Pointer[chan struct{}]
+		overlapErr  atomic.Pointer[string]
+	)
+	r.onStunGather = func(ctx context.Context) {
+		n := gatherCalls.Add(1)
+		if n == 1 {
+			ctx1Ch <- ctx
+			return
+		}
+		if n == 2 {
+			if p := prevDone.Load(); p != nil {
+				select {
+				case <-*p:
+				default:
+					msg := "attempt 1 detached gatherStunClass was still running when attempt 2 started"
+					overlapErr.Store(&msg)
+				}
+			}
+		}
+	}
+
+	// Attempt 1: STUN drops packets -> learnPeerOpts returns after stunPunchWait
+	// (~250ms) while gatherStunClass remains detached in the background.
+	p1, err := r.learnPeerOpts(context.Background(), false)
+	if err != nil {
+		t.Fatalf("attempt 1 learnPeerOpts: %v", err)
+	}
+	if !p1.wan {
+		t.Fatal("attempt 1 p.wan = false, want true")
+	}
+	var ctx1 context.Context
+	select {
+	case ctx1 = <-ctx1Ch:
+	case <-time.After(time.Second):
+		t.Fatal("attempt 1 did not invoke gatherStunClass")
+	}
+	if ctx1.Err() != nil {
+		t.Fatalf("attempt 1 stunCtx already canceled (%v); expected detached gather still running", ctx1.Err())
+	}
+	r.stunMu.Lock()
+	done1 := r.stunDone
+	r.stunMu.Unlock()
+	if done1 == nil {
+		t.Fatal("attempt 1 r.stunDone is nil; expected tracked detached gather")
+	}
+	select {
+	case <-done1:
+		t.Fatal("attempt 1 detached gather already exited before attempt 2")
+	default:
+	}
+	prevDone.Store(&done1)
+
+	// Enable STUN replies and immediately run attempt 2 on the exact same runner
+	// and udpBundle (simulating a cold-start retry).
+	s1Drop.Store(false)
+	s2Drop.Store(false)
+	start2 := time.Now()
+	p2, err := r.learnPeerOpts(context.Background(), false)
+	elapsed2 := time.Since(start2)
+	if err != nil {
+		t.Fatalf("attempt 2 learnPeerOpts: %v", err)
+	}
+	if msg := overlapErr.Load(); msg != nil {
+		t.Fatal(*msg)
+	}
+	if ctx1.Err() == nil {
+		t.Fatal("attempt 1 stunCtx was not canceled by attempt 2")
+	}
+	if !p2.wan || r.srflx == nil {
+		t.Fatalf("attempt 2 did not learn srflx on shared udpBundle (wan=%v, srflx=%v)", p2.wan, r.srflx)
+	}
+	if elapsed2 >= stunPunchWait {
+		t.Fatalf("attempt 2 took %v, want fast STUN completion (<%v)", elapsed2, stunPunchWait)
+	}
+
+	// Attempt 3: drop packets again to detach, then verify shutdownUDP cancels
+	// and awaits the detached gather before returning.
+	s1Drop.Store(true)
+	s2Drop.Store(true)
+	if _, err := r.learnPeerOpts(context.Background(), false); err != nil {
+		t.Fatalf("attempt 3 learnPeerOpts: %v", err)
+	}
+	r.stunMu.Lock()
+	done3 := r.stunDone
+	r.stunMu.Unlock()
+	if done3 == nil {
+		t.Fatal("attempt 3 r.stunDone is nil; expected tracked detached gather")
+	}
+	r.shutdownUDP()
+	select {
+	case <-done3:
+	default:
+		t.Fatal("shutdownUDP returned while detached gatherStunClass was still running")
 	}
 }

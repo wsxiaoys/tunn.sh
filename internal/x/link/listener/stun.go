@@ -22,11 +22,11 @@ import (
 //
 // Lock ordering within stunState:
 //   - mu (STUN transaction serialization & keepalive cache; held across STUN
-//     network I/O) may acquire stateMu, never vice versa.
+//     network I/O) may acquire stateMu or cancelMu, never vice versa.
 //   - stateMu (fast-path published srflx / NAT / generation state) is a leaf
 //     lock within stunState.
-//   - cancelMu (in-flight async refresh cancellation handle) is a leaf lock,
-//     never acquired while holding stateMu or mu and never held while calling
+//   - cancelMu (in-flight async refresh/keepalive cancellation handle) is a leaf
+//     lock, never acquired while holding stateMu and never held while calling
 //     cancel().
 type stunState struct {
 	cfg               StunConfig
