@@ -5,6 +5,8 @@ import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart
 
 /// The actions the page-actions (`⋮`) sheet can pop.
 enum BrowserPageAction {
+  reload,
+  stopLoading,
   toggleStandalone,
   floatToTerminal,
   toggleCommentMode,
@@ -17,9 +19,9 @@ enum BrowserPageAction {
   clearSiteData,
 }
 
-/// The compact `⋮` page-actions sheet: copy the current URL, find in page,
-/// step the page zoom up / down / back to 100%, enter or leave fullscreen, or
-/// clear the site data. Each tile pops
+/// The compact `⋮` page-actions sheet: reload or stop loading the current page,
+/// copy the current URL, find in page, step the page zoom up / down / back to
+/// 100%, enter or leave fullscreen, or clear the site data. Each tile pops
 /// its [BrowserPageAction] (or is disabled when the page has nothing to act on).
 class BrowserPageActionsSheet extends StatelessWidget {
   const BrowserPageActionsSheet({
@@ -31,6 +33,7 @@ class BrowserPageActionsSheet extends StatelessWidget {
     required this.standalone,
     required this.pageTitle,
     required this.pageUrl,
+    this.showStopAction = false,
     this.showRewriteHost = false,
     this.canRewriteHost = false,
     this.rewriteHostEnabled = false,
@@ -62,6 +65,10 @@ class BrowserPageActionsSheet extends StatelessWidget {
 
   /// Whether the active tab is already in fullscreen (standalone) mode.
   final bool standalone;
+
+  /// Whether the active page is currently loading and should offer "Stop
+  /// loading" instead of "Reload".
+  final bool showStopAction;
 
   /// Whether to show the "Rewrite Host to localhost" toggle row (shown on
   /// `*.tunn` hosts, whether `http://` or `https://`).
@@ -105,6 +112,19 @@ class BrowserPageActionsSheet extends StatelessWidget {
           leading: TunnIconWell.icon(Icons.language_rounded),
           title: pageLabel,
           subtitle: pageUrl.isEmpty ? null : formatBrowserDisplayUrl(pageUrl),
+        ),
+        _SheetActionTile(
+          key: const ValueKey('page-action-reload'),
+          enabled: canUsePage,
+          icon: showStopAction ? Icons.close_rounded : Icons.refresh_rounded,
+          label: showStopAction ? 'Stop loading' : 'Reload',
+          onTap: canUsePage
+              ? () => Navigator.of(context).pop(
+                  showStopAction
+                      ? BrowserPageAction.stopLoading
+                      : BrowserPageAction.reload,
+                )
+              : null,
         ),
         _SheetActionTile(
           enabled: canUsePage,

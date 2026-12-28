@@ -11,6 +11,7 @@ import 'package:tunn_app/features/browser/presentation/browser_address_suggestio
 import 'package:tunn_app/features/browser/presentation/browser_comment_js.dart';
 import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart';
+import 'package:tunn_app/features/browser/presentation/browser_surface_state.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_comment_overlay.dart';
