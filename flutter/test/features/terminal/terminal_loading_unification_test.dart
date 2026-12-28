@@ -6,10 +6,10 @@ import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
-import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
@@ -31,71 +31,109 @@ import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
 import '../../support/terminal_test_harness.dart';
 
+const _kLinkWaitText = 'Waiting for link to reconnect…';
+
+Finder _spinner() => find.byType(CircularProgressIndicator);
+Finder _in(Finder of, Finder matching) => find.descendant(of: of, matching: matching);
+
+ValueNotifier<TunnelRoute?> _downRoute({int rttMs = 368}) {
+  final route = ValueNotifier<TunnelRoute?>(
+    TunnelRoute(kind: TunnelRouteKind.relay, rtt: Duration(milliseconds: rttMs), link: TunnelLink.down),
+  );
+  addTearDown(route.dispose);
+  return route;
+}
+
+RoomAgent _agent(String tab, String title, [AgentState state = AgentState.working]) =>
+    RoomAgent(tab: tab, title: title, status: AgentStatus(state: state));
+
+SftpUploadFile _emptyUpload(String name, int size) =>
+    SftpUploadFile(name: name, size: size, source: () => const Stream.empty());
+
+TerminalUploadController _startUpload(SftpRepository repo, List<SftpUploadFile> files) {
+  final ctrl = TerminalUploadController(host: buildHost('workstation-a'), repository: repo)
+    ..prepare(files);
+  addTearDown(ctrl.dispose);
+  unawaited(ctrl.uploadAll());
+  return ctrl;
+}
+
+void _expectLinkSurfaceOverlay() {
+  expect(find.byType(TunnSurfaceOverlay), findsOneWidget);
+  expect(_spinner(), findsOneWidget);
+  expect(find.text(_kLinkWaitText), findsOneWidget);
+}
+
+Future<void> _pump2(WidgetTester tester) async {
+  await tester.pump();
+  await tester.pump();
+}
+
+Future<void> _pumpFolderBrowser(
+  WidgetTester tester, {
+  required FakeSftpSession sftp,
+  ValueNotifier<TunnelRoute?>? route,
+  Duration? pumpDuration,
+}) async {
+  final ctrl = await connectTerminalController(
+    session: ControllableAuxSession(
+      route: route,
+      sftpSession: sftp,
+      state: const TermState(cwd: '/home/dev', muxer: 'herdr'),
+    ),
+    pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+      Duration(hours: 1),
+      cpuWarmupDelay: Duration(hours: 1),
+    ),
+    waitInitialPoll: false,
+  );
+  await pumpTerminalApp(
+    tester,
+    SizedBox(
+      height: 500,
+      child: TerminalFolderBrowserView(
+        session: ctrl,
+        palette: AppPalette.tunn,
+        brightness: Brightness.dark,
+        onBack: () {},
+        onSelect: (_) {},
+      ),
+    ),
+    pumpDuration: pumpDuration,
+  );
+}
+
 void main() {
-  setUp(() {
-    addTearDown(installNoopWakelock());
-  });
+  setUp(() => addTearDown(installNoopWakelock()));
 
   group('Terminal loading unification', () {
     testWidgets(
       'merges linkReconnecting and isSwitchingTab into one spinner and dims route chip',
       (tester) async {
-        final theme = ThemeController(InMemoryThemePreferences());
-        await theme.load();
-
-        final route = ValueNotifier<TunnelRoute?>(
-          const TunnelRoute(
-            kind: TunnelRouteKind.relay,
-            rtt: Duration(milliseconds: 368),
-            link: TunnelLink.down,
-          ),
-        );
-        addTearDown(route.dispose);
-        final session = ControllableAuxSession(
-          route: route,
-          holdTabActions: true,
-          state: const TermState(
-            cwd: '/home/dev',
-            muxer: 'herdr',
-            tabs: [
-              TerminalTab(id: 't1', title: 'api-server', active: true),
-              TerminalTab(id: 't2', title: 'dev@workstation-a: ~'),
-            ],
-          ),
-        );
-        final (
-          :controller,
-          workspace: _,
-          themeController: _,
-        ) = await pumpTerminalPage(
+        final ctrl = (await pumpTerminalPage(
           tester,
-          session: session,
-          themeController: theme,
+          session: ControllableAuxSession(
+            route: _downRoute(),
+            holdTabActions: true,
+            state: const TermState(
+              cwd: '/home/dev',
+              muxer: 'herdr',
+              tabs: [
+                TerminalTab(id: 't1', title: 'api-server', active: true),
+                TerminalTab(id: 't2', title: 'dev@workstation-a: ~'),
+              ],
+            ),
+          ),
           settleDuration: const Duration(milliseconds: 1600),
-        );
-        final ctrl = controller;
+        )).controller;
 
-        // Before switching, there is no floating banner over the terminal and
-        // the route chip shows Resuming (not stale Relay · 368ms).
+        // Before switching: route chip shows Resuming (not stale Relay · 368ms).
         expect(resolveTerminalOverlayState(ctrl), isA<TerminalOverlayLive>());
-        expect(
-          find.descendant(
-            of: find.byType(TunnelRouteChip),
-            matching: find.text('Resuming'),
-          ),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(
-            of: find.byType(TunnelRouteChip),
-            matching: find.byType(CircularProgressIndicator),
-          ),
-          findsNothing,
-        );
+        expect(_in(find.byType(TunnelRouteChip), find.text('Resuming')), findsOneWidget);
+        expect(_in(find.byType(TunnelRouteChip), _spinner()), findsNothing);
         expect(find.textContaining('368ms'), findsNothing);
 
-        // Start a tab switch while link is down: switching overlay takes over
-        // with linkReconnecting copy.
+        // Tab switch while link is down -> switching overlay with linkReconnecting copy.
         unawaited(ctrl.selectTab('t2'));
         await tester.pump();
 
@@ -108,60 +146,32 @@ void main() {
           ),
         );
         expect(find.byType(TerminalSwitchingOverlay), findsOneWidget);
-        expect(
-          find.descendant(
-            of: find.byType(TerminalSwitchingOverlay),
-            matching: find.byType(CircularProgressIndicator),
-          ),
-          findsOneWidget,
-        );
+        expect(_in(find.byType(TerminalSwitchingOverlay), _spinner()), findsOneWidget);
         expect(find.text('Reconnecting…'), findsOneWidget);
-        expect(
-          find.text(
-            'Will switch to dev@workstation-a: ~ once the link returns.',
-          ),
-          findsOneWidget,
-        );
+        expect(find.text('Will switch to dev@workstation-a: ~ once the link returns.'), findsOneWidget);
       },
     );
 
     testWidgets(
       'keeps TerminalDisconnectedOverlay mounted across silent auto-reconnect dial',
       (tester) async {
-        final theme = ThemeController(InMemoryThemePreferences());
-        await theme.load();
-
         var attempts = 0;
         late FakeTerminalSession first;
         final hangSecond = Completer<SshTerminalSession>();
-        final (
-          :controller,
-          workspace: _,
-          themeController: _,
-        ) = await pumpTerminalPage(
+        final ctrl = (await pumpTerminalPage(
           tester,
           repository: FakeTerminalRepository.callback((_, _, _) {
             attempts += 1;
-            if (attempts == 1) {
-              first = FakeTerminalSession();
-              return Future.value(first);
-            }
-            return hangSecond.future;
+            return attempts == 1 ? Future.value(first = FakeTerminalSession()) : hangSecond.future;
           }),
-          themeController: theme,
           settleDuration: const Duration(milliseconds: 50),
-        );
-        final ctrl = controller;
+        )).controller;
 
-        // Drop the live session via stream error so auto-reconnect schedules.
         first.triggerStreamError('connection reset');
-        await tester.pump();
-        await tester.pump();
+        await _pump2(tester);
         expect(find.byType(TerminalDisconnectedOverlay), findsOneWidget);
 
-        // Advance past the 1s initial backoff and flush _closeSession()
-        // microtasks so _reconnectSilently enters status == connecting while
-        // dialing.
+        // Advance past 1s initial backoff and flush _closeSession() microtasks.
         await tester.pump(const Duration(milliseconds: 1100));
         await tester.runAsync(() => Future<void>.delayed(Duration.zero));
         for (var i = 0; i < 10; i++) {
@@ -172,82 +182,44 @@ void main() {
         expect(ctrl.isReconnecting, isTrue);
         expect(
           resolveTerminalOverlayState(ctrl),
-          isA<TerminalOverlayDisconnected>().having(
-            (s) => s.isReconnecting,
-            'isReconnecting',
-            isTrue,
-          ),
+          isA<TerminalOverlayDisconnected>().having((s) => s.isReconnecting, 'isReconnecting', isTrue),
         );
         expect(find.byType(TerminalDisconnectedOverlay), findsOneWidget);
-        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+        expect(_spinner(), findsOneWidget);
       },
     );
 
-    testWidgets('Files sheet explains the link blocker when link is down', (
-      tester,
-    ) async {
-      final theme = ThemeController(InMemoryThemePreferences());
-      await theme.load();
-
-      final route = ValueNotifier<TunnelRoute?>(
-        const TunnelRoute(
-          kind: TunnelRouteKind.relay,
-          rtt: Duration(milliseconds: 368),
-          link: TunnelLink.down,
-        ),
-      );
-      addTearDown(route.dispose);
-      final session = ControllableAuxSession(
-        route: route,
-        hangSftp: true,
-        state: const TermState(cwd: '/home/dev', muxer: 'herdr'),
-      );
+    testWidgets('Files sheet explains the link blocker when link is down', (tester) async {
       await pumpTerminalPage(
         tester,
-        session: session,
-        themeController: theme,
+        session: ControllableAuxSession(
+          route: _downRoute(),
+          hangSftp: true,
+          state: const TermState(cwd: '/home/dev', muxer: 'herdr'),
+        ),
         settleDuration: const Duration(milliseconds: 1600),
       );
-
       await tester.tap(find.byTooltip('Files'));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
-
-      expect(find.text('Waiting for link to reconnect…'), findsOneWidget);
+      await pumpTransition(tester, duration: const Duration(milliseconds: 300));
+      expect(find.text(_kLinkWaitText), findsOneWidget);
     });
 
     testWidgets(
       'cold connect tab switch shows Connecting copy, clears on failure, and does not drop overlay early',
       (tester) async {
-        final theme = ThemeController(InMemoryThemePreferences());
-        await theme.load();
-
         final connectGate = Completer<SshTerminalSession>();
-        final (
-          :controller,
-          workspace: _,
-          themeController: _,
-        ) = await pumpTerminalPage(
+        final ctrl = (await pumpTerminalPage(
           tester,
-          repository: FakeTerminalRepository.callback(
-            (_, _, _) => connectGate.future,
-          ),
-          themeController: theme,
-          beforePump: (workspace) => workspace.activeSession!.beginTabSwitch(
-            't2',
-            title: 'deploy-job',
-          ),
+          repository: FakeTerminalRepository.callback((_, _, _) => connectGate.future),
+          beforePump: (w) => w.activeSession!.beginTabSwitch('t2', title: 'deploy-job'),
           settleDuration: const Duration(milliseconds: 50),
-        );
-        final ctrl = controller;
+        )).controller;
 
         expect(find.text('Connecting to deploy-job…'), findsOneWidget);
-        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+        expect(_spinner(), findsOneWidget);
 
-        // Failing the connect clears _switchingTabId instead of leaving it latched.
         connectGate.completeError(Exception('unreachable'));
-        await tester.pump();
-        await tester.pump();
+        await _pump2(tester);
         expect(ctrl.status, TerminalConnectionStatus.failed);
         expect(ctrl.isSwitchingTab, isFalse);
       },
@@ -256,34 +228,19 @@ void main() {
     testWidgets(
       'AppShell does not prematurely expire tab-jump overlay while still connecting',
       (tester) async {
-        tester.view.physicalSize = const Size(800, 1400);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(tester.view.reset);
-
+        setTestViewport(tester, const Size(800, 1400));
         final connectGate = Completer<SshTerminalSession>();
-        final repo = FakeTerminalRepository.callback(
-          (_, _, _) => connectGate.future,
-        );
+        final repo = FakeTerminalRepository.callback((_, _, _) => connectGate.future);
         final workspace = TerminalWorkspaceController(repo);
         addTearDown(workspace.dispose);
         final roomController = RoomController(
           InMemoryRoomRepository(paired: true),
           FakeRoomClient(
-            info: const RoomInfo(
+            info: RoomInfo(
               room: 'ab12',
               self: 'dev',
               nodes: [
-                RoomNode(
-                  name: 'workstation-a',
-                  status: NodeStatus.online,
-                  agents: [
-                    RoomAgent(
-                      tab: 't2',
-                      title: 'deploy-job',
-                      status: AgentStatus(state: AgentState.working),
-                    ),
-                  ],
-                ),
+                RoomNode(name: 'workstation-a', status: NodeStatus.online, agents: [_agent('t2', 'deploy-job')]),
               ],
             ),
           ),
@@ -297,16 +254,10 @@ void main() {
           frames: 10,
         );
         await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
-        await tester.pump();
-        await tester.pump();
-        await tester.tap(
-          find.byKey(const ValueKey('room-agent-row:workstation-a:t2')),
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 100));
+        await _pump2(tester);
+        await tester.tap(find.byKey(const ValueKey('room-agent-row:workstation-a:t2')));
+        await pumpTransition(tester, duration: const Duration(milliseconds: 100));
 
-        // Even after >15s while initial SSH connect is still in flight, the
-        // connecting overlay stays up instead of dropping onto raw text.
         await tester.pump(const Duration(seconds: 16));
         expect(find.text('Connecting to deploy-job…'), findsOneWidget);
         expect(find.byType(TerminalSwitchingOverlay), findsOneWidget);
@@ -316,46 +267,21 @@ void main() {
     testWidgets(
       'TerminalTabSelectorSheet renders actionError banner without a degraded notice or Reconnect button',
       (tester) async {
-        final session = ControllableAuxSession(
-          failFetchState: true,
-          refuseTabActions: true,
-          state: const TermState(muxer: 'herdr'),
+        final ctrl = await connectTerminalController(
+          session: ControllableAuxSession(
+            failFetchState: true,
+            refuseTabActions: true,
+            state: const TermState(muxer: 'herdr'),
+          ),
+          snapshotAgents: [_agent('t1', 'api-server'), _agent('t2', 'deploy-job', AgentState.idle)],
+          waitInitialPoll: false,
         );
-        final workspace = TerminalWorkspaceController(
-          FakeTerminalRepository.immediate(session),
-        );
-        addTearDown(workspace.dispose);
-        final ctrl = workspace.open(
-          buildHost('workstation-a'),
-          snapshotAgents: const [
-            RoomAgent(
-              tab: 't1',
-              title: 'api-server',
-              status: AgentStatus(state: AgentState.working),
-            ),
-            RoomAgent(
-              tab: 't2',
-              title: 'deploy-job',
-              status: AgentStatus(state: AgentState.idle),
-            ),
-          ],
-        );
-        await ctrl.connect();
         await ctrl.selectTab('t2');
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: TerminalTabSelectorSheet(
-                session: ctrl,
-                palette: AppPalette.tunn,
-                brightness: Brightness.dark,
-              ),
-            ),
-          ),
+        await pumpTerminalApp(
+          tester,
+          TerminalTabSelectorSheet(session: ctrl, palette: AppPalette.tunn, brightness: Brightness.dark),
         );
-        await tester.pump();
-
         expect(find.byKey(terminalTabActionErrorKey), findsOneWidget);
         expect(find.text('Reconnect'), findsNothing);
       },
@@ -364,42 +290,13 @@ void main() {
     testWidgets(
       'TerminalUploadSheet shows progress during connecting and only on the active file during serial upload',
       (tester) async {
-        final connectingCtrl = TerminalUploadController(
-          host: buildHost('workstation-a'),
-          repository: FakeSftpRepository.pending(),
-        );
-        addTearDown(connectingCtrl.dispose);
-        connectingCtrl.prepare([
-          SftpUploadFile(
-            name: 'a.png',
-            size: 1000,
-            source: () => const Stream.empty(),
-          ),
-        ]);
-        unawaited(connectingCtrl.uploadAll());
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: TerminalUploadSheet(
-                controller: connectingCtrl,
-                onInsert: (_) {},
-              ),
-            ),
-          ),
-        );
-        await tester.pump();
-        expect(
-          find.byKey(const ValueKey('terminal-upload-connecting-progress')),
-          findsOneWidget,
-        );
+        final connectingCtrl = _startUpload(FakeSftpRepository.pending(), [_emptyUpload('a.png', 1000)]);
+        await pumpTerminalApp(tester, TerminalUploadSheet(controller: connectingCtrl, onInsert: (_) {}));
+        expect(find.byKey(const ValueKey('terminal-upload-connecting-progress')), findsOneWidget);
         expect(find.byType(LinearProgressIndicator), findsOneWidget);
 
-        // Multi-file serial upload: strictly 1 LinearProgressIndicator for the
-        // active file; subsequent files show Queued.
-        final uploadingCtrl = TerminalUploadController(
-          host: buildHost('workstation-a'),
-          repository: FakeSftpRepository.callback(
+        final uploadingCtrl = _startUpload(
+          FakeSftpRepository.callback(
             (_) => FakeSftpSession(
               home: '/home/dev',
               hangWrite: true,
@@ -407,40 +304,13 @@ void main() {
               listMissingAsEmpty: true,
             ),
           ),
+          [_emptyUpload('first.png', 1000), _emptyUpload('second.png', 2000), _emptyUpload('zero.txt', 0)],
         );
-        addTearDown(uploadingCtrl.dispose);
-        uploadingCtrl.prepare([
-          SftpUploadFile(
-            name: 'first.png',
-            size: 1000,
-            source: () => const Stream.empty(),
-          ),
-          SftpUploadFile(
-            name: 'second.png',
-            size: 2000,
-            source: () => const Stream.empty(),
-          ),
-          SftpUploadFile(
-            name: 'zero.txt',
-            size: 0,
-            source: () => const Stream.empty(),
-          ),
-        ]);
-        unawaited(uploadingCtrl.uploadAll());
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: TerminalUploadSheet(
-                controller: uploadingCtrl,
-                onInsert: (_) {},
-              ),
-            ),
-          ),
+        await pumpTerminalApp(
+          tester,
+          TerminalUploadSheet(controller: uploadingCtrl, onInsert: (_) {}),
+          pumpDuration: const Duration(milliseconds: 50),
         );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 50));
-
         expect(find.byType(LinearProgressIndicator), findsOneWidget);
         expect(find.text('Queued'), findsNWidgets(2));
       },
@@ -450,71 +320,24 @@ void main() {
       'TerminalFolderBrowserView disables New folder during initial load and steps cleanly into created folder',
       (tester) async {
         final listGate = Completer<List<SftpEntry>>();
-        final fakeSftp = FakeSftpSession(
-          home: '/home/dev',
-          listGate: listGate,
-          listMissingAsEmpty: true,
-        );
-        final session = ControllableAuxSession(
-          sftpSession: fakeSftp,
-          state: const TermState(cwd: '/home/dev', muxer: 'herdr'),
-        );
-        final ctrl = TerminalSessionController(
-          host: buildHost('workstation-a'),
-          repository: FakeTerminalRepository.immediate(session),
-          pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
-            Duration(hours: 1),
-            cpuWarmupDelay: Duration(hours: 1),
-          ),
-        );
-        addTearDown(ctrl.dispose);
-        await ctrl.connect();
+        final fakeSftp = FakeSftpSession(home: '/home/dev', listGate: listGate, listMissingAsEmpty: true);
+        await _pumpFolderBrowser(tester, sftp: fakeSftp);
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: SizedBox(
-                height: 500,
-                child: TerminalFolderBrowserView(
-                  session: ctrl,
-                  palette: AppPalette.tunn,
-                  brightness: Brightness.dark,
-                  onBack: () {},
-                  onSelect: (_) {},
-                ),
-              ),
-            ),
-          ),
-        );
-        await tester.pump();
+        expect(tester.widget<IconButton>(find.byKey(terminalFolderBrowserMkdirKey)).onPressed, isNull);
+        expect(_spinner(), findsOneWidget);
 
-        // While initial listing is in flight, New folder is disabled so two
-        // spinners cannot overlap.
-        final mkdirButton = tester.widget<IconButton>(
-          find.byKey(terminalFolderBrowserMkdirKey),
-        );
-        expect(mkdirButton.onPressed, isNull);
-        expect(find.byType(CircularProgressIndicator), findsOneWidget);
-
-        // Finish initial listing -> New folder becomes enabled; creating a
-        // folder steps directly into the new empty folder without a second spinner.
         listGate.complete(const []);
-        await tester.pump();
-        await tester.pump();
-        expect(find.byType(CircularProgressIndicator), findsNothing);
+        await _pump2(tester);
+        expect(_spinner(), findsNothing);
 
         await tester.tap(find.byKey(terminalFolderBrowserMkdirKey));
         await tester.pump();
-        await tester.enterText(
-          find.byKey(terminalFolderBrowserMkdirFieldKey),
-          'workspace-new',
-        );
+        await tester.enterText(find.byKey(terminalFolderBrowserMkdirFieldKey), 'workspace-new');
         await tester.tap(find.byKey(terminalFolderBrowserMkdirConfirmKey));
-        await tester.pump();
-        await tester.pump();
+        await _pump2(tester);
 
         expect(fakeSftp.madeDirectories, ['/home/dev/workspace-new']);
-        expect(find.byType(CircularProgressIndicator), findsNothing);
+        expect(_spinner(), findsNothing);
         expect(find.textContaining('workspace-new'), findsWidgets);
       },
     );
@@ -522,131 +345,67 @@ void main() {
     testWidgets(
       'TerminalFolderBrowserView surfaces Waiting for link to reconnect via TunnSurfaceOverlay',
       (tester) async {
-        final route = ValueNotifier<TunnelRoute?>(
-          const TunnelRoute(
-            kind: TunnelRouteKind.relay,
-            rtt: Duration(milliseconds: 300),
-            link: TunnelLink.down,
-          ),
-        );
-        addTearDown(route.dispose);
-        final listGate = Completer<List<SftpEntry>>();
-        final session = ControllableAuxSession(
+        final route = _downRoute(rttMs: 300);
+        await _pumpFolderBrowser(
+          tester,
           route: route,
-          sftpSession: FakeSftpSession(
+          sftp: FakeSftpSession(
             home: '/home/dev',
-            listGate: listGate,
+            listGate: Completer<List<SftpEntry>>(),
             listMissingAsEmpty: true,
           ),
-          state: const TermState(cwd: '/home/dev', muxer: 'herdr'),
+          pumpDuration: const Duration(milliseconds: 1600),
         );
-        final ctrl = TerminalSessionController(
-          host: buildHost('workstation-a'),
-          repository: FakeTerminalRepository.immediate(session),
-          pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
-            Duration(hours: 1),
-            cpuWarmupDelay: Duration(hours: 1),
-          ),
-        );
-        addTearDown(ctrl.dispose);
-        await ctrl.connect();
+        _expectLinkSurfaceOverlay();
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: SizedBox(
-                height: 500,
-                child: TerminalFolderBrowserView(
-                  session: ctrl,
-                  palette: AppPalette.tunn,
-                  brightness: Brightness.dark,
-                  onBack: () {},
-                  onSelect: (_) {},
-                ),
-              ),
-            ),
-          ),
-        );
-        await tester.pump(const Duration(milliseconds: 1600));
-
-        expect(find.byType(TunnSurfaceOverlay), findsOneWidget);
-        expect(find.byType(CircularProgressIndicator), findsOneWidget);
-        expect(find.text('Waiting for link to reconnect…'), findsOneWidget);
-
-        // Link recovers while still listing: causal label clears cleanly.
         route.value = const TunnelRoute(
           kind: TunnelRouteKind.relay,
           rtt: Duration(milliseconds: 300),
           link: TunnelLink.up,
         );
         await tester.pump();
-        expect(find.text('Waiting for link to reconnect…'), findsNothing);
-        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+        expect(find.text(_kLinkWaitText), findsNothing);
+        expect(_spinner(), findsOneWidget);
       },
     );
 
     testWidgets(
       'TerminalFileViewer and TerminalDiffView use TunnSurfaceOverlay with linkReconnecting copy',
       (tester) async {
-        final hangingSftp = FakeSftpSession(
-          home: '/home/dev',
-          listGate: Completer<List<SftpEntry>>(),
-          hangRead: true,
-          listMissingAsEmpty: true,
-        );
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: TerminalFileViewer(
-                sftp: hangingSftp,
-                file: const TerminalFileViewerTarget(
-                  path: '/home/dev/README.md',
-                  name: 'README.md',
-                  subtitle: '~',
-                ),
-                palette: AppPalette.tunn,
-                brightness: Brightness.dark,
-                actions: TerminalFileViewerActions(
-                  onBack: () {},
-                  onInsert: (_) {},
-                ),
-                linkReconnecting: true,
-              ),
+        await pumpTerminalApp(
+          tester,
+          TerminalFileViewer(
+            sftp: FakeSftpSession(
+              home: '/home/dev',
+              listGate: Completer<List<SftpEntry>>(),
+              hangRead: true,
+              listMissingAsEmpty: true,
             ),
+            file: const TerminalFileViewerTarget(path: '/home/dev/README.md', name: 'README.md', subtitle: '~'),
+            palette: AppPalette.tunn,
+            brightness: Brightness.dark,
+            actions: TerminalFileViewerActions(onBack: () {}, onInsert: (_) {}),
+            linkReconnecting: true,
           ),
         );
-        await tester.pump();
+        _expectLinkSurfaceOverlay();
 
-        expect(find.byType(TunnSurfaceOverlay), findsOneWidget);
-        expect(find.byType(CircularProgressIndicator), findsOneWidget);
-        expect(find.text('Waiting for link to reconnect…'), findsOneWidget);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: TerminalDiffView(
-                path: '/home/dev/main.dart',
-                name: 'main.dart',
-                subtitle: '~',
-                text: null,
-                palette: AppPalette.tunn,
-                brightness: Brightness.dark,
-                onBack: () {},
-                onInsert: (_) {},
-                linkReconnecting: true,
-              ),
-            ),
+        await pumpTerminalApp(
+          tester,
+          TerminalDiffView(
+            path: '/home/dev/main.dart',
+            name: 'main.dart',
+            subtitle: '~',
+            text: null,
+            palette: AppPalette.tunn,
+            brightness: Brightness.dark,
+            onBack: () {},
+            onInsert: (_) {},
+            linkReconnecting: true,
           ),
         );
-        await tester.pump();
-
-        expect(
-          find.byKey(const ValueKey('terminal-diff-loading')),
-          findsOneWidget,
-        );
-        expect(find.byType(TunnSurfaceOverlay), findsOneWidget);
-        expect(find.byType(CircularProgressIndicator), findsOneWidget);
-        expect(find.text('Waiting for link to reconnect…'), findsOneWidget);
+        expect(find.byKey(const ValueKey('terminal-diff-loading')), findsOneWidget);
+        _expectLinkSurfaceOverlay();
       },
     );
   });

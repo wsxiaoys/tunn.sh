@@ -14,11 +14,9 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_control
 import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 
 const String _cwd = '/home/u/project';
-
-SftpEntry _file(String path, String name) =>
-    SftpEntry(name: name, path: path, kind: SftpEntryKind.file);
 
 class _FakeSftp extends FakeSftpSession {
   _FakeSftp({required super.home, required super.tree});
@@ -109,7 +107,7 @@ void main() {
     test('reset clears every cache and closes the shared session', () async {
       final h = _Harness(
         tree: {
-          _cwd: [_file('$_cwd/a.md', 'a.md')],
+          _cwd: [sftpFile('$_cwd/a.md', 'a.md')],
         },
       );
       h.execResults[statusCmd(_cwd)] = const ExecOutput(
@@ -176,7 +174,7 @@ void main() {
         final sftp = _FakeSftp(
           home: '/home/u',
           tree: {
-            _cwd: [_file('$_cwd/README.md', 'README.md')],
+            _cwd: [sftpFile('$_cwd/README.md', 'README.md')],
           },
         );
         final cache = TerminalFilesCache(
@@ -241,13 +239,13 @@ void main() {
         final freshSftp = _FakeSftp(
           home: '/home/fresh',
           tree: {
-            _cwd: [_file('$_cwd/fresh.txt', 'fresh.txt')],
+            _cwd: [sftpFile('$_cwd/fresh.txt', 'fresh.txt')],
           },
         );
         final staleSftp = _FakeSftp(
           home: '/home/stale',
           tree: {
-            _cwd: [_file('$_cwd/stale.txt', 'stale.txt')],
+            _cwd: [sftpFile('$_cwd/stale.txt', 'stale.txt')],
           },
         );
         var openCalls = 0;
@@ -473,7 +471,7 @@ void main() {
       const sub = '/home/u/project/docs';
       final h = _Harness(
         tree: {
-          sub: [_file('$sub/local.md', 'local.md')],
+          sub: [sftpFile('$sub/local.md', 'local.md')],
         },
       );
       h.execResults[statusCmd(sub)] = repoStatus(repo);
@@ -522,15 +520,15 @@ void main() {
       final h = _Harness(
         tree: {
           root: [
-            _file('$root/a.md', 'a.md'),
-            _file('$root/b.txt', 'b.txt'),
+            sftpFile('$root/a.md', 'a.md'),
+            sftpFile('$root/b.txt', 'b.txt'),
             const SftpEntry(
               name: 'deep',
               path: '$root/deep',
               kind: SftpEntryKind.directory,
             ),
           ],
-          '$root/deep': [_file('$root/deep/c.markdown', 'c.markdown')],
+          '$root/deep': [sftpFile('$root/deep/c.markdown', 'c.markdown')],
         },
       );
 
@@ -547,7 +545,7 @@ void main() {
         platform: 'darwin/arm64',
         tree: {
           root: [
-            _file('$root/README.md', 'README.md'),
+            sftpFile('$root/README.md', 'README.md'),
             const SftpEntry(
               name: 'Desktop',
               path: '$root/Desktop',
@@ -569,10 +567,10 @@ void main() {
               kind: SftpEntryKind.directory,
             ),
           ],
-          '$root/Desktop': [_file('$root/Desktop/desk.md', 'desk.md')],
-          '$root/Documents': [_file('$root/Documents/doc.md', 'doc.md')],
-          '$root/Downloads': [_file('$root/Downloads/dl.md', 'dl.md')],
-          '$root/notes': [_file('$root/notes/ok.md', 'ok.md')],
+          '$root/Desktop': [sftpFile('$root/Desktop/desk.md', 'desk.md')],
+          '$root/Documents': [sftpFile('$root/Documents/doc.md', 'doc.md')],
+          '$root/Downloads': [sftpFile('$root/Downloads/dl.md', 'dl.md')],
+          '$root/notes': [sftpFile('$root/notes/ok.md', 'ok.md')],
         },
       );
 
@@ -597,7 +595,7 @@ void main() {
           platform: 'linux/amd64',
           tree: {
             root: [
-              _file('$root/README.md', 'README.md'),
+              sftpFile('$root/README.md', 'README.md'),
               const SftpEntry(
                 name: 'Desktop',
                 path: '$root/Desktop',
@@ -619,10 +617,10 @@ void main() {
                 kind: SftpEntryKind.directory,
               ),
             ],
-            '$root/Desktop': [_file('$root/Desktop/desk.md', 'desk.md')],
-            '$root/Documents': [_file('$root/Documents/doc.md', 'doc.md')],
-            '$root/Downloads': [_file('$root/Downloads/dl.md', 'dl.md')],
-            '$root/notes': [_file('$root/notes/ok.md', 'ok.md')],
+            '$root/Desktop': [sftpFile('$root/Desktop/desk.md', 'desk.md')],
+            '$root/Documents': [sftpFile('$root/Documents/doc.md', 'doc.md')],
+            '$root/Downloads': [sftpFile('$root/Downloads/dl.md', 'dl.md')],
+            '$root/notes': [sftpFile('$root/notes/ok.md', 'ok.md')],
           },
         );
 
@@ -803,7 +801,7 @@ void main() {
         final sftp = _FakeSftp(
           home: '/home/u',
           tree: {
-            '/repo': [_file('/repo/README.md', 'README.md')],
+            '/repo': [sftpFile('/repo/README.md', 'README.md')],
           },
         );
         final session = auxSession(sftp, '/repo');
