@@ -219,8 +219,8 @@ func TestOnRoutePeerRelayInitialZeroAndLiveRTT(t *testing.T) {
 		if rt.Kind != "peer-relay" {
 			t.Fatalf("initial OnRoute kind = %q, want peer-relay", rt.Kind)
 		}
-		if rt.RTT != 0 {
-			t.Fatalf("initial peer-relay OnRoute RTT = %s, want 0 (no 1-RTT sample at dial)", rt.RTT)
+		if rt.RTT <= 0 {
+			t.Fatalf("initial peer-relay OnRoute RTT = %s, want > 0 (QUIC 1-RTT sample)", rt.RTT)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("OnRoute never reported initial peer-relay winner")

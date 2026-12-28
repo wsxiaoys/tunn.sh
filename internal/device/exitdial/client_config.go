@@ -134,7 +134,7 @@ func NewExitClientConfig(opts ExitClientOptions) exit.ClientConfig {
 	makeDial := func(directOnly, peerRelayOnly bool) exit.DialFunc {
 		return func(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
 			var onConnected func(ec *dial.ExitConn, sess *exit.Session) func()
-			if !peerRelayOnly {
+			if !peerRelayOnly || opts.SubscribeRoam != nil || opts.ConfigureExitMigrate != nil {
 				onConnected = autoMigrate(AutoMigrateOptions{
 					Target:         node.Name,
 					Degraded:       degraded,

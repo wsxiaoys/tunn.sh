@@ -421,6 +421,61 @@ func TestPeerRelayRuntimeLossDowngradeToCentralRelayAndCooldown(t *testing.T) {
 	}
 }
 
+// dialWithMultiPacketLoss dials via a fresh dropPacketConn-backed transport and
+// deterministically triggers >= minHandshakeLossDegraded (2+) lost packets on
+// the resulting *quic.Conn before returning it to dialWinner, using RFC 9002
+// kPacketThreshold=3 on an auxiliary unidirectional stream so there is zero PTO
+// timing flakiness.
+func dialWithMultiPacketLoss(t *testing.T, ctx context.Context, addr net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+	t.Helper()
+	var (
+		armed    atomic.Bool
+		attempts atomic.Int32
+	)
+	rawPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		return nil, err
+	}
+	dpc := &dropPacketConn{
+		PacketConn: rawPC,
+		dropFn: func(_ int64, _ net.Addr) bool {
+			return armed.Load() && attempts.Add(1) <= 3
+		},
+	}
+	qtr := &quic.Transport{Conn: dpc}
+	t.Cleanup(func() {
+		_ = qtr.Close()
+		_ = rawPC.Close()
+	})
+	qconn, err := qtr.Dial(ctx, addr, tlsCfg, qc)
+	if err != nil {
+		return nil, err
+	}
+	ust, err := qconn.OpenUniStream()
+	if err != nil {
+		_ = qconn.CloseWithError(0, "")
+		return nil, err
+	}
+	armed.Store(true)
+	chunk := make([]byte, 1000)
+	for range 6 {
+		if _, werr := ust.Write(chunk); werr != nil {
+			_ = qconn.CloseWithError(0, "")
+			return nil, werr
+		}
+	}
+	_ = ust.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for qconn.ConnectionStats().PacketsLost < minHandshakeLossDegraded {
+		if time.Now().After(deadline) {
+			_ = qconn.CloseWithError(0, "")
+			return nil, errors.New("timed out waiting for multi-packet QUIC loss")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return qconn, nil
+}
+
 // ── Cold-start runRace lossy winner deferral ─────────────────────────────────
 
 func TestColdStartRunRaceCleanWinnerBeatsLossyWinner(t *testing.T) {
@@ -429,9 +484,6 @@ func TestColdStartRunRaceCleanWinnerBeatsLossyWinner(t *testing.T) {
 	key := testHostKey(t)
 	node := startTestNode(t, key, "", echoBackend)
 
-	// Drop the first 2 outgoing UDP packets from the direct socket so QUIC's
-	// handshake retransmits and finishes with PacketsLost >= 1.
-	var dropCount atomic.Int32
 	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 	relayCh := make(chan struct{})
 	r := &runner{
@@ -443,8 +495,8 @@ func TestColdStartRunRaceCleanWinnerBeatsLossyWinner(t *testing.T) {
 			PeerRelayWindow:  20 * time.Millisecond,
 			LossyGraceWindow: 2 * time.Second,
 			startRelayFn: func(ctx context.Context, ch chan<- *winner) {
-				// Wait slightly so the lossy direct handshake completes first, then
-				// offer a clean central-relay winner inside LossyGraceWindow.
+				// Wait until runRace defers the multi-packet lossy direct winner
+				// and arms LossyGraceWindow, then offer a clean relay winner.
 				select {
 				case <-relayCh:
 				case <-ctx.Done():
@@ -456,25 +508,14 @@ func TestColdStartRunRaceCleanWinnerBeatsLossyWinner(t *testing.T) {
 		transport:   tr,
 		upgradeKick: make(chan struct{}, 1),
 		degradeWake: make(chan struct{}, 1),
-		udpTransport: udpTransport{
-			newSocket: func() (net.PacketConn, error) {
-				pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-				if err != nil {
-					return nil, err
-				}
-				return &dropPacketConn{
-					PacketConn: pc,
-					dropFn: func(_ int64, _ net.Addr) bool {
-						return dropCount.Add(1) <= 3
-					},
-				}, nil
-			},
-		},
 	}
 	if err := r.initUDP(context.Background(), &r.waiter); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(r.shutdownUDP)
+	r.dialFn = func(ctx context.Context, addr net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+		return dialWithMultiPacketLoss(t, ctx, addr, tlsCfg, qc)
+	}
 	r.tlsx = pinTLSDirect(key.Public().(ed25519.PublicKey), "", 0)
 
 	// Release the clean relay deterministically the instant runRace defers the
@@ -508,7 +549,6 @@ func TestColdStartRunRaceLossyFallbackAdoptedWhenNoCleanWinner(t *testing.T) {
 	key := testHostKey(t)
 	node := startTestNode(t, key, "", echoBackend)
 
-	var dropCount atomic.Int32
 	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 	r := &runner{
 		cfg: Config{
@@ -526,25 +566,14 @@ func TestColdStartRunRaceLossyFallbackAdoptedWhenNoCleanWinner(t *testing.T) {
 		transport:   tr,
 		upgradeKick: make(chan struct{}, 1),
 		degradeWake: make(chan struct{}, 1),
-		udpTransport: udpTransport{
-			newSocket: func() (net.PacketConn, error) {
-				pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-				if err != nil {
-					return nil, err
-				}
-				return &dropPacketConn{
-					PacketConn: pc,
-					dropFn: func(_ int64, _ net.Addr) bool {
-						return dropCount.Add(1) <= 3
-					},
-				}, nil
-			},
-		},
 	}
 	if err := r.initUDP(context.Background(), &r.waiter); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(r.shutdownUDP)
+	r.dialFn = func(ctx context.Context, addr net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+		return dialWithMultiPacketLoss(t, ctx, addr, tlsCfg, qc)
+	}
 	r.tlsx = pinTLSDirect(key.Public().(ed25519.PublicKey), "", 0)
 
 	p := peer{cands: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}}}
@@ -559,8 +588,8 @@ func TestColdStartRunRaceLossyFallbackAdoptedWhenNoCleanWinner(t *testing.T) {
 	if w.kind != "direct" {
 		t.Fatalf("winner.kind = %q, want direct fallback", w.kind)
 	}
-	if w.handshakeLost == 0 {
-		t.Fatalf("expected handshakeLost > 0 on lossy fallback, got 0")
+	if w.handshakeLost < minHandshakeLossDegraded {
+		t.Fatalf("expected handshakeLost >= %d on lossy fallback, got %d", minHandshakeLossDegraded, w.handshakeLost)
 	}
 }
 

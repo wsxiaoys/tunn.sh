@@ -285,11 +285,47 @@ func TestAutoMigrateOnConnectedSkipsNonDirectAndNilConn(t *testing.T) {
 	ecRelay, _ := startLoopbackExitConnAndSession(t, "relay")
 	ecEmpty, _ := startLoopbackExitConnAndSession(t, "")
 
+	// Peer-relay ExitConn subscribes to RoamCh with EnablePortHop=false and CloseOnRoamFail=true.
+	{
+		var (
+			prSub      atomic.Bool
+			prCfg      dial.ExitMigrateConfig
+			prReleased atomic.Bool
+		)
+		roamCh := make(chan link.NetChange, 1)
+		release := AutoMigrateOnConnected(AutoMigrateOptions{
+			Target: "exit-node",
+			SubscribeRoam: func(context.Context) (<-chan link.NetChange, func()) {
+				prSub.Store(true)
+				return roamCh, func() { prReleased.Store(true) }
+			},
+			Configure: func(mcfg *dial.ExitMigrateConfig) {
+				prCfg = *mcfg
+				mcfg.RoamCh = nil
+			},
+		})(ecPeerRelay, sess)
+		if !prSub.Load() {
+			t.Fatal("peer-relay: expected SubscribeRoam to be called")
+		}
+		if release == nil {
+			t.Fatal("peer-relay: expected non-nil release func")
+		}
+		if prCfg.EnablePortHop {
+			t.Fatal("peer-relay: EnablePortHop must be false")
+		}
+		if !prCfg.CloseOnRoamFail || prCfg.RoamCh != roamCh {
+			t.Fatalf("peer-relay: CloseOnRoamFail=%v RoamCh=%v, want true and roamCh", prCfg.CloseOnRoamFail, prCfg.RoamCh)
+		}
+		release()
+		if !prReleased.Load() {
+			t.Fatal("peer-relay: release did not invoke SubscribeRoam release")
+		}
+	}
+
 	cases := []struct {
 		name string
 		ec   *dial.ExitConn
 	}{
-		{name: "peer-relay", ec: ecPeerRelay},
 		{name: "relay", ec: ecRelay},
 		{name: "empty-pathkind", ec: ecEmpty},
 		{name: "nil-exitconn", ec: nil},

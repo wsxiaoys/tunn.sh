@@ -23,8 +23,15 @@ type raceOpts struct {
 	// closes its connection and exits without canceling other in-flight stages
 	// (such as peer-relay).
 	acceptDirect func(*winner) bool
+	// deferPeerRelayForDirect, when true alongside eagerPeerRelay, consumes and
+	// dials peer-relay/AMP offers eagerly at t=0 but briefly holds a completed
+	// peer-relay winner while direct candidates are still actively in flight.
+	deferPeerRelayForDirect bool
+	// onPeerRelayRejected, when non-nil, is invoked when an in-race peer-relay
+	// candidate is rejected by acceptDirect so it can enter rejection cooldown.
+	onPeerRelayRejected func(relayName string)
 	// skipPeerRelays, when non-empty, skips all named peer relay offers (active
-	// peer relay plus any recently degraded peer relays in cooldown).
+	// peer relay plus any recently degraded or rejected peer relays in cooldown).
 	skipPeerRelays map[string]bool
 	// peerRelaySignalTimeout bounds how long peerRelayStage waits for the first
 	// eligible peer-relay/AMP offer on the trickle stream. Zero follows raceCtx

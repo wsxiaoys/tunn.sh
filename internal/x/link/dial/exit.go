@@ -25,9 +25,10 @@ type ExitConn struct {
 	PathKind  string
 	RelayName string
 
-	closeOnce sync.Once
-	closeErr  error
-	closed    atomic.Bool
+	closeOnce  sync.Once
+	closeErr   error
+	closed     atomic.Bool
+	roamClosed atomic.Bool
 
 	newSocket      func() (net.PacketConn, error)
 	listenUDP      func(network, addr string) (net.PacketConn, error)
@@ -102,6 +103,13 @@ func (e *ExitConn) closeCore() error {
 		}
 	})
 	return e.closeErr
+}
+
+// ClosedByRoam reports whether this ExitConn was closed proactively by
+// StartAutoMigrate in response to a network roam event (rather than a path or
+// relay failure), so upper layers do not falsely poison degraded-relay caches.
+func (e *ExitConn) ClosedByRoam() bool {
+	return e != nil && e.roamClosed.Load()
 }
 
 // PeerIP returns the underlying peer IP targeted by this exit connection:
@@ -211,20 +219,25 @@ func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 		}
 	}()
 
+	peerRelayOnly := cfg.PeerRelayOnly && !cfg.DirectOnly
 	r.token = newToken()
 	defer r.clearPendingPunch()
 
-	p, err := r.learnNoEarly(ctx)
-	if err != nil {
-		return nil, err
+	var p peer
+	if !peerRelayOnly {
+		var err error
+		p, err = r.learnNoEarly(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if p.token != "" {
+			r.token = p.token
+		}
+		if p.hostPub == nil {
+			return nil, errors.New("dial: exit target missing host key")
+		}
+		r.tlsx = pinTLSExit(p.hostPub, r.token)
 	}
-	if p.token != "" {
-		r.token = p.token
-	}
-	if p.hostPub == nil {
-		return nil, errors.New("dial: exit target missing host key")
-	}
-	r.tlsx = pinTLSExit(p.hostPub, r.token)
 
 	var skipPeerRelays map[string]bool
 	for _, raw := range cfg.ExcludePeerRelays {
@@ -239,12 +252,13 @@ func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 	}
 
 	w, _, err := r.runRace(ctx, p, raceOpts{
-		allowRelay:     false,
-		allowPeerRelay: !cfg.DirectOnly,
-		eagerPeerRelay: cfg.PeerRelayOnly && !cfg.DirectOnly,
-		skipDirectIPs:  cfg.SkipDirectIPs,
-		skipPeerRelays: skipPeerRelays,
-		peerRelayOnly:  cfg.PeerRelayOnly && !cfg.DirectOnly,
+		allowRelay:              false,
+		allowPeerRelay:          !cfg.DirectOnly,
+		eagerPeerRelay:          !cfg.DirectOnly,
+		deferPeerRelayForDirect: !cfg.DirectOnly && !peerRelayOnly,
+		skipDirectIPs:           cfg.SkipDirectIPs,
+		skipPeerRelays:          skipPeerRelays,
+		peerRelayOnly:           peerRelayOnly,
 	})
 	if err != nil {
 		return nil, err

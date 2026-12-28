@@ -9,8 +9,9 @@ import (
 )
 
 const (
-	defaultPortHopInterval = 2 * time.Second
-	defaultPortHopCooldown = 60 * time.Second
+	defaultPortHopInterval     = 2 * time.Second
+	defaultPortHopCooldown     = 60 * time.Second
+	defaultPortHopFailCooldown = 3 * time.Second
 )
 
 type exitDegradeEval struct {

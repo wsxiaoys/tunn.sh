@@ -88,6 +88,12 @@ func (w *ConnSession) Closed() <-chan struct{} {
 	return w.ec.Conn.Context().Done()
 }
 
+// ClosedByRoam reports whether the underlying ExitConn was closed proactively
+// due to a network roam event so exit.Client skips degraded-relay poisoning.
+func (w *ConnSession) ClosedByRoam() bool {
+	return w != nil && w.ec != nil && w.ec.ClosedByRoam()
+}
+
 func (w *ConnSession) Close() error {
 	serr := w.sess.Close()
 	cerr := w.ec.Close()

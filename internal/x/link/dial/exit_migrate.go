@@ -251,16 +251,29 @@ func (e *ExitConn) migrateWithGate(ctx context.Context, gate func(probeRTT time.
 }
 
 // StartAutoMigrate starts a background goroutine that listens on cfg.RoamCh for
-// roam/wake migrations and, when cfg.EnablePortHop is true, periodically checks
-// QUIC stats for sustained soft degradation to trigger make-before-break
-// source-port hopping.
+// roam/wake migrations and, when cfg.EnablePortHop is true on direct /
+// direct-wan paths, periodically checks QUIC stats for sustained soft
+// degradation to trigger make-before-break source-port hopping.
 //
-// It is a clean no-op for non-migratable paths (such as peer-relay), when
-// cfg.RoamCh is nil and cfg.EnablePortHop is false, when ExitConn is already
-// closed, or if StartAutoMigrate was already called on this ExitConn. Calling
-// ExitConn.Close() stops the goroutine and waits for it to exit cleanly.
+// For peer-relay ExitConns, QUIC active migration and source-port hopping do
+// not apply, but cfg.RoamCh is still watched so network roams immediately
+// trigger OnFailed and (when CloseOnRoamFail is true) proactive roam-marked
+// closure for fast redial without falsely poisoning degraded-relay caches.
+//
+// It is a clean no-op when ExitConn or Conn is nil, for non-direct non-peer-relay
+// paths, when neither RoamCh nor direct EnablePortHop is active, when ExitConn
+// is already closed, or if StartAutoMigrate was already called on this ExitConn.
 func (e *ExitConn) StartAutoMigrate(ctx context.Context, cfg ExitMigrateConfig) {
-	if !e.migratable() || (cfg.RoamCh == nil && !cfg.EnablePortHop) {
+	if e == nil || e.Conn == nil {
+		return
+	}
+	isDirect := e.migratable()
+	isPeerRelay := e.PathKind == "peer-relay"
+	if !isDirect && !isPeerRelay {
+		return
+	}
+	enablePortHop := isDirect && cfg.EnablePortHop
+	if cfg.RoamCh == nil && !enablePortHop {
 		return
 	}
 	if ctx == nil {
@@ -329,18 +342,18 @@ func (e *ExitConn) StartAutoMigrate(ctx context.Context, cfg ExitMigrateConfig) 
 			err      error
 		}
 		var (
-			seq           uint64
-			inFlight      bool
-			inCancel      context.CancelFunc
-			outcomeCh     = make(chan migrateOutcome, 2)
-			roamCh        = cfg.RoamCh
-			portHops      int
-			lastPortHopAt time.Time
-			tracker       exitDegradeTracker
-			hopTicker     *time.Ticker
-			hopTickCh     <-chan time.Time
+			seq                  uint64
+			inFlight             bool
+			inCancel             context.CancelFunc
+			outcomeCh            = make(chan migrateOutcome, 2)
+			roamCh               = cfg.RoamCh
+			portHops             int
+			portHopCooldownUntil time.Time
+			tracker              exitDegradeTracker
+			hopTicker            *time.Ticker
+			hopTickCh            <-chan time.Time
 		)
-		if cfg.EnablePortHop {
+		if enablePortHop {
 			tracker.anchor(statsFn(), 0)
 			hopTicker = time.NewTicker(portHopInterval)
 			hopTickCh = hopTicker.C
@@ -382,8 +395,10 @@ func (e *ExitConn) StartAutoMigrate(ctx context.Context, cfg ExitMigrateConfig) 
 						return
 					}
 					portHops++
-					lastPortHopAt = nowFn()
 					if res.ok {
+						// Only arm the full 60s port-hop cooldown when a hop
+						// actually succeeded.
+						portHopCooldownUntil = nowFn().Add(portHopCooldown)
 						tracker.anchor(statsFn(), res.probeRTT)
 						if cfg.OnMigrated != nil {
 							cfg.OnMigrated(res.probeRTT)
@@ -393,14 +408,15 @@ func (e *ExitConn) StartAutoMigrate(ctx context.Context, cfg ExitMigrateConfig) 
 						}
 					} else {
 						tracker.resetSuspect()
-						// When the current path is in a confirmed 100% silent
-						// blackhole (lossRate >= 1.0) and a fresh source-port
-						// probe also failed with a transport/timeout error, the
-						// remote IP itself is unreachable; exhaust immediately
-						// instead of stalling behind the 60s soft-degradation
-						// PortHopCooldown (> QUIC idle timeout).
-						silentProbeFailed := res.lossRate >= 1.0 && res.err != nil
-						if silentProbeFailed || portHops >= portHopMaxHops || e.retiredCount() >= maxRetiredUDP {
+						// A transport/timeout error on a fresh source port
+						// proves the remote IP itself is unreachable/blackholed
+						// rather than per-5-tuple throttled: exhaust immediately
+						// instead of stalling behind a 60s cooldown. On a
+						// gate-rejected hop (res.err == nil), use a short retry
+						// cooldown so active degradation retries/exhausts promptly.
+						failCD := min(portHopCooldown, defaultPortHopFailCooldown)
+						portHopCooldownUntil = nowFn().Add(failCD)
+						if res.err != nil || portHops >= portHopMaxHops || e.retiredCount() >= maxRetiredUDP {
 							if exhaustPortHop(res.prevRTT, res.lossRate) {
 								return
 							}
@@ -410,8 +426,8 @@ func (e *ExitConn) StartAutoMigrate(ctx context.Context, cfg ExitMigrateConfig) 
 				}
 				if res.ok {
 					portHops = 0
-					lastPortHopAt = time.Time{}
-					if cfg.EnablePortHop {
+					portHopCooldownUntil = time.Time{}
+					if enablePortHop {
 						tracker.anchor(statsFn(), res.probeRTT)
 					}
 					if cfg.OnMigrated != nil {
@@ -430,15 +446,32 @@ func (e *ExitConn) StartAutoMigrate(ctx context.Context, cfg ExitMigrateConfig) 
 					cfg.OnFailed(res.err)
 				}
 				if cfg.CloseOnRoamFail {
+					e.roamClosed.Store(true)
 					_ = e.closeCore()
 					return
 				}
 			case ev, ok := <-roamCh:
 				if !ok {
-					if !cfg.EnablePortHop {
+					if !enablePortHop {
 						return
 					}
 					roamCh = nil
+					continue
+				}
+				if isPeerRelay {
+					// Peer-relay / AMP Geneve bindings are tied to the pre-roam
+					// 5-tuple and cannot 1-RTT QUIC migrate: fail fast on roam
+					// so degraded caches clear and upper layers redial
+					// immediately without a 60s blackout or false relay poisoning.
+					err := fmt.Errorf("dial: peer-relay exit requires redial after roam (%s)", ev.Reason)
+					if cfg.OnFailed != nil {
+						cfg.OnFailed(err)
+					}
+					if cfg.CloseOnRoamFail {
+						e.roamClosed.Store(true)
+						_ = e.closeCore()
+						return
+					}
 					continue
 				}
 				if inFlight {
@@ -460,6 +493,7 @@ func (e *ExitConn) StartAutoMigrate(ctx context.Context, cfg ExitMigrateConfig) 
 						cfg.OnFailed(err)
 					}
 					if cfg.CloseOnRoamFail {
+						e.roamClosed.Store(true)
 						_ = e.closeCore()
 						return
 					}
@@ -502,7 +536,7 @@ func (e *ExitConn) StartAutoMigrate(ctx context.Context, cfg ExitMigrateConfig) 
 					}
 					continue
 				}
-				if !lastPortHopAt.IsZero() && nowFn().Sub(lastPortHopAt) < portHopCooldown {
+				if !portHopCooldownUntil.IsZero() && nowFn().Before(portHopCooldownUntil) {
 					continue
 				}
 				if portHops >= portHopMaxHops {

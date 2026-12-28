@@ -51,22 +51,28 @@ func AutoMigrateOnConnected(opts AutoMigrateOptions) func(ec *dial.ExitConn, ses
 }
 
 // AttachAutoMigrate starts QUIC active connection migration and/or source-port
-// hopping on a direct or direct-wan ExitConn. For non-direct paths (such as
-// peer-relay or relay) or a nil ExitConn/Conn, it is a no-op returning nil.
-// When opts.SubscribeRoam is non-nil, it subscribes using ec.Conn.Context()
-// and returns the subscription release function.
+// hopping on a direct or direct-wan ExitConn, and roam-triggered fail-fast
+// teardown on a peer-relay ExitConn when opts.SubscribeRoam (or Configure) is
+// set. For other paths (such as relay) or a nil ExitConn/Conn, it is a no-op
+// returning nil. When opts.SubscribeRoam is non-nil, it subscribes using
+// ec.Conn.Context() and returns the subscription release function.
 func AttachAutoMigrate(ec *dial.ExitConn, sess *exit.Session, opts AutoMigrateOptions) func() {
 	if ec == nil || ec.Conn == nil {
 		return nil
 	}
-	if ec.PathKind != "direct" && ec.PathKind != "direct-wan" {
+	isDirect := ec.PathKind == "direct" || ec.PathKind == "direct-wan"
+	isPeerRelay := ec.PathKind == "peer-relay"
+	if !isDirect && !isPeerRelay {
+		return nil
+	}
+	if isPeerRelay && opts.SubscribeRoam == nil && opts.Configure == nil {
 		return nil
 	}
 	target := NormalizeTarget(opts.Target)
 	connCtx := ec.Conn.Context()
 	mcfg := dial.ExitMigrateConfig{
-		EnablePortHop:           env.Bool("TUNN_EXIT_PORT_HOP", true),
-		CloseOnPortHopExhausted: true,
+		EnablePortHop:           isDirect && env.Bool("TUNN_EXIT_PORT_HOP", true),
+		CloseOnPortHopExhausted: isDirect,
 		OnMigrated: func(probeRTT time.Duration) {
 			if sess != nil {
 				sess.SetPathKind(ec.PathKind)

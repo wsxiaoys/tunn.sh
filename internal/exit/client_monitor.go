@@ -42,6 +42,17 @@ func sessionHasStats(sess ExitSession) bool {
 	return ok
 }
 
+type sessionRoamCloseProvider interface {
+	ClosedByRoam() bool
+}
+
+func sessionClosedByRoam(sess ExitSession) bool {
+	if rp, ok := sess.(sessionRoamCloseProvider); ok {
+		return rp.ClosedByRoam()
+	}
+	return false
+}
+
 func (c *Client) prepareProbeLocked(
 	node ExitNode,
 	myGen uint64,
@@ -263,7 +274,7 @@ func (c *Client) sessionMonitorLoop(
 			return
 		}
 		cancelActiveProbe()
-		if curStatus == StatusPeerRelay && curRelayName != "" {
+		if curStatus == StatusPeerRelay && curRelayName != "" && !sessionClosedByRoam(curMS.sess) {
 			c.markRelayDegraded(node, curRelayName)
 		}
 		c.evictActiveSession(myGen, curMS, errSessionClosed)
@@ -377,6 +388,30 @@ func (c *Client) sessionMonitorLoop(
 			if healthyWindow {
 				degradeAttempt = 0
 				nextDegradeProbeAt = time.Time{}
+			}
+
+			if curStatus == StatusDirectWAN && degradedTrigger {
+				stats.tr.ResetSuspect()
+				if c.peerRelayDialFn != nil && !(probePending > 0 && probeEmergency) &&
+					(nextDegradeProbeAt.IsZero() || !now.Before(nextDegradeProbeAt)) {
+					c.logf("exit: direct-wan degraded node=%s rtt=%s loss=%.0f%%",
+						node.Name, curRTT.Round(time.Millisecond), curLoss*100)
+					degradedCur := pathscore.Snapshot{
+						Kind:     string(StatusDirectWAN),
+						RTT:      curRTT,
+						LossRate: curLoss,
+						LossDeg:  pathscore.IsLossDegraded(curLoss, curRTT),
+					}
+					opts := makeSwitchOpts(now, true)
+					probeSeq++
+					probePending = 0
+					probeEmergency = true
+					probeTryRelayAfter = false
+					pctx := newProbeContext()
+					exclude := c.excludedRelaysFor(node.Name, "")
+					launchProbe(probeSeq, pctx, c.peerRelayDialFn, true, true, exclude, degradedCur, opts)
+					continue
+				}
 			}
 
 			if curStatus == StatusDirectWAN && c.peerRelayDialFn != nil {
