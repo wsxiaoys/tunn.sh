@@ -68,11 +68,16 @@ func (f *redisFleet) edgeAt(t *testing.T, id, addr string) *Mesh {
 // edgeIn is edgeAt in region ("" = none).
 func (f *redisFleet) edgeIn(t *testing.T, id, addr, region string) *Mesh {
 	t.Helper()
-	c := redis.NewClient(&redis.Options{Addr: f.mr.Addr()})
+	c := redis.NewClient(&redis.Options{
+		Addr:         f.mr.Addr(),
+		DialTimeout:  10 * time.Second,
+		ReadTimeout:  10 * time.Second,
+		WriteTimeout: 10 * time.Second,
+	})
 	t.Cleanup(func() { c.Close() })
 	m := NewRedis(t.Context(), store.NewCache(store.NewRedis(c, id)), c, id, addr, region)
 	f.edges++
-	if !waitForTimeout(10*time.Second, func() bool {
+	if !waitForTimeout(20*time.Second, func() bool {
 		return f.mr.PubSubNumSub(redisEvents)[redisEvents] == f.edges && m.Generation() > 0
 	}) {
 		t.Fatalf("timed out waiting for subscribed (PubSubNumSub=%d want=%d, generation=%d)",

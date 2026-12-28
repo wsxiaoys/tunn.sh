@@ -428,7 +428,7 @@ func (t *Transport) DialRelay(ctx context.Context) (link.Duplex, error) {
 			case <-waited:
 			case <-time.After(relayStderrGrace):
 			}
-			isTimeout := timedOut.Load() || !stopped
+			isTimeout := timedOut.Load() || !stopped || errors.Is(err, os.ErrDeadlineExceeded)
 			if isTimeout {
 				// Retire a potentially half-open ControlMaster with `-O stop`
 				// (unlinking the socket for subsequent callers without killing

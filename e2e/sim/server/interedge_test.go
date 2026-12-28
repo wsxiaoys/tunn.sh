@@ -638,6 +638,8 @@ func TestInterEdgeSimCrossEdgePeerRelayFailover(t *testing.T) {
 	cfg.directCandidates = false
 	cfg.disableRelayFirst = true
 	cfg.peerRelayLatency = 5 * time.Millisecond
+	cfg.peerRelayWindow = 2 * time.Second
+	cfg.upgradeWindow = 2 * time.Second
 	cfg.numPeerRelays = 2
 	cfg.nodeEdges = map[string]string{
 		"target":       "edge-a",
