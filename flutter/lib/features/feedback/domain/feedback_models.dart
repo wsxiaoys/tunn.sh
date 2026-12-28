@@ -21,7 +21,7 @@ class DeviceFeedbackInfo {
   final String osVersion;
   final String deviceModel;
 
-  Map<String, Object?> toMetaMap({String? diagnostics}) {
+  Map<String, Object?> toMetaMap({String? diagnostics, int? dialProbeRounds}) {
     final map = <String, Object?>{};
     if (platform.trim().isNotEmpty) map['platform'] = platform.trim();
     if (appVersion.trim().isNotEmpty) map['appVersion'] = appVersion.trim();
@@ -30,6 +30,9 @@ class DeviceFeedbackInfo {
     if (deviceModel.trim().isNotEmpty) map['deviceModel'] = deviceModel.trim();
     final trimmedDiag = diagnostics?.trim() ?? '';
     if (trimmedDiag.isNotEmpty) map['diagnostics'] = trimmedDiag;
+    if (dialProbeRounds != null && dialProbeRounds >= 0) {
+      map['dialProbeRounds'] = dialProbeRounds;
+    }
     return map;
   }
 
@@ -110,6 +113,7 @@ class FeedbackSubmission {
     this.diagnostics,
     this.debugLog,
     this.screenshots = const <Uint8List>[],
+    this.dialProbeRounds,
   });
 
   final String message;
@@ -118,4 +122,5 @@ class FeedbackSubmission {
   final String? diagnostics;
   final DebugLogAttachment? debugLog;
   final List<Uint8List> screenshots;
+  final int? dialProbeRounds;
 }

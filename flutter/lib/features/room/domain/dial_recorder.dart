@@ -118,6 +118,7 @@ class DialRecorderFeedbackPayload {
     this.knownNodes = const <String>[],
     this.debugLogFileName,
     this.debugLogContent,
+    this.dialProbeRounds,
   });
 
   final String message;
@@ -125,6 +126,7 @@ class DialRecorderFeedbackPayload {
   final List<String> knownNodes;
   final String? debugLogFileName;
   final String? debugLogContent;
+  final int? dialProbeRounds;
 }
 
 /// Callback supplied by the app layer to redact and upload a

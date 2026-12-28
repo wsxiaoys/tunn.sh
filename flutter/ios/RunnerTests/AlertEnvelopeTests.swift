@@ -225,7 +225,7 @@ final class AlertEnvelopeTests: XCTestCase {
   }
 
   /// Verifies valid alert vectors across multi-key (`keys`) and APNs single-key
-  /// (`v: 1`, `host_ed25519`, singular `key`) wire formats.
+  /// (`v: 1`, singular `key`) wire formats.
   func testValidAlertVectorsOpenAndRoundTripUserInfo() throws {
     let vectors = try loadVectors()
     let keychain = makeKeychain(from: vectors)
@@ -292,7 +292,6 @@ final class AlertEnvelopeTests: XCTestCase {
         "id": vec.id,
         "room": vec.roomId,
         "node": vec.nodeName,
-        "host_ed25519": vectors.identities.host.sshPub,
         "ct": vec.ct,
         "sig": vec.sig,
         "key": recipientKey,
@@ -608,6 +607,105 @@ final class AlertEnvelopeTests: XCTestCase {
       XCTAssertEqual(actual.subtitle, c.expectedSubtitle, "live_summary[\(c.name)].subtitle")
       XCTAssertEqual(actual.urgency != .done, c.expectedOngoing, "live_summary[\(c.name)].ongoing")
       XCTAssertEqual(actual.urgency.rawValue, c.expectedUrgency, "live_summary[\(c.name)].urgency")
+    }
+  }
+
+  // MARK: - Outer APNs Transport Contract (testdata/contracts/push_transport.json)
+
+  func testOuterApnsPushTransportContractMatchesSwiftModels() throws {
+    let fixtureURL = repoRootURL().appendingPathComponent("testdata/contracts/push_transport.json")
+    let data = try Data(contentsOf: fixtureURL)
+    let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    XCTAssertEqual(doc["version"] as? Int, 1)
+    XCTAssertEqual(doc["contract"] as? String, "push_transport")
+
+    let apns = try XCTUnwrap(doc["apns"] as? [String: Any])
+
+    // 1. Alert outer APNs payload
+    let alertCase = try XCTUnwrap(apns["alert"] as? [String: Any])
+    let alertHeaders = try XCTUnwrap(alertCase["headers"] as? [String: String])
+    XCTAssertEqual(alertHeaders["apns-push-type"], "alert")
+    XCTAssertEqual(alertHeaders["apns-priority"], "10")
+    let alertWire = try XCTUnwrap(alertCase["wire"] as? [String: Any])
+    let alertAps = try XCTUnwrap(alertWire["aps"] as? [String: Any])
+    XCTAssertEqual(alertAps["mutable-content"] as? Int, 1)
+    let alertTunn = try XCTUnwrap(alertWire["tunn"] as? [String: Any])
+    XCTAssertNil(alertTunn["host_ed25519"], "removed host_ed25519 must not appear in APNs tunn payload")
+    XCTAssertNil(PushAlertDismiss.from(userInfo: alertWire))
+    let decodedAlert = try XCTUnwrap(PushAlertEnvelope.from(userInfo: alertWire))
+    XCTAssertEqual(decodedAlert.v, 1)
+    XCTAssertEqual(decodedAlert.id, alertTunn["id"] as? String)
+    XCTAssertEqual(decodedAlert.room, alertTunn["room"] as? String)
+    XCTAssertEqual(decodedAlert.node, alertTunn["node"] as? String)
+    XCTAssertEqual(decodedAlert.ct, alertTunn["ct"] as? String)
+    XCTAssertEqual(decodedAlert.sig, alertTunn["sig"] as? String)
+    XCTAssertEqual(decodedAlert.keys, ["": try XCTUnwrap(alertTunn["key"] as? String)])
+
+    // 2. Dismiss outer APNs payload
+    let dismissCase = try XCTUnwrap(apns["dismiss"] as? [String: Any])
+    let dismissHeaders = try XCTUnwrap(dismissCase["headers"] as? [String: String])
+    XCTAssertEqual(dismissHeaders["apns-push-type"], "background")
+    XCTAssertEqual(dismissHeaders["apns-priority"], "5")
+    let dismissWire = try XCTUnwrap(dismissCase["wire"] as? [String: Any])
+    let dismissAps = try XCTUnwrap(dismissWire["aps"] as? [String: Any])
+    XCTAssertEqual(dismissAps["content-available"] as? Int, 1)
+    let dismissTunn = try XCTUnwrap(dismissWire["tunn"] as? [String: Any])
+    XCTAssertNil(PushAlertEnvelope.from(userInfo: dismissWire))
+    let decodedDismiss = try XCTUnwrap(PushAlertDismiss.from(userInfo: dismissWire))
+    XCTAssertEqual(decodedDismiss.v, 1)
+    XCTAssertEqual(decodedDismiss.action, "dismiss")
+    XCTAssertEqual(decodedDismiss.id, dismissTunn["id"] as? String)
+    XCTAssertEqual(decodedDismiss.room, dismissTunn["room"] as? String)
+    XCTAssertEqual(decodedDismiss.node, dismissTunn["node"] as? String)
+    XCTAssertEqual(decodedDismiss.sig, dismissTunn["sig"] as? String)
+
+    // 3. Live Activity outer APNs payloads (start, update, end)
+    let liveCases = try XCTUnwrap(apns["live_activity"] as? [[String: Any]])
+    XCTAssertEqual(liveCases.count, 3)
+    for row in liveCases {
+      let name = try XCTUnwrap(row["name"] as? String)
+      let headers = try XCTUnwrap(row["headers"] as? [String: String])
+      XCTAssertEqual(headers["apns-push-type"], "liveactivity", "live_activity/\(name)")
+      XCTAssertTrue(
+        headers["apns-topic"]?.hasSuffix(".push-type.liveactivity") == true,
+        "live_activity/\(name) topic"
+      )
+      let wire = try XCTUnwrap(row["wire"] as? [String: Any])
+      let aps = try XCTUnwrap(wire["aps"] as? [String: Any])
+      let event = try XCTUnwrap(aps["event"] as? String)
+      XCTAssertEqual(event, name, "live_activity/\(name) event")
+      XCTAssertNotNil(aps["timestamp"] as? Int, "live_activity/\(name) timestamp")
+
+      if event == "start" {
+        XCTAssertEqual(aps["attributes-type"] as? String, "TunnAgentsAttributes")
+        XCTAssertNotNil(aps["attributes"] as? [String: Any])
+        XCTAssertNotNil(aps["stale-date"] as? Int)
+        let alert = try XCTUnwrap(aps["alert"] as? [String: Any])
+        XCTAssertEqual(alert["title"] as? String, "tunn.sh")
+        XCTAssertEqual(alert["sound"] as? String, "silent.caf")
+      } else if event == "update" {
+        XCTAssertNotNil(aps["stale-date"] as? Int)
+      } else if event == "end" {
+        XCTAssertNotNil(aps["dismissal-date"] as? Int)
+      }
+
+      let contentStateObj = try XCTUnwrap(aps["content-state"] as? [String: Any])
+      let contentStateData = try JSONSerialization.data(withJSONObject: contentStateObj)
+      let counts = try JSONDecoder().decode(TunnLiveActivityCounts.self, from: contentStateData)
+      XCTAssertEqual(counts.working, contentStateObj["working"] as? Int, "live_activity/\(name)")
+      XCTAssertEqual(counts.blocked, contentStateObj["blocked"] as? Int, "live_activity/\(name)")
+      XCTAssertEqual(counts.error, contentStateObj["error"] as? Int, "live_activity/\(name)")
+      XCTAssertEqual(counts.done, contentStateObj["done"] as? Int, "live_activity/\(name)")
+
+      #if canImport(ActivityKit) && os(iOS)
+      if #available(iOS 16.2, *) {
+        let state = try JSONDecoder().decode(TunnAgentsAttributes.ContentState.self, from: contentStateData)
+        XCTAssertEqual(state.working, counts.working, "live_activity/\(name)")
+        XCTAssertEqual(state.blocked, counts.blocked, "live_activity/\(name)")
+        XCTAssertEqual(state.error, counts.error, "live_activity/\(name)")
+        XCTAssertEqual(state.done, counts.done, "live_activity/\(name)")
+      }
+      #endif
     }
   }
 }

@@ -32,6 +32,7 @@ Future<void> submitDialRecorderFeedback({
       rawContent: payload.debugLogContent,
       redactor: redactor,
     ),
+    dialProbeRounds: payload.dialProbeRounds,
   );
 
   await feedbackService.submit(submission);

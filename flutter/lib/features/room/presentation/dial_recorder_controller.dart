@@ -308,6 +308,7 @@ class DialRecorderController extends ChangeNotifier {
             .toList(growable: false),
         debugLogFileName: _recordedLogContent != null ? 'debug.log' : null,
         debugLogContent: _recordedLogContent,
+        dialProbeRounds: _round,
       );
 
       await submitter(payload);

@@ -21,21 +21,24 @@ class TunnFirebaseMessagingService : FirebaseMessagingService() {
     override fun onMessageReceived(message: RemoteMessage) {
         super.onMessageReceived(message)
 
-        val liveSummary = PushLiveSummary.fromFcmData(message.data)
-        if (liveSummary != null) {
-            val store = PushKeyStore(applicationContext)
-            if (store.isLiveActivityEnabled()) {
-                TunnNotificationHelper.showLiveSummaryNotification(
-                    context = applicationContext,
-                    working = liveSummary.working,
-                    blocked = liveSummary.blocked,
-                    error = liveSummary.error,
-                    done = liveSummary.done,
-                    isEnd = liveSummary.isEnd,
-                )
-            } else {
-                TunnNotificationHelper.cancelLiveSummaryNotification(applicationContext)
-            }
+        if (handleLiveSummaryMessage(
+                data = message.data,
+                store = PushKeyStore(applicationContext),
+                show = { summary ->
+                    TunnNotificationHelper.showLiveSummaryNotification(
+                        context = applicationContext,
+                        working = summary.working,
+                        blocked = summary.blocked,
+                        error = summary.error,
+                        done = summary.done,
+                        isEnd = summary.isEnd,
+                    )
+                },
+                cancel = {
+                    TunnNotificationHelper.cancelLiveSummaryNotification(applicationContext)
+                },
+            )
+        ) {
             return
         }
 
@@ -96,6 +99,33 @@ class TunnFirebaseMessagingService : FirebaseMessagingService() {
                     presentation = null,
                 )
             }
+        }
+    }
+
+    internal companion object {
+        /**
+         * Processes an incoming FCM data map as a `live_summary` update.
+         * Returns `true` if [data] parsed as a [PushLiveSummary] (whether
+         * applied, cancelled because Live Activity is disabled, or dropped due
+         * to out-of-order `tunn_ts`), or `false` if [data] is not a live
+         * summary message.
+         */
+        internal fun handleLiveSummaryMessage(
+            data: Map<String, String>,
+            store: PushKeyStore,
+            show: (PushLiveSummary) -> Unit,
+            cancel: () -> Unit,
+        ): Boolean {
+            val liveSummary = PushLiveSummary.fromFcmData(data) ?: return false
+            if (!store.isLiveActivityEnabled()) {
+                cancel()
+                return true
+            }
+            if (!store.acceptLiveSummaryTimestamp(liveSummary.timestamp)) {
+                return true
+            }
+            show(liveSummary)
+            return true
         }
     }
 }

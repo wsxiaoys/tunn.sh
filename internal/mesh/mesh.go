@@ -597,13 +597,12 @@ func (m *Mesh) handleAlert(n *Node, env *proto.AlertEnvelope) {
 			Keys: map[string]string{fp: wrappedDEK},
 		}
 		m.Push.Enqueue(push.Endpoint{
-			FP:          ep.FP,
-			Platform:    ep.Platform,
-			Env:         ep.Env,
-			Token:       ep.Token,
-			Room:        n.Room,
-			Node:        targetNode.Name,
-			HostEd25519: n.HostKey,
+			FP:       ep.FP,
+			Platform: ep.Platform,
+			Env:      ep.Env,
+			Token:    ep.Token,
+			Room:     n.Room,
+			Node:     targetNode.Name,
 		}, trimmed)
 	}
 }
@@ -640,13 +639,12 @@ func (m *Mesh) handleAlertDismiss(n *Node, d *proto.AlertDismiss) {
 			continue
 		}
 		m.Push.EnqueueDismiss(push.Endpoint{
-			FP:          ep.FP,
-			Platform:    ep.Platform,
-			Env:         ep.Env,
-			Token:       ep.Token,
-			Room:        n.Room,
-			Node:        targetNode.Name,
-			HostEd25519: n.HostKey,
+			FP:       ep.FP,
+			Platform: ep.Platform,
+			Env:      ep.Env,
+			Token:    ep.Token,
+			Room:     n.Room,
+			Node:     targetNode.Name,
 		}, d)
 	}
 }

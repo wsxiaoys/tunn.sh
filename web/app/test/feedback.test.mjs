@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { afterEach, describe, it } from "node:test";
 import worker from "../src/index.ts";
 
@@ -860,5 +861,143 @@ describe("POST /feedback", () => {
     assert.equal(respOrdinary.status, 200);
     assert.deepEqual(await respOrdinary.json(), { ok: true });
     assert.equal(fetchCalls, 2);
+  });
+});
+
+describe("feedback_worker.json shared contract", () => {
+  const contractUrl = new URL("../../../testdata/contracts/feedback_worker.json", import.meta.url);
+  const contract = JSON.parse(fs.readFileSync(contractUrl, "utf8"));
+
+  it("matches multipart fields, meta keys, MIME allowlists, and limit boundaries", async () => {
+    assert.equal(contract.version, 1);
+    assert.equal(contract.contract, "feedback_worker");
+    assert.equal(contract.endpoint_path, "/feedback");
+    assert.equal(contract.method, "POST");
+    assert.deepEqual(contract.multipart_fields, [
+      "message",
+      "contact",
+      "meta",
+      "screenshot",
+      "log",
+    ]);
+    assert.deepEqual(contract.meta_keys, [
+      "platform",
+      "appVersion",
+      "buildNumber",
+      "osVersion",
+      "deviceModel",
+      "diagnostics",
+      "dialProbeRounds",
+    ]);
+
+    let capturedForm = null;
+    globalThis.fetch = async (_url, init) => {
+      capturedForm = init.body;
+      return new Response(null, { status: 204 });
+    };
+
+    // Exercise every allowed screenshot MIME and every meta key.
+    const mimeEntries = Object.entries(contract.allowed_screenshot_mimes);
+    const shots = mimeEntries.map(
+      ([mime, ext], idx) => new File([new Uint8Array([1, 2, 3, idx])], `s${idx}.${ext}`, { type: mime }),
+    );
+    assert.ok(shots.length <= contract.limits.max_screenshot_count);
+    const logFile = new File(["log line\n"], "debug.log", { type: "text/plain" });
+    const resp = await worker.fetch(
+      makeFeedbackRequest({
+        message: "Contract test submission",
+        contact: "@tester",
+        meta: JSON.stringify({
+          platform: "ios",
+          appVersion: "1.5.0",
+          buildNumber: "42",
+          osVersion: "18.2",
+          deviceModel: "iPhone16,1",
+          diagnostics: "diag line",
+          dialProbeRounds: 1,
+        }),
+        screenshot: shots,
+        log: logFile,
+      }),
+      makeEnv(),
+    );
+    assert.equal(resp.status, contract.responses.ok.status);
+    assert.deepEqual(await resp.json(), contract.responses.ok.wire);
+    assert.ok(capturedForm instanceof FormData);
+
+    // Verify limit boundaries match contract constants.
+    const overMaxShots = Array.from(
+      { length: contract.limits.max_screenshot_count + 1 },
+      (_, i) => new File([new Uint8Array([1, 2, 3])], `s${i}.png`, { type: "image/png" }),
+    );
+    const respTooManyShots = await worker.fetch(
+      makeFeedbackRequest({ message: "hi", screenshot: overMaxShots }),
+      makeEnv(),
+    );
+    assert.equal(respTooManyShots.status, 400);
+
+    const overMaxShotBytes = new File(
+      [new Uint8Array(contract.limits.max_screenshot_bytes + 1)],
+      "huge.png",
+      { type: "image/png" },
+    );
+    const respShotBytes = await worker.fetch(
+      makeFeedbackRequest({ message: "hi", screenshot: overMaxShotBytes }),
+      makeEnv(),
+    );
+    assert.equal(respShotBytes.status, 413);
+    assert.deepEqual(await respShotBytes.json(), { error: "screenshot exceeds 2 MiB limit" });
+
+    const overMaxLogBytes = new File(
+      [new Uint8Array(contract.limits.max_log_bytes + 1)],
+      "debug.log",
+      { type: "text/plain" },
+    );
+    const respLogBytes = await worker.fetch(
+      makeFeedbackRequest({ message: "hi", log: overMaxLogBytes }),
+      makeEnv(),
+    );
+    assert.equal(respLogBytes.status, 413);
+
+    const overMaxMeta = await worker.fetch(
+      makeFeedbackRequest({
+        message: "hi",
+        meta: "x".repeat(contract.limits.max_meta_length + 1),
+      }),
+      makeEnv(),
+    );
+    assert.equal(overMaxMeta.status, 400);
+  });
+
+  it("enforces structured dialProbeRounds and legacy empty-dial-probe cases", async () => {
+    for (const tc of contract.empty_dial_probe_cases) {
+      let fetchCalls = 0;
+      globalThis.fetch = async () => {
+        fetchCalls++;
+        return new Response(null, { status: 204 });
+      };
+
+      const fields = {
+        message: tc.message,
+        meta: JSON.stringify(tc.meta),
+      };
+      if (tc.has_screenshot) {
+        fields.screenshot = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "shot.png", {
+          type: "image/png",
+        });
+      }
+      if (tc.has_log) {
+        fields.log = new File(["trace line\n"], "debug.log", { type: "text/plain" });
+      }
+
+      const resp = await worker.fetch(makeFeedbackRequest(fields), makeEnv());
+      assert.equal(resp.status, 200, `case ${tc.name}: status`);
+      assert.deepEqual(await resp.json(), { ok: true }, `case ${tc.name}: body`);
+      assert.equal(
+        fetchCalls,
+        tc.expect_forwarded ? 1 : 0,
+        `case ${tc.name}: expected forwarded=${tc.expect_forwarded}`,
+      );
+    }
   });
 });

@@ -28,6 +28,8 @@ internal interface PushStoreBackend {
     fun remove(keys: Collection<String>): Boolean
     fun getBoolean(key: String, default: Boolean): Boolean
     fun putBoolean(key: String, value: Boolean): Boolean
+    fun getLong(key: String, default: Long): Long
+    fun putLong(key: String, value: Long): Boolean
 }
 
 /** Result of attempting to decrypt an entry from [PushStoreCipher]. */
@@ -78,6 +80,12 @@ internal class SharedPreferencesPushStore(context: Context) : PushStoreBackend {
 
     override fun putBoolean(key: String, value: Boolean): Boolean =
         prefs.edit().putBoolean(key, value).commit()
+
+    override fun getLong(key: String, default: Long): Long =
+        prefs.getLong(key, default)
+
+    override fun putLong(key: String, value: Long): Boolean =
+        prefs.edit().putLong(key, value).commit()
 }
 
 internal class AndroidKeystoreCipher : PushStoreCipher {
@@ -300,7 +308,47 @@ class PushKeyStore internal constructor(
 
     fun setLiveActivityEnabled(enabled: Boolean): Boolean {
         synchronized(lock) {
+            if (!enabled) {
+                store.remove(listOf(KEY_LAST_LIVE_SUMMARY_TS))
+            }
             return store.putBoolean(KEY_LIVE_ACTIVITY_ENABLED, enabled)
+        }
+    }
+
+    /**
+     * Returns the last applied FCM `live_summary` `tunn_ts` Unix timestamp, or
+     * `null` if none has been recorded yet.
+     */
+    fun lastLiveSummaryTimestamp(): Long? {
+        synchronized(lock) {
+            val raw = store.getLong(KEY_LAST_LIVE_SUMMARY_TS, NO_LIVE_SUMMARY_TS)
+            return if (raw >= 0L) raw else null
+        }
+    }
+
+    /**
+     * Atomically checks monotonic ordering for an incoming FCM `live_summary`
+     * `tunn_ts` timestamp and persists it if accepted.
+     *
+     * - Returns `true` when [timestamp] is `null` (legacy/unspecified) without
+     *   altering the stored watermark.
+     * - Returns `false` when [timestamp] is strictly older than the last
+     *   applied timestamp (`timestamp < lastAppliedTimestamp`), preventing
+     *   out-of-order FCM deliveries from overwriting newer status.
+     * - Returns `true` and advances the stored watermark when
+     *   `timestamp >= lastAppliedTimestamp` (allowing same-second transitions
+     *   such as `update` followed by `end`).
+     */
+    fun acceptLiveSummaryTimestamp(timestamp: Long?): Boolean {
+        if (timestamp == null) return true
+        if (timestamp < 0L) return false
+        synchronized(lock) {
+            val last = store.getLong(KEY_LAST_LIVE_SUMMARY_TS, NO_LIVE_SUMMARY_TS)
+            if (last >= 0L && timestamp < last) {
+                return false
+            }
+            store.putLong(KEY_LAST_LIVE_SUMMARY_TS, timestamp)
+            return true
         }
     }
 
@@ -434,6 +482,7 @@ class PushKeyStore internal constructor(
         synchronized(lock) {
             val keysToRemove = ArrayList<String>()
             keysToRemove.add(KEY_KEYCHAIN)
+            keysToRemove.add(KEY_LAST_LIVE_SUMMARY_TS)
             for (key in store.allKeys()) {
                 if (key.startsWith(INBOX_PREFIX) || key.startsWith(DISMISSED_PREFIX)) {
                     keysToRemove.add(key)
@@ -448,6 +497,7 @@ class PushKeyStore internal constructor(
             val keysToRemove = ArrayList<String>()
             keysToRemove.add(KEY_KEYCHAIN)
             keysToRemove.add(KEY_LIVE_ACTIVITY_ENABLED)
+            keysToRemove.add(KEY_LAST_LIVE_SUMMARY_TS)
             for (key in store.allKeys()) {
                 if (key.startsWith(INBOX_PREFIX) || key.startsWith(DISMISSED_PREFIX)) {
                     keysToRemove.add(key)
@@ -593,6 +643,8 @@ class PushKeyStore internal constructor(
     companion object {
         private const val KEY_KEYCHAIN = "keychain"
         private const val KEY_LIVE_ACTIVITY_ENABLED = "live_activity_enabled"
+        private const val KEY_LAST_LIVE_SUMMARY_TS = "live_summary_last_ts"
+        private const val NO_LIVE_SUMMARY_TS = -1L
         private const val INBOX_PREFIX = "inbox:"
         private const val DISMISSED_PREFIX = "dismissed:"
         const val DEFAULT_MAX_ITEMS = 100

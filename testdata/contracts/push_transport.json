@@ -1,0 +1,251 @@
+{
+  "version": 1,
+  "contract": "push_transport",
+  "apns": {
+    "alert": {
+      "name": "alert_v1",
+      "description": "Outer APNs mutable-content sealed alert envelope (without removed host_ed25519)",
+      "headers": {
+        "apns-collapse-id": "alert-contract-1",
+        "apns-priority": "10",
+        "apns-push-type": "alert",
+        "apns-topic": "sh.tunn.app"
+      },
+      "wire": {
+        "aps": {
+          "alert": {
+            "title": "tunn.sh",
+            "body": "An agent needs your attention"
+          },
+          "mutable-content": 1,
+          "sound": "default",
+          "interruption-level": "active"
+        },
+        "tunn": {
+          "v": 1,
+          "id": "alert-contract-1",
+          "room": "calm-otter-42",
+          "node": "workstation-a",
+          "ct": "Y2lwaGVydGV4dC1wYXlsb2Fk",
+          "sig": "c2lnbmF0dXJlLWJ5dGVz",
+          "key": "d3JhcHBlZC1kZWstYnl0ZXM="
+        }
+      }
+    },
+    "dismiss": {
+      "name": "dismiss_v1",
+      "description": "Outer APNs silent background dismissal envelope",
+      "headers": {
+        "apns-collapse-id": "dismiss:alert-contract-1",
+        "apns-priority": "5",
+        "apns-push-type": "background",
+        "apns-topic": "sh.tunn.app"
+      },
+      "wire": {
+        "aps": {
+          "content-available": 1
+        },
+        "tunn": {
+          "v": 1,
+          "action": "dismiss",
+          "id": "alert-contract-1",
+          "room": "calm-otter-42",
+          "node": "workstation-a",
+          "sig": "ZGlzbWlzcy1zaWduYXR1cmU="
+        }
+      }
+    },
+    "live_activity": [
+      {
+        "name": "start",
+        "description": "APNs push-to-start liveactivity payload for TunnAgentsAttributes",
+        "headers": {
+          "apns-priority": "10",
+          "apns-push-type": "liveactivity",
+          "apns-topic": "sh.tunn.app.push-type.liveactivity"
+        },
+        "wire": {
+          "aps": {
+            "timestamp": 1796551200,
+            "event": "start",
+            "content-state": {
+              "working": 2,
+              "blocked": 1,
+              "error": 0,
+              "done": 3
+            },
+            "attributes-type": "TunnAgentsAttributes",
+            "attributes": {},
+            "stale-date": 1796552100,
+            "alert": {
+              "title": "tunn.sh",
+              "body": "1 blocked  3 done  2 working",
+              "sound": "silent.caf"
+            }
+          }
+        }
+      },
+      {
+        "name": "update",
+        "description": "APNs high-priority liveactivity content-state update",
+        "headers": {
+          "apns-priority": "10",
+          "apns-push-type": "liveactivity",
+          "apns-topic": "sh.tunn.app.push-type.liveactivity"
+        },
+        "wire": {
+          "aps": {
+            "timestamp": 1796551230,
+            "event": "update",
+            "content-state": {
+              "working": 1,
+              "blocked": 1,
+              "error": 1,
+              "done": 2
+            },
+            "stale-date": 1796552130
+          }
+        }
+      },
+      {
+        "name": "end",
+        "description": "APNs liveactivity end event with immediate past dismissal-date",
+        "headers": {
+          "apns-priority": "10",
+          "apns-push-type": "liveactivity",
+          "apns-topic": "sh.tunn.app.push-type.liveactivity"
+        },
+        "wire": {
+          "aps": {
+            "timestamp": 1796551260,
+            "event": "end",
+            "content-state": {
+              "working": 0,
+              "blocked": 0,
+              "error": 0,
+              "done": 4
+            },
+            "dismissal-date": 1796547660
+          }
+        }
+      }
+    ]
+  },
+  "fcm": {
+    "alert": {
+      "name": "alert_v1",
+      "description": "Outer FCM HTTP v1 data-only sealed alert envelope (without removed host_ed25519)",
+      "wire": {
+        "message": {
+          "token": "fcm-device-token-1",
+          "android": {
+            "priority": "HIGH"
+          },
+          "data": {
+            "v": "1",
+            "id": "alert-contract-1",
+            "room": "calm-otter-42",
+            "node": "workstation-a",
+            "ct": "Y2lwaGVydGV4dC1wYXlsb2Fk",
+            "sig": "c2lnbmF0dXJlLWJ5dGVz",
+            "key": "d3JhcHBlZC1kZWstYnl0ZXM="
+          }
+        }
+      }
+    },
+    "dismiss": {
+      "name": "dismiss_v1",
+      "description": "Outer FCM HTTP v1 data-only dismissal envelope",
+      "wire": {
+        "message": {
+          "token": "fcm-device-token-1",
+          "android": {
+            "priority": "HIGH"
+          },
+          "data": {
+            "v": "1",
+            "action": "dismiss",
+            "id": "alert-contract-1",
+            "room": "calm-otter-42",
+            "node": "workstation-a",
+            "sig": "ZGlzbWlzcy1zaWduYXR1cmU="
+          }
+        }
+      }
+    },
+    "live_summary": [
+      {
+        "name": "start_maps_to_update",
+        "description": "FCM live_summary normalizes start to tunn_event=update with normal priority",
+        "wire": {
+          "message": {
+            "token": "fcm-device-token-1",
+            "android": {
+              "priority": "normal",
+              "collapse_key": "tunn_live_calm-otter-42",
+              "ttl": "120s"
+            },
+            "data": {
+              "tunn_v": "1",
+              "tunn_kind": "live_summary",
+              "tunn_event": "update",
+              "tunn_working": "2",
+              "tunn_blocked": "1",
+              "tunn_error": "0",
+              "tunn_done": "3",
+              "tunn_ts": "1796551200"
+            }
+          }
+        }
+      },
+      {
+        "name": "update_high_priority",
+        "description": "FCM live_summary high-priority update carrying monotonic tunn_ts",
+        "wire": {
+          "message": {
+            "token": "fcm-device-token-1",
+            "android": {
+              "priority": "high",
+              "collapse_key": "tunn_live_calm-otter-42",
+              "ttl": "120s"
+            },
+            "data": {
+              "tunn_v": "1",
+              "tunn_kind": "live_summary",
+              "tunn_event": "update",
+              "tunn_working": "1",
+              "tunn_blocked": "1",
+              "tunn_error": "1",
+              "tunn_done": "2",
+              "tunn_ts": "1796551230"
+            }
+          }
+        }
+      },
+      {
+        "name": "end",
+        "description": "FCM live_summary end event with high priority",
+        "wire": {
+          "message": {
+            "token": "fcm-device-token-1",
+            "android": {
+              "priority": "high",
+              "collapse_key": "tunn_live_calm-otter-42",
+              "ttl": "120s"
+            },
+            "data": {
+              "tunn_v": "1",
+              "tunn_kind": "live_summary",
+              "tunn_event": "end",
+              "tunn_working": "0",
+              "tunn_blocked": "0",
+              "tunn_error": "0",
+              "tunn_done": "4",
+              "tunn_ts": "1796551260"
+            }
+          }
+        }
+      }
+    ]
+  }
+}

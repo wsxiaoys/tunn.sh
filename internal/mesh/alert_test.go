@@ -219,7 +219,7 @@ func TestAlertFanOut(t *testing.T) {
 		t.Fatalf("missing push for app1 (%s)", app1.Fingerprint())
 	}
 	if r1.ep.Token != "aaaa1111" || r1.ep.Env != "prod" || r1.ep.Platform != "ios" ||
-		r1.ep.Room != f.room || r1.ep.Node != "gpu" || r1.ep.HostEd25519 != nodeHostKey {
+		r1.ep.Room != f.room || r1.ep.Node != "gpu" {
 		t.Fatalf("app1 endpoint = %+v", r1.ep)
 	}
 	if len(r1.env.Keys) != 1 || r1.env.Keys[app1.Fingerprint()] != "dek-app1" {
@@ -240,7 +240,7 @@ func TestAlertFanOut(t *testing.T) {
 
 	// Verify Android delivery via Router: trimmed DEK + node metadata.
 	if andRec.ep.FP != androidApp.Fingerprint() || andRec.ep.Platform != "android" || andRec.ep.Token != fcmTok ||
-		andRec.ep.Room != f.room || andRec.ep.Node != "gpu" || andRec.ep.HostEd25519 != nodeHostKey {
+		andRec.ep.Room != f.room || andRec.ep.Node != "gpu" {
 		t.Fatalf("unexpected android endpoint: %+v", andRec.ep)
 	}
 	if len(andRec.env.Keys) != 1 || andRec.env.Keys[androidApp.Fingerprint()] != "dek-android" {

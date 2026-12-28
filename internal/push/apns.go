@@ -107,14 +107,13 @@ func formatLiveSummaryBody(s LiveSummary) string {
 // Endpoint identifies a target device and the node context needed to build the
 // push payload.
 type Endpoint struct {
-	FP          string
-	Platform    string
-	Env         string
-	Token       string
-	TokenKind   string
-	Room        string
-	Node        string
-	HostEd25519 string
+	FP        string
+	Platform  string
+	Env       string
+	Token     string
+	TokenKind string
+	Room      string
+	Node      string
 }
 
 // Provider delivers one sealed alert envelope (already trimmed to ep.FP),
@@ -263,14 +262,13 @@ type apsAlert struct {
 }
 
 type tunnPayload struct {
-	V           int    `json:"v"`
-	ID          string `json:"id"`
-	Room        string `json:"room"`
-	Node        string `json:"node"`
-	HostEd25519 string `json:"host_ed25519"`
-	CT          string `json:"ct"`
-	Sig         string `json:"sig"`
-	Key         string `json:"key"`
+	V    int    `json:"v"`
+	ID   string `json:"id"`
+	Room string `json:"room"`
+	Node string `json:"node"`
+	CT   string `json:"ct"`
+	Sig  string `json:"sig"`
+	Key  string `json:"key"`
 }
 
 type apnsBackgroundPayload struct {
@@ -353,14 +351,13 @@ func (a *APNs) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) 
 			InterruptionLevel: "active",
 		},
 		Tunn: tunnPayload{
-			V:           1,
-			ID:          env.ID,
-			Room:        ep.Room,
-			Node:        ep.Node,
-			HostEd25519: ep.HostEd25519,
-			CT:          env.CT,
-			Sig:         env.Sig,
-			Key:         wrappedKey,
+			V:    1,
+			ID:   env.ID,
+			Room: ep.Room,
+			Node: ep.Node,
+			CT:   env.CT,
+			Sig:  env.Sig,
+			Key:  wrappedKey,
 		},
 	})
 	if err != nil {

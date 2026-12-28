@@ -218,14 +218,13 @@ type fcmAndroidConfig struct {
 }
 
 type fcmData struct {
-	V           string `json:"v"`
-	ID          string `json:"id"`
-	Room        string `json:"room"`
-	Node        string `json:"node"`
-	HostEd25519 string `json:"host_ed25519"`
-	CT          string `json:"ct"`
-	Sig         string `json:"sig"`
-	Key         string `json:"key"`
+	V    string `json:"v"`
+	ID   string `json:"id"`
+	Room string `json:"room"`
+	Node string `json:"node"`
+	CT   string `json:"ct"`
+	Sig  string `json:"sig"`
+	Key  string `json:"key"`
 }
 
 type fcmDismissData struct {
@@ -289,14 +288,13 @@ func (f *FCM) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) e
 				Priority: "HIGH",
 			},
 			Data: fcmData{
-				V:           "1",
-				ID:          env.ID,
-				Room:        ep.Room,
-				Node:        ep.Node,
-				HostEd25519: ep.HostEd25519,
-				CT:          env.CT,
-				Sig:         env.Sig,
-				Key:         wrappedKey,
+				V:    "1",
+				ID:   env.ID,
+				Room: ep.Room,
+				Node: ep.Node,
+				CT:   env.CT,
+				Sig:  env.Sig,
+				Key:  wrappedKey,
 			},
 		},
 	})
