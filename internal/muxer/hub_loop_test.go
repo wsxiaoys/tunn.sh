@@ -10,124 +10,84 @@ import (
 	"tunn.sh/internal/muxer/muxertest"
 )
 
-// TestCloseStopsActiveHubs verifies that Close() shuts down both active hc and
-// rex hubs, clears the hub registries, and terminates their background event
-// loop goroutines cleanly.
+func waitClosed(t *testing.T, ch <-chan struct{}, desc string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+}
+
 func TestCloseStopsActiveHubs(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// Start an active hc hub.
 	hcSrv := startFakeHCServer(t, muxertest.HCTerminal{Address: "t1", State: "live"})
-	hcHub := hcHubFor(hcSrv.SockPath)
-	hcConn, err := hcHub.ensureConnected(ctx)
+	hcConn, err := hcHubFor(hcSrv.SockPath).ensureConnected(ctx)
 	if err != nil {
 		t.Fatalf("hc ensureConnected: %v", err)
 	}
-	hcDone := hcConn.done
 
-	// Start an active rex hub.
 	rexSrv := newFakeRexServer(t)
 	rexSrv.AddSession(&muxertest.FakeRexSession{
 		SessionID: "session:close-test",
 		Blocks:    []*muxertest.FakeRexBlock{{BlockID: "block:1", Label: "sh"}},
 	})
-	rexHub := rexHubFor(rexSrv.SockPath)
-	rexConn, err := rexHub.ensureConnected(ctx)
+	rexConn, err := rexHubFor(rexSrv.SockPath).ensureConnected(ctx)
 	if err != nil {
 		t.Fatalf("rex ensureConnected: %v", err)
 	}
-	rexDone := rexConn.done
 
-	// Close must terminate both hubs and clear both global maps.
 	Close()
 
-	select {
-	case <-hcDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("hc hub event loop goroutine did not exit after Close()")
-	}
-	select {
-	case <-rexDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("rex hub event loop goroutine did not exit after Close()")
-	}
+	waitClosed(t, hcConn.done, "hc hub event loop goroutine to exit after Close()")
+	waitClosed(t, rexConn.done, "rex hub event loop goroutine to exit after Close()")
 
 	if hcCount := hcHubs.len(); hcCount != 0 {
 		t.Errorf("hcHubs still has %d entries after Close()", hcCount)
 	}
-
 	if rexCount := rexHubs.len(); rexCount != 0 {
 		t.Errorf("rexHubs still has %d entries after Close()", rexCount)
 	}
 }
 
-// TestHubEventLoopStopsDrainingOnConnDone verifies that closing connDone while
-// a sync drain is in progress stops draining immediately instead of processing
-// all 512 buffered events against a dead connection.
 func TestHubEventLoopStopsDrainingOnConnDone(t *testing.T) {
 	t.Parallel()
 	loop := newHubEventLoop[int]()
 	connDone := make(chan struct{})
-
 	firstStarted := make(chan struct{})
 	releaseFirst := make(chan struct{})
 	var processed atomic.Int32
 
-	// Pre-fill the queue to capacity before starting the loop.
 	for i := range hubEventQueueSize {
 		loop.enqueue(i)
 	}
 
-	// Queue a sync request so the loop enters drainQueued or processes events.
 	syncDone := make(chan struct{})
 	go func() {
 		loop.syncEvents(context.Background())
 		close(syncDone)
 	}()
 
-	go loop.run(
-		connDone,
-		nil,
-		nil,
-		func(_ int) {
-			if processed.Add(1) == 1 {
-				close(firstStarted)
-				<-releaseFirst
-			}
-		},
-		func() {},
-		nil,
-	)
+	go loop.run(connDone, nil, nil, func(_ int) {
+		if processed.Add(1) == 1 {
+			close(firstStarted)
+			<-releaseFirst
+		}
+	}, func() {}, nil)
 
-	select {
-	case <-firstStarted:
-	case <-time.After(2 * time.Second):
-		t.Fatal("first event was not dispatched")
-	}
-
-	// Close the connection before releasing the in-flight handler.
+	waitClosed(t, firstStarted, "first event dispatch")
 	close(connDone)
 	close(releaseFirst)
 
-	select {
-	case <-loop.done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("hubEventLoop did not exit promptly after connDone closed")
-	}
-	select {
-	case <-syncDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("syncEvents waiter did not unblock after connDone closed")
-	}
+	waitClosed(t, loop.done, "hubEventLoop exit after connDone")
+	waitClosed(t, syncDone, "syncEvents unblock after connDone")
 	if got := processed.Load(); got != 1 {
 		t.Fatalf("processed %d events after connDone closed; want 1", got)
 	}
 }
 
-// TestRexHubCloseCancelsConnContextAndExitsPromptly verifies that closing a
-// rexHub cancels the control connection's lifecycle context immediately and
-// exits promptly even when refresh-triggering events are queued.
 func TestRexHubCloseCancelsConnContextAndExitsPromptly(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -150,7 +110,6 @@ func TestRexHubCloseCancelsConnContextAndExitsPromptly(t *testing.T) {
 		t.Fatalf("control context already cancelled before close: %v", connCtx.Err())
 	}
 
-	// Queue several refresh-triggering events right before closing.
 	for range 16 {
 		hc.enqueueEvent(rexControlEvent{Payload: json.RawMessage(`{"type":"event_dropped"}`)})
 	}
@@ -161,19 +120,98 @@ func TestRexHubCloseCancelsConnContextAndExitsPromptly(t *testing.T) {
 		close(closeDone)
 	}()
 
-	select {
-	case <-connCtx.Done():
-	case <-time.After(2 * time.Second):
-		t.Fatal("rexControl context was not cancelled on Close()")
+	waitClosed(t, connCtx.Done(), "rexControl context cancel on Close()")
+	waitClosed(t, closeDone, "closeRexHub completion")
+	waitClosed(t, hc.done, "rexHubConn loop exit")
+}
+
+func assertHubLastUnitLifecycle(
+	t *testing.T,
+	ctx context.Context,
+	u1, u2, missing, wantInit, wantMissing string,
+	defaultID func() string,
+	noteActive func(string),
+	newTab func(Query) (string, error),
+	closeTab func(Query, string) (string, error),
+) {
+	t.Helper()
+	assertDef := func(step, want string) {
+		t.Helper()
+		if got := defaultID(); got != want {
+			t.Fatalf("%s: DefaultAttachID = %q, want %q", step, got, want)
+		}
 	}
-	select {
-	case <-closeDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("closeRexHub did not finish promptly")
+
+	assertDef("initial", wantInit)
+	noteActive(u2)
+	assertDef("after NoteActive", u2)
+
+	created, err := newTab(Query{Unit: u2})
+	if err != nil || created == "" || created == u1 || created == u2 {
+		t.Fatalf("NewTab = (%q, %v), want new unit id", created, err)
 	}
-	select {
-	case <-hc.done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("rexHubConn loop did not exit")
+	assertDef("after NewTab", created)
+
+	if next, err := closeTab(Query{Unit: created}, u1); err != nil || next != created {
+		t.Fatalf("CloseTab(non-active %s) = (%q, %v), want (%q, nil)", u1, next, err, created)
 	}
+	assertDef("after CloseTab(non-active)", created)
+
+	if next, err := closeTab(Query{Unit: created}, created); err != nil || next != u2 {
+		t.Fatalf("CloseTab(active %s) = (%q, %v), want (%q, nil)", created, next, err, u2)
+	}
+	assertDef("after CloseTab(active)", u2)
+
+	noteActive(missing)
+	assertDef("fallback for missing", wantMissing)
+}
+
+func TestHCHubDefaultAttachIDPreservesLastUnit(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	srv := startFakeHCServer(t,
+		muxertest.HCTerminal{Address: "t1", State: "live"},
+		muxertest.HCTerminal{Address: "t2", State: "live"},
+	)
+	hub := hcHubFor(srv.SockPath)
+	t.Cleanup(func() { closeHCHub(srv.SockPath) })
+
+	assertHubLastUnitLifecycle(t, ctx, "t1", "t2", "t999", "t1", "t2",
+		func() string {
+			got, err := hub.DefaultAttachID(ctx)
+			if err != nil {
+				t.Fatalf("DefaultAttachID: %v", err)
+			}
+			return got
+		},
+		hub.NoteActive,
+		func(q Query) (string, error) { return hub.NewTab(ctx, q, NewTabOpts{}) },
+		func(q Query, id string) (string, error) { return hub.CloseTab(ctx, q, id) },
+	)
+}
+
+func TestRexHubDefaultAttachIDPreservesLastUnit(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	srv := newFakeRexServer(t)
+	srv.AddSession(&muxertest.FakeRexSession{
+		SessionID: "session:s1",
+		Blocks: []*muxertest.FakeRexBlock{
+			{BlockID: "block:b1", Label: "sh1"},
+			{BlockID: "block:b2", Label: "sh2"},
+		},
+	})
+	hub := rexHubFor(srv.SockPath)
+	t.Cleanup(func() { closeRexHub(srv.SockPath) })
+
+	assertHubLastUnitLifecycle(t, ctx, "block:b1", "block:b2", "block:missing", "", "",
+		func() string { return hub.DefaultAttachID(ctx, "") },
+		hub.NoteActive,
+		func(q Query) (string, error) { return hub.NewTab(ctx, q, NewTabOpts{}) },
+		func(q Query, id string) (string, error) { return hub.CloseTab(ctx, q, id) },
+	)
 }

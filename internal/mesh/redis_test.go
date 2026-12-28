@@ -1,6 +1,7 @@
 package mesh
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -58,6 +59,79 @@ func newRedisFleet(t *testing.T) *redisFleet {
 // subscribed to tunn:events and has handled the subscription: its bus wakes
 // local watchers once on every (re)subscribe, after Redis already counts the
 // subscriber, so a test reading Generation must not start before that.
+
+// addNode registers a new node key under name in the fleet's room and returns its key.
+func (f *redisFleet) addNode(t *testing.T, m *Mesh, name string) string {
+	t.Helper()
+	key := newKey(t)
+	if _, err := m.AddNode(f.room, key, name); err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+// newMiniredisClient starts an isolated miniredis and a *redis.Client with cleanup.
+func newMiniredisClient(t *testing.T) (*miniredis.Miniredis, *redis.Client) {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	c := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { c.Close() })
+	return mr, c
+}
+
+// newMiniredisStoreClient connects via store.ConnectRedis to addr (miniredis or proxy).
+func newMiniredisStoreClient(t *testing.T, addr string) *redis.Client {
+	t.Helper()
+	c, err := store.ConnectRedis("redis://" + addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+// waitKickAndUnregister asserts that n receives wantErr and its Serve loop exits.
+func waitKickAndUnregister(t *testing.T, n *fakeNode, wantErr string) {
+	t.Helper()
+	if got := recvKick(t, n); got != wantErr {
+		t.Fatalf("stale tunnel kicked with %q, want %q", got, wantErr)
+	}
+	const kickTeardownTimeout = 200*time.Millisecond + 10*time.Second
+	select {
+	case <-n.done:
+	case <-time.After(kickTeardownTimeout):
+		t.Fatal("Serve did not finish unregistering kicked node")
+	}
+}
+
+// gatedRoomStore wraps a store.Store and blocks Room(roomID) until release is closed.
+type gatedRoomStore struct {
+	store.Store
+	roomID      string
+	resultRoom  store.Room
+	returnFound bool
+	entered     chan struct{}
+	release     chan struct{}
+}
+
+func (g *gatedRoomStore) Room(id string) (store.Room, bool, error) {
+	if id != g.roomID {
+		if g.Store != nil {
+			return g.Store.Room(id)
+		}
+		return store.Room{}, false, nil
+	}
+	select {
+	case g.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-g.release:
+	case <-time.After(5 * time.Second):
+	}
+	return g.resultRoom, g.returnFound, nil
+}
+
 func (f *redisFleet) edge(t *testing.T, id string) *Mesh {
 	t.Helper()
 	return f.edgeAt(t, id, id+".internal:7443")
@@ -171,10 +245,7 @@ func TestRedisDirectoryResolvesHoldingEdge(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
-	key := newKey(t)
-	if _, err := a.AddNode(f.room, key, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	key := f.addNode(t, a, "gpu")
 	n := connectLeased(t, a, key)
 
 	l, ok := leaseOf(t, b, key)
@@ -217,10 +288,7 @@ func TestRedisLeaseCarriesNAT(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
-	key := newKey(t)
-	if _, err := a.AddNode(f.room, key, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	key := f.addNode(t, a, "gpu")
 	n := connectHello(t, a, key, proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64",
 		Streams: []string{proto.StreamSSH}, NAT: stun.NATSymmetric})
 	waitFor(t, "lease registered with nat", func() bool {
@@ -254,10 +322,7 @@ func TestRedisLeaseCandidatesRefresh(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
-	key := newKey(t)
-	if _, err := a.AddNode(f.room, key, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	key := f.addNode(t, a, "gpu")
 	n := connectHello(t, a, key, proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64",
 		Streams: []string{proto.StreamSSH},
 		Candidates: []link.Candidate{
@@ -315,11 +380,7 @@ func TestRedisLeaseCandidatesRefresh(t *testing.T) {
 func TestRedisRefreshFailureIsObservable(t *testing.T) {
 	t.Parallel()
 	mr := miniredis.RunT(t)
-	c, err := store.ConnectRedis("redis://" + mr.Addr())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { c.Close() })
+	c := newMiniredisStoreClient(t, mr.Addr())
 	d := newRedisDirectory(c, "a", "a.internal:7443", "")
 
 	if fails, _ := d.refreshState(); fails != 0 {
@@ -361,10 +422,7 @@ func TestRedisLeaseRefreshAndExpiry(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	a := f.edge(t, "a")
-	key := newKey(t)
-	if _, err := a.AddNode(f.room, key, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	key := f.addNode(t, a, "gpu")
 	connectLeased(t, a, key)
 	f.mr.FastForward(leaseTTL - time.Second)
 	a.nodes.(*redisDirectory).refresh()
@@ -387,10 +445,7 @@ func TestRedisEdgeWithoutAddressAdvertisesNone(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	a := f.edgeAt(t, "a", "")
-	key := newKey(t)
-	if _, err := a.AddNode(f.room, key, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	key := f.addNode(t, a, "gpu")
 	connectLeased(t, a, key)
 	a.nodes.(*redisDirectory).refresh()
 	raw, err := f.mr.Get(redisNodeKey(key))
@@ -411,13 +466,7 @@ func TestRedisRoomChangedReachesPeerEdge(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
-	mac, gpu := newKey(t), newKey(t)
-	if _, err := a.AddNode(f.room, mac, "mac"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.AddNode(f.room, gpu, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	mac, gpu := f.addNode(t, a, "mac"), f.addNode(t, a, "gpu")
 	macNode, gpuNode := connectLeased(t, b, mac), connectLeased(t, b, gpu)
 	if !sameKeys(gpuNode.w.AuthorizedKeys, f.admin, mac) {
 		t.Fatalf("gpu welcome keys = %v", gpuNode.w.AuthorizedKeys)
@@ -476,10 +525,7 @@ func TestRedisReconnectKicksOlderLease(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	b, c := f.edge(t, "b"), f.edge(t, "c")
-	key := newKey(t)
-	if _, err := b.AddNode(f.room, key, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	key := f.addNode(t, b, "gpu")
 	stale := connectLeased(t, b, key)
 	before, _ := leaseOf(t, b, key)
 
@@ -495,18 +541,7 @@ func TestRedisReconnectKicksOlderLease(t *testing.T) {
 	}
 
 	fresh := connectLeased(t, c, key)
-	if got := recvKick(t, stale); got != "replaced by a newer connection with the same key" {
-		t.Fatalf("stale tunnel kicked with %q", got)
-	}
-	// Node.kick schedules sess.Close() after a 200ms AfterFunc, then Serve
-	// tears down streams and runs deferred unregister. Wait on stale.done
-	// rather than polling with waitFor's 2s default, with headroom under -race.
-	const kickTeardownTimeout = 200*time.Millisecond + 10*time.Second
-	select {
-	case <-stale.done:
-	case <-time.After(kickTeardownTimeout):
-		t.Fatal("b's Serve did not finish unregistering stale node")
-	}
+	waitKickAndUnregister(t, stale, "replaced by a newer connection with the same key")
 	if b.node(f.room, key) != nil {
 		t.Fatal("b did not drop the stale node")
 	}
@@ -531,29 +566,15 @@ func TestRedisRefreshDropsOverwrittenLease(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	b := f.edge(t, "b")
-	key := newKey(t)
-	if _, err := b.AddNode(f.room, key, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	key := f.addNode(t, b, "gpu")
 	stale := connectLeased(t, b, key)
 	newer, _ := json.Marshal(nodeLease{EdgeID: "c", EdgeAddr: "c.internal:7443", Epoch: newEpoch()})
 	f.mr.Set(redisNodeKey(key), string(newer))
 
 	b.nodes.(*redisDirectory).refresh()
-	if got := recvKick(t, stale); got != "replaced by a newer connection with the same key" {
-		t.Fatalf("stale tunnel kicked with %q", got)
-	}
+	waitKickAndUnregister(t, stale, "replaced by a newer connection with the same key")
 	if l, _ := leaseOf(t, b, key); l.EdgeID != "c" {
 		t.Fatalf("refresh overwrote the newer lease: %+v", l)
-	}
-	// Node.kick schedules sess.Close() after a 200ms AfterFunc, then Serve
-	// tears down streams and runs deferred unregister. Wait on stale.done
-	// rather than polling with waitFor's 2s default, with headroom under -race.
-	const kickTeardownTimeout = 200*time.Millisecond + 10*time.Second
-	select {
-	case <-stale.done:
-	case <-time.After(kickTeardownTimeout):
-		t.Fatal("b's Serve did not finish unregistering stale node")
 	}
 	if b.node(f.room, key) != nil {
 		t.Fatal("b did not drop the stale node")
@@ -688,10 +709,7 @@ func TestRedisOutageNeverRefusesANode(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	a := f.edge(t, "a")
-	key := newKey(t)
-	if _, err := a.AddNode(f.room, key, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	key := f.addNode(t, a, "gpu")
 	n := connectLeased(t, a, key)
 
 	f.mr.Close()
@@ -845,11 +863,7 @@ func TestRedisBlockedReadBoundedByContext(t *testing.T) {
 	t.Parallel()
 	mr := miniredis.RunT(t)
 	p := newBlackHoleProxy(t, mr.Addr())
-	c, err := store.ConnectRedis("redis://" + p.addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { c.Close() })
+	c := newMiniredisStoreClient(t, p.addr)
 	d := newRedisDirectory(c, "a", "", "")
 
 	key := newKey(t)
@@ -880,11 +894,7 @@ func storeBehindProxy(t *testing.T, pooled int) (mr *miniredis.Miniredis, p *bla
 	t.Helper()
 	mr = miniredis.RunT(t)
 	p = newBlackHoleProxy(t, mr.Addr())
-	c, err := store.ConnectRedis("redis://" + p.addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { c.Close() })
+	c := newMiniredisStoreClient(t, p.addr)
 	st = store.NewCache(store.NewRedis(c, "a"))
 	key = newKey(t)
 	r, err := st.CreateRoom(key)
@@ -995,10 +1005,7 @@ func TestRedisLastSeenOnDisconnect(t *testing.T) {
 	f := newRedisFleet(t)
 	a := f.edge(t, "a")
 	b := f.edge(t, "b")
-	gpu := newKey(t)
-	if _, err := a.AddNode(f.room, gpu, "gpu"); err != nil {
-		t.Fatal(err)
-	}
+	gpu := f.addNode(t, a, "gpu")
 
 	// Connect on edge a, then cleanly disconnect.
 	n := connectNode(t, a, gpu)
@@ -1058,14 +1065,7 @@ func TestRedisRefreshPreservesConcurrentPutAndPrunesStale(t *testing.T) {
 	a := f.edge(t, "a")
 	dir := a.nodes.(*redisDirectory)
 
-	keyA := newKey(t)
-	keyB := newKey(t)
-	if _, err := a.AddNode(f.room, keyA, "node-a"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.AddNode(f.room, keyB, "node-b"); err != nil {
-		t.Fatal(err)
-	}
+	keyA, keyB := f.addNode(t, a, "node-a"), f.addNode(t, a, "node-b")
 
 	// Register node A and inject a stale member (simulating a prior crash).
 	dir.put(&Node{Room: f.room, Key: keyA, Kinds: []string{proto.StreamSSH}})
@@ -1114,14 +1114,7 @@ func TestRedisRefreshDoesNotResurrectConcurrentRemove(t *testing.T) {
 	a := f.edge(t, "a")
 	dir := a.nodes.(*redisDirectory)
 
-	keyA := newKey(t)
-	keyB := newKey(t)
-	if _, err := a.AddNode(f.room, keyA, "node-a"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.AddNode(f.room, keyB, "node-b"); err != nil {
-		t.Fatal(err)
-	}
+	keyA, keyB := f.addNode(t, a, "node-a"), f.addNode(t, a, "node-b")
 
 	nodeA := &Node{Room: f.room, Key: keyA, Kinds: []string{proto.StreamSSH}}
 	nodeB1 := &Node{Room: f.room, Key: keyB, Kinds: []string{proto.StreamSSH}}
@@ -1164,14 +1157,7 @@ func TestRedisUpdateLeaseDoesNotResurrectConcurrentRemove(t *testing.T) {
 	a := f.edge(t, "a")
 	dir := a.nodes.(*redisDirectory)
 
-	keyA := newKey(t)
-	keyB := newKey(t)
-	if _, err := a.AddNode(f.room, keyA, "node-a"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.AddNode(f.room, keyB, "node-b"); err != nil {
-		t.Fatal(err)
-	}
+	keyA, keyB := f.addNode(t, a, "node-a"), f.addNode(t, a, "node-b")
 
 	nodeA := &Node{Room: f.room, Key: keyA, Kinds: []string{proto.StreamSSH}}
 	dir.put(nodeA)
@@ -1271,5 +1257,172 @@ func TestRedisReconcileIgnoresStaleRoomForNewerNode(t *testing.T) {
 	}
 	if !m.HoldsNode(f.room, gpu) {
 		t.Fatal("gpu was kicked by reconcileRoom on a stale room snapshot")
+	}
+}
+
+// ── Live bus watchdog, reconciler, and presence RAM holder (folded from redis_live_test.go) ──
+
+// ── pubsub PING watchdog ───────────────────────────────────────────────────
+
+// A Redis that goes silent — the connection stays open but stops answering —
+// is what the TCP keepalive would take ~45 s to notice. The bus's PING
+// watchdog notices in pingTimeout instead: the unanswered PING ends the
+// subscription and fires onUnsubscribed, so the cache is taken out of service
+// within seconds.
+func TestRedisBusWatchdogFailsClosedOnSilentRedis(t *testing.T) {
+	t.Parallel()
+	mr := miniredis.RunT(t)
+	p := newBlackHoleProxy(t, mr.Addr())
+	c := newMiniredisStoreClient(t, p.addr)
+
+	subscribed, unsubscribed := make(chan struct{}), make(chan struct{})
+	b := newRedisBus(c, "a")
+	b.pingInterval, b.pingTimeout = 30*time.Millisecond, 30*time.Millisecond
+	b.onResync = func() {
+		select {
+		case subscribed <- struct{}{}:
+		default:
+		}
+	}
+	b.onUnsubscribed = func() {
+		select {
+		case unsubscribed <- struct{}{}:
+		default:
+		}
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go b.run(ctx)
+
+	select {
+	case <-subscribed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the bus never subscribed")
+	}
+
+	// The proxy stops forwarding what the bus sends: the PING is never
+	// answered, and nothing is read back.
+	p.swallow.Store(true)
+	start := time.Now()
+	select {
+	case <-unsubscribed:
+		if took := time.Since(start); took > time.Second {
+			t.Fatalf("a silent Redis was noticed after %v; want within the watchdog timeout", took)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a silent Redis did not fail the subscription closed: the PING watchdog is not running")
+	}
+}
+
+// ── async reconcile ────────────────────────────────────────────────────────
+
+// A slow reconcile for one room does not stall the event reader: the cache
+// invalidation of the next room's event is applied inline, while the
+// reconciliation runs on the worker.
+func TestRoomReconcilerKeepsTheReaderFree(t *testing.T) {
+	t.Parallel()
+	g := &gatedRoomStore{roomID: "slow", entered: make(chan struct{}, 1), release: make(chan struct{})}
+	m := New(g)
+	m.reconcile = newRoomReconciler(t.Context(), m)
+	notified := make(chan string, 8)
+	m.OnRoomChanged(func(roomID string) { notified <- roomID })
+	cache := store.NewCache(store.NewRedis(nil, "a"))
+
+	start := time.Now()
+	m.peerRoomChanged(cache, g.roomID, 1, false)
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("applying a room.changed took %v: the reconcile is not dispatched off the reader", took)
+	}
+	select {
+	case <-g.entered: // the worker is now blocked inside the room read
+	case <-time.After(time.Second):
+		t.Fatal("the reconciler never ran")
+	}
+
+	// A second room's event is applied and queued while the first reconcile
+	// is still blocked: the reader never waits on the reconcile.
+	start = time.Now()
+	m.peerRoomChanged(cache, "other", 1, false)
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("a second room's room.changed waited %v for the first reconcile", took)
+	}
+	select {
+	case id := <-notified:
+		t.Fatalf("room %q was notified while another room's reconcile was still blocked", id)
+	default:
+	}
+
+	// Releasing the slow read reconciles both rooms, in turn.
+	close(g.release)
+	seen := map[string]bool{}
+	deadline := time.After(3 * time.Second)
+	for len(seen) < 2 {
+		select {
+		case id := <-notified:
+			seen[id] = true
+		case <-deadline:
+			t.Fatalf("rooms notified = %v; want both", seen)
+		}
+	}
+	if !seen["slow"] || !seen["other"] {
+		t.Fatalf("rooms notified = %v", seen)
+	}
+}
+
+// ── holder from the live presence view ─────────────────────────────────────
+
+// holder serves a remote node's lease from the live presence view with no
+// Redis round trip — proven by answering with Redis down — and falls back to
+// the lease in Redis on a miss, when the view is out of service, and after a
+// splice answered offline (forget) so a node that moved edges self-heals.
+func TestRedisDirectoryHolderServesFromRAM(t *testing.T) {
+	t.Parallel()
+	mr := miniredis.RunT(t)
+	c := newMiniredisStoreClient(t, mr.Addr())
+	d := newRedisDirectory(c, "a", "a.internal:7443", "")
+
+	key := newKey(t)
+	l := nodeLease{EdgeID: "b", EdgeAddr: "b.internal:7443", Epoch: newEpoch(),
+		Kinds: []string{proto.StreamSSH}, Room: "room-1"}
+	raw, _ := json.Marshal(l)
+	mr.Set(redisNodeKey(key), string(raw))
+	_, _ = mr.SAdd(redisEdgeNodesKey("b"), key)
+
+	d.resyncPresence() // builds the view and marks it live
+	if got, ok := d.holder(key); !ok || got.EdgeID != "b" {
+		t.Fatalf("holder after resync = %+v, %v; want b's lease", got, ok)
+	}
+
+	// Redis gone: the RAM view still answers, so no round trip was made.
+	mr.Close()
+	if got, ok := d.holder(key); !ok || got.EdgeID != "b" || got.EdgeAddr != "b.internal:7443" {
+		t.Fatalf("holder from RAM with Redis down = %+v, %v; want b's cached lease", got, ok)
+	}
+	// A key the view does not hold falls back to Redis: with Redis down that
+	// is offline, not a stale answer.
+	if got, ok := d.holder(newKey(t)); ok {
+		t.Fatalf("holder of an unknown key with Redis down = %+v; want offline", got)
+	}
+	if err := mr.Restart(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Out of service (a lost subscription), the view is not trusted: the
+	// fallback reads the lease from Redis.
+	d.clearPresence()
+	if got, ok := d.holder(key); !ok || got.EdgeID != "b" {
+		t.Fatalf("holder out of service = %+v, %v; want the lease from Redis", got, ok)
+	}
+
+	// A splice answered offline forgets the entry, so the next read falls
+	// back to Redis and the node's move is seen at once.
+	d.resyncPresence()
+	if _, ok := d.holder(key); !ok {
+		t.Fatal("holder after resync = offline; want b's lease")
+	}
+	d.forget(key, l.Epoch)
+	if got, ok := d.holder(key); !ok || got.EdgeID != "b" {
+		t.Fatalf("holder after forget = %+v, %v; want the lease from Redis", got, ok)
 	}
 }

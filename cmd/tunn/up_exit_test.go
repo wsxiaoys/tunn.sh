@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -185,12 +184,6 @@ func TestUpExitLocalAPIAndMixedProxy(t *testing.T) {
 	statusEnv(t)
 	withAppDeps(t)
 
-	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}
-	appDeps.Daemon.ExitListenAddr = func(int) string { return "127.0.0.1:0" }
-
 	var fetchCalls atomic.Int32
 	appDeps.Daemon.FetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
 		fetchCalls.Add(1)
@@ -239,49 +232,12 @@ func TestUpExitLocalAPIAndMixedProxy(t *testing.T) {
 		}
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	readyCh := make(chan string, 1)
-	doneCh := make(chan int, 1)
-	var stderr strings.Builder
-	go func() {
-		doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
-			Mode:            daemonModeForegroundDevice,
-			PanelListenAddr: "127.0.0.1:0",
-			RelayOverride:   "127.0.0.1:9",
-			RelaySet:        true,
-			LogPath:         daemonLogFilePath(),
-			OnReady:         func(bound, _ string) { readyCh <- bound },
-		}, &stderr)
-	}()
-
-	var addr string
-	select {
-	case addr = <-readyCh:
-	case <-time.After(5 * time.Second):
-		cancel()
-		t.Fatalf("serveUp did not become ready (stderr %q)", stderr.String())
-	}
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-doneCh:
-		case <-time.After(5 * time.Second):
-		}
-	})
+	addr, _, _, _ := startTestUpServer(t, true)
 
 	baseURL := "http://" + addr
 
 	// 1. GET /v1/status includes exit state.
-	resp, err := http.Get(baseURL + "/v1/status")
-	if err != nil {
-		t.Fatalf("GET /v1/status: %v", err)
-	}
-	var statusRep statusReport
-	if err := json.NewDecoder(resp.Body).Decode(&statusRep); err != nil {
-		resp.Body.Close()
-		t.Fatalf("decode /v1/status: %v", err)
-	}
-	resp.Body.Close()
+	statusRep := getJSON[statusReport](t, baseURL+"/v1/status")
 	if statusRep.Device.Exit == nil || statusRep.Device.Exit.Listen == "" {
 		t.Fatalf("status device.exit = %+v, want non-empty listen", statusRep.Device.Exit)
 	}
@@ -458,11 +414,6 @@ func TestUpExitToggleDoesNotModifyPAC(t *testing.T) {
 	// so *.tunn requests fail fast and return the webproxy 502 page.
 	t.Setenv("TUNN_SSH", "/nonexistent-ssh-for-test")
 
-	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}
-	appDeps.Daemon.ExitListenAddr = func(int) string { return "127.0.0.1:0" }
 	appDeps.Daemon.FetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
 		return roomInfo{Nodes: []exitNodeInfo{
 			{Name: "gpu", Status: "online", Relay: true, NAT: "full-cone", HostKey: "hk-gpu"},
@@ -496,47 +447,10 @@ func TestUpExitToggleDoesNotModifyPAC(t *testing.T) {
 		return sysproxy.State{}, false, nil
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	readyCh := make(chan string, 1)
-	doneCh := make(chan int, 1)
-	var stderr strings.Builder
-	go func() {
-		doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
-			Mode:            daemonModeForegroundDevice,
-			PanelListenAddr: "127.0.0.1:0",
-			RelayOverride:   "127.0.0.1:9",
-			RelaySet:        true,
-			LogPath:         daemonLogFilePath(),
-			OnReady:         func(bound, _ string) { readyCh <- bound },
-		}, &stderr)
-	}()
-
-	var addr string
-	select {
-	case addr = <-readyCh:
-	case <-time.After(5 * time.Second):
-		cancel()
-		t.Fatalf("serveUp did not become ready (stderr %q)", stderr.String())
-	}
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-doneCh:
-		case <-time.After(5 * time.Second):
-		}
-	})
+	addr, _, _, _ := startTestUpServer(t, true)
 
 	baseURL := "http://" + addr
-	stResp, err := http.Get(baseURL + "/v1/status")
-	if err != nil {
-		t.Fatalf("GET /v1/status: %v", err)
-	}
-	var stRep statusReport
-	if err := json.NewDecoder(stResp.Body).Decode(&stRep); err != nil {
-		stResp.Body.Close()
-		t.Fatalf("decode /v1/status: %v", err)
-	}
-	stResp.Body.Close()
+	stRep := getJSON[statusReport](t, baseURL+"/v1/status")
 	if stRep.Device.Exit == nil || stRep.Device.Exit.Listen == "" {
 		t.Fatalf("status device.exit = %+v, want non-empty listen", stRep.Device.Exit)
 	}
@@ -590,45 +504,16 @@ func TestUpExitToggleDoesNotModifyPAC(t *testing.T) {
 		}
 	}
 
-	// Verify the unified proxy (:22880) always routes *.tunn regardless of
-	// web_enabled or exitEnabled; with TUNN_SSH set to a nonexistent binary
-	// before serveUp, the webproxy dial fails fast and returns its 502 page.
-	unifiedProxyClient := &http.Client{
-		Transport: &http.Transport{
-			Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: exitAddr}),
-		},
-		Timeout: 2 * time.Second,
-	}
-	assertUnifiedRoutesTunn := func(stage string) {
-		t.Helper()
-		resp, err := unifiedProxyClient.Get("http://box.tunn:8080/hello")
-		if err != nil {
-			t.Fatalf("%s: proxied GET *.tunn to unified proxy: %v", stage, err)
-		}
-		body, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			t.Fatalf("%s: read unified proxy response body: %v", stage, err)
-		}
-		if resp.StatusCode == http.StatusForbidden {
-			t.Fatalf("%s: unified proxy rejected *.tunn with 403", stage)
-		}
-		if resp.StatusCode != http.StatusBadGateway {
-			t.Fatalf("%s: unified proxy status = %d, want %d (body %q)", stage, resp.StatusCode, http.StatusBadGateway, string(body))
-		}
-		if !strings.Contains(string(body), "<title>502 Bad Gateway · tunn</title>") {
-			t.Fatalf("%s: unified proxy 502 body missing webproxy marker: %q", stage, string(body))
-		}
-	}
+	checkTunn := func(stage string) { assertUnifiedRoutesTunn(t, exitAddr, stage) }
 
 	// 1. *.tunn Web (PAC) is OFF: toggling Exit on & off does NOT call ApplyPAC/RestorePAC,
 	// /proxy.pac stays plain *.tunn-only, and :22880 routes *.tunn.
 	assertPlainPAC("initial")
-	assertUnifiedRoutesTunn("web=off,exit=off")
+	checkTunn("web=off,exit=off")
 
 	postJSON("/v1/exit", `{"enabled":true,"node":"gpu"}`)
 	assertPlainPAC("web=off,exit=on")
-	assertUnifiedRoutesTunn("web=off,exit=on")
+	checkTunn("web=off,exit=on")
 	if urls, restores := snapshotPACCalls(); len(urls) != 0 || restores != 0 {
 		t.Fatalf("while web=off after exit=on: ApplyPAC=%v restores=%d, want 0/0", urls, restores)
 	}
@@ -646,13 +531,13 @@ func TestUpExitToggleDoesNotModifyPAC(t *testing.T) {
 		t.Fatalf("after web=on: ApplyPAC=%v restores=%d, want [%s] / 0", urls, restores, baseURL+webproxy.PACPath)
 	}
 	assertPlainPAC("web=on,exit=off")
-	assertUnifiedRoutesTunn("web=on,exit=off")
+	checkTunn("web=on,exit=off")
 
 	// 3. Enable Exit, switch Exit node, and disable Exit while web=on ->
 	// NEVER calls ApplyPAC or RestorePAC, NEVER changes /proxy.pac.
 	postJSON("/v1/exit", `{"enabled":true,"node":"gpu"}`)
 	assertPlainPAC("web=on,exit=on")
-	assertUnifiedRoutesTunn("web=on,exit=on")
+	checkTunn("web=on,exit=on")
 	if urls, restores = snapshotPACCalls(); len(urls) != 1 || restores != 0 {
 		t.Fatalf("enabling exit while web=on touched PAC: ApplyPAC=%v restores=%d", urls, restores)
 	}
@@ -715,34 +600,7 @@ func TestUpExitExcludesLocalNode(t *testing.T) {
 		}
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	readyCh := make(chan string, 1)
-	doneCh := make(chan int, 1)
-	var stderr strings.Builder
-	go func() {
-		doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
-			Mode:            daemonModeForegroundDevice,
-			PanelListenAddr: "127.0.0.1:0",
-			RelayOverride:   "127.0.0.1:9",
-			RelaySet:        true,
-			LogPath:         daemonLogFilePath(),
-			OnReady:         func(bound, _ string) { readyCh <- bound },
-		}, &stderr)
-	}()
-	var addr string
-	select {
-	case addr = <-readyCh:
-	case <-time.After(5 * time.Second):
-		cancel()
-		t.Fatalf("serveUp did not become ready (stderr %q)", stderr.String())
-	}
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-doneCh:
-		case <-time.After(5 * time.Second):
-		}
-	})
+	addr, _, _, _ := startTestUpServer(t, true)
 	baseURL := "http://" + addr
 
 	// 2. GET /v1/exit omits the local node from Nodes.
@@ -799,11 +657,6 @@ func TestUpExitMixedServerWiresDialTunnToWebProxy(t *testing.T) {
 	withAppDeps(t)
 
 	appDeps.Daemon.FetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
-	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}
-	appDeps.Daemon.ExitListenAddr = func(int) string { return "127.0.0.1:0" }
 
 	var capturedDialTunn exit.DialTunnFunc
 	var capturedShouldRewriteTunn func(string, uint16) bool
@@ -814,34 +667,7 @@ func TestUpExitMixedServerWiresDialTunnToWebProxy(t *testing.T) {
 		return origNewExitServer(cfg)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	readyCh := make(chan string, 1)
-	doneCh := make(chan int, 1)
-	var stderr strings.Builder
-	go func() {
-		doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
-			Mode:            daemonModeForegroundDevice,
-			PanelListenAddr: "127.0.0.1:0",
-			RelayOverride:   "127.0.0.1:9",
-			RelaySet:        true,
-			LogPath:         daemonLogFilePath(),
-			OnReady:         func(bound, _ string) { readyCh <- bound },
-		}, &stderr)
-	}()
-
-	select {
-	case <-readyCh:
-	case <-time.After(5 * time.Second):
-		cancel()
-		t.Fatalf("serveUp did not become ready (stderr %q)", stderr.String())
-	}
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-doneCh:
-		case <-time.After(5 * time.Second):
-		}
-	})
+	_, _, _, _ = startTestUpServer(t, true)
 
 	if capturedDialTunn == nil {
 		t.Fatal("serveUp did not wire exit.MixedConfig.DialTunn")
@@ -1131,11 +957,6 @@ func TestUpExitMixedServerWiresDirectHostsAndBypassIP(t *testing.T) {
 	_ = os.Unsetenv(ssh443.ExcludeProxyEnv)
 
 	appDeps.Daemon.FetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
-	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}
-	appDeps.Daemon.ExitListenAddr = func(int) string { return "127.0.0.1:0" }
 
 	stunHost := exitdial.DirectHosts()[0]
 	stunIP := netip.MustParseAddr("198.51.100.55")
@@ -1164,27 +985,7 @@ func TestUpExitMixedServerWiresDirectHostsAndBypassIP(t *testing.T) {
 		return srv, err
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	readyCh := make(chan string, 1)
-	doneCh := make(chan int, 1)
-	var stderr strings.Builder
-	go func() {
-		doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
-			Mode:            daemonModeForegroundDevice,
-			PanelListenAddr: "127.0.0.1:0",
-			RelayOverride:   "relay.example.test:2222",
-			RelaySet:        true,
-			LogPath:         daemonLogFilePath(),
-			OnReady:         func(bound, _ string) { readyCh <- bound },
-		}, &stderr)
-	}()
-
-	select {
-	case <-readyCh:
-	case <-time.After(5 * time.Second):
-		cancel()
-		t.Fatalf("serveUp did not become ready (stderr %q)", stderr.String())
-	}
+	_, cancel, doneCh, _ := startTestUpServerWithRelay(t, "relay.example.test:2222", nil)
 
 	for _, h := range capturedDirectHosts {
 		if h == "relay.example.test" || h == upDefaultRelay {
@@ -1247,11 +1048,6 @@ func TestUpExitDirectBypassClearsOnSwitchAndDisable(t *testing.T) {
 	statusEnv(t)
 	withAppDeps(t)
 
-	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}
-	appDeps.Daemon.ExitListenAddr = func(int) string { return "127.0.0.1:0" }
 	appDeps.Daemon.FetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
 		return roomInfo{Nodes: []exitNodeInfo{
 			{Name: "exit-a", Status: "online", Relay: true, NAT: "full-cone", HostKey: "hk-a"},
@@ -1283,35 +1079,7 @@ func TestUpExitDirectBypassClearsOnSwitchAndDisable(t *testing.T) {
 		return srv, err
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	readyCh := make(chan string, 1)
-	doneCh := make(chan int, 1)
-	var stderr strings.Builder
-	go func() {
-		doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
-			Mode:            daemonModeForegroundDevice,
-			PanelListenAddr: "127.0.0.1:0",
-			RelayOverride:   "relay.example.test:2222",
-			RelaySet:        true,
-			LogPath:         daemonLogFilePath(),
-			OnReady:         func(bound, _ string) { readyCh <- bound },
-		}, &stderr)
-	}()
-
-	var addr string
-	select {
-	case addr = <-readyCh:
-	case <-time.After(5 * time.Second):
-		cancel()
-		t.Fatalf("serveUp did not become ready (stderr %q)", stderr.String())
-	}
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-doneCh:
-		case <-time.After(5 * time.Second):
-		}
-	})
+	addr, _, _, _ := startTestUpServerWithRelay(t, "relay.example.test:2222", nil)
 
 	postExit := func(body string) {
 		t.Helper()

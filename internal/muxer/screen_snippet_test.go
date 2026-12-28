@@ -295,10 +295,7 @@ func TestHCCaptureScreenViaHub(t *testing.T) {
 	srv.SetScreen("t1", "Bash: git push origin main\n❯ 1. Yes\n  2. No\n")
 
 	withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath})
-	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
-		t.Fatalf("unexpected CLI subprocess: %s %v", name, args)
-		return nil, errors.New("unexpected subprocess")
-	})
+	forbidSubprocess(t)
 
 	got, err := (hcMuxer{}).CaptureScreen(context.Background(), Query{Shell: "hc attach"}, "t1")
 	if err != nil {

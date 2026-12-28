@@ -31,16 +31,43 @@ import (
 	"tunn.sh/internal/usersvc"
 )
 
-// freeTestPanelPort returns an unused loopback TCP port in 1..65534 (with
-// port+1 also verified free) outside the OS ephemeral range so tests never
-// collide with 127.0.0.1:22879 or parallel tests on the host.
-func freeTestPanelPort(t *testing.T) int {
-	t.Helper()
-	return testport.FreeTCPPortPair(t)
-}
-
 // occupyTestPanelPort holds a loopback TCP listener open for the duration of
 // the test and returns its port (guaranteed in 1..65534).
+func saveTestPrefs(t *testing.T, p prefs.Prefs) {
+	t.Helper()
+	if err := prefs.Save(env.DataDir(), p); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func fetchDaemonStatus(t *testing.T, dc *daemonClient) statusReport {
+	t.Helper()
+	raw, ok := dc.fetchStatus()
+	if !ok {
+		t.Fatal("daemon.sock GET /v1/status failed")
+	}
+	var rep statusReport
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		t.Fatalf("unmarshal daemon status: %v", err)
+	}
+	return rep
+}
+
+func postDaemonSocket(t *testing.T, dc *daemonClient, path, body string) (int, string) {
+	t.Helper()
+	var r io.Reader
+	if body != "" {
+		r = strings.NewReader(body)
+	}
+	resp, err := dc.httpClient(5*time.Second).Post("http://daemon"+path, "application/json", r)
+	if err != nil {
+		t.Fatalf("POST %s: %v", path, err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	return resp.StatusCode, string(b)
+}
+
 func occupyTestPanelPort(t *testing.T) int {
 	t.Helper()
 	for range 16 {
@@ -68,8 +95,6 @@ func startTestUnifiedDaemon(
 ) (panelAddr, sockPath string, cancel context.CancelFunc, done <-chan int) {
 	t.Helper()
 	withAppDeps(t)
-	origRunNode := appDeps.Daemon.RunNode
-	t.Cleanup(func() { appDeps.Daemon.RunNode = origRunNode })
 	if nodeFn != nil {
 		appDeps.Daemon.RunNode = nodeFn
 	} else {
@@ -117,20 +142,12 @@ func TestUnifiedDaemonSubsystemHotLifecycle(t *testing.T) {
 	p.Node.Enabled = true
 	p.Node.Shell = "zsh"
 	p.Device.Enabled = false
-	if err := prefs.Save(env.DataDir(), p); err != nil {
-		t.Fatal(err)
-	}
+	saveTestPrefs(t, p)
 
 	var mu sync.Mutex
 	var nodeShells []string
 	var nodeStarts atomic.Int32
 	nodeStartedCh := make(chan string, 4)
-
-	withAppDeps(t)
-	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}
 
 	panelAddr, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{
 		PanelPortOverride: 0,
@@ -157,14 +174,7 @@ func TestUnifiedDaemonSubsystemHotLifecycle(t *testing.T) {
 	dc := newDaemonClient(sockPath)
 
 	// 1. Node-only: GET /v1/status shows node_enabled=true, device_enabled=false.
-	raw, ok := dc.fetchStatus()
-	if !ok {
-		t.Fatal("daemon.sock GET /v1/status failed")
-	}
-	var rep statusReport
-	if err := json.Unmarshal(raw, &rep); err != nil {
-		t.Fatal(err)
-	}
+	rep := fetchDaemonStatus(t, dc)
 	if !rep.Running || !rep.NodeEnabled || rep.DeviceEnabled || rep.Device.Running {
 		t.Fatalf("Node-only status = (Running=%v NodeEnabled=%v DeviceEnabled=%v Device.Running=%v), want true/true/false/false",
 			rep.Running, rep.NodeEnabled, rep.DeviceEnabled, rep.Device.Running)
@@ -194,9 +204,7 @@ func TestUnifiedDaemonSubsystemHotLifecycle(t *testing.T) {
 
 	// 3. Hot-reload Node with updated prefs.json without disturbing Device.
 	p.Node.Shell = "tmux"
-	if err := prefs.Save(env.DataDir(), p); err != nil {
-		t.Fatal(err)
-	}
+	saveTestPrefs(t, p)
 	if err := dc.nodeReload(context.Background()); err != nil {
 		t.Fatalf("POST /v1/node/reload: %v", err)
 	}
@@ -210,13 +218,7 @@ func TestUnifiedDaemonSubsystemHotLifecycle(t *testing.T) {
 	}
 
 	// Device must still be running on the exact same exit listener!
-	raw, ok = dc.fetchStatus()
-	if !ok {
-		t.Fatal("fetchStatus after node reload failed")
-	}
-	if err := json.Unmarshal(raw, &rep); err != nil {
-		t.Fatal(err)
-	}
+	rep = fetchDaemonStatus(t, dc)
 	if !rep.Device.Running || rep.Device.Exit == nil || rep.Device.Exit.Listen != startResp.ExitListen {
 		t.Fatalf("device disturbed by node reload: %+v (want exit listen %s)", rep.Device, startResp.ExitListen)
 	}
@@ -225,8 +227,7 @@ func TestUnifiedDaemonSubsystemHotLifecycle(t *testing.T) {
 	if err := dc.nodeStop(context.Background()); err != nil {
 		t.Fatalf("POST /v1/node/stop: %v", err)
 	}
-	raw, _ = dc.fetchStatus()
-	_ = json.Unmarshal(raw, &rep)
+	rep = fetchDaemonStatus(t, dc)
 	if rep.Running || rep.NodeEnabled {
 		t.Fatalf("node still running after nodeStop: Running=%v NodeEnabled=%v", rep.Running, rep.NodeEnabled)
 	}
@@ -251,11 +252,6 @@ func TestUnifiedDaemonSubsystemHotLifecycle(t *testing.T) {
 //   - --no-panel disables TCP while keeping daemon.sock and `tunn status --json` working
 func TestUnifiedDaemonSocketPermsNoPanelAndTCPShutdown403(t *testing.T) {
 	statusEnv(t)
-	withAppDeps(t)
-	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}
 
 	panelAddr, sockPath, _, done := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
 
@@ -320,18 +316,11 @@ func TestUnifiedDaemonSocketPermsNoPanelAndTCPShutdown403(t *testing.T) {
 // daemon down cleanly.
 func TestUnifiedDaemonDisconnectAndDownKeepServiceAlive(t *testing.T) {
 	statusEnv(t)
-	withAppDeps(t)
-	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}
 
 	p := prefs.Default()
 	p.Node.Enabled = true
 	p.Device.Enabled = true
-	if err := prefs.Save(env.DataDir(), p); err != nil {
-		t.Fatal(err)
-	}
+	saveTestPrefs(t, p)
 
 	_, sockPath, _, done := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
 	dc := newDaemonClient(sockPath)
@@ -386,18 +375,11 @@ func TestUnifiedDaemonDisconnectAndDownKeepServiceAlive(t *testing.T) {
 // (`source=all|node|device`) over daemon.sock, SSE streaming, and `tunn logs --node` / `--device`.
 func TestUnifiedDaemonLogsSourceFiltering(t *testing.T) {
 	statusEnv(t)
-	withAppDeps(t)
-	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}
 
 	p := prefs.Default()
 	p.Node.Enabled = true
 	p.Device.Enabled = true
-	if err := prefs.Save(env.DataDir(), p); err != nil {
-		t.Fatal(err)
-	}
+	saveTestPrefs(t, p)
 
 	nodeLogged := make(chan struct{})
 	panelAddr, _, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, func(ctx context.Context, cfg node.Config) error {
@@ -538,8 +520,6 @@ func TestUnifiedDaemonSignalMuxLifecycle(t *testing.T) {
 func TestUnifiedDaemonWindowsSystemDisallowsDevice(t *testing.T) {
 	_, state := statusEnv(t)
 	withAppDeps(t)
-	origConnectGOOS := appDeps.GOOS
-	t.Cleanup(func() { appDeps.GOOS = origConnectGOOS })
 
 	appDeps.GOOS = "windows"
 	taskXML := usersvc.TaskXMLPath(state, "tunn-node")
@@ -560,20 +540,11 @@ func TestUnifiedDaemonWindowsSystemDisallowsDevice(t *testing.T) {
 	}
 
 	// And POST /v1/device/start returns 409 Conflict.
-	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}
 	_, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
 	dc := newDaemonClient(sockPath)
-	resp, err := dc.httpClient(5*time.Second).Post("http://daemon/v1/device/start", "application/json", nil)
-	if err != nil {
-		t.Fatalf("POST /v1/device/start: %v", err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "--session") {
-		t.Fatalf("POST /v1/device/start = %d %q, want 409 with --session hint", resp.StatusCode, string(body))
+	code, body := postDaemonSocket(t, dc, "/v1/device/start", "")
+	if code != http.StatusConflict || !strings.Contains(body, "--session") {
+		t.Fatalf("POST /v1/device/start = %d %q, want 409 with --session hint", code, body)
 	}
 }
 
@@ -581,22 +552,12 @@ func TestUnifiedDaemonWindowsSystemDisallowsDevice(t *testing.T) {
 // returns 409 Conflict when the daemon was started with --no-panel.
 func TestUnifiedDaemonNoPanelRejectsDeviceStart(t *testing.T) {
 	statusEnv(t)
-	withAppDeps(t)
-	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}
 
 	_, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{NoPanel: true}, nil)
 	dc := newDaemonClient(sockPath)
-	resp, err := dc.httpClient(5*time.Second).Post("http://daemon/v1/device/start", "application/json", nil)
-	if err != nil {
-		t.Fatalf("POST /v1/device/start: %v", err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "--no-panel") {
-		t.Fatalf("POST /v1/device/start under --no-panel = %d %q, want 409 with --no-panel", resp.StatusCode, string(body))
+	code, body := postDaemonSocket(t, dc, "/v1/device/start", "")
+	if code != http.StatusConflict || !strings.Contains(body, "--no-panel") {
+		t.Fatalf("POST /v1/device/start under --no-panel = %d %q, want 409 with --no-panel", code, body)
 	}
 }
 
@@ -605,10 +566,6 @@ func TestUnifiedDaemonNoPanelRejectsDeviceStart(t *testing.T) {
 func TestUnifiedDaemonConcurrentPingRace(t *testing.T) {
 	statusEnv(t)
 	withAppDeps(t)
-	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}
 	appDeps.Daemon.PingRun = func(_ context.Context, _ string, target string, _ io.Writer) (ping.PingResult, error) {
 		return ping.PingResult{Target: target}, nil
 	}
@@ -697,17 +654,6 @@ func TestUnifiedDaemonRapidSignalMuxToggleAndShutdownRace(t *testing.T) {
 func TestEnsureDaemonWindowsPersistSwitch(t *testing.T) {
 	_, state := statusEnv(t)
 	withAppDeps(t)
-	origConnectGOOS := appDeps.GOOS
-	origInstall := appDeps.InstallDaemon
-	t.Cleanup(func() {
-		appDeps.GOOS = origConnectGOOS
-		appDeps.InstallDaemon = origInstall
-	})
-
-	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}
 
 	// Start a live daemon so daemon.sock answers probe().
 	_, _, _, _ = startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
@@ -770,18 +716,11 @@ func TestEnsureDaemonWindowsPersistSwitch(t *testing.T) {
 //   - POST /v1/exit returns 409 Conflict when Device is stopped
 func TestUnifiedDaemonRoleTogglePersistsPrefsAndIdleExit(t *testing.T) {
 	statusEnv(t)
-	withAppDeps(t)
-	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}
 
 	p := prefs.Default()
 	p.Node.Enabled = true
 	p.Device.Enabled = false
-	if err := prefs.Save(env.DataDir(), p); err != nil {
-		t.Fatal(err)
-	}
+	saveTestPrefs(t, p)
 
 	panelAddr, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
 	dc := newDaemonClient(sockPath)
@@ -834,14 +773,7 @@ func TestUnifiedDaemonRoleTogglePersistsPrefsAndIdleExit(t *testing.T) {
 		t.Fatalf("TCP lifecycle requests mutated prefs: Node.Enabled=%v Device.Enabled=%v, want true/false",
 			saved.Node.Enabled, saved.Device.Enabled)
 	}
-	raw, ok := dc.fetchStatus()
-	if !ok {
-		t.Fatal("fetchStatus after TCP 403s failed")
-	}
-	var rep statusReport
-	if err := json.Unmarshal(raw, &rep); err != nil {
-		t.Fatal(err)
-	}
+	rep := fetchDaemonStatus(t, dc)
 	if !rep.Running || rep.Device.Running {
 		t.Fatalf("TCP lifecycle requests mutated subsystem state: Running=%v Device.Running=%v, want true/false",
 			rep.Running, rep.Device.Running)
@@ -894,19 +826,11 @@ func TestUnifiedDaemonRoleTogglePersistsPrefsAndIdleExit(t *testing.T) {
 // struct with device.running=false when the daemon is not running.
 func TestStatusJSONByteEqualToLocalAPI(t *testing.T) {
 	statusEnv(t)
-	withAppDeps(t)
-	appDeps.Daemon.RestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
-	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}
 
 	p := prefs.Default()
 	p.Node.Enabled = false
 	p.Device.Enabled = true
-	if err := prefs.Save(env.DataDir(), p); err != nil {
-		t.Fatal(err)
-	}
+	saveTestPrefs(t, p)
 
 	addr, _, cancel, done := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
 
@@ -963,11 +887,6 @@ func TestStatusJSONByteEqualToLocalAPI(t *testing.T) {
 // runs Node normally, and rejects POST /v1/device/start with 409 Conflict.
 func TestUnifiedDaemonPanelPortOccupiedFallback(t *testing.T) {
 	statusEnv(t)
-	withAppDeps(t)
-	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}
 
 	occupiedPort := occupyTestPanelPort(t)
 
@@ -975,9 +894,7 @@ func TestUnifiedDaemonPanelPortOccupiedFallback(t *testing.T) {
 	p.Node.Enabled = true
 	p.Device.Enabled = false
 	p.PanelPort = occupiedPort
-	if err := prefs.Save(env.DataDir(), p); err != nil {
-		t.Fatal(err)
-	}
+	saveTestPrefs(t, p)
 
 	nodeStarted := make(chan struct{}, 1)
 	panelAddr, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, func(ctx context.Context, cfg node.Config) error {
@@ -1003,27 +920,15 @@ func TestUnifiedDaemonPanelPortOccupiedFallback(t *testing.T) {
 	}
 
 	dc := newDaemonClient(sockPath)
-	raw, ok := dc.fetchStatus()
-	if !ok {
-		t.Fatal("GET /v1/status over daemon.sock failed")
-	}
-	var rep statusReport
-	if err := json.Unmarshal(raw, &rep); err != nil {
-		t.Fatalf("unmarshal status: %v", err)
-	}
+	rep := fetchDaemonStatus(t, dc)
 	if !rep.Running || !rep.NodeEnabled || rep.DeviceEnabled || rep.PanelPort != 0 {
 		t.Fatalf("status = (Running=%v NodeEnabled=%v DeviceEnabled=%v PanelPort=%d), want true/true/false/0",
 			rep.Running, rep.NodeEnabled, rep.DeviceEnabled, rep.PanelPort)
 	}
 
-	resp, err := dc.httpClient(5*time.Second).Post("http://daemon/v1/device/start", "application/json", nil)
-	if err != nil {
-		t.Fatalf("POST /v1/device/start: %v", err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "--port") {
-		t.Fatalf("POST /v1/device/start = %d %q, want 409 mentioning --port", resp.StatusCode, string(body))
+	code, body := postDaemonSocket(t, dc, "/v1/device/start", "")
+	if code != http.StatusConflict || !strings.Contains(body, "--port") {
+		t.Fatalf("POST /v1/device/start = %d %q, want 409 mentioning --port", code, body)
 	}
 }
 
@@ -1044,11 +949,13 @@ func TestUnifiedDaemonPanelPortOccupiedFailsWhenExplicitOrDevice(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			statusEnv(t)
 			withAppDeps(t)
-			origRunNode := appDeps.Daemon.RunNode
-			t.Cleanup(func() { appDeps.Daemon.RunNode = origRunNode })
 			appDeps.Daemon.RunNode = func(ctx context.Context, _ node.Config) error {
 				<-ctx.Done()
 				return nil
+			}
+			appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+				<-ctx.Done()
+				return ctx.Err()
 			}
 			appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 				<-ctx.Done()
@@ -1061,9 +968,7 @@ func TestUnifiedDaemonPanelPortOccupiedFailsWhenExplicitOrDevice(t *testing.T) {
 			p.Node.Enabled = true
 			p.Device.Enabled = tc.deviceEnabled
 			p.PanelPort = occupiedPort
-			if err := prefs.Save(env.DataDir(), p); err != nil {
-				t.Fatal(err)
-			}
+			saveTestPrefs(t, p)
 
 			cfg := daemonSupervisorConfig{}
 			if tc.panelPortSet {
@@ -1164,10 +1069,6 @@ func TestUnifiedDaemonStatusRoomRoles(t *testing.T) {
 	t.Run("cached_roles_exposed", func(t *testing.T) {
 		statusEnv(t)
 		withAppDeps(t)
-		appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
-			<-ctx.Done()
-			return ctx.Err()
-		}
 
 		fetched := make(chan struct{}, 1)
 		appDeps.Daemon.FetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
@@ -1218,10 +1119,6 @@ func TestUnifiedDaemonStatusRoomRoles(t *testing.T) {
 	t.Run("omitted_when_fetch_fails", func(t *testing.T) {
 		statusEnv(t)
 		withAppDeps(t)
-		appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
-			<-ctx.Done()
-			return ctx.Err()
-		}
 
 		fetched := make(chan struct{}, 1)
 		appDeps.Daemon.FetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
@@ -1263,14 +1160,12 @@ func TestUnifiedDaemonStatusRoomRoles(t *testing.T) {
 func TestUnifiedDaemonPrefsSerializationAndRunDown(t *testing.T) {
 	statusEnv(t)
 	withAppDeps(t)
-	if err := prefs.Save(env.DataDir(), prefs.Prefs{
+	saveTestPrefs(t, prefs.Prefs{
 		Relay:  "tunn.sh",
 		Node:   prefs.NodePrefs{Enabled: true},
 		Device: prefs.DevicePrefs{Enabled: true},
 		Web:    prefs.WebPrefs{Enabled: false},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 
 	panelAddr, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
 	dc := newDaemonClient(sockPath)
@@ -1409,16 +1304,7 @@ func TestUnifiedDaemonReloadNodeAfterStopTimeout(t *testing.T) {
 	}
 	time.Sleep(30 * time.Millisecond)
 
-	sResp, err := http.Get("http://" + panelAddr + "/v1/status")
-	if err != nil {
-		t.Fatalf("GET /v1/status: %v", err)
-	}
-	var rep statusReport
-	if err := json.NewDecoder(sResp.Body).Decode(&rep); err != nil {
-		sResp.Body.Close()
-		t.Fatalf("decode status: %v", err)
-	}
-	sResp.Body.Close()
+	rep := getJSON[statusReport](t, "http://"+panelAddr+"/v1/status")
 	if !rep.NodeEnabled || !rep.Running {
 		t.Fatalf("after old goroutine exit: NodeEnabled=%v Running=%v, want true/true", rep.NodeEnabled, rep.Running)
 	}
@@ -1433,7 +1319,7 @@ func TestUnifiedDaemonNodeConfigFlagsAndBusyCheck(t *testing.T) {
 	started := make(chan struct{}, 1)
 
 	customLog := filepath.Join(t.TempDir(), "custom-daemon.log")
-	port := freeTestPanelPort(t)
+	port := testport.FreeTCPPortPair(t)
 	_, _, _, _ = startTestUnifiedDaemon(t, daemonSupervisorConfig{
 		PanelPortOverride: port,
 		PanelPortSet:      true,
@@ -1507,13 +1393,11 @@ func TestUnifiedDaemonSharedRoomInfoCache(t *testing.T) {
 	}
 
 	// Pure-Node host: Node enabled, Device disabled.
-	if err := prefs.Save(env.DataDir(), prefs.Prefs{
+	saveTestPrefs(t, prefs.Prefs{
 		Relay:  "relay-a.example",
 		Node:   prefs.NodePrefs{Enabled: true},
 		Device: prefs.DevicePrefs{Enabled: false},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 
 	panelAddr, _, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
 
@@ -1546,16 +1430,7 @@ func TestUnifiedDaemonSharedRoomInfoCache(t *testing.T) {
 
 	// GET /v1/exit with Device stopped must return cached peer nodes (excluding
 	// local node) WITHOUT triggering a second ssh info poll.
-	eResp, err := http.Get("http://" + panelAddr + "/v1/exit")
-	if err != nil {
-		t.Fatalf("GET /v1/exit: %v", err)
-	}
-	var ex exitStatus
-	if err := json.NewDecoder(eResp.Body).Decode(&ex); err != nil {
-		eResp.Body.Close()
-		t.Fatalf("decode /v1/exit: %v", err)
-	}
-	eResp.Body.Close()
+	ex := getJSON[exitStatus](t, "http://"+panelAddr+"/v1/exit")
 	if ex.Enabled || ex.Status != "idle" {
 		t.Fatalf("stopped device /v1/exit = %+v, want enabled=false status=idle", ex)
 	}
@@ -1567,24 +1442,13 @@ func TestUnifiedDaemonSharedRoomInfoCache(t *testing.T) {
 	}
 
 	// Changing relay in prefs.json must invalidate cache and fetch from the new relay.
-	if err := prefs.Save(env.DataDir(), prefs.Prefs{
+	saveTestPrefs(t, prefs.Prefs{
 		Relay:  "relay-b.example",
 		Node:   prefs.NodePrefs{Enabled: true},
 		Device: prefs.DevicePrefs{Enabled: false},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 
-	eResp2, err := http.Get("http://" + panelAddr + "/v1/exit")
-	if err != nil {
-		t.Fatalf("GET /v1/exit after relay change: %v", err)
-	}
-	var ex2 exitStatus
-	if err := json.NewDecoder(eResp2.Body).Decode(&ex2); err != nil {
-		eResp2.Body.Close()
-		t.Fatalf("decode /v1/exit after relay change: %v", err)
-	}
-	eResp2.Body.Close()
+	ex2 := getJSON[exitStatus](t, "http://"+panelAddr+"/v1/exit")
 	if len(ex2.Nodes) != 1 || ex2.Nodes[0].Name != "beta-box" {
 		t.Fatalf("after relay change /v1/exit nodes = %+v, want [beta-box]", ex2.Nodes)
 	}

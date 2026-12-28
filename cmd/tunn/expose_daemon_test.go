@@ -5,21 +5,48 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	gossh "golang.org/x/crypto/ssh"
+
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/server"
 )
+
+func startExposeTestDaemon(t *testing.T, p prefs.Prefs, nodeFn func(context.Context, node.Config) error) (string, string, <-chan int) {
+	t.Helper()
+	if err := prefs.Save(env.DataDir(), p); err != nil {
+		t.Fatal(err)
+	}
+	panelAddr, sockPath, _, done := startTestUnifiedDaemon(t, daemonSupervisorConfig{
+		Mode:            daemonModeUnified,
+		PanelListenAddr: "127.0.0.1:0",
+		SkipLogFile:     true,
+		Deps: daemonDeps{
+			ExposeStart:  fakeDaemonExposeStarter("https://%s-room.expose.example.com"),
+			ExposeNetmon: func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
+		},
+	}, nodeFn)
+	return panelAddr, sockPath, done
+}
 
 func fakeDaemonExposeStarter(urlFmt string) exposeStarter {
 	return func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
@@ -38,37 +65,16 @@ func fakeDaemonExposeStarter(urlFmt string) exposeStarter {
 // disabled) starts Expose ONLY and does NOT force-enable Node.
 func TestExposeOnlyDaemonDoesNotForceEnableNode(t *testing.T) {
 	statusEnv(t)
-	dataDir := env.DataDir()
-
-	if err := prefs.Save(dataDir, prefs.Prefs{
+	var nodeStarts atomic.Int32
+	panelAddr, sockPath, _ := startExposeTestDaemon(t, prefs.Prefs{
 		SSHConfig: true,
 		Node:      prefs.NodePrefs{Enabled: false, PeerRelay: true, MDNS: true},
-		Device:    prefs.DevicePrefs{Enabled: false},
-		Expose: []prefs.ExposeRule{
-			{Name: "web", Target: "3000", PreserveHost: true, Auth: "dev:s3cr3t-pass"},
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	var nodeStarts atomic.Int32
-	panelAddr, sockPath, _, _ := startTestUnifiedDaemon(
-		t,
-		daemonSupervisorConfig{
-			Mode:            daemonModeUnified,
-			PanelListenAddr: "127.0.0.1:0",
-			SkipLogFile:     true,
-			Deps: daemonDeps{
-				ExposeStart:  fakeDaemonExposeStarter("https://%s-room.expose.example.com"),
-				ExposeNetmon: func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
-			},
-		},
-		func(ctx context.Context, cfg node.Config) error {
-			nodeStarts.Add(1)
-			<-ctx.Done()
-			return nil
-		},
-	)
+		Expose:    []prefs.ExposeRule{{Name: "web", Target: "3000", PreserveHost: true, Auth: "dev:s3cr3t-pass"}},
+	}, func(ctx context.Context, cfg node.Config) error {
+		nodeStarts.Add(1)
+		<-ctx.Done()
+		return nil
+	})
 
 	dc := newDaemonClient(sockPath)
 	// Wait until the persisted expose rule reaches connected.
@@ -154,31 +160,12 @@ func TestDisconnectAndDownKeepDaemonRunningForExpose(t *testing.T) {
 	statusEnv(t)
 	dataDir := env.DataDir()
 
-	// Start with Node, Device, and one Expose route all enabled.
-	if err := prefs.Save(dataDir, prefs.Prefs{
+	_, sockPath, daemonDone := startExposeTestDaemon(t, prefs.Prefs{
 		SSHConfig: true,
 		Node:      prefs.NodePrefs{Enabled: true, PeerRelay: true, MDNS: true},
 		Device:    prefs.DevicePrefs{Enabled: true},
-		Expose: []prefs.ExposeRule{
-			{Name: "api", Target: "8080"},
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	_, sockPath, _, daemonDone := startTestUnifiedDaemon(
-		t,
-		daemonSupervisorConfig{
-			Mode:            daemonModeUnified,
-			PanelListenAddr: "127.0.0.1:0",
-			SkipLogFile:     true,
-			Deps: daemonDeps{
-				ExposeStart:  fakeDaemonExposeStarter("https://%s-room.expose.example.com"),
-				ExposeNetmon: func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
-			},
-		},
-		nil,
-	)
+		Expose:    []prefs.ExposeRule{{Name: "api", Target: "8080"}},
+	}, nil)
 
 	// Isolate XDG_RUNTIME_DIR so node.Disconnect never talks to a host systemd bus.
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
@@ -322,32 +309,11 @@ func TestDisconnectAndDownKeepDaemonRunningForExpose(t *testing.T) {
 func TestExposeRmAllKeepsDaemonAliveWhenNodeRunning(t *testing.T) {
 	statusEnv(t)
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-	dataDir := env.DataDir()
-
-	if err := prefs.Save(dataDir, prefs.Prefs{
+	_, sockPath, _ := startExposeTestDaemon(t, prefs.Prefs{
 		SSHConfig: true,
 		Node:      prefs.NodePrefs{Enabled: true, PeerRelay: true, MDNS: true},
-		Expose: []prefs.ExposeRule{
-			{Name: "web", Target: "3000"},
-			{Name: "api", Target: "8080"},
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	_, sockPath, _, _ := startTestUnifiedDaemon(
-		t,
-		daemonSupervisorConfig{
-			Mode:            daemonModeUnified,
-			PanelListenAddr: "127.0.0.1:0",
-			SkipLogFile:     true,
-			Deps: daemonDeps{
-				ExposeStart:  fakeDaemonExposeStarter("https://%s-room.expose.example.com"),
-				ExposeNetmon: func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
-			},
-		},
-		nil,
-	)
+		Expose:    []prefs.ExposeRule{{Name: "web", Target: "3000"}, {Name: "api", Target: "8080"}},
+	}, nil)
 
 	dc := newDaemonClient(sockPath)
 	waitForCond(t, 3*time.Second, "2 expose rules registered", func() bool {
@@ -365,5 +331,214 @@ func TestExposeRmAllKeepsDaemonAliveWhenNodeRunning(t *testing.T) {
 	l, err := dc.exposeList(context.Background())
 	if err != nil || len(l.Rules) != 0 {
 		t.Fatalf("after expose rm --all: list=(%+v, %v), want empty", l, err)
+	}
+}
+
+// ── Real OpenSSH integration test (folded from expose_integration_test.go) ──
+
+// TestExposeSupervisorRealOpenSSHIntegration spins up a real local
+// internal/server (with ExposeDomain enabled and T-047 same-member takeover)
+// and a local HTTP backend, connects through the real OpenSSH binary via
+// exposeSupervisor, serves HTTP traffic with Basic Auth, verifies immediate
+// reconnect takeover on simulated netmon wake (no 30s conflict stall), and
+// verifies clean route unregistration on Remove.
+func TestExposeSupervisorRealOpenSSHIntegration(t *testing.T) {
+	t.Parallel()
+	sshPath, err := exec.LookPath("ssh")
+	if err != nil {
+		t.Skip("ssh binary not found on PATH")
+	}
+
+	const exposeDomain = "expose.example.com"
+	dir := t.TempDir()
+
+	// Generate a throwaway Ed25519 client identity for the test room.
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ed25519 key: %v", err)
+	}
+	sshPub, err := gossh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatalf("ssh.NewPublicKey: %v", err)
+	}
+	authKeyStr := strings.TrimSpace(string(gossh.MarshalAuthorizedKey(sshPub)))
+
+	pemBlock, err := gossh.MarshalPrivateKey(priv, "")
+	if err != nil {
+		t.Fatalf("MarshalPrivateKey: %v", err)
+	}
+	keyPath := filepath.Join(dir, "id_ed25519")
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(pemBlock), 0o600); err != nil {
+		t.Fatalf("write private key: %v", err)
+	}
+
+	// Start a real local tunn.sh server with ExposeDomain enabled.
+	srv, err := server.New(server.Config{
+		HostKeyPath:  filepath.Join(dir, "host_ed25519"),
+		Public:       "tunn.sh",
+		WebAddr:      "127.0.0.1:0",
+		ExposeDomain: exposeDomain,
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	room, err := srv.Mesh.Store.CreateRoom(authKeyStr)
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+
+	sshLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen ssh: %v", err)
+	}
+	go func() { _ = srv.SSH.Serve(sshLn) }()
+	t.Cleanup(func() { _ = sshLn.Close() })
+
+	webLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen web: %v", err)
+	}
+	go func() { _ = srv.Web.Serve(webLn) }()
+	t.Cleanup(func() {
+		_ = webLn.Close()
+		_ = srv.Web.Close()
+	})
+
+	// Local HTTP backend served through the reverse SSH tunnel.
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Backend-Host", r.Host)
+		_, _ = io.WriteString(w, "hello-from-expose-backend:"+r.URL.Path)
+	}))
+	t.Cleanup(backend.Close)
+	backendAddr := strings.TrimPrefix(backend.URL, "http://")
+
+	netCh := make(chan netmon.Change, 4)
+	var logBuf syncBuffer
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sup := newExposeSupervisor(ctx, exposeSupervisorConfig{
+		Relay:   func() string { return sshLn.Addr().String() },
+		DataDir: func() string { return dir },
+		SSH: func() []string {
+			return []string{
+				sshPath,
+				"-F", "/dev/null",
+				"-i", keyPath,
+				"-o", "IdentitiesOnly=yes",
+				"-o", "StrictHostKeyChecking=no",
+				"-o", "UserKnownHostsFile=/dev/null",
+				"-o", "LogLevel=ERROR",
+			}
+		},
+		Log:            &logBuf,
+		SSH443Policy:   func(string) string { return "off" },
+		Netmon:         func(context.Context) (<-chan netmon.Change, func()) { return netCh, func() {} },
+		InitialBackoff: 100 * time.Millisecond,
+		MaxBackoff:     1 * time.Second,
+		StopWait:       3 * time.Second,
+	})
+	defer sup.StopAll()
+
+	// 1. Add named route with Basic Auth and wait for real OpenSSH to connect.
+	sup.Upsert(prefs.ExposeRule{
+		Name:   "app",
+		Target: backendAddr,
+		Auth:   "dev:s3cr3t-e2e-pass",
+	})
+
+	st, ok := sup.WaitInitial(context.Background(), "app", 10*time.Second)
+	if !ok || st.State != exposeStateConnected {
+		t.Fatalf("WaitInitial = (%+v, %v), want connected\nlogs:\n%s", st, ok, logBuf.String())
+	}
+	wantLabel, err := srv.Expose.BuildHostLabel(room.ID, "app")
+	if err != nil {
+		t.Fatalf("BuildHostLabel: %v", err)
+	}
+	wantHost := wantLabel + "." + exposeDomain
+	wantURL := "https://" + wantHost
+	if st.URL != wantURL {
+		t.Fatalf("assigned URL = %q, want %q", st.URL, wantURL)
+	}
+	if strings.Contains(st.URL, room.ID) {
+		t.Fatalf("assigned URL %q leaked room.ID %q", st.URL, room.ID)
+	}
+	if !st.HasAuth {
+		t.Fatalf("expected HasAuth=true, got %+v", st)
+	}
+	if strings.Contains(logBuf.String(), "s3cr3t-e2e-pass") {
+		t.Fatalf("supervisor logs leaked plaintext password:\n%s", logBuf.String())
+	}
+
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+	doReq := func(user, pass string) (*http.Response, string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, "http://"+webLn.Addr().String()+"/ping", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = wantHost
+		if user != "" {
+			req.SetBasicAuth(user, pass)
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("HTTP GET %s: %v", wantHost, err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp, string(b)
+	}
+
+	// 2. Verify Basic Auth enforcement and end-to-end HTTP traffic.
+	resp, _ := doReq("", "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status = %d, want 401", resp.StatusCode)
+	}
+	resp, body := doReq("dev", "s3cr3t-e2e-pass")
+	if resp.StatusCode != http.StatusOK || body != "hello-from-expose-backend:/ping" {
+		t.Fatalf("authenticated response = (%d, %q), want (200, hello-from-expose-backend:/ping)", resp.StatusCode, body)
+	}
+
+	// 3. Simulate sleep/wake disconnect via netmon -> must reconnect immediately
+	// using T-047 same-member atomic takeover (well under 5s, no 30s stall).
+	reconnectStart := time.Now()
+	netCh <- netmon.Change{Reason: netmon.ReasonWake}
+
+	waitForCond(t, 8*time.Second, "expose app reconnected", func() bool {
+		cur, exists := sup.Get("app")
+		return exists && cur.State == exposeStateConnected && cur.Restarts >= 1 && cur.URL == wantURL
+	})
+	cur, _ := sup.Get("app")
+	if cur.State != exposeStateConnected || cur.Restarts < 1 || cur.URL != wantURL {
+		t.Fatalf("after netmon wake reconnect: %+v (took %v)\nlogs:\n%s", cur, time.Since(reconnectStart), logBuf.String())
+	}
+	if time.Since(reconnectStart) > 8*time.Second {
+		t.Fatalf("reconnect took %v, expected fast T-047 takeover", time.Since(reconnectStart))
+	}
+
+	// Traffic still flows cleanly after reconnect.
+	resp, body = doReq("dev", "s3cr3t-e2e-pass")
+	if resp.StatusCode != http.StatusOK || body != "hello-from-expose-backend:/ping" {
+		t.Fatalf("post-reconnect response = (%d, %q), want 200", resp.StatusCode, body)
+	}
+
+	// 4. Remove cleanly terminates OpenSSH and unregisters the route on server.
+	if !sup.Remove("app") {
+		t.Fatal("Remove(app) = false, want true")
+	}
+
+	waitForCond(t, 5*time.Second, "server Expose.Count() == 0", func() bool {
+		return srv.Expose.Count() == 0
+	})
+	if srv.Expose.Count() != 0 {
+		t.Fatalf("server Expose.Count() = %d after Remove, want 0", srv.Expose.Count())
+	}
+	resp, _ = doReq("dev", "s3cr3t-e2e-pass")
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("post-remove status = %d, want 404", resp.StatusCode)
 	}
 }

@@ -24,28 +24,6 @@ func readRexFixture(t *testing.T, name string) []byte {
 	return b
 }
 
-// withEnviron replaces environ for the duration of the test.
-func withEnviron(t *testing.T, env []string) {
-	t.Helper()
-	prev := environ
-	environ = func() []string { return env }
-	t.Cleanup(func() { environ = prev })
-}
-
-func newFakeRexServer(t *testing.T) *muxertest.FakeRexServer {
-	t.Helper()
-	fs := muxertest.NewFakeRexServer(t)
-	t.Cleanup(func() { closeRexHub(fs.SockPath) })
-	return fs
-}
-
-func newFakeRexServerAt(t *testing.T, sockPath string) *muxertest.FakeRexServer {
-	t.Helper()
-	fs := muxertest.NewFakeRexServerAt(t, sockPath)
-	t.Cleanup(func() { closeRexHub(sockPath) })
-	return fs
-}
-
 func broadcastRexBlockEvent(fs *muxertest.FakeRexServer, sessionID, blockID, name string, payload map[string]any) {
 	fs.BroadcastEvent(map[string]any{
 		"type": "session_event",
@@ -118,16 +96,7 @@ func loadRexSnapshotFixture(t *testing.T, fs *muxertest.FakeRexServer) {
 // its AttachCmd (intercepted via ProtoSource), and its nesting-env stripping.
 func TestRexProviderRegistry(t *testing.T) {
 	t.Parallel()
-	var found *Provider
-	for i := range muxers {
-		if muxers[i].Name() == "rex" {
-			found = &muxers[i]
-			break
-		}
-	}
-	if found == nil {
-		t.Fatal("rex provider not registered in muxers")
-	}
+	found := findProvider(t, "rex")
 	if found.kind != kindSpeakCore {
 		t.Errorf("rex kind = %q, want %q", found.kind, kindSpeakCore)
 	}
@@ -163,10 +132,7 @@ func TestRexTabsFixtures(t *testing.T) {
 	fs := newFakeRexServer(t)
 	loadRexSnapshotFixture(t, fs)
 	withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
-	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
-		t.Fatalf("unexpected CLI subprocess: %s %v", name, args)
-		return nil, errors.New("unexpected subprocess")
-	})
+	forbidSubprocess(t)
 
 	const workerID = "block:01a246b0-2f0d-7f1e-8452-29cc9f5e1fe9"
 	tabs, cwd, err := (rexMuxer{}).Tabs(context.Background(), Query{Unit: workerID})
@@ -501,10 +467,7 @@ func TestRexTabActions(t *testing.T) {
 	})
 	fs.SetNewBlockIDs("block:new-1", "block:new-2", "block:new-3", "")
 	withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
-	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
-		t.Fatalf("unexpected CLI subprocess: %s %v", name, args)
-		return nil, errors.New("unexpected subprocess")
-	})
+	forbidSubprocess(t)
 
 	ctx := context.Background()
 	rex := Query{Shell: "rex attach -s session:demo", Unit: "block:1"}
@@ -1576,4 +1539,65 @@ func TestRexColdStartEnsureAttachAndNewTab(t *testing.T) {
 			t.Errorf("expected session.create via rexHub; calls=%v", fs.RecordedCalls())
 		}
 	})
+}
+
+// ── Bare terminal reports (folded from rex_report_test.go) ──────────────────
+
+func TestIsBareTerminalReport(t *testing.T) {
+	t.Parallel()
+	reports := []string{
+		"\x1b[I", "\x1b[O", "\x1b[?62;4;22c", "\x1b[>1;95;0c", "\x1b[>0;10;1q",
+		"\x1b[?2026;1$y", "\x1b[?2026;2$y", "\x1b[?1;2u", "\x1b[12;40R",
+		"\x1b[8;40;120t", "\x1b[4;800;1200t", "\x1b[0n",
+		"\x1b]11;rgb:1616/1616/1616\x07", "\x1b]10;rgb:dddd/dddd/dddd\x1b\\",
+		"\x1b[?62;4;22c\x1b[I\x1b[0n",
+	}
+	for _, p := range reports {
+		if !isBareTerminalReport([]byte(p)) {
+			t.Errorf("isBareTerminalReport(%q) = false, want true", p)
+		}
+	}
+	inputs := []string{
+		"a", "\r", "ls\r", "\x04", "\x1b[A", "\x1b[1;5C", "\x1b[3~", "\x1bOP",
+		"\x1bx", "\x1b[200~hello\x1b[201~", "\x1b[<35;10;5M", "\x1b[?62;4;22ck",
+		"\x1b", "\x1b[", "\x1b[?62", "",
+	}
+	for _, p := range inputs {
+		if isBareTerminalReport([]byte(p)) {
+			t.Errorf("isBareTerminalReport(%q) = true, want false", p)
+		}
+	}
+}
+
+func TestRexStreamReportWriteDoesNotClaimOwnership(t *testing.T) {
+	t.Parallel()
+	const nonce uint64 = 5150
+	fs, stream, _ := openFakeRexStream(t,
+		&muxertest.FakeRexBlock{Owner: "client:desktop"},
+		nonce, rexResizeAPC(nonce, 120, 40, "client:desktop"))
+
+	if stream.isOwning() {
+		t.Fatal("owning = true while client:desktop owns block:1, want false")
+	}
+
+	// A size report is forwarded, but must not claim ownership.
+	fs.ClearCalls()
+	if _, err := stream.Write([]byte("\x1b[8;40;120t")); err != nil {
+		t.Fatalf("report Write: %v", err)
+	}
+	calls := fs.RecordedCalls()
+	assertNoRexMethod(t, calls, "session.own_block")
+	if findRexCall(fs, "com.superlogical.terminal.write") == nil {
+		t.Fatalf("report write was not forwarded; calls=%v", calls)
+	}
+	if stream.isOwning() {
+		t.Fatal("owning = true after a report write, want false")
+	}
+
+	// Real input still claims ownership.
+	fs.ClearCalls()
+	if _, err := stream.Write([]byte("ls\r")); err != nil {
+		t.Fatalf("input Write: %v", err)
+	}
+	assertRexCallOrder(t, fs.RecordedCalls(), "own_take", "com.superlogical.terminal.write")
 }
