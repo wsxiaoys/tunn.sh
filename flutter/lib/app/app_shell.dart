@@ -14,6 +14,7 @@ import 'package:tunn_app/app/shell_bottom_nav_bar.dart';
 import 'package:tunn_app/app/shell_navigation_coordinator.dart';
 import 'package:tunn_app/core/demo_mode.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/core/presentation/agent_status_dot.dart';
 import 'package:tunn_app/core/presentation/theme_sheet.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
@@ -22,9 +23,8 @@ import 'package:tunn_app/features/alerts/presentation/in_app_alert_banner.dart';
 import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
-import 'package:tunn_app/features/browser/presentation/widgets/network_sheet.dart';
-import 'package:tunn_app/core/presentation/agent_status_dot.dart';
 import 'package:tunn_app/features/browser/presentation/web_hub_page.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/network_sheet.dart';
 import 'package:tunn_app/features/demo/presentation/demo_terminal_page.dart';
 import 'package:tunn_app/features/feedback/presentation/feedback_screenshot_host.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
@@ -281,7 +281,7 @@ class _AppShellState extends State<AppShell> {
     _inboxCoordinator.addListener(_syncTerminalBackTooltip);
     _navigationCoordinator.addListener(_syncTerminalBackTooltip);
     _inboxCoordinator.sync();
-    _syncPinnedNodes();
+    _syncPinnedNodes(notify: false);
     _syncBlockedTargets();
     _syncTerminalBackTooltip();
     _watchCoordinator.sync();
@@ -318,14 +318,11 @@ class _AppShellState extends State<AppShell> {
       newDeps.roomController.addListener(_onRoomControllerChanged);
       _lastRoomStatus = newDeps.roomController.status;
       final nextRoomName = newDeps.roomController.room?.room;
-      final roomSwitched =
-          _lastRoomName != null &&
-          nextRoomName != null &&
-          nextRoomName != _lastRoomName;
+      final roomChanged = _lastRoomName != nextRoomName;
       _lastRoomName = nextRoomName;
       _lastLiveSnapshotVersion = newDeps.roomController.liveSnapshotVersion;
-      if (roomSwitched) {
-        _syncPinnedNodes();
+      if (roomChanged) {
+        _syncPinnedNodes(notify: false);
       }
     }
 
@@ -602,16 +599,12 @@ class _AppShellState extends State<AppShell> {
     }
   }
 
-  void _syncPinnedNodes() {
+  void _syncPinnedNodes({bool notify = true}) {
     final roomId = _roomController.room?.room ?? '';
     if (roomId.isEmpty) {
       if (_pinnedNodes.isNotEmpty || _pinnedNodesRoom != null) {
         _pinnedNodesRoom = null;
-        if (mounted) {
-          setState(() => _pinnedNodes = const <String>{});
-        } else {
-          _pinnedNodes = const <String>{};
-        }
+        _clearPinnedNodes(notify: notify);
       }
       return;
     }
@@ -619,15 +612,9 @@ class _AppShellState extends State<AppShell> {
       return;
     }
     _pinnedNodesRoom = roomId;
+    _clearPinnedNodes(notify: notify);
     final repo = widget.deps.pinnedNodesRepository;
     if (repo == null) {
-      if (_pinnedNodes.isNotEmpty) {
-        if (mounted) {
-          setState(() => _pinnedNodes = const <String>{});
-        } else {
-          _pinnedNodes = const <String>{};
-        }
-      }
       return;
     }
     unawaited(
@@ -636,6 +623,17 @@ class _AppShellState extends State<AppShell> {
         setState(() => _pinnedNodes = Set<String>.unmodifiable(loaded));
       }),
     );
+  }
+
+  void _clearPinnedNodes({required bool notify}) {
+    if (_pinnedNodes.isEmpty) {
+      return;
+    }
+    if (notify && mounted) {
+      setState(() => _pinnedNodes = const <String>{});
+    } else {
+      _pinnedNodes = const <String>{};
+    }
   }
 
   void _togglePinNode(String nodeName) {

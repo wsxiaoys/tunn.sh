@@ -102,7 +102,6 @@ extension _AppShellPages on _AppShellState {
                   workspace: _browserWorkspace,
                   palette: _themeController.palette,
                   onOpenBrowser: () => unawaited(_openBrowser()),
-                  isActive: true,
                   focusAddress: _navigationCoordinator.pendingBrowserHubFocus,
                   onFocusAddressConsumed:
                       _navigationCoordinator.consumeBrowserHubFocus,

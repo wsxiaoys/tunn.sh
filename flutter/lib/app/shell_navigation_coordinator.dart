@@ -120,10 +120,14 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     }
   }
 
-  /// Returns the human-readable destination label (`'Inbox'` or `'Room'`) for
-  /// the Terminal header back button.
+  /// Returns the human-readable destination label (`'Inbox'`, `'Room'`, or
+  /// `'Web'`) for the Terminal header back button.
   String terminalBackDestinationLabel() {
-    return _selectedTab == 0 ? 'Inbox' : 'Room';
+    return switch (_selectedTab) {
+      0 => 'Inbox',
+      1 => 'Room',
+      _ => 'Web',
+    };
   }
 
   /// Selects a bottom-bar tab (`0` Inbox, `1` Room, `2` Web).
