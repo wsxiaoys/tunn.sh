@@ -9,70 +9,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.security.InvalidKeyException
 import java.security.UnrecoverableKeyException
-import java.util.Base64
 import javax.crypto.AEADBadTagException
 
 class PushKeyStoreTest {
-
-    private class InMemoryBackend : PushStoreBackend {
-        private val values = LinkedHashMap<String, Any>()
-
-        override fun allKeys(): Set<String> = values.keys.toSet()
-
-        override fun allStrings(): Map<String, String> {
-            val out = LinkedHashMap<String, String>()
-            for ((k, v) in values) {
-                if (v is String) {
-                    out[k] = v
-                }
-            }
-            return out
-        }
-
-        override fun getString(key: String): String? = values[key] as? String
-
-        override fun putString(key: String, value: String): Boolean {
-            values[key] = value
-            return true
-        }
-
-        override fun remove(keys: Collection<String>): Boolean {
-            for (key in keys) {
-                values.remove(key)
-            }
-            return true
-        }
-
-        override fun getBoolean(key: String, default: Boolean): Boolean =
-            (values[key] as? Boolean) ?: default
-
-        override fun putBoolean(key: String, value: Boolean): Boolean {
-            values[key] = value
-            return true
-        }
-
-        override fun getLong(key: String, default: Long): Long =
-            (values[key] as? Long) ?: default
-
-        override fun putLong(key: String, value: Long): Boolean {
-            values[key] = value
-            return true
-        }
-    }
-
-    private class FakeCipher : PushStoreCipher {
-        var failureMode: DecryptResult? = null
-
-        override fun encrypt(plaintext: ByteArray): String? =
-            Base64.getEncoder().encodeToString(plaintext)
-
-        override fun decrypt(encoded: String): DecryptResult {
-            failureMode?.let { return it }
-            val bytes = runCatching { Base64.getDecoder().decode(encoded) }.getOrNull()
-                ?: return DecryptResult.PermanentFailure
-            return DecryptResult.Ok(bytes)
-        }
-    }
 
     private fun makeAlert(
         id: String,
@@ -102,8 +41,8 @@ class PushKeyStoreTest {
 
     @Test
     fun enqueueAlertDrainsInReceivedAtOrderAndRemovesOnlyTheKeysRead() {
-        val backend = InMemoryBackend()
-        val store = PushKeyStore(backend, FakeCipher())
+        val backend = InMemoryPushStoreBackend()
+        val store = PushKeyStore(backend, FakePushStoreCipher())
 
         assertTrue(store.setLiveActivityEnabled(true))
         assertTrue(store.enqueueAlert(makeAlert("a3", 3_000L)))
@@ -122,8 +61,8 @@ class PushKeyStoreTest {
 
     @Test
     fun enqueueAlertBoundsTheQueueToMaxItemsDroppingTheOldest() {
-        val backend = InMemoryBackend()
-        val store = PushKeyStore(backend, FakeCipher())
+        val backend = InMemoryPushStoreBackend()
+        val store = PushKeyStore(backend, FakePushStoreCipher())
         val maxItems = 5
 
         for (i in 0 until maxItems + 5) {
@@ -145,8 +84,8 @@ class PushKeyStoreTest {
 
     @Test
     fun enqueueAlertIfNotDismissedIsSuppressedByATombstoneAndRecordDismissRemovesTheInboxEntry() {
-        val backend = InMemoryBackend()
-        val store = PushKeyStore(backend, FakeCipher())
+        val backend = InMemoryPushStoreBackend()
+        val store = PushKeyStore(backend, FakePushStoreCipher())
 
         assertTrue(store.enqueueAlert(makeAlert("a1", 1_000L)))
         assertTrue(store.recordDismissAndRemoveAlert(makeDismissed("a1", 2_000L)))
@@ -170,8 +109,8 @@ class PushKeyStoreTest {
 
     @Test
     fun enqueueRejectsAlertsWithAnEmptyId() {
-        val backend = InMemoryBackend()
-        val store = PushKeyStore(backend, FakeCipher())
+        val backend = InMemoryPushStoreBackend()
+        val store = PushKeyStore(backend, FakePushStoreCipher())
 
         assertFalse(store.enqueueAlert(makeAlert("", 1_000L)))
         assertFalse(store.enqueueAlertIfNotDismissed(makeAlert("", 1_000L)))
@@ -182,8 +121,8 @@ class PushKeyStoreTest {
 
     @Test
     fun keychainDataRoundTripsThroughTheCipherAndClearRemovesIt() {
-        val backend = InMemoryBackend()
-        val store = PushKeyStore(backend, FakeCipher())
+        val backend = InMemoryPushStoreBackend()
+        val store = PushKeyStore(backend, FakePushStoreCipher())
         val keychain = SharedPushKeychain(
             x25519Priv = "887af58a36202e05c4c1cfec5bf6c61fad66bca851536004074b31f1b56e4ac9",
             roomId = "room-1",
@@ -205,8 +144,8 @@ class PushKeyStoreTest {
 
     @Test
     fun readKeychainDataClearsOnPermanentFailureAndPreservesOnTransientFailure() {
-        val backend = InMemoryBackend()
-        val cipher = FakeCipher()
+        val backend = InMemoryPushStoreBackend()
+        val cipher = FakePushStoreCipher()
         val store = PushKeyStore(backend, cipher)
         val secret = "secret".toByteArray(Charsets.UTF_8)
 
@@ -258,8 +197,8 @@ class PushKeyStoreTest {
 
     @Test
     fun clearSharedPushDataPreservesLiveActivityFlagWhileClearingKeychainAndQueues() {
-        val backend = InMemoryBackend()
-        val store = PushKeyStore(backend, FakeCipher())
+        val backend = InMemoryPushStoreBackend()
+        val store = PushKeyStore(backend, FakePushStoreCipher())
 
         assertTrue(store.writeKeychainData("secret".toByteArray(Charsets.UTF_8)))
         assertTrue(store.setLiveActivityEnabled(true))
@@ -275,8 +214,8 @@ class PushKeyStoreTest {
 
     @Test
     fun clearAllRemovesTheKeychainLiveActivityFlagAndBothQueues() {
-        val backend = InMemoryBackend()
-        val store = PushKeyStore(backend, FakeCipher())
+        val backend = InMemoryPushStoreBackend()
+        val store = PushKeyStore(backend, FakePushStoreCipher())
 
         assertTrue(store.writeKeychainData("secret".toByteArray(Charsets.UTF_8)))
         assertTrue(store.setLiveActivityEnabled(true))

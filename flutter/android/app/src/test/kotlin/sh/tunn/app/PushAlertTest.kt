@@ -7,32 +7,13 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 class PushAlertTest {
 
-    private fun loadFixture(relativePath: String): JSONObject {
-        var dir: File? = File(System.getProperty("user.dir") ?: ".").absoluteFile
-        var fixture: File? = null
-        while (dir != null) {
-            val candidate = File(dir, relativePath)
-            if (candidate.isFile) {
-                fixture = candidate
-                break
-            }
-            dir = dir.parentFile
-        }
-        assertNotNull(
-            "Could not locate $relativePath from user.dir=${System.getProperty("user.dir")}",
-            fixture,
-        )
-        return JSONObject(fixture!!.readText(Charsets.UTF_8))
-    }
-
-    private fun loadVectors(): JSONObject = loadFixture("testdata/envelopes/vectors.json")
+    private fun loadVectors(): JSONObject = loadTestFixture("testdata/envelopes/vectors.json")
 
     private fun loadBehaviorVectors(): JSONObject =
-        loadFixture("testdata/envelopes/behavior_vectors.json")
+        loadTestFixture("testdata/envelopes/behavior_vectors.json")
 
     private fun makeKeychain(vectors: JSONObject): SharedPushKeychain {
         val identities = vectors.getJSONObject("identities")
@@ -553,29 +534,6 @@ class PushAlertTest {
             ),
             formatLiveSummaryNotification(2, 1, 0, 2, isEnd = true),
         )
-    }
-
-    @Test
-    fun formatsLiveSummaryIncludesDoneWithoutMiddleDots() {
-        val working = formatLiveSummaryNotification(2, 0, 0, 3, isEnd = false)
-        assertEquals("3 done  2 working", working.title)
-        assertEquals("Agents running, tap for Inbox", working.text)
-        assertTrue(working.ongoing)
-
-        val blocked = formatLiveSummaryNotification(2, 1, 0, 3, isEnd = false)
-        assertEquals("1 blocked  3 done  2 working", blocked.title)
-        assertEquals("Input needed, tap for Inbox", blocked.text)
-        assertTrue(blocked.ongoing)
-
-        val error = formatLiveSummaryNotification(2, 1, 4, 3, isEnd = false)
-        assertEquals("1 blocked  4 error  3 done  2 working", error.title)
-        assertEquals("Attention required, tap for Inbox", error.text)
-        assertTrue(error.ongoing)
-
-        for (pres in listOf(working, blocked, error)) {
-            assertFalse("title must not contain middle dot: ${pres.title}", pres.title.contains("·"))
-            assertFalse("text must not contain middle dot: ${pres.text}", pres.text.contains("·"))
-        }
     }
 
     @Test

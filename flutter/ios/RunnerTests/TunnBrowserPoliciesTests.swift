@@ -171,17 +171,30 @@ final class TunnBrowserPoliciesTests: XCTestCase {
   }
 
   func testSchemeDecisionClassifiesWebExternalAndBlockedSchemes() {
-    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: "https"), .allowInWebView)
-    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: "HTTP"), .allowInWebView)
-    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: "about"), .allowInWebView)
+    for scheme in ["http", "https", "HTTP", "HTTPS", "about", "data", "blob", "javascript"] {
+      XCTAssertEqual(
+        BrowserNavigationPolicy.schemeDecision(forScheme: scheme),
+        .allowInWebView,
+        "Expected \(scheme) to load in WebView"
+      )
+    }
     XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: nil), .allowInWebView)
 
-    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: "mailto"), .openExternally)
-    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: "tel"), .openExternally)
-    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: "sms"), .openExternally)
+    for scheme in ["mailto", "tel", "sms", "MAILTO", "Tel", "SMS"] {
+      XCTAssertEqual(
+        BrowserNavigationPolicy.schemeDecision(forScheme: scheme),
+        .openExternally,
+        "Expected \(scheme) to open externally"
+      )
+    }
 
-    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: "file"), .block)
-    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: "custom-app"), .block)
+    for scheme in ["file", "facetime", "itms-apps", "intent", "custom", "custom-app", ""] {
+      XCTAssertEqual(
+        BrowserNavigationPolicy.schemeDecision(forScheme: scheme),
+        .block,
+        "Expected \(scheme) to be blocked"
+      )
+    }
   }
 
   // MARK: - BrowserScrollChromeTracker

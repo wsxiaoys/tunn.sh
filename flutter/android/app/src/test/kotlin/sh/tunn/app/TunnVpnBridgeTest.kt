@@ -1,17 +1,12 @@
 package sh.tunn.app
 
 import android.app.Activity
-import android.content.Context
 import android.content.Intent
-import android.net.VpnService
-import android.os.ParcelFileDescriptor
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
-import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -19,8 +14,6 @@ import org.junit.Test
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.never
 import org.mockito.Mockito.verify
-import org.mockito.Mockito.`when`
-import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -396,76 +389,23 @@ class TunnVpnBridgeTest {
     }
 
     @Test
-    fun runtimeSupersedesStaleStartOnOverlappingStopAndSuppressesStaleServiceStop() {
-        TunnVpnRuntime.resetForTest()
-        try {
+    fun runtimeSupersedesStaleStartOnOverlappingStopAndSuppressesStaleServiceStop() =
+        withVpnRuntimeHarness(queued = true) {
             val startEntered = CountDownLatch(1)
             val releaseStart = CountDownLatch(1)
-            val stoppedIds = mutableListOf<String>()
-            val workerQueue = mutableListOf<Runnable>()
-            val mainQueue = mutableListOf<() -> Unit>()
-
-            TunnVpnRuntime.nativeApi = object : TunnVpnNativeApi {
-                override fun registerProtect(vpnService: VpnService): Boolean = true
-                override fun clearProtect() = Unit
-                override fun registerStatusCallback(callback: TunnVpnStatusCallback): Boolean = true
-                override fun clearStatusCallback() = Unit
-                override fun start(
-                    fd: Int,
-                    mtu: Int,
-                    relay: String,
-                    keyPEM: String,
-                    hostKeyLine: String,
-                    nodesJSON: String,
-                    exitNode: String,
-                    routePolicy: String,
-                    upstreamDNS: String,
-                ): String {
-                    startEntered.countDown()
-                    releaseStart.await(5, TimeUnit.SECONDS)
-                    return """{"id":"tun-stale","node":"tokyo","status":"direct-wan"}"""
-                }
-
-                override fun stop(id: String): String {
-                    synchronized(stoppedIds) { stoppedIds.add(id) }
-                    return """{"ok":true}"""
-                }
-
-                override fun updateNodes(id: String, nodesJSON: String): String = """{"ok":true}"""
-                override fun setExit(id: String, nodeName: String): String = """{"ok":true}"""
-                override fun setRoutePolicy(id: String, policy: String): String = """{"ok":true}"""
-                override fun setRewriteHosts(id: String, originsJSON: String): String = """{"ok":true}"""
-                override fun status(id: String): String = """{"ok":true}"""
+            nativeApi.onStart = { _, _, _, _, _, _, _, _, _ ->
+                startEntered.countDown()
+                releaseStart.await(5, TimeUnit.SECONDS)
+                """{"id":"tun-stale","node":"tokyo","status":"direct-wan"}"""
             }
 
-            TunnVpnRuntime.postMainOverride = { block -> synchronized(mainQueue) { mainQueue.add(block) } }
-            TunnVpnRuntime.executorOverride = { task -> synchronized(workerQueue) { workerQueue.add(task) } }
-            TunnVpnRuntime.startForegroundServiceOverride = { _, _ -> }
-            TunnVpnRuntime.isProfileInstalledOverride = { true }
-
-            val context = mock(Context::class.java)
-            `when`(context.applicationContext).thenReturn(context)
-
-            val pfd = mock(ParcelFileDescriptor::class.java)
-            `when`(pfd.detachFd()).thenReturn(42)
-
-            val service = mock(TunnVpnService::class.java)
-            `when`(service.establishTun()).thenReturn(pfd)
-
-            val params = TunnVpnStartParams(
-                relay = "tunn.sh:22",
-                keyPEM = "KEY",
-                hostKeyLine = "ssh-ed25519 AAAA",
-                nodesJSON = "[]",
-                exitNode = "tokyo",
-                routePolicy = "",
-            )
+            val params = defaultParams()
 
             // 1. Start (gen 1) and run its worker on a background thread so it blocks in nativeApi.start().
             var start1Outcome: Result<TunnVpnSnapshot>? = null
             TunnVpnRuntime.requestStart(context, params) { start1Outcome = it }
             TunnVpnRuntime.onServiceStart(service)
-            val start1Worker = synchronized(workerQueue) { workerQueue.removeAt(0) }
+            val start1Worker = synchronized(workerQueue) { workerQueue.removeFirst() }
             val t = Thread(start1Worker)
             t.start()
             assertTrue(startEntered.await(5, TimeUnit.SECONDS))
@@ -473,15 +413,15 @@ class TunnVpnBridgeTest {
             // 2. While gen 1 is blocked inside nativeApi.start(), requestStop (gen 2) arrives.
             var stopDone = false
             TunnVpnRuntime.requestStop(context) { stopDone = true }
-            val stopWorker = synchronized(workerQueue) { workerQueue.removeAt(0) }
+            val stopWorker = synchronized(workerQueue) { workerQueue.removeFirst() }
 
             // 3. Release gen 1: it must detect superseding, immediately stop "tun-stale",
             //    and fail gen 1's callback without transitioning to CONNECTED.
             releaseStart.countDown()
             t.join(5_000)
 
-            synchronized(stoppedIds) {
-                assertEquals(listOf("tun-stale"), stoppedIds)
+            synchronized(nativeApi.stoppedIds) {
+                assertEquals(listOf("tun-stale"), nativeApi.stoppedIds)
             }
             assertEquals(TunnVpnStatus.CONNECTING, TunnVpnRuntime.currentSnapshot(true).status)
 
@@ -504,291 +444,137 @@ class TunnVpnBridgeTest {
             assertTrue(start1Outcome?.isFailure == true)
             verify(service, never()).stopForegroundAndSelf()
             assertEquals(TunnVpnStatus.CONNECTING, TunnVpnRuntime.currentSnapshot(true).status)
-        } finally {
-            TunnVpnRuntime.resetForTest()
         }
+
+    @Test
+    fun queryStateClearsStaleExitNodeAndStatusWhenTunnelIsDirect() = withVpnRuntimeHarness {
+        nativeApi.onStart = { _, _, _, _, _, _, _, _, _ ->
+            """{"id":"tun-direct","node":"tokyo","status":"direct-wan"}"""
+        }
+        nativeApi.onStatus = { """{"ok":true,"node":"","status":"","policy":""}""" }
+
+        var started: Result<TunnVpnSnapshot>? = null
+        TunnVpnRuntime.requestStart(context, defaultParams()) { started = it }
+        TunnVpnRuntime.onServiceStart(service)
+        assertTrue(started?.isSuccess == true)
+        assertEquals("tokyo", TunnVpnRuntime.currentSnapshot(true).exitNode)
+        assertEquals("direct-wan", TunnVpnRuntime.currentSnapshot(true).exitStatus)
+
+        var queried: TunnVpnSnapshot? = null
+        TunnVpnRuntime.queryState(profileInstalled = true) { queried = it }
+
+        assertEquals(TunnVpnStatus.CONNECTED, queried?.status)
+        assertNull(queried?.exitNode)
+        assertEquals("", queried?.exitStatus)
+        assertNull(TunnVpnRuntime.currentSnapshot(true).exitNode)
+        assertEquals("", TunnVpnRuntime.currentSnapshot(true).exitStatus)
+        verify(service).updateNotification(null)
     }
 
     @Test
-    fun queryStateClearsStaleExitNodeAndStatusWhenTunnelIsDirect() {
-        TunnVpnRuntime.resetForTest()
-        try {
-            TunnVpnRuntime.nativeApi = object : TunnVpnNativeApi {
-                override fun registerProtect(vpnService: VpnService): Boolean = true
-                override fun clearProtect() = Unit
-                override fun registerStatusCallback(callback: TunnVpnStatusCallback): Boolean = true
-                override fun clearStatusCallback() = Unit
-                override fun start(
-                    fd: Int,
-                    mtu: Int,
-                    relay: String,
-                    keyPEM: String,
-                    hostKeyLine: String,
-                    nodesJSON: String,
-                    exitNode: String,
-                    routePolicy: String,
-                    upstreamDNS: String,
-                ): String = """{"id":"tun-direct","node":"tokyo","status":"direct-wan"}"""
-
-                override fun stop(id: String): String = """{"ok":true}"""
-                override fun updateNodes(id: String, nodesJSON: String): String = """{"ok":true}"""
-                override fun setExit(id: String, nodeName: String): String = """{"ok":true}"""
-                override fun setRoutePolicy(id: String, policy: String): String = """{"ok":true}"""
-                override fun setRewriteHosts(id: String, originsJSON: String): String = """{"ok":true}"""
-                override fun status(id: String): String = """{"ok":true,"node":"","status":"","policy":""}"""
-            }
-
-            TunnVpnRuntime.postMainOverride = { it() }
-            TunnVpnRuntime.executorOverride = { it.run() }
-            TunnVpnRuntime.startForegroundServiceOverride = { _, _ -> }
-            TunnVpnRuntime.isProfileInstalledOverride = { true }
-
-            val context = mock(Context::class.java)
-            `when`(context.applicationContext).thenReturn(context)
-
-            val pfd = mock(ParcelFileDescriptor::class.java)
-            `when`(pfd.detachFd()).thenReturn(42)
-
-            val service = mock(TunnVpnService::class.java)
-            `when`(service.establishTun()).thenReturn(pfd)
-
-            val params = TunnVpnStartParams(
-                relay = "tunn.sh:22",
-                keyPEM = "KEY",
-                hostKeyLine = "ssh-ed25519 AAAA",
-                nodesJSON = "[]",
-                exitNode = "tokyo",
-                routePolicy = "",
-            )
-
-            var started: Result<TunnVpnSnapshot>? = null
-            TunnVpnRuntime.requestStart(context, params) { started = it }
-            TunnVpnRuntime.onServiceStart(service)
-            assertTrue(started?.isSuccess == true)
-            assertEquals("tokyo", TunnVpnRuntime.currentSnapshot(true).exitNode)
-            assertEquals("direct-wan", TunnVpnRuntime.currentSnapshot(true).exitStatus)
-
-            var queried: TunnVpnSnapshot? = null
-            TunnVpnRuntime.queryState(profileInstalled = true) { queried = it }
-
-            assertEquals(TunnVpnStatus.CONNECTED, queried?.status)
-            assertNull(queried?.exitNode)
-            assertEquals("", queried?.exitStatus)
-            assertNull(TunnVpnRuntime.currentSnapshot(true).exitNode)
-            assertEquals("", TunnVpnRuntime.currentSnapshot(true).exitStatus)
-            verify(service).updateNotification(null)
-        } finally {
-            TunnVpnRuntime.resetForTest()
+    fun onTunStatusChangedUpdatesAndEmitsOnlyWhenMatchingAndChanged() = withVpnRuntimeHarness {
+        nativeApi.onStart = { _, _, _, _, _, _, _, _, _ ->
+            """{"id":"tun-live","node":"tokyo","status":"direct-wan"}"""
         }
+        nativeApi.onStatus = { """{"ok":true,"node":"tokyo","status":"direct-wan","policy":""}""" }
+
+        val snapshots = mutableListOf<TunnVpnSnapshot>()
+        TunnVpnRuntime.addListener { snapshots.add(it) }
+
+        // Disconnected / not-CONNECTED: callback must be ignored.
+        TunnVpnRuntime.onTunStatusChanged("tun-live", "tokyo", "peer-relay")
+        assertTrue(snapshots.isEmpty())
+
+        var started: Result<TunnVpnSnapshot>? = null
+        TunnVpnRuntime.requestStart(context, defaultParams()) { started = it }
+        TunnVpnRuntime.onServiceStart(service)
+        assertTrue(started?.isSuccess == true)
+        assertTrue(nativeApi.registeredStatusCallback != null)
+        snapshots.clear()
+
+        // Mismatched tunId must be ignored.
+        nativeApi.registeredStatusCallback!!.onStatusChanged("tun-other", "tokyo", "peer-relay")
+        assertTrue(snapshots.isEmpty())
+        assertEquals("direct-wan", TunnVpnRuntime.currentSnapshot(true).exitStatus)
+
+        // Duplicate status must not re-emit.
+        nativeApi.registeredStatusCallback!!.onStatusChanged("tun-live", "tokyo", "direct-wan")
+        assertTrue(snapshots.isEmpty())
+
+        // Matching tunId with changed status updates state and emits exactly one snapshot.
+        nativeApi.registeredStatusCallback!!.onStatusChanged("tun-live", "tokyo", "peer-relay")
+        assertEquals(1, snapshots.size)
+        assertEquals("tokyo", snapshots[0].exitNode)
+        assertEquals("peer-relay", snapshots[0].exitStatus)
+        assertEquals("peer-relay", TunnVpnRuntime.currentSnapshot(true).exitStatus)
+
+        // Node cleared by Go updates exitNode to null, updates notification, and emits once.
+        nativeApi.registeredStatusCallback!!.onStatusChanged("tun-live", "", "idle")
+        assertEquals(2, snapshots.size)
+        assertNull(snapshots[1].exitNode)
+        assertEquals("idle", snapshots[1].exitStatus)
+        verify(service).updateNotification(null)
+
+        // Stopping clears the status callback and ignores subsequent calls.
+        TunnVpnRuntime.requestStop(context) {}
+        assertEquals(1, nativeApi.clearStatusCalls)
+        snapshots.clear()
+        TunnVpnRuntime.onTunStatusChanged("tun-live", "tokyo", "direct-wan")
+        assertTrue(snapshots.isEmpty())
     }
 
     @Test
-    fun onTunStatusChangedUpdatesAndEmitsOnlyWhenMatchingAndChanged() {
-        TunnVpnRuntime.resetForTest()
-        try {
-            var registeredCallback: TunnVpnStatusCallback? = null
-            var clearStatusCalls = 0
-            TunnVpnRuntime.nativeApi = object : TunnVpnNativeApi {
-                override fun registerProtect(vpnService: VpnService): Boolean = true
-                override fun clearProtect() = Unit
-                override fun registerStatusCallback(callback: TunnVpnStatusCallback): Boolean {
-                    registeredCallback = callback
-                    return true
-                }
-
-                override fun clearStatusCallback() {
-                    clearStatusCalls += 1
-                    registeredCallback = null
-                }
-
-                override fun start(
-                    fd: Int,
-                    mtu: Int,
-                    relay: String,
-                    keyPEM: String,
-                    hostKeyLine: String,
-                    nodesJSON: String,
-                    exitNode: String,
-                    routePolicy: String,
-                    upstreamDNS: String,
-                ): String = """{"id":"tun-live","node":"tokyo","status":"direct-wan"}"""
-
-                override fun stop(id: String): String = """{"ok":true}"""
-                override fun updateNodes(id: String, nodesJSON: String): String = """{"ok":true}"""
-                override fun setExit(id: String, nodeName: String): String = """{"ok":true}"""
-                override fun setRoutePolicy(id: String, policy: String): String = """{"ok":true}"""
-                override fun setRewriteHosts(id: String, originsJSON: String): String = """{"ok":true}"""
-                override fun status(id: String): String = """{"ok":true,"node":"tokyo","status":"direct-wan","policy":""}"""
-            }
-
-            TunnVpnRuntime.postMainOverride = { it() }
-            TunnVpnRuntime.executorOverride = { it.run() }
-            TunnVpnRuntime.startForegroundServiceOverride = { _, _ -> }
-            TunnVpnRuntime.isProfileInstalledOverride = { true }
-
-            val context = mock(Context::class.java)
-            `when`(context.applicationContext).thenReturn(context)
-
-            val pfd = mock(ParcelFileDescriptor::class.java)
-            `when`(pfd.detachFd()).thenReturn(42)
-
-            val service = mock(TunnVpnService::class.java)
-            `when`(service.establishTun()).thenReturn(pfd)
-
-            val snapshots = mutableListOf<TunnVpnSnapshot>()
-            TunnVpnRuntime.addListener { snapshots.add(it) }
-
-            // Disconnected / not-CONNECTED: callback must be ignored.
-            TunnVpnRuntime.onTunStatusChanged("tun-live", "tokyo", "peer-relay")
-            assertTrue(snapshots.isEmpty())
-
-            val params = TunnVpnStartParams(
-                relay = "tunn.sh:22",
-                keyPEM = "KEY",
-                hostKeyLine = "ssh-ed25519 AAAA",
-                nodesJSON = "[]",
-                exitNode = "tokyo",
-                routePolicy = "",
-            )
-
-            var started: Result<TunnVpnSnapshot>? = null
-            TunnVpnRuntime.requestStart(context, params) { started = it }
-            TunnVpnRuntime.onServiceStart(service)
-            assertTrue(started?.isSuccess == true)
-            assertTrue(registeredCallback != null)
-            snapshots.clear()
-
-            // Mismatched tunId must be ignored.
-            registeredCallback!!.onStatusChanged("tun-other", "tokyo", "peer-relay")
-            assertTrue(snapshots.isEmpty())
-            assertEquals("direct-wan", TunnVpnRuntime.currentSnapshot(true).exitStatus)
-
-            // Duplicate status must not re-emit.
-            registeredCallback!!.onStatusChanged("tun-live", "tokyo", "direct-wan")
-            assertTrue(snapshots.isEmpty())
-
-            // Matching tunId with changed status updates state and emits exactly one snapshot.
-            registeredCallback!!.onStatusChanged("tun-live", "tokyo", "peer-relay")
-            assertEquals(1, snapshots.size)
-            assertEquals("tokyo", snapshots[0].exitNode)
-            assertEquals("peer-relay", snapshots[0].exitStatus)
-            assertEquals("peer-relay", TunnVpnRuntime.currentSnapshot(true).exitStatus)
-
-            // Node cleared by Go updates exitNode to null, updates notification, and emits once.
-            registeredCallback!!.onStatusChanged("tun-live", "", "idle")
-            assertEquals(2, snapshots.size)
-            assertNull(snapshots[1].exitNode)
-            assertEquals("idle", snapshots[1].exitStatus)
-            verify(service).updateNotification(null)
-
-            // Stopping clears the status callback and ignores subsequent calls.
-            TunnVpnRuntime.requestStop(context) {}
-            assertEquals(1, clearStatusCalls)
-            snapshots.clear()
-            TunnVpnRuntime.onTunStatusChanged("tun-live", "tokyo", "direct-wan")
-            assertTrue(snapshots.isEmpty())
-        } finally {
-            TunnVpnRuntime.resetForTest()
+    fun setRoutePolicyDoesNotMutateCacheBeforeSuccessOrWhenInactive() = withVpnRuntimeHarness {
+        var policyReply: () -> String = { """{"ok":true,"policy":"bypass:86"}""" }
+        nativeApi.onStart = { _, _, _, _, _, _, _, _, _ ->
+            """{"id":"tun-policy","node":"tokyo","status":"direct-wan"}"""
         }
-    }
+        nativeApi.onSetRoutePolicy = { _, _ -> policyReply() }
 
-    @Test
-    fun setRoutePolicyDoesNotMutateCacheBeforeSuccessOrWhenInactive() {
-        TunnVpnRuntime.resetForTest()
-        try {
-            var policyReply: () -> String = { """{"ok":true,"policy":"bypass:86"}""" }
-            TunnVpnRuntime.nativeApi = object : TunnVpnNativeApi {
-                override fun registerProtect(vpnService: VpnService): Boolean = true
-                override fun clearProtect() = Unit
-                override fun registerStatusCallback(callback: TunnVpnStatusCallback): Boolean = true
-                override fun clearStatusCallback() = Unit
-                override fun start(
-                    fd: Int,
-                    mtu: Int,
-                    relay: String,
-                    keyPEM: String,
-                    hostKeyLine: String,
-                    nodesJSON: String,
-                    exitNode: String,
-                    routePolicy: String,
-                    upstreamDNS: String,
-                ): String = """{"id":"tun-policy","node":"tokyo","status":"direct-wan"}"""
+        // 1. Inactive tunnel: must fail and leave cached routePolicy unchanged.
+        var inactiveResult: Result<Unit>? = null
+        TunnVpnRuntime.setRoutePolicy("only:86") { inactiveResult = it }
+        assertTrue(inactiveResult?.isFailure == true)
+        assertEquals("", TunnVpnRuntime.currentSnapshot(true).routePolicy)
 
-                override fun stop(id: String): String = """{"ok":true}"""
-                override fun updateNodes(id: String, nodesJSON: String): String = """{"ok":true}"""
-                override fun setExit(id: String, nodeName: String): String = """{"ok":true}"""
-                override fun setRoutePolicy(id: String, policy: String): String = policyReply()
-                override fun setRewriteHosts(id: String, originsJSON: String): String = """{"ok":true}"""
-                override fun status(id: String): String = """{"ok":true}"""
-            }
+        TunnVpnRuntime.requestStart(context, defaultParams(routePolicy = "initial:1")) {}
+        TunnVpnRuntime.onServiceStart(service)
+        assertEquals("initial:1", TunnVpnRuntime.currentSnapshot(true).routePolicy)
 
-            TunnVpnRuntime.postMainOverride = { it() }
-            TunnVpnRuntime.executorOverride = { it.run() }
-            TunnVpnRuntime.startForegroundServiceOverride = { _, _ -> }
-            TunnVpnRuntime.isProfileInstalledOverride = { true }
+        // 2. Native RPC returns ok=false: must fail and preserve "initial:1".
+        policyReply = { """{"ok":false,"error":"invalid policy"}""" }
+        var errResult: Result<Unit>? = null
+        TunnVpnRuntime.setRoutePolicy("bad") { errResult = it }
+        assertTrue(errResult?.isFailure == true)
+        assertEquals("initial:1", TunnVpnRuntime.currentSnapshot(true).routePolicy)
 
-            // 1. Inactive tunnel: must fail and leave cached routePolicy unchanged.
-            var inactiveResult: Result<Unit>? = null
-            TunnVpnRuntime.setRoutePolicy("only:86") { inactiveResult = it }
-            assertTrue(inactiveResult?.isFailure == true)
-            assertEquals("", TunnVpnRuntime.currentSnapshot(true).routePolicy)
+        // 3. Native RPC throws: must fail and preserve "initial:1".
+        policyReply = { throw RuntimeException("jni boom") }
+        var throwResult: Result<Unit>? = null
+        TunnVpnRuntime.setRoutePolicy("throw") { throwResult = it }
+        assertTrue(throwResult?.isFailure == true)
+        assertEquals("initial:1", TunnVpnRuntime.currentSnapshot(true).routePolicy)
 
-            val context = mock(Context::class.java)
-            `when`(context.applicationContext).thenReturn(context)
-            val pfd = mock(ParcelFileDescriptor::class.java)
-            `when`(pfd.detachFd()).thenReturn(42)
-            val service = mock(TunnVpnService::class.java)
-            `when`(service.establishTun()).thenReturn(pfd)
+        // 4. Native RPC succeeds with explicit policy: updates cache to response policy.
+        policyReply = { """{"ok":true,"policy":"bypass:86"}""" }
+        var okResult: Result<Unit>? = null
+        TunnVpnRuntime.setRoutePolicy("only:86") { okResult = it }
+        assertTrue(okResult?.isSuccess == true)
+        assertEquals("bypass:86", TunnVpnRuntime.currentSnapshot(true).routePolicy)
 
-            val params = TunnVpnStartParams(
-                relay = "tunn.sh:22",
-                keyPEM = "KEY",
-                hostKeyLine = "ssh-ed25519 AAAA",
-                nodesJSON = "[]",
-                exitNode = "tokyo",
-                routePolicy = "initial:1",
-            )
-            TunnVpnRuntime.requestStart(context, params) {}
-            TunnVpnRuntime.onServiceStart(service)
-            assertEquals("initial:1", TunnVpnRuntime.currentSnapshot(true).routePolicy)
+        // 5. Native RPC succeeds with ok=true and no policy field: falls back to requested policy.
+        policyReply = { """{"ok":true}""" }
+        var fallbackResult: Result<Unit>? = null
+        TunnVpnRuntime.setRoutePolicy("only:86") { fallbackResult = it }
+        assertTrue(fallbackResult?.isSuccess == true)
+        assertEquals("only:86", TunnVpnRuntime.currentSnapshot(true).routePolicy)
 
-            // 2. Native RPC returns ok=false: must fail and preserve "initial:1".
-            policyReply = { """{"ok":false,"error":"invalid policy"}""" }
-            var errResult: Result<Unit>? = null
-            TunnVpnRuntime.setRoutePolicy("bad") { errResult = it }
-            assertTrue(errResult?.isFailure == true)
-            assertEquals("initial:1", TunnVpnRuntime.currentSnapshot(true).routePolicy)
-
-            // 3. Native RPC throws: must fail and preserve "initial:1".
-            policyReply = { throw RuntimeException("jni boom") }
-            var throwResult: Result<Unit>? = null
-            TunnVpnRuntime.setRoutePolicy("throw") { throwResult = it }
-            assertTrue(throwResult?.isFailure == true)
-            assertEquals("initial:1", TunnVpnRuntime.currentSnapshot(true).routePolicy)
-
-            // 4. Native RPC succeeds with explicit policy: updates cache to response policy.
-            policyReply = { """{"ok":true,"policy":"bypass:86"}""" }
-            var okResult: Result<Unit>? = null
-            TunnVpnRuntime.setRoutePolicy("only:86") { okResult = it }
-            assertTrue(okResult?.isSuccess == true)
-            assertEquals("bypass:86", TunnVpnRuntime.currentSnapshot(true).routePolicy)
-
-            // 5. Native RPC succeeds with ok=true and no policy field: falls back to requested policy.
-            policyReply = { """{"ok":true}""" }
-            var fallbackResult: Result<Unit>? = null
-            TunnVpnRuntime.setRoutePolicy("only:86") { fallbackResult = it }
-            assertTrue(fallbackResult?.isSuccess == true)
-            assertEquals("only:86", TunnVpnRuntime.currentSnapshot(true).routePolicy)
-
-            // 6. Native RPC canonicalizes "all" to explicit empty policy "": clears cached routePolicy.
-            policyReply = { """{"ok":true,"policy":""}""" }
-            var canonicalEmptyResult: Result<Unit>? = null
-            TunnVpnRuntime.setRoutePolicy("all") { canonicalEmptyResult = it }
-            assertTrue(canonicalEmptyResult?.isSuccess == true)
-            assertEquals("", TunnVpnRuntime.currentSnapshot(true).routePolicy)
-        } finally {
-            TunnVpnRuntime.resetForTest()
-        }
+        // 6. Native RPC canonicalizes "all" to explicit empty policy "": clears cached routePolicy.
+        policyReply = { """{"ok":true,"policy":""}""" }
+        var canonicalEmptyResult: Result<Unit>? = null
+        TunnVpnRuntime.setRoutePolicy("all") { canonicalEmptyResult = it }
+        assertTrue(canonicalEmptyResult?.isSuccess == true)
+        assertEquals("", TunnVpnRuntime.currentSnapshot(true).routePolicy)
     }
 
     @Test
@@ -824,265 +610,112 @@ class TunnVpnBridgeTest {
     }
 
     @Test
-    fun queryStatePreservesRoutePolicyWhenOmittedAndClearsWhenExplicitlyEmpty() {
-        TunnVpnRuntime.resetForTest()
-        try {
-            var statusReply: () -> String = { """{"ok":true,"node":"tokyo","status":"direct-wan"}""" }
-            TunnVpnRuntime.nativeApi = object : TunnVpnNativeApi {
-                override fun registerProtect(vpnService: VpnService): Boolean = true
-                override fun clearProtect() = Unit
-                override fun registerStatusCallback(callback: TunnVpnStatusCallback): Boolean = true
-                override fun clearStatusCallback() = Unit
-                override fun start(
-                    fd: Int,
-                    mtu: Int,
-                    relay: String,
-                    keyPEM: String,
-                    hostKeyLine: String,
-                    nodesJSON: String,
-                    exitNode: String,
-                    routePolicy: String,
-                    upstreamDNS: String,
-                ): String = """{"id":"tun-qpol","node":"tokyo","status":"direct-wan"}"""
-
-                override fun stop(id: String): String = """{"ok":true}"""
-                override fun updateNodes(id: String, nodesJSON: String): String = """{"ok":true}"""
-                override fun setExit(id: String, nodeName: String): String = """{"ok":true}"""
-                override fun setRoutePolicy(id: String, policy: String): String = """{"ok":true}"""
-                override fun setRewriteHosts(id: String, originsJSON: String): String = """{"ok":true}"""
-                override fun status(id: String): String = statusReply()
-            }
-
-            TunnVpnRuntime.postMainOverride = { it() }
-            TunnVpnRuntime.executorOverride = { it.run() }
-            TunnVpnRuntime.startForegroundServiceOverride = { _, _ -> }
-            TunnVpnRuntime.isProfileInstalledOverride = { true }
-
-            val context = mock(Context::class.java)
-            `when`(context.applicationContext).thenReturn(context)
-            val pfd = mock(ParcelFileDescriptor::class.java)
-            `when`(pfd.detachFd()).thenReturn(42)
-            val service = mock(TunnVpnService::class.java)
-            `when`(service.establishTun()).thenReturn(pfd)
-
-            val params = TunnVpnStartParams(
-                relay = "tunn.sh:22",
-                keyPEM = "KEY",
-                hostKeyLine = "ssh-ed25519 AAAA",
-                nodesJSON = "[]",
-                exitNode = "tokyo",
-                routePolicy = "bypass:86",
-            )
-            TunnVpnRuntime.requestStart(context, params) {}
-            TunnVpnRuntime.onServiceStart(service)
-            assertEquals("bypass:86", TunnVpnRuntime.currentSnapshot(true).routePolicy)
-
-            // Status payload omitting "policy" must preserve cached "bypass:86".
-            var omittedSnap: TunnVpnSnapshot? = null
-            TunnVpnRuntime.queryState(true) { omittedSnap = it }
-            assertEquals("bypass:86", omittedSnap?.routePolicy)
-            assertEquals("bypass:86", TunnVpnRuntime.currentSnapshot(true).routePolicy)
-
-            // Status payload with explicit "policy":"" must clear cached routePolicy to Global.
-            statusReply = { """{"ok":true,"node":"tokyo","status":"direct-wan","policy":""}""" }
-            var clearedSnap: TunnVpnSnapshot? = null
-            TunnVpnRuntime.queryState(true) { clearedSnap = it }
-            assertEquals("", clearedSnap?.routePolicy)
-            assertEquals("", TunnVpnRuntime.currentSnapshot(true).routePolicy)
-        } finally {
-            TunnVpnRuntime.resetForTest()
+    fun queryStatePreservesRoutePolicyWhenOmittedAndClearsWhenExplicitlyEmpty() = withVpnRuntimeHarness {
+        var statusReply: () -> String = { """{"ok":true,"node":"tokyo","status":"direct-wan"}""" }
+        nativeApi.onStart = { _, _, _, _, _, _, _, _, _ ->
+            """{"id":"tun-qpol","node":"tokyo","status":"direct-wan"}"""
         }
+        nativeApi.onStatus = { statusReply() }
+
+        TunnVpnRuntime.requestStart(context, defaultParams(routePolicy = "bypass:86")) {}
+        TunnVpnRuntime.onServiceStart(service)
+        assertEquals("bypass:86", TunnVpnRuntime.currentSnapshot(true).routePolicy)
+
+        // Status payload omitting "policy" must preserve cached "bypass:86".
+        var omittedSnap: TunnVpnSnapshot? = null
+        TunnVpnRuntime.queryState(true) { omittedSnap = it }
+        assertEquals("bypass:86", omittedSnap?.routePolicy)
+        assertEquals("bypass:86", TunnVpnRuntime.currentSnapshot(true).routePolicy)
+
+        // Status payload with explicit "policy":"" must clear cached routePolicy to Global.
+        statusReply = { """{"ok":true,"node":"tokyo","status":"direct-wan","policy":""}""" }
+        var clearedSnap: TunnVpnSnapshot? = null
+        TunnVpnRuntime.queryState(true) { clearedSnap = it }
+        assertEquals("", clearedSnap?.routePolicy)
+        assertEquals("", TunnVpnRuntime.currentSnapshot(true).routePolicy)
     }
 
     @Test
-    fun setExitFailureReconcilesExitNodeNotificationAndSnapshot() {
-        TunnVpnRuntime.resetForTest()
-        try {
-            var setExitReply: () -> String = { """{"error":"dial failed"}""" }
-            var statusReply: () -> String = { """{"ok":true,"node":"","status":"idle","policy":"bypass:86"}""" }
-            TunnVpnRuntime.nativeApi = object : TunnVpnNativeApi {
-                override fun registerProtect(vpnService: VpnService): Boolean = true
-                override fun clearProtect() = Unit
-                override fun registerStatusCallback(callback: TunnVpnStatusCallback): Boolean = true
-                override fun clearStatusCallback() = Unit
-                override fun start(
-                    fd: Int,
-                    mtu: Int,
-                    relay: String,
-                    keyPEM: String,
-                    hostKeyLine: String,
-                    nodesJSON: String,
-                    exitNode: String,
-                    routePolicy: String,
-                    upstreamDNS: String,
-                ): String = """{"id":"tun-exit-err","node":"tokyo","status":"direct-wan"}"""
-
-                override fun stop(id: String): String = """{"ok":true}"""
-                override fun updateNodes(id: String, nodesJSON: String): String = """{"ok":true}"""
-                override fun setExit(id: String, nodeName: String): String = setExitReply()
-                override fun setRoutePolicy(id: String, policy: String): String = """{"ok":true}"""
-                override fun setRewriteHosts(id: String, originsJSON: String): String = """{"ok":true}"""
-                override fun status(id: String): String = statusReply()
-            }
-
-            TunnVpnRuntime.postMainOverride = { it() }
-            TunnVpnRuntime.executorOverride = { it.run() }
-            TunnVpnRuntime.startForegroundServiceOverride = { _, _ -> }
-            TunnVpnRuntime.isProfileInstalledOverride = { true }
-
-            val context = mock(Context::class.java)
-            `when`(context.applicationContext).thenReturn(context)
-            val pfd = mock(ParcelFileDescriptor::class.java)
-            `when`(pfd.detachFd()).thenReturn(42)
-            val service = mock(TunnVpnService::class.java)
-            `when`(service.establishTun()).thenReturn(pfd)
-
-            val snapshots = mutableListOf<TunnVpnSnapshot>()
-            TunnVpnRuntime.addListener { snapshots.add(it) }
-
-            val params = TunnVpnStartParams(
-                relay = "tunn.sh:22",
-                keyPEM = "KEY",
-                hostKeyLine = "ssh-ed25519 AAAA",
-                nodesJSON = "[]",
-                exitNode = "tokyo",
-                routePolicy = "bypass:86",
-            )
-            TunnVpnRuntime.requestStart(context, params) {}
-            TunnVpnRuntime.onServiceStart(service)
-            snapshots.clear()
-
-            // 1. Go dropped back to Direct on failed setExit -> clears exitNode, updates notification & listeners.
-            var failedOutcome: Result<TunnVpnSnapshot>? = null
-            TunnVpnRuntime.setExit("london", profileInstalled = true) { failedOutcome = it }
-            assertTrue(failedOutcome?.isFailure == true)
-            val afterDrop = TunnVpnRuntime.currentSnapshot(true)
-            assertNull(afterDrop.exitNode)
-            assertEquals("idle", afterDrop.exitStatus)
-            assertEquals("bypass:86", afterDrop.routePolicy)
-            verify(service).updateNotification(null)
-            assertEquals(1, snapshots.size)
-            assertNull(snapshots[0].exitNode)
-            assertEquals("idle", snapshots[0].exitStatus)
-
-            // 2. Re-select tokyo, then fail setExit while status() also errors -> fallback clears to Direct.
-            setExitReply = { """{"ok":true,"node":"tokyo","status":"direct-wan"}""" }
-            TunnVpnRuntime.setExit("tokyo", profileInstalled = true) {}
-            assertEquals("tokyo", TunnVpnRuntime.currentSnapshot(true).exitNode)
-            snapshots.clear()
-
-            setExitReply = { """{"error":"udp blocked"}""" }
-            statusReply = { """{"error":"status failed"}""" }
-            var fallbackOutcome: Result<TunnVpnSnapshot>? = null
-            TunnVpnRuntime.setExit("london", profileInstalled = true) { fallbackOutcome = it }
-            assertTrue(fallbackOutcome?.isFailure == true)
-            assertNull(TunnVpnRuntime.currentSnapshot(true).exitNode)
-            assertEquals("", TunnVpnRuntime.currentSnapshot(true).exitStatus)
-            assertEquals(1, snapshots.size)
-            assertNull(snapshots[0].exitNode)
-        } finally {
-            TunnVpnRuntime.resetForTest()
+    fun setExitFailureReconcilesExitNodeNotificationAndSnapshot() = withVpnRuntimeHarness {
+        var setExitReply: () -> String = { """{"error":"dial failed"}""" }
+        var statusReply: () -> String = { """{"ok":true,"node":"","status":"idle","policy":"bypass:86"}""" }
+        nativeApi.onStart = { _, _, _, _, _, _, _, _, _ ->
+            """{"id":"tun-exit-err","node":"tokyo","status":"direct-wan"}"""
         }
+        nativeApi.onSetExit = { _, _ -> setExitReply() }
+        nativeApi.onStatus = { statusReply() }
+
+        val snapshots = mutableListOf<TunnVpnSnapshot>()
+        TunnVpnRuntime.addListener { snapshots.add(it) }
+
+        TunnVpnRuntime.requestStart(context, defaultParams(routePolicy = "bypass:86")) {}
+        TunnVpnRuntime.onServiceStart(service)
+        snapshots.clear()
+
+        // 1. Go dropped back to Direct on failed setExit -> clears exitNode, updates notification & listeners.
+        var failedOutcome: Result<TunnVpnSnapshot>? = null
+        TunnVpnRuntime.setExit("london", profileInstalled = true) { failedOutcome = it }
+        assertTrue(failedOutcome?.isFailure == true)
+        val afterDrop = TunnVpnRuntime.currentSnapshot(true)
+        assertNull(afterDrop.exitNode)
+        assertEquals("idle", afterDrop.exitStatus)
+        assertEquals("bypass:86", afterDrop.routePolicy)
+        verify(service).updateNotification(null)
+        assertEquals(1, snapshots.size)
+        assertNull(snapshots[0].exitNode)
+        assertEquals("idle", snapshots[0].exitStatus)
+
+        // 2. Re-select tokyo, then fail setExit while status() also errors -> fallback clears to Direct.
+        setExitReply = { """{"ok":true,"node":"tokyo","status":"direct-wan"}""" }
+        TunnVpnRuntime.setExit("tokyo", profileInstalled = true) {}
+        assertEquals("tokyo", TunnVpnRuntime.currentSnapshot(true).exitNode)
+        snapshots.clear()
+
+        setExitReply = { """{"error":"udp blocked"}""" }
+        statusReply = { """{"error":"status failed"}""" }
+        var fallbackOutcome: Result<TunnVpnSnapshot>? = null
+        TunnVpnRuntime.setExit("london", profileInstalled = true) { fallbackOutcome = it }
+        assertTrue(fallbackOutcome?.isFailure == true)
+        assertNull(TunnVpnRuntime.currentSnapshot(true).exitNode)
+        assertEquals("", TunnVpnRuntime.currentSnapshot(true).exitStatus)
+        assertEquals(1, snapshots.size)
+        assertNull(snapshots[0].exitNode)
     }
 
     @Test
-    fun startFailuresResetRoutePolicyCleanly() {
-        TunnVpnRuntime.resetForTest()
-        try {
-            var startFgThrows = true
-            TunnVpnRuntime.nativeApi = object : TunnVpnNativeApi {
-                override fun registerProtect(vpnService: VpnService): Boolean = true
-                override fun clearProtect() = Unit
-                override fun registerStatusCallback(callback: TunnVpnStatusCallback): Boolean = true
-                override fun clearStatusCallback() = Unit
-                override fun start(
-                    fd: Int,
-                    mtu: Int,
-                    relay: String,
-                    keyPEM: String,
-                    hostKeyLine: String,
-                    nodesJSON: String,
-                    exitNode: String,
-                    routePolicy: String,
-                    upstreamDNS: String,
-                ): String = """{"error":"native start failed"}"""
-
-                override fun stop(id: String): String = """{"ok":true}"""
-                override fun updateNodes(id: String, nodesJSON: String): String = """{"ok":true}"""
-                override fun setExit(id: String, nodeName: String): String = """{"ok":true}"""
-                override fun setRoutePolicy(id: String, policy: String): String = """{"ok":true}"""
-                override fun setRewriteHosts(id: String, originsJSON: String): String = """{"ok":true}"""
-                override fun status(id: String): String = """{"ok":true}"""
-            }
-
-            TunnVpnRuntime.postMainOverride = { it() }
-            TunnVpnRuntime.executorOverride = { it.run() }
-            TunnVpnRuntime.startForegroundServiceOverride = { _, _ ->
-                if (startFgThrows) throw IllegalStateException("fg start rejected")
-            }
-            TunnVpnRuntime.isProfileInstalledOverride = { true }
-
-            val context = mock(Context::class.java)
-            `when`(context.applicationContext).thenReturn(context)
-            val pfd = mock(ParcelFileDescriptor::class.java)
-            `when`(pfd.detachFd()).thenReturn(42)
-            val service = mock(TunnVpnService::class.java)
-            `when`(service.establishTun()).thenReturn(pfd)
-
-            val snapshots = mutableListOf<TunnVpnSnapshot>()
-            TunnVpnRuntime.addListener { snapshots.add(it) }
-
-            val params = TunnVpnStartParams(
-                relay = "tunn.sh:22",
-                keyPEM = "KEY",
-                hostKeyLine = "ssh-ed25519 AAAA",
-                nodesJSON = "[]",
-                exitNode = "tokyo",
-                routePolicy = "bypass:86",
-            )
-
-            // 1. Foreground service launch failure resets routePolicy.
-            var fgOutcome: Result<TunnVpnSnapshot>? = null
-            TunnVpnRuntime.requestStart(context, params) { fgOutcome = it }
-            assertTrue(fgOutcome?.isFailure == true)
-            assertEquals("", TunnVpnRuntime.currentSnapshot(true).routePolicy)
-            assertEquals("", snapshots.last().routePolicy)
-
-            // 2. Native start failure (failPendingStart) resets routePolicy.
-            startFgThrows = false
-            snapshots.clear()
-            var nativeOutcome: Result<TunnVpnSnapshot>? = null
-            TunnVpnRuntime.requestStart(context, params) { nativeOutcome = it }
-            TunnVpnRuntime.onServiceStart(service)
-            assertTrue(nativeOutcome?.isFailure == true)
-            assertEquals("", TunnVpnRuntime.currentSnapshot(true).routePolicy)
-            assertEquals("", snapshots.last().routePolicy)
-        } finally {
-            TunnVpnRuntime.resetForTest()
+    fun startFailuresResetRoutePolicyCleanly() = withVpnRuntimeHarness {
+        var startFgThrows = true
+        nativeApi.onStart = { _, _, _, _, _, _, _, _, _ -> """{"error":"native start failed"}""" }
+        TunnVpnRuntime.startForegroundServiceOverride = { _, _ ->
+            if (startFgThrows) throw IllegalStateException("fg start rejected")
         }
-    }
 
-    private fun loadContractFixture(relativePath: String): JSONObject {
-        var dir: File? = File(System.getProperty("user.dir") ?: ".").absoluteFile
-        var fixture: File? = null
-        while (dir != null) {
-            val candidate = File(dir, relativePath)
-            if (candidate.isFile) {
-                fixture = candidate
-                break
-            }
-            dir = dir.parentFile
-        }
-        assertNotNull(
-            "Could not locate $relativePath from user.dir=${System.getProperty("user.dir")}",
-            fixture,
-        )
-        return JSONObject(fixture!!.readText(Charsets.UTF_8))
+        val snapshots = mutableListOf<TunnVpnSnapshot>()
+        TunnVpnRuntime.addListener { snapshots.add(it) }
+
+        val params = defaultParams(routePolicy = "bypass:86")
+
+        // 1. Foreground service launch failure resets routePolicy.
+        var fgOutcome: Result<TunnVpnSnapshot>? = null
+        TunnVpnRuntime.requestStart(context, params) { fgOutcome = it }
+        assertTrue(fgOutcome?.isFailure == true)
+        assertEquals("", TunnVpnRuntime.currentSnapshot(true).routePolicy)
+        assertEquals("", snapshots.last().routePolicy)
+
+        // 2. Native start failure (failPendingStart) resets routePolicy.
+        startFgThrows = false
+        snapshots.clear()
+        var nativeOutcome: Result<TunnVpnSnapshot>? = null
+        TunnVpnRuntime.requestStart(context, params) { nativeOutcome = it }
+        TunnVpnRuntime.onServiceStart(service)
+        assertTrue(nativeOutcome?.isFailure == true)
+        assertEquals("", TunnVpnRuntime.currentSnapshot(true).routePolicy)
+        assertEquals("", snapshots.last().routePolicy)
     }
 
     @Test
     fun tunFfiGoldenContractMatchesKotlinParsers() {
-        val doc = loadContractFixture("testdata/contracts/tun_ffi.json")
+        val doc = loadTestFixture("testdata/contracts/tun_ffi.json")
         assertEquals("tun_ffi", doc.getString("contract"))
 
         val validStatusesJson = doc.getJSONArray("valid_exit_statuses")

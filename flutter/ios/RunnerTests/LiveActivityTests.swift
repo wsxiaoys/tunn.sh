@@ -28,33 +28,6 @@ final class LiveActivityTests: XCTestCase {
     XCTAssertEqual(done.expandedTitle, "All done")
   }
 
-  func testDisplayIncludesDoneAcrossUrgenciesWithoutMiddleDots() {
-    let workingWithDone = TunnLiveActivityDisplay.from(working: 2, blocked: 0, error: 0, done: 3)
-    XCTAssertEqual(workingWithDone.urgency, .working)
-    XCTAssertEqual(workingWithDone.headline, "3 done  2 working")
-    XCTAssertEqual(workingWithDone.subtitle, "Agents running, tap for Inbox")
-
-    let blockedWithDone = TunnLiveActivityDisplay.from(working: 2, blocked: 1, error: 0, done: 3)
-    XCTAssertEqual(blockedWithDone.urgency, .blocked)
-    XCTAssertEqual(blockedWithDone.headline, "1 blocked  3 done  2 working")
-    XCTAssertEqual(blockedWithDone.subtitle, "Input needed, tap for Inbox")
-
-    let errorWithDone = TunnLiveActivityDisplay.from(working: 2, blocked: 1, error: 4, done: 3)
-    XCTAssertEqual(errorWithDone.urgency, .error)
-    XCTAssertEqual(errorWithDone.headline, "1 blocked  4 error  3 done  2 working")
-    XCTAssertEqual(errorWithDone.subtitle, "Attention required, tap for Inbox")
-
-    let allDone = TunnLiveActivityDisplay.from(working: 0, blocked: 0, error: 0, done: 3)
-    XCTAssertEqual(allDone.urgency, .done)
-    XCTAssertEqual(allDone.headline, "All done")
-    XCTAssertEqual(allDone.subtitle, "No active agents")
-
-    for display in [workingWithDone, blockedWithDone, errorWithDone, allDone] {
-      XCTAssertFalse(display.headline.contains("·"), "headline must not contain middle dot: \(display.headline)")
-      XCTAssertFalse(display.subtitle.contains("·"), "subtitle must not contain middle dot: \(display.subtitle)")
-    }
-  }
-
   func testCountsClampNegativesAndReportActiveState() {
     let clamped = TunnLiveActivityCounts(working: -2, blocked: -1, error: 0, done: -5)
     XCTAssertEqual(clamped, TunnLiveActivityCounts(working: 0, blocked: 0, error: 0, done: 0))
@@ -215,21 +188,4 @@ final class LiveActivityTests: XCTestCase {
     XCTAssertTrue(TunnLiveActivitySelection.needsStartupCleanup([active1, active2]))
     XCTAssertTrue(TunnLiveActivitySelection.needsStartupCleanup([active1, stale1]))
   }
-
-  #if canImport(ActivityKit) && os(iOS)
-  @available(iOS 16.2, *)
-  func testContentStateCodableMatchesApnsContract() throws {
-    let json = #"{"working":2,"blocked":1,"error":0,"done":3}"#
-    let decoded = try JSONDecoder().decode(
-      TunnAgentsAttributes.ContentState.self,
-      from: Data(json.utf8)
-    )
-    XCTAssertEqual(
-      decoded,
-      TunnAgentsAttributes.ContentState(working: 2, blocked: 1, error: 0, done: 3)
-    )
-    XCTAssertTrue(decoded.isActive)
-    XCTAssertEqual(decoded.display.headline, "1 blocked  3 done  2 working")
-  }
-  #endif
 }

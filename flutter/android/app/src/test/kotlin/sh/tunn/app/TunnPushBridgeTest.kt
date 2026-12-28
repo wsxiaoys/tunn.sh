@@ -17,7 +17,6 @@ import org.mockito.ArgumentMatchers.anyInt
 import org.mockito.ArgumentMatchers.anyString
 import org.mockito.Mockito.`when`
 import org.mockito.Mockito.mock
-import java.util.Base64
 
 class TunnPushBridgeTest {
 
@@ -96,43 +95,6 @@ class TunnPushBridgeTest {
         }
 
         override fun isShown(): Boolean = shown
-    }
-
-    private fun inMemoryPushKeyStore(): PushKeyStore {
-        val values = LinkedHashMap<String, Any>()
-        val backend = object : PushStoreBackend {
-            override fun allKeys(): Set<String> = values.keys.toSet()
-            override fun allStrings(): Map<String, String> =
-                values.entries.mapNotNull { (k, v) -> (v as? String)?.let { k to it } }.toMap()
-            override fun getString(key: String): String? = values[key] as? String
-            override fun putString(key: String, value: String): Boolean {
-                values[key] = value
-                return true
-            }
-            override fun remove(keys: Collection<String>): Boolean {
-                keys.forEach { values.remove(it) }
-                return true
-            }
-            override fun getBoolean(key: String, default: Boolean): Boolean =
-                (values[key] as? Boolean) ?: default
-            override fun putBoolean(key: String, value: Boolean): Boolean {
-                values[key] = value
-                return true
-            }
-            override fun getLong(key: String, default: Long): Long =
-                (values[key] as? Long) ?: default
-            override fun putLong(key: String, value: Long): Boolean {
-                values[key] = value
-                return true
-            }
-        }
-        val cipher = object : PushStoreCipher {
-            override fun encrypt(plaintext: ByteArray): String =
-                Base64.getEncoder().encodeToString(plaintext)
-            override fun decrypt(encoded: String): DecryptResult =
-                DecryptResult.Ok(Base64.getDecoder().decode(encoded))
-        }
-        return PushKeyStore(backend, cipher)
     }
 
     private fun makeBridge(

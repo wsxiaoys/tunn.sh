@@ -7,67 +7,8 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
-import java.util.Base64
 
 class PushTransportContractTest {
-
-    private class InMemoryBackend : PushStoreBackend {
-        private val values = LinkedHashMap<String, Any>()
-
-        override fun allKeys(): Set<String> = values.keys.toSet()
-        override fun allStrings(): Map<String, String> =
-            values.entries.mapNotNull { (k, v) -> (v as? String)?.let { k to it } }.toMap()
-        override fun getString(key: String): String? = values[key] as? String
-        override fun putString(key: String, value: String): Boolean {
-            values[key] = value
-            return true
-        }
-        override fun remove(keys: Collection<String>): Boolean {
-            keys.forEach { values.remove(it) }
-            return true
-        }
-        override fun getBoolean(key: String, default: Boolean): Boolean =
-            (values[key] as? Boolean) ?: default
-        override fun putBoolean(key: String, value: Boolean): Boolean {
-            values[key] = value
-            return true
-        }
-        override fun getLong(key: String, default: Long): Long =
-            (values[key] as? Long) ?: default
-        override fun putLong(key: String, value: Long): Boolean {
-            values[key] = value
-            return true
-        }
-    }
-
-    private fun newStore(): PushKeyStore = PushKeyStore(
-        InMemoryBackend(),
-        object : PushStoreCipher {
-            override fun encrypt(plaintext: ByteArray): String =
-                Base64.getEncoder().encodeToString(plaintext)
-            override fun decrypt(encoded: String): DecryptResult =
-                DecryptResult.Ok(Base64.getDecoder().decode(encoded))
-        },
-    )
-
-    private fun loadContractFixture(relativePath: String): JSONObject {
-        var dir: File? = File(System.getProperty("user.dir") ?: ".").absoluteFile
-        var fixture: File? = null
-        while (dir != null) {
-            val candidate = File(dir, relativePath)
-            if (candidate.isFile) {
-                fixture = candidate
-                break
-            }
-            dir = dir.parentFile
-        }
-        assertNotNull(
-            "Could not locate $relativePath from user.dir=${System.getProperty("user.dir")}",
-            fixture,
-        )
-        return JSONObject(fixture!!.readText(Charsets.UTF_8))
-    }
 
     private fun jsonObjectToStringMap(obj: JSONObject): Map<String, String> {
         val out = LinkedHashMap<String, String>()
@@ -81,7 +22,7 @@ class PushTransportContractTest {
 
     @Test
     fun fcmOuterWireContractMatchesKotlinParsers() {
-        val doc = loadContractFixture("testdata/contracts/push_transport.json")
+        val doc = loadTestFixture("testdata/contracts/push_transport.json")
         assertEquals(1, doc.getInt("version"))
         assertEquals("push_transport", doc.getString("contract"))
 
@@ -148,7 +89,7 @@ class PushTransportContractTest {
 
     @Test
     fun liveSummaryOrderingIgnoresStaleTimestampsAndAllowsSameOrNewer() {
-        val store = newStore()
+        val store = inMemoryPushKeyStore()
         store.setLiveActivityEnabled(true)
 
         val shown = ArrayList<PushLiveSummary>()

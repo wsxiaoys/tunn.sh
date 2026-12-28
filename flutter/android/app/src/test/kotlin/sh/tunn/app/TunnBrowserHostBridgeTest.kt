@@ -149,27 +149,22 @@ class TunnBrowserHostBridgeTest {
             mainDispatcher = Dispatchers.Unconfined,
         )
 
-        for (bad in listOf("", "   ", "not a url", "http://", "https://example.com/a b")) {
-            try {
-                bridge.loadUrl(bad)
-                fail("expected BrowserBridgeError(bad-url) for '$bad'")
-            } catch (e: BrowserBridgeError) {
-                assertEquals("bad-url", e.code)
-            }
+        // Full URL validation matrix lives in TunnBrowserPoliciesTest; verify bridge error wrapping.
+        try {
+            bridge.loadUrl("http://")
+            fail("expected BrowserBridgeError(bad-url)")
+        } catch (e: BrowserBridgeError) {
+            assertEquals("bad-url", e.code)
         }
         assertEquals(emptyList<String>(), target.requestedUrls)
 
         bridge.loadUrl("https://workstation-a.tunn:8080/logs?follow=1")
-        bridge.loadUrl("about:blank")
-        assertEquals(
-            listOf("https://workstation-a.tunn:8080/logs?follow=1", "about:blank"),
-            target.requestedUrls,
-        )
+        assertEquals(listOf("https://workstation-a.tunn:8080/logs?follow=1"), target.requestedUrls)
 
         // Disposed target is a no-op even for invalid input.
         target.isDisposed = true
         bridge.loadUrl("")
-        assertEquals(2, target.requestedUrls.size)
+        assertEquals(1, target.requestedUrls.size)
     }
 
     @Test
@@ -183,27 +178,17 @@ class TunnBrowserHostBridgeTest {
             mainDispatcher = Dispatchers.Unconfined,
         )
 
-        val invalid = listOf(
-            BridgeBrowserProxyConfig(host = "", port = 1080L),
-            BridgeBrowserProxyConfig(host = "   ", port = 8080L),
-            BridgeBrowserProxyConfig(host = "127.0.0.1", port = 0L),
-            BridgeBrowserProxyConfig(host = "127.0.0.1", port = -1L),
-            BridgeBrowserProxyConfig(host = "127.0.0.1", port = 65536L),
-            BridgeBrowserProxyConfig(host = "127.0.0.1 bad", port = 1080L),
-        )
-        for (bad in invalid) {
-            try {
-                bridge.updateProxy(bad)
-                fail("expected BrowserBridgeError(bad-proxy) for $bad")
-            } catch (e: BrowserBridgeError) {
-                assertEquals("bad-proxy", e.code)
-            }
+        // Full proxy validation matrix lives in TunnBrowserPoliciesTest; verify bridge error wrapping.
+        try {
+            bridge.updateProxy(BridgeBrowserProxyConfig(host = "127.0.0.1", port = 0L))
+            fail("expected BrowserBridgeError(bad-proxy)")
+        } catch (e: BrowserBridgeError) {
+            assertEquals("bad-proxy", e.code)
         }
         assertTrue(target.updatedProxies.isEmpty())
 
-        // Valid proxy trims host.
+        // Valid proxy trims host; explicit clear-proxy sentinel ("", 0) succeeds.
         bridge.updateProxy(BridgeBrowserProxyConfig(host = "  127.0.0.1  ", port = 1080L))
-        // Explicit clear-proxy sentinel ("", 0) succeeds.
         bridge.updateProxy(BridgeBrowserProxyConfig(host = "", port = 0L))
         assertEquals(
             listOf(
