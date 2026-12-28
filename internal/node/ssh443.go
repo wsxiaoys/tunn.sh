@@ -3,10 +3,8 @@ package node
 import (
 	"os"
 	"runtime"
-	"slices"
 
 	"tunn.sh/internal/ssh443"
-	"tunn.sh/internal/ssh443/sshresolve"
 )
 
 // The node reaches the relay's SSH service over TCP :22. On a network that
@@ -57,29 +55,24 @@ func ssh443Exe() string {
 }
 
 // ssh443ProxyCommand builds the ProxyCommand that tunnels this node's ssh
-// over :443, reusing the running binary's own bridge subcommand and the SSH
-// identity ssh itself would present.
+// over :443, reusing the running binary's own bridge subcommand with --relay
+// and any explicit -i flags so `_ssh443` resolves IdentityAgent, IdentityFile,
+// IdentitiesOnly, and cached caller fingerprints via ResolveCallerSigners.
 func ssh443ProxyCommand(cfg Config) string {
-	return ssh443.ProxyCommand(ssh443Exe(), ssh443URL(cfg), ssh443Identities(cfg))
+	return ssh443.ProxyCommandWithRelay(ssh443Exe(), cfg.Server, ssh443URL(cfg), ssh443Identities(cfg))
 }
 
 // ssh443AutoProxyCommand builds the Happy Eyeballs ProxyCommand for auto mode,
 // racing direct TCP (resolved by OpenSSH via %h and %p so ~/.ssh/config
 // HostName/Port overrides are honored) with a 250ms head start against the
-// :443 WebSocket fallback via `tunn _ssh443 --tcp-host %h --tcp-port %p`.
+// :443 WebSocket fallback via `tunn _ssh443 --tcp-host %h --tcp-port %p --relay <server>`.
 func ssh443AutoProxyCommand(cfg Config) string {
-	return ssh443.ProxyCommandAuto(ssh443Exe(), "%h", "%p", ssh443URL(cfg), ssh443Identities(cfg))
+	return ssh443.AutoProxyCommand(ssh443Exe(), cfg.Server, ssh443URL(cfg), ssh443Identities(cfg))
 }
 
-// ssh443Identities is the SSH identity the :443 bridge should present: any -i
-// on the node's ssh command, plus the identity ssh itself resolves for the
-// relay — so a node whose key is pinned in ~/.ssh/config still authenticates
-// the upgrade, not just one using the agent or a default key.
+// ssh443Identities returns only explicit -i identity flags from the node's ssh
+// command; non-explicit ~/.ssh/config IdentityFile and IdentityAgent entries
+// are resolved inside `_ssh443` using `--relay`.
 func ssh443Identities(cfg Config) []string {
-	ids := ssh443.IdentityFlags(cfg.SSH)
-	host, port := splitServer(cfg.Server)
-	if id := sshresolve.ResolveIdentity(cfg.SSH, host, port); id != "" && !slices.Contains(ids, id) {
-		ids = append(ids, id)
-	}
-	return ids
+	return ssh443.IdentityFlags(cfg.SSH)
 }

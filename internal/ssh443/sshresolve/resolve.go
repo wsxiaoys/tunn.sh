@@ -1,30 +1,64 @@
 package sshresolve
 
 import (
+	"context"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/winconsole"
 )
 
-func resolveCmd(sshCmd []string, host, port string) *exec.Cmd {
+func init() {
+	ssh443.RegisterSSHG(RunSSHG)
+}
+
+// BuildSSHGArgs builds the executable and argument list for `ssh -G` targeting
+// relay (host or host:port), honoring multi-token sshCmd prefixes (such as
+// TUNN_SSH) and omitting -p for default port 22.
+func BuildSSHGArgs(sshCmd []string, relay string) (string, []string) {
 	prog := "ssh"
 	var args []string
 	if len(sshCmd) > 0 {
 		prog = sshCmd[0]
 		args = append(args, sshCmd[1:]...)
 	}
+	relay = strings.TrimSpace(relay)
+	if relay == "" {
+		relay = "tunn.sh"
+	}
+	host, port := ssh443.SplitRelay(relay)
+	args = append(args, "-G")
 	if port != "" && port != "22" {
 		args = append(args, "-p", port)
 	}
-	args = append(args, "-G", host)
-	cmd := exec.Command(prog, args...)
+	args = append(args, host)
+	return prog, args
+}
+
+func resolveCmd(sshCmd []string, host, port string) *exec.Cmd {
+	relay := host
+	if port != "" && port != "22" {
+		relay = net.JoinHostPort(host, port)
+	}
+	return runSSHGCmd(context.Background(), sshCmd, relay)
+}
+
+func runSSHGCmd(ctx context.Context, sshCmd []string, relay string) *exec.Cmd {
+	prog, args := BuildSSHGArgs(sshCmd, relay)
+	cmd := exec.CommandContext(ctx, prog, args...)
 	cmd.Env = env.SubprocessEnv()
 	winconsole.HideWindow(cmd)
 	return cmd
+}
+
+// RunSSHG executes `ssh -G` for relay (no network I/O) and returns its stdout.
+func RunSSHG(ctx context.Context, sshCmd []string, relay string) ([]byte, error) {
+	return runSSHGCmd(ctx, sshCmd, relay).Output()
 }
 
 // ResolveIdentity returns the expanded filesystem path of the private key
@@ -50,13 +84,9 @@ func ResolveIdentityRaw(sshCmd []string, host, port string) string {
 	if err != nil {
 		return ""
 	}
+	cfg := ssh443.ParseSSHGOutput(string(out))
 	first := ""
-	for _, line := range strings.Split(string(out), "\n") {
-		v, ok := strings.CutPrefix(strings.TrimSpace(line), "identityfile ")
-		if !ok {
-			continue
-		}
-		v = strings.TrimSpace(v)
+	for _, v := range cfg.IdentityFiles {
 		if first == "" {
 			first = v
 		}

@@ -1,6 +1,6 @@
 //go:build !windows
 
-package main
+package ssh443
 
 import (
 	"context"
@@ -12,3 +12,5 @@ func dialSSHAgent(ctx context.Context, addr string) (io.ReadWriteCloser, error) 
 	var d net.Dialer
 	return d.DialContext(ctx, "unix", addr)
 }
+
+func defaultSSHAgentAddr() string { return "" }
