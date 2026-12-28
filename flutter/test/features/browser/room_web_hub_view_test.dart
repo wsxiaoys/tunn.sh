@@ -459,4 +459,91 @@ void main() {
       expect(find.text('build-01.tunn:5173/preview'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'excludes bookmarked URLs (including stale persisted recents and opened bookmarks) from RECENT and hides header when empty',
+    (tester) async {
+      final now = DateTime.utc(2026, 12, 28);
+      final workspace = await makeWorkspace(
+        bookmarks: [
+          BrowserBookmark(
+            url: 'http://node-a.tunn:8765',
+            title: 'Dashboard',
+            createdAt: now,
+          ),
+          BrowserBookmark(
+            url: 'http://dev-1.tunn:5173',
+            title: 'Preview',
+            createdAt: now,
+          ),
+        ],
+        recents: const [
+          'http://node-a.tunn:8765/',
+          'HTTP://DEV-1.TUNN:5173',
+        ],
+        nodes: const [
+          RoomNode(name: 'node-a', status: NodeStatus.online),
+          RoomNode(name: 'dev-1', status: NodeStatus.online),
+        ],
+      );
+
+      var browserOpens = 0;
+      await tester.pumpWidget(
+        wrapHub(workspace, onOpenBrowser: () => browserOpens++),
+      );
+
+      expect(find.text('BOOKMARKS'), findsOneWidget);
+      expect(find.text('RECENT'), findsNothing);
+      expect(workspace.libraryState.recentUrls, isEmpty);
+
+      // Tapping a bookmark opens it without adding it to RECENT.
+      await tester.tap(find.text('Dashboard'));
+      await tester.pump();
+      expect(browserOpens, 1);
+      expect(find.text('RECENT'), findsNothing);
+      expect(workspace.libraryState.recentUrls, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'keeps non-bookmarked recents (including bookmarked-host sub-paths) under RECENT while hiding bookmarked URLs',
+    (tester) async {
+      final now = DateTime.utc(2026, 12, 28);
+      final workspace = await makeWorkspace(
+        bookmarks: [
+          BrowserBookmark(
+            url: 'http://node-a.tunn:8765',
+            title: 'Dashboard',
+            createdAt: now,
+          ),
+        ],
+        recents: const [
+          'http://node-a.tunn:8765/',
+          'http://node-a.tunn:8765/tasks/123',
+          'http://box.tunn:3000/docs',
+        ],
+        nodes: const [
+          RoomNode(name: 'node-a', status: NodeStatus.online),
+          RoomNode(name: 'box', status: NodeStatus.online),
+        ],
+      );
+
+      await tester.pumpWidget(wrapHub(workspace));
+
+      expect(find.text('BOOKMARKS'), findsOneWidget);
+      expect(find.text('RECENT'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('recent-http://node-a.tunn:8765/')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('recent-http://node-a.tunn:8765/tasks/123')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('recent-http://box.tunn:3000/docs')),
+        findsOneWidget,
+      );
+    },
+  );
 }

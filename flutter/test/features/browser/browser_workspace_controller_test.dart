@@ -346,7 +346,8 @@ void main() {
 
   group('history persistence', () {
     test('loads the persisted bookmarks and recents once', () async {
-      final storage = BrowserStorageRepository(MemoryKvStore());
+      final store = CountingKvStore();
+      final storage = BrowserStorageRepository(store);
       await storage.saveBookmarks([
         BrowserBookmark(
           url: 'http://box.tunn:3000',
@@ -354,14 +355,17 @@ void main() {
           createdAt: DateTime.utc(2026),
         ),
       ]);
-      await storage.saveRecents(['http://box.tunn:3000']);
+      await storage.saveRecents(['http://dev-1.tunn:5173']);
+      final writesBefore = store.writesFor(BrowserStorageRepository.recentsKey);
 
       final controller = build(storage: storage);
       await controller.loadPersisted();
 
       expect(controller.libraryState.bookmarks.single.url, 'http://box.tunn:3000');
       expect(controller.libraryState.bookmarks.single.title, 'Box');
-      expect(controller.libraryState.recentUrls, ['http://box.tunn:3000']);
+      expect(controller.libraryState.recentUrls, ['http://dev-1.tunn:5173']);
+      // Clean recents do not trigger a redundant rewrite on load.
+      expect(store.writesFor(BrowserStorageRepository.recentsKey), writesBefore);
     });
 
     test('survives a restart: a second workspace reads what the first wrote',
@@ -603,7 +607,9 @@ void main() {
       final storage = BrowserStorageRepository(MemoryKvStore());
       final controller = build(storage: storage);
       await controller.openUrl('http://a.tunn');
+      await controller.openUrl('http://b.tunn');
       await controller.libraryState.toggleBookmark(url: 'http://a.tunn', title: 'A');
+      expect(controller.libraryState.recentUrls, ['http://b.tunn']);
 
       await controller.libraryState.clearRecents();
 
@@ -1004,7 +1010,7 @@ void main() {
       expect(controller.tabCount, 1);
       expect(controller.tabState.activeStandalone, isTrue);
       expect(factory.last.loads, ['http://laptop.tunn:7317']);
-      expect(controller.libraryState.recentUrls.first, 'http://laptop.tunn:7317');
+      expect(controller.libraryState.recentUrls, isEmpty);
 
       // Opening a second bookmark opens its own bound slot (leaving fullscreen)
       // without clobbering the first bookmark's live slot.
@@ -1495,5 +1501,247 @@ void main() {
       expect(controller.tabCount, 1);
       expect(controller.tabs.single.id, temp.id);
     });
+  });
+
+  group('bookmarks excluded from recent', () {
+    test(
+      'openBookmark, resetBookmarkSlot, openSmartUrl, and openUrl never record bookmarked URLs in recentUrls',
+      () async {
+        final store = CountingKvStore();
+        final storage = BrowserStorageRepository(store);
+        final bookmark = BrowserBookmark(
+          url: 'http://node-a.tunn:8765',
+          title: 'Dashboard',
+          createdAt: DateTime.utc(2026, 12, 28),
+        );
+        await storage.saveBookmarks([bookmark]);
+        final controller = build(storage: storage);
+        await controller.loadPersisted();
+
+        var libraryNotifies = 0;
+        controller.libraryState.addListener(() => libraryNotifies += 1);
+        final recentsWritesBefore = store.writesFor(
+          BrowserStorageRepository.recentsKey,
+        );
+
+        // openBookmark (default slot) and forceUnbound
+        await controller.openBookmark(bookmark, inNewTab: true);
+        await controller.openBookmark(
+          bookmark,
+          inNewTab: true,
+          forceUnbound: true,
+        );
+
+        // openBookmark inside a floating scope
+        final floating = controller.scopedForFloatingNode('node-a');
+        addTearDown(floating.dispose);
+        await floating.openBookmark(bookmark);
+
+        // openBookmark with an unpinned standalone BrowserBookmark instance
+        await controller.openBookmark(
+          BrowserBookmark(
+            url: 'http://dev-1.tunn:9000',
+            title: 'Standalone',
+            createdAt: DateTime.utc(2026, 12, 28),
+          ),
+          inNewTab: true,
+        );
+
+        // resetBookmarkSlot on a live slot
+        await controller.resetBookmarkSlot(bookmark);
+
+        // openSmartUrl and openUrl with exact, trailing-slash, and case variants
+        await controller.openSmartUrl('http://node-a.tunn:8765/');
+        await controller.openSmartUrl('HTTP://NODE-A.TUNN:8765');
+        await controller.openUrl('http://node-a.tunn:8765/');
+        await controller.openUrl('HTTP://NODE-A.TUNN:8765/');
+        await pumpEventQueue();
+
+        expect(controller.libraryState.recentUrls, isEmpty);
+        expect(await storage.loadRecents(), isEmpty);
+        expect(libraryNotifies, 0);
+        expect(
+          store.writesFor(BrowserStorageRepository.recentsKey),
+          recentsWritesBefore,
+        );
+      },
+    );
+
+    test(
+      'pinning a URL in recentUrls prunes normalized matches and persists',
+      () async {
+        final storage = BrowserStorageRepository(MemoryKvStore());
+        final controller = build(storage: storage);
+
+        await controller.openUrl('http://node-a.tunn:8765/');
+        await controller.openUrl('http://box.tunn:3000');
+        await pumpEventQueue();
+        expect(controller.libraryState.recentUrls, [
+          'http://box.tunn:3000',
+          'http://node-a.tunn:8765/',
+        ]);
+
+        await controller.toggleBookmark(
+          url: 'http://node-a.tunn:8765',
+          title: 'Node A',
+        );
+
+        expect(controller.libraryState.recentUrls, ['http://box.tunn:3000']);
+        expect(await storage.loadRecents(), ['http://box.tunn:3000']);
+      },
+    );
+
+    test(
+      'editing a bookmark URL to match a recent entry prunes it and persists',
+      () async {
+        final storage = BrowserStorageRepository(MemoryKvStore());
+        final controller = build(storage: storage);
+
+        await controller.libraryState.toggleBookmark(
+          url: 'http://node-a.tunn:8765',
+          title: 'Node A',
+        );
+        await controller.openUrl('http://dev-1.tunn:5173/');
+        await controller.openUrl('http://box.tunn:3000');
+        await pumpEventQueue();
+        expect(controller.libraryState.recentUrls, [
+          'http://box.tunn:3000',
+          'http://dev-1.tunn:5173/',
+        ]);
+
+        await controller.updateBookmark(
+          'http://node-a.tunn:8765',
+          title: 'Dev Preview',
+          newUrl: 'http://dev-1.tunn:5173',
+          standalone: false,
+        );
+
+        expect(controller.libraryState.recentUrls, ['http://box.tunn:3000']);
+        expect(await storage.loadRecents(), ['http://box.tunn:3000']);
+      },
+    );
+
+    test(
+      'unpinning does not resurrect pruned recents, while revisiting records normally',
+      () async {
+        final storage = BrowserStorageRepository(MemoryKvStore());
+        final controller = build(storage: storage);
+
+        await controller.openUrl('http://node-a.tunn:8765');
+        await pumpEventQueue();
+        await controller.toggleBookmark(
+          url: 'http://node-a.tunn:8765',
+          title: 'Node A',
+        );
+        expect(controller.libraryState.recentUrls, isEmpty);
+
+        await controller.removeBookmark('http://node-a.tunn:8765');
+        expect(controller.libraryState.recentUrls, isEmpty);
+        expect(await storage.loadRecents(), isEmpty);
+
+        await controller.openUrl('http://node-a.tunn:8765');
+        await pumpEventQueue();
+        expect(controller.libraryState.recentUrls, ['http://node-a.tunn:8765']);
+        expect(await storage.loadRecents(), ['http://node-a.tunn:8765']);
+      },
+    );
+
+    test(
+      'non-bookmarked sub-path on a bookmarked host still records in recentUrls',
+      () async {
+        final storage = BrowserStorageRepository(MemoryKvStore());
+        final controller = build(storage: storage);
+
+        await controller.libraryState.toggleBookmark(
+          url: 'http://node-a.tunn:8765',
+          title: 'Node A',
+        );
+
+        await controller.openUrl('http://node-a.tunn:8765/tasks/123');
+        await pumpEventQueue();
+
+        expect(controller.libraryState.recentUrls, [
+          'http://node-a.tunn:8765/tasks/123',
+        ]);
+        expect(await storage.loadRecents(), [
+          'http://node-a.tunn:8765/tasks/123',
+        ]);
+      },
+    );
+
+    test(
+      'loadPersisted filters stale bookmarked recents before capping and cleans storage',
+      () async {
+        final sharedStore = MemoryKvStore();
+        final writer = BrowserStorageRepository(sharedStore, maxRecent: 10);
+        await writer.saveBookmarks([
+          BrowserBookmark(
+            url: 'http://node-a.tunn:8765',
+            title: 'Node A',
+            createdAt: DateTime.utc(2026, 12, 28),
+          ),
+        ]);
+        await writer.saveRecents([
+          'http://node-a.tunn:8765/',
+          'HTTP://NODE-A.TUNN:8765',
+          'http://box.tunn:3000',
+          'http://dev-1.tunn:5173',
+          'http://extra.tunn:4000',
+        ]);
+
+        final reader = BrowserStorageRepository(sharedStore, maxRecent: 2);
+        // Save with maxRecent 10 so applyLoaded receives the unfiltered list
+        // when we test cap-after-filter directly on libraryState too.
+        final fullController = build(storage: writer);
+        await fullController.loadPersisted();
+
+        expect(fullController.libraryState.recentUrls, [
+          'http://box.tunn:3000',
+          'http://dev-1.tunn:5173',
+          'http://extra.tunn:4000',
+        ]);
+        // Persisted storage was cleaned so unpinning + restart cannot resurrect.
+        expect(await writer.loadRecents(), [
+          'http://box.tunn:3000',
+          'http://dev-1.tunn:5173',
+          'http://extra.tunn:4000',
+        ]);
+        await fullController.removeBookmark('http://node-a.tunn:8765');
+        fullController.dispose();
+
+        final restarted = build(storage: writer);
+        await restarted.loadPersisted();
+        expect(restarted.libraryState.recentUrls, [
+          'http://box.tunn:3000',
+          'http://dev-1.tunn:5173',
+          'http://extra.tunn:4000',
+        ]);
+
+        // Verify filtering happens before capping at maxRecent.
+        final capped = BrowserLibraryState(storage: reader);
+        addTearDown(capped.dispose);
+        final pruned = capped.applyLoaded(
+          bookmarks: [
+            BrowserBookmark(
+              url: 'http://node-a.tunn:8765',
+              title: 'Node A',
+              createdAt: DateTime.utc(2026, 12, 28),
+            ),
+          ],
+          recents: const [
+            'http://node-a.tunn:8765/',
+            'HTTP://NODE-A.TUNN:8765',
+            'http://box.tunn:3000',
+            'http://dev-1.tunn:5173',
+            'http://extra.tunn:4000',
+          ],
+        );
+        expect(pruned, isTrue);
+        expect(capped.recentUrls, [
+          'http://box.tunn:3000',
+          'http://dev-1.tunn:5173',
+        ]);
+      },
+    );
   });
 }

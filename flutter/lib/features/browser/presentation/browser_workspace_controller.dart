@@ -277,13 +277,19 @@ class BrowserWorkspaceController extends ChangeNotifier {
     if (_disposed) {
       return;
     }
-    libraryState.applyLoaded(bookmarks: bookmarks, recents: recents);
+    final prunedRecents = libraryState.applyLoaded(
+      bookmarks: bookmarks,
+      recents: recents,
+    );
     rootTabState.restoreTabs(tabs);
     rootTabState.hydrateRewriteHostOverrides(rewriteHosts);
     _exitCoordinator.hydratePersisted(
       exitRoute: exitRoute,
       vpnModeEnabled: vpnModeEnabled,
     );
+    if (prunedRecents) {
+      await storage.saveRecents(libraryState.recentUrls);
+    }
   }
 
   /// Returns the live tab currently bound to [bookmark]'s slot in the root
@@ -338,14 +344,12 @@ class BrowserWorkspaceController extends ChangeNotifier {
           tab = root.newTab(bookmarkUrl: slotKey);
         }
         tab.setStandalone(bookmark.standalone);
-        libraryState.remember(resolved);
         await tab.navigate(resolved);
         root.persistTabsIfChanged();
         return;
       }
       final tab = root.newTab();
       tab.setStandalone(bookmark.standalone);
-      libraryState.remember(resolved);
       await tab.navigate(resolved);
       root.persistTabsIfChanged();
       return;
@@ -354,7 +358,6 @@ class BrowserWorkspaceController extends ChangeNotifier {
         ? tabState.newTab()
         : (tabState.activeTab ?? tabState.newTab());
     tab.setStandalone(bookmark.standalone);
-    libraryState.remember(resolved);
     await tab.navigate(resolved);
   }
 
@@ -374,7 +377,6 @@ class BrowserWorkspaceController extends ChangeNotifier {
       if (existing != null) {
         existing.setStandalone(bookmark.standalone);
         root.switchTab(existing.id);
-        libraryState.remember(resolved);
         await existing.navigate(resolved);
         root.persistTabsIfChanged();
         return;
@@ -416,7 +418,6 @@ class BrowserWorkspaceController extends ChangeNotifier {
         if (root.findTabForBookmark(slotKey) == null) {
           final tab = root.newTab(bookmarkUrl: slotKey);
           tab.setStandalone(bookmark.standalone);
-          libraryState.remember(resolved);
           await tab.navigate(resolved);
           root.persistTabsIfChanged();
           return;
