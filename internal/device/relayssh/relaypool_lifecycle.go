@@ -3,6 +3,7 @@ package relayssh
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -12,11 +13,30 @@ import (
 // RelayPool.mu across the network.
 type dialCall struct {
 	done      chan struct{}
+	aborted   chan struct{}
+	abortOnce sync.Once
 	cancel    context.CancelFunc
 	startedAt time.Time
 	reset     atomic.Bool
+	closed    atomic.Bool
 	rc        *relayConn
 	err       error
+}
+
+// abort wakes callers blocked in RelayPool.get immediately upon Reset,
+// retireStale, or Close without waiting for a stalled dialRelayClient to finish
+// unwinding.
+func (c *dialCall) abort(poolClosed bool) {
+	if poolClosed {
+		c.closed.Store(true)
+	} else {
+		c.reset.Store(true)
+	}
+	c.abortOnce.Do(func() {
+		if c.aborted != nil {
+			close(c.aborted)
+		}
+	})
 }
 
 var (
@@ -115,6 +135,7 @@ func (p *RelayPool) get(ctx context.Context, cfg RelayClientConfig, key string) 
 			dialCtx, dialCancel := context.WithCancel(context.Background())
 			call = &dialCall{
 				done:      make(chan struct{}),
+				aborted:   make(chan struct{}),
 				cancel:    dialCancel,
 				startedAt: p.clockNow(),
 			}
@@ -137,6 +158,17 @@ func (p *RelayPool) get(ctx context.Context, cfg RelayClientConfig, key string) 
 				continue
 			}
 			return nil, call.err
+		case <-call.aborted:
+			if call.closed.Load() {
+				return nil, errRelayPoolClosed
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if attempt+1 < maxAttempts {
+				continue
+			}
+			return nil, errRelayPoolReset
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -278,7 +310,7 @@ func (p *RelayPool) retireStale(key string, before time.Time) {
 	call := p.inflight[key]
 	if call != nil && (before.IsZero() || call.startedAt.Before(before)) {
 		delete(p.inflight, key)
-		call.reset.Store(true)
+		call.abort(false)
 	} else {
 		call = nil
 	}
@@ -304,7 +336,7 @@ func (p *RelayPool) Reset() {
 	inflight := p.inflight
 	p.inflight = map[string]*dialCall{}
 	for _, call := range inflight {
-		call.reset.Store(true)
+		call.abort(false)
 	}
 	p.mu.Unlock()
 	for _, call := range inflight {
@@ -333,6 +365,9 @@ func (p *RelayPool) Close() error {
 	p.entries = nil
 	inflight := p.inflight
 	p.inflight = nil
+	for _, call := range inflight {
+		call.abort(true)
+	}
 	stop := p.stopReaper
 	done := p.reaperDone
 	p.mu.Unlock()

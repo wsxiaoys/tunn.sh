@@ -20,6 +20,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -176,6 +177,9 @@ func upgradeHost(scheme, host, port string) string {
 // upgrade performs the HTTP/1.1 WebSocket handshake at "/" with the signed
 // credential and returns the reader positioned at the first frame byte.
 func upgrade(ctx context.Context, conn net.Conn, host string, signer ssh.Signer) (*bufio.Reader, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("ssh443: upgrade: %w", err)
+	}
 	keyBytes := make([]byte, 16)
 	if _, err := rand.Read(keyBytes); err != nil {
 		return nil, err
@@ -204,18 +208,33 @@ func upgrade(ctx context.Context, conn net.Conn, host string, signer ssh.Signer)
 	if err := conn.SetDeadline(deadline); err != nil {
 		return nil, err
 	}
-	defer func() { _ = conn.SetDeadline(time.Time{}) }()
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer func() {
+		stop()
+		_ = conn.SetDeadline(time.Time{})
+	}()
 
 	if _, err := io.WriteString(conn, sb.String()); err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("ssh443: upgrade: %w", ctx.Err())
+		}
 		return nil, err
 	}
 	br := bufio.NewReader(conn)
 	status, headers, err := readResponseHead(br)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("ssh443: upgrade: %w", ctx.Err())
+		}
 		return nil, fmt.Errorf("ssh443: upgrade: %w", err)
 	}
 	if status != "101" {
-		return nil, fmt.Errorf("%w: status %s", errUnauthorized, status)
+		if isAuthRejectedStatus(status, headers, br) {
+			return nil, fmt.Errorf("%w: status %s", errUnauthorized, status)
+		}
+		return nil, fmt.Errorf("ssh443: upgrade: unexpected status %s", status)
 	}
 	if !headerHasToken(headers, "Connection", "upgrade") || !headerHasToken(headers, "Upgrade", "websocket") {
 		return nil, errors.New("ssh443: upgrade: missing upgrade headers")
@@ -223,7 +242,44 @@ func upgrade(ctx context.Context, conn net.Conn, host string, signer ssh.Signer)
 	if got, want := headers.Get("Sec-WebSocket-Accept"), acceptKey(key); got != want {
 		return nil, fmt.Errorf("ssh443: upgrade: bad accept %q", got)
 	}
+	if !stop() {
+		return nil, fmt.Errorf("ssh443: upgrade: %w", ctx.Err())
+	}
 	return br, nil
+}
+
+// isAuthRejectedStatus reports whether a non-101 upgrade response indicates
+// that the relay rejected the X-Tunn-Auth credential (so DialWithIdentities
+// should try the next key), rather than a proxy/server/captive-portal error
+// (502/503/504/429/302/captive-portal 200).
+//
+// In addition to standard HTTP 401/403, the tunn.sh edge server (edgehttp)
+// intentionally responds to an unrecognized upgrade key with HTTP 200 serving
+// either the tunn.sh landing page (<title>tunn.sh</title>) or the relay
+// pointer ("tunn.sh relay ..."). Inspecting a bounded body prefix lets us
+// distinguish genuine relay rejections from arbitrary captive-portal 200s.
+func isAuthRejectedStatus(status string, headers headerMap, br *bufio.Reader) bool {
+	if status == "401" || status == "403" {
+		return true
+	}
+	if status != "200" {
+		return false
+	}
+	const maxProbe = 1024
+	var buf [maxProbe]byte
+	var n int
+	if clStr := headers.Get("Content-Length"); clStr != "" {
+		cl, err := strconv.Atoi(clStr)
+		if err != nil || cl <= 0 {
+			return false
+		}
+		want := min(cl, maxProbe)
+		n, _ = io.ReadFull(br, buf[:want])
+	} else {
+		n, _ = br.Read(buf[:])
+	}
+	body := string(buf[:n])
+	return strings.HasPrefix(body, "tunn.sh relay") || strings.Contains(body, "<title>tunn.sh</title>")
 }
 
 // authToken builds the X-Tunn-Auth credential: <base64url pubkey>.<ts>.<base64url sig>,

@@ -126,6 +126,10 @@ type Config struct {
 	// :443 WebSocket bridge so self-upgrade downloads take the same fallback.
 	sshFallback bool
 
+	// transportFile is an internal per-attempt temp file populated by the
+	// Happy Eyeballs `_ssh443 --tcp` ProxyCommand ("443" or "22").
+	transportFile string
+
 	// downloadURL is the HTTPS client binary URL advertised in TypeWelcome.
 	// When non-empty, downloadSelf fetches over HTTPS instead of SSH download.
 	downloadURL string
@@ -420,17 +424,26 @@ func Run(ctx context.Context, cfg Config) error {
 	everConnected := false
 	initBackoff := cfg.hooks.backoff()
 	backoff := initBackoff
-	// useFallback starts set when the policy forces :443; in auto mode any
-	// direct :22 failure before handshake flips it on and the node retries over
-	// :443 immediately without sleeping. On roam or backoff wake it re-arms so
-	// moving back to an open network recovers :22.
+	// useFallback starts set when the policy forces :443; in auto mode the
+	// uplink uses Happy Eyeballs (:22 250ms head start racing :443), and any
+	// direct failure before handshake also retries over :443 immediately without
+	// sleeping. The last working transport is preserved across non-roam
+	// reconnects (edge deploys / blips) and only re-armed to re-probe :22 on a
+	// genuine netmon change.
 	useFallback, triedFallback := resetSSH443(cfg)
+	lastWorkingFallback := false
 	for {
 		start := time.Now()
 		attemptConnected := false
+		srv.lastConnectedFallback.Store(useFallback)
 		err := cfg.hooks.connect()(ctx, cfg, srv, direct, &attemptConnected, useFallback)
 		if attemptConnected {
 			everConnected = true
+			lastWorkingFallback = srv.lastConnectedFallback.Load()
+			if lastWorkingFallback {
+				useFallback = true
+				triedFallback = true
+			}
 		}
 		if ctx.Err() != nil {
 			return nil
@@ -443,6 +456,7 @@ func Run(ctx context.Context, cfg Config) error {
 			// to :443 at once.
 			fmt.Fprintf(cfg.Log, "tunn.sh: relay tunnel torn down after a network change; reconnecting now\n")
 			backoff = initBackoff
+			lastWorkingFallback = false
 			useFallback, triedFallback = resetSSH443(cfg)
 			continue
 		}
@@ -491,13 +505,22 @@ func Run(ctx context.Context, cfg Config) error {
 				RetryIn:   backoff.String(),
 			})
 		}
-		if !waitReconnect(ctx, cfg.Log, &changes, &backoff, initBackoff) {
+		ok, netChanged := waitReconnect(ctx, cfg.Log, &changes, &backoff, initBackoff)
+		if !ok {
 			return nil
 		}
-		// Re-arm :22 -> :443 probing after waking from backoff or a network
-		// change so moving back to an open network recovers :22 (while a
-		// blocked :22 falls back immediately to :443 without sleeping).
-		useFallback, triedFallback = resetSSH443(cfg)
+		if netChanged {
+			// Genuine network roam (wake or interface switch): re-arm
+			// :22 -> :443 probing so moving back to an open network recovers :22.
+			lastWorkingFallback = false
+			useFallback, triedFallback = resetSSH443(cfg)
+		} else if lastWorkingFallback && ssh443Applies(cfg) && cfg.hooks.ssh443Policy(cfg.DataDir) == "auto" {
+			// Non-roam reconnect (e.g. edge deploy or transient blip): preserve
+			// the last working :443 transport so we do not regress to probing :22.
+			useFallback, triedFallback = true, true
+		} else {
+			useFallback, triedFallback = resetSSH443(cfg)
+		}
 	}
 }
 
@@ -511,13 +534,13 @@ func resetSSH443(cfg Config) (useFallback, triedFallback bool) {
 	return false, false
 }
 
-func waitReconnect(ctx context.Context, log io.Writer, changes *<-chan netmon.Change, backoff *time.Duration, initBackoff time.Duration) bool {
+func waitReconnect(ctx context.Context, log io.Writer, changes *<-chan netmon.Change, backoff *time.Duration, initBackoff time.Duration) (ok bool, netChanged bool) {
 	timer := time.NewTimer(jitterBackoff(*backoff))
 	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return false
+			return false, false
 		case ch, ok := <-watchChanges(*changes):
 			if !ok {
 				*changes = nil
@@ -528,10 +551,10 @@ func waitReconnect(ctx context.Context, log io.Writer, changes *<-chan netmon.Ch
 			// rest of the timer.
 			fmt.Fprintf(log, "tunn.sh: network changed (%s); reconnecting now\n", ch.Reason)
 			*backoff = initBackoff
-			return true
+			return true, true
 		case <-timer.C:
 			*backoff = min(*backoff*2, 30*time.Second)
-			return true
+			return true, false
 		}
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -428,4 +429,138 @@ func TestAgentSocketClosedAfterCheckIdentityAndDial(t *testing.T) {
 		}
 		waitClosed(t, closedCh, "DialWithIdentities(env)")
 	})
+}
+
+// TestUpgradeAbortsPromptlyOnCtxCancel verifies that upgrade() attaches
+// context.AfterFunc to abort an in-flight WebSocket upgrade immediately (<100ms)
+// on ctx cancellation instead of hanging until handshakeTimeout (15s).
+func TestUpgradeAbortsPromptlyOnCtxCancel(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	reqReceived := make(chan struct{})
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		// Read at least the start of the HTTP GET upgrade request, then stall.
+		buf := make([]byte, 64)
+		_, _ = c.Read(buf)
+		close(reqReceived)
+		_, _ = io.Copy(io.Discard, c)
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := DialWS(ctx, ln.Addr().String(), testSigner(t))
+		errCh <- err
+	}()
+
+	select {
+	case <-reqReceived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not receive upgrade request")
+	}
+
+	start := time.Now()
+	cancel()
+	select {
+	case err := <-errCh:
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("DialWS err = %v, want context.Canceled", err)
+		}
+		if elapsed >= 100*time.Millisecond {
+			t.Fatalf("upgrade cancel took %v, want <100ms", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("upgrade() ignored ctx cancellation")
+	}
+}
+
+// TestUpgradeNonAuthStatusNotUnauthorized verifies that only HTTP 401 and 403
+// are classified as errUnauthorized; server/proxy/captive-portal statuses
+// (503, 502, 504, 429, 200, 302) stop DialWithIdentities after attempt 1
+// instead of looping through every key in ssh-agent.
+func TestUpgradeNonAuthStatusNotUnauthorized(t *testing.T) {
+	var keys []any
+	for range 3 {
+		_, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, priv)
+	}
+	sock := startTestAgent(t, keys...)
+	t.Setenv("SSH_AUTH_SOCK", sock)
+	t.Setenv("HOME", t.TempDir())
+
+	for _, code := range []int{
+		http.StatusServiceUnavailable, // 503
+		http.StatusBadGateway,         // 502
+		http.StatusGatewayTimeout,     // 504
+		http.StatusTooManyRequests,    // 429
+		http.StatusOK,                 // 200 (captive portal)
+		http.StatusFound,              // 302 (captive portal redirect)
+	} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				if code == http.StatusFound {
+					w.Header().Set("Location", "https://portal.example.invalid/")
+				}
+				w.WriteHeader(code)
+				if code == http.StatusOK {
+					_, _ = w.Write([]byte("<html><title>Captive Portal Login</title></html>"))
+				}
+			}))
+			defer srv.Close()
+			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_, err := DialWithIdentities(ctx, wsURL, nil)
+			if err == nil {
+				t.Fatalf("status %d: DialWithIdentities succeeded, want error", code)
+			}
+			if errors.Is(err, errUnauthorized) {
+				t.Fatalf("status %d: err = %v must NOT wrap errUnauthorized", code, err)
+			}
+			if got := hits.Load(); got != 1 {
+				t.Fatalf("status %d: server received %d attempts, want 1 (must stop after first key)", code, got)
+			}
+		})
+	}
+
+	// Confirm 401 and 403 still classify as errUnauthorized and try all 3 keys.
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				w.WriteHeader(code)
+			}))
+			defer srv.Close()
+			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_, err := DialWithIdentities(ctx, wsURL, nil)
+			if !errors.Is(err, errUnauthorized) {
+				t.Fatalf("status %d: err = %v, want errUnauthorized", code, err)
+			}
+			if got := hits.Load(); got != 3 {
+				t.Fatalf("status %d: server received %d attempts, want 3 (all agent keys tried)", code, got)
+			}
+		})
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/winconsole"
 	"tunn.sh/internal/x/link/listener"
 )
@@ -80,10 +82,36 @@ func watchTunnel(ctx context.Context, sess *yamux.Session, changes <-chan netmon
 	}
 }
 
+type sshProxyMode int
+
+const (
+	sshProxyDirect sshProxyMode = iota // -o ProxyCommand=none
+	sshProxyAuto                       // Happy Eyeballs: -o ProxyCommand=<exe> _ssh443 --tcp ...
+	sshProxy443                        // :443 only: -o ProxyCommand=<exe> _ssh443 ...
+)
+
+func sshArgsMode(cfg Config, fallback bool) sshProxyMode {
+	if fallback {
+		return sshProxy443
+	}
+	if cfg.hooks.ssh443Policy(cfg.DataDir) == "auto" && ssh443Applies(cfg) {
+		return sshProxyAuto
+	}
+	return sshProxyDirect
+}
+
 // sshDialArgs builds the ssh argument vector (excluding argv[0]) for dialing
 // the relay, sharing identity flags, fallback ProxyCommand, port, and host
 // between the long-lived tunnel and one-shot client downloads.
 func sshDialArgs(cfg Config, fallback bool, opts, remote []string) []string {
+	mode := sshProxyDirect
+	if fallback {
+		mode = sshProxy443
+	}
+	return sshDialArgsWithMode(cfg, mode, opts, remote)
+}
+
+func sshDialArgsWithMode(cfg Config, mode sshProxyMode, opts, remote []string) []string {
 	host, port := splitServer(cfg.Server)
 	var args []string
 	if len(cfg.SSH) > 1 {
@@ -91,9 +119,12 @@ func sshDialArgs(cfg Config, fallback bool, opts, remote []string) []string {
 	}
 	args = append(args, "-T")
 	args = append(args, opts...)
-	if fallback {
+	switch mode {
+	case sshProxy443:
 		args = append(args, "-o", "ProxyCommand="+ssh443ProxyCommand(cfg))
-	} else {
+	case sshProxyAuto:
+		args = append(args, "-o", "ProxyCommand="+ssh443AutoProxyCommand(cfg))
+	default:
 		args = append(args, "-o", "ProxyCommand=none")
 	}
 	if port != "" {
@@ -104,13 +135,26 @@ func sshDialArgs(cfg Config, fallback bool, opts, remote []string) []string {
 }
 
 // sshArgs builds the stock ssh invocation opening the node subsystem. When
-// fallback is set, ssh reaches the relay through the :443 WebSocket bridge
-// (a ProxyCommand) instead of a direct TCP :22 connection.
+// fallback is set, ssh reaches the relay through the :443 WebSocket bridge;
+// in auto mode (when :443 applies and fallback is false), ssh dials through
+// the Happy Eyeballs helper (`_ssh443 --tcp`) racing direct :22 against :443.
 func sshArgs(cfg Config, fallback bool) []string {
-	return sshDialArgs(cfg, fallback,
-		[]string{"-s", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"},
+	return sshDialArgsWithMode(cfg, sshArgsMode(cfg, fallback),
+		[]string{"-s", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"},
 		[]string{proto.Subsystem},
 	)
+}
+
+func setEnvVar(env []string, key, val string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, prefix+val)
 }
 
 // pipeConn joins an ssh subprocess's stdout/stdin into one stream.
@@ -148,6 +192,15 @@ func newRelayCmd(ctx context.Context, cfg Config, fallback bool) *exec.Cmd {
 
 func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener.Listener, connected *bool, fallback bool) error {
 	cmd := newRelayCmd(ctx, cfg, fallback)
+	if sshArgsMode(cfg, fallback) == sshProxyAuto {
+		if tf, err := os.CreateTemp("", "tunn-transport-*"); err == nil {
+			path := tf.Name()
+			_ = tf.Close()
+			defer os.Remove(path)
+			cfg.transportFile = path
+			cmd.Env = setEnvVar(os.Environ(), ssh443.TransportReportEnv, path)
+		}
+	}
 	cmd.Stderr = cfg.Log
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -293,6 +346,15 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 		return ctrl.Send(proto.Msg{Type: proto.TypeNote, Note: note})
 	}, notesDone)
 
+	effectiveFallback := fallback
+	if !effectiveFallback && cfg.transportFile != "" {
+		if b, rerr := os.ReadFile(cfg.transportFile); rerr == nil && strings.TrimSpace(string(b)) == "443" {
+			effectiveFallback = true
+			fmt.Fprintf(cfg.Log, "tunn.sh: reached %s over :443 fallback\n", cfg.Server)
+		}
+	}
+	srv.lastConnectedFallback.Store(effectiveFallback)
+
 	// Record the live connection for `tunn status` (best-effort; the writer
 	// drops any error). The direct fields are re-refreshed later by the STUN
 	// keepalive via statusWriter.updateDirect, so a not-yet-complete first
@@ -303,7 +365,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 			Room:       w.Room,
 			Node:       w.Name,
 			Relay:      cfg.Server,
-			Transport:  transportLabel(fallback),
+			Transport:  transportLabel(effectiveFallback),
 			NAT:        nat,
 			DirectPort: port,
 			Candidates: cands,
@@ -333,7 +395,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 	fmt.Fprintf(cfg.Log, "✔ %s %s as %s  %s\n", verb, w.Room, w.Name, detail)
 
 	if upgradeAvailable(cfg, w.Build) {
-		cfg.sshFallback = fallback
+		cfg.sshFallback = effectiveFallback
 		cfg.downloadURL = w.DownloadURL
 		srv.upgradeOnWelcome(cfg, w.Build)
 	} else if isUpgradeLeft(cfg, w.Build) {
