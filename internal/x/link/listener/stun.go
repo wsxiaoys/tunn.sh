@@ -54,10 +54,13 @@ type stunState struct {
 	lastV6Mapped   netip.AddrPort
 	keepaliveFails int
 
-	// Async STUN refresh lifecycle (networkChanged cancels any prior refresh).
-	cancelMu sync.Mutex
-	cancel   context.CancelFunc
-	wg       sync.WaitGroup
+	// Async STUN refresh/keepalive lifecycle (networkChanged cancels any prior
+	// refresh or keepalive). activeAsync tracks pending/in-flight async tasks so
+	// a periodic keepalive tick never preempts a roam refresh.
+	cancelMu    sync.Mutex
+	cancel      context.CancelFunc
+	activeAsync atomic.Int32
+	wg          sync.WaitGroup
 }
 
 func (s *stunState) init(sc StunConfig) {
@@ -227,7 +230,7 @@ func (l *Listener) keepaliveLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tickC:
-			l.keepaliveStun(ctx)
+			l.startAsyncKeepaliveStun(ctx)
 		case _, ok := <-changes:
 			if !ok {
 				changes = nil
@@ -246,9 +249,11 @@ func (l *Listener) startAsyncStunRefresh(ctx context.Context, gen uint64) {
 	}
 	rctx, rcancel := context.WithCancel(ctx)
 	l.stun.replaceCancel(rcancel)
+	l.stun.activeAsync.Add(1)
 	l.stun.wg.Add(1)
 	go func() {
 		defer l.stun.wg.Done()
+		defer l.stun.activeAsync.Add(-1)
 		defer rcancel()
 		l.stun.mu.Lock()
 		defer l.stun.mu.Unlock()
@@ -257,6 +262,39 @@ func (l *Listener) startAsyncStunRefresh(ctx context.Context, gen uint64) {
 		}
 		l.stun.clearKeepaliveCacheLocked()
 		l.refreshStunLocked(rctx, false, gen)
+	}()
+}
+
+// startAsyncKeepaliveStun runs keepaliveStun asynchronously under
+// l.stun.replaceCancel so keepaliveLoop never blocks on STUN network I/O and
+// networkChanged can immediately cancel an in-flight keepalive. If an async
+// refresh or keepalive is already queued or running, the tick is skipped so a
+// periodic tick never preempts a roam refresh.
+func (l *Listener) startAsyncKeepaliveStun(ctx context.Context) {
+	select {
+	case <-l.closed:
+		return
+	default:
+	}
+	if l.stun.activeAsync.Load() > 0 {
+		return
+	}
+	if !l.stun.mu.TryLock() {
+		return
+	}
+	rctx, rcancel := context.WithCancel(ctx)
+	l.stun.replaceCancel(rcancel)
+	l.stun.activeAsync.Add(1)
+	l.stun.wg.Add(1)
+	go func() {
+		defer l.stun.wg.Done()
+		defer l.stun.activeAsync.Add(-1)
+		defer rcancel()
+		defer l.stun.mu.Unlock()
+		if rctx.Err() != nil {
+			return
+		}
+		l.keepaliveStunLocked(rctx)
 	}()
 }
 
@@ -298,6 +336,10 @@ func (l *Listener) keepaliveStun(ctx context.Context) {
 		return
 	}
 	defer l.stun.mu.Unlock()
+	l.keepaliveStunLocked(ctx)
+}
+
+func (l *Listener) keepaliveStunLocked(ctx context.Context) {
 	if l.stun.primaryV4 == nil || !l.stun.lastV4Mapped.IsValid() || l.NATClass() == "" {
 		l.refreshStunLocked(ctx, false, 0)
 		return
@@ -305,8 +347,42 @@ func (l *Listener) keepaliveStun(ctx context.Context) {
 	l.stun.keepaliveCount.Add(1)
 	rctx, cancel := context.WithTimeout(ctx, stunRefreshTimeout)
 	defer cancel()
-	mappedV4, err := stun.Bind(rctx, l.stun.pc, l.stun.primaryV4)
-	if err != nil {
+
+	wantV6 := l.stun.primaryV6 != nil && l.stun.lastV6Mapped.IsValid()
+	var (
+		mappedV4 netip.AddrPort
+		mappedV6 netip.AddrPort
+		v4OK     bool
+		v6OK     bool
+	)
+	if !wantV6 {
+		m, err := stun.Bind(rctx, l.stun.pc, l.stun.primaryV4)
+		if err != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return
+			}
+		} else {
+			mappedV4, v4OK = m, true
+		}
+	} else {
+		// Probe cached IPv4 and IPv6 primaries concurrently over the shared
+		// STUN ChanConn via DetectNATDual's transaction-ID demultiplexer.
+		legs := []stun.Leg{{Server: l.stun.primaryV4.String(), Addr: l.stun.primaryV4}}
+		res, err := stun.DetectNATDual(rctx, l.stun.pc, legs, l.stun.primaryV6, stunV6Grace)
+		if err != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return
+			}
+		} else {
+			if res.V4.Mapped.IsValid() {
+				mappedV4, v4OK = res.V4.Mapped, true
+			}
+			if res.V6.IsValid() {
+				mappedV6, v6OK = res.V6, true
+			}
+		}
+	}
+	if !v4OK || (wantV6 && !v6OK) {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return
 		}
@@ -317,29 +393,10 @@ func (l *Listener) keepaliveStun(ctx context.Context) {
 		}
 		return
 	}
-	if mappedV4 != l.stun.lastV4Mapped {
+	if mappedV4 != l.stun.lastV4Mapped || (wantV6 && mappedV6 != l.stun.lastV6Mapped) {
 		l.stun.keepaliveFails = 0
 		l.refreshStunLocked(ctx, false, 0)
 		return
-	}
-	if l.stun.primaryV6 != nil && l.stun.lastV6Mapped.IsValid() {
-		mappedV6, v6err := stun.Bind(rctx, l.stun.pc, l.stun.primaryV6)
-		if v6err != nil {
-			if errors.Is(ctx.Err(), context.Canceled) {
-				return
-			}
-			l.stun.keepaliveFails++
-			if l.stun.keepaliveFails >= stunKeepaliveFailThreshold {
-				l.stun.clearKeepaliveCacheLocked()
-				l.refreshStunLocked(ctx, false, 0)
-			}
-			return
-		}
-		if mappedV6 != l.stun.lastV6Mapped {
-			l.stun.keepaliveFails = 0
-			l.refreshStunLocked(ctx, false, 0)
-			return
-		}
 	}
 	l.stun.keepaliveFails = 0
 }
@@ -363,15 +420,11 @@ func (l *Listener) refreshStunLocked(ctx context.Context, initial bool, gen uint
 	rctx, cancel := context.WithTimeout(ctx, stunRefreshTimeout)
 	defer cancel()
 	wantV6 := netiface.HasRoutedPublicIPv6(netiface.List())
-	v4Legs, v6s, err := stun.ResolveDual(rctx, l.stun.cfg.Primary, l.stun.cfg.Secondaries, wantV6)
+	res, err := stun.GatherDual(rctx, l.stun.pc, l.stun.cfg.Primary, l.stun.cfg.Secondaries, wantV6, stunV6Grace)
 	if err != nil {
-		if initial {
+		if initial && errors.Is(err, stun.ErrResolve) {
 			fmt.Fprintf(l.log, "tunn.sh: stun: %v (srflx disabled)\n", err)
 		}
-		return
-	}
-	res, err := stun.DetectNATDual(rctx, l.stun.pc, v4Legs, v6s, stunV6Grace)
-	if err != nil {
 		return
 	}
 	if ctx.Err() != nil {
@@ -387,14 +440,14 @@ func (l *Listener) refreshStunLocked(ctx context.Context, initial bool, gen uint
 		return
 	}
 
-	if idx := res.V4.EffectiveLeg(); idx >= 0 && idx < len(v4Legs) && v4Legs[idx].Addr != nil {
-		l.stun.primaryV4 = v4Legs[idx].Addr
-	} else if len(v4Legs) > 0 && v4Legs[0].Addr != nil {
-		l.stun.primaryV4 = v4Legs[0].Addr
+	if idx := res.V4.EffectiveLeg(); idx >= 0 && idx < len(res.V4.Legs) && res.V4.Legs[idx].Addr != nil {
+		l.stun.primaryV4 = res.V4.Legs[idx].Addr
+	} else if len(res.V4.Legs) > 0 && res.V4.Legs[0].Addr != nil {
+		l.stun.primaryV4 = res.V4.Legs[0].Addr
 	} else {
 		l.stun.primaryV4 = nil
 	}
-	l.stun.primaryV6 = v6s
+	l.stun.primaryV6 = res.V6Server
 	l.stun.lastV4Mapped = mappedV4
 	l.stun.lastV6Mapped = res.V6
 	l.stun.keepaliveFails = 0

@@ -565,3 +565,185 @@ func TestStunKeepaliveSilentPrimaryFallsBackToConsensusSecondary(t *testing.T) {
 		t.Fatalf("stunKeepaliveCount = %d, want 3", got)
 	}
 }
+
+// TestKeepaliveLoopProcessesRoamImmediatelyDuringBlackholedKeepalive verifies
+// that keepaliveLoop runs keepaliveStun asynchronously so a <-changes roam
+// event is processed immediately (<50ms) and cancels the in-flight blackholed
+// keepalive instead of blocking for stunRefreshTimeout (4s).
+func TestKeepaliveLoopProcessesRoamImmediatelyDuringBlackholedKeepalive(t *testing.T) {
+	t.Parallel()
+	mapped1 := netip.MustParseAddrPort("198.51.100.50:45001")
+	mapped2 := netip.MustParseAddrPort("198.51.100.51:45002")
+	primary := startControllableSTUN(t, mapped1)
+	secondary := startControllableSTUN(t, mapped1)
+
+	dl, err := New(Config{
+		HostKey: hostKey(t),
+		Stun: StunConfig{
+			Primary:     primary.addr,
+			Secondaries: []string{secondary.addr},
+		},
+		DisableMDNS: true,
+		Log:         io.Discard,
+	})
+	if err != nil || dl == nil {
+		t.Fatalf("New returned (%v, %v)", dl, err)
+	}
+	defer dl.Close()
+
+	dl.stun.keepaliveInterval = 40 * time.Millisecond
+	changes := make(chan link.NetChange, 4)
+	dl.stun.subscribeNetmon = func(context.Context) (<-chan link.NetChange, func()) {
+		return changes, func() {}
+	}
+
+	published := make(chan publishedSnap, 16)
+	dl.onUpdate = func() {
+		published <- publishedSnap{cands: dl.Candidates(), nat: dl.NATClass()}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go dl.readNonQUIC(ctx)
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		dl.keepaliveLoop(ctx)
+	}()
+
+	// Wait for initial STUN gather and its publish.
+	select {
+	case snap := <-published:
+		if snap.nat == "" {
+			t.Fatalf("initial publish missing NAT: %+v", snap)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial publish")
+	}
+
+	// Blackhole primary & secondary so the next periodic keepaliveStun blocks
+	// inside stun.Bind against a silent server.
+	primary.setDrop(true)
+	secondary.setDrop(true)
+
+	// Wait until keepaliveStun has actually started and is in flight.
+	eventually(t, 2*time.Second, "keepaliveStun in flight", func() bool {
+		return dl.stun.keepaliveCount.Load() >= 1
+	})
+
+	// Send a roam event while keepaliveStun is blocked on blackholed STUN:
+	// keepaliveLoop must process <-changes and publish clean host candidates
+	// immediately (<50ms), never waiting for stunRefreshTimeout (4s).
+	start := time.Now()
+	changes <- link.NetChange{Reason: link.NetChangeIface}
+
+	select {
+	case snap := <-published:
+		elapsed := time.Since(start)
+		if elapsed > 50*time.Millisecond {
+			t.Fatalf("roam publish took %v while keepaliveStun was blackholed, want <50ms", elapsed)
+		}
+		if snap.nat != "" {
+			t.Fatalf("roam publish kept stale NAT %q, want empty", snap.nat)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for immediate roam publish during blackholed keepaliveStun")
+	}
+
+	// Bring STUN back with mapped2: the async refresh spawned by networkChanged
+	// must cancel the old keepalive and publish mapped2 promptly.
+	primary.setMapped(mapped2)
+	secondary.setMapped(mapped2)
+	primary.setDrop(false)
+	secondary.setDrop(false)
+
+	eventually(t, 2*time.Second, "post-roam mapped2 srflx", func() bool {
+		s4, _ := dl.stun.srflxPair()
+		return s4 != nil && s4.Host == "198.51.100.51" && s4.Port == 45002
+	})
+
+	cancel()
+	<-loopDone
+}
+
+// TestKeepaliveStunConcurrentV4V6 verifies that when both IPv4 and IPv6
+// keepalive primaries are cached, keepaliveStun probes them concurrently in one
+// round-trip rather than serially.
+func TestKeepaliveStunConcurrentV4V6(t *testing.T) {
+	t.Parallel()
+	v6pc, err := net.ListenPacket("udp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	defer v6pc.Close()
+
+	v4pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v4pc.Close()
+
+	mappedV4 := netip.MustParseAddrPort("198.51.100.60:46001")
+	mappedV6 := netip.MustParseAddrPort("[2001:db8::60]:46001")
+
+	serveDelayed := func(pc net.PacketConn, mapped netip.AddrPort, delay time.Duration) {
+		go func() {
+			buf := make([]byte, 1500)
+			for {
+				n, from, rerr := pc.ReadFrom(buf)
+				if rerr != nil {
+					return
+				}
+				msg, derr := stun.Decode(buf[:n])
+				if derr != nil || msg.Type != stun.BindingRequest {
+					continue
+				}
+				tx := msg.TransactionID
+				go func() {
+					time.Sleep(delay)
+					_, _ = pc.WriteTo(stun.EncodeBindingResponse(tx, mapped), from)
+				}()
+			}
+		}()
+	}
+	serveDelayed(v4pc, mappedV4, 80*time.Millisecond)
+	serveDelayed(v6pc, mappedV6, 80*time.Millisecond)
+
+	dl, err := New(Config{
+		HostKey:     hostKey(t),
+		Stun:        StunConfig{Primary: v4pc.LocalAddr().String()},
+		DisableMDNS: true,
+		Log:         io.Discard,
+	})
+	if err != nil || dl == nil {
+		t.Fatalf("New returned (%v, %v)", dl, err)
+	}
+	defer dl.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go dl.readNonQUIC(ctx)
+
+	// Seed steady-state cached v4 + v6 keepalive state.
+	dl.stun.stateMu.Lock()
+	dl.stun.nat = stun.NATCone
+	dl.stun.stateMu.Unlock()
+	dl.stun.primaryV4 = v4pc.LocalAddr().(*net.UDPAddr)
+	dl.stun.primaryV6 = v6pc.LocalAddr().(*net.UDPAddr)
+	dl.stun.lastV4Mapped = mappedV4
+	dl.stun.lastV6Mapped = mappedV6
+
+	start := time.Now()
+	dl.keepaliveStun(ctx)
+	elapsed := time.Since(start)
+	if dl.stun.keepaliveFails != 0 {
+		t.Fatalf("keepaliveFails = %d, want 0", dl.stun.keepaliveFails)
+	}
+	if dl.stun.refreshCount.Load() != 0 {
+		t.Fatalf("refreshCount = %d, want 0 (unchanged mappings)", dl.stun.refreshCount.Load())
+	}
+	// Two 80ms probes in parallel take ~80ms; serial would take >=160ms.
+	if elapsed >= 150*time.Millisecond {
+		t.Fatalf("keepaliveStun(v4+v6) took %v, want <150ms (probed concurrently)", elapsed)
+	}
+}

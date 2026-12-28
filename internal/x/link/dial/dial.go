@@ -116,6 +116,12 @@ const (
 	// unreachable STUN server never delays the LAN race for long: the caller
 	// punches with whatever mapping (if any) it has by then.
 	stunGatherTimeout = 700 * time.Millisecond
+	// stunPunchWait caps how long learnPeerOpts waits on STUN before sending
+	// PunchReq and allowing Relay-First Track A to proceed, so a UDP/3478-
+	// blocked network never stalls cold dials for the full stunGatherTimeout.
+	// Normal STUN answers in 20–150ms (well within this budget); when exceeded,
+	// gatherStunClass finishes in the background to populate natCache.
+	stunPunchWait = 250 * time.Millisecond
 	// v6StunGrace caps how much longer IPv6 STUN may run after IPv4 STUN
 	// finishes on the caller connect path, so a blackholed IPv6 path never
 	// stalls IPv4 dials.

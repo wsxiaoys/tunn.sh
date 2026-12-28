@@ -1050,19 +1050,24 @@ func TestLearnPeerOptsCancelsStunOnEarlyReturn(t *testing.T) {
 	}
 }
 
-// TestNATCacheDoesNotPoisonBlockedOnStunTimeout verifies that a transient
-// stun.NATStunTimeout does NOT write natCacheBlocked (which would lock out
-// IPv4 STUN for 60s), preserves any existing non-blocked cache entry, and only
-// an explicit stun.NATUDPBlocked writes natCacheBlocked.
+// TestNATCacheDoesNotPoisonBlockedOnStunTimeout verifies that stun.NATStunTimeout
+// caches natCacheStunTimeout with its short TTL (never natCacheBlocked, which
+// would disable AllowBlindWAN for 60s), preserves any existing positive entry
+// (e.g. cone), and only an explicit stun.NATUDPBlocked writes natCacheBlocked.
 func TestNATCacheDoesNotPoisonBlockedOnStunTimeout(t *testing.T) {
 	t.Parallel()
 	path := newMemCacheStore()
 	cache := &natCache{store: path}
 
-	// Cold cache: NATStunTimeout must not populate natCacheBlocked.
+	// Cold cache: NATStunTimeout caches natCacheStunTimeout (short TTL), not natCacheBlocked.
 	cacheClass(cache, "cold", stun.NATStunTimeout, false, natCacheEntry{})
-	if e, ok := cache.get("cold", time.Now()); ok {
-		t.Fatalf("cold cache after NATStunTimeout = (%+v, true), want miss", e)
+	now := time.Now()
+	e, ok := cache.get("cold", now)
+	if !ok || e.Class != natCacheStunTimeout {
+		t.Fatalf("cold cache after NATStunTimeout = (%+v, %v), want Class=%q", e, ok, natCacheStunTimeout)
+	}
+	if _, ok := cache.get("cold", now.Add(natCacheStunTimeoutTTL)); ok {
+		t.Fatal("natCacheStunTimeout served past natCacheStunTimeoutTTL")
 	}
 
 	// Warm cone cache: NATStunTimeout must preserve the existing cone entry.
@@ -1085,15 +1090,13 @@ func TestNATCacheDoesNotPoisonBlockedOnStunTimeout(t *testing.T) {
 	}
 }
 
-// TestGatherStunRecoversAfterTransientTimeout verifies end-to-end that when an
-// IPv4 STUN gather times out (NATStunTimeout) with TUNN_NAT_CACHE enabled, the
-// next gather on the same network still queries STUN and returns a fresh srflx
-// instead of being locked out by natCacheBlocked for 60s.
+// TestGatherStunRecoversAfterTransientTimeout verifies end-to-end that a
+// NATStunTimeout is cached under natCacheStunTimeout (short 30s TTL, never
+// natCacheBlocked) and recovers cleanly once the short TTL expires or the
+// interface fingerprint changes.
 func TestGatherStunRecoversAfterTransientTimeout(t *testing.T) {
 	path := newMemCacheStore()
 
-	// Start a STUN socket that initially drops all packets (simulating a roam
-	// transient timeout), then starts replying.
 	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatalf("listen udp: %v", err)
@@ -1124,19 +1127,174 @@ func TestGatherStunRecoversAfterTransientTimeout(t *testing.T) {
 
 	addr := pc.LocalAddr().String()
 	r := newCacheRunner(t, path, addr, addr)
+	r.cfg.NetMonitor = staticNetMonitor{fp: "fp-timeout-1"}
 
-	// Gather #1: silent server -> NATStunTimeout, must NOT cache natCacheBlocked.
-	srflx1, sym1 := gatherNow(t, r)
-	if srflx1 != nil || sym1 {
-		t.Fatalf("gather #1 = (%+v, %v), want (nil, false)", srflx1, sym1)
+	// Gather #1: silent server -> NATStunTimeout, cached as natCacheStunTimeout.
+	srflx1, _, class1 := r.gatherStunClass(context.Background())
+	if srflx1 != nil || class1 != stun.NATStunTimeout {
+		t.Fatalf("gather #1 = (%+v, %q), want (nil, %q)", srflx1, class1, stun.NATStunTimeout)
 	}
 
-	// Server comes back online: Gather #2 on the same key must query STUN and
-	// succeed immediately.
+	// Server comes back online: changing interface fingerprint invalidates immediately.
 	respond.Store(true)
+	r.cfg.NetMonitor = staticNetMonitor{fp: "fp-timeout-2"}
 	srflx2, sym2 := gatherNow(t, r)
 	if srflx2 == nil || srflx2.Type != "srflx" || sym2 {
-		t.Fatalf("gather #2 after timeout = (%+v, %v), want fresh srflx (not blocked by natCache)", srflx2, sym2)
+		t.Fatalf("gather #2 after interface change = (%+v, %v), want fresh srflx", srflx2, sym2)
+	}
+
+	// On the original fingerprint, backdating UpdatedAt past natCacheStunTimeoutTTL
+	// (30s, well under natCacheTTL 60s) expires the timeout entry and recovers.
+	origKey := natCacheKeyForLegs("fp-timeout-1", addr, []string{addr})
+	seedNatCache(t, path, map[string]natCacheEntry{
+		origKey: {Class: natCacheStunTimeout, UpdatedAt: time.Now().Add(-(natCacheStunTimeoutTTL + time.Second)).UnixNano()},
+	})
+	r.cfg.NetMonitor = staticNetMonitor{fp: "fp-timeout-1"}
+	srflx3, sym3 := gatherNow(t, r)
+	if srflx3 == nil || srflx3.Type != "srflx" || sym3 {
+		t.Fatalf("gather #3 after short TTL expiry = (%+v, %v), want fresh srflx", srflx3, sym3)
+	}
+}
+
+// TestNATCacheV6FailureCachedShortTTL verifies that when IPv6 STUN is
+// blackholed on a dual-stack host, V6FailedAt is recorded on the natCacheEntry
+// so repeat dials skip IPv6 STUN (avoiding v6StunGrace/v6CacheStunTimeout
+// stalls) until natCacheV6FailTTL expires.
+func TestNATCacheV6FailureCachedShortTTL(t *testing.T) {
+	// Listen on dual-stack/IPv6 loopback to simulate a blackholed IPv6 STUN server.
+	v6Sink, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	t.Cleanup(func() { _ = v6Sink.Close() })
+	var v6Reqs atomic.Int64
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, _, rerr := v6Sink.ReadFromUDP(buf)
+			if rerr != nil {
+				return
+			}
+			if msg, derr := stun.Decode(buf[:n]); derr == nil && msg.Type == stun.BindingRequest {
+				v6Reqs.Add(1)
+			}
+		}
+	}()
+
+	primaryV4 := startMappedStun(t, netip.MustParseAddrPort("203.0.113.10:40000"))
+	secV4 := startMappedStun(t, netip.MustParseAddrPort("198.51.100.10:40000"))
+	store := newMemCacheStore()
+	secV6 := v6Sink.LocalAddr().String()
+	secList := secV4.String() + "," + secV6
+
+	pc, err := net.ListenPacket("udp", ":0")
+	if err != nil {
+		t.Fatalf("listen dual-stack: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &runner{
+		cfg: Config{
+			StunPrimary:   primaryV4.String(),
+			StunSecondary: secList,
+			Cache:         store,
+			NetMonitor:    staticNetMonitor{fp: "fp-v6-fail"},
+		},
+		udpTransport: udpTransport{
+			hasPublicV6: func() bool { return true },
+		},
+	}
+	b := wireUDP(ctx, pc, nil)
+	r.installLocked(b)
+	go r.readNonQUIC(b.ctx, b.tr, b.stunCh, b.genevePC, b.geneveBinder, &r.waiter)
+	t.Cleanup(func() {
+		cancel()
+		r.shutdownUDP()
+	})
+
+	// Gather #1: IPv4 succeeds (split-exit so secondaries stay probed), IPv6
+	// blackhole times out after v6StunGrace -> caches V6FailedAt.
+	s4, s6, _ := r.gatherStunClass(ctx)
+	if s4 == nil || s6 != nil {
+		t.Fatalf("gather #1 = (s4=%+v, s6=%+v), want (non-nil, nil)", s4, s6)
+	}
+	if v6Reqs.Load() == 0 {
+		t.Fatal("gather #1 did not probe IPv6 STUN")
+	}
+	key := natCacheKeyForLegs("fp-v6-fail", primaryV4.String(), []string{secV4.String(), secV6})
+	cache := &natCache{store: store}
+	e, ok := cache.get(key, time.Now())
+	if !ok || !e.v6Failed(time.Now()) {
+		t.Fatalf("natCache after IPv6 failure = (%+v, %v), want active V6FailedAt", e, ok)
+	}
+
+	// Gather #2 within natCacheV6FailTTL: skips IPv6 STUN completely (0 new v6 requests, <v6StunGrace).
+	v6Before := v6Reqs.Load()
+	start := time.Now()
+	s4_2, s6_2, _ := r.gatherStunClass(ctx)
+	elapsed := time.Since(start)
+	if s4_2 == nil || s6_2 != nil {
+		t.Fatalf("gather #2 = (s4=%+v, s6=%+v), want (non-nil, nil)", s4_2, s6_2)
+	}
+	if got := v6Reqs.Load(); got != v6Before {
+		t.Fatalf("gather #2 sent %d IPv6 STUN requests despite cached V6FailedAt, want 0", got-v6Before)
+	}
+	if elapsed >= v6StunGrace {
+		t.Fatalf("gather #2 took %v, want <%v (cached IPv6 failure must skip v6StunGrace)", elapsed, v6StunGrace)
+	}
+
+	// Backdate V6FailedAt past natCacheV6FailTTL (30s): Gather #3 re-probes IPv6 STUN.
+	seedNatCache(t, store, map[string]natCacheEntry{
+		key: {
+			Class:      e.Class,
+			V6FailedAt: time.Now().Add(-(natCacheV6FailTTL + time.Second)).UnixNano(),
+			UpdatedAt:  time.Now().UnixNano(),
+		},
+	})
+	_, _, _ = r.gatherStunClass(ctx)
+	if got := v6Reqs.Load(); got == v6Before {
+		t.Fatal("gather #3 did not re-probe IPv6 STUN after natCacheV6FailTTL expired")
+	}
+
+	// Also verify cached natCacheStunTimeout + V6FailedAt skips BOTH IPv4 and IPv6
+	// (0ms stall), and re-probes IPv6 via detectSTUNV6 once V6FailedAt expires.
+	seedNatCache(t, store, map[string]natCacheEntry{
+		key: {
+			Class:      natCacheStunTimeout,
+			V6FailedAt: time.Now().UnixNano(),
+			UpdatedAt:  time.Now().UnixNano(),
+		},
+	})
+	v6Before = v6Reqs.Load()
+	start = time.Now()
+	s4_3, s6_3, class3 := r.gatherStunClass(ctx)
+	elapsed = time.Since(start)
+	if s4_3 != nil || s6_3 != nil || class3 != stun.NATStunTimeout {
+		t.Fatalf("gather #4 = (%+v, %+v, %q), want (nil, nil, %q)", s4_3, s6_3, class3, stun.NATStunTimeout)
+	}
+	if got := v6Reqs.Load(); got != v6Before {
+		t.Fatalf("gather #4 sent %d IPv6 requests on cached stun_timeout+V6FailedAt, want 0", got-v6Before)
+	}
+	if elapsed > 50*time.Millisecond {
+		t.Fatalf("gather #4 took %v, want <50ms", elapsed)
+	}
+
+	// Expire only V6FailedAt while natCacheStunTimeout stays valid -> re-probes IPv6 and marks V6FailedAt again.
+	seedNatCache(t, store, map[string]natCacheEntry{
+		key: {
+			Class:      natCacheStunTimeout,
+			V6FailedAt: time.Now().Add(-(natCacheV6FailTTL + time.Second)).UnixNano(),
+			UpdatedAt:  time.Now().UnixNano(),
+		},
+	})
+	_, _, class4 := r.gatherStunClass(ctx)
+	if class4 != stun.NATStunTimeout {
+		t.Fatalf("gather #5 class = %q, want %q", class4, stun.NATStunTimeout)
+	}
+	if got := v6Reqs.Load(); got == v6Before {
+		t.Fatal("gather #5 did not re-probe IPv6 STUN after V6FailedAt expired on stun_timeout entry")
+	}
+	if e2, ok := cache.get(key, time.Now()); !ok || !e2.v6Failed(time.Now()) {
+		t.Fatalf("gather #5 did not re-mark V6FailedAt: (%+v, %v)", e2, ok)
 	}
 }
 

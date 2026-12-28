@@ -187,16 +187,15 @@ const stunV6Grace = 150 * time.Millisecond
 // has a local global IPv6 address) and fills NAT, the mapped endpoints, the
 // STUN round-trip, and per-leg diagnostic notes.
 func classify(ctx context.Context, pc net.PacketConn, primary string, secondaries []string, r *Result) {
-	v4Legs, v6s, err := stun.ResolveDual(ctx, primary, secondaries, hasPublicIPv6())
+	res, err := stun.GatherDual(ctx, pc, primary, secondaries, hasPublicIPv6(), stunV6Grace)
 	if err != nil {
-		r.Notes = append(r.Notes, "stun primary: "+err.Error())
-		return
-	}
-	res, err := stun.DetectNATDual(ctx, pc, v4Legs, v6s, stunV6Grace)
-	if err != nil {
-		// Only a canceled/expired context reaches here (a blocked or silent
-		// server is itself a class), so report and leave NAT empty.
-		r.Notes = append(r.Notes, "stun: "+err.Error())
+		if errors.Is(err, stun.ErrResolve) {
+			r.Notes = append(r.Notes, "stun primary: "+err.Error())
+		} else {
+			// Only a canceled/expired context reaches here (a blocked or silent
+			// server is itself a class), so report and leave NAT empty.
+			r.Notes = append(r.Notes, "stun: "+err.Error())
+		}
 		return
 	}
 	r.NAT = res.V4.Class

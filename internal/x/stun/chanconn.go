@@ -34,8 +34,9 @@ type ChanConn struct {
 	ch        <-chan Datagram
 	closed    <-chan struct{}
 
-	mu       sync.Mutex
-	deadline time.Time
+	mu        sync.Mutex
+	deadline  time.Time
+	dlChanged chan struct{}
 }
 
 // NewChanConn returns a PacketConn that reads datagrams from ch and writes them
@@ -43,31 +44,66 @@ type ChanConn struct {
 // or closing closed makes a parked ReadFrom return net.ErrClosed. writeTo,
 // localAddr and ch must not be nil; closed may be nil (then only ch delivers).
 func NewChanConn(writeTo func([]byte, net.Addr) (int, error), localAddr func() net.Addr, ch <-chan Datagram, closed <-chan struct{}) *ChanConn {
-	return &ChanConn{writeTo: writeTo, localAddr: localAddr, ch: ch, closed: closed}
+	return &ChanConn{
+		writeTo:   writeTo,
+		localAddr: localAddr,
+		ch:        ch,
+		closed:    closed,
+		dlChanged: make(chan struct{}),
+	}
 }
 
 // ReadFrom returns the next datagram, blocking until one arrives, the read
 // deadline passes (os.ErrDeadlineExceeded) or the conn's closed channel is
-// closed (net.ErrClosed). A datagram longer than p is truncated, exactly as a
-// datagram socket would.
+// closed (net.ErrClosed). A concurrent SetReadDeadline wakes a parked ReadFrom
+// immediately to re-evaluate the new deadline. A datagram longer than p is
+// truncated, exactly as a datagram socket would.
 func (c *ChanConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	c.mu.Lock()
-	dl := c.deadline
-	c.mu.Unlock()
-	var timeout <-chan time.Time
-	if !dl.IsZero() {
-		t := time.NewTimer(time.Until(dl))
-		defer t.Stop()
-		timeout = t.C
-	}
-	select {
-	case d := <-c.ch:
-		n := copy(p, d.Data)
-		return n, d.Addr, nil
-	case <-timeout:
-		return 0, nil, os.ErrDeadlineExceeded
-	case <-c.closed:
-		return 0, nil, net.ErrClosed
+	for {
+		if c.closed != nil {
+			select {
+			case <-c.closed:
+				return 0, nil, net.ErrClosed
+			default:
+			}
+		}
+
+		c.mu.Lock()
+		dl := c.deadline
+		dlCh := c.dlChanged
+		c.mu.Unlock()
+
+		var timer *time.Timer
+		var timeout <-chan time.Time
+		if !dl.IsZero() {
+			wait := time.Until(dl)
+			if wait <= 0 {
+				return 0, nil, os.ErrDeadlineExceeded
+			}
+			timer = time.NewTimer(wait)
+			timeout = timer.C
+		}
+
+		select {
+		case d := <-c.ch:
+			if timer != nil {
+				timer.Stop()
+			}
+			n := copy(p, d.Data)
+			return n, d.Addr, nil
+		case <-timeout:
+			return 0, nil, os.ErrDeadlineExceeded
+		case <-c.closed:
+			if timer != nil {
+				timer.Stop()
+			}
+			return 0, nil, net.ErrClosed
+		case <-dlCh:
+			if timer != nil {
+				timer.Stop()
+			}
+			continue
+		}
 	}
 }
 
@@ -83,10 +119,15 @@ func (c *ChanConn) LocalAddr() net.Addr { return c.localAddr() }
 // SetDeadline sets the read deadline; the write path never blocks.
 func (c *ChanConn) SetDeadline(t time.Time) error { return c.SetReadDeadline(t) }
 
-// SetReadDeadline arms the deadline ReadFrom honours. A zero time clears it.
+// SetReadDeadline arms the deadline ReadFrom honours and wakes any parked
+// ReadFrom immediately. A zero time clears the deadline.
 func (c *ChanConn) SetReadDeadline(t time.Time) error {
 	c.mu.Lock()
 	c.deadline = t
+	if c.dlChanged != nil {
+		close(c.dlChanged)
+	}
+	c.dlChanged = make(chan struct{})
 	c.mu.Unlock()
 	return nil
 }

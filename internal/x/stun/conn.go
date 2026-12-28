@@ -40,6 +40,11 @@ const (
 	// ReadFrom, so it can observe the stop flag between polls even on a
 	// PacketConn that ignores a past read deadline.
 	readPollInterval = 25 * time.Millisecond
+	// defaultConsensusGrace bounds how long bindLegs waits for remaining slow
+	// legs once a provisional multi-leg verdict exists (e.g. two legs with
+	// different IPs needing a 3rd leg to distinguish split-exit vs cone/symmetric,
+	// or two agreeing secondaries waiting briefly for leg 0).
+	defaultConsensusGrace = 100 * time.Millisecond
 	// defaultServeRate and defaultServeBurst bound the global UDP packet rate
 	// Serve processes (packets per second and burst capacity). A single global
 	// bucket avoids per-IP state that spoofed UDP source addresses could exhaust.
@@ -257,8 +262,17 @@ var (
 
 // client is the timeout/retry policy for outbound Binding exchanges.
 type client struct {
-	timeout time.Duration
-	retries int
+	timeout        time.Duration
+	retries        int
+	consensusGrace time.Duration // 0 uses defaultConsensusGrace
+	res            resolver      // zero value uses defaultResolver
+}
+
+func (c client) grace() time.Duration {
+	if c.consensusGrace > 0 {
+		return c.consensusGrace
+	}
+	return defaultConsensusGrace
 }
 
 // Bind learns the server-reflexive address of pc as seen by server: it sends a
@@ -380,23 +394,38 @@ type bindOutcome struct {
 type stunReader struct {
 	pc     PacketConn
 	routes map[[12]byte]chan []byte
+	dlMu   sync.Mutex
 	stop   atomic.Bool
 	done   chan struct{}
+}
+
+// shutdown stops the reader promptly, waking any deadline-aware PacketConn
+// (including ChanConn and *net.UDPConn) immediately and clearing the deadline
+// before returning so a reused socket is never cut short.
+func (r *stunReader) shutdown() {
+	r.dlMu.Lock()
+	r.stop.Store(true)
+	_ = r.pc.SetReadDeadline(time.Now())
+	r.dlMu.Unlock()
+	<-r.done
+	_ = r.pc.SetReadDeadline(time.Time{})
 }
 
 func (r *stunReader) run() {
 	defer close(r.done)
 	buf := make([]byte, maxDatagram)
 	for {
+		r.dlMu.Lock()
 		if r.stop.Load() {
+			r.dlMu.Unlock()
 			return
 		}
-		// A PacketConn whose ReadFrom is not deadline-driven (the rung-2
-		// demultiplexed view) cannot be woken by a past deadline, so read with
-		// a bounded deadline and re-check stop between polls. A datagram that
-		// lands in the gap is buffered by the socket and read on the next poll,
-		// so no reply is lost — only shutdown waits up to one interval.
-		if err := r.pc.SetReadDeadline(time.Now().Add(readPollInterval)); err != nil {
+		// Keep a bounded poll deadline as a fallback for custom PacketConns
+		// that ignore a past SetReadDeadline; deadline-aware conns (ChanConn,
+		// *net.UDPConn) wake immediately on shutdown().
+		err := r.pc.SetReadDeadline(time.Now().Add(readPollInterval))
+		r.dlMu.Unlock()
+		if err != nil {
 			return
 		}
 		n, _, err := r.pc.ReadFrom(buf)
@@ -486,40 +515,174 @@ type Leg struct {
 }
 
 // LegOutcome is one leg's result. Server is the configured address so a
-// consumer (netcheck notes) needs no index zip. Err is nil when the leg
-// answered.
+// consumer (netcheck notes) needs no index zip. Addr is the resolved UDP
+// address (nil when unresolvable). Err is nil when the leg answered.
 type LegOutcome struct {
 	Server string
+	Addr   *net.UDPAddr
 	Mapped netip.AddrPort // invalid when the leg did not answer
 	RTT    time.Duration
 	Err    error
 }
 
-// bindLegs runs Binding exchanges concurrently over pc for all IPv4 legs (leg 0
-// first) plus an optional IPv6 server. A single reader (stunReader) demultiplexes
-// replies by transaction ID, so all legs are in flight at once and the exchange
-// costs one round trip rather than their sum. When v6Grace > 0 and both IPv4
-// legs and v6Server are probed, any still-pending IPv6 query is bounded to at
-// most v6Grace after all IPv4 legs finish.
-func (c client) bindLegs(ctx context.Context, pc PacketConn, legs []Leg, v6Server *net.UDPAddr, v6Grace time.Duration) ([]LegOutcome, bindOutcome, error) {
-	if len(legs) == 0 && v6Server == nil {
-		return nil, bindOutcome{}, nil
+type v6BindResult struct {
+	outcome bindOutcome
+	server  *net.UDPAddr
+}
+
+type consensusDecision int
+
+const (
+	consensusWait consensusDecision = iota
+	consensusGrace
+	consensusImmediate
+)
+
+func wrapResolveErr(server string, err error) error {
+	if err != nil {
+		return fmt.Errorf("%w %s: %w", ErrResolve, server, err)
 	}
-	if len(legs) == 1 && v6Server == nil {
-		leg := legs[0]
-		if leg.Addr == nil {
-			err := leg.ResolveErr
-			if err == nil {
-				err = ErrNoResponse
-			}
-			return []LegOutcome{{Server: leg.Server, Err: err}}, bindOutcome{}, nil
+	return fmt.Errorf("%w %s", ErrResolve, server)
+}
+
+// evaluateConsensus decides whether the already-collected IPv4 leg outcomes are
+// sufficient to stop waiting on remaining in-flight legs.
+//   - >=2 legs agree on the same unmapped (ip, port) -> NATCone is final; exit
+//     immediately when leg 0 is already done (answered or failed), or arm a
+//     brief grace window when leg 0 is still pending so a healthy primary can
+//     populate Mapped.
+//   - >=2 legs share the same unmapped IP with different ports -> NATSymmetric;
+//     exit immediately when leg 0 already has a same-IP different-port partner
+//     or has already failed, otherwise arm the grace window for pending leg 0.
+//   - >=2 legs answered with distinct IPs (provisional split-exit) -> arm the
+//     brief grace window so a fast 3rd leg can still resolve cone/symmetric vs
+//     split-exit without blocking on a dead 3rd leg.
+func evaluateConsensus(outcomes []LegOutcome, finished, isDup []bool, dedupeByAddr bool) consensusDecision {
+	type ans struct {
+		idx int
+		ap  netip.AddrPort
+	}
+	var answered []ans
+	var seenAddr map[string]struct{}
+	for i, o := range outcomes {
+		if isDup[i] || o.Err != nil || !o.Mapped.IsValid() {
+			continue
 		}
-		mapped, rtt, err := c.bindRTT(ctx, pc, leg.Addr)
-		return []LegOutcome{{Server: leg.Server, Mapped: mapped, RTT: rtt, Err: err}}, bindOutcome{}, nil
+		if dedupeByAddr && o.Addr != nil {
+			if seenAddr == nil {
+				seenAddr = make(map[string]struct{}, len(outcomes))
+			}
+			k := o.Addr.String()
+			if _, dup := seenAddr[k]; dup {
+				continue
+			}
+			seenAddr[k] = struct{}{}
+		}
+		answered = append(answered, ans{idx: i, ap: unmapAP(o.Mapped)})
+	}
+	if len(answered) < 2 {
+		return consensusWait
+	}
+
+	leg0Pending := len(outcomes) > 0 && !finished[0]
+
+	// Check NATCone: >=2 identical (ip, port).
+	apCounts := make(map[netip.AddrPort]int, len(answered))
+	for _, a := range answered {
+		apCounts[a.ap]++
+		if apCounts[a.ap] >= 2 {
+			if leg0Pending {
+				return consensusGrace
+			}
+			return consensusImmediate
+		}
+	}
+
+	// Check NATSymmetric: >=2 on same IP with different ports.
+	ipCounts := make(map[netip.Addr]int, len(answered))
+	var leg0IP netip.Addr
+	leg0Answered := false
+	for _, a := range answered {
+		ipCounts[a.ap.Addr()]++
+		if a.idx == 0 {
+			leg0IP = a.ap.Addr()
+			leg0Answered = true
+		}
+	}
+	for ip, cnt := range ipCounts {
+		if cnt >= 2 {
+			if leg0Pending {
+				return consensusGrace
+			}
+			if !leg0Answered || ip == leg0IP {
+				return consensusImmediate
+			}
+			return consensusGrace
+		}
+	}
+
+	// >=2 distinct IPs (provisional split-exit): brief grace lets a fast 3rd
+	// leg break the tie without stalling on a dead/hung leg.
+	return consensusGrace
+}
+
+// bindLegs runs per-leg streaming Resolve + Binding exchanges concurrently over
+// pc for all IPv4 legs (leg 0 first) plus an optional IPv6 server (pre-resolved
+// via v6Server, or resolved concurrently from v6Hosts when v6Server is nil).
+//
+// Any IPv4 leg with Addr == nil && ResolveErr == nil && Server != "" resolves
+// its own UDP address inside its goroutine and immediately proceeds to bind
+// without waiting on other legs' DNS lookups. Once NAT classification consensus
+// is reached (evaluateConsensus), remaining slow/hung legs are canceled via a
+// child context without blocking on any hung DNS lookup. When v6Grace > 0 and
+// both IPv4 and IPv6 are probed, any still-pending IPv6 query is bounded to at
+// most v6Grace after IPv4 settles.
+func (c client) bindLegs(ctx context.Context, pc PacketConn, legs []Leg, v6Server *net.UDPAddr, v6Hosts []string, v6Grace time.Duration, dedupeByAddr bool) ([]LegOutcome, v6BindResult, error) {
+	wantV6 := v6Server != nil || len(v6Hosts) > 0
+	if len(legs) == 0 && !wantV6 {
+		return nil, v6BindResult{}, nil
+	}
+
+	needsV4Resolve := false
+	for _, leg := range legs {
+		if leg.Addr == nil && leg.ResolveErr == nil && leg.Server != "" {
+			needsV4Resolve = true
+			break
+		}
+	}
+	var nat64 netiface.NAT64Prefix
+	if needsV4Resolve {
+		nat64, _ = netiface.NAT64(ctx)
+		if err := ctx.Err(); err != nil {
+			return nil, v6BindResult{}, err
+		}
+	}
+
+	if len(legs) == 1 && !wantV6 {
+		leg := legs[0]
+		if leg.ResolveErr != nil {
+			return []LegOutcome{{Server: leg.Server, Err: leg.ResolveErr}}, v6BindResult{}, nil
+		}
+		addr := leg.Addr
+		if addr == nil {
+			if leg.Server == "" {
+				return []LegOutcome{{Server: leg.Server, Err: ErrNoResponse}}, v6BindResult{}, nil
+			}
+			var err error
+			addr, err = c.res.resolveV4Leg(ctx, leg.Server, nat64)
+			if err != nil {
+				if ctx.Err() != nil {
+					return []LegOutcome{{Server: leg.Server, Err: ctx.Err()}}, v6BindResult{}, nil
+				}
+				return []LegOutcome{{Server: leg.Server, Err: wrapResolveErr(leg.Server, err)}}, v6BindResult{}, nil
+			}
+		}
+		mapped, rtt, err := c.bindRTT(ctx, pc, addr)
+		return []LegOutcome{{Server: leg.Server, Addr: addr, Mapped: mapped, RTT: rtt, Err: err}}, v6BindResult{}, nil
 	}
 	if len(legs) == 0 && v6Server != nil {
 		mapped, rtt, err := c.bindRTT(ctx, pc, v6Server)
-		return nil, bindOutcome{mapped: mapped, rtt: rtt, err: err}, nil
+		return nil, v6BindResult{outcome: bindOutcome{mapped: mapped, rtt: rtt, err: err}, server: v6Server}, nil
 	}
 
 	type legRoute struct {
@@ -528,37 +691,63 @@ func (c client) bindLegs(ctx context.Context, pc PacketConn, legs []Leg, v6Serve
 		active  bool
 	}
 	outcomes := make([]LegOutcome, len(legs))
+	finished := make([]bool, len(legs))
+	resolved := make([]bool, len(legs))
+	isDup := make([]bool, len(legs))
 	legRoutes := make([]legRoute, len(legs))
 	routes := make(map[[12]byte]chan []byte, len(legs)+1)
 
+	var (
+		seenMu    sync.Mutex
+		seenAddrs = make(map[string]int, len(legs))
+	)
+	useDedup := dedupeByAddr || needsV4Resolve
+
+	pending := 0
 	for i, leg := range legs {
 		outcomes[i].Server = leg.Server
-		if leg.Addr == nil {
-			if leg.ResolveErr != nil {
-				outcomes[i].Err = leg.ResolveErr
-			} else {
-				outcomes[i].Err = ErrNoResponse
-			}
+		outcomes[i].Addr = leg.Addr
+		if leg.ResolveErr != nil {
+			outcomes[i].Err = leg.ResolveErr
+			finished[i] = true
 			continue
+		}
+		if leg.Addr == nil && leg.Server == "" {
+			outcomes[i].Err = ErrNoResponse
+			finished[i] = true
+			continue
+		}
+		if leg.Addr != nil {
+			resolved[i] = true
+			if useDedup {
+				k := leg.Addr.String()
+				if _, dup := seenAddrs[k]; dup {
+					isDup[i] = true
+					finished[i] = true
+					continue
+				}
+				seenAddrs[k] = i
+			}
 		}
 		tx, err := NewTransactionID()
 		if err != nil {
-			return nil, bindOutcome{}, err
+			return nil, v6BindResult{}, err
 		}
 		ch := make(chan []byte, 1)
 		routes[tx] = ch
 		legRoutes[i] = legRoute{txID: tx, replies: ch, active: true}
+		pending++
 	}
 
 	var (
 		v6tx      [12]byte
 		v6replies chan []byte
 	)
-	if v6Server != nil {
+	if wantV6 {
 		var err error
 		v6tx, err = NewTransactionID()
 		if err != nil {
-			return nil, bindOutcome{}, err
+			return nil, v6BindResult{}, err
 		}
 		v6replies = make(chan []byte, 1)
 		routes[v6tx] = v6replies
@@ -571,63 +760,286 @@ func (c client) bindLegs(ctx context.Context, pc PacketConn, legs []Leg, v6Serve
 	}
 	go rd.run()
 
-	var v4WG sync.WaitGroup
+	type legEvent struct {
+		idx      int
+		addr     *net.UDPAddr
+		resolved bool
+		dup      bool
+		mapped   netip.AddrPort
+		rtt      time.Duration
+		err      error
+	}
+
+	v4Ctx, v4Cancel := context.WithCancel(ctx)
+	var (
+		v4StopMu  sync.Mutex
+		v4Stopped bool
+		v4BindWG  sync.WaitGroup
+	)
+	stopV4 := func() {
+		v4StopMu.Lock()
+		if !v4Stopped {
+			v4Stopped = true
+			v4Cancel()
+		}
+		v4StopMu.Unlock()
+		v4BindWG.Wait()
+	}
+	defer stopV4()
+
+	legCh := make(chan legEvent, len(legs))
 	for i, leg := range legs {
 		if !legRoutes[i].active {
 			continue
 		}
-		v4WG.Add(1)
-		go func(idx int, addr *net.UDPAddr, lr legRoute) {
-			defer v4WG.Done()
-			res := c.bindOne(ctx, pc, addr, lr.txID, lr.replies)
-			outcomes[idx].Mapped = res.mapped
-			outcomes[idx].RTT = res.rtt
-			outcomes[idx].Err = res.err
-		}(i, leg.Addr, legRoutes[i])
+		go func(idx int, lg Leg, lr legRoute) {
+			addr := lg.Addr
+			if addr == nil {
+				var rerr error
+				addr, rerr = c.res.resolveV4Leg(v4Ctx, lg.Server, nat64)
+				if rerr != nil {
+					legCh <- legEvent{idx: idx, err: wrapResolveErr(lg.Server, rerr)}
+					return
+				}
+				if useDedup {
+					k := addr.String()
+					seenMu.Lock()
+					if prev, dup := seenAddrs[k]; dup && prev < idx {
+						seenMu.Unlock()
+						legCh <- legEvent{idx: idx, addr: addr, resolved: true, dup: true}
+						return
+					}
+					seenAddrs[k] = idx
+					seenMu.Unlock()
+				}
+			}
+			v4StopMu.Lock()
+			if v4Stopped || v4Ctx.Err() != nil {
+				v4StopMu.Unlock()
+				legCh <- legEvent{idx: idx, addr: addr, resolved: true, err: v4Ctx.Err()}
+				return
+			}
+			v4BindWG.Add(1)
+			v4StopMu.Unlock()
+
+			res := c.bindOne(v4Ctx, pc, addr, lr.txID, lr.replies)
+			v4BindWG.Done()
+			legCh <- legEvent{
+				idx:      idx,
+				addr:     addr,
+				resolved: true,
+				mapped:   res.mapped,
+				rtt:      res.rtt,
+				err:      res.err,
+			}
+		}(i, leg, legRoutes[i])
 	}
 
 	var (
-		v6Res    bindOutcome
-		v6Ch     chan bindOutcome
-		v6Cancel context.CancelFunc
+		v6Res     v6BindResult
+		v6Ch      chan v6BindResult
+		v6StopMu  sync.Mutex
+		v6Stopped bool
+		v6BindWG  sync.WaitGroup
+		v6Cancel  context.CancelFunc
 	)
-	if v6Server != nil {
+	stopV6 := func() {
+		v6StopMu.Lock()
+		if !v6Stopped {
+			v6Stopped = true
+			if v6Cancel != nil {
+				v6Cancel()
+			}
+		}
+		v6StopMu.Unlock()
+		v6BindWG.Wait()
+	}
+	defer stopV6()
+
+	if wantV6 {
 		var v6Ctx context.Context
 		v6Ctx, v6Cancel = context.WithCancel(ctx)
 		defer v6Cancel()
-		v6Ch = make(chan bindOutcome, 1)
+		v6Ch = make(chan v6BindResult, 1)
 		go func() {
-			v6Ch <- c.bindOne(v6Ctx, pc, v6Server, v6tx, v6replies)
+			addr := v6Server
+			if addr == nil {
+				var primary string
+				var secs []string
+				if len(v6Hosts) > 0 {
+					primary = v6Hosts[0]
+					secs = v6Hosts[1:]
+				}
+				addr = c.res.resolveV6(v6Ctx, primary, secs)
+				if addr == nil {
+					v6Ch <- v6BindResult{}
+					return
+				}
+			}
+			v6StopMu.Lock()
+			if v6Stopped || v6Ctx.Err() != nil {
+				v6StopMu.Unlock()
+				v6Ch <- v6BindResult{outcome: bindOutcome{err: v6Ctx.Err()}, server: addr}
+				return
+			}
+			v6BindWG.Add(1)
+			v6StopMu.Unlock()
+
+			res := c.bindOne(v6Ctx, pc, addr, v6tx, v6replies)
+			v6BindWG.Done()
+			v6Ch <- v6BindResult{outcome: res, server: addr}
 		}()
 	}
 
-	v4WG.Wait()
+	applyEvent := func(ev legEvent) {
+		if finished[ev.idx] {
+			return
+		}
+		finished[ev.idx] = true
+		if ev.resolved {
+			resolved[ev.idx] = true
+		}
+		if ev.dup {
+			isDup[ev.idx] = true
+			return
+		}
+		if ev.addr != nil {
+			outcomes[ev.idx].Addr = ev.addr
+		}
+		outcomes[ev.idx].Mapped = ev.mapped
+		outcomes[ev.idx].RTT = ev.rtt
+		outcomes[ev.idx].Err = ev.err
+	}
 
-	if v6Server != nil {
-		if v6Grace > 0 {
-			timer := time.NewTimer(v6Grace)
-			select {
-			case v6Res = <-v6Ch:
-				timer.Stop()
-			case <-timer.C:
-				v6Cancel()
-				v6Res = <-v6Ch
-			case <-ctx.Done():
-				timer.Stop()
-				v6Cancel()
-				v6Res = <-v6Ch
+	var graceTimer *time.Timer
+	var graceC <-chan time.Time
+	defer func() {
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
+	}()
+
+	for pending > 0 {
+		select {
+		case ev := <-legCh:
+			pending--
+			applyEvent(ev)
+			if pending == 0 {
+				break
 			}
-		} else {
-			v6Res = <-v6Ch
+			switch evaluateConsensus(outcomes, finished, isDup, useDedup) {
+			case consensusImmediate:
+				pending = 0
+			case consensusGrace:
+				if graceTimer == nil {
+					graceTimer = time.NewTimer(c.grace())
+					graceC = graceTimer.C
+				}
+			}
+		case <-graceC:
+			pending = 0
+		case <-ctx.Done():
+			pending = 0
+		}
+	}
+	if graceTimer != nil {
+		graceTimer.Stop()
+	}
+
+	// Cancel any remaining slow/hung IPv4 legs and wait for active bindOne calls
+	// (which exit immediately on v4Cancel) without blocking on hung DNS lookups.
+	stopV4()
+	for {
+		select {
+		case ev := <-legCh:
+			applyEvent(ev)
+		default:
+			goto drainedV4
+		}
+	}
+drainedV4:
+	for i := range outcomes {
+		if isDup[i] {
+			continue
+		}
+		if !finished[i] {
+			if ctx.Err() != nil {
+				outcomes[i].Err = ctx.Err()
+			} else if resolved[i] {
+				outcomes[i].Err = ErrNoResponse
+			} else {
+				outcomes[i].Err = wrapResolveErr(legs[i].Server, context.Canceled)
+			}
+		} else if ctx.Err() == nil && resolved[i] && errors.Is(outcomes[i].Err, context.Canceled) {
+			// Canceled by consensus early exit, not parent cancellation.
+			outcomes[i].Err = ErrNoResponse
 		}
 	}
 
-	// Stop the reader: it observes stop between its bounded read-deadline polls,
-	// then the deadline is cleared so a later read (QUIC after the punch) is not
-	// cut short.
-	rd.stop.Store(true)
-	<-rd.done
-	_ = pc.SetReadDeadline(time.Time{})
+	if wantV6 {
+		select {
+		case v6Res = <-v6Ch:
+		default:
+			if ctx.Err() != nil {
+				stopV6()
+				select {
+				case v6Res = <-v6Ch:
+				default:
+				}
+			} else if v6Grace > 0 && len(legs) > 0 {
+				timer := time.NewTimer(v6Grace)
+				select {
+				case v6Res = <-v6Ch:
+					timer.Stop()
+				case <-timer.C:
+					stopV6()
+					select {
+					case v6Res = <-v6Ch:
+					default:
+					}
+				case <-ctx.Done():
+					timer.Stop()
+					stopV6()
+					select {
+					case v6Res = <-v6Ch:
+					default:
+					}
+				}
+			} else {
+				select {
+				case v6Res = <-v6Ch:
+				case <-ctx.Done():
+					stopV6()
+					select {
+					case v6Res = <-v6Ch:
+					default:
+					}
+				}
+			}
+		}
+		stopV6()
+	}
+
+	rd.shutdown()
+
+	if useDedup {
+		seenFinal := make(map[string]struct{}, len(outcomes))
+		filtered := outcomes[:0]
+		for i, o := range outcomes {
+			if isDup[i] {
+				continue
+			}
+			if o.Addr != nil {
+				k := o.Addr.String()
+				if _, dup := seenFinal[k]; dup {
+					continue
+				}
+				seenFinal[k] = struct{}{}
+			}
+			filtered = append(filtered, o)
+		}
+		outcomes = filtered
+	}
 
 	return outcomes, v6Res, nil
 }
@@ -876,7 +1288,7 @@ func (c client) detectNAT(ctx context.Context, pc PacketConn, legs []Leg) (NATRe
 	if len(legs) == 0 {
 		return NATResult{}, nil
 	}
-	outcomes, _, err := c.bindLegs(ctx, pc, legs, nil, 0)
+	outcomes, _, err := c.bindLegs(ctx, pc, legs, nil, nil, 0, false)
 	if err != nil {
 		return NATResult{}, err
 	}
@@ -1032,8 +1444,8 @@ func (r resolver) resolveV4Leg(ctx context.Context, server string, nat64 netifac
 	return r.lookup(ctx, "udp4", server)
 }
 
-// ResolveV6 resolves an IPv6 ("udp6") STUN server address from primary,
-// falling back to secondaries in order when primary has no AAAA record.
+// ResolveV6 resolves an IPv6 ("udp6") STUN server address from primary and
+// secondaries concurrently, returning the first valid IPv6 address.
 // Returns nil when ctx is cancelled or none resolves to an IPv6 address.
 func ResolveV6(ctx context.Context, primary string, secondaries []string) *net.UDPAddr {
 	return defaultResolver.resolveV6(ctx, primary, secondaries)
@@ -1043,41 +1455,56 @@ func (r resolver) resolveV6(ctx context.Context, primary string, secondaries []s
 	if ctx.Err() != nil {
 		return nil
 	}
-	resCh := make(chan *net.UDPAddr, 1)
-	go func() {
-		if a, err := r.lookup(ctx, "udp6", primary); err == nil && a != nil {
-			resCh <- a
-			return
+	cands := make([]string, 0, 1+len(secondaries))
+	if primary != "" && primary != "off" {
+		cands = append(cands, primary)
+	}
+	for _, s := range secondaries {
+		if s == "" || s == "off" {
+			continue
 		}
-		for _, s := range secondaries {
-			if ctx.Err() != nil {
-				resCh <- nil
-				return
-			}
-			if s == "" || s == "off" {
-				continue
-			}
-			if a, err := r.lookup(ctx, "udp6", s); err == nil && a != nil {
+		cands = append(cands, s)
+	}
+	if len(cands) == 0 {
+		return nil
+	}
+
+	v6Ctx, v6Cancel := context.WithCancel(ctx)
+	defer v6Cancel()
+
+	resCh := make(chan *net.UDPAddr, len(cands))
+	for _, host := range cands {
+		go func(h string) {
+			a, err := r.lookup(v6Ctx, "udp6", h)
+			if err == nil && a != nil {
 				resCh <- a
 				return
 			}
-		}
-		resCh <- nil
-	}()
-	select {
-	case a := <-resCh:
-		return a
-	case <-ctx.Done():
-		return nil
+			resCh <- nil
+		}(host)
 	}
+
+	for range len(cands) {
+		select {
+		case a := <-resCh:
+			if a != nil {
+				return a
+			}
+		case <-ctx.Done():
+			return nil
+		}
+	}
+	return nil
 }
 
 // ResolveDual resolves the ordered IPv4 legs (leg 0 = primary) and the optional
 // IPv6 server concurrently. Secondaries that fail to resolve to IPv4 are
 // retained in order with a nil Addr and ResolveErr wrapping ErrResolve so
-// callers (e.g. netcheck) can report them; secondaries that duplicate an
-// earlier resolved leg's address are dropped. Returns an error when ctx is
-// cancelled or when neither the primary nor the v6 server resolves.
+// callers (e.g. netcheck) can report them; resolved secondaries are preserved
+// even when leg 0 fails DNS so EffectiveMapped() secondary consensus can work;
+// secondaries that duplicate an earlier resolved leg's address are dropped.
+// Returns an error when ctx is cancelled or when no IPv4 leg and no IPv6 server
+// resolves.
 func ResolveDual(ctx context.Context, primary string, secondaries []string, wantV6 bool) ([]Leg, *net.UDPAddr, error) {
 	return defaultResolver.resolveDual(ctx, primary, secondaries, wantV6)
 }
@@ -1130,30 +1557,37 @@ func (r resolver) resolveDual(ctx context.Context, primary string, secondaries [
 	case <-ctx.Done():
 		return nil, nil, ctx.Err()
 	}
-	if v4Primary == nil && v6Server == nil {
+
+	anyV4 := v4Primary != nil
+	for _, a := range secAddrs {
+		if a != nil {
+			anyV4 = true
+			break
+		}
+	}
+	if !anyV4 && v6Server == nil {
 		if err4 != nil {
 			return nil, nil, err4
 		}
 		return nil, nil, fmt.Errorf("stun: failed to resolve %q", primary)
 	}
 	var v4 []Leg
-	if v4Primary != nil {
-		seen := map[string]struct{}{v4Primary.String(): {}}
+	if anyV4 {
+		seen := make(map[string]struct{}, 1+len(secondaries))
 		v4 = make([]Leg, 0, 1+len(secondaries))
-		v4 = append(v4, Leg{Server: primary, Addr: v4Primary})
+		if v4Primary != nil {
+			seen[v4Primary.String()] = struct{}{}
+			v4 = append(v4, Leg{Server: primary, Addr: v4Primary})
+		} else {
+			v4 = append(v4, Leg{Server: primary, ResolveErr: wrapResolveErr(primary, err4)})
+		}
 		for i, s := range secondaries {
 			if s == "" || s == "off" {
 				continue
 			}
 			addr := secAddrs[i]
 			if addr == nil {
-				rerr := secErrs[i]
-				if rerr != nil {
-					rerr = fmt.Errorf("%w %s: %w", ErrResolve, s, rerr)
-				} else {
-					rerr = fmt.Errorf("%w %s", ErrResolve, s)
-				}
-				v4 = append(v4, Leg{Server: s, ResolveErr: rerr})
+				v4 = append(v4, Leg{Server: s, ResolveErr: wrapResolveErr(s, secErrs[i])})
 				continue
 			}
 			key := addr.String()
@@ -1167,19 +1601,24 @@ func (r resolver) resolveDual(ctx context.Context, primary string, secondaries [
 	return v4, v6Server, nil
 }
 
-// DualNATResult is the outcome of DetectNATDual: the IPv4 NAT classification
-// and mapping (V4), plus the IPv6 server-reflexive mapping and RTT (V6, V6RTT)
-// when an IPv6 STUN server was queried and answered.
+// DualNATResult is the outcome of DetectNATDual / GatherDual: the IPv4 NAT
+// classification and mapping (V4), plus the IPv6 server-reflexive mapping,
+// RTT, and resolved server address (V6, V6RTT, V6Server) when an IPv6 STUN
+// server was queried and answered.
 type DualNATResult struct {
-	V4    NATResult
-	V6    netip.AddrPort
-	V6RTT time.Duration
+	V4       NATResult
+	V6       netip.AddrPort
+	V6RTT    time.Duration
+	V6Server *net.UDPAddr
 }
 
 // DetectNATDual runs IPv4 multi-leg STUN (v4) and optional IPv6 STUN (v6Server)
 // concurrently over the same dual-stack socket pc using a single
 // TransactionID-demultiplexed stunReader. IPv6 is not a vote leg: it only fills
-// V6/V6RTT.
+// V6/V6RTT. Any IPv4 leg with Addr == nil && ResolveErr == nil && Server != ""
+// is resolved independently inside its leg goroutine so a slow/hung DNS lookup
+// never blocks UDP probes on other legs. Once NAT classification consensus is
+// reached, remaining slow legs are canceled promptly.
 //
 // When v6Server is nil, it behaves identically to DetectNAT for IPv4 only.
 // When v4 is empty and v6Server is non-nil, it runs IPv6 STUN only.
@@ -1206,18 +1645,111 @@ func (c client) detectNATDual(ctx context.Context, pc PacketConn, v4 []Leg, v6Se
 			}
 			return DualNATResult{}, nil
 		}
-		return DualNATResult{V6: mapped, V6RTT: rtt}, nil
+		return DualNATResult{V6: mapped, V6RTT: rtt, V6Server: v6Server}, nil
 	}
 
-	outcomes, v6Res, err := c.bindLegs(ctx, pc, v4, v6Server, v6Grace)
+	outcomes, v6Res, err := c.bindLegs(ctx, pc, v4, v6Server, nil, v6Grace, false)
 	if err != nil {
 		return DualNATResult{}, err
 	}
 	var out DualNATResult
-	if v6Res.err == nil && v6Res.mapped.IsValid() {
-		out.V6 = v6Res.mapped
-		out.V6RTT = v6Res.rtt
+	if v6Res.outcome.err == nil && v6Res.outcome.mapped.IsValid() {
+		out.V6 = v6Res.outcome.mapped
+		out.V6RTT = v6Res.outcome.rtt
+		out.V6Server = v6Res.server
 	}
+	v4Res, err := summarizeOutcomes(outcomes, out.V6.IsValid())
+	if err != nil {
+		return DualNATResult{}, err
+	}
+	out.V4 = v4Res
+	return out, nil
+}
+
+// GatherDual pipelines per-leg DNS resolution and STUN Binding exchanges for
+// primary, secondaries, and optional IPv6 (wantV6) concurrently over pc,
+// short-circuiting as soon as IPv4 NAT consensus is reached (with v6Grace
+// bounding any remaining IPv6 wait). Unlike ResolveDual + DetectNATDual, a
+// slow or hung DNS lookup on one leg never delays UDP probes on already-resolved
+// legs, and resolved secondaries are preserved even if primary fails DNS so
+// EffectiveMapped() secondary consensus works.
+//
+// Returns an error wrapping ErrResolve if no IPv4 leg resolves and no IPv6
+// server resolves, or ctx.Err() if the context is canceled/expired with no
+// answer.
+func GatherDual(ctx context.Context, pc PacketConn, primary string, secondaries []string, wantV6 bool, v6Grace time.Duration) (DualNATResult, error) {
+	return defaultClient.gatherDual(ctx, pc, primary, secondaries, wantV6, v6Grace)
+}
+
+func (c client) gatherDual(ctx context.Context, pc PacketConn, primary string, secondaries []string, wantV6 bool, v6Grace time.Duration) (DualNATResult, error) {
+	if err := ctx.Err(); err != nil {
+		return DualNATResult{}, err
+	}
+	if primary == "" || primary == "off" {
+		return DualNATResult{}, wrapResolveErr(primary, nil)
+	}
+
+	legs := make([]Leg, 0, 1+len(secondaries))
+	seenRaw := map[string]struct{}{primary: {}}
+	legs = append(legs, Leg{Server: primary})
+	for _, s := range secondaries {
+		if s == "" || s == "off" {
+			continue
+		}
+		if _, dup := seenRaw[s]; dup {
+			continue
+		}
+		seenRaw[s] = struct{}{}
+		legs = append(legs, Leg{Server: s})
+	}
+
+	var v6Hosts []string
+	if wantV6 {
+		v6Hosts = make([]string, 0, len(legs))
+		for _, l := range legs {
+			v6Hosts = append(v6Hosts, l.Server)
+		}
+	}
+
+	outcomes, v6Res, err := c.bindLegs(ctx, pc, legs, nil, v6Hosts, v6Grace, true)
+	if err != nil {
+		return DualNATResult{}, err
+	}
+
+	var out DualNATResult
+	if v6Res.outcome.err == nil && v6Res.outcome.mapped.IsValid() {
+		out.V6 = v6Res.outcome.mapped
+		out.V6RTT = v6Res.outcome.rtt
+		out.V6Server = v6Res.server
+	}
+
+	anyV4Resolved := false
+	var firstResolveErr error
+	for _, o := range outcomes {
+		if o.Addr != nil {
+			anyV4Resolved = true
+			break
+		}
+		if firstResolveErr == nil && errors.Is(o.Err, ErrResolve) {
+			firstResolveErr = o.Err
+		}
+	}
+	if !anyV4Resolved {
+		if ctx.Err() != nil {
+			if out.V6.IsValid() && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return out, nil
+			}
+			return DualNATResult{}, ctx.Err()
+		}
+		if v6Res.server != nil {
+			return out, nil
+		}
+		if firstResolveErr != nil {
+			return DualNATResult{}, firstResolveErr
+		}
+		return DualNATResult{}, wrapResolveErr(primary, nil)
+	}
+
 	v4Res, err := summarizeOutcomes(outcomes, out.V6.IsValid())
 	if err != nil {
 		return DualNATResult{}, err

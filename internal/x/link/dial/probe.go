@@ -172,15 +172,27 @@ func (p *Prober) GatherNAT(ctx context.Context) (string, *link.Candidate, *link.
 		key = natCacheKeyForLegs(p.natFingerprint(), primary, secondaries)
 		cached, hit = cache.get(key, time.Now())
 	}
-	dual, srflx, srflx6, err := p.udp.detectSTUNDual(ctx, primary, secondaries, stunGatherTimeout, v6StunGrace)
+	wantV6 := p.udp.hasRoutedPublicIPv6()
+	dual, srflx, srflx6, err := p.udp.detectSTUNDualWithV6(ctx, primary, secondaries, wantV6, stunGatherTimeout, v6StunGrace)
 	if err != nil {
-		if errors.Is(err, errStunResolve) {
+		if errors.Is(err, errStunResolve) || ctx.Err() != nil {
 			return stun.NATUnknown, nil, nil
+		}
+		if cache != nil && errors.Is(err, context.DeadlineExceeded) {
+			var v6FailedAt int64
+			if wantV6 {
+				v6FailedAt = time.Now().UnixNano()
+			}
+			cacheClassWithV6(cache, key, stun.NATStunTimeout, hit, cached, v6FailedAt)
 		}
 		return stun.NATStunTimeout, nil, nil
 	}
 	if cache != nil && canCacheNATClass(dual.V4) {
-		cacheClass(cache, key, dual.V4.Class, hit, cached)
+		var v6FailedAt int64
+		if wantV6 && srflx6 == nil {
+			v6FailedAt = time.Now().UnixNano()
+		}
+		cacheClassWithV6(cache, key, dual.V4.Class, hit, cached, v6FailedAt)
 	}
 	class := dual.V4.Class
 	if class == "" {
