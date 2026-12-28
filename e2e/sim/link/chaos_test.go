@@ -5,66 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
-	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"tunn.sh/e2e/sim/simutil"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/testing/natlab"
 )
-
-func parseChaosConfig(t *testing.T) (seeds []int64, steps int) {
-	t.Helper()
-	seeds = []int64{2001, 2002, 2003}
-	steps = 15
-
-	if raw := strings.TrimSpace(os.Getenv("LINKSIM_SEED")); raw != "" {
-		v, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil {
-			t.Fatalf("invalid LINKSIM_SEED %q: %v", raw, err)
-		}
-		seeds = []int64{v}
-	} else if raw := strings.TrimSpace(os.Getenv("LINKSIM_SEEDS")); raw != "" {
-		if strings.Contains(raw, ",") {
-			var parsed []int64
-			for _, part := range strings.Split(raw, ",") {
-				part = strings.TrimSpace(part)
-				if part == "" {
-					continue
-				}
-				v, err := strconv.ParseInt(part, 10, 64)
-				if err != nil {
-					t.Fatalf("invalid LINKSIM_SEEDS entry %q: %v", part, err)
-				}
-				parsed = append(parsed, v)
-			}
-			if len(parsed) > 0 {
-				seeds = parsed
-			}
-		} else {
-			n, err := strconv.Atoi(raw)
-			if err != nil || n <= 0 {
-				t.Fatalf("invalid LINKSIM_SEEDS count %q: %v", raw, err)
-			}
-			seeds = make([]int64, n)
-			for i := 0; i < n; i++ {
-				seeds[i] = int64(2001 + i)
-			}
-		}
-	}
-
-	if raw := strings.TrimSpace(os.Getenv("LINKSIM_STEPS")); raw != "" {
-		n, err := strconv.Atoi(raw)
-		if err != nil || n <= 0 {
-			t.Fatalf("invalid LINKSIM_STEPS %q: %v", raw, err)
-		}
-		steps = n
-	}
-	return seeds, steps
-}
 
 // TestLinkSimChaos runs seeded randomized fault-injection screening across the
 // full dial.Dial + listener.Listener + Geneve peer-relay + central relay +
@@ -73,7 +22,7 @@ func parseChaosConfig(t *testing.T) (seeds []int64, steps int) {
 // Default in CI: 3 fixed seeds x 15 steps.
 // Local soak: LINKSIM_SEEDS=30 LINKSIM_STEPS=20 go test -race -count=1 ./e2e/sim/link -run TestLinkSimChaos
 func TestLinkSimChaos(t *testing.T) {
-	seeds, steps := parseChaosConfig(t)
+	seeds, steps := simutil.ParseChaosConfig(t, "LINKSIM", []int64{2001, 2002, 2003}, 15)
 	for _, seed := range seeds {
 		seed := seed
 		t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {

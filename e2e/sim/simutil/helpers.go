@@ -9,6 +9,10 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -246,3 +250,64 @@ func (echoTimeoutErr) Timeout() bool   { return true }
 func (echoTimeoutErr) Temporary() bool { return true }
 
 var _ net.Error = echoTimeoutErr{}
+
+// ParseChaosConfig parses <prefix>_SEED, <prefix>_SEEDS (comma-separated list
+// or positive seed count starting at defaultSeeds[0]), and <prefix>_STEPS from
+// the environment, falling back to defaultSeeds and defaultSteps.
+func ParseChaosConfig(t testing.TB, prefix string, defaultSeeds []int64, defaultSteps int) (seeds []int64, steps int) {
+	t.Helper()
+	seeds = slices.Clone(defaultSeeds)
+	steps = defaultSteps
+	baseSeed := int64(1001)
+	if len(defaultSeeds) > 0 {
+		baseSeed = defaultSeeds[0]
+	}
+
+	seedEnv := prefix + "_SEED"
+	seedsEnv := prefix + "_SEEDS"
+	stepsEnv := prefix + "_STEPS"
+
+	if raw := strings.TrimSpace(os.Getenv(seedEnv)); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			t.Fatalf("invalid %s %q: %v", seedEnv, raw, err)
+		}
+		seeds = []int64{v}
+	} else if raw := strings.TrimSpace(os.Getenv(seedsEnv)); raw != "" {
+		if strings.Contains(raw, ",") {
+			var parsed []int64
+			for _, part := range strings.Split(raw, ",") {
+				part = strings.TrimSpace(part)
+				if part == "" {
+					continue
+				}
+				v, err := strconv.ParseInt(part, 10, 64)
+				if err != nil {
+					t.Fatalf("invalid %s entry %q: %v", seedsEnv, part, err)
+				}
+				parsed = append(parsed, v)
+			}
+			if len(parsed) > 0 {
+				seeds = parsed
+			}
+		} else {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n <= 0 {
+				t.Fatalf("invalid %s count %q: %v", seedsEnv, raw, err)
+			}
+			seeds = make([]int64, n)
+			for i := 0; i < n; i++ {
+				seeds[i] = baseSeed + int64(i)
+			}
+		}
+	}
+
+	if raw := strings.TrimSpace(os.Getenv(stepsEnv)); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 {
+			t.Fatalf("invalid %s %q: %v", stepsEnv, raw, err)
+		}
+		steps = n
+	}
+	return seeds, steps
+}

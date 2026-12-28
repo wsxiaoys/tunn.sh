@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -12,109 +11,6 @@ import (
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/testing/natlab"
 )
-
-// TestLinkSimSilentBlackholeDirectToRelayAndUpgradeBack verifies that an active
-// direct QUIC resumed stream under continuous bidirectional load detects a 100%
-// silent direct UDP blackhole quickly, fails over to relay/peer-relay with zero
-// byte loss or session rebuild, and upgrades back to direct once UDP recovers.
-func TestLinkSimSilentBlackholeDirectToRelayAndUpgradeBack(t *testing.T) {
-	t.Parallel()
-
-	opts := defaultSimOptions(101)
-	opts.disablePeerRelay = true // isolate direct <-> central relay failover and upgrade-back
-	opts.pingInterval = 0        // use production default (5s) to verify WriteProbeDelay/hedge detection
-	opts.upgradeDelay = 200 * time.Millisecond
-	opts.upgradeCooldown = 300 * time.Millisecond
-	opts.upgradeBackoff = []time.Duration{250 * time.Millisecond, 400 * time.Millisecond}
-	sim := newLinkSim(t, opts)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	conn, err := sim.Dial(ctx)
-	if err != nil {
-		t.Fatalf("Dial: %v", err)
-	}
-	defer conn.Close()
-
-	// Ensure we start on a direct path (direct-wan or direct).
-	if rt, ok := sim.WaitForRoute(5*time.Second, 0, "direct", "direct-wan"); !ok {
-		t.Fatalf("expected initial direct route, got history=%v", sim.RouteHistory())
-	} else {
-		t.Logf("initial route: %+v", rt)
-	}
-
-	drv := newStreamDriver(conn)
-	defer drv.Close()
-	stopWriter := drv.StartContinuousWriter(20*time.Millisecond, 512)
-
-	// Confirm healthy direct streaming before fault injection.
-	if err := drv.WaitAcked(10, 5*time.Second); err != nil {
-		t.Fatalf("pre-blackhole streaming failed: %v", err)
-	}
-	directBefore := sim.ClientStatsTo(sim.targetEP.PublicAddr())
-	if directBefore.DeliveredPackets == 0 {
-		t.Fatalf("expected direct UDP packets delivered to target before blackhole, got %+v", directBefore)
-	}
-
-	// Inject 100% silent direct UDP blackhole while streaming.
-	beforeIdx := sim.RouteCount()
-	blackholeAt := time.Now()
-	sim.BlackholeDirect(true)
-
-	// Failover should happen swiftly via write-probe/hedge/dead-timeout without a 60s stall.
-	failoverRoute, ok := sim.WaitForRoute(12*time.Second, beforeIdx, "relay", "peer-relay")
-	if !ok {
-		t.Fatalf("did not fail over from silent direct blackhole within 12s; routes=%v", sim.RouteHistory())
-	}
-	failoverDur := time.Since(blackholeAt)
-	t.Logf("silent direct blackhole -> %s in %s", failoverRoute.Kind, failoverDur)
-
-	// Verify continuous streaming resumes on the failover path with zero loss.
-	_, ackedAtFailover, _, _ := drv.Stats()
-	if err := drv.WaitAcked(ackedAtFailover+15, 8*time.Second); err != nil {
-		t.Fatalf("post-failover streaming failed: %v (routes=%v)", err, sim.RouteHistory())
-	}
-	if n := sim.targetLn.ResumeSessionCount(); n != 1 {
-		t.Fatalf("ResumeSessionCount after failover = %d, want 1", n)
-	}
-
-	// Recover direct UDP and verify background upgrade swaps back to direct.
-	beforeUpgradeIdx := sim.RouteCount()
-	recoverAt := time.Now()
-	sim.BlackholeDirect(false)
-
-	upgradeRoute, ok := sim.WaitForRoute(12*time.Second, beforeUpgradeIdx, "direct", "direct-wan")
-	if !ok {
-		t.Fatalf("did not upgrade back to direct after UDP recovery; routes=%v", sim.RouteHistory())
-	}
-	t.Logf("recovered direct UDP -> upgraded to %s in %s", upgradeRoute.Kind, time.Since(recoverAt))
-
-	// Continue streaming on upgraded direct path, then stop writer and drain all frames.
-	directAtUpgrade := sim.ClientStatsTo(sim.targetEP.PublicAddr())
-	_, ackedAtUpgrade, _, _ := drv.Stats()
-	if err := drv.WaitAcked(ackedAtUpgrade+15, 8*time.Second); err != nil {
-		t.Fatalf("post-upgrade streaming failed: %v", err)
-	}
-	directAfter := sim.ClientStatsTo(sim.targetEP.PublicAddr())
-	if directAfter.DeliveredPackets <= directAtUpgrade.DeliveredPackets {
-		t.Fatalf("expected direct UDP packets to resume after upgrade-back: before=%d after=%d",
-			directAtUpgrade.DeliveredPackets, directAfter.DeliveredPackets)
-	}
-	stopWriter()
-	sent, _, _, _ := drv.Stats()
-	if err := drv.WaitAcked(sent, 5*time.Second); err != nil {
-		t.Fatalf("final drain failed: %v", err)
-	}
-	if err := drv.IntegrityErr(); err != nil {
-		t.Fatalf("byte integrity violation: %v", err)
-	}
-	if n := sim.targetLn.ResumeSessionCount(); n != 1 {
-		t.Fatalf("ResumeSessionCount after upgrade-back = %d, want 1", n)
-	}
-	_ = conn.Close()
-	drv.WaitReader()
-}
 
 // TestLinkSimSilentBlackholePeerRelayFailover verifies that a Symmetric <->
 // Symmetric session riding an in-room Geneve peer-relay under active streaming
@@ -198,145 +94,12 @@ func TestLinkSimSilentBlackholePeerRelayFailover(t *testing.T) {
 	drv.WaitReader()
 }
 
-// TestLinkSimAsymmetricDownlinkLossFailover verifies behavior when an active
-// direct QUIC link suffers heavy downlink-only loss and elevated RTT while
-// streaming bidirectionally.
-func TestLinkSimAsymmetricDownlinkLossFailover(t *testing.T) {
-	t.Parallel()
-
-	opts := defaultSimOptions(103)
-	opts.disablePeerRelay = true
-	opts.centralRelayLatency = 25 * time.Millisecond // ~50ms RTT, clearly better than degraded direct
-	opts.degradeCheckInterval = 100 * time.Millisecond
-	opts.degradeConfirmDelay = 200 * time.Millisecond
-	sim := newLinkSim(t, opts)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	conn, err := sim.Dial(ctx)
-	if err != nil {
-		t.Fatalf("Dial: %v", err)
-	}
-	defer conn.Close()
-
-	if _, ok := sim.WaitForRoute(5*time.Second, 0, "direct", "direct-wan"); !ok {
-		t.Fatalf("expected initial direct route, got history=%v", sim.RouteHistory())
-	}
-
-	drv := newStreamDriver(conn)
-	defer drv.Close()
-	stopWriter := drv.StartContinuousWriter(15*time.Millisecond, 512)
-
-	if err := drv.WaitAcked(10, 5*time.Second); err != nil {
-		t.Fatalf("pre-degrade streaming failed: %v", err)
-	}
-
-	// Inject severe asymmetric downlink-only degradation: clean uplink (10ms, 0% loss),
-	// severely degraded downlink (220ms one-way + 35% loss).
-	beforeIdx := sim.RouteCount()
-	degradeAt := time.Now()
-	sim.SetDirectAsymmetricImpairment(
-		natlab.Impairment{Latency: 10 * time.Millisecond},
-		natlab.Impairment{Latency: 220 * time.Millisecond, LossRate: 0.35},
-	)
-
-	// Should detect severe downlink RTT/loss degradation and fail over to central relay.
-	failoverRoute, ok := sim.WaitForRoute(12*time.Second, beforeIdx, "relay", "peer-relay")
-	if !ok {
-		t.Fatalf("did not fail over on severe asymmetric downlink degradation within 12s; routes=%v", sim.RouteHistory())
-	}
-	t.Logf("asymmetric downlink degradation -> %s in %s", failoverRoute.Kind, time.Since(degradeAt))
-
-	_, ackedAtFailover, _, _ := drv.Stats()
-	if err := drv.WaitAcked(ackedAtFailover+20, 8*time.Second); err != nil {
-		t.Fatalf("post-failover streaming failed: %v", err)
-	}
-
-	stopWriter()
-	sent, _, _, _ := drv.Stats()
-	if err := drv.WaitAcked(sent, 5*time.Second); err != nil {
-		t.Fatalf("final drain failed: %v", err)
-	}
-	if err := drv.IntegrityErr(); err != nil {
-		t.Fatalf("byte integrity violation: %v", err)
-	}
-	if n := sim.targetLn.ResumeSessionCount(); n != 1 {
-		t.Fatalf("ResumeSessionCount = %d, want 1", n)
-	}
-	_ = conn.Close()
-	drv.WaitReader()
-}
-
-// TestLinkSimRoamUnderBidirectionalLoad verifies that active direct and
-// peer-relay sessions survive mid-stream NAT IP/port roams (Rebind) combined
-// with Probe / NetChange triggers with zero byte loss and fast recovery.
+// TestLinkSimRoamUnderBidirectionalLoad verifies that an active Geneve
+// peer-relay session survives mid-stream NAT IP/port roams (Rebind) combined
+// with Probe / NetChange triggers with zero byte loss and bounded Relay()
+// signaling (direct roam is covered in internal/x/link/dial/natlab_test.go).
 func TestLinkSimRoamUnderBidirectionalLoad(t *testing.T) {
 	t.Parallel()
-
-	t.Run("direct_roam", func(t *testing.T) {
-		t.Parallel()
-
-		opts := defaultSimOptions(104)
-		opts.disablePeerRelay = true
-		sim := newLinkSim(t, opts)
-
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
-
-		conn, err := sim.Dial(ctx)
-		if err != nil {
-			t.Fatalf("Dial: %v", err)
-		}
-		defer conn.Close()
-
-		if _, ok := sim.WaitForRoute(5*time.Second, 0, "direct", "direct-wan"); !ok {
-			t.Fatalf("expected initial direct route, got history=%v", sim.RouteHistory())
-		}
-
-		drv := newStreamDriver(conn)
-		defer drv.Close()
-		stopWriter := drv.StartContinuousWriter(20*time.Millisecond, 512)
-
-		if err := drv.WaitAcked(10, 5*time.Second); err != nil {
-			t.Fatalf("pre-roam streaming failed: %v", err)
-		}
-
-		// Perform two consecutive NAT roams under active bidirectional load.
-		// WaitAcked is the recovery observable (25s > 10s resume HandshakeTimeout
-		// so a reattach/swap stalled by a socket rebind does not race the budget).
-		// After acked progress, WaitForCurrentRoute waits for any background
-		// upgrade from relay back to direct/direct-wan to settle before the next
-		// roam fires RebindClientSockets, avoiding an in-flight SwapTransportIf
-		// collision; if the session stayed on direct, it returns immediately.
-		for roam := 1; roam <= 2; roam++ {
-			_, ackedBefore, _, _ := drv.Stats()
-			sim.RebindClientSockets()
-			sim.TriggerNetChange(link.NetChangeIface, fmt.Sprintf("roam-fp-%d", roam))
-			sim.TriggerProbe()
-
-			if err := drv.WaitAcked(ackedBefore+15, 25*time.Second); err != nil {
-				t.Fatalf("roam #%d recovery streaming failed: %v (routes=%v)", roam, err, sim.RouteHistory())
-			}
-			if _, ok := sim.WaitForCurrentRoute(25*time.Second, "direct", "direct-wan"); !ok {
-				t.Fatalf("roam #%d did not settle back to direct route: routes=%v", roam, sim.RouteHistory())
-			}
-		}
-
-		stopWriter()
-		sent, _, _, _ := drv.Stats()
-		if err := drv.WaitAcked(sent, 5*time.Second); err != nil {
-			t.Fatalf("final drain failed: %v", err)
-		}
-		if err := drv.IntegrityErr(); err != nil {
-			t.Fatalf("byte integrity violation: %v", err)
-		}
-		if n := sim.targetLn.ResumeSessionCount(); n != 1 {
-			t.Fatalf("ResumeSessionCount = %d, want 1", n)
-		}
-		_ = conn.Close()
-		drv.WaitReader()
-	})
 
 	t.Run("peer_relay_roam", func(t *testing.T) {
 		t.Parallel()

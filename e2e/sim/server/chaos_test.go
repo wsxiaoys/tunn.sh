@@ -4,64 +4,13 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
-	"os"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"tunn.sh/e2e/sim/simutil"
 	"tunn.sh/internal/x/testing/natlab"
 )
-
-func parseChaosConfig(t *testing.T) (seeds []int64, steps int) {
-	t.Helper()
-	seeds = []int64{4001, 4002, 4003}
-	steps = 10
-
-	if raw := strings.TrimSpace(os.Getenv("SERVERSIM_SEED")); raw != "" {
-		v, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil {
-			t.Fatalf("invalid SERVERSIM_SEED %q: %v", raw, err)
-		}
-		seeds = []int64{v}
-	} else if raw := strings.TrimSpace(os.Getenv("SERVERSIM_SEEDS")); raw != "" {
-		if strings.Contains(raw, ",") {
-			var parsed []int64
-			for _, part := range strings.Split(raw, ",") {
-				part = strings.TrimSpace(part)
-				if part == "" {
-					continue
-				}
-				v, err := strconv.ParseInt(part, 10, 64)
-				if err != nil {
-					t.Fatalf("invalid SERVERSIM_SEEDS entry %q: %v", part, err)
-				}
-				parsed = append(parsed, v)
-			}
-			if len(parsed) > 0 {
-				seeds = parsed
-			}
-		} else {
-			n, err := strconv.Atoi(raw)
-			if err != nil || n <= 0 {
-				t.Fatalf("invalid SERVERSIM_SEEDS count %q: %v", raw, err)
-			}
-			seeds = make([]int64, n)
-			for i := 0; i < n; i++ {
-				seeds[i] = int64(4001 + i)
-			}
-		}
-	}
-
-	if raw := strings.TrimSpace(os.Getenv("SERVERSIM_STEPS")); raw != "" {
-		n, err := strconv.Atoi(raw)
-		if err != nil || n <= 0 {
-			t.Fatalf("invalid SERVERSIM_STEPS %q: %v", raw, err)
-		}
-		steps = n
-	}
-	return seeds, steps
-}
 
 // TestServerSimChaos runs seeded randomized control-plane and data-plane chaos
 // against a real internal/server.Server, real SSH node tunnels, real
@@ -70,7 +19,7 @@ func parseChaosConfig(t *testing.T) (seeds []int64, steps int) {
 // Default CI: 3 fixed seeds x 10 steps.
 // Local soak: SERVERSIM_SEEDS=20 SERVERSIM_STEPS=15 go test -race -count=1 ./e2e/sim/server -run TestServerSimChaos
 func TestServerSimChaos(t *testing.T) {
-	seeds, steps := parseChaosConfig(t)
+	seeds, steps := simutil.ParseChaosConfig(t, "SERVERSIM", []int64{4001, 4002, 4003}, 10)
 	for _, seed := range seeds {
 		seed := seed
 		t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -12,58 +11,12 @@ import (
 
 	gossh "golang.org/x/crypto/ssh"
 
+	"tunn.sh/e2e/sim/simutil"
 	"tunn.sh/internal/device/relayssh"
-	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/testing/natlab"
 )
 
 // ── Inner-SSH Client Session Harness ────────────────────────────────────────
-
-type routeTracker struct {
-	mu     sync.Mutex
-	routes []link.Route
-	notify chan struct{}
-}
-
-func newRouteTracker() *routeTracker {
-	return &routeTracker{notify: make(chan struct{}, 64)}
-}
-
-func (r *routeTracker) record(rt link.Route) {
-	r.mu.Lock()
-	r.routes = append(r.routes, rt)
-	r.mu.Unlock()
-	select {
-	case r.notify <- struct{}{}:
-	default:
-	}
-}
-
-func (r *routeTracker) history() []link.Route {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return slices.Clone(r.routes)
-}
-
-func (r *routeTracker) waitFor(timeout time.Duration, wantKinds ...string) (link.Route, bool) {
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
-	for {
-		r.mu.Lock()
-		for _, rt := range r.routes {
-			if slices.Contains(wantKinds, rt.Kind) {
-				r.mu.Unlock()
-				return rt, true
-			}
-		}
-		r.mu.Unlock()
-		select {
-		case <-r.notify:
-		case <-deadline.C:
-			return link.Route{}, false
-		}
-	}
-}
 
 // channelConn adapts a gossh.Channel to net.Conn so streamDriver can drive
 // CRC32-verified frames directly over an authenticated inner SSH session.
@@ -84,14 +37,14 @@ type innerSSHSession struct {
 	sshClient *gossh.Client
 	ch        gossh.Channel
 	drv       *streamDriver
-	routes    *routeTracker
+	routes    *simutil.RouteTracker
 	done      chan struct{}
 	closeOnce sync.Once
 }
 
 func dialInnerSSHSession(ctx context.Context, sim *serverSim, name string, signer gossh.Signer, pool *relayssh.RelayPool) (*innerSSHSession, error) {
-	rt := newRouteTracker()
-	rawConn, err := sim.DialClientAs(ctx, name, signer, pool, rt.record)
+	rt := simutil.NewRouteTracker()
+	rawConn, err := sim.DialClientAs(ctx, name, signer, pool, rt.Record)
 	if err != nil {
 		return nil, fmt.Errorf("DialClientAs(%s): %w", name, err)
 	}
@@ -295,11 +248,11 @@ func TestServerSimCallerRevocationAcrossAllPaths(t *testing.T) {
 			}
 			defer devBSess.Close()
 
-			if _, ok := adminSess.routes.waitFor(5*time.Second, tc.wantRoute); !ok {
-				t.Fatalf("admin expected route %q, got %v", tc.wantRoute, adminSess.routes.history())
+			if _, ok := adminSess.routes.WaitFor(5*time.Second, 0, tc.wantRoute); !ok {
+				t.Fatalf("admin expected route %q, got %v", tc.wantRoute, adminSess.routes.History())
 			}
-			if _, ok := devBSess.routes.waitFor(5*time.Second, tc.wantRoute); !ok {
-				t.Fatalf("device-b expected route %q, got %v", tc.wantRoute, devBSess.routes.history())
+			if _, ok := devBSess.routes.WaitFor(5*time.Second, 0, tc.wantRoute); !ok {
+				t.Fatalf("device-b expected route %q, got %v", tc.wantRoute, devBSess.routes.History())
 			}
 
 			// Verify bidirectional CRC32-framed data on both active sessions.
@@ -330,7 +283,7 @@ func TestServerSimCallerRevocationAcrossAllPaths(t *testing.T) {
 			revokeAt := time.Now()
 			if !devBSess.waitClosed(3 * time.Second) {
 				t.Fatalf("%s: device-b active session outlived 3s after revocation (routes=%v, sessions=%d)",
-					tc.name, devBSess.routes.history(), target.ln.ResumeSessionCount())
+					tc.name, devBSess.routes.History(), target.ln.ResumeSessionCount())
 			}
 			t.Logf("%s: device-b session terminated in %v", tc.name, time.Since(revokeAt).Round(time.Millisecond))
 
@@ -350,7 +303,7 @@ func TestServerSimCallerRevocationAcrossAllPaths(t *testing.T) {
 
 			// Verify admin's concurrent session remains alive with 0 byte corruption.
 			if err := adminSess.drv.SendBurst(15, 384, 8*time.Second); err != nil {
-				t.Fatalf("%s: admin post-revoke burst failed: %v (routes=%v)", tc.name, err, adminSess.routes.history())
+				t.Fatalf("%s: admin post-revoke burst failed: %v (routes=%v)", tc.name, err, adminSess.routes.History())
 			}
 			if err := adminSess.drv.IntegrityErr(); err != nil {
 				t.Fatalf("%s: admin integrity error: %v", tc.name, err)

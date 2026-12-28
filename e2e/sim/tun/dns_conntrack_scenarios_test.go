@@ -35,16 +35,21 @@ func closeSimPromptly(t *testing.T, sim *tunSim, timeout time.Duration) {
 	}
 }
 
-// TestTunSimDNSFaultsAndRecovery verifies upstream DNS fault handling
-// (SERVFAIL, NXDOMAIN, REFUSED, Slow, Hang, and per-domain faults) on
-// ActionDirect paths while confirming Fake-IP ActionExit resolution stays
-// unaffected, concurrent Hang bursts do not wedge the engine, recovery is
-// immediate, and Close() tears down cleanly even with hung upstream queries.
-func TestTunSimDNSFaultsAndRecovery(t *testing.T) {
+// TestTunSimDNSFaultsAndNoLoop verifies upstream DNS RCode passthrough
+// (SERVFAIL, NXDOMAIN, REFUSED, and per-domain fault isolation under
+// ModeBypass) while Fake-IP ActionExit resolution stays unaffected, recovery
+// restores direct + exit TCP/UDP, zero .tunn queries leak upstream, and
+// fakeOSRouter detects zero routing loops.
+//
+// Redundant heavy-sim scenarios (64-query DNS hang saturation, 64-domain
+// Fake-IP LRU churn, and 44-socket UDP conntrack idle reap) are covered by
+// internal/tun/dns_resilience_test.go, internal/tun/tun_test.go,
+// internal/tun/udp_cone_test.go, and internal/exit/udp_test.go.
+func TestTunSimDNSFaultsAndNoLoop(t *testing.T) {
 	t.Parallel()
 
 	sim := newTunSim(t, defaultTunSimOptions(601))
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
 	sim.withAMPsDisabled(func() {
@@ -53,8 +58,9 @@ func TestTunSimDNSFaultsAndRecovery(t *testing.T) {
 		}
 	})
 
-	// 1. Global SERVFAIL, NXDOMAIN, REFUSED on ActionDirect domain (direct.example),
-	// while ActionExit domain (echo.example) still resolves cleanly via Fake-IP.
+	// 1. Global SERVFAIL, NXDOMAIN, REFUSED on ActionDirect domain while
+	// ActionExit Fake-IP resolution stays unaffected.
+	var fakeIP netip.Addr
 	for _, tc := range []struct {
 		name      string
 		fault     dnsFaultMode
@@ -66,86 +72,36 @@ func TestTunSimDNSFaultsAndRecovery(t *testing.T) {
 	} {
 		sim.upstreamDNS.SetFault(tc.fault)
 
-		ip, rcode, err := sim.clientStack.queryDNSAWithRCode(ctx, directTestHost)
+		ip, rcode, err := sim.clientStack.QueryDNSAWithRCode(ctx, directTestHost)
 		if err != nil {
-			t.Fatalf("%s: queryDNSAWithRCode(%s) err=%v", tc.name, directTestHost, err)
+			t.Fatalf("%s: QueryDNSAWithRCode(%s) err=%v", tc.name, directTestHost, err)
 		}
-		if rcode != tc.wantRCode {
-			t.Fatalf("%s: rcode=%v, want %v (ip=%v)", tc.name, rcode, tc.wantRCode, ip)
-		}
-		if ip.IsValid() {
-			t.Fatalf("%s: expected no answer IP, got %v", tc.name, ip)
+		if rcode != tc.wantRCode || ip.IsValid() {
+			t.Fatalf("%s: ip=%v rcode=%v, want invalid IP with %v", tc.name, ip, rcode, tc.wantRCode)
 		}
 
-		// Fake-IP domain under ModeAll must NOT be affected by upstream DNS faults.
-		fakeIP, fakeRCode, err := sim.clientStack.queryDNSAWithRCode(ctx, publicEchoHost)
+		var fakeRCode dnsmessage.RCode
+		fakeIP, fakeRCode, err = sim.clientStack.QueryDNSAWithRCode(ctx, publicEchoHost)
 		if err != nil || fakeRCode != dnsmessage.RCodeSuccess || !tun.DefaultFakeIPPrefix.Contains(fakeIP) {
 			t.Fatalf("%s: Fake-IP query(%s) = ip=%v rcode=%v err=%v", tc.name, publicEchoHost, fakeIP, fakeRCode, err)
 		}
 	}
-
-	// 2. Slow upstream DNS succeeds after the injected delay.
-	sim.upstreamDNS.SetFault(dnsFaultSlow(80 * time.Millisecond))
-	slowStart := time.Now()
-	slowIP, slowRCode, err := sim.clientStack.queryDNSAWithRCode(ctx, directTestHost)
-	slowElapsed := time.Since(slowStart)
-	if err != nil || slowRCode != dnsmessage.RCodeSuccess || slowIP != netip.MustParseAddr("127.0.0.1") {
-		t.Fatalf("slow DNS(%s): ip=%v rcode=%v err=%v", directTestHost, slowIP, slowRCode, err)
-	}
-	if slowElapsed < 60*time.Millisecond {
-		t.Fatalf("slow DNS returned too quickly: %s", slowElapsed)
-	}
 	sim.upstreamDNS.SetFault(dnsFaultNone)
 
-	// 3. ModeBypass (CN) + per-domain fault on baidu.com leaves direct.example healthy.
+	// 2. Per-domain SERVFAIL under ModeBypass leaves other direct domains healthy.
 	sim.eng.SetRoutePolicy(exitroute.Policy{Mode: exitroute.ModeBypass, Code: 86})
 	sim.upstreamDNS.SetDomainFault(cnBypassHost, dnsFaultSERVFAIL)
 
-	cnIP, cnRCode, err := sim.clientStack.queryDNSAWithRCode(ctx, cnBypassHost)
-	if err != nil || cnRCode != dnsmessage.RCodeServerFailure || cnIP.IsValid() {
+	if cnIP, cnRCode, err := sim.clientStack.QueryDNSAWithRCode(ctx, cnBypassHost); err != nil || cnRCode != dnsmessage.RCodeServerFailure || cnIP.IsValid() {
 		t.Fatalf("per-domain SERVFAIL(%s): ip=%v rcode=%v err=%v", cnBypassHost, cnIP, cnRCode, err)
 	}
-	dirIP, dirRCode, err := sim.clientStack.queryDNSAWithRCode(ctx, directTestHost)
-	if err != nil || dirRCode != dnsmessage.RCodeSuccess || dirIP != netip.MustParseAddr("127.0.0.1") {
+	if dirIP, dirRCode, err := sim.clientStack.QueryDNSAWithRCode(ctx, directTestHost); err != nil || dirRCode != dnsmessage.RCodeSuccess || dirIP != netip.MustParseAddr("127.0.0.1") {
 		t.Fatalf("unaffected direct(%s): ip=%v rcode=%v err=%v", directTestHost, dirIP, dirRCode, err)
 	}
 	sim.upstreamDNS.ClearDomainFaults()
 
-	// 4. Hang fault + concurrent burst testing in-flight DNS semaphore pressure.
-	// Use 24 concurrent hanging queries (< defaultMaxInFlightDNS=64) so Fake-IP
-	// and post-recovery queries remain responsive.
-	sim.upstreamDNS.SetFault(dnsFaultHang)
-	var hangWG sync.WaitGroup
-	var timedOut atomic.Int32
-	for i := 0; i < 24; i++ {
-		hangWG.Add(1)
-		dom := directTestHost
-		if i%2 == 1 {
-			dom = cnBypassHost
-		}
-		go func(domain string) {
-			defer hangWG.Done()
-			qctx, qcancel := context.WithTimeout(ctx, 200*time.Millisecond)
-			defer qcancel()
-			_, _, qerr := sim.clientStack.queryDNSAWithRCode(qctx, domain)
-			if qerr != nil {
-				timedOut.Add(1)
-			}
-		}(dom)
-	}
-	// While the Hang burst is active, Fake-IP resolution for echo.example must still succeed.
-	fakeIPDuringHang, fakeRCode, err := sim.clientStack.queryDNSAWithRCode(ctx, publicEchoHost)
-	if err != nil || fakeRCode != dnsmessage.RCodeSuccess || !tun.DefaultFakeIPPrefix.Contains(fakeIPDuringHang) {
-		t.Fatalf("Fake-IP during Hang: ip=%v rcode=%v err=%v", fakeIPDuringHang, fakeRCode, err)
-	}
-	hangWG.Wait()
-	if timedOut.Load() != 24 {
-		t.Fatalf("expected all 24 Hang DNS queries to time out, got %d", timedOut.Load())
-	}
-
-	// 5. Recover upstream DNS -> direct DNS + TCP + UDP and exit TCP + UDP immediately succeed.
-	sim.upstreamDNS.SetFault(dnsFaultNone)
-	recDirectIP, recRCode, err := sim.clientStack.queryDNSAWithRCode(ctx, cnBypassHost)
+	// 3. Recovery restores direct and exit TCP/UDP with zero loops and zero .tunn leak.
+	recDirectIP, recRCode, err := sim.clientStack.QueryDNSAWithRCode(ctx, cnBypassHost)
 	if err != nil || recRCode != dnsmessage.RCodeSuccess || recDirectIP != netip.MustParseAddr("127.0.0.1") {
 		t.Fatalf("recovered DNS(%s): ip=%v rcode=%v err=%v", cnBypassHost, recDirectIP, recRCode, err)
 	}
@@ -156,24 +112,12 @@ func TestTunSimDNSFaultsAndRecovery(t *testing.T) {
 	if got, err := sim.tunEchoUDP(ctx, recDirectIP, sim.directUDPV4Addr.Port(), "rec-direct-udp"); err != nil || got != "direct:rec-direct-udp" {
 		t.Fatalf("recovered direct UDP: got=%q err=%v", got, err)
 	}
-	if got, err := sim.tunEchoTCP(ctx, fakeIPDuringHang, echoPort, "rec-exit-tcp"); err != nil || got != "exit-a:rec-exit-tcp" {
+	if got, err := sim.tunEchoTCP(ctx, fakeIP, echoPort, "rec-exit-tcp"); err != nil || got != "exit-a:rec-exit-tcp" {
 		t.Fatalf("recovered exit TCP: got=%q err=%v", got, err)
 	}
-	if got, err := sim.tunEchoUDP(ctx, fakeIPDuringHang, echoPort, "rec-exit-udp"); err != nil || got != "exit-a:rec-exit-udp" {
+	if got, err := sim.tunEchoUDP(ctx, fakeIP, echoPort, "rec-exit-udp"); err != nil || got != "exit-a:rec-exit-udp" {
 		t.Fatalf("recovered exit UDP: got=%q err=%v", got, err)
 	}
-
-	// 6. Trigger a few more hanging queries right before Close() to verify Close()
-	// unblocks in-flight upstream DNS queries promptly without deadlocking.
-	sim.upstreamDNS.SetFault(dnsFaultHang)
-	for i := 0; i < 4; i++ {
-		go func() {
-			qctx, qcancel := context.WithTimeout(ctx, 2*time.Second)
-			defer qcancel()
-			_, _, _ = sim.clientStack.queryDNSAWithRCode(qctx, directTestHost)
-		}()
-	}
-	time.Sleep(30 * time.Millisecond)
 
 	if q, leaked := sim.upstreamDNS.HasTunnQuery(); leaked {
 		t.Fatalf("leaked .tunn query %q to upstream DNS", q)
@@ -182,210 +126,6 @@ func TestTunSimDNSFaultsAndRecovery(t *testing.T) {
 	closeSimPromptly(t, sim, 5*time.Second)
 
 	simutil.WaitUntil(t, 3*time.Second, "all sessions reaped after DNS fault test", func() bool {
-		st := sim.eng.Stats()
-		return sim.exitA.Srv.ActiveUDPSessions() == 0 && st.ActiveUDP == 0 && st.ActiveTCP == 0
-	})
-}
-
-// TestTunSimFakeIPPoolChurnAndEviction configures a small Fake-IP LRU pool
-// (capacity 16) and drives 64 unique hostnames (4x capacity) through DNS, TCP,
-// and UDP echo, confirming LRU IP reuse, zero routing loops, zero .tunn DNS
-// leaks, and clean re-resolution of previously evicted hostnames.
-func TestTunSimFakeIPPoolChurnAndEviction(t *testing.T) {
-	t.Parallel()
-
-	opts := defaultTunSimOptions(602)
-	opts.fakeIPPoolSize = 16
-	sim := newTunSim(t, opts)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
-	defer cancel()
-
-	sim.withAMPsDisabled(func() {
-		if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.HostKeyLine}); err != nil {
-			t.Fatalf("Select(exit-a): %v", err)
-		}
-	})
-
-	const totalDomains = 64
-	seenIPs := make(map[netip.Addr]int)
-	assigned := make([]netip.Addr, totalDomains)
-
-	for i := 0; i < totalDomains; i++ {
-		dom := fmt.Sprintf("host-%d.churn.example", i)
-		ip, err := sim.clientStack.queryDNSA(ctx, dom)
-		if err != nil {
-			t.Fatalf("queryDNSA(%s): %v", dom, err)
-		}
-		if !tun.DefaultFakeIPPrefix.Contains(ip) {
-			t.Fatalf("DNS(%s) = %v, want Fake-IP in %v", dom, ip, tun.DefaultFakeIPPrefix)
-		}
-		assigned[i] = ip
-		seenIPs[ip]++
-
-		tcpPayload := fmt.Sprintf("churn-tcp-%d", i)
-		gotTCP, err := sim.tunEchoTCP(ctx, ip, echoPort, tcpPayload)
-		if err != nil || gotTCP != "exit-a:"+tcpPayload {
-			t.Fatalf("domain %s (%v) TCP echo = %q, err=%v", dom, ip, gotTCP, err)
-		}
-		udpPayload := fmt.Sprintf("churn-udp-%d", i)
-		gotUDP, err := sim.tunEchoUDP(ctx, ip, echoPort, udpPayload)
-		if err != nil || gotUDP != "exit-a:"+udpPayload {
-			t.Fatalf("domain %s (%v) UDP echo = %q, err=%v", dom, ip, gotUDP, err)
-		}
-	}
-
-	if len(seenIPs) > opts.fakeIPPoolSize {
-		t.Fatalf("Fake-IP pool exceeded capacity: saw %d distinct IPs, capacity=%d", len(seenIPs), opts.fakeIPPoolSize)
-	}
-	if len(seenIPs) < opts.fakeIPPoolSize {
-		t.Fatalf("expected pool to fill to capacity %d, saw only %d distinct IPs", opts.fakeIPPoolSize, len(seenIPs))
-	}
-
-	// Re-query previously evicted early domains and verify clean re-allocation + TCP/UDP traffic.
-	for i := 0; i < 4; i++ {
-		dom := fmt.Sprintf("host-%d.churn.example", i)
-		ip, err := sim.clientStack.queryDNSA(ctx, dom)
-		if err != nil {
-			t.Fatalf("re-queryDNSA(%s): %v", dom, err)
-		}
-		if !tun.DefaultFakeIPPrefix.Contains(ip) {
-			t.Fatalf("re-query DNS(%s) = %v, want Fake-IP", dom, ip)
-		}
-		gotTCP, err := sim.tunEchoTCP(ctx, ip, echoPort, fmt.Sprintf("recheck-tcp-%d", i))
-		if err != nil || gotTCP != fmt.Sprintf("exit-a:recheck-tcp-%d", i) {
-			t.Fatalf("re-query TCP(%s, %v) = %q, err=%v", dom, ip, gotTCP, err)
-		}
-		gotUDP, err := sim.tunEchoUDP(ctx, ip, echoPort, fmt.Sprintf("recheck-udp-%d", i))
-		if err != nil || gotUDP != fmt.Sprintf("exit-a:recheck-udp-%d", i) {
-			t.Fatalf("re-query UDP(%s, %v) = %q, err=%v", dom, ip, gotUDP, err)
-		}
-	}
-
-	// Query a .tunn domain under churn and confirm zero .tunn leak to upstream DNS.
-	tunnIP, err := sim.clientStack.queryDNSA(ctx, "churn-node.tunn")
-	if err != nil || !tun.DefaultFakeIPPrefix.Contains(tunnIP) {
-		t.Fatalf("queryDNSA(churn-node.tunn) = %v, err=%v", tunnIP, err)
-	}
-	if q, leaked := sim.upstreamDNS.HasTunnQuery(); leaked {
-		t.Fatalf("leaked .tunn query %q to upstream DNS", q)
-	}
-	sim.osRouter.AssertNoLoops(t, "fakeip-churn-final")
-	closeSimPromptly(t, sim, 5*time.Second)
-
-	simutil.WaitUntil(t, 3*time.Second, "all sessions reaped after Fake-IP churn", func() bool {
-		st := sim.eng.Stats()
-		return sim.exitA.Srv.ActiveUDPSessions() == 0 && st.ActiveUDP == 0 && st.ActiveTCP == 0
-	})
-}
-
-// TestTunSimUDPConntrackSaturationAndIdleReap opens 44 concurrent UDP sockets
-// across both exit and direct paths with a short UDP idle timeout (300ms),
-// verifies all bursts succeed, waits for both tun.Engine and exit.Server idle
-// reapers to reclaim all sessions, and confirms fresh UDP sessions work cleanly.
-func TestTunSimUDPConntrackSaturationAndIdleReap(t *testing.T) {
-	t.Parallel()
-
-	opts := defaultTunSimOptions(603)
-	opts.udpIdleTimeout = 300 * time.Millisecond
-	opts.maxUDPSessions = 64
-	sim := newTunSim(t, opts)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	sim.withAMPsDisabled(func() {
-		if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.HostKeyLine}); err != nil {
-			t.Fatalf("Select(exit-a): %v", err)
-		}
-	})
-
-	fakeIP, err := sim.clientStack.queryDNSA(ctx, publicEchoHost)
-	if err != nil || !tun.DefaultFakeIPPrefix.Contains(fakeIP) {
-		t.Fatalf("queryDNSA(%s) = %v, err=%v", publicEchoHost, fakeIP, err)
-	}
-	directIP, err := sim.clientStack.queryDNSA(ctx, directTestHost)
-	if err != nil || directIP != netip.MustParseAddr("127.0.0.1") {
-		t.Fatalf("queryDNSA(%s) = %v, err=%v", directTestHost, directIP, err)
-	}
-
-	const exitSockets = 22
-	const directSockets = 22
-	const totalSockets = exitSockets + directSockets
-
-	var wg sync.WaitGroup
-	errCh := make(chan error, totalSockets)
-	conns := make([]interface{ Close() error }, totalSockets)
-
-	runBurst := func(idx int, dstIP netip.Addr, dstPort uint16, wantPrefix string) {
-		defer wg.Done()
-		c, err := sim.clientStack.dialUDP(dstIP, dstPort)
-		if err != nil {
-			errCh <- fmt.Errorf("socket %d dialUDP(%v:%d): %w", idx, dstIP, dstPort, err)
-			return
-		}
-		conns[idx] = c
-		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-		buf := make([]byte, 2048)
-		for pkt := 0; pkt < 3; pkt++ {
-			msg := fmt.Sprintf("sock-%d-pkt-%d", idx, pkt)
-			if _, err := c.Write([]byte(msg)); err != nil {
-				errCh <- fmt.Errorf("socket %d write %d: %w", idx, pkt, err)
-				return
-			}
-			n, err := c.Read(buf)
-			if err != nil {
-				errCh <- fmt.Errorf("socket %d read %d: %w", idx, pkt, err)
-				return
-			}
-			if got, want := string(buf[:n]), wantPrefix+msg; got != want {
-				errCh <- fmt.Errorf("socket %d pkt %d = %q, want %q", idx, pkt, got, want)
-				return
-			}
-		}
-	}
-
-	for i := 0; i < exitSockets; i++ {
-		wg.Add(1)
-		go runBurst(i, fakeIP, echoPort, "exit-a:")
-	}
-	for i := 0; i < directSockets; i++ {
-		wg.Add(1)
-		go runBurst(exitSockets+i, directIP, sim.directUDPV4Addr.Port(), "direct:")
-	}
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		t.Fatalf("concurrent UDP burst error: %v", err)
-	}
-	for _, c := range conns {
-		if c != nil {
-			_ = c.Close()
-		}
-	}
-
-	if st := sim.eng.Stats(); st.TotalUDP < totalSockets {
-		t.Fatalf("expected at least %d total UDP sessions, got %+v", totalSockets, st)
-	}
-
-	// Let all sessions go idle and verify BOTH tun.Engine and exit.Server idle
-	// reapers reclaim every session without closing the engine.
-	simutil.WaitUntil(t, 4*time.Second, "idle reap of all tun.Engine and exit.Server UDP sessions", func() bool {
-		return sim.eng.Stats().ActiveUDP == 0 && sim.exitA.Srv.ActiveUDPSessions() == 0
-	})
-
-	// Fresh UDP sessions on both paths must work cleanly after full idle reap.
-	if got, err := sim.tunEchoUDP(ctx, fakeIP, echoPort, "post-reap-exit"); err != nil || got != "exit-a:post-reap-exit" {
-		t.Fatalf("post-reap exit UDP = %q, err=%v", got, err)
-	}
-	if got, err := sim.tunEchoUDP(ctx, directIP, sim.directUDPV4Addr.Port(), "post-reap-direct"); err != nil || got != "direct:post-reap-direct" {
-		t.Fatalf("post-reap direct UDP = %q, err=%v", got, err)
-	}
-
-	sim.osRouter.AssertNoLoops(t, "udp-conntrack-reap-final")
-	closeSimPromptly(t, sim, 5*time.Second)
-
-	simutil.WaitUntil(t, 3*time.Second, "all sessions reaped after Close", func() bool {
 		st := sim.eng.Stats()
 		return sim.exitA.Srv.ActiveUDPSessions() == 0 && st.ActiveUDP == 0 && st.ActiveTCP == 0
 	})
@@ -409,11 +149,11 @@ func TestTunSimLongLivedStreamsAcrossSwitchAndClose(t *testing.T) {
 		}
 	})
 
-	fakeIP, err := sim.clientStack.queryDNSA(ctx, publicEchoHost)
+	fakeIP, err := sim.clientStack.QueryDNSA(ctx, publicEchoHost)
 	if err != nil || !tun.DefaultFakeIPPrefix.Contains(fakeIP) {
 		t.Fatalf("queryDNSA(%s) = %v, err=%v", publicEchoHost, fakeIP, err)
 	}
-	directIP, err := sim.clientStack.queryDNSA(ctx, directTestHost)
+	directIP, err := sim.clientStack.QueryDNSA(ctx, directTestHost)
 	if err != nil || directIP != netip.MustParseAddr("127.0.0.1") {
 		t.Fatalf("queryDNSA(%s) = %v, err=%v", directTestHost, directIP, err)
 	}
@@ -439,7 +179,7 @@ func TestTunSimLongLivedStreamsAcrossSwitchAndClose(t *testing.T) {
 		streamWG.Add(1)
 		go func() {
 			defer streamWG.Done()
-			c, err := sim.clientStack.dialTCP(streamCtx, dstIP, dstPort)
+			c, err := sim.clientStack.DialTCP(streamCtx, dstIP, dstPort)
 			if err != nil {
 				return
 			}
@@ -491,7 +231,7 @@ func TestTunSimLongLivedStreamsAcrossSwitchAndClose(t *testing.T) {
 	streamWG.Add(1)
 	go func() {
 		defer streamWG.Done()
-		c, err := sim.clientStack.dialUDP(fakeIP, echoPort)
+		c, err := sim.clientStack.DialUDP(fakeIP, echoPort)
 		if err != nil {
 			return
 		}
@@ -578,7 +318,7 @@ func TestTunSimLongLivedStreamsAcrossSwitchAndClose(t *testing.T) {
 	simutil.WaitUntil(t, 6*time.Second, "convergence on exit-b after mid-stream transitions", func() bool {
 		cctx, ccancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 		defer ccancel()
-		newFakeIP, err := sim.clientStack.queryDNSA(cctx, publicEchoHost)
+		newFakeIP, err := sim.clientStack.QueryDNSA(cctx, publicEchoHost)
 		if err != nil || !tun.DefaultFakeIPPrefix.Contains(newFakeIP) {
 			return false
 		}

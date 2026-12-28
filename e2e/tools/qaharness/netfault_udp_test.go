@@ -127,6 +127,7 @@ func postUDPJSON(t *testing.T, ctrlURL, path, body string) UDPFaultStatus {
 }
 
 func TestUDPFaultProxyDistinctFlowsAndModes(t *testing.T) {
+	t.Parallel()
 	tcpEcho := startEchoServer(t)
 	udpEcho := startUDPEchoServer(t)
 	logPath := filepath.Join(t.TempDir(), "netfault.jsonl")
@@ -310,6 +311,7 @@ func TestUDPFaultProxyDistinctFlowsAndModes(t *testing.T) {
 }
 
 func TestUDPFaultProxyImpairAndRebindUpstream(t *testing.T) {
+	t.Parallel()
 	echo := startUDPEchoServer(t)
 
 	logPath := filepath.Join(t.TempDir(), "netfault.jsonl")

@@ -67,7 +67,7 @@ func TestTunSimIPv6OnlyNAT64(t *testing.T) {
 		var lastErr error
 		for {
 			tctx, tcancel := context.WithTimeout(ctx, 2*time.Second)
-			fakeIP, err := sim.clientStack.queryDNSA(tctx, publicEchoHost)
+			fakeIP, err := sim.clientStack.QueryDNSA(tctx, publicEchoHost)
 			if err == nil && !tun.DefaultFakeIPPrefix.Contains(fakeIP) {
 				err = fmt.Errorf("expected Fake-IP, got %v", fakeIP)
 			}
@@ -107,7 +107,7 @@ func TestTunSimIPv6OnlyNAT64(t *testing.T) {
 
 	// Query a .tunn domain through TUN DNS and verify it never leaks upstream.
 	qctx, qcancel := context.WithTimeout(ctx, 1*time.Second)
-	_, _ = sim.clientStack.queryDNSA(qctx, "unknown.tunn")
+	_, _ = sim.clientStack.QueryDNSA(qctx, "unknown.tunn")
 	qcancel()
 	if q, leaked := sim.upstreamDNS.HasTunnQuery(); leaked {
 		t.Fatalf("pre-roam: leaked .tunn query %q to upstream DNS", q)
@@ -177,7 +177,7 @@ func TestTunSimMobileSleepWakeStorm(t *testing.T) {
 			dom := domains[i%len(domains)]
 			i++
 			bctx, bcancel := context.WithTimeout(bgCtx, 350*time.Millisecond)
-			ip, err := sim.clientStack.queryDNSA(bctx, dom)
+			ip, err := sim.clientStack.QueryDNSA(bctx, dom)
 			if err == nil && ip.IsValid() {
 				tcpPort := echoPort
 				udpPort := echoPort
@@ -231,7 +231,7 @@ func TestTunSimMobileSleepWakeStorm(t *testing.T) {
 	var lastErr error
 	for {
 		cctx, ccancel := context.WithTimeout(ctx, 2*time.Second)
-		fakeIP, err := sim.clientStack.queryDNSA(cctx, publicEchoHost)
+		fakeIP, err := sim.clientStack.QueryDNSA(cctx, publicEchoHost)
 		if err == nil && !tun.DefaultFakeIPPrefix.Contains(fakeIP) {
 			err = fmt.Errorf("expected Fake-IP, got %v", fakeIP)
 		}

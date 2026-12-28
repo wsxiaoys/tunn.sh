@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
-	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -16,56 +14,6 @@ import (
 	"tunn.sh/internal/x/testing/natlab"
 )
 
-func parseChaosConfig(t *testing.T) (seeds []int64, steps int) {
-	t.Helper()
-	seeds = []int64{1001, 2002, 3003}
-	steps = 15
-
-	if raw := strings.TrimSpace(os.Getenv("EXITSIM_SEED")); raw != "" {
-		v, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil {
-			t.Fatalf("invalid EXITSIM_SEED %q: %v", raw, err)
-		}
-		seeds = []int64{v}
-	} else if raw := strings.TrimSpace(os.Getenv("EXITSIM_SEEDS")); raw != "" {
-		if strings.Contains(raw, ",") {
-			var parsed []int64
-			for _, part := range strings.Split(raw, ",") {
-				part = strings.TrimSpace(part)
-				if part == "" {
-					continue
-				}
-				v, err := strconv.ParseInt(part, 10, 64)
-				if err != nil {
-					t.Fatalf("invalid EXITSIM_SEEDS entry %q: %v", part, err)
-				}
-				parsed = append(parsed, v)
-			}
-			if len(parsed) > 0 {
-				seeds = parsed
-			}
-		} else {
-			n, err := strconv.Atoi(raw)
-			if err != nil || n <= 0 {
-				t.Fatalf("invalid EXITSIM_SEEDS count %q: %v", raw, err)
-			}
-			seeds = make([]int64, n)
-			for i := 0; i < n; i++ {
-				seeds[i] = int64(1001 + i)
-			}
-		}
-	}
-
-	if raw := strings.TrimSpace(os.Getenv("EXITSIM_STEPS")); raw != "" {
-		n, err := strconv.Atoi(raw)
-		if err != nil || n <= 0 {
-			t.Fatalf("invalid EXITSIM_STEPS %q: %v", raw, err)
-		}
-		steps = n
-	}
-	return seeds, steps
-}
-
 // TestExitSimChaos runs seeded randomized action-sequence screening across the
 // full Exit routing stack (natlab + listener + exit.Server + AMP relays +
 // exitdial.Dialer + exit.Client).
@@ -73,7 +21,7 @@ func parseChaosConfig(t *testing.T) (seeds []int64, steps int) {
 // Default in CI: 3 fixed seeds x 15 steps.
 // Local soak: EXITSIM_SEEDS=15 EXITSIM_STEPS=20 go test -race -count=1 ./e2e/sim/exit -run TestExitSimChaos
 func TestExitSimChaos(t *testing.T) {
-	seeds, steps := parseChaosConfig(t)
+	seeds, steps := simutil.ParseChaosConfig(t, "EXITSIM", []int64{1001, 2002, 3003}, 15)
 	for _, seed := range seeds {
 		seed := seed
 		t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {

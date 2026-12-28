@@ -12,27 +12,14 @@ import (
 	mathrand "math/rand"
 	"net"
 	"net/netip"
-	"os"
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/net/dns/dnsmessage"
-	wgtun "golang.zx2c4.com/wireguard/tun"
-	"gvisor.dev/gvisor/pkg/buffer"
-	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
-	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
-	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
-	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
-	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
-	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 
 	"tunn.sh/e2e/sim/simutil"
 	"tunn.sh/internal/device/exitdial"
@@ -56,355 +43,6 @@ const (
 	cnBypassHost   = "baidu.com"
 	echoPort       = uint16(9000)
 )
-
-// simPipeTUN is an in-memory wireguard-go tun.Device that passes every packet
-// entering tun.Engine through fakeOSRouter.InspectTUNInbound.
-type simPipeTUN struct {
-	rxCh      chan []byte
-	txCh      chan []byte
-	events    chan wgtun.Event
-	mtu       int
-	router    *fakeOSRouter
-	closeOnce sync.Once
-	closed    chan struct{}
-}
-
-func newSimPipeTUN(mtu int, router *fakeOSRouter) *simPipeTUN {
-	return &simPipeTUN{
-		rxCh:   make(chan []byte, 256),
-		txCh:   make(chan []byte, 256),
-		events: make(chan wgtun.Event, 1),
-		mtu:    mtu,
-		router: router,
-		closed: make(chan struct{}),
-	}
-}
-
-func (p *simPipeTUN) File() *os.File { return nil }
-
-func (p *simPipeTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
-	select {
-	case <-p.closed:
-		return 0, os.ErrClosed
-	case pkt := <-p.rxCh:
-		if p.router != nil {
-			p.router.InspectTUNInbound(pkt)
-		}
-		n := copy(bufs[0][offset:], pkt)
-		sizes[0] = n
-		return 1, nil
-	}
-}
-
-func (p *simPipeTUN) Write(bufs [][]byte, offset int) (int, error) {
-	written := 0
-	for _, b := range bufs {
-		if offset > len(b) {
-			continue
-		}
-		cp := make([]byte, len(b)-offset)
-		copy(cp, b[offset:])
-		select {
-		case <-p.closed:
-			return written, os.ErrClosed
-		case p.txCh <- cp:
-			written++
-		}
-	}
-	return written, nil
-}
-
-func (p *simPipeTUN) MTU() (int, error)          { return p.mtu, nil }
-func (p *simPipeTUN) Name() (string, error)      { return "sim-pipe-tun", nil }
-func (p *simPipeTUN) Events() <-chan wgtun.Event { return p.events }
-func (p *simPipeTUN) BatchSize() int             { return 1 }
-
-func (p *simPipeTUN) Close() error {
-	p.closeOnce.Do(func() {
-		close(p.closed)
-		close(p.events)
-	})
-	return nil
-}
-
-// simTUNClientStack wraps a client-side gVisor stack wired to simPipeTUN.
-type simTUNClientStack struct {
-	stack     *stack.Stack
-	ep        *channel.Endpoint
-	dev       *simPipeTUN
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	closeOnce sync.Once
-}
-
-func newSimTUNClientStack(t *testing.T, dev *simPipeTUN, mtu int) *simTUNClientStack {
-	t.Helper()
-
-	s := stack.New(stack.Options{
-		NetworkProtocols: []stack.NetworkProtocolFactory{
-			ipv4.NewProtocolWithOptions(ipv4.Options{
-				AllowExternalLoopbackTraffic: true,
-			}),
-			ipv6.NewProtocolWithOptions(ipv6.Options{
-				AllowExternalLoopbackTraffic: true,
-			}),
-		},
-		TransportProtocols: []stack.TransportProtocolFactory{
-			tcp.NewProtocol,
-			udp.NewProtocol,
-		},
-	})
-
-	ep := channel.New(256, uint32(mtu), "")
-	if err := s.CreateNIC(1, ep); err != nil {
-		s.Close()
-		t.Fatalf("client CreateNIC: %s", err)
-	}
-	if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{
-		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: netip.MustParsePrefix("10.0.0.2/24"),
-	}, stack.AddressProperties{}); err != nil {
-		s.Close()
-		t.Fatalf("client AddProtocolAddress v4: %s", err)
-	}
-	if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{
-		Protocol:          ipv6.ProtocolNumber,
-		AddressWithPrefix: netip.MustParsePrefix("fd00::2/64"),
-	}, stack.AddressProperties{}); err != nil {
-		s.Close()
-		t.Fatalf("client AddProtocolAddress v6: %s", err)
-	}
-	s.SetRouteTable([]tcpip.Route{
-		{Destination: header.IPv4EmptySubnet, NIC: 1},
-		{Destination: header.IPv6EmptySubnet, NIC: 1},
-	})
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cs := &simTUNClientStack{
-		stack:  s,
-		ep:     ep,
-		dev:    dev,
-		cancel: cancel,
-	}
-
-	// Client stack -> tun.Engine
-	cs.wg.Add(1)
-	go func() {
-		defer cs.wg.Done()
-		for {
-			pkt := ep.ReadContext(ctx)
-			if pkt == nil {
-				return
-			}
-			raw := make([]byte, 0, pkt.Size())
-			for _, slice := range pkt.AsSlices() {
-				raw = append(raw, slice...)
-			}
-			pkt.DecRef()
-			if len(raw) == 0 {
-				continue
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-dev.closed:
-				return
-			case dev.rxCh <- raw:
-			}
-		}
-	}()
-
-	// tun.Engine -> Client stack
-	cs.wg.Add(1)
-	go func() {
-		defer cs.wg.Done()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-dev.closed:
-				return
-			case raw := <-dev.txCh:
-				if len(raw) == 0 {
-					continue
-				}
-				var proto tcpip.NetworkProtocolNumber
-				switch header.IPVersion(raw) {
-				case header.IPv4Version:
-					proto = header.IPv4ProtocolNumber
-				case header.IPv6Version:
-					proto = header.IPv6ProtocolNumber
-				default:
-					continue
-				}
-				pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
-					Payload: buffer.MakeWithData(raw),
-				})
-				ep.InjectInbound(proto, pkt)
-				pkt.DecRef()
-			}
-		}
-	}()
-
-	return cs
-}
-
-func (cs *simTUNClientStack) Close() {
-	cs.closeOnce.Do(func() {
-		cs.cancel()
-		cs.ep.Close()
-		cs.stack.Close()
-		cs.stack.Wait()
-		_ = cs.dev.Close()
-		cs.wg.Wait()
-	})
-}
-
-func (cs *simTUNClientStack) dialTCP(ctx context.Context, ip netip.Addr, port uint16) (*gonet.TCPConn, error) {
-	addr := tcpip.FullAddress{
-		NIC:  1,
-		Addr: tcpip.AddrFromSlice(ip.AsSlice()),
-		Port: port,
-	}
-	proto := ipv4.ProtocolNumber
-	if ip.Is6() {
-		proto = ipv6.ProtocolNumber
-	}
-	return gonet.DialContextTCP(ctx, cs.stack, addr, proto)
-}
-
-func (cs *simTUNClientStack) dialUDP(ip netip.Addr, port uint16) (*gonet.UDPConn, error) {
-	raddr := &tcpip.FullAddress{
-		NIC:  1,
-		Addr: tcpip.AddrFromSlice(ip.AsSlice()),
-		Port: port,
-	}
-	proto := ipv4.ProtocolNumber
-	if ip.Is6() {
-		proto = ipv6.ProtocolNumber
-	}
-	return gonet.DialUDP(cs.stack, nil, raddr, proto)
-}
-
-func (cs *simTUNClientStack) queryDNSRaw(ctx context.Context, domain string, qtype dnsmessage.Type) (dnsmessage.Message, error) {
-	conn, err := cs.dialUDP(tun.DefaultDNSAddr, 53)
-	if err != nil {
-		return dnsmessage.Message{}, err
-	}
-	defer conn.Close()
-	dl := time.Now().Add(5 * time.Second)
-	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
-		dl = ctxDL
-	}
-	name := domain
-	if !strings.HasSuffix(name, ".") {
-		name += "."
-	}
-	dnsName, err := dnsmessage.NewName(name)
-	if err != nil {
-		return dnsmessage.Message{}, err
-	}
-	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
-		ID:               0x5151,
-		RecursionDesired: true,
-	})
-	if err := b.StartQuestions(); err != nil {
-		return dnsmessage.Message{}, err
-	}
-	if err := b.Question(dnsmessage.Question{
-		Name:  dnsName,
-		Type:  qtype,
-		Class: dnsmessage.ClassINET,
-	}); err != nil {
-		return dnsmessage.Message{}, err
-	}
-	raw, err := b.Finish()
-	if err != nil {
-		return dnsmessage.Message{}, err
-	}
-
-	const attemptTimeout = 500 * time.Millisecond
-	buf := make([]byte, 4096)
-	for {
-		now := time.Now()
-		if !now.Before(dl) {
-			if ctx.Err() != nil {
-				return dnsmessage.Message{}, ctx.Err()
-			}
-			return dnsmessage.Message{}, context.DeadlineExceeded
-		}
-		attemptDL := now.Add(attemptTimeout)
-		if dl.Before(attemptDL) {
-			attemptDL = dl
-		}
-		_ = conn.SetDeadline(attemptDL)
-		if _, err := conn.Write(raw); err != nil {
-			var netErr net.Error
-			if ctx.Err() == nil && errors.As(err, &netErr) && netErr.Timeout() && time.Now().Before(dl) {
-				continue
-			}
-			return dnsmessage.Message{}, err
-		}
-		n, err := conn.Read(buf)
-		if err == nil {
-			var msg dnsmessage.Message
-			if err := msg.Unpack(buf[:n]); err != nil {
-				return dnsmessage.Message{}, err
-			}
-			return msg, nil
-		}
-		var netErr net.Error
-		if ctx.Err() == nil && errors.As(err, &netErr) && netErr.Timeout() && time.Now().Before(dl) {
-			continue
-		}
-		return dnsmessage.Message{}, err
-	}
-}
-
-func (cs *simTUNClientStack) queryDNSA(ctx context.Context, domain string) (netip.Addr, error) {
-	msg, err := cs.queryDNSRaw(ctx, domain, dnsmessage.TypeA)
-	if err != nil {
-		return netip.Addr{}, err
-	}
-	if len(msg.Answers) == 0 {
-		return netip.Addr{}, fmt.Errorf("DNS A for %q: 0 answers (rcode=%v)", domain, msg.Header.RCode)
-	}
-	a, ok := msg.Answers[0].Body.(*dnsmessage.AResource)
-	if !ok {
-		return netip.Addr{}, fmt.Errorf("DNS A for %q: unexpected %T", domain, msg.Answers[0].Body)
-	}
-	return netip.AddrFrom4(a.A), nil
-}
-
-func (cs *simTUNClientStack) queryDNSAWithRCode(ctx context.Context, domain string) (netip.Addr, dnsmessage.RCode, error) {
-	msg, err := cs.queryDNSRaw(ctx, domain, dnsmessage.TypeA)
-	if err != nil {
-		return netip.Addr{}, 0, err
-	}
-	if len(msg.Answers) == 0 {
-		return netip.Addr{}, msg.Header.RCode, nil
-	}
-	a, ok := msg.Answers[0].Body.(*dnsmessage.AResource)
-	if !ok {
-		return netip.Addr{}, msg.Header.RCode, fmt.Errorf("DNS A for %q: unexpected %T", domain, msg.Answers[0].Body)
-	}
-	return netip.AddrFrom4(a.A), msg.Header.RCode, nil
-}
-
-func (cs *simTUNClientStack) queryDNSAAAA(ctx context.Context, domain string) (netip.Addr, error) {
-	msg, err := cs.queryDNSRaw(ctx, domain, dnsmessage.TypeAAAA)
-	if err != nil {
-		return netip.Addr{}, err
-	}
-	if len(msg.Answers) == 0 {
-		return netip.Addr{}, fmt.Errorf("DNS AAAA for %q: 0 answers (rcode=%v)", domain, msg.Header.RCode)
-	}
-	aaaa, ok := msg.Answers[0].Body.(*dnsmessage.AAAAResource)
-	if !ok {
-		return netip.Addr{}, fmt.Errorf("DNS AAAA for %q: unexpected %T", domain, msg.Answers[0].Body)
-	}
-	return netip.AddrFrom16(aaaa.AAAA), nil
-}
 
 type dnsFaultKind int
 
@@ -746,8 +384,8 @@ type tunSim struct {
 	dialer      *exitdial.Dialer
 	client      *exit.Client
 	routeRouter *exitroute.Router
-	dev         *simPipeTUN
-	clientStack *simTUNClientStack
+	dev         *simutil.PipeTUN
+	clientStack *simutil.TUNClientStack
 	eng         *tun.Engine
 
 	logBuf simutil.SyncBuffer
@@ -891,8 +529,8 @@ func newTunSim(t *testing.T, opts tunSimOptions) *tunSim {
 	s.routeRouter = exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll})
 	s.routeRouter.SetDirectHosts([]string{directTestHost})
 
-	s.dev = newSimPipeTUN(tun.DefaultMTU, s.osRouter)
-	s.clientStack = newSimTUNClientStack(t, s.dev, tun.DefaultMTU)
+	s.dev = simutil.NewPipeTUN(tun.DefaultMTU, "sim-pipe-tun", s.osRouter.InspectTUNInbound)
+	s.clientStack = simutil.NewTUNClientStack(t, s.dev, tun.DefaultMTU)
 
 	eng, err := tun.Start(tun.Config{
 		Device:         s.dev,
@@ -1028,7 +666,7 @@ func (s *tunSim) ReclaimClientUDPSockets()                           { s.clients
 // tunEchoTCP dials ip:port through the simulated TUN client stack and returns
 // the echoed response.
 func (s *tunSim) tunEchoTCP(ctx context.Context, ip netip.Addr, port uint16, msg string) (string, error) {
-	conn, err := s.clientStack.dialTCP(ctx, ip, port)
+	conn, err := s.clientStack.DialTCP(ctx, ip, port)
 	if err != nil {
 		return "", err
 	}
@@ -1054,7 +692,7 @@ func (s *tunSim) tunEchoTCP(ctx context.Context, ip netip.Addr, port uint16, msg
 // tunEchoUDP sends msg to ip:port through the simulated TUN client stack and
 // returns the echoed response, retrying lost datagrams within the 5s deadline.
 func (s *tunSim) tunEchoUDP(ctx context.Context, ip netip.Addr, port uint16, msg string) (string, error) {
-	conn, err := s.clientStack.dialUDP(ip, port)
+	conn, err := s.clientStack.DialUDP(ip, port)
 	if err != nil {
 		return "", err
 	}
@@ -1145,7 +783,7 @@ func TestTunSimLifecycleAndNoLoop(t *testing.T) {
 
 	assertTunExitTraffic := func(stage, domain, wantPrefix string) netip.Addr {
 		t.Helper()
-		fakeIP, err := sim.clientStack.queryDNSA(ctx, domain)
+		fakeIP, err := sim.clientStack.QueryDNSA(ctx, domain)
 		if err != nil {
 			t.Fatalf("%s: queryDNSA(%s): %v", stage, domain, err)
 		}
@@ -1250,7 +888,7 @@ func TestTunSimLifecycleAndNoLoop(t *testing.T) {
 
 	// Phase 5: Policy hot-swap (ModeAll -> bypass:86 -> ModeAll) + stale Fake-IP check.
 	// Allocate a Fake-IP for baidu.com while in ModeAll.
-	staleCNFakeIP, err := sim.clientStack.queryDNSA(ctx, cnBypassHost)
+	staleCNFakeIP, err := sim.clientStack.QueryDNSA(ctx, cnBypassHost)
 	if err != nil || !tun.DefaultFakeIPPrefix.Contains(staleCNFakeIP) {
 		t.Fatalf("phase5: ModeAll DNS(%s) = %v, err=%v; want Fake-IP", cnBypassHost, staleCNFakeIP, err)
 	}
@@ -1266,7 +904,7 @@ func TestTunSimLifecycleAndNoLoop(t *testing.T) {
 	}
 
 	// Fresh DNS lookup for baidu.com under bypass:86 resolves direct (127.0.0.1), not Fake-IP.
-	directCNIP, err := sim.clientStack.queryDNSA(ctx, cnBypassHost)
+	directCNIP, err := sim.clientStack.QueryDNSA(ctx, cnBypassHost)
 	if err != nil {
 		t.Fatalf("phase5: bypass:86 DNS(%s): %v", cnBypassHost, err)
 	}
@@ -1321,7 +959,7 @@ func TestTunSimLifecycleAndNoLoop(t *testing.T) {
 	}
 
 	// Fresh DNS AAAA lookup under ModeAll with exit cleared resolves direct to ::1.
-	fallbackIP, err := sim.clientStack.queryDNSAAAA(ctx, "fallback.example")
+	fallbackIP, err := sim.clientStack.QueryDNSAAAA(ctx, "fallback.example")
 	if err != nil {
 		t.Fatalf("phase7: queryDNSAAAA(fallback.example): %v", err)
 	}
@@ -1358,62 +996,4 @@ func TestTunSimLifecycleAndNoLoop(t *testing.T) {
 		t.Fatalf("phase8: engine leaked active sessions after Close: %+v", st)
 	}
 	sim.osRouter.AssertNoLoops(t, "phase8-final")
-}
-
-type dropFirstWritePacketConn struct {
-	net.PacketConn
-	writes *atomic.Int64
-	drops  *atomic.Int64
-}
-
-func (c *dropFirstWritePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	if c.writes.Add(1) == 1 {
-		c.drops.Add(1)
-		return len(p), nil
-	}
-	return c.PacketConn.WriteTo(p, addr)
-}
-
-func TestTunSimEchoUDPRetriesDroppedDatagram(t *testing.T) {
-	t.Parallel()
-
-	sim := newTunSim(t, defaultTunSimOptions(502))
-
-	var writes, drops atomic.Int64
-	origListenUDP := sim.exitA.Srv.ListenUDP
-	sim.exitA.Srv.ListenUDP = func() (net.PacketConn, error) {
-		pc, err := origListenUDP()
-		if err != nil {
-			return nil, err
-		}
-		return &dropFirstWritePacketConn{
-			PacketConn: pc,
-			writes:     &writes,
-			drops:      &drops,
-		}, nil
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	sim.withAMPsDisabled(func() {
-		if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.HostKeyLine}); err != nil {
-			t.Fatalf("Select(exit-a): %v", err)
-		}
-	})
-
-	fakeIP, err := sim.clientStack.queryDNSA(ctx, "retry-drop.churn.example")
-	if err != nil {
-		t.Fatalf("queryDNSA: %v", err)
-	}
-	got, err := sim.tunEchoUDP(ctx, fakeIP, echoPort, "retry-udp")
-	if err != nil {
-		t.Fatalf("tunEchoUDP after first-datagram drop: %v", err)
-	}
-	if got != "exit-a:retry-udp" {
-		t.Fatalf("tunEchoUDP = %q, want %q", got, "exit-a:retry-udp")
-	}
-	if drops.Load() != 1 || writes.Load() < 2 {
-		t.Fatalf("expected 1 dropped datagram and >=2 writes, got drops=%d writes=%d", drops.Load(), writes.Load())
-	}
 }

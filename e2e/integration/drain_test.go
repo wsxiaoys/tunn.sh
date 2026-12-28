@@ -128,6 +128,7 @@ func (h *spliceHarness) reachableThroughB(since time.Time) time.Duration {
 // deploys stay as fast as without a drain. Its node reconnects to the other
 // edge.
 func TestDrainIdleEdgeExitsAtOnce(t *testing.T) {
+	t.Parallel()
 	h := newSpliceHarness(t)
 	h.moveNodeTo(edgeA)
 

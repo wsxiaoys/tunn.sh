@@ -94,6 +94,7 @@ func (m *directMesh) resumeCallerHome(t *testing.T, switchFile, pidFile string) 
 // sshRun is a started `ssh` whose output the test can inspect once it ends.
 type sshRun struct {
 	cmd    *exec.Cmd
+	stdin  *os.File
 	out    *syncBuf
 	errb   *syncBuf
 	cancel func()
@@ -103,9 +104,22 @@ type sshRun struct {
 // without waiting for it, so the test can drop the transport mid-session.
 func (m *directMesh) startSSH(home, target, cmd string) *sshRun {
 	m.t.Helper()
+	return m.startSSHEnv(home, target, cmd, nil, false)
+}
+
+// startInteractiveSSH is startSSH with extra per-child environment variables
+// and an open stdin pipe so tests can drive stdin-controlled completion instead
+// of wall-clock sleeps.
+func (m *directMesh) startInteractiveSSH(home, target, cmd string, extraEnv []string) *sshRun {
+	m.t.Helper()
+	return m.startSSHEnv(home, target, cmd, extraEnv, true)
+}
+
+func (m *directMesh) startSSHEnv(home, target, cmd string, extraEnv []string, interactive bool) *sshRun {
+	m.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	c := boundedCmd(ctx, filepath.Join(home, "bin", "ssh"), target, cmd)
-	c.Env = append(os.Environ(),
+	env := append(os.Environ(),
 		"HOME="+home,
 		"PATH="+filepath.Join(home, "bin")+":"+os.Getenv("PATH"),
 		"TUNN_CACHE=",
@@ -122,13 +136,35 @@ func (m *directMesh) startSSH(home, target, cmd string) *sshRun {
 		// failing every reattach with EOF until the 60s harness cap.
 		"TUNN_SSH_443=off",
 	)
+	env = append(env, extraEnv...)
+	c.Env = env
+	var (
+		pr, pw *os.File
+		err    error
+	)
+	if interactive {
+		pr, pw, err = os.Pipe()
+		if err != nil {
+			cancel()
+			m.t.Fatal(err)
+		}
+		c.Stdin = pr
+		m.t.Cleanup(func() { _ = pw.Close() })
+	}
 	var out, errb syncBuf
 	c.Stdout, c.Stderr = &out, &errb
 	if err := c.Start(); err != nil {
+		if pr != nil {
+			_ = pr.Close()
+			_ = pw.Close()
+		}
 		cancel()
 		m.t.Fatal(err)
 	}
-	return &sshRun{cmd: c, out: &out, errb: &errb, cancel: cancel}
+	if pr != nil {
+		_ = pr.Close()
+	}
+	return &sshRun{cmd: c, stdin: pw, out: &out, errb: &errb, cancel: cancel}
 }
 
 // wait blocks until the ssh process ends and classifies the outcome.
