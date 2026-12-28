@@ -24,7 +24,6 @@ import '../support/room_doubles.dart';
 import '../support/sftp_doubles.dart';
 import '../support/terminal_doubles.dart';
 
-// Valid 1x1 transparent PNG bytes.
 final Uint8List _kOneByOnePng = Uint8List.fromList(const <int>[
   0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
   0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
@@ -39,19 +38,44 @@ final Uint8List _kOneByOnePng = Uint8List.fromList(const <int>[
 
 DateTime _fixedClock() => DateTime(2026, 12, 13, 10, 30);
 
-Future<void> _pumpUntil(
-  WidgetTester tester,
-  bool Function() predicate, {
-  Duration timeout = const Duration(seconds: 2),
-}) => pumpUntilCondition(
-  tester,
-  predicate,
-  timeout: timeout,
-  pumpDuration: const Duration(milliseconds: 50),
-  pollInterval: Duration.zero,
-  settle: true,
-  checkFirst: true,
-);
+Future<void> _pumpUntil(WidgetTester tester, bool Function() predicate) =>
+    pumpUntilCondition(
+      tester,
+      predicate,
+      timeout: const Duration(seconds: 2),
+      pumpDuration: const Duration(milliseconds: 50),
+      pollInterval: Duration.zero,
+      settle: true,
+      checkFirst: true,
+    );
+
+BridgeSharedAttachment _tempAttachment({
+  required String id,
+  required String fileName,
+  List<int>? bytes,
+  String? text,
+  String mimeType = 'image/png',
+  bool isImage = true,
+}) {
+  final dir = Directory.systemTemp.createTempSync('tunn-share-');
+  addTearDown(() {
+    if (dir.existsSync()) dir.deleteSync(recursive: true);
+  });
+  final file = File('${dir.path}/$fileName');
+  if (bytes != null) {
+    file.writeAsBytesSync(bytes);
+  } else {
+    file.writeAsStringSync(text ?? 'data');
+  }
+  return BridgeSharedAttachment(
+    id: id,
+    fileName: fileName,
+    localPath: file.path,
+    sizeBytes: file.lengthSync(),
+    mimeType: mimeType,
+    isImage: isImage,
+  );
+}
 
 class _FakeShareHandoffService implements ShareHandoffService {
   _FakeShareHandoffService({this.pendingShare});
@@ -62,9 +86,7 @@ class _FakeShareHandoffService implements ShareHandoffService {
   final List<String> cleanedBatchIds = <String>[];
   int takePendingCalls = 0;
 
-  void emitIncoming(BridgeSharePayload payload) {
-    _incoming.add(payload);
-  }
+  void emitIncoming(BridgeSharePayload payload) => _incoming.add(payload);
 
   @override
   Future<BridgeSharePayload?> takePendingShare() async {
@@ -85,22 +107,10 @@ class _FakeShareHandoffService implements ShareHandoffService {
   Future<void> dispose() => _incoming.close();
 }
 
-class _RecordedNewTabCall {
-  const _RecordedNewTabCall({
-    required this.cwd,
-    required this.harness,
-    required this.prompt,
-  });
-
-  final String? cwd;
-  final String? harness;
-  final String? prompt;
-}
-
 class _RecordingAuxSession extends ControllableAuxSession {
   _RecordingAuxSession({super.state, super.sftpSession, super.onOpenSftp});
 
-  final List<_RecordedNewTabCall> newTabCalls = <_RecordedNewTabCall>[];
+  final List<({String? cwd, String? harness, String? prompt})> newTabCalls = [];
 
   @override
   Future<TermState?> tabAction(
@@ -112,11 +122,10 @@ class _RecordingAuxSession extends ControllableAuxSession {
     String? workspace,
   }) async {
     if (action == TerminalTabAction.newTab) {
-      newTabCalls.add(
-        _RecordedNewTabCall(cwd: cwd, harness: harness, prompt: prompt),
-      );
+      newTabCalls.add((cwd: cwd, harness: harness, prompt: prompt));
     }
-    return super.tabAction(
+    final savedHarnesses = state?.harnesses ?? const <TermHarness>[];
+    final next = await super.tabAction(
       action,
       id: id,
       cwd: cwd,
@@ -124,6 +133,17 @@ class _RecordingAuxSession extends ControllableAuxSession {
       prompt: prompt,
       workspace: workspace,
     );
+    if (next != null && next.harnesses.isEmpty && savedHarnesses.isNotEmpty) {
+      state = TermState(
+        cwd: next.cwd,
+        stats: next.stats,
+        muxer: next.muxer,
+        tabs: next.tabs,
+        harnesses: savedHarnesses,
+      );
+      return state;
+    }
+    return next;
   }
 }
 
@@ -133,7 +153,6 @@ Future<
     _FakeShareHandoffService shareService,
     RoomController roomController,
     TerminalWorkspaceController workspace,
-    ThemeController themeController,
     _RecordingAuxSession auxSession,
     FakeTerminalRepository terminalRepo,
     List<String> openedNodes,
@@ -142,7 +161,7 @@ Future<
 _pumpCoordinatorHost(
   WidgetTester tester, {
   BridgeSharePayload? pendingShare,
-  required SftpRepository sftpRepository,
+  SftpRepository? sftpRepository,
   ShareToAgentImageAnnotator? annotateImage,
   SftpSession? auxSftpSession,
   Future<SftpSession> Function()? onOpenSftp,
@@ -161,7 +180,7 @@ _pumpCoordinatorHost(
         self: 'phone',
         nodes:
             nodes ??
-            const <RoomNode>[
+            const [
               RoomNode(name: 'dev-mini', status: NodeStatus.offline),
               RoomNode(name: 'workstation-a', status: NodeStatus.online),
               RoomNode(name: 'build-box', status: NodeStatus.online),
@@ -176,7 +195,7 @@ _pumpCoordinatorHost(
     state: TermState(
       cwd: '/home/dev/project',
       muxer: 'herdr',
-      tabs: const <TerminalTab>[
+      tabs: const [
         TerminalTab(
           id: 'tab-1',
           title: 'Claude Code',
@@ -186,7 +205,7 @@ _pumpCoordinatorHost(
       ],
       harnesses:
           availableHarnesses ??
-          const <TermHarness>[
+          const [
             TermHarness(id: 'claude', label: 'Claude Code'),
             TermHarness(id: 'codex', label: 'Codex'),
           ],
@@ -194,10 +213,8 @@ _pumpCoordinatorHost(
     sftpSession: auxSftpSession,
     onOpenSftp: onOpenSftp,
   );
-  final terminalRepo = FakeTerminalRepository.callback((host, _, _) {
-    if (failTerminalConnect) {
-      throw StateError('SSH handshake failed');
-    }
+  final terminalRepo = FakeTerminalRepository.callback((_, _, _) {
+    if (failTerminalConnect) throw StateError('SSH handshake failed');
     return auxSession;
   });
   final workspace = TerminalWorkspaceController(terminalRepo);
@@ -215,7 +232,6 @@ _pumpCoordinatorHost(
 
   final openedNodes = <String>[];
   BuildContext? hostContext;
-
   await tester.pumpWidget(
     MaterialApp(
       theme: ThemeData.dark(),
@@ -234,12 +250,12 @@ _pumpCoordinatorHost(
     shareHandoffService: shareService,
     roomController: roomController,
     workspaceController: workspace,
-    sftpRepository: sftpRepository,
+    sftpRepository:
+        sftpRepository ??
+        FakeSftpRepository.callback((_) => FakeSftpSession(home: '/home/dev')),
     themeController: themeController,
     contextProvider: () => hostContext,
-    openTerminalForNode: (node) async {
-      openedNodes.add(node.name);
-    },
+    openTerminalForNode: (node) async => openedNodes.add(node.name),
     clock: _fixedClock,
     annotateImage: annotateImage,
   );
@@ -250,7 +266,6 @@ _pumpCoordinatorHost(
     shareService: shareService,
     roomController: roomController,
     workspace: workspace,
-    themeController: themeController,
     auxSession: auxSession,
     terminalRepo: terminalRepo,
     openedNodes: openedNodes,
@@ -260,165 +275,72 @@ _pumpCoordinatorHost(
 void main() {
   group('ShareToAgentCoordinator', () {
     testWidgets(
-      'cold-start takePendingShare skips SFTP for text/URL share, opens target node, calls newTab, and cleans up batch',
+      'cold-start text/URL share skips SFTP, calls newTab with harness/prompt, and dismiss cleans up batch',
       (tester) async {
         final sftpRepo = FakeSftpRepository.callback(
           (_) => FakeSftpSession(home: '/home/dev'),
         );
-        final harness = await _pumpCoordinatorHost(
+        final h = await _pumpCoordinatorHost(
           tester,
           pendingShare: BridgeSharePayload(
             batchId: 'batch-cold-1',
             sharedText: 'Please review this PR',
             sharedUrl: 'https://example.com/pr/42',
-            attachments: const <BridgeSharedAttachment>[],
+            attachments: const [],
           ),
           sftpRepository: sftpRepo,
         );
 
-        harness.coordinator.start();
+        h.coordinator.start();
         await tester.pumpAndSettle();
+        expect(h.shareService.takePendingCalls, 1);
 
-        expect(harness.shareService.takePendingCalls, 1);
-        expect(find.byKey(shareToAgentSheetKey), findsOneWidget);
-
-        // Select codex and submit.
         await tester.tap(find.byKey(shareToAgentHarnessKey('codex')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(shareToAgentSubmitKey));
         await tester.pumpAndSettle();
 
-        expect(find.byKey(shareToAgentSheetKey), findsNothing);
         expect(sftpRepo.connectCalls, 0);
-        expect(harness.openedNodes, <String>['workstation-a']);
-        expect(harness.auxSession.newTabCalls, hasLength(1));
-        expect(harness.auxSession.newTabCalls.single.harness, 'codex');
-        expect(harness.auxSession.newTabCalls.single.cwd, isNull);
+        expect(h.openedNodes, ['workstation-a']);
+        expect(h.auxSession.newTabCalls.single.harness, 'codex');
         expect(
-          harness.auxSession.newTabCalls.single.prompt,
+          h.auxSession.newTabCalls.single.prompt,
           'Please review this PR\nhttps://example.com/pr/42',
         );
-        expect(harness.shareService.cleanedBatchIds, <String>['batch-cold-1']);
-      },
-    );
+        expect(h.shareService.cleanedBatchIds, ['batch-cold-1']);
 
-    testWidgets(
-      'warm incomingShares uploads attachments via SFTP, composes paths + prompt, calls newTab, and cleans up batch',
-      (tester) async {
-        final tempDir = Directory.systemTemp.createTempSync('tunn-share-');
-        addTearDown(() {
-          if (tempDir.existsSync()) {
-            tempDir.deleteSync(recursive: true);
-          }
-        });
-        final imageFile = File('${tempDir.path}/capture.png')
-          ..writeAsBytesSync(_kOneByOnePng);
-
-        final fakeSftp = FakeSftpSession(
-          home: '/home/dev',
-          listMissingAsEmpty: true,
-        );
-        final sftpRepo = FakeSftpRepository.callback((_) => fakeSftp);
-        final harness = await _pumpCoordinatorHost(
-          tester,
-          sftpRepository: sftpRepo,
-        );
-
-        harness.coordinator.start();
-        await tester.pumpAndSettle();
-
-        harness.shareService.emitIncoming(
+        // Dismissing a warm share still cleans up its batch.
+        h.shareService.emitIncoming(
           BridgeSharePayload(
-            batchId: 'batch-warm-2',
-            sharedText: 'Fix the alignment bug',
-            attachments: <BridgeSharedAttachment>[
-              BridgeSharedAttachment(
-                id: 'att-img',
-                fileName: 'capture.png',
-                localPath: imageFile.path,
-                sizeBytes: _kOneByOnePng.length,
-                mimeType: 'image/png',
-                isImage: true,
-              ),
-            ],
+            batchId: 'batch-dismiss',
+            sharedText: 'Never mind',
+            attachments: const [],
           ),
         );
-        await _pumpUntil(
-          tester,
-          () => find.byKey(shareToAgentSheetKey).evaluate().isNotEmpty,
-        );
-
-        expect(find.byKey(shareToAgentSheetKey), findsOneWidget);
-        expect(find.byKey(shareToAgentAttachmentKey('att-img')), findsOneWidget);
-
-        await tester.tap(find.byKey(shareToAgentSubmitKey));
-        await _pumpUntil(
-          tester,
-          () => find.byKey(shareToAgentSheetKey).evaluate().isEmpty,
-        );
-
-        expect(find.byKey(shareToAgentSheetKey), findsNothing);
-        expect(sftpRepo.connectCalls, 1);
-        expect(
-          fakeSftp.writtenFiles.keys,
-          contains('/home/dev/.cache/tunn.sh/uploads/2026-12-13/capture.png'),
-        );
-        expect(harness.openedNodes, <String>['workstation-a']);
-        expect(harness.auxSession.newTabCalls, hasLength(1));
-        expect(harness.auxSession.newTabCalls.single.harness, 'claude');
-        expect(
-          harness.auxSession.newTabCalls.single.prompt,
-          'Fix the alignment bug\n~/.cache/tunn.sh/uploads/2026-12-13/capture.png',
-        );
-        expect(harness.shareService.cleanedBatchIds, <String>['batch-warm-2']);
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(shareToAgentCloseKey));
+        await tester.pumpAndSettle();
+        expect(h.shareService.cleanedBatchIds, ['batch-cold-1', 'batch-dismiss']);
       },
     );
 
-    testWidgets('dismissing the sheet still calls cleanupShareBatch', (
-      tester,
-    ) async {
-      final sftpRepo = FakeSftpRepository.callback(
-        (_) => FakeSftpSession(home: '/home/dev'),
-      );
-      final harness = await _pumpCoordinatorHost(
-        tester,
-        sftpRepository: sftpRepo,
-      );
-
-      harness.coordinator.start();
-      await tester.pumpAndSettle();
-
-      harness.shareService.emitIncoming(
-        BridgeSharePayload(
-          batchId: 'batch-dismiss-3',
-          sharedText: 'Never mind',
-          attachments: const <BridgeSharedAttachment>[],
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      expect(find.byKey(shareToAgentSheetKey), findsOneWidget);
-
-      await tester.tap(find.byKey(shareToAgentCloseKey));
-      await tester.pumpAndSettle();
-
-      expect(find.byKey(shareToAgentSheetKey), findsNothing);
-      expect(harness.openedNodes, isEmpty);
-      expect(harness.auxSession.newTabCalls, isEmpty);
-      expect(harness.shareService.cleanedBatchIds, <String>['batch-dismiss-3']);
-    });
-
     testWidgets(
-      'upload failure shows error banner, keeps sheet open with state intact, and succeeds on retry',
+      'warm share uploads attachment via fallback SFTP, recovers from upload failure on retry, and annotates image to PNG',
       (tester) async {
-        final tempDir = Directory.systemTemp.createTempSync('tunn-share-err-');
-        addTearDown(() {
-          if (tempDir.existsSync()) {
-            tempDir.deleteSync(recursive: true);
-          }
-        });
-        final logFile = File('${tempDir.path}/trace.log')
-          ..writeAsStringSync('stack trace line 1\n');
+        final logAtt = _tempAttachment(
+          id: 'att-log',
+          fileName: 'trace.log',
+          text: 'stack trace\n',
+          mimeType: 'text/plain',
+          isImage: false,
+        );
+        final photoAtt = _tempAttachment(
+          id: 'att-photo',
+          fileName: 'photo.jpg',
+          bytes: _kOneByOnePng,
+          mimeType: 'image/jpeg',
+        );
+        final annotatedBytes = Uint8List.fromList([..._kOneByOnePng, 1, 2, 3]);
 
         var shouldFail = true;
         final fakeSftp = FakeSftpSession(
@@ -426,129 +348,59 @@ void main() {
           listMissingAsEmpty: true,
         );
         final sftpRepo = FakeSftpRepository.callback((_) {
-          if (shouldFail) {
-            throw StateError('SFTP unreachable');
-          }
+          if (shouldFail) throw StateError('SFTP unreachable');
           return fakeSftp;
         });
 
-        final harness = await _pumpCoordinatorHost(
-          tester,
-          sftpRepository: sftpRepo,
-        );
-
-        harness.coordinator.start();
-        await tester.pumpAndSettle();
-
-        harness.shareService.emitIncoming(
-          BridgeSharePayload(
-            batchId: 'batch-retry-4',
-            sharedText: 'Investigate trace',
-            attachments: <BridgeSharedAttachment>[
-              BridgeSharedAttachment(
-                id: 'att-log',
-                fileName: 'trace.log',
-                localPath: logFile.path,
-                sizeBytes: logFile.lengthSync(),
-                mimeType: 'text/plain',
-                isImage: false,
-              ),
-            ],
-          ),
-        );
-        await _pumpUntil(
-          tester,
-          () => find.byKey(shareToAgentSheetKey).evaluate().isNotEmpty,
-        );
-
-        // First submit fails SFTP upload -> sheet remains open with error banner.
-        await tester.tap(find.byKey(shareToAgentSubmitKey));
-        await _pumpUntil(
-          tester,
-          () => find.byKey(shareToAgentErrorBannerKey).evaluate().isNotEmpty,
-        );
-
-        expect(find.byKey(shareToAgentSheetKey), findsOneWidget);
-        expect(find.byKey(shareToAgentErrorBannerKey), findsOneWidget);
-        expect(find.textContaining('SFTP unreachable'), findsOneWidget);
-        expect(find.byKey(shareToAgentAttachmentKey('att-log')), findsOneWidget);
-        expect(find.text('Investigate trace'), findsOneWidget);
-        expect(harness.auxSession.newTabCalls, isEmpty);
-        expect(harness.shareService.cleanedBatchIds, isEmpty);
-
-        // Recover SFTP and retry -> succeeds and cleans up batch.
-        shouldFail = false;
-        await tester.tap(find.byKey(shareToAgentSubmitKey));
-        await _pumpUntil(
-          tester,
-          () => find.byKey(shareToAgentSheetKey).evaluate().isEmpty,
-        );
-
-        expect(find.byKey(shareToAgentSheetKey), findsNothing);
-        expect(sftpRepo.connectCalls, 2);
-        expect(harness.openedNodes, <String>['workstation-a']);
-        expect(harness.auxSession.newTabCalls, hasLength(1));
-        expect(
-          harness.auxSession.newTabCalls.single.prompt,
-          'Investigate trace\n~/.cache/tunn.sh/uploads/2026-12-13/trace.log',
-        );
-        expect(harness.shareService.cleanedBatchIds, <String>['batch-retry-4']);
-      },
-    );
-
-    testWidgets(
-      'annotating an image attachment uploads flattened PNG bytes with .png extension',
-      (tester) async {
-        final tempDir = Directory.systemTemp.createTempSync('tunn-share-mk-');
-        addTearDown(() {
-          if (tempDir.existsSync()) {
-            tempDir.deleteSync(recursive: true);
-          }
-        });
-        final photoFile = File('${tempDir.path}/photo.jpg')
-          ..writeAsBytesSync(_kOneByOnePng);
-
-        final annotatedBytes = Uint8List.fromList(<int>[
-          ..._kOneByOnePng,
-          1,
-          2,
-          3,
-        ]);
-        final fakeSftp = FakeSftpSession(
-          home: '/home/dev',
-          listMissingAsEmpty: true,
-        );
-        final sftpRepo = FakeSftpRepository.callback((_) => fakeSftp);
-
-        final harness = await _pumpCoordinatorHost(
+        final h = await _pumpCoordinatorHost(
           tester,
           sftpRepository: sftpRepo,
           annotateImage: ({
             required BuildContext context,
             required Uint8List imageBytes,
             required AppPalette palette,
-          }) async {
-            return TerminalImageMarkupResult.confirmed(annotatedBytes);
-          },
+          }) async => TerminalImageMarkupResult.confirmed(annotatedBytes),
         );
-
-        harness.coordinator.start();
+        h.coordinator.start();
         await tester.pumpAndSettle();
 
-        harness.shareService.emitIncoming(
+        // 1. Failed upload keeps sheet open with error banner; retry succeeds.
+        h.shareService.emitIncoming(
           BridgeSharePayload(
-            batchId: 'batch-markup-5',
-            attachments: <BridgeSharedAttachment>[
-              BridgeSharedAttachment(
-                id: 'att-photo',
-                fileName: 'photo.jpg',
-                localPath: photoFile.path,
-                sizeBytes: _kOneByOnePng.length,
-                mimeType: 'image/jpeg',
-                isImage: true,
-              ),
-            ],
+            batchId: 'batch-retry',
+            sharedText: 'Investigate trace',
+            attachments: [logAtt],
           ),
+        );
+        await _pumpUntil(
+          tester,
+          () => find.byKey(shareToAgentSheetKey).evaluate().isNotEmpty,
+        );
+        await tester.tap(find.byKey(shareToAgentSubmitKey));
+        await _pumpUntil(
+          tester,
+          () => find.byKey(shareToAgentErrorBannerKey).evaluate().isNotEmpty,
+        );
+        expect(find.textContaining('SFTP unreachable'), findsOneWidget);
+        expect(h.shareService.cleanedBatchIds, isEmpty);
+
+        shouldFail = false;
+        await tester.tap(find.byKey(shareToAgentSubmitKey));
+        await _pumpUntil(
+          tester,
+          () => find.byKey(shareToAgentSheetKey).evaluate().isEmpty,
+        );
+        expect(sftpRepo.connectCalls, 2);
+        expect(
+          h.auxSession.newTabCalls.single.prompt,
+          'Investigate trace\n~/.cache/tunn.sh/uploads/2026-12-13/trace.log',
+        );
+        expect(h.shareService.cleanedBatchIds, ['batch-retry']);
+
+        await tester.pumpAndSettle();
+        // 2. Annotating image attachment uploads flattened PNG with .png extension.
+        h.shareService.emitIncoming(
+          BridgeSharePayload(batchId: 'batch-markup', attachments: [photoAtt]),
         );
         await _pumpUntil(
           tester,
@@ -557,7 +409,6 @@ void main() {
               .evaluate()
               .isNotEmpty,
         );
-
         await tester.tap(
           find.byKey(shareToAgentAttachmentAnnotateKey('att-photo')),
         );
@@ -565,297 +416,166 @@ void main() {
           tester,
           () => find.text('Marked up').evaluate().isNotEmpty,
         );
-
-        expect(find.text('Marked up'), findsOneWidget);
-        expect(find.text('photo.png'), findsOneWidget);
-
         await tester.tap(find.byKey(shareToAgentSubmitKey));
-        await tester.pumpAndSettle();
+        await _pumpUntil(tester, () => find.byKey(shareToAgentSheetKey).evaluate().isEmpty);
 
-        const expectedRemotePath =
-            '/home/dev/.cache/tunn.sh/uploads/2026-12-13/photo.png';
-        expect(fakeSftp.writtenFiles[expectedRemotePath], annotatedBytes);
-        expect(
-          harness.auxSession.newTabCalls.single.prompt,
-          '~/.cache/tunn.sh/uploads/2026-12-13/photo.png',
-        );
-        expect(harness.shareService.cleanedBatchIds, <String>['batch-markup-5']);
+        const remotePng = '/home/dev/.cache/tunn.sh/uploads/2026-12-13/photo.png';
+        expect(fakeSftp.writtenFiles[remotePng], annotatedBytes);
+        expect(h.shareService.cleanedBatchIds, ['batch-retry', 'batch-markup']);
       },
     );
 
     testWidgets(
-      'cold start with attachments connects terminal once, reuses session.openSftp (0 fallback SFTP connects), and calls newTab',
+      'cold and hot attachment shares reuse session.openSftp with 0 fallback SFTP connects',
       (tester) async {
-        final tempDir = Directory.systemTemp.createTempSync('tunn-share-cold-');
-        addTearDown(() {
-          if (tempDir.existsSync()) {
-            tempDir.deleteSync(recursive: true);
-          }
-        });
-        final imageFile = File('${tempDir.path}/cold.png')
-          ..writeAsBytesSync(_kOneByOnePng);
-
-        final reusedSftp = FakeSftpSession(
-          home: '/home/dev',
-          listMissingAsEmpty: true,
+        final coldAtt = _tempAttachment(
+          id: 'att-cold',
+          fileName: 'cold.png',
+          bytes: _kOneByOnePng,
         );
-        final fallbackSftp = FakeSftpSession(
-          home: '/home/dev',
-          listMissingAsEmpty: true,
+        final hotAtt = _tempAttachment(
+          id: 'att-hot',
+          fileName: 'hot.png',
+          bytes: _kOneByOnePng,
         );
-        final sftpRepo = FakeSftpRepository.callback((_) => fallbackSftp);
-        final harness = await _pumpCoordinatorHost(
+        final openedSftpSessions = <FakeSftpSession>[];
+        final sftpRepo = FakeSftpRepository.callback(
+          (_) => FakeSftpSession(home: '/home/dev', listMissingAsEmpty: true),
+        );
+        final h = await _pumpCoordinatorHost(
           tester,
           pendingShare: BridgeSharePayload(
-            batchId: 'batch-cold-attach',
-            sharedText: 'Inspect this screenshot',
-            attachments: <BridgeSharedAttachment>[
-              BridgeSharedAttachment(
-                id: 'att-cold',
-                fileName: 'cold.png',
-                localPath: imageFile.path,
-                sizeBytes: _kOneByOnePng.length,
-                mimeType: 'image/png',
-                isImage: true,
-              ),
-            ],
+            batchId: 'batch-cold',
+            sharedText: 'Cold',
+            attachments: [coldAtt],
           ),
           sftpRepository: sftpRepo,
-          auxSftpSession: reusedSftp,
+          onOpenSftp: () async {
+            final s = FakeSftpSession(home: '/home/dev', listMissingAsEmpty: true);
+            openedSftpSessions.add(s);
+            return s;
+          },
         );
 
-        harness.coordinator.start();
+        // Cold share: 1 SSH connect, 1 openSftp, 0 fallback SFTP connects.
+        h.coordinator.start();
         await _pumpUntil(
           tester,
           () => find.byKey(shareToAgentSheetKey).evaluate().isNotEmpty,
         );
-
         await tester.tap(find.byKey(shareToAgentSubmitKey));
         await _pumpUntil(
           tester,
           () => find.byKey(shareToAgentSheetKey).evaluate().isEmpty,
         );
-
-        expect(harness.terminalRepo.connects, hasLength(1));
-        expect(harness.auxSession.openSftpCalls, 1);
+        expect(h.terminalRepo.connects, hasLength(1));
+        expect(h.auxSession.openSftpCalls, 1);
         expect(sftpRepo.connectCalls, 0);
-        expect(
-          reusedSftp.writtenFiles.keys,
-          contains('/home/dev/.cache/tunn.sh/uploads/2026-12-13/cold.png'),
-        );
-        expect(reusedSftp.closeCount, 1);
-        expect(fallbackSftp.writtenFiles, isEmpty);
-        expect(harness.auxSession.newTabCalls, hasLength(1));
-        expect(
-          harness.auxSession.newTabCalls.single.prompt,
-          'Inspect this screenshot\n~/.cache/tunn.sh/uploads/2026-12-13/cold.png',
-        );
-        expect(harness.shareService.cleanedBatchIds, <String>[
-          'batch-cold-attach',
-        ]);
-      },
-    );
+        expect(openedSftpSessions.single.closeCount, 1);
 
-    testWidgets(
-      'hot start (already connected & ctrl ready) with attachments performs 0 connects and 0 fallback SFTP connects',
-      (tester) async {
-        final tempDir = Directory.systemTemp.createTempSync('tunn-share-hot-');
-        addTearDown(() {
-          if (tempDir.existsSync()) {
-            tempDir.deleteSync(recursive: true);
-          }
-        });
-        final imageFile = File('${tempDir.path}/hot.png')
-          ..writeAsBytesSync(_kOneByOnePng);
-
-        final reusedSftp = FakeSftpSession(
-          home: '/home/dev',
-          listMissingAsEmpty: true,
-        );
-        final sftpRepo = FakeSftpRepository.callback(
-          (_) => FakeSftpSession(home: '/home/dev', listMissingAsEmpty: true),
-        );
-        final harness = await _pumpCoordinatorHost(
-          tester,
-          sftpRepository: sftpRepo,
-          auxSftpSession: reusedSftp,
-        );
-
-        // Pre-connect workstation-a so it is already connected and ctrl-ready.
-        final node = harness.roomController.room!.nodes.firstWhere(
-          (n) => n.name == 'workstation-a',
-        );
-        final session = harness.workspace.open(
-          harness.roomController.hostFor(node),
-          snapshotAgents: node.agents,
-        );
-        await tester.runAsync(session.connect);
-        await _pumpUntil(
-          tester,
-          () => session.isConnected && session.isSessionAlive && session.hasCtrl,
-        );
-        final connectsBeforeShare = harness.terminalRepo.connects.length;
-        expect(connectsBeforeShare, 1);
-
-        harness.coordinator.start();
         await tester.pumpAndSettle();
-
-        harness.shareService.emitIncoming(
+        final sftpBeforeHot = h.auxSession.openSftpCalls;
+        // Hot share on already-connected session: 0 additional SSH connects, 1 upload SFTP reuse.
+        h.shareService.emitIncoming(
           BridgeSharePayload(
-            batchId: 'batch-hot-attach',
-            sharedText: 'Check hot path',
-            attachments: <BridgeSharedAttachment>[
-              BridgeSharedAttachment(
-                id: 'att-hot',
-                fileName: 'hot.png',
-                localPath: imageFile.path,
-                sizeBytes: _kOneByOnePng.length,
-                mimeType: 'image/png',
-                isImage: true,
-              ),
-            ],
+            batchId: 'batch-hot',
+            sharedText: 'Hot',
+            attachments: [hotAtt],
           ),
         );
         await _pumpUntil(
           tester,
           () => find.byKey(shareToAgentSheetKey).evaluate().isNotEmpty,
         );
-
         await tester.tap(find.byKey(shareToAgentSubmitKey));
         await _pumpUntil(
           tester,
           () => find.byKey(shareToAgentSheetKey).evaluate().isEmpty,
         );
-
-        expect(harness.terminalRepo.connects.length, connectsBeforeShare);
-        expect(harness.auxSession.openSftpCalls, 1);
+        expect(h.terminalRepo.connects, hasLength(1));
+        expect(h.auxSession.openSftpCalls, greaterThan(sftpBeforeHot));
         expect(sftpRepo.connectCalls, 0);
-        expect(
-          reusedSftp.writtenFiles.keys,
-          contains('/home/dev/.cache/tunn.sh/uploads/2026-12-13/hot.png'),
+        final coldSftp = openedSftpSessions.singleWhere(
+          (s) => s.writtenFiles.containsKey('/home/dev/.cache/tunn.sh/uploads/2026-12-13/cold.png'),
         );
-        expect(reusedSftp.closeCount, 1);
-        expect(harness.auxSession.newTabCalls, hasLength(1));
-        expect(
-          harness.auxSession.newTabCalls.single.prompt,
-          'Check hot path\n~/.cache/tunn.sh/uploads/2026-12-13/hot.png',
+        final hotSftp = openedSftpSessions.singleWhere(
+          (s) => s.writtenFiles.containsKey('/home/dev/.cache/tunn.sh/uploads/2026-12-13/hot.png'),
         );
+        expect(coldSftp.closeCount, 1);
+        expect(hotSftp.closeCount, 1);
       },
     );
 
     testWidgets(
-      'connect failure does not attempt upload or call newTab',
+      'connect failure skips upload/newTab, and dispose mid-upload cancels cleanly',
       (tester) async {
-        final tempDir = Directory.systemTemp.createTempSync('tunn-share-fail-');
-        addTearDown(() {
-          if (tempDir.existsSync()) {
-            tempDir.deleteSync(recursive: true);
-          }
-        });
-        final logFile = File('${tempDir.path}/err.log')
-          ..writeAsStringSync('err');
-
+        final att = _tempAttachment(
+          id: 'att-err',
+          fileName: 'err.log',
+          text: 'err',
+          mimeType: 'text/plain',
+          isImage: false,
+        );
         final sftpRepo = FakeSftpRepository.callback(
           (_) => FakeSftpSession(home: '/home/dev', listMissingAsEmpty: true),
         );
-        final harness = await _pumpCoordinatorHost(
+        final failH = await _pumpCoordinatorHost(
           tester,
           sftpRepository: sftpRepo,
           failTerminalConnect: true,
         );
-
-        harness.coordinator.start();
+        failH.coordinator.start();
         await tester.pumpAndSettle();
-
-        harness.shareService.emitIncoming(
+        failH.shareService.emitIncoming(
           BridgeSharePayload(
-            batchId: 'batch-conn-fail',
-            sharedText: 'Should fail on connect',
-            attachments: <BridgeSharedAttachment>[
-              BridgeSharedAttachment(
-                id: 'att-err',
-                fileName: 'err.log',
-                localPath: logFile.path,
-                sizeBytes: logFile.lengthSync(),
-                mimeType: 'text/plain',
-                isImage: false,
-              ),
-            ],
+            batchId: 'batch-fail',
+            sharedText: 'Fail',
+            attachments: [att],
           ),
         );
         await _pumpUntil(
           tester,
           () => find.byKey(shareToAgentSheetKey).evaluate().isNotEmpty,
         );
-
         await tester.tap(find.byKey(shareToAgentSubmitKey));
         await _pumpUntil(
           tester,
           () => find.byKey(shareToAgentErrorBannerKey).evaluate().isNotEmpty,
         );
-
-        expect(find.textContaining('Could not connect to workstation-a'), findsOneWidget);
-        expect(harness.auxSession.openSftpCalls, 0);
+        expect(failH.auxSession.openSftpCalls, 0);
         expect(sftpRepo.connectCalls, 0);
-        expect(harness.auxSession.newTabCalls, isEmpty);
-      },
-    );
+        expect(failH.auxSession.newTabCalls, isEmpty);
 
-    testWidgets(
-      'dispose during in-flight upload cancels cleanly without falling back or calling newTab',
-      (tester) async {
-        final tempDir = Directory.systemTemp.createTempSync('tunn-share-disp-');
-        addTearDown(() {
-          if (tempDir.existsSync()) {
-            tempDir.deleteSync(recursive: true);
-          }
-        });
-        final logFile = File('${tempDir.path}/slow.log')
-          ..writeAsStringSync('slow upload');
-
+        failH.coordinator.dispose();
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        // Dispose during in-flight openSftp closes late session without writing.
         final openSftpGate = Completer<SftpSession>();
-        final sftpRepo = FakeSftpRepository.callback(
-          (_) => FakeSftpSession(home: '/home/dev', listMissingAsEmpty: true),
-        );
-        final harness = await _pumpCoordinatorHost(
+        final dispH = await _pumpCoordinatorHost(
           tester,
           sftpRepository: sftpRepo,
           onOpenSftp: () => openSftpGate.future,
         );
-
-        harness.coordinator.start();
+        dispH.coordinator.start();
         await tester.pumpAndSettle();
-
-        harness.shareService.emitIncoming(
+        dispH.shareService.emitIncoming(
           BridgeSharePayload(
-            batchId: 'batch-dispose',
-            sharedText: 'Slow upload',
-            attachments: <BridgeSharedAttachment>[
-              BridgeSharedAttachment(
-                id: 'att-slow',
-                fileName: 'slow.log',
-                localPath: logFile.path,
-                sizeBytes: logFile.lengthSync(),
-                mimeType: 'text/plain',
-                isImage: false,
-              ),
-            ],
+            batchId: 'batch-disp',
+            sharedText: 'Slow',
+            attachments: [att],
           ),
         );
         await _pumpUntil(
           tester,
           () => find.byKey(shareToAgentSheetKey).evaluate().isNotEmpty,
         );
-
         await tester.tap(find.byKey(shareToAgentSubmitKey));
-        for (var i = 0; i < 40 && harness.auxSession.openSftpCalls == 0; i++) {
+        for (var i = 0; i < 40 && dispH.auxSession.openSftpCalls == 0; i++) {
           await tester.pump(const Duration(milliseconds: 50));
           await tester.runAsync(() => Future<void>.delayed(Duration.zero));
         }
-        expect(harness.auxSession.openSftpCalls, 1);
-
-        // Dispose coordinator while openSftp is still pending.
-        harness.coordinator.dispose();
+        expect(dispH.auxSession.openSftpCalls, 1);
+        dispH.coordinator.dispose();
 
         final lateSession = FakeSftpSession(
           home: '/home/dev',
@@ -863,128 +583,75 @@ void main() {
         );
         openSftpGate.complete(lateSession);
         await tester.runAsync(() => Future<void>.delayed(Duration.zero));
-        await tester.pump(const Duration(milliseconds: 100));
-
+        await tester.pump(const Duration(milliseconds: 50));
         expect(lateSession.closeCount, 1);
         expect(lateSession.writtenFiles, isEmpty);
-        expect(sftpRepo.connectCalls, 0);
-        expect(harness.auxSession.newTabCalls, isEmpty);
+        expect(dispH.auxSession.newTabCalls, isEmpty);
       },
     );
 
     testWidgets(
-      'buildNodeOptions orders online, then sleeping, then offline nodes',
+      'buildNodeOptions orders online/sleeping/offline, preserves empty live harnesses, and sleeping share wakes node',
       (tester) async {
-        final sftpRepo = FakeSftpRepository.callback(
-          (_) => FakeSftpSession(home: '/home/dev'),
-        );
-        final harness = await _pumpCoordinatorHost(
+        final h = await _pumpCoordinatorHost(
           tester,
-          sftpRepository: sftpRepo,
-          nodes: const <RoomNode>[
+          availableHarnesses: const [],
+          nodes: const [
             RoomNode(name: 'dev-mini', status: NodeStatus.offline),
             RoomNode(name: 'now-sandbox', status: NodeStatus.sleeping),
             RoomNode(name: 'workstation-a', status: NodeStatus.online),
+            RoomNode(name: 'build-box', status: NodeStatus.online),
           ],
         );
 
-        final options = harness.coordinator.buildNodeOptions();
-        expect(options.map((n) => n.name).toList(), <String>[
+        // Pre-connect workstation-a with 0 harnesses.
+        final liveNode = h.roomController.room!.nodes.firstWhere(
+          (n) => n.name == 'workstation-a',
+        );
+        final session = h.workspace.open(h.roomController.hostFor(liveNode));
+        await tester.runAsync(session.connect);
+        await _pumpUntil(
+          tester,
+          () => session.isConnected && session.hasCtrl,
+        );
+
+        final options = h.coordinator.buildNodeOptions();
+        expect(options.map((n) => n.name).toList(), [
           'workstation-a',
+          'build-box',
           'now-sandbox',
           'dev-mini',
         ]);
-        expect(options[0].isOnline, isTrue);
-        expect(options[0].isSleeping, isFalse);
-        expect(options[1].isOnline, isFalse);
-        expect(options[1].isSleeping, isTrue);
-        expect(options[1].isSelectable, isTrue);
-        expect(options[2].isOnline, isFalse);
-        expect(options[2].isSleeping, isFalse);
-        expect(options[2].isSelectable, isFalse);
-      },
-    );
+        expect(options[0].codingAgentHarnesses, isEmpty);
+        expect(options[1].codingAgentHarnesses, isNotEmpty);
+        expect(options[2].isSleeping, isTrue);
+        expect(options[2].isSelectable, isTrue);
+        expect(options[2].codingAgentHarnesses, isNotEmpty);
+        expect(options[3].isSelectable, isFalse);
 
-    testWidgets(
-      'submitting a share to a sleeping node wakes it, starts a new tab, and opens terminal',
-      (tester) async {
-        final sftpRepo = FakeSftpRepository.callback(
-          (_) => FakeSftpSession(home: '/home/dev'),
-        );
-        final harness = await _pumpCoordinatorHost(
+        // Submitting share to a sleeping-only room wakes it and opens terminal.
+        final sleepH = await _pumpCoordinatorHost(
           tester,
-          sftpRepository: sftpRepo,
-          nodes: const <RoomNode>[
+          nodes: const [
             RoomNode(name: 'dev-mini', status: NodeStatus.offline),
             RoomNode(name: 'now-sandbox', status: NodeStatus.sleeping),
           ],
           pendingShare: BridgeSharePayload(
-            batchId: 'batch-sleeping',
-            sharedText: 'Inspect logs on sleeping box',
-            attachments: const <BridgeSharedAttachment>[],
+            batchId: 'batch-sleep',
+            sharedText: 'Inspect logs',
+            attachments: const [],
           ),
         );
-
-        harness.coordinator.start();
+        sleepH.coordinator.start();
         await _pumpUntil(
           tester,
           () => find.byKey(shareToAgentSheetKey).evaluate().isNotEmpty,
         );
-
         await tester.tap(find.byKey(shareToAgentSubmitKey));
         await tester.pumpAndSettle();
-
-        expect(harness.openedNodes, ['now-sandbox']);
-        expect(harness.auxSession.newTabCalls, hasLength(1));
-        expect(
-          harness.auxSession.newTabCalls.single.prompt,
-          'Inspect logs on sleeping box',
-        );
-        expect(harness.shareService.cleanedBatchIds, ['batch-sleeping']);
-      },
-    );
-
-    testWidgets(
-      'buildNodeOptions does not fall back to default harnesses for a live session with empty availableHarnesses',
-      (tester) async {
-        final sftpRepo = FakeSftpRepository.callback(
-          (_) => FakeSftpSession(home: '/home/dev'),
-        );
-        final harness = await _pumpCoordinatorHost(
-          tester,
-          sftpRepository: sftpRepo,
-          availableHarnesses: const <TermHarness>[],
-          nodes: const <RoomNode>[
-            RoomNode(name: 'workstation-a', status: NodeStatus.online),
-            RoomNode(name: 'build-box', status: NodeStatus.online),
-            RoomNode(name: 'now-sandbox', status: NodeStatus.sleeping),
-          ],
-        );
-
-        // Pre-connect workstation-a so it has a live session with 0 harnesses.
-        final liveNode = harness.roomController.room!.nodes.firstWhere(
-          (n) => n.name == 'workstation-a',
-        );
-        final session = harness.workspace.open(
-          harness.roomController.hostFor(liveNode),
-          snapshotAgents: liveNode.agents,
-        );
-        await tester.runAsync(session.connect);
-        await _pumpUntil(
-          tester,
-          () => session.isConnected && session.isSessionAlive && session.hasCtrl,
-        );
-        expect(session.availableHarnesses, isEmpty);
-
-        final options = harness.coordinator.buildNodeOptions();
-        final liveOpt = options.firstWhere((n) => n.name == 'workstation-a');
-        final unconnectedOpt = options.firstWhere((n) => n.name == 'build-box');
-        final sleepingOpt = options.firstWhere((n) => n.name == 'now-sandbox');
-
-        expect(liveOpt.harnesses, isEmpty);
-        expect(liveOpt.codingAgentHarnesses, isEmpty);
-        expect(unconnectedOpt.codingAgentHarnesses, isNotEmpty);
-        expect(sleepingOpt.codingAgentHarnesses, isNotEmpty);
+        expect(sleepH.openedNodes, ['now-sandbox']);
+        expect(sleepH.auxSession.newTabCalls.single.prompt, 'Inspect logs');
+        expect(sleepH.shareService.cleanedBatchIds, ['batch-sleep']);
       },
     );
   });

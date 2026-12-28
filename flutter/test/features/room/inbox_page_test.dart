@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart'
     show TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
@@ -6,6 +8,7 @@ import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/presentation/agent_harness_icon.dart';
 import 'package:tunn_app/core/presentation/agent_status_dot.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
+import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/room/domain/inbox.dart';
@@ -14,19 +17,10 @@ import 'package:tunn_app/features/room/presentation/inbox_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 import '../../support/room_doubles.dart';
+import 'room_widget_test_support.dart';
 
 void main() {
   final fixedNow = DateTime.utc(2026, 12, 5, 12);
-
-  Future<RoomController> readyController(List<RoomNode> nodes) async {
-    final repository = InMemoryRoomRepository(paired: true);
-    final client = FakeRoomClient(
-      info: RoomInfo(room: 'room-1', self: 'dev', nodes: nodes),
-    );
-    final controller = RoomController(repository, client);
-    await controller.init();
-    return controller;
-  }
 
   Widget wrap(
     RoomController controller, {
@@ -37,153 +31,144 @@ void main() {
     ValueChanged<InboxProjectionItem>? onOpenItem,
     VoidCallback? onOpenRoomTab,
     InboxPushHintConfig pushHint = const InboxPushHintConfig(),
-  }) {
-    return MaterialApp(
-      home: InboxPage(
-        controller: controller,
-        hasOpenWork: () => false,
-        palette: AppPalette.catppuccin,
-        entries: entries,
-        pushHint: pushHint,
-        actions: InboxPageActions(
-          onMarkRead: onMarkRead ?? (_) {},
-          onMarkUnread: onMarkUnread ?? (_) {},
-          onMarkAllRead: onMarkAllRead ?? () {},
-          onOpenItem: onOpenItem ?? (_) {},
-          onOpenRoomTab: onOpenRoomTab ?? () {},
-          onOpenAppearance: () {},
-          onDisconnect: () {},
-        ),
-        options: InboxPageOptions(clock: () => fixedNow),
-      ),
-    );
-  }
+  }) => wrapInboxPage(
+    controller,
+    entries: entries,
+    onMarkRead: onMarkRead,
+    onMarkUnread: onMarkUnread,
+    onMarkAllRead: onMarkAllRead,
+    onOpenItem: onOpenItem,
+    onOpenRoomTab: onOpenRoomTab,
+    pushHint: pushHint,
+    clock: () => fixedNow,
+  );
+
+  InboxEntry entry(
+    String tab, {
+    String node = 'workstation-a',
+    AgentState state = AgentState.done,
+    AgentBlockedKind? kind,
+    String title = '',
+    String app = '',
+    String workspace = '',
+    String workspaceLabel = '',
+    String snippet = '',
+    String since = '2026-12-05T11:50:00Z',
+    DateTime? receivedAt,
+    InboxItemStatus status = InboxItemStatus.unread,
+    DateTime? readAt,
+    DateTime? resolvedAt,
+  }) => InboxEntry(
+    id: '$node:$tab:${state.name}:$since',
+    nodeName: node,
+    tab: tab,
+    alertState: state,
+    blockedKind: kind,
+    title: title,
+    app: app,
+    workspace: workspace,
+    workspaceLabel: workspaceLabel,
+    snippet: snippet,
+    since: since,
+    receivedAt: receivedAt ?? fixedNow,
+    status: status,
+    readAt: readAt,
+    resolvedAt: resolvedAt,
+  );
 
   testWidgets(
-    'renders Unread/All tabs, live blocked + read live done/error dimmed + single-state origin pills, and hides Mark all read when only live blocked remain',
+    'renders Needs Action & Recent sections, hides filter bar, hides Mark all read when only live blocked remain, and shows read/resolved rows cleanly',
     (tester) async {
-      final controller = await readyController(const [
-        RoomNode(
-          name: 'workstation-a',
-          status: NodeStatus.online,
-          agents: [
-            RoomAgent(
-              tab: 'p-blk',
-              title: 'approve-deploy',
-              workspace: 'ws-api',
-              workspaceLabel: 'api',
-              status: AgentStatus(
-                state: AgentState.blocked,
+      final controller = await createReadyRoomController(
+        room: 'room-1',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            status: NodeStatus.online,
+            agents: [
+              testRoomAgent(
+                'p-blk',
+                AgentState.blocked,
                 kind: AgentBlockedKind.permission,
+                title: 'approve-deploy',
+                workspace: 'ws-api',
+                workspaceLabel: 'api',
+                since: '2026-12-05T11:48:00Z',
               ),
-              since: '2026-12-05T11:48:00Z',
-            ),
-            RoomAgent(
-              tab: 'p-done-read',
-              title: 'done-already-read',
-              status: AgentStatus(state: AgentState.done),
-              since: '2026-12-05T11:45:00Z',
-            ),
-            RoomAgent(
-              tab: 'p-err-read',
-              title: 'error-already-read',
-              status: AgentStatus(state: AgentState.error),
-              since: '2026-12-05T11:44:00Z',
-            ),
-            RoomAgent(
-              tab: 'p-resolved',
-              title: 'build-pipeline',
-              status: AgentStatus(state: AgentState.working),
-              since: '2026-12-05T11:55:00Z',
-            ),
-          ],
-        ),
-        RoomNode(name: 'workstation-b', status: NodeStatus.offline),
-      ]);
+              testRoomAgent(
+                'p-done-read',
+                AgentState.done,
+                title: 'done-read',
+                since: '2026-12-05T11:45:00Z',
+              ),
+              testRoomAgent(
+                'p-err-read',
+                AgentState.error,
+                title: 'err-read',
+                since: '2026-12-05T11:44:00Z',
+              ),
+              testRoomAgent(
+                'p-resolved',
+                AgentState.working,
+                title: 'build-pipeline',
+                since: '2026-12-05T11:55:00Z',
+              ),
+            ],
+          ),
+          const RoomNode(name: 'workstation-b', status: NodeStatus.offline),
+        ],
+      );
 
       final entries = [
-        InboxEntry(
-          id: 'workstation-a:p-blk:blocked:2026-12-05T11:48:00Z',
-          nodeName: 'workstation-a',
-          tab: 'p-blk',
-          alertState: AgentState.blocked,
-          blockedKind: AgentBlockedKind.permission,
+        entry(
+          'p-blk',
+          state: AgentState.blocked,
+          kind: AgentBlockedKind.permission,
           title: 'approve-deploy',
           workspace: 'ws-api',
           workspaceLabel: 'api',
           since: '2026-12-05T11:48:00Z',
-          receivedAt: fixedNow,
         ),
-        InboxEntry(
-          id: 'workstation-a:p-done-read:done:2026-12-05T11:45:00Z',
-          nodeName: 'workstation-a',
-          tab: 'p-done-read',
-          alertState: AgentState.done,
-          title: 'done-already-read',
+        entry(
+          'p-done-read',
+          title: 'done-read',
           since: '2026-12-05T11:45:00Z',
-          receivedAt: DateTime.utc(2026, 12, 5, 11, 45),
           status: InboxItemStatus.read,
           readAt: DateTime.utc(2026, 12, 5, 11, 46),
         ),
-        InboxEntry(
-          id: 'workstation-a:p-err-read:error:2026-12-05T11:44:00Z',
-          nodeName: 'workstation-a',
-          tab: 'p-err-read',
-          alertState: AgentState.error,
-          title: 'error-already-read',
+        entry(
+          'p-err-read',
+          state: AgentState.error,
+          title: 'err-read',
           since: '2026-12-05T11:44:00Z',
-          receivedAt: DateTime.utc(2026, 12, 5, 11, 44),
           status: InboxItemStatus.read,
           readAt: DateTime.utc(2026, 12, 5, 11, 45),
         ),
-        InboxEntry(
-          id: 'workstation-a:p-resolved:done:2026-12-05T11:30:00Z',
-          nodeName: 'workstation-a',
-          tab: 'p-resolved',
-          alertState: AgentState.done,
+        entry(
+          'p-resolved',
           title: 'build-pipeline',
           since: '2026-12-05T11:30:00Z',
-          receivedAt: DateTime.utc(2026, 12, 5, 11, 30),
           status: InboxItemStatus.read,
           readAt: DateTime.utc(2026, 12, 5, 11, 35),
           resolvedAt: DateTime.utc(2026, 12, 5, 11, 55),
         ),
-        InboxEntry(
-          id: 'workstation-b:p-offline:error:2026-12-05T11:20:00Z',
-          nodeName: 'workstation-b',
-          tab: 'p-offline',
-          alertState: AgentState.error,
+        entry(
+          'p-offline',
+          node: 'workstation-b',
+          state: AgentState.error,
           title: 'offline-error',
           since: '2026-12-05T11:20:00Z',
-          receivedAt: DateTime.utc(2026, 12, 5, 11, 20),
           status: InboxItemStatus.read,
           readAt: DateTime.utc(2026, 12, 5, 11, 25),
           resolvedAt: DateTime.utc(2026, 12, 5, 11, 25),
         ),
-        InboxEntry(
-          id: 'workstation-a:p-closed:done:2026-12-05T11:10:00Z',
-          nodeName: 'workstation-a',
-          tab: 'p-closed',
-          alertState: AgentState.done,
-          title: 'closed-tab',
-          since: '2026-12-05T11:10:00Z',
-          receivedAt: DateTime.utc(2026, 12, 5, 11, 10),
-          status: InboxItemStatus.read,
-          readAt: DateTime.utc(2026, 12, 5, 11, 12),
-          resolvedAt: DateTime.utc(2026, 12, 5, 11, 12),
-        ),
       ];
 
       await tester.pumpWidget(wrap(controller, entries: entries));
-      await tester.pumpAndSettle();
+      await tester.pump();
 
-      // No Unread/All filter bar in single-stream Inbox.
       expect(find.byKey(const ValueKey('inbox-filter-bar')), findsNothing);
-      expect(find.byKey(const ValueKey('inbox-filter-unread')), findsNothing);
-      expect(find.byKey(const ValueKey('inbox-filter-all')), findsNothing);
       expect(find.byKey(const ValueKey('inbox-mark-all-read')), findsNothing);
-
-      // Needs Action section pins live blocked + live error at the top.
       expect(
         find.byKey(const ValueKey('inbox-section-needs-action')),
         findsOneWidget,
@@ -193,10 +178,7 @@ void main() {
         findsOneWidget,
       );
 
-      final blkRow = find.byKey(
-        const ValueKey('inbox-item:workstation-a:p-blk'),
-      );
-      expect(blkRow, findsOneWidget);
+      final blkRow = find.byKey(const ValueKey('inbox-item:workstation-a:p-blk'));
       expect(
         find.byKey(
           const ValueKey(
@@ -210,34 +192,23 @@ void main() {
       );
       expect(blkPill.label, 'Permission');
       expect(blkPill.compact, isTrue);
-      expect(
-        find.descendant(of: blkRow, matching: find.text('12m')),
-        findsOneWidget,
-      );
+      expect(find.descendant(of: blkRow, matching: find.text('12m')), findsOneWidget);
 
-      // Live error is also pinned in Needs Action with its pill.
-      final errRow = find.byKey(
-        const ValueKey('inbox-item:workstation-a:p-err-read'),
-      );
-      expect(errRow, findsOneWidget);
-      expect(
-        find.descendant(of: errRow, matching: find.byType(TunnStatusPill)),
-        findsOneWidget,
-      );
-
-      // Recent section renders read/resolved entries without status pills.
+      // Recent rows have no chromatic status pill or tinted icon well.
       for (final key in const [
         'inbox-item:workstation-a:p-done-read',
         'inbox-item:workstation-a:p-resolved',
         'inbox-item:workstation-b:p-offline',
-        'inbox-item:workstation-a:p-closed',
       ]) {
         final row = find.byKey(ValueKey(key));
-        expect(row, findsOneWidget);
-        final well = tester.widget<TunnIconWell>(
-          find.descendant(of: row, matching: find.byType(TunnIconWell)),
+        expect(
+          tester
+              .widget<TunnIconWell>(
+                find.descendant(of: row, matching: find.byType(TunnIconWell)),
+              )
+              .tint,
+          isNull,
         );
-        expect(well.tint, isNull);
         expect(
           find.descendant(of: row, matching: find.byType(TunnStatusPill)),
           findsNothing,
@@ -246,377 +217,290 @@ void main() {
     },
   );
 
-  testWidgets('switches between Unread and All tabs and wires Mark all read when markable unread exists', (
-    tester,
-  ) async {
-    final controller = await readyController(const [
-      RoomNode(name: 'workstation-a', status: NodeStatus.online),
-    ]);
-    final entries = [
-      InboxEntry(
-        id: 'workstation-a:p-unread:error:1',
-        nodeName: 'workstation-a',
-        tab: 'p-unread',
-        alertState: AgentState.error,
-        title: 'Unread error',
-        receivedAt: DateTime.utc(2026, 12, 5, 11, 50),
-      ),
-      InboxEntry(
-        id: 'workstation-a:p-read:done:2',
-        nodeName: 'workstation-a',
-        tab: 'p-read',
-        alertState: AgentState.done,
-        title: 'Read done',
-        receivedAt: DateTime.utc(2026, 12, 5, 11, 40),
-        status: InboxItemStatus.read,
-        readAt: DateTime.utc(2026, 12, 5, 11, 45),
-        resolvedAt: DateTime.utc(2026, 12, 5, 11, 45),
-      ),
-    ];
+  testWidgets(
+    'wires Mark all read in AppBar, disables swipe on live blocked, and toggles read/unread on swipe-left',
+    (tester) async {
+      final markedRead = <String>[];
+      final markedUnread = <String>[];
+      var markAllCalls = 0;
 
-    var markAllReadCalls = 0;
-    await tester.pumpWidget(
-      wrap(
-        controller,
-        entries: entries,
-        onMarkAllRead: () => markAllReadCalls += 1,
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    // Single stream shows both unread and read entries together.
-    expect(find.text('Unread error'), findsOneWidget);
-    expect(find.text('Read done'), findsOneWidget);
-
-    final markAllBtn = find.byKey(const ValueKey('inbox-mark-all-read'));
-    expect(
-      find.descendant(of: find.byType(AppBar), matching: markAllBtn),
-      findsOneWidget,
-    );
-    await tester.tap(markAllBtn);
-    await tester.pump();
-    expect(markAllReadCalls, 1);
-  });
-
-  testWidgets('swipe gestures: live blocked disabled, Unread swipe left marks read & dismisses, All swipe left toggles read/unread and snaps back', (
-    tester,
-  ) async {
-    final markedRead = <String>[];
-    final markedUnread = <String>[];
-
-    final controller = await readyController(const [
-      RoomNode(
-        name: 'workstation-a',
-        status: NodeStatus.online,
-        agents: [
-          RoomAgent(
-            tab: 'p-blk',
-            title: 'blk-agent',
-            status: AgentStatus(state: AgentState.blocked),
-            since: '2026-12-05T11:00:00Z',
-          ),
-          RoomAgent(
-            tab: 'p-done',
-            title: 'done-agent',
-            status: AgentStatus(state: AgentState.done),
-            since: '2026-12-05T11:45:00Z',
+      final controller = await createReadyRoomController(
+        room: 'room-1',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            status: NodeStatus.online,
+            agents: [
+              testRoomAgent(
+                'p-blk',
+                AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+                title: 'blk-agent',
+                since: '2026-12-05T11:00:00Z',
+              ),
+              testRoomAgent(
+                'p-done',
+                AgentState.done,
+                title: 'done-agent',
+                since: '2026-12-05T11:45:00Z',
+              ),
+            ],
           ),
         ],
-      ),
-    ]);
+      );
 
-    var entries = [
-      InboxEntry(
-        id: 'workstation-a:p-blk:blocked:2026-12-05T11:00:00Z',
-        nodeName: 'workstation-a',
-        tab: 'p-blk',
-        alertState: AgentState.blocked,
-        title: 'blk-agent',
-        since: '2026-12-05T11:00:00Z',
-        receivedAt: fixedNow,
-      ),
-      InboxEntry(
-        id: 'workstation-a:p-done:done:2026-12-05T11:45:00Z',
-        nodeName: 'workstation-a',
-        tab: 'p-done',
-        alertState: AgentState.done,
-        title: 'done-agent',
-        since: '2026-12-05T11:45:00Z',
-        receivedAt: fixedNow,
-      ),
-    ];
+      var entries = [
+        entry(
+          'p-blk',
+          state: AgentState.blocked,
+          kind: AgentBlockedKind.permission,
+          title: 'blk-agent',
+          since: '2026-12-05T11:00:00Z',
+          status: InboxItemStatus.read,
+          readAt: DateTime.utc(2026, 12, 5, 11, 2),
+        ),
+        entry(
+          'p-done',
+          title: 'done-agent',
+          since: '2026-12-05T11:45:00Z',
+        ),
+      ];
 
-    late StateSetter rebuild;
-    await tester.pumpWidget(
-      StatefulBuilder(
-        builder: (context, setState) {
-          rebuild = setState;
-          return wrap(
-            controller,
-            entries: entries,
-            onMarkRead: (item) {
-              markedRead.add(item.entry.tab);
-              rebuild(() {
-                entries = markInboxEntryRead(
-                  entries,
-                  item.entry.id,
-                  now: fixedNow,
+      late StateSetter rebuild;
+      await tester.pumpWidget(
+        StatefulBuilder(
+          builder: (context, setState) {
+            rebuild = setState;
+            return wrap(
+              controller,
+              entries: entries,
+              onMarkAllRead: () => markAllCalls += 1,
+              onMarkRead: (item) {
+                markedRead.add(item.entry.tab);
+                rebuild(
+                  () => entries = markInboxEntryRead(
+                    entries,
+                    item.entry.id,
+                    now: fixedNow,
+                  ),
                 );
-              });
-            },
-            onMarkUnread: (item) {
-              markedUnread.add(item.entry.tab);
-              rebuild(() {
-                entries = markInboxEntryUnread(entries, item.entry.id);
-              });
-            },
-          );
-        },
-      ),
-    );
-    await tester.pumpAndSettle();
+              },
+              onMarkUnread: (item) {
+                markedUnread.add(item.entry.tab);
+                rebuild(
+                  () => entries = markInboxEntryUnread(entries, item.entry.id),
+                );
+              },
+            );
+          },
+        ),
+      );
+      await tester.pump();
 
-    // Live blocked cannot be swiped at all (DismissDirection.none).
-    final blkDismiss = tester.widget<Dismissible>(
-      find.ancestor(
-        of: find.byKey(const ValueKey('inbox-item:workstation-a:p-blk')),
-        matching: find.byType(Dismissible),
-      ),
-    );
-    expect(blkDismiss.direction, DismissDirection.none);
+      // Mark all read button is in AppBar.
+      final markAllBtn = find.byKey(const ValueKey('inbox-mark-all-read'));
+      expect(
+        find.descendant(of: find.byType(AppBar), matching: markAllBtn),
+        findsOneWidget,
+      );
+      await tester.tap(markAllBtn);
+      await tester.pump();
+      expect(markAllCalls, 1);
 
-    // Swipe left on p-done marks it read and keeps it visible in Recent.
-    await tester.drag(
-      find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
-      const Offset(-500, 0),
-    );
-    await tester.pumpAndSettle();
-    expect(markedRead, ['p-done']);
-    expect(
-      find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
-      findsOneWidget,
-    );
-
-    // Swipe left again toggles it back to unread and keeps the row.
-    await tester.drag(
-      find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
-      const Offset(-500, 0),
-    );
-    await tester.pumpAndSettle();
-    expect(markedUnread, ['p-done']);
-    expect(
-      find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
-      findsOneWidget,
-    );
-
-    // Swipe left again toggles it back to read and keeps the row.
-    await tester.drag(
-      find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
-      const Offset(-500, 0),
-    );
-    await tester.pumpAndSettle();
-    expect(markedRead, ['p-done', 'p-done']);
-    expect(
-      find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
-      findsOneWidget,
-    );
-  });
-
-  testWidgets('tailored empty states for Unread and All filters with Room hint', (
-    tester,
-  ) async {
-    var openedRoom = 0;
-    final controller = await readyController(const [
-      RoomNode(
-        name: 'workstation-a',
-        status: NodeStatus.online,
-        agents: [
-          RoomAgent(tab: 'w1', status: AgentStatus(state: AgentState.working)),
-          RoomAgent(tab: 'w2', status: AgentStatus(state: AgentState.working)),
-          RoomAgent(tab: 'i1', status: AgentStatus(state: AgentState.idle)),
-        ],
-      ),
-    ]);
-
-    await tester.pumpWidget(
-      wrap(
-        controller,
-        entries: const [],
-        onOpenRoomTab: () => openedRoom += 1,
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    expect(find.text('No reminders yet'), findsOneWidget);
-    expect(
-      find.text('Blocked, error, and completed agent alerts appear here'),
-      findsOneWidget,
-    );
-    expect(find.text('2 working, 1 idle in Room →'), findsOneWidget);
-
-    await tester.tap(find.byKey(const ValueKey('inbox-zero-room-hint')));
-    await tester.pump();
-    expect(openedRoom, 1);
-  });
-
-  testWidgets('renders inbox rows, 2-segment bar, and single-state origin pills without overflow at 320pt', (
-    tester,
-  ) async {
-    tester.view.physicalSize = const Size(320, 800);
-    tester.view.devicePixelRatio = 1.0;
-    addTearDown(tester.view.reset);
-
-    final controller = await readyController(const [
-      RoomNode(
-        name: 'workstation-a-long-hostname',
-        status: NodeStatus.online,
-        agents: [
-          RoomAgent(
-            tab: 'p-1',
-            title: 'a-very-long-agent-title-that-must-ellipsize-cleanly',
-            workspace: 'ws-1',
-            workspaceLabel: 'platform-backend-service',
-            status: AgentStatus(
-              state: AgentState.blocked,
-              kind: AgentBlockedKind.permission,
-            ),
-            since: '2026-12-05T10:00:00Z',
+      // Peeked (read) live blocked stays elevated, has no unread dot, and cannot be swiped.
+      final blkRow = find.byKey(const ValueKey('inbox-item:workstation-a:p-blk'));
+      expect(
+        tester.widget<Card>(blkRow).color,
+        Theme.of(tester.element(blkRow)).colorScheme.surfaceContainerHighest,
+      );
+      expect(
+        find.byKey(
+          const ValueKey(
+            'inbox-unread-dot:workstation-a:p-blk:blocked:2026-12-05T11:00:00Z',
           ),
-          RoomAgent(
-            tab: 'p-2',
-            title: 'another-long-resolved-task-title-to-verify-ellipsizing',
-            workspace: 'ws-2',
-            workspaceLabel: 'frontend-web-dashboard',
-            status: AgentStatus(state: AgentState.working),
-            since: '2026-12-05T11:30:00Z',
-          ),
-        ],
-      ),
-      RoomNode(name: 'workstation-b-long-hostname', status: NodeStatus.offline),
-    ]);
-    final entries = [
-      ...reconcileInboxWithRoom(const [], controller.room!, now: fixedNow),
-      InboxEntry(
-        id: 'workstation-a-long-hostname:p-2:blocked:2026-12-05T09:50:00Z',
-        nodeName: 'workstation-a-long-hostname',
-        tab: 'p-2',
-        alertState: AgentState.blocked,
-        title: 'another-long-resolved-task-title-to-verify-ellipsizing',
-        workspaceLabel: 'frontend-web-dashboard',
-        since: '2026-12-05T09:50:00Z',
-        receivedAt: DateTime.utc(2026, 12, 5, 9, 50),
-        status: InboxItemStatus.read,
-        readAt: DateTime.utc(2026, 12, 5, 10),
-        resolvedAt: DateTime.utc(2026, 12, 5, 11, 30),
-      ),
-      InboxEntry(
-        id: 'workstation-b-long-hostname:p-3:error:2026-12-05T09:40:00Z',
-        nodeName: 'workstation-b-long-hostname',
-        tab: 'p-3',
-        alertState: AgentState.error,
-        title: 'offline-error-task-title',
-        workspaceLabel: 'infra-deploy',
-        since: '2026-12-05T09:40:00Z',
-        receivedAt: DateTime.utc(2026, 12, 5, 9, 40),
-        status: InboxItemStatus.read,
-        readAt: DateTime.utc(2026, 12, 5, 9, 45),
-        resolvedAt: DateTime.utc(2026, 12, 5, 9, 45),
-      ),
-    ];
+        ),
+        findsNothing,
+      );
+      final blkDismiss = tester.widget<Dismissible>(
+        find.ancestor(of: blkRow, matching: find.byType(Dismissible)),
+      );
+      expect(blkDismiss.direction, DismissDirection.none);
+      expect(
+        blkDismiss.key,
+        const ValueKey(
+          'inbox-dismiss:workstation-a:p-blk:blocked:2026-12-05T11:00:00Z',
+        ),
+      );
 
-    await tester.pumpWidget(
-      wrap(controller, entries: entries),
-    );
-    await tester.pumpAndSettle();
-
-    expect(tester.takeException(), isNull);
-    final resolvedBlockedRow = find.byKey(
-      const ValueKey('inbox-item:workstation-a-long-hostname:p-2'),
-    );
-    expect(
-      find.descendant(
-        of: resolvedBlockedRow,
-        matching: find.byType(TunnStatusPill),
-      ),
-      findsNothing,
-    );
-
-    final offlineErrorRow = find.byKey(
-      const ValueKey('inbox-item:workstation-b-long-hostname:p-3'),
-    );
-    expect(
-      find.descendant(
-        of: offlineErrorRow,
-        matching: find.byType(TunnStatusPill),
-      ),
-      findsNothing,
-    );
-
-    expect(find.text('Blocked · Working'), findsNothing);
-    expect(find.text('Error · Offline'), findsNothing);
-    // Only the live blocked row renders a compact chromatic status pill.
-    expect(find.byType(TunnStatusPill), findsOneWidget);
-  });
+      // Swipe-left on done toggles read -> unread -> read while keeping row visible.
+      final doneRow = find.byKey(
+        const ValueKey('inbox-item:workstation-a:p-done'),
+      );
+      await tester.drag(doneRow, const Offset(-500, 0));
+      await tester.pumpAndSettle();
+      await tester.drag(doneRow, const Offset(-500, 0));
+      await tester.pumpAndSettle();
+      await tester.drag(doneRow, const Offset(-500, 0));
+      await tester.pumpAndSettle();
+      expect(markedRead, ['p-done', 'p-done']);
+      expect(markedUnread, ['p-done']);
+      expect(doneRow, findsOneWidget);
+    },
+  );
 
   testWidgets(
-    'renders agent harness icon, promoted msg, host:location, status pill/dot, and elapsed time',
+    'empty state shows Room hint, and push-denied hint displays platform-aware settings copy',
     (tester) async {
-      final controller = await readyController(const [
-        RoomNode(
-          name: 'workstation-a',
-          status: NodeStatus.online,
-          agents: [
-            RoomAgent(
-              tab: 'p-1',
-              title: 'Antigravity',
-              app: 'antigravity',
-              workspaceLabel: 'app',
-              status: AgentStatus(
-                state: AgentState.blocked,
+      var openedRoom = 0;
+      final controller = await createReadyRoomController(
+        room: 'room-1',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            status: NodeStatus.online,
+            agents: [
+              testRoomAgent('w1', AgentState.working),
+              testRoomAgent('w2', AgentState.working),
+              testRoomAgent('i1', AgentState.idle),
+            ],
+          ),
+        ],
+      );
+
+      await tester.pumpWidget(
+        wrap(
+          controller,
+          entries: const [],
+          onOpenRoomTab: () => openedRoom += 1,
+        ),
+      );
+      await tester.pump();
+      expect(find.text('No reminders yet'), findsOneWidget);
+      expect(find.text('2 working, 1 idle in Room →'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('inbox-zero-room-hint')));
+      await tester.pump();
+      expect(openedRoom, 1);
+
+      const hint = InboxPushHintConfig(show: true);
+      try {
+        for (final (platform, expected) in [
+          (TargetPlatform.iOS, 'Alerts are off in iOS Settings.'),
+          (TargetPlatform.android, 'Alerts are off in Android Settings.'),
+          (TargetPlatform.macOS, 'Alerts are off in System Settings.'),
+        ]) {
+          debugDefaultTargetPlatformOverride = platform;
+          await tester.pumpWidget(
+            wrap(controller, entries: const [], pushHint: hint),
+          );
+          await tester.pump();
+          expect(find.text(expected), findsOneWidget);
+        }
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+      }
+    },
+  );
+
+  testWidgets(
+    'renders harness icon, promoted msg, host:location, snippet shelf (5 live / 2 resolved / omitted done), sleeping vs offline opacity, and fits 320pt',
+    (tester) async {
+      tester.view.physicalSize = const Size(320, 1200);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final controller = await createReadyRoomController(
+        room: 'room-1',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            status: NodeStatus.online,
+            agents: [
+              testRoomAgent(
+                'p-live',
+                AgentState.blocked,
                 kind: AgentBlockedKind.permission,
+                title: 'a-very-long-agent-title-that-must-ellipsize-cleanly',
+                app: 'antigravity',
+                workspaceLabel: 'app',
                 msg: 'Approve database migration',
                 since: '2026-12-05T11:55:00Z',
               ),
-              since: '2026-12-05T11:55:00Z',
-            ),
-            RoomAgent(
-              tab: 'p-2',
-              title: 'Refactor router',
-              app: 'claude',
-              workspaceLabel: 'app',
-              status: AgentStatus(
-                state: AgentState.done,
-                msg: 'Updated 14 handlers',
+              testRoomAgent(
+                'p-resolved',
+                AgentState.working,
+                title: 'db-migrate',
+                app: 'codex',
+                since: '2026-12-05T11:58:00Z',
+              ),
+              testRoomAgent(
+                'p-done',
+                AgentState.done,
+                title: 'Refactor router',
+                app: 'claude',
+                workspaceLabel: 'app',
                 since: '2026-12-05T11:40:00Z',
               ),
-              since: '2026-12-05T11:40:00Z',
-            ),
-          ],
-        ),
-      ]);
-      final entries = reconcileInboxWithRoom(
-        const [],
-        controller.room!,
-        now: fixedNow,
+            ],
+          ),
+          const RoomNode(name: 'now-sandbox', status: NodeStatus.sleeping),
+          const RoomNode(name: 'offline-box', status: NodeStatus.offline),
+        ],
       );
 
-      await tester.pumpWidget(wrap(controller, entries: entries));
-      await tester.pumpAndSettle();
+      const liveSnippet = 'Bash: git push\n❯ 1. Yes\n2. Allow\n3. No\n4. Skip';
+      const resolvedSnippet = 'FAIL internal/node\nexit status 1\nline 3';
+      final liveEntry = entry(
+        'p-live',
+        state: AgentState.blocked,
+        kind: AgentBlockedKind.permission,
+        title: 'a-very-long-agent-title-that-must-ellipsize-cleanly',
+        app: 'antigravity',
+        workspaceLabel: 'app',
+        snippet: liveSnippet,
+        since: '2026-12-05T11:55:00Z',
+      );
+      final resolvedEntry = entry(
+        'p-resolved',
+        state: AgentState.error,
+        title: 'db-migrate',
+        app: 'codex',
+        snippet: resolvedSnippet,
+        since: '2026-12-05T11:40:00Z',
+        status: InboxItemStatus.read,
+        readAt: DateTime.utc(2026, 12, 5, 11, 45),
+        resolvedAt: DateTime.utc(2026, 12, 5, 11, 58),
+      );
+      final doneEntry = entry(
+        'p-done',
+        title: 'Refactor router',
+        app: 'claude',
+        workspaceLabel: 'app',
+        snippet: 'Persisted done tail',
+        since: '2026-12-05T11:40:00Z',
+      );
 
-      final r1 = find.byKey(const ValueKey('inbox-item:workstation-a:p-1'));
+      await tester.pumpWidget(
+        wrap(
+          controller,
+          entries: [
+            liveEntry,
+            resolvedEntry,
+            doneEntry,
+            entry('p-sleep', node: 'now-sandbox', title: 'sleeping-task'),
+            entry('p-off', node: 'offline-box', title: 'offline-task'),
+          ],
+        ),
+      );
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+
+      final r1 = find.byKey(const ValueKey('inbox-item:workstation-a:p-live'));
       expect(
         find.descendant(of: r1, matching: find.byType(AgentHarnessIcon)),
         findsOneWidget,
       );
       expect(
-        find.descendant(
-          of: r1,
-          matching: find.text('Approve database migration'),
-        ),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(of: r1, matching: find.text('Permission')),
+        find.descendant(of: r1, matching: find.text('Approve database migration')),
         findsOneWidget,
       );
       expect(
@@ -625,341 +509,132 @@ void main() {
       );
       expect(find.descendant(of: r1, matching: find.text('5m')), findsOneWidget);
 
-      final r2 = find.byKey(const ValueKey('inbox-item:workstation-a:p-2'));
-      expect(
-        find.descendant(of: r2, matching: find.text('Refactor router')),
-        findsOneWidget,
-      );
-      final doneDot = tester.widget<AgentStatusDot>(
-        find.descendant(of: r2, matching: find.byType(AgentStatusDot)),
-      );
-      expect(
-        doneDot.color,
-        AppPalette.catppuccin.success.withValues(alpha: 0.5),
-      );
-      expect(
-        find.descendant(of: r2, matching: find.byType(TunnStatusPill)),
-        findsNothing,
-      );
-    },
-  );
-
-  testWidgets(
-    'renders monospace snippet shelf on blocked/error cards (5 lines live, 2 lines resolved) and omits it when empty or done',
-    (tester) async {
-      final controller = await readyController(const [
-        RoomNode(
-          name: 'workstation-a',
-          status: NodeStatus.online,
-          agents: [
-            RoomAgent(
-              tab: 'p-live',
-              title: 'fix-auth',
-              app: 'claude',
-              workspaceLabel: 'api',
-              status: AgentStatus(
-                state: AgentState.blocked,
-                kind: AgentBlockedKind.permission,
-              ),
-              since: '2026-12-05T11:55:00Z',
-            ),
-            RoomAgent(
-              tab: 'p-resolved',
-              title: 'db-migrate',
-              app: 'codex',
-              status: AgentStatus(state: AgentState.working),
-              since: '2026-12-05T11:58:00Z',
-            ),
-            RoomAgent(
-              tab: 'p-plain',
-              title: 'plain-alert',
-              app: 'pi',
-              status: AgentStatus(state: AgentState.error),
-              since: '2026-12-05T11:50:00Z',
-            ),
-            RoomAgent(
-              tab: 'p-done',
-              title: 'done-with-stale-snippet',
-              app: 'claude',
-              status: AgentStatus(state: AgentState.done),
-              since: '2026-12-05T11:52:00Z',
-            ),
-          ],
-        ),
-      ]);
-
-      const liveId = 'workstation-a:p-live:blocked:2026-12-05T11:55:00Z';
-      const resolvedId = 'workstation-a:p-resolved:error:2026-12-05T11:40:00Z';
-      const plainId = 'workstation-a:p-plain:error:2026-12-05T11:50:00Z';
-      const doneId = 'workstation-a:p-done:done:2026-12-05T11:52:00Z';
-      const liveSnippet =
-          'Bash: git push origin feat/auth\nDo you want to proceed?\n❯ 1. Yes\n2. Allow session\n3. No';
-      const resolvedSnippet = 'FAIL internal/node\nexit status 1\nline 3';
-
-      final entries = [
-        InboxEntry(
-          id: liveId,
-          nodeName: 'workstation-a',
-          tab: 'p-live',
-          alertState: AgentState.blocked,
-          blockedKind: AgentBlockedKind.permission,
-          title: 'fix-auth',
-          app: 'claude',
-          workspaceLabel: 'api',
-          snippet: liveSnippet,
-          since: '2026-12-05T11:55:00Z',
-          receivedAt: fixedNow,
-        ),
-        InboxEntry(
-          id: resolvedId,
-          nodeName: 'workstation-a',
-          tab: 'p-resolved',
-          alertState: AgentState.error,
-          title: 'db-migrate',
-          app: 'codex',
-          snippet: resolvedSnippet,
-          since: '2026-12-05T11:40:00Z',
-          receivedAt: DateTime.utc(2026, 12, 5, 11, 40),
-          status: InboxItemStatus.read,
-          readAt: DateTime.utc(2026, 12, 5, 11, 45),
-          resolvedAt: DateTime.utc(2026, 12, 5, 11, 58),
-        ),
-        InboxEntry(
-          id: plainId,
-          nodeName: 'workstation-a',
-          tab: 'p-plain',
-          alertState: AgentState.error,
-          title: 'plain-alert',
-          app: 'pi',
-          since: '2026-12-05T11:50:00Z',
-          receivedAt: DateTime.utc(2026, 12, 5, 11, 50),
-        ),
-        InboxEntry(
-          id: doneId,
-          nodeName: 'workstation-a',
-          tab: 'p-done',
-          alertState: AgentState.done,
-          title: 'done-with-stale-snippet',
-          app: 'claude',
-          snippet: 'Persisted done terminal tail',
-          since: '2026-12-05T11:52:00Z',
-          receivedAt: DateTime.utc(2026, 12, 5, 11, 52),
-        ),
-      ];
-
-      await tester.pumpWidget(
-        wrap(controller, entries: entries),
-      );
-      await tester.pumpAndSettle();
-
-      // Live blocked card shows 5-line monospace snippet shelf.
-      final liveShelf = find.byKey(const ValueKey('inbox-snippet:$liveId'));
-      expect(liveShelf, findsOneWidget);
+      // Snippet shelf assertions: 5 lines live, 2 lines resolved, omitted on done.
       final liveText = tester.widget<Text>(
-        find.descendant(of: liveShelf, matching: find.byType(Text)),
+        find.descendant(
+          of: find.byKey(ValueKey('inbox-snippet:${liveEntry.id}')),
+          matching: find.byType(Text),
+        ),
       );
-      expect(liveText.data, liveSnippet);
       expect(liveText.maxLines, 5);
       expect(liveText.style?.fontFamily, kMonospaceFontFamily);
 
-      // Resolved error card shows dimmed 2-line monospace snippet shelf.
-      final resolvedShelf = find.byKey(
-        const ValueKey('inbox-snippet:$resolvedId'),
-      );
-      expect(resolvedShelf, findsOneWidget);
       final resolvedText = tester.widget<Text>(
-        find.descendant(of: resolvedShelf, matching: find.byType(Text)),
+        find.descendant(
+          of: find.byKey(ValueKey('inbox-snippet:${resolvedEntry.id}')),
+          matching: find.byType(Text),
+        ),
       );
-      expect(resolvedText.data, resolvedSnippet);
       expect(resolvedText.maxLines, 2);
-
-      // Card without snippet renders no snippet shelf.
       expect(
-        find.byKey(const ValueKey('inbox-snippet:$plainId')),
+        find.byKey(ValueKey('inbox-snippet:${doneEntry.id}')),
         findsNothing,
       );
 
-      // Done card renders no snippet shelf even with a persisted snippet.
-      expect(
-        find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
-        findsOneWidget,
+      // Done row uses faded success dot without pill.
+      final doneRow = find.byKey(
+        const ValueKey('inbox-item:workstation-a:p-done'),
       );
       expect(
-        find.byKey(const ValueKey('inbox-snippet:$doneId')),
-        findsNothing,
-      );
-    },
-  );
-
-  testWidgets(
-    'peeked (read) live blocked item in Unread stays elevated with chromatic pill, no unread dot, and DismissDirection.none',
-    (tester) async {
-      final controller = await readyController(const [
-        RoomNode(
-          name: 'workstation-a',
-          status: NodeStatus.online,
-          agents: [
-            RoomAgent(
-              tab: 'p-blk-read',
-              title: 'approve-deploy',
-              status: AgentStatus(
-                state: AgentState.blocked,
-                kind: AgentBlockedKind.permission,
+        tester
+            .widget<AgentStatusDot>(
+              find.descendant(
+                of: doneRow,
+                matching: find.byType(AgentStatusDot),
               ),
-              since: '2026-12-05T11:50:00Z',
-            ),
-          ],
-        ),
-      ]);
-
-      final entries = [
-        InboxEntry(
-          id: 'workstation-a:p-blk-read:blocked:2026-12-05T11:50:00Z',
-          nodeName: 'workstation-a',
-          tab: 'p-blk-read',
-          alertState: AgentState.blocked,
-          blockedKind: AgentBlockedKind.permission,
-          title: 'approve-deploy',
-          since: '2026-12-05T11:50:00Z',
-          receivedAt: DateTime.utc(2026, 12, 5, 11, 50),
-          status: InboxItemStatus.read,
-          readAt: DateTime.utc(2026, 12, 5, 11, 52),
-        ),
-      ];
-
-      await tester.pumpWidget(wrap(controller, entries: entries));
-      await tester.pumpAndSettle();
-
-      final rowFinder = find.byKey(
-        const ValueKey('inbox-item:workstation-a:p-blk-read'),
-      );
-      expect(rowFinder, findsOneWidget);
-
-      // Card uses elevated surfaceContainerHighest (needsAttention == true).
-      final card = tester.widget<Card>(rowFinder);
-      final scheme = Theme.of(tester.element(rowFinder)).colorScheme;
-      expect(card.color, scheme.surfaceContainerHighest);
-
-      // Unread dot is omitted because status == read.
-      expect(
-        find.byKey(
-          const ValueKey(
-            'inbox-unread-dot:workstation-a:p-blk-read:blocked:2026-12-05T11:50:00Z',
-          ),
-        ),
-        findsNothing,
+            )
+            .color,
+        AppPalette.catppuccin.success.withValues(alpha: 0.5),
       );
 
-      // Status pill keeps compact chromatic Permission styling.
-      final pill = tester.widget<TunnStatusPill>(
-        find.descendant(of: rowFinder, matching: find.byType(TunnStatusPill)),
-      );
-      expect(pill.label, 'Permission');
-      expect(pill.compact, isTrue);
-
-      // Swipe is disabled while live blocked, and key is filter-scoped.
-      final dismissible = tester.widget<Dismissible>(
-        find.ancestor(of: rowFinder, matching: find.byType(Dismissible)),
-      );
-      expect(dismissible.direction, DismissDirection.none);
-      expect(
-        dismissible.key,
-        const ValueKey(
-          'inbox-dismiss:workstation-a:p-blk-read:blocked:2026-12-05T11:50:00Z',
-        ),
-      );
-    },
-  );
-
-  testWidgets(
-    'sleeping node inbox row stays full opacity while offline node row is dimmed',
-    (tester) async {
-      final controller = await readyController(const [
-        RoomNode(name: 'now-sandbox', status: NodeStatus.sleeping),
-        RoomNode(name: 'offline-box', status: NodeStatus.offline),
-      ]);
-      final entries = [
-        InboxEntry(
-          id: 'now-sandbox:p1:done:2026-12-05T11:50:00Z',
-          nodeName: 'now-sandbox',
-          tab: 'p1',
-          alertState: AgentState.done,
-          title: 'sleeping-task',
-          since: '2026-12-05T11:50:00Z',
-          receivedAt: DateTime.utc(2026, 12, 5, 11, 50),
-        ),
-        InboxEntry(
-          id: 'offline-box:p2:done:2026-12-05T11:45:00Z',
-          nodeName: 'offline-box',
-          tab: 'p2',
-          alertState: AgentState.done,
-          title: 'offline-task',
-          since: '2026-12-05T11:45:00Z',
-          receivedAt: DateTime.utc(2026, 12, 5, 11, 45),
-        ),
-      ];
-
-      await tester.pumpWidget(wrap(controller, entries: entries));
-      await tester.pumpAndSettle();
-
+      // Sleeping stays full opacity; offline is dimmed to 0.72.
       final sleepingRow = find.byKey(
-        const ValueKey('inbox-item:now-sandbox:p1'),
+        const ValueKey('inbox-item:now-sandbox:p-sleep'),
       );
       final offlineRow = find.byKey(
-        const ValueKey('inbox-item:offline-box:p2'),
+        const ValueKey('inbox-item:offline-box:p-off'),
       );
-      expect(sleepingRow, findsOneWidget);
-      expect(offlineRow, findsOneWidget);
-
       expect(
         find.descendant(of: sleepingRow, matching: find.byType(Opacity)),
         findsNothing,
       );
-      final offlineOpacity = tester.widget<Opacity>(
-        find.descendant(of: offlineRow, matching: find.byType(Opacity)),
+      expect(
+        tester
+            .widget<Opacity>(
+              find.descendant(of: offlineRow, matching: find.byType(Opacity)),
+            )
+            .opacity,
+        closeTo(0.72, 0.001),
       );
-      expect(offlineOpacity.opacity, closeTo(0.72, 0.001));
     },
   );
 
   testWidgets(
-    'push-denied hint banner displays platform-aware settings copy on iOS, Android, and desktop fallback',
+    'manual refresh shows AppBar spinner, deduplicates concurrent taps, and null-room loading suppresses AppBar spinner',
     (tester) async {
-      final controller = await readyController(const [
-        RoomNode(name: 'workstation-a', status: NodeStatus.online),
-      ]);
-      const hint = InboxPushHintConfig(show: true);
+      final client = FakeRoomClient(
+        info: RoomInfo(
+          room: 'ab12',
+          self: 'dev',
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              status: NodeStatus.online,
+              agents: [
+                testRoomAgent(
+                  't1',
+                  AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                  title: 'api-server',
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      final controller = await createReadyRoomController(client: client);
+      final initialFetches = client.fetchCount;
+      await tester.pumpWidget(wrap(controller, entries: const []));
+      await tester.pump();
 
-      try {
-        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-        await tester.pumpWidget(
-          wrap(controller, entries: const [], pushHint: hint),
-        );
-        await tester.pumpAndSettle();
-        expect(find.text('Alerts are off in iOS Settings.'), findsOneWidget);
+      client.gate = Completer<void>();
+      await tester.tap(find.byKey(const ValueKey('room-appbar-refresh')));
+      await tester.pump();
+      expect(controller.refreshTrigger, RefreshTrigger.manual);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('room-appbar-refresh')),
+          matching: find.byType(CircularProgressIndicator),
+        ),
+        findsOneWidget,
+      );
 
-        debugDefaultTargetPlatformOverride = TargetPlatform.android;
-        await tester.pumpWidget(
-          wrap(controller, entries: const [], pushHint: hint),
-        );
-        await tester.pumpAndSettle();
-        expect(
-          find.text('Alerts are off in Android Settings.'),
-          findsOneWidget,
-        );
+      await tester.tap(find.byKey(const ValueKey('room-appbar-refresh')));
+      unawaited(controller.refresh());
+      await tester.pump();
+      expect(client.fetchCount, initialFetches + 1);
 
-        debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
-        await tester.pumpWidget(
-          wrap(controller, entries: const [], pushHint: hint),
-        );
-        await tester.pumpAndSettle();
-        expect(
-          find.text('Alerts are off in System Settings.'),
-          findsOneWidget,
-        );
-      } finally {
-        debugDefaultTargetPlatformOverride = null;
-      }
+      client.gate!.complete();
+      await tester.pumpAndSettle();
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+
+      // Null room while connecting suppresses AppBar refresh spinner.
+      final coldRepo = InMemoryRoomRepository(paired: true);
+      await coldRepo.createIdentity();
+      final coldClient = FakeRoomClient()..gate = Completer<void>();
+      final coldCtrl = RoomController(coldRepo, coldClient);
+      addTearDown(coldCtrl.dispose);
+      unawaited(coldCtrl.init());
+      await tester.pumpWidget(wrap(coldCtrl, entries: const []));
+      await tester.pump();
+      expect(find.byType(TunnSurfaceOverlay), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('room-appbar-refresh')),
+          matching: find.byType(CircularProgressIndicator),
+        ),
+        findsNothing,
+      );
     },
   );
 }

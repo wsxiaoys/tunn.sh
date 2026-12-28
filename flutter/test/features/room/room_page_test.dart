@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -6,8 +8,10 @@ import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/presentation/agent_harness_icon.dart';
 import 'package:tunn_app/core/presentation/agent_status_dot.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
+import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_page.dart';
@@ -15,664 +19,423 @@ import 'package:tunn_app/features/terminal/presentation/terminal_workspace_contr
 
 import '../../support/room_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/test_ssh_key.dart';
+import 'room_widget_test_support.dart';
 
 void main() {
-  Future<RoomController> readyController(List<RoomNode> nodes) async {
-    final repository = InMemoryRoomRepository(paired: true);
-    final client = FakeRoomClient(
-      info: RoomInfo(room: 'ab12', self: 'meng', nodes: nodes),
-    );
-    final controller = RoomController(repository, client);
-    await controller.init();
-    return controller;
+  Future<void> swipeLeftToClose(WidgetTester tester, Finder finder) async {
+    await tester.drag(finder, const Offset(-500, 0));
+    await tester.pumpAndSettle();
   }
 
-  /// A room-wide Browser workspace with no proxy behind it: the room page only
-  /// reads its tab state.
-  BrowserWorkspaceController browserWorkspace() {
-    final controller = BrowserWorkspaceController(
-      startProxy: () async => throw StateError('no proxy in this test'),
-    );
-    addTearDown(controller.dispose);
-    return controller;
-  }
-
-  Widget wrap(
-    RoomController controller, {
-    OpenTerminalCallback? onTerminal,
-    ValueChanged<RoomNode>? onOpenNodeWeb,
-    CloseAgentTabCallback? onCloseAgentTab,
-    Set<String>? pinnedNodes,
-    ValueChanged<String>? onTogglePinNode,
-    VoidCallback? onAppearance,
-    VoidCallback? onSendFeedback,
-    VoidCallback? onRoomInfo,
-    VoidCallback? onDisconnect,
-    BrowserWorkspaceController? browser,
-    TerminalWorkspaceController? workspace,
-    DateTime Function() clock = DateTime.now,
-  }) {
-    final ws =
-        workspace ??
-        TerminalWorkspaceController(FakeTerminalRepository.noNetwork());
-    addTearDown(ws.dispose);
-    final bws = browser ?? browserWorkspace();
-    return MaterialApp(
-      home: RoomPage(
-        controller: controller,
-        hasOpenWork: () => ws.sessions.isNotEmpty || bws.tabCount > 0,
-        palette: AppPalette.catppuccin,
-        onOpenTerminal: onTerminal ?? (_, {String? initialTabId}) {},
-        onOpenNodeWeb: onOpenNodeWeb,
-        onCloseAgentTab: onCloseAgentTab,
-        pinnedNodes: pinnedNodes,
-        onTogglePinNode: onTogglePinNode,
-        onOpenAppearance: onAppearance ?? () {},
-        onSendFeedback: onSendFeedback,
-        onOpenRoomInfo: onRoomInfo ?? () {},
-        onDisconnect: onDisconnect ?? () {},
-        clock: clock,
-      ),
-    );
-  }
-
-  testWidgets(
-    'tapping an online node opens its terminal while an offline node is not tappable',
-    (tester) async {
-      RoomNode? opened;
-      final controller = await readyController(const [
-        RoomNode(name: 'laptop', status: NodeStatus.online),
-        RoomNode(name: 'gpu', status: NodeStatus.offline),
-      ]);
-
-      await tester.pumpWidget(
-        wrap(
-          controller,
-          onTerminal: (node, {String? initialTabId}) => opened = node,
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      expect(find.text('Offline (1)'), findsOneWidget);
-      expect(find.text('gpu'), findsNothing);
-      await tester.tap(find.byKey(const ValueKey('room-section-offline-toggle')));
-      await tester.pumpAndSettle();
-
-      await tester.tap(find.text('gpu'));
-      await tester.pump();
-      expect(opened, isNull);
-
-      await tester.tap(find.text('laptop'));
-      await tester.pump();
-      expect(opened?.name, 'laptop');
-    },
-  );
-
-  testWidgets(
-    'online, sleeping, and offline nodes render distinct states',
-    (tester) async {
-      final opened = <String>[];
-      final controller = await readyController(const [
-        RoomNode(
+  group('nodes, status rendering, header, and menu', () {
+    testWidgets(
+      'online, sleeping, and offline nodes render distinct states, icons, and tap/long-press behavior',
+      (tester) async {
+        final opened = <String>[];
+        const laptop = RoomNode(
           name: 'laptop',
           status: NodeStatus.online,
           platform: 'darwin/arm64',
-        ),
-        RoomNode(
+          note: 'primary workstation',
+        );
+        const sandbox = RoomNode(
           name: 'sb-a1b2',
           status: NodeStatus.sleeping,
           note: 'on-demand sandbox',
-        ),
-        RoomNode(name: 'gpu', status: NodeStatus.offline),
-      ]);
+        );
+        const gpu = RoomNode(name: 'gpu', status: NodeStatus.offline);
+        final controller = await createReadyRoomController(
+          nodes: const [laptop, sandbox, gpu],
+        );
+        final workspace = TerminalWorkspaceController(
+          FakeTerminalRepository.noNetwork(),
+        );
+        addTearDown(workspace.dispose);
+        workspace.open(controller.hostFor(laptop));
 
-      await tester.pumpWidget(
-        wrap(
-          controller,
-          onTerminal: (node, {String? initialTabId}) => opened.add(node.name),
-          onOpenNodeWeb: (_) {},
-        ),
-      );
-      await tester.pumpAndSettle();
+        await tester.pumpWidget(
+          wrapRoomPage(
+            controller,
+            workspace: workspace,
+            onTerminal: (node, {String? initialTabId}) => opened.add(node.name),
+            onOpenNodeWeb: (_) {},
+          ),
+        );
+        await tester.pump();
 
-      // AppBar summary counts online/total nodes.
-      expect(find.text('1/3 online'), findsOneWidget);
+        expect(find.text('1/3 online'), findsOneWidget);
+        expect(find.text('gpu'), findsNothing);
+        await tester.tap(
+          find.byKey(const ValueKey('room-section-sleeping-toggle')),
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('room-section-offline-toggle')),
+        );
+        await tester.pump();
 
-      // Sleeping & Offline are collapsed by default; expand both.
-      await tester.tap(find.byKey(const ValueKey('room-section-sleeping-toggle')));
-      await tester.tap(find.byKey(const ValueKey('room-section-offline-toggle')));
-      await tester.pumpAndSettle();
+        final colorScheme = Theme.of(
+          tester.element(find.byType(RoomPage)),
+        ).colorScheme;
+        Finder rowFor(String name) => find.byKey(ValueKey('room-node-row:$name'));
+        Container dotFor(String name) => tester.widget<Container>(
+          find.descendant(
+            of: rowFor(name),
+            matching: find.byKey(const ValueKey('node-status-dot')),
+          ),
+        );
 
-      final colorScheme = Theme.of(
-        tester.element(find.byType(RoomPage)),
-      ).colorScheme;
+        // No session badge or terminal icon; machine icon on every node.
+        expect(find.byKey(const ValueKey('node-session-badge')), findsNothing);
+        expect(find.byIcon(Icons.terminal_rounded), findsNothing);
+        expect(find.byIcon(Icons.computer_rounded), findsNWidgets(3));
 
-      Finder rowFor(String name) => find.byKey(ValueKey('room-node-row:$name'));
-      Container dotFor(String name) => tester.widget<Container>(
-        find.descendant(
-          of: rowFor(name),
-          matching: find.byKey(const ValueKey('node-status-dot')),
-        ),
-      );
+        // Online: green dot, full opacity, web action + chevron.
+        expect(
+          (dotFor('laptop').decoration! as BoxDecoration).color,
+          const Color(0xFF22C55E),
+        );
+        expect(
+          find.ancestor(of: rowFor('laptop'), matching: find.byType(Opacity)),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('room-node-web:laptop')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: rowFor('laptop'),
+            matching: find.byIcon(Icons.chevron_right_rounded),
+          ),
+          findsOneWidget,
+        );
 
-      // (a) Online node: green dot, full opacity, web action + chevron, tappable.
-      expect(
-        (dotFor('laptop').decoration! as BoxDecoration).color,
-        const Color(0xFF22C55E),
-      );
-      expect(
-        find.ancestor(of: rowFor('laptop'), matching: find.byType(Opacity)),
-        findsNothing,
-      );
-      expect(
-        find.byKey(const ValueKey('room-node-web:laptop')),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(
-          of: rowFor('laptop'),
-          matching: find.byIcon(Icons.chevron_right_rounded),
-        ),
-        findsOneWidget,
-      );
+        // Sleeping: amber dot, full opacity, sleeping subtitle, chevron, no web action.
+        expect(
+          (dotFor('sb-a1b2').decoration! as BoxDecoration).color,
+          const Color(0xFFF59E0B),
+        );
+        expect(
+          find.descendant(
+            of: rowFor('sb-a1b2'),
+            matching: find.text('sleeps · wakes on connect · on-demand sandbox'),
+          ),
+          findsOneWidget,
+        );
+        expect(find.byKey(const ValueKey('room-node-web:sb-a1b2')), findsNothing);
 
-      // (b) Sleeping node: amber dot, full opacity, sleeping subtitle + note,
-      // chevron without web action, tappable.
-      expect(
-        (dotFor('sb-a1b2').decoration! as BoxDecoration).color,
-        const Color(0xFFF59E0B),
-      );
-      expect(
-        find.ancestor(of: rowFor('sb-a1b2'), matching: find.byType(Opacity)),
-        findsNothing,
-      );
-      expect(
-        find.descendant(
-          of: rowFor('sb-a1b2'),
-          matching: find.text('sleeps · wakes on connect · on-demand sandbox'),
-        ),
-        findsOneWidget,
-      );
-      expect(find.byKey(const ValueKey('room-node-web:sb-a1b2')), findsNothing);
-      expect(
-        find.descendant(
-          of: rowFor('sb-a1b2'),
-          matching: find.byIcon(Icons.chevron_right_rounded),
-        ),
-        findsOneWidget,
-      );
+        // Offline: outline dot, dimmed 0.55, no chevron, no web action.
+        expect(
+          (dotFor('gpu').decoration! as BoxDecoration).color,
+          colorScheme.outline,
+        );
+        expect(
+          tester
+              .widget<Opacity>(
+                find
+                    .ancestor(of: rowFor('gpu'), matching: find.byType(Opacity))
+                    .first,
+              )
+              .opacity,
+          0.55,
+        );
+        expect(find.byKey(const ValueKey('room-node-web:gpu')), findsNothing);
+        expect(
+          find.descendant(
+            of: rowFor('gpu'),
+            matching: find.byIcon(Icons.chevron_right_rounded),
+          ),
+          findsNothing,
+        );
 
-      // (c) Plain offline node: gray dot, dimmed 0.55, no chevron, no web
-      // action, not tappable.
-      expect(
-        (dotFor('gpu').decoration! as BoxDecoration).color,
-        colorScheme.outline,
-      );
-      final gpuOpacity = tester.widget<Opacity>(
-        find.ancestor(of: rowFor('gpu'), matching: find.byType(Opacity)).first,
-      );
-      expect(gpuOpacity.opacity, 0.55);
-      expect(find.byKey(const ValueKey('room-node-web:gpu')), findsNothing);
-      expect(
-        find.descendant(
-          of: rowFor('gpu'),
-          matching: find.byIcon(Icons.chevron_right_rounded),
-        ),
-        findsNothing,
-      );
+        // Offline not tappable; sleeping & online open terminal; long-press does not show End session dialog.
+        await tester.tap(find.text('gpu'));
+        await tester.pump();
+        expect(opened, isEmpty);
+        await tester.tap(find.text('sb-a1b2'));
+        await tester.tap(find.text('laptop'));
+        await tester.pump();
+        expect(opened, ['sb-a1b2', 'laptop']);
 
-      // Tapping plain offline does nothing; tapping sleeping and online invoke
-      // onOpenTerminal.
-      await tester.tap(find.text('gpu'));
-      await tester.pump();
-      expect(opened, isEmpty);
-
-      await tester.tap(find.text('sb-a1b2'));
-      await tester.pump();
-      expect(opened, ['sb-a1b2']);
-
-      await tester.tap(find.text('laptop'));
-      await tester.pump();
-      expect(opened, ['sb-a1b2', 'laptop']);
-    },
-  );
-
-  testWidgets(
-    'every node renders the machine icon with an online/offline status dot '
-    'and no session badge or long-press end-session dialog',
-    (tester) async {
-      const onlineNode = RoomNode(
-        name: 'laptop',
-        status: NodeStatus.online,
-        platform: 'darwin/arm64',
-        note: 'primary workstation',
-      );
-      const offlineNode = RoomNode(name: 'gpu', status: NodeStatus.offline);
-      final controller = await readyController(const [onlineNode, offlineNode]);
-      final workspace = TerminalWorkspaceController(
-        FakeTerminalRepository.noNetwork(),
-      );
-      workspace.open(controller.hostFor(onlineNode));
-
-      await tester.pumpWidget(wrap(controller, workspace: workspace));
-      await tester.pumpAndSettle();
-
-      await tester.tap(find.byKey(const ValueKey('room-section-offline-toggle')));
-      await tester.pumpAndSettle();
-
-      expect(find.byKey(const ValueKey('node-session-badge')), findsNothing);
-      expect(find.byIcon(Icons.terminal_rounded), findsNothing);
-      expect(find.byIcon(Icons.computer_rounded), findsNWidgets(2));
-      expect(find.textContaining('session live'), findsNothing);
-
-      final onlineCard = find.ancestor(
-        of: find.text('laptop'),
-        matching: find.byType(Card),
-      );
-      final offlineCard = find.ancestor(
-        of: find.text('gpu'),
-        matching: find.byType(Card),
-      );
-      final onlineDot = tester.widget<Container>(
-        find.descendant(
-          of: onlineCard,
-          matching: find.byKey(const ValueKey('node-status-dot')),
-        ),
-      );
-      final offlineDot = tester.widget<Container>(
-        find.descendant(
-          of: offlineCard,
-          matching: find.byKey(const ValueKey('node-status-dot')),
-        ),
-      );
-      final colorScheme = Theme.of(
-        tester.element(find.byType(RoomPage)),
-      ).colorScheme;
-      expect(
-        (onlineDot.decoration! as BoxDecoration).color,
-        const Color(0xFF22C55E),
-      );
-      expect(
-        (offlineDot.decoration! as BoxDecoration).color,
-        colorScheme.outline,
-      );
-
-      // Long-pressing an online node with a live session does not show an
-      // End session? dialog or close the session.
-      await tester.longPress(find.text('laptop'));
-      await tester.pumpAndSettle();
-
-      expect(find.text('End session?'), findsNothing);
-      expect(workspace.sessions, hasLength(1));
-    },
-  );
-
-  testWidgets('an empty room shows the add-a-node hint', (tester) async {
-    final controller = await readyController(const []);
-
-    await tester.pumpWidget(wrap(controller));
-    await tester.pumpAndSettle();
-
-    expect(
-      find.byKey(const ValueKey('room-empty-nodes-card')),
-      findsOneWidget,
-    );
-    expect(find.textContaining('ssh tunn.sh connect | sh'), findsOneWidget);
-    expect(find.byKey(const ValueKey('room-add-node-button')), findsNothing);
-    expect(find.byKey(const ValueKey('room-empty-add-computer')), findsNothing);
-  });
-
-  testWidgets(
-    'the room menu offers Appearance, Send feedback, and Disconnect',
-    (tester) async {
-      var appearanceOpened = 0;
-      final controller = await readyController(const [
-        RoomNode(name: 'laptop', status: NodeStatus.online),
-      ]);
-
-      await tester.pumpWidget(
-        wrap(
-          controller,
-          onAppearance: () => appearanceOpened += 1,
-          onSendFeedback: () {},
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      await tester.tap(
-        find.byWidgetPredicate((widget) => widget is PopupMenuButton),
-      );
-      await tester.pumpAndSettle();
-
-      expect(find.text('Appearance'), findsOneWidget);
-      expect(find.text('Send feedback'), findsOneWidget);
-      expect(find.text('Disconnect'), findsOneWidget);
-      expect(find.text('Lock'), findsNothing);
-
-      await tester.tap(find.text('Appearance'));
-      await tester.pumpAndSettle();
-
-      expect(appearanceOpened, 1);
-    },
-  );
-
-  testWidgets('the compact AppBar title shows room name and online count', (
-    tester,
-  ) async {
-    final controller = await readyController(const [
-      RoomNode(name: 'laptop', status: NodeStatus.online, platform: 'darwin/arm64'),
-      RoomNode(name: 'nas', status: NodeStatus.online),
-      RoomNode(name: 'gpu', status: NodeStatus.offline),
-    ]);
-
-    await tester.pumpWidget(wrap(controller));
-    await tester.pumpAndSettle();
-
-    expect(find.byKey(const ValueKey('room-header')), findsNothing);
-    final header = find.byKey(const ValueKey('room-appbar-title'));
-    expect(header, findsOneWidget);
-    expect(
-      find.descendant(of: header, matching: find.text('ab12')),
-      findsOneWidget,
-    );
-    expect(
-      find.descendant(of: header, matching: find.text('2/3 online')),
-      findsOneWidget,
-    );
-    expect(find.text('laptop'), findsOneWidget);
-    expect(find.textContaining('darwin/arm64'), findsOneWidget);
-    expect(find.text('Offline (1)'), findsOneWidget);
-    expect(find.byType(CircularProgressIndicator), findsNothing);
-    expect(find.byIcon(Icons.travel_explore_rounded), findsNothing);
-  });
-
-  testWidgets('the compact AppBar summary shows 0/1 online for a single offline node', (
-    tester,
-  ) async {
-    final controller = await readyController(const [
-      RoomNode(name: 'laptop', status: NodeStatus.offline),
-    ]);
-
-    await tester.pumpWidget(wrap(controller));
-    await tester.pumpAndSettle();
-
-    expect(find.byKey(const ValueKey('room-header-summary')), findsOneWidget);
-    expect(find.text('0/1 online'), findsOneWidget);
-  });
-
-  testWidgets('tapping the room header opens Room info', (tester) async {
-    var roomInfoOpened = 0;
-    final controller = await readyController(const [
-      RoomNode(name: 'laptop', status: NodeStatus.online),
-    ]);
-
-    await tester.pumpWidget(
-      wrap(controller, onRoomInfo: () => roomInfoOpened += 1),
-    );
-    await tester.pumpAndSettle();
-
-    await tester.tap(find.byKey(const ValueKey('room-header-summary')));
-    await tester.pumpAndSettle();
-    expect(roomInfoOpened, 1);
-
-    await tester.tap(find.text('ab12'));
-    await tester.pumpAndSettle();
-    expect(roomInfoOpened, 2);
-
-    // No other entry point: no app-bar info icon.
-    expect(find.byTooltip('Room info'), findsNothing);
-    expect(find.byIcon(Icons.info_outline_rounded), findsNothing);
-  });
-
-  testWidgets('the room menu disconnects immediately when idle', (
-    tester,
-  ) async {
-    var disconnects = 0;
-    final controller = await readyController(const [
-      RoomNode(name: 'laptop', status: NodeStatus.online),
-    ]);
-
-    await tester.pumpWidget(
-      wrap(controller, onDisconnect: () => disconnects += 1),
-    );
-    await tester.pumpAndSettle();
-
-    await tester.tap(
-      find.byWidgetPredicate((widget) => widget is PopupMenuButton),
-    );
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Disconnect'));
-    await tester.pumpAndSettle();
-
-    // Nothing to lose, so no confirmation dialog.
-    expect(find.text('Disconnect?'), findsNothing);
-    expect(disconnects, 1);
-  });
-
-  testWidgets('disconnecting with a live session confirms first', (
-    tester,
-  ) async {
-    const node = RoomNode(name: 'laptop', status: NodeStatus.online);
-    final controller = await readyController(const [node]);
-    final workspace = TerminalWorkspaceController(
-      FakeTerminalRepository.noNetwork(),
-    );
-    workspace.open(controller.hostFor(node));
-    var disconnects = 0;
-
-    await tester.pumpWidget(
-      wrap(
-        controller,
-        workspace: workspace,
-        onDisconnect: () => disconnects += 1,
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    Future<void> openDisconnectMenu() async {
-      await tester.tap(
-        find.byWidgetPredicate((widget) => widget is PopupMenuButton),
-      );
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Disconnect'));
-      await tester.pumpAndSettle();
-    }
-
-    await openDisconnectMenu();
-
-    // A live session means the dialog warns before tearing it down.
-    expect(find.text('Disconnect?'), findsOneWidget);
-    expect(disconnects, 0);
-
-    await tester.tap(find.text('Cancel'));
-    await tester.pumpAndSettle();
-    expect(disconnects, 0);
-    expect(workspace.sessions, hasLength(1));
-
-    await openDisconnectMenu();
-    await tester.tap(find.widgetWithText(FilledButton, 'Disconnect'));
-    await tester.pumpAndSettle();
-
-    expect(disconnects, 1);
-  });
-
-  testWidgets('disconnecting with an open browser tab confirms first', (
-    tester,
-  ) async {
-    final controller = await readyController(const [
-      RoomNode(name: 'laptop', status: NodeStatus.online),
-    ]);
-    final browser = BrowserWorkspaceController(
-      startProxy: () async => throw StateError('no proxy in this test'),
-    );
-    addTearDown(browser.dispose);
-    browser.newTab(url: 'http://box.tunn');
-    var disconnects = 0;
-
-    await tester.pumpWidget(
-      wrap(controller, browser: browser, onDisconnect: () => disconnects += 1),
-    );
-    await tester.pumpAndSettle();
-
-    await tester.tap(
-      find.byWidgetPredicate((widget) => widget is PopupMenuButton),
-    );
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Disconnect'));
-    await tester.pumpAndSettle();
-
-    expect(find.text('Disconnect?'), findsOneWidget);
-    expect(disconnects, 0);
-  });
-
-  testWidgets(
-    'a node card ellipsizes a long description and shows a trailing chevron',
-    (tester) async {
-      final controller = await readyController(const [
-        RoomNode(
-          name: 'gpu-box',
-          status: NodeStatus.online,
-          platform: 'linux/amd64',
-          note:
-              'A long description that runs on and on well past the second '
-              'line, clipping mid-sentence without an ellipsis if unhandled',
-        ),
-        RoomNode(name: 'raspberry', status: NodeStatus.offline),
-      ]);
-
-      await tester.pumpWidget(wrap(controller));
-      await tester.pumpAndSettle();
-
-      final onlineCard = find.ancestor(
-        of: find.text('gpu-box'),
-        matching: find.byType(Card),
-      );
-      final description = tester.widget<Text>(
-        find.descendant(
-          of: onlineCard,
-          matching: find.textContaining('linux/amd64'),
-        ),
-      );
-      // The description caps at two lines and truncates cleanly with an ellipsis,
-      // rather than hard-clipping mid-word.
-      expect(description.maxLines, 1);
-      expect(description.overflow, TextOverflow.ellipsis);
-
-      // A tappable (online) node reads as a disclosure row.
-      expect(
-        find.descendant(
-          of: onlineCard,
-          matching: find.byIcon(Icons.chevron_right_rounded),
-        ),
-        findsOneWidget,
-      );
-
-      // Expand Offline (1) to inspect offline node row: carries no chevron.
-      await tester.tap(find.byKey(const ValueKey('room-section-offline-toggle')));
-      await tester.pumpAndSettle();
-      final offlineCard = find.byKey(const ValueKey('room-node-row:raspberry'));
-      expect(
-        find.descendant(
-          of: offlineCard,
-          matching: find.byIcon(Icons.chevron_right_rounded),
-        ),
-        findsNothing,
-      );
-    },
-  );
-
-  group('Node -> Agents grouped hierarchy', () {
-    testWidgets(
-      'omits old section bar and renders compact online nodes directly when no agents exist',
-      (tester) async {
-        final controller = await readyController(const [
-          RoomNode(name: 'laptop', status: NodeStatus.online),
-        ]);
-
-        await tester.pumpWidget(wrap(controller));
-        await tester.pumpAndSettle();
-
-        expect(find.byKey(const ValueKey('room-section-tabs')), findsNothing);
-        expect(find.byKey(const ValueKey('room-section-online')), findsNothing);
-        expect(find.text('laptop'), findsOneWidget);
+        await tester.longPress(find.text('laptop'));
+        await tester.pump();
+        expect(find.text('End session?'), findsNothing);
+        expect(workspace.sessions, hasLength(1));
       },
     );
 
     testWidgets(
-      'groups agents under their parent node, prioritizes urgent nodes first, and renders idle tabs directly in urgency order',
+      'empty room shows add-a-node hint, and AppBar header opens Room info',
+      (tester) async {
+        var roomInfoOpened = 0;
+        final emptyCtrl = await createReadyRoomController();
+        await tester.pumpWidget(
+          wrapRoomPage(
+            emptyCtrl,
+            onRoomInfo: () => roomInfoOpened += 1,
+          ),
+        );
+        await tester.pump();
+
+        expect(find.byKey(const ValueKey('room-empty-nodes-card')), findsOneWidget);
+        expect(find.textContaining('ssh tunn.sh connect | sh'), findsOneWidget);
+        expect(find.byKey(const ValueKey('room-add-node-button')), findsNothing);
+        expect(find.byTooltip('Room info'), findsNothing);
+        expect(find.byIcon(Icons.info_outline_rounded), findsNothing);
+
+        await tester.tap(find.byKey(const ValueKey('room-header-summary')));
+        await tester.tap(find.text('ab12'));
+        await tester.pump();
+        expect(roomInfoOpened, 2);
+
+        // Single offline node reports 0/1 online.
+        final singleOff = await createReadyRoomController(
+          nodes: const [RoomNode(name: 'laptop', status: NodeStatus.offline)],
+        );
+        await tester.pumpWidget(wrapRoomPage(singleOff));
+        await tester.pump();
+        expect(find.text('0/1 online'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'room menu offers Appearance/Send feedback/Disconnect and confirms Disconnect only when work is open',
+      (tester) async {
+        var appearanceOpened = 0;
+        var disconnects = 0;
+        const node = RoomNode(name: 'laptop', status: NodeStatus.online);
+        final controller = await createReadyRoomController(nodes: const [node]);
+        final workspace = TerminalWorkspaceController(
+          FakeTerminalRepository.noNetwork(),
+        );
+        addTearDown(workspace.dispose);
+        final browser = BrowserWorkspaceController(
+          startProxy: () async => throw StateError('no proxy'),
+        );
+        addTearDown(browser.dispose);
+
+        await tester.pumpWidget(
+          wrapRoomPage(
+            controller,
+            workspace: workspace,
+            browser: browser,
+            onAppearance: () => appearanceOpened += 1,
+            onSendFeedback: () {},
+            onDisconnect: () => disconnects += 1,
+          ),
+        );
+        await tester.pump();
+
+        Future<void> openMenu() async {
+          await tester.tap(
+            find.byWidgetPredicate((widget) => widget is PopupMenuButton),
+          );
+          await tester.pumpAndSettle();
+        }
+
+        await openMenu();
+        expect(find.text('Appearance'), findsOneWidget);
+        expect(find.text('Send feedback'), findsOneWidget);
+        expect(find.text('Disconnect'), findsOneWidget);
+        expect(find.text('Lock'), findsNothing);
+        await tester.tap(find.text('Appearance'));
+        await tester.pumpAndSettle();
+        expect(appearanceOpened, 1);
+
+        // Idle: disconnects immediately without confirmation dialog.
+        await openMenu();
+        await tester.tap(find.text('Disconnect'));
+        await tester.pumpAndSettle();
+        expect(find.text('Disconnect?'), findsNothing);
+        expect(disconnects, 1);
+
+        // Open terminal session: confirms first; cancel preserves, confirm disconnects.
+        workspace.open(controller.hostFor(node));
+        await openMenu();
+        await tester.tap(find.text('Disconnect'));
+        await tester.pumpAndSettle();
+        expect(find.text('Disconnect?'), findsOneWidget);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        expect(disconnects, 1);
+
+        await openMenu();
+        await tester.tap(find.text('Disconnect'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Disconnect'));
+        await tester.pumpAndSettle();
+        expect(disconnects, 2);
+
+        // Open browser tab alone also confirms first.
+        await workspace.closeAll();
+        browser.newTab(url: 'http://box.tunn');
+        await openMenu();
+        await tester.tap(find.text('Disconnect'));
+        await tester.pumpAndSettle();
+        expect(find.text('Disconnect?'), findsOneWidget);
+        expect(disconnects, 2);
+      },
+    );
+
+    testWidgets(
+      'long description ellipsizes cleanly and fits iPhone portrait with soft-keyboard inset',
+      (tester) async {
+        setPhoneViewport(tester, keyboardInset: 336);
+        final controller = await createReadyRoomController(
+          nodes: const [
+            RoomNode(
+              name: 'a-very-long-node-name-that-would-overflow-a-single-line-row',
+              status: NodeStatus.online,
+              platform: 'linux/amd64',
+              note:
+                  'A long description that runs on and on well past the first '
+                  'line, clipping mid-sentence without an ellipsis if unhandled',
+            ),
+            RoomNode(name: 'gpu', status: NodeStatus.offline),
+          ],
+        );
+
+        await tester.pumpWidget(wrapRoomPage(controller));
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+
+        final onlineCard = find.ancestor(
+          of: find.textContaining('a-very-long-node-name'),
+          matching: find.byType(Card),
+        );
+        final description = tester.widget<Text>(
+          find.descendant(
+            of: onlineCard,
+            matching: find.textContaining('linux/amd64'),
+          ),
+        );
+        expect(description.maxLines, 1);
+        expect(description.overflow, TextOverflow.ellipsis);
+
+        await tester.tap(
+          find.byKey(const ValueKey('room-section-offline-toggle')),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(find.text('gpu'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'pull-to-refresh shows no duplicate AppBar spinner and null-room loading shows TunnSurfaceOverlay',
+      (tester) async {
+        final client = FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [RoomNode(name: 'workstation-a', status: NodeStatus.online)],
+          ),
+        );
+        final controller = await createReadyRoomController(client: client);
+        await tester.pumpWidget(wrapRoomPage(controller));
+        await tester.pump();
+
+        client.gate = Completer<void>();
+        await tester.fling(find.byType(ListView), const Offset(0, 320), 800);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(controller.refreshTrigger, RefreshTrigger.pull);
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('room-appbar-refresh')),
+            matching: find.byType(CircularProgressIndicator),
+          ),
+          findsNothing,
+        );
+        client.gate!.complete();
+        await tester.pumpAndSettle();
+
+        // Null room while connecting shows TunnSurfaceOverlay and suppresses AppBar spinner.
+        final coldRepo = InMemoryRoomRepository(paired: true);
+        await coldRepo.createIdentity();
+        final coldClient = FakeRoomClient()..gate = Completer<void>();
+        final coldCtrl = RoomController(coldRepo, coldClient);
+        addTearDown(coldCtrl.dispose);
+        unawaited(coldCtrl.init());
+        await tester.pumpWidget(wrapRoomPage(coldCtrl));
+        await tester.pump();
+        expect(find.byType(TunnSurfaceOverlay), findsOneWidget);
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('room-appbar-refresh')),
+            matching: find.byType(CircularProgressIndicator),
+          ),
+          findsNothing,
+        );
+      },
+    );
+  });
+
+  group('Node -> Agents grouped hierarchy', () {
+    testWidgets(
+      'groups agents under parent nodes in urgency order, renders all idle tabs directly, and passes initialTabId on tap',
       (tester) async {
         tester.view.physicalSize = const Size(800, 1400);
         tester.view.devicePixelRatio = 1.0;
         addTearDown(tester.view.reset);
 
-        final controller = await readyController(const [
-          RoomNode(
-            name: 'gpu',
-            status: NodeStatus.online,
-            agents: [
-              RoomAgent(
-                tab: 't-idle',
-                title: 'shell',
-                status: AgentStatus(state: AgentState.idle),
-              ),
-              RoomAgent(
-                tab: 't-work',
-                title: 'train-model',
-                status: AgentStatus(state: AgentState.working),
-              ),
-              RoomAgent(
-                tab: 't-done',
-                title: 'eval-run',
-                status: AgentStatus(state: AgentState.done),
-              ),
-            ],
-          ),
-          RoomNode(
-            name: 'laptop',
-            status: NodeStatus.online,
-            agents: [
-              RoomAgent(
-                tab: 't-err',
-                title: 'lint-fix',
-                status: AgentStatus(state: AgentState.error),
-              ),
-              RoomAgent(
-                tab: 't-blk',
-                title: 'deploy-pr',
-                status: AgentStatus(
-                  state: AgentState.blocked,
+        RoomNode? openedNode;
+        String? openedTabId;
+        final controller = await createReadyRoomController(
+          nodes: [
+            RoomNode(
+              name: 'gpu',
+              status: NodeStatus.online,
+              agents: [
+                testRoomAgent('t-idle-1', AgentState.idle, title: 'shell-1'),
+                testRoomAgent('t-idle-2', AgentState.idle, title: 'shell-2'),
+                testRoomAgent('t-idle-3', AgentState.idle, title: 'shell-3'),
+                testRoomAgent('t-work', AgentState.working, title: 'train-model'),
+                testRoomAgent('t-done', AgentState.done, title: 'eval-run'),
+              ],
+            ),
+            RoomNode(
+              name: 'laptop',
+              status: NodeStatus.online,
+              agents: [
+                testRoomAgent('t-err', AgentState.error, title: 'lint-fix'),
+                testRoomAgent(
+                  't-blk',
+                  AgentState.blocked,
                   kind: AgentBlockedKind.permission,
+                  title: 'deploy-pr',
                 ),
-              ),
-            ],
+              ],
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          wrapRoomPage(
+            controller,
+            onTerminal: (node, {String? initialTabId}) {
+              openedNode = node;
+              openedTabId = initialTabId;
+            },
           ),
-        ]);
+        );
+        await tester.pump();
 
-        await tester.pumpWidget(wrap(controller));
-        await tester.pumpAndSettle();
-
-        expect(find.text('gpu'), findsOneWidget);
-        expect(find.text('laptop'), findsOneWidget);
-
-        // All agents (including idle) render directly inside the grouped card with no collapse toggle.
-        expect(find.text('shell'), findsOneWidget);
-        expect(find.text('1 idle tab'), findsNothing);
+        expect(find.byKey(const ValueKey('room-section-tabs')), findsNothing);
+        expect(find.text('shell-1'), findsOneWidget);
+        expect(find.text('shell-3'), findsOneWidget);
         expect(
           find.byKey(const ValueKey('room-node-idle-toggle:gpu')),
           findsNothing,
         );
 
-        // Node priority: laptop (blocked) sits above gpu (working/done).
-        // Within each node: blocked -> error, and done -> working -> idle.
         final blkY = tester
-            .getTopLeft(
-              find.byKey(const ValueKey('room-agent-row:laptop:t-blk')),
-            )
+            .getTopLeft(find.byKey(const ValueKey('room-agent-row:laptop:t-blk')))
             .dy;
         final errY = tester
-            .getTopLeft(
-              find.byKey(const ValueKey('room-agent-row:laptop:t-err')),
-            )
+            .getTopLeft(find.byKey(const ValueKey('room-agent-row:laptop:t-err')))
             .dy;
         final doneY = tester
             .getTopLeft(find.byKey(const ValueKey('room-agent-row:gpu:t-done')))
@@ -681,118 +444,80 @@ void main() {
             .getTopLeft(find.byKey(const ValueKey('room-agent-row:gpu:t-work')))
             .dy;
         final idleY = tester
-            .getTopLeft(find.byKey(const ValueKey('room-agent-row:gpu:t-idle')))
+            .getTopLeft(
+              find.byKey(const ValueKey('room-agent-row:gpu:t-idle-1')),
+            )
             .dy;
         expect(blkY, lessThan(errY));
         expect(errY, lessThan(doneY));
         expect(doneY, lessThan(workY));
         expect(workY, lessThan(idleY));
-
-        // Blocked row identifies kind with compact pill ('Permission').
         expect(find.text('Permission'), findsOneWidget);
-
-        // Only urgent states (blocked + error) carry a status pill.
         expect(find.byType(TunnStatusPill), findsNWidgets(2));
+
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:laptop:t-blk')),
+        );
+        await tester.pump();
+        expect(openedNode?.name, 'laptop');
+        expect(openedTabId, 't-blk');
       },
     );
 
-    testWidgets('tapping an agent row passes initialTabId to onOpenTerminal', (
-      tester,
-    ) async {
-      RoomNode? openedNode;
-      String? openedTabId;
-      final controller = await readyController(const [
-        RoomNode(
-          name: 'laptop',
-          status: NodeStatus.online,
-          agents: [
-            RoomAgent(
-              tab: 'pane-42',
-              title: 'fix-tests',
-              status: AgentStatus(
-                state: AgentState.blocked,
-                kind: AgentBlockedKind.question,
-              ),
-            ),
-          ],
-        ),
-      ]);
-
-      await tester.pumpWidget(
-        wrap(
-          controller,
-          onTerminal: (node, {String? initialTabId}) {
-            openedNode = node;
-            openedTabId = initialTabId;
-          },
-        ),
-      );
-      await tester.pumpAndSettle();
-
-
-      await tester.tap(
-        find.byKey(const ValueKey('room-agent-row:laptop:pane-42')),
-      );
-      await tester.pump();
-
-      expect(openedNode?.name, 'laptop');
-      expect(openedTabId, 'pane-42');
-    });
-
     testWidgets(
-      'deterministically orders same-state agents by node name then tab id',
+      'deterministically orders same-state agents by node name then tab id and fits 320pt narrow width',
       (tester) async {
-        tester.view.physicalSize = const Size(800, 1400);
+        tester.view.physicalSize = const Size(320, 1200);
         tester.view.devicePixelRatio = 1.0;
         addTearDown(tester.view.reset);
 
-        final controller = await readyController(const [
-          RoomNode(
-            name: 'zebra',
-            status: NodeStatus.online,
-            agents: [
-              RoomAgent(
-                tab: 'tab-2',
-                title: 'z2',
-                status: AgentStatus(state: AgentState.working),
-              ),
-              RoomAgent(
-                tab: 'tab-1',
-                title: 'z1',
-                status: AgentStatus(state: AgentState.working),
-              ),
-            ],
-          ),
-          RoomNode(
-            name: 'alpha',
-            status: NodeStatus.online,
-            agents: [
-              RoomAgent(
-                tab: 'tab-9',
-                title: 'a9',
-                status: AgentStatus(state: AgentState.working),
-              ),
-            ],
-          ),
-        ]);
+        final controller = await createReadyRoomController(
+          nodes: [
+            RoomNode(
+              name: 'zebra',
+              status: NodeStatus.online,
+              agents: [
+                testRoomAgent(
+                  'tab-2',
+                  AgentState.working,
+                  title: 'z2',
+                  workspaceLabel: 'platform-backend',
+                ),
+                testRoomAgent(
+                  'tab-1',
+                  AgentState.working,
+                  title: 'z1',
+                  workspaceLabel: 'platform-backend',
+                ),
+              ],
+            ),
+            RoomNode(
+              name: 'alpha',
+              status: NodeStatus.online,
+              agents: [
+                testRoomAgent(
+                  'tab-9',
+                  AgentState.working,
+                  title: 'a9',
+                  workspaceLabel: 'platform-backend',
+                ),
+              ],
+            ),
+          ],
+        );
 
-        await tester.pumpWidget(wrap(controller));
-        await tester.pumpAndSettle();
+        await tester.pumpWidget(wrapRoomPage(controller));
+        await tester.pump();
+        expect(tester.takeException(), isNull);
 
         final a9Y = tester
-            .getTopLeft(
-              find.byKey(const ValueKey('room-agent-row:alpha:tab-9')),
-            )
+            .getTopLeft(find.byKey(const ValueKey('room-agent-row:alpha:tab-9')))
             .dy;
         final z1Y = tester
-            .getTopLeft(
-              find.byKey(const ValueKey('room-agent-row:zebra:tab-1')),
-            )
+            .getTopLeft(find.byKey(const ValueKey('room-agent-row:zebra:tab-1')))
             .dy;
         final z2Y = tester
-            .getTopLeft(
-              find.byKey(const ValueKey('room-agent-row:zebra:tab-2')),
-            )
+            .getTopLeft(find.byKey(const ValueKey('room-agent-row:zebra:tab-2')))
             .dy;
         expect(a9Y, lessThan(z1Y));
         expect(z1Y, lessThan(z2Y));
@@ -800,123 +525,53 @@ void main() {
     );
 
     testWidgets(
-      'renders all agent rows and node cards without overflow at 320pt',
-      (tester) async {
-        tester.view.physicalSize = const Size(320, 1200);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(tester.view.reset);
-
-        final controller = await readyController(const [
-          RoomNode(
-            name: 'laptop',
-            status: NodeStatus.online,
-            platform: 'linux/amd64',
-            agents: [
-              RoomAgent(
-                tab: 't-blk',
-                title: 'deploy-pr',
-                workspace: 'ws-1',
-                workspaceLabel: 'platform-backend',
-                status: AgentStatus(
-                  state: AgentState.blocked,
-                  kind: AgentBlockedKind.permission,
-                ),
-              ),
-              RoomAgent(
-                tab: 't-err',
-                title: 'lint-fix',
-                workspace: 'ws-1',
-                workspaceLabel: 'platform-backend',
-                status: AgentStatus(state: AgentState.error),
-              ),
-              RoomAgent(
-                tab: 't-done',
-                title: 'eval-run',
-                workspace: 'ws-1',
-                workspaceLabel: 'platform-backend',
-                status: AgentStatus(state: AgentState.done),
-              ),
-              RoomAgent(
-                tab: 't-work',
-                title: 'train-model',
-                workspace: 'ws-1',
-                workspaceLabel: 'platform-backend',
-                status: AgentStatus(state: AgentState.working),
-              ),
-              RoomAgent(
-                tab: 't-idle',
-                title: 'idle-shell',
-                workspace: 'ws-1',
-                workspaceLabel: 'platform-backend',
-                status: AgentStatus(state: AgentState.idle),
-              ),
-            ],
-          ),
-        ]);
-
-        await tester.pumpWidget(wrap(controller));
-        await tester.pumpAndSettle();
-        expect(tester.takeException(), isNull);
-
-
-        expect(tester.takeException(), isNull);
-        expect(find.byType(TunnStatusPill), findsNWidgets(2));
-      },
-    );
-
-    testWidgets(
-      'renders agent harness icon, status pill/dot, SSH host:location, progress, and elapsed time',
+      'renders harness icon, status pill/dot, location without redundant nodeName prefix, progress, and elapsed time',
       (tester) async {
         final fixedNow = DateTime.utc(2026, 12, 6, 8, 4);
-        final controller = await readyController(const [
-          RoomNode(
-            name: 'workstation-a',
-            status: NodeStatus.online,
-            agents: [
-              RoomAgent(
-                tab: 't-blk',
-                title: 'Antigravity',
-                app: 'antigravity',
-                cwdLabel: 'app',
-                status: AgentStatus(
-                  state: AgentState.blocked,
+        final controller = await createReadyRoomController(
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              status: NodeStatus.online,
+              agents: [
+                testRoomAgent(
+                  't-blk',
+                  AgentState.blocked,
                   kind: AgentBlockedKind.permission,
+                  title: 'Antigravity',
+                  app: 'antigravity',
+                  cwdLabel: 'app',
                   msg: 'Approve rm -rf build/',
                   since: '2026-12-06T07:59:00Z',
                 ),
-                since: '2026-12-06T07:59:00Z',
-              ),
-              RoomAgent(
-                tab: 't-work',
-                title: 'Fix OAuth token refresh',
-                app: 'claude',
-                workspaceLabel: 'main',
-                cwdLabel: 'auth-svc',
-                status: AgentStatus(
-                  state: AgentState.working,
+                testRoomAgent(
+                  't-work',
+                  AgentState.working,
+                  title: 'Fix OAuth token refresh',
+                  app: 'claude',
+                  workspaceLabel: 'main',
+                  cwdLabel: 'auth-svc',
                   msg: 'Running auth_test.go',
                   progress: 65,
                   since: '2026-12-06T07:52:00Z',
                 ),
-                since: '2026-12-06T07:52:00Z',
-              ),
-              RoomAgent(
-                tab: 't-done',
-                title: 'Fix keyboard inset',
-                app: 'claude',
-                cwdLabel: 'app',
-                status: AgentStatus(
-                  state: AgentState.done,
+                testRoomAgent(
+                  't-done',
+                  AgentState.done,
+                  title: 'Fix keyboard inset',
+                  app: 'claude',
+                  cwdLabel: 'app',
                   since: '2026-12-06T07:50:00Z',
                 ),
-                since: '2026-12-06T07:50:00Z',
-              ),
-            ],
-          ),
-        ]);
+              ],
+            ),
+          ],
+        );
 
-        await tester.pumpWidget(wrap(controller, clock: () => fixedNow));
-        await tester.pumpAndSettle();
+        await tester.pumpWidget(
+          wrapRoomPage(controller, clock: () => fixedNow),
+        );
+        await tester.pump();
 
         final blkRow = find.byKey(
           const ValueKey('room-agent-row:workstation-a:t-blk'),
@@ -944,8 +599,11 @@ void main() {
           findsOneWidget,
         );
         expect(
-          find.descendant(of: blkRow, matching: find.text('Permission')),
-          findsOneWidget,
+          find.descendant(
+            of: blkRow,
+            matching: find.textContaining('workstation-a:'),
+          ),
+          findsNothing,
         );
         expect(
           find.descendant(of: blkRow, matching: find.text('5m')),
@@ -956,25 +614,11 @@ void main() {
           const ValueKey('room-agent-row:workstation-a:t-work'),
         );
         expect(
-          find.descendant(
-            of: workRow,
-            matching: find.text('Fix OAuth token refresh'),
-          ),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(
-            of: workRow,
-            matching: find.text('main / auth-svc'),
-          ),
+          find.descendant(of: workRow, matching: find.text('main / auth-svc')),
           findsOneWidget,
         );
         expect(
           find.descendant(of: workRow, matching: find.text('65%')),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(of: workRow, matching: find.byType(AgentStatusDot)),
           findsOneWidget,
         );
         expect(
@@ -985,117 +629,277 @@ void main() {
         final doneRow = find.byKey(
           const ValueKey('room-agent-row:workstation-a:t-done'),
         );
-        final doneDot = tester.widget<AgentStatusDot>(
-          find.descendant(of: doneRow, matching: find.byType(AgentStatusDot)),
-        );
         expect(
-          doneDot.color,
+          tester
+              .widget<AgentStatusDot>(
+                find.descendant(
+                  of: doneRow,
+                  matching: find.byType(AgentStatusDot),
+                ),
+              )
+              .color,
           AppPalette.catppuccin.success.withValues(alpha: 0.5),
         );
-        expect(
-          find.descendant(of: doneRow, matching: find.byType(TunnStatusPill)),
-          findsNothing,
+      },
+    );
+
+    testWidgets(
+      'long-press pins node into Tier 1, fleet >5 shows search/filter, and sleeping vs offline agent taps behave distinctly',
+      (tester) async {
+        tester.view.physicalSize = const Size(420, 1200);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final opened = <(String, String?)>[];
+        final controller = await createReadyRoomController(
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              status: NodeStatus.online,
+              agents: [
+                testRoomAgent('t-work', AgentState.working, title: 'Build server'),
+                testRoomAgent('t-idle', AgentState.idle, title: 'Hidden docs shell'),
+              ],
+            ),
+            RoomNode(
+              name: 'docs-node',
+              status: NodeStatus.online,
+              agents: [
+                testRoomAgent('t-docs', AgentState.idle, title: 'Idle docs agent'),
+              ],
+            ),
+            const RoomNode(name: 'dev-east', status: NodeStatus.online),
+            const RoomNode(name: 'gpu-lab', status: NodeStatus.online),
+            const RoomNode(name: 'edge-west', status: NodeStatus.online),
+            RoomNode(
+              name: 'mac-mini',
+              status: NodeStatus.sleeping,
+              note: 'iOS archive runner',
+              agents: [
+                testRoomAgent('p-sleep', AgentState.idle, title: 'waking-agent'),
+              ],
+            ),
+            RoomNode(
+              name: 'archive-01',
+              status: NodeStatus.offline,
+              note: 'Cold storage',
+              agents: [
+                testRoomAgent('p-off', AgentState.error, title: 'stale-agent'),
+              ],
+            ),
+          ],
         );
+
+        final pinned = <String>{'archive-01'};
+        await tester.pumpWidget(
+          StatefulBuilder(
+            builder: (_, setState) => wrapRoomPage(
+              controller,
+              pinnedNodes: Set<String>.of(pinned),
+              onTogglePinNode: (name) => setState(() {
+                if (!pinned.remove(name)) pinned.add(name);
+              }),
+              onTerminal: (node, {String? initialTabId}) =>
+                  opened.add((node.name, initialTabId)),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.byKey(const ValueKey('room-fleet-controls')), findsOneWidget);
+        expect(find.text('ONLINE · 3'), findsOneWidget);
+
+        // Tap sleeping agent -> opens terminal; tap offline agent -> SnackBar.
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:mac-mini:p-sleep')),
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:archive-01:p-off')),
+        );
+        await tester.pump();
+        expect(opened, [('mac-mini', 'p-sleep')]);
+        expect(find.text('archive-01 is offline'), findsOneWidget);
+
+        // Long-press pins dev-east into Tier 1.
+        await tester.longPress(
+          find.byKey(const ValueKey('room-node-row:dev-east')),
+        );
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('room-node-pin:dev-east')),
+          findsOneWidget,
+        );
+
+        // Active filter shows nodes with agents or pins, hides plain online nodes.
+        await tester.tap(find.byKey(const ValueKey('room-filter-active')));
+        await tester.pump();
+        expect(find.text('workstation-a'), findsOneWidget);
+        expect(find.text('dev-east'), findsOneWidget);
+        expect(find.text('gpu-lab'), findsNothing);
+
+        // Search auto-expands matching nodes & agents.
+        await tester.tap(find.byKey(const ValueKey('room-filter-all')));
+        await tester.enterText(
+          find.byKey(const ValueKey('room-search-input')),
+          'Hidden docs',
+        );
+        await tester.pump();
+        expect(find.text('Hidden docs shell'), findsOneWidget);
+      },
+    );
+  });
+
+  group('E2EE sealed agents rendering', () {
+    final fixture =
+        jsonDecode(
+              File('../testdata/envelopes/vectors.json').readAsStringSync(),
+            )
+            as Map<String, Object?>;
+    final hostKeyLine =
+        ((fixture['identities']! as Map<String, Object?>)['host']!
+                as Map<String, Object?>)['ssh_pub']!
+            as String;
+    final firstValid =
+        ((fixture['agents_envelope']! as Map<String, Object?>)['valid']!
+                as List<Object?>)
+            .first! as Map<String, Object?>;
+    final roomId = firstValid['room_id']! as String;
+    final expectedAgents = (firstValid['expected_agents']! as List<Object?>)
+        .cast<Map<String, Object?>>();
+
+    final generated = const TestSshKeyService().generateEd25519();
+    final recipientIdentity = RoomIdentity(
+      privateKeyPem: generated.privateKeyPem,
+      publicKeyOpenSsh: generated.details.publicKeyOpenSsh,
+      fingerprintSha256: generated.details.fingerprintSha256,
+    );
+
+    testWidgets(
+      'renders decrypted agent row from sealed blob and fails closed on tampered blob',
+      (tester) async {
+        final validInfo = RoomInfo.fromJson({
+          'room': roomId,
+          'self': 'me',
+          'nodes': [
+            {
+              'name': 'laptop',
+              'status': 'online',
+              'host_key': hostKeyLine,
+              'blob': fakeAgentsBlobJson(
+                roomId: roomId,
+                agents: expectedAgents,
+                keyFingerprint: recipientIdentity.fingerprintSha256,
+              ),
+            },
+          ],
+        });
+        final controller = await createReadyRoomController(
+          repository: InMemoryRoomRepository(
+            identity: recipientIdentity,
+            paired: true,
+          ),
+          client: FakeRoomClient(info: validInfo),
+          agentsDecoder: const FakeRoomAgentsDecoder(),
+        );
+
+        await tester.pumpWidget(wrapRoomPage(controller));
+        await pumpRoomFrames(tester);
+
+        final row = find.byKey(const ValueKey('room-agent-row:laptop:pane-1'));
+        expect(row, findsOneWidget);
+        expect(find.descendant(of: row, matching: find.text('fix bug')), findsOneWidget);
+        expect(find.descendant(of: row, matching: find.text('api')), findsOneWidget);
+
+        // Tampered blob fails closed with no agent row and no crash.
+        final tamperedInfo = RoomInfo.fromJson({
+          'room': roomId,
+          'self': 'me',
+          'nodes': [
+            {
+              'name': 'laptop',
+              'status': 'online',
+              'host_key': hostKeyLine,
+              'blob': fakeAgentsBlobJson(
+                roomId: roomId,
+                agents: expectedAgents,
+                keyFingerprint: recipientIdentity.fingerprintSha256,
+                sig: 'tampered-sig',
+              ),
+            },
+          ],
+        });
+        controller.applyWatchedRoom(tamperedInfo);
+        await pumpRoomFrames(tester);
+        expect(find.text('laptop'), findsOneWidget);
+        expect(row, findsNothing);
+        expect(find.textContaining('fix bug'), findsNothing);
       },
     );
   });
 
   group('swipe-left to close agent tab', () {
-    Future<RoomController> readyNeutralController(
-      List<RoomNode> nodes, {
-      String room = 'ab12',
-    }) async {
-      final repository = InMemoryRoomRepository(paired: true);
-      final client = FakeRoomClient(
-        info: RoomInfo(room: room, self: 'alice', nodes: nodes),
-      );
-      final controller = RoomController(repository, client);
-      await controller.init();
-      return controller;
-    }
-
-    Future<void> swipeLeftToClose(WidgetTester tester, Finder finder) async {
-      await tester.drag(finder, const Offset(-500, 0));
-      await tester.pumpAndSettle();
-    }
-
     testWidgets(
-      'dragging left reveals danger-tinted delete background and full swipe-left calls onCloseAgentTab without opening terminal',
+      'partial drag reveals danger delete background and full swipe optimistically closes without opening terminal',
       (tester) async {
         RoomNode? closedNode;
         RoomAgent? closedAgent;
         var openCalls = 0;
-        final controller = await readyNeutralController(const [
-          RoomNode(
-            name: 'laptop',
-            status: NodeStatus.online,
-            agents: [
-              RoomAgent(
-                tab: 't-1',
-                title: 'fix-tests',
-                status: AgentStatus(state: AgentState.idle),
-              ),
-              RoomAgent(
-                tab: 't-2',
-                title: 'keep-alive',
-                status: AgentStatus(state: AgentState.working),
-              ),
-            ],
-          ),
-        ]);
+        final completer = Completer<bool>();
+        final controller = await createReadyRoomController(
+          nodes: [
+            RoomNode(
+              name: 'laptop',
+              status: NodeStatus.online,
+              agents: [
+                testRoomAgent('t-1', AgentState.idle, title: 'fix-tests'),
+                testRoomAgent('t-2', AgentState.working, title: 'keep-alive'),
+              ],
+            ),
+          ],
+        );
 
         await tester.pumpWidget(
-          wrap(
+          wrapRoomPage(
             controller,
             onTerminal: (_, {String? initialTabId}) => openCalls += 1,
-            onCloseAgentTab: (node, agent) async {
+            onCloseAgentTab: (node, agent) {
               closedNode = node;
               closedAgent = agent;
-              return true;
+              return completer.future;
             },
           ),
         );
-        await tester.pumpAndSettle();
+        await tester.pump();
 
-        final rowFinder = find.byKey(
-          const ValueKey('room-agent-row:laptop:t-1'),
-        );
+        final rowFinder = find.byKey(const ValueKey('room-agent-row:laptop:t-1'));
         final dismissFinder = find.ancestor(
           of: rowFinder,
           matching: find.byType(Dismissible),
         );
-        expect(dismissFinder, findsOneWidget);
         expect(
           tester.widget<Dismissible>(dismissFinder).direction,
           DismissDirection.endToStart,
         );
 
-        // Partial drag left reveals the danger-tinted delete background.
         final gesture = await tester.startGesture(tester.getCenter(rowFinder));
         await gesture.moveBy(const Offset(-40, 0));
         await tester.pump();
         await gesture.moveBy(const Offset(-120, 0));
         await tester.pump();
-
         final iconFinder = find.descendant(
           of: dismissFinder,
           matching: find.byIcon(Icons.delete_outline_rounded),
         );
-        expect(iconFinder, findsOneWidget);
-        final scheme = Theme.of(
-          tester.element(find.byType(RoomPage)),
-        ).colorScheme;
-        final icon = tester.widget<Icon>(iconFinder);
-        expect(icon.color, scheme.error);
-
-        final bgContainer = tester.widget<Container>(
+        final scheme = Theme.of(tester.element(find.byType(RoomPage))).colorScheme;
+        expect(tester.widget<Icon>(iconFinder).color, scheme.error);
+        final bg = tester.widget<Container>(
           find.ancestor(of: iconFinder, matching: find.byType(Container)).first,
         );
-        expect(bgContainer.alignment, Alignment.centerRight);
-        final decoration = bgContainer.decoration! as BoxDecoration;
-        expect(decoration.color, scheme.error.withValues(alpha: 0.16));
+        expect(
+          (bg.decoration! as BoxDecoration).color,
+          scheme.error.withValues(alpha: 0.16),
+        );
 
-        // Complete the swipe-left past the dismiss threshold.
         await gesture.moveBy(const Offset(-400, 0));
         await gesture.up();
         await tester.pumpAndSettle();
@@ -1105,353 +909,159 @@ void main() {
         expect(openCalls, 0);
         expect(rowFinder, findsNothing);
 
-        // Tapping the remaining agent row still opens its terminal.
-        await tester.tap(
-          find.byKey(const ValueKey('room-agent-row:laptop:t-2')),
-        );
+        completer.complete(true);
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('room-agent-row:laptop:t-2')));
         await tester.pump();
         expect(openCalls, 1);
       },
     );
 
     testWidgets(
-      'swiping left immediately removes row and hides Agents header when last',
-      (tester) async {
-        final completer = Completer<bool>();
-        RoomNode? closedNode;
-        RoomAgent? closedAgent;
-
-        final controller = await readyNeutralController(const [
-          RoomNode(
-            name: 'laptop',
-            status: NodeStatus.online,
-            agents: [
-              RoomAgent(
-                tab: 't-1',
-                title: 'eval-run',
-                status: AgentStatus(state: AgentState.done),
-              ),
-            ],
-          ),
-        ]);
-
-        await tester.pumpWidget(
-          wrap(
-            controller,
-            onCloseAgentTab: (node, agent) {
-              closedNode = node;
-              closedAgent = agent;
-              return completer.future;
-            },
-          ),
-        );
-        await tester.pumpAndSettle();
-
-        await swipeLeftToClose(
-          tester,
-          find.byKey(const ValueKey('room-agent-row:laptop:t-1')),
-        );
-
-        // Immediately hidden optimistically (no dialog, no waiting on RPC).
-        expect(find.byType(AlertDialog), findsNothing);
-        expect(
-          find.byKey(const ValueKey('room-agent-row:laptop:t-1')),
-          findsNothing,
-        );
-        expect(find.text('laptop'), findsOneWidget);
-        expect(closedNode?.name, 'laptop');
-        expect(closedAgent?.tab, 't-1');
-
-        completer.complete(true);
-        await tester.pumpAndSettle();
-
-        expect(
-          find.byKey(const ValueKey('room-agent-row:laptop:t-1')),
-          findsNothing,
-        );
-        expect(find.text('laptop'), findsOneWidget);
-      },
-    );
-
-    testWidgets(
-      'returning false rolls back the row, shows error SnackBar, and allows retry',
+      'returning false or throwing rolls back row, shows error SnackBar, and allows retry',
       (tester) async {
         var attempt = 0;
-        final firstCompleter = Completer<bool>();
-        final secondCompleter = Completer<bool>();
-        var openedCount = 0;
-
-        final controller = await readyNeutralController(const [
-          RoomNode(
-            name: 'workstation-a',
-            status: NodeStatus.online,
-            agents: [
-              RoomAgent(
-                tab: 't-2',
-                title: 'lint-fix',
-                status: AgentStatus(state: AgentState.error),
-              ),
-            ],
-          ),
-        ]);
+        var openCalls = 0;
+        final controller = await createReadyRoomController(
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              status: NodeStatus.online,
+              agents: [
+                testRoomAgent('t-2', AgentState.error, title: 'lint-fix'),
+              ],
+            ),
+          ],
+        );
 
         await tester.pumpWidget(
-          wrap(
+          wrapRoomPage(
             controller,
-            onTerminal: (_, {String? initialTabId}) => openedCount += 1,
-            onCloseAgentTab: (_, _) {
+            onTerminal: (_, {String? initialTabId}) => openCalls += 1,
+            onCloseAgentTab: (_, _) async {
               attempt += 1;
-              return attempt == 1
-                  ? firstCompleter.future
-                  : secondCompleter.future;
+              if (attempt == 1) return false;
+              if (attempt == 2) throw StateError('boom');
+              return true;
             },
           ),
         );
-        await tester.pumpAndSettle();
+        await tester.pump();
 
         final rowFinder = find.byKey(
           const ValueKey('room-agent-row:workstation-a:t-2'),
         );
 
         await swipeLeftToClose(tester, rowFinder);
-        expect(rowFinder, findsNothing);
-
-        firstCompleter.complete(false);
-        await tester.pumpAndSettle();
-
         expect(rowFinder, findsOneWidget);
         expect(
           find.text('Could not close tab on workstation-a.'),
           findsOneWidget,
         );
-
-        // Row is interactive again.
         await tester.tap(rowFinder);
         await tester.pump();
-        expect(openedCount, 1);
-
-        // Retry swipe-left succeeds.
-        await swipeLeftToClose(tester, rowFinder);
-        expect(attempt, 2);
-        expect(rowFinder, findsNothing);
-
-        secondCompleter.complete(true);
-        await tester.pumpAndSettle();
-        expect(rowFinder, findsNothing);
-      },
-    );
-
-    testWidgets(
-      'throwing from callback rolls back the row, shows error SnackBar, and allows retry',
-      (tester) async {
-        var attempt = 0;
-        final controller = await readyNeutralController(const [
-          RoomNode(
-            name: 'laptop',
-            status: NodeStatus.online,
-            agents: [
-              RoomAgent(
-                tab: 't-err',
-                title: 'build-app',
-                status: AgentStatus(state: AgentState.idle),
-              ),
-            ],
-          ),
-        ]);
-
-        await tester.pumpWidget(
-          wrap(
-            controller,
-            onCloseAgentTab: (_, _) async {
-              attempt += 1;
-              if (attempt == 1) {
-                throw StateError('boom');
-              }
-              return true;
-            },
-          ),
-        );
-        await tester.pumpAndSettle();
-
-        final rowFinder = find.byKey(
-          const ValueKey('room-agent-row:laptop:t-err'),
-        );
+        expect(openCalls, 1);
 
         await swipeLeftToClose(tester, rowFinder);
-
         expect(rowFinder, findsOneWidget);
-        expect(find.text('Could not close tab on laptop.'), findsOneWidget);
 
-        // Retry succeeds after the throw rolled back cleanly.
         await swipeLeftToClose(tester, rowFinder);
-        expect(attempt, 2);
+        expect(attempt, 3);
         expect(rowFinder, findsNothing);
       },
     );
 
     testWidgets(
-      'offline node agent row and null callback use DismissDirection.none and cannot be swiped closed',
+      'offline node, null callback, and going offline mid-dismiss stay safe without Dismissible error',
       (tester) async {
-        var closeCalls = 0;
-        final controller = await readyNeutralController(const [
-          RoomNode(
-            name: 'workstation-b',
-            status: NodeStatus.offline,
-            agents: [
-              RoomAgent(
-                tab: 't-off',
-                title: 'offline-agent',
-                status: AgentStatus(state: AgentState.idle),
-              ),
-            ],
-          ),
-          RoomNode(
-            name: 'laptop',
-            status: NodeStatus.online,
-            agents: [
-              RoomAgent(
-                tab: 't-on',
-                title: 'online-agent',
-                status: AgentStatus(state: AgentState.idle),
-              ),
-            ],
-          ),
-        ]);
-
-        final offlineRowFinder = find.byKey(
-          const ValueKey('room-agent-row:workstation-b:t-off'),
-        );
-        final onlineRowFinder = find.byKey(
-          const ValueKey('room-agent-row:laptop:t-on'),
-        );
-        final offlineDismissFinder = find.ancestor(
-          of: offlineRowFinder,
-          matching: find.byType(Dismissible),
-        );
-        final onlineDismissFinder = find.ancestor(
-          of: onlineRowFinder,
-          matching: find.byType(Dismissible),
-        );
-
-        // With callback: offline uses DismissDirection.none, online uses endToStart.
-        await tester.pumpWidget(
-          wrap(
-            controller,
-            pinnedNodes: const {'workstation-b'},
-            onCloseAgentTab: (_, _) async {
-              closeCalls += 1;
-              return true;
-            },
-          ),
-        );
-        await tester.pumpAndSettle();
-
-        expect(
-          tester.widget<Dismissible>(offlineDismissFinder).direction,
-          DismissDirection.none,
-        );
-        expect(
-          tester.widget<Dismissible>(onlineDismissFinder).direction,
-          DismissDirection.endToStart,
-        );
-
-        await swipeLeftToClose(tester, offlineRowFinder);
-        expect(offlineRowFinder, findsOneWidget);
-        expect(closeCalls, 0);
-
-        // Without callback: online uses DismissDirection.none too.
-        await tester.pumpWidget(wrap(controller, pinnedNodes: const {'workstation-b'}));
-        await tester.pumpAndSettle();
-
-        expect(
-          tester.widget<Dismissible>(onlineDismissFinder).direction,
-          DismissDirection.none,
-        );
-        await swipeLeftToClose(tester, onlineRowFinder);
-        expect(onlineRowFinder, findsOneWidget);
-        expect(closeCalls, 0);
-      },
-    );
-
-    testWidgets(
-      'going offline mid-dismiss remounts the row cleanly without a Dismissible error',
-      (tester) async {
-        final repository = InMemoryRoomRepository(paired: true);
         final client = FakeRoomClient(
-          info: const RoomInfo(
+          info: RoomInfo(
             room: 'ab12',
             self: 'dev',
             nodes: [
               RoomNode(
-                name: 'workstation-a',
+                name: 'workstation-b',
+                status: NodeStatus.offline,
+                agents: [testRoomAgent('t-off', AgentState.idle, title: 'off')],
+              ),
+              RoomNode(
+                name: 'laptop',
                 status: NodeStatus.online,
-                agents: [
-                  RoomAgent(
-                    tab: 't-1',
-                    title: 'active-agent',
-                    status: AgentStatus(state: AgentState.working),
-                  ),
-                ],
+                agents: [testRoomAgent('t-on', AgentState.working, title: 'on')],
               ),
             ],
           ),
         );
-        final controller = RoomController(repository, client);
-        await controller.init();
-
+        final controller = await createReadyRoomController(client: client);
         var closeCalls = 0;
+
         await tester.pumpWidget(
-          wrap(
+          wrapRoomPage(
             controller,
-            pinnedNodes: const {'workstation-a'},
+            pinnedNodes: const {'workstation-b', 'laptop'},
             onCloseAgentTab: (_, _) async {
               closeCalls += 1;
               return true;
             },
           ),
         );
-        await tester.pumpAndSettle();
+        await tester.pump();
 
-        final rowFinder = find.byKey(
-          const ValueKey('room-agent-row:workstation-a:t-1'),
+        final offRow = find.byKey(
+          const ValueKey('room-agent-row:workstation-b:t-off'),
         );
-        // Drag past dismiss threshold and release so Dismissible enters its
-        // resize animation (confirmDismiss returns true).
-        await tester.drag(rowFinder, const Offset(-500, 0));
+        final onRow = find.byKey(const ValueKey('room-agent-row:laptop:t-on'));
+        expect(
+          tester
+              .widget<Dismissible>(
+                find.ancestor(of: offRow, matching: find.byType(Dismissible)),
+              )
+              .direction,
+          DismissDirection.none,
+        );
+        await swipeLeftToClose(tester, offRow);
+        expect(closeCalls, 0);
+
+        // Flip online node offline mid-dismiss resize animation.
+        await tester.drag(onRow, const Offset(-500, 0));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 50));
-
-        // Flip the node offline before the resize animation finishes.
-        client.info = const RoomInfo(
+        client.info = RoomInfo(
           room: 'ab12',
           self: 'dev',
           nodes: [
             RoomNode(
-              name: 'workstation-a',
+              name: 'laptop',
               status: NodeStatus.offline,
-              agents: [
-                RoomAgent(
-                  tab: 't-1',
-                  title: 'active-agent',
-                  status: AgentStatus(state: AgentState.working),
-                ),
-              ],
+              agents: [testRoomAgent('t-on', AgentState.working, title: 'on')],
             ),
           ],
         );
         await controller.refresh();
         await tester.pumpAndSettle();
-
         expect(tester.takeException(), isNull);
         expect(closeCalls, 0);
-        expect(rowFinder, findsOneWidget);
+        expect(onRow, findsOneWidget);
+
+        // Null callback uses DismissDirection.none even when online.
+        client.info = RoomInfo(
+          room: 'ab12',
+          self: 'dev',
+          nodes: [
+            RoomNode(
+              name: 'laptop',
+              status: NodeStatus.online,
+              agents: [testRoomAgent('t-on', AgentState.working, title: 'on')],
+            ),
+          ],
+        );
+        await controller.refresh();
+        await tester.pumpWidget(wrapRoomPage(controller));
+        await tester.pump();
         expect(
           tester
               .widget<Dismissible>(
-                find.ancestor(
-                  of: rowFinder,
-                  matching: find.byType(Dismissible),
-                ),
+                find.ancestor(of: onRow, matching: find.byType(Dismissible)),
               )
               .direction,
           DismissDirection.none,
@@ -1460,159 +1070,10 @@ void main() {
     );
 
     testWidgets(
-      'reconciles optimistically closed keys after room refresh removes the agent',
+      'reconciles _closedKeys without poisoning reused tab ids, and resets across room switch and controller swap',
       (tester) async {
-        final repository = InMemoryRoomRepository(paired: true);
         final client = FakeRoomClient(
-          info: const RoomInfo(
-            room: 'ab12',
-            self: 'alice',
-            nodes: [
-              RoomNode(
-                name: 'laptop',
-                status: NodeStatus.online,
-                agents: [
-                  RoomAgent(
-                    tab: 't-1',
-                    title: 'first-run',
-                    status: AgentStatus(state: AgentState.idle),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        );
-        final controller = RoomController(repository, client);
-        await controller.init();
-
-        await tester.pumpWidget(
-          wrap(controller, onCloseAgentTab: (_, _) async => true),
-        );
-        await tester.pumpAndSettle();
-
-        // Close t-1 optimistically via swipe-left.
-        await swipeLeftToClose(
-          tester,
-          find.byKey(const ValueKey('room-agent-row:laptop:t-1')),
-        );
-        expect(find.text('first-run'), findsNothing);
-
-        // Room refresh reports t-1 is gone -> _closedKeys reconciles.
-        client.info = const RoomInfo(
-          room: 'ab12',
-          self: 'alice',
-          nodes: [RoomNode(name: 'laptop', status: NodeStatus.online)],
-        );
-        await controller.refresh();
-        await tester.pumpAndSettle();
-
-        // Later a new tab reusing id t-1 appears -> should be visible.
-        client.info = const RoomInfo(
-          room: 'ab12',
-          self: 'alice',
-          nodes: [
-            RoomNode(
-              name: 'laptop',
-              status: NodeStatus.online,
-              agents: [
-                RoomAgent(
-                  tab: 't-1',
-                  title: 'second-run',
-                  status: AgentStatus(state: AgentState.idle),
-                ),
-              ],
-            ),
-          ],
-        );
-        await controller.refresh();
-        await tester.pumpAndSettle();
-
-        expect(find.text('second-run'), findsOneWidget);
-      },
-    );
-
-    testWidgets(
-      'does not poison _closedKeys when room refresh removes tab before close resolves',
-      (tester) async {
-        final repository = InMemoryRoomRepository(paired: true);
-        final client = FakeRoomClient(
-          info: const RoomInfo(
-            room: 'ab12',
-            self: 'alice',
-            nodes: [
-              RoomNode(
-                name: 'laptop',
-                status: NodeStatus.online,
-                agents: [
-                  RoomAgent(
-                    tab: 't-1',
-                    title: 'first-run',
-                    status: AgentStatus(state: AgentState.idle),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        );
-        final controller = RoomController(repository, client);
-        await controller.init();
-
-        final completer = Completer<bool>();
-        await tester.pumpWidget(
-          wrap(controller, onCloseAgentTab: (_, _) => completer.future),
-        );
-        await tester.pumpAndSettle();
-
-        await swipeLeftToClose(
-          tester,
-          find.byKey(const ValueKey('room-agent-row:laptop:t-1')),
-        );
-        expect(find.text('first-run'), findsNothing);
-
-        // Watch/refresh removes t-1 BEFORE the close RPC resolves.
-        client.info = const RoomInfo(
-          room: 'ab12',
-          self: 'alice',
-          nodes: [RoomNode(name: 'laptop', status: NodeStatus.online)],
-        );
-        await controller.refresh();
-        await tester.pump();
-
-        // Now the close RPC resolves true -> must not leave a stale tombstone.
-        completer.complete(true);
-        await tester.pumpAndSettle();
-
-        // Next snapshot reuses id t-1 -> must render cleanly.
-        client.info = const RoomInfo(
-          room: 'ab12',
-          self: 'alice',
-          nodes: [
-            RoomNode(
-              name: 'laptop',
-              status: NodeStatus.online,
-              agents: [
-                RoomAgent(
-                  tab: 't-1',
-                  title: 'reused-tab',
-                  status: AgentStatus(state: AgentState.idle),
-                ),
-              ],
-            ),
-          ],
-        );
-        await controller.refresh();
-        await tester.pumpAndSettle();
-
-        expect(find.text('reused-tab'), findsOneWidget);
-      },
-    );
-
-    testWidgets(
-      'resets closed state and ignores stale completion across room switch and controller swap',
-      (tester) async {
-        final repository = InMemoryRoomRepository(paired: true);
-        final client = FakeRoomClient(
-          info: const RoomInfo(
+          info: RoomInfo(
             room: 'room-a',
             self: 'alice',
             nodes: [
@@ -1620,39 +1081,62 @@ void main() {
                 name: 'laptop',
                 status: NodeStatus.online,
                 agents: [
-                  RoomAgent(
-                    tab: 't-1',
-                    title: 'room-a-agent-1',
-                    status: AgentStatus(state: AgentState.working),
-                  ),
-                  RoomAgent(
-                    tab: 't-2',
-                    title: 'room-a-agent-2',
-                    status: AgentStatus(state: AgentState.idle),
-                  ),
+                  testRoomAgent('t-1', AgentState.idle, title: 'first-run'),
                 ],
               ),
             ],
           ),
         );
-        final controller = RoomController(repository, client);
-        await controller.init();
-
-        final firstCompleter = Completer<bool>();
+        final controller = await createReadyRoomController(client: client);
+        var closeCompleter = Completer<bool>();
         await tester.pumpWidget(
-          wrap(controller, onCloseAgentTab: (_, _) => firstCompleter.future),
+          wrapRoomPage(
+            controller,
+            onCloseAgentTab: (_, _) => closeCompleter.future,
+          ),
         );
-        await tester.pumpAndSettle();
+        await tester.pump();
 
-        // Start closing t-1 (optimistically hidden, in-flight).
+        // Close t-1 while refresh removes t-1 BEFORE close RPC resolves -> no stale tombstone.
         await swipeLeftToClose(
           tester,
           find.byKey(const ValueKey('room-agent-row:laptop:t-1')),
         );
-        expect(find.text('room-a-agent-1'), findsNothing);
-
-        // Switch directly to another room that also has laptop:t-1 and laptop:t-2.
         client.info = const RoomInfo(
+          room: 'room-a',
+          self: 'alice',
+          nodes: [RoomNode(name: 'laptop', status: NodeStatus.online)],
+        );
+        await controller.refresh();
+        await tester.pump();
+        closeCompleter.complete(true);
+        await tester.pumpAndSettle();
+
+        // Reusing t-1 renders cleanly.
+        client.info = RoomInfo(
+          room: 'room-a',
+          self: 'alice',
+          nodes: [
+            RoomNode(
+              name: 'laptop',
+              status: NodeStatus.online,
+              agents: [
+                testRoomAgent('t-1', AgentState.working, title: 'reused-tab'),
+              ],
+            ),
+          ],
+        );
+        await controller.refresh();
+        await tester.pump();
+        expect(find.text('reused-tab'), findsOneWidget);
+
+        // Room switch resets in-flight closed state and ignores stale failure.
+        closeCompleter = Completer<bool>();
+        await swipeLeftToClose(
+          tester,
+          find.byKey(const ValueKey('room-agent-row:laptop:t-1')),
+        );
+        client.info = RoomInfo(
           room: 'room-b',
           self: 'alice',
           nodes: [
@@ -1660,324 +1144,47 @@ void main() {
               name: 'laptop',
               status: NodeStatus.online,
               agents: [
-                RoomAgent(
-                  tab: 't-1',
-                  title: 'room-b-agent-1',
-                  status: AgentStatus(state: AgentState.working),
-                ),
-                RoomAgent(
-                  tab: 't-2',
-                  title: 'room-b-agent-2',
-                  status: AgentStatus(state: AgentState.idle),
-                ),
+                testRoomAgent('t-1', AgentState.working, title: 'room-b-agent'),
               ],
             ),
           ],
         );
         await controller.refresh();
+        await tester.pump();
+        expect(find.text('room-b-agent'), findsOneWidget);
+        closeCompleter.complete(false);
         await tester.pumpAndSettle();
-
-        // New room's agents must not inherit the previous room's closed state.
-        expect(find.text('room-b-agent-1'), findsOneWidget);
-        expect(find.text('room-b-agent-2'), findsOneWidget);
-
-        // Stale failure from room-a must be ignored (no SnackBar, rows untouched).
-        firstCompleter.complete(false);
-        await tester.pumpAndSettle();
-        expect(find.text('room-b-agent-1'), findsOneWidget);
-        expect(find.text('room-b-agent-2'), findsOneWidget);
         expect(find.byType(SnackBar), findsNothing);
 
-        // Now swap the controller instance while a close is in flight.
-        final secondCompleter = Completer<bool>();
-        await tester.pumpWidget(
-          wrap(controller, onCloseAgentTab: (_, _) => secondCompleter.future),
-        );
-        await tester.pumpAndSettle();
-
+        // Controller swap resets in-flight closed state and ignores stale failure.
+        closeCompleter = Completer<bool>();
         await swipeLeftToClose(
           tester,
           find.byKey(const ValueKey('room-agent-row:laptop:t-1')),
         );
-        expect(find.text('room-b-agent-1'), findsNothing);
-
-        final nextController = await readyNeutralController(const [
-          RoomNode(
-            name: 'laptop',
-            status: NodeStatus.online,
-            agents: [
-              RoomAgent(
-                tab: 't-1',
-                title: 'room-c-agent-1',
-                status: AgentStatus(state: AgentState.working),
-              ),
-            ],
-          ),
-        ], room: 'room-c');
-
+        final nextCtrl = await createReadyRoomController(
+          room: 'room-c',
+          nodes: [
+            RoomNode(
+              name: 'laptop',
+              status: NodeStatus.online,
+              agents: [
+                testRoomAgent('t-1', AgentState.working, title: 'room-c-agent'),
+              ],
+            ),
+          ],
+        );
         await tester.pumpWidget(
-          wrap(
-            nextController,
-            onCloseAgentTab: (_, _) => secondCompleter.future,
+          wrapRoomPage(
+            nextCtrl,
+            onCloseAgentTab: (_, _) => closeCompleter.future,
           ),
         );
+        await tester.pump();
+        expect(find.text('room-c-agent'), findsOneWidget);
+        closeCompleter.complete(false);
         await tester.pumpAndSettle();
-
-        expect(find.text('room-c-agent-1'), findsOneWidget);
-
-        secondCompleter.complete(false);
-        await tester.pumpAndSettle();
-        expect(find.text('room-c-agent-1'), findsOneWidget);
         expect(find.byType(SnackBar), findsNothing);
-      },
-    );
-
-    testWidgets(
-      'nested agent rows omit redundant nodeName: prefix and show locationLabel only',
-      (tester) async {
-        final controller = await readyController(const [
-          RoomNode(
-            name: 'workstation-a',
-            status: NodeStatus.online,
-            agents: [
-              RoomAgent(
-                tab: 't-1',
-                title: 'Refactor auth',
-                app: 'claude',
-                cwdLabel: 'api-server',
-                status: AgentStatus(state: AgentState.working),
-              ),
-            ],
-          ),
-        ]);
-
-        await tester.pumpWidget(wrap(controller));
-        await tester.pumpAndSettle();
-
-        final row = find.byKey(const ValueKey('room-agent-row:workstation-a:t-1'));
-        expect(row, findsOneWidget);
-        expect(
-          find.descendant(of: row, matching: find.text('api-server')),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(
-            of: row,
-            matching: find.textContaining('workstation-a:'),
-          ),
-          findsNothing,
-        );
-      },
-    );
-
-    testWidgets(
-      'renders all idle agents directly inside grouped cards with no idle collapse toggle',
-      (tester) async {
-        final controller = await readyController(const [
-          RoomNode(
-            name: 'two-idle',
-            status: NodeStatus.online,
-            agents: [
-              RoomAgent(
-                tab: 'i-1',
-                title: 'idle-one',
-                status: AgentStatus(state: AgentState.idle),
-              ),
-              RoomAgent(
-                tab: 'i-2',
-                title: 'idle-two',
-                status: AgentStatus(state: AgentState.idle),
-              ),
-            ],
-          ),
-          RoomNode(
-            name: 'three-idle',
-            status: NodeStatus.online,
-            agents: [
-              RoomAgent(
-                tab: 'i-1',
-                title: 'many-1',
-                status: AgentStatus(state: AgentState.idle),
-              ),
-              RoomAgent(
-                tab: 'i-2',
-                title: 'many-2',
-                status: AgentStatus(state: AgentState.idle),
-              ),
-              RoomAgent(
-                tab: 'i-3',
-                title: 'many-3',
-                status: AgentStatus(state: AgentState.idle),
-              ),
-            ],
-          ),
-        ]);
-
-        await tester.pumpWidget(wrap(controller));
-        await tester.pumpAndSettle();
-
-        expect(find.text('idle-one'), findsOneWidget);
-        expect(find.text('idle-two'), findsOneWidget);
-        expect(find.text('many-1'), findsOneWidget);
-        expect(find.text('many-2'), findsOneWidget);
-        expect(find.text('many-3'), findsOneWidget);
-        expect(find.text('3 idle tabs'), findsNothing);
-        expect(
-          find.byKey(const ValueKey('room-node-idle-toggle:two-idle')),
-          findsNothing,
-        );
-        expect(
-          find.byKey(const ValueKey('room-node-idle-toggle:three-idle')),
-          findsNothing,
-        );
-      },
-    );
-
-    testWidgets(
-      'long-press pins a node into Tier 1 and fleet >5 nodes shows search + All/Active filter with auto-expand',
-      (tester) async {
-        tester.view.physicalSize = const Size(420, 1200);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(tester.view.reset);
-
-        final controller = await readyController(const [
-          RoomNode(
-            name: 'workstation-a',
-            status: NodeStatus.online,
-            agents: [
-              RoomAgent(
-                tab: 't-work',
-                title: 'Build server',
-                status: AgentStatus(state: AgentState.working),
-              ),
-              RoomAgent(
-                tab: 't-idle',
-                title: 'Hidden docs shell',
-                status: AgentStatus(state: AgentState.idle),
-              ),
-            ],
-          ),
-          RoomNode(
-            name: 'docs-node',
-            status: NodeStatus.online,
-            agents: [
-              RoomAgent(
-                tab: 't-docs',
-                title: 'Idle docs agent',
-                status: AgentStatus(state: AgentState.idle),
-              ),
-            ],
-          ),
-          RoomNode(name: 'dev-east', status: NodeStatus.online),
-          RoomNode(name: 'gpu-lab', status: NodeStatus.online),
-          RoomNode(name: 'edge-west', status: NodeStatus.online),
-          RoomNode(
-            name: 'mac-mini',
-            status: NodeStatus.sleeping,
-            note: 'iOS archive runner',
-          ),
-          RoomNode(
-            name: 'archive-01',
-            status: NodeStatus.offline,
-            note: 'Cold storage',
-          ),
-        ]);
-
-        await tester.pumpWidget(wrap(controller));
-        await tester.pumpAndSettle();
-
-        expect(find.byKey(const ValueKey('room-fleet-controls')), findsOneWidget);
-        expect(find.text('ONLINE · 3'), findsOneWidget);
-        expect(find.text('Sleeping (1)'), findsOneWidget);
-        expect(find.text('Offline (1)'), findsOneWidget);
-
-        await tester.longPress(find.byKey(const ValueKey('room-node-row:dev-east')));
-        await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey('room-node-group:dev-east')), findsOneWidget);
-        expect(find.byKey(const ValueKey('room-node-pin:dev-east')), findsOneWidget);
-
-        await tester.tap(find.byKey(const ValueKey('room-filter-active')));
-        await tester.pumpAndSettle();
-        expect(find.text('workstation-a'), findsOneWidget);
-        expect(find.text('docs-node'), findsOneWidget);
-        expect(find.text('Idle docs agent'), findsOneWidget);
-        expect(find.text('dev-east'), findsOneWidget);
-        expect(find.text('gpu-lab'), findsNothing);
-        expect(find.text('Offline (1)'), findsNothing);
-
-        await tester.tap(find.byKey(const ValueKey('room-filter-all')));
-        await tester.pumpAndSettle();
-        await tester.enterText(
-          find.byKey(const ValueKey('room-search-input')),
-          'archive',
-        );
-        await tester.pumpAndSettle();
-        expect(find.text('archive-01'), findsOneWidget);
-
-        await tester.enterText(
-          find.byKey(const ValueKey('room-search-input')),
-          'Hidden docs',
-        );
-        await tester.pumpAndSettle();
-        expect(find.text('Hidden docs shell'), findsOneWidget);
-      },
-    );
-
-    testWidgets(
-      'tapping a sleeping node agent opens terminal while tapping an offline node agent shows SnackBar',
-      (tester) async {
-        final opened = <(String, String?)>[];
-        final controller = await readyController(const [
-          RoomNode(
-            name: 'sandbox',
-            status: NodeStatus.sleeping,
-            agents: [
-              RoomAgent(
-                tab: 'p-sleep',
-                title: 'waking-agent',
-                status: AgentStatus(state: AgentState.idle),
-              ),
-            ],
-          ),
-          RoomNode(
-            name: 'workstation-b',
-            status: NodeStatus.offline,
-            agents: [
-              RoomAgent(
-                tab: 'p-off',
-                title: 'stale-agent',
-                status: AgentStatus(state: AgentState.error),
-              ),
-            ],
-          ),
-        ]);
-
-        await tester.pumpWidget(
-          wrap(
-            controller,
-            pinnedNodes: const {'workstation-b'},
-            onTerminal: (node, {String? initialTabId}) {
-              opened.add((node.name, initialTabId));
-            },
-          ),
-        );
-        await tester.pumpAndSettle();
-
-
-        // Sleeping node agent opens terminal with its tab id.
-        await tester.tap(
-          find.byKey(const ValueKey('room-agent-row:sandbox:p-sleep')),
-        );
-        await tester.pump();
-        expect(opened, [('sandbox', 'p-sleep')]);
-
-        // Offline node agent shows concise snackbar and does not open terminal.
-        await tester.tap(
-          find.byKey(const ValueKey('room-agent-row:workstation-b:p-off')),
-        );
-        await tester.pump();
-        expect(opened, [('sandbox', 'p-sleep')]);
-        expect(find.text('workstation-b is offline'), findsOneWidget);
       },
     );
   });

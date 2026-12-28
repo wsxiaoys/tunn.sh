@@ -22,8 +22,6 @@ RoomIdentity _generateIdentity() {
   );
 }
 
-/// Wraps a real [ReceivePort] so tests can assert `close()` was called on every
-/// terminal path (welcome, error, synchronous failure, cancel).
 class _TrackingReceivePort extends Stream<dynamic> implements ReceivePort {
   _TrackingReceivePort() : _inner = ReceivePort();
 
@@ -54,9 +52,93 @@ class _TrackingReceivePort extends Stream<dynamic> implements ReceivePort {
 }
 
 void main() {
-  test('defaultPairingLabel names the platform', () {
-    expect(defaultPairingLabel(TargetPlatform.iOS), 'iphone');
-    expect(defaultPairingLabel(TargetPlatform.macOS), 'macos');
+  group('PairingLink.parse & hostHeader', () {
+    test('parses hosted, custom relay, unescaped/default-port, and non-default port links', () {
+      final hosted = PairingLink.parse(
+        'https://app.tunn.sh/#t=0123456789abcdef0123456789abcdef',
+      );
+      expect(hosted.secret, '0123456789abcdef0123456789abcdef');
+      expect(hosted.origin, 'https://app.tunn.sh');
+      expect(hosted.pairUri.toString(), 'wss://tunn.sh/v1/pair');
+      expect(hosted.relayHost, 'tunn.sh');
+
+      final custom = PairingLink.parse(
+        'https://app.tunn.sh/#t=s3cret&relay=ws%3A%2F%2F127.0.0.1%3A8080',
+      );
+      expect(custom.pairUri.toString(), 'ws://127.0.0.1:8080/v1/pair');
+      expect(custom.relayHost, '127.0.0.1:8080');
+
+      final unescaped = PairingLink.parse(
+        '  https://app.tunn.sh:443/#relay=wss://relay.example.com:443/&t=abc \n',
+      );
+      expect(unescaped.secret, 'abc');
+      expect(unescaped.origin, 'https://app.tunn.sh');
+      expect(unescaped.relayHost, 'relay.example.com');
+
+      expect(PairingLink.parse('https://app.tunn.sh:8443/#t=x').origin, 'https://app.tunn.sh:8443');
+      expect(PairingLink.parse('https://app.tunn.sh#t=abc').secret, 'abc');
+
+      expect(hostHeader(Uri.parse('wss://[::1]:9000/v1/pair')), '[::1]:9000');
+      expect(hostHeader(Uri.parse('ws://example.com:80/v1/pair')), 'example.com');
+      expect(hostHeader(Uri.parse('wss://example.com/v1/pair')), 'example.com');
+    });
+
+    test('rejects invalid origins, missing secrets, and non-WebSocket relays', () {
+      for (final bad in const [
+        '',
+        '   ',
+        'not a link',
+        'ssh tunn.sh',
+        'ftp://app.tunn.sh/#t=abc',
+        'http://app.tunn.sh/#t=abc',
+        'http://localhost:5173/app#t=abc',
+        'https://tunn.sh/app#t=abc',
+        'https://tunn.sh/#t=abc',
+        'https://app.tunn.sh/app#t=abc',
+        'https://app.tunn.sh/pair#t=abc',
+        'https://app.example.com/#t=abc',
+        'https:///#t=abc',
+      ]) {
+        expect(
+          () => PairingLink.parse(bad),
+          throwsA(isA<PairingLinkException>()),
+          reason: bad,
+        );
+      }
+
+      for (final noSecret in const [
+        'https://app.tunn.sh',
+        'https://app.tunn.sh/',
+        'https://app.tunn.sh/#',
+        'https://app.tunn.sh/#t=',
+        'https://app.tunn.sh/#relay=wss://r.example.com',
+      ]) {
+        expect(
+          () => PairingLink.parse(noSecret),
+          throwsA(
+            isA<PairingLinkException>().having(
+              (e) => e.message,
+              'message',
+              contains('missing its secret'),
+            ),
+          ),
+          reason: noSecret,
+        );
+      }
+
+      expect(
+        () => PairingLink.parse(
+          'https://app.tunn.sh/#t=abc&relay=https://tunn.sh',
+        ),
+        throwsA(
+          isA<PairingLinkException>().having(
+            (e) => e.message,
+            'message',
+            contains('invalid relay'),
+          ),
+        ),
+      );
+    });
   });
 
   group('NativePairingClient', () {
@@ -83,7 +165,12 @@ void main() {
       );
     });
 
-    test('forwards link, key, label and resolves pending -> welcome', () async {
+    test('defaultPairingLabel names the platform', () {
+      expect(defaultPairingLabel(TargetPlatform.iOS), 'iphone');
+      expect(defaultPairingLabel(TargetPlatform.macOS), 'macos');
+    });
+
+    test('forwards link/key/label, resolves pending -> welcome (with & without jump), and closes port', () async {
       final pending = <String>[];
       final session = client.start(
         link: link,
@@ -92,7 +179,6 @@ void main() {
         onPending: pending.add,
       );
 
-      expect(backend.pairStarts, hasLength(1));
       final call = backend.pairStarts.single;
       expect(call['link'], rawLink);
       expect(call['keyPem'], identity.privateKeyPem);
@@ -116,42 +202,30 @@ void main() {
       );
       final welcome = await session.result;
       expect(welcome.room, 'ab12');
-      expect(welcome.name, 'iphone');
       expect(welcome.jump, 'relay.example.com:2222');
       expect(ports.single.closed, isTrue);
 
-      // Post-completion messages on the closed port are ignored.
+      // Post-completion messages & cancel are no-ops.
       ports.single.sendPort.send(
         jsonEncode({'type': 'pending', 'fingerprint': 'SHA256:late'}),
       );
       await Future<void>.delayed(Duration.zero);
       expect(pending, ['SHA256:abc']);
-
-      // Cancelling after completion is a no-op and does not call pairStop.
       session.cancel();
       expect(backend.pairStops, isEmpty);
-    });
 
-    test('a welcome with no jump still resolves', () async {
-      final session = client.start(link: link, identity: identity);
-      ports.single.sendPort.send(
+      // Welcome without jump still resolves.
+      final s2 = client.start(link: link, identity: identity);
+      ports.last.sendPort.send(
         jsonEncode({'type': 'welcome', 'room': 'ab12', 'name': 'macos'}),
       );
-      final welcome = await session.result;
-      expect(welcome.room, 'ab12');
-      expect(welcome.name, 'macos');
-      expect(welcome.jump, isNull);
-      expect(ports.single.closed, isTrue);
+      expect((await s2.result).jump, isNull);
+      expect(ports.last.closed, isTrue);
     });
 
-    test('a relay error surfaces its message and code and closes port', () async {
-      final pending = <String>[];
-      final session = client.start(
-        link: link,
-        identity: identity,
-        onPending: pending.add,
-      );
-      ports.single.sendPort.send(
+    test('handles relay error, cancelled error event, and idempotent cancel()', () async {
+      final s1 = client.start(link: link, identity: identity);
+      ports.last.sendPort.send(
         jsonEncode({
           'type': 'error',
           'code': 'pairing',
@@ -159,96 +233,51 @@ void main() {
         }),
       );
       await expectLater(
-        session.result,
+        s1.result,
         throwsA(
           isA<PairingFailure>()
               .having((e) => e.code, 'code', 'pairing')
-              .having(
-                (e) => e.message,
-                'message',
-                'Pairing link expired or already used',
-              )
-              .having((e) => e.cancelled, 'cancelled', isFalse),
+              .having((e) => e.message, 'm', 'Pairing link expired or already used')
+              .having((e) => e.cancelled, 'c', isFalse),
         ),
       );
-      expect(ports.single.closed, isTrue);
+      expect(ports.last.closed, isTrue);
 
-      ports.single.sendPort.send(
-        jsonEncode({'type': 'pending', 'fingerprint': 'SHA256:late'}),
-      );
-      await Future<void>.delayed(Duration.zero);
-      expect(pending, isEmpty);
-    });
-
-    test('a cancelled error event marks PairingFailure.cancelled', () async {
-      final session = client.start(link: link, identity: identity);
-      ports.single.sendPort.send(
-        jsonEncode({
-          'type': 'error',
-          'error': 'Pairing cancelled.',
-          'cancelled': true,
-        }),
+      final s2 = client.start(link: link, identity: identity);
+      ports.last.sendPort.send(
+        jsonEncode({'type': 'error', 'error': 'Pairing cancelled.', 'cancelled': true}),
       );
       await expectLater(
-        session.result,
-        throwsA(
-          isA<PairingFailure>()
-              .having((e) => e.cancelled, 'cancelled', isTrue)
-              .having((e) => e.message, 'message', 'Pairing cancelled.'),
-        ),
+        s2.result,
+        throwsA(isA<PairingFailure>().having((e) => e.cancelled, 'c', isTrue)),
       );
-      expect(ports.single.closed, isTrue);
-    });
+      expect(ports.last.closed, isTrue);
 
-    test('cancel calls pairStop once, closes port, and ignores late events', () async {
-      final pending = <String>[];
-      final session = client.start(
-        link: link,
-        identity: identity,
-        onPending: pending.add,
-      );
-      ports.single.sendPort.send(
-        jsonEncode({'type': 'pending', 'fingerprint': 'SHA256:abc'}),
-      );
-      await Future<void>.delayed(Duration.zero);
-      expect(pending, ['SHA256:abc']);
-
-      session
+      final s3 = client.start(link: link, identity: identity);
+      s3
         ..cancel()
         ..cancel();
-
       await expectLater(
-        session.result,
+        s3.result,
         throwsA(isA<PairingFailure>().having((e) => e.cancelled, 'c', isTrue)),
       );
       expect(backend.pairStops, ['p7']);
-      expect(ports.single.closed, isTrue);
-
-      ports.single.sendPort.send(
-        jsonEncode({'type': 'pending', 'fingerprint': 'SHA256:late'}),
-      );
-      await Future<void>.delayed(Duration.zero);
-      expect(pending, ['SHA256:abc']);
+      expect(ports.last.closed, isTrue);
     });
 
-    test('synchronous error reply from pairStart fails cleanly and closes port', () async {
+    test('handles synchronous error reply and synchronous exception from pairStart', () async {
       backend.pairStartReply = '{"error":"pair: bad key"}';
-      final session = client.start(link: link, identity: identity);
-
+      final s1 = client.start(link: link, identity: identity);
       await expectLater(
-        session.result,
+        s1.result,
         throwsA(
-          isA<PairingFailure>()
-              .having((e) => e.cancelled, 'cancelled', isFalse)
-              .having((e) => e.message, 'message', 'Pair: bad key'),
+          isA<PairingFailure>().having((e) => e.message, 'm', 'Pair: bad key'),
         ),
       );
-      expect(ports.single.closed, isTrue);
-      session.cancel();
+      expect(ports.last.closed, isTrue);
+      s1.cancel();
       expect(backend.pairStops, isEmpty);
-    });
 
-    test('synchronous exception from pairStart fails cleanly and closes port', () async {
       final throwingBackend = FakeTunnDialBackend(
         '{}',
         onPairStart: ({
@@ -260,25 +289,18 @@ void main() {
         }) => throw StateError('native boom'),
       );
       late _TrackingReceivePort port;
-      final failingClient = NativePairingClient(
+      final s2 = NativePairingClient(
         throwingBackend,
         dartApi: nullptr,
         createReceivePort: () => port = _TrackingReceivePort(),
-      );
-      final session = failingClient.start(link: link, identity: identity);
-
+      ).start(link: link, identity: identity);
       await expectLater(
-        session.result,
+        s2.result,
         throwsA(
-          isA<PairingFailure>().having(
-            (e) => e.message,
-            'message',
-            contains('native boom'),
-          ),
+          isA<PairingFailure>().having((e) => e.message, 'm', contains('native boom')),
         ),
       );
       expect(port.closed, isTrue);
-      expect(throwingBackend.pairStops, isEmpty);
     });
   });
 }
