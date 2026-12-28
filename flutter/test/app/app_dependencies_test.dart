@@ -194,6 +194,12 @@ void main() {
         expect(attachment!.fileName, 'tunn.log');
         expect(attachment.content, 'hello-log');
 
+        // AppDependencies.create also wires resetRelay into workspaceController
+        // so manual terminal reconnects flush pooled relay connections.
+        final session = workspace.open(buildHost('box'));
+        await session.reconnect();
+        expect(relayResetCalls, 2);
+
         // Disposing AppDependencies disposes owned workspace, stops the proxy,
         // and tears down BrowserViewPoolChannel idempotently.
         deps.dispose();

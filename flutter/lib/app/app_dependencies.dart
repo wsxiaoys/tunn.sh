@@ -244,6 +244,10 @@ class AppDependencies {
     }
     disposers.add(() => unawaited(networkConnectivity.dispose()));
 
+    final Future<void> Function()? resetRelay = dialLibrary == null
+        ? null
+        : () => resetRelayOffUiThread(dialLibrary);
+
     final terminalRepository = DartSshTerminalRepository(
       resolveBastionHost: resolveBastionHost,
       eventSink: diagEventSink,
@@ -252,6 +256,7 @@ class AppDependencies {
       terminalRepository,
       eventSink: diagEventSink,
       latencyTracker: latencyTracker,
+      resetRelay: resetRelay,
     );
     disposers.add(workspaceController.dispose);
 
@@ -291,6 +296,7 @@ class AppDependencies {
       systemVpn: systemVpnService,
       networkConnectivity: networkConnectivity,
       dialLibrary: dialLibrary,
+      resetRelay: resetRelay,
       roomWatch: roomWatch,
       roomManagementService: roomManagementService,
       pushController: pushController,
@@ -345,6 +351,13 @@ class AppDependencies {
     List<void Function()> extraDisposers = const <void Function()>[],
   }) {
     final disposers = <void Function()>[...extraDisposers];
+
+    final Future<void> Function()? resolvedResetRelay =
+        resetRelay ??
+        (dialLibrary == null ? null : () => resetRelayOffUiThread(dialLibrary));
+    if (resolvedResetRelay != null) {
+      workspaceController.configureResetRelayIfUnset(resolvedResetRelay);
+    }
 
     final resolvedAlert =
         alertController ??

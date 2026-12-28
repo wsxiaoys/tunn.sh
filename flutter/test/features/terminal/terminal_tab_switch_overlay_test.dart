@@ -3,7 +3,9 @@ import 'dart:async';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
+import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/presentation/agent_status_dot.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -16,10 +18,12 @@ import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tab_switch_tracker.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_switching_overlay.dart';
 
 import '../../app/app_shell_test_support.dart';
+import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
 import '../../support/terminal_doubles.dart';
 import '../../support/terminal_test_harness.dart';
@@ -105,6 +109,8 @@ Future<void> _pumpSwitchingOverlay(
 );
 
 void main() {
+  setUpAll(installNoopWakelock);
+
   Future<void> settle(WidgetTester tester) async {
     for (var i = 0; i < 15; i++) {
       await tester.pump(const Duration(milliseconds: 20));
@@ -1868,6 +1874,195 @@ void main() {
         session.emitStdout('${terminalSwitchResetMarker}tab3 replay\r\n');
         await pumpEventQueue();
         expect(controller.isSwitchingTab, isFalse);
+      },
+    );
+  });
+
+  group('TerminalSwitchingOverlay linkReconnecting hard-timeout exit', () {
+    testWidgets(
+      'exits stuck linkReconnecting switching scrim into TerminalDisconnectedOverlay when hard fallback fresh connect fails',
+      (tester) async {
+        final route = ValueNotifier<TunnelRoute?>(
+          const TunnelRoute(
+            kind: TunnelRouteKind.peerRelay,
+            rtt: Duration(milliseconds: 12),
+            link: TunnelLink.up,
+          ),
+        );
+        addTearDown(route.dispose);
+        final firstSession = ControllableAuxSession(
+          route: route,
+          state: const TermState(
+            cwd: '/repo/tab1',
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'api', active: true),
+              TerminalTab(id: 'tab2', title: 'deploy'),
+            ],
+          ),
+        );
+        var relayResets = 0;
+        final repo = FakeTerminalRepository.callback((host, initialTabId, i) {
+          if (i == 0) {
+            return firstSession;
+          }
+          throw const AppFailure('Offline');
+        });
+        final workspace = TerminalWorkspaceController(
+          repo,
+          resetRelay: () async => relayResets += 1,
+        );
+        addTearDown(workspace.dispose);
+
+        final harness = await pumpTerminalPage(
+          tester,
+          workspace: workspace,
+          host: buildHost('stuck-switch-fail'),
+        );
+        final controller = harness.controller;
+
+        // Link detaches, notice appears after 1.5s, and user starts jumping to tab2.
+        route.value = const TunnelRoute(
+          kind: TunnelRouteKind.peerRelay,
+          rtt: Duration(milliseconds: 12),
+          link: TunnelLink.down,
+        );
+        await tester.pump(const Duration(milliseconds: 1600));
+        controller.beginTabSwitch('tab2', title: 'deploy');
+        await tester.pump();
+
+        expect(
+          resolveTerminalOverlayState(controller),
+          isA<TerminalOverlaySwitching>().having(
+            (s) => s.blocker,
+            'blocker',
+            TerminalSwitchBlocker.linkReconnecting,
+          ),
+        );
+        expect(
+          find.byKey(const ValueKey('terminal-switching-overlay')),
+          findsOneWidget,
+        );
+        expect(
+          find.text('Will switch to deploy once the link returns.'),
+          findsOneWidget,
+        );
+
+        // Advance past the remaining ~6.4s of the 8s foreground hard timeout.
+        await tester.pump(const Duration(milliseconds: 6500));
+        await tester.runAsync(pumpEventQueue);
+        await tester.pump();
+
+        expect(relayResets, 1);
+        expect(repo.connectCalls, hasLength(2));
+        expect(repo.connectCalls[1].initialTabId, 'tab2');
+        expect(controller.status, TerminalConnectionStatus.failed);
+        expect(controller.isSwitchingTab, isFalse);
+        expect(controller.isReconnecting, isFalse);
+        expect(
+          find.byKey(const ValueKey('terminal-switching-overlay')),
+          findsNothing,
+        );
+        expect(find.byType(TerminalDisconnectedOverlay), findsOneWidget);
+        expect(find.widgetWithText(FilledButton, 'Reconnect'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'exits stuck linkReconnecting switching scrim and lands on target tab when hard fallback fresh connect succeeds',
+      (tester) async {
+        final firstRoute = ValueNotifier<TunnelRoute?>(
+          const TunnelRoute(
+            kind: TunnelRouteKind.peerRelay,
+            rtt: Duration(milliseconds: 12),
+            link: TunnelLink.up,
+          ),
+        );
+        final secondRoute = ValueNotifier<TunnelRoute?>(
+          const TunnelRoute(
+            kind: TunnelRouteKind.direct,
+            rtt: Duration(milliseconds: 5),
+            link: TunnelLink.up,
+          ),
+        );
+        addTearDown(firstRoute.dispose);
+        addTearDown(secondRoute.dispose);
+
+        final firstSession = ControllableAuxSession(
+          route: firstRoute,
+          state: const TermState(
+            cwd: '/repo/tab1',
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'api', active: true),
+              TerminalTab(id: 'tab2', title: 'deploy'),
+            ],
+          ),
+        );
+        final secondSession = ControllableAuxSession(
+          route: secondRoute,
+          initialTabAccepted: true,
+          state: const TermState(
+            cwd: '/repo/tab2',
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'api'),
+              TerminalTab(id: 'tab2', title: 'deploy', active: true),
+            ],
+          ),
+        );
+        final repo = FakeTerminalRepository.callback((host, initialTabId, i) {
+          return i == 0 ? firstSession : secondSession;
+        });
+        final workspace = TerminalWorkspaceController(repo);
+        addTearDown(workspace.dispose);
+
+        final harness = await pumpTerminalPage(
+          tester,
+          workspace: workspace,
+          host: buildHost('stuck-switch-ok'),
+        );
+        final controller = harness.controller;
+
+        firstRoute.value = const TunnelRoute(
+          kind: TunnelRouteKind.peerRelay,
+          rtt: Duration(milliseconds: 12),
+          link: TunnelLink.down,
+        );
+        await tester.pump(const Duration(milliseconds: 1600));
+        controller.beginTabSwitch('tab2', title: 'deploy');
+        await tester.pump();
+        expect(
+          resolveTerminalOverlayState(controller),
+          isA<TerminalOverlaySwitching>().having(
+            (s) => s.blocker,
+            'blocker',
+            TerminalSwitchBlocker.linkReconnecting,
+          ),
+        );
+
+        // Fire 8s foreground hard timeout -> fresh connect with initialTabId: tab2.
+        await tester.pump(const Duration(milliseconds: 6500));
+        await tester.runAsync(pumpEventQueue);
+        await tester.pump();
+
+        expect(repo.connectCalls, hasLength(2));
+        expect(repo.connectCalls[1].initialTabId, 'tab2');
+        expect(controller.status, TerminalConnectionStatus.connected);
+        expect(controller.linkReconnecting, isFalse);
+
+        // Target tab redraw arrives -> switching scrim lifts cleanly.
+        secondSession.emitStdout('tab2 ready\r\n');
+        await tester.pump();
+        expect(controller.isSwitchingTab, isFalse);
+        expect(
+          resolveTerminalOverlayState(controller),
+          isA<TerminalOverlayLive>(),
+        );
+        expect(
+          find.byKey(const ValueKey('terminal-switching-overlay')),
+          findsNothing,
+        );
       },
     );
   });
