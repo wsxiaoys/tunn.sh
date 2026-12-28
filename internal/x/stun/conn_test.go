@@ -1727,3 +1727,50 @@ func TestGatherDualSingleLegHungDNSRespectsCtxCancel(t *testing.T) {
 		t.Fatalf("single-leg gatherDual took %v with hung DNS, want prompt ctx return", elapsed)
 	}
 }
+
+// TestGatherDualConsensusCancelUnresolvedLegIsNoResponse verifies that when two
+// legs reach NATCone consensus while a third leg is still resolving, the
+// consensus early-exit cancellation marks that leg as ErrNoResponse rather than
+// misreporting it as ErrResolve ("resolve failed").
+func TestGatherDualConsensusCancelUnresolvedLegIsNoResponse(t *testing.T) {
+	t.Parallel()
+	mapped := netip.MustParseAddrPort("203.0.113.59:51004")
+	l0 := startResponder(t, fixedReply(mapped, false))
+	l2 := startResponder(t, fixedReply(mapped, false))
+	pc := clientSocket(t)
+
+	resolveCanceled := make(chan struct{}, 1)
+	cl := client{
+		timeout: 500 * time.Millisecond,
+		retries: 2,
+		res: resolver{resolveUDPAddr: func(ctx context.Context, network, addr string) (*net.UDPAddr, error) {
+			if addr == "slow-middle.example:3478" {
+				<-ctx.Done()
+				select {
+				case resolveCanceled <- struct{}{}:
+				default:
+				}
+				return nil, ctx.Err()
+			}
+			return resolveUDPAddrCtx(ctx, network, addr)
+		}},
+	}
+
+	res, err := cl.gatherDual(t.Context(), pc, l0.String(), []string{"slow-middle.example:3478", l2.String()}, false, 0)
+	if err != nil {
+		t.Fatalf("gatherDual: %v", err)
+	}
+	if res.V4.Class != NATCone {
+		t.Fatalf("V4.Class = %q, want %q", res.V4.Class, NATCone)
+	}
+	if len(res.V4.Legs) != 3 {
+		t.Fatalf("len(Legs) = %d, want 3", len(res.V4.Legs))
+	}
+	if errors.Is(res.V4.Legs[1].Err, ErrResolve) {
+		t.Fatalf("Legs[1].Err = %v, must NOT wrap ErrResolve on consensus cancel", res.V4.Legs[1].Err)
+	}
+	if !errors.Is(res.V4.Legs[1].Err, ErrNoResponse) {
+		t.Fatalf("Legs[1].Err = %v, want ErrNoResponse", res.V4.Legs[1].Err)
+	}
+	<-resolveCanceled
+}
