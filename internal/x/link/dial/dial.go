@@ -116,6 +116,12 @@ const (
 	// unreachable STUN server never delays the LAN race for long: the caller
 	// punches with whatever mapping (if any) it has by then.
 	stunGatherTimeout = 700 * time.Millisecond
+	// stunPunchWait caps how long learnPeerOpts waits on STUN before sending
+	// PunchReq and allowing Relay-First Track A to proceed, so a UDP/3478-
+	// blocked network never stalls cold dials for the full stunGatherTimeout.
+	// Normal STUN answers in 20–150ms (well within this budget); when exceeded,
+	// gatherStunClass finishes in the background to populate natCache.
+	stunPunchWait = 250 * time.Millisecond
 	// v6StunGrace caps how much longer IPv6 STUN may run after IPv4 STUN
 	// finishes on the caller connect path, so a blackholed IPv6 path never
 	// stalls IPv4 dials.
@@ -390,7 +396,7 @@ func Dial(ctx context.Context, cfg Config) (net.Conn, error) {
 //     downgrades).
 //   - Leaf locks (never nested with each other, never call back into runner or
 //     resume.Client): logMu, udpTransport.udpMu, waiter.mu, health.mu,
-//     upgradeProbeMu, activeMigrateMu, redialMu, pathCtrl.mu.
+//     upgradeProbeMu, activeMigrateMu, redialMu, stunMu, pathCtrl.mu.
 //   - Per-race lock: raceRun.mu (independent per-race state).
 //   - Lock-free atomics: activeDirect, activePeerRelayPipe, portHops,
 //     detachAt, curRun, no0RTT, noHairpin.
@@ -487,6 +493,15 @@ type runner struct {
 	redialMu     sync.Mutex
 	redialSeq    uint64
 	redialCancel context.CancelFunc
+
+	// stunMu guards the active or detached background gatherStunClass's cancel
+	// func and completion channel (leaf lock) so a subsequent learnPeerOpts,
+	// rebind, or UDP teardown cancels and awaits any prior gather before
+	// starting a new stunReader on the same udpBundle.
+	stunMu     sync.Mutex
+	stunSeq    uint64
+	stunCancel context.CancelFunc
+	stunDone   chan struct{}
 
 	// resumeMode is set once the punch has confirmed the node supports the
 	// resume engine: the caller then holds its stdio with a resume.Client and

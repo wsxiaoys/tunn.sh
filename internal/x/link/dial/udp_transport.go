@@ -519,6 +519,10 @@ func disabledStun(s string) bool { return s == "" || s == "off" }
 // derived IPv4 and IPv6 srflx candidates, and retains any symmetric secondary
 // mapping on u so callerCandidates can advertise the stride pair.
 func (u *udpTransport) detectSTUNDual(ctx context.Context, primary string, secondaries []string, timeout, v6Grace time.Duration) (stun.DualNATResult, *link.Candidate, *link.Candidate, error) {
+	return u.detectSTUNDualWithV6(ctx, primary, secondaries, u.hasRoutedPublicIPv6(), timeout, v6Grace)
+}
+
+func (u *udpTransport) detectSTUNDualWithV6(ctx context.Context, primary string, secondaries []string, wantV6 bool, timeout, v6Grace time.Duration) (stun.DualNATResult, *link.Candidate, *link.Candidate, error) {
 	u.setSrflxAlt(nil)
 	stunPC := u.stunChanConn()
 	if stunPC == nil {
@@ -526,12 +530,11 @@ func (u *udpTransport) detectSTUNDual(ctx context.Context, primary string, secon
 	}
 	sctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	v4Legs, v6s, err := stun.ResolveDual(sctx, primary, secondaries, u.hasRoutedPublicIPv6())
+	dual, err := stun.GatherDual(sctx, stunPC, primary, secondaries, wantV6, v6Grace)
 	if err != nil {
-		return stun.DualNATResult{}, nil, nil, fmt.Errorf("%w: %w", errStunResolve, err)
-	}
-	dual, err := stun.DetectNATDual(sctx, stunPC, v4Legs, v6s, v6Grace)
-	if err != nil {
+		if errors.Is(err, stun.ErrResolve) {
+			return stun.DualNATResult{}, nil, nil, fmt.Errorf("%w: %w", errStunResolve, err)
+		}
 		return stun.DualNATResult{}, nil, nil, err
 	}
 	u.setSrflxAlt(natAltCandidate(dual.V4))
