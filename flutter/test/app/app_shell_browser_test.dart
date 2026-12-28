@@ -12,12 +12,12 @@ import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
+import 'package:tunn_app/features/browser/presentation/web_hub_page.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/room_web_hub_view.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/inbox_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/features/room/presentation/room_page.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/core/domain/inline_comment.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
@@ -81,10 +81,7 @@ void main() {
   }
 
   Future<void> openWebSection(WidgetTester tester) async {
-    if (find.byKey(const ValueKey('room-section-web')).evaluate().isEmpty) {
-      await openRoomTab(tester);
-    }
-    await tester.tap(find.byKey(const ValueKey('room-section-web')));
+    await tester.tap(find.byKey(const ValueKey('nav-tab-web')));
     await settle(tester);
   }
 
@@ -302,9 +299,8 @@ void main() {
     await tester.binding.handlePopRoute();
     await settle(tester);
 
-    // Back on RoomPage: Web section shows the open tab.
-    expect(find.byType(RoomPage), findsOneWidget);
-    await openWebSection(tester);
+    // Back on WebHubPage: shows the open tab.
+    expect(find.byType(WebHubPage), findsOneWidget);
     expect(find.text('OPEN TABS'), findsOneWidget);
     expect(
       find.byKey(const ValueKey('room-web-tab:tab-0')),
@@ -456,9 +452,9 @@ void main() {
     // Return to RoomPage -> Web segment count still shows 2 (Room tabs only).
     await tester.binding.handlePopRoute();
     await settle(tester);
-    final webSegment = find.byKey(const ValueKey('room-section-web'));
+    final webBadge = find.byKey(const ValueKey('nav-web-badge'));
     expect(
-      find.descendant(of: webSegment, matching: find.text('2')),
+      find.descendant(of: webBadge, matching: find.text('2')),
       findsOneWidget,
     );
 
@@ -609,7 +605,7 @@ void main() {
         await settle(tester);
 
         expect(find.byType(BrowserPage), findsNothing);
-        expect(find.byType(RoomPage), findsOneWidget);
+        expect(find.byType(WebHubPage), findsOneWidget);
         expect(find.byType(RoomWebHubView), findsOneWidget);
         expect(find.text('OPEN TABS'), findsOneWidget);
         expect(
@@ -654,7 +650,7 @@ void main() {
 
         expect(find.byType(BrowserPage), findsNothing);
         expect(find.byType(TerminalPage), findsNothing);
-        expect(find.byType(RoomPage), findsOneWidget);
+        expect(find.byType(WebHubPage), findsOneWidget);
         expect(find.byType(RoomWebHubView), findsOneWidget);
         expect(find.text('OPEN TABS'), findsNothing);
       },
@@ -718,7 +714,7 @@ void main() {
         await settle(tester);
 
         expect(find.byType(BrowserPage), findsNothing);
-        expect(find.byType(RoomPage), findsOneWidget);
+        expect(find.byType(WebHubPage), findsOneWidget);
 
         // Open two tabs, then tap Close all -> returns to Room with no tabs.
         await openBrowser(tester, address: 'workstation-a.tunn:3000');
@@ -737,7 +733,7 @@ void main() {
         await settle(tester);
 
         expect(find.byType(BrowserPage), findsNothing);
-        expect(find.byType(RoomPage), findsOneWidget);
+        expect(find.byType(WebHubPage), findsOneWidget);
       },
     );
 
@@ -757,7 +753,7 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('browser-home-button')));
         await settle(tester);
         expect(find.byType(BrowserPage), findsNothing);
-        expect(find.byType(RoomPage), findsOneWidget);
+        expect(find.byType(WebHubPage), findsOneWidget);
         expect(find.byType(RoomWebHubView), findsOneWidget);
 
         // 2. Tabs -> New tab -> returns to Room Web with address focused.
@@ -770,7 +766,7 @@ void main() {
         await tester.tap(find.text('New tab'));
         await settle(tester);
         expect(find.byType(BrowserPage), findsNothing);
-        expect(find.byType(RoomPage), findsOneWidget);
+        expect(find.byType(WebHubPage), findsOneWidget);
         expect(find.byType(RoomWebHubView), findsOneWidget);
         final inputFinder = find.byKey(
           const ValueKey('room-web-address-input'),
@@ -790,7 +786,7 @@ void main() {
         await tester.tap(find.byTooltip('Close tab'));
         await settle(tester);
         expect(find.byType(BrowserPage), findsNothing);
-        expect(find.byType(RoomPage), findsOneWidget);
+        expect(find.byType(WebHubPage), findsOneWidget);
         expect(find.byType(RoomWebHubView), findsOneWidget);
       },
     );
@@ -818,7 +814,7 @@ void main() {
         await tester.tap(find.text('New tab'));
         await settle(tester);
         expect(find.byType(BrowserPage), findsNothing);
-        expect(find.byType(RoomPage), findsOneWidget);
+        expect(find.byType(WebHubPage), findsOneWidget);
         expect(find.byType(RoomWebHubView), findsOneWidget);
 
         final inputFinder = find.byKey(
@@ -833,8 +829,8 @@ void main() {
         expect(addressFocus.hasFocus, isFalse);
         expect(tester.testTextInput.isVisible, isFalse);
 
-        // Return to Room Web, focus input again, then switch to Nodes -> unfocused.
-        await openRoomTab(tester);
+        // Return to Web tab, focus input again, then switch to Room -> unfocused & unmounted.
+        await openWebSection(tester);
         await tester.tap(inputFinder);
         await tester.pump();
         expect(
@@ -842,7 +838,7 @@ void main() {
           isTrue,
         );
         expect(tester.testTextInput.isVisible, isTrue);
-        await tester.tap(find.byKey(const ValueKey('room-section-nodes')));
+        await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
         await settle(tester);
         expect(find.byType(RoomWebHubView), findsNothing);
         expect(tester.testTextInput.isVisible, isFalse);
@@ -927,7 +923,7 @@ void main() {
         // Returns to Room Web section and cleans up the transient tab.
         expect(find.byType(BrowserPage), findsNothing);
         expect(find.byType(TerminalPage), findsNothing);
-        expect(find.byType(RoomPage), findsOneWidget);
+        expect(find.byType(WebHubPage), findsOneWidget);
         expect(find.byType(RoomWebHubView), findsOneWidget);
         expect(find.text('OPEN TABS'), findsNothing);
       },
@@ -1645,7 +1641,7 @@ void main() {
         await settle(tester);
 
         // 2. Open Terminal and tap loopback link (initialCommentMode: true).
-        await tester.tap(find.byKey(const ValueKey('room-section-nodes')));
+        await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
         await settle(tester);
         await tester.tap(find.text('laptop'));
         await settle(tester);

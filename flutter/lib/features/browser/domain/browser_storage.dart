@@ -13,10 +13,40 @@ const int defaultBrowserMaxRewriteHosts = 64;
 /// It is a value: two sessions with the same URLs and active index compare
 /// equal, so the workspace can tell whether anything actually changed before
 /// rewriting the store.
+/// Normalizes a browser URL for canonical bookmark-slot and exact-URL matching:
+/// lowercases scheme & host, preserves path/query/fragment, and drops a single
+/// trailing `/` on root or non-root paths.
+String normalizeBrowserSlotUrl(String url) {
+  final trimmed = url.trim();
+  if (trimmed.isEmpty) {
+    return '';
+  }
+  final uri = Uri.tryParse(trimmed);
+  if (uri != null && uri.hasScheme && uri.host.isNotEmpty) {
+    final scheme = uri.scheme.toLowerCase();
+    final host = uri.host.toLowerCase();
+    final authority = uri.hasPort ? '$host:${uri.port}' : host;
+    var path = uri.path;
+    if (path == '/') {
+      path = '';
+    } else if (path.endsWith('/') && path.length > 1) {
+      path = path.substring(0, path.length - 1);
+    }
+    final query = uri.hasQuery ? '?${uri.query}' : '';
+    final fragment = uri.hasFragment ? '#${uri.fragment}' : '';
+    return '$scheme://$authority$path$query$fragment';
+  }
+  final lower = trimmed.toLowerCase();
+  return lower.endsWith('/') && lower.length > 1
+      ? lower.substring(0, lower.length - 1)
+      : lower;
+}
+
 class BrowserTabSession {
   const BrowserTabSession({
     this.urls = const <String>[],
     this.activeIndex = 0,
+    this.bookmarkUrls = const <String?>[],
   });
 
   /// A session with no tabs open and index 0.
@@ -27,6 +57,23 @@ class BrowserTabSession {
 
   /// The index of the active tab into [urls].
   final int activeIndex;
+
+  /// Optional parallel list of normalized bookmark slot URLs owned by each tab
+  /// (null or shorter list means unbound temporary tab).
+  final List<String?> bookmarkUrls;
+
+  /// Returns the normalized bookmark slot URL for tab [index], or null if
+  /// unbound.
+  String? bookmarkUrlAt(int index) {
+    if (index < 0 || index >= bookmarkUrls.length) {
+      return null;
+    }
+    final raw = bookmarkUrls[index];
+    if (raw == null || raw.trim().isEmpty) {
+      return null;
+    }
+    return normalizeBrowserSlotUrl(raw);
+  }
 
   /// Whether no tab is open.
   bool get isEmpty => urls.isEmpty;
@@ -42,15 +89,23 @@ class BrowserTabSession {
       if (other.urls[i] != urls[i]) {
         return false;
       }
+      if (other.bookmarkUrlAt(i) != bookmarkUrlAt(i)) {
+        return false;
+      }
     }
     return true;
   }
 
   @override
-  int get hashCode => Object.hash(Object.hashAll(urls), activeIndex);
+  int get hashCode => Object.hash(
+    Object.hashAll(urls),
+    Object.hashAll([for (var i = 0; i < urls.length; i++) bookmarkUrlAt(i)]),
+    activeIndex,
+  );
 
   @override
-  String toString() => 'BrowserTabSession($urls, active: $activeIndex)';
+  String toString() =>
+      'BrowserTabSession($urls, active: $activeIndex, bookmarks: $bookmarkUrls)';
 }
 
 /// A pinned Browser URL, kept across app restarts: a name, the URL it opens,

@@ -105,7 +105,6 @@ void main() {
     await tester.pumpWidget(wrap(controller));
     await pumpBounded(tester);
 
-    await tester.tap(find.text('Agents'));
     await pumpBounded(tester);
 
     final row = find.byKey(const ValueKey('room-agent-row:laptop:pane-1'));
@@ -115,7 +114,7 @@ void main() {
       findsOneWidget,
     );
     expect(
-      find.descendant(of: row, matching: find.text('laptop:api')),
+      find.descendant(of: row, matching: find.text('api')),
       findsOneWidget,
     );
     expect(

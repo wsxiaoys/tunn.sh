@@ -26,8 +26,25 @@ class BrowserLibraryState extends ChangeNotifier {
       List<BrowserBookmark>.unmodifiable(_bookmarks);
 
   /// Whether [url] is pinned, so the UI can fill or outline its star.
-  bool isBookmarked(String url) =>
-      url.isNotEmpty && _bookmarks.any((bookmark) => bookmark.url == url);
+  bool isBookmarked(String url) {
+    final target = normalizeBrowserSlotUrl(url);
+    if (target.isEmpty) return false;
+    return _bookmarks.any(
+      (bookmark) => normalizeBrowserSlotUrl(bookmark.url) == target,
+    );
+  }
+
+  /// Returns the pinned bookmark matching [url] (normalized), or null.
+  BrowserBookmark? bookmarkForUrl(String url) {
+    final target = normalizeBrowserSlotUrl(url);
+    if (target.isEmpty) return null;
+    for (final bookmark in _bookmarks) {
+      if (normalizeBrowserSlotUrl(bookmark.url) == target) {
+        return bookmark;
+      }
+    }
+    return null;
+  }
 
   /// The recent URLs, most recent first.
   List<String> get recentUrls => List<String>.unmodifiable(_recent);
@@ -103,7 +120,12 @@ class BrowserLibraryState extends ChangeNotifier {
   /// Unpins the bookmark for [url]. An unknown URL is a no-op.
   Future<void> removeBookmark(String url) async {
     final before = _bookmarks.length;
-    _bookmarks.removeWhere((bookmark) => bookmark.url == url);
+    final target = normalizeBrowserSlotUrl(url);
+    _bookmarks.removeWhere(
+      (bookmark) =>
+          bookmark.url == url ||
+          (target.isNotEmpty && normalizeBrowserSlotUrl(bookmark.url) == target),
+    );
     if (_bookmarks.length == before) {
       return;
     }

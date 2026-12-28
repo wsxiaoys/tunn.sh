@@ -51,11 +51,7 @@ void main() {
     WidgetTester tester, {
     String address = 'laptop:3000',
   }) async {
-    if (find.byKey(const ValueKey('room-section-web')).evaluate().isEmpty) {
-      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
-      await settleAppShell(tester);
-    }
-    await tester.tap(find.byKey(const ValueKey('room-section-web')));
+    await tester.tap(find.byKey(const ValueKey('nav-tab-web')));
     await settleAppShell(tester);
     await tester.enterText(
       find.byKey(const ValueKey('room-web-address-input')),

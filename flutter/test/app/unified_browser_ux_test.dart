@@ -32,7 +32,7 @@ void main() {
   }
 
   testWidgets(
-    'RoomPage exposes Nodes | Agents | Web section bar with web count and online node web shortcut (no AppBar web hub)',
+    'RoomPage omits old Nodes | Agents | Web section bar and exposes online node web shortcut',
     (tester) async {
       final controller = await readyRoom(const [
         RoomNode(name: 'workstation-a', platform: 'linux', status: NodeStatus.online),
@@ -53,28 +53,14 @@ void main() {
             onOpenAppearance: () {},
             onOpenRoomInfo: () {},
             onDisconnect: () {},
-            activeWebTabCount: 2,
-            webSectionBuilder: (_) => const Text('Inline Web Hub'),
             onOpenNodeWeb: (node) => webNode = node,
           ),
         ),
       );
       await tester.pumpAndSettle();
 
-      // AppBar 🌐 button is removed in favor of the Room section bar's Web tab.
       expect(find.byKey(const ValueKey('room-appbar-web-hub')), findsNothing);
-      final webSegment = find.byKey(const ValueKey('room-section-web'));
-      expect(webSegment, findsOneWidget);
-      expect(
-        find.descendant(of: webSegment, matching: find.text('Web')),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(of: webSegment, matching: find.text('2')),
-        findsOneWidget,
-      );
-
-      // Room body stays pure (no Web Apps section).
+      expect(find.byKey(const ValueKey('room-section-tabs')), findsNothing);
       expect(find.text('WEB APPS'), findsNothing);
 
       // Online node exposes trailing 🌐 button; offline node does not.
@@ -88,11 +74,6 @@ void main() {
       );
       await tester.tap(onlineWebBtn);
       expect(webNode?.name, 'workstation-a');
-
-      // Switching to Web renders the inline webSectionBuilder.
-      await tester.tap(webSegment);
-      await tester.pumpAndSettle();
-      expect(find.text('Inline Web Hub'), findsOneWidget);
     },
   );
 
@@ -150,7 +131,8 @@ void main() {
       addTearDown(workspace.dispose);
       await workspace.loadPersisted();
       final existingTab = workspace.newTab(
-        url: 'http://workstation-a.tunn:3773',
+        url: 'http://workstation-a.tunn:3773/tasks/123',
+        bookmarkUrl: 'http://workstation-a.tunn:3773',
       );
       expect(existingTab.standalone, isFalse);
       workspace.newTab(url: 'http://studio-b.tunn:3000');
@@ -182,7 +164,7 @@ void main() {
       expect(find.text('Enter URL or node:port'), findsOneWidget);
       expect(find.text('BOOKMARKS'), findsOneWidget);
       expect(find.text('PINNED WEB APPS'), findsNothing);
-      expect(find.text('workstation-a:3773'), findsWidgets);
+      expect(find.text('workstation-a:3773/tasks/123'), findsOneWidget);
       // RECENT rows also format .tunn URLs consistently as <node>:<port>.
       expect(find.text('workstation-a:5173/dashboard'), findsOneWidget);
 

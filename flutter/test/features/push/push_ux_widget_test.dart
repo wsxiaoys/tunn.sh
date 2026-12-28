@@ -509,7 +509,7 @@ void main() {
       expect(pushService.drainDeliveredAlertsCalls, greaterThanOrEqualTo(1));
       // Node is online and tab-9 already moved on to working -> auto-marked
       // read so Unread stays clean and badge stays hidden.
-      expect(find.text('All caught up'), findsOneWidget);
+      expect(find.byKey(const ValueKey('inbox-section-needs-action')), findsNothing);
       expect(
         tester
             .widget<Badge>(find.byKey(const ValueKey('nav-inbox-badge')))
@@ -518,8 +518,6 @@ void main() {
       );
 
       // History entry is preserved in All quietly (no status pill on resolved items).
-      await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
-      await tester.pumpAndSettle();
       final row = find.byKey(const ValueKey('inbox-item:workstation-a:tab-9'));
       expect(row, findsOneWidget);
       expect(
@@ -628,8 +626,20 @@ void main() {
       find.byKey(const ValueKey('inbox-item:workstation-a:tab-live')),
       findsOneWidget,
     );
+    // Stale item is auto-marked read and stays quietly in Recent (no unread dot).
     expect(
       find.byKey(ValueKey('inbox-item:workstation-a:$staleTab')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(ValueKey('inbox-item:workstation-a:$staleTab')),
+        matching: find.byWidgetPredicate(
+          (w) =>
+              w.key is ValueKey<String> &&
+              (w.key! as ValueKey<String>).value.startsWith('inbox-unread-dot:'),
+        ),
+      ),
       findsNothing,
     );
     expect(
@@ -640,8 +650,6 @@ void main() {
       findsOneWidget,
     );
 
-    await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
-    await tester.pumpAndSettle();
     expect(
       find.byKey(ValueKey('inbox-item:workstation-a:$staleTab')),
       findsOneWidget,
@@ -669,7 +677,7 @@ void main() {
         },
         onPumped: () {
           expect(roomClient.fetchCount, 1);
-          expect(find.text('All caught up'), findsOneWidget);
+          expect(find.text('No reminders yet'), findsOneWidget);
         },
         markStale: (_) async {
           // Background the app -> AppShell marks room snapshot stale.

@@ -185,6 +185,7 @@ abstract class BrowserTabScope extends ChangeNotifier {
   BrowserTab newTab({
     String? url,
     bool activate = true,
+    String? bookmarkUrl,
     bool commentModeEnabled = false,
     List<TerminalInlineComment> initialComments =
         const <TerminalInlineComment>[],

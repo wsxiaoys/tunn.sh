@@ -564,9 +564,7 @@ void main() {
       await settle(tester);
       await tester.tap(find.byKey(const ValueKey('nav-tab-inbox')));
       await settle(tester);
-      expect(find.text('All caught up'), findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
-      await settle(tester);
+      // Read done item stays visible in the single-stream Recent feed.
       expect(
         find.byKey(const ValueKey('inbox-item:workstation-a:pane-done')),
         findsOneWidget,

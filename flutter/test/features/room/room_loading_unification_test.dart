@@ -59,7 +59,7 @@ void main() {
         await tester.pumpAndSettle();
 
         client.gate = Completer<void>();
-        await tester.fling(find.text('ab12'), const Offset(0, 320), 800);
+        await tester.fling(find.byType(ListView), const Offset(0, 320), 800);
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 250));
 

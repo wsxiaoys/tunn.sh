@@ -9,9 +9,8 @@ import 'package:tunn_app/features/browser/presentation/browser_workspace_control
 import 'package:tunn_app/features/browser/presentation/widgets/browser_address_bar.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/network_sheet.dart';
 
-/// Inline Web section rendered inside the Room page's `Nodes | Agents | Web`
-/// segmented control. Exposes the room-wide URL bar (with exit-node selector),
-/// open browser tabs, bookmarks, and recent URLs without a modal sheet.
+/// Top-level Web hub view: Omnibox (+ Exit badge), Bookmarks with live slot
+/// ownership indicators, deduplicated temporary `Open tabs`, and `Recent`.
 class RoomWebHubView extends StatefulWidget {
   const RoomWebHubView({
     required this.workspace,
@@ -91,7 +90,7 @@ class _RoomWebHubViewState extends State<RoomWebHubView> {
     }
     _addressController.clear();
     _addressFocus.unfocus();
-    unawaited(widget.workspace.openUrl(url, inNewTab: true));
+    unawaited(widget.workspace.openSmartUrl(url));
     widget.onOpenBrowser();
   }
 
@@ -108,31 +107,33 @@ class _RoomWebHubViewState extends State<RoomWebHubView> {
         .replaceFirst(RegExp(r'\.tunn(?=/|\?|#|$)'), '');
   }
 
-  static String _normalizeForMatch(String url) {
-    final trimmed = url.trim().toLowerCase();
-    return trimmed.endsWith('/') && trimmed.length > 1
-        ? trimmed.substring(0, trimmed.length - 1)
-        : trimmed;
-  }
-
   void _openBookmark(BrowserBookmark bookmark) {
     _addressFocus.unfocus();
-    final target = _normalizeForMatch(bookmark.url);
-    for (final tab in widget.workspace.tabs) {
-      if (_normalizeForMatch(tab.url) == target) {
-        tab.setStandalone(bookmark.standalone);
-        widget.workspace.switchTab(tab.id);
-        widget.onOpenBrowser();
-        return;
-      }
-    }
     unawaited(widget.workspace.openBookmark(bookmark, inNewTab: true));
+    widget.onOpenBrowser();
+  }
+
+  void _resetBookmarkHome(BrowserBookmark bookmark) {
+    _addressFocus.unfocus();
+    unawaited(widget.workspace.resetBookmarkSlot(bookmark));
+    widget.onOpenBrowser();
+  }
+
+  void _openBookmarkInNewTab(BrowserBookmark bookmark) {
+    _addressFocus.unfocus();
+    unawaited(
+      widget.workspace.openBookmark(
+        bookmark,
+        inNewTab: true,
+        forceUnbound: true,
+      ),
+    );
     widget.onOpenBrowser();
   }
 
   void _openRecent(String url) {
     _addressFocus.unfocus();
-    unawaited(widget.workspace.openUrl(url, inNewTab: true));
+    unawaited(widget.workspace.openSmartUrl(url));
     widget.onOpenBrowser();
   }
 
@@ -161,6 +162,10 @@ class _RoomWebHubViewState extends State<RoomWebHubView> {
     final scheme = theme.colorScheme;
     final muted = scheme.onSurfaceVariant;
     final tabs = widget.workspace.tabs;
+    final temporaryTabs = <BrowserTab>[
+      for (final tab in tabs)
+        if (tab.bookmarkUrl == null) tab,
+    ];
     final activeTabId = widget.workspace.activeTab?.id;
     final bookmarks = widget.workspace.libraryState.bookmarks;
     final recents = widget.workspace.libraryState.recentUrls;
@@ -210,19 +215,57 @@ class _RoomWebHubViewState extends State<RoomWebHubView> {
           ),
         ),
         const SizedBox(height: TunnSpace.lg),
-        if (tabs.isNotEmpty)
+        if (bookmarks.isNotEmpty)
+          ...section(
+            label: 'Bookmarks',
+            rows: [
+              for (final bookmark in bookmarks)
+                () {
+                  final liveTab = widget.workspace.liveTabForBookmark(bookmark);
+                  final displayUrl = liveTab != null && liveTab.url.isNotEmpty
+                      ? _compactTunnDisplay(liveTab.url)
+                      : _compactTunnDisplay(bookmark.url);
+                  return BrowserBookmarkTile(
+                    bookmark: bookmark,
+                    isLive: liveTab != null,
+                    subtitleOverride: displayUrl,
+                    onTap: () => _openBookmark(bookmark),
+                    onCloseTab: liveTab == null
+                        ? null
+                        : () => unawaited(
+                            widget.workspace.closeTab(liveTab.id),
+                          ),
+                    onResetHome: liveTab == null
+                        ? null
+                        : () => _resetBookmarkHome(bookmark),
+                    onOpenInNewTab: () => _openBookmarkInNewTab(bookmark),
+                    onEdit: () => unawaited(
+                      editBrowserBookmark(
+                        context,
+                        workspace: widget.workspace,
+                        bookmark: bookmark,
+                      ),
+                    ),
+                    onRemove: () => unawaited(
+                      widget.workspace.removeBookmark(bookmark.url),
+                    ),
+                  );
+                }(),
+            ],
+          ),
+        if (temporaryTabs.isNotEmpty)
           ...section(
             label: 'Open tabs',
-            action: tabs.length > 1
+            action: temporaryTabs.length > 1
                 ? mutedAction(
                     key: const ValueKey('room-web-close-all-tabs'),
                     label: 'Close all',
                     onPressed: () =>
-                        unawaited(widget.workspace.closeAllTabs()),
+                        unawaited(widget.workspace.closeTemporaryTabs()),
                   )
                 : null,
             rows: [
-              for (final tab in tabs)
+              for (final tab in temporaryTabs)
                 TunnListRow(
                   key: ValueKey('room-web-tab:${tab.id}'),
                   onTap: () => _openTab(tab),
@@ -245,28 +288,6 @@ class _RoomWebHubViewState extends State<RoomWebHubView> {
                           unawaited(widget.workspace.closeTab(tab.id)),
                     ),
                   ],
-                ),
-            ],
-          ),
-        if (bookmarks.isNotEmpty)
-          ...section(
-            label: 'Bookmarks',
-            rows: [
-              for (final bookmark in bookmarks)
-                BrowserBookmarkTile(
-                  bookmark: bookmark,
-                  subtitleOverride: _compactTunnDisplay(bookmark.url),
-                  onTap: () => _openBookmark(bookmark),
-                  onEdit: () => unawaited(
-                    editBrowserBookmark(
-                      context,
-                      workspace: widget.workspace,
-                      bookmark: bookmark,
-                    ),
-                  ),
-                  onRemove: () => unawaited(
-                    widget.workspace.libraryState.removeBookmark(bookmark.url),
-                  ),
                 ),
             ],
           ),

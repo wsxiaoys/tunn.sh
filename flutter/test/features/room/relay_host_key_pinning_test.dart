@@ -341,7 +341,7 @@ void main() {
         await tester.pumpAndSettle();
 
         // 2. Open Room header card -> Members -> overflow menu -> Network diagnostics and ping the node -> PingProbe receives pinned key.
-        await tester.tap(find.byKey(const ValueKey('room-header')));
+        await tester.tap(find.byKey(const ValueKey('room-appbar-title')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('members-overflow-menu')));
         await tester.pumpAndSettle();
@@ -360,7 +360,7 @@ void main() {
         await tester.pumpAndSettle();
 
         // 3. Switch to the Web section in Room and open a page -> TunnSocksProxy.start receives pinned key.
-        await tester.tap(find.byKey(const ValueKey('room-section-web')));
+        await tester.tap(find.byKey(const ValueKey('nav-tab-web')));
         await tester.pumpAndSettle();
         await tester.enterText(
           find.byKey(const ValueKey('room-web-address-input')),

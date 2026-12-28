@@ -79,8 +79,14 @@ void main() {
 
     expect(tester.takeException(), isNull);
     expect(find.text('ab12'), findsOneWidget);
-    expect(find.text('gpu'), findsOneWidget);
     expect(find.text('laptop'), findsOneWidget);
+    // Offline section is collapsed by default; expanding it shows gpu cleanly.
+    expect(find.text('Offline (1)'), findsOneWidget);
+    expect(find.text('gpu'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('room-section-offline-toggle')));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('gpu'), findsOneWidget);
   });
 
   testWidgets('room list fits with a soft-keyboard inset', (tester) async {

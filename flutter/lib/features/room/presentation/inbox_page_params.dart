@@ -50,31 +50,16 @@ class InboxPushHintConfig {
   final VoidCallback? onDismiss;
 }
 
-/// Optional clock, filter-mode, and projection overrides for [InboxPage].
+/// Optional clock and projection overrides for [InboxPage].
 @immutable
 class InboxPageOptions {
   const InboxPageOptions({
     this.clock = DateTime.now,
-    this.initialFilter = InboxFilter.unread,
-    this.filter,
-    this.onFilterChanged,
     this.projectRoom,
-  }) : assert(
-         (filter == null) == (onFilterChanged == null),
-         'filter and onFilterChanged must be provided together',
-       );
+  });
 
   /// Injectable clock for deterministic relative time formatting in tests.
   final DateTime Function() clock;
-
-  /// Initial filter tab (defaults to [InboxFilter.unread]) when uncontrolled.
-  final InboxFilter initialFilter;
-
-  /// Optional controlled filter tab paired with [onFilterChanged].
-  final InboxFilter? filter;
-
-  /// Called when the user switches the filter tab in controlled mode.
-  final ValueChanged<InboxFilter>? onFilterChanged;
 
   /// Optional memoized projector (e.g. `InboxCoordinator.project`) so building
   /// this page reuses the coordinator's cached [InboxProjection] instead of

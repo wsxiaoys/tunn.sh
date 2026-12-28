@@ -216,8 +216,7 @@ void main() {
       );
       await settleAppShell(tester);
 
-      await openRoomTab(tester);
-      await tester.tap(find.byKey(const ValueKey('room-section-web')));
+      await tester.tap(find.byKey(const ValueKey('nav-tab-web')));
       await settleAppShell(tester);
 
       expect(find.byKey(const ValueKey('hub-exit-badge')), findsOneWidget);
@@ -301,7 +300,7 @@ void main() {
       await settleAppShell(tester);
 
       // 3. From RoomWebHubView URL bar exit pill -> Network.
-      await tester.tap(find.byKey(const ValueKey('room-section-web')));
+      await tester.tap(find.byKey(const ValueKey('nav-tab-web')));
       await settleAppShell(tester);
       await tester.tap(find.byKey(const ValueKey('hub-exit-badge')));
       await settleAppShell(tester);
@@ -333,7 +332,7 @@ void main() {
       await settleAppShell(tester);
 
       await openRoomTab(tester);
-      await tester.tap(find.byKey(const ValueKey('room-header')));
+      await tester.tap(find.byKey(const ValueKey('room-appbar-title')));
       await settleAppShell(tester);
 
       expect(find.byType(RoomInfoPage), findsOneWidget);

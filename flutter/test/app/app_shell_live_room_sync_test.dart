@@ -177,8 +177,6 @@ void main() {
 
     await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
     await settle(tester);
-    await tester.tap(find.text('Agents'));
-    await settle(tester);
     beforeOpenAgent?.call();
 
     await tester.tap(find.text('approve-pr'));
@@ -496,8 +494,6 @@ void main() {
       );
 
       await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
-      await settle(tester);
-      await tester.tap(find.text('Agents'));
       await settle(tester);
 
       final rowFinder = find.byKey(

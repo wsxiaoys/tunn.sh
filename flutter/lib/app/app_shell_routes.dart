@@ -11,7 +11,7 @@ extension _AppShellRoutes on _AppShellState {
       return;
     }
     unawaited(
-      _browserWorkspace.openUrl('${node.name}.tunn:$port', inNewTab: true),
+      _browserWorkspace.openSmartUrl('${node.name}.tunn:$port'),
     );
     unawaited(_openBrowser());
   }
@@ -84,9 +84,7 @@ extension _AppShellRoutes on _AppShellState {
       await _pushTerminalRoute();
     });
     if (ran) {
-      _navigationCoordinator.handleTerminalClosed(
-        inboxUnreadCount: mounted ? _inboxCoordinator.badgeCount : null,
-      );
+      _navigationCoordinator.handleTerminalClosed();
     }
   }
 
@@ -137,9 +135,7 @@ extension _AppShellRoutes on _AppShellState {
       await _pushTerminalRoute();
     });
     if (ran) {
-      _navigationCoordinator.handleTerminalClosed(
-        inboxUnreadCount: mounted ? _inboxCoordinator.badgeCount : null,
-      );
+      _navigationCoordinator.handleTerminalClosed();
     }
   }
 
@@ -474,9 +470,8 @@ extension _AppShellRoutes on _AppShellState {
     _lastLiveNodeAgentsMap = const <String, List<RoomAgent>>{};
     _browserWorkspace.teardownRoom();
     _composeDraftStore.clear().ignore();
-    _navigationCoordinator.suppressTerminalCloseRedirect();
-    _navigationCoordinator.resetInboxFilter();
-    _navigationCoordinator.resetRoomSection();
+    _pinnedNodesRoom = null;
+    _pinnedNodes = const <String>{};
     unawaited(_workspaceController.closeAll());
   }
 

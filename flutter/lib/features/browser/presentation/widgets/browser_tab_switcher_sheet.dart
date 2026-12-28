@@ -6,9 +6,9 @@ import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_page_actions_sheet.dart';
 
-/// The mobile tab switcher: every open tab (title + host/URL, active tab
-/// highlighted, a close button each, swipe-left to close) and a `New tab`
-/// action, with a `Close all` action in the header.
+/// The mobile tab switcher: active Bookmark slots (labelled cleanly) alongside
+/// temporary open tabs, each with active highlight, close button, and swipe-
+/// left to close, plus `New tab` and header `Close all`.
 class TabSwitcherSheet extends StatelessWidget {
   const TabSwitcherSheet({
     required this.workspace,
@@ -19,7 +19,7 @@ class TabSwitcherSheet extends StatelessWidget {
   final BrowserWorkspaceController workspace;
 
   /// Called when the user taps `New tab`, so the browser can return to the
-  /// Browser Hub with the address bar focused instead of creating a blank tab.
+  /// Web tab with the address bar focused instead of creating a blank tab.
   final VoidCallback? onNewTab;
 
   @override
@@ -27,30 +27,132 @@ class TabSwitcherSheet extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     return ListenableBuilder(
-      listenable: workspace.tabState,
+      listenable: Listenable.merge([
+        workspace.tabState,
+        workspace.libraryState,
+      ]),
       builder: (context, _) {
         final tabs = workspace.tabs;
+        final bookmarkTabs = <BrowserTab>[
+          for (final tab in tabs)
+            if (tab.bookmarkUrl != null) tab,
+        ];
+        final temporaryTabs = <BrowserTab>[
+          for (final tab in tabs)
+            if (tab.bookmarkUrl == null) tab,
+        ];
         final activeId = workspace.activeTab?.id;
         final count = workspace.tabCount;
         final rowTitle = theme.textTheme.bodyLarge?.copyWith(
           fontSize: 15,
           fontWeight: FontWeight.w500,
         );
+
+        Widget buildRow(BrowserTab tab, {required bool isBookmarkSlot}) {
+          final isActive = tab.id == activeId;
+          final bookmark = isBookmarkSlot && tab.bookmarkUrl != null
+              ? workspace.libraryState.bookmarkForUrl(tab.bookmarkUrl!)
+              : null;
+          final title = bookmark != null && tab.title.isEmpty
+              ? bookmark.title
+              : _tabTitle(tab);
+          final leading = isBookmarkSlot
+              ? BrowserBookmarkIcon(
+                  name: bookmark?.title ?? title,
+                  url: bookmark?.url ?? tab.url,
+                  iconDataUrl: bookmark?.iconDataUrl,
+                  size: 36,
+                  highlightBorderColor: isActive ? scheme.primary : null,
+                )
+              : TunnIconWell.icon(
+                  isActive ? Icons.check_rounded : Icons.language_rounded,
+                  tint: isActive ? scheme.primary : null,
+                );
+          return Dismissible(
+            key: ValueKey('dismiss-${tab.id}'),
+            direction: DismissDirection.endToStart,
+            onDismissed: (_) => unawaited(_closeTab(context, tab)),
+            background: const BrowserRemoveBackground(
+              alignment: Alignment.centerRight,
+            ),
+            child: ListTile(
+              key: ValueKey('tab-row-${tab.id}'),
+              minTileHeight: tunnRowMinHeight,
+              contentPadding: const EdgeInsets.only(
+                left: TunnSpace.lg,
+                right: TunnSpace.sm,
+              ),
+              horizontalTitleGap: TunnSpace.md,
+              selected: isActive,
+              leading: leading,
+              title: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: isActive
+                          ? rowTitle?.copyWith(
+                              color: scheme.primary,
+                              fontWeight: FontWeight.w600,
+                            )
+                          : rowTitle,
+                    ),
+                  ),
+                  if (isBookmarkSlot) ...[
+                    const SizedBox(width: 6),
+                    Container(
+                      key: ValueKey('tab-bookmark-badge-${tab.id}'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: scheme.primary.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        'Bookmark',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: scheme.primary,
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              subtitle: Text(
+                _tabSubtitle(tab),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+              onTap: () {
+                workspace.switchTab(tab.id);
+                Navigator.of(context).pop();
+              },
+              trailing: _TabCloseButton(
+                onPressed: () => unawaited(_closeTab(context, tab)),
+              ),
+            ),
+          );
+        }
+
         return BrowserSheetBody(
+          scrollable: true,
           children: [
             BrowserSheetHeader(
               title: 'Tabs',
               subtitle: count == 0 ? null : '$count open',
-              // `Close all` is only meaningful with more than one tab open —
-              // with a single tab the row's own `×` says the same thing — and
-              // it is the destructive bulk action, so it is tinted with the
-              // danger colour rather than the accent.
               trailing: count > 1
                   ? TextButton(
                       key: const ValueKey('close-all-tabs'),
                       onPressed: () => unawaited(_closeAll(context)),
-                      // Compact; the sheet header's right inset lines the text
-                      // up with the rows' trailing `×` column.
                       style: TextButton.styleFrom(
                         foregroundColor: scheme.error,
                         visualDensity: VisualDensity.compact,
@@ -79,62 +181,35 @@ class TabSwitcherSheet extends StatelessWidget {
                   ),
                 ),
               )
-            else
-              for (final tab in tabs)
-                Dismissible(
-                  key: ValueKey('dismiss-${tab.id}'),
-                  direction: DismissDirection.endToStart,
-                  onDismissed: (_) => unawaited(_closeTab(context, tab)),
-                  background: const BrowserRemoveBackground(
-                    alignment: Alignment.centerRight,
+            else ...[
+              if (bookmarkTabs.isNotEmpty) ...[
+                const Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    TunnSpace.lg,
+                    0,
+                    TunnSpace.lg,
+                    TunnSpace.xs,
                   ),
-                  child: ListTile(
-                    key: ValueKey('tab-row-${tab.id}'),
-                    minTileHeight: tunnRowMinHeight,
-                    // The right inset matches the header's, so every row's
-                    // trailing `×` sits in the same column as `Close all`.
-                    contentPadding: const EdgeInsets.only(
-                      left: TunnSpace.lg,
-                      right: TunnSpace.sm,
-                    ),
-                    horizontalTitleGap: TunnSpace.md,
-                    selected: tab.id == activeId,
-                    leading: TunnIconWell.icon(
-                      tab.id == activeId
-                          ? Icons.check_rounded
-                          : Icons.language_rounded,
-                      tint: tab.id == activeId ? scheme.primary : null,
-                    ),
-                    title: Text(
-                      _tabTitle(tab),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: tab.id == activeId
-                          ? rowTitle?.copyWith(
-                              color: scheme.primary,
-                              fontWeight: FontWeight.w600,
-                            )
-                          : rowTitle,
-                    ),
-                    // The URL is secondary information: always muted, even on
-                    // the accented active row, and stripped of its scheme.
-                    subtitle: Text(
-                      _tabSubtitle(tab),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ),
-                    onTap: () {
-                      workspace.switchTab(tab.id);
-                      Navigator.of(context).pop();
-                    },
-                    trailing: _TabCloseButton(
-                      onPressed: () => unawaited(_closeTab(context, tab)),
-                    ),
-                  ),
+                  child: TunnSectionLabel('Bookmarks'),
                 ),
+                for (final tab in bookmarkTabs)
+                  buildRow(tab, isBookmarkSlot: true),
+                if (temporaryTabs.isNotEmpty) ...[
+                  const BrowserSheetDivider(),
+                  const Padding(
+                    padding: EdgeInsets.fromLTRB(
+                      TunnSpace.lg,
+                      TunnSpace.xs,
+                      TunnSpace.lg,
+                      TunnSpace.xs,
+                    ),
+                    child: TunnSectionLabel('Open tabs'),
+                  ),
+                ],
+              ],
+              for (final tab in temporaryTabs)
+                buildRow(tab, isBookmarkSlot: false),
+            ],
             const BrowserSheetDivider(),
             ListTile(
               minTileHeight: tunnRowMinHeight,
@@ -159,15 +234,11 @@ class TabSwitcherSheet extends StatelessWidget {
     );
   }
 
-  /// Dismisses the switcher and closes [tab].
   Future<void> _closeTab(BuildContext context, BrowserTab tab) async {
     Navigator.of(context).pop();
     await workspace.closeTab(tab.id);
   }
 
-  /// Closes every tab. With more than one open, a brief confirmation guards the
-  /// bulk action; a single tab closes directly. The switcher is dismissed
-  /// afterwards.
   Future<void> _closeAll(BuildContext context) async {
     final count = workspace.tabCount;
     if (count == 0) {
@@ -204,8 +275,6 @@ class TabSwitcherSheet extends StatelessWidget {
   static String _tabSubtitle(BrowserTab tab) => browserTabSubtitle(tab);
 }
 
-/// The tab switcher's trailing close control: a 40×40 tap target whose glyph
-/// sits in the same right-edge column as the header's `Close all`.
 class _TabCloseButton extends StatelessWidget {
   const _TabCloseButton({required this.onPressed});
 
