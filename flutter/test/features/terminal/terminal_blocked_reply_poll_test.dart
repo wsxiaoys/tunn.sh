@@ -585,8 +585,13 @@ void main() {
         expect(find.byKey(terminalNextBlockedPillKey), findsOneWidget);
         expect(workspace.activeSession!.isActiveTabBlocked, isFalse);
 
-        // Advance past nextBlockedPillDuration (7s) -> post-unblock pill auto-dismisses.
-        await tester.pump(const Duration(seconds: 8));
+        // Still visible before nextBlockedPillDuration (10s) elapses.
+        await tester.pump(const Duration(seconds: 9));
+        expect(find.byKey(terminalNextBlockedPillKey), findsOneWidget);
+
+        // Advance past nextBlockedPillDuration (10s) -> post-unblock pill auto-dismisses.
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pump();
         expect(find.byKey(terminalNextBlockedPillKey), findsNothing);
       },
     );

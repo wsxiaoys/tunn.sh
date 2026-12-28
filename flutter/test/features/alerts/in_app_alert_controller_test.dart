@@ -284,6 +284,61 @@ void main() {
     });
 
     testWidgets(
+      'defaults to 10-second auto-dismiss (stays visible past 5s and at 9s)',
+      (tester) async {
+        expect(
+          InAppAlertController.defaultAutoDismissAfter,
+          const Duration(seconds: 10),
+        );
+        final controller = InAppAlertController();
+        addTearDown(controller.dispose);
+        expect(
+          controller.autoDismissAfter,
+          InAppAlertController.defaultAutoDismissAfter,
+        );
+
+        controller.ingestSnapshot(
+          status: RoomStatus.ready,
+          room: _room(
+            nodes: const [
+              RoomNode(name: 'workstation-a', status: NodeStatus.online),
+            ],
+          ),
+        );
+        controller.ingestSnapshot(
+          status: RoomStatus.ready,
+          room: _room(
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                status: NodeStatus.online,
+                agents: [
+                  _agent(
+                    tab: 'pane-1',
+                    state: AgentState.blocked,
+                    since: '2026-12-06T09:01:00Z',
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        expect(controller.isVisible, isTrue);
+
+        // Still visible past the previous 5s timeout and at 9s.
+        await tester.pump(const Duration(seconds: 5));
+        expect(controller.isVisible, isTrue);
+        await tester.pump(const Duration(seconds: 4));
+        expect(controller.isVisible, isTrue);
+
+        // Auto-dismisses once the full 10s window elapses.
+        await tester.pump(const Duration(seconds: 1));
+        expect(controller.isVisible, isFalse);
+        expect(controller.currentAlert, isNull);
+      },
+    );
+
+    testWidgets(
       'coalesces alerts by targetKey, updates overflowCount, and resets auto-dismiss timer',
       (tester) async {
         final controller = InAppAlertController();
@@ -322,8 +377,10 @@ void main() {
         expect(controller.currentAlert?.targetKey, 'workstation-a:pane-1');
         expect(controller.overflowCount, 0);
 
-        // Advance 3s, then Alert 2 arrives on build-box -> timer resets to 5s.
-        await tester.pump(const Duration(seconds: 3));
+        // Advance 6s (still visible under 10s default), then Alert 2 arrives on
+        // build-box -> timer resets to a fresh 10s window.
+        await tester.pump(const Duration(seconds: 6));
+        expect(controller.isVisible, isTrue);
         controller.ingestSnapshot(
           status: RoomStatus.ready,
           room: _room(
@@ -347,7 +404,7 @@ void main() {
                     tab: 'pane-9',
                     state: AgentState.error,
                     msg: 'Compile failed',
-                    since: '2026-12-06T09:01:03Z',
+                    since: '2026-12-06T09:01:06Z',
                   ),
                 ],
               ),
@@ -357,12 +414,12 @@ void main() {
         expect(controller.currentAlert?.targetKey, 'build-box:pane-9');
         expect(controller.overflowCount, 1);
 
-        // Advance 3s (t=6s total; 3s since alert 2): still visible because timer reset.
-        await tester.pump(const Duration(seconds: 3));
+        // Advance 5s (t=11s total; 5s since alert 2): still visible because timer reset.
+        await tester.pump(const Duration(seconds: 5));
         expect(controller.isVisible, isTrue);
 
         // Same targetKey workstation-a:pane-1 transitions again -> replaces older entry,
-        // becomes currentAlert, overflowCount stays 1 (not 2).
+        // becomes currentAlert, overflowCount stays 1 (not 2), and resets timer to 10s.
         controller.ingestSnapshot(
           status: RoomStatus.ready,
           room: _room(
@@ -375,7 +432,7 @@ void main() {
                     tab: 'pane-1',
                     state: AgentState.error,
                     msg: 'Permission denied',
-                    since: '2026-12-06T09:01:06Z',
+                    since: '2026-12-06T09:01:11Z',
                   ),
                 ],
               ),
@@ -387,7 +444,7 @@ void main() {
                     tab: 'pane-9',
                     state: AgentState.error,
                     msg: 'Compile failed',
-                    since: '2026-12-06T09:01:03Z',
+                    since: '2026-12-06T09:01:06Z',
                   ),
                 ],
               ),
@@ -398,8 +455,12 @@ void main() {
         expect(controller.currentAlert?.state, AgentState.error);
         expect(controller.overflowCount, 1);
 
-        // Elapse full 5s -> auto-dismisses cleanly.
-        await tester.pump(const Duration(seconds: 5));
+        // Still visible at 9s into the reset 10s window.
+        await tester.pump(const Duration(seconds: 9));
+        expect(controller.isVisible, isTrue);
+
+        // Elapse full 10s -> auto-dismisses cleanly.
+        await tester.pump(const Duration(seconds: 1));
         expect(controller.isVisible, isFalse);
         expect(controller.currentAlert, isNull);
         expect(controller.overflowCount, 0);

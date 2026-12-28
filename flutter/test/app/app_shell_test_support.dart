@@ -96,7 +96,7 @@ AppDependencies buildTestAppDependencies({
   ShareHandoffService? shareHandoffService,
   String relayHostKey = '',
   DateTime Function() clock = DateTime.now,
-  Duration alertAutoDismissAfter = const Duration(seconds: 5),
+  Duration alertAutoDismissAfter = InAppAlertController.defaultAutoDismissAfter,
   void Function(TerminalOpenCall call)? onTerminalOpenObserved,
   bool autoDispose = true,
 }) {
@@ -189,7 +189,7 @@ Widget buildAppShell({
   ShareHandoffService? shareHandoffService,
   String relayHostKey = '',
   DateTime Function() clock = DateTime.now,
-  Duration alertAutoDismissAfter = const Duration(seconds: 5),
+  Duration alertAutoDismissAfter = InAppAlertController.defaultAutoDismissAfter,
   void Function(TerminalOpenCall call)? onTerminalOpenObserved,
   ThemeData? theme,
 }) {
@@ -267,7 +267,7 @@ Future<void> mountAppShell(
   ShareHandoffService? shareHandoffService,
   String relayHostKey = '',
   DateTime Function() clock = DateTime.now,
-  Duration alertAutoDismissAfter = const Duration(seconds: 5),
+  Duration alertAutoDismissAfter = InAppAlertController.defaultAutoDismissAfter,
   void Function(TerminalOpenCall call)? onTerminalOpenObserved,
   ThemeData? theme,
   int frames = 25,
