@@ -37,7 +37,7 @@ void main() {
   >
   pumpBlockedTerminalPage(
     WidgetTester tester, {
-    Duration pillDuration = const Duration(seconds: 7),
+    Duration? pillDuration,
     Brightness brightness = Brightness.dark,
     double viewInsetsBottom = 0,
     ValueListenable<double>? viewInsetsBottomListenable,
@@ -106,11 +106,16 @@ void main() {
       host: buildHost('room-node-laptop', name: 'laptop'),
       inputLineMode: inputLineMode,
       viewportSize: const Size(360, 800),
-      deps: TerminalPageDeps(
-        blockedTargets: blockedTargets,
-        onSelectBlockedTarget: selected.add,
-        nextBlockedPillDuration: pillDuration,
-      ),
+      deps: pillDuration != null
+          ? TerminalPageDeps(
+              blockedTargets: blockedTargets,
+              onSelectBlockedTarget: selected.add,
+              nextBlockedPillDuration: pillDuration,
+            )
+          : TerminalPageDeps(
+              blockedTargets: blockedTargets,
+              onSelectBlockedTarget: selected.add,
+            ),
       wrapApp: (page) {
         Widget buildMediaQuery(double bottom) => MediaQuery(
           data: MediaQueryData(
@@ -215,18 +220,15 @@ void main() {
       },
     );
 
-    testWidgets('stays visible past 7s (no auto-dismiss while blocked)', (
+    testWidgets('stays visible past 10s (no auto-dismiss while blocked)', (
       tester,
     ) async {
-      await pumpBlockedTerminalPage(
-        tester,
-        pillDuration: const Duration(seconds: 3),
-      );
+      await pumpBlockedTerminalPage(tester);
 
       expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
       expect(find.byKey(terminalNextBlockedPillKey), findsOneWidget);
 
-      await tester.pump(const Duration(seconds: 10));
+      await tester.pump(const Duration(seconds: 15));
       expect(find.byKey(terminalNextBlockedPillKey), findsOneWidget);
     });
 
@@ -390,6 +392,26 @@ void main() {
         expect(find.byKey(terminalNextBlockedPillKey), findsNothing);
       },
     );
+
+    testWidgets('auto-dismisses after the 10-second default timeout', (
+      tester,
+    ) async {
+      expect(
+        const TerminalPageDeps().nextBlockedPillDuration,
+        const Duration(seconds: 10),
+      );
+      final env = await pumpBlockedTerminalPage(tester);
+
+      await setActiveTabState(tester, env.workspace, env.laptopAux);
+      expect(find.byKey(terminalNextBlockedPillKey), findsOneWidget);
+
+      await tester.pump(const Duration(seconds: 9));
+      expect(find.byKey(terminalNextBlockedPillKey), findsOneWidget);
+
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+      expect(find.byKey(terminalNextBlockedPillKey), findsNothing);
+    });
 
     testWidgets('auto-dismisses after configured timeout', (tester) async {
       final env = await pumpBlockedTerminalPage(

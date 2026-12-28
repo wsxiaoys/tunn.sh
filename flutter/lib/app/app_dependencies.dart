@@ -340,7 +340,7 @@ class AppDependencies {
     ResumeLatencyTracker? latencyTracker,
     String relayHostKey = '',
     DateTime Function() clock = DateTime.now,
-    Duration alertAutoDismissAfter = const Duration(seconds: 5),
+    Duration alertAutoDismissAfter = InAppAlertController.defaultAutoDismissAfter,
     void Function(TerminalOpenCall call)? onTerminalOpenObserved,
     List<void Function()> extraDisposers = const <void Function()>[],
   }) {

@@ -45,7 +45,7 @@ class TerminalPageDeps {
     this.onRegisterCommentSender,
     this.blockedTargets,
     this.onSelectBlockedTarget,
-    this.nextBlockedPillDuration = const Duration(seconds: 7),
+    this.nextBlockedPillDuration = const Duration(seconds: 10),
     this.screenshotEvents,
     this.captureScreenshotOverride,
     this.recentScreenshotTtl = const Duration(seconds: 30),

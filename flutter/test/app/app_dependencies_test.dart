@@ -7,6 +7,7 @@ import 'package:tunn_app/app/app_route_state.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/core/vpn/system_vpn_service.dart';
+import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
@@ -150,6 +151,15 @@ void main() {
           networkConnectivity: connectivity,
           resetRelay: () async => relayResetCalls += 1,
           debugLogStore: debugLogStore,
+        );
+
+        expect(
+          deps.alertController.autoDismissAfter,
+          InAppAlertController.defaultAutoDismissAfter,
+        );
+        expect(
+          deps.alertController.autoDismissAfter,
+          const Duration(seconds: 10),
         );
 
         // BrowserViewPoolChannel is owned by AppDependencies when

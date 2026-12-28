@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
+import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/inbox.dart';
 import 'package:tunn_app/features/room/domain/inbox_repository.dart';
@@ -79,7 +80,7 @@ void main() {
     RoomWatchSource? roomWatch,
     PushController? pushController,
     LiveActivityController? liveActivityController,
-    Duration autoDismissAfter = const Duration(seconds: 5),
+    Duration autoDismissAfter = InAppAlertController.defaultAutoDismissAfter,
   }) => mountAppShell(
     tester,
     roomController: roomController,
@@ -120,7 +121,7 @@ void main() {
     bool withInboxRepo = false,
     RoomWatchSource? roomWatch,
     LiveActivityController? liveActivityController,
-    Duration autoDismissAfter = const Duration(seconds: 5),
+    Duration autoDismissAfter = InAppAlertController.defaultAutoDismissAfter,
   }) async {
     final inboxRepo = KvInboxRepository(MemoryKvStore());
     final client = FakeRoomClient(info: initialRoom ?? _buildRoom());
@@ -1246,7 +1247,7 @@ void main() {
   );
 
   testWidgets(
-    'omitting alertAutoDismissAfter auto-dismisses the alert banner after 5 seconds',
+    'omitting alertAutoDismissAfter auto-dismisses the alert banner after 10 seconds',
     (tester) async {
       final controller = RoomController(
         InMemoryRoomRepository(paired: true),
@@ -1283,12 +1284,16 @@ void main() {
       await tester.pump(const Duration(milliseconds: 50));
       expect(alertCard(), findsOneWidget);
 
-      // Still visible before the 5-second default elapses (at 4.5s).
+      // Still visible past the old 5s default (~5.35s) and at ~9.65s.
+      await tester.pump(const Duration(seconds: 5));
+      await settle(tester);
+      expect(alertCard(), findsOneWidget);
+
       await tester.pump(const Duration(seconds: 4));
       await settle(tester);
       expect(alertCard(), findsOneWidget);
 
-      // Auto-dismisses once the 5-second default elapses.
+      // Auto-dismisses once the 10-second default elapses.
       await tester.pump(const Duration(seconds: 1));
       await settle(tester);
       expect(alertCard(), findsNothing);
