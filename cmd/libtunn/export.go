@@ -3,6 +3,7 @@
 package main
 
 /*
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 
@@ -15,16 +16,54 @@ typedef void (*tunn_tun_status_fn)(const char *id, const char *node, const char 
 static inline void tunn_call_tun_status(tunn_tun_status_fn fn, const char *id, const char *node, const char *status) {
 	fn(id, node, status);
 }
+
+typedef int (*tunn_hardware_sign_fn)(
+	const char *key_id,
+	const uint8_t *payload,
+	size_t payload_len,
+	uint8_t *out_sig,
+	size_t out_sig_cap,
+	size_t *out_sig_len);
+static inline int tunn_call_hardware_sign(
+	tunn_hardware_sign_fn fn,
+	const char *key_id,
+	const uint8_t *payload,
+	size_t payload_len,
+	uint8_t *out_sig,
+	size_t out_sig_cap,
+	size_t *out_sig_len) {
+	return fn(key_id, payload, payload_len, out_sig, out_sig_cap, out_sig_len);
+}
+
+typedef int (*tunn_hardware_ecdh_fn)(
+	const char *key_id,
+	const uint8_t *peer_pub,
+	size_t peer_pub_len,
+	uint8_t *out_secret,
+	size_t out_secret_cap,
+	size_t *out_secret_len);
+static inline int tunn_call_hardware_ecdh(
+	tunn_hardware_ecdh_fn fn,
+	const char *key_id,
+	const uint8_t *peer_pub,
+	size_t peer_pub_len,
+	uint8_t *out_secret,
+	size_t out_secret_cap,
+	size_t *out_secret_len) {
+	return fn(key_id, peer_pub, peer_pub_len, out_secret, out_secret_cap, out_secret_len);
+}
 */
 import "C"
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 	"unsafe"
 
 	"tunn.sh/internal/netcheck"
+	"tunn.sh/internal/proto"
 )
 
 // cGoString converts a C string pointer to a Go string, returning "" when p is
@@ -404,6 +443,135 @@ func tunn_open_room_agents_blob(cBlobJSON, cRoomID, cHostKey, cRecipientSeedB64 
 //export tunn_ed25519_generate
 func tunn_ed25519_generate(cRequest *C.char) *C.char {
 	return C.CString(ed25519Generate(cGoString(cRequest)))
+}
+
+// tunn_set_hardware_signer_callback registers (or clears with NULL) the
+// process-wide C callback invoked directly by Go to sign SSH payloads with a
+// non-exportable NIST P-256 hardware key (Apple Secure Enclave or Android
+// StrongBox/TEE) without ever passing private key bytes into Go memory.
+//
+// Canonical ABI contract:
+//   - key_id: NUL-terminated UTF-8 native key identifier (valid only for the
+//     duration of the call).
+//   - payload / payload_len: raw message bytes to hash with SHA-256 and sign
+//     with NIST P-256 ECDSA (may be NULL when payload_len == 0).
+//   - out_sig / out_sig_cap: Go-owned output buffer (at least 128 bytes); the
+//     callback writes an ASN.1 DER X9.62 signature (`SEQUENCE { INTEGER r,
+//     INTEGER s }`, matching SecKeyCreateSignature(.ecdsaSignatureMessageX962SHA256)
+//     and Signature.getInstance("SHA256withECDSA")) and stores the exact byte
+//     length in *out_sig_len.
+//   - Returns 0 on success; any non-zero value is treated as a signing failure.
+//   - Invoked synchronously from arbitrary Go OS threads (JNI callers must
+//     attach/detach safely; never bounce through the Dart UI isolate).
+//
+//export tunn_set_hardware_signer_callback
+func tunn_set_hardware_signer_callback(fn C.tunn_hardware_sign_fn) {
+	if fn == nil {
+		setHardwareSignerCallback(nil)
+		return
+	}
+	cb := fn
+	setHardwareSignerCallback(func(keyID string, payload []byte) ([]byte, error) {
+		cKeyID := C.CString(keyID)
+		defer C.free(unsafe.Pointer(cKeyID))
+
+		var cPayload *C.uint8_t
+		if len(payload) > 0 {
+			p := C.CBytes(payload)
+			defer C.free(p)
+			cPayload = (*C.uint8_t)(p)
+		}
+
+		const outCap = hwMaxSignatureDERBytes
+		outMem := C.malloc(C.size_t(outCap))
+		if outMem == nil {
+			return nil, errors.New("hwsigner: out of memory allocating signature buffer")
+		}
+		defer C.free(outMem)
+
+		var outLen C.size_t
+		rc := C.tunn_call_hardware_sign(
+			cb,
+			cKeyID,
+			cPayload,
+			C.size_t(len(payload)),
+			(*C.uint8_t)(outMem),
+			C.size_t(outCap),
+			&outLen,
+		)
+		if rc != 0 {
+			return nil, fmt.Errorf("hwsigner: native callback failed (rc=%d)", int(rc))
+		}
+		if outLen == 0 || uint64(outLen) > outCap {
+			return nil, fmt.Errorf("hwsigner: invalid native signature length %d (cap %d)", uint64(outLen), outCap)
+		}
+		return C.GoBytes(outMem, C.int(outLen)), nil
+	})
+}
+
+// tunn_set_hardware_ecdh_callback registers (or clears with NULL) the
+// process-wide C callback invoked directly by Go to perform NIST P-256 ECDH
+// key agreement in hardware (Apple Secure Enclave or Android StrongBox/TEE)
+// when unsealing P-256 room-agent blobs via tunn_open_room_agents_blob.
+//
+// Canonical ABI contract:
+//   - key_id: NUL-terminated UTF-8 native key identifier (valid only for the
+//     duration of the call).
+//   - peer_pub / peer_pub_len: 65-byte uncompressed SEC1 NIST P-256 ephemeral
+//     public key (0x04 || X(32) || Y(32)), pre-validated on-curve by Go after
+//     host Ed25519 signature verification.
+//   - out_secret / out_secret_cap: Go-owned output buffer (at least 32 bytes);
+//     the callback writes the 32-byte raw P-256 ECDH shared secret (X
+//     coordinate) and stores 32 in *out_secret_len. Go zeroes and frees the
+//     buffer immediately after copying.
+//   - Returns 0 on success; any non-zero value is treated as a failure.
+//   - Invoked synchronously from arbitrary Go OS threads.
+//
+//export tunn_set_hardware_ecdh_callback
+func tunn_set_hardware_ecdh_callback(fn C.tunn_hardware_ecdh_fn) {
+	if fn == nil {
+		setHardwareECDHCallback(nil)
+		return
+	}
+	cb := fn
+	setHardwareECDHCallback(func(keyID string, peerPub []byte) ([]byte, error) {
+		if len(peerPub) != proto.P256UncompressedPubSize {
+			return nil, fmt.Errorf("hwsigner: invalid P-256 peer public key length %d", len(peerPub))
+		}
+		cKeyID := C.CString(keyID)
+		defer C.free(unsafe.Pointer(cKeyID))
+
+		p := C.CBytes(peerPub)
+		defer C.free(p)
+
+		const outCap = proto.P256SharedSecretSize
+		outMem := C.malloc(C.size_t(outCap))
+		if outMem == nil {
+			return nil, errors.New("hwsigner: out of memory allocating ECDH buffer")
+		}
+		defer func() {
+			clear(unsafe.Slice((*byte)(outMem), outCap))
+			C.free(outMem)
+		}()
+
+		var outLen C.size_t
+		rc := C.tunn_call_hardware_ecdh(
+			cb,
+			cKeyID,
+			(*C.uint8_t)(p),
+			C.size_t(len(peerPub)),
+			(*C.uint8_t)(outMem),
+			C.size_t(outCap),
+			&outLen,
+		)
+		if rc != 0 {
+			return nil, fmt.Errorf("hwsigner: native ECDH callback failed (rc=%d)", int(rc))
+		}
+		if uint64(outLen) != proto.P256SharedSecretSize {
+			return nil, fmt.Errorf("hwsigner: invalid native ECDH secret length %d (want %d)", uint64(outLen), proto.P256SharedSecretSize)
+		}
+		return C.GoBytes(outMem, C.int(outLen)), nil
+	})
 }
 
 // tunn_tun_set_protect_callback registers (or clears with NULL) the process-wide

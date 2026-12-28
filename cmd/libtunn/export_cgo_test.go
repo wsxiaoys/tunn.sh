@@ -125,5 +125,8 @@ func TestCGoStringAndExportsAcceptNil(t *testing.T) {
 	tunn_room_watch_stop(nil)
 	tunn_pair_stop(nil)
 	tunn_tun_set_protect_callback(nil)
+	tunn_tun_set_status_callback(nil)
+	tunn_set_hardware_signer_callback(nil)
+	tunn_set_hardware_ecdh_callback(nil)
 	tunn_dial_free(nil)
 }
