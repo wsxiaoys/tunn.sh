@@ -291,10 +291,11 @@ class TunnPushBridge internal constructor(
     }
 
     override fun syncSharedPushKeychain(keychain: BridgeSharedPushKeychain): Boolean {
-        if (keychain.x25519Priv.isEmpty() || keychain.roomId.isEmpty()) {
+        val hwKeyId = keychain.hwKeyId?.takeIf { it.isNotEmpty() }
+        if ((keychain.x25519Priv.isEmpty() && hwKeyId == null) || keychain.roomId.isEmpty()) {
             throw PushBridgeError(
                 code = "invalid_arguments",
-                message = "Expected non-empty x25519Priv and roomId in shared push keychain",
+                message = "Expected non-empty roomId and either x25519Priv or hwKeyId in shared push keychain",
                 details = null,
             )
         }
@@ -302,6 +303,7 @@ class TunnPushBridge internal constructor(
             x25519Priv = keychain.x25519Priv,
             roomId = keychain.roomId,
             nodes = keychain.nodes,
+            hwKeyId = hwKeyId,
         ).encodeBytes()
         if (pushKeyStore.writeKeychainData(payloadBytes)) {
             return true

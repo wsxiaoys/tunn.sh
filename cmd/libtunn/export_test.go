@@ -1411,6 +1411,7 @@ func TestFFIExportsSSOT(t *testing.T) {
 		for _, sym := range goSyms {
 			if sym == "tunn_dial_free" ||
 				sym == "tunn_set_hardware_signer_callback" ||
+				sym == "tunn_set_hardware_ecdh_callback" ||
 				strings.HasPrefix(sym, "tunn_tun_") {
 				wantTunSyms = append(wantTunSyms, sym)
 			}

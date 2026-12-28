@@ -6,7 +6,8 @@ import com.google.firebase.messaging.RemoteMessage
 /**
  * Receives FCM token refreshes, host-signed silent alert dismissals, and
  * data-only encrypted alert envelopes in the background, verifies/decrypts
- * them with the locally stored [SharedPushKeychain], updates [PushKeyStore],
+ * them with the locally stored [SharedPushKeychain] (software X25519 and/or
+ * hardware-backed P-256 ECDH via [HardwareKeyStore]), updates [PushKeyStore],
  * and posts or cancels system notifications accordingly.
  */
 class TunnFirebaseMessagingService : FirebaseMessagingService() {
@@ -62,44 +63,19 @@ class TunnFirebaseMessagingService : FirebaseMessagingService() {
             return
         }
 
-        val envelope = PushAlertEnvelope.fromFcmData(message.data) ?: return
-        val store = PushKeyStore(applicationContext)
-        val keychain = store.readKeychain()
-        val presentation = keychain?.let { openAlert(envelope, it) }
-
-        if (presentation != null) {
-            val delivered = DeliveredPushAlert.from(
-                envelope = envelope,
-                agent = presentation.agent,
-                snippet = presentation.snippet ?: "",
-            )
-            if (!store.enqueueAlertIfNotDismissed(delivered)) {
-                return
-            }
-            if (TunnPushBridge.isAppForeground) {
-                TunnPushBridge.emitDeliveredAlert()
-            } else {
+        handleAlertMessage(
+            data = message.data,
+            store = PushKeyStore(applicationContext),
+            isAppForeground = TunnPushBridge.isAppForeground,
+            onDeliveredInForeground = { TunnPushBridge.emitDeliveredAlert() },
+            showNotification = { envelope, presentation ->
                 TunnNotificationHelper.showAlertNotification(
                     context = applicationContext,
                     envelope = envelope,
                     presentation = presentation,
                 )
-            }
-        } else {
-            if (!store.containsDismissed(
-                    id = envelope.id,
-                    node = envelope.node,
-                    room = envelope.room,
-                ) &&
-                !TunnPushBridge.isAppForeground
-            ) {
-                TunnNotificationHelper.showAlertNotification(
-                    context = applicationContext,
-                    envelope = envelope,
-                    presentation = null,
-                )
-            }
-        }
+            },
+        )
     }
 
     internal companion object {
@@ -125,6 +101,58 @@ class TunnFirebaseMessagingService : FirebaseMessagingService() {
                 return true
             }
             show(liveSummary)
+            return true
+        }
+
+        /**
+         * Processes an incoming FCM data map as an encrypted alert envelope
+         * using [store] (supporting both hardware-backed P-256 `hwKeyId` and
+         * software X25519 keychains). Returns `true` if [data] parsed as a
+         * [PushAlertEnvelope].
+         */
+        internal fun handleAlertMessage(
+            data: Map<String, String>,
+            store: PushKeyStore,
+            isAppForeground: Boolean,
+            onDeliveredInForeground: () -> Unit,
+            showNotification: (PushAlertEnvelope, PushAlertPresentation?) -> Unit,
+            p256DecryptorProvider: ((String) -> P256AlertDecryptor?)? = null,
+        ): Boolean {
+            val envelope = PushAlertEnvelope.fromFcmData(data) ?: return false
+            val keychain = store.readKeychain()
+            val presentation = keychain?.let {
+                openAlert(
+                    envelope = envelope,
+                    keychain = it,
+                    p256DecryptorProvider = p256DecryptorProvider,
+                )
+            }
+
+            if (presentation != null) {
+                val delivered = DeliveredPushAlert.from(
+                    envelope = envelope,
+                    agent = presentation.agent,
+                    snippet = presentation.snippet ?: "",
+                )
+                if (!store.enqueueAlertIfNotDismissed(delivered)) {
+                    return true
+                }
+                if (isAppForeground) {
+                    onDeliveredInForeground()
+                } else {
+                    showNotification(envelope, presentation)
+                }
+            } else {
+                if (!store.containsDismissed(
+                        id = envelope.id,
+                        node = envelope.node,
+                        room = envelope.room,
+                    ) &&
+                    !isAppForeground
+                ) {
+                    showNotification(envelope, null)
+                }
+            }
             return true
         }
     }

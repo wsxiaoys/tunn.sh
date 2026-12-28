@@ -16,7 +16,100 @@ private const val ALERT_DOMAIN_PREFIX = "tunn-alert-v1:"
 private const val ALERT_DISMISS_DOMAIN_PREFIX = "tunn-alert-dismiss-v1:"
 private const val MAX_ALERT_ID_BYTES = 64
 private val ALERT_DEK_INFO = "tunn-alert-dek-v1".toByteArray(Charsets.UTF_8)
-private const val WRAPPED_DEK_BYTE_LENGTH = 32 + 12 + 32 + 16 // ephPub(32) || nonce(12) || dek(32) || tag(16)
+private val ALERT_DEK_P256_INFO = "tunn-alert-dek-p256-v1".toByteArray(Charsets.UTF_8)
+private const val WRAPPED_DEK_BYTE_LENGTH = 32 + 12 + 32 + 16 // 92 bytes: ephPub(32) || nonce(12) || dek(32) || tag(16)
+private const val P256_WRAPPED_DEK_BYTE_LENGTH = 65 + 12 + 32 + 16 // 125 bytes: ephPub(65) || nonce(12) || dek(32) || tag(16)
+
+/**
+ * Abstraction over a recipient NIST P-256 ECDH decryptor (Android StrongBox /
+ * TEE Keystore via [HardwareKeyStore] in production, or deterministic software
+ * P-256 key in JVM golden-vector tests).
+ */
+class P256AlertDecryptor(
+    /** Recipient's 65-byte uncompressed SEC1 P-256 public key (`0x04 || X || Y`). */
+    val recipientPublicKeyUncompressed: ByteArray,
+    /**
+     * Computes the 32-byte raw P-256 ECDH shared secret (X coordinate) against
+     * a validated 65-byte uncompressed ephemeral public key.
+     */
+    val ecdh: (ByteArray) -> ByteArray,
+)
+
+/**
+ * Default production P-256 decryptor backed by Android StrongBox / TEE Keystore
+ * via [HardwareKeyStore].
+ */
+fun hardwareP256AlertDecryptor(keyId: String): P256AlertDecryptor? {
+    val record = runCatching { HardwareKeyStore.getHardwarePublicKey(keyId) }.getOrNull()
+        ?: return null
+    return P256AlertDecryptor(
+        recipientPublicKeyUncompressed = record.publicKeyUncompressed,
+        ecdh = { ephPub ->
+            HardwareKeyStore.ecdhHardwareKey(
+                keyId = keyId,
+                peerUncompressedPub65 = ephPub,
+            )
+        },
+    )
+}
+
+/**
+ * Unwraps a 125-byte P-256 ECDH wrapped DEK matching `T-123`'s wire format:
+ * `ephPubUncompressed(65, 0x04||X||Y) || nonce(12) || ct(32) || tag(16)` with
+ * `HKDF-SHA256(ikm = sharedSecret(32), salt = ephPub || recipPub, info = "tunn-alert-dek-p256-v1")`
+ * and ChaCha20-Poly1305.
+ *
+ * Validates both public keys on NIST P-256 before invoking [ecdh], failing
+ * closed on any invalid point, ECDH failure, or AEAD tag mismatch.
+ */
+fun unwrapDEKP256(
+    wrapped: ByteArray,
+    recipientPublicKeyUncompressed: ByteArray,
+    ecdh: (ByteArray) -> ByteArray,
+): ByteArray? {
+    if (wrapped.size != P256_WRAPPED_DEK_BYTE_LENGTH || wrapped[0] != 0x04.toByte()) {
+        return null
+    }
+    if (runCatching { HardwareKeyStore.validateUncompressedP256PublicKey(recipientPublicKeyUncompressed) }.isFailure) {
+        return null
+    }
+
+    val ephPubBytes = wrapped.copyOfRange(0, HardwareKeyStore.P256_UNCOMPRESSED_PUBLIC_KEY_BYTE_LENGTH)
+    if (runCatching { HardwareKeyStore.validateUncompressedP256PublicKey(ephPubBytes) }.isFailure) {
+        return null
+    }
+
+    val shared = runCatching { ecdh(ephPubBytes) }.getOrNull() ?: return null
+    val wrapKey = ByteArray(32)
+    return try {
+        if (shared.size != HardwareKeyStore.P256_SHARED_SECRET_BYTE_LENGTH || isAllZero(shared)) {
+            return null
+        }
+
+        val pubLen = HardwareKeyStore.P256_UNCOMPRESSED_PUBLIC_KEY_BYTE_LENGTH
+        val salt = ByteArray(2 * pubLen)
+        System.arraycopy(ephPubBytes, 0, salt, 0, pubLen)
+        System.arraycopy(recipientPublicKeyUncompressed, 0, salt, pubLen, pubLen)
+
+        val hkdf = HKDFBytesGenerator(SHA256Digest())
+        hkdf.init(HKDFParameters(shared, salt, ALERT_DEK_P256_INFO))
+        hkdf.generateBytes(wrapKey, 0, 32)
+
+        val wrapNonce = wrapped.copyOfRange(pubLen, pubLen + 12)
+        val wrapCtAndTag = wrapped.copyOfRange(pubLen + 12, P256_WRAPPED_DEK_BYTE_LENGTH)
+        val dekBytes = chacha20Poly1305Open(
+            key = wrapKey,
+            nonce = wrapNonce,
+            ciphertextWithTag = wrapCtAndTag,
+            aad = ByteArray(0),
+        ) ?: return null
+        if (dekBytes.size != 32) return null
+        dekBytes
+    } finally {
+        shared.fill(0)
+        wrapKey.fill(0)
+    }
+}
 
 /**
  * Verifies a host-signed silent alert dismissal against the paired room and
@@ -162,6 +255,10 @@ fun buildPushAlertPresentation(
 /**
  * Verifies and decrypts [envelope] using the keys in [keychain].
  *
+ * Supports both hardware-backed NIST P-256 ECDH wrapped DEKs (`125` bytes,
+ * when `keychain.hwKeyId` is set) and legacy software X25519 wrapped DEKs
+ * (`92` bytes, when `keychain.x25519Priv` is set).
+ *
  * Returns `null` on any room mismatch, unknown node, signature failure,
  * decryption failure, or malformed plaintext. Callers must fall back to a
  * generic notification whenever this returns `null`.
@@ -169,6 +266,7 @@ fun buildPushAlertPresentation(
 fun openAlert(
     envelope: PushAlertEnvelope,
     keychain: SharedPushKeychain,
+    p256DecryptorProvider: ((String) -> P256AlertDecryptor?)? = null,
 ): PushAlertPresentation? {
     if (envelope.room.isEmpty() ||
         envelope.node.isEmpty() ||
@@ -200,58 +298,96 @@ fun openAlert(
         return null
     }
 
-    // 3. Load this device's unclamped X25519 private scalar and derive its public key.
-    val scalarBytes = hexDecode(keychain.x25519Priv, expectedBytes = 32) ?: return null
-    val recipXPub = ByteArray(32)
-    X25519.scalarMultBase(scalarBytes, 0, recipXPub, 0)
+    // 3. Pre-decode wrapped DEKs from recipient entries.
+    val decodedWrappedDeks = envelope.keys.mapNotNull { decodeBase64(it) }
+    if (decodedWrappedDeks.isEmpty()) return null
 
-    // 4. Unwrap the 32-byte DEK from whichever recipient entry matches this device.
+    // 4. Unwrap the 32-byte DEK using hardware P-256 ECDH (125-byte entries)
+    //    and/or legacy software X25519 (92-byte entries).
     var unwrappedDek: ByteArray? = null
-    for (wrappedB64 in envelope.keys) {
-        val wrapped = decodeBase64(wrappedB64) ?: continue
-        if (wrapped.size != WRAPPED_DEK_BYTE_LENGTH) continue
 
-        val ephPubBytes = wrapped.copyOfRange(0, 32)
-        val shared = ByteArray(32)
-        val ok = X25519.calculateAgreement(scalarBytes, 0, ephPubBytes, 0, shared, 0)
-        if (!ok || isAllZero(shared)) continue
-
-        val salt = ByteArray(64)
-        System.arraycopy(ephPubBytes, 0, salt, 0, 32)
-        System.arraycopy(recipXPub, 0, salt, 32, 32)
-
-        val hkdf = HKDFBytesGenerator(SHA256Digest())
-        hkdf.init(HKDFParameters(shared, salt, ALERT_DEK_INFO))
-        val wrapKey = ByteArray(32)
-        hkdf.generateBytes(wrapKey, 0, 32)
-
-        val wrapNonce = wrapped.copyOfRange(32, 44)
-        val wrapCtAndTag = wrapped.copyOfRange(44, WRAPPED_DEK_BYTE_LENGTH)
-        val dekBytes = chacha20Poly1305Open(
-            key = wrapKey,
-            nonce = wrapNonce,
-            ciphertextWithTag = wrapCtAndTag,
-            aad = ByteArray(0),
-        ) ?: continue
-        if (dekBytes.size != 32) continue
-
-        unwrappedDek = dekBytes
-        break
+    val hwKeyId = keychain.hwKeyId?.takeIf { it.isNotEmpty() }
+    if (hwKeyId != null) {
+        val provider = p256DecryptorProvider ?: ::hardwareP256AlertDecryptor
+        val decryptor = provider(hwKeyId)
+        if (decryptor != null) {
+            for (wrapped in decodedWrappedDeks) {
+                if (wrapped.size != P256_WRAPPED_DEK_BYTE_LENGTH) continue
+                val dekBytes = unwrapDEKP256(
+                    wrapped = wrapped,
+                    recipientPublicKeyUncompressed = decryptor.recipientPublicKeyUncompressed,
+                    ecdh = decryptor.ecdh,
+                )
+                if (dekBytes != null) {
+                    unwrappedDek = dekBytes
+                    break
+                }
+            }
+        }
     }
-    val dek = unwrappedDek ?: return null
 
-    // 5. Open payload ciphertext with DEK and AAD "tunn-alert-v1:<room>:<id>".
-    val ctBytes = decodeBase64(envelope.ct) ?: return null
-    if (ctBytes.size < 12 + 16) return null
-    val ctNonce = ctBytes.copyOfRange(0, 12)
-    val ctAndTag = ctBytes.copyOfRange(12, ctBytes.size)
-    val aad = "$ALERT_DOMAIN_PREFIX${envelope.room}:${envelope.id}".toByteArray(Charsets.UTF_8)
-    val plainBytes = chacha20Poly1305Open(
-        key = dek,
-        nonce = ctNonce,
-        ciphertextWithTag = ctAndTag,
-        aad = aad,
-    ) ?: return null
+    if (unwrappedDek == null && keychain.x25519Priv.isNotEmpty()) {
+        val scalarBytes = hexDecode(keychain.x25519Priv, expectedBytes = 32)
+        if (scalarBytes != null) {
+            val recipXPub = ByteArray(32)
+            X25519.scalarMultBase(scalarBytes, 0, recipXPub, 0)
+
+            for (wrapped in decodedWrappedDeks) {
+                if (wrapped.size != WRAPPED_DEK_BYTE_LENGTH) continue
+
+                val ephPubBytes = wrapped.copyOfRange(0, 32)
+                val shared = ByteArray(32)
+                val ok = X25519.calculateAgreement(scalarBytes, 0, ephPubBytes, 0, shared, 0)
+                if (!ok || isAllZero(shared)) {
+                    shared.fill(0)
+                    continue
+                }
+
+                val salt = ByteArray(64)
+                System.arraycopy(ephPubBytes, 0, salt, 0, 32)
+                System.arraycopy(recipXPub, 0, salt, 32, 32)
+
+                val hkdf = HKDFBytesGenerator(SHA256Digest())
+                hkdf.init(HKDFParameters(shared, salt, ALERT_DEK_INFO))
+                val wrapKey = ByteArray(32)
+                hkdf.generateBytes(wrapKey, 0, 32)
+                shared.fill(0)
+
+                val wrapNonce = wrapped.copyOfRange(32, 44)
+                val wrapCtAndTag = wrapped.copyOfRange(44, WRAPPED_DEK_BYTE_LENGTH)
+                val dekBytes = chacha20Poly1305Open(
+                    key = wrapKey,
+                    nonce = wrapNonce,
+                    ciphertextWithTag = wrapCtAndTag,
+                    aad = ByteArray(0),
+                )
+                wrapKey.fill(0)
+                if (dekBytes == null || dekBytes.size != 32) continue
+
+                unwrappedDek = dekBytes
+                break
+            }
+            scalarBytes.fill(0)
+        }
+    }
+
+    val dek = unwrappedDek ?: return null
+    val plainBytes = try {
+        // 5. Open payload ciphertext with DEK and AAD "tunn-alert-v1:<room>:<id>".
+        val ctBytes = decodeBase64(envelope.ct) ?: return null
+        if (ctBytes.size < 12 + 16) return null
+        val ctNonce = ctBytes.copyOfRange(0, 12)
+        val ctAndTag = ctBytes.copyOfRange(12, ctBytes.size)
+        val aad = "$ALERT_DOMAIN_PREFIX${envelope.room}:${envelope.id}".toByteArray(Charsets.UTF_8)
+        chacha20Poly1305Open(
+            key = dek,
+            nonce = ctNonce,
+            ciphertextWithTag = ctAndTag,
+            aad = aad,
+        ) ?: return null
+    } finally {
+        dek.fill(0)
+    }
 
     // 6. Decode and validate v1 payload.
     val payloadObj = runCatching { JSONObject(String(plainBytes, Charsets.UTF_8)) }.getOrNull()

@@ -240,6 +240,7 @@ static inline bool tunn_ffi_resolve_all(void *handle, tunn_ffi_bindings_t *out) 
 
 typedef struct {
     tunn_dial_free_fn tunn_dial_free;
+    tunn_set_hardware_ecdh_callback_fn tunn_set_hardware_ecdh_callback;
     tunn_set_hardware_signer_callback_fn tunn_set_hardware_signer_callback;
     tunn_tun_notify_network_change_fn tunn_tun_notify_network_change;
     tunn_tun_set_default_interface_fn tunn_tun_set_default_interface;
@@ -259,6 +260,7 @@ static inline bool tunn_ffi_resolve_tun(void *handle, tunn_tun_ffi_bindings_t *o
         return false;
     }
     out->tunn_dial_free = (tunn_dial_free_fn)dlsym(handle, "tunn_dial_free");
+    out->tunn_set_hardware_ecdh_callback = (tunn_set_hardware_ecdh_callback_fn)dlsym(handle, "tunn_set_hardware_ecdh_callback");
     out->tunn_set_hardware_signer_callback = (tunn_set_hardware_signer_callback_fn)dlsym(handle, "tunn_set_hardware_signer_callback");
     out->tunn_tun_notify_network_change = (tunn_tun_notify_network_change_fn)dlsym(handle, "tunn_tun_notify_network_change");
     out->tunn_tun_set_default_interface = (tunn_tun_set_default_interface_fn)dlsym(handle, "tunn_tun_set_default_interface");
@@ -273,6 +275,7 @@ static inline bool tunn_ffi_resolve_tun(void *handle, tunn_tun_ffi_bindings_t *o
     out->tunn_tun_update_nodes = (tunn_tun_update_nodes_fn)dlsym(handle, "tunn_tun_update_nodes");
     return
         out->tunn_dial_free != NULL &&
+        out->tunn_set_hardware_ecdh_callback != NULL &&
         out->tunn_set_hardware_signer_callback != NULL &&
         out->tunn_tun_notify_network_change != NULL &&
         out->tunn_tun_set_default_interface != NULL &&
