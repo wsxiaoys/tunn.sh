@@ -1622,23 +1622,6 @@ func (d *daemonSupervisor) handleExposeRemove(w http.ResponseWriter, r *http.Req
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		// Allow "default" to target the unnamed room route when no rule is
-		// literally named "default".
-		if normName == "default" {
-			if _, hasLiteral := d.exposeSup.Get("default"); !hasLiteral {
-				p, _ := prefs.Load(env.DataDir())
-				foundLiteral := false
-				for _, er := range p.Expose {
-					if er.Name == "default" {
-						foundLiteral = true
-						break
-					}
-				}
-				if !foundLiteral {
-					normName = ""
-				}
-			}
-		}
 		var removedPref bool
 		d.prefsMu.Lock()
 		_, persistErr := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {

@@ -142,10 +142,17 @@ func TestExposeSupervisorRealOpenSSHIntegration(t *testing.T) {
 	if !ok || st.State != exposeStateConnected {
 		t.Fatalf("WaitInitial = (%+v, %v), want connected\nlogs:\n%s", st, ok, logBuf.String())
 	}
-	wantHost := "app-" + room.ID + "." + exposeDomain
+	wantLabel, err := srv.Expose.BuildHostLabel(room.ID, "app")
+	if err != nil {
+		t.Fatalf("BuildHostLabel: %v", err)
+	}
+	wantHost := wantLabel + "." + exposeDomain
 	wantURL := "https://" + wantHost
 	if st.URL != wantURL {
 		t.Fatalf("assigned URL = %q, want %q", st.URL, wantURL)
+	}
+	if strings.Contains(st.URL, room.ID) {
+		t.Fatalf("assigned URL %q leaked room.ID %q", st.URL, room.ID)
 	}
 	if !st.HasAuth {
 		t.Fatalf("expected HasAuth=true, got %+v", st)

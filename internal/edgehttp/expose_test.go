@@ -47,7 +47,8 @@ func TestExposeDisabledLeavesControlPlaneIntact(t *testing.T) {
 func TestExposeHostIsolationAndSecurityHygiene(t *testing.T) {
 	t.Parallel()
 
-	reg := expose.New(context.Background(), expose.Options{})
+	hostKey := []byte("0123456789abcdef0123456789abcdef")
+	reg := expose.New(context.Background(), expose.Options{HostKey: hostKey})
 	t.Cleanup(reg.Close)
 
 	m := metrics.New("")
@@ -80,8 +81,15 @@ func TestExposeHostIsolationAndSecurityHygiene(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Register: %v", err)
 	}
-	if rt.HostLabel != "app-room-alpha" {
-		t.Fatalf("HostLabel = %q, want app-room-alpha", rt.HostLabel)
+	wantLabel, err := reg.BuildHostLabel("room-alpha", "app")
+	if err != nil {
+		t.Fatalf("BuildHostLabel: %v", err)
+	}
+	if rt.HostLabel != wantLabel {
+		t.Fatalf("HostLabel = %q, want %q", rt.HostLabel, wantLabel)
+	}
+	if strings.Contains(rt.HostLabel, "room-alpha") {
+		t.Fatalf("HostLabel %q leaked roomID", rt.HostLabel)
 	}
 
 	srv := New(Config{
@@ -93,8 +101,9 @@ func TestExposeHostIsolationAndSecurityHygiene(t *testing.T) {
 	h := srv.Handler()
 
 	// 1. Control-plane paths on active expose host must hit backend, never tunn.sh.
+	upperHost := strings.ToUpper(rt.HostLabel) + ".EXPOSE.EXAMPLE.COM:443"
 	for _, path := range []string{"/v1/pair", "/install.sh", "/healthz", "/generate_204", "/"} {
-		req := httptest.NewRequest(http.MethodGet, "http://APP-ROOM-ALPHA.EXPOSE.EXAMPLE.COM:443"+path, nil)
+		req := httptest.NewRequest(http.MethodGet, "http://"+upperHost+path, nil)
 		req.Header.Set("X-Tunn-Key", "SHA256:spoofed")
 		req.Header.Set("X-Tunn-Name", "spoofed-device")
 		req.Header.Set("X-Tunn-Room", "spoofed-room")
@@ -112,7 +121,7 @@ func TestExposeHostIsolationAndSecurityHygiene(t *testing.T) {
 		if lastHost != "localhost" {
 			t.Fatalf("GET %s backend Host = %q, want localhost", path, lastHost)
 		}
-		if lastXFH != "APP-ROOM-ALPHA.EXPOSE.EXAMPLE.COM:443" {
+		if lastXFH != upperHost {
 			t.Fatalf("GET %s X-Forwarded-Host = %q", path, lastXFH)
 		}
 		if lastXFP != "https" {
@@ -154,7 +163,8 @@ func TestExposeHostIsolationAndSecurityHygiene(t *testing.T) {
 func TestExposePreserveHostAndBasicAuth(t *testing.T) {
 	t.Parallel()
 
-	reg := expose.New(context.Background(), expose.Options{})
+	hostKey := []byte("0123456789abcdef0123456789abcdef")
+	reg := expose.New(context.Background(), expose.Options{HostKey: hostKey})
 	t.Cleanup(reg.Close)
 
 	var gotHost string
@@ -164,8 +174,9 @@ func TestExposePreserveHostAndBasicAuth(t *testing.T) {
 	}))
 	t.Cleanup(backend.Close)
 
-	_, err := reg.Register(expose.RegisterParams{
+	rt, err := reg.Register(expose.RegisterParams{
 		RoomID:    "room-beta",
+		Name:      "web",
 		MemberKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey2",
 		Transport: &rewriteBaseTransport{base: backend.URL, rt: backend.Client().Transport},
 		Config: expose.RouteConfig{
@@ -177,11 +188,12 @@ func TestExposePreserveHostAndBasicAuth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Register: %v", err)
 	}
+	wantHost := rt.HostLabel + ".expose.example.com"
 
 	h := New(Config{ExposeDomain: "expose.example.com", Expose: reg}).Handler()
 
 	// Missing auth -> 401 with realm.
-	req := httptest.NewRequest(http.MethodGet, "http://room-beta.expose.example.com/", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://"+wantHost+"/", nil)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 	if rr.Code != http.StatusUnauthorized {
@@ -192,7 +204,7 @@ func TestExposePreserveHostAndBasicAuth(t *testing.T) {
 	}
 
 	// Wrong auth -> 401.
-	req = httptest.NewRequest(http.MethodGet, "http://room-beta.expose.example.com/", nil)
+	req = httptest.NewRequest(http.MethodGet, "http://"+wantHost+"/", nil)
 	req.SetBasicAuth("dev", "wrong")
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -201,15 +213,15 @@ func TestExposePreserveHostAndBasicAuth(t *testing.T) {
 	}
 
 	// Valid auth -> 200 with preserved public Host.
-	req = httptest.NewRequest(http.MethodGet, "http://room-beta.expose.example.com/", nil)
+	req = httptest.NewRequest(http.MethodGet, "http://"+wantHost+"/", nil)
 	req.SetBasicAuth("dev", "secret123")
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK || rr.Body.String() != "ok" {
 		t.Fatalf("valid auth = (%d, %q), want (200, ok)", rr.Code, rr.Body.String())
 	}
-	if gotHost != "room-beta.expose.example.com" {
-		t.Fatalf("backend Host = %q, want room-beta.expose.example.com", gotHost)
+	if gotHost != wantHost {
+		t.Fatalf("backend Host = %q, want %q", gotHost, wantHost)
 	}
 }
 

@@ -64,7 +64,7 @@ func (lv *live) close() {
 // first. EdgeAddr without RedisURL is refused, "auto" included:
 // with no shared directory there is no peer, so the address could only
 // fail silently.
-func openLive(cfg Config, m *metrics.Metrics) (live, error) {
+func openLive(cfg Config, m *metrics.Metrics, exposeHostKey []byte) (live, error) {
 	switch {
 	case cfg.RedisURL != "" && cfg.RoomsDir != "":
 		return live{}, errors.New("config: RoomsDir and RedisURL are both set; use one")
@@ -98,6 +98,7 @@ func openLive(cfg Config, m *metrics.Metrics) (live, error) {
 		ctx, stop := context.WithCancel(context.Background())
 		lv.mesh = mesh.NewRedis(ctx, st, c, edgeID, edgeAddr, cfg.EdgeRegion)
 		lv.expose = expose.New(ctx, expose.Options{
+			HostKey:  exposeHostKey,
 			Store:    st,
 			Redis:    c,
 			EdgeID:   edgeID,
@@ -147,7 +148,7 @@ func openLive(cfg Config, m *metrics.Metrics) (live, error) {
 		return live{
 			mesh:   mesh.New(st),
 			pair:   pair.New(),
-			expose: expose.New(context.Background(), expose.Options{Store: st}),
+			expose: expose.New(context.Background(), expose.Options{HostKey: exposeHostKey, Store: st}),
 			desc:   "local",
 		}, nil
 	}

@@ -31,6 +31,18 @@ func startExposeTestServer(t *testing.T, cfg Config) (*Server, string) {
 	return s, listenSSHTest(t, s, false).Addr().String()
 }
 
+func mustExposeLabel(t *testing.T, s *Server, roomID, name string) string {
+	t.Helper()
+	label, err := s.Expose.BuildHostLabel(roomID, name)
+	if err != nil {
+		t.Fatalf("BuildHostLabel(%q, %q): %v", roomID, name, err)
+	}
+	if strings.Contains(label, strings.ToLower(roomID)) {
+		t.Fatalf("BuildHostLabel(%q, %q) = %q leaked roomID", roomID, name, label)
+	}
+	return label
+}
+
 func waitForExposeCond(t *testing.T, desc string, timeout time.Duration, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -197,7 +209,10 @@ func TestExposeBindAddrMappingPortZeroAndConflicts(t *testing.T) {
 	exposeGraceWindow = 40 * time.Millisecond
 	t.Cleanup(func() { exposeGraceWindow = origGrace })
 
-	s, addr := startExposeTestServer(t, Config{ExposeDomain: ".EXPOSE.EXAMPLE.COM."})
+	s, addr := startExposeTestServer(t, Config{
+		ExposeDomain: ".EXPOSE.EXAMPLE.COM.",
+		MetricsAddr:  "127.0.0.1:0",
+	})
 	if s.ExposeDomain != "expose.example.com" {
 		t.Fatalf("ExposeDomain = %q, want expose.example.com", s.ExposeDomain)
 	}
@@ -208,7 +223,7 @@ func TestExposeBindAddrMappingPortZeroAndConflicts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Every default bind address maps to "<room-id>".
+	// Every unnamed/wildcard/loopback bind address maps to "" and is rejected.
 	for _, bindAddr := range []string{"", "localhost", "127.0.0.1", "0.0.0.0", "::"} {
 		if got := exposeBindName(bindAddr); got != "" {
 			t.Fatalf("exposeBindName(%q) = %q, want empty", bindAddr, got)
@@ -217,9 +232,24 @@ func TestExposeBindAddrMappingPortZeroAndConflicts(t *testing.T) {
 
 	c := dialSSHAs(t, addr, "expose", signer)
 
-	// Invalid bind name rejected.
+	// Unnamed/wildcard/loopback binds are rejected with invalid_name metric.
+	unnamedAddrs := []string{":80", "localhost:80", "127.0.0.1:80", "0.0.0.0:80", "[::]:80"}
+	for _, rawAddr := range unnamedAddrs {
+		if ln, err := c.Listen("tcp", rawAddr); err == nil {
+			_ = ln.Close()
+			t.Fatalf("expected unnamed bind %q to be rejected", rawAddr)
+		}
+	}
+	// Invalid bind name and overlong (>54 char) name rejected.
 	if _, err := c.Listen("tcp", "bad_name:80"); err == nil {
 		t.Fatal("expected invalid bind name to be rejected")
+	}
+	if _, err := c.Listen("tcp", strings.Repeat("a", expose.MaxNameLen+1)+":80"); err == nil {
+		t.Fatal("expected >54-char bind name to be rejected")
+	}
+	wantInvalid := float64(len(unnamedAddrs) + 2)
+	if got := gatherMetricValue(t, s, "tunn_expose_rejected_total", map[string]string{"reason": "invalid_name"}); got != wantInvalid {
+		t.Fatalf("tunn_expose_rejected_total{invalid_name} = %v, want %v", got, wantInvalid)
 	}
 
 	// BindPort == 0 replies with 80 and bridges HTTP over forwarded-tcpip.
@@ -240,25 +270,18 @@ func TestExposeBindAddrMappingPortZeroAndConflicts(t *testing.T) {
 		t.Fatal("expected duplicate route name conflict to be rejected")
 	}
 
-	// Default bind address maps to "<room-id>".
-	lnDefault, err := c.Listen("tcp", "localhost:80")
-	if err != nil {
-		t.Fatalf("Listen localhost:80: %v", err)
-	}
-	defer lnDefault.Close()
-
-	// Another room member attempting the same default route is rejected.
+	// Another room member attempting the same named route is rejected.
 	otherSigner, otherKey := mintSigner(t)
 	if _, err := s.Mesh.AddDevice(room.ID, otherKey, "other-dev"); err != nil {
 		t.Fatal(err)
 	}
 	c2 := dialSSHAs(t, addr, "expose", otherSigner)
-	if _, err := c2.Listen("tcp", "0.0.0.0:80"); err == nil {
-		t.Fatal("expected different member default route conflict to be rejected")
+	if _, err := c2.Listen("tcp", "WEB:80"); err == nil {
+		t.Fatal("expected different member named route conflict to be rejected")
 	}
 
 	// Wait for -N grace activation and verify HTTP request works over Web:0 (original case preserved on wire!).
-	webLabel := "web-" + room.ID
+	webLabel := mustExposeLabel(t, s, room.ID, "web")
 	var rt *expose.Route
 	waitForExposeCond(t, "web route active", 2*time.Second, func() bool {
 		res, ok, err := s.Expose.Lookup(webLabel)
@@ -309,7 +332,7 @@ func TestExposeSessionFlagsImmediateActivationAccessLogAndTTL(t *testing.T) {
 		_, _ = io.WriteString(w, "created")
 	}))
 
-	label := "api-" + room.ID
+	label := mustExposeLabel(t, s, room.ID, "api")
 	// Before session arrives, route MUST be pending (hidden from Lookup).
 	if _, ok, err := s.Expose.Lookup(label); err != nil || ok {
 		t.Fatalf("Lookup before session = (%v, %v), want (false, nil)", ok, err)
@@ -442,9 +465,9 @@ func TestExposeMinusNGraceActivationDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// No session channel opened (simulating `ssh -N -R 80:127.0.0.1:<port> expose@tunn.sh`).
+	// No session channel opened (simulating `ssh -N -R app:80:127.0.0.1:<port> expose@tunn.sh`).
 	c := dialSSHAs(t, addr, "expose", signer)
-	ln, err := c.Listen("tcp", "127.0.0.1:80")
+	ln, err := c.Listen("tcp", "app:80")
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
@@ -453,15 +476,16 @@ func TestExposeMinusNGraceActivationDefaults(t *testing.T) {
 		_, _ = io.WriteString(w, "minus-n-ok")
 	}))
 
+	label := mustExposeLabel(t, s, room.ID, "app")
 	// Immediately after Listen, route must still be pending.
-	if _, ok, err := s.Expose.Lookup(room.ID); err != nil || ok {
+	if _, ok, err := s.Expose.Lookup(label); err != nil || ok {
 		t.Fatalf("Lookup right after Listen = (%v, %v), want pending (false)", ok, err)
 	}
 
 	// After grace window, route auto-activates with defaults.
 	var rt *expose.Route
 	waitForExposeCond(t, "-N auto-activation", 2*time.Second, func() bool {
-		res, ok, err := s.Expose.Lookup(room.ID)
+		res, ok, err := s.Expose.Lookup(label)
 		if err == nil && ok && res.Local != nil {
 			rt = res.Local
 			return true
@@ -506,8 +530,8 @@ func TestExposeCancelForwardAndDisconnectCleanup(t *testing.T) {
 		t.Fatalf("Listen api: %v", err)
 	}
 
-	webLabel := "web-" + room.ID
-	apiLabel := "api-" + room.ID
+	webLabel := mustExposeLabel(t, s, room.ID, "web")
+	apiLabel := mustExposeLabel(t, s, room.ID, "api")
 	waitForExposeCond(t, "both routes active", 2*time.Second, func() bool {
 		_, ok1, _ := s.Expose.Lookup(webLabel)
 		_, ok2, _ := s.Expose.Lookup(apiLabel)
@@ -549,7 +573,7 @@ func TestExposeInvalidSessionFlagsCleanupPendingAndNoTUI(t *testing.T) {
 
 	// 1. Bad flag after tcpip-forward cancels grace timer & unregisters pending route.
 	c := dialSSHAs(t, addr, "expose", signer)
-	ln, err := c.Listen("tcp", "127.0.0.1:80")
+	ln, err := c.Listen("tcp", "web:80")
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
@@ -561,7 +585,8 @@ func TestExposeInvalidSessionFlagsCleanupPendingAndNoTUI(t *testing.T) {
 	}
 	// Wait past exposeGraceWindow to ensure it never auto-activates.
 	time.Sleep(150 * time.Millisecond)
-	if _, ok, _ := s.Expose.Lookup(room.ID); ok {
+	webLabel := mustExposeLabel(t, s, room.ID, "web")
+	if _, ok, _ := s.Expose.Lookup(webLabel); ok {
 		t.Fatal("pending route activated despite invalid session flags")
 	}
 	if s.Expose.Count() != 0 {
@@ -575,10 +600,10 @@ func TestExposeInvalidSessionFlagsCleanupPendingAndNoTUI(t *testing.T) {
 		t.Fatalf("no-forward session = (code=%d, stderr=%q), want code 1 and usage", code, stderr)
 	}
 
-	// 3. --help prints usage and exits 0.
+	// 3. --help prints usage requiring <name> and exits 0.
 	stdout, _, code := runSSH(t, c2, "--help")
-	if code != 0 || !strings.Contains(stdout, "--preserve-host") {
-		t.Fatalf("--help = (code=%d, stdout=%q), want code 0 and flags", code, stdout)
+	if code != 0 || !strings.Contains(stdout, "--preserve-host") || !strings.Contains(stdout, "<name>:80:127.0.0.1:<port>") || !strings.Contains(stdout, "https://<name>-<suffix>.<expose-domain>") {
+		t.Fatalf("--help = (code=%d, stdout=%q), want code 0 and required <name> usage", code, stdout)
 	}
 }
 
@@ -606,7 +631,7 @@ func TestExposeRevocationTearsDownActiveSession(t *testing.T) {
 	}
 	defer ln.Close()
 
-	label := "svc-" + room.ID
+	label := mustExposeLabel(t, s, room.ID, "svc")
 	waitForExposeCond(t, "svc active", 2*time.Second, func() bool {
 		_, ok, _ := s.Expose.Lookup(label)
 		return ok
@@ -652,7 +677,7 @@ func TestExposeConcurrentRequestsAndRateLimiter(t *testing.T) {
 		_, _ = io.WriteString(w, "ok:"+r.URL.Path)
 	}))
 
-	label := "burst-" + room.ID
+	label := mustExposeLabel(t, s, room.ID, "burst")
 	var rt *expose.Route
 	waitForExposeCond(t, "burst active", 2*time.Second, func() bool {
 		res, ok, err := s.Expose.Lookup(label)
@@ -715,7 +740,7 @@ func TestExposeConcurrentRequestsAndRateLimiter(t *testing.T) {
 		_, _ = io.WriteString(w, payload)
 	}))
 
-	shapedLabel := "shaped-" + room2.ID
+	shapedLabel := mustExposeLabel(t, sLimited, room2.ID, "shaped")
 	var rtLim *expose.Route
 	waitForExposeCond(t, "shaped active", 2*time.Second, func() bool {
 		res, ok, err := sLimited.Expose.Lookup(shapedLabel)
@@ -759,7 +784,7 @@ func TestExposePTYCtrlCAndNoRoomTUI(t *testing.T) {
 	}
 
 	c := dialSSHAs(t, addr, "expose", signer)
-	ln, err := c.Listen("tcp", "127.0.0.1:80")
+	ln, err := c.Listen("tcp", "demo:80")
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
@@ -807,11 +832,15 @@ func TestExposePTYCtrlCAndNoRoomTUI(t *testing.T) {
 		t.Fatalf("timed out waiting for PTY expose banner; got:\n%s", out.String())
 	}
 
-	wantURL := "https://" + room.ID + ".expose.example.com"
+	demoLabel := mustExposeLabel(t, s, room.ID, "demo")
+	wantURL := "https://" + demoLabel + ".expose.example.com"
 	if !strings.Contains(out.String(), wantURL) {
 		t.Fatalf("PTY banner missing %q:\n%s", wantURL, out.String())
 	}
-	if _, ok, _ := s.Expose.Lookup(room.ID); !ok {
+	if strings.Contains(out.String(), room.ID) {
+		t.Fatalf("PTY banner leaked roomID %q:\n%s", room.ID, out.String())
+	}
+	if _, ok, _ := s.Expose.Lookup(demoLabel); !ok {
 		t.Fatal("expected route to be active immediately after PTY shell start")
 	}
 
@@ -941,7 +970,7 @@ func TestExposeInvalidSessionBeforeForwardClosesConnState(t *testing.T) {
 
 	// A subsequent tcpip-forward on the same connection must be rejected because
 	// the connection state was marked closed on the failed session exit.
-	if ln, err := c.Listen("tcp", "127.0.0.1:80"); err == nil {
+	if ln, err := c.Listen("tcp", "web:80"); err == nil {
 		_ = ln.Close()
 		t.Fatal("expected tcpip-forward after failed expose session to be rejected")
 	}
@@ -978,7 +1007,7 @@ func TestExposeSameMemberReconnectTakeoverAndSameConnDuplicateGuard(t *testing.T
 		_, _ = io.WriteString(w, "backend-1")
 	}))
 
-	webLabel := "web-" + room.ID
+	webLabel := mustExposeLabel(t, s, room.ID, "web")
 	var rt1 *expose.Route
 	waitForExposeCond(t, "web route active on conn1", 2*time.Second, func() bool {
 		res, ok, err := s.Expose.Lookup(webLabel)
@@ -1041,31 +1070,32 @@ func TestExposeSameMemberReconnectTakeoverAndSameConnDuplicateGuard(t *testing.T
 		t.Fatalf("HTTP response after takeover = (%d, %q), want (200, backend-2)", resp.StatusCode, string(body))
 	}
 
-	// 4. Same SSH connection requesting two forwards mapping to the same default
-	// label (127.0.0.1:80 and 0.0.0.0:80) must reject the second forward with
-	// conflict and keep both the first forward and the SSH connection alive.
-	lnDefault, err := c2.Listen("tcp", "127.0.0.1:80")
+	// 4. Same SSH connection requesting two forwards mapping to the same named
+	// label (api:80 and API:8080) must reject the second forward with conflict
+	// and keep both existing forwards and the SSH connection alive.
+	lnAPI, err := c2.Listen("tcp", "api:80")
 	if err != nil {
-		t.Fatalf("conn2 Listen 127.0.0.1:80: %v", err)
+		t.Fatalf("conn2 Listen api:80: %v", err)
 	}
-	defer lnDefault.Close()
-	startForwardedHTTPServer(t, lnDefault, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, "default-alive")
+	defer lnAPI.Close()
+	startForwardedHTTPServer(t, lnAPI, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "api-alive")
 	}))
 
-	if _, err := c2.Listen("tcp", "0.0.0.0:80"); err == nil {
-		t.Fatal("expected same-connection duplicate default forward (0.0.0.0:80) to be rejected")
+	if _, err := c2.Listen("tcp", "API:8080"); err == nil {
+		t.Fatal("expected same-connection duplicate named forward (API:8080) to be rejected")
 	}
 	if _, err := c2.Listen("tcp", "WEB:8080"); err == nil {
 		t.Fatal("expected same-connection duplicate named forward (WEB:8080) to be rejected")
 	}
 
 	// Verify conn2 is still alive and both its routes still serve traffic.
-	var rtDefault *expose.Route
-	waitForExposeCond(t, "default route still active on conn2", 2*time.Second, func() bool {
-		res, ok, err := s.Expose.Lookup(room.ID)
+	apiLabel := mustExposeLabel(t, s, room.ID, "api")
+	var rtAPI *expose.Route
+	waitForExposeCond(t, "api route still active on conn2", 2*time.Second, func() bool {
+		res, ok, err := s.Expose.Lookup(apiLabel)
 		if err == nil && ok && res.Local != nil {
-			rtDefault = res.Local
+			rtAPI = res.Local
 			return true
 		}
 		return false
@@ -1073,14 +1103,14 @@ func TestExposeSameMemberReconnectTakeoverAndSameConnDuplicateGuard(t *testing.T
 	if s.Expose.Count() != 2 {
 		t.Fatalf("Expose.Count() = %d, want 2", s.Expose.Count())
 	}
-	resp, err = (&http.Client{Transport: rtDefault.Transport, Timeout: 5 * time.Second}).Get("http://localhost/")
+	resp, err = (&http.Client{Transport: rtAPI.Transport, Timeout: 5 * time.Second}).Get("http://localhost/")
 	if err != nil {
-		t.Fatalf("HTTP GET default route after rejected duplicate: %v", err)
+		t.Fatalf("HTTP GET api route after rejected duplicate: %v", err)
 	}
 	body, _ = io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || string(body) != "default-alive" {
-		t.Fatalf("default route response = (%d, %q), want (200, default-alive)", resp.StatusCode, string(body))
+	if resp.StatusCode != http.StatusOK || string(body) != "api-alive" {
+		t.Fatalf("api route response = (%d, %q), want (200, api-alive)", resp.StatusCode, string(body))
 	}
 }
 
@@ -1285,7 +1315,7 @@ func TestExposeSessionWaitsForSlowStoreLookup(t *testing.T) {
 	}))
 
 	banner, _ := readExposeBanner(t, stdout, 3*time.Second)
-	label := "slowlookup-" + room.ID
+	label := mustExposeLabel(t, s, room.ID, "slowlookup")
 	wantURL := "https://" + label + ".expose.example.com"
 	if !strings.Contains(banner, wantURL) {
 		t.Fatalf("banner missing %q:\n%s", wantURL, banner)
@@ -1376,7 +1406,7 @@ func TestExposeSessionWaitsForSlowRegister(t *testing.T) {
 	}))
 
 	banner, _ := readExposeBanner(t, stdout, 3*time.Second)
-	label := "slowreg-" + room.ID
+	label := mustExposeLabel(t, s, room.ID, "slowreg")
 	wantURL := "https://" + label + ".expose.example.com"
 	if !strings.Contains(banner, wantURL) {
 		t.Fatalf("banner missing %q:\n%s", wantURL, banner)
@@ -1455,7 +1485,7 @@ func TestExposeSessionCatchesDelayedTCPIPForward(t *testing.T) {
 	}))
 
 	banner, _ := readExposeBanner(t, stdout, 3*time.Second)
-	label := "late-" + room.ID
+	label := mustExposeLabel(t, s, room.ID, "late")
 	wantURL := "https://" + label + ".expose.example.com"
 	if !strings.Contains(banner, wantURL) {
 		t.Fatalf("banner missing %q:\n%s", wantURL, banner)
@@ -1645,8 +1675,8 @@ func TestExposeMultipleForwardsWithSlowRegistration(t *testing.T) {
 		}
 
 		banner := sess.stdoutString()
-		webURL := "https://web-" + room.ID + ".expose.example.com"
-		apiURL := "https://api-" + room.ID + ".expose.example.com"
+		webURL := "https://" + mustExposeLabel(t, s, room.ID, "web") + ".expose.example.com"
+		apiURL := "https://" + mustExposeLabel(t, s, room.ID, "api") + ".expose.example.com"
 		if !strings.Contains(banner, "tunn.sh expose active:") {
 			t.Fatalf("banner missing header:\n%s", banner)
 		}
@@ -1724,8 +1754,8 @@ func TestExposeMultipleForwardsWithSlowRegistration(t *testing.T) {
 		}
 
 		banner, lineCh := readExposeBanner(t, stdout, 3*time.Second)
-		webLabel := "web-" + room.ID
-		apiLabel := "api-" + room.ID
+		webLabel := mustExposeLabel(t, s, room.ID, "web")
+		apiLabel := mustExposeLabel(t, s, room.ID, "api")
 		webURL := "https://" + webLabel + ".expose.example.com"
 		apiURL := "https://" + apiLabel + ".expose.example.com"
 

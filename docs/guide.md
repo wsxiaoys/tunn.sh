@@ -240,19 +240,22 @@ routed (multi-label names like `a.b.tunn` are rejected).
 When your `tunn.sh` server has a dedicated public expose domain configured
 (`--expose-domain expose.example.com` / `TUNN_EXPOSE_DOMAIN`), any room device
 or unrestricted node can expose a local HTTP, WebSocket, or SSE service to the
-public web using standard OpenSSH `-R` — with no extra client install:
+public web using standard OpenSSH `-R` — with no extra client install. Every
+route requires a `<name>` (1..54 chars of lowercase `a-z`, `0-9`, `-`); the
+server assigns a deterministic `https://<name>-<suffix>.expose.example.com` URL
+using a server-keyed HMAC suffix so `room.ID` is never exposed publicly:
 
 ```sh
-# 1. Default room URL (https://<room-id>.expose.example.com)
-ssh -R 80:127.0.0.1:3000 expose@tunn.sh
+# 1. Named public URL (https://web-<suffix>.expose.example.com)
+ssh -R web:80:127.0.0.1:3000 expose@tunn.sh
 
-# 2. Named / multi-service URLs in the same room
+# 2. Multiple named services in the same room (each gets an independent suffix)
 ssh -R web:80:127.0.0.1:3000 -R api:80:127.0.0.1:8080 expose@tunn.sh
-# -> https://web-<room-id>.expose.example.com
-# -> https://api-<room-id>.expose.example.com
+# -> https://web-<suffix>.expose.example.com
+# -> https://api-<suffix>.expose.example.com
 
 # 3. Session options: preserve public Host header, require Basic Auth, set TTL
-ssh -R 80:127.0.0.1:3000 expose@tunn.sh -- --preserve-host --auth user:pass --ttl 4h
+ssh -R web:80:127.0.0.1:3000 expose@tunn.sh -- --preserve-host --auth user:pass --ttl 4h
 ```
 
 Without `-N`, `expose@tunn.sh` prints the assigned `https://` URLs and streams a
@@ -264,8 +267,8 @@ reconnect, and `prefs.json` persistence — without requiring Node or Device mod
 to be enabled), use `tunn expose`:
 
 ```sh
-# Persist & start a background expose route (default room URL)
-tunn expose 3000
+# Persist & start a background expose route (--name is required)
+tunn expose 3000 --name web
 
 # Named route with Basic Auth and preserved Host header
 tunn expose 127.0.0.1:8080 --name api --preserve-host --auth user:pass
@@ -278,18 +281,17 @@ tunn expose ls
 tunn expose ls --json
 tunn logs --expose
 
-# Remove one route (empty or "default" for the unnamed room route) or all
+# Remove one route by name or remove all routes
 tunn expose rm api
-tunn expose rm default
 tunn expose rm --all
 ```
 
 Removing the last expose route automatically stops the daemon if neither Node
 (`tunn connect`) nor Device (`tunn up`) is enabled. Conversely, `tunn down` and
 `tunn disconnect` keep the daemon running while expose routes remain active. Use
-`ssh -N -R 80:127.0.0.1:3000 expose@tunn.sh` for headless/background forwarding
-with defaults. By default, `Host` is rewritten to `localhost` so local dev
-servers (Vite, Next.js, Astro) work without DNS-rebinding errors; pass
+`ssh -N -R web:80:127.0.0.1:3000 expose@tunn.sh` for headless/background
+forwarding with defaults. By default, `Host` is rewritten to `localhost` so
+local dev servers (Vite, Next.js, Astro) work without DNS-rebinding errors; pass
 `--preserve-host` to forward the public `Host` header unchanged.
 
 To expose an HTTP service running on **another node** in your room:
@@ -297,7 +299,7 @@ To expose an HTTP service running on **another node** in your room:
 ```sh
 # Option A (recommended, direct from the target node — no laptop hop):
 ssh -t builder.tunn 'ssh -R app:80:127.0.0.1:8765 expose@tunn.sh'
-# -> https://app-<room-id>.expose.example.com
+# -> https://app-<suffix>.expose.example.com
 
 # Option B (via your laptop, works even if the target node is restricted):
 ssh -fNL 18765:127.0.0.1:8765 builder.tunn
