@@ -63,15 +63,18 @@ func buildVectors(t *testing.T) vectors {
 	peerRecv := uint64(0x0000000000001000)
 	mac := reattachMAC(secret, sidBytes, epoch, peerRecv)
 
-	openPayload := append(append([]byte(nil), sidBytes...), secret...)
+	var sid SID
+	copy(sid[:], sidBytes)
+	openPayload := encodeOpenPayload(sid, secret, DefaultClientMaxBackup)
 	reattachPayload := make([]byte, reattachPayloadLen)
 	copy(reattachPayload[:SidLen], sidBytes)
 	binary.BigEndian.PutUint64(reattachPayload[SidLen:SidLen+8], epoch)
 	binary.BigEndian.PutUint64(reattachPayload[SidLen+8:SidLen+16], peerRecv)
 	copy(reattachPayload[SidLen+16:], mac)
 
-	var okPayload [8]byte
-	binary.BigEndian.PutUint64(okPayload[:], 0x2000)
+	okPayload := encodeOKPayload(0x2000, DefaultServerMaxBackup)
+	var ackPayload [ackPayloadLen]byte
+	binary.BigEndian.PutUint64(ackPayload[:], 0x3000)
 
 	return vectors{
 		Magic:   hex.EncodeToString(Magic[:]),
@@ -85,6 +88,7 @@ func buildVectors(t *testing.T) vectors {
 			"ping":     int(framePing),
 			"pong":     int(framePong),
 			"close":    int(frameClose),
+			"ack":      int(frameAck),
 		},
 		Reasons: map[string]int{
 			"bad_frame":   int(codeBadFrame),
@@ -115,6 +119,7 @@ func buildVectors(t *testing.T) vectors {
 				"ping":     frameHex(t, framePing, nil),
 				"pong":     frameHex(t, framePong, nil),
 				"close":    frameHex(t, frameClose, nil),
+				"ack":      frameHex(t, frameAck, ackPayload[:]),
 			},
 		},
 	}

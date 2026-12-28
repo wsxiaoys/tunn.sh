@@ -142,9 +142,7 @@ func (c *Client) open(tr net.Conn) (*bufio.Reader, uint64, time.Time, error) {
 	c.setHandshakeDeadline(tr)
 	br := bufio.NewReader(tr)
 	sid := c.SID()
-	payload := make([]byte, 0, SidLen+SecretLen)
-	payload = append(payload, sid[:]...)
-	payload = append(payload, c.secret...)
+	payload := encodeOpenPayload(sid, c.secret, c.s.cfg.MaxBackup)
 	start := c.s.clockNow()
 	if err := writeMagicAndFrame(tr, frameOpen, payload); err != nil {
 		tr.Close()
@@ -290,15 +288,16 @@ func (c *Client) reattachLockedHook(ctx context.Context, tr net.Conn, br *bufio.
 	if typ == frameInvalid {
 		return fail(rtt, invalidFrom(pl))
 	}
-	if typ != frameOK || len(pl) != 8 {
+	if typ != frameOK || len(pl) != okPayloadLen {
 		return fail(rtt, errBadFrame)
 	}
 	if cerr := disarm(); cerr != nil {
 		return nil, 0, rtt, cerr
 	}
 	_ = tr.SetDeadline(time.Time{})
-	serverRecv := binary.BigEndian.Uint64(pl)
-	gen, ok := c.s.setReattachHook(tr, serverRecv, beforeAttach)
+	serverRecv := binary.BigEndian.Uint64(pl[:8])
+	peerMaxBackup := uint64(binary.BigEndian.Uint32(pl[8:12]))
+	gen, ok := c.s.setReattachHook(tr, serverRecv, recv, peerMaxBackup, beforeAttach)
 	if !ok {
 		_ = tr.Close()
 		return nil, 0, rtt, ErrInvalidSession
@@ -375,12 +374,13 @@ func (c *Client) readLoopOpen(tr net.Conn, br *bufio.Reader, gen uint64, openSta
 		c.s.detachWithReason(gen, reason)
 		return false, reason
 	}
-	if typ != frameOK {
+	if typ != frameOK || len(pl) != okPayloadLen {
 		c.s.detach(gen)
 		return false, errBadFrame
 	}
 	_ = tr.SetDeadline(time.Time{})
-	if !c.s.confirmOpen(gen) {
+	peerMaxBackup := uint64(binary.BigEndian.Uint32(pl[8:12]))
+	if !c.s.confirmOpen(gen, peerMaxBackup) {
 		c.s.detach(gen)
 		return false, errors.New("resume: transport detached")
 	}

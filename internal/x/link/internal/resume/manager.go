@@ -300,13 +300,14 @@ func (m *Manager) pickDetachedEvictionVictimLocked() *session {
 
 // serveOpen creates a new session. The client picks the sid and secret.
 func (m *Manager) serveOpen(tr net.Conn, br *bufio.Reader, payload []byte) error {
-	if len(payload) != SidLen+SecretLen {
+	if len(payload) != openPayloadLen {
 		m.reject(tr, codeBadFrame)
 		return errBadFrame
 	}
 	var id SID
 	copy(id[:], payload[:SidLen])
-	secret := append([]byte(nil), payload[SidLen:]...)
+	secret := append([]byte(nil), payload[SidLen:SidLen+SecretLen]...)
+	peerMaxBackup := uint64(binary.BigEndian.Uint32(payload[SidLen+SecretLen:]))
 
 	m.mu.Lock()
 	if _, ok := m.sessions[id]; ok {
@@ -325,6 +326,7 @@ func (m *Manager) serveOpen(tr net.Conn, br *bufio.Reader, payload []byte) error
 		delete(m.sessions, evicted.sid)
 	}
 	sess := newSession(id, secret, m.cfg, roleServer)
+	sess.peerMaxBackup = peerMaxBackup
 	sess.onClose = m.forget
 	m.sessions[id] = sess
 	m.mu.Unlock()
@@ -334,8 +336,8 @@ func (m *Manager) serveOpen(tr net.Conn, br *bufio.Reader, payload []byte) error
 		evicted.terminate(ErrGraceExpired)
 	}
 
-	var zero [8]byte
-	if err := writeFrame(tr, frameOK, zero[:]); err != nil {
+	okPayload := encodeOKPayload(0, sess.cfg.MaxBackup)
+	if err := writeFrame(tr, frameOK, okPayload[:]); err != nil {
 		_ = tr.Close()
 		sess.terminate(err)
 		return err
@@ -397,9 +399,8 @@ func (m *Manager) serveReattach(tr net.Conn, br *bufio.Reader, payload []byte) e
 		m.reject(tr, rejectCode)
 		return ErrInvalidSession
 	}
-	var b [8]byte
-	binary.BigEndian.PutUint64(b[:], serverRecv)
-	if err := writeFrame(tr, frameOK, b[:]); err != nil {
+	okPayload := encodeOKPayload(serverRecv, sess.cfg.MaxBackup)
+	if err := writeFrame(tr, frameOK, okPayload[:]); err != nil {
 		sess.detach(gen)
 		return err
 	}

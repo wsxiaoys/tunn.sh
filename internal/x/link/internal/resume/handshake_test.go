@@ -427,16 +427,16 @@ func TestOpenSingleWriteAndZeroRTTPipeline(t *testing.T) {
 				t.Fatalf("pipelined write: %v", err)
 			}
 
-			// Wait until writeLoop has flushed the pipelined bytes onto c1
-			// (sentOffset == len(payload)) while openPending is still true.
+			// Wait until writeLoop has flushed up to the in-flight cap
+			// (sentOffset == MaxBackup) onto c1 while openPending is still true.
 			synctest.Wait()
 			cl.s.mu.Lock()
 			sent := cl.s.sentOffset
 			pending := cl.s.openPending
 			outStart := cl.s.out.start
 			cl.s.mu.Unlock()
-			if sent != uint64(len(payload)) {
-				t.Fatalf("sentOffset on attempt 1 = %d, want %d", sent, len(payload))
+			if sent != uint64(ccfg.MaxBackup) {
+				t.Fatalf("sentOffset on attempt 1 = %d, want %d", sent, ccfg.MaxBackup)
 			}
 			if !pending {
 				t.Fatal("expected openPending=true before frameOK")

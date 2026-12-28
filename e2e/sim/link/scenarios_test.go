@@ -1,8 +1,11 @@
 package linksim
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
+	"net"
 	"testing"
 	"time"
 
@@ -594,4 +597,172 @@ func TestLinkSimTotalMultiPathBlackholeAndRecovery(t *testing.T) {
 	}
 	_ = conn.Close()
 	drv.WaitReader()
+}
+
+// TestLinkSimBulkUploadSurvivesLiveUpgradeAndDrop verifies that a sustained
+// multi-megabyte client->server upload (20 MiB > 4x DefaultClientMaxBackup)
+// over real relay + direct QUIC (16 MiB stream window) with brief server reader
+// pauses survives BOTH a live background SwapTransportIf upgrade (relay ->
+// direct) AND a forced direct transport drop + failover reconnect with zero
+// ErrInvalidSession and 100% byte-exact delivery.
+func TestLinkSimBulkUploadSurvivesLiveUpgradeAndDrop(t *testing.T) {
+	t.Parallel()
+
+	const (
+		totalBytes  = 20 << 20 // 20 MiB (> 4 × 4 MiB DefaultClientMaxBackup)
+		swapAtBytes = 6 << 20  // un-blackhole direct for live SwapTransportIf upgrade
+		dropAtBytes = 13 << 20 // blackhole direct after upgrade for forced drop + failover
+	)
+
+	swapReady := make(chan struct{})
+	swapDone := make(chan struct{})
+	dropReady := make(chan struct{})
+	dropDone := make(chan struct{})
+	type recvResult struct {
+		sum []byte
+		n   int
+		err error
+	}
+	recvCh := make(chan recvResult, 1)
+
+	opts := defaultSimOptions(108)
+	opts.disablePeerRelay = true
+	opts.centralRelayLatency = 20 * time.Millisecond
+	opts.directLatency = 5 * time.Millisecond
+	opts.upgradeDelay = 100 * time.Millisecond
+	opts.upgradeCooldown = 150 * time.Millisecond
+	opts.upgradeBackoff = []time.Duration{150 * time.Millisecond, 250 * time.Millisecond}
+	opts.onStream = func(_ context.Context, c net.Conn) {
+		h := sha256.New()
+		buf := make([]byte, 64<<10)
+		var total int
+		didSwap := false
+		didDrop := false
+		for total < totalBytes {
+			_ = c.SetReadDeadline(time.Now().Add(30 * time.Second))
+			n, err := c.Read(buf)
+			if n > 0 {
+				h.Write(buf[:n])
+				total += n
+			}
+			if err != nil {
+				recvCh <- recvResult{sum: h.Sum(nil), n: total, err: err}
+				return
+			}
+			if !didSwap && total >= swapAtBytes {
+				didSwap = true
+				close(swapReady)
+				<-swapDone
+			}
+			if !didDrop && total >= dropAtBytes {
+				didDrop = true
+				close(dropReady)
+				<-dropDone
+			}
+		}
+		recvCh <- recvResult{sum: h.Sum(nil), n: total}
+	}
+	sim := newLinkSim(t, opts)
+
+	// Start with direct UDP blackholed so the initial session lands on central
+	// relay, ready for a live background upgrade to direct mid-upload.
+	sim.BlackholeDirect(true)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	conn, err := sim.Dial(ctx)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+
+	if _, ok := sim.WaitForRoute(5*time.Second, 0, "relay"); !ok {
+		t.Fatalf("expected initial relay route, got history=%v", sim.RouteHistory())
+	}
+
+	wantHash := sha256.New()
+	writeErrCh := make(chan error, 1)
+	go func() {
+		chunk := make([]byte, 64<<10)
+		var off int
+		for off < totalBytes {
+			n := len(chunk)
+			if totalBytes-off < n {
+				n = totalBytes - off
+			}
+			for i := 0; i < n; i++ {
+				chunk[i] = byte((off+i)*53 + 11)
+			}
+			wantHash.Write(chunk[:n])
+			if _, werr := conn.Write(chunk[:n]); werr != nil {
+				writeErrCh <- werr
+				return
+			}
+			off += n
+		}
+		writeErrCh <- nil
+	}()
+
+	// 1. Mid-upload: briefly pause server reader and un-blackhole direct UDP so
+	// background upgrade executes a live SwapTransportIf while the upload
+	// saturates the resume window.
+	select {
+	case <-swapReady:
+	case res := <-recvCh:
+		t.Fatalf("server reader ended before swap point (read=%d err=%v)", res.n, res.err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("timed out reaching swap point during bulk upload")
+	}
+	beforeUpgradeIdx := sim.RouteCount()
+	sim.BlackholeDirect(false)
+	// Hold server reader paused briefly to exercise receiver backpressure right
+	// across the live upgrade, then resume reading while upgrade completes.
+	time.Sleep(150 * time.Millisecond)
+	close(swapDone)
+
+	if rt, ok := sim.WaitForRoute(15*time.Second, beforeUpgradeIdx, "direct", "direct-wan"); !ok {
+		t.Fatalf("did not live-upgrade to direct during bulk upload; routes=%v", sim.RouteHistory())
+	} else {
+		t.Logf("live upgraded during bulk upload -> %+v", rt)
+	}
+
+	// 2. Mid-upload on direct QUIC (16 MiB stream window): force a direct
+	// transport drop + reconnect back to relay.
+	select {
+	case <-dropReady:
+	case res := <-recvCh:
+		t.Fatalf("server reader ended before drop point (read=%d err=%v)", res.n, res.err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("timed out reaching drop point during bulk upload")
+	}
+	beforeDropIdx := sim.RouteCount()
+	sim.BlackholeDirect(true)
+	sim.TriggerProbe()
+	time.Sleep(150 * time.Millisecond)
+	close(dropDone)
+
+	if rt, ok := sim.WaitForRoute(15*time.Second, beforeDropIdx, "relay"); !ok {
+		t.Fatalf("did not fail over to relay after forced drop during bulk upload; routes=%v", sim.RouteHistory())
+	} else {
+		t.Logf("failed over after forced drop during bulk upload -> %+v", rt)
+	}
+
+	// Wait for full 20 MiB upload to finish and verify 100% byte-exact SHA-256.
+	if werr := <-writeErrCh; werr != nil {
+		t.Fatalf("bulk upload write failed: %v (routes=%v)", werr, sim.RouteHistory())
+	}
+	res := <-recvCh
+	if res.err != nil {
+		t.Fatalf("bulk upload server read failed after %d/%d bytes: %v (routes=%v)", res.n, totalBytes, res.err, sim.RouteHistory())
+	}
+	if res.n != totalBytes {
+		t.Fatalf("server received %d bytes, want %d", res.n, totalBytes)
+	}
+	if !bytes.Equal(res.sum, wantHash.Sum(nil)) {
+		t.Fatal("20 MiB e2e bulk upload SHA-256 mismatch")
+	}
+	if n := sim.targetLn.ResumeSessionCount(); n != 1 {
+		t.Fatalf("ResumeSessionCount = %d, want 1", n)
+	}
 }

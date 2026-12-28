@@ -16,16 +16,18 @@
 // can peek the first 8 bytes of an incoming stream and hand it here without a
 // relay change.
 //
-// The design follows EternalTerminal's dual-buffer model: a per-direction
-// bounded replay buffer, trimmed to MaxBackup while the transport is up and
-// frozen (growing to DisconnectBuf, then blocking the writer) while it is down.
-// There are no steady-state acknowledgement frames: on a reconnect each side
-// learns the peer's consumed offset from the reattach handshake and replays from
-// there. Session authentication on reattach is a 1-RTT HMAC-SHA256 bound to a
-// client-monotonic epoch and peer_recv_off, so the 32-byte session secret never
-// crosses the wire on reattach (the relay forwards the bytes). A client may
-// optionally send one leading PING frame before OPEN or REATTACH to probe
-// end-to-end RTT without disturbing any live session.
+// The design follows EternalTerminal's dual-buffer model with consumer
+// acknowledgements and in-flight backpressure: each side retains every byte
+// not yet acknowledged by the peer's recvOffset (via coalesced frameAck frames
+// or the reattach handshake) and bounds unacknowledged in-flight bytes to
+// MaxBackup (and total buffered bytes to DisconnectBuf when detached). This
+// keeps s.out.start <= peer.recvOffset as a hard protocol invariant even over
+// transports with 4-16+ MiB stream windows. Session authentication on reattach
+// is a 1-RTT HMAC-SHA256 bound to a client-monotonic epoch and peer_recv_off,
+// so the 32-byte session secret never crosses the wire on reattach (the relay
+// forwards the bytes). A client may optionally send one leading PING frame
+// before OPEN or REATTACH to probe end-to-end RTT without disturbing any live
+// session.
 package resume
 
 import (
@@ -47,6 +49,15 @@ const (
 	SecretLen = 32
 	// HMACLen is the length of an HMAC-SHA256 tag.
 	HMACLen = sha256.Size
+	// openPayloadLen is the exact byte length of a frameOpen payload:
+	// sid (16) || secret (32) || max_inflight (4).
+	openPayloadLen = SidLen + SecretLen + 4
+	// okPayloadLen is the exact byte length of a frameOK payload:
+	// recv_off (8) || max_inflight (4).
+	okPayloadLen = 8 + 4
+	// ackPayloadLen is the exact byte length of a frameAck payload:
+	// recv_off (8).
+	ackPayloadLen = 8
 	// reattachPayloadLen is the exact byte length of a frameReattach payload:
 	// sid (16) || epoch (8) || peer_recv_off (8) || mac (32).
 	reattachPayloadLen = SidLen + 8 + 8 + HMACLen
@@ -56,7 +67,7 @@ const (
 )
 
 // Version is the wire-protocol version. It follows the 8-byte magic.
-const Version byte = 2
+const Version byte = 3
 
 // Magic is the 8-byte prefix every resume stream starts with. It is chosen so a
 // node can 8-byte peek an incoming stream and distinguish a resume stream from a
@@ -70,14 +81,15 @@ const magicLen = 9
 // Frame types. The first byte of every frame is one of these; the next four are
 // a big-endian length, then the payload.
 const (
-	frameOpen     byte = 1 // client -> server: sid || secret                        (open a session)
-	frameReattach byte = 2 // client -> server: sid || epoch || peer_recv_off || mac (resume a session)
-	frameOK       byte = 5 // server -> client: recv_off                             (accepted)
-	frameInvalid  byte = 6 // server -> client: 1-byte reason                        (rejected)
-	frameData     byte = 7 // either: opaque payload bytes
-	framePing     byte = 8 // either: liveness / pre-handshake RTT probe
-	framePong     byte = 9 // either: liveness / pre-handshake RTT reply
-	frameClose    byte = 10
+	frameOpen     byte = 1  // client -> server: sid || secret || max_inflight        (open a session)
+	frameReattach byte = 2  // client -> server: sid || epoch || peer_recv_off || mac (resume a session)
+	frameOK       byte = 5  // server -> client: recv_off || max_inflight             (accepted)
+	frameInvalid  byte = 6  // server -> client: 1-byte reason                        (rejected)
+	frameData     byte = 7  // either: opaque payload bytes
+	framePing     byte = 8  // either: liveness / pre-handshake RTT probe
+	framePong     byte = 9  // either: liveness / pre-handshake RTT reply
+	frameClose    byte = 10 // either: graceful session close
+	frameAck      byte = 11 // either: recv_off (8-byte big-endian monotonic consumer ack)
 )
 
 // Rejection reasons carried in a frameInvalid payload.
@@ -226,10 +238,33 @@ func readFrame(r io.Reader) (typ byte, payload []byte, err error) {
 	return typ, payload, nil
 }
 
-const reattachMACDomain = "tunnres-reattach-v2"
+const reattachMACDomain = "tunnres-reattach-v3"
+
+// encodeOpenPayload encodes a frameOpen payload: sid || secret || max_inflight.
+func encodeOpenPayload(sid SID, secret []byte, maxInflight int) []byte {
+	pl := make([]byte, openPayloadLen)
+	copy(pl[:SidLen], sid[:])
+	copy(pl[SidLen:SidLen+SecretLen], secret)
+	if maxInflight < 0 {
+		maxInflight = 0
+	}
+	binary.BigEndian.PutUint32(pl[SidLen+SecretLen:], uint32(maxInflight))
+	return pl
+}
+
+// encodeOKPayload encodes a frameOK payload: recv_off || max_inflight.
+func encodeOKPayload(recvOff uint64, maxInflight int) [okPayloadLen]byte {
+	var pl [okPayloadLen]byte
+	binary.BigEndian.PutUint64(pl[:8], recvOff)
+	if maxInflight < 0 {
+		maxInflight = 0
+	}
+	binary.BigEndian.PutUint32(pl[8:], uint32(maxInflight))
+	return pl
+}
 
 // reattachMAC computes the 1-RTT reattach authenticator:
-// HMAC-SHA256(secret, "tunnres-reattach-v2" || sid || epoch || peer_recv_off).
+// HMAC-SHA256(secret, "tunnres-reattach-v3" || sid || epoch || peer_recv_off).
 // The secret is never sent on the wire on reattach; epoch is strictly monotonic
 // per session to prevent replay.
 func reattachMAC(secret, sid []byte, epoch, peerRecv uint64) []byte {
