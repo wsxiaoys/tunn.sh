@@ -184,22 +184,41 @@ func TestDirectLANTokenRoomScopeAndPublicRejection(t *testing.T) {
 	// 4. Probe with LAN token is answered with Pong. Use a fresh UDP socket so
 	// stray packets from the rejected/closed QUIC handshakes above cannot race
 	// the read, and skip any expected prflx spray Ping that handleProbe fires
-	// concurrently with the Pong.
+	// concurrently with the Pong. Re-send the Ping on a short cadence because
+	// Listener.Start launches readNonQUIC asynchronously and quic-go drops
+	// non-QUIC datagrams arriving before ReadNonQUICPacket arms its queue.
 	probePC, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer probePC.Close()
-	if err := probePC.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := probePC.WriteTo(link.EncodePunchProbe(link.PunchKindPing, lanTok), addr); err != nil {
-		t.Fatal(err)
-	}
+	pingPkt := link.EncodePunchProbe(link.PunchKindPing, lanTok)
 	buf := make([]byte, 256)
+	deadline := time.Now().Add(5 * time.Second)
+	sendPing := true
 	for {
+		if !time.Now().Before(deadline) {
+			t.Fatal("expected Pong for LAN token probe: timed out")
+		}
+		if sendPing {
+			if _, err := probePC.WriteTo(pingPkt, addr); err != nil {
+				t.Fatal(err)
+			}
+			sendPing = false
+		}
+		readDeadline := time.Now().Add(100 * time.Millisecond)
+		if readDeadline.After(deadline) {
+			readDeadline = deadline
+		}
+		if err := probePC.SetReadDeadline(readDeadline); err != nil {
+			t.Fatal(err)
+		}
 		n, _, err := probePC.ReadFrom(buf)
 		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				sendPing = true
+				continue
+			}
 			t.Fatalf("expected Pong for LAN token probe: %v", err)
 		}
 		pkt := buf[:n]

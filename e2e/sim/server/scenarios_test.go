@@ -252,7 +252,19 @@ func TestServerSimPeerRelayDropAndFailover(t *testing.T) {
 	opts.targetNAT = natlab.Symmetric
 	opts.directCandidates = false
 	opts.disableRelayFirst = true
-	opts.peerRelayLatency = 5 * time.Millisecond
+	// Under -race + parallel CPU load, the default 250ms peerRelayWindow can
+	// expire before StreamRelay signaling + Geneve bind + QUIC 1-RTT finishes,
+	// letting loopback central relay (~0.5ms RTT) win the initial race. Once on
+	// loopback relay, pathscore.ShouldSwitch (TierBonusPeerRelay=-40ms,
+	// HysteresisMinGain=25ms) rejects peer-relay candidates slower than
+	// curRTT+15ms (~15.5ms) and puts them in rejected-relay cooldown — and a 5ms
+	// per-hop peerRelayLatency yields >=20ms 4-hop RTT. Use peerRelayWindow=3s
+	// so the initial peer-relay dial wins cleanly (matching other peer-relay
+	// serversim tests), and peerRelayLatency=2ms (8ms 4-hop base RTT) with
+	// upgradeWindow=2s so upgrades stay viable even if fallback occurs.
+	opts.peerRelayLatency = 2 * time.Millisecond
+	opts.peerRelayWindow = 3 * time.Second
+	opts.upgradeWindow = 2 * time.Second
 	opts.numPeerRelays = 2
 	sim := newServerSim(t, opts)
 
