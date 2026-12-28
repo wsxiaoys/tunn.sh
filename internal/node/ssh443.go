@@ -45,19 +45,30 @@ func ssh443URL(cfg Config) string {
 	return "wss://" + host + ":443"
 }
 
+func ssh443Exe() string {
+	exe, err := os.Executable()
+	if err != nil || exe == "" {
+		if runtime.GOOS == "windows" {
+			return "tunn.exe"
+		}
+		return "tunn"
+	}
+	return exe
+}
+
 // ssh443ProxyCommand builds the ProxyCommand that tunnels this node's ssh
 // over :443, reusing the running binary's own bridge subcommand and the SSH
 // identity ssh itself would present.
 func ssh443ProxyCommand(cfg Config) string {
-	exe, err := os.Executable()
-	if err != nil || exe == "" {
-		if runtime.GOOS == "windows" {
-			exe = "tunn.exe"
-		} else {
-			exe = "tunn"
-		}
-	}
-	return ssh443.ProxyCommand(exe, ssh443URL(cfg), ssh443Identities(cfg))
+	return ssh443.ProxyCommand(ssh443Exe(), ssh443URL(cfg), ssh443Identities(cfg))
+}
+
+// ssh443AutoProxyCommand builds the Happy Eyeballs ProxyCommand for auto mode,
+// racing direct TCP (resolved by OpenSSH via %h and %p so ~/.ssh/config
+// HostName/Port overrides are honored) with a 250ms head start against the
+// :443 WebSocket fallback via `tunn _ssh443 --tcp-host %h --tcp-port %p`.
+func ssh443AutoProxyCommand(cfg Config) string {
+	return ssh443.ProxyCommandAuto(ssh443Exe(), "%h", "%p", ssh443URL(cfg), ssh443Identities(cfg))
 }
 
 // ssh443Identities is the SSH identity the :443 bridge should present: any -i

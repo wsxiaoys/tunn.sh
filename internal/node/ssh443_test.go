@@ -527,3 +527,153 @@ func TestNodeSSH443ModePrefs(t *testing.T) {
 		t.Fatalf("ssh_443=true, env=auto = %q, want auto", got)
 	}
 }
+
+// TestSSHArgsConnectTimeoutAndAutoHappyEyeballs verifies:
+//  1. sshArgs always passes -o ConnectTimeout=5 as a hard ceiling.
+//  2. In auto mode (fallback=false) for a :443-eligible relay, sshArgs routes
+//     through the Happy Eyeballs helper (`_ssh443 --tcp <host:port> ... <url>`).
+//  3. With fallback=true (forced or remembered :443), sshArgs uses direct
+//     `:443` (`_ssh443` without `--tcp`).
+//  4. In off mode or for custom non-22 relays without TUNN_SSH_443_URL,
+//     sshArgs uses ProxyCommand=none.
+func TestSSHArgsConnectTimeoutAndAutoHappyEyeballs(t *testing.T) {
+	t.Setenv(ssh443URLEnv, "")
+	cfg := Config{Server: "tunn.sh", SSH: []string{"ssh", "-i", "/keys/node"}}
+
+	// auto mode, fallback=false -> Happy Eyeballs (--tcp tunn.sh:22) + ConnectTimeout=5.
+	t.Setenv(ssh443Env, "auto")
+	autoArgs := sshArgs(cfg, false)
+	if !slices.Contains(autoArgs, "ConnectTimeout=5") {
+		t.Fatalf("auto sshArgs missing ConnectTimeout=5: %v", autoArgs)
+	}
+	i := slices.IndexFunc(autoArgs, func(s string) bool { return strings.HasPrefix(s, "ProxyCommand=") })
+	if i < 0 {
+		t.Fatalf("auto sshArgs missing ProxyCommand: %v", autoArgs)
+	}
+	pc := strings.TrimPrefix(autoArgs[i], "ProxyCommand=")
+	if !strings.Contains(pc, "_ssh443") || !strings.Contains(pc, "--tcp-host") || !strings.Contains(pc, "%h") ||
+		!strings.Contains(pc, "--tcp-port") || !strings.Contains(pc, "%p") ||
+		!strings.Contains(pc, "-i /keys/node") || !strings.Contains(pc, "wss://tunn.sh:443") {
+		t.Fatalf("auto ProxyCommand = %q, want _ssh443 --tcp-host %%h --tcp-port %%p -i /keys/node wss://tunn.sh:443", pc)
+	}
+
+	// auto mode, fallback=true -> pure :443 (no --tcp) + ConnectTimeout=5.
+	fbArgs := sshArgs(cfg, true)
+	if !slices.Contains(fbArgs, "ConnectTimeout=5") {
+		t.Fatalf("fallback sshArgs missing ConnectTimeout=5: %v", fbArgs)
+	}
+	i = slices.IndexFunc(fbArgs, func(s string) bool { return strings.HasPrefix(s, "ProxyCommand=") })
+	if i < 0 {
+		t.Fatalf("fallback sshArgs missing ProxyCommand: %v", fbArgs)
+	}
+	fbPC := strings.TrimPrefix(fbArgs[i], "ProxyCommand=")
+	if strings.Contains(fbPC, "--tcp-host") {
+		t.Fatalf("fallback ProxyCommand must not include --tcp: %q", fbPC)
+	}
+
+	// off mode -> ProxyCommand=none + ConnectTimeout=5.
+	t.Setenv(ssh443Env, "off")
+	offArgs := sshArgs(cfg, false)
+	if !slices.Contains(offArgs, "ConnectTimeout=5") || !slices.Contains(offArgs, "ProxyCommand=none") {
+		t.Fatalf("off sshArgs = %v, want ConnectTimeout=5 and ProxyCommand=none", offArgs)
+	}
+
+	// Custom non-22 relay in auto mode without TUNN_SSH_443_URL -> ProxyCommand=none.
+	t.Setenv(ssh443Env, "auto")
+	customArgs := sshArgs(Config{Server: "127.0.0.1:2222", SSH: []string{"ssh"}}, false)
+	if !slices.Contains(customArgs, "ConnectTimeout=5") || !slices.Contains(customArgs, "ProxyCommand=none") {
+		t.Fatalf("custom relay sshArgs = %v, want ConnectTimeout=5 and ProxyCommand=none", customArgs)
+	}
+}
+
+// TestRunPreserves443AcrossNonRoamReconnect verifies that once a node has
+// connected over :443 in auto mode (either via direct fallback or via Happy
+// Eyeballs recording lastConnectedFallback=true), non-roam reconnects (e.g.
+// edge deploy or transient drop without a netmon event) stay on :443 instead
+// of regressing to :22 probes, while a genuine netmon change re-arms :22.
+func TestRunPreserves443AcrossNonRoamReconnect(t *testing.T) {
+	t.Parallel()
+
+	t.Run("fallback_preserved_until_netmon_change", func(t *testing.T) {
+		t.Parallel()
+		fw := &netmonFake{}
+		log := &lockedBuf{}
+
+		var (
+			mu         sync.Mutex
+			calls      []bool
+			attempt    int
+			thirdDone  = make(chan struct{})
+			fourthDone = make(chan struct{})
+			reprobed22 = make(chan struct{})
+		)
+		cfg := retryConfig(t, log, &nodeHooks{
+			initialBackoff:  5 * time.Millisecond,
+			subscribeNetmon: fw.subscribe,
+			ssh443Mode:      func() string { return "auto" },
+			connectOnce: func(ctx context.Context, _ Config, srv *innerServer, _ *listener.Listener, connected *bool, fallback bool) error {
+				mu.Lock()
+				attempt++
+				n := attempt
+				calls = append(calls, fallback)
+				mu.Unlock()
+				switch n {
+				case 1:
+					// Initial Happy Eyeballs attempt connects over :443.
+					srv.lastConnectedFallback.Store(true)
+					*connected = true
+					// Non-roam disconnect (e.g. edge deploy).
+					return errors.New("eof: edge restart")
+				case 2:
+					// First non-roam reconnect fails while edge is still restarting.
+					return errors.New("edge still restarting")
+				case 3:
+					// Second non-roam reconnect succeeds on :443, then drops on netmon.
+					*connected = true
+					close(thirdDone)
+					return errTunnelNetChanged
+				case 4:
+					// After genuine netmon teardown, must re-arm :22 probing (fallback=false).
+					*connected = true
+					close(fourthDone)
+					close(reprobed22)
+					<-ctx.Done()
+					return ctx.Err()
+				default:
+					<-ctx.Done()
+					return ctx.Err()
+				}
+			},
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- Run(ctx, cfg) }()
+
+		select {
+		case <-reprobed22:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for reconnect sequence; log:\n%s", log.String())
+		}
+		<-thirdDone
+		<-fourthDone
+
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("Run returned %v, want nil", err)
+		}
+
+		mu.Lock()
+		gotCalls := append([]bool(nil), calls...)
+		mu.Unlock()
+		// Attempt 1: auto (false, won on :443)
+		// Attempt 2: non-roam reconnect preserves :443 (true)
+		// Attempt 3: second non-roam retry still preserves :443 (true)
+		// Attempt 4: genuine netmon roam re-arms :22 probing (false)
+		wantCalls := []bool{false, true, true, false}
+		if !slices.Equal(gotCalls, wantCalls) {
+			t.Fatalf("fallback flags per attempt = %v, want %v", gotCalls, wantCalls)
+		}
+	})
+}

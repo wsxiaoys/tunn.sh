@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"strings"
@@ -1133,4 +1134,311 @@ func TestDialerReportsRelayHostAndExternalRelayCandidateBypassIPs(t *testing.T) 
 	if gotLiteral != literalRelayIP {
 		t.Fatalf("literal cfg.Relay OnBypassIP = %v, want %v", gotLiteral, literalRelayIP)
 	}
+}
+
+// startSelectiveChannelSSHClient creates a real SSH client/server pair where
+// direct-tcpip requests to port 80 are accepted (echoing writes back), port
+// 9999 is explicitly rejected with ssh.ConnectionFailed (*ssh.OpenChannelError),
+// and port 8080 stalls until the server closes (for caller-cancel testing).
+func startSelectiveChannelSSHClient(t *testing.T) (*ssh.Client, func()) {
+	t.Helper()
+	hostSigner, _ := testSignerAndHostKey(t)
+	clientSigner, _ := testSignerAndHostKey(t)
+
+	srvCfg := &ssh.ServerConfig{
+		PublicKeyCallback: func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) {
+			return &ssh.Permissions{}, nil
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		defer ln.Close()
+		sConn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer sConn.Close()
+		sc, chans, reqs, err := ssh.NewServerConn(sConn, srvCfg)
+		if err != nil {
+			return
+		}
+		go ssh.DiscardRequests(reqs)
+		for nc := range chans {
+			if nc.ChannelType() != "direct-tcpip" {
+				_ = nc.Reject(ssh.UnknownChannelType, "unsupported")
+				continue
+			}
+			var req struct {
+				Host       string
+				Port       uint32
+				OriginAddr string
+				OriginPort uint32
+			}
+			if err := ssh.Unmarshal(nc.ExtraData(), &req); err != nil {
+				_ = nc.Reject(ssh.Prohibited, "bad payload")
+				continue
+			}
+			switch req.Port {
+			case 80:
+				ch, chReqs, err := nc.Accept()
+				if err != nil {
+					continue
+				}
+				go ssh.DiscardRequests(chReqs)
+				go func() {
+					defer ch.Close()
+					_, _ = io.Copy(ch, ch)
+				}()
+			case 9999:
+				_ = nc.Reject(ssh.ConnectionFailed, "connection refused")
+			case 8080:
+				// Intentionally leave pending so caller ctx cancellation fires.
+			default:
+				_ = nc.Reject(ssh.ConnectionFailed, "refused")
+			}
+		}
+		_ = sc.Wait()
+	}()
+
+	cConn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		_ = ln.Close()
+		<-srvDone
+		t.Fatalf("net.Dial: %v", err)
+	}
+	cliCfg := &ssh.ClientConfig{
+		User:            "tunn",
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(clientSigner)},
+		HostKeyCallback: ssh.FixedHostKey(hostSigner.PublicKey()),
+	}
+	sc, chans, reqs, err := ssh.NewClientConn(cConn, "laptop.tunn", cliCfg)
+	if err != nil {
+		_ = cConn.Close()
+		_ = ln.Close()
+		<-srvDone
+		t.Fatalf("NewClientConn: %v", err)
+	}
+	cl := ssh.NewClient(sc, chans, reqs)
+	cleanup := func() {
+		_ = cl.Close()
+		_ = cConn.Close()
+		_ = ln.Close()
+		<-srvDone
+	}
+	return cl, cleanup
+}
+
+// TestNodePoolChannelRefusalAndCallerCancelKeepClientAlive verifies that
+// receiving *ssh.OpenChannelError (ssh.ConnectionFailed) or caller
+// context.Canceled during DialNode does not drop/close the pooled *ssh.Client
+// or disturb sibling open streams, whereas a dead-transport error (io.EOF)
+// drops the stale client and retries once on a fresh dial.
+func TestNodePoolChannelRefusalAndCallerCancelKeepClientAlive(t *testing.T) {
+	_, hk := testSignerAndHostKey(t)
+	cl1, cleanup1 := startSelectiveChannelSSHClient(t)
+	t.Cleanup(cleanup1)
+	cl2, cleanup2 := startSelectiveChannelSSHClient(t)
+	t.Cleanup(cleanup2)
+
+	var dialCalls atomic.Int32
+	var released1 atomic.Bool
+	d := funcDialer(func(_ context.Context, _ string, _ ssh.PublicKey) (*ssh.Client, func(), error) {
+		if dialCalls.Add(1) == 1 {
+			return cl1, func() { released1.Store(true) }, nil
+		}
+		return cl2, func() {}, nil
+	})
+
+	pool := NewNodePool(NodePoolConfig{
+		Dialer:      d,
+		DialTimeout: func() time.Duration { return 5 * time.Second },
+	})
+	pool.UpdateNodes([]NodeEntry{{Name: "laptop", HostKey: hk}})
+
+	// 1. Open a live sibling stream on port 80 and verify round-trip.
+	sibling, err := pool.DialNode(context.Background(), "laptop", "80")
+	if err != nil {
+		t.Fatalf("initial DialNode(80): %v", err)
+	}
+	defer sibling.Close()
+
+	checkSibling := func(label string) {
+		t.Helper()
+		payload := []byte("ping-" + label)
+		if _, err := sibling.Write(payload); err != nil {
+			t.Fatalf("sibling Write after %s: %v", label, err)
+		}
+		buf := make([]byte, len(payload))
+		if _, err := io.ReadFull(sibling, buf); err != nil {
+			t.Fatalf("sibling Read after %s: %v", label, err)
+		}
+		if string(buf) != string(payload) {
+			t.Fatalf("sibling echo after %s = %q, want %q", label, buf, payload)
+		}
+	}
+	checkSibling("open")
+
+	// 2. Remote channel refusal (*ssh.OpenChannelError / ssh.ConnectionFailed)
+	// must return NodeErrChannel without dropping cl1 or breaking sibling.
+	_, err = pool.DialNode(context.Background(), "laptop", "9999")
+	var ne *NodeError
+	if !errors.As(err, &ne) || ne.Kind != NodeErrChannel {
+		t.Fatalf("DialNode(9999) err = %v, want *NodeError{Kind: NodeErrChannel}", err)
+	}
+	var openErr *ssh.OpenChannelError
+	if !errors.As(err, &openErr) || openErr.Reason != ssh.ConnectionFailed {
+		t.Fatalf("DialNode(9999) err = %v, want wrapped *ssh.OpenChannelError(ConnectionFailed)", err)
+	}
+	if released1.Load() {
+		t.Fatal("*ssh.OpenChannelError dropped the healthy pooled *ssh.Client")
+	}
+	if got := dialCalls.Load(); got != 1 {
+		t.Fatalf("dialCalls = %d after channel refusal, want 1", got)
+	}
+	checkSibling("channel-refusal")
+
+	// 3. Caller context cancellation mid-flight during channel open must return
+	// NodeErrChannel without dropping cl1 or breaking sibling.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := pool.DialNode(cancelCtx, "laptop", "8080")
+		errCh <- err
+	}()
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.As(err, &ne) || ne.Kind != NodeErrChannel {
+			t.Fatalf("DialNode(cancelled) err = %v, want *NodeError{Kind: NodeErrChannel}", err)
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("DialNode(cancelled) err = %v, want wrapped context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("DialNode did not unblock promptly after caller cancel")
+	}
+	if released1.Load() {
+		t.Fatal("caller context.Canceled dropped the healthy pooled *ssh.Client")
+	}
+	if got := dialCalls.Load(); got != 1 {
+		t.Fatalf("dialCalls = %d after caller cancel, want 1", got)
+	}
+	checkSibling("caller-cancel")
+
+	// 4. Dead SSH transport (cl1 closed externally -> io.EOF / net.ErrClosed
+	// while caller ctx is live) must drop cl1 and retry once on cl2.
+	_ = cl1.Close()
+	conn2, err := pool.DialNode(context.Background(), "laptop", "80")
+	if err != nil {
+		t.Fatalf("DialNode(80) after dead transport: %v", err)
+	}
+	_ = conn2.Close()
+	if !released1.Load() {
+		t.Fatal("dead SSH transport did not drop and release cl1")
+	}
+	if got := dialCalls.Load(); got != 2 {
+		t.Fatalf("dialCalls = %d after dead transport retry, want 2", got)
+	}
+}
+
+// TestNodePoolSingleflightCallerCancelDoesNotAbortWaiter verifies that when
+// caller 1 initiates a singleflight node dial and cancels its context while the
+// dial is in flight, the shared dial continues for concurrent caller 2.
+func TestNodePoolSingleflightCallerCancelDoesNotAbortWaiter(t *testing.T) {
+	_, hk := testSignerAndHostKey(t)
+	cl, cleanup := startSelectiveChannelSSHClient(t)
+	t.Cleanup(cleanup)
+
+	synctest.Test(t, func(t *testing.T) {
+
+		var dialCalls atomic.Int32
+		var dialCtxErr atomic.Value
+		started := make(chan struct{})
+		proceed := make(chan struct{})
+
+		d := funcDialer(func(ctx context.Context, _ string, _ ssh.PublicKey) (*ssh.Client, func(), error) {
+			dialCalls.Add(1)
+			close(started)
+			select {
+			case <-proceed:
+				return cl, func() {}, nil
+			case <-ctx.Done():
+				dialCtxErr.Store(ctx.Err())
+				return nil, nil, ctx.Err()
+			}
+		})
+
+		pool := NewNodePool(NodePoolConfig{
+			Dialer:      d,
+			DialTimeout: func() time.Duration { return 15 * time.Second },
+			DialChannel: func(_ context.Context, _ *ssh.Client, _ string, _ time.Duration) (net.Conn, error) {
+				c1, c2 := net.Pipe()
+				_ = c2.Close()
+				return c1, nil
+			},
+		})
+		pool.UpdateNodes([]NodeEntry{{Name: "laptop", HostKey: hk}})
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		err1 := make(chan error, 1)
+		go func() {
+			_, err := pool.DialNode(ctx1, "laptop", "80")
+			err1 <- err
+		}()
+
+		<-started
+
+		// Launch caller 2 which coalesces onto caller 1's in-flight dial.
+		conn2Ch := make(chan net.Conn, 1)
+		err2 := make(chan error, 1)
+		go func() {
+			c, err := pool.DialNode(context.Background(), "laptop", "80")
+			conn2Ch <- c
+			err2 <- err
+		}()
+		synctest.Wait()
+
+		// Cancel caller 1: caller 1 must return context.Canceled immediately,
+		// while the shared dial stays alive for caller 2.
+		cancel1()
+		select {
+		case err := <-err1:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("caller 1 err = %v, want context.Canceled", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("caller 1 did not return promptly on cancel")
+		}
+
+		synctest.Wait()
+		if errVal := dialCtxErr.Load(); errVal != nil {
+			t.Fatalf("shared dial context was aborted by caller 1 cancel: %v", errVal)
+		}
+
+		// Let the shared dial complete; caller 2 must succeed without a second dial.
+		close(proceed)
+		select {
+		case err := <-err2:
+			if err != nil {
+				t.Fatalf("caller 2 err = %v, want nil", err)
+			}
+			if c := <-conn2Ch; c != nil {
+				_ = c.Close()
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("caller 2 did not complete after shared dial succeeded")
+		}
+		if got := dialCalls.Load(); got != 1 {
+			t.Fatalf("dialCalls = %d, want 1", got)
+		}
+	})
 }

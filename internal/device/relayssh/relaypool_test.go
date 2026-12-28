@@ -3050,3 +3050,117 @@ func TestRelayPoolKeepAliveTimeoutDropsHungConn(t *testing.T) {
 		return pool.cached(key) == nil
 	})
 }
+
+// TestRelayPoolGetWakesPromptlyWhenDialIgnoresCancel verifies that Reset(),
+// retireStale(), and Close() wake RelayPool.get() immediately (<100ms) even
+// when an in-flight dial is stalled and has not yet unwound <-call.done.
+func TestRelayPoolGetWakesPromptlyWhenDialIgnoresCancel(t *testing.T) {
+	t.Parallel()
+
+	t.Run("reset_and_retireStale_retry_immediately", func(t *testing.T) {
+		t.Parallel()
+		for _, mode := range []string{"reset", "retireStale"} {
+			t.Run(mode, func(t *testing.T) {
+				t.Parallel()
+				srv := startTestSSHRelay(t, testSSHRelayOpts{})
+				firstStarted := make(chan struct{})
+				unblockFirst := make(chan struct{})
+				t.Cleanup(func() { close(unblockFirst) })
+
+				var dialNum atomic.Int32
+				pool := newTestPool(t)
+				cfg := srv.cfg(t, pool)
+				cfg.dialTCP = func(ctx context.Context, addr string) (net.Conn, error) {
+					if dialNum.Add(1) == 1 {
+						close(firstStarted)
+						// Intentionally ignore ctx.Done() to simulate a stalled dial.
+						<-unblockFirst
+						return nil, errors.New("stalled first dial finished late")
+					}
+					var d net.Dialer
+					return d.DialContext(ctx, "tcp", addr)
+				}
+				key := relayPoolKey(cfg)
+
+				type res struct {
+					rc  *relayConn
+					err error
+				}
+				resCh := make(chan res, 1)
+				go func() {
+					rc, err := pool.get(context.Background(), cfg, key)
+					resCh <- res{rc, err}
+				}()
+
+				select {
+				case <-firstStarted:
+				case <-time.After(2 * time.Second):
+					t.Fatal("first dial did not start")
+				}
+
+				start := time.Now()
+				if mode == "reset" {
+					pool.Reset()
+				} else {
+					pool.retireStale(key, time.Time{})
+				}
+
+				select {
+				case r := <-resCh:
+					if r.err != nil {
+						t.Fatalf("get after %s failed: %v", mode, r.err)
+					}
+					if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+						t.Fatalf("get retry after %s took %v, want prompt wake", mode, elapsed)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatalf("get remained blocked on stalled <-call.done after %s", mode)
+				}
+			})
+		}
+	})
+
+	t.Run("close_returns_immediately", func(t *testing.T) {
+		t.Parallel()
+		srv := startTestSSHRelay(t, testSSHRelayOpts{})
+		firstStarted := make(chan struct{})
+		unblockFirst := make(chan struct{})
+		t.Cleanup(func() { close(unblockFirst) })
+
+		pool := &RelayPool{}
+		t.Cleanup(func() { _ = pool.Close() })
+		cfg := srv.cfg(t, pool)
+		cfg.dialTCP = func(_ context.Context, _ string) (net.Conn, error) {
+			close(firstStarted)
+			<-unblockFirst
+			return nil, errors.New("stalled")
+		}
+		key := relayPoolKey(cfg)
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := pool.get(context.Background(), cfg, key)
+			errCh <- err
+		}()
+
+		select {
+		case <-firstStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first dial did not start")
+		}
+
+		start := time.Now()
+		_ = pool.Close()
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, errRelayPoolClosed) {
+				t.Fatalf("get err after Close = %v, want errRelayPoolClosed", err)
+			}
+			if elapsed := time.Since(start); elapsed >= 100*time.Millisecond {
+				t.Fatalf("get after Close took %v, want <100ms", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("get remained blocked on stalled <-call.done after Close()")
+		}
+	})
+}

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 )
@@ -293,5 +294,93 @@ func TestConnRejectsOversizedFragmentedMessage(t *testing.T) {
 	_, err := c.Read(buf)
 	if err == nil {
 		t.Fatal("Read on oversized fragmented message returned nil, want error")
+	}
+}
+
+// blockingWriteConn wraps a net.Conn and blocks Write until Close is called,
+// signaling enteredWrite as soon as Write is in progress (modeling a half-open
+// :443 socket with a full OS TCP send buffer).
+type blockingWriteConn struct {
+	net.Conn
+	enteredWrite chan struct{}
+	closed       chan struct{}
+	enterOnce    sync.Once
+	closeOnce    sync.Once
+}
+
+func (b *blockingWriteConn) Write(p []byte) (int, error) {
+	b.enterOnce.Do(func() { close(b.enteredWrite) })
+	<-b.closed
+	return 0, net.ErrClosed
+}
+
+func (b *blockingWriteConn) Close() error {
+	b.closeOnce.Do(func() { close(b.closed) })
+	return b.Conn.Close()
+}
+
+// TestConnCloseUnblocksBlockedWritePromptly verifies that Conn.Close() does not
+// deadlock behind a goroutine stuck inside Write() on an un-drained conn,
+// returns in <100ms, and immediately unblocks the stalled writer.
+func TestConnCloseUnblocksBlockedWritePromptly(t *testing.T) {
+	orig := pingIdleInterval
+	pingIdleInterval = 0
+	t.Cleanup(func() { pingIdleInterval = orig })
+
+	server, client := net.Pipe()
+	defer server.Close()
+
+	bw := &blockingWriteConn{
+		Conn:         client,
+		enteredWrite: make(chan struct{}),
+		closed:       make(chan struct{}),
+	}
+	c := newConn(bw, bufio.NewReader(bw))
+
+	writeErr := make(chan error, 1)
+	go func() {
+		_, err := c.Write([]byte("stuck payload"))
+		writeErr <- err
+	}()
+
+	select {
+	case <-bw.enteredWrite:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Write did not reach underlying conn")
+	}
+
+	start := time.Now()
+	_ = c.Close()
+	closeElapsed := time.Since(start)
+	if closeElapsed >= 100*time.Millisecond {
+		t.Fatalf("Close() blocked for %v while Write() was stuck, want <100ms", closeElapsed)
+	}
+
+	select {
+	case err := <-writeErr:
+		if err == nil {
+			t.Fatal("blocked Write() returned nil after Close(), want error")
+		}
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("blocked Write() did not unblock within 100ms after Close()")
+	}
+}
+
+// TestConnCloseUnDrainedPipeBounded verifies that even when writeMu is
+// uncontended on an un-drained net.Pipe(), the best-effort Close frame is
+// bounded by closeWriteDeadline and Close() still returns in <100ms.
+func TestConnCloseUnDrainedPipeBounded(t *testing.T) {
+	orig := pingIdleInterval
+	pingIdleInterval = 0
+	t.Cleanup(func() { pingIdleInterval = orig })
+
+	server, client := net.Pipe()
+	defer server.Close()
+	c := newConn(client, bufio.NewReader(client))
+
+	start := time.Now()
+	_ = c.Close()
+	if elapsed := time.Since(start); elapsed >= 100*time.Millisecond {
+		t.Fatalf("Close() on un-drained pipe took %v, want <100ms", elapsed)
 	}
 }

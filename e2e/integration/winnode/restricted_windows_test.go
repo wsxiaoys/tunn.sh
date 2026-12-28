@@ -460,7 +460,7 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 			return false
 		}
 		out := string(b)
-		return strings.Contains(out, "retrying over :443") && strings.Contains(out, "✔")
+		return strings.Contains(out, "over :443") && strings.Contains(out, "✔")
 	})
 
 	// Verify the node is visible as online in `info --json` and wrote its state

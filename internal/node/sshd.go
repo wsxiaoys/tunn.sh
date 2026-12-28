@@ -158,6 +158,12 @@ type innerServer struct {
 	// Run passes a fresh per-attempt connected flag.
 	everConnected atomic.Bool
 
+	// lastConnectedFallback records whether the most recent successful relay
+	// handshake rode the :443 WebSocket fallback (including when Happy Eyeballs
+	// auto mode chose :443), so Run preserves the working transport across
+	// non-roam reconnects.
+	lastConnectedFallback atomic.Bool
+
 	mu       sync.RWMutex
 	keys     map[string]bool               // ssh wire-format public keys
 	fps      map[string]bool               // SHA256 fingerprints of authorized keys (for conn tracking)
