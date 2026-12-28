@@ -30,7 +30,7 @@ func (id socketIdentity) same(other socketIdentity) bool {
 	if !id.valid() || !other.valid() {
 		return false
 	}
-	return os.SameFile(id.info, other.info)
+	return os.SameFile(id.info, other.info) && id.info.ModTime().Equal(other.info.ModTime())
 }
 
 func (id socketIdentity) String() string {

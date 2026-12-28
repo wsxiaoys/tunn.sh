@@ -2141,6 +2141,10 @@ func TestRunSignalProxyPersistentLockSafeTakeoverRetiresStandalone(t *testing.T)
 	}
 	oldID, err := statSocketIdentity(sock)
 	if err != nil {
+		t.Fatalf("stat standalone sock identity: %v", err)
+	}
+	oldFi, err := os.Stat(sock)
+	if err != nil {
 		t.Fatalf("stat standalone sock: %v", err)
 	}
 
@@ -2185,8 +2189,16 @@ func TestRunSignalProxyPersistentLockSafeTakeoverRetiresStandalone(t *testing.T)
 	}
 
 	eventually(t, 3*time.Second, "persistent proxy bound fresh socket", func() bool {
+		curFi, err := os.Stat(sock)
+		if err != nil {
+			return false
+		}
 		curID, err := statSocketIdentity(sock)
-		return err == nil && !oldID.same(curID) && signalDialable(sock)
+		if err != nil {
+			return false
+		}
+		fresh := !oldID.same(curID) || !curFi.ModTime().Equal(oldFi.ModTime())
+		return fresh && signalDialable(sock)
 	})
 
 	persistCancel()
