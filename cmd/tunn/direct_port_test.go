@@ -13,8 +13,8 @@ import (
 
 func TestDirectPortFlagAndEnv(t *testing.T) {
 	statusEnv(t)
-	origRunNode := runNode
-	t.Cleanup(func() { runNode = origRunNode })
+	origRunNode := appDeps.Daemon.RunNode
+	t.Cleanup(func() { appDeps.Daemon.RunNode = origRunNode })
 
 	validCases := []struct {
 		name     string
@@ -47,7 +47,7 @@ func TestDirectPortFlagAndEnv(t *testing.T) {
 				t.Setenv("TUNN_DIRECT_PORT", tc.envVal)
 				var gotCfg node.Config
 				calls := 0
-				runNode = func(_ context.Context, cfg node.Config) error {
+				appDeps.Daemon.RunNode = func(_ context.Context, cfg node.Config) error {
 					calls++
 					gotCfg = cfg
 					return nil
@@ -85,7 +85,7 @@ func TestDirectPortFlagAndEnv(t *testing.T) {
 			t.Run(verb.name+"/"+tc.name, func(t *testing.T) {
 				t.Setenv("TUNN_DIRECT_PORT", tc.envVal)
 				called := false
-				runNode = func(_ context.Context, _ node.Config) error {
+				appDeps.Daemon.RunNode = func(_ context.Context, _ node.Config) error {
 					called = true
 					return nil
 				}
@@ -108,18 +108,18 @@ func TestDirectPortFlagAndEnv(t *testing.T) {
 
 func TestConnectInstallPropagatesDirectPort(t *testing.T) {
 	statusEnv(t)
-	origShell, origSetup, origDaemon := chooseShell, chooseSetup, installDaemon
+	origShell, origSetup, origDaemon := appDeps.ChooseShell, appDeps.ChooseSetup, appDeps.InstallDaemon
 	t.Cleanup(func() {
-		chooseShell, chooseSetup, installDaemon = origShell, origSetup, origDaemon
+		appDeps.ChooseShell, appDeps.ChooseSetup, appDeps.InstallDaemon = origShell, origSetup, origDaemon
 	})
 
-	chooseShell = func(string) (string, bool, error) { return "", true, nil }
-	chooseSetup = func(prefs.Prefs, setupContext) (prefs.Prefs, bool, bool, error) {
+	appDeps.ChooseShell = func(string) (string, bool, error) { return "", true, nil }
+	appDeps.ChooseSetup = func(prefs.Prefs, setupContext) (prefs.Prefs, bool, bool, error) {
 		return prefs.Prefs{}, true, false, nil
 	}
 
 	var gotCfg node.Config
-	installDaemon = func(cfg node.Config, _ string) (node.InstallResult, error) {
+	appDeps.InstallDaemon = func(cfg node.Config, _ string) (node.InstallResult, error) {
 		gotCfg = cfg
 		return node.InstallResult{Path: "/tmp/tunn.service"}, nil
 	}

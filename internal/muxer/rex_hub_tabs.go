@@ -37,9 +37,7 @@ func (h *rexHub) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 			wsLabel = trimmedLabel
 		}
 		for _, b := range hs.blocks {
-			var status *AgentStatus
-			agentApp := ""
-			statusTitle := ""
+			var acc statusAccumulator
 			if len(b.records) > 0 {
 				keys := make([]string, 0, len(b.records))
 				for k := range b.records {
@@ -48,46 +46,22 @@ func (h *rexHub) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 				slices.Sort(keys)
 				for _, k := range keys {
 					rec := b.records[k]
-					app := rec.app()
-					recTitle := strings.TrimSpace(rec.Title)
-					if st := rec.status(); st != nil {
+					st := rec.status()
+					if st != nil {
 						st.Progress = normalizeProgress(rec.Progress)
 						st.Since = NormalizeStatusSince(rec.UpdatedAt)
-						next := higherStatus(status, st)
-						if next != status {
-							if app != "" {
-								agentApp = app
-							}
-							if recTitle != "" {
-								statusTitle = recTitle
-							}
-						} else {
-							if agentApp == "" && app != "" {
-								agentApp = app
-							}
-							if statusTitle == "" && recTitle != "" {
-								statusTitle = recTitle
-							}
-						}
-						status = next
-					} else {
-						if agentApp == "" && app != "" {
-							agentApp = app
-						}
-						if statusTitle == "" && recTitle != "" {
-							statusTitle = recTitle
-						}
 					}
+					acc.add(st, rec.app(), rec.Title)
 				}
 			}
 			row := rexSnapshotBlock{
 				BlockID:     b.blockID,
 				Label:       b.label,
 				WindowLabel: b.windowLabel,
-				StatusTitle: statusTitle,
+				StatusTitle: acc.title,
 				Title:       b.title,
 				TitleOwner:  b.titleOwner,
-				Agent:       agentApp,
+				Agent:       acc.app,
 				Pwd:         b.pwd,
 				Foreground:  b.foreground,
 				Child:       b.child,
@@ -104,7 +78,7 @@ func (h *rexHub) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 				Workspace:      ws,
 				WorkspaceLabel: wsLabel,
 				Active:         active,
-				Status:         status,
+				Status:         acc.status,
 				paneCwd:        paneCwd,
 			})
 			if q.NeedCwd && active && paneCwd != "" {

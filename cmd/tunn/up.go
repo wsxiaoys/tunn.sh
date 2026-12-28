@@ -60,7 +60,7 @@ func upPACStatePath() string { return filepath.Join(env.StateDir(), "web-pac.jso
 // runUp implements `tunn up [--port 22879] [--relay <host[:port]>] [-f|--foreground] [--no-open]`.
 func runUp(args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("up", usageUp, stderr)
-	port := fs.Int("port", upDefaultPort, "loopback port for the local panel and browser proxy")
+	port := fs.Int("port", appDeps.DefaultPort, "loopback port for the local panel and browser proxy")
 	relay := fs.String("relay", upDefaultRelay, "tunn.sh relay address (host or host:port)")
 	var foreground bool
 	fs.BoolVar(&foreground, "f", false, "run in the foreground without installing a user service")
@@ -123,15 +123,15 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 				fmt.Fprintf(stdout, "  panel:   %s\n", panelURL)
 				fmt.Fprintf(stdout, "  pac:     http://%s%s\n", bound, webproxy.PACPath)
 				fmt.Fprintf(stdout, "  proxy:   %s (%s)\n", exit.SOCKS5ProxyURL(exitAddr), exit.HTTPProxyURL(exitAddr))
-				if !*noOpen && !upIsHeadless() {
-					go func() { _ = upOpenBrowser(panelURL) }()
+				if !*noOpen && !appDeps.IsHeadless() {
+					go func() { _ = appDeps.OpenBrowser(panelURL) }()
 				}
 			},
 		}
 		return runUnifiedDaemon(ctx, supCfg, stderr)
 	}
 
-	if isWindowsSystemDaemon() {
+	if appDeps.isWindowsSystemDaemon() {
 		fmt.Fprintln(stderr, "tunn.sh: up:", windowsSystemDeviceErr)
 		return exitErr
 	}
@@ -176,7 +176,7 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 	}
 
 	cfg := nodeConfig(effRelay, p.Node.Shell, !p.Node.PeerRelay, !p.Node.MDNS, p.Node.DirectPort)
-	bin := resolveDaemonBinary(cfg.CacheDir, upGOOS)
+	bin := resolveDaemonBinary(cfg.CacheDir, appDeps.GOOS)
 	res, alreadyRunning, err := ensureDaemon(cfg, bin)
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: up:", err)
@@ -197,7 +197,7 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 			exitAddr = startResp.ExitListen
 		}
 	} else {
-		if err := upWaitReady(addr, upReadyTimeout); err != nil {
+		if err := appDeps.WaitUpReady(addr, upReadyTimeout); err != nil {
 			fmt.Fprintf(stderr, "tunn.sh: up: installed daemon (%s) but http://%s/v1/status is not answering: %v\n",
 				res.Path, addr, err)
 			return exitErr
@@ -223,8 +223,8 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "  service: %s\n", mode)
 	}
 
-	if !*noOpen && !upIsHeadless() {
-		_ = upOpenBrowser(panelURL)
+	if !*noOpen && !appDeps.IsHeadless() {
+		_ = appDeps.OpenBrowser(panelURL)
 	}
 	return 0
 }
@@ -273,7 +273,7 @@ func runDown(args []string, stderr io.Writer) int {
 		skipped = stopResp.Skipped
 	} else {
 		var err error
-		restored, skipped, err = upRestorePAC(upPACStatePath())
+		restored, skipped, err = appDeps.Daemon.RestorePAC(upPACStatePath())
 		if err != nil {
 			fmt.Fprintln(stderr, "tunn.sh: down: system PAC:", err)
 			return exitErr

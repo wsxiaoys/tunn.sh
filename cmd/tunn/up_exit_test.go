@@ -102,8 +102,8 @@ func TestUpPortPlusOneDerivationAndFlags(t *testing.T) {
 
 	// Live serveUp on a collision-safe port pair binds the exit Mixed proxy on port+1
 	// and reports port+1 in /v1/status without a separate exit port key on device.
-	upFetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	appDeps.Daemon.FetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -232,16 +232,16 @@ func (f *fakeExitSession) Close() error {
 
 func TestUpExitLocalAPIAndMixedProxy(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
+	withAppDeps(t)
 
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
+	appDeps.Daemon.ExitListenAddr = func(int) string { return "127.0.0.1:0" }
 
 	var fetchCalls atomic.Int32
-	upFetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
+	appDeps.Daemon.FetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
 		fetchCalls.Add(1)
 		return roomInfo{Nodes: []exitNodeInfo{
 			{Name: "plain", Status: "online", Relay: false, HostKey: "hk-plain"},
@@ -253,7 +253,7 @@ func TestUpExitLocalAPIAndMixedProxy(t *testing.T) {
 
 	var dialCalls atomic.Int32
 	var gpuSess, symSess *fakeExitSession
-	upExitDial = func(_ string, _ io.Writer) exit.DialFunc {
+	appDeps.Daemon.ExitDial = func(_ string, _ io.Writer) exit.DialFunc {
 		return func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
 			dialCalls.Add(1)
 			switch node.Name {
@@ -474,15 +474,15 @@ func TestUpExitLocalAPIAndMixedProxy(t *testing.T) {
 
 func TestUpExitBindFailureReturnsExitErr(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
+	withAppDeps(t)
 
-	upFetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	appDeps.Daemon.FetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
 	// Non-loopback bind address must be refused by exit.NewMixedServer.
-	upExitListenAddr = func(int) string { return "0.0.0.0:22880" }
+	appDeps.Daemon.ExitListenAddr = func(int) string { return "0.0.0.0:22880" }
 
 	var stderr strings.Builder
 	code := runUnifiedDaemon(context.Background(), daemonSupervisorConfig{
@@ -502,23 +502,23 @@ func TestUpExitBindFailureReturnsExitErr(t *testing.T) {
 
 func TestUpExitToggleDoesNotModifyPAC(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
+	withAppDeps(t)
 	// Snapshot a nonexistent ssh binary before serveUp constructs webproxy.NewHandler,
 	// so *.tunn requests fail fast and return the webproxy 502 page.
 	t.Setenv("TUNN_SSH", "/nonexistent-ssh-for-test")
 
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
-	upFetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
+	appDeps.Daemon.ExitListenAddr = func(int) string { return "127.0.0.1:0" }
+	appDeps.Daemon.FetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
 		return roomInfo{Nodes: []exitNodeInfo{
 			{Name: "gpu", Status: "online", Relay: true, NAT: "full-cone", HostKey: "hk-gpu"},
 			{Name: "sym-node", Status: "online", Relay: true, NAT: "symmetric", HostKey: "hk-sym"},
 		}}, nil
 	}
-	upExitDial = func(_ string, _ io.Writer) exit.DialFunc {
+	appDeps.Daemon.ExitDial = func(_ string, _ io.Writer) exit.DialFunc {
 		return func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
 			return exit.DialResult{Session: &fakeExitSession{}, PathKind: string(exit.StatusDirect)}, nil
 		}
@@ -529,19 +529,19 @@ func TestUpExitToggleDoesNotModifyPAC(t *testing.T) {
 		appliedURLs  []string
 		restoreCalls int
 	)
-	upApplyPAC = func(pacURL, _ string) (sysproxy.ApplyResult, error) {
+	appDeps.Daemon.ApplyPAC = func(pacURL, _ string) (sysproxy.ApplyResult, error) {
 		pacMu.Lock()
 		appliedURLs = append(appliedURLs, pacURL)
 		pacMu.Unlock()
 		return sysproxy.ApplyResult{Applied: []string{"Wi-Fi"}}, nil
 	}
-	upRestorePAC = func(_ string) ([]string, []string, error) {
+	appDeps.Daemon.RestorePAC = func(_ string) ([]string, []string, error) {
 		pacMu.Lock()
 		restoreCalls++
 		pacMu.Unlock()
 		return []string{"Wi-Fi"}, nil, nil
 	}
-	upLoadPACState = func(string) (sysproxy.State, bool, error) {
+	appDeps.Daemon.LoadPACState = func(string) (sysproxy.State, bool, error) {
 		return sysproxy.State{}, false, nil
 	}
 
@@ -731,17 +731,17 @@ func TestUpExitToggleDoesNotModifyPAC(t *testing.T) {
 
 func TestUpExitExcludesLocalNode(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
+	withAppDeps(t)
 
-	upLocalNodeName = func() string { return "self-box" }
-	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	appDeps.Daemon.LocalNodeName = func() string { return "self-box" }
+	appDeps.Daemon.ExitListenAddr = func(int) string { return "127.0.0.1:0" }
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) { return sysproxy.ApplyResult{}, nil }
-	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
-	upLoadPACState = func(string) (sysproxy.State, bool, error) { return sysproxy.State{}, false, nil }
+	appDeps.Daemon.ApplyPAC = func(string, string) (sysproxy.ApplyResult, error) { return sysproxy.ApplyResult{}, nil }
+	appDeps.Daemon.RestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
+	appDeps.Daemon.LoadPACState = func(string) (sysproxy.State, bool, error) { return sysproxy.State{}, false, nil }
 
 	rawNodes := []exitNodeInfo{
 		{Name: "self-box", Status: "online", Relay: true, NAT: "cone"},
@@ -750,15 +750,15 @@ func TestUpExitExcludesLocalNode(t *testing.T) {
 	}
 
 	// 1. defaultExitNode skips the local node even when it is first and highest-ranked.
-	best, ok := defaultExitNode(rawNodes)
+	best, ok := defaultExitNode(rawNodes, "self-box")
 	if !ok || best.Name != "peer-relay" {
 		t.Fatalf("defaultExitNode = (%+v, %v), want peer-relay", best, ok)
 	}
 
-	upFetchRoomInfo = func(context.Context, string) (roomInfo, error) {
+	appDeps.Daemon.FetchRoomInfo = func(context.Context, string) (roomInfo, error) {
 		return roomInfo{Nodes: rawNodes}, nil
 	}
-	upExitDial = func(string, io.Writer) exit.DialFunc {
+	appDeps.Daemon.ExitDial = func(string, io.Writer) exit.DialFunc {
 		return func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
 			return exit.DialResult{Session: &fakeExitSession{}, PathKind: "direct"}, nil
 		}
@@ -845,19 +845,19 @@ func TestUpExitExcludesLocalNode(t *testing.T) {
 
 func TestUpExitMixedServerWiresDialTunnToWebProxy(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
+	withAppDeps(t)
 
-	upFetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	appDeps.Daemon.FetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
+	appDeps.Daemon.ExitListenAddr = func(int) string { return "127.0.0.1:0" }
 
 	var capturedDialTunn exit.DialTunnFunc
 	var capturedShouldRewriteTunn func(string, uint16) bool
-	origNewExitServer := upNewExitServer
-	upNewExitServer = func(cfg exit.MixedConfig) (*exit.MixedServer, error) {
+	origNewExitServer := appDeps.Daemon.NewExitServer
+	appDeps.Daemon.NewExitServer = func(cfg exit.MixedConfig) (*exit.MixedServer, error) {
 		capturedDialTunn = cfg.DialTunn
 		capturedShouldRewriteTunn = cfg.ShouldRewriteTunn
 		return origNewExitServer(cfg)
@@ -985,13 +985,13 @@ func TestFetchRoomNodesArgsFor(t *testing.T) {
 }
 
 func TestRefreshExitNodesDeduplicatesConcurrentCalls(t *testing.T) {
-	saveUpSeams(t)
+	withAppDeps(t)
 
 	synctest.Test(t, func(t *testing.T) {
 		var fetchCalls atomic.Int32
 		started := make(chan struct{}, 4)
 		release := make(chan struct{})
-		upFetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
+		appDeps.Daemon.FetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
 			fetchCalls.Add(1)
 			started <- struct{}{}
 			<-release
@@ -1043,14 +1043,14 @@ func TestRefreshExitNodesDeduplicatesConcurrentCalls(t *testing.T) {
 }
 
 func TestRefreshExitNodesCancelledWaiterDoesNotCorruptSharedFetch(t *testing.T) {
-	saveUpSeams(t)
+	withAppDeps(t)
 
 	synctest.Test(t, func(t *testing.T) {
 		var fetchCalls atomic.Int32
 		var fetchCtxErr atomic.Value
 		started := make(chan struct{}, 2)
 		release := make(chan struct{})
-		upFetchRoomInfo = func(ctx context.Context, _ string) (roomInfo, error) {
+		appDeps.Daemon.FetchRoomInfo = func(ctx context.Context, _ string) (roomInfo, error) {
 			fetchCalls.Add(1)
 			started <- struct{}{}
 			<-release
@@ -1172,16 +1172,16 @@ func TestExcludeUpSelfProxy(t *testing.T) {
 
 func TestUpExitMixedServerWiresDirectHostsAndBypassIP(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
+	withAppDeps(t)
 	t.Setenv(ssh443.ExcludeProxyEnv, "")
 	_ = os.Unsetenv(ssh443.ExcludeProxyEnv)
 
-	upFetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	appDeps.Daemon.FetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
+	appDeps.Daemon.ExitListenAddr = func(int) string { return "127.0.0.1:0" }
 
 	stunHost := exitdial.DirectHosts()[0]
 	stunIP := netip.MustParseAddr("198.51.100.55")
@@ -1191,8 +1191,8 @@ func TestUpExitMixedServerWiresDirectHostsAndBypassIP(t *testing.T) {
 		capturedDirectHosts []string
 		capturedSrv         *exit.MixedServer
 	)
-	origNewExitServer := upNewExitServer
-	upNewExitServer = func(cfg exit.MixedConfig) (*exit.MixedServer, error) {
+	origNewExitServer := appDeps.Daemon.NewExitServer
+	appDeps.Daemon.NewExitServer = func(cfg exit.MixedConfig) (*exit.MixedServer, error) {
 		capturedDirectHosts = append([]string(nil), cfg.DirectHosts...)
 		// Avoid real DNS lookups in tests.
 		cfg.ResolveDirect = func(ctx context.Context, host string) ([]netip.Addr, error) {
@@ -1297,14 +1297,14 @@ func TestUpExitMixedServerWiresDirectHostsAndBypassIP(t *testing.T) {
 
 func TestUpExitDirectBypassClearsOnSwitchAndDisable(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
+	withAppDeps(t)
 
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
-	upFetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
+	appDeps.Daemon.ExitListenAddr = func(int) string { return "127.0.0.1:0" }
+	appDeps.Daemon.FetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
 		return roomInfo{Nodes: []exitNodeInfo{
 			{Name: "exit-a", Status: "online", Relay: true, NAT: "full-cone", HostKey: "hk-a"},
 			{Name: "exit-b", Status: "online", Relay: true, NAT: "full-cone", HostKey: "hk-b"},
@@ -1313,7 +1313,7 @@ func TestUpExitDirectBypassClearsOnSwitchAndDisable(t *testing.T) {
 
 	ipA := netip.MustParseAddr("93.184.216.34")
 	ipB := netip.MustParseAddr("93.184.216.35")
-	upExitDial = func(_ string, _ io.Writer) exit.DialFunc {
+	appDeps.Daemon.ExitDial = func(_ string, _ io.Writer) exit.DialFunc {
 		return func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
 			switch node.Name {
 			case "exit-a":
@@ -1327,8 +1327,8 @@ func TestUpExitDirectBypassClearsOnSwitchAndDisable(t *testing.T) {
 	}
 
 	var capturedSrv *exit.MixedServer
-	origNewExitServer := upNewExitServer
-	upNewExitServer = func(cfg exit.MixedConfig) (*exit.MixedServer, error) {
+	origNewExitServer := appDeps.Daemon.NewExitServer
+	appDeps.Daemon.NewExitServer = func(cfg exit.MixedConfig) (*exit.MixedServer, error) {
 		cfg.ResolveDirect = func(context.Context, string) ([]netip.Addr, error) { return nil, nil }
 		srv, err := origNewExitServer(cfg)
 		capturedSrv = srv
@@ -1412,7 +1412,7 @@ func TestUpExitDirectBypassClearsOnSwitchAndDisable(t *testing.T) {
 }
 
 func TestUpExitClientConfigWiresThreeModeExitDial(t *testing.T) {
-	saveUpSeams(t)
+	withAppDeps(t)
 
 	exitCfg := newUpExitClientConfig("relay.example.test", io.Discard, nil, nil)
 	if exitCfg.Dial == nil || exitCfg.PeerRelayDial == nil || exitCfg.DirectDial == nil {

@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -327,6 +328,186 @@ func TestSpliceOrRewriteHTTPInterim1xx(t *testing.T) {
 
 	if err := <-serverErr; err != nil {
 		t.Fatalf("server err: %v", err)
+	}
+	<-done
+}
+
+func TestHasHTTP1MethodPrefixConfigurable(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		input   string
+		methods []string
+		want    bool
+	}{
+		{"GET / HTTP/1.1\r\n", StandardHTTP1Methods, true},
+		{"CONNECT host:443 HTTP/1.1\r\n", StandardHTTP1Methods, true},
+		{"TRACE / HTTP/1.1\r\n", StandardHTTP1Methods, true},
+		{"CONNECT host:443 HTTP/1.1\r\n", ForwardingHTTP1Methods, false},
+		{"TRACE / HTTP/1.1\r\n", ForwardingHTTP1Methods, false},
+		{"OPTIONS / HTTP/1.1\r\n", ForwardingHTTP1Methods, true},
+		{"\x16\x03\x01", StandardHTTP1Methods, false},
+		{"SSH-2.0-OpenSSH\r\n", StandardHTTP1Methods, false},
+		{"PING\r\n", StandardHTTP1Methods, false},
+	} {
+		br := bufio.NewReader(strings.NewReader(tc.input))
+		if got := HasHTTP1MethodPrefix(br, tc.methods); got != tc.want {
+			t.Errorf("HasHTTP1MethodPrefix(%q) = %v, want %v", tc.input, got, tc.want)
+		}
+		// Must never consume peeked bytes.
+		all, _ := io.ReadAll(br)
+		if string(all) != tc.input {
+			t.Errorf("HasHTTP1MethodPrefix(%q) consumed bytes: remaining %q", tc.input, string(all))
+		}
+	}
+}
+
+// noDeadlineRWC hides SetReadDeadline (like ssh.Channel) to verify
+// SniffAndDispatch works cleanly when either side lacks read deadlines.
+type noDeadlineRWC struct {
+	io.ReadWriteCloser
+}
+
+// unsupportedDeadlineConn mimics ssh.Client.Dial net.Conn, which implements
+// SetReadDeadline but returns "deadline not supported" without waking Read.
+type unsupportedDeadlineConn struct {
+	net.Conn
+}
+
+func (c *unsupportedDeadlineConn) SetReadDeadline(time.Time) error {
+	return io.ErrUnexpectedEOF
+}
+
+func TestSniffAndDispatchWithoutClientDeadlines(t *testing.T) {
+	t.Parallel()
+
+	t.Run("server speaks first", func(t *testing.T) {
+		clientPeer, clientEnd := net.Pipe()
+		remoteEnd, remotePeer := net.Pipe()
+		t.Cleanup(func() {
+			_ = clientPeer.Close()
+			_ = clientEnd.Close()
+			_ = remoteEnd.Close()
+			_ = remotePeer.Close()
+		})
+
+		httpCalled := false
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			SniffAndDispatch(&noDeadlineRWC{clientEnd}, nil, remoteEnd, SniffConfig{
+				Methods:               ForwardingHTTP1Methods,
+				CloseClientOnFallback: true,
+				OnHTTP: func(_ *bufio.Reader, _ io.ReadWriteCloser) {
+					httpCalled = true
+				},
+			})
+		}()
+
+		go func() {
+			_, _ = io.WriteString(remotePeer, "SSH-2.0-Test\r\n")
+			line, _ := bufio.NewReader(remotePeer).ReadString('\n')
+			_, _ = io.WriteString(remotePeer, "ACK:"+line)
+			_ = remotePeer.Close()
+		}()
+
+		_ = clientPeer.SetDeadline(time.Now().Add(5 * time.Second))
+		r := bufio.NewReader(clientPeer)
+		banner, err := r.ReadString('\n')
+		if err != nil || banner != "SSH-2.0-Test\r\n" {
+			t.Fatalf("banner = (%q, %v)", banner, err)
+		}
+		if _, err := io.WriteString(clientPeer, "HELLO\n"); err != nil {
+			t.Fatalf("write HELLO: %v", err)
+		}
+		ack, err := r.ReadString('\n')
+		if err != nil || ack != "ACK:HELLO\n" {
+			t.Fatalf("ack = (%q, %v)", ack, err)
+		}
+		_ = clientPeer.Close()
+		<-done
+		if httpCalled {
+			t.Fatal("OnHTTP called for server-speaks-first stream")
+		}
+	})
+
+	t.Run("client HTTP dispatches to OnHTTP", func(t *testing.T) {
+		clientPeer, clientEnd := net.Pipe()
+		remoteEnd, remotePeer := net.Pipe()
+		t.Cleanup(func() {
+			_ = clientPeer.Close()
+			_ = clientEnd.Close()
+			_ = remoteEnd.Close()
+			_ = remotePeer.Close()
+		})
+
+		gotReq := make(chan string, 1)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			SniffAndDispatch(&noDeadlineRWC{clientEnd}, nil, remoteEnd, SniffConfig{
+				Methods:               ForwardingHTTP1Methods,
+				CloseClientOnFallback: true,
+				OnHTTP: func(br *bufio.Reader, remote io.ReadWriteCloser) {
+					line, _ := br.ReadString('\n')
+					gotReq <- line
+					_ = remote.Close()
+					_ = clientEnd.Close()
+				},
+			})
+		}()
+
+		_ = clientPeer.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err := io.WriteString(clientPeer, "GET /ok HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+			t.Fatalf("write GET: %v", err)
+		}
+		if line := <-gotReq; line != "GET /ok HTTP/1.1\r\n" {
+			t.Fatalf("OnHTTP line = %q, want GET /ok HTTP/1.1\r\n", line)
+		}
+		<-done
+	})
+}
+
+func TestSpliceOrRewriteHTTPUnsupportedRemoteDeadline(t *testing.T) {
+	t.Parallel()
+
+	clientSide, proxyClient := net.Pipe()
+	proxyRemote, serverSide := net.Pipe()
+	t.Cleanup(func() {
+		_ = clientSide.Close()
+		_ = proxyClient.Close()
+		_ = proxyRemote.Close()
+		_ = serverSide.Close()
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		SpliceOrRewriteHTTP(proxyClient, nil, &unsupportedDeadlineConn{proxyRemote}, "hel1.tunn", "5173")
+	}()
+
+	go func() {
+		req, err := http.ReadRequest(bufio.NewReader(serverSide))
+		if err != nil {
+			return
+		}
+		_ = req.Body.Close()
+		_, _ = io.WriteString(serverSide, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+		_ = serverSide.Close()
+	}()
+
+	_ = clientSide.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(clientSide, "GET / HTTP/1.1\r\nHost: hel1.tunn:5173\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatalf("write GET: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(clientSide), nil)
+	if err != nil {
+		t.Fatalf("ReadResponse: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "ok" || resp.Header.Get("X-Tunn-Rewrite-Host") != "localhost:5173" {
+		t.Fatalf("resp body=%q hdr=%q", string(body), resp.Header.Get("X-Tunn-Rewrite-Host"))
 	}
 	<-done
 }

@@ -25,7 +25,7 @@ func isHeadlessEnv() bool {
 	if os.Getenv("SSH_CONNECTION") != "" || os.Getenv("SSH_TTY") != "" {
 		return true
 	}
-	if upGOOS == "linux" && os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
+	if appDeps.GOOS == "linux" && os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
 		return true
 	}
 	return false
@@ -33,7 +33,7 @@ func isHeadlessEnv() bool {
 
 func openBrowser(rawURL string) error {
 	var cmd *exec.Cmd
-	switch upGOOS {
+	switch appDeps.GOOS {
 	case "darwin":
 		cmd = exec.Command("open", rawURL)
 	case "windows":
@@ -50,7 +50,7 @@ func waitUpReady(addr string, timeout time.Duration) error {
 	dc := newDaemonClient(daemonSockPath())
 	deadline := time.Now().Add(timeout)
 	for {
-		if dc.probe() || upProbe(addr) {
+		if dc.probe() || appDeps.ProbeUp(addr) {
 			return nil
 		}
 		if time.Now().After(deadline) {
@@ -97,12 +97,12 @@ func upListenAddr() string {
 	if p, err := prefs.Load(env.DataDir()); err == nil && p.PanelPort >= 1 && p.PanelPort <= 65534 {
 		return net.JoinHostPort("127.0.0.1", strconv.Itoa(p.PanelPort))
 	}
-	if pst, ok, err := upLoadPACState(upPACStatePath()); err == nil && ok {
+	if pst, ok, err := appDeps.Daemon.LoadPACState(upPACStatePath()); err == nil && ok {
 		if a := listenHostFromPAC(pst.PACURL); a != "" {
 			return a
 		}
 	}
-	return net.JoinHostPort("127.0.0.1", strconv.Itoa(upDefaultPort))
+	return net.JoinHostPort("127.0.0.1", strconv.Itoa(appDeps.DefaultPort))
 }
 
 type recentOriginStatus struct {
@@ -165,7 +165,7 @@ func stoppedDeviceStatus(panelAddr string, panelPort int, relay, logPath string,
 		ds.WebEnabled = p.Web.Enabled
 		ds.Rewrite = p.Web.Rewrite
 	}
-	exitPort := upExitPort(upDefaultPort)
+	exitPort := upExitPort(appDeps.DefaultPort)
 	if panelPort >= 1 && panelPort <= 65534 {
 		exitPort = upExitPort(panelPort)
 	} else if _, portStr, err := net.SplitHostPort(panelAddr); err == nil {
@@ -180,7 +180,7 @@ func stoppedDeviceStatus(panelAddr string, panelPort int, relay, logPath string,
 		SOCKS5URL: exit.SOCKS5ProxyURL(exitAddr),
 		HTTPURL:   exit.HTTPProxyURL(exitAddr),
 	}
-	if pst, ok, err := upLoadPACState(upPACStatePath()); err == nil && ok {
+	if pst, ok, err := appDeps.Daemon.LoadPACState(upPACStatePath()); err == nil && ok {
 		ds.PACState = "active"
 		ds.PAC = pst.PACURL
 	}

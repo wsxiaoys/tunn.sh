@@ -71,6 +71,51 @@ func higherStatus(a, b *AgentStatus) *AgentStatus {
 	return a
 }
 
+// statusAccumulator rolls up multiple OSC 7501 status records (and their
+// optional app/title metadata) by state precedence (blocked > error > working
+// > done > idle).
+//
+// When a record wins with a strictly higher-priority status (or sets the first
+// valid status), its non-empty app and title overwrite the accumulated values.
+// When a record ties, loses, or carries no valid status, its non-empty app and
+// title only fill in empty accumulated fields as a fallback.
+type statusAccumulator struct {
+	status *AgentStatus
+	app    string
+	title  string
+}
+
+func (a *statusAccumulator) add(st *AgentStatus, app, title string) {
+	app = strings.TrimSpace(app)
+	title = strings.TrimSpace(title)
+	if st != nil {
+		next := higherStatus(a.status, st)
+		if next != a.status {
+			if app != "" {
+				a.app = app
+			}
+			if title != "" {
+				a.title = title
+			}
+		} else {
+			if a.app == "" && app != "" {
+				a.app = app
+			}
+			if a.title == "" && title != "" {
+				a.title = title
+			}
+		}
+		a.status = next
+		return
+	}
+	if a.app == "" && app != "" {
+		a.app = app
+	}
+	if a.title == "" && title != "" {
+		a.title = title
+	}
+}
+
 // normalizeProgress validates and clones an optional 0..100 progress value,
 // returning nil when p is nil or out of range.
 func normalizeProgress(p *uint8) *uint8 {

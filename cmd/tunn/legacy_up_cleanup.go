@@ -44,7 +44,7 @@ func cleanupLegacyUpService(log io.Writer) (migrated bool) {
 	stateDir := env.StateDir()
 
 	var legacyPath string
-	switch upGOOS {
+	switch appDeps.GOOS {
 	case "linux":
 		home, err := upUserHome()
 		if err != nil || home == "" {
@@ -113,7 +113,7 @@ func cleanupLegacyUpService(log io.Writer) (migrated bool) {
 				p.PanelPort = customPort
 				changed = true
 			}
-			if !(upGOOS == "windows" && node.IsSystemTask(stateDir)) && !p.Device.Enabled {
+			if !(appDeps.GOOS == "windows" && node.IsSystemTask(stateDir)) && !p.Device.Enabled {
 				p.Device.Enabled = true
 				changed = true
 			}
@@ -158,7 +158,7 @@ func migrateLegacyUpOnSync(relay, cacheDir, stateDir string, stderr io.Writer) {
 	}
 	cfg := nodeConfig(effRelay, p.Node.Shell, !p.Node.PeerRelay, !p.Node.MDNS, p.Node.DirectPort)
 	cfg.Log = stderr
-	bin := resolveDaemonBinary(cfg.CacheDir, upGOOS)
+	bin := resolveDaemonBinary(cfg.CacheDir, appDeps.GOOS)
 	if _, _, err := ensureDaemon(cfg, bin); err != nil {
 		fmt.Fprintf(stderr, "tunn.sh: legacy tunn-up migration: start unified daemon: %v\n", err)
 	}

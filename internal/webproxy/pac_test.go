@@ -147,8 +147,6 @@ func TestHandlerDialNodeIndependentOfWebEnabled(t *testing.T) {
 	}
 	defer h.Close()
 
-	// Disable HTTP browser proxy forwarding: DialNode MUST still work.
-	h.SetEnabled(false)
 	conn, err := h.DialNode(context.Background(), "gpu", nodePort)
 	if err != nil {
 		t.Fatalf("DialNode while disabled failed: %v", err)
@@ -217,8 +215,6 @@ func TestMixedProxyRoutesTunnThroughWebProxyDialNode(t *testing.T) {
 		t.Fatalf("NewHandler: %v", err)
 	}
 	defer h.Close()
-	// Browser proxy disabled: DialNode must still work for 22880.
-	h.SetEnabled(false)
 
 	exitClient := exit.NewClient(exit.ClientConfig{})
 	defer exitClient.Close()

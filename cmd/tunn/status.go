@@ -96,7 +96,7 @@ func statusCmd(args []string, stdout, stderr io.Writer) int {
 
 	raw, ok := newDaemonClient(daemonSockPath()).fetchStatus()
 	if !ok {
-		raw, ok = upFetchStatus(upListenAddr())
+		raw, ok = appDeps.FetchUpStatus(upListenAddr())
 	}
 	if ok {
 		var rep statusReport

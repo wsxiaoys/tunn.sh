@@ -65,7 +65,7 @@ func shellChoices() []shellChoice {
 		}
 		note := "installed"
 		unavailable := false
-		if _, err := lookPath(m.Name()); err != nil {
+		if _, err := appDeps.LookPath(m.Name()); err != nil {
 			note = "not installed"
 			unavailable = true
 		}

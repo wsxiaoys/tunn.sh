@@ -148,43 +148,18 @@ func (p zellijPane) dumpPaneArg() string {
 // program_status[] (normalizing PascalCase state/kind to lowercase) and falling
 // back to rawStatus for older shapes.
 func (p zellijPane) paneStatusMeta() (*AgentStatus, string, string) {
-	var stat *AgentStatus
-	app := ""
-	statusTitle := ""
+	var acc statusAccumulator
 	for _, ps := range p.ProgramStatus {
-		psApp := strings.TrimSpace(ps.App)
-		psTitle := strings.TrimSpace(ps.Title)
+		var stPtr *AgentStatus
 		if st, ok := newAgentStatus(strings.ToLower(ps.State), strings.ToLower(ps.Kind), ps.Msg); ok {
-			next := higherStatus(stat, &st)
-			if next != stat {
-				if psApp != "" {
-					app = psApp
-				}
-				if psTitle != "" {
-					statusTitle = psTitle
-				}
-			} else {
-				if app == "" && psApp != "" {
-					app = psApp
-				}
-				if statusTitle == "" && psTitle != "" {
-					statusTitle = psTitle
-				}
-			}
-			stat = next
-		} else {
-			if app == "" && psApp != "" {
-				app = psApp
-			}
-			if statusTitle == "" && psTitle != "" {
-				statusTitle = psTitle
-			}
+			stPtr = &st
 		}
+		acc.add(stPtr, ps.App, ps.Title)
 	}
-	if stat != nil {
-		return stat, app, statusTitle
+	if acc.status != nil {
+		return acc.status, acc.app, acc.title
 	}
-	return p.rawStatus.status(), app, statusTitle
+	return p.rawStatus.status(), acc.app, acc.title
 }
 
 // isZellijDefaultTabName reports whether name matches Zellij's auto-generated
@@ -258,13 +233,12 @@ func (zellijMuxer) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 // guessed.
 func zellijTabsParse(panes []zellijPane) ([]Tab, string) {
 	type tabAcc struct {
-		tab         Tab
-		rawTabName  string
-		agent       string
-		statusTitle string
-		focusedCmd  string
-		firstCmd    string
-		rawCwd      string
+		tab        Tab
+		status     statusAccumulator
+		rawTabName string
+		focusedCmd string
+		firstCmd   string
+		rawCwd     string
 	}
 	var accs []tabAcc
 	at := map[int]int{}
@@ -282,32 +256,8 @@ func zellijTabsParse(panes []zellijPane) ([]Tab, string) {
 			i = len(accs) - 1
 			at[p.TabID] = i
 		}
-		if st, app, stTitle := p.paneStatusMeta(); st != nil {
-			next := higherStatus(accs[i].tab.Status, st)
-			if next != accs[i].tab.Status {
-				if app != "" {
-					accs[i].agent = app
-				}
-				if stTitle != "" {
-					accs[i].statusTitle = stTitle
-				}
-			} else {
-				if accs[i].agent == "" && app != "" {
-					accs[i].agent = app
-				}
-				if accs[i].statusTitle == "" && stTitle != "" {
-					accs[i].statusTitle = stTitle
-				}
-			}
-			accs[i].tab.Status = next
-		} else {
-			if accs[i].agent == "" && app != "" {
-				accs[i].agent = app
-			}
-			if accs[i].statusTitle == "" && stTitle != "" {
-				accs[i].statusTitle = stTitle
-			}
-		}
+		st, app, stTitle := p.paneStatusMeta()
+		accs[i].status.add(st, app, stTitle)
 		if cmd := zellijCommandLabel(p.PaneCommand); cmd != "" {
 			if accs[i].firstCmd == "" {
 				accs[i].firstCmd = cmd
@@ -341,10 +291,11 @@ func zellijTabsParse(panes []zellijPane) ([]Tab, string) {
 		}
 		cmd := firstNonEmpty(a.focusedCmd, a.firstCmd)
 		rawCwd := firstNonEmpty(a.tab.paneCwd, a.rawCwd)
+		a.tab.Status = a.status.status
 		labelIn := tabLabelInput{
 			ExplicitName:   explicit,
-			StatusTitle:    a.statusTitle,
-			Agent:          a.agent,
+			StatusTitle:    a.status.title,
+			Agent:          a.status.app,
 			Foreground:     cmd,
 			Cwd:            rawCwd,
 			WorkspaceLabel: workspaceLabelForDir(rawCwd, home),

@@ -164,7 +164,7 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if want {
-		res, err := rt.applyPACFn()(pacURL, upPACStatePath())
+		res, err := rt.deps.ApplyPAC(pacURL, upPACStatePath())
 		if err != nil {
 			fmt.Fprintf(rt.logw, "tunn up: tunn web on: error: %v\n", err)
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -189,7 +189,7 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 		}
 		fmt.Fprintf(rt.logw, "tunn up: tunn web enabled (pac=%s)\n", resp.PACState)
 	} else {
-		restored, skipped, err := rt.restorePACFn()(upPACStatePath())
+		restored, skipped, err := rt.deps.RestorePAC(upPACStatePath())
 		if err != nil {
 			fmt.Fprintf(rt.logw, "tunn up: tunn web off: restore error: %v\n", err)
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -400,14 +400,15 @@ func (rt *upRuntime) handleExit(w http.ResponseWriter, r *http.Request) {
 		if targetName == "" && rt.exitClient != nil {
 			targetName = rt.exitClient.SelectedNode().Name
 		}
-		if local := rt.localNodeName(); local != "" && targetName != "" && strings.EqualFold(targetName, local) {
+		local := rt.localNodeName()
+		if local != "" && targetName != "" && strings.EqualFold(targetName, local) {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("cannot use local node %q as exit node", targetName))
 			return
 		}
 		var target exitNodeInfo
 		found := false
 		if targetName == "" {
-			target, found = defaultExitNode(nodes)
+			target, found = defaultExitNode(nodes, local)
 			if !found {
 				writeJSONError(w, http.StatusBadRequest, "no relay-capable exit node available")
 				return
@@ -606,7 +607,7 @@ func (rt *upRuntime) deviceStatus() deviceStatus {
 		case len(res.Applied) > 0:
 			ds.PACState = "active"
 		default:
-			if _, ok, err := rt.loadPACStateFn()(upPACStatePath()); err == nil && ok {
+			if _, ok, err := rt.deps.LoadPACState(upPACStatePath()); err == nil && ok {
 				ds.PACState = "active"
 			}
 		}
@@ -749,7 +750,7 @@ func (rt *upRuntime) handlePing(w http.ResponseWriter, r *http.Request) {
 					}
 					rt.pingMu.Unlock()
 				}()
-				res, err := rt.pingRunFn()(pingCtx, relay, target, logw)
+				res, err := rt.deps.PingRun(pingCtx, relay, target, logw)
 				call.res = res
 				call.err = err
 

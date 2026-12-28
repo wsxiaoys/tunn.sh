@@ -20,13 +20,11 @@ import (
 )
 
 func TestHandlePingGetPostAndDedupe(t *testing.T) {
-	saveUpSeams(t)
-
 	var calls atomic.Int32
 	started := make(chan struct{}, 2)
 	release := make(chan struct{})
 
-	upPingRun = func(_ context.Context, _ string, target string, _ io.Writer) (ping.PingResult, error) {
+	pingFn := func(_ context.Context, _ string, target string, _ io.Writer) (ping.PingResult, error) {
 		calls.Add(1)
 		started <- struct{}{}
 		<-release
@@ -44,7 +42,7 @@ func TestHandlePingGetPostAndDedupe(t *testing.T) {
 		}, nil
 	}
 
-	rt := newUpRuntime("127.0.0.1:22879", 22879, nil, "tunn.sh", "", false, newLogRing(16), io.Discard, false, daemonDeps{})
+	rt := newUpRuntime("127.0.0.1:22879", 22879, nil, "tunn.sh", "", false, newLogRing(16), io.Discard, false, daemonDeps{PingRun: pingFn})
 	mux := (&daemonSupervisor{cfg: daemonSupervisorConfig{RelayOverride: "tunn.sh", RelaySet: true}, pingRT: rt, devRunning: true, devRT: rt}).buildMux()
 
 	// Initial GET returns empty results map.
@@ -128,13 +126,11 @@ func TestHandlePingGetPostAndDedupe(t *testing.T) {
 }
 
 func TestHandlePingValidationAndErrors(t *testing.T) {
-	saveUpSeams(t)
-
-	upPingRun = func(_ context.Context, _, _ string, _ io.Writer) (ping.PingResult, error) {
+	pingFn := func(_ context.Context, _, _ string, _ io.Writer) (ping.PingResult, error) {
 		return ping.PingResult{}, errors.New("target offline")
 	}
 
-	rt := newUpRuntime("127.0.0.1:22879", 22879, nil, "tunn.sh", "", false, newLogRing(16), io.Discard, false, daemonDeps{})
+	rt := newUpRuntime("127.0.0.1:22879", 22879, nil, "tunn.sh", "", false, newLogRing(16), io.Discard, false, daemonDeps{PingRun: pingFn})
 	mux := (&daemonSupervisor{cfg: daemonSupervisorConfig{RelayOverride: "tunn.sh", RelaySet: true}, pingRT: rt, devRunning: true, devRT: rt}).buildMux()
 
 	badBodies := []string{

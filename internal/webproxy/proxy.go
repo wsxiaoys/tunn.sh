@@ -20,10 +20,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"tunn.sh/internal/naming"
+	"tunn.sh/internal/prefs"
 )
 
 // DefaultPort is the loopback port the device panel / PAC endpoint listens on by default.
@@ -65,12 +65,11 @@ type Config struct {
 // (falling back to next for all other requests), tracks Host-header rewrite
 // rules and recent *.tunn origins, and formats dial errors into HTML 502 pages.
 type Handler struct {
-	cfg     Config
-	pool    *pool
-	addr    string
-	logw    io.Writer
-	next    http.Handler
-	enabled atomic.Bool
+	cfg  Config
+	pool *pool
+	addr string
+	logw io.Writer
+	next http.Handler
 
 	rewriteMu    sync.RWMutex
 	rewriteRules map[string]bool
@@ -111,10 +110,9 @@ func NewHandler(cfg Config, next http.Handler) (*Handler, error) {
 		addr:         addr,
 		logw:         logw,
 		next:         next,
-		rewriteRules: normalizeRewriteRules(cfg.RewriteRules),
+		rewriteRules: prefs.NormalizeRewrite(cfg.RewriteRules),
 		pacProxyAddr: strings.TrimSpace(cfg.PACProxyAddr),
 	}
-	h.enabled.Store(true)
 	spawn := cfg.spawn
 	if spawn == nil {
 		spawn = h.spawnSSH
@@ -122,18 +120,6 @@ func NewHandler(cfg Config, next http.Handler) (*Handler, error) {
 	h.pool = newPool(cfg.IdleTimeout, spawn, h.logf)
 	return h, nil
 }
-
-// SetEnabled enables or disables *.tunn forwarding state at runtime. Disabling
-// evicts idle pooled backends immediately; PACPath and next keep being served.
-func (h *Handler) SetEnabled(enabled bool) {
-	h.enabled.Store(enabled)
-	if !enabled {
-		h.pool.flushIdleBackends()
-	}
-}
-
-// Enabled reports whether *.tunn forwarding is currently enabled.
-func (h *Handler) Enabled() bool { return h.enabled.Load() }
 
 // ActiveConns reports the number of active forwarded *.tunn connections.
 func (h *Handler) ActiveConns() int {
@@ -152,9 +138,8 @@ func (h *Handler) SetPACProxyAddr(proxyAddr string) {
 }
 
 // DialNode dials a room node's loopback port through the handler's pooled SSH
-// backends. It operates independently of h.Enabled(), allowing the unified
-// Mixed proxy (:22880) to route *.tunn traffic without importing
-// internal/webproxy into internal/exit.
+// backends, allowing the unified Mixed proxy (:22880) to route *.tunn traffic
+// without importing internal/webproxy into internal/exit.
 func (h *Handler) DialNode(ctx context.Context, node string, port int) (net.Conn, error) {
 	node = strings.ToLower(strings.TrimSpace(node))
 	if !naming.ValidName(node) {

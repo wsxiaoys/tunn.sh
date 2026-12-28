@@ -142,10 +142,7 @@ func (w *sourceFilterWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// runJournalctl is the seam `tunn logs` uses on a systemd-managed node: it runs
-// journalctl and streams it to the caller's writers. A test overrides it to
-// assert the exact arguments without a systemd host.
-var runJournalctl = func(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+func defaultRunJournalctl(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	cmd := exec.CommandContext(ctx, "journalctl", args...)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
@@ -159,7 +156,7 @@ func logsJournal(ctx context.Context, n int, follow bool, stdout, stderr io.Writ
 	if follow {
 		args = append(args, "-f")
 	}
-	return runJournalctl(ctx, args, stdout, stderr)
+	return appDeps.RunJournalctl(ctx, args, stdout, stderr)
 }
 
 // tailLog writes the last n lines of path to w. When follow is set it then

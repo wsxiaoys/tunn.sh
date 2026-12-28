@@ -10,23 +10,23 @@ import (
 )
 
 func TestConnectStartupDescription(t *testing.T) {
-	origGOOS := connectGOOS
-	origInstall := installDaemon
-	origChooseShell := chooseShell
-	origChooseSetup := chooseSetup
+	origGOOS := appDeps.GOOS
+	origInstall := appDeps.InstallDaemon
+	origChooseShell := appDeps.ChooseShell
+	origChooseSetup := appDeps.ChooseSetup
 	t.Cleanup(func() {
-		connectGOOS = origGOOS
-		installDaemon = origInstall
-		chooseShell = origChooseShell
-		chooseSetup = origChooseSetup
+		appDeps.GOOS = origGOOS
+		appDeps.InstallDaemon = origInstall
+		appDeps.ChooseShell = origChooseShell
+		appDeps.ChooseSetup = origChooseSetup
 	})
 
 	statusEnv(t)
 
-	chooseShell = func(string) (string, bool, error) {
+	appDeps.ChooseShell = func(string) (string, bool, error) {
 		return "", true, nil
 	}
-	chooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+	appDeps.ChooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		p.SSHConfig = false
 		p.Skill = false
 		return p, false, false, nil
@@ -79,8 +79,8 @@ func TestConnectStartupDescription(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			connectGOOS = tc.goos
-			installDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
+			appDeps.GOOS = tc.goos
+			appDeps.InstallDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
 				return tc.res, nil
 			}
 			var stderr bytes.Buffer

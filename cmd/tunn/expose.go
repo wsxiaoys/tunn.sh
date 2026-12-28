@@ -141,7 +141,7 @@ func runExposeAdd(args []string, stdout, stderr io.Writer) int {
 		p = updated
 
 		cfg := nodeConfig(effRelay, p.Node.Shell, !p.Node.PeerRelay, !p.Node.MDNS, p.Node.DirectPort)
-		bin := resolveDaemonBinary(cfg.CacheDir, upGOOS)
+		bin := resolveDaemonBinary(cfg.CacheDir, appDeps.GOOS)
 		if _, _, err := ensureDaemon(cfg, bin); err != nil {
 			fmt.Fprintln(stderr, "tunn.sh: expose:", err)
 			return exitErr

@@ -6,10 +6,8 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -21,15 +19,6 @@ import (
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/skill"
 	"tunn.sh/internal/sshconfig"
-)
-
-// Test seams for runConnect / runDaemon.
-var (
-	chooseShell   = ChooseShell
-	installDaemon = node.InstallDaemon
-	runNode       = node.Run
-	connectGOOS   = runtime.GOOS
-	lookPath      = exec.LookPath
 )
 
 // validateConnectShell checks whether shell names a registered muxer that is
@@ -56,7 +45,7 @@ func validateConnectShell(shell string) (prog string, missing bool) {
 	if !known {
 		return "", false
 	}
-	if _, err := lookPath(firstWord); err != nil {
+	if _, err := appDeps.LookPath(firstWord); err != nil {
 		return prog, true
 	}
 	return prog, false
@@ -64,7 +53,7 @@ func validateConnectShell(shell string) (prog string, missing bool) {
 
 func reportMissingMuxer(stderr io.Writer, prog string) {
 	fmt.Fprintf(stderr, "tunn.sh: muxer %q is not installed (not found in PATH)\n", prog)
-	if connectGOOS == "windows" {
+	if appDeps.GOOS == "windows" {
 		fmt.Fprintf(stderr, "tunn.sh: install %s first, or re-run without --shell to use the default shell\n", prog)
 		return
 	}
@@ -95,7 +84,7 @@ func runConnect(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "tunn.sh: --system and --session cannot be used together")
 		return exitUsage
 	}
-	if (*systemFlag || *sessionFlag) && connectGOOS != "windows" {
+	if (*systemFlag || *sessionFlag) && appDeps.GOOS != "windows" {
 		fmt.Fprintln(stderr, "tunn.sh: --system and --session are only supported on Windows")
 		return exitUsage
 	}
@@ -153,8 +142,8 @@ func runConnect(args []string, stderr io.Writer) int {
 	// Step 1: ask which command a plain `ssh <node>.tunn` login should run.
 	// On Windows, skip the muxer picker and default directly to PowerShell
 	// unless --shell was explicitly set.
-	if connectGOOS != "windows" && !shellSet && cfg.Shell == "" {
-		chosen, interactive, err := chooseShell("")
+	if appDeps.GOOS != "windows" && !shellSet && cfg.Shell == "" {
+		chosen, interactive, err := appDeps.ChooseShell("")
 		switch {
 		case err != nil:
 			fmt.Fprintln(stderr, "tunn.sh:", err)
@@ -176,7 +165,7 @@ func runConnect(args []string, stderr io.Writer) int {
 	initial, _ := prefs.Load(cfg.DataDir)
 	applySSH443Env(&initial)
 	host, port := splitRelayHostPort(cfg.Server)
-	chosen, _, cancelled, err := chooseSetup(initial, setupContext{Relay: host, Port: port})
+	chosen, _, cancelled, err := appDeps.ChooseSetup(initial, setupContext{Relay: host, Port: port})
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh:", err)
 		return exitErr
@@ -248,7 +237,7 @@ func runConnect(args []string, stderr io.Writer) int {
 		return exitErr
 	}
 
-	bin := filepath.Join(cfg.CacheDir, selfupdate.BinaryNameFor(connectGOOS))
+	bin := filepath.Join(cfg.CacheDir, selfupdate.BinaryNameFor(appDeps.GOOS))
 	if _, err := os.Stat(bin); err != nil {
 		if exe, err := os.Executable(); err == nil {
 			bin = exe
@@ -267,12 +256,12 @@ func runConnect(args []string, stderr io.Writer) int {
 	}
 	what := "the login shell (" + LoginShellName() + ")"
 	reinstall := "ssh tunn.sh connect | sh"
-	if connectGOOS == "windows" {
+	if appDeps.GOOS == "windows" {
 		reinstall = "ssh tunn.sh connect --ps1 | Out-String | iex"
 	}
 	if cfg.Shell != "" {
 		what = cfg.Shell
-		if connectGOOS == "windows" {
+		if appDeps.GOOS == "windows" {
 			reinstall = "ssh tunn.sh connect --ps1 --shell '" + cfg.Shell + "' | Out-String | iex"
 		} else {
 			reinstall = "ssh tunn.sh connect --shell '" + cfg.Shell + "' | sh"
@@ -284,7 +273,7 @@ func runConnect(args []string, stderr io.Writer) int {
 	}
 	if res.Fallback {
 		noMgr := "no systemd --user / launchd here"
-		if connectGOOS == "windows" {
+		if appDeps.GOOS == "windows" {
 			noMgr = "no Windows Task Scheduler here"
 		}
 		if alreadyRunning {
@@ -344,7 +333,7 @@ func runDaemon(args []string, stderr io.Writer) int {
 	peerRelay := fs.Bool("peer-relay", env.Bool("TUNN_PEER_RELAY", true), "serve as an in-room peer relay when reachable")
 	mdnsFlag := fs.Bool("mdns", env.Bool("TUNN_MDNS", true), "advertise and discover LAN peers over mDNS")
 	directPort := fs.Int("direct-port", 0, "fixed UDP port for direct links (1-65535, 0 = random; env TUNN_DIRECT_PORT)")
-	port := fs.Int("port", upDefaultPort, "loopback port for the local panel and browser proxy")
+	port := fs.Int("port", appDeps.DefaultPort, "loopback port for the local panel and browser proxy")
 	noPanel := fs.Bool("no-panel", false, "disable the loopback HTTP panel listener (daemon.sock remains active)")
 	logPath := fs.String("log", "", "append daemon logs to this file (used by Windows Task Scheduler)")
 	if code := parseFlags(fs, args); code >= 0 {

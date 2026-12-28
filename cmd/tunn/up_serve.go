@@ -165,7 +165,7 @@ func newUpRuntime(
 		ring:         ring,
 		logw:         logw,
 		webEnabled:   webEnabled,
-		deps:         deps,
+		deps:         deps.resolve(),
 		prompts:      make(map[string]rewritePrompt),
 		pingResults:  make(map[string]ping.PingResult),
 		pingInFlight: make(map[string]*pingCall),
@@ -177,39 +177,11 @@ func newUpRuntime(
 	return rt
 }
 
-func (rt *upRuntime) applyPACFn() func(string, string) (sysproxy.ApplyResult, error) {
-	if rt.deps.ApplyPAC != nil {
-		return rt.deps.ApplyPAC
-	}
-	return upApplyPAC
-}
-
-func (rt *upRuntime) restorePACFn() func(string) ([]string, []string, error) {
-	if rt.deps.RestorePAC != nil {
-		return rt.deps.RestorePAC
-	}
-	return upRestorePAC
-}
-
-func (rt *upRuntime) loadPACStateFn() func(string) (sysproxy.State, bool, error) {
-	if rt.deps.LoadPACState != nil {
-		return rt.deps.LoadPACState
-	}
-	return upLoadPACState
-}
-
-func (rt *upRuntime) pingRunFn() func(context.Context, string, string, io.Writer) (ping.PingResult, error) {
-	if rt.deps.PingRun != nil {
-		return rt.deps.PingRun
-	}
-	return upPingRun
-}
-
 func (rt *upRuntime) localNodeName() string {
-	if rt.deps.LocalNodeName != nil {
-		return strings.ToLower(strings.TrimSpace(rt.deps.LocalNodeName()))
+	if rt.deps.LocalNodeName == nil {
+		return ""
 	}
-	return localNodeName()
+	return strings.ToLower(strings.TrimSpace(rt.deps.LocalNodeName()))
 }
 
 func (rt *upRuntime) updatePrefs(mutate func(*prefs.Prefs)) error {
@@ -227,7 +199,7 @@ func (rt *upRuntime) updatePrefs(mutate func(*prefs.Prefs)) error {
 
 func (rt *upRuntime) applyInitialPAC() {
 	rt.webMu.Lock()
-	res, aerr := rt.applyPACFn()(rt.pacURL(), upPACStatePath())
+	res, aerr := rt.deps.ApplyPAC(rt.pacURL(), upPACStatePath())
 	if aerr != nil {
 		fmt.Fprintf(rt.logw, "tunn up: tunn web PAC apply failed: %v\n", aerr)
 	} else {

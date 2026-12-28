@@ -250,26 +250,11 @@ func splitRelay(s string) (host, port string) {
 // BatchMode, and -p for a non-22 relay port. On Windows, Win32-OpenSSH does not
 // support ControlMaster, so those flags are omitted.
 func syncBaseArgs(relay string) []string {
-	return syncBaseArgsFor(runtime.GOOS, relay)
+	return cli.ControlMasterArgs(relay)
 }
 
 func syncBaseArgsFor(goos, relay string) []string {
-	args := []string{
-		"-T",
-		"-o", "ConnectTimeout=5",
-	}
-	if goos != "windows" {
-		args = append(args,
-			"-o", "ControlMaster=auto",
-			"-o", "ControlPath="+cli.ControlSocketPath(),
-			"-o", "ControlPersist=300",
-		)
-	}
-	args = append(args, "-o", "BatchMode=yes")
-	if _, port := splitRelay(relay); port != "" && port != "22" {
-		args = append(args, "-p", port)
-	}
-	return args
+	return cli.ControlMasterArgsFor(goos, relay)
 }
 
 // runSSH runs the ssh command with args and returns its stdout.
