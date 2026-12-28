@@ -97,7 +97,7 @@ signaling and require a one-time punch token, so neither a peer relay nor the
 central relay can decrypt traffic or impersonate a node. See the
 [Security & Threat Model](docs/security-model.md) for the full design.
 
-## Built in Public
+## Agent Factory
 
 `tunn.sh` is developed and maintained by a multi-agent coding factory running
 across our own `tunn.sh` room — coordinating implementation, code review, CI
