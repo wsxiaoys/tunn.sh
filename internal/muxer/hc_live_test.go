@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -202,4 +205,98 @@ func TestHCLiveMultiViewerFocusOwnership(t *testing.T) {
 		t.Fatalf("v2 Close: %v", err)
 	}
 	waitHCSize(t, v1, tid, 100, 30)
+}
+
+func TestHCLiveStaleSocketAutostart(t *testing.T) {
+	if os.Getenv("TUNN_HC_LIVE") != "1" {
+		t.Skip("set TUNN_HC_LIVE=1 to run live hc integration tests")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("herdr-core Unix domain socket server requires Unix")
+	}
+	hcBin := muxertest.FindHCBinary(t)
+
+	tmpDir, err := os.MkdirTemp("/tmp", "hc-s-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	runDir := filepath.Join(tmpDir, "r")
+	stateDir := filepath.Join(tmpDir, "s")
+	cfgDir := filepath.Join(tmpDir, "c")
+	for _, d := range []string{runDir, stateDir, cfgDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			t.Fatalf("MkdirAll(%s): %v", d, err)
+		}
+	}
+	sessName := "sl-" + strings.TrimPrefix(filepath.Base(tmpDir), "hc-s-")
+	staleStateSock := filepath.Join(stateDir, "herdr-core", sessName, sessName+".sock")
+	wantRunSock := filepath.Join(runDir, "herdr-core", sessName+".sock")
+	createStaleSocket(t, staleStateSock)
+
+	var baseEnv []string
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(k, "HC_") || k == "XDG_RUNTIME_DIR" || k == "XDG_STATE_HOME" || k == "XDG_CONFIG_HOME" {
+			continue
+		}
+		baseEnv = append(baseEnv, kv)
+	}
+	hcEnv := append(baseEnv,
+		"HC_SESSION="+sessName,
+		"XDG_RUNTIME_DIR="+runDir,
+		"XDG_STATE_HOME="+stateDir,
+		"XDG_CONFIG_HOME="+cfgDir,
+	)
+	t.Cleanup(func() {
+		closeHCHub(wantRunSock)
+		closeHCHub(staleStateSock)
+		stopCmd := exec.Command(hcBin, "server", "stop")
+		stopCmd.Env = hcEnv
+		_ = stopCmd.Run()
+		_ = os.RemoveAll(tmpDir)
+	})
+
+	withEnviron(t, hcEnv)
+	withRunDir(t, func(ctx context.Context, dir, name string, args ...string) ([]byte, error) {
+		if name == "hc" {
+			name = hcBin
+		}
+		cmd := exec.CommandContext(ctx, name, args...)
+		cmd.Env = hcEnv
+		if dir != "" {
+			cmd.Dir = dir
+		}
+		return cmd.Output()
+	})
+
+	// Before autostart, hcSocketPath must ignore the stale state socket.
+	if got, err := hcSocketPath(); err == nil {
+		t.Fatalf("hcSocketPath() before start = %q, want error", got)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	sock, err := hcEnsureSocket(ctx)
+	if err != nil {
+		t.Fatalf("hcEnsureSocket() error = %v", err)
+	}
+	if sock != wantRunSock {
+		t.Fatalf("hcEnsureSocket() = %q, want %q", sock, wantRunSock)
+	}
+
+	// Repeated liveness probes and hub operations succeed cleanly on real herdr-core.
+	if got, err := (hcMuxer{}).ensureAttachUnit(ctx, Query{Shell: "hc attach"}); err != nil || got != "" {
+		t.Fatalf("ensureAttachUnit = (%q, %v)", got, err)
+	}
+	tabs, _, err := (hcMuxer{}).Tabs(ctx, Query{Shell: "hc attach"})
+	if err != nil || len(tabs) == 0 {
+		t.Fatalf("Tabs after live autostart = (%+v, %v), want >= 1 live terminal", tabs, err)
+	}
+	for i := 0; i < 3; i++ {
+		if p, err := hcSocketPath(); err != nil || p != wantRunSock {
+			t.Fatalf("probe %d hcSocketPath() = (%q, %v), want (%q, nil)", i, p, err, wantRunSock)
+		}
+	}
 }

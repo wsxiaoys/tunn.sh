@@ -8,10 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -67,6 +70,28 @@ func parseHCRPCError(method string, raw json.RawMessage) error {
 	return e
 }
 
+// hcSocketProbeTimeout bounds one local Unix socket liveness probe so a wedged
+// socket cannot stall SSH session setup or tab polling.
+var hcSocketProbeTimeout = 250 * time.Millisecond
+
+var hcStartMu sync.Mutex
+
+// hcSocketLive reports whether path is an existing Unix domain socket with a
+// live listener accepting connections. Stale socket inodes left behind after a
+// reboot or unclean exit fail the dial (e.g. ECONNREFUSED) and return false.
+func hcSocketLive(path string) bool {
+	info, err := os.Stat(path)
+	if err != nil || info.Mode()&os.ModeSocket == 0 {
+		return false
+	}
+	conn, err := net.DialTimeout("unix", path, hcSocketProbeTimeout)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
 // hcSocketPath resolves the local herdr-core Unix socket following hc's
 // documented endpoint order:
 //  1. $HC_SOCKET when non-empty (returned directly).
@@ -74,7 +99,9 @@ func parseHCRPCError(method string, raw json.RawMessage) error {
 //  3. /run/user/<uid>/herdr-core/<sess>.sock
 //  4. $XDG_STATE_HOME/herdr-core/<sess>/<sess>.sock (or $HOME/.local/state/...)
 //
-// where <sess> is $HC_SESSION or "default".
+// where <sess> is $HC_SESSION or "default". Auto-discovered candidates (2-4)
+// are probed for a live Unix listener so stale socket inodes left behind after
+// a reboot or unclean exit are skipped.
 func hcSocketPath() (string, error) {
 	if raw := strings.TrimSpace(envLookup("HC_SOCKET")); raw != "" {
 		return raw, nil
@@ -83,18 +110,24 @@ func hcSocketPath() (string, error) {
 	sockName := sess + ".sock"
 
 	var candidates []string
-	if xdg := envLookup("XDG_RUNTIME_DIR"); xdg != "" {
-		candidates = append(candidates, filepath.Join(xdg, "herdr-core", sockName))
+	addCandidate := func(p string) {
+		p = filepath.Clean(p)
+		if !slices.Contains(candidates, p) {
+			candidates = append(candidates, p)
+		}
 	}
-	candidates = append(candidates, fmt.Sprintf("/run/user/%d/herdr-core/%s", os.Getuid(), sockName))
+	if xdg := envLookup("XDG_RUNTIME_DIR"); xdg != "" {
+		addCandidate(filepath.Join(xdg, "herdr-core", sockName))
+	}
+	addCandidate(fmt.Sprintf("/run/user/%d/herdr-core/%s", os.Getuid(), sockName))
 	if state := envLookup("XDG_STATE_HOME"); state != "" {
-		candidates = append(candidates, filepath.Join(state, "herdr-core", sess, sockName))
+		addCandidate(filepath.Join(state, "herdr-core", sess, sockName))
 	} else if home := envLookup("HOME"); home != "" {
-		candidates = append(candidates, filepath.Join(home, ".local", "state", "herdr-core", sess, sockName))
+		addCandidate(filepath.Join(home, ".local", "state", "herdr-core", sess, sockName))
 	}
 
 	for _, p := range candidates {
-		if info, err := os.Stat(p); err == nil && info.Mode()&os.ModeSocket != 0 {
+		if hcSocketLive(p) {
 			return p, nil
 		}
 	}
@@ -102,12 +135,17 @@ func hcSocketPath() (string, error) {
 }
 
 // hcEnsureSocket returns the local hc socket path, starting the core once via
-// `hc server start` when no socket exists yet and HC_SOCKET is unset.
+// `hc server start` when no live socket exists yet and HC_SOCKET is unset.
 func hcEnsureSocket(ctx context.Context) (string, error) {
 	if sock, err := hcSocketPath(); err == nil {
 		return sock, nil
 	} else if strings.TrimSpace(envLookup("HC_SOCKET")) != "" {
 		return "", err
+	}
+	hcStartMu.Lock()
+	defer hcStartMu.Unlock()
+	if sock, err := hcSocketPath(); err == nil {
+		return sock, nil
 	}
 	if err := runMuxer(ctx, "hc", "server", "start"); err != nil {
 		return "", err
