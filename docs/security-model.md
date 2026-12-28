@@ -112,9 +112,10 @@ flowchart LR
     `~/.ssh/id_*`, or paired mobile/desktop app). Manages the room (opens the
     room TUI, administers room membership, manages its own push registration),
     accesses the read-only `skills@` SFTP/SCP surface, and reaches every node.
-  - `node` — a machine running `tunn connect`; can reach other nodes in the room
-    (unless marked `Restricted`) and read `skills@`, but cannot open the room
-    TUI or manage room membership.
+  - `node` — a machine running `tunn connect`; joins as `Restricted` by default
+    (accepts inbound connections, zero lateral SSH access to other nodes in the
+    room) and can be explicitly granted peer-node access when needed, while
+    never being able to open the room TUI or manage room membership.
 - **Unified node identity (`$data/host_ed25519`):** Every node persists a
   dedicated, passphrase-less Ed25519 key at `~/.local/share/tunn.sh/host_ed25519`
   (`0600`, `$TUNN_DATA/host_ed25519`). During enrollment (`connect --code` or
@@ -131,19 +132,25 @@ flowchart LR
   uplink isolates itself with `IdentityAgent=none`, a Device+Node machine keeps
   its interactive Device key (e.g., Secretive Touch ID or YubiKey) completely
   decoupled from the unattended background daemon.
-- **Default `Restricted: true` for Device self-enrolled nodes & split `tunn.conf`
-  live sync:** When an existing `device` runs `ssh tunn.sh connect | sh`, the
-  relay does **not** enroll the interactive Device key as a node. Instead, it
-  mints a short-lived (5-minute), single-use, `Room.Rev`-bound enrollment ticket
-  (`--enroll-ticket`) with `Restricted: true` by default. Local `tunn connect`
-  redeems the ticket with `$data/host_ed25519` and omits `IdentityFile` from
-  both `Host tunn.sh` and `Host *.tunn` in `~/.ssh/config.d/tunn.conf`, so both
-  room admin (`ssh tunn.sh`) and outbound peer SSH (`ssh <peer>.tunn`) continue
-  to require the protected Device key (e.g., Secretive Touch ID) and an attacker
-  who steals `host_ed25519` from disk cannot laterally SSH into other nodes. If
-  an admin explicitly unchecks `Restricted` in the TUI or mobile app for
-  remote-controlled workflows, the relay pushes the updated flag over the
-  control stream and the daemon updates `~/.ssh/config.d/tunn.conf` live:
+- **Zero-trust `Restricted: true` default for all new nodes & split `tunn.conf`
+  live sync:** Every node enrollment entry point—TUI `[1] nodes → i`, mobile/macOS
+  app `InviteSheet`, CLI `invite approve` and `node add`, Device self-enrollment
+  (`ssh tunn.sh connect | sh`), and `--ticket`—defaults newly enrolled nodes to
+  `Restricted: true` (zero lateral SSH access to other nodes in the room). When
+  an existing `device` runs `ssh tunn.sh connect | sh`, the relay does **not**
+  enroll the interactive Device key as a node; instead, it mints a short-lived
+  (5-minute), single-use, `Room.Rev`-bound enrollment ticket (`--enroll-ticket`)
+  with `Restricted: true`. Local `tunn connect` redeems the ticket with
+  `$data/host_ed25519` and omits `IdentityFile` from both `Host tunn.sh` and
+  `Host *.tunn` in `~/.ssh/config.d/tunn.conf`, so both room admin
+  (`ssh tunn.sh`) and outbound peer SSH (`ssh <peer>.tunn`) continue to require
+  the protected Device key (e.g., Secretive Touch ID) and an attacker who steals
+  `host_ed25519` from disk cannot laterally SSH into other nodes. If an admin
+  explicitly opts a node into full access—by unchecking `Restricted` during
+  invite approval, passing `--restricted=false` on the CLI, or toggling
+  `Restricted` off later via `e` in the TUI or node settings in the app—the
+  relay pushes the updated flag over the control stream and the daemon updates
+  `~/.ssh/config.d/tunn.conf` live:
   `Host tunn.sh` remains free of `IdentityFile` (room administration stays
   Touch-ID-gated; use the mobile app while away), while `Host *.tunn` pins
   `$data/host_ed25519` with `IdentitiesOnly yes` and `IdentityAgent none` so
@@ -279,8 +286,9 @@ flowchart LR
   joining node runs `tunn connect --code`, which loads or generates
   `$data/host_ed25519` and submits its public key over an isolated SSH
   connection; an authorized `device` key in the room must explicitly approve or
-  deny that `host_ed25519` SHA-256 fingerprint in the TUI, binding both
-  `Node.Key` and `Node.HostKey` at approval time.
+  deny that `host_ed25519` SHA-256 fingerprint in the TUI, app, or CLI (defaulting
+  to `Restricted: true`), binding both `Node.Key` and `Node.HostKey` at approval
+  time.
 - **App/device pairing (`KindDevice`):** Single-use, 5-minute TTL, 128-bit
   random URL-safe secret placed in the URL `#fragment` so browsers never send
   the secret in HTTP requests to the web origin. The app connects to `/v1/pair`

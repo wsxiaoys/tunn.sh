@@ -87,6 +87,7 @@ func (m Model) openInvite() (tea.Model, tea.Cmd) {
 		m.link.Cancel()
 	}
 	m.link = m.pairReg.Create(m.roomID, pair.KindNode)
+	m.inviteRestricted = true
 	m.mode = modePair
 	return m, nil
 }
@@ -124,12 +125,19 @@ func (m Model) pairKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		m.setFlash("copied the pairing link")
 		return m, tea.SetClipboard(m.pairLink(l.Secret))
+	case " ", "space":
+		if node && !l.Done() {
+			m.inviteRestricted = !m.inviteRestricted
+		}
 	case "r":
 		if l.Done() {
 			if node {
 				return m.openInvite()
 			}
 			return m.openPair()
+		}
+		if node {
+			m.inviteRestricted = !m.inviteRestricted
 		}
 	case "y", "Y":
 		if !pending {
@@ -138,7 +146,10 @@ func (m Model) pairKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		var name string
 		err := l.Approve(func(c pair.Claim) (string, error) {
 			if node {
-				nd, err := m.mesh.EnrollNode(m.roomID, c.Key, store.EnrollNodeOptions{Name: c.Label})
+				nd, err := m.mesh.EnrollNode(m.roomID, c.Key, store.EnrollNodeOptions{
+					Name:       c.Label,
+					Restricted: m.inviteRestricted,
+				})
 				name = nd.Name
 				return nd.Name, err
 			}
@@ -255,6 +266,12 @@ func (m Model) inviteView() string {
 	claim, pending := l.Pending()
 
 	title := t.Bold.Render("Invite a node") + t.Muted.Render(" · room "+m.roomID)
+	box := "[ ]"
+	if m.inviteRestricted {
+		box = "[x]"
+	}
+	restrictedRow := t.Text.Render(box+" Restricted") + t.Subtle.Render("  (space/r to toggle)")
+	restrictedHint := t.Muted.Render("Accepts connections, but cannot reach other nodes in the room.")
 	var status []string
 	switch {
 	case pending:
@@ -267,6 +284,9 @@ func (m Model) inviteView() string {
 		}
 		status = append(status,
 			t.Muted.Render(padRight("key", 8))+t.Text.Render(claim.Fingerprint),
+			"",
+			restrictedRow,
+			restrictedHint,
 			"",
 			t.Muted.Render("Approve only if you started this join."),
 			t.Key.Render("y")+t.Muted.Render(" approve   ")+t.Key.Render("n")+t.Muted.Render(" deny"),
@@ -281,6 +301,9 @@ func (m Model) inviteView() string {
 			"",
 			t.Muted.Render("code ") + t.Accent.Render(pair.GroupCode(l.Secret)) +
 				t.Muted.Render(fmt.Sprintf(" · single use · expires in %d:%02d", int(left.Minutes()), int(left.Seconds())%60)),
+			"",
+			restrictedRow,
+			restrictedHint,
 			"",
 			t.Muted.Render("Waiting for a node…"),
 		}

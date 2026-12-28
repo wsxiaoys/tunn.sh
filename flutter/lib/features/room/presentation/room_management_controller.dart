@@ -151,7 +151,7 @@ class RoomManagementController extends ChangeNotifier {
 
   Future<bool> approveInvite({
     required String name,
-    bool restricted = false,
+    bool restricted = true,
   }) async {
     return _run(() async {
       await _service.approveInvite(name: name, restricted: restricted);

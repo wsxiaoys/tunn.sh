@@ -213,7 +213,7 @@ func (s *Server) cmdInviteApprove(sess ssh.Session, res store.LookupResult, ok b
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
 	}
-	if l.Kind == pair.KindDevice && opts.flag("--restricted") {
+	if l.Kind == pair.KindDevice && opts.has("--restricted") {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: --restricted is only valid for node invites")
 		fmt.Fprintln(sess.Stderr())
 		s.writeInviteApproveHelp(sess.Stderr())
@@ -234,9 +234,13 @@ func (s *Server) cmdInviteApprove(sess ssh.Session, res store.LookupResult, ok b
 			if name == "" {
 				name = c.Label
 			}
+			restricted := true
+			if opts.has("--restricted") {
+				restricted = opts.flag("--restricted")
+			}
 			nd, err := s.Mesh.EnrollNode(res.Room.ID, c.Key, store.EnrollNodeOptions{
 				Name:       name,
-				Restricted: opts.flag("--restricted"),
+				Restricted: restricted,
 			})
 			enrolledName = nd.Name
 			return nd.Name, err
@@ -349,7 +353,7 @@ func (s *Server) writeInviteHelp(w io.Writer) {
 	lines := [][2]string{
 		{"create --kind <node|device> [--json]", "create a one-time node invite code or device pairing link"},
 		{"status <secret> [--json]", "check an invite's state and any pending claim"},
-		{"approve <secret> [--name <name>] [--restricted] [--json]", "approve a pending claim"},
+		{"approve <secret> [--name <name>] [--restricted=<bool>] [--json]", "approve a pending claim"},
 		{"deny <secret> [--json]", "deny a pending claim"},
 		{"cancel <secret> [--json]", "cancel an invite"},
 	}
@@ -390,12 +394,12 @@ func (s *Server) writeInviteStatusHelp(w io.Writer) {
 
 func (s *Server) writeInviteApproveHelp(w io.Writer) {
 	c := s.Public.SSH()
-	fmt.Fprintln(w, "usage: "+c+" invite approve <secret> [--name <name>] [--restricted] [--json]")
+	fmt.Fprintln(w, "usage: "+c+" invite approve <secret> [--name <name>] [--restricted=<bool>] [--json]")
 	fmt.Fprintln(w)
 	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
 	lines := [][2]string{
 		{"--name <name>", "override the member name"},
-		{"--restricted", "restrict the enrolled node (node invites only)"},
+		{"--restricted=<bool>", "restrict the enrolled node (node invites only, default true)"},
 		{"--json", "print result as JSON"},
 	}
 	for _, l := range lines {

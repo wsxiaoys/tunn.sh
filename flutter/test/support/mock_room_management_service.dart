@@ -147,7 +147,7 @@ class MockRoomManagementService implements RoomManagementService {
   @override
   Future<void> approveInvite({
     required String name,
-    bool restricted = false,
+    bool restricted = true,
   }) async {
     final current = _activeInvite;
     final claim = current?.pendingClaim;
