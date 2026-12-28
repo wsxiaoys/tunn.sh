@@ -12,10 +12,11 @@ A **room** groups the SSH public keys you authorize. Your SSH key is your
 identity—there is no separate account or password. Every key in a room is a
 **device**, a **node**, or both:
 
-- **Device** — what you use to access the room, whether through SSH on your
-  computer (`ssh`) or the paired tunn.sh app (`app`).
+- **Device (`device`)** — what you use to manage and access the room, whether
+  through SSH on your computer or the paired tunn.sh app.
 - **Node (`node`)** — a machine, container, or sandbox you want to reach,
-  running the `tunn` daemon under a local OS user.
+  running the `tunn` daemon under a local OS user (optionally restricted to
+  inbound-only access).
 
 See [Manage access](#8-manage-access) for what each role can do.
 
@@ -164,7 +165,7 @@ A few `tunn.sh`-specific behaviors to know:
   `::1`-bound dev servers (such as Node or Vite) work automatically.
   Non-loopback targets are rejected, and reverse port forwarding (`-R`) is not
   supported on nodes (to expose a local HTTP service publicly through the edge
-  server, see [Expose a local web app publicly](#expose-a-local-web-app-publicly-ssh--r)).
+  server, see [Expose a local web app publicly](#expose-a-local-web-app-publicly-tunn-expose--ssh--r)).
 - **Remote-SSH editors:** the embedded SSH server handles SFTP, local port
   forwarding, and OpenSSH keepalives (`keepalive@openssh.com`), so VS Code
   Remote-SSH, Cursor, and Zed work over direct QUIC or relay without extra
@@ -232,8 +233,11 @@ routed (multi-label names like `a.b.tunn` are rejected).
   exit host.
 - **Turn it off:** toggle the browser proxy or Exit Node off in the local panel
   (keeping the panel and persistent signal socket running), or run `tunn down`
-  to restore only the system PAC settings that `tunn` applied and stop and
-  remove the user service.
+  to stop the Device subsystem and restore only the system PAC settings that
+  `tunn` applied. Under the unified daemon, `tunn down` keeps the daemon and
+  user service running if Node (`tunn connect`) or Expose (`tunn expose`) is
+  still active, and stops and removes the OS service only once neither is
+  enabled.
 
 ### Expose a local web app publicly (`tunn expose` & `ssh -R`)
 
@@ -323,10 +327,12 @@ The native app embeds the same direct QUIC and session-resume engine as
 `tunn dial`. In addition to the terminal and **Files / Changes / Docs** panel,
 it adds:
 
-- an in-app browser for remote loopback services (`<node>.tunn:<port>`) with
-  pinned Web Apps, and
-- a structured **AI Chat** view when a node runs **herdr** with Claude Code,
-  Codex, OpenCode, Pi, or Antigravity.
+- an in-app **Web** browser for remote loopback services (`<node>.tunn:<port>`)
+  with **Bookmarks**, and
+- live agent monitoring and tab/pane switching — coding agents (**Claude Code**,
+  **Codex**, **OpenCode**, **Pi**, **Antigravity**) run in their own TUI in the
+  terminal while `tunn` tracks OSC 7501 agent status across **herdr**,
+  **Zellij**, **tuios**, **hc**, and **rex**.
 
 ## 6. Run in containers and cloud sandboxes
 
@@ -407,10 +413,11 @@ discover room nodes via `ssh tunn.sh info` and work on them over `<node>.tunn`.
   the machine it runs on. Run the agent on a node enrolled with a **node-only
   key** so the agent cannot manage the room (add or revoke keys, pair devices,
   or close the room).
-- **Why `herdr` for agent workflows:** choosing **herdr** during node setup
-  enables structured tab/pane switching, clickable OSC 8 links, and the live
-  **AI Chat** view in the tunn.sh app for **Claude Code**, **Codex**,
-  **OpenCode**, **Pi**, and **Antigravity**.
+- **Multiplexers for agent workflows:** choosing **herdr**, **Zellij**,
+  **tuios**, **hc**, or **rex** during node setup lets coding agents
+  (**Claude Code**, **Codex**, **OpenCode**, **Pi**, and **Antigravity**) run
+  in their own TUI in the terminal while surfacing structured tab/pane
+  switching and live OSC 7501 agent status in the tunn.sh app.
 - **Hosted cloud agents & mobile agent apps:** to connect a cloud coding agent
   (such as Codex, Grok Bot, or Duet) to your own machines as a device over
   `:443`, see [Connect cloud agents to your room](cloud-agents.md).
