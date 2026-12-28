@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/app_failure.dart';
-import 'package:tunn_app/core/native/tunn_socks_library.dart';
+import 'package:tunn_app/core/native/tunn_native_library.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 
 import '../../support/core_doubles.dart';
@@ -373,11 +373,11 @@ void main() {
     });
   });
 
-  group('TunnSocksLibrary.tryLoad', () {
+  group('TunnSocksLibrary via TunnNativeLibrary.tryLoad', () {
     test('iOS resolves the engine from the process image and degrades to null',
         () {
       var consulted = false;
-      final library = TunnSocksLibrary.tryLoad(
+      final native = TunnNativeLibrary.tryLoad(
         isIOS: true,
         environment: const {},
         processLibrary: () {
@@ -388,21 +388,21 @@ void main() {
       expect(consulted, isTrue);
       // A library carrying no tunn_socks_* symbols must degrade to null rather
       // than throwing.
-      expect(library, isNull);
+      expect(native?.socks, isNull);
     });
 
     test('iOS degrades to null when the process lookup throws', () {
-      final library = TunnSocksLibrary.tryLoad(
+      final native = TunnNativeLibrary.tryLoad(
         isIOS: true,
         environment: const {},
         processLibrary: () => throw StateError('no process image'),
       );
-      expect(library, isNull);
+      expect(native?.socks, isNull);
     });
 
     test('a non-iOS host does not consult the process image', () {
       var consulted = false;
-      TunnSocksLibrary.tryLoad(
+      TunnNativeLibrary.tryLoad(
         isIOS: false,
         overridePath: '/nonexistent/libtunn.dylib',
         environment: const {},

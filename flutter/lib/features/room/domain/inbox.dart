@@ -307,8 +307,6 @@ class InboxProjectionItem {
   /// alert state and transition timestamp as [entry].
   final bool isLiveAlert;
 
-  bool get isResolved => !isLiveAlert;
-
   /// True when the agent is currently online and still `blocked` on this alert.
   bool get isLiveBlocked =>
       isLiveAlert && entry.alertState == AgentState.blocked;
@@ -328,9 +326,6 @@ class InboxProjectionItem {
   /// entry or any still-live `blocked` entry (even if previously opened).
   bool get needsAttention =>
       entry.status == InboxItemStatus.unread || isLiveBlocked;
-
-  /// Counts toward the Inbox nav badge.
-  bool get countsTowardBadge => needsAttention;
 
   /// Effective timestamp for relative age display.
   String get effectiveTimestamp => entry.since.isNotEmpty
@@ -364,7 +359,6 @@ class InboxProjection {
     required this.needsActionItems,
     required this.recentItems,
     required this.unreadItems,
-    required this.allItems,
     required this.badgeCount,
     required this.workingCount,
     required this.idleCount,
@@ -374,7 +368,6 @@ class InboxProjection {
     needsActionItems: <InboxProjectionItem>[],
     recentItems: <InboxProjectionItem>[],
     unreadItems: <InboxProjectionItem>[],
-    allItems: <InboxProjectionItem>[],
     badgeCount: 0,
     workingCount: 0,
     idleCount: 0,
@@ -393,16 +386,11 @@ class InboxProjection {
   /// urgency.
   final List<InboxProjectionItem> unreadItems;
 
-  /// All persisted entries sorted chronologically newest-first.
-  final List<InboxProjectionItem> allItems;
-
   /// Nav badge count (equals [unreadItems.length]).
   final int badgeCount;
 
   final int workingCount;
   final int idleCount;
-
-  int get unreadCount => unreadItems.length;
 
   /// True when both [needsActionItems] and [recentItems] are empty.
   bool get isEmpty => needsActionItems.isEmpty && recentItems.isEmpty;
@@ -435,7 +423,6 @@ InboxProjection projectInbox(RoomInfo room, List<InboxEntry> entries) {
     }
   }
 
-  final allItems = <InboxProjectionItem>[];
   final unreadItems = <InboxProjectionItem>[];
   final needsActionItems = <InboxProjectionItem>[];
   final recentItems = <InboxProjectionItem>[];
@@ -456,7 +443,6 @@ InboxProjection projectInbox(RoomInfo room, List<InboxEntry> entries) {
       liveAgent: liveAgent,
       isLiveAlert: isLiveAlert,
     );
-    allItems.add(item);
     if (item.needsAttention) {
       unreadItems.add(item);
     }
@@ -470,13 +456,11 @@ InboxProjection projectInbox(RoomInfo room, List<InboxEntry> entries) {
   needsActionItems.sort(_compareUnreadProjectionItems);
   recentItems.sort(_compareAllProjectionItems);
   unreadItems.sort(_compareUnreadProjectionItems);
-  allItems.sort(_compareAllProjectionItems);
 
   return InboxProjection(
     needsActionItems: List<InboxProjectionItem>.unmodifiable(needsActionItems),
     recentItems: List<InboxProjectionItem>.unmodifiable(recentItems),
     unreadItems: List<InboxProjectionItem>.unmodifiable(unreadItems),
-    allItems: List<InboxProjectionItem>.unmodifiable(allItems),
     badgeCount: unreadItems.length,
     workingCount: workingCount,
     idleCount: idleCount,

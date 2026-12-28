@@ -125,15 +125,10 @@ class LiveSessionTabsSnapshot {
   const LiveSessionTabsSnapshot({
     required this.nodeName,
     required this.tabs,
-    this.isLiveConnected = true,
   });
 
   final String nodeName;
   final List<TerminalTab> tabs;
-
-  /// True when [tabs] come from a live connected `TermState` rather than
-  /// room-snapshot fallback tabs.
-  final bool isLiveConnected;
 }
 
 /// Resolves the ordered queue of other `blocked` agents in the room, excluding
@@ -227,7 +222,7 @@ List<BlockedAgentTarget> resolveBlockedAgentTargets({
 
   // 3. Reconcile with live connected TermState from open sessions.
   for (final session in liveSessions) {
-    if (!session.isLiveConnected || session.nodeName.isEmpty) continue;
+    if (session.nodeName.isEmpty) continue;
     final liveByTab = <String, TerminalTab>{
       for (final tab in session.tabs) tab.id: tab,
     };

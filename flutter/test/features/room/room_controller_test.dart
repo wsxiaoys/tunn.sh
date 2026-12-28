@@ -463,7 +463,7 @@ void main() {
     });
   });
 
-  group('applyWatchedLine / applyWatchedRoom', () {
+  group('applyWatchedRoom', () {
     test(
       'applies a valid watch snapshot without writing the local cache',
       () async {
@@ -486,7 +486,9 @@ void main() {
             },
           ],
         );
-        controller.applyWatchedLine(watchLine);
+        final parsed = RoomInfo.tryParse(watchLine);
+        expect(parsed, isNotNull);
+        controller.applyWatchedRoom(parsed!);
 
         expect(controller.status, RoomStatus.ready);
         expect(controller.errorMessage, isNull);
@@ -502,20 +504,10 @@ void main() {
     );
 
     test(
-      'ignores unparsable lines and watch error lines without entering error',
+      'RoomInfo.tryParse rejects unparsable lines and watch error notices',
       () async {
-        final repository = InMemoryRoomRepository(paired: true);
-        final controller = build(repository, FakeRoomClient(info: _cachedRoom));
-        await controller.init();
-        expect(controller.status, RoomStatus.ready);
-
-        controller
-          ..applyWatchedLine('{"error":"EOF"}')
-          ..applyWatchedLine('not json at all');
-
-        expect(controller.status, RoomStatus.ready);
-        expect(controller.errorMessage, isNull);
-        expect(controller.room!.nodes.single.name, 'laptop');
+        expect(RoomInfo.tryParse('{"error":"EOF"}'), isNull);
+        expect(RoomInfo.tryParse('not json at all'), isNull);
       },
     );
   });
@@ -1019,7 +1011,7 @@ void main() {
     );
 
     test(
-      'applyWatchedRoom and applyWatchedLine are no-ops after dispose',
+      'applyWatchedRoom is a no-op after dispose',
       () async {
         final repository = InMemoryRoomRepository(paired: true);
         final client = FakeRoomClient(info: _cachedRoom);
@@ -1031,15 +1023,6 @@ void main() {
         controller.dispose();
 
         controller.applyWatchedRoom(_freshRoom);
-        controller.applyWatchedLine(
-          jsonEncode({
-            'room': 'ab12',
-            'self': 'meng',
-            'nodes': [
-              {'name': 'gpu', 'status': 'online'},
-            ],
-          }),
-        );
 
         expect(controller.liveSnapshotVersion, versionBefore);
         expect(controller.room, roomBefore);

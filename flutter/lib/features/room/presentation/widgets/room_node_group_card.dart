@@ -225,8 +225,6 @@ class RoomNodeGroupCard extends StatelessWidget {
     required this.node,
     required this.agents,
     required this.isPinned,
-    required this.palette,
-    required this.now,
     required this.onOpenTerminal,
     required this.onTogglePin,
     required this.agentRowBuilder,
@@ -237,8 +235,6 @@ class RoomNodeGroupCard extends StatelessWidget {
   final RoomNode node;
   final List<RoomAgent> agents;
   final bool isPinned;
-  final AppPalette palette;
-  final DateTime now;
   final VoidCallback onOpenTerminal;
   final VoidCallback onTogglePin;
   final Widget Function(RoomAgent agent) agentRowBuilder;

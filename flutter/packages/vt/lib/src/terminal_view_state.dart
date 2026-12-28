@@ -384,11 +384,6 @@ class VtTerminalViewState extends State<VtTerminalView> {
     box?.stickToBottom = true;
   }
 
-  /// Updates the active selection mode ([VtSelectionMode.line] or
-  /// [VtSelectionMode.block]).
-  void setSelectionMode(VtSelectionMode mode) {
-    _selectionMode = mode;
-  }
 
   /// Installs a selection between [start] and [end] in the terminal engine.
   ///
@@ -491,22 +486,6 @@ class VtTerminalViewState extends State<VtTerminalView> {
     return _keyboard.paste(text, allowUnsafe: allowUnsafe, source: source);
   }
 
-  /// Reads plain text from the system [Clipboard] and pastes it through
-  /// [paste]. Returns `null` if the clipboard has no text.
-  Future<PasteResult?> pasteFromClipboard({bool allowUnsafe = false}) async {
-    if (widget.readOnly) {
-      return PasteResult.rejected;
-    }
-    final data = await Clipboard.getData(Clipboard.kTextPlain);
-    if (!mounted) {
-      return null;
-    }
-    final text = data?.text;
-    if (text == null || text.isEmpty) {
-      return null;
-    }
-    return paste(text, allowUnsafe: allowUnsafe);
-  }
 
   /// Maps a viewport-local [Offset] into a clamped 0-based [VtCellOffset].
   VtCellOffset localPositionToCell(Offset localPosition) {
@@ -675,7 +654,7 @@ VtTapTarget? _defaultTapTargetResolver(VtTerminal terminal, VtCellOffset cell) {
   }
   if (uri.scheme == 'file') {
     final rawUriPath = uri.host == '~' ? '~${uri.path}' : uri.path;
-    final decoded = _decodePercentEncodedPath(rawUriPath);
+    final decoded = decodePercentEncodedPath(rawUriPath);
     if (decoded.isEmpty) {
       return null;
     }
@@ -684,7 +663,9 @@ VtTapTarget? _defaultTapTargetResolver(VtTerminal terminal, VtCellOffset cell) {
   return null;
 }
 
-String _decodePercentEncodedPath(String path) {
+/// Decodes percent-encoded segments of a POSIX file URI path, preserving any
+/// malformed percent sequence verbatim.
+String decodePercentEncodedPath(String path) {
   if (!path.contains('%')) {
     return path;
   }

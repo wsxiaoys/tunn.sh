@@ -39,9 +39,6 @@ const PaletteSpec _kanagawaSpec = PaletteSpec(
     brightMagenta: Color(0xFF938AA9),
     brightCyan: Color(0xFF7AA89F),
     brightWhite: Color(0xFFDCD7BA),
-    searchHitBackground: Color(0xFFE6C384),
-    searchHitBackgroundCurrent: Color(0xFF7E9CD8),
-    searchHitForeground: Color(0xFF16161D),
   ),
   terminalLight: _lightFallbackTerminal,
 );
@@ -85,9 +82,6 @@ const PaletteSpec _nightOwlSpec = PaletteSpec(
     brightMagenta: Color(0xFFC792EA),
     brightCyan: Color(0xFF7FDBCA),
     brightWhite: Color(0xFFFFFFFF),
-    searchHitBackground: Color(0xFFFFEB95),
-    searchHitBackgroundCurrent: Color(0xFF82AAFF),
-    searchHitForeground: Color(0xFF011627),
   ),
   terminalLight: _lightFallbackTerminal,
 );
@@ -131,9 +125,6 @@ const PaletteSpec _palenightSpec = PaletteSpec(
     brightMagenta: Color(0xFFE1ACFF),
     brightCyan: Color(0xFFA3F7FF),
     brightWhite: Color(0xFFFFFFFF),
-    searchHitBackground: Color(0xFFFFCB6B),
-    searchHitBackgroundCurrent: Color(0xFFC792EA),
-    searchHitForeground: Color(0xFF202331),
   ),
   terminalLight: _lightFallbackTerminal,
 );
@@ -177,9 +168,6 @@ const PaletteSpec _synthwaveSpec = PaletteSpec(
     brightMagenta: Color(0xFFFF7EDB),
     brightCyan: Color(0xFFFEDE5D),
     brightWhite: Color(0xFFFFFFFF),
-    searchHitBackground: Color(0xFFFFD866),
-    searchHitBackgroundCurrent: Color(0xFFFF7EDB),
-    searchHitForeground: Color(0xFF191528),
   ),
   terminalLight: _lightFallbackTerminal,
 );
@@ -223,9 +211,6 @@ const PaletteSpec _githubDarkSpec = PaletteSpec(
     brightMagenta: Color(0xFFBC8CFF),
     brightCyan: Color(0xFF39C5CF),
     brightWhite: Color(0xFFFFFFFF),
-    searchHitBackground: Color(0xFFD29922),
-    searchHitBackgroundCurrent: Color(0xFF58A6FF),
-    searchHitForeground: Color(0xFF0D1117),
   ),
   terminalLight: _lightFallbackTerminal,
 );
@@ -269,9 +254,6 @@ const PaletteSpec _horizonSpec = PaletteSpec(
     brightMagenta: Color(0xFFF075B5),
     brightCyan: Color(0xFF6BE4E6),
     brightWhite: Color(0xFFE5E5E5),
-    searchHitBackground: Color(0xFFFAB795),
-    searchHitBackgroundCurrent: Color(0xFF29D398),
-    searchHitForeground: Color(0xFF16161C),
   ),
   terminalLight: _lightFallbackTerminal,
 );
@@ -315,9 +297,6 @@ const PaletteSpec _icebergSpec = PaletteSpec(
     brightMagenta: Color(0xFFADA0D3),
     brightCyan: Color(0xFF95C4CE),
     brightWhite: Color(0xFFD2D4DE),
-    searchHitBackground: Color(0xFFE2A478),
-    searchHitBackgroundCurrent: Color(0xFF84A0C6),
-    searchHitForeground: Color(0xFF101219),
   ),
   terminalLight: _lightFallbackTerminal,
 );
@@ -361,9 +340,6 @@ const PaletteSpec _sonokaiSpec = PaletteSpec(
     brightMagenta: Color(0xFFB39DF3),
     brightCyan: Color(0xFF76CCE0),
     brightWhite: Color(0xFFF4F3F1),
-    searchHitBackground: Color(0xFFE7C664),
-    searchHitBackgroundCurrent: Color(0xFF9ED072),
-    searchHitForeground: Color(0xFF22242A),
   ),
   terminalLight: _lightFallbackTerminal,
 );
@@ -407,9 +383,6 @@ const PaletteSpec _zenburnSpec = PaletteSpec(
     brightMagenta: Color(0xFFEC93D3),
     brightCyan: Color(0xFF93E0E3),
     brightWhite: Color(0xFFFFFFFF),
-    searchHitBackground: Color(0xFFF0DFAF),
-    searchHitBackgroundCurrent: Color(0xFF93E0E3),
-    searchHitForeground: Color(0xFF313131),
   ),
   terminalLight: _lightFallbackTerminal,
 );
@@ -453,9 +426,6 @@ const PaletteSpec _carbonfoxSpec = PaletteSpec(
     brightMagenta: Color(0xFFC8A5FF),
     brightCyan: Color(0xFF52BDFF),
     brightWhite: Color(0xFFE4E4E5),
-    searchHitBackground: Color(0xFF08BDBA),
-    searchHitBackgroundCurrent: Color(0xFF78A9FF),
-    searchHitForeground: Color(0xFF0C0C0C),
   ),
   terminalLight: _lightFallbackTerminal,
 );
@@ -499,9 +469,6 @@ const PaletteSpec _poimandresSpec = PaletteSpec(
     brightMagenta: Color(0xFFFCC5E9),
     brightCyan: Color(0xFFADD7FF),
     brightWhite: Color(0xFFFFFFFF),
-    searchHitBackground: Color(0xFFFFFAC2),
-    searchHitBackgroundCurrent: Color(0xFF5DE4C7),
-    searchHitForeground: Color(0xFF171922),
   ),
   terminalLight: _lightFallbackTerminal,
 );

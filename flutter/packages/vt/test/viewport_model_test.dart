@@ -428,9 +428,7 @@ void main() {
         expect(row1.codePointAt(11), 0); // trailing empty cell
 
         expect(row0.isWrapped, isFalse);
-        expect(row0.isWrapContinuation, isFalse);
         expect(row1.isWrapped, isTrue);
-        expect(row1.isWrapContinuation, isTrue);
 
         // Out-of-range column accessors throw RangeError.
         expect(() => row0.codePointAt(-1), throwsRangeError);
@@ -465,10 +463,9 @@ void main() {
         for (var y = 0; y < frame.rows; y++) {
           final row = frame.viewportRows[y];
           final gridRow = terminal.gridRef(GridPoint.viewport(0, y))!.row;
-          // Pin the exact engine source: VtFrameRow.isWrapped and
-          // isWrapContinuation both mirror GridRow.isWrapContinuation.
+          // Pin the exact engine source: VtFrameRow.isWrapped mirrors
+          // GridRow.isWrapContinuation.
           expect(row.isWrapped, gridRow.isWrapContinuation);
-          expect(row.isWrapContinuation, gridRow.isWrapContinuation);
         }
 
         expect(frame.viewportRows[0].text, '0123456789');
@@ -477,13 +474,9 @@ void main() {
         expect(frame.viewportRows[3].text, 'short');
 
         expect(frame.viewportRows[0].isWrapped, isFalse);
-        expect(frame.viewportRows[0].isWrapContinuation, isFalse);
         expect(frame.viewportRows[1].isWrapped, isTrue);
-        expect(frame.viewportRows[1].isWrapContinuation, isTrue);
         expect(frame.viewportRows[2].isWrapped, isTrue);
-        expect(frame.viewportRows[2].isWrapContinuation, isTrue);
         expect(frame.viewportRows[3].isWrapped, isFalse);
-        expect(frame.viewportRows[3].isWrapContinuation, isFalse);
 
         // Confirm engine's GridRow.isWrapped is the *other* side (row 0 wraps
         // onto row 1; row 2 does not wrap onto row 3).

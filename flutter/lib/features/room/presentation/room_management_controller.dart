@@ -431,26 +431,8 @@ class RoomManagementController extends ChangeNotifier {
     return completer.future;
   }
 
-  static bool _sameNodes(List<RoomNode> a, List<RoomNode> b) {
-    if (identical(a, b)) return true;
-    if (a.length != b.length) return false;
-    for (var i = 0; i < a.length; i++) {
-      final na = a[i];
-      final nb = b[i];
-      if (na.name != nb.name ||
-          na.status != nb.status ||
-          na.platform != nb.platform ||
-          na.note != nb.note ||
-          na.restricted != nb.restricted ||
-          na.relay != nb.relay ||
-          na.nat != nb.nat ||
-          na.hostKey != nb.hostKey ||
-          na.shell != nb.shell) {
-        return false;
-      }
-    }
-    return true;
-  }
+  static bool _sameNodes(List<RoomNode> a, List<RoomNode> b) =>
+      sameRoomNodes(a, b);
 
   static String _formatError(Object error) {
     if (error is AppFailure) {

@@ -273,6 +273,30 @@ class RoomAgentsBlob {
   }
 }
 
+/// Structural equality over two [RoomNode] lists, optionally including
+/// [RoomNode.hasVerifiedAgentsSnapshot] and [RoomNode.agents].
+bool sameRoomNodes(
+  List<RoomNode> a,
+  List<RoomNode> b, {
+  bool includeAgents = false,
+}) {
+  if (identical(a, b)) return true;
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    final na = a[i];
+    final nb = b[i];
+    if (!na.sameMetadataAs(nb)) {
+      return false;
+    }
+    if (includeAgents &&
+        (na.hasVerifiedAgentsSnapshot != nb.hasVerifiedAgentsSnapshot ||
+            !listEquals(na.agents, nb.agents))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /// Wire status of a node in `ssh tunn.sh info --json`.
 enum NodeStatus {
   online('online'),
@@ -338,6 +362,18 @@ class RoomNode {
   /// multiplexer key to offer. Empty when the node advertised none (an old
   /// node).
   final String shell;
+
+  /// Whether this node matches [other] across all non-agent metadata fields.
+  bool sameMetadataAs(RoomNode other) =>
+      name == other.name &&
+      status == other.status &&
+      platform == other.platform &&
+      note == other.note &&
+      restricted == other.restricted &&
+      relay == other.relay &&
+      nat == other.nat &&
+      hostKey == other.hostKey &&
+      shell == other.shell;
 
   /// Coding agents decoded from [agentsBlob] for rendering. Live-only:
   /// intentionally omitted from [toJson] so the local cold-start cache never

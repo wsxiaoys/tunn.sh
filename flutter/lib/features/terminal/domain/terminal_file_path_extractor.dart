@@ -1,3 +1,5 @@
+import 'package:vt/vt.dart' show decodePercentEncodedPath;
+
 /// A tappable target extracted from a terminal cell: either an `http://` /
 /// `https://` URL or a file/directory path (from an OSC 8 `file://` hyperlink
 /// or plain terminal text).
@@ -66,7 +68,7 @@ final _digitsOnlyPattern = RegExp(r'^[0-9]+$');
 /// percent-encoded path segments and extracting optional line/column anchors.
 TerminalFilePathTarget? parseOsc8FileUri(Uri uri) {
   final rawUriPath = uri.host == '~' ? '~${uri.path}' : uri.path;
-  var decodedPath = _decodePercentEncodedPath(rawUriPath);
+  var decodedPath = decodePercentEncodedPath(rawUriPath);
   if (decodedPath.isEmpty) {
     return null;
   }
@@ -211,24 +213,6 @@ String trimTrailingTargetPunctuation(String token) {
   return token.substring(0, end);
 }
 
-String _decodePercentEncodedPath(String path) {
-  if (!path.contains('%')) {
-    return path;
-  }
-  return path
-      .split('/')
-      .map((segment) {
-        if (!segment.contains('%')) {
-          return segment;
-        }
-        try {
-          return Uri.decodeComponent(segment);
-        } on ArgumentError {
-          return segment;
-        }
-      })
-      .join('/');
-}
 
 bool _isPathLeftBoundary(int codeUnit) {
   if (codeUnit > 0x7F) {

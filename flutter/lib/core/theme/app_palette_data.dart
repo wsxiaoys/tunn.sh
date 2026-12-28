@@ -22,9 +22,6 @@ const AppTerminalTheme _lightFallbackTerminal = AppTerminalTheme(
   brightMagenta: Color(0xFFA626A4),
   brightCyan: Color(0xFF0184BC),
   brightWhite: Color(0xFF383A42),
-  searchHitBackground: Color(0xFFE5C07B),
-  searchHitBackgroundCurrent: Color(0xFF61AFEF),
-  searchHitForeground: Color(0xFFECEFF4),
 );
 
 /// The value table for [palette].
@@ -114,9 +111,6 @@ const PaletteSpec _tunnSpec = PaletteSpec(
     brightMagenta: Color(0xFFD9B0F0),
     brightCyan: Color(0xFFA0E8DB),
     brightWhite: Color(0xFFF5F5F5),
-    searchHitBackground: Color(0xFFE8D48A),
-    searchHitBackgroundCurrent: Color(0xFF7DD3A8),
-    searchHitForeground: Color(0xFF161616),
   ),
   terminalLight: AppTerminalTheme(
     cursor: Color(0xFF177A52),
@@ -139,9 +133,6 @@ const PaletteSpec _tunnSpec = PaletteSpec(
     brightMagenta: Color(0xFFA626A4),
     brightCyan: Color(0xFF0184BC),
     brightWhite: Color(0xFFA6A8AD),
-    searchHitBackground: Color(0xFFC18401),
-    searchHitBackgroundCurrent: Color(0xFF50A14F),
-    searchHitForeground: Color(0xFFF6F6F4),
   ),
 );
 
@@ -184,9 +175,6 @@ const PaletteSpec _catppuccinSpec = PaletteSpec(
     brightMagenta: Color(0xFFF5C2E7),
     brightCyan: Color(0xFF94E2D5),
     brightWhite: Color(0xFFA6ADC8),
-    searchHitBackground: Color(0xFFF9E2AF),
-    searchHitBackgroundCurrent: Color(0xFFA6E3A1),
-    searchHitForeground: Color(0xFF0F0F18),
   ),
   terminalLight: AppTerminalTheme(
     cursor: Color(0xFF4C4F69),
@@ -209,9 +197,6 @@ const PaletteSpec _catppuccinSpec = PaletteSpec(
     brightMagenta: Color(0xFFEA76CB),
     brightCyan: Color(0xFF179299),
     brightWhite: Color(0xFFBCC0CC),
-    searchHitBackground: Color(0xFFDF8E1D),
-    searchHitBackgroundCurrent: Color(0xFF40A02B),
-    searchHitForeground: Color(0xFFEFF1F5),
   ),
 );
 
@@ -254,9 +239,6 @@ const PaletteSpec _tokyoNightSpec = PaletteSpec(
     brightMagenta: Color(0xFFBB9AF7),
     brightCyan: Color(0xFF7DCFFF),
     brightWhite: Color(0xFFC0CAF5),
-    searchHitBackground: Color(0xFFE0AF68),
-    searchHitBackgroundCurrent: Color(0xFF7AA2F7),
-    searchHitForeground: Color(0xFF0A0E1A),
   ),
   terminalLight: AppTerminalTheme(
     cursor: Color(0xFF3760BF),
@@ -279,9 +261,6 @@ const PaletteSpec _tokyoNightSpec = PaletteSpec(
     brightMagenta: Color(0xFF9854F1),
     brightCyan: Color(0xFF007197),
     brightWhite: Color(0xFF3760BF),
-    searchHitBackground: Color(0xFF8C6C3E),
-    searchHitBackgroundCurrent: Color(0xFF2E7DE9),
-    searchHitForeground: Color(0xFFE9ECF5),
   ),
 );
 
@@ -324,9 +303,6 @@ const PaletteSpec _draculaSpec = PaletteSpec(
     brightMagenta: Color(0xFFFF92DF),
     brightCyan: Color(0xFFA4FFFF),
     brightWhite: Color(0xFFFFFFFF),
-    searchHitBackground: Color(0xFFF1FA8C),
-    searchHitBackgroundCurrent: Color(0xFF50FA7B),
-    searchHitForeground: Color(0xFF15161E),
   ),
   terminalLight: AppTerminalTheme(
     cursor: Color(0xFF282A36),
@@ -349,9 +325,6 @@ const PaletteSpec _draculaSpec = PaletteSpec(
     brightMagenta: Color(0xFFA93478),
     brightCyan: Color(0xFF066B7B),
     brightWhite: Color(0xFF282A36),
-    searchHitBackground: Color(0xFFF1C40F),
-    searchHitBackgroundCurrent: Color(0xFF50FA7B),
-    searchHitForeground: Color(0xFF282A36),
   ),
 );
 
@@ -394,9 +367,6 @@ const PaletteSpec _nordSpec = PaletteSpec(
     brightMagenta: Color(0xFFB48EAD),
     brightCyan: Color(0xFF8FBCBB),
     brightWhite: Color(0xFFECEFF4),
-    searchHitBackground: Color(0xFFEBCB8B),
-    searchHitBackgroundCurrent: Color(0xFF88C0D0),
-    searchHitForeground: Color(0xFF1E222B),
   ),
   terminalLight: AppTerminalTheme(
     cursor: Color(0xFF2E3440),
@@ -419,9 +389,6 @@ const PaletteSpec _nordSpec = PaletteSpec(
     brightMagenta: Color(0xFF8F5E84),
     brightCyan: Color(0xFF548E9B),
     brightWhite: Color(0xFF2E3440),
-    searchHitBackground: Color(0xFFEBCB8B),
-    searchHitBackgroundCurrent: Color(0xFF88C0D0),
-    searchHitForeground: Color(0xFF2E3440),
   ),
 );
 
@@ -464,9 +431,6 @@ const PaletteSpec _gruvboxSpec = PaletteSpec(
     brightMagenta: Color(0xFFD3869B),
     brightCyan: Color(0xFF8EC07C),
     brightWhite: Color(0xFFEBDBB2),
-    searchHitBackground: Color(0xFFD79921),
-    searchHitBackgroundCurrent: Color(0xFF98971A),
-    searchHitForeground: Color(0xFF1A1B1B),
   ),
   terminalLight: AppTerminalTheme(
     cursor: Color(0xFF3C3836),
@@ -489,9 +453,6 @@ const PaletteSpec _gruvboxSpec = PaletteSpec(
     brightMagenta: Color(0xFF8F3F71),
     brightCyan: Color(0xFF427B58),
     brightWhite: Color(0xFF3C3836),
-    searchHitBackground: Color(0xFFD79921),
-    searchHitBackgroundCurrent: Color(0xFF98971A),
-    searchHitForeground: Color(0xFFFBF1C7),
   ),
 );
 
@@ -534,9 +495,6 @@ const PaletteSpec _solarizedSpec = PaletteSpec(
     brightMagenta: Color(0xFF6C71C4),
     brightCyan: Color(0xFF93A1A1),
     brightWhite: Color(0xFFFDF6E3),
-    searchHitBackground: Color(0xFFB58900),
-    searchHitBackgroundCurrent: Color(0xFF268BD2),
-    searchHitForeground: Color(0xFF002731),
   ),
   terminalLight: AppTerminalTheme(
     cursor: Color(0xFF586E75),
@@ -559,9 +517,6 @@ const PaletteSpec _solarizedSpec = PaletteSpec(
     brightMagenta: Color(0xFF6C71C4),
     brightCyan: Color(0xFF93A1A1),
     brightWhite: Color(0xFFFDF6E3),
-    searchHitBackground: Color(0xFFB58900),
-    searchHitBackgroundCurrent: Color(0xFF268BD2),
-    searchHitForeground: Color(0xFFFDF6E3),
   ),
 );
 
@@ -604,9 +559,6 @@ const PaletteSpec _oneDarkSpec = PaletteSpec(
     brightMagenta: Color(0xFFC678DD),
     brightCyan: Color(0xFF56B6C2),
     brightWhite: Color(0xFFC8CCD4),
-    searchHitBackground: Color(0xFFE5C07B),
-    searchHitBackgroundCurrent: Color(0xFF61AFEF),
-    searchHitForeground: Color(0xFF181A20),
   ),
   terminalLight: _lightFallbackTerminal,
 );
@@ -650,9 +602,6 @@ const PaletteSpec _rosePineSpec = PaletteSpec(
     brightMagenta: Color(0xFFC4A7E7),
     brightCyan: Color(0xFFEBBCBA),
     brightWhite: Color(0xFFE0DEF4),
-    searchHitBackground: Color(0xFFF6C177),
-    searchHitBackgroundCurrent: Color(0xFFC4A7E7),
-    searchHitForeground: Color(0xFF191724),
   ),
   terminalLight: AppTerminalTheme(
     cursor: Color(0xFF575279),
@@ -675,9 +624,6 @@ const PaletteSpec _rosePineSpec = PaletteSpec(
     brightMagenta: Color(0xFF907AA9),
     brightCyan: Color(0xFFD7827E),
     brightWhite: Color(0xFF575279),
-    searchHitBackground: Color(0xFFF6C177),
-    searchHitBackgroundCurrent: Color(0xFFC4A7E7),
-    searchHitForeground: Color(0xFFFFFAF3),
   ),
 );
 
@@ -720,9 +666,6 @@ const PaletteSpec _everforestSpec = PaletteSpec(
     brightMagenta: Color(0xFFD699B6),
     brightCyan: Color(0xFF83C092),
     brightWhite: Color(0xFFD3C6AA),
-    searchHitBackground: Color(0xFFDBBC7F),
-    searchHitBackgroundCurrent: Color(0xFFA7C080),
-    searchHitForeground: Color(0xFF1E2326),
   ),
   terminalLight: AppTerminalTheme(
     cursor: Color(0xFF5C6A72),
@@ -745,9 +688,6 @@ const PaletteSpec _everforestSpec = PaletteSpec(
     brightMagenta: Color(0xFFDF69BA),
     brightCyan: Color(0xFF35A77C),
     brightWhite: Color(0xFF5C6A72),
-    searchHitBackground: Color(0xFFDBBC7F),
-    searchHitBackgroundCurrent: Color(0xFFA7C080),
-    searchHitForeground: Color(0xFFFDF6E3),
   ),
 );
 
@@ -790,9 +730,6 @@ const PaletteSpec _monokaiSpec = PaletteSpec(
     brightMagenta: Color(0xFFAE81FF),
     brightCyan: Color(0xFFA1EFE4),
     brightWhite: Color(0xFFFFFFFF),
-    searchHitBackground: Color(0xFFE6DB74),
-    searchHitBackgroundCurrent: Color(0xFFA6E22E),
-    searchHitForeground: Color(0xFF1B1C1A),
   ),
   terminalLight: AppTerminalTheme(
     cursor: Color(0xFF272822),
@@ -815,9 +752,6 @@ const PaletteSpec _monokaiSpec = PaletteSpec(
     brightMagenta: Color(0xFF9E6FFE),
     brightCyan: Color(0xFF1F9EAA),
     brightWhite: Color(0xFF272822),
-    searchHitBackground: Color(0xFFE6DB74),
-    searchHitBackgroundCurrent: Color(0xFFA6E22E),
-    searchHitForeground: Color(0xFFF7F7EF),
   ),
 );
 
@@ -860,9 +794,6 @@ const PaletteSpec _ayuDarkSpec = PaletteSpec(
     brightMagenta: Color(0xFFFF8F40),
     brightCyan: Color(0xFF95E6CB),
     brightWhite: Color(0xFFE6E1CF),
-    searchHitBackground: Color(0xFFFFB454),
-    searchHitBackgroundCurrent: Color(0xFF59C2FF),
-    searchHitForeground: Color(0xFF0B0E14),
   ),
   terminalLight: _lightFallbackTerminal,
 );

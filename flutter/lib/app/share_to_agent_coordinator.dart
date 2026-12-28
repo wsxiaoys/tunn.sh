@@ -375,38 +375,14 @@ class ShareToAgentCoordinator {
     required RoomNode node,
     required TerminalSessionController? session,
     required String? home,
-  }) {
-    final seen = <String>{};
-    final out = <String>[];
-    void add(String? raw) {
-      if (raw == null || raw.isEmpty) {
-        return;
-      }
-      final normalized = normalizeFolderPath(raw);
-      if (normalized.isEmpty ||
-          isTransientFolderPath(normalized) ||
-          !seen.add(normalized)) {
-        return;
-      }
-      out.add(normalized);
-    }
-
-    if (session != null) {
-      add(session.cwd);
-      for (final tab in session.tabs) {
-        add(tab.cwd);
-      }
-    }
-    for (final agent in node.agents) {
-      add(agent.cwd);
-    }
-    add(home);
-
-    if (out.length > 10) {
-      return List<String>.unmodifiable(out.sublist(0, 10));
-    }
-    return List<String>.unmodifiable(out);
-  }
+  }) => collectRecentFolderSuggestions(<String?>[
+    if (session != null) ...[
+      session.cwd,
+      for (final tab in session.tabs) tab.cwd,
+    ],
+    for (final agent in node.agents) agent.cwd,
+    home,
+  ]);
 
   Future<ShareToAgentAttachment?> _handleAnnotateAttachment(
     ShareToAgentAttachment attachment,

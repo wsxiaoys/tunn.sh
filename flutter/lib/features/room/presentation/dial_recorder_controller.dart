@@ -349,7 +349,6 @@ class DialRecorderController extends ChangeNotifier {
           : '';
       _recordEvent(
         'netcheck: nat=$nat external=$external relay=$rttText$region',
-        rttMs: rttMs,
       );
     } catch (error) {
       if (_cancelled || _disposed) return;
@@ -377,12 +376,9 @@ class DialRecorderController extends ChangeNotifier {
         relayHostKey: effectiveRelayHostKey,
       );
       if (_cancelled || _disposed) return;
-      final best = result.best;
       _recordEvent(
         'ping ${node.name}: ${_formatPingSummary(result)}',
         node: node.name,
-        routeKind: best?.route,
-        rttMs: best?.avgMs.round(),
       );
     } catch (error) {
       if (_cancelled || _disposed) return;
@@ -459,12 +455,7 @@ class DialRecorderController extends ChangeNotifier {
                     '${route.reconnect != null ? ' · ${route.reconnect!.summary}' : ''})'
               : 'dial ${node.name}: route=$routeLabel'
                     '${rttMs != null ? ' rtt=${rttMs}ms' : ''}';
-          _recordEvent(
-            msg,
-            node: node.name,
-            routeKind: route.kind,
-            rttMs: rttMs,
-          );
+          _recordEvent(msg, node: node.name);
         } else {
           _notify();
         }
@@ -526,15 +517,9 @@ class DialRecorderController extends ChangeNotifier {
           node: node.name,
         );
       } else if (!_cancelled && !_disposed) {
-        final route = _activeRoute;
-        final rttMs = route != null && route.rtt > Duration.zero
-            ? route.rtt.inMilliseconds
-            : null;
         _recordEvent(
           'dial ${node.name}: hold complete (${_holdDuration.inSeconds}s)',
           node: node.name,
-          routeKind: route?.kind,
-          rttMs: rttMs,
         );
       }
     } finally {
@@ -576,23 +561,12 @@ class DialRecorderController extends ChangeNotifier {
     }
   }
 
-  void _recordEvent(
-    String message, {
-    String? node,
-    String? routeKind,
-    int? rttMs,
-  }) {
+  void _recordEvent(String message, {String? node}) {
     if (_events.length >= maxDialRecorderEvents) {
       _events.removeRange(0, _events.length - maxDialRecorderEvents + 1);
     }
     _events.add(
-      DialRecorderEvent(
-        timestamp: _clock(),
-        message: message,
-        node: node,
-        routeKind: routeKind,
-        rttMs: rttMs,
-      ),
+      DialRecorderEvent(timestamp: _clock(), message: message, node: node),
     );
     _notify();
   }

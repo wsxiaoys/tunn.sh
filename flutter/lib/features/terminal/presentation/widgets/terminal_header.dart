@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
+import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
@@ -222,7 +223,7 @@ class TerminalMetaRow extends StatelessWidget {
     final connected = session.isConnected;
     final fullCwd = session.cwd;
     final cwdLabel = fullCwd != null
-        ? statusBarBaseName(fullCwd)
+        ? baseName(fullCwd)
         : session.cwdPlaceholder;
     final branch = connected ? session.gitBranch : null;
     // While the resume link is detached the cwd/stats polls time out and are
@@ -292,22 +293,6 @@ class TerminalMetaRow extends StatelessWidget {
   }
 }
 
-/// The basename of a shell path: `~` and `/` stay as-is, a trailing slash is
-/// dropped.
-String statusBarBaseName(String path) {
-  if (path.isEmpty) {
-    return path;
-  }
-  var trimmed = path;
-  while (trimmed.length > 1 && trimmed.endsWith('/')) {
-    trimmed = trimmed.substring(0, trimmed.length - 1);
-  }
-  if (trimmed == '/') {
-    return '/';
-  }
-  final slash = trimmed.lastIndexOf('/');
-  return slash == -1 ? trimmed : trimmed.substring(slash + 1);
-}
 
 class _CwdLabel extends StatelessWidget {
   const _CwdLabel({

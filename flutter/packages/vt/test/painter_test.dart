@@ -1436,21 +1436,15 @@ void main() {
         const total = TerminalPainter.maxColorCacheEntries + 128;
         for (var i = 0; i < total; i++) {
           final color = Color(0xFF000000 | (i + 1));
-          painter.paintCell(
-            canvas,
-            Offset.zero,
-            text: 'A',
-            width: CellWidth.narrow,
-            foreground: color,
-            background: const Color(0xFF202020),
+          final row = _makeRow(
+            viewportY: 0,
+            cells: const <String>['A', '─'],
+            widths: const <CellWidth>[CellWidth.narrow, CellWidth.narrow],
+            foregrounds: <Color?>[color, color],
+            backgrounds: const <Color?>[Color(0xFF202020), null],
           );
-          painter.paintCell(
-            canvas,
-            Offset.zero,
-            text: '─',
-            width: CellWidth.narrow,
-            foreground: color,
-          );
+          final frame = _makeFrame(painter, <VtFrameRow>[row], theme: _kTheme);
+          painter.paint(canvas, frame, offset: Offset.zero, paintAll: true);
         }
       } finally {
         recorder.endRecording().dispose();

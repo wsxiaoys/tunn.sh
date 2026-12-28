@@ -149,29 +149,6 @@ class TerminalKeyboardItem {
       Object.hash(id, kind, label, action, text, controlKey, submit);
 }
 
-const defaultTerminalKeyboardActions = [
-  TerminalKeyboardAction.escape,
-  TerminalKeyboardAction.tab,
-  TerminalKeyboardAction.enter,
-  TerminalKeyboardAction.paste,
-  TerminalKeyboardAction.control,
-  TerminalKeyboardAction.alt,
-  TerminalKeyboardAction.controlC,
-  TerminalKeyboardAction.home,
-  TerminalKeyboardAction.end,
-  TerminalKeyboardAction.pageUp,
-  TerminalKeyboardAction.pageDown,
-  TerminalKeyboardAction.functionKeys,
-  TerminalKeyboardAction.pipe,
-  TerminalKeyboardAction.slash,
-  TerminalKeyboardAction.dash,
-  TerminalKeyboardAction.colon,
-  TerminalKeyboardAction.arrowUp,
-  TerminalKeyboardAction.arrowDown,
-  TerminalKeyboardAction.arrowLeft,
-  TerminalKeyboardAction.arrowRight,
-];
-
 const legacyDefaultTerminalKeyboardActions = [
   TerminalKeyboardAction.escape,
   TerminalKeyboardAction.control,

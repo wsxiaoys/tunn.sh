@@ -10,7 +10,6 @@ class TerminalVideoFullscreenPage extends StatefulWidget {
   const TerminalVideoFullscreenPage({
     required this.controller,
     required this.palette,
-    required this.brightness,
     required this.initialMuted,
     required this.initialSpeed,
     required this.onMutedChanged,
@@ -23,7 +22,6 @@ class TerminalVideoFullscreenPage extends StatefulWidget {
   final VideoPlayerController controller;
   final String? title;
   final AppPalette palette;
-  final Brightness brightness;
   final bool initialMuted;
   final double initialSpeed;
   final ValueChanged<bool> onMutedChanged;

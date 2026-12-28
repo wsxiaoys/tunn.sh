@@ -236,7 +236,7 @@ void main() {
     await openBrowser(tester);
     expect(proxy.isRunning, isTrue);
 
-    controller.showOnboarding();
+    unawaited(controller.disconnect());
     await settle(tester);
 
     expect(backend.stoppedAddrs, ['127.0.0.1:54321']);

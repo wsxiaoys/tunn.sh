@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
@@ -738,11 +739,11 @@ void main() {
       expect(find.text('feat/optimistic'), findsOneWidget);
     });
 
-    test('statusBarBaseName returns the folder name', () {
-      expect(statusBarBaseName('/home/user/project'), 'project');
-      expect(statusBarBaseName('/home/user/project/'), 'project');
-      expect(statusBarBaseName('/'), '/');
-      expect(statusBarBaseName('~'), '~');
+    test('baseName returns the folder name', () {
+      expect(baseName('/home/user/project'), 'project');
+      expect(baseName('/home/user/project/'), 'project');
+      expect(baseName('/'), '/');
+      expect(baseName('~'), '~');
     });
   });
 }

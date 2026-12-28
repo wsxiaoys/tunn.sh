@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:tunn_app/core/domain/byte_size_format.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_upload_controller.dart';
@@ -29,19 +30,7 @@ bool isUploadImageFileName(String fileName) {
 }
 
 /// Formats a byte count for display: `532 B`, `1.4 MB`, `2.1 GB`.
-String formatUploadSize(int bytes) {
-  if (bytes < 1024) {
-    return '$bytes B';
-  }
-  const units = ['KB', 'MB', 'GB', 'TB'];
-  var value = bytes.toDouble();
-  var unit = -1;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit += 1;
-  }
-  return '${value.toStringAsFixed(value >= 100 ? 0 : 1)} ${units[unit]}';
-}
+String formatUploadSize(int bytes) => formatBinaryByteSize(bytes);
 
 /// Shows the confirm → progress → result flow for one upload batch.
 ///

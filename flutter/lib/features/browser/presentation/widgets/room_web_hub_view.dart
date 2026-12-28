@@ -15,7 +15,6 @@ class RoomWebHubView extends StatefulWidget {
   const RoomWebHubView({
     required this.workspace,
     required this.onOpenBrowser,
-    this.isActive = true,
     this.focusAddress = false,
     this.onFocusAddressConsumed,
     super.key,
@@ -24,14 +23,8 @@ class RoomWebHubView extends StatefulWidget {
   final BrowserWorkspaceController workspace;
   final VoidCallback onOpenBrowser;
 
-  /// Whether this view is currently visible in its parent shell (e.g. `false`
-  /// while another root tab is active inside an `IndexedStack`). Transitioning
-  /// to `false` dismisses any active address-bar focus so the soft keyboard
-  /// does not linger over non-input views.
-  final bool isActive;
-
-  /// When true (and [isActive] is true), focuses the address bar on the next
-  /// frame and invokes [onFocusAddressConsumed].
+  /// When true, focuses the address bar on the next frame and invokes
+  /// [onFocusAddressConsumed].
   final bool focusAddress;
   final VoidCallback? onFocusAddressConsumed;
 
@@ -53,21 +46,17 @@ class _RoomWebHubViewState extends State<RoomWebHubView> {
   @override
   void didUpdateWidget(covariant RoomWebHubView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.isActive && !widget.isActive) {
-      _addressFocus.unfocus();
-    } else if (widget.isActive &&
-        widget.focusAddress &&
-        (!oldWidget.focusAddress || !oldWidget.isActive)) {
+    if (widget.focusAddress && !oldWidget.focusAddress) {
       _maybeScheduleFocus();
     }
   }
 
   void _maybeScheduleFocus() {
-    if (!widget.isActive || !widget.focusAddress || _focusScheduled) return;
+    if (!widget.focusAddress || _focusScheduled) return;
     _focusScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _focusScheduled = false;
-      if (!mounted || !widget.isActive) return;
+      if (!mounted) return;
       widget.onFocusAddressConsumed?.call();
       _addressFocus.requestFocus();
     });

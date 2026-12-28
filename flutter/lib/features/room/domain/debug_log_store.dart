@@ -3,21 +3,15 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/domain/byte_size_format.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 
 /// Formats a byte count for compact debug-log labels (`42 KB`, `1.0 MB`).
-String formatDebugLogSize(int bytes) {
-  if (bytes < 1024) {
-    return '$bytes B';
-  }
-  const kib = 1024;
-  const mib = 1024 * 1024;
-  if (bytes < mib) {
-    final kb = bytes / kib;
-    return kb < 10 ? '${kb.toStringAsFixed(1)} KB' : '${kb.round()} KB';
-  }
-  return '${(bytes / mib).toStringAsFixed(1)} MB';
-}
+String formatDebugLogSize(int bytes) => formatBinaryByteSize(
+  bytes,
+  kbIntegerThreshold: 10,
+  capAtMegabytes: true,
+);
 
 /// One rotated debug log file captured by the embedded tunnel engine.
 @immutable

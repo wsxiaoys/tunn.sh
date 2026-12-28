@@ -4,6 +4,7 @@ import 'package:tunn_app/core/presentation/agent_harness_icon.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/domain/share_to_agent_model.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/agent_launcher_widgets.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/share_to_agent_attachment_card.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/share_to_agent_sheet_components.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/share_to_agent_sheet_keys.dart';
@@ -124,7 +125,7 @@ class ShareToAgentHarnessSection extends StatelessWidget {
             children: [
               for (var i = 0; i < harnesses.length; i += 1) ...[
                 if (i > 0) const SizedBox(width: 8),
-                ShareToAgentChoiceChip(
+                AgentLauncherChoiceChip(
                   key: shareToAgentHarnessKey(harnesses[i]),
                   leading: AgentHarnessIcon(
                     harness: harnesses[i],
@@ -178,131 +179,38 @@ class ShareToAgentDirectorySection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final foreground = palette.foregroundFor(brightness);
-    final muted = palette.mutedForegroundFor(brightness);
-    final hairline = palette.hairlineFor(brightness);
-    final panelElevated = palette.panelElevatedFor(brightness);
-
     final recentDirs = node.recentDirs;
-    final recentLabels = disambiguatedFolderLabels(recentDirs, home: node.home);
     final currentExpandedDir = expandTildePath(dirController.text, node.home);
-    final rawDirText = dirController.text.trim();
-    final hasDirText = rawDirText.isNotEmpty;
-    final dirDisplayText = !hasDirText
-        ? 'Default folder'
-        : (node.home != null && rawDirText.startsWith('/')
-              ? tildePath(normalizeFolderPath(rawDirText), node.home!)
-              : rawDirText);
 
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Material(
-          color: panelElevated,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(8),
-            side: BorderSide(
-              color: editingDir ? foreground.withValues(alpha: 0.55) : hairline,
-            ),
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 40),
-            child: editingDir
-                ? Center(
-                    child: TextField(
-                      key: shareToAgentDirectoryFieldKey,
-                      focusNode: dirFocusNode,
-                      controller: dirController,
-                      enabled: !uploading,
-                      onChanged: (_) => onChanged(),
-                      textInputAction: TextInputAction.done,
-                      onSubmitted: (_) => onSubmitted(),
-                      cursorColor: foreground,
-                      style: TextStyle(
-                        color: foreground,
-                        fontSize: 13,
-                        fontFamily: kMonospaceFontFamily,
-                        fontFamilyFallback: kMonospaceFontFallback,
-                      ),
-                      decoration: InputDecoration(
-                        border: InputBorder.none,
-                        isDense: true,
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 10,
-                        ),
-                        hintText: node.home != null
-                            ? '~/Projects/app'
-                            : '/path/to/folder',
-                        hintStyle: TextStyle(
-                          color: muted.withValues(alpha: 0.7),
-                          fontSize: 13,
-                          fontFamily: kMonospaceFontFamily,
-                          fontFamilyFallback: kMonospaceFontFallback,
-                        ),
-                      ),
-                    ),
-                  )
-                : InkWell(
-                    key: shareToAgentDirectoryPillKey,
-                    onTap: uploading ? null : onStartEditing,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 9,
-                      ),
-                      child: Row(
-                        children: [
-                          Icon(Icons.folder_outlined, size: 16, color: muted),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              dirDisplayText,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: hasDirText ? foreground : muted,
-                                fontSize: 13,
-                                fontFamily: hasDirText
-                                    ? kMonospaceFontFamily
-                                    : null,
-                                fontFamilyFallback: hasDirText
-                                    ? kMonospaceFontFallback
-                                    : null,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-          ),
+        AgentLauncherDirectoryField(
+          fieldKey: shareToAgentDirectoryFieldKey,
+          pillKey: shareToAgentDirectoryPillKey,
+          dirController: dirController,
+          dirFocusNode: dirFocusNode,
+          editingDir: editingDir,
+          enabled: !uploading,
+          home: node.home,
+          palette: palette,
+          brightness: brightness,
+          onStartEditing: onStartEditing,
+          onChanged: onChanged,
+          onSubmitted: onSubmitted,
         ),
         if (recentDirs.isNotEmpty) ...[
           const SizedBox(height: 8),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                for (var i = 0; i < recentDirs.length; i += 1) ...[
-                  if (i > 0) const SizedBox(width: 6),
-                  ShareToAgentChoiceChip(
-                    key: shareToAgentRecentDirKey(recentDirs[i]),
-                    label:
-                        recentLabels[recentDirs[i]] ?? baseName(recentDirs[i]),
-                    selected: currentExpandedDir == recentDirs[i],
-                    compact: true,
-                    palette: palette,
-                    brightness: brightness,
-                    onTap: uploading
-                        ? null
-                        : () => onSelectRecentDir(recentDirs[i]),
-                  ),
-                ],
-              ],
-            ),
+          AgentLauncherRecentDirsRow(
+            recentDirs: recentDirs,
+            home: node.home,
+            currentExpandedDir: currentExpandedDir,
+            keyForDir: shareToAgentRecentDirKey,
+            palette: palette,
+            brightness: brightness,
+            enabled: !uploading,
+            onSelectDir: onSelectRecentDir,
           ),
         ],
       ],
@@ -334,41 +242,18 @@ class ShareToAgentPromptField extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final hint = hasAttachments
-        ? 'Add instructions (optional)…'
-        : 'Prompt for $selectedLabel…';
-    return TextField(
-      key: shareToAgentPromptFieldKey,
+    return AgentLauncherPromptField(
+      fieldKey: shareToAgentPromptFieldKey,
       controller: controller,
+      hintText: hasAttachments
+          ? 'Add instructions (optional)…'
+          : 'Prompt for $selectedLabel…',
       enabled: !uploading,
-      cursorColor: foreground,
-      minLines: 2,
-      maxLines: 5,
-      keyboardType: TextInputType.multiline,
-      textInputAction: TextInputAction.newline,
-      style: TextStyle(color: foreground, fontSize: 14, height: 1.35),
-      decoration: InputDecoration(
-        hintText: hint,
-        hintStyle: TextStyle(color: muted.withValues(alpha: 0.75), fontSize: 14),
-        filled: true,
-        fillColor: panelElevated,
-        isDense: true,
-        contentPadding: const EdgeInsets.symmetric(
-          horizontal: 12,
-          vertical: 10,
-        ),
-        border: _inputBorder(10, hairline),
-        enabledBorder: _inputBorder(10, hairline),
-        disabledBorder: _inputBorder(10, hairline),
-        focusedBorder: _inputBorder(10, foreground.withValues(alpha: 0.55)),
-      ),
+      foreground: foreground,
+      muted: muted,
+      hairline: hairline,
+      panelElevated: panelElevated,
     );
   }
-
-  OutlineInputBorder _inputBorder(double radius, Color color) =>
-      OutlineInputBorder(
-        borderRadius: BorderRadius.circular(radius),
-        borderSide: BorderSide(color: color),
-      );
 }
 

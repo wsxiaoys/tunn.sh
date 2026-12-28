@@ -1,6 +1,241 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/domain/inline_comment.dart';
+import 'package:tunn_app/core/presentation/inline_comments/inline_comments_controller.dart';
+import 'package:tunn_app/core/presentation/inline_comments/inline_comments_widgets.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
+
+/// Shared top header bar for [TerminalFileViewer] and [TerminalDiffView]:
+/// back button, title/subtitle, optional viewer-specific actions, optional
+/// float-window minimize button, and insert-path action.
+class TerminalViewerHeader extends StatelessWidget {
+  const TerminalViewerHeader({
+    required this.name,
+    required this.subtitle,
+    required this.palette,
+    required this.brightness,
+    required this.onBack,
+    required this.onInsert,
+    this.extraActions = const <Widget>[],
+    this.minimizeButtonKey,
+    this.onMinimize,
+    super.key,
+  });
+
+  final String name;
+  final String subtitle;
+  final AppPalette palette;
+  final Brightness brightness;
+  final VoidCallback onBack;
+  final VoidCallback onInsert;
+  final List<Widget> extraActions;
+  final Key? minimizeButtonKey;
+  final VoidCallback? onMinimize;
+
+  @override
+  Widget build(BuildContext context) {
+    final foreground = palette.foregroundFor(brightness);
+    return Container(
+      padding: const EdgeInsets.fromLTRB(4, 6, 4, 6),
+      decoration: BoxDecoration(
+        border: Border(
+          bottom: BorderSide(color: palette.hairlineFor(brightness)),
+        ),
+      ),
+      child: Row(
+        children: [
+          IconButton(
+            tooltip: 'Back',
+            color: foreground,
+            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.arrow_back_rounded),
+            onPressed: onBack,
+          ),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: foreground,
+                    fontWeight: FontWeight.w700,
+                    fontSize: 14,
+                  ),
+                ),
+                Text(
+                  subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: palette.mutedForegroundFor(brightness),
+                    fontSize: 11,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          ...extraActions,
+          if (onMinimize != null)
+            IconButton(
+              key: minimizeButtonKey,
+              tooltip: 'Float window',
+              color: foreground,
+              visualDensity: VisualDensity.compact,
+              icon: const Icon(Icons.picture_in_picture_alt_rounded),
+              onPressed: onMinimize,
+            ),
+          IconButton(
+            tooltip: 'Insert path',
+            color: foreground,
+            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.input_rounded),
+            onPressed: onInsert,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Callback signature for sending formatted inline comments to the active agent.
+typedef TerminalViewerSendCommentsCallback =
+    FutureOr<bool> Function(String prompt, int commentCount);
+
+/// Commits the active draft on [controller] and dispatches any immediately-sent
+/// comments through [onSendComments].
+void commitTerminalViewerInlineDraft({
+  required TerminalInlineCommentsController controller,
+  required String displayPath,
+  required TerminalViewerSendCommentsCallback? onSendComments,
+  bool sendImmediately = false,
+  bool isDiff = false,
+  bool staged = false,
+}) {
+  final result = controller.commitDraft(sendImmediately: sendImmediately);
+  final toSend = result.queuedPayloadToSend;
+  if (toSend != null) {
+    unawaited(
+      dispatchTerminalViewerComments(
+        controller: controller,
+        payload: toSend,
+        displayPath: displayPath,
+        onSendComments: onSendComments,
+        isDiff: isDiff,
+        staged: staged,
+      ),
+    );
+  }
+}
+
+/// Dispatches all currently queued comments on [controller] when idle.
+void sendTerminalViewerQueuedComments({
+  required TerminalInlineCommentsController controller,
+  required String displayPath,
+  required TerminalViewerSendCommentsCallback? onSendComments,
+  bool isDiff = false,
+  bool staged = false,
+}) {
+  final comments = controller.comments;
+  if (comments.isEmpty || controller.sending) {
+    return;
+  }
+  unawaited(
+    dispatchTerminalViewerComments(
+      controller: controller,
+      payload: comments,
+      displayPath: displayPath,
+      onSendComments: onSendComments,
+      isDiff: isDiff,
+      staged: staged,
+    ),
+  );
+}
+
+/// Formats [payload] with [formatTerminalViewerCommentsPrompt] and sends it
+/// through [controller.sendQueued] and [onSendComments].
+Future<void> dispatchTerminalViewerComments({
+  required TerminalInlineCommentsController controller,
+  required List<TerminalInlineComment> payload,
+  required String displayPath,
+  required TerminalViewerSendCommentsCallback? onSendComments,
+  bool isDiff = false,
+  bool staged = false,
+}) async {
+  if (onSendComments == null) {
+    return;
+  }
+  await controller.sendQueued(
+    payload: payload,
+    onSend: (items, summary) {
+      final prompt = formatTerminalViewerCommentsPrompt(
+        displayPath: displayPath,
+        comments: items,
+        isDiff: isDiff,
+        staged: staged,
+        summary: summary,
+      );
+      return onSendComments(prompt, items.length);
+    },
+  );
+}
+
+/// Builds the shared inline-comment overlay layers for file and diff viewers.
+List<Widget> buildTerminalViewerInlineCommentsOverlays({
+  required BuildContext context,
+  required TerminalInlineCommentsController controller,
+  required AppPalette palette,
+  required Brightness brightness,
+  required String displayPath,
+  required TerminalViewerSendCommentsCallback? onSendComments,
+  required TerminalInlineCommentsOverlayKeys keys,
+  bool isDiff = false,
+  bool staged = false,
+}) => buildTerminalInlineCommentsOverlayLayers(
+  context: context,
+  comments: controller.comments,
+  activeDraft: controller.activeDraft,
+  showTray: controller.showTray,
+  sending: controller.sending,
+  palette: palette,
+  brightness: brightness,
+  commentController: controller.commentController,
+  summaryController: controller.summaryController,
+  showTrayTrigger: true,
+  onOpenTray: controller.openTray,
+  onCloseTray: controller.closeTray,
+  onRemoveComment: controller.removeComment,
+  onEditComment: controller.editComment,
+  onClearAll: controller.clearAll,
+  onSendComments: () => sendTerminalViewerQueuedComments(
+    controller: controller,
+    displayPath: displayPath,
+    onSendComments: onSendComments,
+    isDiff: isDiff,
+    staged: staged,
+  ),
+  onCancelDraft: controller.cancelDraft,
+  onSaveComment: () => commitTerminalViewerInlineDraft(
+    controller: controller,
+    displayPath: displayPath,
+    onSendComments: onSendComments,
+    isDiff: isDiff,
+    staged: staged,
+  ),
+  onSendDraftToAgent: () => commitTerminalViewerInlineDraft(
+    controller: controller,
+    displayPath: displayPath,
+    onSendComments: onSendComments,
+    sendImmediately: true,
+    isDiff: isDiff,
+    staged: staged,
+  ),
+  keys: keys,
+);
 
 /// Compact line-gutter badge showing how many inline comments are attached to
 /// a single code or diff line.

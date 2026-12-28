@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/native/ffi_json_envelope.dart';
 import 'package:tunn_app/features/room/domain/ssh_key.dart';
 
 /// Generates the Ed25519 identity the room enrolls as an access-only `app` key
@@ -28,27 +29,11 @@ class NativeSshKeyService implements SshKeyService {
     });
     final raw = generate(request);
 
-    final Object? decoded;
-    try {
-      decoded = jsonDecode(raw);
-    } on FormatException {
-      throw const AppFailure(
-        'The embedded engine returned an invalid SSH key reply.',
-      );
-    }
-    if (decoded is! Map) {
-      throw const AppFailure(
-        'The embedded engine returned an invalid SSH key reply.',
-      );
-    }
-
-    final error = decoded['error'];
-    if (error is String && error.isNotEmpty) {
-      throw AppFailure(
-        'The embedded engine could not generate the SSH identity.',
-        error,
-      );
-    }
+    final decoded = decodeFfiJsonEnvelope(
+      raw,
+      invalidMessage: 'The embedded engine returned an invalid SSH key reply.',
+      errorMessage: 'The embedded engine could not generate the SSH identity.',
+    );
 
     final privateKeyPem = decoded['private_key_pem'];
     final publicKeyOpenSsh = decoded['public_key_openssh'];

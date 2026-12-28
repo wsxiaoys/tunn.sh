@@ -50,7 +50,6 @@ void main() {
   Widget wrapHub(
     BrowserWorkspaceController workspace, {
     VoidCallback? onOpenBrowser,
-    bool isActive = true,
     bool focusAddress = false,
     VoidCallback? onFocusAddressConsumed,
   }) {
@@ -61,7 +60,6 @@ void main() {
           child: RoomWebHubView(
             workspace: workspace,
             onOpenBrowser: onOpenBrowser ?? () {},
-            isActive: isActive,
             focusAddress: focusAddress,
             onFocusAddressConsumed: onFocusAddressConsumed,
           ),
@@ -374,7 +372,7 @@ void main() {
   });
 
   testWidgets(
-    'focusAddress focuses on mount and on update, and isActive=false unfocuses and defers focus until active',
+    'focusAddress focuses on mount and when transitioning false -> true',
     (tester) async {
       final workspace = await makeWorkspace();
       var consumed = 0;
@@ -392,8 +390,7 @@ void main() {
       expect(consumed, 1);
       expect(tester.widget<TextField>(inputFinder).focusNode!.hasFocus, isTrue);
 
-      // 2. Switching isActive -> false unfocuses the input cleanly.
-      var isActive = false;
+      // 2. Transitioning focusAddress false -> true focuses again.
       var focusAddress = false;
       late StateSetter setHostState;
       await tester.pumpWidget(
@@ -402,36 +399,12 @@ void main() {
             setHostState = setState;
             return wrapHub(
               workspace,
-              isActive: isActive,
               focusAddress: focusAddress,
               onFocusAddressConsumed: () => consumed++,
             );
           },
         ),
       );
-      await tester.pumpAndSettle();
-      expect(
-        tester.widget<TextField>(inputFinder).focusNode!.hasFocus,
-        isFalse,
-      );
-
-      // 3. Setting focusAddress=true while inactive does NOT focus or consume.
-      setHostState(() => focusAddress = true);
-      await tester.pumpAndSettle();
-      expect(consumed, 1);
-      expect(
-        tester.widget<TextField>(inputFinder).focusNode!.hasFocus,
-        isFalse,
-      );
-
-      // 4. Becoming active consumes focusAddress and focuses the input.
-      setHostState(() => isActive = true);
-      await tester.pumpAndSettle();
-      expect(consumed, 2);
-      expect(tester.widget<TextField>(inputFinder).focusNode!.hasFocus, isTrue);
-
-      // 5. Transitioning focusAddress false -> true while already active focuses again.
-      setHostState(() => focusAddress = false);
       await tester.pump();
       tester.widget<TextField>(inputFinder).focusNode!.unfocus();
       await tester.pump();
@@ -441,7 +414,7 @@ void main() {
       );
       setHostState(() => focusAddress = true);
       await tester.pumpAndSettle();
-      expect(consumed, 3);
+      expect(consumed, 2);
       expect(tester.widget<TextField>(inputFinder).focusNode!.hasFocus, isTrue);
     },
   );

@@ -1,6 +1,5 @@
-import 'dart:convert';
-
 import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/native/ffi_json_envelope.dart';
 import 'package:tunn_app/core/native/tunn_relay_exec.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -294,16 +293,10 @@ class NativeRoomManagementService implements RoomManagementService {
     if (trimmed.isEmpty) {
       throw const AppFailure('The relay returned an empty response.');
     }
-    final Object? decoded;
-    try {
-      decoded = jsonDecode(trimmed);
-    } on FormatException {
-      throw const AppFailure('The relay returned an invalid JSON response.');
-    }
-    if (decoded is! Map) {
-      throw const AppFailure('The relay returned an invalid JSON response.');
-    }
-    return decoded.cast<String, Object?>();
+    return decodeFfiJsonEnvelope(
+      trimmed,
+      invalidMessage: 'The relay returned an invalid JSON response.',
+    );
   }
 
   static String _arg(String value) {

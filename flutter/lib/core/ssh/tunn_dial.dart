@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
+import 'package:tunn_app/core/native/ffi_json_envelope.dart';
 
 /// A control event pushed by the Go dial bridge over the session's `Dart_Port`
 /// alongside raw `Uint8List` SSH stream chunks.
@@ -183,19 +184,11 @@ TunnDialTarget? tunnTargetForHost(
 /// Returns the positive numeric session handle, or throws [AppFailure] with the
 /// bridge error.
 int parseTunnDialStart(String json) {
-  final Object? decoded;
-  try {
-    decoded = jsonDecode(json);
-  } on FormatException {
-    throw const AppFailure('The tunn dial bridge returned an invalid reply.');
-  }
-  if (decoded is! Map) {
-    throw const AppFailure('The tunn dial bridge returned an invalid reply.');
-  }
-  final error = decoded['error'];
-  if (error is String && error.isNotEmpty) {
-    throw AppFailure('Could not start the tunn dial link.', error);
-  }
+  final decoded = decodeFfiJsonEnvelope(
+    json,
+    invalidMessage: 'The tunn dial bridge returned an invalid reply.',
+    errorMessage: 'Could not start the tunn dial link.',
+  );
   final id = decoded['id'];
   if (id is! int || id <= 0) {
     throw const AppFailure('The tunn dial bridge returned no session id.');

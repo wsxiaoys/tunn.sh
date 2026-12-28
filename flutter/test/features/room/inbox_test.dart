@@ -190,12 +190,18 @@ void main() {
         ['workstation-a:t-blk', 'workstation-a:t-err', 'workstation-a:t-done'],
       );
       expect(
-        projection.allItems
+        projection.needsActionItems
             .map((e) => '${e.entry.nodeName}:${e.entry.tab}')
             .toList(),
-        ['workstation-a:t-done', 'workstation-a:t-err', 'workstation-a:t-blk'],
+        ['workstation-a:t-blk', 'workstation-a:t-err'],
       );
-      expect(projection.unreadCount, 3);
+      expect(
+        projection.recentItems
+            .map((e) => '${e.entry.nodeName}:${e.entry.tab}')
+            .toList(),
+        ['workstation-a:t-done'],
+      );
+      expect(projection.unreadItems, hasLength(3));
       expect(projection.badgeCount, 3);
       expect(projection.hasMarkableUnreadItems, isTrue);
       expect(projection.workingCount, 1);
@@ -274,21 +280,29 @@ void main() {
           'devbox:r-old',
         ],
       );
-      // All tab is sorted chronologically newest-first (by parsed `since` when
-      // non-empty else `receivedAt`).
+      // Needs Action holds live blocked/error alerts ordered by urgency.
       expect(
-        projection.allItems
+        projection.needsActionItems
+            .map((e) => '${e.entry.nodeName}:${e.entry.tab}')
+            .toList(),
+        [
+          'alpha:b-oldest',
+          'alpha:b-tie',
+          'zebra:b-tie',
+          'zebra:b-new',
+          'zebra:e-new',
+          'zebra:e-old',
+        ],
+      );
+      // Recent holds remaining entries sorted chronologically newest-first
+      // (by parsed `since` when non-empty else `receivedAt`).
+      expect(
+        projection.recentItems
             .map((e) => '${e.entry.nodeName}:${e.entry.tab}')
             .toList(),
         [
           'alpha:d-empty-since', // receivedAt 12:00:00Z
-          'zebra:e-new', // since 12:00:00Z
           'zebra:d-new', // since 11:30:00Z
-          'zebra:b-new', // since 11:00:00Z
-          'alpha:b-tie', // since 10:00:00Z
-          'zebra:b-tie', // since 10:00:00Z
-          'alpha:b-oldest', // since 09:30:00Z
-          'zebra:e-old', // since 09:00:00Z
           'zebra:d-old', // since 08:00:00Z
           'devbox:r-new', // since 07:30:00Z
           'devbox:r-old', // since 07:00:00Z
@@ -311,10 +325,10 @@ void main() {
       // live read done leaves Unread and does not count toward badge.
       final projRead = projectInbox(initialRoom, entries);
       expect(projRead.unreadItems.map((i) => i.entry.tab), ['t-blk']);
-      expect(projRead.unreadCount, 1);
       expect(projRead.badgeCount, 1);
       expect(projRead.hasMarkableUnreadItems, isFalse);
-      expect(projRead.allItems, hasLength(2));
+      expect(projRead.needsActionItems, hasLength(1));
+      expect(projRead.recentItems, hasLength(1));
 
       // Update metadata on blocked; move done to working.
       final updatedRoom = _room(
@@ -347,7 +361,8 @@ void main() {
       final projResolved = projectInbox(resolvedRoom, entries);
       expect(projResolved.unreadItems, isEmpty);
       expect(projResolved.badgeCount, 0);
-      expect(projResolved.allItems, hasLength(2));
+      expect(projResolved.needsActionItems, isEmpty);
+      expect(projResolved.recentItems, hasLength(2));
     });
 
     test('online alert resolution auto-marks unread blocked/error/done entries read on working, idle, or closed tab', () {
@@ -360,7 +375,7 @@ void main() {
       );
 
       var entries = reconcileInboxWithRoom(const [], initialRoom, now: baseNow);
-      expect(projectInbox(initialRoom, entries).unreadCount, 3);
+      expect(projectInbox(initialRoom, entries).unreadItems, hasLength(3));
       expect(projectInbox(initialRoom, entries).badgeCount, 3);
 
       // Node remains online: t-blk -> working, t-err -> idle, t-done -> closed.
@@ -377,7 +392,8 @@ void main() {
 
       expect(proj.unreadItems, isEmpty);
       expect(proj.badgeCount, 0);
-      expect(proj.allItems, hasLength(3));
+      expect(proj.needsActionItems, isEmpty);
+      expect(proj.recentItems, hasLength(3));
       for (final entry in entries) {
         expect(entry.status, InboxItemStatus.read);
         expect(entry.readAt, t1);
@@ -402,7 +418,7 @@ void main() {
       final tOffline = baseNow.add(const Duration(minutes: 1));
       entries = reconcileInboxWithRoom(entries, offlineRoom, now: tOffline);
       final offlineProj = projectInbox(offlineRoom, entries);
-      expect(offlineProj.unreadCount, 3);
+      expect(offlineProj.unreadItems, hasLength(3));
       expect(offlineProj.badgeCount, 3);
       for (final item in offlineProj.unreadItems) {
         expect(item.entry.status, InboxItemStatus.unread);
@@ -477,7 +493,8 @@ void main() {
       expect(reconnectProj.unreadItems.map((i) => i.entry.tab), ['t-err']);
       expect(reconnectProj.unreadItems.single.isLiveAlert, isTrue);
       expect(reconnectProj.badgeCount, 1);
-      expect(reconnectProj.allItems, hasLength(3));
+      expect(reconnectProj.needsActionItems, hasLength(1));
+      expect(reconnectProj.recentItems, hasLength(2));
     });
 
     test('manually marking an already-resolved entry unread is preserved across online updates until superseded by a brand-new live alert on the same tab', () {
@@ -572,7 +589,8 @@ void main() {
 
       expect(proj.unreadItems.map((i) => i.entry.nodeName), ['offline-box']);
       expect(proj.badgeCount, 1);
-      expect(proj.allItems, hasLength(2));
+      expect(proj.needsActionItems, isEmpty);
+      expect(proj.recentItems, hasLength(2));
     });
   });
 
@@ -690,10 +708,10 @@ void main() {
       final newLive = _entry('t-1', state: AgentState.blocked, title: 'New live alert');
 
       final projection = projectInbox(room, [oldResolved, newLive]);
-      final oldItem = projection.allItems.firstWhere(
+      final oldItem = projection.recentItems.firstWhere(
         (i) => i.entry.id == oldResolved.id,
       );
-      final liveItem = projection.allItems.firstWhere(
+      final liveItem = projection.needsActionItems.firstWhere(
         (i) => i.entry.id == newLive.id,
       );
 
@@ -727,8 +745,9 @@ void main() {
       final proj = projectInbox(doneRoom, entries);
       expect(proj.unreadItems, hasLength(1));
       expect(proj.unreadItems.single.entry.alertState, AgentState.done);
-      expect(proj.allItems, hasLength(2));
-      final superseded = proj.allItems.firstWhere(
+      expect(proj.needsActionItems, isEmpty);
+      expect(proj.recentItems, hasLength(2));
+      final superseded = proj.recentItems.firstWhere(
         (i) => i.entry.alertState == AgentState.blocked,
       );
       expect(superseded.entry.status, InboxItemStatus.read);

@@ -1,9 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/presentation/agent_harness_icon.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
-import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/agent_launcher_widgets.dart';
 
 /// The in-sheet New tab configurator view.
 const terminalNewTabViewKey = Key('terminalNewTabView');
@@ -179,20 +179,9 @@ class _TerminalNewTabViewState extends State<TerminalNewTabView> {
       }
     }
 
-    final recentLabels = disambiguatedFolderLabels(
-      widget.recentDirs,
-      home: widget.home,
-    );
     final currentExpandedDir = widget.supportsCwd
         ? expandTildePath(widget.dirController.text, widget.home)
         : '';
-    final rawDirText = widget.dirController.text.trim();
-    final hasDirText = rawDirText.isNotEmpty;
-    final dirDisplayText = !hasDirText
-        ? 'Default folder'
-        : (widget.home != null && rawDirText.startsWith('/')
-              ? tildePath(normalizeFolderPath(rawDirText), widget.home!)
-              : rawDirText);
 
     final hasPrompt = widget.promptController.text.trim().isNotEmpty;
 
@@ -276,7 +265,7 @@ class _TerminalNewTabViewState extends State<TerminalNewTabView> {
                   child: Row(
                     children: [
                       for (final choice in widget.choices) ...[
-                        _ChoiceChip(
+                        AgentLauncherChoiceChip(
                           key: terminalNewTabHarnessKey(choice.harness),
                           leading: AgentHarnessIcon(
                             harness: choice.harness,
@@ -293,7 +282,7 @@ class _TerminalNewTabViewState extends State<TerminalNewTabView> {
                         ),
                         const SizedBox(width: 8),
                       ],
-                      _ChoiceChip(
+                      AgentLauncherChoiceChip(
                         key: terminalNewTabHarnessKey(''),
                         leading: AgentHarnessIcon(
                           harness: '',
@@ -311,52 +300,64 @@ class _TerminalNewTabViewState extends State<TerminalNewTabView> {
                 ),
                 if (widget.supportsCwd) ...[
                   const SizedBox(height: 12),
-                  _buildCompactDirectoryPill(
-                    foreground: foreground,
-                    muted: muted,
-                    hairline: hairline,
-                    panelElevated: panelElevated,
-                    hasDirText: hasDirText,
-                    dirDisplayText: dirDisplayText,
+                  AgentLauncherDirectoryField(
+                    fieldKey: terminalNewTabDirectoryFieldKey,
+                    pillKey: terminalNewTabDirectoryPillKey,
+                    dirController: widget.dirController,
+                    dirFocusNode: _dirFocusNode,
+                    editingDir: _editingDir,
+                    home: widget.home,
+                    palette: palette,
+                    brightness: brightness,
+                    onStartEditing: _startEditingDir,
+                    onChanged: widget.onDirChanged,
+                    onSubmitted: widget.onSubmit,
+                    trailingAction: Tooltip(
+                      message: 'Browse folders',
+                      child: InkWell(
+                        key: terminalNewTabBrowseKey,
+                        onTap: widget.onOpenFolderBrowser,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 11),
+                          child: Center(
+                            child: Text(
+                              'Browse',
+                              style: TextStyle(
+                                color: foreground,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
                   if (widget.recentDirs.isNotEmpty) ...[
                     const SizedBox(height: 8),
-                    SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: Row(
-                        children: [
-                          for (var i = 0; i < widget.recentDirs.length; i += 1) ...[
-                            if (i > 0) const SizedBox(width: 6),
-                            _ChoiceChip(
-                              key: terminalNewTabRecentDirKey(
-                                widget.recentDirs[i],
-                              ),
-                              label:
-                                  recentLabels[widget.recentDirs[i]] ??
-                                  baseName(widget.recentDirs[i]),
-                              selected:
-                                  currentExpandedDir == widget.recentDirs[i],
-                              compact: true,
-                              palette: palette,
-                              brightness: brightness,
-                              onTap: () {
-                                if (_editingDir) {
-                                  _dirFocusNode.unfocus();
-                                  setState(() => _editingDir = false);
-                                }
-                                widget.onSelectRecentDir(widget.recentDirs[i]);
-                              },
-                            ),
-                          ],
-                        ],
-                      ),
+                    AgentLauncherRecentDirsRow(
+                      recentDirs: widget.recentDirs,
+                      home: widget.home,
+                      currentExpandedDir: currentExpandedDir,
+                      keyForDir: terminalNewTabRecentDirKey,
+                      palette: palette,
+                      brightness: brightness,
+                      onSelectDir: (dir) {
+                        if (_editingDir) {
+                          _dirFocusNode.unfocus();
+                          setState(() => _editingDir = false);
+                        }
+                        widget.onSelectRecentDir(dir);
+                      },
                     ),
                   ],
                 ],
                 if (isAgent) ...[
                   const SizedBox(height: 12),
-                  _buildPromptField(
-                    selectedLabel: selectedLabel,
+                  AgentLauncherPromptField(
+                    fieldKey: terminalNewTabPromptFieldKey,
+                    controller: widget.promptController,
+                    hintText: 'Ask $selectedLabel (optional)…',
                     foreground: foreground,
                     muted: muted,
                     hairline: hairline,
@@ -415,237 +416,4 @@ class _TerminalNewTabViewState extends State<TerminalNewTabView> {
     );
   }
 
-  Widget _buildCompactDirectoryPill({
-    required Color foreground,
-    required Color muted,
-    required Color hairline,
-    required Color panelElevated,
-    required bool hasDirText,
-    required String dirDisplayText,
-  }) {
-    return Material(
-      color: panelElevated,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(8),
-        side: BorderSide(
-          color: _editingDir ? foreground.withValues(alpha: 0.55) : hairline,
-        ),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 40),
-        child: IntrinsicHeight(
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Expanded(
-                child: _editingDir
-                    ? Center(
-                        child: TextField(
-                          key: terminalNewTabDirectoryFieldKey,
-                          focusNode: _dirFocusNode,
-                          controller: widget.dirController,
-                          onChanged: (_) => widget.onDirChanged(),
-                          textInputAction: TextInputAction.done,
-                          onSubmitted: (_) => widget.onSubmit(),
-                          cursorColor: foreground,
-                          style: TextStyle(
-                            color: foreground,
-                            fontSize: 13,
-                            fontFamily: kMonospaceFontFamily,
-                            fontFamilyFallback: kMonospaceFontFallback,
-                          ),
-                          decoration: InputDecoration(
-                            border: InputBorder.none,
-                            isDense: true,
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 10,
-                            ),
-                            hintText: widget.home != null
-                                ? '~/Projects/app'
-                                : '/path/to/folder',
-                            hintStyle: TextStyle(
-                              color: muted.withValues(alpha: 0.7),
-                              fontSize: 13,
-                              fontFamily: kMonospaceFontFamily,
-                              fontFamilyFallback: kMonospaceFontFallback,
-                            ),
-                          ),
-                        ),
-                      )
-                    : InkWell(
-                        key: terminalNewTabDirectoryPillKey,
-                        onTap: _startEditingDir,
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 9,
-                          ),
-                          child: Row(
-                            children: [
-                              Icon(
-                                Icons.folder_outlined,
-                                size: 16,
-                                color: muted,
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  dirDisplayText,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    color: hasDirText ? foreground : muted,
-                                    fontSize: 13,
-                                    fontFamily: hasDirText
-                                        ? kMonospaceFontFamily
-                                        : null,
-                                    fontFamilyFallback: hasDirText
-                                        ? kMonospaceFontFallback
-                                        : null,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-              ),
-              VerticalDivider(width: 1, thickness: 1, color: hairline),
-              Tooltip(
-                message: 'Browse folders',
-                child: InkWell(
-                  key: terminalNewTabBrowseKey,
-                  onTap: widget.onOpenFolderBrowser,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 11),
-                    child: Center(
-                      child: Text(
-                        'Browse',
-                        style: TextStyle(
-                          color: foreground,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildPromptField({
-    required String selectedLabel,
-    required Color foreground,
-    required Color muted,
-    required Color hairline,
-    required Color panelElevated,
-  }) {
-    return TextField(
-      key: terminalNewTabPromptFieldKey,
-      controller: widget.promptController,
-      cursorColor: foreground,
-      minLines: 2,
-      maxLines: 5,
-      keyboardType: TextInputType.multiline,
-      textInputAction: TextInputAction.newline,
-      style: TextStyle(color: foreground, fontSize: 14, height: 1.35),
-      decoration: InputDecoration(
-        hintText: 'Ask $selectedLabel (optional)…',
-        hintStyle: TextStyle(color: muted.withValues(alpha: 0.75), fontSize: 14),
-        filled: true,
-        fillColor: panelElevated,
-        isDense: true,
-        contentPadding: const EdgeInsets.symmetric(
-          horizontal: 12,
-          vertical: 10,
-        ),
-        border: _inputBorder(10, hairline),
-        enabledBorder: _inputBorder(10, hairline),
-        focusedBorder: _inputBorder(10, foreground.withValues(alpha: 0.55)),
-      ),
-    );
-  }
-
-  OutlineInputBorder _inputBorder(double radius, Color color) =>
-      OutlineInputBorder(
-        borderRadius: BorderRadius.circular(radius),
-        borderSide: BorderSide(color: color),
-      );
-}
-
-class _ChoiceChip extends StatelessWidget {
-  const _ChoiceChip({
-    required this.label,
-    required this.selected,
-    required this.palette,
-    required this.brightness,
-    required this.onTap,
-    this.leading,
-    this.compact = false,
-    super.key,
-  });
-
-  final Widget? leading;
-  final String label;
-  final bool selected;
-  final bool compact;
-  final AppPalette palette;
-  final Brightness brightness;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final foreground = palette.foregroundFor(brightness);
-    final muted = palette.mutedForegroundFor(brightness);
-    final hairline = palette.hairlineFor(brightness);
-    return Material(
-      color: selected
-          ? foreground.withValues(alpha: 0.14)
-          : palette.panelElevatedFor(brightness),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(8),
-        side: BorderSide(
-          color: selected ? foreground.withValues(alpha: 0.65) : hairline,
-        ),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        child: Padding(
-          padding: EdgeInsets.symmetric(
-            horizontal: compact ? 10 : 12,
-            vertical: compact ? 6 : 8,
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (leading != null) ...[
-                leading!,
-                const SizedBox(width: 7),
-              ],
-              Text(
-                label,
-                style: TextStyle(
-                  color: selected ? foreground : muted,
-                  fontSize: compact ? 12 : 13,
-                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                ),
-              ),
-              if (selected && !compact) ...[
-                const SizedBox(width: 5),
-                Icon(Icons.check_rounded, size: 15, color: foreground),
-              ],
-            ],
-          ),
-        ),
-      ),
-    );
-  }
 }
