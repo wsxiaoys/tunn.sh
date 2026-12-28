@@ -1,7 +1,9 @@
 package mesh
 
 import (
+	"bytes"
 	"context"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -167,20 +169,48 @@ func TestRedisShardedWatchZeroCrossRoomWakeups(t *testing.T) {
 	assertNotWoken(t, wNodeB.C(), "wNodeB on nodeA offline")
 }
 
-// Proves redisBus.consume stays responsive to pub/sub PINGs (never fires
-// onUnsubscribed) while onResync reconciles rooms asynchronously.
+// pongObserveConn wraps a Redis TCP connection and signals pongCh whenever a
+// RESP pubsub pong reply is read from the server.
+type pongObserveConn struct {
+	net.Conn
+	pongCh chan<- struct{}
+}
+
+func (c *pongObserveConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if n > 0 && bytes.Contains(bytes.ToLower(b[:n]), []byte("pong")) {
+		select {
+		case c.pongCh <- struct{}{}:
+		default:
+		}
+	}
+	return n, err
+}
+
+// Proves redisBus.consume stays responsive to pub/sub events and PING/PONG
+// watchdogs (never fires onUnsubscribed) while onResync reconciles rooms
+// asynchronously.
 func TestRedisBusConsumeStaysResponsiveDuringAsyncOnResync(t *testing.T) {
 	t.Parallel()
 	mr := miniredis.RunT(t)
-	c, err := store.ConnectRedis("redis://" + mr.Addr())
-	if err != nil {
-		t.Fatal(err)
-	}
+	pongCh := make(chan struct{}, 8)
+	var dialer net.Dialer
+	c := redis.NewClient(&redis.Options{
+		Addr: mr.Addr(),
+		Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dialer.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return &pongObserveConn{Conn: conn, pongCh: pongCh}, nil
+		},
+	})
 	t.Cleanup(func() { c.Close() })
 
 	reconcileEntered := make(chan struct{}, 1)
 	releaseReconcile := make(chan struct{})
 	resyncDone := make(chan struct{}, 1)
+	liveReceived := make(chan struct{}, 1)
 	var unsubscribed atomic.Int32
 
 	st := store.NewCache(store.NewRedis(c, "a"))
@@ -202,7 +232,7 @@ func TestRedisBusConsumeStaysResponsiveDuringAsyncOnResync(t *testing.T) {
 	}
 
 	// Build a Mesh wired like NewRedis, but with short pub/sub ping intervals
-	// and a gated Store.Room that blocks reconcileRoom well past pingInterval + pingTimeout.
+	// and a gated Store.Room that blocks reconcileRoom across multiple PING/PONG cycles.
 	gStore := &gatedRoomStoreWithResult{
 		Store:   st,
 		room:    fullRoom,
@@ -214,13 +244,19 @@ func TestRedisBusConsumeStaysResponsiveDuringAsyncOnResync(t *testing.T) {
 	// Hold a node in room.ID so onResync reconciles it without kicking it.
 	dir.put(&Node{Room: room.ID, Key: nodeKey, Kinds: []string{proto.StreamSSH}, roomRev: fullRoom.Rev})
 	bus := newRedisBus(c, "a")
-	bus.pingInterval = 100 * time.Millisecond
-	bus.pingTimeout = 250 * time.Millisecond
+	bus.pingInterval = 25 * time.Millisecond
+	bus.pingTimeout = 150 * time.Millisecond
 	m.reconcile = newRoomReconciler(ctx, m)
 	m.nodes, m.events = dir, bus
 
 	bus.onUnsubscribed = func() {
 		unsubscribed.Add(1)
+	}
+	bus.onLiveChanged = func(string, string) {
+		select {
+		case liveReceived <- struct{}{}:
+		default:
+		}
 	}
 	bus.onResync = func() {
 		gen := bus.subGen.Add(1)
@@ -249,9 +285,22 @@ func TestRedisBusConsumeStaysResponsiveDuringAsyncOnResync(t *testing.T) {
 		t.Fatal("async onResync did not start reconcileRoom")
 	}
 
-	// Keep onResync blocked for 600ms (> pingInterval+pingTimeout = 350ms).
-	// If onResync ran synchronously in consume(), the PING watchdog would trip.
-	time.Sleep(600 * time.Millisecond)
+	// Prove consume() processes pub/sub events and completes multiple PING/PONG
+	// watchdog cycles while onResync remains blocked (no wall-clock sleep).
+	otherBus := newRedisBus(c, "b")
+	otherBus.liveChanged(room.ID, "fp-1")
+	select {
+	case <-liveReceived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("consume() did not process pub/sub message while onResync was blocked")
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case <-pongCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("consume() did not complete pubsub PING/PONG cycle %d while onResync was blocked", i+1)
+		}
+	}
 	if got := unsubscribed.Load(); got != 0 {
 		t.Fatalf("bus unsubscribed %d times while onResync was running asynchronously; want 0", got)
 	}

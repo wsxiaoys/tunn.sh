@@ -60,7 +60,7 @@ func TestPeerCacheClockSkewMiss(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store.setRaw(peerCacheNamespace, b)
+	store.SetRaw(peerCacheNamespace, b)
 	c := &peerCache{store: store}
 	if _, ok := c.get("k", time.Now()); ok {
 		t.Fatal("a future-dated entry was served; want a miss")
@@ -85,7 +85,7 @@ func TestPeerCachePutPreservesOtherEntries(t *testing.T) {
 func TestPeerCacheCorruptDataDegrades(t *testing.T) {
 	t.Parallel()
 	store := newMemCacheStore()
-	store.setRaw(peerCacheNamespace, []byte("not json {{{"))
+	store.SetRaw(peerCacheNamespace, []byte("not json {{{"))
 	c := &peerCache{store: store}
 	if _, ok := c.get("k", time.Now()); ok {
 		t.Fatal("a corrupt cache reported a hit")

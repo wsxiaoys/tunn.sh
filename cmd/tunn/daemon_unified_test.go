@@ -99,76 +99,11 @@ func startTestUnifiedDaemon(
 		}
 	}
 
-	type readyInfo struct {
-		panel string
-		sock  string
-	}
 	canRetryPort := !supCfg.PanelPortSet && supCfg.PanelListenAddr == ""
-	maxAttempts := 1
-	if canRetryPort {
-		maxAttempts = 5
-	}
-	var lastErr string
-	for range maxAttempts {
-		appDeps.DefaultPort = freeTestPanelPort(t)
-		cfg := supCfg
-		readyCh := make(chan readyInfo, 1)
-		cfg.OnReady = func(p, s string) {
-			readyCh <- readyInfo{panel: p, sock: s}
-		}
-		logPath := cfg.LogPath
-		if logPath == "" {
-			logPath = daemonLogFilePath()
-		}
-		prevLog, _ := os.ReadFile(logPath)
-		logOffset := len(prevLog)
-
-		ctx, cancelFn := context.WithCancel(context.Background())
-		doneCh := make(chan int, 1)
-		finished := make(chan struct{})
-		var errb strings.Builder
-		go func() {
-			defer close(finished)
-			doneCh <- runUnifiedDaemon(ctx, cfg, &errb)
-		}()
-
-		select {
-		case ri := <-readyCh:
-			t.Cleanup(func() {
-				cancelFn()
-				select {
-				case <-finished:
-				case <-time.After(5 * time.Second):
-				}
-			})
-			return ri.panel, ri.sock, cancelFn, doneCh
-		case code := <-doneCh:
-			cancelFn()
-			<-finished
-			attemptLog := errb.String()
-			if data, err := os.ReadFile(logPath); err == nil {
-				if len(data) >= logOffset {
-					attemptLog += "\n" + string(data[logOffset:])
-				} else {
-					attemptLog += "\n" + string(data)
-				}
-			}
-			lastErr = fmt.Sprintf("exit=%d log=%q", code, attemptLog)
-			if canRetryPort && code == exitErr && testport.IsAddrInUseString(attemptLog) {
-				continue
-			}
-			t.Fatalf("unified daemon exited before ready (%s)", lastErr)
-		case <-time.After(5 * time.Second):
-			cancelFn()
-			select {
-			case <-finished:
-			case <-time.After(2 * time.Second):
-			}
-			t.Fatal("unified daemon did not become ready")
-		}
-	}
-	t.Fatalf("unified daemon failed with bind collision after %d attempts (%s)", maxAttempts, lastErr)
-	return "", "", nil, nil
+	return startUnifiedDaemonWithRetry(t, canRetryPort, func(port int) daemonSupervisorConfig {
+		appDeps.DefaultPort = port
+		return supCfg
+	})
 }
 
 // TestUnifiedDaemonSubsystemHotLifecycle verifies Node-only, Both, hot-reload

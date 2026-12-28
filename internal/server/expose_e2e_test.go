@@ -576,57 +576,83 @@ func TestExposeE2EHostIsolation(t *testing.T) {
 	}
 }
 
-// 7. Member key revocation immediately tears down the active expose tunnel
-// and returns 404.
+// 7. Member key revocation (both RemoveNode and SetNodeRestricted) immediately
+// tears down the active expose tunnel, closes the SSH connection, and returns 404.
 func TestExposeE2EMemberKeyRevocation(t *testing.T) {
 	origGrace := exposeGraceWindow
 	exposeGraceWindow = 20 * time.Millisecond
 	t.Cleanup(func() { exposeGraceWindow = origGrace })
 
-	srv, sshAddr, webAddr := startExposeE2EServer(t, Config{})
-	_, adminKey := mintSigner(t)
-	room, err := srv.Mesh.Store.CreateRoom(adminKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	nodeSigner, nodeKey := mintSigner(t)
-	if _, err := srv.Mesh.AddNode(room.ID, nodeKey, "worker-a"); err != nil {
-		t.Fatal(err)
-	}
-
-	sshClient, _ := openExposeTunnel(t, srv, sshAddr, nodeSigner, "svc:80", "", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, "alive")
-	}))
-	label := mustExposeLabel(t, srv, room.ID, "svc")
-	waitForRouteActive(t, srv, label)
-
-	host := label + "." + testExposeDomain
-	resp, body := doExposeRequest(t, nil, webAddr, host, http.MethodGet, "/", nil, nil)
-	if resp.StatusCode != http.StatusOK || body != "alive" {
-		t.Fatalf("before revocation = (%d, %q), want (200, alive)", resp.StatusCode, body)
-	}
-
-	// Revoke the node's key from the room.
-	if err := srv.Mesh.RemoveNode(room.ID, "worker-a"); err != nil {
-		t.Fatalf("RemoveNode: %v", err)
+	cases := []struct {
+		name     string
+		nodeName string
+		revoke   func(t *testing.T, srv *Server, roomID, nodeName string)
+	}{
+		{
+			name:     "remove_node",
+			nodeName: "worker-a",
+			revoke: func(t *testing.T, srv *Server, roomID, nodeName string) {
+				if err := srv.Mesh.RemoveNode(roomID, nodeName); err != nil {
+					t.Fatalf("RemoveNode: %v", err)
+				}
+			},
+		},
+		{
+			name:     "restrict_node",
+			nodeName: "worker-r",
+			revoke: func(t *testing.T, srv *Server, roomID, nodeName string) {
+				if _, err := srv.Mesh.SetNodeRestricted(roomID, nodeName, true); err != nil {
+					t.Fatalf("SetNodeRestricted: %v", err)
+				}
+			},
+		},
 	}
 
-	// Route must be torn down immediately and return 404.
-	waitForExposeCond(t, "expose route torn down", 3*time.Second, func() bool {
-		return srv.Expose.Count() == 0
-	})
-	resp, _ = doExposeRequest(t, nil, webAddr, host, http.MethodGet, "/", nil, nil)
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("after revocation status = %d, want 404", resp.StatusCode)
-	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, sshAddr, webAddr := startExposeE2EServer(t, Config{})
+			_, adminKey := mintSigner(t)
+			room, err := srv.Mesh.Store.CreateRoom(adminKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			nodeSigner, nodeKey := mintSigner(t)
+			if _, err := srv.Mesh.AddNode(room.ID, nodeKey, tc.nodeName); err != nil {
+				t.Fatal(err)
+			}
 
-	// Underlying SSH connection must also be closed by revocation.
-	closedCh := make(chan error, 1)
-	go func() { closedCh <- sshClient.Wait() }()
-	select {
-	case <-closedCh:
-	case <-time.After(3 * time.Second):
-		t.Fatal("SSH connection was not closed after member key revocation")
+			sshClient, _ := openExposeTunnel(t, srv, sshAddr, nodeSigner, "svc:80", "", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, "alive")
+			}))
+			label := mustExposeLabel(t, srv, room.ID, "svc")
+			waitForRouteActive(t, srv, label)
+
+			host := label + "." + testExposeDomain
+			resp, body := doExposeRequest(t, nil, webAddr, host, http.MethodGet, "/", nil, nil)
+			if resp.StatusCode != http.StatusOK || body != "alive" {
+				t.Fatalf("before revocation = (%d, %q), want (200, alive)", resp.StatusCode, body)
+			}
+
+			tc.revoke(t, srv, room.ID, tc.nodeName)
+
+			// Route must be torn down immediately and return 404.
+			waitForExposeCond(t, "expose route torn down", 3*time.Second, func() bool {
+				return srv.Expose.Count() == 0
+			})
+			resp, _ = doExposeRequest(t, nil, webAddr, host, http.MethodGet, "/", nil, nil)
+			if resp.StatusCode != http.StatusNotFound {
+				t.Fatalf("after revocation status = %d, want 404", resp.StatusCode)
+			}
+
+			// Underlying SSH connection must also be closed by revocation.
+			closedCh := make(chan error, 1)
+			go func() { closedCh <- sshClient.Wait() }()
+			select {
+			case <-closedCh:
+			case <-time.After(3 * time.Second):
+				t.Fatal("SSH connection was not closed after member key revocation")
+			}
+		})
 	}
 }
 
@@ -1008,7 +1034,7 @@ func TestExposeE2ESameEdgeReconnectTakeover(t *testing.T) {
 	}
 
 	// Conn 2 with same member key takes over immediately.
-	_, _ = openExposeTunnel(t, srv, sshAddr, devSigner, "web:80", "--preserve-host", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	c2, _ := openExposeTunnel(t, srv, sshAddr, devSigner, "web:80", "--preserve-host", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprintf(w, "conn2-backend:%s", r.Host)
 	}))
 
@@ -1022,6 +1048,9 @@ func TestExposeE2ESameEdgeReconnectTakeover(t *testing.T) {
 	}
 
 	waitForRouteActive(t, srv, label)
+	if srv.Expose.Count() != 1 {
+		t.Fatalf("Expose.Count() after takeover = %d, want 1", srv.Expose.Count())
+	}
 	resp, body = doExposeRequest(t, nil, webAddr, host, http.MethodGet, "/", nil, nil)
 	want := "conn2-backend:" + host
 	if resp.StatusCode != http.StatusOK || body != want {
@@ -1029,6 +1058,37 @@ func TestExposeE2ESameEdgeReconnectTakeover(t *testing.T) {
 	}
 	if got := gatherMetricValue(t, srv, "tunn_expose_sessions", nil); got != 1 {
 		t.Fatalf("tunn_expose_sessions after takeover = %v, want 1", got)
+	}
+
+	// Second forward (api:80) on conn2 + duplicate alias guards (API:8080, WEB:8080)
+	// must reject duplicates while keeping conn2 and both routes alive.
+	lnAPI, err := c2.Listen("tcp", "api:80")
+	if err != nil {
+		t.Fatalf("conn2 Listen api:80: %v", err)
+	}
+	defer lnAPI.Close()
+	startForwardedHTTPServer(t, lnAPI, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "api-alive")
+	}))
+	if _, err := c2.Listen("tcp", "API:8080"); err == nil {
+		t.Fatal("expected same-connection duplicate named forward (API:8080) to be rejected")
+	}
+	if _, err := c2.Listen("tcp", "WEB:8080"); err == nil {
+		t.Fatal("expected same-connection duplicate named forward (WEB:8080) to be rejected")
+	}
+	apiLabel := mustExposeLabel(t, srv, room.ID, "api")
+	waitForRouteActive(t, srv, apiLabel)
+	if srv.Expose.Count() != 2 {
+		t.Fatalf("Expose.Count() = %d, want 2", srv.Expose.Count())
+	}
+	apiHost := apiLabel + "." + testExposeDomain
+	resp, body = doExposeRequest(t, nil, webAddr, apiHost, http.MethodGet, "/", nil, nil)
+	if resp.StatusCode != http.StatusOK || body != "api-alive" {
+		t.Fatalf("api route GET = (%d, %q), want (200, api-alive)", resp.StatusCode, body)
+	}
+	resp, body = doExposeRequest(t, nil, webAddr, host, http.MethodGet, "/", nil, nil)
+	if resp.StatusCode != http.StatusOK || body != want {
+		t.Fatalf("web route GET after duplicate guard = (%d, %q), want (200, %q)", resp.StatusCode, body, want)
 	}
 }
 

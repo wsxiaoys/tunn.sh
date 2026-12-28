@@ -402,6 +402,8 @@ func TestLearnPeerOptsDoesNotBlockWarmBehindStun(t *testing.T) {
 	// Blackholed STUN server in natlab (never answers).
 	stunEP := w.Add("stun-blackhole", natlab.Public)
 	defer stunEP.Close()
+	stopPunch := make(chan struct{})
+	t.Cleanup(func() { close(stopPunch) })
 
 	r := &runner{
 		cfg: Config{
@@ -414,12 +416,16 @@ func TestLearnPeerOptsDoesNotBlockWarmBehindStun(t *testing.T) {
 			Log:           io.Discard,
 		},
 		transport: &stubRelayTransport{
-			StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+			StartPunchFn: func(punchCtx context.Context) (link.RelayPunch, error) {
 				// Return immediately so learnPeerOpts enters the STUN wait with warmCh active.
 				return &funcRelayPunch{
 					exchange: func(link.PunchReq) (link.PunchResp, error) {
-						time.Sleep(2 * time.Second)
-						return link.PunchResp{}, errors.New("slow punch")
+						select {
+						case <-punchCtx.Done():
+							return link.PunchResp{}, punchCtx.Err()
+						case <-stopPunch:
+							return link.PunchResp{}, errors.New("slow punch")
+						}
 					},
 				}, nil
 			},
@@ -461,13 +467,19 @@ func TestLearnPeerOptsDoesNotBlockMDNSBehindStun(t *testing.T) {
 	r.cfg.Room = room
 	r.cfg.Log = io.Discard
 	r.cfg.mdnsTransports = []mdns.Transport{hub.Join()}
+	stopPunch := make(chan struct{})
+	t.Cleanup(func() { close(stopPunch) })
 	r.transport = &stubRelayTransport{
-		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+		StartPunchFn: func(punchCtx context.Context) (link.RelayPunch, error) {
 			// Return immediately so learnPeerOpts enters the STUN wait with mdnsCh active.
 			return &funcRelayPunch{
 				exchange: func(link.PunchReq) (link.PunchResp, error) {
-					time.Sleep(2 * time.Second)
-					return link.PunchResp{}, errors.New("slow punch")
+					select {
+					case <-punchCtx.Done():
+						return link.PunchResp{}, punchCtx.Err()
+					case <-stopPunch:
+						return link.PunchResp{}, errors.New("slow punch")
+					}
 				},
 			}, nil
 		},

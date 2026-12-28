@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -130,12 +131,17 @@ func (g *GenevePacketConn) SetDeadline(time.Time) error      { return nil }
 func (g *GenevePacketConn) SetReadDeadline(time.Time) error  { return nil }
 func (g *GenevePacketConn) SetWriteDeadline(time.Time) error { return nil }
 
-// StartFakeGeneveRelay spins up a loopback UDP socket that answers Geneve
-// 3-way Bind handshakes. When targetKey is non-nil it also runs a virtual
-// Geneve QUIC listener (modeling target B) and hands accepted streams to
-// handle; when targetKey is nil it drops GeneveProtoQUIC packets (modeling a
-// target B that never bound to R).
-func StartFakeGeneveRelay(t *testing.T, targetKey ed25519.PrivateKey, rejectTLS bool, handle func(*quic.Stream, *quic.Conn)) int {
+type fakeGeneveRelayOpts struct {
+	alpn                   string
+	allow0RTT              bool
+	enableDatagrams        bool
+	sessionTicketsDisabled bool
+	rejectTLS              bool
+	wantToken              string
+	handle                 func(*quic.Stream, *quic.Conn)
+}
+
+func startFakeGeneveRelay(t *testing.T, targetKey ed25519.PrivateKey, opts fakeGeneveRelayOpts) (int, *atomic.Int32) {
 	t.Helper()
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -143,9 +149,12 @@ func StartFakeGeneveRelay(t *testing.T, targetKey ed25519.PrivateKey, rejectTLS 
 	}
 	stop := make(chan struct{})
 	var (
-		gpc     *GenevePacketConn
-		relayTr *quic.Transport
-		ln      *quic.EarlyListener
+		gpc      *GenevePacketConn
+		relayTr  *quic.Transport
+		earlyLn  *quic.EarlyListener
+		stdLn    *quic.Listener
+		closeLn  func() error
+		acceptFn func(context.Context) (*quic.Conn, error)
 	)
 	if targetKey != nil {
 		cert, err := SelfSignedCert(targetKey)
@@ -155,17 +164,47 @@ func StartFakeGeneveRelay(t *testing.T, targetKey ed25519.PrivateKey, rejectTLS 
 		}
 		gpc = NewGenevePacketConn(pc.WriteTo, pc.LocalAddr, stop)
 		relayTr = &quic.Transport{Conn: gpc}
-		tlsConf := &tls.Config{
-			Certificates: []tls.Certificate{cert},
-			NextProtos:   []string{link.DirectALPN3},
-			MinVersion:   tls.VersionTLS13,
+		baseTLS := &tls.Config{
+			Certificates:           []tls.Certificate{cert},
+			NextProtos:             []string{opts.alpn},
+			MinVersion:             tls.VersionTLS13,
+			SessionTicketsDisabled: opts.sessionTicketsDisabled,
 		}
-		if rejectTLS {
+		tlsConf := baseTLS
+		if opts.rejectTLS {
+			tlsConf = baseTLS.Clone()
 			tlsConf.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
 				return nil, errors.New("rejected")
 			}
+		} else if opts.wantToken != "" || opts.alpn == link.DirectALPNExit {
+			tlsConf = baseTLS.Clone()
+			tlsConf.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+				tok, _, ok := link.ParseDirectSNI(hello.ServerName)
+				if !ok || (opts.wantToken != "" && tok != opts.wantToken) {
+					return nil, errors.New("bad token")
+				}
+				return baseTLS, nil
+			}
 		}
-		ln, err = relayTr.ListenEarly(tlsConf, &quic.Config{Allow0RTT: true, DisablePathMTUDiscovery: true, InitialPacketSize: 1200})
+		qcfg := &quic.Config{
+			Allow0RTT:               opts.allow0RTT,
+			EnableDatagrams:         opts.enableDatagrams,
+			DisablePathMTUDiscovery: true,
+			InitialPacketSize:       1200,
+		}
+		if opts.allow0RTT {
+			earlyLn, err = relayTr.ListenEarly(tlsConf, qcfg)
+			if err == nil {
+				closeLn = earlyLn.Close
+				acceptFn = earlyLn.Accept
+			}
+		} else {
+			stdLn, err = relayTr.Listen(tlsConf, qcfg)
+			if err == nil {
+				closeLn = stdLn.Close
+				acceptFn = stdLn.Accept
+			}
+		}
 		if err != nil {
 			_ = relayTr.Close()
 			_ = gpc.Close()
@@ -178,8 +217,8 @@ func StartFakeGeneveRelay(t *testing.T, targetKey ed25519.PrivateKey, rejectTLS 
 	t.Cleanup(func() {
 		cancel()
 		close(stop)
-		if ln != nil {
-			_ = ln.Close()
+		if closeLn != nil {
+			_ = closeLn()
 		}
 		if relayTr != nil {
 			_ = relayTr.Close()
@@ -190,6 +229,7 @@ func StartFakeGeneveRelay(t *testing.T, targetKey ed25519.PrivateKey, rejectTLS 
 		_ = pc.Close()
 	})
 
+	var rxPackets atomic.Int32
 	go func() {
 		buf := make([]byte, 65535)
 		var nonce [link.GeneveNonceLen]byte
@@ -201,6 +241,7 @@ func StartFakeGeneveRelay(t *testing.T, targetKey ed25519.PrivateKey, rejectTLS 
 			if err != nil {
 				return
 			}
+			rxPackets.Add(1)
 			raw := buf[:n]
 			et, vni, ok := link.ParseGeneveHeader(raw)
 			if !ok {
@@ -232,26 +273,63 @@ func StartFakeGeneveRelay(t *testing.T, targetKey ed25519.PrivateKey, rejectTLS 
 		}
 	}()
 
-	if ln != nil {
+	if acceptFn != nil {
 		go func() {
 			for {
-				conn, err := ln.Accept(ctx)
+				conn, err := acceptFn(ctx)
 				if err != nil {
 					return
 				}
-				go func(c *quic.Conn) {
-					defer c.CloseWithError(0, "")
-					st, err := c.AcceptStream(ctx)
-					if err != nil {
-						return
-					}
-					if handle != nil {
-						handle(st, c)
-					}
-				}(conn)
+				if opts.allow0RTT {
+					go func(c *quic.Conn) {
+						defer c.CloseWithError(0, "")
+						st, err := c.AcceptStream(ctx)
+						if err != nil {
+							return
+						}
+						if opts.handle != nil {
+							opts.handle(st, c)
+						}
+					}(conn)
+				} else {
+					go func(c *quic.Conn) {
+						<-ctx.Done()
+						_ = c.CloseWithError(0, "")
+					}(conn)
+				}
 			}
 		}()
 	}
 
-	return pc.LocalAddr().(*net.UDPAddr).Port
+	return pc.LocalAddr().(*net.UDPAddr).Port, &rxPackets
+}
+
+// StartFakeGeneveRelay spins up a loopback UDP socket that answers Geneve
+// 3-way Bind handshakes. When targetKey is non-nil it also runs a virtual
+// Geneve QUIC listener (modeling target B) and hands accepted streams to
+// handle; when targetKey is nil it drops GeneveProtoQUIC packets (modeling a
+// target B that never bound to R).
+func StartFakeGeneveRelay(t *testing.T, targetKey ed25519.PrivateKey, rejectTLS bool, handle func(*quic.Stream, *quic.Conn)) int {
+	t.Helper()
+	port, _ := startFakeGeneveRelay(t, targetKey, fakeGeneveRelayOpts{
+		alpn:      link.DirectALPN3,
+		allow0RTT: true,
+		rejectTLS: rejectTLS,
+		handle:    handle,
+	})
+	return port
+}
+
+// StartFakeExitGeneveRelay spins up a loopback UDP socket that counts all
+// incoming packets, answers Geneve 3-way Bind handshakes, and (when targetKey
+// is non-nil) terminates DirectALPNExit ("tunn-exit/1") QUIC handshakes over
+// a virtual Geneve PacketConn, enforcing wantToken in EncodeDirectSNI.
+func StartFakeExitGeneveRelay(t *testing.T, targetKey ed25519.PrivateKey, wantToken string) (int, *atomic.Int32) {
+	t.Helper()
+	return startFakeGeneveRelay(t, targetKey, fakeGeneveRelayOpts{
+		alpn:                   link.DirectALPNExit,
+		enableDatagrams:        true,
+		sessionTicketsDisabled: true,
+		wantToken:              wantToken,
+	})
 }

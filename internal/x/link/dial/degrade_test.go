@@ -3,6 +3,7 @@ package dial
 import (
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"io"
 	"math"
 	"testing"
@@ -10,6 +11,9 @@ import (
 
 	"github.com/quic-go/quic-go"
 
+	"net"
+	"sync/atomic"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/pathscore"
 	"tunn.sh/internal/x/testing/natlab"
 )
@@ -152,5 +156,127 @@ func TestDirectHealthSilentBlackholeQUIC(t *testing.T) {
 					baseStats.PacketsLost, endStats.PacketsLost)
 			}
 		})
+	}
+}
+
+func TestDirectDegradeConcurrentStagesAvoidSerialStacking(t *testing.T) {
+	t.Parallel()
+	// Live degraded direct path (~520ms RTT).
+	cl, mgr := loopbackResumeClientDelayed(t, 260*time.Millisecond)
+	key := testHostKey(t)
+
+	// Blackholed alt-direct candidate + blackholed peer-relay offer + live central relay.
+	// With UpgradeWindow=3s, serial execution would stack 3s (alt-direct) + 3s (peer-relay) = 6s+;
+	// concurrent head-start recovery must fall back to central relay in ~1.2-2.0s.
+	bhDirect, _ := startCountingUDPListener(t)
+	bhRelay, _ := startCountingUDPListener(t)
+	tr := newPRTransport(link.RelayResp{
+		OK: true,
+		Relays: []link.RelayOffer{{
+			Name:          "bh-relay",
+			VNI:           701,
+			Token:         "bind-bh",
+			TargetHostKey: authKeyLine(t, key),
+			PunchToken:    "tok-bh",
+			Candidates:    []link.Candidate{{Type: "host", Host: bhRelay.IP.String(), Port: bhRelay.Port}},
+		}},
+	}, 0)
+
+	var relayDials atomic.Int32
+	r := newPeerRelayRunner(t, Config{
+		Target:               "x",
+		HeadStart:            20 * time.Millisecond,
+		UpgradeWindow:        3 * time.Second,
+		DegradeConfirmDelay:  10 * time.Millisecond,
+		DegradeCheckInterval: 20 * time.Millisecond,
+		startRelayFn: pipeRelayFn(func(c net.Conn) {
+			_ = mgr.Serve(softClose{c})
+		}, &relayDials),
+		learnPeer: func(context.Context) (peer, error) {
+			return peer{
+				resume:  true,
+				hostPub: key.Public().(ed25519.PublicKey),
+				cands: []link.Candidate{
+					{Type: "host", Host: "127.0.0.1", Port: 1}, // degraded remote (skipped)
+					{Type: "host", Host: bhDirect.IP.String(), Port: bhDirect.Port},
+				},
+			}, nil
+		},
+		directRemoteAddrFn: func() net.Addr {
+			return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}
+		},
+	}, tr)
+	r.resumeMode = true
+	r.setPathTier(pathDirect)
+	r.setRouteKind("direct")
+	r.portHops.Store(maxPortHops)
+	r.observeDirectRTT(550 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	start := time.Now()
+	res := r.handleDirectHealth(ctx, cl)
+	elapsed := time.Since(start)
+	if res != directHealthDowngraded {
+		t.Fatalf("handleDirectHealth = %v, want directHealthDowngraded", res)
+	}
+	if r.currentTier() != pathRelay {
+		t.Fatalf("tier = %v, want pathRelay", r.currentTier())
+	}
+	if elapsed >= 3*time.Second {
+		t.Fatalf("degrade recovery took %s; concurrent stages should not stack serially (>= 3s)", elapsed)
+	}
+}
+
+func TestProbePeerRelayDegradeNoDuplicateCentralRelayProbe(t *testing.T) {
+	t.Parallel()
+	cl, _ := loopbackResumeClient(t)
+	var relayCalls atomic.Int32
+	tr := &stubRelayTransport{
+		RelayStreamFn: func(_ context.Context, _ link.RelayReq, _ func(link.RelayOffer) bool) (link.RelayResp, error) {
+			return link.RelayResp{OK: true}, nil
+		},
+	}
+	r := newPeerRelayRunner(t, Config{
+		Target:        "x",
+		UpgradeWindow: 400 * time.Millisecond,
+		learnPeer: func(context.Context) (peer, error) {
+			return peer{}, errors.New("no direct")
+		},
+		startRelayFn: func(_ context.Context, _ chan<- *winner) {
+			relayCalls.Add(1)
+		},
+	}, tr)
+	r.resumeMode = true
+	r.setPathTier(pathPeerRelay)
+	r.setRouteKind("peer-relay")
+	r.pathCtrl.setActivePeerRelay("r-deg")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	info := directDegradeInfo{
+		rtt:       650 * time.Millisecond,
+		healthGen: 0,
+		roamEpoch: r.pathCtrl.currentRoamEpoch(),
+	}
+	if r.probePeerRelayDegrade(ctx, cl, info) {
+		t.Fatal("probePeerRelayDegrade = true, want false when all recovery stages fail")
+	}
+	if got := relayCalls.Load(); got != 1 {
+		t.Fatalf("central relay probe count = %d, want 1 (must not re-probe after concurrent stage returned nil)", got)
+	}
+}
+
+func TestDegradeHeadStartClampedToThirdOfBudget(t *testing.T) {
+	t.Parallel()
+	r := &runner{cfg: Config{UpgradeWindow: 900 * time.Millisecond}}
+	if got := r.degradeHeadStart(degradeAltDirectHeadStart, 900*time.Millisecond); got != 300*time.Millisecond {
+		t.Fatalf("degradeHeadStart(alt, 900ms) = %s, want 300ms", got)
+	}
+	if got := r.degradeHeadStart(degradePeerRelayHeadStart, 900*time.Millisecond); got != 300*time.Millisecond {
+		t.Fatalf("degradeHeadStart(pr, 900ms) = %s, want 300ms", got)
+	}
+	if got := r.degradeHeadStart(degradeAltDirectHeadStart, 4*time.Second); got != degradeAltDirectHeadStart {
+		t.Fatalf("degradeHeadStart(alt, 4s) = %s, want %s", got, degradeAltDirectHeadStart)
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/internal/resume"
+	"tunn.sh/internal/x/link/listener"
 	"tunn.sh/internal/x/testing/natlab"
 )
 
@@ -2104,6 +2105,319 @@ func TestFastRedialBoundsBlackholedRelay(t *testing.T) {
 		}
 		if elapsed < fastRedialRelayTimeout || elapsed > fastRedialRelayTimeout+time.Second {
 			t.Fatalf("fastRedial elapsed = %s, want ~%s", elapsed, fastRedialRelayTimeout)
+		}
+	})
+}
+
+func TestOfflineRelayRedialAgainstRealListener(t *testing.T) {
+	t.Parallel()
+
+	startRealListener := func(t *testing.T, key ed25519.PrivateKey, room string) *listener.Listener {
+		t.Helper()
+		dl, err := listener.New(listener.Config{
+			HostKey:     key,
+			Stun:        listener.StunConfig{Primary: "off"},
+			DisableMDNS: true,
+			Log:         io.Discard,
+			OnStream: func(_ context.Context, c net.Conn) {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			},
+		})
+		if err != nil {
+			t.Fatalf("listener.New: %v", err)
+		}
+		if room != "" {
+			dl.SetRoom(room, "node")
+		}
+		dlCtx, dlCancel := context.WithCancel(context.Background())
+		go dl.Start(dlCtx)
+		t.Cleanup(func() {
+			dlCancel()
+			_ = dl.Close()
+		})
+		return dl
+	}
+
+	t.Run("redialKnownDirect_uses_ticket_SNI_across_srflx_during_relay_outage", func(t *testing.T) {
+		t.Parallel()
+		key := testHostKey(t)
+		pub := key.Public().(ed25519.PublicKey)
+		dl := startRealListener(t, key, "")
+		cacheStore := newMemCacheStore()
+
+		// 1. Mint a real TLS 1.3 session ticket into cacheStore via a registered punch token.
+		const seedTok = "seed-offline-ticket-tok"
+		dl.HandlePunch(context.Background(), link.PunchReq{Token: seedTok})
+		seeder := newPeerRelayRunner(t, Config{Target: "x", Cache: cacheStore}, newFailingRelayTransport())
+		seeder.resumeMode = true
+		seedCtx, seedCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		wSeed, err := seeder.dialWinner(seedCtx, link.Candidate{Type: "host", Host: "127.0.0.1", Port: dl.Port()}, "direct", seedTok, pinTLSDirectCached(pub, seedTok, link.DirectFlagResume, seeder.ticketCacheFor(pub)), nil, false)
+		seedCancel()
+		if err != nil {
+			t.Fatalf("seed dial: %v", err)
+		}
+		// Wait briefly for NewSessionTicket to land in cacheStore.
+		eventually(t, 2*time.Second, "TLS session ticket cached", func() bool {
+			return seeder.ticketCacheFor(pub).hasTicket()
+		})
+		wSeed.close()
+
+		// 2. Now relay is completely offline (NO punch token registered on listener).
+		//    lastPeer holds an srflx candidate with p.token == "".
+		r := newPeerRelayRunner(t, Config{
+			Target:        "offline-node.tunn",
+			Cache:         cacheStore,
+			UpgradeWindow: 3 * time.Second,
+		}, newFailingRelayTransport())
+		r.resumeMode = true
+		r.token = newToken() // unregistered random token!
+		r.lastPeer = peer{
+			hostPub: pub,
+			resume:  true,
+			wan:     true,
+			cands:   []link.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: dl.Port()}},
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn, ok, err := r.redialKnownDirect(ctx, ctx)
+		if err != nil || !ok || conn == nil {
+			t.Fatalf("redialKnownDirect = (conn=%v, ok=%v, err=%v), want live direct conn via ticket SNI", conn, ok, err)
+		}
+		defer conn.Close()
+		if r.currentRouteKind() != "direct-wan" {
+			t.Fatalf("routeKind = %q, want direct-wan", r.currentRouteKind())
+		}
+	})
+
+	t.Run("redialWithReason_uses_LANAuthToken_when_no_ticket_and_relay_offline", func(t *testing.T) {
+		t.Parallel()
+		const room = "offline-lan-room-test"
+		key := testHostKey(t)
+		pub := key.Public().(ed25519.PublicKey)
+		dl := startRealListener(t, key, room)
+
+		r := newPeerRelayRunner(t, Config{
+			Target:        "offline-lan.tunn",
+			Room:          room,
+			Disable0RTT:   true, // no ticket cache
+			HeadStart:     100 * time.Millisecond,
+			UpgradeWindow: 3 * time.Second,
+			learnPeer: func(context.Context) (peer, error) {
+				return peer{}, errors.New("relay offline")
+			},
+		}, newFailingRelayTransport())
+		r.resumeMode = true
+		r.lastPeer = peer{
+			hostPub: pub,
+			resume:  true,
+			cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: dl.Port()}},
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn, err := r.redialWithReason(ctx, nil)
+		if err != nil || conn == nil {
+			t.Fatalf("redialWithReason = (%v, %v), want live LAN conn via LANAuthToken", conn, err)
+		}
+		defer conn.Close()
+		if r.currentRouteKind() != "direct" {
+			t.Fatalf("routeKind = %q, want direct", r.currentRouteKind())
+		}
+	})
+
+	t.Run("runIsolatedProbe_uses_ticket_SNI_when_falling_back_to_lastPeer", func(t *testing.T) {
+		t.Parallel()
+		key := testHostKey(t)
+		pub := key.Public().(ed25519.PublicKey)
+		dl := startRealListener(t, key, "")
+		cacheStore := newMemCacheStore()
+
+		const seedTok = "seed-iso-ticket-tok"
+		dl.HandlePunch(context.Background(), link.PunchReq{Token: seedTok})
+		seeder := newPeerRelayRunner(t, Config{Target: "x", Cache: cacheStore}, newFailingRelayTransport())
+		seeder.resumeMode = true
+		seedCtx, seedCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		wSeed, err := seeder.dialWinner(seedCtx, link.Candidate{Type: "host", Host: "127.0.0.1", Port: dl.Port()}, "direct", seedTok, pinTLSDirectCached(pub, seedTok, link.DirectFlagResume, seeder.ticketCacheFor(pub)), nil, false)
+		seedCancel()
+		if err != nil {
+			t.Fatalf("seed dial: %v", err)
+		}
+		eventually(t, 2*time.Second, "TLS session ticket cached", func() bool {
+			return seeder.ticketCacheFor(pub).hasTicket()
+		})
+		wSeed.close()
+
+		r := newPeerRelayRunner(t, Config{
+			Target:        "offline-probe.tunn",
+			Cache:         cacheStore,
+			UpgradeWindow: 3 * time.Second,
+			learnPeer: func(context.Context) (peer, error) {
+				return peer{}, errors.New("relay offline")
+			},
+		}, newFailingRelayTransport())
+		r.resumeMode = true
+		r.lastPeer = peer{
+			hostPub: pub,
+			resume:  true,
+			cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: dl.Port()}},
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		w, err := r.runIsolatedProbe(ctx, isolatedProbeOpts{
+			buildRaceOpts: func() raceOpts {
+				return raceOpts{allowRelay: false, allowPeerRelay: false}
+			},
+		})
+		if err != nil || w == nil {
+			t.Fatalf("runIsolatedProbe = (%v, %v), want live direct winner via ticket SNI", w, err)
+		}
+		defer w.close()
+		if w.kind != "direct" {
+			t.Fatalf("winner.kind = %q, want direct", w.kind)
+		}
+	})
+}
+
+func TestUDPTransportDetectsAsyncCloseAndRebinds(t *testing.T) {
+	t.Parallel()
+
+	t.Run("transportDead-on-async-socket-close", func(t *testing.T) {
+		t.Parallel()
+		r := &runner{
+			cfg: Config{Log: io.Discard},
+			udpTransport: udpTransport{
+				newSocket: func() (net.PacketConn, error) {
+					return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				},
+			},
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if err := r.initUDP(ctx, &r.waiter); err != nil {
+			t.Fatalf("initUDP: %v", err)
+		}
+		defer r.shutdownUDP()
+
+		if r.transportDead() {
+			t.Fatal("freshly initialized transport reported dead")
+		}
+
+		// Simulate OS invalidating the UDP socket (e.g. ENOTCONN) while ctx is live.
+		_ = r.packetConn().Close()
+
+		eventually(t, 2*time.Second, "transportDead becomes true after async socket close", r.transportDead)
+
+		// Rebinding must install a live transport and clear transportDead.
+		r.rebind(ctx)
+		if r.transportDead() {
+			t.Fatal("rebound transport still reported dead")
+		}
+	})
+
+	t.Run("probeUpgrade-rebinds-dead-transport-on-relay", func(t *testing.T) {
+		t.Parallel()
+		key := testHostKey(t)
+		pub := key.Public().(ed25519.PublicKey)
+		node := startTestNode(t, key, "", echoBackend)
+
+		var binds atomic.Int32
+		r := &runner{
+			cfg: Config{
+				Target:        "x",
+				Log:           io.Discard,
+				HeadStart:     100 * time.Millisecond,
+				UpgradeWindow: 2 * time.Second,
+				learnPeer: func(context.Context) (peer, error) {
+					return peer{
+						hostPub: pub,
+						cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},
+					}, nil
+				},
+			},
+			udpTransport: udpTransport{
+				newSocket: func() (net.PacketConn, error) {
+					binds.Add(1)
+					return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				},
+			},
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if err := r.initUDP(ctx, &r.waiter); err != nil {
+			t.Fatalf("initUDP: %v", err)
+		}
+		defer r.shutdownUDP()
+		r.setPathTier(pathRelay)
+
+		// Kill the underlying socket asynchronously (rebindNeeded stays false).
+		_ = r.packetConn().Close()
+		eventually(t, 2*time.Second, "transportDead after socket close", r.transportDead)
+
+		w, err := r.probeUpgrade(ctx, false)
+		if err != nil {
+			t.Fatalf("probeUpgrade failed after dead transport: %v", err)
+		}
+		defer w.rw.Close()
+		if w.kind != "direct" {
+			t.Fatalf("probeUpgrade kind = %q, want direct", w.kind)
+		}
+		if got := binds.Load(); got < 2 {
+			t.Fatalf("socket binds = %d, want >= 2 (rebound before racing)", got)
+		}
+	})
+
+	t.Run("redial-rebinds-transport-that-died-during-learn", func(t *testing.T) {
+		t.Parallel()
+		key := testHostKey(t)
+		pub := key.Public().(ed25519.PublicKey)
+		node := startTestNode(t, key, "", echoBackend)
+
+		var binds atomic.Int32
+		var r *runner
+		r = &runner{
+			transport: newPRTransport(link.RelayResp{Error: "no peer relay"}, 0),
+			cfg: Config{
+				Target:       "x",
+				Log:          io.Discard,
+				HeadStart:    100 * time.Millisecond,
+				startRelayFn: func(context.Context, chan<- *winner) {},
+				learnPeer: func(context.Context) (peer, error) {
+					// Simulate the freshly-bound UDP socket dying while learn() is in flight.
+					if pc := r.packetConn(); pc != nil {
+						_ = pc.Close()
+					}
+					eventually(t, time.Second, "transportDead()", r.transportDead)
+					return peer{
+						hostPub: pub,
+						cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},
+					}, nil
+				},
+			},
+			udpTransport: udpTransport{
+				newSocket: func() (net.PacketConn, error) {
+					binds.Add(1)
+					return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				},
+			},
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		if err := r.initUDP(ctx, &r.waiter); err != nil {
+			t.Fatalf("initUDP: %v", err)
+		}
+		defer r.shutdownUDP()
+
+		conn, err := r.redial(ctx)
+		if err != nil {
+			t.Fatalf("redial failed after socket died during learn: %v", err)
+		}
+		defer conn.Close()
+		// initUDP (1) + redial initial rebind (2) + rebind after learn (3).
+		if got := binds.Load(); got < 3 {
+			t.Fatalf("socket binds = %d, want >= 3 (rebound after dying during learn)", got)
 		}
 	})
 }

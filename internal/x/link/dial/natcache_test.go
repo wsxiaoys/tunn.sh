@@ -140,7 +140,7 @@ func seedNatCache(t *testing.T, store *memCacheStore, entries map[string]natCach
 	if err != nil {
 		t.Fatal(err)
 	}
-	store.setRaw(natCacheNamespace, b)
+	store.SetRaw(natCacheNamespace, b)
 }
 
 // newCacheRunner builds a runner with an explicit NAT CacheStore and a bound UDP
@@ -420,7 +420,7 @@ func TestNATCacheEnvFalseDisablesWrites(t *testing.T) {
 func TestNATCacheCorruptFileDegrades(t *testing.T) {
 	t.Parallel()
 	store := newMemCacheStore()
-	store.setRaw(natCacheNamespace, []byte("not json {{{"))
+	store.SetRaw(natCacheNamespace, []byte("not json {{{"))
 	primary := startCountingStun(t, 0)
 	secondary := startCountingStun(t, 0)
 	r := newCacheRunner(t, store, primary.addr.String(), secondary.addr.String())
@@ -752,7 +752,7 @@ func TestNATCacheSilentPrimaryDoesNotResurrectExpiredCone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal expired cache: %v", err)
 	}
-	path.setRaw(natCacheNamespace, b)
+	path.SetRaw(natCacheNamespace, b)
 
 	// Defense in depth: markNoHairpin itself must ignore expired entries.
 	cache.markNoHairpin(key)

@@ -15,44 +15,9 @@ import (
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/link/linktest"
 	"tunn.sh/internal/x/stun"
 )
-
-type memPingCacheStore struct {
-	mu   sync.Mutex
-	data map[string][]byte
-}
-
-func newMemPingCacheStore() *memPingCacheStore {
-	return &memPingCacheStore{data: make(map[string][]byte)}
-}
-
-func (m *memPingCacheStore) Load(namespace string) ([]byte, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	b := m.data[namespace]
-	if b == nil {
-		return nil, nil
-	}
-	return append([]byte(nil), b...), nil
-}
-
-func (m *memPingCacheStore) Update(namespace string, fn func(cur []byte) ([]byte, error)) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var cur []byte
-	if b := m.data[namespace]; b != nil {
-		cur = append([]byte(nil), b...)
-	}
-	next, err := fn(cur)
-	if err != nil {
-		return err
-	}
-	if next != nil {
-		m.data[namespace] = append([]byte(nil), next...)
-	}
-	return nil
-}
 
 type staticPingNetMonitor struct {
 	fp string
@@ -78,7 +43,7 @@ func (d *diagPunchTransport) DialDiag(context.Context) (diag.Stream, error) {
 	return nil, errors.New("unused in routeWAN unit test")
 }
 
-func seedPingNATCache(t *testing.T, store *memPingCacheStore, fp, primary, secondary string, noHairpin bool) {
+func seedPingNATCache(t *testing.T, store *linktest.MemCacheStore, fp, primary, secondary string, noHairpin bool) {
 	t.Helper()
 	resolvedPrimary, resolvedSecondaries := stun.ResolveLegs(stun.LegsConfig{
 		Primary:   primary,
@@ -168,7 +133,7 @@ func TestRouteWANHonorsCachedNoHairpin(t *testing.T) {
 	t.Run("drops_hairpin_and_dials_other_srflx", func(t *testing.T) {
 		t.Parallel()
 		hostKey := testHostKeyLine(t)
-		store := newMemPingCacheStore()
+		store := linktest.NewMemCacheStore()
 		seedPingNATCache(t, store, monitor.Fingerprint(), stunPrimary, stunSecondary, true)
 
 		tr := &blockingPunchTransport{
@@ -210,7 +175,7 @@ func TestRouteWANHonorsCachedNoHairpin(t *testing.T) {
 	t.Run("skips_when_only_hairpin_candidate", func(t *testing.T) {
 		t.Parallel()
 		hostKey := testHostKeyLine(t)
-		store := newMemPingCacheStore()
+		store := linktest.NewMemCacheStore()
 		seedPingNATCache(t, store, monitor.Fingerprint(), stunPrimary, stunSecondary, true)
 
 		tr := &blockingPunchTransport{
@@ -236,7 +201,7 @@ func TestRouteWANHonorsCachedNoHairpin(t *testing.T) {
 	t.Run("dials_hairpin_when_cache_no_hairpin_false", func(t *testing.T) {
 		t.Parallel()
 		hostKey := testHostKeyLine(t)
-		store := newMemPingCacheStore()
+		store := linktest.NewMemCacheStore()
 		seedPingNATCache(t, store, monitor.Fingerprint(), stunPrimary, stunSecondary, false)
 
 		tr := &blockingPunchTransport{
@@ -266,7 +231,7 @@ func TestRouteWANHonorsCachedNoHairpin(t *testing.T) {
 	t.Run("default_device_netmonitor_wiring", func(t *testing.T) {
 		t.Parallel()
 		hostKey := testHostKeyLine(t)
-		store := newMemPingCacheStore()
+		store := linktest.NewMemCacheStore()
 		seedPingNATCache(t, store, device.NetMonitor().Fingerprint(), stunPrimary, stunSecondary, true)
 
 		tr := &blockingPunchTransport{
@@ -304,7 +269,7 @@ func TestRouteWANHonorsDisableNATCacheEnv(t *testing.T) {
 	hairpinCand := link.Candidate{Type: "srflx", Host: "203.0.113.7", Port: 50001}
 
 	hostKey := testHostKeyLine(t)
-	store := newMemPingCacheStore()
+	store := linktest.NewMemCacheStore()
 	seedPingNATCache(t, store, monitor.Fingerprint(), stunPrimary, stunSecondary, true)
 
 	tr := &blockingPunchTransport{

@@ -860,3 +860,321 @@ func TestCarryoverSwapRejectsLossyDirectWAN(t *testing.T) {
 		}
 	})
 }
+
+func TestSingleHandshakeLossNotFatal(t *testing.T) {
+	t.Parallel()
+
+	t.Run("runRace_does_not_stall_on_single_packet_loss", func(t *testing.T) {
+		t.Parallel()
+		key := testHostKey(t)
+		node := startTestNode(t, key, "", echoBackend)
+
+		var dropCount atomic.Int32
+		r := &runner{
+			cfg: Config{
+				Target:           "x",
+				Log:              io.Discard,
+				HeadStart:        200 * time.Millisecond,
+				LossyGraceWindow: 5 * time.Second, // huge; must NOT be waited on single loss
+				startRelayFn: func(ctx context.Context, _ chan<- *winner) {
+					<-ctx.Done()
+				},
+			},
+			transport:   newPRTransport(link.RelayResp{Error: "no peer relay"}, 0),
+			upgradeKick: make(chan struct{}, 1),
+			degradeWake: make(chan struct{}, 1),
+			udpTransport: udpTransport{
+				newSocket: func() (net.PacketConn, error) {
+					pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+					if err != nil {
+						return nil, err
+					}
+					return &dropPacketConn{
+						PacketConn: pc,
+						dropFn: func(_ int64, _ net.Addr) bool {
+							// Drop exactly 1 Initial packet -> real PacketsLost == 1.
+							return dropCount.Add(1) == 1
+						},
+					}, nil
+				},
+			},
+		}
+		if err := r.initUDP(context.Background(), &r.waiter); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(r.shutdownUDP)
+		r.tlsx = pinTLSDirect(key.Public().(ed25519.PublicKey), "", 0)
+
+		p := peer{cands: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}}}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		start := time.Now()
+		w, _, err := r.runRace(ctx, p, raceOpts{allowRelay: true, allowPeerRelay: false})
+		elapsed := time.Since(start)
+		if err != nil || w == nil {
+			t.Fatalf("runRace = (%v, %v), want direct winner", w, err)
+		}
+		defer w.close()
+		if w.kind != "direct" {
+			t.Fatalf("winner.kind = %q, want direct", w.kind)
+		}
+		if w.handshakeLost != 1 {
+			t.Fatalf("handshakeLost = %d, want 1", w.handshakeLost)
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("single handshake loss took %s; must not stall for LossyGraceWindow (5s)", elapsed)
+		}
+	})
+
+	t.Run("carryoverSwap_accepts_single_handshake_loss_when_reattach_is_clean", func(t *testing.T) {
+		t.Parallel()
+		cl, mgr := loopbackResumeClientDelayed(t, 120*time.Millisecond)
+		key := testHostKey(t)
+		node := startTestNode(t, key, "", func(c net.Conn) {
+			_ = mgr.Serve(softClose{c})
+		})
+
+		rawPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		qtr := &quic.Transport{Conn: rawPC}
+		t.Cleanup(func() {
+			_ = qtr.Close()
+			_ = rawPC.Close()
+		})
+		dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer dcancel()
+		qconn, err := qtr.Dial(dctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: node.Port}, pinTLSDirect(key.Public().(ed25519.PublicKey), "", 0), quicConfig())
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		st, err := qconn.OpenStreamSync(dctx)
+		if err != nil {
+			t.Fatalf("open stream: %v", err)
+		}
+		qp := &quicPipe{st: st, conn: qconn}
+		t.Cleanup(func() { _ = qp.Close() })
+
+		r := &runner{
+			cfg:         Config{Log: io.Discard, CarryoverSwapDelay: -1},
+			upgradeKick: make(chan struct{}, 1),
+			degradeWake: make(chan struct{}, 1),
+		}
+		r.setPathTier(pathRelay)
+		r.setRouteKind("relay")
+
+		carry := make(chan *winner, 1)
+		carry <- &winner{
+			kind:          "direct-wan",
+			rw:            qp,
+			rtt:           5 * time.Millisecond,
+			handshakeLost: 1, // single pre-pinhole PTO
+		}
+		close(carry)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		r.carryoverSwap(ctx, cl, carry)
+
+		if r.currentTier() != pathDirect {
+			t.Fatalf("tier = %v, want pathDirect (single handshakeLost==1 with clean reattach must succeed)", r.currentTier())
+		}
+	})
+}
+
+func TestPeerRelayNotBannedDuringMinDwell(t *testing.T) {
+	t.Parallel()
+
+	t.Run("probeUpgradeOpts_in_race_MinDwell_rejection_does_not_ban_faster_relay", func(t *testing.T) {
+		t.Parallel()
+		key := testHostKey(t)
+		fastSim := startSimV3(t, key, "tok-dwell-fast", true, 2*time.Millisecond, 5*time.Second, echoBackend, nil)
+
+		tr := &stubRelayTransport{
+			RelayStreamFn: func(_ context.Context, _ link.RelayReq, onOffer func(link.RelayOffer) bool) (link.RelayResp, error) {
+				onOffer(link.RelayOffer{
+					Name:          "r-fast-dwell",
+					VNI:           611,
+					Token:         "bind-fast-dwell",
+					TargetHostKey: authKeyLine(t, key),
+					PunchToken:    "tok-dwell-fast",
+					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: fastSim.Port}},
+				})
+				return link.RelayResp{OK: true}, nil
+			},
+		}
+
+		clock := newFakeClock(time.Unix(1_700_000_000, 0))
+		r := newPeerRelayRunner(t, Config{
+			Target:        "x",
+			UpgradeWindow: 2 * time.Second,
+			learnPeer:     func(context.Context) (peer, error) { return peer{hostPub: key.Public().(ed25519.PublicKey)}, nil },
+		}, tr)
+		r.now = clock.Now
+		// Simulate carryoverSwap committing r-cur at t=0, then probing at t=1s (< MinDwell=5s).
+		r.pathCtrl.commitSwap(&winner{kind: "peer-relay", relayName: "r-cur"}, clock.Now())
+		clock.Advance(time.Second)
+
+		r.dialFn = func(ctx context.Context, _ net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+			return r.quicTransport().Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: fastSim.Port}, tlsCfg, qc)
+		}
+
+		const curRTT = 120 * time.Millisecond
+		accept := func(w *winner) bool {
+			return r.pathCtrl.canSwitchTo(pathSnapshot{
+				Tier:    tierForKind(w.kind),
+				Kind:    w.kind,
+				RTT:     w.rtt,
+				LossDeg: w.isHandshakeLossy(),
+			}, curRTT, true, r.minDwell(), r.clockNow())
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		w, _ := r.probeUpgradeOpts(ctx, true, accept)
+		if w != nil {
+			w.close()
+			t.Fatalf("probeUpgradeOpts unexpectedly accepted winner %+v during MinDwell", w)
+		}
+		if r.pathCtrl.isPeerRelayRejected("r-fast-dwell", clock.Now()) {
+			t.Fatal("r-fast-dwell was falsely banned in rejectedPeerRelays during MinDwell")
+		}
+	})
+
+	t.Run("upgradeLoopFrom_after_carryover_peer_relay_waits_out_MinDwell_without_banning_faster_relay", func(t *testing.T) {
+		t.Parallel()
+		// Give the initial central relay (~360ms) and carryover peer relay r-init
+		// (~240ms) ample separation both from each other (for carryover gain) and
+		// from loopback r-fast (for lateral peer-relay gain under loaded Windows
+		// CI runners where loopback QUIC RTT can briefly spike >100ms), while
+		// keeping r-init comfortably below DirectDegradeHardRTT (500ms) so
+		// MinDwell remains enforced.
+		cl, mgr := loopbackResumeClientDelayed(t, 180*time.Millisecond)
+		fastNode := startTestNode(t, testHostKey(t), "tok-pr-fast", func(c net.Conn) {
+			_ = mgr.Serve(softClose{c})
+		})
+
+		var (
+			mu         sync.Mutex
+			probeCalls atomic.Int32
+			excludes   [][]string
+			logBuf     bufWriter
+		)
+		t.Cleanup(func() {
+			if t.Failed() {
+				t.Logf("dial debug log:\n%s", logBuf.String())
+			}
+		})
+		tr := &stubRelayTransport{
+			RelayStreamFn: func(_ context.Context, req link.RelayReq, onOffer func(link.RelayOffer) bool) (link.RelayResp, error) {
+				probeCalls.Add(1)
+				mu.Lock()
+				excludes = append(excludes, append([]string(nil), req.Exclude...))
+				mu.Unlock()
+				onOffer(peerRelayOffer("r-fast", "tok-pr-fast", fastNode))
+				return link.RelayResp{OK: true}, nil
+			},
+		}
+
+		clock := newFakeClock(time.Unix(1_700_000_000, 0))
+		r := newPeerRelayRunner(t, Config{
+			Target:             "x",
+			LANDialTimeout:     3 * time.Second,
+			UpgradeDelay:       2 * time.Second,
+			UpgradeWindow:      5 * time.Second,
+			UpgradeCooldown:    30 * time.Second,
+			UpgradeBackoff:     []time.Duration{30 * time.Second},
+			CarryoverSwapDelay: 1500 * time.Millisecond,
+			Log:                &logBuf,
+			Debug:              true,
+			learnPeer:          func(context.Context) (peer, error) { return peer{}, nil },
+		}, tr)
+		r.now = clock.Now
+		r.newTimer = clock.NewTimer
+		r.setPathTier(pathRelay)
+		r.setRouteKind("relay")
+
+		// Wire an initial peer-relay carryover winner (r-init, ~240ms RTT).
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		initConn, initSrv := net.Pipe()
+		go func() {
+			_ = mgr.Serve(&slowConn{Conn: initSrv, d: 120 * time.Millisecond})
+		}()
+		carry := make(chan *winner, 1)
+		carry <- &winner{kind: "peer-relay", relayName: "r-init", rw: pipeDuplexResume{initConn}, rtt: 240 * time.Millisecond}
+
+		done := r.startUpgradeWithCarry(ctx, cl, carry)
+
+		// Carryover swaps to r-init at t=1.5s (setting tierChangedAt = 1.5s).
+		clock.WaitForDuration(t, 1500*time.Millisecond)
+		clock.Advance(1500 * time.Millisecond)
+		eventually(t, 5*time.Second, "carryover swap to r-init", func() bool {
+			return r.currentTier() == pathPeerRelay && r.pathCtrl.activePeerRelayName() == "r-init"
+		})
+		// Close carry at t=2.0s (matching DefaultCarryoverTimeout = 2.0s).
+		clock.Advance(500 * time.Millisecond)
+		close(carry)
+
+		// upgradeLoopFrom must NOT probe immediately at t=2.0s; it waits its
+		// initial UpgradeDelay (2s -> t=4.0s), then sees dwellRemaining (2.5s -> t=6.5s)
+		// and waits out MinDwell without probing or banning r-fast.
+		clock.WaitForDuration(t, 2*time.Second)
+		clock.Advance(2 * time.Second)
+		clock.WaitForDuration(t, 2500*time.Millisecond)
+		if got := probeCalls.Load(); got != 0 {
+			t.Fatalf("RelayStream calls during MinDwell = %d, want 0", got)
+		}
+		if r.pathCtrl.isPeerRelayRejected("r-fast", clock.Now()) {
+			t.Fatal("r-fast was falsely marked rejected during MinDwell")
+		}
+
+		// Once MinDwell expires (t=6.5s), upgradeLoop probes and switches to r-fast.
+		clock.Advance(2500 * time.Millisecond)
+		eventually(t, 6*time.Second, "lateral upgrade to r-fast after MinDwell", func() bool {
+			return r.pathCtrl.activePeerRelayName() == "r-fast"
+		})
+		cancel()
+		<-done
+
+		if r.pathCtrl.isPeerRelayRejected("r-fast", clock.Now()) {
+			t.Fatal("r-fast should not be in rejectedPeerRelays")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for i, ex := range excludes {
+			for _, name := range ex {
+				if name == "r-fast" {
+					t.Fatalf("probe %d excluded r-fast: %v", i, ex)
+				}
+			}
+		}
+	})
+
+	t.Run("canSwitchToDetailed_distinguishes_MinDwell_from_RTT_rejection", func(t *testing.T) {
+		t.Parallel()
+		now := time.Unix(1_700_000_000, 0)
+		pc := &pathController{}
+		pc.commitSwap(&winner{kind: "peer-relay", relayName: "r-cur"}, now)
+
+		// Faster healthy peer relay during MinDwell -> rejected with dwellBlocked=true.
+		ok, dwellBlocked := pc.canSwitchToDetailed(
+			pathSnapshot{Tier: pathPeerRelay, Kind: "peer-relay", RTT: 10 * time.Millisecond},
+			100*time.Millisecond, true, 0, 5*time.Second, now.Add(time.Second),
+		)
+		if ok || !dwellBlocked {
+			t.Fatalf("canSwitchToDetailed(fast during MinDwell) = (%v, %v), want (false, true)", ok, dwellBlocked)
+		}
+
+		// After MinDwell expires, slow peer relay -> rejected with dwellBlocked=false.
+		ok, dwellBlocked = pc.canSwitchToDetailed(
+			pathSnapshot{Tier: pathPeerRelay, Kind: "peer-relay", RTT: 150 * time.Millisecond},
+			100*time.Millisecond, true, 0, 5*time.Second, now.Add(6*time.Second),
+		)
+		if ok || dwellBlocked {
+			t.Fatalf("canSwitchToDetailed(slow after MinDwell) = (%v, %v), want (false, false)", ok, dwellBlocked)
+		}
+	})
+}

@@ -934,3 +934,121 @@ func TestRelayFirstCarryoverConeCallerSymmetricNode(t *testing.T) {
 		}
 	})
 }
+
+func TestRelayFirstTrackCCarryoverAndNoDoubleUpgradeWait(t *testing.T) {
+	t.Parallel()
+
+	t.Run("track_c_carries_over_after_fast_central_relay_win", func(t *testing.T) {
+		t.Parallel()
+		cl, mgr := loopbackResumeClientDelayed(t, 150*time.Millisecond)
+		ampNode := startTestNode(t, testHostKey(t), "tok-amp-carry", func(c net.Conn) {
+			_ = mgr.Serve(softClose{c})
+		})
+
+		var streamCalls atomic.Int32
+		releaseAMP := make(chan struct{})
+		tr := &stubRelayTransport{
+			RelayStreamFn: func(ctx context.Context, _ link.RelayReq, onOffer func(link.RelayOffer) bool) (link.RelayResp, error) {
+				streamCalls.Add(1)
+				select {
+				case <-releaseAMP:
+				case <-ctx.Done():
+					return link.RelayResp{}, ctx.Err()
+				}
+				onOffer(link.RelayOffer{
+					Name:          "amp-carry",
+					Amp:           true,
+					VNI:           530,
+					Token:         "bind-carry",
+					TargetHostKey: ampNode.HostKeyLine,
+					PunchToken:    "tok-amp-carry",
+					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: ampNode.Port}},
+				})
+				return link.RelayResp{OK: true}, nil
+			},
+		}
+		routes := make(chan link.Route, 8)
+		r := newPeerRelayRunner(t, Config{
+			Target:             "x",
+			HeadStart:          10 * time.Millisecond,
+			CarryoverTimeout:   3 * time.Second,
+			CarryoverSwapDelay: -1,
+			UpgradeDelay:       30 * time.Second,
+			OnRoute:            func(rt link.Route) { routes <- rt },
+			startRelayFn: func(_ context.Context, ch chan<- *winner) {
+				ch <- &winner{kind: "relay", rw: nopDuplex{}}
+			},
+		}, tr)
+		r.resumeMode = true
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		w, carry, err := r.relayFirstRace(ctx, peer{})
+		if err != nil || w == nil || w.kind != "relay" {
+			t.Fatalf("relayFirstRace = (%+v, %v), want relay winner", w, err)
+		}
+		if carry == nil {
+			t.Fatal("carry = nil, want non-nil carry for Track C peer-relay carryover")
+		}
+		r.setPathTier(pathRelay)
+		r.setRouteKind("relay")
+
+		// Release AMP offer AFTER Track A already won: Track C must stay alive
+		// under dt.ctx and deliver onto carry without a second RelayStream.
+		close(releaseAMP)
+		r.carryoverSwap(ctx, cl, carry)
+
+		if r.currentTier() != pathPeerRelay {
+			t.Fatalf("tier = %v, want pathPeerRelay (Track C carryover)", r.currentTier())
+		}
+		if got := r.pathCtrl.activePeerRelayName(); got != "amp-carry" {
+			t.Fatalf("activePeerRelayName = %q, want amp-carry", got)
+		}
+		if got := streamCalls.Load(); got != 1 {
+			t.Fatalf("RelayStream calls = %d, want 1 (no duplicate signaling)", got)
+		}
+	})
+
+	t.Run("upgrade_delay_subtracts_carryover_elapsed_no_4s_stacking", func(t *testing.T) {
+		t.Parallel()
+		cl, _ := loopbackResumeClient(t)
+		clock := newFakeClock(time.Unix(1_700_000_000, 0))
+		probed := make(chan struct{}, 2)
+		r := newPeerRelayRunner(t, Config{
+			Target:           "x",
+			DisablePeerRelay: true,
+			UpgradeDelay:     2 * time.Second,
+			UpgradeWindow:    500 * time.Millisecond,
+			learnPeer: func(context.Context) (peer, error) {
+				select {
+				case probed <- struct{}{}:
+				default:
+				}
+				return peer{}, errors.New("no direct")
+			},
+		}, newPRTransport(link.RelayResp{Error: "no peer relay"}, 0))
+		r.now = clock.Now
+		r.newTimer = clock.NewTimer
+		r.setPathTier(pathRelay)
+
+		carry := make(chan *winner)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := r.startUpgradeWithCarry(ctx, cl, carry)
+
+		// Simulate carryover running for 2s (DefaultCarryoverTimeout) and closing empty.
+		clock.Advance(2 * time.Second)
+		close(carry)
+
+		// upgradeLoop must subtract the 2s elapsed during carryover from its
+		// 2s UpgradeDelay (delay == 0) and probe immediately without advancing
+		// the clock another 2s (= 4s total).
+		select {
+		case <-probed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("upgradeLoop did not probe immediately after 2s carryover elapsed")
+		}
+		cancel()
+		<-done
+	})
+}

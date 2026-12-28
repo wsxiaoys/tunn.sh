@@ -25,7 +25,6 @@ import (
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/sysproxy"
-	"tunn.sh/internal/testport"
 	"tunn.sh/internal/webproxy"
 	"tunn.sh/internal/x/stun"
 )
@@ -108,70 +107,22 @@ func TestUpPortPlusOneDerivationAndFlags(t *testing.T) {
 		return ctx.Err()
 	}
 
-	const maxBindAttempts = 5
 	var (
 		panelAddr string
 		exitAddr  string
-		bound     string
-		lastErr   string
 	)
 	logPath := daemonLogFilePath()
-	for range maxBindAttempts {
-		panelPort := testport.FreeTCPPortPair(t)
+	bound, _, _, _ := startUnifiedDaemonWithRetry(t, true, func(panelPort int) daemonSupervisorConfig {
 		panelAddr = fmt.Sprintf("127.0.0.1:%d", panelPort)
 		exitAddr = fmt.Sprintf("127.0.0.1:%d", panelPort+1)
-
-		prevLog, _ := os.ReadFile(logPath)
-		logOffset := len(prevLog)
-
-		ctx, cancel := context.WithCancel(context.Background())
-		readyCh := make(chan string, 1)
-		doneCh := make(chan int, 1)
-		var runErrb strings.Builder
-		go func() {
-			doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
-				Mode:            daemonModeForegroundDevice,
-				PanelListenAddr: panelAddr,
-				RelayOverride:   "127.0.0.1:9",
-				RelaySet:        true,
-				LogPath:         logPath,
-				OnReady:         func(b, _ string) { readyCh <- b },
-			}, &runErrb)
-		}()
-
-		select {
-		case bound = <-readyCh:
-			t.Cleanup(func() {
-				cancel()
-				select {
-				case <-doneCh:
-				case <-time.After(5 * time.Second):
-				}
-			})
-		case code := <-doneCh:
-			cancel()
-			attemptLog := runErrb.String()
-			if data, err := os.ReadFile(logPath); err == nil {
-				if len(data) >= logOffset {
-					attemptLog += "\n" + string(data[logOffset:])
-				} else {
-					attemptLog += "\n" + string(data)
-				}
-			}
-			lastErr = fmt.Sprintf("addr=%s exit=%d log=%q", panelAddr, code, attemptLog)
-			if code == exitErr && testport.IsAddrInUseString(attemptLog) {
-				continue
-			}
-			t.Fatalf("serveUp(%s) exited before ready (%s)", panelAddr, lastErr)
-		case <-time.After(5 * time.Second):
-			cancel()
-			t.Fatalf("serveUp(%s) did not become ready", panelAddr)
+		return daemonSupervisorConfig{
+			Mode:            daemonModeForegroundDevice,
+			PanelListenAddr: panelAddr,
+			RelayOverride:   "127.0.0.1:9",
+			RelaySet:        true,
+			LogPath:         logPath,
 		}
-		break
-	}
-	if bound == "" {
-		t.Fatalf("serveUp failed with bind collision after %d attempts (%s)", maxBindAttempts, lastErr)
-	}
+	})
 	if bound != panelAddr {
 		t.Fatalf("bound = %q, want %s", bound, panelAddr)
 	}

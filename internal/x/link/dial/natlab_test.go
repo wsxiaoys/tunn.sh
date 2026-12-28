@@ -154,56 +154,6 @@ func TestGatherStunConeVsSymmetric(t *testing.T) {
 	}
 }
 
-// TestSymmetricNATFallsBackToRelay proves the outcome of the symmetric verdict:
-// with WAN punching disabled (the peer carries no reachable WAN path) the race
-// still completes over the relay fallback.
-func TestSymmetricNATFallsBackToRelay(t *testing.T) {
-	t.Parallel()
-	w := natlab.New(4)
-	callerEP := w.Add("caller", natlab.Symmetric)
-	defer callerEP.Close()
-
-	key := testHostKey(t)
-	var out strings.Builder
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	err := runDialSplice(ctx, Config{
-		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		StunPrimary: "off",
-		HeadStart:   50 * time.Millisecond,
-		Log:         io.Discard,
-		newSocket:   func() (net.PacketConn, error) { return callerEP, nil },
-		learnPeer: func(context.Context) (peer, error) {
-			// The symmetric classification leaves wan=false: no WAN punch.
-			return peer{
-				hostPub: key.Public().(ed25519.PublicKey),
-				cands:   []link.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
-			}, nil
-		},
-		startRelayFn: func(_ context.Context, ch chan<- *winner) {
-			c, srv := net.Pipe()
-			go func() {
-				// Echo one write and close, so the caller's read side EOFs
-				// (net.Pipe has no half-close).
-				buf := make([]byte, 4096)
-				n, err := srv.Read(buf)
-				if n > 0 {
-					_, _ = srv.Write(buf[:n])
-				}
-				_ = err
-				_ = srv.Close()
-			}()
-			ch <- &winner{kind: "relay", rw: relayDuplex{c}}
-		},
-	}, strings.NewReader("relay\n"), &out)
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if out.String() != "relay\n" {
-		t.Fatalf("relay echo = %q, want %q", out.String(), "relay\n")
-	}
-}
-
 // TestResumeOverImpairedWAN runs the resume engine over a virtual link with a
 // 50ms RTT and 2% seeded packet loss, then severs the live transport (as a NAT
 // outage would) and proves the SAME session reattaches over the impaired WAN
@@ -2480,27 +2430,6 @@ func (h *degradeHarness) streamUntilRoute(prefix, wantKind string, timeout, inte
 	}
 }
 
-func (h *degradeHarness) holdRoutes(want []string, d time.Duration, failMsg string) {
-	h.t.Helper()
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	for {
-		if r := h.routes(); !slices.Equal(r, want) {
-			h.t.Fatalf("%s; routes: %v", failMsg, r)
-		}
-		select {
-		case <-h.routeCh:
-		case err := <-h.done:
-			h.t.Fatalf("Run exited unexpectedly: %v (routes: %v, out: %q)", err, h.routes(), h.out.String())
-		case <-timer.C:
-			if r := h.routes(); !slices.Equal(r, want) {
-				h.t.Fatalf("%s; routes: %v", failMsg, r)
-			}
-			return
-		}
-	}
-}
-
 func (h *degradeHarness) streamAndHoldRoutes(prefix string, want []string, count int, interval time.Duration, failMsg string) {
 	h.t.Helper()
 	ticker := time.NewTicker(interval)
@@ -2615,9 +2544,9 @@ func TestNatlabDirectSoftDegradeDowngradesToRelay(t *testing.T) {
 		h.waitEcho(10 * time.Second)
 		h.assertLosslessSingleSession()
 
-		// Phase 3: hold impaired for >2 UpgradeCooldown cycles without flipping back,
-		// then clear impairment and expect clean re-upgrade to direct-wan.
-		h.holdRoutes([]string{"direct-wan", "relay"}, 1200*time.Millisecond, "route flipped while direct-wan remained impaired")
+		// Phase 3: stream and hold impaired for >2 UpgradeCooldown cycles without
+		// oscillating back, then clear impairment and expect clean re-upgrade to direct-wan.
+		h.streamAndHoldRoutes("hold-relay", []string{"direct-wan", "relay"}, 5, 250*time.Millisecond, "route oscillated while direct-wan remained impaired")
 
 		h.setCallerImpairment(degradeCleanImpairment)
 		h.nodeEP.SetImpairment(degradeCleanImpairment)
@@ -2672,9 +2601,6 @@ func TestNatlabDirectMarginalDegradationAndAntiOscillation(t *testing.T) {
 	})
 	t.Run("slow-relay-rejected-no-downgrade", func(t *testing.T) {
 		synctest.Test(t, testNatlabSlowRelayRejectedNoDowngrade)
-	})
-	t.Run("anti-oscillation-stays-on-relay-until-recovered", func(t *testing.T) {
-		synctest.Test(t, testNatlabAntiOscillationStaysOnRelayUntilRecovered)
 	})
 }
 
@@ -2737,51 +2663,6 @@ func testNatlabSlowRelayRejectedNoDowngrade(t *testing.T) {
 
 	h.streamAndHoldRoutes("slow-relay", []string{"direct-wan"}, 16, 500*time.Millisecond, "slow relay was not rejected")
 	h.waitEcho(10 * time.Second)
-	h.assertLosslessSingleSession()
-}
-
-func testNatlabAntiOscillationStaysOnRelayUntilRecovered(t *testing.T) {
-	h := newDegradeHarness(t, degradeOpts{
-		seed:            61,
-		upgradeDelay:    100 * time.Millisecond,
-		upgradeWindow:   2 * time.Second,
-		upgradeCooldown: 300 * time.Millisecond,
-		upgradeBackoff:  []time.Duration{300 * time.Millisecond},
-		relayDelay:      10 * time.Millisecond,
-	})
-
-	h.writeAndEcho("before-anti-osc\n", 10*time.Second)
-	if r := h.routes(); !slices.Equal(r, []string{"direct-wan"}) {
-		t.Fatalf("initial routes = %v, want [direct-wan]", r)
-	}
-
-	h.ready.Store(true)
-	imp := natlab.Impairment{
-		Latency:  160 * time.Millisecond,
-		LossRate: 0.20,
-	}
-	h.setCallerImpairment(imp)
-	h.nodeEP.SetImpairment(imp)
-
-	if !h.streamUntilRoute("during-anti-osc", "relay", 18*time.Second, 250*time.Millisecond) {
-		t.Fatalf("direct-wan did not downgrade to relay; routes seen: %v\n%s", h.routes(), h.dumpDebug())
-	}
-	h.waitEcho(10 * time.Second)
-	h.assertLosslessSingleSession()
-
-	h.streamAndHoldRoutes("hold-relay", []string{"direct-wan", "relay"}, 8, 250*time.Millisecond, "route oscillated while direct-wan remained impaired")
-
-	h.setCallerImpairment(degradeCleanImpairment)
-	h.nodeEP.SetImpairment(degradeCleanImpairment)
-	clearedAt := time.Now()
-	h.writeAndEcho("recovered\n", 10*time.Second)
-
-	if !h.waitRoute("direct-wan", 10*time.Second) {
-		t.Fatalf("relay did not re-upgrade to direct-wan after impairment cleared (sinceClear=%s); routes: %v\n%s", time.Since(clearedAt), h.routes(), h.dumpDebug())
-	}
-	if r := h.routes(); !slices.Equal(r, []string{"direct-wan", "relay", "direct-wan"}) {
-		t.Fatalf("final routes = %v, want [direct-wan relay direct-wan]", r)
-	}
 	h.assertLosslessSingleSession()
 }
 
