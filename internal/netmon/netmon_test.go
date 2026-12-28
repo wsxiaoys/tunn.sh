@@ -1138,3 +1138,36 @@ func TestFingerprintWithRouteOrderIndependent(t *testing.T) {
 		t.Fatalf("fingerprintWithRoute depended on input order:\n  1: %q\n  2: %q\n  3: %q", fp1, fp2, fp3)
 	}
 }
+
+func TestWatcherWarmsNAT64OnStartAndEmit(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		clk := &stepClock{step: int64(50 * time.Millisecond)}
+		var snap atomic.Value
+		snap.Store("wifi")
+		var warmCalls atomic.Int32
+
+		w := newWatcher(Config{Interval: 50 * time.Millisecond}, clk.now, func() string {
+			return snap.Load().(string)
+		})
+		w.warmNAT64Fn = func() { warmCalls.Add(1) }
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		w.Start(ctx)
+		defer w.Stop()
+		synctest.Wait()
+
+		if got := warmCalls.Load(); got != 1 {
+			t.Fatalf("warmNAT64 calls on Start = %d, want 1", got)
+		}
+
+		snap.Store("cellular")
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+
+		if got := warmCalls.Load(); got != 2 {
+			t.Fatalf("warmNAT64 calls after network change = %d, want 2", got)
+		}
+	})
+}

@@ -33,6 +33,7 @@ internal interface TunnVpnNativeApi {
         nodesJSON: String,
         exitNode: String,
         routePolicy: String,
+        upstreamDNS: String = "",
     ): String
 
     fun stop(id: String): String
@@ -102,6 +103,7 @@ object TunnVpnNative : TunnVpnNativeApi {
         nodesJSON: String,
         exitNode: String,
         routePolicy: String,
+        upstreamDNS: String,
     ): String {
         if (!ensureLoaded()) {
             if (fd >= 0) {
@@ -119,6 +121,7 @@ object TunnVpnNative : TunnVpnNativeApi {
             nodesJSON = nodesJSON,
             exitNode = exitNode,
             routePolicy = routePolicy,
+            upstreamDNS = upstreamDNS,
         )
     }
 
@@ -166,6 +169,7 @@ object TunnVpnNative : TunnVpnNativeApi {
         nodesJSON: String,
         exitNode: String,
         routePolicy: String,
+        upstreamDNS: String,
     ): String
 
     private external fun nativeStop(id: String): String

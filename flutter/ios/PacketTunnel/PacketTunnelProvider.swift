@@ -5,6 +5,21 @@ import Network
 import NetworkExtension
 import os
 
+// MARK: - libresolv helpers (linked via -lresolv)
+
+@_silgen_name("res_9_ninit")
+private func darwin_res_9_ninit(_ statp: UnsafeMutableRawPointer) -> Int32
+
+@_silgen_name("res_9_getservers")
+private func darwin_res_9_getservers(
+  _ statp: UnsafeMutableRawPointer,
+  _ set: UnsafeMutableRawPointer,
+  _ cnt: Int32
+) -> Int32
+
+@_silgen_name("res_9_ndestroy")
+private func darwin_res_9_ndestroy(_ statp: UnsafeMutableRawPointer)
+
 // MARK: - C FFI helpers (declarations generated in TunnFfiBindings.g.swift)
 
 private func consumeCString(_ ptr: UnsafeMutablePointer<CChar>?) -> String {
@@ -179,8 +194,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return
       }
 
+      // Read physical-network DNS servers BEFORE applying tunnel DNS settings
+      // (198.18.0.1) so libresolv returns the underlying Wi-Fi/Cellular resolvers
+      // (including IPv6 DNS64 servers on IPv6-only cellular networks).
+      let upstreamDNS = Self.detectSystemUpstreamDNS()
       TunnVpnShared.appendDebugLog(
-        "startTunnel exit=\(config.exitNode) policy=\(config.routePolicy) \(Self.formatMemorySummary())"
+        "startTunnel exit=\(config.exitNode) policy=\(config.routePolicy) dns=\(upstreamDNS.isEmpty ? "default" : upstreamDNS) \(Self.formatMemorySummary())"
       )
 
       let settings = self.buildNetworkSettings()
@@ -228,7 +247,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
               config.nodesJSON,
               "",
               config.routePolicy,
-              ""
+              upstreamDNS
             )
           )
           let dict = TunnPacketTunnelController.parseJSONDict(startReply)
@@ -335,6 +354,84 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       let response = self.controller.handleAppMessageData(messageData)
       self.reply(response, to: completionHandler)
     }
+  }
+
+  // MARK: - System upstream DNS discovery
+
+  /// Queries Darwin's `libresolv` (`res_9_ninit` / `res_9_getservers`) for the
+  /// active physical network's DNS resolvers (both IPv4 and IPv6), filtering
+  /// out the TUN virtual DNS IP (`198.18.0.1`), loopback, link-local, and
+  /// unspecified addresses.
+  private static func detectSystemUpstreamDNS() -> String {
+    // sizeof(struct __res_9_state) is 552 bytes on 64-bit Darwin; allocate a
+    // generously padded zeroed 16-byte-aligned buffer.
+    let stateSize = 4096
+    let stateBuf = UnsafeMutableRawPointer.allocate(byteCount: stateSize, alignment: 16)
+    defer { stateBuf.deallocate() }
+    stateBuf.initializeMemory(as: UInt8.self, repeating: 0, count: stateSize)
+
+    guard darwin_res_9_ninit(stateBuf) == 0 else {
+      return ""
+    }
+    defer { darwin_res_9_ndestroy(stateBuf) }
+
+    // union res_9_sockaddr_union has char __space[128] (128 bytes per entry).
+    let maxServers = 16
+    let unionStride = 128
+    let serversBuf = UnsafeMutableRawPointer.allocate(
+      byteCount: maxServers * unionStride,
+      alignment: 16
+    )
+    defer { serversBuf.deallocate() }
+    serversBuf.initializeMemory(as: UInt8.self, repeating: 0, count: maxServers * unionStride)
+
+    let rawCount = Int(darwin_res_9_getservers(stateBuf, serversBuf, Int32(maxServers)))
+    guard rawCount > 0 else {
+      return ""
+    }
+    let count = min(rawCount, maxServers)
+    var rawServers: [String] = []
+    rawServers.reserveCapacity(count)
+
+    for i in 0..<count {
+      let slot = serversBuf.advanced(by: i * unionStride)
+      let saLen = slot.load(fromByteOffset: 0, as: UInt8.self)
+      let saFamily = slot.load(fromByteOffset: 1, as: UInt8.self)
+      guard saLen > 0 else {
+        continue
+      }
+      if saFamily == UInt8(AF_INET) {
+        let sin = slot.load(as: sockaddr_in.self)
+        var addr = sin.sin_addr
+        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        let ip: String? = withUnsafePointer(to: &addr) { ptr in
+          guard inet_ntop(AF_INET, ptr, &buf, socklen_t(buf.count)) != nil else {
+            return nil
+          }
+          return String(cString: buf)
+        }
+        if let ip = ip, !ip.isEmpty {
+          let port = UInt16(bigEndian: sin.sin_port)
+          rawServers.append("\(ip):\(port > 0 ? port : 53)")
+        }
+      } else if saFamily == UInt8(AF_INET6) {
+        let sin6 = slot.load(as: sockaddr_in6.self)
+        var addr6 = sin6.sin6_addr
+        var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        let ip: String? = withUnsafePointer(to: &addr6) { ptr in
+          guard inet_ntop(AF_INET6, ptr, &buf, socklen_t(buf.count)) != nil else {
+            return nil
+          }
+          return String(cString: buf)
+        }
+        if let ip = ip, !ip.isEmpty {
+          let port = UInt16(bigEndian: sin6.sin6_port)
+          rawServers.append("[\(ip)]:\(port > 0 ? port : 53)")
+        }
+      }
+    }
+
+    return TunnPacketTunnelController.formatUpstreamDNS(rawServers, tunnelDNSIP: "198.18.0.1")
   }
 
   // MARK: - Network settings

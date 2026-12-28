@@ -229,7 +229,7 @@ func TestBuildCapsGlobalIPv6PerPrefix(t *testing.T) {
 		},
 	}
 
-	got := build(raw, "en0")
+	got := build(raw, "en0", "en0")
 	want := []string{
 		"192.168.1.20",
 		// en0: 2001:db8:1::/64 capped to first 2 sorted
@@ -274,7 +274,7 @@ func TestBuildFilteringAndPriority(t *testing.T) {
 		{Name: "eth2", Up: true, Addrs: []netip.Prefix{pfx(t, "169.254.1.1/16")}}, // link-local
 		{Name: "wg0", Up: true, Addrs: []netip.Prefix{pfx(t, "100.64.0.1/10")}},   // CGNAT
 	}
-	got := build(raw, "eth0")
+	got := build(raw, "eth0", "eth0")
 
 	// default first, then physical, then virtual (docker0 before veth123 by name).
 	want := []string{"192.168.1.20", "10.9.1.1", "172.17.0.1", "10.8.0.3"}
@@ -353,12 +353,12 @@ func TestBuildMonitorIncludesCGNAT(t *testing.T) {
 		{Name: "utun4", Up: false, Addrs: []netip.Prefix{pfx(t, "100.64.99.9/32")}}, // down
 	}
 
-	dialable := build(raw, "en0")
+	dialable := build(raw, "en0", "en0")
 	if len(dialable) != 1 || dialable[0].IP.String() != "192.168.1.20" {
 		t.Fatalf("build (List) kept %+v, want only 192.168.1.20 (CGNAT excluded)", dialable)
 	}
 
-	mon := buildMonitor(raw, "en0")
+	mon := buildMonitor(raw, "en0", "en0")
 	want := []string{"192.168.1.20", "100.64.12.34", "100.100.1.2"}
 	var got []string
 	for _, a := range mon {
@@ -461,7 +461,7 @@ func TestSetPlatformInterfaces(t *testing.T) {
 	}
 }
 
-func TestDefaultIfaceNameIPv6Fallback(t *testing.T) {
+func TestDefaultIfaceNamesPerFamily(t *testing.T) {
 	orig := udpRouteLocalIP
 	t.Cleanup(func() { udpRouteLocalIP = orig })
 
@@ -470,37 +470,36 @@ func TestDefaultIfaceNameIPv6Fallback(t *testing.T) {
 		{Name: "utun0", Up: true, Addrs: []netip.Prefix{pfx(t, "fd00::1/64")}},
 	}
 
-	// Simulate an IPv6-only host where the IPv4 route lookup fails and IPv6
-	// succeeds on en0.
+	// IPv6-only host: defaultV4 is "", defaultV6 is en0.
 	udpRouteLocalIP = func(target string) (netip.Addr, bool) {
 		if target == "[2001:4860:4860::8888]:53" {
 			return addr(t, "2001:db8::42"), true
 		}
 		return netip.Addr{}, false
 	}
-	if got := defaultIfaceName(raw); got != "en0" {
-		t.Fatalf("defaultIfaceName(IPv6-only) = %q, want %q", got, "en0")
+	if got4, got6 := defaultIfaceNames(raw); got4 != "" || got6 != "en0" {
+		t.Fatalf("defaultIfaceNames(IPv6-only) = (%q, %q), want (%q, %q)", got4, got6, "", "en0")
 	}
 
-	// When both IPv4 and IPv6 exist, IPv4 default route wins.
-	rawDual := []rawIface{
-		{Name: "en0", Up: true, Addrs: []netip.Prefix{pfx(t, "2001:db8::42/64")}},
-		{Name: "eth0", Up: true, Addrs: []netip.Prefix{pfx(t, "192.168.1.10/24")}},
+	// Split-route dual-stack host: IPv4 on utun0, IPv6 on en0 resolved independently.
+	rawSplit := []rawIface{
+		{Name: "en0", Up: true, Addrs: []netip.Prefix{pfx(t, "192.168.1.10/24"), pfx(t, "2001:db8::42/64")}},
+		{Name: "utun0", Up: true, Addrs: []netip.Prefix{pfx(t, "10.8.0.2/24")}},
 	}
 	udpRouteLocalIP = func(target string) (netip.Addr, bool) {
 		if target == "8.8.8.8:53" {
-			return addr(t, "192.168.1.10"), true
+			return addr(t, "10.8.0.2"), true
 		}
 		if target == "[2001:4860:4860::8888]:53" {
 			return addr(t, "2001:db8::42"), true
 		}
 		return netip.Addr{}, false
 	}
-	if got := defaultIfaceName(rawDual); got != "eth0" {
-		t.Fatalf("defaultIfaceName(dual-stack) = %q, want %q", got, "eth0")
+	if got4, got6 := defaultIfaceNames(rawSplit); got4 != "utun0" || got6 != "en0" {
+		t.Fatalf("defaultIfaceNames(split-route) = (%q, %q), want (%q, %q)", got4, got6, "utun0", "en0")
 	}
 
-	// When IPv4 returns an address not in raw, fall back to IPv6.
+	// When IPv4 returns an unmatched address, IPv6 is still resolved.
 	udpRouteLocalIP = func(target string) (netip.Addr, bool) {
 		if target == "8.8.8.8:53" {
 			return addr(t, "10.99.99.99"), true
@@ -510,13 +509,13 @@ func TestDefaultIfaceNameIPv6Fallback(t *testing.T) {
 		}
 		return netip.Addr{}, false
 	}
-	if got := defaultIfaceName(rawDual); got != "en0" {
-		t.Fatalf("defaultIfaceName(unmatched v4 -> v6 fallback) = %q, want %q", got, "en0")
+	if got4, got6 := defaultIfaceNames(rawSplit); got4 != "" || got6 != "en0" {
+		t.Fatalf("defaultIfaceNames(unmatched v4) = (%q, %q), want (%q, %q)", got4, got6, "", "en0")
 	}
 
-	// Empty raw returns "".
-	if got := defaultIfaceName(nil); got != "" {
-		t.Fatalf("defaultIfaceName(nil) = %q, want empty", got)
+	// Empty raw returns ("", "").
+	if got4, got6 := defaultIfaceNames(nil); got4 != "" || got6 != "" {
+		t.Fatalf("defaultIfaceNames(nil) = (%q, %q), want empty", got4, got6)
 	}
 }
 
@@ -616,5 +615,72 @@ func TestIsNoisyRoamIface(t *testing.T) {
 		if got := IsNoisyRoamIface(tc.name); got != tc.want {
 			t.Errorf("IsNoisyRoamIface(%q) = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestHasRoutedPublicIPv6SplitRouteAndUnroutedV6(t *testing.T) {
+	orig := udpRouteLocalIP
+	t.Cleanup(func() { udpRouteLocalIP = orig })
+
+	// Case 1: Split-route host — IPv4-only VPN (utun0) is defaultV4 while
+	// native physical interface (en0) carries public IPv6 and is defaultV6.
+	rawSplit := []rawIface{
+		{Name: "utun0", Up: true, PointToPoint: true, Addrs: []netip.Prefix{pfx(t, "10.8.0.2/24")}},
+		{Name: "en0", Up: true, Addrs: []netip.Prefix{pfx(t, "192.168.1.20/24"), pfx(t, "2001:db8::20/64")}},
+	}
+	udpRouteLocalIP = func(target string) (netip.Addr, bool) {
+		switch target {
+		case "8.8.8.8:53":
+			return addr(t, "10.8.0.2"), true
+		case "[2001:4860:4860::8888]:53":
+			return addr(t, "2001:db8::20"), true
+		}
+		return netip.Addr{}, false
+	}
+	def4, def6 := defaultIfaceNames(rawSplit)
+	if def4 != "utun0" || def6 != "en0" {
+		t.Fatalf("defaultIfaceNames(split) = (%q, %q), want (utun0, en0)", def4, def6)
+	}
+	addrs := build(rawSplit, def4, def6)
+	if !HasRoutedPublicIPv6(addrs) {
+		t.Fatalf("HasRoutedPublicIPv6(split-route VPN) = false, want true (addrs=%+v)", addrs)
+	}
+	if !CanRoute(addrs, addr(t, "2001:db8::99")) {
+		t.Fatalf("CanRoute(public IPv6 on split-route VPN) = false, want true")
+	}
+	// Verify per-family prioDefault assignment: utun0 v4 and en0 v6 are prioDefault,
+	// while en0 v4 is prioPhysical.
+	for _, a := range addrs {
+		switch {
+		case a.Iface == "utun0" && a.IP.Is4() && a.Priority != prioDefault:
+			t.Errorf("utun0 v4 priority = %d, want prioDefault", a.Priority)
+		case a.Iface == "en0" && a.IP.Is6() && a.Priority != prioDefault:
+			t.Errorf("en0 v6 priority = %d, want prioDefault", a.Priority)
+		case a.Iface == "en0" && a.IP.Is4() && a.Priority != prioPhysical:
+			t.Errorf("en0 v4 priority = %d, want prioPhysical", a.Priority)
+		}
+	}
+
+	// Case 2: Global IPv6 address sits on defaultV4 interface (en0), but there
+	// is NO IPv6 default route (defaultV6 == ""). Must NOT falsely report true.
+	rawNoV6Default := []rawIface{
+		{Name: "en0", Up: true, Addrs: []netip.Prefix{pfx(t, "192.168.1.20/24"), pfx(t, "2001:db8::20/64")}},
+	}
+	udpRouteLocalIP = func(target string) (netip.Addr, bool) {
+		if target == "8.8.8.8:53" {
+			return addr(t, "192.168.1.20"), true
+		}
+		return netip.Addr{}, false
+	}
+	def4, def6 = defaultIfaceNames(rawNoV6Default)
+	if def4 != "en0" || def6 != "" {
+		t.Fatalf("defaultIfaceNames(no v6 route) = (%q, %q), want (en0, empty)", def4, def6)
+	}
+	addrsNoV6 := build(rawNoV6Default, def4, def6)
+	if HasRoutedPublicIPv6(addrsNoV6) {
+		t.Fatalf("HasRoutedPublicIPv6(unrouted v6 on defaultV4) = true, want false (addrs=%+v)", addrsNoV6)
+	}
+	if CanRoute(addrsNoV6, addr(t, "2001:db8::99")) {
+		t.Fatalf("CanRoute(public IPv6 with no v6 default route) = true, want false")
 	}
 }

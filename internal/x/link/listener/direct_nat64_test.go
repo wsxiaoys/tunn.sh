@@ -1,6 +1,7 @@
 package listener
 
 import (
+	"context"
 	"net"
 	"net/netip"
 	"sync"
@@ -348,4 +349,192 @@ func TestBindRelaySynthesizesNAT64AndSkipsUnroutableIPv6(t *testing.T) {
 			t.Errorf("expected unroutable IPv6 relay candidates to be skipped, got %v", seen)
 		}
 	})
+}
+
+func TestSprayDoesNotStarveIPv6BehindSlowNAT64(t *testing.T) {
+	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
+		{
+			Name:      "en0",
+			Addrs:     []netip.Prefix{netip.MustParsePrefix("2001:db8::10/64")},
+			IsDefault: true,
+			IsUp:      true,
+		},
+	})
+	t.Cleanup(func() { netiface.SetPlatformInterfaces(nil) })
+
+	releaseNAT64 := make(chan struct{})
+	var releaseOnce sync.Once
+	closeRelease := func() { releaseOnce.Do(func() { close(releaseNAT64) }) }
+	t.Cleanup(closeRelease)
+
+	t.Cleanup(netiface.SetNAT64DiscoveryForTest(
+		func() bool { return false },
+		func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+			select {
+			case <-releaseNAT64:
+				return []netip.Addr{netip.MustParseAddr("64:ff9b::192.0.0.170")}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	))
+
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotNativeV6 := make(chan struct{}, 1)
+	gotSynthNAT64 := make(chan struct{}, 1)
+	rec := &recordingUDPConn{
+		PacketConn: pc,
+		targets:    map[string]bool{},
+		onWrite: func(addr string) {
+			switch addr {
+			case "[2001:db8:2::55]:44444":
+				select {
+				case gotNativeV6 <- struct{}{}:
+				default:
+				}
+			case "[64:ff9b::cb00:7105]:51234":
+				select {
+				case gotSynthNAT64 <- struct{}{}:
+				default:
+				}
+			}
+		},
+	}
+	tr := &quic.Transport{Conn: rec}
+	defer func() {
+		_ = tr.Close()
+		_ = pc.Close()
+	}()
+	l := &Listener{
+		quicTr: tr,
+		closed: make(chan struct{}),
+	}
+	defer close(l.closed)
+
+	cands := []link.Candidate{
+		{Type: "srflx", Host: "2001:db8:2::55", Port: 44444},
+		{Type: "srflx", Host: "203.0.113.5", Port: 51234},
+	}
+	stop := l.startSpray("tok-nonblock-v6", cands)
+	defer stop()
+
+	// Native IPv6 ping must fire immediately while ipv4only.arpa is still blocked.
+	select {
+	case <-gotNativeV6:
+	case <-time.After(250 * time.Millisecond):
+		t.Fatalf("native IPv6 punch ping starved behind uncached NAT64; seen=%v", rec.seen())
+	}
+
+	// Once ipv4only.arpa unblocks, synthesized NAT64 IPv6 ping must join the spray.
+	closeRelease()
+	select {
+	case <-gotSynthNAT64:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("synthesized NAT64 ping never joined spray after probe resolved; seen=%v", rec.seen())
+	}
+}
+
+func TestBindRelayDoesNotStarveIPv6BehindSlowNAT64(t *testing.T) {
+	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
+		{
+			Name:      "en0",
+			Addrs:     []netip.Prefix{netip.MustParsePrefix("2001:db8::10/64")},
+			IsDefault: true,
+			IsUp:      true,
+		},
+	})
+	t.Cleanup(func() { netiface.SetPlatformInterfaces(nil) })
+
+	releaseNAT64 := make(chan struct{})
+	var releaseOnce sync.Once
+	closeRelease := func() { releaseOnce.Do(func() { close(releaseNAT64) }) }
+	t.Cleanup(closeRelease)
+
+	t.Cleanup(netiface.SetNAT64DiscoveryForTest(
+		func() bool { return false },
+		func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+			select {
+			case <-releaseNAT64:
+				return []netip.Addr{netip.MustParseAddr("64:ff9b::192.0.0.170")}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	))
+
+	closed := make(chan struct{})
+	var closeOnce sync.Once
+	stopLink := func() { closeOnce.Do(func() { close(closed) }) }
+	defer stopLink()
+
+	var (
+		mu   sync.Mutex
+		seen = map[string]bool{}
+	)
+	gotNativeV6 := make(chan struct{}, 1)
+	gotSynthNAT64 := make(chan struct{}, 1)
+	binder := geneve.NewBinder(func(b []byte, addr net.Addr) (int, error) {
+		s := addr.String()
+		mu.Lock()
+		seen[s] = true
+		mu.Unlock()
+		switch s {
+		case "[2001:db8:3::88]:41000":
+			select {
+			case gotNativeV6 <- struct{}{}:
+			default:
+			}
+		case "[64:ff9b::cb00:7105]:42000":
+			select {
+			case gotSynthNAT64 <- struct{}{}:
+			default:
+			}
+		}
+		return len(b), nil
+	}, closed)
+	l := &Listener{
+		geneveBinder: binder,
+		closed:       closed,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		l.bindRelayCtx(ctx, link.RelayControl{
+			Role:  "target",
+			VNI:   77,
+			Token: "tok-relay-nonblock",
+			RelayCands: []link.Candidate{
+				{Type: "srflx", Host: "2001:db8:3::88", Port: 41000},
+				{Type: "srflx", Host: "203.0.113.5", Port: 42000},
+			},
+			BindLifetimeMs: 1500,
+		})
+	}()
+
+	// Native IPv6 Geneve BindReq must be sent immediately while NAT64 is blocked.
+	select {
+	case <-gotNativeV6:
+	case <-time.After(250 * time.Millisecond):
+		mu.Lock()
+		defer mu.Unlock()
+		t.Fatalf("native IPv6 relay bind starved behind uncached NAT64; seen=%v", seen)
+	}
+
+	closeRelease()
+	select {
+	case <-gotSynthNAT64:
+	case <-time.After(500 * time.Millisecond):
+		mu.Lock()
+		defer mu.Unlock()
+		t.Fatalf("synthesized NAT64 relay bind never launched; seen=%v", seen)
+	}
+	cancel()
+	stopLink()
+	<-done
 }

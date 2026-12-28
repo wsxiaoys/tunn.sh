@@ -422,6 +422,7 @@ class TunnVpnBridgeTest {
                     nodesJSON: String,
                     exitNode: String,
                     routePolicy: String,
+                    upstreamDNS: String,
                 ): String {
                     startEntered.countDown()
                     releaseStart.await(5, TimeUnit.SECONDS)
@@ -531,6 +532,7 @@ class TunnVpnBridgeTest {
                     nodesJSON: String,
                     exitNode: String,
                     routePolicy: String,
+                    upstreamDNS: String,
                 ): String = """{"id":"tun-direct","node":"tokyo","status":"direct-wan"}"""
 
                 override fun stop(id: String): String = """{"ok":true}"""
@@ -615,6 +617,7 @@ class TunnVpnBridgeTest {
                     nodesJSON: String,
                     exitNode: String,
                     routePolicy: String,
+                    upstreamDNS: String,
                 ): String = """{"id":"tun-live","node":"tokyo","status":"direct-wan"}"""
 
                 override fun stop(id: String): String = """{"ok":true}"""
@@ -717,6 +720,7 @@ class TunnVpnBridgeTest {
                     nodesJSON: String,
                     exitNode: String,
                     routePolicy: String,
+                    upstreamDNS: String,
                 ): String = """{"id":"tun-policy","node":"tokyo","status":"direct-wan"}"""
 
                 override fun stop(id: String): String = """{"ok":true}"""
@@ -850,6 +854,7 @@ class TunnVpnBridgeTest {
                     nodesJSON: String,
                     exitNode: String,
                     routePolicy: String,
+                    upstreamDNS: String,
                 ): String = """{"id":"tun-qpol","node":"tokyo","status":"direct-wan"}"""
 
                 override fun stop(id: String): String = """{"ok":true}"""
@@ -923,6 +928,7 @@ class TunnVpnBridgeTest {
                     nodesJSON: String,
                     exitNode: String,
                     routePolicy: String,
+                    upstreamDNS: String,
                 ): String = """{"id":"tun-exit-err","node":"tokyo","status":"direct-wan"}"""
 
                 override fun stop(id: String): String = """{"ok":true}"""
@@ -1014,6 +1020,7 @@ class TunnVpnBridgeTest {
                     nodesJSON: String,
                     exitNode: String,
                     routePolicy: String,
+                    upstreamDNS: String,
                 ): String = """{"error":"native start failed"}"""
 
                 override fun stop(id: String): String = """{"ok":true}"""

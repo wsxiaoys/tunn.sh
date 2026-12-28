@@ -286,8 +286,31 @@ func (e *Engine) handleUDPPacket(id stack.TransportEndpointID, pkt *stack.Packet
 	}
 
 	// Intercept UDP/53 targeting the virtual DNS IP directly (exempt from udpSem
-	// and NAT session tables, bounded by dedicated dnsSem).
+	// and NAT session tables). Instant in-memory Fake-IP (ActionExit/ActionNode)
+	// responses never consume upstream dnsSem slots so stalled ActionDirect
+	// upstreams cannot starve local DNS.
 	if dstIP == e.cfg.DNSAddr && dstPort == 53 {
+		resp, direct, handled, err := e.dns.handleLocal(payload)
+		if handled {
+			if err != nil || len(resp) == 0 {
+				return true
+			}
+			select {
+			case e.localDNSSem <- struct{}{}:
+			default:
+				return true
+			}
+			if !e.tryAddWorker() {
+				<-e.localDNSSem
+				return true
+			}
+			go func() {
+				defer e.wg.Done()
+				defer func() { <-e.localDNSSem }()
+				_ = e.writeUDPReply(e.cfg.DNSAddr, 53, srcIP, srcPort, resp)
+			}()
+			return true
+		}
 		select {
 		case e.dnsSem <- struct{}{}:
 		default:
@@ -300,7 +323,7 @@ func (e *Engine) handleUDPPacket(id stack.TransportEndpointID, pkt *stack.Packet
 		go func() {
 			defer e.wg.Done()
 			defer func() { <-e.dnsSem }()
-			resp, err := e.dns.HandleQuery(e.ctx, payload, false)
+			resp, err := e.dns.handleDirect(e.ctx, direct, payload, false)
 			if err != nil || len(resp) == 0 {
 				return
 			}

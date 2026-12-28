@@ -47,6 +47,7 @@ func (r *runner) handleRoamEvent(ctx context.Context, cl *resume.Client, ev roam
 			r.invalidateNAT64()
 		} else {
 			netiface.InvalidateNAT64()
+			netiface.WarmNAT64()
 		}
 		r.cancelActiveMigrate()
 		r.cancelUpgradeProbe()

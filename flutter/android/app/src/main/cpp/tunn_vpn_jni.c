@@ -385,7 +385,8 @@ Java_sh_tunn_app_TunnVpnNative_nativeStart(
     jstring j_host_key_line,
     jstring j_nodes_json,
     jstring j_exit_node,
-    jstring j_route_policy) {
+    jstring j_route_policy,
+    jstring j_upstream_dns) {
     (void)thiz;
     if (!ensure_libtunn()) {
         if (fd > 0) {
@@ -401,6 +402,7 @@ Java_sh_tunn_app_TunnVpnNative_nativeStart(
     const char *nodes_json = borrow_utf(env, j_nodes_json);
     const char *exit_node = borrow_utf(env, j_exit_node);
     const char *route_policy = borrow_utf(env, j_route_policy);
+    const char *upstream_dns = borrow_utf(env, j_upstream_dns);
 
     char *raw = g_ffi.tunn_tun_start(
         (int)fd,
@@ -412,7 +414,7 @@ Java_sh_tunn_app_TunnVpnNative_nativeStart(
         nodes_json,
         exit_node,
         route_policy,
-        "");
+        upstream_dns);
 
     release_utf(env, j_relay, relay);
     release_utf(env, j_user, user);
@@ -421,6 +423,7 @@ Java_sh_tunn_app_TunnVpnNative_nativeStart(
     release_utf(env, j_nodes_json, nodes_json);
     release_utf(env, j_exit_node, exit_node);
     release_utf(env, j_route_policy, route_policy);
+    release_utf(env, j_upstream_dns, upstream_dns);
 
     return take_go_json(env, raw);
 }

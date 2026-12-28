@@ -18,7 +18,9 @@ const (
 	DefaultMTU                  = 1360
 	DefaultFakeIPPoolSize       = 4096
 	DefaultUpstreamDNS          = "1.1.1.1:53"
+	DefaultUpstreamDNSV6        = "[2606:4700:4700::1111]:53"
 	DefaultCNUpstreamDNS        = "223.5.5.5:53"
+	DefaultCNUpstreamDNSV6      = "[2400:3200::1]:53"
 	DefaultTCPCopyBufferSize    = 64 << 10
 	DefaultTCPReceiveBufferSize = 256 << 10
 	DefaultTCPSendBufferSize    = 256 << 10
@@ -66,11 +68,18 @@ type Config struct {
 	FakeIPPrefix netip.Prefix
 	// FakeIPPoolSize caps the LRU Fake-IP pool (defaults to 4096).
 	FakeIPPoolSize int
-	// UpstreamDNS is an optional explicit direct upstream DNS server (host:port)
-	// used for ActionDirect queries. When empty, dnsHandler dynamically picks a
-	// regional local DNS (e.g. DefaultCNUpstreamDNS for bypass:86) or
-	// DefaultUpstreamDNS ("1.1.1.1:53").
+	// UpstreamDNS is an optional explicit direct upstream DNS server or
+	// comma-separated list of servers (host:port or bare IP literals, with
+	// optional "default" sentinel to append policy dual-stack defaults as
+	// fallbacks) used for ActionDirect queries. When empty, dnsHandler
+	// dynamically picks dual-stack regional local DNS (e.g. DefaultCNUpstreamDNS
+	// + DefaultCNUpstreamDNSV6 for bypass:86) or dual-stack defaults
+	// (DefaultUpstreamDNS + DefaultUpstreamDNSV6 + secondary fallbacks).
 	UpstreamDNS string
+	// UpstreamDNSServers is an optional explicit slice of direct upstream DNS
+	// servers merged after UpstreamDNS. Entries matching DNSAddr or LocalAddr
+	// are ignored to prevent routing loops.
+	UpstreamDNSServers []string
 	// ProtectFD is an optional socket protection hook invoked on outbound
 	// ActionDirect TCP, UDP, and DNS sockets to bypass the VPN interface.
 	ProtectFD func(fd int) error

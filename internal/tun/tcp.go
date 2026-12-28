@@ -65,23 +65,26 @@ func (e *Engine) handleTCP(r *tcp.ForwarderRequest) {
 		return
 	}
 
-	// Intercept TCP/53 targeting the virtual DNS IP directly.
+	// Intercept TCP/53 targeting the virtual DNS IP directly. TCP/53 connections
+	// are bounded by dnsTCPSem so idle connections never hold upstream dnsSem
+	// slots; HandleQuery acquires dnsSem only around actual ActionDirect
+	// upstream forwarding.
 	if dstIP == e.cfg.DNSAddr && dstPort == 53 {
 		select {
-		case e.dnsSem <- struct{}{}:
+		case e.dnsTCPSem <- struct{}{}:
 		default:
 			r.Complete(true)
 			return
 		}
 		if !e.tryAddWorker() {
-			<-e.dnsSem
+			<-e.dnsTCPSem
 			r.Complete(true)
 			return
 		}
 		var wq waiter.Queue
 		ep, err := r.CreateEndpoint(&wq)
 		if err != nil {
-			<-e.dnsSem
+			<-e.dnsTCPSem
 			e.wg.Done()
 			r.Complete(true)
 			return
@@ -90,7 +93,7 @@ func (e *Engine) handleTCP(r *tcp.ForwarderRequest) {
 		clientConn := gonet.NewTCPConn(&wq, ep)
 		go func() {
 			defer func() {
-				<-e.dnsSem
+				<-e.dnsTCPSem
 				e.wg.Done()
 			}()
 			e.dns.HandleTCPConn(e.ctx, clientConn)

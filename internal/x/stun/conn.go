@@ -293,8 +293,10 @@ func (c client) bind(ctx context.Context, pc PacketConn, server *net.UDPAddr) (n
 // Success Response, so a gather can report the STUN latency alongside the
 // mapping (Bind keeps the narrower signature).
 func (c client) bindRTT(ctx context.Context, pc PacketConn, server *net.UDPAddr) (netip.AddrPort, time.Duration, error) {
-	if nat64, ok := netiface.NAT64(ctx); ok {
-		server = synthesizeUDPAddrForNAT64(server, nat64)
+	if needsNAT64Synthesis(server) {
+		if nat64, ok := netiface.NAT64(ctx); ok {
+			server = synthesizeUDPAddrForNAT64(server, nat64)
+		}
 	}
 	// Clear whatever deadline we set on the way out, so a later read on this
 	// socket (a second Bind, or QUIC after the punch) is not cut short.
@@ -458,8 +460,10 @@ func (r *stunReader) run() {
 // timeout up to the client's retry budget — the same per-attempt timing bindRTT
 // uses, so a single dropped datagram still does not fail the gather.
 func (c client) bindOne(ctx context.Context, pc PacketConn, server *net.UDPAddr, txID [12]byte, replies <-chan []byte) bindOutcome {
-	if nat64, ok := netiface.NAT64(ctx); ok {
-		server = synthesizeUDPAddrForNAT64(server, nat64)
+	if needsNAT64Synthesis(server) {
+		if nat64, ok := netiface.NAT64(ctx); ok {
+			server = synthesizeUDPAddrForNAT64(server, nat64)
+		}
 	}
 	req := EncodeBindingRequest(txID)
 	var lastErr error
@@ -650,14 +654,6 @@ func (c client) bindLegs(ctx context.Context, pc PacketConn, legs []Leg, v6Serve
 			break
 		}
 	}
-	var nat64 netiface.NAT64Prefix
-	if needsV4Resolve {
-		nat64, _ = netiface.NAT64(ctx)
-		if err := ctx.Err(); err != nil {
-			return nil, v6BindResult{}, err
-		}
-	}
-
 	if len(legs) == 1 && !wantV6 {
 		leg := legs[0]
 		if leg.ResolveErr != nil {
@@ -667,6 +663,10 @@ func (c client) bindLegs(ctx context.Context, pc PacketConn, legs []Leg, v6Serve
 		if addr == nil {
 			if leg.Server == "" {
 				return []LegOutcome{{Server: leg.Server, Err: ErrNoResponse}}, v6BindResult{}, nil
+			}
+			nat64, _ := netiface.NAT64(ctx)
+			if err := ctx.Err(); err != nil {
+				return nil, v6BindResult{}, err
 			}
 			type resolveRes struct {
 				addr *net.UDPAddr
@@ -801,6 +801,21 @@ func (c client) bindLegs(ctx context.Context, pc PacketConn, legs []Leg, v6Serve
 	}
 	defer stopV4()
 
+	// Run NAT64 discovery asynchronously only for unresolved IPv4 legs so native
+	// IPv6 STUN probes and already-resolved IPv4 legs start immediately without
+	// waiting up to 1.5s behind ipv4only.arpa.
+	var (
+		nat64Ready  chan struct{}
+		nat64Result netiface.NAT64Prefix
+	)
+	if needsV4Resolve {
+		nat64Ready = make(chan struct{})
+		go func() {
+			defer close(nat64Ready)
+			nat64Result, _ = netiface.NAT64(v4Ctx)
+		}()
+	}
+
 	legCh := make(chan legEvent, len(legs))
 	for i, leg := range legs {
 		if !legRoutes[i].active {
@@ -809,6 +824,16 @@ func (c client) bindLegs(ctx context.Context, pc PacketConn, legs []Leg, v6Serve
 		go func(idx int, lg Leg, lr legRoute) {
 			addr := lg.Addr
 			if addr == nil {
+				var nat64 netiface.NAT64Prefix
+				if nat64Ready != nil {
+					select {
+					case <-nat64Ready:
+						nat64 = nat64Result
+					case <-v4Ctx.Done():
+						legCh <- legEvent{idx: idx, err: v4Ctx.Err()}
+						return
+					}
+				}
 				var rerr error
 				addr, rerr = c.res.resolveV4Leg(v4Ctx, lg.Server, nat64)
 				if rerr != nil {
@@ -1410,6 +1435,20 @@ func resolveUDPAddrCtx(ctx context.Context, network, addr string) (*net.UDPAddr,
 	return nil, &net.DNSError{Err: "no suitable address found", Name: host}
 }
 
+// needsNAT64Synthesis reports whether addr is a globally routable public IPv4
+// UDP address that could require RFC 6052 NAT64 synthesis on an IPv6-only host.
+func needsNAT64Synthesis(addr *net.UDPAddr) bool {
+	if addr == nil || addr.IP == nil {
+		return false
+	}
+	ip, ok := netip.AddrFromSlice(addr.IP)
+	if !ok {
+		return false
+	}
+	ip = ip.Unmap()
+	return ip.Is4() && netiface.IsPublic(ip)
+}
+
 // synthesizeUDPAddrForNAT64 converts a public IPv4 *net.UDPAddr into its
 // RFC 6052 NAT64 IPv6 equivalent when nat64 is valid. Non-IPv4 and non-public
 // addresses (e.g. loopback, RFC1918) are returned unchanged.
@@ -1531,10 +1570,6 @@ func (r resolver) resolveDual(ctx context.Context, primary string, secondaries [
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	nat64, _ := netiface.NAT64(ctx)
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
 	var (
 		wg        sync.WaitGroup
 		v4Primary *net.UDPAddr
@@ -1543,21 +1578,8 @@ func (r resolver) resolveDual(ctx context.Context, primary string, secondaries [
 		secAddrs  = make([]*net.UDPAddr, len(secondaries))
 		secErrs   = make([]error, len(secondaries))
 	)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		v4Primary, err4 = r.resolveV4Leg(ctx, primary, nat64)
-	}()
-	for i, s := range secondaries {
-		if s == "" || s == "off" {
-			continue
-		}
-		wg.Add(1)
-		go func(idx int, server string) {
-			defer wg.Done()
-			secAddrs[idx], secErrs[idx] = r.resolveV4Leg(ctx, server, nat64)
-		}(i, s)
-	}
+	// Start IPv6 STUN resolution immediately so it is never delayed behind an
+	// uncached ipv4only.arpa NAT64 probe.
 	if wantV6 {
 		wg.Add(1)
 		go func() {
@@ -1565,6 +1587,31 @@ func (r resolver) resolveDual(ctx context.Context, primary string, secondaries [
 			v6Server = r.resolveV6(ctx, primary, secondaries)
 		}()
 	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		nat64, _ := netiface.NAT64(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		var v4WG sync.WaitGroup
+		v4WG.Add(1)
+		go func() {
+			defer v4WG.Done()
+			v4Primary, err4 = r.resolveV4Leg(ctx, primary, nat64)
+		}()
+		for i, s := range secondaries {
+			if s == "" || s == "off" {
+				continue
+			}
+			v4WG.Add(1)
+			go func(idx int, server string) {
+				defer v4WG.Done()
+				secAddrs[idx], secErrs[idx] = r.resolveV4Leg(ctx, server, nat64)
+			}(i, s)
+		}
+		v4WG.Wait()
+	}()
 	done := make(chan struct{})
 	go func() {
 		wg.Wait()
