@@ -23,7 +23,8 @@ import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.da
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/network_sheet.dart';
-import 'package:tunn_app/features/browser/presentation/widgets/room_web_hub_view.dart';
+import 'package:tunn_app/core/presentation/agent_status_dot.dart';
+import 'package:tunn_app/features/browser/presentation/web_hub_page.dart';
 import 'package:tunn_app/features/demo/presentation/demo_terminal_page.dart';
 import 'package:tunn_app/features/feedback/presentation/feedback_screenshot_host.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
@@ -33,6 +34,7 @@ import 'package:tunn_app/features/room/domain/dial_recorder.dart';
 import 'package:tunn_app/features/room/domain/inbox.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/domain/room_management.dart';
+import 'package:tunn_app/features/room/presentation/agent_widgets.dart';
 import 'package:tunn_app/features/room/presentation/dial_recorder_page.dart';
 import 'package:tunn_app/features/room/presentation/inbox_page.dart';
 import 'package:tunn_app/features/room/presentation/network_diagnostics_page.dart';
@@ -145,6 +147,8 @@ class _AppShellState extends State<AppShell> {
     'Room',
   );
 
+  Set<String> _pinnedNodes = const <String>{};
+  String? _pinnedNodesRoom;
   OverlayEntry? _alertOverlayEntry;
   String? _pendingPairingDeepLink;
   NetworkDiagnosticDeepLink? _pendingDiagnosticDeepLink;
@@ -277,6 +281,7 @@ class _AppShellState extends State<AppShell> {
     _inboxCoordinator.addListener(_syncTerminalBackTooltip);
     _navigationCoordinator.addListener(_syncTerminalBackTooltip);
     _inboxCoordinator.sync();
+    _syncPinnedNodes();
     _syncBlockedTargets();
     _syncTerminalBackTooltip();
     _watchCoordinator.sync();
@@ -320,9 +325,7 @@ class _AppShellState extends State<AppShell> {
       _lastRoomName = nextRoomName;
       _lastLiveSnapshotVersion = newDeps.roomController.liveSnapshotVersion;
       if (roomSwitched) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _navigationCoordinator.resetRoomSection();
-        });
+        _syncPinnedNodes();
       }
     }
 
@@ -533,12 +536,10 @@ class _AppShellState extends State<AppShell> {
       _teardownRoomWorkspace();
     }
     final nextRoomName = _roomController.room?.room;
-    if (_lastRoomName != null &&
-        nextRoomName != null &&
-        nextRoomName != _lastRoomName) {
-      _navigationCoordinator.resetRoomSection();
+    if (_lastRoomName != nextRoomName) {
+      _lastRoomName = nextRoomName;
+      _syncPinnedNodes();
     }
-    _lastRoomName = nextRoomName;
     if (status == RoomStatus.needsSetup) {
       _managementController?.clearRoomState();
     } else if (_roomController.room != null) {
@@ -601,10 +602,57 @@ class _AppShellState extends State<AppShell> {
     }
   }
 
-  void _syncTerminalBackTooltip() {
-    final next = _navigationCoordinator.terminalBackDestinationLabel(
-      inboxUnreadCount: _inboxCoordinator.badgeCount,
+  void _syncPinnedNodes() {
+    final roomId = _roomController.room?.room ?? '';
+    if (roomId.isEmpty) {
+      if (_pinnedNodes.isNotEmpty || _pinnedNodesRoom != null) {
+        _pinnedNodesRoom = null;
+        if (mounted) {
+          setState(() => _pinnedNodes = const <String>{});
+        } else {
+          _pinnedNodes = const <String>{};
+        }
+      }
+      return;
+    }
+    if (_pinnedNodesRoom == roomId) {
+      return;
+    }
+    _pinnedNodesRoom = roomId;
+    final repo = widget.deps.pinnedNodesRepository;
+    if (repo == null) {
+      if (_pinnedNodes.isNotEmpty) {
+        if (mounted) {
+          setState(() => _pinnedNodes = const <String>{});
+        } else {
+          _pinnedNodes = const <String>{};
+        }
+      }
+      return;
+    }
+    unawaited(
+      repo.load(roomId).then((loaded) {
+        if (!mounted || _pinnedNodesRoom != roomId) return;
+        setState(() => _pinnedNodes = Set<String>.unmodifiable(loaded));
+      }),
     );
+  }
+
+  void _togglePinNode(String nodeName) {
+    final roomId = _roomController.room?.room ?? '';
+    final next = Set<String>.of(_pinnedNodes);
+    if (!next.remove(nodeName)) {
+      next.add(nodeName);
+    }
+    setState(() => _pinnedNodes = Set<String>.unmodifiable(next));
+    final repo = widget.deps.pinnedNodesRepository;
+    if (repo != null && roomId.isNotEmpty) {
+      unawaited(repo.save(roomId, next));
+    }
+  }
+
+  void _syncTerminalBackTooltip() {
+    final next = _navigationCoordinator.terminalBackDestinationLabel();
     if (_terminalBackTooltip.value != next) {
       _terminalBackTooltip.value = next;
     }

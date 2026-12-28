@@ -146,12 +146,18 @@ class BrowserRemoveBackground extends StatelessWidget {
 /// or a tonal monogram), its name over the display URL, and a quiet fullscreen
 /// mark when it opens fullscreen. Tap to open, the pencil to edit (name / URL /
 /// fullscreen), swipe left or tap the filled star to unpin.
+enum _BookmarkMenuAction { resetHome, openNewTab, closeTab, edit, remove }
+
 class BrowserBookmarkTile extends StatelessWidget {
   const BrowserBookmarkTile({
     required this.bookmark,
     required this.onTap,
     required this.onEdit,
     required this.onRemove,
+    this.isLive = false,
+    this.onCloseTab,
+    this.onResetHome,
+    this.onOpenInNewTab,
     this.subtitleOverride,
     super.key,
   });
@@ -160,11 +166,169 @@ class BrowserBookmarkTile extends StatelessWidget {
   final VoidCallback onTap;
   final VoidCallback onEdit;
   final VoidCallback onRemove;
+  final bool isLive;
+  final VoidCallback? onCloseTab;
+  final VoidCallback? onResetHome;
+  final VoidCallback? onOpenInNewTab;
   final String? subtitleOverride;
+
+  void _handleAction(_BookmarkMenuAction action) {
+    switch (action) {
+      case _BookmarkMenuAction.resetHome:
+        onResetHome?.call();
+      case _BookmarkMenuAction.openNewTab:
+        onOpenInNewTab?.call();
+      case _BookmarkMenuAction.closeTab:
+        onCloseTab?.call();
+      case _BookmarkMenuAction.edit:
+        onEdit();
+      case _BookmarkMenuAction.remove:
+        onRemove();
+    }
+  }
+
+  Future<void> _showLongPressMenu(BuildContext context) async {
+    final action = await showModalBottomSheet<_BookmarkMenuAction>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) => BrowserSheetBody(
+        children: [
+          BrowserSheetHeader(
+            leading: BrowserBookmarkIcon(
+              name: bookmark.title,
+              url: bookmark.url,
+              iconDataUrl: bookmark.iconDataUrl,
+              size: 40,
+            ),
+            title: bookmark.title,
+            subtitle: formatBrowserDisplayUrl(bookmark.url),
+          ),
+          if (isLive && onResetHome != null)
+            ListTile(
+              leading: const Icon(Icons.home_outlined),
+              title: const Text('Reset to home'),
+              onTap: () => Navigator.of(
+                sheetContext,
+              ).pop(_BookmarkMenuAction.resetHome),
+            ),
+          if (onOpenInNewTab != null)
+            ListTile(
+              leading: const Icon(Icons.open_in_new_rounded),
+              title: const Text('Open in new tab'),
+              onTap: () => Navigator.of(
+                sheetContext,
+              ).pop(_BookmarkMenuAction.openNewTab),
+            ),
+          if (isLive && onCloseTab != null)
+            ListTile(
+              leading: const Icon(Icons.close_rounded),
+              title: const Text('Close tab'),
+              onTap: () => Navigator.of(
+                sheetContext,
+              ).pop(_BookmarkMenuAction.closeTab),
+            ),
+          ListTile(
+            leading: const Icon(Icons.edit_outlined),
+            title: const Text('Edit'),
+            onTap: () =>
+                Navigator.of(sheetContext).pop(_BookmarkMenuAction.edit),
+          ),
+          ListTile(
+            leading: Icon(
+              Icons.delete_outline_rounded,
+              color: Theme.of(sheetContext).colorScheme.error,
+            ),
+            title: Text(
+              'Remove',
+              style: TextStyle(color: Theme.of(sheetContext).colorScheme.error),
+            ),
+            onTap: () =>
+                Navigator.of(sheetContext).pop(_BookmarkMenuAction.remove),
+          ),
+        ],
+      ),
+    );
+    if (action != null) {
+      _handleAction(action);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final Widget iconWidget = BrowserBookmarkIcon(
+      name: bookmark.title,
+      url: bookmark.url,
+      iconDataUrl: bookmark.iconDataUrl,
+      size: 36,
+      highlightBorderColor: isLive ? scheme.primary : null,
+    );
+    final Widget leading = isLive
+        ? SizedBox.square(
+            dimension: 36,
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                iconWidget,
+                Positioned(
+                  right: -2,
+                  bottom: -2,
+                  child: Container(
+                    key: ValueKey('bookmark-active-dot:${bookmark.url}'),
+                    width: 10,
+                    height: 10,
+                    decoration: BoxDecoration(
+                      color: scheme.primary,
+                      shape: BoxShape.circle,
+                      border: Border.all(
+                        color: scheme.surfaceContainerHighest,
+                        width: 2,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          )
+        : iconWidget;
+
+    final menuButton = PopupMenuButton<_BookmarkMenuAction>(
+      key: ValueKey('bookmark-menu:${bookmark.url}'),
+      tooltip: 'Bookmark options',
+      icon: Icon(
+        Icons.more_vert_rounded,
+        size: 19,
+        color: scheme.onSurfaceVariant,
+      ),
+      padding: EdgeInsets.zero,
+      onSelected: _handleAction,
+      itemBuilder: (context) => [
+        if (isLive && onResetHome != null)
+          const PopupMenuItem(
+            value: _BookmarkMenuAction.resetHome,
+            child: Text('Reset to home'),
+          ),
+        if (onOpenInNewTab != null)
+          const PopupMenuItem(
+            value: _BookmarkMenuAction.openNewTab,
+            child: Text('Open in new tab'),
+          ),
+        if (isLive && onCloseTab != null)
+          const PopupMenuItem(
+            value: _BookmarkMenuAction.closeTab,
+            child: Text('Close tab'),
+          ),
+        const PopupMenuItem(
+          value: _BookmarkMenuAction.edit,
+          child: Text('Edit'),
+        ),
+        PopupMenuItem(
+          value: _BookmarkMenuAction.remove,
+          child: Text('Remove', style: TextStyle(color: scheme.error)),
+        ),
+      ],
+    );
+
     return Dismissible(
       key: ValueKey('bookmark-${bookmark.url}'),
       direction: DismissDirection.endToStart,
@@ -174,12 +338,8 @@ class BrowserBookmarkTile extends StatelessWidget {
       ),
       child: TunnListRow(
         onTap: onTap,
-        leading: BrowserBookmarkIcon(
-          name: bookmark.title,
-          url: bookmark.url,
-          iconDataUrl: bookmark.iconDataUrl,
-          size: 36,
-        ),
+        onLongPress: () => _showLongPressMenu(context),
+        leading: leading,
         title: bookmark.title,
         subtitle: subtitleOverride ?? formatBrowserDisplayUrl(bookmark.url),
         accessory: bookmark.standalone
@@ -188,23 +348,20 @@ class BrowserBookmarkTile extends StatelessWidget {
                 child: Icon(
                   Icons.fullscreen_rounded,
                   key: ValueKey('bookmark-fullscreen-${bookmark.url}'),
-                  size: 18,
+                  size: 17,
                   color: scheme.onSurfaceVariant,
                 ),
               )
             : null,
         trailing: [
-          TunnRowAction(
-            tooltip: 'Edit bookmark',
-            icon: Icons.edit_outlined,
-            onPressed: onEdit,
-          ),
-          TunnRowAction(
-            tooltip: 'Remove bookmark',
-            icon: Icons.star_rounded,
-            color: scheme.primary,
-            onPressed: onRemove,
-          ),
+          if (isLive && onCloseTab != null)
+            TunnRowAction(
+              key: ValueKey('bookmark-close-tab:${bookmark.url}'),
+              tooltip: 'Close tab',
+              icon: Icons.close_rounded,
+              onPressed: onCloseTab,
+            ),
+          menuButton,
         ],
       ),
     );
@@ -223,6 +380,7 @@ class BrowserBookmarkIcon extends StatelessWidget {
     required this.url,
     required this.size,
     this.iconDataUrl,
+    this.highlightBorderColor,
     super.key,
   });
 
@@ -230,11 +388,14 @@ class BrowserBookmarkIcon extends StatelessWidget {
   final String url;
   final double size;
   final String? iconDataUrl;
+  final Color? highlightBorderColor;
 
   @override
   Widget build(BuildContext context) {
     final radius = BorderRadius.circular(TunnRadius.well);
-    final edge = Theme.of(context).colorScheme.outlineVariant;
+    final edge =
+        highlightBorderColor?.withValues(alpha: 0.7) ??
+        Theme.of(context).colorScheme.outlineVariant;
     final bytes = _decodeDataUrl(iconDataUrl);
     final Widget face = bytes != null
         ? ColoredBox(
@@ -510,7 +671,7 @@ Future<void> editBrowserBookmark(
   if (draft == null) {
     return;
   }
-  await workspace.libraryState.updateBookmark(
+  await workspace.updateBookmark(
     bookmark.url,
     title: draft.name,
     newUrl: draft.url,

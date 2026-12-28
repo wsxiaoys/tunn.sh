@@ -6,6 +6,7 @@ import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/browser_tab_switcher_sheet.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/room_web_hub_view.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 
@@ -226,7 +227,7 @@ void main() {
   );
 
   testWidgets(
-    'Bookmarks reuse matching tab with standalone sync, open new tab when unmatched, edit, and remove',
+    'Bookmark Slot Ownership: reuses live slot across sub-path, deduplicates Open tabs, closes live slot, edits, and demotes on remove',
     (tester) async {
       final now = DateTime.utc(2026, 12, 26);
       final workspace = await makeWorkspace(
@@ -244,9 +245,12 @@ void main() {
           ),
         ],
       );
-      final existing = workspace.newTab(url: 'http://workstation-a.tunn:3001');
-      workspace.newTab(url: 'http://dev-laptop.tunn:9000');
-      expect(existing.standalone, isFalse);
+      final boundTab = workspace.newTab(
+        url: 'http://workstation-a.tunn:3001/d/alerts',
+        bookmarkUrl: 'http://workstation-a.tunn:3001/',
+      );
+      final tempTab = workspace.newTab(url: 'http://dev-laptop.tunn:9000');
+      expect(boundTab.standalone, isFalse);
 
       var browserOpens = 0;
       await tester.pumpWidget(
@@ -254,55 +258,71 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // 1. Tapping Grafana matches existing tab (trailing slash ignored), syncs standalone, and does not duplicate.
+      // Visual deduplication: boundTab is NOT duplicated in Open tabs; only tempTab appears there.
+      expect(find.byKey(ValueKey('room-web-tab:${boundTab.id}')), findsNothing);
+      expect(find.byKey(ValueKey('room-web-tab:${tempTab.id}')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('bookmark-active-dot:http://workstation-a.tunn:3001/')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('bookmark-close-tab:http://workstation-a.tunn:3001/')),
+        findsOneWidget,
+      );
+      expect(find.text('workstation-a:3001/d/alerts'), findsOneWidget);
+
+      // 1. Tapping Grafana switches to boundTab preserving /d/alerts and syncs standalone.
       await tester.tap(find.text('Grafana'));
       await tester.pumpAndSettle();
       expect(browserOpens, 1);
       expect(workspace.tabCount, 2);
-      expect(workspace.activeTab?.id, existing.id);
-      expect(existing.standalone, isTrue);
+      expect(workspace.activeTab?.id, boundTab.id);
+      expect(boundTab.url, 'http://workstation-a.tunn:3001/d/alerts');
+      expect(boundTab.standalone, isTrue);
 
-      // 2. Tapping Storybook has no open tab -> opens a new tab.
+      // 2. Tapping Storybook has no live slot -> opens a new bound tab (deduped from Open tabs).
       await tester.tap(find.text('Storybook'));
       await tester.pumpAndSettle();
       expect(browserOpens, 2);
       expect(workspace.tabCount, 3);
       expect(workspace.activeTab?.url, 'http://dev-laptop.tunn:6006');
+      expect(
+        workspace.activeTab?.bookmarkUrl,
+        'http://dev-laptop.tunn:6006',
+      );
+      expect(find.byKey(ValueKey('room-web-tab:${workspace.activeTab!.id}')), findsNothing);
 
-      // 3. Edit Storybook bookmark title.
+      // 3. Edit Storybook bookmark title via menu.
       await tester.tap(
-        find.descendant(
-          of: find.byKey(const ValueKey('bookmark-http://dev-laptop.tunn:6006')),
-          matching: find.byTooltip('Edit bookmark'),
-        ),
+        find.byKey(const ValueKey('bookmark-menu:http://dev-laptop.tunn:6006')),
       );
       await tester.pumpAndSettle();
-      final nameField = find.byType(TextField).last;
-      // Find the Name field inside the edit sheet (first TextField in the sheet).
+      await tester.tap(find.text('Edit'));
+      await tester.pumpAndSettle();
       final sheetFields = find.descendant(
         of: find.byType(BottomSheet),
         matching: find.byType(TextField),
       );
       expect(sheetFields, findsNWidgets(2));
-      expect(nameField, findsOneWidget);
       await tester.enterText(sheetFields.first, 'UI Kit');
       await tester.tap(find.widgetWithText(FilledButton, 'Save'));
       await tester.pumpAndSettle();
       expect(find.text('UI Kit'), findsOneWidget);
       expect(find.text('Storybook'), findsNothing);
 
-      // 4. Remove Grafana bookmark.
+      // 4. Remove Grafana bookmark via menu -> demotes live boundTab back to Open tabs without closing it.
       await tester.tap(
-        find.descendant(
-          of: find.byKey(
-            const ValueKey('bookmark-http://workstation-a.tunn:3001/'),
-          ),
-          matching: find.byTooltip('Remove bookmark'),
+        find.byKey(
+          const ValueKey('bookmark-menu:http://workstation-a.tunn:3001/'),
         ),
       );
       await tester.pumpAndSettle();
+      await tester.tap(find.text('Remove'));
+      await tester.pumpAndSettle();
       expect(find.text('Grafana'), findsNothing);
       expect(workspace.libraryState.bookmarks, hasLength(1));
+      expect(boundTab.bookmarkUrl, isNull);
+      expect(find.byKey(ValueKey('room-web-tab:${boundTab.id}')), findsOneWidget);
     },
   );
 
@@ -423,6 +443,44 @@ void main() {
       await tester.pumpAndSettle();
       expect(consumed, 3);
       expect(tester.widget<TextField>(inputFinder).focusNode!.hasFocus, isTrue);
+    },
+  );
+
+  testWidgets(
+    'TabSwitcherSheet separates active Bookmark slots (with Bookmark badge) from temporary Open tabs',
+    (tester) async {
+      final workspace = await makeWorkspace(
+        bookmarks: [
+          BrowserBookmark(
+            url: 'http://dashboard.tunn:8080',
+            title: 'Dashboard',
+            createdAt: DateTime.utc(2026, 12, 26),
+          ),
+        ],
+      );
+      final bmTab = workspace.newTab(
+        url: 'http://dashboard.tunn:8080/tasks/123',
+        bookmarkUrl: 'http://dashboard.tunn:8080',
+      );
+      final tmpTab = workspace.newTab(url: 'http://build-01.tunn:5173/preview');
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
+          home: Scaffold(
+            body: TabSwitcherSheet(workspace: workspace),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('BOOKMARKS'), findsOneWidget);
+      expect(find.text('OPEN TABS'), findsOneWidget);
+      expect(find.byKey(ValueKey('tab-bookmark-badge-${bmTab.id}')), findsOneWidget);
+      expect(find.byKey(ValueKey('tab-bookmark-badge-${tmpTab.id}')), findsNothing);
+      expect(find.text('Dashboard'), findsOneWidget);
+      expect(find.text('dashboard.tunn:8080/tasks/123'), findsOneWidget);
+      expect(find.text('build-01.tunn:5173/preview'), findsOneWidget);
     },
   );
 }

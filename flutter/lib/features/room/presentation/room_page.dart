@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/domain/agent_display.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
-import 'package:tunn_app/core/presentation/agent_status_dot.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -14,11 +13,10 @@ import 'package:tunn_app/features/room/presentation/relay_host_key_dialog.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_management_controller.dart';
 import 'package:tunn_app/features/room/presentation/widgets/invite_sheet.dart';
-
-export 'package:tunn_app/features/room/domain/room_info.dart' show RoomSection;
+import 'package:tunn_app/features/room/presentation/widgets/room_node_group_card.dart';
 
 /// Callback to open a node's terminal, optionally jumping straight to a
-/// specific muxer tab (e.g. from a cross-node agent row).
+/// specific muxer tab.
 typedef OpenTerminalCallback =
     void Function(RoomNode node, {String? initialTabId});
 
@@ -28,9 +26,12 @@ typedef OpenTerminalCallback =
 typedef CloseAgentTabCallback =
     Future<bool> Function(RoomNode node, RoomAgent agent);
 
-/// The room home: the room's name, your identity in it, and the live list of
-/// nodes and agents in the room. Tapping an online node opens a two-hop
-/// terminal; tapping the room header card opens the Members page.
+/// Hierarchical Room view (`Node -> Agents/Tabs`):
+/// - Compact tappable room header in the AppBar opening Members.
+/// - Search + `All / Active` filter bar for large node fleets (> 5 nodes).
+/// - Tier 1: Pinned & active nodes as grouped cards with nested child agents.
+/// - Tier 2: Compact online nodes with 0 agents.
+/// - Tier 3: Collapsed-by-default `Sleeping` and `Offline` sections.
 class RoomPage extends StatefulWidget {
   const RoomPage({
     required this.controller,
@@ -44,18 +45,13 @@ class RoomPage extends StatefulWidget {
     this.networkSubtitle,
     this.onCloseAgentTab,
     this.onSendFeedback,
-    this.activeWebTabCount = 0,
-    this.webSectionBuilder,
     this.onOpenNodeWeb,
-    this.section,
-    this.onSectionChanged,
+    this.pinnedNodes,
+    this.onTogglePinNode,
     this.managementController,
     this.clock = DateTime.now,
     super.key,
-  }) : assert(
-         (section == null) == (onSectionChanged == null),
-         'section and onSectionChanged must be provided together',
-       );
+  });
 
   final RoomController controller;
 
@@ -66,7 +62,7 @@ class RoomPage extends StatefulWidget {
   final AppPalette palette;
   final OpenTerminalCallback onOpenTerminal;
 
-  /// Closes an agent tab on a node when swiped left in the Agents section.
+  /// Closes an agent tab on a node when swiped left.
   /// When null, swipe-left close is disabled.
   final CloseAgentTabCallback? onCloseAgentTab;
 
@@ -77,21 +73,13 @@ class RoomPage extends StatefulWidget {
   final VoidCallback? onOpenNetwork;
 
   /// Concise live status subtitle shown under `Network` in the Room settings
-  /// menu (e.g. `Direct`, `tokyo-vps`, `VPN · tokyo-vps`, or `System VPN`).
+  /// menu (e.g. `Direct`, `edge-west`, `VPN · edge-west`, or `System VPN`).
   final String? networkSubtitle;
 
-  /// Opens the Members page (nodes & devices management). The room header
-  /// card is its only entry.
+  /// Opens the Members page (nodes & devices management) from the compact
+  /// AppBar room title.
   final VoidCallback onOpenRoomInfo;
   final VoidCallback? onSendFeedback;
-
-  /// Number of open web/browser tabs surfaced as the count in the `Web`
-  /// section segment.
-  final int activeWebTabCount;
-
-  /// Optional inline builder for the `Web` section content (provided by
-  /// `AppShell` so `features/room` stays decoupled from `features/browser`).
-  final WidgetBuilder? webSectionBuilder;
 
   /// Opens the node's HTTP port picker directly without entering Terminal.
   final ValueChanged<RoomNode>? onOpenNodeWeb;
@@ -100,13 +88,12 @@ class RoomPage extends StatefulWidget {
   /// screen. The shell tears down live sessions and browser tabs first.
   final VoidCallback onDisconnect;
 
-  /// Optional controlled Room section (`Nodes`, `Agents`, or `Web`) paired
-  /// with [onSectionChanged]. Falls back to local state starting on
-  /// [RoomSection.nodes] when omitted.
-  final RoomSection? section;
+  /// Optional externally managed set of pinned node names. Falls back to local
+  /// in-memory state when omitted.
+  final Set<String>? pinnedNodes;
 
-  /// Called when the user switches the section bar in controlled mode.
-  final ValueChanged<RoomSection>? onSectionChanged;
+  /// Optional callback invoked when the user toggles a node's pinned state.
+  final ValueChanged<String>? onTogglePinNode;
 
   /// Optional room management controller for active invite banners.
   final RoomManagementController? managementController;
@@ -119,26 +106,24 @@ class RoomPage extends StatefulWidget {
 }
 
 class _RoomPageState extends State<RoomPage> {
-  RoomSection _section = RoomSection.nodes;
+  static const int _fleetSearchThreshold = 5;
 
-  RoomSection get _effectiveSection => widget.section ?? _section;
+  final TextEditingController _searchController = TextEditingController();
+  final FocusNode _searchFocus = FocusNode();
+  String _searchQuery = '';
+  bool _activeOnly = false;
+  bool _sleepingExpanded = false;
+  bool _offlineExpanded = false;
+  final Set<String> _localPinnedNodes = <String>{};
 
-  void _selectSection(RoomSection next) {
-    if (_effectiveSection == next) return;
-    if (_effectiveSection == RoomSection.web) {
-      FocusManager.instance.primaryFocus?.unfocus();
-    }
-    if (widget.onSectionChanged != null) {
-      widget.onSectionChanged!(next);
-    } else {
-      setState(() => _section = next);
-    }
-  }
   final Set<String> _inFlightCloseKeys = <String>{};
   final Set<String> _closedKeys = <String>{};
   final Map<String, int> _dismissGenerations = <String, int>{};
   String? _roomName;
   int _roomEpoch = 0;
+
+  Set<String> get _effectivePinnedNodes =>
+      widget.pinnedNodes ?? _localPinnedNodes;
 
   static String _agentKey(RoomNode node, RoomAgent agent) =>
       '${node.name}:${agent.tab}';
@@ -166,10 +151,6 @@ class _RoomPageState extends State<RoomPage> {
   @override
   void didUpdateWidget(covariant RoomPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if ((oldWidget.section ?? _section) == RoomSection.web &&
-        _effectiveSection != RoomSection.web) {
-      FocusManager.instance.primaryFocus?.unfocus();
-    }
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.removeListener(_onControllerChanged);
       widget.controller.addListener(_onControllerChanged);
@@ -185,6 +166,8 @@ class _RoomPageState extends State<RoomPage> {
   void dispose() {
     widget.managementController?.unregisterInviteView();
     widget.controller.removeListener(_onControllerChanged);
+    _searchController.dispose();
+    _searchFocus.dispose();
     super.dispose();
   }
 
@@ -194,6 +177,12 @@ class _RoomPageState extends State<RoomPage> {
     _inFlightCloseKeys.clear();
     _closedKeys.clear();
     _dismissGenerations.clear();
+    _localPinnedNodes.clear();
+    _sleepingExpanded = false;
+    _offlineExpanded = false;
+    _activeOnly = false;
+    _searchQuery = '';
+    _searchController.clear();
   }
 
   void _onControllerChanged() {
@@ -211,12 +200,38 @@ class _RoomPageState extends State<RoomPage> {
     _dismissGenerations.removeWhere((key, _) => !liveKeys.contains(key));
   }
 
+  void _togglePin(RoomNode node) {
+    final wasPinned = _effectivePinnedNodes.contains(node.name);
+    if (widget.onTogglePinNode != null) {
+      widget.onTogglePinNode!(node.name);
+    } else {
+      setState(() {
+        if (wasPinned) {
+          _localPinnedNodes.remove(node.name);
+        } else {
+          _localPinnedNodes.add(node.name);
+        }
+      });
+    }
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger != null) {
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              wasPinned ? 'Unpinned ${node.name}' : 'Pinned ${node.name}',
+            ),
+            duration: const Duration(seconds: 2),
+          ),
+        );
+    }
+  }
+
   Future<void> _closeAgent(RoomNode node, RoomAgent agent) async {
     final key = _agentKey(node, agent);
     final callback = widget.onCloseAgentTab;
     if (!node.online || callback == null || _inFlightCloseKeys.contains(key)) {
-      // A Dismissible whose resize animation already completed must unmount on
-      // the next frame; bump its generation so it remounts cleanly.
       setState(() {
         _dismissGenerations[key] = (_dismissGenerations[key] ?? 0) + 1;
       });
@@ -244,8 +259,6 @@ class _RoomPageState extends State<RoomPage> {
     }
 
     if (!ok && !unmountFrame.isCompleted) {
-      // Ensure the dismissed Dismissible has been unmounted on the frame
-      // following onDismissed before rolling the row back into the tree.
       await unmountFrame.future;
     }
 
@@ -286,46 +299,49 @@ class _RoomPageState extends State<RoomPage> {
     final listenable = mgmt == null
         ? widget.controller
         : Listenable.merge([widget.controller, mgmt]);
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('Room'),
-        actions: buildRoomAppBarActions(
-          context: context,
-          controller: widget.controller,
-          hasOpenWork: widget.hasOpenWork,
-          onOpenAppearance: widget.onOpenAppearance,
-          onOpenNetwork: widget.onOpenNetwork,
-          networkSubtitle: widget.networkSubtitle,
-          onSendFeedback: widget.onSendFeedback,
-          onDisconnect: widget.onDisconnect,
-          bodyOwnsInitialLoading: true,
-        ),
-      ),
-      body: TunnBackdrop(
-        palette: widget.palette,
-        child: SafeArea(
-          child: ListenableBuilder(
-            listenable: listenable,
-            builder: (context, _) => _buildBody(context),
+    return ListenableBuilder(
+      listenable: listenable,
+      builder: (context, _) {
+        final room = widget.controller.room;
+        return Scaffold(
+          appBar: AppBar(
+            titleSpacing: TunnSpace.md,
+            title: room == null
+                ? const Text('Room')
+                : _RoomAppBarTitle(
+                    room: room,
+                    onTap: widget.onOpenRoomInfo,
+                  ),
+            actions: buildRoomAppBarActions(
+              context: context,
+              controller: widget.controller,
+              hasOpenWork: widget.hasOpenWork,
+              onOpenAppearance: widget.onOpenAppearance,
+              onOpenNetwork: widget.onOpenNetwork,
+              networkSubtitle: widget.networkSubtitle,
+              onSendFeedback: widget.onSendFeedback,
+              onDisconnect: widget.onDisconnect,
+              bodyOwnsInitialLoading: true,
+            ),
           ),
-        ),
-      ),
+          body: TunnBackdrop(
+            palette: widget.palette,
+            child: SafeArea(
+              child: _buildBody(context, room),
+            ),
+          ),
+        );
+      },
     );
   }
 
-  Widget _nodeCard(RoomNode node) {
-    return _NodeCard(
-      node: node,
-      onOpenTerminal: () => widget.onOpenTerminal(node),
-      onOpenNodeWeb: widget.onOpenNodeWeb == null
-          ? null
-          : () => widget.onOpenNodeWeb!(node),
-    );
-  }
-
-  Widget _agentRow({required _AgentEntry entry, required DateTime now}) {
-    final key = _agentKey(entry.node, entry.agent);
-    final canClose = entry.node.online && widget.onCloseAgentTab != null;
+  Widget _nestedAgentRow({
+    required RoomNode node,
+    required RoomAgent agent,
+    required DateTime now,
+  }) {
+    final key = _agentKey(node, agent);
+    final canClose = node.online && widget.onCloseAgentTab != null;
     final dismissGen = _dismissGenerations[key] ?? 0;
 
     return Dismissible(
@@ -333,28 +349,21 @@ class _RoomPageState extends State<RoomPage> {
       direction: canClose ? DismissDirection.endToStart : DismissDirection.none,
       confirmDismiss: (_) async =>
           canClose && !_inFlightCloseKeys.contains(key),
-      onDismissed: (_) => unawaited(_closeAgent(entry.node, entry.agent)),
+      onDismissed: (_) => unawaited(_closeAgent(node, agent)),
       background: const _AgentCloseBackground(),
-      child: AgentListRow(
+      child: RoomNestedAgentRow(
         rowKey: ValueKey('room-agent-row:$key'),
-        nodeName: entry.node.name,
-        agent: entry.agent,
+        agent: agent,
         palette: widget.palette,
-        relativeTime: formatCompactRelativeTime(
-          entry.agent.effectiveSince,
-          now: now,
-        ),
-        onTap: entry.node.online || entry.node.sleeping
-            ? () => widget.onOpenTerminal(
-                entry.node,
-                initialTabId: entry.agent.tab,
-              )
+        relativeTime: formatCompactRelativeTime(agent.effectiveSince, now: now),
+        onTap: node.online || node.sleeping
+            ? () => widget.onOpenTerminal(node, initialTabId: agent.tab)
             : () {
                 ScaffoldMessenger.maybeOf(context)
                   ?..hideCurrentSnackBar()
                   ..showSnackBar(
                     SnackBar(
-                      content: Text('${entry.node.name} is offline'),
+                      content: Text('${node.name} is offline'),
                       duration: const Duration(seconds: 2),
                     ),
                   );
@@ -363,8 +372,31 @@ class _RoomPageState extends State<RoomPage> {
     );
   }
 
-  Widget _buildBody(BuildContext context) {
-    final room = widget.controller.room;
+  List<RoomAgent> _visibleAgentsFor(RoomNode node) {
+    final agents = <RoomAgent>[
+      for (final agent in node.agents)
+        if (!_closedKeys.contains(_agentKey(node, agent))) agent,
+    ];
+    agents.sort(_compareAgents);
+    return agents;
+  }
+
+  static bool _matchesNodeQuery(RoomNode node, String lowerQuery) {
+    return node.name.toLowerCase().contains(lowerQuery) ||
+        node.note.toLowerCase().contains(lowerQuery) ||
+        node.platform.toLowerCase().contains(lowerQuery);
+  }
+
+  static bool _matchesAgentQuery(RoomAgent agent, String lowerQuery) {
+    return agent.title.toLowerCase().contains(lowerQuery) ||
+        agent.app.toLowerCase().contains(lowerQuery) ||
+        agent.cwd.toLowerCase().contains(lowerQuery) ||
+        agent.cwdLabel.toLowerCase().contains(lowerQuery) ||
+        agent.workspaceLabel.toLowerCase().contains(lowerQuery) ||
+        agent.status.msg.toLowerCase().contains(lowerQuery);
+  }
+
+  Widget _buildBody(BuildContext context, RoomInfo? room) {
     if (room == null) {
       if (widget.controller.status == RoomStatus.error) {
         return _ErrorState(
@@ -384,64 +416,193 @@ class _RoomPageState extends State<RoomPage> {
 
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final allAgents = _allAgents(room);
-    final visibleAgents = [
-      for (final entry in allAgents)
-        if (!_closedKeys.contains(_agentKey(entry.node, entry.agent))) entry,
-    ];
     final now = widget.clock();
     final activeInvite = widget.managementController?.activeInvite;
+    final showFleetControls = room.nodes.length > _fleetSearchThreshold;
+    final lowerQuery = showFleetControls ? _searchQuery.trim().toLowerCase() : '';
+    final isSearching = lowerQuery.isNotEmpty;
+    final effectiveActiveOnly = showFleetControls && _activeOnly;
+    final pinnedNodes = _effectivePinnedNodes;
+
+    // Partition nodes into tiers after applying search & Active filter.
+    final tier1 = <_NodeGroupEntry>[];
+    final tier2Online = <RoomNode>[];
+    final tier3Sleeping = <RoomNode>[];
+    final tier3Offline = <RoomNode>[];
+
+    for (final node in room.nodes) {
+      final isPinned = pinnedNodes.contains(node.name);
+      final allNodeAgents = _visibleAgentsFor(node);
+
+      if (effectiveActiveOnly && !isPinned && allNodeAgents.isEmpty) {
+        continue;
+      }
+
+      List<RoomAgent> agentsForDisplay = allNodeAgents;
+      if (isSearching) {
+        final nodeMatched = _matchesNodeQuery(node, lowerQuery);
+        final matchingAgents = <RoomAgent>[
+          for (final agent in allNodeAgents)
+            if (_matchesAgentQuery(agent, lowerQuery)) agent,
+        ];
+        if (!nodeMatched && matchingAgents.isEmpty) {
+          continue;
+        }
+        if (!nodeMatched) {
+          agentsForDisplay = matchingAgents;
+        }
+      }
+
+      final belongsInTier1 =
+          isPinned ||
+          (agentsForDisplay.isNotEmpty && (node.online || node.sleeping));
+      if (belongsInTier1) {
+        tier1.add(
+          _NodeGroupEntry(
+            node: node,
+            isPinned: isPinned,
+            agents: agentsForDisplay,
+          ),
+        );
+      } else {
+        switch (node.status) {
+          case NodeStatus.online:
+            tier2Online.add(node);
+          case NodeStatus.sleeping:
+            tier3Sleeping.add(node);
+          case NodeStatus.offline:
+            tier3Offline.add(node);
+        }
+      }
+    }
+
+    tier1.sort(_compareTier1Entries);
+    tier2Online.sort((a, b) => a.name.compareTo(b.name));
+    tier3Sleeping.sort((a, b) => a.name.compareTo(b.name));
+    tier3Offline.sort((a, b) => a.name.compareTo(b.name));
+
+    final hasVisibleNodes =
+        tier1.isNotEmpty ||
+        tier2Online.isNotEmpty ||
+        tier3Sleeping.isNotEmpty ||
+        tier3Offline.isNotEmpty;
+
     return RefreshIndicator(
       color: colorScheme.primary,
       onRefresh: widget.controller.pullRefresh,
       child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(
           TunnSpace.lg,
-          TunnSpace.md,
+          TunnSpace.sm,
           TunnSpace.lg,
           TunnSpace.xxl,
         ),
         children: [
-          _RoomHeader(room: room, onTap: widget.onOpenRoomInfo),
           if (activeInvite != null) ...[
-            const SizedBox(height: TunnSpace.md),
             _ActiveInviteBanner(
               invite: activeInvite,
               onTap: () => _openActiveInvite(activeInvite),
             ),
+            const SizedBox(height: TunnSpace.md),
           ],
-          const SizedBox(height: TunnSpace.lg),
-          _RoomSectionBar(
-            selected: _effectiveSection,
-            nodeCount: room.nodes.length,
-            agentCount: visibleAgents.length,
-            webTabCount: widget.activeWebTabCount,
-            urgentAgentDotColor: _urgentAgentDotColor(
-              visibleAgents,
-              widget.palette,
-              theme.brightness,
+          if (showFleetControls) ...[
+            _RoomFleetControls(
+              searchController: _searchController,
+              searchFocus: _searchFocus,
+              activeOnly: _activeOnly,
+              onSearchChanged: (value) => setState(() => _searchQuery = value),
+              onClearSearch: () {
+                _searchController.clear();
+                setState(() => _searchQuery = '');
+              },
+              onActiveOnlyChanged: (value) =>
+                  setState(() => _activeOnly = value),
             ),
-            onSelected: _selectSection,
-          ),
-          const SizedBox(height: TunnSpace.lg),
-          if (_effectiveSection == RoomSection.nodes) ...[
-            if (room.nodes.isEmpty)
-              const _EmptyNodes()
-            else
-              for (final node in room.nodes) ...[
-                _nodeCard(node),
-                const SizedBox(height: 8),
+            const SizedBox(height: TunnSpace.md),
+          ],
+          if (room.nodes.isEmpty)
+            const _EmptyNodes()
+          else if (!hasVisibleNodes)
+            _EmptyFilteredNodes(
+              onClear: () {
+                _searchController.clear();
+                setState(() {
+                  _searchQuery = '';
+                  _activeOnly = false;
+                });
+              },
+            )
+          else ...[
+            // Tier 1: Pinned & Active Nodes (Expanded Grouped Cards)
+            for (var i = 0; i < tier1.length; i++) ...[
+              if (i > 0) const SizedBox(height: 10),
+              _buildGroupCard(tier1[i], now),
+            ],
+            // Tier 2: Other Online Nodes (0 agents)
+            if (tier2Online.isNotEmpty) ...[
+              if (tier1.isNotEmpty) ...[
+                const SizedBox(height: TunnSpace.lg),
+                TunnSectionHeader(
+                  key: const ValueKey('room-section-online'),
+                  label: TunnSectionLabel('Online · ${tier2Online.length}'),
+                ),
+                const SizedBox(height: TunnSpace.sm),
               ],
-          ] else if (_effectiveSection == RoomSection.agents) ...[
-            if (visibleAgents.isEmpty)
-              const _EmptyAgents()
-            else
-              for (final entry in visibleAgents) ...[
-                _agentRow(entry: entry, now: now),
-                const SizedBox(height: 8),
-              ],
-          ] else if (widget.webSectionBuilder != null) ...[
-            widget.webSectionBuilder!(context),
+              _buildCompactOnlineGroup(context, tier2Online),
+            ],
+            // Tier 3: Sleeping & Offline Nodes (Collapsed by default)
+            if (tier3Sleeping.isNotEmpty) ...[
+              SizedBox(
+                height: (tier1.isNotEmpty || tier2Online.isNotEmpty)
+                    ? TunnSpace.md
+                    : 0,
+              ),
+              RoomCollapsibleNodeSection(
+                toggleKey: const ValueKey('room-section-sleeping-toggle'),
+                label: 'Sleeping (${tier3Sleeping.length})',
+                dotColor: RoomNodeStatusIndicator.sleepingColor,
+                expanded: isSearching || _sleepingExpanded,
+                onToggle: () =>
+                    setState(() => _sleepingExpanded = !_sleepingExpanded),
+                children: [
+                  for (final node in tier3Sleeping)
+                    RoomCompactNodeRow(
+                      node: node,
+                      rowKey: ValueKey('room-node-row:${node.name}'),
+                      onOpenTerminal: () => widget.onOpenTerminal(node),
+                      onTogglePin: () => _togglePin(node),
+                    ),
+                ],
+              ),
+            ],
+            if (tier3Offline.isNotEmpty) ...[
+              SizedBox(
+                height:
+                    (tier1.isNotEmpty ||
+                        tier2Online.isNotEmpty ||
+                        tier3Sleeping.isNotEmpty)
+                    ? TunnSpace.sm
+                    : 0,
+              ),
+              RoomCollapsibleNodeSection(
+                toggleKey: const ValueKey('room-section-offline-toggle'),
+                label: 'Offline (${tier3Offline.length})',
+                dotColor: colorScheme.outline,
+                expanded: isSearching || _offlineExpanded,
+                onToggle: () =>
+                    setState(() => _offlineExpanded = !_offlineExpanded),
+                children: [
+                  for (final node in tier3Offline)
+                    RoomCompactNodeRow(
+                      node: node,
+                      rowKey: ValueKey('room-node-row:${node.name}'),
+                      onOpenTerminal: () => widget.onOpenTerminal(node),
+                      onTogglePin: () => _togglePin(node),
+                    ),
+                ],
+              ),
+            ],
           ],
           if (widget.controller.errorMessage != null) ...[
             const SizedBox(height: 12),
@@ -462,224 +623,204 @@ class _RoomPageState extends State<RoomPage> {
       ),
     );
   }
-}
 
-Color? _urgentAgentDotColor(
-  List<_AgentEntry> agents,
-  AppPalette palette,
-  Brightness brightness,
-) {
-  AgentState? urgentState;
-  for (final entry in agents) {
-    final state = entry.agent.state;
-    if (state == AgentState.blocked) {
-      urgentState = AgentState.blocked;
-      break;
-    }
-    if (state == AgentState.error) {
-      urgentState = AgentState.error;
-    }
+  Widget _buildGroupCard(_NodeGroupEntry entry, DateTime now) {
+    final node = entry.node;
+    return RoomNodeGroupCard(
+      node: node,
+      agents: entry.agents,
+      isPinned: entry.isPinned,
+      palette: widget.palette,
+      now: now,
+      onOpenTerminal: () => widget.onOpenTerminal(node),
+      onOpenNodeWeb: widget.onOpenNodeWeb == null
+          ? null
+          : () => widget.onOpenNodeWeb!(node),
+      onTogglePin: () => _togglePin(node),
+      agentRowBuilder: (agent) =>
+          _nestedAgentRow(node: node, agent: agent, now: now),
+    );
   }
-  if (urgentState == null) return null;
-  return agentStatusColor(urgentState, palette, brightness);
-}
 
-class _RoomSectionBar extends StatelessWidget {
-  const _RoomSectionBar({
-    required this.selected,
-    required this.nodeCount,
-    required this.agentCount,
-    required this.webTabCount,
-    required this.urgentAgentDotColor,
-    required this.onSelected,
-  });
-
-  final RoomSection selected;
-  final int nodeCount;
-  final int agentCount;
-  final int webTabCount;
-  final Color? urgentAgentDotColor;
-  final ValueChanged<RoomSection> onSelected;
-
-  @override
-  Widget build(BuildContext context) {
+  Widget _buildCompactOnlineGroup(BuildContext context, List<RoomNode> nodes) {
     final scheme = Theme.of(context).colorScheme;
-    return Container(
-      key: const ValueKey('room-section-tabs'),
-      padding: const EdgeInsets.all(3),
-      decoration: BoxDecoration(
-        color: scheme.surfaceContainerHigh,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(
-          color: scheme.outlineVariant.withValues(alpha: 0.5),
-          width: 0.5,
-        ),
+    final dividerColor = scheme.outlineVariant.withValues(alpha: 0.7);
+    return Card(
+      key: const ValueKey('room-online-nodes-card'),
+      elevation: 0,
+      color: scheme.surfaceContainerHighest,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: scheme.outlineVariant),
       ),
-      child: Row(
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _buildSegment(
-            context: context,
-            section: RoomSection.nodes,
-            label: 'Nodes',
-            count: nodeCount,
-            segmentKey: const ValueKey('room-section-nodes'),
-          ),
-          _buildSegment(
-            context: context,
-            section: RoomSection.agents,
-            label: 'Agents',
-            count: agentCount,
-            urgentDotColor: urgentAgentDotColor,
-            segmentKey: const ValueKey('room-section-agents'),
-          ),
-          _buildSegment(
-            context: context,
-            section: RoomSection.web,
-            label: 'Web',
-            count: webTabCount,
-            segmentKey: const ValueKey('room-section-web'),
-          ),
+          for (var i = 0; i < nodes.length; i++) ...[
+            if (i > 0)
+              Divider(
+                height: 1,
+                thickness: 0.5,
+                indent: 52,
+                endIndent: TunnSpace.md,
+                color: dividerColor,
+              ),
+            RoomCompactNodeRow(
+              node: nodes[i],
+              rowKey: ValueKey('room-node-row:${nodes[i].name}'),
+              onOpenTerminal: () => widget.onOpenTerminal(nodes[i]),
+              onOpenNodeWeb: widget.onOpenNodeWeb == null
+                  ? null
+                  : () => widget.onOpenNodeWeb!(nodes[i]),
+              onTogglePin: () => _togglePin(nodes[i]),
+            ),
+          ],
         ],
       ),
     );
   }
+}
 
-  Widget _buildSegment({
-    required BuildContext context,
-    required RoomSection section,
-    required String label,
-    required int count,
-    required Key segmentKey,
-    Color? urgentDotColor,
-  }) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final isSelected = selected == section;
-    final labelStyle = theme.textTheme.labelMedium?.copyWith(
-      color: isSelected ? scheme.onSurface : scheme.onSurfaceVariant,
-      fontWeight: isSelected ? FontWeight.w600 : FontWeight.w500,
-    );
-    final countStyle = theme.textTheme.labelSmall?.copyWith(
-      color: scheme.onSurfaceVariant.withValues(alpha: isSelected ? 0.85 : 0.72),
-      fontWeight: FontWeight.w500,
-      fontFeatures: const [FontFeature.tabularFigures()],
-    );
-    return Expanded(
-      child: Semantics(
-        button: true,
-        selected: isSelected,
-        child: Material(
-          color: isSelected ? scheme.surfaceContainerHighest : Colors.transparent,
-          borderRadius: BorderRadius.circular(7),
-          child: InkWell(
-            key: segmentKey,
-            borderRadius: BorderRadius.circular(7),
-            onTap: () => onSelected(section),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
-              child: Center(
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        label,
-                        maxLines: 1,
-                        softWrap: false,
-                        style: labelStyle,
-                      ),
-                      const SizedBox(width: 5),
-                      Text(
-                        '$count',
-                        maxLines: 1,
-                        softWrap: false,
-                        style: countStyle,
-                      ),
-                      if (urgentDotColor != null) ...[
-                        const SizedBox(width: 5),
-                        AgentStatusDot(
-                          key: const ValueKey(
-                            'room-section-agents-urgent-dot',
-                          ),
-                          color: urgentDotColor,
-                          size: 6,
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
+class _NodeGroupEntry {
+  const _NodeGroupEntry({
+    required this.node,
+    required this.isPinned,
+    required this.agents,
+  });
+
+  final RoomNode node;
+  final bool isPinned;
+  final List<RoomAgent> agents;
+
+  int get priorityRank {
+    var hasBlocked = false;
+    var hasError = false;
+    var hasWorking = false;
+    var hasDone = false;
+    for (final agent in agents) {
+      switch (agent.state) {
+        case AgentState.blocked:
+          hasBlocked = true;
+        case AgentState.error:
+          hasError = true;
+        case AgentState.working:
+          hasWorking = true;
+        case AgentState.done:
+          hasDone = true;
+        case AgentState.idle:
+          break;
+      }
+    }
+    if (hasBlocked) return 0;
+    if (hasError) return 1;
+    if (isPinned) return 2;
+    if (hasWorking) return 3;
+    if (hasDone) return 4;
+    return 5;
   }
 }
 
-/// The room's identity card: the room name, your identity in it, and a node
-/// count summary. Tapping it opens the Members page. Mounting the room never
-/// runs a background STUN/relay probe, and the summary carries only the node
-/// counts the room page already holds (no NAT / relay / RTT text). The card is
-/// deliberately icon-less on the right: the summary line is the tap hint.
-class _RoomHeader extends StatelessWidget {
-  const _RoomHeader({required this.room, required this.onTap});
+int _compareTier1Entries(_NodeGroupEntry a, _NodeGroupEntry b) {
+  final byRank = a.priorityRank.compareTo(b.priorityRank);
+  if (byRank != 0) return byRank;
+  return a.node.name.compareTo(b.node.name);
+}
+
+int _agentStateOrder(AgentState state) => switch (state) {
+  AgentState.blocked => 0,
+  AgentState.error => 1,
+  AgentState.done => 2,
+  AgentState.working => 3,
+  AgentState.idle => 4,
+};
+
+int _compareAgents(RoomAgent a, RoomAgent b) {
+  final byState = _agentStateOrder(a.state).compareTo(_agentStateOrder(b.state));
+  if (byState != 0) return byState;
+  final byTab = a.tab.compareTo(b.tab);
+  if (byTab != 0) return byTab;
+  return a.since.compareTo(b.since);
+}
+
+/// Compact tappable room title rendered in [RoomPage]'s AppBar, replacing the
+/// tall in-body `_RoomHeader` card. Tapping opens the Members page.
+class _RoomAppBarTitle extends StatelessWidget {
+  const _RoomAppBarTitle({required this.room, required this.onTap});
 
   final RoomInfo room;
   final VoidCallback onTap;
 
-  /// `3 nodes · 2 online` (singular for one node).
-  static String _summary(RoomInfo room) {
-    final total = room.nodes.length;
-    final online = room.nodes.where((node) => node.online).length;
-    return '$total ${total == 1 ? 'node' : 'nodes'} · $online online';
-  }
-
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
-    return Card(
-      key: const ValueKey('room-header'),
-      elevation: 0,
-      color: colorScheme.surfaceContainerHighest,
-      clipBehavior: Clip.antiAlias,
+    final scheme = theme.colorScheme;
+    final total = room.nodes.length;
+    final online = room.nodes.where((node) => node.online).length;
+    final summary = '$online/$total online';
+    final dotColor = online > 0
+        ? RoomNodeStatusIndicator.onlineColor
+        : scheme.outline;
+
+    return Semantics(
+      button: true,
+      label: '${room.room}, $online of $total online, open room members',
       child: InkWell(
+        key: const ValueKey('room-appbar-title'),
         onTap: onTap,
+        borderRadius: BorderRadius.circular(TunnRadius.well),
         child: Padding(
-          padding: const EdgeInsets.all(16),
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
           child: Column(
+            mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Row(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(Icons.groups_rounded, color: colorScheme.primary),
-                  const SizedBox(width: 10),
-                  Expanded(
+                  Flexible(
                     child: Text(
                       room.room,
-                      style: theme.textTheme.titleLarge?.copyWith(
-                        fontWeight: FontWeight.w800,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: -0.2,
                       ),
                     ),
                   ),
+                  const SizedBox(width: 2),
+                  Icon(
+                    Icons.keyboard_arrow_down_rounded,
+                    size: 18,
+                    color: scheme.onSurfaceVariant,
+                  ),
                 ],
               ),
-              const SizedBox(height: 6),
-              Text(
-                'you are ${room.self.isEmpty ? 'unknown' : room.self}',
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  color: colorScheme.onSurfaceVariant,
-                ),
-              ),
-              const SizedBox(height: 2),
-              Text(
-                _summary(room),
-                key: const ValueKey('room-header-summary'),
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: colorScheme.onSurfaceVariant,
-                ),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                      color: dotColor,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  Text(
+                    summary,
+                    key: const ValueKey('room-header-summary'),
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w500,
+                      color: scheme.onSurfaceVariant,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ],
               ),
             ],
           ),
@@ -689,61 +830,200 @@ class _RoomHeader extends StatelessWidget {
   }
 }
 
-class _NodeCard extends StatelessWidget {
-  const _NodeCard({
-    required this.node,
-    required this.onOpenTerminal,
-    this.onOpenNodeWeb,
+/// Slim search + `All | Active` filter bar shown when a room has > 5 nodes.
+class _RoomFleetControls extends StatelessWidget {
+  const _RoomFleetControls({
+    required this.searchController,
+    required this.searchFocus,
+    required this.activeOnly,
+    required this.onSearchChanged,
+    required this.onClearSearch,
+    required this.onActiveOnlyChanged,
   });
 
-  final RoomNode node;
-  final VoidCallback onOpenTerminal;
-  final VoidCallback? onOpenNodeWeb;
+  final TextEditingController searchController;
+  final FocusNode searchFocus;
+  final bool activeOnly;
+  final ValueChanged<String> onSearchChanged;
+  final VoidCallback onClearSearch;
+  final ValueChanged<bool> onActiveOnlyChanged;
 
   @override
   Widget build(BuildContext context) {
-    final status = node.status;
-    final tappable =
-        status == NodeStatus.online || status == NodeStatus.sleeping;
-    final statusSubtitle = switch (status) {
-      NodeStatus.online => node.platform.isEmpty ? 'online' : node.platform,
-      NodeStatus.sleeping => 'sleeps · wakes on connect',
-      NodeStatus.offline => 'offline',
-    };
-    return Opacity(
-      opacity: tappable ? 1.0 : 0.55,
-      child: TunnListRow(
-        onTap: tappable ? onOpenTerminal : null,
-        leading: _NodeStatusIndicator(status: status),
-        title: node.name,
-        subtitle: [
-          statusSubtitle,
-          if (node.note.isNotEmpty) node.note,
-        ].join(' · '),
-        subtitleMaxLines: 2,
-        // A tappable node (online or sleeping) reads as a disclosure row;
-        // online nodes also expose a direct 🌐 port launcher so HTTP services
-        // are 1 tap away without opening a terminal first.
-        trailing: [
-          if (status == NodeStatus.online && onOpenNodeWeb != null)
-            TunnRowAction(
-              key: ValueKey('room-node-web:${node.name}'),
-              tooltip: 'Open web service on ${node.name}',
-              icon: Icons.public_rounded,
-              onPressed: onOpenNodeWeb!,
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Row(
+      key: const ValueKey('room-fleet-controls'),
+      children: [
+        Expanded(
+          child: SizedBox(
+            height: 38,
+            child: ListenableBuilder(
+              listenable: searchController,
+              builder: (context, _) => TextField(
+                key: const ValueKey('room-search-input'),
+                controller: searchController,
+                focusNode: searchFocus,
+                onChanged: onSearchChanged,
+                textInputAction: TextInputAction.search,
+                autocorrect: false,
+                style: theme.textTheme.bodyMedium?.copyWith(fontSize: 13.5),
+                decoration: InputDecoration(
+                  isDense: true,
+                  filled: true,
+                  fillColor: scheme.surfaceContainerHighest,
+                  hintText: 'Search nodes & agents',
+                  hintStyle: theme.textTheme.bodyMedium?.copyWith(
+                    fontSize: 13.5,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 9,
+                  ),
+                  prefixIcon: Icon(
+                    Icons.search_rounded,
+                    size: 18,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                  prefixIconConstraints: const BoxConstraints(minWidth: 34),
+                  suffixIcon: searchController.text.isEmpty
+                      ? null
+                      : IconButton(
+                          key: const ValueKey('room-search-clear'),
+                          tooltip: 'Clear search',
+                          icon: const Icon(Icons.close_rounded, size: 16),
+                          padding: EdgeInsets.zero,
+                          visualDensity: VisualDensity.compact,
+                          onPressed: onClearSearch,
+                        ),
+                  suffixIconConstraints: const BoxConstraints(minWidth: 32),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(TunnRadius.control),
+                    borderSide: BorderSide(color: scheme.outlineVariant),
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(TunnRadius.control),
+                    borderSide: BorderSide(color: scheme.outlineVariant),
+                  ),
+                ),
+              ),
             ),
-          if (tappable)
-            Icon(
-              Icons.chevron_right_rounded,
-              color: Theme.of(context).colorScheme.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(width: TunnSpace.sm),
+        Container(
+          height: 38,
+          padding: const EdgeInsets.all(2.5),
+          decoration: BoxDecoration(
+            color: scheme.surfaceContainerHighest,
+            borderRadius: BorderRadius.circular(TunnRadius.control),
+            border: Border.all(color: scheme.outlineVariant),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _FilterPill(
+                key: const ValueKey('room-filter-all'),
+                label: 'All',
+                selected: !activeOnly,
+                onTap: () => onActiveOnlyChanged(false),
+              ),
+              _FilterPill(
+                key: const ValueKey('room-filter-active'),
+                label: 'Active',
+                selected: activeOnly,
+                onTap: () => onActiveOnlyChanged(true),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _FilterPill extends StatelessWidget {
+  const _FilterPill({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+    super.key,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Semantics(
+      button: true,
+      selected: selected,
+      child: Material(
+        color: selected
+            ? scheme.primary.withValues(alpha: 0.16)
+            : Colors.transparent,
+        borderRadius: BorderRadius.circular(7),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(7),
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            child: Text(
+              label,
+              maxLines: 1,
+              softWrap: false,
+              style: theme.textTheme.labelMedium?.copyWith(
+                fontSize: 12,
+                color: selected ? scheme.primary : scheme.onSurfaceVariant,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+              ),
             ),
-        ],
+          ),
+        ),
       ),
     );
   }
 }
 
-typedef _AgentEntry = ({RoomNode node, RoomAgent agent});
+class _EmptyFilteredNodes extends StatelessWidget {
+  const _EmptyFilteredNodes({required this.onClear});
+
+  final VoidCallback onClear;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Card(
+      key: const ValueKey('room-empty-filter-card'),
+      elevation: 0,
+      color: scheme.surfaceContainerHighest,
+      child: Padding(
+        padding: const EdgeInsets.all(TunnSpace.lg),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              'No matching nodes or agents',
+              style: theme.textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: TunnSpace.sm),
+            TextButton(
+              onPressed: onClear,
+              child: const Text('Clear filter'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
 
 /// The remove background a swipe-left reveals behind an agent row.
 class _AgentCloseBackground extends StatelessWidget {
@@ -755,89 +1035,8 @@ class _AgentCloseBackground extends StatelessWidget {
     return Container(
       alignment: Alignment.centerRight,
       padding: const EdgeInsets.symmetric(horizontal: TunnSpace.xl),
-      decoration: BoxDecoration(
-        color: danger.withValues(alpha: 0.16),
-        borderRadius: BorderRadius.circular(TunnRadius.control),
-      ),
+      decoration: BoxDecoration(color: danger.withValues(alpha: 0.16)),
       child: Icon(Icons.delete_outline_rounded, color: danger),
-    );
-  }
-}
-
-int _agentStateOrder(AgentState state) => switch (state) {
-  AgentState.blocked => 0,
-  AgentState.error => 1,
-  AgentState.done => 2,
-  AgentState.working => 3,
-  AgentState.idle => 4,
-};
-
-/// All agents across all nodes (including `idle`), ordered by urgency
-/// (`blocked` -> `error` -> `done` -> `working` -> `idle`) with deterministic
-/// tie-breakers.
-List<_AgentEntry> _allAgents(RoomInfo room) {
-  final entries = <_AgentEntry>[
-    for (final node in room.nodes)
-      for (final agent in node.agents) (node: node, agent: agent),
-  ];
-  entries.sort((a, b) {
-    final byState = _agentStateOrder(
-      a.agent.state,
-    ).compareTo(_agentStateOrder(b.agent.state));
-    if (byState != 0) return byState;
-    final byNode = a.node.name.compareTo(b.node.name);
-    if (byNode != 0) return byNode;
-    final byTab = a.agent.tab.compareTo(b.agent.tab);
-    if (byTab != 0) return byTab;
-    return a.agent.since.compareTo(b.agent.since);
-  });
-  return entries;
-}
-
-/// The node card's leading well: the same machine glyph as Browser Home's
-/// node rows, with a status dot at its corner — green online, amber sleeping,
-/// gray offline.
-class _NodeStatusIndicator extends StatelessWidget {
-  const _NodeStatusIndicator({required this.status});
-
-  final NodeStatus status;
-
-  static const Color _online = Color(0xFF22C55E);
-  static const Color _sleeping = Color(0xFFF59E0B);
-
-  @override
-  Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final dotColor = switch (status) {
-      NodeStatus.online => _online,
-      NodeStatus.sleeping => _sleeping,
-      NodeStatus.offline => colorScheme.outline,
-    };
-    return SizedBox.square(
-      dimension: 36,
-      child: Stack(
-        clipBehavior: Clip.none,
-        children: [
-          TunnIconWell.icon(Icons.computer_rounded),
-          Positioned(
-            right: -3,
-            bottom: -3,
-            child: Container(
-              key: const ValueKey('node-status-dot'),
-              width: 12,
-              height: 12,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: dotColor,
-                border: Border.all(
-                  color: colorScheme.surfaceContainerHighest,
-                  width: 2,
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
     );
   }
 }
@@ -945,42 +1144,6 @@ class _EmptyNodes extends StatelessWidget {
             Text(
               'Add a computer from Members, or run `ssh tunn.sh connect | sh` '
               'on the machine you want to reach.',
-              style: theme.textTheme.bodyMedium?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
-                height: 1.35,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _EmptyAgents extends StatelessWidget {
-  const _EmptyAgents();
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Card(
-      key: const ValueKey('room-empty-agents-card'),
-      elevation: 0,
-      color: theme.colorScheme.surfaceContainerHighest,
-      child: Padding(
-        padding: const EdgeInsets.all(TunnSpace.lg),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              'No active agents',
-              style: theme.textTheme.titleSmall?.copyWith(
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-            const SizedBox(height: TunnSpace.xs),
-            Text(
-              'Agents running in your node terminals will appear here.',
               style: theme.textTheme.bodyMedium?.copyWith(
                 color: theme.colorScheme.onSurfaceVariant,
                 height: 1.35,

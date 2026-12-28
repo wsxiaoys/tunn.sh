@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
+import 'package:tunn_app/features/browser/domain/browser_storage.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
 import 'package:tunn_app/core/domain/inline_comment.dart';
 
@@ -16,10 +17,12 @@ class BrowserTab extends ChangeNotifier {
     required this.id,
     required this.driver,
     String initialUrl = '',
+    String? bookmarkUrl,
     bool commentModeEnabled = false,
     List<TerminalInlineComment> initialComments =
         const <TerminalInlineComment>[],
   }) : _address = initialUrl,
+       _bookmarkUrl = _normalizeSlot(bookmarkUrl),
        _commentModeEnabled = commentModeEnabled,
        _comments = List<TerminalInlineComment>.unmodifiable(initialComments) {
     driver.navigation.addListener(_onDriverChanged);
@@ -71,7 +74,31 @@ class BrowserTab extends ChangeNotifier {
   /// address a restored tab was seeded with. It backs the address bar before
   /// the web view reports its first navigation.
   String _address;
+  String? _bookmarkUrl;
   String _title = '';
+
+  static String? _normalizeSlot(String? url) {
+    if (url == null || url.trim().isEmpty) {
+      return null;
+    }
+    final normalized = normalizeBrowserSlotUrl(url);
+    return normalized.isEmpty ? null : normalized;
+  }
+
+  /// Normalized bookmark slot URL owned by this tab, or null for an unbound
+  /// temporary tab.
+  String? get bookmarkUrl => _bookmarkUrl;
+
+  /// Binds this tab to [url]'s normalized bookmark slot, or clears ownership
+  /// when null/empty.
+  void setBookmarkUrl(String? url) {
+    final next = _normalizeSlot(url);
+    if (_bookmarkUrl == next) {
+      return;
+    }
+    _bookmarkUrl = next;
+    notifyListeners();
+  }
 
   BrowserNavigationState? get _navigation => driver.navigation.value;
 

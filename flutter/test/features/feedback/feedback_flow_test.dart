@@ -907,7 +907,7 @@ void main() {
     // Switch to the Room tab and open its ⋮ overflow menu.
     await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
     await settleAppShell(tester, frames: 15);
-    expect(find.byKey(const ValueKey('room-header')), findsOneWidget);
+    expect(find.byKey(const ValueKey('room-appbar-title')), findsOneWidget);
 
     await tester.tap(
       find.descendant(

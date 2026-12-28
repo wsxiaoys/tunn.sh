@@ -8,13 +8,10 @@ import 'package:tunn_app/features/alerts/domain/agent_alert_event.dart';
 import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.dart';
 import 'package:tunn_app/features/push/domain/push_models.dart';
 import 'package:tunn_app/features/push/presentation/push_controller.dart';
-import 'package:tunn_app/features/room/domain/inbox.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
-
-export 'package:tunn_app/features/room/domain/room_info.dart' show RoomSection;
 
 /// Coordinates cross-tab shell navigation, pending terminal tab jumps, and
 /// alert banner / push notification tap routing.
@@ -60,10 +57,7 @@ class ShellNavigationCoordinator extends ChangeNotifier {
   final Duration _tabJumpTimeout;
 
   int _selectedTab = 0;
-  InboxFilter _inboxFilter = InboxFilter.unread;
-  RoomSection _roomSection = RoomSection.nodes;
   bool _pendingBrowserHubFocus = false;
-  bool _suppressTerminalCloseRedirect = false;
   bool _preparingTerminalSession = false;
   PushTapPayload? _pendingPushTap;
   ({
@@ -82,17 +76,10 @@ class ShellNavigationCoordinator extends ChangeNotifier {
   Timer? _pendingJumpTimer;
   bool _disposed = false;
 
-  /// Currently selected bottom-bar tab index (`0` Inbox, `1` Room).
+  /// Currently selected bottom-bar tab index (`0` Inbox, `1` Room, `2` Web).
   int get selectedTab => _selectedTab;
 
-  /// Transient Inbox filter tab (always resets to [InboxFilter.unread] on
-  /// shell navigation).
-  InboxFilter get inboxFilter => _inboxFilter;
-
-  /// Active section inside the Room tab (`Nodes`, `Agents`, or `Web`).
-  RoomSection get roomSection => _roomSection;
-
-  /// Whether the inline Room Web address bar should focus on the next frame.
+  /// Whether the Web tab address bar should focus on the next frame.
   bool get pendingBrowserHubFocus => _pendingBrowserHubFocus;
 
   /// True while synchronously preparing a terminal session for navigation, so
@@ -116,49 +103,16 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     _latencyTracker = latencyTracker;
   }
 
-  /// Updates the transient Inbox filter (`Unread` vs `All`).
-  void setInboxFilter(InboxFilter filter) {
-    if (_disposed || _inboxFilter == filter) return;
-    _inboxFilter = filter;
-    notifyListeners();
-  }
-
-  /// Resets the transient Inbox filter back to [InboxFilter.unread].
-  void resetInboxFilter() => setInboxFilter(InboxFilter.unread);
-
-  /// Updates the active section inside the Room tab (`Nodes`, `Agents`, or
-  /// `Web`).
-  void setRoomSection(RoomSection section) {
-    if (_disposed || _roomSection == section) return;
-    _roomSection = section;
-    if (section != RoomSection.web) {
-      _pendingBrowserHubFocus = false;
-    }
-    notifyListeners();
-  }
-
-  /// Resets the Room tab section back to [RoomSection.nodes].
-  void resetRoomSection() => setRoomSection(RoomSection.nodes);
-
-  /// Switches to the Room tab, resets the transient Inbox filter to
-  /// [InboxFilter.unread], and optionally selects [section]. Notifies once
-  /// when any state changed.
-  void navigateToRoom({RoomSection? section}) {
+  /// Switches to the Room tab (index 1). Notifies once when any state changed.
+  void navigateToRoom() {
     if (_disposed) return;
     var changed = false;
     if (_selectedTab != 1) {
       _selectedTab = 1;
       changed = true;
     }
-    if (_inboxFilter != InboxFilter.unread) {
-      _inboxFilter = InboxFilter.unread;
-      changed = true;
-    }
-    if (section != null && _roomSection != section) {
-      _roomSection = section;
-      if (section != RoomSection.web && _pendingBrowserHubFocus) {
-        _pendingBrowserHubFocus = false;
-      }
+    if (_pendingBrowserHubFocus) {
+      _pendingBrowserHubFocus = false;
       changed = true;
     }
     if (changed) {
@@ -166,83 +120,48 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     }
   }
 
-  /// Suppresses the automatic empty-Inbox -> Room redirect for the next
-  /// [handleTerminalClosed] call (used by explicit navigation exits such as
-  /// deep links, alert overflow, pairing switch, or disconnect).
-  void suppressTerminalCloseRedirect() {
-    if (_disposed || !_isTerminalOpen()) return;
-    _suppressTerminalCloseRedirect = true;
-  }
-
-  /// Returns whether a normal terminal pop would redirect from an empty
-  /// `Inbox (Unread)` view to the `Room` tab.
-  bool willRedirectTerminalCloseToRoom({required int inboxUnreadCount}) {
-    final room = _roomController.room;
-    return _selectedTab == 0 &&
-        _inboxFilter == InboxFilter.unread &&
-        _roomController.status != RoomStatus.needsSetup &&
-        room != null &&
-        inboxUnreadCount == 0;
-  }
-
   /// Returns the human-readable destination label (`'Inbox'` or `'Room'`) for
   /// the Terminal header back button.
-  String terminalBackDestinationLabel({required int inboxUnreadCount}) {
-    if (_selectedTab == 1 ||
-        willRedirectTerminalCloseToRoom(inboxUnreadCount: inboxUnreadCount)) {
-      return 'Room';
-    }
-    return 'Inbox';
+  String terminalBackDestinationLabel() {
+    return _selectedTab == 0 ? 'Inbox' : 'Room';
   }
 
-  /// Selects a bottom-bar tab (`0` Inbox, `1` Room).
+  /// Selects a bottom-bar tab (`0` Inbox, `1` Room, `2` Web).
   void selectTab(int index) {
     if (_disposed) return;
-    final clamped = index.clamp(0, 1);
+    final clamped = index.clamp(0, 2);
     if (_selectedTab == clamped) {
-      if (clamped == 0 && _inboxFilter != InboxFilter.unread) {
-        _inboxFilter = InboxFilter.unread;
-        notifyListeners();
-      }
       return;
     }
     _selectedTab = clamped;
-    _inboxFilter = InboxFilter.unread;
-    if (clamped == 0) {
+    if (clamped != 2) {
       _pendingBrowserHubFocus = false;
+    }
+    if (clamped == 0) {
       _alertController.dismiss();
     }
     notifyListeners();
   }
 
-  /// Clears the pending inline Room Web address-bar focus request once handled.
+  /// Clears the pending Web tab address-bar focus request once handled.
   void consumeBrowserHubFocus() {
     if (_disposed || !_pendingBrowserHubFocus) return;
     _pendingBrowserHubFocus = false;
     notifyListeners();
   }
 
-  /// Pops to the root shell on the Room tab's `Web` section, optionally
-  /// requesting the inline Web address bar to focus on the next frame.
+  /// Pops to the root shell on Tab 2 (`Web`), optionally requesting the Web
+  /// address bar to focus on the next frame.
   void exitBrowserToHub({bool focusAddress = false}) {
     if (_disposed) return;
     _speculativePushTarget = null;
-    suppressTerminalCloseRedirect();
     var changed = false;
-    if (_selectedTab != 1) {
-      _selectedTab = 1;
-      changed = true;
-    }
-    if (_roomSection != RoomSection.web) {
-      _roomSection = RoomSection.web;
+    if (_selectedTab != 2) {
+      _selectedTab = 2;
       changed = true;
     }
     if (focusAddress && !_pendingBrowserHubFocus) {
       _pendingBrowserHubFocus = true;
-      changed = true;
-    }
-    if (_inboxFilter != InboxFilter.unread) {
-      _inboxFilter = InboxFilter.unread;
       changed = true;
     }
     if (changed) {
@@ -251,19 +170,14 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     _popToRoot();
   }
 
-  /// Pops any pushed routes and selects the Inbox tab.
+  /// Pops any pushed routes and selects the Inbox tab (index 0).
   void navigateToInboxTab() {
     if (_disposed) return;
     _speculativePushTarget = null;
-    suppressTerminalCloseRedirect();
     _popToRoot();
     var changed = false;
     if (_selectedTab != 0) {
       _selectedTab = 0;
-      changed = true;
-    }
-    if (_inboxFilter != InboxFilter.unread) {
-      _inboxFilter = InboxFilter.unread;
       changed = true;
     }
     if (_pendingBrowserHubFocus) {
@@ -439,7 +353,6 @@ class ShellNavigationCoordinator extends ChangeNotifier {
           break;
         }
       }
-      suppressTerminalCloseRedirect();
       _popToRoot();
       return;
     }
@@ -586,7 +499,6 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     String? previewTimestamp,
     AgentState? previewAlertState,
   }) {
-    _suppressTerminalCloseRedirect = false;
     final session = _workspaceController.open(
       _roomController.hostFor(node),
       snapshotAgents: node.agents,
@@ -766,14 +678,7 @@ class ShellNavigationCoordinator extends ChangeNotifier {
 
   /// Cleans up pending tab-jump and switching state after the terminal route
   /// is popped.
-  ///
-  /// When [inboxUnreadCount] is provided and the close was a normal pop (not
-  /// triggered by an explicit navigation exit), an empty `Inbox (Unread)` view
-  /// redirects to `Room` (`RoomSection.agents` if any agents exist, otherwise
-  /// `RoomSection.nodes`).
-  void handleTerminalClosed({int? inboxUnreadCount}) {
-    final suppressed = _suppressTerminalCloseRedirect;
-    _suppressTerminalCloseRedirect = false;
+  void handleTerminalClosed() {
     _speculativePushTarget = null;
     cancelPendingTabJump(clearExpectedBlocked: true, clearTabSwitch: true);
     for (final session in List<TerminalSessionController>.of(
@@ -781,16 +686,6 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     )) {
       session.clearExpectedBlockedTab();
       session.cancelTabSwitch();
-    }
-    if (_disposed || suppressed || inboxUnreadCount == null) {
-      return;
-    }
-    if (willRedirectTerminalCloseToRoom(inboxUnreadCount: inboxUnreadCount)) {
-      final room = _roomController.room!;
-      final hasAgents = room.nodes.any((node) => node.agents.isNotEmpty);
-      navigateToRoom(
-        section: hasAgents ? RoomSection.agents : RoomSection.nodes,
-      );
     }
   }
 

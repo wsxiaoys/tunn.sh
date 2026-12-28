@@ -3,9 +3,6 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 
-/// The active section within the Room tab (`Nodes`, `Agents`, or `Web`).
-enum RoomSection { nodes, agents, web }
-
 /// The tunn.sh room as `ssh tunn.sh info --json` reports it.
 ///
 /// The relay prints exactly one JSON object on stdout:

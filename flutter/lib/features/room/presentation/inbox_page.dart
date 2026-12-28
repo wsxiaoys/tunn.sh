@@ -19,9 +19,11 @@ import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 export 'package:tunn_app/features/room/presentation/inbox_page_params.dart';
 
-/// Persistent agent reminder inbox across all nodes in the room with
-/// `Unread` and `All` filters.
-class InboxPage extends StatefulWidget {
+/// Single-stream agent reminder inbox across all nodes in the room:
+/// 1. `Needs Action` pinned at the top for live `blocked` / `error` items.
+/// 2. `Recent` chronological activity feed below so resolved/read entries stay
+///    scannable instead of vanishing into a blank screen.
+class InboxPage extends StatelessWidget {
   const InboxPage({
     required this.controller,
     required this.hasOpenWork,
@@ -42,38 +44,14 @@ class InboxPage extends StatefulWidget {
   final InboxPageOptions options;
 
   @override
-  State<InboxPage> createState() => _InboxPageState();
-}
-
-class _InboxPageState extends State<InboxPage> {
-  late InboxFilter _filter;
-
-  InboxFilter get _effectiveFilter => widget.options.filter ?? _filter;
-
-  @override
-  void initState() {
-    super.initState();
-    _filter = widget.options.filter ?? widget.options.initialFilter;
-  }
-
-  @override
-  void didUpdateWidget(covariant InboxPage oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.options.filter == null && oldWidget.options.filter != null) {
-      _filter = oldWidget.options.filter!;
-    }
-  }
-
-  @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: widget.controller,
+      listenable: controller,
       builder: (context, _) {
-        final room = widget.controller.room;
+        final room = controller.room;
         final projection = room == null
             ? null
-            : (widget.options.projectRoom?.call(room) ??
-                  projectInbox(room, widget.entries));
+            : (options.projectRoom?.call(room) ?? projectInbox(room, entries));
         final showMarkAllRead =
             projection != null && projection.hasMarkableUnreadItems;
 
@@ -86,23 +64,23 @@ class _InboxPageState extends State<InboxPage> {
                   key: const ValueKey('inbox-mark-all-read'),
                   icon: const Icon(Icons.done_all_rounded),
                   tooltip: 'Mark all read',
-                  onPressed: widget.actions.onMarkAllRead,
+                  onPressed: actions.onMarkAllRead,
                 ),
               ...buildRoomAppBarActions(
                 context: context,
-                controller: widget.controller,
-                hasOpenWork: widget.hasOpenWork,
-                onOpenAppearance: widget.actions.onOpenAppearance,
-                onOpenNetwork: widget.actions.onOpenNetwork,
-                networkSubtitle: widget.actions.networkSubtitle,
-                onSendFeedback: widget.actions.onSendFeedback,
-                onDisconnect: widget.actions.onDisconnect,
+                controller: controller,
+                hasOpenWork: hasOpenWork,
+                onOpenAppearance: actions.onOpenAppearance,
+                onOpenNetwork: actions.onOpenNetwork,
+                networkSubtitle: actions.networkSubtitle,
+                onSendFeedback: actions.onSendFeedback,
+                onDisconnect: actions.onDisconnect,
                 bodyOwnsInitialLoading: true,
               ),
             ],
           ),
           body: TunnBackdrop(
-            palette: widget.palette,
+            palette: palette,
             child: SafeArea(
               child: _buildBody(context, room: room, projection: projection),
             ),
@@ -118,15 +96,14 @@ class _InboxPageState extends State<InboxPage> {
     required InboxProjection? projection,
   }) {
     if (room == null || projection == null) {
-      if (widget.controller.status == RoomStatus.error) {
+      if (controller.status == RoomStatus.error) {
         return _InboxErrorState(
-          message:
-              widget.controller.errorMessage ?? 'Could not load the room.',
-          isHostKeyMismatch: widget.controller.isHostKeyMismatch,
-          onRetry: widget.controller.refresh,
-          onReenroll: widget.actions.onDisconnect,
+          message: controller.errorMessage ?? 'Could not load the room.',
+          isHostKeyMismatch: controller.isHostKeyMismatch,
+          onRetry: controller.refresh,
+          onReenroll: actions.onDisconnect,
           onResetHostKey: () => unawaited(
-            confirmResetRelayHostKey(context, widget.controller),
+            confirmResetRelayHostKey(context, controller),
           ),
         );
       }
@@ -137,43 +114,18 @@ class _InboxPageState extends State<InboxPage> {
     }
 
     final colorScheme = Theme.of(context).colorScheme;
-    final visibleItems = projection.itemsFor(_effectiveFilter);
-    final now = widget.options.clock();
-    final deniedHint = widget.pushHint.show
+    final now = options.clock();
+    final deniedHint = pushHint.show
         ? _PushDeniedHintBanner(
-            onOpenSettings: widget.pushHint.onOpenSettings,
-            onDismiss: widget.pushHint.onDismiss,
+            onOpenSettings: pushHint.onOpenSettings,
+            onDismiss: pushHint.onDismiss,
           )
         : null;
 
-    final header = Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        _InboxFilterBar(
-          selected: _effectiveFilter,
-          unreadCount: projection.unreadCount,
-          onSelected: (next) {
-            if (_effectiveFilter != next) {
-              if (widget.options.onFilterChanged != null) {
-                widget.options.onFilterChanged!(next);
-              } else {
-                setState(() => _filter = next);
-              }
-            }
-          },
-        ),
-        if (deniedHint != null) ...[
-          const SizedBox(height: TunnSpace.sm),
-          deniedHint,
-        ],
-      ],
-    );
-
-    if (visibleItems.isEmpty) {
+    if (projection.isEmpty) {
       return RefreshIndicator(
         color: colorScheme.primary,
-        onRefresh: widget.controller.pullRefresh,
+        onRefresh: controller.pullRefresh,
         child: LayoutBuilder(
           builder: (context, constraints) => SingleChildScrollView(
             physics: const AlwaysScrollableScrollPhysics(),
@@ -182,22 +134,24 @@ class _InboxPageState extends State<InboxPage> {
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(
-                      TunnSpace.lg,
-                      TunnSpace.md,
-                      TunnSpace.lg,
-                      0,
-                    ),
-                    child: header,
-                  ),
+                  if (deniedHint != null)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(
+                        TunnSpace.lg,
+                        TunnSpace.md,
+                        TunnSpace.lg,
+                        0,
+                      ),
+                      child: deniedHint,
+                    )
+                  else
+                    const SizedBox.shrink(),
                   _InboxEmptyState(
-                    filter: _effectiveFilter,
                     workingCount: projection.workingCount,
                     idleCount: projection.idleCount,
-                    onOpenRoomTab: widget.actions.onOpenRoomTab,
+                    onOpenRoomTab: actions.onOpenRoomTab,
                   ),
-                  if (widget.controller.errorMessage != null)
+                  if (controller.errorMessage != null)
                     Padding(
                       padding: const EdgeInsets.fromLTRB(
                         TunnSpace.lg,
@@ -209,18 +163,15 @@ class _InboxPageState extends State<InboxPage> {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Text(
-                            widget.controller.errorMessage!,
+                            controller.errorMessage!,
                             textAlign: TextAlign.center,
                             style: TextStyle(color: colorScheme.error),
                           ),
-                          if (widget.controller.isHostKeyMismatch) ...[
+                          if (controller.isHostKeyMismatch) ...[
                             const SizedBox(height: TunnSpace.sm),
                             RelayHostKeyMismatchNotice(
                               onResetHostKey: () => unawaited(
-                                confirmResetRelayHostKey(
-                                  context,
-                                  widget.controller,
-                                ),
+                                confirmResetRelayHostKey(context, controller),
                               ),
                             ),
                           ],
@@ -237,9 +188,12 @@ class _InboxPageState extends State<InboxPage> {
       );
     }
 
+    final needsAction = projection.needsActionItems;
+    final recent = projection.recentItems;
+
     return RefreshIndicator(
       color: colorScheme.primary,
-      onRefresh: widget.controller.pullRefresh,
+      onRefresh: controller.pullRefresh,
       child: ListView(
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(
@@ -249,31 +203,62 @@ class _InboxPageState extends State<InboxPage> {
           TunnSpace.xxl,
         ),
         children: [
-          header,
-          const SizedBox(height: TunnSpace.md),
-          for (final item in visibleItems) ...[
-            _InboxEntryRow(
-              item: item,
-              filter: _effectiveFilter,
-              palette: widget.palette,
-              now: now,
-              onTap: () => widget.actions.onOpenItem(item),
-              onMarkRead: () => widget.actions.onMarkRead(item),
-              onMarkUnread: () => widget.actions.onMarkUnread(item),
-            ),
-            const SizedBox(height: 8),
+          if (deniedHint != null) ...[
+            deniedHint,
+            const SizedBox(height: TunnSpace.md),
           ],
-          if (widget.controller.errorMessage != null) ...[
+          if (needsAction.isNotEmpty) ...[
+            TunnSectionHeader(
+              key: const ValueKey('inbox-section-needs-action'),
+              label: TunnSectionLabel(
+                'Needs action · ${needsAction.length}',
+              ),
+            ),
+            const SizedBox(height: TunnSpace.sm),
+            for (final item in needsAction) ...[
+              _InboxEntryRow(
+                item: item,
+                isNeedsActionSection: true,
+                palette: palette,
+                now: now,
+                onTap: () => actions.onOpenItem(item),
+                onMarkRead: () => actions.onMarkRead(item),
+                onMarkUnread: () => actions.onMarkUnread(item),
+              ),
+              const SizedBox(height: 8),
+            ],
+            if (recent.isNotEmpty) const SizedBox(height: TunnSpace.md),
+          ],
+          if (recent.isNotEmpty) ...[
+            const TunnSectionHeader(
+              key: ValueKey('inbox-section-recent'),
+              label: TunnSectionLabel('Recent'),
+            ),
+            const SizedBox(height: TunnSpace.sm),
+            for (final item in recent) ...[
+              _InboxEntryRow(
+                item: item,
+                isNeedsActionSection: false,
+                palette: palette,
+                now: now,
+                onTap: () => actions.onOpenItem(item),
+                onMarkRead: () => actions.onMarkRead(item),
+                onMarkUnread: () => actions.onMarkUnread(item),
+              ),
+              const SizedBox(height: 8),
+            ],
+          ],
+          if (controller.errorMessage != null) ...[
             const SizedBox(height: 12),
             Text(
-              widget.controller.errorMessage!,
+              controller.errorMessage!,
               style: TextStyle(color: colorScheme.error),
             ),
-            if (widget.controller.isHostKeyMismatch) ...[
+            if (controller.isHostKeyMismatch) ...[
               const SizedBox(height: TunnSpace.sm),
               RelayHostKeyMismatchNotice(
                 onResetHostKey: () => unawaited(
-                  confirmResetRelayHostKey(context, widget.controller),
+                  confirmResetRelayHostKey(context, controller),
                 ),
               ),
             ],
@@ -284,98 +269,10 @@ class _InboxPageState extends State<InboxPage> {
   }
 }
 
-class _InboxFilterBar extends StatelessWidget {
-  const _InboxFilterBar({
-    required this.selected,
-    required this.unreadCount,
-    required this.onSelected,
-  });
-
-  final InboxFilter selected;
-  final int unreadCount;
-  final ValueChanged<InboxFilter> onSelected;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final unreadLabel = unreadCount > 0 ? 'Unread ($unreadCount)' : 'Unread';
-    return Container(
-      key: const ValueKey('inbox-filter-bar'),
-      padding: const EdgeInsets.all(3),
-      decoration: BoxDecoration(
-        color: scheme.surfaceContainerHigh,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(
-          color: scheme.outlineVariant.withValues(alpha: 0.5),
-          width: 0.5,
-        ),
-      ),
-      child: Row(
-        children: [
-          _buildSegment(
-            context: context,
-            filter: InboxFilter.unread,
-            label: unreadLabel,
-            segmentKey: const ValueKey('inbox-filter-unread'),
-          ),
-          _buildSegment(
-            context: context,
-            filter: InboxFilter.all,
-            label: 'All',
-            segmentKey: const ValueKey('inbox-filter-all'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildSegment({
-    required BuildContext context,
-    required InboxFilter filter,
-    required String label,
-    required Key segmentKey,
-  }) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final isSelected = selected == filter;
-    return Expanded(
-      child: Semantics(
-        button: true,
-        selected: isSelected,
-        child: Material(
-          color: isSelected ? scheme.surfaceContainerHighest : Colors.transparent,
-          borderRadius: BorderRadius.circular(7),
-          child: InkWell(
-            key: segmentKey,
-            borderRadius: BorderRadius.circular(7),
-            onTap: () => onSelected(filter),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
-              child: Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: theme.textTheme.labelMedium?.copyWith(
-                  color: isSelected
-                      ? scheme.onSurface
-                      : scheme.onSurfaceVariant,
-                  fontWeight: isSelected ? FontWeight.w600 : FontWeight.w500,
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 class _InboxEntryRow extends StatelessWidget {
   const _InboxEntryRow({
     required this.item,
-    required this.filter,
+    required this.isNeedsActionSection,
     required this.palette,
     required this.now,
     required this.onTap,
@@ -384,7 +281,7 @@ class _InboxEntryRow extends StatelessWidget {
   });
 
   final InboxProjectionItem item;
-  final InboxFilter filter;
+  final bool isNeedsActionSection;
   final AppPalette palette;
   final DateTime now;
   final VoidCallback onTap;
@@ -399,7 +296,7 @@ class _InboxEntryRow extends StatelessWidget {
     final needsAttention = item.needsAttention;
     final isUnread = entry.status == InboxItemStatus.unread;
     final isLive = item.isLiveAlert;
-    final isLiveHighlight = isLive && needsAttention;
+    final isHighEmphasis = isNeedsActionSection || needsAttention;
     final agent = isLive && item.liveAgent != null
         ? item.liveAgent!
         : entry.toSnapshotAgent();
@@ -410,22 +307,22 @@ class _InboxEntryRow extends StatelessWidget {
       theme.brightness,
     );
     final isLiveUrgent =
-        isLiveHighlight &&
+        isLive &&
         (entry.alertState == AgentState.blocked ||
             entry.alertState == AgentState.error);
-    final isLiveDone = isLiveHighlight && entry.alertState == AgentState.done;
+    final isLiveDone = isLive && needsAttention && entry.alertState == AgentState.done;
     final Color? iconWellTint = isLiveUrgent ? alertColor : null;
     final Color iconColor;
     final Color leadingDotColor;
     if (isLiveUrgent && alertColor != null) {
       iconColor = alertColor;
       leadingDotColor = alertColor;
-    } else if (isLiveDone) {
-      iconColor = scheme.onSurface.withValues(alpha: 0.65);
-      leadingDotColor = scheme.onSurface.withValues(alpha: 0.48);
+    } else if (isLiveDone || isUnread) {
+      iconColor = scheme.onSurface.withValues(alpha: 0.72);
+      leadingDotColor = scheme.onSurface.withValues(alpha: 0.52);
     } else {
-      iconColor = scheme.onSurface.withValues(alpha: 0.48);
-      leadingDotColor = scheme.onSurface.withValues(alpha: 0.34);
+      iconColor = scheme.onSurface.withValues(alpha: 0.45);
+      leadingDotColor = scheme.onSurface.withValues(alpha: 0.32);
     }
 
     final display = resolveAgentRowDisplay(
@@ -453,7 +350,7 @@ class _InboxEntryRow extends StatelessWidget {
 
     final baseTitleStyle = TunnListRow.titleStyleOf(context);
     final TextStyle? titleStyle;
-    if (!needsAttention) {
+    if (!isHighEmphasis) {
       titleStyle = baseTitleStyle?.copyWith(
         color: scheme.onSurface.withValues(alpha: 0.72),
         fontWeight: FontWeight.w500,
@@ -501,7 +398,7 @@ class _InboxEntryRow extends StatelessWidget {
           : AgentStatusDot(
               color: leadingDotColor,
               size: 10,
-              outlined: !isLiveHighlight,
+              outlined: !isHighEmphasis,
             ),
     );
 
@@ -570,7 +467,7 @@ class _InboxEntryRow extends StatelessWidget {
                             entry.alertState == AgentState.blocked &&
                             alertColor != null
                         ? alertColor
-                        : (needsAttention
+                        : (isHighEmphasis
                               ? scheme.onSurfaceVariant
                               : scheme.onSurfaceVariant.withValues(
                                   alpha: 0.72,
@@ -605,19 +502,28 @@ class _InboxEntryRow extends StatelessWidget {
               _InboxSnippetShelf(
                 entryId: entry.id,
                 snippet: trimmedSnippet,
-                isLive: isLiveHighlight,
+                isLive: isLiveUrgent,
                 alertColor: alertColor,
                 palette: palette,
               ),
             ],
           );
 
+    final cardColor = isHighEmphasis
+        ? scheme.surfaceContainerHighest
+        : scheme.surfaceContainer;
+    final cardBorderColor = isNeedsActionSection && alertColor != null
+        ? alertColor.withValues(alpha: 0.42)
+        : scheme.outlineVariant;
+
     final card = Card(
       key: ValueKey('inbox-item:${entry.nodeName}:${entry.tab}'),
       elevation: 0,
-      color: needsAttention
-          ? scheme.surfaceContainerHighest
-          : scheme.surfaceContainerHigh,
+      color: cardColor,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(TunnRadius.control),
+        side: BorderSide(color: cardBorderColor),
+      ),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: onTap,
@@ -639,12 +545,12 @@ class _InboxEntryRow extends StatelessWidget {
     final direction = item.canMarkRead
         ? DismissDirection.endToStart
         : DismissDirection.none;
-    final swipeIcon = filter == InboxFilter.unread || isUnread
+    final swipeIcon = isUnread
         ? Icons.mark_email_read_outlined
         : Icons.mark_email_unread_outlined;
 
     return Dismissible(
-      key: ValueKey('inbox-dismiss:${filter.name}:${entry.id}'),
+      key: ValueKey('inbox-dismiss:${entry.id}'),
       direction: direction,
       background: const SizedBox.shrink(),
       secondaryBackground: Container(
@@ -660,23 +566,14 @@ class _InboxEntryRow extends StatelessWidget {
         if (!item.canMarkRead || dir != DismissDirection.endToStart) {
           return false;
         }
-        if (filter == InboxFilter.unread) {
-          return true;
-        }
         if (isUnread) {
           onMarkRead();
         } else {
           onMarkUnread();
         }
-        // Row stays in the All list; return false so Dismissible snaps back
-        // cleanly instead of asserting.
+        // Row stays visible in the single-stream feed; return false so
+        // Dismissible snaps back cleanly instead of removing the widget.
         return false;
-      },
-      onDismissed: (dir) {
-        if (dir == DismissDirection.endToStart &&
-            filter == InboxFilter.unread) {
-          onMarkRead();
-        }
       },
       child: card,
     );
@@ -760,23 +657,21 @@ class _InboxSnippetShelf extends StatelessWidget {
 
 class _InboxEmptyState extends StatelessWidget {
   const _InboxEmptyState({
-    required this.filter,
     required this.workingCount,
     required this.idleCount,
     required this.onOpenRoomTab,
   });
 
-  final InboxFilter filter;
   final int workingCount;
   final int idleCount;
   final VoidCallback onOpenRoomTab;
 
-  String? _roomHint() {
+  String _roomHint() {
     final parts = <String>[
       if (workingCount > 0) '$workingCount working',
       if (idleCount > 0) '$idleCount idle',
     ];
-    if (parts.isEmpty) return null;
+    if (parts.isEmpty) return 'Open Room →';
     return '${parts.join(', ')} in Room →';
   }
 
@@ -784,19 +679,6 @@ class _InboxEmptyState extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final hint = _roomHint();
-    final (icon, title, subtitle) = switch (filter) {
-      InboxFilter.unread => (
-        Icons.check_circle_outline_rounded,
-        'All caught up',
-        'Nothing needs attention',
-      ),
-      InboxFilter.all => (
-        Icons.inbox_outlined,
-        'No reminders yet',
-        'Completed, blocked, and error alerts appear here for 7 days',
-      ),
-    };
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(TunnSpace.xl),
@@ -804,46 +686,38 @@ class _InboxEmptyState extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           children: [
             Icon(
-              icon,
+              Icons.inbox_outlined,
               size: 44,
               color: scheme.onSurfaceVariant.withValues(alpha: 0.7),
             ),
             const SizedBox(height: TunnSpace.md),
             Text(
-              title,
+              'No reminders yet',
               style: theme.textTheme.titleMedium?.copyWith(
                 fontWeight: FontWeight.w700,
               ),
             ),
             const SizedBox(height: TunnSpace.xs),
             Text(
-              subtitle,
+              'Blocked, error, and completed agent alerts appear here',
               textAlign: TextAlign.center,
               style: theme.textTheme.bodyMedium?.copyWith(
                 color: scheme.onSurfaceVariant,
               ),
             ),
-            if (hint != null) ...[
-              const SizedBox(height: TunnSpace.lg),
-              InkWell(
-                key: const ValueKey('inbox-zero-room-hint'),
-                onTap: onOpenRoomTab,
-                borderRadius: BorderRadius.circular(TunnRadius.well),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: TunnSpace.md,
-                    vertical: TunnSpace.sm,
-                  ),
-                  child: Text(
-                    hint,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: scheme.onSurfaceVariant,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
+            const SizedBox(height: TunnSpace.lg),
+            OutlinedButton(
+              key: const ValueKey('inbox-zero-room-hint'),
+              onPressed: onOpenRoomTab,
+              style: OutlinedButton.styleFrom(
+                minimumSize: const Size(0, 40),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: TunnSpace.lg,
+                  vertical: TunnSpace.sm,
                 ),
               ),
-            ],
+              child: Text(_roomHint()),
+            ),
           ],
         ),
       ),

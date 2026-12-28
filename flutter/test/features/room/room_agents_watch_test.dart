@@ -147,7 +147,6 @@ void main() {
         ),
       );
       await settle(tester);
-      await tester.tap(find.text('Agents'));
       await tester.pump();
       expect(find.text('claude-build'), findsOneWidget);
 
@@ -267,7 +266,6 @@ void main() {
       await tester.runAsync(pumpEventQueue);
       await tester.pump();
       await tester.pump();
-      await tester.tap(find.text('Agents'));
       await tester.pump();
       expect(find.text('claude-fix'), findsOneWidget);
 
@@ -336,7 +334,6 @@ void main() {
         terminalRepository: FakeTerminalRepository.immediate(fakeSession),
       );
 
-      await tester.tap(find.text('Agents'));
       await tester.pump();
       await tester.tap(
         find.byKey(const ValueKey('room-agent-row:laptop:pane-2')),
@@ -402,7 +399,6 @@ void main() {
         terminalRepository: FakeTerminalRepository.immediate(fakeSession),
       );
 
-      await tester.tap(find.text('Agents'));
       await tester.pump();
       await tester.tap(
         find.byKey(const ValueKey('room-agent-row:laptop:pane-2')),
@@ -479,7 +475,6 @@ void main() {
       expect(find.byType(TerminalPage), findsNothing);
 
       // Tap the agent row: reuses the existing session and selects pane-2.
-      await tester.tap(find.text('Agents'));
       await tester.pump();
       await tester.tap(
         find.byKey(const ValueKey('room-agent-row:laptop:pane-2')),
@@ -525,7 +520,6 @@ void main() {
       );
 
       // Tap agent row while pane-2 is not yet reported by the session.
-      await tester.tap(find.text('Agents'));
       await tester.pump();
       await tester.tap(
         find.byKey(const ValueKey('room-agent-row:laptop:pane-2')),
@@ -592,7 +586,6 @@ void main() {
         roomWatch: _FakeRoomWatchSource(),
       );
 
-      await tester.tap(find.text('Agents'));
       await tester.pump();
       await tester.tap(
         find.byKey(const ValueKey('room-agent-row:laptop:pane-2')),

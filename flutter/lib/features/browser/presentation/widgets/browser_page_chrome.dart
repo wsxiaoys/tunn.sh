@@ -183,10 +183,11 @@ class BrowserPageAppBar extends StatelessWidget {
                     ),
                     onPressed: workspace.tabState.hasPage && url.isNotEmpty
                         ? () => unawaited(
-                            workspace.libraryState.toggleBookmark(
+                            workspace.toggleBookmark(
                               url: url,
                               title: workspace.title,
                               iconDataUrl: workspace.activeTab?.favicon,
+                              tab: workspace.activeTab,
                             ),
                           )
                         : null,

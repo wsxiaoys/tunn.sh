@@ -13,8 +13,7 @@ extension _AppShellInbox on _AppShellState {
         onMarkUnread: _inboxCoordinator.markUnread,
         onMarkAllRead: _inboxCoordinator.markAllRead,
         onOpenItem: _onOpenInboxItem,
-        onOpenRoomTab: () =>
-            _navigationCoordinator.navigateToRoom(section: RoomSection.agents),
+        onOpenRoomTab: _navigationCoordinator.navigateToRoom,
         onOpenAppearance: _openAppearance,
         onOpenNetwork: () => unawaited(_openNetwork()),
         networkSubtitle: formatNetworkSummary(
@@ -33,8 +32,6 @@ extension _AppShellInbox on _AppShellState {
       ),
       options: InboxPageOptions(
         clock: widget.deps.clock,
-        filter: _navigationCoordinator.inboxFilter,
-        onFilterChanged: _navigationCoordinator.setInboxFilter,
         projectRoom: _inboxCoordinator.project,
       ),
     );

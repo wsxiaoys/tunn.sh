@@ -1245,4 +1245,69 @@ void main() {
       expect(sleepingItem.hashCode, equals(sleepingItemCopy.hashCode));
     });
   });
+
+  test('projectInbox partitions live blocked/error into needsActionItems and remaining into recentItems newest-first', () {
+    final now = DateTime.utc(2026, 12, 28, 12, 0);
+    const room = RoomInfo(
+      room: 'calm-otter-42',
+      self: 'dev',
+      nodes: [
+        RoomNode(
+          name: 'workstation-a',
+          status: NodeStatus.online,
+          agents: [
+            RoomAgent(
+              tab: 't-blk',
+              title: 'Approve push',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+                since: '2026-12-28T11:55:00Z',
+              ),
+              since: '2026-12-28T11:55:00Z',
+            ),
+            RoomAgent(
+              tab: 't-err',
+              title: 'Build failed',
+              status: AgentStatus(
+                state: AgentState.error,
+                since: '2026-12-28T11:56:00Z',
+              ),
+              since: '2026-12-28T11:56:00Z',
+            ),
+            RoomAgent(
+              tab: 't-done',
+              title: 'Tests green',
+              status: AgentStatus(
+                state: AgentState.done,
+                since: '2026-12-28T11:57:00Z',
+              ),
+              since: '2026-12-28T11:57:00Z',
+            ),
+          ],
+        ),
+      ],
+    );
+    final entries = [
+      ...reconcileInboxWithRoom(const [], room, now: now),
+      InboxEntry(
+        id: 'workstation-a:t-old:done:2026-12-28T11:00:00Z',
+        nodeName: 'workstation-a',
+        tab: 't-old',
+        alertState: AgentState.done,
+        title: 'Earlier completion',
+        since: '2026-12-28T11:00:00Z',
+        receivedAt: DateTime.utc(2026, 12, 28, 11, 0),
+        status: InboxItemStatus.read,
+        readAt: DateTime.utc(2026, 12, 28, 11, 5),
+        resolvedAt: DateTime.utc(2026, 12, 28, 11, 5),
+      ),
+    ];
+
+    final projection = projectInbox(room, entries);
+    expect(projection.needsActionItems.map((e) => e.entry.tab), ['t-blk', 't-err']);
+    expect(projection.recentItems.map((e) => e.entry.tab), ['t-done', 't-old']);
+    expect(projection.badgeCount, 3);
+    expect(projection.isEmpty, isFalse);
+  });
 }

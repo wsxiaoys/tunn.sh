@@ -584,8 +584,6 @@ void main() {
         // Switch from Inbox to Room tab.
         await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
         await settle(tester);
-        await tester.tap(find.text('Agents'));
-        await settle(tester);
 
         // Open tab1 first.
         await tester.tap(
@@ -628,7 +626,13 @@ void main() {
           findsOneWidget,
         );
         expect(find.text('Switching to worker-job…'), findsOneWidget);
-        expect(find.text('tab1-dir'), findsNothing);
+        expect(
+          find.descendant(
+            of: find.byType(TerminalPage),
+            matching: find.text('tab1-dir'),
+          ),
+          findsNothing,
+        );
 
         // Complete selectTab with tab2's TermState: scrim stays until tab2's
         // redraw chunk arrives on stdout.

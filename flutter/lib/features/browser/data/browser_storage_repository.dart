@@ -86,22 +86,31 @@ class BrowserStorageRepository implements BrowserStorage {
     if (decoded == null) {
       return BrowserTabSession.empty;
     }
-    final urls = _cleanUrls(decoded['urls']);
+    final (urls, bookmarkUrls) = _cleanUrlsAndBookmarks(
+      decoded['urls'],
+      decoded['bookmarkUrls'],
+    );
     final index = decoded['activeIndex'];
     return BrowserTabSession(
       urls: urls,
       activeIndex: _clampIndex(index is int ? index : 0, urls.length),
+      bookmarkUrls: bookmarkUrls,
     );
   }
 
   @override
   Future<void> saveTabSession(BrowserTabSession session) {
-    final urls = _cleanUrls(session.urls);
+    final (urls, bookmarkUrls) = _cleanUrlsAndBookmarks(
+      session.urls,
+      session.bookmarkUrls,
+    );
+    final hasAnyBookmark = bookmarkUrls.any((entry) => entry != null);
     return _storage.write(
       tabsKey,
       jsonEncode(<String, Object?>{
         'urls': urls,
         'activeIndex': _clampIndex(session.activeIndex, urls.length),
+        if (hasAnyBookmark) 'bookmarkUrls': bookmarkUrls,
       }),
     );
   }
@@ -210,21 +219,38 @@ class BrowserStorageRepository implements BrowserStorage {
     return '$host:$port';
   }
 
-  /// The non-blank string URLs in [raw], capped at [maxPersistedTabs].
-  List<String> _cleanUrls(Object? raw) {
+  /// The non-blank string URLs in [rawUrls] paired with optional normalized
+  /// bookmark slot keys from [rawBookmarks], capped at [maxPersistedTabs].
+  (List<String>, List<String?>) _cleanUrlsAndBookmarks(
+    Object? rawUrls,
+    Object? rawBookmarks,
+  ) {
     final urls = <String>[];
-    if (raw is List) {
-      for (final entry in raw) {
+    final bookmarks = <String?>[];
+    final rawBookmarkList = rawBookmarks is List ? rawBookmarks : null;
+    if (rawUrls is List) {
+      for (var i = 0; i < rawUrls.length; i++) {
+        final entry = rawUrls[i];
         if (entry is! String || entry.trim().isEmpty) {
           continue;
         }
         urls.add(entry);
+        final rawSlot =
+            rawBookmarkList != null && i < rawBookmarkList.length
+            ? rawBookmarkList[i]
+            : null;
+        final normalizedSlot =
+            rawSlot is String && rawSlot.trim().isNotEmpty
+            ? normalizeBrowserSlotUrl(rawSlot)
+            : null;
+        bookmarks.add(normalizedSlot);
         if (urls.length == maxPersistedTabs) {
           break;
         }
       }
     }
-    return urls;
+    final hasAny = bookmarks.any((slot) => slot != null);
+    return (urls, hasAny ? bookmarks : const <String?>[]);
   }
 
   /// [index] clamped into `0..length - 1`, or 0 when there are no entries.

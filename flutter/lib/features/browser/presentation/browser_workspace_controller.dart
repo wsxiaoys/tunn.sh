@@ -286,11 +286,32 @@ class BrowserWorkspaceController extends ChangeNotifier {
     );
   }
 
-  /// Opens [bookmark] in the active tab (or a new tab when [inNewTab] is true),
-  /// applies its [BrowserBookmark.standalone] flag, and remembers the URL.
+  /// Returns the live tab currently bound to [bookmark]'s slot in the root
+  /// Web scope, or null when unopened or inside a floating TUI scope.
+  BrowserTab? liveTabForBookmark(BrowserBookmark bookmark) {
+    if (tabState case final BrowserTabState root) {
+      final resolved = normalizeBrowserUrl(
+        bookmark.url,
+        knownNodes: libraryState.knownNodeNames,
+      );
+      return root.findTabForBookmark(resolved);
+    }
+    return null;
+  }
+
+  /// Opens [bookmark] using Bookmark Slot Ownership in the root Web scope:
+  /// - When [forceUnbound] is false (default), switches to an existing live
+  ///   tab bound to this bookmark's normalized slot URL even if it has navigated
+  ///   to a sub-path (preserving live state without opening a duplicate). If no
+  ///   live slot exists, creates a new tab bound to this bookmark's slot,
+  ///   applies `standalone`, and navigates to [bookmark.url].
+  /// - When [forceUnbound] is true (e.g. `Open in new tab`), opens a fresh
+  ///   unbound temporary copy (`bookmarkUrl == null`).
+  /// - Isolated TUI floating scopes remain unaffected (no slot binding).
   Future<void> openBookmark(
     BrowserBookmark bookmark, {
     bool inNewTab = false,
+    bool forceUnbound = false,
   }) async {
     final resolved = normalizeBrowserUrl(
       bookmark.url,
@@ -299,15 +320,191 @@ class BrowserWorkspaceController extends ChangeNotifier {
     if (resolved.isEmpty) {
       return;
     }
+    if (tabState case final BrowserTabState root) {
+      if (!forceUnbound) {
+        final slotKey = normalizeBrowserSlotUrl(resolved);
+        final existing = root.findTabForBookmark(slotKey);
+        if (existing != null) {
+          existing.setStandalone(bookmark.standalone);
+          root.switchTab(existing.id);
+          return;
+        }
+        final BrowserTab tab;
+        final active = root.activeTab;
+        if (!inNewTab && active != null && active.bookmarkUrl == null) {
+          tab = active;
+          tab.setBookmarkUrl(slotKey);
+        } else {
+          tab = root.newTab(bookmarkUrl: slotKey);
+        }
+        tab.setStandalone(bookmark.standalone);
+        libraryState.remember(resolved);
+        await tab.navigate(resolved);
+        root.persistTabsIfChanged();
+        return;
+      }
+      final tab = root.newTab();
+      tab.setStandalone(bookmark.standalone);
+      libraryState.remember(resolved);
+      await tab.navigate(resolved);
+      root.persistTabsIfChanged();
+      return;
+    }
     final tab = inNewTab
         ? tabState.newTab()
         : (tabState.activeTab ?? tabState.newTab());
     tab.setStandalone(bookmark.standalone);
     libraryState.remember(resolved);
     await tab.navigate(resolved);
-    if (tabState case final BrowserTabState root) {
-      root.persistTabsIfChanged();
+  }
+
+  /// Resets [bookmark]'s live bound slot back to [bookmark.url], or opens the
+  /// slot if not currently live.
+  Future<void> resetBookmarkSlot(BrowserBookmark bookmark) async {
+    final resolved = normalizeBrowserUrl(
+      bookmark.url,
+      knownNodes: libraryState.knownNodeNames,
+    );
+    if (resolved.isEmpty) {
+      return;
     }
+    if (tabState case final BrowserTabState root) {
+      final slotKey = normalizeBrowserSlotUrl(resolved);
+      final existing = root.findTabForBookmark(slotKey);
+      if (existing != null) {
+        existing.setStandalone(bookmark.standalone);
+        root.switchTab(existing.id);
+        libraryState.remember(resolved);
+        await existing.navigate(resolved);
+        root.persistTabsIfChanged();
+        return;
+      }
+    }
+    await openBookmark(bookmark, inNewTab: true);
+  }
+
+  /// Cross-entry URL opener for Address bar, `Recent`, and `Node 🌐`:
+  /// - Never hijacks a bookmark slot by URL prefix.
+  /// - Exact-match against any already-open tab's current URL -> switches to
+  ///   that tab without opening a duplicate.
+  /// - Else exact-match against an unopened Bookmark -> opens & binds that
+  ///   Bookmark's slot with its `standalone` setting.
+  /// - Else opens a new unbound temporary tab (`bookmarkUrl == null`).
+  Future<void> openSmartUrl(String input) async {
+    final resolved = normalizeBrowserUrl(
+      input,
+      knownNodes: libraryState.knownNodeNames,
+    );
+    if (resolved.isEmpty) {
+      return;
+    }
+    if (tabState case final BrowserTabState root) {
+      final existing = root.findTabByExactUrl(resolved);
+      if (existing != null) {
+        root.switchTab(existing.id);
+        libraryState.remember(resolved);
+        return;
+      }
+      final bookmark = libraryState.bookmarkForUrl(resolved);
+      if (bookmark != null) {
+        final slotKey = normalizeBrowserSlotUrl(
+          normalizeBrowserUrl(
+            bookmark.url,
+            knownNodes: libraryState.knownNodeNames,
+          ),
+        );
+        if (root.findTabForBookmark(slotKey) == null) {
+          final tab = root.newTab(bookmarkUrl: slotKey);
+          tab.setStandalone(bookmark.standalone);
+          libraryState.remember(resolved);
+          await tab.navigate(resolved);
+          root.persistTabsIfChanged();
+          return;
+        }
+      }
+      final tab = root.newTab();
+      libraryState.remember(resolved);
+      await tab.navigate(resolved);
+      root.persistTabsIfChanged();
+      return;
+    }
+    await openUrl(input, inNewTab: true);
+  }
+
+  /// Pins or unpins [url] and seamlessly promotes/demotes any live bound tab
+  /// in place without closing its WebView.
+  Future<void> toggleBookmark({
+    required String url,
+    String? title,
+    String? iconDataUrl,
+    BrowserTab? tab,
+  }) async {
+    final trimmed = url.trim();
+    if (trimmed.isEmpty) {
+      return;
+    }
+    if (libraryState.isBookmarked(trimmed)) {
+      await removeBookmark(trimmed);
+      return;
+    }
+    await libraryState.toggleBookmark(
+      url: trimmed,
+      title: title,
+      iconDataUrl: iconDataUrl,
+    );
+    if (tabState case final BrowserTabState root) {
+      final targetTab = tab ?? root.activeTab;
+      final slotKey = normalizeBrowserSlotUrl(trimmed);
+      if (targetTab != null &&
+          targetTab.bookmarkUrl == null &&
+          root.tabs.contains(targetTab) &&
+          root.findTabForBookmark(slotKey) == null) {
+        targetTab.setBookmarkUrl(slotKey);
+        root.persistTabsIfChanged();
+      }
+    }
+  }
+
+  /// Removes [url] from bookmarks and demotes any live bound tab back to an
+  /// unbound temporary tab in place without closing its WebView.
+  Future<void> removeBookmark(String url) async {
+    await libraryState.removeBookmark(url);
+    if (tabState case final BrowserTabState root) {
+      root.unbindBookmarkSlot(url);
+    }
+  }
+
+  /// Edits a bookmark in place and updates any live tab bound to its old URL.
+  Future<void> updateBookmark(
+    String url, {
+    required String title,
+    required String newUrl,
+    required bool standalone,
+  }) async {
+    final resolvedNew = normalizeBrowserUrl(
+      newUrl,
+      knownNodes: libraryState.knownNodeNames,
+    );
+    await libraryState.updateBookmark(
+      url,
+      title: title,
+      newUrl: newUrl,
+      standalone: standalone,
+    );
+    if (resolvedNew.isNotEmpty) {
+      if (tabState case final BrowserTabState root) {
+        root.rebindBookmarkSlot(url, resolvedNew);
+      }
+    }
+  }
+
+  /// Closes only unbound temporary tabs (`bookmarkUrl == null`), keeping active
+  /// bookmark slots open.
+  Future<void> closeTemporaryTabs() {
+    if (tabState case final BrowserTabState root) {
+      return root.closeTemporaryTabs();
+    }
+    return tabState.closeAllTabs();
   }
 
   /// Sets an explicit Host-rewrite override for a `<host>:<port>` [origin],
@@ -367,12 +564,14 @@ class BrowserWorkspaceController extends ChangeNotifier {
   BrowserTab newTab({
     String? url,
     bool activate = true,
+    String? bookmarkUrl,
     bool commentModeEnabled = false,
     List<TerminalInlineComment> initialComments =
         const <TerminalInlineComment>[],
   }) => tabState.newTab(
     url: url,
     activate: activate,
+    bookmarkUrl: bookmarkUrl,
     commentModeEnabled: commentModeEnabled,
     initialComments: initialComments,
   );

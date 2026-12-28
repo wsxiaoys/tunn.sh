@@ -298,7 +298,6 @@ void main() {
         );
         await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
         await tester.pump();
-        await tester.tap(find.text('Agents'));
         await tester.pump();
         await tester.tap(
           find.byKey(const ValueKey('room-agent-row:workstation-a:t2')),

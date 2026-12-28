@@ -38,6 +38,7 @@ import 'package:tunn_app/features/push/data/pigeon_push_service.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 import 'package:tunn_app/features/push/presentation/push_controller.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
+import 'package:tunn_app/features/room/data/pinned_nodes_repository.dart';
 import 'package:tunn_app/features/room/data/native_room_client.dart';
 import 'package:tunn_app/features/room/data/native_room_management_service.dart';
 import 'package:tunn_app/features/room/data/native_room_watch.dart';
@@ -51,6 +52,7 @@ import 'package:tunn_app/features/room/data/tunn_dial_probe.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
 import 'package:tunn_app/features/room/domain/dial_probe.dart';
 import 'package:tunn_app/features/room/domain/inbox_repository.dart';
+import 'package:tunn_app/features/room/domain/pinned_nodes_repository.dart';
 import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
 import 'package:tunn_app/features/room/domain/netcheck_result.dart';
 import 'package:tunn_app/features/room/domain/ping_probe.dart';
@@ -125,6 +127,7 @@ class AppDependencies {
     required this.clock,
     required this.relayHostKey,
     required this.inboxRepository,
+    required this.pinnedNodesRepository,
     required this.socksProxy,
     required this.systemVpn,
     required this.networkConnectivity,
@@ -283,6 +286,9 @@ class AppDependencies {
     disposers.add(workspaceController.dispose);
     final BrowserStorage browserStorage = BrowserStorageRepository(kvStore);
     final InboxRepository inboxRepository = KvInboxRepository(kvStore);
+    final PinnedNodesRepository pinnedNodesRepository = KvPinnedNodesRepository(
+      kvStore,
+    );
 
     final systemVpnService = PigeonSystemVpnService();
     disposers.add(systemVpnService.dispose);
@@ -310,6 +316,7 @@ class AppDependencies {
       composeDraftStore: composeDraftStore,
       debugLogStore: debugLogStore,
       inboxRepository: inboxRepository,
+      pinnedNodesRepository: pinnedNodesRepository,
       socksProxy: socksProxy,
       systemVpn: systemVpnService,
       networkConnectivity: networkConnectivity,
@@ -354,6 +361,7 @@ class AppDependencies {
     DialProbe? dialProbe,
     DemoSessionRepositories Function()? createDemoRepositories,
     InboxRepository? inboxRepository,
+    PinnedNodesRepository? pinnedNodesRepository,
     BrowserSocksProxy? socksProxy,
     SystemVpnService? systemVpn,
     NetworkConnectivity? networkConnectivity,
@@ -508,6 +516,7 @@ class AppDependencies {
       clock: clock,
       relayHostKey: relayHostKey,
       inboxRepository: inboxRepository,
+      pinnedNodesRepository: pinnedNodesRepository,
       socksProxy: socksProxy,
       systemVpn: systemVpn,
       networkConnectivity: networkConnectivity,
@@ -546,6 +555,7 @@ class AppDependencies {
   final String relayHostKey;
 
   final InboxRepository? inboxRepository;
+  final PinnedNodesRepository? pinnedNodesRepository;
   final BrowserSocksProxy? socksProxy;
   final SystemVpnService? systemVpn;
   final NetworkConnectivity? networkConnectivity;

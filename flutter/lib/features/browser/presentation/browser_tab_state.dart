@@ -272,7 +272,11 @@ class BrowserTabState extends BrowserTabScope {
     var changed = false;
     if (_tabs.isEmpty && session.urls.isNotEmpty) {
       _tabs.addAll(<BrowserTab>[
-        for (final url in session.urls) _createTab(initialUrl: url),
+        for (var i = 0; i < session.urls.length; i++)
+          _createTab(
+            initialUrl: session.urls[i],
+            bookmarkUrl: session.bookmarkUrlAt(i),
+          ),
       ]);
       _activeIndex = session.activeIndex.clamp(0, _tabs.length - 1);
       changed = true;
@@ -507,15 +511,100 @@ class BrowserTabState extends BrowserTabScope {
   Future<void> closeAllFloatingTabsForNode(String nodeId) =>
       closeUnfloatedTabsForNode(nodeId);
 
+  /// Returns the live Room/Web tab currently bound to [bookmarkUrl]'s
+  /// normalized slot key, or null when no live tab owns that slot.
+  BrowserTab? findTabForBookmark(String bookmarkUrl) {
+    final slotKey = normalizeBrowserSlotUrl(bookmarkUrl);
+    if (slotKey.isEmpty) {
+      return null;
+    }
+    for (final tab in _tabs) {
+      if (tab.bookmarkUrl == slotKey) {
+        return tab;
+      }
+    }
+    return null;
+  }
+
+  /// Returns the first live Room/Web tab whose current normalized URL exact-
+  /// matches [url], or null.
+  BrowserTab? findTabByExactUrl(String url) {
+    final target = normalizeBrowserSlotUrl(url);
+    if (target.isEmpty) {
+      return null;
+    }
+    for (final tab in _tabs) {
+      if (normalizeBrowserSlotUrl(tab.url) == target) {
+        return tab;
+      }
+    }
+    return null;
+  }
+
+  /// Clears bookmark-slot ownership on any live tab bound to [bookmarkUrl],
+  /// demoting it back to an unbound temporary tab without closing its WebView.
+  bool unbindBookmarkSlot(String bookmarkUrl) {
+    final slotKey = normalizeBrowserSlotUrl(bookmarkUrl);
+    if (slotKey.isEmpty) {
+      return false;
+    }
+    var changed = false;
+    for (final tab in _tabs) {
+      if (tab.bookmarkUrl == slotKey) {
+        tab.setBookmarkUrl(null);
+        changed = true;
+      }
+    }
+    if (changed) {
+      persistTabsIfChanged();
+    }
+    return changed;
+  }
+
+  /// Rebinds any live tab owned by [oldUrl]'s slot to [newUrl]'s normalized
+  /// slot key.
+  bool rebindBookmarkSlot(String oldUrl, String newUrl) {
+    final oldKey = normalizeBrowserSlotUrl(oldUrl);
+    final newKey = normalizeBrowserSlotUrl(newUrl);
+    if (oldKey.isEmpty || newKey.isEmpty || oldKey == newKey) {
+      return false;
+    }
+    var changed = false;
+    for (final tab in _tabs) {
+      if (tab.bookmarkUrl == oldKey) {
+        tab.setBookmarkUrl(newKey);
+        changed = true;
+      }
+    }
+    if (changed) {
+      persistTabsIfChanged();
+    }
+    return changed;
+  }
+
+  /// Closes every unbound temporary Room/Web tab (`bookmarkUrl == null`),
+  /// leaving active bookmark slots and isolated TUI floating tabs untouched.
+  Future<void> closeTemporaryTabs() async {
+    final toClose = <String>[
+      for (final tab in _tabs)
+        if (tab.bookmarkUrl == null) tab.id,
+    ];
+    for (final id in toClose) {
+      await closeTab(id);
+    }
+  }
+
   @override
   BrowserTab newTab({
     String? url,
     bool activate = true,
+    String? bookmarkUrl,
     bool commentModeEnabled = false,
     List<TerminalInlineComment> initialComments =
         const <TerminalInlineComment>[],
   }) {
     final tab = _createTab(
+      bookmarkUrl: bookmarkUrl,
       commentModeEnabled: commentModeEnabled,
       initialComments: initialComments,
     );
@@ -537,6 +626,7 @@ class BrowserTabState extends BrowserTabScope {
 
   BrowserTab _createTab({
     String initialUrl = '',
+    String? bookmarkUrl,
     bool commentModeEnabled = false,
     List<TerminalInlineComment> initialComments =
         const <TerminalInlineComment>[],
@@ -545,6 +635,7 @@ class BrowserTabState extends BrowserTabScope {
       id: 'tab-${_tabSeq++}',
       driver: _createDriver(),
       initialUrl: initialUrl,
+      bookmarkUrl: bookmarkUrl,
       commentModeEnabled: commentModeEnabled,
       initialComments: initialComments,
     );
@@ -755,6 +846,7 @@ class BrowserTabState extends BrowserTabScope {
 
   BrowserTabSession _tabSession() {
     final urls = <String>[];
+    final bookmarkUrls = <String?>[];
     int? activeIndex;
     for (var i = 0; i < _tabs.length; i++) {
       final url = _tabs[i].url;
@@ -765,13 +857,16 @@ class BrowserTabState extends BrowserTabScope {
         activeIndex = urls.length;
       }
       urls.add(url);
+      bookmarkUrls.add(_tabs[i].bookmarkUrl);
     }
     if (urls.isEmpty) {
       return BrowserTabSession.empty;
     }
+    final hasAnyBookmark = bookmarkUrls.any((slot) => slot != null);
     return BrowserTabSession(
       urls: urls,
       activeIndex: (activeIndex ?? 0).clamp(0, urls.length - 1),
+      bookmarkUrls: hasAnyBookmark ? bookmarkUrls : const <String?>[],
     );
   }
 
@@ -878,6 +973,7 @@ class _FloatingBrowserTabScope extends BrowserTabScope {
   BrowserTab newTab({
     String? url,
     bool activate = true,
+    String? bookmarkUrl,
     bool commentModeEnabled = false,
     List<TerminalInlineComment> initialComments =
         const <TerminalInlineComment>[],

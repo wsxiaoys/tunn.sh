@@ -1006,11 +1006,13 @@ void main() {
       expect(factory.last.loads, ['http://laptop.tunn:7317']);
       expect(controller.libraryState.recentUrls.first, 'http://laptop.tunn:7317');
 
-      // A non-fullscreen bookmark opened in the same tab leaves fullscreen.
+      // Opening a second bookmark opens its own bound slot (leaving fullscreen)
+      // without clobbering the first bookmark's live slot.
       await controller.openBookmark(
         bookmark.copyWith(url: 'http://box.tunn:3000', standalone: false),
       );
-      expect(controller.tabCount, 1);
+      expect(controller.tabCount, 2);
+      expect(controller.tabs[0].standalone, isTrue);
       expect(controller.tabState.activeStandalone, isFalse);
       expect(factory.last.loads.last, 'http://box.tunn:3000');
     });
@@ -1383,6 +1385,115 @@ void main() {
       controller.newTab(url: 'https://example.com');
       expect(controller.toggleRewriteHostForActivePage(), isNull);
       expect(controller.tabState.activeRewriteHost, isFalse);
+    });
+  });
+
+  group('Bookmark Slot Ownership deduplication', () {
+    test('Rule 1: tapping bookmark reuses live bound slot across sub-path navigation without duplicating', () async {
+      final storage = BrowserStorageRepository(MemoryKvStore());
+      final bookmark = BrowserBookmark(
+        url: 'http://dashboard.tunn:8080/',
+        title: 'Dashboard',
+        createdAt: DateTime.utc(2026, 12, 26),
+        standalone: true,
+      );
+      await storage.saveBookmarks([bookmark]);
+      final controller = build(storage: storage);
+      await controller.loadPersisted();
+
+      await controller.openBookmark(bookmark, inNewTab: true);
+      expect(controller.tabCount, 1);
+      final slotTab = controller.activeTab!;
+      expect(slotTab.bookmarkUrl, 'http://dashboard.tunn:8080');
+      expect(slotTab.standalone, isTrue);
+
+      // Simulate navigating to a sub-path inside the live slot.
+      factory.drivers.single.navigation.value = navigationState(
+        url: 'http://dashboard.tunn:8080/tasks/123',
+        title: 'Task 123',
+      );
+      final other = controller.newTab(url: 'http://metrics.tunn:3000');
+      expect(controller.activeTab!.id, other.id);
+
+      // Re-opening bookmark switches back to slotTab without reloading or duplicating.
+      await controller.openBookmark(bookmark, inNewTab: true);
+      expect(controller.tabCount, 2);
+      expect(controller.activeTab!.id, slotTab.id);
+      expect(slotTab.url, 'http://dashboard.tunn:8080/tasks/123');
+
+      // Reset to home navigates the live slot back to bookmark.url.
+      await controller.resetBookmarkSlot(bookmark);
+      expect(controller.tabCount, 2);
+      expect(controller.activeTab!.id, slotTab.id);
+      expect(factory.drivers.first.loads.last, 'http://dashboard.tunn:8080/');
+
+      // forceUnbound opens an unbound temporary copy without disturbing the slot.
+      await controller.openBookmark(bookmark, inNewTab: true, forceUnbound: true);
+      expect(controller.tabCount, 3);
+      expect(controller.activeTab!.id, isNot(slotTab.id));
+      expect(controller.activeTab!.bookmarkUrl, isNull);
+    });
+
+    test('Rule 3: openSmartUrl never hijacks bookmark slot by prefix; exact-matches live tab or unopened bookmark', () async {
+      final storage = BrowserStorageRepository(MemoryKvStore());
+      final bookmark = BrowserBookmark(
+        url: 'http://dashboard.tunn:8080',
+        title: 'Dashboard',
+        createdAt: DateTime.utc(2026, 12, 26),
+        standalone: true,
+      );
+      await storage.saveBookmarks([bookmark]);
+      final controller = build(storage: storage);
+      await controller.loadPersisted();
+
+      // Exact-matching an unopened bookmark opens & binds that bookmark slot.
+      await controller.openSmartUrl('http://dashboard.tunn:8080/');
+      expect(controller.tabCount, 1);
+      final slotTab = controller.activeTab!;
+      expect(slotTab.bookmarkUrl, 'http://dashboard.tunn:8080');
+      expect(slotTab.standalone, isTrue);
+
+      // Opening a sub-path URL does NOT hijack the bookmark slot; opens a new temporary tab.
+      await controller.openSmartUrl('http://dashboard.tunn:8080/settings');
+      expect(controller.tabCount, 2);
+      final subPathTab = controller.activeTab!;
+      expect(subPathTab.id, isNot(slotTab.id));
+      expect(subPathTab.bookmarkUrl, isNull);
+
+      // Opening exact URL of an already-open tab switches to it instead of duplicating.
+      controller.switchTab(slotTab.id);
+      await controller.openSmartUrl('http://dashboard.tunn:8080/settings');
+      expect(controller.tabCount, 2);
+      expect(controller.activeTab!.id, subPathTab.id);
+    });
+
+    test('Rule 4: toggleBookmark/removeBookmark promotes and demotes live tabs in place and persists bookmarkUrls', () async {
+      final storage = BrowserStorageRepository(MemoryKvStore());
+      final controller = build(storage: storage);
+      await controller.loadPersisted();
+
+      final temp = controller.newTab(url: 'http://build-01.tunn:5173/preview');
+      expect(temp.bookmarkUrl, isNull);
+
+      // Pinning promotes temp tab into its Bookmark slot in place.
+      await controller.toggleBookmark(
+        url: 'http://build-01.tunn:5173/preview',
+        title: 'Preview',
+        tab: temp,
+      );
+      expect(temp.bookmarkUrl, 'http://build-01.tunn:5173/preview');
+      expect(controller.tabCount, 1);
+
+      // Persisted session carries bookmarkUrls and restores cleanly.
+      final savedSession = await storage.loadTabSession();
+      expect(savedSession.urls, ['http://build-01.tunn:5173/preview']);
+      expect(savedSession.bookmarkUrlAt(0), 'http://build-01.tunn:5173/preview');
+
+      // Removing bookmark demotes temp back to unbound temporary tab without closing it.
+      await controller.removeBookmark('http://build-01.tunn:5173/preview');
+      expect(temp.bookmarkUrl, isNull);
+      expect(controller.tabCount, 1);
+      expect(controller.tabs.single.id, temp.id);
     });
   });
 }
