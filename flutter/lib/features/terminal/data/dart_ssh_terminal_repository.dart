@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/domain/hardware_key_info.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/domain/terminal_event.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
@@ -27,17 +28,20 @@ typedef SharedSftpOpener = Future<SftpSession> Function(SSHClient client);
 class DartSshTerminalRepository implements SshTerminalRepository {
   const DartSshTerminalRepository({
     this.resolveBastionHost,
+    this.hardwareKeyService,
     this.openSharedSftp,
     this.eventSink,
     @visibleForTesting this.connectClient,
   });
 
   final BastionHostResolver? resolveBastionHost;
+  final HardwareKeyService? hardwareKeyService;
   final SharedSftpOpener? openSharedSftp;
   final TerminalEventSink? eventSink;
   final Future<SSHClient> Function(RoomTarget host)? connectClient;
   SshClientFactory get _clientFactory => SshClientFactory(
     resolveBastionHost: resolveBastionHost,
+    hardwareKeyService: hardwareKeyService,
   );
 
   @override

@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:tunn_app/core/domain/hardware_key_info.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -22,6 +23,8 @@ class SecureRoomRepository implements RoomRepository {
     this._secureStorage,
     this._storage,
     this._keyService, {
+    this.hardwareKeyService,
+    this.generateKeyId,
     this.onClearIdentity,
   });
 
@@ -39,6 +42,8 @@ class SecureRoomRepository implements RoomRepository {
   final FlutterSecureStorage _secureStorage;
   final KvStore _storage;
   final SshKeyService _keyService;
+  final HardwareKeyService? hardwareKeyService;
+  final String Function()? generateKeyId;
   final ClearIdentityCallback? onClearIdentity;
 
   @override
@@ -56,25 +61,73 @@ class SecureRoomRepository implements RoomRepository {
 
   @override
   Future<RoomIdentity> createIdentity() async {
-    final generated = _keyService.generateEd25519(comment: _comment);
-    final identity = RoomIdentity(
-      privateKeyPem: generated.privateKeyPem,
-      publicKeyOpenSsh: generated.details.publicKeyOpenSsh,
-      fingerprintSha256: generated.details.fingerprintSha256,
-      comment: generated.details.comment,
-    );
-    await _secureStorage.write(
-      key: _identityKey,
-      value: jsonEncode(identity.toJson()),
-    );
+    final previous = await loadIdentity();
+    final hwService = hardwareKeyService;
+    var useHardware = false;
+    if (hwService != null) {
+      try {
+        useHardware = await hwService.isHardwareKeySupported();
+      } catch (_) {
+        useHardware = false;
+      }
+    }
+
+    final RoomIdentity identity;
+    if (useHardware && hwService != null) {
+      final keyId = (generateKeyId ?? generateHardwareKeyId)();
+      final generated = await hwService.generateHardwareKey(keyId);
+      identity = RoomIdentity(
+        publicKeyOpenSsh: generated.publicKeyOpenSsh,
+        fingerprintSha256: generated.fingerprintSha256,
+        comment: _comment,
+        hardwareKeyId: generated.keyId,
+        hardwareBacking: generated.backing,
+      );
+      try {
+        await saveIdentity(identity);
+      } catch (_) {
+        try {
+          await hwService.deleteHardwareKey(generated.keyId);
+        } catch (_) {}
+        rethrow;
+      }
+    } else {
+      final generated = _keyService.generateEd25519(comment: _comment);
+      identity = RoomIdentity(
+        privateKeyPem: generated.privateKeyPem,
+        publicKeyOpenSsh: generated.details.publicKeyOpenSsh,
+        fingerprintSha256: generated.details.fingerprintSha256,
+        comment: generated.details.comment,
+      );
+      await saveIdentity(identity);
+    }
+
+    final prevHwId = previous?.hardwareKeyId?.trim();
+    if (prevHwId != null &&
+        prevHwId.isNotEmpty &&
+        prevHwId != identity.hardwareKeyId?.trim()) {
+      try {
+        await hwService?.deleteHardwareKey(prevHwId);
+      } catch (_) {
+        // Best-effort cleanup of replaced hardware key.
+      }
+    }
     return identity;
   }
 
   @override
+  Future<void> saveIdentity(RoomIdentity identity) async {
+    await _secureStorage.write(
+      key: _identityKey,
+      value: jsonEncode(identity.toJson()),
+    );
+  }
+
+  @override
   Future<void> clearIdentity() async {
+    final identity = await loadIdentity();
     final onClear = onClearIdentity;
     if (onClear != null) {
-      final identity = await loadIdentity();
       final relay = await loadRelay();
       try {
         await onClear(identity, relay);
@@ -84,6 +137,15 @@ class SecureRoomRepository implements RoomRepository {
       }
     }
     await _secureStorage.delete(key: _identityKey);
+    final hwId = identity?.hardwareKeyId?.trim();
+    if (hwId != null && hwId.isNotEmpty) {
+      try {
+        await hardwareKeyService?.deleteHardwareKey(hwId);
+      } catch (_) {
+        // Best-effort cleanup: never block wiping local identity on a keystore
+        // error.
+      }
+    }
     await _storage.write(_pairedKey, 'false');
     await _storage.delete(_roomCacheKey);
     await _storage.delete(_activeInviteKey);
