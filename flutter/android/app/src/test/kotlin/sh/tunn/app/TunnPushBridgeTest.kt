@@ -119,6 +119,12 @@ class TunnPushBridgeTest {
                 values[key] = value
                 return true
             }
+            override fun getLong(key: String, default: Long): Long =
+                (values[key] as? Long) ?: default
+            override fun putLong(key: String, value: Long): Boolean {
+                values[key] = value
+                return true
+            }
         }
         val cipher = object : PushStoreCipher {
             override fun encrypt(plaintext: ByteArray): String =

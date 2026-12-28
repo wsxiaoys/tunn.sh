@@ -147,7 +147,7 @@ jobs:
           if grep -qE '^(scripts/play-upload\.sh|scripts/test_play_upload\.sh|\.github/workflows/(build|android)\.yml)$' <<< "$files"; then
             play_upload_changed=true
           fi
-          if grep -qE '^(web/app/|\.github/workflows/build\.yml$)' <<< "$files"; then
+          if grep -qE '^(web/app/|testdata/contracts/|\.github/workflows/build\.yml$)' <<< "$files"; then
             web_app_changed=true
           fi
           if [ "$tunn_deps_changed" = "true" ] || grep -qE '^(cmd/tunn/webui/|testdata/contracts/|\.github/workflows/build\.yml$)' <<< "$files"; then

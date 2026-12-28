@@ -41,6 +41,7 @@ class HttpFeedbackService implements FeedbackService {
       diagnostics: submission.diagnostics?.trim(),
       debugLog: submission.debugLog,
       screenshots: submission.screenshots,
+      dialProbeRounds: submission.dialProbeRounds,
     );
 
     final client = HttpClient()..connectionTimeout = timeout;
@@ -96,6 +97,7 @@ class HttpFeedbackService implements FeedbackService {
     String? diagnostics,
     DebugLogAttachment? debugLog,
     List<Uint8List> screenshots = const <Uint8List>[],
+    int? dialProbeRounds,
   }) {
     final redactor = FeedbackRedactor();
     final redactedDiagnostics =
@@ -122,16 +124,22 @@ class HttpFeedbackService implements FeedbackService {
       addTextField('contact', contact);
     }
 
+    final Map<String, Object?> metaMap;
     if (deviceInfo != null) {
-      final metaMap = deviceInfo.toMetaMap(diagnostics: redactedDiagnostics);
-      if (metaMap.isNotEmpty) {
-        addTextField('meta', jsonEncode(metaMap));
-      }
-    } else if (redactedDiagnostics != null && redactedDiagnostics.isNotEmpty) {
-      addTextField(
-        'meta',
-        jsonEncode(<String, Object?>{'diagnostics': redactedDiagnostics}),
+      metaMap = deviceInfo.toMetaMap(
+        diagnostics: redactedDiagnostics,
+        dialProbeRounds: dialProbeRounds,
       );
+    } else {
+      metaMap = <String, Object?>{
+        if (redactedDiagnostics != null && redactedDiagnostics.isNotEmpty)
+          'diagnostics': redactedDiagnostics,
+        if (dialProbeRounds != null && dialProbeRounds >= 0)
+          'dialProbeRounds': dialProbeRounds,
+      };
+    }
+    if (metaMap.isNotEmpty) {
+      addTextField('meta', jsonEncode(metaMap));
     }
 
     var fileIndex = 0;
