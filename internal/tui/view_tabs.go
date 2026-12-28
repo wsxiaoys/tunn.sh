@@ -177,17 +177,15 @@ func (m Model) nodesView(W int) string {
 	t := m.theme
 	rows := m.rows()
 	if len(rows) == 0 && m.query == "" {
-		// The invite and add dialogs show the commands, so the empty view
-		// only says which key opens them.
 		lines := []string{t.Bold.Render("No nodes yet."), ""}
 		if m.pairReg != nil {
 			lines = append(lines,
-				t.Muted.Render("Press ")+t.Key.Render("i")+t.Muted.Render(" to invite a node,"),
-				t.Muted.Render("or ")+t.Key.Render("a")+t.Muted.Render(" to add a public key directly."),
+				t.Muted.Render("Press ")+t.Key.Render("i")+t.Muted.Render(" to mint an invite code,"),
+				t.Muted.Render("or run ")+t.Accent.UnsetBold().Render(m.connectCmd())+t.Muted.Render(" on an existing device."),
 			)
 		} else {
 			lines = append(lines,
-				t.Muted.Render("Press ")+t.Key.Render("a")+t.Muted.Render(" to add a node's public key directly."),
+				t.Muted.Render("Run ")+t.Accent.UnsetBold().Render(m.connectCmd())+t.Muted.Render(" on an existing device."),
 			)
 		}
 		lines = append(lines, "", t.Muted.Render(emptyHint))
