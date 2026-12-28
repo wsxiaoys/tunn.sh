@@ -339,6 +339,9 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 	direct.SetRoom(w.Room, w.Name)
 	srv.agents.setLiveCounts(w.LiveCounts)
 	srv.setKeys(w.AuthorizedKeys)
+	if !cfg.crashRecoveryProbe {
+		syncSSHConfigFromControl(cfg, w)
+	}
 	srv.agents.setControl(ctrl)
 	defer srv.agents.setControl(nil)
 
@@ -422,6 +425,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 			case proto.TypeKeys:
 				srv.agents.setLiveCounts(m.LiveCounts)
 				srv.setKeys(m.AuthorizedKeys)
+				syncSSHConfigFromControl(cfg, m)
 			case proto.TypeRotateKeyAck:
 				if cfg.crashRecoveryProbe {
 					select {
@@ -445,17 +449,17 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 
 	var crashRecoveryDone chan struct{}
 	if cfg.crashRecoveryProbe {
-		if crashRecoveryImpliesNoSSHIdentity(cfg, w, srv.hostKey.PublicKey()) {
-			completeCrashRecovery(cfg, true)
+		if noID, dev := crashRecoveryImpliesNoSSHIdentity(cfg, w, srv.hostKey.PublicKey()); noID {
+			completeCrashRecovery(cfg, true, dev)
 		} else if w.SignalStream {
-			completeCrashRecovery(cfg, false)
+			completeCrashRecovery(cfg, false, false)
 		} else if w.RotateChallenge != "" && strings.TrimSpace(w.NodeKey) != "" {
 			// Query authoritative Restricted status via a zero-mutation no-op
 			// TypeRotateKey (oldKey == newKey == host_ed25519) before deciding
 			// whether to pin IdentityFile <host_ed25519>. Fail safe to
 			// NoSSHIdentity=true if the server rejects or does not reply.
 			if err := sendRotateKey(ctrl, srv, w); err != nil {
-				completeCrashRecovery(cfg, true)
+				completeCrashRecovery(cfg, true, false)
 			} else {
 				crashRecoveryDone = make(chan struct{})
 				go func() {
@@ -463,20 +467,24 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 					timer := time.NewTimer(500 * time.Millisecond)
 					defer timer.Stop()
 					noID := true
+					dev := false
 					select {
 					case ack := <-crashRoleAck:
-						if ack.OK && !ack.IsDevice && !ack.Restricted {
-							noID = false
+						if ack.OK {
+							dev = ack.IsDevice
+							if !ack.IsDevice && !ack.Restricted {
+								noID = false
+							}
 						}
 					case <-ctrlDone:
 					case <-timer.C:
 					}
-					completeCrashRecovery(cfg, noID)
+					completeCrashRecovery(cfg, noID, dev)
 				}()
 			}
 		} else {
 			// Cannot prove non-Device & non-Restricted: fail safe to routing-only tunn.conf.
-			completeCrashRecovery(cfg, true)
+			completeCrashRecovery(cfg, true, false)
 		}
 	}
 	if crashRecoveryDone != nil {

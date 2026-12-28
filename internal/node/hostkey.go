@@ -434,10 +434,12 @@ func handleRotateKeyAck(cfg Config, m proto.Msg) bool {
 		return false
 	}
 
-	noSSHIdentity := m.IsDevice || m.Restricted
 	updated, err := prefs.Update(cfg.DataDir, func(cur *prefs.Prefs) error {
 		cur.Node.UseHostKey = true
-		cur.Node.NoSSHIdentity = noSSHIdentity
+		if m.IsDevice {
+			cur.Node.HasLocalDevice = true
+		}
+		cur.Node.NoSSHIdentity = m.Restricted
 		return nil
 	})
 	if err != nil {
@@ -445,11 +447,9 @@ func handleRotateKeyAck(cfg Config, m proto.Msg) bool {
 		updated, _ = prefs.Load(cfg.DataDir)
 	}
 	if updated.SSHConfig {
-		id := HostKeyPath(cfg.DataDir)
-		if noSSHIdentity {
-			id = ""
-		}
-		if _, err := InstallSSHConfigWithIdentity(cfg, id); err != nil {
+		isDevice := m.IsDevice || updated.Node.HasLocalDevice || updated.Device.Enabled
+		relayID, targetID := hostKeySplitIdentities(HostKeyPath(cfg.DataDir), isDevice, m.Restricted)
+		if _, err := InstallSSHConfigSplit(cfg, relayID, targetID); err != nil {
 			fmt.Fprintf(cfg.Log, "tunn.sh: key migration ssh config refresh: %v\n", err)
 		}
 	}
@@ -501,18 +501,24 @@ func isAuthFailureError(err error) bool {
 //   - any local legacy SSH key (tunn.conf IdentityFile, ssh -G identity,
 //     default ~/.ssh/id_* keys, or ssh-agent signers, excluding host_ed25519)
 //     appears in w.AuthorizedKeys (which includes every room Device key).
-func crashRecoveryImpliesNoSSHIdentity(cfg Config, w proto.Msg, hostPub ssh.PublicKey) bool {
+func crashRecoveryImpliesNoSSHIdentity(cfg Config, w proto.Msg, hostPub ssh.PublicKey) (noSSHIdentity, detectedDevice bool) {
 	if cur, err := prefs.Load(cfg.DataDir); err == nil {
-		if cur.Device.Enabled || cur.Node.NoSSHIdentity {
-			return true
+		if cur.Device.Enabled || cur.Node.HasLocalDevice {
+			return true, true
 		}
+		if cur.Node.NoSSHIdentity {
+			return true, false
+		}
+	}
+	if w.SelfIsDevice != nil && *w.SelfIsDevice {
+		return true, true
 	}
 	home, _ := os.UserHomeDir()
 	var candidatePaths []string
 	if home != "" {
 		if existingID, installed := sshconfig.InstalledIdentity(filepath.Join(home, ".ssh", "config")); installed {
 			if existingID == "" {
-				return true
+				return true, false
 			}
 			candidatePaths = append(candidatePaths, existingID)
 		}
@@ -535,7 +541,7 @@ func crashRecoveryImpliesNoSSHIdentity(cfg Config, w proto.Msg, hostPub ssh.Publ
 		authKeys[m] = true
 	}
 	if len(authKeys) == 0 {
-		return false
+		return false, false
 	}
 
 	host, port := splitServer(cfg.Server)
@@ -562,7 +568,7 @@ func crashRecoveryImpliesNoSSHIdentity(cfg Config, w proto.Msg, hostPub ssh.Publ
 		seen[clean] = true
 		if pub := publicKeyFromIdentityFile(clean); pub != nil {
 			if authKeys[string(pub.Marshal())] {
-				return true
+				return true, true
 			}
 		}
 	}
@@ -574,13 +580,13 @@ func crashRecoveryImpliesNoSSHIdentity(cfg Config, w proto.Msg, hostPub ssh.Publ
 			if serr == nil {
 				for _, sg := range signers {
 					if authKeys[string(sg.PublicKey().Marshal())] {
-						return true
+						return true, true
 					}
 				}
 			}
 		}
 	}
-	return false
+	return false, false
 }
 
 func expandHomeForKey(p, home string) string {
@@ -625,9 +631,12 @@ func publicKeyFromIdentityFile(path string) ssh.PublicKey {
 // completeCrashRecovery persists UseHostKey=true (and role-aware NoSSHIdentity)
 // and refreshes tunn.conf after a crash-recovery probe succeeds with
 // <DataDir>/host_ed25519.
-func completeCrashRecovery(cfg Config, noSSHIdentity bool) {
+func completeCrashRecovery(cfg Config, noSSHIdentity, detectedDevice bool) {
 	updated, err := prefs.Update(cfg.DataDir, func(cur *prefs.Prefs) error {
 		cur.Node.UseHostKey = true
+		if detectedDevice {
+			cur.Node.HasLocalDevice = true
+		}
 		if noSSHIdentity || cur.Device.Enabled {
 			cur.Node.NoSSHIdentity = true
 		} else {
@@ -640,11 +649,9 @@ func completeCrashRecovery(cfg Config, noSSHIdentity bool) {
 		return
 	}
 	if updated.SSHConfig {
-		id := HostKeyPath(cfg.DataDir)
-		if updated.Node.NoSSHIdentity {
-			id = ""
-		}
-		if _, err := InstallSSHConfigWithIdentity(cfg, id); err != nil {
+		isDevice := detectedDevice || updated.Node.HasLocalDevice || updated.Device.Enabled
+		relayID, targetID := hostKeySplitIdentities(HostKeyPath(cfg.DataDir), isDevice, updated.Node.NoSSHIdentity)
+		if _, err := InstallSSHConfigSplit(cfg, relayID, targetID); err != nil {
 			fmt.Fprintf(cfg.Log, "tunn.sh: crash recovery ssh config refresh: %v\n", err)
 		}
 	}

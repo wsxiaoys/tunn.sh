@@ -117,12 +117,38 @@ func formatIncludeLine(incPath string) string {
 	return "Include " + p
 }
 
+// HostIdentity describes the SSH identity directives rendered inside one
+// managed Host stanza (`Host <relay>` or `Host *.tunn`). When File is empty
+// (after trimming), all identity directives are omitted for that stanza.
+type HostIdentity struct {
+	File           string
+	IdentitiesOnly bool
+	IdentityAgent  string
+}
+
+// IsolatedIdentity returns a HostIdentity pinned exclusively to file
+// (`IdentityFile <file>`, `IdentitiesOnly yes`, `IdentityAgent none`) so
+// OpenSSH authenticates unattended with file without consulting ssh-agent or
+// hardware-backed agents (e.g. Secretive). Returns the zero value when file
+// is blank.
+func IsolatedIdentity(file string) HostIdentity {
+	if strings.TrimSpace(file) == "" {
+		return HostIdentity{}
+	}
+	return HostIdentity{
+		File:           file,
+		IdentitiesOnly: true,
+		IdentityAgent:  "none",
+	}
+}
+
 // Block renders the managed block. relay is the ssh host callers reach
 // ("tunn.sh"); port and identity are optional: the outer `Host <relay>` entry
 // is written only when either is set, and `Host *.tunn` always carries the
 // ProxyJump that defines the short form.
 func Block(relay, port, identity string) string {
-	return block(relay, port, identity, "", "  ProxyJump "+relay+"\n")
+	id := HostIdentity{File: identity}
+	return blockSplit(relay, port, id, id, "", "  ProxyJump "+relay+"\n")
 }
 
 // DialBlock is the default (dial) mode: `Host *.tunn` carries a
@@ -178,16 +204,29 @@ func formatKnownHostsLine(khPath string) string {
 	return "UserKnownHostsFile " + p
 }
 
+// DialBlockSplit renders the Unix dial managed block with independent identity
+// directives for `Host <relay>` and `Host *.tunn`.
+func DialBlockSplit(relay, port string, relayID, targetID HostIdentity) string {
+	return DialBlockSplitFor("unix", relay, port, relayID, targetID, "")
+}
+
 // DialBlockFor renders the dial managed block for goos. On Unix it invokes
 // `~/.local/bin/tunn dial` directly. On Windows it invokes tunn.exe directly
 // with forward slashes and double quotes (avoiding PowerShell cold-start
 // latency and working across Win32-OpenSSH, PowerShell, VS Code/Cursor
 // Remote-SSH, and Git Bash).
 func DialBlockFor(goos, relay, port, identity, binPath string) string {
-	return dialBlockFor(goos, relay, port, identity, binPath, "UserKnownHostsFile "+defaultKnownHostsFile)
+	id := HostIdentity{File: identity}
+	return DialBlockSplitFor(goos, relay, port, id, id, binPath)
 }
 
-func dialBlockFor(goos, relay, port, identity, binPath, knownHostsLine string) string {
+// DialBlockSplitFor renders the dial managed block for goos with independent
+// identity settings for `Host <relay>` and `Host *.tunn`.
+func DialBlockSplitFor(goos, relay, port string, relayID, targetID HostIdentity, binPath string) string {
+	return dialBlockSplitFor(goos, relay, port, relayID, targetID, binPath, "UserKnownHostsFile "+defaultKnownHostsFile)
+}
+
+func dialBlockSplitFor(goos, relay, port string, relayID, targetID HostIdentity, binPath, knownHostsLine string) string {
 	var pc string
 	if goos == "windows" {
 		if binPath == "" {
@@ -206,13 +245,13 @@ func dialBlockFor(goos, relay, port, identity, binPath, knownHostsLine string) s
 	if knownHostsLine != "" {
 		hostLines += "  " + knownHostsLine + "\n"
 	}
-	return block(relay, port, identity, relayLine, hostLines)
+	return blockSplit(relay, port, relayID, targetID, relayLine, hostLines)
 }
 
-// formatIdentityValue renders an IdentityFile operand for OpenSSH ssh_config:
-// normalizing backslashes to forward slashes and double-quoting paths that
-// contain whitespace so Windows and spaced paths parse cleanly and round-trip
-// identically through Refresh.
+// formatIdentityValue renders an IdentityFile / IdentityAgent operand for
+// OpenSSH ssh_config: normalizing backslashes to forward slashes and
+// double-quoting paths that contain whitespace so Windows and spaced paths
+// parse cleanly and round-trip identically through Refresh.
 func formatIdentityValue(identity string) string {
 	id := strings.TrimSpace(identity)
 	if id == "" {
@@ -230,11 +269,25 @@ func formatIdentityValue(identity string) string {
 	return id
 }
 
-func block(relay, port, identity, relayLine, hostLine string) string {
-	id := formatIdentityValue(identity)
+func writeHostIdentity(b *strings.Builder, id HostIdentity) {
+	file := formatIdentityValue(id.File)
+	if file == "" {
+		return
+	}
+	fmt.Fprintf(b, "  IdentityFile %s\n", file)
+	if id.IdentitiesOnly {
+		b.WriteString("  IdentitiesOnly yes\n")
+	}
+	if agent := formatIdentityValue(id.IdentityAgent); agent != "" {
+		fmt.Fprintf(b, "  IdentityAgent %s\n", agent)
+	}
+}
+
+func blockSplit(relay, port string, relayID, targetID HostIdentity, relayLine, hostLine string) string {
+	relayFile := formatIdentityValue(relayID.File)
 	var b strings.Builder
 	b.WriteString(BlockStart + "\n")
-	if relayLine != "" || id != "" || (port != "" && port != "22") {
+	if relayLine != "" || relayFile != "" || (port != "" && port != "22") {
 		fmt.Fprintf(&b, "Host %s\n", relay)
 		if port != "" && port != "22" {
 			fmt.Fprintf(&b, "  Port %s\n", port)
@@ -242,15 +295,11 @@ func block(relay, port, identity, relayLine, hostLine string) string {
 		if relayLine != "" {
 			b.WriteString(relayLine)
 		}
-		if id != "" {
-			fmt.Fprintf(&b, "  IdentityFile %s\n", id)
-		}
+		writeHostIdentity(&b, relayID)
 	}
 	b.WriteString("Host *" + naming.TargetSuffix + "\n")
 	b.WriteString(hostLine)
-	if id != "" {
-		fmt.Fprintf(&b, "  IdentityFile %s\n", id)
-	}
+	writeHostIdentity(&b, targetID)
 	b.WriteString(BlockEnd + "\n")
 	return b.String()
 }
@@ -360,20 +409,32 @@ func managedIncludeCandidates(incPath string) map[string]bool {
 // endings. When dialMode is true, binPath is used on Windows (defaulting to
 // <CacheDir>/tunn.exe when empty).
 func Install(path, relay, port, identity string, dialMode bool, binPath string) (changed bool, err error) {
+	id := HostIdentity{File: identity}
+	return InstallSplit(path, relay, port, id, id, dialMode, binPath)
+}
+
+// InstallSplit is like Install but allows independent HostIdentity settings
+// for `Host <relay>` and `Host *.tunn`.
+func InstallSplit(path, relay, port string, relayID, targetID HostIdentity, dialMode bool, binPath string) (changed bool, err error) {
 	if dialMode && runtime.GOOS == "windows" && binPath == "" {
 		binPath = filepath.Join(env.CacheDir(), "tunn.exe")
 	}
-	return installFor(runtime.GOOS, path, relay, port, identity, dialMode, binPath)
+	return installSplitFor(runtime.GOOS, path, relay, port, relayID, targetID, dialMode, binPath)
 }
 
 func installFor(goos, path, relay, port, identity string, dialMode bool, binPath string) (changed bool, err error) {
+	id := HostIdentity{File: identity}
+	return installSplitFor(goos, path, relay, port, id, id, dialMode, binPath)
+}
+
+func installSplitFor(goos, path, relay, port string, relayID, targetID HostIdentity, dialMode bool, binPath string) (changed bool, err error) {
 	path = absConfigPath(path)
 	var blk string
 	if dialMode {
 		khLine := knownHostsDirectiveFor(goos, env.DataDir(), defaultSSHDir(goos))
-		blk = dialBlockFor(goos, relay, port, identity, binPath, khLine)
+		blk = dialBlockSplitFor(goos, relay, port, relayID, targetID, binPath, khLine)
 	} else {
-		blk = Block(relay, port, identity)
+		blk = blockSplit(relay, port, relayID, targetID, "", "  ProxyJump "+relay+"\n")
 	}
 
 	incPath := IncludePath(path)
@@ -555,9 +616,9 @@ func refreshFor(goos, path, relay, binPath string) (changed bool, err error) {
 		oldBlock = existingCfg[start : end+len(BlockEnd)]
 	}
 
-	port, identity := blockIdentity(oldBlock)
+	port, relayID, targetID := blockIdentities(oldBlock)
 	khLine := knownHostsDirectiveFor(goos, env.DataDir(), defaultSSHDir(goos))
-	blk := dialBlockFor(goos, relay, port, identity, binPath, khLine)
+	blk := dialBlockSplitFor(goos, relay, port, relayID, targetID, binPath, khLine)
 
 	incChanged := !hasIncFile || string(incBytes) != blk
 	if incChanged {
@@ -585,40 +646,105 @@ func InstalledIdentity(configPath string) (identity string, installed bool) {
 	if b, err := os.ReadFile(IncludePath(configPath)); err == nil {
 		s := string(b)
 		if strings.Contains(s, BlockStart) {
-			_, id := blockIdentity(s)
-			return id, true
+			_, relayID, targetID := blockIdentities(s)
+			if relayID.File != "" {
+				return relayID.File, true
+			}
+			return targetID.File, true
 		}
 	}
 	if b, err := os.ReadFile(configPath); err == nil {
 		s := string(b)
 		if start := strings.Index(s, BlockStart); start >= 0 {
 			if end := strings.Index(s[start:], BlockEnd); end >= 0 {
-				_, id := blockIdentity(s[start : start+end+len(BlockEnd)])
-				return id, true
+				_, relayID, targetID := blockIdentities(s[start : start+end+len(BlockEnd)])
+				if relayID.File != "" {
+					return relayID.File, true
+				}
+				return targetID.File, true
 			}
 		}
 	}
 	return "", false
 }
 
-// blockIdentity extracts the Port and IdentityFile values from a rendered
-// managed block, so Refresh can carry them into the new block. Empty when the
-// old block pinned neither.
-func blockIdentity(block string) (port, identity string) {
+func unquoteConfigValue(v string) string {
+	v = strings.TrimSpace(v)
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+		v = v[1 : len(v)-1]
+	}
+	return v
+}
+
+func cutConfigDirective(line, keyword string) (string, bool) {
+	if len(line) <= len(keyword) {
+		return "", false
+	}
+	if !strings.EqualFold(line[:len(keyword)], keyword) {
+		return "", false
+	}
+	sep := line[len(keyword)]
+	if sep != ' ' && sep != '\t' && sep != '=' {
+		return "", false
+	}
+	return strings.TrimSpace(line[len(keyword)+1:]), true
+}
+
+// blockIdentities extracts the Port and independent per-Host identity settings
+// (`Host <relay>` vs `Host *.tunn`) from a rendered managed block so Refresh
+// preserves split identity configurations faithfully.
+func blockIdentities(block string) (port string, relayID, targetID HostIdentity) {
+	const (
+		secNone = iota
+		secRelay
+		secTarget
+	)
+	section := secNone
+	targetHost := "*" + naming.TargetSuffix
+
 	for _, line := range strings.Split(block, "\n") {
 		t := strings.TrimSpace(line)
-		if v, ok := strings.CutPrefix(t, "Port "); ok && port == "" {
-			port = strings.TrimSpace(v)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
 		}
-		if v, ok := strings.CutPrefix(t, "IdentityFile "); ok && identity == "" {
-			v = strings.TrimSpace(v)
-			if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
-				v = v[1 : len(v)-1]
+		if pat, ok := cutConfigDirective(t, "Host"); ok {
+			if pat == targetHost || strings.HasSuffix(pat, "+*") {
+				section = secTarget
+			} else {
+				section = secRelay
 			}
-			identity = v
+			continue
+		}
+		if v, ok := cutConfigDirective(t, "Port"); ok && port == "" && section != secTarget {
+			port = strings.TrimSpace(v)
+			continue
+		}
+		var dst *HostIdentity
+		switch section {
+		case secRelay:
+			dst = &relayID
+		case secTarget:
+			dst = &targetID
+		default:
+			continue
+		}
+		if v, ok := cutConfigDirective(t, "IdentityFile"); ok && dst.File == "" {
+			dst.File = unquoteConfigValue(v)
+		} else if v, ok := cutConfigDirective(t, "IdentitiesOnly"); ok {
+			if strings.EqualFold(strings.TrimSpace(v), "yes") {
+				dst.IdentitiesOnly = true
+			}
+		} else if v, ok := cutConfigDirective(t, "IdentityAgent"); ok && dst.IdentityAgent == "" {
+			dst.IdentityAgent = unquoteConfigValue(v)
 		}
 	}
-	return port, identity
+	if relayID.File == "" {
+		relayID = HostIdentity{}
+	}
+	if targetID.File == "" {
+		targetID = HostIdentity{}
+	}
+	return port, relayID, targetID
 }
 
 // writeAtomic writes b to path through a unique temp file in the same

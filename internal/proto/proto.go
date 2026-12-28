@@ -200,6 +200,14 @@ type Msg struct {
 	// into Live Activity / Live Status summaries, instructing the node to
 	// attach desensitized AgentCounts on TypeAgents.
 	LiveCounts bool `json:"live_counts,omitempty"`
+	// SelfRestricted reports the receiving node's own Restricted state in
+	// TypeWelcome and TypeKeys so persistent host_ed25519 daemons can keep
+	// ~/.ssh/config.d/tunn.conf in sync live when Restricted is toggled.
+	// Pointer so old servers omitting it are distinguishable from explicit false.
+	SelfRestricted *bool `json:"self_restricted,omitempty"`
+	// SelfIsDevice reports whether the receiving node's authenticated key is
+	// also a registered room Device in TypeWelcome and TypeKeys.
+	SelfIsDevice *bool `json:"self_is_device,omitempty"`
 
 	// agents (node → server live sealed agent snapshot and one-shot alerts)
 	Seq     uint64         `json:"seq,omitempty"`

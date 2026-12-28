@@ -726,8 +726,8 @@ func TestConnectEnrollTicketDeviceSelfEnroll(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !saved.Node.Enabled || !saved.Node.UseHostKey || !saved.Node.NoSSHIdentity {
-		t.Fatalf("saved Node prefs = %+v, want Enabled=true UseHostKey=true NoSSHIdentity=true", saved.Node)
+	if !saved.Node.Enabled || !saved.Node.UseHostKey || !saved.Node.NoSSHIdentity || !saved.Node.HasLocalDevice {
+		t.Fatalf("saved Node prefs = %+v, want Enabled=true UseHostKey=true NoSSHIdentity=true HasLocalDevice=true", saved.Node)
 	}
 
 	// tunn.conf must have routing directives ONLY and NO IdentityFile.
@@ -786,8 +786,8 @@ func TestConnectEnrollCodeHeadlessAndRestricted(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !saved.Node.UseHostKey || saved.Node.NoSSHIdentity != tc.restricted {
-				t.Fatalf("saved Node prefs = %+v, want UseHostKey=true NoSSHIdentity=%v", saved.Node, tc.restricted)
+			if !saved.Node.UseHostKey || saved.Node.NoSSHIdentity != tc.restricted || saved.Node.HasLocalDevice {
+				t.Fatalf("saved Node prefs = %+v, want UseHostKey=true NoSSHIdentity=%v HasLocalDevice=false", saved.Node, tc.restricted)
 			}
 
 			incBytes, err := os.ReadFile(sshconfig.IncludePath(cfgPath))
@@ -985,5 +985,65 @@ func TestConnectForegroundEnrollAndSupervisorPreservesNoSSHIdentity(t *testing.T
 	}
 	if strings.Contains(string(incBytes), "IdentityFile") {
 		t.Fatalf("daemon restart re-introduced IdentityFile into Device tunn.conf:\n%s", string(incBytes))
+	}
+
+	// 3. When unified daemon restarts an Unrestricted Device+Node
+	// (HasLocalDevice=true, NoSSHIdentity=false, UseHostKey=true, SSHConfig=true),
+	// startNodeLocked preserves the split tunn.conf: Host tunn.sh without IdentityFile
+	// and Host *.tunn pinned to isolated host_ed25519.
+	splitSaved := prefs.Default()
+	splitSaved.SSHConfig = true
+	splitSaved.Node.Enabled = true
+	splitSaved.Node.UseHostKey = true
+	splitSaved.Node.HasLocalDevice = true
+	splitSaved.Node.NoSSHIdentity = false
+	if err := prefs.Save(dataDir, splitSaved); err != nil {
+		t.Fatal(err)
+	}
+	startedCh2 := make(chan struct{}, 1)
+	appDeps.Daemon.RunNode = func(ctx context.Context, cfg node.Config) error {
+		startedCfg = cfg
+		select {
+		case startedCh2 <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return nil
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	done2 := make(chan int, 1)
+	go func() {
+		done2 <- runUnifiedDaemon(ctx2, daemonSupervisorConfig{
+			Mode:        daemonModeUnified,
+			NoPanel:     true,
+			SkipLogFile: true,
+		}, &errb)
+	}()
+	select {
+	case <-startedCh2:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("daemon did not start split node (stderr %q)", errb.String())
+	}
+	cancel2()
+	<-done2
+	if !startedCfg.UseHostKey || !startedCfg.HasLocalDevice || startedCfg.NoSSHIdentity {
+		t.Fatalf("split daemon node.Config = {UseHostKey:%v HasLocalDevice:%v NoSSHIdentity:%v}, want true/true/false",
+			startedCfg.UseHostKey, startedCfg.HasLocalDevice, startedCfg.NoSSHIdentity)
+	}
+	incBytes, err = os.ReadFile(sshconfig.IncludePath(cfgPath))
+	if err != nil {
+		t.Fatalf("read split tunn.conf: %v", err)
+	}
+	i := strings.Index(string(incBytes), "Host *.tunn\n")
+	if i < 0 {
+		t.Fatalf("split tunn.conf missing Host *.tunn:\n%s", string(incBytes))
+	}
+	if strings.Contains(string(incBytes)[:i], "IdentityFile") {
+		t.Fatalf("split Host tunn.sh must omit IdentityFile:\n%s", string(incBytes)[:i])
+	}
+	wantTarget := "  IdentityFile " + strings.ReplaceAll(node.HostKeyPath(dataDir), `\`, "/") + "\n  IdentitiesOnly yes\n  IdentityAgent none\n"
+	if !strings.Contains(string(incBytes)[i:], wantTarget) {
+		t.Fatalf("split Host *.tunn missing isolated host_ed25519:\n%s", string(incBytes)[i:])
 	}
 }

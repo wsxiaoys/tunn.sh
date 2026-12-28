@@ -1461,3 +1461,49 @@ func TestRotateKeyMessagesAndTranscript(t *testing.T) {
 		t.Fatalf("RotateKeyTranscript = %q, want %q", tr, want)
 	}
 }
+
+func TestSelfRestrictedAndSelfIsDeviceJSON(t *testing.T) {
+	// Omitted when nil (backward-compatible with old servers/nodes).
+	bNil, err := json.Marshal(Msg{Type: TypeKeys})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(bNil), "self_restricted") || strings.Contains(string(bNil), "self_is_device") {
+		t.Fatalf("nil pointers should be omitted: %s", bNil)
+	}
+	var gotNil Msg
+	if err := json.Unmarshal(bNil, &gotNil); err != nil {
+		t.Fatal(err)
+	}
+	if gotNil.SelfRestricted != nil || gotNil.SelfIsDevice != nil {
+		t.Fatalf("got non-nil pointers from omitted JSON: %+v", gotNil)
+	}
+
+	// Explicit false and true round-trip distinctly from nil.
+	tr, fl := true, false
+	for _, tc := range []struct {
+		typeName string
+		r, d     bool
+	}{
+		{TypeWelcome, true, true},
+		{TypeKeys, false, true},
+		{TypeKeys, false, false},
+	} {
+		rVal, dVal := tc.r, tc.d
+		msg := Msg{Type: tc.typeName, SelfRestricted: &rVal, SelfIsDevice: &dVal}
+		b, err := json.Marshal(msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got Msg
+		if err := json.Unmarshal(b, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.SelfRestricted == nil || *got.SelfRestricted != tc.r ||
+			got.SelfIsDevice == nil || *got.SelfIsDevice != tc.d {
+			t.Fatalf("round-trip %s (%v,%v) got (%v,%v) from %s",
+				tc.typeName, tc.r, tc.d, got.SelfRestricted, got.SelfIsDevice, b)
+		}
+	}
+	_, _ = tr, fl
+}

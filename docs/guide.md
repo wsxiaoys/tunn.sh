@@ -467,13 +467,24 @@ discover room nodes via `ssh tunn.sh info` and work on them over `<node>.tunn`.
   code) or by running `ssh tunn.sh connect | sh` on an existing Device; press
   **e** on a node in **[1] nodes** to rename it or toggle **Restricted**:
   - **Full access (default for `--code` invites):** can reach peer nodes via
-    `<node>.tunn`; `connect` writes `IdentityFile ~/.local/share/tunn.sh/host_ed25519`
-    into `~/.ssh/config.d/tunn.conf` (included from `~/.ssh/config`) so
-    outbound node-to-node SSH works out of the box.
+    `<node>.tunn`; `connect` pins `IdentityFile ~/.local/share/tunn.sh/host_ed25519`
+    (`IdentitiesOnly yes`, `IdentityAgent none`) in `~/.ssh/config.d/tunn.conf`
+    (included from `~/.ssh/config`) so unattended node-to-node SSH and
+    `ssh tunn.sh info` work out of the box.
   - **Restricted (default for Device self-enrollment and `--ticket`):** accepts
     inbound connections only and cannot reach other nodes in the room.
-    `connect` omits `IdentityFile` from `~/.ssh/config.d/tunn.conf`, leaving
-    your `~/.ssh/config` Device key in charge of interactive outbound SSH.
+    `connect` omits `IdentityFile` from both `Host tunn.sh` and `Host *.tunn` in
+    `~/.ssh/config.d/tunn.conf`, leaving your `~/.ssh/config` Device key (such
+    as Secretive Touch ID) in charge of both room admin and outbound SSH.
+  - **Remote-controlled Device + Node workstation (e.g. a MacBook with Secretive
+    Touch ID):** uncheck **Restricted** in the TUI or mobile app and the daemon
+    updates `~/.ssh/config.d/tunn.conf` live—`Host tunn.sh` stays free of
+    `IdentityFile` so room admin remains gated by Secretive Touch ID (use the
+    mobile app to manage the room while away), while `Host *.tunn` switches to
+    unattended `~/.local/share/tunn.sh/host_ed25519` (`IdentitiesOnly yes`,
+    `IdentityAgent none`) so remote sessions from a phone or local agents can
+    `ssh <peer>.tunn` without physical Touch ID. Re-enabling **Restricted**
+    strips those directives from `Host *.tunn` automatically.
 
 Remote commands run as the OS user running the tunn daemon, regardless of the
 SSH username.
