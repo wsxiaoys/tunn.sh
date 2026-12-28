@@ -310,4 +310,105 @@ struct HardwareKeyStoreTests {
     #expect(!agents.isEmpty)
     #expect(ecdhCalls == 1)
   }
+
+  @Test func macOSDylibCandidatesPrioritizeTunnDialLibEnv() {
+    let customPath = "/tmp/custom/libtunn.dylib"
+    let withEnv = TunnHardwareLibtunnCallbacks.candidateMacOSDylibPaths(
+      environment: ["TUNN_DIAL_LIB": customPath]
+    )
+    #expect(withEnv.first == customPath)
+    #expect(withEnv.contains("@rpath/libtunn.dylib"))
+
+    let withEmptyEnv = TunnHardwareLibtunnCallbacks.candidateMacOSDylibPaths(
+      environment: ["TUNN_DIAL_LIB": ""]
+    )
+    #expect(!withEmptyEnv.contains(""))
+    #expect(withEmptyEnv.first != customPath)
+
+    let withDuplicateEnv = TunnHardwareLibtunnCallbacks.candidateMacOSDylibPaths(
+      environment: ["TUNN_DIAL_LIB": "@rpath/libtunn.dylib"]
+    )
+    #expect(withDuplicateEnv.first == "@rpath/libtunn.dylib")
+    #expect(withDuplicateEnv.filter { $0 == "@rpath/libtunn.dylib" }.count == 1)
+  }
+
+  @Test func signTrampolineHandlesOutOfRangeSizeTWithoutTrapping() throws {
+    defer { TunnHardwareLibtunnCallbacks.resetHandlersForTesting() }
+
+    let key = P256.Signing.PrivateKey()
+    let message = Data("size-t-bounds-test".utf8)
+    let expectedDER = try key.signature(for: message).derRepresentation
+
+    var signCalls = 0
+    TunnHardwareLibtunnCallbacks.signHandler = { _, _ in
+      signCalls += 1
+      return expectedDER
+    }
+
+    var dummyPayload: UInt8 = 0x42
+    var outSig = [UInt8](repeating: 0, count: 128)
+    var outSigLen: size_t = 99
+
+    // C unsigned size_t > Int.max arrives as negative Darwin.size_t (e.g. bitPattern: UInt.max);
+    // must return -1 cleanly rather than trapping in Data(bytes:count:).
+    let overflowSizeT = size_t(bitPattern: UInt.max)
+    let overflowRC: Int32 = "bounds-key".withCString { cKey in
+      withUnsafePointer(to: &dummyPayload) { pPtr in
+        outSig.withUnsafeMutableBufferPointer { oBuf in
+          TunnHardwareLibtunnCallbacks.signTrampoline(
+            cKey,
+            pPtr,
+            overflowSizeT,
+            oBuf.baseAddress,
+            size_t(oBuf.count),
+            &outSigLen
+          )
+        }
+      }
+    }
+    #expect(overflowRC == -1)
+    #expect(outSigLen == 0)
+    #expect(signCalls == 0)
+
+    // Negative/overflow outSigCap must also fail closed without invoking signHandler.
+    outSigLen = 99
+    let overflowCapRC: Int32 = "bounds-key".withCString { cKey in
+      message.withUnsafeBytes { pBuf in
+        outSig.withUnsafeMutableBufferPointer { oBuf in
+          TunnHardwareLibtunnCallbacks.signTrampoline(
+            cKey,
+            pBuf.bindMemory(to: UInt8.self).baseAddress,
+            size_t(message.count),
+            oBuf.baseAddress,
+            overflowSizeT,
+            &outSigLen
+          )
+        }
+      }
+    }
+    #expect(overflowCapRC == -1)
+    #expect(outSigLen == 0)
+    #expect(signCalls == 0)
+
+    // outSigCap == size_t.max must not trap when comparing capacity against DER length.
+    outSigLen = 0
+    let largeCapRC: Int32 = "bounds-key".withCString { cKey in
+      message.withUnsafeBytes { pBuf in
+        outSig.withUnsafeMutableBufferPointer { oBuf in
+          TunnHardwareLibtunnCallbacks.signTrampoline(
+            cKey,
+            pBuf.bindMemory(to: UInt8.self).baseAddress,
+            size_t(message.count),
+            oBuf.baseAddress,
+            size_t.max,
+            &outSigLen
+          )
+        }
+      }
+    }
+    #expect(largeCapRC == 0)
+    #expect(outSigLen == size_t(expectedDER.count))
+    #expect(Data(outSig.prefix(Int(outSigLen))) == expectedDER)
+    #expect(signCalls == 1)
+  }
 }

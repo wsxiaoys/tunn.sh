@@ -116,8 +116,8 @@ enum TunnHardwareLibtunnCallbacks {
     let payload: Data
     if payloadLen == 0 {
       payload = Data()
-    } else if let payloadPtr = payloadPtr {
-      payload = Data(bytes: payloadPtr, count: Int(payloadLen))
+    } else if let payloadPtr = payloadPtr, let count = Int(exactly: payloadLen), count > 0 {
+      payload = Data(bytes: payloadPtr, count: count)
     } else {
       return -1
     }
@@ -125,7 +125,7 @@ enum TunnHardwareLibtunnCallbacks {
     do {
       let rawSig = try signHandler(keyId, payload)
       let canonicalDER = try HardwareKeyStore.canonicalizeECDSAP256SignatureDER(rawSig)
-      guard !canonicalDER.isEmpty, canonicalDER.count <= Int(outSigCap) else {
+      guard !canonicalDER.isEmpty, size_t(canonicalDER.count) <= outSigCap else {
         return -1
       }
       canonicalDER.withUnsafeBytes { src in
@@ -301,10 +301,18 @@ enum TunnHardwareLibtunnCallbacks {
       return (setSigner, setECDH)
     }
 
-    private static func candidateMacOSDylibPaths() -> [String] {
+    static func candidateMacOSDylibPaths(
+      environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String] {
       var paths: [String] = []
+      if let envPath = environment["TUNN_DIAL_LIB"], !envPath.isEmpty {
+        paths.append(envPath)
+      }
       if let frameworksURL = Bundle.main.privateFrameworksURL {
-        paths.append(frameworksURL.appendingPathComponent("libtunn.dylib").path)
+        let frameworksPath = frameworksURL.appendingPathComponent("libtunn.dylib").path
+        if !paths.contains(frameworksPath) {
+          paths.append(frameworksPath)
+        }
       }
       if let execURL = Bundle.main.executableURL {
         let rel = execURL
@@ -316,7 +324,9 @@ enum TunnHardwareLibtunnCallbacks {
           paths.append(rel)
         }
       }
-      paths.append("@rpath/libtunn.dylib")
+      if !paths.contains("@rpath/libtunn.dylib") {
+        paths.append("@rpath/libtunn.dylib")
+      }
       let cwdPath = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
         .appendingPathComponent("macos/Frameworks/libtunn.dylib")
         .path

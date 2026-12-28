@@ -139,12 +139,11 @@ enum HardwareKeyStore {
 
   #if !targetEnvironment(simulator)
     private static func probeSecureEnclaveTransientKey(accessGroup: String?) -> Bool {
-      var accessControlError: Unmanaged<CFError>?
       guard let accessControl = SecAccessControlCreateWithFlags(
         kCFAllocatorDefault,
         kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         [.privateKeyUsage],
-        &accessControlError
+        nil
       ) else {
         return false
       }
@@ -169,8 +168,7 @@ enum HardwareKeyStore {
       #endif
       attributes[kSecPrivateKeyAttrs as String] = privateKeyAttrs
 
-      var cfError: Unmanaged<CFError>?
-      let key = SecKeyCreateRandomKey(attributes as CFDictionary, &cfError)
+      let key = SecKeyCreateRandomKey(attributes as CFDictionary, nil)
       return key != nil
     }
   #endif
@@ -326,11 +324,10 @@ enum HardwareKeyStore {
       kSecAttrKeyClass as String: kSecAttrKeyClassPublic,
       kSecAttrKeySizeInBits as String: 256,
     ]
-    var peerError: Unmanaged<CFError>?
     guard let peerSecKey = SecKeyCreateWithData(
       peerUncompressedPub65 as CFData,
       peerAttrs as CFDictionary,
-      &peerError
+      nil
     ) else {
       throw HardwareKeyStoreError.invalidPublicKey(
         "Failed to import peer NIST P-256 public key."
