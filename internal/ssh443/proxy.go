@@ -77,10 +77,7 @@ func DialWithOptions(ctx context.Context, raw string, opts DialOptions) (net.Con
 	relayKey := CanonicalRelayKey(relay)
 	cachedFP := LoadCachedCallerFP(resolverOpts.StateDir, relayKey)
 
-	var (
-		lastErr        error
-		cachedRejected bool
-	)
+	var lastErr error
 	for _, sg := range signers {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -90,7 +87,8 @@ func DialWithOptions(ctx context.Context, raw string, opts DialOptions) (net.Con
 		if err != nil {
 			if errors.Is(err, errUnauthorized) {
 				if cachedFP != "" && fp == cachedFP {
-					cachedRejected = true
+					_ = ClearCachedCallerFP(resolverOpts.StateDir, relayKey)
+					cachedFP = ""
 				}
 				lastErr = err
 				continue
@@ -101,9 +99,6 @@ func DialWithOptions(ctx context.Context, raw string, opts DialOptions) (net.Con
 			_ = SaveCachedCallerFP(resolverOpts.StateDir, relayKey, fp)
 		}
 		return conn, nil
-	}
-	if cachedRejected {
-		_ = ClearCachedCallerFP(resolverOpts.StateDir, relayKey)
 	}
 	if lastErr == nil {
 		lastErr = errUnauthorized

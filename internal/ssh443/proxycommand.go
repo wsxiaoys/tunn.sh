@@ -40,6 +40,16 @@ func ProxyCommandAuto(exe, tcpHost, tcpPort, url string, identities []string) st
 	return proxyCommandAutoFor(runtime.GOOS, exe, tcpHost, tcpPort, url, identities)
 }
 
+// ProxyCommandWithRelay renders the ssh ProxyCommand value that tunnels an ssh
+// connection directly through the :443 endpoint with an explicit relay target:
+// `<exe> _ssh443 --relay <relay> [-i <id>]… <url>`. Passing --relay lets
+// `_ssh443` resolve `ssh -G <relay>` (IdentityAgent, IdentityFile,
+// IdentitiesOnly, and cached caller fingerprint) without locking into strict
+// `-i` mode for non-explicit identities.
+func ProxyCommandWithRelay(exe, relay, url string, identities []string) string {
+	return proxyCommandWithRelayFor(runtime.GOOS, exe, "", "", relay, url, identities)
+}
+
 func proxyCommandFor(goos, exe, url string, identities []string) string {
 	return proxyCommandWithRelayFor(goos, exe, "", "", "", url, identities)
 }

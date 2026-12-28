@@ -173,6 +173,21 @@ func TestBuildExposeSSHSpecAndRedaction(t *testing.T) {
 	if !hasExpose443ProxyCommand(defJoined) {
 		t.Errorf(":443 ProxyCommand missing in %s", defJoined)
 	}
+	if !strings.Contains(defJoined, "--relay tunn.sh") {
+		t.Errorf(":443 ProxyCommand missing --relay tunn.sh in %s", defJoined)
+	}
+	noIDSpec := buildExposeSSHSpec(
+		prefs.ExposeRule{Name: "web", Target: "127.0.0.1:3000"},
+		"tunn.sh",
+		[]string{"ssh"},
+		true,
+		func(string) (string, bool) { return "wss://tunn.sh:443", true },
+		func() (string, error) { return "/usr/local/bin/tunn", nil },
+	)
+	noIDJoined := strings.Join(noIDSpec.Args, " ")
+	if !strings.Contains(noIDJoined, "--relay tunn.sh") || strings.Contains(noIDJoined, " -i ") {
+		t.Errorf("expose :443 without explicit -i = %s; want --relay tunn.sh and no injected -i", noIDJoined)
+	}
 	if strings.Contains(defJoined, " -- ") {
 		t.Errorf("default rule without flags should not include remote '--' args: %s", defJoined)
 	}

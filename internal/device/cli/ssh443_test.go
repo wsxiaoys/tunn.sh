@@ -18,6 +18,7 @@ import (
 	"time"
 
 	gossh "golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 
 	"tunn.sh/internal/edgehttp"
 	"tunn.sh/internal/mesh"
@@ -98,16 +99,35 @@ func TestSSH443ProxyPolicy(t *testing.T) {
 		t.Fatalf("auto mode with URL invoked resolveSSHIdentity %d times, want 0", idLookups.Load())
 	}
 
-	// always: returns direct :443 ProxyCommand (no --auto) and resolves identity.
+	// always: returns direct :443 ProxyCommand with --relay and only explicit -i
+	// flags (must NOT inject resolveSSHIdentity as strict -i, which would block
+	// IdentityAgent discovery for Secretive / 1Password / agent-only setups).
 	t.Setenv(dialSSH443URLEnv, "")
 	t.Setenv(dialSSH443Env, "always")
 	pc, ok = ssh443Proxy(context.Background(), "tunn.sh", []string{"ssh", "-i", "/keys/caller"})
 	if !ok {
 		t.Fatal("\"always\" must enable the :443 proxy")
 	}
-	if strings.Contains(pc, "--tcp-host") || !strings.Contains(pc, "_ssh443") || !strings.Contains(pc, "wss://tunn.sh:443") ||
-		!strings.Contains(pc, "-i /keys/caller") || !strings.Contains(pc, "-i /keys/resolved") {
-		t.Fatalf("always proxy command = %q; want direct _ssh443 with identities", pc)
+	if strings.Contains(pc, "--tcp-host") || !strings.Contains(pc, "_ssh443") ||
+		!strings.Contains(pc, "--relay tunn.sh") || !strings.Contains(pc, "wss://tunn.sh:443") ||
+		!strings.Contains(pc, "-i /keys/caller") {
+		t.Fatalf("always proxy command = %q; want direct _ssh443 --relay tunn.sh with explicit identity", pc)
+	}
+	if strings.Contains(pc, "/keys/resolved") {
+		t.Fatalf("always proxy command = %q; must not inject resolved default IdentityFile as strict -i", pc)
+	}
+	if idLookups.Load() != 0 {
+		t.Fatalf("always mode invoked resolveSSHIdentity %d times, want 0", idLookups.Load())
+	}
+
+	// always with no explicit -i: emits --relay and zero -i flags so _ssh443
+	// resolves IdentityAgent / IdentityFile / cached FP via ResolveCallerSigners.
+	pcNoID, ok := ssh443Proxy(context.Background(), "tunn.sh", []string{"ssh"})
+	if !ok {
+		t.Fatal("\"always\" without explicit -i must enable the :443 proxy")
+	}
+	if !strings.Contains(pcNoID, "--relay tunn.sh") || strings.Contains(pcNoID, " -i ") {
+		t.Fatalf("always proxy command without explicit -i = %q; want --relay tunn.sh and no -i flag", pcNoID)
 	}
 }
 
@@ -420,20 +440,31 @@ func TestNewSSHCLILazyResolution(t *testing.T) {
 	}
 
 	pc := cli.resolveProxyCmd(context.Background())
-	if !strings.Contains(pc, "_ssh443") || !strings.Contains(pc, "/keys/resolved") {
-		t.Fatalf("lazy resolveProxyCmd = %q, want :443 ProxyCommand with resolved identity", pc)
+	if !strings.Contains(pc, "_ssh443") || !strings.Contains(pc, "--relay tunn.sh") || !strings.Contains(pc, "-i /keys/caller") {
+		t.Fatalf("lazy resolveProxyCmd = %q, want :443 ProxyCommand with --relay and explicit identity", pc)
 	}
-	afterFirst := lookups.Load()
+	if strings.Contains(pc, "/keys/resolved") {
+		t.Fatalf("lazy resolveProxyCmd = %q, must not inject resolved default IdentityFile as strict -i", pc)
+	}
+	if lookups.Load() != 0 {
+		t.Fatalf("always resolveProxyCmd invoked resolveSSHIdentity %d times, want 0", lookups.Load())
+	}
+
+	// Result stays cached even if policy env changes, until RetireStalePool invalidates it.
+	t.Setenv(dialSSH443Env, "off")
 	if pc2 := cli.resolveProxyCmd(context.Background()); pc2 != pc {
 		t.Fatalf("cached resolveProxyCmd = %q, want %q", pc2, pc)
 	}
-	if lookups.Load() != afterFirst {
-		t.Fatalf("cached resolveProxyCmd re-ran lookup (%d -> %d)", afterFirst, lookups.Load())
-	}
 
 	cli.RetireStalePool(time.Now())
-	if lookups.Load() != afterFirst {
-		t.Fatalf("RetireStalePool synchronously ran lookup (%d -> %d)", afterFirst, lookups.Load())
+	cli.proxyMu.Lock()
+	resolvedAfterRetire := cli.proxyResolved
+	cli.proxyMu.Unlock()
+	if resolvedAfterRetire {
+		t.Fatal("RetireStalePool must invalidate cache without synchronously re-resolving")
+	}
+	if pc3 := cli.resolveProxyCmd(context.Background()); pc3 != "" {
+		t.Fatalf("post-retire resolveProxyCmd(off) = %q, want empty", pc3)
 	}
 }
 
@@ -744,5 +775,109 @@ func TestRetireStalePoolProxyCacheCutoff(t *testing.T) {
 	tr.RetireStalePool(time.Time{})
 	if pc := tr.resolveProxyCmd(context.Background()); pc != "" {
 		t.Fatalf("resolveProxyCmd after zero cutoff = %q, want empty", pc)
+	}
+}
+
+// TestSSH443AlwaysModeUsesIdentityAgentWithoutStrictIdentityFile verifies that
+// TUNN_SSH_443=always does not convert `ssh -G`'s default IdentityFile
+// (e.g. ~/.ssh/id_rsa) into a strict `-i` flag that would block an agent-only
+// IdentityAgent (such as Secretive or 1Password SSH Agent).
+func TestSSH443AlwaysModeUsesIdentityAgentWithoutStrictIdentityFile(t *testing.T) {
+	backAddr := startEchoTCP(t, "ws443:")
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := gossh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateRoom(store.KeyString(signer.PublicKey())); err != nil {
+		t.Fatal(err)
+	}
+	srv := edgehttp.New(edgehttp.Config{
+		Mesh:      mesh.New(st),
+		HandleSSH: dialAndSplice(backAddr),
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	// Serve the enrolled key only from a dedicated IdentityAgent socket (no key files on disk).
+	kr := agent.NewKeyring()
+	if err := kr.Add(agent.AddedKey{PrivateKey: priv}); err != nil {
+		t.Fatal(err)
+	}
+	sockDir, err := os.MkdirTemp("", "tsock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "a.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = agent.ServeAgent(kr, c)
+			}(c)
+		}
+	}()
+
+	origResolve := resolveSSHIdentity
+	resolveSSHIdentity = func([]string, string, string) string {
+		return filepath.Join(t.TempDir(), "id_rsa") // non-existent default IdentityFile from ssh -G
+	}
+	t.Cleanup(func() { resolveSSHIdentity = origResolve })
+
+	t.Setenv(dialSSH443Env, "always")
+	t.Setenv(dialSSH443URLEnv, wsURL)
+	pc, ok := ssh443Proxy(context.Background(), "tunn.sh", []string{"ssh"})
+	if !ok {
+		t.Fatal("ssh443Proxy(always) returned ok=false")
+	}
+	if !strings.Contains(pc, "--relay tunn.sh") || strings.Contains(pc, " -i ") {
+		t.Fatalf("ssh443Proxy(always) = %q; want --relay tunn.sh without injected -i", pc)
+	}
+
+	// Simulate what `tunn _ssh443 --relay tunn.sh <url>` executes with SSH_AUTH_SOCK=""
+	// and `ssh -G` reporting IdentityAgent + default IdentityFile ~/.ssh/id_rsa.
+	conn, err := ssh443.DialWithOptions(context.Background(), wsURL, ssh443.DialOptions{
+		Relay:    "tunn.sh",
+		StateDir: t.TempDir(),
+		SignerOptions: &ssh443.CallerSignerOptions{
+			UserHome: func() (string, error) { return t.TempDir(), nil },
+			Getenv:   func(string) string { return "" },
+			RunSSHG: func(_ context.Context, _ []string, _ string) ([]byte, error) {
+				return []byte("identityagent " + sock + "\nidentityfile ~/.ssh/id_rsa\n"), nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialWithOptions(always + IdentityAgent): %v", err)
+	}
+	defer conn.Close()
+	if _, err := io.WriteString(conn, "hello-agent\n"); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 64)
+	n, err := conn.Read(buf)
+	if err != nil && n == 0 {
+		t.Fatal(err)
+	}
+	if got := string(buf[:n]); got != "ws443:hello-agent\n" {
+		t.Fatalf("output = %q, want %q", got, "ws443:hello-agent\n")
 	}
 }

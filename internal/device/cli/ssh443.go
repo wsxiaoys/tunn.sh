@@ -60,7 +60,10 @@ type SSH443AutoConfig struct {
 //     TCP probes and ZERO `ssh -G` subprocess overhead; `_ssh443 --tcp-host ... --relay ...` runs
 //     true concurrent Happy Eyeballs (ssh443.DialSSH443Auto) and splices the
 //     winning socket directly to OpenSSH.
-//   - "always": returns `tunn _ssh443 [-i ...] <url>` targeting :443 directly.
+//   - "always": returns `tunn _ssh443 --relay <relay> [-i ...] <url>` targeting
+//     :443 directly, passing only explicit -i flags so `_ssh443` resolves
+//     `ssh -G` (IdentityAgent, IdentityFile, IdentitiesOnly, cached caller FP)
+//     through the unified ResolveCallerSigners pipeline.
 func ssh443Proxy(_ context.Context, relay string, sshCmd []string) (string, bool) {
 	mode := ssh443.SSH443Mode()
 	if mode == "off" {
@@ -82,14 +85,7 @@ func ssh443Proxy(_ context.Context, relay string, sshCmd []string) (string, bool
 	if mode == "auto" {
 		return ssh443.AutoProxyCommand(exe, relay, url, ids), true
 	}
-	host, port := ssh443.SplitRelay(relay)
-	if port == "" {
-		port = "22"
-	}
-	if id := resolveSSHIdentity(sshCmd, host, port); id != "" && !slices.Contains(ids, id) {
-		ids = append(ids, id)
-	}
-	return ssh443.ProxyCommand(exe, url, ids), true
+	return ssh443.ProxyCommandWithRelay(exe, relay, url, ids), true
 }
 
 // resolveSSHIdentity resolves the ssh IdentityFile for a relay host/port. It
@@ -150,9 +146,16 @@ func ProxySSH443Auto(ctx context.Context, cfg SSH443AutoConfig) error {
 			HintIdentities: hintIDs,
 		})
 	}
-	conn, err := ssh443.DialSSH443Auto(ctx, dialTCP, dialWS)
+	conn, usedWS, err := ssh443.DialSSH443AutoResult(ctx, dialTCP, dialWS)
 	if err != nil {
 		return err
+	}
+	if path := os.Getenv(ssh443.TransportReportEnv); path != "" {
+		label := "22"
+		if usedWS {
+			label = "443"
+		}
+		_ = os.WriteFile(path, []byte(label), 0o600)
 	}
 	return spliceRelayConn(ctx, conn, cfg.Stdin, cfg.Stdout)
 }

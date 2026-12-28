@@ -102,9 +102,21 @@ func TestSSHArgsFallback(t *testing.T) {
 		t.Fatalf("fallback ssh args lack a ProxyCommand: %v", fb)
 	}
 	pc := strings.TrimPrefix(fb[i], "ProxyCommand=")
-	if !strings.Contains(pc, "_ssh443") || !strings.Contains(pc, "-i /keys/node") ||
-		!strings.Contains(pc, "wss://tunn.sh:443") {
-		t.Fatalf("ProxyCommand = %q; want the bridge, the identity and the :443 url", pc)
+	if !strings.Contains(pc, "_ssh443") || !strings.Contains(pc, "--relay tunn.sh") ||
+		!strings.Contains(pc, "-i /keys/node") || !strings.Contains(pc, "wss://tunn.sh:443") {
+		t.Fatalf("ProxyCommand = %q; want the bridge, --relay, the identity and the :443 url", pc)
+	}
+
+	// Without an explicit -i on cfg.SSH, ProxyCommand must pass --relay and
+	// omit -i so _ssh443 does not lock into strict -i mode and block IdentityAgent.
+	noIDFB := sshArgs(Config{Server: "tunn.sh", SSH: []string{"ssh"}}, true)
+	j := slices.IndexFunc(noIDFB, func(s string) bool { return strings.HasPrefix(s, "ProxyCommand=") })
+	if j < 0 {
+		t.Fatalf("no-id fallback ssh args lack a ProxyCommand: %v", noIDFB)
+	}
+	noIDPC := strings.TrimPrefix(noIDFB[j], "ProxyCommand=")
+	if !strings.Contains(noIDPC, "--relay tunn.sh") || strings.Contains(noIDPC, " -i ") {
+		t.Fatalf("no-id fallback ProxyCommand = %q; want --relay tunn.sh without injected -i", noIDPC)
 	}
 	// The direct identity options and the subsystem request are still present.
 	if !strings.Contains(strings.Join(fb, " "), "-i /keys/node") || fb[len(fb)-1] != "tunn.sh" {

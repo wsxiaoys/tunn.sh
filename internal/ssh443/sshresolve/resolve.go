@@ -27,7 +27,11 @@ func BuildSSHGArgs(sshCmd []string, relay string) (string, []string) {
 		prog = sshCmd[0]
 		args = append(args, sshCmd[1:]...)
 	}
-	host, port := splitRelayHostPort(relay)
+	relay = strings.TrimSpace(relay)
+	if relay == "" {
+		relay = "tunn.sh"
+	}
+	host, port := ssh443.SplitRelay(relay)
 	args = append(args, "-G")
 	if port != "" && port != "22" {
 		args = append(args, "-p", port)
@@ -36,29 +40,15 @@ func BuildSSHGArgs(sshCmd []string, relay string) (string, []string) {
 	return prog, args
 }
 
-func splitRelayHostPort(relay string) (host, port string) {
-	relay = strings.TrimSpace(relay)
-	if relay == "" {
-		return "tunn.sh", ""
-	}
-	if h, p, err := net.SplitHostPort(relay); err == nil {
-		return h, p
-	}
-	if len(relay) >= 2 && relay[0] == '[' && relay[len(relay)-1] == ']' {
-		return relay[1 : len(relay)-1], ""
-	}
-	return relay, ""
-}
-
 func resolveCmd(sshCmd []string, host, port string) *exec.Cmd {
-	return resolveCmdContext(context.Background(), sshCmd, host, port)
-}
-
-func resolveCmdContext(ctx context.Context, sshCmd []string, host, port string) *exec.Cmd {
 	relay := host
 	if port != "" && port != "22" {
 		relay = net.JoinHostPort(host, port)
 	}
+	return runSSHGCmd(context.Background(), sshCmd, relay)
+}
+
+func runSSHGCmd(ctx context.Context, sshCmd []string, relay string) *exec.Cmd {
 	prog, args := BuildSSHGArgs(sshCmd, relay)
 	cmd := exec.CommandContext(ctx, prog, args...)
 	cmd.Env = env.SubprocessEnv()
@@ -68,8 +58,7 @@ func resolveCmdContext(ctx context.Context, sshCmd []string, host, port string) 
 
 // RunSSHG executes `ssh -G` for relay (no network I/O) and returns its stdout.
 func RunSSHG(ctx context.Context, sshCmd []string, relay string) ([]byte, error) {
-	host, port := splitRelayHostPort(relay)
-	return resolveCmdContext(ctx, sshCmd, host, port).Output()
+	return runSSHGCmd(ctx, sshCmd, relay).Output()
 }
 
 // ResolveIdentity returns the expanded filesystem path of the private key

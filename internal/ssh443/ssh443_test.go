@@ -199,6 +199,17 @@ func TestAutoProxyCommandForOS(t *testing.T) {
 	if strings.Contains(winGot, "'") {
 		t.Errorf("windows autoProxyCommandFor must not use single quotes: %s", winGot)
 	}
+
+	relayUnix := proxyCommandWithRelayFor("linux", "/opt/my dir/tunn", "", "", "tunn.sh", "wss://tunn.sh:443", nil)
+	relayUnixWant := `'/opt/my dir/tunn' _ssh443 --relay tunn.sh wss://tunn.sh:443`
+	if relayUnix != relayUnixWant {
+		t.Errorf("linux proxyCommandWithRelayFor =\n%s\nwant\n%s", relayUnix, relayUnixWant)
+	}
+	relayWin := proxyCommandWithRelayFor("windows", `C:\Users\dev user\.cache\tunn.sh\tunn.exe`, "", "", "tunn.sh", "wss://tunn.sh:443", nil)
+	relayWinWant := `"C:/Users/dev user/.cache/tunn.sh/tunn.exe" _ssh443 --relay tunn.sh wss://tunn.sh:443`
+	if relayWin != relayWinWant {
+		t.Errorf("windows proxyCommandWithRelayFor =\n%s\nwant\n%s", relayWin, relayWinWant)
+	}
 }
 
 func startTestAgent(t *testing.T, keys ...any) string {

@@ -383,6 +383,9 @@ func TestResolveCallerSignersExplicitSKIdentity(t *testing.T) {
 	if err := CheckIdentityWithOptions(context.Background(), skEdPath, CallerSignerOptions{
 		UserHome: func() (string, error) { return home, nil },
 		Getenv:   func(string) string { return "" },
+		DialAgent: func(context.Context, string) (io.ReadWriteCloser, error) {
+			return nil, errors.New("no agent")
+		},
 	}); err != nil {
 		t.Fatalf("CheckIdentity(sk stub) = %v, want nil", err)
 	}
@@ -752,6 +755,28 @@ func TestDialWithOptionsCallerKeyCacheLifecycle(t *testing.T) {
 	if got := LoadCachedCallerFP(stateDir, "tunn.sh"); got != "" {
 		t.Fatalf("cached FP after full rejection = %q, want empty", got)
 	}
+
+	// 5. Cached key rejected (401) followed by non-auth transport error (503) on
+	//    next key still clears the stale cached fingerprint immediately.
+	if err := SaveCachedCallerFP(stateDir, "tunn.sh", fp1); err != nil {
+		t.Fatalf("SaveCachedCallerFP: %v", err)
+	}
+	var seq atomic.Int32
+	srvMixed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if seq.Add(1) == 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srvMixed.Close)
+	wsURLMixed := "ws" + strings.TrimPrefix(srvMixed.URL, "http")
+	if _, err := DialWithOptions(ctx, wsURLMixed, dialOpts); err == nil || errors.Is(err, errUnauthorized) {
+		t.Fatalf("mixed DialWithOptions err = %v, want non-auth 503 error", err)
+	}
+	if got := LoadCachedCallerFP(stateDir, "tunn.sh"); got != "" {
+		t.Fatalf("cached FP after cached-401 + next-503 = %q, want empty", got)
+	}
 }
 
 func TestCanonicalRelayKeyAndWSURL(t *testing.T) {
@@ -785,6 +810,29 @@ func TestCanonicalRelayKeyAndWSURL(t *testing.T) {
 	} {
 		if got := RelayKeyFromWSURL(tc.url); got != tc.want {
 			t.Errorf("RelayKeyFromWSURL(%q) = %q, want %q", tc.url, got, tc.want)
+		}
+	}
+}
+
+func TestIsWindowsNamedPipe(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		addr string
+		want bool
+	}{
+		{`\\.\pipe\openssh-ssh-agent`, true},
+		{`//./pipe/openssh-ssh-agent`, true},
+		{`\\.\PIPE\OpenSSH-SSH-Agent`, true},
+		{`\\?\pipe\custom`, true},
+		{`//?/pipe/custom`, true},
+		{`C:\Users\u\agent.sock`, false},
+		{`C:/Users/u/agent.sock`, false},
+		{`/tmp/agent.sock`, false},
+		{`\\server\share\pipe`, false},
+		{"", false},
+	} {
+		if got := isWindowsNamedPipe(tc.addr); got != tc.want {
+			t.Errorf("isWindowsNamedPipe(%q) = %v, want %v", tc.addr, got, tc.want)
 		}
 	}
 }

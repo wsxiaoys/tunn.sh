@@ -27,10 +27,14 @@ const (
 	SSH443AutoHeadStart = 250 * time.Millisecond
 )
 
-// SplitRelay splits an ssh host ("tunn.sh") from an optional port.
+// SplitRelay splits an ssh host ("tunn.sh") from an optional port, also
+// unwrapping bare bracketed IPv6 literals (e.g. "[::1]" -> "::1", "").
 func SplitRelay(s string) (host, port string) {
 	if h, p, err := net.SplitHostPort(s); err == nil {
 		return h, p
+	}
+	if len(s) >= 2 && s[0] == '[' && s[len(s)-1] == ']' {
+		return s[1 : len(s)-1], ""
 	}
 	return s, ""
 }
