@@ -20,30 +20,25 @@ import (
 func TestAuthRejected(t *testing.T) {
 	t.Parallel()
 	h, cl, sc, _ := connect(t, ServerDefaults(), ClientDefaults())
-	cc := cl.Conn()
-	sid := cl.SID()
-
-	bad := make([]byte, HMACLen)
-	if typ := attemptReattach(t, h.m, sid, 0, bad); typ != frameInvalid {
-		t.Fatalf("wrong HMAC: got frame %d, want frameInvalid", typ)
-	}
 
 	var unknown SID
 	if _, err := rand.Read(unknown[:]); err != nil {
 		t.Fatal(err)
 	}
-	if typ := attemptReattach(t, h.m, unknown, 0, bad); typ != frameInvalid {
-		t.Fatalf("unknown sid: got frame %d, want frameInvalid", typ)
+	bad := make([]byte, HMACLen)
+	for _, tc := range []struct {
+		name string
+		sid  SID
+	}{
+		{"wrong_hmac", cl.SID()},
+		{"unknown_sid", unknown},
+	} {
+		if typ := attemptReattach(t, h.m, tc.sid, 0, bad); typ != frameInvalid {
+			t.Fatalf("%s: got frame %d, want frameInvalid", tc.name, typ)
+		}
 	}
 
-	// The live session must be untouched.
-	msg := []byte("still alive")
-	if _, err := cc.Write(msg); err != nil {
-		t.Fatal(err)
-	}
-	if got := readN(t, sc, len(msg)); !bytes.Equal(got, msg) {
-		t.Fatalf("live session disturbed: got %q", got)
-	}
+	assertDeliver(t, cl.Conn(), sc, "still alive")
 }
 
 // TestReattachRejectsReplayedEpoch verifies that replaying an already-used (or
@@ -55,13 +50,7 @@ func TestReattachRejectsReplayedEpoch(t *testing.T) {
 	cc := cl.Conn()
 	sid := cl.SID()
 
-	// Confirm initial 0-RTT OPEN completed before swapping.
-	if _, err := sc.Write([]byte("ready")); err != nil {
-		t.Fatalf("server write: %v", err)
-	}
-	if got := string(readN(t, cc, 5)); got != "ready" {
-		t.Fatalf("client read = %q, want %q", got, "ready")
-	}
+	assertDeliver(t, sc, cc, "ready")
 
 	// Perform a legitimate live swap so epoch 1 is consumed on the server.
 	c2, s2 := net.Pipe()
@@ -83,24 +72,15 @@ func TestReattachRejectsReplayedEpoch(t *testing.T) {
 		}
 	}
 
-	// Live session must be completely undisturbed.
 	if g := cl.s.genOf(); g != genAfterSwap {
 		t.Fatalf("generation changed on replayed epoch: %d -> %d", genAfterSwap, g)
 	}
-	msg := []byte("still-alive-after-replay")
-	if _, err := cc.Write(msg); err != nil {
-		t.Fatalf("write after replay: %v", err)
-	}
-	if got := readN(t, sc, len(msg)); !bytes.Equal(got, msg) {
-		t.Fatalf("read after replay = %q, want %q", got, msg)
-	}
+	assertDeliver(t, cc, sc, "still-alive-after-replay")
 }
 
 // TestOpenRetryRotatesSIDAfterAmbiguousDrop proves that when the initial OPEN
 // reaches the server (registering c.sid) but the transport drops before the
-// client reads frameOK (e.g. a 0-RTT connection killed by the watchdog), the
-// client rotates its SID before retrying OPEN instead of looping on duplicate
-// SID rejections for the entire grace window.
+// client reads frameOK, the client rotates its SID before retrying OPEN.
 func TestOpenRetryRotatesSIDAfterAmbiguousDrop(t *testing.T) {
 	t.Parallel()
 	cfg := Config{
@@ -111,21 +91,8 @@ func TestOpenRetryRotatesSIDAfterAmbiguousDrop(t *testing.T) {
 		Backoff:          []time.Duration{10 * time.Millisecond},
 	}
 	m := NewManager(cfg)
-	defer m.Close()
-
-	// Drain accepted server sessions so serveOpen doesn't block on m.accept.
-	go func() {
-		for {
-			vc, err := m.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				_, _ = io.Copy(c, c)
-			}(vc)
-		}
-	}()
+	t.Cleanup(func() { _ = m.Close() })
+	serveEchoAccept(m)
 
 	var attempt atomic.Int32
 	dial := func() (net.Conn, error) {
@@ -136,9 +103,14 @@ func TestOpenRetryRotatesSIDAfterAmbiguousDrop(t *testing.T) {
 			// before frameOK can be read — leaving the first SID registered on
 			// the server while c.opened stays false.
 			var dropOnce sync.Once
-			dropClient := func() { dropOnce.Do(func() { _ = cConn.Close() }) }
 			go func() {
-				_ = m.Serve(&dropAfterReadConn{Conn: sConn, onWrite: dropClient})
+				_ = m.Serve(&hookConn{
+					Conn: sConn,
+					onWrite: func([]byte) (int, error, bool) {
+						dropOnce.Do(func() { _ = cConn.Close() })
+						return 0, nil, false
+					},
+				})
 			}()
 			return cConn, nil
 		}
@@ -153,7 +125,9 @@ func TestOpenRetryRotatesSIDAfterAmbiguousDrop(t *testing.T) {
 	firstSID := cl.SID()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	go func() { _ = cl.Run(ctx) }()
+	done := make(chan struct{})
+	go func() { _ = cl.Run(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); _ = cl.Close(); <-done })
 
 	select {
 	case <-cl.Ready():
@@ -163,156 +137,49 @@ func TestOpenRetryRotatesSIDAfterAmbiguousDrop(t *testing.T) {
 	// With 0-RTT pipelined OPEN, Ready() closes as soon as frameOpen is written.
 	// Send a probe payload and read its echo to verify that after attempt 1 drops
 	// before frameOK, attempt 2 rotates the SID and succeeds.
-	if _, err := cl.Conn().Write([]byte("ping")); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	got := readN(t, cl.Conn(), len("ping"))
-	if string(got) != "ping" {
-		t.Fatalf("echo = %q, want %q", got, "ping")
-	}
+	assertDeliver(t, cl.Conn(), cl.Conn(), "ping")
 	if cl.SID() == firstSID {
 		t.Fatal("client kept the same SID after failed OPEN; want rotated SID")
 	}
-	_ = cl.Close()
-}
-
-type dropAfterReadConn struct {
-	net.Conn
-	onWrite func()
-}
-
-func (d *dropAfterReadConn) Write(p []byte) (int, error) {
-	// Server is about to write frameOK after registering the SID: drop client.
-	d.onWrite()
-	return d.Conn.Write(p)
 }
 
 // TestReattachReleasesHandshakeSemaphore proves that Manager.serveReattach
 // releases its m.sem slot right after the REATTACH handshake completes, rather
-// than holding it for the entire lifetime of sess.serve. With
-// MaxPendingHandshakes == 1, session 2 must still be able to REATTACH while
-// session 1 is actively serving after its own REATTACH.
+// than holding it for the entire lifetime of sess.serve.
 func TestReattachReleasesHandshakeSemaphore(t *testing.T) {
 	t.Parallel()
-	cfg := ServerDefaults()
-	cfg.MaxPendingHandshakes = 1
-	m := NewManager(cfg)
-	defer m.Close()
+	scfg := ServerDefaults()
+	scfg.MaxPendingHandshakes = 1
+	h := newHarness(t, scfg)
 
-	var serverConns []*VirtualConn
-	connCh := make(chan *VirtualConn, 4)
-	go func() {
-		for {
-			vc, err := m.Accept()
-			if err != nil {
-				return
-			}
-			connCh <- vc
-		}
-	}()
+	ccfg := ClientDefaults()
+	ccfg.Backoff = []time.Duration{10 * time.Millisecond}
 
-	makeClient := func() (*Client, func(), func()) {
-		var mu sync.Mutex
-		var last *cuttableConn
-		dial := func() (net.Conn, error) {
-			cc, sc := net.Pipe()
-			cut := &cuttableConn{Conn: cc}
-			mu.Lock()
-			last = cut
-			mu.Unlock()
-			go m.Serve(sc)
-			return cut, nil
+	s1 := openTrackedSession(t, h, ccfg)
+	s2 := openTrackedSession(t, h, ccfg)
+
+	reattachAndVerify := func(name string, s *trackedSession, msg string) {
+		ev := make(chan bool, 8)
+		s.cl.OnTransport(func(up bool) { ev <- up })
+		defer s.cl.OnTransport(nil)
+		if !nextTransportEvent(t, ev) {
+			t.Fatalf("%s initial transport state = false, want true", name)
 		}
-		ccfg := ClientDefaults()
-		ccfg.Backoff = []time.Duration{10 * time.Millisecond}
-		cl, err := NewClient(dial, ccfg)
-		if err != nil {
-			t.Fatal(err)
+		s.cut()
+		if nextTransportEvent(t, ev) {
+			t.Fatalf("%s expected detach event", name)
 		}
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan error, 1)
-		go func() { done <- cl.Run(ctx) }()
-		select {
-		case <-cl.Ready():
-		case err := <-done:
-			t.Fatalf("client exited before ready: %v", err)
-		case <-time.After(5 * time.Second):
-			t.Fatal("client never became ready")
+		s.allowRedial(true)
+		if !nextTransportEvent(t, ev) {
+			t.Fatalf("%s expected reattach event", name)
 		}
-		cut := func() {
-			mu.Lock()
-			c := last
-			mu.Unlock()
-			if c != nil {
-				c.cut()
-			}
-		}
-		stop := func() {
-			cancel()
-			_ = cl.Close()
-			<-done
-		}
-		return cl, cut, stop
+		assertDeliver(t, s.cl.Conn(), s.sc, msg)
 	}
 
-	cl1, cut1, stop1 := makeClient()
-	defer stop1()
-	select {
-	case vc := <-connCh:
-		serverConns = append(serverConns, vc)
-	case <-time.After(5 * time.Second):
-		t.Fatal("server never accepted session 1")
-	}
-
-	cl2, cut2, stop2 := makeClient()
-	defer stop2()
-	select {
-	case vc := <-connCh:
-		serverConns = append(serverConns, vc)
-	case <-time.After(5 * time.Second):
-		t.Fatal("server never accepted session 2")
-	}
-
-	// Reattach session 1 and verify it stays connected and serves traffic.
-	ev1 := make(chan bool, 8)
-	cl1.OnTransport(func(up bool) { ev1 <- up })
-	if !nextTransportEvent(t, ev1) {
-		t.Fatal("session 1 initial transport state = false, want true")
-	}
-	cut1()
-	if nextTransportEvent(t, ev1) {
-		t.Fatal("session 1 expected detach event")
-	}
-	if !nextTransportEvent(t, ev1) {
-		t.Fatal("session 1 expected reattach event")
-	}
-	if _, err := cl1.Conn().Write([]byte("ping1")); err != nil {
-		t.Fatalf("session 1 write after reattach: %v", err)
-	}
-	if got := string(readN(t, serverConns[0], 5)); got != "ping1" {
-		t.Fatalf("session 1 server read = %q, want ping1", got)
-	}
-
-	// While session 1 is actively serving after REATTACH, session 2 must also
-	// be able to REATTACH without hitting ErrSessionLimit / codeBusy.
-	ev2 := make(chan bool, 8)
-	cl2.OnTransport(func(up bool) { ev2 <- up })
-	if !nextTransportEvent(t, ev2) {
-		t.Fatal("session 2 initial transport state = false, want true")
-	}
-	cut2()
-	if nextTransportEvent(t, ev2) {
-		t.Fatal("session 2 expected detach event")
-	}
-	if !nextTransportEvent(t, ev2) {
-		t.Fatal("session 2 expected reattach event while session 1 is serving")
-	}
-	if _, err := cl2.Conn().Write([]byte("ping2")); err != nil {
-		t.Fatalf("session 2 write after reattach: %v", err)
-	}
-	if got := string(readN(t, serverConns[1], 5)); got != "ping2" {
-		t.Fatalf("session 2 server read = %q, want ping2", got)
-	}
+	// Reattach session 1 and keep it serving; session 2 must then also REATTACH
+	// without hitting ErrSessionLimit / codeBusy.
+	reattachAndVerify("session 1", s1, "ping1")
+	reattachAndVerify("session 2", s2, "ping2")
 }
 
 func TestOpenSingleWriteAndZeroRTTPipeline(t *testing.T) {
@@ -408,8 +275,6 @@ func TestOpenSingleWriteAndZeroRTTPipeline(t *testing.T) {
 			cl := h.newClient(func() (net.Conn, error) {
 				switch attempt.Add(1) {
 				case 1:
-					// Never send frameOK on transport 1; we will close c1 once
-					// the pipelined bytes have been written onto c1.
 					return c1, nil
 				case 2:
 					h.serve(s2)
@@ -422,34 +287,25 @@ func TestOpenSingleWriteAndZeroRTTPipeline(t *testing.T) {
 			h.run()
 			h.waitReady()
 
-			// Pipeline payload right behind frameOpen before frameOK arrives.
 			if _, err := cl.Conn().Write(payload); err != nil {
 				t.Fatalf("pipelined write: %v", err)
 			}
 
-			// Wait until writeLoop has flushed up to the in-flight cap
-			// (sentOffset == MaxBackup) onto c1 while openPending is still true.
 			synctest.Wait()
-			cl.s.mu.Lock()
-			sent := cl.s.sentOffset
-			pending := cl.s.openPending
-			outStart := cl.s.out.start
-			cl.s.mu.Unlock()
-			if sent != uint64(ccfg.MaxBackup) {
-				t.Fatalf("sentOffset on attempt 1 = %d, want %d", sent, ccfg.MaxBackup)
+			snap := snapSession(cl.s)
+			if snap.sent != uint64(ccfg.MaxBackup) {
+				t.Fatalf("sentOffset on attempt 1 = %d, want %d", snap.sent, ccfg.MaxBackup)
 			}
-			if !pending {
+			if !snap.openPend {
 				t.Fatal("expected openPending=true before frameOK")
 			}
-			if outStart != 0 {
-				t.Fatalf("out.start trimmed to %d before frameOK; want 0", outStart)
+			if snap.outStart != 0 {
+				t.Fatalf("out.start trimmed to %d before frameOK; want 0", snap.outStart)
 			}
 
-			// Drop transport 1 before frameOK arrives.
 			_ = c1.Close()
 			_ = s1.Close()
 
-			// Attempt 2 must rotate SID and replay all pipelined bytes from offset 0.
 			sc := h.accept()
 			got := make([]byte, len(payload))
 			if _, err := io.ReadFull(sc, got); err != nil {
@@ -462,19 +318,7 @@ func TestOpenSingleWriteAndZeroRTTPipeline(t *testing.T) {
 				t.Fatal("SID was not rotated after unconfirmed OPEN drop")
 			}
 
-			// Verify steady-state bidirectional traffic after recovery.
-			const tail = "post-retry-ok"
-			if _, err := sc.Write([]byte(tail)); err != nil {
-				t.Fatalf("server write: %v", err)
-			}
-			gotTail := make([]byte, len(tail))
-			if _, err := io.ReadFull(cl.Conn(), gotTail); err != nil {
-				t.Fatalf("client read: %v", err)
-			}
-			if string(gotTail) != tail {
-				t.Fatalf("client got %q, want %q", gotTail, tail)
-			}
-
+			assertDeliver(t, sc, cl.Conn(), "post-retry-ok")
 			h.close()
 		})
 	})
@@ -499,27 +343,14 @@ func TestOpenSingleWriteAndZeroRTTPipeline(t *testing.T) {
 			h.serve(s2)
 
 			swapDone := make(chan error, 1)
-			go func() {
-				swapDone <- h.cl.SwapTransport(h.ctx, c2)
-			}()
+			go func() { swapDone <- h.cl.SwapTransport(h.ctx, c2) }()
 
 			sc := h.accept()
 			if err := <-swapDone; err != nil {
 				t.Fatalf("SwapTransport immediately after Ready: %v", err)
 			}
 
-			const msg = "after-serialized-swap"
-			if _, err := h.cl.Conn().Write([]byte(msg)); err != nil {
-				t.Fatalf("client write: %v", err)
-			}
-			buf := make([]byte, len(msg))
-			if _, err := io.ReadFull(sc, buf); err != nil {
-				t.Fatalf("server read: %v", err)
-			}
-			if string(buf) != msg {
-				t.Fatalf("server got %q, want %q", buf, msg)
-			}
-
+			assertDeliver(t, h.cl.Conn(), sc, "after-serialized-swap")
 			h.close()
 		})
 	})
@@ -567,7 +398,6 @@ func TestReattachCompletesInOneRTT(t *testing.T) {
 		}, cfg)
 		h.confirmOpen()
 
-		// Sever the first transport to trigger a reattach over a 50ms one-way pipe.
 		mu.Lock()
 		c1 := firstClient
 		mu.Unlock()
@@ -585,14 +415,7 @@ func TestReattachCompletesInOneRTT(t *testing.T) {
 		mu.Unlock()
 		elapsed := doneAt.Sub(startAt)
 
-		// Verify the reattached session carries data cleanly.
-		if _, err := h.cl.Conn().Write([]byte("ok")); err != nil {
-			t.Fatalf("write after reattach: %v", err)
-		}
-		if got := string(readN(t, h.sc, 2)); got != "ok" {
-			t.Fatalf("read after reattach = %q, want %q", got, "ok")
-		}
-
+		assertDeliver(t, h.cl.Conn(), h.sc, "ok")
 		h.close()
 
 		t.Logf("reattach elapsed from dial() return: %s (oneWay=%s, 1 RTT=%s)", elapsed, oneWay, 2*oneWay)
@@ -605,32 +428,45 @@ func TestReattachCompletesInOneRTT(t *testing.T) {
 func TestInvalidFromCodeFullAndCodeBusy(t *testing.T) {
 	t.Parallel()
 
-	fullErr := invalidFrom([]byte{codeFull})
-	if !errors.Is(fullErr, ErrSessionTableFull) {
-		t.Fatalf("invalidFrom(codeFull) = %v, want ErrSessionTableFull", fullErr)
-	}
-	if errors.Is(fullErr, ErrInvalidSession) {
-		t.Fatalf("invalidFrom(codeFull) must not match ErrInvalidSession")
-	}
-	if errors.Is(fullErr, errBusyServer) {
-		t.Fatalf("invalidFrom(codeFull) must not match errBusyServer")
-	}
-	if !strings.Contains(strings.ToLower(fullErr.Error()), "session table") {
-		t.Fatalf("ErrSessionTableFull message = %q, want it to name the session table", fullErr.Error())
-	}
-	if !isFatal(fullErr) {
-		t.Fatalf("isFatal(ErrSessionTableFull) = false, want true")
-	}
-
-	busyErr := invalidFrom([]byte{codeBusy})
-	if !errors.Is(busyErr, errBusyServer) {
-		t.Fatalf("invalidFrom(codeBusy) = %v, want errBusyServer", busyErr)
-	}
-	if errors.Is(busyErr, ErrSessionTableFull) || errors.Is(busyErr, ErrInvalidSession) {
-		t.Fatalf("invalidFrom(codeBusy) = %v, must be distinct from fatal errors", busyErr)
-	}
-	if isFatal(busyErr) {
-		t.Fatalf("isFatal(errBusyServer) = true, want false (transient)")
+	for _, tc := range []struct {
+		name       string
+		code       byte
+		wantErr    error
+		notErrs    []error
+		wantSubstr string
+		wantFatal  bool
+	}{
+		{
+			name:       "codeFull",
+			code:       codeFull,
+			wantErr:    ErrSessionTableFull,
+			notErrs:    []error{ErrInvalidSession, errBusyServer},
+			wantSubstr: "session table",
+			wantFatal:  true,
+		},
+		{
+			name:      "codeBusy",
+			code:      codeBusy,
+			wantErr:   errBusyServer,
+			notErrs:   []error{ErrSessionTableFull, ErrInvalidSession},
+			wantFatal: false,
+		},
+	} {
+		err := invalidFrom([]byte{tc.code})
+		if !errors.Is(err, tc.wantErr) {
+			t.Fatalf("%s: invalidFrom = %v, want %v", tc.name, err, tc.wantErr)
+		}
+		for _, ne := range tc.notErrs {
+			if errors.Is(err, ne) {
+				t.Fatalf("%s: invalidFrom = %v must not match %v", tc.name, err, ne)
+			}
+		}
+		if tc.wantSubstr != "" && !strings.Contains(strings.ToLower(err.Error()), tc.wantSubstr) {
+			t.Fatalf("%s: error = %q, want substring %q", tc.name, err.Error(), tc.wantSubstr)
+		}
+		if got := isFatal(err); got != tc.wantFatal {
+			t.Fatalf("%s: isFatal = %v, want %v", tc.name, got, tc.wantFatal)
+		}
 	}
 }
 
@@ -641,16 +477,7 @@ func TestClientRunFailsFastOnCodeFull(t *testing.T) {
 	dial := func() (net.Conn, error) {
 		attempts.Add(1)
 		cConn, sConn := net.Pipe()
-		go func() {
-			defer sConn.Close()
-			if err := readMagic(sConn); err != nil {
-				return
-			}
-			if _, _, err := readFrame(sConn); err != nil {
-				return
-			}
-			_ = writeFrame(sConn, frameInvalid, []byte{codeFull})
-		}()
+		respondInvalid(sConn, codeFull)
 		return cConn, nil
 	}
 
@@ -692,19 +519,8 @@ func TestClientRunRetriesCodeBusyAndRecordsDropReason(t *testing.T) {
 	cfg.Backoff = []time.Duration{5 * time.Millisecond}
 
 	m := NewManager(ServerDefaults())
-	defer m.Close()
-	go func() {
-		for {
-			vc, err := m.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				_, _ = io.Copy(c, c)
-			}(vc)
-		}
-	}()
+	t.Cleanup(func() { _ = m.Close() })
+	serveEchoAccept(m)
 
 	var (
 		attempts     atomic.Int32
@@ -715,16 +531,7 @@ func TestClientRunRetriesCodeBusyAndRecordsDropReason(t *testing.T) {
 		n := attempts.Add(1)
 		cConn, sConn := net.Pipe()
 		if n == 1 {
-			go func() {
-				defer sConn.Close()
-				if err := readMagic(sConn); err != nil {
-					return
-				}
-				if _, _, err := readFrame(sConn); err != nil {
-					return
-				}
-				_ = writeFrame(sConn, frameInvalid, []byte{codeBusy})
-			}()
+			respondInvalid(sConn, codeBusy)
 			return cConn, nil
 		}
 		if n == 2 && cl != nil {
@@ -742,8 +549,9 @@ func TestClientRunRetriesCodeBusyAndRecordsDropReason(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- cl.Run(ctx) }()
+	done := make(chan struct{})
+	go func() { _ = cl.Run(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); _ = cl.Close(); <-done })
 
 	select {
 	case dropErr := <-secondDropCh:
@@ -753,12 +561,5 @@ func TestClientRunRetriesCodeBusyAndRecordsDropReason(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("timed out waiting for second dial attempt after transient codeBusy")
 	}
-	if _, err := cl.Conn().Write([]byte("hi")); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	if got := string(readN(t, cl.Conn(), 2)); got != "hi" {
-		t.Fatalf("echo = %q, want %q", got, "hi")
-	}
-	_ = cl.Close()
-	<-done
+	assertDeliver(t, cl.Conn(), cl.Conn(), "hi")
 }

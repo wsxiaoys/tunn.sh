@@ -1,30 +1,22 @@
 package exitdial
 
 import (
-	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"errors"
-	"math/big"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/quic-go/quic-go"
-	"golang.org/x/crypto/ssh"
-
 	"tunn.sh/internal/device/relayssh"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/link/linktest"
 )
 
 func TestDegradedIPTracker(t *testing.T) {
@@ -67,8 +59,7 @@ func TestDegradedIPTracker(t *testing.T) {
 
 	// Advance 2m: IPv4 expires at 3m while IPv6 still has 1m remaining.
 	now = now.Add(2 * time.Minute)
-	got := tracker.SkippedIPs("exit-a")
-	if len(got) != 1 || got[0] != wantV6 {
+	if got := tracker.SkippedIPs("exit-a"); len(got) != 1 || got[0] != wantV6 {
 		t.Fatalf("SkippedIPs after v4 expiry = %v, want [%v]", got, wantV6)
 	}
 
@@ -89,243 +80,11 @@ func TestDegradedIPTracker(t *testing.T) {
 	}
 }
 
-type fakePunchSession struct {
-	resp link.PunchResp
-}
-
-func (f *fakePunchSession) Exchange(_ link.PunchReq) (link.PunchResp, error) {
-	return f.resp, nil
-}
-func (f *fakePunchSession) Close() error { return nil }
-
-type fakeExitRelayTransport struct {
-	punchResp link.PunchResp
-	relayResp link.RelayResp
-}
-
-func (f *fakeExitRelayTransport) StartPunch(_ context.Context) (link.RelayPunch, error) {
-	return &fakePunchSession{resp: f.punchResp}, nil
-}
-
-func (f *fakeExitRelayTransport) Relay(_ context.Context, req link.RelayReq) (link.RelayResp, error) {
-	if !req.Exit {
-		return link.RelayResp{}, errors.New("expected req.Exit == true")
-	}
-	return f.relayResp, nil
-}
-
-func (f *fakeExitRelayTransport) DialRelay(_ context.Context) (link.Duplex, error) {
-	return nil, errors.New("central relay must not be called")
-}
-
-type fakeGenevePacket struct {
-	data []byte
-	addr net.Addr
-}
-
-type fakeGenevePacketConn struct {
-	vni    uint32
-	raw    net.PacketConn
-	rx     chan fakeGenevePacket
-	closed chan struct{}
-	once   sync.Once
-}
-
-func newFakeGenevePacketConn(vni uint32, raw net.PacketConn) *fakeGenevePacketConn {
-	return &fakeGenevePacketConn{
-		vni:    vni,
-		raw:    raw,
-		rx:     make(chan fakeGenevePacket, 128),
-		closed: make(chan struct{}),
-	}
-}
-
-func (c *fakeGenevePacketConn) deliver(addr net.Addr, payload []byte) {
-	cp := append([]byte(nil), payload...)
-	select {
-	case c.rx <- fakeGenevePacket{data: cp, addr: addr}:
-	case <-c.closed:
-	default:
-	}
-}
-
-func (c *fakeGenevePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	select {
-	case pkt := <-c.rx:
-		n := copy(p, pkt.data)
-		return n, pkt.addr, nil
-	case <-c.closed:
-		return 0, nil, net.ErrClosed
-	}
-}
-
-func (c *fakeGenevePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	frame := make([]byte, link.GeneveHeaderLen+len(p))
-	link.WriteGeneveHeader(frame, link.GeneveProtoQUIC, c.vni)
-	copy(frame[link.GeneveHeaderLen:], p)
-	_, err := c.raw.WriteTo(frame, addr)
-	if err != nil {
-		return 0, err
-	}
-	return len(p), nil
-}
-
-func (c *fakeGenevePacketConn) Close() error {
-	c.once.Do(func() { close(c.closed) })
-	return nil
-}
-
-func (c *fakeGenevePacketConn) LocalAddr() net.Addr              { return c.raw.LocalAddr() }
-func (c *fakeGenevePacketConn) SetDeadline(time.Time) error      { return nil }
-func (c *fakeGenevePacketConn) SetReadDeadline(time.Time) error  { return nil }
-func (c *fakeGenevePacketConn) SetWriteDeadline(time.Time) error { return nil }
-
-func startFakeExitGeneveServer(t *testing.T, vni uint32, targetPriv ed25519.PrivateKey, wantToken string, callerSigner ssh.Signer) int {
-	t.Helper()
-	pub := targetPriv.Public().(ed25519.PublicKey)
-	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
-	tmpl := &x509.Certificate{
-		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: "fake-exit-pr"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, targetPriv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: targetPriv}
-	exitTLS := &tls.Config{
-		Certificates:           []tls.Certificate{cert},
-		NextProtos:             []string{link.DirectALPNExit},
-		MinVersion:             tls.VersionTLS13,
-		SessionTicketsDisabled: true,
-	}
-	tlsConf := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{link.DirectALPNExit},
-		MinVersion:   tls.VersionTLS13,
-		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			tok, _, ok := link.ParseDirectSNI(hello.ServerName)
-			if !ok || (wantToken != "" && tok != wantToken) {
-				return nil, errors.New("bad token")
-			}
-			return exitTLS, nil
-		},
-	}
-
-	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	gpc := newFakeGenevePacketConn(vni, pc)
-	tr := &quic.Transport{Conn: gpc}
-	ln, err := tr.Listen(tlsConf, &quic.Config{
-		MaxIncomingStreams:      128,
-		EnableDatagrams:         true,
-		DisablePathMTUDiscovery: true,
-		InitialPacketSize:       1200,
-	})
-	if err != nil {
-		_ = tr.Close()
-		_ = gpc.Close()
-		_ = pc.Close()
-		t.Fatal(err)
-	}
-
-	callerWire := callerSigner.PublicKey().Marshal()
-	callerFP := ssh.FingerprintSHA256(callerSigner.PublicKey())
-	exitSrv := &exit.Server{}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(func() {
-		cancel()
-		_ = gpc.Close()
-		_ = ln.Close()
-		_ = tr.Close()
-		_ = pc.Close()
-	})
-
-	go func() {
-		for {
-			sc, err := ln.Accept(ctx)
-			if err != nil {
-				return
-			}
-			go func(sc *quic.Conn) {
-				st0, err := sc.AcceptStream(ctx)
-				if err != nil {
-					_ = sc.CloseWithError(0, "")
-					return
-				}
-				exitSrv.ServeConn(ctx, sc, st0, exit.ServeOptions{
-					PrefaceTimeout: 5 * time.Second,
-					HostPub:        pub,
-					AuthAndRegister: func(pubKeyWire []byte, fp string, _ *quic.Conn, _ func()) bool {
-						return bytes.Equal(pubKeyWire, callerWire) && fp == callerFP
-					},
-				})
-			}(sc)
-		}
-	}()
-
-	go func() {
-		buf := make([]byte, 65535)
-		var nonce [link.GeneveNonceLen]byte
-		for i := range nonce {
-			nonce[i] = byte(i + 1)
-		}
-		for {
-			n, addr, err := pc.ReadFrom(buf)
-			if err != nil {
-				return
-			}
-			raw := buf[:n]
-			et, gotVNI, ok := link.ParseGeneveHeader(raw)
-			if !ok {
-				continue
-			}
-			switch et {
-			case link.GeneveProtoControl:
-				payload := raw[link.GeneveHeaderLen:]
-				if len(payload) == 0 {
-					continue
-				}
-				switch payload[0] {
-				case link.GeneveBindReq:
-					if _, ok := link.DecodeGeneveBindReq(payload); ok {
-						_, _ = pc.WriteTo(link.EncodeGeneveBindChallenge(gotVNI, nonce), addr)
-					}
-				case link.GeneveBindAnswer:
-					if got, _, ok := link.DecodeGeneveBindAnswer(payload); ok && got == nonce {
-						_, _ = pc.WriteTo(link.EncodeGeneveBindAck(gotVNI), addr)
-					}
-				}
-			case link.GeneveProtoQUIC:
-				if gotVNI == vni {
-					gpc.deliver(addr, raw[link.GeneveHeaderLen:])
-				}
-			}
-		}
-	}()
-
-	return pc.LocalAddr().(*net.UDPAddr).Port
-}
-
 func TestDialerDialExitPeerRelay(t *testing.T) {
 	t.Parallel()
 	callerSigner, _ := testSignerAndHostKey(t)
-	_, targetPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	targetSSHPub, err := ssh.NewPublicKey(targetPriv.Public())
-	if err != nil {
-		t.Fatal(err)
-	}
-	targetHostKeyLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(targetSSHPub)))
+	targetPriv := linktest.TestHostKey(t)
+	targetHostKeyLine := linktest.AuthKeyLine(t, targetPriv)
 
 	// Direct candidate listener that counts packets to verify DialExitPeerRelay never dials it.
 	directPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -346,7 +105,13 @@ func TestDialerDialExitPeerRelay(t *testing.T) {
 	directPort := directPC.LocalAddr().(*net.UDPAddr).Port
 
 	const punchTok = "exitdial-pr-punch-tok"
-	relayPort := startFakeExitGeneveServer(t, 401, targetPriv, punchTok, callerSigner)
+	relayPort := startTestExitServer(t, testExitServerOpts{
+		targetPriv:   targetPriv,
+		callerSigner: callerSigner,
+		wantToken:    punchTok,
+		requireSNI:   true,
+		geneveVNI:    401,
+	})
 
 	var (
 		mu        sync.Mutex
@@ -361,8 +126,8 @@ func TestDialerDialExitPeerRelay(t *testing.T) {
 			mu.Unlock()
 		},
 		NewTransport: func(_ relayssh.RelayClientConfig) link.RelayTransport {
-			return &fakeExitRelayTransport{
-				punchResp: link.PunchResp{
+			return newExitStubTransport(
+				link.PunchResp{
 					OK:      true,
 					HostKey: targetHostKeyLine,
 					Candidates: []link.Candidate{
@@ -370,7 +135,7 @@ func TestDialerDialExitPeerRelay(t *testing.T) {
 						{Type: "srflx", Host: "127.0.0.1", Port: directPort},
 					},
 				},
-				relayResp: link.RelayResp{
+				link.RelayResp{
 					OK: true,
 					Relays: []link.RelayOffer{{
 						Name:          "ext-relay-test",
@@ -382,7 +147,7 @@ func TestDialerDialExitPeerRelay(t *testing.T) {
 						Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: relayPort}},
 					}},
 				},
-			}
+			)
 		},
 	})
 
@@ -414,124 +179,24 @@ func TestDialerDialExitPeerRelay(t *testing.T) {
 	}
 
 	mu.Lock()
-	sawLoopback := false
-	for _, ip := range bypassIPs {
-		if ip == netip.MustParseAddr("127.0.0.1") {
-			sawLoopback = true
-			break
-		}
-	}
+	sawLoopback := slices.Contains(bypassIPs, netip.MustParseAddr("127.0.0.1"))
 	mu.Unlock()
 	if !sawLoopback {
 		t.Errorf("OnBypassIP did not receive 127.0.0.1 (got %v)", bypassIPs)
 	}
 }
 
-func startFakeDirectExitServer(t *testing.T, targetPriv ed25519.PrivateKey, wantToken string, callerSigner ssh.Signer) int {
-	t.Helper()
-	pub := targetPriv.Public().(ed25519.PublicKey)
-	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
-	tmpl := &x509.Certificate{
-		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: "fake-exit-direct"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, targetPriv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: targetPriv}
-	exitTLS := &tls.Config{
-		Certificates:           []tls.Certificate{cert},
-		NextProtos:             []string{link.DirectALPNExit},
-		MinVersion:             tls.VersionTLS13,
-		SessionTicketsDisabled: true,
-	}
-	tlsConf := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{link.DirectALPNExit},
-		MinVersion:   tls.VersionTLS13,
-		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			tok, _, ok := link.ParseDirectSNI(hello.ServerName)
-			if !ok || (wantToken != "" && tok != wantToken) {
-				return nil, errors.New("bad token")
-			}
-			return exitTLS, nil
-		},
-	}
-
-	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	tr := &quic.Transport{Conn: pc}
-	ln, err := tr.Listen(tlsConf, &quic.Config{
-		MaxIncomingStreams:      128,
-		EnableDatagrams:         true,
-		DisablePathMTUDiscovery: true,
-		InitialPacketSize:       1200,
-	})
-	if err != nil {
-		_ = tr.Close()
-		_ = pc.Close()
-		t.Fatal(err)
-	}
-
-	callerWire := callerSigner.PublicKey().Marshal()
-	callerFP := ssh.FingerprintSHA256(callerSigner.PublicKey())
-	exitSrv := &exit.Server{}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(func() {
-		cancel()
-		_ = ln.Close()
-		_ = tr.Close()
-		_ = pc.Close()
-	})
-
-	go func() {
-		for {
-			sc, err := ln.Accept(ctx)
-			if err != nil {
-				return
-			}
-			go func(sc *quic.Conn) {
-				st0, err := sc.AcceptStream(ctx)
-				if err != nil {
-					_ = sc.CloseWithError(0, "")
-					return
-				}
-				exitSrv.ServeConn(ctx, sc, st0, exit.ServeOptions{
-					PrefaceTimeout: 5 * time.Second,
-					HostPub:        pub,
-					AuthAndRegister: func(pubKeyWire []byte, fp string, _ *quic.Conn, _ func()) bool {
-						return bytes.Equal(pubKeyWire, callerWire) && fp == callerFP
-					},
-				})
-			}(sc)
-		}
-	}()
-
-	return pc.LocalAddr().(*net.UDPAddr).Port
-}
-
 func TestDialerDirectExitDoesNotPinBypassIP(t *testing.T) {
 	t.Parallel()
 	callerSigner, _ := testSignerAndHostKey(t)
-	_, targetPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	targetSSHPub, err := ssh.NewPublicKey(targetPriv.Public())
-	if err != nil {
-		t.Fatal(err)
-	}
-	targetHostKeyLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(targetSSHPub)))
+	targetPriv := linktest.TestHostKey(t)
+	targetHostKeyLine := linktest.AuthKeyLine(t, targetPriv)
 
-	directPort := startFakeDirectExitServer(t, targetPriv, "", callerSigner)
+	directPort := startTestExitServer(t, testExitServerOpts{
+		targetPriv:   targetPriv,
+		callerSigner: callerSigner,
+		requireSNI:   true,
+	})
 	relayHostIP := netip.MustParseAddr("198.51.100.10")
 
 	var (
@@ -553,15 +218,16 @@ func TestDialerDirectExitDoesNotPinBypassIP(t *testing.T) {
 			mu.Unlock()
 		},
 		NewTransport: func(_ relayssh.RelayClientConfig) link.RelayTransport {
-			return &fakeExitRelayTransport{
-				punchResp: link.PunchResp{
+			return newExitStubTransport(
+				link.PunchResp{
 					OK:      true,
 					HostKey: targetHostKeyLine,
 					Candidates: []link.Candidate{
 						{Type: "host", Host: "127.0.0.1", Port: directPort},
 					},
 				},
-			}
+				link.RelayResp{},
+			)
 		},
 	})
 
@@ -580,151 +246,131 @@ func TestDialerDirectExitDoesNotPinBypassIP(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	sawRelay := false
-	for _, ip := range bypassIPs {
-		if ip == relayHostIP {
-			sawRelay = true
-		}
-		if ip == res.RemoteIP {
-			t.Fatalf("OnBypassIP must not permanently pin direct exit RemoteIP %s (got %v)", res.RemoteIP, bypassIPs)
-		}
+	if slices.Contains(bypassIPs, res.RemoteIP) {
+		t.Fatalf("OnBypassIP must not permanently pin direct exit RemoteIP %s (got %v)", res.RemoteIP, bypassIPs)
 	}
-	if !sawRelay {
+	if !slices.Contains(bypassIPs, relayHostIP) {
 		t.Fatalf("OnBypassIP did not receive resolved relay host IP %s (got %v)", relayHostIP, bypassIPs)
 	}
 }
 
 func TestDialExitClearsDegradedTargetAndRetriesOnAutoFailure(t *testing.T) {
 	t.Parallel()
-	tracker := NewDegradedIPTracker(3 * time.Minute)
 	ipA := netip.MustParseAddr("198.51.100.1")
 	ipB := netip.MustParseAddr("198.51.100.2")
-
-	// Auto-mode failure while skipping direct IPs clears the target and retries
-	// once without SkipDirectIPs, leaving other targets untouched.
-	tracker.Mark("exit-a", ipA)
-	tracker.Mark("exit-b", ipB)
-
-	var seenSkips [][]netip.Addr
 	sentinelErr := errors.New("retry-reached")
-	_, err := DialExit(context.Background(), ExitDialConfig{
-		BuildDialConfig: func(_ context.Context, target string) dial.Config {
-			return dial.Config{SkipDirectIPs: tracker.SkippedIPs(target)}
+
+	for _, tc := range []struct {
+		name             string
+		directOnly       bool
+		makeCtx          func() (context.Context, context.CancelFunc)
+		dialErrs         []error
+		wantErr          error
+		wantCalls        int
+		wantRetryCleared bool
+		wantExitACleared bool
+	}{
+		{
+			// Auto-mode failure while skipping direct IPs clears the target and retries
+			// once without SkipDirectIPs, leaving other targets untouched.
+			name:             "auto_clears_and_retries",
+			dialErrs:         []error{dial.ErrNoDirectPath, sentinelErr},
+			wantErr:          sentinelErr,
+			wantCalls:        2,
+			wantRetryCleared: true,
+			wantExitACleared: true,
 		},
-		Degraded: tracker,
-		dialQUIC: func(_ context.Context, dcfg dial.Config) (*dial.ExitConn, error) {
-			seenSkips = append(seenSkips, append([]netip.Addr(nil), dcfg.SkipDirectIPs...))
-			if len(seenSkips) == 1 {
-				return nil, dial.ErrNoDirectPath
+		{
+			// Direct-only probes must NOT clear DegradedIPTracker or retry.
+			name:       "direct_only_preserves_tracker",
+			directOnly: true,
+			dialErrs:   []error{dial.ErrNoDirectPath},
+			wantErr:    exit.ErrUDPBlocked,
+			wantCalls:  1,
+		},
+		{
+			// Caller-canceled context must NOT clear DegradedIPTracker or retry.
+			name: "caller_canceled_preserves_tracker",
+			makeCtx: func() (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				return ctx, cancel
+			},
+			dialErrs:  []error{context.Canceled},
+			wantErr:   context.Canceled,
+			wantCalls: 1,
+		},
+		{
+			// DeadlineExceeded on auto-mode failure while skipping direct IPs MUST clear
+			// the target without attempting a second dial on the already-expired context.
+			name: "deadline_exceeded_clears_without_retry",
+			makeCtx: func() (context.Context, context.CancelFunc) {
+				return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			},
+			dialErrs:         []error{context.DeadlineExceeded},
+			wantErr:          context.DeadlineExceeded,
+			wantCalls:        1,
+			wantExitACleared: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracker := NewDegradedIPTracker(3 * time.Minute)
+			tracker.Mark("exit-a", ipA)
+			tracker.Mark("exit-b", ipB)
+
+			ctx := context.Background()
+			if tc.makeCtx != nil {
+				var cancel context.CancelFunc
+				ctx, cancel = tc.makeCtx()
+				defer cancel()
 			}
-			return nil, sentinelErr
-		},
-	}, exit.ExitNode{Name: "exit-a"})
-	if !errors.Is(err, sentinelErr) {
-		t.Fatalf("auto-mode DialExit err = %v, want %v", err, sentinelErr)
-	}
-	if len(seenSkips) != 2 {
-		t.Fatalf("auto-mode dialQUIC calls = %d, want 2", len(seenSkips))
-	}
-	if len(seenSkips[0]) != 1 || seenSkips[0][0] != ipA {
-		t.Fatalf("first dial SkipDirectIPs = %v, want [%v]", seenSkips[0], ipA)
-	}
-	if len(seenSkips[1]) != 0 {
-		t.Fatalf("retry dial SkipDirectIPs = %v, want empty", seenSkips[1])
-	}
-	if got := tracker.SkippedIPs("exit-a"); len(got) != 0 {
-		t.Fatalf("exit-a SkippedIPs after retry = %v, want empty", got)
-	}
-	if got := tracker.SkippedIPs("exit-b"); len(got) != 1 || got[0] != ipB {
-		t.Fatalf("exit-b SkippedIPs = %v, want [%v]", got, ipB)
-	}
 
-	// Direct-only probes must NOT clear DegradedIPTracker or retry.
-	tracker.Mark("exit-a", ipA)
-	directCalls := 0
-	_, err = DialExit(context.Background(), ExitDialConfig{
-		BuildDialConfig: func(_ context.Context, target string) dial.Config {
-			return dial.Config{
-				DirectOnly:    true,
-				SkipDirectIPs: tracker.SkippedIPs(target),
+			var seenSkips [][]netip.Addr
+			_, err := DialExit(ctx, ExitDialConfig{
+				BuildDialConfig: func(_ context.Context, target string) dial.Config {
+					return dial.Config{
+						DirectOnly:    tc.directOnly,
+						SkipDirectIPs: tracker.SkippedIPs(target),
+					}
+				},
+				Degraded: tracker,
+				dialQUIC: func(_ context.Context, dcfg dial.Config) (*dial.ExitConn, error) {
+					idx := len(seenSkips)
+					seenSkips = append(seenSkips, append([]netip.Addr(nil), dcfg.SkipDirectIPs...))
+					return nil, tc.dialErrs[idx]
+				},
+			}, exit.ExitNode{Name: "exit-a"})
+
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("DialExit err = %v, want %v", err, tc.wantErr)
 			}
-		},
-		Degraded: tracker,
-		dialQUIC: func(_ context.Context, _ dial.Config) (*dial.ExitConn, error) {
-			directCalls++
-			return nil, dial.ErrNoDirectPath
-		},
-	}, exit.ExitNode{Name: "exit-a"})
-	if !errors.Is(err, exit.ErrUDPBlocked) {
-		t.Fatalf("direct-only DialExit err = %v, want ErrUDPBlocked", err)
-	}
-	if directCalls != 1 {
-		t.Fatalf("direct-only dialQUIC calls = %d, want 1", directCalls)
-	}
-	if got := tracker.SkippedIPs("exit-a"); len(got) != 1 || got[0] != ipA {
-		t.Fatalf("exit-a SkippedIPs after direct-only failure = %v, want [%v]", got, ipA)
-	}
-
-	// Caller-canceled context must NOT clear DegradedIPTracker or retry.
-	cctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	canceledCalls := 0
-	_, err = DialExit(cctx, ExitDialConfig{
-		BuildDialConfig: func(_ context.Context, target string) dial.Config {
-			return dial.Config{SkipDirectIPs: tracker.SkippedIPs(target)}
-		},
-		Degraded: tracker,
-		dialQUIC: func(_ context.Context, _ dial.Config) (*dial.ExitConn, error) {
-			canceledCalls++
-			return nil, context.Canceled
-		},
-	}, exit.ExitNode{Name: "exit-a"})
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled DialExit err = %v, want context.Canceled", err)
-	}
-	if canceledCalls != 1 {
-		t.Fatalf("canceled dialQUIC calls = %d, want 1", canceledCalls)
-	}
-	if got := tracker.SkippedIPs("exit-a"); len(got) != 1 || got[0] != ipA {
-		t.Fatalf("exit-a SkippedIPs after canceled failure = %v, want [%v]", got, ipA)
-	}
-
-	// DeadlineExceeded on auto-mode failure while skipping direct IPs MUST clear
-	// the target so subsequent redials are not trapped for the full 3-minute TTL
-	// (without attempting a second dial on the already-expired context).
-	dctx, dcancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-	defer dcancel()
-	deadlineCalls := 0
-	_, err = DialExit(dctx, ExitDialConfig{
-		BuildDialConfig: func(_ context.Context, target string) dial.Config {
-			return dial.Config{SkipDirectIPs: tracker.SkippedIPs(target)}
-		},
-		Degraded: tracker,
-		dialQUIC: func(_ context.Context, _ dial.Config) (*dial.ExitConn, error) {
-			deadlineCalls++
-			return nil, context.DeadlineExceeded
-		},
-	}, exit.ExitNode{Name: "exit-a"})
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("deadline DialExit err = %v, want context.DeadlineExceeded", err)
-	}
-	if deadlineCalls != 1 {
-		t.Fatalf("deadline dialQUIC calls = %d, want 1", deadlineCalls)
-	}
-	if got := tracker.SkippedIPs("exit-a"); len(got) != 0 {
-		t.Fatalf("exit-a SkippedIPs after DeadlineExceeded = %v, want empty", got)
-	}
-	if got := tracker.SkippedIPs("exit-b"); len(got) != 1 || got[0] != ipB {
-		t.Fatalf("exit-b SkippedIPs = %v, want [%v] (other target untouched)", got, ipB)
+			if len(seenSkips) != tc.wantCalls {
+				t.Fatalf("dialQUIC calls = %d, want %d", len(seenSkips), tc.wantCalls)
+			}
+			if len(seenSkips[0]) != 1 || seenSkips[0][0] != ipA {
+				t.Fatalf("first dial SkipDirectIPs = %v, want [%v]", seenSkips[0], ipA)
+			}
+			if tc.wantRetryCleared && len(seenSkips[1]) != 0 {
+				t.Fatalf("retry dial SkipDirectIPs = %v, want empty", seenSkips[1])
+			}
+			gotA := tracker.SkippedIPs("exit-a")
+			if tc.wantExitACleared && len(gotA) != 0 {
+				t.Fatalf("exit-a SkippedIPs = %v, want empty", gotA)
+			}
+			if !tc.wantExitACleared && (len(gotA) != 1 || gotA[0] != ipA) {
+				t.Fatalf("exit-a SkippedIPs = %v, want [%v]", gotA, ipA)
+			}
+			if gotB := tracker.SkippedIPs("exit-b"); len(gotB) != 1 || gotB[0] != ipB {
+				t.Fatalf("exit-b SkippedIPs = %v, want [%v] (other target untouched)", gotB, ipB)
+			}
+		})
 	}
 }
 
 func TestDialerAndExitClientShareSingleDegradedRelayLedger(t *testing.T) {
 	t.Parallel()
 	shared := NewDegradedRelayTracker(3 * time.Minute)
-	d := NewDialer(DialerConfig{
-		DegradedRelays: shared,
-	})
+	d := NewDialer(DialerConfig{DegradedRelays: shared})
 	if d.DegradedRelays() != shared {
 		t.Fatal("Dialer.DegradedRelays() did not return injected shared tracker")
 	}

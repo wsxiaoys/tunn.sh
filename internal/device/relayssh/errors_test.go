@@ -72,14 +72,7 @@ func TestDialRelayRefusalWrapsOpenChannelError(t *testing.T) {
 
 	fr := startFakeRelay(t, link.PunchResp{OK: true}, nil)
 	fr.refuseDirect.Store(true)
-	c := NewRelayClient(RelayClientConfig{
-		Relay:   fr.addr,
-		Target:  "gpu.tunn",
-		Port:    "22",
-		Signer:  testSigner(t),
-		HostKey: ssh.FixedHostKey(fr.pub),
-		Pool:    newTestPool(t),
-	})
+	c := fr.client(t, nil)
 	defer c.Close()
 
 	_, err := c.DialRelay(context.Background())

@@ -4,11 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
-	"math/big"
 	"net"
 	"net/netip"
 	"strings"
@@ -23,6 +20,7 @@ import (
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/link/linktest"
 )
 
 // startLoopbackExitConnAndSession spins up a minimal loopback QUIC exit server
@@ -30,75 +28,12 @@ import (
 func startLoopbackExitConnAndSession(t *testing.T, pathKind string) (*dial.ExitConn, *exit.Session) {
 	t.Helper()
 	callerSigner, _ := testSignerAndHostKey(t)
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatalf("GenerateKey: %v", err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
-	if err != nil {
-		t.Fatalf("CreateCertificate: %v", err)
-	}
-	srvTLS := &tls.Config{
-		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}},
-		NextProtos:   []string{link.DirectALPNExit},
-	}
-
-	srvPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatalf("ListenUDP(server): %v", err)
-	}
-	srvTR := &quic.Transport{Conn: srvPC}
-	ln, err := srvTR.Listen(srvTLS, &quic.Config{
-		MaxIncomingStreams:      64,
-		EnableDatagrams:         true,
-		DisablePathMTUDiscovery: true,
-		InitialPacketSize:       1200,
+	targetPriv := linktest.TestHostKey(t)
+	pub := targetPriv.Public().(ed25519.PublicKey)
+	port := startTestExitServer(t, testExitServerOpts{
+		targetPriv:   targetPriv,
+		callerSigner: callerSigner,
 	})
-	if err != nil {
-		_ = srvTR.Close()
-		_ = srvPC.Close()
-		t.Fatalf("quic Listen: %v", err)
-	}
-
-	callerWire := callerSigner.PublicKey().Marshal()
-	callerFP := ssh.FingerprintSHA256(callerSigner.PublicKey())
-	exitSrv := &exit.Server{}
-
-	srvCtx, srvCancel := context.WithCancel(context.Background())
-	t.Cleanup(func() {
-		srvCancel()
-		_ = ln.Close()
-		_ = srvTR.Close()
-		_ = srvPC.Close()
-	})
-
-	go func() {
-		for {
-			sc, err := ln.Accept(srvCtx)
-			if err != nil {
-				return
-			}
-			go func(sc *quic.Conn) {
-				st0, err := sc.AcceptStream(srvCtx)
-				if err != nil {
-					_ = sc.CloseWithError(0, "")
-					return
-				}
-				exitSrv.ServeConn(srvCtx, sc, st0, exit.ServeOptions{
-					PrefaceTimeout: 5 * time.Second,
-					HostPub:        pub,
-					AuthAndRegister: func(pubKeyWire []byte, fp string, _ *quic.Conn, _ func()) bool {
-						return bytes.Equal(pubKeyWire, callerWire) && fp == callerFP
-					},
-				})
-			}(sc)
-		}
-	}()
 
 	cliPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -108,7 +43,7 @@ func startLoopbackExitConnAndSession(t *testing.T, pathKind string) (*dial.ExitC
 
 	dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer dialCancel()
-	qc, err := cliTR.Dial(dialCtx, srvPC.LocalAddr(), &tls.Config{
+	qc, err := cliTR.Dial(dialCtx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}, &tls.Config{
 		InsecureSkipVerify: true,
 		NextProtos:         []string{link.DirectALPNExit},
 	}, &quic.Config{
@@ -132,10 +67,7 @@ func startLoopbackExitConnAndSession(t *testing.T, pathKind string) (*dial.ExitC
 		t.Fatalf("exit.DialSession: %v", err)
 	}
 
-	ec := &dial.ExitConn{
-		Conn:     qc,
-		PathKind: pathKind,
-	}
+	ec := &dial.ExitConn{Conn: qc, PathKind: pathKind}
 	t.Cleanup(func() {
 		_ = sess.Close()
 		_ = ec.Close()
@@ -155,11 +87,11 @@ func TestAutoMigrateOnConnectedCallbacksAndRoamSubscription(t *testing.T) {
 
 	roamCh := make(chan link.NetChange, 1)
 	var (
-		subCtx   context.Context
-		released atomic.Bool
+		subCtx     context.Context
+		released   atomic.Bool
+		captured   dial.ExitMigrateConfig
+		configured atomic.Bool
 	)
-	var captured dial.ExitMigrateConfig
-	var configured atomic.Bool
 
 	onConnected := AutoMigrateOnConnected(AutoMigrateOptions{
 		Target:         "home-exit",
@@ -190,17 +122,8 @@ func TestAutoMigrateOnConnectedCallbacksAndRoamSubscription(t *testing.T) {
 	if release == nil {
 		t.Fatal("expected non-nil release func when SubscribeRoam is set")
 	}
-	if captured.RoamCh != roamCh {
-		t.Fatal("expected RoamCh to be wired from SubscribeRoam")
-	}
-	if !captured.CloseOnRoamFail {
-		t.Fatal("expected CloseOnRoamFail=true when SubscribeRoam is set")
-	}
-	if !captured.EnablePortHop {
-		t.Fatal("expected EnablePortHop=true by default")
-	}
-	if !captured.CloseOnPortHopExhausted {
-		t.Fatal("expected CloseOnPortHopExhausted=true")
+	if captured.RoamCh != roamCh || !captured.CloseOnRoamFail || !captured.EnablePortHop || !captured.CloseOnPortHopExhausted {
+		t.Fatalf("captured config = %+v, want RoamCh+CloseOnRoamFail+EnablePortHop+CloseOnPortHopExhausted", captured)
 	}
 
 	// OnMigrated updates sess.SetPathKind(ec.PathKind) and logs.
@@ -258,22 +181,14 @@ func TestAutoMigrateOnConnectedWithoutSubscribeRoamAndNilSession(t *testing.T) {
 
 	var captured dial.ExitMigrateConfig
 	release := AttachAutoMigrate(ec, nil, AutoMigrateOptions{
-		Target: "mobile-exit",
-		Configure: func(mcfg *dial.ExitMigrateConfig) {
-			captured = *mcfg
-		},
+		Target:    "mobile-exit",
+		Configure: func(mcfg *dial.ExitMigrateConfig) { captured = *mcfg },
 	})
 	if release != nil {
 		t.Fatal("expected nil release func when SubscribeRoam is nil")
 	}
-	if captured.RoamCh != nil {
-		t.Fatal("expected nil RoamCh when SubscribeRoam is nil")
-	}
-	if captured.CloseOnRoamFail {
-		t.Fatal("expected CloseOnRoamFail=false when SubscribeRoam is nil")
-	}
-	if captured.EnablePortHop {
-		t.Fatal("expected EnablePortHop=false when TUNN_EXIT_PORT_HOP=0")
+	if captured.RoamCh != nil || captured.CloseOnRoamFail || captured.EnablePortHop {
+		t.Fatalf("captured = %+v, want nil RoamCh, CloseOnRoamFail=false, EnablePortHop=false", captured)
 	}
 	// Invoking callbacks with nil sess and nil trackers must not panic.
 	captured.OnMigrated(5 * time.Millisecond)
@@ -306,17 +221,11 @@ func TestAutoMigrateOnConnectedSkipsNonDirectAndNilConn(t *testing.T) {
 				mcfg.RoamCh = nil
 			},
 		})(ecPeerRelay, sess)
-		if !prSub.Load() {
-			t.Fatal("peer-relay: expected SubscribeRoam to be called")
+		if !prSub.Load() || release == nil {
+			t.Fatalf("peer-relay: sub=%v release=%v, want true and non-nil", prSub.Load(), release != nil)
 		}
-		if release == nil {
-			t.Fatal("peer-relay: expected non-nil release func")
-		}
-		if prCfg.EnablePortHop {
-			t.Fatal("peer-relay: EnablePortHop must be false")
-		}
-		if !prCfg.CloseOnRoamFail || prCfg.RoamCh != roamCh {
-			t.Fatalf("peer-relay: CloseOnRoamFail=%v RoamCh=%v, want true and roamCh", prCfg.CloseOnRoamFail, prCfg.RoamCh)
+		if prCfg.EnablePortHop || !prCfg.CloseOnRoamFail || prCfg.RoamCh != roamCh {
+			t.Fatalf("peer-relay: EnablePortHop=%v CloseOnRoamFail=%v RoamCh=%v, want false/true/roamCh", prCfg.EnablePortHop, prCfg.CloseOnRoamFail, prCfg.RoamCh)
 		}
 		release()
 		if !prReleased.Load() {
@@ -324,16 +233,15 @@ func TestAutoMigrateOnConnectedSkipsNonDirectAndNilConn(t *testing.T) {
 		}
 	}
 
-	cases := []struct {
+	for _, tc := range []struct {
 		name string
 		ec   *dial.ExitConn
 	}{
-		{name: "relay", ec: ecRelay},
-		{name: "empty-pathkind", ec: ecEmpty},
-		{name: "nil-exitconn", ec: nil},
-		{name: "nil-quic-conn", ec: &dial.ExitConn{PathKind: "direct"}},
-	}
-	for _, tc := range cases {
+		{"relay", ecRelay},
+		{"empty-pathkind", ecEmpty},
+		{"nil-exitconn", nil},
+		{"nil-quic-conn", &dial.ExitConn{PathKind: "direct"}},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var subscribed, configured atomic.Bool
 			release := AutoMigrateOnConnected(AutoMigrateOptions{
@@ -342,41 +250,14 @@ func TestAutoMigrateOnConnectedSkipsNonDirectAndNilConn(t *testing.T) {
 					subscribed.Store(true)
 					return make(chan link.NetChange, 1), func() {}
 				},
-				Configure: func(*dial.ExitMigrateConfig) {
-					configured.Store(true)
-				},
+				Configure: func(*dial.ExitMigrateConfig) { configured.Store(true) },
 			})(tc.ec, sess)
-			if release != nil {
-				t.Fatalf("%s: expected nil release func", tc.name)
-			}
-			if subscribed.Load() {
-				t.Fatalf("%s: SubscribeRoam must not be called", tc.name)
-			}
-			if configured.Load() {
-				t.Fatalf("%s: Configure must not be called", tc.name)
+			if release != nil || subscribed.Load() || configured.Load() {
+				t.Fatalf("%s: release=%v subscribed=%v configured=%v, want nil/false/false", tc.name, release != nil, subscribed.Load(), configured.Load())
 			}
 		})
 	}
 }
-
-type closableTestExitSession struct {
-	closedCh chan struct{}
-	once     sync.Once
-}
-
-func (s *closableTestExitSession) DialTCP(context.Context, string, uint16) (net.Conn, error) {
-	c1, c2 := net.Pipe()
-	_ = c2.Close()
-	return c1, nil
-}
-func (s *closableTestExitSession) OpenUDPSession() (exit.ExitUDPSession, error) {
-	return nil, errors.New("unsupported")
-}
-func (s *closableTestExitSession) Close() error {
-	s.once.Do(func() { close(s.closedCh) })
-	return nil
-}
-func (s *closableTestExitSession) Closed() <-chan struct{} { return s.closedCh }
 
 func TestAutoMigrateOnFailedClearsSharedExitClientDegradedRelays(t *testing.T) {
 	t.Parallel()
@@ -384,7 +265,7 @@ func TestAutoMigrateOnFailedClearsSharedExitClientDegradedRelays(t *testing.T) {
 
 	degradedRelays := NewDegradedRelayTracker(time.Minute)
 	var captured dial.ExitMigrateConfig
-	onConnected := AutoMigrateOnConnected(AutoMigrateOptions{
+	AutoMigrateOnConnected(AutoMigrateOptions{
 		Target:         "home-exit",
 		DegradedRelays: degradedRelays,
 		Configure: func(mcfg *dial.ExitMigrateConfig) {
@@ -392,13 +273,12 @@ func TestAutoMigrateOnFailedClearsSharedExitClientDegradedRelays(t *testing.T) {
 			mcfg.EnablePortHop = false
 			mcfg.RoamCh = nil
 		},
-	})
-	_ = onConnected(ec, sess)
+	})(ec, sess)
 
 	var (
 		mu       sync.Mutex
 		excludes [][]string
-		sess1    = &closableTestExitSession{closedCh: make(chan struct{})}
+		sess1    = newStubExitSession()
 		dialNum  atomic.Int32
 	)
 	exitClient := exit.NewClient(exit.ClientConfig{
@@ -408,17 +288,9 @@ func TestAutoMigrateOnFailedClearsSharedExitClientDegradedRelays(t *testing.T) {
 			excludes = append(excludes, exit.ExcludePeerRelaysFromContext(ctx))
 			mu.Unlock()
 			if dialNum.Add(1) == 1 {
-				return exit.DialResult{
-					Session:   sess1,
-					PathKind:  "peer-relay",
-					RelayName: "AMP-1",
-				}, nil
+				return exit.DialResult{Session: sess1, PathKind: "peer-relay", RelayName: "AMP-1"}, nil
 			}
-			return exit.DialResult{
-				Session:   &closableTestExitSession{closedCh: make(chan struct{})},
-				PathKind:  "peer-relay",
-				RelayName: "amp-2",
-			}, nil
+			return exit.DialResult{Session: newStubExitSession(), PathKind: "peer-relay", RelayName: "amp-2"}, nil
 		},
 	})
 	defer exitClient.Close()

@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,14 +22,7 @@ func TestDirectHostsNormalizationAndDedup(t *testing.T) {
 	}
 	for _, raw := range stun.DefaultSecondaries {
 		h := strings.ToLower(strings.Split(raw, ":")[0])
-		found := false
-		for _, got := range base {
-			if got == h {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !slices.Contains(base, h) {
 			t.Errorf("DirectHosts() missing STUN host %q: %v", h, base)
 		}
 	}
@@ -49,14 +43,12 @@ func TestMergeRelayExcludesCaseInsensitiveDedup(t *testing.T) {
 	tracker.Mark("exit-a.tunn", "AMP-1")
 	ctx := exit.WithExcludePeerRelays(context.Background(), []string{"amp-1", " Amp-3 ", "AMP-2", ""})
 
-	got := MergeRelayExcludes(ctx, "exit-a.tunn", tracker)
-	if strings.Join(got, ",") != "amp-1,amp-2,amp-3" {
+	if got := MergeRelayExcludes(ctx, "exit-a.tunn", tracker); strings.Join(got, ",") != "amp-1,amp-2,amp-3" {
 		t.Fatalf("MergeRelayExcludes = %v, want [amp-1 amp-2 amp-3]", got)
 	}
 
 	tracker.Clear()
-	got = MergeRelayExcludes(context.Background(), "exit-a", tracker)
-	if len(got) != 0 {
+	if got := MergeRelayExcludes(context.Background(), "exit-a", tracker); len(got) != 0 {
 		t.Fatalf("MergeRelayExcludes after Clear = %v, want empty", got)
 	}
 }
@@ -65,7 +57,8 @@ func TestNewExitClientConfigThreeModesAndSharedLedgers(t *testing.T) {
 	t.Parallel()
 	degraded := NewDegradedIPTracker(time.Minute)
 	degradedRelays := NewDegradedRelayTracker(time.Minute)
-	degraded.Mark("exit-a", netip.MustParseAddr("198.51.100.10"))
+	skipIP := netip.MustParseAddr("198.51.100.10")
+	degraded.Mark("exit-a", skipIP)
 	degradedRelays.Mark("exit-a", "AMP-1")
 
 	var (
@@ -81,11 +74,9 @@ func TestNewExitClientConfigThreeModesAndSharedLedgers(t *testing.T) {
 		},
 		Degraded:       degraded,
 		DegradedRelays: degradedRelays,
-		OnReset: func() {
-			extraResetCalled = true
-		},
-		Log:       io.Discard,
-		LogPrefix: "test",
+		OnReset:        func() { extraResetCalled = true },
+		Log:            io.Discard,
+		LogPrefix:      "test",
 		AutoMigrateOnConnectedFn: func(opts AutoMigrateOptions) func(*dial.ExitConn, *exit.Session) func() {
 			autoMigrateCalled = true
 			autoMigrateOpts = opts
@@ -104,54 +95,49 @@ func TestNewExitClientConfigThreeModesAndSharedLedgers(t *testing.T) {
 	ctx := exit.WithExcludePeerRelays(context.Background(), []string{"amp-2"})
 	node := exit.ExitNode{Name: "exit-a"}
 
-	// 1. Auto Dial: auto-migrate enabled, SkipDirectIPs + merged ExcludePeerRelays populated.
-	if _, err := cfg.Dial(ctx, node); err != nil {
-		t.Fatalf("Dial: %v", err)
-	}
-	if !autoMigrateCalled || capturedDialCfg.OnConnected == nil || autoMigrateOpts.Degraded != degraded || autoMigrateOpts.DegradedRelays != degradedRelays {
-		t.Fatalf("auto Dial AutoMigrate mismatch: called=%v opts=%+v", autoMigrateCalled, autoMigrateOpts)
-	}
-	fullCfg := capturedDialCfg.BuildDialConfig(ctx, "exit-a.tunn")
-	if fullCfg.DirectOnly || fullCfg.PeerRelayOnly {
-		t.Fatalf("auto Dial flags: DirectOnly=%v PeerRelayOnly=%v", fullCfg.DirectOnly, fullCfg.PeerRelayOnly)
-	}
-	if len(fullCfg.SkipDirectIPs) != 1 || fullCfg.SkipDirectIPs[0] != netip.MustParseAddr("198.51.100.10") {
-		t.Fatalf("auto Dial SkipDirectIPs = %v, want [198.51.100.10]", fullCfg.SkipDirectIPs)
-	}
-	if strings.Join(fullCfg.ExcludePeerRelays, ",") != "amp-1,amp-2" {
-		t.Fatalf("auto Dial ExcludePeerRelays = %v, want [amp-1 amp-2]", fullCfg.ExcludePeerRelays)
+	for _, tc := range []struct {
+		name              string
+		call              func(context.Context, exit.ExitNode) (exit.DialResult, error)
+		wantAutoMigrate   bool
+		wantDegraded      bool
+		wantDirectOnly    bool
+		wantPeerRelayOnly bool
+		wantSkipIP        bool
+		wantExcludes      string
+	}{
+		{"auto", cfg.Dial, true, true, false, false, true, "amp-1,amp-2"},
+		{"direct", cfg.DirectDial, true, true, true, false, true, ""},
+		{"peer_relay", cfg.PeerRelayDial, false, false, false, true, false, "amp-1,amp-2"},
+	} {
+		autoMigrateCalled = false
+		autoMigrateOpts = AutoMigrateOptions{}
+		capturedDialCfg = ExitDialConfig{}
+
+		if _, err := tc.call(ctx, node); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if autoMigrateCalled != tc.wantAutoMigrate || (capturedDialCfg.OnConnected != nil) != tc.wantAutoMigrate {
+			t.Fatalf("%s: autoMigrate called=%v onConnected=%v, want %v", tc.name, autoMigrateCalled, capturedDialCfg.OnConnected != nil, tc.wantAutoMigrate)
+		}
+		if tc.wantAutoMigrate && (autoMigrateOpts.Degraded != degraded || autoMigrateOpts.DegradedRelays != degradedRelays) {
+			t.Fatalf("%s: AutoMigrate opts=%+v, want shared ledgers", tc.name, autoMigrateOpts)
+		}
+		if !tc.wantDegraded && capturedDialCfg.Degraded != nil {
+			t.Fatalf("%s: unexpectedly wired Degraded", tc.name)
+		}
+		dcfg := capturedDialCfg.BuildDialConfig(ctx, "exit-a.tunn")
+		if dcfg.DirectOnly != tc.wantDirectOnly || dcfg.PeerRelayOnly != tc.wantPeerRelayOnly {
+			t.Fatalf("%s: flags DirectOnly=%v PeerRelayOnly=%v, want %v/%v", tc.name, dcfg.DirectOnly, dcfg.PeerRelayOnly, tc.wantDirectOnly, tc.wantPeerRelayOnly)
+		}
+		if tc.wantSkipIP && (len(dcfg.SkipDirectIPs) != 1 || dcfg.SkipDirectIPs[0] != skipIP) {
+			t.Fatalf("%s: SkipDirectIPs = %v, want [%v]", tc.name, dcfg.SkipDirectIPs, skipIP)
+		}
+		if got := strings.Join(dcfg.ExcludePeerRelays, ","); got != tc.wantExcludes {
+			t.Fatalf("%s: ExcludePeerRelays = %q, want %q", tc.name, got, tc.wantExcludes)
+		}
 	}
 
-	// 2. DirectDial: auto-migrate enabled, DirectOnly=true, SkipDirectIPs populated, ExcludePeerRelays empty.
-	autoMigrateCalled = false
-	autoMigrateOpts = AutoMigrateOptions{}
-	capturedDialCfg = ExitDialConfig{}
-	if _, err := cfg.DirectDial(ctx, node); err != nil {
-		t.Fatalf("DirectDial: %v", err)
-	}
-	if !autoMigrateCalled || capturedDialCfg.OnConnected == nil || autoMigrateOpts.DegradedRelays != degradedRelays {
-		t.Fatalf("DirectDial AutoMigrate mismatch: called=%v opts=%+v", autoMigrateCalled, autoMigrateOpts)
-	}
-	directCfg := capturedDialCfg.BuildDialConfig(ctx, "exit-a.tunn")
-	if !directCfg.DirectOnly || directCfg.PeerRelayOnly || len(directCfg.ExcludePeerRelays) != 0 {
-		t.Fatalf("DirectDial config = %+v, want DirectOnly=true PeerRelayOnly=false empty excludes", directCfg)
-	}
-
-	// 3. PeerRelayDial: auto-migrate disabled, PeerRelayOnly=true, ExcludePeerRelays merged, Degraded nil.
-	autoMigrateCalled = false
-	capturedDialCfg = ExitDialConfig{}
-	if _, err := cfg.PeerRelayDial(ctx, node); err != nil {
-		t.Fatalf("PeerRelayDial: %v", err)
-	}
-	if autoMigrateCalled || capturedDialCfg.OnConnected != nil || capturedDialCfg.Degraded != nil {
-		t.Fatalf("PeerRelayDial unexpectedly wired AutoMigrate or Degraded")
-	}
-	peerCfg := capturedDialCfg.BuildDialConfig(ctx, "exit-a.tunn")
-	if peerCfg.DirectOnly || !peerCfg.PeerRelayOnly || strings.Join(peerCfg.ExcludePeerRelays, ",") != "amp-1,amp-2" {
-		t.Fatalf("PeerRelayDial config = %+v", peerCfg)
-	}
-
-	// 4. OnReset clears degraded direct IPs and invokes user OnReset.
+	// OnReset clears degraded direct IPs and invokes user OnReset.
 	cfg.OnReset()
 	if !extraResetCalled {
 		t.Fatal("OnReset did not invoke caller OnReset hook")

@@ -1,11 +1,9 @@
 package cli
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
-	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,36 +13,26 @@ import (
 	"tunn.sh/internal/x/link"
 )
 
-func newDirectSockTransport(t *testing.T, onUpstream func(upRemote net.Conn)) *Transport {
+func newDirectSockTransport(t *testing.T, handle func(req proto.SignalReq, write func(proto.SignalResp), closeUp func())) (*Transport, *atomic.Int32) {
 	t.Helper()
-	rtDir := shortTempDir(t, "sigcli")
+	var spawnCalled atomic.Int32
 	tr := &Transport{
 		relay:  "tunn.sh",
 		target: "gpu.tunn",
 		signal: signalClient{
-			runtimeDir: rtDir,
+			runtimeDir: shortTempDir(t, "sigcli"),
 			sshCmd:     []string{"ssh"},
 			spawnFn: func(string, string) error {
+				spawnCalled.Add(1)
 				return errors.New("unexpected proxy spawn")
 			},
 		},
 	}
-	sock := tr.signal.socketPath(tr.relay)
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	upLocal, upRemote := net.Pipe()
-	t.Cleanup(func() { _ = upRemote.Close() })
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- serveSignalMux(ctx, ln, upLocal, time.Minute, nil) }()
-	t.Cleanup(func() {
-		cancel()
-		<-done
+	upRemote, _, _ := startMuxOnSock(t, tr.signal.socketPath(tr.relay), time.Minute, nil, nil)
+	go serveFakeSignalUpstream(upRemote, func(req proto.SignalReq, write func(proto.SignalResp)) {
+		handle(req, write, func() { _ = upRemote.Close() })
 	})
-	go onUpstream(upRemote)
-	return tr
+	return tr, &spawnCalled
 }
 
 func TestCLISignalMuxAndTransportRelayStreamTrickle(t *testing.T) {
@@ -55,32 +43,19 @@ func TestCLISignalMuxAndTransportRelayStreamTrickle(t *testing.T) {
 	release := func() { releaseOnce.Do(func() { close(releaseSecond) }) }
 	defer release()
 
-	tr := newDirectSockTransport(t, func(upRemote net.Conn) {
-		br := bufio.NewReader(upRemote)
-		var wmu sync.Mutex
-		write := func(resp proto.SignalResp) {
-			wmu.Lock()
-			defer wmu.Unlock()
-			_ = proto.WriteSignalResp(upRemote, resp)
+	tr, _ := newDirectSockTransport(t, func(req proto.SignalReq, write func(proto.SignalResp), _ func()) {
+		if req.Op != proto.SignalOpRelay {
+			return
 		}
-		for {
-			var req proto.SignalReq
-			if err := proto.ReadSignalReq(br, &req); err != nil {
-				return
-			}
-			if req.Op != proto.SignalOpRelay {
-				continue
-			}
-			go func(id uint64) {
-				p1, _ := json.Marshal(link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "inroom-1"}}})
-				write(proto.SignalResp{ID: id, OK: true, More: true, Payload: p1})
-				<-releaseSecond
-				p2, _ := json.Marshal(link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "amp-1", Amp: true}}})
-				write(proto.SignalResp{ID: id, OK: true, More: true, Payload: p2})
-				pt, _ := json.Marshal(link.RelayResp{OK: true})
-				write(proto.SignalResp{ID: id, OK: true, More: false, Payload: pt})
-			}(req.ID)
-		}
+		go func(id uint64) {
+			p1, _ := json.Marshal(link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "inroom-1"}}})
+			write(proto.SignalResp{ID: id, OK: true, More: true, Payload: p1})
+			<-releaseSecond
+			p2, _ := json.Marshal(link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "amp-1", Amp: true}}})
+			write(proto.SignalResp{ID: id, OK: true, More: true, Payload: p2})
+			pt, _ := json.Marshal(link.RelayResp{OK: true})
+			write(proto.SignalResp{ID: id, OK: true, More: false, Payload: pt})
+		}(req.ID)
 	})
 
 	gotCh := make(chan link.RelayOffer, 4)
@@ -140,16 +115,9 @@ func TestCLISignalMuxAndTransportRelayStreamTrickle(t *testing.T) {
 func TestCLISignalStreamTerminalNoRelay(t *testing.T) {
 	t.Parallel()
 
-	tr := newDirectSockTransport(t, func(upRemote net.Conn) {
-		br := bufio.NewReader(upRemote)
-		for {
-			var req proto.SignalReq
-			if err := proto.ReadSignalReq(br, &req); err != nil {
-				return
-			}
-			pt, _ := json.Marshal(link.RelayResp{Error: "no peer relay available", Code: link.ErrCodeNoRelay})
-			_ = proto.WriteSignalResp(upRemote, proto.SignalResp{ID: req.ID, OK: true, More: false, Payload: pt})
-		}
+	tr, _ := newDirectSockTransport(t, func(req proto.SignalReq, write func(proto.SignalResp), _ func()) {
+		pt, _ := json.Marshal(link.RelayResp{Error: "no peer relay available", Code: link.ErrCodeNoRelay})
+		write(proto.SignalResp{ID: req.ID, OK: true, More: false, Payload: pt})
 	})
 
 	called := 0
@@ -173,36 +141,23 @@ func TestCLISignalStreamCancelKeepsSharedMuxHealthy(t *testing.T) {
 	release := func() { releaseOnce.Do(func() { close(releaseTail) }) }
 	defer release()
 
-	tr := newDirectSockTransport(t, func(upRemote net.Conn) {
-		br := bufio.NewReader(upRemote)
-		var wmu sync.Mutex
-		write := func(resp proto.SignalResp) {
-			wmu.Lock()
-			defer wmu.Unlock()
-			_ = proto.WriteSignalResp(upRemote, resp)
-		}
-		for {
-			var req proto.SignalReq
-			if err := proto.ReadSignalReq(br, &req); err != nil {
-				return
-			}
-			switch req.Op {
-			case proto.SignalOpRelay:
-				go func(id uint64) {
-					p1, _ := json.Marshal(link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "r1"}}})
-					write(proto.SignalResp{ID: id, OK: true, More: true, Payload: p1})
-					<-releaseTail
-					p2, _ := json.Marshal(link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "r2"}}})
-					write(proto.SignalResp{ID: id, OK: true, More: true, Payload: p2})
-					pt, _ := json.Marshal(link.RelayResp{OK: true})
-					write(proto.SignalResp{ID: id, OK: true, More: false, Payload: pt})
-				}(req.ID)
-			case proto.SignalOpResolve:
-				go func(id uint64) {
-					b, _ := json.Marshal(proto.ResolveInfo{Name: "gpu", Candidates: []link.Candidate{}})
-					write(proto.SignalResp{ID: id, OK: true, Payload: b})
-				}(req.ID)
-			}
+	tr, _ := newDirectSockTransport(t, func(req proto.SignalReq, write func(proto.SignalResp), _ func()) {
+		switch req.Op {
+		case proto.SignalOpRelay:
+			go func(id uint64) {
+				p1, _ := json.Marshal(link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "r1"}}})
+				write(proto.SignalResp{ID: id, OK: true, More: true, Payload: p1})
+				<-releaseTail
+				p2, _ := json.Marshal(link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "r2"}}})
+				write(proto.SignalResp{ID: id, OK: true, More: true, Payload: p2})
+				pt, _ := json.Marshal(link.RelayResp{OK: true})
+				write(proto.SignalResp{ID: id, OK: true, More: false, Payload: pt})
+			}(req.ID)
+		case proto.SignalOpResolve:
+			go func(id uint64) {
+				b, _ := json.Marshal(proto.ResolveInfo{Name: "gpu", Candidates: []link.Candidate{}})
+				write(proto.SignalResp{ID: id, OK: true, Payload: b})
+			}(req.ID)
 		}
 	})
 
@@ -238,49 +193,15 @@ func TestCLISignalStreamCancelKeepsSharedMuxHealthy(t *testing.T) {
 func TestCLISignalStreamUpstreamEOFMidStream(t *testing.T) {
 	t.Parallel()
 
-	var spawnCalled atomic.Int32
-	rtDir := shortTempDir(t, "sigeof")
-	tr := &Transport{
-		relay:  "tunn.sh",
-		target: "gpu.tunn",
-		signal: signalClient{
-			runtimeDir: rtDir,
-			sshCmd:     []string{"ssh"},
-			spawnFn: func(string, string) error {
-				spawnCalled.Add(1)
-				return errors.New("should not respawn mid-stream")
-			},
-		},
-	}
-	sock := tr.signal.socketPath(tr.relay)
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	upLocal, upRemote := net.Pipe()
-	t.Cleanup(func() { _ = upRemote.Close() })
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- serveSignalMux(ctx, ln, upLocal, time.Minute, nil) }()
-	t.Cleanup(func() {
-		cancel()
-		<-done
+	tr, spawnCalled := newDirectSockTransport(t, func(req proto.SignalReq, write func(proto.SignalResp), closeUp func()) {
+		p1, _ := json.Marshal(link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "r-partial"}}})
+		write(proto.SignalResp{ID: req.ID, OK: true, More: true, Payload: p1})
+		// Close upstream mid-stream before More:false.
+		closeUp()
 	})
 
-	go func() {
-		br := bufio.NewReader(upRemote)
-		var req proto.SignalReq
-		if err := proto.ReadSignalReq(br, &req); err != nil {
-			return
-		}
-		p1, _ := json.Marshal(link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "r-partial"}}})
-		_ = proto.WriteSignalResp(upRemote, proto.SignalResp{ID: req.ID, OK: true, More: true, Payload: p1})
-		// Close upstream mid-stream before More:false.
-		_ = upRemote.Close()
-	}()
-
 	var got []string
-	_, err = tr.RelayStream(t.Context(), link.RelayReq{}, func(off link.RelayOffer) bool {
+	_, err := tr.RelayStream(t.Context(), link.RelayReq{}, func(off link.RelayOffer) bool {
 		got = append(got, off.Name)
 		return true
 	})

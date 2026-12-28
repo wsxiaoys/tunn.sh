@@ -2,6 +2,7 @@ package relayssh
 
 import (
 	"bufio"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
@@ -31,32 +32,16 @@ type testSSHRelay struct {
 
 // testSSHRelayOpts configures startTestSSHRelay.
 type testSSHRelayOpts struct {
-	// hostSigner overrides the generated host key when non-nil.
-	hostSigner ssh.Signer
-	// publicKeyAuth accepts any client public key via PublicKeyCallback instead
-	// of NoClientAuth.
-	publicKeyAuth bool
-	// onConnOpen and onConnClose run when a TCP connection is accepted / closed.
-	onConnOpen  func(connNum int32)
-	onConnClose func(connNum int32)
-	// preHandshake, if set, runs before ssh.NewServerConn on each accepted TCP
-	// connection (e.g. to gate or stall the SSH handshake).
-	preHandshake func(connNum int32, c net.Conn)
-	// echoDirectTCPIP accepts "direct-tcpip" channels and echoes bytes back.
+	hostSigner      ssh.Signer
+	publicKeyAuth   bool
+	onConnOpen      func(connNum int32)
+	onConnClose     func(connNum int32)
+	preHandshake    func(connNum int32, c net.Conn)
 	echoDirectTCPIP bool
-	// onDirectTCPIP handles incoming "direct-tcpip" channels when set.
-	onDirectTCPIP func(connNum int32, nc ssh.NewChannel)
-	// onSession handles incoming "session" channels before Accept (e.g. to
-	// stall or delay channel-open). Return true if handled; false falls through
-	// to Accept + onExec.
-	onSession func(connNum int32, nc ssh.NewChannel) bool
-	// onGlobalRequest handles incoming SSH global requests when set (e.g.
-	// "keepalive@openssh.com"). When nil, requests are discarded via
-	// ssh.DiscardRequests.
+	onDirectTCPIP   func(connNum int32, nc ssh.NewChannel)
+	onSession       func(connNum int32, nc ssh.NewChannel) bool
 	onGlobalRequest func(connNum int32, req *ssh.Request)
-	// onExec handles the "exec" request on an accepted session channel.
-	// The channel is closed when onExec returns.
-	onExec func(connNum int32, cmd string, ch ssh.Channel, r *ssh.Request)
+	onExec          func(connNum int32, cmd string, ch ssh.Channel, r *ssh.Request)
 }
 
 func startTestSSHRelay(t *testing.T, opts testSSHRelayOpts) *testSSHRelay {
@@ -71,15 +56,13 @@ func startTestSSHRelay(t *testing.T, opts testSSHRelayOpts) *testSSHRelay {
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 
-	var srvCfg *ssh.ServerConfig
+	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
 	if opts.publicKeyAuth {
 		srvCfg = &ssh.ServerConfig{
 			PublicKeyCallback: func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) {
 				return nil, nil
 			},
 		}
-	} else {
-		srvCfg = &ssh.ServerConfig{NoClientAuth: true}
 	}
 	srvCfg.AddHostKey(hostSigner)
 
@@ -185,16 +168,59 @@ func startTestSSHRelay(t *testing.T, opts testSSHRelayOpts) *testSSHRelay {
 
 func (s *testSSHRelay) cfg(t *testing.T, pool *RelayPool) RelayClientConfig {
 	t.Helper()
-	return RelayClientConfig{
-		Relay:      s.addr,
-		User:       "tunn",
-		Target:     "gpu.tunn",
-		Port:       "22",
-		Signer:     testSigner(t),
-		HostKey:    ssh.FixedHostKey(s.pub),
-		HostKeyPin: ssh.FingerprintSHA256(s.pub),
-		Pool:       pool,
+	if pool == nil {
+		pool = newTestPool(t)
 	}
+	return RelayClientConfig{
+		Relay: s.addr, User: "tunn", Target: "gpu.tunn", Port: "22",
+		Signer: testSigner(t), HostKey: ssh.FixedHostKey(s.pub),
+		HostKeyPin: ssh.FingerprintSHA256(s.pub), Pool: pool,
+	}
+}
+
+func startKeepAliveRelay(t *testing.T, reply bool) (*testSSHRelay, <-chan struct{}) {
+	t.Helper()
+	kaSeen := make(chan struct{}, 16)
+	srv := startTestSSHRelay(t, testSSHRelayOpts{
+		onGlobalRequest: func(_ int32, req *ssh.Request) {
+			if req.Type == "keepalive@openssh.com" {
+				if reply && req.WantReply {
+					_ = req.Reply(true, nil)
+				}
+				select {
+				case kaSeen <- struct{}{}:
+				default:
+				}
+				return
+			}
+			if req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+		},
+	})
+	return srv, kaSeen
+}
+
+// holdSessionChannel records that a session channel-open arrived, holds it
+// until release closes, then accepts, drains, and closes the channel.
+func holdSessionChannel(t *testing.T, nc ssh.NewChannel, opened, release, closed chan struct{}) {
+	close(opened)
+	testDone := t.Context().Done()
+	go func() {
+		select {
+		case <-release:
+		case <-testDone:
+			return
+		}
+		ch, creqs, err := nc.Accept()
+		if err != nil {
+			return
+		}
+		go ssh.DiscardRequests(creqs)
+		_, _ = io.Copy(io.Discard, ch)
+		_ = ch.Close()
+		close(closed)
+	}()
 }
 
 // fakeRelay is a high-level relay built on startTestSSHRelay: it authenticates
@@ -257,6 +283,30 @@ func startFakeRelay(t *testing.T, punch link.PunchResp, direct func(net.Conn)) *
 	return fr
 }
 
+func (f *fakeRelay) cfg(t *testing.T, pool *RelayPool) RelayClientConfig {
+	t.Helper()
+	if pool == nil {
+		pool = newTestPool(t)
+	}
+	return RelayClientConfig{
+		Relay: f.addr, User: "tunn", Target: "gpu.tunn", Port: "22",
+		Signer: testSigner(t), HostKey: ssh.FixedHostKey(f.pub),
+		HostKeyPin: ssh.FingerprintSHA256(f.pub), Pool: pool,
+	}
+}
+
+func (f *fakeRelay) client(t *testing.T, pool *RelayPool) *RelayClient {
+	t.Helper()
+	return NewRelayClient(f.cfg(t, pool))
+}
+
+func (f *fakeRelay) clientAt(t *testing.T, addr string, pool *RelayPool) *RelayClient {
+	t.Helper()
+	cfg := f.cfg(t, pool)
+	cfg.Relay = addr
+	return NewRelayClient(cfg)
+}
+
 func (f *fakeRelay) serveSession(ch ssh.Channel, reqs <-chan *ssh.Request) {
 	defer f.sessionClosed.Add(1)
 	defer ch.Close()
@@ -279,45 +329,57 @@ func (f *fakeRelay) serveSession(ch ssh.Channel, reqs <-chan *ssh.Request) {
 	}
 }
 
-func (f *fakeRelay) serveSignal(ch ssh.Channel) {
+// serveSignalLoop reads NDJSON SignalReqs from ch and invokes handle for each
+// with a mutex-guarded response writer. Returning false stops the loop.
+func serveSignalLoop(ch io.ReadWriter, handle func(req proto.SignalReq, write func(proto.SignalResp)) bool) {
 	br := bufio.NewReader(ch)
+	var wmu sync.Mutex
+	write := func(resp proto.SignalResp) {
+		wmu.Lock()
+		defer wmu.Unlock()
+		_ = proto.WriteSignalResp(ch, resp)
+	}
 	for {
 		var req proto.SignalReq
 		if err := proto.ReadSignalReq(br, &req); err != nil {
 			return
 		}
+		if !handle(req, write) {
+			return
+		}
+	}
+}
+
+func signalRespOK(id uint64, more bool, payload any) proto.SignalResp {
+	var b []byte
+	if payload != nil {
+		b, _ = json.Marshal(payload)
+	}
+	return proto.SignalResp{ID: id, OK: true, More: more, Payload: b}
+}
+
+func (f *fakeRelay) serveSignal(ch ssh.Channel) {
+	serveSignalLoop(ch, func(req proto.SignalReq, write func(proto.SignalResp)) bool {
 		select {
 		case f.signalReqSeen <- req.Op:
 		default:
 		}
-		resp := proto.SignalResp{ID: req.ID}
 		switch req.Op {
 		case proto.SignalOpPing:
-			resp.OK = true
-		case proto.SignalOpCancel:
-			continue
+			write(signalRespOK(req.ID, false, nil))
 		case proto.SignalOpPunch:
-			if f.hangPunch.Load() {
-				continue
+			if !f.hangPunch.Load() {
+				write(signalRespOK(req.ID, false, f.punch))
 			}
-			b, _ := json.Marshal(f.punch)
-			resp.OK, resp.Payload = true, b
 		case proto.SignalOpResolve:
-			b, _ := json.Marshal(f.resolve)
-			resp.OK, resp.Payload = true, b
+			write(signalRespOK(req.ID, false, f.resolve))
 		case proto.SignalOpRelay:
-			if !f.answerRelay.Load() {
-				continue
+			if f.answerRelay.Load() {
+				write(signalRespOK(req.ID, false, link.RelayResp{OK: true}))
 			}
-			b, _ := json.Marshal(link.RelayResp{OK: true})
-			resp.OK, resp.Payload = true, b
-		default:
-			continue
 		}
-		if err := proto.WriteSignalResp(ch, resp); err != nil {
-			return
-		}
-	}
+		return true
+	})
 }
 
 // ── unified TCP fault proxy (gate / kill / half-open modes) ─────────────────
@@ -353,10 +415,7 @@ func startFaultProxy(t *testing.T, upstream string, opts faultProxyOpts) *faultP
 		t.Fatal(err)
 	}
 	p := &faultProxy{
-		ln:       ln,
-		addr:     ln.Addr().String(),
-		upstream: upstream,
-		opts:     opts,
+		ln: ln, addr: ln.Addr().String(), upstream: upstream, opts: opts,
 		accepted: make(chan struct{}, 8),
 		gate:     make(chan struct{}),
 		closed:   make(chan struct{}),
@@ -402,13 +461,8 @@ func startHalfOpenProxy(t *testing.T, upstream string) *faultProxy {
 	return startFaultProxy(t, upstream, faultProxyOpts{halfOpen: true})
 }
 
-func (p *faultProxy) release() {
-	p.gateOnce.Do(func() { close(p.gate) })
-}
-
-func (p *faultProxy) blackhole() {
-	p.bh.Store(true)
-}
+func (p *faultProxy) release()   { p.gateOnce.Do(func() { close(p.gate) }) }
+func (p *faultProxy) blackhole() { p.bh.Store(true) }
 
 func (p *faultProxy) killAll() {
 	p.mu.Lock()
@@ -463,7 +517,163 @@ func (p *faultProxy) pumpHalfOpen(dst, src net.Conn) {
 	}
 }
 
-// ── shared SSH channel & test helpers ───────────────────────────────────────
+// startStallListener accepts TCP connections and never sends an SSH banner
+// until test cleanup.
+func startStallListener(t *testing.T) (addr string, firstAccepted <-chan struct{}, accepts *atomic.Int32) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	accepted := make(chan struct{})
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	var count atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if count.Add(1) == 1 {
+				close(accepted)
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				<-release
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), accepted, &count
+}
+
+// ── shared SSH channel, pool & assertion helpers ────────────────────────────
+
+func newTestPool(t *testing.T) *RelayPool {
+	t.Helper()
+	return newTestPoolWith(t, nil)
+}
+
+func newTestPoolWith(t *testing.T, fn func(*RelayPool)) *RelayPool {
+	t.Helper()
+	pool := &RelayPool{}
+	if fn != nil {
+		fn(pool)
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+	return pool
+}
+
+func newManualClockPool(t *testing.T, base time.Time) (*RelayPool, func(time.Time)) {
+	t.Helper()
+	var clockNs atomic.Int64
+	clockNs.Store(base.UnixNano())
+	pool := newTestPoolWith(t, func(p *RelayPool) {
+		p.now = func() time.Time { return time.Unix(0, clockNs.Load()) }
+	})
+	return pool, func(ts time.Time) { clockNs.Store(ts.UnixNano()) }
+}
+
+func startRoomWatch(ctx context.Context, cfg RelayClientConfig) (<-chan string, <-chan error) {
+	lines := make(chan string, 4)
+	done := make(chan error, 1)
+	go func() {
+		done <- RoomWatch(ctx, cfg, func(line []byte) { lines <- string(line) })
+	}()
+	return lines, done
+}
+
+// deadPort returns a loopback port nothing is listening on.
+func deadPort(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	_ = l.Close()
+	return addr
+}
+
+// dialAndSplice returns a HandleSSH callback that forwards each incoming
+// WebSocket net.Conn to a test TCP listener at addr.
+func dialAndSplice(addr string) func(net.Conn) {
+	return func(c net.Conn) {
+		defer c.Close()
+		back, err := net.Dial("tcp", addr)
+		if err != nil {
+			return
+		}
+		defer back.Close()
+		done := make(chan struct{})
+		go func() {
+			_, _ = io.Copy(back, c)
+			_ = back.Close()
+			_ = c.Close()
+			close(done)
+		}()
+		_, _ = io.Copy(c, back)
+		_ = back.Close()
+		_ = c.Close()
+		<-done
+	}
+}
+
+func waitChan[T any](t *testing.T, ch <-chan T, timeout time.Duration, desc string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(timeout):
+		t.Fatalf("timed out after %s waiting for %s", timeout, desc)
+		var zero T
+		return zero
+	}
+}
+
+func waitClosed(t *testing.T, ch <-chan struct{}, timeout time.Duration, desc string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(timeout):
+		t.Fatalf("timed out after %s waiting for %s", timeout, desc)
+	}
+}
+
+func rcState(rc *relayConn) (retired bool, refs int, closed bool) {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	return rc.retired, rc.activeRefs, rc.closed
+}
+
+func assertConnAlive(t *testing.T, rc *relayConn) {
+	t.Helper()
+	if _, _, err := rc.client.SendRequest("keepalive@test", true, nil); err != nil {
+		t.Fatalf("pooled connection is not live: %v", err)
+	}
+}
+
+func assertConnDead(t *testing.T, rc *relayConn) {
+	t.Helper()
+	if _, _, err := rc.client.SendRequest("keepalive@test", true, nil); err == nil {
+		t.Fatal("pooled ssh.Client is still open, want closed")
+	}
+}
+
+func mustPunch(t *testing.T, c *RelayClient, token string) link.PunchResp {
+	t.Helper()
+	p, err := c.StartPunch(t.Context())
+	if err != nil {
+		t.Fatalf("StartPunch(%q): %v", token, err)
+	}
+	defer p.Close()
+	resp, err := p.Exchange(link.PunchReq{Token: token})
+	if err != nil {
+		t.Fatalf("Exchange(%q): %v", token, err)
+	}
+	return resp
+}
 
 type chanConn struct{ ssh.Channel }
 
@@ -477,6 +687,40 @@ type relayAddr struct{}
 
 func (relayAddr) Network() string { return "tcp" }
 func (relayAddr) String() string  { return "relay" }
+
+// transportConn adapts link.Duplex to net.Conn for channelPipe / resume tests.
+type transportConn struct{ d link.Duplex }
+
+func newTransportConn(d link.Duplex) *transportConn  { return &transportConn{d: d} }
+func (c *transportConn) Read(b []byte) (int, error)  { return c.d.Read(b) }
+func (c *transportConn) Write(b []byte) (int, error) { return c.d.Write(b) }
+func (c *transportConn) Close() error                { return c.d.Close() }
+func (c *transportConn) CloseWrite() error           { return c.d.CloseWrite() }
+func (c *transportConn) LocalAddr() net.Addr         { return relayAddr{} }
+func (c *transportConn) RemoteAddr() net.Addr        { return relayAddr{} }
+func (c *transportConn) SetDeadline(t time.Time) error {
+	if ds, ok := c.d.(interface{ SetDeadline(time.Time) error }); ok {
+		return ds.SetDeadline(t)
+	}
+	return nil
+}
+func (c *transportConn) SetReadDeadline(t time.Time) error {
+	if ds, ok := c.d.(interface{ SetReadDeadline(time.Time) error }); ok {
+		return ds.SetReadDeadline(t)
+	}
+	return nil
+}
+func (c *transportConn) SetWriteDeadline(t time.Time) error {
+	if ds, ok := c.d.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		return ds.SetWriteDeadline(t)
+	}
+	return nil
+}
+
+func echoConn(c net.Conn) {
+	defer c.Close()
+	_, _ = io.Copy(c, c)
+}
 
 // relayBannerBackend is the node's inner sshd stand-in on the fallback stream:
 // it sends a banner then echoes, so a test can see the relay path carried data.
@@ -519,15 +763,10 @@ func assertStreamEcho(t *testing.T, rw link.Duplex, msg string) {
 		_, err := io.ReadFull(rw, buf)
 		done <- err
 	}()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("stream.Read(%q): %v", msg, err)
-		}
-		if string(buf) != msg {
-			t.Fatalf("stream echoed %q, want %q", buf, msg)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out reading echo for %q", msg)
+	if err := waitChan(t, done, 2*time.Second, "echo for "+msg); err != nil {
+		t.Fatalf("stream.Read(%q): %v", msg, err)
+	}
+	if string(buf) != msg {
+		t.Fatalf("stream echoed %q, want %q", buf, msg)
 	}
 }

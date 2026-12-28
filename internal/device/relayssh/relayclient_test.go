@@ -30,8 +30,7 @@ func TestRelayClientPunch(t *testing.T) {
 	want := link.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA test", Candidates: []link.Candidate{{Type: "host", Host: "10.0.0.2", Port: 22}}}
 	fr := startFakeRelay(t, want, func(net.Conn) {})
 
-	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "gpu.tunn", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: newTestPool(t)})
-	pch, err := c.StartPunch(context.Background())
+	pch, err := fr.client(t, nil).StartPunch(context.Background())
 	if err != nil {
 		t.Fatalf("StartPunch: %v", err)
 	}
@@ -51,8 +50,7 @@ func TestRelayClientDialRelay(t *testing.T) {
 	t.Parallel()
 	fr := startFakeRelay(t, link.PunchResp{}, relayBannerBackend)
 
-	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "gpu.tunn", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: newTestPool(t)})
-	rw, err := c.DialRelay(context.Background())
+	rw, err := fr.client(t, nil).DialRelay(context.Background())
 	if err != nil {
 		t.Fatalf("DialRelay: %v", err)
 	}
@@ -76,18 +74,18 @@ func TestRelayClientDialRelay(t *testing.T) {
 }
 
 // TestRelayClientRejectsWrongHostKey: a relay whose host key does not match the
-// pinned callback is refused, so an impostor relay cannot serve the caller. The
-// handshake failure surfaces from Exchange (StartPunch returns before it).
+// pinned callback is refused; the handshake failure surfaces from Exchange.
 func TestRelayClientRejectsWrongHostKey(t *testing.T) {
 	t.Parallel()
 	fr := startFakeRelay(t, link.PunchResp{OK: true}, func(net.Conn) {})
-	other := linktest.TestHostKey(t)
-	otherSigner, err := ssh.NewSignerFromKey(other)
+	otherSigner, err := ssh.NewSignerFromKey(linktest.TestHostKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "gpu.tunn", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(otherSigner.PublicKey()), Pool: newTestPool(t)})
-	pch, err := c.StartPunch(context.Background())
+	cfg := fr.cfg(t, nil)
+	cfg.HostKey = ssh.FixedHostKey(otherSigner.PublicKey())
+	cfg.HostKeyPin = ssh.FingerprintSHA256(otherSigner.PublicKey())
+	pch, err := NewRelayClient(cfg).StartPunch(context.Background())
 	if err != nil {
 		t.Fatalf("StartPunch must not wait for the handshake: %v", err)
 	}
@@ -100,18 +98,14 @@ func TestRelayClientRejectsWrongHostKey(t *testing.T) {
 // ── async StartPunch (overlap the relay handshake with the STUN gather) ──────
 
 // TestRelayClientStartPunchAsyncOverlap: StartPunch must return before the relay
-// handshake finishes, so the caller's STUN gather runs in parallel with it. While
-// the proxy gate holds the handshake back, StartPunch returns at once and dials
-// in the background; releasing the gate completes the setup before Exchange.
+// handshake finishes, dialing in the background while the proxy gate holds it.
 func TestRelayClientStartPunchAsyncOverlap(t *testing.T) {
 	t.Parallel()
 	want := link.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA test"}
 	fr := startFakeRelay(t, want, func(net.Conn) {})
 	proxy := startGatedProxy(t, fr.addr)
 
-	c := NewRelayClient(RelayClientConfig{Relay: proxy.addr, Target: "gpu.tunn", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: newTestPool(t)})
-
-	pch, err := c.StartPunch(context.Background())
+	pch, err := fr.clientAt(t, proxy.addr, nil).StartPunch(context.Background())
 	if err != nil {
 		t.Fatalf("StartPunch: %v", err)
 	}
@@ -123,21 +117,9 @@ func TestRelayClientStartPunchAsyncOverlap(t *testing.T) {
 	default:
 	}
 
-	// Background dial must already be in flight before Exchange is called.
-	select {
-	case <-proxy.accepted:
-	case <-time.After(3 * time.Second):
-		t.Fatal("StartPunch did not initiate background dial")
-	}
-
-	// Stand in for the caller's STUN gather: releasing the gate completes the
-	// handshake in the background before Exchange runs.
+	waitClosed(t, proxy.accepted, 3*time.Second, "StartPunch background dial")
 	proxy.release()
-	select {
-	case <-ap.ready:
-	case <-time.After(5 * time.Second):
-		t.Fatal("background handshake did not complete after gate opened")
-	}
+	waitClosed(t, ap.ready, 5*time.Second, "background handshake completion after gate opened")
 
 	got, err := pch.Exchange(link.PunchReq{Token: "tok"})
 	if err != nil {
@@ -149,19 +131,10 @@ func TestRelayClientStartPunchAsyncOverlap(t *testing.T) {
 }
 
 // TestRelayClientStartPunchAsyncErrorPropagation: a background setup failure
-// (here an unreachable relay: the dial is refused) surfaces from Exchange
-// without deadlocking, and Close on the failed handle is clean.
+// surfaces from Exchange without deadlocking, and Close on the failed handle is clean.
 func TestRelayClientStartPunchAsyncErrorPropagation(t *testing.T) {
 	t.Parallel()
-	// Reserve then release a port so nothing is listening on the dial.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-
-	c := NewRelayClient(RelayClientConfig{Relay: addr, Target: "gpu.tunn", Port: "22", Signer: testSigner(t), Pool: newTestPool(t)})
+	c := NewRelayClient(RelayClientConfig{Relay: deadPort(t), Target: "gpu.tunn", Port: "22", Signer: testSigner(t), Pool: newTestPool(t)})
 	pch, err := c.StartPunch(context.Background())
 	if err != nil {
 		t.Fatalf("StartPunch must not wait for the dial: %v", err)
@@ -171,13 +144,8 @@ func TestRelayClientStartPunchAsyncErrorPropagation(t *testing.T) {
 		_, err := pch.Exchange(link.PunchReq{Token: "t"})
 		done <- err
 	}()
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatal("Exchange succeeded against an unreachable relay")
-		}
-	case <-time.After(relaySetupTimeout + 3*time.Second):
-		t.Fatal("Exchange deadlocked on a failed setup")
+	if err := waitChan(t, done, relaySetupTimeout+3*time.Second, "Exchange on failed setup"); err == nil {
+		t.Fatal("Exchange succeeded against an unreachable relay")
 	}
 	if err := pch.Close(); err != nil {
 		t.Fatalf("Close after a failed setup: %v", err)
@@ -185,76 +153,43 @@ func TestRelayClientStartPunchAsyncErrorPropagation(t *testing.T) {
 }
 
 // TestRelayClientStartPunchEarlyClose: Close before the handshake completes
-// cancels the setup cleanly — no signaling session reaches the relay, nothing
-// is left running, and the shared *ssh.Client survives so the next punch works.
+// cancels setup cleanly with zero relay sessions, and the shared client survives.
 func TestRelayClientStartPunchEarlyClose(t *testing.T) {
 	t.Parallel()
 	fr := startFakeRelay(t, link.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA test"}, func(net.Conn) {})
 	proxy := startGatedProxy(t, fr.addr)
-	c := NewRelayClient(RelayClientConfig{Relay: proxy.addr, Target: "gpu.tunn", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: newTestPool(t)})
+	c := fr.clientAt(t, proxy.addr, nil)
 
 	pch, err := c.StartPunch(context.Background())
 	if err != nil {
 		t.Fatalf("StartPunch: %v", err)
 	}
-	// Abandon before the handshake finishes.
 	if err := pch.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	// An Exchange on the abandoned handle must not hang and must report the
-	// abandonment rather than a session.
 	done := make(chan struct{})
 	go func() {
 		_, _ = pch.Exchange(link.PunchReq{Token: "t"})
 		close(done)
 	}()
-	select {
-	case <-done:
-	case <-time.After(relaySetupTimeout + 3*time.Second):
-		t.Fatal("Exchange on an early-closed punch hung")
-	}
+	waitClosed(t, done, relaySetupTimeout+3*time.Second, "Exchange on early-closed punch")
 
-	// Release the gate and wait for the canceled background setup to finish;
-	// it must not open a session on the relay.
 	proxy.release()
-	select {
-	case <-pch.(*asyncPunch).ready:
-	case <-time.After(5 * time.Second):
-		t.Fatal("abandoned StartPunch background setup did not finish")
-	}
+	waitClosed(t, pch.(*asyncPunch).ready, 5*time.Second, "abandoned StartPunch background setup")
 	if n := fr.session.Load(); n != 0 {
 		t.Fatalf("an early-closed StartPunch opened %d relay session(s), want 0", n)
 	}
-
-	// The shared *ssh.Client must survive the abandonment: a fresh punch on the
-	// same client succeeds.
-	p2, err := c.StartPunch(context.Background())
-	if err != nil {
-		t.Fatalf("StartPunch after the abandoned one: %v", err)
-	}
-	defer p2.Close()
-	got, err := p2.Exchange(link.PunchReq{Token: "t2"})
-	if err != nil {
-		t.Fatalf("Exchange after the abandoned punch: %v", err)
-	}
-	if !got.OK {
+	if got := mustPunch(t, c, "t2"); !got.OK {
 		t.Fatalf("punch resp = %+v, want OK", got)
 	}
 }
 
-// TestRelayClientAbandonedSignalingKeepsSharedStream: a signaling request the
-// caller abandons — its context ends because the race moved on to the fallback
-// stream — must not take the shared connection down with it.
-//
-// The transport's watchdog closes the abandoned session, and that local
-// teardown fails the read exactly like a dead connection does. Reading it as
-// one drops the cached client, and the client is shared: the fallback stream
-// opened moments earlier on the same client dies with it, so the caller's
-// bytes (here the echo of what it wrote) never come back.
+// TestRelayClientAbandonedSignalingKeepsSharedStream: abandoning a signaling
+// request must not take down the shared connection or its live fallback stream.
 func TestRelayClientAbandonedSignalingKeepsSharedStream(t *testing.T) {
 	t.Parallel()
 	fr := startFakeRelay(t, link.PunchResp{}, relayBannerBackend)
-	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "gpu.tunn", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: newTestPool(t)})
+	c := fr.client(t, nil)
 
 	rw, err := c.DialRelay(context.Background())
 	if err != nil {
@@ -262,29 +197,18 @@ func TestRelayClientAbandonedSignalingKeepsSharedStream(t *testing.T) {
 	}
 	defer rw.Close()
 
-	// The fake relay answers only `punch`, so `relay <target>` stays in flight
-	// until the caller abandons it: the state the race leaves behind when it
-	// picks the central relay while the peer-relay signaling is still pending.
 	sctx, scancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
 		_, err := c.Relay(sctx, link.RelayReq{Version: 1})
 		done <- err
 	}()
-	// Wait until the relay has read the signaling request (so the client is
-	// blocked waiting for the unanswered response).
-	select {
-	case <-fr.signalReqSeen:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the signaling request never reached the relay")
-	}
+	waitChan(t, fr.signalReqSeen, 5*time.Second, "signaling request to reach relay")
 	scancel()
 	if err := <-done; !errors.Is(err, errSessionAbandoned) {
 		t.Fatalf("Relay on an abandoned session: err = %v, want %v", err, errSessionAbandoned)
 	}
 
-	// The stream opened before the abandonment must still carry bytes: the
-	// server's banner and the echo of what we write.
 	if _, err := rw.Write([]byte("hello\n")); err != nil {
 		t.Fatalf("write to the live stream after the abandonment: %v", err)
 	}
@@ -294,33 +218,23 @@ func TestRelayClientAbandonedSignalingKeepsSharedStream(t *testing.T) {
 		b, _ := io.ReadAll(io.LimitReader(rw, int64(len(want))))
 		got <- string(b)
 	}()
-	select {
-	case s := <-got:
-		if s != want {
-			t.Fatalf("live stream = %q, want %q", s, want)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the live stream stalled: the abandoned session dropped the shared connection")
+	if s := waitChan(t, got, 5*time.Second, "live stream echo after abandonment"); s != want {
+		t.Fatalf("live stream = %q, want %q", s, want)
 	}
 }
 
-// TestSetupAbandonedStepKeepsSharedConnection: a setup step (NewSession,
-// StdinPipe, …) cut short because the CALLER's context ended is an abandoned
-// request, not a stalled connection. The client is shared with the live stream,
-// so it must survive — the setup bound expiring is the other case and retires
-// it (activeRefs-aware; see TestSetupTimeoutRetiresSharedConnection), while
-// TestRelayClientRebuildsDeadConn covers the connection-level drop.
+// TestSetupAbandonedStepKeepsSharedConnection: a setup step cut short by caller
+// ctx cancellation is an abandoned request and must keep the shared connection.
 func TestSetupAbandonedStepKeepsSharedConnection(t *testing.T) {
 	t.Parallel()
 	pool := newTestPool(t)
 	fr := startFakeRelay(t, link.PunchResp{}, relayBannerBackend)
-	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "gpu.tunn", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: pool})
+	c := fr.client(t, pool)
 	rc, err := c.connect(context.Background())
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
 
-	// Pin the interleaving: the step is in flight, then the caller abandons.
 	ctx, cancel := context.WithCancel(context.Background())
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -330,7 +244,7 @@ func TestSetupAbandonedStepKeepsSharedConnection(t *testing.T) {
 	}()
 	_, err = setup(c, ctx, rc, func() (struct{}, error) {
 		close(entered)
-		<-release // in flight when the context ends
+		<-release
 		return struct{}{}, nil
 	})
 	close(release)
@@ -342,61 +256,61 @@ func TestSetupAbandonedStepKeepsSharedConnection(t *testing.T) {
 	}
 }
 
-// TestSetupTimeoutRetiresSharedConnection: when a setup step's OWN bound
-// expires while the caller's context is still live on a connection that also
-// carries an active long-lived stream (activeRefs > 0), setup must retire the
-// connection from the pool rather than hard-drop it — the shared stream keeps
-// running until its pin releases, while the next call dials a fresh connection.
+// TestSetupTimeoutRetiresSharedConnection: when setup()'s own bound expires
+// while caller ctx is live, setup wraps the error with errRelayConnStalled (so
+// relayConnDead is true) and retires a pinned rc without hard-dropping it.
 func TestSetupTimeoutRetiresSharedConnection(t *testing.T) {
 	t.Parallel()
-	pool := &RelayPool{setupTimeout: 80 * time.Millisecond}
-	t.Cleanup(func() { _ = pool.Close() })
+	pool := newTestPoolWith(t, func(p *RelayPool) { p.setupTimeout = 80 * time.Millisecond })
 	fr := startFakeRelay(t, link.PunchResp{}, relayBannerBackend)
-	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "gpu.tunn", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: pool})
+	c := fr.client(t, pool)
 	rc, err := c.connect(context.Background())
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
 
-	// Pin a live long-lived stream sharing the pooled connection.
 	rc.acquire()
 	defer rc.release()
-
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
 
-	// No caller deadline: only the setup bound expires, so the shared
-	// connection must be retired, not hard-dropped.
-	_, err = setup(c, context.Background(), rc, func() (struct{}, error) {
-		<-release // still in flight when the setup bound expires
-		return struct{}{}, nil
-	})
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("setup err = %v, want context.DeadlineExceeded", err)
+	assertStalledTimeout := func(label string, err error) {
+		t.Helper()
+		if !errors.Is(err, errRelayConnStalled) || !errors.Is(err, context.DeadlineExceeded) || !relayConnDead(err) {
+			t.Fatalf("%s err = %v, want stalled + deadline exceeded + relayConnDead", label, err)
+		}
 	}
 
-	rc.mu.Lock()
-	retired, refs, closed := rc.retired, rc.activeRefs, rc.closed
-	rc.mu.Unlock()
+	_, err = setup(c, context.Background(), rc, func() (struct{}, error) {
+		<-release
+		return struct{}{}, nil
+	})
+	assertStalledTimeout("setup(rc)", err)
+
+	retired, refs, closed := rcState(rc)
 	if !retired || refs != 1 || closed {
 		t.Fatalf("rc state = (retired=%v, activeRefs=%d, closed=%v), want (true, 1, false)", retired, refs, closed)
 	}
 	if pool.cached(c.key) == rc {
 		t.Fatal("setup timeout left the retired connection cached in the pool")
 	}
+
+	_, nilErr := setup(c, context.Background(), nil, func() (struct{}, error) {
+		<-release
+		return struct{}{}, nil
+	})
+	assertStalledTimeout("setup(nil)", nilErr)
 }
 
-// TestRelayClientAbandonedPunchKeepsSharedConnection: a punch whose caller
-// cancels the context while waiting for the response must unblock promptly and
-// must NOT drop the shared pooled connection.
+// TestRelayClientAbandonedPunchKeepsSharedConnection: canceling a punch while
+// waiting for the response unblocks promptly and keeps the shared connection.
 func TestRelayClientAbandonedPunchKeepsSharedConnection(t *testing.T) {
 	t.Parallel()
 	fr := startFakeRelay(t, link.PunchResp{OK: true}, relayBannerBackend)
 	fr.hangPunch.Store(true)
 	pool := newTestPool(t)
-	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "gpu.tunn", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: pool})
+	c := fr.client(t, pool)
 
-	// Warm and pin the shared connection.
 	rc, err := c.connect(context.Background())
 	if err != nil {
 		t.Fatalf("connect: %v", err)
@@ -415,23 +329,11 @@ func TestRelayClientAbandonedPunchKeepsSharedConnection(t *testing.T) {
 		done <- err
 	}()
 
-	// Wait for the punch request to reach the relay (so the client is blocked
-	// on the unanswered node) before abandoning it.
-	select {
-	case <-fr.signalReqSeen:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the punch request never reached the relay")
-	}
+	waitChan(t, fr.signalReqSeen, 5*time.Second, "punch request to reach relay")
 	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, errSessionAbandoned) {
-			t.Fatalf("punch on an abandoned session: err = %v, want %v", err, errSessionAbandoned)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("a canceled punchSession did not unblock")
+	if err := waitChan(t, done, 5*time.Second, "canceled punchSession unblock"); !errors.Is(err, errSessionAbandoned) {
+		t.Fatalf("punch on an abandoned session: err = %v, want %v", err, errSessionAbandoned)
 	}
-
 	if pool.cached(c.key) != rc {
 		t.Fatal("an abandoned punch session dropped the shared connection")
 	}
@@ -439,132 +341,95 @@ func TestRelayClientAbandonedPunchKeepsSharedConnection(t *testing.T) {
 
 // ── end-to-end Run tests through the in-process transport ────────────────────
 
-// TestRunInProcessDirectWins is TestRunDirect with the embedded transport: the
-// caller has no stock ssh to exec, yet the direct QUIC link wins and the relay
-// channel is never opened (zero relay bytes).
-//
-// The win is pinned by behaviour, not by the clock. HeadStart keeps the relay
-// fallback ineligible long enough for a healthy direct link to settle, so a run
-// that returns with fr.opened == 0 (and the raw "hello" echo, not the relay
-// banner) proves the direct link won the race without the relay ever serving as
-// a data path. A wall-clock bound here would measure host CPU contention as
-// much as the dial, and reds the test under load while the link is healthy.
-func TestRunInProcessDirectWins(t *testing.T) {
+// TestRunInProcess exercises dial.Dial with the embedded in-process
+// RelayClient: when the node candidate is reachable, the direct QUIC link wins
+// with zero relay channels opened (pinned by HeadStart behaviour rather than
+// wall clock so host CPU contention cannot flake the test); when the candidate
+// is unreachable, the relay fallback opens a channel and delivers the banner
+// plus echoed bytes.
+func TestRunInProcess(t *testing.T) {
 	t.Parallel()
-	node := linktest.StartTestNode(t, linktest.TestHostKey(t), "", linktest.EchoBackend)
-	resp := link.PunchResp{OK: true, HostKey: node.HostKeyLine, Candidates: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}}}
-	fr := startFakeRelay(t, resp, relayBannerBackend)
+	for _, tc := range []struct {
+		name      string
+		directWin bool
+		headStart time.Duration
+	}{
+		{"direct_wins", true, 3 * time.Second},
+		{"relay_fallback", false, 50 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			node := linktest.StartTestNode(t, linktest.TestHostKey(t), "", linktest.EchoBackend)
+			candPort := 1
+			if tc.directWin {
+				candPort = node.Port
+			}
+			resp := link.PunchResp{
+				OK:         true,
+				HostKey:    node.HostKeyLine,
+				Candidates: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: candPort}},
+			}
+			fr := startFakeRelay(t, resp, relayBannerBackend)
 
-	conn, err := dial.Dial(context.Background(), dial.Config{
-		Relay: fr.addr, Target: "gpu.tunn", Port: "22", StunPrimary: "off",
-		Log: io.Discard,
-		// Defer the relay fallback far past a loopback direct handshake: the
-		// ordering gate the assertions below rely on.
-		HeadStart: 3 * time.Second,
-		RelayTransport: NewRelayClient(RelayClientConfig{
-			Relay: fr.addr, Target: "gpu.tunn", Port: "22",
-			Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: newTestPool(t),
-		}),
-	})
-	if err != nil {
-		t.Fatalf("Dial: %v", err)
-	}
-	defer conn.Close()
-	go func() {
-		_, _ = io.WriteString(conn, "hello\n")
-		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		}
-	}()
-	var out strings.Builder
-	if _, err := io.Copy(&out, conn); err != nil {
-		t.Fatalf("Copy: %v", err)
-	}
-	// The relay's node stand-in sends an "SSH-2.0-fake" banner before echoing,
-	// so a bare "hello\n" proves the bytes came over the direct link.
-	if out.String() != "hello\n" {
-		t.Fatalf("echo = %q, want %q", out.String(), "hello\n")
-	}
-	if n := fr.opened.Load(); n != 0 {
-		t.Errorf("the relay fallback opened %d channel(s) on a direct link", n)
-	}
-}
-
-// TestRunInProcessRelayFallback: an unreachable candidate falls back to the
-// relay channel the embedded transport opens, and the node's banner plus the
-// echoed bytes come back.
-func TestRunInProcessRelayFallback(t *testing.T) {
-	t.Parallel()
-	node := linktest.StartTestNode(t, linktest.TestHostKey(t), "", linktest.EchoBackend)
-	resp := link.PunchResp{OK: true, HostKey: node.HostKeyLine, Candidates: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: 1}}}
-	fr := startFakeRelay(t, resp, relayBannerBackend)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	conn, err := dial.Dial(ctx, dial.Config{
-		Relay: fr.addr, Target: "gpu.tunn", Port: "22", StunPrimary: "off",
-		Log:       io.Discard,
-		HeadStart: 50 * time.Millisecond,
-		RelayTransport: NewRelayClient(RelayClientConfig{
-			Relay: fr.addr, Target: "gpu.tunn", Port: "22",
-			Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: newTestPool(t),
-		}),
-	})
-	if err != nil {
-		t.Fatalf("Dial: %v", err)
-	}
-	defer conn.Close()
-	go func() {
-		_, _ = io.WriteString(conn, "hello\n")
-		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		}
-	}()
-	var out strings.Builder
-	if _, err := io.Copy(&out, conn); err != nil {
-		t.Fatalf("Copy: %v", err)
-	}
-	if !strings.Contains(out.String(), "SSH-2.0-fake") || !strings.Contains(out.String(), "hello\n") {
-		t.Fatalf("relay output = %q", out.String())
-	}
-	if fr.opened.Load() < 1 {
-		t.Error("the relay fallback did not open a channel")
+			ctx := context.Background()
+			if !tc.directWin {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+			}
+			conn, err := dial.Dial(ctx, dial.Config{
+				Relay: fr.addr, Target: "gpu.tunn", Port: "22", StunPrimary: "off",
+				Log: io.Discard, HeadStart: tc.headStart, RelayTransport: fr.client(t, nil),
+			})
+			if err != nil {
+				t.Fatalf("Dial: %v", err)
+			}
+			defer conn.Close()
+			go func() {
+				_, _ = io.WriteString(conn, "hello\n")
+				if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+				}
+			}()
+			var out strings.Builder
+			if _, err := io.Copy(&out, conn); err != nil {
+				t.Fatalf("Copy: %v", err)
+			}
+			if tc.directWin {
+				if out.String() != "hello\n" {
+					t.Fatalf("echo = %q, want %q", out.String(), "hello\n")
+				}
+				if n := fr.opened.Load(); n != 0 {
+					t.Errorf("the relay fallback opened %d channel(s) on a direct link", n)
+				}
+			} else {
+				if !strings.Contains(out.String(), "SSH-2.0-fake") || !strings.Contains(out.String(), "hello\n") {
+					t.Fatalf("relay output = %q", out.String())
+				}
+				if fr.opened.Load() < 1 {
+					t.Error("the relay fallback did not open a channel")
+				}
+			}
+		})
 	}
 }
 
 // ── connection-rebuild tests (the network-change recovery the GUI needs) ─────
 
 // TestRelayClientRebuildsDeadConn: a network blip kills the cached relay
-// connection, and the next StartPunch must drop the dead client, re-dial and
-// succeed — the recovery a detached resume session needs to reattach. Without
-// the rebuild this reds with "EOF" and exactly one relay connection opened, the
-// embedded GUI transport reusing a dead client forever.
+// connection, and the next StartPunch must drop the dead client, re-dial and succeed.
 func TestRelayClientRebuildsDeadConn(t *testing.T) {
 	t.Parallel()
-	want := link.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA test"}
-	fr := startFakeRelay(t, want, func(net.Conn) {})
+	fr := startFakeRelay(t, link.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA test"}, func(net.Conn) {})
 	proxy := startKillableProxy(t, fr.addr)
 	pool := newTestPool(t)
+	c := fr.clientAt(t, proxy.addr, pool)
 
-	c := NewRelayClient(RelayClientConfig{
-		Relay: proxy.addr, Target: "gpu.tunn", Port: "22",
-		Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
-	})
-
-	p1, err := c.StartPunch(context.Background())
-	if err != nil {
-		t.Fatalf("first StartPunch: %v", err)
-	}
-	if _, err := p1.Exchange(link.PunchReq{Token: "t1"}); err != nil {
-		t.Fatalf("first Exchange: %v", err)
-	}
-	_ = p1.Close()
+	mustPunch(t, c, "t1")
 	if got := proxy.connTotal(); got != 1 {
 		t.Fatalf("relay connections after the first punch = %d, want 1", got)
 	}
 
-	// The network blipped: every live connection to the relay is gone. Wait
-	// deterministically for the cached ssh.Client to observe the close.
 	rc := pool.cached(c.key)
 	if rc == nil {
 		t.Fatal("expected cached relayConn after first punch")
@@ -575,11 +440,7 @@ func TestRelayClientRebuildsDeadConn(t *testing.T) {
 		close(clientDead)
 	}()
 	proxy.killAll()
-	select {
-	case <-clientDead:
-	case <-time.After(5 * time.Second):
-		t.Fatal("cached ssh.Client did not observe killed proxy connection")
-	}
+	waitClosed(t, clientDead, 5*time.Second, "cached ssh.Client to observe killed proxy connection")
 
 	done := make(chan error, 1)
 	go func() {
@@ -592,50 +453,29 @@ func TestRelayClientRebuildsDeadConn(t *testing.T) {
 		}
 		done <- err
 	}()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("StartPunch after the relay connection died: %v (the transport never re-dials; relay connections opened = %d)", err, proxy.connTotal())
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatalf("StartPunch after the relay connection died: hung (relay connections opened = %d)", proxy.connTotal())
+	if err := waitChan(t, done, 10*time.Second, "StartPunch after dead relay connection"); err != nil {
+		t.Fatalf("StartPunch after the relay connection died: %v (relay connections opened = %d)", err, proxy.connTotal())
 	}
 	if got := proxy.connTotal(); got < 2 {
 		t.Fatalf("relay connections opened = %d, want a fresh re-dial", got)
 	}
 }
 
-// TestRelayClientRefusalKeepsConn is the other half of the guard: a relay-level
-// refusal (*ssh.OpenChannelError — an offline or denied node) is not a dead
-// connection, so it must leave the shared connection in place. Invalidating
-// here would turn one refused node into a re-dial storm, one SSH handshake per
-// attempt.
+// TestRelayClientRefusalKeepsConn: a relay-level refusal (*ssh.OpenChannelError)
+// is not a dead connection, so it must leave the shared connection in place.
 func TestRelayClientRefusalKeepsConn(t *testing.T) {
 	t.Parallel()
 	fr := startFakeRelay(t, link.PunchResp{OK: true}, func(net.Conn) {})
 	fr.refuseDirect.Store(true)
 	proxy := startKillableProxy(t, fr.addr)
+	c := fr.clientAt(t, proxy.addr, nil)
 
-	c := NewRelayClient(RelayClientConfig{
-		Relay: proxy.addr, Target: "gpu.tunn", Port: "22",
-		Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: newTestPool(t),
-	})
-
-	// Establish the shared connection with a punch so the refusal below lands
-	// on an already-cached client, not on a first dial.
-	p, err := c.StartPunch(context.Background())
-	if err != nil {
-		t.Fatalf("StartPunch: %v", err)
-	}
-	if _, err := p.Exchange(link.PunchReq{Token: "t1"}); err != nil {
-		t.Fatalf("Exchange: %v", err)
-	}
-	_ = p.Close()
+	mustPunch(t, c, "t1")
 	if got := proxy.connTotal(); got != 1 {
 		t.Fatalf("relay connections after the punch = %d, want 1", got)
 	}
 
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		_, err := c.DialRelay(context.Background())
 		if err == nil {
 			t.Fatal("DialRelay accepted a channel the relay refused")
@@ -655,33 +495,26 @@ type trackingCloser struct {
 	once   sync.Once
 }
 
-func newTrackingCloser() *trackingCloser {
-	return &trackingCloser{closed: make(chan struct{})}
-}
-
 func (c *trackingCloser) Close() error {
 	c.once.Do(func() { close(c.closed) })
 	return nil
 }
 
 // TestSetupClosesLateCloser verifies that if fn completes with a valid
-// io.Closer after the caller's context is cancelled or times out, setup closes
-// it instead of leaking it.
+// io.Closer after the caller's context is cancelled or times out, setup closes it.
 func TestSetupClosesLateCloser(t *testing.T) {
 	t.Parallel()
-	cases := []struct {
+	for _, tc := range []struct {
 		name    string
-		timeout time.Duration // 0 => cancel after fn starts
+		timeout time.Duration
 		wantErr error
 	}{
 		{"cancel", 0, context.Canceled},
 		{"timeout", 20 * time.Millisecond, context.DeadlineExceeded},
-	}
-	for _, tc := range cases {
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			pool := newTestPool(t)
-			c := NewRelayClient(RelayClientConfig{Relay: "127.0.0.1:1", Target: "gpu.tunn", Port: "22", Pool: pool})
+			c := NewRelayClient(RelayClientConfig{Relay: "127.0.0.1:1", Target: "gpu.tunn", Port: "22", Pool: newTestPool(t)})
 
 			var (
 				ctx    context.Context
@@ -700,37 +533,26 @@ func TestSetupClosesLateCloser(t *testing.T) {
 			defer cancel()
 
 			release := make(chan struct{})
-			closer := newTrackingCloser()
+			closer := &trackingCloser{closed: make(chan struct{})}
 			v, err := setup(c, ctx, nil, func() (*trackingCloser, error) {
 				close(entered)
 				<-release
 				return closer, nil
 			})
-			if !errors.Is(err, tc.wantErr) {
-				t.Fatalf("setup err = %v, want %v", err, tc.wantErr)
+			if !errors.Is(err, tc.wantErr) || v != nil {
+				t.Fatalf("setup = (%v, %v), want (nil, %v)", v, err, tc.wantErr)
 			}
-			if v != nil {
-				t.Fatalf("setup returned non-nil value on %s: %v", tc.name, v)
-			}
-
 			close(release)
-			select {
-			case <-closer.closed:
-			case <-time.After(2 * time.Second):
-				t.Fatalf("late-completing closer was not closed after setup %s", tc.name)
-			}
+			waitClosed(t, closer.closed, 2*time.Second, "late-completing closer after setup "+tc.name)
 		})
 	}
 }
 
 // TestRelayConnDead verifies relayConnDead classifies dead connections via
-// typed errors (io.EOF, io.ErrUnexpectedEOF, net.ErrClosed, syscall.EPIPE,
-// syscall.ECONNRESET, syscall.ECONNABORTED, net.Error) rather than English
-// substring matching, while leaving healthy-connection refusals and abandoned
-// sessions intact.
+// typed errors rather than English substring matching.
 func TestRelayConnDead(t *testing.T) {
 	t.Parallel()
-	cases := []struct {
+	for _, tc := range []struct {
 		name string
 		err  error
 		want bool
@@ -755,12 +577,10 @@ func TestRelayConnDead(t *testing.T) {
 		{"stalled_wrapping_deadline", fmt.Errorf("%w: %w", errRelayConnStalled, context.DeadlineExceeded), true},
 		{"open_channel_refusal", &ssh.OpenChannelError{Reason: ssh.Prohibited, Message: "offline"}, false},
 		{"signal_refusal", link.NewSignalError(link.ErrCodeOffline, "gpu is offline"), false},
-		// Plain English strings without typed errors must not trigger dead-conn classification.
 		{"plain_string_broken_pipe", errors.New("broken pipe"), false},
 		{"plain_string_conn_reset", errors.New("connection reset by peer"), false},
 		{"plain_string_closed_conn", errors.New("use of closed network connection"), false},
-	}
-	for _, tc := range cases {
+	} {
 		if got := relayConnDead(tc.err); got != tc.want {
 			t.Errorf("relayConnDead(%s: %v) = %v, want %v", tc.name, tc.err, got, tc.want)
 		}
@@ -768,99 +588,66 @@ func TestRelayConnDead(t *testing.T) {
 }
 
 // TestChannelPipeSetDeadline verifies that channelPipe (via transportConn)
-// enforces SetDeadline on a stalled ssh.Channel Read and disarms the timer
-// cleanly when SetDeadline(time.Time{}) is called.
+// enforces SetDeadline on a stalled ssh.Channel Read and disarms cleanly on zero.
 func TestChannelPipeSetDeadline(t *testing.T) {
 	t.Parallel()
-	t.Run("unblocks-stalled-read", func(t *testing.T) {
-		t.Parallel()
-		release := make(chan struct{})
-		t.Cleanup(func() { close(release) })
-		fr := startFakeRelay(t, link.PunchResp{}, func(c net.Conn) {
-			defer c.Close()
-			<-release
-		})
-		pool := &RelayPool{}
-		t.Cleanup(func() { _ = pool.Close() })
-		c := NewRelayClient(RelayClientConfig{
-			Relay: fr.addr, Target: "gpu.tunn", Port: "22",
-			Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
-		})
-		rw, err := c.DialRelay(t.Context())
+	dialWithClock := func(t *testing.T, direct func(net.Conn)) (*transportConn, *linktest.FakeClock) {
+		t.Helper()
+		fr := startFakeRelay(t, link.PunchResp{}, direct)
+		rw, err := fr.client(t, nil).DialRelay(t.Context())
 		if err != nil {
 			t.Fatalf("DialRelay: %v", err)
 		}
-		defer rw.Close()
-
+		t.Cleanup(func() { _ = rw.Close() })
 		clock := linktest.NewFakeClock(time.Unix(1_700_000_000, 0))
 		cp := rw.(*channelPipe)
 		cp.now = clock.Now
 		cp.afterFunc = clock.AfterFunc
+		return newTransportConn(rw), clock
+	}
 
-		tc := newTransportConn(rw)
+	t.Run("unblocks-stalled-read", func(t *testing.T) {
+		t.Parallel()
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		tc, clock := dialWithClock(t, func(c net.Conn) {
+			defer c.Close()
+			<-release
+		})
 		if err := tc.SetDeadline(clock.Now().Add(60 * time.Millisecond)); err != nil {
 			t.Fatalf("SetDeadline: %v", err)
 		}
-
 		done := make(chan error, 1)
 		go func() {
-			buf := make([]byte, 16)
-			_, err := tc.Read(buf)
+			_, err := tc.Read(make([]byte, 16))
 			done <- err
 		}()
-
 		clock.Advance(59 * time.Millisecond)
 		select {
 		case err := <-done:
 			t.Fatalf("Read unblocked before 60ms deadline elapsed: %v", err)
 		default:
 		}
-
 		clock.Advance(1 * time.Millisecond)
-		select {
-		case err := <-done:
-			if !errors.Is(err, os.ErrDeadlineExceeded) {
-				t.Fatalf("Read err = %v, want os.ErrDeadlineExceeded", err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("stalled channelPipe Read did not unblock when SetDeadline expired")
+		if err := waitChan(t, done, 2*time.Second, "stalled channelPipe Read deadline"); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("Read err = %v, want os.ErrDeadlineExceeded", err)
 		}
 	})
 
 	t.Run("zero-disarms-deadline", func(t *testing.T) {
 		t.Parallel()
 		sendData := make(chan struct{})
-		fr := startFakeRelay(t, link.PunchResp{}, func(c net.Conn) {
+		tc, clock := dialWithClock(t, func(c net.Conn) {
 			defer c.Close()
 			<-sendData
 			_, _ = c.Write([]byte("hello\n"))
 		})
-		pool := &RelayPool{}
-		t.Cleanup(func() { _ = pool.Close() })
-		c := NewRelayClient(RelayClientConfig{
-			Relay: fr.addr, Target: "gpu.tunn", Port: "22",
-			Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
-		})
-		rw, err := c.DialRelay(t.Context())
-		if err != nil {
-			t.Fatalf("DialRelay: %v", err)
-		}
-		defer rw.Close()
-
-		clock := linktest.NewFakeClock(time.Unix(1_700_000_000, 0))
-		cp := rw.(*channelPipe)
-		cp.now = clock.Now
-		cp.afterFunc = clock.AfterFunc
-
-		tc := newTransportConn(rw)
 		if err := tc.SetDeadline(clock.Now().Add(60 * time.Millisecond)); err != nil {
 			t.Fatalf("SetDeadline(arm): %v", err)
 		}
 		if err := tc.SetDeadline(time.Time{}); err != nil {
 			t.Fatalf("SetDeadline(zero): %v", err)
 		}
-
-		// Advance well past the original 60ms deadline before sending data.
 		clock.Advance(150 * time.Millisecond)
 		close(sendData)
 
@@ -875,17 +662,10 @@ func TestChannelPipeSetDeadline(t *testing.T) {
 }
 
 // blackholeSSHChannel stands in for an ssh.Channel riding a blackholed TCP
-// socket (e.g. after VPN teardown): Read, Write, and Close all block until
-// test cleanup closes release.
+// socket: Read, Write, and Close all block until test cleanup closes release.
 type blackholeSSHChannel struct {
-	readEntered  chan struct{}
-	writeEntered chan struct{}
-	closeEntered chan struct{}
-	release      chan struct{}
-
-	readOnce  sync.Once
-	writeOnce sync.Once
-	closeOnce sync.Once
+	readEntered, writeEntered, closeEntered, release chan struct{}
+	readOnce, writeOnce, closeOnce                   sync.Once
 }
 
 func newBlackholeSSHChannel(t *testing.T) *blackholeSSHChannel {
@@ -905,72 +685,54 @@ func (c *blackholeSSHChannel) Read([]byte) (int, error) {
 	<-c.release
 	return 0, io.EOF
 }
-
 func (c *blackholeSSHChannel) Write([]byte) (int, error) {
 	c.writeOnce.Do(func() { close(c.writeEntered) })
 	<-c.release
 	return 0, io.EOF
 }
-
 func (c *blackholeSSHChannel) Close() error {
 	c.closeOnce.Do(func() { close(c.closeEntered) })
 	<-c.release
 	return nil
 }
+func (c *blackholeSSHChannel) CloseWrite() error                              { return nil }
+func (c *blackholeSSHChannel) SendRequest(string, bool, []byte) (bool, error) { return false, nil }
+func (c *blackholeSSHChannel) Stderr() io.ReadWriter                          { return nil }
 
-func (c *blackholeSSHChannel) CloseWrite() error { return nil }
-func (c *blackholeSSHChannel) SendRequest(string, bool, []byte) (bool, error) {
-	return false, nil
+func startBlockedPipeRW(t *testing.T, p *channelPipe, ch *blackholeSSHChannel, writeBuf []byte) (<-chan error, <-chan error) {
+	t.Helper()
+	readErrCh := make(chan error, 1)
+	go func() {
+		_, err := p.Read(make([]byte, 16))
+		readErrCh <- err
+	}()
+	writeErrCh := make(chan error, 1)
+	go func() {
+		_, err := p.Write(writeBuf)
+		writeErrCh <- err
+	}()
+	waitClosed(t, ch.readEntered, 2*time.Second, "channel Read entered")
+	waitClosed(t, ch.writeEntered, 2*time.Second, "channel Write entered")
+	return readErrCh, writeErrCh
 }
-func (c *blackholeSSHChannel) Stderr() io.ReadWriter { return nil }
 
 // TestChannelPipeBlackholeCloseUnblocksReadWrite verifies that Close on a
 // channelPipe wrapping a blackholed ssh.Channel returns immediately, invokes
-// onClose exactly once, and immediately unblocks concurrent Read and Write
-// with net.ErrClosed.
+// onClose once, and unblocks concurrent Read/Write with net.ErrClosed.
 func TestChannelPipeBlackholeCloseUnblocksReadWrite(t *testing.T) {
 	t.Parallel()
 	ch := newBlackholeSSHChannel(t)
 	var onCloseCalls atomic.Int32
 	p := newChannelPipe(ch, func() { onCloseCalls.Add(1) })
 
-	readErrCh := make(chan error, 1)
-	go func() {
-		buf := make([]byte, 16)
-		_, err := p.Read(buf)
-		readErrCh <- err
-	}()
-
-	writeErrCh := make(chan error, 1)
 	writeBuf := []byte("hello-blackhole")
-	go func() {
-		_, err := p.Write(writeBuf)
-		writeErrCh <- err
-	}()
-
-	select {
-	case <-ch.readEntered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("channel Read was not entered")
-	}
-	select {
-	case <-ch.writeEntered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("channel Write was not entered")
-	}
+	readErrCh, writeErrCh := startBlockedPipeRW(t, p, ch, writeBuf)
 
 	closeDone := make(chan error, 1)
 	go func() { closeDone <- p.Close() }()
-	select {
-	case err := <-closeDone:
-		if err != nil {
-			t.Fatalf("Close err = %v, want nil", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Close blocked on blackholed ssh.Channel")
+	if err := waitChan(t, closeDone, 2*time.Second, "Close on blackholed ssh.Channel"); err != nil {
+		t.Fatalf("Close err = %v, want nil", err)
 	}
-
-	// Second Close must be a no-op and must not re-invoke onClose.
 	if err := p.Close(); err != nil {
 		t.Fatalf("second Close err = %v, want nil", err)
 	}
@@ -978,42 +740,25 @@ func TestChannelPipeBlackholeCloseUnblocksReadWrite(t *testing.T) {
 		t.Fatalf("onClose calls = %d, want 1", got)
 	}
 
-	select {
-	case err := <-readErrCh:
-		if !errors.Is(err, net.ErrClosed) {
-			t.Fatalf("Read err = %v, want net.ErrClosed", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Read did not unblock after Close on blackholed channel")
+	if err := waitChan(t, readErrCh, 2*time.Second, "Read unblock after Close"); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Read err = %v, want net.ErrClosed", err)
 	}
-
-	select {
-	case err := <-writeErrCh:
-		if !errors.Is(err, net.ErrClosed) {
-			t.Fatalf("Write err = %v, want net.ErrClosed", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Write did not unblock after Close on blackholed channel")
+	if err := waitChan(t, writeErrCh, 2*time.Second, "Write unblock after Close"); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Write err = %v, want net.ErrClosed", err)
 	}
 	// Mutate caller's write buffer immediately after Write returns to verify
 	// no data race with the still-blocked p.ch.Write goroutine under -race.
 	writeBuf[0] = 'X'
 
-	select {
-	case <-ch.closeEntered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("underlying channel Close was not invoked asynchronously")
-	}
-
+	waitClosed(t, ch.closeEntered, 2*time.Second, "underlying channel Close async invocation")
 	if err := p.CloseWrite(); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("CloseWrite after Close = %v, want net.ErrClosed", err)
 	}
 }
 
-// TestChannelPipeBlackholeSetDeadlineUnblocksReadWrite verifies that
-// SetDeadline immediately unblocks concurrent Read and Write with
-// os.ErrDeadlineExceeded even when ch.Read, ch.Write, and ch.Close are all
-// blocked on a blackholed socket.
+// TestChannelPipeBlackholeSetDeadlineUnblocksReadWrite verifies SetDeadline
+// immediately unblocks concurrent Read and Write with os.ErrDeadlineExceeded
+// even when ch.Read, ch.Write, and ch.Close are all blocked.
 func TestChannelPipeBlackholeSetDeadlineUnblocksReadWrite(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -1027,52 +772,17 @@ func TestChannelPipeBlackholeSetDeadlineUnblocksReadWrite(t *testing.T) {
 			t.Parallel()
 			ch := newBlackholeSSHChannel(t)
 			p := newChannelPipe(ch, nil)
-
-			readErrCh := make(chan error, 1)
-			go func() {
-				_, err := p.Read(make([]byte, 16))
-				readErrCh <- err
-			}()
-
-			writeErrCh := make(chan error, 1)
-			go func() {
-				_, err := p.Write([]byte("hello"))
-				writeErrCh <- err
-			}()
-
-			select {
-			case <-ch.readEntered:
-			case <-time.After(2 * time.Second):
-				t.Fatal("channel Read was not entered")
-			}
-			select {
-			case <-ch.writeEntered:
-			case <-time.After(2 * time.Second):
-				t.Fatal("channel Write was not entered")
-			}
+			readErrCh, writeErrCh := startBlockedPipeRW(t, p, ch, []byte("hello"))
 
 			if err := p.SetDeadline(tc.deadline()); err != nil {
 				t.Fatalf("SetDeadline: %v", err)
 			}
-
-			select {
-			case err := <-readErrCh:
-				if !errors.Is(err, os.ErrDeadlineExceeded) {
-					t.Fatalf("Read err = %v, want os.ErrDeadlineExceeded", err)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("Read did not unblock on SetDeadline")
+			if err := waitChan(t, readErrCh, 2*time.Second, "Read unblock on SetDeadline"); !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("Read err = %v, want os.ErrDeadlineExceeded", err)
 			}
-
-			select {
-			case err := <-writeErrCh:
-				if !errors.Is(err, os.ErrDeadlineExceeded) {
-					t.Fatalf("Write err = %v, want os.ErrDeadlineExceeded", err)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("Write did not unblock on SetDeadline")
+			if err := waitChan(t, writeErrCh, 2*time.Second, "Write unblock on SetDeadline"); !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("Write err = %v, want os.ErrDeadlineExceeded", err)
 			}
-
 			if err := p.CloseWrite(); !errors.Is(err, os.ErrDeadlineExceeded) {
 				t.Fatalf("CloseWrite after deadline = %v, want os.ErrDeadlineExceeded", err)
 			}

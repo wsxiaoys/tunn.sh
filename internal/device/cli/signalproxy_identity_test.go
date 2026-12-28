@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bufio"
 	"context"
 	"net"
 	"strings"
@@ -18,14 +17,8 @@ import (
 // every op any client funnels onto it is performed as that client's identity —
 // its resolve, its punch, its node visibility. So the socket (and its spawn
 // lock) must be keyed on the tuple that actually determines that principal, not
-// on the relay string alone. These tests pin that: two identities of one uid
-// pointed at one relay must get two proxies, and one identity must still reuse
-// its own.
+// on the relay string alone.
 
-// setIdentity points the process at one client identity: a $HOME (which anchors
-// ~/.ssh/config and the default identity files) and an ssh command prefix (which
-// carries an explicit -i / -F / -o). Together they are what selects the
-// authenticated principal of `ssh <relay> signal`.
 func setIdentity(t *testing.T, home, sshCmd string) {
 	t.Helper()
 	t.Setenv("HOME", home)
@@ -35,48 +28,47 @@ func setIdentity(t *testing.T, home, sshCmd string) {
 
 // TestSignalKeyKeysOnIdentity pins the pure keying rule: the key is stable for
 // one identity and differs across identities (HOME, ssh prefix, agent) and across
-// relays. It is the red-before/green-after seam for the relay-only key.
+// relays, while USERPROFILE falls back when HOME is unset (Windows PowerShell).
 func TestSignalKeyKeysOnIdentity(t *testing.T) {
 	shortRuntimeDir(t)
 	setIdentity(t, "/tmp/identA", "ssh")
+	t.Setenv("USERPROFILE", "")
 
 	var sc signalClient
 	base := sc.key("tunn.sh")
-	if again := sc.key("tunn.sh"); again != base {
-		t.Fatalf("key not stable for one identity: %q vs %q", base, again)
-	}
-	if other := sc.key("other-relay"); other == base {
-		t.Fatalf("key must differ across relays, both %q", base)
-	}
-	// A second $HOME is a second identity.
-	t.Setenv("HOME", "/tmp/identB")
-	if k := sc.key("tunn.sh"); k == base {
-		t.Fatalf("key must differ across identities with different HOME: both %q", base)
-	}
-	// On Windows (PowerShell), HOME may be unset and USERPROFILE carries the home dir.
-	t.Setenv("HOME", "")
-	t.Setenv("USERPROFILE", "/tmp/identA")
-	if k := sc.key("tunn.sh"); k != base {
-		t.Fatalf("USERPROFILE fallback key = %q, want %q", k, base)
-	}
-	t.Setenv("USERPROFILE", "")
-	// A second key via the ssh prefix is a second identity.
-	setIdentity(t, "/tmp/identA", "ssh -i /tmp/identB/key")
-	if k := sc.key("tunn.sh"); k == base {
-		t.Fatalf("key must differ across identities with a different key (-i): both %q", base)
-	}
-	// A second agent is a second identity.
-	setIdentity(t, "/tmp/identA", "ssh")
-	t.Setenv("SSH_AUTH_SOCK", "/tmp/identB/agent.sock")
-	if k := sc.key("tunn.sh"); k == base {
-		t.Fatalf("key must differ across identities with a different agent: both %q", base)
+
+	for _, tc := range []struct {
+		name        string
+		relay       string
+		home        string
+		userProfile string
+		sshCmd      string
+		agent       string
+		wantSame    bool
+	}{
+		{"same_identity_stable", "tunn.sh", "/tmp/identA", "", "ssh", "", true},
+		{"other_relay", "other-relay", "/tmp/identA", "", "ssh", "", false},
+		{"different_home", "tunn.sh", "/tmp/identB", "", "ssh", "", false},
+		{"userprofile_fallback", "tunn.sh", "", "/tmp/identA", "ssh", "", true},
+		{"different_key_flag", "tunn.sh", "/tmp/identA", "", "ssh -i /tmp/identB/key", "", false},
+		{"different_agent", "tunn.sh", "/tmp/identA", "", "ssh", "/tmp/identB/agent.sock", false},
+	} {
+		t.Setenv("HOME", tc.home)
+		t.Setenv("USERPROFILE", tc.userProfile)
+		t.Setenv("TUNN_SSH", tc.sshCmd)
+		t.Setenv("SSH_AUTH_SOCK", tc.agent)
+		got := sc.key(tc.relay)
+		if tc.wantSame && got != base {
+			t.Fatalf("%s: key = %q, want %q", tc.name, got, base)
+		}
+		if !tc.wantSame && got == base {
+			t.Fatalf("%s: key unexpectedly matched base %q", tc.name, base)
+		}
 	}
 }
 
-// signalFakeProxy is a fake `tunn _signal` upstream. deny says whether the
-// relay behind it refuses a resolve (an identity that may not reach the node).
-// spawns counts how many proxies were started, and socks records each one's
-// socket, so a test can assert two identities did (or did not) share one.
+// signalFakeProxy is a fake `tunn _signal` upstream that grants or denies
+// resolves per identity and counts spawned proxies.
 type signalFakeProxy struct {
 	mu     sync.Mutex
 	spawns int
@@ -84,9 +76,6 @@ type signalFakeProxy struct {
 	lns    []net.Listener
 }
 
-// client returns a signalClient configured for one identity (rtDir, home,
-// sshCmd) whose spawnFn serves an in-process proxy that grants or denies
-// resolves according to allow(home).
 func (f *signalFakeProxy) client(t *testing.T, rtDir, home, sshCmd string, allow func(home string) bool) signalClient {
 	t.Helper()
 	t.Cleanup(func() {
@@ -117,20 +106,13 @@ func (f *signalFakeProxy) client(t *testing.T, rtDir, home, sshCmd string, allow
 			upLocal, upRemote := net.Pipe()
 			t.Cleanup(func() { _ = upRemote.Close() })
 			go serveSignalMux(context.Background(), ln, upLocal, time.Minute, nil)
-			go func() {
-				br := bufio.NewReader(upRemote)
-				for {
-					var r proto.SignalReq
-					if err := proto.ReadSignalReq(br, &r); err != nil {
-						return
-					}
-					resp := proto.SignalResp{ID: r.ID, OK: true, Payload: []byte(`{"name":"gpu","candidates":[],"host_key":"ssh-ed25519 AAA"}`)}
-					if !granted {
-						resp = proto.SignalResp{ID: r.ID, Error: link.ErrDenied, Code: link.ErrCodeDenied}
-					}
-					_ = proto.WriteSignalResp(upRemote, resp)
+			go serveFakeSignalUpstream(upRemote, func(r proto.SignalReq, write func(proto.SignalResp)) {
+				resp := proto.SignalResp{ID: r.ID, OK: true, Payload: []byte(`{"name":"gpu","candidates":[],"host_key":"ssh-ed25519 AAA"}`)}
+				if !granted {
+					resp = proto.SignalResp{ID: r.ID, Error: link.ErrDenied, Code: link.ErrCodeDenied}
 				}
-			}()
+				write(resp)
+			})
 			return nil
 		},
 	}
@@ -142,11 +124,9 @@ func (f *signalFakeProxy) count() int {
 	return f.spawns
 }
 
-// TestSignalProxyPerIdentity reproduces the share and proves the direction:
-// identity A may reach the node, identity B may not. Before the fix both keys
-// collapse to the relay-only key, so B's resolve is carried on A's authenticated
-// stream and B is handed A's grant (a wrong grant — the direction that matters).
-// After the fix B has its own proxy and is denied.
+// TestSignalProxyPerIdentity proves two identities pointed at one relay get two
+// authenticated streams so an unauthorized identity B is denied instead of
+// inheriting A's grant.
 func TestSignalProxyPerIdentity(t *testing.T) {
 	t.Parallel()
 	rtDir := shortTempDir(t, "sigrt")
@@ -157,15 +137,11 @@ func TestSignalProxyPerIdentity(t *testing.T) {
 	sigA := fake.client(t, rtDir, homeA, "ssh -i /tmp/identA/key", allow)
 	sigB := fake.client(t, rtDir, homeB, "ssh -i /tmp/identB/key", allow)
 
-	relay := "tunn.sh"
-
-	// Identity A dials: its proxy grants the resolve.
+	const relay = "tunn.sh"
 	if resp, err := sigA.request(context.Background(), relay, proto.SignalOpResolve, "gpu", nil); err != nil || !resp.OK {
 		t.Fatalf("identity A resolve: %+v, err=%v; want granted", resp, err)
 	}
 
-	// Identity B dials the same relay: it must get B's own answer (denied), not
-	// borrow A's grant.
 	resp, err := sigB.request(context.Background(), relay, proto.SignalOpResolve, "gpu", nil)
 	if err != nil {
 		t.Fatalf("identity B resolve: %v", err)
@@ -176,16 +152,12 @@ func TestSignalProxyPerIdentity(t *testing.T) {
 	if resp.Error != link.ErrDenied || resp.Code != link.ErrCodeDenied {
 		t.Fatalf("identity B resolve error = %q (code %q), want %q (%q)", resp.Error, resp.Code, link.ErrDenied, link.ErrCodeDenied)
 	}
-
-	// Two identities, two authenticated streams.
 	if n := fake.count(); n != 2 {
 		t.Fatalf("spawned %d signal proxies for two identities, want 2 (they shared one authenticated stream)", n)
 	}
 }
 
-// TestSignalProxyReuseSameIdentity guards the feature the keying must not break:
-// one identity dialing twice reuses a single warm proxy and stream — it does not
-// pay a fresh spawn (and handshake) per op.
+// TestSignalProxyReuseSameIdentity guards warm reuse for a single identity.
 func TestSignalProxyReuseSameIdentity(t *testing.T) {
 	t.Parallel()
 	rtDir := shortTempDir(t, "sigrt")
@@ -205,13 +177,12 @@ func TestSignalProxyReuseSameIdentity(t *testing.T) {
 }
 
 // TestSignalKeyNormalizesWinDefaultAgentSock pins that on Windows, an empty
-// SSH_AUTH_SOCK (PowerShell / cmd) and Win32-OpenSSH's default named pipe
-// (\\.\pipe\openssh-ssh-agent, any case, injected into ProxyCommand children)
-// hash to the same signalKey so both share one warm `_signal` proxy, while
-// non-default pipes remain distinct and Unix leaves SSH_AUTH_SOCK untouched.
+// SSH_AUTH_SOCK and Win32-OpenSSH's default named pipe (any case) hash to the
+// same signalKey, while non-default pipes remain distinct and Unix leaves
+// SSH_AUTH_SOCK untouched.
 func TestSignalKeyNormalizesWinDefaultAgentSock(t *testing.T) {
 	t.Parallel()
-	newClient := func(goos, agent string) signalClient {
+	keyFor := func(goos, agent string) string {
 		return signalClient{
 			sshCmd:    []string{"ssh"},
 			home:      `C:\Users\alice`,
@@ -219,28 +190,28 @@ func TestSignalKeyNormalizesWinDefaultAgentSock(t *testing.T) {
 			agentSock: agent,
 			hasAgent:  true,
 			goos:      goos,
+		}.key("tunn.sh")
+	}
+
+	for _, tc := range []struct {
+		name     string
+		goos     string
+		agent    string
+		wantSame bool
+	}{
+		{"win_default_pipe", "windows", `\\.\pipe\openssh-ssh-agent`, true},
+		{"win_upper_default_pipe", "windows", `\\.\PIPE\OPENSSH-SSH-AGENT`, true},
+		{"win_non_default_pipe", "windows", `\\.\pipe\1password`, false},
+		{"unix_leaves_pipe_untouched", "linux", `\\.\pipe\openssh-ssh-agent`, false},
+	} {
+		base := keyFor(tc.goos, "")
+		got := keyFor(tc.goos, tc.agent)
+		if tc.wantSame && got != base {
+			t.Fatalf("%s: key = %q, want %q", tc.name, got, base)
 		}
-	}
-
-	winEmpty := newClient("windows", "").key("tunn.sh")
-	winDefault := newClient("windows", `\\.\pipe\openssh-ssh-agent`).key("tunn.sh")
-	winUpper := newClient("windows", `\\.\PIPE\OPENSSH-SSH-AGENT`).key("tunn.sh")
-	if winDefault != winEmpty {
-		t.Fatalf("windows default agent pipe key = %q, want %q (same as empty)", winDefault, winEmpty)
-	}
-	if winUpper != winEmpty {
-		t.Fatalf("windows uppercase default agent pipe key = %q, want %q (same as empty)", winUpper, winEmpty)
-	}
-
-	winOther := newClient("windows", `\\.\pipe\1password`).key("tunn.sh")
-	if winOther == winEmpty {
-		t.Fatalf("windows non-default agent pipe must produce a distinct key, both %q", winEmpty)
-	}
-
-	unixEmpty := newClient("linux", "").key("tunn.sh")
-	unixPipe := newClient("linux", `\\.\pipe\openssh-ssh-agent`).key("tunn.sh")
-	if unixPipe == unixEmpty {
-		t.Fatalf("unix must leave SSH_AUTH_SOCK untouched, both %q", unixEmpty)
+		if !tc.wantSame && got == base {
+			t.Fatalf("%s: key unexpectedly matched empty key %q", tc.name, base)
+		}
 	}
 }
 

@@ -2,14 +2,20 @@ package cli
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
 )
@@ -107,9 +113,8 @@ func runDialCLIArgHelper(mode string, args []string) int {
 		if len(params) < 2 {
 			return 2
 		}
-		logPath := params[0]
 		checkExit, _ := strconv.Atoi(params[1])
-		if err := appendFileLine(logPath, strings.Join(sshArgs, " ")); err != nil {
+		if err := appendFileLine(params[0], strings.Join(sshArgs, " ")); err != nil {
 			_, _ = fmt.Fprintln(os.Stderr, err)
 			return 2
 		}
@@ -129,8 +134,7 @@ func runDialCLIArgHelper(mode string, args []string) int {
 		if len(params) < 1 {
 			return 2
 		}
-		logPath := params[0]
-		if err := appendFileLine(logPath, strings.Join(sshArgs, " ")); err != nil {
+		if err := appendFileLine(params[0], strings.Join(sshArgs, " ")); err != nil {
 			_, _ = fmt.Fprintln(os.Stderr, err)
 			return 2
 		}
@@ -177,12 +181,7 @@ func runDialCLIArgHelper(mode string, args []string) int {
 			_, _ = fmt.Fprintln(os.Stderr, err)
 			return 2
 		}
-		runNum := 0
-		for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
-			if line != "" {
-				runNum++
-			}
-		}
+		runNum := strings.Count(strings.TrimSpace(string(b)), "\n") + 1
 		br := bufio.NewReader(os.Stdin)
 		for {
 			var req proto.SignalReq
@@ -190,8 +189,7 @@ func runDialCLIArgHelper(mode string, args []string) int {
 				return 0
 			}
 			if runNum == 1 {
-				// Blackhole everything on invocation 1 (including SignalOpPing).
-				continue
+				continue // Blackhole everything on invocation 1 (including SignalOpPing).
 			}
 			switch req.Op {
 			case proto.SignalOpPing:
@@ -211,30 +209,26 @@ func runDialCLIArgHelper(mode string, args []string) int {
 }
 
 func runDialCLIEnvHelper(mode string) int {
-	switch mode {
-	case "launch-env-dump":
-		dumpPath := os.Getenv(dialCLITestDumpPath)
-		donePath := os.Getenv(dialCLITestDonePath)
-		if dumpPath == "" || donePath == "" {
-			return 2
-		}
-		if err := os.WriteFile(dumpPath, []byte(strings.Join(os.Environ(), "\n")+"\n"), 0o644); err != nil {
-			_, _ = fmt.Fprintln(os.Stderr, err)
-			return 2
-		}
-		if err := os.WriteFile(donePath, nil, 0o644); err != nil {
-			_, _ = fmt.Fprintln(os.Stderr, err)
-			return 2
-		}
-		return 0
-	default:
+	if mode != "launch-env-dump" {
 		_, _ = fmt.Fprintf(os.Stderr, "unknown dialcli env test helper mode: %q\n", mode)
 		return 2
 	}
+	dumpPath, donePath := os.Getenv(dialCLITestDumpPath), os.Getenv(dialCLITestDonePath)
+	if dumpPath == "" || donePath == "" {
+		return 2
+	}
+	if err := os.WriteFile(dumpPath, []byte(strings.Join(os.Environ(), "\n")+"\n"), 0o644); err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	if err := os.WriteFile(donePath, nil, 0o644); err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	return 0
 }
 
-// eventually polls cond until it returns true or timeout elapses, using a
-// ticker rather than time.Sleep.
+// eventually polls cond until it returns true or timeout elapses.
 func eventually(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
 	t.Helper()
 	if cond() {
@@ -257,4 +251,200 @@ func eventually(t *testing.T, timeout time.Duration, desc string, cond func() bo
 			t.Fatalf("timed out after %s waiting for %s", timeout, desc)
 		}
 	}
+}
+
+// shortTempDir creates a short temp dir (Unix sun_path is capped near 108 bytes)
+// without touching process env vars.
+func shortTempDir(t *testing.T, prefix string) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
+// shortRuntimeDir points XDG_RUNTIME_DIR at a short temp dir and returns it.
+func shortRuntimeDir(t *testing.T) string {
+	t.Helper()
+	dir := shortTempDir(t, "sigrt")
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	return dir
+}
+
+// unixTestSock returns a socket path in a short temp dir.
+func unixTestSock(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(shortTempDir(t, "sigsock"), "s.sock")
+}
+
+// pipeListener is an in-memory net.Listener backed by net.Pipe so
+// serveSignalMux tests can run inside a testing/synctest bubble.
+type pipeListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newPipeListener() *pipeListener {
+	return &pipeListener{conns: make(chan net.Conn), closed: make(chan struct{})}
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error   { l.once.Do(func() { close(l.closed) }); return nil }
+func (l *pipeListener) Addr() net.Addr { return pipeAddr{} }
+
+func (l *pipeListener) dial() (net.Conn, error) {
+	client, server := net.Pipe()
+	select {
+	case l.conns <- server:
+		return client, nil
+	case <-l.closed:
+		_ = client.Close()
+		_ = server.Close()
+		return nil, net.ErrClosed
+	}
+}
+
+type pipeAddr struct{}
+
+func (pipeAddr) Network() string { return "pipe" }
+func (pipeAddr) String() string  { return "pipe" }
+
+// serveFakeSignalUpstream reads NDJSON SignalReq frames from upRemote and
+// invokes handle with a mutex-guarded response writer until EOF.
+func serveFakeSignalUpstream(upRemote io.ReadWriteCloser, handle func(req proto.SignalReq, write func(proto.SignalResp))) {
+	br := bufio.NewReader(upRemote)
+	var wmu sync.Mutex
+	write := func(resp proto.SignalResp) {
+		wmu.Lock()
+		defer wmu.Unlock()
+		_ = proto.WriteSignalResp(upRemote, resp)
+	}
+	for {
+		var req proto.SignalReq
+		if err := proto.ReadSignalReq(br, &req); err != nil {
+			return
+		}
+		handle(req, write)
+	}
+}
+
+func startMuxOnListener(t *testing.T, ln net.Listener, up signalUpstream, upRemote io.Closer, idle time.Duration, netCh <-chan netmon.Change, opts *signalMuxOptions) (context.CancelFunc, <-chan error) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		if opts != nil {
+			done <- serveSignalMuxWithOpts(ctx, ln, up, nil, idle, netCh, *opts)
+		} else {
+			done <- serveSignalMux(ctx, ln, up, idle, netCh)
+		}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = upRemote.Close()
+		_ = ln.Close()
+		<-exited
+	})
+	return cancel, done
+}
+
+// startMuxOnSock binds a Unix listener on sock and starts serveSignalMux
+// wired to an in-memory net.Pipe upstream.
+func startMuxOnSock(t *testing.T, sock string, idle time.Duration, netCh <-chan netmon.Change, opts *signalMuxOptions) (net.Conn, context.CancelFunc, <-chan error) {
+	t.Helper()
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upLocal, upRemote := net.Pipe()
+	cancel, done := startMuxOnListener(t, ln, upLocal, upRemote, idle, netCh, opts)
+	return upRemote, cancel, done
+}
+
+// startMuxOnPipe starts serveSignalMux on an in-memory pipeListener for
+// testing/synctest bubbles (pass the bubble's inner t).
+func startMuxOnPipe(t *testing.T, idle time.Duration, netCh <-chan netmon.Change, wrap func(net.Conn) signalUpstream) (*pipeListener, net.Conn, context.CancelFunc, <-chan error) {
+	t.Helper()
+	ln := newPipeListener()
+	upLocal, upRemote := net.Pipe()
+	var up signalUpstream = upLocal
+	if wrap != nil {
+		up = wrap(upLocal)
+	}
+	cancel, done := startMuxOnListener(t, ln, up, upRemote, idle, netCh, nil)
+	return ln, upRemote, cancel, done
+}
+
+// newTestSignalClient returns an isolated signalClient rooted at rtDir.
+func newTestSignalClient(t *testing.T, rtDir string, spawnFn func(relay, sock string) error) signalClient {
+	t.Helper()
+	if rtDir == "" {
+		rtDir = shortTempDir(t, "sigrt")
+	}
+	return signalClient{runtimeDir: rtDir, sshCmd: []string{"ssh"}, home: rtDir, hasHome: true, hasAgent: true, spawnFn: spawnFn}
+}
+
+// launchSignalProxy starts RunSignalProxy or RunSignalProxyPersistent in the
+// background, registers cleanup, waits for cfg.socketPath(), and returns
+// (sock, cancel, done).
+func launchSignalProxy(t *testing.T, persistent bool, cfg SignalProxyConfig) (string, context.CancelFunc, <-chan error) {
+	t.Helper()
+	sock := cfg.socketPath()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		if persistent {
+			done <- RunSignalProxyPersistent(ctx, cfg)
+		} else {
+			done <- RunSignalProxy(ctx, cfg)
+		}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-exited
+	})
+	if err := waitForSignal(ctx, sock); err != nil {
+		t.Fatalf("proxy never came up on %s: %v", sock, err)
+	}
+	return sock, cancel, done
+}
+
+// waitSignalErr awaits a result on done or fails t after timeout.
+func waitSignalErr(t *testing.T, done <-chan error, timeout time.Duration) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(timeout):
+		t.Fatalf("timed out after %s waiting for signal proxy/mux exit", timeout)
+		return nil
+	}
+}
+
+// roundTripConn writes req to c and reads one SignalResp.
+func roundTripConn(t *testing.T, c net.Conn, req proto.SignalReq) proto.SignalResp {
+	t.Helper()
+	if err := proto.WriteSignalReq(c, req); err != nil {
+		t.Fatalf("WriteSignalReq: %v", err)
+	}
+	var resp proto.SignalResp
+	if err := proto.ReadSignalResp(c, &resp); err != nil {
+		t.Fatalf("ReadSignalResp: %v", err)
+	}
+	return resp
 }
