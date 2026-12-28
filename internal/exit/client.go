@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,6 +28,7 @@ type SignerSource func(ctx context.Context) (signers []ssh.Signer, cleanup func(
 type Session struct {
 	conn     *quic.Conn
 	stream0  *quic.Stream
+	authFP   string
 	notices  chan byte
 	closeErr func() error
 	once     sync.Once
@@ -89,7 +91,10 @@ func DialSession(ctx context.Context, conn *quic.Conn, nodeHostPub ed25519.Publi
 		defer authCancel()
 	}
 
-	// 1. Sign the TLS 1.3 EKM challenge with up to MaxAuthProofs signers.
+	// 1. Discover signers and try the preferred/first signer alone as a
+	// 1-proof flight first so hardware keys (Touch ID / YubiKey) never suffer
+	// eager multi-popup sign storms. Only on StatusErrAuth do we fall back to
+	// remaining signers one-by-one (non-sk-* before sk-*) on Stream 0.
 	ss, cleanup, err := signers(authCtx)
 	if cleanup != nil {
 		defer cleanup()
@@ -97,67 +102,117 @@ func DialSession(ctx context.Context, conn *quic.Conn, nodeHostPub ed25519.Publi
 	if err != nil {
 		return nil, fmt.Errorf("exit: signer source: %w", err)
 	}
-	if len(ss) == 0 {
+	ordered := orderExitAuthSigners(ss)
+	if len(ordered) == 0 {
 		return nil, ErrAuth
 	}
-	if len(ss) > MaxAuthProofs {
-		ss = ss[:MaxAuthProofs]
+	if len(ordered) > MaxAuthProofs {
+		ordered = ordered[:MaxAuthProofs]
 	}
 
 	payload := BuildAuthPayload(nodeHostPub, challenge)
-	proofs := make([]authProof, 0, len(ss))
-	for _, signer := range ss {
-		if signer == nil {
-			continue
+
+	var (
+		stream0       *quic.Stream
+		stopCancel    func() bool
+		matchedFP     string
+		authenticated bool
+		sawAuthErr    bool
+	)
+	closeStream0 := func() {
+		if stopCancel != nil {
+			stopCancel()
+			stopCancel = nil
+		}
+		if stream0 != nil {
+			_ = stream0.Close()
+			stream0 = nil
+		}
+	}
+
+	for i, signer := range ordered {
+		if err := authCtx.Err(); err != nil {
+			closeStream0()
+			return nil, err
 		}
 		sig, err := signer.Sign(rand.Reader, payload)
 		if err != nil {
 			continue
 		}
-		proofs = append(proofs, authProof{
+		proof := authProof{
 			PubKey: signer.PublicKey().Marshal(),
 			Sig:    ssh.Marshal(sig),
-		})
-	}
-	if len(proofs) == 0 {
-		return nil, ErrAuth
-	}
+		}
 
-	// Encode [ver=1][flags=0][proofs] into a single write so flight 1 transmits
-	// in one QUIC STREAM frame with zero nonce round-trip.
-	var flight bytes.Buffer
-	flight.Write([]byte{ProtoVersion, HelloFlagNone})
-	if err := writeAuthProofs(&flight, proofs); err != nil {
-		return nil, err
-	}
+		var flight bytes.Buffer
+		if stream0 == nil {
+			flags := HelloFlagNone
+			if i < len(ordered)-1 {
+				flags = HelloFlagAuthRetry
+			}
+			flight.Write([]byte{ProtoVersion, flags})
+		}
+		if err := writeAuthProofs(&flight, []authProof{proof}); err != nil {
+			closeStream0()
+			return nil, err
+		}
 
-	stream0, err := conn.OpenStreamSync(authCtx)
-	if err != nil {
-		return nil, err
-	}
-	if dl, ok := authCtx.Deadline(); ok {
-		_ = stream0.SetDeadline(dl)
-	}
-	stopCancel := context.AfterFunc(authCtx, func() {
-		stream0.CancelRead(0)
-		stream0.CancelWrite(0)
-	})
-	defer stopCancel()
+		if stream0 == nil {
+			st, err := conn.OpenStreamSync(authCtx)
+			if err != nil {
+				return nil, err
+			}
+			stream0 = st
+			if dl, ok := authCtx.Deadline(); ok {
+				_ = stream0.SetDeadline(dl)
+			}
+			stopCancel = context.AfterFunc(authCtx, func() {
+				st.CancelRead(0)
+				st.CancelWrite(0)
+			})
+		}
 
-	if _, err := stream0.Write(flight.Bytes()); err != nil {
-		_ = stream0.Close()
-		return nil, ctxOrErr(authCtx, err)
-	}
+		if _, err := stream0.Write(flight.Bytes()); err != nil {
+			closeStream0()
+			if authCtx.Err() != nil {
+				return nil, authCtx.Err()
+			}
+			if sawAuthErr {
+				return nil, ErrAuth
+			}
+			return nil, err
+		}
 
-	// 2. Read final auth status byte.
-	var authStatus [1]byte
-	if _, err := io.ReadFull(stream0, authStatus[:]); err != nil {
-		_ = stream0.Close()
-		return nil, ctxOrErr(authCtx, err)
-	}
-	if authStatus[0] != StatusOK {
-		_ = stream0.Close()
+		var authStatus [1]byte
+		if _, err := io.ReadFull(stream0, authStatus[:]); err != nil {
+			closeStream0()
+			if authCtx.Err() != nil {
+				return nil, authCtx.Err()
+			}
+			if sawAuthErr {
+				return nil, ErrAuth
+			}
+			return nil, err
+		}
+		if authStatus[0] == StatusOK {
+			matchedFP = ssh.FingerprintSHA256(signer.PublicKey())
+			authenticated = true
+			break
+		}
+		if authStatus[0] == StatusErrAuth {
+			sawAuthErr = true
+			continue
+		}
+		closeStream0()
 		return nil, StatusError(authStatus[0])
+	}
+
+	if !authenticated {
+		closeStream0()
+		if authCtx.Err() != nil {
+			return nil, authCtx.Err()
+		}
+		return nil, ErrAuth
 	}
 	if !stopCancel() {
 		_ = stream0.Close()
@@ -170,6 +225,7 @@ func DialSession(ctx context.Context, conn *quic.Conn, nodeHostPub ed25519.Publi
 	sess := &Session{
 		conn:        conn,
 		stream0:     stream0,
+		authFP:      matchedFP,
 		notices:     make(chan byte, 4),
 		ctx:         sessCtx,
 		cancel:      sessCancel,
@@ -178,6 +234,43 @@ func DialSession(ctx context.Context, conn *quic.Conn, nodeHostPub ed25519.Publi
 	}
 	go sess.readControlLoop()
 	return sess, nil
+}
+
+// AuthFingerprint returns the SHA-256 SSH public-key fingerprint of the signer
+// that authenticated Stream 0 (e.g. "SHA256:..."), or "" if unavailable.
+func (s *Session) AuthFingerprint() string {
+	if s == nil {
+		return ""
+	}
+	return s.authFP
+}
+
+// orderExitAuthSigners filters nil signers and keeps the first signer (the
+// preferred/cached key) at index 0 while ordering any remaining fallback
+// signers with non-sk-* keys before sk-* hardware keys.
+func orderExitAuthSigners(ss []ssh.Signer) []ssh.Signer {
+	valid := make([]ssh.Signer, 0, len(ss))
+	for _, s := range ss {
+		if s == nil || s.PublicKey() == nil {
+			continue
+		}
+		valid = append(valid, s)
+	}
+	if len(valid) <= 2 {
+		return valid
+	}
+	out := make([]ssh.Signer, 0, len(valid))
+	out = append(out, valid[0])
+	var skRest []ssh.Signer
+	for _, s := range valid[1:] {
+		if strings.HasPrefix(s.PublicKey().Type(), "sk-") {
+			skRest = append(skRest, s)
+		} else {
+			out = append(out, s)
+		}
+	}
+	out = append(out, skRest...)
+	return out
 }
 
 func (s *Session) readControlLoop() {

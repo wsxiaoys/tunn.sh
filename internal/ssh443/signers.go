@@ -407,6 +407,14 @@ func extractSigners(items []resolvedSigner) []ssh.Signer {
 // The returned cleanup function closes any retained ssh-agent connection once
 // and is safe to call multiple times.
 func ResolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]ssh.Signer, func(), error) {
+	items, cleanup, err := resolveCallerSigners(ctx, opts)
+	if err != nil {
+		return nil, cleanup, err
+	}
+	return extractSigners(items), cleanup, nil
+}
+
+func resolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]resolvedSigner, func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -517,7 +525,7 @@ func ResolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]ssh.
 			prioritizeCachedFP(kept, cachedFP)
 		}
 		cleanup := ag.finalizeCleanup(kept)
-		return extractSigners(kept), cleanup, nil
+		return kept, cleanup, nil
 	}
 
 	// Build candidate IdentityFile list.
@@ -569,7 +577,7 @@ func ResolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]ssh.
 		kept = orderNonSKBeforeSK(kept)
 		prioritizeCachedFP(kept, cachedFP)
 		cleanup := ag.finalizeCleanup(kept)
-		return extractSigners(kept), cleanup, nil
+		return kept, cleanup, nil
 	}
 
 	// Mode 3: Normal discovery with tiered ordering:
@@ -690,7 +698,7 @@ func ResolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]ssh.
 
 	prioritizeCachedFP(combined, cachedFP)
 	cleanup := ag.finalizeCleanup(combined)
-	return extractSigners(combined), cleanup, nil
+	return combined, cleanup, nil
 }
 
 // CheckIdentity reports whether identity can be used unattended by stock ssh.

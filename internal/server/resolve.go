@@ -5,6 +5,7 @@ import (
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/store"
 	"tunn.sh/internal/x/link"
 )
 
@@ -43,6 +44,7 @@ func (s *Server) resolveInfo(ctx context.Context, key, arg string) (resolveOutpu
 		NAT:        t.NAT(),
 		Region:     t.Region(),
 		Streams:    t.Streams(),
+		CallerFP:   store.KeyFingerprint(key),
 	}
 	return out, nil
 }

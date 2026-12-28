@@ -25,6 +25,12 @@ const (
 	// HelloFlagNone is the default flags byte on Stream 0 client hello.
 	HelloFlagNone byte = 0
 
+	// HelloFlagAuthRetry indicates that when a Stream 0 proof batch fails with
+	// StatusErrAuth, the server keeps Stream 0 open (within PrefaceTimeout and
+	// the total MaxAuthProofs budget) so the client can send follow-up proof
+	// batches without eagerly signing every key upfront or re-dialing QUIC.
+	HelloFlagAuthRetry byte = 1 << 0
+
 	// AuthEKMLabel is the TLS 1.3 ExportKeyingMaterial label used to derive the
 	// connection-bound Stream 0 authentication challenge.
 	AuthEKMLabel = "tunn-exit/1-auth"
