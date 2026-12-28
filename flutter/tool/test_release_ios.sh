@@ -895,6 +895,175 @@ else
 	bad "clean release did not invoke make dial-lib-ios"
 fi
 
+# --- 8. staged ASC .p8 key cleanup on EXIT ----------------------------------
+
+# When TUNN_ASC_KEY_FILE sits outside the uploader search paths, release-ios.sh
+# stages a 0600 copy at $HOME/.appstoreconnect/private_keys/AuthKey_<ID>.p8 for
+# the uploader and must remove that staged copy in its EXIT trap on both success
+# and failure exits, while never deleting (or overwriting) a pre-existing key.
+mkdir -p "$gate/flutter/ios/Frameworks/TunnDial.xcframework"
+stage_home=$work/stage-home
+mkdir -p "$stage_home"
+stage_home=$(cd "$stage_home" && pwd)
+stage_src=$work/stage-src
+mkdir -p "$stage_src"
+printf 'secret-from-ci\n' > "$stage_src/AuthKey.p8"
+staged_target=$stage_home/.appstoreconnect/private_keys/AuthKey_${keyid2}.p8
+
+cat > "$gatebin/xcrun-stage" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$0 $*" >> "$TUNN_TEST_LOG"
+case "$1" in
+dyld_info)
+	cat "$TUNN_TEST_EXPORTS"
+	;;
+altool | iTMSTransporter)
+	if [ -f "$TUNN_TEST_EXPECT_STAGED" ]; then
+		printf 'present\n' > "$TUNN_TEST_STAGED_OBSERVED"
+		ls -l "$TUNN_TEST_EXPECT_STAGED" >> "$TUNN_TEST_STAGED_OBSERVED"
+	else
+		printf 'missing\n' > "$TUNN_TEST_STAGED_OBSERVED"
+	fi
+	if [ "${TUNN_TEST_FAIL_UPLOAD:-0}" = 1 ]; then
+		echo "simulated upload failure" >&2
+		exit 1
+	fi
+	;;
+esac
+EOF
+chmod +x "$gatebin/xcrun-stage"
+
+# 8a. Successful upload with out-of-place key: staged during upload, removed on exit.
+rm -f "$staged_target" "$work/staged-obs-ok.txt"
+if TUNN_TEST_LOG="$work/stage-ok.log" TUNN_TEST_EXPORTS="$exports_all" \
+	TUNN_TEST_EXPECT_STAGED="$staged_target" \
+	TUNN_TEST_STAGED_OBSERVED="$work/staged-obs-ok.txt" \
+	HOME="$stage_home" \
+	TUNN_ASC_KEY_FILE="$stage_src/AuthKey.p8" TUNN_ASC_KEY_ID="$keyid2" \
+	TUNN_ASC_KEY_ISSUER="$issuer" TUNN_IOS_SKIP_DIAL=1 \
+	XCRUN="$gatebin/xcrun-stage" FLUTTER="$gatebin/flutter" MAKE="$gatebin/make" \
+	GIT="$gatebin/git" UNAME="$gatebin/uname" \
+	sh "$gate/scripts/release-ios.sh" > "$work/stage-ok.out" 2>&1; then
+	ok "real release with out-of-place key exits 0"
+else
+	bad "real release with out-of-place key exited non-zero"
+fi
+if [ -f "$work/staged-obs-ok.txt" ] && head -n 1 "$work/staged-obs-ok.txt" | grep -q "^present$"; then
+	ok "staged .p8 key is present when uploader runs"
+else
+	bad "staged .p8 key was missing when uploader ran"
+fi
+if grep -q -- "^-rw-------" "$work/staged-obs-ok.txt"; then
+	ok "staged .p8 key has mode 0600"
+else
+	bad "staged .p8 key does not have mode 0600"
+fi
+if [ -e "$staged_target" ]; then
+	bad "staged .p8 key was left behind after successful exit"
+else
+	ok "staged .p8 key is removed on successful exit"
+fi
+if [ -f "$stage_src/AuthKey.p8" ]; then
+	ok "source .p8 key is preserved after staged copy cleanup"
+else
+	bad "source .p8 key was deleted during cleanup"
+fi
+
+# 8b. Failing upload with out-of-place key: staged during upload, still removed on exit.
+rm -f "$staged_target" "$work/staged-obs-fail.txt"
+if TUNN_TEST_LOG="$work/stage-fail.log" TUNN_TEST_EXPORTS="$exports_all" \
+	TUNN_TEST_EXPECT_STAGED="$staged_target" \
+	TUNN_TEST_STAGED_OBSERVED="$work/staged-obs-fail.txt" \
+	TUNN_TEST_FAIL_UPLOAD=1 \
+	HOME="$stage_home" \
+	TUNN_ASC_KEY_FILE="$stage_src/AuthKey.p8" TUNN_ASC_KEY_ID="$keyid2" \
+	TUNN_ASC_KEY_ISSUER="$issuer" TUNN_IOS_SKIP_DIAL=1 \
+	XCRUN="$gatebin/xcrun-stage" FLUTTER="$gatebin/flutter" MAKE="$gatebin/make" \
+	GIT="$gatebin/git" UNAME="$gatebin/uname" \
+	sh "$gate/scripts/release-ios.sh" > "$work/stage-fail.out" 2>&1; then
+	bad "release with failing uploader exited 0"
+else
+	ok "release with failing uploader exits non-zero"
+fi
+if [ -f "$work/staged-obs-fail.txt" ] && head -n 1 "$work/staged-obs-fail.txt" | grep -q "^present$"; then
+	ok "staged .p8 key existed before uploader failed"
+else
+	bad "staged .p8 key was missing before uploader failed"
+fi
+if [ -e "$staged_target" ]; then
+	bad "staged .p8 key was left behind after failed exit"
+else
+	ok "staged .p8 key is removed on failed exit"
+fi
+
+# 8c. Pre-existing key already at $stage (in search path) is preserved on success & failure.
+if [ -f "$keyfile" ]; then
+	ok "pre-existing in-place key is preserved after successful release"
+else
+	bad "pre-existing in-place key was deleted after successful release"
+fi
+if TUNN_TEST_LOG="$work/inplace-fail.log" TUNN_TEST_EXPORTS="$exports_all" \
+	TUNN_TEST_EXPECT_STAGED="$keyfile" \
+	TUNN_TEST_STAGED_OBSERVED="$work/inplace-obs-fail.txt" \
+	TUNN_TEST_FAIL_UPLOAD=1 \
+	HOME="$home" \
+	TUNN_ASC_KEY_FILE="$keyfile" TUNN_ASC_KEY_ID="$keyid" \
+	TUNN_ASC_KEY_ISSUER="$issuer" TUNN_IOS_SKIP_DIAL=1 \
+	XCRUN="$gatebin/xcrun-stage" FLUTTER="$gatebin/flutter" MAKE="$gatebin/make" \
+	GIT="$gatebin/git" UNAME="$gatebin/uname" \
+	sh "$gate/scripts/release-ios.sh" > "$work/inplace-fail.out" 2>&1; then
+	bad "in-place key release with failing uploader exited 0"
+else
+	ok "in-place key release with failing uploader exits non-zero"
+fi
+if [ -f "$keyfile" ] && [ "$(cat "$keyfile")" = "placeholder" ]; then
+	ok "pre-existing in-place key is preserved after failed release"
+else
+	bad "pre-existing in-place key was modified or deleted after failed release"
+fi
+
+# 8d. Pre-existing key at $stage when TUNN_ASC_KEY_FILE points elsewhere is neither overwritten nor deleted.
+mkdir -p "$(dirname "$staged_target")"
+printf 'preexisting-user-key\n' > "$staged_target"
+chmod 600 "$staged_target"
+if TUNN_TEST_LOG="$work/preexist-ok.log" TUNN_TEST_EXPORTS="$exports_all" \
+	TUNN_TEST_EXPECT_STAGED="$staged_target" \
+	TUNN_TEST_STAGED_OBSERVED="$work/preexist-obs-ok.txt" \
+	HOME="$stage_home" \
+	TUNN_ASC_KEY_FILE="$stage_src/AuthKey.p8" TUNN_ASC_KEY_ID="$keyid2" \
+	TUNN_ASC_KEY_ISSUER="$issuer" TUNN_IOS_SKIP_DIAL=1 \
+	XCRUN="$gatebin/xcrun-stage" FLUTTER="$gatebin/flutter" MAKE="$gatebin/make" \
+	GIT="$gatebin/git" UNAME="$gatebin/uname" \
+	sh "$gate/scripts/release-ios.sh" > "$work/preexist-ok.out" 2>&1; then
+	ok "release with pre-existing key at stage path exits 0"
+else
+	bad "release with pre-existing key at stage path exited non-zero"
+fi
+if [ -f "$staged_target" ] && [ "$(cat "$staged_target")" = "preexisting-user-key" ]; then
+	ok "pre-existing key at stage path is preserved untouched on exit"
+else
+	bad "pre-existing key at stage path was overwritten or deleted"
+fi
+if TUNN_TEST_LOG="$work/preexist-fail.log" TUNN_TEST_EXPORTS="$exports_all" \
+	TUNN_TEST_EXPECT_STAGED="$staged_target" \
+	TUNN_TEST_STAGED_OBSERVED="$work/preexist-obs-fail.txt" \
+	TUNN_TEST_FAIL_UPLOAD=1 \
+	HOME="$stage_home" \
+	TUNN_ASC_KEY_FILE="$stage_src/AuthKey.p8" TUNN_ASC_KEY_ID="$keyid2" \
+	TUNN_ASC_KEY_ISSUER="$issuer" TUNN_IOS_SKIP_DIAL=1 \
+	XCRUN="$gatebin/xcrun-stage" FLUTTER="$gatebin/flutter" MAKE="$gatebin/make" \
+	GIT="$gatebin/git" UNAME="$gatebin/uname" \
+	sh "$gate/scripts/release-ios.sh" > "$work/preexist-fail.out" 2>&1; then
+	bad "failing release with pre-existing key at stage path exited 0"
+else
+	ok "failing release with pre-existing key at stage path exits non-zero"
+fi
+if [ -f "$staged_target" ] && [ "$(cat "$staged_target")" = "preexisting-user-key" ]; then
+	ok "pre-existing key at stage path is preserved untouched on failure exit"
+else
+	bad "pre-existing key at stage path was overwritten or deleted on failure exit"
+fi
+
 # --- result -----------------------------------------------------------------
 
 if [ "$fails" -ne 0 ]; then

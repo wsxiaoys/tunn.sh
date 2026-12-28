@@ -328,7 +328,17 @@ echo "release-ios: releasing $name ($number)"
 # --- staging dir ------------------------------------------------------------
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/release-ios.XXXXXX")
-trap 'rm -rf "$tmp"; [ "$dry_run" = 1 ] || rm -f "$generated_signing"' EXIT
+staged_key=
+cleanup() {
+	rm -rf "$tmp"
+	if [ "$dry_run" != 1 ]; then
+		rm -f "$generated_signing"
+	fi
+	if [ -n "$staged_key" ]; then
+		rm -f "$staged_key"
+	fi
+}
+trap cleanup EXIT
 
 # /usr/bin must lead PATH for every Xcode step: a homebrew rsync ahead of it
 # (/opt/homebrew/bin/rsync, 3.5.x) turns Xcode's IPA copy step into
@@ -863,10 +873,13 @@ if [ "$key_base" != "$key_want" ] || [ "$in_search_path" != 1 ]; then
 		exit 1
 	fi
 	stage="$home/.appstoreconnect/private_keys/$key_want"
-	if [ "$dry_run" = 1 ]; then
+	if [ -e "$stage" ] || [ -L "$stage" ]; then
+		echo "release-ios: using existing $key_want at $stage"
+	elif [ "$dry_run" = 1 ]; then
 		echo "release-ios: DRY_RUN: install -m 0600 $TUNN_ASC_KEY_FILE $stage"
 	else
 		mkdir -p "$home/.appstoreconnect/private_keys"
+		staged_key=$stage
 		install -m 0600 "$TUNN_ASC_KEY_FILE" "$stage"
 		echo "release-ios: staged $key_want at $stage (mode 0600)"
 	fi
