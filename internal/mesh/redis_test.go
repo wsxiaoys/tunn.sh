@@ -37,10 +37,14 @@ type redisFleet struct {
 func newRedisFleet(t *testing.T) *redisFleet {
 	t.Helper()
 	mr := miniredis.RunT(t)
-	st, err := store.OpenRedis("redis://" + mr.Addr())
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := redis.NewClient(&redis.Options{
+		Addr:         mr.Addr(),
+		DialTimeout:  15 * time.Second,
+		ReadTimeout:  15 * time.Second,
+		WriteTimeout: 15 * time.Second,
+	})
+	t.Cleanup(func() { c.Close() })
+	st := store.NewRedis(c, "")
 	f := &redisFleet{mr: mr, st: st, admin: newKey(t)}
 	r, err := st.CreateRoom(f.admin)
 	if err != nil {
@@ -70,9 +74,9 @@ func (f *redisFleet) edgeIn(t *testing.T, id, addr, region string) *Mesh {
 	t.Helper()
 	c := redis.NewClient(&redis.Options{
 		Addr:         f.mr.Addr(),
-		DialTimeout:  10 * time.Second,
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 10 * time.Second,
+		DialTimeout:  15 * time.Second,
+		ReadTimeout:  15 * time.Second,
+		WriteTimeout: 15 * time.Second,
 	})
 	t.Cleanup(func() { c.Close() })
 	m := NewRedis(t.Context(), store.NewCache(store.NewRedis(c, id)), c, id, addr, region)

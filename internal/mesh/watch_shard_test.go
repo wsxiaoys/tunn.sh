@@ -351,7 +351,12 @@ func TestHasLiveSubscriberUsesSingleBatchedMGet(t *testing.T) {
 		}
 		lastDev = d
 	}
-	// Wait for cache to be live and warm.
+	// Wait for the Redis pubsub subscription + initial onResync to finish so
+	// store.Cache is live (serving Room from RAM rather than falling back to GET),
+	// then warm room.ID in the live cache before resetting the hook.
+	waitFor(t, "mesh subscribed and cache live", func() bool {
+		return m.Generation() > 0
+	})
 	waitFor(t, "room cached", func() bool {
 		_, ok, err := st.Room(room.ID)
 		return err == nil && ok
