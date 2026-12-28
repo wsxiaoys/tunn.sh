@@ -272,6 +272,7 @@ type Store interface {
 	EditNode(roomID, name string, opts EditNodeOptions) (EditNodeResult, error)
 	SetNodeRestricted(roomID, name string, restricted bool) (Node, error)
 	SetNodeHostKey(roomID, key, hostKey string) (Node, error)
+	RotateNodeKey(roomID, oldKey, newKey string) (Node, error)
 	RemoveNode(roomID, name string) (Node, error)
 	EnrollNode(roomID, keyLine string, opts EnrollNodeOptions) (Node, error)
 
@@ -311,6 +312,7 @@ func (r EditNodeResult) Changed() bool {
 type EnrollNodeOptions struct {
 	ExpectedRev   uint64 // 0 = skip revision CAS check; > 0 requires Room.Rev == ExpectedRev
 	Name          string // "" derives the name (or reuses existing device name)
+	HostKey       string // optional SSH host key (authorized_keys format); stored when Node.HostKey == ""
 	Restricted    bool   // sets Node.Restricted for newly enrolled nodes
 	Upstream      string // optional exec upstream key (stored as "<upstream>/<upstream-name>") or pre-formatted handle for newly enrolled nodes
 	SuffixOnClash bool   // when Name is taken by another key, append a suffix instead of returning ErrNameTaken
@@ -710,6 +712,20 @@ func (s *Local) SetNodeRestricted(roomID, name string, restricted bool) (Node, e
 func (s *Local) SetNodeHostKey(roomID, key, hostKey string) (Node, error) {
 	return mutateLocal(s, roomID, "", func(r *Room, _ string) (Node, roomDelta, error) {
 		return r.setNodeHostKey(key, hostKey)
+	})
+}
+
+// RotateNodeKey atomically replaces a node's auth key from oldKey to newKey,
+// preserving its Name, HostKey, Restricted, Upstream, and Added metadata and
+// leaving Room.Devices untouched. If oldKey == newKey (after normalization),
+// it returns the existing node without advancing Room.Rev.
+func (s *Local) RotateNodeKey(roomID, oldKey, newKey string) (Node, error) {
+	in, err := prepareRotateNodeKey(oldKey, newKey)
+	if err != nil {
+		return Node{}, err
+	}
+	return mutateLocal(s, roomID, in.newKey, func(r *Room, keyOwner string) (Node, roomDelta, error) {
+		return r.rotateNodeKey(in, keyOwner)
 	})
 }
 

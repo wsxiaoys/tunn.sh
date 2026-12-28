@@ -152,6 +152,40 @@ func (m *Mesh) EnrollNode(roomID, key string, opts store.EnrollNodeOptions) (sto
 	return nd, nil
 }
 
+// RotateNodeKey atomically rotates a node's room-member key from oldKey to
+// newKey, pushes updated caller-key sets to peer nodes, and notifies room
+// watchers.
+func (m *Mesh) RotateNodeKey(roomID, oldKey, newKey string) (store.Node, error) {
+	nd, _, err := m.rotateNodeKey(roomID, oldKey, newKey, "")
+	return nd, err
+}
+
+func (m *Mesh) rotateNodeKey(roomID, oldKey, newKey, note string) (store.Node, bool, error) {
+	normOld, err := store.NormalizeKey(oldKey)
+	if err != nil {
+		return store.Node{}, false, err
+	}
+	nd, err := m.Store.RotateNodeKey(roomID, normOld, newKey)
+	if err != nil {
+		return nd, false, err
+	}
+	var isDevice bool
+	if room, ok, rerr := m.Store.Room(roomID); rerr == nil && ok {
+		_, isDevice = room.DeviceByKey(normOld)
+	}
+	if normOld != nd.Key {
+		if note != "" {
+			m.nodes.setLastNote(nd.Key, note)
+		}
+		if !isDevice {
+			m.dropSeen(normOld)
+		}
+	}
+	m.syncKeys(roomID)
+	m.changed(roomID)
+	return nd, isDevice, nil
+}
+
 // CloseRoom deletes the room and disconnects all of its nodes.
 func (m *Mesh) CloseRoom(roomID string) error {
 	room, err := m.Store.CloseRoom(roomID)

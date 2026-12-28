@@ -19,9 +19,10 @@ import (
 )
 
 const (
-	ticketPrefix       = "tk_"
-	ticketHKDFInfo     = "tunn.sh/enroll-ticket/v1"
-	exposeHostHKDFInfo = "tunn.sh/expose-host/v1"
+	ticketPrefix        = "tk_"
+	ticketHKDFInfo      = "tunn.sh/enroll-ticket/v1"
+	exposeHostHKDFInfo  = "tunn.sh/expose-host/v1"
+	selfEnrollTicketTTL = 5 * time.Minute
 )
 
 var (
@@ -34,6 +35,14 @@ type ticketClaims struct {
 	Exp         int64  `json:"e"`
 	ExpectedRev uint64 `json:"v,omitempty"` // >0 = strict single-use via Room.Rev; 0 = reusable until Exp
 	Upstream    string `json:"u,omitempty"`
+	Restricted  *bool  `json:"res,omitempty"` // nil defaults to true
+}
+
+func (c ticketClaims) isRestricted() bool {
+	if c.Restricted == nil {
+		return true
+	}
+	return *c.Restricted
 }
 
 type hostKeyMaterial struct {

@@ -580,22 +580,11 @@ func TestKeylessRealOpenSSHEndToEnd(t *testing.T) {
 			shCmd.Env = shEnv(home)
 			var shOut, shErr bytes.Buffer
 			shCmd.Stdout, shCmd.Stderr = &shOut, &shErr
-			if err := shCmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-
-			claim := waitPendingClaim(t, link, "re-exec ssh pending claim")
-			if claim.Label != tc.nodeName {
-				t.Fatalf("claim.Label = %q, want %q", claim.Label, tc.nodeName)
-			}
-			if err := link.Approve(func(cl pair.Claim) (string, error) {
-				nd, err := s.Mesh.EnrollNode(room.ID, cl.Key, store.EnrollNodeOptions{Name: cl.Label})
-				return nd.Name, err
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if err := shCmd.Wait(); err != nil {
+			if err := shCmd.Run(); err != nil {
 				t.Fatalf("self-healing sh = %v\nstderr:\n%s\nstdout:\n%s", err, shErr.String(), shOut.String())
+			}
+			if _, pending := link.Pending(); pending || link.Done() {
+				t.Fatal("bootstrap phase must forward --code to local tunn connect without prematurely claiming invite")
 			}
 
 			if tc.preseedDefaultKey {
@@ -611,15 +600,12 @@ func TestKeylessRealOpenSSHEndToEnd(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			pk, _, _, _, err := gossh.ParseAuthorizedKey(pubBytes)
-			if err != nil || store.KeyString(pk) != claim.Key {
-				t.Fatalf("enrolled key mismatch: %v", err)
+			if _, _, _, _, err := gossh.ParseAuthorizedKey(pubBytes); err != nil {
+				t.Fatalf("generated key parse failed: %v", err)
 			}
-			if !strings.Contains(shErr.String(), "tunn.sh: waiting for approval in room "+room.ID) {
-				t.Fatalf("missing waiting line in stderr:\n%s", shErr.String())
-			}
-			if !strings.Contains(shOut.String(), "FAKE_TUNN_EXEC connect --relay "+net.JoinHostPort(host, port)) {
-				t.Fatalf("missing fake tunn exec in stdout:\n%s", shOut.String())
+			wantExec := "FAKE_TUNN_EXEC connect --relay " + net.JoinHostPort(host, port) + " --code " + pair.GroupCode(link.Secret) + " --name " + tc.nodeName
+			if !strings.Contains(shOut.String(), wantExec) {
+				t.Fatalf("fake tunn exec stdout = %q, want %q", shOut.String(), wantExec)
 			}
 		})
 	}
