@@ -29,6 +29,16 @@ abstract interface class RoomAgentsDecoder {
     required String hostKey,
     required Uint8List recipientSeed,
   });
+
+  /// Verifies, unseals, decrypts, and validates a node's sealed
+  /// [RoomAgentsBlob] using a hardware-backed NIST P-256 key specifier
+  /// (`{"hw_key_id":…,"hw_public_key_openssh":…}`) routed through native ECDH.
+  List<RoomAgent>? tryOpenRoomAgentsBlobWithHardwareKey({
+    required RoomAgentsBlob blob,
+    required String roomId,
+    required String hostKey,
+    required String hardwareKeySpec,
+  });
 }
 
 /// Extension decoding sealed [RoomNode.agentsBlob] entries across a [RoomInfo].
@@ -44,7 +54,12 @@ extension RoomInfoAgentsDecoding on RoomInfo {
     RoomIdentity identity, {
     required RoomAgentsDecoder decoder,
   }) {
-    final seed = decoder.identitySeed32(identity);
+    final hardwareKeySpec = identity.isHardwareBacked
+        ? identity.libtunnKeySpec
+        : null;
+    final seed = hardwareKeySpec == null
+        ? decoder.identitySeed32(identity)
+        : null;
     return RoomInfo(
       room: room,
       self: self,
@@ -53,7 +68,7 @@ extension RoomInfoAgentsDecoding on RoomInfo {
       nodes: [
         for (final node in nodes)
           if (node.agentsBlob != null)
-            _decodeNodeAgents(node, seed, decoder)
+            _decodeNodeAgents(node, seed, hardwareKeySpec, decoder)
           else
             node,
       ],
@@ -63,17 +78,27 @@ extension RoomInfoAgentsDecoding on RoomInfo {
   RoomNode _decodeNodeAgents(
     RoomNode node,
     Uint8List? seed,
+    String? hardwareKeySpec,
     RoomAgentsDecoder decoder,
   ) {
-    if (seed == null) {
+    final List<RoomAgent>? decoded;
+    if (hardwareKeySpec != null) {
+      decoded = decoder.tryOpenRoomAgentsBlobWithHardwareKey(
+        blob: node.agentsBlob!,
+        roomId: room,
+        hostKey: node.hostKey,
+        hardwareKeySpec: hardwareKeySpec,
+      );
+    } else if (seed != null) {
+      decoded = decoder.tryOpenRoomAgentsBlob(
+        blob: node.agentsBlob!,
+        roomId: room,
+        hostKey: node.hostKey,
+        recipientSeed: seed,
+      );
+    } else {
       return node.withAgents(const <RoomAgent>[], verified: false);
     }
-    final decoded = decoder.tryOpenRoomAgentsBlob(
-      blob: node.agentsBlob!,
-      roomId: room,
-      hostKey: node.hostKey,
-      recipientSeed: seed,
-    );
     return node.withAgents(
       decoded ?? const <RoomAgent>[],
       verified: decoded != null,

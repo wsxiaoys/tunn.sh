@@ -377,20 +377,23 @@ class PushController extends ChangeNotifier {
     required RoomIdentity identity,
     required RoomInfo room,
   }) async {
-    final decoder = _agentsDecoder;
-    if (decoder == null) return;
-    final x25519PrivHex = deriveX25519PrivHex(identity, decoder: decoder);
-    if (x25519PrivHex == null) return;
+    final material = buildSharedPushKeychainMaterial(
+      identity,
+      decoder: _agentsDecoder,
+    );
+    if (material == null) return;
     final nodes = extractNodeHostKeysHex(room);
     final digest = sharedPushKeychainDigest(
-      x25519PrivHex: x25519PrivHex,
+      x25519PrivHex: material.x25519PrivHex,
+      hwKeyId: material.hwKeyId,
       roomId: room.room,
       nodes: nodes,
     );
     if (_lastKeychainDigest == digest) return;
     try {
       final ok = await _pushService.syncSharedPushKeychain(
-        x25519PrivHex: x25519PrivHex,
+        x25519PrivHex: material.x25519PrivHex,
+        hwKeyId: material.hwKeyId,
         roomId: room.room,
         nodes: nodes,
       );

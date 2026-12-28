@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/core/domain/hardware_key_info.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/features/room/domain/pairing_client.dart';
@@ -11,6 +12,7 @@ import 'package:tunn_app/features/room/domain/room_agents_decoder.dart';
 import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/domain/room_management.dart';
 import 'package:tunn_app/features/room/domain/room_repository.dart';
 
 /// The relay is the bastion every node session hops through. It is a real
@@ -19,6 +21,26 @@ import 'package:tunn_app/features/room/domain/room_repository.dart';
 const String roomRelayHostId = 'tunn.room.relay';
 
 enum RoomStatus { loading, needsSetup, connecting, ready, error }
+
+/// Outcome of a one-tap software-to-hardware key upgrade.
+@immutable
+class HardwareKeyUpgradeResult {
+  const HardwareKeyUpgradeResult.success({
+    required this.backingLabel,
+    this.warning,
+  }) : succeeded = true,
+       errorMessage = null;
+
+  const HardwareKeyUpgradeResult.failure(this.errorMessage)
+    : succeeded = false,
+      backingLabel = null,
+      warning = null;
+
+  final bool succeeded;
+  final String? backingLabel;
+  final String? warning;
+  final String? errorMessage;
+}
 
 /// Where a pairing-link onboarding stands.
 enum PairingPhase {
@@ -43,15 +65,19 @@ class RoomController extends ChangeNotifier {
     this._client, {
     this._pairingClient,
     this._agentsDecoder,
+    this._hardwareKeyService,
+    String Function()? generateKeyId,
     this._onUnpair,
     this._clock = DateTime.now,
     this._closedTabTombstoneTtl = const Duration(seconds: 10),
-  });
+  }) : _generateKeyId = generateKeyId ?? generateHardwareKeyId;
 
   final RoomRepository _repository;
   final RoomClient _client;
   final PairingClient? _pairingClient;
   final RoomAgentsDecoder? _agentsDecoder;
+  final HardwareKeyService? _hardwareKeyService;
+  final String Function() _generateKeyId;
   Future<void> Function(RoomIdentity? identity, RelayConfig relay)? _onUnpair;
   final DateTime Function() _clock;
   final Duration _closedTabTombstoneTtl;
@@ -83,6 +109,9 @@ class RoomController extends ChangeNotifier {
   String? _pairingFingerprint;
   String? _pairingError;
   PairingSession? _pairing;
+  bool _hardwareKeySupported = false;
+  bool _upgradingHardwareKey = false;
+  String? _hardwareUpgradeError;
 
   void _notify() {
     if (!_disposed) {
@@ -116,6 +145,24 @@ class RoomController extends ChangeNotifier {
   bool get isFinishingPairing => _finishingPairing;
   String? get errorMessage => _errorMessage;
 
+  /// Whether the platform reports hardware-backed NIST P-256 key support.
+  bool get isHardwareKeySupported => _hardwareKeySupported;
+
+  /// Whether a one-tap software-to-hardware key upgrade is currently running.
+  bool get isUpgradingHardwareKey => _upgradingHardwareKey;
+
+  /// Error message from the most recent failed hardware-key upgrade attempt.
+  String? get hardwareUpgradeError => _hardwareUpgradeError;
+
+  /// Whether this paired device is eligible for a one-tap hardware key upgrade.
+  bool get canUpgradeToHardwareKey =>
+      _hardwareKeySupported &&
+      _identity != null &&
+      !_identity!.isHardwareBacked &&
+      _status == RoomStatus.ready &&
+      _room != null &&
+      _room!.room.isNotEmpty;
+
   /// Whether the latest room fetch error is an SSH host-key mismatch against
   /// a currently pinned relay host key.
   bool get isHostKeyMismatch =>
@@ -123,15 +170,21 @@ class RoomController extends ChangeNotifier {
       isRelayHostKeyMismatchError(_errorMessage);
 
   /// The bastion every node session hops through.
-  RoomTarget get relayHost => RoomTarget(
-    id: roomRelayHostId,
-    name: _relay.host.trim(),
-    host: _relay.host.trim(),
-    port: _relay.port,
-    privateKey: _identity?.privateKeyPem ?? '',
-    hostKey: _relay.hostKey,
-    roomId: _room?.room ?? '',
-  );
+  RoomTarget get relayHost {
+    final identity = _identity;
+    final isHw = identity?.isHardwareBacked ?? false;
+    return RoomTarget(
+      id: roomRelayHostId,
+      name: _relay.host.trim(),
+      host: _relay.host.trim(),
+      port: _relay.port,
+      privateKey: isHw ? '' : (identity?.privateKeyPem ?? ''),
+      hardwareKeyId: isHw ? identity!.hardwareKeyId!.trim() : '',
+      hardwarePublicKeyOpenSsh: isHw ? identity!.publicKeyOpenSsh.trim() : '',
+      hostKey: _relay.hostKey,
+      roomId: _room?.room ?? '',
+    );
+  }
 
   bool isRelayHost(String id) => id == roomRelayHostId;
 
@@ -142,18 +195,24 @@ class RoomController extends ChangeNotifier {
   /// The SSH username is intentionally left empty (reserved for future use);
   /// tunn.sh authenticates by public key and addresses nodes as
   /// `<node>.tunn`, not `<node>@<node>.tunn`.
-  RoomTarget hostFor(RoomNode node) => RoomTarget(
-    id: roomNodeHostId(node.name),
-    name: node.name,
-    host: '${node.name}.tunn',
-    port: 22,
-    privateKey: _identity?.privateKeyPem ?? '',
-    bastionHostId: roomRelayHostId,
-    shell: node.shell,
-    platform: node.platform,
-    hostKey: node.hostKey,
-    roomId: _room?.room ?? '',
-  );
+  RoomTarget hostFor(RoomNode node) {
+    final identity = _identity;
+    final isHw = identity?.isHardwareBacked ?? false;
+    return RoomTarget(
+      id: roomNodeHostId(node.name),
+      name: node.name,
+      host: '${node.name}.tunn',
+      port: 22,
+      privateKey: isHw ? '' : (identity?.privateKeyPem ?? ''),
+      hardwareKeyId: isHw ? identity!.hardwareKeyId!.trim() : '',
+      hardwarePublicKeyOpenSsh: isHw ? identity!.publicKeyOpenSsh.trim() : '',
+      bastionHostId: roomRelayHostId,
+      shell: node.shell,
+      platform: node.platform,
+      hostKey: node.hostKey,
+      roomId: _room?.room ?? '',
+    );
+  }
 
   /// Loads the persisted identity and relay, generating a keypair on the very
   /// first launch, then either opens the room (already enrolled) or shows
@@ -164,6 +223,16 @@ class RoomController extends ChangeNotifier {
     _notify();
 
     _relay = await _repository.loadRelay();
+    final hwService = _hardwareKeyService;
+    if (hwService != null) {
+      try {
+        _hardwareKeySupported = await hwService.isHardwareKeySupported();
+      } catch (_) {
+        _hardwareKeySupported = false;
+      }
+    } else {
+      _hardwareKeySupported = false;
+    }
     final existing = await _repository.loadIdentity();
     _identity = existing ?? await _repository.createIdentity();
     final paired = await _repository.loadPaired();
@@ -209,7 +278,13 @@ class RoomController extends ChangeNotifier {
     final outgoingRelay = _relay;
     final onUnpair = _onUnpair;
     if (onUnpair != null) {
-      unawaited(onUnpair(outgoingIdentity, outgoingRelay));
+      try {
+        await onUnpair(outgoingIdentity, outgoingRelay);
+      } catch (_) {
+        // Best-effort: never block regenerating the local identity on an
+        // unpair/push-unregister error, while ensuring any outgoing hardware
+        // key stays alive until unpair signing finishes.
+      }
     }
     _identity = await _repository.createIdentity();
     await _repository.savePaired(false);
@@ -218,6 +293,286 @@ class RoomController extends ChangeNotifier {
     _clearRoomState();
     _status = RoomStatus.needsSetup;
     _notify();
+  }
+
+  /// Safely upgrades an existing paired software `ssh-ed25519` device identity
+  /// to a non-exportable hardware-backed NIST P-256 key:
+  ///
+  /// 1. Generates a fresh hardware key via [HardwareKeyService].
+  /// 2. Enrolls the new public key in the room via [managementService] using
+  ///    the existing authorized software key.
+  /// 3. Verifies room access with the new hardware key via `fetchRoom`.
+  /// 4. Atomically persists the new hardware identity (removing the old PEM
+  ///    from storage), notifies listeners (refreshing push registration, shared
+  ///    push keychain, room watch, and SOCKS/VPN targets), revokes the old
+  ///    software device from the room, and restores the original device name.
+  ///
+  /// Any failure in steps 1–3 (or persisting in step 4) rolls back cleanly —
+  /// revoking any temporary room enrollment and deleting the unused hardware
+  /// key — so the user never loses access to the room.
+  Future<HardwareKeyUpgradeResult> upgradeToHardwareKey({
+    required RoomManagementService managementService,
+    Future<void> Function()? onUpgradeApplied,
+  }) async {
+    if (_disposed || _upgradingHardwareKey) {
+      return const HardwareKeyUpgradeResult.failure(
+        'A hardware key upgrade is already in progress.',
+      );
+    }
+    final oldIdentity = _identity;
+    if (oldIdentity == null) {
+      return const HardwareKeyUpgradeResult.failure(
+        'No room identity is available to upgrade.',
+      );
+    }
+    if (oldIdentity.isHardwareBacked) {
+      return HardwareKeyUpgradeResult.success(
+        backingLabel: oldIdentity.keyBackingLabel,
+      );
+    }
+    final hwService = _hardwareKeyService;
+    if (hwService == null) {
+      return const HardwareKeyUpgradeResult.failure(
+        'Hardware-backed keys are not supported on this device.',
+      );
+    }
+    if (!_relay.isValid) {
+      return const HardwareKeyUpgradeResult.failure(
+        'Relay configuration is invalid.',
+      );
+    }
+
+    _upgradingHardwareKey = true;
+    _hardwareUpgradeError = null;
+    _notify();
+
+    String? generatedKeyId;
+    String? enrolledDeviceName;
+    var swappedIdentity = false;
+
+    Future<void> rollbackHardwareKey() async {
+      final keyId = generatedKeyId;
+      if (keyId == null || keyId.isEmpty) return;
+      generatedKeyId = null;
+      try {
+        await hwService.deleteHardwareKey(keyId);
+      } catch (_) {
+        // Best-effort hardware key cleanup on rollback.
+      }
+    }
+
+    Future<void> rollbackEnrolledDevice() async {
+      final name = enrolledDeviceName;
+      if (name == null || name.isEmpty) return;
+      enrolledDeviceName = null;
+      try {
+        await managementService.revokeDevice(name);
+      } catch (_) {
+        // Best-effort room rollback.
+      }
+    }
+
+    try {
+      final supported = await hwService.isHardwareKeySupported();
+      _hardwareKeySupported = supported;
+      if (!supported) {
+        const msg = 'Hardware-backed keys are not supported on this device.';
+        _hardwareUpgradeError = msg;
+        return const HardwareKeyUpgradeResult.failure(msg);
+      }
+
+      // Discover current device name and existing device names for collision-
+      // free temporary enrollment.
+      var devices = _room?.devices ?? const <RoomDevice>[];
+      if (devices.isEmpty) {
+        try {
+          devices = await managementService.listDevices();
+        } catch (_) {
+          devices = const <RoomDevice>[];
+        }
+      }
+      String oldDeviceName = '';
+      for (final d in devices) {
+        if (d.isSelf && d.name.trim().isNotEmpty) {
+          oldDeviceName = d.name.trim();
+          break;
+        }
+      }
+      if (oldDeviceName.isEmpty) {
+        oldDeviceName = (_room?.self ?? '').trim();
+      }
+      if (oldDeviceName.isEmpty) {
+        const msg = 'Could not determine this device name in the room.';
+        _hardwareUpgradeError = msg;
+        return const HardwareKeyUpgradeResult.failure(msg);
+      }
+
+      final existingNames = <String>{
+        for (final d in devices) d.name.trim().toLowerCase(),
+        oldDeviceName.toLowerCase(),
+      };
+      final enrollName = _nextUpgradeDeviceName(oldDeviceName, existingNames);
+
+      // Step 1: Generate hardware-backed NIST P-256 key.
+      final newKeyId = _generateKeyId();
+      final hwInfo = await hwService.generateHardwareKey(newKeyId);
+      generatedKeyId = hwInfo.keyId;
+      if (parseP256OpenSshPublicKeyUncompressed(hwInfo.publicKeyOpenSsh) ==
+          null) {
+        throw const AppFailure(
+          'Hardware keystore returned an invalid P-256 public key.',
+        );
+      }
+      final newIdentity = RoomIdentity(
+        publicKeyOpenSsh: hwInfo.publicKeyOpenSsh.trim(),
+        fingerprintSha256: hwInfo.fingerprintSha256.trim(),
+        comment: oldIdentity.comment,
+        hardwareKeyId: hwInfo.keyId.trim(),
+        hardwareBacking: hwInfo.backing.trim(),
+      );
+
+      // Step 2: Enroll the new hardware key using the existing software key.
+      final addedDevice = await managementService.addSshKey(
+        publicKey: newIdentity.publicKeyOpenSsh,
+        name: enrollName,
+      );
+      enrolledDeviceName = addedDevice.name.trim().isNotEmpty
+          ? addedDevice.name.trim()
+          : enrollName;
+
+      // Step 3: Verify room connectivity using the new hardware key.
+      final expectedRoomId = _room?.room ?? '';
+      final verifiedRoom = await _client.fetchRoom(
+        relay: _relay,
+        identity: newIdentity,
+      );
+      if (verifiedRoom.room.trim().isEmpty ||
+          (expectedRoomId.isNotEmpty && verifiedRoom.room != expectedRoomId)) {
+        throw const AppFailure(
+          'Could not verify room access with the new hardware key.',
+        );
+      }
+
+      // Step 4: Persist hardware identity (wiping old PEM from storage), swap
+      // live identity, and retire the old software device from the room.
+      await _repository.saveIdentity(newIdentity);
+      swappedIdentity = true;
+      generatedKeyId = null;
+
+      if (_disposed) {
+        return HardwareKeyUpgradeResult.success(
+          backingLabel: newIdentity.keyBackingLabel,
+        );
+      }
+
+      _identity = newIdentity;
+      await _pinRelayHostKeyIfNeeded(verifiedRoom);
+      _setRawRoom(_decodeAgents(verifiedRoom), isLiveSnapshot: true);
+      _liveSnapshotVersion += 1;
+      _status = RoomStatus.ready;
+      _errorMessage = null;
+      await _repository.savePaired(true);
+      await _repository.saveCachedRoom(verifiedRoom);
+      _notify();
+
+      String? warning;
+      final addedName = enrolledDeviceName!;
+      try {
+        await managementService.revokeDevice(oldDeviceName);
+        if (addedName != oldDeviceName) {
+          try {
+            await managementService.renameDevice(
+              oldName: addedName,
+              newName: oldDeviceName,
+            );
+          } catch (_) {
+            // Non-fatal: the hardware key is active and the old key is revoked.
+          }
+        }
+      } catch (_) {
+        warning =
+            'Upgraded to ${newIdentity.keyBackingLabel}, but could not '
+            'revoke the old software key "$oldDeviceName". You can revoke it '
+            'from Devices.';
+      }
+
+      await refreshSilently();
+      if (!_disposed && onUpgradeApplied != null) {
+        try {
+          await onUpgradeApplied();
+        } catch (_) {
+          // Best-effort member list sync.
+        }
+      }
+
+      return HardwareKeyUpgradeResult.success(
+        backingLabel: newIdentity.keyBackingLabel,
+        warning: warning,
+      );
+    } catch (error) {
+      if (!swappedIdentity) {
+        await rollbackEnrolledDevice();
+        await rollbackHardwareKey();
+      }
+      final msg = error is AppFailure ? error.message : '$error';
+      if (!_disposed) {
+        _hardwareUpgradeError = msg;
+      }
+      return HardwareKeyUpgradeResult.failure(msg);
+    } finally {
+      _upgradingHardwareKey = false;
+      _notify();
+    }
+  }
+
+  static const int _maxDeviceNameLength = 32;
+
+  static String _sanitizeUpgradeBaseName(String raw) {
+    final normalized = raw
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+        .replaceAll(RegExp(r'^-+|-+$'), '');
+    return normalized.isEmpty ? 'device' : normalized;
+  }
+
+  static String _buildSuffixedDeviceName(String baseName, String suffix) {
+    final maxPrefix = _maxDeviceNameLength - suffix.length;
+    if (maxPrefix <= 0) {
+      final trimmed = suffix.replaceAll(RegExp(r'^-+|-+$'), '');
+      return trimmed.length <= _maxDeviceNameLength
+          ? trimmed
+          : trimmed.substring(0, _maxDeviceNameLength);
+    }
+    var prefix = baseName.length > maxPrefix
+        ? baseName.substring(0, maxPrefix)
+        : baseName;
+    prefix = prefix.replaceAll(RegExp(r'-+$'), '');
+    if (prefix.isEmpty) {
+      prefix = 'device'.length <= maxPrefix
+          ? 'device'
+          : 'device'.substring(0, maxPrefix);
+    }
+    return '$prefix$suffix';
+  }
+
+  static String _nextUpgradeDeviceName(
+    String baseName,
+    Set<String> existingLowerNames,
+  ) {
+    final sanitized = _sanitizeUpgradeBaseName(baseName);
+    final first = _buildSuffixedDeviceName(sanitized, '-hw');
+    if (!existingLowerNames.contains(first.toLowerCase())) {
+      return first;
+    }
+    for (var i = 2; i < 1000; i++) {
+      final candidate = _buildSuffixedDeviceName(sanitized, '-hw-$i');
+      if (!existingLowerNames.contains(candidate.toLowerCase())) {
+        return candidate;
+      }
+    }
+    final stamp = DateTime.now().millisecondsSinceEpoch.toRadixString(36);
+    return _buildSuffixedDeviceName(sanitized, '-hw-$stamp');
   }
 
   /// Disconnects from the current room and returns to onboarding, keeping the

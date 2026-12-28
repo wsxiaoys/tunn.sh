@@ -42,6 +42,7 @@ abstract interface class PushService {
     required String x25519PrivHex,
     required String roomId,
     required Map<String, String> nodes,
+    String? hwKeyId,
   });
 
   /// Deletes the shared push decryption item from the iOS shared Keychain.

@@ -84,13 +84,57 @@ class CryptoRoomAgentsDecoder implements RoomAgentsDecoder {
 
     return _decodeNativeReply(reply);
   }
+
+  @override
+  List<RoomAgent>? tryOpenRoomAgentsBlobWithHardwareKey({
+    required RoomAgentsBlob blob,
+    required String roomId,
+    required String hostKey,
+    required String hardwareKeySpec,
+  }) {
+    if (roomId.isEmpty ||
+        hardwareKeySpec.trim().isEmpty ||
+        blob.ct.isEmpty ||
+        blob.sig.isEmpty ||
+        blob.keys.length != 1) {
+      return null;
+    }
+
+    final backend = _resolveBackend();
+    if (backend == null) {
+      return null;
+    }
+
+    final blobJson = jsonEncode({
+      'ct': blob.ct,
+      'sig': blob.sig,
+      'keys': blob.keys,
+    });
+    final String reply;
+    try {
+      reply = backend.openRoomAgentsBlob(
+        blobJson: blobJson,
+        roomId: roomId,
+        hostKey: hostKey,
+        recipientSeedB64: hardwareKeySpec,
+      );
+    } catch (_) {
+      return null;
+    }
+
+    return _decodeNativeReply(reply);
+  }
 }
 
 /// Extracts the 32-byte Ed25519 seed from [identity]'s unencrypted OpenSSH
-/// private key PEM, or null if the PEM cannot be parsed as an Ed25519 key.
+/// private key PEM, or null if the identity is hardware-backed or the PEM
+/// cannot be parsed as an Ed25519 key.
 Uint8List? identitySeed32(RoomIdentity identity) => _identitySeed32(identity);
 
 Uint8List? _identitySeed32(RoomIdentity identity) {
+  if (identity.isHardwareBacked || identity.privateKeyPem.trim().isEmpty) {
+    return null;
+  }
   try {
     final pairs = SSHKeyPair.fromPem(identity.privateKeyPem);
     if (pairs.isEmpty) return null;

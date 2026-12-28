@@ -133,9 +133,14 @@ class _OnboardingPageState extends State<OnboardingPage> {
     final showDemo = tunnDemoEnabled && widget.onOpenDemo != null;
     final Widget actions;
     if (pairing) {
+      final identity = controller.identity;
       actions = _PairingStatus(
         phase: controller.pairingPhase,
         fingerprint: controller.pairingFingerprint,
+        hardwareBackingLabel:
+            identity != null && identity.isHardwareBacked
+            ? identity.keyBackingLabel
+            : null,
         onCancel: controller.cancelPairing,
       );
     } else if (connecting) {
@@ -719,11 +724,13 @@ class _PairingStatus extends StatelessWidget {
     required this.phase,
     required this.fingerprint,
     required this.onCancel,
+    this.hardwareBackingLabel,
   });
 
   final PairingPhase phase;
   final String? fingerprint;
   final VoidCallback onCancel;
+  final String? hardwareBackingLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -740,6 +747,19 @@ class _PairingStatus extends StatelessWidget {
               ? 'Waiting for approval in ssh tunn.sh…'
               : 'Connecting to the relay…',
         ),
+        if (hardwareBackingLabel != null &&
+            hardwareBackingLabel!.isNotEmpty) ...[
+          const SizedBox(height: TunnSpace.sm),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TunnStatusPill(
+              key: const ValueKey('onboarding-hardware-key-badge'),
+              label: hardwareBackingLabel!,
+              color: colorScheme.primary,
+              compact: true,
+            ),
+          ),
+        ],
         if (pending && fp.isNotEmpty) ...[
           const SizedBox(height: TunnSpace.lg),
           Text(

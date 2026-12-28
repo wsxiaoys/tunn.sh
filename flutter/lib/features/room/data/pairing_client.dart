@@ -130,7 +130,7 @@ class NativePairingClient implements PairingClient {
     try {
       reply = _backend.pairStart(
         link: link.raw,
-        keyPem: identity.privateKeyPem,
+        keyPem: identity.libtunnKeySpec,
         label: label ?? defaultPairingLabel(),
         port: receivePort.sendPort.nativePort,
         dartApi: _dartApi,

@@ -169,6 +169,7 @@ class PigeonPushService implements PushService {
     required String x25519PrivHex,
     required String roomId,
     required Map<String, String> nodes,
+    String? hwKeyId,
   }) async {
     try {
       return await _hostApi.syncSharedPushKeychain(
@@ -176,6 +177,7 @@ class PigeonPushService implements PushService {
           x25519Priv: x25519PrivHex,
           roomId: roomId,
           nodes: nodes,
+          hwKeyId: hwKeyId,
         ),
       );
     } on MissingPluginException {

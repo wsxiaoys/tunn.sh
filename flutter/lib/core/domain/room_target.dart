@@ -1,13 +1,17 @@
+import 'package:tunn_app/core/domain/hardware_key_info.dart';
+
 /// The `RoomTarget.id` a node is addressed by, so an already-open session is
 /// reused when the same node is tapped twice.
 String roomNodeHostId(String nodeName) => 'tunn.room.node.$nodeName';
 
 /// An SSH connection target in the room: the relay itself or one of its nodes.
 ///
-/// Every target authenticates with the app's own Ed25519 [privateKey] — either
-/// over the embedded tunn dial bridge or, as a fallback, through the relay
-/// addressed by [bastionHostId]. This is the slimmed connection model the
-/// terminal, SFTP, and upload flows open sessions against.
+/// Every target authenticates with the app's own device key — either a
+/// hardware-backed NIST P-256 key ([hardwareKeyId] + [hardwarePublicKeyOpenSsh])
+/// or a software Ed25519 [privateKey] PEM — over the embedded tunn dial bridge
+/// or, as a fallback, through the relay addressed by [bastionHostId]. This is
+/// the slimmed connection model the terminal, SFTP, and upload flows open
+/// sessions against.
 class RoomTarget {
   const RoomTarget({
     required this.id,
@@ -17,6 +21,8 @@ class RoomTarget {
     this.username = '',
     this.privateKey = '',
     this.passphrase = '',
+    this.hardwareKeyId = '',
+    this.hardwarePublicKeyOpenSsh = '',
     this.connectionTimeoutSeconds = 25,
     this.bastionHostId = '',
     this.uploadDirectory = '',
@@ -37,6 +43,15 @@ class RoomTarget {
   final String username;
   final String privateKey;
   final String passphrase;
+
+  /// Native hardware keystore identifier when this target authenticates with a
+  /// hardware-backed NIST P-256 key. Empty for software PEM targets.
+  final String hardwareKeyId;
+
+  /// OpenSSH `ecdsa-sha2-nistp256 …` public key line paired with
+  /// [hardwareKeyId]. Empty for software PEM targets.
+  final String hardwarePublicKeyOpenSsh;
+
   final int connectionTimeoutSeconds;
 
   /// The relay host id this target hops through when the embedded dial bridge
@@ -67,6 +82,23 @@ class RoomTarget {
 
   bool get hasBastion => bastionHostId.trim().isNotEmpty;
 
+  /// Whether this target authenticates via a native hardware-backed key.
+  bool get isHardwareKey =>
+      hardwareKeyId.trim().isNotEmpty &&
+      hardwarePublicKeyOpenSsh.trim().isNotEmpty;
+
+  /// Canonical key specifier for `cmd/libtunn` (`tunn_dial`): structured JSON
+  /// when [isHardwareKey] is true, otherwise trimmed [privateKey] PEM.
+  String get libtunnKeySpec {
+    if (isHardwareKey) {
+      return encodeHardwareKeySpec(
+        keyId: hardwareKeyId.trim(),
+        publicKeyOpenSsh: hardwarePublicKeyOpenSsh.trim(),
+      );
+    }
+    return privateKey.trim();
+  }
+
   String get endpoint {
     final trimmedUsername = username.trim();
     final trimmedHost = host.trim();
@@ -84,6 +116,8 @@ class RoomTarget {
     String? username,
     String? privateKey,
     String? passphrase,
+    String? hardwareKeyId,
+    String? hardwarePublicKeyOpenSsh,
     int? connectionTimeoutSeconds,
     String? bastionHostId,
     String? uploadDirectory,
@@ -100,6 +134,9 @@ class RoomTarget {
       username: username ?? this.username,
       privateKey: privateKey ?? this.privateKey,
       passphrase: passphrase ?? this.passphrase,
+      hardwareKeyId: hardwareKeyId ?? this.hardwareKeyId,
+      hardwarePublicKeyOpenSsh:
+          hardwarePublicKeyOpenSsh ?? this.hardwarePublicKeyOpenSsh,
       connectionTimeoutSeconds:
           connectionTimeoutSeconds ?? this.connectionTimeoutSeconds,
       bastionHostId: bastionHostId ?? this.bastionHostId,

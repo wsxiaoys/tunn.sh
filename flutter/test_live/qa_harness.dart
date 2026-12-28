@@ -142,6 +142,9 @@ class QaRoomRepository implements RoomRepository {
   Future<RoomIdentity> createIdentity() async => identity;
 
   @override
+  Future<void> saveIdentity(RoomIdentity identity) async {}
+
+  @override
   Future<void> clearIdentity() async {}
 
   @override

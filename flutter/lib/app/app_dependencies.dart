@@ -16,6 +16,7 @@ import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/domain/terminal_event.dart';
 import 'package:tunn_app/core/native/tunn_ffi_isolate_ops.dart';
 import 'package:tunn_app/core/native/tunn_native_library.dart';
+import 'package:tunn_app/core/platform/pigeon_hardware_key_service.dart';
 import 'package:tunn_app/core/platform/share_handoff_service.dart';
 import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
 import 'package:tunn_app/core/ssh/ssh_client_factory.dart';
@@ -201,10 +202,14 @@ class AppDependencies {
     final dialLibrary = nativeLibrary?.dial;
     final agentsDecoder = CryptoRoomAgentsDecoder(backend: dialLibrary);
 
+    final hardwareKeyService = PigeonHardwareKeyService();
+    configureDefaultHardwareKeyService(hardwareKeyService);
+
     final roomRepository = SecureRoomRepository(
       secureStorage,
       kvStore,
       NativeSshKeyService(dialLibrary?.ed25519Generate),
+      hardwareKeyService: hardwareKeyService,
       onClearIdentity: handleClearIdentity,
     );
     final roomController = RoomController(
@@ -218,6 +223,7 @@ class AppDependencies {
           ? null
           : NativePairingClient(dialLibrary),
       agentsDecoder: agentsDecoder,
+      hardwareKeyService: hardwareKeyService,
     );
     disposers.add(roomController.dispose);
 
@@ -271,9 +277,11 @@ class AppDependencies {
 
     final sftpRepository = DartSshSftpRepository(
       resolveBastionHost: resolveBastionHost,
+      hardwareKeyService: hardwareKeyService,
     );
     final terminalRepository = DartSshTerminalRepository(
       resolveBastionHost: resolveBastionHost,
+      hardwareKeyService: hardwareKeyService,
       openSharedSftp: sftpRepository.openShared,
       eventSink: diagEventSink,
     );

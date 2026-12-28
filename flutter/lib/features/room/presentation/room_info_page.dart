@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
+import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_management_controller.dart';
@@ -150,6 +151,28 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
                     RoomMembersView(
                       controller: mgmt,
                       activeTab: _tab,
+                      identity: widget.roomController.identity,
+                      canUpgradeToHardwareKey:
+                          widget.roomController.canUpgradeToHardwareKey,
+                      isUpgradingHardwareKey:
+                          widget.roomController.isUpgradingHardwareKey,
+                      hardwareUpgradeError:
+                          widget.roomController.hardwareUpgradeError,
+                      onUpgradeHardwareKey: () async {
+                        final result = await mgmt.upgradeDeviceToHardwareKey(
+                          widget.roomController,
+                        );
+                        if (!context.mounted) return;
+                        if (result.succeeded) {
+                          showTunnToast(
+                            context,
+                            result.warning ??
+                                'Upgraded to ${result.backingLabel}',
+                          );
+                        } else if (result.errorMessage != null) {
+                          showTunnToast(context, result.errorMessage!);
+                        }
+                      },
                     ),
                   ],
                 ),
