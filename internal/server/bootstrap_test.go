@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"tunn.sh/internal/sshconfig"
+	"tunn.sh/internal/store"
 )
 
 func sha256Hex(b []byte) string {
@@ -880,11 +881,12 @@ type syncReply struct {
 	Build       string `json:"build"`
 	DownloadURL string `json:"download_url"`
 	Room        string `json:"room"`
+	CallerFP    string `json:"caller_fp"`
 }
 
 func TestCmdSyncAndDownload(t *testing.T) {
 	t.Parallel()
-	s, roomID, adminPK, _ := newLocalMeshServer(t)
+	s, roomID, adminPK, adminKey := newLocalMeshServer(t)
 	dir := writeFakeClients(t, map[string][]byte{"tunn-linux-amd64": []byte("fake tunn client\n")})
 	cs := newClientSet()
 	cs.add("linux/amd64", filepath.Join(dir, "tunn-linux-amd64"))
@@ -907,6 +909,9 @@ func TestCmdSyncAndDownload(t *testing.T) {
 	got := runSync([]string{"linux/amd64"})
 	if want := cs.byPlatform["linux/amd64"].sum(); got.Build != want || got.Build == "" || got.Room != roomID || got.DownloadURL != "" {
 		t.Errorf("sync linux/amd64 = %+v, want build=%q room=%q", got, want, roomID)
+	}
+	if wantFP := store.KeyFingerprint(adminKey); got.CallerFP != wantFP || wantFP == "" {
+		t.Errorf("caller_fp = %q, want %q", got.CallerFP, wantFP)
 	}
 
 	// Unknown platform returns empty build/url with room ID.

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -23,28 +24,84 @@ var dialTCPAuto = func(ctx context.Context, addr string) (net.Conn, error) {
 	return d.DialContext(ctx, "tcp", addr)
 }
 
-// DialWithIdentities dials the ws:// or wss:// URL and authenticates with
-// identities (each a `-i` private-key path); when none is given it uses
-// SignersFromEnv (ssh-agent, then the default user keys). The first identity
-// the relay accepts wins and its live net.Conn is returned.
-func DialWithIdentities(ctx context.Context, raw string, identities []string) (net.Conn, error) {
-	signers, cleanup, err := resolveSigners(identities)
+// DialOptions configures caller signer resolution and fingerprint caching for
+// DialWithOptions.
+type DialOptions struct {
+	Relay          string
+	SSH            []string
+	Identities     []string
+	HintIdentities []string
+	StateDir       string
+	// TouchHint, when non-nil (interactive TTY stderr only — never stdout or
+	// daemon log files), receives a concise prompt when waiting on hardware
+	// key / Touch ID confirmation.
+	TouchHint io.Writer
+	// SignerOptions, when non-nil, overrides the base CallerSignerOptions
+	// (useful for injecting test seams such as RunSSHG or DialAgent).
+	SignerOptions *CallerSignerOptions
+}
+
+// DialWithOptions dials the ws:// or wss:// URL and authenticates using the
+// unified caller signer resolver (ResolveCallerSigners). The first identity
+// the relay accepts wins, its SHA-256 fingerprint is recorded for the relay in
+// the caller-key cache (advancing or clearing stale entries on rejection), and
+// its live net.Conn is returned.
+func DialWithOptions(ctx context.Context, raw string, opts DialOptions) (net.Conn, error) {
+	var resolverOpts CallerSignerOptions
+	if opts.SignerOptions != nil {
+		resolverOpts = *opts.SignerOptions
+	}
+	relay := strings.TrimSpace(opts.Relay)
+	if relay == "" {
+		relay = strings.TrimSpace(resolverOpts.Relay)
+	}
+	if relay == "" {
+		relay = relayHostPortFromWSURL(raw)
+	}
+	resolverOpts.Relay = relay
+	if len(opts.SSH) > 0 {
+		resolverOpts.SSH = opts.SSH
+	}
+	if len(opts.Identities) > 0 {
+		resolverOpts.Identities = opts.Identities
+	}
+	if len(opts.HintIdentities) > 0 {
+		resolverOpts.HintIdentities = opts.HintIdentities
+	}
+	if opts.StateDir != "" {
+		resolverOpts.StateDir = opts.StateDir
+	}
+
+	items, cleanup, err := resolveCallerSigners(ctx, resolverOpts)
 	if err != nil {
 		return nil, err
 	}
 	defer cleanup()
+
+	relayKey := CanonicalRelayKey(relay)
+	cachedFP := LoadCachedCallerFP(resolverOpts.StateDir, relayKey)
+
 	var lastErr error
-	for _, sg := range signers {
+	for _, item := range items {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		sg := WrapSignerWithTouchHint(item.signer, opts.TouchHint, item.fromAgent)
+		fp := ssh.FingerprintSHA256(sg.PublicKey())
 		conn, err := DialURL(ctx, raw, sg)
 		if err != nil {
 			if errors.Is(err, errUnauthorized) {
+				if cachedFP != "" && fp == cachedFP {
+					_ = ClearCachedCallerFP(resolverOpts.StateDir, relayKey)
+					cachedFP = ""
+				}
 				lastErr = err
 				continue
 			}
 			return nil, err
+		}
+		if fp != cachedFP {
+			_ = SaveCachedCallerFP(resolverOpts.StateDir, relayKey, fp)
 		}
 		return conn, nil
 	}
@@ -54,10 +111,24 @@ func DialWithIdentities(ctx context.Context, raw string, identities []string) (n
 	return nil, lastErr
 }
 
+// DialWithIdentities dials the ws:// or wss:// URL and authenticates with
+// identities (each a `-i` private-key path); when none is given it uses the
+// unified caller signer resolver (`ssh -G` IdentityAgent/IdentityFile,
+// ssh-agent, and default keys). The first identity the relay accepts wins and
+// its live net.Conn is returned.
+func DialWithIdentities(ctx context.Context, raw string, identities []string) (net.Conn, error) {
+	return DialWithOptions(ctx, raw, DialOptions{Identities: identities})
+}
+
 // DialAutoWithIdentities runs a Happy Eyeballs staggered race (DialSSH443AutoResult)
 // between direct TCP (tcpAddr) and the :443 WebSocket endpoint (wsURL), returning
 // the winning connection and whether :443 WebSocket won.
 func DialAutoWithIdentities(ctx context.Context, tcpAddr, wsURL string, identities []string) (net.Conn, bool, error) {
+	return DialAutoWithOptions(ctx, tcpAddr, wsURL, DialOptions{Identities: identities})
+}
+
+// DialAutoWithOptions is DialAutoWithIdentities with explicit DialOptions.
+func DialAutoWithOptions(ctx context.Context, tcpAddr, wsURL string, opts DialOptions) (net.Conn, bool, error) {
 	ctx, cancel := withHandshakeTimeout(ctx)
 	defer cancel()
 	return DialSSH443AutoResult(ctx,
@@ -65,7 +136,7 @@ func DialAutoWithIdentities(ctx context.Context, tcpAddr, wsURL string, identiti
 			return dialTCPAuto(dctx, tcpAddr)
 		},
 		func(dctx context.Context) (net.Conn, error) {
-			return DialWithIdentities(dctx, wsURL, identities)
+			return DialWithOptions(dctx, wsURL, opts)
 		},
 	)
 }
@@ -73,14 +144,19 @@ func DialAutoWithIdentities(ctx context.Context, tcpAddr, wsURL string, identiti
 // Proxy dials the ws:// or wss:// URL and splices the SSH byte stream between
 // the WebSocket and stdin/stdout, so it can serve as an SSH ProxyCommand. It
 // authenticates with identities (each a `-i` private-key path); when none is
-// given it uses SignersFromEnv (ssh-agent, then the default user keys). The
-// first identity the relay accepts wins, so a machine with several keys can
-// upgrade with the one that belongs to a room.
+// given it uses the unified caller signer resolver. The first identity the
+// relay accepts wins, so a machine with several keys can upgrade with the one
+// that belongs to a room.
 //
 // Nothing is written to stdout except the SSH byte stream: diagnostics belong
 // on stderr, or they would corrupt the proxy's output.
 func Proxy(ctx context.Context, raw string, identities []string, stdin io.Reader, stdout io.Writer) error {
-	conn, err := DialWithIdentities(ctx, raw, identities)
+	return ProxyWithOptions(ctx, raw, DialOptions{Identities: identities}, stdin, stdout)
+}
+
+// ProxyWithOptions is Proxy with explicit DialOptions (such as Relay and SSH).
+func ProxyWithOptions(ctx context.Context, raw string, opts DialOptions, stdin io.Reader, stdout io.Writer) error {
+	conn, err := DialWithOptions(ctx, raw, opts)
 	if err != nil {
 		return err
 	}
@@ -91,7 +167,12 @@ func Proxy(ctx context.Context, raw string, identities []string, stdin io.Reader
 // :443 WebSocket endpoint (wsURL) via DialAutoWithIdentities, then splices the
 // winning socket between stdin and stdout for use as an SSH ProxyCommand.
 func ProxyAuto(ctx context.Context, tcpAddr, wsURL string, identities []string, stdin io.Reader, stdout io.Writer) error {
-	conn, usedWS, err := DialAutoWithIdentities(ctx, tcpAddr, wsURL, identities)
+	return ProxyAutoWithOptions(ctx, tcpAddr, wsURL, DialOptions{Identities: identities}, stdin, stdout)
+}
+
+// ProxyAutoWithOptions is ProxyAuto with explicit DialOptions.
+func ProxyAutoWithOptions(ctx context.Context, tcpAddr, wsURL string, opts DialOptions, stdin io.Reader, stdout io.Writer) error {
+	conn, usedWS, err := DialAutoWithOptions(ctx, tcpAddr, wsURL, opts)
 	if err != nil {
 		return err
 	}
@@ -103,31 +184,6 @@ func ProxyAuto(ctx context.Context, tcpAddr, wsURL string, identities []string, 
 		_ = os.WriteFile(path, []byte(label), 0o600)
 	}
 	return splice(conn, stdin, stdout)
-}
-
-func resolveSigners(identities []string) ([]ssh.Signer, func(), error) {
-	if len(identities) == 0 {
-		return signersFromEnv("")
-	}
-	var (
-		out      []ssh.Signer
-		cleanups []func()
-	)
-	cleanup := func() {
-		for _, fn := range cleanups {
-			fn()
-		}
-	}
-	for _, id := range identities {
-		s, fn, err := signersFromEnv(id)
-		if err != nil {
-			cleanup()
-			return nil, func() {}, err
-		}
-		cleanups = append(cleanups, fn)
-		out = append(out, s...)
-	}
-	return out, cleanup, nil
 }
 
 // splice bidirectional-copies until either side ends, then closes the transport.

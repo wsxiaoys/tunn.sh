@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -20,7 +19,6 @@ import (
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/ssh443"
-	"tunn.sh/internal/ssh443/sshresolve"
 	"tunn.sh/internal/winconsole"
 )
 
@@ -931,11 +929,7 @@ func exposeSSH443ProxyCommand(
 		u = "wss://" + host + ":443"
 	}
 	ids := ssh443.IdentityFlags(sshCmd)
-	host, port := ssh443.SplitRelay(relay)
-	if id := sshresolve.ResolveIdentity(sshCmd, host, port); id != "" && !slices.Contains(ids, id) {
-		ids = append(ids, id)
-	}
-	return ssh443.ProxyCommand(exe, u, ids)
+	return ssh443.ProxyCommandWithRelay(exe, relay, u, ids)
 }
 
 // quoteRemoteArg POSIX-quotes s when it contains whitespace or shell quote

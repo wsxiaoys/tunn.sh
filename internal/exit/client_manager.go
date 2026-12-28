@@ -125,10 +125,23 @@ func NewClient(cfg ClientConfig) *Client {
 	if logw == nil {
 		logw = io.Discard
 	}
+	wrapDial := func(fn DialFunc) DialFunc {
+		if fn == nil || cfg.OnAuthSuccess == nil {
+			return fn
+		}
+		onAuthSuccess := cfg.OnAuthSuccess
+		return func(ctx context.Context, node ExitNode) (DialResult, error) {
+			res, err := fn(ctx, node)
+			if err == nil && res.AuthFP != "" {
+				onAuthSuccess(res.AuthFP)
+			}
+			return res, err
+		}
+	}
 	return &Client{
-		dialFn:                cfg.Dial,
-		peerRelayDialFn:       cfg.PeerRelayDial,
-		directDialFn:          cfg.DirectDial,
+		dialFn:                wrapDial(cfg.Dial),
+		peerRelayDialFn:       wrapDial(cfg.PeerRelayDial),
+		directDialFn:          wrapDial(cfg.DirectDial),
 		peerRelayRTTThreshold: rttThreshold,
 		peerRelayProbeTimeout: probeTimeout,
 		probeDelay:            probeDelay,

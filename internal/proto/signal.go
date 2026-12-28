@@ -107,6 +107,11 @@ type ResolveInfo struct {
 	// Streams are the stream kinds the node serves (e.g. "diag"), so a caller
 	// can tell an old node from a current one without a wire break.
 	Streams []string `json:"streams,omitempty"`
+	// CallerFP is the SHA-256 fingerprint of the SSH key the caller
+	// authenticated to the relay with (e.g. "SHA256:..."), so desktop callers
+	// can seed the per-relay caller-key cache before their first Exit Node or
+	// :443 connect. Additive: omitted by older relays.
+	CallerFP string `json:"caller_fp,omitempty"`
 }
 
 // WritePunchLine writes v as one JSON line.

@@ -69,6 +69,23 @@ flowchart LR
 
 - **SSH keys only:** There are no user accounts, emails, or passwords. A room is
   a set of authorized SSH public keys stored in the room directory.
+- **Hardware & FIDO2 caller keys:** Caller authentication across SSH (`:22`,
+  both the relay server and each node's embedded `sshd`), `:443` WebSocket
+  upgrade (`X-Tunn-Auth`), and QUIC Exit Node (`tunn-exit/1` Stream 0) supports
+  standard OpenSSH key algorithms—including hardware-backed
+  `ecdsa-sha2-nistp256` (e.g. Apple Secure Enclave via Secretive, TPM 2.0,
+  1Password, Windows Hello) and FIDO2 security keys
+  (`sk-ssh-ed25519@openssh.com`, `sk-ecdsa-sha2-nistp256@openssh.com`)—
+  alongside `ssh-ed25519` and RSA. On all three paths, `golang.org/x/crypto/ssh`
+  verification enforces FIDO2 **User Presence** (`flags & 0x01`) on `sk-*`
+  signatures and rejects `flags = 0x00` (e.g. `-O no-touch-required`). Desktop
+  `:443` and Exit Node clients share a unified signer resolver
+  (`ResolveCallerSigners`) that honors `ssh -G` (`IdentityAgent`,
+  `IdentityFile`, `IdentitiesOnly`), matches `.pub` files against the resolved
+  `ssh-agent` without leaking unrelated agent keys, and caches only the
+  last-matched public-key SHA-256 fingerprint per relay in
+  `~/.local/state/tunn.sh/caller-keys.json` (mode `0600`; private key material
+  never leaves the hardware token or agent).
 - **Roles:** Each key in a room is a `device`, a `node`, or both:
   - `device` — manages the room (opens the room TUI, administers room
     membership, manages its own push registration), accesses the read-only
@@ -141,6 +158,10 @@ flowchart LR
   a signed `X-Tunn-Auth` header (or `Sec-WebSocket-Protocol` token):
   `<base64url pubkey>.<unix_ts>.<base64url sig>` signing
   `tunn.sh-ssh-443\nGET\n/\n<host>\n<unix_ts>` within a ±30 s clock window.
+  `verifyUpgradeAuth` verifies any room-authorized OpenSSH public key algorithm
+  (including `ecdsa-sha2-nistp256`, `sk-ssh-ed25519@openssh.com`, and
+  `sk-ecdsa-sha2-nistp256@openssh.com`, with FIDO2 User Presence `flags & 0x01`
+  enforced on `sk-*` signatures).
 
 ### Session Resume
 
@@ -274,11 +295,18 @@ content:
     end-to-end between caller and exit node with Stream 0 SSH authentication.
     Nodes started with `--peer-relay=false` / `TUNN_PEER_RELAY=false` do not
     advertise or serve Exit Node connections.
-  - **Stream 0 SSH-key 1-flight EKM authentication:** Both sides derive a
+  - **Stream 0 SSH-key EKM authentication:** Both sides derive a
     32-byte connection-bound challenge from TLS 1.3 `ExportKeyingMaterial`
-    (`"tunn-exit/1-auth"`), and the caller sends `[version][flags][proofs]` in
-    one flight signing `"tunn-exit/1" || nodeHostPub || challenge` with its
-    room-authorized SSH key (up to 16 proofs). Any Stream 1+ opened
+    (`"tunn-exit/1-auth"`), and the caller sends `[version][flags][proofs]`
+    signing `"tunn-exit/1" || nodeHostPub || challenge` with its
+    room-authorized SSH key (trying its preferred/cached key alone in a single
+    1-proof flight first, and retrying remaining signers one-by-one via
+    `HelloFlagAuthRetry` on `StatusErrAuth`, up to 16 total proofs across
+    flights so hardware keys avoid multi-popup sign storms). `handleStream0Auth`
+    verifies proofs via `pk.Verify` across standard OpenSSH algorithms
+    (including `ecdsa-sha2-nistp256`, `sk-ssh-ed25519@openssh.com`, and
+    `sk-ecdsa-sha2-nistp256@openssh.com`, enforcing FIDO2 User Presence
+    `flags & 0x01` on `sk-*` signatures). Any Stream 1+ opened
     concurrently with Stream 0 waits in the QUIC accept queue until Stream 0
     authentication completes (bounded by `prefaceTimeout`) and is never served
     if authentication fails. On verification, the node atomically checks room
@@ -453,6 +481,7 @@ We prefer to be explicit about where trust still exists today:
 | Peer-relay & external AMP Geneve UDP forwarding, 3-way anti-amplification bind, and signed `POST /v1/amp` | [internal/x/link/listener/relay.go](../internal/x/link/listener/relay.go), [internal/x/link/internal/geneve/binder.go](../internal/x/link/internal/geneve/binder.go), [internal/x/link/internal/geneve/packetconn.go](../internal/x/link/internal/geneve/packetconn.go), [internal/server/relay.go](../internal/server/relay.go), [internal/server/exec.go](../internal/server/exec.go), [internal/mesh/relay.go](../internal/mesh/relay.go) |
 | Blind punch signaling & host-key resolution | [internal/server/punch.go](../internal/server/punch.go), [internal/server/resolve.go](../internal/server/resolve.go) |
 | `:443` WebSocket fallback & signed `X-Tunn-Auth` upgrade | [internal/ssh443/ssh443.go](../internal/ssh443/ssh443.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go) |
+| Desktop hardware-key caller auth (`ssh -G` `IdentityAgent`/`.pub` matching, per-relay caller-key cache, TTY touch hint) & FIDO2 SK User Presence verification (`:22`, `:443`, `tunn-exit/1`) | [internal/ssh443/signers.go](../internal/ssh443/signers.go), [internal/ssh443/sshresolve/resolve.go](../internal/ssh443/sshresolve/resolve.go), [internal/ssh443/caller_key_cache.go](../internal/ssh443/caller_key_cache.go), [internal/ssh443/touch_hint.go](../internal/ssh443/touch_hint.go), [internal/ssh443/proxy.go](../internal/ssh443/proxy.go), [cmd/tunn/exit_signer.go](../cmd/tunn/exit_signer.go), [internal/server/server.go](../internal/server/server.go), [internal/node/sshd.go](../internal/node/sshd.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go), [internal/exit/client.go](../internal/exit/client.go), [internal/exit/server.go](../internal/exit/server.go) |
 | Session resume 1-RTT HMAC-SHA256 reattach & owner revocation | [internal/x/link/internal/resume/proto.go](../internal/x/link/internal/resume/proto.go), [internal/x/link/internal/resume/manager.go](../internal/x/link/internal/resume/manager.go) |
 | Room roles (`device`, `node`, optional `Restricted`) & membership store | [internal/store/store.go](../internal/store/store.go) |
 | Device pairing (`#fragment` token, challenge signature) & node invite codes | [internal/pair/pair.go](../internal/pair/pair.go), [internal/relayproto/relayproto.go](../internal/relayproto/relayproto.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go) |
@@ -460,7 +489,7 @@ We prefer to be explicit about where trust still exists today:
 | Relay push dispatch (APNs/FCM) & opt-in desensitized Live Summary | [internal/push/router.go](../internal/push/router.go), [internal/push/apns.go](../internal/push/apns.go), [internal/push/fcm.go](../internal/push/fcm.go), [internal/push/live.go](../internal/push/live.go), [internal/server/push.go](../internal/server/push.go) |
 | Mobile E2EE push decryption (iOS NSE & Android) | [flutter/ios/Shared/PushAlertCrypto.swift](../flutter/ios/Shared/PushAlertCrypto.swift), [flutter/ios/NotificationService/NotificationService.swift](../flutter/ios/NotificationService/NotificationService.swift), [flutter/android/app/src/main/kotlin/sh/tunn/app/PushAlertCrypto.kt](../flutter/android/app/src/main/kotlin/sh/tunn/app/PushAlertCrypto.kt), [flutter/lib/features/push/domain/push_keychain_material.dart](../flutter/lib/features/push/domain/push_keychain_material.dart) |
 | `tunn up` loopback binding, `*.tunn` PAC scope, `BatchMode=yes` host-key enforcement | [internal/webproxy/proxy.go](../internal/webproxy/proxy.go), [internal/webproxy/pac.go](../internal/webproxy/pac.go), [internal/webproxy/pool.go](../internal/webproxy/pool.go) |
-| Exit Node (`tunn-exit/1` Stream 0 SSH auth, `exitRegistry` revocation, public-only egress guard, `:22880` Mixed proxy & bypass routing) | [internal/exit/proto.go](../internal/exit/proto.go), [internal/exit/server.go](../internal/exit/server.go), [internal/exit/guard.go](../internal/exit/guard.go), [internal/exit/registry.go](../internal/exit/registry.go), [internal/exit/mixed.go](../internal/exit/mixed.go), [internal/exit/mixed_udp.go](../internal/exit/mixed_udp.go), [internal/exitroute/router.go](../internal/exitroute/router.go) |
+| Exit Node (`tunn-exit/1` Stream 0 SSH auth, 1-key fast path, `exitRegistry` revocation, public-only egress guard, `:22880` Mixed proxy & bypass routing) | [internal/exit/proto.go](../internal/exit/proto.go), [internal/exit/client.go](../internal/exit/client.go), [internal/exit/server.go](../internal/exit/server.go), [internal/exit/guard.go](../internal/exit/guard.go), [internal/exit/registry.go](../internal/exit/registry.go), [internal/exit/mixed.go](../internal/exit/mixed.go), [internal/exit/mixed_udp.go](../internal/exit/mixed_udp.go), [internal/exitroute/router.go](../internal/exitroute/router.go) |
 | Mobile System VPN (gVisor userspace netstack, Fake-IP DNS, OS TUN fd bridge) | [internal/tun/engine.go](../internal/tun/engine.go), [internal/tun/stack.go](../internal/tun/stack.go), [internal/tun/dns.go](../internal/tun/dns.go), [internal/tun/device.go](../internal/tun/device.go) |
 | Self-update URL prefix pinning (`DefaultAllowedURLPrefix`, `ValidateDownloadURL`, SSH fallback refusal) | [internal/selfupdate/selfupdate.go](../internal/selfupdate/selfupdate.go) |
 | Locally rendered built-in `SKILL.md` & room ID validation (`ValidRoom`, `InstallRoom`) | [internal/skill/skill.go](../internal/skill/skill.go), [internal/node/skill.go](../internal/node/skill.go), [internal/clientsync/sync.go](../internal/clientsync/sync.go), [cmd/tunn/install.go](../cmd/tunn/install.go) |

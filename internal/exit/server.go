@@ -348,14 +348,7 @@ func (s *Server) handleStream0Auth(ctx context.Context, conn *quic.Conn, stream0
 		return "", ErrUnsupported
 	}
 
-	// 2. Read up to MaxAuthProofs (16) proofs sent in the same flight.
-	proofs, err := readAuthProofs(stream0)
-	if err != nil {
-		_, _ = stream0.Write([]byte{StatusErrAuth})
-		return "", ErrAuth
-	}
-
-	// 3. Derive the 32-byte connection-bound challenge via TLS 1.3 EKM.
+	// 2. Derive the 32-byte connection-bound challenge via TLS 1.3 EKM.
 	challenge, err := ExportAuthChallenge(conn.ConnectionState().TLS)
 	if err != nil {
 		_, _ = stream0.Write([]byte{StatusErrAuth})
@@ -363,27 +356,48 @@ func (s *Server) handleStream0Auth(ctx context.Context, conn *quic.Conn, stream0
 	}
 	payload := BuildAuthPayload(opts.HostPub, challenge)
 
-	// 4. Validate each proof and atomically check + register on the first match.
-	for _, p := range proofs {
-		pk, err := ssh.ParsePublicKey(p.PubKey)
+	// 3. Read one or more proof batches (capped at MaxAuthProofs total proofs
+	// across all flights) and atomically check + register on the first match.
+	allowRetry := hello[1]&HelloFlagAuthRetry != 0
+	totalProofs := 0
+	for {
+		proofs, err := readAuthProofs(stream0)
 		if err != nil {
-			continue
+			if totalProofs > 0 && errors.Is(err, io.EOF) {
+				return "", ErrAuth
+			}
+			_, _ = stream0.Write([]byte{StatusErrAuth})
+			return "", ErrAuth
 		}
-		var sig ssh.Signature
-		if err := ssh.Unmarshal(p.Sig, &sig); err != nil {
-			continue
+		if totalProofs+len(proofs) > MaxAuthProofs {
+			_, _ = stream0.Write([]byte{StatusErrAuth})
+			return "", ErrAuth
 		}
-		if err := pk.Verify(payload, &sig); err != nil {
-			continue
+		totalProofs += len(proofs)
+
+		for _, p := range proofs {
+			pk, err := ssh.ParsePublicKey(p.PubKey)
+			if err != nil {
+				continue
+			}
+			var sig ssh.Signature
+			if err := ssh.Unmarshal(p.Sig, &sig); err != nil {
+				continue
+			}
+			if err := pk.Verify(payload, &sig); err != nil {
+				continue
+			}
+			fp := ssh.FingerprintSHA256(pk)
+			if opts.AuthAndRegister != nil && opts.AuthAndRegister(p.PubKey, fp, conn, onRevoke) {
+				return fp, nil
+			}
 		}
-		fp := ssh.FingerprintSHA256(pk)
-		if opts.AuthAndRegister != nil && opts.AuthAndRegister(p.PubKey, fp, conn, onRevoke) {
-			return fp, nil
+
+		_, _ = stream0.Write([]byte{StatusErrAuth})
+		if !allowRetry || totalProofs >= MaxAuthProofs {
+			return "", ErrAuth
 		}
 	}
-
-	_, _ = stream0.Write([]byte{StatusErrAuth})
-	return "", ErrAuth
 }
 
 // serveStream0Control reads post-auth control frames sent by the client on Stream 0.

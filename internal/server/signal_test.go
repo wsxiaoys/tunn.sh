@@ -189,8 +189,9 @@ func TestResolveInfo(t *testing.T) {
 	if r := resolve(adminKey, "gpu.tunn"); !r.OK || !strings.Contains(string(r.Payload), `"name":"gpu"`) || !strings.Contains(string(r.Payload), `192.168.1.20`) {
 		t.Fatalf("suffixed resolve = %+v", r)
 	}
-	if r := resolve(adminKey, "box"); !r.OK || string(r.Payload) != `{"name":"box","candidates":[],"streams":["ssh"]}` {
-		t.Fatalf("box resolve = %+v, payload = %s", r, r.Payload)
+	wantBox := `{"name":"box","candidates":[],"streams":["ssh"],"caller_fp":"` + store.KeyFingerprint(adminKey) + `"}`
+	if r := resolve(adminKey, "box"); !r.OK || string(r.Payload) != wantBox {
+		t.Fatalf("box resolve = %+v, payload = %s, want %s", r, r.Payload, wantBox)
 	}
 
 	for _, tc := range []struct {

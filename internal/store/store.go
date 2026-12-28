@@ -92,13 +92,15 @@ func (n Node) Label() string { return "node" }
 
 // Fingerprint returns the SHA256 fingerprint of the entry's key ("" when it
 // does not parse).
-func (d Device) Fingerprint() string { return keyFingerprint(d.Key) }
+func (d Device) Fingerprint() string { return KeyFingerprint(d.Key) }
 
 // Fingerprint returns the SHA256 fingerprint of the entry's key ("" when it
 // does not parse).
-func (n Node) Fingerprint() string { return keyFingerprint(n.Key) }
+func (n Node) Fingerprint() string { return KeyFingerprint(n.Key) }
 
-func keyFingerprint(key string) string {
+// KeyFingerprint returns the SHA-256 fingerprint of an authorized-key line
+// ("" when key does not parse).
+func KeyFingerprint(key string) string {
 	pk, _, _, _, err := gossh.ParseAuthorizedKey([]byte(key))
 	if err != nil {
 		return ""
