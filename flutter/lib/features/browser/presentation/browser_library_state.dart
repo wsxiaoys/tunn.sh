@@ -67,21 +67,32 @@ class BrowserLibraryState extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Replaces the in-memory bookmarks and recents with persisted values.
-  void applyLoaded({
+  /// Replaces the in-memory bookmarks and recents with persisted values,
+  /// excluding any recent URL that matches a loaded bookmark.
+  ///
+  /// Returns `true` when filtering removed at least one stale bookmarked entry
+  /// from [recents] so the caller can persist the cleaned list.
+  bool applyLoaded({
     required List<BrowserBookmark> bookmarks,
     required List<String> recents,
   }) {
     if (_disposed) {
-      return;
+      return false;
     }
     _bookmarks
       ..clear()
       ..addAll(bookmarks);
+    final bookmarked = _normalizedBookmarkUrls();
+    final filtered = <String>[
+      for (final url in recents)
+        if (!bookmarked.contains(normalizeBrowserSlotUrl(url))) url,
+    ];
+    final pruned = filtered.length != recents.length;
     _recent
       ..clear()
-      ..addAll(_capacity(recents, _maxRecent));
+      ..addAll(_capacity(filtered, _maxRecent));
     notifyListeners();
+    return pruned;
   }
 
   /// Pins [url] (with [title] as its name, falling back to the URL, and
@@ -111,10 +122,14 @@ class BrowserLibraryState extends ChangeNotifier {
         iconDataUrl: iconDataUrl,
       ),
     );
+    final recentsChanged = _pruneBookmarkedRecents();
     if (!_disposed) {
       notifyListeners();
     }
     await _persistBookmarks();
+    if (recentsChanged) {
+      await _persistRecents();
+    }
   }
 
   /// Unpins the bookmark for [url]. An unknown URL is a no-op.
@@ -175,16 +190,21 @@ class BrowserLibraryState extends ChangeNotifier {
         _bookmarks.removeAt(i);
       }
     }
+    final recentsChanged = _pruneBookmarkedRecents();
     if (!_disposed) {
       notifyListeners();
     }
     await _persistBookmarks();
+    if (recentsChanged) {
+      await _persistRecents();
+    }
   }
 
   /// Remembers [url] as the most recent, de-duplicating and capping the list,
-  /// then notifies and persists it.
+  /// then notifies and persists it. Bookmarked URLs are ignored so they never
+  /// duplicate entries in Bookmarks.
   void remember(String url) {
-    if (_disposed) {
+    if (_disposed || isBookmarked(url)) {
       return;
     }
     _recent.remove(url);
@@ -217,6 +237,25 @@ class BrowserLibraryState extends ChangeNotifier {
       notifyListeners();
     }
     await _persistRecents();
+  }
+
+  Set<String> _normalizedBookmarkUrls() => <String>{
+    for (final bookmark in _bookmarks)
+      if (normalizeBrowserSlotUrl(bookmark.url) case final key
+          when key.isNotEmpty)
+        key,
+  };
+
+  bool _pruneBookmarkedRecents() {
+    if (_recent.isEmpty || _bookmarks.isEmpty) {
+      return false;
+    }
+    final bookmarked = _normalizedBookmarkUrls();
+    final before = _recent.length;
+    _recent.removeWhere(
+      (entry) => bookmarked.contains(normalizeBrowserSlotUrl(entry)),
+    );
+    return _recent.length != before;
   }
 
   Future<void> _persistBookmarks() async {
