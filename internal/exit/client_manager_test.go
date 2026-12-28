@@ -3179,3 +3179,68 @@ func TestClientDeadlineExceededPacketsReceivedEviction(t *testing.T) {
 		}
 	})
 }
+
+func TestClientSelectOrClear(t *testing.T) {
+	t.Parallel()
+
+	t.Run("failed_dial_clears_selection", func(t *testing.T) {
+		c := NewClient(ClientConfig{
+			Dial: func(context.Context, ExitNode) (DialResult, error) {
+				return DialResult{}, ErrUDPBlocked
+			},
+		})
+		defer c.Close()
+
+		if _, err := c.SelectOrClear(context.Background(), ExitNode{Name: "broken"}); !errors.Is(err, ErrUDPBlocked) {
+			t.Fatalf("SelectOrClear err = %v, want ErrUDPBlocked", err)
+		}
+		if got := c.SelectedNode(); got.Name != "" {
+			t.Fatalf("SelectedNode() after failed SelectOrClear = %+v, want empty", got)
+		}
+	})
+
+	t.Run("stale_same_node_failure_preserves_newer_healthy_session", func(t *testing.T) {
+		call1Started := make(chan struct{})
+		releaseCall1 := make(chan struct{})
+		var dialNum atomic.Int32
+		var healthySess *fakeExitSession
+
+		c := NewClient(ClientConfig{
+			Dial: func(context.Context, ExitNode) (DialResult, error) {
+				if dialNum.Add(1) == 1 {
+					close(call1Started)
+					<-releaseCall1
+					return DialResult{}, ErrUDPBlocked
+				}
+				healthySess = &fakeExitSession{node: "tokyo-vps"}
+				return DialResult{Session: healthySess, PathKind: "direct-wan"}, nil
+			},
+		})
+		defer c.Close()
+
+		node := ExitNode{Name: "tokyo-vps"}
+		call1Done := make(chan error, 1)
+		go func() {
+			_, err := c.SelectOrClear(context.Background(), node)
+			call1Done <- err
+		}()
+		<-call1Started
+
+		c.Clear()
+		st, err := c.SelectOrClear(context.Background(), node)
+		if err != nil || st != StatusDirectWAN {
+			t.Fatalf("retry SelectOrClear = (%q, %v), want (direct-wan, nil)", st, err)
+		}
+
+		close(releaseCall1)
+		if err := <-call1Done; !errors.Is(err, ErrUDPBlocked) {
+			t.Fatalf("stale call 1 err = %v, want ErrUDPBlocked", err)
+		}
+		if c.SelectedNode().Name != "tokyo-vps" || c.Status() != StatusDirectWAN {
+			t.Fatalf("after stale failure: node=%q status=%q, want tokyo-vps/direct-wan", c.SelectedNode().Name, c.Status())
+		}
+		if healthySess.closed.Load() != 0 {
+			t.Fatal("stale failed SelectOrClear closed the newer healthy session")
+		}
+	})
+}

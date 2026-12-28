@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1475,7 +1476,7 @@ func TestStripHopByHopHeaders(t *testing.T) {
 }
 
 func TestMixedServerCloseUnblocksSilentConnectUpstreams(t *testing.T) {
-	for _, mode := range []string{"http-connect", "socks5-connect"} {
+	for _, mode := range []string{"http-connect", "socks5-connect", "plain-http"} {
 		t.Run(mode, func(t *testing.T) {
 			// Upstream accepts and stays completely silent (does not echo or
 			// close on half-close), simulating an idle/blackholed tunnel.
@@ -1558,6 +1559,11 @@ func TestMixedServerCloseUnblocksSilentConnectUpstreams(t *testing.T) {
 				if _, err := io.ReadFull(conn, rep[:]); err != nil || rep[1] != 0x00 {
 					t.Fatalf("socks5 reply = %x, err=%v", rep, err)
 				}
+			case "plain-http":
+				if _, err := conn.Write([]byte("GET http://127.0.0.1:80/stall HTTP/1.1\r\nHost: 127.0.0.1:80\r\n\r\n")); err != nil {
+					t.Fatalf("write plain GET: %v", err)
+				}
+				time.Sleep(30 * time.Millisecond)
 			}
 
 			closeDone := make(chan error, 1)
@@ -2235,4 +2241,551 @@ func TestMixedServerSOCKS5UDPAssociateNilClientDirectWhenNoExit(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || string(body) != "direct-ok" {
 		t.Fatalf("follow-up HTTP response = %d %q, want 200 direct-ok", resp.StatusCode, string(body))
 	}
+}
+
+func TestMixedProxyAuthAndNoAuth(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Proxy-Authorization") != "" {
+			t.Errorf("leaked Proxy-Authorization header: %q", r.Header.Get("Proxy-Authorization"))
+		}
+		_, _ = fmt.Fprintf(w, "ok %s", r.URL.Path)
+	}))
+	defer backend.Close()
+	backendAddr := backend.Listener.Addr().String()
+	bHost, bPortStr, _ := net.SplitHostPort(backendAddr)
+	var bPort uint16
+	_, _ = fmt.Sscanf(bPortStr, "%d", &bPort)
+
+	startMixed := func(t *testing.T, cfg MixedConfig) string {
+		t.Helper()
+		cfg.Addr = "127.0.0.1:0"
+		cfg.DirectWhenNoExit = true
+		srv, err := NewMixedServer(cfg)
+		if err != nil {
+			t.Fatalf("NewMixedServer: %v", err)
+		}
+		ln, err := srv.Listen()
+		if err != nil {
+			t.Fatalf("Listen: %v", err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- srv.Serve(ln) }()
+		t.Cleanup(func() {
+			_ = srv.Close()
+			<-done
+		})
+		return ln.Addr().String()
+	}
+
+	socksGet := func(t *testing.T, c net.Conn, path string) string {
+		t.Helper()
+		req := []byte{socks5Ver, socks5CmdConnect, 0x00, AtypDomain, byte(len(bHost))}
+		req = append(req, bHost...)
+		req = append(req, byte(bPort>>8), byte(bPort))
+		if _, err := c.Write(req); err != nil {
+			t.Fatalf("write CONNECT: %v", err)
+		}
+		var rep [10]byte
+		if _, err := io.ReadFull(c, rep[:]); err != nil || rep[1] != socks5RepSuccess {
+			t.Fatalf("CONNECT reply = %x, err=%v", rep, err)
+		}
+		_, _ = fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", path, backendAddr)
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return string(body)
+	}
+
+	t.Run("mandatory_auth", func(t *testing.T) {
+		addr := startMixed(t, MixedConfig{Username: "alice", Password: "secret"})
+		authHdr := "Basic " + base64.StdEncoding.EncodeToString([]byte("alice:secret"))
+
+		// SOCKS5 rejects no-auth with 0xff and closes connection.
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		_, _ = c.Write([]byte{socks5Ver, 1, socks5MethodNoAuth})
+		var m [2]byte
+		if _, err := io.ReadFull(c, m[:]); err != nil || m != [2]byte{socks5Ver, 0xff} {
+			t.Fatalf("no-auth reply = %x, err=%v, want [05 ff]", m, err)
+		}
+		if _, err := c.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected EOF after refused greeting, got %v", err)
+		}
+		_ = c.Close()
+
+		// SOCKS5 rejects wrong password and wrong user with 0x01.
+		for _, bad := range [][2]string{{"alice", "wrong"}, {"wrong", "secret"}} {
+			c, err := net.Dial("tcp", addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+			_, _ = c.Write([]byte{socks5Ver, 1, socks5MethodUserPass})
+			if _, err := io.ReadFull(c, m[:]); err != nil || m != [2]byte{socks5Ver, socks5MethodUserPass} {
+				t.Fatalf("method reply = %x, err=%v", m, err)
+			}
+			msg := append([]byte{0x01, byte(len(bad[0]))}, bad[0]...)
+			msg = append(msg, byte(len(bad[1])))
+			msg = append(msg, bad[1]...)
+			_, _ = c.Write(msg)
+			var ar [2]byte
+			if _, err := io.ReadFull(c, ar[:]); err != nil || ar != [2]byte{0x01, 0x01} {
+				t.Fatalf("bad creds %v auth reply = %x, err=%v", bad, ar, err)
+			}
+			_ = c.Close()
+		}
+
+		// SOCKS5 accepts valid credentials.
+		c, err = net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		_, _ = c.Write([]byte{socks5Ver, 1, socks5MethodUserPass})
+		if _, err := io.ReadFull(c, m[:]); err != nil || m != [2]byte{socks5Ver, socks5MethodUserPass} {
+			t.Fatalf("method reply = %x, err=%v", m, err)
+		}
+		_, _ = c.Write([]byte{0x01, 5, 'a', 'l', 'i', 'c', 'e', 6, 's', 'e', 'c', 'r', 'e', 't'})
+		var ar [2]byte
+		if _, err := io.ReadFull(c, ar[:]); err != nil || ar != [2]byte{0x01, 0x00} {
+			t.Fatalf("valid auth reply = %x, err=%v", ar, err)
+		}
+		if got := socksGet(t, c, "/socks-authed"); got != "ok /socks-authed" {
+			t.Fatalf("body = %q", got)
+		}
+
+		// HTTP GET & CONNECT without Proxy-Authorization return 407.
+		for _, raw := range []string{
+			"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+			"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+		} {
+			hc, err := net.Dial("tcp", addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = hc.SetDeadline(time.Now().Add(3 * time.Second))
+			_, _ = io.WriteString(hc, raw)
+			resp, err := http.ReadResponse(bufio.NewReader(hc), nil)
+			if err != nil {
+				_ = hc.Close()
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			_ = hc.Close()
+			if resp.StatusCode != http.StatusProxyAuthRequired {
+				t.Fatalf("unauthed HTTP status = %d, want 407", resp.StatusCode)
+			}
+		}
+
+		// HTTP GET with valid Basic Proxy-Authorization succeeds and strips header.
+		hc, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hc.Close()
+		_ = hc.SetDeadline(time.Now().Add(3 * time.Second))
+		_, _ = fmt.Fprintf(hc, "GET %s/http-authed HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\nConnection: close\r\n\r\n", backend.URL, backendAddr, authHdr)
+		resp, err := http.ReadResponse(bufio.NewReader(hc), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(body) != "ok /http-authed" {
+			t.Fatalf("authed HTTP = (%d, %q)", resp.StatusCode, string(body))
+		}
+	})
+
+	t.Run("accept_any_auth", func(t *testing.T) {
+		addr := startMixed(t, MixedConfig{AcceptAnyAuth: true})
+
+		// Offer {0x02, 0x00} prefers 0x00.
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		_, _ = c.Write([]byte{socks5Ver, 2, socks5MethodUserPass, socks5MethodNoAuth})
+		var m [2]byte
+		if _, err := io.ReadFull(c, m[:]); err != nil || m != [2]byte{socks5Ver, socks5MethodNoAuth} {
+			t.Fatalf("prefer 0x00 reply = %x, err=%v", m, err)
+		}
+		if got := socksGet(t, c, "/prefer00"); got != "ok /prefer00" {
+			t.Fatalf("body = %q", got)
+		}
+		_ = c.Close()
+
+		// Offer only 0x02 accepts arbitrary and empty credentials.
+		for _, creds := range [][2]string{{"any", "pass"}, {"", ""}} {
+			c, err := net.Dial("tcp", addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+			_, _ = c.Write([]byte{socks5Ver, 1, socks5MethodUserPass})
+			if _, err := io.ReadFull(c, m[:]); err != nil || m != [2]byte{socks5Ver, socks5MethodUserPass} {
+				t.Fatalf("0x02 reply = %x, err=%v", m, err)
+			}
+			msg := append([]byte{0x01, byte(len(creds[0]))}, creds[0]...)
+			msg = append(msg, byte(len(creds[1])))
+			msg = append(msg, creds[1]...)
+			_, _ = c.Write(msg)
+			var ar [2]byte
+			if _, err := io.ReadFull(c, ar[:]); err != nil || ar != [2]byte{0x01, 0x00} {
+				t.Fatalf("accept-any 0x02 reply = %x, err=%v", ar, err)
+			}
+			if got := socksGet(t, c, "/any02"); got != "ok /any02" {
+				t.Fatalf("body = %q", got)
+			}
+			_ = c.Close()
+		}
+
+		// Offer only unsupported method 0x01 returns 0xff.
+		c, err = net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		_, _ = c.Write([]byte{socks5Ver, 1, 0x01})
+		if _, err := io.ReadFull(c, m[:]); err != nil || m != [2]byte{socks5Ver, 0xff} {
+			t.Fatalf("unsupported method reply = %x, err=%v", m, err)
+		}
+		_ = c.Close()
+
+		// HTTP GET without creds and with arbitrary creds both succeed (header stripped).
+		for _, hdr := range []string{"", "Proxy-Authorization: Basic aWdub3JlZDppZ25vcmVk\r\n"} {
+			hc, err := net.Dial("tcp", addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = hc.SetDeadline(time.Now().Add(3 * time.Second))
+			_, _ = fmt.Fprintf(hc, "GET %s/noauth-http HTTP/1.1\r\nHost: %s\r\n%sConnection: close\r\n\r\n", backend.URL, backendAddr, hdr)
+			resp, err := http.ReadResponse(bufio.NewReader(hc), nil)
+			if err != nil {
+				_ = hc.Close()
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			_ = hc.Close()
+			if resp.StatusCode != http.StatusOK || string(body) != "ok /noauth-http" {
+				t.Fatalf("noauth HTTP = (%d, %q)", resp.StatusCode, string(body))
+			}
+		}
+	})
+}
+
+func TestMixedProxyHTTPConnectPipelinedBytes(t *testing.T) {
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}(c)
+		}
+	}()
+	echoAddr := echoLn.Addr().String()
+
+	srv, err := NewMixedServer(MixedConfig{
+		Addr:             "127.0.0.1:0",
+		DirectWhenNoExit: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := srv.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-done
+	})
+
+	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	raw := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\npipelined-hello", echoAddr, echoAddr)
+	if _, err := io.WriteString(conn, raw); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT response = (%v, %v), want 200", resp, err)
+	}
+	got := make([]byte, len("pipelined-hello"))
+	if _, err := io.ReadFull(br, got); err != nil {
+		t.Fatalf("read echoed pipelined bytes: %v", err)
+	}
+	if string(got) != "pipelined-hello" {
+		t.Fatalf("echoed = %q, want pipelined-hello", string(got))
+	}
+}
+
+func TestMixedProxyHTTPPlainWebSocketUpgrade(t *testing.T) {
+	wsLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wsLn.Close()
+	_, portStr, _ := net.SplitHostPort(wsLn.Addr().String())
+	reqErrCh := make(chan error, 1)
+	go func() {
+		c, err := wsLn.Accept()
+		if err != nil {
+			reqErrCh <- err
+			return
+		}
+		defer c.Close()
+		br := bufio.NewReader(c)
+		req, err := http.ReadRequest(br)
+		if err != nil {
+			reqErrCh <- err
+			return
+		}
+		if req.Header.Get("Proxy-Authorization") != "" {
+			reqErrCh <- errors.New("leaked Proxy-Authorization")
+			return
+		}
+		wantLH := "localhost:" + portStr
+		if req.Host != wantLH || req.Header.Get("Origin") != "http://"+wantLH {
+			reqErrCh <- fmt.Errorf("got host=%q origin=%q, want %q", req.Host, req.Header.Get("Origin"), wantLH)
+			return
+		}
+		reqErrCh <- nil
+		_, _ = io.WriteString(c, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+		_, _ = io.Copy(c, br)
+	}()
+
+	srv, err := NewMixedServer(MixedConfig{
+		Addr:             "127.0.0.1:0",
+		DirectWhenNoExit: true,
+		Username:         "u",
+		Password:         "p",
+		DialTunn: func(ctx context.Context, node string, port uint16) (net.Conn, error) {
+			return net.Dial("tcp", wsLn.Addr().String())
+		},
+		ShouldRewriteTunn: func(host string, port uint16) bool { return true },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := srv.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-done
+	})
+
+	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	auth := "Basic " + base64.StdEncoding.EncodeToString([]byte("u:p"))
+	_, _ = fmt.Fprintf(conn, "GET http://hel1.tunn:%s/ws HTTP/1.1\r\nHost: hel1.tunn:%s\r\nOrigin: http://hel1.tunn:%s\r\nProxy-Authorization: %s\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\r\n", portStr, portStr, portStr, auth)
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("plain WS upgrade = (%v, %v), want 101", resp, err)
+	}
+	if err := <-reqErrCh; err != nil {
+		t.Fatalf("backend validation: %v", err)
+	}
+	_, _ = io.WriteString(conn, "ws-ping\n")
+	line, err := br.ReadString('\n')
+	if err != nil || line != "ws-ping\n" {
+		t.Fatalf("ws echo = (%q, %v), want ws-ping", line, err)
+	}
+}
+
+func TestMixedProxySOCKS5EmptyDomainAndUnsupportedATYP(t *testing.T) {
+	srv, err := NewMixedServer(MixedConfig{Addr: "127.0.0.1:0", DirectWhenNoExit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := srv.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-done
+	})
+
+	for _, tc := range []struct {
+		name string
+		req  []byte
+	}{
+		{"empty_domain", []byte{socks5Ver, socks5CmdConnect, 0x00, AtypDomain, 0x00, 0x00, 80}},
+		{"unsupported_atyp", []byte{socks5Ver, socks5CmdConnect, 0x00, 0x09, 0x00, 80}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+			_, _ = c.Write([]byte{socks5Ver, 1, socks5MethodNoAuth})
+			var m [2]byte
+			_, _ = io.ReadFull(c, m[:])
+			_, _ = c.Write(tc.req)
+			var rep [10]byte
+			if _, err := io.ReadFull(c, rep[:]); err != nil || rep[1] != socks5RepAddrNotSupported {
+				t.Fatalf("reply = %x, err=%v, want rep=0x%02x", rep, err, socks5RepAddrNotSupported)
+			}
+		})
+	}
+}
+
+func TestMixedProxySetExitRouteAndErrNoExitNodeFallback(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		directCalls []string
+		exitCalls   []string
+		clearOnDial atomic.Bool
+	)
+	var c *Client
+	c = NewClient(ClientConfig{
+		Dial: func(context.Context, ExitNode) (DialResult, error) {
+			return DialResult{
+				Session: &fakeExitSession{
+					node: "tokyo",
+					dialTCPFn: func(_ context.Context, host string, port uint16) (net.Conn, error) {
+						if clearOnDial.Load() {
+							c.Clear()
+							return nil, ErrNoExitNode
+						}
+						mu.Lock()
+						exitCalls = append(exitCalls, fmt.Sprintf("%s:%d", host, port))
+						mu.Unlock()
+						c1, c2 := net.Pipe()
+						go func() {
+							defer c2.Close()
+							_, _ = io.Copy(c2, c2)
+						}()
+						return c1, nil
+					},
+				},
+				PathKind: "direct-wan",
+			}, nil
+		},
+	})
+	defer c.Close()
+	if _, err := c.Select(context.Background(), ExitNode{Name: "tokyo"}); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+
+	srv, err := NewMixedServer(MixedConfig{
+		Addr:             "127.0.0.1:0",
+		Client:           c,
+		DirectWhenNoExit: true,
+		DirectDial: func(_ context.Context, _, addr string) (net.Conn, error) {
+			mu.Lock()
+			directCalls = append(directCalls, addr)
+			mu.Unlock()
+			c1, c2 := net.Pipe()
+			go func() {
+				defer c2.Close()
+				_, _ = io.Copy(c2, c2)
+			}()
+			return c1, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := srv.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-done
+	})
+
+	if got, err := srv.SetExitRoute("bypass:86"); err != nil || got != "bypass:86" || srv.ExitRoute() != "bypass:86" {
+		t.Fatalf("SetExitRoute(bypass:86) = (%q, %v), ExitRoute=%q", got, err, srv.ExitRoute())
+	}
+	if _, err := srv.SetExitRoute("invalid:xyz"); err == nil || srv.ExitRoute() != "bypass:86" {
+		t.Fatalf("invalid SetExitRoute did not fail/preserve: err=%v route=%q", err, srv.ExitRoute())
+	}
+
+	dialSOCKS := func(host string, port uint16) {
+		t.Helper()
+		conn, rep := socks5Connect(t, ln.Addr().String(), socks5CmdConnect, host, port)
+		if rep != socks5RepSuccess {
+			t.Fatalf("CONNECT %s:%d rep = %#x", host, port, rep)
+		}
+		_ = conn.Close()
+	}
+
+	dialSOCKS("223.5.5.5", 443)
+	dialSOCKS("8.8.8.8", 443)
+	mu.Lock()
+	if len(directCalls) != 1 || directCalls[0] != "223.5.5.5:443" || len(exitCalls) != 1 || exitCalls[0] != "8.8.8.8:443" {
+		mu.Unlock()
+		t.Fatalf("bypass:86 calls direct=%v exit=%v", directCalls, exitCalls)
+	}
+	directCalls, exitCalls = nil, nil
+	mu.Unlock()
+
+	if _, err := srv.SetExitRoute("only:86"); err != nil {
+		t.Fatalf("SetExitRoute(only:86): %v", err)
+	}
+	dialSOCKS("223.5.5.5", 443)
+	dialSOCKS("8.8.8.8", 443)
+	mu.Lock()
+	if len(directCalls) != 1 || directCalls[0] != "8.8.8.8:443" || len(exitCalls) != 1 || exitCalls[0] != "223.5.5.5:443" {
+		mu.Unlock()
+		t.Fatalf("only:86 calls direct=%v exit=%v", directCalls, exitCalls)
+	}
+	directCalls, exitCalls = nil, nil
+	mu.Unlock()
+
+	// ErrNoExitNode from exit.Client falls through to DirectDial when DirectWhenNoExit is set.
+	if _, err := srv.SetExitRoute("all"); err != nil {
+		t.Fatal(err)
+	}
+	clearOnDial.Store(true)
+	dialSOCKS("example.com", 443)
+	mu.Lock()
+	if len(directCalls) != 1 || directCalls[0] != "example.com:443" {
+		mu.Unlock()
+		t.Fatalf("ErrNoExitNode fallback directCalls = %v, want [example.com:443]", directCalls)
+	}
+	mu.Unlock()
 }

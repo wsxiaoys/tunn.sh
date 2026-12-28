@@ -322,4 +322,42 @@ func TestDegradeTracker(t *testing.T) {
 			t.Fatalf("carried counters after counter reset = (%d,%d), want (0,0)", tr.prevWinSent, tr.prevWinLost)
 		}
 	})
+
+	t.Run("transient_spike_recovery_idle_preserves_suspect_and_zero_recv_no_false_silent", func(t *testing.T) {
+		var tr DegradeTracker
+		tr.Anchor(ConnStats{PacketsSent: 0, PacketsLost: 0}, 0)
+
+		// Healthy window sets baselineRTT = 40ms.
+		ev := tr.Sample(ConnStats{SmoothedRTT: ms(40), PacketsSent: 25, PacketsLost: 0})
+		if !ev.Evaluated || !ev.Healthy || tr.BaselineRTT() != ms(40) {
+			t.Fatalf("healthy window = %+v baseline=%v", ev, tr.BaselineRTT())
+		}
+
+		// 1st suspect window (40% severe loss).
+		ev = tr.Sample(ConnStats{SmoothedRTT: ms(50), PacketsSent: 50, PacketsLost: 10})
+		if !ev.Suspect || ev.Trigger || tr.SuspectWindows() != 1 {
+			t.Fatalf("1st suspect = %+v suspectWindows=%d", ev, tr.SuspectWindows())
+		}
+
+		// Idle tick while suspectWindows==1 must not reset or trigger.
+		ev = tr.Sample(ConnStats{SmoothedRTT: ms(50), PacketsSent: 50, PacketsLost: 10})
+		if ev.Evaluated || ev.Trigger || tr.SuspectWindows() != 1 {
+			t.Fatalf("idle after suspect = %+v suspectWindows=%d", ev, tr.SuspectWindows())
+		}
+
+		// Healthy recovery window resets suspectWindows and improves baselineRTT.
+		ev = tr.Sample(ConnStats{SmoothedRTT: ms(25), PacketsSent: 75, PacketsLost: 10})
+		if ev.Suspect || ev.Trigger || tr.SuspectWindows() != 0 || tr.BaselineRTT() != ms(25) {
+			t.Fatalf("recovery = %+v suspect=%d base=%v", ev, tr.SuspectWindows(), tr.BaselineRTT())
+		}
+
+		// Synthetic PacketsReceived==0 throughout never false-triggers silent blackhole.
+		var zeroRecv DegradeTracker
+		zeroRecv.Anchor(ConnStats{PacketsSent: 10, PacketsReceived: 0}, ms(20))
+		ev1 := zeroRecv.Sample(ConnStats{SmoothedRTT: ms(20), PacketsSent: 30, PacketsReceived: 0})
+		ev2 := zeroRecv.Sample(ConnStats{SmoothedRTT: ms(20), PacketsSent: 50, PacketsReceived: 0})
+		if ev1.Suspect || ev1.Silent || ev2.Suspect || ev2.Silent || ev2.Trigger {
+			t.Fatalf("zero PacketsReceived false-triggered: ev1=%+v ev2=%+v", ev1, ev2)
+		}
+	})
 }

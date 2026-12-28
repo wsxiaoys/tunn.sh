@@ -1442,3 +1442,72 @@ func TestNodePoolSingleflightCallerCancelDoesNotAbortWaiter(t *testing.T) {
 		}
 	})
 }
+
+func TestDialSSHConnDeadlineAndCancel(t *testing.T) {
+	signer, _ := testSignerAndHostKey(t)
+	auth := &ssh.ClientConfig{
+		User:            "tunn",
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
+		HostKeyCallback: ssh.FixedHostKey(signer.PublicKey()),
+	}
+
+	t.Run("deadline", func(t *testing.T) {
+		local, remote := net.Pipe()
+		t.Cleanup(func() {
+			_ = local.Close()
+			_ = remote.Close()
+		})
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := DialSSHConn(context.Background(), remote, "laptop.tunn", auth, 200*time.Millisecond)
+			errCh <- err
+		}()
+
+		select {
+		case err := <-errCh:
+			if err == nil {
+				t.Fatal("DialSSHConn succeeded against a silent pipe, want error")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("DialSSHConn hung past deadline watchdog")
+		}
+
+		_ = local.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		_, rerr := local.Read(make([]byte, 1))
+		if !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrClosedPipe) {
+			t.Fatalf("far end Read err = %v, want io.EOF or io.ErrClosedPipe", rerr)
+		}
+	})
+
+	t.Run("cancelled_context", func(t *testing.T) {
+		local, remote := net.Pipe()
+		t.Cleanup(func() {
+			_ = local.Close()
+			_ = remote.Close()
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := DialSSHConn(ctx, remote, "laptop.tunn", auth, 10*time.Second)
+			errCh <- err
+		}()
+		time.AfterFunc(50*time.Millisecond, cancel)
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("DialSSHConn err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("DialSSHConn did not return promptly on context cancel")
+		}
+
+		_ = local.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		_, rerr := local.Read(make([]byte, 1))
+		if !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrClosedPipe) {
+			t.Fatalf("far end Read err = %v, want io.EOF or io.ErrClosedPipe", rerr)
+		}
+	})
+}

@@ -18,123 +18,34 @@ func TestDirectHealthDegradeTrackerDelegation(t *testing.T) {
 	t.Parallel()
 	ms := func(n int) time.Duration { return time.Duration(n) * time.Millisecond }
 
-	t.Run("delayed-loss-2-window-carry", func(t *testing.T) {
-		t.Parallel()
-		r := &runner{cfg: Config{Log: io.Discard}}
-		r.setRouteKind("direct-wan")
-		r.resetDirectHealth(nil, ms(20), false)
+	r := &runner{cfg: Config{Log: io.Discard}}
+	r.setRouteKind("direct-wan")
+	r.resetDirectHealth(nil, ms(20), false)
 
-		r.health.mu.Lock()
-		// First sample anchors lazily.
-		r.pollConnStatsLocked(pathscore.ConnStats{
-			SmoothedRTT: ms(20), PacketsSent: 10, PacketsLost: 0, PacketsReceived: 10,
-		}, 0)
-		// Healthy window (10 sent, 0 lost yet) populates carried window.
-		r.pollConnStatsLocked(pathscore.ConnStats{
-			SmoothedRTT: ms(20), PacketsSent: 20, PacketsLost: 0, PacketsReceived: 18,
-		}, 0)
-		if r.health.suspect || r.health.lossSuspect {
-			r.health.mu.Unlock()
-			t.Fatalf("healthy window marked suspect=%v lossSuspect=%v", r.health.suspect, r.health.lossSuspect)
-		}
-		// Small follow-up tick (deltaSent=2 < MinPackets) declares 4 delayed losses (4/12 = 33.3%).
-		r.pollConnStatsLocked(pathscore.ConnStats{
-			SmoothedRTT: ms(20), PacketsSent: 22, PacketsLost: 4, PacketsReceived: 20,
-		}, 0)
-		suspect, lossSuspect, lossRate := r.health.suspect, r.health.lossSuspect, r.health.lastLossRate
-		r.health.mu.Unlock()
+	// Delayed-loss 2-window carry is enabled via runner's tracker config and wired to health fields.
+	r.health.mu.Lock()
+	r.pollConnStatsLocked(pathscore.ConnStats{SmoothedRTT: ms(20), PacketsSent: 10, PacketsReceived: 10}, 0)
+	r.pollConnStatsLocked(pathscore.ConnStats{SmoothedRTT: ms(20), PacketsSent: 20, PacketsReceived: 18}, 0)
+	r.pollConnStatsLocked(pathscore.ConnStats{SmoothedRTT: ms(20), PacketsSent: 22, PacketsLost: 4, PacketsReceived: 20}, 0)
+	suspect, lossSuspect, lossRate := r.health.suspect, r.health.lossSuspect, r.health.lastLossRate
+	r.clearSuspectLocked()
+	cleared := !r.health.suspect && !r.health.lossSuspect
+	r.health.mu.Unlock()
 
-		wantRate := 4.0 / 12.0
-		if !suspect || !lossSuspect || math.Abs(lossRate-wantRate) > 1e-9 {
-			t.Fatalf("delayed-loss carry = (suspect=%v, lossSuspect=%v, rate=%v), want (true, true, %v)",
-				suspect, lossSuspect, lossRate, wantRate)
-		}
-	})
+	if !suspect || !lossSuspect || math.Abs(lossRate-4.0/12.0) > 1e-9 || !cleared {
+		t.Fatalf("carry delegation = (suspect=%v, lossSuspect=%v, rate=%v, cleared=%v)", suspect, lossSuspect, lossRate, cleared)
+	}
 
-	t.Run("silent-blackhole-requires-confirm-windows-and-recovers", func(t *testing.T) {
-		t.Parallel()
-		r := &runner{cfg: Config{Log: io.Discard}}
-		r.setRouteKind("direct-wan")
-		r.resetDirectHealth(nil, ms(30), false)
-
-		r.health.mu.Lock()
-		// Anchor with inbound packets observed (sawRecv = true).
-		r.pollConnStatsLocked(pathscore.ConnStats{
-			SmoothedRTT: ms(30), PacketsSent: 10, PacketsReceived: 10,
-		}, 0)
-
-		// Single burst where ACKs are still in flight must NOT false-trigger suspect.
-		r.pollConnStatsLocked(pathscore.ConnStats{
-			SmoothedRTT: ms(30), PacketsSent: 20, PacketsReceived: 10,
-		}, 0)
-		if r.health.suspect || r.health.lossSuspect || r.health.lastLossRate != 0 {
-			r.health.mu.Unlock()
-			t.Fatalf("single silent burst false-triggered: suspect=%v lossSuspect=%v rate=%v",
-				r.health.suspect, r.health.lossSuspect, r.health.lastLossRate)
-		}
-
-		// Low-traffic idle tick with inbound ACK clears pending silent state cleanly.
-		r.pollConnStatsLocked(pathscore.ConnStats{
-			SmoothedRTT: ms(30), PacketsSent: 22, PacketsReceived: 18,
-		}, 0)
-		if r.health.suspect || r.health.tr.SilentWindows() != 0 {
-			r.health.mu.Unlock()
-			t.Fatalf("idle inbound tick did not clear silent state: suspect=%v silent=%d",
-				r.health.suspect, r.health.tr.SilentWindows())
-		}
-
-		// Two consecutive silent windows confirm silent blackhole on direct/peer-relay path.
-		r.pollConnStatsLocked(pathscore.ConnStats{
-			SmoothedRTT: ms(30), PacketsSent: 32, PacketsReceived: 18,
-		}, 0)
-		if r.health.suspect || r.health.lossSuspect {
-			r.health.mu.Unlock()
-			t.Fatalf("first silent window prematurely set suspect=%v lossSuspect=%v",
-				r.health.suspect, r.health.lossSuspect)
-		}
-		r.pollConnStatsLocked(pathscore.ConnStats{
-			SmoothedRTT: ms(30), PacketsSent: 42, PacketsReceived: 18,
-		}, 0)
-		if !r.health.suspect || !r.health.lossSuspect || r.health.lastLossRate != 1.0 {
-			r.health.mu.Unlock()
-			t.Fatalf("confirmed silent blackhole = (suspect=%v, lossSuspect=%v, rate=%v), want (true, true, 1.0)",
-				r.health.suspect, r.health.lossSuspect, r.health.lastLossRate)
-		}
-
-		// Recovery on inbound progress clears confirmed silent state and loss rate.
-		r.clearSuspectLocked()
-		r.pollConnStatsLocked(pathscore.ConnStats{
-			SmoothedRTT: ms(30), PacketsSent: 44, PacketsReceived: 24,
-		}, 0)
-		if r.health.suspect || r.health.lastLossRate != 0 || r.health.tr.SilentConfirmed() {
-			r.health.mu.Unlock()
-			t.Fatalf("inbound recovery left dirty state: suspect=%v rate=%v silentConfirmed=%v",
-				r.health.suspect, r.health.lastLossRate, r.health.tr.SilentConfirmed())
-		}
-		r.health.mu.Unlock()
-	})
-
-	t.Run("reset-clears-carried-window-state", func(t *testing.T) {
-		t.Parallel()
-		r := &runner{cfg: Config{Log: io.Discard}}
-		r.setRouteKind("direct-wan")
-		r.resetDirectHealth(nil, ms(20), false)
-
-		r.health.mu.Lock()
-		r.pollConnStatsLocked(pathscore.ConnStats{SmoothedRTT: ms(20), PacketsSent: 10, PacketsReceived: 10}, 0)
-		r.pollConnStatsLocked(pathscore.ConnStats{SmoothedRTT: ms(20), PacketsSent: 20, PacketsReceived: 20}, 0)
-		r.health.mu.Unlock()
-
-		r.resetDirectHealth(nil, ms(20), false)
-		r.health.mu.Lock()
-		r.pollConnStatsLocked(pathscore.ConnStats{SmoothedRTT: ms(20), PacketsSent: 20, PacketsReceived: 20}, 0)
-		r.pollConnStatsLocked(pathscore.ConnStats{SmoothedRTT: ms(20), PacketsSent: 22, PacketsLost: 4, PacketsReceived: 22}, 0)
-		suspect := r.health.suspect
-		r.health.mu.Unlock()
-		if suspect {
-			t.Fatal("small loss tick triggered after resetDirectHealth cleared carried state")
-		}
-	})
+	// resetDirectHealth clears carried window state so a subsequent small loss tick is skipped.
+	r.resetDirectHealth(nil, ms(20), false)
+	r.health.mu.Lock()
+	r.pollConnStatsLocked(pathscore.ConnStats{SmoothedRTT: ms(20), PacketsSent: 20, PacketsReceived: 20}, 0)
+	r.pollConnStatsLocked(pathscore.ConnStats{SmoothedRTT: ms(20), PacketsSent: 22, PacketsLost: 4, PacketsReceived: 22}, 0)
+	postResetSuspect := r.health.suspect
+	r.health.mu.Unlock()
+	if postResetSuspect {
+		t.Fatal("small loss tick triggered after resetDirectHealth cleared carried state")
+	}
 }
 
 func TestDirectHealthSilentBlackholeQUIC(t *testing.T) {
