@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +24,18 @@ import (
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/stun"
 )
+
+func TestMain(m *testing.M) {
+	// Align the pubsub PING watchdog test seam with the 15s miniredis client
+	// timeouts in newRedisFleet/edgeIn so multi-second scheduler stalls under
+	// `go test -race ./...` on 3-vCPU CI runners do not spuriously trip the 2s
+	// watchdog, drop PubSubNumSub to 0, and enter exponential resubscribe
+	// backoff during edge setup. Tests that specifically exercise the watchdog
+	// configure bus.pingInterval/bus.pingTimeout directly on their bus instance.
+	pubsubPingInterval = 15 * time.Second
+	pubsubPingTimeout = 15 * time.Second
+	os.Exit(m.Run())
+}
 
 // redisFleet is several edges sharing one Redis: the rooms (the redis
 // store) and one live mesh (the redis directory and bus). Each edge has its
@@ -156,7 +169,7 @@ func (f *redisFleet) edgeIn(t *testing.T, id, addr, region string) *Mesh {
 	m := NewRedis(t.Context(), store.NewCache(store.NewRedis(c, id)), c, id, addr, region)
 	f.edges++
 	if !waitForTimeout(20*time.Second, func() bool {
-		return f.mr.PubSubNumSub(redisEvents)[redisEvents] == f.edges && m.Generation() > 0
+		return m.Generation() > 0 && f.mr.PubSubNumSub(redisEvents)[redisEvents] == f.edges
 	}) {
 		t.Fatalf("timed out waiting for subscribed (PubSubNumSub=%d want=%d, generation=%d)",
 			f.mr.PubSubNumSub(redisEvents)[redisEvents], f.edges, m.Generation())
