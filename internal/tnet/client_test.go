@@ -569,10 +569,34 @@ func TestLogfAdapter(t *testing.T) {
 	}
 }
 
+func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	if cond() {
+		return
+	}
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if cond() {
+				return
+			}
+		case <-deadline.C:
+			if !cond() {
+				t.Fatalf("timed out waiting for %s", desc)
+			}
+			return
+		}
+	}
+}
+
 // Not parallel: measures process-wide runtime.NumGoroutine baseline.
 func TestCloseIdempotentAndNoGoroutineLeak(t *testing.T) {
 	runtime.GC()
-	time.Sleep(20 * time.Millisecond)
+	runtime.Gosched()
 	base := runtime.NumGoroutine()
 
 	signer, nodeKeyLine := newEd25519Signer(t)
@@ -623,17 +647,10 @@ func TestCloseIdempotentAndNoGoroutineLeak(t *testing.T) {
 		t.Fatalf("DialExit after Close = %v, want ErrClosed", err)
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for {
+	waitUntil(t, 2*time.Second, fmt.Sprintf("goroutine count <= %d", base), func() bool {
 		runtime.GC()
-		if runtime.NumGoroutine() <= base {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("goroutine count did not return to baseline %d (got %d)", base, runtime.NumGoroutine())
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		return runtime.NumGoroutine() <= base
+	})
 }
 
 func TestParseRoomInfoAndNodesValidation(t *testing.T) {

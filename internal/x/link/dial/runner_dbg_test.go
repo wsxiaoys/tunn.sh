@@ -55,6 +55,7 @@ func TestRunnerDbgOff(t *testing.T) {
 
 // TestRunnerDbgDynamicSwitch verifies SetDebug(true) enables runner.dbg output
 // without Config.Debug set, and SetDebug(false) disables it again.
+// Not parallel: toggles package-global debugEnabled via SetDebug.
 func TestRunnerDbgDynamicSwitch(t *testing.T) {
 	t.Cleanup(func() { SetDebug(false) })
 

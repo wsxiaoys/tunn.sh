@@ -935,6 +935,7 @@ func TestFetchRoomNodesArgsFor(t *testing.T) {
 	}
 }
 
+// Not parallel: mutates package-global appDeps via withAppDeps.
 func TestRefreshExitNodesDeduplicatesConcurrentCalls(t *testing.T) {
 	withAppDeps(t)
 
@@ -993,6 +994,7 @@ func TestRefreshExitNodesDeduplicatesConcurrentCalls(t *testing.T) {
 	})
 }
 
+// Not parallel: mutates package-global appDeps via withAppDeps.
 func TestRefreshExitNodesCancelledWaiterDoesNotCorruptSharedFetch(t *testing.T) {
 	withAppDeps(t)
 
@@ -1071,6 +1073,7 @@ func TestRefreshExitNodesCancelledWaiterDoesNotCorruptSharedFetch(t *testing.T) 
 }
 
 func TestUpExitDirectHosts(t *testing.T) {
+	t.Parallel()
 	def := exitdial.DirectHosts()
 	if len(def) == 0 {
 		t.Fatalf("exitdial.DirectHosts() = empty, want STUN secondary hosts")
@@ -1210,15 +1213,9 @@ func TestUpExitMixedServerWiresDirectHostsAndBypassIP(t *testing.T) {
 	}
 
 	// Verify DirectHosts seeding populated the STUN host's resolved IP, not the relay IP.
-	deadline := time.Now().Add(2 * time.Second)
-	for !capturedSrv.IsBypassIP(stunIP) && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !capturedSrv.IsBypassIP(stunIP) {
-		cancel()
-		<-doneCh
-		t.Fatal("DirectHosts resolved STUN IP was not seeded into MixedServer bypassIPs")
-	}
+	waitForCond(t, 2*time.Second, "DirectHosts STUN IP seeded into MixedServer bypassIPs", func() bool {
+		return capturedSrv.IsBypassIP(stunIP)
+	})
 	if capturedSrv.IsBypassIP(relayIP) {
 		cancel()
 		<-doneCh
@@ -1362,6 +1359,7 @@ func TestUpExitDirectBypassClearsOnSwitchAndDisable(t *testing.T) {
 	}
 }
 
+// Not parallel: mutates package-global appDeps via withAppDeps.
 func TestUpExitClientConfigWiresThreeModeExitDial(t *testing.T) {
 	withAppDeps(t)
 

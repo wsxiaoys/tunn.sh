@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,6 +49,9 @@ func startExposeE2EServer(t *testing.T, cfg Config) (srv *Server, sshAddr, webAd
 	t.Helper()
 	if cfg.ExposeDomain == "" {
 		cfg.ExposeDomain = testExposeDomain
+	}
+	if cfg.exposeGraceWindow == 0 {
+		cfg.exposeGraceWindow = 20 * time.Millisecond
 	}
 	if cfg.WebAddr == "" {
 		cfg.WebAddr = "127.0.0.1:0"
@@ -177,9 +181,7 @@ func (c *trackingConn) Close() error {
 // 1. Concurrent burst: 100 parallel HTTP requests over 48 Keep-Alive
 // forwarded-tcpip channels complete with 0 errors.
 func TestExposeE2EConcurrentBurst(t *testing.T) {
-	origGrace := exposeGraceWindow
-	exposeGraceWindow = 20 * time.Millisecond
-	t.Cleanup(func() { exposeGraceWindow = origGrace })
+	t.Parallel()
 
 	srv, sshAddr, webAddr := startExposeE2EServer(t, Config{})
 	signer, key := mintSigner(t)
@@ -196,7 +198,7 @@ func TestExposeE2EConcurrentBurst(t *testing.T) {
 	t.Cleanup(func() { _ = rawLn.Close() })
 	tln := &trackingListener{Listener: rawLn}
 	startForwardedHTTPServer(t, tln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(10 * time.Millisecond)
+		runtime.Gosched()
 		_, _ = fmt.Fprintf(w, "ok:%s", r.URL.Query().Get("i"))
 	}))
 	label := mustExposeLabel(t, srv, room.ID, "burst")
@@ -255,9 +257,7 @@ func TestExposeE2EConcurrentBurst(t *testing.T) {
 
 // 2. WebSocket echo and SSE chunked streaming flush immediately.
 func TestExposeE2EWebSocketAndSSE(t *testing.T) {
-	origGrace := exposeGraceWindow
-	exposeGraceWindow = 20 * time.Millisecond
-	t.Cleanup(func() { exposeGraceWindow = origGrace })
+	t.Parallel()
 
 	srv, sshAddr, webAddr := startExposeE2EServer(t, Config{})
 	signer, key := mintSigner(t)
@@ -372,9 +372,7 @@ func TestExposeE2EWebSocketAndSSE(t *testing.T) {
 
 // 3. Default Host: localhost rewrite vs --preserve-host.
 func TestExposeE2EHostRewriteAndPreserveHost(t *testing.T) {
-	origGrace := exposeGraceWindow
-	exposeGraceWindow = 20 * time.Millisecond
-	t.Cleanup(func() { exposeGraceWindow = origGrace })
+	t.Parallel()
 
 	srv, sshAddr, webAddr := startExposeE2EServer(t, Config{})
 	signer, key := mintSigner(t)
@@ -421,6 +419,7 @@ func TestExposeE2EHostRewriteAndPreserveHost(t *testing.T) {
 
 // 4. Basic Auth enforcement (401 without/wrong creds, 200 with valid creds).
 func TestExposeE2EBasicAuth(t *testing.T) {
+	t.Parallel()
 	srv, sshAddr, webAddr := startExposeE2EServer(t, Config{})
 	signer, key := mintSigner(t)
 	room, err := srv.Mesh.Store.CreateRoom(key)
@@ -483,9 +482,7 @@ func TestExposeE2EBasicAuth(t *testing.T) {
 // 5. Incoming spoofed X-Tunn-Key / X-Tunn-Name / X-Tunn-Room headers are
 // stripped before reaching the local backend.
 func TestExposeE2EStripXTunnHeaders(t *testing.T) {
-	origGrace := exposeGraceWindow
-	exposeGraceWindow = 20 * time.Millisecond
-	t.Cleanup(func() { exposeGraceWindow = origGrace })
+	t.Parallel()
 
 	srv, sshAddr, webAddr := startExposeE2EServer(t, Config{})
 	signer, key := mintSigner(t)
@@ -532,9 +529,7 @@ func TestExposeE2EStripXTunnHeaders(t *testing.T) {
 // 6. Host isolation: GET https://<label>.<expose-domain>/v1/pair and
 // /install.sh hit the user's backend, never tunn.sh.
 func TestExposeE2EHostIsolation(t *testing.T) {
-	origGrace := exposeGraceWindow
-	exposeGraceWindow = 20 * time.Millisecond
-	t.Cleanup(func() { exposeGraceWindow = origGrace })
+	t.Parallel()
 
 	srv, sshAddr, webAddr := startExposeE2EServer(t, Config{})
 	signer, key := mintSigner(t)
@@ -579,9 +574,7 @@ func TestExposeE2EHostIsolation(t *testing.T) {
 // 7. Member key revocation (both RemoveNode and SetNodeRestricted) immediately
 // tears down the active expose tunnel, closes the SSH connection, and returns 404.
 func TestExposeE2EMemberKeyRevocation(t *testing.T) {
-	origGrace := exposeGraceWindow
-	exposeGraceWindow = 20 * time.Millisecond
-	t.Cleanup(func() { exposeGraceWindow = origGrace })
+	t.Parallel()
 
 	cases := []struct {
 		name     string
@@ -660,9 +653,7 @@ func TestExposeE2EMemberKeyRevocation(t *testing.T) {
 // sharing miniredis (HTTP >1MB body, WebSocket echo, SSE flush, Basic Auth,
 // X-Tunn-* stripping, --preserve-host, and teardown -> 404).
 func TestExposeE2ECrossEdgeInterEdge(t *testing.T) {
-	origGrace := exposeGraceWindow
-	exposeGraceWindow = 20 * time.Millisecond
-	t.Cleanup(func() { exposeGraceWindow = origGrace })
+	t.Parallel()
 
 	mr := miniredis.RunT(t)
 	addrA, addrB := freeEdgeAddr(t), freeEdgeAddr(t)
@@ -854,9 +845,7 @@ func TestExposeE2ECrossEdgeInterEdge(t *testing.T) {
 
 // 9. Prometheus expose metrics wired on :9091/metrics.
 func TestExposeE2EMetrics(t *testing.T) {
-	origGrace := exposeGraceWindow
-	exposeGraceWindow = 20 * time.Millisecond
-	t.Cleanup(func() { exposeGraceWindow = origGrace })
+	t.Parallel()
 
 	// Disabled server counts reason="disabled".
 	disabledWithMetrics := newSSHTestServer(t, Config{MetricsAddr: "127.0.0.1:0"})
@@ -989,9 +978,7 @@ func TestExposeE2EMetrics(t *testing.T) {
 // new backend, keeps tunn_expose_sessions accurate, rejects same-connection
 // duplicate aliases, and still rejects different room members with conflict.
 func TestExposeE2ESameEdgeReconnectTakeover(t *testing.T) {
-	origGrace := exposeGraceWindow
-	exposeGraceWindow = 20 * time.Millisecond
-	t.Cleanup(func() { exposeGraceWindow = origGrace })
+	t.Parallel()
 
 	srv, sshAddr, webAddr := startExposeE2EServer(t, Config{
 		MetricsAddr:  "127.0.0.1:0",
@@ -1097,9 +1084,7 @@ func TestExposeE2ESameEdgeReconnectTakeover(t *testing.T) {
 // succeeds immediately, Edge A evicts conn 1 on lease refresh, and HTTP
 // requests to both Edge A (via interedge) and Edge B serve conn 2's backend.
 func TestExposeE2ECrossEdgeReconnectTakeover(t *testing.T) {
-	origGrace := exposeGraceWindow
-	exposeGraceWindow = 20 * time.Millisecond
-	t.Cleanup(func() { exposeGraceWindow = origGrace })
+	t.Parallel()
 
 	mr := miniredis.RunT(t)
 	addrA, addrB := freeEdgeAddr(t), freeEdgeAddr(t)
@@ -1300,24 +1285,19 @@ func startDelayedTCPProxy(t *testing.T, targetAddr string, delay time.Duration) 
 // (simulating cross-region edge-to-Redis RTT) waits cleanly, activates the
 // route, prints the HTTPS URL, and serves HTTP 200 through edgehttp.
 func TestExposeE2ESlowRedisPipelinedSessionRace(t *testing.T) {
-	origGrace := exposeGraceWindow
-	origWait := exposeSessionForwardWait
-	exposeGraceWindow = 5 * time.Second
-	// Shorter than the ~200ms+ cross-region Redis RTT so only in-flight
-	// forward coordination keeps the session from aborting prematurely.
-	exposeSessionForwardWait = 60 * time.Millisecond
-	t.Cleanup(func() {
-		exposeGraceWindow = origGrace
-		exposeSessionForwardWait = origWait
-	})
+	t.Parallel()
 
 	mr := miniredis.RunT(t)
 	slowRedisAddr := startDelayedTCPProxy(t, mr.Addr(), 120*time.Millisecond)
 
 	srv, sshAddr, webAddr := startExposeE2EServer(t, Config{
-		RedisURL:     "redis://" + slowRedisAddr,
-		EdgeAddr:     freeEdgeAddr(t),
-		ExposeDomain: testExposeDomain,
+		RedisURL:          "redis://" + slowRedisAddr,
+		EdgeAddr:          freeEdgeAddr(t),
+		ExposeDomain:      testExposeDomain,
+		exposeGraceWindow: 5 * time.Second,
+		// Shorter than the ~200ms+ cross-region Redis RTT so only in-flight
+		// forward coordination keeps the session from aborting prematurely.
+		exposeSessionForwardWait: 60 * time.Millisecond,
 	})
 
 	signer, key := mintSigner(t)

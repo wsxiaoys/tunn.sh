@@ -71,11 +71,15 @@ func TestQuicConfigHasSharedTokenStore(t *testing.T) {
 func sendPingAndWaitPong(t *testing.T, sim *nodeSim, target *net.UDPAddr, token string) {
 	t.Helper()
 	pkt := link.EncodePunchProbe(link.PunchKindPing, token)
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
 	for i := 0; i < 5; i++ {
 		if _, err := sim.Tr.WriteTo(pkt, target); err != nil {
 			return
 		}
-		time.Sleep(2 * time.Millisecond)
+		if i < 4 {
+			<-ticker.C
+		}
 	}
 }
 

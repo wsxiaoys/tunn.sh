@@ -450,9 +450,21 @@ func TestFastRedialWarmWANNoHeadStart(t *testing.T) {
 		if kind := r.currentRouteKind(); kind != "direct-wan" {
 			t.Fatalf("currentRouteKind = %q; want %q", kind, "direct-wan")
 		}
-		if got := sim.ticketConns.Load(); got != 1 {
-			t.Fatalf("ticketConns = %d; want 1", got)
+		// 0-RTT DialEarly returns on the client before the 10ms one-way packet
+		// reaches the server accept loop, so wait briefly for server accounting.
+		dl := time.NewTimer(2 * time.Second)
+		tick := time.NewTicker(5 * time.Millisecond)
+		for sim.ticketConns.Load() != 1 {
+			select {
+			case <-tick.C:
+			case <-dl.C:
+				tick.Stop()
+				dl.Stop()
+				t.Fatalf("ticketConns = %d; want 1", sim.ticketConns.Load())
+			}
 		}
+		tick.Stop()
+		dl.Stop()
 		if got := sim.tokenConns.Load(); got != 0 {
 			t.Fatalf("tokenConns = %d; want 0", got)
 		}

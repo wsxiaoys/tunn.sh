@@ -11,6 +11,7 @@ import (
 )
 
 func TestOpenTUNFromFDInvalidFD(t *testing.T) {
+	t.Parallel()
 	for _, fd := range []int{-1, 0} {
 		dev, err := OpenTUNFromFD(fd, DefaultMTU)
 		if err == nil {
@@ -20,6 +21,7 @@ func TestOpenTUNFromFDInvalidFD(t *testing.T) {
 	}
 }
 
+// Not parallel: asserts process-wide fd closure via F_GETFD, which races with concurrent fd allocations.
 func TestOpenTUNFromFDClosesOwnedFDOnError(t *testing.T) {
 	r, w, err := os.Pipe()
 	if err != nil {

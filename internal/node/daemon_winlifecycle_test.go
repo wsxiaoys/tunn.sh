@@ -384,6 +384,7 @@ func TestRefreshInstallWindowsPreservesSystemMode(t *testing.T) {
 }
 
 func TestStopEventName(t *testing.T) {
+	t.Parallel()
 	a := stopEventName(`C:\Users\Alice\.local\state\tunn.sh`)
 	b := stopEventName(`c:\users\alice\.local\state\tunn.sh`)
 	c := stopEventName(`C:\Users\Bob\.local\state\tunn.sh`)

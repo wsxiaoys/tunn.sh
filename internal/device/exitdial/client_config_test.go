@@ -14,6 +14,7 @@ import (
 )
 
 func TestDirectHostsNormalizationAndDedup(t *testing.T) {
+	t.Parallel()
 	base := DirectHosts()
 	if len(base) == 0 {
 		t.Fatal("DirectHosts() = empty, want STUN secondary hosts")
@@ -42,6 +43,7 @@ func TestDirectHostsNormalizationAndDedup(t *testing.T) {
 }
 
 func TestMergeRelayExcludesCaseInsensitiveDedup(t *testing.T) {
+	t.Parallel()
 	tracker := NewDegradedRelayTracker(time.Minute)
 	tracker.Mark("Exit-A", " AMP-2 ")
 	tracker.Mark("exit-a.tunn", "AMP-1")
@@ -60,6 +62,7 @@ func TestMergeRelayExcludesCaseInsensitiveDedup(t *testing.T) {
 }
 
 func TestNewExitClientConfigThreeModesAndSharedLedgers(t *testing.T) {
+	t.Parallel()
 	degraded := NewDegradedIPTracker(time.Minute)
 	degradedRelays := NewDegradedRelayTracker(time.Minute)
 	degraded.Mark("exit-a", netip.MustParseAddr("198.51.100.10"))

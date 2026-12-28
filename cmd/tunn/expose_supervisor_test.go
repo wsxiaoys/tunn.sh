@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"tunn.sh/internal/netmon"
@@ -253,14 +254,10 @@ func TestExposeSupervisorLifecycleAndRedaction(t *testing.T) {
 	p2 := <-procReady
 	p2.writeStdout("  https://web-amber-otter.expose.example.com\n")
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	waitForCond(t, 2*time.Second, "web reconnected with restarts >= 1", func() bool {
 		cur, _ := sup.Get("web")
-		if cur.State == exposeStateConnected && cur.Restarts >= 1 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return cur.State == exposeStateConnected && cur.Restarts >= 1
+	})
 	cur, _ := sup.Get("web")
 	if cur.State != exposeStateConnected || cur.Restarts < 1 {
 		t.Fatalf("after reconnect: %+v, want connected with restarts >= 1", cur)
@@ -377,6 +374,30 @@ func TestExposeSupervisor443FallbackAndErrorClassification(t *testing.T) {
 	})
 }
 
+func waitForCond(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	if cond() {
+		return
+	}
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if cond() {
+				return
+			}
+		case <-deadline.C:
+			if !cond() {
+				t.Fatalf("timed out waiting for %s", desc)
+			}
+			return
+		}
+	}
+}
+
 func TestExposeSupervisorNetmonFastReconnect(t *testing.T) {
 	t.Parallel()
 
@@ -421,13 +442,10 @@ func TestExposeSupervisorNetmonFastReconnect(t *testing.T) {
 	<-procCh // attempt 1 fails
 
 	// Wait until worker enters reconnecting state.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if st, ok := sup.Get("web"); ok && st.State == exposeStateReconnecting {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitForCond(t, 2*time.Second, "web enters reconnecting", func() bool {
+		st, ok := sup.Get("web")
+		return ok && st.State == exposeStateReconnecting
+	})
 
 	// 1. netmon wake during 10s backoff triggers immediate attempt 2.
 	netCh <- netmon.Change{Reason: netmon.ReasonIface}
@@ -439,13 +457,10 @@ func TestExposeSupervisorNetmonFastReconnect(t *testing.T) {
 	}
 
 	// Wait for attempt 2 to report connected.
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if st, ok := sup.Get("web"); ok && st.State == exposeStateConnected && st.URL == "https://r2.expose.example.com" {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitForCond(t, 2*time.Second, "attempt 2 connected to r2", func() bool {
+		st, ok := sup.Get("web")
+		return ok && st.State == exposeStateConnected && st.URL == "https://r2.expose.example.com"
+	})
 
 	// 2. netmon sleep-wake while connected tears down p2 and immediately starts attempt 3.
 	netCh <- netmon.Change{Reason: netmon.ReasonWake}
@@ -460,15 +475,10 @@ func TestExposeSupervisorNetmonFastReconnect(t *testing.T) {
 		t.Fatal("netmon wake did not trigger immediate reconnect attempt 3")
 	}
 
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if st, ok := sup.Get("web"); ok && st.State == exposeStateConnected && st.URL == "https://r3.expose.example.com" {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	st, _ := sup.Get("web")
-	t.Fatalf("final status = %+v, want connected to r3", st)
+	waitForCond(t, 2*time.Second, "attempt 3 connected to r3", func() bool {
+		st, ok := sup.Get("web")
+		return ok && st.State == exposeStateConnected && st.URL == "https://r3.expose.example.com"
+	})
 }
 
 func TestExposeSupervisorSiblingIsolation(t *testing.T) {
@@ -735,76 +745,78 @@ func TestExposeCLIParsingAndForegroundMode(t *testing.T) {
 
 func TestExposeSupervisorExponentialBackoffAndReset(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
 
-	var mu sync.Mutex
-	var timestamps []time.Time
-	var attempt atomic.Int32
-	doneCh := make(chan struct{})
+		var mu sync.Mutex
+		var timestamps []time.Time
+		var attempt atomic.Int32
+		doneCh := make(chan struct{})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 
-	sup := newExposeSupervisor(ctx, exposeSupervisorConfig{
-		Relay:          func() string { return "tunn.sh" },
-		DataDir:        func() string { return "" },
-		SSH443Policy:   func(string) string { return "off" },
-		Netmon:         func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
-		InitialBackoff: 60 * time.Millisecond,
-		MaxBackoff:     200 * time.Millisecond,
-		HealthyReset:   80 * time.Millisecond,
-		Start: func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
-			n := attempt.Add(1)
-			mu.Lock()
-			timestamps = append(timestamps, time.Now())
-			mu.Unlock()
+		sup := newExposeSupervisor(ctx, exposeSupervisorConfig{
+			Relay:          func() string { return "tunn.sh" },
+			DataDir:        func() string { return "" },
+			SSH443Policy:   func(string) string { return "off" },
+			Netmon:         func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
+			InitialBackoff: 60 * time.Millisecond,
+			MaxBackoff:     200 * time.Millisecond,
+			HealthyReset:   80 * time.Millisecond,
+			Start: func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
+				n := attempt.Add(1)
+				mu.Lock()
+				timestamps = append(timestamps, time.Now())
+				mu.Unlock()
 
-			p := newFakeExposeProc()
-			go func() {
-				switch n {
-				case 1, 2, 3:
-					// Immediate failures -> backoff grows 60ms -> 120ms -> 200ms (capped).
-					p.writeStderr("connection refused\n")
-					p.finish(errors.New("exit status 255"))
-				case 4:
-					// Stay healthy past HealthyReset (80ms), then drop -> backoff resets to 60ms.
-					p.writeStdout("  https://ok.expose.example.com\n")
-					time.Sleep(120 * time.Millisecond)
-					p.finish(errors.New("exit status 255"))
-				default:
-					p.writeStdout("  https://ok.expose.example.com\n")
-					if n == 5 {
-						close(doneCh)
+				p := newFakeExposeProc()
+				go func() {
+					switch n {
+					case 1, 2, 3:
+						// Immediate failures -> backoff grows 60ms -> 120ms -> 200ms (capped).
+						p.writeStderr("connection refused\n")
+						p.finish(errors.New("exit status 255"))
+					case 4:
+						// Stay healthy past HealthyReset (80ms), then drop -> backoff resets to 60ms.
+						p.writeStdout("  https://ok.expose.example.com\n")
+						time.Sleep(120 * time.Millisecond)
+						p.finish(errors.New("exit status 255"))
+					default:
+						p.writeStdout("  https://ok.expose.example.com\n")
+						if n == 5 {
+							close(doneCh)
+						}
+						<-ctx.Done()
+						p.finish(ctx.Err())
 					}
-					<-ctx.Done()
-					p.finish(ctx.Err())
-				}
-			}()
-			return p, nil
-		},
+				}()
+				return p, nil
+			},
+		})
+		defer sup.StopAll()
+
+		sup.Upsert(prefs.ExposeRule{Name: "web", Target: "127.0.0.1:3000"})
+		select {
+		case <-doneCh:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("did not reach attempt 5 in time (attempts=%d)", attempt.Load())
+		}
+
+		mu.Lock()
+		ts := append([]time.Time(nil), timestamps...)
+		mu.Unlock()
+		if len(ts) < 5 {
+			t.Fatalf("got %d timestamps, want >= 5", len(ts))
+		}
+		// Backoff 1->2 (~60ms), 2->3 (~120ms), 3->4 (~200ms cap).
+		d12 := ts[1].Sub(ts[0])
+		d23 := ts[2].Sub(ts[1])
+		d34 := ts[3].Sub(ts[2])
+		if d23 < d12 {
+			t.Errorf("expected backoff growth: d12=%v, d23=%v", d12, d23)
+		}
+		if d34 > 600*time.Millisecond {
+			t.Errorf("expected capped backoff <= 200ms (+scheduling): d34=%v", d34)
+		}
 	})
-	defer sup.StopAll()
-
-	sup.Upsert(prefs.ExposeRule{Name: "web", Target: "127.0.0.1:3000"})
-	select {
-	case <-doneCh:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("did not reach attempt 5 in time (attempts=%d)", attempt.Load())
-	}
-
-	mu.Lock()
-	ts := append([]time.Time(nil), timestamps...)
-	mu.Unlock()
-	if len(ts) < 5 {
-		t.Fatalf("got %d timestamps, want >= 5", len(ts))
-	}
-	// Backoff 1->2 (~60ms), 2->3 (~120ms), 3->4 (~200ms cap).
-	d12 := ts[1].Sub(ts[0])
-	d23 := ts[2].Sub(ts[1])
-	d34 := ts[3].Sub(ts[2])
-	if d23 < d12 {
-		t.Errorf("expected backoff growth: d12=%v, d23=%v", d12, d23)
-	}
-	if d34 > 600*time.Millisecond {
-		t.Errorf("expected capped backoff <= 200ms (+scheduling): d34=%v", d34)
-	}
 }

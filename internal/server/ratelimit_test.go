@@ -44,9 +44,10 @@ func TestNodeRateFromConfig(t *testing.T) {
 	boxNode := connectFakeNode(t, s, box)
 	waitFor(t, "both nodes online", func() bool { return len(s.Mesh.Online(room.ID)) == 2 })
 
-	serveNode := func(node *yamux.Session) (received chan int64, burstSeen chan struct{}) {
+	serveNode := func(node *yamux.Session) (received chan int64, burstSeen, firstRead chan struct{}) {
 		received = make(chan int64, 8)
 		burstSeen = make(chan struct{}, 8)
+		firstRead = make(chan struct{}, 16)
 		go func() {
 			for {
 				st, err := node.AcceptStream()
@@ -59,10 +60,18 @@ func TestNodeRateFromConfig(t *testing.T) {
 					}
 					var n int64
 					signalled := false
+					readSignalled := false
 					buf := make([]byte, 4096)
 					for {
 						k, err := st.Read(buf)
 						if k > 0 {
+							if !readSignalled {
+								readSignalled = true
+								select {
+								case firstRead <- struct{}{}:
+								default:
+								}
+							}
 							n += int64(k)
 							if !signalled && n >= burst {
 								signalled = true
@@ -78,10 +87,10 @@ func TestNodeRateFromConfig(t *testing.T) {
 				}()
 			}
 		}()
-		return received, burstSeen
+		return received, burstSeen, firstRead
 	}
-	gpuRecv, gpuBurst := serveNode(gpuNode)
-	boxRecv, _ := serveNode(boxNode)
+	gpuRecv, gpuBurst, gpuRead := serveNode(gpuNode)
+	boxRecv, _, _ := serveNode(boxNode)
 
 	relayTo := func(host string) (caller net.Conn, ended chan struct{}) {
 		tg, err := s.Mesh.Resolve(admin, mesh.TargetHost(host))
@@ -152,6 +161,9 @@ func TestNodeRateFromConfig(t *testing.T) {
 
 	// 4. Closing one stream mid-transfer on gpu ends promptly without affecting
 	// another active stream on gpu.
+	for len(gpuRead) > 0 {
+		<-gpuRead
+	}
 	cA, endedA := relayTo("gpu")
 	cB, endedB := relayTo("gpu")
 	go cA.Write(make([]byte, payload*4)) // ~1.2s at this rate
@@ -161,7 +173,11 @@ func TestNodeRateFromConfig(t *testing.T) {
 		cB.Close()
 		errB <- err
 	}()
-	time.Sleep(30 * time.Millisecond)
+	select {
+	case <-gpuRead:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for gpu stream to begin transferring")
+	}
 	start = time.Now()
 	cA.Close()
 	select {

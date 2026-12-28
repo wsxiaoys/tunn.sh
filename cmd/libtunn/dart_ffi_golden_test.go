@@ -303,6 +303,7 @@ func buildLibtunnDartFFIContract(t *testing.T) libtunnDartFFIContractDoc {
 }
 
 func TestLibtunnDartFFIContractGolden(t *testing.T) {
+	t.Parallel()
 	doc := buildLibtunnDartFFIContract(t)
 	got, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {

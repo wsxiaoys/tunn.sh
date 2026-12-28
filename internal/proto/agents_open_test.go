@@ -64,6 +64,7 @@ func loadEnvelopeVectorsFixture(t *testing.T) envelopeVectors {
 }
 
 func TestOpenAgentsBlobGoldenVectors(t *testing.T) {
+	t.Parallel()
 	vecs := loadEnvelopeVectorsFixture(t)
 
 	recipSeed, err := hex.DecodeString(vecs.Identities.Recipient.Seed)
@@ -105,6 +106,7 @@ func TestOpenAgentsBlobGoldenVectors(t *testing.T) {
 }
 
 func TestOpenAgentsBlobPreconditionsAndHostKey(t *testing.T) {
+	t.Parallel()
 	vecs := loadEnvelopeVectorsFixture(t)
 	recipSeed, err := hex.DecodeString(vecs.Identities.Recipient.Seed)
 	if err != nil {
@@ -173,6 +175,7 @@ func TestOpenAgentsBlobPreconditionsAndHostKey(t *testing.T) {
 }
 
 func TestOpenAgentsBlobPayloadValidation(t *testing.T) {
+	t.Parallel()
 	hostID, hostPriv := deriveHostIdentity(t, seqBytes(0x00, ed25519.SeedSize))
 	recipSeed := seqBytes(0x20, ed25519.SeedSize)
 	recipID, recipXPub := deriveRecipientIdentity(t, recipSeed)
@@ -409,6 +412,7 @@ func TestOpenAgentsBlobPayloadValidation(t *testing.T) {
 }
 
 func TestBehaviorVectorsFixtureProtoConsistency(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile("../../testdata/envelopes/behavior_vectors.json")
 	if err != nil {
 		t.Fatalf("read behavior_vectors.json: %v", err)

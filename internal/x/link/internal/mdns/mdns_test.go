@@ -25,6 +25,7 @@ func testKey(t *testing.T) ed25519.PublicKey {
 }
 
 func TestTokensDomainSeparationAndPrivacy(t *testing.T) {
+	t.Parallel()
 	room := "amber-fox-42"
 	node := "Workstation-A.tunn"
 
@@ -50,6 +51,7 @@ func TestTokensDomainSeparationAndPrivacy(t *testing.T) {
 }
 
 func TestWireRoundTripAndNoPlaintextLeak(t *testing.T) {
+	t.Parallel()
 	room := "quiet-owl-99"
 	node := "workstation-a"
 	pub := testKey(t)
@@ -120,6 +122,7 @@ func TestWireRoundTripAndNoPlaintextLeak(t *testing.T) {
 }
 
 func TestEncodeResponseCapsManyAddresses(t *testing.T) {
+	t.Parallel()
 	room := "wide-host-7"
 	node := "docker-box"
 	pub := testKey(t)
@@ -169,6 +172,7 @@ func TestEncodeResponseCapsManyAddresses(t *testing.T) {
 }
 
 func TestHubDiscoveryRoomIsolationAndGoodbye(t *testing.T) {
+	t.Parallel()
 	hub := NewHub()
 	roomA := "amber-fox-42"
 	roomB := "quiet-owl-11"
@@ -273,6 +277,7 @@ func (c *countingTransport) WriteTo(p []byte, addr net.Addr) (int, error) {
 }
 
 func TestAdaptiveRateControlAndQueryFloodSuppression(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		hub := NewHub()
 		ct := &countingTransport{Transport: hub.Join()}
@@ -361,6 +366,7 @@ func TestAdaptiveRateControlAndQueryFloodSuppression(t *testing.T) {
 // (224.0.0.251:5353) and skips cleanly if the host environment does not permit
 // loopback multicast.
 func TestLoopbackMulticastRealSocket(t *testing.T) {
+	t.Parallel()
 	lo := loopbackInterface()
 	if lo == nil {
 		t.Skip("no loopback interface with multicast capability found")
@@ -502,74 +508,76 @@ func TestSelectMulticastIfaces(t *testing.T) {
 
 func TestReloadTransports(t *testing.T) {
 	t.Parallel()
-	hub1 := NewHub()
-	hub2 := NewHub()
+	synctest.Test(t, func(t *testing.T) {
+		hub1 := NewHub()
+		hub2 := NewHub()
 
-	room := "reload-room"
-	pub := testKey(t)
+		room := "reload-room"
+		pub := testKey(t)
 
-	adv, err := New(Config{
-		Advertise:       true,
-		Transports:      []Transport{hub1.Join()},
-		InitialInterval: 20 * time.Millisecond,
-		MaxInterval:     100 * time.Millisecond,
-		MinResponseGap:  10 * time.Millisecond,
-		ResponseJitter:  -1,
+		adv, err := New(Config{
+			Advertise:       true,
+			Transports:      []Transport{hub1.Join()},
+			InitialInterval: 20 * time.Millisecond,
+			MaxInterval:     100 * time.Millisecond,
+			MinResponseGap:  10 * time.Millisecond,
+			ResponseJitter:  -1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		adv.SetSelf(Peer{
+			RoomToken: RoomToken(room),
+			PeerTag:   PeerTag(room, "node-a"),
+			HostPub:   pub,
+			Addrs:     []netip.Addr{netip.MustParseAddr("192.168.1.10")},
+			Port:      46100,
+		})
+
+		client2, err := New(Config{
+			Advertise:       false,
+			Transports:      []Transport{hub2.Join()},
+			InitialInterval: 20 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); adv.Run(ctx) }()
+		go func() { defer wg.Done(); client2.Run(ctx) }()
+		defer func() {
+			cancel()
+			wg.Wait()
+		}()
+
+		// Before reload, client2 on hub2 does not see adv on hub1.
+		time.Sleep(40 * time.Millisecond)
+		if peers := client2.Peers(RoomToken(room)); len(peers) != 0 {
+			t.Fatalf("expected 0 peers on hub2 before reload, got %d", len(peers))
+		}
+
+		// Reload adv onto hub2: old reader exits cleanly, new reader starts, and
+		// adv re-announces on hub2 so client2 discovers it promptly.
+		if err := adv.ReloadTransports([]Transport{hub2.Join()}); err != nil {
+			t.Fatalf("ReloadTransports: %v", err)
+		}
+
+		lctx, lcancel := context.WithTimeout(ctx, 2*time.Second)
+		defer lcancel()
+		got, ok := client2.Lookup(lctx, RoomToken(room), PeerTag(room, "node-a"))
+		if !ok {
+			t.Fatal("client2 did not discover adv after ReloadTransports")
+		}
+		if !got.HostPub.Equal(pub) || got.Port != 46100 {
+			t.Fatalf("unexpected peer after reload: port=%d keyMatch=%v", got.Port, got.HostPub.Equal(pub))
+		}
+
+		// Reload() is a safe no-op when custom transports were injected.
+		if err := adv.Reload(); err != nil {
+			t.Fatalf("Reload() on custom-transport service returned error: %v", err)
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	adv.SetSelf(Peer{
-		RoomToken: RoomToken(room),
-		PeerTag:   PeerTag(room, "node-a"),
-		HostPub:   pub,
-		Addrs:     []netip.Addr{netip.MustParseAddr("192.168.1.10")},
-		Port:      46100,
-	})
-
-	client2, err := New(Config{
-		Advertise:       false,
-		Transports:      []Transport{hub2.Join()},
-		InitialInterval: 20 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() { defer wg.Done(); adv.Run(ctx) }()
-	go func() { defer wg.Done(); client2.Run(ctx) }()
-	defer func() {
-		cancel()
-		wg.Wait()
-	}()
-
-	// Before reload, client2 on hub2 does not see adv on hub1.
-	time.Sleep(40 * time.Millisecond)
-	if peers := client2.Peers(RoomToken(room)); len(peers) != 0 {
-		t.Fatalf("expected 0 peers on hub2 before reload, got %d", len(peers))
-	}
-
-	// Reload adv onto hub2: old reader exits cleanly, new reader starts, and
-	// adv re-announces on hub2 so client2 discovers it promptly.
-	if err := adv.ReloadTransports([]Transport{hub2.Join()}); err != nil {
-		t.Fatalf("ReloadTransports: %v", err)
-	}
-
-	lctx, lcancel := context.WithTimeout(ctx, 2*time.Second)
-	defer lcancel()
-	got, ok := client2.Lookup(lctx, RoomToken(room), PeerTag(room, "node-a"))
-	if !ok {
-		t.Fatal("client2 did not discover adv after ReloadTransports")
-	}
-	if !got.HostPub.Equal(pub) || got.Port != 46100 {
-		t.Fatalf("unexpected peer after reload: port=%d keyMatch=%v", got.Port, got.HostPub.Equal(pub))
-	}
-
-	// Reload() is a safe no-op when custom transports were injected.
-	if err := adv.Reload(); err != nil {
-		t.Fatalf("Reload() on custom-transport service returned error: %v", err)
-	}
 }

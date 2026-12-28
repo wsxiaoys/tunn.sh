@@ -127,26 +127,16 @@ func TestExitSimDualStackIPv6BlackholeFailover(t *testing.T) {
 
 	assertEchoConverges := func(phase string) {
 		t.Helper()
-		deadline := time.Now().Add(12 * time.Second)
-		var lastTCP, lastUDP error
-		for {
+		simutil.WaitUntil(t, 12*time.Second, phase+" TCP+UDP echo convergence", func() bool {
 			tctx, tcancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-			lastTCP = sim.echoTCP(tctx, phase+"-tcp")
-			tcancel()
-			if lastTCP == nil {
-				uctx, ucancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-				lastUDP = sim.echoUDP(uctx, phase+"-udp")
-				ucancel()
+			defer tcancel()
+			if err := sim.echoTCP(tctx, phase+"-tcp"); err != nil {
+				return false
 			}
-			if lastTCP == nil && lastUDP == nil {
-				return
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("%s: TCP+UDP echo did not succeed within 12s: tcpErr=%v udpErr=%v status=%q",
-					phase, lastTCP, lastUDP, sim.client.Status())
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
+			uctx, ucancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+			defer ucancel()
+			return sim.echoUDP(uctx, phase+"-udp") == nil
+		})
 	}
 
 	// Phase 1: Blackhole IPv6 mid-session; IPv4 direct or AMP relay must keep TCP+UDP working.

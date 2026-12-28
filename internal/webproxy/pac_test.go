@@ -15,6 +15,7 @@ import (
 )
 
 func TestPACClassificationAndLeakFreeBody(t *testing.T) {
+	t.Parallel()
 	cfg := PACConfig{
 		ProxyAddr: "127.0.0.1:22880",
 	}
@@ -112,6 +113,7 @@ func TestPACClassificationAndLeakFreeBody(t *testing.T) {
 }
 
 func TestHandlerDialNodeIndependentOfWebEnabled(t *testing.T) {
+	t.Parallel()
 	// Start an echo TCP server acting as the remote node's loopback service.
 	nodeLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

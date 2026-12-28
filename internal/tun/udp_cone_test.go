@@ -203,6 +203,7 @@ func TestDirectUDPFullConeUnsolicitedReply(t *testing.T) {
 }
 
 func TestDirectSTUNMixedFakeIPAndRealIP(t *testing.T) {
+	t.Parallel()
 	// Not parallel because it binds 127.0.0.1:3478.
 	stunSrv := startObservedUDPEcho(t, "udp4", "127.0.0.1:3478", "stun:")
 	realSrv := startObservedUDPEcho(t, "udp4", "127.0.0.1:0", "real:")

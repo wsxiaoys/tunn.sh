@@ -11,6 +11,7 @@ import (
 )
 
 func TestNewFixedPort(t *testing.T) {
+	t.Parallel()
 	key := hostKey(t)
 	var freePort int
 	l := testport.RetryBind(t, 8, func() (*Listener, error) {
@@ -39,6 +40,7 @@ func TestNewFixedPort(t *testing.T) {
 }
 
 func TestNewFixedPortOccupiedFails(t *testing.T) {
+	t.Parallel()
 	holder, err := net.ListenPacket("udp", ":0")
 	if err != nil {
 		t.Fatalf("holder udp :0: %v", err)
@@ -66,6 +68,7 @@ func TestNewFixedPortOccupiedFails(t *testing.T) {
 }
 
 func TestNewDefaultPortRandom(t *testing.T) {
+	t.Parallel()
 	l, err := New(Config{
 		HostKey:     hostKey(t),
 		StunPrimary: "off",
@@ -86,6 +89,7 @@ func TestNewDefaultPortRandom(t *testing.T) {
 }
 
 func TestNewInvalidPort(t *testing.T) {
+	t.Parallel()
 	for _, bad := range []int{-1, 65536} {
 		l, err := New(Config{
 			HostKey:     hostKey(t),
@@ -111,6 +115,7 @@ func TestNewInvalidPort(t *testing.T) {
 // non-nil relay-only Listener (Port() == 0, Candidates() == nil) whose resume
 // manager and revocation still operate.
 func TestNewPortZeroBindFailureReturnsRelayOnlyListener(t *testing.T) {
+	t.Parallel()
 	l, err := New(Config{
 		HostKey:     hostKey(t),
 		Port:        0,

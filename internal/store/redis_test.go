@@ -208,6 +208,7 @@ func TestRedisDevices(t *testing.T) {
 
 // Redis down: Lookup and Room report ErrUnavailable, never "not found".
 func TestRedisUnavailable(t *testing.T) {
+	t.Parallel()
 	mr, s := newRedis(t)
 	admin := newKey(t)
 	room, err := s.CreateRoom(admin)

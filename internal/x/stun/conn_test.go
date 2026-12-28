@@ -791,6 +791,7 @@ func TestGatherDualUnresolvableSecondary(t *testing.T) {
 }
 
 func TestResolveV6Cancel(t *testing.T) {
+	t.Parallel()
 	release := make(chan struct{})
 	entered := make(chan struct{}, 2)
 	exited := make(chan struct{}, 2)
@@ -1076,6 +1077,7 @@ func TestTokenBucket(t *testing.T) {
 	})
 }
 
+// Not parallel: calls testing.AllocsPerRun.
 func TestTokenBucketAllowAllocs(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	b := newTokenBucket(defaultServeRate, defaultServeBurst, now)

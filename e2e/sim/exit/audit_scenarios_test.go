@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"tunn.sh/e2e/sim/simutil"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/x/testing/natlab"
 )
@@ -54,13 +55,9 @@ func TestExitSimAMPMidSessionHardBlackhole(t *testing.T) {
 	// Wait up to 10s (>= 3x PeerRelayProbeTimeout 3s + probeDelay 200ms) for
 	// exit.Client to detect the dead AMP-1, mark it degraded, and switch to
 	// healthy AMP-2.
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if sim.client.RemoteIP() == sim.amp2.EP.PublicAddr().Addr() {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+	simutil.WaitUntil(t, 10*time.Second, "failover from blackholed AMP-1 to AMP-2", func() bool {
+		return sim.client.RemoteIP() == sim.amp2.EP.PublicAddr().Addr()
+	})
 
 	elapsed := time.Since(blackholedAt)
 	degraded := sim.getDegradedRelays()
@@ -122,13 +119,9 @@ func TestExitSimAsymmetricDownlinkLoss(t *testing.T) {
 	defer stopPump()
 
 	started := time.Now()
-	deadline := time.Now().Add(6 * time.Second)
-	for time.Now().Before(deadline) {
-		if sim.client.Status() == exit.StatusPeerRelay {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+	simutil.WaitUntil(t, 6*time.Second, "switch to peer-relay under asymmetric downlink loss", func() bool {
+		return sim.client.Status() == exit.StatusPeerRelay
+	})
 
 	hopped, exhausted := sim.getPortHopStats()
 	t.Logf("asymmetric downlink loss after %s: status=%q remoteIP=%v portHopped=%d portHopExhausted=%d",
@@ -186,14 +179,10 @@ func TestExitSimSilent5TupleBlackhole(t *testing.T) {
 	defer stopPump()
 
 	// Wait up to 4s to see if exit_porthop recovers onto a fresh source port.
-	deadline := time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadline) {
+	simutil.WaitUntil(t, 4*time.Second, "exit_porthop recovery on 5-tuple blackhole", func() bool {
 		hopped, exhausted := sim.getPortHopStats()
-		if hopped >= 1 || exhausted >= 1 || sim.client.Status() == exit.StatusIdle {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+		return hopped >= 1 || exhausted >= 1 || sim.client.Status() == exit.StatusIdle
+	})
 
 	elapsed := time.Since(blackholedAt)
 	hopped, exhausted := sim.getPortHopStats()

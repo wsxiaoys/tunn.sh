@@ -534,6 +534,7 @@ func verifyOrUpdateContract[T any](t *testing.T, relPath string, doc contractDoc
 }
 
 func TestLocalAPIGoldenContracts(t *testing.T) {
+	t.Parallel()
 	verifyOrUpdateContract(t, localAPIStatusContractPath, buildLocalAPIStatusContract())
 	verifyOrUpdateContract(t, localAPIExitContractPath, buildLocalAPIExitContract())
 	verifyOrUpdateContract(t, localAPIWebToggleContractPath, buildLocalAPIWebToggleContract())
@@ -587,7 +588,10 @@ func TestForegroundDeviceStatusAndRelayRoundTrip(t *testing.T) {
 		<-doneCh
 	})
 
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		resp, err := http.Get("http://" + addr + "/v1/status")
 		if err != nil {
@@ -617,9 +621,10 @@ func TestForegroundDeviceStatusAndRelayRoundTrip(t *testing.T) {
 			}
 			return
 		}
-		if time.Now().After(deadline) {
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
 			t.Fatal("GET /v1/status never populated room_roles in foreground device mode")
 		}
-		time.Sleep(15 * time.Millisecond)
 	}
 }

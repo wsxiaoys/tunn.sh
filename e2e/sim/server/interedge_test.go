@@ -173,8 +173,7 @@ func (s *edgeSim) startEdgeLocked(e *edgeInstance, sshBindAddr string, reallocat
 
 	var srv *server.Server
 	var err error
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	simutil.WaitUntil(s.t, 5*time.Second, fmt.Sprintf("server.New(%s)", e.name), func() bool {
 		srv, err = server.New(server.Config{
 			RedisURL:    s.redisURL,
 			EdgeAddr:    e.edgeAddr,
@@ -182,33 +181,25 @@ func (s *edgeSim) startEdgeLocked(e *edgeInstance, sshBindAddr string, reallocat
 			Public:      "tunn.sh",
 		})
 		if err == nil {
-			break
+			return true
 		}
 		if reallocateOnCollision && testport.IsAddrInUse(err) {
 			e.edgeAddr = allocLoopbackAddr(s.t)
 		}
-		if time.Now().After(deadline) {
-			s.t.Fatalf("server.New(%s, edgeAddr=%s): %v", e.name, e.edgeAddr, err)
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+		return false
+	})
 
 	var ln net.Listener
-	deadline = time.Now().Add(5 * time.Second)
-	for {
+	simutil.WaitUntil(s.t, 5*time.Second, fmt.Sprintf("net.Listen(%s, %s)", e.name, sshBindAddr), func() bool {
 		ln, err = net.Listen("tcp", sshBindAddr)
 		if err == nil {
-			break
+			return true
 		}
 		if reallocateOnCollision && testport.IsAddrInUse(err) {
 			sshBindAddr = allocLoopbackAddr(s.t)
 		}
-		if time.Now().After(deadline) {
-			_ = srv.Close()
-			s.t.Fatalf("net.Listen(%s, %s): %v", e.name, sshBindAddr, err)
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+		return false
+	})
 
 	go func() { _ = srv.SSH.Serve(ln) }()
 	return srv, ln, ln.Addr().String()

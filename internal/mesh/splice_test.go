@@ -560,6 +560,7 @@ func connectPunchNode(t *testing.T, m *Mesh, key, edgeID string) *fakeNode {
 // strictly below 1.6×RTT, so writing the payload after ReadResult — the old,
 // two-RTT shape — fails this test deterministically.
 func TestOpenWithPayloadSavesSpliceRoundTrip(t *testing.T) {
+	t.Parallel()
 	const delay = 100 * time.Millisecond
 	const rtt = 2 * delay
 
@@ -1087,6 +1088,7 @@ func TestStreamRelayAllowedWithStreamPunchOnly(t *testing.T) {
 // yamux session: concurrent cross-edge streams stay alive and subsequent opens
 // reuse the same pooled session.
 func TestSpliceTimeoutDoesNotKillSharedSession(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
 	key1, key2 := newKey(t), newKey(t)

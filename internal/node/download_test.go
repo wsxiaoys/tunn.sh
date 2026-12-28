@@ -379,6 +379,7 @@ func TestHandshakeHelloCarriesClientBuild(t *testing.T) {
 // it compares "" to "" and a hardcoded-empty Version would still pass. This is
 // deliberately NOT parallel — it stamps the buildinfo package vars and restores
 // them (sequential tests finish before any parallel test resumes).
+// Not parallel: mutates package-global buildinfo.Version/Commit.
 func TestClientBuildFields(t *testing.T) {
 	prevVersion, prevRevision := buildinfo.Version, buildinfo.Revision
 	t.Cleanup(func() { buildinfo.Version, buildinfo.Revision = prevVersion, prevRevision })

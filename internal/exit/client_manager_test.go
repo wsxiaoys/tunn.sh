@@ -49,6 +49,7 @@ func (f *fakeExitSession) Close() error {
 }
 
 func TestClientLifecycleConnectReapAndLazyRedial(t *testing.T) {
+	t.Parallel()
 	var (
 		mu       sync.Mutex
 		now      = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -136,6 +137,7 @@ func TestClientLifecycleConnectReapAndLazyRedial(t *testing.T) {
 }
 
 func TestClientLifecycleNodeSwapClearAndUDPBlocked(t *testing.T) {
+	t.Parallel()
 	var (
 		mu       sync.Mutex
 		sessions = make(map[string]*fakeExitSession)
@@ -200,6 +202,7 @@ func TestClientLifecycleNodeSwapClearAndUDPBlocked(t *testing.T) {
 }
 
 func TestClientLifecycleConcurrentSelectAndTraffic(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		c := NewClient(ClientConfig{
 			IdleTimeout:  100 * time.Millisecond,
@@ -244,6 +247,7 @@ func TestClientLifecycleConcurrentSelectAndTraffic(t *testing.T) {
 }
 
 func TestClientEvictsDeadSessionOnTransportError(t *testing.T) {
+	t.Parallel()
 	transportErr := errors.New("quic: connection closed")
 
 	var (
@@ -364,6 +368,7 @@ func (f *fakeRemoteIPSession) setRemoteIP(ip netip.Addr) {
 }
 
 func TestClientRemoteIPLifecycle(t *testing.T) {
+	t.Parallel()
 	var (
 		mu      sync.Mutex
 		now     = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -485,6 +490,7 @@ func TestClientRemoteIPLifecycle(t *testing.T) {
 }
 
 func TestClientResetDropsSessionAndLazilyRedials(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var dialCount int
 	var sessions []*fakeExitSession
@@ -575,6 +581,7 @@ func (b *syncBuffer) String() string {
 }
 
 func TestClientLifecycleDebugLogs(t *testing.T) {
+	t.Parallel()
 	var (
 		mu       sync.Mutex
 		now      = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -690,6 +697,7 @@ func TestClientLifecycleDebugLogs(t *testing.T) {
 }
 
 func TestClientHighRTTDirectWANHotSwapsToPeerRelayWithGracefulDrain(t *testing.T) {
+	t.Parallel()
 	directSess := &fakeExitSession{node: "direct-wan"}
 	relaySess := &fakeExitSession{node: "peer-relay"}
 
@@ -782,6 +790,7 @@ func TestClientHighRTTDirectWANHotSwapsToPeerRelayWithGracefulDrain(t *testing.T
 }
 
 func TestClientLowRTTDirectWANDoesNotProbePeerRelay(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		var probeCalls atomic.Int32
 		directSess := &fakeExitSession{node: "direct-wan"}
@@ -825,6 +834,7 @@ func TestClientLowRTTDirectWANDoesNotProbePeerRelay(t *testing.T) {
 }
 
 func TestClientPeerRelayProbeRejectedWhenInsufficientMarginOrLossy(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name          string
 		directRTT     time.Duration
@@ -900,6 +910,7 @@ func TestClientPeerRelayProbeRejectedWhenInsufficientMarginOrLossy(t *testing.T)
 }
 
 func TestClientPeerRelayUpgradesToFasterDirectAndDoesNotOscillate(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		relaySess := &fakeExitSession{node: "peer-relay"}
 		directSess := &fakeExitSession{node: "direct-wan"}
@@ -972,6 +983,7 @@ func TestClientPeerRelayUpgradesToFasterDirectAndDoesNotOscillate(t *testing.T) 
 }
 
 func TestClientLifecycleCancelsInFlightPeerRelayProbe(t *testing.T) {
+	t.Parallel()
 	actions := []struct {
 		name string
 		act  func(t *testing.T, c *Client)
@@ -1062,6 +1074,7 @@ type statusEvent struct {
 }
 
 func TestClientOnStatusChangeTransitions(t *testing.T) {
+	t.Parallel()
 	var (
 		mu     sync.Mutex
 		events []statusEvent
@@ -1185,6 +1198,7 @@ func TestClientOnStatusChangeTransitions(t *testing.T) {
 }
 
 func TestClientOnStatusChangeNoFireOnReapCloseOrStale(t *testing.T) {
+	t.Parallel()
 	var (
 		mu     sync.Mutex
 		now    = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -1285,6 +1299,7 @@ func TestClientOnStatusChangeNoFireOnReapCloseOrStale(t *testing.T) {
 }
 
 func TestClientOnStatusChangeReentrantAndConcurrent(t *testing.T) {
+	t.Parallel()
 	var (
 		c        *Client
 		mu       sync.Mutex
@@ -1344,6 +1359,7 @@ func TestClientOnStatusChangeReentrantAndConcurrent(t *testing.T) {
 }
 
 func TestClientOnStatusChangePanicResetsNotifyRunning(t *testing.T) {
+	t.Parallel()
 	var (
 		mu       sync.Mutex
 		panicked bool
@@ -1428,6 +1444,7 @@ func (f *fakeStatsExitSession) signalClosed() {
 }
 
 func TestClientDirectWANLowInitialRTTClimbsAndTriggersPeerRelayProbe(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		directSess := newFakeStatsExitSession("direct-wan", SessionStats{
 			SmoothedRTT: 40 * time.Millisecond,
@@ -1486,6 +1503,7 @@ func TestClientDirectWANLowInitialRTTClimbsAndTriggersPeerRelayProbe(t *testing.
 }
 
 func TestClientDirectWANSoftLossTriggersPeerRelayProbe(t *testing.T) {
+	t.Parallel()
 	// Starts at 80ms (< 100ms), then experiences 5% soft loss (>= 3%).
 	// Soft-loss penalty adds +50ms to direct-wan (effectiveCost = 80 - 45 + 50 = 85ms),
 	// so an 80ms clean peer-relay (effectiveCost = 40ms, gain = 45ms >= 25ms & >= 20% of 80ms) wins!
@@ -1538,6 +1556,7 @@ func TestClientDirectWANSoftLossTriggersPeerRelayProbe(t *testing.T) {
 }
 
 func TestClientProactiveEvictionOnClosedChannel(t *testing.T) {
+	t.Parallel()
 	firstSess := newFakeStatsExitSession("first", SessionStats{SmoothedRTT: 20 * time.Millisecond})
 	secondSess := newFakeStatsExitSession("second", SessionStats{SmoothedRTT: 25 * time.Millisecond})
 
@@ -1582,6 +1601,7 @@ func TestClientProactiveEvictionOnClosedChannel(t *testing.T) {
 }
 
 func TestClientPeerRelayDegradationMarksExcludedAndSwitchesLaterally(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		relay1 := newFakeStatsExitSession("amp-1", SessionStats{
 			SmoothedRTT: 60 * time.Millisecond,
@@ -1671,6 +1691,7 @@ func TestClientPeerRelayDegradationMarksExcludedAndSwitchesLaterally(t *testing.
 }
 
 func TestClientMinDwellBlocksImmediateSecondSwitchAndResetCallsOnReset(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		directSess := &fakeExitSession{node: "direct-wan"}
 		relay1 := &fakeExitSession{node: "amp-1"}
@@ -1744,6 +1765,7 @@ func TestClientMinDwellBlocksImmediateSecondSwitchAndResetCallsOnReset(t *testin
 }
 
 func TestClientHealthyPeerRelayLateralSwitchExcludesActiveRelay(t *testing.T) {
+	t.Parallel()
 	relay1 := &fakeExitSession{node: "amp-slow"}
 	relay2 := &fakeExitSession{node: "amp-fast"}
 
@@ -1796,6 +1818,7 @@ func TestClientHealthyPeerRelayLateralSwitchExcludesActiveRelay(t *testing.T) {
 }
 
 func TestEvictActiveSessionDoesNotStealRetiringRefcount(t *testing.T) {
+	t.Parallel()
 	oldSess := &fakeExitSession{node: "old"}
 	newSess := &fakeExitSession{node: "new"}
 
@@ -1847,6 +1870,7 @@ func TestEvictActiveSessionDoesNotStealRetiringRefcount(t *testing.T) {
 }
 
 func TestClientPeerRelayPersistentDegradationRespectsBackoff(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		relay1 := newFakeStatsExitSession("amp-1", SessionStats{
 			SmoothedRTT: 60 * time.Millisecond,
@@ -1916,6 +1940,7 @@ func TestClientPeerRelayPersistentDegradationRespectsBackoff(t *testing.T) {
 }
 
 func TestClientPeerRelaySilentBlackholeFailsOverToHealthyAMP(t *testing.T) {
+	t.Parallel()
 	// AMP-1 has established traffic (PacketsReceived > 0), then goes 100% blackhole:
 	// PacketsSent advances while PacketsReceived and PacketsLost stay frozen and
 	// SmoothedRTT stays stale at 50ms (same RTT as healthy AMP-2).
@@ -2012,6 +2037,7 @@ func TestClientPeerRelaySilentBlackholeFailsOverToHealthyAMP(t *testing.T) {
 }
 
 func TestClientPeerRelayUnexpectedClosedMarksRelayDegraded(t *testing.T) {
+	t.Parallel()
 	relay1 := newFakeStatsExitSession("amp-1", SessionStats{
 		SmoothedRTT:     40 * time.Millisecond,
 		PacketsSent:     50,
@@ -2097,6 +2123,7 @@ func TestClientPeerRelayUnexpectedClosedMarksRelayDegraded(t *testing.T) {
 }
 
 func TestSessionStatsTrackerSilentBlackholeNoFalsePositive(t *testing.T) {
+	t.Parallel()
 	t.Run("sub_rtt_burst_on_liveSnapshot_does_not_poison_loss", func(t *testing.T) {
 		sess := newFakeStatsExitSession("direct-wan", SessionStats{
 			SmoothedRTT:     150 * time.Millisecond,
@@ -2189,6 +2216,7 @@ func TestSessionStatsTrackerSilentBlackholeNoFalsePositive(t *testing.T) {
 }
 
 func TestClientPeerRelayDegradedCallbackFiresOnceWhileEmergencyInFlight(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		relay1 := newFakeStatsExitSession("amp-1", SessionStats{
 			SmoothedRTT:     40 * time.Millisecond,
@@ -2275,6 +2303,7 @@ func TestClientPeerRelayDegradedCallbackFiresOnceWhileEmergencyInFlight(t *testi
 }
 
 func TestClientCloseWaitsForInFlightProbeGoroutines(t *testing.T) {
+	t.Parallel()
 	sess := newFakeStatsExitSession("direct-wan", SessionStats{
 		SmoothedRTT:     250 * time.Millisecond,
 		PacketsSent:     10,
@@ -2345,6 +2374,7 @@ func TestClientCloseWaitsForInFlightProbeGoroutines(t *testing.T) {
 }
 
 func TestClientResetCancelsInFlightRedialAndUnblocksWaiters(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		initialSess := &fakeExitSession{node: "initial"}
 		staleSess := &fakeExitSession{node: "stale"}
@@ -2474,6 +2504,7 @@ func TestClientResetCancelsInFlightRedialAndUnblocksWaiters(t *testing.T) {
 }
 
 func TestClientClearAndCloseCancelInFlightRedialAndWakeWaiters(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		action  func(*Client)
@@ -2556,6 +2587,7 @@ func TestClientClearAndCloseCancelInFlightRedialAndWakeWaiters(t *testing.T) {
 }
 
 func TestClientLazyRedialSurvivesShortCallerTimeout(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		var (
 			dials          atomic.Int32
@@ -2636,6 +2668,7 @@ func TestClientLazyRedialSurvivesShortCallerTimeout(t *testing.T) {
 }
 
 func TestClientLazyRedialWaitersShareFailureWithoutStampede(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		var (
 			dials         atomic.Int32
@@ -2696,6 +2729,7 @@ func TestClientLazyRedialWaitersShareFailureWithoutStampede(t *testing.T) {
 }
 
 func TestClientSwapSessionForceClosesOldOnSilentBlackhole(t *testing.T) {
+	t.Parallel()
 	oldSess := &fakeExitSession{node: "exit-a"}
 	newSess := &fakeExitSession{node: "exit-a"}
 	c := NewClient(ClientConfig{
@@ -2736,6 +2770,7 @@ func TestClientSwapSessionForceClosesOldOnSilentBlackhole(t *testing.T) {
 }
 
 func TestDegradedRelayTrackerCaseInsensitiveAndCleanRelayNames(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	tracker := NewDegradedRelayTracker(3 * time.Minute)
 	tracker.SetNow(func() time.Time { return now })
@@ -2799,6 +2834,7 @@ func TestDegradedRelayTrackerCaseInsensitiveAndCleanRelayNames(t *testing.T) {
 }
 
 func TestClientSharedDegradedRelayLedgerSynchronizedClearing(t *testing.T) {
+	t.Parallel()
 	tracker := NewDegradedRelayTracker(3 * time.Minute)
 
 	var (
@@ -3341,12 +3377,9 @@ func TestClientDirectWANEmergencyProbeOnDegradedTriggerBypassesBackoff(t *testin
 	stopFeed := make(chan struct{})
 	defer close(stopFeed)
 	go func() {
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
 		for i := uint64(1); ; i++ {
-			select {
-			case <-stopFeed:
-				return
-			default:
-			}
 			statsMu.Lock()
 			curStat = SessionStats{
 				SmoothedRTT:     350 * time.Millisecond,
@@ -3357,7 +3390,11 @@ func TestClientDirectWANEmergencyProbeOnDegradedTriggerBypassesBackoff(t *testin
 				PacketsReceived: 20 + i*10,
 			}
 			statsMu.Unlock()
-			time.Sleep(15 * time.Millisecond)
+			select {
+			case <-stopFeed:
+				return
+			case <-ticker.C:
+			}
 		}
 	}()
 

@@ -1589,6 +1589,7 @@ func TestNatlabRapidFlapBlackholeStorm(t *testing.T) {
 	for cycle := 1; cycle <= 3; cycle++ {
 		nodeEP.Blackhole(true)
 		probeCh <- struct{}{}
+		// Intentional blackhole duration (< ActiveMigrateTimeout) before healing.
 		time.Sleep(150 * time.Millisecond)
 		nodeEP.Blackhole(false)
 		sendAndWait(fmt.Sprintf("flap-%d\n", cycle))
@@ -2511,6 +2512,7 @@ func (h *degradeHarness) assertLosslessSingleSession() {
 }
 
 func TestNatlabDirectSoftDegradeDowngradesToRelay(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		h := newDegradeHarness(t, degradeOpts{
 			seed:            57,
@@ -2564,6 +2566,7 @@ func TestNatlabDirectSoftDegradeDowngradesToRelay(t *testing.T) {
 }
 
 func TestNatlabDirectSoftDegradeDowngradesToPeerRelay(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		h := newDegradeHarness(t, degradeOpts{
 			seed:            58,
@@ -2596,6 +2599,7 @@ func TestNatlabDirectSoftDegradeDowngradesToPeerRelay(t *testing.T) {
 }
 
 func TestNatlabDirectMarginalDegradationAndAntiOscillation(t *testing.T) {
+	t.Parallel()
 	t.Run("marginal-impairment-stays-direct", func(t *testing.T) {
 		synctest.Test(t, testNatlabMarginalImpairmentStaysDirect)
 	})
@@ -2667,6 +2671,7 @@ func testNatlabSlowRelayRejectedNoDowngrade(t *testing.T) {
 }
 
 func TestNatlabDegradePortHopStaysDirectOnFreshPort(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		h := newDegradeHarness(t, degradeOpts{
 			seed:               62,
@@ -2719,6 +2724,7 @@ func TestNatlabDegradePortHopStaysDirectOnFreshPort(t *testing.T) {
 }
 
 func TestNatlabDegradePortHopFallsBackToRelayWhenFreshPortThrottled(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		h := newDegradeHarness(t, degradeOpts{
 			seed:               63,
@@ -2971,6 +2977,7 @@ func TestSymmetricCallerPortStrideDirectWAN(t *testing.T) {
 // resume OPEN pipelining, the first echo completes in ~1 RTT (100ms), not 2 RTT
 // (200ms).
 func TestNatlabQUIC0RTTFirstEchoSingleRTT(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		const oneWay = 50 * time.Millisecond
 		imp := natlab.Impairment{Latency: oneWay}
@@ -3122,6 +3129,7 @@ func TestNatlabQUIC0RTTFirstEchoSingleRTT(t *testing.T) {
 // network change / wake), recovery onto a fresh transport completes well before
 // ProbeTimeout (2s) expires.
 func TestNatlabProbeNowHedgedDialBeatsProbeTimeout(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		h := newDirectFallbackHarness(t, directFallbackOpts{
 			seed:                 72,
@@ -3181,6 +3189,7 @@ func TestNatlabProbeNowHedgedDialBeatsProbeTimeout(t *testing.T) {
 // returns before hedging triggers, the live direct transport is NOT killed or
 // rebound, and traffic continues on direct-wan.
 func TestNatlabProbeNowHealthyHighRTTDirectNotKilled(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		h := newDirectFallbackHarness(t, directFallbackOpts{
 			seed:                 73,

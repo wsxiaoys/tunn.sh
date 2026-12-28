@@ -121,6 +121,7 @@ func TestReleaseReuses(t *testing.T) {
 }
 
 func TestBlockOutsideEphemeralRange(t *testing.T) {
+	t.Parallel()
 	low, high, err := ephemeralRange()
 	if err != nil {
 		t.Skipf("no readable ephemeral range on this host (%v): the block keeps its default", err)
@@ -184,6 +185,7 @@ func TestBlocksProcessDisjoint(t *testing.T) {
 }
 
 func TestIsAddrInUse(t *testing.T) {
+	t.Parallel()
 	if IsAddrInUse(nil) {
 		t.Fatal("IsAddrInUse(nil) = true")
 	}

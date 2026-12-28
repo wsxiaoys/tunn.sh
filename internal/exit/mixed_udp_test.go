@@ -169,6 +169,7 @@ func buildSOCKS5UDPPacket(t *testing.T, target TargetAddr, payload []byte) []byt
 }
 
 func TestParseTunnHostStrictSingleLabel(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		host     string
 		wantNode string
@@ -193,6 +194,7 @@ func TestParseTunnHostStrictSingleLabel(t *testing.T) {
 }
 
 func TestMixedProxyDialTunnRoutingIndependentOfExit(t *testing.T) {
+	t.Parallel()
 	// No exit node selected on client: public hosts fail, *.tunn succeeds via DialTunn.
 	c := NewClient(ClientConfig{})
 	defer c.Close()
@@ -345,6 +347,7 @@ func (f *fakeDirectUDPConn) SetReadDeadline(time.Time) error  { return nil }
 func (f *fakeDirectUDPConn) SetWriteDeadline(time.Time) error { return nil }
 
 func TestMixedProxySOCKS5UDPAssociateRoundTripAndCleanup(t *testing.T) {
+	t.Parallel()
 	var (
 		nextID   atomic.Uint32
 		mu       sync.Mutex
@@ -548,6 +551,7 @@ func TestMixedProxySOCKS5UDPAssociateRoundTripAndCleanup(t *testing.T) {
 }
 
 func TestMixedProxySOCKS5UDPAssociateRejections(t *testing.T) {
+	t.Parallel()
 	// 1. No exit node selected -> rejected cleanly.
 	noExitClient := NewClient(ClientConfig{})
 	defer noExitClient.Close()
@@ -601,6 +605,7 @@ func TestMixedProxySOCKS5UDPAssociateRejections(t *testing.T) {
 }
 
 func TestMixedProxySOCKS5UDPAssociateIdleCleanup(t *testing.T) {
+	t.Parallel()
 	closedCh := make(chan uint16, 1)
 	fakeSess := &fakeExitSession{
 		node: "exit-idle",
@@ -656,6 +661,7 @@ func TestMixedProxySOCKS5UDPAssociateIdleCleanup(t *testing.T) {
 }
 
 func TestMixedProxySOCKS5UDPAssociateUpstreamSessionClose(t *testing.T) {
+	t.Parallel()
 	u := newFakeExitUDPSession(9, nil)
 	fakeSess := &fakeExitSession{
 		node: "exit-drop",
@@ -738,6 +744,7 @@ func TestListenLoopbackTCPAndUDPRetriesEphemeralUDPBindFailures(t *testing.T) {
 }
 
 func TestMixedProxySOCKS5UDPAssociateDirectRouting(t *testing.T) {
+	t.Parallel()
 	exitRemoteIP := netip.MustParseAddr("93.184.216.34")
 	ampRelayIP := netip.MustParseAddr("203.0.113.77")
 	relayDomainIP := netip.MustParseAddr("198.51.100.20")
@@ -906,6 +913,7 @@ func TestMixedProxySOCKS5UDPAssociateDirectRouting(t *testing.T) {
 }
 
 func TestMixedProxySOCKS5UDPAssociateDirectRecvSurvivesTransientError(t *testing.T) {
+	t.Parallel()
 	ampRelayIP := netip.MustParseAddr("203.0.113.88")
 	u1 := newFakeExitUDPSession(1, nil)
 	fakeSess := &fakeExitSession{
@@ -997,6 +1005,7 @@ func TestMixedProxySOCKS5UDPAssociateDirectRecvSurvivesTransientError(t *testing
 }
 
 func TestMixedProxySOCKS5UDPAssociateSTUNPortDirect(t *testing.T) {
+	t.Parallel()
 	tunnIP := netip.MustParseAddr("198.51.100.42")
 	u1 := newFakeExitUDPSession(1, nil)
 	fakeSess := &fakeExitSession{

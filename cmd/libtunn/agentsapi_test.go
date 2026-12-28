@@ -11,6 +11,7 @@ import (
 )
 
 func TestOpenRoomAgentsBlobGoldenVectors(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile("../../testdata/envelopes/vectors.json")
 	if err != nil {
 		t.Fatalf("read vectors.json: %v", err)
@@ -98,6 +99,7 @@ func TestOpenRoomAgentsBlobGoldenVectors(t *testing.T) {
 }
 
 func TestOpenRoomAgentsBlobEdgeCases(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		blobJSON string

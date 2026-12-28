@@ -406,22 +406,11 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 	}
 
 	// Global invariant 1: converges to working TCP + UDP exit session within bounded time.
-	deadline := time.Now().Add(10 * time.Second)
-	var lastTCPErr, lastUDPErr error
-	for {
+	simutil.WaitUntil(t, 10*time.Second, "TCP+UDP convergence after chaos restore", func() bool {
 		cctx, ccancel := context.WithTimeout(ctx, 2*time.Second)
-		lastTCPErr = sim.echoTCP(cctx, "chaos-final-tcp")
-		lastUDPErr = sim.echoUDP(cctx, "chaos-final-udp")
-		ccancel()
-		if lastTCPErr == nil && lastUDPErr == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			failf("failed to converge to working TCP+UDP after restore: tcpErr=%v udpErr=%v status=%q",
-				lastTCPErr, lastUDPErr, sim.client.Status())
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+		defer ccancel()
+		return sim.echoTCP(cctx, "chaos-final-tcp") == nil && sim.echoUDP(cctx, "chaos-final-udp") == nil
+	})
 
 	// Global invariant 2: direct exit RemoteIP never reported via OnBypassIP.
 	checkBypassInvariant("final")
@@ -432,15 +421,7 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 	}
 	// Allow 2s headroom above sim_test's 5s UDPIdleTimeout so orphaned pre-roam
 	// QUIC connections whose CONNECTION_CLOSE was dropped by Rebind still reap.
-	reapDeadline := time.Now().Add(7 * time.Second)
-	for {
-		a, b := sim.exitA.Srv.ActiveUDPSessions(), sim.exitB.Srv.ActiveUDPSessions()
-		if a == 0 && b == 0 {
-			break
-		}
-		if time.Now().After(reapDeadline) {
-			failf("ActiveUDPSessions() did not reach 0 after client.Close: exitA=%d exitB=%d", a, b)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	simutil.WaitUntil(t, 7*time.Second, "ActiveUDPSessions() == 0 after client.Close", func() bool {
+		return sim.exitA.Srv.ActiveUDPSessions() == 0 && sim.exitB.Srv.ActiveUDPSessions() == 0
+	})
 }

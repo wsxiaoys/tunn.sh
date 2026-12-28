@@ -28,6 +28,7 @@ import (
 )
 
 func TestDegradedIPTracker(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	tracker := NewDegradedIPTracker(3 * time.Minute)
 	tracker.SetNow(func() time.Time { return now })
@@ -314,6 +315,7 @@ func startFakeExitGeneveServer(t *testing.T, vni uint32, targetPriv ed25519.Priv
 }
 
 func TestDialerDialExitPeerRelay(t *testing.T) {
+	t.Parallel()
 	callerSigner, _ := testSignerAndHostKey(t)
 	_, targetPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -517,6 +519,7 @@ func startFakeDirectExitServer(t *testing.T, targetPriv ed25519.PrivateKey, want
 }
 
 func TestDialerDirectExitDoesNotPinBypassIP(t *testing.T) {
+	t.Parallel()
 	callerSigner, _ := testSignerAndHostKey(t)
 	_, targetPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -592,6 +595,7 @@ func TestDialerDirectExitDoesNotPinBypassIP(t *testing.T) {
 }
 
 func TestDialExitClearsDegradedTargetAndRetriesOnAutoFailure(t *testing.T) {
+	t.Parallel()
 	tracker := NewDegradedIPTracker(3 * time.Minute)
 	ipA := netip.MustParseAddr("198.51.100.1")
 	ipB := netip.MustParseAddr("198.51.100.2")
@@ -716,6 +720,7 @@ func TestDialExitClearsDegradedTargetAndRetriesOnAutoFailure(t *testing.T) {
 }
 
 func TestDialerAndExitClientShareSingleDegradedRelayLedger(t *testing.T) {
+	t.Parallel()
 	shared := NewDegradedRelayTracker(3 * time.Minute)
 	d := NewDialer(DialerConfig{
 		DegradedRelays: shared,

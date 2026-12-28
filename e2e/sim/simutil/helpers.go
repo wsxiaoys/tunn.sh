@@ -38,18 +38,28 @@ func (b *SyncBuffer) String() string {
 	return b.buf.String()
 }
 
-// WaitUntil polls cond every 15ms until it returns true or timeout elapses.
+// WaitUntil polls cond every 5ms until it returns true or timeout elapses.
 func WaitUntil(t testing.TB, timeout time.Duration, desc string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
+	if cond() {
+		return
+	}
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
 	for {
-		if cond() {
+		select {
+		case <-ticker.C:
+			if cond() {
+				return
+			}
+		case <-deadline.C:
+			if !cond() {
+				t.Fatalf("timed out after %s waiting for %s", timeout, desc)
+			}
 			return
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out after %s waiting for %s", timeout, desc)
-		}
-		time.Sleep(15 * time.Millisecond)
 	}
 }
 

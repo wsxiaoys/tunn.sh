@@ -11,6 +11,7 @@ import (
 )
 
 func TestNormalizeDialTarget(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		in   string
 		want string
@@ -30,6 +31,7 @@ func TestNormalizeDialTarget(t *testing.T) {
 }
 
 func TestDialSessionTrackerLifecycle(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	pid := os.Getpid()
 
@@ -70,6 +72,7 @@ func TestDialSessionTrackerLifecycle(t *testing.T) {
 }
 
 func TestReadLiveDialSessionsPrunesDeadAndSorts(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	dir := filepath.Join(stateDir, dialSessionsDirName)
 	if err := os.MkdirAll(dir, 0o700); err != nil {

@@ -257,6 +257,7 @@ func buildTunFFIContract(t *testing.T) tunFFIContractDoc {
 }
 
 func TestTunFFIContractGolden(t *testing.T) {
+	t.Parallel()
 	doc := buildTunFFIContract(t)
 	got, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {

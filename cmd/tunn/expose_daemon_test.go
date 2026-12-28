@@ -72,16 +72,12 @@ func TestExposeOnlyDaemonDoesNotForceEnableNode(t *testing.T) {
 
 	dc := newDaemonClient(sockPath)
 	// Wait until the persisted expose rule reaches connected.
-	deadline := time.Now().Add(3 * time.Second)
 	var list exposeListResp
-	for time.Now().Before(deadline) {
+	waitForCond(t, 3*time.Second, "persisted expose rule connected", func() bool {
 		var err error
 		list, err = dc.exposeList(context.Background())
-		if err == nil && len(list.Rules) == 1 && list.Rules[0].State == exposeStateConnected {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+		return err == nil && len(list.Rules) == 1 && list.Rules[0].State == exposeStateConnected
+	})
 	if len(list.Rules) != 1 || list.Rules[0].State != exposeStateConnected {
 		t.Fatalf("GET /v1/expose = %+v, want 1 connected rule", list)
 	}
@@ -188,13 +184,10 @@ func TestDisconnectAndDownKeepDaemonRunningForExpose(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 
 	dc := newDaemonClient(sockPath)
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if l, err := dc.exposeList(context.Background()); err == nil && len(l.Rules) == 1 && l.Rules[0].State == exposeStateConnected {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+	waitForCond(t, 3*time.Second, "expose rule api connected", func() bool {
+		l, err := dc.exposeList(context.Background())
+		return err == nil && len(l.Rules) == 1 && l.Rules[0].State == exposeStateConnected
+	})
 
 	// 0. Daemon control socket rejects empty name on add/remove, and CLI rejects missing --name.
 	if _, err := dc.exposeAdd(context.Background(), exposeAddReq{Name: "", Target: "3000"}); err == nil {
@@ -357,13 +350,10 @@ func TestExposeRmAllKeepsDaemonAliveWhenNodeRunning(t *testing.T) {
 	)
 
 	dc := newDaemonClient(sockPath)
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if l, err := dc.exposeList(context.Background()); err == nil && len(l.Rules) == 2 {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+	waitForCond(t, 3*time.Second, "2 expose rules registered", func() bool {
+		l, err := dc.exposeList(context.Background())
+		return err == nil && len(l.Rules) == 2
+	})
 
 	var out, errb strings.Builder
 	if code := run([]string{"expose", "rm", "--all"}, &out, &errb); code != 0 {

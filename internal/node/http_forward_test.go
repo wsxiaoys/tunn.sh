@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -582,7 +583,7 @@ func TestForwardHTTPFragmentedMethodPeek(t *testing.T) {
 		if _, err := conn.Write([]byte{b}); err != nil {
 			t.Fatalf("write byte %q: %v", b, err)
 		}
-		time.Sleep(5 * time.Millisecond)
+		runtime.Gosched()
 	}
 	rest := "/frag HTTP/1.1\r\nHost: workstation-a.tunn:8765\r\nX-Tunn-Foo: spoof\r\nConnection: close\r\n\r\n"
 	if _, err := io.WriteString(conn, rest); err != nil {
@@ -666,7 +667,7 @@ func TestForwardNonHTTPL4Passthrough(t *testing.T) {
 				if _, err := ch.Write(chunk); err != nil {
 					t.Fatalf("write chunk: %v", err)
 				}
-				time.Sleep(5 * time.Millisecond)
+				runtime.Gosched()
 			}
 			_ = ch.CloseWrite()
 

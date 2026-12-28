@@ -878,6 +878,7 @@ func buildEnvelopeVectors(t *testing.T) envelopeVectors {
 }
 
 func TestEnvelopeGoldenVectors(t *testing.T) {
+	t.Parallel()
 	built := buildEnvelopeVectors(t)
 	gotJSON, err := json.MarshalIndent(built, "", "  ")
 	if err != nil {

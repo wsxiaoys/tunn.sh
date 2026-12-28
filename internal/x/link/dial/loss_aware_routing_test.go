@@ -465,13 +465,17 @@ func dialWithMultiPacketLoss(t *testing.T, ctx context.Context, addr net.Addr, t
 		}
 	}
 	_ = ust.Close()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
 	for qconn.ConnectionStats().PacketsLost < minHandshakeLossDegraded {
-		if time.Now().After(deadline) {
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
 			_ = qconn.CloseWithError(0, "")
 			return nil, errors.New("timed out waiting for multi-packet QUIC loss")
 		}
-		time.Sleep(time.Millisecond)
 	}
 	return qconn, nil
 }
@@ -757,14 +761,20 @@ func TestCarryoverSwapRejectsLossyDirectWAN(t *testing.T) {
 					// Wait for the peer's ACK of P4..P6 to be processed so
 					// detectLostPackets increments PacketsLost before PING/PONG
 					// completes and accept(probeRTT) runs.
-					deadline := time.Now().Add(2 * time.Second)
+					deadline := time.NewTimer(2 * time.Second)
+					ticker := time.NewTicker(time.Millisecond)
 					for qconn.ConnectionStats().PacketsLost == 0 {
-						if time.Now().After(deadline) {
+						select {
+						case <-ticker.C:
+						case <-deadline.C:
+							ticker.Stop()
+							deadline.Stop()
 							injErr = errors.New("timed out waiting for PacketsLost > 0 after ACK(P4..P6)")
 							return
 						}
-						time.Sleep(time.Millisecond)
 					}
+					ticker.Stop()
+					deadline.Stop()
 				})
 			},
 		}
@@ -773,20 +783,27 @@ func TestCarryoverSwapRejectsLossyDirectWAN(t *testing.T) {
 		// Wait for post-handshake QUIC control frames (HANDSHAKE_DONE / tickets /
 		// delayed ACKs) to settle so they cannot consume the 3-packet drop budget
 		// once probeRTT arms dropReattach.
-		idleDeadline := time.Now().Add(2 * time.Second)
+		idleDeadline := time.NewTimer(2 * time.Second)
+		idleTicker := time.NewTicker(10 * time.Millisecond)
 		lastSeq := dpc.seq.Load()
 		idleSince := time.Now()
-		for time.Now().Before(idleDeadline) {
-			time.Sleep(10 * time.Millisecond)
-			if cur := dpc.seq.Load(); cur != lastSeq {
-				lastSeq = cur
-				idleSince = time.Now()
-				continue
-			}
-			if time.Since(idleSince) >= 50*time.Millisecond {
-				break
+		for settled := false; !settled; {
+			select {
+			case <-idleTicker.C:
+				if cur := dpc.seq.Load(); cur != lastSeq {
+					lastSeq = cur
+					idleSince = time.Now()
+					continue
+				}
+				if time.Since(idleSince) >= 50*time.Millisecond {
+					settled = true
+				}
+			case <-idleDeadline.C:
+				settled = true
 			}
 		}
+		idleTicker.Stop()
+		idleDeadline.Stop()
 
 		var (
 			acceptCalled   bool

@@ -26,6 +26,7 @@ func (stubExitSession) OpenUDPSession() (exit.ExitUDPSession, error) {
 
 func (stubExitSession) Close() error { return nil }
 
+// Not parallel: shares process-global libtunnClient/socksProxies singletons.
 func TestSocksSetExit(t *testing.T) {
 	t.Cleanup(resetLibtunnClient)
 
@@ -55,6 +56,7 @@ func TestSocksSetExit(t *testing.T) {
 	}
 }
 
+// Not parallel: shares process-global libtunnClient/socksProxies singletons.
 func TestSocksSetExitRoute(t *testing.T) {
 	t.Cleanup(resetLibtunnClient)
 

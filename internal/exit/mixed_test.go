@@ -47,6 +47,7 @@ func startTestMixedServer(t *testing.T, client *Client) (*MixedServer, string) {
 }
 
 func TestMixedProxyRejectsNonLoopbackBind(t *testing.T) {
+	t.Parallel()
 	c := NewClient(ClientConfig{})
 	defer c.Close()
 
@@ -76,6 +77,7 @@ func TestMixedProxyRejectsNonLoopbackBind(t *testing.T) {
 }
 
 func TestMixedProxyHTTPConnectTunnel(t *testing.T) {
+	t.Parallel()
 	var (
 		mu       sync.Mutex
 		gotHost  string
@@ -148,6 +150,7 @@ func TestMixedProxyHTTPConnectTunnel(t *testing.T) {
 }
 
 func TestMixedProxyHTTPPlainKeepAlive(t *testing.T) {
+	t.Parallel()
 	var (
 		mu          sync.Mutex
 		dialedHosts []string
@@ -398,6 +401,7 @@ func socks5Connect(t *testing.T, proxyAddr string, cmd byte, domain string, port
 }
 
 func TestMixedProxySOCKS5DomainConnectAndUDPAssociate(t *testing.T) {
+	t.Parallel()
 	var (
 		mu      sync.Mutex
 		gotHost string
@@ -481,6 +485,7 @@ func TestMixedProxySOCKS5DomainConnectAndUDPAssociate(t *testing.T) {
 }
 
 func TestMixedProxyNoExitSelectedAndTunnRejected(t *testing.T) {
+	t.Parallel()
 	c := NewClient(ClientConfig{
 		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
 			return DialResult{Session: &fakeExitSession{node: node.Name}, PathKind: "direct"}, nil
@@ -553,6 +558,7 @@ func TestMixedProxyNoExitSelectedAndTunnRejected(t *testing.T) {
 }
 
 func TestMixedProxyNodeSwapKeepsListenerOpen(t *testing.T) {
+	t.Parallel()
 	c := NewClient(ClientConfig{
 		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
 			return DialResult{
@@ -596,6 +602,7 @@ func TestMixedProxyNodeSwapKeepsListenerOpen(t *testing.T) {
 }
 
 func TestMixedProxyURLHelpers(t *testing.T) {
+	t.Parallel()
 	if got := SOCKS5ProxyURL(""); got != "socks5h://127.0.0.1:22880" {
 		t.Fatalf("SOCKS5ProxyURL('') = %q", got)
 	}
@@ -611,6 +618,7 @@ func TestMixedProxyURLHelpers(t *testing.T) {
 }
 
 func TestMixedProxyFailedPostClosesConnection(t *testing.T) {
+	t.Parallel()
 	c := NewClient(ClientConfig{})
 	defer c.Close()
 
@@ -662,6 +670,7 @@ func TestMixedProxyFailedPostClosesConnection(t *testing.T) {
 }
 
 func TestMixedProxyTunnHTTPKeepAliveFramingAndHostRejection(t *testing.T) {
+	t.Parallel()
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/post":
@@ -882,6 +891,7 @@ func TestMixedProxyTunnHTTPKeepAliveFramingAndHostRejection(t *testing.T) {
 	}
 }
 func TestMixedProxyRejectsSelfTargetLocally(t *testing.T) {
+	t.Parallel()
 	var (
 		mu        sync.Mutex
 		dialCalls int
@@ -956,6 +966,7 @@ func TestMixedProxyRejectsSelfTargetLocally(t *testing.T) {
 }
 
 func TestMixedProxyExitSelfIPBypass(t *testing.T) {
+	t.Parallel()
 	var (
 		mu          sync.Mutex
 		now         = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -1273,6 +1284,7 @@ func TestMixedProxyExitSelfIPBypass(t *testing.T) {
 }
 
 func TestMixedProxyDirectRoutingAndBypassIP(t *testing.T) {
+	t.Parallel()
 	var (
 		mu          sync.Mutex
 		directCalls []string
@@ -1418,6 +1430,7 @@ func TestMixedProxyDirectRoutingAndBypassIP(t *testing.T) {
 }
 
 func TestMixedProxyRejectsInvalidTunnHostsLocally(t *testing.T) {
+	t.Parallel()
 	var (
 		mu            sync.Mutex
 		exitCalls     []string
@@ -1564,6 +1577,7 @@ func TestMixedProxyRejectsInvalidTunnHostsLocally(t *testing.T) {
 }
 
 func TestStripHopByHopHeaders(t *testing.T) {
+	t.Parallel()
 	h := http.Header{
 		"Connection":          {"keep-alive, X-Custom-Hop"},
 		"Keep-Alive":          {"timeout=5"},
@@ -1612,6 +1626,7 @@ func (c *closeTrackingConn) Close() error {
 }
 
 func TestMixedServerCloseUnblocksSilentConnectUpstreams(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"http-connect", "socks5-connect", "plain-http", "plain-http-tunn"} {
 		t.Run(mode, func(t *testing.T) {
 			// Upstream accepts and stays completely silent (does not echo or
@@ -1776,6 +1791,7 @@ func TestMixedServerCloseUnblocksSilentConnectUpstreams(t *testing.T) {
 }
 
 func TestMixedProxyRewritesTunnTunnelHTTP(t *testing.T) {
+	t.Parallel()
 	// Spin up an HTTP upstream server that echoes the received Host/Origin
 	// headers and sets a localhost Location header.
 	var lastHost, lastOrigin string
@@ -2204,6 +2220,7 @@ func TestMixedProxyRewritesTunnTunnelHTTP(t *testing.T) {
 }
 
 func TestMixedServerResetWhileServing(t *testing.T) {
+	t.Parallel()
 	for _, disableUDP := range []bool{false, true} {
 		name := "tcp_and_udp"
 		if disableUDP {
@@ -2302,6 +2319,7 @@ func TestMixedServerResetWhileServing(t *testing.T) {
 }
 
 func TestMixedServerResetBeforeServeStarts(t *testing.T) {
+	t.Parallel()
 	for _, disableUDP := range []bool{false, true} {
 		name := "tcp_and_udp"
 		if disableUDP {
@@ -2381,6 +2399,7 @@ func TestMixedServerResetBeforeServeStarts(t *testing.T) {
 }
 
 func TestMixedServerSOCKS5UDPAssociateNilClientDirectWhenNoExit(t *testing.T) {
+	t.Parallel()
 	echoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "direct-ok")
 	}))
@@ -2466,6 +2485,7 @@ func TestMixedServerSOCKS5UDPAssociateNilClientDirectWhenNoExit(t *testing.T) {
 }
 
 func TestMixedProxyAuthAndNoAuth(t *testing.T) {
+	t.Parallel()
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Proxy-Authorization") != "" {
 			t.Errorf("leaked Proxy-Authorization header: %q", r.Header.Get("Proxy-Authorization"))
@@ -2601,6 +2621,7 @@ func TestMixedProxyAuthAndNoAuth(t *testing.T) {
 }
 
 func TestMixedProxyHTTPConnectPipelinedBytes(t *testing.T) {
+	t.Parallel()
 	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -2664,6 +2685,7 @@ func TestMixedProxyHTTPConnectPipelinedBytes(t *testing.T) {
 }
 
 func TestMixedProxyHTTPPlainWebSocketUpgrade(t *testing.T) {
+	t.Parallel()
 	wsLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -2744,6 +2766,7 @@ func TestMixedProxyHTTPPlainWebSocketUpgrade(t *testing.T) {
 }
 
 func TestMixedProxySOCKS5EmptyDomainAndUnsupportedATYP(t *testing.T) {
+	t.Parallel()
 	srv, err := NewMixedServer(MixedConfig{Addr: "127.0.0.1:0", DirectWhenNoExit: true})
 	if err != nil {
 		t.Fatal(err)
@@ -2786,6 +2809,7 @@ func TestMixedProxySOCKS5EmptyDomainAndUnsupportedATYP(t *testing.T) {
 }
 
 func TestMixedProxySetExitRouteAndErrNoExitNodeFallback(t *testing.T) {
+	t.Parallel()
 	var (
 		mu          sync.Mutex
 		directCalls []string
@@ -2912,6 +2936,7 @@ func TestMixedProxySetExitRouteAndErrNoExitNodeFallback(t *testing.T) {
 // suppression of OnTunnHostRejected / Refresh / Cache-Control: no-store when
 // rewrite is enabled).
 func TestMixedProxyPlainHTTPTunnRewrite(t *testing.T) {
+	t.Parallel()
 	var (
 		mu       sync.Mutex
 		lastHost string
@@ -3100,6 +3125,7 @@ func TestMixedProxyPlainHTTPTunnRewrite(t *testing.T) {
 // reclaim and falls back to a fresh ephemeral loopback port when the previous
 // port is occupied.
 func TestMixedServerResetRebindsReclaimedListenerAndFallsBack(t *testing.T) {
+	t.Parallel()
 	for _, disableUDP := range []bool{false, true} {
 		name := "tcp_and_udp"
 		if disableUDP {

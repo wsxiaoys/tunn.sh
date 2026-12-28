@@ -10,6 +10,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -109,130 +110,134 @@ func waitServerDetached(t *testing.T, m *Manager, id SID) {
 
 func TestServeOpenEvictsOldestDetachedSession(t *testing.T) {
 	t.Parallel()
-	scfg := ServerDefaults()
-	scfg.MaxSessions = 2
-	scfg.GraceTTL = 15 * time.Minute
-	scfg.PreAuthGraceTTL = 15 * time.Minute
-	h := newHarness(t, scfg)
+	synctest.Test(t, func(t *testing.T) {
+		scfg := ServerDefaults()
+		scfg.MaxSessions = 2
+		scfg.GraceTTL = 15 * time.Minute
+		scfg.PreAuthGraceTTL = 15 * time.Minute
+		h := newHarness(t, scfg)
 
-	ccfg := ClientDefaults()
-	ccfg.GraceTTL = 15 * time.Minute
-	ccfg.Backoff = []time.Duration{10 * time.Millisecond}
+		ccfg := ClientDefaults()
+		ccfg.GraceTTL = 15 * time.Minute
+		ccfg.Backoff = []time.Duration{10 * time.Millisecond}
 
-	// Open two owned sessions A and B, then detach A strictly before B.
-	clA, scA, cutA, allowA, _ := openTrackedSession(t, h, ccfg)
-	h.m.AttachOwner(scA.SID(), "owner-a")
-	clB, scB, cutB, allowB, _ := openTrackedSession(t, h, ccfg)
-	h.m.AttachOwner(scB.SID(), "owner-b")
+		// Open two owned sessions A and B, then detach A strictly before B.
+		clA, scA, cutA, allowA, _ := openTrackedSession(t, h, ccfg)
+		h.m.AttachOwner(scA.SID(), "owner-a")
+		clB, scB, cutB, allowB, _ := openTrackedSession(t, h, ccfg)
+		h.m.AttachOwner(scB.SID(), "owner-b")
 
-	cutA()
-	waitServerDetached(t, h.m, scA.SID())
-	time.Sleep(15 * time.Millisecond)
-	cutB()
-	waitServerDetached(t, h.m, scB.SID())
+		cutA()
+		waitServerDetached(t, h.m, scA.SID())
+		time.Sleep(15 * time.Millisecond)
+		cutB()
+		waitServerDetached(t, h.m, scB.SID())
 
-	if got := h.m.SessionCount(); got != 2 {
-		t.Fatalf("SessionCount = %d, want 2", got)
-	}
+		if got := h.m.SessionCount(); got != 2 {
+			t.Fatalf("SessionCount = %d, want 2", got)
+		}
 
-	// Opening C when the table is full must evict the oldest detached session (A).
-	clC, scC, _, _, _ := openTrackedSession(t, h, ccfg)
-	if got := h.m.SessionCount(); got != 2 {
-		t.Fatalf("SessionCount after eviction = %d, want 2", got)
-	}
+		// Opening C when the table is full must evict the oldest detached session (A).
+		clC, scC, _, _, _ := openTrackedSession(t, h, ccfg)
+		if got := h.m.SessionCount(); got != 2 {
+			t.Fatalf("SessionCount after eviction = %d, want 2", got)
+		}
 
-	// Evicted session A's server VirtualConn must terminate cleanly with ErrGraceExpired.
-	_ = scA.SetReadDeadline(time.Now().Add(2 * time.Second))
-	var buf [16]byte
-	if _, err := scA.Read(buf[:]); !errors.Is(err, ErrGraceExpired) {
-		t.Fatalf("evicted scA.Read = %v, want ErrGraceExpired", err)
-	}
+		// Evicted session A's server VirtualConn must terminate cleanly with ErrGraceExpired.
+		_ = scA.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var buf [16]byte
+		if _, err := scA.Read(buf[:]); !errors.Is(err, ErrGraceExpired) {
+			t.Fatalf("evicted scA.Read = %v, want ErrGraceExpired", err)
+		}
 
-	// Client A trying to reattach must fail with ErrInvalidSession (unknown SID).
-	allowA(true)
-	if !waitFor(2*time.Second, func() bool { return clA.s.isClosed() }) {
-		t.Fatal("evicted client A did not terminate on reattach attempt")
-	}
-	if err := clA.s.closeErrOf(); !errors.Is(err, ErrInvalidSession) {
-		t.Fatalf("evicted client A closeErr = %v, want ErrInvalidSession", err)
-	}
+		// Client A trying to reattach must fail with ErrInvalidSession (unknown SID).
+		allowA(true)
+		if !waitFor(2*time.Second, func() bool { return clA.s.isClosed() }) {
+			t.Fatal("evicted client A did not terminate on reattach attempt")
+		}
+		if err := clA.s.closeErrOf(); !errors.Is(err, ErrInvalidSession) {
+			t.Fatalf("evicted client A closeErr = %v, want ErrInvalidSession", err)
+		}
 
-	// Newer detached session B must still be intact and able to reattach.
-	allowB(true)
-	if !waitFor(2*time.Second, func() bool { return clB.s.isConnected() }) {
-		t.Fatal("surviving detached session B did not reattach")
-	}
-	if _, err := clB.Conn().Write([]byte("still-alive-B")); err != nil {
-		t.Fatalf("clB Write: %v", err)
-	}
-	if got := string(readN(t, scB, len("still-alive-B"))); got != "still-alive-B" {
-		t.Fatalf("scB read = %q, want %q", got, "still-alive-B")
-	}
+		// Newer detached session B must still be intact and able to reattach.
+		allowB(true)
+		if !waitFor(2*time.Second, func() bool { return clB.s.isConnected() }) {
+			t.Fatal("surviving detached session B did not reattach")
+		}
+		if _, err := clB.Conn().Write([]byte("still-alive-B")); err != nil {
+			t.Fatalf("clB Write: %v", err)
+		}
+		if got := string(readN(t, scB, len("still-alive-B"))); got != "still-alive-B" {
+			t.Fatalf("scB read = %q, want %q", got, "still-alive-B")
+		}
 
-	// New session C must work cleanly.
-	if _, err := clC.Conn().Write([]byte("hello-C")); err != nil {
-		t.Fatalf("clC Write: %v", err)
-	}
-	if got := string(readN(t, scC, len("hello-C"))); got != "hello-C" {
-		t.Fatalf("scC read = %q, want %q", got, "hello-C")
-	}
+		// New session C must work cleanly.
+		if _, err := clC.Conn().Write([]byte("hello-C")); err != nil {
+			t.Fatalf("clC Write: %v", err)
+		}
+		if got := string(readN(t, scC, len("hello-C"))); got != "hello-C" {
+			t.Fatalf("scC read = %q, want %q", got, "hello-C")
+		}
+	})
 }
 
 func TestServeOpenEvictsUnownedDetachedBeforeOlderOwnedDetached(t *testing.T) {
 	t.Parallel()
-	scfg := ServerDefaults()
-	scfg.MaxSessions = 2
-	scfg.GraceTTL = 15 * time.Minute
-	scfg.PreAuthGraceTTL = 15 * time.Minute
-	h := newHarness(t, scfg)
+	synctest.Test(t, func(t *testing.T) {
+		scfg := ServerDefaults()
+		scfg.MaxSessions = 2
+		scfg.GraceTTL = 15 * time.Minute
+		scfg.PreAuthGraceTTL = 15 * time.Minute
+		h := newHarness(t, scfg)
 
-	ccfg := ClientDefaults()
-	ccfg.GraceTTL = 15 * time.Minute
-	ccfg.Backoff = []time.Duration{10 * time.Millisecond}
+		ccfg := ClientDefaults()
+		ccfg.GraceTTL = 15 * time.Minute
+		ccfg.Backoff = []time.Duration{10 * time.Millisecond}
 
-	// Session A is owned and detached FIRST (older).
-	clA, scA, cutA, allowA, _ := openTrackedSession(t, h, ccfg)
-	h.m.AttachOwner(scA.SID(), "owner-a")
-	cutA()
-	waitServerDetached(t, h.m, scA.SID())
+		// Session A is owned and detached FIRST (older).
+		clA, scA, cutA, allowA, _ := openTrackedSession(t, h, ccfg)
+		h.m.AttachOwner(scA.SID(), "owner-a")
+		cutA()
+		waitServerDetached(t, h.m, scA.SID())
 
-	time.Sleep(15 * time.Millisecond)
+		time.Sleep(15 * time.Millisecond)
 
-	// Session B is unowned (pre-auth) and detached SECOND (newer).
-	_, scB, cutB, _, _ := openTrackedSession(t, h, ccfg)
-	cutB()
-	waitServerDetached(t, h.m, scB.SID())
+		// Session B is unowned (pre-auth) and detached SECOND (newer).
+		_, scB, cutB, _, _ := openTrackedSession(t, h, ccfg)
+		cutB()
+		waitServerDetached(t, h.m, scB.SID())
 
-	// Session C opens on full table: must prefer evicting unowned B even though A is older.
-	clC, scC, _, _, _ := openTrackedSession(t, h, ccfg)
-	if got := h.m.SessionCount(); got != 2 {
-		t.Fatalf("SessionCount = %d, want 2", got)
-	}
+		// Session C opens on full table: must prefer evicting unowned B even though A is older.
+		clC, scC, _, _, _ := openTrackedSession(t, h, ccfg)
+		if got := h.m.SessionCount(); got != 2 {
+			t.Fatalf("SessionCount = %d, want 2", got)
+		}
 
-	_ = scB.SetReadDeadline(time.Now().Add(2 * time.Second))
-	var buf [16]byte
-	if _, err := scB.Read(buf[:]); !errors.Is(err, ErrGraceExpired) {
-		t.Fatalf("evicted unowned scB.Read = %v, want ErrGraceExpired", err)
-	}
+		_ = scB.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var buf [16]byte
+		if _, err := scB.Read(buf[:]); !errors.Is(err, ErrGraceExpired) {
+			t.Fatalf("evicted unowned scB.Read = %v, want ErrGraceExpired", err)
+		}
 
-	// Owned session A must still survive and reattach.
-	allowA(true)
-	if !waitFor(2*time.Second, func() bool { return clA.s.isConnected() }) {
-		t.Fatal("owned session A did not survive and reattach")
-	}
-	if _, err := clA.Conn().Write([]byte("owned-A-lives")); err != nil {
-		t.Fatalf("clA Write: %v", err)
-	}
-	if got := string(readN(t, scA, len("owned-A-lives"))); got != "owned-A-lives" {
-		t.Fatalf("scA read = %q, want %q", got, "owned-A-lives")
-	}
+		// Owned session A must still survive and reattach.
+		allowA(true)
+		if !waitFor(2*time.Second, func() bool { return clA.s.isConnected() }) {
+			t.Fatal("owned session A did not survive and reattach")
+		}
+		if _, err := clA.Conn().Write([]byte("owned-A-lives")); err != nil {
+			t.Fatalf("clA Write: %v", err)
+		}
+		if got := string(readN(t, scA, len("owned-A-lives"))); got != "owned-A-lives" {
+			t.Fatalf("scA read = %q, want %q", got, "owned-A-lives")
+		}
 
-	if _, err := clC.Conn().Write([]byte("new-C")); err != nil {
-		t.Fatalf("clC Write: %v", err)
-	}
-	if got := string(readN(t, scC, len("new-C"))); got != "new-C" {
-		t.Fatalf("scC read = %q, want %q", got, "new-C")
-	}
+		if _, err := clC.Conn().Write([]byte("new-C")); err != nil {
+			t.Fatalf("clC Write: %v", err)
+		}
+		if got := string(readN(t, scC, len("new-C"))); got != "new-C" {
+			t.Fatalf("scC read = %q, want %q", got, "new-C")
+		}
+	})
 }
 
 func TestServeOpenRejectsFullTableWhenAllConnected(t *testing.T) {

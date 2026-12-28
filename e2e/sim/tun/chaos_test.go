@@ -429,7 +429,10 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 	wantPrefix := sim.client.SelectedNode().Name + ":"
 
 	// Global invariant 1: converges to working Fake-IP DNS + TCP + UDP within bounded time.
-	deadline := time.Now().Add(10 * time.Second)
+	convDeadline := time.NewTimer(10 * time.Second)
+	defer convDeadline.Stop()
+	convTicker := time.NewTicker(10 * time.Millisecond)
+	defer convTicker.Stop()
 	var lastErr error
 	for {
 		cctx, ccancel := context.WithTimeout(ctx, 2*time.Second)
@@ -456,11 +459,12 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 			break
 		}
 		lastErr = err
-		if time.Now().After(deadline) {
+		select {
+		case <-convTicker.C:
+		case <-convDeadline.C:
 			failf("failed to converge to working TUN DNS+TCP+UDP after restore: err=%v status=%q",
 				lastErr, sim.client.Status())
 		}
-		time.Sleep(50 * time.Millisecond)
 	}
 
 	// Global invariant 2: zero routing loops, zero pinned direct IPs, zero .tunn DNS leaks.
@@ -468,16 +472,8 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 
 	// Global invariant 3: clean shutdown reaps all server-side and engine UDP sessions.
 	sim.Close()
-	reapDeadline := time.Now().Add(5 * time.Second)
-	for {
-		a, b := sim.exitA.Srv.ActiveUDPSessions(), sim.exitB.Srv.ActiveUDPSessions()
+	simutil.WaitUntil(t, 5*time.Second, "all sessions reaped after Close", func() bool {
 		engStats := sim.eng.Stats()
-		if a == 0 && b == 0 && engStats.ActiveUDP == 0 && engStats.ActiveTCP == 0 {
-			break
-		}
-		if time.Now().After(reapDeadline) {
-			failf("leaked sessions after Close: exitA_udp=%d exitB_udp=%d eng=%+v", a, b, engStats)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		return sim.exitA.Srv.ActiveUDPSessions() == 0 && sim.exitB.Srv.ActiveUDPSessions() == 0 && engStats.ActiveUDP == 0 && engStats.ActiveTCP == 0
+	})
 }

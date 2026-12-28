@@ -615,6 +615,7 @@ func (d *dummyPacketConn) SetReadDeadline(t time.Time) error {
 // detach on its own quickly, and requires an explicit Probe trigger to sever
 // within ProbeTimeout (~2s) and reattach well under DeadTimeout (15s).
 func TestRunResumeBlackholeRecoveryWithProbe(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		key := testHostKey(t)
 		mgr := resume.NewManager(resume.ServerDefaults())
@@ -1284,6 +1285,7 @@ func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
 // OnRoute("relay") strictly BEFORE OnLink(true) — with zero stale "direct-wan"
 // route emitted after link-down.
 func TestHedgeFallbackPublishesRouteBeforeLinkUp(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		w := natlab.New(97)
 		primary, secondary := natStunServers(w)

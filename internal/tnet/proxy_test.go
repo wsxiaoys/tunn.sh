@@ -571,7 +571,7 @@ func TestListenProxyDelegatingMethods(t *testing.T) {
 // Not parallel: measures process-wide runtime.NumGoroutine baseline.
 func TestListenProxyCloseAndCancelNoGoroutineLeak(t *testing.T) {
 	runtime.GC()
-	time.Sleep(20 * time.Millisecond)
+	runtime.Gosched()
 	base := runtime.NumGoroutine()
 
 	signer, _ := newEd25519Signer(t)
@@ -610,33 +610,22 @@ func TestListenProxyCloseAndCancelNoGoroutineLeak(t *testing.T) {
 	addr2 := p2.Addr()
 	cancel()
 
-	deadline := time.Now().Add(2 * time.Second)
-	for {
+	waitUntil(t, 2*time.Second, fmt.Sprintf("listener %s to close after ctx cancel", addr2), func() bool {
 		conn, err := net.DialTimeout("tcp", addr2, 100*time.Millisecond)
 		if err != nil {
-			break
+			return true
 		}
 		_ = conn.Close()
-		if time.Now().After(deadline) {
-			t.Fatalf("listener %s still accepted connection after ctx cancel", addr2)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return false
+	})
 	// Calling Close() after ctx cancel is safe and idempotent.
 	_ = p2.Close()
 
 	// Goroutine count must return to baseline.
-	gDeadline := time.Now().Add(2 * time.Second)
-	for {
+	waitUntil(t, 2*time.Second, fmt.Sprintf("goroutine count <= %d", base), func() bool {
 		runtime.GC()
-		if runtime.NumGoroutine() <= base {
-			return
-		}
-		if time.Now().After(gDeadline) {
-			t.Fatalf("goroutine count did not return to baseline %d (got %d)", base, runtime.NumGoroutine())
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		return runtime.NumGoroutine() <= base
+	})
 }
 
 type stubProxyExitSession struct{}
@@ -676,18 +665,14 @@ func TestListenProxyClosesOnClientClose(t *testing.T) {
 	if err := c.Close(); err != nil {
 		t.Fatalf("Client.Close: %v", err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for {
+	waitUntil(t, 2*time.Second, fmt.Sprintf("listener %s to close after Client.Close", addr), func() bool {
 		c2, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
 		if err != nil {
-			break
+			return true
 		}
 		_ = c2.Close()
-		if time.Now().After(deadline) {
-			t.Fatalf("listener %s still accepted connection after Client.Close()", addr)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return false
+	})
 
 	// Explicit Close after Client.Close is safe and idempotent.
 	if err := p.Close(); err != nil {
@@ -894,17 +879,10 @@ func TestProxyResetClearsExitDegraded(t *testing.T) {
 	// Simulate the active peer-relay session dropping unexpectedly; the proxy's
 	// exit.Client and c.dialer share the same degraded-relay tracker.
 	close(sessClosed)
-	deadline := time.Now().Add(2 * time.Second)
-	for {
+	waitUntil(t, 2*time.Second, "ExcludedPeerRelays(exit-box) == [amp-1]", func() bool {
 		excl := c.dialer.ExcludedPeerRelays("exit-box")
-		if len(excl) == 1 && excl[0] == "amp-1" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("ExcludedPeerRelays(exit-box) = %v, want [amp-1] after peer-relay drop", excl)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return len(excl) == 1 && excl[0] == "amp-1"
+	})
 
 	// p.Reset() must clear the shared degraded-relay ledger and invoke OnExitReset.
 	if _, err := p.Reset(); err != nil {
@@ -984,13 +962,9 @@ func TestListenProxySeedsRelayDirectHostsAndBypassIP(t *testing.T) {
 	}
 	defer p1.Close()
 
-	deadline := time.Now().Add(2 * time.Second)
-	for !p1.isBypassIP(relayIP) {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for relay IP %s to seed into proxy bypass set", relayIP)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitUntil(t, 2*time.Second, fmt.Sprintf("relay IP %s seeded into bypass set", relayIP), func() bool {
+		return p1.isBypassIP(relayIP)
+	})
 
 	// Dynamic OnBypassIP propagates both to Config.OnBypassIP and active proxies.
 	c.handleBypassIP(ampIP)

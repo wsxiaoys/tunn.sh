@@ -105,13 +105,22 @@ func TestExitSimDirectDegradeHotSwapAndRecover(t *testing.T) {
 	})
 
 	// Verify stability: must not oscillate back to peer-relay over 2*minDwell.
-	stableUntil := time.Now().Add(2 * opts.minDwell)
-	for time.Now().Before(stableUntil) {
+	stableTimer := time.NewTimer(2 * opts.minDwell)
+	stableTicker := time.NewTicker(10 * time.Millisecond)
+	for done := false; !done; {
 		if got := sim.client.Status(); got != exit.StatusDirectWAN {
+			stableTicker.Stop()
+			stableTimer.Stop()
 			t.Fatalf("oscillated to %q after direct recovery", got)
 		}
-		time.Sleep(25 * time.Millisecond)
+		select {
+		case <-stableTicker.C:
+		case <-stableTimer.C:
+			done = true
+		}
 	}
+	stableTicker.Stop()
+	stableTimer.Stop()
 
 	stopPump()
 	sim.wan.ResetStats()

@@ -586,7 +586,7 @@ func TestConcurrentPairLogoutNodesRace(t *testing.T) {
 		defer wg.Done()
 		for range 10 {
 			_ = c.Logout(ctx)
-			time.Sleep(5 * time.Millisecond)
+			runtime.Gosched()
 		}
 	}()
 	go func() {
@@ -608,7 +608,7 @@ func TestPairAndCloseNoGoroutineLeak(t *testing.T) {
 	f := newEdgePairFixture(t, "tunn.sh")
 
 	runtime.GC()
-	time.Sleep(20 * time.Millisecond)
+	runtime.Gosched()
 	base := runtime.NumGoroutine()
 
 	c, err := tnet.Open(context.Background(), tnet.Config{Dir: t.TempDir()})
@@ -648,15 +648,19 @@ func TestPairAndCloseNoGoroutineLeak(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		runtime.GC()
 		if runtime.NumGoroutine() <= base {
 			return
 		}
-		if time.Now().After(deadline) {
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
 			t.Fatalf("goroutine count did not return to baseline %d (got %d)", base, runtime.NumGoroutine())
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
 }

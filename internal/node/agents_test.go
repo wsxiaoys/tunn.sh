@@ -245,6 +245,7 @@ func TestAgentObserverPublishInitialAndDebouncedChange(t *testing.T) {
 // and preserves each tab's `since` both when all herdr commands fail transiently
 // and when `herdr tab list` succeeds while `herdr pane list` fails (which would
 // otherwise leak a tab-only empty snapshot).
+// Not parallel: mutates package-global muxer runContext via withRun.
 func TestAgentObserverSkipsPollFailure(t *testing.T) {
 	cases := []struct {
 		name    string

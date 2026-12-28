@@ -134,14 +134,20 @@ func sweepMeshDir(dir string) {
 
 // absentFor reports whether path stayed absent for the whole window.
 func absentFor(path string, window time.Duration) bool {
-	deadline := time.Now().Add(window)
-	for time.Now().Before(deadline) {
+	deadline := time.NewTimer(window)
+	defer deadline.Stop()
+	ticker := time.NewTicker(meshSweepPoll)
+	defer ticker.Stop()
+	for {
 		if _, err := os.Lstat(path); err == nil {
 			return false
 		}
-		time.Sleep(meshSweepPoll)
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			return true
+		}
 	}
-	return true
 }
 
 // newDirectMeshTwoEdge is newDirectMesh with two edges on one Redis: the node
@@ -666,9 +672,12 @@ func TestDirectWANCallerSymmetricNodeCone(t *testing.T) {
 // a zero NodeInfo whose bytes would likewise read as idle.
 func (m *directMesh) assertRelayIdle(stderr string) {
 	m.t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
 	seen := false
-	for {
+	for checking := true; checking; {
 		if n, ok := m.node(); ok {
 			seen = true
 			if n.BytesIn > directPunchBudget || n.BytesOut > directPunchBudget {
@@ -676,10 +685,11 @@ func (m *directMesh) assertRelayIdle(stderr string) {
 					n.BytesIn, n.BytesOut, stderr)
 			}
 		}
-		if time.Now().After(deadline) {
-			break
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			checking = false
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
 	if !seen {
 		m.t.Fatal("node not found in the mesh; cannot read the relay counters")

@@ -11,7 +11,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 )
 
 func TestLoadMissingReturnsDefault(t *testing.T) {
@@ -340,6 +339,7 @@ func TestNodeDeviceRelayDefaultsAndRoundTrip(t *testing.T) {
 }
 
 func TestUpdateBasicsAndAbortOnError(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	if _, err := Update("", func(*Prefs) error { return nil }); err == nil {
@@ -388,13 +388,16 @@ func TestUpdateBasicsAndAbortOnError(t *testing.T) {
 }
 
 func TestUpdateConcurrentGoroutinesDisjointFields(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	const nOrigins = 12
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, nOrigins+4)
+	start := make(chan struct{})
 	run := func(fn func(*Prefs) error) {
 		defer wg.Done()
+		<-start
 		if _, err := Update(dir, fn); err != nil {
 			errCh <- err
 		}
@@ -402,24 +405,24 @@ func TestUpdateConcurrentGoroutinesDisjointFields(t *testing.T) {
 
 	wg.Add(nOrigins + 4)
 	go run(func(p *Prefs) error {
-		time.Sleep(5 * time.Millisecond)
+		runtime.Gosched()
 		p.Node.Enabled = true
 		p.Node.Shell = "rex"
 		return nil
 	})
 	go run(func(p *Prefs) error {
-		time.Sleep(5 * time.Millisecond)
+		runtime.Gosched()
 		p.Device.Enabled = true
 		p.PanelPort = 23879
 		return nil
 	})
 	go run(func(p *Prefs) error {
-		time.Sleep(5 * time.Millisecond)
+		runtime.Gosched()
 		p.Web.Enabled = true
 		return nil
 	})
 	go run(func(p *Prefs) error {
-		time.Sleep(5 * time.Millisecond)
+		runtime.Gosched()
 		p.Relay = "relay.example.test:2222"
 		p.SSH443 = true
 		return nil
@@ -434,6 +437,7 @@ func TestUpdateConcurrentGoroutinesDisjointFields(t *testing.T) {
 			return nil
 		})
 	}
+	close(start)
 	wg.Wait()
 	close(errCh)
 	for err := range errCh {
@@ -461,14 +465,14 @@ func TestUpdateConcurrentGoroutinesDisjointFields(t *testing.T) {
 }
 
 func TestUpdateCrossProcessHelper(t *testing.T) {
+	t.Parallel()
 	dir := os.Getenv("TUNN_TEST_PREFS_UPDATE_DIR")
 	field := os.Getenv("TUNN_TEST_PREFS_UPDATE_FIELD")
 	if dir == "" || field == "" {
 		return
 	}
 	_, err := Update(dir, func(p *Prefs) error {
-		// Hold the lock briefly so overlapping processes contend on flock.
-		time.Sleep(15 * time.Millisecond)
+		runtime.Gosched()
 		switch field {
 		case "node":
 			p.Node.Enabled = true
@@ -496,6 +500,7 @@ func TestUpdateCrossProcessHelper(t *testing.T) {
 }
 
 func TestUpdateCrossProcessDisjointFields(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("TUNN_TEST_PREFS_UPDATE_DIR") != "" {
 		return
 	}

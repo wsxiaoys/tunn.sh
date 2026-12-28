@@ -48,6 +48,7 @@ func startLocalHTTPServer(t *testing.T, handler http.Handler) (string, func()) {
 }
 
 func TestTUNRewriteHostHTTPHeadersAndKeepAlive(t *testing.T) {
+	t.Parallel()
 	const port uint16 = 22879
 	portStr := strconv.Itoa(int(port))
 
@@ -156,6 +157,7 @@ func TestTUNRewriteHostHTTPHeadersAndKeepAlive(t *testing.T) {
 }
 
 func TestTUNRewriteHostUntouchedWhenNotConfigured(t *testing.T) {
+	t.Parallel()
 	const port uint16 = 5173
 	portStr := strconv.Itoa(int(port))
 
@@ -198,6 +200,7 @@ func TestTUNRewriteHostUntouchedWhenNotConfigured(t *testing.T) {
 }
 
 func TestTUNRewriteHostToggleEvictsOnlyChangedOrigins(t *testing.T) {
+	t.Parallel()
 	const portA uint16 = 4001
 	const portB uint16 = 4002
 
@@ -311,6 +314,7 @@ func TestTUNRewriteHostToggleEvictsOnlyChangedOrigins(t *testing.T) {
 }
 
 func TestTUNRewriteHostNonHTTPPassthrough(t *testing.T) {
+	t.Parallel()
 	const port uint16 = 8443
 	// Simulated TLS ClientHello record header (starts with 0x16, non-A..Z).
 	clientHello := []byte{0x16, 0x03, 0x01, 0x00, 0x05, 0x01, 0x02, 0x03, 0x04, 0x05}
@@ -371,6 +375,7 @@ func TestTUNRewriteHostNonHTTPPassthrough(t *testing.T) {
 }
 
 func TestTUNRewriteHostWebSocketUpgrade(t *testing.T) {
+	t.Parallel()
 	const port uint16 = 3000
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

@@ -146,6 +146,7 @@ func startLoopbackExitConnAndSession(t *testing.T, pathKind string) (*dial.ExitC
 }
 
 func TestAutoMigrateOnConnectedCallbacksAndRoamSubscription(t *testing.T) {
+	t.Parallel()
 	ec, sess := startLoopbackExitConnAndSession(t, "direct-wan")
 
 	degraded := NewDegradedIPTracker(time.Minute)
@@ -281,6 +282,7 @@ func TestAutoMigrateOnConnectedWithoutSubscribeRoamAndNilSession(t *testing.T) {
 }
 
 func TestAutoMigrateOnConnectedSkipsNonDirectAndNilConn(t *testing.T) {
+	t.Parallel()
 	ecPeerRelay, sess := startLoopbackExitConnAndSession(t, "peer-relay")
 	ecRelay, _ := startLoopbackExitConnAndSession(t, "relay")
 	ecEmpty, _ := startLoopbackExitConnAndSession(t, "")
@@ -377,6 +379,7 @@ func (s *closableTestExitSession) Close() error {
 func (s *closableTestExitSession) Closed() <-chan struct{} { return s.closedCh }
 
 func TestAutoMigrateOnFailedClearsSharedExitClientDegradedRelays(t *testing.T) {
+	t.Parallel()
 	ec, sess := startLoopbackExitConnAndSession(t, "direct-wan")
 
 	degradedRelays := NewDegradedRelayTracker(time.Minute)
@@ -426,15 +429,19 @@ func TestAutoMigrateOnFailedClearsSharedExitClientDegradedRelays(t *testing.T) {
 
 	// Trigger peer-relay unexpected close so exit.Client marks AMP-1 degraded.
 	_ = sess1.Close()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		if got := degradedRelays.Excluded("home-exit.tunn"); len(got) == 1 && got[0] == "amp-1" && exitClient.Status() == exit.StatusIdle {
 			break
 		}
-		if time.Now().After(deadline) {
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
 			t.Fatalf("timed out waiting for amp-1 degraded mark; excluded=%v status=%s", degradedRelays.Excluded("home-exit.tunn"), exitClient.Status())
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
 
 	// Before roam failure, a redial sees ["amp-1"] excluded.

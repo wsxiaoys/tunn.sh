@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -483,8 +484,10 @@ func TestClientDialTCPEagerRealQUIC(t *testing.T) {
 			t.Fatalf("DialTCPEager: %v", err)
 		}
 
+		readStarted := make(chan struct{})
 		readErrCh := make(chan error, 1)
 		go func() {
+			close(readStarted)
 			var buf [16]byte
 			_, err := conn.Read(buf[:])
 			readErrCh <- err
@@ -495,8 +498,8 @@ func TestClientDialTCPEagerRealQUIC(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("server DialTCP was not entered")
 		}
-		// Give Read a moment to block inside io.ReadFull on the status byte.
-		time.Sleep(25 * time.Millisecond)
+		<-readStarted
+		runtime.Gosched()
 
 		if err := conn.Close(); err != nil {
 			t.Fatalf("conn.Close: %v", err)

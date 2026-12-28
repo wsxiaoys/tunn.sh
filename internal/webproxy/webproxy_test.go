@@ -724,6 +724,7 @@ func TestSocks5HandshakeTargetEncoding(t *testing.T) {
 }
 
 func TestSocks5DialHonorsHandshakeDeadline(t *testing.T) {
+	t.Parallel()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -1218,6 +1219,7 @@ func TestPoolConnHalfCloseAndBoundedSplice(t *testing.T) {
 // with an in-flight pool.start() spawn: the late-returning process must be
 // killed and reaped rather than leaked or installed into the closed pool.
 func TestPoolCloseWhileSpawnInFlightKillsProcess(t *testing.T) {
+	t.Parallel()
 	spawnStarted := make(chan struct{})
 	releaseSpawn := make(chan struct{})
 	var (

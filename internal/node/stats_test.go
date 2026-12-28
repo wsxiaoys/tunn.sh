@@ -92,6 +92,7 @@ func TestParseVMStat(t *testing.T) {
 }
 
 func TestDarwinStatsCacheNonBlockingAndTTL(t *testing.T) {
+	t.Parallel()
 	var nowMu sync.Mutex
 	now := time.Unix(1000, 0)
 	getNow := func() time.Time {
@@ -183,6 +184,7 @@ func TestDarwinStatsCacheNonBlockingAndTTL(t *testing.T) {
 }
 
 func TestStatsDoesNotBlockOnDarwin(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "darwin" {
 		t.Skip("darwin-only non-blocking check")
 	}

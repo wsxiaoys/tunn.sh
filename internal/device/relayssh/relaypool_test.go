@@ -3244,6 +3244,8 @@ func TestRelaySignalMuxPingBlackholeIdleAndColdWake(t *testing.T) {
 	t.Run("healthy_cold_wake_kept_alive_by_ping", func(t *testing.T) {
 		t.Parallel()
 		var pings atomic.Int32
+		pingReplied := make(chan struct{})
+		var pingOnce sync.Once
 		srv := startTestSSHRelay(t, testSSHRelayOpts{
 			onExec: func(_ int32, _ string, ch ssh.Channel, r *ssh.Request) {
 				_ = r.Reply(true, nil)
@@ -3263,10 +3265,15 @@ func TestRelaySignalMuxPingBlackholeIdleAndColdWake(t *testing.T) {
 					case proto.SignalOpPing:
 						pings.Add(1)
 						write(proto.SignalResp{ID: req.ID, OK: true})
+						pingOnce.Do(func() { close(pingReplied) })
 					case proto.SignalOpResolve:
 						go func(id uint64) {
-							// Slower than pingThreshold + pingTimeout (120ms).
-							time.Sleep(300 * time.Millisecond)
+							// Hold cold wake until after at least one liveness ping round-trip.
+							select {
+							case <-pingReplied:
+							case <-t.Context().Done():
+								return
+							}
 							b, _ := json.Marshal(proto.ResolveInfo{Name: "cold-node", Candidates: []link.Candidate{}})
 							write(proto.SignalResp{ID: id, OK: true, Payload: b})
 						}(req.ID)
@@ -3348,10 +3355,19 @@ func TestRelaySignalMuxPingBlackholeIdleAndColdWake(t *testing.T) {
 			t.Fatal("expected error under tightCtx on blackholed conn")
 		}
 
-		deadline := time.Now().Add(2 * time.Second)
-		for pool.cached(c.key) == rc1 && time.Now().Before(deadline) {
-			time.Sleep(10 * time.Millisecond)
+		deadline := time.NewTimer(2 * time.Second)
+		ticker := time.NewTicker(2 * time.Millisecond)
+		for pool.cached(c.key) == rc1 {
+			select {
+			case <-ticker.C:
+			case <-deadline.C:
+				ticker.Stop()
+				deadline.Stop()
+				t.Fatal("dead pooled rc1 was not retired after liveness probe failed under tighter parentCtx")
+			}
 		}
+		ticker.Stop()
+		deadline.Stop()
 		if pool.cached(c.key) == rc1 {
 			t.Fatal("dead pooled rc1 was not retired after liveness probe failed under tighter parentCtx")
 		}

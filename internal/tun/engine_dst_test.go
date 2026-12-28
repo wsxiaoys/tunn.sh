@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -417,21 +418,23 @@ func TestFakeIPPoolAndRealIPCachePBT(t *testing.T) {
 	concReal.mu.Unlock()
 
 	// Verify realIPCache TTL expiration reclaims both map and LRU list entries.
-	expCache := newRealIPCache(4, 15*time.Millisecond)
-	expIP := netip.MustParseAddr("198.51.100.77")
-	expCache.Put(expIP, "expire.example.com")
-	if dom, ok := expCache.Lookup(expIP); !ok || dom != "expire.example.com" {
-		t.Fatalf("expected fresh realIPCache hit, got (%q, %v)", dom, ok)
-	}
-	time.Sleep(25 * time.Millisecond)
-	if dom, ok := expCache.Lookup(expIP); ok || dom != "" {
-		t.Fatalf("expected expired realIPCache miss, got (%q, %v)", dom, ok)
-	}
-	expCache.mu.Lock()
-	if len(expCache.byIP) != 0 || expCache.lru.Len() != 0 {
-		t.Fatalf("expired entry not reclaimed: byIP=%d lru=%d", len(expCache.byIP), expCache.lru.Len())
-	}
-	expCache.mu.Unlock()
+	synctest.Test(t, func(t *testing.T) {
+		expCache := newRealIPCache(4, 15*time.Millisecond)
+		expIP := netip.MustParseAddr("198.51.100.77")
+		expCache.Put(expIP, "expire.example.com")
+		if dom, ok := expCache.Lookup(expIP); !ok || dom != "expire.example.com" {
+			t.Fatalf("expected fresh realIPCache hit, got (%q, %v)", dom, ok)
+		}
+		time.Sleep(25 * time.Millisecond)
+		if dom, ok := expCache.Lookup(expIP); ok || dom != "" {
+			t.Fatalf("expected expired realIPCache miss, got (%q, %v)", dom, ok)
+		}
+		expCache.mu.Lock()
+		if len(expCache.byIP) != 0 || expCache.lru.Len() != 0 {
+			t.Fatalf("expired entry not reclaimed: byIP=%d lru=%d", len(expCache.byIP), expCache.lru.Len())
+		}
+		expCache.mu.Unlock()
+	})
 }
 
 // dstExitDialer is a controllable ExitDialer for Engine stateful DST.
@@ -1026,7 +1029,7 @@ func TestEngineStatefulDST(t *testing.T) {
 			default:
 				// Close a subset of open client sockets or pause briefly for UDP idle expiry.
 				if rng.Intn(3) == 0 {
-					time.Sleep(5 * time.Millisecond)
+					runtime.Gosched()
 				}
 				mu.Lock()
 				if len(openTCP) > 0 {
@@ -1068,8 +1071,8 @@ func TestEngineStatefulDST(t *testing.T) {
 				mu.Unlock()
 			}
 		}()
-		// Give packets a moment to enter serveTCP / runExitUDPSession.
-		time.Sleep(5 * time.Millisecond)
+		// Yield so packets can enter serveTCP / runExitUDPSession.
+		runtime.Gosched()
 
 		// Invariant 1: Engine.Close() MUST return promptly even with hanging
 		// dialers and active client TCP/UDP flows. Allow enough headroom for
@@ -1135,13 +1138,23 @@ func TestEngineStatefulDST(t *testing.T) {
 		// finish in microseconds; poll briefly so that benign teardown window
 		// is not reported as a leak.
 		var leaked []string
-		for deadline := time.Now().Add(2 * time.Second); ; {
+		deadline := time.NewTimer(2 * time.Second)
+		ticker := time.NewTicker(5 * time.Millisecond)
+		for {
 			leaked = findLeakedTUNGoroutines()
-			if len(leaked) == 0 || time.Now().After(deadline) {
+			if len(leaked) == 0 {
 				break
 			}
-			time.Sleep(20 * time.Millisecond)
+			select {
+			case <-ticker.C:
+			case <-deadline.C:
+				leaked = findLeakedTUNGoroutines()
+				goto checkedLeaks
+			}
 		}
+	checkedLeaks:
+		ticker.Stop()
+		deadline.Stop()
 		if len(leaked) > 0 {
 			t.Fatalf("seed=%d leaked %d internal/tun goroutine(s) after Close:\n%s",
 				seed, len(leaked), strings.Join(leaked, "\n---\n"))

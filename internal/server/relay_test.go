@@ -191,6 +191,7 @@ func TestRelaySameEdge(t *testing.T) {
 // A caller on one edge relays through a relay and target another edge holds:
 // both StreamRelay streams are spliced across the inter-edge path.
 func TestRelayCrossEdge(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	a, b := newRedisServer(t, mr, freeEdgeAddr(t)), newRedisServer(t, mr, freeEdgeAddr(t))
 	_, adminKey := sessionKeyPair(t)
@@ -421,6 +422,7 @@ func TestRelaySignalsTargetConcurrently(t *testing.T) {
 // TestRelayReturnsOfferBeforeTargetAck proves the offer does not wait on B: R
 // answers at once, B keeps its ack, and relaySignal still returns the offer.
 func TestRelayReturnsOfferBeforeTargetAck(t *testing.T) {
+	t.Parallel()
 	s, sessB, adminPK, relays := relayPairServer(t, "relay")
 	serveRelayNode(relays["relay"], nil) // R answers at once
 
@@ -546,8 +548,11 @@ const relayLeakRounds = 30
 // three samples, so a baseline is not taken mid-flight.
 func settleGoroutines() {
 	prev, stable := -1, 0
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
 		g := runtime.NumGoroutine()
 		if g == prev {
 			if stable++; stable >= 3 {
@@ -556,7 +561,11 @@ func settleGoroutines() {
 		} else {
 			stable, prev = 0, g
 		}
-		time.Sleep(20 * time.Millisecond)
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			return
+		}
 	}
 }
 
@@ -583,14 +592,19 @@ func assertNoRelayLeak(t *testing.T, s *Server, adminPK ssh.PublicKey) {
 	for i := 0; i < relayLeakRounds; i++ {
 		call()
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		if g := runtime.NumGoroutine(); g <= base+3 {
 			return
-		} else if time.Now().After(deadline) {
-			t.Fatalf("goroutines grew from %d to %d over %d relay setups", base, g, relayLeakRounds)
 		}
-		time.Sleep(20 * time.Millisecond)
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			t.Fatalf("goroutines grew from %d to %d over %d relay setups", base, runtime.NumGoroutine(), relayLeakRounds)
+		}
 	}
 }
 

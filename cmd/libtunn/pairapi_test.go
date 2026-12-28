@@ -38,6 +38,7 @@ func testECDSAKeyPEM(t *testing.T) string {
 }
 
 func TestPairStartValidationErrors(t *testing.T) {
+	t.Parallel()
 	key, _ := testKeyPEM(t)
 	ecdsaKey := testECDSAKeyPEM(t)
 
@@ -247,6 +248,7 @@ func TestPairStopCancelsAndIsIdempotent(t *testing.T) {
 }
 
 func TestPairStartEndToEndAgainstEdgeHTTP(t *testing.T) {
+	t.Parallel()
 	st, err := store.Open("")
 	if err != nil {
 		t.Fatal(err)
@@ -339,6 +341,7 @@ func TestPairStartEndToEndAgainstEdgeHTTP(t *testing.T) {
 }
 
 func TestPairStartEndToEndOmitsJumpWhenRelayOmitsJump(t *testing.T) {
+	t.Parallel()
 	st, err := store.Open("")
 	if err != nil {
 		t.Fatal(err)

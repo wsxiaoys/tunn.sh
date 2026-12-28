@@ -658,6 +658,8 @@ func TestUnifiedDaemonRapidSignalMuxToggleAndShutdownRace(t *testing.T) {
 	_, sockPath, cancel, done := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
 	dc := newDaemonClient(sockPath)
 
+	toggleStarted := make(chan struct{})
+	var toggleOnce sync.Once
 	var wg sync.WaitGroup
 	for range 4 {
 		wg.Add(1)
@@ -665,12 +667,17 @@ func TestUnifiedDaemonRapidSignalMuxToggleAndShutdownRace(t *testing.T) {
 			defer wg.Done()
 			for range 5 {
 				_, _ = dc.deviceStart(context.Background())
+				toggleOnce.Do(func() { close(toggleStarted) })
 				_, _ = dc.deviceStop(context.Background())
 			}
 		}()
 	}
-	// Cancel mid-flight while toggles are racing.
-	time.Sleep(30 * time.Millisecond)
+	// Cancel mid-flight once toggles are actively racing.
+	select {
+	case <-toggleStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("toggles never started")
+	}
 	cancel()
 	wg.Wait()
 
@@ -1079,6 +1086,7 @@ func TestUnifiedDaemonPanelPortOccupiedFailsWhenExplicitOrDevice(t *testing.T) {
 }
 
 func TestParseRoomRoles(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		raw     string
@@ -1178,7 +1186,10 @@ func TestUnifiedDaemonStatusRoomRoles(t *testing.T) {
 			t.Fatal("startup room roles refresh did not run")
 		}
 
-		deadline := time.Now().Add(3 * time.Second)
+		deadline := time.NewTimer(3 * time.Second)
+		defer deadline.Stop()
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
 		for {
 			resp, err := http.Get("http://" + panelAddr + "/v1/status")
 			if err != nil {
@@ -1196,10 +1207,11 @@ func TestUnifiedDaemonStatusRoomRoles(t *testing.T) {
 				}
 				return
 			}
-			if time.Now().After(deadline) {
+			select {
+			case <-ticker.C:
+			case <-deadline.C:
 				t.Fatal("GET /v1/status never exposed cached room_roles")
 			}
-			time.Sleep(20 * time.Millisecond)
 		}
 	})
 
@@ -1515,8 +1527,7 @@ func TestUnifiedDaemonSharedRoomInfoCache(t *testing.T) {
 	}
 
 	// Wait for /v1/status to expose cached room_roles (node-only).
-	deadline := time.Now().Add(3 * time.Second)
-	for {
+	waitForCond(t, 3*time.Second, "/v1/status exposed room_roles", func() bool {
 		resp, err := http.Get("http://" + panelAddr + "/v1/status")
 		if err != nil {
 			t.Fatalf("GET /v1/status: %v", err)
@@ -1524,17 +1535,14 @@ func TestUnifiedDaemonSharedRoomInfoCache(t *testing.T) {
 		var rep statusReport
 		_ = json.NewDecoder(resp.Body).Decode(&rep)
 		resp.Body.Close()
-		if rep.RoomRoles != nil {
-			if rep.RoomRoles.Device || !rep.RoomRoles.Node {
-				t.Fatalf("RoomRoles = %+v, want {Device:false Node:true}", *rep.RoomRoles)
-			}
-			break
+		if rep.RoomRoles == nil {
+			return false
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("/v1/status never exposed room_roles")
+		if rep.RoomRoles.Device || !rep.RoomRoles.Node {
+			t.Fatalf("RoomRoles = %+v, want {Device:false Node:true}", *rep.RoomRoles)
 		}
-		time.Sleep(15 * time.Millisecond)
-	}
+		return true
+	})
 
 	// GET /v1/exit with Device stopped must return cached peer nodes (excluding
 	// local node) WITHOUT triggering a second ssh info poll.
@@ -1586,6 +1594,7 @@ func TestUnifiedDaemonSharedRoomInfoCache(t *testing.T) {
 }
 
 func TestParseRoomInfoFailOpenRolesWithNodes(t *testing.T) {
+	t.Parallel()
 	info, err := parseRoomInfo([]byte(`{
 		"self": "unknown-caller",
 		"nodes": [{"name": "peer-a", "status": "online", "relay": true}]

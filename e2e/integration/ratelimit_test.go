@@ -51,18 +51,18 @@ func TestNodeRateLimit(t *testing.T) {
 		}
 	}
 
-	// Run under-burst first while gpu's bucket is completely full.
+	// Run under-burst on node-auto so gpu's bucket stays completely full for the
+	// shaped-upload measurement below without waiting 1.2s to refill. By the time
+	// the last subtest checks node-auto (~9s later), node-auto's 1s bucket has
+	// fully refilled.
 	t.Run("under the burst is not delayed", func(t *testing.T) {
 		n := burst * 3 / 4
-		d := upload(n)
+		d := uploadTo("node-auto.tunn", n)
 		t.Logf("upload: %d KB in %s (under %d KB burst)", n/1_000, d.Round(time.Millisecond), burst/1_000)
 		if d > 1500*time.Millisecond {
 			t.Fatalf("upload of %d bytes under the %d byte burst took %s; want no shaping", n, burst, d)
 		}
 	})
-
-	// Refill gpu's 10 MB bucket (1s at 10 MB/s) before measuring from a full bucket.
-	time.Sleep(1200 * time.Millisecond)
 
 	t.Run("upload past the burst is shaped", func(t *testing.T) {
 		shaped("upload", upload(burst+past), past)

@@ -91,6 +91,7 @@ func TestSetKeysParsesPeerIdentityComments(t *testing.T) {
 }
 
 func TestInboundSSHTrackingPersistenceAndStatus(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	cacheDir := t.TempDir()
 
@@ -155,14 +156,10 @@ func TestInboundSSHTrackingPersistenceAndStatus(t *testing.T) {
 
 	// Wait for daemon.json to reflect the active inbound SSH session.
 	var st DaemonStatus
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	eventually(t, 2*time.Second, "Status().InboundSessions len == 1", func() bool {
 		st = Status(Config{StateDir: stateDir, CacheDir: cacheDir})
-		if len(st.InboundSessions) == 1 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return len(st.InboundSessions) == 1
+	})
 	if len(st.InboundSessions) != 1 {
 		t.Fatalf("Status().InboundSessions len = %d, want 1", len(st.InboundSessions))
 	}
@@ -300,6 +297,7 @@ func (c *mockRouteChangeConn) switchRoute(newRoute string) {
 }
 
 func TestInboundSSHRouteChangeUpdatesDaemonJSON(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	sw := newStatusWriter(stateDir)
 	sw.connected(liveStatus{
@@ -357,14 +355,13 @@ func TestInboundSSHRouteChangeUpdatesDaemonJSON(t *testing.T) {
 
 	mc := <-wrappedCh
 	var initial InboundSession
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	eventually(t, 2*time.Second, "initial inbound session persisted", func() bool {
 		if ls, ok := readLiveStatus(stateDir); ok && len(ls.InboundSessions) == 1 {
 			initial = ls.InboundSessions[0]
-			break
+			return true
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return false
+	})
 	if initial.Route != "relay" {
 		t.Fatalf("initial route = %q, want %q", initial.Route, "relay")
 	}
@@ -373,14 +370,13 @@ func TestInboundSSHRouteChangeUpdatesDaemonJSON(t *testing.T) {
 	mc.switchRoute("direct-lan")
 
 	var updated InboundSession
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	eventually(t, 2*time.Second, "inbound session route updated to direct-lan", func() bool {
 		if ls, ok := readLiveStatus(stateDir); ok && len(ls.InboundSessions) == 1 && ls.InboundSessions[0].Route == "direct-lan" {
 			updated = ls.InboundSessions[0]
-			break
+			return true
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return false
+	})
 	if updated.Route != "direct-lan" {
 		t.Fatalf("updated route = %q, want %q", updated.Route, "direct-lan")
 	}
@@ -419,19 +415,24 @@ func TestStatusWriterUpdateInboundNoOpAndReconnectPreservesSessions(t *testing.T
 	}
 
 	// Unchanged updateInboundSessions must be a no-op (no file rewrite).
-	stBefore, err := os.Stat(statusFilePath(stateDir))
+	// Backdate mtime deterministically so any rewrite is detected without sleeping.
+	statusPath := statusFilePath(stateDir)
+	stBefore, err := os.Stat(statusPath)
 	if err != nil {
 		t.Fatalf("Stat before: %v", err)
 	}
-	time.Sleep(15 * time.Millisecond)
+	past := stBefore.ModTime().Add(-10 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(statusPath, past, past); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
 	snap := srv.inboundSessionsSnapshot()
 	sw.updateInboundSessions(snap)
-	stAfter, err := os.Stat(statusFilePath(stateDir))
+	stAfter, err := os.Stat(statusPath)
 	if err != nil {
 		t.Fatalf("Stat after: %v", err)
 	}
-	if !stBefore.ModTime().Equal(stAfter.ModTime()) {
-		t.Fatalf("updateInboundSessions rewrote daemon.json on unchanged snapshot (%v -> %v)", stBefore.ModTime(), stAfter.ModTime())
+	if !stAfter.ModTime().Equal(past) {
+		t.Fatalf("updateInboundSessions rewrote daemon.json on unchanged snapshot (%v -> %v)", past, stAfter.ModTime())
 	}
 
 	// Simulate relay reconnect: reconnecting clears live fields, then

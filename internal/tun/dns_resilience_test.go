@@ -200,13 +200,9 @@ func TestDNSFakeIPIsolatedFromStalledUpstream(t *testing.T) {
 		}
 
 		// Wait until dnsSem is completely saturated.
-		deadline := time.Now().Add(2 * time.Second)
-		for len(h.engine.dnsSem) < cap(h.engine.dnsSem) && time.Now().Before(deadline) {
-			time.Sleep(10 * time.Millisecond)
-		}
-		if got, want := len(h.engine.dnsSem), cap(h.engine.dnsSem); got != want {
-			t.Fatalf("dnsSem occupancy = %d, want %d (saturated)", got, want)
-		}
+		eventually(t, 2*time.Second, "dnsSem saturated", func() bool {
+			return len(h.engine.dnsSem) == cap(h.engine.dnsSem)
+		})
 
 		// ActionExit and ActionNode Fake-IP queries over both UDP/53 and TCP/53
 		// must succeed immediately without touching dnsSem.
@@ -263,13 +259,9 @@ func TestDNSFakeIPIsolatedFromStalledUpstream(t *testing.T) {
 			}
 		}
 
-		deadline := time.Now().Add(2 * time.Second)
-		for len(h.engine.dnsSem) < cap(h.engine.dnsSem) && time.Now().Before(deadline) {
-			time.Sleep(10 * time.Millisecond)
-		}
-		if got, want := len(h.engine.dnsSem), cap(h.engine.dnsSem); got != want {
-			t.Fatalf("dnsSem occupancy = %d, want %d (saturated)", got, want)
-		}
+		eventually(t, 2*time.Second, "dnsSem saturated", func() bool {
+			return len(h.engine.dnsSem) == cap(h.engine.dnsSem)
+		})
 
 		// Both UDP/53 and a 65th TCP/53 connection must still serve Fake-IPs immediately.
 		msg := h.queryDNSUDP(t, "after-tcp-stall.example.com", dnsmessage.TypeA)

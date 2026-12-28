@@ -15,6 +15,7 @@ import (
 )
 
 func TestWindowsStopEventSignalsContext(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	ctx, cleanup := watchStopEvent(context.Background(), stateDir)
 	defer cleanup()
@@ -30,6 +31,7 @@ func TestWindowsStopEventSignalsContext(t *testing.T) {
 }
 
 func TestWindowsStopEventCleanupWithoutSignal(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	ctx, cleanup := watchStopEvent(context.Background(), stateDir)
 	cleanup()

@@ -1038,7 +1038,10 @@ func (s *linkSim) ReconnectHistory() []link.ReconnectStatus {
 }
 
 func (s *linkSim) WaitForBackoffCount(minBackoffs int, timeout time.Duration) (int, bool) {
-	deadline := time.Now().Add(timeout)
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		s.mu.Lock()
 		n := 0
@@ -1051,15 +1054,19 @@ func (s *linkSim) WaitForBackoffCount(minBackoffs int, timeout time.Duration) (i
 		if n >= minBackoffs {
 			return n, true
 		}
-		if time.Now().After(deadline) {
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
 			return n, false
 		}
-		time.Sleep(25 * time.Millisecond)
 	}
 }
 
 func (s *linkSim) WaitForLinkState(afterIdx int, want bool, timeout time.Duration) (int, bool) {
-	deadline := time.Now().Add(timeout)
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		s.mu.Lock()
 		for i := afterIdx; i < len(s.linkStates); i++ {
@@ -1069,10 +1076,11 @@ func (s *linkSim) WaitForLinkState(afterIdx int, want bool, timeout time.Duratio
 			}
 		}
 		s.mu.Unlock()
-		if time.Now().After(deadline) {
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
 			return -1, false
 		}
-		time.Sleep(25 * time.Millisecond)
 	}
 }
 

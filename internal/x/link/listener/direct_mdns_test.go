@@ -39,6 +39,7 @@ func testDirectNode(t *testing.T, hub *mdns.Hub, room, name string) *Listener {
 // injected in-process multicast group, and establish a real QUIC +
 // pinned-host-key + room-scoped LAN-token direct connection.
 func TestMDNSTwoNodesZeroRelayLANDirect(t *testing.T) {
+	t.Parallel()
 	hub := mdns.NewHub()
 	room := "airgap-lab-7"
 
@@ -110,6 +111,7 @@ func TestMDNSTwoNodesZeroRelayLANDirect(t *testing.T) {
 }
 
 func TestDirectLANTokenRoomScopeAndPublicRejection(t *testing.T) {
+	t.Parallel()
 	hub := mdns.NewHub()
 	room := "scope-room-1"
 	d := testDirectNode(t, hub, room, "node-s")
@@ -217,6 +219,7 @@ func TestDirectLANTokenRoomScopeAndPublicRejection(t *testing.T) {
 }
 
 func TestDirectMDNSReloadOnNetworkChange(t *testing.T) {
+	t.Parallel()
 	hub := mdns.NewHub()
 	room := "reload-netmon-room"
 	d := testDirectNode(t, hub, room, "node-r")
@@ -253,6 +256,7 @@ func TestDirectMDNSReloadOnNetworkChange(t *testing.T) {
 }
 
 func TestDirectLANTokenRejectsDiagFlag(t *testing.T) {
+	t.Parallel()
 	hub := mdns.NewHub()
 	room := "diag-lan-room"
 	d := testDirectNode(t, hub, room, "node-diag")
@@ -302,8 +306,20 @@ func TestDirectLANTokenRejectsDiagFlag(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LANAuthToken dial failed: %v", err)
 		}
-		// Give any server NewSessionTicket message a brief chance to arrive if minted.
-		time.Sleep(50 * time.Millisecond)
+		// Complete one post-handshake stream round-trip so any server
+		// NewSessionTicket minted at handshake completion has arrived.
+		st, err := conn1.OpenStreamSync(ctx)
+		if err != nil {
+			t.Fatalf("OpenStreamSync: %v", err)
+		}
+		if _, err := st.Write([]byte("x")); err != nil {
+			t.Fatalf("stream Write: %v", err)
+		}
+		var b [1]byte
+		if _, err := st.Read(b[:]); err != nil {
+			t.Fatalf("stream Read: %v", err)
+		}
+		_ = st.Close()
 		_ = conn1.CloseWithError(0, "")
 		if cache.loaded() {
 			t.Fatal("LANAuthToken handshake unexpectedly minted a TLS session ticket")

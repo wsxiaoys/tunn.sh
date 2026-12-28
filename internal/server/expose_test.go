@@ -93,6 +93,7 @@ func startForwardedHTTPServer(t *testing.T, ln net.Listener, handler http.Handle
 }
 
 func TestExposeDisabledRejectsForwardAndSession(t *testing.T) {
+	t.Parallel()
 	s, addr := startSSHTestServer(t) // ExposeDomain == ""
 
 	if s.SSH.ReversePortForwardingCallback != nil {
@@ -122,6 +123,7 @@ func TestExposeDisabledRejectsForwardAndSession(t *testing.T) {
 }
 
 func TestExposeRequiresExposeUser(t *testing.T) {
+	t.Parallel()
 	s, addr := startExposeTestServer(t, Config{})
 
 	signer, key := mintSigner(t)
@@ -148,6 +150,7 @@ func TestExposeRequiresExposeUser(t *testing.T) {
 }
 
 func TestExposeAccessControl(t *testing.T) {
+	t.Parallel()
 	s, addr := startExposeTestServer(t, Config{})
 
 	// Set up room with: a device, an unrestricted node, and a restricted node.
@@ -235,13 +238,12 @@ func TestExposeAccessControl(t *testing.T) {
 }
 
 func TestExposeBindAddrMappingPortZeroAndConflicts(t *testing.T) {
-	origGrace := exposeGraceWindow
-	exposeGraceWindow = 40 * time.Millisecond
-	t.Cleanup(func() { exposeGraceWindow = origGrace })
+	t.Parallel()
 
 	s, addr := startExposeTestServer(t, Config{
-		ExposeDomain: ".EXPOSE.EXAMPLE.COM.",
-		MetricsAddr:  "127.0.0.1:0",
+		ExposeDomain:      ".EXPOSE.EXAMPLE.COM.",
+		MetricsAddr:       "127.0.0.1:0",
+		exposeGraceWindow: 40 * time.Millisecond,
 	})
 	if s.ExposeDomain != "expose.example.com" {
 		t.Fatalf("ExposeDomain = %q, want expose.example.com", s.ExposeDomain)
@@ -338,11 +340,12 @@ func TestExposeSessionFlagsImmediateActivationAccessLogAndTTL(t *testing.T) {
 	// Long grace window proves session activation happens immediately rather
 	// than waiting for the -N fallback, AND proves zero unprotected window
 	// before the session runs.
-	origGrace := exposeGraceWindow
-	exposeGraceWindow = 5 * time.Second
-	t.Cleanup(func() { exposeGraceWindow = origGrace })
+	t.Parallel()
 
-	s, addr := startExposeTestServer(t, Config{ExposeDomain: "expose.example.com"})
+	s, addr := startExposeTestServer(t, Config{
+		ExposeDomain:      "expose.example.com",
+		exposeGraceWindow: 5 * time.Second,
+	})
 
 	signer, key := mintSigner(t)
 	room, err := s.Mesh.Store.CreateRoom(key)
@@ -484,11 +487,9 @@ bannerReady:
 }
 
 func TestExposeMinusNGraceActivationDefaults(t *testing.T) {
-	origGrace := exposeGraceWindow
-	exposeGraceWindow = 100 * time.Millisecond
-	t.Cleanup(func() { exposeGraceWindow = origGrace })
+	t.Parallel()
 
-	s, addr := startExposeTestServer(t, Config{})
+	s, addr := startExposeTestServer(t, Config{exposeGraceWindow: 100 * time.Millisecond})
 	signer, key := mintSigner(t)
 	room, err := s.Mesh.Store.CreateRoom(key)
 	if err != nil {
@@ -539,11 +540,9 @@ func TestExposeMinusNGraceActivationDefaults(t *testing.T) {
 }
 
 func TestExposeCancelForwardAndDisconnectCleanup(t *testing.T) {
-	origGrace := exposeGraceWindow
-	exposeGraceWindow = 40 * time.Millisecond
-	t.Cleanup(func() { exposeGraceWindow = origGrace })
+	t.Parallel()
 
-	s, addr := startExposeTestServer(t, Config{})
+	s, addr := startExposeTestServer(t, Config{exposeGraceWindow: 40 * time.Millisecond})
 	signer, key := mintSigner(t)
 	room, err := s.Mesh.Store.CreateRoom(key)
 	if err != nil {
@@ -590,11 +589,10 @@ func TestExposeCancelForwardAndDisconnectCleanup(t *testing.T) {
 }
 
 func TestExposeInvalidSessionFlagsCleanupPendingAndNoTUI(t *testing.T) {
-	origGrace := exposeGraceWindow
-	exposeGraceWindow = 15 * time.Millisecond
-	t.Cleanup(func() { exposeGraceWindow = origGrace })
+	t.Parallel()
+	const grace = 15 * time.Millisecond
 
-	s, addr := startExposeTestServer(t, Config{})
+	s, addr := startExposeTestServer(t, Config{exposeGraceWindow: grace})
 	signer, key := mintSigner(t)
 	room, err := s.Mesh.Store.CreateRoom(key)
 	if err != nil {
@@ -614,7 +612,7 @@ func TestExposeInvalidSessionFlagsCleanupPendingAndNoTUI(t *testing.T) {
 		t.Fatalf("bad --auth exit code = %d, want 2 (stderr=%q)", code, stderr)
 	}
 	// Wait past exposeGraceWindow to ensure the canceled grace timer never auto-activates.
-	graceCheck := time.NewTimer(2 * exposeGraceWindow)
+	graceCheck := time.NewTimer(2 * grace)
 	<-graceCheck.C
 	webLabel := mustExposeLabel(t, s, room.ID, "web")
 	if _, ok, _ := s.Expose.Lookup(webLabel); ok {
@@ -639,14 +637,13 @@ func TestExposeInvalidSessionFlagsCleanupPendingAndNoTUI(t *testing.T) {
 }
 
 func TestExposeRateLimiterShaping(t *testing.T) {
-	origGrace := exposeGraceWindow
-	exposeGraceWindow = 40 * time.Millisecond
-	t.Cleanup(func() { exposeGraceWindow = origGrace })
+	t.Parallel()
 
 	// Shared per-session NodeRate / NodeBurst shaping check.
 	sLimited, addrLimited := startExposeTestServer(t, Config{
-		NodeRate:  40_000, // 40 KB/s
-		NodeBurst: 4_000,  // 4 KB burst
+		NodeRate:          40_000, // 40 KB/s
+		NodeBurst:         4_000,  // 4 KB burst
+		exposeGraceWindow: 40 * time.Millisecond,
 	})
 	signer2, key2 := mintSigner(t)
 	room2, err := sLimited.Mesh.Store.CreateRoom(key2)
@@ -696,11 +693,12 @@ func TestExposeRateLimiterShaping(t *testing.T) {
 }
 
 func TestExposePTYCtrlCAndNoRoomTUI(t *testing.T) {
-	origGrace := exposeGraceWindow
-	exposeGraceWindow = 5 * time.Second
-	t.Cleanup(func() { exposeGraceWindow = origGrace })
+	t.Parallel()
 
-	s, addr := startExposeTestServer(t, Config{ExposeDomain: "expose.example.com"})
+	s, addr := startExposeTestServer(t, Config{
+		ExposeDomain:      "expose.example.com",
+		exposeGraceWindow: 5 * time.Second,
+	})
 	signer, key := mintSigner(t)
 	room, err := s.Mesh.Store.CreateRoom(key)
 	if err != nil {
@@ -874,6 +872,7 @@ func TestFormatExposeAccessLogSanitizesControlChars(t *testing.T) {
 }
 
 func TestExposeInvalidSessionBeforeForwardClosesConnState(t *testing.T) {
+	t.Parallel()
 	s, addr := startExposeTestServer(t, Config{})
 	signer, key := mintSigner(t)
 	if _, err := s.Mesh.Store.CreateRoom(key); err != nil {
@@ -1041,18 +1040,16 @@ func readExposeBanner(t *testing.T, r io.Reader, timeout time.Duration) (string,
 }
 
 func TestExposeSessionWaitsForSlowStoreLookup(t *testing.T) {
-	origGrace := exposeGraceWindow
-	origWait := exposeSessionForwardWait
-	exposeGraceWindow = 5 * time.Second
+	t.Parallel()
 	// Deliberately short so we can verify in-flight forward tracking (not the
 	// arrival grace timer) keeps the session waiting until Lookup is released.
-	exposeSessionForwardWait = 15 * time.Millisecond
-	t.Cleanup(func() {
-		exposeGraceWindow = origGrace
-		exposeSessionForwardWait = origWait
-	})
+	const forwardWait = 15 * time.Millisecond
 
-	s, addr := startExposeTestServer(t, Config{ExposeDomain: "expose.example.com"})
+	s, addr := startExposeTestServer(t, Config{
+		ExposeDomain:             "expose.example.com",
+		exposeGraceWindow:        5 * time.Second,
+		exposeSessionForwardWait: forwardWait,
+	})
 	hook := installLookupHook(s)
 	signer, key := mintSigner(t)
 	room, err := s.Mesh.Store.CreateRoom(key)
@@ -1119,7 +1116,7 @@ func TestExposeSessionWaitsForSlowStoreLookup(t *testing.T) {
 	}
 	// Hold Lookup past exposeSessionForwardWait to prove in-flight tracking keeps
 	// the session waiting, then release deterministically.
-	waitPastArrival := time.NewTimer(2 * exposeSessionForwardWait)
+	waitPastArrival := time.NewTimer(2 * forwardWait)
 	<-waitPastArrival.C
 	unblockLookup()
 
@@ -1158,18 +1155,14 @@ func TestExposeSessionWaitsForSlowStoreLookup(t *testing.T) {
 }
 
 func TestExposeSessionWaitsForSlowRegister(t *testing.T) {
-	origGrace := exposeGraceWindow
-	origWait := exposeSessionForwardWait
-	origHook := exposeBeforeRegisterHook
-	exposeGraceWindow = 5 * time.Second
-	exposeSessionForwardWait = 15 * time.Millisecond
-	t.Cleanup(func() {
-		exposeGraceWindow = origGrace
-		exposeSessionForwardWait = origWait
-		exposeBeforeRegisterHook = origHook
-	})
+	t.Parallel()
+	const forwardWait = 15 * time.Millisecond
 
-	s, addr := startExposeTestServer(t, Config{ExposeDomain: "expose.example.com"})
+	s, addr := startExposeTestServer(t, Config{
+		ExposeDomain:             "expose.example.com",
+		exposeGraceWindow:        5 * time.Second,
+		exposeSessionForwardWait: forwardWait,
+	})
 	hook := installLookupHook(s)
 	signer, key := mintSigner(t)
 	room, err := s.Mesh.Store.CreateRoom(key)
@@ -1183,10 +1176,10 @@ func TestExposeSessionWaitsForSlowRegister(t *testing.T) {
 	var releaseOnce sync.Once
 	unblockRegister := func() { releaseOnce.Do(func() { close(releaseRegister) }) }
 	t.Cleanup(unblockRegister)
-	exposeBeforeRegisterHook = func(_, _ string) {
+	s.setExposeBeforeRegisterHook(func(_, _ string) {
 		once.Do(func() { close(inRegister) })
 		<-releaseRegister
-	}
+	})
 
 	c := dialSSHAs(t, addr, "expose", signer)
 	type listenRes struct {
@@ -1232,7 +1225,7 @@ func TestExposeSessionWaitsForSlowRegister(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for expose session to reach Store.Lookup")
 	}
-	waitPastArrival := time.NewTimer(2 * exposeSessionForwardWait)
+	waitPastArrival := time.NewTimer(2 * forwardWait)
 	<-waitPastArrival.C
 	unblockRegister()
 
@@ -1272,16 +1265,8 @@ func TestExposeSessionWaitsForSlowRegister(t *testing.T) {
 }
 
 func TestExposeSessionCatchesDelayedTCPIPForward(t *testing.T) {
-	origGrace := exposeGraceWindow
-	origWait := exposeSessionForwardWait
-	origHook := exposeBeforeRegisterHook
-	exposeGraceWindow = 5 * time.Second
-	exposeSessionForwardWait = 40 * time.Millisecond
-	t.Cleanup(func() {
-		exposeGraceWindow = origGrace
-		exposeSessionForwardWait = origWait
-		exposeBeforeRegisterHook = origHook
-	})
+	t.Parallel()
+	const forwardWait = 40 * time.Millisecond
 
 	// Gate Register past exposeSessionForwardWait to also verify that once the
 	// delayed tcpip-forward arrives, the arrival timer is canceled and the
@@ -1291,12 +1276,15 @@ func TestExposeSessionCatchesDelayedTCPIPForward(t *testing.T) {
 	var regOnce, releaseOnce sync.Once
 	unblockRegister := func() { releaseOnce.Do(func() { close(releaseRegister) }) }
 	t.Cleanup(unblockRegister)
-	exposeBeforeRegisterHook = func(_, _ string) {
-		regOnce.Do(func() { close(inRegister) })
-		<-releaseRegister
-	}
-
-	s, addr := startExposeTestServer(t, Config{ExposeDomain: "expose.example.com"})
+	s, addr := startExposeTestServer(t, Config{
+		ExposeDomain:             "expose.example.com",
+		exposeGraceWindow:        5 * time.Second,
+		exposeSessionForwardWait: forwardWait,
+		exposeBeforeRegisterHook: func(_, _ string) {
+			regOnce.Do(func() { close(inRegister) })
+			<-releaseRegister
+		},
+	})
 	hook := installLookupHook(s)
 	signer, key := mintSigner(t)
 	room, err := s.Mesh.Store.CreateRoom(key)
@@ -1351,7 +1339,7 @@ func TestExposeSessionCatchesDelayedTCPIPForward(t *testing.T) {
 	}
 	// Hold Register longer than exposeSessionForwardWait to prove the arrival
 	// timer was canceled when the forward became in-flight.
-	waitPastArrival := time.NewTimer(exposeSessionForwardWait + 20*time.Millisecond)
+	waitPastArrival := time.NewTimer(forwardWait + 20*time.Millisecond)
 	<-waitPastArrival.C
 	unblockRegister()
 
@@ -1388,12 +1376,14 @@ func TestExposeSessionCatchesDelayedTCPIPForward(t *testing.T) {
 }
 
 func TestExposeRejectedForwardExitsSessionPromptly(t *testing.T) {
-	origWait := exposeSessionForwardWait
+	t.Parallel()
 	// Long arrival grace window so any accidental wait would be unmistakable.
-	exposeSessionForwardWait = 3 * time.Second
-	t.Cleanup(func() { exposeSessionForwardWait = origWait })
+	const forwardWait = 3 * time.Second
 
-	s, addr := startExposeTestServer(t, Config{ExposeDomain: "expose.example.com"})
+	s, addr := startExposeTestServer(t, Config{
+		ExposeDomain:             "expose.example.com",
+		exposeSessionForwardWait: forwardWait,
+	})
 	hook := installLookupHook(s)
 	signer1, key1 := mintSigner(t)
 	room, err := s.Mesh.Store.CreateRoom(key1)
@@ -1417,7 +1407,7 @@ func TestExposeRejectedForwardExitsSessionPromptly(t *testing.T) {
 		t.Fatalf("rejected-invalid session = (code=%d, stderr=%q), want code 1 and no forwarded ports", code, stderr)
 	}
 	if elapsed > 1*time.Second {
-		t.Fatalf("rejected-invalid session took %v, want immediate exit (<< %v)", elapsed, exposeSessionForwardWait)
+		t.Fatalf("rejected-invalid session took %v, want immediate exit (<< %v)", elapsed, forwardWait)
 	}
 
 	// 2. Conflict rejected WHILE session is waiting -> session wakes immediately.
@@ -1463,7 +1453,7 @@ func TestExposeRejectedForwardExitsSessionPromptly(t *testing.T) {
 			t.Fatalf("conflict session = (code=%d, stderr=%q), want code 1 and no forwarded ports", res.code, res.stderr)
 		}
 		if elapsed > 1*time.Second {
-			t.Fatalf("conflict session took %v, want prompt exit (<< %v)", elapsed, exposeSessionForwardWait)
+			t.Fatalf("conflict session took %v, want prompt exit (<< %v)", elapsed, forwardWait)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for session to exit after rejected conflict forward")
@@ -1471,23 +1461,20 @@ func TestExposeRejectedForwardExitsSessionPromptly(t *testing.T) {
 }
 
 func TestExposeMultipleForwardsWithSlowRegistration(t *testing.T) {
-	origGrace := exposeGraceWindow
-	origWait := exposeSessionForwardWait
-	origHook := exposeBeforeRegisterHook
-	exposeGraceWindow = 5 * time.Second
-	exposeSessionForwardWait = 80 * time.Millisecond
-	t.Cleanup(func() {
-		exposeGraceWindow = origGrace
-		exposeSessionForwardWait = origWait
-		exposeBeforeRegisterHook = origHook
-	})
+	t.Parallel()
+	const forwardWait = 80 * time.Millisecond
 
 	// Part 1: Two concurrent in-flight handleExposeTCPIPForward calls block in
 	// Register simultaneously while handleExposeSession waits -> BOTH URLs
 	// appear inside the initial "tunn.sh expose active:" banner before
 	// "Press Ctrl-C to stop.".
 	t.Run("concurrent_in_flight_banner", func(t *testing.T) {
-		s, _ := startExposeTestServer(t, Config{ExposeDomain: "expose.example.com"})
+		t.Parallel()
+		s, _ := startExposeTestServer(t, Config{
+			ExposeDomain:             "expose.example.com",
+			exposeGraceWindow:        5 * time.Second,
+			exposeSessionForwardWait: forwardWait,
+		})
 		signer, key := mintSigner(t)
 		room, err := s.Mesh.Store.CreateRoom(key)
 		if err != nil {
@@ -1501,12 +1488,12 @@ func TestExposeMultipleForwardsWithSlowRegistration(t *testing.T) {
 		bothInRegister := make(chan struct{})
 		releaseRegister := make(chan struct{})
 		var arrived atomic.Int32
-		exposeBeforeRegisterHook = func(_, _ string) {
+		s.setExposeBeforeRegisterHook(func(_, _ string) {
 			if arrived.Add(1) == 2 {
 				close(bothInRegister)
 			}
 			<-releaseRegister
-		}
+		})
 
 		connCtx, cancelConn := context.WithCancel(context.Background())
 		defer cancelConn()
@@ -1595,19 +1582,24 @@ func TestExposeMultipleForwardsWithSlowRegistration(t *testing.T) {
 	// Part 2: Pipelined real SSH connection with two -R forwards and slow
 	// registration -> both URLs appear in session stdout and serve HTTP 200.
 	t.Run("pipelined_real_ssh", func(t *testing.T) {
+		t.Parallel()
 		firstInRegister := make(chan struct{})
 		releaseFirst := make(chan struct{})
 		var regArrived atomic.Int32
 		var releaseOnce sync.Once
 		unblockFirst := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
 		t.Cleanup(unblockFirst)
-		exposeBeforeRegisterHook = func(_, _ string) {
-			if regArrived.Add(1) == 1 {
-				close(firstInRegister)
-				<-releaseFirst
-			}
-		}
-		s, addr := startExposeTestServer(t, Config{ExposeDomain: "expose.example.com"})
+		s, addr := startExposeTestServer(t, Config{
+			ExposeDomain:             "expose.example.com",
+			exposeGraceWindow:        5 * time.Second,
+			exposeSessionForwardWait: forwardWait,
+			exposeBeforeRegisterHook: func(_, _ string) {
+				if regArrived.Add(1) == 1 {
+					close(firstInRegister)
+					<-releaseFirst
+				}
+			},
+		})
 		hook := installLookupHook(s)
 		signer, key := mintSigner(t)
 		room, err := s.Mesh.Store.CreateRoom(key)
@@ -1721,11 +1713,12 @@ func TestExposeMultipleForwardsWithSlowRegistration(t *testing.T) {
 }
 
 func TestExposeNoForwardFailsAfterGraceWait(t *testing.T) {
-	origWait := exposeSessionForwardWait
-	exposeSessionForwardWait = 50 * time.Millisecond
-	t.Cleanup(func() { exposeSessionForwardWait = origWait })
+	t.Parallel()
 
-	s, addr := startExposeTestServer(t, Config{ExposeDomain: "expose.example.com"})
+	s, addr := startExposeTestServer(t, Config{
+		ExposeDomain:             "expose.example.com",
+		exposeSessionForwardWait: 50 * time.Millisecond,
+	})
 	signer, key := mintSigner(t)
 	if _, err := s.Mesh.Store.CreateRoom(key); err != nil {
 		t.Fatal(err)
@@ -1744,7 +1737,7 @@ func TestExposeNoForwardFailsAfterGraceWait(t *testing.T) {
 	}
 
 	// 2. --help and invalid flags bypass the wait completely (immediate return).
-	exposeSessionForwardWait = 3 * time.Second
+	s.setExposeSessionForwardWait(3 * time.Second)
 	cHelp := dialSSHAs(t, addr, "expose", signer)
 	start = time.Now()
 	stdout, _, code := runSSH(t, cHelp, "--help")
@@ -1767,18 +1760,13 @@ func TestExposeNoForwardFailsAfterGraceWait(t *testing.T) {
 }
 
 func TestExposeSessionCancelWhileWaitingForBlockedForward(t *testing.T) {
-	origGrace := exposeGraceWindow
-	origWait := exposeSessionForwardWait
-	origHook := exposeBeforeRegisterHook
-	exposeGraceWindow = 5 * time.Second
-	exposeSessionForwardWait = 500 * time.Millisecond
-	t.Cleanup(func() {
-		exposeGraceWindow = origGrace
-		exposeSessionForwardWait = origWait
-		exposeBeforeRegisterHook = origHook
-	})
+	t.Parallel()
 
-	s, addr := startExposeTestServer(t, Config{ExposeDomain: "expose.example.com"})
+	s, addr := startExposeTestServer(t, Config{
+		ExposeDomain:             "expose.example.com",
+		exposeGraceWindow:        5 * time.Second,
+		exposeSessionForwardWait: 500 * time.Millisecond,
+	})
 	hook := installLookupHook(s)
 	signer, key := mintSigner(t)
 	if _, err := s.Mesh.Store.CreateRoom(key); err != nil {
@@ -1820,10 +1808,10 @@ func TestExposeSessionCancelWhileWaitingForBlockedForward(t *testing.T) {
 		inRegister := make(chan struct{})
 		releaseRegister := make(chan struct{})
 		var once sync.Once
-		exposeBeforeRegisterHook = func(_, _ string) {
+		s.setExposeBeforeRegisterHook(func(_, _ string) {
 			once.Do(func() { close(inRegister) })
 			<-releaseRegister
-		}
+		})
 
 		c := dialSSHAs(t, addr, "expose", signer)
 		listenDone := make(chan error, 1)

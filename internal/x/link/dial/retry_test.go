@@ -205,6 +205,7 @@ func TestTransientDialError(t *testing.T) {
 }
 
 func TestNoPathErrorMatchesErrNoDirectPath(t *testing.T) {
+	t.Parallel()
 	err := &noPathError{target: "gpu2.tunn"}
 	if !errors.Is(err, ErrNoDirectPath) {
 		t.Fatalf("errors.Is(%v, ErrNoDirectPath) = false, want true", err)

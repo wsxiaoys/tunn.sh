@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"runtime"
 	"testing"
 	"time"
 
@@ -127,7 +128,7 @@ func TestDirectHealthSilentBlackholeQUIC(t *testing.T) {
 					if _, err := st.Write(payload); err != nil {
 						return
 					}
-					time.Sleep(2 * time.Millisecond)
+					runtime.Gosched()
 				}
 			}
 			// Send two batches separated by polls so DegradeTracker observes two

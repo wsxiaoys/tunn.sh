@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -85,6 +86,11 @@ type Config struct {
 	// ExposeDomain is the dedicated public domain for ssh -R web expose
 	// (e.g. "expose.example.com"). Empty disables public expose completely.
 	ExposeDomain string
+
+	// Unexported per-server test overrides for expose timing/hooks.
+	exposeGraceWindow        time.Duration
+	exposeSessionForwardWait time.Duration
+	exposeBeforeRegisterHook func(roomID, bindName string)
 }
 
 // The hosted page and relay. A pairing link names the relay only when it
@@ -128,10 +134,16 @@ type Server struct {
 	shutdownCtx    context.Context
 	shutdownCancel context.CancelFunc
 	meshStop       func()
-	sweepStop      func()
-	stopOnce       sync.Once
-	sshListenersMu sync.Mutex
-	sshListeners   []net.Listener
+
+	// Per-server overrides for package-level expose timing/test hooks so tests
+	// can run in parallel without mutating package globals.
+	exposeGraceWindow        time.Duration
+	exposeSessionForwardWait atomic.Int64
+	exposeBeforeRegisterHook atomic.Pointer[func(roomID, bindName string)]
+	sweepStop                func()
+	stopOnce                 sync.Once
+	sshListenersMu           sync.Mutex
+	sshListeners             []net.Listener
 
 	clients           *clientSet
 	callers           *callerSessions // the live ssh -J sessions this edge granted
@@ -225,6 +237,14 @@ func New(cfg Config) (*Server, error) {
 	s.meshStop = lv.stopMesh
 	lvAttached = true
 	s.DownloadBaseURL = dlBaseURL
+	s.exposeGraceWindow = cfg.exposeGraceWindow
+	if cfg.exposeSessionForwardWait > 0 {
+		s.exposeSessionForwardWait.Store(int64(cfg.exposeSessionForwardWait))
+	}
+	if cfg.exposeBeforeRegisterHook != nil {
+		fn := cfg.exposeBeforeRegisterHook
+		s.exposeBeforeRegisterHook.Store(&fn)
+	}
 	s.clients = clients
 	s.callers = newCallerSessions(lv.mesh.Store)
 	s.Mesh.Metrics = m

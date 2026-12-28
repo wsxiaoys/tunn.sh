@@ -528,12 +528,10 @@ func TestNetmonPublishesCandidates(t *testing.T) {
 // refreshStun (even across multiple keepalive intervals and netmon events).
 func TestKeepaliveLoopDisabledStunNeverRefreshes(t *testing.T) {
 	t.Parallel()
-	changes := make(chan link.NetChange, 1)
 	dl, err := New(Config{
 		HostKey:     hostKey(t),
 		Stun:        StunConfig{Primary: "off"},
 		DisableMDNS: true,
-		NetMonitor:  chanNetMonitor{ch: changes},
 		Log:         io.Discard,
 	})
 	if err != nil || dl == nil {
@@ -543,17 +541,23 @@ func TestKeepaliveLoopDisabledStunNeverRefreshes(t *testing.T) {
 
 	dl.stun.keepaliveInterval = 10 * time.Millisecond
 
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		dl.keepaliveLoop(ctx)
-	}()
+	synctest.Test(t, func(t *testing.T) {
+		changes := make(chan link.NetChange, 1)
+		dl.stun.subscribeNetmon = func(context.Context) (<-chan link.NetChange, func()) {
+			return changes, func() {}
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			dl.keepaliveLoop(ctx)
+		}()
 
-	changes <- link.NetChange{Reason: link.NetChangeIface}
-	time.Sleep(60 * time.Millisecond)
-	cancel()
-	<-done
+		changes <- link.NetChange{Reason: link.NetChangeIface}
+		time.Sleep(60 * time.Millisecond)
+		cancel()
+		<-done
+	})
 
 	if got := dl.stun.refreshCount.Load(); got != 0 {
 		t.Fatalf("stunRefreshCount = %d with STUN disabled, want 0", got)

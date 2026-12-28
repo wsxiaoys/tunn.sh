@@ -1347,8 +1347,10 @@ func TestSignalClientRetireNonStaleReturnsPromptly(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := fi.ModTime().Add(50 * time.Millisecond)
-	for time.Now().Before(before) {
-		time.Sleep(time.Millisecond)
+	if d := time.Until(before); d > 0 {
+		timer := time.NewTimer(d)
+		<-timer.C
+		timer.Stop()
 	}
 
 	go func() { done <- serveSignalMux(ctx, ln, upLocal, time.Minute, nil) }()
@@ -1939,13 +1941,7 @@ func TestRunSignalProxyUplinkLazyReuseAndTeardown(t *testing.T) {
 	if _, err := os.Stat(sock); !os.IsNotExist(err) {
 		t.Fatalf("socket %s still exists after teardown (err=%v)", sock, err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for !remoteClosed.Load() && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !remoteClosed.Load() {
-		t.Fatal("uplink stream was not closed on teardown")
-	}
+	eventually(t, 2*time.Second, "uplink stream closed on teardown", remoteClosed.Load)
 }
 
 // TestRunSignalProxyUplinkFallbackToSSH verifies that when OpenUplink fails and
@@ -2405,6 +2401,8 @@ func TestCLISignalPingBlackholeAndColdWake(t *testing.T) {
 		})
 
 		var pings atomic.Int32
+		pingReplied := make(chan struct{})
+		var pingOnce sync.Once
 		go func() {
 			br := bufio.NewReader(upRemote)
 			var wmu sync.Mutex
@@ -2422,10 +2420,15 @@ func TestCLISignalPingBlackholeAndColdWake(t *testing.T) {
 				case proto.SignalOpPing:
 					pings.Add(1)
 					write(proto.SignalResp{ID: req.ID, OK: true})
+					pingOnce.Do(func() { close(pingReplied) })
 				case proto.SignalOpResolve:
 					go func(id uint64) {
-						// Slow cold wake: 300ms > pingThreshold + pingTimeout (120ms).
-						time.Sleep(300 * time.Millisecond)
+						// Hold cold wake until after at least one liveness ping round-trip.
+						select {
+						case <-pingReplied:
+						case <-ctx.Done():
+							return
+						}
 						b, _ := json.Marshal(proto.ResolveInfo{Name: "cold-gpu", Candidates: []link.Candidate{}})
 						write(proto.SignalResp{ID: id, OK: true, Payload: b})
 					}(req.ID)

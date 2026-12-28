@@ -349,6 +349,7 @@ func TestInstallCmdPersistsSSH443FromEnv(t *testing.T) {
 }
 
 func TestShortStateDir(t *testing.T) {
+	t.Parallel()
 	short := "/tmp/short"
 	if needShortStateDir("linux", short) {
 		t.Fatalf("needShortStateDir(linux, %q) = true, want false", short)

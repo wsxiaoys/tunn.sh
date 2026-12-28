@@ -13,6 +13,7 @@ import (
 // as it does for one on the caller's own edge; a node whose edge reports no
 // region renders without one.
 func TestCrossEdgeInfoShowsRegion(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	a := newRedisServerIn(t, mr, freeEdgeAddr(t), "sjc")
 	b := newRedisServerIn(t, mr, freeEdgeAddr(t), "")

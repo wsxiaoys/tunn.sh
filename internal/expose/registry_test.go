@@ -37,14 +37,23 @@ func testKey(t *testing.T) string {
 
 func waitFor(t *testing.T, desc string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(15 * time.Millisecond)
+	if cond() {
+		return
 	}
-	t.Fatalf("timed out waiting for %s", desc)
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if cond() {
+				return
+			}
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for %s", desc)
+		}
+	}
 }
 
 func TestLocalRegisterLookupConflictAndUnregister(t *testing.T) {
