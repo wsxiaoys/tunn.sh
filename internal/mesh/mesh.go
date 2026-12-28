@@ -443,6 +443,9 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 	// welcome is already reachable on this edge.
 	m.register(n)
 	defer m.unregister(n)
+	_, isDevice := room.DeviceByKey(nd.Key)
+	selfRestricted := nd.Restricted
+	selfIsDevice := isDevice
 	if err := n.pushWelcome(proto.Msg{
 		Type: proto.TypeWelcome, Version: proto.Version,
 		Room: room.ID, Name: nd.Name, NodeKey: n.Key,
@@ -452,6 +455,8 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 		RotateChallenge: rotateChallenge,
 		AuthorizedKeys:  CallerKeys(room, nd),
 		LiveCounts:      m.hasLiveSubscriberInRoom(room),
+		SelfRestricted:  &selfRestricted,
+		SelfIsDevice:    &selfIsDevice,
 	}); err != nil {
 		return err
 	}

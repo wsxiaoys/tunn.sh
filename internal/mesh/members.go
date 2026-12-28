@@ -280,10 +280,15 @@ func (m *Mesh) syncKeys(roomID string) {
 		if !ok {
 			continue // being kicked
 		}
+		_, isDevice := room.DeviceByKey(nd.Key)
+		selfRestricted := nd.Restricted
+		selfIsDevice := isDevice
 		n.control(proto.Msg{
 			Type:           proto.TypeKeys,
 			AuthorizedKeys: CallerKeys(room, nd),
 			LiveCounts:     liveCounts,
+			SelfRestricted: &selfRestricted,
+			SelfIsDevice:   &selfIsDevice,
 		})
 	}
 }

@@ -1720,3 +1720,62 @@ func TestRotateKeyProtocol(t *testing.T) {
 		}
 	})
 }
+
+func TestTypeWelcomeAndTypeKeysIncludeSelfRestrictedAndSelfIsDevice(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+
+	// Add a dual Device+Node key (admin key also enrolled as a restricted node).
+	if _, err := f.m.AddNodeWithOptions(f.room, f.admin, store.AddNodeOptions{Name: "laptop", Restricted: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	laptop := connectNode(t, f.m, f.admin)
+	gpu := connectNode(t, f.m, f.gpu)
+
+	if laptop.w.SelfRestricted == nil || !*laptop.w.SelfRestricted || laptop.w.SelfIsDevice == nil || !*laptop.w.SelfIsDevice {
+		t.Fatalf("laptop welcome = (SelfRestricted=%v, SelfIsDevice=%v), want (true, true)",
+			laptop.w.SelfRestricted, laptop.w.SelfIsDevice)
+	}
+	if gpu.w.SelfRestricted == nil || *gpu.w.SelfRestricted || gpu.w.SelfIsDevice == nil || *gpu.w.SelfIsDevice {
+		t.Fatalf("gpu welcome = (SelfRestricted=%v, SelfIsDevice=%v), want (false, false)",
+			gpu.w.SelfRestricted, gpu.w.SelfIsDevice)
+	}
+
+	// Unrestrict laptop: both laptop and gpu receive TypeKeys with accurate self flags.
+	if _, err := f.m.SetNodeRestricted(f.room, "laptop", false); err != nil {
+		t.Fatal(err)
+	}
+	lapMsg := recvUntilType(t, laptop.ctrl, proto.TypeKeys)
+	if lapMsg.SelfRestricted == nil || *lapMsg.SelfRestricted || lapMsg.SelfIsDevice == nil || !*lapMsg.SelfIsDevice {
+		t.Fatalf("laptop after unrestrict = (SelfRestricted=%v, SelfIsDevice=%v), want (false, true)",
+			lapMsg.SelfRestricted, lapMsg.SelfIsDevice)
+	}
+	gpuMsg := recvUntilType(t, gpu.ctrl, proto.TypeKeys)
+	if gpuMsg.SelfRestricted == nil || *gpuMsg.SelfRestricted || gpuMsg.SelfIsDevice == nil || *gpuMsg.SelfIsDevice {
+		t.Fatalf("gpu after laptop unrestrict = (SelfRestricted=%v, SelfIsDevice=%v), want (false, false)",
+			gpuMsg.SelfRestricted, gpuMsg.SelfIsDevice)
+	}
+
+	// Restrict gpu via EditNode: gpu immediately receives TypeKeys with SelfRestricted=true.
+	restr := true
+	if _, err := f.m.EditNode(f.room, "gpu", store.EditNodeOptions{Restricted: &restr}); err != nil {
+		t.Fatal(err)
+	}
+	gpuMsg = recvUntilType(t, gpu.ctrl, proto.TypeKeys)
+	if gpuMsg.SelfRestricted == nil || !*gpuMsg.SelfRestricted || gpuMsg.SelfIsDevice == nil || *gpuMsg.SelfIsDevice {
+		t.Fatalf("gpu after EditNode restrict = (SelfRestricted=%v, SelfIsDevice=%v), want (true, false)",
+			gpuMsg.SelfRestricted, gpuMsg.SelfIsDevice)
+	}
+	_ = recvUntilType(t, laptop.ctrl, proto.TypeKeys)
+
+	// Promote gpu to a Device too: gpu receives TypeKeys with SelfIsDevice=true.
+	if _, err := f.m.AddDevice(f.room, f.gpu, "gpu"); err != nil {
+		t.Fatal(err)
+	}
+	gpuMsg = recvUntilType(t, gpu.ctrl, proto.TypeKeys)
+	if gpuMsg.SelfRestricted == nil || !*gpuMsg.SelfRestricted || gpuMsg.SelfIsDevice == nil || !*gpuMsg.SelfIsDevice {
+		t.Fatalf("gpu after AddDevice = (SelfRestricted=%v, SelfIsDevice=%v), want (true, true)",
+			gpuMsg.SelfRestricted, gpuMsg.SelfIsDevice)
+	}
+}

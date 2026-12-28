@@ -157,30 +157,33 @@ func runConnect(args []string, stderr io.Writer) int {
 		enrollRes = res
 		cfg.UseHostKey = true
 		cfg.NoSSHIdentity = enrollRes.Restricted
+		cfg.HasLocalDevice = ticketVal != ""
 	}
 
 	if foreground {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		supCfg := daemonSupervisorConfig{
-			Mode:                  daemonModeForegroundNode,
-			RelayOverride:         cfg.Server,
-			RelaySet:              true,
-			ShellOverride:         cfg.Shell,
-			ShellSet:              true,
-			PeerRelayOverride:     !cfg.NoRelay,
-			PeerRelaySet:          true,
-			MDNSOverride:          !cfg.NoMDNS,
-			MDNSSet:               true,
-			DirectPortOverride:    cfg.DirectPort,
-			DirectPortSet:         true,
-			UseHostKeyOverride:    cfg.UseHostKey,
-			UseHostKeySet:         enrolling,
-			NoSSHIdentityOverride: cfg.NoSSHIdentity,
-			NoSSHIdentitySet:      enrolling,
-			NoPanel:               true,
-			SkipLogFile:           true,
-			ExtraLog:              stderr,
+			Mode:                   daemonModeForegroundNode,
+			RelayOverride:          cfg.Server,
+			RelaySet:               true,
+			ShellOverride:          cfg.Shell,
+			ShellSet:               true,
+			PeerRelayOverride:      !cfg.NoRelay,
+			PeerRelaySet:           true,
+			MDNSOverride:           !cfg.NoMDNS,
+			MDNSSet:                true,
+			DirectPortOverride:     cfg.DirectPort,
+			DirectPortSet:          true,
+			UseHostKeyOverride:     cfg.UseHostKey,
+			UseHostKeySet:          enrolling,
+			NoSSHIdentityOverride:  cfg.NoSSHIdentity,
+			NoSSHIdentitySet:       enrolling,
+			HasLocalDeviceOverride: cfg.HasLocalDevice,
+			HasLocalDeviceSet:      enrolling,
+			NoPanel:                true,
+			SkipLogFile:            true,
+			ExtraLog:               stderr,
 		}
 		return runUnifiedDaemon(ctx, supCfg, stderr)
 	}
@@ -236,6 +239,9 @@ func runConnect(args []string, stderr io.Writer) int {
 		if enrolling {
 			cur.Node.UseHostKey = true
 			cur.Node.NoSSHIdentity = enrollRes.Restricted
+			if ticketVal != "" {
+				cur.Node.HasLocalDevice = true
+			}
 		}
 		return nil
 	})
@@ -245,6 +251,7 @@ func runConnect(args []string, stderr io.Writer) int {
 	}
 	cfg.UseHostKey = updatedPrefs.Node.UseHostKey
 	cfg.NoSSHIdentity = updatedPrefs.Node.NoSSHIdentity
+	cfg.HasLocalDevice = updatedPrefs.Node.HasLocalDevice || updatedPrefs.Device.Enabled
 
 	var sshStatus string
 	if chosen.SSHConfig {

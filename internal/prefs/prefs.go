@@ -46,13 +46,14 @@ const MaxExposeNameLen = naming.MaxDNSLabelLen - 1 - 8
 
 // NodePrefs stores persistent local node daemon settings.
 type NodePrefs struct {
-	Enabled       bool   `json:"enabled,omitempty"`
-	Shell         string `json:"shell,omitempty"`
-	PeerRelay     bool   `json:"peer_relay"`
-	MDNS          bool   `json:"mdns"`
-	DirectPort    int    `json:"direct_port,omitempty"`
-	UseHostKey    bool   `json:"use_host_key,omitempty"`
-	NoSSHIdentity bool   `json:"no_ssh_identity,omitempty"`
+	Enabled        bool   `json:"enabled,omitempty"`
+	Shell          string `json:"shell,omitempty"`
+	PeerRelay      bool   `json:"peer_relay"`
+	MDNS           bool   `json:"mdns"`
+	DirectPort     int    `json:"direct_port,omitempty"`
+	UseHostKey     bool   `json:"use_host_key,omitempty"`
+	NoSSHIdentity  bool   `json:"no_ssh_identity,omitempty"`
+	HasLocalDevice bool   `json:"has_local_device,omitempty"`
 }
 
 // DevicePrefs stores persistent local device (proxy/PAC) settings.

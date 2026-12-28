@@ -131,16 +131,24 @@ flowchart LR
   uplink isolates itself with `IdentityAgent=none`, a Device+Node machine keeps
   its interactive Device key (e.g., Secretive Touch ID or YubiKey) completely
   decoupled from the unattended background daemon.
-- **Default `Restricted: true` for Device self-enrolled nodes:** When an
-  existing `device` runs `ssh tunn.sh connect | sh`, the relay does **not**
-  enroll the interactive Device key as a node. Instead, it mints a short-lived
-  (5-minute), single-use, `Room.Rev`-bound enrollment ticket (`--enroll-ticket`)
-  with `Restricted: true` by default. Local `tunn connect` redeems the ticket
-  with `$data/host_ed25519` and writes `~/.ssh/config.d/tunn.conf` without
-  `IdentityFile`. Because the self-enrolled node defaults to `Restricted: true`,
-  an attacker who steals the unencrypted `host_ed25519` key from disk cannot
-  laterally SSH from that machine into other nodes in the room (human outbound
-  SSH continues to require the protected Device key).
+- **Default `Restricted: true` for Device self-enrolled nodes & split `tunn.conf`
+  live sync:** When an existing `device` runs `ssh tunn.sh connect | sh`, the
+  relay does **not** enroll the interactive Device key as a node. Instead, it
+  mints a short-lived (5-minute), single-use, `Room.Rev`-bound enrollment ticket
+  (`--enroll-ticket`) with `Restricted: true` by default. Local `tunn connect`
+  redeems the ticket with `$data/host_ed25519` and omits `IdentityFile` from
+  both `Host tunn.sh` and `Host *.tunn` in `~/.ssh/config.d/tunn.conf`, so both
+  room admin (`ssh tunn.sh`) and outbound peer SSH (`ssh <peer>.tunn`) continue
+  to require the protected Device key (e.g., Secretive Touch ID) and an attacker
+  who steals `host_ed25519` from disk cannot laterally SSH into other nodes. If
+  an admin explicitly unchecks `Restricted` in the TUI or mobile app for
+  remote-controlled workflows, the relay pushes the updated flag over the
+  control stream and the daemon updates `~/.ssh/config.d/tunn.conf` live:
+  `Host tunn.sh` remains free of `IdentityFile` (room administration stays
+  Touch-ID-gated; use the mobile app while away), while `Host *.tunn` pins
+  `$data/host_ed25519` with `IdentitiesOnly yes` and `IdentityAgent none` so
+  remote sessions can reach peer nodes unattended without exposing room-admin
+  privileges. Re-enabling `Restricted` strips those directives live.
 - **Algorithm-agnostic `RotateKey` protocol (`TypeRotateKey` / `TypeRotateKeyAck`):**
   Used today to auto-migrate persistent legacy nodes from `~/.ssh/id_*` to
   `$data/host_ed25519` with zero downtime, and designed to directly support
@@ -165,11 +173,13 @@ flowchart LR
      `Node.Restricted`, `Node.Upstream`, `Node.Added`, and leaving
      `Room.Devices` untouched.
   4. `TypeRotateKeyAck` returns `IsDevice` and `Restricted` so the daemon
-     refreshes `tunn.conf` (omitting `IdentityFile` for Device+Node or
-     Restricted nodes) and reconnects immediately with isolated `host_ed25519`.
-     If a crash occurs between server commit and persisting local
-     `UseHostKey=true`, legacy auth rejection triggers a one-shot role-aware
-     recovery fallback to `$data/host_ed25519` (failing safe to no
+     persists `HasLocalDevice` / `NoSSHIdentity`, writes the split `tunn.conf`
+     (always omitting `IdentityFile` on `Host tunn.sh` for Device+Node or
+     Restricted nodes, and pinning isolated `host_ed25519` on `Host *.tunn`
+     only when unrestricted), and reconnects immediately with isolated
+     `host_ed25519`. If a crash occurs between server commit and persisting
+     local `UseHostKey=true`, legacy auth rejection triggers a one-shot
+     role-aware recovery fallback to `$data/host_ed25519` (failing safe to no
      `IdentityFile` in `tunn.conf`).
 - **Immediate revocation:** When a key is removed from a room, the relay pushes
   the updated authorized-key set to online nodes (`setKeys`). Each node:
