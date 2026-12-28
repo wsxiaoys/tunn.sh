@@ -12,159 +12,7 @@ import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 import '../features/browser/browser_test_support.dart';
 import '../support/room_doubles.dart';
-
-class _FakeSocksProxy implements BrowserSocksProxy {
-  _FakeSocksProxy({
-    TunnSocksEndpoint? initialEndpoint,
-    this.onResetAsync,
-  }) : _endpoint = initialEndpoint;
-
-  TunnSocksEndpoint? _endpoint;
-  Future<TunnSocksEndpoint> Function()? onResetAsync;
-  int startCalls = 0;
-  int stopCalls = 0;
-  final List<List<SocksNode>> updatedNodes = <List<SocksNode>>[];
-  final List<List<String>> rewriteHostUpdates = <List<String>>[];
-  final List<({String relay, String relayHostKey, String keyPem})> startArgs =
-      <({String relay, String relayHostKey, String keyPem})>[];
-  Object? startError;
-  String? lastRelay;
-  String? lastRelayHostKey;
-  String? lastKeyPem;
-
-  @override
-  TunnSocksEndpoint? get endpoint => _endpoint;
-
-  @override
-  bool get isRunning => _endpoint != null;
-
-  @override
-  TunnSocksEndpoint start({
-    required String relay,
-    required String keyPem,
-    String relayHostKey = '',
-    List<SocksNode> nodes = const [],
-  }) {
-    startCalls += 1;
-    lastRelay = relay;
-    lastRelayHostKey = relayHostKey;
-    lastKeyPem = keyPem;
-    startArgs.add((
-      relay: relay,
-      relayHostKey: relayHostKey,
-      keyPem: keyPem,
-    ));
-    final error = startError;
-    if (error != null) {
-      throw error;
-    }
-    updatedNodes.add(List<SocksNode>.of(nodes));
-    _endpoint = TunnSocksEndpoint(addr: '127.0.0.1:${41000 + startCalls}');
-    return _endpoint!;
-  }
-
-  @override
-  void updateNodes(List<SocksNode> nodes) {
-    updatedNodes.add(List<SocksNode>.of(nodes));
-  }
-
-  @override
-  void setRewriteHosts(List<String> origins) {
-    rewriteHostUpdates.add(List<String>.of(origins));
-  }
-
-  final List<String> exitUpdates = <String>[];
-  final List<String> exitRouteUpdates = <String>[];
-  Object? setExitError;
-
-  @override
-  Future<String> setExitAsync(String nodeName) async {
-    exitUpdates.add(nodeName);
-    final error = setExitError;
-    if (error != null) {
-      throw error;
-    }
-    return nodeName.isEmpty ? 'idle' : 'direct-wan';
-  }
-
-  @override
-  void setExitRoute(String route) {
-    exitRouteUpdates.add(route);
-  }
-
-  @override
-  TunnSocksEndpoint reset() => _endpoint!;
-
-  @override
-  Future<TunnSocksEndpoint> resetAsync() async {
-    final handler = onResetAsync;
-    if (handler != null) {
-      final next = await handler();
-      _endpoint = next;
-      return next;
-    }
-    return _endpoint!;
-  }
-
-  @override
-  void stop() {
-    stopCalls += 1;
-    _endpoint = null;
-  }
-}
-
-class _FakeVpnService implements SystemVpnService {
-  _FakeVpnService(this.currentState);
-
-  SystemVpnSnapshot currentState;
-  int stopCalls = 0;
-  final StreamController<SystemVpnSnapshot> _controller =
-      StreamController<SystemVpnSnapshot>.broadcast();
-
-  Future<void> close() => _controller.close();
-
-  @override
-  Future<SystemVpnSnapshot> getState() async => currentState;
-
-  @override
-  Future<SystemVpnInstallResult> installProfile() async =>
-      SystemVpnInstallResult.installed;
-
-  @override
-  Future<SystemVpnSnapshot> start(SystemVpnStartConfig config) async =>
-      currentState;
-
-  @override
-  Future<void> stop() async {
-    stopCalls += 1;
-    currentState = const SystemVpnSnapshot(
-      status: SystemVpnStatus.disconnected,
-      profileInstalled: true,
-    );
-  }
-
-  @override
-  Future<void> updateNodes(List<Map<String, String>> nodes) async {}
-
-  @override
-  Future<SystemVpnSnapshot> setExit(String nodeName) async => currentState;
-
-  @override
-  Future<void> setRoutePolicy(String policy) async {}
-
-  @override
-  Future<void> setRewriteHosts(List<String> origins) async {}
-
-  @override
-  Future<String?> configureTunnelDebugLog({required bool enabled}) async =>
-      null;
-
-  @override
-  Future<void> clearTunnelDebugLog() async {}
-
-  @override
-  Stream<SystemVpnSnapshot> get stateStream => _controller.stream;
-}
+import '../support/vpn_doubles.dart';
 
 void main() {
   test('ensureProxy reports unavailable when socksProxy is null', () async {
@@ -209,7 +57,7 @@ void main() {
       addTearDown(roomController.dispose);
       await roomController.init();
 
-      final proxy = _FakeSocksProxy();
+      final proxy = FakeSocksProxy();
       final browserWorkspace = BrowserWorkspaceController(
         roomController: roomController,
         socksProxy: proxy,
@@ -291,7 +139,7 @@ void main() {
       addTearDown(roomController.dispose);
       await roomController.init();
 
-      final proxy = _FakeSocksProxy();
+      final proxy = FakeSocksProxy();
       final browserWorkspace = BrowserWorkspaceController(
         roomController: roomController,
         socksProxy: proxy,
@@ -329,7 +177,7 @@ void main() {
       addTearDown(roomController.dispose);
       await roomController.init();
 
-      final proxy = _FakeSocksProxy();
+      final proxy = FakeSocksProxy();
       final browserWorkspace = BrowserWorkspaceController(
         roomController: roomController,
         socksProxy: proxy,
@@ -406,9 +254,9 @@ void main() {
       addTearDown(roomController.dispose);
       await roomController.init();
 
-      final proxy = _FakeSocksProxy();
-      final vpn = _FakeVpnService(
-        const SystemVpnSnapshot(
+      final proxy = FakeSocksProxy();
+      final vpn = FakeSystemVpnService(
+        currentState:         const SystemVpnSnapshot(
           status: SystemVpnStatus.connected,
           profileInstalled: true,
           exitNodeName: 'tokyo',
@@ -456,7 +304,7 @@ void main() {
       await roomController.init();
 
       var gate = Completer<TunnSocksEndpoint>();
-      final proxy = _FakeSocksProxy(onResetAsync: () => gate.future);
+      final proxy = FakeSocksProxy(onResetAsync: () => gate.future);
       final browserWorkspace = BrowserWorkspaceController(
         roomController: roomController,
         socksProxy: proxy,
@@ -527,7 +375,7 @@ void main() {
       addTearDown(roomController.dispose);
       await roomController.init();
 
-      final proxy = _FakeSocksProxy();
+      final proxy = FakeSocksProxy();
       final browserWorkspace = BrowserWorkspaceController(
         roomController: roomController,
         socksProxy: proxy,
@@ -584,7 +432,7 @@ void main() {
       addTearDown(roomController.dispose);
       await roomController.init();
 
-      final proxy = _FakeSocksProxy();
+      final proxy = FakeSocksProxy();
       final browserWorkspace = BrowserWorkspaceController(
         roomController: roomController,
         socksProxy: proxy,
@@ -659,7 +507,7 @@ void main() {
     addTearDown(roomController2.dispose);
     await roomController2.init();
 
-    final proxy = _FakeSocksProxy();
+    final proxy = FakeSocksProxy();
     final browserWorkspace = BrowserWorkspaceController(
       roomController: roomController1,
       socksProxy: proxy,
@@ -692,7 +540,7 @@ void main() {
     addTearDown(roomController.dispose);
     await roomController.init();
 
-    final proxy = _FakeSocksProxy();
+    final proxy = FakeSocksProxy();
     final browserWorkspace = BrowserWorkspaceController(
       roomController: roomController,
       socksProxy: proxy,
@@ -727,7 +575,7 @@ void main() {
       addTearDown(roomController.dispose);
       await roomController.init();
 
-      final proxy1 = _FakeSocksProxy(
+      final proxy1 = FakeSocksProxy(
         initialEndpoint: const TunnSocksEndpoint(addr: '127.0.0.1:40000'),
       );
       final browserWorkspace = BrowserWorkspaceController(
@@ -747,7 +595,7 @@ void main() {
       expect(proxy1.lastRelayHostKey, 'ssh-ed25519 PIN-A');
       expect(browserWorkspace.endpoint?.addr, '127.0.0.1:41001');
 
-      final proxy2 = _FakeSocksProxy(
+      final proxy2 = FakeSocksProxy(
         initialEndpoint: const TunnSocksEndpoint(addr: '127.0.0.1:40001'),
       );
       browserWorkspace.updateNetworkConfig(
@@ -792,7 +640,7 @@ void main() {
       addTearDown(roomController.dispose);
       await roomController.init();
 
-      final proxy = _FakeSocksProxy();
+      final proxy = FakeSocksProxy();
       final browserWorkspace = BrowserWorkspaceController(
         roomController: roomController,
         socksProxy: proxy,

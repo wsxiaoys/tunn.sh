@@ -13,65 +13,8 @@ import 'package:tunn_app/features/room/presentation/room_page.dart';
 
 import '../features/browser/browser_test_support.dart';
 import '../support/room_doubles.dart';
+import '../support/vpn_doubles.dart';
 import 'app_shell_test_support.dart';
-
-class _TrackingSystemVpnService implements SystemVpnService {
-  _TrackingSystemVpnService(this.currentState);
-
-  SystemVpnSnapshot currentState;
-  final List<List<Map<String, String>>> updateNodesCalls =
-      <List<Map<String, String>>>[];
-  int stopCalls = 0;
-
-  final StreamController<SystemVpnSnapshot> _controller =
-      StreamController<SystemVpnSnapshot>.broadcast();
-
-  Future<void> close() => _controller.close();
-
-  @override
-  Future<SystemVpnSnapshot> getState() async => currentState;
-
-  @override
-  Future<SystemVpnInstallResult> installProfile() async =>
-      SystemVpnInstallResult.installed;
-
-  @override
-  Future<SystemVpnSnapshot> start(SystemVpnStartConfig config) async =>
-      currentState;
-
-  @override
-  Future<void> stop() async {
-    stopCalls += 1;
-    currentState = const SystemVpnSnapshot(
-      status: SystemVpnStatus.disconnected,
-      profileInstalled: true,
-    );
-  }
-
-  @override
-  Future<void> updateNodes(List<Map<String, String>> nodes) async {
-    updateNodesCalls.add(nodes);
-  }
-
-  @override
-  Future<SystemVpnSnapshot> setExit(String nodeName) async => currentState;
-
-  @override
-  Future<void> setRoutePolicy(String policy) async {}
-
-  @override
-  Future<void> setRewriteHosts(List<String> origins) async {}
-
-  @override
-  Future<String?> configureTunnelDebugLog({required bool enabled}) async =>
-      null;
-
-  @override
-  Future<void> clearTunnelDebugLog() async {}
-
-  @override
-  Stream<SystemVpnSnapshot> get stateStream => _controller.stream;
-}
 
 class _ProgrammableRoomClient implements RoomClient {
   Completer<RoomInfo> nextFetch = Completer<RoomInfo>();
@@ -159,8 +102,8 @@ void main() {
   testWidgets(
     'cold start with running System VPN does not push empty nodes while room is loading or errored',
     (tester) async {
-      final vpn = _TrackingSystemVpnService(
-        const SystemVpnSnapshot(
+      final vpn = FakeSystemVpnService(
+        currentState:         const SystemVpnSnapshot(
           status: SystemVpnStatus.connected,
           profileInstalled: true,
           exitNodeName: 'tokyo-vps',
@@ -265,8 +208,8 @@ void main() {
   testWidgets(
     'disconnecting room (needsSetup) clears browser nodes and stops System VPN',
     (tester) async {
-      final vpn = _TrackingSystemVpnService(
-        const SystemVpnSnapshot(
+      final vpn = FakeSystemVpnService(
+        currentState:         const SystemVpnSnapshot(
           status: SystemVpnStatus.connected,
           profileInstalled: true,
           exitNodeName: 'tokyo-vps',

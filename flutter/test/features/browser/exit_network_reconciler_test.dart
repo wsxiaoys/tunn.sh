@@ -11,154 +11,8 @@ import 'package:tunn_app/features/browser/presentation/exit_network_reconciler.d
 import 'package:tunn_app/features/room/domain/room_info.dart';
 
 import '../../support/core_doubles.dart';
+import '../../support/vpn_doubles.dart';
 import 'browser_test_support.dart';
-
-class _TestVpnService implements SystemVpnService {
-  SystemVpnSnapshot currentState = SystemVpnSnapshot.disconnected;
-  SystemVpnInstallResult installResult = SystemVpnInstallResult.installed;
-  Object? getStateError;
-  Object? installError;
-  Object? startError;
-  Object? setExitError;
-  Completer<SystemVpnSnapshot>? pendingGetState;
-  Completer<SystemVpnSnapshot>? pendingStart;
-  Completer<SystemVpnSnapshot>? pendingSetExit;
-  Completer<void>? pendingSetRoutePolicy;
-  Completer<void>? pendingStop;
-
-  int installCalls = 0;
-  final List<SystemVpnStartConfig> startCalls = <SystemVpnStartConfig>[];
-  int stopCalls = 0;
-  final List<String> setExitCalls = <String>[];
-  final List<String> setRoutePolicyCalls = <String>[];
-  final List<List<String>> setRewriteHostsCalls = <List<String>>[];
-
-  final StreamController<SystemVpnSnapshot> _controller =
-      StreamController<SystemVpnSnapshot>.broadcast();
-
-  void emit(SystemVpnSnapshot snapshot) {
-    currentState = snapshot;
-    _controller.add(snapshot);
-  }
-
-  Future<void> close() => _controller.close();
-
-  @override
-  Future<SystemVpnSnapshot> getState() async {
-    final err = getStateError;
-    if (err != null) {
-      throw err;
-    }
-    final pending = pendingGetState;
-    if (pending != null) {
-      currentState = await pending.future;
-    }
-    return currentState;
-  }
-
-  @override
-  Future<SystemVpnInstallResult> installProfile() async {
-    installCalls += 1;
-    final err = installError;
-    if (err != null) {
-      throw err;
-    }
-    if (installResult.isAllowed) {
-      currentState = SystemVpnSnapshot(
-        status: currentState.status,
-        profileInstalled: true,
-        exitNodeName: currentState.exitNodeName,
-        exitStatus: currentState.exitStatus,
-      );
-    }
-    return installResult;
-  }
-
-  @override
-  Future<SystemVpnSnapshot> start(SystemVpnStartConfig config) async {
-    startCalls.add(config);
-    final err = startError;
-    if (err != null) {
-      throw err;
-    }
-    final pending = pendingStart;
-    if (pending != null) {
-      currentState = await pending.future;
-      return currentState;
-    }
-    final hasNode = config.exitNode.isNotEmpty;
-    currentState = SystemVpnSnapshot(
-      status: SystemVpnStatus.connected,
-      profileInstalled: true,
-      exitNodeName: hasNode ? config.exitNode : null,
-      exitStatus: hasNode ? 'direct-wan' : '',
-      routePolicy: config.routePolicy,
-    );
-    return currentState;
-  }
-
-  @override
-  Future<void> stop() async {
-    stopCalls += 1;
-    final pending = pendingStop;
-    if (pending != null) {
-      await pending.future;
-    }
-    currentState = SystemVpnSnapshot(
-      status: SystemVpnStatus.disconnected,
-      profileInstalled: currentState.profileInstalled,
-    );
-  }
-
-  @override
-  Future<void> updateNodes(List<Map<String, String>> nodes) async {}
-
-  @override
-  Future<SystemVpnSnapshot> setExit(String nodeName) async {
-    setExitCalls.add(nodeName);
-    final err = setExitError;
-    if (err != null) {
-      throw err;
-    }
-    final pending = pendingSetExit;
-    if (pending != null) {
-      currentState = await pending.future;
-      return currentState;
-    }
-    final hasNode = nodeName.isNotEmpty;
-    currentState = SystemVpnSnapshot(
-      status: SystemVpnStatus.connected,
-      profileInstalled: true,
-      exitNodeName: hasNode ? nodeName : null,
-      exitStatus: hasNode ? 'direct' : '',
-    );
-    return currentState;
-  }
-
-  @override
-  Future<void> setRoutePolicy(String policy) async {
-    setRoutePolicyCalls.add(policy);
-    final pending = pendingSetRoutePolicy;
-    if (pending != null) {
-      await pending.future;
-    }
-  }
-
-  @override
-  Future<void> setRewriteHosts(List<String> origins) async {
-    setRewriteHostsCalls.add(List<String>.of(origins));
-  }
-
-  @override
-  Future<String?> configureTunnelDebugLog({required bool enabled}) async =>
-      null;
-
-  @override
-  Future<void> clearTunnelDebugLog() async {}
-
-  @override
-  Stream<SystemVpnSnapshot> get stateStream => _controller.stream;
-}
 
 void main() {
   group('NetworkIntent & NetworkObserved models', () {
@@ -430,7 +284,7 @@ void main() {
 
   group('Single-flight reconciler convergence & edge cases', () {
     test('rapid toggleVpnMode(true -> false -> true) converges to VPN ON without stale errors', () async {
-      final vpn = _TestVpnService()
+      final vpn = FakeSystemVpnService()
         ..currentState = const SystemVpnSnapshot(
           status: SystemVpnStatus.disconnected,
           profileInstalled: true,
@@ -479,7 +333,7 @@ void main() {
     });
 
     test('rapid selectExitNode(a -> b -> null) in VPN mode converges cleanly to Direct', () async {
-      final vpn = _TestVpnService();
+      final vpn = FakeSystemVpnService();
       addTearDown(vpn.close);
 
       final workspace = BrowserWorkspaceController(
@@ -535,7 +389,7 @@ void main() {
       final storageA = BrowserStorageRepository(kvA);
       await storageA.saveVpnModeEnabled(true);
       final getStateA = Completer<SystemVpnSnapshot>();
-      final vpnA = _TestVpnService()..pendingGetState = getStateA;
+      final vpnA = FakeSystemVpnService()..pendingGetState = getStateA;
       addTearDown(vpnA.close);
 
       final wsA = BrowserWorkspaceController(
@@ -564,7 +418,7 @@ void main() {
       await storageB.saveVpnModeEnabled(false);
       await storageB.saveRewriteHosts({'dev.tunn:3000': true});
       final getStateB = Completer<SystemVpnSnapshot>();
-      final vpnB = _TestVpnService()..pendingGetState = getStateB;
+      final vpnB = FakeSystemVpnService()..pendingGetState = getStateB;
       addTearDown(vpnB.close);
       final driverFactory = FakeBrowserDriverFactory();
       addTearDown(driverFactory.disposeAll);
@@ -595,12 +449,39 @@ void main() {
       expect(wsB.exitStatus, BrowserExitStatus.directWan);
       expect(driverFactory.last.proxyUpdates.last, ('', 0));
       expect(vpnB.setRewriteHostsCalls.last, ['dev.tunn:3000']);
+
+      // Subcase C: _hydrateVpnState resolves disconnected BEFORE loadPersisted
+      // with persisted true -> keeps vpnModeEnabled false and persists false.
+      final kvC = MemoryKvStore();
+      final storageC = BrowserStorageRepository(kvC);
+      await storageC.saveVpnModeEnabled(true);
+      final vpnC = FakeSystemVpnService(
+        currentState: const SystemVpnSnapshot(
+          status: SystemVpnStatus.disconnected,
+          profileInstalled: true,
+        ),
+      );
+      addTearDown(vpnC.close);
+
+      final wsC = BrowserWorkspaceController(
+        startProxy: () async => testSocksEndpoint,
+        systemVpn: vpnC,
+        storage: storageC,
+      );
+      addTearDown(wsC.dispose);
+
+      await Future<void>.delayed(Duration.zero);
+      await wsC.loadPersisted();
+      expect(wsC.vpnModeEnabled, isFalse);
+      expect(wsC.vpnStatus, SystemVpnStatus.disconnected);
+      expect(wsC.isSystemVpnActive, isFalse);
+      expect(await storageC.loadVpnModeEnabled(), isFalse);
     });
 
     test('external OS VPN connected while idle adopts VPN state, clears tab proxy, and syncs rewrite hosts', () async {
       final kv = MemoryKvStore();
       final storage = BrowserStorageRepository(kv);
-      final vpn = _TestVpnService();
+      final vpn = FakeSystemVpnService();
       addTearDown(vpn.close);
       final driverFactory = FakeBrowserDriverFactory();
       addTearDown(driverFactory.disposeAll);
@@ -640,7 +521,7 @@ void main() {
     });
 
     test('installProfile unavailable or throwing rolls back without retrying', () async {
-      final vpn = _TestVpnService()
+      final vpn = FakeSystemVpnService()
         ..installResult = SystemVpnInstallResult.unavailable;
       addTearDown(vpn.close);
 
@@ -668,7 +549,7 @@ void main() {
     test('missing buildVpnStartConfig rolls back intent, latches error, and restores tab proxy without retrying', () async {
       final kv = MemoryKvStore();
       final storage = BrowserStorageRepository(kv);
-      final vpn = _TestVpnService()
+      final vpn = FakeSystemVpnService()
         ..currentState = const SystemVpnSnapshot(
           status: SystemVpnStatus.disconnected,
           profileInstalled: true,
@@ -738,7 +619,7 @@ void main() {
       final backend = FakeSocksBackend();
       final proxy = TunnSocksProxy(backend);
       final endpoint = proxy.start(relay: 'tunn.sh', keyPem: 'KEY');
-      final vpn = _TestVpnService();
+      final vpn = FakeSystemVpnService();
       addTearDown(vpn.close);
 
       final workspace = BrowserWorkspaceController(
@@ -772,7 +653,7 @@ void main() {
     test('vpn.start returning a non-active snapshot rolls back without retrying', () async {
       final kv = MemoryKvStore();
       final storage = BrowserStorageRepository(kv);
-      final vpn = _TestVpnService()
+      final vpn = FakeSystemVpnService()
         ..currentState = const SystemVpnSnapshot(
           status: SystemVpnStatus.disconnected,
           profileInstalled: true,
@@ -824,7 +705,7 @@ void main() {
     test('slow startup getState does not clobber completed user action, and throwing getState still hydrates', () async {
       // Case A: slow getState resolves AFTER user already enabled VPN.
       final getStateCompleter = Completer<SystemVpnSnapshot>();
-      final vpnA = _TestVpnService()..pendingGetState = getStateCompleter;
+      final vpnA = FakeSystemVpnService()..pendingGetState = getStateCompleter;
       addTearDown(vpnA.close);
 
       final wsA = BrowserWorkspaceController(
@@ -858,7 +739,7 @@ void main() {
       expect(wsA.isSystemVpnActive, isTrue);
 
       // Case B: getState throws -> marks vpnHydrated without throwing.
-      final vpnB = _TestVpnService()
+      final vpnB = FakeSystemVpnService()
         ..getStateError = StateError('bridge unavailable');
       addTearDown(vpnB.close);
 
@@ -874,7 +755,7 @@ void main() {
     });
 
     test('OS disconnect during in-flight vpn.setExit reflects disconnect instead of restarting VPN', () async {
-      final vpn = _TestVpnService();
+      final vpn = FakeSystemVpnService();
       addTearDown(vpn.close);
       final driverFactory = FakeBrowserDriverFactory();
       addTearDown(driverFactory.disposeAll);
@@ -923,7 +804,7 @@ void main() {
     });
 
     test('vpn.setExit("") failure restores previous exit node with no retry loop', () async {
-      final vpn = _TestVpnService();
+      final vpn = FakeSystemVpnService();
       addTearDown(vpn.close);
 
       final workspace = BrowserWorkspaceController(
@@ -951,8 +832,36 @@ void main() {
     });
 
     test('dispose while vpn.start, vpn.setExit, or socks.setExitAsync is in flight resolves waiters cleanly', () async {
+      // 0. vpn.start in flight
+      final vpnStart = FakeSystemVpnService();
+      addTearDown(vpnStart.close);
+      final startCompleter = Completer<SystemVpnSnapshot>();
+      vpnStart.pendingStart = startCompleter;
+      final wsStart = BrowserWorkspaceController(
+        startProxy: () async => testSocksEndpoint,
+        systemVpn: vpnStart,
+        buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
+          relay: 'tunn.sh',
+          keyPem: 'KEY',
+          relayHostKey: 'HK',
+          nodes: const [],
+          exitNode: exitNode,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      final startFuture = wsStart.toggleVpnMode(true);
+      await Future<void>.delayed(Duration.zero);
+      wsStart.dispose();
+      startCompleter.complete(
+        const SystemVpnSnapshot(
+          status: SystemVpnStatus.connected,
+          profileInstalled: true,
+        ),
+      );
+      expect(await startFuture, isNull);
+
       // 1. vpn.setExit in flight
-      final vpn = _TestVpnService();
+      final vpn = FakeSystemVpnService();
       addTearDown(vpn.close);
       final wsVpn = BrowserWorkspaceController(
         startProxy: () async => testSocksEndpoint,
@@ -1006,7 +915,7 @@ void main() {
     });
 
     test('onNodesUpdated evicts active exit node on removal or hostKey rotation (idle and during reconcile)', () async {
-      final vpn = _TestVpnService();
+      final vpn = FakeSystemVpnService();
       addTearDown(vpn.close);
 
       final workspace = BrowserWorkspaceController(
@@ -1075,7 +984,7 @@ void main() {
     test('OS disconnect during in-flight setRoutePolicy rolls back intent instead of restarting VPN', () async {
       final kv = MemoryKvStore();
       final storage = BrowserStorageRepository(kv);
-      final vpn = _TestVpnService();
+      final vpn = FakeSystemVpnService();
       addTearDown(vpn.close);
       final driverFactory = FakeBrowserDriverFactory();
       addTearDown(driverFactory.disposeAll);
@@ -1127,7 +1036,7 @@ void main() {
     });
 
     test('toggleVpnMode(false) superseding a failing vpn.start still restores SOCKS proxy on tabs', () async {
-      final vpn = _TestVpnService()
+      final vpn = FakeSystemVpnService()
         ..currentState = const SystemVpnSnapshot(
           status: SystemVpnStatus.disconnected,
           profileInstalled: true,

@@ -65,27 +65,6 @@ class _FlakyInboxRepository implements InboxRepository {
   Future<void> save(String roomId, List<InboxEntry> entries) async {}
 }
 
-class _GatedPushService extends FakePushService {
-  _GatedPushService({super.deliveredAlerts});
-
-  Completer<void>? drainGate;
-  final List<List<DeliveredPushAlert>> drainBatches = [];
-
-  @override
-  Future<List<DeliveredPushAlert>> drainDeliveredAlerts() async {
-    final gate = drainGate;
-    if (gate != null) {
-      drainGate = null;
-      await gate.future;
-    }
-    if (drainBatches.isNotEmpty) {
-      drainDeliveredAlertsCalls += 1;
-      return drainBatches.removeAt(0);
-    }
-    return super.drainDeliveredAlerts();
-  }
-}
-
 final _baseNow = DateTime.utc(2026, 12, 6, 12);
 
 RoomAgent _agent({
@@ -467,7 +446,7 @@ void main() {
     test('drainDeliveredAlerts while actively viewing a tab notifies once (no transient unread flash) and saves once', () async {
       final delayedRepo = _DelayedInboxRepository();
       final drainGate = Completer<void>();
-      final pushService = _GatedPushService(
+      final pushService = FakePushService(
         deliveredAlerts: [
           _push(id: 'env-viewed', tab: 'tab-viewed', state: 'done', title: 'Viewed tab', receivedAt: DateTime.utc(2026, 12, 6, 11, 50, 2)),
         ],
@@ -513,7 +492,7 @@ void main() {
     test('markTabRead before _load completes (cold-launch push tap) marks persisted, live, and drained alerts read without transient unread flash', () async {
       final delayedRepo = _DelayedInboxRepository();
       final drainGate = Completer<void>();
-      final pushService = _GatedPushService(
+      final pushService = FakePushService(
         deliveredAlerts: [
           _push(id: 'env-tapped-older', tab: 'tab-tapped', title: 'Recovered error', since: '2026-12-06T11:40:00Z', receivedAt: DateTime.utc(2026, 12, 6, 11, 40, 2)),
         ],
@@ -580,7 +559,7 @@ void main() {
 
     test('markTabRead while drainDeliveredAlerts is in flight (warm-resume push tap) marks drained alert read in a single notification and save', () async {
       final delayedRepo = _DelayedInboxRepository();
-      final pushService = _GatedPushService();
+      final pushService = FakePushService();
       final h = await createInboxHarness(
         room: _room(online: false),
         repository: delayedRepo,
@@ -676,7 +655,7 @@ void main() {
           const RoomNode(name: 'workstation-b', status: NodeStatus.offline),
         ],
       );
-      final pushService = _GatedPushService();
+      final pushService = FakePushService();
       final h = await createInboxHarness(room: room, pushService: pushService);
       final coordinator = h.coordinator;
 
@@ -710,7 +689,7 @@ void main() {
     });
 
     test('foreground markTabRead at T1 does NOT swallow a brand-new push alert at device-local T1+5s even when remote host since lags at T1-1s', () async {
-      final pushService = _GatedPushService();
+      final pushService = FakePushService();
       final t1 = baseNow;
       var clockNow = t1;
       final h = await createInboxHarness(
@@ -746,7 +725,7 @@ void main() {
     });
 
     test('concurrent drainDeliveredAlerts queues follow-up drain and preserves pending tab-read for alert2', () async {
-      final pushService = _GatedPushService();
+      final pushService = FakePushService();
       final h = await createInboxHarness(
         room: _room(online: false),
         pushService: pushService,

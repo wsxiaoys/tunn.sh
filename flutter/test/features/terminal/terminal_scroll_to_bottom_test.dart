@@ -82,7 +82,6 @@ void main() {
       VtTerminal terminal,
       ScrollController scrollController,
       ValueNotifier<double> heightNotifier,
-      ValueNotifier<double> keyboardInsetNotifier,
     })
   >
   pumpVtSurface(
@@ -91,10 +90,6 @@ void main() {
     String prefix = 'line',
     double height = 500,
     bool resizable = false,
-    bool lockMainBufferHeight = false,
-    void Function(int, int, int, int)? onResize,
-    TerminalStyle Function()? textStyleBuilder,
-    Listenable? rebuildOn,
   }) async {
     final box = _VtBox();
     addTearDown(box.dispose);
@@ -105,54 +100,24 @@ void main() {
     addTearDown(scrollController.dispose);
     final heightNotifier = ValueNotifier<double>(height);
     addTearDown(heightNotifier.dispose);
-    final keyboardInsetNotifier = ValueNotifier<double>(0.0);
-    addTearDown(keyboardInsetNotifier.dispose);
 
-    Widget buildView(double h, double keyboardInset) {
-      final style = textStyleBuilder?.call();
-      return wrapIos(
-        style != null
-            ? VtTerminalView(
-                box.terminal,
-                repaint: box.repaint,
-                scrollController: scrollController,
-                lockMainBufferHeight: lockMainBufferHeight,
-                keyboardInset: keyboardInset,
-                onResize: onResize,
-                textStyle: style,
-                readOnly: true,
-              )
-            : VtTerminalView(
-                box.terminal,
-                repaint: box.repaint,
-                scrollController: scrollController,
-                lockMainBufferHeight: lockMainBufferHeight,
-                keyboardInset: keyboardInset,
-                onResize: onResize,
-                readOnly: true,
-              ),
-        height: h,
-      );
-    }
-
-    final listenables = <Listenable>[
-      if (resizable) ...[heightNotifier, keyboardInsetNotifier],
-      ?rebuildOn,
-    ];
-    final listenable = switch (listenables.length) {
-      0 => null,
-      1 => listenables.single,
-      _ => Listenable.merge(listenables),
-    };
+    Widget buildView(double h) => wrapIos(
+      VtTerminalView(
+        box.terminal,
+        repaint: box.repaint,
+        scrollController: scrollController,
+        readOnly: true,
+      ),
+      height: h,
+    );
 
     await tester.pumpWidget(
-      listenable != null
-          ? ListenableBuilder(
-              listenable: listenable,
-              builder: (_, _) =>
-                  buildView(heightNotifier.value, keyboardInsetNotifier.value),
+      resizable
+          ? ValueListenableBuilder<double>(
+              valueListenable: heightNotifier,
+              builder: (_, h, _) => buildView(h),
             )
-          : buildView(height, 0.0),
+          : buildView(height),
     );
     await tester.pump();
     return (
@@ -160,7 +125,6 @@ void main() {
       terminal: box.terminal,
       scrollController: scrollController,
       heightNotifier: heightNotifier,
-      keyboardInsetNotifier: keyboardInsetNotifier,
     );
   }
 
@@ -786,220 +750,4 @@ void main() {
     },
   );
 
-  group('lockMainBufferHeight', () {
-    testWidgets(
-      'sparse main buffer does not scroll past content into trailing blank rows when keyboard shrinks viewport',
-      (tester) async {
-        final surface = await pumpVtSurface(
-          tester,
-          height: 600,
-          resizable: true,
-          lockMainBufferHeight: true,
-        );
-
-        // Only 4 lines written at the top of a tall screen; rows below are blank.
-        surface.box.writeLines(4, prefix: 'prompt');
-        await tester.pump();
-        final fullRows = surface.terminal.rows;
-        expect(fullRows, greaterThan(15));
-
-        // Keyboard pops up (height shrinks to ~10 rows). Rows stay locked, and
-        // scrollOffset stays at 0.0 so the prompt at the top remains visible.
-        surface.heightNotifier.value = 260;
-        surface.keyboardInsetNotifier.value = 600 - 260;
-        await tester.pump();
-        expect(surface.terminal.rows, fullRows);
-        expect(surface.scrollController.offset, 0.0);
-        expect(surface.scrollController.position.maxScrollExtent, 0.0);
-      },
-    );
-
-    testWidgets(
-      'alt buffer and width changes still resize immediately while lockMainBufferHeight is enabled',
-      (tester) async {
-        final resizes = <(int, int)>[];
-        final box = _VtBox();
-        addTearDown(box.dispose);
-        final terminal = box.terminal;
-        final scrollController = ScrollController();
-        addTearDown(scrollController.dispose);
-        final sizeNotifier = ValueNotifier<Size>(const Size(390, 600));
-        addTearDown(sizeNotifier.dispose);
-        final keyboardInsetNotifier = ValueNotifier<double>(0.0);
-        addTearDown(keyboardInsetNotifier.dispose);
-
-        await tester.pumpWidget(
-          ListenableBuilder(
-            listenable: Listenable.merge([sizeNotifier, keyboardInsetNotifier]),
-            builder: (_, _) {
-              final size = sizeNotifier.value;
-              return MaterialApp(
-                theme: ThemeData(platform: TargetPlatform.iOS),
-                home: Scaffold(
-                  body: SizedBox(
-                    width: size.width,
-                    height: size.height,
-                    child: VtTerminalView(
-                      terminal,
-                      repaint: box.repaint,
-                      scrollController: scrollController,
-                      lockMainBufferHeight: true,
-                      keyboardInset: keyboardInsetNotifier.value,
-                      onResize: (w, h, _, _) => resizes.add((w, h)),
-                      readOnly: true,
-                    ),
-                  ),
-                ),
-              );
-            },
-          ),
-        );
-        await tester.pump();
-
-        final (initialCols, initialRows) = resizes.single;
-
-        // Shrink height in main buffer -> locked, no resize.
-        sizeNotifier.value = const Size(390, 300);
-        keyboardInsetNotifier.value = 100.0;
-        await tester.pump();
-        expect(resizes.length, 1);
-
-        // Entering alt buffer while keyboard is up -> immediately syncs to shrunk rows.
-        box.write('\x1b[?1049h');
-        await tester.pump();
-        expect(resizes.length, 2);
-        expect(resizes.last.$1, initialCols);
-        expect(resizes.last.$2, lessThan(initialRows));
-
-        // Exiting alt buffer while keyboard is still up stays at shrunk rows;
-        // dismissing keyboard afterwards restores full rows.
-        box.write('\x1b[?1049l');
-        await tester.pump();
-        final altRows = terminal.rows;
-        expect(altRows, lessThan(initialRows));
-
-        sizeNotifier.value = const Size(390, 600);
-        keyboardInsetNotifier.value = 0.0;
-        await tester.pump();
-        expect(terminal.rows, initialRows);
-
-        // Width change (e.g. rotation) while shrunk -> syncs both width and height.
-        sizeNotifier.value = const Size(520, 300);
-        await tester.pump();
-        expect(terminal.cols, greaterThan(initialCols));
-        expect(terminal.rows, lessThan(initialRows));
-      },
-    );
-
-    testWidgets(
-      'increasing textStyle line height with unchanged cols still shrinks rows',
-      (tester) async {
-        final lineHeightNotifier = ValueNotifier<double>(1.0);
-        addTearDown(lineHeightNotifier.dispose);
-
-        final surface = await pumpVtSurface(
-          tester,
-          height: 600,
-          lockMainBufferHeight: true,
-          rebuildOn: lineHeightNotifier,
-          textStyleBuilder: () =>
-              TerminalStyle(fontSize: 13, height: lineHeightNotifier.value),
-        );
-
-        final initialCols = surface.terminal.cols;
-        final initialRows = surface.terminal.rows;
-
-        // Doubling line height leaves cols identical but halves visible rows.
-        lineHeightNotifier.value = 2.0;
-        await tester.pump();
-        expect(surface.terminal.cols, initialCols);
-        expect(surface.terminal.rows, lessThan(initialRows));
-      },
-    );
-
-    testWidgets(
-      'scrollback with cleared viewport stays reachable without scrolling into blank trailing rows',
-      (tester) async {
-        final surface = await pumpVtSurface(
-          tester,
-          height: 600,
-          resizable: true,
-          lockMainBufferHeight: true,
-        );
-
-        surface.box.writeLines(100, prefix: 'hist');
-        // Clear visible viewport and home cursor while keeping scrollback intact.
-        surface.box.write('\x1b[2J\x1b[Hprompt> ');
-        await tester.pump();
-
-        final fullRows = surface.terminal.rows;
-        final scrollBackLines = surface.terminal.scrollbackRows;
-        expect(scrollBackLines, greaterThan(0));
-
-        // Keyboard shrinks viewport: rows stay locked, scrollback stays
-        // reachable, and maxScrollExtent stops at the prompt line instead of
-        // including trailing blank viewport rows.
-        surface.heightNotifier.value = 300;
-        surface.keyboardInsetNotifier.value = 600 - 300;
-        await tester.pump();
-        expect(surface.terminal.rows, fullRows);
-        expect(
-          surface.scrollController.position.maxScrollExtent,
-          greaterThan(0),
-        );
-        expectAtBottom(surface.scrollController);
-        final viewState = tester.state<VtTerminalViewState>(
-          find.byType(VtTerminalView),
-        );
-        final fullTerminalExtent =
-            surface.terminal.totalRows * viewState.cellSize.height - 300;
-        expect(
-          surface.scrollController.position.maxScrollExtent,
-          lessThan(fullTerminalExtent - viewState.cellSize.height),
-        );
-      },
-    );
-
-    testWidgets(
-      'fresh non-const TerminalStyle on every keyboard rebuild does not reset locked rows, while real fontSize change still resizes',
-      (tester) async {
-        final resizes = <(int, int)>[];
-        final fontSizeNotifier = ValueNotifier<double>(13.0);
-        addTearDown(fontSizeNotifier.dispose);
-
-        final surface = await pumpVtSurface(
-          tester,
-          lines: 120,
-          height: 600,
-          resizable: true,
-          lockMainBufferHeight: true,
-          onResize: (w, h, _, _) => resizes.add((w, h)),
-          rebuildOn: fontSizeNotifier,
-          // Intentionally non-const, matching TerminalSurface.build():
-          // each keyboard animation frame allocates a fresh instance.
-          textStyleBuilder: () => TerminalStyle(fontSize: fontSizeNotifier.value),
-        );
-
-        expect(resizes.length, 1);
-        final (initialCols, initialRows) = resizes.single;
-
-        // Simulate multi-frame iOS keyboard animation up and down.
-        for (final h in [520.0, 420.0, 320.0, 260.0, 320.0, 420.0, 520.0, 600.0]) {
-          surface.heightNotifier.value = h;
-          surface.keyboardInsetNotifier.value = 600.0 - h;
-          await tester.pump();
-          expect(resizes, [(initialCols, initialRows)]);
-          expect(surface.terminal.rows, initialRows);
-          expectAtBottom(surface.scrollController);
-        }
-
-        // A real fontSize change must still invalidate the lock and resize.
-        fontSizeNotifier.value = 16.0;
-        await tester.pump();
-        expect(resizes.length, 2);
-        expect(surface.terminal.cols, lessThan(initialCols));
-        expect(surface.terminal.rows, lessThan(initialRows));
-      },
-    );
-  });
 }

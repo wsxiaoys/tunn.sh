@@ -7,7 +7,6 @@ import 'package:tunn_app/app/app_route_state.dart';
 import 'package:tunn_app/core/demo_mode.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/core/vpn/system_vpn_service.dart';
 import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
@@ -22,6 +21,7 @@ import '../support/mock_room_management_service.dart';
 import '../support/room_doubles.dart';
 import '../support/sftp_doubles.dart';
 import '../support/terminal_doubles.dart';
+import '../support/vpn_doubles.dart';
 
 class _FakeConnectivity implements NetworkConnectivity {
   final StreamController<void> _controller = StreamController<void>.broadcast();
@@ -32,57 +32,6 @@ class _FakeConnectivity implements NetworkConnectivity {
   void emitChange() => _controller.add(null);
 
   Future<void> close() => _controller.close();
-}
-
-class _FakeSystemVpnService implements SystemVpnService {
-  final StreamController<SystemVpnSnapshot> _controller =
-      StreamController<SystemVpnSnapshot>.broadcast();
-  int getStateCalls = 0;
-
-  Future<void> close() => _controller.close();
-
-  @override
-  Future<SystemVpnSnapshot> getState() async {
-    getStateCalls += 1;
-    return SystemVpnSnapshot.disconnected;
-  }
-
-  @override
-  Future<SystemVpnInstallResult> installProfile() async =>
-      SystemVpnInstallResult.installed;
-
-  @override
-  Future<SystemVpnSnapshot> start(SystemVpnStartConfig config) async =>
-      const SystemVpnSnapshot(
-        status: SystemVpnStatus.connected,
-        profileInstalled: true,
-      );
-
-  @override
-  Future<void> stop() async {}
-
-  @override
-  Future<void> updateNodes(List<Map<String, String>> nodes) async {}
-
-  @override
-  Future<SystemVpnSnapshot> setExit(String nodeName) async =>
-      SystemVpnSnapshot.disconnected;
-
-  @override
-  Future<void> setRoutePolicy(String policy) async {}
-
-  @override
-  Future<void> setRewriteHosts(List<String> origins) async {}
-
-  @override
-  Future<String?> configureTunnelDebugLog({required bool enabled}) async =>
-      null;
-
-  @override
-  Future<void> clearTunnelDebugLog() async {}
-
-  @override
-  Stream<SystemVpnSnapshot> get stateStream => _controller.stream;
 }
 
 void main() {
@@ -114,7 +63,7 @@ void main() {
         final theme = ThemeController(InMemoryThemePreferences());
         addTearDown(theme.dispose);
 
-        final vpn = _FakeSystemVpnService();
+        final vpn = FakeSystemVpnService();
         addTearDown(vpn.close);
         final connectivity = _FakeConnectivity();
         addTearDown(connectivity.close);

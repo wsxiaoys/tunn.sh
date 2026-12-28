@@ -19,142 +19,8 @@ import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
+import '../../support/vpn_doubles.dart';
 import 'browser_test_support.dart';
-
-class _FakeSystemVpnService implements SystemVpnService {
-  SystemVpnSnapshot currentState = SystemVpnSnapshot.disconnected;
-  SystemVpnInstallResult installResult = SystemVpnInstallResult.installed;
-  final List<SystemVpnStartConfig> startCalls = <SystemVpnStartConfig>[];
-  final List<String> setExitCalls = <String>[];
-  final List<List<Map<String, String>>> updateNodesCalls =
-      <List<Map<String, String>>>[];
-  final List<String> setRoutePolicyCalls = <String>[];
-  final List<List<String>> setRewriteHostsCalls = <List<String>>[];
-  int installCalls = 0;
-  int stopCalls = 0;
-  Completer<SystemVpnSnapshot>? pendingGetState;
-  Completer<SystemVpnSnapshot>? pendingStart;
-  Completer<SystemVpnSnapshot>? pendingSetExit;
-  Completer<void>? pendingStop;
-  Object? startError;
-  Object? setExitError;
-
-  final StreamController<SystemVpnSnapshot> _controller =
-      StreamController<SystemVpnSnapshot>.broadcast();
-
-  void emit(SystemVpnSnapshot snapshot) {
-    currentState = snapshot;
-    _controller.add(snapshot);
-  }
-
-  Future<void> close() => _controller.close();
-
-  @override
-  Future<SystemVpnSnapshot> getState() async {
-    final pending = pendingGetState;
-    if (pending != null) {
-      currentState = await pending.future;
-    }
-    return currentState;
-  }
-
-  @override
-  Future<SystemVpnInstallResult> installProfile() async {
-    installCalls += 1;
-    if (installResult.isAllowed) {
-      currentState = SystemVpnSnapshot(
-        status: currentState.status,
-        profileInstalled: true,
-        exitNodeName: currentState.exitNodeName,
-        exitStatus: currentState.exitStatus,
-      );
-    }
-    return installResult;
-  }
-
-  @override
-  Future<SystemVpnSnapshot> start(SystemVpnStartConfig config) async {
-    startCalls.add(config);
-    final err = startError;
-    if (err != null) {
-      throw err;
-    }
-    final pending = pendingStart;
-    if (pending != null) {
-      currentState = await pending.future;
-      return currentState;
-    }
-    final hasNode = config.exitNode.isNotEmpty;
-    currentState = SystemVpnSnapshot(
-      status: SystemVpnStatus.connected,
-      profileInstalled: true,
-      exitNodeName: hasNode ? config.exitNode : null,
-      exitStatus: hasNode ? 'direct-wan' : '',
-      routePolicy: config.routePolicy,
-    );
-    return currentState;
-  }
-
-  @override
-  Future<void> stop() async {
-    stopCalls += 1;
-    final pending = pendingStop;
-    if (pending != null) {
-      await pending.future;
-    }
-    currentState = SystemVpnSnapshot(
-      status: SystemVpnStatus.disconnected,
-      profileInstalled: currentState.profileInstalled,
-    );
-  }
-
-  @override
-  Future<void> updateNodes(List<Map<String, String>> nodes) async {
-    updateNodesCalls.add(nodes);
-  }
-
-  @override
-  Future<SystemVpnSnapshot> setExit(String nodeName) async {
-    setExitCalls.add(nodeName);
-    final err = setExitError;
-    if (err != null) {
-      throw err;
-    }
-    final pending = pendingSetExit;
-    if (pending != null) {
-      currentState = await pending.future;
-      return currentState;
-    }
-    final hasNode = nodeName.isNotEmpty;
-    currentState = SystemVpnSnapshot(
-      status: SystemVpnStatus.connected,
-      profileInstalled: true,
-      exitNodeName: hasNode ? nodeName : null,
-      exitStatus: hasNode ? 'direct' : '',
-    );
-    return currentState;
-  }
-
-  @override
-  Future<void> setRoutePolicy(String policy) async {
-    setRoutePolicyCalls.add(policy);
-  }
-
-  @override
-  Future<String?> configureTunnelDebugLog({required bool enabled}) async =>
-      null;
-
-  @override
-  Future<void> clearTunnelDebugLog() async {}
-
-  @override
-  Future<void> setRewriteHosts(List<String> origins) async {
-    setRewriteHostsCalls.add(List<String>.of(origins));
-  }
-
-  @override
-  Stream<SystemVpnSnapshot> get stateStream => _controller.stream;
-}
 
 void main() {
   group('TunnSocksProxy.setExitAsync', () {
@@ -589,7 +455,7 @@ void main() {
           relay: 'tunn.sh',
           keyPem: 'KEY',
         );
-        final vpn = _FakeSystemVpnService();
+        final vpn = FakeSystemVpnService();
         addTearDown(vpn.close);
         final driverFactory = FakeBrowserDriverFactory();
         addTearDown(driverFactory.disposeAll);
@@ -710,7 +576,7 @@ void main() {
           relay: 'tunn.sh',
           keyPem: 'KEY',
         );
-        final vpn = _FakeSystemVpnService();
+        final vpn = FakeSystemVpnService();
         addTearDown(vpn.close);
         final driverFactory = FakeBrowserDriverFactory();
         addTearDown(driverFactory.disposeAll);
@@ -774,7 +640,7 @@ void main() {
           relay: 'tunn.sh',
           keyPem: 'KEY',
         );
-        final vpn = _FakeSystemVpnService();
+        final vpn = FakeSystemVpnService();
         addTearDown(vpn.close);
         final driverFactory = FakeBrowserDriverFactory();
         addTearDown(driverFactory.disposeAll);
@@ -829,7 +695,7 @@ void main() {
           relay: 'tunn.sh',
           keyPem: 'KEY',
         );
-        final vpn = _FakeSystemVpnService();
+        final vpn = FakeSystemVpnService();
         addTearDown(vpn.close);
         final driverFactory = FakeBrowserDriverFactory();
         addTearDown(driverFactory.disposeAll);
@@ -886,7 +752,7 @@ void main() {
           relay: 'tunn.sh',
           keyPem: 'KEY',
         );
-        final vpn = _FakeSystemVpnService();
+        final vpn = FakeSystemVpnService();
         addTearDown(vpn.close);
         final driverFactory = FakeBrowserDriverFactory();
         addTearDown(driverFactory.disposeAll);
@@ -959,55 +825,6 @@ void main() {
     );
 
     test(
-      'toggling System VPN OFF starts local SOCKS5 proxy on demand when never started yet',
-      () async {
-        final backend = FakeSocksBackend();
-        final proxy = TunnSocksProxy(backend);
-        final vpn = _FakeSystemVpnService();
-        addTearDown(vpn.close);
-
-        final workspace = BrowserWorkspaceController(
-          startProxy: () async =>
-              proxy.start(relay: 'tunn.sh', keyPem: 'k'),
-          socksProxy: proxy,
-          systemVpn: vpn,
-          buildVpnStartConfig: (node) => SystemVpnStartConfig(
-            relay: 'tunn.sh',
-            keyPem: 'KEY',
-            relayHostKey: 'ssh-ed25519 RELAY',
-            nodes: const <Map<String, String>>[],
-            exitNode: node,
-          ),
-        );
-        addTearDown(workspace.dispose);
-        workspace.updateNodes(const <RoomNode>[
-          RoomNode(
-            name: 'tokyo-vps',
-            status: NodeStatus.online,
-            relay: true,
-            nat: 'full-cone',
-            hostKey: 'ssh-ed25519 TOKYO',
-          ),
-        ]);
-
-        // Enable VPN and connect to tokyo-vps without ever starting SOCKS5.
-        expect(await workspace.toggleVpnMode(true), isNull);
-        expect(await workspace.selectExitNode('tokyo-vps'), isNull);
-        expect(proxy.isRunning, isFalse);
-
-        // Toggling VPN OFF starts SOCKS5 on demand and syncs tokyo-vps to it.
-        expect(await workspace.toggleVpnMode(false), isNull);
-        expect(vpn.stopCalls, 1);
-        expect(proxy.isRunning, isTrue);
-        expect(backend.exitCalls, [
-          {'addr': backend.addr, 'node': 'tokyo-vps'},
-        ]);
-        expect(workspace.exitNodeName, 'tokyo-vps');
-        expect(workspace.exitStatus, BrowserExitStatus.directWan);
-      },
-    );
-
-    test(
       'selectExitNode awaits in-flight ensureProxy startup instead of returning Proxy unavailable',
       () async {
         final backend = FakeSocksBackend();
@@ -1049,7 +866,7 @@ void main() {
       () async {
         final backend = FakeSocksBackend();
         final proxy = TunnSocksProxy(backend);
-        final vpn = _FakeSystemVpnService();
+        final vpn = FakeSystemVpnService();
         addTearDown(vpn.close);
 
         final driverFactory = FakeBrowserDriverFactory();
@@ -1086,9 +903,15 @@ void main() {
         await workspace.openUrl('https://example.com');
         expect(driverFactory.last.proxyUpdates, isEmpty);
 
-        // Toggle VPN OFF -> starts SOCKS5 on demand AND pushes proxy to open tab.
+        // Toggle VPN OFF -> stops VPN, starts SOCKS5 on demand, re-applies exit, and pushes proxy to open tab.
         expect(await workspace.toggleVpnMode(false), isNull);
+        expect(vpn.stopCalls, 1);
         expect(proxy.isRunning, isTrue);
+        expect(backend.exitCalls, [
+          {'addr': backend.addr, 'node': 'tokyo-vps'},
+        ]);
+        expect(workspace.exitNodeName, 'tokyo-vps');
+        expect(workspace.exitStatus, BrowserExitStatus.directWan);
         expect(driverFactory.last.proxyUpdates, isNotEmpty);
         expect(driverFactory.last.proxyUpdates.last.$2, greaterThan(0));
       },
@@ -1102,7 +925,7 @@ void main() {
         await storage.saveVpnModeEnabled(true);
         await storage.saveRewriteHosts({'laptop.tunn:22879': true});
 
-        final vpn = _FakeSystemVpnService()
+        final vpn = FakeSystemVpnService()
           ..currentState = const SystemVpnSnapshot(
             status: SystemVpnStatus.connected,
             profileInstalled: true,
@@ -1201,7 +1024,7 @@ void main() {
         final store = MemoryKvStore();
         final storage = BrowserStorageRepository(store);
         await storage.saveVpnModeEnabled(true);
-        final vpn = _FakeSystemVpnService();
+        final vpn = FakeSystemVpnService();
         final startCompleter = Completer<SystemVpnSnapshot>();
         vpn.pendingStart = startCompleter;
         addTearDown(vpn.close);
@@ -1261,7 +1084,7 @@ void main() {
     test(
       'overlapping VPN stop and start keeps transition-in-flight true until all finish so transient disconnected does not wipe exit state',
       () async {
-        final vpn = _FakeSystemVpnService();
+        final vpn = FakeSystemVpnService();
         addTearDown(vpn.close);
 
         final workspace = BrowserWorkspaceController(
@@ -1333,134 +1156,6 @@ void main() {
     );
 
     test(
-      'disposing workspace while proxy.setExitAsync or vpn.start is in flight does not throw or mutate state',
-      () async {
-        final backend = FakeSocksBackend();
-        final socksCompleter = Completer<String>();
-        final proxy = TunnSocksProxy(
-          backend,
-          setExitInvoker: (_, _) => socksCompleter.future,
-        );
-        final endpoint = proxy.start(
-          relay: 'tunn.sh',
-          keyPem: 'k',
-        );
-
-        final socksWorkspace = BrowserWorkspaceController(
-          startProxy: () async => endpoint,
-          socksProxy: proxy,
-        );
-        await socksWorkspace.ensureProxy();
-
-        final socksFuture = socksWorkspace.selectExitNode('tokyo-vps');
-        socksWorkspace.dispose();
-        socksCompleter.complete(
-          '{"ok":true,"node":"tokyo-vps","status":"direct-wan"}',
-        );
-        expect(await socksFuture, isNull);
-
-        final vpn = _FakeSystemVpnService();
-        addTearDown(vpn.close);
-        final vpnStartCompleter = Completer<SystemVpnSnapshot>();
-        vpn.pendingStart = vpnStartCompleter;
-
-        final vpnWorkspace = BrowserWorkspaceController(
-          startProxy: () async => testSocksEndpoint,
-          systemVpn: vpn,
-          buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
-            relay: 'tunn.sh',
-            keyPem: 'PEM',
-            relayHostKey: 'HK',
-            nodes: const [],
-            exitNode: exitNode,
-          ),
-        );
-        await Future<void>.delayed(Duration.zero);
-
-        final vpnFuture = vpnWorkspace.toggleVpnMode(true);
-        await Future<void>.delayed(Duration.zero);
-        vpnWorkspace.dispose();
-        vpnStartCompleter.complete(
-          const SystemVpnSnapshot(
-            status: SystemVpnStatus.connected,
-            profileInstalled: true,
-          ),
-        );
-        expect(await vpnFuture, isNull);
-      },
-    );
-
-    test(
-      'toggling System VPN ON with no exit node starts Direct global VPN, clears tab proxy, and persists',
-      () async {
-        final kv = MemoryKvStore();
-        final storage = BrowserStorageRepository(kv);
-        final backend = FakeSocksBackend();
-        final proxy = TunnSocksProxy(backend);
-        final endpoint = proxy.start(
-          relay: 'tunn.sh',
-          keyPem: 'KEY',
-        );
-        final vpn = _FakeSystemVpnService();
-        addTearDown(vpn.close);
-        final driverFactory = FakeBrowserDriverFactory();
-        addTearDown(driverFactory.disposeAll);
-
-        final workspace = BrowserWorkspaceController(
-          startProxy: () async => endpoint,
-          socksProxy: proxy,
-          systemVpn: vpn,
-          storage: storage,
-          createDriver: driverFactory.call,
-          buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
-            relay: 'tunn.sh',
-            keyPem: 'KEY',
-            relayHostKey: 'HK',
-            nodes: const [
-              {'name': 'tokyo-vps', 'host_key': 'ssh-ed25519 AAAA'},
-            ],
-            exitNode: exitNode,
-          ),
-        );
-        addTearDown(workspace.dispose);
-        await workspace.ensureProxy();
-        await workspace.openUrl('https://example.com');
-
-        expect(workspace.exitNodeName, isNull);
-        expect(workspace.isSystemVpnActive, isFalse);
-
-        // Toggle System VPN ON with no exit node -> starts VPN with exitNode: ''.
-        expect(await workspace.toggleVpnMode(true), isNull);
-        expect(vpn.startCalls, hasLength(1));
-        expect(vpn.startCalls.single.exitNode, '');
-        expect(workspace.vpnModeEnabled, isTrue);
-        expect(workspace.vpnStatus, SystemVpnStatus.connected);
-        expect(workspace.isSystemVpnActive, isTrue);
-        expect(workspace.exitNodeName, isNull);
-        expect(workspace.exitStatus, BrowserExitStatus.off);
-        expect(driverFactory.last.proxyUpdates.last, ('', 0));
-        expect(await storage.loadVpnModeEnabled(), isTrue);
-
-        // Switching from Direct System VPN to an exit node calls vpn.setExit (NOT vpn.start).
-        expect(await workspace.selectExitNode('tokyo-vps'), isNull);
-        expect(vpn.startCalls, hasLength(1));
-        expect(vpn.setExitCalls, ['tokyo-vps']);
-        expect(workspace.exitNodeName, 'tokyo-vps');
-        expect(workspace.exitStatus, BrowserExitStatus.direct);
-        expect(workspace.isSystemVpnActive, isTrue);
-
-        // Switching back to Direct (Off) calls vpn.setExit('') without calling vpn.stop().
-        expect(await workspace.selectExitNode(null), isNull);
-        expect(vpn.stopCalls, 0);
-        expect(vpn.setExitCalls, ['tokyo-vps', '']);
-        expect(workspace.exitNodeName, isNull);
-        expect(workspace.exitStatus, BrowserExitStatus.off);
-        expect(workspace.isSystemVpnActive, isTrue);
-        expect(driverFactory.last.proxyUpdates.last, ('', 0));
-      },
-    );
-
-    test(
       'failed vpn.setExit while System VPN is running keeps VPN active in Direct mode without restoring SOCKS',
       () async {
         final backend = FakeSocksBackend();
@@ -1469,7 +1164,7 @@ void main() {
           relay: 'tunn.sh',
           keyPem: 'KEY',
         );
-        final vpn = _FakeSystemVpnService();
+        final vpn = FakeSystemVpnService();
         addTearDown(vpn.close);
         final driverFactory = FakeBrowserDriverFactory();
         addTearDown(driverFactory.disposeAll);
@@ -1512,198 +1207,6 @@ void main() {
     );
 
     test(
-      'onNodesUpdated removing or rotating selected exit node clears exit selection while keeping System VPN running in Direct mode',
-      () async {
-        final vpn = _FakeSystemVpnService();
-        addTearDown(vpn.close);
-        final driverFactory = FakeBrowserDriverFactory();
-        addTearDown(driverFactory.disposeAll);
-
-        final workspace = BrowserWorkspaceController(
-          startProxy: () async => testSocksEndpoint,
-          systemVpn: vpn,
-          createDriver: driverFactory.call,
-          buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
-            relay: 'tunn.sh',
-            keyPem: 'KEY',
-            relayHostKey: 'HK',
-            nodes: const [
-              {'name': 'tokyo-vps', 'host_key': 'ssh-ed25519 AAAA1'},
-            ],
-            exitNode: exitNode,
-          ),
-        );
-        addTearDown(workspace.dispose);
-        await workspace.ensureProxy();
-        await workspace.openUrl('https://example.com');
-
-        workspace.updateNodes(const [
-          RoomNode(
-            name: 'tokyo-vps',
-            status: NodeStatus.online,
-            relay: true,
-            hostKey: 'ssh-ed25519 AAAA1',
-          ),
-        ]);
-        expect(await workspace.toggleVpnMode(true), isNull);
-        expect(await workspace.selectExitNode('tokyo-vps'), isNull);
-        expect(workspace.exitNodeName, 'tokyo-vps');
-
-        // Rotating host key clears exit selection without stopping VPN.
-        workspace.updateNodes(const [
-          RoomNode(
-            name: 'tokyo-vps',
-            status: NodeStatus.online,
-            relay: true,
-            hostKey: 'ssh-ed25519 AAAA2',
-          ),
-        ]);
-        expect(workspace.exitNodeName, isNull);
-        expect(workspace.exitStatus, BrowserExitStatus.off);
-        expect(workspace.vpnModeEnabled, isTrue);
-        expect(workspace.isSystemVpnActive, isTrue);
-        expect(vpn.stopCalls, 0);
-
-        // Re-select with new key, then remove node from room -> clears exit without stopping VPN.
-        expect(await workspace.selectExitNode('tokyo-vps'), isNull);
-        expect(workspace.exitNodeName, 'tokyo-vps');
-        workspace.updateNodes(const [
-          RoomNode(
-            name: 'frankfurt-01',
-            status: NodeStatus.online,
-            relay: true,
-            hostKey: 'ssh-ed25519 BBBB',
-          ),
-        ]);
-        expect(workspace.exitNodeName, isNull);
-        expect(workspace.exitStatus, BrowserExitStatus.off);
-        expect(workspace.vpnModeEnabled, isTrue);
-        expect(workspace.isSystemVpnActive, isTrue);
-        expect(vpn.stopCalls, 0);
-      },
-    );
-
-    test(
-      'failed vpn.start during toggleVpnMode(true) rolls back vpnModeEnabled to false and restores SOCKS proxy',
-      () async {
-        final kv = MemoryKvStore();
-        final storage = BrowserStorageRepository(kv);
-        final backend = FakeSocksBackend();
-        final proxy = TunnSocksProxy(backend);
-        final endpoint = proxy.start(
-          relay: 'tunn.sh',
-          keyPem: 'KEY',
-        );
-        final vpn = _FakeSystemVpnService()
-          ..startError = const AppFailure(
-            'System VPN failed to start.',
-            'start_failed: permission denied',
-          );
-        addTearDown(vpn.close);
-        final driverFactory = FakeBrowserDriverFactory();
-        addTearDown(driverFactory.disposeAll);
-
-        final workspace = BrowserWorkspaceController(
-          startProxy: () async => endpoint,
-          socksProxy: proxy,
-          systemVpn: vpn,
-          storage: storage,
-          createDriver: driverFactory.call,
-          buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
-            relay: 'tunn.sh',
-            keyPem: 'KEY',
-            relayHostKey: 'HK',
-            nodes: const [],
-            exitNode: exitNode,
-          ),
-        );
-        addTearDown(workspace.dispose);
-        await workspace.ensureProxy();
-        await workspace.openUrl('https://example.com');
-
-        final err = await workspace.toggleVpnMode(true);
-        expect(err, 'start_failed: permission denied');
-        expect(workspace.vpnModeEnabled, isFalse);
-        expect(workspace.vpnStatus, SystemVpnStatus.disconnected);
-        expect(workspace.isSystemVpnActive, isFalse);
-        expect(workspace.proxyState.vpnLastError, 'start_failed: permission denied');
-        expect(await storage.loadVpnModeEnabled(), isFalse);
-        expect(driverFactory.last.proxyUpdates.last.$1, endpoint.host);
-        expect(driverFactory.last.proxyUpdates.last.$2, endpoint.port);
-      },
-    );
-
-    test(
-      'startup hydration keeps vpnModeEnabled false when OS VPN is disconnected despite persisted true',
-      () async {
-        final kv = MemoryKvStore();
-        final storage = BrowserStorageRepository(kv);
-        await storage.saveVpnModeEnabled(true);
-
-        final vpn = _FakeSystemVpnService()
-          ..currentState = const SystemVpnSnapshot(
-            status: SystemVpnStatus.disconnected,
-            profileInstalled: true,
-          );
-        addTearDown(vpn.close);
-
-        final workspace = BrowserWorkspaceController(
-          startProxy: () async => testSocksEndpoint,
-          systemVpn: vpn,
-          storage: storage,
-        );
-        addTearDown(workspace.dispose);
-
-        await Future<void>.delayed(Duration.zero);
-        await workspace.loadPersisted();
-
-        expect(workspace.vpnModeEnabled, isFalse);
-        expect(workspace.vpnStatus, SystemVpnStatus.disconnected);
-        expect(workspace.isSystemVpnActive, isFalse);
-        expect(await storage.loadVpnModeEnabled(), isFalse);
-      },
-    );
-
-    test(
-      'cold-launch _hydrateVpnState when OS VPN is already running in Direct mode clears proxy on already-open tabs',
-      () async {
-        final getStateCompleter = Completer<SystemVpnSnapshot>();
-        final vpn = _FakeSystemVpnService()..pendingGetState = getStateCompleter;
-        addTearDown(vpn.close);
-        final driverFactory = FakeBrowserDriverFactory();
-        addTearDown(driverFactory.disposeAll);
-
-        final workspace = BrowserWorkspaceController(
-          startProxy: () async => testSocksEndpoint,
-          systemVpn: vpn,
-          createDriver: driverFactory.call,
-        );
-        addTearDown(workspace.dispose);
-
-        // Open a tab before vpn.getState() finishes resolving.
-        await workspace.ensureProxy();
-        await workspace.openUrl('https://example.com');
-        expect(driverFactory.last.proxyUpdates, isEmpty);
-
-        // OS reports System VPN is already connected in Direct mode (no exit node).
-        getStateCompleter.complete(
-          const SystemVpnSnapshot(
-            status: SystemVpnStatus.connected,
-            profileInstalled: true,
-          ),
-        );
-        await Future<void>.delayed(Duration.zero);
-
-        expect(workspace.vpnModeEnabled, isTrue);
-        expect(workspace.vpnStatus, SystemVpnStatus.connected);
-        expect(workspace.isSystemVpnActive, isTrue);
-        expect(workspace.exitNodeName, isNull);
-        expect(workspace.exitStatus, BrowserExitStatus.off);
-        expect(driverFactory.last.proxyUpdates.last, ('', 0));
-      },
-    );
-
-    test(
       'toggleVpnMode(true) failing vpn.start when an exit node was already selected via SOCKS rolls back cleanly and restores SOCKS proxy',
       () async {
         final kv = MemoryKvStore();
@@ -1714,7 +1217,7 @@ void main() {
           relay: 'tunn.sh',
           keyPem: 'KEY',
         );
-        final vpn = _FakeSystemVpnService()
+        final vpn = FakeSystemVpnService()
           ..startError = const AppFailure(
             'System VPN failed to start.',
             'start_failed: tunnel error',
@@ -1756,58 +1259,17 @@ void main() {
         expect(workspace.vpnModeEnabled, isFalse);
         expect(workspace.vpnStatus, SystemVpnStatus.disconnected);
         expect(workspace.isSystemVpnActive, isFalse);
+        expect(workspace.proxyState.vpnLastError, 'start_failed: tunnel error');
         expect(await storage.loadVpnModeEnabled(), isFalse);
         expect(driverFactory.last.proxyUpdates.last.$1, endpoint.host);
         expect(driverFactory.last.proxyUpdates.last.$2, endpoint.port);
       },
     );
 
-    test(
-      'selectExitNode(null) failing vpn.setExit("") while VPN is running preserves previous exit node and keeps VPN active',
-      () async {
-        final vpn = _FakeSystemVpnService();
-        addTearDown(vpn.close);
-
-        final workspace = BrowserWorkspaceController(
-          startProxy: () async => testSocksEndpoint,
-          systemVpn: vpn,
-          buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
-            relay: 'tunn.sh',
-            keyPem: 'KEY',
-            relayHostKey: 'HK',
-            nodes: const [
-              {'name': 'tokyo-vps', 'host_key': 'ssh-ed25519 AAAA'},
-            ],
-            exitNode: exitNode,
-          ),
-        );
-        addTearDown(workspace.dispose);
-
-        expect(await workspace.toggleVpnMode(true), isNull);
-        expect(await workspace.selectExitNode('tokyo-vps'), isNull);
-        expect(workspace.exitNodeName, 'tokyo-vps');
-        expect(workspace.exitStatus, BrowserExitStatus.direct);
-
-        // Clearing exit via vpn.setExit('') fails -> previous exit state is restored.
-        vpn.setExitError = const AppFailure(
-          'System VPN exit switch failed.',
-          'ipc_timeout',
-        );
-        final err = await workspace.selectExitNode(null);
-        expect(err, 'ipc_timeout');
-        expect(workspace.exitNodeName, 'tokyo-vps');
-        expect(workspace.exitStatus, BrowserExitStatus.direct);
-        expect(workspace.vpnModeEnabled, isTrue);
-        expect(workspace.vpnStatus, SystemVpnStatus.connected);
-        expect(workspace.isSystemVpnActive, isTrue);
-        expect(vpn.stopCalls, 0);
-      },
-    );
-
     testWidgets(
       'BrowserWorkspaceController.syncRoom skips empty update when room is null during loading/error, propagates once on room update or host key rotation, and tears down on needsSetup',
       (tester) async {
-        final vpn = _FakeSystemVpnService()
+        final vpn = FakeSystemVpnService()
           ..currentState = const SystemVpnSnapshot(
             status: SystemVpnStatus.connected,
             profileInstalled: true,

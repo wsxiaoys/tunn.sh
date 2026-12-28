@@ -35,6 +35,10 @@ class FakePushService implements PushService {
   List<PushAlertDismissEvent> queuedDismissedAlerts;
   bool syncShouldSucceed = true;
   bool drainDismissedShouldThrow = false;
+  Completer<void>? drainGate;
+  final List<List<DeliveredPushAlert>> drainBatches = [];
+  Completer<bool>? isSupportedGate;
+  Completer<PushStatus>? getStatusGate;
 
   final StreamController<PushTokenEvent> tokenController =
       StreamController<PushTokenEvent>.broadcast();
@@ -58,6 +62,7 @@ class FakePushService implements PushService {
   int openSettingsCalls = 0;
   int drainDeliveredAlertsCalls = 0;
   int drainDismissedAlertsCalls = 0;
+  int isSupportedCalls = 0;
   final List<bool> liveActivityEnabledCalls = [];
   final List<LiveActivityCounts> syncedLiveActivityCounts = [];
   final List<bool> endedLiveActivities = [];
@@ -98,6 +103,11 @@ class FakePushService implements PushService {
   @override
   Future<PushStatus> getStatus() async {
     getStatusCalls += 1;
+    final gate = getStatusGate;
+    if (gate != null) {
+      getStatusGate = null;
+      return gate.future;
+    }
     return status;
   }
 
@@ -147,7 +157,15 @@ class FakePushService implements PushService {
 
   @override
   Future<List<DeliveredPushAlert>> drainDeliveredAlerts() async {
+    final gate = drainGate;
+    if (gate != null) {
+      drainGate = null;
+      await gate.future;
+    }
     drainDeliveredAlertsCalls += 1;
+    if (drainBatches.isNotEmpty) {
+      return drainBatches.removeAt(0);
+    }
     final out = List<DeliveredPushAlert>.from(queuedDeliveredAlerts);
     queuedDeliveredAlerts.clear();
     return out;
@@ -178,7 +196,15 @@ class FakePushService implements PushService {
   }
 
   @override
-  Future<bool> isLiveActivitySupported() async => liveActivitySupported;
+  Future<bool> isLiveActivitySupported() async {
+    isSupportedCalls += 1;
+    final gate = isSupportedGate;
+    if (gate != null) {
+      isSupportedGate = null;
+      return gate.future;
+    }
+    return liveActivitySupported;
+  }
 
   @override
   Future<void> setLiveActivityEnabled(bool enabled) async {

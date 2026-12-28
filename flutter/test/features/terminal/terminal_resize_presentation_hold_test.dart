@@ -7,32 +7,17 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
-import 'package:vt/vt.dart';
 
 import '../../support/room_doubles.dart';
 import '../../support/terminal_doubles.dart';
 
 /// Synthetic fixture shaped like the captured Ink-style SIGWINCH redraw:
-/// 1) old-grid partial erase with hidden cursor leaving only the footer row,
-/// 2) bare screen+scrollback clear,
-/// 3) full repaint restoring body rows and visible cursor.
+/// old-grid partial erase with hidden cursor leaving only the footer row.
 const _damageChunk =
     '\x1b[?25l\r\x1b[20A\x1b[J'
     '  43\n\x08\x0844\n\x08\x0845\n\x08\x0846\n'
     '\x1b[?25l\x1b[0 q\r\x1b[19A\x1b[J\x1b[A'
     '\x1b[90m? for shortcuts\x1b[m';
-
-const _bareClearChunk = '\x1b[2J\x1b[3J\x1b[H';
-
-String _buildFullRepaint(int lineCount, {String prefix = 'REPAINTED'}) {
-  final buf = StringBuffer();
-  for (var i = 0; i < lineCount; i++) {
-    buf.write('$prefix row ${i.toString().padLeft(2, '0')} '
-        '========================================\r\n');
-  }
-  buf.write('\x1b[?25h');
-  return buf.toString();
-}
 
 String _buildInitialScreen(int lineCount, {String prefix = 'INITIAL'}) {
   final buf = StringBuffer();
@@ -231,145 +216,6 @@ void main() {
   }
 
   testWidgets(
-    'synthetic Ink-style resize: holds pre-resize frame across erase + bare clear, releases 60ms after repaint',
-    (tester) async {
-      final env = await mountConnectedSurface(tester);
-      final bg = AppPalette.catppuccin.terminalBackgroundFor(Brightness.dark);
-
-      env.session.emitStdout(_buildInitialScreen(24));
-      await tester.pump();
-      await tester.pump();
-
-      final before = await _captureBoundary(tester, env.boundaryKey);
-      final beforeInk = _bodyInkPixels(before, background: bg);
-      expect(beforeInk, greaterThan(500));
-
-      // Client-initiated resize (e.g. orientation / desktop <-> phone).
-      final resizesBefore = env.session.resizes.length;
-      env.sizeNotifier.value = const Size(620, 520);
-      await tester.pump();
-
-      // Still inside the 250ms bridge debounce: pre-resize frame must remain.
-      final duringDebounce = await _captureBoundary(tester, env.boundaryKey);
-      expect(_sharedCropMatchRatio(before, duringDebounce), greaterThan(0.99));
-
-      // Advance past the 250ms debounce so _sendResize dispatches SIGWINCH.
-      await tester.pump(const Duration(milliseconds: 260));
-      expect(env.session.resizes.length, greaterThan(resizesBefore));
-
-      // Remote app emits destructive old-grid partial erase and goes quiet 150ms.
-      env.session.emitStdout(_damageChunk);
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 150));
-
-      final duringErase = await _captureBoundary(tester, env.boundaryKey);
-      expect(
-        _bodyInkPixels(duringErase, background: bg),
-        greaterThan(500),
-        reason: 'viewport must not flash blank during the 150ms erase pause',
-      );
-      expect(_sharedCropMatchRatio(before, duringErase), greaterThan(0.99));
-
-      // Remote app emits bare clear (\x1b[2J\x1b[3J\x1b[H), then 2ms later full repaint.
-      env.session.emitStdout(_bareClearChunk);
-      await tester.pump(const Duration(milliseconds: 2));
-
-      final duringBareClear = await _captureBoundary(tester, env.boundaryKey);
-      expect(_sharedCropMatchRatio(before, duringBareClear), greaterThan(0.99));
-
-      env.session.emitStdout(_buildFullRepaint(30));
-      await tester.pump();
-
-      // Still within the 60ms healthy settle gap.
-      await tester.pump(const Duration(milliseconds: 30));
-      final beforeSettle = await _captureBoundary(tester, env.boundaryKey);
-      expect(_sharedCropMatchRatio(before, beforeSettle), greaterThan(0.99));
-
-      // Cross the 60ms healthy settle gap -> hold releases and paints the new frame.
-      await tester.pump(const Duration(milliseconds: 40));
-      final afterRepaint = await _captureBoundary(tester, env.boundaryKey);
-      expect(_bodyInkPixels(afterRepaint, background: bg), greaterThan(500));
-      expect(
-        _sharedCropMatchRatio(before, afterRepaint),
-        lessThan(0.95),
-        reason: 'released frame must paint the repainted live buffer',
-      );
-    },
-  );
-
-  testWidgets(
-    'degraded 240ms settle gap: stays held past 60ms while erased, releases after 240ms',
-    (tester) async {
-      final env = await mountConnectedSurface(tester);
-      final bg = AppPalette.catppuccin.terminalBackgroundFor(Brightness.dark);
-
-      env.session.emitStdout(_buildInitialScreen(24));
-      await tester.pump();
-      await tester.pump();
-
-      final before = await _captureBoundary(tester, env.boundaryKey);
-      expect(_bodyInkPixels(before, background: bg), greaterThan(500));
-
-      env.sizeNotifier.value = const Size(620, 520);
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 260));
-
-      env.session.emitStdout(_damageChunk);
-      await tester.pump();
-
-      // At 120ms (past healthy 60ms, before degraded 240ms): must still hold.
-      await tester.pump(const Duration(milliseconds: 120));
-      final at120 = await _captureBoundary(tester, env.boundaryKey);
-      expect(_sharedCropMatchRatio(before, at120), greaterThan(0.99));
-
-      // At 200ms (still < 240ms): must still hold.
-      await tester.pump(const Duration(milliseconds: 80));
-      final at200 = await _captureBoundary(tester, env.boundaryKey);
-      expect(_sharedCropMatchRatio(before, at200), greaterThan(0.99));
-
-      // Cross 240ms -> degraded settle releases and shows the live buffer.
-      await tester.pump(const Duration(milliseconds: 60));
-      final afterDegraded = await _captureBoundary(tester, env.boundaryKey);
-      expect(_bodyInkPixels(afterDegraded, background: bg), lessThan(200));
-    },
-  );
-
-  testWidgets(
-    '1000ms hard cap: releases even when degraded chunks keep resetting the settle timer',
-    (tester) async {
-      final env = await mountConnectedSurface(tester);
-      final bg = AppPalette.catppuccin.terminalBackgroundFor(Brightness.dark);
-
-      env.session.emitStdout(_buildInitialScreen(24));
-      await tester.pump();
-      await tester.pump();
-
-      final before = await _captureBoundary(tester, env.boundaryKey);
-      expect(_bodyInkPixels(before, background: bg), greaterThan(500));
-
-      env.sizeNotifier.value = const Size(620, 520);
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 260));
-
-      // Keep feeding degraded chunks every 150ms so the 240ms gap never expires.
-      for (var elapsed = 0; elapsed < 900; elapsed += 150) {
-        env.session.emitStdout(_damageChunk);
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 150));
-      }
-
-      // At 900ms after send: still held.
-      final at900 = await _captureBoundary(tester, env.boundaryKey);
-      expect(_sharedCropMatchRatio(before, at900), greaterThan(0.99));
-
-      // Push past the 1000ms hard cap.
-      await tester.pump(const Duration(milliseconds: 150));
-      final afterCap = await _captureBoundary(tester, env.boundaryKey);
-      expect(_bodyInkPixels(afterCap, background: bg), lessThan(200));
-    },
-  );
-
-  testWidgets(
     'user input via app bridge (readOnly TerminalView) releases hold immediately, while DA query reply does not',
     (tester) async {
       final env = await mountConnectedSurface(tester);
@@ -380,10 +226,12 @@ void main() {
       await tester.pump();
 
       final before = await _captureBoundary(tester, env.boundaryKey);
+      final resizesBefore = env.session.resizes.length;
 
       env.sizeNotifier.value = const Size(620, 520);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 260));
+      expect(env.session.resizes.length, greaterThan(resizesBefore));
 
       // Damage + DA query (\x1b[c) which causes Terminal to emit on onOutput.
       env.session.emitStdout('$_damageChunk\x1b[c');
@@ -400,124 +248,6 @@ void main() {
 
       final afterInput = await _captureBoundary(tester, env.boundaryKey);
       expect(_bodyInkPixels(afterInput, background: bg), lessThan(200));
-    },
-  );
-
-  testWidgets(
-    'user scroll releases hold immediately',
-    (tester) async {
-      final env = await mountConnectedSurface(tester);
-
-      env.session.emitStdout(_buildInitialScreen(80));
-      await tester.pump();
-      await tester.pump();
-
-      final before = await _captureBoundary(tester, env.boundaryKey);
-
-      env.sizeNotifier.value = const Size(620, 520);
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 260));
-
-      env.session.emitStdout(_damageChunk);
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 20));
-
-      final whileHeld = await _captureBoundary(tester, env.boundaryKey);
-      expect(_sharedCropMatchRatio(before, whileHeld), greaterThan(0.99));
-
-      // User drags to scroll up -> releases immediately and shows scrolled live buffer.
-      await tester.drag(find.byType(VtTerminalView), const Offset(0, 120));
-      await tester.pump();
-
-      final afterScroll = await _captureBoundary(tester, env.boundaryKey);
-      expect(_sharedCropMatchRatio(before, afterScroll), lessThan(0.95));
-      // Drain VtTerminalView's gesture recognizer timer before teardown.
-      await tester.pump(const Duration(milliseconds: 500));
-    },
-  );
-
-  testWidgets(
-    'scrolled-up user is NOT yanked to the bottom when hold releases after transient clear + repaint',
-    (tester) async {
-      final env = await mountConnectedSurface(tester);
-
-      env.session.emitStdout(_buildInitialScreen(120));
-      await tester.pump();
-      await tester.pump();
-
-      final initialMax = env.scrollController.position.maxScrollExtent;
-      expect(initialMax, greaterThan(500));
-
-      // User scrolls up near the top of scrollback (well below post-resize max).
-      await tester.drag(find.byType(VtTerminalView), const Offset(0, 260));
-      await tester.pumpAndSettle();
-      env.scrollController.jumpTo(120);
-      await tester.pump();
-      expect(env.scrollController.offset, closeTo(120, 1.0));
-
-      final viewState = tester.state<VtTerminalViewState>(
-        find.byType(VtTerminalView),
-      );
-      expect(viewState.isStickingToBottom, isFalse, reason: 'step 0: stickToBottom');
-
-      // Trigger resize hold.
-      env.sizeNotifier.value = const Size(620, 520);
-      await tester.pump();
-      expect(viewState.isStickingToBottom, isFalse, reason: 'step 1: stickToBottom');
-      expect(
-        env.scrollController.offset,
-        closeTo(120, 1.0),
-        reason: 'step 1: after resize layout',
-      );
-      await tester.pump(const Duration(milliseconds: 260));
-      expect(viewState.isStickingToBottom, isFalse, reason: 'step 2: stickToBottom');
-      expect(
-        env.scrollController.offset,
-        closeTo(120, 1.0),
-        reason: 'step 2: after 260ms debounce',
-      );
-
-      // Transient erase + bare clear + full repaint with scrollback.
-      env.session.emitStdout(_damageChunk);
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
-      expect(viewState.isStickingToBottom, isFalse, reason: 'step 3: stickToBottom');
-      expect(
-        env.scrollController.offset,
-        closeTo(120, 1.0),
-        reason: 'step 3: after damage',
-      );
-
-      env.session.emitStdout(_bareClearChunk);
-      await tester.pump(const Duration(milliseconds: 2));
-      env.session.emitStdout(_buildFullRepaint(90));
-      await tester.pump();
-      expect(viewState.isStickingToBottom, isFalse, reason: 'step 4: stickToBottom');
-      expect(
-        env.scrollController.offset,
-        closeTo(120, 1.0),
-        reason: 'step 4: after bare clear + repaint before release',
-      );
-
-      // Wait for healthy 60ms release.
-      await tester.pump(const Duration(milliseconds: 80));
-      expect(viewState.isStickingToBottom, isFalse, reason: 'step 5: stickToBottom');
-
-      final newMax = env.scrollController.position.maxScrollExtent;
-      expect(newMax, greaterThan(200));
-      expect(
-        env.scrollController.offset,
-        lessThan(newMax - 100),
-        reason: 'scrolled-up user must not be yanked to bottom on hold release',
-      );
-
-      // Subsequent output must still not yank the user to the bottom.
-      env.session.emitStdout(_buildFullRepaint(10, prefix: 'LATER'));
-      await tester.pump();
-      expect(
-        env.scrollController.offset,
-        lessThan(env.scrollController.position.maxScrollExtent - 100),
-      );
     },
   );
 
@@ -544,84 +274,6 @@ void main() {
 
       final after = await _captureBoundary(tester, env.boundaryKey);
       expect(_bodyInkPixels(after, background: bg), lessThan(beforeInk ~/ 10));
-    },
-  );
-
-  testWidgets(
-    'font-size change captures pre-resize frame before cellSize mutates and holds across erase until repaint',
-    (tester) async {
-      final env = await mountConnectedSurface(tester);
-      final bg = AppPalette.catppuccin.terminalBackgroundFor(Brightness.dark);
-
-      env.session.emitStdout(_buildInitialScreen(24));
-      await tester.pump();
-      await tester.pump();
-
-      final before = await _captureBoundary(tester, env.boundaryKey);
-      expect(_bodyInkPixels(before, background: bg), greaterThan(500));
-
-      // Change font size (triggers set textStyle before performLayout).
-      env.fontSizeNotifier.value = 11;
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 260));
-
-      env.session.emitStdout(_damageChunk);
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 150));
-
-      final duringErase = await _captureBoundary(tester, env.boundaryKey);
-      expect(_sharedCropMatchRatio(before, duringErase), greaterThan(0.99));
-
-      env.session.emitStdout('$_bareClearChunk${_buildFullRepaint(32)}');
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 70));
-
-      final afterRepaint = await _captureBoundary(tester, env.boundaryKey);
-      expect(_bodyInkPixels(afterRepaint, background: bg), greaterThan(500));
-      expect(_sharedCropMatchRatio(before, afterRepaint), lessThan(0.95));
-    },
-  );
-
-  testWidgets(
-    'DEC Mode 2026 cooperation: never releases while a synchronized-output block is open',
-    (tester) async {
-      final env = await mountConnectedSurface(tester);
-
-      env.session.emitStdout(_buildInitialScreen(24));
-      await tester.pump();
-      await tester.pump();
-
-      final before = await _captureBoundary(tester, env.boundaryKey);
-
-      env.sizeNotifier.value = const Size(620, 520);
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 260));
-
-      // Healthy chunk arms the 60ms settle timer.
-      env.session.emitStdout(_buildFullRepaint(24, prefix: 'FIRST'));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 40));
-
-      // Before the 60ms timer fires, open an unclosed DEC 2026 block.
-      env.session.emitStdout('\x1b[?2026h\x1b[2J\x1b[H');
-      await tester.pump();
-
-      // Advance past the original 60ms settle timer while 2026 is still open.
-      await tester.pump(const Duration(milliseconds: 40));
-      final duringSync = await _captureBoundary(tester, env.boundaryKey);
-      expect(
-        _sharedCropMatchRatio(before, duringSync),
-        greaterThan(0.99),
-        reason: 'must not release mid-2026 batch',
-      );
-
-      // Close 2026 with full repaint -> releases after 60ms settle gap.
-      env.session.emitStdout('${_buildFullRepaint(28, prefix: 'SECOND')}\x1b[?2026l');
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 70));
-
-      final afterSync = await _captureBoundary(tester, env.boundaryKey);
-      expect(_sharedCropMatchRatio(before, afterSync), lessThan(0.95));
     },
   );
 

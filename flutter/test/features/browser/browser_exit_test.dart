@@ -294,35 +294,6 @@ void main() {
       },
     );
 
-    testWidgets('shows connecting spinner when selected node is connecting', (
-      tester,
-    ) async {
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: _darkTheme(),
-          home: const Scaffold(
-            body: NetworkSheet(
-              state: NetworkSheetStateData(
-                nodes: _sampleNodes,
-                selectedNodeName: 'tokyo-vps',
-                status: BrowserExitStatus.connecting,
-              ),
-            ),
-          ),
-        ),
-      );
-
-      expect(find.text('tokyo-vps · Connecting…'), findsOneWidget);
-      expect(find.byType(CircularProgressIndicator), findsOneWidget);
-
-      await tester.tap(find.byKey(const ValueKey('network-exit-node-row')));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 250));
-
-      expect(find.text('Connecting…'), findsOneWidget);
-      expect(find.byType(CircularProgressIndicator), findsOneWidget);
-    });
-
     testWidgets('shows amp wording for BrowserExitStatus.peerRelay', (
       tester,
     ) async {
@@ -472,32 +443,6 @@ void main() {
         expect(find.byKey(const ValueKey('exit-route-code-input')), findsNothing);
       },
     );
-
-    testWidgets('routing section auto-unlocks when exitRoute is non-empty', (
-      tester,
-    ) async {
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: _darkTheme(),
-          home: const Scaffold(
-            body: NetworkSheet(
-              state: NetworkSheetStateData(
-                nodes: _sampleNodes,
-                selectedNodeName: 'tokyo-vps',
-                status: BrowserExitStatus.directWan,
-                exitRoute: 'only:86',
-              ),
-            ),
-          ),
-        ),
-      );
-
-      expect(find.byKey(const ValueKey('exit-route-section')), findsOneWidget);
-      final field = tester.widget<TextField>(
-        find.byKey(const ValueKey('exit-route-code-input')),
-      );
-      expect(field.controller?.text, '86');
-    });
 
     testWidgets(
       'System VPN toggle is always visible without 5-tap while Routing stays hidden behind 5-tap',

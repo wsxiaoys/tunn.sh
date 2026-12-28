@@ -222,11 +222,9 @@ void main() {
 
   testWidgets('shows the starting spinner while the proxy starts',
       (tester) async {
+    final startGate = Completer<TunnSocksEndpoint>();
     final browserWorkspace = workspace(
-      startProxy: () => Future<TunnSocksEndpoint>.delayed(
-        const Duration(seconds: 30),
-        () => testSocksEndpoint,
-      ),
+      startProxy: () => startGate.future,
     );
     await tester.pumpWidget(wrap(browserWorkspace));
     await tester.pump();
