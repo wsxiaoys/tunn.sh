@@ -20,6 +20,7 @@ import (
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/httprewrite"
 	"tunn.sh/internal/netmon"
+	"tunn.sh/internal/testport"
 )
 
 // --- fake backend seam ------------------------------------------------------
@@ -710,13 +711,8 @@ func TestBadGatewayNodeUnreachable(t *testing.T) {
 
 func TestBadGatewayPortRefused(t *testing.T) {
 	t.Parallel()
-	// Reserve and release a loopback port so nothing is listening on it.
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	closedPort := l.Addr().(*net.TCPAddr).Port
-	l.Close()
+	// Reserve a non-ephemeral loopback port so nothing is listening on it.
+	closedPort := testport.FreeTCPPort(t)
 
 	s, fs := newTestServer(t, fakeOpts{}, time.Minute)
 	resp, err := proxyClient(s.Addr()).Get(fmt.Sprintf("http://laptop.tunn:%d/", closedPort))

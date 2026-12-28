@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"tunn.sh/e2e/internal/port"
 	"tunn.sh/internal/server"
+	"tunn.sh/internal/testport"
 )
 
 func envToMap(env []string) map[string]string {
@@ -161,11 +161,7 @@ func TestManagedNodeDoesNotTouchOuterHome(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(outerHome, ".runtime"))
 
 	scratchDir := shortScratchDir(t, 40)
-	relayPort, err := port.Get()
-	if err != nil {
-		t.Fatalf("port.Get: %v", err)
-	}
-	defer port.Release(relayPort)
+	relayPort := testport.FreeTCPPort(t)
 	relayAddr := fmt.Sprintf("127.0.0.1:%d", relayPort)
 
 	roomsDir := filepath.Join(scratchDir, "rooms")

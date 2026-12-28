@@ -218,7 +218,13 @@ func TestPeerRelayFailoverToRelay(t *testing.T) {
 	if n := pidCount(t, pidFile); n < 1 {
 		t.Fatalf("the session did not fail over to the central relay (no ssh -W child recorded)")
 	}
-	if !strings.Contains(res.stderr, "reattached over relay") {
-		t.Fatalf("the session did not reattach over the central relay; dial stderr:\n%s", res.stderr)
+	// Killing the peer relay can either trigger a proactive live degrade swap
+	// ("degraded peer-relay (...) → relay") or a post-drop reconnect
+	// ("reattached over relay"); both preserve the same resume session over the
+	// central relay.
+	reattached := strings.Contains(res.stderr, "reattached over relay")
+	degradedToRelay := strings.Contains(res.stderr, "degraded peer-relay") && strings.Contains(res.stderr, "→ relay")
+	if !reattached && !degradedToRelay {
+		t.Fatalf("the session did not fail over to the central relay; dial stderr:\n%s", res.stderr)
 	}
 }

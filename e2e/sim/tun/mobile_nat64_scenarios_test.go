@@ -55,7 +55,7 @@ func TestTunSimIPv6OnlyNAT64(t *testing.T) {
 	defer cancel()
 
 	sim.wan.ResetStats()
-	st, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.hostKeyLine})
+	st, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.HostKeyLine})
 	if err != nil {
 		t.Fatalf("Select(exit-a) over NAT64: %v", err)
 	}
@@ -100,9 +100,9 @@ func TestTunSimIPv6OnlyNAT64(t *testing.T) {
 
 	assertTunNAT64Traffic("pre-roam")
 
-	if got := sim.wan.StatsTo(sim.exitA.ep.PublicAddr()); got.DeliveredPackets == 0 {
+	if got := sim.wan.StatsTo(sim.exitA.EP.PublicAddr()); got.DeliveredPackets == 0 {
 		t.Fatalf("expected NAT64-translated UDP packets delivered to IPv4 exit-a %v, got %+v",
-			sim.exitA.ep.PublicAddr(), got)
+			sim.exitA.EP.PublicAddr(), got)
 	}
 
 	// Query a .tunn domain through TUN DNS and verify it never leaks upstream.
@@ -129,7 +129,7 @@ func TestTunSimIPv6OnlyNAT64(t *testing.T) {
 	sim.Close()
 	reapDeadline := time.Now().Add(5 * time.Second)
 	for {
-		a := sim.exitA.srv.ActiveUDPSessions()
+		a := sim.exitA.Srv.ActiveUDPSessions()
 		engStats := sim.eng.Stats()
 		if a == 0 && engStats.ActiveUDP == 0 && engStats.ActiveTCP == 0 {
 			break
@@ -156,7 +156,7 @@ func TestTunSimMobileSleepWakeStorm(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
 
-	if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.hostKeyLine}); err != nil {
+	if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.HostKeyLine}); err != nil {
 		t.Fatalf("initial Select(exit-a): %v", err)
 	}
 
@@ -274,7 +274,7 @@ func TestTunSimMobileSleepWakeStorm(t *testing.T) {
 	}
 	reapDeadline := time.Now().Add(5 * time.Second)
 	for {
-		a := sim.exitA.srv.ActiveUDPSessions()
+		a := sim.exitA.Srv.ActiveUDPSessions()
 		engStats := sim.eng.Stats()
 		if a == 0 && engStats.ActiveUDP == 0 && engStats.ActiveTCP == 0 {
 			break

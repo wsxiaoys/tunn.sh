@@ -249,11 +249,22 @@ type innerServer struct {
 	// ctx is the daemon lifecycle context, set in Run (nil in bare unit tests).
 	ctx context.Context
 
+	// now returns the current wall-clock time; nil defaults to time.Now.
+	// Overridden only by tests that assert timestamp ordering/advancement.
+	now func() time.Time
+
 	// log narrates node-side events worth a line but with no other channel. nil
 	// is silent, which is what the unit tests use.
 	log io.Writer
 
 	cfg *ssh.ServerConfig
+}
+
+func (s *innerServer) nowUTC() time.Time {
+	if s.now != nil {
+		return s.now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // logf writes one node log line, or nothing when no log is wired.
@@ -414,7 +425,7 @@ func (s *innerServer) authExitConn(pubKeyWire []byte, fp string, conn *quic.Conn
 }
 
 func (s *innerServer) authExitConnWithRoute(pubKeyWire []byte, fp string, conn *quic.Conn, route string, onRevoke func()) bool {
-	now := time.Now().UTC()
+	now := s.nowUTC()
 	s.mu.Lock()
 	if !s.keys[string(pubKeyWire)] || !s.fps[fp] {
 		s.mu.Unlock()
@@ -469,7 +480,7 @@ func (s *innerServer) trackConnWithRoute(sc *ssh.ServerConn, route string) bool 
 	if sc.Permissions != nil {
 		fp = sc.Permissions.Extensions["fp"]
 	}
-	now := time.Now().UTC()
+	now := s.nowUTC()
 	s.mu.Lock()
 	if !s.fps[fp] {
 		s.mu.Unlock()
@@ -498,7 +509,7 @@ func (s *innerServer) updateSSHRoute(sc *ssh.ServerConn, route string) {
 	changed := ok && tr.route != route
 	if changed {
 		tr.route = route
-		tr.updatedAt = time.Now().UTC()
+		tr.updatedAt = s.nowUTC()
 	}
 	s.mu.Unlock()
 	if changed {

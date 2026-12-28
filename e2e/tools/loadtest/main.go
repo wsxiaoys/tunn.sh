@@ -43,8 +43,8 @@ import (
 	"github.com/redis/go-redis/v9"
 	gossh "golang.org/x/crypto/ssh"
 
-	"tunn.sh/e2e/internal/port"
 	"tunn.sh/internal/store"
+	"tunn.sh/internal/testport"
 )
 
 // clockTicks is the kernel's USER_HZ: /proc/<pid>/stat reports utime/stime in
@@ -811,7 +811,7 @@ func printSummary(r *harnessResult) {
 // ── small helpers ──────────────────────────────────────────────────────────
 
 func freePort() (int, error) {
-	return port.Get()
+	return testport.Get()
 }
 
 func waitTCP(addr string, d time.Duration) error {

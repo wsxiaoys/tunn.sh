@@ -769,7 +769,7 @@ describe("tunn up React control room", () => {
       origin: "vite.tunn:5173",
       enabled: true,
     });
-    expect(window.location.search).toBe("");
+    await waitFor(() => expect(window.location.search).toBe(""));
     unmount2();
 
     window.history.replaceState({}, "", "/?rewrite_prompt=evil");

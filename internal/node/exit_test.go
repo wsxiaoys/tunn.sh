@@ -19,6 +19,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/exit"
+	"tunn.sh/internal/testport"
 	"tunn.sh/internal/x/link"
 	tunndial "tunn.sh/internal/x/link/dial"
 	"tunn.sh/internal/x/link/linktest"
@@ -290,13 +291,8 @@ func TestExitUsesInRoomPeerRelayWithoutCentralRelay(t *testing.T) {
 		t.Fatalf("dlB.HandleRelay(target): %+v", resp)
 	}
 
-	// Bind and close a dead port for B's direct candidate so direct fails.
-	deadPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	deadPort := deadPC.LocalAddr().(*net.UDPAddr).Port
-	_ = deadPC.Close()
+	// Reserve a non-ephemeral dead UDP port for B's direct candidate so direct fails.
+	deadPort := testport.FreeUDPPort(t)
 
 	// 1. Client: DialExitQUIC signals peer-relay with Exit=true, uses
 	// in-room offers (Amp=false) as a blind Geneve forwarder with end-to-end

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"tunn.sh/e2e/sim/simutil"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/exitroute"
 	"tunn.sh/internal/tun"
@@ -111,8 +112,8 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 			fmt.Sprintf(format, args...), seed, steps, seed, steps, strings.Join(trace, "\n  "))
 	}
 
-	exitAIP := sim.exitA.ep.PublicAddr().Addr()
-	exitBIP := sim.exitB.ep.PublicAddr().Addr()
+	exitAIP := sim.exitA.EP.PublicAddr().Addr()
+	exitBIP := sim.exitB.EP.PublicAddr().Addr()
 
 	checkInvariants := func(where string) {
 		if loops := sim.osRouter.Loops(); len(loops) > 0 {
@@ -131,7 +132,7 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 	defer cancel()
 
 	record("select(exit-a)")
-	if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.hostKeyLine}); err != nil {
+	if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.HostKeyLine}); err != nil {
 		failf("initial Select(exit-a): %v", err)
 	}
 	activeNode := "exit-a"
@@ -187,7 +188,7 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 	}()
 
 	var (
-		pendingDirectRestore *simExitNode
+		pendingDirectRestore *simutil.ExitNode
 		pendingDNSRestore    bool
 		churnCounter         int
 	)
@@ -196,7 +197,7 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 		if pendingDirectRestore != nil {
 			target := pendingDirectRestore
 			pendingDirectRestore = nil
-			record(fmt.Sprintf("step %d: restore-direct-blackhole(%s)", step, target.name))
+			record(fmt.Sprintf("step %d: restore-direct-blackhole(%s)", step, target.Name))
 			sim.BlackholeDirect(target, false)
 		}
 		if pendingDNSRestore {
@@ -215,7 +216,7 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 			}
 			lat := time.Duration(100+rng.Intn(120)) * time.Millisecond
 			loss := 0.05 + float64(rng.Intn(35))/100.0
-			record(fmt.Sprintf("step %d: degrade-direct(%s, lat=%s, loss=%.2f)", step, target.name, lat, loss))
+			record(fmt.Sprintf("step %d: degrade-direct(%s, lat=%s, loss=%.2f)", step, target.Name, lat, loss))
 			sim.SetDirectImpairment(target, natlab.Impairment{Latency: lat, LossRate: loss})
 
 		case 1: // Recover direct link
@@ -223,23 +224,23 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 			if rng.Intn(2) == 1 {
 				target = sim.exitB
 			}
-			record(fmt.Sprintf("step %d: recover-direct(%s)", step, target.name))
-			target.ep.Blackhole(false)
-			target.ep.ClearBlockedSources()
+			record(fmt.Sprintf("step %d: recover-direct(%s)", step, target.Name))
+			target.EP.Blackhole(false)
+			target.EP.ClearBlockedSources()
 			sim.SetDirectImpairment(target, natlab.Impairment{Latency: 10 * time.Millisecond})
 
 		case 2: // Degrade AMP-1 or AMP-2
 			amp := sim.amps[rng.Intn(len(sim.amps))]
 			lat := time.Duration(120+rng.Intn(120)) * time.Millisecond
 			loss := 0.25 + float64(rng.Intn(30))/100.0
-			record(fmt.Sprintf("step %d: degrade-amp(%s, lat=%s, loss=%.2f)", step, amp.name, lat, loss))
+			record(fmt.Sprintf("step %d: degrade-amp(%s, lat=%s, loss=%.2f)", step, amp.Name, lat, loss))
 			sim.SetAMPImpairment(amp, natlab.Impairment{Latency: lat, LossRate: loss})
 
 		case 3: // Recover AMP-1 or AMP-2
 			amp := sim.amps[rng.Intn(len(sim.amps))]
-			record(fmt.Sprintf("step %d: recover-amp(%s)", step, amp.name))
-			amp.ep.Blackhole(false)
-			amp.ep.ClearBlockedSources()
+			record(fmt.Sprintf("step %d: recover-amp(%s)", step, amp.Name))
+			amp.EP.Blackhole(false)
+			amp.EP.ClearBlockedSources()
 			sim.SetAMPImpairment(amp, natlab.Impairment{Latency: 25 * time.Millisecond})
 
 		case 4: // Swap exit node (exit-a <-> exit-b)
@@ -247,11 +248,11 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 			if activeNode == "exit-a" {
 				next = sim.exitB
 			}
-			record(fmt.Sprintf("step %d: swap-exit(%s)", step, next.name))
+			record(fmt.Sprintf("step %d: swap-exit(%s)", step, next.Name))
 			sctx, scancel := context.WithTimeout(ctx, 2*time.Second)
-			_, _ = sim.client.Select(sctx, exit.ExitNode{Name: next.name, HostKey: next.hostKeyLine})
+			_, _ = sim.client.Select(sctx, exit.ExitNode{Name: next.Name, HostKey: next.HostKeyLine})
 			scancel()
-			activeNode = next.name
+			activeNode = next.Name
 
 		case 5: // Clear or re-select exit
 			if activeNode != "" && rng.Intn(2) == 0 {
@@ -263,11 +264,11 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 				if rng.Intn(2) == 1 {
 					target = sim.exitB
 				}
-				record(fmt.Sprintf("step %d: reselect(%s)", step, target.name))
+				record(fmt.Sprintf("step %d: reselect(%s)", step, target.Name))
 				sctx, scancel := context.WithTimeout(ctx, 2*time.Second)
-				_, _ = sim.client.Select(sctx, exit.ExitNode{Name: target.name, HostKey: target.hostKeyLine})
+				_, _ = sim.client.Select(sctx, exit.ExitNode{Name: target.Name, HostKey: target.HostKeyLine})
 				scancel()
-				activeNode = target.name
+				activeNode = target.Name
 			}
 
 		case 6: // Hot-swap exitroute policy
@@ -316,17 +317,17 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 				target = sim.exitA
 			}
 			if rng.Intn(2) == 0 {
-				record(fmt.Sprintf("step %d: blackhole-direct(%s)", step, target.name))
+				record(fmt.Sprintf("step %d: blackhole-direct(%s)", step, target.Name))
 				sim.BlackholeDirect(target, true)
 				pendingDirectRestore = target
 			} else {
-				blocked := target.ep.BlackholeExistingFlows()
-				record(fmt.Sprintf("step %d: blackhole-direct-flows(%s, count=%d)", step, target.name, len(blocked)))
+				blocked := target.EP.BlackholeExistingFlows()
+				record(fmt.Sprintf("step %d: blackhole-direct-flows(%s, count=%d)", step, target.Name, len(blocked)))
 			}
 
 		case 10: // AMP hard blackhole (amp-1 or amp-2)
 			amp := sim.amps[rng.Intn(len(sim.amps))]
-			record(fmt.Sprintf("step %d: blackhole-amp(%s)", step, amp.name))
+			record(fmt.Sprintf("step %d: blackhole-amp(%s)", step, amp.Name))
 			sim.BlackholeAMP(amp, true)
 
 		case 11: // Asymmetric downlink-only or uplink-only loss (direct or AMP)
@@ -339,19 +340,19 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 					target = sim.exitB
 				}
 				if uplinkOnly {
-					record(fmt.Sprintf("step %d: asym-uplink-direct(%s, lat=%s, loss=%.2f)", step, target.name, lat, loss))
+					record(fmt.Sprintf("step %d: asym-uplink-direct(%s, lat=%s, loss=%.2f)", step, target.Name, lat, loss))
 					sim.SetDirectUplinkImpairment(target, natlab.Impairment{Latency: lat, LossRate: loss})
 				} else {
-					record(fmt.Sprintf("step %d: asym-downlink-direct(%s, lat=%s, loss=%.2f)", step, target.name, lat, loss))
+					record(fmt.Sprintf("step %d: asym-downlink-direct(%s, lat=%s, loss=%.2f)", step, target.Name, lat, loss))
 					sim.SetDirectDownlinkImpairment(target, natlab.Impairment{Latency: lat, LossRate: loss})
 				}
 			} else {
 				amp := sim.amps[rng.Intn(len(sim.amps))]
 				if uplinkOnly {
-					record(fmt.Sprintf("step %d: asym-uplink-amp(%s, lat=%s, loss=%.2f)", step, amp.name, lat, loss))
+					record(fmt.Sprintf("step %d: asym-uplink-amp(%s, lat=%s, loss=%.2f)", step, amp.Name, lat, loss))
 					sim.SetAMPUplinkImpairment(amp, natlab.Impairment{Latency: lat, LossRate: loss})
 				} else {
-					record(fmt.Sprintf("step %d: asym-downlink-amp(%s, lat=%s, loss=%.2f)", step, amp.name, lat, loss))
+					record(fmt.Sprintf("step %d: asym-downlink-amp(%s, lat=%s, loss=%.2f)", step, amp.Name, lat, loss))
 					sim.SetAMPDownlinkImpairment(amp, natlab.Impairment{Latency: lat, LossRate: loss})
 				}
 			}
@@ -362,13 +363,13 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 			if activeNode == "exit-a" {
 				next = sim.exitB
 			}
-			record(fmt.Sprintf("step %d: compound-policy(%s)+roam+select(%s)", step, p.Mode.String(), next.name))
+			record(fmt.Sprintf("step %d: compound-policy(%s)+roam+select(%s)", step, p.Mode.String(), next.Name))
 			sim.eng.SetRoutePolicy(p)
 			sim.RebindClientSockets()
 			sim.client.Reset()
 			sim.dialer.ClearDegraded()
 			sctx, scancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-			_, _ = sim.client.Select(sctx, exit.ExitNode{Name: next.name, HostKey: next.hostKeyLine})
+			_, _ = sim.client.Select(sctx, exit.ExitNode{Name: next.Name, HostKey: next.HostKeyLine})
 			scancel()
 			activeNode = sim.client.SelectedNode().Name
 
@@ -459,21 +460,21 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 	sim.upstreamDNS.SetFault(dnsFaultNone)
 	sim.upstreamDNS.ClearDomainFaults()
 	sim.upstreamDNS.DropRate(0)
-	for _, ex := range []*simExitNode{sim.exitA, sim.exitB} {
-		ex.ep.Blackhole(false)
-		ex.ep.ClearBlockedSources()
+	for _, ex := range []*simutil.ExitNode{sim.exitA, sim.exitB} {
+		ex.EP.Blackhole(false)
+		ex.EP.ClearBlockedSources()
 		sim.SetDirectImpairment(ex, natlab.Impairment{Latency: 10 * time.Millisecond})
 	}
 	for _, amp := range sim.amps {
-		amp.ep.Blackhole(false)
-		amp.ep.ClearBlockedSources()
+		amp.EP.Blackhole(false)
+		amp.EP.ClearBlockedSources()
 		sim.SetAMPImpairment(amp, natlab.Impairment{Latency: 25 * time.Millisecond})
 	}
 	sim.eng.SetRoutePolicy(exitroute.Policy{Mode: exitroute.ModeAll})
 	sim.dialer.ClearDegraded()
 	if sim.client.SelectedNode().Name == "" {
 		record("re-select(exit-a)")
-		if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.hostKeyLine}); err != nil {
+		if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.HostKeyLine}); err != nil {
 			failf("re-select(exit-a) after clean restore: %v", err)
 		}
 	}
@@ -521,7 +522,7 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 	sim.Close()
 	reapDeadline := time.Now().Add(5 * time.Second)
 	for {
-		a, b := sim.exitA.srv.ActiveUDPSessions(), sim.exitB.srv.ActiveUDPSessions()
+		a, b := sim.exitA.Srv.ActiveUDPSessions(), sim.exitB.Srv.ActiveUDPSessions()
 		engStats := sim.eng.Stats()
 		if a == 0 && b == 0 && engStats.ActiveUDP == 0 && engStats.ActiveTCP == 0 {
 			break

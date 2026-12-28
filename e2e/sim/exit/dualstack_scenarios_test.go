@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"tunn.sh/e2e/sim/simutil"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/testing/natlab"
@@ -29,8 +30,8 @@ func TestExitSimNATSwitchConeToSymmetricAndBack(t *testing.T) {
 	// Temporarily disable BOTH AMPs during initial Select so -race CPU
 	// contention cannot race past WanWindow and let peer-relay win the
 	// initial Select (either amp can offer a peer-relay path).
-	sim.amp1.enabled.Store(false)
-	sim.amp2.enabled.Store(false)
+	sim.amp1.Enabled.Store(false)
+	sim.amp2.Enabled.Store(false)
 	node := exit.ExitNode{Name: "exit-a"}
 	st, err := sim.client.Select(ctx, node)
 	if err != nil {
@@ -39,8 +40,8 @@ func TestExitSimNATSwitchConeToSymmetricAndBack(t *testing.T) {
 	if st != exit.StatusDirectWAN {
 		t.Fatalf("initial status = %q, want %q", st, exit.StatusDirectWAN)
 	}
-	sim.amp1.enabled.Store(true)
-	sim.amp2.enabled.Store(true)
+	sim.amp1.Enabled.Store(true)
+	sim.amp2.Enabled.Store(true)
 	if err := sim.echoTCP(ctx, "cone-direct-tcp"); err != nil {
 		t.Fatalf("initial echoTCP: %v", err)
 	}
@@ -57,7 +58,7 @@ func TestExitSimNATSwitchConeToSymmetricAndBack(t *testing.T) {
 	sim.dialer.ClearDegraded()
 
 	// Drive traffic so exit.Client redials under Symmetric<->Symmetric NAT and lands on AMP peer-relay.
-	waitUntil(t, 10*time.Second, "failover to StatusPeerRelay under Symmetric NAT", func() bool {
+	simutil.WaitUntil(t, 10*time.Second, "failover to StatusPeerRelay under Symmetric NAT", func() bool {
 		tctx, tcancel := context.WithTimeout(ctx, 2*time.Second)
 		errTCP := sim.echoTCP(tctx, "sym-relay-tcp")
 		errUDP := sim.echoUDP(tctx, "sym-relay-udp")
@@ -72,7 +73,7 @@ func TestExitSimNATSwitchConeToSymmetricAndBack(t *testing.T) {
 	sim.dialer.ClearDegraded()
 
 	// Drive traffic and verify recovery back to StatusDirectWAN.
-	waitUntil(t, 10*time.Second, "recovery back to StatusDirectWAN after Cone NAT restore", func() bool {
+	simutil.WaitUntil(t, 10*time.Second, "recovery back to StatusDirectWAN after Cone NAT restore", func() bool {
 		tctx, tcancel := context.WithTimeout(ctx, 2*time.Second)
 		errTCP := sim.echoTCP(tctx, "cone-recovered-tcp")
 		errUDP := sim.echoUDP(tctx, "cone-recovered-udp")

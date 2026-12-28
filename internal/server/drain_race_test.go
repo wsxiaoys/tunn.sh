@@ -9,6 +9,8 @@ import (
 
 	"charm.land/ssh"
 	gossh "golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/testport"
 )
 
 // TestSSHCloseDuringAuthNoRace verifies that closing the server while an
@@ -106,7 +108,15 @@ func TestSSHStopAcceptingClosesListenerKeepsLiveConn(t *testing.T) {
 	signer, _ := mintSigner(t)
 
 	s := newSSHTestServer(t, Config{})
-	addr := listenSSHTest(t, s, true).Addr().String()
+	// Bind a non-ephemeral testport address so closing the listener in
+	// stopAccepting cannot race with another parallel :0 bind or Linux TCP
+	// ephemeral self-connect when dialing addr immediately afterward.
+	ln := testport.RetryBind(t, 8, func() (net.Listener, error) {
+		return net.Listen("tcp", testport.FreeTCPAddr(t))
+	})
+	serveLn := s.WrapSSHListener(ln)
+	go func() { _ = s.SSH.Serve(serveLn) }()
+	addr := ln.Addr().String()
 
 	c1 := dialSSH(t, addr, signer)
 

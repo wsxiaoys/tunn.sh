@@ -17,6 +17,27 @@ import (
 	"tunn.sh/internal/x/link/listener"
 )
 
+type testClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newTestClock() *testClock {
+	return &testClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+}
+
+func (c *testClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *testClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
 func genTestKey(t *testing.T) (ed25519.PrivateKey, ssh.Signer, string, string) {
 	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
@@ -192,6 +213,8 @@ func TestInboundExitTrackingCleanupAndRevocation(t *testing.T) {
 	hostPriv, _, _, _ := genTestKey(t)
 	srv := newInnerServer(hostPriv, "")
 	srv.status = sw
+	clk := newTestClock()
+	srv.now = clk.Now
 
 	_, _, devKey, devFP := genTestKey(t)
 	_, _, legacyKey, legacyFP := genTestKey(t)
@@ -209,7 +232,7 @@ func TestInboundExitTrackingCleanupAndRevocation(t *testing.T) {
 	if !srv.authExitConnWithRoute(devPK.Marshal(), devFP, q1, "peer-relay", func() { revokedCalled = true }) {
 		t.Fatal("authExitConnWithRoute(dev) returned false")
 	}
-	time.Sleep(2 * time.Millisecond)
+	clk.Advance(time.Second)
 	if !srv.authExitConnWithRoute(legacyPK.Marshal(), legacyFP, q2, "direct-wan", func() {}) {
 		t.Fatal("authExitConnWithRoute(legacy) returned false")
 	}
@@ -289,6 +312,8 @@ func TestInboundSSHRouteChangeUpdatesDaemonJSON(t *testing.T) {
 	hostPriv, _, _, _ := genTestKey(t)
 	srv := newInnerServer(hostPriv, "")
 	srv.status = sw
+	clk := newTestClock()
+	srv.now = clk.Now
 
 	_, clientSigner, clientKey, _ := genTestKey(t)
 	srv.setKeys([]string{
@@ -344,7 +369,7 @@ func TestInboundSSHRouteChangeUpdatesDaemonJSON(t *testing.T) {
 		t.Fatalf("initial route = %q, want %q", initial.Route, "relay")
 	}
 
-	time.Sleep(2 * time.Millisecond)
+	clk.Advance(time.Second)
 	mc.switchRoute("direct-lan")
 
 	var updated InboundSession

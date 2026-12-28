@@ -20,6 +20,7 @@ import (
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/server"
+	"tunn.sh/internal/testport"
 	"tunn.sh/internal/x/link"
 	tunndial "tunn.sh/internal/x/link/dial"
 )
@@ -316,16 +317,11 @@ func TestExitInRoomPeerRelayFallback(t *testing.T) {
 	m.startExitRoomNode(t, target, exitSrv)
 	m.startRoomNode(t, relayNode)
 
-	// Bind and close a dead UDP port so direct candidates fail while
+	// Reserve a non-ephemeral dead UDP port so direct candidates fail while
 	// exit-relay is online in the room. Exit dials must succeed over the
 	// in-room peer relay (blind Geneve forwarder with end-to-end tunn-exit/1
 	// QUIC) without ever touching the central TCP relay.
-	deadPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	deadPort := deadPC.LocalAddr().(*net.UDPAddr).Port
-	_ = deadPC.Close()
+	deadPort := testport.FreeUDPPort(t)
 
 	callerSigner := loadSSHSigner(t, m.adminKey)
 	pool := &relayssh.RelayPool{}

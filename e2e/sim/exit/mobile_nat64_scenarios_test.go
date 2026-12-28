@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"tunn.sh/e2e/sim/simutil"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/testing/natlab"
@@ -67,9 +68,9 @@ func TestExitSimIPv6OnlyNAT64AndRoam(t *testing.T) {
 	if err := sim.echoUDP(ctx, "nat64-pre-roam-udp"); err != nil {
 		t.Fatalf("pre-roam echoUDP over NAT64: %v", err)
 	}
-	if got := sim.wan.StatsTo(sim.exitA.ep.PublicAddr()); got.DeliveredPackets == 0 {
+	if got := sim.wan.StatsTo(sim.exitA.EP.PublicAddr()); got.DeliveredPackets == 0 {
 		t.Fatalf("expected NAT64-translated UDP packets delivered to IPv4 exit-a %v, got %+v",
-			sim.exitA.ep.PublicAddr(), got)
+			sim.exitA.EP.PublicAddr(), got)
 	}
 
 	// Simulate IPv6 network roam over NAT64.
@@ -112,25 +113,20 @@ func TestExitSimMobileSleepWakeAndMixedServerStorm(t *testing.T) {
 	defer cancel()
 
 	// Local direct TCP echo server for MixedServer direct path.
-	directLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen direct echo: %v", err)
-	}
-	go serveTCPEcho(directLn)
-	t.Cleanup(func() { _ = directLn.Close() })
+	directEchoAddr := simutil.StartTCPEcho(t, "tcp", "127.0.0.1:0", "")
 
 	mixed, err := exit.NewMixedServer(exit.MixedConfig{
 		Addr:   "127.0.0.1:0",
 		Client: sim.client,
 		DirectDial: func(dctx context.Context, _, _ string) (net.Conn, error) {
 			var d net.Dialer
-			return d.DialContext(dctx, "tcp", directLn.Addr().String())
+			return d.DialContext(dctx, "tcp", directEchoAddr)
 		},
 		ResolveDirect: func(_ context.Context, _ string) ([]netip.Addr, error) {
 			return []netip.Addr{echoTargetIP}, nil
 		},
 		ListenDirectUDP: func() (net.PacketConn, error) {
-			return newEchoPacketConn(), nil
+			return simutil.NewEchoPacketConn(""), nil
 		},
 		Log: &sim.logBuf,
 	})
@@ -220,11 +216,11 @@ func TestExitSimMobileSleepWakeAndMixedServerStorm(t *testing.T) {
 	}
 	reapDeadline := time.Now().Add(7 * time.Second)
 	for {
-		if n := sim.exitA.srv.ActiveUDPSessions(); n == 0 {
+		if n := sim.exitA.Srv.ActiveUDPSessions(); n == 0 {
 			break
 		}
 		if time.Now().After(reapDeadline) {
-			t.Fatalf("ActiveUDPSessions() = %d after Close, want 0", sim.exitA.srv.ActiveUDPSessions())
+			t.Fatalf("ActiveUDPSessions() = %d after Close, want 0", sim.exitA.Srv.ActiveUDPSessions())
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
