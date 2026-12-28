@@ -1,31 +1,12 @@
 import { describe, expect, it } from "vitest";
-import type { DialSessionRecord, InboundSessionRecord } from "../api";
-import { aggregateDialSessions, aggregateInboundSessions } from "../utils";
-
-function makeDial(
-  overrides: Partial<DialSessionRecord> & { pid: number },
-): DialSessionRecord {
-  return {
-    target: "alpha",
-    port: "22",
-    started_at: "2026-04-01T10:00:00Z",
-    updated_at: "2026-04-01T10:00:01Z",
-    ...overrides,
-  };
-}
-
-function makeInbound(
-  overrides: Partial<InboundSessionRecord> & { id: string },
-): InboundSessionRecord {
-  return {
-    service: "ssh",
-    peer: "alpha",
-    peer_kind: "node",
-    started_at: "2026-04-01T10:00:00Z",
-    updated_at: "2026-04-01T10:00:01Z",
-    ...overrides,
-  };
-}
+import {
+  aggregateDialSessions,
+  aggregateInboundSessions,
+  formatDirectLine,
+  formatSince,
+  nodePanelUrl,
+} from "../utils";
+import { makeDial, makeInbound } from "./testHelpers";
 
 describe("aggregateDialSessions", () => {
   it("returns an empty array for no sessions", () => {
@@ -153,5 +134,36 @@ describe("aggregateInboundSessions", () => {
         title: "2 inbound SSH sessions (active)",
       },
     ]);
+  });
+});
+
+describe("formatDirectLine & formatSince", () => {
+  it("formats direct path and since timestamps for edge cases", () => {
+    expect(formatDirectLine("", 0, 0)).toBe("");
+    expect(formatDirectLine("", 0, 3)).toBe("3 candidates");
+    expect(formatDirectLine("", 54321, 0)).toBe("udp :54321");
+    expect(formatDirectLine("cone", 0, 1)).toBe("cone (1 candidates)");
+    expect(formatDirectLine("symmetric", 40000, 2)).toBe(
+      "symmetric · udp :40000 (2 candidates)",
+    );
+    expect(formatSince("")).toBe("");
+    expect(formatSince("not-a-date")).toBe("not-a-date");
+    expect(formatSince("2026-04-01T10:30:00Z")).not.toBe("");
+  });
+});
+
+describe("nodePanelUrl", () => {
+  it("validates nodePanelUrl for single-label names and rejects invalid inputs", () => {
+    expect(nodePanelUrl("alpha")).toBe("http://alpha.tunn:22879/");
+    expect(nodePanelUrl("Build-Box-1")).toBe("http://build-box-1.tunn:22879/");
+    expect(nodePanelUrl("a")).toBe("http://a.tunn:22879/");
+    expect(nodePanelUrl("")).toBeNull();
+    expect(nodePanelUrl("-leading")).toBeNull();
+    expect(nodePanelUrl("trailing-")).toBeNull();
+    expect(nodePanelUrl("a.b")).toBeNull();
+    expect(nodePanelUrl("alpha.tunn")).toBeNull();
+    expect(nodePanelUrl("alpha/path")).toBeNull();
+    expect(nodePanelUrl("alpha:123")).toBeNull();
+    expect(nodePanelUrl("bad name")).toBeNull();
   });
 });
