@@ -163,6 +163,7 @@ class _HoldHarness {
     required this.repaint,
     required this.holdController,
     required this.sizeNotifier,
+    required this.stableViewportHeightNotifier,
     required this.fontSizeNotifier,
     required this.scrollController,
     required this.focusNode,
@@ -178,6 +179,7 @@ class _HoldHarness {
   final ValueNotifier<int> repaint;
   final TerminalResizeHoldController holdController;
   final ValueNotifier<Size> sizeNotifier;
+  final ValueNotifier<double?> stableViewportHeightNotifier;
   final ValueNotifier<double> fontSizeNotifier;
   final ScrollController scrollController;
   final FocusNode focusNode;
@@ -210,6 +212,7 @@ class _HoldHarness {
     _debounceTimer?.cancel();
     repaint.dispose();
     sizeNotifier.dispose();
+    stableViewportHeightNotifier.dispose();
     fontSizeNotifier.dispose();
     scrollController.dispose();
     focusNode.dispose();
@@ -223,15 +226,22 @@ Future<_HoldHarness> _mountHarness(
   double initialFontSize = 14,
   bool readOnly = true,
   bool debounceResizes = true,
+  bool autoResize = true,
+  bool lockMainBufferHeight = false,
+  double? initialStableViewportHeight,
+  int initialCols = 80,
 }) async {
   await _ensureMonospaceFontLoaded();
 
   final ptyWrites = <Uint8List>[];
-  final terminal = VtTerminal(cols: 80, rows: 24)
+  final terminal = VtTerminal(cols: initialCols, rows: 24)
     ..onWritePty = (bytes) => ptyWrites.add(Uint8List.fromList(bytes));
   final repaint = ValueNotifier<int>(0);
   final holdController = TerminalResizeHoldController();
   final sizeNotifier = ValueNotifier<Size>(initialSize);
+  final stableViewportHeightNotifier = ValueNotifier<double?>(
+    initialStableViewportHeight,
+  );
   final fontSizeNotifier = ValueNotifier<double>(initialFontSize);
   final scrollController = ScrollController();
   final focusNode = FocusNode();
@@ -245,6 +255,7 @@ Future<_HoldHarness> _mountHarness(
     repaint: repaint,
     holdController: holdController,
     sizeNotifier: sizeNotifier,
+    stableViewportHeightNotifier: stableViewportHeightNotifier,
     fontSizeNotifier: fontSizeNotifier,
     scrollController: scrollController,
     focusNode: focusNode,
@@ -267,31 +278,37 @@ Future<_HoldHarness> _mountHarness(
       color: const Color(0xFF000000),
       builder: (_, _) => ValueListenableBuilder<Size>(
         valueListenable: sizeNotifier,
-        builder: (_, boxSize, _) => ValueListenableBuilder<double>(
-          valueListenable: fontSizeNotifier,
-          builder: (_, fontSize, _) => Align(
-            alignment: Alignment.topLeft,
-            child: RepaintBoundary(
-              key: boundaryKey,
-              child: SizedBox(
-                width: boxSize.width,
-                height: boxSize.height,
-                child: VtTerminalView(
-                  terminal,
-                  key: viewKey,
-                  theme: _theme,
-                  textStyle: TerminalStyle(
-                    fontFamily: _fontLoaded ? 'VtHoldMono' : 'monospace',
-                    fontSize: fontSize,
+        builder: (_, boxSize, _) => ValueListenableBuilder<double?>(
+          valueListenable: stableViewportHeightNotifier,
+          builder: (_, stableHeight, _) => ValueListenableBuilder<double>(
+            valueListenable: fontSizeNotifier,
+            builder: (_, fontSize, _) => Align(
+              alignment: Alignment.topLeft,
+              child: RepaintBoundary(
+                key: boundaryKey,
+                child: SizedBox(
+                  width: boxSize.width,
+                  height: boxSize.height,
+                  child: VtTerminalView(
+                    terminal,
+                    key: viewKey,
+                    theme: _theme,
+                    textStyle: TerminalStyle(
+                      fontFamily: _fontLoaded ? 'VtHoldMono' : 'monospace',
+                      fontSize: fontSize,
+                    ),
+                    focusNode: focusNode,
+                    autofocus: !readOnly,
+                    scrollController: scrollController,
+                    readOnly: readOnly,
+                    autoResize: autoResize,
+                    lockMainBufferHeight: lockMainBufferHeight,
+                    stableViewportHeight: stableHeight,
+                    repaint: repaint,
+                    resizeHoldController: holdController,
+                    onResize: harness.handleWidgetResize,
+                    onInput: inputs.add,
                   ),
-                  focusNode: focusNode,
-                  autofocus: !readOnly,
-                  scrollController: scrollController,
-                  readOnly: readOnly,
-                  repaint: repaint,
-                  resizeHoldController: holdController,
-                  onResize: harness.handleWidgetResize,
-                  onInput: inputs.add,
                 ),
               ),
             ),
@@ -339,7 +356,10 @@ void main() {
 
       final duringErase = await _captureBoundary(tester, env.boundaryKey);
       final eraseRatio = _sharedCropMatchRatio(before, duringErase);
-      expect(_bodyInkPixels(duringErase, background: _theme.background), greaterThan(500));
+      expect(
+        _bodyInkPixels(duringErase, background: _theme.background),
+        greaterThan(500),
+      );
       expect(eraseRatio, greaterThan(0.99));
 
       // Bare clear (\x1b[2J\x1b[3J\x1b[H) + 2ms -> must stay held.
@@ -358,7 +378,10 @@ void main() {
       await tester.pump(const Duration(milliseconds: 40));
       final afterRepaint = await _captureBoundary(tester, env.boundaryKey);
       final afterRatio = _sharedCropMatchRatio(before, afterRepaint);
-      expect(_bodyInkPixels(afterRepaint, background: _theme.background), greaterThan(500));
+      expect(
+        _bodyInkPixels(afterRepaint, background: _theme.background),
+        greaterThan(500),
+      );
       expect(afterRatio, lessThan(0.95));
     },
   );
@@ -381,20 +404,29 @@ void main() {
 
       await tester.pump(const Duration(milliseconds: 120));
       expect(
-        _sharedCropMatchRatio(before, await _captureBoundary(tester, env.boundaryKey)),
+        _sharedCropMatchRatio(
+          before,
+          await _captureBoundary(tester, env.boundaryKey),
+        ),
         greaterThan(0.99),
       );
 
       await tester.pump(const Duration(milliseconds: 80));
       expect(
-        _sharedCropMatchRatio(before, await _captureBoundary(tester, env.boundaryKey)),
+        _sharedCropMatchRatio(
+          before,
+          await _captureBoundary(tester, env.boundaryKey),
+        ),
         greaterThan(0.99),
       );
 
       // Cross 240ms -> releases and paints degraded live buffer.
       await tester.pump(const Duration(milliseconds: 60));
       final afterDegraded = await _captureBoundary(tester, env.boundaryKey);
-      final degradedInk = _bodyInkPixels(afterDegraded, background: _theme.background);
+      final degradedInk = _bodyInkPixels(
+        afterDegraded,
+        background: _theme.background,
+      );
       expect(env.viewKey.currentState!.isHoldingResizeFrame, isFalse);
       expect(degradedInk, lessThan(1000));
     },
@@ -421,7 +453,10 @@ void main() {
 
       // At 900ms after send: still held.
       expect(
-        _sharedCropMatchRatio(before, await _captureBoundary(tester, env.boundaryKey)),
+        _sharedCropMatchRatio(
+          before,
+          await _captureBoundary(tester, env.boundaryKey),
+        ),
         greaterThan(0.99),
       );
 
@@ -451,7 +486,10 @@ void main() {
       // At 400ms (< 500ms fallback cap): still held.
       await tester.pump(const Duration(milliseconds: 400));
       expect(
-        _sharedCropMatchRatio(before, await _captureBoundary(tester, env.boundaryKey)),
+        _sharedCropMatchRatio(
+          before,
+          await _captureBoundary(tester, env.boundaryKey),
+        ),
         greaterThan(0.99),
       );
 
@@ -459,7 +497,10 @@ void main() {
       await tester.pump(const Duration(milliseconds: 120));
       final afterCap = await _captureBoundary(tester, env.boundaryKey);
       expect(env.viewKey.currentState!.isHoldingResizeFrame, isFalse);
-      expect(_bodyInkPixels(afterCap, background: _theme.background), lessThan(1000));
+      expect(
+        _bodyInkPixels(afterCap, background: _theme.background),
+        lessThan(1000),
+      );
     },
   );
 
@@ -494,7 +535,10 @@ void main() {
       expect(env.inputs, isNotEmpty);
       final afterInput = await _captureBoundary(tester, env.boundaryKey);
       expect(env.viewKey.currentState!.isHoldingResizeFrame, isFalse);
-      expect(_bodyInkPixels(afterInput, background: _theme.background), lessThan(1000));
+      expect(
+        _bodyInkPixels(afterInput, background: _theme.background),
+        lessThan(1000),
+      );
     },
   );
 
@@ -514,7 +558,10 @@ void main() {
     await tester.pump(const Duration(milliseconds: 20));
 
     expect(
-      _sharedCropMatchRatio(before, await _captureBoundary(tester, env.boundaryKey)),
+      _sharedCropMatchRatio(
+        before,
+        await _captureBoundary(tester, env.boundaryKey),
+      ),
       greaterThan(0.99),
     );
 
@@ -597,7 +644,10 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 150));
       expect(
-        _sharedCropMatchRatio(before, await _captureBoundary(tester, env.boundaryKey)),
+        _sharedCropMatchRatio(
+          before,
+          await _captureBoundary(tester, env.boundaryKey),
+        ),
         greaterThan(0.99),
       );
 
@@ -606,7 +656,10 @@ void main() {
       await tester.pump(const Duration(milliseconds: 70));
 
       final afterRepaint = await _captureBoundary(tester, env.boundaryKey);
-      expect(_bodyInkPixels(afterRepaint, background: _theme.background), greaterThan(500));
+      expect(
+        _bodyInkPixels(afterRepaint, background: _theme.background),
+        greaterThan(500),
+      );
       expect(_sharedCropMatchRatio(before, afterRepaint), lessThan(0.95));
     },
   );
@@ -645,6 +698,176 @@ void main() {
 
       final afterSync = await _captureBoundary(tester, env.boundaryKey);
       expect(_sharedCropMatchRatio(before, afterSync), lessThan(0.95));
+    },
+  );
+
+  testWidgets(
+    'non-fit mode (autoResize: false) row-only height shrink engages resizeHold and masks clear/redraw until settled',
+    (tester) async {
+      final env = await _mountHarness(
+        tester,
+        autoResize: false,
+        lockMainBufferHeight: true,
+        initialStableViewportHeight: 380,
+        initialCols: 120,
+      );
+
+      env.emit(_buildInitialScreen(24));
+      await tester.pump();
+      final before = await _captureBoundary(tester, env.boundaryKey);
+      expect(
+        _bodyInkPixels(before, background: _theme.background),
+        greaterThan(500),
+      );
+
+      final resizesBefore = env.resizes.length;
+      // Non-chrome height shrink (e.g. landscape rotation) in Pan mode.
+      env.stableViewportHeightNotifier.value = 220;
+      env.sizeNotifier.value = const Size(440, 220);
+      await tester.pump();
+
+      expect(env.viewKey.currentState!.isHoldingResizeFrame, isTrue);
+      final duringDebounce = await _captureBoundary(tester, env.boundaryKey);
+      expect(_sharedCropMatchRatio(before, duringDebounce), greaterThan(0.99));
+
+      // Advance past debounce -> remote resize dispatched with locked 120 cols.
+      await tester.pump(const Duration(milliseconds: 260));
+      expect(env.resizes.length, greaterThan(resizesBefore));
+      expect(env.resizes.last.$1, 120);
+
+      // Bare clear + damage must remain masked by held pre-resize frame.
+      env.emit(_bareClearChunk);
+      await tester.pump(const Duration(milliseconds: 2));
+      expect(
+        _sharedCropMatchRatio(
+          before,
+          await _captureBoundary(tester, env.boundaryKey),
+        ),
+        greaterThan(0.99),
+      );
+
+      env.emit(_damageChunk);
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(
+        _sharedCropMatchRatio(
+          before,
+          await _captureBoundary(tester, env.boundaryKey),
+        ),
+        greaterThan(0.99),
+      );
+
+      // Full repaint -> releases after 60ms healthy settle gap.
+      env.emit(_buildFullRepaint(14));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 70));
+
+      expect(env.viewKey.currentState!.isHoldingResizeFrame, isFalse);
+      final afterRepaint = await _captureBoundary(tester, env.boundaryKey);
+      expect(
+        _bodyInkPixels(afterRepaint, background: _theme.background),
+        greaterThan(300),
+      );
+      expect(_sharedCropMatchRatio(before, afterRepaint), lessThan(0.95));
+    },
+  );
+
+  for (final autoResize in const [false, true]) {
+    testWidgets(
+      'alt-screen transient chrome shrink with stableViewportHeight engages resizeHold (autoResize: $autoResize)',
+      (tester) async {
+        final env = await _mountHarness(
+          tester,
+          autoResize: autoResize,
+          lockMainBufferHeight: true,
+          initialStableViewportHeight: 380,
+          initialCols: autoResize ? 80 : 120,
+        );
+
+        env.emit('\x1b[?1049h${_buildInitialScreen(20, prefix: 'ALT_INIT')}');
+        await tester.pump();
+        expect(env.terminal.activeScreen, TerminalScreen.alternate);
+
+        final before = await _captureBoundary(tester, env.boundaryKey);
+        expect(
+          _bodyInkPixels(before, background: _theme.background),
+          greaterThan(500),
+        );
+
+        final resizesBefore = env.resizes.length;
+        // Shrink widget height while stableViewportHeight stays at 380 (compose bar toggle).
+        env.sizeNotifier.value = const Size(440, 260);
+        await tester.pump();
+
+        expect(env.viewKey.currentState!.isHoldingResizeFrame, isTrue);
+        await tester.pump(const Duration(milliseconds: 260));
+        expect(env.resizes.length, greaterThan(resizesBefore));
+        if (!autoResize) {
+          expect(env.resizes.last.$1, 120);
+        }
+
+        // Bare clear must stay masked.
+        env.emit(_bareClearChunk);
+        await tester.pump(const Duration(milliseconds: 20));
+        expect(env.viewKey.currentState!.isHoldingResizeFrame, isTrue);
+        expect(
+          _sharedCropMatchRatio(
+            before,
+            await _captureBoundary(tester, env.boundaryKey),
+          ),
+          greaterThan(0.99),
+        );
+
+        // Full repaint releases cleanly after 60ms settle gap.
+        env.emit(_buildFullRepaint(14, prefix: 'ALT_NEW'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 70));
+
+        expect(env.viewKey.currentState!.isHoldingResizeFrame, isFalse);
+        final afterRepaint = await _captureBoundary(tester, env.boundaryKey);
+        expect(
+          _bodyInkPixels(afterRepaint, background: _theme.background),
+          greaterThan(300),
+        );
+        expect(_sharedCropMatchRatio(before, afterRepaint), lessThan(0.95));
+      },
+    );
+  }
+
+  testWidgets(
+    'non-fit mode (autoResize: false) font-size change engages resizeHold across erase',
+    (tester) async {
+      final env = await _mountHarness(
+        tester,
+        autoResize: false,
+        initialCols: 120,
+      );
+
+      env.emit(_buildInitialScreen(24));
+      await tester.pump();
+      final before = await _captureBoundary(tester, env.boundaryKey);
+
+      env.fontSizeNotifier.value = 11;
+      await tester.pump();
+      expect(env.viewKey.currentState!.isHoldingResizeFrame, isTrue);
+
+      await tester.pump(const Duration(milliseconds: 260));
+      env.emit(_bareClearChunk);
+      await tester.pump(const Duration(milliseconds: 40));
+      expect(
+        _sharedCropMatchRatio(
+          before,
+          await _captureBoundary(tester, env.boundaryKey),
+        ),
+        greaterThan(0.99),
+      );
+
+      env.emit(_buildFullRepaint(30));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 70));
+
+      expect(env.viewKey.currentState!.isHoldingResizeFrame, isFalse);
+      final afterRepaint = await _captureBoundary(tester, env.boundaryKey);
+      expect(_sharedCropMatchRatio(before, afterRepaint), lessThan(0.95));
     },
   );
 }

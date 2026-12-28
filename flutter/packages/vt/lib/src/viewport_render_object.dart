@@ -14,6 +14,7 @@ class _VtViewportRenderWidget extends LeafRenderObjectWidget {
     required this.autoResize,
     required this.lockMainBufferHeight,
     required this.keyboardInset,
+    required this.stableViewportHeight,
     required this.devicePixelRatio,
     required this.stickToBottom,
     required this.hasOnResize,
@@ -37,6 +38,7 @@ class _VtViewportRenderWidget extends LeafRenderObjectWidget {
   final bool autoResize;
   final bool lockMainBufferHeight;
   final double keyboardInset;
+  final double? stableViewportHeight;
   final double devicePixelRatio;
   final bool stickToBottom;
   final bool hasOnResize;
@@ -70,6 +72,7 @@ class _VtViewportRenderWidget extends LeafRenderObjectWidget {
       autoResize: autoResize,
       lockMainBufferHeight: lockMainBufferHeight,
       keyboardInset: keyboardInset,
+      stableViewportHeight: stableViewportHeight,
       devicePixelRatio: devicePixelRatio,
       stickToBottom: stickToBottom,
       hasOnResize: hasOnResize,
@@ -100,6 +103,7 @@ class _VtViewportRenderWidget extends LeafRenderObjectWidget {
       ..autoResize = autoResize
       ..lockMainBufferHeight = lockMainBufferHeight
       ..keyboardInset = keyboardInset
+      ..stableViewportHeight = stableViewportHeight
       ..devicePixelRatio = devicePixelRatio
       ..stickToBottom = stickToBottom
       ..hasOnResize = hasOnResize
@@ -126,6 +130,7 @@ class _VtViewportRenderBox extends RenderBox {
     required this._autoResize,
     required this._lockMainBufferHeight,
     required this._keyboardInset,
+    required this._stableViewportHeight,
     required this._devicePixelRatio,
     required this._stickToBottom,
     required this._hasOnResize,
@@ -144,6 +149,7 @@ class _VtViewportRenderBox extends RenderBox {
            : _terminal.activeScreen;
 
   static const _bottomEpsilon = 0.5;
+  static const _transientInsetEpsilon = 0.01;
   static const _awaitingSendCap = Duration(milliseconds: 500);
   static const _initialQuietTimeout = Duration(milliseconds: 280);
   static const _healthySettleGap = Duration(milliseconds: 60);
@@ -166,6 +172,7 @@ class _VtViewportRenderBox extends RenderBox {
     _lastScrollbackRows = 0;
     _lastNonSyncContentHeight = null;
     _viewportSize = null;
+    _lastStableViewportHeight = null;
     _lastEmittedResize = null;
     markNeedsLayout();
   }
@@ -252,6 +259,13 @@ class _VtViewportRenderBox extends RenderBox {
   set keyboardInset(double value) {
     if (_keyboardInset == value) return;
     _keyboardInset = value;
+    markNeedsLayout();
+  }
+
+  double? _stableViewportHeight;
+  set stableViewportHeight(double? value) {
+    if (_stableViewportHeight == value) return;
+    _stableViewportHeight = value;
     markNeedsLayout();
   }
 
@@ -375,6 +389,7 @@ class _VtViewportRenderBox extends RenderBox {
   ValueChanged<bool> onStickToBottomChanged;
 
   ({int cols, int rows})? _viewportSize;
+  double? _lastStableViewportHeight;
   (int, int, int, int)? _lastEmittedResize;
   TerminalScreen _lastScreen;
   int? _lastCols;
@@ -516,6 +531,37 @@ class _VtViewportRenderBox extends RenderBox {
     _preResizeNonBlankRows = 0;
   }
 
+  double _effectiveTransientInset(double targetHeight) {
+    final stableHeight = _stableViewportHeight;
+    if (stableHeight == null) {
+      return _keyboardInset;
+    }
+    final delta = stableHeight - targetHeight;
+    return delta > _transientInsetEpsilon ? delta : 0.0;
+  }
+
+  bool _shouldLatchMainBufferRows({
+    required double transientInset,
+    required ({int cols, int rows})? current,
+    required int rawCols,
+  }) {
+    if (!_lockMainBufferHeight ||
+        _isUsingAltBuffer ||
+        transientInset <= 0 ||
+        current == null ||
+        rawCols != current.cols) {
+      return false;
+    }
+    final stableHeight = _stableViewportHeight;
+    final lastStableHeight = _lastStableViewportHeight;
+    if (stableHeight != null &&
+        lastStableHeight != null &&
+        stableHeight < lastStableHeight - _transientInsetEpsilon) {
+      return false;
+    }
+    return true;
+  }
+
   bool _wouldGridChangeForSize(
     Size targetSize, {
     bool ignoreLockHeight = false,
@@ -528,21 +574,21 @@ class _VtViewportRenderBox extends RenderBox {
       return false;
     }
     final rawCols = math.max(1, (targetSize.width / cell.width).floor());
-    final keyboardGridInset = (_lockMainBufferHeight && !_isUsingAltBuffer)
-        ? _keyboardInset
+    final transientInset = (_lockMainBufferHeight && !_isUsingAltBuffer)
+        ? _effectiveTransientInset(targetSize.height)
         : 0.0;
     final rawRows = math.max(
       1,
-      ((targetSize.height + keyboardGridInset) / cell.height).floor(),
+      ((targetSize.height + transientInset) / cell.height).floor(),
     );
     final current = ignoreLockHeight ? null : _viewportSize;
     final effectiveRows =
-        (_lockMainBufferHeight &&
-            !_isUsingAltBuffer &&
-            _keyboardInset > 0 &&
-            current != null &&
-            rawCols == current.cols)
-        ? math.max(rawRows, current.rows)
+        _shouldLatchMainBufferRows(
+          transientInset: transientInset,
+          current: current,
+          rawCols: rawCols,
+        )
+        ? math.max(rawRows, current!.rows)
         : rawRows;
     final effectiveCols = _autoResize ? rawCols : _terminal.cols;
     return effectiveCols != _terminal.cols || effectiveRows != _terminal.rows;
@@ -554,7 +600,6 @@ class _VtViewportRenderBox extends RenderBox {
     var candidateNonBlank = 0;
     final canBeginHold =
         _resizeHoldPhase == _ResizeHoldPhase.idle &&
-        _autoResize &&
         hasSize &&
         _viewportSize != null &&
         _hasResizeObserver;
@@ -607,12 +652,7 @@ class _VtViewportRenderBox extends RenderBox {
       canvas.clipRect(Offset.zero & size);
       canvas.translate(0.0, -intraScrollY);
     }
-    _painter.paint(
-      canvas,
-      _frame,
-      hasFocus: _hasFocus,
-      paintAll: true,
-    );
+    _painter.paint(canvas, _frame, hasFocus: _hasFocus, paintAll: true);
     return recorder.endRecording();
   }
 
@@ -772,8 +812,7 @@ class _VtViewportRenderBox extends RenderBox {
     final cell = _painter.cellSize;
     _lastCellSize = cell;
 
-    if (_autoResize &&
-        hasSize &&
+    if (hasSize &&
         _viewportSize != null &&
         _hasResizeObserver &&
         _wouldGridChangeForSize(nextSize)) {
@@ -868,27 +907,28 @@ class _VtViewportRenderBox extends RenderBox {
     }
 
     final rawCols = math.max(1, (size.width / cell.width).floor());
-    final keyboardGridInset = (_lockMainBufferHeight && !_isUsingAltBuffer)
-        ? _keyboardInset
+    final transientInset = (_lockMainBufferHeight && !_isUsingAltBuffer)
+        ? _effectiveTransientInset(size.height)
         : 0.0;
     final rawRows = math.max(
       1,
-      ((size.height + keyboardGridInset) / cell.height).floor(),
+      ((size.height + transientInset) / cell.height).floor(),
     );
     final current = _viewportSize;
     final effectiveRows =
-        (_lockMainBufferHeight &&
-            !_isUsingAltBuffer &&
-            _keyboardInset > 0 &&
-            current != null &&
-            rawCols == current.cols)
-        ? math.max(rawRows, current.rows)
+        _shouldLatchMainBufferRows(
+          transientInset: transientInset,
+          current: current,
+          rawCols: rawCols,
+        )
+        ? math.max(rawRows, current!.rows)
         : rawRows;
 
     final viewportSize = (cols: rawCols, rows: effectiveRows);
     if (_viewportSize != viewportSize) {
       _viewportSize = viewportSize;
     }
+    _lastStableViewportHeight = _stableViewportHeight;
     _resizeTerminalIfNeeded();
   }
 

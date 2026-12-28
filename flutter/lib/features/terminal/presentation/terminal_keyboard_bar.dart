@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -85,6 +87,26 @@ class TerminalKeyboardBar extends StatefulWidget {
   /// Optional long-press action on the upload keycap (opens the local file
   /// picker).
   final VoidCallback? onUploadLongPress;
+
+  /// Vertical padding applied above and below the keycap row(s) of
+  /// [TerminalKeyboardBar].
+  static double verticalInset(List<TerminalKeyboardRow> rows) {
+    final rowHeight = rows.isEmpty
+        ? terminalKeyboardRowHeightDefault
+        : rows.first.height;
+    return ((rowHeight - terminalKeyboardKeyHeight) / 2).clamp(4.0, 16.0);
+  }
+
+  /// Resting height of [TerminalKeyboardBar] in logical pixels when collapsed
+  /// to a single key row (no expanded drawer or 2-row blocked keypad).
+  static double collapsedHeight({
+    required List<TerminalKeyboardRow> rows,
+    required double bottomSafePadding,
+  }) {
+    return verticalInset(rows) * 2 +
+        terminalKeyboardKeyHeight +
+        math.max(0.0, bottomSafePadding);
+  }
 
   @override
   State<TerminalKeyboardBar> createState() => _TerminalKeyboardBarState();
@@ -179,15 +201,9 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
   @override
   Widget build(BuildContext context) {
     final safePadding = MediaQuery.paddingOf(context);
-    final rowHeight = rows.isEmpty
-        ? terminalKeyboardRowHeightDefault
-        : rows.first.height;
     // The configured row height sets the bar's vertical rhythm: the keycaps
     // are a fixed height, centred with this inset above and below.
-    final inset = ((rowHeight - terminalKeyboardKeyHeight) / 2).clamp(
-      4.0,
-      16.0,
-    );
+    final inset = TerminalKeyboardBar.verticalInset(rows);
     // The configured rows stay the source of the key set, but the bar owns the
     // layout. Collapsed, one row holds the primary keys (everything but the
     // shell symbols and the drawer-only navigation keys) followed by Up and
@@ -601,11 +617,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
             clipBehavior: Clip.none,
             alignment: Alignment.center,
             children: [
-              Icon(
-                Icons.image_rounded,
-                color: iconColor,
-                size: 20,
-              ),
+              Icon(Icons.image_rounded, color: iconColor, size: 20),
               if (screenshotReady)
                 Positioned(
                   top: 4,
