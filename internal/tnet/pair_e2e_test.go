@@ -2,9 +2,12 @@ package tnet_test
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"errors"
+	"net"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -21,6 +24,8 @@ import (
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/pair"
 	"tunn.sh/internal/relayproto"
+	"tunn.sh/internal/server"
+	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/store"
 	"tunn.sh/internal/tnet"
 )
@@ -658,5 +663,153 @@ func TestPairAndCloseNoGoroutineLeak(t *testing.T) {
 			t.Fatalf("goroutine count did not return to baseline %d (got %d)", base, runtime.NumGoroutine())
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestECDSAP256PairRelayDialAnd443AuthEndToEnd(t *testing.T) {
+	t.Parallel()
+
+	srv, err := server.New(server.Config{
+		Addr:        "",
+		WebAddr:     "127.0.0.1:0",
+		HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"),
+		Public:      "tunn.sh",
+		WebOrigins:  []string{"https://app.tunn.sh"},
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	sshLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen ssh: %v", err)
+	}
+	t.Cleanup(func() { _ = sshLn.Close() })
+	go func() { _ = srv.SSH.Serve(sshLn) }()
+
+	webSrv := httptest.NewServer(srv.Web.Handler)
+	t.Cleanup(webSrv.Close)
+
+	_, adminPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminSigner, err := ssh.NewSignerFromKey(adminPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	room, err := srv.Mesh.Store.CreateRoom(store.KeyString(adminSigner.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a hardware-equivalent ecdsa-sha2-nistp256 device signer.
+	p256Priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p256Signer, err := ssh.NewSignerFromKey(p256Priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFP := ssh.FingerprintSHA256(p256Signer.PublicKey())
+
+	c, err := tnet.Open(context.Background(), tnet.Config{
+		Relay:  sshLn.Addr().String(),
+		Signer: p256Signer,
+	})
+	if err != nil {
+		t.Fatalf("tnet.Open(P-256): %v", err)
+	}
+	defer c.Close()
+
+	// 1. Pair over /v1/pair using the P-256 signer.
+	wsURL := "ws" + strings.TrimPrefix(webSrv.URL, "http")
+	link := srv.Pair.Create(room.ID, pair.KindDevice)
+	pairLink := "https://app.tunn.sh/#t=" + url.QueryEscape(link.Secret) + "&relay=" + url.QueryEscape(wsURL)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	pendingFP := make(chan string, 1)
+	pairErrCh := make(chan error, 1)
+	go func() {
+		_, err := c.Pair(ctx, tnet.PairOptions{
+			Link:      pairLink,
+			Label:     "iPhone Physical",
+			OnPending: func(fp string) { pendingFP <- fp },
+		})
+		pairErrCh <- err
+	}()
+
+	select {
+	case fp := <-pendingFP:
+		if fp != wantFP {
+			t.Fatalf("pending fp = %q, want %q", fp, wantFP)
+		}
+	case err := <-pairErrCh:
+		t.Fatalf("Pair returned before pending: %v", err)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for pending")
+	}
+
+	if err := link.Approve(func(cl pair.Claim) (string, error) {
+		dev, err := srv.Mesh.EnrollDevice(room.ID, cl.Key, cl.Label)
+		return dev.Name, err
+	}); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	if err := <-pairErrCh; err != nil {
+		t.Fatalf("Pair(P-256): %v", err)
+	}
+
+	// 2. Re-open targeting the local SSH relay directly and call Nodes() over SSH.
+	cRelay, err := tnet.Open(ctx, tnet.Config{
+		Relay:  sshLn.Addr().String(),
+		Signer: p256Signer,
+	})
+	if err != nil {
+		t.Fatalf("tnet.Open(relay): %v", err)
+	}
+	defer cRelay.Close()
+
+	if _, err := cRelay.Nodes(ctx); err != nil {
+		t.Fatalf("cRelay.Nodes(P-256) failed: %v", err)
+	}
+	if st := cRelay.Status(); st.Room != room.ID || st.Self != "iphone-physical" {
+		t.Fatalf("relay status = %+v, want room=%q self=iphone-physical", st, room.ID)
+	}
+
+	// 3. :443 WebSocket SSH upgrade authenticates with the paired P-256 signer.
+	webAddr := strings.TrimPrefix(webSrv.URL, "http://")
+	wsConn, err := ssh443.DialWS(ctx, webAddr, p256Signer)
+	if err != nil {
+		t.Fatalf("ssh443.DialWS(P-256) failed: %v", err)
+	}
+	cc, chans, reqs, err := ssh.NewClientConn(wsConn, webAddr, &ssh.ClientConfig{
+		User:            "tunn",
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(p256Signer)},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		_ = wsConn.Close()
+		t.Fatalf("ssh.NewClientConn over :443 (P-256): %v", err)
+	}
+	wsClient := ssh.NewClient(cc, chans, reqs)
+	defer wsClient.Close()
+
+	sess, err := wsClient.NewSession()
+	if err != nil {
+		t.Fatalf("NewSession over :443: %v", err)
+	}
+	defer sess.Close()
+	out, err := sess.CombinedOutput("info --json")
+	if err != nil {
+		t.Fatalf("info --json over :443 (P-256): %v (out=%q)", err, string(out))
+	}
+	if !strings.Contains(string(out), room.ID) {
+		t.Fatalf(":443 info --json = %q, want room %q", string(out), room.ID)
 	}
 }

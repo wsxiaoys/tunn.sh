@@ -1,14 +1,17 @@
 // Package edgehttp is tunn.sh: the HTTP surface of the tunn.sh edge
 // server. It serves the SSH-over-:443 fallback, GET /healthz, the apex landing
 // page for tunn.sh, and the pairing WebSocket (/v1/pair): an app signs in with
-// its Ed25519 key and pairs through a link; room state is read over `info`.
+// its Ed25519 or ECDSA P-256 key and pairs through a link; room state is read
+// over `info`.
 //
 // There are no cookies; the Origin header is checked against an allowlist.
 package edgehttp
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
@@ -269,7 +272,7 @@ func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Reque
 	if err != nil {
 		return store.LookupResult{}, denied(err.Error())
 	}
-	if !ed25519.Verify(pub, relayproto.SignInMessage(nonce, origin, r.Host), hello.Sig) {
+	if !verifyDeviceSignature(pub, relayproto.SignInMessage(nonce, origin, r.Host), hello.Sig) {
 		return store.LookupResult{}, denied("bad sign-in signature")
 	}
 
@@ -307,21 +310,54 @@ func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Reque
 	return res, nil
 }
 
-// parseDeviceKey accepts an ssh-ed25519 authorized key.
-func parseDeviceKey(line string) (string, ed25519.PublicKey, error) {
+// parseDeviceKey accepts an ssh-ed25519 or ecdsa-sha2-nistp256 authorized key.
+func parseDeviceKey(line string) (string, gossh.PublicKey, error) {
 	pk, _, _, _, err := gossh.ParseAuthorizedKey([]byte(line))
 	if err != nil {
 		return "", nil, errors.New("bad device key")
 	}
 	cpk, ok := pk.(gossh.CryptoPublicKey)
 	if !ok {
-		return "", nil, errors.New("device keys must be ssh-ed25519")
+		return "", nil, errors.New("device keys must be ssh-ed25519 or ecdsa-sha2-nistp256")
 	}
-	pub, ok := cpk.CryptoPublicKey().(ed25519.PublicKey)
-	if !ok {
-		return "", nil, errors.New("device keys must be ssh-ed25519")
+	switch pk.Type() {
+	case gossh.KeyAlgoED25519:
+		pub, ok := cpk.CryptoPublicKey().(ed25519.PublicKey)
+		if !ok || len(pub) != ed25519.PublicKeySize {
+			return "", nil, errors.New("bad device key")
+		}
+	case gossh.KeyAlgoECDSA256:
+		pub, ok := cpk.CryptoPublicKey().(*ecdsa.PublicKey)
+		if !ok || pub == nil || pub.Curve != elliptic.P256() {
+			return "", nil, errors.New("device keys must be ssh-ed25519 or ecdsa-sha2-nistp256")
+		}
+		if _, err := pub.ECDH(); err != nil {
+			return "", nil, errors.New("bad device key")
+		}
+	default:
+		return "", nil, errors.New("device keys must be ssh-ed25519 or ecdsa-sha2-nistp256")
 	}
-	return store.KeyString(pk), pub, nil
+	return store.KeyString(pk), pk, nil
+}
+
+// verifyDeviceSignature verifies a /v1/pair sign-in signature for pub. It
+// accepts both the primary ssh.Signature.Blob wire format (raw 64-byte Ed25519
+// or RFC 5656 mpint r||s for ECDSA P-256) and a full SSH wire-encoded
+// ssh.Signature whose Format matches pub.Type().
+func verifyDeviceSignature(pub gossh.PublicKey, msg, sig []byte) bool {
+	if pub == nil || len(sig) == 0 {
+		return false
+	}
+	if err := pub.Verify(msg, &gossh.Signature{Format: pub.Type(), Blob: sig}); err == nil {
+		return true
+	}
+	var wireSig gossh.Signature
+	if err := gossh.Unmarshal(sig, &wireSig); err == nil && wireSig.Format == pub.Type() {
+		if err := pub.Verify(msg, &wireSig); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func fingerprint(key string) string {

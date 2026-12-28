@@ -56,7 +56,7 @@ type Config struct {
 	Relay         string     // "" => "tunn.sh"
 	Room          string     // recorded in Status only (no LAN/mDNS discovery in Phase 1)
 	DeviceName    string     // recorded in Status only
-	Signer        ssh.Signer // optional when Dir or Store is set; PublicKey must be ssh-ed25519
+	Signer        ssh.Signer // optional when Dir or Store is set; PublicKey must be ssh-ed25519 or ecdsa-sha2-nistp256
 	Dir           string     // directory storing state.json when Store is nil; persists only tnet-managed keys (ignored for persistence when Signer is supplied externally)
 	Store         StateStore // custom state persistence; overrides Dir when non-nil; persists only tnet-managed keys (ignored for persistence when Signer is supplied externally)
 	HostKeyPin    string     // OpenSSH authorized_keys line; "" = accept-any (TOFU-persisted when Store/Dir set)
@@ -191,7 +191,7 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 	)
 
 	if cfg.Signer != nil {
-		if err := validateEd25519Signer(cfg.Signer); err != nil {
+		if err := validateSigner(cfg.Signer); err != nil {
 			return nil, err
 		}
 		signer = cfg.Signer
@@ -210,7 +210,7 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 			if err != nil {
 				return nil, err
 			}
-			parsedSigner, err := parseEd25519PrivateKeyPEM(st.PrivateKeyPEM)
+			parsedSigner, err := parsePrivateKeyPEM(st.PrivateKeyPEM)
 			if err != nil {
 				return nil, err
 			}
