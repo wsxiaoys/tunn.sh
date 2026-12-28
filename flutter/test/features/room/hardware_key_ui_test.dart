@@ -2,11 +2,9 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/room/domain/pairing_client.dart';
 import 'package:tunn_app/features/room/domain/pairing_link.dart';
-import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/onboarding_page.dart';
@@ -18,19 +16,6 @@ import '../../support/hardware_key_doubles.dart';
 import '../../support/mock_room_management_service.dart';
 import '../../support/room_doubles.dart';
 import '../../support/test_ssh_key.dart';
-
-class _DynamicRoomClient implements RoomClient {
-  _DynamicRoomClient(this._handler);
-
-  final Future<RoomInfo> Function(RelayConfig relay, RoomIdentity identity)
-  _handler;
-
-  @override
-  Future<RoomInfo> fetchRoom({
-    required RelayConfig relay,
-    required RoomIdentity identity,
-  }) => _handler(relay, identity);
-}
 
 class _PendingPairingClient implements PairingClient {
   final Completer<PairingWelcome> completer = Completer<PairingWelcome>();
@@ -77,9 +62,9 @@ RoomInfo _sampleRoom({required String fingerprint}) => RoomInfo(
 );
 
 void main() {
-  group('RoomInfoPage hardware key badge & upgrade UX', () {
+  group('RoomInfoPage Device key protection badge', () {
     testWidgets(
-      'displays hardware backing badges (Secure Enclave, StrongBox, TEE) and hides upgrade button',
+      'displays read-only hardware backing badges (Secure Enclave, StrongBox, TEE) without an upgrade button',
       (tester) async {
         for (final entry in const <({String backing, String expectedLabel})>[
           (backing: 'secure_enclave', expectedLabel: 'Secure Enclave (P-256)'),
@@ -97,9 +82,6 @@ void main() {
           final roomController = RoomController(
             InMemoryRoomRepository(identity: identity, paired: true),
             FakeRoomClient(info: room),
-            hardwareKeyService: FakeHardwareKeyService(
-              backing: entry.backing,
-            ),
           );
           await roomController.init();
           final mgmt = RoomManagementController(
@@ -124,15 +106,19 @@ void main() {
           await tester.tap(find.text('Devices'));
           await tester.pumpAndSettle();
 
-          expect(
-            find.byKey(const ValueKey('device-key-security-card')),
-            findsOneWidget,
-          );
+          final card = find.byKey(const ValueKey('device-key-security-card'));
+          expect(card, findsOneWidget);
           expect(find.text(entry.expectedLabel), findsOneWidget);
           expect(
-            find.byKey(const ValueKey('upgrade-hardware-key-button')),
+            find.descendant(
+              of: card,
+              matching: find.byWidgetPredicate(
+                (widget) => widget is ButtonStyleButton,
+              ),
+            ),
             findsNothing,
           );
+          expect(find.textContaining('Upgrade'), findsNothing);
 
           mgmt.dispose();
           roomController.dispose();
@@ -141,7 +127,7 @@ void main() {
     );
 
     testWidgets(
-      'software identity shows Software (Ed25519) badge and hides upgrade button when unsupported',
+      'software identity shows read-only Software (Ed25519) badge without any upgrade button',
       (tester) async {
         const swIdentity = RoomIdentity(
           privateKeyPem: testEd25519PrivateKeyPem,
@@ -152,7 +138,6 @@ void main() {
         final roomController = RoomController(
           InMemoryRoomRepository(identity: swIdentity, paired: true),
           FakeRoomClient(info: room),
-          hardwareKeyService: FakeHardwareKeyService(supported: false),
         );
         await roomController.init();
         final mgmt = RoomManagementController(
@@ -181,138 +166,23 @@ void main() {
         await tester.tap(find.text('Devices'));
         await tester.pumpAndSettle();
 
+        final card = find.byKey(const ValueKey('device-key-security-card'));
+        expect(card, findsOneWidget);
         expect(find.text('Software (Ed25519)'), findsOneWidget);
         expect(
-          find.byKey(const ValueKey('upgrade-hardware-key-button')),
+          find.text('Stored in the platform software keychain.'),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: card,
+            matching: find.byWidgetPredicate(
+              (widget) => widget is ButtonStyleButton,
+            ),
+          ),
           findsNothing,
         );
-      },
-    );
-
-    testWidgets(
-      'one-tap Upgrade to Hardware Key succeeds and updates badge to Secure Enclave (P-256)',
-      (tester) async {
-        const swIdentity = RoomIdentity(
-          privateKeyPem: testEd25519PrivateKeyPem,
-          publicKeyOpenSsh: testEd25519PublicKeyOpenSsh,
-          fingerprintSha256: testEd25519FingerprintSha256,
-        );
-        final repo = InMemoryRoomRepository(identity: swIdentity, paired: true);
-        final hw = FakeHardwareKeyService();
-        final roomController = RoomController(
-          repo,
-          _DynamicRoomClient(
-            (relay, identity) async =>
-                _sampleRoom(fingerprint: identity.fingerprintSha256),
-          ),
-          hardwareKeyService: hw,
-          generateKeyId: () => 'tunn-device-ui-upgrade',
-        );
-        await roomController.init();
-        final mgmt = RoomManagementController(
-          service: MockRoomManagementService(
-            initialNodes: roomController.room!.nodes,
-            initialDevices: roomController.room!.devices,
-          ),
-        );
-        await mgmt.refresh();
-        addTearDown(() {
-          mgmt.dispose();
-          roomController.dispose();
-        });
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: RoomInfoPage(
-              roomController: roomController,
-              managementController: mgmt,
-              palette: AppPalette.tunn,
-            ),
-          ),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Devices'));
-        await tester.pumpAndSettle();
-
-        expect(find.text('Software (Ed25519)'), findsOneWidget);
-        final upgradeButton = find.byKey(
-          const ValueKey('upgrade-hardware-key-button'),
-        );
-        expect(upgradeButton, findsOneWidget);
-
-        await tester.tap(upgradeButton);
-        await tester.pumpAndSettle();
-
-        expect(find.text('Secure Enclave (P-256)'), findsOneWidget);
-        expect(upgradeButton, findsNothing);
-        expect(roomController.identity!.isHardwareBacked, isTrue);
-        expect(repo.identity!.privateKeyPem, isEmpty);
-      },
-    );
-
-    testWidgets(
-      'one-tap Upgrade to Hardware Key shows error and preserves software key on verification failure',
-      (tester) async {
-        const swIdentity = RoomIdentity(
-          privateKeyPem: testEd25519PrivateKeyPem,
-          publicKeyOpenSsh: testEd25519PublicKeyOpenSsh,
-          fingerprintSha256: testEd25519FingerprintSha256,
-        );
-        final repo = InMemoryRoomRepository(identity: swIdentity, paired: true);
-        final hw = FakeHardwareKeyService();
-        final roomController = RoomController(
-          repo,
-          _DynamicRoomClient((relay, identity) async {
-            if (identity.isHardwareBacked) {
-              throw const AppFailure('Hardware key verification failed.');
-            }
-            return _sampleRoom(fingerprint: identity.fingerprintSha256);
-          }),
-          hardwareKeyService: hw,
-          generateKeyId: () => 'tunn-device-ui-fail',
-        );
-        await roomController.init();
-        final mgmt = RoomManagementController(
-          service: MockRoomManagementService(
-            initialNodes: roomController.room!.nodes,
-            initialDevices: roomController.room!.devices,
-          ),
-        );
-        await mgmt.refresh();
-        addTearDown(() {
-          mgmt.dispose();
-          roomController.dispose();
-        });
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: RoomInfoPage(
-              roomController: roomController,
-              managementController: mgmt,
-              palette: AppPalette.tunn,
-            ),
-          ),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Devices'));
-        await tester.pumpAndSettle();
-
-        await tester.tap(
-          find.byKey(const ValueKey('upgrade-hardware-key-button')),
-        );
-        await tester.pumpAndSettle();
-
-        expect(find.text('Software (Ed25519)'), findsOneWidget);
-        expect(
-          find.byKey(const ValueKey('upgrade-hardware-key-error')),
-          findsOneWidget,
-        );
-        expect(
-          find.byKey(const ValueKey('upgrade-hardware-key-button')),
-          findsOneWidget,
-        );
-        expect(hw.deletedKeyIds, ['tunn-device-ui-fail']);
-        expect(roomController.identity!.isHardwareBacked, isFalse);
+        expect(find.textContaining('Upgrade'), findsNothing);
       },
     );
   });

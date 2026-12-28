@@ -87,12 +87,10 @@ flowchart LR
     canonical ASN.1 DER signatures to OpenSSH `ecdsa-sha2-nistp256` wire format.
   - Unsupported environments (iOS Simulator, Android API < 31, unsigned macOS
     dev builds) fall back seamlessly to software `ssh-ed25519` keys.
-  - Existing paired devices using software `ssh-ed25519` keys can safely
-    upgrade in-place from **Members → Devices → Upgrade to Hardware Key**: the
-    app generates a hardware key, enrolls it via the existing authorized key,
-    verifies connectivity with the new hardware key, swaps local storage and
-    push material, and only then revokes the old software key—rolling back
-    cleanly on any error so room access is never lost.
+  - Hardware-backed keys are selected automatically on initial pairing on
+    capable devices. Previously paired devices using software `ssh-ed25519`
+    keys continue working unchanged; to switch an existing device to a
+    hardware-backed key, disconnect and pair it again.
 - **Roles:** Each key in a room is a `device`, a `node`, or both:
   - `device` — manages the room (opens the room TUI, administers room
     membership, manages its own push registration), accesses the read-only
@@ -499,7 +497,7 @@ We prefer to be explicit about where trust still exists today:
 | Session resume 1-RTT HMAC-SHA256 reattach & owner revocation | [internal/x/link/internal/resume/proto.go](../internal/x/link/internal/resume/proto.go), [internal/x/link/internal/resume/manager.go](../internal/x/link/internal/resume/manager.go) |
 | Room roles (`device`, `node`, optional `Restricted`) & membership store | [internal/store/store.go](../internal/store/store.go) |
 | Device pairing (`#fragment` token, challenge signature) & node invite codes | [internal/pair/pair.go](../internal/pair/pair.go), [internal/relayproto/relayproto.go](../internal/relayproto/relayproto.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go) |
-| Hardware-backed mobile/macOS P-256 keys (Secure Enclave, StrongBox/TEE, `libtunn` callbacks, Flutter `SSHCallbackKeyPair` & key upgrade) | [flutter/ios/Shared/HardwareKeyStore.swift](../flutter/ios/Shared/HardwareKeyStore.swift), [flutter/android/app/src/main/kotlin/sh/tunn/app/HardwareKeyStore.kt](../flutter/android/app/src/main/kotlin/sh/tunn/app/HardwareKeyStore.kt), [cmd/libtunn/hwsigner.go](../cmd/libtunn/hwsigner.go), [flutter/lib/core/domain/hardware_key_info.dart](../flutter/lib/core/domain/hardware_key_info.dart), [flutter/lib/core/ssh/ssh_client_factory.dart](../flutter/lib/core/ssh/ssh_client_factory.dart) |
+| Hardware-backed mobile/macOS P-256 keys (Secure Enclave, StrongBox/TEE, `libtunn` callbacks, Flutter `SSHCallbackKeyPair`) | [flutter/ios/Shared/HardwareKeyStore.swift](../flutter/ios/Shared/HardwareKeyStore.swift), [flutter/android/app/src/main/kotlin/sh/tunn/app/HardwareKeyStore.kt](../flutter/android/app/src/main/kotlin/sh/tunn/app/HardwareKeyStore.kt), [cmd/libtunn/hwsigner.go](../cmd/libtunn/hwsigner.go), [flutter/lib/core/domain/hardware_key_info.dart](../flutter/lib/core/domain/hardware_key_info.dart), [flutter/lib/core/ssh/ssh_client_factory.dart](../flutter/lib/core/ssh/ssh_client_factory.dart) |
 | E2EE push alert & Room Agents sealing (P-256 ECDH & X25519 + HKDF-SHA256 + ChaCha20-Poly1305 + Ed25519 sig) | [internal/node/alert.go](../internal/node/alert.go), [internal/proto/dek_p256.go](../internal/proto/dek_p256.go), [internal/proto/agents_open.go](../internal/proto/agents_open.go), [cmd/libtunn/agentsapi.go](../cmd/libtunn/agentsapi.go) |
 | Relay push dispatch (APNs/FCM) & opt-in desensitized Live Summary | [internal/push/router.go](../internal/push/router.go), [internal/push/apns.go](../internal/push/apns.go), [internal/push/fcm.go](../internal/push/fcm.go), [internal/push/live.go](../internal/push/live.go), [internal/server/push.go](../internal/server/push.go) |
 | Mobile E2EE push decryption (iOS NSE & Android) | [flutter/ios/Shared/PushAlertCrypto.swift](../flutter/ios/Shared/PushAlertCrypto.swift), [flutter/ios/NotificationService/NotificationService.swift](../flutter/ios/NotificationService/NotificationService.swift), [flutter/android/app/src/main/kotlin/sh/tunn/app/PushAlertCrypto.kt](../flutter/android/app/src/main/kotlin/sh/tunn/app/PushAlertCrypto.kt), [flutter/lib/features/push/domain/push_keychain_material.dart](../flutter/lib/features/push/domain/push_keychain_material.dart) |

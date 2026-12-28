@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:ffi';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/vpn/system_vpn_service.dart';
@@ -21,14 +20,12 @@ import 'package:tunn_app/features/room/data/pairing_client.dart';
 import 'package:tunn_app/features/room/data/room_agents_codec.dart';
 import 'package:tunn_app/features/room/data/secure_room_repository.dart';
 import 'package:tunn_app/features/room/domain/pairing_link.dart';
-import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 import '../../support/core_doubles.dart';
 import '../../support/hardware_key_doubles.dart';
-import '../../support/mock_room_management_service.dart';
 import '../../support/push_doubles.dart';
 import '../../support/room_doubles.dart';
 import '../../support/test_ssh_key.dart';
@@ -42,19 +39,6 @@ class _TrackingSshKeyService extends TestSshKeyService {
     generateCount += 1;
     return super.generateEd25519(comment: comment, passphrase: passphrase);
   }
-}
-
-class _DynamicRoomClient implements RoomClient {
-  _DynamicRoomClient(this._handler);
-
-  final Future<RoomInfo> Function(RelayConfig relay, RoomIdentity identity)
-  _handler;
-
-  @override
-  Future<RoomInfo> fetchRoom({
-    required RelayConfig relay,
-    required RoomIdentity identity,
-  }) => _handler(relay, identity);
 }
 
 class _RecordingPushRelayClient implements PushRelayClient {
@@ -96,69 +80,10 @@ class _RecordingPushRelayClient implements PushRelayClient {
   }) async {}
 }
 
-class _FailingSaveRoomRepository extends InMemoryRoomRepository {
-  _FailingSaveRoomRepository({super.identity, super.paired});
-
-  @override
-  Future<void> saveIdentity(RoomIdentity nextIdentity) async {
-    throw const AppFailure('Keychain write failed.');
-  }
-}
-
-class _ControlledRoomManagementService extends MockRoomManagementService {
-  _ControlledRoomManagementService({
-    super.initialDevices,
-    this.failAddSshKey = false,
-    this.failRevokeNames = const <String>{},
-  });
-
-  bool failAddSshKey;
-  Set<String> failRevokeNames;
-  final List<String> calls = <String>[];
-
-  static final RegExp validRelayName = RegExp(
-    r'^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$',
-  );
-
-  @override
-  Future<RoomDevice> addSshKey({
-    required String publicKey,
-    required String name,
-  }) async {
-    calls.add('add:$name');
-    if (!validRelayName.hasMatch(name)) {
-      throw AppFailure('ErrBadName: invalid device name "$name"');
-    }
-    if (failAddSshKey) {
-      throw const AppFailure('device add rejected by relay');
-    }
-    return super.addSshKey(publicKey: publicKey, name: name);
-  }
-
-  @override
-  Future<void> revokeDevice(String name) async {
-    calls.add('revoke:$name');
-    if (failRevokeNames.contains(name)) {
-      throw AppFailure('revoke failed for $name');
-    }
-    return super.revokeDevice(name);
-  }
-
-  @override
-  Future<void> renameDevice({
-    required String oldName,
-    required String newName,
-  }) async {
-    calls.add('rename:$oldName->$newName');
-    return super.renameDevice(oldName: oldName, newName: newName);
-  }
-}
-
 RoomIdentity _softwareIdentity() => const RoomIdentity(
   privateKeyPem: testEd25519PrivateKeyPem,
   publicKeyOpenSsh: testEd25519PublicKeyOpenSsh,
   fingerprintSha256: testEd25519FingerprintSha256,
-  comment: 'tunn-ios',
 );
 
 RoomIdentity _hardwareIdentity({
@@ -575,11 +500,10 @@ void main() {
     });
   });
 
-  group('RoomController.upgradeToHardwareKey', () {
+  group('RoomController hardware identity & System VPN lifecycle', () {
     RoomInfo makeRoom({
       required String selfFp,
       String selfName = 'phone-1',
-      List<RoomDevice>? extraDevices,
     }) => RoomInfo(
       room: 'calm-otter-42',
       self: selfName,
@@ -597,367 +521,40 @@ void main() {
           isSelf: true,
           addedAt: DateTime.utc(2026, 3, 12),
         ),
-        ...?extraDevices,
       ],
     );
 
     test(
-      'happy path generates key, enrolls, verifies, swaps storage & push, revokes old key, and restores name',
+      'restarts active System VPN with updated hardware libtunnKeySpec on identity switch',
       () async {
         final swIdentity = _softwareIdentity();
-        final repo = InMemoryRoomRepository(identity: swIdentity, paired: true);
-        final hw = FakeHardwareKeyService();
-
-        final fetchedIdentities = <RoomIdentity>[];
-        final roomClient = _DynamicRoomClient((relay, identity) async {
-          fetchedIdentities.add(identity);
-          return makeRoom(selfFp: identity.fingerprintSha256);
-        });
-        final roomController = RoomController(
-          repo,
-          roomClient,
-          hardwareKeyService: hw,
-          generateKeyId: () => 'tunn-device-upgraded-1',
+        final swController = RoomController(
+          InMemoryRoomRepository(identity: swIdentity, paired: true),
+          FakeRoomClient(info: makeRoom(selfFp: swIdentity.fingerprintSha256)),
         );
-        await roomController.init();
-        expect(roomController.canUpgradeToHardwareKey, isTrue);
+        await swController.init();
 
-        // Attach PushController to verify push keychain & token re-sync on swap.
-        final pushService = FakePushService(
-          status: const PushStatus(
-            status: PushAuthorizationStatus.authorized,
-            token: 'abcdef01',
-          ),
+        final hwIdentity = _hardwareIdentity(keyId: 'tunn-device-vpn-swap');
+        final hwController = RoomController(
+          InMemoryRoomRepository(identity: hwIdentity, paired: true),
+          FakeRoomClient(info: makeRoom(selfFp: hwIdentity.fingerprintSha256)),
         );
-        final pushRelay = _RecordingPushRelayClient();
-        final pushController = PushController(
-          pushService: pushService,
-          relayClient: pushRelay,
-          roomController: roomController,
-          agentsDecoder: const CryptoRoomAgentsDecoder(),
-        );
-        pushController.start();
-        await Future<void>.delayed(Duration.zero);
-        await Future<void>.delayed(Duration.zero);
-        expect(pushService.keychainSyncs, hasLength(1));
-        expect(pushService.keychainSyncs.last['x25519_priv'], isNotEmpty);
-        expect(
-          pushService.keychainSyncs.last.containsKey('hw_key_id'),
-          isFalse,
-        );
-
-        final mgmt = _ControlledRoomManagementService(
-          initialDevices: roomController.room!.devices,
-        );
-
-        final result = await roomController.upgradeToHardwareKey(
-          managementService: mgmt,
-        );
-        await Future<void>.delayed(Duration.zero);
-        await Future<void>.delayed(Duration.zero);
-
-        expect(result.succeeded, isTrue);
-        expect(result.warning, isNull);
-        expect(result.backingLabel, 'Secure Enclave (P-256)');
-
-        // Persisted & live identities are hardware-backed with zero PEM bytes.
-        expect(roomController.identity!.isHardwareBacked, isTrue);
-        expect(roomController.identity!.privateKeyPem, isEmpty);
-        expect(roomController.identity!.hardwareKeyId, 'tunn-device-upgraded-1');
-        expect(repo.identity!.isHardwareBacked, isTrue);
-        expect(repo.identity!.privateKeyPem, isEmpty);
-        expect(roomController.canUpgradeToHardwareKey, isFalse);
-
-        // Verified with the new hardware identity before swapping.
-        expect(
-          fetchedIdentities.any(
-            (id) => id.hardwareKeyId == 'tunn-device-upgraded-1',
-          ),
-          isTrue,
-        );
-
-        // Enrolled under temporary name, revoked old software device, renamed back.
-        expect(mgmt.calls, [
-          'add:phone-1-hw',
-          'revoke:phone-1',
-          'rename:phone-1-hw->phone-1',
-        ]);
-        expect(hw.deletedKeyIds, isEmpty);
-
-        // Push keychain was updated to hw_key_id with empty x25519_priv, and
-        // push token was re-registered under the new hardware fingerprint.
-        expect(pushService.keychainSyncs.length, greaterThanOrEqualTo(2));
-        expect(pushService.keychainSyncs.last['x25519_priv'], '');
-        expect(
-          pushService.keychainSyncs.last['hw_key_id'],
-          'tunn-device-upgraded-1',
-        );
-        expect(
-          pushRelay.registerCalls.last['fingerprint'],
-          testP256FingerprintSha256,
-        );
-
-        pushController.dispose();
-        roomController.dispose();
-      },
-    );
-
-    test('rolls back and deletes unused hardware key when Step 2 (device add) fails', () async {
-      final swIdentity = _softwareIdentity();
-      final repo = InMemoryRoomRepository(identity: swIdentity, paired: true);
-      final hw = FakeHardwareKeyService();
-      final roomController = RoomController(
-        repo,
-        FakeRoomClient(info: makeRoom(selfFp: swIdentity.fingerprintSha256)),
-        hardwareKeyService: hw,
-        generateKeyId: () => 'tunn-device-step2-fail',
-      );
-      await roomController.init();
-
-      final mgmt = _ControlledRoomManagementService(
-        initialDevices: roomController.room!.devices,
-        failAddSshKey: true,
-      );
-
-      final result = await roomController.upgradeToHardwareKey(
-        managementService: mgmt,
-      );
-
-      expect(result.succeeded, isFalse);
-      expect(result.errorMessage, contains('device add rejected'));
-      expect(hw.deletedKeyIds, ['tunn-device-step2-fail']);
-      expect(roomController.identity!.isHardwareBacked, isFalse);
-      expect(roomController.identity!.privateKeyPem, testEd25519PrivateKeyPem);
-      expect(repo.identity!.privateKeyPem, testEd25519PrivateKeyPem);
-      expect(mgmt.calls, ['add:phone-1-hw']);
-
-      roomController.dispose();
-    });
-
-    test('rolls back enrolled device and deletes hardware key when Step 3 (verify) fails', () async {
-      final swIdentity = _softwareIdentity();
-      final repo = InMemoryRoomRepository(identity: swIdentity, paired: true);
-      final hw = FakeHardwareKeyService();
-      final roomClient = _DynamicRoomClient((relay, identity) async {
-        if (identity.isHardwareBacked) {
-          throw const AppFailure('handshake rejected with hardware key');
-        }
-        return makeRoom(selfFp: identity.fingerprintSha256);
-      });
-      final roomController = RoomController(
-        repo,
-        roomClient,
-        hardwareKeyService: hw,
-        generateKeyId: () => 'tunn-device-step3-fail',
-      );
-      await roomController.init();
-
-      final mgmt = _ControlledRoomManagementService(
-        initialDevices: roomController.room!.devices,
-      );
-
-      final result = await roomController.upgradeToHardwareKey(
-        managementService: mgmt,
-      );
-
-      expect(result.succeeded, isFalse);
-      expect(result.errorMessage, contains('handshake rejected'));
-      expect(mgmt.calls, ['add:phone-1-hw', 'revoke:phone-1-hw']);
-      expect(hw.deletedKeyIds, ['tunn-device-step3-fail']);
-      expect(roomController.identity!.isHardwareBacked, isFalse);
-      expect(roomController.identity!.privateKeyPem, testEd25519PrivateKeyPem);
-      expect(repo.identity!.privateKeyPem, testEd25519PrivateKeyPem);
-
-      roomController.dispose();
-    });
-
-    test('rolls back enrolled device and deletes hardware key when Step 4 persistence fails', () async {
-      final swIdentity = _softwareIdentity();
-      final repo = _FailingSaveRoomRepository(identity: swIdentity, paired: true);
-      final hw = FakeHardwareKeyService();
-      final roomController = RoomController(
-        repo,
-        _DynamicRoomClient(
-          (relay, identity) async =>
-              makeRoom(selfFp: identity.fingerprintSha256),
-        ),
-        hardwareKeyService: hw,
-        generateKeyId: () => 'tunn-device-step4-save-fail',
-      );
-      await roomController.init();
-
-      final mgmt = _ControlledRoomManagementService(
-        initialDevices: roomController.room!.devices,
-      );
-
-      final result = await roomController.upgradeToHardwareKey(
-        managementService: mgmt,
-      );
-
-      expect(result.succeeded, isFalse);
-      expect(mgmt.calls, ['add:phone-1-hw', 'revoke:phone-1-hw']);
-      expect(hw.deletedKeyIds, ['tunn-device-step4-save-fail']);
-      expect(roomController.identity!.isHardwareBacked, isFalse);
-
-      roomController.dispose();
-    });
-
-    test('keeps verified hardware key active with warning if old device revoke fails', () async {
-      final swIdentity = _softwareIdentity();
-      final repo = InMemoryRoomRepository(identity: swIdentity, paired: true);
-      final hw = FakeHardwareKeyService(backing: 'strongbox');
-      final roomController = RoomController(
-        repo,
-        _DynamicRoomClient(
-          (relay, identity) async =>
-              makeRoom(selfFp: identity.fingerprintSha256),
-        ),
-        hardwareKeyService: hw,
-        generateKeyId: () => 'tunn-device-revoke-warn',
-      );
-      await roomController.init();
-
-      final mgmt = _ControlledRoomManagementService(
-        initialDevices: roomController.room!.devices,
-        failRevokeNames: const {'phone-1'},
-      );
-
-      final result = await roomController.upgradeToHardwareKey(
-        managementService: mgmt,
-      );
-
-      expect(result.succeeded, isTrue);
-      expect(result.warning, isNotNull);
-      expect(result.warning, contains('StrongBox (P-256)'));
-      expect(roomController.identity!.isHardwareBacked, isTrue);
-      expect(hw.deletedKeyIds, isEmpty);
-
-      roomController.dispose();
-    });
-
-    test(
-      'clamps 32-char device names and resolves -hw collisions within naming.MaxName',
-      () async {
-        // 32-character self device name (exact relay naming.MaxName limit).
-        const selfName32 = 'a2345678901234567890123456789012';
-        expect(selfName32.length, 32);
-        // Existing device occupying the first clamped candidate (<29 chars>-hw).
-        const collidingHwName = 'a2345678901234567890123456789-hw';
-        expect(collidingHwName.length, 32);
-
-        final swIdentity = _softwareIdentity();
-        final repo = InMemoryRoomRepository(identity: swIdentity, paired: true);
-        final hw = FakeHardwareKeyService();
-        final roomController = RoomController(
-          repo,
-          _DynamicRoomClient(
-            (relay, identity) async => makeRoom(
-              selfFp: identity.fingerprintSha256,
-              selfName: selfName32,
-              extraDevices: [
-                RoomDevice(
-                  name: collidingHwName,
-                  fingerprint: 'SHA256:existing-collision',
-                  isSelf: false,
-                  addedAt: DateTime.utc(2026, 3, 13),
-                ),
-              ],
-            ),
-          ),
-          hardwareKeyService: hw,
-          generateKeyId: () => 'tunn-device-maxname-1',
-        );
-        await roomController.init();
-
-        final mgmt = _ControlledRoomManagementService(
-          initialDevices: roomController.room!.devices,
-        );
-
-        final result = await roomController.upgradeToHardwareKey(
-          managementService: mgmt,
-        );
-
-        expect(result.succeeded, isTrue);
-        expect(result.warning, isNull);
-        const expectedTempName = 'a23456789012345678901234567-hw-2';
-        expect(expectedTempName.length, 32);
-        expect(
-          _ControlledRoomManagementService.validRelayName.hasMatch(
-            expectedTempName,
-          ),
-          isTrue,
-        );
-        expect(mgmt.calls, [
-          'add:$expectedTempName',
-          'revoke:$selfName32',
-          'rename:$expectedTempName->$selfName32',
-        ]);
-        roomController.dispose();
-
-        // Also verify trailing hyphen stripping when 29th char is a dash.
-        const hyphenAt29 = 'a234567890123456789012345678-012';
-        expect(hyphenAt29.length, 32);
-        final repo2 = InMemoryRoomRepository(identity: swIdentity, paired: true);
-        final hw2 = FakeHardwareKeyService();
-        final roomController2 = RoomController(
-          repo2,
-          _DynamicRoomClient(
-            (relay, identity) async => makeRoom(
-              selfFp: identity.fingerprintSha256,
-              selfName: hyphenAt29,
-            ),
-          ),
-          hardwareKeyService: hw2,
-          generateKeyId: () => 'tunn-device-maxname-2',
-        );
-        await roomController2.init();
-
-        final mgmt2 = _ControlledRoomManagementService(
-          initialDevices: roomController2.room!.devices,
-        );
-
-        final result2 = await roomController2.upgradeToHardwareKey(
-          managementService: mgmt2,
-        );
-        expect(result2.succeeded, isTrue);
-        expect(mgmt2.calls, [
-          'add:a234567890123456789012345678-hw',
-          'revoke:$hyphenAt29',
-          'rename:a234567890123456789012345678-hw->$hyphenAt29',
-        ]);
-        roomController2.dispose();
-      },
-    );
-
-    test(
-      'restarts active System VPN with new hardware libtunnKeySpec on hardware-key upgrade',
-      () async {
-        final swIdentity = _softwareIdentity();
-        final repo = InMemoryRoomRepository(identity: swIdentity, paired: true);
-        final hw = FakeHardwareKeyService();
-        final roomController = RoomController(
-          repo,
-          _DynamicRoomClient(
-            (relay, identity) async =>
-                makeRoom(selfFp: identity.fingerprintSha256),
-          ),
-          hardwareKeyService: hw,
-          generateKeyId: () => 'tunn-device-vpn-upgrade',
-        );
-        await roomController.init();
+        await hwController.init();
 
         // System VPN is active without any running SOCKS5 proxy.
         final vpn = FakeSystemVpnService();
         final browser = BrowserWorkspaceController(
-          roomController: roomController,
+          roomController: swController,
           systemVpn: vpn,
         );
-        roomController.addListener(browser.syncRoom);
+        swController.addListener(browser.syncRoom);
         addTearDown(() async {
-          roomController.removeListener(browser.syncRoom);
+          swController.removeListener(browser.syncRoom);
+          hwController.removeListener(browser.syncRoom);
           browser.dispose();
           await vpn.close();
-          roomController.dispose();
+          swController.dispose();
+          hwController.dispose();
         });
 
         browser.syncRoom();
@@ -969,24 +566,16 @@ void main() {
         expect(vpn.startCalls.single.keyPem, swIdentity.libtunnKeySpec);
         expect(vpn.stopCalls, 0);
 
-        final mgmt = _ControlledRoomManagementService(
-          initialDevices: roomController.room!.devices,
-        );
-        final result = await roomController.upgradeToHardwareKey(
-          managementService: mgmt,
-        );
+        browser.updateNetworkConfig(roomController: hwController);
+        hwController.addListener(browser.syncRoom);
+        browser.syncRoom();
         await Future<void>.delayed(Duration.zero);
         await Future<void>.delayed(Duration.zero);
 
-        expect(result.succeeded, isTrue);
-        expect(roomController.identity!.isHardwareBacked, isTrue);
         expect(vpn.stopCalls, 1);
         expect(vpn.startCalls, hasLength(2));
-        expect(
-          vpn.startCalls.last.keyPem,
-          roomController.identity!.libtunnKeySpec,
-        );
-        expect(vpn.startCalls.last.keyPem, contains('tunn-device-vpn-upgrade'));
+        expect(vpn.startCalls.last.keyPem, hwIdentity.libtunnKeySpec);
+        expect(vpn.startCalls.last.keyPem, contains('tunn-device-vpn-swap'));
         expect(
           vpn.startCalls.last.keyPem,
           isNot(contains('BEGIN OPENSSH PRIVATE KEY')),
@@ -998,19 +587,13 @@ void main() {
     );
 
     test(
-      'restarts hydrated cold-start System VPN on hardware-key upgrade without spurious initial restart',
+      'restarts hydrated cold-start System VPN on relay target switch without spurious initial restart',
       () async {
-        final swIdentity = _softwareIdentity();
-        final repo = InMemoryRoomRepository(identity: swIdentity, paired: true);
-        final hw = FakeHardwareKeyService();
+        final hwIdentity = _hardwareIdentity(keyId: 'tunn-device-vpn-hydrated');
+        final repo = InMemoryRoomRepository(identity: hwIdentity, paired: true);
         final roomController = RoomController(
           repo,
-          _DynamicRoomClient(
-            (relay, identity) async =>
-                makeRoom(selfFp: identity.fingerprintSha256),
-          ),
-          hardwareKeyService: hw,
-          generateKeyId: () => 'tunn-device-vpn-hydrated',
+          FakeRoomClient(info: makeRoom(selfFp: hwIdentity.fingerprintSha256)),
         );
 
         final vpn = FakeSystemVpnService(
@@ -1042,22 +625,17 @@ void main() {
         expect(vpn.startCalls, isEmpty);
         expect(browser.isSystemVpnActive, isTrue);
 
-        final mgmt = _ControlledRoomManagementService(
-          initialDevices: roomController.room!.devices,
-        );
-        final result = await roomController.upgradeToHardwareKey(
-          managementService: mgmt,
+        // Changing the pinned relay host key triggers an in-place VPN restart
+        // using the active hardware key specifier.
+        await roomController.setRelay(
+          roomController.relay.copyWith(hostKey: testEd25519PublicKeyOpenSsh),
         );
         await Future<void>.delayed(Duration.zero);
         await Future<void>.delayed(Duration.zero);
 
-        expect(result.succeeded, isTrue);
         expect(vpn.stopCalls, 1);
         expect(vpn.startCalls, hasLength(1));
-        expect(
-          vpn.startCalls.single.keyPem,
-          roomController.identity!.libtunnKeySpec,
-        );
+        expect(vpn.startCalls.single.keyPem, hwIdentity.libtunnKeySpec);
         expect(vpn.startCalls.single.exitNode, 'workstation-a');
       },
     );
@@ -1084,7 +662,6 @@ void main() {
         final roomController = RoomController(
           repo,
           FakeRoomClient(info: makeRoom(selfFp: initial.fingerprintSha256)),
-          hardwareKeyService: hw,
           onUnpair: (outgoingIdentity, outgoingRelay) async {
             await unpairGate.future;
             sawHardwareKeyAliveDuringUnpair =

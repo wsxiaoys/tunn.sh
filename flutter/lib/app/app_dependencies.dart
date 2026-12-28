@@ -223,7 +223,6 @@ class AppDependencies {
           ? null
           : NativePairingClient(dialLibrary),
       agentsDecoder: agentsDecoder,
-      hardwareKeyService: hardwareKeyService,
     );
     disposers.add(roomController.dispose);
 

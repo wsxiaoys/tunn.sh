@@ -47,20 +47,12 @@ class RoomMembersView extends StatelessWidget {
     required this.controller,
     this.activeTab = RoomMembersTab.nodes,
     this.identity,
-    this.canUpgradeToHardwareKey = false,
-    this.isUpgradingHardwareKey = false,
-    this.hardwareUpgradeError,
-    this.onUpgradeHardwareKey,
     super.key,
   });
 
   final RoomManagementController controller;
   final RoomMembersTab activeTab;
   final RoomIdentity? identity;
-  final bool canUpgradeToHardwareKey;
-  final bool isUpgradingHardwareKey;
-  final String? hardwareUpgradeError;
-  final Future<void> Function()? onUpgradeHardwareKey;
 
   @override
   Widget build(BuildContext context) {
@@ -102,17 +94,7 @@ class RoomMembersView extends StatelessWidget {
                 ],
             ] else ...[
               if (identity != null) ...[
-                _DeviceKeySecurityCard(
-                  identity: identity!,
-                  canUpgrade:
-                      canUpgradeToHardwareKey && onUpgradeHardwareKey != null,
-                  upgrading: isUpgradingHardwareKey,
-                  busy: controller.busy,
-                  errorMessage: hardwareUpgradeError,
-                  onUpgrade: onUpgradeHardwareKey == null
-                      ? null
-                      : () => unawaited(onUpgradeHardwareKey!()),
-                ),
+                _DeviceKeySecurityCard(identity: identity!),
                 const SizedBox(height: TunnSpace.xl),
               ],
               TunnSectionHeader(
@@ -609,21 +591,9 @@ class _MemberDeviceRow extends StatelessWidget {
 }
 
 class _DeviceKeySecurityCard extends StatelessWidget {
-  const _DeviceKeySecurityCard({
-    required this.identity,
-    required this.canUpgrade,
-    required this.upgrading,
-    required this.busy,
-    required this.errorMessage,
-    required this.onUpgrade,
-  });
+  const _DeviceKeySecurityCard({required this.identity});
 
   final RoomIdentity identity;
-  final bool canUpgrade;
-  final bool upgrading;
-  final bool busy;
-  final String? errorMessage;
-  final VoidCallback? onUpgrade;
 
   @override
   Widget build(BuildContext context) {
@@ -633,9 +603,6 @@ class _DeviceKeySecurityCard extends StatelessWidget {
     final badgeColor = isHardware ? scheme.primary : scheme.onSurfaceVariant;
     final description = isHardware
         ? 'Private key stays inside device hardware and cannot be exported.'
-        : canUpgrade
-        ? 'Upgrade to store your private key inside device hardware so it '
-              'cannot be exported.'
         : 'Stored in the platform software keychain.';
 
     return Card(
@@ -690,34 +657,6 @@ class _DeviceKeySecurityCard extends StatelessWidget {
                 color: scheme.onSurfaceVariant,
               ),
             ),
-            if (errorMessage != null && errorMessage!.trim().isNotEmpty) ...[
-              const SizedBox(height: TunnSpace.sm),
-              Text(
-                errorMessage!,
-                key: const ValueKey('upgrade-hardware-key-error'),
-                style: theme.textTheme.bodySmall?.copyWith(color: scheme.error),
-              ),
-            ],
-            if (!isHardware && canUpgrade && onUpgrade != null) ...[
-              const SizedBox(height: TunnSpace.md),
-              FilledButton.icon(
-                key: const ValueKey('upgrade-hardware-key-button'),
-                onPressed: (upgrading || busy) ? null : onUpgrade,
-                icon: upgrading
-                    ? SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: scheme.onPrimary,
-                        ),
-                      )
-                    : const Icon(Icons.verified_user_outlined, size: 18),
-                label: Text(
-                  upgrading ? 'Upgrading…' : 'Upgrade to Hardware Key',
-                ),
-              ),
-            ],
           ],
         ),
       ),

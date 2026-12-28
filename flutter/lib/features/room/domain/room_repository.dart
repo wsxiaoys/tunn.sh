@@ -14,8 +14,7 @@ abstract interface class RoomRepository {
   Future<RoomIdentity> createIdentity();
 
   /// Atomically persists [identity], replacing any previously stored identity
-  /// without generating a new keypair (used when upgrading from software to
-  /// hardware key).
+  /// without generating a new keypair.
   Future<void> saveIdentity(RoomIdentity identity);
 
   /// Forgets the identity (deleting any associated hardware key so
