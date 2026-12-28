@@ -20,7 +20,7 @@ func TestMagicIsolation(t *testing.T) {
 	if !IsMagic([]byte("tunnres!")) {
 		t.Fatal("8-byte peek of our own prefix not detected")
 	}
-	if !IsMagic([]byte("tunnres!\x02whatever")) {
+	if !IsMagic([]byte("tunnres!\x03whatever")) {
 		t.Fatal("full prefix not detected")
 	}
 	if IsMagic([]byte("SSH-2.0-OpenSSH_9.0")) {
@@ -28,6 +28,9 @@ func TestMagicIsolation(t *testing.T) {
 	}
 	if IsMagic([]byte("tunnresX")) {
 		t.Fatal("wrong magic misdetected")
+	}
+	if IsMagic([]byte("tunnres!\x02")) {
+		t.Fatal("old version v2 misdetected")
 	}
 	if IsMagic([]byte("tunnres!\x01")) {
 		t.Fatal("wrong version misdetected")

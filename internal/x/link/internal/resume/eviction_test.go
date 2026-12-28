@@ -331,9 +331,7 @@ func TestServeOpenEvictionConcurrentRace(t *testing.T) {
 		_, _ = rand.Read(sid[:])
 		_, _ = rand.Read(secret)
 
-		payload := make([]byte, 0, SidLen+SecretLen)
-		payload = append(payload, sid[:]...)
-		payload = append(payload, secret...)
+		payload := encodeOpenPayload(sid, secret, DefaultClientMaxBackup)
 		if err := writeMagic(cc); err != nil {
 			_ = cc.Close()
 			<-serveDone

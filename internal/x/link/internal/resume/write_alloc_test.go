@@ -18,6 +18,7 @@ type countingConn struct {
 	badFrame   bool
 	doneAt     int
 	doneCh     chan struct{}
+	onWrite    func(payloadBytes int)
 }
 
 func (c *countingConn) Write(p []byte) (int, error) {
@@ -31,6 +32,9 @@ func (c *countingConn) Write(p []byte) (int, error) {
 	}
 	c.frames++
 	c.payloadLen += n
+	if c.onWrite != nil {
+		c.onWrite(n)
+	}
 	if c.doneAt > 0 && c.frames == c.doneAt {
 		close(c.doneCh)
 	}
@@ -51,7 +55,7 @@ func TestWriteLoopDataFrameFramingAndZeroPerFrameAllocs(t *testing.T) {
 	}
 	cfg := ClientDefaults()
 	cfg.DisconnectBuf = 256 << 10
-	cfg.MaxBackup = 64 << 10
+	cfg.MaxBackup = 128 << 10
 
 	t.Run("framing", func(t *testing.T) {
 		s := newSession(sid, sec, cfg, roleClient)
@@ -105,6 +109,7 @@ func TestWriteLoopDataFrameFramingAndZeroPerFrameAllocs(t *testing.T) {
 		measure := func(numChunks int) float64 {
 			payload := make([]byte, numChunks*maxDataChunk)
 			runCfg := cfg
+			runCfg.MaxBackup = len(payload)
 			runCfg.DisconnectBuf = len(payload) + maxDataChunk
 			return testing.AllocsPerRun(5, func() {
 				s := newSession(sid, sec, runCfg, roleClient)
@@ -163,7 +168,17 @@ func BenchmarkWriteLoopData(b *testing.B) {
 	chunk := make([]byte, 4096)
 
 	s := newSession(sid, sec, cfg, roleClient)
-	conn := &countingConn{}
+	var acked uint64
+	conn := &countingConn{
+		onWrite: func(n int) {
+			acked += uint64(n)
+			s.mu.Lock()
+			s.peerAckedOffset = acked
+			s.trimLocked()
+			s.broadcastLocked()
+			s.mu.Unlock()
+		},
+	}
 	s.mu.Lock()
 	s.connected = true
 	s.gen = 1

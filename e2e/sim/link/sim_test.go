@@ -546,6 +546,7 @@ type simOptions struct {
 	disableRelayFirst     bool
 	disablePeerRelay      bool
 	resumeGraceTTL        time.Duration
+	onStream              func(context.Context, net.Conn)
 }
 
 func defaultSimOptions(seed int64) simOptions {
@@ -674,9 +675,13 @@ func newLinkSim(t *testing.T, opts simOptions) *linkSim {
 		DisableExit:    true,
 		ResumeGraceTTL: opts.resumeGraceTTL,
 		ListenUDP:      func(string, string) (net.PacketConn, error) { return s.targetEP, nil },
-		OnStream: func(_ context.Context, c net.Conn) {
+		OnStream: func(sctx context.Context, c net.Conn) {
 			defer c.Close()
 			s.targetLn.AttachResumeOwner(c, "sim-caller")
+			if opts.onStream != nil {
+				opts.onStream(sctx, c)
+				return
+			}
 			_, _ = io.Copy(c, c)
 		},
 		Log: io.Discard,

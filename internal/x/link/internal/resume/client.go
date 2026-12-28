@@ -215,13 +215,19 @@ func (c *Client) Run(ctx context.Context) error {
 				if commit != nil && c.cfg.OnRTT != nil && openStart.IsZero() {
 					c.cfg.OnRTT(rtt)
 				}
+				// Drain any stale wake signal queued before the transport came up.
+				select {
+				case <-c.wakeRetry:
+				default:
+				}
 				if reattaching {
-					attempt = 0
 					graceStart = time.Time{}
 					lastErr = ""
 					emitReconnect(ReconnectState{})
 				}
 				c.readyOnce.Do(func() { close(c.ready) })
+				servedAt := c.s.clockNow()
+				recvBefore := c.s.steadyRecvFramesOf()
 				openConfirmed, openErr := c.serveTransport(tr, br, gen, openStart)
 				if c.s.isClosed() {
 					return c.s.closeErrOf()
@@ -235,9 +241,21 @@ func (c *Client) Run(ctx context.Context) error {
 					derr = openErr
 				} else {
 					c.opened = true
-					attempt = 0
-					graceStart = time.Time{}
-					lastErr = ""
+					now := c.s.clockNow()
+					lived := now.Sub(servedAt)
+					gotFrames := c.s.steadyRecvFramesOf() > recvBefore
+					if gotFrames || lived >= minHealthyTransportAge {
+						// Healthy transport detached: skip Backoff[0] and
+						// immediately check hedgedCh / dial Attempt 1 with 0ms
+						// delay.
+						attempt = 0
+						graceStart = now
+						lastErr = ""
+						continue
+					}
+					// Rapid zero-frame flap (< minHealthyTransportAge with no
+					// steady-state frames): fall through to Backoff[attempt] to
+					// prevent tight reconnect spin loops.
 					derr = errors.New("resume: transport detached")
 				}
 			} else if isFatal(herr) {
@@ -251,10 +269,11 @@ func (c *Client) Run(ctx context.Context) error {
 		if c.s.isClosed() {
 			return c.s.closeErrOf()
 		}
+		now := c.s.clockNow()
 		if graceStart.IsZero() {
-			graceStart = time.Now()
+			graceStart = now
 		}
-		if time.Since(graceStart) > c.cfg.GraceTTL {
+		if now.Sub(graceStart) > c.cfg.GraceTTL {
 			c.s.terminate(ErrGraceExpired)
 			return ErrGraceExpired
 		}
@@ -286,6 +305,12 @@ func (c *Client) Run(ctx context.Context) error {
 		}
 	}
 }
+
+// minHealthyTransportAge is the minimum lifetime of an established transport
+// that received zero steady-state frames before its detach still qualifies for
+// an immediate (0ms backoff) first redial. Transports that detach faster with
+// zero received frames are treated as rapid flaps and backed off normally.
+const minHealthyTransportAge = time.Second
 
 const maxReconnectErrLen = 160
 

@@ -151,11 +151,11 @@ flowchart LR
   without dropping or duplicating bytes.
 - On `OPEN`, the client generates a 16-byte random session ID (`SID`) and a
   32-byte random session secret.
-- On `REATTACH` (wire protocol v2), the client sends a 1-RTT reattach frame
+- On `REATTACH` (wire protocol v3), the client sends a 1-RTT reattach frame
   containing `sid || epoch || peer_recv_off || mac`, where `epoch` is a strictly
   monotonic per-session counter and `mac` is:
   ```text
-  HMAC-SHA256(secret, "tunnres-reattach-v2" || sid || epoch || peer_recv_off)
+  HMAC-SHA256(secret, "tunnres-reattach-v3" || sid || epoch || peer_recv_off)
   ```
   The session secret is never transmitted during reattach, monotonic `epoch`
   values prevent replay without a server challenge round-trip, and the node
