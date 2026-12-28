@@ -4,7 +4,6 @@ import 'package:flutter/foundation.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/domain/room_management.dart';
-import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 /// Presentation controller for in-app room management: active node/device
 /// invites (with visibility-scoped polling), member lists, and room lifecycle
@@ -47,18 +46,6 @@ class RoomManagementController extends ChangeNotifier {
 
   /// At least one device must remain authorized in the room.
   bool get canRevokeDevice => _devices.length > 1;
-
-  /// Upgrades [roomController]'s software identity to a hardware-backed NIST
-  /// P-256 key via this controller's [RoomManagementService], syncing member
-  /// lists on completion.
-  Future<HardwareKeyUpgradeResult> upgradeDeviceToHardwareKey(
-    RoomController roomController,
-  ) {
-    return roomController.upgradeToHardwareKey(
-      managementService: _service,
-      onUpgradeApplied: syncMembers,
-    );
-  }
 
   /// Returns and clears the one-shot terminal invite notice (e.g. approved,
   /// denied, cancelled, expired) so the UI renders it once.
