@@ -404,13 +404,15 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 		fmt.Fprintf(cfg.Log, "tunn.sh: server advertises (%s…), the build this node just left; keeping the current build\n", sumPrefix(w.Build))
 	}
 
-	if cfg.crashRecoveryProbe {
-		completeCrashRecovery(cfg)
-	}
-
 	fatal := make(chan error, 1)
 	var rotated atomic.Bool
+	var crashRoleAck chan proto.Msg
+	ctrlDone := make(chan struct{})
+	if cfg.crashRecoveryProbe {
+		crashRoleAck = make(chan proto.Msg, 1)
+	}
 	go func() {
+		defer close(ctrlDone)
 		for {
 			m, err := ctrl.Recv()
 			if err != nil {
@@ -421,6 +423,13 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 				srv.agents.setLiveCounts(m.LiveCounts)
 				srv.setKeys(m.AuthorizedKeys)
 			case proto.TypeRotateKeyAck:
+				if cfg.crashRecoveryProbe {
+					select {
+					case crashRoleAck <- m:
+					default:
+					}
+					continue
+				}
 				if handleRotateKeyAck(cfg, m) {
 					rotated.Store(true)
 					sess.Close()
@@ -433,6 +442,49 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 			}
 		}
 	}()
+
+	var crashRecoveryDone chan struct{}
+	if cfg.crashRecoveryProbe {
+		if crashRecoveryImpliesNoSSHIdentity(cfg, w, srv.hostKey.PublicKey()) {
+			completeCrashRecovery(cfg, true)
+		} else if w.SignalStream {
+			completeCrashRecovery(cfg, false)
+		} else if w.RotateChallenge != "" && strings.TrimSpace(w.NodeKey) != "" {
+			// Query authoritative Restricted status via a zero-mutation no-op
+			// TypeRotateKey (oldKey == newKey == host_ed25519) before deciding
+			// whether to pin IdentityFile <host_ed25519>. Fail safe to
+			// NoSSHIdentity=true if the server rejects or does not reply.
+			if err := sendRotateKey(ctrl, srv, w); err != nil {
+				completeCrashRecovery(cfg, true)
+			} else {
+				crashRecoveryDone = make(chan struct{})
+				go func() {
+					defer close(crashRecoveryDone)
+					timer := time.NewTimer(500 * time.Millisecond)
+					defer timer.Stop()
+					noID := true
+					select {
+					case ack := <-crashRoleAck:
+						if ack.OK && !ack.IsDevice && !ack.Restricted {
+							noID = false
+						}
+					case <-ctrlDone:
+					case <-timer.C:
+					}
+					completeCrashRecovery(cfg, noID)
+				}()
+			}
+		} else {
+			// Cannot prove non-Device & non-Restricted: fail safe to routing-only tunn.conf.
+			completeCrashRecovery(cfg, true)
+		}
+	}
+	if crashRecoveryDone != nil {
+		defer func() {
+			_ = sess.Close()
+			<-crashRecoveryDone
+		}()
+	}
 
 	if !cfg.crashRecoveryProbe && shouldAutoRotateKey(cfg, w) && srv.rotateAttempted.CompareAndSwap(false, true) {
 		if err := sendRotateKey(ctrl, srv, w); err != nil {

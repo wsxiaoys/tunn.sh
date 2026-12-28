@@ -9,17 +9,23 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/ssh443/sshresolve"
+	"tunn.sh/internal/sshconfig"
 	"tunn.sh/internal/winconsole"
 )
 
@@ -151,18 +157,30 @@ func Enroll(ctx context.Context, cfg Config, opts EnrollOptions) (EnrollResult, 
 	can443 := ssh443Applies(cfg)
 
 	run443 := func() (EnrollResult, string, error) {
-		res, errText, err := runEnrollOnce(ctx, cfg, hostKeyPath, true, []string{hostKeyPath}, remote, opts.Stderr)
+		// On first-time Device self-enroll (--enroll-ticket) over a :22-blocked
+		// network, host_ed25519 is not yet a room member so the initial
+		// hostKeyPath-only :443 probe may fail with a local _ssh443 credential
+		// rejection before we fall back to the caller's existing room identity.
+		// Buffer stderr on that probe so transient _ssh443 noise is not streamed
+		// unless no retry happens.
+		probeStderr := opts.Stderr
+		if ticket != "" {
+			probeStderr = nil
+		}
+		res, errText, err := runEnrollOnce(ctx, cfg, hostKeyPath, true, []string{hostKeyPath}, remote, probeStderr)
 		if err == nil || ctx.Err() != nil || enrollServerAnswered(errText) {
+			if probeStderr == nil && opts.Stderr != nil && errText != "" {
+				_, _ = io.WriteString(opts.Stderr, errText)
+			}
 			return res, errText, err
 		}
-		// On first-time Device self-enroll over a :22-blocked network,
-		// host_ed25519 is not yet a room member so the outer :443 WebSocket
-		// upgrade needs the caller's existing room identity while the inner
-		// SSH session still exclusively authenticates with host_ed25519.
 		if ticket != "" {
-			if fallbackIDs := enrollFallbackWSIdentities(cfg); fallbackIDs != nil {
+			if fallbackIDs := enrollFallbackWSIdentities(cfg, hostKeyPath); fallbackIDs != nil {
 				return runEnrollOnce(ctx, cfg, hostKeyPath, true, fallbackIDs, remote, opts.Stderr)
 			}
+		}
+		if probeStderr == nil && opts.Stderr != nil && errText != "" {
+			_, _ = io.WriteString(opts.Stderr, errText)
 		}
 		return res, errText, err
 	}
@@ -252,25 +270,30 @@ func enrollDialArgs(cfg Config, hostKeyPath string, use443 bool, wsIdentities, r
 	return prefix[0], args
 }
 
-func enrollFallbackWSIdentities(cfg Config) []string {
+func enrollFallbackWSIdentities(cfg Config, hostKeyPath string) []string {
 	var ids []string
-	for _, id := range ssh443.IdentityFlags(cfg.SSH) {
-		if ssh443.CheckIdentity(id) == nil {
+	cleanHostKey := filepath.Clean(hostKeyPath)
+	addIfUsable := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" || filepath.Clean(id) == cleanHostKey {
+			return
+		}
+		if _, err := os.Stat(id); err != nil {
+			return
+		}
+		if ssh443.CheckIdentity(id) != nil {
+			return
+		}
+		if !slices.Contains(ids, id) {
 			ids = append(ids, id)
 		}
 	}
+	for _, id := range ssh443.IdentityFlags(cfg.SSH) {
+		addIfUsable(id)
+	}
 	host, port := splitServer(cfg.Server)
-	if id := sshresolve.ResolveIdentity(cfg.SSH, host, port); id != "" && ssh443.CheckIdentity(id) == nil {
-		found := false
-		for _, cur := range ids {
-			if cur == id {
-				found = true
-				break
-			}
-		}
-		if !found {
-			ids = append(ids, id)
-		}
+	if id := sshresolve.ResolveIdentity(cfg.SSH, host, port); id != "" {
+		addIfUsable(id)
 	}
 	if len(ids) == 0 {
 		// Empty slice (non-nil) tells _ssh443 to use SignersFromEnv (ssh-agent / default keys).
@@ -311,7 +334,20 @@ func runEnrollOnce(ctx context.Context, cfg Config, hostKeyPath string, use443 b
 }
 
 func enrollServerAnswered(stderr string) bool {
-	return strings.Contains(stderr, "tunn.sh:")
+	for _, line := range strings.Split(stderr, "\n") {
+		t := strings.TrimSpace(line)
+		idx := strings.Index(t, "tunn.sh:")
+		if idx < 0 {
+			continue
+		}
+		// Local `tunn _ssh443` ProxyCommand errors start with "tunn.sh: ssh443:"
+		// and are client-side transport diagnostics, not relay answers.
+		if strings.HasPrefix(t[idx:], "tunn.sh: ssh443:") {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func wrapEnrollErr(stderr string, err error) error {
@@ -454,16 +490,148 @@ func isAuthFailureError(err error) bool {
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "permission denied") ||
-		strings.Contains(msg, "ssh443: unauthorized")
+		strings.Contains(msg, "relay rejected the credential")
 }
 
-// completeCrashRecovery persists UseHostKey=true and refreshes tunn.conf after
-// a crash-recovery probe succeeds with <DataDir>/host_ed25519.
-func completeCrashRecovery(cfg Config) {
+// crashRecoveryImpliesNoSSHIdentity reports whether local state or the relay's
+// TypeWelcome AuthorizedKeys prove that tunn.conf must remain routing-only (no
+// IdentityFile) after crash recovery:
+//   - prefs already has Device.Enabled or Node.NoSSHIdentity,
+//   - an existing managed tunn.conf already omits IdentityFile, or
+//   - any local legacy SSH key (tunn.conf IdentityFile, ssh -G identity,
+//     default ~/.ssh/id_* keys, or ssh-agent signers, excluding host_ed25519)
+//     appears in w.AuthorizedKeys (which includes every room Device key).
+func crashRecoveryImpliesNoSSHIdentity(cfg Config, w proto.Msg, hostPub ssh.PublicKey) bool {
+	if cur, err := prefs.Load(cfg.DataDir); err == nil {
+		if cur.Device.Enabled || cur.Node.NoSSHIdentity {
+			return true
+		}
+	}
+	home, _ := os.UserHomeDir()
+	var candidatePaths []string
+	if home != "" {
+		if existingID, installed := sshconfig.InstalledIdentity(filepath.Join(home, ".ssh", "config")); installed {
+			if existingID == "" {
+				return true
+			}
+			candidatePaths = append(candidatePaths, existingID)
+		}
+	}
+
+	var hostMarshal string
+	if hostPub != nil {
+		hostMarshal = string(hostPub.Marshal())
+	}
+	authKeys := make(map[string]bool, len(w.AuthorizedKeys))
+	for _, line := range w.AuthorizedKeys {
+		pk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
+		if err != nil {
+			continue
+		}
+		m := string(pk.Marshal())
+		if m == hostMarshal {
+			continue
+		}
+		authKeys[m] = true
+	}
+	if len(authKeys) == 0 {
+		return false
+	}
+
+	host, port := splitServer(cfg.Server)
+	if id := sshresolve.ResolveIdentity(cfg.SSH, host, port); id != "" {
+		candidatePaths = append(candidatePaths, id)
+	}
+	if home != "" {
+		for _, name := range []string{"id_ed25519", "id_rsa", "id_ecdsa"} {
+			candidatePaths = append(candidatePaths, filepath.Join(home, ".ssh", name))
+		}
+	}
+
+	cleanHostKey := filepath.Clean(HostKeyPath(cfg.DataDir))
+	seen := make(map[string]bool, len(candidatePaths))
+	for _, raw := range candidatePaths {
+		p := expandHomeForKey(raw, home)
+		if p == "" {
+			continue
+		}
+		clean := filepath.Clean(p)
+		if clean == cleanHostKey || seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		if pub := publicKeyFromIdentityFile(clean); pub != nil {
+			if authKeys[string(pub.Marshal())] {
+				return true
+			}
+		}
+	}
+
+	if sock := os.Getenv("SSH_AUTH_SOCK"); sock != "" {
+		if conn, err := net.Dial("unix", sock); err == nil {
+			signers, serr := agent.NewClient(conn).Signers()
+			_ = conn.Close()
+			if serr == nil {
+				for _, sg := range signers {
+					if authKeys[string(sg.PublicKey().Marshal())] {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func expandHomeForKey(p, home string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if p == "~" {
+		return home
+	}
+	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if home == "" {
+			return ""
+		}
+		rest := strings.ReplaceAll(p[2:], `\`, "/")
+		return filepath.Join(home, filepath.FromSlash(rest))
+	}
+	return filepath.FromSlash(p)
+}
+
+func publicKeyFromIdentityFile(path string) ssh.PublicKey {
+	if b, err := os.ReadFile(path + ".pub"); err == nil {
+		if pk, _, _, _, err := ssh.ParseAuthorizedKey(b); err == nil {
+			return pk
+		}
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	sg, err := ssh.ParsePrivateKey(b)
+	if err == nil {
+		return sg.PublicKey()
+	}
+	var perr *ssh.PassphraseMissingError
+	if errors.As(err, &perr) && perr.PublicKey != nil {
+		return perr.PublicKey
+	}
+	return nil
+}
+
+// completeCrashRecovery persists UseHostKey=true (and role-aware NoSSHIdentity)
+// and refreshes tunn.conf after a crash-recovery probe succeeds with
+// <DataDir>/host_ed25519.
+func completeCrashRecovery(cfg Config, noSSHIdentity bool) {
 	updated, err := prefs.Update(cfg.DataDir, func(cur *prefs.Prefs) error {
 		cur.Node.UseHostKey = true
-		if cur.Device.Enabled {
+		if noSSHIdentity || cur.Device.Enabled {
 			cur.Node.NoSSHIdentity = true
+		} else {
+			cur.Node.NoSSHIdentity = false
 		}
 		return nil
 	})
@@ -533,7 +701,7 @@ func (w *stderrTailWriter) summary() string {
 			continue
 		}
 		low := strings.ToLower(t)
-		if strings.Contains(low, "permission denied") || strings.Contains(low, "ssh443: unauthorized") {
+		if strings.Contains(low, "permission denied") || strings.Contains(low, "relay rejected the credential") {
 			return t
 		}
 		last = t

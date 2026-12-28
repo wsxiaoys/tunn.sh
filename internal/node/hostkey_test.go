@@ -22,6 +22,7 @@ import (
 
 	"github.com/hashicorp/yamux"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 
 	"tunn.sh/internal/netwin/yamuxcfg"
 	"tunn.sh/internal/prefs"
@@ -692,8 +693,8 @@ func TestCrashRecoveryE2E(t *testing.T) {
 			legacyFailErr: errors.New("ssh: exit status 255 (Permission denied (publickey).)"),
 		},
 		{
-			name:          "ssh443_unauthorized",
-			legacyFailErr: errors.New("ssh: exit status 255 (tunn.sh: ssh443: unauthorized)"),
+			name:          "ssh443_relay_rejected_credential",
+			legacyFailErr: errors.New("ssh: exit status 255 (tunn.sh: ssh443: ssh443: relay rejected the credential)"),
 		},
 	}
 
@@ -744,6 +745,7 @@ func TestCrashRecoveryE2E(t *testing.T) {
 					Room:            "calm-otter-42",
 					Name:            "box",
 					NodeKey:         hostKeyStr,
+					SignalStream:    true,
 					RotateChallenge: "chal-after-crash",
 				})
 				select {
@@ -1048,6 +1050,23 @@ if [ "$mode" = "fallback443" ]; then
   echo "ssh: connect to host tunn.sh port 22: Connection timed out" >&2
   exit 255
 fi
+if [ "$mode" = "fallback443_reject_hostkey" ]; then
+  for a in "$@"; do
+    case "$a" in
+      ProxyCommand=*_ssh443*host_ed25519*)
+        echo "tunn.sh: ssh443: ssh443: relay rejected the credential" >&2
+        echo "kex_exchange_identification: Connection closed by remote host" >&2
+        exit 255
+        ;;
+      ProxyCommand=*_ssh443*)
+        echo '{"name":"macbook","room":"amber-fox-42","restricted":true}'
+        exit 0
+        ;;
+    esac
+  done
+  echo "ssh: connect to host tunn.sh port 22: Connection timed out" >&2
+  exit 255
+fi
 echo '{"name":"macbook","room":"amber-fox-42","restricted":true}'
 `
 	if err := os.WriteFile(fakeSSH, []byte(script), 0o755); err != nil {
@@ -1126,37 +1145,578 @@ echo '{"name":"macbook","room":"amber-fox-42","restricted":true}'
 	if !res.Restricted || res.Name != "macbook" {
 		t.Fatalf("Enroll(:443 fallback) res = %+v", res)
 	}
+
+	// 4. First-time --enroll-ticket over :443 when host_ed25519 is rejected by
+	// _ssh443 ("tunn.sh: ssh443: ssh443: relay rejected the credential") must NOT
+	// be misclassified as a server answer; Enroll must retry with fallback WS
+	// identities, succeed, keep outer ssh pinned to host_ed25519, and avoid
+	// leaking transient _ssh443 rejection noise onto opts.Stderr.
+	t.Setenv("FAKE_SSH_MODE", "fallback443_reject_hostkey")
+	t.Setenv(ssh443Env, "auto")
+	t.Setenv(ssh443URLEnv, "")
+	errOut.Reset()
+	res, err = Enroll(context.Background(), Config{
+		Server:  "tunn.sh",
+		SSH:     []string{fakeSSH},
+		DataDir: dataDir,
+	}, EnrollOptions{
+		Ticket: "tk.first443",
+		Stderr: &errOut,
+	})
+	if err != nil {
+		t.Fatalf("Enroll(:443 fallback after host_ed25519 WS rejection): %v", err)
+	}
+	if !res.Restricted || res.Name != "macbook" {
+		t.Fatalf("Enroll(:443 fallback after host_ed25519 WS rejection) res = %+v", res)
+	}
+	if strings.Contains(errOut.String(), "relay rejected the credential") {
+		t.Errorf("transient _ssh443 rejection leaked to stderr: %q", errOut.String())
+	}
+	rawArgs, err = os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotArgs = strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+	for _, want := range []string{"-i", hostKeyPath, "IdentitiesOnly=yes", "IdentityAgent=none"} {
+		if !slices.Contains(gotArgs, want) {
+			t.Errorf("fallback :443 outer ssh args missing %q: %#v", want, gotArgs)
+		}
+	}
+}
+
+func TestEnrollServerAnsweredIgnoresSSH443ProxyDiagnostics(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		stderr string
+		want   bool
+	}{
+		{"", false},
+		{"ssh: connect to host tunn.sh port 22: Connection timed out\n", false},
+		{"tunn.sh: ssh443: ssh443: relay rejected the credential\nkex_exchange_identification: Connection closed by remote host\n", false},
+		{"tunn.sh: ssh443: dial tcp 1.2.3.4:443: i/o timeout\n", false},
+		{"tunn.sh: invitation denied\n", true},
+		{"tunn.sh: waiting for approval in room amber-fox-42 (key SHA256:abc)...\n", true},
+		{"tunn.sh: ssh443: warning\ntunn.sh: invalid enrollment ticket\n", true},
+	}
+	for _, tc := range cases {
+		if got := enrollServerAnswered(tc.stderr); got != tc.want {
+			t.Errorf("enrollServerAnswered(%q) = %v, want %v", tc.stderr, got, tc.want)
+		}
+	}
 }
 
 func TestRunOnceCapturesPermissionDeniedStderr(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses POSIX sh fake ssh script")
 	}
-	dir := t.TempDir()
-	fakeSSH := filepath.Join(dir, "fake-ssh")
-	if err := os.WriteFile(fakeSSH, []byte("#!/bin/sh\necho 'Permission denied (publickey).' >&2\nexit 255\n"), 0o755); err != nil {
-		t.Fatal(err)
+	cases := []struct {
+		name    string
+		script  string
+		wantSub string
+	}{
+		{
+			name:    "openssh_permission_denied",
+			script:  "#!/bin/sh\necho 'Permission denied (publickey).' >&2\nexit 255\n",
+			wantSub: "Permission denied",
+		},
+		{
+			name: "ssh443_multiline_credential_rejected",
+			script: "#!/bin/sh\n" +
+				"echo 'tunn.sh: ssh443: ssh443: relay rejected the credential' >&2\n" +
+				"echo 'kex_exchange_identification: Connection closed by remote host' >&2\n" +
+				"exit 255\n",
+			wantSub: "relay rejected the credential",
+		},
 	}
-	hk, err := loadOrCreateHostKey(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := newInnerServer(hk, "")
-	dl, err := listener.New(listener.Config{HostKey: hk, StunPrimary: "off", StunSecondary: "off", DisableMDNS: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer dl.Close()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			fakeSSH := filepath.Join(dir, "fake-ssh")
+			if err := os.WriteFile(fakeSSH, []byte(tc.script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			hk, err := loadOrCreateHostKey(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := newInnerServer(hk, "")
+			dl, err := listener.New(listener.Config{HostKey: hk, StunPrimary: "off", StunSecondary: "off", DisableMDNS: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dl.Close()
 
-	var connected bool
-	err = runOnce(context.Background(), Config{
-		Server:  "tunn.sh",
-		SSH:     []string{fakeSSH},
-		DataDir: dir,
-		Log:     io.Discard,
-		hooks:   &nodeHooks{ssh443Mode: func() string { return "off" }},
-	}, srv, dl, &connected, false)
-	if !isAuthFailureError(err) {
-		t.Fatalf("runOnce err = %v, want isAuthFailureError == true", err)
+			var connected bool
+			err = runOnce(context.Background(), Config{
+				Server:  "tunn.sh",
+				SSH:     []string{fakeSSH},
+				DataDir: dir,
+				Log:     io.Discard,
+				hooks:   &nodeHooks{ssh443Mode: func() string { return "off" }},
+			}, srv, dl, &connected, false)
+			if !isAuthFailureError(err) {
+				t.Fatalf("runOnce err = %v, want isAuthFailureError == true", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("runOnce err = %q, want substring %q", err.Error(), tc.wantSub)
+			}
+		})
 	}
+}
+
+func TestCrashRecoveryRoleDetectionE2E(t *testing.T) {
+	newTestKey := func(t *testing.T) (ed25519.PrivateKey, string) {
+		t.Helper()
+		_, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub, err := ssh.NewPublicKey(priv.Public())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return priv, strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub)))
+	}
+
+	type testCase struct {
+		name              string
+		setupLocal        func(t *testing.T, home, cfgPath, dataDir string) (authorizedKeys []string)
+		signalStream      bool
+		rotateChallenge   string
+		replyNoopRotate   bool
+		noopAckRestricted bool
+		wantNoSSHIdentity bool
+	}
+
+	cases := []testCase{
+		{
+			name: "device_workstation_file_key_in_authorized_keys",
+			setupLocal: func(t *testing.T, home, cfgPath, _ string) []string {
+				_, devKeyStr := newTestKey(t)
+				sshDir := filepath.Join(home, ".ssh")
+				if err := os.MkdirAll(sshDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(sshDir, "id_ed25519.pub"), []byte(devKeyStr+"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := sshconfig.Install(cfgPath, "tunn.sh", "", "~/.ssh/id_ed25519", true, ""); err != nil {
+					t.Fatal(err)
+				}
+				return []string{devKeyStr + " device=macbook"}
+			},
+			// Even if the legacy dual-role node was non-restricted (SignalStream=true),
+			// finding the local Device key in AuthorizedKeys must strip IdentityFile.
+			signalStream:      true,
+			rotateChallenge:   "chal-dev",
+			wantNoSSHIdentity: true,
+		},
+		{
+			name: "device_workstation_ssh_agent_key_in_authorized_keys",
+			setupLocal: func(t *testing.T, home, cfgPath, _ string) []string {
+				if runtime.GOOS == "windows" {
+					t.Skip("uses Unix ssh-agent socket")
+				}
+				devPriv, devKeyStr := newTestKey(t)
+				if _, err := sshconfig.Install(cfgPath, "tunn.sh", "", "~/.ssh/nonexistent", true, ""); err != nil {
+					t.Fatal(err)
+				}
+				sockPath := filepath.Join(t.TempDir(), "agent.sock")
+				ln, err := net.Listen("unix", sockPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = ln.Close() })
+				kr := agent.NewKeyring()
+				if err := kr.Add(agent.AddedKey{PrivateKey: devPriv}); err != nil {
+					t.Fatal(err)
+				}
+				go func() {
+					for {
+						c, err := ln.Accept()
+						if err != nil {
+							return
+						}
+						go func(conn net.Conn) {
+							defer conn.Close()
+							_ = agent.ServeAgent(kr, conn)
+						}(c)
+					}
+				}()
+				t.Setenv("SSH_AUTH_SOCK", sockPath)
+				return []string{devKeyStr + " device=macbook"}
+			},
+			signalStream:      true,
+			rotateChallenge:   "chal-agent",
+			wantNoSSHIdentity: true,
+		},
+		{
+			name: "restricted_node_detected_via_noop_rotate",
+			setupLocal: func(t *testing.T, home, cfgPath, _ string) []string {
+				_, otherDevKey := newTestKey(t)
+				if _, err := sshconfig.Install(cfgPath, "tunn.sh", "", "~/.ssh/id_ed25519", true, ""); err != nil {
+					t.Fatal(err)
+				}
+				return []string{otherDevKey + " device=admin"}
+			},
+			signalStream:      false,
+			rotateChallenge:   "chal-restricted",
+			replyNoopRotate:   true,
+			noopAckRestricted: true,
+			wantNoSSHIdentity: true,
+		},
+		{
+			name: "headless_non_restricted_detected_via_noop_rotate",
+			setupLocal: func(t *testing.T, home, cfgPath, _ string) []string {
+				_, otherDevKey := newTestKey(t)
+				if _, err := sshconfig.Install(cfgPath, "tunn.sh", "", "~/.ssh/id_ed25519", true, ""); err != nil {
+					t.Fatal(err)
+				}
+				return []string{otherDevKey + " device=admin"}
+			},
+			signalStream:      false,
+			rotateChallenge:   "chal-headless",
+			replyNoopRotate:   true,
+			noopAckRestricted: false,
+			wantNoSSHIdentity: false,
+		},
+		{
+			name: "unknown_role_fails_safe_to_routing_only",
+			setupLocal: func(t *testing.T, home, cfgPath, _ string) []string {
+				if _, err := sshconfig.Install(cfgPath, "tunn.sh", "", "~/.ssh/id_ed25519", true, ""); err != nil {
+					t.Fatal(err)
+				}
+				return nil
+			},
+			signalStream:      false,
+			rotateChallenge:   "",
+			wantNoSSHIdentity: true,
+		},
+		{
+			name: "existing_routing_only_tunn_conf_preserved",
+			setupLocal: func(t *testing.T, home, cfgPath, _ string) []string {
+				if _, err := sshconfig.Install(cfgPath, "tunn.sh", "", "", true, ""); err != nil {
+					t.Fatal(err)
+				}
+				return nil
+			},
+			signalStream:      true,
+			rotateChallenge:   "chal-routing",
+			wantNoSSHIdentity: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("SSH_AUTH_SOCK", "")
+
+			dataDir := filepath.Join(home, ".local", "share", "tunn.sh")
+			t.Setenv("TUNN_DATA", dataDir)
+			hostKeyPath, _, hostPub, err := EnsureHostKey(dataDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hostKeyStr := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostPub)))
+
+			cfgPath := filepath.Join(home, ".ssh", "config")
+			authKeys := tc.setupLocal(t, home, cfgPath, dataDir)
+
+			// prefs.Device.Enabled is explicitly false (common for workstations without
+			// local proxy daemon) and UseHostKey is still false (pre-crash state).
+			p := prefs.Default()
+			p.SSHConfig = true
+			p.Skill = false
+			p.AutoUpdate = false
+			p.Device.Enabled = false
+			p.Node.Enabled = true
+			p.Node.UseHostKey = false
+			p.Node.NoSSHIdentity = false
+			if err := prefs.Save(dataDir, p); err != nil {
+				t.Fatal(err)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var attempts atomic.Int32
+			var noopRotateSeen atomic.Bool
+
+			relayMock := runRelayMock(func(_ *testing.T, _ int, _ Config, ctrl *proto.Conn, _ *yamux.Session) {
+				hello, err := ctrl.Recv()
+				if err != nil || hello.Type != proto.TypeHello {
+					return
+				}
+				_ = ctrl.Send(proto.Msg{
+					Type:            proto.TypeWelcome,
+					Version:         proto.Version,
+					Room:            "calm-otter-42",
+					Name:            "node-1",
+					NodeKey:         hostKeyStr,
+					SignalStream:    tc.signalStream,
+					RotateChallenge: tc.rotateChallenge,
+					AuthorizedKeys:  authKeys,
+				})
+				if tc.replyNoopRotate {
+					for {
+						msg, rerr := ctrl.Recv()
+						if rerr != nil {
+							return
+						}
+						if msg.Type == proto.TypeRotateKey {
+							if msg.NewKey != hostKeyStr {
+								t.Errorf("no-op rotate NewKey = %q, want %q", msg.NewKey, hostKeyStr)
+							}
+							noopRotateSeen.Store(true)
+							_ = ctrl.Send(proto.Msg{
+								Type:       proto.TypeRotateKeyAck,
+								OK:         true,
+								IsDevice:   false,
+								Restricted: tc.noopAckRestricted,
+								NodeName:   "node-1",
+							})
+							break
+						}
+					}
+				}
+				<-ctx.Done()
+			})
+
+			connectOnce := func(ctx context.Context, cfg Config, srv *innerServer, direct *listener.Listener, connected *bool, fallback bool) error {
+				if attempts.Add(1) == 1 {
+					return &FatalError{Msg: "this key is not authorized as a node"}
+				}
+				return relayMock(ctx, cfg, srv, direct, connected, fallback)
+			}
+
+			logBuf := &lockedBuf{}
+			cfg := Config{
+				Server:        "tunn.sh",
+				SSH:           []string{"ssh"},
+				StateDir:      t.TempDir(),
+				DataDir:       dataDir,
+				CacheDir:      t.TempDir(),
+				StunPrimary:   "off",
+				StunSecondary: "off",
+				Log:           logBuf,
+				hooks: &nodeHooks{
+					initialBackoff: time.Millisecond,
+					ssh443Mode:     func() string { return "off" },
+					connectOnce:    connectOnce,
+				},
+			}
+
+			done := make(chan error, 1)
+			go func() { done <- Run(ctx, cfg) }()
+
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if gp, err := prefs.Load(dataDir); err == nil && gp.Node.UseHostKey {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatalf("Run returned %v, want nil\n%s", err, logBuf.String())
+			}
+
+			if tc.replyNoopRotate && !noopRotateSeen.Load() {
+				t.Fatalf("expected zero-mutation no-op TypeRotateKey probe:\n%s", logBuf.String())
+			}
+			// No-op rotate during crash recovery must NOT cause a third reconnect attempt.
+			if got := attempts.Load(); got != 2 {
+				t.Fatalf("connect attempts = %d, want 2 (1 failed legacy + 1 recovered probe)", got)
+			}
+
+			gotPrefs, err := prefs.Load(dataDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !gotPrefs.Node.UseHostKey {
+				t.Fatalf("prefs.Node.UseHostKey = false, want true")
+			}
+			if gotPrefs.Node.NoSSHIdentity != tc.wantNoSSHIdentity {
+				t.Fatalf("prefs.Node.NoSSHIdentity = %v, want %v", gotPrefs.Node.NoSSHIdentity, tc.wantNoSSHIdentity)
+			}
+
+			incBytes, err := os.ReadFile(sshconfig.IncludePath(cfgPath))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantNoSSHIdentity {
+				if strings.Contains(string(incBytes), "IdentityFile") {
+					t.Fatalf("expected routing-only tunn.conf (no IdentityFile), got:\n%s", string(incBytes))
+				}
+			} else {
+				wantID := "IdentityFile " + strings.ReplaceAll(hostKeyPath, `\`, "/")
+				if !strings.Contains(string(incBytes), wantID) {
+					t.Fatalf("expected %q in headless tunn.conf, got:\n%s", wantID, string(incBytes))
+				}
+			}
+		})
+	}
+}
+
+func TestCrashRecoveryPassphraseProtectedLegacyKey(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX sh fake ssh in PATH for ssh -G")
+	}
+
+	setup := func(t *testing.T) (dataDir, encKeyPath string) {
+		t.Helper()
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		t.Setenv("SSH_AUTH_SOCK", "")
+
+		dataDir = filepath.Join(home, ".local", "share", "tunn.sh")
+		t.Setenv("TUNN_DATA", dataDir)
+		if _, _, _, err := EnsureHostKey(dataDir); err != nil {
+			t.Fatal(err)
+		}
+
+		_, legacyPriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		encBlock, err := ssh.MarshalPrivateKeyWithPassphrase(legacyPriv, "", []byte("secret"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		encKeyPath = filepath.Join(home, ".ssh", "id_ed25519")
+		if err := os.MkdirAll(filepath.Dir(encKeyPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(encKeyPath, pem.EncodeToMemory(encBlock), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Shadow `ssh` in PATH so `ssh -G tunn.sh` resolves directly to encKeyPath
+		// while cfg.SSH remains default ["ssh"] (so IsDefaultSSH is true).
+		binDir := t.TempDir()
+		fakeSSH := filepath.Join(binDir, "ssh")
+		script := "#!/bin/sh\necho \"identityfile " + encKeyPath + "\"\n"
+		if err := os.WriteFile(fakeSSH, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		p := prefs.Default()
+		p.SSHConfig = false
+		p.Skill = false
+		p.AutoUpdate = false
+		p.Node.Enabled = true
+		p.Node.UseHostKey = false
+		if err := prefs.Save(dataDir, p); err != nil {
+			t.Fatal(err)
+		}
+		return dataDir, encKeyPath
+	}
+
+	t.Run("probe_succeeds", func(t *testing.T) {
+		dataDir, _ := setup(t)
+		_, _, hostPub, err := EnsureHostKey(dataDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hostKeyStr := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostPub)))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var probeUsedHostKey atomic.Bool
+		relayMock := runRelayMock(func(_ *testing.T, _ int, _ Config, ctrl *proto.Conn, _ *yamux.Session) {
+			hello, err := ctrl.Recv()
+			if err != nil || hello.Type != proto.TypeHello {
+				return
+			}
+			_ = ctrl.Send(proto.Msg{
+				Type:         proto.TypeWelcome,
+				Version:      proto.Version,
+				Room:         "calm-otter-42",
+				Name:         "box",
+				NodeKey:      hostKeyStr,
+				SignalStream: true,
+			})
+			<-ctx.Done()
+		})
+
+		cfg := Config{
+			Server:        "tunn.sh",
+			SSH:           []string{"ssh"},
+			StateDir:      t.TempDir(),
+			DataDir:       dataDir,
+			CacheDir:      t.TempDir(),
+			StunPrimary:   "off",
+			StunSecondary: "off",
+			Log:           &lockedBuf{},
+			hooks: &nodeHooks{
+				initialBackoff: time.Millisecond,
+				ssh443Mode:     func() string { return "off" },
+				connectOnce: func(ctx context.Context, cfg Config, srv *innerServer, direct *listener.Listener, connected *bool, fallback bool) error {
+					probeUsedHostKey.Store(useHostKeyActive(cfg))
+					return relayMock(ctx, cfg, srv, direct, connected, fallback)
+				},
+			},
+		}
+
+		done := make(chan error, 1)
+		go func() { done <- Run(ctx, cfg) }()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if gp, err := prefs.Load(dataDir); err == nil && gp.Node.UseHostKey {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("Run returned %v, want nil", err)
+		}
+		if !probeUsedHostKey.Load() {
+			t.Fatal("expected initial probe to activate useHostKeyActive")
+		}
+		gotPrefs, _ := prefs.Load(dataDir)
+		if !gotPrefs.Node.UseHostKey {
+			t.Fatal("expected prefs.Node.UseHostKey=true after recovery")
+		}
+	})
+
+	t.Run("probe_fails_returns_original_check_identity_fatal", func(t *testing.T) {
+		dataDir, encKeyPath := setup(t)
+		var attempts atomic.Int32
+		cfg := Config{
+			Server:        "tunn.sh",
+			SSH:           []string{"ssh"},
+			StateDir:      t.TempDir(),
+			DataDir:       dataDir,
+			CacheDir:      t.TempDir(),
+			StunPrimary:   "off",
+			StunSecondary: "off",
+			Log:           &lockedBuf{},
+			hooks: &nodeHooks{
+				initialBackoff: time.Millisecond,
+				ssh443Mode:     func() string { return "off" },
+				connectOnce: func(_ context.Context, _ Config, _ *innerServer, _ *listener.Listener, _ *bool, _ bool) error {
+					attempts.Add(1)
+					return &FatalError{Msg: "this key is not authorized as a node"}
+				},
+			},
+		}
+		err := Run(context.Background(), cfg)
+		var fatal *FatalError
+		if !errors.As(err, &fatal) {
+			t.Fatalf("Run err = %v, want *FatalError", err)
+		}
+		if !strings.Contains(fatal.Msg, "passphrase-protected") || !strings.Contains(fatal.Msg, encKeyPath) {
+			t.Fatalf("fatal.Msg = %q, want original PassphraseProtectedError for %q", fatal.Msg, encKeyPath)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("attempts = %d, want 1", attempts.Load())
+		}
+	})
 }

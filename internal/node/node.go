@@ -334,8 +334,17 @@ func Run(ctx context.Context, cfg Config) error {
 		ctx, stopEventWatch = watchStopEvent(ctx, cfg.StateDir)
 		defer stopEventWatch()
 	}
+	hostKeyExisted := false
+	if strings.TrimSpace(cfg.DataDir) != "" {
+		_, hostKeyStatErr := os.Stat(HostKeyPath(cfg.DataDir))
+		hostKeyExisted = hostKeyStatErr == nil
+	}
+	var checkIdentityErr error
 	if err := CheckIdentity(cfg); err != nil {
-		return &FatalError{Msg: err.Error()}
+		if !canCrashRecoverHostKey(cfg, hostKeyExisted) {
+			return &FatalError{Msg: err.Error()}
+		}
+		checkIdentityErr = err
 	}
 	// Live runtime state: once we hold the lock we own $state/daemon.json and
 	// remove it on a clean exit, so a stopped daemon leaves no stale file for
@@ -351,8 +360,6 @@ func Run(ctx context.Context, cfg Config) error {
 	if cfg.DataDir == "" {
 		return errors.New("host key: no data dir ($TUNN_DATA, $XDG_DATA_HOME and $HOME all unset)")
 	}
-	_, hostKeyStatErr := os.Stat(HostKeyPath(cfg.DataDir))
-	hostKeyExisted := hostKeyStatErr == nil
 	hostKey, err := loadOrCreateHostKey(cfg.DataDir)
 	if err != nil {
 		return fmt.Errorf("host key: %w", err)
@@ -454,6 +461,12 @@ func Run(ctx context.Context, cfg Config) error {
 	lastWorkingFallback := false
 	probingHostKey := false
 	probedHostKey := false
+	if checkIdentityErr != nil {
+		fmt.Fprintf(cfg.Log, "tunn.sh: legacy SSH identity unavailable (%v); probing %s\n",
+			checkIdentityErr, HostKeyPath(cfg.DataDir))
+		probingHostKey = true
+		probedHostKey = true
+	}
 	for {
 		start := time.Now()
 		attemptConnected := false
@@ -470,6 +483,7 @@ func Run(ctx context.Context, cfg Config) error {
 				// for all subsequent reconnects.
 				cfg.UseHostKey = true
 				probingHostKey = false
+				checkIdentityErr = nil
 			}
 			everConnected = true
 			lastWorkingFallback = srv.lastConnectedFallback.Load()
@@ -516,6 +530,9 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 		var fatal *FatalError
 		if errors.As(err, &fatal) {
+			if probingHostKey && checkIdentityErr != nil {
+				return &FatalError{Msg: checkIdentityErr.Error()}
+			}
 			return err
 		}
 		if !attemptConnected {
@@ -531,6 +548,9 @@ func Run(ctx context.Context, cfg Config) error {
 			}
 			if probingHostKey {
 				probingHostKey = false
+				if checkIdentityErr != nil {
+					return &FatalError{Msg: checkIdentityErr.Error()}
+				}
 			}
 		}
 		if !everConnected {

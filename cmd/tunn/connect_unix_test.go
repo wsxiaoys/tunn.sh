@@ -843,6 +843,11 @@ func TestConnectEnrollFailureDoesNotMutateLocalState(t *testing.T) {
 	if code := run([]string{"connect", "--enroll-ticket", "tk", "--code", "ABCD-EFGH"}, &out, &errb); code != exitUsage {
 		t.Fatalf("both flags exit = %d, want %d", code, exitUsage)
 	}
+	// --name without --enroll-ticket or --code returns exitUsage.
+	errb.Reset()
+	if code := run([]string{"connect", "--name", "orphan"}, &out, &errb); code != exitUsage {
+		t.Fatalf("--name without enroll exit = %d, want %d (stderr %q)", code, exitUsage, errb.String())
+	}
 }
 
 func TestConnectForegroundEnrollAndSupervisorPreservesNoSSHIdentity(t *testing.T) {
@@ -874,6 +879,58 @@ func TestConnectForegroundEnrollAndSupervisorPreservesNoSSHIdentity(t *testing.T
 	}
 	if _, err := os.Stat(prefs.Path(dataDir)); !os.IsNotExist(err) {
 		t.Fatalf("connect --code -f must not create prefs.json")
+	}
+
+	// 1b. When prefs.json ALREADY exists with SSHConfig=true and NoSSHIdentity=false
+	// (e.g. a Device machine that previously ran `tunn install` or `tunn up`),
+	// `tunn connect --enroll-ticket ... -f` and restricted `--code ... -f` must
+	// propagate NoSSHIdentity=true and keep tunn.conf free of IdentityFile.
+	for _, fgCase := range []struct {
+		name string
+		args []string
+	}{
+		{"enroll_ticket_foreground", []string{"connect", "--enroll-ticket", "tk.fg", "-f"}},
+		{"restricted_code_foreground", []string{"connect", "--code", "ABCD-EFGH", "-f"}},
+	} {
+		t.Run(fgCase.name, func(t *testing.T) {
+			pre := prefs.Default()
+			pre.SSHConfig = true
+			pre.Node.UseHostKey = false
+			pre.Node.NoSSHIdentity = false
+			if err := prefs.Save(dataDir, pre); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sshconfig.Install(cfgPath, "tunn.sh", "", "", true, ""); err != nil {
+				t.Fatal(err)
+			}
+			var fgCfg node.Config
+			appDeps.EnrollNode = func(_ context.Context, cfg node.Config, _ node.EnrollOptions) (node.EnrollResult, error) {
+				if _, _, _, err := node.EnsureHostKey(cfg.DataDir); err != nil {
+					return node.EnrollResult{}, err
+				}
+				return node.EnrollResult{Name: "macbook", Room: "amber-fox-42", Restricted: true}, nil
+			}
+			appDeps.Daemon.RunNode = func(_ context.Context, cfg node.Config) error {
+				fgCfg = cfg
+				return nil
+			}
+			out.Reset()
+			errb.Reset()
+			if code := run(fgCase.args, &out, &errb); code != 0 {
+				t.Fatalf("%v exit = %d, want 0 (stderr %q)", fgCase.args, code, errb.String())
+			}
+			if !fgCfg.Foreground || !fgCfg.UseHostKey || !fgCfg.NoSSHIdentity {
+				t.Fatalf("fgCfg = {Foreground:%v UseHostKey:%v NoSSHIdentity:%v}, want all true",
+					fgCfg.Foreground, fgCfg.UseHostKey, fgCfg.NoSSHIdentity)
+			}
+			incBytes, err := os.ReadFile(sshconfig.IncludePath(cfgPath))
+			if err != nil {
+				t.Fatalf("read tunn.conf: %v", err)
+			}
+			if strings.Contains(string(incBytes), "IdentityFile") {
+				t.Fatalf("%v wrote IdentityFile into tunn.conf:\n%s", fgCase.args, string(incBytes))
+			}
+		})
 	}
 
 	// 2. When unified daemon starts a Device/Restricted node (UseHostKey=true,

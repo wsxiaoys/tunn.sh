@@ -577,6 +577,30 @@ func refreshFor(goos, path, relay, binPath string) (changed bool, err error) {
 	return incChanged || cfgChanged, nil
 }
 
+// InstalledIdentity inspects the managed tunn.sh ssh config block (in
+// config.d/tunn.conf or legacy inline in configPath) and reports whether a
+// managed block is present along with its pinned IdentityFile value ("" when
+// the block omits IdentityFile).
+func InstalledIdentity(configPath string) (identity string, installed bool) {
+	if b, err := os.ReadFile(IncludePath(configPath)); err == nil {
+		s := string(b)
+		if strings.Contains(s, BlockStart) {
+			_, id := blockIdentity(s)
+			return id, true
+		}
+	}
+	if b, err := os.ReadFile(configPath); err == nil {
+		s := string(b)
+		if start := strings.Index(s, BlockStart); start >= 0 {
+			if end := strings.Index(s[start:], BlockEnd); end >= 0 {
+				_, id := blockIdentity(s[start : start+end+len(BlockEnd)])
+				return id, true
+			}
+		}
+	}
+	return "", false
+}
+
 // blockIdentity extracts the Port and IdentityFile values from a rendered
 // managed block, so Refresh can carry them into the new block. Empty when the
 // old block pinned neither.

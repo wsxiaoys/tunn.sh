@@ -92,6 +92,10 @@ func runConnect(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "tunn.sh: --enroll-ticket and --code cannot be used together")
 		return exitUsage
 	}
+	if nameVal != "" && ticketVal == "" && codeVal == "" {
+		fmt.Fprintln(stderr, "tunn.sh: --name requires --enroll-ticket or --code")
+		return exitUsage
+	}
 	if *systemFlag && *sessionFlag {
 		fmt.Fprintln(stderr, "tunn.sh: --system and --session cannot be used together")
 		return exitUsage
@@ -159,22 +163,24 @@ func runConnect(args []string, stderr io.Writer) int {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		supCfg := daemonSupervisorConfig{
-			Mode:               daemonModeForegroundNode,
-			RelayOverride:      cfg.Server,
-			RelaySet:           true,
-			ShellOverride:      cfg.Shell,
-			ShellSet:           true,
-			PeerRelayOverride:  !cfg.NoRelay,
-			PeerRelaySet:       true,
-			MDNSOverride:       !cfg.NoMDNS,
-			MDNSSet:            true,
-			DirectPortOverride: cfg.DirectPort,
-			DirectPortSet:      true,
-			UseHostKeyOverride: cfg.UseHostKey,
-			UseHostKeySet:      enrolling,
-			NoPanel:            true,
-			SkipLogFile:        true,
-			ExtraLog:           stderr,
+			Mode:                  daemonModeForegroundNode,
+			RelayOverride:         cfg.Server,
+			RelaySet:              true,
+			ShellOverride:         cfg.Shell,
+			ShellSet:              true,
+			PeerRelayOverride:     !cfg.NoRelay,
+			PeerRelaySet:          true,
+			MDNSOverride:          !cfg.NoMDNS,
+			MDNSSet:               true,
+			DirectPortOverride:    cfg.DirectPort,
+			DirectPortSet:         true,
+			UseHostKeyOverride:    cfg.UseHostKey,
+			UseHostKeySet:         enrolling,
+			NoSSHIdentityOverride: cfg.NoSSHIdentity,
+			NoSSHIdentitySet:      enrolling,
+			NoPanel:               true,
+			SkipLogFile:           true,
+			ExtraLog:              stderr,
 		}
 		return runUnifiedDaemon(ctx, supCfg, stderr)
 	}

@@ -964,3 +964,27 @@ func TestIdentityFileOmittedAndSpacedRoundTrip(t *testing.T) {
 		t.Fatalf("Refresh unexpectedly changed spaced identity tunn.conf:\nbefore:\n%s\nafter:\n%s", string(winInc), string(after))
 	}
 }
+
+func TestInstalledIdentity(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, ".ssh", "config")
+
+	if id, ok := InstalledIdentity(cfgPath); ok || id != "" {
+		t.Fatalf("InstalledIdentity(missing) = (%q, %v), want (\"\", false)", id, ok)
+	}
+
+	if _, err := installFor("unix", cfgPath, "tunn.sh", "", "", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if id, ok := InstalledIdentity(cfgPath); !ok || id != "" {
+		t.Fatalf("InstalledIdentity(routing-only) = (%q, %v), want (\"\", true)", id, ok)
+	}
+
+	spaced := `C:/Users/Alice Smith/.local/share/tunn.sh/host_ed25519`
+	if _, err := installFor("windows", cfgPath, "tunn.sh", "", spaced, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if id, ok := InstalledIdentity(cfgPath); !ok || id != spaced {
+		t.Fatalf("InstalledIdentity(spaced) = (%q, %v), want (%q, true)", id, ok, spaced)
+	}
+}
