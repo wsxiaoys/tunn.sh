@@ -599,7 +599,7 @@ void main() {
     );
 
     testWidgets(
-      'groups agents under their parent node, prioritizes urgent nodes first, and collapses idle tabs when non-idle agents exist',
+      'groups agents under their parent node, prioritizes urgent nodes first, and renders idle tabs directly in urgency order',
       (tester) async {
         tester.view.physicalSize = const Size(800, 1400);
         tester.view.devicePixelRatio = 1.0;
@@ -654,12 +654,13 @@ void main() {
         expect(find.text('gpu'), findsOneWidget);
         expect(find.text('laptop'), findsOneWidget);
 
-        // Idle agent on gpu is collapsed into `1 idle tab` initially because gpu has non-idle agents.
-        expect(find.text('shell'), findsNothing);
-        expect(find.text('1 idle tab'), findsOneWidget);
-        await tester.tap(find.byKey(const ValueKey('room-node-idle-toggle:gpu')));
-        await tester.pumpAndSettle();
+        // All agents (including idle) render directly inside the grouped card with no collapse toggle.
         expect(find.text('shell'), findsOneWidget);
+        expect(find.text('1 idle tab'), findsNothing);
+        expect(
+          find.byKey(const ValueKey('room-node-idle-toggle:gpu')),
+          findsNothing,
+        );
 
         // Node priority: laptop (blocked) sits above gpu (working/done).
         // Within each node: blocked -> error, and done -> working -> idle.
@@ -1056,8 +1057,6 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        await tester.tap(find.byKey(const ValueKey('room-node-idle-toggle:laptop')));
-        await tester.pumpAndSettle();
         final rowFinder = find.byKey(
           const ValueKey('room-agent-row:laptop:t-1'),
         );
@@ -1680,8 +1679,6 @@ void main() {
 
         // New room's agents must not inherit the previous room's closed state.
         expect(find.text('room-b-agent-1'), findsOneWidget);
-        await tester.tap(find.byKey(const ValueKey('room-node-idle-toggle:laptop')));
-        await tester.pumpAndSettle();
         expect(find.text('room-b-agent-2'), findsOneWidget);
 
         // Stale failure from room-a must be ignored (no SnackBar, rows untouched).
@@ -1774,7 +1771,7 @@ void main() {
     );
 
     testWidgets(
-      'idle tab display: 1-2 idle-only agents show directly, >2 idle agents collapse into expandable footer',
+      'renders all idle agents directly inside grouped cards with no idle collapse toggle',
       (tester) async {
         final controller = await readyController(const [
           RoomNode(
@@ -1821,19 +1818,18 @@ void main() {
 
         expect(find.text('idle-one'), findsOneWidget);
         expect(find.text('idle-two'), findsOneWidget);
+        expect(find.text('many-1'), findsOneWidget);
+        expect(find.text('many-2'), findsOneWidget);
+        expect(find.text('many-3'), findsOneWidget);
+        expect(find.text('3 idle tabs'), findsNothing);
         expect(
           find.byKey(const ValueKey('room-node-idle-toggle:two-idle')),
           findsNothing,
         );
-
-        expect(find.text('many-1'), findsNothing);
-        expect(find.text('3 idle tabs'), findsOneWidget);
-        await tester.tap(
+        expect(
           find.byKey(const ValueKey('room-node-idle-toggle:three-idle')),
+          findsNothing,
         );
-        await tester.pumpAndSettle();
-        expect(find.text('many-1'), findsOneWidget);
-        expect(find.text('many-3'), findsOneWidget);
       },
     );
 
@@ -1857,6 +1853,17 @@ void main() {
               RoomAgent(
                 tab: 't-idle',
                 title: 'Hidden docs shell',
+                status: AgentStatus(state: AgentState.idle),
+              ),
+            ],
+          ),
+          RoomNode(
+            name: 'docs-node',
+            status: NodeStatus.online,
+            agents: [
+              RoomAgent(
+                tab: 't-docs',
+                title: 'Idle docs agent',
                 status: AgentStatus(state: AgentState.idle),
               ),
             ],
@@ -1892,6 +1899,8 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('room-filter-active')));
         await tester.pumpAndSettle();
         expect(find.text('workstation-a'), findsOneWidget);
+        expect(find.text('docs-node'), findsOneWidget);
+        expect(find.text('Idle docs agent'), findsOneWidget);
         expect(find.text('dev-east'), findsOneWidget);
         expect(find.text('gpu-lab'), findsNothing);
         expect(find.text('Offline (1)'), findsNothing);

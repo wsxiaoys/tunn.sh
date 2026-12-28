@@ -219,20 +219,15 @@ class RoomCompactNodeRow extends StatelessWidget {
   }
 }
 
-/// One Tier-1 grouped card pairing a node header with its nested child agents
-/// and an optional collapsible footer for idle tabs.
+/// One Tier-1 grouped card pairing a node header with its nested child agents.
 class RoomNodeGroupCard extends StatelessWidget {
   const RoomNodeGroupCard({
     required this.node,
-    required this.nonIdleAgents,
-    required this.idleAgents,
-    required this.collapseIdle,
-    required this.idleExpanded,
+    required this.agents,
     required this.isPinned,
     required this.palette,
     required this.now,
     required this.onOpenTerminal,
-    required this.onToggleIdleExpanded,
     required this.onTogglePin,
     required this.agentRowBuilder,
     this.onOpenNodeWeb,
@@ -240,15 +235,11 @@ class RoomNodeGroupCard extends StatelessWidget {
   });
 
   final RoomNode node;
-  final List<RoomAgent> nonIdleAgents;
-  final List<RoomAgent> idleAgents;
-  final bool collapseIdle;
-  final bool idleExpanded;
+  final List<RoomAgent> agents;
   final bool isPinned;
   final AppPalette palette;
   final DateTime now;
   final VoidCallback onOpenTerminal;
-  final VoidCallback onToggleIdleExpanded;
   final VoidCallback onTogglePin;
   final Widget Function(RoomAgent agent) agentRowBuilder;
   final VoidCallback? onOpenNodeWeb;
@@ -257,11 +248,6 @@ class RoomNodeGroupCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final hasAnyAgents = nonIdleAgents.isNotEmpty || idleAgents.isNotEmpty;
-    final visibleDirectAgents = collapseIdle
-        ? nonIdleAgents
-        : <RoomAgent>[...nonIdleAgents, ...idleAgents];
-    final showIdleToggle = collapseIdle && idleAgents.isNotEmpty;
 
     final dividerColor = scheme.outlineVariant.withValues(alpha: 0.7);
     final childZoneColor = theme.brightness == Brightness.dark
@@ -296,7 +282,7 @@ class RoomNodeGroupCard extends StatelessWidget {
             onOpenNodeWeb: onOpenNodeWeb,
             onTogglePin: onTogglePin,
           ),
-          if (hasAnyAgents) ...[
+          if (agents.isNotEmpty) ...[
             Divider(height: 1, thickness: 0.75, color: dividerColor),
             ColoredBox(
               color: childZoneColor,
@@ -304,7 +290,7 @@ class RoomNodeGroupCard extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  for (var i = 0; i < visibleDirectAgents.length; i++) ...[
+                  for (var i = 0; i < agents.length; i++) ...[
                     if (i > 0)
                       Divider(
                         height: 1,
@@ -313,93 +299,13 @@ class RoomNodeGroupCard extends StatelessWidget {
                         endIndent: TunnSpace.md,
                         color: dividerColor,
                       ),
-                    agentRowBuilder(visibleDirectAgents[i]),
-                  ],
-                  if (showIdleToggle) ...[
-                    if (visibleDirectAgents.isNotEmpty)
-                      Divider(
-                        height: 1,
-                        thickness: 0.5,
-                        indent: TunnSpace.md,
-                        endIndent: TunnSpace.md,
-                        color: dividerColor,
-                      ),
-                    _IdleCollapseRow(
-                      nodeName: node.name,
-                      idleCount: idleAgents.length,
-                      expanded: idleExpanded,
-                      onTap: onToggleIdleExpanded,
-                    ),
-                    if (idleExpanded)
-                      for (var i = 0; i < idleAgents.length; i++) ...[
-                        Divider(
-                          height: 1,
-                          thickness: 0.5,
-                          indent: 56,
-                          endIndent: TunnSpace.md,
-                          color: dividerColor,
-                        ),
-                        agentRowBuilder(idleAgents[i]),
-                      ],
+                    agentRowBuilder(agents[i]),
                   ],
                 ],
               ),
             ),
           ],
         ],
-      ),
-    );
-  }
-}
-
-class _IdleCollapseRow extends StatelessWidget {
-  const _IdleCollapseRow({
-    required this.nodeName,
-    required this.idleCount,
-    required this.expanded,
-    required this.onTap,
-  });
-
-  final String nodeName;
-  final int idleCount;
-  final bool expanded;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final label = '$idleCount idle ${idleCount == 1 ? 'tab' : 'tabs'}';
-    return InkWell(
-      key: ValueKey('room-node-idle-toggle:$nodeName'),
-      onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(
-          TunnSpace.lg,
-          8,
-          TunnSpace.md,
-          8,
-        ),
-        child: Row(
-          children: [
-            Icon(
-              expanded
-                  ? Icons.expand_more_rounded
-                  : Icons.chevron_right_rounded,
-              size: 16,
-              color: scheme.onSurfaceVariant,
-            ),
-            const SizedBox(width: 6),
-            Text(
-              label,
-              style: theme.textTheme.labelMedium?.copyWith(
-                fontSize: 12,
-                fontWeight: FontWeight.w500,
-                color: scheme.onSurfaceVariant,
-              ),
-            ),
-          ],
-        ),
       ),
     );
   }

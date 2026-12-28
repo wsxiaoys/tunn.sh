@@ -29,8 +29,7 @@ typedef CloseAgentTabCallback =
 /// Hierarchical Room view (`Node -> Agents/Tabs`):
 /// - Compact tappable room header in the AppBar opening Members.
 /// - Search + `All / Active` filter bar for large node fleets (> 5 nodes).
-/// - Tier 1: Pinned & active nodes as grouped cards with nested child agents
-///   and collapsible idle tabs.
+/// - Tier 1: Pinned & active nodes as grouped cards with nested child agents.
 /// - Tier 2: Compact online nodes with 0 agents.
 /// - Tier 3: Collapsed-by-default `Sleeping` and `Offline` sections.
 class RoomPage extends StatefulWidget {
@@ -115,7 +114,6 @@ class _RoomPageState extends State<RoomPage> {
   bool _activeOnly = false;
   bool _sleepingExpanded = false;
   bool _offlineExpanded = false;
-  final Set<String> _expandedIdleNodes = <String>{};
   final Set<String> _localPinnedNodes = <String>{};
 
   final Set<String> _inFlightCloseKeys = <String>{};
@@ -179,7 +177,6 @@ class _RoomPageState extends State<RoomPage> {
     _inFlightCloseKeys.clear();
     _closedKeys.clear();
     _dismissGenerations.clear();
-    _expandedIdleNodes.clear();
     _localPinnedNodes.clear();
     _sleepingExpanded = false;
     _offlineExpanded = false;
@@ -436,16 +433,12 @@ class _RoomPageState extends State<RoomPage> {
     for (final node in room.nodes) {
       final isPinned = pinnedNodes.contains(node.name);
       final allNodeAgents = _visibleAgentsFor(node);
-      final hasNonIdleAgent = allNodeAgents.any(
-        (agent) => agent.state != AgentState.idle,
-      );
 
-      if (effectiveActiveOnly && !isPinned && !hasNonIdleAgent) {
+      if (effectiveActiveOnly && !isPinned && allNodeAgents.isEmpty) {
         continue;
       }
 
       List<RoomAgent> agentsForDisplay = allNodeAgents;
-      bool forceExpandIdle = false;
       if (isSearching) {
         final nodeMatched = _matchesNodeQuery(node, lowerQuery);
         final matchingAgents = <RoomAgent>[
@@ -458,30 +451,17 @@ class _RoomPageState extends State<RoomPage> {
         if (!nodeMatched) {
           agentsForDisplay = matchingAgents;
         }
-        forceExpandIdle = matchingAgents.any(
-          (agent) => agent.state == AgentState.idle,
-        );
       }
 
       final belongsInTier1 =
           isPinned ||
           (agentsForDisplay.isNotEmpty && (node.online || node.sleeping));
       if (belongsInTier1) {
-        final nonIdle = <RoomAgent>[
-          for (final agent in agentsForDisplay)
-            if (agent.state != AgentState.idle) agent,
-        ];
-        final idle = <RoomAgent>[
-          for (final agent in agentsForDisplay)
-            if (agent.state == AgentState.idle) agent,
-        ];
         tier1.add(
           _NodeGroupEntry(
             node: node,
             isPinned: isPinned,
-            nonIdleAgents: nonIdle,
-            idleAgents: idle,
-            forceExpandIdle: forceExpandIdle,
+            agents: agentsForDisplay,
           ),
         );
       } else {
@@ -646,17 +626,9 @@ class _RoomPageState extends State<RoomPage> {
 
   Widget _buildGroupCard(_NodeGroupEntry entry, DateTime now) {
     final node = entry.node;
-    final collapseIdle =
-        (entry.nonIdleAgents.isNotEmpty && entry.idleAgents.isNotEmpty) ||
-        entry.idleAgents.length > 2;
-    final idleExpanded =
-        entry.forceExpandIdle || _expandedIdleNodes.contains(node.name);
     return RoomNodeGroupCard(
       node: node,
-      nonIdleAgents: entry.nonIdleAgents,
-      idleAgents: entry.idleAgents,
-      collapseIdle: collapseIdle,
-      idleExpanded: idleExpanded,
+      agents: entry.agents,
       isPinned: entry.isPinned,
       palette: widget.palette,
       now: now,
@@ -665,15 +637,6 @@ class _RoomPageState extends State<RoomPage> {
           ? null
           : () => widget.onOpenNodeWeb!(node),
       onTogglePin: () => _togglePin(node),
-      onToggleIdleExpanded: () {
-        setState(() {
-          if (_expandedIdleNodes.contains(node.name)) {
-            _expandedIdleNodes.remove(node.name);
-          } else {
-            _expandedIdleNodes.add(node.name);
-          }
-        });
-      },
       agentRowBuilder: (agent) =>
           _nestedAgentRow(node: node, agent: agent, now: now),
     );
@@ -724,23 +687,19 @@ class _NodeGroupEntry {
   const _NodeGroupEntry({
     required this.node,
     required this.isPinned,
-    required this.nonIdleAgents,
-    required this.idleAgents,
-    required this.forceExpandIdle,
+    required this.agents,
   });
 
   final RoomNode node;
   final bool isPinned;
-  final List<RoomAgent> nonIdleAgents;
-  final List<RoomAgent> idleAgents;
-  final bool forceExpandIdle;
+  final List<RoomAgent> agents;
 
   int get priorityRank {
     var hasBlocked = false;
     var hasError = false;
     var hasWorking = false;
     var hasDone = false;
-    for (final agent in nonIdleAgents) {
+    for (final agent in agents) {
       switch (agent.state) {
         case AgentState.blocked:
           hasBlocked = true;
