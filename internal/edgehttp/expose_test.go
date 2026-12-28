@@ -2,13 +2,19 @@ package edgehttp
 
 import (
 	"context"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/hashicorp/yamux"
 
 	"tunn.sh/internal/expose"
+	"tunn.sh/internal/interedge"
 	"tunn.sh/internal/metrics"
 )
 
@@ -216,4 +222,195 @@ func (t *rewriteBaseTransport) RoundTrip(r *http.Request) (*http.Response, error
 	clone.URL.Scheme = "http"
 	clone.URL.Host = strings.TrimPrefix(t.base, "http://")
 	return t.rt.RoundTrip(clone)
+}
+
+func listenInterEdgeTest(t *testing.T, edgeID string, h interedge.Handler) (*interedge.Listener, string) {
+	t.Helper()
+	var lastErr error
+	for range 8 {
+		probe, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen loopback: %v", err)
+		}
+		addr := probe.Addr().String()
+		_ = probe.Close()
+		ln, err := interedge.Listen(addr, edgeID, h)
+		if err == nil {
+			return ln, addr
+		}
+		lastErr = err
+	}
+	t.Fatalf("interedge.Listen failed after retries: %v", lastErr)
+	return nil, ""
+}
+
+func TestDialInterEdgeExposeCancelAndTimeoutIsolation(t *testing.T) {
+	releaseStall := make(chan struct{})
+	cancelOpenSeen := make(chan struct{}, 1)
+
+	ln, addr := listenInterEdgeTest(t, "edge-b", func(st *yamux.Stream, _ string) {
+		open, err := interedge.ReadOpen(st)
+		if err != nil {
+			abortInterEdgeStream(st)
+			return
+		}
+		switch open.Target {
+		case "stall-cancel":
+			select {
+			case cancelOpenSeen <- struct{}{}:
+			default:
+			}
+			<-releaseStall
+			abortInterEdgeStream(st)
+		case "stall-timeout":
+			<-releaseStall
+			abortInterEdgeStream(st)
+		default:
+			if err := interedge.WriteResult(st, interedge.ResultOK); err != nil {
+				abortInterEdgeStream(st)
+				return
+			}
+			_, _ = io.Copy(st, st)
+			_ = st.Close()
+		}
+	})
+	t.Cleanup(func() {
+		ln.CloseSessions()
+		_ = ln.Close()
+	})
+
+	peers := interedge.NewPool("edge-a")
+	t.Cleanup(peers.Close)
+	t.Cleanup(func() { close(releaseStall) })
+
+	lease := expose.Lease{
+		RoomID: "room-test",
+		EdgeID: "edge-b",
+	}
+
+	assertEcho := func(t *testing.T, c net.Conn, msg string) {
+		t.Helper()
+		if _, err := io.WriteString(c, msg); err != nil {
+			t.Fatalf("write %q: %v", msg, err)
+		}
+		buf := make([]byte, len(msg))
+		if _, err := io.ReadFull(c, buf); err != nil {
+			t.Fatalf("read %q: %v", msg, err)
+		}
+		if string(buf) != msg {
+			t.Fatalf("echo = %q, want %q", buf, msg)
+		}
+	}
+
+	// Establish the pooled session with an active concurrent stream that must
+	// remain healthy across sibling stream cancellations and timeouts.
+	liveConn, err := dialInterEdgeExpose(context.Background(), peers, addr, lease, "ok-route")
+	if err != nil {
+		t.Fatalf("initial dialInterEdgeExpose: %v", err)
+	}
+	t.Cleanup(func() { _ = liveConn.Close() })
+	assertEcho(t, liveConn, "before\n")
+
+	sessBefore, err := peers.Session(context.Background(), addr)
+	if err != nil {
+		t.Fatalf("peers.Session before: %v", err)
+	}
+
+	assertSessionPreserved := func(t *testing.T, stage string) {
+		t.Helper()
+		if sessBefore.IsClosed() {
+			t.Fatalf("%s: pooled inter-edge session was closed", stage)
+		}
+		sessAfter, err := peers.Session(context.Background(), addr)
+		if err != nil {
+			t.Fatalf("%s: peers.Session after: %v", stage, err)
+		}
+		if sessAfter != sessBefore {
+			t.Fatalf("%s: pooled inter-edge session was replaced", stage)
+		}
+		assertEcho(t, liveConn, stage+"\n")
+
+		fresh, err := dialInterEdgeExpose(context.Background(), peers, addr, lease, "ok-route")
+		if err != nil {
+			t.Fatalf("%s: subsequent dialInterEdgeExpose failed: %v", stage, err)
+		}
+		assertEcho(t, fresh, "fresh\n")
+		_ = fresh.Close()
+	}
+
+	// 1. Cancellation while blocked in ReadResult (full interedge.OpenTimeout)
+	// must return promptly with context.Canceled without closing the session.
+	t.Run("cancel", func(t *testing.T) {
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		errCh := make(chan error, 1)
+		go func() {
+			c, err := dialInterEdgeExpose(cancelCtx, peers, addr, lease, "stall-cancel")
+			if c != nil {
+				_ = c.Close()
+			}
+			errCh <- err
+		}()
+
+		select {
+		case <-cancelOpenSeen:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for peer to receive Open")
+		}
+
+		canceledAt := time.Now()
+		cancel()
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("dialInterEdgeExpose after cancel err = %v, want context.Canceled", err)
+			}
+			if elapsed := time.Since(canceledAt); elapsed > time.Second {
+				t.Fatalf("dialInterEdgeExpose cancel took %v, want << interedge.OpenTimeout (%v)", elapsed, interedge.OpenTimeout)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("dialInterEdgeExpose hung after cancel (yamux Read not unblocked; OpenTimeout=%v)", interedge.OpenTimeout)
+		}
+
+		assertSessionPreserved(t, "after-cancel")
+	})
+
+	// 2. Context timeout and stream-level OpenTimeout during ReadResult must
+	// fail only that stream without closing the pooled *interedge.Session.
+	t.Run("timeout", func(t *testing.T) {
+		// 2a. Caller context deadline expires while waiting in ReadResult.
+		ctxTimeout, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		if c, err := dialInterEdgeExpose(ctxTimeout, peers, addr, lease, "stall-timeout"); err == nil {
+			_ = c.Close()
+			t.Fatal("stalled dial with ctx timeout unexpectedly succeeded")
+		} else if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("ctx timeout err = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("ctx timeout took %v, want ~80ms", elapsed)
+		}
+		assertSessionPreserved(t, "after-ctx-timeout")
+
+		// 2b. Stream deadline (exposeInterEdgeOpenTimeout) expires with a
+		// non-deadline context, exercising the isInterEdgeTimeoutError guard.
+		oldTimeout := exposeInterEdgeOpenTimeout
+		exposeInterEdgeOpenTimeout = 80 * time.Millisecond
+		defer func() { exposeInterEdgeOpenTimeout = oldTimeout }()
+
+		start = time.Now()
+		if c, err := dialInterEdgeExpose(context.Background(), peers, addr, lease, "stall-timeout"); err == nil {
+			_ = c.Close()
+			t.Fatal("stalled dial with stream deadline unexpectedly succeeded")
+		} else if !isInterEdgeTimeoutError(err) {
+			t.Fatalf("stream timeout err = %v, want timeout error", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("stream timeout took %v, want ~80ms", elapsed)
+		}
+		assertSessionPreserved(t, "after-stream-timeout")
+	})
 }
