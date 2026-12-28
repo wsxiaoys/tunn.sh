@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -6,22 +5,17 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/domain/browser_view_pool.dart';
+import 'package:tunn_app/core/domain/inline_comment.dart';
 import 'package:tunn_app/core/platform/browser_bridge.g.dart';
 import 'package:tunn_app/core/presentation/image_markup/image_markup_page.dart';
-import 'package:tunn_app/core/theme/app_palette.dart';
-import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/features/browser/presentation/browser_comment_js.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_page_actions_sheet.dart';
-import 'package:tunn_app/features/room/domain/room_info.dart';
-import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/core/domain/inline_comment.dart';
 
 import '../../support/pump_helpers.dart';
-import '../../support/room_doubles.dart';
-import 'browser_test_support.dart';
+import 'browser_widget_test_support.dart';
 
 Future<Uint8List> _createValidTestPng() async {
   final recorder = ui.PictureRecorder();
@@ -39,8 +33,6 @@ Future<Uint8List> _createValidTestPng() async {
 }
 
 void main() {
-  const palette = AppPalette.catppuccin;
-
   group('parseBrowserSelectionJson & JS helpers', () {
     test('parses plain and double-encoded JSON selection payloads', () {
       final raw = jsonEncode({
@@ -48,12 +40,11 @@ void main() {
         'selector': '.kpi-card .label',
         'targetKind': 'text',
       });
-      final parsed = parseBrowserSelectionJson(
-        raw,
-        defaultKind: TerminalInlineCommentKind.element,
-      );
       expect(
-        parsed,
+        parseBrowserSelectionJson(
+          raw,
+          defaultKind: TerminalInlineCommentKind.element,
+        ),
         const BrowserPageSelection(
           selectedText: 'ACTIVE TUNNELS',
           selector: '.kpi-card .label',
@@ -68,12 +59,11 @@ void main() {
           'targetKind': 'element',
         }),
       );
-      final parsedElement = parseBrowserSelectionJson(
-        doubleEncoded,
-        defaultKind: TerminalInlineCommentKind.text,
-      );
       expect(
-        parsedElement,
+        parseBrowserSelectionJson(
+          doubleEncoded,
+          defaultKind: TerminalInlineCommentKind.text,
+        ),
         const BrowserPageSelection(
           selectedText: '<button> Submit',
           selector: 'button#save',
@@ -83,27 +73,15 @@ void main() {
     });
 
     test('returns null on empty/null/invalid payloads and defaults selector', () {
-      expect(
-        parseBrowserSelectionJson(
-          null,
-          defaultKind: TerminalInlineCommentKind.text,
-        ),
-        isNull,
-      );
-      expect(
-        parseBrowserSelectionJson(
-          'null',
-          defaultKind: TerminalInlineCommentKind.text,
-        ),
-        isNull,
-      );
-      expect(
-        parseBrowserSelectionJson(
-          'not json',
-          defaultKind: TerminalInlineCommentKind.text,
-        ),
-        isNull,
-      );
+      for (final raw in [null, 'null', 'not json']) {
+        expect(
+          parseBrowserSelectionJson(
+            raw,
+            defaultKind: TerminalInlineCommentKind.text,
+          ),
+          isNull,
+        );
+      }
       final defaulted = parseBrowserSelectionJson(
         jsonEncode({'selectedText': 'Hello', 'selector': '   '}),
         defaultKind: TerminalInlineCommentKind.element,
@@ -159,10 +137,12 @@ void main() {
   });
 
   group('BrowserPageActionsSheet Comment mode row', () {
-    testWidgets('hidden when showCommentMode is false', (tester) async {
+    testWidgets('hidden when showCommentMode is false, and pops toggleCommentMode when true', (
+      tester,
+    ) async {
       await tester.pumpWidget(
         MaterialApp(
-          theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
+          theme: testBrowserTheme(),
           home: const Scaffold(
             body: BrowserPageActionsSheet(
               canCopyUrl: true,
@@ -173,23 +153,16 @@ void main() {
               standalone: false,
               pageTitle: 'Dashboard',
               pageUrl: 'http://workstation-a.tunn:5173',
-              showCommentMode: false,
             ),
           ),
         ),
       );
-      await tester.pumpAndSettle();
-
       expect(find.byKey(const ValueKey('page-action-comment-mode')), findsNothing);
-    });
 
-    testWidgets('shown when showCommentMode is true and pops toggleCommentMode', (
-      tester,
-    ) async {
       BrowserPageAction? result;
       await tester.pumpWidget(
         MaterialApp(
-          theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
+          theme: testBrowserTheme(),
           home: Scaffold(
             body: Builder(
               builder: (context) => TextButton(
@@ -225,10 +198,14 @@ void main() {
       expect(row, findsOneWidget);
       expect(find.text('Comment mode'), findsOneWidget);
       expect(find.text('2 queued comments'), findsOneWidget);
-      final sw = tester.widget<Switch>(
-        find.byKey(const ValueKey('page-action-comment-mode-switch')),
+      expect(
+        tester
+            .widget<Switch>(
+              find.byKey(const ValueKey('page-action-comment-mode-switch')),
+            )
+            .value,
+        isTrue,
       );
-      expect(sw.value, isTrue);
 
       await tester.tap(row);
       await tester.pumpAndSettle();
@@ -237,74 +214,27 @@ void main() {
   });
 
   group('BrowserPage Comment View & view pool', () {
-    Future<
-      ({
-        RoomController room,
-        BrowserWorkspaceController workspace,
-        FakeBrowserDriverFactory drivers,
-      })
-    >
-    buildHarness({BrowserViewPool? pool}) async {
-      final room = RoomController(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(
-          info: const RoomInfo(
-            room: 'dev-room',
-            self: 'dev',
-            nodes: [
-              RoomNode(
-                name: 'workstation-a',
-                platform: 'linux',
-                status: NodeStatus.online,
-              ),
-            ],
-          ),
-        ),
-      );
-      await room.init();
-      final drivers = FakeBrowserDriverFactory();
-      final workspace = BrowserWorkspaceController(
-        startProxy: () async => testSocksEndpoint,
-        createDriver: drivers.call,
-        browserViews: pool,
-      );
-      await workspace.ensureProxy();
-      return (room: room, workspace: workspace, drivers: drivers);
-    }
-
     testWidgets(
       'toggling Comment mode via More sheet hides/restores floating bar while preserving queued comments (normal and fullscreen)',
       (tester) async {
-        final h = await buildHarness();
-        addTearDown(() {
-          h.workspace.dispose();
-          h.room.dispose();
-        });
-
-        final tab = h.workspace.newTab(
+        final drivers = FakeBrowserDriverFactory();
+        addTearDown(drivers.disposeAll);
+        final workspace = await pumpBrowserPage(
+          tester,
+          drivers: drivers,
           url: 'http://workstation-a.tunn:5173/dashboard',
           commentModeEnabled: true,
+          enableCommentMode: true,
+          onFloatToTerminal: () {},
+          onSendComments: (_, _, {summary}) => true,
         );
-        h.drivers.drivers.single.navigation.value = navigationState(
+        final tab = workspace.activeTab!;
+        drivers.drivers.single.navigation.value = navigationState(
           url: 'http://workstation-a.tunn:5173/dashboard',
           title: 'Dev App',
         );
+        await tester.pump();
 
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
-            home: BrowserPage(
-              workspace: h.workspace,
-              palette: palette,
-              enableCommentMode: true,
-              onFloatToTerminal: () {},
-              onSendComments: (_, _, {summary}) => true,
-            ),
-          ),
-        );
-        await tester.pumpAndSettle();
-
-        // Floating comment bar is visible when commentModeEnabled is true.
         expect(find.byKey(BrowserPage.addCommentButtonKey), findsOneWidget);
         expect(find.byKey(BrowserPage.elementPickerButtonKey), findsOneWidget);
         expect(
@@ -312,8 +242,7 @@ void main() {
           findsOneWidget,
         );
 
-        // Add a queued comment via JS text selection.
-        h.drivers.drivers.single.onEvaluateJavaScript = (script) {
+        drivers.drivers.single.onEvaluateJavaScript = (script) {
           if (script == browserReadSelectionJs) {
             return jsonEncode({
               'selectedText': 'ACTIVE TUNNELS',
@@ -324,7 +253,7 @@ void main() {
           return 'ok';
         };
         await tester.tap(find.byKey(BrowserPage.addCommentButtonKey));
-        await tester.pumpAndSettle();
+        await tester.pump();
         expect(find.byKey(BrowserPage.inlineCommentPopoverKey), findsOneWidget);
         expect(find.textContaining('ACTIVE TUNNELS'), findsOneWidget);
 
@@ -333,14 +262,12 @@ void main() {
           'Tighten label',
         );
         await tester.tap(find.byKey(BrowserPage.inlineCommentSubmitKey));
-        await tester.pumpAndSettle();
-
+        await tester.pump();
         expect(tab.commentCount, 1);
         expect(find.byKey(BrowserPage.commentsTrayTriggerKey), findsOneWidget);
 
-        // Activate element picker, then toggle Comment mode OFF via ••• sheet.
         await tester.tap(find.byKey(BrowserPage.elementPickerButtonKey));
-        await tester.pumpAndSettle();
+        await tester.pump();
         expect(find.byKey(BrowserPage.elementPickerHintKey), findsOneWidget);
 
         await tester.tap(find.byTooltip('More'));
@@ -348,13 +275,12 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('page-action-comment-mode')));
         await tester.pumpAndSettle();
 
-        // Bar and element picker are hidden, JS picker disabled, comments preserved.
         expect(tab.commentModeEnabled, isFalse);
         expect(tab.commentCount, 1);
         expect(find.byKey(BrowserPage.addCommentButtonKey), findsNothing);
         expect(find.byKey(BrowserPage.elementPickerHintKey), findsNothing);
         expect(
-          h.drivers.drivers.single.evaluatedScripts,
+          drivers.drivers.single.evaluatedScripts,
           contains(browserDisableElementPickerJs),
         );
 
@@ -363,7 +289,7 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('page-action-standalone')));
         await tester.pumpAndSettle();
-        expect(h.workspace.tabState.activeStandalone, isTrue);
+        expect(workspace.tabState.activeStandalone, isTrue);
 
         await tester.tap(find.byTooltip('More'));
         await tester.pumpAndSettle();
@@ -378,32 +304,33 @@ void main() {
     testWidgets(
       'element picker polls consumePickedElement, opens element draft, and disables cleanly on tab switch',
       (tester) async {
-        final h = await buildHarness();
-        addTearDown(() {
-          h.workspace.dispose();
-          h.room.dispose();
-        });
-
-        final tab1 = h.workspace.newTab(
+        final drivers = FakeBrowserDriverFactory();
+        addTearDown(drivers.disposeAll);
+        final workspace = await pumpBrowserPage(
+          tester,
+          drivers: drivers,
           url: 'http://workstation-a.tunn:5173/page1',
           commentModeEnabled: true,
+          enableCommentMode: true,
+          onSendComments: (_, _, {summary}) => true,
         );
-        h.drivers.drivers[0].navigation.value = navigationState(
+        final tab1 = workspace.activeTab!;
+        final tab2 = workspace.newTab(
+          url: 'http://workstation-a.tunn:5173/page2',
+          activate: false,
+        );
+        drivers.drivers[0].navigation.value = navigationState(
           url: 'http://workstation-a.tunn:5173/page1',
           title: 'Page 1',
         );
-        final tab2 = h.workspace.newTab(
-          url: 'http://workstation-a.tunn:5173/page2',
-          commentModeEnabled: false,
-          activate: false,
-        );
-        h.drivers.drivers[1].navigation.value = navigationState(
+        drivers.drivers[1].navigation.value = navigationState(
           url: 'http://workstation-a.tunn:5173/page2',
           title: 'Page 2',
         );
+        await tester.pump();
 
         String? queuedPick;
-        h.drivers.drivers[0].onEvaluateJavaScript = (script) {
+        drivers.drivers[0].onEvaluateJavaScript = (script) {
           if (script == browserConsumePickedElementJs) {
             final res = queuedPick;
             queuedPick = null;
@@ -412,36 +339,21 @@ void main() {
           return 'ok';
         };
 
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
-            home: BrowserPage(
-              workspace: h.workspace,
-              palette: palette,
-              enableCommentMode: true,
-              onSendComments: (_, _, {summary}) => true,
-            ),
-          ),
-        );
-        await tester.pumpAndSettle();
-
-        // Enable element picker on tab1.
         await tester.tap(find.byKey(BrowserPage.elementPickerButtonKey));
         await tester.pump();
         expect(find.byKey(BrowserPage.elementPickerHintKey), findsOneWidget);
         expect(
-          h.drivers.drivers[0].evaluatedScripts,
+          drivers.drivers[0].evaluatedScripts,
           contains(browserEnableElementPickerJs),
         );
 
-        // Simulate user tapping a DOM element -> poll picks it up.
         queuedPick = jsonEncode({
           'selectedText': '<button> Deploy',
           'selector': 'button#deploy',
           'targetKind': 'element',
         });
         await tester.pump(const Duration(milliseconds: 220));
-        await tester.pumpAndSettle();
+        await tester.pump();
 
         expect(find.byKey(BrowserPage.inlineCommentPopoverKey), findsOneWidget);
         expect(find.text('<button> Deploy'), findsOneWidget);
@@ -450,73 +362,69 @@ void main() {
           'Add confirmation dialog',
         );
         await tester.tap(find.byKey(BrowserPage.inlineCommentSubmitKey));
-        await tester.pumpAndSettle();
+        await tester.pump();
         expect(tab1.comments.single.kind, TerminalInlineCommentKind.element);
         expect(tab1.comments.single.anchor, 'button#deploy');
 
-        // Re-enable picker on tab1, then switch to tab2 -> disables picker on tab1 and hides bar (tab2 has commentModeEnabled=false).
         await tester.tap(find.byKey(BrowserPage.elementPickerButtonKey));
         await tester.pump();
-        expect(find.byKey(BrowserPage.elementPickerHintKey), findsOneWidget);
-        h.drivers.drivers[0].evaluatedScripts.clear();
+        drivers.drivers[0].evaluatedScripts.clear();
 
-        h.workspace.switchTab(tab2.id);
-        await tester.pumpAndSettle();
+        workspace.switchTab(tab2.id);
+        await tester.pump();
         expect(
-          h.drivers.drivers[0].evaluatedScripts,
+          drivers.drivers[0].evaluatedScripts,
           contains(browserDisableElementPickerJs),
         );
         expect(find.byKey(BrowserPage.elementPickerHintKey), findsNothing);
         expect(find.byKey(BrowserPage.addCommentButtonKey), findsNothing);
 
-        // Switching back to tab1 restores tab1's comment mode & queued count.
-        h.workspace.switchTab(tab1.id);
-        await tester.pumpAndSettle();
+        workspace.switchTab(tab1.id);
+        await tester.pump();
         expect(find.byKey(BrowserPage.commentsTrayTriggerKey), findsOneWidget);
       },
     );
 
     testWidgets(
-      'screenshot markup appends screenshot comment and review tray sends summary to onSendComments',
+      'screenshot markup appends screenshot comment, review tray sends summary, and closing tab mid-markup is safe',
       (tester) async {
-        final h = await buildHarness();
-        addTearDown(() {
-          h.workspace.dispose();
-          h.room.dispose();
-        });
-
+        final drivers = FakeBrowserDriverFactory();
+        addTearDown(drivers.disposeAll);
         final testPng = await tester.runAsync(_createValidTestPng);
-        final tab = h.workspace.newTab(
-          url: 'http://workstation-a.tunn:5173/metrics',
-          commentModeEnabled: true,
-        );
-        h.drivers.drivers.single.snapshotResult = testPng;
-        h.drivers.drivers.single.navigation.value = navigationState(
-          url: 'http://workstation-a.tunn:5173/metrics',
-          title: 'Metrics',
-        );
 
         List<TerminalInlineComment>? sentComments;
         String? sentSummary;
 
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
-            home: BrowserPage(
-              workspace: h.workspace,
-              palette: palette,
-              enableCommentMode: true,
-              onSendComments: (_, comments, {summary}) {
-                sentComments = comments;
-                sentSummary = summary;
-                return true;
-              },
-            ),
-          ),
+        final workspace = await pumpBrowserPage(
+          tester,
+          drivers: drivers,
+          url: 'http://workstation-a.tunn:5173/metrics',
+          commentModeEnabled: true,
+          enableCommentMode: true,
+          onSendComments: (_, comments, {summary}) {
+            sentComments = comments;
+            sentSummary = summary;
+            return true;
+          },
         );
-        await tester.pumpAndSettle();
+        final tab1 = workspace.activeTab!;
+        final tab2 = workspace.newTab(
+          url: 'http://workstation-a.tunn:5173/logs',
+          commentModeEnabled: true,
+          activate: false,
+        );
+        drivers.drivers[0].snapshotResult = testPng;
+        drivers.drivers[0].navigation.value = navigationState(
+          url: 'http://workstation-a.tunn:5173/metrics',
+          title: 'Metrics',
+        );
+        drivers.drivers[1].navigation.value = navigationState(
+          url: 'http://workstation-a.tunn:5173/logs',
+          title: 'Logs',
+        );
+        await tester.pump();
 
-        // Tap screenshot markup button -> opens TerminalImageMarkupPage.
+        // 1. Markup -> add screenshot comment -> send with summary via tray.
         await tester.tap(find.byKey(BrowserPage.screenshotCommentButtonKey));
         await pumpUntilCondition(
           tester,
@@ -524,26 +432,23 @@ void main() {
               find.byType(TerminalImageMarkupPage).evaluate().isNotEmpty &&
               find.byType(CircularProgressIndicator).evaluate().isEmpty &&
               find.text('Add to comments').evaluate().isNotEmpty,
+          pumpDuration: const Duration(milliseconds: 50),
           settle: true,
           reason: 'screenshot markup page should finish decoding snapshot',
         );
-        expect(find.byType(TerminalImageMarkupPage), findsOneWidget);
-        expect(h.drivers.drivers.single.snapshotRequests, 1);
+        expect(drivers.drivers[0].snapshotRequests, 1);
 
-        // Confirm markup (returns annotated PNG) -> adds screenshot comment.
         await tester.tap(find.text('Add to comments'));
         await pumpUntilCondition(
           tester,
-          () => tab.commentCount == 1,
+          () => tab1.commentCount == 1,
+          pumpDuration: const Duration(milliseconds: 50),
           settle: true,
           reason: 'confirming screenshot markup should add a comment',
         );
+        expect(tab1.comments.single.kind, TerminalInlineCommentKind.screenshot);
+        expect(tab1.comments.single.screenshotBytes, isNotEmpty);
 
-        expect(tab.commentCount, 1);
-        expect(tab.comments.single.kind, TerminalInlineCommentKind.screenshot);
-        expect(tab.comments.single.screenshotBytes, isNotEmpty);
-
-        // Open review tray, enter summary, and send.
         await tester.tap(find.byKey(BrowserPage.commentsTrayTriggerKey));
         await tester.pumpAndSettle();
         expect(find.byKey(BrowserPage.commentsTrayKey), findsOneWidget);
@@ -559,7 +464,34 @@ void main() {
         expect(sentComments, hasLength(1));
         expect(sentComments!.single.kind, TerminalInlineCommentKind.screenshot);
         expect(sentSummary, 'Prioritize header polish');
-        expect(tab.commentCount, 0);
+        expect(tab1.commentCount, 0);
+
+        // 2. Close tab1 while markup sheet is open -> confirming markup does not mutate disposed tab.
+        await tester.tap(find.byKey(BrowserPage.screenshotCommentButtonKey));
+        await pumpUntilCondition(
+          tester,
+          () =>
+              find.byType(TerminalImageMarkupPage).evaluate().isNotEmpty &&
+              find.byType(CircularProgressIndicator).evaluate().isEmpty &&
+              find.text('Add to comments').evaluate().isNotEmpty,
+          pumpDuration: const Duration(milliseconds: 50),
+          settle: true,
+          reason: 'screenshot markup page should open second time',
+        );
+
+        await workspace.closeTab(tab1.id);
+        await tester.pump();
+
+        await tester.tap(find.text('Add to comments'));
+        await pumpUntilCondition(
+          tester,
+          () => find.byType(TerminalImageMarkupPage).evaluate().isEmpty,
+          pumpDuration: const Duration(milliseconds: 50),
+          settle: true,
+          reason: 'markup page should dismiss after confirmation',
+        );
+        expect(tab2.commentCount, 0);
+        expect(workspace.tabById(tab1.id), isNull);
       },
     );
 
@@ -570,60 +502,38 @@ void main() {
         final pool = BrowserViewPool(
           releaseView: (id) async => released.add(id),
         );
-        final h = await buildHarness(pool: pool);
-        addTearDown(() {
-          h.workspace.dispose();
-          h.room.dispose();
-        });
+        final drivers = FakeBrowserDriverFactory();
+        addTearDown(drivers.disposeAll);
 
-        final tab = h.workspace.newTab(
+        final workspace = await pumpBrowserPage(
+          tester,
+          drivers: drivers,
+          browserViews: pool,
           url: 'http://workstation-a.tunn:5173/',
         );
-        h.drivers.drivers.single.navigation.value = navigationState(
+        final tab = workspace.activeTab!;
+        drivers.drivers.single.navigation.value = navigationState(
           url: 'http://workstation-a.tunn:5173/',
           title: 'App',
         );
-        final initialLoads = h.drivers.drivers.single.loads.length;
-
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
-            home: BrowserPage(
-              workspace: h.workspace,
-              palette: palette,
-            ),
-          ),
-        );
-        await tester.pumpAndSettle();
+        final initialLoads = drivers.drivers.single.loads.length;
         expect(pool.isVisible(tab.id), isTrue);
 
-        // Pop / unmount BrowserPage -> marks tab hidden (parked).
         await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
-        await tester.pumpAndSettle();
+        await tester.pump();
         expect(pool.isHidden(tab.id), isTrue);
 
-        // Simulate native OS killing the parked WebView process.
         pool.markViewDead(tab.id);
         expect(pool.isDead(tab.id), isTrue);
 
-        // Re-mount BrowserPage -> consumes dead flag, marks visible, and triggers fresh load.
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
-            home: BrowserPage(
-              workspace: h.workspace,
-              palette: palette,
-            ),
-          ),
-        );
-        await tester.pumpAndSettle();
+        await tester.pumpWidget(wrapBrowserPage(workspace));
+        await tester.pump();
 
         expect(pool.isDead(tab.id), isFalse);
         expect(pool.isVisible(tab.id), isTrue);
-        expect(h.drivers.drivers.single.loads.length, greaterThan(initialLoads));
+        expect(drivers.drivers.single.loads.length, greaterThan(initialLoads));
 
-        // Closing the tab releases it from the pool.
-        await h.workspace.closeTab(tab.id);
+        await workspace.closeTab(tab.id);
         expect(released, [tab.id]);
       },
     );
@@ -662,51 +572,22 @@ void main() {
         });
 
         final pool = BrowserViewPool(releaseView: (_) async {});
-        final room = RoomController(
-          InMemoryRoomRepository(paired: true),
-          FakeRoomClient(
-            info: const RoomInfo(
-              room: 'dev-room',
-              self: 'dev',
-              nodes: [
-                RoomNode(
-                  name: 'workstation-a',
-                  platform: 'linux',
-                  status: NodeStatus.online,
-                ),
-              ],
-            ),
-          ),
-        );
-        await room.init();
         final workspace = BrowserWorkspaceController(
           startProxy: () async => testSocksEndpoint,
           createDriver: NativeBrowserController.new,
           browserViews: pool,
         );
         await workspace.ensureProxy();
-        addTearDown(() {
-          workspace.dispose();
-          room.dispose();
-        });
+        addTearDown(workspace.dispose);
 
         final tab = workspace.newTab(
           url: 'http://workstation-a.tunn:5173/dashboard',
         );
         final native = tab.nativeController!;
 
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
-            home: BrowserPage(
-              workspace: workspace,
-              palette: palette,
-            ),
-          ),
-        );
-        await tester.pumpAndSettle();
+        await tester.pumpWidget(wrapBrowserPage(workspace));
+        await tester.pump();
 
-        // Simulate platform view 1 attaching and reporting navigation state.
         registerLoadRecorder(1, loadUrls1);
         native.attach(1);
         await messenger.handlePlatformMessage(
@@ -723,117 +604,31 @@ void main() {
           ]),
           (_) {},
         );
-        await tester.pumpAndSettle();
+        await tester.pump();
         expect(native.viewId, 1);
         expect(tab.title, 'Dashboard');
 
-        // Unmount BrowserPage -> detaches channel 1 without losing url/title.
         await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
-        await tester.pumpAndSettle();
+        await tester.pump();
         expect(native.viewId, isNull);
         expect(pool.isHidden(tab.id), isTrue);
         expect(tab.url, 'http://workstation-a.tunn:5173/dashboard');
         expect(tab.title, 'Dashboard');
 
-        // Tear down channel 1 and simulate OS killing parked WebView.
         messenger.setMockMessageHandler(hostChannel(1, 'loadUrl'), null);
         pool.markViewDead(tab.id);
-        expect(pool.isDead(tab.id), isTrue);
 
-        // Remount BrowserPage -> consumes dead flag, marks visible, and does
-        // NOT schedule a Dart-side loadUrl that would clobber native
-        // `.recreateFromDead` / iOS `interactionState`.
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
-            home: BrowserPage(
-              workspace: workspace,
-              palette: palette,
-            ),
-          ),
-        );
-        await tester.pumpAndSettle();
+        await tester.pumpWidget(wrapBrowserPage(workspace));
+        await tester.pump();
 
         registerLoadRecorder(2, loadUrls2);
         native.attach(2);
-        await tester.pumpAndSettle();
+        await tester.pump();
 
         expect(pool.isDead(tab.id), isFalse);
         expect(pool.isVisible(tab.id), isTrue);
         expect(loadUrls1, isEmpty);
         expect(loadUrls2, isEmpty);
-      },
-    );
-
-    testWidgets(
-      'closing active tab while screenshot markup sheet is open does not mutate disposed tab',
-      (tester) async {
-        final h = await buildHarness();
-        addTearDown(() {
-          h.workspace.dispose();
-          h.room.dispose();
-        });
-
-        final testPng = await tester.runAsync(_createValidTestPng);
-        final tab1 = h.workspace.newTab(
-          url: 'http://workstation-a.tunn:5173/metrics',
-          commentModeEnabled: true,
-        );
-        h.drivers.drivers[0].snapshotResult = testPng;
-        h.drivers.drivers[0].navigation.value = navigationState(
-          url: 'http://workstation-a.tunn:5173/metrics',
-          title: 'Metrics',
-        );
-        final tab2 = h.workspace.newTab(
-          url: 'http://workstation-a.tunn:5173/logs',
-          commentModeEnabled: true,
-          activate: false,
-        );
-        h.drivers.drivers[1].navigation.value = navigationState(
-          url: 'http://workstation-a.tunn:5173/logs',
-          title: 'Logs',
-        );
-
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
-            home: BrowserPage(
-              workspace: h.workspace,
-              palette: palette,
-              enableCommentMode: true,
-              onSendComments: (_, _, {summary}) => true,
-            ),
-          ),
-        );
-        await tester.pumpAndSettle();
-
-        await tester.tap(find.byKey(BrowserPage.screenshotCommentButtonKey));
-        await pumpUntilCondition(
-          tester,
-          () =>
-              find.byType(TerminalImageMarkupPage).evaluate().isNotEmpty &&
-              find.byType(CircularProgressIndicator).evaluate().isEmpty &&
-              find.text('Add to comments').evaluate().isNotEmpty,
-          settle: true,
-          reason: 'screenshot markup page should finish decoding snapshot',
-        );
-        expect(find.byType(TerminalImageMarkupPage), findsOneWidget);
-
-        // Close tab1 while markup sheet is still open.
-        await h.workspace.closeTab(tab1.id);
-        await tester.pump();
-
-        // Confirming markup returns safely without mutating the closed tab.
-        await tester.tap(find.text('Add to comments'));
-        await pumpUntilCondition(
-          tester,
-          () => find.byType(TerminalImageMarkupPage).evaluate().isEmpty,
-          settle: true,
-          reason: 'markup page should dismiss after confirmation',
-        );
-
-        expect(tab2.commentCount, 0);
-        expect(h.workspace.tabById(tab1.id), isNull);
       },
     );
   });
