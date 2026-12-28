@@ -29,7 +29,7 @@ typedef CloseAgentTabCallback =
 
 /// Hierarchical Room view (`Node -> Agents/Tabs`):
 /// - Compact tappable room header in the AppBar opening Members.
-/// - Search + `All / Active` filter bar for large node fleets (> 5 nodes).
+/// - Search bar for large node fleets (> 5 nodes).
 /// - Tier 1: Pinned & active nodes as grouped cards with nested child agents.
 /// - Tier 2: Compact online nodes with 0 agents.
 /// - Tier 3: Collapsed-by-default `Sleeping` and `Offline` sections.
@@ -112,7 +112,6 @@ class _RoomPageState extends State<RoomPage> {
   final TextEditingController _searchController = TextEditingController();
   final FocusNode _searchFocus = FocusNode();
   String _searchQuery = '';
-  bool _activeOnly = false;
   bool _sleepingExpanded = false;
   bool _offlineExpanded = false;
   final Set<String> _localPinnedNodes = <String>{};
@@ -181,7 +180,6 @@ class _RoomPageState extends State<RoomPage> {
     _localPinnedNodes.clear();
     _sleepingExpanded = false;
     _offlineExpanded = false;
-    _activeOnly = false;
     _searchQuery = '';
     _searchController.clear();
   }
@@ -422,10 +420,9 @@ class _RoomPageState extends State<RoomPage> {
     final showFleetControls = room.nodes.length > _fleetSearchThreshold;
     final lowerQuery = showFleetControls ? _searchQuery.trim().toLowerCase() : '';
     final isSearching = lowerQuery.isNotEmpty;
-    final effectiveActiveOnly = showFleetControls && _activeOnly;
     final pinnedNodes = _effectivePinnedNodes;
 
-    // Partition nodes into tiers after applying search & Active filter.
+    // Partition nodes into tiers after applying search.
     final tier1 = <_NodeGroupEntry>[];
     final tier2Online = <RoomNode>[];
     final tier3Sleeping = <RoomNode>[];
@@ -434,10 +431,6 @@ class _RoomPageState extends State<RoomPage> {
     for (final node in room.nodes) {
       final isPinned = pinnedNodes.contains(node.name);
       final allNodeAgents = _visibleAgentsFor(node);
-
-      if (effectiveActiveOnly && !isPinned && allNodeAgents.isEmpty) {
-        continue;
-      }
 
       List<RoomAgent> agentsForDisplay = allNodeAgents;
       if (isSearching) {
@@ -511,14 +504,11 @@ class _RoomPageState extends State<RoomPage> {
             _RoomFleetControls(
               searchController: _searchController,
               searchFocus: _searchFocus,
-              activeOnly: _activeOnly,
               onSearchChanged: (value) => setState(() => _searchQuery = value),
               onClearSearch: () {
                 _searchController.clear();
                 setState(() => _searchQuery = '');
               },
-              onActiveOnlyChanged: (value) =>
-                  setState(() => _activeOnly = value),
             ),
             const SizedBox(height: TunnSpace.md),
           ],
@@ -528,10 +518,7 @@ class _RoomPageState extends State<RoomPage> {
             _EmptyFilteredNodes(
               onClear: () {
                 _searchController.clear();
-                setState(() {
-                  _searchQuery = '';
-                  _activeOnly = false;
-                });
+                setState(() => _searchQuery = '');
               },
             )
           else ...[
@@ -791,7 +778,7 @@ class _RoomAppBarTitle extends StatelessWidget {
                   ),
                   const SizedBox(width: 2),
                   Icon(
-                    Icons.keyboard_arrow_down_rounded,
+                    Icons.chevron_right_rounded,
                     size: 18,
                     color: scheme.onSurfaceVariant,
                   ),
@@ -829,157 +816,74 @@ class _RoomAppBarTitle extends StatelessWidget {
   }
 }
 
-/// Slim search + `All | Active` filter bar shown when a room has > 5 nodes.
+/// Slim search bar shown when a room has > 5 nodes.
 class _RoomFleetControls extends StatelessWidget {
   const _RoomFleetControls({
     required this.searchController,
     required this.searchFocus,
-    required this.activeOnly,
     required this.onSearchChanged,
     required this.onClearSearch,
-    required this.onActiveOnlyChanged,
   });
 
   final TextEditingController searchController;
   final FocusNode searchFocus;
-  final bool activeOnly;
   final ValueChanged<String> onSearchChanged;
   final VoidCallback onClearSearch;
-  final ValueChanged<bool> onActiveOnlyChanged;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    return Row(
+    return SizedBox(
       key: const ValueKey('room-fleet-controls'),
-      children: [
-        Expanded(
-          child: SizedBox(
-            height: 38,
-            child: ListenableBuilder(
-              listenable: searchController,
-              builder: (context, _) => TextField(
-                key: const ValueKey('room-search-input'),
-                controller: searchController,
-                focusNode: searchFocus,
-                onChanged: onSearchChanged,
-                textInputAction: TextInputAction.search,
-                autocorrect: false,
-                style: theme.textTheme.bodyMedium?.copyWith(fontSize: 13.5),
-                decoration: InputDecoration(
-                  isDense: true,
-                  filled: true,
-                  fillColor: scheme.surfaceContainerHighest,
-                  hintText: 'Search nodes & agents',
-                  hintStyle: theme.textTheme.bodyMedium?.copyWith(
-                    fontSize: 13.5,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                  contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 9,
-                  ),
-                  prefixIcon: Icon(
-                    Icons.search_rounded,
-                    size: 18,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                  prefixIconConstraints: const BoxConstraints(minWidth: 34),
-                  suffixIcon: searchController.text.isEmpty
-                      ? null
-                      : IconButton(
-                          key: const ValueKey('room-search-clear'),
-                          tooltip: 'Clear search',
-                          icon: const Icon(Icons.close_rounded, size: 16),
-                          padding: EdgeInsets.zero,
-                          visualDensity: VisualDensity.compact,
-                          onPressed: onClearSearch,
-                        ),
-                  suffixIconConstraints: const BoxConstraints(minWidth: 32),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(TunnRadius.control),
-                    borderSide: BorderSide(color: scheme.outlineVariant),
-                  ),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(TunnRadius.control),
-                    borderSide: BorderSide(color: scheme.outlineVariant),
-                  ),
-                ),
-              ),
+      height: 38,
+      child: ListenableBuilder(
+        listenable: searchController,
+        builder: (context, _) => TextField(
+          key: const ValueKey('room-search-input'),
+          controller: searchController,
+          focusNode: searchFocus,
+          onChanged: onSearchChanged,
+          textInputAction: TextInputAction.search,
+          autocorrect: false,
+          style: theme.textTheme.bodyMedium?.copyWith(fontSize: 13.5),
+          decoration: InputDecoration(
+            isDense: true,
+            filled: true,
+            fillColor: scheme.surfaceContainerHighest,
+            hintText: 'Search nodes & agents',
+            hintStyle: theme.textTheme.bodyMedium?.copyWith(
+              fontSize: 13.5,
+              color: scheme.onSurfaceVariant,
             ),
-          ),
-        ),
-        const SizedBox(width: TunnSpace.sm),
-        Container(
-          height: 38,
-          padding: const EdgeInsets.all(2.5),
-          decoration: BoxDecoration(
-            color: scheme.surfaceContainerHighest,
-            borderRadius: BorderRadius.circular(TunnRadius.control),
-            border: Border.all(color: scheme.outlineVariant),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              _FilterPill(
-                key: const ValueKey('room-filter-all'),
-                label: 'All',
-                selected: !activeOnly,
-                onTap: () => onActiveOnlyChanged(false),
-              ),
-              _FilterPill(
-                key: const ValueKey('room-filter-active'),
-                label: 'Active',
-                selected: activeOnly,
-                onTap: () => onActiveOnlyChanged(true),
-              ),
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-class _FilterPill extends StatelessWidget {
-  const _FilterPill({
-    required this.label,
-    required this.selected,
-    required this.onTap,
-    super.key,
-  });
-
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    return Semantics(
-      button: true,
-      selected: selected,
-      child: Material(
-        color: selected
-            ? scheme.primary.withValues(alpha: 0.16)
-            : Colors.transparent,
-        borderRadius: BorderRadius.circular(7),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(7),
-          onTap: onTap,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            child: Text(
-              label,
-              maxLines: 1,
-              softWrap: false,
-              style: theme.textTheme.labelMedium?.copyWith(
-                fontSize: 12,
-                color: selected ? scheme.primary : scheme.onSurfaceVariant,
-                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-              ),
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 10,
+              vertical: 9,
+            ),
+            prefixIcon: Icon(
+              Icons.search_rounded,
+              size: 18,
+              color: scheme.onSurfaceVariant,
+            ),
+            prefixIconConstraints: const BoxConstraints(minWidth: 34),
+            suffixIcon: searchController.text.isEmpty
+                ? null
+                : IconButton(
+                    key: const ValueKey('room-search-clear'),
+                    tooltip: 'Clear search',
+                    icon: const Icon(Icons.close_rounded, size: 16),
+                    padding: EdgeInsets.zero,
+                    visualDensity: VisualDensity.compact,
+                    onPressed: onClearSearch,
+                  ),
+            suffixIconConstraints: const BoxConstraints(minWidth: 32),
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(TunnRadius.control),
+              borderSide: BorderSide(color: scheme.outlineVariant),
+            ),
+            enabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(TunnRadius.control),
+              borderSide: BorderSide(color: scheme.outlineVariant),
             ),
           ),
         ),
@@ -1015,7 +919,7 @@ class _EmptyFilteredNodes extends StatelessWidget {
             const SizedBox(height: TunnSpace.sm),
             TextButton(
               onPressed: onClear,
-              child: const Text('Clear filter'),
+              child: const Text('Clear search'),
             ),
           ],
         ),
