@@ -110,17 +110,29 @@ func TestSSHStopAcceptingClosesListenerKeepsLiveConn(t *testing.T) {
 	s := newSSHTestServer(t, Config{})
 	// Bind a non-ephemeral testport address so closing the listener in
 	// stopAccepting cannot race with another parallel :0 bind or Linux TCP
-	// ephemeral self-connect when dialing addr immediately afterward.
+	// ephemeral self-connect when dialing addr after Serve exits.
 	ln := testport.RetryBind(t, 8, func() (net.Listener, error) {
 		return net.Listen("tcp", testport.FreeTCPAddr(t))
 	})
 	serveLn := s.WrapSSHListener(ln)
-	go func() { _ = s.SSH.Serve(serveLn) }()
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = s.SSH.Serve(serveLn)
+	}()
 	addr := ln.Addr().String()
 
 	c1 := dialSSH(t, addr, signer)
 
 	s.stopAccepting()
+
+	// Wait for Serve's Accept loop to exit so the listener's poll.FD drops its
+	// final reference and syscall.Close completes before probing addr.
+	select {
+	case <-serveDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for SSH Serve loop to exit after stopAccepting")
+	}
 
 	// New TCP connections to the SSH listener must be refused now.
 	conn, err := net.DialTimeout("tcp", addr, time.Second)

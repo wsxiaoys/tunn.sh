@@ -6,13 +6,12 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
+	"io"
 	"net"
 	"net/netip"
 	"sync"
 	"testing"
 	"time"
-
-	"io"
 
 	"tunn.sh/internal/x/link"
 )
