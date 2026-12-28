@@ -3,6 +3,8 @@ package dial
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"net"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +14,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"github.com/quic-go/quic-go"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/stun"
@@ -201,7 +204,14 @@ func TestRaceSkipsWanWhenNotPunchable(t *testing.T) {
 func TestRaceUsesWanWindowWhenPunchable(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		r := &runner{cfg: Config{Target: "x", HeadStart: 30 * time.Millisecond, WanWindow: 300 * time.Millisecond}}
+		r := &runner{
+			cfg: Config{Target: "x", HeadStart: 30 * time.Millisecond, WanWindow: 300 * time.Millisecond},
+			tlsx: &tls.Config{},
+			dialFn: func(ctx context.Context, _ net.Addr, _ *tls.Config, _ *quic.Config) (*quic.Conn, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}
 		relayCh := make(chan struct{}, 1)
 		r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
 
@@ -276,7 +286,14 @@ func TestRaceKeepsHeadStartForLocalLan(t *testing.T) {
 		t.Run(host, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
-				r := &runner{cfg: Config{Target: "x", HeadStart: 300 * time.Millisecond}}
+				r := &runner{
+					cfg: Config{Target: "x", HeadStart: 300 * time.Millisecond},
+					tlsx: &tls.Config{},
+					dialFn: func(ctx context.Context, _ net.Addr, _ *tls.Config, _ *quic.Config) (*quic.Conn, error) {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					},
+				}
 				relayCh := make(chan struct{}, 1)
 				r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
 

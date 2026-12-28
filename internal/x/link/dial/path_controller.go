@@ -12,6 +12,12 @@ import (
 // liveness probes once the short window elapses.
 const probeDebounceWindow = 150 * time.Millisecond
 
+// DefaultRejectedPeerRelayCooldown bounds how long a peer/AMP relay rejected
+// for insufficient latency/quality margin (in-race or via ErrSwapRejected) is
+// excluded from subsequent upgrade probes so alternate relays and direct-wan
+// can be explored instead of starving on the same slow relay. Cleared on roam.
+const DefaultRejectedPeerRelayCooldown = 3 * time.Minute
+
 type roamSource string
 
 const (
@@ -87,6 +93,7 @@ type pathController struct {
 	degradedRTT        time.Duration
 	degradedLoss       bool
 	degradedPeerRelays map[string]time.Time
+	rejectedPeerRelays map[string]time.Time
 
 	// Hedged-fallback protection against short-lived direct ping-pong.
 	hedgeStreak    int
@@ -254,6 +261,7 @@ func (pc *pathController) onRoamEvent(ev roamEvent, cfg roamPolicyCfg) roamDecis
 		pc.degradedRTT = 0
 		pc.degradedLoss = false
 		pc.degradedPeerRelays = nil
+		pc.rejectedPeerRelays = nil
 		pc.tierChangedAt = time.Time{}
 		pc.migrateCooldown = tierCooldown{}
 		pc.upgradeFailStreak = 0
@@ -293,6 +301,13 @@ func (pc *pathController) onRoamEvent(ev roamEvent, cfg roamPolicyCfg) roamDecis
 	}
 	actionAlreadyDone := pc.lastPathActionValid && pc.lastPathActionEpoch == dec.epoch
 
+	// A host wake from sleep can leave the cached relay TCP pool socket
+	// half-open even when the interface fingerprint is unchanged (same Wi-Fi
+	// SSID/IP): retire the stale pool regardless of probe debounce order so
+	// ProbeNow's hedged dial never stalls on a dead pre-sleep TCP socket.
+	if ev.kind == link.NetChangeWake {
+		dec.retirePool = true
+	}
 	if pc.lastProbeAt.IsZero() || now.Sub(pc.lastProbeAt) >= probeDebounceWindow {
 		dec.probeNow = true
 		pc.lastProbeAt = now
@@ -432,7 +447,47 @@ func (pc *pathController) skippedPeerRelays(hold time.Duration, now time.Time) m
 			delete(pc.degradedPeerRelays, name)
 		}
 	}
+	for name, until := range pc.rejectedPeerRelays {
+		if now.Before(until) {
+			add(name)
+		} else {
+			delete(pc.rejectedPeerRelays, name)
+		}
+	}
 	return skip
+}
+
+// markPeerRelayRejected records relayName in the short-TTL rejection cooldown
+// ledger so subsequent probes pass it in RelayReq.Exclude / skipPeerRelays.
+func (pc *pathController) markPeerRelayRejected(name string, ttl time.Duration, now time.Time) {
+	name = normalizePeerRelayName(name)
+	if name == "" || ttl <= 0 {
+		return
+	}
+	pc.mu.Lock()
+	if pc.rejectedPeerRelays == nil {
+		pc.rejectedPeerRelays = make(map[string]time.Time)
+	}
+	pc.rejectedPeerRelays[name] = now.Add(ttl)
+	pc.mu.Unlock()
+}
+
+func (pc *pathController) isPeerRelayRejected(name string, now time.Time) bool {
+	name = normalizePeerRelayName(name)
+	if name == "" {
+		return false
+	}
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	until, ok := pc.rejectedPeerRelays[name]
+	if !ok {
+		return false
+	}
+	if !now.Before(until) {
+		delete(pc.rejectedPeerRelays, name)
+		return false
+	}
+	return true
 }
 
 func (pc *pathController) isPeerRelayDegraded(name string, hold time.Duration, now time.Time) bool {

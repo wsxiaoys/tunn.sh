@@ -303,11 +303,12 @@ func TestProbeOnNetworkChangeRespectsUpgradeBackoff(t *testing.T) {
 			probeCh := make(chan struct{}, 4)
 			netProbe := make(chan struct{})
 			r := newPeerRelayRunner(t, Config{
-				Target:          "x",
-				UpgradeDelay:    tc.upgradeDelay,
-				UpgradeWindow:   200 * time.Millisecond,
-				UpgradeCooldown: 30 * time.Second,
-				Probe:           netProbe,
+				Target:           "x",
+				DisablePeerRelay: true,
+				UpgradeDelay:     tc.upgradeDelay,
+				UpgradeWindow:    200 * time.Millisecond,
+				UpgradeCooldown:  30 * time.Second,
+				Probe:            netProbe,
 				startRelayFn: func(_ context.Context, ch chan<- *winner) {
 					ch <- &winner{kind: "relay", rw: nopDuplex{}}
 				},

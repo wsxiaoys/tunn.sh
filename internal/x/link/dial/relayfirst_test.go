@@ -153,8 +153,16 @@ func TestRelayFirstDisabledSequential(t *testing.T) {
 			Log:       io.Discard,
 			HeadStart: 20 * time.Millisecond, WanWindow: 300 * time.Millisecond,
 			RelayTransport: tr,
+			newSocket: func() (net.PacketConn, error) {
+				pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				if err != nil {
+					return nil, err
+				}
+				return newTrackingPacketConn(pc, true), nil
+			},
 			learnPeer: func(context.Context) (peer, error) {
 				return peer{resume: true, wan: true,
+					hostPub: testHostKey(t).Public().(ed25519.PublicKey),
 					cands: []link.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}, nil
 			},
 			startRelayFn: func(context.Context, chan<- *winner) { signaled <- time.Since(start) },

@@ -76,8 +76,33 @@ func launchHappyEyeballs(
 // both IPv6 and IPv4 addresses, IPv6 starts immediately and IPv4 waits up to
 // happyEyeballsDelay, canceling the stagger immediately if all IPv6 probes
 // finish early or ctx cancels. Single-family lists have zero stagger.
-func (r *runner) launchWANDirect(ctx context.Context, cands []link.Candidate, ch chan<- *winner, token string, tlsx *tls.Config, cnt *counter, run *raceRun) {
+func (r *runner) launchWANDirect(ctx context.Context, cands []link.Candidate, ch chan<- *winner, token string, tlsx *tls.Config, cnt *counter, run *raceRun, stages ...*stageTracker) {
+	v6, v4 := splitByIPFamily(cands)
+	mixed := len(v6) > 0 && len(v4) > 0
+	if mixed {
+		for _, st := range stages {
+			st.add()
+		}
+	}
+	var staggerDoneOnce sync.Once
+	finishStagger := func() {
+		if !mixed {
+			return
+		}
+		staggerDoneOnce.Do(func() {
+			for _, st := range stages {
+				st.finish()
+			}
+		})
+	}
+	v4Launched := 0
 	launchHappyEyeballs(ctx, cands, cnt, func(c link.Candidate, done func()) {
+		if done == nil && mixed {
+			v4Launched++
+			if v4Launched == len(v4) {
+				defer finishStagger()
+			}
+		}
 		if done == nil && run.chosen.Load() != nil {
 			return
 		}
@@ -86,26 +111,46 @@ func (r *runner) launchWANDirect(ctx context.Context, cands []link.Candidate, ch
 		if cnt != nil {
 			cnt.launch()
 		}
+		for _, st := range stages {
+			st.add()
+		}
 		go func() {
 			if done != nil {
 				defer done()
 			}
+			for _, st := range stages {
+				defer st.finish()
+			}
 			r.probeQUIC(actx, a, c, "direct-wan", ch, token, tlsx, false, cnt, run)
 		}()
-	}, nil)
+	}, func(_ []link.Candidate) {
+		finishStagger()
+	})
 }
 
 // launchProbeOpts is launchProbe with an explicit per-candidate dial timeout and
 // 0-RTT policy. A peer-relay host candidate uses lanDialTimeout (a same-LAN R
 // answers in milliseconds); a peer-relay leg may use allow0RTT so a cached
 // session ticket resumes.
-func (r *runner) launchProbeOpts(ctx context.Context, c link.Candidate, kind string, ch chan<- *winner, token string, tlsx *tls.Config, timeout time.Duration, allow0RTT bool, cnt *counter, run *raceRun) {
+func (r *runner) launchProbeOpts(ctx context.Context, c link.Candidate, kind string, ch chan<- *winner, token string, tlsx *tls.Config, timeout time.Duration, allow0RTT bool, cnt *counter, run *raceRun, stages ...*stageTracker) {
 	actx, acancel := context.WithTimeout(ctx, timeout)
 	a := run.register(acancel)
 	if cnt != nil {
 		cnt.launch()
 	}
-	go r.probeQUIC(actx, a, c, kind, ch, token, tlsx, allow0RTT, cnt, run)
+	for _, st := range stages {
+		st.add()
+	}
+	go func() {
+		for _, st := range stages {
+			defer st.finish()
+		}
+		r.probeQUIC(actx, a, c, kind, ch, token, tlsx, allow0RTT, cnt, run)
+	}()
+}
+
+func (r *runner) launchProbeStages(ctx context.Context, c link.Candidate, kind string, ch chan<- *winner, token string, tlsx *tls.Config, cnt *counter, run *raceRun, stages ...*stageTracker) {
+	r.launchProbeOpts(ctx, c, kind, ch, token, tlsx, candidateDialTimeout, false, cnt, run, stages...)
 }
 
 // dialQUIC opens a QUIC connection to one candidate, using the runner's
@@ -162,7 +207,7 @@ func (r *runner) probeQUIC(ctx context.Context, a *attempt, c link.Candidate, ki
 // blocked in the preface. Callers own the returned winner and must close it on a
 // loss.
 func (r *runner) dialWinner(ctx context.Context, c link.Candidate, kind, token string, tlsx *tls.Config, onConn func(*quic.Conn), allow0RTT bool) (*winner, error) {
-	if r.quicTransport() == nil || tlsx == nil {
+	if (r.quicTransport() == nil && r.dialFn == nil) || tlsx == nil {
 		return nil, errors.New("no transport")
 	}
 	addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port)))
@@ -180,6 +225,17 @@ func (r *runner) dialWinner(ctx context.Context, c link.Candidate, kind, token s
 	}
 	if onConn != nil {
 		onConn(qconn)
+	}
+	// When dialing with a ticket-only SNI (off-relay fallback), listener/quic.go
+	// only admits connections that resumed a cached TLS session (DidResume). If
+	// the node rotated its ticket key or did not resume, close immediately so a
+	// doomed connection cannot false-win a race before CONNECTION_CLOSE arrives.
+	if _, isTicket := link.ParseDirectTicketSNI(tlsx.ServerName); isTicket {
+		tlsState := qconn.ConnectionState().TLS
+		if tlsState.HandshakeComplete && !tlsState.DidResume {
+			_ = qconn.CloseWithError(0, "")
+			return nil, errWarmNoResume
+		}
 	}
 	// Rung 3: the node already authenticated the token during the TLS
 	// handshake, so there is no preface to write. Open the stream (local,

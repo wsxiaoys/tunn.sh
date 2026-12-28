@@ -62,7 +62,8 @@ func runRoamMatrixCase(t *testing.T, tier pathTier, scenario roamScenario, order
 	cl, _ := loopbackResumeClient(t)
 
 	r := newPeerRelayRunner(t, Config{
-		Target:          "x",
+		Target:           "x",
+		DisablePeerRelay: tier == pathRelay,
 		HeadStart:       10 * time.Millisecond,
 		PeerRelayWindow: 30 * time.Millisecond,
 		UpgradeDelay:    10 * time.Millisecond,
@@ -334,7 +335,7 @@ func TestRoamEpochMatrix(t *testing.T) {
 			scenario: scenarioSameNetworkWake,
 			want: roamMatrixCounts{
 				migrateCalls:       0,
-				stalePoolRetires:   0,
+				stalePoolRetires:   1,
 				hedgeHoldCleared:   false,
 				degradeHoldCleared: true,
 				freshSockets:       0,
@@ -370,7 +371,7 @@ func TestRoamEpochMatrix(t *testing.T) {
 			scenario: scenarioSameNetworkWake,
 			want: roamMatrixCounts{
 				migrateCalls:       0,
-				stalePoolRetires:   0,
+				stalePoolRetires:   1,
 				hedgeHoldCleared:   false,
 				degradeHoldCleared: false,
 				freshSockets:       0,
@@ -406,7 +407,7 @@ func TestRoamEpochMatrix(t *testing.T) {
 			scenario: scenarioSameNetworkWake,
 			want: roamMatrixCounts{
 				migrateCalls:       0,
-				stalePoolRetires:   0,
+				stalePoolRetires:   1,
 				hedgeHoldCleared:   false,
 				degradeHoldCleared: false,
 				freshSockets:       0,

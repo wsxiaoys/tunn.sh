@@ -182,6 +182,10 @@ func (r *runner) startUpgrade(ctx context.Context, cl *resume.Client) {
 	r.startUpgradeWithCarry(ctx, cl, nil)
 }
 
+func (r *runner) rejectedPeerRelayCooldown() time.Duration {
+	return DefaultRejectedPeerRelayCooldown
+}
+
 func (r *runner) startUpgradeWithCarry(ctx context.Context, cl *resume.Client, carry <-chan *winner) <-chan struct{} {
 	done := make(chan struct{})
 	if r.cfg.DisableUpgrade {
@@ -190,7 +194,7 @@ func (r *runner) startUpgradeWithCarry(ctx context.Context, cl *resume.Client, c
 				defer close(done)
 				for dw := range carry {
 					if dw != nil {
-						_ = dw.rw.Close()
+						dw.close()
 					}
 				}
 			}()
@@ -199,12 +203,13 @@ func (r *runner) startUpgradeWithCarry(ctx context.Context, cl *resume.Client, c
 		close(done)
 		return done
 	}
+	startedAt := r.clockNow()
 	go func() {
 		defer close(done)
 		if carry != nil {
 			r.carryoverSwap(ctx, cl, carry)
 		}
-		r.upgradeLoop(ctx, cl)
+		r.upgradeLoopFrom(ctx, cl, startedAt)
 	}()
 	return done
 }
@@ -223,24 +228,38 @@ func (r *runner) carryoverSwap(ctx context.Context, cl *resume.Client, carry <-c
 	}
 	aborted := func() bool {
 		return r.pathCtrl.currentRoamEpoch() != startEpoch ||
-			r.currentTier() == pathDirect ||
-			r.directHoldRemaining(r.upgradeCooldown()) > 0
+			r.currentTier() == pathDirect
+	}
+	abortedFor := func(tier pathTier) bool {
+		if aborted() {
+			return true
+		}
+		if tier == pathDirect && r.directHoldRemaining(r.upgradeCooldown()) > 0 {
+			return true
+		}
+		if tier == pathPeerRelay && r.currentTier() != pathRelay {
+			return true
+		}
+		return false
 	}
 	closeWinner := func(dw *winner) {
-		if dw != nil && dw.rw != nil {
-			_ = dw.rw.Close()
+		if dw != nil {
+			dw.close()
 		}
 	}
-	drainCarry := func() {
+	drainCarry := func(ch <-chan *winner) {
+		if ch == nil {
+			return
+		}
 		go func() {
-			for dw := range carry {
+			for dw := range ch {
 				closeWinner(dw)
 			}
 		}()
 	}
 
 	if aborted() {
-		drainCarry()
+		drainCarry(carry)
 		return
 	}
 
@@ -250,143 +269,219 @@ func (r *runner) carryoverSwap(ctx context.Context, cl *resume.Client, carry <-c
 	case <-cl.Ready():
 	case <-r.upgradeKick:
 		r.kickUpgrade()
-		drainCarry()
+		drainCarry(carry)
 		return
 	case <-ctx.Done():
-		drainCarry()
+		drainCarry(carry)
 		return
 	}
 	if aborted() {
-		drainCarry()
+		drainCarry(carry)
 		return
 	}
 	// Let initial SSH key exchange and auth finish uninterrupted on the relay
-	// before swapping in the already-connected direct-wan transport. Capture
-	// the ready deadline once so a direct-wan winner that arrived early waits
-	// out the remaining window rather than freezing mid-SSH-auth.
+	// before swapping in an already-connected direct-wan or peer-relay
+	// transport. While waiting for swapAt, continue listening on carry so a
+	// direct-wan winner always supersedes an earlier peer-relay winner.
 	swapAt := r.clockNow().Add(r.carryoverSwapDelay())
+	var (
+		pendingDirect *winner
+		pendingPR     *winner
+		swapTimerC    <-chan time.Time
+		stopSwapTimer func() bool
+		carryCh       = carry
+	)
+	stopTimer := func() {
+		if stopSwapTimer != nil {
+			stopSwapTimer()
+			stopSwapTimer = nil
+		}
+		swapTimerC = nil
+	}
+	cleanupPending := func() {
+		stopTimer()
+		closeWinner(pendingDirect)
+		pendingDirect = nil
+		closeWinner(pendingPR)
+		pendingPR = nil
+	}
+	defer cleanupPending()
+
+	armSwapTimer := func() {
+		if swapTimerC != nil {
+			return
+		}
+		wait := swapAt.Sub(r.clockNow())
+		if wait <= 0 {
+			ch := make(chan time.Time, 1)
+			ch <- r.clockNow()
+			swapTimerC = ch
+			stopSwapTimer = func() bool { return true }
+			return
+		}
+		swapTimerC, stopSwapTimer = r.clockTimer(wait)
+	}
+
+	trySwap := func(dw *winner) (swapped bool, stopLoop bool) {
+		if dw == nil {
+			return false, false
+		}
+		candTier := tierForKind(dw.kind)
+		if abortedFor(candTier) {
+			closeWinner(dw)
+			return false, aborted()
+		}
+		// Compare against any live RTT sample already observed on the relay
+		// without issuing an extra blocking SampleRTT round-trip during
+		// startup; when !haveCur, shouldSwitch prefers the higher tier.
+		curRTT, haveCur := cl.LastRTT()
+		if !haveCur {
+			curRTT = 0
+		}
+		if !r.pathCtrl.canCarryoverTo(pathSnapshot{
+			Tier:    candTier,
+			Kind:    dw.kind,
+			RTT:     dw.rtt,
+			LossDeg: dw.isHandshakeLossy(),
+		}, curRTT) {
+			if candTier == pathPeerRelay && dw.relayName != "" {
+				r.pathCtrl.markPeerRelayRejected(dw.relayName, r.rejectedPeerRelayCooldown(), r.clockNow())
+			}
+			r.dbg("carryover: rejected %s (cand=%s vs current=%s loss=%d)", dw.kind, dw.rtt, curRTT, dw.handshakeLost)
+			closeWinner(dw)
+			return false, false
+		}
+		swapCtx, swapCancel := context.WithCancel(ctx)
+		var (
+			watchDone chan struct{}
+			kicked    bool
+		)
+		if r.upgradeKick != nil {
+			watchDone = make(chan struct{})
+			go func() {
+				defer close(watchDone)
+				select {
+				case <-r.upgradeKick:
+					kicked = true
+					r.kickUpgrade()
+					swapCancel()
+				case <-swapCtx.Done():
+				}
+			}()
+		}
+		candRTT, swapErr := r.swapCandidate(swapCtx, cl, dw, swapCandidateOpts{
+			checkLoss: true,
+			stale:     func() bool { return abortedFor(candTier) },
+			accept: func(reattachRTT time.Duration, loss swapLossInfo) bool {
+				liveRTT, haveLive := cl.LastRTT()
+				if !haveLive {
+					liveRTT = curRTT
+				}
+				if r.onCarryoverAccept != nil {
+					r.onCarryoverAccept(reattachRTT, liveRTT, loss.hasLoss, loss.packetsLost, loss.lostBefore)
+				}
+				return r.pathCtrl.canCarryoverTo(pathSnapshot{
+					Tier:    candTier,
+					Kind:    dw.kind,
+					RTT:     reattachRTT,
+					LossDeg: loss.hasLoss,
+				}, liveRTT)
+			},
+		})
+		swapCancel()
+		if watchDone != nil {
+			<-watchDone
+		}
+		if swapErr != nil {
+			if !errors.Is(swapErr, errSwapStale) {
+				if errors.Is(swapErr, resume.ErrSwapRejected) {
+					if candTier == pathPeerRelay && dw.relayName != "" {
+						r.pathCtrl.markPeerRelayRejected(dw.relayName, r.rejectedPeerRelayCooldown(), r.clockNow())
+					}
+					r.dbg("carryover: rejected %s (cand=%s vs current=%s)", dw.kind, candRTT, curRTT)
+				} else {
+					r.dbg("carryover: swap to %s failed: %v", dw.kind, swapErr)
+				}
+			}
+			return false, kicked || aborted()
+		}
+		r.dbg("resume: upgraded to %s (carryover)", dw.kind)
+		return true, candTier == pathDirect
+	}
+
 	for {
 		if aborted() {
-			drainCarry()
+			drainCarry(carryCh)
+			return
+		}
+		if carryCh == nil && pendingDirect == nil && pendingPR == nil {
 			return
 		}
 		select {
 		case <-ctx.Done():
-			drainCarry()
+			drainCarry(carryCh)
 			return
 		case <-r.upgradeKick:
 			r.kickUpgrade()
-			drainCarry()
+			drainCarry(carryCh)
 			return
-		case dw, ok := <-carry:
+		case dw, ok := <-carryCh:
 			if !ok {
-				return
+				carryCh = nil
+				if pendingDirect == nil && pendingPR == nil {
+					return
+				}
+				continue
 			}
 			if dw == nil {
 				continue
 			}
-			if aborted() {
-				closeWinner(dw)
-				drainCarry()
-				return
-			}
-			if wait := swapAt.Sub(r.clockNow()); wait > 0 {
-				timerC, stop := r.clockTimer(wait)
-				select {
-				case <-timerC:
-					stop()
-				case <-r.upgradeKick:
-					stop()
-					r.kickUpgrade()
-					closeWinner(dw)
-					drainCarry()
-					return
-				case <-ctx.Done():
-					stop()
-					closeWinner(dw)
-					drainCarry()
-					return
-				}
-			}
-			if aborted() {
-				closeWinner(dw)
-				drainCarry()
-				return
-			}
-			// Compare against any live RTT sample already observed on the relay
-			// without issuing an extra blocking SampleRTT round-trip during
-			// startup; when !haveCur, shouldSwitch prefers the direct path.
-			curRTT, haveCur := cl.LastRTT()
-			if !haveCur {
-				curRTT = 0
-			}
-			if !r.pathCtrl.canCarryoverTo(pathSnapshot{
-				Tier:    tierForKind(dw.kind),
-				Kind:    dw.kind,
-				RTT:     dw.rtt,
-				LossDeg: dw.handshakeLost > 0,
-			}, curRTT) {
-				r.dbg("carryover: rejected %s (cand=%s vs current=%s loss=%d)", dw.kind, dw.rtt, curRTT, dw.handshakeLost)
+			candTier := tierForKind(dw.kind)
+			if abortedFor(candTier) {
 				closeWinner(dw)
 				continue
 			}
-			swapCtx, swapCancel := context.WithCancel(ctx)
-			var (
-				watchDone chan struct{}
-				kicked    bool
-			)
-			if r.upgradeKick != nil {
-				watchDone = make(chan struct{})
-				go func() {
-					defer close(watchDone)
-					select {
-					case <-r.upgradeKick:
-						kicked = true
-						r.kickUpgrade()
-						swapCancel()
-					case <-swapCtx.Done():
-					}
-				}()
-			}
-			candRTT, swapErr := r.swapCandidate(swapCtx, cl, dw, swapCandidateOpts{
-				checkLoss: true,
-				stale:     aborted,
-				accept: func(reattachRTT time.Duration, loss swapLossInfo) bool {
-					liveRTT, haveLive := cl.LastRTT()
-					if !haveLive {
-						liveRTT = curRTT
-					}
-					if r.onCarryoverAccept != nil {
-						r.onCarryoverAccept(reattachRTT, liveRTT, loss.hasLoss, loss.packetsLost, loss.lostBefore)
-					}
-					return r.pathCtrl.canCarryoverTo(pathSnapshot{
-						Tier:    tierForKind(dw.kind),
-						Kind:    dw.kind,
-						RTT:     reattachRTT,
-						LossDeg: loss.hasLoss,
-					}, liveRTT)
-				},
-			})
-			swapCancel()
-			if watchDone != nil {
-				<-watchDone
-			}
-			if swapErr != nil {
-				if !errors.Is(swapErr, errSwapStale) {
-					if errors.Is(swapErr, resume.ErrSwapRejected) {
-						r.dbg("carryover: rejected %s (cand=%s vs current=%s)", dw.kind, candRTT, curRTT)
-					} else {
-						r.dbg("carryover: swap to %s failed: %v", dw.kind, swapErr)
-					}
+			if candTier == pathDirect {
+				closeWinner(pendingDirect)
+				pendingDirect = dw
+				closeWinner(pendingPR)
+				pendingPR = nil
+				armSwapTimer()
+			} else if candTier == pathPeerRelay {
+				if pendingDirect != nil || r.currentTier() != pathRelay {
+					closeWinner(dw)
+					continue
 				}
-				if kicked || aborted() {
-					drainCarry()
+				closeWinner(pendingPR)
+				pendingPR = dw
+				armSwapTimer()
+			} else {
+				closeWinner(dw)
+			}
+		case <-swapTimerC:
+			stopTimer()
+			if pendingDirect != nil {
+				cand := pendingDirect
+				pendingDirect = nil
+				swapped, stopLoop := trySwap(cand)
+				if swapped || stopLoop {
+					drainCarry(carryCh)
 					return
+				}
+				if pendingPR != nil {
+					armSwapTimer()
 				}
 				continue
 			}
-			r.dbg("resume: upgraded to direct-wan (carryover)")
-			return
+			if pendingPR != nil {
+				cand := pendingPR
+				pendingPR = nil
+				_, stopLoop := trySwap(cand)
+				if stopLoop {
+					drainCarry(carryCh)
+					return
+				}
+			}
 		}
 	}
 }
@@ -398,9 +493,20 @@ func (r *runner) carryoverSwap(ctx context.Context, cl *resume.Client, carry <-c
 // (redial, via kickUpgrade) wakes it at once so the probe re-arms without
 // waiting out a stale backoff.
 func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
+	r.upgradeLoopFrom(ctx, cl, time.Time{})
+}
+
+func (r *runner) upgradeLoopFrom(ctx context.Context, cl *resume.Client, startedAt time.Time) {
 	delay := r.upgradeDelay()
 	if r.currentTier() == pathDirect && delay > DefaultUpgradeDelay {
 		delay = DefaultUpgradeDelay
+	}
+	if !startedAt.IsZero() && r.currentTier() != pathDirect {
+		// Subtract elapsed session uptime (e.g. carryoverTimeout) so carryover
+		// and DefaultUpgradeDelay never stack serially on central relay.
+		if elapsed := r.clockNow().Sub(startedAt); elapsed > 0 {
+			delay = max(0, delay-elapsed)
+		}
 	}
 	degradeBackoff := 0
 	directPRBackoff := 0
@@ -613,13 +719,18 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			nextUpgradeAt = time.Time{}
 			nextHealthAt = time.Time{}
 		}
-		if rem := r.directHoldRemaining(r.upgradeCooldown()); rem > 0 {
-			delay = scheduleNonDirect(rem)
+		directHoldRem := r.directHoldRemaining(r.upgradeCooldown())
+		// directHoldRemaining suppresses only pathDirect upgrades: when riding
+		// pathRelay with peer-relay enabled, still allow upgrading to
+		// pathPeerRelay/AMP instead of stalling on central relay for the hold.
+		peerRelayOnlyDuringHold := directHoldRem > 0
+		if peerRelayOnlyDuringHold && (r.cfg.DisablePeerRelay || tier != pathRelay) {
+			delay = scheduleNonDirect(directHoldRem)
 			continue
 		}
 		// Sample the live path's RTT before racing so slow direct/direct-wan
-		// probes that fail shouldSwitch can be discarded in-race without
-		// canceling an in-flight peer-relay attempt.
+		// and slow peer-relay probes that fail shouldSwitch can be discarded
+		// in-race without canceling faster in-flight candidates.
 		curRTT, haveCur := cl.LastRTT()
 		if !haveCur {
 			sctx, cancel := context.WithTimeout(ctx, r.upgradeWindow())
@@ -641,18 +752,37 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			}
 		}
 		acceptDirect := func(w *winner) bool {
+			candTier := tierForKind(w.kind)
+			if peerRelayOnlyDuringHold && candTier == pathDirect {
+				return false
+			}
+			if tier == pathPeerRelay && candTier == pathPeerRelay &&
+				r.pathCtrl.isPeerRelayRoamStale() &&
+				normalizePeerRelayName(w.relayName) != "" &&
+				normalizePeerRelayName(w.relayName) == r.pathCtrl.activePeerRelayName() {
+				return !w.isHandshakeLossy() && (w.rtt <= 0 || w.rtt < DirectDegradeHardRTT)
+			}
 			return r.pathCtrl.canSwitchTo(pathSnapshot{
-				Tier:    tierForKind(w.kind),
+				Tier:    candTier,
 				Kind:    w.kind,
 				RTT:     w.rtt,
-				LossDeg: w.handshakeLost > 0,
+				LossDeg: w.isHandshakeLossy(),
 			}, curRTT, haveCur, r.minDwell(), r.clockNow())
 		}
-		// On the relay, race direct + peer-relay; on a peer relay, race direct
-		// + peer-relay too — a laterally faster peer relay can take over,
-		// gated by the unified hysteresis comparator.
+		// On the relay, race direct + peer-relay (or peer-relay-only while
+		// directHoldRemaining is active); on a peer relay, race direct +
+		// peer-relay too — a laterally faster peer relay can take over, gated
+		// by the unified hysteresis comparator.
 		roamEpoch := r.pathCtrl.currentRoamEpoch()
-		w, err := r.probeUpgradeOpts(ctx, tier == pathRelay || tier == pathPeerRelay, acceptDirect)
+		var (
+			w   *winner
+			err error
+		)
+		if peerRelayOnlyDuringHold {
+			w, err = r.probePeerRelayUpgradeOpts(ctx, acceptDirect)
+		} else {
+			w, err = r.probeUpgradeOpts(ctx, tier == pathRelay || tier == pathPeerRelay, acceptDirect)
+		}
 		if !cl.Connected() {
 			if w != nil && w.rw != nil {
 				_ = w.rw.Close()
@@ -666,6 +796,11 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 		}
 		if err != nil || w == nil {
 			d := r.pathCtrl.recordUpgradeResult(r.upgradeBackoff)
+			if peerRelayOnlyDuringHold {
+				if rem := r.directHoldRemaining(r.upgradeCooldown()); rem > 0 && rem < d {
+					d = rem
+				}
+			}
 			if !errors.Is(err, context.Canceled) {
 				r.dbg("upgrade: no faster path (%s), backoff %s", upgradeNoWinnerReason(err), d)
 			}
@@ -696,7 +831,7 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 				Tier:    candTier,
 				Kind:    w.kind,
 				RTT:     w.rtt,
-				LossDeg: w.handshakeLost > 0,
+				LossDeg: w.isHandshakeLossy(),
 			}, curRTT, ok, r.minDwell(), r.clockNow()) {
 				r.dbg("upgrade: rejected %s (cand=%s vs current=%s)", w.kind, w.rtt, curRTT)
 				_ = w.rw.Close()
@@ -732,12 +867,21 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 				delay = scheduleNonDirect(r.upgradeCooldown())
 				continue
 			}
+			if candTier == pathPeerRelay && w.relayName != "" {
+				r.pathCtrl.markPeerRelayRejected(w.relayName, r.rejectedPeerRelayCooldown(), r.clockNow())
+			}
 			if isDeg && candTier == pathDirect {
 				r.dbg("upgrade: rejected %s recovery (cand=%s vs current=%s)", w.kind, candRTT, curRTT)
 			} else {
 				r.dbg("upgrade: rejected %s (cand=%s vs current=%s)", w.kind, candRTT, curRTT)
 			}
-			delay = scheduleNonDirect(r.pathCtrl.recordUpgradeResult(r.upgradeBackoff))
+			d := r.pathCtrl.recordUpgradeResult(r.upgradeBackoff)
+			if peerRelayOnlyDuringHold {
+				if rem := r.directHoldRemaining(r.upgradeCooldown()); rem > 0 && rem < d {
+					d = rem
+				}
+			}
+			delay = scheduleNonDirect(d)
 			continue
 		}
 		if swapErr != nil {
@@ -833,8 +977,6 @@ func (r *runner) newProbeRunner() *runner {
 		transport:       r.transport,
 		port:            r.port,
 		resumeMode:      r.resumeMode,
-		srflx:           r.srflx,
-		srflx6:          r.srflx6,
 		dialFn:          r.dialFn,
 		now:             r.now,
 		newTimer:        r.newTimer,
@@ -912,7 +1054,7 @@ func (r *runner) swapCandidate(ctx context.Context, cl *resume.Client, w *winner
 			packetsLost = qconn.ConnectionStats().PacketsLost
 		}
 		loss := swapLossInfo{
-			hasLoss:     w.handshakeLost > 0 || (opts.checkLoss && qconn != nil && packetsLost > lostBefore),
+			hasLoss:     w.isHandshakeLossy() || (opts.checkLoss && qconn != nil && packetsLost > lostBefore),
 			packetsLost: packetsLost,
 			lostBefore:  lostBefore,
 		}
@@ -990,12 +1132,14 @@ func (r *runner) runIsolatedProbe(ctx context.Context, opts isolatedProbeOpts) (
 		if lastPeerOK == nil {
 			lastPeerOK = func(lp peer) bool { return len(lp.cands) > 0 }
 		}
+		usedCachedPeer := false
 		if opts.allowCachedPeerWithoutTransport && r.cfg.learnPeer == nil && r.transport == nil {
 			if !lastPeerOK(r.lastPeer) {
 				pr.shutdownUDP()
 				return nil, nil
 			}
 			p = r.lastPeer
+			usedCachedPeer = true
 		} else {
 			lctx, lcancel := context.WithTimeout(pctx, r.upgradeWindow())
 			var err error
@@ -1015,6 +1159,7 @@ func (r *runner) runIsolatedProbe(ctx context.Context, opts isolatedProbeOpts) (
 					return nil, err
 				}
 				p = r.lastPeer
+				usedCachedPeer = true
 			} else {
 				r.lastPeer = p
 			}
@@ -1024,12 +1169,23 @@ func (r *runner) runIsolatedProbe(ctx context.Context, opts isolatedProbeOpts) (
 			return nil, nil
 		}
 		if p.hostPub != nil {
-			// Deliberately the cache-free config (not runner.directTLS): the probe
-			// needs a true 1-RTT handshake time in winner.rtt for acceptUpgrade to
-			// compare against the live session's PING/PONG sample, and a 0-RTT dial
-			// returns before that is measurable. The extra RTT costs a background
-			// probe nothing, and the resumed session keeps its 0-RTT fast path.
-			pr.tlsx = pinTLSDirect(p.hostPub, pr.token, pr.directFlags())
+			if usedCachedPeer {
+				// No relay-registered punch token was issued for pr.token: use
+				// cached TLS session-ticket SNI (works across LAN, WANDirect,
+				// and srflx with allow0RTT=false -> true 1-RTT measurement)
+				// and/or room LANAuthToken instead of an unregistered random token.
+				pr.configureCachedPeerTLS(p)
+			} else {
+				if p.token != "" {
+					pr.token = p.token
+				}
+				// Deliberately the cache-free config (not runner.directTLS): the probe
+				// needs a true 1-RTT handshake time in winner.rtt for acceptUpgrade to
+				// compare against the live session's PING/PONG sample, and a 0-RTT dial
+				// returns before that is measurable. The extra RTT costs a background
+				// probe nothing, and the resumed session keeps its 0-RTT fast path.
+				pr.tlsx = pinTLSDirect(p.hostPub, pr.token, pr.directFlags())
+			}
 		}
 	}
 
@@ -1064,6 +1220,32 @@ func (r *runner) probeUpgradeOpts(ctx context.Context, allowPeerRelay bool, acce
 				allowPeerRelay: allowPeerRelay,
 				eagerPeerRelay: r.currentTier() == pathRelay,
 				acceptDirect:   acceptDirect,
+				onPeerRelayRejected: func(name string) {
+					r.pathCtrl.markPeerRelayRejected(name, r.rejectedPeerRelayCooldown(), r.clockNow())
+				},
+				skipPeerRelays: r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow()),
+			}
+		},
+	})
+}
+
+// probePeerRelayUpgradeOpts probes peer-relay/AMP upgrades while direct
+// upgrades are suppressed by directHoldRemaining (skipping STUN and PunchReq).
+func (r *runner) probePeerRelayUpgradeOpts(ctx context.Context, acceptDirect func(*winner) bool) (*winner, error) {
+	return r.runIsolatedProbe(ctx, isolatedProbeOpts{
+		stillValid:    func() bool { return r.currentTier() == pathRelay },
+		logUDPBindErr: "upgrade: probe UDP bind failed (%v)",
+		skipLearn:     true,
+		buildRaceOpts: func() raceOpts {
+			return raceOpts{
+				allowRelay:     false,
+				allowPeerRelay: true,
+				eagerPeerRelay: true,
+				peerRelayOnly:  true,
+				acceptDirect:   acceptDirect,
+				onPeerRelayRejected: func(name string) {
+					r.pathCtrl.markPeerRelayRejected(name, r.rejectedPeerRelayCooldown(), r.clockNow())
+				},
 				skipPeerRelays: r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow()),
 			}
 		},
@@ -1133,17 +1315,25 @@ func (r *runner) steadyDirectLossRate() float64 {
 }
 
 func (r *runner) probePeerRelayOnly(ctx context.Context) (*winner, error) {
+	return r.probePeerRelayOnlyOpts(ctx, nil)
+}
+
+func (r *runner) probePeerRelayOnlyOpts(ctx context.Context, acceptDirect func(*winner) bool) (*winner, error) {
 	return r.runIsolatedProbe(ctx, isolatedProbeOpts{
 		stillValid: func() bool {
 			return r.currentTier() == pathDirect && r.currentRouteKind() == "direct-wan"
 		},
-		lastPeerValid: func(p peer) bool { return p.hostPub != nil },
+		skipLearn: true,
 		buildRaceOpts: func() raceOpts {
 			return raceOpts{
 				allowRelay:     false,
 				allowPeerRelay: true,
 				eagerPeerRelay: true,
 				peerRelayOnly:  true,
+				acceptDirect:   acceptDirect,
+				onPeerRelayRejected: func(name string) {
+					r.pathCtrl.markPeerRelayRejected(name, r.rejectedPeerRelayCooldown(), r.clockNow())
+				},
 				skipPeerRelays: r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow()),
 			}
 		},
@@ -1152,11 +1342,24 @@ func (r *runner) probePeerRelayOnly(ctx context.Context) (*winner, error) {
 
 func (r *runner) probeDirectHighRTTPeerRelay(ctx context.Context, cl *resume.Client, liveRTT time.Duration, liveLoss float64) bool {
 	roamEpoch := r.pathCtrl.currentRoamEpoch()
-	w, err := r.probePeerRelayOnly(ctx)
+	acceptPR := func(w *winner) bool {
+		curRTT := liveRTT
+		if latest, ok := cl.LastRTT(); ok && latest > 0 {
+			curRTT = latest
+		}
+		curLoss := r.steadyDirectLossRate()
+		return r.pathCtrl.canSwitchToWithLoss(pathSnapshot{
+			Tier:    pathPeerRelay,
+			Kind:    w.kind,
+			RTT:     w.rtt,
+			LossDeg: w.isHandshakeLossy(),
+		}, curRTT, true, curLoss, r.minDwell(), r.clockNow())
+	}
+	w, err := r.probePeerRelayOnlyOpts(ctx, acceptPR)
 	if err != nil || w == nil {
 		return false
 	}
-	if w.kind != "peer-relay" || w.handshakeLost > 0 || !cl.Connected() || r.currentTier() != pathDirect || r.currentRouteKind() != "direct-wan" {
+	if w.kind != "peer-relay" || w.isHandshakeLossy() || !cl.Connected() || r.currentTier() != pathDirect || r.currentRouteKind() != "direct-wan" {
 		w.close()
 		return false
 	}
@@ -1180,6 +1383,9 @@ func (r *runner) probeDirectHighRTTPeerRelay(ctx context.Context, cl *resume.Cli
 	if swapErr != nil {
 		if !errors.Is(swapErr, errSwapStale) {
 			if errors.Is(swapErr, resume.ErrSwapRejected) {
+				if r.pathCtrl.currentRoamEpoch() == roamEpoch && w.relayName != "" {
+					r.pathCtrl.markPeerRelayRejected(w.relayName, r.rejectedPeerRelayCooldown(), r.clockNow())
+				}
 				r.dbg("direct high-RTT probe: rejected %s (cand=%s vs current=%s loss=%.2f)", w.kind, candRTT, liveRTT, liveLoss)
 			} else {
 				r.dbg("direct high-RTT probe: swap to %s failed: %v", w.kind, swapErr)

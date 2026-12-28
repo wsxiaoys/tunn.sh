@@ -2,11 +2,13 @@ package dial
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net"
 	"time"
 
 	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/link/internal/mdns"
 	"tunn.sh/internal/x/link/internal/resume"
 )
 
@@ -154,6 +156,7 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 	}
 
 	p, err := r.learn(dctx)
+	usedCachedPeer := false
 	if err != nil {
 		if dctx.Err() != nil {
 			return nil, dctx.Err()
@@ -171,14 +174,19 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 		}
 		r.dbg("resume: punch failed (%v); retrying known candidates", err)
 		p = r.lastPeer
+		usedCachedPeer = true
 	} else {
 		r.lastPeer = p
 	}
-	if p.token != "" {
-		r.token = p.token
-	}
-	if p.hostPub != nil {
-		r.tlsx = r.directTLS(p.hostPub, r.token, r.directFlags())
+	if usedCachedPeer {
+		r.configureCachedPeerTLS(p)
+	} else {
+		if p.token != "" {
+			r.token = p.token
+		}
+		if p.hostPub != nil {
+			r.tlsx = r.directTLS(p.hostPub, r.token, r.directFlags())
+		}
 	}
 	// A peer-cache hit may have reestablished the direct link from the node's
 	// PunchPing before the relay's PunchResp; use it and skip the race.
@@ -468,17 +476,62 @@ func fastRedialShouldFailFast(err error) bool {
 // refused the channel so reachable LAN/direct peers (or revoked sessions that
 // need INVALID_SESSION from the node) still recover without stacking a second
 // relay round trip.
+// configureCachedPeerTLS prepares r.token and r.tlsx when dialing r.lastPeer
+// without a relay-registered punch token (during a relay outage or offline
+// probe). A random unregistered punch token is rejected 100% of the time by
+// listener/quic.go ("unknown or missing punch token in SNI"), so this prefers:
+//  1. p.token when already populated (e.g. off-relay mDNS LANAuthToken),
+//  2. pinTLSTicketCached (EncodeDirectTicketSNI) whenever a cached TLS session
+//     ticket exists for p.hostPub (works across LAN, WANDirect, and srflx),
+//  3. mdns.LANAuthToken(r.mdnsRoom()) when a room is configured (LAN admission
+//     without a cached ticket),
+//  4. r.directTLS fallback when none of the above apply (e.g. token-free test
+//     listeners).
+func (r *runner) configureCachedPeerTLS(p peer) {
+	if p.hostPub == nil {
+		return
+	}
+	flags := r.directFlags()
+	if p.token != "" {
+		r.token = p.token
+		r.tlsx = r.directTLS(p.hostPub, p.token, flags)
+		return
+	}
+	if cache := r.ticketCacheFor(p.hostPub); cache != nil && cache.hasTicket() {
+		r.tlsx = pinTLSTicketCached(p.hostPub, flags, cache)
+		return
+	}
+	if lanTok := mdns.LANAuthToken(r.mdnsRoom()); lanTok != "" {
+		r.token = lanTok
+		r.tlsx = pinTLSDirect(p.hostPub, lanTok, flags)
+		return
+	}
+	r.tlsx = r.directTLS(p.hostPub, r.token, flags)
+}
+
+// cachedPeerLANFallbackTLS returns a LANAuthToken-authenticated TLS config
+// when a ticket-only direct LAN dial hits errWarmNoResume (e.g. rotated ticket
+// key during a relay outage) and a room is configured.
+func (r *runner) cachedPeerLANFallbackTLS(p peer, cur *tls.Config) (string, *tls.Config) {
+	if p.hostPub == nil || cur == nil {
+		return "", nil
+	}
+	if _, isTicket := link.ParseDirectTicketSNI(cur.ServerName); !isTicket {
+		return "", nil
+	}
+	lanTok := mdns.LANAuthToken(r.mdnsRoom())
+	if lanTok == "" {
+		return "", nil
+	}
+	return lanTok, pinTLSDirect(p.hostPub, lanTok, r.directFlags())
+}
+
 func (r *runner) redialKnownDirect(ctx, dctx context.Context) (net.Conn, bool, error) {
 	p := r.lastPeer
 	if len(p.cands) == 0 {
 		return nil, false, nil
 	}
-	if p.token != "" {
-		r.token = p.token
-	}
-	if p.hostPub != nil {
-		r.tlsx = r.directTLS(p.hostPub, r.token, r.directFlags())
-	}
+	r.configureCachedPeerTLS(p)
 	if r.transportDead() {
 		r.dbg("resume: UDP transport died during fast redial; rebinding before direct retry")
 		r.rebind(ctx)
@@ -496,7 +549,24 @@ func (r *runner) redialKnownDirect(ctx, dctx context.Context) (net.Conn, bool, e
 		if dctx.Err() != nil {
 			return nil, true, dctx.Err()
 		}
-		return nil, false, nil
+		// If a cached ticket failed (e.g. rotated ticket key) and we know the
+		// room, retry LAN candidates using mdns.LANAuthToken.
+		if lanTok, lanTLS := r.cachedPeerLANFallbackTLS(p, r.tlsx); lanTLS != nil {
+			r.token = lanTok
+			r.tlsx = lanTLS
+			lctx, lcancel := context.WithTimeout(dctx, r.lanDialTimeout())
+			w, _, err = r.runRace(lctx, p, raceOpts{
+				allowRelay:     false,
+				allowPeerRelay: false,
+			})
+			lcancel()
+		}
+		if err != nil {
+			if dctx.Err() != nil {
+				return nil, true, dctx.Err()
+			}
+			return nil, false, nil
+		}
 	}
 	if dctx.Err() != nil {
 		_ = w.rw.Close()

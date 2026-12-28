@@ -88,6 +88,18 @@ const DefaultActiveMigrateCooldown = 5 * time.Second
 // candidates and relay escalation compete for a clean path.
 const DefaultLossyGraceWindow = 1500 * time.Millisecond
 
+// minHandshakeLossDegraded is the minimum QUIC handshake PacketsLost count
+// treated as a degraded/lossy path. A single dropped Initial packet
+// (PacketsLost == 1) can occur under normal transient loss or ML-KEM768
+// multi-packet ClientHello fragmentation and is not treated as fatal path
+// degradation, whereas >= 2 lost packets indicates sustained handshake loss.
+const minHandshakeLossDegraded = 2
+
+// defaultExitPeerRelayDirectHold bounds how long DialExitQUIC holds an early
+// peer-relay/AMP winner while in-flight direct LAN/WAN candidates finish
+// probing, exiting immediately when all direct candidates settle.
+const defaultExitPeerRelayDirectHold = 150 * time.Millisecond
+
 // maxPeerRelays is how many in-room relays the caller races in parallel: the
 // server signals up to this many and the first whose leg completes wins.
 const maxPeerRelays = 2
@@ -670,6 +682,13 @@ func (w *winner) close() {
 	}
 }
 
+// isHandshakeLossy reports whether the winner suffered multi-packet QUIC
+// handshake loss (>= minHandshakeLossDegraded). A single lost Initial packet
+// (handshakeLost == 1) is tolerated as transient loss.
+func (w *winner) isHandshakeLossy() bool {
+	return w != nil && w.handshakeLost >= minHandshakeLossDegraded
+}
+
 type attempt struct {
 	cancel context.CancelFunc
 	w      atomic.Pointer[winner]
@@ -748,6 +767,13 @@ type raceRun struct {
 	// probe goroutine starts; when non-nil, direct/direct-wan probes that fail
 	// it are discarded without claiming chosen or aborting in-flight peers.
 	acceptDirect func(*winner) bool
+	// onPeerRelayRejected is an optional callback invoked when an in-race
+	// peer-relay/AMP candidate is rejected by acceptDirect so its relay name can
+	// enter cooldown instead of starving subsequent probes.
+	onPeerRelayRejected func(relayName string)
+	// allowBlindPeerRelaySRFLX permits dialing peer-relay/AMP srflx candidates
+	// even when the caller skipped STUN (e.g. PeerRelayOnly / skipLearn).
+	allowBlindPeerRelaySRFLX bool
 	// carryBundle holds the UDP bundle used by a Relay-First race's in-flight
 	// carryover tracks. Detached from runner.udpTransport when relay/peer-relay
 	// wins so a subsequent redialWithReason cannot disturb or be retained by a
@@ -762,6 +788,12 @@ type raceRun struct {
 	// bounded grace window while letting clean candidates / relay compete.
 	lossyFallback *winner
 	lossyNotify   chan struct{}
+	// deferPeerRelay holds an early peer-relay winner while direct candidates
+	// finish (bounded by defaultExitPeerRelayDirectHold), guarded by mu.
+	deferPeerRelay    bool
+	directStageDone   <-chan struct{}
+	deferredPeerRelay *winner
+	peerRelayNotify   chan struct{}
 }
 
 func normalizePeerRelayName(name string) string {

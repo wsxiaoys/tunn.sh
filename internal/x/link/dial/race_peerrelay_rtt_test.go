@@ -61,7 +61,7 @@ func TestDialPeerRelayWinnerReportsNoDialTimeRTT(t *testing.T) {
 	}
 	defer func() { _ = w.rw.Close() }()
 
-	if w.rtt != 0 {
-		t.Fatalf("peer-relay winner rtt = %v; want 0 (no 1-RTT sample at dial; harness handshake = %v, steady path RTT = %v)", w.rtt, slowHandshake, steady)
+	if w.rtt <= 0 || w.rtt >= slowHandshake {
+		t.Fatalf("peer-relay winner rtt = %v; want > 0 and < slowHandshake (%v) (steady path RTT = %v)", w.rtt, slowHandshake, steady)
 	}
 }

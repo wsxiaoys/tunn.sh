@@ -1562,13 +1562,14 @@ func TestUpgradeLoopDirectRecoverHoldDownAndAntiOscillation(t *testing.T) {
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
 	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 	r := newPeerRelayRunner(t, Config{
-		Target:          "x",
-		HeadStart:       20 * time.Millisecond,
-		PeerRelayWindow: 50 * time.Millisecond,
-		UpgradeDelay:    10 * time.Millisecond,
-		UpgradeWindow:   2 * time.Second,
-		UpgradeCooldown: 200 * time.Millisecond,
-		UpgradeBackoff:  []time.Duration{75 * time.Millisecond},
+		Target:           "x",
+		DisablePeerRelay: true,
+		HeadStart:        20 * time.Millisecond,
+		PeerRelayWindow:  50 * time.Millisecond,
+		UpgradeDelay:     10 * time.Millisecond,
+		UpgradeWindow:    2 * time.Second,
+		UpgradeCooldown:  200 * time.Millisecond,
+		UpgradeBackoff:   []time.Duration{75 * time.Millisecond},
 		OnRoute:         func(rt link.Route) { routes <- rt },
 	}, tr)
 	r.now = clock.Now

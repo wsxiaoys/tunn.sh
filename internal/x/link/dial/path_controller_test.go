@@ -63,8 +63,8 @@ func TestPathControllerSameEpochProbeDedupAndWakeLiveness(t *testing.T) {
 		fp:     "wifi-2",
 		at:     t0.Add(10 * time.Second),
 	}, cfg)
-	if !dec4.probeNow || dec4.tryMigrate || dec4.kickUpgrade || dec4.retirePool {
-		t.Fatalf("dec4 (same-epoch wake at 10s) = %+v, want probeNow=true only", dec4)
+	if !dec4.probeNow || !dec4.retirePool || dec4.tryMigrate || dec4.kickUpgrade {
+		t.Fatalf("dec4 (same-epoch wake at 10s) = %+v, want probeNow=true retirePool=true only", dec4)
 	}
 }
 

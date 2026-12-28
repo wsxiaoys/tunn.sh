@@ -227,12 +227,14 @@ func (r *runner) consumePeerRelayStream(
 	ch chan<- *winner,
 	cnt *counter,
 	run *raceRun,
+	deliver func(*attempt, *winner),
 ) (launched int, received int, pr peerRelayResp, timedOut bool) {
 	if s == nil {
 		return 0, 0, peerRelayResp{}, false
 	}
 	var (
 		gate         peerRelayOfferGate
+		prStage      = newStageTracker()
 		sigTimer     *time.Timer
 		sigC         <-chan time.Time
 		holdTimer    *time.Timer
@@ -256,8 +258,9 @@ func (r *runner) consumePeerRelayStream(
 		case off, ok := <-s.offers:
 			if !ok {
 				pr = <-s.done
+				prStage.seal()
 				if launched > 0 && holdWindow && !holdDeadline.IsZero() {
-					r.holdPeerRelay(ctx, holdDeadline)
+					r.holdPeerRelay(ctx, holdDeadline, prStage.done)
 				}
 				return launched, received, pr, false
 			}
@@ -265,7 +268,7 @@ func (r *runner) consumePeerRelayStream(
 			if !gate.canAccept(off, run, r.dbg) {
 				continue
 			}
-			if r.launchPeerRelay(ctx, off, ch, cnt, run) {
+			if r.launchPeerRelayOpts(ctx, off, ch, cnt, run, prStage, deliver) {
 				gate.accept(off)
 				launched++
 				if launched == 1 {
@@ -313,6 +316,20 @@ func (r *runner) peerRelayStage(
 	cnt *counter,
 	run *raceRun,
 ) {
+	r.peerRelayStageDeliver(ctx, prStream, resignal, signalTimeout, holdWindow, ch, cnt, run, nil)
+}
+
+func (r *runner) peerRelayStageDeliver(
+	ctx context.Context,
+	prStream *peerRelayStream,
+	resignal func(context.Context) *peerRelayStream,
+	signalTimeout time.Duration,
+	holdWindow bool,
+	ch chan<- *winner,
+	cnt *counter,
+	run *raceRun,
+	deliver func(*attempt, *winner),
+) {
 	if prStream == nil {
 		return
 	}
@@ -322,7 +339,7 @@ func (r *runner) peerRelayStage(
 	}
 	stream := prStream
 	for attempt := 0; ; attempt++ {
-		launched, received, pr, timedOut := r.consumePeerRelayStream(ctx, stream, signalTimeout, holdWindow, ch, cnt, run)
+		launched, received, pr, timedOut := r.consumePeerRelayStream(ctx, stream, signalTimeout, holdWindow, ch, cnt, run, deliver)
 		if launched > 0 {
 			return
 		}
@@ -358,9 +375,17 @@ func (r *runner) peerRelayStage(
 }
 
 // holdPeerRelay keeps the peer-relay stage open until deadline (its window),
-// giving the relays the rest of the window to answer before the central relay
-// starts, so a working peer relay keeps the relay data-plane empty.
-func (r *runner) holdPeerRelay(ctx context.Context, deadline time.Time) {
+// exiting immediately if all launched peer-relay probes fail (stageDone closes)
+// or ctx cancels, so a working peer relay keeps the relay data-plane empty
+// without stalling when every offered relay already failed.
+func (r *runner) holdPeerRelay(ctx context.Context, deadline time.Time, stageDone <-chan struct{}) {
+	if stageDone != nil {
+		select {
+		case <-stageDone:
+			return
+		default:
+		}
+	}
 	wait := time.Until(deadline)
 	if wait <= 0 {
 		return
@@ -369,6 +394,7 @@ func (r *runner) holdPeerRelay(ctx context.Context, deadline time.Time) {
 	defer timer.Stop()
 	select {
 	case <-timer.C:
+	case <-stageDone:
 	case <-ctx.Done():
 	}
 }
@@ -383,6 +409,10 @@ func (r *runner) holdPeerRelay(ctx context.Context, deadline time.Time) {
 // skipped (see peerRelayTargetTimeout) so an unreachable relay fails fast.
 // It returns true if at least one candidate dial was launched.
 func (r *runner) launchPeerRelay(ctx context.Context, off link.RelayOffer, ch chan<- *winner, cnt *counter, run *raceRun) bool {
+	return r.launchPeerRelayOpts(ctx, off, ch, cnt, run, nil, nil)
+}
+
+func (r *runner) launchPeerRelayOpts(ctx context.Context, off link.RelayOffer, ch chan<- *winner, cnt *counter, run *raceRun, stage *stageTracker, deliver func(*attempt, *winner)) bool {
 	pub, err := parseHostKey(off.TargetHostKey)
 	if err != nil || off.VNI == 0 || off.VNI > link.GeneveMaxVNI || off.Token == "" || off.PunchToken == "" {
 		r.dbg("peer-relay %s: bad offer: %v", off.Name, err)
@@ -407,13 +437,14 @@ func (r *runner) launchPeerRelay(ctx context.Context, off link.RelayOffer, ch ch
 	guard := newPeerRelayUnbindGuard(r, off.VNI, off.Token)
 	defer guard.doneAttempt()
 	launched := false
+	allowBlindSRFLX := off.Amp || (run != nil && run.allowBlindPeerRelaySRFLX)
 	for _, c := range orderCandidates(offerCands) {
-		timeout, ok := peerRelayTargetTimeout(r.srflx, offerCands, c)
+		timeout, ok := peerRelayTargetTimeoutOpts(r.srflx, offerCands, c, allowBlindSRFLX)
 		if !ok {
 			r.dbg("peer-relay %s: skipping unreachable %s candidate %s", off.Name, c.Type, c.Host)
 			continue
 		}
-		r.launchPeerRelayCandidate(ctx, off.Name, off.Amp, c, off.VNI, off.Token, tlsx, timeout, allow0RTT, ch, cnt, run, guard)
+		r.launchPeerRelayCandidate(ctx, off.Name, off.Amp, c, off.VNI, off.Token, tlsx, timeout, allow0RTT, ch, cnt, run, guard, stage, deliver)
 		launched = true
 	}
 	return launched
@@ -520,7 +551,7 @@ func (g *peerRelayUnbindGuard) release(attempt bool) {
 	}
 }
 
-func (r *runner) launchPeerRelayCandidate(ctx context.Context, relayName string, isAmp bool, c link.Candidate, vni uint32, bindToken string, tlsx *tls.Config, timeout time.Duration, allow0RTT bool, ch chan<- *winner, cnt *counter, run *raceRun, guard *peerRelayUnbindGuard) {
+func (r *runner) launchPeerRelayCandidate(ctx context.Context, relayName string, isAmp bool, c link.Candidate, vni uint32, bindToken string, tlsx *tls.Config, timeout time.Duration, allow0RTT bool, ch chan<- *winner, cnt *counter, run *raceRun, guard *peerRelayUnbindGuard, stage *stageTracker, deliver func(*attempt, *winner)) {
 	actx, acancel := context.WithTimeout(ctx, timeout)
 	a := run.register(acancel)
 	if cnt != nil {
@@ -529,10 +560,12 @@ func (r *runner) launchPeerRelayCandidate(ctx context.Context, relayName string,
 	if guard != nil {
 		guard.addAttempt()
 	}
-	go r.probePeerRelay(actx, a, relayName, isAmp, c, vni, bindToken, tlsx, allow0RTT, ch, cnt, run, guard)
+	stage.add()
+	go r.probePeerRelay(actx, a, relayName, isAmp, c, vni, bindToken, tlsx, allow0RTT, ch, cnt, run, guard, stage, deliver)
 }
 
-func (r *runner) probePeerRelay(ctx context.Context, a *attempt, relayName string, isAmp bool, c link.Candidate, vni uint32, bindToken string, tlsx *tls.Config, allow0RTT bool, ch chan<- *winner, cnt *counter, run *raceRun, guard *peerRelayUnbindGuard) {
+func (r *runner) probePeerRelay(ctx context.Context, a *attempt, relayName string, isAmp bool, c link.Candidate, vni uint32, bindToken string, tlsx *tls.Config, allow0RTT bool, ch chan<- *winner, cnt *counter, run *raceRun, guard *peerRelayUnbindGuard, stage *stageTracker, deliver func(*attempt, *winner)) {
+	defer stage.finish()
 	if guard != nil {
 		defer guard.doneAttempt()
 	}
@@ -546,10 +579,17 @@ func (r *runner) probePeerRelay(ctx context.Context, a *attempt, relayName strin
 		}
 		return
 	}
-	if run != nil && run.acceptDirect != nil && w.handshakeLost > 0 {
+	if run != nil && run.acceptDirect != nil && !run.acceptDirect(w) {
 		run.rejected.Add(1)
-		r.dbg("upgrade: rejected lossy peer-relay %s (%s, lost=%d)", relayName, c.Host, w.handshakeLost)
+		if run.onPeerRelayRejected != nil && relayName != "" {
+			run.onPeerRelayRejected(relayName)
+		}
+		r.dbg("upgrade: rejected peer-relay %s (%s, cand=%s lost=%d)", relayName, c.Host, w.rtt, w.handshakeLost)
 		w.close()
+		return
+	}
+	if deliver != nil {
+		deliver(a, w)
 		return
 	}
 	if run.chosen.Load() != nil {
@@ -560,6 +600,28 @@ func (r *runner) probePeerRelay(ctx context.Context, a *attempt, relayName strin
 		w.close()
 		return
 	}
+}
+
+// peerRelayQUICRTT extracts the end-to-end 1-RTT sample for a completed
+// Geneve peer-relay QUIC handshake from quic-go connection stats (excluding
+// Geneve bind and pre-dial pairing latency), falling back to the bare
+// dialRelayQUIC elapsed duration only when stats have not populated yet.
+func peerRelayQUICRTT(qconn *quic.Conn, dialElapsed time.Duration) time.Duration {
+	if qconn != nil {
+		st := qconn.ConnectionStats()
+		switch {
+		case st.MinRTT > 0:
+			return st.MinRTT
+		case st.LatestRTT > 0:
+			return st.LatestRTT
+		case st.SmoothedRTT > 0:
+			return st.SmoothedRTT
+		}
+	}
+	if dialElapsed > 0 {
+		return clampRTT(dialElapsed)
+	}
+	return 0
 }
 
 func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, isAmp bool, c link.Candidate, vni uint32, bindToken string, tlsx *tls.Config, onConn func(*quic.Conn), allow0RTT bool, guard *peerRelayUnbindGuard) (*winner, error) {
@@ -605,12 +667,14 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, isAm
 		}
 	}
 	gaddr := geneve.NewAddr(ap, vni)
+	dialStart := time.Now()
 	var qconn *quic.Conn
 	if r.dialFn != nil {
 		qconn, err = r.dialFn(ctx, gaddr, tlsx, relayQUICConfig())
 	} else {
 		qconn, err = r.dialRelayQUIC(ctx, gaddr, tlsx, relayQUICConfig(), allow0RTT)
 	}
+	dialElapsed := time.Since(dialStart)
 	if err != nil {
 		if unbind != nil {
 			unbind()
@@ -620,6 +684,7 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, isAm
 	if onConn != nil {
 		onConn(qconn)
 	}
+	rtt := peerRelayQUICRTT(qconn, dialElapsed)
 	if r.exitMode {
 		onClose := unbind
 		if bound && guard != nil {
@@ -629,7 +694,7 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, isAm
 		if qconn != nil && qconn.ConnectionState().TLS.HandshakeComplete {
 			hsLost = qconn.ConnectionStats().PacketsLost
 		}
-		return &winner{kind: "peer-relay", relayName: relayName, amp: isAmp, qconn: qconn, peerIP: ap.Addr(), handshakeLost: hsLost, onClose: onClose}, nil
+		return &winner{kind: "peer-relay", relayName: relayName, amp: isAmp, qconn: qconn, rtt: rtt, peerIP: ap.Addr(), handshakeLost: hsLost, onClose: onClose}, nil
 	}
 	qc := qconn
 	qconn, pipe, err := openDirectRung3(ctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)
@@ -652,14 +717,7 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, isAm
 	if qconn != nil && qconn.ConnectionState().TLS.HandshakeComplete {
 		hsLost = qconn.ConnectionStats().PacketsLost
 	}
-	// The elapsed time around the QUIC dial is the TLS handshake plus the
-	// relay-side pairing — the Geneve bind/pair for this VNI — not one steady
-	// path round trip (~4x the path RTT), so it is not a 1-RTT sample. Report no
-	// sample at dial, exactly like the central-relay winner: the first value
-	// published for the path is the live session's own end-to-end sample
-	// (resume Config.OnRTT → reportLiveRTT), the same 1-RTT sample the
-	// peer-relay acceptance path uses at upgrade.go:500-505.
-	return &winner{kind: "peer-relay", relayName: relayName, amp: isAmp, rw: pipe, peerIP: ap.Addr(), handshakeLost: hsLost}, nil
+	return &winner{kind: "peer-relay", relayName: relayName, amp: isAmp, rw: pipe, rtt: rtt, peerIP: ap.Addr(), handshakeLost: hsLost}, nil
 }
 
 // peerRelayTargetTimeout bounds one peer-relay (R) candidate dial and reports
@@ -671,6 +729,10 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, isAm
 // its srflx IPs) — an unreachable cone-NAT relay then fails fast instead of
 // stalling ~4.4s. Everything else keeps the standard candidate timeout.
 func peerRelayTargetTimeout(callerSrflx *link.Candidate, offerCands []link.Candidate, c link.Candidate) (time.Duration, bool) {
+	return peerRelayTargetTimeoutOpts(callerSrflx, offerCands, c, false)
+}
+
+func peerRelayTargetTimeoutOpts(callerSrflx *link.Candidate, offerCands []link.Candidate, c link.Candidate, allowBlindSRFLX bool) (time.Duration, bool) {
 	switch c.Type {
 	case "host":
 		if isPublicCandidate(c) {
@@ -678,7 +740,7 @@ func peerRelayTargetTimeout(callerSrflx *link.Candidate, offerCands []link.Candi
 		}
 		return lanDialTimeout, true
 	case "srflx":
-		if isIPv6Candidate(c) {
+		if allowBlindSRFLX || isIPv6Candidate(c) {
 			return candidateDialTimeout, true
 		}
 		if callerSrflx == nil && !isLocalCandidate(netiface.List(), c) && !relayHasPublicIP(offerCands) {
