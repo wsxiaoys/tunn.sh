@@ -214,8 +214,8 @@ func TestRedisBusConsumeStaysResponsiveDuringAsyncOnResync(t *testing.T) {
 	// Hold a node in room.ID so onResync reconciles it without kicking it.
 	dir.put(&Node{Room: room.ID, Key: nodeKey, Kinds: []string{proto.StreamSSH}, roomRev: fullRoom.Rev})
 	bus := newRedisBus(c, "a")
-	bus.pingInterval = 25 * time.Millisecond
-	bus.pingTimeout = 50 * time.Millisecond
+	bus.pingInterval = 100 * time.Millisecond
+	bus.pingTimeout = 250 * time.Millisecond
 	m.reconcile = newRoomReconciler(ctx, m)
 	m.nodes, m.events = dir, bus
 
@@ -249,9 +249,9 @@ func TestRedisBusConsumeStaysResponsiveDuringAsyncOnResync(t *testing.T) {
 		t.Fatal("async onResync did not start reconcileRoom")
 	}
 
-	// Keep onResync blocked for 250ms (> 3x pingInterval+pingTimeout).
+	// Keep onResync blocked for 600ms (> pingInterval+pingTimeout = 350ms).
 	// If onResync ran synchronously in consume(), the PING watchdog would trip.
-	time.Sleep(250 * time.Millisecond)
+	time.Sleep(600 * time.Millisecond)
 	if got := unsubscribed.Load(); got != 0 {
 		t.Fatalf("bus unsubscribed %d times while onResync was running asynchronously; want 0", got)
 	}

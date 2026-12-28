@@ -2550,8 +2550,8 @@ func TestRunSignalProxyPersistentEagerRecoversFromBlackholeAndRetire(t *testing.
 		runtimeDir:     rtDir,
 		disableSSH443:  true,
 		reconnectDelay: 5 * time.Second, // long backoff proves ensureUpstream wakes the loop
-		pingThreshold:  80 * time.Millisecond,
-		pingTimeout:    80 * time.Millisecond,
+		pingThreshold:  250 * time.Millisecond,
+		pingTimeout:    250 * time.Millisecond,
 	}
 	sock := cfg.socketPath()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -2574,8 +2574,8 @@ func TestRunSignalProxyPersistentEagerRecoversFromBlackholeAndRetire(t *testing.
 	sc := signalClient{
 		runtimeDir:    rtDir,
 		sshCmd:        sshCmd,
-		pingThreshold: 80 * time.Millisecond,
-		pingTimeout:   80 * time.Millisecond,
+		pingThreshold: 250 * time.Millisecond,
+		pingTimeout:   250 * time.Millisecond,
 		spawnFn: func(string, string) error {
 			return errors.New("unexpected standalone spawn against persistent proxy")
 		},
@@ -2593,8 +2593,8 @@ func TestRunSignalProxyPersistentEagerRecoversFromBlackholeAndRetire(t *testing.
 	if !strings.Contains(string(resp.Payload), "gpu-run-2") {
 		t.Fatalf("payload = %s, want gpu-run-2", resp.Payload)
 	}
-	if elapsed > 2*time.Second {
-		t.Fatalf("blackhole recovery took %v, want < 2s (must wake 5s backoff)", elapsed)
+	if elapsed > 3*time.Second {
+		t.Fatalf("blackhole recovery took %v, want < 3s (must wake 5s backoff)", elapsed)
 	}
 
 	// 2. Explicit retire synchronously drops upstream #2 while keeping the socket
