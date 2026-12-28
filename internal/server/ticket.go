@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	ticketPrefix   = "tk_"
-	ticketHKDFInfo = "tunn.sh/enroll-ticket/v1"
+	ticketPrefix       = "tk_"
+	ticketHKDFInfo     = "tunn.sh/enroll-ticket/v1"
+	exposeHostHKDFInfo = "tunn.sh/expose-host/v1"
 )
 
 var (
@@ -35,37 +36,40 @@ type ticketClaims struct {
 	Upstream    string `json:"u,omitempty"`
 }
 
-// loadHostKeyMaterial derives the 32-byte HMAC-SHA256 signing key for stateless
-// enrollment tickets from the SSH host private key (so every edge sharing the
-// same host key mints and verifies the same tickets) and, when the host key is
+type hostKeyMaterial struct {
+	ticketKey     []byte
+	exposeHostKey []byte
+	execSigner    ed25519.PrivateKey
+}
+
+// loadHostKeyMaterial derives domain-separated 32-byte HKDF-SHA256 keys from
+// the SSH host private key — ticketKey for stateless enrollment tickets and
+// exposeHostKey for HMAC-derived public expose hostnames (so every edge sharing
+// the same host key derives identical labels) — and, when the host key is
 // Ed25519, returns the private key for signing exec upstream requests.
-func loadHostKeyMaterial(cfg Config) ([]byte, ed25519.PrivateKey, error) {
+func loadHostKeyMaterial(cfg Config) (hostKeyMaterial, error) {
 	switch {
 	case len(cfg.HostKeyPEM) > 0:
 		return hostKeyMaterialFromPEM(cfg.HostKeyPEM)
 	case cfg.HostKeyPath != "":
 		pemBytes, err := os.ReadFile(cfg.HostKeyPath)
 		if err != nil {
-			return nil, nil, fmt.Errorf("read host key: %w", err)
+			return hostKeyMaterial{}, fmt.Errorf("read host key: %w", err)
 		}
 		return hostKeyMaterialFromPEM(pemBytes)
 	default:
 		_, priv, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
-			return nil, nil, fmt.Errorf("generate ephemeral host key: %w", err)
+			return hostKeyMaterial{}, fmt.Errorf("generate ephemeral host key: %w", err)
 		}
-		tk, err := hkdf.Key(sha256.New, priv.Seed(), nil, ticketHKDFInfo, 32)
-		if err != nil {
-			return nil, nil, fmt.Errorf("derive ephemeral ticket key: %w", err)
-		}
-		return tk, priv, nil
+		return deriveHostKeyMaterial(priv.Seed(), priv)
 	}
 }
 
-func hostKeyMaterialFromPEM(pemBytes []byte) ([]byte, ed25519.PrivateKey, error) {
+func hostKeyMaterialFromPEM(pemBytes []byte) (hostKeyMaterial, error) {
 	raw, err := gossh.ParseRawPrivateKey(pemBytes)
 	if err != nil {
-		return nil, nil, fmt.Errorf("parse host private key: %w", err)
+		return hostKeyMaterial{}, fmt.Errorf("parse host private key: %w", err)
 	}
 	var (
 		ikm        []byte
@@ -81,14 +85,26 @@ func hostKeyMaterialFromPEM(pemBytes []byte) ([]byte, ed25519.PrivateKey, error)
 	default:
 		ikm, err = x509.MarshalPKCS8PrivateKey(raw)
 		if err != nil {
-			return nil, nil, fmt.Errorf("marshal host private key: %w", err)
+			return hostKeyMaterial{}, fmt.Errorf("marshal host private key: %w", err)
 		}
 	}
+	return deriveHostKeyMaterial(ikm, execSigner)
+}
+
+func deriveHostKeyMaterial(ikm []byte, execSigner ed25519.PrivateKey) (hostKeyMaterial, error) {
 	tk, err := hkdf.Key(sha256.New, ikm, nil, ticketHKDFInfo, 32)
 	if err != nil {
-		return nil, nil, err
+		return hostKeyMaterial{}, fmt.Errorf("derive ticket key: %w", err)
 	}
-	return tk, execSigner, nil
+	ek, err := hkdf.Key(sha256.New, ikm, nil, exposeHostHKDFInfo, 32)
+	if err != nil {
+		return hostKeyMaterial{}, fmt.Errorf("derive expose host key: %w", err)
+	}
+	return hostKeyMaterial{
+		ticketKey:     tk,
+		exposeHostKey: ek,
+		execSigner:    execSigner,
+	}, nil
 }
 
 func (s *Server) mintTicket(roomID string, expectedRev uint64, upstream string, ttl time.Duration) (string, error) {

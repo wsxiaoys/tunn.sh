@@ -216,8 +216,9 @@ func (s *Server) newExposeLimiter() *mesh.RateLimiter {
 	return mesh.NewRateLimiter(s.Mesh.NodeRate, burst).WithMetrics(s.metrics)
 }
 
-// exposeBindName extracts the optional route name from an OpenSSH tcpip-forward
-// BindAddr. Standard loopback/wildcard addresses map to the default room route.
+// exposeBindName extracts the required route name from an OpenSSH tcpip-forward
+// BindAddr. Standard loopback/wildcard addresses map to "" and are rejected
+// with expose.ErrInvalidName.
 func exposeBindName(bindAddr string) string {
 	switch strings.ToLower(strings.TrimSpace(bindAddr)) {
 	case "", "localhost", "127.0.0.1", "0.0.0.0", "::":
@@ -304,7 +305,7 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 	}
 	fwdKey := exposeForwardKey{bindAddr: reqPayload.BindAddr, bindPort: replyPort}
 	bindName := exposeBindName(reqPayload.BindAddr)
-	targetLabel, labelErr := expose.BuildHostLabel(res.Room.ID, bindName)
+	targetLabel, labelErr := s.Expose.BuildHostLabel(res.Room.ID, bindName)
 
 	st.mu.Lock()
 	if st.closed {
@@ -673,9 +674,11 @@ func (s *Server) writeExposeUsage(w io.Writer, nl string) {
 		"tunn.sh — expose a local HTTP service over ssh -R.",
 		"",
 		"Usage:",
-		"  ssh -R 80:127.0.0.1:<port> " + target + " [-- <flags>]",
 		"  ssh -R <name>:80:127.0.0.1:<port> " + target + " [-- <flags>]",
-		"  ssh -N -R 80:127.0.0.1:<port> " + target,
+		"  ssh -N -R <name>:80:127.0.0.1:<port> " + target,
+		"",
+		"Route <name> is required (1..54 chars of a-z, 0-9, -); assigned URLs have",
+		"the form https://<name>-<suffix>.<expose-domain>.",
 		"",
 		"Flags:",
 		"  --preserve-host      forward the public Host header instead of localhost",
@@ -903,7 +906,7 @@ func (s *Server) handleExposeSession(sess ssh.Session, res store.LookupResult, o
 	}
 
 	if st == nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: no forwarded ports; pass -R 80:127.0.0.1:<port>%s%s", nl, nl)
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: no forwarded ports; pass -R <name>:80:127.0.0.1:<port>%s%s", nl, nl)
 		s.writeExposeUsage(sess.Stderr(), nl)
 		_ = sess.Exit(1)
 		return
@@ -942,7 +945,7 @@ func (s *Server) handleExposeSession(sess ssh.Session, res store.LookupResult, o
 	if len(st.forwards) == 0 {
 		st.mu.Unlock()
 		s.cleanupExposeConn(st)
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: no forwarded ports; pass -R 80:127.0.0.1:<port>%s%s", nl, nl)
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: no forwarded ports; pass -R <name>:80:127.0.0.1:<port>%s%s", nl, nl)
 		s.writeExposeUsage(sess.Stderr(), nl)
 		_ = sess.Exit(1)
 		return

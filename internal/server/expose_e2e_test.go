@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net"
@@ -25,6 +28,19 @@ import (
 )
 
 const testExposeDomain = "expose.example.com"
+
+func mustSharedHostKeyPEM(t *testing.T) []byte {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate shared host key: %v", err)
+	}
+	block, err := gossh.MarshalPrivateKey(priv, "")
+	if err != nil {
+		t.Fatalf("marshal shared host key: %v", err)
+	}
+	return pem.EncodeToMemory(block)
+}
 
 // startExposeE2EServer starts a full tunn.sh Server with both its SSH listener
 // and edgehttp Web listener bound to ephemeral loopback ports.
@@ -173,7 +189,7 @@ func TestExposeE2EConcurrentBurst(t *testing.T) {
 	}
 
 	c := dialSSHAs(t, sshAddr, "expose", signer)
-	rawLn, err := c.Listen("tcp", "127.0.0.1:80")
+	rawLn, err := c.Listen("tcp", "burst:80")
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
@@ -183,7 +199,8 @@ func TestExposeE2EConcurrentBurst(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 		_, _ = fmt.Fprintf(w, "ok:%s", r.URL.Query().Get("i"))
 	}))
-	waitForRouteActive(t, srv, room.ID)
+	label := mustExposeLabel(t, srv, room.ID, "burst")
+	waitForRouteActive(t, srv, label)
 
 	client := &http.Client{
 		Timeout: 15 * time.Second,
@@ -198,7 +215,7 @@ func TestExposeE2EConcurrentBurst(t *testing.T) {
 	const total = 100
 	var wg sync.WaitGroup
 	errs := make(chan error, total)
-	host := room.ID + "." + testExposeDomain
+	host := label + "." + testExposeDomain
 	for i := 0; i < total; i++ {
 		wg.Add(1)
 		go func(idx int) {
@@ -288,9 +305,10 @@ func TestExposeE2EWebSocketAndSSE(t *testing.T) {
 		flusher.Flush()
 	})
 
-	openExposeTunnel(t, srv, sshAddr, signer, "127.0.0.1:80", "", mux)
-	waitForRouteActive(t, srv, room.ID)
-	host := room.ID + "." + testExposeDomain
+	openExposeTunnel(t, srv, sshAddr, signer, "stream:80", "", mux)
+	label := mustExposeLabel(t, srv, room.ID, "stream")
+	waitForRouteActive(t, srv, label)
+	host := label + "." + testExposeDomain
 
 	// WebSocket echo.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -370,16 +388,17 @@ func TestExposeE2EHostRewriteAndPreserveHost(t *testing.T) {
 			r.Host, r.Header.Get("X-Forwarded-Host"), r.Header.Get("X-Forwarded-Proto"))
 	})
 
-	// Default route (no --preserve-host).
-	openExposeTunnel(t, srv, sshAddr, signer, "127.0.0.1:80", "", echoHeaders)
-	waitForRouteActive(t, srv, room.ID)
+	// Named route without --preserve-host (rewrites Host to localhost).
+	openExposeTunnel(t, srv, sshAddr, signer, "rewritten:80", "", echoHeaders)
+	rewrittenLabel := mustExposeLabel(t, srv, room.ID, "rewritten")
+	waitForRouteActive(t, srv, rewrittenLabel)
 
 	// Named route with --preserve-host.
 	openExposeTunnel(t, srv, sshAddr, signer, "kept:80", "--preserve-host", echoHeaders)
-	keptLabel := "kept-" + room.ID
+	keptLabel := mustExposeLabel(t, srv, room.ID, "kept")
 	waitForRouteActive(t, srv, keptLabel)
 
-	defaultHost := room.ID + "." + testExposeDomain
+	defaultHost := rewrittenLabel + "." + testExposeDomain
 	resp, body := doExposeRequest(t, nil, webAddr, defaultHost, http.MethodGet, "/", nil, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("default route status = %d, want 200", resp.StatusCode)
@@ -410,12 +429,13 @@ func TestExposeE2EBasicAuth(t *testing.T) {
 	}
 
 	var hits atomic.Int32
-	openExposeTunnel(t, srv, sshAddr, signer, "127.0.0.1:80", "--auth alice:s3cret", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	openExposeTunnel(t, srv, sshAddr, signer, "auth:80", "--auth alice:s3cret", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits.Add(1)
 		_, _ = io.WriteString(w, "secret-data")
 	}))
-	waitForRouteActive(t, srv, room.ID)
-	host := room.ID + "." + testExposeDomain
+	label := mustExposeLabel(t, srv, room.ID, "auth")
+	waitForRouteActive(t, srv, label)
+	host := label + "." + testExposeDomain
 
 	// No credentials -> 401.
 	resp, _ := doExposeRequest(t, nil, webAddr, host, http.MethodGet, "/private", nil, nil)
@@ -476,15 +496,16 @@ func TestExposeE2EStripXTunnHeaders(t *testing.T) {
 
 	var mu sync.Mutex
 	var receivedHeaders http.Header
-	openExposeTunnel(t, srv, sshAddr, signer, "127.0.0.1:80", "", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	openExposeTunnel(t, srv, sshAddr, signer, "headers:80", "", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		receivedHeaders = r.Header.Clone()
 		mu.Unlock()
 		_, _ = io.WriteString(w, "ok")
 	}))
-	waitForRouteActive(t, srv, room.ID)
+	label := mustExposeLabel(t, srv, room.ID, "headers")
+	waitForRouteActive(t, srv, label)
 
-	host := room.ID + "." + testExposeDomain
+	host := label + "." + testExposeDomain
 	resp, body := doExposeRequest(t, nil, webAddr, host, http.MethodGet, "/api", nil, map[string]string{
 		"X-Tunn-Key":    "SHA256:spoofed",
 		"X-Tunn-Name":   "admin-device",
@@ -525,7 +546,7 @@ func TestExposeE2EHostIsolation(t *testing.T) {
 	openExposeTunnel(t, srv, sshAddr, signer, "web:80", "", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "user-backend:"+r.URL.Path)
 	}))
-	label := "web-" + room.ID
+	label := mustExposeLabel(t, srv, room.ID, "web")
 	waitForRouteActive(t, srv, label)
 
 	// Active expose host hits user backend for all control-plane paths.
@@ -576,7 +597,7 @@ func TestExposeE2EMemberKeyRevocation(t *testing.T) {
 	sshClient, _ := openExposeTunnel(t, srv, sshAddr, nodeSigner, "svc:80", "", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "alive")
 	}))
-	label := "svc-" + room.ID
+	label := mustExposeLabel(t, srv, room.ID, "svc")
 	waitForRouteActive(t, srv, label)
 
 	host := label + "." + testExposeDomain
@@ -620,12 +641,15 @@ func TestExposeE2ECrossEdgeInterEdge(t *testing.T) {
 	mr := miniredis.RunT(t)
 	addrA, addrB := freeEdgeAddr(t), freeEdgeAddr(t)
 
+	sharedKeyPEM := mustSharedHostKeyPEM(t)
 	edgeA, _, webAddrA := startExposeE2EServer(t, Config{
+		HostKeyPEM:   sharedKeyPEM,
 		RedisURL:     "redis://" + mr.Addr(),
 		EdgeAddr:     addrA,
 		ExposeDomain: testExposeDomain,
 	})
 	edgeB, sshAddrB, _ := startExposeE2EServer(t, Config{
+		HostKeyPEM:   sharedKeyPEM,
 		RedisURL:     "redis://" + mr.Addr(),
 		EdgeAddr:     addrB,
 		ExposeDomain: testExposeDomain,
@@ -695,7 +719,10 @@ func TestExposeE2ECrossEdgeInterEdge(t *testing.T) {
 
 	// Register tunnel on edgeB with --preserve-host and --auth.
 	sshClientB, lnB := openExposeTunnel(t, edgeB, sshAddrB, signer, "app:80", "--preserve-host --auth bob:pw123", mux)
-	label := "app-" + room.ID
+	label := mustExposeLabel(t, edgeB, room.ID, "app")
+	if lblA := mustExposeLabel(t, edgeA, room.ID, "app"); lblA != label {
+		t.Fatalf("edges sharing HostKeyPEM derived mismatched labels: edgeA=%q edgeB=%q", lblA, label)
+	}
 	waitForRouteActive(t, edgeB, label)
 
 	// Confirm edgeA sees it as a remote route pointing to edgeB.
@@ -844,9 +871,10 @@ func TestExposeE2EMetrics(t *testing.T) {
 	// restricted node
 	cRestricted := dialSSHAs(t, sshAddr, "expose", restrictedSigner)
 	_, _ = cRestricted.Listen("tcp", "127.0.0.1:80")
-	// invalid_name
+	// invalid_name (bad syntax + unnamed bind)
 	cDev := dialSSHAs(t, sshAddr, "expose", devSigner)
 	_, _ = cDev.Listen("tcp", "bad_name:80")
+	_, _ = cDev.Listen("tcp", "127.0.0.1:80")
 
 	// Active route with Basic Auth
 	ln, err := cDev.Listen("tcp", "metrics:80")
@@ -864,7 +892,7 @@ func TestExposeE2EMetrics(t *testing.T) {
 	if err := sess.Start("--auth u:p"); err != nil {
 		t.Fatal(err)
 	}
-	label := "metrics-" + room.ID
+	label := mustExposeLabel(t, srv, room.ID, "metrics")
 	waitForRouteActive(t, srv, label)
 
 	// conflict (different room member attempting the same bind name)
@@ -914,8 +942,8 @@ func TestExposeE2EMetrics(t *testing.T) {
 	if got := gatherMetricValue(t, srv, "tunn_expose_rejected_total", map[string]string{"reason": "conflict"}); got != 1 {
 		t.Errorf("tunn_expose_rejected_total{conflict} = %v, want 1", got)
 	}
-	if got := gatherMetricValue(t, srv, "tunn_expose_rejected_total", map[string]string{"reason": "invalid_name"}); got != 1 {
-		t.Errorf("tunn_expose_rejected_total{invalid_name} = %v, want 1", got)
+	if got := gatherMetricValue(t, srv, "tunn_expose_rejected_total", map[string]string{"reason": "invalid_name"}); got != 2 {
+		t.Errorf("tunn_expose_rejected_total{invalid_name} = %v, want 2", got)
 	}
 	if got := gatherMetricValue(t, srv, "tunn_expose_bytes_total", nil); got < 768 {
 		t.Errorf("tunn_expose_bytes_total = %v, want >= 768", got)
@@ -957,7 +985,7 @@ func TestExposeE2ESameEdgeReconnectTakeover(t *testing.T) {
 	c1, _ := openExposeTunnel(t, srv, sshAddr, devSigner, "web:80", "", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "conn1-backend")
 	}))
-	label := "web-" + room.ID
+	label := mustExposeLabel(t, srv, room.ID, "web")
 	host := label + "." + testExposeDomain
 	waitForRouteActive(t, srv, label)
 
@@ -1016,12 +1044,15 @@ func TestExposeE2ECrossEdgeReconnectTakeover(t *testing.T) {
 	mr := miniredis.RunT(t)
 	addrA, addrB := freeEdgeAddr(t), freeEdgeAddr(t)
 
+	sharedKeyPEM := mustSharedHostKeyPEM(t)
 	edgeA, sshAddrA, webAddrA := startExposeE2EServer(t, Config{
+		HostKeyPEM:   sharedKeyPEM,
 		RedisURL:     "redis://" + mr.Addr(),
 		EdgeAddr:     addrA,
 		ExposeDomain: testExposeDomain,
 	})
 	edgeB, sshAddrB, webAddrB := startExposeE2EServer(t, Config{
+		HostKeyPEM:   sharedKeyPEM,
 		RedisURL:     "redis://" + mr.Addr(),
 		EdgeAddr:     addrB,
 		ExposeDomain: testExposeDomain,
@@ -1041,7 +1072,10 @@ func TestExposeE2ECrossEdgeReconnectTakeover(t *testing.T) {
 	c1, _ := openExposeTunnel(t, edgeA, sshAddrA, signer1, "app:80", "", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "edgeA-conn1")
 	}))
-	label := "app-" + room.ID
+	label := mustExposeLabel(t, edgeA, room.ID, "app")
+	if lblB := mustExposeLabel(t, edgeB, room.ID, "app"); lblB != label {
+		t.Fatalf("edges sharing HostKeyPEM derived mismatched labels: edgeA=%q edgeB=%q", label, lblB)
+	}
 	host := label + "." + testExposeDomain
 	waitForRouteActive(t, edgeA, label)
 
@@ -1268,7 +1302,7 @@ func TestExposeE2ESlowRedisPipelinedSessionRace(t *testing.T) {
 	}))
 
 	banner, _ := readExposeBanner(t, stdout, 5*time.Second)
-	label := "xregion-" + room.ID
+	label := mustExposeLabel(t, srv, room.ID, "xregion")
 	wantURL := "https://" + label + "." + testExposeDomain
 	if !strings.Contains(banner, wantURL) {
 		t.Fatalf("banner missing %q:\n%s", wantURL, banner)

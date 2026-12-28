@@ -18,9 +18,9 @@ import (
 )
 
 const (
-	usageExpose     = "tunn expose [-f] <port|host:port> [--name <name>] [--preserve-host] [--auth user:pass] [--relay <host[:port]>]"
+	usageExpose     = "tunn expose [-f] <port|host:port> --name <name> [--preserve-host] [--auth user:pass] [--relay <host[:port]>]"
 	usageExposeList = "tunn expose ls [--json]"
-	usageExposeRm   = "tunn expose rm [<name>] [--all]"
+	usageExposeRm   = "tunn expose rm (<name> | --all)"
 )
 
 // Test seams for cmd/tunn expose CLI tests.
@@ -62,7 +62,7 @@ func runExposeAdd(args []string, stdout, stderr io.Writer) int {
 	var foreground bool
 	fs.BoolVar(&foreground, "f", false, "run in the foreground without persisting to prefs or the daemon")
 	fs.BoolVar(&foreground, "foreground", false, "run in the foreground without persisting to prefs or the daemon")
-	name := fs.String("name", "", "optional route name (<name>-<room-id>.<domain>; empty = default room URL)")
+	name := fs.String("name", "", "required route name (<name>-<suffix>.<domain>; 1..54 chars of a-z, 0-9, -)")
 	preserveHost := fs.Bool("preserve-host", false, "forward the public Host header instead of localhost")
 	auth := fs.String("auth", "", "require HTTP Basic Auth (user:pass)")
 	relay := fs.String("relay", "", "tunn.sh relay address (host or host:port)")
@@ -215,10 +215,6 @@ func waitDaemonSockReady(dc *daemonClient, timeout time.Duration) error {
 }
 
 func writeExposeAddSummary(st exposeStatus, stdout, stderr io.Writer) int {
-	label := st.Name
-	if label == "" {
-		label = "default"
-	}
 	var opts []string
 	if st.PreserveHost {
 		opts = append(opts, "preserve-host")
@@ -230,9 +226,7 @@ func writeExposeAddSummary(st exposeStatus, stdout, stderr io.Writer) int {
 	switch {
 	case st.State == exposeStateConnected && st.URL != "":
 		fmt.Fprintln(stdout, "✔ tunn expose")
-		if st.Name != "" {
-			fmt.Fprintf(stdout, "  name:    %s\n", st.Name)
-		}
+		fmt.Fprintf(stdout, "  name:    %s\n", st.Name)
 		fmt.Fprintf(stdout, "  url:     %s\n", st.URL)
 		fmt.Fprintf(stdout, "  target:  %s\n", st.Target)
 		if len(opts) > 0 {
@@ -241,14 +235,12 @@ func writeExposeAddSummary(st exposeStatus, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "  state:   %s\n", st.State)
 		return 0
 	case st.State == exposeStateError:
-		fmt.Fprintf(stderr, "tunn.sh: expose (%s -> %s): %s\n", label, st.Target, st.LastError)
+		fmt.Fprintf(stderr, "tunn.sh: expose (%s -> %s): %s\n", st.Name, st.Target, st.LastError)
 		fmt.Fprintln(stderr, "  hint: run `tunn expose ls` or `tunn logs --expose` for details")
 		return exitErr
 	default:
 		fmt.Fprintf(stdout, "tunn expose (%s)\n", st.State)
-		if st.Name != "" {
-			fmt.Fprintf(stdout, "  name:    %s\n", st.Name)
-		}
+		fmt.Fprintf(stdout, "  name:    %s\n", st.Name)
 		fmt.Fprintf(stdout, "  target:  %s\n", st.Target)
 		if len(opts) > 0 {
 			fmt.Fprintf(stdout, "  options: %s\n", strings.Join(opts, ", "))
@@ -312,9 +304,6 @@ func runExposeList(args []string, stdout, stderr io.Writer) int {
 	}
 	for _, r := range resp.Rules {
 		name := r.Name
-		if name == "" {
-			name = "default"
-		}
 		urlCol := r.URL
 		if urlCol == "" {
 			urlCol = "-"
@@ -349,24 +338,19 @@ func runExposeRemove(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "tunn.sh: expose rm: --all cannot be combined with a route name")
 		return exitUsage
 	}
-	if fs.NArg() > 1 {
+	if !*all && fs.NArg() != 1 {
 		fmt.Fprintln(stderr, "usage: "+usageExposeRm)
 		return exitUsage
 	}
 
 	var name string
-	if !*all && fs.NArg() == 1 {
-		raw := strings.TrimSpace(fs.Arg(0))
-		if !strings.EqualFold(raw, "default") {
-			norm, err := prefs.NormalizeExposeName(raw)
-			if err != nil {
-				fmt.Fprintln(stderr, "tunn.sh: expose rm:", err)
-				return exitUsage
-			}
-			name = norm
-		} else {
-			name = "default"
+	if !*all {
+		norm, err := prefs.NormalizeExposeName(fs.Arg(0))
+		if err != nil {
+			fmt.Fprintln(stderr, "tunn.sh: expose rm:", err)
+			return exitUsage
 		}
+		name = norm
 	}
 
 	dataDir := env.DataDir()
@@ -384,21 +368,13 @@ func runExposeRemove(args []string, stdout, stderr io.Writer) int {
 			if *all {
 				fmt.Fprintln(stderr, "tunn.sh: expose: no routes configured")
 			} else {
-				label := name
-				if label == "" {
-					label = "default"
-				}
-				fmt.Fprintf(stderr, "tunn.sh: expose: route %q not found\n", label)
+				fmt.Fprintf(stderr, "tunn.sh: expose: route %q not found\n", name)
 			}
 		} else {
 			if *all {
 				fmt.Fprintf(stdout, "✔ removed %d expose route(s)\n", resp.Removed)
 			} else {
-				label := name
-				if label == "" {
-					label = "default"
-				}
-				fmt.Fprintf(stdout, "✔ removed expose route %s\n", label)
+				fmt.Fprintf(stdout, "✔ removed expose route %s\n", name)
 			}
 		}
 
@@ -430,21 +406,8 @@ func runExposeRemove(args []string, stdout, stderr io.Writer) int {
 			remaining = 0
 			return nil
 		}
-		target := name
-		if target == "default" {
-			foundLiteral := false
-			for _, er := range p.Expose {
-				if er.Name == "default" {
-					foundLiteral = true
-					break
-				}
-			}
-			if !foundLiteral {
-				target = ""
-			}
-		}
 		var ok bool
-		p.Expose, ok = prefs.RemoveExposeRule(p.Expose, target)
+		p.Expose, ok = prefs.RemoveExposeRule(p.Expose, name)
 		if ok {
 			removed = 1
 		}
@@ -460,20 +423,12 @@ func runExposeRemove(args []string, stdout, stderr io.Writer) int {
 		if *all {
 			fmt.Fprintln(stderr, "tunn.sh: expose: no routes configured")
 		} else {
-			label := name
-			if label == "" {
-				label = "default"
-			}
-			fmt.Fprintf(stderr, "tunn.sh: expose: route %q not found\n", label)
+			fmt.Fprintf(stderr, "tunn.sh: expose: route %q not found\n", name)
 		}
 	} else if *all {
 		fmt.Fprintf(stdout, "✔ removed %d expose route(s)\n", removed)
 	} else {
-		label := name
-		if label == "" {
-			label = "default"
-		}
-		fmt.Fprintf(stdout, "✔ removed expose route %s\n", label)
+		fmt.Fprintf(stdout, "✔ removed expose route %s\n", name)
 	}
 
 	if remaining == 0 && !nodeEnabled && !deviceEnabled {

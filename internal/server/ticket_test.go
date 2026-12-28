@@ -1,7 +1,9 @@
 package server
 
 import (
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -541,5 +543,121 @@ func TestConnectTicketUpstreamResolution(t *testing.T) {
 				t.Fatalf("Node.Upstream = %q, want %q", res.Node.Upstream, wantUpstream)
 			}
 		})
+	}
+}
+
+func TestExposeHostKeyDerivationAndDomainSeparation(t *testing.T) {
+	t.Parallel()
+
+	_, priv1, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block1, err := gossh.MarshalPrivateKey(priv1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pem1 := pem.EncodeToMemory(block1)
+
+	_, priv2, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block2, err := gossh.MarshalPrivateKey(priv2, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pem2 := pem.EncodeToMemory(block2)
+
+	s1, err := New(Config{HostKeyPEM: pem1, Public: "tunn.sh"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s1.Close()
+
+	s2, err := New(Config{HostKeyPEM: pem1, Public: "tunn.sh"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+
+	sOther, err := New(Config{HostKeyPEM: pem2, Public: "tunn.sh"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sOther.Close()
+
+	if len(s1.exposeHostKey) != 32 {
+		t.Fatalf("len(exposeHostKey) = %d, want 32", len(s1.exposeHostKey))
+	}
+	if string(s1.exposeHostKey) == string(s1.ticketKey) {
+		t.Fatal("exposeHostKey must be domain-separated from ticketKey")
+	}
+
+	lbl1, err := s1.Expose.BuildHostLabel("amber-otter-3k9m2a", "web")
+	if err != nil {
+		t.Fatalf("s1 BuildHostLabel: %v", err)
+	}
+	lbl2, err := s2.Expose.BuildHostLabel("amber-otter-3k9m2a", "web")
+	if err != nil {
+		t.Fatalf("s2 BuildHostLabel: %v", err)
+	}
+	lblOther, err := sOther.Expose.BuildHostLabel("amber-otter-3k9m2a", "web")
+	if err != nil {
+		t.Fatalf("sOther BuildHostLabel: %v", err)
+	}
+	if lbl1 != lbl2 {
+		t.Fatalf("edges sharing host key derived different labels: %q vs %q", lbl1, lbl2)
+	}
+	if lbl1 == lblOther {
+		t.Fatalf("edges with different host keys derived identical label %q", lbl1)
+	}
+	if strings.Contains(lbl1, "amber-otter-3k9m2a") {
+		t.Fatalf("label %q leaked roomID", lbl1)
+	}
+
+	// Ephemeral host key (neither HostKeyPEM nor HostKeyPath set) derives a valid 32-byte key.
+	sEph, err := New(Config{Public: "tunn.sh"})
+	if err != nil {
+		t.Fatalf("New(ephemeral): %v", err)
+	}
+	defer sEph.Close()
+	if len(sEph.exposeHostKey) != 32 {
+		t.Fatalf("ephemeral exposeHostKey len = %d, want 32", len(sEph.exposeHostKey))
+	}
+	if _, err := sEph.Expose.BuildHostLabel("amber-otter-3k9m2a", "web"); err != nil {
+		t.Fatalf("ephemeral BuildHostLabel: %v", err)
+	}
+
+	// Non-Ed25519 (ECDSA) host key also derives deterministic exposeHostKey via PKCS#8 IKM.
+	ecPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecBlock, err := gossh.MarshalPrivateKey(ecPriv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecPEM := pem.EncodeToMemory(ecBlock)
+	sEC1, err := New(Config{HostKeyPEM: ecPEM, Public: "tunn.sh"})
+	if err != nil {
+		t.Fatalf("New(ecdsa 1): %v", err)
+	}
+	defer sEC1.Close()
+	sEC2, err := New(Config{HostKeyPEM: ecPEM, Public: "tunn.sh"})
+	if err != nil {
+		t.Fatalf("New(ecdsa 2): %v", err)
+	}
+	defer sEC2.Close()
+	ecLbl1, err := sEC1.Expose.BuildHostLabel("amber-otter-3k9m2a", "web")
+	if err != nil {
+		t.Fatalf("sEC1 BuildHostLabel: %v", err)
+	}
+	ecLbl2, err := sEC2.Expose.BuildHostLabel("amber-otter-3k9m2a", "web")
+	if err != nil {
+		t.Fatalf("sEC2 BuildHostLabel: %v", err)
+	}
+	if ecLbl1 != ecLbl2 {
+		t.Fatalf("ECDSA edges derived different labels: %q vs %q", ecLbl1, ecLbl2)
 	}
 }

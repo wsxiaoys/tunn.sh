@@ -420,7 +420,7 @@ func (s *exposeSupervisor) Count() int {
 }
 
 // List returns live statuses for all active workers in deterministic order
-// (default "" route first, then alphabetical by Name). Returns nil when empty.
+// (alphabetical by Name). Returns nil when empty.
 func (s *exposeSupervisor) List() []exposeStatus {
 	s.mu.Lock()
 	if len(s.workers) == 0 {
@@ -510,9 +510,6 @@ func (w *exposeWorker) activeRelay() string {
 }
 
 func (w *exposeWorker) label() string {
-	if w.rule.Name == "" {
-		return "default"
-	}
 	return w.rule.Name
 }
 
@@ -885,10 +882,7 @@ func buildExposeSSHSpec(
 		args = append(args, "-p", port)
 	}
 
-	fwdSpec := "80:" + rule.Target
-	if rule.Name != "" {
-		fwdSpec = rule.Name + ":80:" + rule.Target
-	}
+	fwdSpec := rule.Name + ":80:" + rule.Target
 	args = append(args, "-R", fwdSpec)
 	args = append(args, "expose@"+host)
 

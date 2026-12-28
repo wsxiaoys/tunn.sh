@@ -53,7 +53,7 @@ flowchart LR
 | --- | --- | --- |
 | **Interactive sessions & files** | Terminal I/O, shell commands, environment variables, SFTP file contents, and SSH agent forwarding traffic. | Connection timing, source IPs, which caller reached which node, and byte volume when using the central relay fallback. |
 | **Port forwarding & `tunn up`** | Loopback HTTP/HTTPS/WebSocket traffic forwarded via `ssh -L`, `ssh -D`, `tunn up`, or the in-app browser. | None beyond the outer SSH tunnel metadata above (local loopback targets are only visible inside the encrypted SSH channel). |
-| **Public web expose (`ssh -R`, opt-in)** | Local services not forwarded with `-R`, and SSH private keys. | **Plaintext HTTP/WebSocket/SSE traffic** on explicitly forwarded `-R` routes (outside the E2EE blind-relay invariant), public route hostnames (`<room-id>.<expose-domain>` / `<name>-<room-id>.<expose-domain>`), Basic Auth credentials when `--auth` is set, and request/byte telemetry. Disabled unless `--expose-domain` / `TUNN_EXPOSE_DOMAIN` is configured. |
+| **Public web expose (`ssh -R`, opt-in)** | Local services not forwarded with `-R`, and SSH private keys. | **Plaintext HTTP/WebSocket/SSE traffic** on explicitly forwarded `-R` routes (outside the E2EE blind-relay invariant), public route hostnames (`<name>-<hmac8>.<expose-domain>`, derived via a server-keyed HMAC over `(room.ID, name)` without exposing `room.ID`), Basic Auth credentials when `--auth` is set, and request/byte telemetry. Disabled unless `--expose-domain` / `TUNN_EXPOSE_DOMAIN` is configured. |
 | **Exit Node & Mobile System VPN** | Outbound TCP/UDP payloads and target destinations routed over end-to-end `tunn-exit/1` QUIC (pinned to the exit node's `host_ed25519`), either directly or via a blind in-room peer relay or external AMP Geneve UDP forwarder. Exit traffic never traverses the central TCP relay. | Direct-link and peer/AMP relay signaling metadata only (which caller requested candidates or peer/AMP relays for which exit node, plus sanitized caller/callee public network anchors—public IP, region, and public candidates—sent to configured AMP upstreams, and outer UDP endpoints/byte volume when a peer or AMP relay is used). |
 | **Identity & keys** | SSH private keys (device, app, and node `host_ed25519` private keys never leave their host). | SSH public keys and SHA-256 fingerprints, room membership, and member roles (`ssh`, `app`, `node`). |
 | **Node directory & presence** | Local filesystem, `~/.config/tunn.sh/NOTES.md` Markdown body (read only over E2EE SSH), running processes, or shell contents. | Node names, optional `NOTES.md` YAML frontmatter `description:` (up to 240 runes, cached for up to 30 days while offline), OS/arch platform, NAT class, holding-edge region, online/offline status, and direct-link candidates during signaling. |
@@ -230,6 +230,15 @@ content:
   Auth, and proxies plaintext HTTP/1.1, WebSocket, and SSE streams to the
   forwarding OpenSSH client (and over `interedge` when a request lands on a peer
   edge):
+  - **Server-keyed HMAC hostnames (`<name>-<hmac8>`):** Every expose route
+    requires a DNS-label route `<name>` (1..54 chars); unnamed/wildcard binds
+    are rejected. The server derives a 32-byte key from the SSH host private key
+    via `HKDF-SHA256` (`info = "tunn.sh/expose-host/v1"`) and computes an
+    8-character lowercase base32 (40-bit) suffix from
+    `HMAC-SHA256(exposeHostKey, normRoomID + "\x00" + normName)`. Because the
+    suffix is keyed server-side per `(room.ID, name)`, `room.ID` is never
+    disclosed in public URLs and distinct route names in the same room receive
+    unrelated suffixes.
   - **Hard Host isolation:** Public expose is served exclusively on a dedicated
     `--expose-domain` (for example `expose.example.com`), never on `*.tunn.sh`.
     The top-level `edgehttp` handler dispatches requests matching
@@ -418,20 +427,18 @@ We prefer to be explicit about where trust still exists today:
    services on online room nodes via the pooled `ssh -D` proxy. Isolate host
    loopback (e.g., separate network namespace) when running untrusted local
    sandboxes alongside `tunn up`.
-7. **Opt-in public expose (`ssh -R`) L7 boundary & `room.ID` / `LANAuthToken` trade-off:**
-   Exposing a local HTTP service with `ssh -R ... expose@tunn.sh` intentionally
-   terminates TLS at the edge server (`edgehttp`) outside the E2EE blind-relay
-   invariant, so the edge server sees plaintext HTTP/WebSocket/SSE payloads for
-   that tunnel. In addition, room-scoped expose URLs
-   (`https://<room-id>.<expose-domain>` and
-   `https://<name>-<room-id>.<expose-domain>`) disclose `room.ID` to anyone who
-   receives the public URL. Because `room.ID` is the hash input for
-   `mdns.LANAuthToken(room)` (`internal/x/link/internal/mdns/token.go`), an
-   attacker on the same LAN who learns a public expose URL can derive the
-   room's mDNS LAN direct-link admission token. That token only gates off-relay
-   LAN QUIC connection admission; reaching any node still requires inner SSH
-   public-key authentication with an authorized room key and pinned host-key
-   verification.
+7. **Opt-in public expose (`ssh -R`) L7 boundary:**
+   Exposing a local HTTP service with `ssh -R <name>:80:... expose@tunn.sh`
+   intentionally terminates TLS at the edge server (`edgehttp`) outside the E2EE
+   blind-relay invariant, so the edge server sees plaintext HTTP/WebSocket/SSE
+   payloads for that tunnel. Public expose hostnames have the form
+   `https://<name>-<hmac8>.<expose-domain>`, where `<hmac8>` is an 8-character
+   lowercase base32 (40-bit) suffix derived from
+   `HMAC-SHA256(exposeHostKey, normRoomID + "\x00" + normName)` using an
+   `HKDF-SHA256` key (`tunn.sh/expose-host/v1`) derived from the SSH host
+   private key. Because the suffix is server-keyed per `(room.ID, name)`,
+   neither `room.ID` (nor `mdns.LANAuthToken(room)`) nor sibling route names in
+   the same room can be derived or enumerated from a public expose URL.
 
 ---
 
@@ -457,4 +464,4 @@ We prefer to be explicit about where trust still exists today:
 | Mobile System VPN (gVisor userspace netstack, Fake-IP DNS, OS TUN fd bridge) | [internal/tun/engine.go](../internal/tun/engine.go), [internal/tun/stack.go](../internal/tun/stack.go), [internal/tun/dns.go](../internal/tun/dns.go), [internal/tun/device.go](../internal/tun/device.go) |
 | Self-update URL prefix pinning (`DefaultAllowedURLPrefix`, `ValidateDownloadURL`, SSH fallback refusal) | [internal/selfupdate/selfupdate.go](../internal/selfupdate/selfupdate.go) |
 | Locally rendered built-in `SKILL.md` & room ID validation (`ValidRoom`, `InstallRoom`) | [internal/skill/skill.go](../internal/skill/skill.go), [internal/node/skill.go](../internal/node/skill.go), [internal/clientsync/sync.go](../internal/clientsync/sync.go), [cmd/tunn/install.go](../cmd/tunn/install.go) |
-| Opt-in public web expose (`ssh -R` edge forwarding, route leases & revocation, Host-isolated `edgehttp` proxy, `X-Tunn-*` stripping, `interedge` HTTP/WS/SSE forwarding) | [internal/expose/hostname.go](../internal/expose/hostname.go), [internal/expose/registry.go](../internal/expose/registry.go), [internal/server/expose.go](../internal/server/expose.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go), [internal/edgehttp/expose.go](../internal/edgehttp/expose.go), [internal/interedge/splice.go](../internal/interedge/splice.go) |
+| Opt-in public web expose (`ssh -R` edge forwarding, HMAC hostname derivation, route leases & revocation, Host-isolated `edgehttp` proxy, `X-Tunn-*` stripping, `interedge` HTTP/WS/SSE forwarding) | [internal/expose/hostname.go](../internal/expose/hostname.go), [internal/expose/registry.go](../internal/expose/registry.go), [internal/server/ticket.go](../internal/server/ticket.go), [internal/server/expose.go](../internal/server/expose.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go), [internal/edgehttp/expose.go](../internal/edgehttp/expose.go), [internal/interedge/splice.go](../internal/interedge/splice.go) |

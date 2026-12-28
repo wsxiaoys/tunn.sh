@@ -144,7 +144,7 @@ func (rt *Route) invokeClose() {
 // RegisterParams describes a new local expose route to register.
 type RegisterParams struct {
 	RoomID    string
-	Name      string // empty for default "<room-id>", non-empty for "<name>-<room-id>"
+	Name      string // required route name ("web", "api", ...); produces "<name>-<hmac8>"
 	MemberKey string
 	Handler   http.Handler
 	Transport http.RoundTripper
@@ -174,6 +174,10 @@ type RoomChangeNotifier interface {
 
 // Options configures a Registry.
 type Options struct {
+	// HostKey is the server-derived secret key used to compute HMAC-SHA256
+	// expose host suffixes ("<name>-<hmac8>"). Required for Register and
+	// BuildHostLabel.
+	HostKey []byte
 	// Store is the room store consulted by Recheck to verify member status.
 	// Nil disables revocation rechecks.
 	Store store.Store
@@ -200,6 +204,7 @@ type Options struct {
 // leases, and tears down routes when owning room members are revoked or
 // restricted.
 type Registry struct {
+	hostKey       []byte
 	st            store.Store
 	redis         *redis.Client
 	edgeID        string
@@ -245,8 +250,13 @@ func New(ctx context.Context, opts Options) *Registry {
 		sweep = DefaultSweepInterval
 	}
 
+	var hostKey []byte
+	if len(opts.HostKey) > 0 {
+		hostKey = append([]byte(nil), opts.HostKey...)
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	r := &Registry{
+		hostKey:       hostKey,
 		st:            opts.Store,
 		redis:         opts.Redis,
 		edgeID:        opts.EdgeID,
@@ -286,9 +296,18 @@ func (r *Registry) Register(params RegisterParams) (*Route, error) {
 	return r.RegisterContext(ctx, params)
 }
 
+// BuildHostLabel computes the server-keyed expose host label ("<name>-<hmac8>")
+// using the registry's configured HostKey.
+func (r *Registry) BuildHostLabel(roomID, name string) (string, error) {
+	if r == nil {
+		return "", ErrMissingHostKey
+	}
+	return BuildHostLabel(r.hostKey, roomID, name)
+}
+
 // RegisterContext behaves like Register using ctx for Redis operations.
 func (r *Registry) RegisterContext(ctx context.Context, params RegisterParams) (*Route, error) {
-	label, err := BuildHostLabel(params.RoomID, params.Name)
+	label, err := r.BuildHostLabel(params.RoomID, params.Name)
 	if err != nil {
 		return nil, err
 	}

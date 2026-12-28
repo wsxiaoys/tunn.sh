@@ -39,6 +39,11 @@ const DefaultPanelPort = 22879
 // default for all HTTP <node>.tunn:<port> origins without an explicit override.
 const RewriteWildcard = "*"
 
+// MaxExposeNameLen is the maximum length of an expose route name so
+// "<name>-<hmac8>" fits within RFC 1035/1123's 63-character DNS label limit
+// (63 - 1 hyphen - 8 suffix chars = 54).
+const MaxExposeNameLen = naming.MaxDNSLabelLen - 1 - 8
+
 // NodePrefs stores persistent local node daemon settings.
 type NodePrefs struct {
 	Enabled    bool   `json:"enabled,omitempty"`
@@ -55,23 +60,23 @@ type DevicePrefs struct {
 
 // ExposeRule configures one persistent public HTTP expose tunnel (`tunn expose`).
 type ExposeRule struct {
-	Name         string `json:"name,omitempty"` // "" = default room URL; else validated DNS label ("web", "api", ...)
-	Target       string `json:"target"`         // normalized host:port, e.g. "127.0.0.1:3000"
+	Name         string `json:"name"`   // required validated DNS label ("web", "api", ...; 1..54 chars)
+	Target       string `json:"target"` // normalized host:port, e.g. "127.0.0.1:3000"
 	PreserveHost bool   `json:"preserve_host,omitempty"`
 	Auth         string `json:"auth,omitempty"` // optional "user:pass"
 }
 
-// NormalizeExposeName normalizes an expose route name (lowercase, trimmed).
-// Empty name denotes the default room URL and is returned as "".
-// Non-empty names must be a valid single DNS label (naming.ValidDNSLabel).
+// NormalizeExposeName normalizes and validates an expose route name
+// (lowercase, trimmed). Route names are required and must be a valid single
+// DNS label of at most MaxExposeNameLen (54) characters.
 func NormalizeExposeName(name string) (string, error) {
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" {
-		return "", nil
+		return "", errors.New("expose: route name is required (--name <name>)")
 	}
 	norm := strings.ToLower(trimmed)
-	if !naming.ValidDNSLabel(norm) {
-		return "", fmt.Errorf("expose: invalid bind name (must be lowercase a-z, 0-9, -, no leading/trailing -, total label <= %d chars): %q", naming.MaxDNSLabelLen, trimmed)
+	if len(norm) > MaxExposeNameLen || !naming.ValidDNSLabel(norm) {
+		return "", fmt.Errorf("expose: invalid bind name (must be 1..%d chars of lowercase a-z, 0-9, -, no leading/trailing -): %q", MaxExposeNameLen, trimmed)
 	}
 	return norm, nil
 }
@@ -188,11 +193,7 @@ func NormalizeExposeRules(rules []ExposeRule) ([]ExposeRule, error) {
 			return nil, err
 		}
 		if _, dup := seen[norm.Name]; dup {
-			label := norm.Name
-			if label == "" {
-				label = "default"
-			}
-			return nil, fmt.Errorf("expose: duplicate route name %q", label)
+			return nil, fmt.Errorf("expose: duplicate route name %q", norm.Name)
 		}
 		seen[norm.Name] = struct{}{}
 		out = append(out, norm)
@@ -260,6 +261,9 @@ func RemoveExposeRule(rules []ExposeRule, name string) ([]ExposeRule, bool) {
 	target := strings.ToLower(strings.TrimSpace(name))
 	if len(rules) == 0 {
 		return nil, false
+	}
+	if target == "" {
+		return rules, false
 	}
 	out := make([]ExposeRule, 0, len(rules))
 	removed := false

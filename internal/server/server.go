@@ -146,6 +146,7 @@ type Server struct {
 	execSigner    ed25519.PrivateKey
 	execClient    *http.Client
 	ticketKey     []byte
+	exposeHostKey []byte
 
 	wakeGroup   singleflight.Group
 	wakeTimeout time.Duration
@@ -156,32 +157,6 @@ func New(cfg Config) (*Server, error) {
 	var m *metrics.Metrics
 	if cfg.MetricsAddr != "" {
 		m = metrics.New(cfg.EdgeRegion)
-	}
-	lv, err := openLive(cfg, m)
-	if err != nil {
-		return nil, err
-	}
-	var s *Server
-	ok := false
-	defer func() {
-		if !ok {
-			if s != nil {
-				_ = s.Close()
-			} else {
-				lv.close()
-			}
-		}
-	}()
-	clients, err := loadClientSet(cfg.ClientPath, cfg.ClientsDir)
-	if err != nil {
-		return nil, err
-	}
-	dlBaseURL, err := validateDownloadBaseURL(cfg.DownloadBaseURL)
-	if err != nil {
-		return nil, err
-	}
-	if dlBaseURL == "" && !clients.empty() && !clients.hasLocalFiles() {
-		dlBaseURL = DefaultDownloadBaseURL
 	}
 	if cfg.AppURL == "" {
 		cfg.AppURL = DefaultAppURL
@@ -196,24 +171,13 @@ func New(cfg Config) (*Server, error) {
 		execClient = newExecHTTPClient()
 	}
 	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
-	s = &Server{
-		Mesh:              lv.mesh,
-		Pair:              lv.pair,
-		Expose:            lv.expose,
-		InterEdge:         lv.interEdge,
-		Peers:             lv.peers,
-		EdgeAddr:          lv.edgeAddr,
-		Live:              lv.desc,
+	s := &Server{
 		Public:            ParsePublic(cfg.Public),
 		AppURL:            cfg.AppURL,
-		DownloadBaseURL:   dlBaseURL,
 		ExposeDomain:      normalizeExposeDomain(cfg.ExposeDomain),
 		relayURL:          cfg.RelayURL,
 		shutdownCtx:       shutdownCtx,
 		shutdownCancel:    shutdownCancel,
-		meshStop:          lv.stopMesh,
-		clients:           clients,
-		callers:           newCallerSessions(lv.mesh.Store),
 		proxyProtocol:     cfg.SSHProxyProtocol,
 		sshLimiter:        defaultSSHConnLimiter(),
 		roomCreateLimiter: defaultRoomCreateLimiter(),
@@ -222,6 +186,47 @@ func New(cfg Config) (*Server, error) {
 		execUpstreams:     execUpstreams,
 		execClient:        execClient,
 	}
+	var lv live
+	lvAttached := false
+	ok := false
+	defer func() {
+		if !ok {
+			if !lvAttached {
+				lv.close()
+			}
+			_ = s.Close()
+		}
+	}()
+	if err := s.initSSH(cfg); err != nil {
+		return nil, err
+	}
+	lv, err = openLive(cfg, m, s.exposeHostKey)
+	if err != nil {
+		return nil, err
+	}
+	clients, err := loadClientSet(cfg.ClientPath, cfg.ClientsDir)
+	if err != nil {
+		return nil, err
+	}
+	dlBaseURL, err := validateDownloadBaseURL(cfg.DownloadBaseURL)
+	if err != nil {
+		return nil, err
+	}
+	if dlBaseURL == "" && !clients.empty() && !clients.hasLocalFiles() {
+		dlBaseURL = DefaultDownloadBaseURL
+	}
+	s.Mesh = lv.mesh
+	s.Pair = lv.pair
+	s.Expose = lv.expose
+	s.InterEdge = lv.interEdge
+	s.Peers = lv.peers
+	s.EdgeAddr = lv.edgeAddr
+	s.Live = lv.desc
+	s.meshStop = lv.stopMesh
+	lvAttached = true
+	s.DownloadBaseURL = dlBaseURL
+	s.clients = clients
+	s.callers = newCallerSessions(lv.mesh.Store)
 	s.Mesh.Metrics = m
 	s.initMetrics(cfg, m)
 	s.Mesh.OnRoomChanged(s.callers.recheck)
@@ -253,9 +258,6 @@ func New(cfg Config) (*Server, error) {
 		return s.DownloadBaseURL + "/" + c.filename
 	}
 	if err := s.initPush(m); err != nil {
-		return nil, err
-	}
-	if err := s.initSSH(cfg); err != nil {
 		return nil, err
 	}
 	if err := s.initWeb(cfg, m); err != nil {
@@ -381,15 +383,16 @@ func (s *Server) initSSH(cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("build ssh server: %w", err)
 	}
-	ticketKey, execSigner, err := loadHostKeyMaterial(keyCfg)
+	keyMat, err := loadHostKeyMaterial(keyCfg)
 	if err != nil {
 		return fmt.Errorf("load host key material: %w", err)
 	}
-	if len(s.execUpstreams) > 0 && len(execSigner) != ed25519.PrivateKeySize {
+	if len(s.execUpstreams) > 0 && len(keyMat.execSigner) != ed25519.PrivateKeySize {
 		return errors.New("config: --exec-upstreams requires an Ed25519 SSH host key")
 	}
-	s.ticketKey = ticketKey
-	s.execSigner = execSigner
+	s.ticketKey = keyMat.ticketKey
+	s.exposeHostKey = keyMat.exposeHostKey
+	s.execSigner = keyMat.execSigner
 	// Presence for the TUI's devices tab: attach only after the client proves
 	// possession of a known room member's key (VerifiedPublicKeyCallback), not
 	// during PublicKeyCallback which also runs on unauthenticated key-query

@@ -25,11 +25,7 @@ func fakeDaemonExposeStarter(urlFmt string) exposeStarter {
 	return func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
 		p := newFakeExposeProc()
 		go func() {
-			label := spec.Rule.Name
-			if label == "" {
-				label = "default"
-			}
-			p.writeStdout(fmt.Sprintf("tunn.sh expose active:\n  "+urlFmt+"\nPress Ctrl-C to stop.\n", label))
+			p.writeStdout(fmt.Sprintf("tunn.sh expose active:\n  "+urlFmt+"\nPress Ctrl-C to stop.\n", spec.Rule.Name))
 			<-ctx.Done()
 			p.finish(ctx.Err())
 		}()
@@ -200,10 +196,37 @@ func TestDisconnectAndDownKeepDaemonRunningForExpose(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 
-	// 1. Add a second expose route via CLI `tunn expose 3000 --auth dev:secret-pw`.
+	// 0. Daemon control socket rejects empty name on add/remove, and CLI rejects missing --name.
+	if _, err := dc.exposeAdd(context.Background(), exposeAddReq{Name: "", Target: "3000"}); err == nil {
+		t.Fatal("daemon exposeAdd with empty name succeeded, want error")
+	}
+	if _, err := dc.exposeRemove(context.Background(), exposeRemoveReq{Name: "", All: false}); err == nil {
+		t.Fatal("daemon exposeRemove with empty name (all=false) succeeded, want error")
+	}
+	// CLI rejects missing --name even when daemon is running.
 	var out, errb strings.Builder
-	if code := run([]string{"expose", "3000", "--auth", "dev:secret-pw"}, &out, &errb); code != 0 {
-		t.Fatalf("tunn expose 3000 exit = %d, want 0 (out=%q err=%q)", code, out.String(), errb.String())
+	if code := run([]string{"expose", "3000"}, &out, &errb); code != exitUsage {
+		t.Fatalf("tunn expose 3000 (missing --name) exit = %d, want %d", code, exitUsage)
+	}
+	// `tunn expose rm default` when no rule is literally named "default" must NOT
+	// remove sibling routes or alias an unnamed route.
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"expose", "rm", "default"}, &out, &errb); code != 0 {
+		t.Fatalf("tunn expose rm default (absent) exit = %d, want 0 (stderr=%q)", code, errb.String())
+	}
+	if !strings.Contains(errb.String(), `route "default" not found`) {
+		t.Fatalf("tunn expose rm default stderr = %q, want not found", errb.String())
+	}
+	if l, err := dc.exposeList(context.Background()); err != nil || len(l.Rules) != 1 || l.Rules[0].Name != "api" {
+		t.Fatalf("after rm missing default: list=(%+v, %v), want [api]", l, err)
+	}
+
+	// 1. Add a second expose route literally named "default" via CLI.
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"expose", "3000", "--name", "default", "--auth", "dev:secret-pw"}, &out, &errb); code != 0 {
+		t.Fatalf("tunn expose 3000 --name default exit = %d, want 0 (out=%q err=%q)", code, out.String(), errb.String())
 	}
 	if !strings.Contains(out.String(), "https://default-room.expose.example.com") {
 		t.Fatalf("tunn expose stdout missing URL:\n%s", out.String())
@@ -261,11 +284,17 @@ func TestDisconnectAndDownKeepDaemonRunningForExpose(t *testing.T) {
 		t.Fatalf("ls --json returned %d rules, want 2: %+v", len(listResp.Rules), listResp.Rules)
 	}
 
-	// 5. Removing one route (`tunn expose rm default`) keeps daemon alive for `api`.
+	// 5. Removing the literal "default" route (`tunn expose rm default`) keeps daemon alive for `api`.
 	out.Reset()
 	errb.Reset()
 	if code := run([]string{"expose", "rm", "default"}, &out, &errb); code != 0 {
 		t.Fatalf("tunn expose rm default exit = %d, want 0 (stderr=%q)", code, errb.String())
+	}
+	// Missing <name> without --all is rejected.
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"expose", "rm"}, &out, &errb); code != exitUsage {
+		t.Fatalf("tunn expose rm (no args) exit = %d, want %d", code, exitUsage)
 	}
 	if !dc.probe() {
 		t.Fatal("daemon stopped while route 'api' was still active")

@@ -300,9 +300,6 @@ func writeExposeStatus(w io.Writer, rules []exposeStatus) {
 	fmt.Fprintf(w, "tunn expose: %d route(s)\n", len(rules))
 	for _, r := range rules {
 		name := r.Name
-		if name == "" {
-			name = "default"
-		}
 		detail := r.State
 		if r.URL != "" {
 			detail = r.URL + " (" + r.State + ")"

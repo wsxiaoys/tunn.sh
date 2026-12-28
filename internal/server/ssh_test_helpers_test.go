@@ -54,7 +54,7 @@ func testKey(t *testing.T) string {
 // when empty) and closes it on test cleanup.
 func newSSHTestServer(t *testing.T, cfg Config) *Server {
 	t.Helper()
-	if cfg.HostKeyPath == "" {
+	if cfg.HostKeyPath == "" && len(cfg.HostKeyPEM) == 0 {
 		cfg.HostKeyPath = filepath.Join(t.TempDir(), "host_ed25519")
 	}
 	if cfg.Public == "" {

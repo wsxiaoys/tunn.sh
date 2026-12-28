@@ -119,9 +119,9 @@ func TestBuildExposeSSHSpecAndRedaction(t *testing.T) {
 		t.Fatalf("redactExposeText leaked password: %s", redactedLine)
 	}
 
-	// Default unnamed rule with :443 fallback ProxyCommand.
+	// Named rule with :443 fallback ProxyCommand and no optional flags.
 	defSpec := buildExposeSSHSpec(
-		prefs.ExposeRule{Name: "", Target: "127.0.0.1:3000"},
+		prefs.ExposeRule{Name: "web", Target: "127.0.0.1:3000"},
 		"tunn.sh",
 		[]string{"ssh", "-i", "/tmp/key"},
 		true,
@@ -129,8 +129,8 @@ func TestBuildExposeSSHSpecAndRedaction(t *testing.T) {
 		func() (string, error) { return "/usr/local/bin/tunn", nil },
 	)
 	defJoined := strings.Join(defSpec.Args, " ")
-	if !strings.Contains(defJoined, "-R 80:127.0.0.1:3000") {
-		t.Errorf("default rule forward missing in %s", defJoined)
+	if !strings.Contains(defJoined, "-R web:80:127.0.0.1:3000") {
+		t.Errorf("named rule forward missing in %s", defJoined)
 	}
 	// On Windows, ssh443.ProxyCommand double-quotes the executable path via
 	// winQuoteExe (internal/ssh443/proxycommand.go:106), whereas POSIX leaves
@@ -178,7 +178,7 @@ func TestBuildExposeSSHSpecAndRedaction(t *testing.T) {
 	}
 
 	// Auth with space is POSIX-quoted and still redacted properly.
-	spaceRule := prefs.ExposeRule{Target: "127.0.0.1:3000", Auth: "alice:pass word"}
+	spaceRule := prefs.ExposeRule{Name: "web", Target: "127.0.0.1:3000", Auth: "alice:pass word"}
 	spaceSpec := buildExposeSSHSpec(spaceRule, "tunn.sh", nil, false, nil, nil)
 	if !strings.Contains(strings.Join(spaceSpec.Args, " "), "'alice:pass word'") {
 		t.Fatalf("expected quoted auth arg, got %v", spaceSpec.Args)
@@ -325,8 +325,8 @@ func TestExposeSupervisor443FallbackAndErrorClassification(t *testing.T) {
 		})
 		defer sup.StopAll()
 
-		sup.Upsert(prefs.ExposeRule{Target: "127.0.0.1:3000"})
-		st, ok := sup.WaitInitial(context.Background(), "", 2*time.Second)
+		sup.Upsert(prefs.ExposeRule{Name: "web", Target: "127.0.0.1:3000"})
+		st, ok := sup.WaitInitial(context.Background(), "web", 2*time.Second)
 		if !ok || st.State != exposeStateConnected || st.URL != "https://amber-otter.expose.example.com" {
 			t.Fatalf("WaitInitial = (%+v, %v), want connected over :443", st, ok)
 		}
@@ -417,13 +417,13 @@ func TestExposeSupervisorNetmonFastReconnect(t *testing.T) {
 	})
 	defer sup.StopAll()
 
-	sup.Upsert(prefs.ExposeRule{Target: "127.0.0.1:3000"})
+	sup.Upsert(prefs.ExposeRule{Name: "web", Target: "127.0.0.1:3000"})
 	<-procCh // attempt 1 fails
 
 	// Wait until worker enters reconnecting state.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if st, ok := sup.Get(""); ok && st.State == exposeStateReconnecting {
+		if st, ok := sup.Get("web"); ok && st.State == exposeStateReconnecting {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -441,7 +441,7 @@ func TestExposeSupervisorNetmonFastReconnect(t *testing.T) {
 	// Wait for attempt 2 to report connected.
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if st, ok := sup.Get(""); ok && st.State == exposeStateConnected && st.URL == "https://r2.expose.example.com" {
+		if st, ok := sup.Get("web"); ok && st.State == exposeStateConnected && st.URL == "https://r2.expose.example.com" {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -462,12 +462,12 @@ func TestExposeSupervisorNetmonFastReconnect(t *testing.T) {
 
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if st, ok := sup.Get(""); ok && st.State == exposeStateConnected && st.URL == "https://r3.expose.example.com" {
+		if st, ok := sup.Get("web"); ok && st.State == exposeStateConnected && st.URL == "https://r3.expose.example.com" {
 			return
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	st, _ := sup.Get("")
+	st, _ := sup.Get("web")
 	t.Fatalf("final status = %+v, want connected to r3", st)
 }
 
@@ -582,9 +582,9 @@ func TestExposeSupervisorUpsertRestartsOnRelayChange(t *testing.T) {
 	})
 	defer sup.StopAll()
 
-	rule := prefs.ExposeRule{Target: "127.0.0.1:3000"}
+	rule := prefs.ExposeRule{Name: "web", Target: "127.0.0.1:3000"}
 	sup.Upsert(rule)
-	st, ok := sup.WaitInitial(context.Background(), "", 2*time.Second)
+	st, ok := sup.WaitInitial(context.Background(), "web", 2*time.Second)
 	if !ok || st.State != exposeStateConnected || st.URL != "https://room.relay-a.example.test" {
 		t.Fatalf("initial status = (%+v, %v), want connected on relay-a", st, ok)
 	}
@@ -605,7 +605,7 @@ func TestExposeSupervisorUpsertRestartsOnRelayChange(t *testing.T) {
 	relayMu.Unlock()
 
 	sup.Upsert(rule)
-	st, ok = sup.WaitInitial(context.Background(), "", 2*time.Second)
+	st, ok = sup.WaitInitial(context.Background(), "web", 2*time.Second)
 	if !ok || st.State != exposeStateConnected || st.URL != "https://room.relay-b.example.test:2222" {
 		t.Fatalf("post-relay-change status = (%+v, %v), want connected on relay-b", st, ok)
 	}
@@ -653,12 +653,18 @@ func TestExposeCLIParsingAndForegroundMode(t *testing.T) {
 		}
 	}
 
-	// Invalid arguments rejected cleanly.
+	// Invalid arguments rejected cleanly (including missing --name and missing rm target).
 	for _, bad := range [][]string{
-		{"expose", "notaport"},
+		{"expose", "3000"},
+		{"expose", "3000", "--name", ""},
+		{"expose", "3000", "--name", "   "},
+		{"expose", "3000", "--name", strings.Repeat("a", prefs.MaxExposeNameLen+1)},
+		{"expose", "notaport", "--name", "web"},
 		{"expose", "3000", "--name", "bad.name"},
-		{"expose", "3000", "--auth", "nocolon"},
+		{"expose", "3000", "--name", "web", "--auth", "nocolon"},
+		{"expose", "rm"},
 		{"expose", "rm", "web", "--all"},
+		{"expose", "rm", "bad.name"},
 		{"expose", "ls", "extra"},
 	} {
 		out.Reset()
@@ -778,7 +784,7 @@ func TestExposeSupervisorExponentialBackoffAndReset(t *testing.T) {
 	})
 	defer sup.StopAll()
 
-	sup.Upsert(prefs.ExposeRule{Target: "127.0.0.1:3000"})
+	sup.Upsert(prefs.ExposeRule{Name: "web", Target: "127.0.0.1:3000"})
 	select {
 	case <-doneCh:
 	case <-time.After(5 * time.Second):
