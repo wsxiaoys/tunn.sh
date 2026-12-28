@@ -37,7 +37,7 @@ const (
 	// peek, so a definitive server error is surfaced instead of a bare EOF.
 	relayStderrGrace = 2 * time.Second
 	// controlMasterProbeTimeout bounds each best-effort ControlMaster probe
-	// (`ssh -O check` / `ssh -O exit`) so a hung socket can never stall a dial.
+	// (`ssh -O check` / `ssh -O stop`) so a hung socket can never stall a dial.
 	controlMasterProbeTimeout = 5 * time.Second
 )
 
@@ -428,10 +428,18 @@ func (t *Transport) DialRelay(ctx context.Context) (link.Duplex, error) {
 			case <-waited:
 			case <-time.After(relayStderrGrace):
 			}
+			isTimeout := timedOut.Load() || !stopped
+			if isTimeout {
+				// Retire a potentially half-open ControlMaster with `-O stop`
+				// (unlinking the socket for subsequent callers without killing
+				// unrelated live sessions) so a zombie master cannot trap later
+				// invocations for the full ControlPersist window.
+				t.stopControlMaster(ctx)
+			}
 			if msg := strings.TrimSpace(errb.String()); msg != "" {
 				return nil, errors.New(msg)
 			}
-			if timedOut.Load() || !stopped {
+			if isTimeout {
 				return nil, context.DeadlineExceeded
 			}
 			return nil, err
@@ -455,6 +463,8 @@ func (t *Transport) baseArgsFor(goos string, batch bool, proxyCmd string) []stri
 	args := []string{
 		"-T",
 		"-o", "ConnectTimeout=5",
+		"-o", "ServerAliveInterval=15",
+		"-o", "ServerAliveCountMax=2",
 	}
 	if goos != "windows" {
 		args = append(args,
@@ -503,39 +513,54 @@ func (t *Transport) ensureControlMaster(ctx context.Context) {
 	t.ensureControlMasterFor(runtime.GOOS, ctx)
 }
 
-func (t *Transport) ensureControlMasterFor(goos string, ctx context.Context) {
-	if goos != "windows" {
-		if len(t.sshCmd) == 0 {
-			return
-		}
-		t.proxyMu.Lock()
-		forceReset := t.resetControlMaster
-		t.resetControlMaster = false
-		t.proxyMu.Unlock()
+func (t *Transport) runControlMasterOp(goos string, ctx context.Context, op string) error {
+	if goos == "windows" || len(t.sshCmd) == 0 {
+		return nil
+	}
+	ctrlPath := t.controlPath()
+	host, port := ssh443.SplitRelay(t.relay)
+	pctx, cancel := context.WithTimeout(ctx, controlMasterProbeTimeout)
+	defer cancel()
+	args := make([]string, 0, len(t.sshCmd)-1+7)
+	args = append(args, t.sshCmd[1:]...)
+	args = append(args, "-O", op, "-o", "ControlPath="+ctrlPath)
+	if port != "" && port != "22" {
+		args = append(args, "-p", port)
+	}
+	args = append(args, host)
+	cmd := exec.CommandContext(pctx, t.sshCmd[0], args...)
+	cmd.Env = env.SubprocessEnv()
+	return cmd.Run()
+}
 
-		ctrlPath := t.controlPath()
-		host, port := ssh443.SplitRelay(t.relay)
-		run := func(op string) error {
-			pctx, cancel := context.WithTimeout(ctx, controlMasterProbeTimeout)
-			defer cancel()
-			args := make([]string, 0, len(t.sshCmd)-1+7)
-			args = append(args, t.sshCmd[1:]...)
-			args = append(args, "-O", op, "-o", "ControlPath="+ctrlPath)
-			if port != "" && port != "22" {
-				args = append(args, "-p", port)
-			}
-			args = append(args, host)
-			cmd := exec.CommandContext(pctx, t.sshCmd[0], args...)
-			cmd.Env = env.SubprocessEnv()
-			return cmd.Run()
-		}
-		if forceReset {
-			_ = run("exit")
-			return
-		}
-		if err := run("check"); err != nil {
-			_ = run("exit")
-		}
+func (t *Transport) stopControlMaster(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// Detach caller cancellation so `-O stop` still retires a zombie
+	// ControlMaster when ctx expired concurrently with DialRelay's readiness
+	// timeout; runControlMasterOp still bounds it with controlMasterProbeTimeout.
+	_ = t.runControlMasterOp(runtime.GOOS, context.WithoutCancel(ctx), "stop")
+}
+
+func (t *Transport) ensureControlMasterFor(goos string, ctx context.Context) {
+	if goos == "windows" || len(t.sshCmd) == 0 {
+		return
+	}
+	t.proxyMu.Lock()
+	forceReset := t.resetControlMaster
+	t.resetControlMaster = false
+	t.proxyMu.Unlock()
+
+	// Always use `-O stop` (MUX_C_STOP_LISTENING), never `-O exit`, so retiring
+	// a stale master unlinks the socket for new callers without killing
+	// unrelated live SSH/SCP/SFTP/diag sessions sharing the master.
+	if forceReset {
+		_ = t.runControlMasterOp(goos, ctx, "stop")
+		return
+	}
+	if err := t.runControlMasterOp(goos, ctx, "check"); err != nil {
+		_ = t.runControlMasterOp(goos, ctx, "stop")
 	}
 }
 

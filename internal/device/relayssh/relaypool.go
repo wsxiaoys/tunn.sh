@@ -43,6 +43,13 @@ const defaultRelayKeepAliveInterval = 30 * time.Second
 // request may wait for a reply before the connection is declared dead.
 const defaultRelayKeepAliveTimeout = 10 * time.Second
 
+// Signal stream liveness probe defaults, matching internal/device/cli.
+const (
+	defaultSignalPingThreshold     = 2500 * time.Millisecond
+	defaultSignalIdlePingThreshold = 5 * time.Second
+	defaultSignalPingTimeout       = 2500 * time.Millisecond
+)
+
 // RelayPool shares warm relay SSH connections across RelayClient instances.
 //
 // The zero value is a usable, empty pool. The process-wide DefaultRelayPool is
@@ -58,16 +65,19 @@ type RelayPool struct {
 	reaperDone chan struct{}
 
 	// Test seams (zero values fall back to production defaults).
-	idleTimeout       time.Duration
-	sweepInterval     time.Duration
-	setupTimeout      time.Duration
-	watchSetupTimeout time.Duration
-	muxSetupTimeout   time.Duration
-	keepAliveInterval time.Duration
-	keepAliveTimeout  time.Duration
-	now               func() time.Time
-	onReaperSweep     func()
-	onExecStdout      func(n int)
+	idleTimeout             time.Duration
+	sweepInterval           time.Duration
+	setupTimeout            time.Duration
+	watchSetupTimeout       time.Duration
+	muxSetupTimeout         time.Duration
+	keepAliveInterval       time.Duration
+	keepAliveTimeout        time.Duration
+	signalPingThreshold     time.Duration
+	signalIdlePingThreshold time.Duration
+	signalPingTimeout       time.Duration
+	now                     func() time.Time
+	onReaperSweep           func()
+	onExecStdout            func(n int)
 }
 
 func (p *RelayPool) effectiveIdleTimeout() time.Duration {
@@ -141,6 +151,51 @@ func (p *RelayPool) effectiveKeepAliveTimeout() time.Duration {
 		return d
 	}
 	return defaultRelayKeepAliveTimeout
+}
+
+func (p *RelayPool) effectiveSignalPingThreshold() time.Duration {
+	if p == nil {
+		return defaultSignalPingThreshold
+	}
+	p.mu.Lock()
+	d := p.signalPingThreshold
+	p.mu.Unlock()
+	if d < 0 {
+		return 0
+	}
+	if d > 0 {
+		return d
+	}
+	return defaultSignalPingThreshold
+}
+
+func (p *RelayPool) effectiveSignalIdlePingThreshold() time.Duration {
+	if p == nil {
+		return defaultSignalIdlePingThreshold
+	}
+	p.mu.Lock()
+	d := p.signalIdlePingThreshold
+	p.mu.Unlock()
+	if d < 0 {
+		return 0
+	}
+	if d > 0 {
+		return d
+	}
+	return defaultSignalIdlePingThreshold
+}
+
+func (p *RelayPool) effectiveSignalPingTimeout() time.Duration {
+	if p == nil {
+		return defaultSignalPingTimeout
+	}
+	p.mu.Lock()
+	d := p.signalPingTimeout
+	p.mu.Unlock()
+	if d > 0 {
+		return d
+	}
+	return defaultSignalPingTimeout
 }
 
 func (p *RelayPool) clockNow() time.Time {

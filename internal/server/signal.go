@@ -17,9 +17,16 @@ import (
 	"tunn.sh/internal/x/link"
 )
 
-// maxSignalInflight bounds the concurrent in-flight RPCs one signal session may
-// run, so a caller cannot pin unbounded node streams by pipelining requests.
-const maxSignalInflight = 16
+const (
+	// maxSignalInflight bounds the concurrent in-flight RPCs one signal session
+	// may run, so a caller cannot pin unbounded node streams by pipelining requests.
+	maxSignalInflight = 16
+	// maxSignalQueued bounds how many additional non-control requests may wait
+	// for a maxSignalInflight slot without blocking the signal reader loop, so
+	// SignalOpPing and SignalOpCancel always remain responsive under saturation
+	// while preventing unbounded goroutine/memory growth.
+	maxSignalQueued = 64
+)
 
 // cmdSignal serves `ssh -T <relay> signal`: the persistent, multiplexed
 // signaling session a `tunn dial` or embedded caller keeps open for resolve,
@@ -61,38 +68,95 @@ func (s *Server) ServeSignalStream(ctx context.Context, key, ip string, rw io.Re
 		}()
 	}
 
+	type inflightSignal struct {
+		cancel context.CancelFunc
+		seq    uint64
+	}
 	sem := make(chan struct{}, maxSignalInflight)
+	queueSem := make(chan struct{}, maxSignalInflight+maxSignalQueued)
 	var (
-		wmu sync.Mutex
-		wg  sync.WaitGroup
+		wmu        sync.Mutex
+		wg         sync.WaitGroup
+		inflightMu sync.Mutex
+		inflight   = make(map[uint64]inflightSignal)
+		nextSeq    uint64
 	)
+	emit := func(resp proto.SignalResp) error {
+		wmu.Lock()
+		err := proto.WriteSignalResp(rw, resp)
+		wmu.Unlock()
+		if err != nil {
+			_ = rw.Close()
+		}
+		return err
+	}
 	br := bufio.NewReader(rw)
 	for {
 		var req proto.SignalReq
 		if err := proto.ReadSignalReq(br, &req); err != nil {
 			break // EOF or the stream ended
 		}
-		select {
-		case sem <- struct{}{}:
-		case <-ctx.Done():
-			wg.Wait()
-			return
-		}
-		emit := func(resp proto.SignalResp) error {
-			wmu.Lock()
-			err := proto.WriteSignalResp(rw, resp)
-			wmu.Unlock()
-			if err != nil {
-				_ = rw.Close()
+		switch req.Op {
+		case proto.SignalOpPing:
+			// Zero-I/O liveness probe: answer immediately without consuming a
+			// maxSignalInflight slot so clients can verify stream health even
+			// when all handler slots are busy waiting on cold wakes.
+			_ = emit(proto.SignalResp{ID: req.ID, OK: true})
+			continue
+		case proto.SignalOpCancel:
+			// One-way cancellation control frame: cancel the in-flight or
+			// queued request matching req.ID without consuming a semaphore
+			// slot or writing a response frame.
+			inflightMu.Lock()
+			entry := inflight[req.ID]
+			inflightMu.Unlock()
+			if entry.cancel != nil {
+				entry.cancel()
 			}
-			return err
+			continue
 		}
+		if ctx.Err() != nil {
+			break
+		}
+		// Never block the reader loop on sem: acquire a bounded queue slot
+		// non-blockingly and wait for sem asynchronously inside the handler
+		// goroutine so SignalOpPing and SignalOpCancel stay responsive even
+		// when >maxSignalInflight requests are submitted.
+		select {
+		case queueSem <- struct{}{}:
+		default:
+			_ = emit(proto.SignalResp{ID: req.ID, Error: proto.SignalUnavailable})
+			continue
+		}
+		reqCtx, reqCancel := context.WithCancel(ctx)
+		nextSeq++
+		seq := nextSeq
+		inflightMu.Lock()
+		inflight[req.ID] = inflightSignal{cancel: reqCancel, seq: seq}
+		inflightMu.Unlock()
 		wg.Add(1)
-		go func(req proto.SignalReq) {
-			defer wg.Done()
+		go func(req proto.SignalReq, reqCtx context.Context, reqCancel context.CancelFunc, seq uint64) {
+			defer func() {
+				reqCancel()
+				inflightMu.Lock()
+				if cur, ok := inflight[req.ID]; ok && cur.seq == seq {
+					delete(inflight, req.ID)
+				}
+				inflightMu.Unlock()
+				<-queueSem
+				wg.Done()
+			}()
+			select {
+			case sem <- struct{}{}:
+			case <-reqCtx.Done():
+				return
+			}
 			defer func() { <-sem }()
-			s.handleSignal(ctx, key, ip, req, emit)
-		}(req)
+			if reqCtx.Err() != nil {
+				return
+			}
+			s.handleSignal(reqCtx, key, ip, req, emit)
+		}(req, reqCtx, reqCancel, seq)
 	}
 	wg.Wait()
 }
@@ -108,9 +172,19 @@ func (s *Server) ServeSignalStream(ctx context.Context, key, ip string, rw io.Re
 func (s *Server) handleSignal(ctx context.Context, key, ip string, req proto.SignalReq, emit func(proto.SignalResp) error) {
 	resp := proto.SignalResp{ID: req.ID}
 	switch req.Op {
+	case proto.SignalOpPing:
+		resp.OK = true
+		_ = emit(resp)
+
+	case proto.SignalOpCancel:
+		return
+
 	case proto.SignalOpResolve:
 		info, err := s.resolveInfo(ctx, key, req.Target)
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			resp.Error, resp.Code = err.Error(), signalErrorCode(err)
 			_ = emit(resp)
 			return
@@ -131,6 +205,9 @@ func (s *Server) handleSignal(ctx context.Context, key, ip string, req proto.Sig
 		reqLine := append(append([]byte(nil), req.Payload...), '\n')
 		line, err := s.punchExchange(ctx, key, req.Target, reqLine)
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			resp.Error, resp.Code = err.Error(), signalErrorCode(err)
 			_ = emit(resp)
 			return

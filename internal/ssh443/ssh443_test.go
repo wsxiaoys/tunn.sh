@@ -183,6 +183,24 @@ func TestProxyCommandForOS(t *testing.T) {
 	}
 }
 
+func TestAutoProxyCommandForOS(t *testing.T) {
+	t.Parallel()
+	unixGot := autoProxyCommandFor("linux", "/opt/my dir/tunn", "tunn.sh", "wss://tunn.sh:443", []string{"/home/u/my key/id_ed25519"})
+	unixWant := `'/opt/my dir/tunn' _ssh443 --tcp-host %h --tcp-port %p --relay tunn.sh -i '/home/u/my key/id_ed25519' wss://tunn.sh:443`
+	if unixGot != unixWant {
+		t.Errorf("linux autoProxyCommandFor =\n%s\nwant\n%s", unixGot, unixWant)
+	}
+
+	winGot := autoProxyCommandFor("windows", `C:\Users\dev user\.cache\tunn.sh\tunn.exe`, "tunn.sh", "wss://tunn.sh:443", []string{`C:\Users\dev user\.ssh\id_ed25519`})
+	winWant := `"C:/Users/dev user/.cache/tunn.sh/tunn.exe" _ssh443 --tcp-host "%h" --tcp-port "%p" --relay tunn.sh -i "C:/Users/dev user/.ssh/id_ed25519" wss://tunn.sh:443`
+	if winGot != winWant {
+		t.Errorf("windows autoProxyCommandFor =\n%s\nwant\n%s", winGot, winWant)
+	}
+	if strings.Contains(winGot, "'") {
+		t.Errorf("windows autoProxyCommandFor must not use single quotes: %s", winGot)
+	}
+}
+
 func startTestAgent(t *testing.T, keys ...any) string {
 	t.Helper()
 	kr := agent.NewKeyring()

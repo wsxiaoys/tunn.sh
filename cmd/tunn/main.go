@@ -129,7 +129,7 @@ const (
 
 	usageSync             = "tunn _sync [--relay <host[:port]>] [--cache <dir>] [--state <dir>]"
 	usageRefreshSSHConfig = "tunn _refresh-ssh-config [--relay <host[:port]>]"
-	usageSSH443           = "tunn _ssh443 [--tcp-host host --tcp-port port] [-i identity]... <ws|wss>://host[:port]"
+	usageSSH443           = "tunn _ssh443 [--tcp-host host --tcp-port port [--relay host[:port]]] [-i identity]... <ws|wss>://host[:port]"
 	usageSignal           = "tunn _signal [--relay <host[:port]>] [--sock <path>] [--idle <dur>] [--warm]"
 	usageDaemonInternal   = "tunn _daemon [--relay <host[:port]>] [--peer-relay=false] [--direct-port <port>] [--shell '<cmd>'] [--port 22879] [--no-panel] [--log <path>]"
 )

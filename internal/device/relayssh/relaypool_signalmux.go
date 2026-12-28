@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -17,23 +18,46 @@ import (
 
 // ── multiplexed signal stream on a pooled connection ────────────────────────
 
+// signalPingCall coalesces concurrent SignalOpPing liveness probes on one
+// relaySignalMux.
+type signalPingCall struct {
+	done chan struct{}
+	err  error
+}
+
 // relaySignalMux is one live `signal` session on a pooled relay connection. It
 // writes SignalReq lines and routes the out-of-order SignalResp lines back to
 // their callers by ID, supporting both single-response and multi-frame
-// streaming (More: true ... More: false) operations.
+// streaming (More: true ... More: false) operations, bounded SignalOpPing
+// liveness probing, and best-effort SignalOpCancel forwarding.
 type relaySignalMux struct {
-	sess   *ssh.Session
-	stdin  io.WriteCloser
-	stdout *bufio.Reader
-	errb   *syncBuffer
+	sess              *ssh.Session
+	stdin             io.WriteCloser
+	stdout            *bufio.Reader
+	errb              *syncBuffer
+	pingThreshold     time.Duration
+	idlePingThreshold time.Duration
+	pingTimeout       time.Duration
+	nowFn             func() time.Time
+	onStall           func()
 
-	mu      sync.Mutex
-	nextID  uint64
-	pending map[uint64]*signalWaiter
-	dead    error
+	mu       sync.Mutex
+	nextID   uint64
+	pending  map[uint64]*signalWaiter
+	dead     error
+	lastRecv time.Time
+	pinging  *signalPingCall
 
-	writeMu  sync.Mutex
-	closeOne sync.Once
+	writeMu    sync.Mutex
+	closeOne   sync.Once
+	retireOnce sync.Once
+}
+
+func (m *relaySignalMux) clockNow() time.Time {
+	if m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now()
 }
 
 // signalWaiter decouples readLoop from caller consumption so a slow, stopped,
@@ -104,7 +128,7 @@ func (w *signalWaiter) pop() (proto.SignalResp, bool, error) {
 }
 
 // newRelaySignalMux opens the `signal` session on cl.
-func newRelaySignalMux(cl *ssh.Client) (*relaySignalMux, error) {
+func newRelaySignalMux(cl *ssh.Client, pool *RelayPool, onStall func()) (*relaySignalMux, error) {
 	if cl == nil {
 		return nil, net.ErrClosed
 	}
@@ -128,12 +152,22 @@ func newRelaySignalMux(cl *ssh.Client) (*relaySignalMux, error) {
 		_ = sess.Close()
 		return nil, err
 	}
+	nowFn := time.Now
+	if pool != nil {
+		nowFn = pool.clockNow
+	}
 	m := &relaySignalMux{
-		sess:    sess,
-		stdin:   stdin,
-		stdout:  bufio.NewReader(stdout),
-		errb:    errb,
-		pending: map[uint64]*signalWaiter{},
+		sess:              sess,
+		stdin:             stdin,
+		stdout:            bufio.NewReader(stdout),
+		errb:              errb,
+		pingThreshold:     pool.effectiveSignalPingThreshold(),
+		idlePingThreshold: pool.effectiveSignalIdlePingThreshold(),
+		pingTimeout:       pool.effectiveSignalPingTimeout(),
+		nowFn:             nowFn,
+		onStall:           onStall,
+		pending:           map[uint64]*signalWaiter{},
+		lastRecv:          nowFn(),
 	}
 	go m.readLoop()
 	return m, nil
@@ -149,6 +183,144 @@ func signalPayload(v any) (json.RawMessage, error) {
 		return nil, err
 	}
 	return b, nil
+}
+
+// probeLiveness starts (or joins) a coalesced SignalOpPing probe on m. If the
+// ping times out or fails, runPing calls m.stall(errRelayConnStalled) — which
+// also invokes m.onStall() to retire the dead pooled relayConn promptly even
+// if the initiating caller's parentCtx already expired.
+func (m *relaySignalMux) probeLiveness() *signalPingCall {
+	if m.pingThreshold <= 0 {
+		return nil
+	}
+	m.mu.Lock()
+	if m.dead != nil {
+		m.mu.Unlock()
+		return nil
+	}
+	if m.pinging != nil {
+		call := m.pinging
+		m.mu.Unlock()
+		return call
+	}
+	call := &signalPingCall{done: make(chan struct{})}
+	m.pinging = call
+	m.nextID++
+	id := m.nextID
+	w := newSignalWaiter()
+	m.pending[id] = w
+	m.mu.Unlock()
+
+	go m.runPing(call, id, w)
+	return call
+}
+
+func (m *relaySignalMux) runPing(call *signalPingCall, id uint64, w *signalWaiter) {
+	defer func() {
+		m.mu.Lock()
+		if m.pinging == call {
+			m.pinging = nil
+		}
+		delete(m.pending, id)
+		m.mu.Unlock()
+		w.close()
+		close(call.done)
+	}()
+
+	req := proto.SignalReq{ID: id, Op: proto.SignalOpPing}
+	writeDone := make(chan error, 1)
+	go func() {
+		m.writeMu.Lock()
+		defer m.writeMu.Unlock()
+		m.mu.Lock()
+		derr := m.dead
+		m.mu.Unlock()
+		if derr != nil {
+			writeDone <- derr
+			return
+		}
+		writeDone <- proto.WriteSignalReq(m.stdin, req)
+	}()
+
+	timer := time.NewTimer(m.pingTimeout)
+	defer timer.Stop()
+
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			m.mu.Lock()
+			derr := m.dead
+			m.mu.Unlock()
+			if derr != nil {
+				call.err = derr
+				return
+			}
+			serr := fmt.Errorf("%w: signal ping write: %w", errRelayConnStalled, err)
+			m.stall(serr)
+			call.err = serr
+			return
+		}
+	case <-timer.C:
+		serr := fmt.Errorf("%w: signal ping write timeout", errRelayConnStalled)
+		m.stall(serr)
+		call.err = serr
+		return
+	}
+
+	for {
+		resp, ok, derr := w.pop()
+		if ok {
+			if !resp.OK {
+				serr := fmt.Errorf("%w: signal ping failed: %s", errRelayConnStalled, resp.Error)
+				m.stall(serr)
+				call.err = serr
+			}
+			return
+		}
+		if derr != nil {
+			call.err = derr
+			return
+		}
+		select {
+		case <-w.notify:
+		case <-timer.C:
+			serr := fmt.Errorf("%w: signal ping timeout", errRelayConnStalled)
+			m.stall(serr)
+			call.err = serr
+			return
+		}
+	}
+}
+
+// sendCancel sends a best-effort SignalOpCancel frame for id without blocking
+// indefinitely if the SSH channel is stalled on flow control.
+func (m *relaySignalMux) sendCancel(id uint64) {
+	if id == 0 {
+		return
+	}
+	m.mu.Lock()
+	dead := m.dead != nil
+	m.mu.Unlock()
+	if dead {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.writeMu.Lock()
+		defer m.writeMu.Unlock()
+		m.mu.Lock()
+		isDead := m.dead != nil
+		m.mu.Unlock()
+		if isDead {
+			return
+		}
+		_ = proto.WriteSignalReq(m.stdin, proto.SignalReq{ID: id, Op: proto.SignalOpCancel})
+	}()
+	select {
+	case <-done:
+	case <-time.After(50 * time.Millisecond):
+	}
 }
 
 // do issues one single-response signaling op over the mux and waits for its
@@ -170,13 +342,20 @@ func (m *relaySignalMux) do(parentCtx, opCtx context.Context, op, target string,
 // frame (More == false) or when onResp returns false.
 //
 // parentCtx is the caller's context and opCtx is the per-op timeout derived
-// from parentCtx. If parentCtx ends (whether Canceled or DeadlineExceeded, e.g.
-// probeUpgrade's short upgradeWindow), doStream returns errSessionAbandoned and
-// removes its pending entry without touching the shared mux or connection. Only
-// when opCtx expires while parentCtx is still live does doStream close the mux
-// and report errRelayConnStalled so withRelay retires the stalled connection
-// and retries once on a fresh dial.
+// from parentCtx. While an RPC is in flight, doStream runs bounded
+// SignalOpPing liveness probes (immediately when reusing a stream idle >
+// idlePingThreshold, and after pingThreshold of silence) so a blackholed
+// transport fails fast with errRelayConnStalled and retires the pooled
+// connection instead of hanging for 25s or being misclassified as benign
+// errSessionAbandoned under a tighter parentCtx. On client cancellation or
+// early stop, doStream sends a best-effort SignalOpCancel for the request ID.
 func (m *relaySignalMux) doStream(parentCtx, opCtx context.Context, op, target string, payload any, onResp func(proto.SignalResp) bool) error {
+	m.mu.Lock()
+	preDead := m.dead
+	m.mu.Unlock()
+	if preDead != nil {
+		return preDead
+	}
 	if err := parentCtx.Err(); err != nil {
 		return fmt.Errorf("%w: %w", errSessionAbandoned, err)
 	}
@@ -194,6 +373,7 @@ func (m *relaySignalMux) doStream(parentCtx, opCtx context.Context, op, target s
 		m.mu.Unlock()
 		return err
 	}
+	needIdlePing := m.idlePingThreshold > 0 && !m.lastRecv.IsZero() && m.clockNow().Sub(m.lastRecv) > m.idlePingThreshold
 	m.nextID++
 	id := m.nextID
 	m.pending[id] = w
@@ -217,6 +397,12 @@ func (m *relaySignalMux) doStream(parentCtx, opCtx context.Context, op, target s
 	select {
 	case err = <-writeDone:
 		if err != nil {
+			m.mu.Lock()
+			derr := m.dead
+			m.mu.Unlock()
+			if derr != nil {
+				return derr
+			}
 			if perr := parentCtx.Err(); perr != nil {
 				return fmt.Errorf("%w: %w", errSessionAbandoned, perr)
 			}
@@ -225,16 +411,19 @@ func (m *relaySignalMux) doStream(parentCtx, opCtx context.Context, op, target s
 				m.stall(serr)
 				return serr
 			}
-			m.mu.Lock()
-			derr := m.dead
-			m.mu.Unlock()
-			if derr != nil {
-				return derr
-			}
 			return err
 		}
 	case <-opCtx.Done():
+		m.mu.Lock()
+		derr := m.dead
+		m.mu.Unlock()
+		if derr != nil && errors.Is(derr, errRelayConnStalled) {
+			return derr
+		}
 		if perr := parentCtx.Err(); perr != nil {
+			if errors.Is(perr, context.DeadlineExceeded) {
+				m.probeLiveness()
+			}
 			return fmt.Errorf("%w: %w", errSessionAbandoned, perr)
 		}
 		serr := fmt.Errorf("%w: %w", errRelayConnStalled, opCtx.Err())
@@ -242,6 +431,37 @@ func (m *relaySignalMux) doStream(parentCtx, opCtx context.Context, op, target s
 		return serr
 	}
 
+	if needIdlePing {
+		m.probeLiveness()
+	}
+
+	loopDone := make(chan struct{})
+	defer close(loopDone)
+	pingDone := make(chan struct{}, 1)
+
+	var (
+		silenceTimer *time.Timer
+		silenceC     <-chan time.Time
+	)
+	if m.pingThreshold > 0 {
+		silenceTimer = time.NewTimer(m.pingThreshold)
+		silenceC = silenceTimer.C
+		defer silenceTimer.Stop()
+	}
+	resetSilence := func() {
+		if silenceTimer == nil {
+			return
+		}
+		if !silenceTimer.Stop() {
+			select {
+			case <-silenceTimer.C:
+			default:
+			}
+		}
+		silenceTimer.Reset(m.pingThreshold)
+	}
+
+	emitted := false
 	for {
 		for {
 			resp, ok, derr := w.pop()
@@ -249,13 +469,19 @@ func (m *relaySignalMux) doStream(parentCtx, opCtx context.Context, op, target s
 				if resp.Error == proto.SignalUnavailable {
 					return errors.New(proto.SignalUnavailable)
 				}
+				emitted = true
 				keepGoing := true
 				if onResp != nil {
 					keepGoing = onResp(resp)
 				}
-				if !resp.More || !keepGoing {
+				if !resp.More {
 					return nil
 				}
+				if !keepGoing {
+					m.sendCancel(id)
+					return nil
+				}
+				resetSilence()
 				continue
 			}
 			if derr != nil {
@@ -265,8 +491,33 @@ func (m *relaySignalMux) doStream(parentCtx, opCtx context.Context, op, target s
 		}
 		select {
 		case <-w.notify:
+		case <-silenceC:
+			if call := m.probeLiveness(); call != nil {
+				go func(c *signalPingCall) {
+					select {
+					case <-c.done:
+						select {
+						case pingDone <- struct{}{}:
+						case <-loopDone:
+						}
+					case <-loopDone:
+					}
+				}(call)
+			}
+		case <-pingDone:
+			resetSilence()
 		case <-opCtx.Done():
+			m.mu.Lock()
+			derr := m.dead
+			m.mu.Unlock()
+			if derr != nil && errors.Is(derr, errRelayConnStalled) {
+				return derr
+			}
+			m.sendCancel(id)
 			if perr := parentCtx.Err(); perr != nil {
+				if !emitted && errors.Is(perr, context.DeadlineExceeded) {
+					m.probeLiveness()
+				}
 				return fmt.Errorf("%w: %w", errSessionAbandoned, perr)
 			}
 			serr := fmt.Errorf("%w: %w", errRelayConnStalled, opCtx.Err())
@@ -300,6 +551,7 @@ func (m *relaySignalMux) readLoop() {
 // arrives or the caller cancels / stops early.
 func (m *relaySignalMux) dispatch(resp proto.SignalResp) {
 	m.mu.Lock()
+	m.lastRecv = m.clockNow()
 	w, ok := m.pending[resp.ID]
 	if ok && !resp.More {
 		delete(m.pending, resp.ID)
@@ -325,12 +577,15 @@ func (m *relaySignalMux) fail(err error) {
 }
 
 // stall records a stalled-mux error for every pending and future caller before
-// closing the underlying session, so concurrent waiters see errRelayConnStalled
-// (retiring rc) instead of a readLoop EOF (which would drop rc and kill active
-// streams sharing it).
+// closing the underlying session and retiring the owning pooled connection, so
+// concurrent waiters see errRelayConnStalled (retiring rc) instead of a
+// readLoop EOF (which would drop rc and kill active streams sharing it).
 func (m *relaySignalMux) stall(err error) {
 	m.fail(err)
 	m.close()
+	if m.onStall != nil {
+		m.retireOnce.Do(m.onStall)
+	}
 }
 
 // close tears down the session once.

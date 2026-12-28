@@ -785,3 +785,327 @@ func (s *Server) relaySignalCollect(ctx context.Context, caller, ip, arg string,
 	}
 	return term, nil
 }
+
+// TestServeSignalStreamPingAndCancelFreesInflightSlots verifies that:
+//  1. SignalOpPing answers immediately with OK: true even when all
+//     maxSignalInflight slots are occupied by blocked punch requests.
+//  2. SignalOpCancel cancels the target request's child context, closing the
+//     blocked node punch stream and freeing its maxSignalInflight slot so a
+//     subsequent request runs immediately without waiting for punchTimeout.
+func TestServeSignalStreamPingAndCancelFreesInflightSlots(t *testing.T) {
+	t.Parallel()
+	s, room, adminPK := punchServer(t)
+	gpuKey := testKey(t)
+	if _, err := s.Mesh.AddNode(room, gpuKey, "gpu"); err != nil {
+		t.Fatal(err)
+	}
+	nodeSess, _ := connectNodeTunnel(t, s, gpuKey, proto.Msg{
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH, proto.StreamPunch},
+		HostKey:  fakeNodeHostKey,
+	})
+	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room)) == 1 })
+
+	// Node accepts punch streams and holds them open until the server cancels
+	// and closes them, counting opened and closed streams.
+	openedCh := make(chan struct{}, maxSignalInflight*2)
+	closedCh := make(chan struct{}, maxSignalInflight*2)
+	go func() {
+		for {
+			st, err := nodeSess.AcceptStream()
+			if err != nil {
+				return
+			}
+			go func(st net.Conn) {
+				defer func() {
+					_ = st.Close()
+					closedCh <- struct{}{}
+				}()
+				h, err := proto.ReadStreamHeader(st)
+				if err != nil || h.Kind != proto.StreamPunch {
+					return
+				}
+				var req link.PunchReq
+				if err := proto.ReadPunchLine(st, &req); err != nil {
+					return
+				}
+				openedCh <- struct{}{}
+				// Block until server closes stream on cancel.
+				_, _ = io.Copy(io.Discard, st)
+			}(st)
+		}
+	}()
+
+	clientSide, serverSide := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		s.ServeSignalStream(ctx, store.KeyString(adminPK), "127.0.0.1", serverSide)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = clientSide.Close()
+		_ = serverSide.Close()
+		<-serveDone
+	})
+
+	punchPayload, _ := json.Marshal(link.PunchReq{Token: "tok", Version: 1})
+
+	// Saturate all maxSignalInflight slots with blocked punch requests.
+	for i := 1; i <= maxSignalInflight; i++ {
+		if err := proto.WriteSignalReq(clientSide, proto.SignalReq{
+			ID:      uint64(i),
+			Op:      proto.SignalOpPunch,
+			Target:  "gpu",
+			Payload: punchPayload,
+		}); err != nil {
+			t.Fatalf("WriteSignalReq punch %d: %v", i, err)
+		}
+	}
+	for i := range maxSignalInflight {
+		select {
+		case <-openedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for punch stream %d/%d to open", i+1, maxSignalInflight)
+		}
+	}
+
+	// 1. SignalOpPing must answer immediately despite all 16 slots being full.
+	if err := proto.WriteSignalReq(clientSide, proto.SignalReq{ID: 100, Op: proto.SignalOpPing}); err != nil {
+		t.Fatalf("WriteSignalReq ping: %v", err)
+	}
+	_ = clientSide.SetReadDeadline(time.Now().Add(time.Second))
+	var pingResp proto.SignalResp
+	if err := proto.ReadSignalResp(clientSide, &pingResp); err != nil {
+		t.Fatalf("ReadSignalResp ping: %v", err)
+	}
+	if pingResp.ID != 100 || !pingResp.OK {
+		t.Fatalf("pingResp = %+v, want ID=100 OK=true", pingResp)
+	}
+
+	// 2. Cancel request ID 1: its node punch stream must close promptly and
+	// free a slot so a Resolve request (ID 101) runs immediately.
+	if err := proto.WriteSignalReq(clientSide, proto.SignalReq{ID: 1, Op: proto.SignalOpCancel}); err != nil {
+		t.Fatalf("WriteSignalReq cancel: %v", err)
+	}
+	select {
+	case <-closedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled punch stream was not closed promptly by server")
+	}
+
+	if err := proto.WriteSignalReq(clientSide, proto.SignalReq{ID: 101, Op: proto.SignalOpResolve, Target: "gpu"}); err != nil {
+		t.Fatalf("WriteSignalReq resolve after cancel: %v", err)
+	}
+	_ = clientSide.SetReadDeadline(time.Now().Add(time.Second))
+	var resResp proto.SignalResp
+	if err := proto.ReadSignalResp(clientSide, &resResp); err != nil {
+		t.Fatalf("ReadSignalResp resolve: %v", err)
+	}
+	if resResp.ID != 101 || !resResp.OK {
+		t.Fatalf("resResp = %+v, want ID=101 OK=true", resResp)
+	}
+
+	// Cancel the remaining 15 requests so teardown is immediate.
+	for i := 2; i <= maxSignalInflight; i++ {
+		_ = proto.WriteSignalReq(clientSide, proto.SignalReq{ID: uint64(i), Op: proto.SignalOpCancel})
+	}
+}
+
+// TestServeSignalStreamOverInflightPingAndCancel verifies that when more than
+// maxSignalInflight requests are submitted on one signal stream:
+//  1. The reader loop never blocks on the execution semaphore, so SignalOpPing
+//     still responds immediately with OK: true.
+//  2. SignalOpCancel cancels both queued (>maxSignalInflight) and active
+//     requests, freeing slots so subsequent queued requests execute promptly.
+//  3. Exceeding maxSignalInflight+maxSignalQueued returns SignalUnavailable
+//     without blocking SignalOpPing or SignalOpCancel.
+func TestServeSignalStreamOverInflightPingAndCancel(t *testing.T) {
+	t.Parallel()
+	s, room, adminPK := punchServer(t)
+	gpuKey := testKey(t)
+	if _, err := s.Mesh.AddNode(room, gpuKey, "gpu"); err != nil {
+		t.Fatal(err)
+	}
+	nodeSess, _ := connectNodeTunnel(t, s, gpuKey, proto.Msg{
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH, proto.StreamPunch},
+		HostKey:  fakeNodeHostKey,
+	})
+	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room)) == 1 })
+
+	openedCh := make(chan struct{}, maxSignalInflight*4)
+	closedCh := make(chan struct{}, maxSignalInflight*4)
+	go func() {
+		for {
+			st, err := nodeSess.AcceptStream()
+			if err != nil {
+				return
+			}
+			go func(st net.Conn) {
+				defer func() {
+					_ = st.Close()
+					closedCh <- struct{}{}
+				}()
+				h, err := proto.ReadStreamHeader(st)
+				if err != nil || h.Kind != proto.StreamPunch {
+					return
+				}
+				var req link.PunchReq
+				if err := proto.ReadPunchLine(st, &req); err != nil {
+					return
+				}
+				openedCh <- struct{}{}
+				_, _ = io.Copy(io.Discard, st)
+			}(st)
+		}
+	}()
+
+	clientSide, serverSide := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		s.ServeSignalStream(ctx, store.KeyString(adminPK), "127.0.0.1", serverSide)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = clientSide.Close()
+		_ = serverSide.Close()
+		<-serveDone
+	})
+
+	punchPayload, _ := json.Marshal(link.PunchReq{Token: "tok", Version: 1})
+
+	// Saturate all maxSignalInflight (16) active slots.
+	for i := 1; i <= maxSignalInflight; i++ {
+		if err := proto.WriteSignalReq(clientSide, proto.SignalReq{
+			ID:      uint64(i),
+			Op:      proto.SignalOpPunch,
+			Target:  "gpu",
+			Payload: punchPayload,
+		}); err != nil {
+			t.Fatalf("WriteSignalReq punch %d: %v", i, err)
+		}
+	}
+	for i := range maxSignalInflight {
+		select {
+		case <-openedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for punch stream %d/%d", i+1, maxSignalInflight)
+		}
+	}
+
+	// Submit two MORE requests (> maxSignalInflight): ID 17 (queued punch) and
+	// ID 18 (queued resolve). Neither may block the reader loop.
+	if err := proto.WriteSignalReq(clientSide, proto.SignalReq{
+		ID:      uint64(maxSignalInflight + 1),
+		Op:      proto.SignalOpPunch,
+		Target:  "gpu",
+		Payload: punchPayload,
+	}); err != nil {
+		t.Fatalf("WriteSignalReq queued punch: %v", err)
+	}
+	if err := proto.WriteSignalReq(clientSide, proto.SignalReq{
+		ID:     uint64(maxSignalInflight + 2),
+		Op:     proto.SignalOpResolve,
+		Target: "gpu",
+	}); err != nil {
+		t.Fatalf("WriteSignalReq queued resolve: %v", err)
+	}
+
+	// 1. SignalOpPing must still respond immediately with >maxSignalInflight in flight.
+	if err := proto.WriteSignalReq(clientSide, proto.SignalReq{ID: 200, Op: proto.SignalOpPing}); err != nil {
+		t.Fatalf("WriteSignalReq ping: %v", err)
+	}
+	_ = clientSide.SetReadDeadline(time.Now().Add(time.Second))
+	var pingResp proto.SignalResp
+	if err := proto.ReadSignalResp(clientSide, &pingResp); err != nil {
+		t.Fatalf("ReadSignalResp ping over maxSignalInflight: %v", err)
+	}
+	if pingResp.ID != 200 || !pingResp.OK {
+		t.Fatalf("pingResp = %+v, want ID=200 OK=true", pingResp)
+	}
+
+	// 2. Cancel queued punch ID 17, then cancel active punch ID 1. Queued resolve
+	// ID 18 must acquire the freed slot and return OK: true without ID 17 ever
+	// opening a node punch stream.
+	if err := proto.WriteSignalReq(clientSide, proto.SignalReq{ID: uint64(maxSignalInflight + 1), Op: proto.SignalOpCancel}); err != nil {
+		t.Fatalf("WriteSignalReq cancel queued: %v", err)
+	}
+	if err := proto.WriteSignalReq(clientSide, proto.SignalReq{ID: 1, Op: proto.SignalOpCancel}); err != nil {
+		t.Fatalf("WriteSignalReq cancel active: %v", err)
+	}
+	select {
+	case <-closedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("active punch stream was not closed promptly after cancel")
+	}
+	_ = clientSide.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var resResp proto.SignalResp
+	if err := proto.ReadSignalResp(clientSide, &resResp); err != nil {
+		t.Fatalf("ReadSignalResp queued resolve: %v", err)
+	}
+	if resResp.ID != uint64(maxSignalInflight+2) || !resResp.OK {
+		t.Fatalf("resResp = %+v, want ID=%d OK=true", resResp, maxSignalInflight+2)
+	}
+	select {
+	case <-openedCh:
+		t.Fatal("canceled queued punch ID 17 unexpectedly opened a node stream")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// 3. Fill the remaining active slot + full queue cap, then verify overflow
+	// returns SignalUnavailable immediately without blocking SignalOpPing.
+	if err := proto.WriteSignalReq(clientSide, proto.SignalReq{
+		ID:      300,
+		Op:      proto.SignalOpPunch,
+		Target:  "gpu",
+		Payload: punchPayload,
+	}); err != nil {
+		t.Fatalf("WriteSignalReq refill slot: %v", err)
+	}
+	select {
+	case <-openedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out refilling active slot")
+	}
+	for i := range maxSignalQueued {
+		if err := proto.WriteSignalReq(clientSide, proto.SignalReq{
+			ID:      uint64(301 + i),
+			Op:      proto.SignalOpPunch,
+			Target:  "gpu",
+			Payload: punchPayload,
+		}); err != nil {
+			t.Fatalf("WriteSignalReq queue fill %d: %v", i, err)
+		}
+	}
+	if err := proto.WriteSignalReq(clientSide, proto.SignalReq{
+		ID:     900,
+		Op:     proto.SignalOpResolve,
+		Target: "gpu",
+	}); err != nil {
+		t.Fatalf("WriteSignalReq overflow: %v", err)
+	}
+	_ = clientSide.SetReadDeadline(time.Now().Add(time.Second))
+	var overResp proto.SignalResp
+	if err := proto.ReadSignalResp(clientSide, &overResp); err != nil {
+		t.Fatalf("ReadSignalResp overflow: %v", err)
+	}
+	if overResp.ID != 900 || overResp.OK || overResp.Error != proto.SignalUnavailable {
+		t.Fatalf("overResp = %+v, want ID=900 Error=%q", overResp, proto.SignalUnavailable)
+	}
+	if err := proto.WriteSignalReq(clientSide, proto.SignalReq{ID: 901, Op: proto.SignalOpPing}); err != nil {
+		t.Fatalf("WriteSignalReq ping at queue cap: %v", err)
+	}
+	var pingResp2 proto.SignalResp
+	if err := proto.ReadSignalResp(clientSide, &pingResp2); err != nil {
+		t.Fatalf("ReadSignalResp ping at queue cap: %v", err)
+	}
+	if pingResp2.ID != 901 || !pingResp2.OK {
+		t.Fatalf("pingResp2 = %+v, want ID=901 OK=true", pingResp2)
+	}
+}
