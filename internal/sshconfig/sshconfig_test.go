@@ -909,3 +909,58 @@ func TestSnippetEdgeCasesCRLFAndUnterminatedAndSymlink(t *testing.T) {
 		t.Fatalf("symlinked ~/.ssh/config was replaced with a regular file")
 	}
 }
+
+func TestIdentityFileOmittedAndSpacedRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	// 1. Routing-only block (empty identity) omits IdentityFile completely and
+	// Refresh keeps it omitted.
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, ".ssh", "config")
+	if _, err := installFor("unix", cfgPath, "tunn.sh", "", "", true, ""); err != nil {
+		t.Fatalf("installFor empty identity: %v", err)
+	}
+	incBytes, err := os.ReadFile(IncludePath(cfgPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(incBytes), "IdentityFile") {
+		t.Fatalf("routing-only tunn.conf must not contain IdentityFile:\n%s", string(incBytes))
+	}
+	if _, err := refreshFor("unix", cfgPath, "tunn.sh", ""); err != nil {
+		t.Fatalf("refreshFor empty identity: %v", err)
+	}
+	incAfter, err := os.ReadFile(IncludePath(cfgPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(incAfter), "IdentityFile") {
+		t.Fatalf("Refresh added IdentityFile to routing-only tunn.conf:\n%s", string(incAfter))
+	}
+
+	// 2. Spaced Windows path is normalized to forward slashes, double-quoted,
+	// and round-trips through Refresh with changed == false (no double-quoting).
+	winDir := t.TempDir()
+	winCfg := filepath.Join(winDir, ".ssh", "config")
+	winKey := `C:\Users\Alice Smith\.local\share\tunn.sh\host_ed25519`
+	winBin := `C:\Users\Alice Smith\.cache\tunn.sh\tunn.exe`
+	if _, err := installFor("windows", winCfg, "tunn.sh", "", winKey, true, winBin); err != nil {
+		t.Fatalf("installFor windows spaced identity: %v", err)
+	}
+	winInc, err := os.ReadFile(IncludePath(winCfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLine := `  IdentityFile "C:/Users/Alice Smith/.local/share/tunn.sh/host_ed25519"` + "\n"
+	if strings.Count(string(winInc), wantLine) != 2 {
+		t.Fatalf("expected 2 occurrences of %q in windows tunn.conf:\n%s", wantLine, string(winInc))
+	}
+	changed, err := refreshFor("windows", winCfg, "tunn.sh", winBin)
+	if err != nil {
+		t.Fatalf("refreshFor windows spaced identity: %v", err)
+	}
+	if changed {
+		after, _ := os.ReadFile(IncludePath(winCfg))
+		t.Fatalf("Refresh unexpectedly changed spaced identity tunn.conf:\nbefore:\n%s\nafter:\n%s", string(winInc), string(after))
+	}
+}

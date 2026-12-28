@@ -209,10 +209,32 @@ func dialBlockFor(goos, relay, port, identity, binPath, knownHostsLine string) s
 	return block(relay, port, identity, relayLine, hostLines)
 }
 
+// formatIdentityValue renders an IdentityFile operand for OpenSSH ssh_config:
+// normalizing backslashes to forward slashes and double-quoting paths that
+// contain whitespace so Windows and spaced paths parse cleanly and round-trip
+// identically through Refresh.
+func formatIdentityValue(identity string) string {
+	id := strings.TrimSpace(identity)
+	if id == "" {
+		return ""
+	}
+	if len(id) >= 2 && id[0] == '"' && id[len(id)-1] == '"' {
+		id = id[1 : len(id)-1]
+	}
+	if strings.Contains(id, `\`) {
+		id = strings.ReplaceAll(id, `\`, "/")
+	}
+	if strings.ContainsAny(id, " \t") {
+		return fmt.Sprintf(`"%s"`, id)
+	}
+	return id
+}
+
 func block(relay, port, identity, relayLine, hostLine string) string {
+	id := formatIdentityValue(identity)
 	var b strings.Builder
 	b.WriteString(BlockStart + "\n")
-	if relayLine != "" || identity != "" || (port != "" && port != "22") {
+	if relayLine != "" || id != "" || (port != "" && port != "22") {
 		fmt.Fprintf(&b, "Host %s\n", relay)
 		if port != "" && port != "22" {
 			fmt.Fprintf(&b, "  Port %s\n", port)
@@ -220,14 +242,14 @@ func block(relay, port, identity, relayLine, hostLine string) string {
 		if relayLine != "" {
 			b.WriteString(relayLine)
 		}
-		if identity != "" {
-			fmt.Fprintf(&b, "  IdentityFile %s\n", identity)
+		if id != "" {
+			fmt.Fprintf(&b, "  IdentityFile %s\n", id)
 		}
 	}
 	b.WriteString("Host *" + naming.TargetSuffix + "\n")
 	b.WriteString(hostLine)
-	if identity != "" {
-		fmt.Fprintf(&b, "  IdentityFile %s\n", identity)
+	if id != "" {
+		fmt.Fprintf(&b, "  IdentityFile %s\n", id)
 	}
 	b.WriteString(BlockEnd + "\n")
 	return b.String()
@@ -565,7 +587,11 @@ func blockIdentity(block string) (port, identity string) {
 			port = strings.TrimSpace(v)
 		}
 		if v, ok := strings.CutPrefix(t, "IdentityFile "); ok && identity == "" {
-			identity = strings.TrimSpace(v)
+			v = strings.TrimSpace(v)
+			if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+				v = v[1 : len(v)-1]
+			}
+			identity = v
 		}
 	}
 	return port, identity

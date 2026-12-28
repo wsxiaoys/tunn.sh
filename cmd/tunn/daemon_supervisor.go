@@ -87,6 +87,8 @@ type daemonSupervisorConfig struct {
 	MDNSSet            bool
 	DirectPortOverride int
 	DirectPortSet      bool
+	UseHostKeyOverride bool
+	UseHostKeySet      bool
 	PanelPortOverride  int
 	PanelPortSet       bool
 	PanelListenAddr    string // optional explicit TCP bind addr (e.g. "127.0.0.1:0" in tests)
@@ -593,6 +595,12 @@ func (d *daemonSupervisor) buildNodeConfig(applyOverrides bool) node.Config {
 	}
 
 	cfg := nodeConfig(relay, shell, noRelay, noMDNS, directPort)
+	cfg.Foreground = d.cfg.Mode == daemonModeForegroundNode
+	cfg.UseHostKey = p.Node.UseHostKey
+	cfg.NoSSHIdentity = p.Node.NoSSHIdentity
+	if applyOverrides && d.cfg.UseHostKeySet {
+		cfg.UseHostKey = d.cfg.UseHostKeyOverride
+	}
 	cfg.SkipDaemonLock = true
 	cfg.SignalOpener = d.signalOpener
 	cfg.Log = d.nodeLog

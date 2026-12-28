@@ -113,9 +113,10 @@ func sshDialArgs(cfg Config, fallback bool, opts, remote []string) []string {
 
 func sshDialArgsWithMode(cfg Config, mode sshProxyMode, opts, remote []string) []string {
 	host, port := splitServer(cfg.Server)
+	sshCmd := effectiveSSH(cfg)
 	var args []string
-	if len(cfg.SSH) > 1 {
-		args = append(args, cfg.SSH[1:]...)
+	if len(sshCmd) > 1 {
+		args = append(args, sshCmd[1:]...)
 	}
 	args = append(args, "-T")
 	args = append(args, opts...)
@@ -173,7 +174,8 @@ func (p *pipeConn) Close() error {
 }
 
 func newRelayCmd(ctx context.Context, cfg Config, fallback bool) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, cfg.SSH[0], sshArgs(cfg, fallback)...)
+	sshCmd := effectiveSSH(cfg)
+	cmd := exec.CommandContext(ctx, sshCmd[0], sshArgs(cfg, fallback)...)
 	winconsole.HideWindow(cmd)
 	return cmd
 }
@@ -189,7 +191,8 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener
 			cmd.Env = setEnvVar(os.Environ(), ssh443.TransportReportEnv, path)
 		}
 	}
-	cmd.Stderr = cfg.Log
+	stderrTail := newStderrTailWriter(cfg.Log, 4096)
+	cmd.Stderr = stderrTail
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -243,6 +246,11 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener
 		if netChanged.Load() {
 			return errTunnelNetChanged
 		}
+		if errors.Is(err, errKeyRotated) {
+			_ = conn.Close()
+			<-waitErr
+			return errKeyRotated
+		}
 		return err
 	case err := <-waitErr:
 		// ssh exited (network / auth failure, or the server hung up).
@@ -254,6 +262,9 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener
 		if netChanged.Load() {
 			return errTunnelNetChanged
 		}
+		if errors.Is(herr, errKeyRotated) {
+			return errKeyRotated
+		}
 		if herr != nil {
 			var fatal *FatalError
 			if errors.As(herr, &fatal) {
@@ -262,6 +273,9 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener
 		}
 		if err == nil {
 			return errors.New("ssh exited")
+		}
+		if summary := stderrTail.summary(); summary != "" {
+			return fmt.Errorf("ssh: %w (%s)", err, summary)
 		}
 		return fmt.Errorf("ssh: %w", err)
 	}
@@ -390,7 +404,12 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 		fmt.Fprintf(cfg.Log, "tunn.sh: server advertises (%s…), the build this node just left; keeping the current build\n", sumPrefix(w.Build))
 	}
 
+	if cfg.crashRecoveryProbe {
+		completeCrashRecovery(cfg)
+	}
+
 	fatal := make(chan error, 1)
+	var rotated atomic.Bool
 	go func() {
 		for {
 			m, err := ctrl.Recv()
@@ -401,6 +420,12 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 			case proto.TypeKeys:
 				srv.agents.setLiveCounts(m.LiveCounts)
 				srv.setKeys(m.AuthorizedKeys)
+			case proto.TypeRotateKeyAck:
+				if handleRotateKeyAck(cfg, m) {
+					rotated.Store(true)
+					sess.Close()
+					return
+				}
 			case proto.TypeError:
 				fatal <- &FatalError{m.Error}
 				sess.Close()
@@ -409,13 +434,25 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 		}
 	}()
 
+	if !cfg.crashRecoveryProbe && shouldAutoRotateKey(cfg, w) && srv.rotateAttempted.CompareAndSwap(false, true) {
+		if err := sendRotateKey(ctrl, srv, w); err != nil {
+			fmt.Fprintf(cfg.Log, "tunn.sh: key migration request failed: %v\n", err)
+		}
+	}
+
 	for {
 		st, err := sess.AcceptStream()
 		if err != nil {
+			if rotated.Load() {
+				return errKeyRotated
+			}
 			select {
 			case f := <-fatal:
 				return f
 			case <-time.After(50 * time.Millisecond):
+			}
+			if rotated.Load() {
+				return errKeyRotated
 			}
 			return err
 		}

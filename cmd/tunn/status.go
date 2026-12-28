@@ -151,8 +151,9 @@ func writeStatus(w io.Writer, st node.DaemonStatus) {
 		if st.LastError != "" {
 			fmt.Fprintf(w, "  error:   %s\n", st.LastError)
 			if err := node.CheckIdentity(node.Config{
-				Server: st.Relay,
-				SSH:    strings.Fields(os.Getenv("TUNN_SSH")),
+				Server:  st.Relay,
+				SSH:     strings.Fields(os.Getenv("TUNN_SSH")),
+				DataDir: env.DataDir(),
 			}); err != nil {
 				fmt.Fprintf(w, "  hint:    %s\n", err)
 			}

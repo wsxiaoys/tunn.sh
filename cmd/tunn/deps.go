@@ -204,6 +204,7 @@ type cliDeps struct {
 	ChooseShell   func(current string) (string, bool, error)
 	ChooseSetup   func(initial prefs.Prefs, ctx setupContext) (prefs.Prefs, bool, bool, error)
 	InstallDaemon func(cfg node.Config, bin string) (node.InstallResult, error)
+	EnrollNode    func(ctx context.Context, cfg node.Config, opts node.EnrollOptions) (node.EnrollResult, error)
 	FetchRoom     func(ctx context.Context, sshCmd []string, relay string) (string, error)
 	WarmSignal    func(ctx context.Context, relay string) error
 	RunJournalctl func(ctx context.Context, args []string, stdout, stderr io.Writer) error
@@ -227,6 +228,7 @@ func defaultCLIDeps() cliDeps {
 		ChooseShell:   ChooseShell,
 		ChooseSetup:   ChooseSetup,
 		InstallDaemon: node.InstallDaemon,
+		EnrollNode:    node.Enroll,
 		FetchRoom:     fetchRoomID,
 		WarmSignal:    cli.WarmSignal,
 		RunJournalctl: defaultRunJournalctl,
