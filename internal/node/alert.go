@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/hkdf"
 	"crypto/rand"
@@ -162,11 +163,11 @@ func captureMuxerSnippet(ctx context.Context, shell, tabID string) string {
 // "tunn-alert-v1:"+roomID+":"+id+":"+ct with hostPriv.
 //
 // Returns ok=false, err=nil if SanitizeAlertPayload rejects agent.
-func sealAlertEnvelope(agent proto.Agent, snippet string, hostPriv ed25519.PrivateKey, roomID, nodeName string, recipients map[string]ed25519.PublicKey) (*proto.AlertEnvelope, bool, error) {
+func sealAlertEnvelope(agent proto.Agent, snippet string, hostPriv ed25519.PrivateKey, roomID, nodeName string, recipients map[string]proto.RecipientKey) (*proto.AlertEnvelope, bool, error) {
 	return sealAlertEnvelopeWithRand(agent, snippet, hostPriv, roomID, nodeName, recipients, rand.Reader)
 }
 
-func sealAlertEnvelopeWithRand(agent proto.Agent, snippet string, hostPriv ed25519.PrivateKey, roomID, nodeName string, recipients map[string]ed25519.PublicKey, rng io.Reader) (*proto.AlertEnvelope, bool, error) {
+func sealAlertEnvelopeWithRand(agent proto.Agent, snippet string, hostPriv ed25519.PrivateKey, roomID, nodeName string, recipients map[string]proto.RecipientKey, rng io.Reader) (*proto.AlertEnvelope, bool, error) {
 	payload, ok := proto.SanitizeAlertPayload(proto.AlertPayload{
 		V:       proto.AlertPayloadVersion,
 		Agent:   agent,
@@ -203,45 +204,55 @@ func sealAlertEnvelopeWithRand(agent proto.Agent, snippet string, hostPriv ed255
 	ct := base64.StdEncoding.EncodeToString(ctRaw)
 
 	keys := make(map[string]string, len(recipients))
-	for fp, edPub := range recipients {
-		recipXPub, ok := proto.Ed25519PubToX25519(edPub)
-		if !ok {
-			continue
-		}
-		var ephPriv [32]byte
-		if _, err := io.ReadFull(rng, ephPriv[:]); err != nil {
-			return nil, false, err
-		}
-		ephPub, err := curve25519.X25519(ephPriv[:], curve25519.Basepoint)
-		if err != nil {
-			return nil, false, err
-		}
-		shared, err := curve25519.X25519(ephPriv[:], recipXPub[:])
-		if err != nil {
-			continue
-		}
+	for fp, recip := range recipients {
+		switch {
+		case len(recip.Ed25519) == ed25519.PublicKeySize && recip.P256 == nil:
+			recipXPub, ok := proto.Ed25519PubToX25519(recip.Ed25519)
+			if !ok {
+				continue
+			}
+			var ephPriv [32]byte
+			if _, err := io.ReadFull(rng, ephPriv[:]); err != nil {
+				return nil, false, err
+			}
+			ephPub, err := curve25519.X25519(ephPriv[:], curve25519.Basepoint)
+			if err != nil {
+				return nil, false, err
+			}
+			shared, err := curve25519.X25519(ephPriv[:], recipXPub[:])
+			if err != nil {
+				continue
+			}
 
-		salt := make([]byte, 0, 64)
-		salt = append(salt, ephPub...)
-		salt = append(salt, recipXPub[:]...)
-		wrapKey, err := hkdf.Key(sha256.New, shared, salt, alertDEKInfo, chacha20poly1305.KeySize)
-		if err != nil {
-			return nil, false, err
-		}
-		wrapAEAD, err := chacha20poly1305.New(wrapKey)
-		if err != nil {
-			return nil, false, err
-		}
+			salt := make([]byte, 0, 64)
+			salt = append(salt, ephPub...)
+			salt = append(salt, recipXPub[:]...)
+			wrapKey, err := hkdf.Key(sha256.New, shared, salt, alertDEKInfo, chacha20poly1305.KeySize)
+			if err != nil {
+				return nil, false, err
+			}
+			wrapAEAD, err := chacha20poly1305.New(wrapKey)
+			if err != nil {
+				return nil, false, err
+			}
 
-		var wrapNonce [chacha20poly1305.NonceSize]byte
-		if _, err := io.ReadFull(rng, wrapNonce[:]); err != nil {
-			return nil, false, err
+			var wrapNonce [chacha20poly1305.NonceSize]byte
+			if _, err := io.ReadFull(rng, wrapNonce[:]); err != nil {
+				return nil, false, err
+			}
+			wrapped := make([]byte, 0, 32+chacha20poly1305.NonceSize+len(dek)+wrapAEAD.Overhead())
+			wrapped = append(wrapped, ephPub...)
+			wrapped = append(wrapped, wrapNonce[:]...)
+			wrapped = wrapAEAD.Seal(wrapped, wrapNonce[:], dek[:], nil)
+			keys[fp] = base64.StdEncoding.EncodeToString(wrapped)
+
+		case recip.P256 != nil && recip.P256.Curve() == ecdh.P256() && len(recip.Ed25519) == 0:
+			wrapped, err := proto.WrapDEKP256(dek[:], recip.P256, rng)
+			if err != nil {
+				return nil, false, err
+			}
+			keys[fp] = base64.StdEncoding.EncodeToString(wrapped)
 		}
-		wrapped := make([]byte, 0, 32+chacha20poly1305.NonceSize+len(dek)+wrapAEAD.Overhead())
-		wrapped = append(wrapped, ephPub...)
-		wrapped = append(wrapped, wrapNonce[:]...)
-		wrapped = wrapAEAD.Seal(wrapped, wrapNonce[:], dek[:], nil)
-		keys[fp] = base64.StdEncoding.EncodeToString(wrapped)
 	}
 
 	sigRaw := ed25519.Sign(hostPriv, []byte(alertDomainPrefix+roomID+":"+id+":"+ct))

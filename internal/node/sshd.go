@@ -2,7 +2,9 @@ package node
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/pem"
 	"errors"
@@ -342,7 +344,7 @@ func (s *innerServer) setKeys(lines []string) {
 	keys := map[string]bool{}
 	fps := map[string]bool{}
 	peerInfo := map[string]proto.PeerIdentity{}
-	edKeys := map[string]ed25519.PublicKey{}
+	recipients := map[string]proto.RecipientKey{}
 	for _, l := range lines {
 		pk, comment, _, _, err := ssh.ParseAuthorizedKey([]byte(l))
 		if err != nil {
@@ -360,12 +362,8 @@ func (s *innerServer) setKeys(lines []string) {
 			prev.Device = id.Device
 		}
 		peerInfo[fp] = prev
-		if pk.Type() == ssh.KeyAlgoED25519 {
-			if cpk, ok := pk.(ssh.CryptoPublicKey); ok {
-				if edPub, ok := cpk.CryptoPublicKey().(ed25519.PublicKey); ok && len(edPub) == ed25519.PublicKeySize {
-					edKeys[fp] = edPub
-				}
-			}
+		if rk, ok := parseRecipientKey(pk); ok {
+			recipients[fp] = rk
 		}
 	}
 	s.mu.Lock()
@@ -385,7 +383,7 @@ func (s *innerServer) setKeys(lines []string) {
 		}
 	}
 	s.mu.Unlock()
-	s.agents.setRecipients(edKeys)
+	s.agents.setRecipients(recipients)
 	// Removing a previously authorized caller key invalidates every direct
 	// (rung-3) TLS session ticket minted while it was authorized: rotating the
 	// listener's ticket key makes the next ticket-only dial fail to resume and
@@ -413,6 +411,36 @@ func (s *innerServer) setKeys(lines []string) {
 	s.publishInboundSessions()
 	if exitRevoked {
 		s.upgradeIfIdle()
+	}
+}
+
+// parseRecipientKey extracts a typed E2EE DEK-wrapping recipient key from an
+// authorized SSH public key (ssh-ed25519 or ecdsa-sha2-nistp256). Unsupported
+// key types (e.g. RSA, P-384) return ok=false and are skipped for E2EE wraps.
+func parseRecipientKey(pk ssh.PublicKey) (proto.RecipientKey, bool) {
+	cpk, ok := pk.(ssh.CryptoPublicKey)
+	if !ok {
+		return proto.RecipientKey{}, false
+	}
+	switch pk.Type() {
+	case ssh.KeyAlgoED25519:
+		edPub, ok := cpk.CryptoPublicKey().(ed25519.PublicKey)
+		if !ok || len(edPub) != ed25519.PublicKeySize {
+			return proto.RecipientKey{}, false
+		}
+		return proto.Ed25519Recipient(edPub), true
+	case ssh.KeyAlgoECDSA256:
+		ecPub, ok := cpk.CryptoPublicKey().(*ecdsa.PublicKey)
+		if !ok || ecPub == nil || ecPub.Curve != elliptic.P256() {
+			return proto.RecipientKey{}, false
+		}
+		ecdhPub, err := ecPub.ECDH()
+		if err != nil {
+			return proto.RecipientKey{}, false
+		}
+		return proto.P256Recipient(ecdhPub), true
+	default:
+		return proto.RecipientKey{}, false
 	}
 }
 

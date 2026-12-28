@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -64,7 +65,7 @@ type agentObserver struct {
 	ctrl       *proto.Conn
 	roomID     string
 	nodeName   string
-	recipients map[string]ed25519.PublicKey
+	recipients map[string]proto.RecipientKey
 	liveCounts bool
 
 	connectCh chan struct{}
@@ -91,7 +92,7 @@ func newAgentObserver(shell string, hostPriv ed25519.PrivateKey, log io.Writer) 
 		captureTimeout: alertCaptureTimeout,
 		now:            time.Now,
 		hostActive:     hostActive,
-		recipients:     map[string]ed25519.PublicKey{},
+		recipients:     map[string]proto.RecipientKey{},
 		connectCh:      make(chan struct{}, 1),
 		since:          map[string]agentSince{},
 		snippetCache:   map[string]cachedSnippet{},
@@ -146,11 +147,11 @@ func (o *agentObserver) setRoom(roomID, nodeName string) {
 // SHA256 fingerprint) that each agent snapshot is sealed to. When a control
 // stream is already attached (i.e. a live TypeKeys update), it nudges the
 // publish loop so a new frame with an incremented seq is sent immediately.
-func (o *agentObserver) setRecipients(recipients map[string]ed25519.PublicKey) {
+func (o *agentObserver) setRecipients(recipients map[string]proto.RecipientKey) {
 	if o == nil {
 		return
 	}
-	cp := make(map[string]ed25519.PublicKey, len(recipients))
+	cp := make(map[string]proto.RecipientKey, len(recipients))
 	maps.Copy(cp, recipients)
 	o.ctrlMu.Lock()
 	o.recipients = cp
@@ -206,13 +207,13 @@ func (o *agentObserver) control() *proto.Conn {
 	return o.ctrl
 }
 
-func (o *agentObserver) snapshotMeta() (*proto.Conn, string, string, map[string]ed25519.PublicKey, bool) {
+func (o *agentObserver) snapshotMeta() (*proto.Conn, string, string, map[string]proto.RecipientKey, bool) {
 	o.ctrlMu.Lock()
 	defer o.ctrlMu.Unlock()
 	if o.ctrl == nil {
 		return nil, "", "", nil, false
 	}
-	cp := make(map[string]ed25519.PublicKey, len(o.recipients))
+	cp := make(map[string]proto.RecipientKey, len(o.recipients))
 	maps.Copy(cp, o.recipients)
 	return o.ctrl, o.roomID, o.nodeName, cp, o.liveCounts
 }
@@ -234,11 +235,11 @@ func ed25519PubToX25519(pub ed25519.PublicKey) ([32]byte, bool) {
 // list cannot fit (e.g. too many recipients), a non-nil error is returned so
 // the caller logs and retries later instead of marking sent.
 // Returns ok=false, err=nil if SanitizeAgents rejects snap (caller drops the frame).
-func sealAgentsBlob(snap []proto.Agent, hostPriv ed25519.PrivateKey, roomID string, recipients map[string]ed25519.PublicKey) (*proto.AgentsBlob, bool, error) {
+func sealAgentsBlob(snap []proto.Agent, hostPriv ed25519.PrivateKey, roomID string, recipients map[string]proto.RecipientKey) (*proto.AgentsBlob, bool, error) {
 	return sealAgentsBlobWithRand(snap, hostPriv, roomID, recipients, rand.Reader)
 }
 
-func sealAgentsBlobWithRand(snap []proto.Agent, hostPriv ed25519.PrivateKey, roomID string, recipients map[string]ed25519.PublicKey, rng io.Reader) (*proto.AgentsBlob, bool, error) {
+func sealAgentsBlobWithRand(snap []proto.Agent, hostPriv ed25519.PrivateKey, roomID string, recipients map[string]proto.RecipientKey, rng io.Reader) (*proto.AgentsBlob, bool, error) {
 	sanitized, ok := proto.SanitizeAgents(snap)
 	if !ok {
 		return nil, false, nil
@@ -249,16 +250,25 @@ func sealAgentsBlobWithRand(snap []proto.Agent, hostPriv ed25519.PrivateKey, roo
 	}
 
 	keys := make(map[string]string, len(recipients))
-	for fp, edPub := range recipients {
-		xPub, ok := ed25519PubToX25519(edPub)
-		if !ok {
-			continue
+	for fp, recip := range recipients {
+		switch {
+		case len(recip.Ed25519) == ed25519.PublicKeySize && recip.P256 == nil:
+			xPub, ok := ed25519PubToX25519(recip.Ed25519)
+			if !ok {
+				continue
+			}
+			sealed, err := box.SealAnonymous(nil, dek[:], &xPub, rng)
+			if err != nil {
+				return nil, false, err
+			}
+			keys[fp] = base64.StdEncoding.EncodeToString(sealed)
+		case recip.P256 != nil && recip.P256.Curve() == ecdh.P256() && len(recip.Ed25519) == 0:
+			wrapped, err := proto.WrapDEKP256(dek[:], recip.P256, rng)
+			if err != nil {
+				return nil, false, err
+			}
+			keys[fp] = base64.StdEncoding.EncodeToString(wrapped)
 		}
-		sealed, err := box.SealAnonymous(nil, dek[:], &xPub, rng)
-		if err != nil {
-			return nil, false, err
-		}
-		keys[fp] = base64.StdEncoding.EncodeToString(sealed)
 	}
 
 	trySeal := func(agents []proto.Agent) (*proto.AgentsBlob, int, error) {

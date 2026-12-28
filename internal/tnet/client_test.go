@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"errors"
 	"fmt"
 	"net"
@@ -106,8 +107,35 @@ func TestOpenValidation(t *testing.T) {
 	if _, err := Open(context.Background(), Config{}); err == nil {
 		t.Fatal("expected error for nil Signer")
 	}
-	if _, err := Open(context.Background(), Config{Signer: ecdsaSigner}); err == nil {
-		t.Fatal("expected error for non-ed25519 Signer")
+	// ecdsa-sha2-nistp256 signers are accepted alongside ssh-ed25519.
+	cP256, err := Open(context.Background(), Config{Signer: ecdsaSigner})
+	if err != nil {
+		t.Fatalf("Open(ecdsa-p256) failed: %v", err)
+	}
+	_ = cP256.Close()
+
+	// Unsupported key types (e.g. P-384 ECDSA and RSA) are rejected.
+	p384Priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p384Signer, err := ssh.NewSignerFromKey(p384Priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(context.Background(), Config{Signer: p384Signer}); err == nil {
+		t.Fatal("expected error for ecdsa-p384 Signer")
+	}
+	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsaSigner, err := ssh.NewSignerFromKey(rsaPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(context.Background(), Config{Signer: rsaSigner}); err == nil {
+		t.Fatal("expected error for ssh-rsa Signer")
 	}
 	if _, err := Open(context.Background(), Config{Signer: edSigner, HostKeyPin: "not-a-valid-key"}); err == nil {
 		t.Fatal("expected error for malformed HostKeyPin")
