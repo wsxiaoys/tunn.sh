@@ -586,13 +586,14 @@ func (r *runner) probePeerRelayDegrade(ctx context.Context, cl *resume.Client, i
 		}, r.minDwell(), r.clockNow())
 	}
 	w, fromRelay := r.probePeerRelayDegradeConcurrent(ctx, info, acceptDirect)
-	if w != nil {
-		if r.trySwapPeerRelayDegrade(ctx, cl, w, info, degradedRelay) {
-			return true
-		}
-		if fromRelay {
-			return false
-		}
+	if w == nil {
+		return false
+	}
+	if r.trySwapPeerRelayDegrade(ctx, cl, w, info, degradedRelay) {
+		return true
+	}
+	if fromRelay {
+		return false
 	}
 	if ctx.Err() != nil || r.currentTier() != pathPeerRelay || !cl.Connected() || r.directDegradeStale(info.healthGen, info.roamEpoch) {
 		return false
@@ -609,16 +610,19 @@ func (r *runner) trySwapPeerRelayDegrade(ctx context.Context, cl *resume.Client,
 		return false
 	}
 	candTier := tierForKind(w.kind)
+	var dwellRejected bool
 	candRTT, swapErr := r.swapCandidate(ctx, cl, w, swapCandidateOpts{
 		checkLoss: candTier == pathDirect || candTier == pathPeerRelay,
 		stale:     func() bool { return r.directDegradeStale(info.healthGen, info.roamEpoch) },
 		accept: func(rtt time.Duration, loss swapLossInfo) bool {
-			return r.pathCtrl.canDowngradeFromTo(pathPeerRelay, info, pathSnapshot{
+			accepted, byDwell := r.pathCtrl.canDowngradeFromToDetailed(pathPeerRelay, info, pathSnapshot{
 				Tier:    candTier,
 				Kind:    w.kind,
 				RTT:     rtt,
 				LossDeg: loss.hasLoss,
 			}, r.minDwell(), r.clockNow())
+			dwellRejected = byDwell
+			return accepted
 		},
 		commit: func(w *winner) *winner {
 			return r.pathCtrl.commitPeerRelayDegrade(w, degradedRelay, info, r.clockNow())
@@ -626,7 +630,7 @@ func (r *runner) trySwapPeerRelayDegrade(ctx context.Context, cl *resume.Client,
 	})
 	if swapErr != nil {
 		if !errors.Is(swapErr, errSwapStale) {
-			if errors.Is(swapErr, resume.ErrSwapRejected) && candTier == pathPeerRelay && w.relayName != "" {
+			if errors.Is(swapErr, resume.ErrSwapRejected) && candTier == pathPeerRelay && w.relayName != "" && !dwellRejected {
 				r.pathCtrl.markPeerRelayRejected(w.relayName, r.rejectedPeerRelayCooldown(), r.clockNow())
 			}
 			r.dbg("peer-relay degrade: %s swap failed/rejected (cand=%s vs peer-relay=%s): %v", w.kind, candRTT, info.rtt, swapErr)
@@ -896,10 +900,13 @@ func (r *runner) recoverDirectDegrade(ctx context.Context, cl *resume.Client, in
 	return directHealthConfirmedNoSwap
 }
 
-func (r *runner) degradeHeadStart(base time.Duration) time.Duration {
-	half := r.upgradeWindow() / 2
-	if half > 0 && half < base {
-		return half
+func (r *runner) degradeHeadStart(base, budget time.Duration) time.Duration {
+	if budget <= 0 {
+		budget = r.upgradeWindow()
+	}
+	capHeadStart := budget / 3
+	if capHeadStart > 0 && capHeadStart < base {
+		return capHeadStart
 	}
 	return base
 }
@@ -1005,6 +1012,12 @@ func (r *runner) runPeerRelayDowngradeUnlocked(sessCtx, rctx context.Context, in
 		}, r.minDwell(), r.clockNow())
 	}
 	run.onPeerRelayRejected = func(name string) {
+		if r.directDegradeStale(info.healthGen, info.roamEpoch) {
+			return
+		}
+		if !info.lossDegraded && info.rtt < DirectDegradeHardRTT && r.pathCtrl.dwellRemaining(r.minDwell(), r.clockNow()) > 0 {
+			return
+		}
 		r.pathCtrl.markPeerRelayRejected(name, r.rejectedPeerRelayCooldown(), r.clockNow())
 	}
 	cnt := newCounter()
@@ -1101,7 +1114,7 @@ func (r *runner) probeDirectDegradeConcurrent(ctx context.Context, info directDe
 		altDone = launch(degradeStageAltDirect, func() *winner {
 			return r.runAltDirectProbeUnlocked(ctx, rctx, info, curKind, skipAddr)
 		})
-		headStart := r.degradeHeadStart(degradeAltDirectHeadStart)
+		headStart := r.degradeHeadStart(degradeAltDirectHeadStart, budget)
 		t := time.NewTimer(headStart)
 		select {
 		case c := <-winCh:
@@ -1128,7 +1141,7 @@ func (r *runner) probeDirectDegradeConcurrent(ctx context.Context, info directDe
 		prDone = launch(degradeStagePeerRelay, func() *winner {
 			return r.runPeerRelayDowngradeUnlocked(ctx, rctx, info)
 		})
-		headStart := r.degradeHeadStart(degradePeerRelayHeadStart)
+		headStart := r.degradeHeadStart(degradePeerRelayHeadStart, budget)
 		t := time.NewTimer(headStart)
 		select {
 		case c := <-winCh:
@@ -1280,6 +1293,12 @@ func (r *runner) probePeerRelayDegradeConcurrent(ctx context.Context, info direc
 			eagerPeerRelay: false,
 			acceptDirect:   acceptDirect,
 			onPeerRelayRejected: func(name string) {
+				if r.directDegradeStale(info.healthGen, info.roamEpoch) {
+					return
+				}
+				if !info.lossDegraded && info.rtt < DirectDegradeHardRTT && r.pathCtrl.dwellRemaining(r.minDwell(), r.clockNow()) > 0 {
+					return
+				}
 				r.pathCtrl.markPeerRelayRejected(name, r.rejectedPeerRelayCooldown(), r.clockNow())
 			},
 			skipPeerRelays: r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow()),
@@ -1292,7 +1311,7 @@ func (r *runner) probePeerRelayDegradeConcurrent(ctx context.Context, info direc
 		return w
 	})
 
-	headStart := r.degradeHeadStart(degradeAltDirectHeadStart)
+	headStart := r.degradeHeadStart(degradeAltDirectHeadStart, budget)
 	t := time.NewTimer(headStart)
 	select {
 	case c := <-winCh:
@@ -1370,16 +1389,19 @@ func (r *runner) trySwapDowngrade(ctx context.Context, cl *resume.Client, w *win
 		return false
 	}
 	candTier := tierForKind(w.kind)
+	var dwellRejected bool
 	candRTT, swapErr := r.swapCandidate(ctx, cl, w, swapCandidateOpts{
 		checkLoss: candTier == pathPeerRelay,
 		stale:     func() bool { return r.directDegradeStale(info.healthGen, info.roamEpoch) },
 		accept: func(rtt time.Duration, loss swapLossInfo) bool {
-			return r.pathCtrl.canDowngradeTo(info, pathSnapshot{
+			accepted, byDwell := r.pathCtrl.canDowngradeFromToDetailed(pathDirect, info, pathSnapshot{
 				Tier:    candTier,
 				Kind:    w.kind,
 				RTT:     rtt,
 				LossDeg: loss.hasLoss,
 			}, r.minDwell(), r.clockNow())
+			dwellRejected = byDwell
+			return accepted
 		},
 		commit: func(w *winner) *winner {
 			return r.pathCtrl.commitDowngrade(w, info, r.clockNow())
@@ -1387,7 +1409,7 @@ func (r *runner) trySwapDowngrade(ctx context.Context, cl *resume.Client, w *win
 	})
 	if swapErr != nil {
 		if !errors.Is(swapErr, errSwapStale) {
-			if errors.Is(swapErr, resume.ErrSwapRejected) && candTier == pathPeerRelay && w.relayName != "" {
+			if errors.Is(swapErr, resume.ErrSwapRejected) && candTier == pathPeerRelay && w.relayName != "" && !dwellRejected {
 				r.pathCtrl.markPeerRelayRejected(w.relayName, r.rejectedPeerRelayCooldown(), r.clockNow())
 			}
 			r.dbg("downgrade: %s swap failed/rejected (cand=%s vs direct=%s): %v", w.kind, candRTT, info.rtt, swapErr)
@@ -1432,7 +1454,7 @@ func (r *runner) probeDowngradePeerRelayGuarded(ctx context.Context, gen, roamEp
 		customRun: func(rctx context.Context, pr *runner) (*winner, error) {
 			run := pr.newRace()
 			run.skipPeerRelays = r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow())
-	run.allowBlindPeerRelaySRFLX = true
+			run.allowBlindPeerRelaySRFLX = true
 			cnt := newCounter()
 			ch := make(chan *winner, 4)
 			prStream := pr.startPeerRelayStream(rctx, pr.callerCandidates(pr.srflx, pr.srflx6), run.excludedPeerRelays())

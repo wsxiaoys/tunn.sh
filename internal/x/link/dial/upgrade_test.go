@@ -1570,7 +1570,7 @@ func TestUpgradeLoopDirectRecoverHoldDownAndAntiOscillation(t *testing.T) {
 		UpgradeWindow:    2 * time.Second,
 		UpgradeCooldown:  200 * time.Millisecond,
 		UpgradeBackoff:   []time.Duration{75 * time.Millisecond},
-		OnRoute:         func(rt link.Route) { routes <- rt },
+		OnRoute:          func(rt link.Route) { routes <- rt },
 	}, tr)
 	r.now = clock.Now
 	r.newTimer = clock.NewTimer

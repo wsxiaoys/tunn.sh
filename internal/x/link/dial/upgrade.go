@@ -501,7 +501,7 @@ func (r *runner) upgradeLoopFrom(ctx context.Context, cl *resume.Client, started
 	if r.currentTier() == pathDirect && delay > DefaultUpgradeDelay {
 		delay = DefaultUpgradeDelay
 	}
-	if !startedAt.IsZero() && r.currentTier() != pathDirect {
+	if !startedAt.IsZero() && r.currentTier() == pathRelay {
 		// Subtract elapsed session uptime (e.g. carryoverTimeout) so carryover
 		// and DefaultUpgradeDelay never stack serially on central relay.
 		if elapsed := r.clockNow().Sub(startedAt); elapsed > 0 {
@@ -745,7 +745,7 @@ func (r *runner) upgradeLoopFrom(ctx context.Context, cl *resume.Client, started
 			delay = r.upgradeCooldown()
 			continue
 		}
-		if haveCur && curRTT < DirectDegradeHardRTT {
+		if haveCur && curRTT > 0 && curRTT < DirectDegradeHardRTT && !r.pathCtrl.isPeerRelayRoamStale() {
 			if rem := r.pathCtrl.dwellRemaining(r.minDwell(), r.clockNow()); rem > 0 {
 				delay = scheduleNonDirect(rem)
 				continue
@@ -843,19 +843,23 @@ func (r *runner) upgradeLoopFrom(ctx context.Context, cl *resume.Client, started
 		roamRebind := tier == pathPeerRelay && candTier == pathPeerRelay &&
 			r.pathCtrl.isPeerRelayRoamStale() &&
 			normalizePeerRelayName(w.relayName) != "" && normalizePeerRelayName(w.relayName) == r.pathCtrl.activePeerRelayName()
+		var dwellRejected bool
 		candRTT, swapErr = r.swapCandidate(ctx, cl, w, swapCandidateOpts{
 			checkLoss: checkLoss,
 			stale:     func() bool { return r.pathCtrl.currentRoamEpoch() != roamEpoch },
 			accept: func(reattachRTT time.Duration, loss swapLossInfo) bool {
 				if roamRebind {
+					dwellRejected = false
 					return !loss.hasLoss && reattachRTT > 0 && reattachRTT < DirectDegradeHardRTT
 				}
-				return r.pathCtrl.canSwitchTo(pathSnapshot{
+				accepted, byDwell := r.pathCtrl.canSwitchToDetailed(pathSnapshot{
 					Tier:    candTier,
 					Kind:    w.kind,
 					RTT:     reattachRTT,
 					LossDeg: loss.hasLoss,
-				}, curRTT, ok, r.minDwell(), r.clockNow())
+				}, curRTT, ok, 0, r.minDwell(), r.clockNow())
+				dwellRejected = byDwell
+				return accepted
 			},
 		})
 		if errors.Is(swapErr, errSwapStale) {
@@ -867,7 +871,13 @@ func (r *runner) upgradeLoopFrom(ctx context.Context, cl *resume.Client, started
 				delay = scheduleNonDirect(r.upgradeCooldown())
 				continue
 			}
-			if candTier == pathPeerRelay && w.relayName != "" {
+			if dwellRejected {
+				if rem := r.pathCtrl.dwellRemaining(r.minDwell(), r.clockNow()); rem > 0 {
+					delay = scheduleNonDirect(rem)
+					continue
+				}
+			}
+			if candTier == pathPeerRelay && w.relayName != "" && !dwellRejected {
 				r.pathCtrl.markPeerRelayRejected(w.relayName, r.rejectedPeerRelayCooldown(), r.clockNow())
 			}
 			if isDeg && candTier == pathDirect {
@@ -1221,6 +1231,9 @@ func (r *runner) probeUpgradeOpts(ctx context.Context, allowPeerRelay bool, acce
 				eagerPeerRelay: r.currentTier() == pathRelay,
 				acceptDirect:   acceptDirect,
 				onPeerRelayRejected: func(name string) {
+					if r.pathCtrl.dwellRemaining(r.minDwell(), r.clockNow()) > 0 {
+						return
+					}
 					r.pathCtrl.markPeerRelayRejected(name, r.rejectedPeerRelayCooldown(), r.clockNow())
 				},
 				skipPeerRelays: r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow()),
@@ -1244,6 +1257,9 @@ func (r *runner) probePeerRelayUpgradeOpts(ctx context.Context, acceptDirect fun
 				peerRelayOnly:  true,
 				acceptDirect:   acceptDirect,
 				onPeerRelayRejected: func(name string) {
+					if r.pathCtrl.dwellRemaining(r.minDwell(), r.clockNow()) > 0 {
+						return
+					}
 					r.pathCtrl.markPeerRelayRejected(name, r.rejectedPeerRelayCooldown(), r.clockNow())
 				},
 				skipPeerRelays: r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow()),
@@ -1332,6 +1348,9 @@ func (r *runner) probePeerRelayOnlyOpts(ctx context.Context, acceptDirect func(*
 				peerRelayOnly:  true,
 				acceptDirect:   acceptDirect,
 				onPeerRelayRejected: func(name string) {
+					if r.pathCtrl.dwellRemaining(r.minDwell(), r.clockNow()) > 0 {
+						return
+					}
 					r.pathCtrl.markPeerRelayRejected(name, r.rejectedPeerRelayCooldown(), r.clockNow())
 				},
 				skipPeerRelays: r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow()),
@@ -1363,6 +1382,7 @@ func (r *runner) probeDirectHighRTTPeerRelay(ctx context.Context, cl *resume.Cli
 		w.close()
 		return false
 	}
+	var dwellRejected bool
 	candRTT, swapErr := r.swapCandidate(ctx, cl, w, swapCandidateOpts{
 		checkLoss: true,
 		stale:     func() bool { return r.pathCtrl.currentRoamEpoch() != roamEpoch },
@@ -1372,18 +1392,20 @@ func (r *runner) probeDirectHighRTTPeerRelay(ctx context.Context, cl *resume.Cli
 				curRTT = latest
 			}
 			curLoss := r.steadyDirectLossRate()
-			return r.pathCtrl.canSwitchToWithLoss(pathSnapshot{
+			accepted, byDwell := r.pathCtrl.canSwitchToDetailed(pathSnapshot{
 				Tier:    pathPeerRelay,
 				Kind:    w.kind,
 				RTT:     reattachRTT,
 				LossDeg: loss.hasLoss,
 			}, curRTT, true, curLoss, r.minDwell(), r.clockNow())
+			dwellRejected = byDwell
+			return accepted
 		},
 	})
 	if swapErr != nil {
 		if !errors.Is(swapErr, errSwapStale) {
 			if errors.Is(swapErr, resume.ErrSwapRejected) {
-				if r.pathCtrl.currentRoamEpoch() == roamEpoch && w.relayName != "" {
+				if r.pathCtrl.currentRoamEpoch() == roamEpoch && w.relayName != "" && !dwellRejected {
 					r.pathCtrl.markPeerRelayRejected(w.relayName, r.rejectedPeerRelayCooldown(), r.clockNow())
 				}
 				r.dbg("direct high-RTT probe: rejected %s (cand=%s vs current=%s loss=%.2f)", w.kind, candRTT, liveRTT, liveLoss)

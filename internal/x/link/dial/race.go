@@ -942,10 +942,11 @@ func (r *runner) startRelayTransport(ch chan<- *winner, cnt *counter, run *raceR
 
 // claimWinner offers a completed winner w to the race.
 //
-// A clean winner (w.handshakeLost == 0) atomically claims run.chosen and is
-// pushed onto ch immediately with zero added latency.
+// A non-lossy winner (!w.isHandshakeLossy(), i.e. w.handshakeLost < minHandshakeLossDegraded)
+// atomically claims run.chosen and is pushed onto ch immediately with zero added latency.
 //
-// A lossy QUIC winner (w.handshakeLost > 0) does NOT claim run.chosen so that
+// A lossy QUIC winner (w.isHandshakeLossy(), i.e. w.handshakeLost >= minHandshakeLossDegraded)
+// does NOT claim run.chosen so that
 // clean in-flight candidates and relay escalation continue unobstructed; when
 // run.lossyNotify is non-nil and no fallback is held yet, w is stored as
 // run.lossyFallback and lossyNotify is signaled. Returns true iff run now owns

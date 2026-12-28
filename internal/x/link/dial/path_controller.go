@@ -743,10 +743,19 @@ func (pc *pathController) canCarryoverTo(cand pathSnapshot, curRTT time.Duration
 }
 
 func (pc *pathController) canSwitchTo(cand pathSnapshot, curRTT time.Duration, haveCur bool, minDwell time.Duration, now time.Time) bool {
-	return pc.canSwitchToWithLoss(cand, curRTT, haveCur, 0, minDwell, now)
+	ok, _ := pc.canSwitchToDetailed(cand, curRTT, haveCur, 0, minDwell, now)
+	return ok
 }
 
 func (pc *pathController) canSwitchToWithLoss(cand pathSnapshot, curRTT time.Duration, haveCur bool, curLossRate float64, minDwell time.Duration, now time.Time) bool {
+	ok, _ := pc.canSwitchToDetailed(cand, curRTT, haveCur, curLossRate, minDwell, now)
+	return ok
+}
+
+// canSwitchToDetailed evaluates shouldSwitch and also reports when a false
+// result was blocked by an active MinDwell window (rather than candidate
+// RTT/loss quality).
+func (pc *pathController) canSwitchToDetailed(cand pathSnapshot, curRTT time.Duration, haveCur bool, curLossRate float64, minDwell time.Duration, now time.Time) (ok bool, dwellBlocked bool) {
 	pc.mu.Lock()
 	curTier := pc.tier
 	curKind := pc.routeKind
@@ -757,7 +766,7 @@ func (pc *pathController) canSwitchToWithLoss(cand pathSnapshot, curRTT time.Dur
 	if !haveCur {
 		curRTT = 0
 		if isDeg && cand.ResolvedTier() == pathDirect && cand.RTT >= DirectDegradeRTTThreshold {
-			return false
+			return false, false
 		}
 	}
 	opts := switchOpts{
@@ -767,12 +776,26 @@ func (pc *pathController) canSwitchToWithLoss(cand pathSnapshot, curRTT time.Dur
 	if !changedAt.IsZero() {
 		opts.Elapsed = now.Sub(changedAt)
 	}
-	return shouldSwitch(pathSnapshot{
+	cur := pathSnapshot{
 		Tier:     curTier,
 		Kind:     curKind,
 		RTT:      curRTT,
 		LossRate: curLossRate,
-	}, cand, opts)
+	}
+	if shouldSwitch(cur, cand, opts) {
+		return true, false
+	}
+	if !opts.IgnoreDwell && cur.RTT > 0 && cur.RTT < DirectDegradeHardRTT && !cur.IsLossDegraded() &&
+		!cand.IsLossDegraded() && cand.RTT < DirectDegradeHardRTT {
+		effMinDwell := minDwell
+		if effMinDwell <= 0 {
+			effMinDwell = DefaultMinDwell
+		}
+		if opts.Elapsed < effMinDwell {
+			return false, true
+		}
+	}
+	return false, false
 }
 
 func (pc *pathController) canDowngradeTo(info directDegradeInfo, cand pathSnapshot, minDwell time.Duration, now time.Time) bool {
@@ -780,6 +803,11 @@ func (pc *pathController) canDowngradeTo(info directDegradeInfo, cand pathSnapsh
 }
 
 func (pc *pathController) canDowngradeFromTo(fromTier pathTier, info directDegradeInfo, cand pathSnapshot, minDwell time.Duration, now time.Time) bool {
+	ok, _ := pc.canDowngradeFromToDetailed(fromTier, info, cand, minDwell, now)
+	return ok
+}
+
+func (pc *pathController) canDowngradeFromToDetailed(fromTier pathTier, info directDegradeInfo, cand pathSnapshot, minDwell time.Duration, now time.Time) (ok bool, dwellBlocked bool) {
 	pc.mu.Lock()
 	curKind := pc.routeKind
 	changedAt := pc.tierChangedAt
@@ -795,12 +823,26 @@ func (pc *pathController) canDowngradeFromTo(fromTier pathTier, info directDegra
 	if !changedAt.IsZero() {
 		opts.Elapsed = now.Sub(changedAt)
 	}
-	return shouldSwitch(pathSnapshot{
+	cur := pathSnapshot{
 		Tier:    fromTier,
 		Kind:    curKind,
 		RTT:     info.rtt,
 		LossDeg: info.lossDegraded,
-	}, cand, opts)
+	}
+	if shouldSwitch(cur, cand, opts) {
+		return true, false
+	}
+	if !opts.IgnoreDwell && cur.RTT > 0 && cur.RTT < DirectDegradeHardRTT && !cur.IsLossDegraded() &&
+		!cand.IsLossDegraded() && cand.RTT < DirectDegradeHardRTT {
+		effMinDwell := minDwell
+		if effMinDwell <= 0 {
+			effMinDwell = DefaultMinDwell
+		}
+		if opts.Elapsed < effMinDwell {
+			return false, true
+		}
+	}
+	return false, false
 }
 
 func (pc *pathController) commitSwap(w *winner, now time.Time) *winner {

@@ -64,12 +64,12 @@ func runRoamMatrixCase(t *testing.T, tier pathTier, scenario roamScenario, order
 	r := newPeerRelayRunner(t, Config{
 		Target:           "x",
 		DisablePeerRelay: tier == pathRelay,
-		HeadStart:       10 * time.Millisecond,
-		PeerRelayWindow: 30 * time.Millisecond,
-		UpgradeDelay:    10 * time.Millisecond,
-		UpgradeWindow:   150 * time.Millisecond,
-		UpgradeCooldown: 30 * time.Second,
-		Probe:           netProbe,
+		HeadStart:        10 * time.Millisecond,
+		PeerRelayWindow:  30 * time.Millisecond,
+		UpgradeDelay:     10 * time.Millisecond,
+		UpgradeWindow:    150 * time.Millisecond,
+		UpgradeCooldown:  30 * time.Second,
+		Probe:            netProbe,
 		Subscribe: func(context.Context) (<-chan link.NetChange, func()) {
 			subOnce.Do(func() { close(subscribed) })
 			return netChanges, func() {}

@@ -12,12 +12,11 @@ import (
 	"tunn.sh/internal/x/link"
 )
 
-// TestDialPeerRelayWinnerReportsNoDialTimeRTT proves that a peer-relay
-// first-dial winner does not report the elapsed QUIC handshake + relay-side
-// pairing duration as winner.rtt: it leaves winner.rtt at 0 (matching the
-// central relay) so the first published latency is the live session's 1-RTT
-// sample.
-func TestDialPeerRelayWinnerReportsNoDialTimeRTT(t *testing.T) {
+// TestDialPeerRelayWinnerReportsQUICRTTNotSlowHandshake proves that a
+// peer-relay winner populates winner.rtt from QUIC 1-RTT stats (excluding
+// pre-handshake Geneve bind / relay-side pairing latency) so in-race RTT
+// gating evaluates the path latency rather than slow setup overhead.
+func TestDialPeerRelayWinnerReportsQUICRTTNotSlowHandshake(t *testing.T) {
 	t.Parallel()
 	const d = 15 * time.Millisecond
 

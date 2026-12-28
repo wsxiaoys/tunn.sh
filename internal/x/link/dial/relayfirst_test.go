@@ -163,7 +163,7 @@ func TestRelayFirstDisabledSequential(t *testing.T) {
 			learnPeer: func(context.Context) (peer, error) {
 				return peer{resume: true, wan: true,
 					hostPub: testHostKey(t).Public().(ed25519.PublicKey),
-					cands: []link.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}, nil
+					cands:   []link.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}, nil
 			},
 			startRelayFn: func(context.Context, chan<- *winner) { signaled <- time.Since(start) },
 		}, strings.NewReader(""), io.Discard)

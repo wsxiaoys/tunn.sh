@@ -4,17 +4,17 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"net"
 	"errors"
 	"fmt"
+	"github.com/quic-go/quic-go"
 	"io"
+	"net"
 	"net/netip"
 	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
-	"github.com/quic-go/quic-go"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/stun"
@@ -205,7 +205,7 @@ func TestRaceUsesWanWindowWhenPunchable(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		r := &runner{
-			cfg: Config{Target: "x", HeadStart: 30 * time.Millisecond, WanWindow: 300 * time.Millisecond},
+			cfg:  Config{Target: "x", HeadStart: 30 * time.Millisecond, WanWindow: 300 * time.Millisecond},
 			tlsx: &tls.Config{},
 			dialFn: func(ctx context.Context, _ net.Addr, _ *tls.Config, _ *quic.Config) (*quic.Conn, error) {
 				<-ctx.Done()
@@ -287,7 +287,7 @@ func TestRaceKeepsHeadStartForLocalLan(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				r := &runner{
-					cfg: Config{Target: "x", HeadStart: 300 * time.Millisecond},
+					cfg:  Config{Target: "x", HeadStart: 300 * time.Millisecond},
 					tlsx: &tls.Config{},
 					dialFn: func(ctx context.Context, _ net.Addr, _ *tls.Config, _ *quic.Config) (*quic.Conn, error) {
 						<-ctx.Done()
