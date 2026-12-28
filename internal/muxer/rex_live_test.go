@@ -230,18 +230,18 @@ func TestRexLiveInteractive(t *testing.T) {
 	if err := stream.ResizePixels(100, 33, 9, 18); err != nil {
 		t.Fatalf("ResizePixels(100, 33, 9, 18): %v", err)
 	}
-	if _, err := stream.Write([]byte("until [ \"$(stty size)\" = \"33 100\" ]; do :; done; stty size\r")); err != nil {
+	if _, err := stream.Write([]byte("until [ \"$(stty size)\" = \"33 100\" ]; do sleep 0.01; done; printf 'SIZE_%d_%d\\n' 33 100\r")); err != nil {
 		t.Fatalf("Write stty size: %v", err)
 	}
-	waitFor("33 100")
+	waitFor("SIZE_33_100")
 
 	if err := stream.Resize(80, 24); err != nil {
 		t.Fatalf("Resize(80, 24): %v", err)
 	}
-	if _, err := stream.Write([]byte("until [ \"$(stty size)\" = \"24 80\" ]; do :; done; stty size\r")); err != nil {
+	if _, err := stream.Write([]byte("until [ \"$(stty size)\" = \"24 80\" ]; do sleep 0.01; done; printf 'SIZE_%d_%d\\n' 24 80\r")); err != nil {
 		t.Fatalf("Write stty size 2: %v", err)
 	}
-	waitFor("24 80")
+	waitFor("SIZE_24_80")
 
 	if err := stream.Close(); err != nil {
 		t.Fatalf("Close (disown + detach): %v", err)

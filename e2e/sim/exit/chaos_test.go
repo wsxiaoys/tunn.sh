@@ -406,11 +406,26 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 	}
 
 	// Global invariant 1: converges to working TCP + UDP exit session within bounded time.
-	simutil.WaitUntil(t, 10*time.Second, "TCP+UDP convergence after chaos restore", func() bool {
+	convDeadline := time.NewTimer(10 * time.Second)
+	defer convDeadline.Stop()
+	convTicker := time.NewTicker(10 * time.Millisecond)
+	defer convTicker.Stop()
+	var lastTCPErr, lastUDPErr error
+	for {
 		cctx, ccancel := context.WithTimeout(ctx, 2*time.Second)
-		defer ccancel()
-		return sim.echoTCP(cctx, "chaos-final-tcp") == nil && sim.echoUDP(cctx, "chaos-final-udp") == nil
-	})
+		lastTCPErr = sim.echoTCP(cctx, "chaos-final-tcp")
+		lastUDPErr = sim.echoUDP(cctx, "chaos-final-udp")
+		ccancel()
+		if lastTCPErr == nil && lastUDPErr == nil {
+			break
+		}
+		select {
+		case <-convTicker.C:
+		case <-convDeadline.C:
+			failf("failed to converge to working TCP+UDP after restore: tcpErr=%v udpErr=%v status=%q",
+				lastTCPErr, lastUDPErr, sim.client.Status())
+		}
+	}
 
 	// Global invariant 2: direct exit RemoteIP never reported via OnBypassIP.
 	checkBypassInvariant("final")
@@ -421,7 +436,19 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 	}
 	// Allow 2s headroom above sim_test's 5s UDPIdleTimeout so orphaned pre-roam
 	// QUIC connections whose CONNECTION_CLOSE was dropped by Rebind still reap.
-	simutil.WaitUntil(t, 7*time.Second, "ActiveUDPSessions() == 0 after client.Close", func() bool {
-		return sim.exitA.Srv.ActiveUDPSessions() == 0 && sim.exitB.Srv.ActiveUDPSessions() == 0
-	})
+	reapDeadline := time.NewTimer(7 * time.Second)
+	defer reapDeadline.Stop()
+	reapTicker := time.NewTicker(5 * time.Millisecond)
+	defer reapTicker.Stop()
+	for {
+		a, b := sim.exitA.Srv.ActiveUDPSessions(), sim.exitB.Srv.ActiveUDPSessions()
+		if a == 0 && b == 0 {
+			break
+		}
+		select {
+		case <-reapTicker.C:
+		case <-reapDeadline.C:
+			failf("ActiveUDPSessions() did not reach 0 after client.Close: exitA=%d exitB=%d", a, b)
+		}
+	}
 }

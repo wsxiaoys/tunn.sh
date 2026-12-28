@@ -472,8 +472,20 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 
 	// Global invariant 3: clean shutdown reaps all server-side and engine UDP sessions.
 	sim.Close()
-	simutil.WaitUntil(t, 5*time.Second, "all sessions reaped after Close", func() bool {
+	reapDeadline := time.NewTimer(5 * time.Second)
+	defer reapDeadline.Stop()
+	reapTicker := time.NewTicker(5 * time.Millisecond)
+	defer reapTicker.Stop()
+	for {
+		a, b := sim.exitA.Srv.ActiveUDPSessions(), sim.exitB.Srv.ActiveUDPSessions()
 		engStats := sim.eng.Stats()
-		return sim.exitA.Srv.ActiveUDPSessions() == 0 && sim.exitB.Srv.ActiveUDPSessions() == 0 && engStats.ActiveUDP == 0 && engStats.ActiveTCP == 0
-	})
+		if a == 0 && b == 0 && engStats.ActiveUDP == 0 && engStats.ActiveTCP == 0 {
+			break
+		}
+		select {
+		case <-reapTicker.C:
+		case <-reapDeadline.C:
+			failf("leaked sessions after Close: exitA_udp=%d exitB_udp=%d eng=%+v", a, b, engStats)
+		}
+	}
 }

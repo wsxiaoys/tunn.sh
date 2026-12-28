@@ -103,8 +103,8 @@ func TestRexLiveSessionPath(t *testing.T) {
 	if err := sess.WindowChange(30, 110); err != nil {
 		t.Fatalf("WindowChange: %v", err)
 	}
-	_, _ = fmt.Fprint(stdin, "until [ \"$(stty size)\" = \"30 110\" ]; do :; done; stty size\r")
-	waitFor("30 110")
+	_, _ = stdin.Write([]byte("until [ \"$(stty size)\" = \"30 110\" ]; do sleep 0.01; done; printf 'SIZE_%d_%d\\n' 30 110\r"))
+	waitFor("SIZE_30_110")
 }
 
 // TestRexLiveReplayAndSwitch spawns an isolated rex server and verifies that
