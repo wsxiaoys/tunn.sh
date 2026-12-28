@@ -2,6 +2,8 @@ package tui
 
 import (
 	"strings"
+
+	"github.com/charmbracelet/x/ansi"
 )
 
 // ── add / edit form ────────────────────────────────────────────────────────
@@ -19,9 +21,6 @@ func (m Model) formView(W int) string {
 	nodeTab := m.formTab == tabNodes
 
 	title := "Authorize a key"
-	if nodeTab {
-		title = "Authorize a node"
-	}
 	keyRow := label(fieldKey, "Public key") + m.inputs[fieldKey].View()
 	if m.editing != "" {
 		title = "Edit " + m.editing
@@ -51,18 +50,17 @@ func (m Model) formView(W int) string {
 	lines = append(lines, "")
 	switch {
 	case m.formErr != "":
-		lines = append(lines, t.Bad.Render("✗ "+m.formErr))
+		lines = append(lines, ansi.Wrap(t.Bad.Render("✗ "+m.formErr), W, ""))
 	case nodeTab:
 		lines = append(lines,
-			t.Muted.Render("Then on that node: ")+t.Accent.UnsetBold().Render(m.connectCmd()))
+			ansi.Wrap(t.Muted.Render("Then on that node: ")+t.Accent.UnsetBold().Render(m.connectCmd()), W, ""))
 	default:
-		lines = append(lines, t.Muted.Render("Authorizes a device: it opens this TUI, manages this room, and can reach every node."))
+		lines = append(lines, ansi.Wrap(t.Muted.Render("Authorizes a device: it opens this TUI, manages this room, and can reach every node."), W, ""))
 	}
 	return strings.Join(lines, "\n")
 }
 
-// addDeviceView asks which kind of device to authorize. Reaching device
-// pairing through `a` keeps the devices footer the same as the nodes footer.
+// addDeviceView asks which kind of device to authorize (ssh key or paired app).
 
 func (m Model) addDeviceView(W int) string {
 	t := m.theme
