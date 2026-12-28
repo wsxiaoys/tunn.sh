@@ -75,6 +75,7 @@ func runSSH443Bridge(args []string, stderr io.Writer) int {
 	fs := newFlagSet("_ssh443", usageSSH443, stderr)
 	tcpHost := fs.String("tcp-host", "", "direct TCP host to race against :443 (Happy Eyeballs)")
 	tcpPort := fs.String("tcp-port", "", "direct TCP port to race against :443 (Happy Eyeballs)")
+	relay := fs.String("relay", "", "relay host[:port] for lazy SSH identity lookup on :443")
 	var ids repeatedFlag
 	fs.Var(&ids, "i", "SSH identity file (repeatable; default: ssh-agent or ~/.ssh/id_ed25519)")
 	if code := parseFlags(fs, args); code >= 0 {
@@ -93,7 +94,20 @@ func runSSH443Bridge(args []string, stderr io.Writer) int {
 		if port == "" {
 			port = "22"
 		}
-		err = ssh443.ProxyAuto(ctx, net.JoinHostPort(*tcpHost, port), rest[0], ids, os.Stdin, os.Stdout)
+		if *relay != "" {
+			err = cli.ProxySSH443Auto(ctx, cli.SSH443AutoConfig{
+				Relay:      *relay,
+				Target:     *tcpHost,
+				Port:       port,
+				WSURL:      rest[0],
+				Identities: ids,
+				SSH:        strings.Fields(os.Getenv("TUNN_SSH")),
+				Stdin:      os.Stdin,
+				Stdout:     os.Stdout,
+			})
+		} else {
+			err = ssh443.ProxyAuto(ctx, net.JoinHostPort(*tcpHost, port), rest[0], ids, os.Stdin, os.Stdout)
+		}
 	} else {
 		err = ssh443.Proxy(ctx, rest[0], ids, os.Stdin, os.Stdout)
 	}

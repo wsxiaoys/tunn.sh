@@ -22,10 +22,19 @@ import (
 // as raw bytes in Payload.
 
 // Signal op names, the value of SignalReq.Op.
+//
+// SignalOpPing is a zero-I/O liveness probe answered immediately with OK: true
+// so callers can distinguish a silently half-open relay TCP stream from a
+// healthy relay waiting on a slow cold wake. SignalOpCancel is a one-way
+// control frame carrying the target request ID in SignalReq.ID; the server
+// cancels that in-flight handler's context immediately (releasing its
+// maxSignalInflight slot) without writing a response frame.
 const (
 	SignalOpResolve = "resolve"
 	SignalOpPunch   = "punch"
 	SignalOpRelay   = "relay"
+	SignalOpPing    = "ping"
+	SignalOpCancel  = "cancel"
 )
 
 // SignalReq is one request on a signal stream. Payload is the op's request

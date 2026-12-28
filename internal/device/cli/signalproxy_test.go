@@ -1062,7 +1062,7 @@ func TestSignalMuxTouchAndArmIdleAfterStop(t *testing.T) {
 			up:      upLocal,
 			idle:    100 * time.Millisecond,
 			conns:   map[*signalClientConn]struct{}{},
-			pending: map[uint64]pendingSignal{},
+			pending: map[uint64]*pendingSignal{},
 			done:    make(chan struct{}),
 		}
 		p.armIdle()
@@ -1134,7 +1134,7 @@ func TestSignalMuxAcceptAfterStopDoesNotLeakConn(t *testing.T) {
 			up:      upLocal,
 			idle:    time.Minute,
 			conns:   map[*signalClientConn]struct{}{},
-			pending: map[uint64]pendingSignal{},
+			pending: map[uint64]*pendingSignal{},
 			done:    make(chan struct{}),
 		}
 
@@ -1181,7 +1181,7 @@ func TestSignalMuxServeConnAfterStopDoesNotInsertPending(t *testing.T) {
 			up:      upLocal,
 			idle:    time.Minute,
 			conns:   map[*signalClientConn]struct{}{},
-			pending: map[uint64]pendingSignal{},
+			pending: map[uint64]*pendingSignal{},
 			done:    make(chan struct{}),
 		}
 		p.stop(errors.New("stopped"))
@@ -2021,5 +2021,531 @@ func TestRunSignalProxyNoUpstreamDoesNotBindSocket(t *testing.T) {
 	}
 	if _, statErr := os.Stat(cfg.socketPath()); !os.IsNotExist(statErr) {
 		t.Fatalf("socket %s should not be bound when no upstream is available (stat err=%v)", cfg.socketPath(), statErr)
+	}
+}
+
+// TestRunSignalProxyPersistentKeepsSocketBoundAndWakesOnBackoff verifies that
+// RunSignalProxyPersistent keeps cfg.Sock bound (same socket identity, always
+// dialable) across upstream deaths and reconnect backoff, uses short
+// exponential backoff (not a fixed 5s sleep), and wakes immediately on Wake.
+func TestRunSignalProxyPersistentKeepsSocketBoundAndWakesOnBackoff(t *testing.T) {
+	t.Parallel()
+	rtDir := shortTempDir(t, "sigkeep")
+	logPath := filepath.Join(t.TempDir(), "starts")
+
+	// Upstream exits after 30ms so the supervisor cycles through reconnects.
+	sshCmd := signalStub(t, logPath, "30ms")
+	wakeCh := make(chan struct{}, 1)
+
+	cfg := SignalProxyConfig{
+		Relay:         "127.0.0.1:9",
+		SSH:           sshCmd,
+		runtimeDir:    rtDir,
+		disableSSH443: true,
+		Wake:          wakeCh,
+	}
+	sock := cfg.socketPath()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- RunSignalProxyPersistent(ctx, cfg) }()
+
+	if err := waitForSignal(ctx, sock); err != nil {
+		t.Fatalf("proxy never came up: %v", err)
+	}
+	origID, err := statSocketIdentity(sock)
+	if err != nil {
+		t.Fatalf("statSocketIdentity: %v", err)
+	}
+
+	// Wait for 3 starts (default exponential backoff: 100ms, 250ms — well under 5s).
+	start := time.Now()
+	if !waitSignalStarts(t, logPath, 3, 4*time.Second) {
+		t.Fatalf("expected 3 upstream starts under short exponential backoff, got %d", signalStarts(t, logPath))
+	}
+	if d := time.Since(start); d > 4*time.Second {
+		t.Fatalf("3 starts took %v, want short exponential backoff (not 5s)", d)
+	}
+
+	// Socket identity must be identical (never unlinked/rebound across reconnects).
+	curID, err := statSocketIdentity(sock)
+	if err != nil {
+		t.Fatalf("statSocketIdentity after reconnects: %v", err)
+	}
+	if !origID.same(curID) {
+		t.Fatalf("socket identity changed across reconnects: orig=%s cur=%s", origID, curID)
+	}
+	if !signalDialable(sock) {
+		t.Fatal("socket not dialable during persistent supervision")
+	}
+
+	// Now verify Wake immediately breaks a long backoff sleep.
+	cancel()
+	<-done
+
+	logPath2 := filepath.Join(t.TempDir(), "starts2")
+	wakeCh2 := make(chan struct{}, 1)
+	cfg2 := SignalProxyConfig{
+		Relay:          "127.0.0.1:9",
+		SSH:            signalStub(t, logPath2, "30ms"),
+		runtimeDir:     shortTempDir(t, "sigwake"),
+		disableSSH443:  true,
+		reconnectDelay: 10 * time.Second,
+		Wake:           wakeCh2,
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	done2 := make(chan error, 1)
+	go func() { done2 <- RunSignalProxyPersistent(ctx2, cfg2) }()
+
+	if !waitSignalStarts(t, logPath2, 1, 3*time.Second) {
+		t.Fatal("first upstream never started")
+	}
+	// Let the 30ms upstream exit and enter the 10s backoff sleep.
+	time.Sleep(150 * time.Millisecond)
+	wakeStart := time.Now()
+	wakeCh2 <- struct{}{}
+	if !waitSignalStarts(t, logPath2, 2, 2*time.Second) {
+		t.Fatal("Wake did not break backoff sleep")
+	}
+	if d := time.Since(wakeStart); d > 2*time.Second {
+		t.Fatalf("Wake rebuild took %v, want immediate (< 2s)", d)
+	}
+	cancel2()
+	<-done2
+}
+
+// TestRunSignalProxyPersistentLockSafeTakeoverRetiresStandalone verifies that
+// RunSignalProxyPersistent acquires cfg.lockPath() (waiting while another
+// spawner holds it) and issues signalOpRetire{Shutdown: true} to cleanly shut
+// down an existing standalone RunSignalProxy instead of leaving it orphaned.
+func TestRunSignalProxyPersistentLockSafeTakeoverRetiresStandalone(t *testing.T) {
+	t.Parallel()
+	rtDir := shortTempDir(t, "sigtake")
+	relay := "127.0.0.1:9"
+	standaloneCfg := SignalProxyConfig{
+		Relay:         relay,
+		SSH:           []string{testExe(t), dialCLITestHelperArg + "sleep", "30s", "--"},
+		runtimeDir:    rtDir,
+		disableSSH443: true,
+	}
+	sock := standaloneCfg.socketPath()
+
+	standaloneCtx, standaloneCancel := context.WithCancel(context.Background())
+	defer standaloneCancel()
+	standaloneDone := make(chan error, 1)
+	go func() { standaloneDone <- RunSignalProxy(standaloneCtx, standaloneCfg) }()
+
+	if err := waitForSignal(standaloneCtx, sock); err != nil {
+		t.Fatalf("standalone proxy never came up: %v", err)
+	}
+	oldID, err := statSocketIdentity(sock)
+	if err != nil {
+		t.Fatalf("stat standalone sock: %v", err)
+	}
+
+	// Hold cfg.lockPath() briefly: persistent proxy must wait for the lock
+	// before touching cfg.Sock or retiring the standalone proxy.
+	guard, err := flock.TryLock(standaloneCfg.lockPath(), 0o644)
+	if err != nil {
+		t.Fatalf("TryLock: %v", err)
+	}
+
+	persistCtx, persistCancel := context.WithCancel(context.Background())
+	defer persistCancel()
+	persistDone := make(chan error, 1)
+	go func() {
+		persistDone <- RunSignalProxyPersistent(persistCtx, SignalProxyConfig{
+			Relay:         relay,
+			SSH:           []string{testExe(t), dialCLITestHelperArg + "sleep", "30s", "--"},
+			runtimeDir:    rtDir,
+			disableSSH443: true,
+		})
+	}()
+
+	time.Sleep(60 * time.Millisecond)
+	select {
+	case err := <-standaloneDone:
+		_ = guard.Release()
+		t.Fatalf("standalone proxy exited while lock was held: %v", err)
+	default:
+	}
+
+	// Release lock: persistent proxy acquires lock, retires standalone proxy,
+	// and binds a fresh socket.
+	_ = guard.Release()
+
+	select {
+	case err := <-standaloneDone:
+		if !errors.Is(err, ErrSignalRetired) {
+			t.Fatalf("standalone proxy exited with %v, want ErrSignalRetired", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("standalone proxy was not retired on takeover (would become a 4h orphan)")
+	}
+
+	eventually(t, 3*time.Second, "persistent proxy bound fresh socket", func() bool {
+		curID, err := statSocketIdentity(sock)
+		return err == nil && !oldID.same(curID) && signalDialable(sock)
+	})
+
+	persistCancel()
+	select {
+	case <-persistDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("persistent proxy did not stop on cancel")
+	}
+}
+
+// TestCLISignalPingBlackholeAndColdWake verifies SignalOpPing liveness probing
+// on the CLI path:
+//  1. A blackholed upstream stream is detected in ~pingThreshold+pingTimeout
+//     (and ~pingTimeout when idle > idlePingThreshold), retiring the dead proxy
+//     and retrying on a fresh proxy instead of hanging 25s.
+//  2. A healthy relay slowly cold-waking a node (longer than pingThreshold +
+//     pingTimeout) answers SignalOpPing with OK: true and completes cleanly.
+func TestCLISignalPingBlackholeAndColdWake(t *testing.T) {
+	t.Parallel()
+
+	t.Run("blackholed_active_stream_detected_and_retried", func(t *testing.T) {
+		t.Parallel()
+		rtDir := shortTempDir(t, "sigbh")
+		relay := "tunn.sh"
+
+		var proxyNum atomic.Int32
+		var cancels []context.CancelFunc
+		var mu sync.Mutex
+		t.Cleanup(func() {
+			mu.Lock()
+			for _, fn := range cancels {
+				fn()
+			}
+			mu.Unlock()
+		})
+
+		startProxy := func(sock string, blackhole bool) {
+			ln, err := net.Listen("unix", sock)
+			if err != nil {
+				t.Errorf("listen %s: %v", sock, err)
+				return
+			}
+			upLocal, upRemote := net.Pipe()
+			ctx, cancel := context.WithCancel(context.Background())
+			mu.Lock()
+			cancels = append(cancels, func() {
+				cancel()
+				_ = upRemote.Close()
+			})
+			mu.Unlock()
+			go func() {
+				_ = serveSignalMuxWithOpts(ctx, ln, upLocal, nil, time.Minute, nil, signalMuxOptions{
+					pingThreshold:     80 * time.Millisecond,
+					idlePingThreshold: 150 * time.Millisecond,
+					pingTimeout:       80 * time.Millisecond,
+				})
+			}()
+			go func() {
+				br := bufio.NewReader(upRemote)
+				for {
+					var req proto.SignalReq
+					if err := proto.ReadSignalReq(br, &req); err != nil {
+						return
+					}
+					if blackhole {
+						continue // drop everything, including pings
+					}
+					switch req.Op {
+					case proto.SignalOpPing:
+						_ = proto.WriteSignalResp(upRemote, proto.SignalResp{ID: req.ID, OK: true})
+					case proto.SignalOpResolve:
+						b, _ := json.Marshal(proto.ResolveInfo{Name: "gpu-fresh", Candidates: []link.Candidate{}})
+						_ = proto.WriteSignalResp(upRemote, proto.SignalResp{ID: req.ID, OK: true, Payload: b})
+					}
+				}
+			}()
+		}
+
+		sc := signalClient{
+			runtimeDir:    rtDir,
+			sshCmd:        []string{"ssh"},
+			home:          rtDir,
+			hasHome:       true,
+			hasAgent:      true,
+			pingThreshold: 100 * time.Millisecond,
+			pingTimeout:   100 * time.Millisecond,
+			spawnFn: func(_ string, sock string) error {
+				n := proxyNum.Add(1)
+				startProxy(sock, n == 1)
+				return nil
+			},
+		}
+		sock := sc.socketPath(relay)
+		proxyNum.Add(1)
+		startProxy(sock, true)
+
+		start := time.Now()
+		resp, err := sc.request(t.Context(), relay, proto.SignalOpResolve, "gpu", nil)
+		elapsed := time.Since(start)
+		if err != nil || !resp.OK {
+			t.Fatalf("request after blackhole = (%+v, %v), want OK on fresh proxy", resp, err)
+		}
+		if !strings.Contains(string(resp.Payload), "gpu-fresh") {
+			t.Fatalf("payload = %s, want gpu-fresh", resp.Payload)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("recovery took %v, want fast liveness detection (< 2s)", elapsed)
+		}
+		if proxyNum.Load() != 2 {
+			t.Fatalf("proxyNum = %d, want 2", proxyNum.Load())
+		}
+	})
+
+	t.Run("healthy_cold_wake_survives_via_ping", func(t *testing.T) {
+		t.Parallel()
+		rtDir := shortTempDir(t, "sigwakeok")
+		relay := "tunn.sh"
+		sc := signalClient{
+			runtimeDir:    rtDir,
+			sshCmd:        []string{"ssh"},
+			home:          rtDir,
+			hasHome:       true,
+			hasAgent:      true,
+			pingThreshold: 60 * time.Millisecond,
+			pingTimeout:   60 * time.Millisecond,
+			spawnFn:       func(string, string) error { return errors.New("unexpected respawn") },
+		}
+		sock := sc.socketPath(relay)
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		upLocal, upRemote := net.Pipe()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- serveSignalMuxWithOpts(ctx, ln, upLocal, nil, time.Minute, nil, signalMuxOptions{
+				pingThreshold:     60 * time.Millisecond,
+				idlePingThreshold: 120 * time.Millisecond,
+				pingTimeout:       60 * time.Millisecond,
+			})
+		}()
+		t.Cleanup(func() {
+			cancel()
+			_ = upRemote.Close()
+			<-done
+		})
+
+		var pings atomic.Int32
+		go func() {
+			br := bufio.NewReader(upRemote)
+			var wmu sync.Mutex
+			write := func(resp proto.SignalResp) {
+				wmu.Lock()
+				defer wmu.Unlock()
+				_ = proto.WriteSignalResp(upRemote, resp)
+			}
+			for {
+				var req proto.SignalReq
+				if err := proto.ReadSignalReq(br, &req); err != nil {
+					return
+				}
+				switch req.Op {
+				case proto.SignalOpPing:
+					pings.Add(1)
+					write(proto.SignalResp{ID: req.ID, OK: true})
+				case proto.SignalOpResolve:
+					go func(id uint64) {
+						// Slow cold wake: 300ms > pingThreshold + pingTimeout (120ms).
+						time.Sleep(300 * time.Millisecond)
+						b, _ := json.Marshal(proto.ResolveInfo{Name: "cold-gpu", Candidates: []link.Candidate{}})
+						write(proto.SignalResp{ID: id, OK: true, Payload: b})
+					}(req.ID)
+				}
+			}
+		}()
+
+		resp, err := sc.request(t.Context(), relay, proto.SignalOpResolve, "cold-gpu", nil)
+		if err != nil || !resp.OK {
+			t.Fatalf("cold-wake Resolve = (%+v, %v), want OK", resp, err)
+		}
+		if !strings.Contains(string(resp.Payload), "cold-gpu") {
+			t.Fatalf("payload = %s, want cold-gpu", resp.Payload)
+		}
+		if pings.Load() < 1 {
+			t.Fatalf("pings = %d, want >= 1 during slow cold wake", pings.Load())
+		}
+	})
+}
+
+// TestCLISignalCancelForwardsUpstream verifies that cancelling a client RPC
+// sends SignalOpCancel with the remapped upstream ID to the upstream stream.
+func TestCLISignalCancelForwardsUpstream(t *testing.T) {
+	t.Parallel()
+	rtDir := shortTempDir(t, "sigcan")
+	relay := "tunn.sh"
+	sc := signalClient{
+		runtimeDir:    rtDir,
+		sshCmd:        []string{"ssh"},
+		home:          rtDir,
+		hasHome:       true,
+		hasAgent:      true,
+		pingThreshold: -1,
+		spawnFn:       func(string, string) error { return errors.New("unexpected spawn") },
+	}
+	sock := sc.socketPath(relay)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upLocal, upRemote := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- serveSignalMuxWithOpts(ctx, ln, upLocal, nil, time.Minute, nil, signalMuxOptions{
+			pingThreshold: -1,
+		})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = upRemote.Close()
+		<-done
+	})
+
+	reqSeen := make(chan uint64, 1)
+	cancelSeen := make(chan uint64, 1)
+	go func() {
+		br := bufio.NewReader(upRemote)
+		for {
+			var req proto.SignalReq
+			if err := proto.ReadSignalReq(br, &req); err != nil {
+				return
+			}
+			switch req.Op {
+			case proto.SignalOpPunch:
+				reqSeen <- req.ID
+			case proto.SignalOpCancel:
+				cancelSeen <- req.ID
+			}
+		}
+	}()
+
+	reqCtx, reqCancel := context.WithCancel(t.Context())
+	reqDone := make(chan error, 1)
+	go func() {
+		_, err := sc.request(reqCtx, relay, proto.SignalOpPunch, "gpu", link.PunchReq{Token: "t"})
+		reqDone <- err
+	}()
+
+	var upID uint64
+	select {
+	case upID = <-reqSeen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream never received punch request")
+	}
+
+	reqCancel()
+	select {
+	case err := <-reqDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled request err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled request did not return")
+	}
+
+	select {
+	case gotCancelID := <-cancelSeen:
+		if gotCancelID != upID {
+			t.Fatalf("upstream cancel ID = %d, want %d", gotCancelID, upID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream did not receive SignalOpCancel after client cancel")
+	}
+}
+
+// TestRunSignalProxyPersistentEagerRecoversFromBlackholeAndRetire verifies that
+// eager-SSH RunSignalProxyPersistent (OpenUplink == nil) recovers callers
+// seamlessly across both blackhole ping timeouts and explicit signalOpRetire
+// calls: ensureUpstream wakes the reconnect loop and waits for setUpstream to
+// attach the rebuilt upstream instead of immediately returning SignalUnavailable.
+func TestRunSignalProxyPersistentEagerRecoversFromBlackholeAndRetire(t *testing.T) {
+	t.Parallel()
+	rtDir := shortTempDir(t, "sigeager")
+	logPath := filepath.Join(t.TempDir(), "starts")
+	relay := "127.0.0.1:9"
+	sshCmd := []string{testExe(t), dialCLITestHelperArg + "signal-blackhole-then-ok", logPath, "--"}
+
+	cfg := SignalProxyConfig{
+		Relay:          relay,
+		SSH:            sshCmd,
+		runtimeDir:     rtDir,
+		disableSSH443:  true,
+		reconnectDelay: 5 * time.Second, // long backoff proves ensureUpstream wakes the loop
+		pingThreshold:  80 * time.Millisecond,
+		pingTimeout:    80 * time.Millisecond,
+	}
+	sock := cfg.socketPath()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- RunSignalProxyPersistent(ctx, cfg) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	if err := waitForSignal(ctx, sock); err != nil {
+		t.Fatalf("persistent proxy never bound %s: %v", sock, err)
+	}
+	origID, err := statSocketIdentity(sock)
+	if err != nil {
+		t.Fatalf("statSocketIdentity: %v", err)
+	}
+
+	sc := signalClient{
+		runtimeDir:    rtDir,
+		sshCmd:        sshCmd,
+		pingThreshold: 80 * time.Millisecond,
+		pingTimeout:   80 * time.Millisecond,
+		spawnFn: func(string, string) error {
+			return errors.New("unexpected standalone spawn against persistent proxy")
+		},
+	}
+
+	// 1. Upstream #1 blackholes all requests/pings. signalClient must detect the
+	// stall, drop/rebuild upstream #2 inside RunSignalProxyPersistent, wait
+	// across the nil-upstream gap, and succeed well before the 5s backoff.
+	start := time.Now()
+	resp, err := sc.request(ctx, relay, proto.SignalOpResolve, "gpu", nil)
+	elapsed := time.Since(start)
+	if err != nil || !resp.OK {
+		t.Fatalf("request after blackhole = (%+v, %v), want OK on rebuilt upstream", resp, err)
+	}
+	if !strings.Contains(string(resp.Payload), "gpu-run-2") {
+		t.Fatalf("payload = %s, want gpu-run-2", resp.Payload)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("blackhole recovery took %v, want < 2s (must wake 5s backoff)", elapsed)
+	}
+
+	// 2. Explicit retire synchronously drops upstream #2 while keeping the socket
+	// bound; an immediate follow-up request must wait for upstream #3 instead of
+	// returning SignalUnavailable.
+	sc.retire(relay, time.Time{})
+	resp2, err := sc.request(ctx, relay, proto.SignalOpResolve, "gpu", nil)
+	if err != nil || !resp2.OK {
+		t.Fatalf("request immediately after retire = (%+v, %v), want OK on rebuilt upstream", resp2, err)
+	}
+	if !strings.Contains(string(resp2.Payload), "gpu-run-3") {
+		t.Fatalf("payload after retire = %s, want gpu-run-3", resp2.Payload)
+	}
+
+	// Listener socket identity must never change across upstream rebuilds.
+	curID, err := statSocketIdentity(sock)
+	if err != nil {
+		t.Fatalf("statSocketIdentity after rebuilds: %v", err)
+	}
+	if !origID.same(curID) {
+		t.Fatalf("socket identity changed: orig=%s cur=%s", origID, curID)
 	}
 }

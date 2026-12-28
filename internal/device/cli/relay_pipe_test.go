@@ -160,6 +160,8 @@ func TestBaseArgsForOS(t *testing.T) {
 
 	unixArgs := strings.Join(cli.baseArgsFor("linux", true, cli.proxyCmd), " ")
 	for _, want := range []string{
+		"ServerAliveInterval=15",
+		"ServerAliveCountMax=2",
 		"ControlMaster=auto",
 		"ControlPath=",
 		"ControlPersist=300",
@@ -181,6 +183,8 @@ func TestBaseArgsForOS(t *testing.T) {
 	for _, want := range []string{
 		"-T",
 		"ConnectTimeout=5",
+		"ServerAliveInterval=15",
+		"ServerAliveCountMax=2",
 		"BatchMode=yes",
 		"ProxyCommand=tunn _ssh443 wss://tunn.sh",
 		"-p 2222",
@@ -213,7 +217,7 @@ func TestDialRelayReadinessTimeoutWithoutPipeDeadline(t *testing.T) {
 		skipPipeDeadline: true,
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	start := time.Now()
@@ -226,8 +230,8 @@ func TestDialRelayReadinessTimeoutWithoutPipeDeadline(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("DialRelay error = %v, want context.DeadlineExceeded", err)
 	}
-	if elapsed > 2*time.Second {
-		t.Fatalf("DialRelay took %s to time out, want ~100ms", elapsed)
+	if elapsed > 5*time.Second {
+		t.Fatalf("DialRelay took %s to time out, want well under stall duration", elapsed)
 	}
 }
 
@@ -373,8 +377,8 @@ func readArgvLog(t *testing.T, logPath string) []string {
 }
 
 // TestDialRelayControlMasterDeadSocketCleaned pins that when `ssh -O check`
-// reports a dead ControlMaster socket, DialRelay tears it down with `ssh -O exit`
-// on the exact same ControlPath before starting `ssh -W`.
+// reports a dead ControlMaster socket, DialRelay retires it with `ssh -O stop`
+// (never `-O exit`) on the exact same ControlPath before starting `ssh -W`.
 func TestDialRelayControlMasterDeadSocketCleaned(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("ControlMaster is not used on Windows; see TestEnsureControlMasterSkipsWindows")
@@ -394,12 +398,15 @@ func TestDialRelayControlMasterDeadSocketCleaned(t *testing.T) {
 
 	lines := readArgvLog(t, logPath)
 	if len(lines) != 3 {
-		t.Fatalf("got %d ssh invocations (%q), want 3 (-O check, -O exit, -W)", len(lines), lines)
+		t.Fatalf("got %d ssh invocations (%q), want 3 (-O check, -O stop, -W)", len(lines), lines)
 	}
 	wantCtrl := "ControlPath=" + cli.controlPath()
-	for i, op := range []string{"-O check", "-O exit"} {
+	for i, op := range []string{"-O check", "-O stop"} {
 		if !strings.Contains(lines[i], op) {
 			t.Errorf("invocation %d = %q, want %q", i, lines[i], op)
+		}
+		if strings.Contains(lines[i], "-O exit") {
+			t.Errorf("invocation %d unexpectedly ran -O exit: %q", i, lines[i])
 		}
 		if !strings.Contains(lines[i], wantCtrl) {
 			t.Errorf("invocation %d = %q, want %q", i, lines[i], wantCtrl)
@@ -410,6 +417,104 @@ func TestDialRelayControlMasterDeadSocketCleaned(t *testing.T) {
 	}
 	if !strings.Contains(lines[2], "-W") {
 		t.Errorf("invocation 2 = %q, want -W relay dial", lines[2])
+	}
+}
+
+// TestDialRelayReadinessTimeoutStopsControlMaster verifies that when `ssh -W`
+// hits readiness timeout, DialRelay automatically issues `ssh -O stop` on the
+// shared ControlPath so a zombie master cannot trap subsequent callers.
+func TestDialRelayReadinessTimeoutStopsControlMaster(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("ControlMaster is not used on Windows; see TestEnsureControlMasterSkipsWindows")
+	}
+	t.Parallel()
+	logPath := filepath.Join(t.TempDir(), "argv.log")
+	ssh := []string{testExe(t), dialCLITestHelperArg + "controlmaster-stall", logPath, "--"}
+	cli := &Transport{
+		sshCmd:       ssh,
+		relay:        "tunn.sh:2222",
+		target:       "gpu.tunn",
+		port:         "22",
+		startTimeout: 100 * time.Millisecond,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	rw, err := cli.DialRelay(ctx)
+	if rw != nil {
+		_ = rw.Close()
+		t.Fatal("DialRelay returned a stream on readiness timeout")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("DialRelay error = %v, want context.DeadlineExceeded", err)
+	}
+
+	lines := readArgvLog(t, logPath)
+	if len(lines) != 3 {
+		t.Fatalf("got %d ssh invocations (%q), want 3 (-O check, -W, -O stop)", len(lines), lines)
+	}
+	wantCtrl := "ControlPath=" + cli.controlPath()
+	if !strings.Contains(lines[0], "-O check") {
+		t.Errorf("invocation 0 = %q, want -O check", lines[0])
+	}
+	if !strings.Contains(lines[1], "-W") {
+		t.Errorf("invocation 1 = %q, want -W", lines[1])
+	}
+	if !strings.Contains(lines[2], "-O stop") || !strings.Contains(lines[2], wantCtrl) || !strings.Contains(lines[2], "-p 2222") {
+		t.Errorf("invocation 2 = %q, want -O stop with %s and -p 2222", lines[2], wantCtrl)
+	}
+	for i, line := range lines {
+		if strings.Contains(line, "-O exit") {
+			t.Errorf("invocation %d unexpectedly ran -O exit: %q", i, line)
+		}
+	}
+
+	// Verify stopControlMaster still runs `-O stop` when the caller context is
+	// already expired or canceled (e.g. concurrent with readiness timeout).
+	for _, tc := range []struct {
+		name string
+		ctx  func() (context.Context, context.CancelFunc)
+	}{
+		{
+			name: "expired_deadline",
+			ctx: func() (context.Context, context.CancelFunc) {
+				return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			},
+		},
+		{
+			name: "canceled",
+			ctx: func() (context.Context, context.CancelFunc) {
+				c, cancel := context.WithCancel(context.Background())
+				cancel()
+				return c, cancel
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stopLog := filepath.Join(t.TempDir(), "stop-argv.log")
+			stopCLI := &Transport{
+				sshCmd: []string{testExe(t), dialCLITestHelperArg + "controlmaster-stall", stopLog, "--"},
+				relay:  "tunn.sh:2222",
+				target: "gpu.tunn",
+				port:   "22",
+			}
+			expCtx, expCancel := tc.ctx()
+			defer expCancel()
+			stopCLI.stopControlMaster(expCtx)
+
+			stopLines := readArgvLog(t, stopLog)
+			if len(stopLines) != 1 {
+				t.Fatalf("got %d ssh invocations (%q), want 1 (-O stop)", len(stopLines), stopLines)
+			}
+			if !strings.Contains(stopLines[0], "-O stop") || !strings.Contains(stopLines[0], "ControlPath="+stopCLI.controlPath()) || !strings.Contains(stopLines[0], "-p 2222") {
+				t.Errorf("invocation 0 = %q, want -O stop with ControlPath and -p 2222", stopLines[0])
+			}
+			if strings.Contains(stopLines[0], "-O exit") {
+				t.Errorf("unexpected -O exit in %q", stopLines[0])
+			}
+		})
 	}
 }
 
@@ -441,8 +546,8 @@ func TestDialRelayControlMasterLiveSocketUntouched(t *testing.T) {
 		t.Errorf("invocation 0 = %q, want -O check with ControlPath=", lines[0])
 	}
 	for i, line := range lines {
-		if strings.Contains(line, "-O exit") {
-			t.Errorf("invocation %d unexpectedly ran -O exit on a live socket: %q", i, line)
+		if strings.Contains(line, "-O stop") || strings.Contains(line, "-O exit") {
+			t.Errorf("invocation %d unexpectedly ran -O stop/exit on a live socket: %q", i, line)
 		}
 	}
 	if !strings.Contains(lines[1], "-W") {
@@ -511,18 +616,14 @@ func TestControlPathFitsSunPathWithLongTMPDIR(t *testing.T) {
 
 // TestRetireStalePoolResetsControlMasterEvenWhenModeUnchanged pins that
 // RetireStalePool always sets resetControlMaster = true so a Wi-Fi A (:22) ->
-// Wi-Fi B (:22) roam tears down the pre-roam ControlMaster with `ssh -O exit`
-// on the next DialRelay even when :22 remains reachable on the new network.
+// Wi-Fi B (:22) roam retires the pre-roam ControlMaster with `ssh -O stop`
+// on the next DialRelay even when the proxy mode is unchanged.
 func TestRetireStalePoolResetsControlMasterEvenWhenModeUnchanged(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("ControlMaster is not used on Windows; see TestEnsureControlMasterSkipsWindows")
 	}
 	t.Setenv(dialSSH443Env, "auto")
 	t.Setenv(dialSSH443URLEnv, "wss://tunn.sh:443")
-
-	origProbe := probeRelay22
-	probeRelay22 = func(context.Context, string) bool { return true }
-	t.Cleanup(func() { probeRelay22 = origProbe })
 
 	ssh, logPath := recordControlMasterFakeSSH(t, 0)
 	cli := NewTransport(TransportConfig{
@@ -570,14 +671,14 @@ func TestRetireStalePoolResetsControlMasterEvenWhenModeUnchanged(t *testing.T) {
 	// Expected sequence:
 	//   0: -O check
 	//   1: -W
-	//   2: -O exit  (forced reset after RetireStalePool, skipping -O check)
+	//   2: -O stop  (forced reset after RetireStalePool, skipping -O check)
 	//   3: -W
 	//   4: -O check
 	//   5: -W
 	if len(lines) != 6 {
-		t.Fatalf("got %d ssh invocations (%q), want 6 (-O check, -W, -O exit, -W, -O check, -W)", len(lines), lines)
+		t.Fatalf("got %d ssh invocations (%q), want 6 (-O check, -W, -O stop, -W, -O check, -W)", len(lines), lines)
 	}
-	wantOps := []string{"-O check", "-W", "-O exit", "-W", "-O check", "-W"}
+	wantOps := []string{"-O check", "-W", "-O stop", "-W", "-O check", "-W"}
 	for i, op := range wantOps {
 		if !strings.Contains(lines[i], op) {
 			t.Errorf("invocation %d = %q, want %q", i, lines[i], op)

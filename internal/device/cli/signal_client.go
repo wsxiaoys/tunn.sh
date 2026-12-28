@@ -41,16 +41,25 @@ const (
 	// signalRetireTimeout bounds the best-effort local Unix socket IPC for
 	// signalClient.retire so RetireStalePool never stalls.
 	signalRetireTimeout = 250 * time.Millisecond
+	// signalCancelWriteTimeout bounds the best-effort SignalOpCancel write on
+	// the local Unix socket when a caller cancels or stops early.
+	signalCancelWriteTimeout = 50 * time.Millisecond
 )
+
+// errSignalStalled marks a signal proxy or upstream stream that failed a
+// SignalOpPing liveness probe.
+var errSignalStalled = errors.New("signal: stream stalled")
 
 // signalRetireReq is the JSON payload for the local-only signalOpRetire op.
 type signalRetireReq struct {
-	Before time.Time `json:"before"`
+	Before   time.Time `json:"before"`
+	Shutdown bool      `json:"shutdown,omitempty"`
 }
 
 // signalRetireResp is the JSON payload returned by signalOpRetire.
 type signalRetireResp struct {
-	Retired bool `json:"retired"`
+	Retired    bool `json:"retired"`
+	Persistent bool `json:"persistent,omitempty"`
 }
 
 // signalClient configures the caller-side signaling path to the local
@@ -59,15 +68,34 @@ type signalRetireResp struct {
 // tests populate its fields to isolate parallel runs without touching package
 // vars or process environment variables.
 type signalClient struct {
-	runtimeDir string
-	sshCmd     []string
-	home       string
-	hasHome    bool
-	agentSock  string
-	hasAgent   bool
-	goos       string
-	spawnFn    func(relay, sock string) error
-	execFn     func() (string, error)
+	runtimeDir    string
+	sshCmd        []string
+	home          string
+	hasHome       bool
+	agentSock     string
+	hasAgent      bool
+	goos          string
+	spawnFn       func(relay, sock string) error
+	execFn        func() (string, error)
+	pingThreshold time.Duration // 0 = defaultSignalPingThreshold; < 0 disables
+	pingTimeout   time.Duration // 0 = defaultSignalPingTimeout
+}
+
+func (c signalClient) effectivePingThreshold() time.Duration {
+	if c.pingThreshold < 0 {
+		return 0
+	}
+	if c.pingThreshold > 0 {
+		return c.pingThreshold
+	}
+	return defaultSignalPingThreshold
+}
+
+func (c signalClient) effectivePingTimeout() time.Duration {
+	if c.pingTimeout > 0 {
+		return c.pingTimeout
+	}
+	return defaultSignalPingTimeout
 }
 
 // defaultSignalExec resolves the executable the caller spawns as `tunn _signal`.
@@ -113,8 +141,9 @@ func (c signalClient) request(ctx context.Context, relay, op, target string, pay
 // proxy, spawning the proxy if none is warm, and invokes onResp for each
 // SignalResp frame until a terminal frame (More == false) arrives or onResp
 // returns false. If the proxy failed before delivering any frame, requestStream
-// spawns a fresh proxy and retries once; mid-stream failures return the error
-// directly without re-issuing the request.
+// retires a stalled proxy, spawns a fresh proxy if needed, and retries once;
+// mid-stream failures retire a stalled proxy and return the error directly
+// without re-issuing the request.
 func (c signalClient) requestStream(ctx context.Context, relay, op, target string, payload any, onResp func(proto.SignalResp) bool) error {
 	raw, err := signalPayload(payload)
 	if err != nil {
@@ -122,9 +151,12 @@ func (c signalClient) requestStream(ctx context.Context, relay, op, target strin
 	}
 	sock := c.socketPath(relay)
 	req := proto.SignalReq{ID: 1, Op: op, Target: target, Payload: raw}
-	emitted, err := signalRoundTripStream(ctx, sock, req, onResp)
+	emitted, err := c.roundTripStream(ctx, sock, req, onResp)
 	if err == nil {
 		return nil
+	}
+	if errors.Is(err, errSignalStalled) {
+		c.retire(relay, time.Time{})
 	}
 	if emitted {
 		return err
@@ -135,14 +167,14 @@ func (c signalClient) requestStream(ctx context.Context, relay, op, target strin
 	if err := c.spawn(ctx, relay, sock); err != nil {
 		return err
 	}
-	_, err = signalRoundTripStream(ctx, sock, req, onResp)
+	_, err = c.roundTripStream(ctx, sock, req, onResp)
 	return err
 }
 
 // signalRoundTrip dials the proxy socket and exchanges one request/response.
 func signalRoundTrip(ctx context.Context, sock string, req proto.SignalReq) (proto.SignalResp, error) {
 	var last proto.SignalResp
-	_, err := signalRoundTripStream(ctx, sock, req, func(resp proto.SignalResp) bool {
+	_, err := (signalClient{}).roundTripStream(ctx, sock, req, func(resp proto.SignalResp) bool {
 		last = resp
 		return true
 	})
@@ -157,45 +189,177 @@ func signalRoundTrip(ctx context.Context, sock string, req proto.SignalReq) (pro
 // returns false, or the connection fails / ctx is canceled. It returns whether
 // at least one frame was delivered to onResp.
 func signalRoundTripStream(ctx context.Context, sock string, req proto.SignalReq, onResp func(proto.SignalResp) bool) (bool, error) {
+	return (signalClient{}).roundTripStream(ctx, sock, req, onResp)
+}
+
+func (c signalClient) roundTripStream(ctx context.Context, sock string, req proto.SignalReq, onResp func(proto.SignalResp) bool) (bool, error) {
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unix", sock)
 	if err != nil {
 		return false, err
 	}
-	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
+	done := make(chan struct{})
+	defer func() {
+		close(done)
+		_ = conn.Close()
+	}()
+
 	deadline := time.Now().Add(signalRequestTimeout)
 	if t, ok := ctx.Deadline(); ok && t.Before(deadline) {
 		deadline = t
 	}
-	_ = conn.SetDeadline(deadline)
+	_ = conn.SetWriteDeadline(deadline)
 	if err := proto.WriteSignalReq(conn, req); err != nil {
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
 		return false, err
 	}
-	br := bufio.NewReader(conn)
+
+	type readFrame struct {
+		resp proto.SignalResp
+		err  error
+	}
+	frames := make(chan readFrame, 1)
+	go func() {
+		br := bufio.NewReader(conn)
+		for {
+			var resp proto.SignalResp
+			if err := proto.ReadSignalResp(br, &resp); err != nil {
+				select {
+				case frames <- readFrame{err: err}:
+				case <-done:
+				}
+				return
+			}
+			select {
+			case frames <- readFrame{resp: resp}:
+			case <-done:
+				return
+			}
+		}
+	}()
+
+	sendControl := func(ctrl proto.SignalReq, timeout time.Duration) error {
+		_ = conn.SetWriteDeadline(time.Now().Add(timeout))
+		return proto.WriteSignalReq(conn, ctrl)
+	}
+
+	opDur := time.Until(deadline)
+	if opDur < 0 {
+		opDur = 0
+	}
+	opTimer := time.NewTimer(opDur)
+	defer opTimer.Stop()
+
+	enablePing := req.Op != signalOpRetire && req.Op != proto.SignalOpPing && req.Op != proto.SignalOpCancel
+	pingThresh := c.effectivePingThreshold()
+	pingTimeout := c.effectivePingTimeout()
+
+	var (
+		silenceTimer *time.Timer
+		silenceC     <-chan time.Time
+		pingTimer    *time.Timer
+		pingC        <-chan time.Time
+		activePingID uint64
+		nextPingID   = req.ID + 1
+	)
+	if enablePing && pingThresh > 0 {
+		silenceTimer = time.NewTimer(pingThresh)
+		silenceC = silenceTimer.C
+		defer silenceTimer.Stop()
+	}
+	stopPingTimer := func() {
+		if pingTimer != nil {
+			pingTimer.Stop()
+			pingTimer = nil
+			pingC = nil
+		}
+		activePingID = 0
+	}
+	defer stopPingTimer()
+
+	resetSilence := func() {
+		if silenceTimer == nil {
+			return
+		}
+		if !silenceTimer.Stop() {
+			select {
+			case <-silenceTimer.C:
+			default:
+			}
+		}
+		silenceTimer.Reset(pingThresh)
+	}
+
 	emitted := false
 	for {
-		var resp proto.SignalResp
-		if err := proto.ReadSignalResp(br, &resp); err != nil {
+		select {
+		case f := <-frames:
+			if f.err != nil {
+				if ctx.Err() != nil {
+					return emitted, ctx.Err()
+				}
+				return emitted, f.err
+			}
+			resp := f.resp
+			if activePingID != 0 && resp.ID == activePingID {
+				stopPingTimer()
+				if !resp.OK {
+					return emitted, errSignalStalled
+				}
+				resetSilence()
+				continue
+			}
+			if resp.ID != req.ID {
+				continue
+			}
+			if resp.Error == proto.SignalUnavailable {
+				return emitted, errors.New(proto.SignalUnavailable)
+			}
+			stopPingTimer()
+			emitted = true
+			keepGoing := true
+			if onResp != nil {
+				keepGoing = onResp(resp)
+			}
+			if !resp.More {
+				return emitted, nil
+			}
+			if !keepGoing {
+				_ = sendControl(proto.SignalReq{ID: req.ID, Op: proto.SignalOpCancel}, signalCancelWriteTimeout)
+				return emitted, nil
+			}
+			resetSilence()
+
+		case <-silenceC:
+			if activePingID == 0 {
+				activePingID = nextPingID
+				nextPingID++
+				if err := sendControl(proto.SignalReq{ID: activePingID, Op: proto.SignalOpPing}, pingTimeout); err != nil {
+					return emitted, errSignalStalled
+				}
+				pingTimer = time.NewTimer(pingTimeout)
+				pingC = pingTimer.C
+			}
+
+		case <-pingC:
+			return emitted, errSignalStalled
+
+		case <-opTimer.C:
+			if enablePing {
+				_ = sendControl(proto.SignalReq{ID: req.ID, Op: proto.SignalOpCancel}, signalCancelWriteTimeout)
+			}
 			if ctx.Err() != nil {
 				return emitted, ctx.Err()
 			}
-			return emitted, err
-		}
-		if resp.Error == proto.SignalUnavailable {
-			return emitted, errors.New(proto.SignalUnavailable)
-		}
-		emitted = true
-		keepGoing := true
-		if onResp != nil {
-			keepGoing = onResp(resp)
-		}
-		if !resp.More || !keepGoing {
-			return emitted, nil
+			return emitted, errSignalStalled
+
+		case <-ctx.Done():
+			if enablePing {
+				_ = sendControl(proto.SignalReq{ID: req.ID, Op: proto.SignalOpCancel}, signalCancelWriteTimeout)
+			}
+			return emitted, ctx.Err()
 		}
 	}
 }
@@ -230,11 +394,15 @@ func (c signalClient) retire(relay string, before time.Time) {
 	if err := json.Unmarshal(resp.Payload, &rresp); err != nil || !rresp.Retired {
 		return
 	}
-	// Wait until the retired proxy has actually closed its listener (plain
-	// `_signal`) or has been replaced by a fresh socket (persistent
-	// supervisor), so the next request cannot race back onto the dying proxy.
-	// A fresh socket gets a new inode; if the old one is gone or refuses
-	// connections we are done.
+	// A persistent supervisor synchronously dropped its stale upstream before
+	// replying while keeping its Unix socket bound, so the socket is already
+	// ready for the next request without waiting for an inode change.
+	if rresp.Persistent {
+		return
+	}
+	// Wait until the retired standalone proxy has actually closed its listener
+	// or been replaced by a fresh socket, so the next request cannot race back
+	// onto the dying proxy.
 	for {
 		cur, err := os.Stat(sock)
 		if err != nil || !os.SameFile(fi, cur) {

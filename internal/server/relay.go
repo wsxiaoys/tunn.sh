@@ -167,6 +167,9 @@ func (s *Server) relaySignalStream(ctx context.Context, caller, ip, arg string, 
 	}
 	t, err := s.relayTarget(ctx, caller, arg)
 	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		_ = emit(proto.SignalResp{ID: reqID, Error: err.Error(), Code: signalErrorCode(err)})
 		return
 	}

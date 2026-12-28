@@ -212,6 +212,7 @@ type daemonSupervisor struct {
 	sigAllowSSH bool
 	sigCancel   context.CancelFunc
 	sigDone     chan struct{}
+	sigWake     chan struct{}
 
 	// Unified room info cache from `ssh <relay> info --json` (shared with
 	// upRuntime so status roles and exit/topology peers ride one poll).
@@ -1042,6 +1043,7 @@ func (d *daemonSupervisor) syncSignalMux() {
 			d.sigRunning = false
 			d.sigCancel = nil
 			d.sigDone = nil
+			d.sigWake = nil
 			d.sigMu.Unlock()
 			if cancel != nil {
 				cancel()
@@ -1056,8 +1058,17 @@ func (d *daemonSupervisor) syncSignalMux() {
 		}
 
 		// Already running with matching AllowSSHFallback mode -> keep running.
+		// If the node uplink is available, nudge the persistent proxy so any
+		// reconnect backoff wakes up immediately.
 		if d.sigRunning && d.sigAllowSSH == allowSSH {
+			wake := d.sigWake
 			d.sigMu.Unlock()
+			if uplinkReady && wake != nil {
+				select {
+				case wake <- struct{}{}:
+				default:
+				}
+			}
 			return
 		}
 
@@ -1068,6 +1079,7 @@ func (d *daemonSupervisor) syncSignalMux() {
 			d.sigRunning = false
 			d.sigCancel = nil
 			d.sigDone = nil
+			d.sigWake = nil
 			d.sigMu.Unlock()
 			if oldCancel != nil {
 				oldCancel()
@@ -1083,10 +1095,12 @@ func (d *daemonSupervisor) syncSignalMux() {
 
 		sigCtx, sigCancel := context.WithCancel(d.ctx)
 		sigDone := make(chan struct{})
+		sigWake := make(chan struct{}, 1)
 		d.sigRunning = true
 		d.sigAllowSSH = allowSSH
 		d.sigCancel = sigCancel
 		d.sigDone = sigDone
+		d.sigWake = sigWake
 		d.sigMu.Unlock()
 
 		relay := d.effectiveRelay()
@@ -1099,12 +1113,14 @@ func (d *daemonSupervisor) syncSignalMux() {
 				OpenUplink:       d.signalOpener.OpenSignalStream,
 				UplinkReady:      d.signalOpener.Available,
 				AllowSSHFallback: allowSSH,
+				Wake:             sigWake,
 			})
 			d.sigMu.Lock()
 			if d.sigDone == sigDone {
 				d.sigRunning = false
 				d.sigCancel = nil
 				d.sigDone = nil
+				d.sigWake = nil
 			}
 			d.sigMu.Unlock()
 		}()
@@ -1123,6 +1139,7 @@ func (d *daemonSupervisor) stopSignalMux() {
 	d.sigRunning = false
 	d.sigCancel = nil
 	d.sigDone = nil
+	d.sigWake = nil
 	d.sigMu.Unlock()
 
 	if cancel != nil {

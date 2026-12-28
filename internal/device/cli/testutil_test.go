@@ -1,12 +1,17 @@
 package cli
 
 import (
+	"bufio"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 const (
@@ -113,12 +118,28 @@ func runDialCLIArgHelper(mode string, args []string) int {
 				switch sshArgs[i+1] {
 				case "check":
 					return checkExit
-				case "exit":
+				case "stop", "exit":
 					return 0
 				}
 			}
 		}
 		_, _ = os.Stdout.WriteString("SSH-2.0-test\n")
+		return 0
+	case "controlmaster-stall":
+		if len(params) < 1 {
+			return 2
+		}
+		logPath := params[0]
+		if err := appendFileLine(logPath, strings.Join(sshArgs, " ")); err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+		for i := 0; i+1 < len(sshArgs); i++ {
+			if sshArgs[i] == "-O" {
+				return 0
+			}
+		}
+		time.Sleep(30 * time.Second)
 		return 0
 	case "sleep":
 		d := 30 * time.Second
@@ -143,6 +164,46 @@ func runDialCLIArgHelper(mode string, args []string) int {
 		}
 		time.Sleep(d)
 		return 0
+	case "signal-blackhole-then-ok":
+		if len(params) < 1 {
+			return 2
+		}
+		if err := appendFileLine(params[0], "start"); err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+		b, err := os.ReadFile(params[0])
+		if err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+		runNum := 0
+		for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+			if line != "" {
+				runNum++
+			}
+		}
+		br := bufio.NewReader(os.Stdin)
+		for {
+			var req proto.SignalReq
+			if err := proto.ReadSignalReq(br, &req); err != nil {
+				return 0
+			}
+			if runNum == 1 {
+				// Blackhole everything on invocation 1 (including SignalOpPing).
+				continue
+			}
+			switch req.Op {
+			case proto.SignalOpPing:
+				_ = proto.WriteSignalResp(os.Stdout, proto.SignalResp{ID: req.ID, OK: true})
+			case proto.SignalOpResolve:
+				payload, _ := json.Marshal(proto.ResolveInfo{
+					Name:       fmt.Sprintf("gpu-run-%d", runNum),
+					Candidates: []link.Candidate{},
+				})
+				_ = proto.WriteSignalResp(os.Stdout, proto.SignalResp{ID: req.ID, OK: true, Payload: payload})
+			}
+		}
 	default:
 		_, _ = fmt.Fprintf(os.Stderr, "unknown dialcli test helper mode: %q\n", mode)
 		return 2
