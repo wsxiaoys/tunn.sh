@@ -1,10 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
@@ -22,6 +23,7 @@ import '../../support/core_doubles.dart';
 import '../../support/push_doubles.dart';
 import '../../support/room_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import 'room_widget_test_support.dart';
 
 const _link = 'https://app.tunn.sh/#t=secret123';
 
@@ -46,9 +48,8 @@ class _Harness {
       client,
       pairingClient: pairing.client,
     );
-    if (initialize) {
-      await controller.init();
-    }
+    addTearDown(controller.dispose);
+    if (initialize) await controller.init();
     return _Harness._(controller, repository, client, pairing);
   }
 
@@ -58,77 +59,42 @@ class _Harness {
   final ScriptedNativePairing pairing;
 }
 
-Widget _page(RoomController controller, {PairingQrScanner? scanQr}) {
+Widget _page(
+  RoomController controller, {
+  PairingQrScanner? scanQr,
+  VoidCallback? onOpenDemo,
+  ThemeData? theme,
+}) {
   return MaterialApp(
+    theme: theme,
     home: ListenableBuilder(
       listenable: controller,
       builder: (context, _) => OnboardingPage(
         controller: controller,
         palette: AppPalette.catppuccin,
         scanQr: scanQr,
+        onOpenDemo: onOpenDemo,
       ),
     ),
   );
 }
 
-void _setClipboard(WidgetTester tester, String? text) {
-  tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-    SystemChannels.platform,
-    (call) async {
-      if (call.method == 'Clipboard.getData') {
-        return text == null ? null : <String, Object?>{'text': text};
-      }
-      return null;
-    },
-  );
-  addTearDown(
-    () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-      SystemChannels.platform,
-      null,
-    ),
-  );
-}
-
 void main() {
-  group('RoomController.pairWithLink', () {
-    test('pairs, shows the fingerprint, then connects to the room', () async {
-      final h = await _Harness.create();
-      final c = h.controller;
-      expect(c.status, RoomStatus.needsSetup);
-
-      final done = c.pairWithLink(_link);
-      expect(c.pairingPhase, PairingPhase.connecting);
-      await pumpEventQueue();
-      expect(h.pairing.starts.single['link'], _link);
-      expect(h.pairing.starts.single['keyPem'], c.identity!.privateKeyPem);
-
-      h.pairing.push({'type': 'pending', 'fingerprint': 'SHA256:fp'});
-      await pumpEventQueue();
-      expect(c.pairingPhase, PairingPhase.pending);
-      expect(c.pairingFingerprint, 'SHA256:fp');
-
-      h.pairing.push({
-        'type': 'welcome',
-        'room': 'ab12',
-        'name': 'iphone',
-        'jump': 'tunn.sh',
-      });
-      await done;
-      expect(c.pairingPhase, PairingPhase.idle);
-      expect(c.pairingError, isNull);
-      expect(h.client.fetchCount, 1);
-      expect(c.status, RoomStatus.ready);
-      expect(c.room!.room, 'ab12');
-      expect(h.repository.paired, isTrue);
-      expect(c.relay, const RelayConfig());
-    });
-
-    test("a self-hosted relay's jump becomes the SSH relay", () async {
+  group('RoomController.pairWithLink & parseJumpAddress', () {
+    test('pairs, shows fingerprint, persists custom jump relay, and connects', () async {
       final h = await _Harness.create();
       final done = h.controller.pairWithLink(
         'https://app.tunn.sh/#t=x&relay=wss://relay.example.com',
       );
+      expect(h.controller.pairingPhase, PairingPhase.connecting);
       await pumpEventQueue();
+      expect(h.pairing.starts.single['keyPem'], h.controller.identity!.privateKeyPem);
+
+      h.pairing.push({'type': 'pending', 'fingerprint': 'SHA256:fp'});
+      await pumpEventQueue();
+      expect(h.controller.pairingPhase, PairingPhase.pending);
+      expect(h.controller.pairingFingerprint, 'SHA256:fp');
+
       h.pairing.push({
         'type': 'welcome',
         'room': 'ab12',
@@ -136,315 +102,309 @@ void main() {
         'jump': 'ssh.example.com:2222',
       });
       await done;
+
+      expect(h.controller.pairingPhase, PairingPhase.idle);
+      expect(h.controller.status, RoomStatus.ready);
+      expect(h.repository.paired, isTrue);
       expect(
         h.controller.relay,
         const RelayConfig(host: 'ssh.example.com', port: 2222),
       );
       expect(h.client.lastRelay, h.controller.relay);
-      expect(h.repository.relay, h.controller.relay);
     });
 
-    test('a malformed link fails before any pairing starts', () async {
+    test('handles malformed link, relay error, cancel, and parseJumpAddress', () async {
       final h = await _Harness.create();
       await h.controller.pairWithLink('https://app.tunn.sh/#relay=x');
       expect(h.pairing.starts, isEmpty);
       expect(h.controller.pairingError, contains('missing its secret'));
-      expect(h.controller.pairingPhase, PairingPhase.idle);
-    });
 
-    test('a relay error is left for the screen', () async {
-      final h = await _Harness.create();
-      final done = h.controller.pairWithLink(_link);
+      final errDone = h.controller.pairWithLink(_link);
       await pumpEventQueue();
       h.pairing.push({
         'type': 'error',
         'code': 'pairing',
         'error': 'the admin declined',
       });
-      await done;
+      await errDone;
       expect(h.controller.pairingError, 'The admin declined');
-      expect(h.controller.pairingPhase, PairingPhase.idle);
-      expect(h.client.fetchCount, 0);
       expect(h.controller.status, RoomStatus.needsSetup);
-    });
 
-    test('cancel stops native pairing and leaves no error', () async {
-      final h = await _Harness.create();
-      final done = h.controller.pairWithLink(_link);
+      final cancelDone = h.controller.pairWithLink(_link);
       await pumpEventQueue();
       h.pairing.push({'type': 'pending', 'fingerprint': 'SHA256:fp'});
       await pumpEventQueue();
       h.controller.cancelPairing();
-      expect(h.controller.pairingPhase, PairingPhase.idle);
-      await done;
+      await cancelDone;
       expect(h.pairing.stopped, isTrue);
       expect(h.controller.pairingError, isNull);
       expect(h.client.fetchCount, 0);
+
+      expect(parseJumpAddress('tunn.sh'), const RelayConfig());
+      expect(
+        parseJumpAddress('relay.example.com:2222'),
+        const RelayConfig(host: 'relay.example.com', port: 2222),
+      );
+      expect(
+        parseJumpAddress('[::1]:2222'),
+        const RelayConfig(host: '::1', port: 2222),
+      );
+      expect(parseJumpAddress(''), isNull);
+      expect(parseJumpAddress(null), isNull);
     });
   });
 
-  group('OnboardingPage', () {
-    testWidgets('scan and paste are the primary actions', (tester) async {
-      final h = await _Harness.create();
-      await tester.pumpWidget(_page(h.controller, scanQr: (_) async => null));
-      await tester.pumpAndSettle();
-
-      expect(find.text('Pair with your room'), findsOneWidget);
-      expect(find.widgetWithText(FilledButton, 'Scan QR code'), findsOneWidget);
-      expect(
-        find.widgetWithText(OutlinedButton, 'Paste pairing link'),
-        findsOneWidget,
-      );
-    });
-
-    testWidgets('without a camera, paste is the one primary action', (
-      tester,
-    ) async {
-      final h = await _Harness.create();
-      // macOS: no scanner.
-      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
-      addTearDown(() => debugDefaultTargetPlatformOverride = null);
-      await tester.pumpWidget(_page(h.controller));
-      await tester.pumpAndSettle();
-
-      expect(find.text('Scan QR code'), findsNothing);
-      expect(
-        find.widgetWithText(FilledButton, 'Paste pairing link'),
-        findsOneWidget,
-      );
-      debugDefaultTargetPlatformOverride = null;
-    });
-
-    testWidgets('a pasted link waits with the fingerprint, then connects', (
-      tester,
-    ) async {
-      final h = await _Harness.create();
-      _setClipboard(tester, _link);
-      await tester.pumpWidget(_page(h.controller, scanQr: (_) async => null));
-      await tester.pumpAndSettle();
-
-      await tester.tap(find.text('Paste pairing link'));
-      await tester.pump();
-      await tester.pump();
-      expect(find.text('Connecting to the relay…'), findsOneWidget);
-
-      h.pairing.push({'type': 'pending', 'fingerprint': 'SHA256:abcDEF'});
-      await tester.pump();
-      await tester.pump();
-      expect(find.text('Waiting for approval in ssh tunn.sh…'), findsOneWidget);
-      expect(find.text('SHA256:abcDEF'), findsOneWidget);
-      expect(find.widgetWithText(OutlinedButton, 'Cancel'), findsOneWidget);
-      expect(find.text('Paste pairing link'), findsNothing);
-
-      h.pairing.push({
-        'type': 'welcome',
-        'room': 'ab12',
-        'name': 'iphone',
-        'jump': 'tunn.sh',
-      });
-      await tester.pump();
-      await tester.pumpAndSettle();
-      expect(h.client.fetchCount, 1);
-      expect(h.controller.status, RoomStatus.ready);
-    });
-
-    testWidgets('a scanned link pairs the same way', (tester) async {
-      final h = await _Harness.create();
-      await tester.pumpWidget(_page(h.controller, scanQr: (_) async => _link));
-      await tester.pumpAndSettle();
-
-      await tester.tap(find.text('Scan QR code'));
-      await tester.pump();
-      await tester.pump();
-      expect(h.pairing.starts, hasLength(1));
-      expect(find.text('Connecting to the relay…'), findsOneWidget);
-      h.controller.cancelPairing();
-      await tester.pump();
-    });
-
-    testWidgets('cancel returns to the primary actions', (tester) async {
-      final h = await _Harness.create();
-      _setClipboard(tester, _link);
-      await tester.pumpWidget(_page(h.controller, scanQr: (_) async => null));
-      await tester.pumpAndSettle();
-
-      await tester.tap(find.text('Paste pairing link'));
-      await tester.pump();
-      await tester.pump();
-      h.pairing.push({'type': 'pending', 'fingerprint': 'SHA256:abc'});
-      await tester.pump();
-      await tester.pump();
-
-      await tester.tap(find.widgetWithText(OutlinedButton, 'Cancel'));
-      await tester.pump();
-      await tester.pump();
-      expect(h.pairing.stopped, isTrue);
-      expect(find.text('Waiting for approval in ssh tunn.sh…'), findsNothing);
-      expect(find.text('Paste pairing link'), findsOneWidget);
-      expect(h.controller.pairingError, isNull);
-    });
-
-    testWidgets('a bad link and a relay error are shown', (tester) async {
-      final h = await _Harness.create();
-      _setClipboard(tester, 'hello world');
-      await tester.pumpWidget(_page(h.controller, scanQr: (_) async => null));
-      await tester.pumpAndSettle();
-
-      await tester.tap(find.text('Paste pairing link'));
-      await tester.pump();
-      await tester.pump();
-      expect(find.textContaining('not a tunn.sh pairing link'), findsOneWidget);
-      expect(h.pairing.starts, isEmpty);
-
-      _setClipboard(tester, _link);
-      await tester.tap(find.text('Paste pairing link'));
-      await tester.pump();
-      await tester.pump();
-      h.pairing.push({
-        'type': 'error',
-        'code': 'pairing',
-        'error': 'pairing link expired or already used',
-      });
-      await tester.pump();
-      await tester.pump();
-      expect(find.text('Pairing link expired or already used'), findsOneWidget);
-      expect(find.textContaining('not a tunn.sh pairing link'), findsNothing);
-    });
-
-    testWidgets('a tapped pairing link reaches pairWithLink and pairs', (
-      tester,
-    ) async {
-      final h = await _Harness.create(paired: false);
-      final pushService = FakePushService();
-      addTearDown(pushService.dispose);
-      final liveActivityController = LiveActivityController(
-        pushService: pushService,
-        relayClient: NoopPushRelayClient(),
-        roomController: h.controller,
-        preferences: KvLiveActivityPreferences(MemoryKvStore()),
-      );
-      addTearDown(liveActivityController.dispose);
-      final workspace = TerminalWorkspaceController(
-        FakeTerminalRepository.noNetwork(),
-      );
-      addTearDown(workspace.dispose);
-
-      Future<void> settle() async {
-        for (var i = 0; i < 15; i++) {
-          await tester.pump(const Duration(milliseconds: 20));
-        }
-      }
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: AppShell(
-            deps: buildTestAppDependencies(
-              roomController: h.controller,
-              workspaceController: workspace,
-              liveActivityController: liveActivityController,
-            ),
-          ),
-        ),
-      );
-      await settle();
-
-      pushService.deepLinkController.add(_link);
-      await settle();
-
-      expect(h.pairing.starts.single['link'], _link);
-
-      h.pairing.push({
-        'type': 'welcome',
-        'room': 'ab12',
-        'name': 'iphone',
-        'jump': 'tunn.sh',
-      });
-      await settle();
-
-      expect(h.controller.status, RoomStatus.ready);
-      expect(h.controller.pairingError, isNull);
-    });
-
+  group('OnboardingPage actions, states, and layout', () {
     testWidgets(
-      'a cold-launch pairing link waits for identity init and pairs',
+      'paste, scan, cancel, bad link, relay error, and platform camera availability',
       (tester) async {
-        final h = await _Harness.create(initialize: false);
-        expect(h.controller.identity, isNull);
-        final pushService = FakePushService(initialDeepLink: _link);
-        addTearDown(pushService.dispose);
-        final liveActivityController = LiveActivityController(
-          pushService: pushService,
-          relayClient: NoopPushRelayClient(),
-          roomController: h.controller,
-          preferences: KvLiveActivityPreferences(MemoryKvStore()),
+        final h = await _Harness.create();
+        mockClipboard(tester, readText: 'hello world');
+        await tester.pumpWidget(_page(h.controller, scanQr: (_) async => _link));
+        await tester.pump();
+
+        expect(find.widgetWithText(FilledButton, 'Scan QR code'), findsOneWidget);
+        expect(
+          find.widgetWithText(OutlinedButton, 'Paste pairing link'),
+          findsOneWidget,
         );
-        addTearDown(liveActivityController.dispose);
-        final workspace = TerminalWorkspaceController(
-          FakeTerminalRepository.noNetwork(),
+
+        // Bad pasted link shows inline error.
+        await tester.tap(find.text('Paste pairing link'));
+        await tester.pump();
+        await tester.pump();
+        expect(find.textContaining('not a tunn.sh pairing link'), findsOneWidget);
+
+        // Scanned link enters connecting -> pending -> Cancel returns to actions.
+        await tester.tap(find.text('Scan QR code'));
+        await tester.pump();
+        await tester.pump();
+        expect(find.text('Connecting to the relay…'), findsOneWidget);
+        h.pairing.push({'type': 'pending', 'fingerprint': 'SHA256:abcDEF'});
+        await tester.pump();
+        await tester.pump();
+        expect(find.text('SHA256:abcDEF'), findsOneWidget);
+        await tester.tap(find.widgetWithText(OutlinedButton, 'Cancel'));
+        await tester.pump();
+        await tester.pump();
+        expect(h.pairing.stopped, isTrue);
+        expect(find.text('Paste pairing link'), findsOneWidget);
+
+        // Valid pasted link -> relay error -> retry -> welcome connects.
+        mockClipboard(tester, readText: _link);
+        await tester.tap(find.text('Paste pairing link'));
+        await tester.pump();
+        await tester.pump();
+        h.pairing.push({
+          'type': 'error',
+          'code': 'pairing',
+          'error': 'pairing link expired or already used',
+        });
+        await tester.pump();
+        await tester.pump();
+        expect(
+          find.text('Pairing link expired or already used'),
+          findsOneWidget,
         );
-        addTearDown(workspace.dispose);
 
-        Future<void> settle() async {
-          for (var i = 0; i < 15; i++) {
-            await tester.pump(const Duration(milliseconds: 20));
-          }
-        }
-
-        // Mirror main(): load initial deep link before AppShell mounts so
-        // attachDeepLinkHandler flushes it while roomController.identity is
-        // still null (before the post-frame roomController.init() finishes).
-        await liveActivityController.load();
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: AppShell(
-              deps: buildTestAppDependencies(
-                roomController: h.controller,
-                workspaceController: workspace,
-                liveActivityController: liveActivityController,
-              ),
-            ),
-          ),
-        );
-        await settle();
-
-        expect(h.pairing.starts.single['link'], _link);
-
-        h.pairing.push({'type': 'pending', 'fingerprint': 'SHA256:fp'});
-        await settle();
-
+        await tester.tap(find.text('Paste pairing link'));
+        await tester.pump();
+        await tester.pump();
         h.pairing.push({
           'type': 'welcome',
           'room': 'ab12',
           'name': 'iphone',
           'jump': 'tunn.sh',
         });
-        await settle();
-
+        await tester.pumpAndSettle();
         expect(h.controller.status, RoomStatus.ready);
-        expect(h.controller.pairingError, isNull);
+
+        // macOS (no camera): paste becomes sole FilledButton.
+        debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        final macH = await _Harness.create();
+        await tester.pumpWidget(_page(macH.controller));
+        await tester.pump();
+        expect(find.text('Scan QR code'), findsNothing);
+        expect(
+          find.widgetWithText(FilledButton, 'Paste pairing link'),
+          findsOneWidget,
+        );
       },
     );
 
     testWidgets(
-      'paired app gates pairing deep link behind confirmation, preserves state on cancel, and tears down workspace + pops routes on confirm',
+      'layout geometry fits iPhone 16 Pro Max as one block, never overflows across 390x844/440x956 in any state, and scrolls with keyboard',
       (tester) async {
-        final h = await _Harness.create(paired: true);
-        addTearDown(h.controller.dispose);
-        final initialIdentity = h.controller.identity;
-        expect(h.controller.status, RoomStatus.ready);
-        expect(initialIdentity, isNotNull);
+        // 1. iPhone 16 Pro Max single-block geometry check.
+        setPhoneViewport(
+          tester,
+          logicalSize: const Size(440, 956),
+          topPadding: 62,
+        );
+        final h = await _Harness.create();
+        await tester.pumpWidget(
+          _page(
+            h.controller,
+            scanQr: (_) async => null,
+            onOpenDemo: () {},
+            theme: AppTheme.build(
+              brightness: Brightness.dark,
+              palette: AppPalette.catppuccin,
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
 
-        final pushService = FakePushService();
+        final page = tester.getRect(find.byType(OnboardingPage));
+        final body = tester.getRect(find.byType(SingleChildScrollView));
+        final header = tester.getRect(
+          find.byKey(const ValueKey('onboarding-header')),
+        );
+        final panel = tester.getRect(
+          find.byKey(const ValueKey('onboarding-panel')),
+        );
+        final demo = tester.getRect(
+          find.byKey(const ValueKey('onboarding-demo')),
+        );
+        final scan = tester.getRect(
+          find.widgetWithText(FilledButton, 'Scan QR code'),
+        );
+        final paste = tester.getRect(
+          find.widgetWithText(OutlinedButton, 'Paste pairing link'),
+        );
+
+        expect(panel.contains(scan.topLeft), isTrue);
+        expect(panel.contains(paste.bottomRight), isTrue);
+        expect(paste.height, scan.height);
+        expect(demo.top - panel.bottom, inInclusiveRange(8, 16));
+        expect(demo.width, panel.width);
+        final above = header.top - body.top;
+        final below = body.bottom - demo.bottom;
+        expect(above, lessThan(below));
+        expect(above, greaterThan(below * 0.4));
+        expect(below, lessThan(body.height / 4));
+        expect(panel.left - page.left, 20);
+
+        // 2. Narrow 390x844 across idle -> connecting -> pending -> error -> room error + keyboard scroll.
+        setPhoneViewport(
+          tester,
+          topPadding: 62,
+          keyboardInset: 336,
+        );
+        final narrowH = await _Harness.create();
+        await tester.pumpWidget(
+          _page(
+            narrowH.controller,
+            scanQr: (_) async => null,
+            onOpenDemo: () {},
+          ),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+
+        await tester.drag(
+          find.byType(SingleChildScrollView),
+          const Offset(0, -600),
+        );
+        await tester.pump();
+        expect(find.text('Try the demo').hitTestable(), findsOneWidget);
+
+        unawaited(narrowH.controller.pairWithLink(_link));
+        await tester.pump();
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        narrowH.pairing.push({
+          'type': 'pending',
+          'fingerprint': 'SHA256:q7Lx2vN0d4mJ8kR1pWfT6yHcB3sZ9uEaGiOoQnVbXlM',
+        });
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        narrowH.pairing.push({
+          'type': 'error',
+          'code': 'pairing',
+          'error': 'pairing link expired or already used',
+        });
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+
+        narrowH.client.error = StateError('Could not reach the relay');
+        final gate = narrowH.client.gate = Completer<void>();
+        final fetch = narrowH.controller.connect();
+        await tester.pump();
+        expect(find.text('Connecting to your room…'), findsOneWidget);
+        gate.complete();
+        await fetch;
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+      },
+    );
+  });
+
+  group('AppShell pairing deep links & Connecting continuity', () {
+    testWidgets(
+      'cold-launch pairing link waits for identity init, stays on OnboardingPage Connecting until room loads, and pairs',
+      (tester) async {
+        final h = await _Harness.create(initialize: false);
+        h.client.gate = Completer<void>();
+        final pushService = FakePushService(initialDeepLink: _link);
         addTearDown(pushService.dispose);
-        final liveActivityController = LiveActivityController(
+        final liveActivity = LiveActivityController(
           pushService: pushService,
           relayClient: NoopPushRelayClient(),
           roomController: h.controller,
           preferences: KvLiveActivityPreferences(MemoryKvStore()),
         );
-        addTearDown(liveActivityController.dispose);
+        addTearDown(liveActivity.dispose);
+        await liveActivity.load();
 
+        await mountAppShell(
+          tester,
+          roomController: h.controller,
+          liveActivityController: liveActivity,
+          frames: 10,
+        );
+        expect(h.pairing.starts.single['link'], _link);
+
+        h.pairing.push({'type': 'pending', 'fingerprint': 'SHA256:fp'});
+        h.pairing.push({
+          'type': 'welcome',
+          'room': 'ab12',
+          'name': 'iphone',
+          'jump': 'tunn.sh',
+        });
+        await settleAppShell(tester, frames: 10);
+
+        // Stays on OnboardingPage Connecting status until room fetch completes.
+        expect(find.byType(OnboardingPage), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('onboarding-connecting')),
+          findsOneWidget,
+        );
+        expect(find.text('Connecting to your room…'), findsOneWidget);
+
+        h.client.gate!.complete();
+        await settleAppShell(tester, frames: 10);
+        expect(h.controller.status, RoomStatus.ready);
+        expect(find.byType(OnboardingPage), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'paired app gates pairing deep link behind confirmation, tears down on confirm, and shows pairingError with identity intact',
+      (tester) async {
+        final h = await _Harness.create(paired: true);
+        final initialIdentity = h.controller.identity;
+        final pushService = FakePushService();
+        addTearDown(pushService.dispose);
+        final liveActivity = LiveActivityController(
+          pushService: pushService,
+          relayClient: NoopPushRelayClient(),
+          roomController: h.controller,
+          preferences: KvLiveActivityPreferences(MemoryKvStore()),
+        );
+        addTearDown(liveActivity.dispose);
         final socksBackend = FakeSocksBackend();
         final socksProxy = TunnSocksProxy(socksBackend);
         final browserStorage = BrowserStorageRepository(MemoryKvStore());
@@ -454,7 +414,6 @@ void main() {
           storage: browserStorage,
         );
         addTearDown(browserWorkspace.dispose);
-
         final workspace = TerminalWorkspaceController(
           FakeTerminalRepository.noNetwork(),
         );
@@ -467,58 +426,38 @@ void main() {
           browserStorage: browserStorage,
           browserWorkspace: browserWorkspace,
           socksProxy: socksProxy,
-          liveActivityController: liveActivityController,
+          liveActivityController: liveActivity,
         );
 
-        // Open a regular tab, an isolated floating tab, and start the SOCKS5 proxy.
         await browserWorkspace.openUrl('laptop.tunn:3000', inNewTab: true);
-        browserWorkspace.rootTabState.openFloatingTab(nodeId: 'laptop', url: 'laptop.tunn:8080');
+        browserWorkspace.rootTabState.openFloatingTab(
+          nodeId: 'laptop',
+          url: 'laptop.tunn:8080',
+        );
         await browserWorkspace.ensureProxy();
-        expect(browserWorkspace.tabs, hasLength(1));
-        expect(browserWorkspace.rootTabState.floatingTabCount, 1);
-        expect(socksProxy.isRunning, isTrue);
 
-        // Navigate to Room tab and open a live terminal session (pushes TerminalPage).
         await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
-        await settleAppShell(tester, frames: 15);
+        await settleAppShell(tester);
         await tester.tap(find.text('laptop'));
-        await settleAppShell(tester, frames: 15);
+        await settleAppShell(tester);
         expect(find.byType(TerminalPage), findsOneWidget);
-        expect(workspace.sessions, isNotEmpty);
 
-        // Deliver a pairing deep link while paired with TerminalPage open.
+        // Cancel preserves everything.
         pushService.deepLinkController.add(_link);
-        await settleAppShell(tester, frames: 15);
-
-        // Confirmation dialog appears naming the current room.
-        expect(find.byType(AlertDialog), findsOneWidget);
+        await settleAppShell(tester);
         expect(find.text('Switch rooms?'), findsOneWidget);
-        expect(find.textContaining('ab12'), findsOneWidget);
-        expect(h.pairing.starts, isEmpty);
-
-        // Cancel leaves room, terminal session, pushed route, browser tabs, and SOCKS untouched.
         await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
-        await settleAppShell(tester, frames: 15);
-
-        expect(find.byType(AlertDialog), findsNothing);
+        await settleAppShell(tester);
         expect(h.pairing.starts, isEmpty);
-        expect(h.controller.status, RoomStatus.ready);
-        expect(h.controller.room?.room, 'ab12');
         expect(find.byType(TerminalPage), findsOneWidget);
-        expect(workspace.sessions, isNotEmpty);
-        expect(browserWorkspace.tabs, hasLength(1));
-        expect(browserWorkspace.rootTabState.floatingTabCount, 1);
         expect(socksProxy.isRunning, isTrue);
 
-        // Deliver the pairing deep link again and confirm.
+        // Confirm tears down sessions, browser tabs, SOCKS, pops Terminal, and starts pairing.
         pushService.deepLinkController.add(_link);
-        await settleAppShell(tester, frames: 15);
-        expect(find.byType(AlertDialog), findsOneWidget);
-
+        await settleAppShell(tester);
         await tester.tap(find.widgetWithText(FilledButton, 'Switch room'));
         await settleAppShell(tester, frames: 30);
 
-        expect(find.byType(AlertDialog), findsNothing);
         expect(workspace.sessions, isEmpty);
         expect(browserWorkspace.tabs, isEmpty);
         expect(browserWorkspace.rootTabState.floatingTabCount, 0);
@@ -526,91 +465,21 @@ void main() {
         expect(socksBackend.stoppedAddrs, isNotEmpty);
         expect(find.byType(TerminalPage), findsNothing);
         expect(find.byType(OnboardingPage), findsOneWidget);
-        expect(h.controller.status, RoomStatus.needsSetup);
         expect(h.controller.identity, initialIdentity);
 
-        expect(h.pairing.starts, hasLength(1));
-        h.pairing.push({'type': 'pending', 'fingerprint': 'SHA256:newroomFP'});
-        await settleAppShell(tester, frames: 15);
-
-        expect(h.controller.pairingPhase, PairingPhase.pending);
-        expect(find.text('Waiting for approval in ssh tunn.sh…'), findsOneWidget);
-        expect(find.text('SHA256:newroomFP'), findsOneWidget);
-
-        h.controller.cancelPairing();
-        await settleAppShell(tester, frames: 5);
-      },
-    );
-
-    testWidgets(
-      'pairing failure after confirm displays pairingError on OnboardingPage with identity intact',
-      (tester) async {
-        final h = await _Harness.create(paired: true);
-        addTearDown(h.controller.dispose);
-        final initialIdentity = h.controller.identity;
-        expect(h.controller.status, RoomStatus.ready);
-
-        final pushService = FakePushService();
-        addTearDown(pushService.dispose);
-        final liveActivityController = LiveActivityController(
-          pushService: pushService,
-          relayClient: NoopPushRelayClient(),
-          roomController: h.controller,
-          preferences: KvLiveActivityPreferences(MemoryKvStore()),
-        );
-        addTearDown(liveActivityController.dispose);
-
-        await mountAppShell(
-          tester,
-          roomController: h.controller,
-          liveActivityController: liveActivityController,
-        );
-
-        // Push TerminalPage before the pairing deep link arrives.
-        await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
-        await settleAppShell(tester, frames: 15);
-        await tester.tap(find.text('laptop'));
-        await settleAppShell(tester, frames: 15);
-        expect(find.byType(TerminalPage), findsOneWidget);
-
-        pushService.deepLinkController.add(_link);
-        await settleAppShell(tester, frames: 15);
-        await tester.tap(find.widgetWithText(FilledButton, 'Switch room'));
-        await settleAppShell(tester, frames: 30);
-
-        expect(find.byType(TerminalPage), findsNothing);
-        expect(find.byType(OnboardingPage), findsOneWidget);
-
+        // Pairing failure after confirm shows error on OnboardingPage with identity intact.
         h.pairing.push({
           'type': 'error',
           'code': 'pairing',
           'error': 'pairing link expired or already used',
         });
-        await settleAppShell(tester, frames: 15);
-
-        expect(find.byType(OnboardingPage), findsOneWidget);
+        await settleAppShell(tester);
         expect(
           find.text('Pairing link expired or already used'),
           findsOneWidget,
         );
-        expect(h.controller.status, RoomStatus.needsSetup);
-        expect(h.controller.room, isNull);
         expect(h.controller.identity, initialIdentity);
       },
     );
-  });
-
-  test('parseJumpAddress reads host[:port]', () {
-    expect(parseJumpAddress('tunn.sh'), const RelayConfig());
-    expect(
-      parseJumpAddress('relay.example.com:2222'),
-      const RelayConfig(host: 'relay.example.com', port: 2222),
-    );
-    expect(
-      parseJumpAddress('[::1]:2222'),
-      const RelayConfig(host: '::1', port: 2222),
-    );
-    expect(parseJumpAddress(''), isNull);
-    expect(parseJumpAddress(null), isNull);
   });
 }

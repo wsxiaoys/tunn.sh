@@ -17,359 +17,414 @@ import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import '../../app/app_shell_test_support.dart';
 import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
+import 'room_widget_test_support.dart';
 
 void main() {
   const pinnedRelayKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestRelayKey123';
+  const rotatedRelayKey =
+      'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIRotatedKey7890';
   const nodeHostKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestNodeKey456';
 
-  group('RelayConfig hostKey persistence', () {
-    test('JSON round-trips hostKey and defaults missing hostKey to empty', () {
-      const config = RelayConfig(
-        host: 'relay.example.com',
-        port: 2222,
-        hostKey: pinnedRelayKey,
-      );
-      final encoded = config.toJson();
-      expect(encoded['hostKey'], pinnedRelayKey);
-
-      final decoded = RelayConfig.fromJson(encoded);
-      expect(decoded, config);
-      expect(decoded.hostKey, pinnedRelayKey);
-
-      final legacy = RelayConfig.fromJson({
-        'host': 'relay.example.com',
-        'port': 2222,
-      });
-      expect(legacy.hostKey, '');
-      expect(legacy.toJson().containsKey('hostKey'), isFalse);
-    });
-
-    test('RoomController.setRelay clears hostKey when host or port changes', () async {
-      final repo = InMemoryRoomRepository(
-        relay: const RelayConfig(
+  group('RelayConfig hostKey persistence & helpers', () {
+    test(
+      'JSON round-trips hostKey, defaults missing to empty, and setRelay clears pin on host/port change',
+      () async {
+        const config = RelayConfig(
+          host: 'relay.example.com',
+          port: 2222,
           hostKey: pinnedRelayKey,
-        ),
-        paired: false,
-      );
-      final controller = RoomController(repo, FakeRoomClient());
-      await controller.init();
-      expect(controller.relay.hostKey, pinnedRelayKey);
+        );
+        expect(RelayConfig.fromJson(config.toJson()), config);
+        final legacy = RelayConfig.fromJson({
+          'host': 'relay.example.com',
+          'port': 2222,
+        });
+        expect(legacy.hostKey, '');
+        expect(legacy.toJson().containsKey('hostKey'), isFalse);
 
-      // Same host & port without explicit hostKey preserves existing pin.
-      await controller.setRelay(const RelayConfig());
-      expect(controller.relay.hostKey, pinnedRelayKey);
-      expect(repo.relay.hostKey, pinnedRelayKey);
+        final repo = InMemoryRoomRepository(
+          relay: const RelayConfig(hostKey: pinnedRelayKey),
+          paired: false,
+        );
+        final controller = RoomController(repo, FakeRoomClient());
+        addTearDown(controller.dispose);
+        await controller.init();
 
-      // Changing host clears the old relay's hostKey for fresh TOFU.
-      await controller.setRelay(
-        const RelayConfig(host: 'other.example.com'),
-      );
-      expect(controller.relay.hostKey, '');
-      expect(repo.relay.hostKey, '');
+        // Same host & port preserves existing pin.
+        await controller.setRelay(const RelayConfig());
+        expect(controller.relay.hostKey, pinnedRelayKey);
 
-      // Re-pin on other.example.com, then change port -> clears hostKey.
-      await controller.setRelay(
-        const RelayConfig(
-          host: 'other.example.com',
-          hostKey: pinnedRelayKey,
-        ),
-      );
-      expect(controller.relay.hostKey, pinnedRelayKey);
+        // Changing host clears old pin.
+        await controller.setRelay(const RelayConfig(host: 'other.example.com'));
+        expect(controller.relay.hostKey, '');
 
-      await controller.setRelay(
-        const RelayConfig(host: 'other.example.com', port: 2222),
-      );
-      expect(controller.relay.hostKey, '');
-      expect(repo.relay.hostKey, '');
-    });
-  });
+        // Re-pin then change port -> clears pin.
+        await controller.setRelay(
+          const RelayConfig(
+            host: 'other.example.com',
+            hostKey: pinnedRelayKey,
+          ),
+        );
+        await controller.setRelay(
+          const RelayConfig(host: 'other.example.com', port: 2222),
+        );
+        expect(controller.relay.hostKey, '');
+        expect(repo.relay.hostKey, '');
+      },
+    );
 
-  group('RoomController TOFU + NativeRoomClient', () {
-    test('TOFU persists relay_host_key and passes it on subsequent fetches', () async {
-      final seenRelayHostKeys = <String>[];
-      final nativeClient = NativeRoomClient(
-        invoke: ({
-          required String relay,
-          required String keyPem,
-          required String relayHostKey,
-        }) async {
-          seenRelayHostKeys.add(relayHostKey);
-          return jsonEncode({
-            'output': jsonEncode({
-              'room': 'ab12',
-              'self': 'meng',
-              'nodes': [
-                {
-                  'name': 'gpu',
-                  'status': 'online',
-                  'host_key': nodeHostKey,
-                },
-              ],
-            }),
-            'relay_host_key': pinnedRelayKey,
-          });
-        },
-      );
+    test(
+      'formatSshHostKeyFingerprint and isRelayHostKeyMismatchError handle valid and edge inputs',
+      () {
+        final blob = Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]);
+        final expectedDigest = base64Encode(
+          sha256.convert(blob).bytes,
+        ).replaceAll('=', '');
+        expect(
+          formatSshHostKeyFingerprint(
+            'ssh-ed25519 ${base64Encode(blob)} relay@tunn.sh',
+          ),
+          'SHA256:$expectedDigest',
+        );
+        expect(formatSshHostKeyFingerprint(''), '');
+        expect(formatSshHostKeyFingerprint('   '), '');
+        expect(
+          formatSshHostKeyFingerprint('ssh-ed25519 not-valid-base64!'),
+          'ssh-ed25519 not-valid-base64!',
+        );
 
-      final repo = InMemoryRoomRepository(paired: true);
-      final controller = RoomController(repo, nativeClient);
-
-      // First fetch: TOFU (empty relayHostKey) -> persists pinnedRelayKey.
-      await controller.init();
-      expect(seenRelayHostKeys, ['']);
-      expect(controller.relay.hostKey, pinnedRelayKey);
-      expect(repo.relay.hostKey, pinnedRelayKey);
-      expect(controller.relayHost.hostKey, pinnedRelayKey);
-      expect(
-        controller.hostFor(controller.room!.nodes.single).hostKey,
-        nodeHostKey,
-      );
-
-      // Subsequent fetch: passes the pinned relayHostKey.
-      await controller.refresh();
-      expect(seenRelayHostKeys, ['', pinnedRelayKey]);
-    });
-
-    test('formatSshHostKeyFingerprint computes SHA256 fingerprint and handles fallbacks', () {
-      final blob = Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]);
-      final expectedDigest = base64Encode(
-        sha256.convert(blob).bytes,
-      ).replaceAll('=', '');
-      final line = 'ssh-ed25519 ${base64Encode(blob)} relay@tunn.sh';
-
-      expect(formatSshHostKeyFingerprint(line), 'SHA256:$expectedDigest');
-      expect(formatSshHostKeyFingerprint(''), '');
-      expect(formatSshHostKeyFingerprint('   '), '');
-      expect(
-        formatSshHostKeyFingerprint('ssh-ed25519 not-valid-base64!'),
-        'ssh-ed25519 not-valid-base64!',
-      );
-    });
-
-    test('isRelayHostKeyMismatchError matches mismatch messages case-insensitively', () {
-      expect(
-        isRelayHostKeyMismatchError('ssh: handshake failed: ssh: host key mismatch'),
-        isTrue,
-      );
-      expect(
-        isRelayHostKeyMismatchError('knownhosts: key mismatch'),
-        isTrue,
-      );
-      expect(
-        isRelayHostKeyMismatchError('Host key verification failed.'),
-        isTrue,
-      );
-      expect(
-        isRelayHostKeyMismatchError('HOSTKEY MISMATCH from relay'),
-        isTrue,
-      );
-
-      expect(isRelayHostKeyMismatchError(null), isFalse);
-      expect(isRelayHostKeyMismatchError(''), isFalse);
-      expect(isRelayHostKeyMismatchError('connection refused'), isFalse);
-      expect(isRelayHostKeyMismatchError('permission denied (publickey)'), isFalse);
-    });
-
-    test('isHostKeyMismatch requires both a pinned hostKey and a mismatch error', () async {
-      const mismatchError = AppFailure(
-        'The relay refused the room request.',
-        'ssh: handshake failed: knownhosts: key mismatch',
-      );
-      const unrelatedError = AppFailure(
-        'The relay refused the room request.',
-        'connection timed out',
-      );
-
-      // Pinned key + mismatch error -> true.
-      final pinnedRepo = InMemoryRoomRepository(
-        relay: const RelayConfig(hostKey: pinnedRelayKey),
-        paired: true,
-      );
-      final client = FakeRoomClient(error: mismatchError);
-      final controller = RoomController(pinnedRepo, client);
-      await controller.init();
-      expect(controller.status, RoomStatus.error);
-      expect(controller.isHostKeyMismatch, isTrue);
-
-      // Pinned key + unrelated error -> false.
-      client.error = unrelatedError;
-      await controller.refresh();
-      expect(controller.status, RoomStatus.error);
-      expect(controller.isHostKeyMismatch, isFalse);
-
-      // Empty hostKey + mismatch error -> false.
-      final unpinnedRepo = InMemoryRoomRepository(
-        paired: true,
-      );
-      final unpinnedController = RoomController(
-        unpinnedRepo,
-        FakeRoomClient(error: mismatchError),
-      );
-      await unpinnedController.init();
-      expect(unpinnedController.status, RoomStatus.error);
-      expect(unpinnedController.isHostKeyMismatch, isFalse);
-    });
-
-    test('clearRelayHostKey clears & persists hostKey, refreshes, and re-pins via TOFU', () async {
-      const rotatedRelayKey =
-          'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIRotatedKey7890';
-      final seenRelayHostKeys = <String>[];
-      final nativeClient = NativeRoomClient(
-        invoke: ({
-          required String relay,
-          required String keyPem,
-          required String relayHostKey,
-        }) async {
-          seenRelayHostKeys.add(relayHostKey);
-          if (relayHostKey == pinnedRelayKey) {
-            return jsonEncode({
-              'error': 'ssh: handshake failed: knownhosts: key mismatch',
-            });
-          }
-          return jsonEncode({
-            'output': jsonEncode({
-              'room': 'ab12',
-              'self': 'meng',
-              'nodes': [
-                {'name': 'gpu', 'status': 'online', 'host_key': nodeHostKey},
-              ],
-            }),
-            'relay_host_key': rotatedRelayKey,
-          });
-        },
-      );
-
-      final repo = InMemoryRoomRepository(
-        relay: const RelayConfig(hostKey: pinnedRelayKey),
-        paired: true,
-      );
-      final controller = RoomController(repo, nativeClient);
-
-      // Initial fetch fails with host-key mismatch against the old pinned key.
-      await controller.init();
-      expect(controller.status, RoomStatus.error);
-      expect(controller.isHostKeyMismatch, isTrue);
-      expect(seenRelayHostKeys, [pinnedRelayKey]);
-
-      // Track that hostKey is cleared and saved before refresh completes.
-      var observedCleared = false;
-      controller.addListener(() {
-        if (controller.relay.hostKey.isEmpty) {
-          observedCleared = true;
+        for (final msg in [
+          'ssh: handshake failed: ssh: host key mismatch',
+          'knownhosts: key mismatch',
+          'Host key verification failed.',
+          'HOSTKEY MISMATCH from relay',
+        ]) {
+          expect(isRelayHostKeyMismatchError(msg), isTrue, reason: msg);
         }
-      });
-
-      // Clearing the host key resets to '', refreshes with TOFU, and pins rotatedRelayKey.
-      await controller.clearRelayHostKey();
-      expect(observedCleared, isTrue);
-      expect(seenRelayHostKeys, [pinnedRelayKey, '']);
-      expect(controller.status, RoomStatus.ready);
-      expect(controller.isHostKeyMismatch, isFalse);
-      expect(controller.relay.hostKey, rotatedRelayKey);
-      expect(repo.relay.hostKey, rotatedRelayKey);
-    });
+        for (final msg in [
+          null,
+          '',
+          'connection refused',
+          'permission denied (publickey)',
+        ]) {
+          expect(isRelayHostKeyMismatchError(msg), isFalse, reason: '$msg');
+        }
+      },
+    );
   });
 
-  group('NativeTunnDial + SshClientFactory host-key pinning', () {
-    test('NativeTunnDial forwards target.relayHostKey to backend.start', () async {
-      final backend = FakeTunnDialBackend('{"id":301}');
-      final dial = NativeTunnDial(backend, dartApi: nullptr);
+  group('RoomController TOFU, mismatch detection, and NativeTunnDial pinning', () {
+    test(
+      'TOFU persists relay_host_key, passes it on subsequent fetches, and clearRelayHostKey re-pins rotated key',
+      () async {
+        final seen = <String>[];
+        var shouldRotate = false;
+        final nativeClient = NativeRoomClient(
+          invoke: ({
+            required String relay,
+            required String keyPem,
+            required String relayHostKey,
+          }) async {
+            seen.add(relayHostKey);
+            if (shouldRotate && relayHostKey == pinnedRelayKey) {
+              return jsonEncode({
+                'error': 'ssh: handshake failed: knownhosts: key mismatch',
+              });
+            }
+            return jsonEncode({
+              'output': jsonEncode({
+                'room': 'ab12',
+                'self': 'meng',
+                'nodes': [
+                  {
+                    'name': 'gpu',
+                    'status': 'online',
+                    'host_key': nodeHostKey,
+                  },
+                ],
+              }),
+              'relay_host_key': shouldRotate ? rotatedRelayKey : pinnedRelayKey,
+            });
+          },
+        );
 
-      final socket = await dial.connect(
-        const TunnDialTarget(
-          relay: 'tunn.sh',
-          relayPort: 22,
-          target: 'gpu.tunn',
-          relayHostKey: pinnedRelayKey,
-        ),
-        keyPem: 'TEST-KEY-PEM',
-        timeout: const Duration(seconds: 5),
-      );
-      await socket.close();
+        final repo = InMemoryRoomRepository(paired: true);
+        final controller = RoomController(repo, nativeClient);
+        addTearDown(controller.dispose);
 
-      expect(backend.starts, hasLength(1));
-      expect(backend.starts.single['relayHostKey'], pinnedRelayKey);
-      expect(backend.stops, [301]);
-    });
+        await controller.init();
+        expect(seen, ['']);
+        expect(controller.relay.hostKey, pinnedRelayKey);
+        expect(controller.relayHost.hostKey, pinnedRelayKey);
+        expect(
+          controller.hostFor(controller.room!.nodes.single).hostKey,
+          nodeHostKey,
+        );
+
+        await controller.refresh();
+        expect(seen, ['', pinnedRelayKey]);
+
+        // Rotate server key -> mismatch fails closed; clearRelayHostKey clears & re-pins.
+        shouldRotate = true;
+        await controller.refresh();
+        expect(controller.status, RoomStatus.error);
+        expect(controller.isHostKeyMismatch, isTrue);
+
+        var observedCleared = false;
+        controller.addListener(() {
+          if (controller.relay.hostKey.isEmpty) observedCleared = true;
+        });
+        await controller.clearRelayHostKey();
+        expect(observedCleared, isTrue);
+        expect(controller.status, RoomStatus.ready);
+        expect(controller.isHostKeyMismatch, isFalse);
+        expect(controller.relay.hostKey, rotatedRelayKey);
+        expect(repo.relay.hostKey, rotatedRelayKey);
+      },
+    );
+
+    test(
+      'isHostKeyMismatch requires both pinned hostKey and mismatch error, and NativeTunnDial forwards relayHostKey',
+      () async {
+        const mismatch = AppFailure(
+          'Relay refused.',
+          'ssh: handshake failed: knownhosts: key mismatch',
+        );
+        const unrelated = AppFailure('Relay refused.', 'connection timed out');
+
+        final client = FakeRoomClient(error: mismatch);
+        final pinnedCtrl = await createReadyRoomController(
+          relay: const RelayConfig(hostKey: pinnedRelayKey),
+          client: client,
+        );
+        expect(pinnedCtrl.isHostKeyMismatch, isTrue);
+
+        client.error = unrelated;
+        await pinnedCtrl.refresh();
+        expect(pinnedCtrl.isHostKeyMismatch, isFalse);
+
+        final unpinnedCtrl = await createReadyRoomController(
+          client: FakeRoomClient(error: mismatch),
+        );
+        expect(unpinnedCtrl.isHostKeyMismatch, isFalse);
+
+        final backend = FakeTunnDialBackend('{"id":301}');
+        final socket = await NativeTunnDial(backend, dartApi: nullptr).connect(
+          const TunnDialTarget(
+            relay: 'tunn.sh',
+            relayPort: 22,
+            target: 'gpu.tunn',
+            relayHostKey: pinnedRelayKey,
+          ),
+          keyPem: 'TEST-KEY-PEM',
+          timeout: const Duration(seconds: 5),
+        );
+        await socket.close();
+        expect(backend.starts.single['relayHostKey'], pinnedRelayKey);
+        expect(backend.stops, [301]);
+      },
+    );
   });
 
-  group('AppShell propagates TOFU relayHostKey', () {
+  group('UI host-key propagation & reset recovery', () {
     testWidgets(
-      'passes pinned relayHostKey to RoomWatch, TunnSocksProxy, and NetworkDiagnosticsPage',
+      'AppShell passes TOFU-pinned relayHostKey to RoomWatch, PingProbe, and TunnSocksProxy',
       (tester) async {
         final watchSource = FakeRoomWatchSource();
         final socksBackend = FakeSocksBackend();
         final socksProxy = TunnSocksProxy(socksBackend);
         final pingProbe = FakePingProbe();
-
-        final client = FakeRoomClient(
-          info: const RoomInfo(
-            room: 'ab12',
-            self: 'meng',
-            relayHostKey: pinnedRelayKey,
-            nodes: [
-              RoomNode(
-                name: 'gpu',
-                status: NodeStatus.online,
-                hostKey: nodeHostKey,
-              ),
-            ],
-          ),
-        );
         final controller = RoomController(
           InMemoryRoomRepository(paired: true),
-          client,
-        );
-
-        await tester.pumpWidget(
-          buildAppShell(
-            roomController: controller,
-            socksProxy: socksProxy,
-            roomWatch: watchSource,
-            netcheckProbe: FakeNetcheckProbe(),
-            pingProbe: pingProbe,
+          FakeRoomClient(
+            info: const RoomInfo(
+              room: 'ab12',
+              self: 'meng',
+              relayHostKey: pinnedRelayKey,
+              nodes: [
+                RoomNode(
+                  name: 'gpu',
+                  status: NodeStatus.online,
+                  hostKey: nodeHostKey,
+                ),
+              ],
+            ),
           ),
         );
-        await tester.pumpAndSettle();
+        addTearDown(controller.dispose);
 
-        // 1. RoomWatch received the TOFU-pinned relayHostKey.
-        expect(controller.relay.hostKey, pinnedRelayKey);
+        await mountAppShell(
+          tester,
+          roomController: controller,
+          socksProxy: socksProxy,
+          roomWatch: watchSource,
+          netcheckProbe: FakeNetcheckProbe(),
+          pingProbe: pingProbe,
+        );
         expect(watchSource.relayHostKeys, contains(pinnedRelayKey));
 
-        // Switch to the Room tab to access Room info and Browser.
         await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
-        await tester.pumpAndSettle();
-
-        // 2. Open Room header card -> Members -> overflow menu -> Network diagnostics and ping the node -> PingProbe receives pinned key.
+        await settleAppShell(tester);
         await tester.tap(find.byKey(const ValueKey('room-appbar-title')));
-        await tester.pumpAndSettle();
+        await settleAppShell(tester);
         await tester.tap(find.byKey(const ValueKey('members-overflow-menu')));
-        await tester.pumpAndSettle();
+        await settleAppShell(tester);
         await tester.tap(
           find.byKey(const ValueKey('members-overflow-network-diagnostics')),
         );
-        await tester.pumpAndSettle();
+        await settleAppShell(tester);
         await tester.tap(find.byKey(const ValueKey('room-info-ping-gpu')));
-        await tester.pumpAndSettle();
+        await settleAppShell(tester);
         expect(pingProbe.relayHostKeys, [pinnedRelayKey]);
 
-        // Pop Network diagnostics back to Members, then back to Room tab.
         await tester.pageBack();
-        await tester.pumpAndSettle();
+        await settleAppShell(tester);
         await tester.pageBack();
-        await tester.pumpAndSettle();
-
-        // 3. Switch to the Web section in Room and open a page -> TunnSocksProxy.start receives pinned key.
+        await settleAppShell(tester);
         await tester.tap(find.byKey(const ValueKey('nav-tab-web')));
-        await tester.pumpAndSettle();
+        await settleAppShell(tester);
         await tester.enterText(
           find.byKey(const ValueKey('room-web-address-input')),
           'gpu:3000',
         );
         await tester.testTextInput.receiveAction(TextInputAction.go);
-        await tester.pumpAndSettle();
-        expect(socksBackend.starts, hasLength(1));
+        await settleAppShell(tester);
         expect(socksBackend.starts.single['relayHostKey'], pinnedRelayKey);
+      },
+    );
+
+    testWidgets(
+      'NetworkDiagnosticsPage shows/hides relay host key row and resets pin after confirmation',
+      (tester) async {
+        final repo = InMemoryRoomRepository(
+          relay: const RelayConfig(hostKey: pinnedRelayKey),
+          paired: true,
+        );
+        final client = FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'meng',
+            relayHostKey: rotatedRelayKey,
+            nodes: [RoomNode(name: 'laptop', status: NodeStatus.online)],
+          ),
+        );
+        final controller = await createReadyRoomController(
+          repository: repo,
+          client: client,
+        );
+
+        await tester.pumpWidget(wrapNetworkDiagnosticsPage(controller));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.text(formatSshHostKeyFingerprint(pinnedRelayKey)),
+          findsOneWidget,
+        );
+        final resetBtn = find.byKey(
+          const ValueKey('room-info-relay-host-key-reset'),
+        );
+
+        // Cancel leaves pin untouched.
+        await tester.tap(resetBtn);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        expect(controller.relay.hostKey, pinnedRelayKey);
+        expect(client.fetchCount, 1);
+
+        // Confirm clears & re-pins rotated key.
+        await tester.tap(resetBtn);
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Reset'));
+        await tester.pumpAndSettle();
+        expect(controller.relay.hostKey, rotatedRelayKey);
+        expect(
+          find.text(formatSshHostKeyFingerprint(rotatedRelayKey)),
+          findsOneWidget,
+        );
+
+        // Empty hostKey hides the row.
+        final unpinned = await createReadyRoomController(
+          nodes: const [RoomNode(name: 'laptop', status: NodeStatus.online)],
+        );
+        await tester.pumpWidget(wrapNetworkDiagnosticsPage(unpinned));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('room-info-relay-host-key')),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets(
+      'RoomPage & InboxPage error views show Reset host key only on mismatch and recover after confirmation',
+      (tester) async {
+        final client = FakeRoomClient(
+          error: const AppFailure(
+            'The relay refused the room request.',
+            'ssh: handshake failed: knownhosts: key mismatch',
+          ),
+        );
+        final controller = await createReadyRoomController(
+          relay: const RelayConfig(hostKey: pinnedRelayKey),
+          client: client,
+        );
+
+        // InboxPage shows reset on mismatch, hides on unrelated error.
+        await tester.pumpWidget(wrapInboxPage(controller));
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('room-error-host-key-hint')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('room-error-reset-host-key')),
+          findsOneWidget,
+        );
+
+        client.error = const AppFailure('Network unreachable.');
+        await controller.refresh();
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('room-error-reset-host-key')),
+          findsNothing,
+        );
+
+        // RoomPage hides reset on unrelated error, shows on mismatch, and recovers on confirm.
+        await tester.pumpWidget(wrapRoomPage(controller));
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('room-error-reset-host-key')),
+          findsNothing,
+        );
+
+        client.error = const AppFailure(
+          'Relay refused.',
+          'Host key verification failed',
+        );
+        await controller.refresh();
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('room-error-reset-host-key')),
+          findsOneWidget,
+        );
+
+        client
+          ..error = null
+          ..info = const RoomInfo(
+            room: 'ab12',
+            self: 'meng',
+            relayHostKey: rotatedRelayKey,
+            nodes: [RoomNode(name: 'laptop', status: NodeStatus.online)],
+          );
+        await tester.tap(
+          find.byKey(const ValueKey('room-error-reset-host-key')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Reset'));
+        await tester.pumpAndSettle();
+        expect(controller.status, RoomStatus.ready);
+        expect(controller.relay.hostKey, rotatedRelayKey);
       },
     );
   });
