@@ -1156,6 +1156,49 @@ func TestRedisRefreshDoesNotResurrectConcurrentRemove(t *testing.T) {
 	}
 }
 
+func TestRedisUpdateLeaseDoesNotResurrectConcurrentRemove(t *testing.T) {
+	t.Parallel()
+	f := newRedisFleet(t)
+	a := f.edge(t, "a")
+	dir := a.nodes.(*redisDirectory)
+
+	keyA := newKey(t)
+	keyB := newKey(t)
+	if _, err := a.AddNode(f.room, keyA, "node-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.AddNode(f.room, keyB, "node-b"); err != nil {
+		t.Fatal(err)
+	}
+
+	nodeA := &Node{Room: f.room, Key: keyA, Kinds: []string{proto.StreamSSH}}
+	dir.put(nodeA)
+	dir.beforeUpdateLease = func() {
+		dir.remove(nodeA)
+	}
+	if dir.updateLease(nodeA) {
+		t.Fatal("updateLease(nodeA) returned true after concurrent remove; want false")
+	}
+	dir.beforeUpdateLease = nil
+	if f.mr.Exists(redisNodeKey(keyA)) {
+		t.Fatal("updateLease() resurrected lease for concurrently removed nodeA")
+	}
+
+	nodeB1 := &Node{Room: f.room, Key: keyB, Kinds: []string{proto.StreamSSH}}
+	nodeB2 := &Node{Room: f.room, Key: keyB, Kinds: []string{proto.StreamSSH}}
+	dir.put(nodeB1)
+	dir.beforeUpdateLease = func() {
+		dir.put(nodeB2)
+	}
+	if dir.updateLease(nodeB1) {
+		t.Fatal("updateLease(nodeB1) returned true after concurrent replacement; want false")
+	}
+	dir.beforeUpdateLease = nil
+	if !f.mr.Exists(redisNodeKey(keyB)) {
+		t.Fatal("updateLease() rollback deleted newer registration lease for nodeB")
+	}
+}
+
 type staleRoomStore struct {
 	store.Store
 	roomFn func(string) (store.Room, bool, error)

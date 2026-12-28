@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -94,32 +96,74 @@ func newStaleLeaseFixture(t *testing.T, upstreamName string, handler http.Handle
 // restores the captured lease into miniredis. Afterward, f.a resolves nodeKey as
 // a remote target on f.b, while f.b does not hold it and answers ResultOffline
 // to inter-edge splices.
-// perturbStaleLeaseEpoch flips the last hex digit of a captured lease's random
-// epoch suffix while keeping its timestamp prefix intact. Any subsequent real
-// attach still gets a strictly newer UnixNano epoch, while an async startup
-// refresh rollback for the temp node's original epoch cannot delete the
-// synthetic stale lease restored into miniredis.
+// perturbStaleLeaseEpoch advances a captured lease's epoch monotonically upward
+// by incrementing its 16-hex-digit random suffix (carrying into the timestamp
+// prefix only when the suffix is MaxUint64). Guaranteeing perturbed > original
+// lexicographically ensures an async startup refresh() for the temp node's
+// original epoch sees cur.epoch > original and no-ops instead of overwriting
+// and rolling back the synthetic stale lease, while any subsequent real node
+// attach still gets a strictly newer UnixNano timestamp.
 func perturbStaleLeaseEpoch(raw string) string {
 	var m map[string]any
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {
 		return raw
 	}
 	ep, ok := m["epoch"].(string)
-	if !ok || len(ep) == 0 {
+	if !ok || ep == "" {
 		return raw
 	}
-	last := ep[len(ep)-1]
-	if last == '0' {
-		last = '1'
-	} else {
-		last = '0'
+	tsStr, hexStr, ok := strings.Cut(ep, "-")
+	if !ok {
+		return raw
 	}
-	m["epoch"] = ep[:len(ep)-1] + string(last)
+	u, err := strconv.ParseUint(hexStr, 16, 64)
+	if err != nil {
+		return raw
+	}
+	if u < math.MaxUint64 {
+		m["epoch"] = fmt.Sprintf("%s-%016x", tsStr, u+1)
+	} else {
+		ts, err := strconv.ParseInt(tsStr, 10, 64)
+		if err != nil {
+			return raw
+		}
+		m["epoch"] = fmt.Sprintf("%019d-%016x", ts+1, uint64(0))
+	}
 	b, err := json.Marshal(m)
 	if err != nil {
 		return raw
 	}
 	return string(b)
+}
+
+func TestPerturbStaleLeaseEpochMonotonic(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		orig string
+		want string
+	}{
+		{"1735386600123456789-0000000000000000", "1735386600123456789-0000000000000001"},
+		{"1735386600123456789-0000000000000009", "1735386600123456789-000000000000000a"},
+		{"1735386600123456789-000000000000000f", "1735386600123456789-0000000000000010"},
+		{"1735386600123456789-123456789abcdef0", "1735386600123456789-123456789abcdef1"},
+		{"1735386600123456789-ffffffffffffffff", "1735386600123456790-0000000000000000"},
+	}
+	for _, tc := range cases {
+		raw := fmt.Sprintf(`{"edge_id":"edge-b","epoch":%q}`, tc.orig)
+		gotRaw := perturbStaleLeaseEpoch(raw)
+		var got struct {
+			Epoch string `json:"epoch"`
+		}
+		if err := json.Unmarshal([]byte(gotRaw), &got); err != nil {
+			t.Fatalf("unmarshal(%q): %v", tc.orig, err)
+		}
+		if got.Epoch != tc.want {
+			t.Fatalf("perturb(%q) = %q, want %q", tc.orig, got.Epoch, tc.want)
+		}
+		if !(got.Epoch > tc.orig) {
+			t.Fatalf("perturb(%q) = %q is not strictly greater lexicographically", tc.orig, got.Epoch)
+		}
+	}
 }
 
 func (f *staleLeaseFixture) plantStaleLease(t *testing.T, nodeKey string, streams []string) {

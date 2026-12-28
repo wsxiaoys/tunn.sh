@@ -314,6 +314,9 @@ func (d *redisDirectory) updateLease(n *Node) bool {
 	if !current {
 		return false
 	}
+	if d.beforeUpdateLease != nil {
+		d.beforeUpdateLease()
+	}
 	ttl := int(leaseTTL / time.Second)
 	noteTTL := int(noteCacheTTL / time.Second)
 	ctx, cancel := redisCtx()
@@ -569,7 +572,9 @@ func (d *redisDirectory) refresh() bool {
 	for i, h := range held {
 		cur, ok := d.held[h.n.Key]
 		if !ok || cur != h {
-			removed = append(removed, h)
+			if n, _ := renews[i].Int(); n != 0 {
+				removed = append(removed, h)
+			}
 			continue
 		}
 		if n, _ := renews[i].Int(); n == 0 {

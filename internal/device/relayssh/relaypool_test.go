@@ -3433,17 +3433,15 @@ func TestRelaySignalMuxPingBlackholeIdleAndColdWake(t *testing.T) {
 		defer reqCancel()
 
 		doReturned := make(chan error, 1)
-		firstWriteDone := make(chan struct{})
 		wrap := &cancelOnFirstWrite{
 			w: w,
 			onFirstWritten: func() {
 				reqCancel()
-				// Wait until doStream has observed opCtx.Done() before
-				// returning from Write, so writeDone cannot win the select.
-				select {
-				case <-firstWriteDone:
-				case <-time.After(20 * time.Millisecond):
-				}
+				// Hold writeMu briefly (well under sendCancelIf's 50ms budget)
+				// so doStream's write-phase select observes opCtx.Done() before
+				// Write returns and closes writeDone; returning then releases
+				// writeMu so sendCancelIf can emit SignalOpCancel.
+				time.Sleep(15 * time.Millisecond)
 			},
 		}
 
@@ -3485,7 +3483,6 @@ func TestRelaySignalMuxPingBlackholeIdleAndColdWake(t *testing.T) {
 		}
 		select {
 		case err := <-doReturned:
-			close(firstWriteDone)
 			if !errors.Is(err, errSessionAbandoned) {
 				t.Fatalf("do err = %v, want errSessionAbandoned", err)
 			}
