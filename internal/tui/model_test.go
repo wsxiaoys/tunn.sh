@@ -116,38 +116,50 @@ func member(t *testing.T, ms *mesh.Mesh, room, name string) entry {
 	return entry{}
 }
 
-// The empty Nodes view names the keys that open the dialogs; the dialogs
-// themselves show the commands, so no command is repeated here.
-func TestEmptyNodesShowsInviteFirst(t *testing.T) {
+// The empty Nodes view guides users to mint an invite code (i) or run
+// `ssh tunn.sh connect | sh` on an existing device, without offering `a`.
+func TestEmptyNodesShowsInviteAndConnect(t *testing.T) {
 	t.Parallel()
-	m, _ := newTestModel(t, frameMinW+4, 30)
+	m, _ := newTestModel(t, frameMaxW+4, 30)
 	// Node invites don't need browser pairing.
 	m = m.WithPairing(pair.New(), nil)
 	v := plain(m)
 	text := strings.Join(strings.Fields(v), " ")
-	invite, byKey := strings.Index(text, "Press i to invite a node"), strings.Index(text, "or a to add a public key directly")
-	if invite < 0 || byKey < 0 || invite >= byKey {
-		t.Errorf("want invite before add-by-key:\n%s", v)
+	invite := strings.Index(text, "Press i to mint an invite code")
+	connect := strings.Index(text, m.connectCmd())
+	if invite < 0 || connect < 0 || invite >= connect {
+		t.Errorf("want invite hint before connect command:\n%s", v)
 	}
-	if !strings.Contains(text, emptyHint) {
-		t.Errorf("missing the access-model hint %q:\n%s", emptyHint, v)
-	}
-	if strings.Contains(text, m.connectCmd()) {
-		t.Errorf("the empty view repeats the connect command:\n%s", v)
-	}
-}
-
-func TestEmptyNodesWithoutPairingShowsAddByKey(t *testing.T) {
-	t.Parallel()
-	m, _ := newTestModel(t, frameMinW+4, 30)
-	v := plain(m)
-	text := strings.Join(strings.Fields(v), " ")
-	for _, want := range []string{"No nodes yet", "Press a to add a node's public key directly", emptyHint} {
+	for _, want := range []string{"No nodes yet", "on an existing device", emptyHint, "i invite"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing %q:\n%s", want, v)
 		}
 	}
-	for _, unwanted := range []string{"invite", m.connectCmd()} {
+	for _, unwanted := range []string{"add a public key", "a add"} {
+		if strings.Contains(text, unwanted) {
+			t.Errorf("unexpected %q in empty nodes view:\n%s", unwanted, v)
+		}
+	}
+
+	// Narrow terminal also wraps cleanly without dropping the invite hint.
+	narrow := plain(send(m, tea.WindowSizeMsg{Width: frameMinW + 4, Height: 30}))
+	narrowText := strings.Join(strings.Fields(narrow), " ")
+	if !strings.Contains(narrowText, "Press i to mint an invite code") || !strings.Contains(narrowText, emptyHint) {
+		t.Errorf("narrow empty nodes view missing expected copy:\n%s", narrow)
+	}
+}
+
+func TestEmptyNodesWithoutPairingShowsConnectCmd(t *testing.T) {
+	t.Parallel()
+	m, _ := newTestModel(t, frameMaxW+4, 30)
+	v := plain(m)
+	text := strings.Join(strings.Fields(v), " ")
+	for _, want := range []string{"No nodes yet", "Run " + m.connectCmd() + " on an existing device", emptyHint} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q:\n%s", want, v)
+		}
+	}
+	for _, unwanted := range []string{"invite", "public key", "a add"} {
 		if strings.Contains(text, unwanted) {
 			t.Errorf("unexpected %q in the empty view:\n%s", unwanted, v)
 		}
@@ -220,44 +232,60 @@ func TestTabsSeparateNodesAndDevices(t *testing.T) {
 	}
 }
 
-func TestAuthorizeNodeKey(t *testing.T) {
+// On [1] nodes, adding by pasting a public key (`a` / `+`) is disabled:
+// nodes join via invite (`i`) or device self-enroll, while `a` remains
+// active on [2] devices.
+func TestNodesTabInviteOnly(t *testing.T) {
 	t.Parallel()
 	m, ms := newTestModel(t, 100, 30)
-	m = send(m, keyPress("a"))
-	if m.mode != modeForm || m.formTab != tabNodes {
-		t.Fatal("a should open the node form")
+	reg := pair.New()
+	m = m.WithPairing(reg, func(s string) string { return "https://app.example/#t=" + s }).WithBrowser(true)
+
+	// Empty nodes tab: `a` and `+` do nothing, footer omits `a add` and shows `i invite`.
+	if v := plain(m); strings.Contains(v, "a add") || !strings.Contains(v, "i invite") {
+		t.Fatalf("empty nodes footer should show i invite without a add:\n%s", v)
 	}
-	// Paste the key: the name is pre-filled from the comment.
-	m = send(m, tea.PasteMsg{Content: newKey(t, "dev@Box-1.local")})
-	if got := m.inputs[fieldName].Value(); got != "box-1" {
-		t.Fatalf("pre-filled name = %q", got)
-	}
-	m = send(m, keyPress("tab"), keyPress("tab"), keyPress("enter"))
-	if m.mode != modeNormal {
-		t.Fatalf("form still open: %q", m.formErr)
-	}
-	mem := member(t, ms, m.roomID, "box-1")
-	if !mem.Node || mem.Kind != "" {
-		t.Fatalf("box-1 = %+v", mem)
-	}
-	if v := plain(m); !strings.Contains(v, "authorized box-1 (node)") {
-		t.Errorf("view:\n%s", v)
+	for _, k := range []string{"a", "+"} {
+		if got := send(m, keyPress(k)); got.mode != modeNormal || got.link != nil {
+			t.Fatalf("%q on empty nodes tab should be a no-op: mode=%v link=%v", k, got.mode, got.link)
+		}
 	}
 
-	// Typed name; a conflicting comment gets a suffix.
-	m = send(m, keyPress("a"), tea.PasteMsg{Content: newKey(t, "x@box-1")})
-	if got := m.inputs[fieldName].Value(); got != "box-1-1" {
-		t.Fatalf("conflict suggestion = %q", got)
+	// Non-empty nodes tab: `a` and `+` still do nothing; footer omits `a add` and keeps `i invite`, `e edit`, `d revoke`.
+	if _, err := ms.AddNode(m.roomID, newKey(t, ""), "gpu"); err != nil {
+		t.Fatal(err)
 	}
-	m = send(m, keyPress("tab"))
-	m.inputs[fieldName].SetValue("")
-	m = typeText(m, "mac")
-	m = send(m, keyPress("tab"), keyPress("enter"))
-	if mem := member(t, ms, m.roomID, "mac"); !mem.Node {
-		t.Fatalf("mac = %+v", mem)
+	m.refresh()
+	if v := plain(m); strings.Contains(v, "a add") || !strings.Contains(v, "i invite") || !strings.Contains(v, "e edit") {
+		t.Fatalf("nodes footer should list i invite and e edit without a add:\n%s", v)
 	}
-	if v := plain(m); !strings.Contains(v, "▸ mac") || !strings.Contains(v, "offline") {
-		t.Errorf("nodes:\n%s", v)
+	for _, k := range []string{"a", "+"} {
+		if got := send(m, keyPress(k)); got.mode != modeNormal || got.link != nil {
+			t.Fatalf("%q on non-empty nodes tab should be a no-op: mode=%v link=%v", k, got.mode, got.link)
+		}
+	}
+
+	// `i` opens invite dialog on [1] nodes.
+	inv := send(m, keyPress("i"))
+	if inv.mode != modePair || inv.link == nil || inv.link.Kind != pair.KindNode {
+		t.Fatalf("i on nodes tab should open invite dialog: mode=%v link=%+v", inv.mode, inv.link)
+	}
+	inv = send(inv, keyPress("esc"))
+
+	// `e` still opens edit form on [1] nodes.
+	ed := send(m, keyPress("e"))
+	if ed.mode != modeForm || ed.formTab != tabNodes || ed.editing != "gpu" {
+		t.Fatalf("e on nodes tab should open node edit form: mode=%v formTab=%v editing=%q", ed.mode, ed.formTab, ed.editing)
+	}
+
+	// Switching to [2] devices shows `a add` in footer and opens the add-device dialog.
+	dev := send(m, keyPress("2"))
+	if v := plain(dev); !strings.Contains(v, "a add") {
+		t.Fatalf("devices footer should list a add:\n%s", v)
+	}
+	devAdd := send(dev, keyPress("a"))
+	if devAdd.mode != modeAddDevice {
+		t.Fatalf("a on devices tab with browser should open add-device dialog: mode=%v", devAdd.mode)
 	}
 }
 
@@ -265,38 +293,65 @@ func TestAuthorizeSSHKey(t *testing.T) {
 	t.Parallel()
 	m, ms := newTestModel(t, 100, 30)
 	m = send(m, keyPress("2"), keyPress("a"))
+	if m.mode != modeForm || m.formTab != tabDevices {
+		t.Fatal("a on devices tab should open the ssh-key form")
+	}
 	if v := plain(m); !strings.Contains(v, "Authorize a key") {
 		t.Fatalf("ssh-key form:\n%s", v)
 	}
-	m = send(m, tea.PasteMsg{Content: newKey(t, "me@phone")}, keyPress("tab"), keyPress("enter"))
-	if mem := member(t, ms, m.roomID, "phone"); mem.Kind != "device" || mem.Node {
-		t.Fatalf("phone = %+v", mem)
+	// Paste the key: the name is pre-filled from the comment.
+	m = send(m, tea.PasteMsg{Content: newKey(t, "me@Phone-1.local")})
+	if got := m.inputs[fieldName].Value(); got != "phone-1" {
+		t.Fatalf("pre-filled name = %q", got)
+	}
+	m = send(m, keyPress("tab"), keyPress("enter"))
+	if m.mode != modeNormal {
+		t.Fatalf("form still open: %q", m.formErr)
+	}
+	if mem := member(t, ms, m.roomID, "phone-1"); mem.Kind != "device" || mem.Node {
+		t.Fatalf("phone-1 = %+v", mem)
+	}
+	if v := plain(m); !strings.Contains(v, "authorized phone-1 (ssh key)") {
+		t.Errorf("view:\n%s", v)
+	}
+
+	// Typed name; a conflicting comment gets a suffix.
+	m = send(m, keyPress("a"), tea.PasteMsg{Content: newKey(t, "x@phone-1")})
+	if got := m.inputs[fieldName].Value(); got != "phone-1-1" {
+		t.Fatalf("conflict suggestion = %q", got)
+	}
+	m = send(m, keyPress("tab"))
+	m.inputs[fieldName].SetValue("")
+	m = typeText(m, "tablet")
+	m = send(m, keyPress("enter"))
+	if mem := member(t, ms, m.roomID, "tablet"); mem.Kind != "device" {
+		t.Fatalf("tablet = %+v", mem)
 	}
 }
 
-// Your ssh key can also be a node: the Nodes tab grants the node side to
-// the existing key, the devices tab is unchanged.
-func TestOwnKeyAsNode(t *testing.T) {
+// An existing node key can also be granted device access on the Devices tab.
+func TestNodeKeyAsDevice(t *testing.T) {
 	t.Parallel()
 	m, ms := newTestModel(t, 100, 30)
-	self := member(t, ms, m.roomID, "admin")
-	m = send(m, keyPress("a"), tea.PasteMsg{Content: self.Key + " me@laptop"})
-	if got := m.inputs[fieldName].Value(); got != "admin" {
+	nd, err := ms.AddNode(m.roomID, newKey(t, "me@workstation"), "workstation")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.refresh()
+	m = send(m, keyPress("2"), keyPress("a"), tea.PasteMsg{Content: nd.Key + " me@other"})
+	if got := m.inputs[fieldName].Value(); got != "workstation" {
 		t.Fatalf("existing key should keep its name, got %q", got)
 	}
-	m = send(m, keyPress("tab"), keyPress("tab"), keyPress("tab"), keyPress("enter"))
+	m = send(m, keyPress("tab"), keyPress("enter"))
 	if m.mode != modeNormal {
 		t.Fatalf("form error: %q", m.formErr)
 	}
-	if mem := member(t, ms, m.roomID, "admin"); !mem.Node || mem.Kind != "device" {
+	if mem := member(t, ms, m.roomID, "workstation"); !mem.Node || mem.Kind != "device" {
 		t.Fatalf("merged = %+v", mem)
 	}
-	if v := plain(m); !strings.Contains(v, "admin (you)") {
-		t.Errorf("nodes tab:\n%s", v)
-	}
-	// Adding it again as a node is refused with a hint.
-	m = send(m, keyPress("a"), tea.PasteMsg{Content: self.Key}, keyPress("tab"), keyPress("tab"), keyPress("tab"), keyPress("enter"))
-	if !strings.Contains(m.formErr, "already node") {
+	// Adding it again as a device is refused with a hint.
+	m = send(m, keyPress("a"), tea.PasteMsg{Content: nd.Key}, keyPress("tab"), keyPress("enter"))
+	if !strings.Contains(m.formErr, "already has ssh access") {
 		t.Fatalf("formErr = %q", m.formErr)
 	}
 }
@@ -309,7 +364,7 @@ func TestAddKeyFromAnotherRoom(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m = send(m, keyPress("a"), tea.PasteMsg{Content: other}, keyPress("tab"), keyPress("tab"), keyPress("tab"), keyPress("enter"))
+	m = send(m, keyPress("2"), keyPress("a"), tea.PasteMsg{Content: other}, keyPress("tab"), keyPress("enter"))
 	want := "this key belongs to room " + otherRoom.ID + "; close that room (x) to release it"
 	if m.mode != modeForm || !strings.Contains(m.formErr, want) {
 		t.Fatalf("formErr = %q; want contains %q", m.formErr, want)
@@ -319,7 +374,7 @@ func TestAddKeyFromAnotherRoom(t *testing.T) {
 func TestFormErrors(t *testing.T) {
 	t.Parallel()
 	m, _ := newTestModel(t, 100, 30)
-	m = send(m, keyPress("a"), tea.PasteMsg{Content: "garbage"}, keyPress("tab"), keyPress("tab"), keyPress("tab"), keyPress("enter"))
+	m = send(m, keyPress("2"), keyPress("a"), tea.PasteMsg{Content: "garbage"}, keyPress("tab"), keyPress("enter"))
 	if m.mode != modeForm || m.formErr == "" || !strings.Contains(plain(m), "✗") {
 		t.Fatal("invalid key should keep the form open with an error")
 	}
@@ -537,10 +592,11 @@ func TestViewFitsTerminal(t *testing.T) {
 		ms.AddNode(m.roomID, newKey(t, ""), "a-very-long-box-name-indeed")
 		m.refresh()
 		for name, v := range map[string]string{
-			"nodes":   m.render(),
-			"devices": send(m, keyPress("2")).render(),
-			"form":    send(m, keyPress("a")).render(),
-			"help":    send(m, keyPress("?")).render(),
+			"nodes":       m.render(),
+			"devices":     send(m, keyPress("2")).render(),
+			"node-edit":   send(m, keyPress("e")).render(),
+			"device-form": send(m, keyPress("2"), keyPress("a")).render(),
+			"help":        send(m, keyPress("?")).render(),
 		} {
 			if strings.ContainsRune(v, '\r') {
 				t.Errorf("%v %s: contains CR", sz, name)
@@ -731,7 +787,7 @@ func TestPreview(t *testing.T) {
 	m.refresh()
 	ms.EnrollDevice(m.roomID, newKey(t, ""), "chrome-macos")
 	m.refresh()
-	for _, v := range []Model{m, send(m, keyPress("2")), send(m, keyPress("a")),
+	for _, v := range []Model{m, send(m, keyPress("2")), send(m, keyPress("e")),
 		send(m, keyPress("2"), keyPress("a")), send(m, keyPress("?"))} {
 		fmt.Println(v.render())
 	}
@@ -749,10 +805,9 @@ func TestPairBrowser(t *testing.T) {
 	m, ms := newTestModel(t, 100, 40)
 	reg := pair.New()
 	m = m.WithPairing(reg, func(s string) string { return "https://app.example/app#t=" + s }).WithBrowser(true)
-	if m = send(m, keyPress("a")); m.mode != modeForm || m.link != nil {
-		t.Fatal("a on the nodes tab should open the node form, not pairing")
+	if m = send(m, keyPress("a")); m.mode != modeNormal || m.link != nil {
+		t.Fatal("a on the nodes tab should be a no-op, not open form or pairing")
 	}
-	m = send(m, keyPress("esc"))
 	m = send(m, keyPress("2"), keyPress("a"))
 	if m.mode != modeAddDevice {
 		t.Fatal("a on the devices tab should ask ssh key or browser")
@@ -1326,7 +1381,7 @@ func TestFilterArrowNavigation(t *testing.T) {
 func TestFormLongKeyHorizontalScroll(t *testing.T) {
 	t.Parallel()
 	m, _ := newTestModel(t, 80, 24)
-	m = send(m, keyPress("a"))
+	m = send(m, keyPress("2"), keyPress("a"))
 	longKey := newKey(t, "dev@workstation-tail")
 	if len(longKey) <= m.formInputWidth() {
 		t.Fatalf("test key (%d chars) must exceed formInputWidth (%d)", len(longKey), m.formInputWidth())
@@ -1374,7 +1429,7 @@ func TestFormLongKeyHorizontalScroll(t *testing.T) {
 func TestFormResizeKeepsInputWithinWidth(t *testing.T) {
 	t.Parallel()
 	m, _ := newTestModel(t, 100, 24)
-	m = send(m, keyPress("a"))
+	m = send(m, keyPress("2"), keyPress("a"))
 	longKey := newKey(t, "dev@resize-box")
 	m = send(m, tea.PasteMsg{Content: longKey})
 
@@ -1423,7 +1478,7 @@ func TestFormErrorPersistsAcrossBlinkAndNav(t *testing.T) {
 
 	// Empty key submit returns a focus/blink cmd; executing it must not clear formErr.
 	m, _ := newTestModel(t, 80, 24)
-	m = send(m, keyPress("a"))
+	m = send(m, keyPress("2"), keyPress("a"))
 	mm, cmd := m.Update(keyPress("enter"))
 	m = mm.(Model)
 	if m.formErr == "" {
@@ -1459,43 +1514,14 @@ func TestNodeRestrictedTUI(t *testing.T) {
 	t.Parallel()
 	m, ms := newTestModel(t, 80, 28)
 
-	// 1) Add node form renders the [ ] Restricted checkbox + exact helper text,
-	//    toggles with space, and applies Restricted on submit.
-	m = send(m, keyPress("a"))
-	formBefore := plain(m)
-	if !strings.Contains(formBefore, "[ ] Restricted") {
-		t.Fatalf("add form missing unchecked checkbox:\n%s", formBefore)
+	// 1) Enroll a restricted node and an unrestricted peer node; verify detail
+	//    access row (and that restricted is not appended to the STATUS column).
+	if _, err := ms.AddNodeWithOptions(m.roomID, newKey(t, "dev@sandbox"), store.AddNodeOptions{
+		Name:       "sandbox",
+		Restricted: true,
+	}); err != nil {
+		t.Fatal(err)
 	}
-	const helper = "Accepts connections, but cannot reach other nodes in the room."
-	if !strings.Contains(formBefore, helper) {
-		t.Fatalf("add form missing helper text %q:\n%s", helper, formBefore)
-	}
-
-	k := newKey(t, "dev@sandbox")
-	m = send(m, tea.PasteMsg{Content: k})
-	// Focus order on add: fieldKey -> fieldName -> fieldRestricted.
-	m = send(m, keyPress("tab"), keyPress("tab"))
-	if m.focus != fieldRestricted {
-		t.Fatalf("focus = %d, want fieldRestricted (%d)", m.focus, fieldRestricted)
-	}
-	m = send(m, keyPress(" "))
-	if !m.restricted {
-		t.Fatal("space should toggle restricted to true")
-	}
-	if !strings.Contains(plain(m), "[x] Restricted") {
-		t.Fatalf("toggled form missing [x] Restricted:\n%s", plain(m))
-	}
-	m = send(m, keyPress("enter"))
-	if m.mode != modeNormal {
-		t.Fatalf("submit failed: mode=%v formErr=%q", m.mode, m.formErr)
-	}
-	nd, ok := m.room.Node("sandbox")
-	if !ok || !nd.Restricted {
-		t.Fatalf("submitted node = (%+v, %v), want Restricted=true", nd, ok)
-	}
-
-	// 2) Add an unrestricted peer node too; verify detail access row (and that
-	// restricted is not appended to the STATUS column).
 	if _, err := ms.AddNode(m.roomID, newKey(t, "dev@gpu"), "gpu"); err != nil {
 		t.Fatal(err)
 	}
@@ -1517,19 +1543,44 @@ func TestNodeRestrictedTUI(t *testing.T) {
 		t.Errorf("restricted node detail missing access restricted:\n%s", sandboxView)
 	}
 
-	// 3) Edit form toggles Restricted on an existing node and persists via SetNodeRestricted.
+	// 2) Edit form renders the [x] Restricted checkbox + exact helper text,
+	//    toggles with space, and persists via SetNodeRestricted.
 	m = send(m, keyPress("e"))
 	if m.mode != modeForm || !m.restricted {
 		t.Fatalf("edit form setup: mode=%v restricted=%v", m.mode, m.restricted)
 	}
+	editBefore := plain(m)
+	if !strings.Contains(editBefore, "[x] Restricted") {
+		t.Fatalf("edit form missing checked checkbox:\n%s", editBefore)
+	}
+	const helper = "Accepts connections, but cannot reach other nodes in the room."
+	if !strings.Contains(editBefore, helper) {
+		t.Fatalf("edit form missing helper text %q:\n%s", helper, editBefore)
+	}
 	// Focus order on edit: fieldName -> fieldRestricted.
-	m = send(m, keyPress("tab"), keyPress(" "))
+	m = send(m, keyPress("tab"))
+	if m.focus != fieldRestricted {
+		t.Fatalf("focus = %d, want fieldRestricted (%d)", m.focus, fieldRestricted)
+	}
+	m = send(m, keyPress(" "))
 	if m.restricted {
 		t.Fatal("space on edit form should toggle restricted to false")
 	}
-	nd, _ = m.room.Node("sandbox")
+	if !strings.Contains(plain(m), "[ ] Restricted") {
+		t.Fatalf("toggled form missing [ ] Restricted:\n%s", plain(m))
+	}
+	nd, _ := m.room.Node("sandbox")
 	if nd.Restricted {
 		t.Fatal("edit form space should persist Restricted=false via SetNodeRestricted")
+	}
+	// Toggle back to true and close with esc.
+	m = send(m, keyPress(" "))
+	if !m.restricted {
+		t.Fatal("second space should toggle restricted back to true")
+	}
+	nd, _ = m.room.Node("sandbox")
+	if !nd.Restricted {
+		t.Fatal("second space should persist Restricted=true via SetNodeRestricted")
 	}
 	m = send(m, keyPress("esc"))
 	if m.mode != modeNormal {

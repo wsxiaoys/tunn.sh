@@ -4,7 +4,8 @@
 //
 //   - [1] nodes:  the machines that connect with `connect | sh` — with each
 //     one's end-to-end encrypted `ssh <name>.tunn` command (copied via
-//     OSC 52).
+//     OSC 52). A node is added with `i` (invite code) or by running
+//     `ssh tunn.sh connect | sh` on an existing device.
 //   - [2] devices:  what may use this room — every device key opens this TUI,
 //     manages the room, and reaches every node. A device is added with `a`,
 //     either as an SSH key or by pairing the mobile/desktop app (a link or QR

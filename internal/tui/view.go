@@ -308,22 +308,32 @@ func (m Model) footer(W int) string {
 			key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "clear")),
 		}
 	default:
-		hints = []key.Binding{k.Filter, k.Add, k.Edit, k.Revoke, k.Help, k.Quit}
-		if m.tab == tabNodes && m.pairReg != nil {
-			hints = []key.Binding{k.Filter, k.Invite, k.Add, k.Edit, k.Revoke, k.Help, k.Quit}
-		}
 		switch {
+		case len(m.rows()) == 0 && m.query != "":
+			hints = []key.Binding{key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "clear filter")), k.Tab, k.Help, k.Quit}
 		case len(m.rows()) == 0:
+			if m.tab == tabNodes {
+				hints = []key.Binding{k.Filter}
+				if m.pairReg != nil {
+					hints = append(hints, k.Invite)
+				}
+				hints = append(hints, k.Tab, k.Help, k.Quit)
+			} else {
+				hints = []key.Binding{k.Filter, k.Add, k.Tab, k.Help, k.Quit}
+			}
+		default:
+			if m.tab == tabNodes {
+				hints = []key.Binding{k.Filter}
+				if m.pairReg != nil {
+					hints = append(hints, k.Invite)
+				}
+				hints = append(hints, k.Edit, k.Revoke, k.Help, k.Quit)
+			} else {
+				hints = []key.Binding{k.Filter, k.Add, k.Edit, k.Revoke, k.Help, k.Quit}
+			}
 			if m.query != "" {
-				hints = []key.Binding{key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "clear filter")), k.Tab, k.Help, k.Quit}
-				break
+				hints = append(hints, key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "clear filter")))
 			}
-			hints = []key.Binding{k.Filter, k.Add, k.Tab, k.Help, k.Quit}
-			if m.tab == tabNodes && m.pairReg != nil {
-				hints = []key.Binding{k.Filter, k.Invite, k.Add, k.Tab, k.Help, k.Quit}
-			}
-		case m.query != "":
-			hints = append(hints, key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "clear filter")))
 		}
 	}
 	h := m.help

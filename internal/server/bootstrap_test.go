@@ -119,6 +119,29 @@ func TestBootstrapScript(t *testing.T) {
 	assertContainsAll(t, "bootstrapper warm", s, `TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache "$bin" `+warm)
 	assertContainsAll(t, "dial installer warm", dial, `TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache "$cache/tunn" `+warm)
 
+	deniedSh := deniedScript(ParsePublic("example.com:2222"), "ssh-ed25519 AAAA")
+	assertContainsAll(t, "deniedScript", deniedSh,
+		"not authorized as a node",
+		"ssh -p 2222 example.com, [1] nodes → i",
+		"ssh -p 2222 example.com connect --code <code> | sh",
+	)
+	for _, unwanted := range []string{"[1] nodes → a", "[1] nodes -> a", "ssh-ed25519 AAAA"} {
+		if strings.Contains(deniedSh, unwanted) {
+			t.Errorf("deniedScript contains stale %q:\n%s", unwanted, deniedSh)
+		}
+	}
+	deniedPS1 := deniedScriptPS1(ParsePublic("example.com:2222"), "ssh-ed25519 AAAA")
+	assertContainsAll(t, "deniedScriptPS1", deniedPS1,
+		"not authorized as a node",
+		"ssh -p 2222 example.com, [1] nodes -> i",
+		"ssh -p 2222 example.com connect --ps1 --code <code> | Out-String | iex",
+	)
+	for _, unwanted := range []string{"[1] nodes -> a", "[1] nodes → a", "ssh-ed25519 AAAA"} {
+		if strings.Contains(deniedPS1, unwanted) {
+			t.Errorf("deniedScriptPS1 contains stale %q:\n%s", unwanted, deniedPS1)
+		}
+	}
+
 	for name, script := range map[string]string{
 		"default":      s,
 		"multi":        multi,

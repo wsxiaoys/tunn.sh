@@ -22,8 +22,9 @@ func (m Model) fields() []int {
 	return f
 }
 
+// openAdd opens the form to authorize a device SSH public key on tabDevices.
 func (m Model) openAdd() (tea.Model, tea.Cmd) {
-	m.mode, m.formTab, m.editing, m.formErr = modeForm, m.tab, "", ""
+	m.mode, m.formTab, m.editing, m.formErr = modeForm, tabDevices, "", ""
 	m.suggested = ""
 	for i := range m.inputs {
 		m.inputs[i].Reset()
@@ -263,7 +264,6 @@ func (m *Model) suggestName() {
 
 func (m Model) submit() (tea.Model, tea.Cmd) {
 	name := strings.TrimSpace(m.inputs[fieldName].Value())
-	nodeTab := m.formTab == tabNodes
 
 	var (
 		savedName string
@@ -272,7 +272,7 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 	)
 	keyLine := strings.TrimSpace(m.inputs[fieldKey].Value())
 	if keyLine == "" {
-		m.formErr = "paste the node's public key (e.g. ~/.ssh/id_ed25519.pub)"
+		m.formErr = "paste the device's public key (e.g. ~/.ssh/id_ed25519.pub)"
 		return m.setFocus(fieldKey)
 	}
 	norm, kerr := store.NormalizeKey(keyLine)
@@ -287,73 +287,46 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 	}
 	if ok {
 		// The same key may be both a node and a device: grant
-		// this tab's side to the existing key.
+		// device access to the existing key.
 		switch {
 		case res.Room.ID != m.roomID:
 			m.formErr = "this key belongs to room " + res.Room.ID + "; close that room (x) to release it"
 			return m, nil
-		case nodeTab && res.IsNode():
-			m.formErr = "this key is already node " + res.Name() + " (e to edit)"
-			return m, nil
-		case !nodeTab && res.IsDevice():
+		case res.IsDevice():
 			m.formErr = "this key already has ssh access: " + res.Name()
 			return m, nil
 		}
 		if name == "" {
 			name = res.Name()
 		}
-		if nodeTab {
-			var nd store.Node
-			nd, err = m.mesh.AddNode(m.roomID, keyLine, name)
-			if err == nil && name != res.Name() {
-				nd, err = m.mesh.UpdateNode(m.roomID, nd.Name, name)
-			}
-			savedName = nd.Name
-		} else {
-			var dev store.Device
-			dev, err = m.mesh.AddDevice(m.roomID, keyLine, name)
-			if err == nil && name != res.Name() {
-				dev, err = m.mesh.RenameDevice(m.roomID, dev.Name, name)
-			}
-			savedName = dev.Name
+		var dev store.Device
+		dev, err = m.mesh.AddDevice(m.roomID, keyLine, name)
+		if err == nil && name != res.Name() {
+			dev, err = m.mesh.RenameDevice(m.roomID, dev.Name, name)
 		}
+		savedName = dev.Name
 	} else {
 		if name == m.suggested {
 			name = "" // keep it automatic: the first connect may refine it
 		}
-		if nodeTab {
-			var nd store.Node
-			nd, err = m.mesh.AddNode(m.roomID, keyLine, name)
-			savedName = nd.Name
-		} else {
-			var dev store.Device
-			dev, err = m.mesh.AddDevice(m.roomID, keyLine, name)
-			savedName = dev.Name
-		}
+		var dev store.Device
+		dev, err = m.mesh.AddDevice(m.roomID, keyLine, name)
+		savedName = dev.Name
 		verb = "authorized"
-	}
-	if err == nil && nodeTab {
-		if _, rerr := m.mesh.SetNodeRestricted(m.roomID, savedName, m.restricted); rerr != nil {
-			err = rerr
-		}
 	}
 	if err != nil {
 		m.formErr = err.Error()
 		return m, nil
 	}
 	m.mode, m.editing = modeNormal, ""
-	m.tab = m.formTab
+	m.tab = tabDevices
 	m.refresh()
 	for i, r := range m.rows() {
 		if r.Name == savedName {
 			m.cursor = i
 		}
 	}
-	what := "node"
-	if !nodeTab {
-		what = "ssh key"
-	}
-	m.setFlash(verb + " " + savedName + " (" + what + ")")
+	m.setFlash(verb + " " + savedName + " (ssh key)")
 	return m, nil
 }
 

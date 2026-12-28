@@ -305,16 +305,12 @@ set -eu
 ` + fetch + `TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache exec "$bin" ` + verb + ` --relay ` + shq(pub.Jump()) + extra.String() + "\n"
 }
 
-// deniedScript tells an unauthorized machine how to get authorized.
-func deniedScript(pub Public, key string) string {
+// deniedScript tells an unauthorized machine how to join with an invite code.
+func deniedScript(pub Public, _ string) string {
 	return `#!/bin/sh
 cat >&2 <<'EOF'
 tunn.sh: this machine's SSH key is not authorized as a node.
-Authorize it from the room's TUI (a device key, ` + pub.SSH() + `, [1] nodes → a):
-
-  ` + key + `
-
-Or join with an invite code minted there ([1] nodes → i):
+Mint an invite code in the room's TUI (a device key, ` + pub.SSH() + `, [1] nodes → i), then run:
 
   ` + pub.SSH() + ` connect --code <code> | sh
 
