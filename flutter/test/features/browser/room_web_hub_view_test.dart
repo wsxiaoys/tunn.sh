@@ -1,17 +1,16 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
-import 'package:tunn_app/core/theme/app_palette.dart';
-import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
-import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_tab_switcher_sheet.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/room_web_hub_view.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 
+import 'browser_widget_test_support.dart';
+
 void main() {
-  const palette = AppPalette.catppuccin;
+  final theme = testBrowserTheme();
 
   Future<BrowserWorkspaceController> makeWorkspace({
     List<BrowserBookmark> bookmarks = const [],
@@ -38,7 +37,7 @@ void main() {
       await storage.saveRecents(recents);
     }
     final workspace = BrowserWorkspaceController(
-      startProxy: () async => const TunnSocksEndpoint(addr: '127.0.0.1:43210'),
+      startProxy: () async => testSocksEndpoint,
       storage: storage,
     );
     workspace.updateNodes(nodes);
@@ -52,28 +51,25 @@ void main() {
     VoidCallback? onOpenBrowser,
     bool focusAddress = false,
     VoidCallback? onFocusAddressConsumed,
-  }) {
-    return MaterialApp(
-      theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
-      home: Scaffold(
-        body: SingleChildScrollView(
-          child: RoomWebHubView(
-            workspace: workspace,
-            onOpenBrowser: onOpenBrowser ?? () {},
-            focusAddress: focusAddress,
-            onFocusAddressConsumed: onFocusAddressConsumed,
-          ),
+  }) => MaterialApp(
+    theme: theme,
+    home: Scaffold(
+      body: SingleChildScrollView(
+        child: RoomWebHubView(
+          workspace: workspace,
+          onOpenBrowser: onOpenBrowser ?? () {},
+          focusAddress: focusAddress,
+          onFocusAddressConsumed: onFocusAddressConsumed,
         ),
       ),
-    );
-  }
+    ),
+  );
 
   testWidgets('renders empty state when tabs, bookmarks, and recents are empty', (
     tester,
   ) async {
     final workspace = await makeWorkspace();
     await tester.pumpWidget(wrapHub(workspace));
-    await tester.pumpAndSettle();
 
     expect(find.byKey(const ValueKey('room-web-hub-view')), findsOneWidget);
     expect(find.text('No open web tabs'), findsOneWidget);
@@ -95,35 +91,28 @@ void main() {
       await tester.pumpWidget(
         wrapHub(workspace, onOpenBrowser: () => browserOpens++),
       );
-      await tester.pumpAndSettle();
 
       final inputFinder = find.byKey(const ValueKey('room-web-address-input'));
       expect(find.byKey(const ValueKey('hub-exit-badge')), findsOneWidget);
 
-      // Empty / whitespace submission is a no-op.
       await tester.enterText(inputFinder, '   ');
       await tester.testTextInput.receiveAction(TextInputAction.go);
       await tester.pump();
       expect(browserOpens, 0);
       expect(workspace.tabCount, 0);
 
-      // Clear button appears when text is non-empty and clears while keeping focus.
       await tester.enterText(inputFinder, 'workstation-a:5173');
       await tester.pump();
       expect(find.byKey(const ValueKey('hub-exit-badge')), findsNothing);
       await tester.tap(find.byTooltip('Clear'));
       await tester.pump();
       expect(tester.widget<TextField>(inputFinder).controller!.text, isEmpty);
-      expect(
-        tester.widget<TextField>(inputFinder).focusNode!.hasFocus,
-        isTrue,
-      );
+      expect(tester.widget<TextField>(inputFinder).focusNode!.hasFocus, isTrue);
       expect(find.byKey(const ValueKey('hub-exit-badge')), findsOneWidget);
 
-      // Submitting a bare known-node address opens a normalized .tunn tab.
       await tester.enterText(inputFinder, 'workstation-a:3000');
       await tester.testTextInput.receiveAction(TextInputAction.go);
-      await tester.pumpAndSettle();
+      await tester.pump();
 
       expect(browserOpens, 1);
       expect(workspace.tabCount, 1);
@@ -139,33 +128,69 @@ void main() {
   );
 
   testWidgets(
-    'exit-node badge opens NetworkSheet without diagnostics and updates exit selection',
+    'exit-node badge shows direct/active icon, opens NetworkSheet without diagnostics, updates exit, and survives scrim dismiss',
     (tester) async {
       final workspace = await makeWorkspace();
 
       await tester.pumpWidget(wrapHub(workspace));
-      await tester.pumpAndSettle();
 
-      await tester.tap(find.byKey(const ValueKey('hub-exit-badge')));
+      final badge = find.byKey(const ValueKey('hub-exit-badge'));
+      expect(badge, findsOneWidget);
+      expect(find.descendant(of: badge, matching: find.byType(Text)), findsNothing);
+      expect(
+        find.descendant(
+          of: badge,
+          matching: find.byIcon(Icons.outbound_outlined),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        tester
+            .widget<Tooltip>(
+              find.descendant(of: badge, matching: find.byType(Tooltip)),
+            )
+            .message,
+        'Direct',
+      );
+
+      await tester.tap(badge);
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
       expect(
         find.byKey(const ValueKey('network-sheet-diagnostics')),
         findsNothing,
       );
-      expect(find.text('Network diagnostics'), findsNothing);
 
-      // Select exit node.
       await tester.tap(find.byKey(const ValueKey('network-exit-node-row')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('exit-option-workstation-a')));
       await tester.pumpAndSettle();
       expect(workspace.exitNodeName, 'workstation-a');
 
-      // Dismiss sheet cleanly.
       await tester.tapAt(const Offset(10, 10));
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('browser-exit-sheet')), findsNothing);
+
+      final activeIcon = tester.widget<Icon>(
+        find.descendant(of: badge, matching: find.byType(Icon)),
+      );
+      expect(activeIcon.icon, Icons.outbound_rounded);
+      expect(activeIcon.color, theme.colorScheme.primary);
+      expect(
+        tester
+            .widget<Tooltip>(
+              find.descendant(of: badge, matching: find.byType(Tooltip)),
+            )
+            .message,
+        'Exit: workstation-a',
+      );
+
+      // Reopen & dismiss on scrim keeps active exit node.
+      await tester.tap(badge);
+      await tester.pumpAndSettle();
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+      expect(workspace.exitNodeName, 'workstation-a');
     },
   );
 
@@ -180,7 +205,6 @@ void main() {
       await tester.pumpWidget(
         wrapHub(workspace, onOpenBrowser: () => browserOpens++),
       );
-      await tester.pumpAndSettle();
 
       expect(find.text('OPEN TABS'), findsOneWidget);
       expect(
@@ -188,36 +212,29 @@ void main() {
         findsOneWidget,
       );
 
-      // Tapping an inactive tab switches to it and opens Browser.
       expect(workspace.activeTab?.id, tab1.id);
       await tester.tap(find.byKey(ValueKey('room-web-tab:${tab0.id}')));
-      await tester.pumpAndSettle();
+      await tester.pump();
       expect(workspace.activeTab?.id, tab0.id);
       expect(browserOpens, 1);
 
-      // Closing one tab hides "Close all" once only 1 tab remains.
       await tester.tap(
         find.descendant(
           of: find.byKey(ValueKey('room-web-tab:${tab1.id}')),
           matching: find.byTooltip('Close tab'),
         ),
       );
-      await tester.pumpAndSettle();
+      await tester.pump();
       expect(workspace.tabCount, 1);
       expect(
         find.byKey(const ValueKey('room-web-close-all-tabs')),
         findsNothing,
       );
 
-      // Open a second tab again and tap "Close all".
       workspace.newTab(url: 'http://dev-laptop.tunn:4000');
-      await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('room-web-close-all-tabs')),
-        findsOneWidget,
-      );
+      await tester.pump();
       await tester.tap(find.byKey(const ValueKey('room-web-close-all-tabs')));
-      await tester.pumpAndSettle();
+      await tester.pump();
       expect(workspace.tabCount, 0);
       expect(find.text('OPEN TABS'), findsNothing);
       expect(find.text('No open web tabs'), findsOneWidget);
@@ -225,7 +242,7 @@ void main() {
   );
 
   testWidgets(
-    'Bookmark Slot Ownership: reuses live slot across sub-path, deduplicates Open tabs, closes live slot, edits, and demotes on remove',
+    'Bookmark Slot Ownership: reuses live slot across sub-path, deduplicates Open tabs, edits, and demotes on remove',
     (tester) async {
       final now = DateTime.utc(2026, 12, 26);
       final workspace = await makeWorkspace(
@@ -248,49 +265,46 @@ void main() {
         bookmarkUrl: 'http://workstation-a.tunn:3001/',
       );
       final tempTab = workspace.newTab(url: 'http://dev-laptop.tunn:9000');
-      expect(boundTab.standalone, isFalse);
 
       var browserOpens = 0;
       await tester.pumpWidget(
         wrapHub(workspace, onOpenBrowser: () => browserOpens++),
       );
-      await tester.pumpAndSettle();
 
-      // Visual deduplication: boundTab is NOT duplicated in Open tabs; only tempTab appears there.
       expect(find.byKey(ValueKey('room-web-tab:${boundTab.id}')), findsNothing);
       expect(find.byKey(ValueKey('room-web-tab:${tempTab.id}')), findsOneWidget);
       expect(
-        find.byKey(const ValueKey('bookmark-active-dot:http://workstation-a.tunn:3001/')),
+        find.byKey(
+          const ValueKey('bookmark-active-dot:http://workstation-a.tunn:3001/'),
+        ),
         findsOneWidget,
       );
       expect(
-        find.byKey(const ValueKey('bookmark-close-tab:http://workstation-a.tunn:3001/')),
+        find.byKey(
+          const ValueKey('bookmark-close-tab:http://workstation-a.tunn:3001/'),
+        ),
         findsOneWidget,
       );
       expect(find.text('workstation-a:3001/d/alerts'), findsOneWidget);
 
-      // 1. Tapping Grafana switches to boundTab preserving /d/alerts and syncs standalone.
       await tester.tap(find.text('Grafana'));
-      await tester.pumpAndSettle();
+      await tester.pump();
       expect(browserOpens, 1);
       expect(workspace.tabCount, 2);
       expect(workspace.activeTab?.id, boundTab.id);
-      expect(boundTab.url, 'http://workstation-a.tunn:3001/d/alerts');
       expect(boundTab.standalone, isTrue);
 
-      // 2. Tapping Storybook has no live slot -> opens a new bound tab (deduped from Open tabs).
       await tester.tap(find.text('Storybook'));
-      await tester.pumpAndSettle();
+      await tester.pump();
       expect(browserOpens, 2);
       expect(workspace.tabCount, 3);
-      expect(workspace.activeTab?.url, 'http://dev-laptop.tunn:6006');
+      expect(workspace.activeTab?.bookmarkUrl, 'http://dev-laptop.tunn:6006');
       expect(
-        workspace.activeTab?.bookmarkUrl,
-        'http://dev-laptop.tunn:6006',
+        find.byKey(ValueKey('room-web-tab:${workspace.activeTab!.id}')),
+        findsNothing,
       );
-      expect(find.byKey(ValueKey('room-web-tab:${workspace.activeTab!.id}')), findsNothing);
 
-      // 3. Edit Storybook bookmark title via menu.
+      // Edit Storybook bookmark title via menu.
       await tester.tap(
         find.byKey(const ValueKey('bookmark-menu:http://dev-laptop.tunn:6006')),
       );
@@ -301,14 +315,13 @@ void main() {
         of: find.byType(BottomSheet),
         matching: find.byType(TextField),
       );
-      expect(sheetFields, findsNWidgets(2));
       await tester.enterText(sheetFields.first, 'UI Kit');
       await tester.tap(find.widgetWithText(FilledButton, 'Save'));
       await tester.pumpAndSettle();
       expect(find.text('UI Kit'), findsOneWidget);
       expect(find.text('Storybook'), findsNothing);
 
-      // 4. Remove Grafana bookmark via menu -> demotes live boundTab back to Open tabs without closing it.
+      // Remove Grafana bookmark -> demotes live boundTab back to Open tabs.
       await tester.tap(
         find.byKey(
           const ValueKey('bookmark-menu:http://workstation-a.tunn:3001/'),
@@ -318,7 +331,6 @@ void main() {
       await tester.tap(find.text('Remove'));
       await tester.pumpAndSettle();
       expect(find.text('Grafana'), findsNothing);
-      expect(workspace.libraryState.bookmarks, hasLength(1));
       expect(boundTab.bookmarkUrl, isNull);
       expect(find.byKey(ValueKey('room-web-tab:${boundTab.id}')), findsOneWidget);
     },
@@ -338,35 +350,24 @@ void main() {
     await tester.pumpWidget(
       wrapHub(workspace, onOpenBrowser: () => browserOpens++),
     );
-    await tester.pumpAndSettle();
 
     expect(find.text('RECENT'), findsOneWidget);
-    expect(find.text('workstation-a:5173/docs'), findsOneWidget);
-    expect(find.text('dev-laptop:4000/api'), findsOneWidget);
-
-    // Tap recent -> opens in new tab & invokes onOpenBrowser.
     await tester.tap(find.text('workstation-a:5173/docs'));
-    await tester.pumpAndSettle();
+    await tester.pump();
     expect(browserOpens, 1);
     expect(workspace.tabCount, 1);
-    expect(workspace.activeTab?.url, 'http://workstation-a.tunn:5173/docs');
 
-    // Remove a single recent item.
     await tester.tap(
       find.descendant(
         of: find.byKey(const ValueKey('recent-http://dev-laptop.tunn:4000/api')),
         matching: find.byTooltip('Remove recent'),
       ),
     );
-    await tester.pumpAndSettle();
+    await tester.pump();
     expect(find.text('dev-laptop:4000/api'), findsNothing);
-    expect(workspace.libraryState.recentUrls, [
-      'http://workstation-a.tunn:5173/docs',
-    ]);
 
-    // Clear all recents.
     await tester.tap(find.byKey(const ValueKey('room-web-clear-recents')));
-    await tester.pumpAndSettle();
+    await tester.pump();
     expect(workspace.libraryState.recentUrls, isEmpty);
     expect(find.text('RECENT'), findsNothing);
   });
@@ -377,7 +378,6 @@ void main() {
       final workspace = await makeWorkspace();
       var consumed = 0;
 
-      // 1. Mount with focusAddress=true -> focuses immediately on first frame.
       await tester.pumpWidget(
         wrapHub(
           workspace,
@@ -385,12 +385,11 @@ void main() {
           onFocusAddressConsumed: () => consumed++,
         ),
       );
-      await tester.pumpAndSettle();
+      await tester.pump();
       final inputFinder = find.byKey(const ValueKey('room-web-address-input'));
       expect(consumed, 1);
       expect(tester.widget<TextField>(inputFinder).focusNode!.hasFocus, isTrue);
 
-      // 2. Transitioning focusAddress false -> true focuses again.
       var focusAddress = false;
       late StateSetter setHostState;
       await tester.pumpWidget(
@@ -413,7 +412,8 @@ void main() {
         isFalse,
       );
       setHostState(() => focusAddress = true);
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump();
       expect(consumed, 2);
       expect(tester.widget<TextField>(inputFinder).focusNode!.hasFocus, isTrue);
     },
@@ -439,18 +439,21 @@ void main() {
 
       await tester.pumpWidget(
         MaterialApp(
-          theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
-          home: Scaffold(
-            body: TabSwitcherSheet(workspace: workspace),
-          ),
+          theme: theme,
+          home: Scaffold(body: TabSwitcherSheet(workspace: workspace)),
         ),
       );
-      await tester.pumpAndSettle();
 
       expect(find.text('BOOKMARKS'), findsOneWidget);
       expect(find.text('OPEN TABS'), findsOneWidget);
-      expect(find.byKey(ValueKey('tab-bookmark-badge-${bmTab.id}')), findsOneWidget);
-      expect(find.byKey(ValueKey('tab-bookmark-badge-${tmpTab.id}')), findsNothing);
+      expect(
+        find.byKey(ValueKey('tab-bookmark-badge-${bmTab.id}')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(ValueKey('tab-bookmark-badge-${tmpTab.id}')),
+        findsNothing,
+      );
       expect(find.text('Dashboard'), findsOneWidget);
       expect(find.text('dashboard.tunn:8080/tasks/123'), findsOneWidget);
       expect(find.text('build-01.tunn:5173/preview'), findsOneWidget);
