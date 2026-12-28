@@ -109,7 +109,11 @@ func runSSH443Bridge(args []string, stderr io.Writer) int {
 			err = ssh443.ProxyAuto(ctx, net.JoinHostPort(*tcpHost, port), rest[0], ids, os.Stdin, os.Stdout)
 		}
 	} else {
-		err = ssh443.Proxy(ctx, rest[0], ids, os.Stdin, os.Stdout)
+		err = ssh443.ProxyWithOptions(ctx, rest[0], ssh443.DialOptions{
+			Relay:      *relay,
+			Identities: ids,
+			SSH:        strings.Fields(os.Getenv("TUNN_SSH")),
+		}, os.Stdin, os.Stdout)
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: ssh443:", err)

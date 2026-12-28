@@ -163,29 +163,23 @@ type exitSignerDeps struct {
 	DialAgent func(ctx context.Context, addr string) (io.ReadWriteCloser, error)
 	UserHome  func() (string, error)
 	Getenv    func(string) string
+	StateDir  string
 }
 
 func defaultExitSignerDeps() exitSignerDeps {
 	return exitSignerDeps{
-		DialAgent: dialSSHAgent,
-		UserHome:  os.UserHomeDir,
-		Getenv:    os.Getenv,
+		UserHome: os.UserHomeDir,
+		Getenv:   os.Getenv,
 	}
 }
 
 func (d exitSignerDeps) resolve() exitSignerDeps {
 	def := defaultExitSignerDeps()
-	if d.DialAgent == nil {
-		d.DialAgent = def.DialAgent
-	}
 	if d.UserHome == nil {
 		d.UserHome = def.UserHome
 	}
 	if d.Getenv == nil {
 		d.Getenv = def.Getenv
-	}
-	if d.RunSSHG == nil {
-		d.RunSSHG = d.runSSHG
 	}
 	return d
 }

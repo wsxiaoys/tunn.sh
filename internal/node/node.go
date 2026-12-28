@@ -590,7 +590,14 @@ func CheckIdentity(cfg Config) error {
 	if host == "" {
 		return nil
 	}
-	return ssh443.CheckIdentity(sshresolve.ResolveIdentity(cfg.SSH, host, port))
+	return ssh443.CheckIdentityWithOptions(
+		context.Background(),
+		sshresolve.ResolveIdentity(cfg.SSH, host, port),
+		ssh443.CallerSignerOptions{
+			Relay: cfg.Server,
+			SSH:   cfg.SSH,
+		},
+	)
 }
 
 // RelayHost is the relay's ssh host (no port) from a "host[:port]" server
