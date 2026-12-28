@@ -3,8 +3,6 @@ package exit
 import (
 	"bufio"
 	"context"
-	"crypto/subtle"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -33,16 +31,6 @@ func (s *MixedServer) handleHTTP(conn net.Conn, br *bufio.Reader) {
 			_ = conn.SetReadDeadline(time.Time{})
 			first = false
 		}
-		if s.requiresAuth() && !s.checkHTTPProxyAuth(req.Header.Get("Proxy-Authorization")) {
-			_, _ = bw.WriteString(
-				"HTTP/1.1 407 Proxy Authentication Required\r\n" +
-					"Proxy-Authenticate: Basic realm=\"tunn.sh\"\r\n" +
-					"Content-Length: 0\r\n" +
-					"Connection: close\r\n\r\n")
-			_ = bw.Flush()
-			_ = req.Body.Close()
-			return
-		}
 		if req.Method == http.MethodConnect {
 			s.handleHTTPConnect(conn, br, bw, req)
 			return
@@ -59,19 +47,6 @@ func (s *MixedServer) handleHTTP(conn net.Conn, br *bufio.Reader) {
 			return
 		}
 	}
-}
-
-func (s *MixedServer) checkHTTPProxyAuth(header string) bool {
-	const prefix = "Basic "
-	if len(header) < len(prefix) || !strings.EqualFold(header[:len(prefix)], prefix) {
-		return false
-	}
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(header[len(prefix):]))
-	if err != nil {
-		return false
-	}
-	want := s.cfg.Username + ":" + s.cfg.Password
-	return subtle.ConstantTimeCompare(raw, []byte(want)) == 1
 }
 
 func (s *MixedServer) handleHTTPConnect(conn net.Conn, br *bufio.Reader, bw *bufio.Writer, req *http.Request) {

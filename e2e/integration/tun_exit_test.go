@@ -216,14 +216,7 @@ func TestE2ETUNExitTCPUDPAndDirectFallback(t *testing.T) {
 		t.Fatalf("exit-tun node missing host key in Nodes(): %+v", nodes)
 	}
 
-	exitClient := exit.NewClient(exit.ClientConfig{
-		Dial:           tnetClient.DialExit,
-		PeerRelayDial:  tnetClient.DialExitPeerRelay,
-		DirectDial:     tnetClient.DialExitDirect,
-		DegradedRelays: tnetClient.ExitDegradedRelays(),
-		OnReset:        tnetClient.ClearExitDegraded,
-		Log:            &logBuf,
-	})
+	exitClient := exit.NewClient(tnetClient.ExitClientConfig(&logBuf, nil))
 	defer func() {
 		if !cleanedUp {
 			_ = exitClient.Close()

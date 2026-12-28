@@ -12,7 +12,7 @@ import (
 	"tunn.sh/internal/x/netiface"
 )
 
-func TestResolveDualNAT64(t *testing.T) {
+func TestResolveV4LegNAT64(t *testing.T) {
 	pfx, ok := netiface.NewNAT64Prefix(netip.MustParsePrefix("64:ff9b::/96"))
 	if !ok {
 		t.Fatal("NewNAT64Prefix failed")
@@ -40,29 +40,22 @@ func TestResolveDualNAT64(t *testing.T) {
 		}
 	}}
 
-	v4, _, err := r.resolveDual(t.Context(), "192.0.2.10:3478", []string{
-		"stun-a.example:3478",
-		"stun-dns64.example:3478",
-		"stun-native-v6.example:3478",
-	}, false)
-	if err != nil {
-		t.Fatalf("ResolveDual: %v", err)
+	cases := []struct {
+		server string
+		want   string
+	}{
+		{"192.0.2.10:3478", "[64:ff9b::c000:20a]:3478"},
+		{"stun-a.example:3478", "[64:ff9b::c633:640b]:3478"},
+		{"stun-dns64.example:3478", "[64:ff9b::cb00:7105]:3478"},
 	}
-	if len(v4) != 4 {
-		t.Fatalf("len(v4) = %d, want 4: %+v", len(v4), v4)
-	}
-	want := []string{
-		"[64:ff9b::c000:20a]:3478",
-		"[64:ff9b::c633:640b]:3478",
-		"[64:ff9b::cb00:7105]:3478",
-	}
-	for i, w := range want {
-		if v4[i].Addr == nil || v4[i].Addr.String() != w {
-			t.Errorf("v4[%d].Addr = %v, want %s (err=%v)", i, v4[i].Addr, w, v4[i].ResolveErr)
+	for _, tc := range cases {
+		addr, err := r.resolveV4Leg(t.Context(), tc.server, pfx)
+		if err != nil || addr == nil || addr.String() != tc.want {
+			t.Errorf("resolveV4Leg(%q) = (%v, %v), want %s", tc.server, addr, err, tc.want)
 		}
 	}
-	if v4[3].Addr != nil || !errors.Is(v4[3].ResolveErr, ErrResolve) {
-		t.Errorf("native-v6 AAAA outside NAT64 prefix should be rejected as v4 leg: got Addr=%v ResolveErr=%v", v4[3].Addr, v4[3].ResolveErr)
+	if addr, err := r.resolveV4Leg(t.Context(), "stun-native-v6.example:3478", pfx); err == nil || addr != nil {
+		t.Errorf("native-v6 AAAA outside NAT64 prefix should be rejected as v4 leg: got Addr=%v err=%v", addr, err)
 	}
 }
 
@@ -146,14 +139,10 @@ func TestBindAndDetectNATOverNAT64(t *testing.T) {
 		t.Fatalf("Bind mapped = %s, want %s", got, wantMapped)
 	}
 
-	// DetectNATDual with two IPv4 legs resolves and sends over NAT64 IPv6.
-	legs, _, err := ResolveDual(t.Context(), "192.0.2.10:3478", []string{"198.51.100.11:3478"}, false)
+	// GatherDual with two IPv4 legs resolves and sends over NAT64 IPv6.
+	dual, err := c.gatherDual(t.Context(), pc, "192.0.2.10:3478", []string{"198.51.100.11:3478"}, false, 0)
 	if err != nil {
-		t.Fatalf("ResolveDual: %v", err)
-	}
-	dual, err := c.detectNATDual(context.Background(), pc, legs, nil, 0)
-	if err != nil {
-		t.Fatalf("DetectNATDual: %v", err)
+		t.Fatalf("GatherDual: %v", err)
 	}
 	if dual.V4.Class != NATCone || dual.V4.Mapped != wantMapped {
 		t.Fatalf("DetectNATDual V4 = %+v, want cone %s", dual.V4, wantMapped)

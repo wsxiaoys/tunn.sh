@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
-	"sync"
 	"time"
 
 	"tunn.sh/internal/diag"
@@ -24,48 +23,6 @@ import (
 // maxDynamicPrflxProbes caps how many peer-reflexive (prflx) addresses observed
 // via incoming PunchPing probes a single route race will dynamically dial.
 const maxDynamicPrflxProbes = 8
-
-// launchedSet deduplicates candidate dial targets (by normalized AddrPort)
-// across static stages and dynamic prflx PunchPing discoveries within one race.
-type launchedSet struct {
-	mu   sync.Mutex
-	seen map[netip.AddrPort]struct{}
-}
-
-func newLaunchedSet() *launchedSet {
-	return &launchedSet{seen: make(map[netip.AddrPort]struct{})}
-}
-
-func (s *launchedSet) mark(ap netip.AddrPort) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, exists := s.seen[ap]; exists {
-		return false
-	}
-	s.seen[ap] = struct{}{}
-	return true
-}
-
-func (s *launchedSet) markCandidate(c link.Candidate) bool {
-	if c.Port > 0 && c.Port <= 65535 {
-		if ip, err := netip.ParseAddr(c.Host); err == nil {
-			ap := netip.AddrPortFrom(ip.Unmap(), uint16(c.Port))
-			return s.mark(ap)
-		}
-	}
-	return true
-}
-
-func (s *launchedSet) filter(cands []link.Candidate) []link.Candidate {
-	out := make([]link.Candidate, 0, len(cands))
-	for _, c := range cands {
-		if !s.markCandidate(c) {
-			continue
-		}
-		out = append(out, c)
-	}
-	return out
-}
 
 func (p *pinger) watchPunch(tok string) <-chan net.Addr {
 	if p.watchPunchFn != nil {
@@ -297,7 +254,7 @@ func (p *pinger) routeDirectReady(ctx context.Context, r RouteResult, isWAN, all
 
 	ch := make(chan wanDial, 64)
 	inflight := 0
-	launched := newLaunchedSet()
+	launched := link.NewLaunchedSet()
 	spawn := func(c link.Candidate, hostKey string, allow0RTT bool) {
 		inflight++
 		go func() {
@@ -306,7 +263,7 @@ func (p *pinger) routeDirectReady(ctx context.Context, r RouteResult, isWAN, all
 		}()
 	}
 	launch := func(cands []link.Candidate, hostKey string, allow0RTT bool) {
-		for _, c := range launched.filter(dial.OrderCandidates(cands)) {
+		for _, c := range launched.Filter(dial.OrderCandidates(cands)) {
 			spawn(c, hostKey, allow0RTT)
 		}
 	}
@@ -316,7 +273,7 @@ func (p *pinger) routeDirectReady(ctx context.Context, r RouteResult, isWAN, all
 			return
 		}
 		ap, ok := dial.ValidPrflxAddr(from)
-		if !ok || !launched.mark(ap) {
+		if !ok || !launched.Mark(ap) {
 			return
 		}
 		prflxCount++
@@ -355,7 +312,7 @@ func (p *pinger) routeDirectReady(ctx context.Context, r RouteResult, isWAN, all
 			if len(scoped) > 0 {
 				p.dbg("%s: punch ping from %v; dialing %d early target(s)", r.Route, from, len(scoped))
 				for _, tg := range scoped {
-					if launched.markCandidate(tg.Candidate) {
+					if launched.MarkCandidate(tg.Candidate) {
 						spawn(tg.Candidate, knownHostKey, tg.Allow0RTT)
 					}
 				}

@@ -109,7 +109,13 @@ func (f *redisFleet) spliceEdge(t *testing.T, id string) spliceEdge {
 				s.Close()
 				return
 			}
-			m.ServeSplice(s, from)
+			_ = s.SetDeadline(time.Now().Add(interedge.OpenTimeout))
+			open, err := interedge.ReadOpen(s)
+			if err != nil {
+				s.Close()
+				return
+			}
+			m.ServeSpliceOpen(s, from, open)
 		})
 		if err == nil {
 			break

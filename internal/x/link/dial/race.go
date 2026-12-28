@@ -156,7 +156,7 @@ func (r *runner) watchPrflx(
 	stop <-chan struct{},
 	punchCh <-chan net.Addr,
 	unwatch func(),
-	launched *launchedSet,
+	launched *link.LaunchedSet,
 	skipIPs map[netip.Addr]struct{},
 	canDial bool,
 	reserve func() (release func(), ok bool),
@@ -207,7 +207,7 @@ func (r *runner) watchPrflx(
 					return
 				}
 			}
-			if !launched.mark(ap) {
+			if !launched.Mark(ap) {
 				if release != nil {
 					release()
 				}
@@ -347,12 +347,12 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 		run.peerRelayNotify = make(chan struct{}, 1)
 	}
 
-	launched := newLaunchedSet()
+	launched := link.NewLaunchedSet()
 	if skipDirect.IsValid() {
-		launched.mark(skipDirect)
+		launched.Mark(skipDirect)
 	}
 
-	for _, c := range launched.filter(orderCandidates(lan)) {
+	for _, c := range launched.Filter(orderCandidates(lan)) {
 		r.launchProbeOpts(raceCtx, c, "direct", ch, token, tlsx, r.lanDialTimeout(), false, cnt, run, lanStage, directStage)
 	}
 	lanStage.seal()
@@ -373,7 +373,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	// Eyeballs head start (RFC 8305 style) that cancels immediately if all IPv6
 	// probes fail early.
 	if len(wanDirect) > 0 {
-		fresh := launched.filter(orderCandidates(wanDirect))
+		fresh := launched.Filter(orderCandidates(wanDirect))
 		if dt != nil {
 			r.spray(dt.ctx, wanDirect, token, r.wanWindow())
 			if len(fresh) > 0 && dt.tryAdd() {
@@ -467,7 +467,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 							continue
 						}
 					}
-					if !launched.mark(ap) {
+					if !launched.Mark(ap) {
 						continue
 					}
 					cand := link.Candidate{Type: "prflx", Host: ap.Addr().String(), Port: int(ap.Port())}
@@ -545,7 +545,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 			return
 		}
 		if wanUsable {
-			fresh := launched.filter(orderCandidates(wanPunch))
+			fresh := launched.Filter(orderCandidates(wanPunch))
 			r.spray(raceCtx, wanPunch, token, r.wanWindow())
 			for _, c := range fresh {
 				r.launchProbeStages(raceCtx, c, "direct-wan", ch, token, tlsx, cnt, run, wanStage, directStage)

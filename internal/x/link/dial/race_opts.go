@@ -2,10 +2,7 @@ package dial
 
 import (
 	"net/netip"
-	"sync"
 	"time"
-
-	"tunn.sh/internal/x/link"
 )
 
 // raceOpts selects the escalation and carryover policy for runRace.
@@ -57,36 +54,4 @@ type raceOpts struct {
 	// and publishing it then surfaces the route change as a phantom second
 	// "link down" (the route still prints, but only once the link is back up).
 	deferRoute bool
-}
-
-// launchedSet deduplicates candidate dial targets (by normalized AddrPort)
-// across static stages and dynamic prflx PunchPing discoveries within one race.
-type launchedSet struct {
-	mu   sync.Mutex
-	seen map[netip.AddrPort]struct{}
-}
-
-func newLaunchedSet() *launchedSet {
-	return &launchedSet{seen: make(map[netip.AddrPort]struct{})}
-}
-
-func (s *launchedSet) mark(ap netip.AddrPort) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, exists := s.seen[ap]; exists {
-		return false
-	}
-	s.seen[ap] = struct{}{}
-	return true
-}
-
-func (s *launchedSet) filter(cands []link.Candidate) []link.Candidate {
-	out := make([]link.Candidate, 0, len(cands))
-	for _, c := range cands {
-		if ap, ok := candidateAddrPort(c); ok && !s.mark(ap) {
-			continue
-		}
-		out = append(out, c)
-	}
-	return out
 }

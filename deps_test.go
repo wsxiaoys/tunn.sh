@@ -110,7 +110,7 @@ func TestClientDeps(t *testing.T) {
 // layers so cmd/libtunn can import it cleanly. internal/tun may link
 // internal/httprewrite for Rewrite Host over the system VPN (TUN): it is a
 // stdlib-only shared header-rewrite leaf (naming + stdlib), already linked by
-// libtunn through internal/socks, and its leaf-dependency property is guarded
+// libtunn through internal/tnet, and its leaf-dependency property is guarded
 // by TestProtoStdlibOnly.
 func TestTunDeps(t *testing.T) {
 	t.Parallel()

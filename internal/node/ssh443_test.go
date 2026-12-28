@@ -13,6 +13,8 @@ import (
 
 	"github.com/hashicorp/yamux"
 
+	"tunn.sh/internal/netwin/yamuxcfg"
+
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
@@ -373,12 +375,12 @@ func TestHandshakeAndRunConnectReconnectWording(t *testing.T) {
 	hsLog := &lockedBuf{}
 	runOneHandshake := func() {
 		client, server := net.Pipe()
-		csess, err := yamux.Client(client, yamuxConfig())
+		csess, err := yamux.Client(client, yamuxcfg.Config())
 		if err != nil {
 			t.Fatalf("yamux.Client: %v", err)
 		}
 		defer csess.Close()
-		ssess, err := yamux.Server(server, yamuxConfig())
+		ssess, err := yamux.Server(server, yamuxcfg.Config())
 		if err != nil {
 			t.Fatalf("yamux.Server: %v", err)
 		}

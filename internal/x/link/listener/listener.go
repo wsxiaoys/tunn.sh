@@ -563,22 +563,6 @@ func (l *Listener) refreshStatus() {
 	l.onStatus(l.NATClass(), l.port, len(l.Candidates()))
 }
 
-// setNAT records the NAT classification and reports whether it changed.
-func (l *Listener) setNAT(class string) bool {
-	return l.stun.setNAT(class)
-}
-
-// setSrflx records the IPv4 srflx candidate (nil for none/symmetric) and
-// reports whether it changed.
-func (l *Listener) setSrflx(c *link.Candidate) bool {
-	return l.stun.setSrflx(c)
-}
-
-// setSrflx6 records the IPv6 srflx candidate and reports whether it changed.
-func (l *Listener) setSrflx6(c *link.Candidate) bool {
-	return l.stun.setSrflx6(c)
-}
-
 // HandlePunch processes one StreamPunch request: records the one-time token,
 // starts spraying UDP punch probes at the caller's usable candidates, and
 // returns the PunchResp to write back over the relay.

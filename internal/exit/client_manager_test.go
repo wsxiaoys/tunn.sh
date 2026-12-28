@@ -1133,8 +1133,8 @@ func TestClientOnStatusChangeTransitions(t *testing.T) {
 	}
 
 	// 2. SetStatus -> UDP blocked; repeated identical SetStatus does not re-fire.
-	c.SetStatus(StatusUDPBlocked)
-	c.SetStatus(StatusUDPBlocked)
+	setStatusForTest(c, StatusUDPBlocked)
+	setStatusForTest(c, StatusUDPBlocked)
 	got = takeEvents()
 	if len(got) != 1 || got[0] != (statusEvent{node: "exit-a", status: StatusUDPBlocked}) {
 		t.Fatalf("SetStatus events = %+v, want [{exit-a UDP blocked}]", got)
@@ -1321,7 +1321,7 @@ func TestClientOnStatusChangeReentrantAndConcurrent(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			if idx%2 == 0 {
-				c.SetStatus(StatusUDPBlocked)
+				setStatusForTest(c, StatusUDPBlocked)
 			} else {
 				c.mu.Lock()
 				gen := c.gen
@@ -1334,7 +1334,7 @@ func TestClientOnStatusChangeReentrantAndConcurrent(t *testing.T) {
 	wg.Wait()
 
 	// Final explicit SetStatus must be the last observed event.
-	c.SetStatus(StatusDirect)
+	setStatusForTest(c, StatusDirect)
 	mu.Lock()
 	last := observed[len(observed)-1]
 	mu.Unlock()
@@ -1370,11 +1370,11 @@ func TestClientOnStatusChangePanicResetsNotifyRunning(t *testing.T) {
 				t.Fatalf("expected panic from OnStatusChange")
 			}
 		}()
-		c.SetStatus(StatusDirectWAN)
+		setStatusForTest(c, StatusDirectWAN)
 	}()
 
 	// Subsequent status transitions must still be delivered (notifyRunning was reset).
-	c.SetStatus(StatusPeerRelay)
+	setStatusForTest(c, StatusPeerRelay)
 
 	mu.Lock()
 	got := append([]statusEvent(nil), observed...)
@@ -3411,4 +3411,13 @@ func TestClientPeerRelayRoamCloseDoesNotPoisonDegradedRelayTracker(t *testing.T)
 	if excl := tracker.Excluded("exit-node"); len(excl) != 0 {
 		t.Fatalf("DegradedRelayTracker falsely poisoned on roam close: excluded=%v, want empty", excl)
 	}
+}
+
+func setStatusForTest(c *Client, st Status) {
+	c.mu.Lock()
+	if !c.closed {
+		c.status = st
+	}
+	c.mu.Unlock()
+	c.drainNotify()
 }

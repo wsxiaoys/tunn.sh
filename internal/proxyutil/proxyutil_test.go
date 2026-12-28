@@ -200,3 +200,36 @@ func TestReadSOCKS5Addr(t *testing.T) {
 		}
 	})
 }
+
+func TestIsLoopbackHost(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		host string
+		want bool
+	}{
+		{"localhost", true},
+		{"LOCALHOST.", true},
+		{"  sub.localhost.  ", true},
+		{"a.b.LOCALHOST", true},
+		{"127.0.0.1", true},
+		{"127.0.0.2", true},
+		{"::1", true},
+		{"[::1]", true},
+		{"::ffff:127.0.0.1", true},
+		{"[::ffff:127.0.0.1]", true},
+		{"::1%lo0", false},
+		{"[::1%lo0]", false},
+		{"evil-localhost", false},
+		{"localhost.example.com", false},
+		{"127.0.0.1:8080", false},
+		{"1.1.1.1", false},
+		{"example.com", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := IsLoopbackHost(tc.host); got != tc.want {
+			t.Errorf("IsLoopbackHost(%q) = %v, want %v", tc.host, got, tc.want)
+		}
+	}
+}

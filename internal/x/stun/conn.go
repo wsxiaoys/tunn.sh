@@ -1554,118 +1554,6 @@ func (r resolver) resolveV6(ctx context.Context, primary string, secondaries []s
 	return nil
 }
 
-// ResolveDual resolves the ordered IPv4 legs (leg 0 = primary) and the optional
-// IPv6 server concurrently. Secondaries that fail to resolve to IPv4 are
-// retained in order with a nil Addr and ResolveErr wrapping ErrResolve so
-// callers (e.g. netcheck) can report them; resolved secondaries are preserved
-// even when leg 0 fails DNS so EffectiveMapped() secondary consensus can work;
-// secondaries that duplicate an earlier resolved leg's address are dropped.
-// Returns an error when ctx is cancelled or when no IPv4 leg and no IPv6 server
-// resolves.
-func ResolveDual(ctx context.Context, primary string, secondaries []string, wantV6 bool) ([]Leg, *net.UDPAddr, error) {
-	return defaultResolver.resolveDual(ctx, primary, secondaries, wantV6)
-}
-
-func (r resolver) resolveDual(ctx context.Context, primary string, secondaries []string, wantV6 bool) ([]Leg, *net.UDPAddr, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-	var (
-		wg        sync.WaitGroup
-		v4Primary *net.UDPAddr
-		err4      error
-		v6Server  *net.UDPAddr
-		secAddrs  = make([]*net.UDPAddr, len(secondaries))
-		secErrs   = make([]error, len(secondaries))
-	)
-	// Start IPv6 STUN resolution immediately so it is never delayed behind an
-	// uncached ipv4only.arpa NAT64 probe.
-	if wantV6 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			v6Server = r.resolveV6(ctx, primary, secondaries)
-		}()
-	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		nat64, _ := netiface.NAT64(ctx)
-		if ctx.Err() != nil {
-			return
-		}
-		var v4WG sync.WaitGroup
-		v4WG.Add(1)
-		go func() {
-			defer v4WG.Done()
-			v4Primary, err4 = r.resolveV4Leg(ctx, primary, nat64)
-		}()
-		for i, s := range secondaries {
-			if s == "" || s == "off" {
-				continue
-			}
-			v4WG.Add(1)
-			go func(idx int, server string) {
-				defer v4WG.Done()
-				secAddrs[idx], secErrs[idx] = r.resolveV4Leg(ctx, server, nat64)
-			}(i, s)
-		}
-		v4WG.Wait()
-	}()
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-ctx.Done():
-		return nil, nil, ctx.Err()
-	}
-
-	anyV4 := v4Primary != nil
-	for _, a := range secAddrs {
-		if a != nil {
-			anyV4 = true
-			break
-		}
-	}
-	if !anyV4 && v6Server == nil {
-		if err4 != nil {
-			return nil, nil, err4
-		}
-		return nil, nil, fmt.Errorf("stun: failed to resolve %q", primary)
-	}
-	var v4 []Leg
-	if anyV4 {
-		seen := make(map[string]struct{}, 1+len(secondaries))
-		v4 = make([]Leg, 0, 1+len(secondaries))
-		if v4Primary != nil {
-			seen[v4Primary.String()] = struct{}{}
-			v4 = append(v4, Leg{Server: primary, Addr: v4Primary})
-		} else {
-			v4 = append(v4, Leg{Server: primary, ResolveErr: wrapResolveErr(primary, err4)})
-		}
-		for i, s := range secondaries {
-			if s == "" || s == "off" {
-				continue
-			}
-			addr := secAddrs[i]
-			if addr == nil {
-				v4 = append(v4, Leg{Server: s, ResolveErr: wrapResolveErr(s, secErrs[i])})
-				continue
-			}
-			key := addr.String()
-			if _, dup := seen[key]; dup {
-				continue
-			}
-			seen[key] = struct{}{}
-			v4 = append(v4, Leg{Server: s, Addr: addr})
-		}
-	}
-	return v4, v6Server, nil
-}
-
 // DualNATResult is the outcome of DetectNATDual / GatherDual: the IPv4 NAT
 // classification and mapping (V4), plus the IPv6 server-reflexive mapping,
 // RTT, and resolved server address (V6, V6RTT, V6Server) when an IPv6 STUN
@@ -1734,7 +1622,7 @@ func (c client) detectNATDual(ctx context.Context, pc PacketConn, v4 []Leg, v6Se
 // GatherDual pipelines per-leg DNS resolution and STUN Binding exchanges for
 // primary, secondaries, and optional IPv6 (wantV6) concurrently over pc,
 // short-circuiting as soon as IPv4 NAT consensus is reached (with v6Grace
-// bounding any remaining IPv6 wait). Unlike ResolveDual + DetectNATDual, a
+// bounding any remaining IPv6 wait). A
 // slow or hung DNS lookup on one leg never delays UDP probes on already-resolved
 // legs, and resolved secondaries are preserved even if primary fails DNS so
 // EffectiveMapped() secondary consensus works.

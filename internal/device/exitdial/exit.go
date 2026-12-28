@@ -1,6 +1,6 @@
 // Package exitdial shares the QUIC exit-node dialer, context-aware inner SSH
 // dialer, and room-node SSH connection pool across the desktop CLI (cmd/tunn),
-// the in-process SOCKS5 proxy (internal/socks), and the mobile/desktop TUN
+// the in-process SOCKS5 proxy (internal/tnet), and the mobile/desktop TUN
 // engine (internal/tun).
 package exitdial
 

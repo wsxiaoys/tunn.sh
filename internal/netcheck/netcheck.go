@@ -117,7 +117,7 @@ func Run(ctx context.Context, cfg Config) Result {
 	if relay == "" {
 		relay = DefaultRelay
 	}
-	relayHost, _ := splitRelay(relay)
+	relayHost, _ := link.SplitRelayHostPort(relay)
 
 	// The relay probe, captive-portal probe and STUN classification are
 	// independent, so run the HTTP probes concurrently with the (slower)
@@ -417,15 +417,6 @@ func regionFromHeader(h http.Header) string {
 
 // disabled reports whether a STUN server name turns STUN off.
 func disabled(s string) bool { return s == "" || s == "off" }
-
-// splitRelay splits a "host[:port]" relay into host and port without a lookup.
-func splitRelay(relay string) (host, port string) {
-	host, port = relay, ""
-	if h, p, err := net.SplitHostPort(relay); err == nil {
-		return h, p
-	}
-	return strings.TrimSuffix(strings.TrimPrefix(relay, "["), "]"), ""
-}
 
 // WriteJSON prints the result as one JSON object on w.
 func (r Result) WriteJSON(w io.Writer) error {

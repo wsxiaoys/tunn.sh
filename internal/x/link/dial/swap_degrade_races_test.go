@@ -967,43 +967,6 @@ func TestRoamPreemptsInFlightUpgradeSwap(t *testing.T) {
 func TestCancelUpgradeProbeInterruptsDowngradeProbes(t *testing.T) {
 	t.Parallel()
 
-	t.Run("peer_relay_downgrade_probe", func(t *testing.T) {
-		t.Parallel()
-		started := make(chan struct{})
-		r := &runner{
-			cfg: Config{
-				UpgradeWindow: 10 * time.Second,
-			},
-			transport: &stubRelayTransport{
-				RelayFn: func(ctx context.Context, _ link.RelayReq) (link.RelayResp, error) {
-					close(started)
-					<-ctx.Done()
-					return link.RelayResp{}, ctx.Err()
-				},
-			},
-			now: time.Now,
-		}
-		r.pathCtrl.setPathTier(pathDirect)
-
-		done := make(chan *winner, 1)
-		go func() {
-			done <- r.probeDowngradePeerRelayGuarded(context.Background(), 0, 0, false)
-		}()
-
-		<-started
-		// cancelUpgradeProbe must interrupt the in-flight probe without needing r.raceMu.
-		r.cancelUpgradeProbe()
-
-		select {
-		case w := <-done:
-			if w != nil {
-				t.Fatalf("probeDowngradePeerRelayGuarded returned winner %+v after cancel, want nil", w)
-			}
-		case <-time.After(1 * time.Second):
-			t.Fatal("probeDowngradePeerRelayGuarded did not abort promptly on cancelUpgradeProbe")
-		}
-	})
-
 	t.Run("relay_downgrade_probe", func(t *testing.T) {
 		t.Parallel()
 		started := make(chan struct{})

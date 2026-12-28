@@ -1,6 +1,6 @@
 // Package proxyutil provides shared loopback proxy safety, bypass IP
 // management, and RFC 1928 SOCKS5 address parsing helpers used by
-// internal/socks and internal/exit.
+// internal/tnet and internal/exit.
 package proxyutil
 
 import (
@@ -20,6 +20,25 @@ func NormalizeHost(host string) string {
 	return strings.ToLower(strings.TrimRight(h, "."))
 }
 
+// IsLoopbackHost reports whether host (a hostname or IP literal, optionally
+// bracketed or carrying trailing dots) refers to a loopback address:
+// "localhost", "*.localhost", or a non-zoned loopback IP (including
+// IPv4-mapped IPv6 such as "::ffff:127.0.0.1").
+func IsLoopbackHost(host string) bool {
+	h := NormalizeHost(host)
+	if h == "" {
+		return false
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(h)
+	if err != nil || ip.Zone() != "" {
+		return false
+	}
+	return ip.Unmap().IsLoopback()
+}
+
 // IsSelfTarget reports whether targetHost:targetPort targets a loopback proxy
 // bound at boundHost:boundPort. It matches localhost, *.localhost, loopback
 // IPs (including IPv4-mapped IPv6), and boundHost when targetPort equals
@@ -33,7 +52,7 @@ func IsSelfTarget(targetHost string, targetPort int, boundHost string, boundPort
 		return false
 	}
 	bh := NormalizeHost(boundHost)
-	if h == "localhost" || strings.HasSuffix(h, ".localhost") || (bh != "" && h == bh) {
+	if IsLoopbackHost(h) || (bh != "" && h == bh) {
 		return true
 	}
 	ip, err := netip.ParseAddr(h)

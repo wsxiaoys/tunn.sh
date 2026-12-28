@@ -19,6 +19,7 @@ import (
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/skill"
 	"tunn.sh/internal/sshconfig"
+	"tunn.sh/internal/x/link"
 )
 
 // validateConnectShell checks whether shell names a registered muxer that is
@@ -164,7 +165,7 @@ func runConnect(args []string, stderr io.Writer) int {
 	// exits before modifying ~/.ssh/config, skill, prefs, or installing the daemon.
 	initial, _ := prefs.Load(cfg.DataDir)
 	applySSH443Env(&initial)
-	host, port := splitRelayHostPort(cfg.Server)
+	host, port := link.SplitRelayHostPort(cfg.Server)
 	chosen, _, cancelled, err := appDeps.ChooseSetup(initial, setupContext{Relay: host, Port: port})
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh:", err)

@@ -13,7 +13,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,6 +28,7 @@ import (
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/skill"
 	"tunn.sh/internal/winconsole"
+	"tunn.sh/internal/x/link"
 )
 
 // syncSuccess is the cooldown after a successful refresh. Failures back off
@@ -107,7 +107,7 @@ func Run(ctx context.Context, cfg Config) error {
 	if len(sshCmd) == 0 {
 		sshCmd = []string{"ssh"}
 	}
-	host, _ := splitRelay(cfg.Relay)
+	host, _ := link.SplitRelayHostPort(cfg.Relay)
 	platform := runtime.GOOS + "/" + runtime.GOARCH
 
 	// Query the relay over the dial agent's warm ControlMaster.
@@ -236,14 +236,6 @@ func eligible(cache string) bool {
 	return selfupdate.Eligible(cache, execPath)
 }
 
-// splitRelay splits an ssh host ("tunn.sh") from an optional port.
-func splitRelay(s string) (host, port string) {
-	if h, p, err := net.SplitHostPort(s); err == nil {
-		return h, p
-	}
-	return s, ""
-}
-
 // syncBaseArgs matches the dial agent's ControlMaster options on Unix so the
 // sync ssh reuses the warm master: -T, a short connect timeout,
 // ControlMaster=auto on the same control path with ControlPersist=300,
@@ -292,7 +284,7 @@ func downloadBinary(ctx context.Context, sshCmd []string, relay, platform, dir, 
 	if downloadURL != "" {
 		dlCfg.URL = downloadURL
 	} else {
-		host, _ := splitRelay(relay)
+		host, _ := link.SplitRelayHostPort(relay)
 		cmd := append([]string(nil), sshCmd...)
 		cmd = append(cmd, syncBaseArgs(relay)...)
 		cmd = append(cmd, host, "download", platform)

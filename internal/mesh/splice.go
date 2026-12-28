@@ -501,27 +501,6 @@ func (m *Mesh) splice(ctx context.Context, l nodeLease, t *Target, kind string, 
 	return nil, "", errors.New("inter-edge splice failed")
 }
 
-// ServeSplice serves one splice stream the edge called peer opened on this
-// edge's inter-edge listener. This edge re-checks the grant
-// in its own store, which is the splice's authorization: the
-// node is held here, in the named room, serves the kind, and the caller is
-// Allowed on it. Lookup revalidates the room's revision, so a
-// change the events have not delivered yet is still seen. Then it opens the
-// node stream, answers ok and relays; the node's counters accrue here. A
-// caller that pipelined its request behind the open (OpenWithPayload) already
-// has those bytes in st; ReadOpen leaves them, and relay forwards them to the
-// node ahead of anything the caller sends later.
-func (m *Mesh) ServeSplice(st *yamux.Stream, peer string) {
-	_ = st.SetDeadline(time.Now().Add(interedge.OpenTimeout))
-	open, err := interedge.ReadOpen(st)
-	if err != nil {
-		slog.Warn("inter-edge splice read failed", "peer", peer, "err", err)
-		abort(st)
-		return
-	}
-	m.ServeSpliceOpen(st, peer, open)
-}
-
 // ServeSpliceOpen serves a splice stream whose Open header has already been
 // read by the caller (e.g., an inter-edge listener demultiplexing node splices
 // from expose HTTP forwarding).

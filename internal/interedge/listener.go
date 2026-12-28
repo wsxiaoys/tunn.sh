@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/hashicorp/yamux"
+
+	"tunn.sh/internal/netwin/yamuxcfg"
 )
 
 // Listener accepts other edges' connections on the inter-edge address:
@@ -169,7 +171,7 @@ func (l *Listener) serveConn(c net.Conn) {
 		return
 	}
 	_ = c.SetDeadline(time.Time{})
-	sess, err := yamux.Server(bufConn{Conn: c, r: r}, yamuxConfig())
+	sess, err := yamux.Server(bufConn{Conn: c, r: r}, yamuxcfg.Config())
 	if err != nil {
 		l.mu.Lock()
 		delete(l.handshaking, c)

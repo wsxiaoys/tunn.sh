@@ -1,43 +1,11 @@
 package tui
 
 import (
-	"fmt"
 	"math"
 	"strings"
-	"time"
 
 	"charm.land/lipgloss/v2"
 )
-
-// formatBytes renders a cumulative byte count.
-func formatBytes(n int64) string {
-	f := float64(n)
-	switch {
-	case f >= 1e9:
-		return fmt.Sprintf("%.2f GB", f/1e9)
-	case f >= 1e6:
-		return fmt.Sprintf("%.2f MB", f/1e6)
-	case f >= 1e3:
-		return fmt.Sprintf("%.1f KB", f/1e3)
-	default:
-		return fmt.Sprintf("%d B", n)
-	}
-}
-
-// formatDuration renders an uptime like 42s / 3m12s / 1h04m / 2d03h.
-func formatDuration(d time.Duration) string {
-	s := int(d.Seconds())
-	switch {
-	case s >= 86400:
-		return fmt.Sprintf("%dd%02dh", s/86400, (s%86400)/3600)
-	case s >= 3600:
-		return fmt.Sprintf("%dh%02dm", s/3600, (s%3600)/60)
-	case s >= 60:
-		return fmt.Sprintf("%dm%02ds", s/60, s%60)
-	default:
-		return fmt.Sprintf("%ds", s)
-	}
-}
 
 // padRight pads by display width (ANSI-aware).
 func padRight(s string, w int) string {

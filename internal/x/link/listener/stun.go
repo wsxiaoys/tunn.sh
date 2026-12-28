@@ -92,36 +92,6 @@ func (s *stunState) natClass() string {
 	return s.nat
 }
 
-func (s *stunState) setNAT(class string) bool {
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	if s.nat == class {
-		return false
-	}
-	s.nat = class
-	return true
-}
-
-func (s *stunState) setSrflx(c *link.Candidate) bool {
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	if sameCandidate(s.srflx, c) {
-		return false
-	}
-	s.srflx = c
-	return true
-}
-
-func (s *stunState) setSrflx6(c *link.Candidate) bool {
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	if sameCandidate(s.srflx6, c) {
-		return false
-	}
-	s.srflx6 = c
-	return true
-}
-
 func (s *stunState) currentGen() uint64 {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()

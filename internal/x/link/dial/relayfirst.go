@@ -170,7 +170,7 @@ func (r *runner) escalateRelayFirst(
 	dt *directTracker,
 	wanUsable bool,
 	wanPunch []link.Candidate,
-	launched *launchedSet,
+	launched *link.LaunchedSet,
 	peerRelay bool,
 	prCtx context.Context,
 	prCancel context.CancelFunc,
@@ -186,7 +186,7 @@ func (r *runner) escalateRelayFirst(
 		if !wanUsable {
 			return
 		}
-		fresh := launched.filter(orderCandidates(wanPunch))
+		fresh := launched.Filter(orderCandidates(wanPunch))
 		r.spray(dt.ctx, wanPunch, token, r.wanWindow())
 		if len(fresh) == 0 || !dt.tryAdd() {
 			return

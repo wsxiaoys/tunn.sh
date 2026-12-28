@@ -11,6 +11,8 @@ import (
 
 	"github.com/hashicorp/yamux"
 
+	"tunn.sh/internal/netwin/yamuxcfg"
+
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link/listener"
 )
@@ -44,11 +46,11 @@ func TestSignalOpenerDisconnectedAndNil(t *testing.T) {
 func startFakeHandshake(t *testing.T, opener *SignalOpener, welcomeSignalStream bool) (*yamux.Session, <-chan error) {
 	t.Helper()
 	clientConn, serverConn := net.Pipe()
-	clientSess, err := yamux.Client(clientConn, yamuxConfig())
+	clientSess, err := yamux.Client(clientConn, yamuxcfg.Config())
 	if err != nil {
 		t.Fatal(err)
 	}
-	serverSess, err := yamux.Server(serverConn, yamuxConfig())
+	serverSess, err := yamux.Server(serverConn, yamuxcfg.Config())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -304,11 +306,11 @@ func TestSignalOpenerClearOldDoesNotClobberNew(t *testing.T) {
 	t.Parallel()
 	newPair := func() (*yamux.Session, *yamux.Session) {
 		a, b := net.Pipe()
-		cs, err := yamux.Client(a, yamuxConfig())
+		cs, err := yamux.Client(a, yamuxcfg.Config())
 		if err != nil {
 			t.Fatal(err)
 		}
-		ss, err := yamux.Server(b, yamuxConfig())
+		ss, err := yamux.Server(b, yamuxcfg.Config())
 		if err != nil {
 			t.Fatal(err)
 		}

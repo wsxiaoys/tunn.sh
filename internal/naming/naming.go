@@ -4,7 +4,7 @@
 // It is a LEAF package on purpose. The rules are needed on both sides of the
 // wire: the edge derives and validates member names (internal/store,
 // internal/mesh, internal/tui), and the CLIENT turns a `<name>.tunn` host into
-// a node name (internal/socks, internal/webproxy). Importing internal/store
+// a node name (internal/tnet, internal/webproxy). Importing internal/store
 // for one regexp would drag Redis and the whole server-side store into
 // cmd/tunn and cmd/libtunn, which deps_test.go forbids — so the rules live
 // here, where either side can reach them without the other's dependencies.

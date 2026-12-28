@@ -30,7 +30,7 @@ import (
 func TestDegradedIPTracker(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	tracker := NewDegradedIPTracker(3 * time.Minute)
-	tracker.now = func() time.Time { return now }
+	tracker.SetNow(func() time.Time { return now })
 
 	// Nil receiver is safe.
 	var nilTracker *DegradedIPTracker

@@ -4,13 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"strings"
 	"sync"
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/device"
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
@@ -27,47 +27,10 @@ var _ link.RelayStreamTransport = (*RelayClient)(nil)
 // failure after offers have been delivered retires/drops the dead connection
 // and returns the error without re-issuing the request.
 func (c *RelayClient) RelayStream(ctx context.Context, req link.RelayReq, onOffer func(link.RelayOffer) bool) (link.RelayResp, error) {
-	run := func(rc *relayConn) (term link.RelayResp, emitted bool, err error) {
-		var (
-			appErr  error
-			stopped bool
-		)
-		streamErr := c.signalOpStream(rc, ctx, link.RelaySignalTimeout, proto.SignalOpRelay, c.cfg.Target, req, func(resp proto.SignalResp) bool {
-			if !resp.OK {
-				appErr = link.NewSignalError(resp.Code, resp.Error)
-				return false
-			}
-			var frame link.RelayResp
-			if err := json.Unmarshal(resp.Payload, &frame); err != nil {
-				appErr = fmt.Errorf("relay: %w", err)
-				return false
-			}
-			if len(frame.Relays) > 0 {
-				emitted = true
-				if onOffer != nil {
-					for _, off := range frame.Relays {
-						if !onOffer(off) {
-							stopped = true
-							return false
-						}
-					}
-				}
-			}
-			if !resp.More {
-				term = frame
-			}
-			return true
-		})
-		if appErr != nil {
-			return link.RelayResp{}, emitted, appErr
-		}
-		if streamErr != nil {
-			return link.RelayResp{}, emitted, streamErr
-		}
-		if stopped {
-			return link.RelayResp{OK: true}, emitted, nil
-		}
-		return term, emitted, nil
+	run := func(rc *relayConn) (link.RelayResp, bool, error) {
+		return device.RelayStream(func(onFrame func(proto.SignalResp) bool) error {
+			return c.signalOpStream(rc, ctx, link.RelaySignalTimeout, proto.SignalOpRelay, c.cfg.Target, req, onFrame)
+		}, onOffer)
 	}
 
 	rc, err := c.connect(ctx)
@@ -98,19 +61,7 @@ func (c *RelayClient) RelayStream(ctx context.Context, req link.RelayReq, onOffe
 // the multiplexed `signal` stream, aggregating all streamed offers until the
 // terminal response.
 func (c *RelayClient) Relay(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
-	var offers []link.RelayOffer
-	term, err := c.RelayStream(ctx, req, func(off link.RelayOffer) bool {
-		offers = append(offers, off)
-		return true
-	})
-	if err != nil {
-		return link.RelayResp{}, err
-	}
-	if len(offers) > 0 {
-		term.OK = true
-		term.Relays = offers
-	}
-	return term, nil
+	return device.AggregateRelayOffers(ctx, req, c.RelayStream)
 }
 
 // DialRelay opens the relay fallback stream: a direct-tcpip channel to the

@@ -21,10 +21,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/hashicorp/yamux"
-
-	"tunn.sh/internal/netwin"
 )
 
 // Version is the inter-edge protocol version both ends must speak. An edge
@@ -86,19 +82,6 @@ type bufConn struct {
 }
 
 func (c bufConn) Read(p []byte) (int, error) { return c.r.Read(p) }
-
-// yamuxConfig is the inter-edge session's yamux configuration: the defaults
-// plus the shared stream window and keepalive (see netwin). The keepalive
-// detects a dead peer, as Mesh.Serve does on a node tunnel, so the pooled
-// session is discarded and redialed.
-func yamuxConfig() *yamux.Config {
-	cfg := yamux.DefaultConfig()
-	cfg.LogOutput = io.Discard
-	cfg.EnableKeepAlive = true
-	cfg.KeepAliveInterval = netwin.SessionKeepAlive
-	cfg.MaxStreamWindowSize = netwin.SessionStreamWindow
-	return cfg
-}
 
 // CheckAddr validates an inter-edge address: HOST:PORT, bound and
 // advertised verbatim. The listener has no app-layer authentication

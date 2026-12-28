@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +19,7 @@ import (
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/skill"
 	"tunn.sh/internal/sshconfig"
+	"tunn.sh/internal/x/link"
 )
 
 // setupContext carries caller context (relay host/port, room name) used by the
@@ -47,7 +47,7 @@ func runInstall(args []string, stderr io.Writer) int {
 		return exitUsage
 	}
 
-	host, port := splitRelayHostPort(*relay)
+	host, port := link.SplitRelayHostPort(*relay)
 	dataDir := env.DataDir()
 	initial, _ := prefs.Load(dataDir)
 	applySSH443Env(&initial)
@@ -180,15 +180,8 @@ func applySSH443Env(p *prefs.Prefs) {
 	}
 }
 
-func splitRelayHostPort(relay string) (host, port string) {
-	if h, p, err := net.SplitHostPort(relay); err == nil {
-		return h, p
-	}
-	return relay, ""
-}
-
 func fetchRoomID(ctx context.Context, sshCmd []string, relay string) (string, error) {
-	host, _ := splitRelayHostPort(relay)
+	host, _ := link.SplitRelayHostPort(relay)
 	args := append(cli.ControlMasterArgsFor(appDeps.GOOS, relay), host, "sync", runtime.GOOS+"/"+runtime.GOARCH)
 
 	cmd := exec.CommandContext(ctx, sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)

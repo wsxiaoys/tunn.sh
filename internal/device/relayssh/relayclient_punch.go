@@ -2,10 +2,10 @@ package relayssh
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"sync"
 
+	"tunn.sh/internal/device"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
 )
@@ -128,14 +128,7 @@ func (p *clientPunch) Exchange(req link.PunchReq) (link.PunchResp, error) {
 		if err != nil {
 			return link.PunchResp{}, err
 		}
-		if !resp.OK {
-			return link.PunchResp{}, link.NewSignalError(resp.Code, resp.Error)
-		}
-		var out link.PunchResp
-		if err := json.Unmarshal(resp.Payload, &out); err != nil {
-			return out, err
-		}
-		return out, nil
+		return device.DecodePunchResp(resp)
 	})
 }
 

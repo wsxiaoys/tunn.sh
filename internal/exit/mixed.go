@@ -80,15 +80,9 @@ type MixedConfig struct {
 	// DisableUDP disables binding a loopback UDP socket and rejects SOCKS5
 	// UDP ASSOCIATE with CommandNotSupported (0x07).
 	DisableUDP bool
-	// Username and Password, when non-empty, require RFC 1929 SOCKS5
-	// username/password auth and HTTP Basic Proxy-Authorization on every
-	// loopback request.
-	Username string
-	Password string
-	// AcceptAnyAuth, when true and Username/Password are both empty, lets
-	// SOCKS5 clients that only offer method 0x02 (username/password) connect
-	// with any credentials in addition to method 0x00 (no auth). Ignored when
-	// Username or Password is set.
+	// AcceptAnyAuth, when true, lets SOCKS5 clients that only offer method
+	// 0x02 (username/password) connect with any credentials in addition to
+	// method 0x00 (no auth).
 	AcceptAnyAuth bool
 	// DialTunn optionally routes *.tunn:<port> TCP targets (SOCKS5 CONNECT,
 	// HTTP CONNECT, plain HTTP, and WebSocket upgrades). When nil, *.tunn
@@ -142,8 +136,8 @@ type MixedConfig struct {
 
 // MixedServer is a loopback-only unified local proxy accepting HTTP/1.1
 // (CONNECT, plain HTTP keep-alive, WebSocket upgrades), SOCKS5 TCP (no-auth or
-// RFC 1929 auth, socks5h domain semantics), and optional SOCKS5 UDP ASSOCIATE
-// on a single loopback host:port.
+// AcceptAnyAuth RFC 1929 framing, socks5h domain semantics), and optional
+// SOCKS5 UDP ASSOCIATE on a single loopback host:port.
 type MixedServer struct {
 	cfg            MixedConfig
 	addr           string
@@ -236,10 +230,6 @@ func NewMixedServer(cfg MixedConfig) (*MixedServer, error) {
 		Proxy:              nil,
 	}
 	return s, nil
-}
-
-func (s *MixedServer) requiresAuth() bool {
-	return s.cfg.Username != "" || s.cfg.Password != ""
 }
 
 // SetExitRoute updates the exit routing policy used when an exit node is
