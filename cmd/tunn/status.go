@@ -28,12 +28,13 @@ type roomRoles struct {
 // `device_enabled`, `room_roles`) and the caller-side `device` section.
 type statusReport struct {
 	node.DaemonStatus
-	PanelPort     int          `json:"panel_port,omitempty"`
-	NodeEnabled   bool         `json:"node_enabled"`
-	DeviceEnabled bool         `json:"device_enabled"`
-	RoomRoles     *roomRoles   `json:"room_roles,omitempty"`
-	NotesPath     string       `json:"notes_path,omitempty"`
-	Device        deviceStatus `json:"device"`
+	PanelPort     int            `json:"panel_port,omitempty"`
+	NodeEnabled   bool           `json:"node_enabled"`
+	DeviceEnabled bool           `json:"device_enabled"`
+	RoomRoles     *roomRoles     `json:"room_roles,omitempty"`
+	NotesPath     string         `json:"notes_path,omitempty"`
+	Device        deviceStatus   `json:"device"`
+	Expose        []exposeStatus `json:"expose,omitempty"`
 }
 
 func buildStatusReport(dev deviceStatus) statusReport {
@@ -46,6 +47,19 @@ func buildStatusReport(dev deviceStatus) statusReport {
 	if st.Relay == "" {
 		st.Relay = p.EffectiveRelay()
 	}
+	var exp []exposeStatus
+	if len(p.Expose) > 0 {
+		exp = make([]exposeStatus, 0, len(p.Expose))
+		for _, r := range p.Expose {
+			exp = append(exp, exposeStatus{
+				Name:         r.Name,
+				Target:       r.Target,
+				State:        exposeStateStopped,
+				PreserveHost: r.PreserveHost,
+				HasAuth:      r.Auth != "",
+			})
+		}
+	}
 	return statusReport{
 		DaemonStatus:  st,
 		PanelPort:     p.EffectivePanelPort(),
@@ -53,6 +67,7 @@ func buildStatusReport(dev deviceStatus) statusReport {
 		DeviceEnabled: p.Device.Enabled || dev.Running,
 		NotesPath:     notesPath,
 		Device:        dev,
+		Expose:        exp,
 	}
 }
 
@@ -94,8 +109,9 @@ func statusCmd(args []string, stdout, stderr io.Writer) int {
 			} else {
 				writeStatus(stdout, rep.DaemonStatus)
 				writeDeviceStatus(stdout, rep.Device)
+				writeExposeStatus(stdout, rep.Expose)
 			}
-			if !rep.Running && !rep.Device.Running {
+			if !rep.Running && !rep.Device.Running && !hasLiveExpose(rep.Expose) {
 				return exitErr
 			}
 			return 0
@@ -111,8 +127,9 @@ func statusCmd(args []string, stdout, stderr io.Writer) int {
 	} else {
 		writeStatus(stdout, rep.DaemonStatus)
 		writeDeviceStatus(stdout, rep.Device)
+		writeExposeStatus(stdout, rep.Expose)
 	}
-	if !rep.Running && !rep.Device.Running {
+	if !rep.Running && !rep.Device.Running && !hasLiveExpose(rep.Expose) {
 		return exitErr
 	}
 	return 0
@@ -264,5 +281,35 @@ func statusConfig() node.Config {
 		StateDir: env.StateDir(),
 		DataDir:  env.DataDir(),
 		Log:      os.Stderr,
+	}
+}
+
+func hasLiveExpose(rules []exposeStatus) bool {
+	for _, r := range rules {
+		if r.State != "" && r.State != exposeStateStopped {
+			return true
+		}
+	}
+	return false
+}
+
+func writeExposeStatus(w io.Writer, rules []exposeStatus) {
+	if len(rules) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "tunn expose: %d route(s)\n", len(rules))
+	for _, r := range rules {
+		name := r.Name
+		if name == "" {
+			name = "default"
+		}
+		detail := r.State
+		if r.URL != "" {
+			detail = r.URL + " (" + r.State + ")"
+		}
+		if r.LastError != "" {
+			detail += " — " + r.LastError
+		}
+		fmt.Fprintf(w, "  %-10s %s -> %s\n", name+":", r.Target, detail)
 	}
 }

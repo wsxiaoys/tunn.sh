@@ -34,6 +34,7 @@ func disconnectCmd(args []string, stderr io.Writer) int {
 
 	dc := newDaemonClient(daemonSockPath())
 	deviceActive := p.Device.Enabled
+	exposeActive := len(p.Expose) > 0
 	daemonLive := false
 	if raw, ok := dc.fetchStatus(); ok {
 		daemonLive = true
@@ -41,6 +42,9 @@ func disconnectCmd(args []string, stderr io.Writer) int {
 		if json.Unmarshal(raw, &rep) == nil {
 			if rep.Device.Running || rep.DeviceEnabled {
 				deviceActive = true
+			}
+			if len(rep.Expose) > 0 {
+				exposeActive = true
 			}
 		}
 		if err := dc.nodeStop(context.Background()); err != nil {
@@ -61,11 +65,20 @@ func disconnectCmd(args []string, stderr io.Writer) int {
 		}
 	}
 
-	if deviceActive {
+	if deviceActive || exposeActive {
+		var msg string
+		switch {
+		case deviceActive && exposeActive:
+			msg = "daemon kept running for device and expose; run `tunn down` and `tunn expose rm --all` to stop them too"
+		case deviceActive:
+			msg = "daemon kept running for device; run `tunn down` to stop device too"
+		default:
+			msg = "daemon kept running for expose; run `tunn expose rm --all` to stop expose too"
+		}
 		if daemonLive || hadNodePref {
-			fmt.Fprintln(stderr, "tunn.sh: node stopped (daemon kept running for device; run `tunn down` to stop device too)")
+			fmt.Fprintf(stderr, "tunn.sh: node stopped (%s)\n", msg)
 		} else {
-			fmt.Fprintln(stderr, "tunn.sh: node already stopped (daemon running for device)")
+			fmt.Fprintf(stderr, "tunn.sh: node already stopped (%s)\n", msg)
 		}
 		return 0
 	}

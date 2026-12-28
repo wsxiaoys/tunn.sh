@@ -251,6 +251,7 @@ func runDown(args []string, stderr io.Writer) int {
 	var restored, skipped []string
 	daemonLive := false
 	nodeActive := p.Node.Enabled
+	exposeActive := len(p.Expose) > 0
 
 	if raw, ok := dc.fetchStatus(); ok {
 		daemonLive = true
@@ -258,6 +259,9 @@ func runDown(args []string, stderr io.Writer) int {
 		if json.Unmarshal(raw, &rep) == nil {
 			if rep.Running || rep.NodeEnabled {
 				nodeActive = true
+			}
+			if len(rep.Expose) > 0 {
+				exposeActive = true
 			}
 		}
 		stopResp, err := dc.deviceStop(context.Background())
@@ -297,8 +301,15 @@ func runDown(args []string, stderr io.Writer) int {
 		}
 	}
 
-	if nodeActive {
-		fmt.Fprintln(stderr, "tunn.sh: device stopped (daemon kept running for node; run `tunn disconnect` to stop node too)")
+	if nodeActive || exposeActive {
+		switch {
+		case nodeActive && exposeActive:
+			fmt.Fprintln(stderr, "tunn.sh: device stopped (daemon kept running for node and expose; run `tunn disconnect` and `tunn expose rm --all` to stop them too)")
+		case nodeActive:
+			fmt.Fprintln(stderr, "tunn.sh: device stopped (daemon kept running for node; run `tunn disconnect` to stop node too)")
+		default:
+			fmt.Fprintln(stderr, "tunn.sh: device stopped (daemon kept running for expose; run `tunn expose rm --all` to stop expose too)")
+		}
 		return 0
 	}
 

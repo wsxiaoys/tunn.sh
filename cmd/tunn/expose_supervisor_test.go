@@ -1,0 +1,766 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"tunn.sh/internal/netmon"
+	"tunn.sh/internal/prefs"
+)
+
+type fakeExposeProc struct {
+	stdoutR *io.PipeReader
+	stdoutW *io.PipeWriter
+	stderrR *io.PipeReader
+	stderrW *io.PipeWriter
+	waitCh  chan error
+	done    chan struct{}
+	once    sync.Once
+}
+
+func newFakeExposeProc() *fakeExposeProc {
+	outR, outW := io.Pipe()
+	errR, errW := io.Pipe()
+	return &fakeExposeProc{
+		stdoutR: outR,
+		stdoutW: outW,
+		stderrR: errR,
+		stderrW: errW,
+		waitCh:  make(chan error, 1),
+		done:    make(chan struct{}),
+	}
+}
+
+func (p *fakeExposeProc) Stdout() io.Reader { return p.stdoutR }
+func (p *fakeExposeProc) Stderr() io.Reader { return p.stderrR }
+
+func (p *fakeExposeProc) Wait() error {
+	err := <-p.waitCh
+	return err
+}
+
+func (p *fakeExposeProc) writeStdout(s string) {
+	_, _ = io.WriteString(p.stdoutW, s)
+}
+
+func (p *fakeExposeProc) writeStderr(s string) {
+	_, _ = io.WriteString(p.stderrW, s)
+}
+
+func (p *fakeExposeProc) finish(err error) {
+	p.once.Do(func() {
+		_ = p.stdoutW.Close()
+		_ = p.stderrW.Close()
+		p.waitCh <- err
+		close(p.done)
+	})
+}
+
+func TestBuildExposeSSHSpecAndRedaction(t *testing.T) {
+	t.Parallel()
+
+	rule := prefs.ExposeRule{
+		Name:         "api",
+		Target:       "127.0.0.1:8080",
+		PreserveHost: true,
+		Auth:         "alice:super-secret-pass",
+	}
+
+	// Direct :22 spec with custom TUNN_SSH prefix and custom port.
+	spec := buildExposeSSHSpec(
+		rule,
+		"relay.example.com:2222",
+		[]string{"ssh", "-i", "/tmp/id_ed25519"},
+		false,
+		nil,
+		nil,
+	)
+	if spec.SSHBin != "ssh" {
+		t.Fatalf("SSHBin = %q, want ssh", spec.SSHBin)
+	}
+	joined := strings.Join(spec.Args, " ")
+	for _, want := range []string{
+		"-i /tmp/id_ed25519",
+		"-T",
+		"-o ExitOnForwardFailure=yes",
+		"-o BatchMode=yes",
+		"-o ServerAliveInterval=15",
+		"-o ServerAliveCountMax=3",
+		"-o ProxyCommand=none",
+		"-p 2222",
+		"-R api:80:127.0.0.1:8080",
+		"expose@relay.example.com",
+		"-- --preserve-host --auth alice:super-secret-pass",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("direct spec missing %q in:\n%s", want, joined)
+		}
+	}
+
+	// Password redaction in args and free text.
+	redactedArgs := strings.Join(redactExposeArgs(spec.Args), " ")
+	if strings.Contains(redactedArgs, "super-secret-pass") {
+		t.Fatalf("redactExposeArgs leaked password: %s", redactedArgs)
+	}
+	if !strings.Contains(redactedArgs, "--auth alice:<redacted>") {
+		t.Fatalf("redactExposeArgs = %s, want alice:<redacted>", redactedArgs)
+	}
+	redactedLine := redactExposeText("cmd --auth alice:super-secret-pass err=super-secret-pass", rule.Auth)
+	if strings.Contains(redactedLine, "super-secret-pass") {
+		t.Fatalf("redactExposeText leaked password: %s", redactedLine)
+	}
+
+	// Default unnamed rule with :443 fallback ProxyCommand.
+	defSpec := buildExposeSSHSpec(
+		prefs.ExposeRule{Name: "", Target: "127.0.0.1:3000"},
+		"tunn.sh",
+		[]string{"ssh", "-i", "/tmp/key"},
+		true,
+		func(string) (string, bool) { return "wss://tunn.sh:443", true },
+		func() (string, error) { return "/usr/local/bin/tunn", nil },
+	)
+	defJoined := strings.Join(defSpec.Args, " ")
+	if !strings.Contains(defJoined, "-R 80:127.0.0.1:3000") {
+		t.Errorf("default rule forward missing in %s", defJoined)
+	}
+	if !strings.Contains(defJoined, "ProxyCommand=/usr/local/bin/tunn _ssh443") || !strings.Contains(defJoined, "wss://tunn.sh:443") {
+		t.Errorf(":443 ProxyCommand missing in %s", defJoined)
+	}
+	if strings.Contains(defJoined, " -- ") {
+		t.Errorf("default rule without flags should not include remote '--' args: %s", defJoined)
+	}
+
+	// Auth with space is POSIX-quoted and still redacted properly.
+	spaceRule := prefs.ExposeRule{Target: "127.0.0.1:3000", Auth: "alice:pass word"}
+	spaceSpec := buildExposeSSHSpec(spaceRule, "tunn.sh", nil, false, nil, nil)
+	if !strings.Contains(strings.Join(spaceSpec.Args, " "), "'alice:pass word'") {
+		t.Fatalf("expected quoted auth arg, got %v", spaceSpec.Args)
+	}
+	if strings.Contains(strings.Join(redactExposeArgs(spaceSpec.Args), " "), "pass word") {
+		t.Fatalf("redactExposeArgs leaked quoted auth password")
+	}
+}
+
+func TestExposeSupervisorLifecycleAndRedaction(t *testing.T) {
+	t.Parallel()
+
+	var logBuf syncBuffer
+	var starts atomic.Int32
+	procReady := make(chan *fakeExposeProc, 4)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sup := newExposeSupervisor(ctx, exposeSupervisorConfig{
+		Relay:          func() string { return "tunn.sh" },
+		DataDir:        func() string { return "" },
+		SSH:            func() []string { return []string{"ssh"} },
+		Log:            &logBuf,
+		SSH443Policy:   func(string) string { return "off" },
+		Netmon:         func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
+		InitialBackoff: 15 * time.Millisecond,
+		MaxBackoff:     60 * time.Millisecond,
+		HealthyReset:   50 * time.Millisecond,
+		StopWait:       2 * time.Second,
+		Start: func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
+			starts.Add(1)
+			p := newFakeExposeProc()
+			go func() {
+				<-ctx.Done()
+				p.finish(ctx.Err())
+			}()
+			procReady <- p
+			return p, nil
+		},
+	})
+	defer sup.StopAll()
+
+	sup.Upsert(prefs.ExposeRule{
+		Name:   "web",
+		Target: "127.0.0.1:3000",
+		Auth:   "dev:top-secret-password",
+	})
+
+	p1 := <-procReady
+	p1.writeStdout("tunn.sh expose active:\n  https://web-amber-otter.expose.example.com\nPress Ctrl-C to stop.\n")
+
+	st, ok := sup.WaitInitial(context.Background(), "web", 2*time.Second)
+	if !ok {
+		t.Fatal("WaitInitial returned ok=false")
+	}
+	if st.State != exposeStateConnected {
+		t.Fatalf("state = %q, want %q", st.State, exposeStateConnected)
+	}
+	if st.URL != "https://web-amber-otter.expose.example.com" {
+		t.Fatalf("url = %q, want https://web-amber-otter.expose.example.com", st.URL)
+	}
+	if !st.HasAuth || st.Since == nil {
+		t.Fatalf("expected HasAuth=true and non-nil Since, got %+v", st)
+	}
+
+	// Emit stderr with password to verify redaction in logs and errors.
+	p1.writeStderr("debug: auth failed for dev:top-secret-password\n")
+	p1.finish(errors.New("exit status 255"))
+
+	// Supervisor should reconnect automatically.
+	p2 := <-procReady
+	p2.writeStdout("  https://web-amber-otter.expose.example.com\n")
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, _ := sup.Get("web")
+		if cur.State == exposeStateConnected && cur.Restarts >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cur, _ := sup.Get("web")
+	if cur.State != exposeStateConnected || cur.Restarts < 1 {
+		t.Fatalf("after reconnect: %+v, want connected with restarts >= 1", cur)
+	}
+
+	// Clean remove cancels child process cleanly.
+	if !sup.Remove("web") {
+		t.Fatal("Remove(web) = false, want true")
+	}
+	select {
+	case <-p2.done:
+	case <-time.After(time.Second):
+		t.Fatal("child process did not exit on Remove")
+	}
+	if sup.Count() != 0 {
+		t.Fatalf("Count() = %d after Remove, want 0", sup.Count())
+	}
+
+	if strings.Contains(logBuf.String(), "top-secret-password") {
+		t.Fatalf("supervisor logs leaked plaintext password:\n%s", logBuf.String())
+	}
+}
+
+func TestExposeSupervisor443FallbackAndErrorClassification(t *testing.T) {
+	t.Parallel()
+
+	t.Run("auto 443 fallback on direct :22 failure", func(t *testing.T) {
+		t.Parallel()
+		var specs []exposeRunSpec
+		var mu sync.Mutex
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		sup := newExposeSupervisor(ctx, exposeSupervisorConfig{
+			Relay:          func() string { return "tunn.sh" },
+			DataDir:        func() string { return "" },
+			SSH:            func() []string { return []string{"ssh"} },
+			SSH443Policy:   func(string) string { return "auto" },
+			SSH443URL:      func(string) (string, bool) { return "wss://tunn.sh:443", true },
+			Netmon:         func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
+			InitialBackoff: 5 * time.Second, // long backoff proves :443 retry is immediate
+			Start: func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
+				mu.Lock()
+				specs = append(specs, spec)
+				attempt := len(specs)
+				mu.Unlock()
+
+				p := newFakeExposeProc()
+				go func() {
+					if attempt == 1 {
+						p.writeStderr("ssh: connect to host tunn.sh port 22: Connection refused\n")
+						p.finish(errors.New("exit status 255"))
+						return
+					}
+					p.writeStdout("  https://amber-otter.expose.example.com\n")
+					<-ctx.Done()
+					p.finish(ctx.Err())
+				}()
+				return p, nil
+			},
+		})
+		defer sup.StopAll()
+
+		sup.Upsert(prefs.ExposeRule{Target: "127.0.0.1:3000"})
+		st, ok := sup.WaitInitial(context.Background(), "", 2*time.Second)
+		if !ok || st.State != exposeStateConnected || st.URL != "https://amber-otter.expose.example.com" {
+			t.Fatalf("WaitInitial = (%+v, %v), want connected over :443", st, ok)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(specs) < 2 || specs[0].Fallback || !specs[1].Fallback {
+			t.Fatalf("expected attempt 1 direct (false) then attempt 2 fallback (true), got %d specs", len(specs))
+		}
+	})
+
+	t.Run("non-retryable server error surfaces immediately without 443 fallback", func(t *testing.T) {
+		t.Parallel()
+		var attempts atomic.Int32
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		sup := newExposeSupervisor(ctx, exposeSupervisorConfig{
+			Relay:          func() string { return "tunn.sh" },
+			DataDir:        func() string { return "" },
+			SSH443Policy:   func(string) string { return "auto" },
+			SSH443URL:      func(string) (string, bool) { return "wss://tunn.sh:443", true },
+			Netmon:         func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
+			InitialBackoff: 5 * time.Second,
+			Start: func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
+				attempts.Add(1)
+				p := newFakeExposeProc()
+				go func() {
+					p.writeStderr("tunn.sh: permission denied (restricted nodes cannot expose public routes)\n")
+					p.finish(errors.New("exit status 1"))
+				}()
+				return p, nil
+			},
+		})
+		defer sup.StopAll()
+
+		sup.Upsert(prefs.ExposeRule{Name: "app", Target: "127.0.0.1:3000"})
+		st, ok := sup.WaitInitial(context.Background(), "app", 2*time.Second)
+		if !ok || st.State != exposeStateError {
+			t.Fatalf("WaitInitial = (%+v, %v), want state=error", st, ok)
+		}
+		if !strings.Contains(st.LastError, "restricted") {
+			t.Fatalf("LastError = %q, want restricted message", st.LastError)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("attempts = %d, want 1 (must not trigger :443 fallback on server refusal)", attempts.Load())
+		}
+	})
+}
+
+func TestExposeSupervisorNetmonFastReconnect(t *testing.T) {
+	t.Parallel()
+
+	netCh := make(chan netmon.Change, 4)
+	procCh := make(chan *fakeExposeProc, 8)
+	var attempt atomic.Int32
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sup := newExposeSupervisor(ctx, exposeSupervisorConfig{
+		Relay:          func() string { return "tunn.sh" },
+		DataDir:        func() string { return "" },
+		SSH443Policy:   func(string) string { return "off" },
+		InitialBackoff: 10 * time.Second, // huge backoff to prove netmon wakes immediately
+		MaxBackoff:     30 * time.Second,
+		Netmon: func(context.Context) (<-chan netmon.Change, func()) {
+			return netCh, func() {}
+		},
+		Start: func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
+			n := attempt.Add(1)
+			p := newFakeExposeProc()
+			go func() {
+				if n == 1 {
+					// Attempt 1 fails -> worker enters 10s backoff sleep.
+					p.writeStderr("network unreachable\n")
+					p.finish(errors.New("exit status 255"))
+					return
+				}
+				// Attempt 2 and 3 connect and stay open until cancelled.
+				p.writeStdout(fmt.Sprintf("  https://r%d.expose.example.com\n", n))
+				<-ctx.Done()
+				p.finish(ctx.Err())
+			}()
+			procCh <- p
+			return p, nil
+		},
+	})
+	defer sup.StopAll()
+
+	sup.Upsert(prefs.ExposeRule{Target: "127.0.0.1:3000"})
+	<-procCh // attempt 1 fails
+
+	// Wait until worker enters reconnecting state.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if st, ok := sup.Get(""); ok && st.State == exposeStateReconnecting {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// 1. netmon wake during 10s backoff triggers immediate attempt 2.
+	netCh <- netmon.Change{Reason: netmon.ReasonIface}
+	var p2 *fakeExposeProc
+	select {
+	case p2 = <-procCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("netmon did not wake worker from backoff sleep")
+	}
+
+	// Wait for attempt 2 to report connected.
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if st, ok := sup.Get(""); ok && st.State == exposeStateConnected && st.URL == "https://r2.expose.example.com" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// 2. netmon sleep-wake while connected tears down p2 and immediately starts attempt 3.
+	netCh <- netmon.Change{Reason: netmon.ReasonWake}
+	select {
+	case <-p2.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("netmon wake did not tear down active subprocess")
+	}
+	select {
+	case <-procCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("netmon wake did not trigger immediate reconnect attempt 3")
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if st, ok := sup.Get(""); ok && st.State == exposeStateConnected && st.URL == "https://r3.expose.example.com" {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	st, _ := sup.Get("")
+	t.Fatalf("final status = %+v, want connected to r3", st)
+}
+
+func TestExposeSupervisorSiblingIsolation(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	startsByName := map[string]int{}
+	activeProcs := map[string]*fakeExposeProc{}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sup := newExposeSupervisor(ctx, exposeSupervisorConfig{
+		Relay:        func() string { return "tunn.sh" },
+		DataDir:      func() string { return "" },
+		SSH443Policy: func(string) string { return "off" },
+		Netmon:       func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
+		Start: func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
+			p := newFakeExposeProc()
+			mu.Lock()
+			startsByName[spec.Rule.Name]++
+			activeProcs[spec.Rule.Name] = p
+			mu.Unlock()
+			go func() {
+				p.writeStdout(fmt.Sprintf("  https://%s.expose.example.com\n", spec.Rule.Name))
+				<-ctx.Done()
+				p.finish(ctx.Err())
+			}()
+			return p, nil
+		},
+	})
+	defer sup.StopAll()
+
+	sup.Upsert(prefs.ExposeRule{Name: "web", Target: "127.0.0.1:3000"})
+	sup.Upsert(prefs.ExposeRule{Name: "api", Target: "127.0.0.1:8080"})
+	if st, ok := sup.WaitInitial(context.Background(), "web", 2*time.Second); !ok || st.State != exposeStateConnected {
+		t.Fatalf("web failed to connect: %+v", st)
+	}
+	if st, ok := sup.WaitInitial(context.Background(), "api", 2*time.Second); !ok || st.State != exposeStateConnected {
+		t.Fatalf("api failed to connect: %+v", st)
+	}
+
+	mu.Lock()
+	webProc := activeProcs["web"]
+	mu.Unlock()
+
+	// Add docs, update api's target, remove docs -> web MUST NOT be restarted.
+	sup.Upsert(prefs.ExposeRule{Name: "docs", Target: "127.0.0.1:4000"})
+	_, _ = sup.WaitInitial(context.Background(), "docs", 2*time.Second)
+
+	sup.Upsert(prefs.ExposeRule{Name: "api", Target: "127.0.0.1:9090"})
+	_, _ = sup.WaitInitial(context.Background(), "api", 2*time.Second)
+
+	sup.Remove("docs")
+
+	select {
+	case <-webProc.done:
+		t.Fatal("sibling rule 'web' was disturbed when mutating 'api'/'docs'")
+	default:
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if startsByName["web"] != 1 {
+		t.Fatalf("web starts = %d, want 1", startsByName["web"])
+	}
+	if startsByName["api"] != 2 {
+		t.Fatalf("api starts = %d, want 2 after target update", startsByName["api"])
+	}
+	if startsByName["docs"] != 1 {
+		t.Fatalf("docs starts = %d, want 1", startsByName["docs"])
+	}
+}
+
+func TestExposeSupervisorUpsertRestartsOnRelayChange(t *testing.T) {
+	t.Parallel()
+
+	var relayMu sync.Mutex
+	currentRelay := "relay-a.example.test"
+
+	var startsMu sync.Mutex
+	var seenRelays []string
+	var procs []*fakeExposeProc
+
+	sup := newExposeSupervisor(context.Background(), exposeSupervisorConfig{
+		Relay: func() string {
+			relayMu.Lock()
+			defer relayMu.Unlock()
+			return currentRelay
+		},
+		DataDir:      func() string { return t.TempDir() },
+		SSH:          func() []string { return []string{"ssh"} },
+		SSH443Policy: func(string) string { return "never" },
+		Netmon: func(ctx context.Context) (<-chan netmon.Change, func()) {
+			return make(chan netmon.Change), func() {}
+		},
+		Start: func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
+			p := newFakeExposeProc()
+			startsMu.Lock()
+			seenRelays = append(seenRelays, spec.Relay)
+			procs = append(procs, p)
+			startsMu.Unlock()
+			go func() {
+				p.writeStdout("  https://room." + spec.Relay + "\n")
+				<-ctx.Done()
+				p.finish(ctx.Err())
+			}()
+			return p, nil
+		},
+		StopWait: time.Second,
+	})
+	defer sup.StopAll()
+
+	rule := prefs.ExposeRule{Target: "127.0.0.1:3000"}
+	sup.Upsert(rule)
+	st, ok := sup.WaitInitial(context.Background(), "", 2*time.Second)
+	if !ok || st.State != exposeStateConnected || st.URL != "https://room.relay-a.example.test" {
+		t.Fatalf("initial status = (%+v, %v), want connected on relay-a", st, ok)
+	}
+
+	// Re-upserting identical rule on the same relay reuses the active worker.
+	sup.Upsert(rule)
+	startsMu.Lock()
+	if len(seenRelays) != 1 {
+		startsMu.Unlock()
+		t.Fatalf("same-relay upsert started %d workers, want 1", len(seenRelays))
+	}
+	firstProc := procs[0]
+	startsMu.Unlock()
+
+	// Switching relay and re-upserting the same rule restarts on the new relay.
+	relayMu.Lock()
+	currentRelay = "relay-b.example.test:2222"
+	relayMu.Unlock()
+
+	sup.Upsert(rule)
+	st, ok = sup.WaitInitial(context.Background(), "", 2*time.Second)
+	if !ok || st.State != exposeStateConnected || st.URL != "https://room.relay-b.example.test:2222" {
+		t.Fatalf("post-relay-change status = (%+v, %v), want connected on relay-b", st, ok)
+	}
+
+	select {
+	case <-firstProc.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("previous worker on relay-a was not stopped after relay change")
+	}
+
+	startsMu.Lock()
+	defer startsMu.Unlock()
+	if len(seenRelays) != 2 || seenRelays[0] != "relay-a.example.test" || seenRelays[1] != "relay-b.example.test:2222" {
+		t.Fatalf("seenRelays = %v, want [relay-a.example.test relay-b.example.test:2222]", seenRelays)
+	}
+}
+
+func TestExposeCLIParsingAndForegroundMode(t *testing.T) {
+	statusEnv(t)
+
+	// Help & empty args.
+	var out, errb strings.Builder
+	if code := run([]string{"expose"}, &out, &errb); code != exitUsage {
+		t.Fatalf("tunn expose (no args) exit = %d, want %d", code, exitUsage)
+	}
+	if !strings.Contains(errb.String(), usageExpose) {
+		t.Fatalf("stderr = %q, want usageExpose", errb.String())
+	}
+
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"expose", "-h"}, &out, &errb); code != 0 {
+		t.Fatalf("tunn expose -h exit = %d, want 0", code)
+	}
+	if !strings.Contains(errb.String(), usageExposeList) || !strings.Contains(errb.String(), usageExposeRm) {
+		t.Fatalf("expose -h stderr = %q, want ls & rm usage", errb.String())
+	}
+
+	// UsageTo advertises expose commands.
+	var usageBuf strings.Builder
+	usageTo(&usageBuf)
+	for _, want := range []string{usageExpose, usageExposeList, usageExposeRm} {
+		if !strings.Contains(usageBuf.String(), want) {
+			t.Errorf("usageTo missing %q", want)
+		}
+	}
+
+	// Invalid arguments rejected cleanly.
+	for _, bad := range [][]string{
+		{"expose", "notaport"},
+		{"expose", "3000", "--name", "bad.name"},
+		{"expose", "3000", "--auth", "nocolon"},
+		{"expose", "rm", "web", "--all"},
+		{"expose", "ls", "extra"},
+	} {
+		out.Reset()
+		errb.Reset()
+		if code := run(bad, &out, &errb); code != exitUsage {
+			t.Errorf("run(%v) exit = %d, want %d (stderr=%q)", bad, code, exitUsage, errb.String())
+		}
+	}
+
+	// Foreground mode (-f) with flags AFTER positional target, does NOT touch prefs.json.
+	origStart := exposeForegroundStart
+	origSig := exposeForegroundSignalCtx
+	t.Cleanup(func() {
+		exposeForegroundStart = origStart
+		exposeForegroundSignalCtx = origSig
+	})
+
+	fgCtx, fgCancel := context.WithCancel(context.Background())
+	exposeForegroundSignalCtx = func() (context.Context, context.CancelFunc) {
+		return fgCtx, fgCancel
+	}
+	var gotSpec exposeRunSpec
+	exposeForegroundStart = func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
+		gotSpec = spec
+		p := newFakeExposeProc()
+		go func() {
+			p.writeStdout("tunn.sh expose active:\n  https://preview-room.expose.example.com\n")
+			// Trigger Ctrl-C shortly after printing URL.
+			fgCancel()
+			<-ctx.Done()
+			p.finish(ctx.Err())
+		}()
+		return p, nil
+	}
+
+	out.Reset()
+	errb.Reset()
+	code := run([]string{"expose", "-f", "3000", "--name", "preview", "--preserve-host", "--auth", "u:p"}, &out, &errb)
+	if code != 0 {
+		t.Fatalf("tunn expose -f exit = %d, want 0 (stderr=%q)", code, errb.String())
+	}
+	if gotSpec.Rule.Name != "preview" || gotSpec.Rule.Target != "127.0.0.1:3000" || !gotSpec.Rule.PreserveHost || gotSpec.Rule.Auth != "u:p" {
+		t.Fatalf("foreground spec rule = %+v, unexpected", gotSpec.Rule)
+	}
+	if !strings.Contains(out.String(), "https://preview-room.expose.example.com") {
+		t.Fatalf("foreground stdout = %q, want assigned URL", out.String())
+	}
+	// Foreground mode must NOT persist anything to prefs.json.
+	dataPrefs, _ := prefs.Load(statusConfig().DataDir)
+	if len(dataPrefs.Expose) != 0 {
+		t.Fatalf("foreground mode mutated prefs.json: %+v", dataPrefs.Expose)
+	}
+
+	// Offline `tunn expose ls --json` returns empty rules array cleanly.
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"expose", "ls", "--json"}, &out, &errb); code != 0 {
+		t.Fatalf("tunn expose ls --json exit = %d, want 0 (stderr=%q)", code, errb.String())
+	}
+	var listResp exposeListResp
+	if err := json.Unmarshal(bytes.TrimSpace([]byte(out.String())), &listResp); err != nil {
+		t.Fatalf("decode ls --json: %v (raw=%q)", err, out.String())
+	}
+	if listResp.Rules == nil || len(listResp.Rules) != 0 {
+		t.Fatalf("ls --json rules = %+v, want empty non-nil slice", listResp.Rules)
+	}
+}
+
+func TestExposeSupervisorExponentialBackoffAndReset(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var timestamps []time.Time
+	var attempt atomic.Int32
+	doneCh := make(chan struct{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sup := newExposeSupervisor(ctx, exposeSupervisorConfig{
+		Relay:          func() string { return "tunn.sh" },
+		DataDir:        func() string { return "" },
+		SSH443Policy:   func(string) string { return "off" },
+		Netmon:         func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
+		InitialBackoff: 20 * time.Millisecond,
+		MaxBackoff:     50 * time.Millisecond,
+		HealthyReset:   30 * time.Millisecond,
+		Start: func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
+			n := attempt.Add(1)
+			mu.Lock()
+			timestamps = append(timestamps, time.Now())
+			mu.Unlock()
+
+			p := newFakeExposeProc()
+			go func() {
+				switch n {
+				case 1, 2, 3:
+					// Immediate failures -> backoff grows 20ms -> 40ms -> 50ms (capped).
+					p.writeStderr("connection refused\n")
+					p.finish(errors.New("exit status 255"))
+				case 4:
+					// Stay healthy past HealthyReset (30ms), then drop -> backoff resets to 20ms.
+					p.writeStdout("  https://ok.expose.example.com\n")
+					time.Sleep(45 * time.Millisecond)
+					p.finish(errors.New("exit status 255"))
+				default:
+					p.writeStdout("  https://ok.expose.example.com\n")
+					if n == 5 {
+						close(doneCh)
+					}
+					<-ctx.Done()
+					p.finish(ctx.Err())
+				}
+			}()
+			return p, nil
+		},
+	})
+	defer sup.StopAll()
+
+	sup.Upsert(prefs.ExposeRule{Target: "127.0.0.1:3000"})
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("did not reach attempt 5 in time (attempts=%d)", attempt.Load())
+	}
+
+	mu.Lock()
+	ts := append([]time.Time(nil), timestamps...)
+	mu.Unlock()
+	if len(ts) < 5 {
+		t.Fatalf("got %d timestamps, want >= 5", len(ts))
+	}
+	// Backoff 1->2 (~20ms), 2->3 (~40ms), 3->4 (~50ms cap).
+	d12 := ts[1].Sub(ts[0])
+	d23 := ts[2].Sub(ts[1])
+	d34 := ts[3].Sub(ts[2])
+	if d23 < d12 {
+		t.Errorf("expected backoff growth: d12=%v, d23=%v", d12, d23)
+	}
+	if d34 > 250*time.Millisecond {
+		t.Errorf("expected capped backoff <= 50ms (+scheduling): d34=%v", d34)
+	}
+}

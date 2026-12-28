@@ -33,6 +33,7 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"tunn.sh/internal/edgehttp"
+	"tunn.sh/internal/expose"
 	"tunn.sh/internal/interedge"
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/metrics"
@@ -81,6 +82,9 @@ type Config struct {
 	// MetricsAddr is the listen address for the dedicated Prometheus /metrics
 	// HTTP server ("" = off). Never mounted on WebAddr.
 	MetricsAddr string
+	// ExposeDomain is the dedicated public domain for ssh -R web expose
+	// (e.g. "expose.example.com"). Empty disables public expose completely.
+	ExposeDomain string
 }
 
 // The hosted page and relay. A pairing link names the relay only when it
@@ -99,6 +103,7 @@ type Server struct {
 	Mesh     *mesh.Mesh
 	LivePush *push.LiveCoordinator
 	Pair     *pair.Registry
+	Expose   *expose.Registry
 	// InterEdge listens on Config.EdgeAddr and serves splices to the nodes
 	// this edge holds; Peers dials the other edges for splices to theirs
 	// Both nil without an inter-edge address.
@@ -109,6 +114,7 @@ type Server struct {
 	Public          Public
 	AppURL          string
 	DownloadBaseURL string // effective HTTPS base URL for client binary downloads ("" = local files)
+	ExposeDomain    string // normalized public expose domain ("" = disabled)
 
 	// StunAddr is the bound STUN UDP address ("" = off). It is the real bound
 	// address, so a wildcard or an ingress-preserving address resolves to what
@@ -193,6 +199,7 @@ func New(cfg Config) (*Server, error) {
 	s = &Server{
 		Mesh:              lv.mesh,
 		Pair:              lv.pair,
+		Expose:            lv.expose,
 		InterEdge:         lv.interEdge,
 		Peers:             lv.peers,
 		EdgeAddr:          lv.edgeAddr,
@@ -200,6 +207,7 @@ func New(cfg Config) (*Server, error) {
 		Public:            ParsePublic(cfg.Public),
 		AppURL:            cfg.AppURL,
 		DownloadBaseURL:   dlBaseURL,
+		ExposeDomain:      normalizeExposeDomain(cfg.ExposeDomain),
 		relayURL:          cfg.RelayURL,
 		shutdownCtx:       shutdownCtx,
 		shutdownCancel:    shutdownCancel,
@@ -217,6 +225,7 @@ func New(cfg Config) (*Server, error) {
 	s.Mesh.Metrics = m
 	s.initMetrics(cfg, m)
 	s.Mesh.OnRoomChanged(s.callers.recheck)
+	s.Expose.WatchRoomChanges(s.Mesh)
 	s.Mesh.SetSignalHandler(s.ServeSignalStream)
 	s.sweepStop = s.callers.sweep(callerSweepInterval)
 	// A node is told which client build the server serves for its platform;
@@ -267,6 +276,12 @@ func (s *Server) initMetrics(cfg Config, m *metrics.Metrics) {
 		func() float64 { return float64(s.Mesh.HeldNodes()) },
 		func() float64 { return float64(s.callers.Count()) },
 	)
+	m.RegisterExposeGauge(func() float64 {
+		if s.Expose == nil {
+			return 0
+		}
+		return float64(s.Expose.Count())
+	})
 	metricsMux := http.NewServeMux()
 	metricsMux.Handle("GET /metrics", m.Handler())
 	s.Metrics = &http.Server{
@@ -407,6 +422,10 @@ func (s *Server) initSSH(cfg Config) error {
 		"session":      ssh.DefaultSessionHandler,
 		"direct-tcpip": s.handleDirectTCPIP,
 	}
+	srv.RequestHandlers = map[string]ssh.RequestHandler{
+		"tcpip-forward":        s.handleExposeTCPIPForward,
+		"cancel-tcpip-forward": s.handleExposeCancelTCPIPForward,
+	}
 	srv.LocalPortForwardingCallback = nil
 	srv.ReversePortForwardingCallback = nil
 	srv.HandshakeTimeout = defaultSSHHandshakeTimeout
@@ -447,6 +466,7 @@ func (s *Server) initWeb(cfg Config, m *metrics.Metrics) error {
 	rel := edgehttp.New(edgehttp.Config{Mesh: s.Mesh, Pair: s.Pair, Origins: origins,
 		Jump: s.Public.Jump(), IPHeader: cfg.WebIPHeader, EdgeRegion: cfg.EdgeRegion,
 		HandleSSH: s.HandleConn, Metrics: m,
+		ExposeDomain: s.ExposeDomain, Expose: s.Expose, Peers: s.Peers,
 		Installer: httpInstaller{pub: s.Public, clients: s.clients, dlBaseURL: s.DownloadBaseURL}})
 	s.Web = &http.Server{
 		Addr:              cfg.WebAddr,
@@ -517,7 +537,7 @@ func parseExecUpstreams(raw map[string]ExecUpstreamSpec) (map[string]*ExecUpstre
 		if !validExecUser(user) {
 			return nil, fmt.Errorf("bad exec upstream user %q: must match ^[a-z0-9][a-z0-9_-]*$", user)
 		}
-		if user == skillsUser {
+		if user == skillsUser || user == exposeUser {
 			return nil, fmt.Errorf("bad exec upstream user %q: reserved username", user)
 		}
 		spec := raw[user]

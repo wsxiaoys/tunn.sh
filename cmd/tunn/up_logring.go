@@ -12,6 +12,7 @@ const (
 	logSourceNode   = "node"
 	logSourceDevice = "device"
 	logSourcePanel  = "panel"
+	logSourceExpose = "expose"
 )
 
 type logEntry struct {

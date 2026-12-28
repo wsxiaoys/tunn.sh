@@ -16,7 +16,7 @@ const crockfordAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 // room store, pairing registry, enrollment tickets, exec upstreams, callers, or
 // binary downloads.
 func (s *Server) handleKeylessSession(sess ssh.Session) {
-	if sess.User() == skillsUser {
+	if sess.User() == skillsUser || sess.User() == exposeUser {
 		s.writeKeylessHint(sess)
 		_ = sess.Exit(1)
 		return

@@ -259,8 +259,11 @@ type Mesh struct {
 	// "" on a local mesh.
 	edgeID, region string
 
-	// roomChanged is the hook OnRoomChanged registers; nil until then.
-	roomChanged atomic.Pointer[func(roomID string)]
+	// roomChangedMu guards appending to roomChanged; notifyRoomChanged reads
+	// the atomic slice snapshot lock-free so callbacks can run without holding
+	// any lock.
+	roomChangedMu sync.Mutex
+	roomChanged   atomic.Pointer[[]func(roomID string)]
 	// liveObserver is the hook SetLiveObserver registers; nil until then.
 	liveObserver atomic.Pointer[LiveObserver]
 	// signalHandler is the hook SetSignalHandler registers; nil until then.

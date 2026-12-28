@@ -33,6 +33,10 @@ type Metrics struct {
 	redisOpDuration *prometheus.HistogramVec
 	redisErrors     *prometheus.CounterVec
 	push            *prometheus.CounterVec
+
+	exposeRequests *prometheus.CounterVec
+	exposeRejected *prometheus.CounterVec
+	exposeBytes    prometheus.Counter
 }
 
 // New constructs a Metrics instance backed by an independent Prometheus
@@ -120,6 +124,21 @@ func New(edgeRegion string) *Metrics {
 			Name: "tunn_push_total",
 			Help: "Total push notification events by platform, kind, and outcome.",
 		}, []string{"platform", "kind", "result"}),
+
+		exposeRequests: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "tunn_expose_requests_total",
+			Help: "Total public expose HTTP requests served by HTTP status class.",
+		}, []string{"status"}),
+
+		exposeRejected: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "tunn_expose_rejected_total",
+			Help: "Total public expose forwards or requests rejected by reason.",
+		}, []string{"reason"}),
+
+		exposeBytes: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "tunn_expose_bytes_total",
+			Help: "Total bytes transferred over public expose routes.",
+		}),
 	}
 
 	r.MustRegister(
@@ -136,6 +155,9 @@ func New(edgeRegion string) *Metrics {
 		m.redisOpDuration,
 		m.redisErrors,
 		m.push,
+		m.exposeRequests,
+		m.exposeRejected,
+		m.exposeBytes,
 	)
 
 	return m
@@ -159,6 +181,18 @@ func (m *Metrics) RegisterGauges(nodesOnline func() float64, callersActive func(
 			Help: "Current number of active caller sessions granted by this edge.",
 		}, callersActive))
 	}
+}
+
+// RegisterExposeGauge registers a callback-backed gauge for currently active
+// local public expose routes. A nil callback is skipped.
+func (m *Metrics) RegisterExposeGauge(exposeSessions func() float64) {
+	if m == nil || exposeSessions == nil {
+		return
+	}
+	m.registerer.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "tunn_expose_sessions",
+		Help: "Current number of active public expose routes held by this edge.",
+	}, exposeSessions))
 }
 
 // Handler returns an http.Handler serving the Prometheus exposition format for
@@ -277,5 +311,43 @@ func normalizePushPlatform(platform string) string {
 		return "android"
 	default:
 		return "unknown"
+	}
+}
+
+func (m *Metrics) IncExposeRequest(statusCode int) {
+	if m == nil {
+		return
+	}
+	m.exposeRequests.WithLabelValues(exposeStatusClass(statusCode)).Inc()
+}
+
+func (m *Metrics) IncExposeRejected(reason string) {
+	if m == nil {
+		return
+	}
+	m.exposeRejected.WithLabelValues(reason).Inc()
+}
+
+func (m *Metrics) AddExposeBytes(n int64) {
+	if m == nil || n <= 0 {
+		return
+	}
+	m.exposeBytes.Add(float64(n))
+}
+
+func exposeStatusClass(code int) string {
+	switch {
+	case code >= 100 && code < 200:
+		return "1xx"
+	case code >= 200 && code < 300:
+		return "2xx"
+	case code >= 300 && code < 400:
+		return "3xx"
+	case code >= 400 && code < 500:
+		return "4xx"
+	case code >= 500 && code < 600:
+		return "5xx"
+	default:
+		return "other"
 	}
 }
