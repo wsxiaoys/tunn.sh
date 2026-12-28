@@ -581,7 +581,7 @@ class AppFeedbackHost extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: deps.themeController,
+      listenable: deps.themeController.appThemeListenable,
       builder: (context, _) => FeedbackScreenshotHost(
         key: hostKey,
         enabled: true,

@@ -60,7 +60,7 @@ extension _AppShellAlerts on _AppShellState {
     return ListenableBuilder(
       listenable: Listenable.merge([
         _alertController,
-        _themeController,
+        _themeController.appThemeListenable,
       ]),
       builder: (context, _) {
         return Positioned(

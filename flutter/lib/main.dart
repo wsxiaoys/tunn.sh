@@ -82,7 +82,7 @@ class _TunnAppState extends State<TunnApp> {
   Widget build(BuildContext context) {
     final themeController = widget.deps.themeController;
     return ListenableBuilder(
-      listenable: themeController,
+      listenable: themeController.appThemeListenable,
       builder: (context, _) {
         return MaterialApp(
           navigatorKey: _navigatorKey,
