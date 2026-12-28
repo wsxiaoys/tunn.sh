@@ -69,6 +69,7 @@ extension _AppShellPages on _AppShellState {
         _browserWorkspace.proxyState,
       ]),
       builder: (context, _) {
+        final colorScheme = Theme.of(context).colorScheme;
         final networkSummary = formatNetworkSummary(
           exitNodeName: _browserWorkspace.exitNodeName,
           vpnModeEnabled: _browserWorkspace.vpnModeEnabled,
@@ -162,12 +163,16 @@ extension _AppShellPages on _AppShellState {
                   key: const ValueKey('nav-web-badge'),
                   count: webTabCount,
                   isLabelVisible: webTabCount > 0,
+                  backgroundColor: colorScheme.onSurfaceVariant,
+                  textColor: colorScheme.surface,
                   child: const Icon(Icons.public_outlined),
                 ),
                 selectedIcon: Badge.count(
                   key: const ValueKey('nav-web-badge'),
                   count: webTabCount,
                   isLabelVisible: webTabCount > 0,
+                  backgroundColor: colorScheme.primary,
+                  textColor: colorScheme.onPrimary,
                   child: const Icon(Icons.public_rounded),
                 ),
                 label: 'Web',
