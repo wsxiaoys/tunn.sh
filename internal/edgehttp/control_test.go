@@ -2,8 +2,11 @@ package edgehttp
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -386,4 +389,164 @@ func TestPairingRateLimiter(t *testing.T) {
 
 	// A different IPv6 /64 has its own bucket and is not limited.
 	expectErrorCode(t, ctx, dialAndHello(t, ctx, f, dev, helloOpts{token: "bad", clientIP: "2001:db8:abcd:1235::1"}), relayproto.CodePairing)
+}
+
+func newTestP256Signer(t *testing.T, curve elliptic.Curve) (gossh.Signer, string, string) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(curve, rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := gossh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signer, store.KeyString(signer.PublicKey()), gossh.FingerprintSHA256(signer.PublicKey())
+}
+
+func dialAndHelloWithSigner(t *testing.T, ctx context.Context, f *pairFixture, signer gossh.Signer, keyLine string, opts helloOpts, fullWireSig bool) *websocket.Conn {
+	t.Helper()
+	origin := opts.origin
+	if origin == "" {
+		origin = testOrigin
+	}
+	signOrigin := opts.signOrigin
+	if signOrigin == "" {
+		signOrigin = origin
+	}
+	signHost := opts.signHost
+	if signHost == "" {
+		signHost = f.host
+	}
+	hdr := http.Header{"Origin": {origin}}
+	if opts.clientIP != "" {
+		hdr.Set("X-Real-IP", opts.clientIP)
+	}
+	c, resp, err := websocket.Dial(ctx, f.url+relayproto.PathPair, &websocket.DialOptions{HTTPHeader: hdr})
+	if err != nil {
+		t.Fatalf("dial %s: %v (resp %v)", relayproto.PathPair, err, resp)
+	}
+	t.Cleanup(func() { c.CloseNow() })
+
+	var ch relayproto.Msg
+	if err := wsjson.Read(ctx, c, &ch); err != nil {
+		t.Fatalf("read challenge: %v", err)
+	}
+	if ch.Type != relayproto.TypeChallenge || len(ch.Nonce) != relayproto.NonceSize {
+		t.Fatalf("unexpected challenge: %+v", ch)
+	}
+
+	var sigBytes []byte
+	if signer != nil {
+		sig, err := signer.Sign(rand.Reader, relayproto.SignInMessage(ch.Nonce, signOrigin, signHost))
+		if err != nil {
+			t.Fatalf("sign challenge: %v", err)
+		}
+		if fullWireSig {
+			sigBytes = gossh.Marshal(sig)
+		} else {
+			sigBytes = append([]byte(nil), sig.Blob...)
+		}
+		if opts.tamperSig {
+			sigBytes[len(sigBytes)-1] ^= 0xff
+		}
+	}
+	typ := opts.msgType
+	if typ == "" {
+		typ = relayproto.TypeHello
+	}
+	hello := relayproto.Msg{
+		Type:  typ,
+		Key:   keyLine,
+		Sig:   sigBytes,
+		Token: opts.token,
+		Label: opts.label,
+	}
+	if err := wsjson.Write(ctx, c, hello); err != nil {
+		t.Fatalf("write hello: %v", err)
+	}
+	return c
+}
+
+func TestPairSignInECDSAP256AndInvalidKeys(t *testing.T) {
+	t.Parallel()
+	f := newPairFixture(t, "X-Real-IP")
+	ctx := testCtx(t)
+
+	p256Signer, p256Key, p256FP := newTestP256Signer(t, elliptic.P256())
+	otherP256, _, _ := newTestP256Signer(t, elliptic.P256())
+	p384Signer, p384Key, _ := newTestP256Signer(t, elliptic.P384())
+	p521Signer, p521Key, _ := newTestP256Signer(t, elliptic.P521())
+	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsaSigner, err := gossh.NewSignerFromKey(rsaPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsaKey := store.KeyString(rsaSigner.PublicKey())
+
+	// 1. Pair a new ecdsa-sha2-nistp256 device using standard ssh.Signature.Blob format.
+	link := f.reg.Create(f.room, pair.KindDevice)
+	cPair := dialAndHelloWithSigner(t, ctx, f, p256Signer, p256Key, helloOpts{token: link.Secret, label: "iPhone SE"}, false)
+	pend := readMsg(t, ctx, cPair)
+	if pend.Type != relayproto.TypePending || pend.Fingerprint != p256FP {
+		t.Fatalf("pending = %+v, want fp %q", pend, p256FP)
+	}
+	if err := link.Approve(func(c pair.Claim) (string, error) {
+		dev, err := f.m.EnrollDevice(f.room, c.Key, c.Label)
+		return dev.Name, err
+	}); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	welcome := readMsg(t, ctx, cPair)
+	if welcome.Type != relayproto.TypeWelcome || welcome.Room != f.room || welcome.Name != "iphone-se" || welcome.Jump != "tunn.sh" {
+		t.Fatalf("welcome: %+v", welcome)
+	}
+	expectClosedNormal(t, ctx, cPair)
+
+	// 2. Re-sign-in with paired P-256 device succeeds with both sig.Blob and full SSH wire signature.
+	for _, fullWire := range []bool{false, true} {
+		c := dialAndHelloWithSigner(t, ctx, f, p256Signer, p256Key, helloOpts{}, fullWire)
+		w := readMsg(t, ctx, c)
+		if w.Type != relayproto.TypeWelcome || w.Room != f.room || w.Name != "iphone-se" {
+			t.Fatalf("re-signin (fullWire=%v): %+v", fullWire, w)
+		}
+		expectClosedNormal(t, ctx, c)
+	}
+
+	// 3. Reject invalid signatures, mismatched origin/host, wrong signer, unsupported curves/algos, and bad key syntax.
+	rejectCases := []struct {
+		name     string
+		signer   gossh.Signer
+		keyLine  string
+		opts     helloOpts
+		fullWire bool
+	}{
+		{"tampered_p256_blob_sig", p256Signer, p256Key, helloOpts{tamperSig: true}, false},
+		{"tampered_p256_wire_sig", p256Signer, p256Key, helloOpts{tamperSig: true}, true},
+		{"wrong_p256_signer", otherP256, p256Key, helloOpts{}, false},
+		{"wrong_origin", p256Signer, p256Key, helloOpts{signOrigin: "https://evil.example"}, false},
+		{"wrong_host", p256Signer, p256Key, helloOpts{signHost: "evil.tunn.sh"}, false},
+		{"empty_sig", nil, p256Key, helloOpts{}, false},
+		{"unsupported_p384_curve", p384Signer, p384Key, helloOpts{}, false},
+		{"unsupported_p521_curve", p521Signer, p521Key, helloOpts{}, false},
+		{"unsupported_rsa_key", rsaSigner, rsaKey, helloOpts{}, false},
+		{"malformed_key_line", p256Signer, "ecdsa-sha2-nistp256 not-base64!!!", helloOpts{}, false},
+	}
+	for i, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := tc.opts
+			opts.clientIP = fmt.Sprintf("198.51.100.%d", 10+i)
+			c := dialAndHelloWithSigner(t, ctx, f, tc.signer, tc.keyLine, opts, tc.fullWire)
+			expectErrorCode(t, ctx, c, relayproto.CodeDenied)
+		})
+	}
+
+	// 4. Revoking the P-256 device immediately denies subsequent sign-in.
+	if err := f.m.RemoveDevice(f.room, "iphone-se"); err != nil {
+		t.Fatal(err)
+	}
+	expectErrorCode(t, ctx, dialAndHelloWithSigner(t, ctx, f, p256Signer, p256Key, helloOpts{clientIP: "198.51.100.99"}, false), relayproto.CodeDenied)
 }

@@ -135,9 +135,9 @@ func TestSealAlertEnvelopeRoundTripAndTamper(t *testing.T) {
 		Since:          "2026-12-04T12:00:00Z",
 	}
 
-	env, ok, err := sealAlertEnvelope(agent, "❯ 1. Yes\n2. No", hostPriv, roomID, nodeName, map[string]ed25519.PublicKey{
-		recipFP:      recipPub,
-		"SHA256:bad": lowOrder,
+	env, ok, err := sealAlertEnvelope(agent, "❯ 1. Yes\n2. No", hostPriv, roomID, nodeName, map[string]proto.RecipientKey{
+		recipFP:      proto.Ed25519Recipient(recipPub),
+		"SHA256:bad": proto.Ed25519Recipient(lowOrder),
 	})
 	if err != nil || !ok || env == nil {
 		t.Fatalf("sealAlertEnvelope = (%+v, %v, %v), want non-nil, true, nil", env, ok, err)
@@ -178,7 +178,7 @@ func TestSealAlertEnvelopeRoundTripAndTamper(t *testing.T) {
 	}
 
 	// Invalid agent state must be dropped with ok=false, err=nil.
-	if badEnv, ok, err := sealAlertEnvelope(proto.Agent{Tab: "p1", State: "bogus"}, "", hostPriv, roomID, nodeName, map[string]ed25519.PublicKey{recipFP: recipPub}); err != nil || ok || badEnv != nil {
+	if badEnv, ok, err := sealAlertEnvelope(proto.Agent{Tab: "p1", State: "bogus"}, "", hostPriv, roomID, nodeName, map[string]proto.RecipientKey{recipFP: proto.Ed25519Recipient(recipPub)}); err != nil || ok || badEnv != nil {
 		t.Fatalf("invalid agent was not dropped: (%+v, %v, %v)", badEnv, ok, err)
 	}
 }
@@ -209,7 +209,7 @@ func TestSealAlertEnvelopeMatchesGoldenVectors(t *testing.T) {
 				gv.HostPriv,
 				vec.RoomID,
 				vec.NodeName,
-				map[string]ed25519.PublicKey{gv.RecipFP: gv.RecipPub},
+				map[string]proto.RecipientKey{gv.RecipFP: proto.Ed25519Recipient(gv.RecipPub)},
 				&rngBuf,
 			)
 			if err != nil || !ok || env == nil {
@@ -289,7 +289,7 @@ func TestCollectAlertsReconnectDoesNotRebaseline(t *testing.T) {
 		obs.captureSnippet = nil
 		obs.now = func() time.Time { return time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC) }
 		obs.setRoom(roomID, nodeName)
-		obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
+		obs.setRecipients(map[string]proto.RecipientKey{recipFP: proto.Ed25519Recipient(recipPub)})
 		obs.interval = 20 * time.Millisecond
 		obs.debounce = 30 * time.Millisecond
 		obs.sample = func(context.Context) ([]Tab, error) {
@@ -445,7 +445,7 @@ func TestSendAlertsRollsBackOnFailureAndReconnect(t *testing.T) {
 	obs := newAgentObserver("herdr", hostPriv, io.Discard)
 	obs.captureSnippet = nil
 	obs.setRoom(roomID, nodeName)
-	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
+	obs.setRecipients(map[string]proto.RecipientKey{recipFP: proto.Ed25519Recipient(recipPub)})
 
 	// Seed empty baseline.
 	if got := obs.collectAlerts(nil); got != nil {
@@ -639,7 +639,7 @@ func TestAgentObserverSnippetCaptureOnlyOnNewAlertsAndTimeoutFallback(t *testing
 	obs := newAgentObserver("herdr", hostPriv, io.Discard)
 	obs.captureSnippet = nil
 	obs.setRoom(roomID, nodeName)
-	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
+	obs.setRecipients(map[string]proto.RecipientKey{recipFP: proto.Ed25519Recipient(recipPub)})
 	obs.interval = 20 * time.Millisecond
 	obs.debounce = 40 * time.Millisecond
 	obs.captureTimeout = 40 * time.Millisecond
@@ -779,10 +779,10 @@ func TestSendAlertsOversizedEnvelopeRetriesWithoutSnippet(t *testing.T) {
 
 	// Build a recipient map sized so sealing WITH bigSnippet exceeds
 	// MaxAlertEnvelopeBytes while sealing WITHOUT snippet stays within cap.
-	recipients := map[string]ed25519.PublicKey{recipFP: recipPub}
+	recipients := map[string]proto.RecipientKey{recipFP: proto.Ed25519Recipient(recipPub)}
 	for i := 0; i < 100; i++ {
 		pub, _, fp, _ := testEd25519Pair(t)
-		recipients[fp] = pub
+		recipients[fp] = proto.Ed25519Recipient(pub)
 		_, okWith, errWith := sealAlertEnvelope(agent, bigSnippet, hostPriv, roomID, nodeName, recipients)
 		_, okWithout, errWithout := sealAlertEnvelope(agent, "", hostPriv, roomID, nodeName, recipients)
 		if errWith != nil && !okWith && errWithout == nil && okWithout {
@@ -885,7 +885,7 @@ func TestAlertDismissStartupSeededDoesNotEmitDismiss(t *testing.T) {
 	obs := newAgentObserver("herdr", hostPriv, io.Discard)
 	obs.captureSnippet = nil
 	obs.setRoom("room-seed", "workstation-a")
-	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
+	obs.setRecipients(map[string]proto.RecipientKey{recipFP: proto.Ed25519Recipient(recipPub)})
 
 	// Seed already-blocked and already-error tabs on startup.
 	if got := obs.collectAlerts([]proto.Agent{
@@ -924,7 +924,7 @@ func TestAlertDismissOnResolutionTransitionsAndReplacement(t *testing.T) {
 		obs.captureSnippet = nil
 		obs.now = func() time.Time { return time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC) }
 		obs.setRoom(roomID, nodeName)
-		obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
+		obs.setRecipients(map[string]proto.RecipientKey{recipFP: proto.Ed25519Recipient(recipPub)})
 		msgs, _ := attachControlPipe(t, obs)
 		obs.collectAlerts(nil) // seed empty baseline
 		return obs, msgs
@@ -1065,7 +1065,7 @@ func TestAlertDismissFailedSendAndRetryAndBurstCap(t *testing.T) {
 	obs := newAgentObserver("herdr", hostPriv, io.Discard)
 	obs.captureSnippet = nil
 	obs.setRoom(roomID, nodeName)
-	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
+	obs.setRecipients(map[string]proto.RecipientKey{recipFP: proto.Ed25519Recipient(recipPub)})
 	obs.collectAlerts(nil)
 
 	deadA, deadB := net.Pipe()
@@ -1177,7 +1177,7 @@ func TestAgentObserverEmitsAlertThenDismissOverPipe(t *testing.T) {
 	obs := newAgentObserver("herdr", hostPriv, io.Discard)
 	obs.captureSnippet = nil
 	obs.setRoom(roomID, nodeName)
-	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
+	obs.setRecipients(map[string]proto.RecipientKey{recipFP: proto.Ed25519Recipient(recipPub)})
 	obs.interval = 20 * time.Millisecond
 	obs.debounce = 40 * time.Millisecond
 	obs.sample = func(context.Context) ([]Tab, error) {
@@ -1270,7 +1270,7 @@ func TestSendDismissesDropsRoomMismatchAndClearsWhenNoRecipients(t *testing.T) {
 
 		obs := newAgentObserver("herdr", hostPriv, io.Discard)
 		obs.setRoom("room-new", "workstation-a")
-		obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
+		obs.setRecipients(map[string]proto.RecipientKey{recipFP: proto.Ed25519Recipient(recipPub)})
 
 		got, _ := attachControlPipe(t, obs)
 

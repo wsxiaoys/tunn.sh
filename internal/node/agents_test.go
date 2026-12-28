@@ -199,7 +199,7 @@ func TestAgentObserverPublishInitialAndDebouncedChange(t *testing.T) {
 
 		obs := newAgentObserver("herdr", hostPriv, io.Discard)
 		obs.setRoom(roomID, "test-node")
-		obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
+		obs.setRecipients(map[string]proto.RecipientKey{recipFP: proto.Ed25519Recipient(recipPub)})
 		obs.interval = 20 * time.Millisecond
 		obs.debounce = 40 * time.Millisecond
 		obs.sample = func(context.Context) ([]Tab, error) {
@@ -294,7 +294,7 @@ func TestAgentObserverSkipsPollFailure(t *testing.T) {
 
 				obs := newAgentObserver("herdr", hostPriv, io.Discard)
 				obs.setRoom(tc.roomID, "test-node")
-				obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
+				obs.setRecipients(map[string]proto.RecipientKey{recipFP: proto.Ed25519Recipient(recipPub)})
 				obs.interval = 20 * time.Millisecond
 				obs.debounce = 30 * time.Millisecond
 				obs.now = func() time.Time {
@@ -383,10 +383,10 @@ func TestSealAgentsBlobRoundTripAndDegenerateKey(t *testing.T) {
 		Progress:       &p75,
 		Since:          "2026-12-04T12:00:00Z",
 	}}
-	recipients := map[string]ed25519.PublicKey{
-		recipFP:        recipPub,
-		"SHA256:bad-0": lowOrder0,
-		"SHA256:bad-1": lowOrder1,
+	recipients := map[string]proto.RecipientKey{
+		recipFP:        proto.Ed25519Recipient(recipPub),
+		"SHA256:bad-0": proto.Ed25519Recipient(lowOrder0),
+		"SHA256:bad-1": proto.Ed25519Recipient(lowOrder1),
 	}
 
 	blob, ok, err := sealAgentsBlob(snap, hostPriv, roomID, recipients)
@@ -490,11 +490,11 @@ func TestSealAgentsBlobFitsCapAndTrimsPrefix(t *testing.T) {
 	}
 	const numRecips = 3
 	recips := make([]recip, numRecips)
-	recipMap := make(map[string]ed25519.PublicKey, numRecips)
+	recipMap := make(map[string]proto.RecipientKey, numRecips)
 	for i := range numRecips {
 		pub, priv, fp, _ := testEd25519Pair(t)
 		recips[i] = recip{pub: pub, priv: priv, fp: fp}
-		recipMap[fp] = pub
+		recipMap[fp] = proto.Ed25519Recipient(pub)
 	}
 
 	pad := func(prefix string, n int) string {
@@ -615,7 +615,7 @@ func TestSealAgentsBlobPreservesUrgentAgentsWhenTrimmingForCap(t *testing.T) {
 	}
 	snap = append(snap, urgent...)
 
-	blob, ok, err := sealAgentsBlob(snap, hostPriv, roomID, map[string]ed25519.PublicKey{recipFP: recipPub})
+	blob, ok, err := sealAgentsBlob(snap, hostPriv, roomID, map[string]proto.RecipientKey{recipFP: proto.Ed25519Recipient(recipPub)})
 	if err != nil || !ok || blob == nil {
 		t.Fatalf("sealAgentsBlob = (%+v, %v, %v), want non-nil blob, ok=true, err=nil", blob, ok, err)
 	}
@@ -668,10 +668,10 @@ func TestSealAgentsBlobExceedsCapWithManyRecipients(t *testing.T) {
 
 	// Enough recipients (~164 B each in JSON) that even an empty agent list
 	// cannot fit within MaxAgentsBlobBytes (8192 B).
-	manyRecips := make(map[string]ed25519.PublicKey, 64)
+	manyRecips := make(map[string]proto.RecipientKey, 64)
 	for range 64 {
 		pub, _, fp, _ := testEd25519Pair(t)
-		manyRecips[fp] = pub
+		manyRecips[fp] = proto.Ed25519Recipient(pub)
 	}
 
 	blob, ok, err := sealAgentsBlob(nil, hostPriv, roomID, manyRecips)
@@ -720,7 +720,7 @@ func TestSealAgentsBlobExceedsCapWithManyRecipients(t *testing.T) {
 	// suppress retries forever.
 	recipPub, recipPriv, recipFP, _ := testEd25519Pair(t)
 	obs.ctrlMu.Lock()
-	obs.recipients = map[string]ed25519.PublicKey{recipFP: recipPub}
+	obs.recipients = map[string]proto.RecipientKey{recipFP: proto.Ed25519Recipient(recipPub)}
 	obs.ctrlMu.Unlock()
 
 	m := readCtrlMsg(t, received)
@@ -871,7 +871,7 @@ func TestAgentObserverProgressDeduplication(t *testing.T) {
 
 		obs := newAgentObserver("herdr", hostPriv, io.Discard)
 		obs.setRoom(roomID, "test-node")
-		obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
+		obs.setRecipients(map[string]proto.RecipientKey{recipFP: proto.Ed25519Recipient(recipPub)})
 		obs.interval = 20 * time.Millisecond
 		obs.debounce = 30 * time.Millisecond
 		obs.sample = func(context.Context) ([]Tab, error) {
@@ -924,7 +924,7 @@ func TestSealAgentsBlobMatchesGoldenVectors(t *testing.T) {
 				vec.ExpectedAgents,
 				gv.HostPriv,
 				vec.RoomID,
-				map[string]ed25519.PublicKey{gv.RecipFP: gv.RecipPub},
+				map[string]proto.RecipientKey{gv.RecipFP: proto.Ed25519Recipient(gv.RecipPub)},
 				&rngBuf,
 			)
 			if err != nil || !ok || blob == nil {
@@ -968,7 +968,7 @@ func TestAgentObserverLiveCountsOptInAndToggle(t *testing.T) {
 		startObserver(t, ctx, cancel, obs)
 
 		obs.setRoom("hazy-gecko-59", "gpu")
-		obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
+		obs.setRecipients(map[string]proto.RecipientKey{recipFP: proto.Ed25519Recipient(recipPub)})
 		received, _ := attachControlPipe(t, obs)
 
 		// Default off: Counts must be nil.
@@ -1120,7 +1120,7 @@ func TestSealAgentsBlobStripsSnippetsBeforeDroppingAgents(t *testing.T) {
 		}
 	}
 
-	blob, ok, err := sealAgentsBlob(agents, hostPriv, roomID, map[string]ed25519.PublicKey{recipFP: recipPub})
+	blob, ok, err := sealAgentsBlob(agents, hostPriv, roomID, map[string]proto.RecipientKey{recipFP: proto.Ed25519Recipient(recipPub)})
 	if err != nil || !ok || blob == nil {
 		t.Fatalf("sealAgentsBlob = (%+v, %v, %v), want ok", blob, ok, err)
 	}

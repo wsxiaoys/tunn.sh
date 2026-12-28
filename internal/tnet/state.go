@@ -2,7 +2,9 @@ package tnet
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -134,7 +136,7 @@ func encodeEd25519PrivateKeyPEM(priv ed25519.PrivateKey) (string, error) {
 	return string(pem.EncodeToMemory(block)), nil
 }
 
-func parseEd25519PrivateKeyPEM(raw string) (ssh.Signer, error) {
+func parsePrivateKeyPEM(raw string) (ssh.Signer, error) {
 	if strings.TrimSpace(raw) == "" {
 		return nil, errors.New("tnet: state missing private_key_pem")
 	}
@@ -142,22 +144,39 @@ func parseEd25519PrivateKeyPEM(raw string) (ssh.Signer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("tnet: parse private key: %w", err)
 	}
-	if err := validateEd25519Signer(signer); err != nil {
+	if err := validateSigner(signer); err != nil {
 		return nil, err
 	}
 	return signer, nil
 }
 
-func validateEd25519Signer(signer ssh.Signer) error {
+func validateSigner(signer ssh.Signer) error {
 	pub := signer.PublicKey()
-	if pub == nil || pub.Type() != ssh.KeyAlgoED25519 {
-		got := "<nil>"
-		if pub != nil {
-			got = pub.Type()
-		}
-		return fmt.Errorf("tnet: signer public key must be %s, got %s", ssh.KeyAlgoED25519, got)
+	if pub == nil {
+		return fmt.Errorf("tnet: signer public key must be %s or %s, got <nil>", ssh.KeyAlgoED25519, ssh.KeyAlgoECDSA256)
 	}
-	return nil
+	switch pub.Type() {
+	case ssh.KeyAlgoED25519:
+		if cpk, ok := pub.(ssh.CryptoPublicKey); ok {
+			if edPub, ok := cpk.CryptoPublicKey().(ed25519.PublicKey); !ok || len(edPub) != ed25519.PublicKeySize {
+				return fmt.Errorf("tnet: invalid %s signer public key", ssh.KeyAlgoED25519)
+			}
+		}
+		return nil
+	case ssh.KeyAlgoECDSA256:
+		if cpk, ok := pub.(ssh.CryptoPublicKey); ok {
+			ecPub, ok := cpk.CryptoPublicKey().(*ecdsa.PublicKey)
+			if !ok || ecPub == nil || ecPub.Curve != elliptic.P256() {
+				return fmt.Errorf("tnet: signer public key %s must use P-256 curve", ssh.KeyAlgoECDSA256)
+			}
+			if _, err := ecPub.ECDH(); err != nil {
+				return fmt.Errorf("tnet: invalid P-256 signer public key: %w", err)
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("tnet: signer public key must be %s or %s, got %s", ssh.KeyAlgoED25519, ssh.KeyAlgoECDSA256, pub.Type())
+	}
 }
 
 func parseHostKeyPin(raw string) (cb ssh.HostKeyCallback, fp string, line string, err error) {

@@ -2,7 +2,9 @@ package edgehttp
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
@@ -94,6 +96,17 @@ func TestSSHUpgradeAuth(t *testing.T) {
 	if _, err := st.EnrollDevice(room.ID, store.KeyString(device.PublicKey()), "chrome"); err != nil {
 		t.Fatal(err)
 	}
+	p256Priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p256Device, err := gossh.NewSignerFromKey(p256Priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.EnrollDevice(room.ID, store.KeyString(p256Device.PublicKey()), "iphone-se"); err != nil {
+		t.Fatal(err)
+	}
 	stranger := signer(t)
 	s := New(Config{Mesh: m, HandleSSH: func(net.Conn) {}})
 
@@ -135,6 +148,12 @@ func TestSSHUpgradeAuth(t *testing.T) {
 		}(), true},
 		{"skew within window", signed(admin, ts(-25*time.Second)), true},
 		{"enrolled device key", signed(device, ts(0)), true},
+		{"enrolled ecdsa-p256 device key", signed(p256Device, ts(0)), true},
+		{"enrolled ecdsa-p256 via subprotocol", func() *http.Request {
+			r := upgradeRequest()
+			r.Header.Set("Sec-WebSocket-Protocol", authHeader(t, p256Device, r, ts(0)))
+			return r
+		}(), true},
 		{"unknown key", signed(stranger, ts(0)), false},
 		{"stale timestamp", signed(admin, ts(-time.Hour)), false},
 		{"future timestamp", signed(admin, ts(time.Hour)), false},
