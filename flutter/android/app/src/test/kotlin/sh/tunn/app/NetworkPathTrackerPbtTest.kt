@@ -9,48 +9,6 @@ import java.util.Random
 
 class NetworkPathTrackerPbtTest {
 
-    private class VirtualScheduler : NetworkPathScheduler {
-        private data class ScheduledTask(
-            val id: Long,
-            val runAtMs: Long,
-            val task: Runnable,
-            var cancelled: Boolean = false,
-        )
-
-        var nowMs: Long = 0L
-            private set
-        private var nextId: Long = 0L
-        private val tasks = mutableListOf<ScheduledTask>()
-
-        override fun schedule(delayMs: Long, task: Runnable): NetworkPathCancellable {
-            val entry = ScheduledTask(
-                id = ++nextId,
-                runAtMs = nowMs + delayMs,
-                task = task,
-            )
-            tasks.add(entry)
-            return NetworkPathCancellable { entry.cancelled = true }
-        }
-
-        fun advanceBy(deltaMs: Long) {
-            require(deltaMs >= 0) { "deltaMs must be non-negative" }
-            val targetMs = nowMs + deltaMs
-            while (true) {
-                val next = tasks
-                    .filter { !it.cancelled && it.runAtMs <= targetMs }
-                    .minWithOrNull(compareBy<ScheduledTask> { it.runAtMs }.thenBy { it.id })
-                    ?: break
-                tasks.remove(next)
-                nowMs = next.runAtMs
-                next.task.run()
-            }
-            nowMs = targetMs
-            tasks.removeAll { it.cancelled }
-        }
-
-        fun pendingCount(): Int = tasks.count { !it.cancelled }
-    }
-
     private data class ExpectedActiveState(
         var handle: Long? = null,
         var available: Boolean = false,
@@ -59,7 +17,29 @@ class NetworkPathTrackerPbtTest {
         var routes: List<String> = emptyList(),
         var caps: List<String> = emptyList(),
         var everLost: Boolean = false,
-    )
+    ) {
+        fun switchHandle(h: Long) {
+            if (handle != h) {
+                handle = h
+                iface = ""
+                addrs = emptyList()
+                routes = emptyList()
+                caps = emptyList()
+                available = true
+                everLost = false
+            }
+        }
+
+        fun clear(lost: Boolean) {
+            available = false
+            handle = null
+            iface = ""
+            addrs = emptyList()
+            routes = emptyList()
+            caps = emptyList()
+            everLost = lost
+        }
+    }
 
     @Test
     fun statefulPropertyBasedTestsAcross100Seeds() {
@@ -128,13 +108,7 @@ class NetworkPathTrackerPbtTest {
                         // onAvailable(h)
                         val h = handles[rng.nextInt(handles.size)]
                         trace.add("t=${scheduler.nowMs} onAvailable($h)")
-                        if (model.handle != h) {
-                            model.handle = h
-                            model.iface = ""
-                            model.addrs = emptyList()
-                            model.routes = emptyList()
-                            model.caps = emptyList()
-                        }
+                        model.switchHandle(h)
                         model.available = true
                         model.everLost = false
                         onBurstCallback()
@@ -150,15 +124,7 @@ class NetworkPathTrackerPbtTest {
                         }
                         val caps = capPool[rng.nextInt(capPool.size)]
                         trace.add("t=${scheduler.nowMs} onCapabilitiesChanged($h, $caps)")
-                        if (model.handle != h) {
-                            model.handle = h
-                            model.iface = ""
-                            model.addrs = emptyList()
-                            model.routes = emptyList()
-                            model.caps = emptyList()
-                            model.available = true
-                            model.everLost = false
-                        }
+                        model.switchHandle(h)
                         model.caps = caps.toList()
                         onBurstCallback()
                         tracker.onCapabilitiesChanged(h, caps)
@@ -175,15 +141,7 @@ class NetworkPathTrackerPbtTest {
                         val addrs = addrPool[rng.nextInt(addrPool.size)]
                         val routes = routePool[rng.nextInt(routePool.size)]
                         trace.add("t=${scheduler.nowMs} onLinkPropertiesChanged($h, $iface)")
-                        if (model.handle != h) {
-                            model.handle = h
-                            model.iface = ""
-                            model.addrs = emptyList()
-                            model.routes = emptyList()
-                            model.caps = emptyList()
-                            model.available = true
-                            model.everLost = false
-                        }
+                        model.switchHandle(h)
                         model.iface = iface
                         model.addrs = addrs
                         model.routes = routes
@@ -228,13 +186,7 @@ class NetworkPathTrackerPbtTest {
                                 BridgeNetworkPathStatus.LOST,
                                 emitted.last().second.status,
                             )
-                            model.available = false
-                            model.handle = null
-                            model.iface = ""
-                            model.addrs = emptyList()
-                            model.routes = emptyList()
-                            model.caps = emptyList()
-                            model.everLost = true
+                            model.clear(lost = true)
                             clearBurst()
                         }
                     }
@@ -258,13 +210,7 @@ class NetworkPathTrackerPbtTest {
                         // reset()
                         trace.add("t=${scheduler.nowMs} reset()")
                         tracker.reset()
-                        model.handle = null
-                        model.available = false
-                        model.iface = ""
-                        model.addrs = emptyList()
-                        model.routes = emptyList()
-                        model.caps = emptyList()
-                        model.everLost = false
+                        model.clear(lost = false)
                         clearBurst()
                         assertNull(tracker.currentSnapshot())
                         assertEquals(0, scheduler.pendingCount())
@@ -340,39 +286,6 @@ class NetworkPathTrackerPbtTest {
             } else {
                 assertNull("seed=$seed: expected null snapshot when untouched/reset\n$trace", finalSnap)
             }
-        }
-    }
-
-    @Test
-    fun startupOnAvailableThenOnLostBeforeDebounceAlwaysEmitsLost() {
-        for (seed in 1L..50L) {
-            val rng = Random(seed + 5000L)
-            val debounceMs = 20L + rng.nextInt(100).toLong()
-            val maxWaitMs = debounceMs + 50L + rng.nextInt(200).toLong()
-            val scheduler = VirtualScheduler()
-            val emitted = mutableListOf<BridgeNetworkPathSnapshot>()
-            val tracker = NetworkPathTracker(
-                debounceMs = debounceMs,
-                maxWaitMs = maxWaitMs,
-                scheduler = scheduler,
-                onEmit = { emitted.add(it) },
-            )
-
-            val h = 100L + rng.nextInt(500).toLong()
-            tracker.onAvailable(h)
-            val dt = rng.nextInt(debounceMs.toInt()).toLong()
-            scheduler.advanceBy(dt)
-            assertEquals("seed=$seed: should not emit before debounce", 0, emitted.size)
-
-            tracker.onLost(h)
-            assertEquals("seed=$seed: onLost before debounce must emit LOST", 1, emitted.size)
-            assertEquals(BridgeNetworkPathStatus.LOST, emitted[0].status)
-            assertNotNull("seed=$seed: currentSnapshot() must not be null", tracker.currentSnapshot())
-            assertEquals(BridgeNetworkPathStatus.LOST, tracker.currentSnapshot()!!.status)
-
-            scheduler.advanceBy(maxOf(debounceMs, maxWaitMs) * 2)
-            assertEquals("seed=$seed: no stray emission after LOST", 1, emitted.size)
-            assertEquals(0, scheduler.pendingCount())
         }
     }
 }

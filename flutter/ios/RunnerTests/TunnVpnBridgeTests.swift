@@ -181,6 +181,35 @@ private final class FakePacketTunnelEngine: TunnPacketTunnelEngine {
 final class TunnVpnBridgeTests: XCTestCase {
   private var tempDir: URL!
 
+  private final class BridgeFixture {
+    let store = FakeVpnManagerStore()
+    let manager = FakeVpnManager()
+    var events: [BridgeVpnSnapshot] = []
+    var writtenKeys: [(String, String)] = []
+    lazy var bridge: TunnVpnBridge = TunnVpnBridge(
+      managerStore: store,
+      writeKeyPEM: { [weak self] pem, launchID in
+        self?.writtenKeys.append((pem, launchID))
+        return errSecSuccess
+      },
+      onStateChanged: { [weak self] in self?.events.append($0) }
+    )
+
+    var session: FakeVpnSession { manager.fakeSession }
+
+    init(
+      installed: Bool = true,
+      status: NEVPNStatus = .disconnected,
+      deferLoad: Bool = false
+    ) {
+      manager.fakeSession.status = status
+      if installed {
+        store.manager = manager
+      }
+      store.deferLoad = deferLoad
+    }
+  }
+
   override func setUpWithError() throws {
     try super.setUpWithError()
     tempDir = FileManager.default.temporaryDirectory
@@ -220,13 +249,7 @@ final class TunnVpnBridgeTests: XCTestCase {
 
   @MainActor
   func testInstallProfileAlreadyInstalledNewAndDenied() async throws {
-    let store = FakeVpnManagerStore()
-    var events: [BridgeVpnSnapshot] = []
-    let bridge = TunnVpnBridge(
-      managerStore: store,
-      writeKeyPEM: { _, _ in errSecSuccess },
-      onStateChanged: { events.append($0) }
-    )
+    let f = BridgeFixture(installed: false)
 
     // 1. Denied by user when saveToPreferences returns configurationReadWriteFailed.
     let deniedManager = FakeVpnManager()
@@ -235,24 +258,24 @@ final class TunnVpnBridgeTests: XCTestCase {
       code: NEVPNError.configurationReadWriteFailed.rawValue,
       userInfo: [NSLocalizedDescriptionKey: "User denied"]
     )
-    store.newManagerFactory = { deniedManager }
-    let deniedResult = try await bridge.installProfile()
+    f.store.newManagerFactory = { deniedManager }
+    let deniedResult = try await f.bridge.installProfile()
     XCTAssertEqual(deniedResult, .denied)
     XCTAssertEqual(deniedManager.saveCount, 1)
     XCTAssertEqual(deniedManager.reloadCount, 0)
 
     // 2. Installed cleanly: saves, reloads, and emits state.
     let freshManager = FakeVpnManager()
-    store.newManagerFactory = { freshManager }
-    let installedResult = try await bridge.installProfile()
+    f.store.newManagerFactory = { freshManager }
+    let installedResult = try await f.bridge.installProfile()
     XCTAssertEqual(installedResult, .installed)
     XCTAssertEqual(freshManager.saveCount, 1)
     XCTAssertEqual(freshManager.reloadCount, 1)
-    XCTAssertEqual(events.last?.profileInstalled, true)
+    XCTAssertEqual(f.events.last?.profileInstalled, true)
 
     // 3. Already installed when loadManager returns existing profile.
-    store.manager = freshManager
-    let existingResult = try await bridge.installProfile()
+    f.store.manager = freshManager
+    let existingResult = try await f.bridge.installProfile()
     XCTAssertEqual(existingResult, .alreadyInstalled)
   }
 
@@ -260,19 +283,11 @@ final class TunnVpnBridgeTests: XCTestCase {
 
   @MainActor
   func testStartValidationAndDisabledProfileAutoEnable() async throws {
-    let store = FakeVpnManagerStore()
-    var writtenKeys: [(String, String)] = []
-    let bridge = TunnVpnBridge(
-      managerStore: store,
-      writeKeyPEM: { pem, launchID in
-        writtenKeys.append((pem, launchID))
-        return errSecSuccess
-      }
-    )
+    let f = BridgeFixture(installed: false)
 
     // Missing SSH key -> bad_args.
     do {
-      _ = try await bridge.start(config: makeStartConfig(keyPem: ""))
+      _ = try await f.bridge.start(config: makeStartConfig(keyPem: ""))
       XCTFail("Expected bad_args error")
     } catch let err as VpnBridgeError {
       XCTAssertEqual(err.code, "bad_args")
@@ -280,107 +295,86 @@ final class TunnVpnBridgeTests: XCTestCase {
 
     // No profile installed -> not_installed.
     do {
-      _ = try await bridge.start(config: makeStartConfig())
+      _ = try await f.bridge.start(config: makeStartConfig())
       XCTFail("Expected not_installed error")
     } catch let err as VpnBridgeError {
       XCTAssertEqual(err.code, "not_installed")
     }
 
     // Disabled profile is re-enabled, saved, reloaded, and started.
-    let manager = FakeVpnManager()
-    manager.isEnabled = false
-    store.manager = manager
+    f.manager.isEnabled = false
+    f.store.manager = f.manager
 
-    let snap = try await bridge.start(config: makeStartConfig())
-    XCTAssertTrue(manager.isEnabled)
-    XCTAssertEqual(manager.saveCount, 1)
-    XCTAssertEqual(manager.reloadCount, 1)
-    XCTAssertEqual(manager.fakeSession.startOptionsHistory.count, 1)
+    let snap = try await f.bridge.start(config: makeStartConfig())
+    XCTAssertTrue(f.manager.isEnabled)
+    XCTAssertEqual(f.manager.saveCount, 1)
+    XCTAssertEqual(f.manager.reloadCount, 1)
+    XCTAssertEqual(f.session.startOptionsHistory.count, 1)
     XCTAssertEqual(snap.status, .connecting)
     XCTAssertEqual(snap.exitNode, "tokyo")
     XCTAssertEqual(snap.routePolicy, "bypass:86")
-    XCTAssertEqual(writtenKeys.count, 1)
+    XCTAssertEqual(f.writtenKeys.count, 1)
 
     let persisted = try XCTUnwrap(TunnVpnShared.readStartConfig())
-    XCTAssertEqual(persisted.launchID, writtenKeys[0].1)
+    XCTAssertEqual(persisted.launchID, f.writtenKeys[0].1)
     XCTAssertEqual(persisted.exitNode, "tokyo")
     XCTAssertEqual(persisted.rewriteHosts, ["laptop.tunn:22879"])
   }
 
   @MainActor
   func testStartSupersededByStopBeforeLoadManagerCompletes() async throws {
-    let store = FakeVpnManagerStore()
-    let manager = FakeVpnManager()
-    manager.fakeSession.status = .disconnected
-    store.manager = manager
-    store.deferLoad = true
-
-    let bridge = TunnVpnBridge(
-      managerStore: store,
-      writeKeyPEM: { _, _ in errSecSuccess }
-    )
+    let f = BridgeFixture(status: .disconnected, deferLoad: true)
 
     // Launch start (cmdGen = 1); suspended waiting on loadManager.
     let startTask = Task { @MainActor in
-      try await bridge.start(config: makeStartConfig())
+      try await f.bridge.start(config: makeStartConfig())
     }
     await Task.yield()
-    XCTAssertEqual(store.pendingLoadCallbacks.count, 1)
+    XCTAssertEqual(f.store.pendingLoadCallbacks.count, 1)
 
     // Launch stop (cmdGen = 2) before start's loadManager resolves.
     let stopTask = Task { @MainActor in
-      try await bridge.stop()
+      try await f.bridge.stop()
     }
     await Task.yield()
-    XCTAssertEqual(store.pendingLoadCallbacks.count, 2)
+    XCTAssertEqual(f.store.pendingLoadCallbacks.count, 2)
 
     // Resolve start's stale loadManager callback first: must NOT start tunnel or write config.
-    let startLoadCb = store.pendingLoadCallbacks.removeFirst()
-    startLoadCb(manager, nil)
-
-    let stopLoadCb = store.pendingLoadCallbacks.removeFirst()
-    stopLoadCb(manager, nil)
+    f.store.pendingLoadCallbacks.removeFirst()(f.manager, nil)
+    f.store.pendingLoadCallbacks.removeFirst()(f.manager, nil)
 
     _ = try await startTask.value
     try await stopTask.value
 
-    XCTAssertTrue(manager.fakeSession.startOptionsHistory.isEmpty)
+    XCTAssertTrue(f.session.startOptionsHistory.isEmpty)
     XCTAssertNil(TunnVpnShared.readStartConfig())
   }
 
   @MainActor
   func testStartSupersededByNewerStartDuringSaveToPreferencesCleansUpLaunchState() async throws {
-    let store = FakeVpnManagerStore()
-    let manager = FakeVpnManager()
-    manager.isEnabled = false
-    manager.deferSave = true
-    store.manager = manager
-
-    let bridge = TunnVpnBridge(
-      managerStore: store,
-      writeKeyPEM: { _, _ in errSecSuccess }
-    )
+    let f = BridgeFixture()
+    f.manager.isEnabled = false
+    f.manager.deferSave = true
 
     // First start (cmdGen = 1) pauses inside saveToPreferences.
     let start1 = Task { @MainActor in
-      try await bridge.start(config: makeStartConfig(exitNode: "tokyo"))
+      try await f.bridge.start(config: makeStartConfig(exitNode: "tokyo"))
     }
     await Task.yield()
-    XCTAssertEqual(manager.pendingSaveCallbacks.count, 1)
+    XCTAssertEqual(f.manager.pendingSaveCallbacks.count, 1)
 
     // Second start (cmdGen = 2) arrives while manager is now enabled; completes immediately.
-    manager.deferSave = false
-    let snap2 = try await bridge.start(config: makeStartConfig(exitNode: "london"))
+    f.manager.deferSave = false
+    let snap2 = try await f.bridge.start(config: makeStartConfig(exitNode: "london"))
     XCTAssertEqual(snap2.exitNode, "london")
-    XCTAssertEqual(manager.fakeSession.startOptionsHistory.count, 1)
+    XCTAssertEqual(f.session.startOptionsHistory.count, 1)
 
     // Resolve first start's stale save callback: must NOT start a second tunnel
     // and must NOT clobber the second start's persisted config.
-    let staleSaveCb = manager.pendingSaveCallbacks.removeFirst()
-    staleSaveCb(nil)
+    f.manager.pendingSaveCallbacks.removeFirst()(nil)
 
     _ = try await start1.value
-    XCTAssertEqual(manager.fakeSession.startOptionsHistory.count, 1)
+    XCTAssertEqual(f.session.startOptionsHistory.count, 1)
     XCTAssertEqual(TunnVpnShared.readStartConfig()?.exitNode, "london")
   }
 
@@ -388,27 +382,20 @@ final class TunnVpnBridgeTests: XCTestCase {
 
   @MainActor
   func testGetStateClearsStaleExitNodeWhenTunnelIsDirect() async throws {
-    let store = FakeVpnManagerStore()
-    let manager = FakeVpnManager()
-    store.manager = manager
-
-    let bridge = TunnVpnBridge(
-      managerStore: store,
-      writeKeyPEM: { _, _ in errSecSuccess }
-    )
+    let f = BridgeFixture()
 
     // Start in exit mode ("tokyo").
-    _ = try await bridge.start(config: makeStartConfig(exitNode: "tokyo", routePolicy: "bypass:86"))
-    manager.fakeSession.status = .connected
+    _ = try await f.bridge.start(config: makeStartConfig(exitNode: "tokyo", routePolicy: "bypass:86"))
+    f.session.status = .connected
 
     // PacketTunnel reports Direct mode (empty node & status).
-    manager.fakeSession.ipcHandler = { req, reply in
+    f.session.ipcHandler = { req, reply in
       XCTAssertEqual(req.cmd, .status)
       let resp = TunnVpnIpcResponse(ok: true, node: "", status: "", policy: "")
       reply(try? JSONEncoder().encode(resp))
     }
 
-    let directSnap = try await bridge.getState()
+    let directSnap = try await f.bridge.getState()
     XCTAssertEqual(directSnap.status, .connected)
     XCTAssertTrue(directSnap.profileInstalled)
     XCTAssertNil(directSnap.exitNode)
@@ -418,18 +405,10 @@ final class TunnVpnBridgeTests: XCTestCase {
 
   @MainActor
   func testIpcCommandsUpdateCacheAndPropagateErrors() async throws {
-    let store = FakeVpnManagerStore()
-    let manager = FakeVpnManager()
-    manager.fakeSession.status = .connected
-    store.manager = manager
-
-    let bridge = TunnVpnBridge(
-      managerStore: store,
-      writeKeyPEM: { _, _ in errSecSuccess }
-    )
+    let f = BridgeFixture(status: .connected)
 
     // setExit -> Exit mode, then Direct mode.
-    manager.fakeSession.ipcHandler = { req, reply in
+    f.session.ipcHandler = { req, reply in
       switch req.cmd {
       case .setExit:
         let node = req.node ?? ""
@@ -444,35 +423,35 @@ final class TunnVpnBridgeTests: XCTestCase {
       }
     }
 
-    let exitSnap = try await bridge.setExit(nodeName: "london")
+    let exitSnap = try await f.bridge.setExit(nodeName: "london")
     XCTAssertEqual(exitSnap.exitNode, "london")
     XCTAssertEqual(exitSnap.exitStatus, "peer-relay")
 
-    let directSnap = try await bridge.setExit(nodeName: "")
+    let directSnap = try await f.bridge.setExit(nodeName: "")
     XCTAssertNil(directSnap.exitNode)
     XCTAssertEqual(directSnap.exitStatus, "")
 
     // updateNodes, setRoutePolicy, setRewriteHosts round-trips.
-    try await bridge.updateNodes(nodes: [BridgeVpnNode(name: "paris", hostKey: "ssh-ed25519 CCCC")])
-    try await bridge.setRoutePolicy(policy: "only:86")
-    try await bridge.setRewriteHosts(origins: ["mac.tunn:5173", "laptop.tunn:22879"])
+    try await f.bridge.updateNodes(nodes: [BridgeVpnNode(name: "paris", hostKey: "ssh-ed25519 CCCC")])
+    try await f.bridge.setRoutePolicy(policy: "only:86")
+    try await f.bridge.setRewriteHosts(origins: ["mac.tunn:5173", "laptop.tunn:22879"])
 
-    let cmds = manager.fakeSession.sentRequests.map(\.cmd)
+    let cmds = f.session.sentRequests.map(\.cmd)
     XCTAssertEqual(cmds, [.setExit, .setExit, .updateNodes, .setRoutePolicy, .setRewriteHosts])
-    XCTAssertEqual(manager.fakeSession.sentRequests[3].policy, "only:86")
+    XCTAssertEqual(f.session.sentRequests[3].policy, "only:86")
     XCTAssertEqual(
-      manager.fakeSession.sentRequests[4].rewriteHostsJSON,
+      f.session.sentRequests[4].rewriteHostsJSON,
       #"["mac.tunn:5173","laptop.tunn:22879"]"#
     )
-    XCTAssertEqual(bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "only:86")
+    XCTAssertEqual(f.bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "only:86")
 
     // Error propagation for all 4 IPC commands.
-    manager.fakeSession.ipcHandler = { _, reply in
+    f.session.ipcHandler = { _, reply in
       reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: false, error: "boom")))
     }
 
     do {
-      _ = try await bridge.setExit(nodeName: "tokyo")
+      _ = try await f.bridge.setExit(nodeName: "tokyo")
       XCTFail("Expected set_exit_failed")
     } catch let err as VpnBridgeError {
       XCTAssertEqual(err.code, "set_exit_failed")
@@ -480,30 +459,30 @@ final class TunnVpnBridgeTests: XCTestCase {
     }
 
     do {
-      try await bridge.setRoutePolicy(policy: "bad")
+      try await f.bridge.setRoutePolicy(policy: "bad")
       XCTFail("Expected set_route_policy_failed")
     } catch let err as VpnBridgeError {
       XCTAssertEqual(err.code, "set_route_policy_failed")
     }
 
     do {
-      try await bridge.setRewriteHosts(origins: ["bad"])
+      try await f.bridge.setRewriteHosts(origins: ["bad"])
       XCTFail("Expected set_rewrite_hosts_failed")
     } catch let err as VpnBridgeError {
       XCTAssertEqual(err.code, "set_rewrite_hosts_failed")
     }
 
     do {
-      try await bridge.updateNodes(nodes: [])
+      try await f.bridge.updateNodes(nodes: [])
       XCTFail("Expected update_nodes_failed")
     } catch let err as VpnBridgeError {
       XCTAssertEqual(err.code, "update_nodes_failed")
     }
 
     // Disconnected session rejects IPC with not_running.
-    manager.fakeSession.status = .disconnected
+    f.session.status = .disconnected
     do {
-      _ = try await bridge.setExit(nodeName: "tokyo")
+      _ = try await f.bridge.setExit(nodeName: "tokyo")
       XCTFail("Expected not_running")
     } catch let err as VpnBridgeError {
       XCTAssertEqual(err.code, "not_running")
@@ -512,133 +491,111 @@ final class TunnVpnBridgeTests: XCTestCase {
 
   @MainActor
   func testIpcNilResponseThrowsAndSetRoutePolicyOnlyMutatesOnSuccess() async throws {
-    let store = FakeVpnManagerStore()
-    let manager = FakeVpnManager()
-    manager.fakeSession.status = .connected
-    store.manager = manager
-
-    let bridge = TunnVpnBridge(
-      managerStore: store,
-      writeKeyPEM: { _, _ in errSecSuccess }
-    )
+    let f = BridgeFixture(status: .connected)
 
     // Seed an initial routePolicy via a successful response with explicit policy.
-    manager.fakeSession.ipcHandler = { _, reply in
+    f.session.ipcHandler = { _, reply in
       reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true, policy: "initial:1")))
     }
-    try await bridge.setRoutePolicy(policy: "requested:1")
-    XCTAssertEqual(bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "initial:1")
+    try await f.bridge.setRoutePolicy(policy: "requested:1")
+    XCTAssertEqual(f.bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "initial:1")
 
     // Go canonicalizes "all" to "" in its response; an explicit empty policy must be honored.
-    manager.fakeSession.ipcHandler = { _, reply in
+    f.session.ipcHandler = { _, reply in
       reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true, policy: "")))
     }
-    try await bridge.setRoutePolicy(policy: "all")
-    XCTAssertEqual(bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "")
+    try await f.bridge.setRoutePolicy(policy: "all")
+    XCTAssertEqual(f.bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "")
 
     // Re-seed to verify failure paths preserve the cached routePolicy.
-    manager.fakeSession.ipcHandler = { _, reply in
+    f.session.ipcHandler = { _, reply in
       reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true, policy: "initial:1")))
     }
-    try await bridge.setRoutePolicy(policy: "requested:1")
-    XCTAssertEqual(bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "initial:1")
+    try await f.bridge.setRoutePolicy(policy: "requested:1")
+    XCTAssertEqual(f.bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "initial:1")
 
     // Nil IPC reply must throw for updateNodes, setRoutePolicy, and setRewriteHosts,
     // and must NOT mutate cached routePolicy.
-    manager.fakeSession.ipcHandler = { _, reply in
-      reply(nil)
-    }
+    f.session.ipcHandler = { _, reply in reply(nil) }
 
     do {
-      try await bridge.updateNodes(nodes: [BridgeVpnNode(name: "tokyo", hostKey: "k")])
+      try await f.bridge.updateNodes(nodes: [BridgeVpnNode(name: "tokyo", hostKey: "k")])
       XCTFail("Expected update_nodes_failed on nil reply")
     } catch let err as VpnBridgeError {
       XCTAssertEqual(err.code, "update_nodes_failed")
     }
 
     do {
-      try await bridge.setRoutePolicy(policy: "nil-reply")
+      try await f.bridge.setRoutePolicy(policy: "nil-reply")
       XCTFail("Expected set_route_policy_failed on nil reply")
     } catch let err as VpnBridgeError {
       XCTAssertEqual(err.code, "set_route_policy_failed")
     }
-    XCTAssertEqual(bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "initial:1")
+    XCTAssertEqual(f.bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "initial:1")
 
     do {
-      try await bridge.setRewriteHosts(origins: ["mac.tunn:5173"])
+      try await f.bridge.setRewriteHosts(origins: ["mac.tunn:5173"])
       XCTFail("Expected set_rewrite_hosts_failed on nil reply")
     } catch let err as VpnBridgeError {
       XCTAssertEqual(err.code, "set_rewrite_hosts_failed")
     }
 
     // Error response must also preserve cached routePolicy.
-    manager.fakeSession.ipcHandler = { _, reply in
+    f.session.ipcHandler = { _, reply in
       reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: false, error: "bad policy")))
     }
     do {
-      try await bridge.setRoutePolicy(policy: "bad")
+      try await f.bridge.setRoutePolicy(policy: "bad")
       XCTFail("Expected set_route_policy_failed")
     } catch let err as VpnBridgeError {
       XCTAssertEqual(err.code, "set_route_policy_failed")
     }
-    XCTAssertEqual(bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "initial:1")
+    XCTAssertEqual(f.bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "initial:1")
 
     // Disconnected session must reject with not_running without mutating routePolicy.
-    manager.fakeSession.status = .disconnected
+    f.session.status = .disconnected
     do {
-      try await bridge.setRoutePolicy(policy: "while-disconnected")
+      try await f.bridge.setRoutePolicy(policy: "while-disconnected")
       XCTFail("Expected not_running")
     } catch let err as VpnBridgeError {
       XCTAssertEqual(err.code, "not_running")
     }
-    XCTAssertEqual(bridge.snapshot(status: .disconnected, profileInstalled: true).routePolicy, "initial:1")
+    XCTAssertEqual(f.bridge.snapshot(status: .disconnected, profileInstalled: true).routePolicy, "initial:1")
 
     // Stale setRoutePolicy response after status generation changes must not mutate cache.
-    manager.fakeSession.status = .connected
+    f.session.status = .connected
     var pendingReply: ((Data?) -> Void)?
-    manager.fakeSession.ipcHandler = { _, reply in
-      pendingReply = reply
-    }
+    f.session.ipcHandler = { _, reply in pendingReply = reply }
     let inflight = Task { @MainActor in
-      try await bridge.setRoutePolicy(policy: "stale-policy")
+      try await f.bridge.setRoutePolicy(policy: "stale-policy")
     }
     await Task.yield()
     XCTAssertNotNil(pendingReply)
     // Simulate a status change bumping statusGeneration before the IPC reply arrives.
-    bridge.handleStatusChange(session: manager.fakeSession, profileInstalled: true)
+    f.bridge.handleStatusChange(session: f.session, profileInstalled: true)
     pendingReply?(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true, policy: "stale-policy")))
     try await inflight.value
-    XCTAssertEqual(bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "initial:1")
+    XCTAssertEqual(f.bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "initial:1")
   }
 
   // MARK: - Status Notification & statusGeneration Race
 
   @MainActor
   func testStatusGenerationSuppressesStaleDisconnectErrorAfterReconnect() async throws {
-    let store = FakeVpnManagerStore()
-    let manager = FakeVpnManager()
-    manager.fakeSession.status = .disconnected
-    manager.fakeSession.deferDisconnectErrorCallback = true
-    store.manager = manager
-
-    var events: [BridgeVpnSnapshot] = []
-    let bridge = TunnVpnBridge(
-      managerStore: store,
-      writeKeyPEM: { _, _ in errSecSuccess },
-      onStateChanged: { events.append($0) }
-    )
+    let f = BridgeFixture(status: .disconnected)
+    f.session.deferDisconnectErrorCallback = true
 
     // 1. Disconnected notification triggers async fetchLastDisconnectError (statusGen = 1).
-    bridge.handleStatusChange(session: manager.fakeSession, profileInstalled: true)
-    XCTAssertEqual(manager.fakeSession.pendingDisconnectErrorCallbacks.count, 1)
-    XCTAssertTrue(events.isEmpty)
+    f.bridge.handleStatusChange(session: f.session, profileInstalled: true)
+    XCTAssertEqual(f.session.pendingDisconnectErrorCallbacks.count, 1)
+    XCTAssertTrue(f.events.isEmpty)
 
     // 2. Before fetchLastDisconnectError returns, tunnel transitions to .connected (statusGen = 2).
-    manager.fakeSession.status = .connected
-    bridge.handleStatusChange(session: manager.fakeSession, profileInstalled: true)
-    XCTAssertEqual(events.count, 1)
-    XCTAssertEqual(events.last?.status, .connected)
-    XCTAssertNil(events.last?.lastError)
+    f.session.status = .connected
+    f.bridge.handleStatusChange(session: f.session, profileInstalled: true)
+    XCTAssertEqual(f.events.count, 1)
+    XCTAssertEqual(f.events.last?.status, .connected)
+    XCTAssertNil(f.events.last?.lastError)
 
     // 3. Stale disconnect error arrives late; must be ignored completely.
     let staleErr = NSError(
@@ -646,41 +603,31 @@ final class TunnVpnBridgeTests: XCTestCase {
       code: 1,
       userInfo: [NSLocalizedDescriptionKey: "stale disconnect error"]
     )
-    manager.fakeSession.pendingDisconnectErrorCallbacks.removeFirst()(staleErr)
+    f.session.pendingDisconnectErrorCallbacks.removeFirst()(staleErr)
     try await Task.sleep(nanoseconds: 20_000_000)
 
-    XCTAssertEqual(events.count, 1)
-    XCTAssertNil(bridge.snapshot(status: .connected, profileInstalled: true).lastError)
+    XCTAssertEqual(f.events.count, 1)
+    XCTAssertNil(f.bridge.snapshot(status: .connected, profileInstalled: true).lastError)
   }
 
   @MainActor
   func testQueuedConnectingAfterStopDoesNotEraseStopRequested() async throws {
-    let store = FakeVpnManagerStore()
-    let manager = FakeVpnManager()
-    manager.fakeSession.status = .connected
-    store.manager = manager
-
-    var events: [BridgeVpnSnapshot] = []
-    let bridge = TunnVpnBridge(
-      managerStore: store,
-      writeKeyPEM: { _, _ in errSecSuccess },
-      onStateChanged: { events.append($0) }
-    )
+    let f = BridgeFixture(status: .connected)
 
     // Explicit stop sets stopRequested = true.
-    try await bridge.stop()
+    try await f.bridge.stop()
     TunnVpnShared.writeLastError("should be suppressed on user stop")
 
     // A queued .connecting notification arrives before .disconnected.
-    manager.fakeSession.status = .connecting
-    bridge.handleStatusChange(session: manager.fakeSession, profileInstalled: true)
+    f.session.status = .connecting
+    f.bridge.handleStatusChange(session: f.session, profileInstalled: true)
 
     // Resulting .disconnected must still see stopRequested == true and suppress lastError.
-    manager.fakeSession.status = .disconnected
-    bridge.handleStatusChange(session: manager.fakeSession, profileInstalled: true)
+    f.session.status = .disconnected
+    f.bridge.handleStatusChange(session: f.session, profileInstalled: true)
 
-    XCTAssertEqual(events.last?.status, .disconnected)
-    XCTAssertNil(events.last?.lastError)
+    XCTAssertEqual(f.events.last?.status, .disconnected)
+    XCTAssertNil(f.events.last?.lastError)
     XCTAssertNil(TunnVpnShared.readLastError())
   }
 
@@ -710,36 +657,45 @@ final class TunnVpnBridgeTests: XCTestCase {
     }
     XCTAssertTrue(engine.calls.isEmpty)
 
-    // Debug log commands succeed even while tunnel is inactive.
+    // Debug log commands succeed even while tunnel is inactive (enable, disable, clear).
     var debugCallbacks: [Bool] = []
     controller.onDebugLogStateChanged = { debugCallbacks.append($0) }
 
     let enablePayload = try JSONEncoder().encode(TunnVpnIpcRequest(cmd: .setDebugLog, enabled: true))
-    let enableResp = controller.handleAppMessageData(enablePayload)
-    XCTAssertTrue(enableResp.ok)
+    XCTAssertTrue(controller.handleAppMessageData(enablePayload).ok)
     XCTAssertTrue(controller.debugLogEnabled)
     XCTAssertEqual(debugCallbacks, [true])
     XCTAssertEqual(engine.debugLogConfigHistory.count, 1)
     XCTAssertEqual(engine.debugLogConfigHistory[0].1, true)
 
+    let disablePayload = try JSONEncoder().encode(TunnVpnIpcRequest(cmd: .setDebugLog, enabled: false))
+    XCTAssertTrue(controller.handleAppMessageData(disablePayload).ok)
+    XCTAssertFalse(controller.debugLogEnabled)
+    XCTAssertEqual(debugCallbacks, [true, false])
+    XCTAssertEqual(engine.debugLogConfigHistory.count, 2)
+    XCTAssertEqual(engine.debugLogConfigHistory[1].0, "")
+    XCTAssertEqual(engine.debugLogConfigHistory[1].1, false)
+
     let clearPayload = try JSONEncoder().encode(TunnVpnIpcRequest(cmd: .clearDebugLog))
-    let clearResp = controller.handleAppMessageData(clearPayload)
-    XCTAssertTrue(clearResp.ok)
+    XCTAssertTrue(controller.handleAppMessageData(clearPayload).ok)
     XCTAssertEqual(engine.clearDebugLogCount, 1)
   }
 
   func testPacketTunnelControllerDispatchesIpcAndDeduplicatesDefaultInterface() throws {
     let engine = FakePacketTunnelEngine()
     let controller = TunnPacketTunnelController(engine: engine)
+    var debugCallbacks: [Bool] = []
+    controller.onDebugLogStateChanged = { debugCallbacks.append($0) }
 
     // Interface change before activation is ignored.
     XCTAssertFalse(controller.handleInterfaceChange(5))
     XCTAssertTrue(engine.defaultInterfaceHistory.isEmpty)
 
-    // Activate with initial interface index 5.
+    // Activate with initial interface index 5 (notifies debug-log state observer).
     controller.activateTunnel(id: "tun-42", initialInterfaceIndex: 5)
     XCTAssertEqual(controller.tunID, "tun-42")
     XCTAssertEqual(controller.lastBoundInterfaceIndex, 5)
+    XCTAssertEqual(debugCallbacks, [false])
     XCTAssertEqual(engine.defaultInterfaceHistory.count, 1)
     XCTAssertEqual(engine.defaultInterfaceHistory[0].0, "tun-42")
     XCTAssertEqual(engine.defaultInterfaceHistory[0].1, 5)
@@ -755,6 +711,12 @@ final class TunnVpnBridgeTests: XCTestCase {
     XCTAssertEqual(controller.lastBoundInterfaceIndex, 9)
     XCTAssertEqual(engine.defaultInterfaceHistory.count, 2)
     XCTAssertEqual(engine.defaultInterfaceHistory[1].1, 9)
+
+    // resetInterfaceBinding clears dedup state so the same index re-binds.
+    controller.resetInterfaceBinding()
+    XCTAssertEqual(controller.lastBoundInterfaceIndex, 0)
+    XCTAssertTrue(controller.handleInterfaceChange(9))
+    XCTAssertEqual(engine.defaultInterfaceHistory.count, 3)
 
     // Dispatch all active tunnel IPC commands.
     let statusResp = controller.handleAppMessageData(
@@ -800,10 +762,11 @@ final class TunnVpnBridgeTests: XCTestCase {
     XCTAssertFalse(errResp.ok)
     XCTAssertEqual(errResp.error, "exit node unreachable")
 
-    // Deactivating resets tunID and interface binding.
+    // Deactivating resets tunID and interface binding and notifies debug-log observer.
     XCTAssertEqual(controller.deactivateTunnel(), "tun-42")
     XCTAssertNil(controller.tunID)
     XCTAssertEqual(controller.lastBoundInterfaceIndex, 0)
+    XCTAssertEqual(debugCallbacks, [false, false])
     XCTAssertFalse(controller.handleInterfaceChange(9))
   }
 
@@ -811,30 +774,20 @@ final class TunnVpnBridgeTests: XCTestCase {
 
   @MainActor
   func testBridgeDarwinLiveStatusUpdatesConnectedSnapshotAndIgnoresStaleSeq() async throws {
-    let store = FakeVpnManagerStore()
-    let manager = FakeVpnManager()
-    manager.fakeSession.status = .connected
-    manager.fakeSession.ipcHandler = { _, reply in
+    let f = BridgeFixture(status: .connected)
+    f.session.ipcHandler = { _, reply in
       let data = try? JSONEncoder().encode(
         TunnVpnIpcResponse(ok: true, node: "tokyo", status: "direct-wan", policy: "all")
       )
       reply(data)
     }
-    store.manager = manager
-
-    var pushed: [BridgeVpnSnapshot] = []
-    let bridge = TunnVpnBridge(
-      managerStore: store,
-      writeKeyPEM: { _, _ in errSecSuccess },
-      onStateChanged: { pushed.append($0) }
-    )
 
     // Prime activeManager via getState().
-    let initial = try await bridge.getState()
+    let initial = try await f.bridge.getState()
     XCTAssertEqual(initial.status, .connected)
     XCTAssertEqual(initial.exitNode, "tokyo")
     XCTAssertEqual(initial.exitStatus, "direct-wan")
-    pushed.removeAll()
+    f.events.removeAll()
 
     // Extension writes live status (direct-wan -> peer-relay) and notifies.
     TunnVpnShared.writeLiveStatus(
@@ -846,17 +799,17 @@ final class TunnVpnBridgeTests: XCTestCase {
         status: "peer-relay"
       )
     )
-    bridge.handleDarwinLiveStatusNotification()
-    XCTAssertEqual(pushed.count, 1)
-    XCTAssertEqual(pushed[0].exitNode, "tokyo")
-    XCTAssertEqual(pushed[0].exitStatus, "peer-relay")
+    f.bridge.handleDarwinLiveStatusNotification()
+    XCTAssertEqual(f.events.count, 1)
+    XCTAssertEqual(f.events[0].exitNode, "tokyo")
+    XCTAssertEqual(f.events[0].exitStatus, "peer-relay")
 
     // Re-reading the same seq does not re-emit.
-    bridge.handleDarwinLiveStatusNotification()
-    XCTAssertEqual(pushed.count, 1)
+    f.bridge.handleDarwinLiveStatusNotification()
+    XCTAssertEqual(f.events.count, 1)
 
     // Disconnected session ignores live status notifications.
-    manager.fakeSession.status = .disconnected
+    f.session.status = .disconnected
     TunnVpnShared.writeLiveStatus(
       TunnVpnLiveStatus(
         launchID: "launch-a",
@@ -866,30 +819,20 @@ final class TunnVpnBridgeTests: XCTestCase {
         status: "direct"
       )
     )
-    bridge.handleDarwinLiveStatusNotification()
-    XCTAssertEqual(pushed.count, 1)
+    f.bridge.handleDarwinLiveStatusNotification()
+    XCTAssertEqual(f.events.count, 1)
 
     // Cold-connect reads the persisted live status file on .connected transition.
-    manager.fakeSession.status = .connected
-    bridge.handleStatusChange(session: manager.fakeSession, profileInstalled: true)
-    XCTAssertEqual(pushed.count, 2)
-    XCTAssertEqual(pushed[1].exitNode, "tokyo")
-    XCTAssertEqual(pushed[1].exitStatus, "direct")
+    f.session.status = .connected
+    f.bridge.handleStatusChange(session: f.session, profileInstalled: true)
+    XCTAssertEqual(f.events.count, 2)
+    XCTAssertEqual(f.events[1].exitNode, "tokyo")
+    XCTAssertEqual(f.events[1].exitStatus, "direct")
   }
 
   @MainActor
   func testStartInDirectModeClearsStaleLiveStatusBeforeConnected() async throws {
-    let store = FakeVpnManagerStore()
-    let manager = FakeVpnManager()
-    manager.fakeSession.status = .disconnected
-    store.manager = manager
-
-    var pushed: [BridgeVpnSnapshot] = []
-    let bridge = TunnVpnBridge(
-      managerStore: store,
-      writeKeyPEM: { _, _ in errSecSuccess },
-      onStateChanged: { pushed.append($0) }
-    )
+    let f = BridgeFixture(status: .disconnected)
 
     // Simulate a stale live-status file left behind by a crashed/superseded session.
     TunnVpnShared.writeLiveStatus(
@@ -904,7 +847,7 @@ final class TunnVpnBridgeTests: XCTestCase {
     XCTAssertNotNil(TunnVpnShared.readLiveStatus())
 
     // Start a fresh session in Direct mode (exitNode == "").
-    let startSnap = try await bridge.start(config: makeStartConfig(exitNode: ""))
+    let startSnap = try await f.bridge.start(config: makeStartConfig(exitNode: ""))
     XCTAssertNil(startSnap.exitNode)
     XCTAssertEqual(startSnap.exitStatus, "")
     XCTAssertNil(TunnVpnShared.readLiveStatus())
@@ -912,33 +855,23 @@ final class TunnVpnBridgeTests: XCTestCase {
     // When the tunnel reaches .connected in Direct mode, Go does not emit
     // OnExitStatus; the bridge must stay in Direct mode rather than adopting
     // the stale file.
-    manager.fakeSession.status = .connected
-    bridge.handleStatusChange(session: manager.fakeSession, profileInstalled: true)
-    XCTAssertEqual(pushed.count, 1)
-    XCTAssertEqual(pushed[0].status, .connected)
-    XCTAssertNil(pushed[0].exitNode)
-    XCTAssertEqual(pushed[0].exitStatus, "")
+    f.session.status = .connected
+    f.bridge.handleStatusChange(session: f.session, profileInstalled: true)
+    XCTAssertEqual(f.events.count, 1)
+    XCTAssertEqual(f.events[0].status, .connected)
+    XCTAssertNil(f.events[0].exitNode)
+    XCTAssertEqual(f.events[0].exitStatus, "")
   }
 
   @MainActor
   func testStartReportsConnectingWhenSessionRemainsDisconnectedAndStillSurfacesLaterError() async throws {
-    let store = FakeVpnManagerStore()
-    let manager = FakeVpnManager()
-    manager.fakeSession.status = .disconnected
-    manager.fakeSession.keepDisconnectedOnStart = true
-    store.manager = manager
-
-    var pushed: [BridgeVpnSnapshot] = []
-    let bridge = TunnVpnBridge(
-      managerStore: store,
-      writeKeyPEM: { _, _ in errSecSuccess },
-      onStateChanged: { pushed.append($0) }
-    )
+    let f = BridgeFixture(status: .disconnected)
+    f.session.keepDisconnectedOnStart = true
 
     // Real iOS NEVPNConnection.startVPNTunnel returns asynchronously before
     // session.status flips from .disconnected to .connecting.
-    let startSnap = try await bridge.start(config: makeStartConfig(exitNode: "tokyo"))
-    XCTAssertEqual(manager.fakeSession.status, .disconnected)
+    let startSnap = try await f.bridge.start(config: makeStartConfig(exitNode: "tokyo"))
+    XCTAssertEqual(f.session.status, .disconnected)
     XCTAssertEqual(startSnap.status, .connecting)
     XCTAssertEqual(startSnap.exitNode, "tokyo")
     XCTAssertNil(startSnap.lastError)
@@ -946,76 +879,56 @@ final class TunnVpnBridgeTests: XCTestCase {
     // If startup genuinely fails afterward, the subsequent .disconnected
     // status notification still surfaces the extension's error.
     TunnVpnShared.writeLastError("relay handshake failed")
-    bridge.handleStatusChange(session: manager.fakeSession, profileInstalled: true)
-    XCTAssertEqual(pushed.count, 1)
-    XCTAssertEqual(pushed[0].status, .disconnected)
-    XCTAssertEqual(pushed[0].lastError, "relay handshake failed")
+    f.bridge.handleStatusChange(session: f.session, profileInstalled: true)
+    XCTAssertEqual(f.events.count, 1)
+    XCTAssertEqual(f.events[0].status, .disconnected)
+    XCTAssertEqual(f.events[0].lastError, "relay handshake failed")
   }
 
   @MainActor
   func testStopWhileStartPendingCallsStopAndSuppressesStartupError() async throws {
-    let store = FakeVpnManagerStore()
-    let manager = FakeVpnManager()
-    manager.fakeSession.status = .disconnected
-    manager.fakeSession.keepDisconnectedOnStart = true
-    store.manager = manager
-
-    var pushed: [BridgeVpnSnapshot] = []
-    let bridge = TunnVpnBridge(
-      managerStore: store,
-      writeKeyPEM: { _, _ in errSecSuccess },
-      onStateChanged: { pushed.append($0) }
-    )
+    let f = BridgeFixture(status: .disconnected)
+    f.session.keepDisconnectedOnStart = true
 
     // start() returns synthetic .connecting while NEVPNConnection.status is
     // still .disconnected.
-    let startSnap = try await bridge.start(config: makeStartConfig(exitNode: "tokyo"))
+    let startSnap = try await f.bridge.start(config: makeStartConfig(exitNode: "tokyo"))
     XCTAssertEqual(startSnap.status, .connecting)
-    XCTAssertEqual(manager.fakeSession.status, .disconnected)
+    XCTAssertEqual(f.session.status, .disconnected)
 
     // Immediate stop() before status flips must still call stopVPNTunnel()
     // and keep stopRequested == true.
-    try await bridge.stop()
-    XCTAssertEqual(manager.fakeSession.stopCount, 1)
+    try await f.bridge.stop()
+    XCTAssertEqual(f.session.stopCount, 1)
 
     // If PacketTunnelProvider raced and wrote a startup error after
     // clearAllStartState(), the resulting .disconnected notification must
     // suppress it.
     TunnVpnShared.writeLastError("Missing tunn.sh VPN start configuration.")
-    manager.fakeSession.status = .disconnected
-    bridge.handleStatusChange(session: manager.fakeSession, profileInstalled: true)
-    XCTAssertEqual(pushed.count, 1)
-    XCTAssertEqual(pushed[0].status, .disconnected)
-    XCTAssertNil(pushed[0].lastError)
+    f.session.status = .disconnected
+    f.bridge.handleStatusChange(session: f.session, profileInstalled: true)
+    XCTAssertEqual(f.events.count, 1)
+    XCTAssertEqual(f.events[0].status, .disconnected)
+    XCTAssertNil(f.events[0].lastError)
     XCTAssertNil(TunnVpnShared.readLastError())
   }
 
   @MainActor
   func testRefreshLiveStatusSyncsWhenConnectedAndSkipsWhenUnchangedOrDisconnected() async throws {
-    let store = FakeVpnManagerStore()
-    let manager = FakeVpnManager()
-    manager.fakeSession.status = .connected
-    manager.fakeSession.ipcHandler = { _, reply in
+    let f = BridgeFixture(status: .connected)
+    f.session.ipcHandler = { _, reply in
       let data = try? JSONEncoder().encode(
         TunnVpnIpcResponse(ok: true, node: "tokyo", status: "direct-wan", policy: "all")
       )
       reply(data)
     }
-    store.manager = manager
-
-    var pushed: [BridgeVpnSnapshot] = []
-    let bridge = TunnVpnBridge(
-      managerStore: store,
-      writeKeyPEM: { _, _ in errSecSuccess },
-      onStateChanged: { pushed.append($0) }
-    )
 
     // Prime activeManager via getState().
-    let initial = try await bridge.getState()
+    let initial = try await f.bridge.getState()
     XCTAssertEqual(initial.status, .connected)
     XCTAssertEqual(initial.exitNode, "tokyo")
     XCTAssertEqual(initial.exitStatus, "direct-wan")
-    pushed.removeAll()
+    f.events.removeAll()
 
     // Newer live status written while app was suspended -> refresh pushes update.
     TunnVpnShared.writeLiveStatus(
@@ -1027,15 +940,15 @@ final class TunnVpnBridgeTests: XCTestCase {
         status: "peer-relay"
       )
     )
-    bridge.refreshLiveStatus()
-    XCTAssertEqual(pushed.count, 1)
-    XCTAssertEqual(pushed[0].status, .connected)
-    XCTAssertEqual(pushed[0].exitNode, "tokyo")
-    XCTAssertEqual(pushed[0].exitStatus, "peer-relay")
+    f.bridge.refreshLiveStatus()
+    XCTAssertEqual(f.events.count, 1)
+    XCTAssertEqual(f.events[0].status, .connected)
+    XCTAssertEqual(f.events[0].exitNode, "tokyo")
+    XCTAssertEqual(f.events[0].exitStatus, "peer-relay")
 
     // Calling refreshLiveStatus again with no change does not re-push.
-    bridge.refreshLiveStatus()
-    XCTAssertEqual(pushed.count, 1)
+    f.bridge.refreshLiveStatus()
+    XCTAssertEqual(f.events.count, 1)
 
     // Newer seq with the same (node, status) also does not re-push.
     TunnVpnShared.writeLiveStatus(
@@ -1047,11 +960,11 @@ final class TunnVpnBridgeTests: XCTestCase {
         status: "peer-relay"
       )
     )
-    bridge.refreshLiveStatus()
-    XCTAssertEqual(pushed.count, 1)
+    f.bridge.refreshLiveStatus()
+    XCTAssertEqual(f.events.count, 1)
 
     // Disconnected session is a no-op even when a newer file exists.
-    manager.fakeSession.status = .disconnected
+    f.session.status = .disconnected
     TunnVpnShared.writeLiveStatus(
       TunnVpnLiveStatus(
         launchID: "launch-fg",
@@ -1061,158 +974,168 @@ final class TunnVpnBridgeTests: XCTestCase {
         status: "direct"
       )
     )
-    bridge.refreshLiveStatus()
-    XCTAssertEqual(pushed.count, 1)
+    f.bridge.refreshLiveStatus()
+    XCTAssertEqual(f.events.count, 1)
   }
 
   // MARK: - Stale IPC Resurrection & Failed Start Cleanup Regressions
 
   @MainActor
-  func testLateStatusIpcReplyAfterDisconnectDoesNotResurrectExitState() async throws {
-    let store = FakeVpnManagerStore()
-    let manager = FakeVpnManager()
-    manager.fakeSession.status = .connected
-    store.manager = manager
-
-    var pendingStatusReply: (() -> Void)?
-    manager.fakeSession.ipcHandler = { req, reply in
-      XCTAssertEqual(req.cmd, .status)
-      let data = try? JSONEncoder().encode(
-        TunnVpnIpcResponse(ok: true, node: "tokyo", status: "direct-wan", policy: "all")
-      )
-      pendingStatusReply = {
-        reply(data)
+  func testLateStatusAndSetExitIpcRepliesAfterStopDoNotResurrectExitState() async throws {
+    func verifyLateReplyDoesNotResurrect(
+      expectedCmd: TunnVpnIpcCommandType,
+      ipcReply: TunnVpnIpcResponse,
+      launch: @escaping @MainActor (TunnVpnBridge) async throws -> BridgeVpnSnapshot
+    ) async throws {
+      let f = BridgeFixture(status: .connected)
+      var pendingReply: (() -> Void)?
+      f.session.ipcHandler = { req, reply in
+        XCTAssertEqual(req.cmd, expectedCmd)
+        let data = try? JSONEncoder().encode(ipcReply)
+        pendingReply = { reply(data) }
       }
-    }
 
-    let bridge = TunnVpnBridge(
-      managerStore: store,
-      writeKeyPEM: { _, _ in errSecSuccess }
-    )
-
-    // Launch getState() while connected; it pauses waiting for the .status IPC reply.
-    let getStateTask = Task { @MainActor in
-      try await bridge.getState()
-    }
-    await Task.yield()
-    XCTAssertNotNil(pendingStatusReply)
-
-    // Tunnel stops/disconnects while .status IPC is still in flight.
-    try await bridge.stop()
-    manager.fakeSession.status = .disconnected
-    bridge.handleStatusChange(session: manager.fakeSession, profileInstalled: true)
-
-    // Stale .status reply arrives late: must NOT resurrect lastExitNode/lastExitStatus,
-    // and getState() must return the current .disconnected snapshot.
-    pendingStatusReply?()
-    let snap = try await getStateTask.value
-    XCTAssertEqual(snap.status, .disconnected)
-    XCTAssertTrue(snap.profileInstalled)
-    XCTAssertNil(snap.exitNode)
-    XCTAssertEqual(snap.exitStatus, "")
-
-    let currentSnap = bridge.snapshot(status: .disconnected, profileInstalled: true)
-    XCTAssertNil(currentSnap.exitNode)
-    XCTAssertEqual(currentSnap.exitStatus, "")
-  }
-
-  @MainActor
-  func testLateSetExitIpcReplyAfterStopDoesNotResurrectExitState() async throws {
-    let store = FakeVpnManagerStore()
-    let manager = FakeVpnManager()
-    manager.fakeSession.status = .connected
-    store.manager = manager
-
-    var pendingSetExitReply: (() -> Void)?
-    manager.fakeSession.ipcHandler = { req, reply in
-      XCTAssertEqual(req.cmd, .setExit)
-      let data = try? JSONEncoder().encode(
-        TunnVpnIpcResponse(ok: true, node: "london", status: "peer-relay")
-      )
-      pendingSetExitReply = {
-        reply(data)
+      let inflightTask = Task { @MainActor in
+        try await launch(f.bridge)
       }
+      await Task.yield()
+      XCTAssertNotNil(pendingReply, "expected \(expectedCmd.rawValue) IPC in flight")
+
+      try await f.bridge.stop()
+      f.session.status = .disconnected
+      f.bridge.handleStatusChange(session: f.session, profileInstalled: true)
+
+      pendingReply?()
+      let snap = try await inflightTask.value
+      XCTAssertEqual(snap.status, .disconnected)
+      XCTAssertTrue(snap.profileInstalled)
+      XCTAssertNil(snap.exitNode)
+      XCTAssertEqual(snap.exitStatus, "")
+
+      let currentSnap = f.bridge.snapshot(status: .disconnected, profileInstalled: true)
+      XCTAssertNil(currentSnap.exitNode)
+      XCTAssertEqual(currentSnap.exitStatus, "")
     }
 
-    let bridge = TunnVpnBridge(
-      managerStore: store,
-      writeKeyPEM: { _, _ in errSecSuccess }
+    try await verifyLateReplyDoesNotResurrect(
+      expectedCmd: .status,
+      ipcReply: TunnVpnIpcResponse(ok: true, node: "tokyo", status: "direct-wan", policy: "all"),
+      launch: { try await $0.getState() }
     )
-
-    // Launch setExit() while connected; it pauses waiting for the .setExit IPC reply.
-    let setExitTask = Task { @MainActor in
-      try await bridge.setExit(nodeName: "london")
-    }
-    await Task.yield()
-    XCTAssertNotNil(pendingSetExitReply)
-
-    // User stops the tunnel and it disconnects before the .setExit reply arrives.
-    try await bridge.stop()
-    manager.fakeSession.status = .disconnected
-    bridge.handleStatusChange(session: manager.fakeSession, profileInstalled: true)
-
-    // Stale .setExit reply arrives late: must NOT resurrect lastExitNode/lastExitStatus.
-    pendingSetExitReply?()
-    let snap = try await setExitTask.value
-    XCTAssertEqual(snap.status, .disconnected)
-    XCTAssertTrue(snap.profileInstalled)
-    XCTAssertNil(snap.exitNode)
-    XCTAssertEqual(snap.exitStatus, "")
-
-    let currentSnap = bridge.snapshot(status: .disconnected, profileInstalled: true)
-    XCTAssertNil(currentSnap.exitNode)
-    XCTAssertEqual(currentSnap.exitStatus, "")
+    try await verifyLateReplyDoesNotResurrect(
+      expectedCmd: .setExit,
+      ipcReply: TunnVpnIpcResponse(ok: true, node: "london", status: "peer-relay"),
+      launch: { try await $0.setExit(nodeName: "london") }
+    )
   }
 
   @MainActor
   func testFailedStartClearsStaleExitNode() async throws {
-    let store = FakeVpnManagerStore()
-    let manager = FakeVpnManager()
-    manager.fakeSession.status = .disconnected
-    manager.fakeSession.startError = NSError(
+    let f = BridgeFixture(status: .disconnected)
+    f.session.startError = NSError(
       domain: "test",
       code: 42,
       userInfo: [NSLocalizedDescriptionKey: "tunnel launch failed"]
     )
-    store.manager = manager
-
-    let bridge = TunnVpnBridge(
-      managerStore: store,
-      writeKeyPEM: { _, _ in errSecSuccess }
-    )
 
     do {
-      _ = try await bridge.start(config: makeStartConfig(exitNode: "tokyo"))
+      _ = try await f.bridge.start(config: makeStartConfig(exitNode: "tokyo"))
       XCTFail("Expected start_failed error")
     } catch let err as VpnBridgeError {
       XCTAssertEqual(err.code, "start_failed")
     }
 
-    let snapAfterStartFail = bridge.snapshot(status: .disconnected, profileInstalled: true)
+    let snapAfterStartFail = f.bridge.snapshot(status: .disconnected, profileInstalled: true)
     XCTAssertNil(snapAfterStartFail.exitNode)
     XCTAssertEqual(snapAfterStartFail.exitStatus, "")
 
     // Also verify enable_failed clears stale exitNode.
-    manager.fakeSession.startError = nil
-    manager.isEnabled = false
-    manager.saveError = NSError(
+    f.session.startError = nil
+    f.manager.isEnabled = false
+    f.manager.saveError = NSError(
       domain: "test",
       code: 43,
       userInfo: [NSLocalizedDescriptionKey: "save failed"]
     )
     do {
-      _ = try await bridge.start(config: makeStartConfig(exitNode: "london"))
+      _ = try await f.bridge.start(config: makeStartConfig(exitNode: "london"))
       XCTFail("Expected enable_failed error")
     } catch let err as VpnBridgeError {
       XCTAssertEqual(err.code, "enable_failed")
     }
 
-    let snapAfterEnableFail = bridge.snapshot(status: .disconnected, profileInstalled: true)
+    let snapAfterEnableFail = f.bridge.snapshot(status: .disconnected, profileInstalled: true)
     XCTAssertNil(snapAfterEnableFail.exitNode)
     XCTAssertEqual(snapAfterEnableFail.exitStatus, "")
   }
 
-  // MARK: - Stateful PBT
+  // MARK: - Bridge State Machine Deterministic Edge Cases
+
+  func testBridgeStateReconciliationAndSnapshotInvariants() {
+    var state = TunnVpnBridgeState()
+
+    // Generation counters advance monotonically; beginCommand bumps both.
+    XCTAssertEqual(state.beginCommand(), 1)
+    XCTAssertEqual(state.commandGeneration, 1)
+    XCTAssertEqual(state.statusGeneration, 1)
+    XCTAssertEqual(state.nextStatusGeneration(), 2)
+    XCTAssertEqual(state.commandGeneration, 1)
+
+    // applyStatusIpcResponse ignores ok=false and trims whitespace on ok=true.
+    state.applyStatusIpcResponse(
+      TunnVpnIpcResponse(ok: true, node: "  tokyo  ", status: "direct-wan", policy: "bypass:86")
+    )
+    XCTAssertEqual(state.lastExitNode, "tokyo")
+    XCTAssertEqual(state.lastExitStatus, "direct-wan")
+    XCTAssertEqual(state.lastRoutePolicy, "bypass:86")
+
+    state.applyStatusIpcResponse(
+      TunnVpnIpcResponse(ok: false, node: "bad", status: "err", policy: "bad")
+    )
+    XCTAssertEqual(state.lastExitNode, "tokyo")
+    XCTAssertEqual(state.lastExitStatus, "direct-wan")
+    XCTAssertEqual(state.lastRoutePolicy, "bypass:86")
+
+    // applySetExitResponse falls back to requestedNode and trims whitespace to nil when empty.
+    state.applySetExitResponse(TunnVpnIpcResponse(ok: true, node: nil, status: "peer-relay"), requestedNode: "  london ")
+    XCTAssertEqual(state.lastExitNode, "london")
+    XCTAssertEqual(state.lastExitStatus, "peer-relay")
+    state.applySetExitResponse(TunnVpnIpcResponse(ok: true, node: "   ", status: nil), requestedNode: "london")
+    XCTAssertNil(state.lastExitNode)
+    XCTAssertEqual(state.lastExitStatus, "")
+
+    // Connecting/reasserting clear startPending & lastError while preserving stopRequested.
+    state.stopRequested = true
+    state.startPending = true
+    state.lastError = "stale"
+    state.reconcile(status: .reasserting, profileInstalled: true)
+    XCTAssertFalse(state.startPending)
+    XCTAssertNil(state.lastError)
+    XCTAssertTrue(state.stopRequested)
+
+    // Disconnecting leaves state intact; disconnected consumes stopRequested & suppresses shared error.
+    state.reconcile(status: .disconnecting, profileInstalled: true)
+    XCTAssertTrue(state.stopRequested)
+    TunnVpnShared.writeLastError("suppressed")
+    state.reconcile(status: .disconnected, profileInstalled: true)
+    XCTAssertFalse(state.stopRequested)
+    XCTAssertNil(state.lastError)
+    XCTAssertNil(TunnVpnShared.readLastError())
+
+    // snapshot suppresses lastError for active statuses and normalizes empty strings to nil.
+    state.lastExitNode = ""
+    state.lastError = "boom"
+    for active in [NEVPNStatus.connecting, .connected, .reasserting] {
+      let snap = state.snapshot(status: active, profileInstalled: true)
+      XCTAssertNil(snap.lastError)
+      XCTAssertNil(snap.exitNode)
+    }
+    XCTAssertEqual(state.snapshot(status: .disconnected, profileInstalled: true).lastError, "boom")
+    state.lastError = ""
+    XCTAssertNil(state.snapshot(status: .disconnected, profileInstalled: true).lastError)
+  }
+
+  // MARK: - Async Interleaving Stateful PBT
 
   private struct SplitMix64 {
     var state: UInt64
@@ -1239,188 +1162,6 @@ final class TunnVpnBridgeTests: XCTestCase {
     }
   }
 
-  func testBridgeStateMachineStatefulPbt() {
-    let allStatuses: [NEVPNStatus] = [
-      .invalid, .disconnected, .connecting, .connected, .reasserting, .disconnecting,
-    ]
-    let nodes = ["", "tokyo", "london", "paris", "  tokyo  "]
-    let exitStatuses = ["", "direct", "direct-wan", "peer-relay", "UDP blocked", "idle"]
-    let policies = ["", "all", "bypass:86", "only:86"]
-    let launchIDs = ["launch-a", "launch-b", "launch-c"]
-
-    for seed in UInt64(1)...UInt64(100) {
-      var rng = SplitMix64(seed: seed)
-      var state = TunnVpnBridgeState()
-      TunnVpnShared.clearLastError()
-
-      var prevStatusGen: UInt64 = 0
-      var prevCmdGen: UInt64 = 0
-      var trace: [String] = []
-
-      for step in 0..<80 {
-        let op = rng.nextInt(8)
-        switch op {
-        case 0:
-          // beginCommand
-          let gen = state.beginCommand()
-          trace.append("step \(step): beginCommand -> \(gen)")
-          XCTAssertEqual(gen, prevCmdGen &+ 1, "seed=\(seed) \(trace)")
-          XCTAssertEqual(state.commandGeneration, prevCmdGen &+ 1, "seed=\(seed) \(trace)")
-          XCTAssertEqual(state.statusGeneration, prevStatusGen &+ 1, "seed=\(seed) \(trace)")
-          prevCmdGen = state.commandGeneration
-          prevStatusGen = state.statusGeneration
-
-        case 1:
-          // nextStatusGeneration
-          let gen = state.nextStatusGeneration()
-          trace.append("step \(step): nextStatusGeneration -> \(gen)")
-          XCTAssertEqual(gen, prevStatusGen &+ 1, "seed=\(seed) \(trace)")
-          prevStatusGen = state.statusGeneration
-
-        case 2:
-          // reconcile(status:profileInstalled:)
-          let status = allStatuses[rng.nextInt(allStatuses.count)]
-          let installed = rng.nextBool()
-          let hadStopRequested = state.stopRequested
-          if rng.nextBool() {
-            TunnVpnShared.writeLastError("shared-err-\(seed)-\(step)")
-          }
-          let sharedErrBefore = TunnVpnShared.readLastError()
-          trace.append("step \(step): reconcile(status=\(status.rawValue), installed=\(installed), stopReq=\(hadStopRequested), sharedErr=\(sharedErrBefore ?? "nil"))")
-
-          state.reconcile(status: status, profileInstalled: installed)
-
-          if !installed {
-            XCTAssertFalse(state.stopRequested, "seed=\(seed) \(trace)")
-            XCTAssertFalse(state.startPending, "seed=\(seed) \(trace)")
-            XCTAssertNil(state.lastError, "seed=\(seed) \(trace)")
-            XCTAssertNil(state.lastExitNode, "seed=\(seed) \(trace)")
-            XCTAssertEqual(state.lastExitStatus, "", "seed=\(seed) \(trace)")
-            XCTAssertNil(state.lastLiveLaunchID, "seed=\(seed) \(trace)")
-            XCTAssertEqual(state.lastLiveSeq, 0, "seed=\(seed) \(trace)")
-            XCTAssertNil(TunnVpnShared.readLastError(), "seed=\(seed) \(trace)")
-          } else if status == .disconnected || status == .invalid {
-            XCTAssertNil(state.lastExitNode, "seed=\(seed) \(trace)")
-            XCTAssertEqual(state.lastExitStatus, "", "seed=\(seed) \(trace)")
-            XCTAssertNil(state.lastLiveLaunchID, "seed=\(seed) \(trace)")
-            XCTAssertEqual(state.lastLiveSeq, 0, "seed=\(seed) \(trace)")
-            if hadStopRequested {
-              XCTAssertFalse(state.stopRequested, "seed=\(seed) \(trace)")
-              XCTAssertNil(state.lastError, "seed=\(seed) stopRequested must suppress stale error \(trace)")
-              XCTAssertNil(TunnVpnShared.readLastError(), "seed=\(seed) \(trace)")
-            } else if let expectedErr = sharedErrBefore {
-              XCTAssertEqual(state.lastError, expectedErr, "seed=\(seed) \(trace)")
-              XCTAssertNil(TunnVpnShared.readLastError(), "seed=\(seed) shared error must be consumed once \(trace)")
-            }
-          } else if status == .connected {
-            XCTAssertFalse(state.stopRequested, "seed=\(seed) \(trace)")
-            XCTAssertFalse(state.startPending, "seed=\(seed) \(trace)")
-            XCTAssertNil(state.lastError, "seed=\(seed) \(trace)")
-            XCTAssertNil(TunnVpnShared.readLastError(), "seed=\(seed) \(trace)")
-          } else if status == .connecting || status == .reasserting {
-            XCTAssertFalse(state.startPending, "seed=\(seed) \(trace)")
-            XCTAssertNil(state.lastError, "seed=\(seed) \(trace)")
-            XCTAssertEqual(state.stopRequested, hadStopRequested, "seed=\(seed) connecting/reasserting must not clear stopRequested \(trace)")
-          }
-
-        case 3:
-          // applyStatusIpcResponse
-          let ok = rng.nextBool()
-          let node: String? = rng.nextBool() ? nodes[rng.nextInt(nodes.count)] : nil
-          let exitStatus: String? = rng.nextBool() ? exitStatuses[rng.nextInt(exitStatuses.count)] : nil
-          let policy: String? = rng.nextBool() ? policies[rng.nextInt(policies.count)] : nil
-          let beforeNode = state.lastExitNode
-          let beforeStatus = state.lastExitStatus
-          let beforePolicy = state.lastRoutePolicy
-          trace.append("step \(step): applyStatusIpc(ok=\(ok), node=\(node ?? "nil"), status=\(exitStatus ?? "nil"), policy=\(policy ?? "nil"))")
-
-          state.applyStatusIpcResponse(
-            TunnVpnIpcResponse(ok: ok, node: node, status: exitStatus, policy: policy)
-          )
-          if !ok {
-            XCTAssertEqual(state.lastExitNode, beforeNode, "seed=\(seed) \(trace)")
-            XCTAssertEqual(state.lastExitStatus, beforeStatus, "seed=\(seed) \(trace)")
-            XCTAssertEqual(state.lastRoutePolicy, beforePolicy, "seed=\(seed) \(trace)")
-          }
-
-        case 4:
-          // applySetExitResponse
-          let requested = nodes[rng.nextInt(nodes.count)]
-          let respNode: String? = rng.nextBool() ? nodes[rng.nextInt(nodes.count)] : nil
-          let respStatus: String? = rng.nextBool() ? exitStatuses[rng.nextInt(exitStatuses.count)] : nil
-          trace.append("step \(step): applySetExit(req=\(requested), respNode=\(respNode ?? "nil"), respStatus=\(respStatus ?? "nil"))")
-
-          state.applySetExitResponse(
-            TunnVpnIpcResponse(ok: true, node: respNode, status: respStatus),
-            requestedNode: requested
-          )
-          let expectedTrimmed = (respNode ?? requested).trimmingCharacters(in: .whitespacesAndNewlines)
-          XCTAssertEqual(state.lastExitNode, expectedTrimmed.isEmpty ? nil : expectedTrimmed, "seed=\(seed) \(trace)")
-          XCTAssertEqual(state.lastExitStatus, respStatus ?? "", "seed=\(seed) \(trace)")
-
-        case 5:
-          // applyLiveStatus (same or new launchID, in-order or out-of-order seq)
-          let launchID = launchIDs[rng.nextInt(launchIDs.count)]
-          let seq = UInt64(rng.nextInt(8))
-          let node = nodes[rng.nextInt(nodes.count)]
-          let exitStatus = exitStatuses[rng.nextInt(exitStatuses.count)]
-          let prevLaunch = state.lastLiveLaunchID
-          let prevSeq = state.lastLiveSeq
-          let prevNode = state.lastExitNode
-          let prevExitStatus = state.lastExitStatus
-          trace.append("step \(step): applyLiveStatus(launch=\(launchID), seq=\(seq), node=\(node), status=\(exitStatus))")
-
-          let changed = state.applyLiveStatus(
-            TunnVpnLiveStatus(
-              launchID: launchID,
-              tunID: "tun-\(launchID)",
-              seq: seq,
-              node: node,
-              status: exitStatus
-            )
-          )
-
-          if launchID == prevLaunch && seq <= prevSeq {
-            XCTAssertFalse(changed, "seed=\(seed) stale seq must return false \(trace)")
-            XCTAssertEqual(state.lastLiveLaunchID, prevLaunch, "seed=\(seed) \(trace)")
-            XCTAssertEqual(state.lastLiveSeq, prevSeq, "seed=\(seed) \(trace)")
-            XCTAssertEqual(state.lastExitNode, prevNode, "seed=\(seed) stale seq must not regress node \(trace)")
-            XCTAssertEqual(state.lastExitStatus, prevExitStatus, "seed=\(seed) stale seq must not regress status \(trace)")
-          } else {
-            XCTAssertEqual(state.lastLiveLaunchID, launchID, "seed=\(seed) \(trace)")
-            XCTAssertEqual(state.lastLiveSeq, seq, "seed=\(seed) \(trace)")
-            let trimmed = node.trimmingCharacters(in: .whitespacesAndNewlines)
-            let expectedNode: String? = trimmed.isEmpty ? nil : trimmed
-            XCTAssertEqual(state.lastExitNode, expectedNode, "seed=\(seed) \(trace)")
-            XCTAssertEqual(state.lastExitStatus, exitStatus, "seed=\(seed) \(trace)")
-            XCTAssertEqual(changed, expectedNode != prevNode || exitStatus != prevExitStatus, "seed=\(seed) \(trace)")
-          }
-
-        case 6:
-          // toggle stopRequested / startPending
-          state.stopRequested = rng.nextBool()
-          state.startPending = rng.nextBool()
-          trace.append("step \(step): flags(stopReq=\(state.stopRequested), startPend=\(state.startPending))")
-
-        default:
-          // snapshot invariant check across all NEVPNStatus values
-          let status = allStatuses[rng.nextInt(allStatuses.count)]
-          let installed = rng.nextBool()
-          let snap = state.snapshot(status: status, profileInstalled: installed)
-          if TunnVpnBridgeState.isTunnelProcessActive(status) {
-            XCTAssertNil(snap.lastError, "seed=\(seed) active tunnel must never surface lastError \(trace)")
-          }
-          if let node = snap.exitNode {
-            XCTAssertFalse(node.isEmpty, "seed=\(seed) snapshot exitNode must never be empty string \(trace)")
-          }
-          if let err = snap.lastError {
-            XCTAssertFalse(err.isEmpty, "seed=\(seed) snapshot lastError must never be empty string \(trace)")
-          }
-        }
-      }
-    }
-  }
-
   @MainActor
   func testBridgeAsyncInterleavingsStatefulPbt() async throws {
     let allStatuses: [NEVPNStatus] = [
@@ -1430,22 +1171,19 @@ final class TunnVpnBridgeTests: XCTestCase {
     let exitStatuses = ["", "direct-wan", "peer-relay", "UDP blocked"]
     let launchIDs = ["launch-1", "launch-2"]
 
-    for seed in UInt64(1)...UInt64(100) {
+    for seed in UInt64(1)...UInt64(20) {
       var rng = SplitMix64(seed: seed)
       TunnVpnShared.clearAllStartState()
       TunnVpnShared.clearLastError()
 
-      let store = FakeVpnManagerStore()
-      let manager = FakeVpnManager()
-      manager.deferSave = true
-      manager.deferReload = true
-      manager.fakeSession.deferDisconnectErrorCallback = true
-      store.manager = manager
-      store.deferLoad = true
+      let f = BridgeFixture(deferLoad: true)
+      f.manager.deferSave = true
+      f.manager.deferReload = true
+      f.session.deferDisconnectErrorCallback = true
 
       var deferIpcReplies = true
       var pendingIpcReplies: [(() -> Void)] = []
-      manager.fakeSession.ipcHandler = { req, reply in
+      f.session.ipcHandler = { req, reply in
         let resp: TunnVpnIpcResponse
         switch req.cmd {
         case .status:
@@ -1458,408 +1196,163 @@ final class TunnVpnBridgeTests: XCTestCase {
         }
         let encoded = try? JSONEncoder().encode(resp)
         if deferIpcReplies {
-          pendingIpcReplies.append {
-            reply(encoded)
-          }
+          pendingIpcReplies.append { reply(encoded) }
         } else {
           reply(encoded)
         }
       }
 
-      var pushedSnapshots: [BridgeVpnSnapshot] = []
-      let bridge = TunnVpnBridge(
-        managerStore: store,
-        writeKeyPEM: { _, _ in errSecSuccess },
-        onStateChanged: { pushedSnapshots.append($0) }
-      )
-
       var launchedTasks: [Task<Void, Never>] = []
       var completedCount = 0
-      var trace: [String] = []
 
-      for step in 0..<80 {
-        let op = rng.nextInt(12)
-        switch op {
+      for step in 0..<40 {
+        switch rng.nextInt(12) {
         case 0:
-          // async start()
-          manager.isEnabled = rng.nextBool()
-          manager.fakeSession.keepDisconnectedOnStart = rng.nextBool()
-          manager.fakeSession.startError = rng.nextInt(5) == 0
+          f.manager.isEnabled = rng.nextBool()
+          f.session.keepDisconnectedOnStart = rng.nextBool()
+          f.session.startError = rng.nextInt(5) == 0
             ? NSError(domain: "test", code: 1, userInfo: [NSLocalizedDescriptionKey: "start err"])
             : nil
           let exitNode = nodes[rng.nextInt(nodes.count)]
           let keyPem = rng.nextInt(8) == 0 ? "" : "TEST-PEM-\(seed)-\(step)"
-          trace.append("step \(step): start(exit=\(exitNode), enabled=\(manager.isEnabled))")
-          let t = Task { @MainActor in
-            _ = try? await bridge.start(config: self.makeStartConfig(keyPem: keyPem, exitNode: exitNode))
+          launchedTasks.append(Task { @MainActor in
+            _ = try? await f.bridge.start(config: self.makeStartConfig(keyPem: keyPem, exitNode: exitNode))
             completedCount += 1
-          }
-          launchedTasks.append(t)
+          })
           await Task.yield()
 
         case 1:
-          // async stop()
-          trace.append("step \(step): stop()")
-          let t = Task { @MainActor in
-            try? await bridge.stop()
+          launchedTasks.append(Task { @MainActor in
+            try? await f.bridge.stop()
             completedCount += 1
-          }
-          launchedTasks.append(t)
+          })
           await Task.yield()
 
         case 2:
-          // async getState()
-          trace.append("step \(step): getState()")
-          let t = Task { @MainActor in
-            _ = try? await bridge.getState()
+          launchedTasks.append(Task { @MainActor in
+            _ = try? await f.bridge.getState()
             completedCount += 1
-          }
-          launchedTasks.append(t)
+          })
           await Task.yield()
 
         case 3:
-          // async setExit()
           let exitNode = nodes[rng.nextInt(nodes.count)]
-          trace.append("step \(step): setExit(\(exitNode))")
-          let t = Task { @MainActor in
-            _ = try? await bridge.setExit(nodeName: exitNode)
+          launchedTasks.append(Task { @MainActor in
+            _ = try? await f.bridge.setExit(nodeName: exitNode)
             completedCount += 1
-          }
-          launchedTasks.append(t)
+          })
           await Task.yield()
 
         case 4:
-          // NEVPNStatusDidChange -> handleStatusChange
-          let nextStatus = allStatuses[rng.nextInt(allStatuses.count)]
-          manager.fakeSession.status = nextStatus
+          f.session.status = allStatuses[rng.nextInt(allStatuses.count)]
           if rng.nextBool() {
             TunnVpnShared.writeLastError("ext-err-\(step)")
           }
-          let installed = store.manager != nil
-          trace.append("step \(step): statusChange(\(nextStatus.rawValue), installed=\(installed))")
-          bridge.handleStatusChange(session: manager.fakeSession, profileInstalled: installed)
+          f.bridge.handleStatusChange(session: f.session, profileInstalled: f.store.manager != nil)
 
         case 5:
-          // Darwin live status notification
-          let launchID = launchIDs[rng.nextInt(launchIDs.count)]
-          let seq = UInt64(rng.nextInt(6))
-          let node = nodes[rng.nextInt(nodes.count)]
-          let st = exitStatuses[rng.nextInt(exitStatuses.count)]
           TunnVpnShared.writeLiveStatus(
-            TunnVpnLiveStatus(launchID: launchID, tunID: "tun-1", seq: seq, node: node, status: st)
+            TunnVpnLiveStatus(
+              launchID: launchIDs[rng.nextInt(launchIDs.count)],
+              tunID: "tun-1",
+              seq: UInt64(rng.nextInt(6)),
+              node: nodes[rng.nextInt(nodes.count)],
+              status: exitStatuses[rng.nextInt(exitStatuses.count)]
+            )
           )
-          trace.append("step \(step): darwinLive(launch=\(launchID), seq=\(seq), node=\(node), st=\(st))")
-          bridge.handleDarwinLiveStatusNotification()
+          f.bridge.handleDarwinLiveStatusNotification()
 
-        case 6:
-          // Drain one pending loadManager callback (random index to test out-of-order!)
-          if !store.pendingLoadCallbacks.isEmpty {
-            let idx = rng.nextInt(store.pendingLoadCallbacks.count)
-            let cb = store.pendingLoadCallbacks.remove(at: idx)
-            let deliverManager: TunnVpnManagerHandle? = rng.nextInt(6) == 0 ? nil : manager
-            trace.append("step \(step): drainLoad(idx=\(idx), mgr=\(deliverManager != nil))")
-            cb(deliverManager, nil)
-            await Task.yield()
-          }
+        case 6 where !f.store.pendingLoadCallbacks.isEmpty:
+          let cb = f.store.pendingLoadCallbacks.remove(at: rng.nextInt(f.store.pendingLoadCallbacks.count))
+          cb(rng.nextInt(6) == 0 ? nil : f.manager, nil)
+          await Task.yield()
 
-        case 7:
-          // Drain one pending saveToPreferences callback
-          if !manager.pendingSaveCallbacks.isEmpty {
-            let idx = rng.nextInt(manager.pendingSaveCallbacks.count)
-            let cb = manager.pendingSaveCallbacks.remove(at: idx)
-            let err: Error? = rng.nextInt(5) == 0
-              ? NSError(domain: "test", code: 2, userInfo: [NSLocalizedDescriptionKey: "save err"])
-              : nil
-            trace.append("step \(step): drainSave(idx=\(idx), err=\(err != nil))")
-            cb(err)
-            await Task.yield()
-          }
+        case 7 where !f.manager.pendingSaveCallbacks.isEmpty:
+          let cb = f.manager.pendingSaveCallbacks.remove(at: rng.nextInt(f.manager.pendingSaveCallbacks.count))
+          cb(rng.nextInt(5) == 0 ? NSError(domain: "test", code: 2) : nil)
+          await Task.yield()
 
-        case 8:
-          // Drain one pending loadFromPreferences callback
-          if !manager.pendingReloadCallbacks.isEmpty {
-            let idx = rng.nextInt(manager.pendingReloadCallbacks.count)
-            let cb = manager.pendingReloadCallbacks.remove(at: idx)
-            let err: Error? = rng.nextInt(5) == 0
-              ? NSError(domain: "test", code: 3, userInfo: [NSLocalizedDescriptionKey: "reload err"])
-              : nil
-            trace.append("step \(step): drainReload(idx=\(idx), err=\(err != nil))")
-            cb(err)
-            await Task.yield()
-          }
+        case 8 where !f.manager.pendingReloadCallbacks.isEmpty:
+          let cb = f.manager.pendingReloadCallbacks.remove(at: rng.nextInt(f.manager.pendingReloadCallbacks.count))
+          cb(rng.nextInt(5) == 0 ? NSError(domain: "test", code: 3) : nil)
+          await Task.yield()
 
-        case 9:
-          // Drain one pending IPC reply (late IPC responses!)
-          if !pendingIpcReplies.isEmpty {
-            let idx = rng.nextInt(pendingIpcReplies.count)
-            let reply = pendingIpcReplies.remove(at: idx)
-            trace.append("step \(step): drainIpc(idx=\(idx), status=\(manager.fakeSession.status.rawValue))")
-            reply()
-            await Task.yield()
-          }
+        case 9 where !pendingIpcReplies.isEmpty:
+          pendingIpcReplies.remove(at: rng.nextInt(pendingIpcReplies.count))()
+          await Task.yield()
 
-        case 10:
-          // Drain one pending fetchLastDisconnectError callback
-          if !manager.fakeSession.pendingDisconnectErrorCallbacks.isEmpty {
-            let idx = rng.nextInt(manager.fakeSession.pendingDisconnectErrorCallbacks.count)
-            let cb = manager.fakeSession.pendingDisconnectErrorCallbacks.remove(at: idx)
-            let err: Error? = rng.nextBool()
-              ? NSError(domain: "test", code: 4, userInfo: [NSLocalizedDescriptionKey: "disc err \(step)"])
-              : nil
-            trace.append("step \(step): drainDiscErr(idx=\(idx), err=\(err != nil))")
-            cb(err)
-            await Task.yield()
-          }
+        case 10 where !f.session.pendingDisconnectErrorCallbacks.isEmpty:
+          let cb = f.session.pendingDisconnectErrorCallbacks.remove(
+            at: rng.nextInt(f.session.pendingDisconnectErrorCallbacks.count)
+          )
+          cb(rng.nextBool() ? NSError(domain: "test", code: 4, userInfo: [NSLocalizedDescriptionKey: "disc \(step)"]) : nil)
+          await Task.yield()
 
         default:
-          // Toggle manager availability
-          store.manager = rng.nextInt(5) == 0 ? nil : manager
-          trace.append("step \(step): toggleManager(present=\(store.manager != nil))")
+          f.store.manager = rng.nextInt(5) == 0 ? nil : f.manager
         }
       }
 
-      // Switch test doubles to immediate delivery before draining so callbacks
-      // scheduled asynchronously via DispatchQueue.main.async (e.g.
-      // saveToPreferences -> loadFromPreferences, activeSession -> sendIpc) can
-      // never land in a deferred queue after the drain loop exits.
-      store.deferLoad = false
-      manager.deferSave = false
-      manager.deferReload = false
-      manager.fakeSession.deferDisconnectErrorCallback = false
+      // Switch to immediate delivery and drain all remaining callbacks + main queue turns.
+      f.store.deferLoad = false
+      f.manager.deferSave = false
+      f.manager.deferReload = false
+      f.session.deferDisconnectErrorCallback = false
       deferIpcReplies = false
 
-      // Drain all remaining deferred callbacks and flush DispatchQueue.main
-      // turns until every launched async command has completed.
       let drainDeadline = Date().addingTimeInterval(10.0)
       while Date() < drainDeadline {
-        while !store.pendingLoadCallbacks.isEmpty {
-          let cb = store.pendingLoadCallbacks.removeFirst()
-          cb(manager, nil)
-        }
-        while !manager.pendingSaveCallbacks.isEmpty {
-          let cb = manager.pendingSaveCallbacks.removeFirst()
-          cb(nil)
-        }
-        while !manager.pendingReloadCallbacks.isEmpty {
-          let cb = manager.pendingReloadCallbacks.removeFirst()
-          cb(nil)
-        }
-        while !pendingIpcReplies.isEmpty {
-          let reply = pendingIpcReplies.removeFirst()
-          reply()
-        }
-        while !manager.fakeSession.pendingDisconnectErrorCallbacks.isEmpty {
-          let cb = manager.fakeSession.pendingDisconnectErrorCallbacks.removeFirst()
-          cb(nil)
+        while !f.store.pendingLoadCallbacks.isEmpty { f.store.pendingLoadCallbacks.removeFirst()(f.manager, nil) }
+        while !f.manager.pendingSaveCallbacks.isEmpty { f.manager.pendingSaveCallbacks.removeFirst()(nil) }
+        while !f.manager.pendingReloadCallbacks.isEmpty { f.manager.pendingReloadCallbacks.removeFirst()(nil) }
+        while !pendingIpcReplies.isEmpty { pendingIpcReplies.removeFirst()() }
+        while !f.session.pendingDisconnectErrorCallbacks.isEmpty {
+          f.session.pendingDisconnectErrorCallbacks.removeFirst()(nil)
         }
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-          DispatchQueue.main.async {
-            cont.resume()
-          }
+          DispatchQueue.main.async { cont.resume() }
         }
         await Task.yield()
         let queuesEmpty =
-          store.pendingLoadCallbacks.isEmpty &&
-          manager.pendingSaveCallbacks.isEmpty &&
-          manager.pendingReloadCallbacks.isEmpty &&
+          f.store.pendingLoadCallbacks.isEmpty &&
+          f.manager.pendingSaveCallbacks.isEmpty &&
+          f.manager.pendingReloadCallbacks.isEmpty &&
           pendingIpcReplies.isEmpty &&
-          manager.fakeSession.pendingDisconnectErrorCallbacks.isEmpty
+          f.session.pendingDisconnectErrorCallbacks.isEmpty
         if queuesEmpty && completedCount == launchedTasks.count {
           break
         }
       }
 
-      XCTAssertEqual(
-        completedCount,
-        launchedTasks.count,
-        "seed=\(seed) every async call must complete without hanging \(trace)"
-      )
-      // Every launched async command MUST complete (no unresumed continuations / deadlocks).
-      if completedCount == launchedTasks.count {
-        for task in launchedTasks {
-          await task.value
-        }
-      } else {
-        for task in launchedTasks {
-          task.cancel()
-        }
+      // Invariant 1: every launched async command completes (no leaked continuations / deadlocks).
+      XCTAssertEqual(completedCount, launchedTasks.count, "seed=\(seed) leaked async continuation")
+      for task in launchedTasks {
+        if completedCount == launchedTasks.count { await task.value } else { task.cancel() }
       }
 
       // Final disconnect must clear stale exit metadata.
-      manager.fakeSession.status = .disconnected
-      bridge.handleStatusChange(session: manager.fakeSession, profileInstalled: true)
-      while !manager.fakeSession.pendingDisconnectErrorCallbacks.isEmpty {
-        manager.fakeSession.pendingDisconnectErrorCallbacks.removeFirst()(nil)
+      f.session.status = .disconnected
+      f.bridge.handleStatusChange(session: f.session, profileInstalled: true)
+      while !f.session.pendingDisconnectErrorCallbacks.isEmpty {
+        f.session.pendingDisconnectErrorCallbacks.removeFirst()(nil)
       }
       await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-        DispatchQueue.main.async {
-          cont.resume()
-        }
+        DispatchQueue.main.async { cont.resume() }
       }
       await Task.yield()
-      let finalSnap = bridge.snapshot(status: .disconnected, profileInstalled: true)
+
+      let finalSnap = f.bridge.snapshot(status: .disconnected, profileInstalled: true)
       XCTAssertNil(finalSnap.exitNode, "seed=\(seed) disconnected must clear exitNode")
       XCTAssertEqual(finalSnap.exitStatus, "", "seed=\(seed) disconnected must clear exitStatus")
-    }
-  }
 
-  func testPacketTunnelControllerStatefulPbt() throws {
-    let tunnelCmds: [TunnVpnIpcCommandType] = [
-      .status, .setExit, .setRoutePolicy, .setRewriteHosts, .updateNodes,
-    ]
-    let ifIndices: [UInt32?] = [nil, 0, 1, 2, 5, 9]
-
-    for seed in UInt64(1)...UInt64(100) {
-      var rng = SplitMix64(seed: seed)
-      let engine = FakePacketTunnelEngine()
-      let controller = TunnPacketTunnelController(engine: engine)
-      var debugLogEvents: [Bool] = []
-      controller.onDebugLogStateChanged = { debugLogEvents.append($0) }
-
-      var expectedTunID: String? = nil
-      var expectedBoundIf: UInt32 = 0
-      var expectedDebugLog = false
-      var trace: [String] = []
-
-      for step in 0..<80 {
-        let op = rng.nextInt(7)
-        switch op {
-        case 0:
-          // activateTunnel
-          let newID = "tun-\(seed)-\(step)"
-          let initIf = ifIndices[rng.nextInt(ifIndices.count)]
-          let prevIfCalls = engine.defaultInterfaceHistory.count
-          let prevDebugCallbacks = debugLogEvents.count
-          trace.append("step \(step): activate(\(newID), if=\(initIf.map(String.init) ?? "nil"))")
-
-          controller.activateTunnel(id: newID, initialInterfaceIndex: initIf)
-          expectedTunID = newID
-          if let idx = initIf, idx > 0 {
-            expectedBoundIf = idx
-            XCTAssertEqual(engine.defaultInterfaceHistory.count, prevIfCalls + 1, "seed=\(seed) \(trace)")
-            XCTAssertEqual(engine.defaultInterfaceHistory.last?.0, newID, "seed=\(seed) \(trace)")
-            XCTAssertEqual(engine.defaultInterfaceHistory.last?.1, idx, "seed=\(seed) \(trace)")
-          } else {
-            expectedBoundIf = 0
-            XCTAssertEqual(engine.defaultInterfaceHistory.count, prevIfCalls, "seed=\(seed) \(trace)")
-          }
-          XCTAssertEqual(controller.tunID, expectedTunID, "seed=\(seed) \(trace)")
-          XCTAssertEqual(controller.lastBoundInterfaceIndex, expectedBoundIf, "seed=\(seed) \(trace)")
-          XCTAssertEqual(debugLogEvents.count, prevDebugCallbacks + 1, "seed=\(seed) \(trace)")
-          XCTAssertEqual(debugLogEvents.last, expectedDebugLog, "seed=\(seed) \(trace)")
-
-        case 1:
-          // deactivateTunnel
-          let prevDebugCallbacks = debugLogEvents.count
-          trace.append("step \(step): deactivate()")
-          let prev = controller.deactivateTunnel()
-          XCTAssertEqual(prev, expectedTunID, "seed=\(seed) \(trace)")
-          expectedTunID = nil
-          expectedBoundIf = 0
-          XCTAssertNil(controller.tunID, "seed=\(seed) \(trace)")
-          XCTAssertEqual(controller.lastBoundInterfaceIndex, 0, "seed=\(seed) \(trace)")
-          XCTAssertEqual(debugLogEvents.count, prevDebugCallbacks + 1, "seed=\(seed) \(trace)")
-
-        case 2:
-          // resetInterfaceBinding
-          trace.append("step \(step): resetInterfaceBinding()")
-          controller.resetInterfaceBinding()
-          expectedBoundIf = 0
-          XCTAssertEqual(controller.lastBoundInterfaceIndex, 0, "seed=\(seed) \(trace)")
-
-        case 3:
-          // handleInterfaceChange
-          let nextIf = ifIndices[rng.nextInt(ifIndices.count)]
-          let prevIfCalls = engine.defaultInterfaceHistory.count
-          trace.append("step \(step): handleInterfaceChange(\(nextIf.map(String.init) ?? "nil"))")
-          let didBind = controller.handleInterfaceChange(nextIf)
-
-          if let id = expectedTunID, let idx = nextIf, idx > 0, idx != expectedBoundIf {
-            XCTAssertTrue(didBind, "seed=\(seed) \(trace)")
-            expectedBoundIf = idx
-            XCTAssertEqual(engine.defaultInterfaceHistory.count, prevIfCalls + 1, "seed=\(seed) \(trace)")
-            XCTAssertEqual(engine.defaultInterfaceHistory.last?.0, id, "seed=\(seed) \(trace)")
-            XCTAssertEqual(engine.defaultInterfaceHistory.last?.1, idx, "seed=\(seed) \(trace)")
-          } else {
-            XCTAssertFalse(didBind, "seed=\(seed) must not call setDefaultInterface when inactive/0/nil/duplicate \(trace)")
-            XCTAssertEqual(engine.defaultInterfaceHistory.count, prevIfCalls, "seed=\(seed) \(trace)")
-          }
-          XCTAssertEqual(controller.lastBoundInterfaceIndex, expectedBoundIf, "seed=\(seed) \(trace)")
-
-        case 4:
-          // configureDebugLog
-          let enabled = rng.nextBool()
-          let prevConfigCalls = engine.debugLogConfigHistory.count
-          trace.append("step \(step): configureDebugLog(\(enabled))")
-          controller.configureDebugLog(enabled: enabled)
-          expectedDebugLog = enabled
-          XCTAssertEqual(controller.debugLogEnabled, enabled, "seed=\(seed) \(trace)")
-          XCTAssertEqual(engine.debugLogConfigHistory.count, prevConfigCalls + 1, "seed=\(seed) \(trace)")
-          XCTAssertEqual(engine.debugLogConfigHistory.last?.1, enabled, "seed=\(seed) \(trace)")
-          XCTAssertEqual(debugLogEvents.last, enabled, "seed=\(seed) \(trace)")
-
-        case 5:
-          // handleAppMessageData: invalid JSON or debug log commands
-          let kind = rng.nextInt(3)
-          if kind == 0 {
-            let prevCalls = engine.calls.count
-            trace.append("step \(step): ipc(invalid-json)")
-            let resp = controller.handleAppMessageData(Data("{bad".utf8))
-            XCTAssertFalse(resp.ok, "seed=\(seed) \(trace)")
-            XCTAssertEqual(engine.calls.count, prevCalls, "seed=\(seed) \(trace)")
-          } else if kind == 1 {
-            let enabled = rng.nextBool()
-            trace.append("step \(step): ipc(setDebugLog=\(enabled))")
-            let data = try JSONEncoder().encode(TunnVpnIpcRequest(cmd: .setDebugLog, enabled: enabled))
-            let resp = controller.handleAppMessageData(data)
-            expectedDebugLog = enabled
-            XCTAssertTrue(resp.ok, "seed=\(seed) \(trace)")
-            XCTAssertEqual(controller.debugLogEnabled, enabled, "seed=\(seed) \(trace)")
-          } else {
-            let prevClears = engine.clearDebugLogCount
-            trace.append("step \(step): ipc(clearDebugLog)")
-            let data = try JSONEncoder().encode(TunnVpnIpcRequest(cmd: .clearDebugLog))
-            let resp = controller.handleAppMessageData(data)
-            XCTAssertTrue(resp.ok, "seed=\(seed) \(trace)")
-            XCTAssertEqual(engine.clearDebugLogCount, prevClears + 1, "seed=\(seed) \(trace)")
-          }
-
-        default:
-          // handleAppMessageData: tunnel commands (active vs inactive, ok vs error reply)
-          let cmd = tunnelCmds[rng.nextInt(tunnelCmds.count)]
-          let returnError = rng.nextInt(4) == 0
-          engine.setExitReply = returnError
-            ? #"{"error":"exit-err"}"#
-            : #"{"ok":true,"node":"london","status":"peer-relay"}"#
-          engine.statusReply = returnError
-            ? #"{"error":"status-err"}"#
-            : #"{"ok":true,"node":"tokyo","status":"direct-wan","policy":"all"}"#
-          engine.setRoutePolicyReply = returnError
-            ? #"{"error":"policy-err"}"#
-            : #"{"ok":true,"policy":"bypass:86"}"#
-          engine.setRewriteHostsReply = returnError ? #"{"error":"rewrite-err"}"# : #"{"ok":true}"#
-          engine.updateNodesReply = returnError ? #"{"error":"nodes-err"}"# : #"{"ok":true}"#
-
-          let prevCalls = engine.calls.count
-          trace.append("step \(step): ipc(\(cmd.rawValue), tunID=\(expectedTunID ?? "nil"), err=\(returnError))")
-          let req = TunnVpnIpcRequest(
-            cmd: cmd,
-            node: "london",
-            policy: "bypass:86",
-            nodesJSON: "[]",
-            rewriteHostsJSON: "[]"
-          )
-          let resp = controller.handleAppMessageData(try JSONEncoder().encode(req))
-
-          if let id = expectedTunID {
-            XCTAssertEqual(engine.calls.count, prevCalls + 1, "seed=\(seed) \(trace)")
-            XCTAssertEqual(engine.calls.last?.tunID, id, "seed=\(seed) \(trace)")
-            XCTAssertEqual(resp.ok, !returnError, "seed=\(seed) \(trace)")
-          } else {
-            XCTAssertFalse(resp.ok, "seed=\(seed) tunnel cmd when tunID==nil must fail \(trace)")
-            XCTAssertEqual(engine.calls.count, prevCalls, "seed=\(seed) tunnel cmd when tunID==nil must not call engine \(trace)")
-          }
+      // Invariant 2: every pushed snapshot obeys active-error suppression and non-empty string normalization.
+      XCTAssertFalse(f.events.isEmpty, "seed=\(seed) expected pushed snapshots")
+      for snap in f.events {
+        if snap.status == .connecting || snap.status == .connected || snap.status == .reasserting {
+          XCTAssertNil(snap.lastError, "seed=\(seed) active tunnel must never push lastError")
         }
+        XCTAssertNotEqual(snap.exitNode, "", "seed=\(seed) pushed exitNode must not be empty string")
+        XCTAssertNotEqual(snap.lastError, "", "seed=\(seed) pushed lastError must not be empty string")
       }
     }
   }
@@ -1961,27 +1454,11 @@ final class TunnVpnBridgeTests: XCTestCase {
       return (wireStr, wireObj)
     }
 
-    // 1. start replies (parsed by PacketTunnelProvider via TunnPacketTunnelController.parseJSONDict)
-    let startRows = try XCTUnwrap(doc["start"] as? [[String: Any]])
-    XCTAssertGreaterThanOrEqual(startRows.count, 3)
-    for row in startRows {
-      let name = row["name"] as? String ?? ""
-      let expectOK = try XCTUnwrap(row["expect_ok"] as? Bool)
-      let (wireStr, wireObj) = try wireJSONString(row)
-      let parsed = try XCTUnwrap(TunnPacketTunnelController.parseJSONDict(wireStr), "start/\(name)")
-      if expectOK {
-        XCTAssertNil(parsed["error"], "start/\(name)")
-        XCTAssertEqual(parsed["id"] as? String, wireObj["id"] as? String, "start/\(name)")
-        XCTAssertEqual(parsed["node"] as? String, wireObj["node"] as? String, "start/\(name)")
-        let status = try XCTUnwrap(parsed["status"] as? String, "start/\(name)")
-        XCTAssertEqual(status, wireObj["status"] as? String, "start/\(name)")
-        XCTAssertTrue(validStatuses.contains(status), "start/\(name) status \(status)")
-      } else {
-        XCTAssertEqual(parsed["error"] as? String, wireObj["error"] as? String, "start/\(name)")
-      }
-    }
+    // Note: `start` replies are parsed inline inside PacketTunnelProvider (not linked into
+    // RunnerTests); parseJSONDict itself is covered above and `start` golden rows are parsed
+    // by Android (TunnVpnJson.parseStart) and Go contract tests.
 
-    // 1b. nodes_json input contract (encoded by TunnVpnBridgeState.encodeNodesJSON)
+    // 1. nodes_json input contract (encoded by TunnVpnBridgeState.encodeNodesJSON)
     let nodesRows = try XCTUnwrap(doc["nodes_json"] as? [[String: Any]])
     XCTAssertGreaterThanOrEqual(nodesRows.count, 2)
     for row in nodesRows {

@@ -16,55 +16,6 @@ import org.mockito.Mockito.verify
 
 class TunnNetworkPathMonitorTest {
 
-    /**
-     * Deterministic virtual-time scheduler for JVM unit tests of bounded
-     * trailing-edge coalescing (debounce + maxWait).
-     */
-    private class VirtualScheduler : NetworkPathScheduler {
-        private data class ScheduledTask(
-            val id: Long,
-            val runAtMs: Long,
-            val task: Runnable,
-            var cancelled: Boolean = false,
-        )
-
-        var nowMs: Long = 0L
-            private set
-        var scheduleCount: Int = 0
-            private set
-        private var nextId: Long = 0L
-        private val tasks = mutableListOf<ScheduledTask>()
-
-        override fun schedule(delayMs: Long, task: Runnable): NetworkPathCancellable {
-            scheduleCount++
-            val entry = ScheduledTask(
-                id = ++nextId,
-                runAtMs = nowMs + delayMs,
-                task = task,
-            )
-            tasks.add(entry)
-            return NetworkPathCancellable { entry.cancelled = true }
-        }
-
-        fun advanceBy(deltaMs: Long) {
-            require(deltaMs >= 0) { "deltaMs must be non-negative" }
-            val targetMs = nowMs + deltaMs
-            while (true) {
-                val next = tasks
-                    .filter { !it.cancelled && it.runAtMs <= targetMs }
-                    .minWithOrNull(compareBy<ScheduledTask> { it.runAtMs }.thenBy { it.id })
-                    ?: break
-                tasks.remove(next)
-                nowMs = next.runAtMs
-                next.task.run()
-            }
-            nowMs = targetMs
-            tasks.removeAll { it.cancelled }
-        }
-
-        fun pendingCount(): Int = tasks.count { !it.cancelled }
-    }
-
     @Test
     fun coalescesTripleCallbackBurstWithinQuietWindow() {
         val scheduler = VirtualScheduler()

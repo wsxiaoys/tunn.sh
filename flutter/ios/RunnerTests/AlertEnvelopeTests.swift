@@ -704,6 +704,8 @@ final class AlertEnvelopeTests: XCTestCase {
         XCTAssertEqual(state.blocked, counts.blocked, "live_activity/\(name)")
         XCTAssertEqual(state.error, counts.error, "live_activity/\(name)")
         XCTAssertEqual(state.done, counts.done, "live_activity/\(name)")
+        XCTAssertEqual(state.isActive, counts.isActive, "live_activity/\(name)")
+        XCTAssertEqual(state.display, TunnLiveActivityDisplay.from(counts), "live_activity/\(name)")
       }
       #endif
     }
