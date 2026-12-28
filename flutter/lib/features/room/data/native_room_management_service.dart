@@ -276,7 +276,6 @@ class NativeRoomManagementService implements RoomManagementService {
     }
     final raw = await _invoke(
       relay: relay.endpoint,
-      user: defaultRelayUsername,
       keyPem: identity.privateKeyPem,
       relayHostKey: relay.hostKey.trim(),
       cmd: cmd,

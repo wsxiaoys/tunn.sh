@@ -3,21 +3,12 @@ import 'dart:convert';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/native/tunn_ffi_worker.dart';
 
-/// Default SSH username expected by the tunn.sh relay.
-///
-/// The relay authenticates callers by public key and ignores the username, but
-/// every relay client (`tunn_dial_start`, `tunn_room_info`, `tunn_room_watch`,
-/// `tunn_ping`, `tunn_relay_exec`) must pass the same username so they share
-/// the embedded engine's pooled relay connection key.
-const String defaultRelayUsername = 'tunn.sh';
-
 /// Runs `tunn_relay_exec` and returns its raw JSON envelope
 /// (`{"ok":true,"stdout":"..."}` / `{"ok":false,"error":"..."}`), or null when
 /// the embedded engine is unavailable.
 typedef RelayExecInvoker =
     Future<String?> Function({
       required String relay,
-      required String user,
       required String keyPem,
       required String relayHostKey,
       required String cmd,
@@ -27,7 +18,6 @@ typedef RelayExecInvoker =
 /// SSH I/O stays off the UI thread.
 Future<String?> isolateRelayExec({
   required String relay,
-  required String user,
   required String keyPem,
   required String relayHostKey,
   required String cmd,
@@ -39,7 +29,6 @@ Future<String?> isolateRelayExec({
     }
     return dial.relayExec(
       relay: relay,
-      user: user,
       keyPem: keyPem,
       relayHostKey: relayHostKey,
       cmd: cmd,

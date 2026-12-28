@@ -2,7 +2,6 @@ import 'dart:convert';
 
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/native/tunn_ffi_worker.dart';
-import 'package:tunn_app/core/native/tunn_relay_exec.dart';
 import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -14,7 +13,6 @@ import 'package:tunn_app/features/room/domain/room_info.dart';
 typedef RoomInfoInvoker =
     Future<String?> Function({
       required String relay,
-      required String user,
       required String keyPem,
       required String relayHostKey,
     });
@@ -56,7 +54,6 @@ class NativeRoomClient implements RoomClient {
         : _relayHostKey;
     final raw = await _invoke(
       relay: relay.endpoint,
-      user: defaultRelayUsername,
       keyPem: identity.privateKeyPem,
       relayHostKey: effectiveHostKey,
     );
@@ -78,7 +75,6 @@ class NativeRoomClient implements RoomClient {
 /// not swallowed.
 Future<String?> isolateRoomInfo({
   required String relay,
-  required String user,
   required String keyPem,
   required String relayHostKey,
 }) {
@@ -89,7 +85,6 @@ Future<String?> isolateRoomInfo({
     }
     return dial.roomInfo(
       relay: relay,
-      user: user,
       keyPem: keyPem,
       relayHostKey: relayHostKey,
     );

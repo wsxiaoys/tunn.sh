@@ -128,7 +128,6 @@ class SystemVpnSnapshot {
 class SystemVpnStartConfig {
   const SystemVpnStartConfig({
     required this.relay,
-    required this.user,
     required this.keyPem,
     required this.relayHostKey,
     required this.nodes,
@@ -138,7 +137,6 @@ class SystemVpnStartConfig {
   });
 
   final String relay;
-  final String user;
   final String keyPem;
   final String relayHostKey;
   final List<Map<String, String>> nodes;
@@ -148,7 +146,6 @@ class SystemVpnStartConfig {
 
   BridgeVpnStartConfig toBridge() => BridgeVpnStartConfig(
     relay: relay,
-    user: user,
     keyPem: keyPem,
     hostKeyLine: relayHostKey,
     nodes: nodes

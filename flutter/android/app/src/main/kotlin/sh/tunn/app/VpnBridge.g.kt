@@ -278,7 +278,6 @@ data class BridgeVpnNode (
 /** Generated class from Pigeon that represents data sent in messages. */
 data class BridgeVpnStartConfig (
   val relay: String,
-  val user: String,
   val keyPem: String,
   val hostKeyLine: String,
   val nodes: List<BridgeVpnNode>,
@@ -290,20 +289,18 @@ data class BridgeVpnStartConfig (
   companion object {
     fun fromList(pigeonVar_list: List<Any?>): BridgeVpnStartConfig {
       val relay = pigeonVar_list[0] as String
-      val user = pigeonVar_list[1] as String
-      val keyPem = pigeonVar_list[2] as String
-      val hostKeyLine = pigeonVar_list[3] as String
-      val nodes = pigeonVar_list[4] as List<BridgeVpnNode>
-      val exitNode = pigeonVar_list[5] as String
-      val routePolicy = pigeonVar_list[6] as String
-      val rewriteHosts = pigeonVar_list[7] as List<String>
-      return BridgeVpnStartConfig(relay, user, keyPem, hostKeyLine, nodes, exitNode, routePolicy, rewriteHosts)
+      val keyPem = pigeonVar_list[1] as String
+      val hostKeyLine = pigeonVar_list[2] as String
+      val nodes = pigeonVar_list[3] as List<BridgeVpnNode>
+      val exitNode = pigeonVar_list[4] as String
+      val routePolicy = pigeonVar_list[5] as String
+      val rewriteHosts = pigeonVar_list[6] as List<String>
+      return BridgeVpnStartConfig(relay, keyPem, hostKeyLine, nodes, exitNode, routePolicy, rewriteHosts)
     }
   }
   fun toList(): List<Any?> {
     return listOf(
       relay,
-      user,
       keyPem,
       hostKeyLine,
       nodes,
@@ -320,13 +317,12 @@ data class BridgeVpnStartConfig (
       return true
     }
     val other = other as BridgeVpnStartConfig
-    return VpnBridgePigeonUtils.deepEquals(this.relay, other.relay) && VpnBridgePigeonUtils.deepEquals(this.user, other.user) && VpnBridgePigeonUtils.deepEquals(this.keyPem, other.keyPem) && VpnBridgePigeonUtils.deepEquals(this.hostKeyLine, other.hostKeyLine) && VpnBridgePigeonUtils.deepEquals(this.nodes, other.nodes) && VpnBridgePigeonUtils.deepEquals(this.exitNode, other.exitNode) && VpnBridgePigeonUtils.deepEquals(this.routePolicy, other.routePolicy) && VpnBridgePigeonUtils.deepEquals(this.rewriteHosts, other.rewriteHosts)
+    return VpnBridgePigeonUtils.deepEquals(this.relay, other.relay) && VpnBridgePigeonUtils.deepEquals(this.keyPem, other.keyPem) && VpnBridgePigeonUtils.deepEquals(this.hostKeyLine, other.hostKeyLine) && VpnBridgePigeonUtils.deepEquals(this.nodes, other.nodes) && VpnBridgePigeonUtils.deepEquals(this.exitNode, other.exitNode) && VpnBridgePigeonUtils.deepEquals(this.routePolicy, other.routePolicy) && VpnBridgePigeonUtils.deepEquals(this.rewriteHosts, other.rewriteHosts)
   }
 
   override fun hashCode(): Int {
     var result = javaClass.hashCode()
     result = 31 * result + VpnBridgePigeonUtils.deepHash(this.relay)
-    result = 31 * result + VpnBridgePigeonUtils.deepHash(this.user)
     result = 31 * result + VpnBridgePigeonUtils.deepHash(this.keyPem)
     result = 31 * result + VpnBridgePigeonUtils.deepHash(this.hostKeyLine)
     result = 31 * result + VpnBridgePigeonUtils.deepHash(this.nodes)
@@ -336,7 +332,7 @@ data class BridgeVpnStartConfig (
     return result
   }
   override fun toString(): String {
-    return "BridgeVpnStartConfig(relay=$relay, user=$user, keyPem=$keyPem, hostKeyLine=$hostKeyLine, nodes=$nodes, exitNode=$exitNode, routePolicy=$routePolicy, rewriteHosts=$rewriteHosts)"
+    return "BridgeVpnStartConfig(relay=$relay, keyPem=$keyPem, hostKeyLine=$hostKeyLine, nodes=$nodes, exitNode=$exitNode, routePolicy=$routePolicy, rewriteHosts=$rewriteHosts)"
   }
 }
 

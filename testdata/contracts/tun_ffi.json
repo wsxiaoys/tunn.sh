@@ -8,6 +8,38 @@
     "peer-relay",
     "UDP blocked"
   ],
+  "nodes_json": [
+    {
+      "name": "multiple_nodes",
+      "description": "tunn_tun_start and tunn_tun_update_nodes nodesJSON input array",
+      "nodes": [
+        {
+          "name": "tokyo",
+          "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestTokyoHostKey"
+        },
+        {
+          "name": "london",
+          "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestLondonHostKey"
+        }
+      ],
+      "wire": [
+        {
+          "name": "tokyo",
+          "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestTokyoHostKey"
+        },
+        {
+          "name": "london",
+          "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestLondonHostKey"
+        }
+      ]
+    },
+    {
+      "name": "empty",
+      "description": "empty room node list",
+      "nodes": [],
+      "wire": []
+    }
+  ],
   "start": [
     {
       "name": "connected_direct_wan",
@@ -182,7 +214,7 @@
   "ok": [
     {
       "name": "ok",
-      "description": "success-only tunn_tun_* reply (stop, update_nodes, set_rewrite_hosts, set_default_interface)",
+      "description": "success-only tunn_tun_* reply (stop, update_nodes, set_rewrite_hosts, set_default_interface, notify_network_change)",
       "expect_ok": true,
       "wire": {
         "ok": true

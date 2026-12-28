@@ -32,6 +32,7 @@ internal object TunnVpnRuntime {
     internal var startForegroundServiceOverride: ((Context, Intent) -> Unit)? = null
     internal var isProfileInstalledOverride: ((Context) -> Boolean)? = null
     internal var detectUpstreamDnsOverride: ((Context) -> String)? = null
+    internal var detectPhysicalNetworkHandleOverride: ((Context) -> Long?)? = null
 
     private val lock = Any()
     private val defaultExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
@@ -70,6 +71,7 @@ internal object TunnVpnRuntime {
         startForegroundServiceOverride = null
         isProfileInstalledOverride = null
         detectUpstreamDnsOverride = null
+        detectPhysicalNetworkHandleOverride = null
     }
 
     fun addListener(listener: (TunnVpnSnapshot) -> Unit) {
@@ -432,7 +434,7 @@ internal object TunnVpnRuntime {
 
             val params = pending.params
             var pfdToClose: ParcelFileDescriptor? = null
-            val parsed: TunnVpnNativeResult = try {
+            val (parsed, initialPhysicalHandle) = try {
                 if (!nativeApi.registerProtect(service)) {
                     failPendingStart(service, pending, "Failed to register Android VPN protect callback.")
                     return@runOnWorker
@@ -441,9 +443,13 @@ internal object TunnVpnRuntime {
                     onTunStatusChanged(tunId, node, exitStatus)
                 }
 
-                // Capture physical-network DNS servers BEFORE establishing the
-                // VPN interface so we read Wi-Fi/Cellular resolvers (including
-                // IPv6 DNS64) and never pick up our own virtual DNS IP.
+                // Capture physical-network handle and DNS servers BEFORE establishing
+                // the VPN interface so we read Wi-Fi/Cellular resolvers (including
+                // IPv6 DNS64) and seed the roam baseline before our VPN comes up.
+                val initialPhysicalHandle = runCatching {
+                    detectPhysicalNetworkHandleOverride?.invoke(service)
+                        ?: TunnVpnService.detectActivePhysicalNetworkHandle(service)
+                }.getOrNull()
                 val upstreamDNS = runCatching {
                     detectUpstreamDnsOverride?.invoke(service)
                         ?: TunnVpnService.detectSystemUpstreamDNS(service)
@@ -473,7 +479,6 @@ internal object TunnVpnRuntime {
                     fd = fd,
                     mtu = TunnVpnService.VPN_MTU,
                     relay = params.relay,
-                    user = params.user,
                     keyPEM = params.keyPEM,
                     hostKeyLine = params.hostKeyLine,
                     nodesJSON = params.nodesJSON,
@@ -481,7 +486,7 @@ internal object TunnVpnRuntime {
                     routePolicy = params.routePolicy,
                     upstreamDNS = upstreamDNS,
                 )
-                TunnVpnJson.parseStart(rawResult)
+                TunnVpnJson.parseStart(rawResult) to initialPhysicalHandle
             } catch (t: Throwable) {
                 Log.e(TAG, "Unexpected error while starting Android VPN", t)
                 pfdToClose?.let { runCatching { it.close() } }
@@ -540,7 +545,12 @@ internal object TunnVpnRuntime {
             }
 
             val resolvedSnap = snap!!
-            postMain { service.updateNotification(resolvedSnap.exitNode) }
+            postMain {
+                if (isCurrentGeneration(pending.generation)) {
+                    service.startNetworkMonitor(initialPhysicalHandle)
+                }
+                service.updateNotification(resolvedSnap.exitNode)
+            }
             emitSnapshot(resolvedSnap)
             postMain { pending.callback(Result.success(resolvedSnap)) }
         }
@@ -718,6 +728,19 @@ internal object TunnVpnRuntime {
                     lastError = null,
                 ),
             )
+        }
+    }
+
+    internal fun onPhysicalNetworkChanged() {
+        val tunId = synchronized(lock) {
+            if (status == TunnVpnStatus.CONNECTED) activeTunId else null
+        } ?: return
+        runOnWorker {
+            val stillActive = synchronized(lock) {
+                status == TunnVpnStatus.CONNECTED && activeTunId == tunId
+            }
+            if (!stillActive) return@runOnWorker
+            runCatching { nativeApi.notifyNetworkChange(tunId) }
         }
     }
 

@@ -62,6 +62,7 @@ _tunn_socks_set_rewrite_hosts
 _tunn_socks_start
 _tunn_socks_stop
 _tunn_socks_update_nodes
+_tunn_tun_notify_network_change
 _tunn_tun_set_default_interface
 _tunn_tun_set_exit
 _tunn_tun_set_protect_callback

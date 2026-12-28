@@ -323,7 +323,7 @@ void main() {
       final proxy = TunnSocksProxy(backend);
       final workspace = BrowserWorkspaceController(
         startProxy: () async =>
-            proxy.start(relay: 'tunn.sh', user: 'u', keyPem: 'k'),
+            proxy.start(relay: 'tunn.sh', keyPem: 'k'),
         socksProxy: proxy,
         storage: storage,
         createDriver: FakeBrowserWebViewDriver.new,
@@ -349,7 +349,7 @@ void main() {
 
       final backend = FakeSocksBackend();
       final proxy = TunnSocksProxy(backend)
-        ..start(relay: 'tunn.sh', user: 'u', keyPem: 'k');
+        ..start(relay: 'tunn.sh', keyPem: 'k');
       final workspace = BrowserWorkspaceController(
         startProxy: () async => proxy.endpoint!,
         socksProxy: proxy,
@@ -368,7 +368,7 @@ void main() {
       final storage = BrowserStorageRepository(kv);
       final backend = FakeSocksBackend();
       final proxy = TunnSocksProxy(backend)
-        ..start(relay: 'tunn.sh', user: 'u', keyPem: 'k');
+        ..start(relay: 'tunn.sh', keyPem: 'k');
 
       final workspace = BrowserWorkspaceController(
         startProxy: () async => proxy.endpoint!,
@@ -438,7 +438,6 @@ void main() {
         createDriver: FakeBrowserWebViewDriver.new,
         buildVpnStartConfig: (node) => SystemVpnStartConfig(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
           relayHostKey: 'ssh-ed25519 RELAY',
           nodes: const <Map<String, String>>[],

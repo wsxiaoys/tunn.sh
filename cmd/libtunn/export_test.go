@@ -70,7 +70,7 @@ func TestSocksStartReplyShape(t *testing.T) {
 	key, hostKey := testKeyPEM(t)
 	nodes := `[{"name":"laptop","host_key":"` + hostKey + `"}]`
 
-	start := decodeReply(t, socksStart("127.0.0.1:2222", "tunn", key, "", nodes))
+	start := decodeReply(t, socksStart("127.0.0.1:2222", key, "", nodes))
 	addr, _ := start["addr"].(string)
 	if !strings.HasPrefix(addr, "127.0.0.1:") {
 		t.Fatalf("addr = %q, want a 127.0.0.1 listener", addr)
@@ -118,10 +118,10 @@ func TestSocksStartReplyShape(t *testing.T) {
 func TestDialStartBadInputs(t *testing.T) {
 	t.Parallel()
 	key, _ := testKeyPEM(t)
-	if got := decodeReply(t, dialStart("127.0.0.1:2222", "workstation-a", "22", "dev", "not-a-key", "", "", nil, nil)); got["error"] == nil {
+	if got := decodeReply(t, dialStart("127.0.0.1:2222", "workstation-a", "22", "not-a-key", "", "", nil, nil)); got["error"] == nil {
 		t.Fatalf("dialStart(bad key) = %v, want an error", got)
 	}
-	if got := decodeReply(t, dialStart("127.0.0.1:2222", "workstation-a", "22", "dev", key, "not-a-host-key", "", nil, nil)); got["error"] == nil {
+	if got := decodeReply(t, dialStart("127.0.0.1:2222", "workstation-a", "22", key, "not-a-host-key", "", nil, nil)); got["error"] == nil {
 		t.Fatalf("dialStart(bad host key) = %v, want an error", got)
 	}
 }
@@ -301,7 +301,7 @@ func TestDialStartWriteStopAndEvents(t *testing.T) {
 		events []string
 	)
 	reply := decodeReply(t, dialStart(
-		"127.0.0.1:2222", "gpu.tunn", "22", "tunn", key, "", "room-42",
+		"127.0.0.1:2222", "gpu.tunn", "22", key, "", "room-42",
 		func(b []byte) bool {
 			mu.Lock()
 			chunks = append(chunks, append([]byte(nil), b...))
@@ -399,7 +399,7 @@ func TestDialStartWriteStopAndEvents(t *testing.T) {
 	events = nil
 	mu.Unlock()
 	reply2 := decodeReply(t, dialStart(
-		"127.0.0.1:2222", "gpu.tunn", "22", "tunn", key, "", "",
+		"127.0.0.1:2222", "gpu.tunn", "22", key, "", "",
 		func([]byte) bool { return true },
 		func(msg string) bool {
 			mu.Lock()
@@ -446,7 +446,7 @@ func TestDialStatusOrderingAndNoPostAfterClose(t *testing.T) {
 		releaseRoute  = make(chan struct{})
 	)
 	reply := decodeReply(t, dialStart(
-		"127.0.0.1:2222", "gpu.tunn", "22", "tunn", key, "", "",
+		"127.0.0.1:2222", "gpu.tunn", "22", key, "", "",
 		func([]byte) bool { return true },
 		func(msg string) bool {
 			mu.Lock()
@@ -584,7 +584,7 @@ func TestDialStopIsNonBlockingAndAbortsData(t *testing.T) {
 
 	var dataCalls int
 	reply := decodeReply(t, dialStart(
-		"127.0.0.1:2222", "gpu.tunn", "22", "tunn", key, "", "",
+		"127.0.0.1:2222", "gpu.tunn", "22", key, "", "",
 		func([]byte) bool {
 			dataCalls++
 			return true
@@ -671,7 +671,7 @@ func TestDialStartRelayTransportPort(t *testing.T) {
 		sentinel = &stubRelayTransport{}
 
 		reply := decodeReply(t, dialStart(
-			"127.0.0.1:2222", "gpu.tunn", wantPort, "tunn", key, "", "room-42",
+			"127.0.0.1:2222", "gpu.tunn", wantPort, key, "", "room-42",
 			nil, nil,
 		))
 		id := decodeDialID(t, reply)
@@ -714,8 +714,8 @@ func TestDialProbeSingleAndAll(t *testing.T) {
 		return s, nil
 	}
 
-	r1 := decodeReply(t, dialStart("127.0.0.1:2222", "a.tunn", "22", "tunn", key, "", "", nil, nil))
-	r2 := decodeReply(t, dialStart("127.0.0.1:2222", "b.tunn", "22", "tunn", key, "", "", nil, nil))
+	r1 := decodeReply(t, dialStart("127.0.0.1:2222", "a.tunn", "22", key, "", "", nil, nil))
+	r2 := decodeReply(t, dialStart("127.0.0.1:2222", "b.tunn", "22", key, "", "", nil, nil))
 	id1 := decodeDialID(t, r1)
 	id2 := decodeDialID(t, r2)
 	defer dialStop(id1)
@@ -773,9 +773,9 @@ func sameReply(got, want map[string]any) bool {
 func TestRoomInfoFailures(t *testing.T) {
 	key, _ := testKeyPEM(t)
 	cases := map[string]string{
-		"bad key":      roomInfo("127.0.0.1:2222", "tunn", "not a key", ""),
-		"bad host key": roomInfo("127.0.0.1:2222", "tunn", key, "not a host key"),
-		"unreachable":  roomInfo("127.0.0.1:1", "tunn", key, ""),
+		"bad key":      roomInfo("127.0.0.1:2222", "not a key", ""),
+		"bad host key": roomInfo("127.0.0.1:2222", key, "not a host key"),
+		"unreachable":  roomInfo("127.0.0.1:1", key, ""),
 	}
 	for name, out := range cases {
 		if decodeReply(t, out)["error"] == nil {
@@ -793,10 +793,10 @@ func TestPingFailures(t *testing.T) {
 	t.Setenv("TUNN_STUN", "off")
 	key, _ := testKeyPEM(t)
 	cases := map[string]string{
-		"empty target": pingNode("127.0.0.1:2222", "", "tunn", key, ""),
-		"bad key":      pingNode("127.0.0.1:2222", "gpu", "tunn", "not a key", ""),
-		"bad host key": pingNode("127.0.0.1:2222", "gpu", "tunn", key, "not a host key"),
-		"unreachable":  pingNode("127.0.0.1:1", "gpu", "tunn", key, ""),
+		"empty target": pingNode("127.0.0.1:2222", "", key, ""),
+		"bad key":      pingNode("127.0.0.1:2222", "gpu", "not a key", ""),
+		"bad host key": pingNode("127.0.0.1:2222", "gpu", key, "not a host key"),
+		"unreachable":  pingNode("127.0.0.1:1", "gpu", key, ""),
 	}
 	for name, out := range cases {
 		if decodeReply(t, out)["error"] == nil {
@@ -823,9 +823,9 @@ func TestSocksStartRejectsBadInput(t *testing.T) {
 	key, _ := testKeyPEM(t)
 
 	cases := map[string]string{
-		"bad key":     socksStart("127.0.0.1:2222", "tunn", "not a key", "", "[]"),
-		"bad nodes":   socksStart("127.0.0.1:2222", "tunn", key, "", "{not json"),
-		"bad hostkey": socksStart("127.0.0.1:2222", "tunn", key, "not a host key", "[]"),
+		"bad key":     socksStart("127.0.0.1:2222", "not a key", "", "[]"),
+		"bad nodes":   socksStart("127.0.0.1:2222", key, "", "{not json"),
+		"bad hostkey": socksStart("127.0.0.1:2222", key, "not a host key", "[]"),
 	}
 	for name, out := range cases {
 		if decodeReply(t, out)["error"] == nil {
@@ -841,10 +841,10 @@ func TestRoomWatchStartStopAndFraming(t *testing.T) {
 	key, _ := testKeyPEM(t)
 
 	// Bad key / hostkey return JSON error synchronously.
-	if got := decodeReply(t, roomWatchStart("127.0.0.1:22", "tunn", "not a key", "", nil)); got["error"] == nil {
+	if got := decodeReply(t, roomWatchStart("127.0.0.1:22", "not a key", "", nil)); got["error"] == nil {
 		t.Fatalf("bad key = %v, want error", got)
 	}
-	if got := decodeReply(t, roomWatchStart("127.0.0.1:22", "tunn", key, "not a host key", nil)); got["error"] == nil {
+	if got := decodeReply(t, roomWatchStart("127.0.0.1:22", key, "not a host key", nil)); got["error"] == nil {
 		t.Fatalf("bad host key = %v, want error", got)
 	}
 
@@ -861,7 +861,7 @@ func TestRoomWatchStartStopAndFraming(t *testing.T) {
 	}
 
 	lines := make(chan string, 4)
-	reply := decodeReply(t, roomWatchStart("127.0.0.1:22", "tunn", key, "", func(line string) bool {
+	reply := decodeReply(t, roomWatchStart("127.0.0.1:22", key, "", func(line string) bool {
 		lines <- line
 		return true
 	}))
@@ -894,7 +894,7 @@ func TestRoomWatchStartStopAndFraming(t *testing.T) {
 	}
 
 	// Returning false from post (closed Dart port) also cancels the watch.
-	reply2 := decodeReply(t, roomWatchStart("127.0.0.1:22", "tunn", key, "", func(string) bool {
+	reply2 := decodeReply(t, roomWatchStart("127.0.0.1:22", key, "", func(string) bool {
 		return false
 	}))
 	if reply2["id"] == nil {
@@ -913,7 +913,7 @@ func TestRoomWatchStartStopAndFraming(t *testing.T) {
 		return nil
 	}
 	eofLines := make(chan string, 4)
-	reply3 := decodeReply(t, roomWatchStart("127.0.0.1:22", "tunn", key, "", func(line string) bool {
+	reply3 := decodeReply(t, roomWatchStart("127.0.0.1:22", key, "", func(line string) bool {
 		eofLines <- line
 		return true
 	}))
@@ -1024,7 +1024,7 @@ func TestRoomInfoHostKeyPinning(t *testing.T) {
 	})
 
 	// 1. TOFU (empty hostKeyLine): succeeds and includes relay_host_key.
-	tofu := decodeReply(t, roomInfo(addr, "tunn", callerKeyPEM, ""))
+	tofu := decodeReply(t, roomInfo(addr, callerKeyPEM, ""))
 	if tofu["error"] != nil {
 		t.Fatalf("TOFU roomInfo error: %v", tofu)
 	}
@@ -1036,7 +1036,7 @@ func TestRoomInfoHostKeyPinning(t *testing.T) {
 	}
 
 	// 2. Matching pin: succeeds and includes relay_host_key.
-	pinned := decodeReply(t, roomInfo(addr, "tunn", callerKeyPEM, wantHostKey))
+	pinned := decodeReply(t, roomInfo(addr, callerKeyPEM, wantHostKey))
 	if pinned["error"] != nil {
 		t.Fatalf("pinned roomInfo error: %v", pinned)
 	}
@@ -1045,7 +1045,7 @@ func TestRoomInfoHostKeyPinning(t *testing.T) {
 	}
 
 	// 3. Mismatched pin: fails host-key verification.
-	bad := decodeReply(t, roomInfo(addr, "tunn", callerKeyPEM, wrongHostKey))
+	bad := decodeReply(t, roomInfo(addr, callerKeyPEM, wrongHostKey))
 	if bad["error"] == nil {
 		t.Fatalf("mismatched pin roomInfo = %v, want error", bad)
 	}
@@ -1065,10 +1065,10 @@ func TestRelayExec(t *testing.T) {
 	callerKeyPEM, _ := testKeyPEM(t)
 
 	// Input validation: empty command or bad private key fails with ok:false.
-	if got := decodeReply(t, relayExec("127.0.0.1:22", "tunn", callerKeyPEM, "", "   ")); got["ok"] != false || got["error"] == nil {
+	if got := decodeReply(t, relayExec("127.0.0.1:22", callerKeyPEM, "", "   ")); got["ok"] != false || got["error"] == nil {
 		t.Fatalf("empty cmd relayExec = %v, want ok:false with error", got)
 	}
-	if got := decodeReply(t, relayExec("127.0.0.1:22", "tunn", "not-a-key", "", "push unregister")); got["ok"] != false || got["error"] == nil {
+	if got := decodeReply(t, relayExec("127.0.0.1:22", "not-a-key", "", "push unregister")); got["ok"] != false || got["error"] == nil {
 		t.Fatalf("bad key relayExec = %v, want ok:false with error", got)
 	}
 
@@ -1089,7 +1089,7 @@ func TestRelayExec(t *testing.T) {
 	})
 
 	reg := decodeReply(t, relayExec(
-		addr, "tunn.sh", callerKeyPEM, wantHostKey,
+		addr, callerKeyPEM, wantHostKey,
 		"push register --platform ios --env sandbox --token deadbeef",
 	))
 	if reg["ok"] != true || reg["stdout"] != "registered\n" {
@@ -1097,7 +1097,7 @@ func TestRelayExec(t *testing.T) {
 	}
 
 	unreg := decodeReply(t, relayExec(
-		addr, "tunn.sh", callerKeyPEM, wantHostKey,
+		addr, callerKeyPEM, wantHostKey,
 		"push unregister",
 	))
 	if unreg["ok"] != true || unreg["stdout"] != "" {
@@ -1105,7 +1105,7 @@ func TestRelayExec(t *testing.T) {
 	}
 
 	fail := decodeReply(t, relayExec(
-		addr, "tunn.sh", callerKeyPEM, wantHostKey,
+		addr, callerKeyPEM, wantHostKey,
 		"bogus",
 	))
 	if fail["ok"] != false || fail["error"] != "unknown command" {
@@ -1162,6 +1162,23 @@ func TestGenExportsDriftDetection(t *testing.T) {
 	for _, rel := range relTargets {
 		if err := os.MkdirAll(filepath.Dir(filepath.Join(genRoot, rel)), 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+	}
+	jniRelFiles := []string{
+		filepath.Join("flutter", "android", "app", "src", "main", "kotlin", "sh", "tunn", "app", "TunnVpnNative.kt"),
+		filepath.Join("flutter", "android", "app", "src", "main", "cpp", "tunn_vpn_jni.c"),
+	}
+	for _, rel := range jniRelFiles {
+		src, err := os.ReadFile(filepath.Join("..", "..", rel))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		dst := filepath.Join(genRoot, rel)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dst, err)
+		}
+		if err := os.WriteFile(dst, src, 0o644); err != nil {
+			t.Fatalf("write %s: %v", dst, err)
 		}
 	}
 	if out, err := exec.Command(binPath, "-repo-root", genRoot).CombinedOutput(); err != nil {
@@ -1377,13 +1394,31 @@ func TestFFIExportsSSOT(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v (run `make ffi-exports`)", cHeaderPath, err)
 		}
+		cSrc := string(cHeaderData)
+		allSection, tunSection, ok := strings.Cut(cSrc, "tunn_ffi_resolve_tun(")
+		if !ok {
+			t.Fatalf("%s missing tunn_ffi_resolve_tun (run `make ffi-exports`)", cHeaderPath)
+		}
 		reC := regexp.MustCompile(`dlsym\(handle, "(tunn_[a-zA-Z0-9_]+)"\)`)
 		var gotC []string
-		for _, m := range reC.FindAllStringSubmatch(string(cHeaderData), -1) {
+		for _, m := range reC.FindAllStringSubmatch(allSection, -1) {
 			gotC = append(gotC, m[1])
 		}
 		if !slices.Equal(goSyms, gotC) {
-			t.Fatalf("%s drifted from export.go (run `make ffi-exports`):\n got: %v\nwant: %v", cHeaderPath, gotC, goSyms)
+			t.Fatalf("%s tunn_ffi_resolve_all drifted from export.go (run `make ffi-exports`):\n got: %v\nwant: %v", cHeaderPath, gotC, goSyms)
+		}
+		var wantTunSyms []string
+		for _, sym := range goSyms {
+			if sym == "tunn_dial_free" || strings.HasPrefix(sym, "tunn_tun_") {
+				wantTunSyms = append(wantTunSyms, sym)
+			}
+		}
+		var gotTunC []string
+		for _, m := range reC.FindAllStringSubmatch(tunSection, -1) {
+			gotTunC = append(gotTunC, m[1])
+		}
+		if !slices.Equal(wantTunSyms, gotTunC) {
+			t.Fatalf("%s tunn_ffi_resolve_tun drifted from export.go (run `make ffi-exports`):\n got: %v\nwant: %v", cHeaderPath, gotTunC, wantTunSyms)
 		}
 	})
 }
@@ -1455,7 +1490,7 @@ func TestSocksResetConcurrency(t *testing.T) {
 	key, hostKey := testKeyPEM(t)
 	nodes := `[{"name":"laptop","host_key":"` + hostKey + `"}]`
 
-	start := decodeReply(t, socksStart("127.0.0.1:2222", "tunn", key, "", nodes))
+	start := decodeReply(t, socksStart("127.0.0.1:2222", key, "", nodes))
 	addr, _ := start["addr"].(string)
 	if addr == "" {
 		t.Fatalf("socksStart reply missing addr: %v", start)

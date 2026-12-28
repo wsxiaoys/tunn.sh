@@ -9,6 +9,7 @@ import android.webkit.WebStorage
 import android.webkit.WebView
 import io.flutter.plugin.common.BinaryMessenger
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CoroutineDispatcher
@@ -43,6 +44,15 @@ internal class TunnBrowserHostBridge(
     private val mainHandler: Handler,
     private val target: TunnBrowserBridgeTarget,
     mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
+    private val removeAllCookies: ((Boolean) -> Unit) -> Unit = { callback ->
+        CookieManager.getInstance().removeAllCookies(callback)
+    },
+    private val flushCookies: () -> Unit = {
+        CookieManager.getInstance().flush()
+    },
+    private val deleteWebStorage: () -> Unit = {
+        WebStorage.getInstance().deleteAllData()
+    },
 ) : TunnBrowserHostApi {
 
     private val bridgeScope = CoroutineScope(SupervisorJob() + mainDispatcher)
@@ -219,16 +229,31 @@ internal class TunnBrowserHostBridge(
 
     override suspend fun clearSiteData() {
         if (target.isDisposed) return
-        CookieManager.getInstance().removeAllCookies(null)
-        CookieManager.getInstance().flush()
-        WebStorage.getInstance().deleteAllData()
-        target.currentWebView.clearCache(true)
+        suspendCancellableCoroutine { continuation ->
+            val resumed = AtomicBoolean(false)
+            removeAllCookies { _ ->
+                if (resumed.compareAndSet(false, true) && continuation.isActive) {
+                    continuation.resume(Unit)
+                }
+            }
+        }
+        flushCookies()
+        deleteWebStorage()
+        if (!target.isDisposed) {
+            target.currentWebView.clearCache(true)
+        }
     }
 
     override suspend fun updateProxy(proxy: BridgeBrowserProxyConfig) {
         if (target.isDisposed) return
+        val validated = TunnBrowserPolicies.validateProxyConfig(proxy)
+            ?: throw BrowserBridgeError(
+                code = "bad-proxy",
+                message = "updateProxy needs a valid host and port.",
+                details = null,
+            )
         suspendCancellableCoroutine { continuation ->
-            target.updateProxyConfig(proxy) {
+            target.updateProxyConfig(validated) {
                 if (continuation.isActive) {
                     continuation.resume(Unit)
                 }

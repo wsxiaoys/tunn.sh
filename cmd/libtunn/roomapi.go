@@ -26,12 +26,12 @@ var roomInfoRunner = relayssh.RoomInfoWithHostKey
 
 // relayConfig parses the caller identity and relay pin the room-info path
 // shares with tunn_dial_start / tunn_socks_start / tunn_tun_start.
-func relayConfig(relay, user, keyPEM, hostKeyLine string) (relayssh.RelayClientConfig, error) {
+func relayConfig(relay, keyPEM, hostKeyLine string) (relayssh.RelayClientConfig, error) {
 	signer, err := ssh.ParsePrivateKey([]byte(keyPEM))
 	if err != nil {
 		return relayssh.RelayClientConfig{}, err
 	}
-	cfg := relayssh.RelayClientConfig{Relay: normalizeRelay(relay), User: user, Signer: signer}
+	cfg := relayssh.RelayClientConfig{Relay: normalizeRelay(relay), User: "tunn", Signer: signer}
 	trimmedHostKey := strings.TrimSpace(hostKeyLine)
 	if trimmedHostKey != "" {
 		pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(trimmedHostKey))
@@ -55,14 +55,13 @@ func relayConfig(relay, user, keyPEM, hostKeyLine string) (relayssh.RelayClientC
 // instead of a fresh TCP + SSH handshake. keyPEM is the caller's OpenSSH/PEM
 // Ed25519 private key; hostKeyLine is the relay's public key in authorized_keys
 // form (the pin), or "" for TOFU.
-func roomInfo(relay, user, keyPEM, hostKeyLine string) string {
-	_ = user // relay authorizes by key; tnet defaults SSH user to "tunn"
+func roomInfo(relay, keyPEM, hostKeyLine string) string {
 	normalizedRelay := normalizeRelay(relay)
 	client, err := libtunnClient(normalizedRelay, keyPEM, hostKeyLine)
 	if err != nil {
 		return errorJSON(err)
 	}
-	cfg, err := relayConfig(normalizedRelay, "tunn", keyPEM, hostKeyLine)
+	cfg, err := relayConfig(normalizedRelay, keyPEM, hostKeyLine)
 	if err != nil {
 		return errorJSON(err)
 	}
@@ -89,8 +88,7 @@ func roomInfo(relay, user, keyPEM, hostKeyLine string) string {
 //
 // It reuses the shared tnet client's relay pool so registration rides the same
 // warm relay *ssh.Client as roomInfo and terminal dials.
-func relayExec(relay, user, keyPEM, hostKeyLine, cmd string) string {
-	_ = user // relay authorizes by key; tnet defaults SSH user to "tunn"
+func relayExec(relay, keyPEM, hostKeyLine, cmd string) string {
 	if strings.TrimSpace(cmd) == "" {
 		return jsonString(map[string]any{"ok": false, "error": "relay: empty command"})
 	}
@@ -99,7 +97,7 @@ func relayExec(relay, user, keyPEM, hostKeyLine, cmd string) string {
 	if err != nil {
 		return jsonString(map[string]any{"ok": false, "error": err.Error()})
 	}
-	cfg, err := relayConfig(normalizedRelay, "tunn", keyPEM, hostKeyLine)
+	cfg, err := relayConfig(normalizedRelay, keyPEM, hostKeyLine)
 	if err != nil {
 		return jsonString(map[string]any{"ok": false, "error": err.Error()})
 	}
@@ -146,8 +144,7 @@ var (
 // If post returns false (e.g. the Dart ReceivePort closed), the watch stops.
 // If the stream terminates with a non-cancellation error, an {"error":"..."}
 // line is posted once before exit so the listener can reconnect.
-func roomWatchStart(relay, user, keyPEM, hostKeyLine string, post func(string) bool) string {
-	_ = user // relay authorizes by key; tnet defaults SSH user to "tunn"
+func roomWatchStart(relay, keyPEM, hostKeyLine string, post func(string) bool) string {
 	normalizedRelay := normalizeRelay(relay)
 	client, err := libtunnClient(normalizedRelay, keyPEM, hostKeyLine)
 	if err != nil {

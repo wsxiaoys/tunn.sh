@@ -156,7 +156,7 @@ void main() {
                 );
                 return completer.future;
               },
-            )..start(relay: 'tunn.sh', user: 'tunn.sh', keyPem: 'KEY');
+            )..start(relay: 'tunn.sh', keyPem: 'KEY');
 
             final connectivities = <_PbtConnectivity>[_PbtConnectivity()];
             var activeConn = connectivities.first;

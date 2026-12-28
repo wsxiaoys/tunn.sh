@@ -217,7 +217,6 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
   @MainActor
   func start(config: BridgeVpnStartConfig) async throws -> BridgeVpnSnapshot {
     let relay = config.relay
-    let user = config.user.isEmpty ? "tunn.sh" : config.user
     let keyPEM = config.keyPem
     let hostKeyLine = config.hostKeyLine
     let exitNode = config.exitNode
@@ -240,7 +239,6 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
     let startConfig = TunnVpnStartConfig(
       launchID: launchID,
       relay: relay,
-      user: user,
       hostKeyLine: hostKeyLine,
       nodesJSON: nodesJSON,
       exitNode: exitNode,

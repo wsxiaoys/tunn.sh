@@ -151,7 +151,6 @@ void main() {
     expect(backend.starts, hasLength(1));
     final start = backend.starts.single;
     expect(start['relay'], 'tunn.sh');
-    expect(start['user'], 'tunn.sh');
     expect(start['keyPem'], isNotEmpty);
     expect(start['nodesJson'], contains('laptop'));
     expect(start['nodesJson'], contains('ssh-ed25519 LAPTOP'));

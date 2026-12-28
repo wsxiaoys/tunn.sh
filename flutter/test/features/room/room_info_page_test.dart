@@ -226,7 +226,6 @@ void main() {
     // The call carries the room's relay, identity, and the pinned key.
     final call = ping.calls.single;
     expect(call.relay, controller.relay.endpoint);
-    expect(call.user, 'tunn.sh');
     expect(call.keyPem, controller.identity!.privateKeyPem);
     expect(call.hostKey, 'ssh-ed25519 AAAArelay');
 

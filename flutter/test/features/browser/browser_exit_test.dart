@@ -63,7 +63,6 @@ void main() {
       );
       final endpoint = proxy.start(
         relay: 'tunn.sh',
-        user: 'tunn',
         keyPem: 'k',
       );
 

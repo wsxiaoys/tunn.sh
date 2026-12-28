@@ -32,14 +32,12 @@ class _SequentialSocksBackend extends FakeSocksBackend {
   @override
   String start({
     required String relay,
-    required String user,
     required String keyPem,
     required String relayHostKey,
     required String nodesJson,
   }) {
     super.start(
       relay: relay,
-      user: user,
       keyPem: keyPem,
       relayHostKey: relayHostKey,
       nodesJson: nodesJson,
@@ -252,7 +250,7 @@ void main() {
       // restarts against the current room target.
       final backend2 = _SequentialSocksBackend(basePort: 57000);
       final proxy2 = TunnSocksProxy(backend2)
-        ..start(relay: 'stale.example', user: 'tunn.sh', keyPem: 'OLD');
+        ..start(relay: 'stale.example', keyPem: 'OLD');
       expect(proxy2.endpoint?.addr, '127.0.0.1:57001');
 
       proxyOverride.value = proxy2;

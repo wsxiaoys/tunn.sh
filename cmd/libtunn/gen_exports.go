@@ -26,6 +26,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -51,11 +52,24 @@ type exportedFunc struct {
 	Return cgoType
 }
 
+func resolvePaths(repoRootFlag string) (exportDir, repoRoot string) {
+	if _, err := os.Stat("export.go"); err == nil {
+		if repoRootFlag != "" {
+			return ".", repoRootFlag
+		}
+		return ".", filepath.Join("..", "..")
+	}
+	if repoRootFlag != "" {
+		return filepath.Join(repoRootFlag, "cmd", "libtunn"), repoRootFlag
+	}
+	return filepath.Join("cmd", "libtunn"), "."
+}
+
 func main() {
 	check := flag.Bool("check", false, "verify generated files match export.go without modifying them")
 	list := flag.Bool("list", false, "print sorted exported C symbol names one per line and exit")
-	selftest := flag.Bool("selftest", false, "run gen_exports build-tag predicate selftest and exit")
-	repoRootFlag := flag.String("repo-root", filepath.Join("..", ".."), "repository root containing flutter/")
+	selftest := flag.Bool("selftest", false, "run gen_exports build-tag predicate and Android JNI verifier selftests and exit")
+	repoRootFlag := flag.String("repo-root", "", "repository root containing flutter/ (auto-detected when empty)")
 	flag.Parse()
 
 	if *selftest {
@@ -63,10 +77,15 @@ func main() {
 			fmt.Fprintf(os.Stderr, "gen_exports: %v\n", err)
 			os.Exit(1)
 		}
+		if err := runAndroidVpnJniSelftest(os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "gen_exports: %v\n", err)
+			os.Exit(1)
+		}
 		return
 	}
 
-	exports, err := extractExports(".")
+	exportDir, repoRoot := resolvePaths(*repoRootFlag)
+	exports, err := extractExports(exportDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gen_exports: %v\n", err)
 		os.Exit(1)
@@ -83,8 +102,6 @@ func main() {
 		}
 		return
 	}
-
-	repoRoot := *repoRootFlag
 	targets := []struct {
 		path string
 		want []byte
@@ -128,6 +145,10 @@ func main() {
 			for _, msg := range drifted {
 				fmt.Fprintf(os.Stderr, "  - %s\n", msg)
 			}
+			os.Exit(1)
+		}
+		if err := verifyAndroidVpnJni(repoRoot); err != nil {
+			fmt.Fprintf(os.Stderr, "gen_exports: android JNI check failed:\n%v\n", err)
 			os.Exit(1)
 		}
 		return
@@ -894,8 +915,332 @@ func renderCBindingsHeader(exports []exportedFunc) []byte {
 		fmt.Fprintf(&b, "        out->%s != NULL%s\n", exp.Name, op)
 	}
 	b.WriteString("}\n\n")
+
+	var tunExports []exportedFunc
+	for _, exp := range exports {
+		if exp.Name == "tunn_dial_free" || strings.HasPrefix(exp.Name, "tunn_tun_") {
+			tunExports = append(tunExports, exp)
+		}
+	}
+	b.WriteString("typedef struct {\n")
+	for _, exp := range tunExports {
+		fmt.Fprintf(&b, "    %s_fn %s;\n", exp.Name, exp.Name)
+	}
+	b.WriteString("} tunn_tun_ffi_bindings_t;\n\n")
+
+	b.WriteString("static inline bool tunn_ffi_resolve_tun(void *handle, tunn_tun_ffi_bindings_t *out) {\n")
+	b.WriteString("    if (handle == NULL || out == NULL) {\n")
+	b.WriteString("        return false;\n")
+	b.WriteString("    }\n")
+	for _, exp := range tunExports {
+		fmt.Fprintf(&b, "    out->%s = (%s_fn)dlsym(handle, %q);\n", exp.Name, exp.Name, exp.Name)
+	}
+	b.WriteString("    return\n")
+	for i, exp := range tunExports {
+		op := " &&"
+		if i == len(tunExports)-1 {
+			op = ";"
+		}
+		fmt.Fprintf(&b, "        out->%s != NULL%s\n", exp.Name, op)
+	}
+	b.WriteString("}\n\n")
 	b.WriteString("#endif /* TUNN_FFI_BINDINGS_G_H */\n")
 	return b.Bytes()
+}
+
+type jniMethodSig struct {
+	Name       string
+	ParamTypes []string // canonical JNI types: jint, jlong, jboolean, jstring, jobject
+	ReturnType string   // canonical JNI type or void
+}
+
+func stripCLikeComments(src string) string {
+	var b strings.Builder
+	b.Grow(len(src))
+	for i := 0; i < len(src); {
+		if i+1 < len(src) && src[i] == '/' && src[i+1] == '/' {
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if i+1 < len(src) && src[i] == '/' && src[i+1] == '*' {
+			i += 2
+			for i+1 < len(src) && !(src[i] == '*' && src[i+1] == '/') {
+				if src[i] == '\n' {
+					b.WriteByte('\n')
+				}
+				i++
+			}
+			if i+1 < len(src) {
+				i += 2
+			}
+			continue
+		}
+		b.WriteByte(src[i])
+		i++
+	}
+	return b.String()
+}
+
+func kotlinTypeToJni(kt string) string {
+	t := strings.TrimSpace(kt)
+	t = strings.TrimSuffix(t, "?")
+	if idx := strings.Index(t, "<"); idx >= 0 {
+		t = strings.TrimSpace(t[:idx])
+	}
+	switch t {
+	case "", "Unit":
+		return "void"
+	case "Boolean":
+		return "jboolean"
+	case "Byte":
+		return "jbyte"
+	case "Short":
+		return "jshort"
+	case "Int":
+		return "jint"
+	case "Long":
+		return "jlong"
+	case "Float":
+		return "jfloat"
+	case "Double":
+		return "jdouble"
+	case "String":
+		return "jstring"
+	case "ByteArray":
+		return "jbyteArray"
+	default:
+		return "jobject"
+	}
+}
+
+var kotlinExternalFunRe = regexp.MustCompile(`(?s)\bexternal\s+fun\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)(?:\s*:\s*([A-Za-z0-9_<?>]+))?`)
+
+func parseKotlinExternalFuns(src string) (map[string]jniMethodSig, error) {
+	clean := stripCLikeComments(src)
+	matches := kotlinExternalFunRe.FindAllStringSubmatch(clean, -1)
+	if len(matches) == 0 {
+		return nil, fmt.Errorf("no external fun declarations found")
+	}
+	out := make(map[string]jniMethodSig, len(matches))
+	for _, m := range matches {
+		name := m[1]
+		if _, dup := out[name]; dup {
+			return nil, fmt.Errorf("duplicate Kotlin external fun %q", name)
+		}
+		var paramTypes []string
+		rawParams := strings.TrimSpace(m[2])
+		if rawParams != "" {
+			for _, part := range strings.Split(rawParams, ",") {
+				p := strings.TrimSpace(part)
+				if p == "" {
+					continue
+				}
+				colon := strings.Index(p, ":")
+				if colon < 0 {
+					return nil, fmt.Errorf("Kotlin external fun %s: malformed parameter %q", name, p)
+				}
+				typePart := strings.TrimSpace(p[colon+1:])
+				if eq := strings.Index(typePart, "="); eq >= 0 {
+					typePart = strings.TrimSpace(typePart[:eq])
+				}
+				paramTypes = append(paramTypes, kotlinTypeToJni(typePart))
+			}
+		}
+		out[name] = jniMethodSig{
+			Name:       name,
+			ParamTypes: paramTypes,
+			ReturnType: kotlinTypeToJni(m[3]),
+		}
+	}
+	return out, nil
+}
+
+var jniExportFuncRe = regexp.MustCompile(`(?s)\bJNIEXPORT\s+([A-Za-z_][A-Za-z0-9_]*)\s+JNICALL\s+Java_sh_tunn_app_TunnVpnNative_([A-Za-z0-9_]+)\s*\(([^)]*)\)`)
+
+func normalizeCParamType(param string) (string, error) {
+	p := strings.TrimSpace(param)
+	if p == "" {
+		return "", fmt.Errorf("empty C parameter")
+	}
+	// Split off trailing identifier while keeping pointer stars with the type.
+	fields := strings.Fields(p)
+	if len(fields) < 2 {
+		return p, nil
+	}
+	last := fields[len(fields)-1]
+	// Handle "*name" attached to the parameter name.
+	stars := ""
+	for strings.HasPrefix(last, "*") {
+		stars += "*"
+		last = last[1:]
+	}
+	base := strings.Join(fields[:len(fields)-1], " ")
+	base = strings.TrimPrefix(base, "const ")
+	if stars != "" {
+		base = strings.TrimSpace(base) + " " + stars
+	}
+	return strings.TrimSpace(base), nil
+}
+
+func parseCJniExports(src string) (map[string]jniMethodSig, error) {
+	clean := stripCLikeComments(src)
+	matches := jniExportFuncRe.FindAllStringSubmatch(clean, -1)
+	if len(matches) == 0 {
+		return nil, fmt.Errorf("no Java_sh_tunn_app_TunnVpnNative_* exports found")
+	}
+	out := make(map[string]jniMethodSig, len(matches))
+	for _, m := range matches {
+		retType := strings.TrimSpace(m[1])
+		name := m[2]
+		if _, dup := out[name]; dup {
+			return nil, fmt.Errorf("duplicate JNI export Java_sh_tunn_app_TunnVpnNative_%s", name)
+		}
+		rawParams := strings.TrimSpace(m[3])
+		parts := strings.Split(rawParams, ",")
+		if len(parts) < 2 {
+			return nil, fmt.Errorf("JNI export %s: expected at least (JNIEnv*, jobject/jclass), got %q", name, rawParams)
+		}
+		p0, err := normalizeCParamType(parts[0])
+		if err != nil || p0 != "JNIEnv *" {
+			return nil, fmt.Errorf("JNI export %s: first param = %q, want JNIEnv *", name, p0)
+		}
+		p1, err := normalizeCParamType(parts[1])
+		if err != nil || (p1 != "jobject" && p1 != "jclass") {
+			return nil, fmt.Errorf("JNI export %s: second param = %q, want jobject or jclass", name, p1)
+		}
+		var paramTypes []string
+		for _, part := range parts[2:] {
+			pt, err := normalizeCParamType(part)
+			if err != nil {
+				return nil, fmt.Errorf("JNI export %s: %w", name, err)
+			}
+			paramTypes = append(paramTypes, pt)
+		}
+		out[name] = jniMethodSig{
+			Name:       name,
+			ParamTypes: paramTypes,
+			ReturnType: retType,
+		}
+	}
+	return out, nil
+}
+
+func checkAndroidVpnJniSources(ktSrc, cSrc string) error {
+	ktFuncs, err := parseKotlinExternalFuns(ktSrc)
+	if err != nil {
+		return fmt.Errorf("parse TunnVpnNative.kt: %w", err)
+	}
+	cFuncs, err := parseCJniExports(cSrc)
+	if err != nil {
+		return fmt.Errorf("parse tunn_vpn_jni.c: %w", err)
+	}
+	var errs []string
+	cleanC := stripCLikeComments(cSrc)
+	if strings.Contains(cleanC, "tunn_ffi_resolve_all(") {
+		errs = append(errs, "tunn_vpn_jni.c must use scoped tunn_ffi_resolve_tun(), not tunn_ffi_resolve_all()")
+	}
+	if !strings.Contains(cleanC, "tunn_ffi_resolve_tun(") {
+		errs = append(errs, "tunn_vpn_jni.c must resolve TUN symbols via tunn_ffi_resolve_tun()")
+	}
+
+	ktNames := make([]string, 0, len(ktFuncs))
+	for name := range ktFuncs {
+		ktNames = append(ktNames, name)
+	}
+	slices.Sort(ktNames)
+	for _, name := range ktNames {
+		kt := ktFuncs[name]
+		c, ok := cFuncs[name]
+		if !ok {
+			errs = append(errs, fmt.Sprintf("missing JNI export Java_sh_tunn_app_TunnVpnNative_%s for Kotlin external fun %s", name, name))
+			continue
+		}
+		if kt.ReturnType != c.ReturnType {
+			errs = append(errs, fmt.Sprintf("%s: return type mismatch (Kotlin -> %s, C -> %s)", name, kt.ReturnType, c.ReturnType))
+		}
+		if len(kt.ParamTypes) != len(c.ParamTypes) {
+			errs = append(errs, fmt.Sprintf("%s: parameter count mismatch (Kotlin has %d, C has %d)", name, len(kt.ParamTypes), len(c.ParamTypes)))
+			continue
+		}
+		for i := range kt.ParamTypes {
+			if kt.ParamTypes[i] != c.ParamTypes[i] {
+				errs = append(errs, fmt.Sprintf("%s: param %d type mismatch (Kotlin -> %s, C -> %s)", name, i+1, kt.ParamTypes[i], c.ParamTypes[i]))
+			}
+		}
+	}
+
+	cNames := make([]string, 0, len(cFuncs))
+	for name := range cFuncs {
+		cNames = append(cNames, name)
+	}
+	slices.Sort(cNames)
+	for _, name := range cNames {
+		if _, ok := ktFuncs[name]; !ok {
+			errs = append(errs, fmt.Sprintf("orphan JNI export Java_sh_tunn_app_TunnVpnNative_%s has no matching Kotlin external fun", name))
+		}
+	}
+
+	if len(errs) > 0 {
+		return fmt.Errorf("  - %s", strings.Join(errs, "\n  - "))
+	}
+	return nil
+}
+
+func verifyAndroidVpnJni(repoRoot string) error {
+	ktPath := filepath.Join(repoRoot, "flutter", "android", "app", "src", "main", "kotlin", "sh", "tunn", "app", "TunnVpnNative.kt")
+	cPath := filepath.Join(repoRoot, "flutter", "android", "app", "src", "main", "cpp", "tunn_vpn_jni.c")
+	ktBytes, err := os.ReadFile(ktPath)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", ktPath, err)
+	}
+	cBytes, err := os.ReadFile(cPath)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", cPath, err)
+	}
+	return checkAndroidVpnJniSources(string(ktBytes), string(cBytes))
+}
+
+func runAndroidVpnJniSelftest(w io.Writer) error {
+	validKt := `
+package sh.tunn.app
+object TunnVpnNative {
+    private external fun nativeStop(id: String): String
+    private external fun nativeClearProtect()
+    private external fun nativeRegisterProtect(vpnService: VpnService): Boolean
+}
+`
+	validC := `
+static bool init(void *h, tunn_tun_ffi_bindings_t *out) { return tunn_ffi_resolve_tun(h, out); }
+JNIEXPORT jstring JNICALL Java_sh_tunn_app_TunnVpnNative_nativeStop(JNIEnv *env, jobject thiz, jstring j_id) { return NULL; }
+JNIEXPORT void JNICALL Java_sh_tunn_app_TunnVpnNative_nativeClearProtect(JNIEnv *env, jobject thiz) {}
+JNIEXPORT jboolean JNICALL Java_sh_tunn_app_TunnVpnNative_nativeRegisterProtect(JNIEnv *env, jobject thiz, jobject svc) { return JNI_TRUE; }
+`
+	cases := []struct {
+		name    string
+		kt      string
+		c       string
+		wantErr bool
+	}{
+		{"valid_match", validKt, validC, false},
+		{"missing_c_export", validKt + "\nprivate external fun nativeRoam(id: String): String\n", validC, true},
+		{"orphan_c_export", validKt, validC + "\nJNIEXPORT jstring JNICALL Java_sh_tunn_app_TunnVpnNative_nativeExtra(JNIEnv *env, jobject thiz) { return NULL; }\n", true},
+		{"param_count_mismatch", validKt, strings.Replace(validC, "jstring j_id", "jstring j_id, jint extra", 1), true},
+		{"param_type_mismatch", validKt, strings.Replace(validC, "jstring j_id", "jint j_id", 1), true},
+		{"return_type_mismatch", validKt, strings.Replace(validC, "JNIEXPORT jboolean", "JNIEXPORT jint", 1), true},
+		{"disallowed_resolve_all", validKt, strings.Replace(validC, "tunn_ffi_resolve_tun", "tunn_ffi_resolve_all", 1), true},
+	}
+	for _, tc := range cases {
+		err := checkAndroidVpnJniSources(tc.kt, tc.c)
+		gotErr := err != nil
+		if gotErr != tc.wantErr {
+			return fmt.Errorf("android JNI selftest %s: gotErr=%t wantErr=%t (err=%v)", tc.name, gotErr, tc.wantErr, err)
+		}
+		fmt.Fprintf(w, "%-30s err=%-5t want=%-5t ok\n", tc.name, gotErr, tc.wantErr)
+	}
+	fmt.Fprintf(w, "android JNI selftest: %d/%d cases pass\n", len(cases), len(cases))
+	return nil
 }
 
 func writeFile(path string, data []byte) error {

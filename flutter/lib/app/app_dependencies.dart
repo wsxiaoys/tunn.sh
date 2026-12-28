@@ -673,7 +673,6 @@ class _UnavailablePingProbe implements PingProbe {
   Future<PingResult> run({
     required String relay,
     required String target,
-    required String user,
     required String keyPem,
     required String relayHostKey,
   }) => Future<PingResult>.error(

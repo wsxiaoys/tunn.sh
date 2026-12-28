@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"tunn.sh/internal/device/exitdial"
 	"tunn.sh/internal/exit"
 )
 
@@ -18,14 +19,22 @@ var updateTunContractVectors = flag.Bool("update", false, "rewrite testdata/cont
 const tunFFIContractPath = "../../testdata/contracts/tun_ffi.json"
 
 type tunFFIContractDoc struct {
-	Version           int                 `json:"version"`
-	Contract          string              `json:"contract"`
-	ValidExitStatuses []string            `json:"valid_exit_statuses"`
-	Start             []tunFFIContractRow `json:"start"`
-	SetExit           []tunFFIContractRow `json:"set_exit"`
-	SetRoutePolicy    []tunFFIContractRow `json:"set_route_policy"`
-	Status            []tunFFIContractRow `json:"status"`
-	Ok                []tunFFIContractRow `json:"ok"`
+	Version           int                       `json:"version"`
+	Contract          string                    `json:"contract"`
+	ValidExitStatuses []string                  `json:"valid_exit_statuses"`
+	NodesJSON         []tunFFINodesJSONContract `json:"nodes_json"`
+	Start             []tunFFIContractRow       `json:"start"`
+	SetExit           []tunFFIContractRow       `json:"set_exit"`
+	SetRoutePolicy    []tunFFIContractRow       `json:"set_route_policy"`
+	Status            []tunFFIContractRow       `json:"status"`
+	Ok                []tunFFIContractRow       `json:"ok"`
+}
+
+type tunFFINodesJSONContract struct {
+	Name        string               `json:"name"`
+	Description string               `json:"description"`
+	Nodes       []exitdial.NodeEntry `json:"nodes"`
+	Wire        json.RawMessage      `json:"wire"`
 }
 
 type tunFFIContractRow struct {
@@ -55,6 +64,26 @@ func buildTunFFIContract(t *testing.T) tunFFIContractDoc {
 			string(exit.StatusDirectWAN),
 			string(exit.StatusPeerRelay),
 			string(exit.StatusUDPBlocked),
+		},
+		NodesJSON: []tunFFINodesJSONContract{
+			{
+				Name:        "multiple_nodes",
+				Description: "tunn_tun_start and tunn_tun_update_nodes nodesJSON input array",
+				Nodes: []exitdial.NodeEntry{
+					{Name: "tokyo", HostKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestTokyoHostKey"},
+					{Name: "london", HostKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestLondonHostKey"},
+				},
+				Wire: mustRawJSON(t, []exitdial.NodeEntry{
+					{Name: "tokyo", HostKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestTokyoHostKey"},
+					{Name: "london", HostKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestLondonHostKey"},
+				}),
+			},
+			{
+				Name:        "empty",
+				Description: "empty room node list",
+				Nodes:       []exitdial.NodeEntry{},
+				Wire:        mustRawJSON(t, []exitdial.NodeEntry{}),
+			},
 		},
 		Start: []tunFFIContractRow{
 			{
@@ -213,7 +242,7 @@ func buildTunFFIContract(t *testing.T) tunFFIContractDoc {
 		Ok: []tunFFIContractRow{
 			{
 				Name:        "ok",
-				Description: "success-only tunn_tun_* reply (stop, update_nodes, set_rewrite_hosts, set_default_interface)",
+				Description: "success-only tunn_tun_* reply (stop, update_nodes, set_rewrite_hosts, set_default_interface, notify_network_change)",
 				ExpectOK:    true,
 				Wire:        mustRawJSON(t, okReply{OK: true}),
 			},
@@ -251,5 +280,21 @@ func TestTunFFIContractGolden(t *testing.T) {
 	}
 	if !bytes.Equal(got, want) {
 		t.Fatalf("%s drifted from Go reply structs (run `go test ./cmd/libtunn -run TestTunFFIContractGolden -update`)", tunFFIContractPath)
+	}
+
+	// Verify parseNodes accepts every golden nodes_json wire vector and round-trips exactly.
+	for _, row := range doc.NodesJSON {
+		parsed, err := parseNodes(string(row.Wire))
+		if err != nil {
+			t.Fatalf("parseNodes(%s): %v", row.Name, err)
+		}
+		if len(parsed) != len(row.Nodes) {
+			t.Fatalf("parseNodes(%s) len = %d, want %d", row.Name, len(parsed), len(row.Nodes))
+		}
+		for i := range row.Nodes {
+			if parsed[i] != row.Nodes[i] {
+				t.Fatalf("parseNodes(%s)[%d] = %+v, want %+v", row.Name, i, parsed[i], row.Nodes[i])
+			}
+		}
 	}
 }

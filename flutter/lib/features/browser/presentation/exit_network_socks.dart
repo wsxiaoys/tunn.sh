@@ -69,7 +69,6 @@ extension ExitNetworkSocksLifecycle on ExitNetworkCoordinator {
     ];
     return SystemVpnStartConfig(
       relay: _formatRelayAddress(room.relay),
-      user: 'tunn.sh',
       keyPem: keyPem,
       relayHostKey: _effectiveRelayHostKey,
       nodes: nodes,
@@ -104,7 +103,6 @@ extension ExitNetworkSocksLifecycle on ExitNetworkCoordinator {
     final nodes = _currentSocksNodes();
     final endpoint = proxy.start(
       relay: target?.relayAddress ?? '',
-      user: 'tunn.sh',
       keyPem: keyPem,
       relayHostKey: target?.relayHostKey ?? _relayHostKey,
       nodes: nodes,

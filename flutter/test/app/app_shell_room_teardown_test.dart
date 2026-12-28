@@ -72,7 +72,7 @@ void main() {
         final session = workspace.open(buildHost('gpu'));
         await session.connect();
         browserWorkspace.newTab(url: 'http://gpu.tunn:8080');
-        proxy.start(relay: 'tunn.sh', user: 'tunn.sh', keyPem: 'KEY');
+        proxy.start(relay: 'tunn.sh', keyPem: 'KEY');
         expect(workspace.sessions, hasLength(1));
         expect(browserWorkspace.tabCount, 1);
         expect(proxy.isRunning, isTrue);
@@ -145,7 +145,7 @@ void main() {
         final session = workspace.open(buildHost('gpu'));
         await session.connect();
         browserWorkspace.newTab(url: 'http://gpu.tunn:8080');
-        proxy.start(relay: 'tunn.sh', user: 'tunn.sh', keyPem: 'KEY');
+        proxy.start(relay: 'tunn.sh', keyPem: 'KEY');
         expect(workspace.sessions, hasLength(1));
         expect(browserWorkspace.tabCount, 1);
         expect(proxy.isRunning, isTrue);

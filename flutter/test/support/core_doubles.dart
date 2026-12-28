@@ -116,14 +116,12 @@ class FakeSocksBackend implements TunnSocksBackend {
   @override
   String start({
     required String relay,
-    required String user,
     required String keyPem,
     required String relayHostKey,
     required String nodesJson,
   }) {
     starts.add({
       'relay': relay,
-      'user': user,
       'keyPem': keyPem,
       'relayHostKey': relayHostKey,
       'nodesJson': nodesJson,
@@ -242,7 +240,6 @@ class FakeTunnDialBackend implements TunnDialBackend {
     required String relay,
     required String target,
     required String port,
-    required String user,
     required String keyPem,
     required String relayHostKey,
     String room = '',
@@ -253,7 +250,6 @@ class FakeTunnDialBackend implements TunnDialBackend {
       'relay': relay,
       'target': target,
       'port': port,
-      'user': user,
       'keyPem': keyPem,
       'relayHostKey': relayHostKey,
       'room': room,
@@ -290,13 +286,11 @@ class FakeTunnDialBackend implements TunnDialBackend {
   @override
   String roomInfo({
     required String relay,
-    required String user,
     required String keyPem,
     required String relayHostKey,
   }) {
     roomInfos.add({
       'relay': relay,
-      'user': user,
       'keyPem': keyPem,
       'relayHostKey': relayHostKey,
     });
@@ -307,14 +301,12 @@ class FakeTunnDialBackend implements TunnDialBackend {
   String ping({
     required String relay,
     required String target,
-    required String user,
     required String keyPem,
     required String relayHostKey,
   }) {
     pings.add({
       'relay': relay,
       'target': target,
-      'user': user,
       'keyPem': keyPem,
       'relayHostKey': relayHostKey,
     });
@@ -324,14 +316,12 @@ class FakeTunnDialBackend implements TunnDialBackend {
   @override
   String relayExec({
     required String relay,
-    required String user,
     required String keyPem,
     required String relayHostKey,
     required String cmd,
   }) {
     relayExecs.add({
       'relay': relay,
-      'user': user,
       'keyPem': keyPem,
       'relayHostKey': relayHostKey,
       'cmd': cmd,
@@ -349,7 +339,6 @@ class FakeTunnDialBackend implements TunnDialBackend {
   @override
   String roomWatchStart({
     required String relay,
-    required String user,
     required String keyPem,
     required String relayHostKey,
     required int port,
@@ -357,7 +346,6 @@ class FakeTunnDialBackend implements TunnDialBackend {
   }) {
     roomWatchStarts.add({
       'relay': relay,
-      'user': user,
       'keyPem': keyPem,
       'relayHostKey': relayHostKey,
       'port': port,

@@ -546,6 +546,9 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
+      - name: verify ffi & android jni bindings
+        working-directory: .
+        run: go run ./cmd/libtunn/gen_exports.go -check
       - name: install pinned Android NDK
         working-directory: .
         run: |

@@ -226,7 +226,7 @@ func dartAPIReady() bool {
 }
 
 // roomWatchStartDart is the testable Go implementation behind tunn_room_watch_start.
-func roomWatchStartDart(relay, user, keyPEM, hostKeyLine string, port int64, dartAPI unsafe.Pointer) string {
+func roomWatchStartDart(relay, keyPEM, hostKeyLine string, port int64, dartAPI unsafe.Pointer) string {
 	if port == 0 {
 		return errorJSON(errors.New("room watch: invalid port"))
 	}
@@ -237,7 +237,7 @@ func roomWatchStartDart(relay, user, keyPEM, hostKeyLine string, port int64, dar
 	} else if !dartAPIReady() {
 		return errorJSON(errors.New("room watch: dart api not initialized"))
 	}
-	return roomWatchStart(relay, user, keyPEM, hostKeyLine, func(line string) bool {
+	return roomWatchStart(relay, keyPEM, hostKeyLine, func(line string) bool {
 		return postDartString(port, line)
 	})
 }
@@ -260,7 +260,7 @@ func pairStartDart(rawLink, keyPEM, label string, port int64, dartAPI unsafe.Poi
 }
 
 // dialStartDart is the testable Go implementation behind tunn_dial_start.
-func dialStartDart(relay, target, port, user, keyPEM, hostKeyLine, room string, dartPort int64, dartAPI unsafe.Pointer) string {
+func dialStartDart(relay, target, port, keyPEM, hostKeyLine, room string, dartPort int64, dartAPI unsafe.Pointer) string {
 	if dartPort == 0 {
 		return errorJSON(errors.New("dial: invalid port"))
 	}
@@ -272,7 +272,7 @@ func dialStartDart(relay, target, port, user, keyPEM, hostKeyLine, room string, 
 		return errorJSON(errors.New("dial: dart api not initialized"))
 	}
 	return dialStart(
-		relay, target, port, user, keyPEM, hostKeyLine, room,
+		relay, target, port, keyPEM, hostKeyLine, room,
 		func(chunk []byte) bool { return postDartBytes(dartPort, chunk) },
 		func(msg string) bool { return postDartString(dartPort, msg) },
 	)

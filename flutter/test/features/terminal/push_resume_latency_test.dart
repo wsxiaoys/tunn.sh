@@ -448,7 +448,7 @@ void main() {
         final socksProxy = TunnSocksProxy(
           FakeSocksBackend(),
           resetInvoker: (_) => socksGate.future,
-        )..start(relay: 'tunn.sh', user: 'tunn.sh', keyPem: 'KEY');
+        )..start(relay: 'tunn.sh', keyPem: 'KEY');
 
         var endpointChanges = 0;
         final coordinator = AppResumeCoordinator(
@@ -540,7 +540,6 @@ void main() {
           invoke:
               ({
                 required String relay,
-                required String user,
                 required String keyPem,
                 required String relayHostKey,
                 required String cmd,

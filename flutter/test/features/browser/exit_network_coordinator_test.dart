@@ -111,7 +111,6 @@ class _FakeSocksProxy implements BrowserSocksProxy {
   @override
   TunnSocksEndpoint start({
     required String relay,
-    required String user,
     required String keyPem,
     String relayHostKey = '',
     List<SocksNode> nodes = const [],
@@ -628,7 +627,6 @@ void main() {
             systemVpn: vpn,
             buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
               relay: 'tunn.sh',
-              user: 'tunn.sh',
               keyPem: 'KEY',
               relayHostKey: 'HK',
               nodes: const [],

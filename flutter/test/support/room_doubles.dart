@@ -427,14 +427,12 @@ class FakePingCall {
   FakePingCall({
     required this.target,
     required this.relay,
-    required this.user,
     required this.keyPem,
     required this.hostKey,
   });
 
   final String target;
   final String relay;
-  final String user;
   final String keyPem;
   final String hostKey;
   final Completer<PingResult> completer = Completer<PingResult>();
@@ -467,14 +465,12 @@ class FakePingProbe implements PingProbe {
   Future<PingResult> run({
     required String relay,
     required String target,
-    required String user,
     required String keyPem,
     required String relayHostKey,
   }) async {
     final recorded = FakePingCall(
       target: target,
       relay: relay,
-      user: user,
       keyPem: keyPem,
       hostKey: relayHostKey,
     );

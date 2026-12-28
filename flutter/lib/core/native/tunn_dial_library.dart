@@ -17,7 +17,6 @@ abstract interface class TunnDialBackend {
     required String relay,
     required String target,
     required String port,
-    required String user,
     required String keyPem,
     required String relayHostKey,
     String room = '',
@@ -55,7 +54,6 @@ abstract interface class TunnDialBackend {
   /// accept any (matching [start]).
   String roomInfo({
     required String relay,
-    required String user,
     required String keyPem,
     required String relayHostKey,
   });
@@ -74,7 +72,6 @@ abstract interface class TunnDialBackend {
   String ping({
     required String relay,
     required String target,
-    required String user,
     required String keyPem,
     required String relayHostKey,
   });
@@ -91,7 +88,6 @@ abstract interface class TunnDialBackend {
   /// `authorized_keys` line, or `""` to accept any (matching [roomInfo]).
   String relayExec({
     required String relay,
-    required String user,
     required String keyPem,
     required String relayHostKey,
     required String cmd,
@@ -109,7 +105,6 @@ abstract interface class TunnDialBackend {
   /// or `{"error":"..."}` on failure.
   String roomWatchStart({
     required String relay,
-    required String user,
     required String keyPem,
     required String relayHostKey,
     required int port,
@@ -278,7 +273,6 @@ class TunnDialLibrary implements TunnDialBackend {
     required String relay,
     required String target,
     required String port,
-    required String user,
     required String keyPem,
     required String relayHostKey,
     String room = '',
@@ -289,7 +283,6 @@ class TunnDialLibrary implements TunnDialBackend {
       final relayC = relay.toNativeUtf8(allocator: arena);
       final targetC = target.toNativeUtf8(allocator: arena);
       final portC = port.toNativeUtf8(allocator: arena);
-      final userC = user.toNativeUtf8(allocator: arena);
       final keyC = keyPem.toNativeUtf8(allocator: arena);
       final hostKeyC = relayHostKey.toNativeUtf8(allocator: arena);
       final roomC = room.toNativeUtf8(allocator: arena);
@@ -298,7 +291,6 @@ class TunnDialLibrary implements TunnDialBackend {
           relayC,
           targetC,
           portC,
-          userC,
           keyC,
           hostKeyC,
           roomC,
@@ -350,17 +342,15 @@ class TunnDialLibrary implements TunnDialBackend {
   @override
   String roomInfo({
     required String relay,
-    required String user,
     required String keyPem,
     required String relayHostKey,
   }) {
     return using((Arena arena) {
       final relayC = relay.toNativeUtf8(allocator: arena);
-      final userC = user.toNativeUtf8(allocator: arena);
       final keyC = keyPem.toNativeUtf8(allocator: arena);
       final hostKeyC = relayHostKey.toNativeUtf8(allocator: arena);
       return consumeNativeUtf8(
-        _roomInfo(relayC, userC, keyC, hostKeyC),
+        _roomInfo(relayC, keyC, hostKeyC),
         _free,
         emptyError: _emptyDialReplyError,
       );
@@ -371,18 +361,16 @@ class TunnDialLibrary implements TunnDialBackend {
   String ping({
     required String relay,
     required String target,
-    required String user,
     required String keyPem,
     required String relayHostKey,
   }) {
     return using((Arena arena) {
       final relayC = relay.toNativeUtf8(allocator: arena);
       final targetC = target.toNativeUtf8(allocator: arena);
-      final userC = user.toNativeUtf8(allocator: arena);
       final keyC = keyPem.toNativeUtf8(allocator: arena);
       final hostKeyC = relayHostKey.toNativeUtf8(allocator: arena);
       return consumeNativeUtf8(
-        _ping(relayC, targetC, userC, keyC, hostKeyC),
+        _ping(relayC, targetC, keyC, hostKeyC),
         _free,
         emptyError: _emptyDialReplyError,
       );
@@ -392,19 +380,17 @@ class TunnDialLibrary implements TunnDialBackend {
   @override
   String relayExec({
     required String relay,
-    required String user,
     required String keyPem,
     required String relayHostKey,
     required String cmd,
   }) {
     return using((Arena arena) {
       final relayC = relay.toNativeUtf8(allocator: arena);
-      final userC = user.toNativeUtf8(allocator: arena);
       final keyC = keyPem.toNativeUtf8(allocator: arena);
       final hostKeyC = relayHostKey.toNativeUtf8(allocator: arena);
       final cmdC = cmd.toNativeUtf8(allocator: arena);
       return consumeNativeUtf8(
-        _relayExec(relayC, userC, keyC, hostKeyC, cmdC),
+        _relayExec(relayC, keyC, hostKeyC, cmdC),
         _free,
         emptyError: _emptyDialReplyError,
       );
@@ -418,7 +404,6 @@ class TunnDialLibrary implements TunnDialBackend {
   @override
   String roomWatchStart({
     required String relay,
-    required String user,
     required String keyPem,
     required String relayHostKey,
     required int port,
@@ -426,11 +411,10 @@ class TunnDialLibrary implements TunnDialBackend {
   }) {
     return using((Arena arena) {
       final relayC = relay.toNativeUtf8(allocator: arena);
-      final userC = user.toNativeUtf8(allocator: arena);
       final keyC = keyPem.toNativeUtf8(allocator: arena);
       final hostKeyC = relayHostKey.toNativeUtf8(allocator: arena);
       return consumeNativeUtf8(
-        _roomWatchStart(relayC, userC, keyC, hostKeyC, port, dartApi),
+        _roomWatchStart(relayC, keyC, hostKeyC, port, dartApi),
         _free,
         emptyError: _emptyDialReplyError,
       );

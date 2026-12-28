@@ -51,10 +51,10 @@ func cGoString(p *C.char) string {
 // LAN mDNS discovery, or "" when unknown.
 //
 //export tunn_dial_start
-func tunn_dial_start(cRelay, cTarget, cPort, cUser, cKey, cHostKey, cRoom *C.char, cPortID C.int64_t, cDartAPI unsafe.Pointer) *C.char {
+func tunn_dial_start(cRelay, cTarget, cPort, cKey, cHostKey, cRoom *C.char, cPortID C.int64_t, cDartAPI unsafe.Pointer) *C.char {
 	return C.CString(dialStartDart(
 		cGoString(cRelay), cGoString(cTarget), cGoString(cPort),
-		cGoString(cUser), cGoString(cKey), cGoString(cHostKey),
+		cGoString(cKey), cGoString(cHostKey),
 		cGoString(cRoom),
 		int64(cPortID), cDartAPI,
 	))
@@ -131,9 +131,9 @@ func tunn_netcheck(cRelay *C.char) *C.char {
 // tunn_dial_free.
 //
 //export tunn_ping
-func tunn_ping(cRelay, cTarget, cUser, cKey, cHostKey *C.char) *C.char {
+func tunn_ping(cRelay, cTarget, cKey, cHostKey *C.char) *C.char {
 	return C.CString(pingNode(
-		cGoString(cRelay), cGoString(cTarget), cGoString(cUser),
+		cGoString(cRelay), cGoString(cTarget),
 		cGoString(cKey), cGoString(cHostKey),
 	))
 }
@@ -156,9 +156,9 @@ func tunn_ping(cRelay, cTarget, cUser, cKey, cHostKey *C.char) *C.char {
 // returned string and frees it with tunn_dial_free.
 //
 //export tunn_socks_start
-func tunn_socks_start(cRelay, cUser, cKey, cHostKey, cNodesJSON *C.char) *C.char {
+func tunn_socks_start(cRelay, cKey, cHostKey, cNodesJSON *C.char) *C.char {
 	return C.CString(socksStart(
-		cGoString(cRelay), cGoString(cUser), cGoString(cKey),
+		cGoString(cRelay), cGoString(cKey),
 		cGoString(cHostKey), cGoString(cNodesJSON),
 	))
 }
@@ -257,9 +257,9 @@ func tunn_dial_free(c *C.char) {
 // The caller owns the returned string and frees it with tunn_dial_free.
 //
 //export tunn_room_info
-func tunn_room_info(cRelay, cUser, cKey, cHostKey *C.char) *C.char {
+func tunn_room_info(cRelay, cKey, cHostKey *C.char) *C.char {
 	return C.CString(roomInfo(
-		cGoString(cRelay), cGoString(cUser),
+		cGoString(cRelay),
 		cGoString(cKey), cGoString(cHostKey),
 	))
 }
@@ -271,9 +271,9 @@ func tunn_room_info(cRelay, cUser, cKey, cHostKey *C.char) *C.char {
 // The caller owns the returned string and frees it with tunn_dial_free.
 //
 //export tunn_room_watch_start
-func tunn_room_watch_start(cRelay, cUser, cKey, cHostKey *C.char, port C.int64_t, dartAPI unsafe.Pointer) *C.char {
+func tunn_room_watch_start(cRelay, cKey, cHostKey *C.char, port C.int64_t, dartAPI unsafe.Pointer) *C.char {
 	return C.CString(roomWatchStartDart(
-		cGoString(cRelay), cGoString(cUser),
+		cGoString(cRelay),
 		cGoString(cKey), cGoString(cHostKey),
 		int64(port), dartAPI,
 	))
@@ -322,9 +322,9 @@ func tunn_pair_stop(cID *C.char) {
 // tunn_dial_free.
 //
 //export tunn_relay_exec
-func tunn_relay_exec(cRelay, cUser, cKey, cHostKey, cCmd *C.char) *C.char {
+func tunn_relay_exec(cRelay, cKey, cHostKey, cCmd *C.char) *C.char {
 	return C.CString(relayExec(
-		cGoString(cRelay), cGoString(cUser),
+		cGoString(cRelay),
 		cGoString(cKey), cGoString(cHostKey),
 		cGoString(cCmd),
 	))
@@ -471,10 +471,10 @@ func tunn_tun_set_status_callback(fn C.tunn_tun_status_fn) {
 // returned string and frees it with tunn_dial_free.
 //
 //export tunn_tun_start
-func tunn_tun_start(fd C.int, mtu C.int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode, routePolicy, upstreamDNS *C.char) *C.char {
+func tunn_tun_start(fd C.int, mtu C.int, relay, keyPEM, hostKeyLine, nodesJSON, exitNode, routePolicy, upstreamDNS *C.char) *C.char {
 	return C.CString(tunStart(
 		int(fd), int(mtu),
-		cGoString(relay), cGoString(user), cGoString(keyPEM), cGoString(hostKeyLine),
+		cGoString(relay), cGoString(keyPEM), cGoString(hostKeyLine),
 		cGoString(nodesJSON), cGoString(exitNode), cGoString(routePolicy), cGoString(upstreamDNS),
 	))
 }
@@ -541,6 +541,18 @@ func tunn_tun_set_rewrite_hosts(id, originsJSON *C.char) *C.char {
 //export tunn_tun_set_default_interface
 func tunn_tun_set_default_interface(id *C.char, ifIndex C.uint) *C.char {
 	return C.CString(tunSetDefaultInterface(cGoString(id), uint32(ifIndex)))
+}
+
+// tunn_tun_notify_network_change notifies the running TUN engine identified by
+// id of an underlying physical network change (e.g. Android Wi-Fi <-> Cellular
+// switch), refreshing direct-host IPs, resetting pooled relay/node connections,
+// and resetting the active exit transport while preserving the selected exit
+// node. Returns {"ok":true} or {"error":"..."}. The caller owns the returned
+// string and frees it with tunn_dial_free.
+//
+//export tunn_tun_notify_network_change
+func tunn_tun_notify_network_change(id *C.char) *C.char {
+	return C.CString(tunNotifyNetworkChange(cGoString(id)))
 }
 
 // tunn_tun_status returns a live JSON status snapshot for the running TUN engine

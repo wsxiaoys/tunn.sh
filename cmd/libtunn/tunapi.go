@@ -147,7 +147,7 @@ func tunLogf(w io.Writer, format string, args ...any) {
 // Ownership of fd (> 0) transfers unconditionally to tunStart: on any error
 // path (including argument validation before openTUNFromFD), fd is closed so
 // native callers never leak or double-close the descriptor.
-func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode, routePolicy, upstreamDNS string) string {
+func tunStart(fd, mtu int, relay, keyPEM, hostKeyLine, nodesJSON, exitNode, routePolicy, upstreamDNS string) string {
 	fdOwned := true
 	defer func() {
 		if fdOwned && fd > 0 {
@@ -155,7 +155,7 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 		}
 	}()
 
-	cfg, err := relayConfig(relay, user, keyPEM, hostKeyLine)
+	cfg, err := relayConfig(relay, keyPEM, hostKeyLine)
 	if err != nil {
 		return errorJSON(err)
 	}
@@ -204,7 +204,6 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 		Device:          dev,
 		MTU:             mtu,
 		Relay:           cfg.Relay,
-		User:            cfg.User,
 		Signer:          cfg.Signer,
 		HostKeyPin:      hostKeyLine,
 		Nodes:           nodes,
@@ -379,6 +378,19 @@ func tunSetDefaultInterface(id string, ifIndex uint32) string {
 		return errorJSON(errUnknownTUN)
 	}
 	sess.SetDefaultInterface(ifIndex)
+	return okJSON()
+}
+
+// tunNotifyNetworkChange notifies the running TUN engine of an underlying
+// physical network change (e.g. Android Wi-Fi <-> Cellular switch), refreshing
+// direct-host IPs, resetting pooled relay/node connections, and resetting the
+// active exit transport while preserving the selected exit node.
+func tunNotifyNetworkChange(id string) string {
+	sess := lookupTUN(id)
+	if sess == nil {
+		return errorJSON(errUnknownTUN)
+	}
+	sess.NotifyNetworkChange()
 	return okJSON()
 }
 

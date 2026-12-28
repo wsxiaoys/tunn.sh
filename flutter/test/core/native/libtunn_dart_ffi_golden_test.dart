@@ -24,7 +24,6 @@ class _WatchStartFakeBackend implements TunnDialBackend {
   @override
   String roomWatchStart({
     required String relay,
-    required String user,
     required String keyPem,
     required String relayHostKey,
     required int port,

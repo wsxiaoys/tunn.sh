@@ -137,7 +137,6 @@ class TunnVpnRuntimePbtTest {
                 fd: Int,
                 mtu: Int,
                 relay: String,
-                user: String,
                 keyPEM: String,
                 hostKeyLine: String,
                 nodesJSON: String,
@@ -240,7 +239,6 @@ class TunnVpnRuntimePbtTest {
                     val policy = policies[rng.nextInt(policies.size)]
                     val params = TunnVpnStartParams(
                         relay = "tunn.sh:22",
-                        user = "tunn.sh",
                         keyPEM = "TEST-KEY-$seed-$step",
                         hostKeyLine = "ssh-ed25519 AAAA",
                         nodesJSON = "[]",
@@ -480,7 +478,6 @@ class TunnVpnRuntimePbtTest {
                     fd: Int,
                     mtu: Int,
                     relay: String,
-                    user: String,
                     keyPEM: String,
                     hostKeyLine: String,
                     nodesJSON: String,
@@ -524,7 +521,6 @@ class TunnVpnRuntimePbtTest {
 
             val params = TunnVpnStartParams(
                 relay = "tunn.sh:22",
-                user = "tunn.sh",
                 keyPEM = "TEST-KEY",
                 hostKeyLine = "ssh-ed25519 AAAA",
                 nodesJSON = "[]",
@@ -607,7 +603,6 @@ class TunnVpnRuntimePbtTest {
                     fd: Int,
                     mtu: Int,
                     relay: String,
-                    user: String,
                     keyPEM: String,
                     hostKeyLine: String,
                     nodesJSON: String,
@@ -643,7 +638,6 @@ class TunnVpnRuntimePbtTest {
 
             val params = TunnVpnStartParams(
                 relay = "tunn.sh:22",
-                user = "tunn.sh",
                 keyPEM = "TEST-KEY",
                 hostKeyLine = "ssh-ed25519 AAAA",
                 nodesJSON = "[]",
@@ -705,7 +699,6 @@ class TunnVpnRuntimePbtTest {
                     fd: Int,
                     mtu: Int,
                     relay: String,
-                    user: String,
                     keyPEM: String,
                     hostKeyLine: String,
                     nodesJSON: String,
@@ -757,7 +750,6 @@ class TunnVpnRuntimePbtTest {
 
             val params = TunnVpnStartParams(
                 relay = "tunn.sh:22",
-                user = "tunn.sh",
                 keyPEM = "TEST-KEY",
                 hostKeyLine = "ssh-ed25519 AAAA",
                 nodesJSON = "[]",

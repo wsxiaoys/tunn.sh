@@ -6,10 +6,6 @@ import 'package:tunn_app/core/native/tunn_relay_exec.dart';
 
 void main() {
   group('tunn_relay_exec', () {
-    test('defaultRelayUsername matches tunn.sh', () {
-      expect(defaultRelayUsername, 'tunn.sh');
-    });
-
     test('parseTunnRelayExec returns stdout on ok:true', () {
       expect(
         parseTunnRelayExec(jsonEncode({'ok': true, 'stdout': 'hello\n'})),

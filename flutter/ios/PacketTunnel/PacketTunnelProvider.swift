@@ -241,7 +241,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
               dupFd,
               Self.tunnelMTU,
               config.relay,
-              config.user,
               keyPEM,
               config.hostKeyLine,
               config.nodesJSON,
@@ -250,7 +249,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
               upstreamDNS
             )
           )
-          let dict = TunnPacketTunnelController.parseJSONDict(startReply)
+          guard let dict = TunnPacketTunnelController.parseJSONDict(startReply) else {
+            self.failStart(
+              self.makeError(code: 1005, message: "tunn_tun_start returned invalid JSON."),
+              completionHandler: completionHandler
+            )
+            return
+          }
           if let errMsg = dict["error"] as? String, !errMsg.isEmpty {
             self.failStart(
               self.makeError(code: 1004, message: errMsg),
@@ -282,8 +287,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
           let trimmedExit = config.exitNode.trimmingCharacters(in: .whitespacesAndNewlines)
           if !trimmedExit.isEmpty {
             let exitReply = self.engine.setExit(tunID: id, nodeName: trimmedExit)
-            let exitDict = TunnPacketTunnelController.parseJSONDict(exitReply)
-            if let errMsg = exitDict["error"] as? String, !errMsg.isEmpty {
+            let exitResp = TunnPacketTunnelController.decodeEngineResponse(exitReply)
+            if !exitResp.ok {
               self.clearLiveStatusCallback()
               self.stopMemLogTimer()
               self.stopPathMonitor()
@@ -293,7 +298,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 TunnVpnShared.clearLiveStatus(matchingLaunchID: launchID)
               }
               self.failStart(
-                self.makeError(code: 1006, message: errMsg),
+                self.makeError(
+                  code: 1006,
+                  message: exitResp.error ?? "Failed to select exit node."
+                ),
                 completionHandler: completionHandler
               )
               return

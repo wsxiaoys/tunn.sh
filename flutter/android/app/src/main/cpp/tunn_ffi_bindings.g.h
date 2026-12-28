@@ -22,7 +22,6 @@ typedef char *(*tunn_dial_start_fn)(
     const char *cRelay,
     const char *cTarget,
     const char *cPort,
-    const char *cUser,
     const char *cKey,
     const char *cHostKey,
     const char *cRoom,
@@ -48,24 +47,17 @@ typedef void (*tunn_pair_stop_fn)(const char *cID);
 typedef char *(*tunn_ping_fn)(
     const char *cRelay,
     const char *cTarget,
-    const char *cUser,
     const char *cKey,
     const char *cHostKey);
 typedef char *(*tunn_relay_exec_fn)(
     const char *cRelay,
-    const char *cUser,
     const char *cKey,
     const char *cHostKey,
     const char *cCmd);
 typedef char *(*tunn_relay_reset_fn)(void);
-typedef char *(*tunn_room_info_fn)(
-    const char *cRelay,
-    const char *cUser,
-    const char *cKey,
-    const char *cHostKey);
+typedef char *(*tunn_room_info_fn)(const char *cRelay, const char *cKey, const char *cHostKey);
 typedef char *(*tunn_room_watch_start_fn)(
     const char *cRelay,
-    const char *cUser,
     const char *cKey,
     const char *cHostKey,
     int64_t port,
@@ -77,12 +69,12 @@ typedef char *(*tunn_socks_set_exit_route_fn)(const char *cAddr, const char *cRo
 typedef char *(*tunn_socks_set_rewrite_hosts_fn)(const char *cAddr, const char *cOriginsJSON);
 typedef char *(*tunn_socks_start_fn)(
     const char *cRelay,
-    const char *cUser,
     const char *cKey,
     const char *cHostKey,
     const char *cNodesJSON);
 typedef void (*tunn_socks_stop_fn)(const char *cAddr);
 typedef char *(*tunn_socks_update_nodes_fn)(const char *cAddr, const char *cNodesJSON);
+typedef char *(*tunn_tun_notify_network_change_fn)(const char *id);
 typedef char *(*tunn_tun_set_default_interface_fn)(const char *id, unsigned int ifIndex);
 typedef char *(*tunn_tun_set_exit_fn)(const char *id, const char *nodeName);
 typedef void (*tunn_tun_set_protect_callback_fn)(tunn_protect_fd_fn fn);
@@ -93,7 +85,6 @@ typedef char *(*tunn_tun_start_fn)(
     int fd,
     int mtu,
     const char *relay,
-    const char *user,
     const char *keyPEM,
     const char *hostKeyLine,
     const char *nodesJSON,
@@ -131,6 +122,7 @@ typedef struct {
     tunn_socks_start_fn tunn_socks_start;
     tunn_socks_stop_fn tunn_socks_stop;
     tunn_socks_update_nodes_fn tunn_socks_update_nodes;
+    tunn_tun_notify_network_change_fn tunn_tun_notify_network_change;
     tunn_tun_set_default_interface_fn tunn_tun_set_default_interface;
     tunn_tun_set_exit_fn tunn_tun_set_exit;
     tunn_tun_set_protect_callback_fn tunn_tun_set_protect_callback;
@@ -173,6 +165,7 @@ static inline bool tunn_ffi_resolve_all(void *handle, tunn_ffi_bindings_t *out) 
     out->tunn_socks_start = (tunn_socks_start_fn)dlsym(handle, "tunn_socks_start");
     out->tunn_socks_stop = (tunn_socks_stop_fn)dlsym(handle, "tunn_socks_stop");
     out->tunn_socks_update_nodes = (tunn_socks_update_nodes_fn)dlsym(handle, "tunn_socks_update_nodes");
+    out->tunn_tun_notify_network_change = (tunn_tun_notify_network_change_fn)dlsym(handle, "tunn_tun_notify_network_change");
     out->tunn_tun_set_default_interface = (tunn_tun_set_default_interface_fn)dlsym(handle, "tunn_tun_set_default_interface");
     out->tunn_tun_set_exit = (tunn_tun_set_exit_fn)dlsym(handle, "tunn_tun_set_exit");
     out->tunn_tun_set_protect_callback = (tunn_tun_set_protect_callback_fn)dlsym(handle, "tunn_tun_set_protect_callback");
@@ -210,6 +203,53 @@ static inline bool tunn_ffi_resolve_all(void *handle, tunn_ffi_bindings_t *out) 
         out->tunn_socks_start != NULL &&
         out->tunn_socks_stop != NULL &&
         out->tunn_socks_update_nodes != NULL &&
+        out->tunn_tun_notify_network_change != NULL &&
+        out->tunn_tun_set_default_interface != NULL &&
+        out->tunn_tun_set_exit != NULL &&
+        out->tunn_tun_set_protect_callback != NULL &&
+        out->tunn_tun_set_rewrite_hosts != NULL &&
+        out->tunn_tun_set_route_policy != NULL &&
+        out->tunn_tun_set_status_callback != NULL &&
+        out->tunn_tun_start != NULL &&
+        out->tunn_tun_status != NULL &&
+        out->tunn_tun_stop != NULL &&
+        out->tunn_tun_update_nodes != NULL;
+}
+
+typedef struct {
+    tunn_dial_free_fn tunn_dial_free;
+    tunn_tun_notify_network_change_fn tunn_tun_notify_network_change;
+    tunn_tun_set_default_interface_fn tunn_tun_set_default_interface;
+    tunn_tun_set_exit_fn tunn_tun_set_exit;
+    tunn_tun_set_protect_callback_fn tunn_tun_set_protect_callback;
+    tunn_tun_set_rewrite_hosts_fn tunn_tun_set_rewrite_hosts;
+    tunn_tun_set_route_policy_fn tunn_tun_set_route_policy;
+    tunn_tun_set_status_callback_fn tunn_tun_set_status_callback;
+    tunn_tun_start_fn tunn_tun_start;
+    tunn_tun_status_fn tunn_tun_status;
+    tunn_tun_stop_fn tunn_tun_stop;
+    tunn_tun_update_nodes_fn tunn_tun_update_nodes;
+} tunn_tun_ffi_bindings_t;
+
+static inline bool tunn_ffi_resolve_tun(void *handle, tunn_tun_ffi_bindings_t *out) {
+    if (handle == NULL || out == NULL) {
+        return false;
+    }
+    out->tunn_dial_free = (tunn_dial_free_fn)dlsym(handle, "tunn_dial_free");
+    out->tunn_tun_notify_network_change = (tunn_tun_notify_network_change_fn)dlsym(handle, "tunn_tun_notify_network_change");
+    out->tunn_tun_set_default_interface = (tunn_tun_set_default_interface_fn)dlsym(handle, "tunn_tun_set_default_interface");
+    out->tunn_tun_set_exit = (tunn_tun_set_exit_fn)dlsym(handle, "tunn_tun_set_exit");
+    out->tunn_tun_set_protect_callback = (tunn_tun_set_protect_callback_fn)dlsym(handle, "tunn_tun_set_protect_callback");
+    out->tunn_tun_set_rewrite_hosts = (tunn_tun_set_rewrite_hosts_fn)dlsym(handle, "tunn_tun_set_rewrite_hosts");
+    out->tunn_tun_set_route_policy = (tunn_tun_set_route_policy_fn)dlsym(handle, "tunn_tun_set_route_policy");
+    out->tunn_tun_set_status_callback = (tunn_tun_set_status_callback_fn)dlsym(handle, "tunn_tun_set_status_callback");
+    out->tunn_tun_start = (tunn_tun_start_fn)dlsym(handle, "tunn_tun_start");
+    out->tunn_tun_status = (tunn_tun_status_fn)dlsym(handle, "tunn_tun_status");
+    out->tunn_tun_stop = (tunn_tun_stop_fn)dlsym(handle, "tunn_tun_stop");
+    out->tunn_tun_update_nodes = (tunn_tun_update_nodes_fn)dlsym(handle, "tunn_tun_update_nodes");
+    return
+        out->tunn_dial_free != NULL &&
+        out->tunn_tun_notify_network_change != NULL &&
         out->tunn_tun_set_default_interface != NULL &&
         out->tunn_tun_set_exit != NULL &&
         out->tunn_tun_set_protect_callback != NULL &&

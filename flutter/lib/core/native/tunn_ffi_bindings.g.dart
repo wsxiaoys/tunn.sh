@@ -27,13 +27,11 @@ typedef TunnDialStartNative =
       Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
-      Pointer<Utf8>,
       Int64,
       Pointer<Void>,
     );
 typedef TunnDialStartDart =
     Pointer<Utf8> Function(
-      Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
@@ -91,11 +89,9 @@ typedef TunnPingNative =
       Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
-      Pointer<Utf8>,
     );
 typedef TunnPingDart =
     Pointer<Utf8> Function(
-      Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
@@ -107,11 +103,9 @@ typedef TunnRelayExecNative =
       Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
-      Pointer<Utf8>,
     );
 typedef TunnRelayExecDart =
     Pointer<Utf8> Function(
-      Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
@@ -124,11 +118,9 @@ typedef TunnRoomInfoNative =
       Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
-      Pointer<Utf8>,
     );
 typedef TunnRoomInfoDart =
     Pointer<Utf8> Function(
-      Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
@@ -138,13 +130,11 @@ typedef TunnRoomWatchStartNative =
       Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
-      Pointer<Utf8>,
       Int64,
       Pointer<Void>,
     );
 typedef TunnRoomWatchStartDart =
     Pointer<Utf8> Function(
-      Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
@@ -191,11 +181,9 @@ typedef TunnSocksStartNative =
       Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
-      Pointer<Utf8>,
     );
 typedef TunnSocksStartDart =
     Pointer<Utf8> Function(
-      Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
@@ -213,6 +201,11 @@ typedef TunnSocksUpdateNodesDart =
       Pointer<Utf8>,
       Pointer<Utf8>,
     );
+typedef TunnTunNotifyNetworkChangeNative =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+    );
+typedef TunnTunNotifyNetworkChangeDart = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef TunnTunSetDefaultInterfaceNative =
     Pointer<Utf8> Function(
       Pointer<Utf8>,
@@ -280,13 +273,11 @@ typedef TunnTunStartNative =
       Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
-      Pointer<Utf8>,
     );
 typedef TunnTunStartDart =
     Pointer<Utf8> Function(
       int,
       int,
-      Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
@@ -444,6 +435,11 @@ class TunnFfiBindings {
       _lib.lookupFunction<TunnSocksUpdateNodesNative, TunnSocksUpdateNodesDart>('tunn_socks_update_nodes');
 
   TunnSocksUpdateNodesDart? tryLookupTunnSocksUpdateNodes() => _tryLookup(lookupTunnSocksUpdateNodes);
+
+  TunnTunNotifyNetworkChangeDart lookupTunnTunNotifyNetworkChange() =>
+      _lib.lookupFunction<TunnTunNotifyNetworkChangeNative, TunnTunNotifyNetworkChangeDart>('tunn_tun_notify_network_change');
+
+  TunnTunNotifyNetworkChangeDart? tryLookupTunnTunNotifyNetworkChange() => _tryLookup(lookupTunnTunNotifyNetworkChange);
 
   TunnTunSetDefaultInterfaceDart lookupTunnTunSetDefaultInterface() =>
       _lib.lookupFunction<TunnTunSetDefaultInterfaceNative, TunnTunSetDefaultInterfaceDart>('tunn_tun_set_default_interface');

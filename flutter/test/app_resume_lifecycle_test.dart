@@ -106,7 +106,7 @@ void main() {
       socksProxy = TunnSocksProxy(
         FakeSocksBackend(),
         resetInvoker: (addr) => socksResetInvoker(events, addr),
-      )..start(relay: 'tunn.sh', user: 'tunn.sh', keyPem: 'KEY');
+      )..start(relay: 'tunn.sh', keyPem: 'KEY');
     }
 
     final watchSource = FakeRoomWatchSource(
