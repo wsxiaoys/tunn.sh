@@ -281,10 +281,10 @@ class TerminalSessionTransport {
     _disconnecting = false;
   }
 
-  Future<void> closeSessionForReconnect() async {
+  Future<void> closeSessionForReconnect({String reason = 'reconnect'}) async {
     _disconnecting = true;
     try {
-      await closeSession(reason: 'reconnect');
+      await closeSession(reason: reason);
     } finally {
       // Unconditional: a throw from the teardown must not leave
       // _disconnecting latched. connect() and disconnect() both early-return

@@ -17,12 +17,32 @@ class TerminalWorkspaceController extends ChangeNotifier {
     this._inactiveResumeHeadStart = const Duration(milliseconds: 150),
     this._eventSink,
     this._latencyTracker,
-  });
+    this._linkResumeHardTimeout =
+        TerminalSessionController.defaultLinkResumeHardTimeout,
+    this._resetRelayTimeout =
+        TerminalSessionController.defaultResetRelayTimeout,
+    Future<void> Function()? resetRelay,
+  }) : _resetRelay = resetRelay;
 
   final SshTerminalRepository _repository;
   final Duration _inactiveResumeHeadStart;
   final TerminalEventSink? _eventSink;
   final ResumeLatencyTracker? _latencyTracker;
+  final Duration? _linkResumeHardTimeout;
+  final Duration _resetRelayTimeout;
+  Future<void> Function()? _resetRelay;
+
+  /// Wires a best-effort relay-pool reset callback when none was supplied at
+  /// construction time (e.g. from `AppDependencies.create`).
+  void configureResetRelayIfUnset(Future<void> Function() resetRelay) {
+    if (_resetRelay != null) {
+      return;
+    }
+    _resetRelay = resetRelay;
+    for (final session in _sessions) {
+      session.configureResetRelayIfUnset(resetRelay);
+    }
+  }
 
   final List<TerminalSessionController> _sessions = [];
   final Map<TerminalSessionController, VoidCallback> _sessionListeners = {};
@@ -271,6 +291,12 @@ class TerminalWorkspaceController extends ChangeNotifier {
     session = TerminalSessionController(
       host: resolvedHost,
       repository: _repository,
+      linkResumeHardTimeout: _linkResumeHardTimeout,
+      resetRelayTimeout: _resetRelayTimeout,
+      resetRelay: _resetRelay,
+      isActiveSession: () =>
+          identical(session, activeSession) &&
+          !_backgroundOnlySessions.contains(session),
       enterSequence: _enterSequence,
       autoResize: _autoResize,
       snapshotAgents: resolvedAgents,
