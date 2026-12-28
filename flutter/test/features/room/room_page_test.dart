@@ -184,6 +184,23 @@ void main() {
         expect(find.byTooltip('Room info'), findsNothing);
         expect(find.byIcon(Icons.info_outline_rounded), findsNothing);
 
+        final header = find.byKey(const ValueKey('room-appbar-title'));
+        expect(header, findsOneWidget);
+        expect(
+          find.descendant(
+            of: header,
+            matching: find.byIcon(Icons.chevron_right_rounded),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: header,
+            matching: find.byIcon(Icons.keyboard_arrow_down_rounded),
+          ),
+          findsNothing,
+        );
+
         await tester.tap(find.byKey(const ValueKey('room-header-summary')));
         await tester.tap(find.text('ab12'));
         await tester.pump();
@@ -644,9 +661,30 @@ void main() {
     );
 
     testWidgets(
-      'long-press pins node into Tier 1, fleet >5 shows search/filter, and sleeping vs offline agent taps behave distinctly',
+      'fleet search controls stay hidden when room has 5 or fewer nodes',
       (tester) async {
-        tester.view.physicalSize = const Size(420, 1200);
+        final controller = await createReadyRoomController(
+          nodes: const [
+            RoomNode(name: 'node-1', status: NodeStatus.online),
+            RoomNode(name: 'node-2', status: NodeStatus.online),
+            RoomNode(name: 'node-3', status: NodeStatus.online),
+            RoomNode(name: 'node-4', status: NodeStatus.sleeping),
+            RoomNode(name: 'node-5', status: NodeStatus.offline),
+          ],
+        );
+
+        await tester.pumpWidget(wrapRoomPage(controller));
+        await tester.pump();
+
+        expect(find.byKey(const ValueKey('room-fleet-controls')), findsNothing);
+        expect(find.byKey(const ValueKey('room-search-input')), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'long-press pins node into Tier 1, fleet >5 shows full-width search with auto-expand, and sleeping vs offline agent taps behave distinctly',
+      (tester) async {
+        tester.view.physicalSize = const Size(420, 1600);
         tester.view.devicePixelRatio = 1.0;
         addTearDown(tester.view.reset);
 
@@ -674,7 +712,7 @@ void main() {
             RoomNode(
               name: 'mac-mini',
               status: NodeStatus.sleeping,
-              note: 'iOS archive runner',
+              note: 'iOS build box',
               agents: [
                 testRoomAgent('p-sleep', AgentState.idle, title: 'waking-agent'),
               ],
@@ -686,6 +724,16 @@ void main() {
               agents: [
                 testRoomAgent('p-off', AgentState.error, title: 'stale-agent'),
               ],
+            ),
+            const RoomNode(
+              name: 'sleep-runner',
+              status: NodeStatus.sleeping,
+              note: 'iOS archive runner',
+            ),
+            const RoomNode(
+              name: 'cold-vault',
+              status: NodeStatus.offline,
+              note: 'Backup vault',
             ),
           ],
         );
@@ -706,8 +754,19 @@ void main() {
         );
         await tester.pump();
 
-        expect(find.byKey(const ValueKey('room-fleet-controls')), findsOneWidget);
+        final controls = find.byKey(const ValueKey('room-fleet-controls'));
+        final searchInput = find.byKey(const ValueKey('room-search-input'));
+        expect(controls, findsOneWidget);
+        expect(searchInput, findsOneWidget);
+        expect(
+          tester.getRect(searchInput).width,
+          tester.getRect(controls).width,
+        );
         expect(find.text('ONLINE · 3'), findsOneWidget);
+        expect(find.text('Sleeping (1)'), findsOneWidget);
+        expect(find.text('Offline (1)'), findsOneWidget);
+        expect(find.text('sleep-runner'), findsNothing);
+        expect(find.text('cold-vault'), findsNothing);
 
         // Tap sleeping agent -> opens terminal; tap offline agent -> SnackBar.
         await tester.tap(
@@ -726,25 +785,51 @@ void main() {
         );
         await tester.pump();
         expect(
+          find.byKey(const ValueKey('room-node-group:dev-east')),
+          findsOneWidget,
+        );
+        expect(
           find.byKey(const ValueKey('room-node-pin:dev-east')),
           findsOneWidget,
         );
 
-        // Active filter shows nodes with agents or pins, hides plain online nodes.
-        await tester.tap(find.byKey(const ValueKey('room-filter-active')));
+        // Search matches Offline node by name and auto-expands Offline section.
+        await tester.enterText(searchInput, 'vault');
         await tester.pump();
-        expect(find.text('workstation-a'), findsOneWidget);
-        expect(find.text('dev-east'), findsOneWidget);
-        expect(find.text('gpu-lab'), findsNothing);
+        expect(find.text('cold-vault'), findsOneWidget);
+        expect(find.text('workstation-a'), findsNothing);
 
-        // Search auto-expands matching nodes & agents.
-        await tester.tap(find.byKey(const ValueKey('room-filter-all')));
-        await tester.enterText(
-          find.byKey(const ValueKey('room-search-input')),
-          'Hidden docs',
-        );
+        // Search matches Sleeping node by note and auto-expands Sleeping section.
+        await tester.enterText(searchInput, 'iOS archive');
+        await tester.pump();
+        expect(find.text('sleep-runner'), findsOneWidget);
+        expect(find.text('cold-vault'), findsNothing);
+
+        // Search matches agent title.
+        await tester.enterText(searchInput, 'Hidden docs');
         await tester.pump();
         expect(find.text('Hidden docs shell'), findsOneWidget);
+
+        // Non-matching search shows empty state with Clear search and resets cleanly.
+        await tester.enterText(searchInput, 'no-such-node');
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('room-empty-filter-card')),
+          findsOneWidget,
+        );
+        expect(find.text('Clear search'), findsOneWidget);
+        expect(find.text('Clear filter'), findsNothing);
+
+        await tester.tap(find.text('Clear search'));
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('room-empty-filter-card')),
+          findsNothing,
+        );
+        expect(find.text('workstation-a'), findsOneWidget);
+        expect(find.text('ONLINE · 2'), findsOneWidget);
+        expect(find.text('Sleeping (1)'), findsOneWidget);
+        expect(find.text('Offline (1)'), findsOneWidget);
       },
     );
   });
