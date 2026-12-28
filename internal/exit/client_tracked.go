@@ -4,71 +4,170 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"sync"
 	"time"
+
+	"github.com/quic-go/quic-go"
 )
 
 // DialTCP opens an outbound TCP stream through the currently selected exit node.
 // If the transport was reaped due to idleness (or not yet connected), DialTCP
-// lazily re-dials the selected node. Returns ErrNoExitNode when no node is selected.
+// lazily re-dials the selected node. When a reused cached session fails with a
+// transport-fatal error before any payload is exchanged, DialTCP evicts it and
+// transparently redials once within ctx. Returns ErrNoExitNode when no node is
+// selected.
 func (c *Client) DialTCP(ctx context.Context, host string, port uint16) (net.Conn, error) {
-	ms, myGen, err := c.acquireSession(ctx)
-	if err != nil {
-		return nil, err
-	}
-	conn, err := ms.sess.DialTCP(ctx, host, port)
-	if err != nil {
-		if isSessionFatalError(err) {
+	return c.dialTCP(ctx, host, port, false)
+}
+
+// DialTCPEager opens an outbound TCP stream optimistically (pipelining
+// [TCPRequest] without blocking on the 1-byte server status reply when the
+// underlying ExitSession supports eager dialing), with the same session reuse,
+// eviction, and single-retry semantics as DialTCP.
+func (c *Client) DialTCPEager(ctx context.Context, host string, port uint16) (net.Conn, error) {
+	return c.dialTCP(ctx, host, port, true)
+}
+
+func (c *Client) dialTCP(ctx context.Context, host string, port uint16, eager bool) (net.Conn, error) {
+	retried := false
+	for {
+		ms, myGen, reused, err := c.acquireSession(ctx)
+		if err != nil {
+			return nil, err
+		}
+		ctxWasExpired := ctx.Err() != nil
+		started := c.now()
+		statsBefore, hasStats := sessionStatsSnapshot(ms.sess)
+
+		var conn net.Conn
+		if eager {
+			if ed, ok := ms.sess.(eagerTCPDialer); ok {
+				conn, err = ed.DialTCPEager(ctx, host, port)
+			} else {
+				conn, err = ms.sess.DialTCP(ctx, host, port)
+			}
+		} else {
+			conn, err = ms.sess.DialTCP(ctx, host, port)
+		}
+		if err == nil {
+			if ec, ok := conn.(*eagerStreamNetConn); ok {
+				ec.setOnStatusError(func(stErr error, userDLSet bool, connAlive bool) {
+					if isDeadlineError(stErr) {
+						if userDLSet {
+							return
+						}
+						if shouldEvictOnDeadline(ctxWasExpired, started, c.now(), statsBefore, hasStats, ms.sess) {
+							c.evictActiveSession(myGen, ms, stErr)
+						}
+						return
+					}
+					if isSessionFatalErrorForConn(stErr, connAlive) {
+						c.evictActiveSession(myGen, ms, stErr)
+					}
+				})
+			}
+			return &trackedConn{
+				Conn: conn,
+				onClose: func() {
+					c.releaseStream(ms)
+				},
+			}, nil
+		}
+
+		deadlineErr := isDeadlineError(err)
+		evict := false
+		if deadlineErr {
+			evict = shouldEvictOnDeadline(ctxWasExpired, started, c.now(), statsBefore, hasStats, ms.sess)
+		} else {
+			evict = isSessionFatalErrorForConn(err, sessionConnAlive(ms.sess))
+		}
+		if evict {
 			c.evictSession(myGen, ms, err)
+			if reused && !retried && !deadlineErr && ctx.Err() == nil {
+				retried = true
+				continue
+			}
 		} else {
 			c.releaseStreamNoTouch(ms)
 		}
 		return nil, err
 	}
-	return &trackedConn{
-		Conn: conn,
-		onClose: func() {
-			c.releaseStream(ms)
-		},
-	}, nil
+}
+
+func sessionStatsSnapshot(sess ExitSession) (SessionStats, bool) {
+	if p, ok := sess.(sessionStatsProvider); ok {
+		return p.Stats()
+	}
+	return SessionStats{}, false
+}
+
+// shouldEvictOnDeadline detects silently dead QUIC sessions when DialTCP hits
+// context.DeadlineExceeded: if live QUIC stats are available and zero packets
+// were received across an attempt lasting at least 1 SmoothedRTT, the session
+// is evicted immediately instead of waiting for the 60s QUIC idle timeout.
+func shouldEvictOnDeadline(ctxWasExpired bool, started, now time.Time, before SessionStats, hasBefore bool, sess ExitSession) bool {
+	if ctxWasExpired || !hasBefore {
+		return false
+	}
+	after, hasAfter := sessionStatsSnapshot(sess)
+	if !hasAfter {
+		return false
+	}
+	if after.PacketsReceived > before.PacketsReceived {
+		return false
+	}
+	if before.SmoothedRTT > 0 && now.Sub(started) < before.SmoothedRTT {
+		return false
+	}
+	return true
 }
 
 // OpenUDP allocates a logical UDP session through the currently selected exit
 // node. If the transport was reaped due to idleness (or not yet connected),
-// OpenUDP lazily re-dials the selected node. Returns ErrNoExitNode when no
-// node is selected.
+// OpenUDP lazily re-dials the selected node. When a reused cached session fails
+// with a transport-fatal error, OpenUDP evicts it and transparently redials
+// once within ctx. Returns ErrNoExitNode when no node is selected.
 func (c *Client) OpenUDP(ctx context.Context) (ExitUDPSession, error) {
-	ms, myGen, err := c.acquireSession(ctx)
-	if err != nil {
-		return nil, err
-	}
-	u, err := ms.sess.OpenUDPSession()
-	if err != nil {
+	retried := false
+	for {
+		ms, myGen, reused, err := c.acquireSession(ctx)
+		if err != nil {
+			return nil, err
+		}
+		u, err := ms.sess.OpenUDPSession()
+		if err == nil {
+			return &trackedUDPSession{
+				ExitUDPSession: u,
+				onClose: func() {
+					c.releaseStream(ms)
+				},
+			}, nil
+		}
 		if isSessionFatalError(err) {
 			c.evictSession(myGen, ms, err)
+			if reused && !retried && ctx.Err() == nil {
+				retried = true
+				continue
+			}
 		} else {
 			c.releaseStreamNoTouch(ms)
 		}
 		return nil, err
 	}
-	return &trackedUDPSession{
-		ExitUDPSession: u,
-		onClose: func() {
-			c.releaseStream(ms)
-		},
-	}, nil
 }
 
-func (c *Client) acquireSession(ctx context.Context) (*managedSession, uint64, error) {
+func (c *Client) acquireSession(ctx context.Context) (*managedSession, uint64, bool, error) {
+	freshlyDialed := false
 	for {
 		c.mu.Lock()
 		if c.closed {
 			c.mu.Unlock()
-			return nil, 0, ErrClientClosed
+			return nil, 0, false, ErrClientClosed
 		}
 		if c.node.Name == "" {
 			c.mu.Unlock()
-			return nil, 0, ErrNoExitNode
+			return nil, 0, false, ErrNoExitNode
 		}
 		if c.sess != nil {
 			ms := c.sess
@@ -76,10 +175,11 @@ func (c *Client) acquireSession(ctx context.Context) (*managedSession, uint64, e
 			ms.active++
 			c.lastActive = c.now()
 			c.mu.Unlock()
-			return ms, myGen, nil
+			return ms, myGen, !freshlyDialed, nil
 		}
 		if c.dial != nil {
 			attempt := c.dial
+			freshlyDialed = true
 			c.mu.Unlock()
 			select {
 			case <-attempt.done:
@@ -87,20 +187,20 @@ func (c *Client) acquireSession(ctx context.Context) (*managedSession, uint64, e
 					continue
 				}
 				if attempt.err != nil {
-					return nil, 0, attempt.err
+					return nil, 0, false, attempt.err
 				}
 				continue
 			case <-ctx.Done():
-				return nil, 0, ctx.Err()
+				return nil, 0, false, ctx.Err()
 			}
 		}
 		if c.dialFn == nil {
 			c.mu.Unlock()
-			return nil, 0, errors.New("exit: nil DialFunc")
+			return nil, 0, false, errors.New("exit: nil DialFunc")
 		}
 		if err := ctx.Err(); err != nil {
 			c.mu.Unlock()
-			return nil, 0, err
+			return nil, 0, false, err
 		}
 
 		// Lazy re-dial for the currently selected node. Decouple the shared
@@ -117,6 +217,7 @@ func (c *Client) acquireSession(ctx context.Context) (*managedSession, uint64, e
 		}
 		c.dial = attempt
 		c.dialWG.Add(1)
+		freshlyDialed = true
 		c.mu.Unlock()
 
 		go func() {
@@ -141,11 +242,11 @@ func (c *Client) acquireSession(ctx context.Context) (*managedSession, uint64, e
 				continue
 			}
 			if attempt.err != nil {
-				return nil, 0, attempt.err
+				return nil, 0, false, attempt.err
 			}
 			continue
 		case <-ctx.Done():
-			return nil, 0, ctx.Err()
+			return nil, 0, false, ctx.Err()
 		}
 	}
 }
@@ -253,15 +354,49 @@ func (c *Client) evictSession(gen uint64, ms *managedSession, err error) {
 	}
 }
 
-// isSessionFatalError reports whether an error from ExitSession.DialTCP
-// indicates a broken underlying transport (which should evict the cached
-// session) rather than an application/protocol-level rejection or caller
-// context cancellation/deadline.
+func sessionConnAlive(sess ExitSession) bool {
+	if cp, ok := sess.(sessionClosedProvider); ok {
+		if ch := cp.Closed(); ch != nil {
+			select {
+			case <-ch:
+				return false
+			default:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isDeadlineError reports whether err is a caller/stream deadline timeout
+// (context.DeadlineExceeded, os.ErrDeadlineExceeded, or a non-closed
+// net.Error timeout such as quic-go's stream deadlineError) rather than a
+// QUIC connection-level idle/handshake timeout that closed the transport.
+func isDeadlineError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var idleErr *quic.IdleTimeoutError
+	var hsErr *quic.HandshakeTimeoutError
+	if errors.As(err, &idleErr) || errors.As(err, &hsErr) || errors.Is(err, net.ErrClosed) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// isSessionFatalError reports whether an error from ExitSession.DialTCP or
+// OpenUDPSession indicates a broken underlying transport (which should evict
+// the cached session) rather than an application/protocol-level rejection,
+// caller context cancellation, or stream/caller deadline timeout.
 func isSessionFatalError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) || isDeadlineError(err) {
 		return false
 	}
 	if errors.Is(err, ErrAddrNotAllowed) ||
@@ -272,6 +407,22 @@ func isSessionFatalError(err error) bool {
 		errors.Is(err, ErrDatagramsUnsupported) ||
 		errors.Is(err, ErrDatagramTooLarge) {
 		return false
+	}
+	return true
+}
+
+// isSessionFatalErrorForConn refines isSessionFatalError with live QUIC
+// connection state so a local CancelRead or single-stream reset
+// (*quic.StreamError) does not evict a healthy underlying QUIC session.
+func isSessionFatalErrorForConn(err error, connAlive bool) bool {
+	if !isSessionFatalError(err) {
+		return false
+	}
+	if connAlive {
+		var se *quic.StreamError
+		if errors.As(err, &se) {
+			return false
+		}
 	}
 	return true
 }

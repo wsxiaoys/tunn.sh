@@ -385,10 +385,17 @@ func TestExitUsesInRoomPeerRelayWithoutCentralRelay(t *testing.T) {
 	_ = gc.CloseWithError(0, "")
 }
 
-func TestDirectALPNExitRefusesPreAuthStream1(t *testing.T) {
+func TestDirectALPNExitGatesPreAuthStream1(t *testing.T) {
 	t.Parallel()
 	_, callerAuth := newTestCallerKey(t)
-	_, dl, _, stopNode := newTestDirectNode(t, "", []string{callerAuth})
+	var dialCalls atomic.Int32
+	exitSrv := &exit.Server{
+		DialTCP: func(context.Context, netip.AddrPort) (net.Conn, error) {
+			dialCalls.Add(1)
+			return nil, errors.New("should not dial before auth")
+		},
+	}
+	_, dl, _, stopNode := newTestDirectNodeWithExit(t, "", []string{callerAuth}, true, exitSrv)
 	defer stopNode()
 
 	tok := "exit-preauth-stream1-tok"
@@ -417,7 +424,9 @@ func TestDirectALPNExitRefusesPreAuthStream1(t *testing.T) {
 	}
 	defer cc.CloseWithError(0, "")
 
-	// Open Stream 0, send hello, read challenge, do NOT finish auth.
+	// Open Stream 0 with header only, open Stream 1 concurrently, then fail
+	// Stream 0 auth with an invalid proof count (0) -> node must reject Stream 0,
+	// close conn, and never dispatch Stream 1 to DialTCP.
 	st0, err := cc.OpenStreamSync(ctx)
 	if err != nil {
 		t.Fatalf("OpenStreamSync(0): %v", err)
@@ -425,22 +434,29 @@ func TestDirectALPNExitRefusesPreAuthStream1(t *testing.T) {
 	if _, err := st0.Write([]byte{exit.ProtoVersion, exit.HelloFlagNone}); err != nil {
 		t.Fatalf("Write(hello): %v", err)
 	}
-	var chal [2 + exit.AuthNonceLen]byte
-	if _, err := io.ReadFull(st0, chal[:]); err != nil {
-		t.Fatalf("ReadFull(challenge): %v", err)
-	}
-
-	// Open Stream 1 before Stream 0 auth completes — node must refuse and close conn.
 	st1, err := cc.OpenStreamSync(ctx)
 	if err == nil {
 		req, _ := exit.EncodeTCPRequest("93.184.216.34", 80)
 		_, _ = st1.Write(req)
 	}
+	if _, err := st0.Write([]byte{0}); err != nil {
+		t.Fatalf("Write(bad proof count): %v", err)
+	}
+	var status [1]byte
+	if _, err := io.ReadFull(st0, status[:]); err != nil {
+		t.Fatalf("ReadFull(auth status): %v", err)
+	}
+	if status[0] != exit.StatusErrAuth {
+		t.Fatalf("auth status = 0x%02x, want StatusErrAuth", status[0])
+	}
 
 	select {
 	case <-cc.Context().Done():
 	case <-time.After(2 * time.Second):
-		t.Fatal("DirectALPNExit conn was not closed after opening Stream 1 pre-auth")
+		t.Fatal("DirectALPNExit conn was not closed after failed Stream 0 auth")
+	}
+	if dialCalls.Load() != 0 {
+		t.Fatalf("DialTCP called %d times without auth, want 0", dialCalls.Load())
 	}
 }
 

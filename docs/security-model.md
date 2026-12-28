@@ -230,11 +230,14 @@ content:
     end-to-end between caller and exit node with Stream 0 SSH authentication.
     Nodes started with `--peer-relay=false` / `TUNN_PEER_RELAY=false` do not
     advertise or serve Exit Node connections.
-  - **Stream 0 SSH-key challenge-response authentication:** Any extra stream
-    opened before authentication completes immediately closes the connection.
-    On Stream 0, the node issues a 32-byte random nonce and the caller signs
-    `"tunn-exit/1" || nodeHostPub || nonce` with its room-authorized SSH key
-    (up to 16 proofs). On verification, the node atomically checks room
+  - **Stream 0 SSH-key 1-flight EKM authentication:** Both sides derive a
+    32-byte connection-bound challenge from TLS 1.3 `ExportKeyingMaterial`
+    (`"tunn-exit/1-auth"`), and the caller sends `[version][flags][proofs]` in
+    one flight signing `"tunn-exit/1" || nodeHostPub || challenge` with its
+    room-authorized SSH key (up to 16 proofs). Any Stream 1+ opened
+    concurrently with Stream 0 waits in the QUIC accept queue until Stream 0
+    authentication completes (bounded by `prefaceTimeout`) and is never served
+    if authentication fails. On verification, the node atomically checks room
     membership and registers the connection in `exitRegistry` under its
     authorization lock (`authExitConn`), closing the TOCTOU window with
     `setKeys` revocation (`exitRegistry.CloseByOwner`).

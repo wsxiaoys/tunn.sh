@@ -124,6 +124,13 @@ type ExitSession interface {
 	Close() error
 }
 
+// eagerTCPDialer is an optional interface implemented by ExitSession
+// implementations that support optimistic 0-RTT TCP stream opening where the
+// 1-byte server status response is consumed lazily on the first Read.
+type eagerTCPDialer interface {
+	DialTCPEager(ctx context.Context, host string, port uint16) (net.Conn, error)
+}
+
 // remoteIPProvider is an optional interface implemented by ExitSession
 // wrappers that can report the live remote IP of the underlying QUIC transport.
 type remoteIPProvider interface {

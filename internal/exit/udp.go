@@ -19,20 +19,36 @@ const (
 	// MaxUDPFragments caps the number of fragments per UDP packet.
 	MaxUDPFragments = 8
 
-	// DefaultUDPMaxDatagramDirect is the initial max QUIC datagram payload size
-	// on direct and direct-wan paths (below the 1200B QUIC packet size).
+	// DefaultUDPMaxDatagramDirect is the conservative initial max QUIC datagram
+	// payload size on direct and direct-wan paths before upward MTU probing.
 	DefaultUDPMaxDatagramDirect = 1140
+
+	// MaxUDPDatagramProbeSize is the upper bound for upward QUIC datagram MTU
+	// probing on direct paths (enabling 1200B-1350B QUIC/HTTP3 UDP payloads to
+	// traverse unfragmented in a single QUIC datagram on standard 1500B paths).
+	MaxUDPDatagramProbeSize = 1420
+
+	// defaultUDPProbeInitialBackoff is the initial cooldown after a downward
+	// DatagramTooLargeError cap before retrying an upward MTU probe.
+	defaultUDPProbeInitialBackoff = 2 * time.Second
+
+	// defaultUDPProbeMaxBackoff caps exponential backoff between upward probes.
+	defaultUDPProbeMaxBackoff = 30 * time.Second
 
 	// DefaultUDPIdleTimeout is how long an idle UDP NAT session is kept on the node.
 	DefaultUDPIdleTimeout = 60 * time.Second
 
 	// DefaultUDPReassemblyTTL is how long an incomplete fragmented UDP packet is
 	// retained in a per-session reassembly cache before eviction.
-	DefaultUDPReassemblyTTL = 1500 * time.Millisecond
+	DefaultUDPReassemblyTTL = 500 * time.Millisecond
 
 	// MaxUDPReassemblyInFlight caps the number of incomplete PacketIDs buffered
 	// per UDP session.
-	MaxUDPReassemblyInFlight = 4
+	MaxUDPReassemblyInFlight = 64
+
+	// MaxUDPReassemblyBytes caps total buffered incomplete fragment payload bytes
+	// per UDP session across all in-flight PacketIDs.
+	MaxUDPReassemblyBytes = 512 * 1024
 
 	// DefaultUDPDNSCacheTTL is how long resolved public IPs for UDP domain targets
 	// are cached on the node.
@@ -282,22 +298,42 @@ type datagramConn interface {
 }
 
 // datagramSender fragments and sends UDP frames over a QUIC connection with
-// Hysteria-2-style adaptive MTU reduction on *quic.DatagramTooLargeError.
+// bidirectional adaptive MTU sizing: probing upward up to MaxUDPDatagramProbeSize
+// as QUIC DPLPMTUD raises path MTU, and shrinking safely with bounded backoff
+// on *quic.DatagramTooLargeError.
 type datagramSender struct {
 	conn datagramConn
+	now  func() time.Time
 
-	mu          sync.Mutex
-	maxSize     int
-	unsupported bool
+	mu           sync.Mutex
+	maxSize      int
+	probeCeiling int
+	nextProbeAt  time.Time
+	probeBackoff time.Duration
+	unsupported  bool
 }
 
 func newDatagramSender(conn datagramConn, initialMaxSize int) *datagramSender {
+	return newDatagramSenderWithClock(conn, initialMaxSize, nil)
+}
+
+func newDatagramSenderWithClock(conn datagramConn, initialMaxSize int, now func() time.Time) *datagramSender {
 	if initialMaxSize <= 0 {
 		initialMaxSize = DefaultUDPMaxDatagramDirect
 	}
+	if now == nil {
+		now = time.Now
+	}
+	ceiling := MaxUDPDatagramProbeSize
+	if initialMaxSize > ceiling {
+		ceiling = initialMaxSize
+	}
 	return &datagramSender{
-		conn:    conn,
-		maxSize: initialMaxSize,
+		conn:         conn,
+		now:          now,
+		maxSize:      initialMaxSize,
+		probeCeiling: ceiling,
+		probeBackoff: defaultUDPProbeInitialBackoff,
 	}
 }
 
@@ -313,13 +349,23 @@ func (s *datagramSender) SetMaxSize(n int) {
 	}
 	s.mu.Lock()
 	s.maxSize = n
+	s.probeCeiling = n
+	s.nextProbeAt = time.Time{}
+	s.probeBackoff = defaultUDPProbeInitialBackoff
 	s.mu.Unlock()
 }
 
 func (s *datagramSender) SetPathKind(pathKind string) {
 	n := InitialMaxDatagramSize(pathKind)
+	ceiling := MaxUDPDatagramProbeSize
+	if n > ceiling {
+		ceiling = n
+	}
 	s.mu.Lock()
 	s.maxSize = n
+	s.probeCeiling = ceiling
+	s.nextProbeAt = time.Time{}
+	s.probeBackoff = defaultUDPProbeInitialBackoff
 	s.unsupported = false
 	s.mu.Unlock()
 }
@@ -330,19 +376,49 @@ func (s *datagramSender) Unsupported() bool {
 	return s.unsupported
 }
 
-// Send fragments and transmits one UDP packet. On *quic.DatagramTooLargeError:
+func targetAddrEncodedLen(t TargetAddr) int {
+	switch t.ATYP {
+	case AtypIPv4:
+		return 1 + 4 + 2
+	case AtypIPv6:
+		return 1 + 16 + 2
+	case AtypDomain:
+		return 1 + 1 + len(t.Domain) + 2
+	default:
+		return 0
+	}
+}
+
+// Send fragments and transmits one UDP packet. When a packet exceeds the
+// current maxSize and upward probing is permitted (cooldown elapsed), it
+// attempts up to min(singleFrameLen, probeCeiling) to exploit DPLPMTUD growth
+// without splitting 1200B-1350B UDP packets. On *quic.DatagramTooLargeError:
 //   - If err.MaxDatagramPayloadSize <= maxUDPHeaderLen (including 0), marks
 //     datagrams unsupported on this path and returns ErrDatagramsUnsupported
 //     immediately without retrying.
-//   - Otherwise shrinks maxSize to err.MaxDatagramPayloadSize, re-fragments
-//     once, and retries at most once (no unbounded loop).
+//   - Otherwise adapts maxSize to err.MaxDatagramPayloadSize, backs off future
+//     upward probes, re-fragments once, and retries at most once (no loop).
 func (s *datagramSender) Send(sessionID uint16, nextPacketID func() uint16, target TargetAddr, payload []byte) error {
+	singleFrameLen := udpFramePrefixLen + targetAddrEncodedLen(target) + len(payload)
+
 	s.mu.Lock()
 	if s.unsupported {
 		s.mu.Unlock()
 		return ErrDatagramsUnsupported
 	}
 	curMax := s.maxSize
+	probing := false
+	if singleFrameLen > curMax && curMax < s.probeCeiling {
+		now := s.now()
+		if s.nextProbeAt.IsZero() || !now.Before(s.nextProbeAt) {
+			probing = true
+			probeTarget := singleFrameLen
+			if probeTarget > s.probeCeiling {
+				probeTarget = s.probeCeiling
+			}
+			curMax = probeTarget
+		}
+	}
 	s.mu.Unlock()
 
 	pktID := nextPacketID()
@@ -366,6 +442,15 @@ func (s *datagramSender) Send(sessionID uint16, nextPacketID func() uint16, targ
 			}
 		}
 		if tooLarge == nil {
+			if probing {
+				s.mu.Lock()
+				if curMax > s.maxSize && curMax <= s.probeCeiling {
+					s.maxSize = curMax
+				}
+				s.probeBackoff = defaultUDPProbeInitialBackoff
+				s.nextProbeAt = time.Time{}
+				s.mu.Unlock()
+			}
 			return nil
 		}
 		if tooLarge.MaxDatagramPayloadSize <= maxUDPHeaderLen {
@@ -376,18 +461,39 @@ func (s *datagramSender) Send(sessionID uint16, nextPacketID func() uint16, targ
 		}
 		newMax := int(tooLarge.MaxDatagramPayloadSize)
 		if newMax >= curMax {
-			// Reported max did not shrink; do not loop.
-			return tooLarge
+			// Reported max did not shrink below attempted size; do not loop.
+			return fmt.Errorf("%w: %w", ErrDatagramTooLarge, tooLarge)
 		}
+
+		now := s.now()
 		s.mu.Lock()
-		if newMax < s.maxSize {
-			s.maxSize = newMax
+		capped := newMax
+		if capped > s.probeCeiling {
+			capped = s.probeCeiling
+		}
+		if probing {
+			// Probe revealed the path's actual current ceiling: accept partial
+			// upward growth (if capped > old maxSize) as well as shrinkage.
+			s.maxSize = capped
+		} else if capped < s.maxSize {
+			s.maxSize = capped
 		}
 		curMax = s.maxSize
+		probing = false
+		backoff := s.probeBackoff
+		if backoff <= 0 {
+			backoff = defaultUDPProbeInitialBackoff
+		}
+		s.nextProbeAt = now.Add(backoff)
+		nextBackoff := backoff * 2
+		if nextBackoff > defaultUDPProbeMaxBackoff {
+			nextBackoff = defaultUDPProbeMaxBackoff
+		}
+		s.probeBackoff = nextBackoff
 		s.mu.Unlock()
 
 		if attempt == 1 {
-			return tooLarge
+			return fmt.Errorf("%w: %w", ErrDatagramTooLarge, tooLarge)
 		}
 		// If an earlier fragment was already transmitted before MTU shrank,
 		// use a fresh PacketID so the receiver never mixes mismatched FragTotal.
@@ -413,16 +519,18 @@ type reassemblyEntry struct {
 }
 
 // udpReassembler is a bounded per-session all-or-nothing fragment reassembler.
-// It buffers at most maxInFlight (4) incomplete PacketIDs with a 1.5s TTL.
-// Eviction uses monotonic arrival sequence numbers so uint16 PacketID wraparound
-// is handled cleanly.
+// It buffers at most maxInFlight (64) incomplete PacketIDs and maxBytes (512 KiB)
+// total payload bytes with a 500ms TTL. Eviction uses monotonic arrival sequence
+// numbers so uint16 PacketID wraparound is handled cleanly.
 type udpReassembler struct {
 	maxInFlight int
+	maxBytes    int
 	ttl         time.Duration
 	now         func() time.Time
 
-	nextSeq uint64
-	entries map[uint16]*reassemblyEntry
+	nextSeq       uint64
+	bufferedBytes int
+	entries       map[uint16]*reassemblyEntry
 }
 
 func newUDPReassembler(now func() time.Time) *udpReassembler {
@@ -431,9 +539,10 @@ func newUDPReassembler(now func() time.Time) *udpReassembler {
 	}
 	return &udpReassembler{
 		maxInFlight: MaxUDPReassemblyInFlight,
+		maxBytes:    MaxUDPReassemblyBytes,
 		ttl:         DefaultUDPReassemblyTTL,
 		now:         now,
-		entries:     make(map[uint16]*reassemblyEntry, MaxUDPReassemblyInFlight),
+		entries:     make(map[uint16]*reassemblyEntry, 8),
 	}
 }
 
@@ -456,7 +565,7 @@ func (r *udpReassembler) Push(frame UDPFrame) (TargetAddr, []byte, bool) {
 	if ok {
 		if entry.fragTotal != frame.FragTotal {
 			// Conflicting fragment metadata for same PacketID: drop packet.
-			delete(r.entries, frame.PacketID)
+			r.deleteEntry(frame.PacketID)
 			return TargetAddr{}, nil, false
 		}
 		if entry.frags[frame.FragID] != nil {
@@ -478,22 +587,30 @@ func (r *udpReassembler) Push(frame UDPFrame) (TargetAddr, []byte, bool) {
 		r.entries[frame.PacketID] = entry
 	}
 
-	if entry.totalBytes+len(frame.Payload) > maxReassembledPacketBytes {
-		delete(r.entries, frame.PacketID)
+	if entry.totalBytes+len(frame.Payload) > maxReassembledPacketBytes || len(frame.Payload) > r.maxBytes {
+		r.deleteEntry(frame.PacketID)
 		return TargetAddr{}, nil, false
+	}
+
+	for r.bufferedBytes+len(frame.Payload) > r.maxBytes && len(r.entries) > 0 {
+		if !r.evictOldestExcept(frame.PacketID) {
+			r.deleteEntry(frame.PacketID)
+			return TargetAddr{}, nil, false
+		}
 	}
 
 	cp := make([]byte, len(frame.Payload))
 	copy(cp, frame.Payload)
 	entry.frags[frame.FragID] = cp
 	entry.totalBytes += len(cp)
+	r.bufferedBytes += len(cp)
 	entry.received++
 
 	if entry.received < int(entry.fragTotal) {
 		return TargetAddr{}, nil, false
 	}
 
-	delete(r.entries, frame.PacketID)
+	r.deleteEntry(frame.PacketID)
 	out := make([]byte, 0, entry.totalBytes)
 	for _, f := range entry.frags {
 		out = append(out, f...)
@@ -511,10 +628,23 @@ func (r *udpReassembler) Len() int {
 	return len(r.entries)
 }
 
+// BufferedBytes returns the total payload bytes currently buffered across all
+// incomplete PacketIDs.
+func (r *udpReassembler) BufferedBytes() int {
+	return r.bufferedBytes
+}
+
+func (r *udpReassembler) deleteEntry(id uint16) {
+	if e, ok := r.entries[id]; ok {
+		r.bufferedBytes -= e.totalBytes
+		delete(r.entries, id)
+	}
+}
+
 func (r *udpReassembler) pruneExpired(now time.Time) {
 	for id, e := range r.entries {
 		if now.Sub(e.createdAt) >= r.ttl {
-			delete(r.entries, id)
+			r.deleteEntry(id)
 		}
 	}
 }
@@ -533,6 +663,28 @@ func (r *udpReassembler) evictOldest() {
 		}
 	}
 	if found {
-		delete(r.entries, oldestID)
+		r.deleteEntry(oldestID)
 	}
+}
+
+func (r *udpReassembler) evictOldestExcept(keepID uint16) bool {
+	var (
+		oldestID  uint16
+		oldestSeq uint64
+		found     bool
+	)
+	for id, e := range r.entries {
+		if id == keepID {
+			continue
+		}
+		if !found || e.seq < oldestSeq {
+			oldestID = id
+			oldestSeq = e.seq
+			found = true
+		}
+	}
+	if found {
+		r.deleteEntry(oldestID)
+	}
+	return found
 }
