@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
+import 'dart:io';
 import 'dart:isolate';
 
 import 'package:dartssh2/dartssh2.dart';
@@ -12,6 +13,7 @@ import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
 import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
 import 'package:tunn_app/core/ssh/ssh_client_factory.dart';
+import 'package:tunn_app/core/ssh/tcp_ssh_socket.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/features/terminal/data/dart_ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
@@ -95,7 +97,7 @@ Future<List<int>> waitForStreamDone(
 }
 
 void main() {
-  group('tunnTargetForHost', () {
+group('tunnTargetForHost', () {
     test('parses a <node>.tunn host with default relay', () {
       final target = tunnTargetForHost('gpu.tunn', relayPort: 2222);
       expect(target, isNotNull);
@@ -989,6 +991,43 @@ void main() {
 
       await expectLater(session.rehome(), completes);
     });
+  });
+
+  group('TcpSshSocket', () {
+test('connects, exposes the remote address, and moves data', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final received = Completer<List<int>>();
+    server.listen((client) {
+      client.listen((data) {
+        received.complete(data);
+        client.add([4, 5, 6]);
+        unawaited(client.flush().then((_) => client.close()));
+      });
+    });
+
+    final socket = await TcpSshSocket.connect('127.0.0.1', server.port);
+    expect(socket.remoteAddress, InternetAddress.loopbackIPv4);
+
+    socket.sink.add([1, 2, 3]);
+    expect(await received.future, [1, 2, 3]);
+
+    final echoed = await socket.stream.first;
+    expect(echoed, [4, 5, 6]);
+
+    await socket.close();
+    await server.close();
+  });
+
+  test('resolves a hostname to the address actually connected to', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((client) => client.close());
+
+    final socket = await TcpSshSocket.connect('localhost', server.port);
+    expect(socket.remoteAddress?.address, '127.0.0.1');
+
+    socket.destroy();
+    await server.close();
+  });
   });
 }
 

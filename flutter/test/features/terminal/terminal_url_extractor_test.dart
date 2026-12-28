@@ -6,7 +6,6 @@ import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.d
 import 'package:tunn_app/features/terminal/domain/terminal_url_extractor.dart';
 import 'package:vt/vt.dart';
 
-
 extension _VtTestHelpers on VtTerminal {
   void writeText(String s) => write(Uint8List.fromList(utf8.encode(s)));
   VtFrame captureFrame() {
@@ -25,1382 +24,388 @@ VtTerminal _createTerminal({int cols = 80, int rows = 24}) {
   return t;
 }
 
-VtTerminal _termWithRows(int cols, List<String> rows) {
-  final t = _createTerminal()..resize(cols, 10);
+VtTerminal _termWithRows(int cols, List<String> rows, {int height = 10}) {
+  final t = _createTerminal(cols: cols, rows: height);
   for (var i = 0; i < rows.length; i++) {
     t.writeText('\x1b[${i + 1};1H${rows[i]}');
   }
   return t;
 }
 
-String? _extractUrlAt(
-  VtTerminal terminal,
-  VtCellOffset offset, {
-  VtFrame? frame,
-}) => switch (extractTerminalTapTargetAt(terminal, offset, frame: frame)) {
-  TerminalUrlTarget(:final url) => url,
-  _ => null,
-};
+String? _extractUrlAt(VtTerminal t, int x, int y, {VtFrame? frame}) =>
+    switch (extractTerminalTapTargetAt(t, VtCellOffset(x, y), frame: frame)) {
+      TerminalUrlTarget(:final url) => url,
+      _ => null,
+    };
+
+void _expectUrl(VtTerminal t, int x, int y, Object? expected, {String? reason}) =>
+    expect(_extractUrlAt(t, x, y), expected, reason: reason);
+
+void _expectTarget(VtTerminal t, int x, int y, Object? expected, {String? reason}) =>
+    expect(extractTerminalTapTargetAt(t, VtCellOffset(x, y)), expected, reason: reason);
+
+TerminalFilePathTarget _file(String rawPath, {bool fromOsc8 = false, int? line, int? column}) =>
+    TerminalFilePathTarget(rawPath: rawPath, fromOsc8: fromOsc8, line: line, column: column);
+
+String _osc8(String uri, String label, {String params = ''}) =>
+    '\x1b]8;$params;$uri\x1b\\$label\x1b]8;;\x1b\\';
 
 void main() {
   group('extractTerminalTapTargetAt (URLs)', () {
-    late VtTerminal terminal;
+    test('extracts single-line URLs, trims punctuation, handles CJK/emoji/IPv6, and rejects misses', () {
+      const cases = [
+        (80, 'Server running at http://localhost:5173/app\r\n', [(20, 0, 'http://localhost:5173/app')], <(int, int)>[]),
+        (80, 'nothing to see http://x.test here\r\n', <(int, int, String)>[], [(0, 0), (5, 0), (30, 0)]),
+        (80, 'see (http://localhost:3000).\r\n', [(10, 0, 'http://localhost:3000')], <(int, int)>[]),
+        (80, 'http://[::1]:8080\r\n', [(8, 0, 'http://[::1]:8080')], <(int, int)>[]),
+        (80, 'http://localhost:5173\r\n', <(int, int, String)>[], [(0, 9999), (9999, 0)]),
+        (80, 'http://127.0.0.1:8080/a%20b\r\n', [(15, 0, 'http://127.0.0.1:8080/a%20b')], <(int, int)>[]),
+        (40, '🔗 http://localhost:5173/app\r\n', [(3, 0, 'http://localhost:5173/app'), (27, 0, 'http://localhost:5173/app')], [(0, 0), (1, 0)]),
+        (80, 'link [https://example.com/foo] done\r\n', [(10, 0, 'https://example.com/foo')], <(int, int)>[]),
+        (80, 'http://[::1]:8080 and http://[::1]\r\n', [(8, 0, 'http://[::1]:8080'), (25, 0, 'http://[::1]')], <(int, int)>[]),
+        (80, 'bare https:// and http:/// and https://.\r\n', <(int, int, String)>[], [(6, 0), (20, 0), (33, 0)]),
+      ];
+      for (final (cols, text, hits, misses) in cases) {
+        final t = _createTerminal(cols: cols)..writeText(text);
+        for (final (x, y, expected) in hits) {
+          _expectUrl(t, x, y, expected, reason: 'hit ($x,$y) in "$text"');
+        }
+        for (final (x, y) in misses) {
+          _expectUrl(t, x, y, isNull, reason: 'miss ($x,$y) in "$text"');
+        }
+      }
 
-    setUp(() {
-      terminal = _createTerminal();
-    });
-
-    test('finds a URL on a single line under the tapped cell', () {
-      terminal.writeText('Server running at http://localhost:5173/app\r\n');
-
-      expect(
-        _extractUrlAt(terminal, const VtCellOffset(20, 0)),
-        'http://localhost:5173/app',
-      );
-    });
-
-    test('returns null when the tapped cell is not on a URL', () {
-      terminal.writeText('nothing to see http://x.test here\r\n');
-
-      // Inside the leading words, and on the word that follows the URL.
-      expect(_extractUrlAt(terminal, const VtCellOffset(0, 0)), isNull);
-      expect(_extractUrlAt(terminal, const VtCellOffset(5, 0)), isNull);
-      expect(_extractUrlAt(terminal, const VtCellOffset(30, 0)), isNull);
-    });
-
-    test('rejoins a URL wrapped across two rows', () {
-      terminal.resize(20, 24);
-      terminal.writeText('http://localhost:5173/some/long/path');
-
-      // The URL continues onto the second row; a tap there still resolves it.
-      expect(terminal.captureFrame().viewportRows[1].isWrapped, isTrue);
-      expect(
-        _extractUrlAt(terminal, const VtCellOffset(5, 1)),
-        'http://localhost:5173/some/long/path',
-      );
-      expect(
-        _extractUrlAt(terminal, const VtCellOffset(5, 0)),
-        'http://localhost:5173/some/long/path',
-      );
-    });
-
-    test('strips punctuation that trails the link', () {
-      terminal.writeText('see (http://localhost:3000).\r\n');
-
-      expect(
-        _extractUrlAt(terminal, const VtCellOffset(10, 0)),
-        'http://localhost:3000',
-      );
-    });
-
-    test('keeps the brackets of an IPv6 loopback URL', () {
-      terminal.writeText('http://[::1]:8080\r\n');
-
-      expect(
-        _extractUrlAt(terminal, const VtCellOffset(8, 0)),
-        'http://[::1]:8080',
-      );
-    });
-
-    test('is safe past the ends of the buffer', () {
-      terminal.writeText('http://localhost:5173\r\n');
-
-      expect(_extractUrlAt(terminal, const VtCellOffset(0, 9999)), isNull);
-      expect(_extractUrlAt(terminal, const VtCellOffset(9999, 0)), isNull);
-    });
-
-    test('stops at a full-width character beside trailing CJK prose', () {
-      terminal.writeText(
-        'http://127.0.0.1:8080/（绑定 0.0.0.0, 局域网内可用本机 IP 访问）\r\n',
-      );
-
-      final url = _extractUrlAt(terminal, const VtCellOffset(15, 0));
+      final cjk = _createTerminal()
+        ..writeText('http://127.0.0.1:8080/（绑定 0.0.0.0, 局域网内可用本机 IP 访问）\r\n');
+      final url = _extractUrlAt(cjk, 15, 0);
       expect(url, 'http://127.0.0.1:8080/');
       expect(rewriteLoopbackForNode(url!, 'laptop'), 'http://laptop.tunn:8080/');
     });
 
-    test('keeps a percent-encoded path whole', () {
-      terminal.writeText('http://127.0.0.1:8080/a%20b\r\n');
+    test('rejoins soft-wrapped URLs across EL 0, wide CJK, multi-row OAuth, and stray │ prompts', () {
+      const oauth =
+          'https://accounts.google.com/o/oauth2/v2/auth?response_type=code&client_id=1234567890'
+          '&scope=openid+https://www.googleapis.com/auth/userinfo.email&redirect_uri=http://localhost:8080/cb';
+      const strayUrl = 'https://accounts.google.com/o/oauth2/v2/auth?id=1';
 
-      expect(
-        _extractUrlAt(terminal, const VtCellOffset(15, 0)),
-        'http://127.0.0.1:8080/a%20b',
-      );
-    });
-
-    test('preserves soft-wrap across EL 0 (erase to end of line)', () {
-      terminal.resize(24, 10);
-      // Shells, tmux, and TUIs commonly emit ESC[K after writing a line.
-      terminal.writeText('https://example.com/some/very/long/path\x1b[K\r\n');
-
-      expect(terminal.captureFrame().viewportRows[1].isWrapped, isTrue);
-      expect(
-        _extractUrlAt(terminal, const VtCellOffset(4, 0)),
-        'https://example.com/some/very/long/path',
-      );
-      expect(
-        _extractUrlAt(terminal, const VtCellOffset(4, 1)),
-        'https://example.com/some/very/long/path',
-      );
-    });
-
-    test('rejoins a URL hard-wrapped by tmux/CUP without isWrapped', () {
-      terminal.resize(30, 10);
-      // Explicit cursor positioning (tmux redraw style): isWrapped is false.
-      terminal.writeText('\x1b[1;1HSee https://github.com/wsxiaoy');
-      terminal.writeText('\x1b[2;1Hs/tunn.sh/pull/384/files?w=1');
-
-      expect(terminal.captureFrame().viewportRows[1].isWrapped, isFalse);
-      const expected = 'https://github.com/wsxiaoys/tunn.sh/pull/384/files?w=1';
-      expect(_extractUrlAt(terminal, const VtCellOffset(6, 0)), expected);
-      expect(_extractUrlAt(terminal, const VtCellOffset(29, 0)), expected);
-      expect(_extractUrlAt(terminal, const VtCellOffset(0, 1)), expected);
-      expect(_extractUrlAt(terminal, const VtCellOffset(20, 1)), expected);
-      // Leading prose and trailing blank cells are not part of the link.
-      expect(_extractUrlAt(terminal, const VtCellOffset(1, 0)), isNull);
-      expect(_extractUrlAt(terminal, const VtCellOffset(29, 1)), isNull);
-    });
-
-    test('rejoins a multi-row (4-row) hard-wrapped URL from any row', () {
-      terminal.resize(24, 10);
-      terminal.writeText('\x1b[1;1Hhttps://accounts.example');
-      terminal.writeText('\x1b[2;1H.com/o/oauth2/v2/auth?cl');
-      terminal.writeText('\x1b[3;1Hient_id=1234567890&scope');
-      terminal.writeText('\x1b[4;1H=openid done.');
-
-      const expected =
-          'https://accounts.example.com/o/oauth2/v2/auth?client_id=1234567890&scope=openid';
-      for (var row = 0; row < 4; row++) {
-        expect(
-          _extractUrlAt(terminal, VtCellOffset(3, row)),
-          expected,
-          reason: 'tap on row $row should resolve the full URL',
-        );
-      }
-      // Prose after the URL on the last row is not a link.
-      expect(_extractUrlAt(terminal, const VtCellOffset(10, 3)), isNull);
-    });
-
-    test('rejoins a TUI-wrapped URL leaving a 1-cell right margin', () {
-      terminal.resize(30, 10);
-      // Many TUIs wrap at viewWidth - 1 (29 chars) to avoid VT100 auto-wrap.
-      terminal.writeText('\x1b[1;1Hhttps://example.com/a/very/lo');
-      terminal.writeText('\x1b[2;1Hng/path/to/resource');
-
-      const expected = 'https://example.com/a/very/long/path/to/resource';
-      expect(_extractUrlAt(terminal, const VtCellOffset(5, 0)), expected);
-      expect(_extractUrlAt(terminal, const VtCellOffset(5, 1)), expected);
-    });
-
-    test('rejoins an indented and bulleted TUI-wrapped URL', () {
-      terminal.resize(32, 10);
-      terminal.writeText('\x1b[1;1H- https://example.com/some/lon');
-      terminal.writeText('\x1b[2;1H  g/indented/path?a=1');
-
-      const expected = 'https://example.com/some/long/indented/path?a=1';
-      expect(_extractUrlAt(terminal, const VtCellOffset(8, 0)), expected);
-      expect(_extractUrlAt(terminal, const VtCellOffset(6, 1)), expected);
-      // Tapping the leading indent spaces on row 1 is not on the URL.
-      expect(_extractUrlAt(terminal, const VtCellOffset(0, 1)), isNull);
-    });
-
-    test('rejoins a wrapped URL inside a box-bordered TUI frame', () {
-      terminal.resize(32, 10);
-      terminal.writeText('\x1b[1;1H│ https://example.com/a/long │');
-      terminal.writeText('\x1b[2;1H│ /boxed/url?x=1             │');
-
-      const expected = 'https://example.com/a/long/boxed/url?x=1';
-      expect(_extractUrlAt(terminal, const VtCellOffset(5, 0)), expected);
-      expect(_extractUrlAt(terminal, const VtCellOffset(5, 1)), expected);
-      // Border cells themselves never resolve to a URL.
-      expect(_extractUrlAt(terminal, const VtCellOffset(0, 0)), isNull);
-      expect(_extractUrlAt(terminal, const VtCellOffset(29, 0)), isNull);
-    });
-
-    test('rejoins a wrapped URL inside a tmux vertical split pane', () {
-      terminal.resize(40, 10);
-      terminal.writeText('\x1b[1;1Hhttps://example.com/left│right-pane');
-      terminal.writeText('\x1b[2;1H/pane/path              │other-text');
-
-      const expected = 'https://example.com/left/pane/path';
-      expect(_extractUrlAt(terminal, const VtCellOffset(4, 0)), expected);
-      expect(_extractUrlAt(terminal, const VtCellOffset(4, 1)), expected);
-      expect(_extractUrlAt(terminal, const VtCellOffset(24, 0)), isNull);
-      expect(_extractUrlAt(terminal, const VtCellOffset(26, 0)), isNull);
-    });
-
-    test('maps cell columns accurately after wide CJK and emoji characters', () {
-      terminal.resize(40, 10);
-      // 6 CJK chars = 12 cells, 6 UTF-16 code units; URL occupies cells 12..39
-      // and wraps onto row 1.
-      terminal.writeText('打开这个链接https://example.com/long/pat');
-      terminal.writeText('h/after-cjk\r\n');
-
-      const expected = 'https://example.com/long/path/after-cjk';
-      // Tap the very last cell of row 0 (cell 39) — previously out of range!
-      expect(_extractUrlAt(terminal, const VtCellOffset(39, 0)), expected);
-      // Tap the start of the URL (cell 12) and the wrapped continuation.
-      expect(_extractUrlAt(terminal, const VtCellOffset(12, 0)), expected);
-      expect(_extractUrlAt(terminal, const VtCellOffset(3, 1)), expected);
-      // Tapping the CJK text before the URL returns null.
-      expect(_extractUrlAt(terminal, const VtCellOffset(10, 0)), isNull);
-      expect(_extractUrlAt(terminal, const VtCellOffset(11, 0)), isNull);
-    });
-
-    test('maps cell columns accurately after surrogate-pair emoji', () {
-      terminal.resize(40, 10);
-      // 🔗 is 2 cells wide and 2 UTF-16 code units.
-      terminal.writeText('🔗 http://localhost:5173/app\r\n');
-
-      expect(
-        _extractUrlAt(terminal, const VtCellOffset(3, 0)),
-        'http://localhost:5173/app',
-      );
-      expect(
-        _extractUrlAt(terminal, const VtCellOffset(27, 0)),
-        'http://localhost:5173/app',
-      );
-      expect(_extractUrlAt(terminal, const VtCellOffset(0, 0)), isNull);
-      expect(_extractUrlAt(terminal, const VtCellOffset(1, 0)), isNull);
-    });
-
-    test('does not merge two separate full-width URLs on consecutive rows', () {
-      terminal.resize(30, 10);
-      terminal.writeText('\x1b[1;1Hhttps://example.com/first-link');
-      terminal.writeText('\x1b[2;1Hhttps://example.com/second-url');
-
-      expect(
-        _extractUrlAt(terminal, const VtCellOffset(5, 0)),
-        'https://example.com/first-link',
-      );
-      expect(
-        _extractUrlAt(terminal, const VtCellOffset(5, 1)),
-        'https://example.com/second-url',
-      );
-    });
-
-    test('merges a nested scheme when the upper row breaks right after =', () {
-      terminal.resize(30, 10);
-      terminal.writeText('\x1b[1;1Hhttps://auth.example/go?next=');
-      terminal.writeText('\x1b[2;1Hhttps://app.example/done');
-
-      const expected = 'https://auth.example/go?next=https://app.example/done';
-      expect(_extractUrlAt(terminal, const VtCellOffset(5, 0)), expected);
-      expect(_extractUrlAt(terminal, const VtCellOffset(5, 1)), expected);
-    });
-
-    test('does not merge a short URL with unrelated text on the next row', () {
-      terminal.resize(40, 10);
-      terminal.writeText('https://example.com/short\r\n');
-      terminal.writeText('continuation-looking-word\r\n');
-
-      expect(
-        _extractUrlAt(terminal, const VtCellOffset(5, 0)),
-        'https://example.com/short',
-      );
-      expect(_extractUrlAt(terminal, const VtCellOffset(5, 1)), isNull);
-    });
-
-    test('rejoins a 4-row soft-wrapped Google OAuth URL from every row', () {
-      terminal.resize(44, 10);
-      const expected =
-          'https://accounts.google.com/o/oauth2/v2/auth'
-          '?response_type=code&client_id=1234567890'
-          '&scope=openid+https://www.googleapis.com/auth/userinfo.email'
-          '&redirect_uri=http://localhost:8080/cb';
-      terminal.writeText('$expected\r\n');
-
-      expect(terminal.captureFrame().viewportRows[1].isWrapped, isTrue);
-      expect(terminal.captureFrame().viewportRows[2].isWrapped, isTrue);
-      expect(terminal.captureFrame().viewportRows[3].isWrapped, isTrue);
-      for (var row = 0; row < 5; row++) {
-        expect(
-          _extractUrlAt(terminal, VtCellOffset(2, row)),
-          expected,
-          reason: 'tap on soft-wrapped row $row should resolve the full URL',
-        );
+      const softCases = [
+        (20, 24, 'http://localhost:5173/some/long/path', [1], [(5, 0), (5, 1)], <(int, int)>[], 'http://localhost:5173/some/long/path'),
+        (24, 10, 'https://example.com/some/very/long/path\x1b[K\r\n', [1], [(4, 0), (4, 1)], <(int, int)>[], 'https://example.com/some/very/long/path'),
+        (40, 10, '打开这个链接https://example.com/long/path/after-cjk\r\n', <int>[], [(39, 0), (12, 0), (3, 1)], [(10, 0), (11, 0)], 'https://example.com/long/path/after-cjk'),
+        (44, 10, '$oauth\r\n', [1, 2, 3], [(2, 0), (2, 1), (2, 2), (2, 3), (2, 4)], <(int, int)>[], oauth),
+        (36, 10, '│ \$ curl $strayUrl\r\n', [1], [(12, 0), (4, 1)], [(0, 0)], strayUrl),
+        (36, 10, 'INFO │ boot complete\r\nINFO │ $strayUrl\r\n', [2], [(12, 1), (4, 2)], <(int, int)>[], strayUrl),
+      ];
+      for (final (cols, rows, text, wrappedRows, hits, misses, expected) in softCases) {
+        final t = _createTerminal(cols: cols, rows: rows)..writeText(text);
+        final frameRows = t.captureFrame().viewportRows;
+        for (final r in wrappedRows) {
+          expect(frameRows[r].isWrapped, isTrue, reason: 'row $r wrapped');
+        }
+        for (final (x, y) in hits) {
+          _expectUrl(t, x, y, expected, reason: 'hit ($x,$y)');
+        }
+        for (final (x, y) in misses) {
+          _expectUrl(t, x, y, isNull, reason: 'miss ($x,$y)');
+        }
       }
     });
 
-    test(
-      'merges nested https:// in Google OAuth scope= after + and %20',
-      () {
-        terminal.resize(52, 10);
-        // Wrap right after `+` and right after `%20` before embedded https://.
-        terminal.writeText(
-          '\x1b[1;1Hhttps://accounts.google.com/o/oauth2/v2/auth?scope=',
-        );
-        terminal.writeText(
-          '\x1b[2;1Hopenid+https://www.googleapis.com/auth/cloud-plat+',
-        );
-        terminal.writeText(
-          '\x1b[3;1Hhttps://www.googleapis.com/auth/userinfo.email%20',
-        );
-        terminal.writeText(
-          '\x1b[4;1Hhttps://www.googleapis.com/auth/userinfo.profile',
-        );
+    test('rejoins hard-wrapped, TUI-margined, boxed, quoted, indented, scrollbar, and OAuth URLs', () {
+      const oauthShort = 'https://accounts.google.com/o/oauth2/v2/auth?client_id=1234567890&scope=openid';
+      const r76_0 = 'https://accounts.google.com/o/oauth2/v2/auth?response_type=code&client_id=12';
+      const r76_1 = '34567890-abcdefg.apps.googleusercontent.com&redirect_uri=http://localhost:80';
+      const r76_2 = '80/callback&scope=openid+https://www.googleapis.com/auth/userinfo.email&stat';
+      const r76_3 = 'e=xyz12345';
+      expect([r76_0.length, r76_1.length, r76_2.length], [76, 76, 76]);
 
-        const expected =
-            'https://accounts.google.com/o/oauth2/v2/auth?scope='
-            'openid+https://www.googleapis.com/auth/cloud-plat+'
-            'https://www.googleapis.com/auth/userinfo.email%20'
-            'https://www.googleapis.com/auth/userinfo.profile';
-        for (var row = 0; row < 4; row++) {
-          expect(
-            _extractUrlAt(terminal, VtCellOffset(4, row)),
-            expected,
-            reason: 'tap on row $row should resolve nested OAuth scopes',
-          );
+      const cases = [
+        // (cols, rows, hits, misses, expected, checkNotWrapped)
+        (30, ['See https://github.com/wsxiaoy', 's/tunn.sh/pull/384/files?w=1'], [(6, 0), (29, 0), (0, 1), (20, 1)], [(1, 0), (29, 1)], 'https://github.com/wsxiaoys/tunn.sh/pull/384/files?w=1', true),
+        (24, ['https://accounts.example', '.com/o/oauth2/v2/auth?cl', 'ient_id=1234567890&scope', '=openid done.'], [(3, 0), (3, 1), (3, 2), (3, 3)], [(10, 3)], 'https://accounts.example.com/o/oauth2/v2/auth?client_id=1234567890&scope=openid', false),
+        (30, ['https://example.com/a/very/lo', 'ng/path/to/resource'], [(5, 0), (5, 1)], <(int, int)>[], 'https://example.com/a/very/long/path/to/resource', false),
+        (32, ['- https://example.com/some/lon', '  g/indented/path?a=1'], [(8, 0), (6, 1)], [(0, 1)], 'https://example.com/some/long/indented/path?a=1', false),
+        (32, ['│ https://example.com/a/long │', '│ /boxed/url?x=1             │'], [(5, 0), (5, 1)], [(0, 0), (29, 0)], 'https://example.com/a/long/boxed/url?x=1', false),
+        (30, ['┌────────────────────────────┐', '│ https://example.com/a/long │', '│ /boxed/url?x=1             │', '└────────────────────────────┘'], [(5, 1), (5, 2)], [(0, 1), (29, 1), (29, 2)], 'https://example.com/a/long/boxed/url?x=1', false),
+        (40, ['https://example.com/left│right-pane', '/pane/path              │other-text'], [(4, 0), (4, 1)], [(24, 0), (26, 0)], 'https://example.com/left/pane/path', false),
+        (30, ['https://auth.example/go?next=', 'https://app.example/done'], [(5, 0), (5, 1)], <(int, int)>[], 'https://auth.example/go?next=https://app.example/done', false),
+        (52, ['https://accounts.google.com/o/oauth2/v2/auth?scope=', 'openid+https://www.googleapis.com/auth/cloud-plat+', 'https://www.googleapis.com/auth/userinfo.email%20', 'https://www.googleapis.com/auth/userinfo.profile'], [(4, 0), (4, 1), (4, 2), (4, 3)], <(int, int)>[], 'https://accounts.google.com/o/oauth2/v2/auth?scope=openid+https://www.googleapis.com/auth/cloud-plat+https://www.googleapis.com/auth/userinfo.email%20https://www.googleapis.com/auth/userinfo.profile', false),
+        (48, ['https://auth.example.com/authorize?scope=openid,', 'https://www.googleapis.com/auth/userinfo.email'], [(5, 0), (5, 1)], <(int, int)>[], 'https://auth.example.com/authorize?scope=openid,https://www.googleapis.com/auth/userinfo.email', false),
+        (60, ['https://accounts.google.', 'com/o/oauth2/v2/auth-endpoint-for-google-', 'cloud-sdk-authentication/', 'authorize-interactive-browser-session?', 'client_id=1234567890-abcdef&', 'redirect_uri=http://localhost:8080/cb'], [(4, 0), (4, 1), (4, 2), (4, 3), (4, 4), (4, 5)], <(int, int)>[], 'https://accounts.google.com/o/oauth2/v2/auth-endpoint-for-google-cloud-sdk-authentication/authorize-interactive-browser-session?client_id=1234567890-abcdef&redirect_uri=http://localhost:8080/cb', false),
+        (56, ['┌────────────────────────────────────────────────────┐', '│  https://accounts.google.com/o/oauth2/v2/auth      │', '│  ?client_id=1234567890-abcdefg                     │', '│  &redirect_uri=http://localhost:8080/oauth2/cb     │', '│  /callback/complete                                │', '└────────────────────────────────────────────────────┘'], [(5, 1), (5, 2), (5, 3), (5, 4)], [(0, 1), (53, 1)], 'https://accounts.google.com/o/oauth2/v2/auth?client_id=1234567890-abcdefg&redirect_uri=http://localhost:8080/oauth2/cb/callback/complete', false),
+        (56, ['  ⎿  https://accounts.google.com/o/oauth2/v2/auth?respo', '     nse_type=code&client_id=1234567890&scope=openid'], [(8, 0), (8, 1)], [(2, 0), (2, 1)], 'https://accounts.google.com/o/oauth2/v2/auth?response_type=code&client_id=1234567890&scope=openid', false),
+        (56, ['  ⎿  Go to the following link in your browser:', '         https://accounts.google.com/o/oauth2/v2/auth?', '     client_id=1234567890&redirect_uri=http://localhos', '     t:8080/callback&scope=openid'], [(12, 1), (10, 2), (10, 3)], <(int, int)>[], 'https://accounts.google.com/o/oauth2/v2/auth?client_id=1234567890&redirect_uri=http://localhost:8080/callback&scope=openid', false),
+        (120, [r76_0, r76_1, r76_2, r76_3], [(3, 0), (3, 1), (3, 2), (3, 3)], <(int, int)>[], '$r76_0$r76_1$r76_2$r76_3', false),
+        (48, ['  ▎ https://accounts.google.com/o/oauth2/v2/au', '  ▎ th?client_id=1234567890&scope=openid'], [(6, 0), (6, 1)], [(2, 0)], oauthShort, false),
+        (46, ['> https://accounts.google.com/o/oauth2/v2/au', '> th?client_id=1234567890&scope=openid'], [(5, 0), (5, 1)], [(0, 0)], oauthShort, false),
+        (50, ['+----------------------------------------------+', '| https://accounts.google.com/o/oauth2/v2/au   |', '| th?client_id=1234567890&scope=openid         |', '+----------------------------------------------+'], [(5, 1), (5, 2)], [(0, 1), (47, 1)], oauthShort, false),
+        (40, ['https://accounts.google.com/o/oauth2/v2█', '/auth?client_id=1234567890&scope=openid│', '+https://www.googleapis.com/auth/email  ', '&state=xyz123                           '], [(4, 0), (4, 1), (4, 2), (4, 3)], [(39, 0), (39, 1)], 'https://accounts.google.com/o/oauth2/v2/auth?client_id=1234567890&scope=openid+https://www.googleapis.com/auth/email&state=xyz123', false),
+        (52, ['            https://accounts.google.com/o/oauth2/v2/', '            auth?client_id=1234567890&scope=openid'], [(15, 0), (15, 1)], [(4, 1)], 'https://accounts.google.com/o/oauth2/v2/auth?client_id=1234567890&scope=openid', false),
+        (52, ['  Preview: https://accounts.google.com/o/oauth2/v2/', '           auth?client_id=1234567890&scope=openid'], [(14, 0), (14, 1)], [(4, 0), (4, 1)], 'https://accounts.google.com/o/oauth2/v2/auth?client_id=1234567890&scope=openid', false),
+        (40, ['See http:/', '/localhost:8085/very/long/callback/path'], [(5, 0), (5, 1)], <(int, int)>[], 'http://localhost:8085/very/long/callback/path', false),
+        (56, ['https://accounts.google.com/o/oauth2/v2/auth?client_id=', '6qr4p6gpi6hn506pt8ejuq83di341hur.apps.', 'googleusercontent.com&scope=openid'], [(5, 0), (5, 1), (5, 2)], <(int, int)>[], 'https://accounts.google.com/o/oauth2/v2/auth?client_id=6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com&scope=openid', false),
+      ];
+
+      for (final (cols, rows, hits, misses, expected, checkNotWrapped) in cases) {
+        final t = _termWithRows(cols, rows, height: rows.length + 4);
+        if (checkNotWrapped) {
+          expect(t.captureFrame().viewportRows[1].isWrapped, isFalse);
         }
-      },
-    );
-
-    test(
-      'merges nested https:// after , inside a query string but not outside',
-      () {
-        terminal.resize(48, 10);
-        terminal.writeText(
-          '\x1b[1;1Hhttps://auth.example.com/authorize?scope=openid,',
-        );
-        terminal.writeText(
-          '\x1b[2;1Hhttps://www.googleapis.com/auth/userinfo.email',
-        );
-
-        const expected =
-            'https://auth.example.com/authorize?scope=openid,'
-            'https://www.googleapis.com/auth/userinfo.email';
-        expect(_extractUrlAt(terminal, const VtCellOffset(5, 0)), expected);
-        expect(_extractUrlAt(terminal, const VtCellOffset(5, 1)), expected);
-
-        // Outside a query string, comma-separated stacked URLs stay separate.
-        final other = _createTerminal()..resize(31, 10);
-        other.writeText('\x1b[1;1Hhttps://example.com/first-link,');
-        other.writeText('\x1b[2;1Hhttps://example.com/second-url');
-        expect(
-          _extractUrlAt(other, const VtCellOffset(5, 0)),
-          'https://example.com/first-link',
-        );
-        expect(
-          _extractUrlAt(other, const VtCellOffset(5, 1)),
-          'https://example.com/second-url',
-        );
-      },
-    );
-
-    test('rejoins a Google OAuth URL word-wrapped at -, /, ?, &, and .', () {
-      terminal.resize(60, 12);
-      // Each row breaks early at a delimiter with a large rightGap, while the
-      // next row's token could not fit in the remaining space.
-      terminal.writeText(
-        '\x1b[1;1Hhttps://accounts.google.',
-      ); // len 24, rightGap 35
-      terminal.writeText(
-        '\x1b[2;1Hcom/o/oauth2/v2/auth-endpoint-for-google-',
-      ); // len 41 > 35, rightGap 18
-      terminal.writeText(
-        '\x1b[3;1Hcloud-sdk-authentication/',
-      ); // len 25 > 18, rightGap 34
-      terminal.writeText(
-        '\x1b[4;1Hauthorize-interactive-browser-session?',
-      ); // len 38 > 34, rightGap 21
-      terminal.writeText(
-        '\x1b[5;1Hclient_id=1234567890-abcdef&',
-      ); // len 28 > 21, rightGap 31
-      terminal.writeText(
-        '\x1b[6;1Hredirect_uri=http://localhost:8080/cb',
-      ); // len 37 > 31
-
-      const expected =
-          'https://accounts.google.'
-          'com/o/oauth2/v2/auth-endpoint-for-google-'
-          'cloud-sdk-authentication/'
-          'authorize-interactive-browser-session?'
-          'client_id=1234567890-abcdef&'
-          'redirect_uri=http://localhost:8080/cb';
-      for (var row = 0; row < 6; row++) {
-        expect(
-          _extractUrlAt(terminal, VtCellOffset(4, row)),
-          expected,
-          reason: 'tap on word-wrapped row $row should resolve full URL',
-        );
+        for (final (x, y) in hits) {
+          _expectUrl(t, x, y, expected, reason: 'hit ($x,$y) for $expected');
+        }
+        for (final (x, y) in misses) {
+          _expectUrl(t, x, y, isNull, reason: 'miss ($x,$y) for $expected');
+        }
       }
     });
 
-    test(
-      'rejoins a URL inside a padded box wrapping before & or / with large rightGap',
-      () {
-        terminal.resize(56, 10);
-        // Box inner width = 52 (cols 1..52), leftMargin = 2.
-        terminal.writeText(
-          '\x1b[1;1H┌────────────────────────────────────────────────────┐',
-        );
-        terminal.writeText(
-          '\x1b[2;1H│  https://accounts.google.com/o/oauth2/v2/auth      │',
-        );
-        terminal.writeText(
-          '\x1b[3;1H│  ?client_id=1234567890-abcdefg                     │',
-        );
-        terminal.writeText(
-          '\x1b[4;1H│  &redirect_uri=http://localhost:8080/oauth2/cb     │',
-        );
-        terminal.writeText(
-          '\x1b[5;1H│  /callback/complete                                │',
-        );
-        terminal.writeText(
-          '\x1b[6;1H└────────────────────────────────────────────────────┘',
-        );
-
-        const expected =
-            'https://accounts.google.com/o/oauth2/v2/auth'
-            '?client_id=1234567890-abcdefg'
-            '&redirect_uri=http://localhost:8080/oauth2/cb'
-            '/callback/complete';
-        for (var row = 1; row <= 4; row++) {
-          expect(
-            _extractUrlAt(terminal, VtCellOffset(5, row)),
-            expected,
-            reason: 'tap on boxed row $row should resolve full URL',
-          );
+    test('does not over-join stacked URLs, prose, closed delimiters, labels, bullets, prompts, or route/path logs', () {
+      const stackedCases = [
+        (30, ['https://example.com/first-link', 'https://example.com/second-url'], (5, 0), 'https://example.com/first-link', (5, 1), 'https://example.com/second-url', <(int, int)>[]),
+        (31, ['https://example.com/first-link,', 'https://example.com/second-url'], (5, 0), 'https://example.com/first-link', (5, 1), 'https://example.com/second-url', <(int, int)>[]),
+        (30, ['https://example.com/dir-one/  ', 'https://example.com/dir-two/  '], (5, 0), 'https://example.com/dir-one/', (5, 1), 'https://example.com/dir-two/', <(int, int)>[]),
+        (36, ['  Local:   http://localhost:5173/', '  Network: http://192.168.1.5:5173/'], (15, 0), 'http://localhost:5173/', (15, 1), 'http://192.168.1.5:5173/', <(int, int)>[]),
+        (40, ['  Local:   http://localhost:5173/', '  Network: http://192.168.1.5:5173/'], (15, 0), 'http://localhost:5173/', (15, 1), 'http://192.168.1.5:5173/', <(int, int)>[]),
+        (32, ['- https://example.com/first-link', '- https://example.com/second-url'], (6, 0), 'https://example.com/first-link', (6, 1), 'https://example.com/second-url', [(0, 1)]),
+        (34, ['  - https://example.com/first-link', '  - https://example.com/second-url'], (8, 0), 'https://example.com/first-link', (8, 1), 'https://example.com/second-url', [(2, 1)]),
+        (33, ['1. https://example.com/first-link', '2. https://example.com/second-url'], (8, 0), 'https://example.com/first-link', (8, 1), 'https://example.com/second-url', [(0, 1)]),
+      ];
+      for (final (cols, rows, hit0, exp0, hit1, exp1, misses) in stackedCases) {
+        final t = _termWithRows(cols, rows);
+        _expectUrl(t, hit0.$1, hit0.$2, exp0);
+        _expectUrl(t, hit1.$1, hit1.$2, exp1);
+        for (final (mx, my) in misses) {
+          _expectUrl(t, mx, my, isNull);
         }
-        // Border cells return null.
-        expect(_extractUrlAt(terminal, const VtCellOffset(0, 1)), isNull);
-        expect(_extractUrlAt(terminal, const VtCellOffset(53, 1)), isNull);
-      },
-    );
+      }
 
-    test(
-      'rejoins Claude Code tool output (indent 2 -> 5) and gcloud indent (9 -> 5)',
-      () {
-        terminal.resize(56, 10);
-        // Case A: Claude Code `  ⎿  ` tool output (indent 2 -> 5).
-        terminal.writeText(
-          '\x1b[1;1H  ⎿  https://accounts.google.com/o/oauth2/v2/auth?respo',
-        );
-        terminal.writeText(
-          '\x1b[2;1H     nse_type=code&client_id=1234567890&scope=openid',
-        );
-
-        const expectedA =
-            'https://accounts.google.com/o/oauth2/v2/auth?response_type=code'
-            '&client_id=1234567890&scope=openid';
-        expect(_extractUrlAt(terminal, const VtCellOffset(8, 0)), expectedA);
-        expect(_extractUrlAt(terminal, const VtCellOffset(8, 1)), expectedA);
-        expect(_extractUrlAt(terminal, const VtCellOffset(2, 0)), isNull);
-        expect(_extractUrlAt(terminal, const VtCellOffset(2, 1)), isNull);
-
-        // Case B: gcloud 4-space indent inside Claude Code's 5-space tool
-        // output margin (indent 9 -> 5).
-        terminal.writeText('\x1b[4;1H  ⎿  Go to the following link in your browser:');
-        terminal.writeText(
-          '\x1b[5;1H         https://accounts.google.com/o/oauth2/v2/auth?',
-        );
-        terminal.writeText(
-          '\x1b[6;1H     client_id=1234567890&redirect_uri=http://localhos',
-        );
-        terminal.writeText(
-          '\x1b[7;1H     t:8080/callback&scope=openid',
-        );
-
-        const expectedB =
-            'https://accounts.google.com/o/oauth2/v2/auth?'
-            'client_id=1234567890&redirect_uri=http://localhost:8080/callback'
-            '&scope=openid';
-        expect(_extractUrlAt(terminal, const VtCellOffset(12, 4)), expectedB);
-        expect(_extractUrlAt(terminal, const VtCellOffset(10, 5)), expectedB);
-        expect(_extractUrlAt(terminal, const VtCellOffset(10, 6)), expectedB);
-      },
-    );
-
-    test(
-      'rejoins a fixed-width 76-col TUI wrap inside a 120-col viewport from any row',
-      () {
-        terminal.resize(120, 10);
-        const r0 =
-            'https://accounts.google.com/o/oauth2/v2/auth?response_type=code&client_id=12';
-        const r1 =
-            '34567890-abcdefg.apps.googleusercontent.com&redirect_uri=http://localhost:80';
-        const r2 =
-            '80/callback&scope=openid+https://www.googleapis.com/auth/userinfo.email&stat';
-        const r3 = 'e=xyz12345';
-        expect(r0.length, 76);
-        expect(r1.length, 76);
-        expect(r2.length, 76);
-
-        terminal.writeText('\x1b[1;1H$r0');
-        terminal.writeText('\x1b[2;1H$r1');
-        terminal.writeText('\x1b[3;1H$r2');
-        terminal.writeText('\x1b[4;1H$r3');
-
-        const expected = '$r0$r1$r2$r3';
-        for (var row = 0; row < 4; row++) {
-          expect(
-            _extractUrlAt(terminal, VtCellOffset(3, row)),
-            expected,
-            reason: 'tap on fixed-width row $row (including short final row) '
-                'should resolve full URL',
-          );
-        }
-      },
-    );
-
-    test(
-      'rejoins wrapped URLs inside ▎ quote bar, > blockquote, and | ASCII table',
-      () {
-        // 1) Left-bar quote `▎`
-        final quoteBar = _createTerminal()..resize(48, 10);
-        quoteBar.writeText(
-          '\x1b[1;1H  ▎ https://accounts.google.com/o/oauth2/v2/au',
-        );
-        quoteBar.writeText(
-          '\x1b[2;1H  ▎ th?client_id=1234567890&scope=openid',
-        );
-        const expected =
-            'https://accounts.google.com/o/oauth2/v2/auth'
-            '?client_id=1234567890&scope=openid';
-        expect(_extractUrlAt(quoteBar, const VtCellOffset(6, 0)), expected);
-        expect(_extractUrlAt(quoteBar, const VtCellOffset(6, 1)), expected);
-        expect(_extractUrlAt(quoteBar, const VtCellOffset(2, 0)), isNull);
-
-        // 2) Markdown blockquote `>`
-        final blockquote = _createTerminal()..resize(46, 10);
-        blockquote.writeText(
-          '\x1b[1;1H> https://accounts.google.com/o/oauth2/v2/au',
-        );
-        blockquote.writeText(
-          '\x1b[2;1H> th?client_id=1234567890&scope=openid',
-        );
-        expect(
-          _extractUrlAt(blockquote, const VtCellOffset(5, 0)),
-          expected,
-        );
-        expect(
-          _extractUrlAt(blockquote, const VtCellOffset(5, 1)),
-          expected,
-        );
-        expect(
-          _extractUrlAt(blockquote, const VtCellOffset(0, 0)),
-          isNull,
-        );
-
-        // 3) ASCII table `| ... |`
-        final table = _createTerminal()..resize(50, 10);
-        table.writeText('\x1b[1;1H+----------------------------------------------+');
-        table.writeText('\x1b[2;1H| https://accounts.google.com/o/oauth2/v2/au   |');
-        table.writeText('\x1b[3;1H| th?client_id=1234567890&scope=openid         |');
-        table.writeText('\x1b[4;1H+----------------------------------------------+');
-        expect(_extractUrlAt(table, const VtCellOffset(5, 1)), expected);
-        expect(_extractUrlAt(table, const VtCellOffset(5, 2)), expected);
-        expect(_extractUrlAt(table, const VtCellOffset(0, 1)), isNull);
-        expect(_extractUrlAt(table, const VtCellOffset(47, 1)), isNull);
-      },
-    );
-
-    test(
-      'rejoins a wrapped URL next to a right-edge scrollbar alternating █/│/space',
-      () {
-        terminal.resize(40, 10);
-        // Column 39 (0-indexed) is a TUI scrollbar alternating █, │, and space.
-        terminal.writeText('\x1b[1;1Hhttps://accounts.google.com/o/oauth2/v2█');
-        terminal.writeText('\x1b[2;1H/auth?client_id=1234567890&scope=openid│');
-        terminal.writeText('\x1b[3;1H+https://www.googleapis.com/auth/email  ');
-        terminal.writeText('\x1b[4;1H&state=xyz123                           ');
-
-        const expected =
-            'https://accounts.google.com/o/oauth2/v2'
-            '/auth?client_id=1234567890&scope=openid'
-            '+https://www.googleapis.com/auth/email'
-            '&state=xyz123';
-        for (var row = 0; row < 4; row++) {
-          expect(
-            _extractUrlAt(terminal, VtCellOffset(4, row)),
-            expected,
-            reason: 'tap on scrollbar row $row should resolve full URL',
-          );
-        }
-        // Tapping directly on scrollbar cells returns null.
-        expect(_extractUrlAt(terminal, const VtCellOffset(39, 0)), isNull);
-        expect(_extractUrlAt(terminal, const VtCellOffset(39, 1)), isNull);
-      },
-    );
-
-    test(
-      'rejoins deeply indented (>8 spaces) and label-aligned wrapped URLs',
-      () {
-        // Deeply indented (12 spaces)
-        final deep = _createTerminal()..resize(52, 10);
-        deep.writeText('\x1b[1;1H            https://accounts.google.com/o/oauth2/v2/');
-        deep.writeText('\x1b[2;1H            auth?client_id=1234567890&scope=openid');
-        const expected =
-            'https://accounts.google.com/o/oauth2/v2/'
-            'auth?client_id=1234567890&scope=openid';
-        expect(_extractUrlAt(deep, const VtCellOffset(15, 0)), expected);
-        expect(_extractUrlAt(deep, const VtCellOffset(15, 1)), expected);
-        expect(_extractUrlAt(deep, const VtCellOffset(4, 1)), isNull);
-
-        // Label-aligned (`  Preview: https://...`)
-        final labeled = _createTerminal()..resize(52, 10);
-        labeled.writeText(
-          '\x1b[1;1H  Preview: https://accounts.google.com/o/oauth2/v2/',
-        );
-        labeled.writeText(
-          '\x1b[2;1H           auth?client_id=1234567890&scope=openid',
-        );
-        expect(_extractUrlAt(labeled, const VtCellOffset(14, 0)), expected);
-        expect(_extractUrlAt(labeled, const VtCellOffset(14, 1)), expected);
-        expect(_extractUrlAt(labeled, const VtCellOffset(4, 0)), isNull);
-        expect(_extractUrlAt(labeled, const VtCellOffset(4, 1)), isNull);
-      },
-    );
-
-    test(
-      'ignores stray │ in shell prompt or log so soft-wrapped URLs stay whole',
-      () {
-        terminal.resize(36, 10);
-        terminal.writeText(
-          '│ \$ curl https://accounts.google.com/o/oauth2/v2/auth?id=1\r\n',
-        );
-
-        const expected =
-            'https://accounts.google.com/o/oauth2/v2/auth?id=1';
-        expect(terminal.captureFrame().viewportRows[1].isWrapped, isTrue);
-        expect(_extractUrlAt(terminal, const VtCellOffset(12, 0)), expected);
-        expect(_extractUrlAt(terminal, const VtCellOffset(4, 1)), expected);
-        expect(_extractUrlAt(terminal, const VtCellOffset(0, 0)), isNull);
-
-        // Even when an earlier log line also had `│` at the same column.
-        final logTerm = _createTerminal()..resize(36, 10);
-        logTerm.writeText('INFO │ boot complete\r\n');
-        logTerm.writeText(
-          'INFO │ https://accounts.google.com/o/oauth2/v2/auth?id=1\r\n',
-        );
-        expect(logTerm.captureFrame().viewportRows[2].isWrapped, isTrue);
-        expect(_extractUrlAt(logTerm, const VtCellOffset(12, 1)), expected);
-        expect(_extractUrlAt(logTerm, const VtCellOffset(4, 2)), expected);
-      },
-    );
-
-    test('does not merge stacked URLs ending with /', () {
-      terminal.resize(30, 10);
-      terminal.writeText('\x1b[1;1Hhttps://example.com/dir-one/  ');
-      terminal.writeText('\x1b[2;1Hhttps://example.com/dir-two/  ');
-
-      expect(
-        _extractUrlAt(terminal, const VtCellOffset(5, 0)),
-        'https://example.com/dir-one/',
-      );
-      expect(
-        _extractUrlAt(terminal, const VtCellOffset(5, 1)),
-        'https://example.com/dir-two/',
-      );
+      const noJoinCases = [
+        (40, ['https://example.com/short', 'continuation-looking-word'], (5, 0), 'https://example.com/short', (5, 1)),
+        (32, ['https://example.com/auth/sign-in', 'Then open your browser to finish'], (5, 0), 'https://example.com/auth/sign-in', (2, 1)),
+        (30, ['See https://example.com/guide.', 'Run make test'], (8, 0), 'https://example.com/guide', (1, 1)),
+        (30, ['See https://example.com/guide.', 'Done!'], (8, 0), 'https://example.com/guide', (1, 1)),
+        (32, ['(https://example.com/auth/login)', 'Done!'], (5, 0), 'https://example.com/auth/login', (1, 1)),
+        (32, ['[https://example.com/auth/login]', 'next-token'], (5, 0), 'https://example.com/auth/login', (1, 1)),
+        (32, ["'https://example.com/auth/login'", 'next-token'], (5, 0), 'https://example.com/auth/login', (1, 1)),
+        (32, ['https://example.com/auth/sign-in', 'Status: 200 OK'], (5, 0), 'https://example.com/auth/sign-in', (2, 1)),
+        (24, ['https://example.com/api/', 'Status: 200 OK'], (5, 0), 'https://example.com/api/', (2, 1)),
+        (25, ['https://example.com/auth/', 'Then open your browser'], (5, 0), 'https://example.com/auth/', (2, 1)),
+        (32, ['\$ curl https://example.com/paths', '\$ ls -la'], (12, 0), 'https://example.com/paths', (0, 1)),
+        (40, ['Listening on http://localhost:5173', '/api/v1/health -> 200 OK'], (16, 0), 'http://localhost:5173', (2, 1)),
+        (80, ['Serving at http://127.0.0.1:8080/', '/Users/dev/my-long-project-name/packages/web/dist/index.html'], (15, 0), 'http://127.0.0.1:8080/', (5, 1)),
+        (40, ['Visit https://example.com/docs.', 'configuration-file-path is /etc/tunn'], (10, 0), 'https://example.com/docs', (5, 1)),
+        (120, ['Here is the status dashboard link you requested for the east production run:', 'https://example.com/deployments/2026/04/status-dashboard-production-east-1', 'make sure you are signed into VPN before opening this dashboard link.'], (10, 1), 'https://example.com/deployments/2026/04/status-dashboard-production-east-1', (2, 2)),
+      ];
+      for (final (cols, rows, hit, expected, miss) in noJoinCases) {
+        final t = _termWithRows(cols, rows);
+        _expectUrl(t, hit.$1, hit.$2, expected);
+        _expectUrl(t, miss.$1, miss.$2, isNull);
+      }
     });
-
-    test(
-      'does not over-join full-width URLs with prose sentences, closed '
-      'delimiters, or Key: labels',
-      () {
-        const cases = [
-          // 1) Full-width URL followed by Title-case prose sentence
-          (32, ['https://example.com/auth/sign-in', 'Then open your browser to finish'], 5, 'https://example.com/auth/sign-in', 2),
-          // 2) Sentence-punctuated URL followed by `Run make test` or `Done!`
-          (30, ['See https://example.com/guide.', 'Run make test'], 8, 'https://example.com/guide', 1),
-          (30, ['See https://example.com/guide.', 'Done!'], 8, 'https://example.com/guide', 1),
-          // 3) Closed paren `(https://...)` followed by `Done!`
-          (32, ['(https://example.com/auth/login)', 'Done!'], 5, 'https://example.com/auth/login', 1),
-          // 4) Closed bracket `[https://...]` and single-quoted `'https://...'`
-          (32, ['[https://example.com/auth/login]', 'next-token'], 5, 'https://example.com/auth/login', 1),
-          (32, ["'https://example.com/auth/login'", 'next-token'], 5, 'https://example.com/auth/login', 1),
-          // 5) `Key: ` label after full-width URL
-          (32, ['https://example.com/auth/sign-in', 'Status: 200 OK'], 5, 'https://example.com/auth/sign-in', 2),
-        ];
-
-        for (final (cols, rows, hitCol, expected, missCol) in cases) {
-          final t = _termWithRows(cols, rows);
-          expect(_extractUrlAt(t, VtCellOffset(hitCol, 0)), expected);
-          expect(_extractUrlAt(t, VtCellOffset(missCol, 1)), isNull);
-        }
-      },
-    );
-
-    test('strips unmatched trailing ] while keeping IPv6 brackets intact', () {
-      terminal.writeText('link [https://example.com/foo] done\r\n');
-      expect(
-        _extractUrlAt(terminal, const VtCellOffset(10, 0)),
-        'https://example.com/foo',
-      );
-
-      final ipv6 = _createTerminal();
-      ipv6.writeText('http://[::1]:8080 and http://[::1]\r\n');
-      expect(
-        _extractUrlAt(ipv6, const VtCellOffset(8, 0)),
-        'http://[::1]:8080',
-      );
-      expect(
-        _extractUrlAt(ipv6, const VtCellOffset(25, 0)),
-        'http://[::1]',
-      );
-    });
-
-    test('rejects degenerate scheme-only URLs with no host', () {
-      terminal.writeText('bare https:// and http:/// and https://.\r\n');
-      expect(_extractUrlAt(terminal, const VtCellOffset(6, 0)), isNull);
-      expect(_extractUrlAt(terminal, const VtCellOffset(20, 0)), isNull);
-      expect(_extractUrlAt(terminal, const VtCellOffset(33, 0)), isNull);
-    });
-
-    test(
-      'does not glue Key: labels or prose onto URLs ending with /',
-      () {
-        // Vite/Next.js dev-server banner at widths 36 and 40.
-        for (final width in [36, 40]) {
-          final banner = _termWithRows(width, const [
-            '  Local:   http://localhost:5173/',
-            '  Network: http://192.168.1.5:5173/',
-          ]);
-          expect(
-            _extractUrlAt(banner, const VtCellOffset(15, 0)),
-            'http://localhost:5173/',
-            reason: 'Local URL at width $width must not swallow Network:',
-          );
-          expect(
-            _extractUrlAt(banner, const VtCellOffset(15, 1)),
-            'http://192.168.1.5:5173/',
-            reason: 'Network URL at width $width must stay intact',
-          );
-        }
-
-        // URL ending in `/` followed by `Status: 200 OK` or Title-case prose
-        const trailingCases = [
-          (24, ['https://example.com/api/', 'Status: 200 OK'], 'https://example.com/api/'),
-          (25, ['https://example.com/auth/', 'Then open your browser'], 'https://example.com/auth/'),
-        ];
-        for (final (cols, rows, expected) in trailingCases) {
-          final t = _termWithRows(cols, rows);
-          expect(_extractUrlAt(t, const VtCellOffset(5, 0)), expected);
-          expect(_extractUrlAt(t, const VtCellOffset(2, 1)), isNull);
-        }
-      },
-    );
-
-    test(
-      'does not glue list bullets, numbered items, or shell prompts onto URLs',
-      () {
-        // Stacked bulleted URLs at width 32 (and indented)
-        for (final indent in ['', '  ']) {
-          final bullets = _createTerminal()..resize(32 + indent.length, 10);
-          bullets.writeText('\x1b[1;1H$indent- https://example.com/first-link');
-          bullets.writeText('\x1b[2;1H$indent- https://example.com/second-url');
-          expect(
-            _extractUrlAt(
-              bullets,
-              VtCellOffset(indent.length + 6, 0),
-            ),
-            'https://example.com/first-link',
-          );
-          expect(
-            _extractUrlAt(
-              bullets,
-              VtCellOffset(indent.length + 6, 1),
-            ),
-            'https://example.com/second-url',
-          );
-          expect(
-            _extractUrlAt(bullets, VtCellOffset(indent.length, 1)),
-            isNull,
-          );
-        }
-
-        // Stacked numbered URLs at width 33
-        final numbered = _createTerminal()..resize(33, 10);
-        numbered.writeText('\x1b[1;1H1. https://example.com/first-link');
-        numbered.writeText('\x1b[2;1H2. https://example.com/second-url');
-        expect(
-          _extractUrlAt(numbered, const VtCellOffset(8, 0)),
-          'https://example.com/first-link',
-        );
-        expect(
-          _extractUrlAt(numbered, const VtCellOffset(8, 1)),
-          'https://example.com/second-url',
-        );
-        expect(_extractUrlAt(numbered, const VtCellOffset(0, 1)), isNull);
-
-        // Shell transcript at width 32
-        final shell = _createTerminal()..resize(32, 10);
-        shell.writeText('\x1b[1;1H\$ curl https://example.com/paths');
-        shell.writeText('\x1b[2;1H\$ ls -la');
-        expect(
-          _extractUrlAt(shell, const VtCellOffset(12, 0)),
-          'https://example.com/paths',
-        );
-        expect(_extractUrlAt(shell, const VtCellOffset(0, 1)), isNull);
-      },
-    );
-
-    test(
-      'does not glue HTTP route logs, filesystem paths, or sentence-period '
-      'prose onto URLs while keeping http:/ + /host and wrapped host dots',
-      () {
-        const noJoinCases = [
-          (40, ['Listening on http://localhost:5173', '/api/v1/health -> 200 OK'], 16, 'http://localhost:5173', 2),
-          (80, ['Serving at http://127.0.0.1:8080/', '/Users/dev/my-long-project-name/packages/web/dist/index.html'], 15, 'http://127.0.0.1:8080/', 5),
-          (40, ['Visit https://example.com/docs.', 'configuration-file-path is /etc/tunn'], 10, 'https://example.com/docs', 5),
-        ];
-        for (final (cols, rows, hitCol, expected, missCol) in noJoinCases) {
-          final t = _termWithRows(cols, rows);
-          expect(_extractUrlAt(t, VtCellOffset(hitCol, 0)), expected);
-          expect(_extractUrlAt(t, VtCellOffset(missCol, 1)), isNull);
-        }
-
-        // Split inside `://` and wrapped host dots still join cleanly.
-        const joinCases = [
-          (40, ['See http:/', '/localhost:8085/very/long/callback/path'], 'http://localhost:8085/very/long/callback/path'),
-          (
-            56,
-            [
-              'https://accounts.google.com/o/oauth2/v2/auth?client_id=',
-              '6qr4p6gpi6hn506pt8ejuq83di341hur.apps.',
-              'googleusercontent.com&scope=openid',
-            ],
-            'https://accounts.google.com/o/oauth2/v2/auth?client_id='
-                '6qr4p6gpi6hn506pt8ejuq83di341hur.apps.'
-                'googleusercontent.com&scope=openid',
-          ),
-        ];
-        for (final (cols, rows, expected) in joinCases) {
-          final t = _termWithRows(cols, rows);
-          for (var row = 0; row < rows.length; row++) {
-            expect(_extractUrlAt(t, VtCellOffset(5, row)), expected);
-          }
-        }
-      },
-    );
-
-    test(
-      'does not let 76-col prose above a 1-line URL force-join prose below on '
-      'a 120-col screen',
-      () {
-        terminal.resize(120, 10);
-        terminal.writeText(
-          '\x1b[1;1HHere is the status dashboard link you requested for the east production run:',
-        );
-        terminal.writeText(
-          '\x1b[2;1Hhttps://example.com/deployments/2026/04/status-dashboard-production-east-1',
-        );
-        terminal.writeText(
-          '\x1b[3;1Hmake sure you are signed into VPN before opening this dashboard link.',
-        );
-
-        expect(
-          _extractUrlAt(terminal, const VtCellOffset(10, 1)),
-          'https://example.com/deployments/2026/04/status-dashboard-production-east-1',
-        );
-        expect(_extractUrlAt(terminal, const VtCellOffset(2, 2)), isNull);
-      },
-    );
-
-    test(
-      'rejoins a wrapped URL inside a full-width box whose right │ is at '
-      'viewWidth - 1',
-      () {
-        terminal.resize(30, 10);
-        terminal.writeText('\x1b[1;1H┌────────────────────────────┐');
-        terminal.writeText('\x1b[2;1H│ https://example.com/a/long │');
-        terminal.writeText('\x1b[3;1H│ /boxed/url?x=1             │');
-        terminal.writeText('\x1b[4;1H└────────────────────────────┘');
-
-        const expected = 'https://example.com/a/long/boxed/url?x=1';
-        expect(_extractUrlAt(terminal, const VtCellOffset(5, 1)), expected);
-        expect(_extractUrlAt(terminal, const VtCellOffset(5, 2)), expected);
-        expect(_extractUrlAt(terminal, const VtCellOffset(0, 1)), isNull);
-        expect(_extractUrlAt(terminal, const VtCellOffset(29, 1)), isNull);
-        expect(_extractUrlAt(terminal, const VtCellOffset(29, 2)), isNull);
-      },
-    );
   });
 
-  group('rewriteLoopbackForNode', () {
-    test('rewrites every loopback host, preserving the rest of the URL', () {
-      expect(
-        rewriteLoopbackForNode('http://localhost:5173/app?a=1#top', 'box'),
-        'http://box.tunn:5173/app?a=1#top',
-      );
-      expect(
-        rewriteLoopbackForNode('http://127.0.0.1:8080', 'box'),
-        'http://box.tunn:8080',
-      );
-      expect(
-        rewriteLoopbackForNode('https://0.0.0.0:9000/x', 'box'),
-        'https://box.tunn:9000/x',
-      );
-      expect(
-        rewriteLoopbackForNode('http://[::1]:3000/y', 'box'),
-        'http://box.tunn:3000/y',
-      );
-    });
+  group('rewriteLoopbackForNode & isLoopbackUrl', () {
+    test('rewrites loopback hosts and checks loopback classification', () {
+      const rewrites = [
+        ('http://localhost:5173/app?a=1#top', 'box', 'http://box.tunn:5173/app?a=1#top'),
+        ('http://127.0.0.1:8080', 'box', 'http://box.tunn:8080'),
+        ('https://0.0.0.0:9000/x', 'box', 'https://box.tunn:9000/x'),
+        ('http://[::1]:3000/y', 'box', 'http://box.tunn:3000/y'),
+        ('http://localhost', 'box', 'http://box.tunn'),
+        ('https://example.com:8443/x', 'box', 'https://example.com:8443/x'),
+        ('http://gpu.tunn:8080', 'box', 'http://gpu.tunn:8080'),
+        ('http://localhost:5173', '  ', 'http://localhost:5173'),
+      ];
+      for (final (url, node, expected) in rewrites) {
+        expect(rewriteLoopbackForNode(url, node), expected);
+      }
 
-    test('rewrites a loopback host that carries no port', () {
-      expect(
-        rewriteLoopbackForNode('http://localhost', 'box'),
-        'http://box.tunn',
-      );
-    });
-
-    test('leaves public and existing *.tunn URLs untouched', () {
-      expect(
-        rewriteLoopbackForNode('https://example.com:8443/x', 'box'),
-        'https://example.com:8443/x',
-      );
-      expect(
-        rewriteLoopbackForNode('http://gpu.tunn:8080', 'box'),
-        'http://gpu.tunn:8080',
-      );
-    });
-
-    test('leaves the URL untouched when there is no node name', () {
-      expect(
-        rewriteLoopbackForNode('http://localhost:5173', '  '),
-        'http://localhost:5173',
-      );
+      const loopbacks = [
+        ('http://localhost:5173/x', true),
+        ('http://127.0.0.1:8080', true),
+        ('http://0.0.0.0:3000', true),
+        ('http://[::1]:5173', true),
+        ('https://github.com/x', false),
+        ('http://box.tunn:5173', false),
+      ];
+      for (final (url, expected) in loopbacks) {
+        expect(isLoopbackUrl(url), expected, reason: url);
+      }
     });
   });
 
   group('OSC 8 hyperlinks', () {
     const pr = 'https://github.com/wsxiaoys/tunn.sh/pull/376';
-    String osc8(String uri, String label, {String params = ''}) =>
-        '\x1b]8;$params;$uri\x1b\\$label\x1b]8;;\x1b\\';
 
-    late VtTerminal terminal;
-
-    setUp(() {
-      terminal = _createTerminal();
-    });
-
-    test('a label-only link resolves to the URI under its cell', () {
-      terminal.writeText('see ${osc8(pr, '#376')} now\r\n');
-
-      expect(terminal.captureFrame().viewportRows[0].text, 'see #376 now');
+    test('resolves OSC 8 hyperlinks, respects boundaries/params/SGR/wrapping, and rejects invalid targets', () {
+      final label = _createTerminal()..writeText('see ${_osc8(pr, '#376')} now\r\n');
+      expect(label.captureFrame().viewportRows[0].text, 'see #376 now');
       for (var x = 4; x < 8; x++) {
-        expect(_extractUrlAt(terminal, VtCellOffset(x, 0)), pr);
+        _expectUrl(label, x, 0, pr);
       }
-      // The cells either side of the label are not part of the link.
-      expect(_extractUrlAt(terminal, const VtCellOffset(3, 0)), isNull);
-      expect(_extractUrlAt(terminal, const VtCellOffset(8, 0)), isNull);
-    });
+      for (final (x, y) in const [(3, 0), (8, 0), (-1, 0), (0, 9999), (9999, 0)]) {
+        _expectTarget(label, x, y, isNull);
+      }
 
-    test('the same label without OSC 8 still returns null', () {
-      terminal.writeText('see #376 now\r\n');
+      const semiUri = 'https://example.com/a;b=1?x=2';
+      final huge = 'https://example.com/${'a' * 10000}';
+      final cases = [
+        ('see #376 now\r\n', 5, null, null),
+        ('\x1b]8;id=pr376;$pr\x07#376\x1b]8;;\x07\r\n', 1, pr, null),
+        ('${_osc8(semiUri, 'link')}\r\n', 0, semiUri, null),
+        ('${_osc8(pr, 'https://example.com/other')}\r\n', 10, pr, null),
+        ('${_osc8(pr, '#376')} http://localhost:5173/app\r\n', 10, 'http://localhost:5173/app', null),
+        ('\x1b]8;;$pr\x1b\\\x1b[1m#3\x1b[0m76\x1b]8;;\x1b\\\r\n', 3, pr, null),
+        ('${_osc8('mailto:a@example.com', 'mail')}\r\n', 0, null, null),
+        ('${_osc8('file:///etc/passwd', 'file')}\r\n', 0, null, null),
+        ('${_osc8(huge, '#1')}\r\n', 0, null, '#1'),
+      ];
+      for (final (input, x, expected, expectedRowText) in cases) {
+        final t = _createTerminal()..writeText(input);
+        if (expectedRowText != null) {
+          expect(t.captureFrame().viewportRows[0].text, expectedRowText);
+        }
+        _expectUrl(t, x, 0, expected);
+      }
 
-      expect(_extractUrlAt(terminal, const VtCellOffset(5, 0)), isNull);
-    });
-
-    test('BEL-terminated OSC 8 with params also resolves', () {
-      terminal.writeText('\x1b]8;id=pr376;$pr\x07#376\x1b]8;;\x07\r\n');
-
-      expect(_extractUrlAt(terminal, const VtCellOffset(1, 0)), pr);
-    });
-
-    test('a URI containing `;` is kept whole', () {
-      const uri = 'https://example.com/a;b=1?x=2';
-      terminal.writeText('${osc8(uri, 'link')}\r\n');
-
-      expect(_extractUrlAt(terminal, const VtCellOffset(0, 0)), uri);
-    });
-
-    test('the OSC 8 target wins over URL-shaped label text', () {
-      terminal.writeText('${osc8(pr, 'https://example.com/other')}\r\n');
-
-      expect(_extractUrlAt(terminal, const VtCellOffset(10, 0)), pr);
-    });
-
-    test('a plain-text URL keeps resolving next to an OSC 8 link', () {
-      terminal.writeText('${osc8(pr, '#376')} http://localhost:5173/app\r\n');
-
-      expect(
-        _extractUrlAt(terminal, const VtCellOffset(10, 0)),
-        'http://localhost:5173/app',
-      );
-    });
-
-    test('SGR reset inside a link does not close it', () {
-      terminal.writeText('\x1b]8;;$pr\x1b\\\x1b[1m#3\x1b[0m76\x1b]8;;\x1b\\\r\n');
-
-      expect(_extractUrlAt(terminal, const VtCellOffset(3, 0)), pr);
-    });
-
-    test('a non-http OSC 8 target is not tappable', () {
-      terminal.writeText('${osc8('mailto:a@example.com', 'mail')}\r\n');
-      terminal.writeText('${osc8('file:///etc/passwd', 'file')}\r\n');
-
-      expect(_extractUrlAt(terminal, const VtCellOffset(0, 0)), isNull);
-      expect(_extractUrlAt(terminal, const VtCellOffset(0, 1)), isNull);
-    });
-
-    test('the link marks the frame cell so the cell distinguishes linked text', () {
-      terminal.writeText('a${osc8(pr, 'a')}\r\n');
-      final row = terminal.captureFrame().viewportRows[0];
-
+      final marked = _createTerminal()..writeText('a${_osc8(pr, 'a')}\r\n');
+      final row = marked.captureFrame().viewportRows[0];
       expect(row.cells[0], row.cells[1]);
       expect(row.hasHyperlinkAt(0), isFalse);
       expect(row.hasHyperlinkAt(1), isTrue);
-    });
 
-    test('an oversized URI degrades to plain text', () {
-      final huge = 'https://example.com/${'a' * 10000}';
-      terminal.writeText('${osc8(huge, '#1')}\r\n');
-
-      expect(terminal.captureFrame().viewportRows[0].text, '#1');
-      expect(_extractUrlAt(terminal, const VtCellOffset(0, 0)), isNull);
-    });
-
-    test('an out-of-range offset returns null', () {
-      terminal.writeText('${osc8(pr, '#376')}\r\n');
-
-      expect(extractTerminalTapTargetAt(terminal, const VtCellOffset(-1, 0)), isNull);
-      expect(extractTerminalTapTargetAt(terminal, const VtCellOffset(0, 9999)), isNull);
-      expect(extractTerminalTapTargetAt(terminal, const VtCellOffset(9999, 0)), isNull);
-    });
-
-    test('a wrapped OSC 8 hyperlink resolves from both rows', () {
-      terminal.resize(20, 10);
-      terminal.writeText('${osc8(pr, 'https://github.com/wsxiaoys/tunn.sh')}\r\n');
-
-      expect(_extractUrlAt(terminal, const VtCellOffset(4, 0)), pr);
-      expect(_extractUrlAt(terminal, const VtCellOffset(4, 1)), pr);
+      final wrapped = _createTerminal(cols: 20, rows: 10)
+        ..writeText('${_osc8(pr, 'https://github.com/wsxiaoys/tunn.sh')}\r\n');
+      _expectUrl(wrapped, 4, 0, pr);
+      _expectUrl(wrapped, 4, 1, pr);
     });
   });
 
-  group('isLoopbackUrl', () {
-    test('matches only loopback http(s) hosts', () {
-      expect(isLoopbackUrl('http://localhost:5173/x'), isTrue);
-      expect(isLoopbackUrl('http://127.0.0.1:8080'), isTrue);
-      expect(isLoopbackUrl('http://0.0.0.0:3000'), isTrue);
-      expect(isLoopbackUrl('http://[::1]:5173'), isTrue);
-      expect(isLoopbackUrl('https://github.com/x'), isFalse);
-      expect(isLoopbackUrl('http://box.tunn:5173'), isFalse);
-    });
-  });
-
-  group('extractTerminalTapTargetAt', () {
-    String osc8(String uri, String label, {String params = ''}) =>
-        '\x1b]8;$params;$uri\x1b\\$label\x1b]8;;\x1b\\';
-
-    late VtTerminal terminal;
-
-    setUp(() {
-      terminal = _createTerminal();
-    });
-
-    test('extractTerminalTapTargetAt parses valid OSC 8 file:// URIs and rejects degenerate ones', () {
-      terminal.writeText('${osc8('file:///etc/hosts', 'hosts')}\r\n');
-      terminal.writeText('${osc8('file://localhost/tmp/my%20file.png', 'img')}\r\n');
-      terminal.writeText(
-        '${osc8('file://workstation-a/home/dev/a.md#L10-L20', 'doc')}\r\n',
-      );
-      terminal.writeText('${osc8('file://~/foo.png', 'home')}\r\n');
-      terminal.writeText('${osc8('file:///home/dev/main.dart:42:7', 'src')}\r\n');
-      terminal.writeText('${osc8('file:///tmp/100%ZZ/a.txt', 'badpct')}\r\n');
-      terminal.writeText('${osc8('file://', 'e')}\r\n');
-      terminal.writeText('${osc8('file://workstation-a', 'f')}\r\n');
-      terminal.writeText('${osc8('file://#a/b', 'g')}\r\n');
-      terminal.writeText('${osc8('file://?a=/b', 'h')}\r\n');
-      terminal.writeText('${osc8('file:relative', 'i')}\r\n');
-      terminal.writeText('${osc8('javascript:alert(1)', 'j')}\r\n');
-      terminal.writeText('${osc8('data:text/plain,hi', 'k')}\r\n');
-
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(1, 0)),
-        const TerminalFilePathTarget(rawPath: '/etc/hosts', fromOsc8: true),
-      );
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(1, 1)),
-        const TerminalFilePathTarget(
-          rawPath: '/tmp/my file.png',
-          fromOsc8: true,
-        ),
-      );
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(1, 2)),
-        const TerminalFilePathTarget(
-          rawPath: '/home/dev/a.md',
-          fromOsc8: true,
-          line: 10,
-        ),
-      );
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(1, 3)),
-        const TerminalFilePathTarget(rawPath: '~/foo.png', fromOsc8: true),
-      );
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(1, 4)),
-        const TerminalFilePathTarget(
-          rawPath: '/home/dev/main.dart',
-          fromOsc8: true,
-          line: 42,
-          column: 7,
-        ),
-      );
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(1, 5)),
-        const TerminalFilePathTarget(
-          rawPath: '/tmp/100%ZZ/a.txt',
-          fromOsc8: true,
-        ),
-      );
-      for (var row = 6; row <= 12; row++) {
-        expect(
-          extractTerminalTapTargetAt(terminal, VtCellOffset(0, row)),
-          isNull,
-        );
+  group('extractTerminalTapTargetAt (file paths)', () {
+    test('parses valid OSC 8 file:// URIs and rejects degenerate ones', () {
+      final t = _createTerminal();
+      const valid = [
+        ('file:///etc/hosts', 'hosts', '/etc/hosts', null, null),
+        ('file://localhost/tmp/my%20file.png', 'img', '/tmp/my file.png', null, null),
+        ('file://workstation-a/home/dev/a.md#L10-L20', 'doc', '/home/dev/a.md', 10, null),
+        ('file://~/foo.png', 'home', '~/foo.png', null, null),
+        ('file:///home/dev/main.dart:42:7', 'src', '/home/dev/main.dart', 42, 7),
+        ('file:///tmp/100%ZZ/a.txt', 'badpct', '/tmp/100%ZZ/a.txt', null, null),
+      ];
+      const invalid = [
+        ('file://', 'e'), ('file://workstation-a', 'f'), ('file://#a/b', 'g'),
+        ('file://?a=/b', 'h'), ('file:relative', 'i'), ('javascript:alert(1)', 'j'), ('data:text/plain,hi', 'k'),
+      ];
+      for (final (uri, label, _, _, _) in valid) {
+        t.writeText('${_osc8(uri, label)}\r\n');
       }
-      // extractTerminalUrlAt still excludes file:// links.
-      expect(_extractUrlAt(terminal, const VtCellOffset(1, 0)), isNull);
+      for (final (uri, label) in invalid) {
+        t.writeText('${_osc8(uri, label)}\r\n');
+      }
+      for (var r = 0; r < valid.length; r++) {
+        final (_, _, path, line, col) = valid[r];
+        _expectTarget(t, 1, r, _file(path, fromOsc8: true, line: line, column: col));
+      }
+      for (var r = valid.length; r < valid.length + invalid.length; r++) {
+        _expectTarget(t, 0, r, isNull);
+      }
+      _expectUrl(t, 1, 0, isNull);
     });
 
-    test('matches home, absolute, explicit relative, and bare multi-segment paths', () {
-      terminal.resize(120, 24);
-      terminal.writeText('home ~/docs/notes.md here\r\n');
-      terminal.writeText('abs /etc/hosts and /var/log/\r\n');
-      terminal.writeText('rel ./scripts/build.sh and ../shared/config.yaml\r\n');
-      terminal.writeText(
-        'bare flutter/lib/features/terminal/presentation/widgets/terminal_switching_overlay.dart\r\n',
-      );
-      terminal.writeText('doc docs/dev/BACKLOG.md\r\n');
+    test('matches home, absolute, relative, bare paths, punctuation boundaries, and line anchors', () {
+      final t = _createTerminal(cols: 120);
+      for (final line in const [
+        'home ~/docs/notes.md here',
+        'abs /etc/hosts and /var/log/',
+        'rel ./scripts/build.sh and ../shared/config.yaml',
+        'bare flutter/lib/features/terminal/presentation/widgets/terminal_switching_overlay.dart',
+        'doc docs/dev/BACKLOG.md',
+        'see (docs/dev/BACKLOG.md#L10-L20).',
+        'err:lib/main.dart:42:7, next',
+        'fn(/tmp/a.txt) and pages/[id]/page.tsx and img/mock(1).png',
+        '已保存：~/brain/mock_1.png（查看）',
+      ]) {
+        t.writeText('$line\r\n');
+      }
 
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(8, 0)),
-        const TerminalFilePathTarget(
-          rawPath: '~/docs/notes.md',
-          fromOsc8: false,
-        ),
-      );
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(6, 1)),
-        const TerminalFilePathTarget(rawPath: '/etc/hosts', fromOsc8: false),
-      );
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(22, 1)),
-        const TerminalFilePathTarget(rawPath: '/var/log/', fromOsc8: false),
-      );
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(8, 2)),
-        const TerminalFilePathTarget(
-          rawPath: './scripts/build.sh',
-          fromOsc8: false,
-        ),
-      );
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(32, 2)),
-        const TerminalFilePathTarget(
-          rawPath: '../shared/config.yaml',
-          fromOsc8: false,
-        ),
-      );
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(20, 3)),
-        const TerminalFilePathTarget(
-          rawPath:
-              'flutter/lib/features/terminal/presentation/widgets/terminal_switching_overlay.dart',
-          fromOsc8: false,
-        ),
-      );
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(10, 4)),
-        const TerminalFilePathTarget(
-          rawPath: 'docs/dev/BACKLOG.md',
-          fromOsc8: false,
-        ),
-      );
-    });
-
-    test('handles punctuation boundaries, balanced parens/brackets, and line anchors', () {
-      terminal.writeText('see (docs/dev/BACKLOG.md#L10-L20).\r\n');
-      terminal.writeText('err:lib/main.dart:42:7, next\r\n');
-      terminal.writeText('fn(/tmp/a.txt) and pages/[id]/page.tsx and img/mock(1).png\r\n');
-      terminal.writeText('已保存：~/brain/mock_1.png（查看）\r\n');
-
-      // Tap inside path and inside #L10-L20 anchor.
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(10, 0)),
-        const TerminalFilePathTarget(
-          rawPath: 'docs/dev/BACKLOG.md',
-          fromOsc8: false,
-          line: 10,
-        ),
-      );
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(26, 0)),
-        const TerminalFilePathTarget(
-          rawPath: 'docs/dev/BACKLOG.md',
-          fromOsc8: false,
-          line: 10,
-        ),
-      );
-      // Tapping trailing ). returns null.
-      expect(extractTerminalTapTargetAt(terminal, const VtCellOffset(32, 0)), isNull);
-      expect(extractTerminalTapTargetAt(terminal, const VtCellOffset(33, 0)), isNull);
-
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(19, 1)),
-        const TerminalFilePathTarget(
-          rawPath: 'lib/main.dart',
-          fromOsc8: false,
-          line: 42,
-          column: 7,
-        ),
-      );
-
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(6, 2)),
-        const TerminalFilePathTarget(rawPath: '/tmp/a.txt', fromOsc8: false),
-      );
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(25, 2)),
-        const TerminalFilePathTarget(
-          rawPath: 'pages/[id]/page.tsx',
-          fromOsc8: false,
-        ),
-      );
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(48, 2)),
-        const TerminalFilePathTarget(
-          rawPath: 'img/mock(1).png',
-          fromOsc8: false,
-        ),
-      );
-
-      // After CJK full-width colon (4 wide chars = 8 cells).
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(10, 3)),
-        const TerminalFilePathTarget(
-          rawPath: '~/brain/mock_1.png',
-          fromOsc8: false,
-        ),
-      );
-      // Tapping trailing full-width paren returns null.
-      expect(extractTerminalTapTargetAt(terminal, const VtCellOffset(26, 3)), isNull);
+      for (final (x, y, target) in <(int, int, Object?)>[
+        (8, 0, _file('~/docs/notes.md')),
+        (6, 1, _file('/etc/hosts')),
+        (22, 1, _file('/var/log/')),
+        (8, 2, _file('./scripts/build.sh')),
+        (32, 2, _file('../shared/config.yaml')),
+        (20, 3, _file('flutter/lib/features/terminal/presentation/widgets/terminal_switching_overlay.dart')),
+        (10, 4, _file('docs/dev/BACKLOG.md')),
+        (10, 5, _file('docs/dev/BACKLOG.md', line: 10)),
+        (26, 5, _file('docs/dev/BACKLOG.md', line: 10)),
+        (32, 5, isNull),
+        (33, 5, isNull),
+        (19, 6, _file('lib/main.dart', line: 42, column: 7)),
+        (6, 7, _file('/tmp/a.txt')),
+        (25, 7, _file('pages/[id]/page.tsx')),
+        (48, 7, _file('img/mock(1).png')),
+        (10, 8, _file('~/brain/mock_1.png')),
+        (26, 8, isNull),
+      ]) {
+        _expectTarget(t, x, y, target, reason: 'cell ($x,$y)');
+      }
     });
 
     test('rejoins hard-wrapped file paths across dashes, mid-extension, CJK prefixes, and indents', () {
-      const uuidPath =
-          '~/.gemini/antigravity-cli/brain/12345678-1234-4123-8123-1234567890ab/mock_1.png';
+      const uuidPath = '~/.gemini/antigravity-cli/brain/12345678-1234-4123-8123-1234567890ab/mock_1.png';
       const cases = [
-        // 1) Break after `-` with word-wrap gap
-        (60, ['~/.gemini/antigravity-cli/brain/12345678-1234-4123-', '8123-1234567890ab/mock_1.png'], [VtCellOffset(10, 0), VtCellOffset(5, 1)], uuidPath, null),
-        // 2) Break before `-` (`...12345678` + `-1234-...`)
-        (60, ['~/.gemini/antigravity-cli/brain/12345678', '-1234-4123-8123-1234567890ab/mock_1.png'], [VtCellOffset(10, 0), VtCellOffset(5, 1)], uuidPath, null),
-        // 3) CJK prefix + mid-extension wrap (`.pn` + `g`)
-        (54, ['截图：~/.gemini/antigravity-cli/brain/mock_2b_inbox.pn', 'g'], [VtCellOffset(12, 0), VtCellOffset(0, 1)], '~/.gemini/antigravity-cli/brain/mock_2b_inbox.png', null),
-        // 4) Indented wrapped relative path (leading indent spaces return null)
-        (60, ['     flutter/lib/features/terminal/presentation/widgets/ter', '     minal_switching_overlay.dart'], [VtCellOffset(10, 0), VtCellOffset(10, 1)], 'flutter/lib/features/terminal/presentation/widgets/terminal_switching_overlay.dart', VtCellOffset(2, 1)),
+        (60, ['~/.gemini/antigravity-cli/brain/12345678-1234-4123-', '8123-1234567890ab/mock_1.png'], [(10, 0), (5, 1)], uuidPath, null),
+        (60, ['~/.gemini/antigravity-cli/brain/12345678', '-1234-4123-8123-1234567890ab/mock_1.png'], [(10, 0), (5, 1)], uuidPath, null),
+        (54, ['截图：~/.gemini/antigravity-cli/brain/mock_2b_inbox.pn', 'g'], [(12, 0), (0, 1)], '~/.gemini/antigravity-cli/brain/mock_2b_inbox.png', null),
+        (60, ['     flutter/lib/features/terminal/presentation/widgets/ter', '     minal_switching_overlay.dart'], [(10, 0), (10, 1)], 'flutter/lib/features/terminal/presentation/widgets/terminal_switching_overlay.dart', (2, 1)),
       ];
-
       for (final (cols, rows, hits, expected, miss) in cases) {
         final t = _termWithRows(cols, rows);
-        final target = TerminalFilePathTarget(rawPath: expected, fromOsc8: false);
-        for (final cell in hits) {
-          expect(extractTerminalTapTargetAt(t, cell), target);
+        for (final (x, y) in hits) {
+          _expectTarget(t, x, y, _file(expected));
         }
-        if (miss != null) {
-          expect(extractTerminalTapTargetAt(t, miss), isNull);
-        }
+        if (miss != null) _expectTarget(t, miss.$1, miss.$2, isNull);
       }
     });
 
-    test('URLs always take priority over file paths and non-paths are rejected', () {
-      terminal.writeText(
-        'url https://example.com/a/b/c and file /home/dev/notes.md\r\n',
-      );
-      terminal.writeText(
-        'other ftp://foo/bar ftp://host:21/dir/file.txt ssh://workstation-a/tmp/a\r\n',
-      );
-      terminal.writeText('dates 2026/12/07 and 1/2 and /1/2/3 and /proc/1234\r\n');
-      terminal.writeText('degenerate / //foo/bar ~/ ./ ../ foo/ README.md\r\n');
+    test('URLs take priority over file paths, non-paths are rejected, and stacked paths/flags stay separate', () {
+      final t = _createTerminal()
+        ..writeText('url https://example.com/a/b/c and file /home/dev/notes.md\r\n')
+        ..writeText('other ftp://foo/bar ftp://host:21/dir/file.txt ssh://workstation-a/tmp/a\r\n')
+        ..writeText('dates 2026/12/07 and 1/2 and /1/2/3 and /proc/1234\r\n')
+        ..writeText('degenerate / //foo/bar ~/ ./ ../ foo/ README.md\r\n');
 
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(22, 0)),
-        const TerminalUrlTarget('https://example.com/a/b/c'),
-      );
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(44, 0)),
-        const TerminalFilePathTarget(
-          rawPath: '/home/dev/notes.md',
-          fromOsc8: false,
-        ),
-      );
-
-      // Non-http URI schemes never match as file paths.
-      expect(extractTerminalTapTargetAt(terminal, const VtCellOffset(13, 1)), isNull);
-      expect(extractTerminalTapTargetAt(terminal, const VtCellOffset(33, 1)), isNull);
-      expect(extractTerminalTapTargetAt(terminal, const VtCellOffset(64, 1)), isNull);
-
-      // All-numeric dates/fractions are rejected, while /proc/1234 is kept.
-      expect(extractTerminalTapTargetAt(terminal, const VtCellOffset(8, 2)), isNull);
-      expect(extractTerminalTapTargetAt(terminal, const VtCellOffset(22, 2)), isNull);
-      expect(extractTerminalTapTargetAt(terminal, const VtCellOffset(31, 2)), isNull);
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(44, 2)),
-        const TerminalFilePathTarget(rawPath: '/proc/1234', fromOsc8: false),
-      );
-
-      // Degenerate tokens are rejected.
-      for (final x in [11, 15, 23, 26, 29, 34, 41]) {
-        expect(
-          extractTerminalTapTargetAt(terminal, VtCellOffset(x, 3)),
-          isNull,
-          reason: 'cell $x on degenerate row should return null',
-        );
+      _expectTarget(t, 22, 0, const TerminalUrlTarget('https://example.com/a/b/c'));
+      _expectTarget(t, 44, 0, _file('/home/dev/notes.md'));
+      for (final (x, y) in const [
+        (13, 1), (33, 1), (64, 1),
+        (8, 2), (22, 2), (31, 2),
+        (11, 3), (15, 3), (23, 3), (26, 3), (29, 3), (34, 3), (41, 3),
+      ]) {
+        _expectTarget(t, x, y, isNull, reason: 'miss ($x,$y)');
       }
+      _expectTarget(t, 44, 2, _file('/proc/1234'));
+
+      final stacked = _termWithRows(34, const ['~/.config/tunn/first_config_file.y', '~/other/second_file.yaml']);
+      _expectTarget(stacked, 4, 0, _file('~/.config/tunn/first_config_file.y'));
+      _expectTarget(stacked, 4, 1, _file('~/other/second_file.yaml'));
+
+      final flags = _termWithRows(40, const ['open docs/dev/guide.md', '--very-long-command-line-flag-option']);
+      _expectTarget(flags, 10, 0, _file('docs/dev/guide.md'));
+      _expectTarget(flags, 5, 1, isNull);
     });
 
-    test('does not glue stacked home paths or CLI flags onto a path', () {
-      terminal.resize(34, 10);
-      terminal.writeText('\x1b[1;1H~/.config/tunn/first_config_file.y');
-      terminal.writeText('\x1b[2;1H~/other/second_file.yaml');
-
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(4, 0)),
-        const TerminalFilePathTarget(
-          rawPath: '~/.config/tunn/first_config_file.y',
-          fromOsc8: false,
-        ),
-      );
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(4, 1)),
-        const TerminalFilePathTarget(
-          rawPath: '~/other/second_file.yaml',
-          fromOsc8: false,
-        ),
-      );
-
-      final flags = _createTerminal()..resize(40, 10);
-      flags.writeText('\x1b[1;1Hopen docs/dev/guide.md');
-      flags.writeText('\x1b[2;1H--very-long-command-line-flag-option');
-      expect(
-        extractTerminalTapTargetAt(flags, const VtCellOffset(10, 0)),
-        const TerminalFilePathTarget(
-          rawPath: 'docs/dev/guide.md',
-          fromOsc8: false,
-        ),
-      );
-      expect(extractTerminalTapTargetAt(flags, const VtCellOffset(5, 1)), isNull);
-    });
-
-    test('extractPlainTextFilePathAt recognises an inserted upload path', () {
+    test('extractPlainTextFilePathAt and isRemotePathShapedToken handle upload paths and TUI tokens', () {
       const token = '~/.cache/tunn.sh/uploads/2026-12-10/IMG_6340.png';
-      expect(
-        extractPlainTextFilePathAt('check $token please', 16),
-        const TerminalFilePathTarget(rawPath: token, fromOsc8: false),
-      );
-    });
+      expect(extractPlainTextFilePathAt('check $token please', 16), _file(token));
 
-    test('isRemotePathShapedToken distinguishes remote paths from TUI tokens', () {
-      expect(isRemotePathShapedToken('/help'), isFalse);
-      expect(isRemotePathShapedToken('y/n'), isFalse);
-      expect(isRemotePathShapedToken('foo/bar'), isFalse);
-      expect(isRemotePathShapedToken('file.txt'), isFalse);
-      expect(isRemotePathShapedToken('~/'), isFalse);
-      expect(isRemotePathShapedToken('//foo/bar'), isFalse);
-      expect(isRemotePathShapedToken('/tmp/a.txt'), isTrue);
-      expect(isRemotePathShapedToken('~/.cache/x/a.png'), isTrue);
+      for (final (input, expected) in const [
+        ('/help', false), ('y/n', false), ('foo/bar', false), ('file.txt', false),
+        ('~/', false), ('//foo/bar', false), ('/tmp/a.txt', true), ('~/.cache/x/a.png', true),
+      ]) {
+        expect(isRemotePathShapedToken(input), expected, reason: input);
+      }
     });
   });
 }

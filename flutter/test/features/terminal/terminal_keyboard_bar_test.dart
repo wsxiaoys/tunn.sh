@@ -7,14 +7,17 @@ import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar_layout.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
+import 'package:vt/vt.dart';
 
 import '../../support/room_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 
 void main() {
-  /// Builds the bar the terminal page builds: the shipped default key set, at
+/// Builds the bar the terminal page builds: the shipped default key set, at
   /// phone width.
   Widget buildBar(
     TerminalSessionController controller,
@@ -401,7 +404,7 @@ void main() {
           .height;
 
       await tester.tap(find.byKey(keyboardBarToggleKey));
-      await tester.pumpAndSettle();
+      await pumpTransition(tester);
 
       // Two rows now: the drawer really did grow the bar.
       final expandedHeight = tester
@@ -490,7 +493,7 @@ void main() {
 
       // Tapping again folds it back to one row.
       await tester.tap(find.byKey(keyboardBarToggleKey));
-      await tester.pumpAndSettle();
+      await pumpTransition(tester);
       expect(find.byKey(keyboardBarArrowsKey), findsNothing);
       expect(find.byKey(keyboardBarSymbolsKey), findsNothing);
       expect(
@@ -509,7 +512,7 @@ void main() {
       connect: true,
     );
     await tester.tap(find.byKey(keyboardBarToggleKey));
-    await tester.pumpAndSettle();
+    await pumpTransition(tester);
 
     // At 390pt the top row runs on under the dock's empty slot left of Up;
     // the dock must let a tap there through to the symbol key beneath it.
@@ -542,7 +545,7 @@ void main() {
       60,
       scrollable: find.byType(Scrollable),
     );
-    await tester.pumpAndSettle();
+    await pumpTransition(tester);
     await tester.tap(ctrlCKey);
     await tester.pump();
 
@@ -572,7 +575,7 @@ void main() {
 
     final pasteKey = find.byIcon(Icons.content_paste_rounded);
     await tester.tap(pasteKey);
-    await tester.pumpAndSettle();
+    await pumpTransition(tester);
 
     final sent = String.fromCharCodes(session.sent.expand((chunk) => chunk));
     expect(sent, contains('echo ovis'));
@@ -641,7 +644,7 @@ void main() {
             onDismissKeyboard: () => dismissed += 1,
           ),
         );
-        await tester.pumpAndSettle();
+        await pumpTransition(tester);
         final dismiss = find.byKey(keyboardBarDismissKey);
         expect(dismiss, findsOneWidget);
         expect(
@@ -713,7 +716,7 @@ void main() {
 
       // Expanded, it leads the upper row.
       await tester.tap(find.byKey(keyboardBarToggleKey));
-      await tester.pumpAndSettle();
+      await pumpTransition(tester);
       final topRow = find.byType(Scrollable).first;
       expect(
         find.descendant(of: topRow, matching: button),
@@ -752,7 +755,7 @@ void main() {
       await gesture.moveBy(const Offset(-(kTouchSlop + 4), 0));
       await gesture.moveBy(const Offset(-40, 0));
       await gesture.up();
-      await tester.pumpAndSettle();
+      await pumpTransition(tester);
       expect(opened, 1);
     });
   });
@@ -774,7 +777,7 @@ void main() {
         expect(find.byKey(keyboardBarToggleKey), findsOneWidget);
 
         controller.setConversationStatus(blockedStatus);
-        await tester.pumpAndSettle();
+        await pumpTransition(tester);
 
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
         expect(find.byKey(keyboardBarToggleKey), findsNothing);
@@ -782,7 +785,7 @@ void main() {
 
         // Clearing blocked returns to the standard bar.
         controller.setConversationStatus(workingStatus);
-        await tester.pumpAndSettle();
+        await pumpTransition(tester);
 
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
         expect(find.byKey(keyboardBarToggleKey), findsOneWidget);
@@ -885,7 +888,7 @@ void main() {
             withFocusWrapper: true,
           ),
         );
-        await tester.pumpAndSettle();
+        await pumpTransition(tester);
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
         expect(find.byKey(keyboardBarToggleKey), findsOneWidget);
 
@@ -893,7 +896,7 @@ void main() {
         await tester.pumpWidget(
           buildBar(controller, focusNode, withFocusWrapper: true),
         );
-        await tester.pumpAndSettle();
+        await pumpTransition(tester);
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
 
         // Input line active: falls back to standard bar.
@@ -905,7 +908,7 @@ void main() {
             withFocusWrapper: true,
           ),
         );
-        await tester.pumpAndSettle();
+        await pumpTransition(tester);
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
         expect(find.byKey(keyboardBarToggleKey), findsOneWidget);
       },
@@ -948,7 +951,7 @@ void main() {
         expect(find.byTooltip('Standard keys'), findsOneWidget);
 
         await tester.tap(find.byKey(keyboardBarExitBlockedKey));
-        await tester.pumpAndSettle();
+        await pumpTransition(tester);
 
         // Dismissed while still blocked.
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
@@ -956,11 +959,11 @@ void main() {
 
         // Unblock, then block again: keypad auto-opens for the new prompt.
         controller.setConversationStatus(workingStatus);
-        await tester.pumpAndSettle();
+        await pumpTransition(tester);
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
 
         controller.setConversationStatus(blockedStatus);
-        await tester.pumpAndSettle();
+        await pumpTransition(tester);
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
       },
     );
@@ -978,14 +981,14 @@ void main() {
 
         // Dismiss the blocked keypad via "Standard keys".
         await tester.tap(find.byKey(keyboardBarExitBlockedKey));
-        await tester.pumpAndSettle();
+        await pumpTransition(tester);
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
         expect(find.byKey(keyboardBarToggleKey), findsOneWidget);
 
         // Re-entering the same blocked tab via alert/push triggers
         // requestSnapToBottom(), which re-opens the blocked keypad.
         controller.requestSnapToBottom();
-        await tester.pumpAndSettle();
+        await pumpTransition(tester);
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
       },
     );
@@ -1005,7 +1008,7 @@ void main() {
             withFocusWrapper: true,
             viewport: viewport,
           );
-          await tester.pumpAndSettle();
+          await pumpTransition(tester);
 
           expect(tester.takeException(), isNull);
           final keypad = find.byKey(keyboardBarBlockedKeypadKey);
@@ -1025,6 +1028,100 @@ void main() {
         },
       );
     }
+  });
+
+  group('keyboard bar layout', () {
+group('partitionTerminalKeyboardItems', () {
+    test('deduplicates built-ins, filters upload when omitted, and injects ~', () {
+      const rows = [
+        TerminalKeyboardRow(
+          items: [
+            TerminalKeyboardItem.builtIn(TerminalKeyboardAction.escape),
+            TerminalKeyboardItem.builtIn(TerminalKeyboardAction.tab),
+            TerminalKeyboardItem.builtIn(TerminalKeyboardAction.control),
+            TerminalKeyboardItem.builtIn(TerminalKeyboardAction.upload),
+            TerminalKeyboardItem.builtIn(TerminalKeyboardAction.home),
+            TerminalKeyboardItem.builtIn(TerminalKeyboardAction.arrowUp),
+            TerminalKeyboardItem.builtIn(TerminalKeyboardAction.arrowLeft),
+          ],
+        ),
+        TerminalKeyboardRow(
+          items: [
+            TerminalKeyboardItem.builtIn(TerminalKeyboardAction.escape),
+            TerminalKeyboardItem.builtIn(TerminalKeyboardAction.slash),
+            TerminalKeyboardItem.builtIn(TerminalKeyboardAction.pipe),
+            TerminalKeyboardItem.builtIn(TerminalKeyboardAction.arrowDown),
+            TerminalKeyboardItem.builtIn(TerminalKeyboardAction.arrowRight),
+          ],
+        ),
+      ];
+
+      final layoutWithoutUpload = partitionTerminalKeyboardItems(
+        rows,
+        includeUpload: false,
+      );
+      expect(
+        layoutWithoutUpload.primary.map((item) => item.action).toList(),
+        [
+          TerminalKeyboardAction.escape,
+          TerminalKeyboardAction.tab,
+          TerminalKeyboardAction.control,
+        ],
+      );
+      expect(
+        layoutWithoutUpload.upper.map((item) => item.action).toList(),
+        [TerminalKeyboardAction.escape, TerminalKeyboardAction.tab],
+      );
+      expect(
+        layoutWithoutUpload.lower.map((item) => item.action).toList(),
+        [TerminalKeyboardAction.control, TerminalKeyboardAction.home],
+      );
+      expect(
+        layoutWithoutUpload.symbols.map((item) => item.displayLabel).toList(),
+        ['|', '~', '/'],
+      );
+      expect(
+        layoutWithoutUpload.collapsedArrows.map((item) => item.action).toList(),
+        [TerminalKeyboardAction.arrowUp, TerminalKeyboardAction.arrowDown],
+      );
+      expect(layoutWithoutUpload.arrows, hasLength(4));
+
+      final layoutWithUpload = partitionTerminalKeyboardItems(
+        rows,
+        includeUpload: true,
+      );
+      expect(
+        layoutWithUpload.primary.map((item) => item.action),
+        contains(TerminalKeyboardAction.upload),
+      );
+    });
+  });
+
+  group('controlKeyFor and built-in action mappings', () {
+    test('maps uppercase A-Z to VtKey and rejects invalid inputs', () {
+      expect(controlKeyFor('A'), VtKey.a);
+      expect(controlKeyFor('Z'), VtKey.z);
+      expect(controlKeyFor('a'), isNull);
+      expect(controlKeyFor('1'), isNull);
+      expect(controlKeyFor(null), isNull);
+    });
+
+    test('maps built-in key, control, and symbol actions cleanly', () {
+      expect(
+        terminalKeyForBuiltInAction(TerminalKeyboardAction.escape),
+        VtKey.escape,
+      );
+      expect(
+        controlKeyForBuiltInAction(TerminalKeyboardAction.controlC),
+        VtKey.c,
+      );
+      expect(textForBuiltInAction(TerminalKeyboardAction.pipe), '|');
+      expect(
+        terminalKeyForBuiltInAction(TerminalKeyboardAction.pipe),
+        isNull,
+      );
+    });
+  });
   });
 }
 

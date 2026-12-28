@@ -14,6 +14,28 @@ import 'package:vt/vt.dart';
 
 import '../../support/room_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
+
+Future<_RecordingTerminalSessionController> _pumpKeyBar(
+  WidgetTester tester,
+  List<TerminalKeyboardItem> items,
+) async {
+  final controller = _RecordingTerminalSessionController();
+  final focusNode = FocusNode();
+  addTearDown(focusNode.dispose);
+  addTearDown(controller.dispose);
+  await pumpTerminalApp(
+    tester,
+    TerminalKeyboardBar(
+      controller: controller,
+      focusNode: focusNode,
+      palette: AppPalette.catppuccin,
+      brightness: Brightness.dark,
+      rows: [TerminalKeyboardRow(items: items)],
+    ),
+  );
+  return controller;
+}
 
 void main() {
   group('TerminalSessionController', () {
@@ -104,32 +126,11 @@ void main() {
     });
 
     testWidgets('repeats held keyboard row navigation keys', (tester) async {
-      final controller = _RecordingTerminalSessionController();
-      final focusNode = FocusNode();
-      addTearDown(focusNode.dispose);
-      addTearDown(controller.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: TerminalKeyboardBar(
-              controller: controller,
-              focusNode: focusNode,
-              palette: AppPalette.catppuccin,
-              brightness: Brightness.dark,
-              rows: const [
-                TerminalKeyboardRow(
-                  items: [
+      final controller = await _pumpKeyBar(tester, const [
                     TerminalKeyboardItem.builtIn(
                       TerminalKeyboardAction.arrowDown,
                     ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
-      );
+                  ]);
 
       final key = find.descendant(
         of: find.byKey(keyboardBarArrowsKey),
@@ -137,7 +138,7 @@ void main() {
       );
       // The arrows sit in the drawer's pinned pad, revealed by the chevron.
       await tester.tap(find.byKey(keyboardBarToggleKey));
-      await tester.pumpAndSettle();
+      await pumpTransition(tester);
 
       final gesture = await tester.press(key);
 
@@ -166,22 +167,7 @@ void main() {
     testWidgets('does not send a keyboard row key while scrolling', (
       tester,
     ) async {
-      final controller = _RecordingTerminalSessionController();
-      final focusNode = FocusNode();
-      addTearDown(focusNode.dispose);
-      addTearDown(controller.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: TerminalKeyboardBar(
-              controller: controller,
-              focusNode: focusNode,
-              palette: AppPalette.catppuccin,
-              brightness: Brightness.dark,
-              rows: const [
-                TerminalKeyboardRow(
-                  items: [
+      final controller = await _pumpKeyBar(tester, const [
                     TerminalKeyboardItem.builtIn(
                       TerminalKeyboardAction.control,
                     ),
@@ -200,13 +186,7 @@ void main() {
                     TerminalKeyboardItem.builtIn(
                       TerminalKeyboardAction.arrowRight,
                     ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
-      );
+                  ]);
 
       final gesture = await tester.startGesture(
         tester.getCenter(find.text('^C')),
@@ -232,22 +212,7 @@ void main() {
     testWidgets('sizes keyboard keys to fit longer labels', (
       tester,
     ) async {
-      final controller = _RecordingTerminalSessionController();
-      final focusNode = FocusNode();
-      addTearDown(focusNode.dispose);
-      addTearDown(controller.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: TerminalKeyboardBar(
-              controller: controller,
-              focusNode: focusNode,
-              palette: AppPalette.catppuccin,
-              brightness: Brightness.dark,
-              rows: const [
-                TerminalKeyboardRow(
-                  items: [
+      await _pumpKeyBar(tester, const [
                     TerminalKeyboardItem.builtIn(
                       TerminalKeyboardAction.control,
                     ),
@@ -257,13 +222,7 @@ void main() {
                       label: 'Snapshot',
                       text: 'snapshot',
                     ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
-      );
+                  ]);
 
       final controlKey = find.ancestor(
         of: find.text('Ctrl'),
@@ -284,22 +243,7 @@ void main() {
     });
 
     testWidgets('sends custom keyboard row items', (tester) async {
-      final controller = _RecordingTerminalSessionController();
-      final focusNode = FocusNode();
-      addTearDown(focusNode.dispose);
-      addTearDown(controller.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: TerminalKeyboardBar(
-              controller: controller,
-              focusNode: focusNode,
-              palette: AppPalette.catppuccin,
-              brightness: Brightness.dark,
-              rows: const [
-                TerminalKeyboardRow(
-                  items: [
+      final controller = await _pumpKeyBar(tester, const [
                     TerminalKeyboardItem(
                       id: 'custom:text',
                       kind: TerminalKeyboardItemKind.customText,
@@ -313,13 +257,7 @@ void main() {
                       label: 'C-a',
                       controlKey: 'A',
                     ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
-      );
+                  ]);
 
       await tester.tap(find.text('gs'));
       await tester.tap(find.text('C-a'));
@@ -519,10 +457,7 @@ void main() {
       // same pattern terminal_upload_test.dart uses).
       await tester.runAsync(controller.connect);
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: ListenableBuilder(
+      await pumpTerminalApp(tester, ListenableBuilder(
               listenable: controller,
               builder: (context, _) => TerminalHeader(
                 session: controller,
@@ -530,10 +465,7 @@ void main() {
                 brightness: Brightness.dark,
                 onBack: () {},
               ),
-            ),
-          ),
-        ),
-      );
+            ));
       expect(find.text('Relay'), findsOneWidget);
 
       route.value = const TunnelRoute(
