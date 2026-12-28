@@ -462,7 +462,6 @@ void main() {
       final cleared = harness.coordinator.prepareTerminalSession(
         node,
         initialTabId: 't1',
-        expectBlocked: false,
       );
       expect(identical(cleared, session), isTrue);
       expect(cleared.isExpectedBlockedTab, isFalse);
@@ -531,6 +530,11 @@ void main() {
       expect(coordinator.terminalBackDestinationLabel(), 'Room');
       coordinator.handleTerminalClosed();
       expect(coordinator.selectedTab, 1);
+
+      coordinator.selectTab(2);
+      expect(coordinator.terminalBackDestinationLabel(), 'Web');
+      coordinator.handleTerminalClosed();
+      expect(coordinator.selectedTab, 2);
     });
   });
 }

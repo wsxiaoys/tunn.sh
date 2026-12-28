@@ -20,6 +20,7 @@ import 'package:tunn_app/features/room/domain/dial_probe.dart';
 import 'package:tunn_app/features/room/domain/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
 import 'package:tunn_app/features/room/domain/ping_probe.dart';
+import 'package:tunn_app/features/room/domain/pinned_nodes_repository.dart';
 import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/domain/room_management.dart';
@@ -81,6 +82,7 @@ AppDependencies buildTestAppDependencies({
   DebugLogStore? debugLogStore,
   AppResumeCoordinator? resumeCoordinator,
   InboxRepository? inboxRepository,
+  PinnedNodesRepository? pinnedNodesRepository,
   BrowserSocksProxy? socksProxy,
   SystemVpnService? systemVpn,
   NetworkConnectivity? networkConnectivity,
@@ -132,6 +134,7 @@ AppDependencies buildTestAppDependencies({
     debugLogStore: debugLogStore,
     resumeCoordinator: resumeCoordinator,
     inboxRepository: inboxRepository,
+    pinnedNodesRepository: pinnedNodesRepository,
     socksProxy: socksProxy,
     systemVpn: systemVpn,
     networkConnectivity: networkConnectivity,
@@ -178,6 +181,7 @@ Widget buildAppShell({
   DebugLogStore? debugLogStore,
   AppResumeCoordinator? resumeCoordinator,
   InboxRepository? inboxRepository,
+  PinnedNodesRepository? pinnedNodesRepository,
   BrowserSocksProxy? socksProxy,
   SystemVpnService? systemVpn,
   NetworkConnectivity? networkConnectivity,
@@ -216,6 +220,7 @@ Widget buildAppShell({
         debugLogStore: debugLogStore,
         resumeCoordinator: resumeCoordinator,
         inboxRepository: inboxRepository,
+        pinnedNodesRepository: pinnedNodesRepository,
         socksProxy: socksProxy,
         systemVpn: systemVpn,
         networkConnectivity: networkConnectivity,
@@ -260,6 +265,7 @@ Future<void> mountAppShell(
   DebugLogStore? debugLogStore,
   AppResumeCoordinator? resumeCoordinator,
   InboxRepository? inboxRepository,
+  PinnedNodesRepository? pinnedNodesRepository,
   BrowserSocksProxy? socksProxy,
   SystemVpnService? systemVpn,
   NetworkConnectivity? networkConnectivity,
@@ -300,6 +306,7 @@ Future<void> mountAppShell(
       debugLogStore: debugLogStore,
       resumeCoordinator: resumeCoordinator,
       inboxRepository: inboxRepository,
+      pinnedNodesRepository: pinnedNodesRepository,
       socksProxy: socksProxy,
       systemVpn: systemVpn,
       networkConnectivity: networkConnectivity,

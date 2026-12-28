@@ -1,10 +1,10 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/domain/inline_comment.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/browser/domain/browser_storage.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
-import 'package:tunn_app/core/domain/inline_comment.dart';
 
 /// One open tab in the room Browser: a web-view driver plus the address the
 /// user last submitted, with a live view of the driver's navigation state.
@@ -18,12 +18,11 @@ class BrowserTab extends ChangeNotifier {
     required this.driver,
     String initialUrl = '',
     String? bookmarkUrl,
-    bool commentModeEnabled = false,
+    this._commentModeEnabled = false,
     List<TerminalInlineComment> initialComments =
         const <TerminalInlineComment>[],
   }) : _address = initialUrl,
        _bookmarkUrl = _normalizeSlot(bookmarkUrl),
-       _commentModeEnabled = commentModeEnabled,
        _comments = List<TerminalInlineComment>.unmodifiable(initialComments) {
     driver.navigation.addListener(_onDriverChanged);
     driver.error.addListener(_onDriverChanged);

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,6 +14,7 @@ import 'package:tunn_app/features/push/presentation/live_activity_controller.dar
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/inbox.dart';
 import 'package:tunn_app/features/room/domain/inbox_repository.dart';
+import 'package:tunn_app/features/room/domain/pinned_nodes_repository.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/domain/room_watch_source.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
@@ -28,11 +31,13 @@ void main() {
   Widget buildShell({
     required RoomController controller,
     required InboxRepository inboxRepo,
+    PinnedNodesRepository? pinnedNodesRepository,
     RoomWatchSource? roomWatch,
     LiveActivityController? liveActivityController,
   }) => buildAppShell(
     roomController: controller,
     inboxRepository: inboxRepo,
+    pinnedNodesRepository: pinnedNodesRepository,
     roomWatch: roomWatch,
     liveActivityController: liveActivityController,
     clock: () => DateTime.utc(2026, 12, 5, 12),
@@ -962,5 +967,240 @@ void main() {
         expect(find.byKey(const ValueKey('inbox-filter-bar')), findsNothing);
       },
     );
+
+    testWidgets(
+      'reports Web back tooltip and returns to Web tab when opening terminal while on Tab 2 (Web)',
+      (tester) async {
+        final store = MemoryKvStore();
+        final inboxRepo = KvInboxRepository(store);
+        final client = FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                status: NodeStatus.online,
+                agents: [
+                  RoomAgent(
+                    tab: 'p-web',
+                    title: 'deploy-check',
+                    status: AgentStatus(state: AgentState.working),
+                    since: '2026-12-05T11:50:00Z',
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        final controller = RoomController(
+          InMemoryRoomRepository(paired: true),
+          client,
+        );
+        addTearDown(controller.dispose);
+
+        await tester.pumpWidget(
+          buildShell(controller: controller, inboxRepo: inboxRepo),
+        );
+        await settle(tester);
+
+        // Switch to Tab 2 (Web).
+        await tester.tap(find.byKey(const ValueKey('nav-tab-web')));
+        await settle(tester);
+        expect(
+          find.byKey(const ValueKey('room-web-address-input')),
+          findsOneWidget,
+        );
+
+        // Agent becomes blocked while on Web tab -> in-app alert banner appears.
+        controller.applyWatchedRoom(
+          const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                status: NodeStatus.online,
+                agents: [
+                  RoomAgent(
+                    tab: 'p-web',
+                    title: 'deploy-check',
+                    status: AgentStatus(
+                      state: AgentState.blocked,
+                      kind: AgentBlockedKind.permission,
+                    ),
+                    since: '2026-12-05T11:56:00Z',
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        await settle(tester);
+        expect(
+          find.byKey(const ValueKey('in-app-alert-card')),
+          findsOneWidget,
+        );
+
+        // Tap alert banner -> opens Terminal with 'Web' back tooltip.
+        await tester.tap(find.byKey(const ValueKey('in-app-alert-card')));
+        await settle(tester);
+        expect(find.byType(TerminalPage), findsOneWidget);
+        expect(find.byTooltip('Web'), findsOneWidget);
+
+        // Tap back -> returns naturally to Tab 2 (Web).
+        await tester.tap(find.byTooltip('Web'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(find.byType(TerminalPage), findsNothing);
+        expect(
+          find.byKey(const ValueKey('room-web-address-input')),
+          findsOneWidget,
+        );
+      },
+    );
   });
+
+  testWidgets(
+    'clears prior pinned nodes immediately on in-place room switch while new room pins are loading',
+    (tester) async {
+      final inboxRepo = KvInboxRepository(MemoryKvStore());
+      final roomBPins = Completer<Set<String>>();
+      final roomCPins = Completer<Set<String>>();
+      final pinnedRepo = _DelayedPinnedNodesRepository({
+        'room-a': Future<Set<String>>.value(const {'workstation-a'}),
+        'room-b': roomBPins.future,
+        'room-c': roomCPins.future,
+      });
+
+      final controllerA = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(
+          info: const RoomInfo(
+            room: 'room-a',
+            self: 'dev',
+            nodes: [
+              RoomNode(name: 'workstation-a', status: NodeStatus.online),
+              RoomNode(name: 'workstation-b', status: NodeStatus.online),
+            ],
+          ),
+        ),
+      );
+      addTearDown(controllerA.dispose);
+
+      await tester.pumpWidget(
+        buildShell(
+          controller: controllerA,
+          inboxRepo: inboxRepo,
+          pinnedNodesRepository: pinnedRepo,
+        ),
+      );
+      await settle(tester);
+
+      // Switch to Room tab: room-a's pinned node is rendered as pinned.
+      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+      await settle(tester);
+      expect(
+        find.byKey(const ValueKey('room-node-pin:workstation-a')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('room-node-pin:workstation-b')),
+        findsNothing,
+      );
+
+      // 1. In-place room switch via RoomController update while room-b pins are still pending.
+      controllerA.applyWatchedRoom(
+        const RoomInfo(
+          room: 'room-b',
+          self: 'dev',
+          nodes: [
+            RoomNode(name: 'workstation-a', status: NodeStatus.online),
+            RoomNode(name: 'workstation-b', status: NodeStatus.online),
+          ],
+        ),
+      );
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(
+        find.byKey(const ValueKey('room-node-pin:workstation-a')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('room-node-pin:workstation-b')),
+        findsNothing,
+      );
+
+      // Once room-b pins resolve, workstation-b appears pinned.
+      roomBPins.complete(const {'workstation-b'});
+      await settle(tester);
+      expect(
+        find.byKey(const ValueKey('room-node-pin:workstation-a')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('room-node-pin:workstation-b')),
+        findsOneWidget,
+      );
+
+      // 2. In-place room switch via didUpdateWidget with a new RoomController while room-c pins load.
+      final controllerC = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(
+          info: const RoomInfo(
+            room: 'room-c',
+            self: 'dev',
+            nodes: [
+              RoomNode(name: 'workstation-b', status: NodeStatus.online),
+              RoomNode(name: 'workstation-c', status: NodeStatus.online),
+            ],
+          ),
+        ),
+      );
+      addTearDown(controllerC.dispose);
+      await controllerC.init();
+
+      await tester.pumpWidget(
+        buildShell(
+          controller: controllerC,
+          inboxRepo: inboxRepo,
+          pinnedNodesRepository: pinnedRepo,
+        ),
+      );
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(
+        find.byKey(const ValueKey('room-node-pin:workstation-b')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('room-node-pin:workstation-c')),
+        findsNothing,
+      );
+
+      roomCPins.complete(const {'workstation-c'});
+      await settle(tester);
+      expect(
+        find.byKey(const ValueKey('room-node-pin:workstation-b')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('room-node-pin:workstation-c')),
+        findsOneWidget,
+      );
+    },
+  );
+}
+
+class _DelayedPinnedNodesRepository implements PinnedNodesRepository {
+  _DelayedPinnedNodesRepository(this._loads);
+
+  final Map<String, Future<Set<String>>> _loads;
+
+  @override
+  Future<Set<String>> load(String roomId) =>
+      _loads[roomId] ?? Future<Set<String>>.value(const <String>{});
+
+  @override
+  Future<void> save(String roomId, Set<String> nodeNames) async {}
 }
