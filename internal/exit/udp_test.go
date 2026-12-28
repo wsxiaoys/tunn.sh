@@ -543,8 +543,9 @@ func TestDatagramSenderAdaptiveMTU(t *testing.T) {
 		payload := bytes.Repeat([]byte("Y"), 1000)
 
 		var tooLarge *quic.DatagramTooLargeError
-		if err := sender.Send(1, nextID, target, payload); !errors.As(err, &tooLarge) {
-			t.Fatalf("Send(failAll) = %v, want *quic.DatagramTooLargeError", err)
+		err := sender.Send(1, nextID, target, payload)
+		if !errors.As(err, &tooLarge) || !errors.Is(err, ErrDatagramTooLarge) {
+			t.Fatalf("Send(failAll) = %v, want ErrDatagramTooLarge wrapping *quic.DatagramTooLargeError", err)
 		}
 		// Initial attempt + at most 1 adaptation retry = 2 SendDatagram calls.
 		if mc.calls != 2 {

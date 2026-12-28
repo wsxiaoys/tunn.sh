@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"sync"
 	"time"
+
+	"github.com/quic-go/quic-go"
 )
 
 // DialTCP opens an outbound TCP stream through the currently selected exit node.
@@ -49,19 +52,18 @@ func (c *Client) dialTCP(ctx context.Context, host string, port uint16, eager bo
 		}
 		if err == nil {
 			if ec, ok := conn.(*eagerStreamNetConn); ok {
-				ec.setOnStatusError(func(stErr error, userDLSet bool) {
-					if isSessionFatalError(stErr) {
-						c.evictActiveSession(myGen, ms, stErr)
-						return
-					}
-					if userDLSet {
-						return
-					}
-					var ne net.Error
-					if errors.Is(stErr, context.DeadlineExceeded) || (errors.As(stErr, &ne) && ne.Timeout()) {
+				ec.setOnStatusError(func(stErr error, userDLSet bool, connAlive bool) {
+					if isDeadlineError(stErr) {
+						if userDLSet {
+							return
+						}
 						if shouldEvictOnDeadline(ctxWasExpired, started, c.now(), statsBefore, hasStats, ms.sess) {
 							c.evictActiveSession(myGen, ms, stErr)
 						}
+						return
+					}
+					if isSessionFatalErrorForConn(stErr, connAlive) {
+						c.evictActiveSession(myGen, ms, stErr)
 					}
 				})
 			}
@@ -73,13 +75,16 @@ func (c *Client) dialTCP(ctx context.Context, host string, port uint16, eager bo
 			}, nil
 		}
 
-		evict := isSessionFatalError(err)
-		if !evict && errors.Is(err, context.DeadlineExceeded) {
+		deadlineErr := isDeadlineError(err)
+		evict := false
+		if deadlineErr {
 			evict = shouldEvictOnDeadline(ctxWasExpired, started, c.now(), statsBefore, hasStats, ms.sess)
+		} else {
+			evict = isSessionFatalErrorForConn(err, sessionConnAlive(ms.sess))
 		}
 		if evict {
 			c.evictSession(myGen, ms, err)
-			if reused && !retried && ctx.Err() == nil {
+			if reused && !retried && !deadlineErr && ctx.Err() == nil {
 				retried = true
 				continue
 			}
@@ -349,15 +354,49 @@ func (c *Client) evictSession(gen uint64, ms *managedSession, err error) {
 	}
 }
 
-// isSessionFatalError reports whether an error from ExitSession.DialTCP
-// indicates a broken underlying transport (which should evict the cached
-// session) rather than an application/protocol-level rejection or caller
-// context cancellation/deadline.
+func sessionConnAlive(sess ExitSession) bool {
+	if cp, ok := sess.(sessionClosedProvider); ok {
+		if ch := cp.Closed(); ch != nil {
+			select {
+			case <-ch:
+				return false
+			default:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isDeadlineError reports whether err is a caller/stream deadline timeout
+// (context.DeadlineExceeded, os.ErrDeadlineExceeded, or a non-closed
+// net.Error timeout such as quic-go's stream deadlineError) rather than a
+// QUIC connection-level idle/handshake timeout that closed the transport.
+func isDeadlineError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var idleErr *quic.IdleTimeoutError
+	var hsErr *quic.HandshakeTimeoutError
+	if errors.As(err, &idleErr) || errors.As(err, &hsErr) || errors.Is(err, net.ErrClosed) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// isSessionFatalError reports whether an error from ExitSession.DialTCP or
+// OpenUDPSession indicates a broken underlying transport (which should evict
+// the cached session) rather than an application/protocol-level rejection,
+// caller context cancellation, or stream/caller deadline timeout.
 func isSessionFatalError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) || isDeadlineError(err) {
 		return false
 	}
 	if errors.Is(err, ErrAddrNotAllowed) ||
@@ -368,6 +407,22 @@ func isSessionFatalError(err error) bool {
 		errors.Is(err, ErrDatagramsUnsupported) ||
 		errors.Is(err, ErrDatagramTooLarge) {
 		return false
+	}
+	return true
+}
+
+// isSessionFatalErrorForConn refines isSessionFatalError with live QUIC
+// connection state so a local CancelRead or single-stream reset
+// (*quic.StreamError) does not evict a healthy underlying QUIC session.
+func isSessionFatalErrorForConn(err error, connAlive bool) bool {
+	if !isSessionFatalError(err) {
+		return false
+	}
+	if connAlive {
+		var se *quic.StreamError
+		if errors.As(err, &se) {
+			return false
+		}
 	}
 	return true
 }

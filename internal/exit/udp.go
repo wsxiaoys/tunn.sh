@@ -462,7 +462,7 @@ func (s *datagramSender) Send(sessionID uint16, nextPacketID func() uint16, targ
 		newMax := int(tooLarge.MaxDatagramPayloadSize)
 		if newMax >= curMax {
 			// Reported max did not shrink below attempted size; do not loop.
-			return tooLarge
+			return fmt.Errorf("%w: %w", ErrDatagramTooLarge, tooLarge)
 		}
 
 		now := s.now()
@@ -493,7 +493,7 @@ func (s *datagramSender) Send(sessionID uint16, nextPacketID func() uint16, targ
 		s.mu.Unlock()
 
 		if attempt == 1 {
-			return tooLarge
+			return fmt.Errorf("%w: %w", ErrDatagramTooLarge, tooLarge)
 		}
 		// If an earlier fragment was already transmitted before MTU shrank,
 		// use a fresh PacketID so the receiver never mixes mismatched FragTotal.

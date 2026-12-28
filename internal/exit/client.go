@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -212,6 +213,14 @@ func (s *Session) Conn() *quic.Conn {
 	return s.conn
 }
 
+// Closed returns a channel that is closed when the underlying QUIC connection closes.
+func (s *Session) Closed() <-chan struct{} {
+	if s == nil || s.conn == nil {
+		return nil
+	}
+	return s.conn.Context().Done()
+}
+
 // Stats returns live QUIC connection statistics for the underlying QUIC conn.
 func (s *Session) Stats() (SessionStats, bool) {
 	if s == nil || s.conn == nil {
@@ -367,43 +376,67 @@ func (c *streamNetConn) Close() error {
 type eagerStreamNetConn struct {
 	streamNetConn
 	statusDeadline time.Time
-	onStatusErr    func(err error, userDeadlineSet bool)
+	onStatusErr    func(err error, userDeadlineSet bool, connAlive bool)
 
+	closed     atomic.Bool
 	statusOnce sync.Once
 	statusErr  error
 
 	dlMu             sync.Mutex
+	statusDone       bool
 	userReadDeadline time.Time
 }
 
-func (c *eagerStreamNetConn) setOnStatusError(fn func(err error, userDeadlineSet bool)) {
+func (c *eagerStreamNetConn) setOnStatusError(fn func(err error, userDeadlineSet bool, connAlive bool)) {
 	c.onStatusErr = fn
+}
+
+func (c *eagerStreamNetConn) Close() error {
+	c.closed.Store(true)
+	return c.streamNetConn.Close()
+}
+
+func (c *eagerStreamNetConn) effectiveStatusDeadlineLocked() (time.Time, bool) {
+	eff := c.userReadDeadline
+	if !c.statusDeadline.IsZero() && (eff.IsZero() || c.statusDeadline.Before(eff)) {
+		return c.statusDeadline, true
+	}
+	return eff, false
 }
 
 func (c *eagerStreamNetConn) SetReadDeadline(t time.Time) error {
 	c.dlMu.Lock()
 	c.userReadDeadline = t
+	dl := t
+	if !c.statusDone {
+		dl, _ = c.effectiveStatusDeadlineLocked()
+	}
+	err := c.Stream.SetReadDeadline(dl)
 	c.dlMu.Unlock()
-	return c.Stream.SetReadDeadline(t)
+	return err
 }
 
 func (c *eagerStreamNetConn) SetDeadline(t time.Time) error {
 	c.dlMu.Lock()
 	c.userReadDeadline = t
+	rdl := t
+	if !c.statusDone {
+		rdl, _ = c.effectiveStatusDeadlineLocked()
+	}
+	rerr := c.Stream.SetReadDeadline(rdl)
+	werr := c.Stream.SetWriteDeadline(t)
 	c.dlMu.Unlock()
-	return c.Stream.SetDeadline(t)
+	if rerr != nil {
+		return rerr
+	}
+	return werr
 }
 
 func (c *eagerStreamNetConn) Read(p []byte) (int, error) {
 	c.statusOnce.Do(func() {
 		c.dlMu.Lock()
-		effDL := c.userReadDeadline
-		restoreDL := false
-		if !c.statusDeadline.IsZero() && (effDL.IsZero() || c.statusDeadline.Before(effDL)) {
-			effDL = c.statusDeadline
-			restoreDL = true
-		}
-		if restoreDL {
+		effDL, useStatusDL := c.effectiveStatusDeadlineLocked()
+		if useStatusDL {
 			_ = c.Stream.SetReadDeadline(effDL)
 		}
 		c.dlMu.Unlock()
@@ -412,8 +445,10 @@ func (c *eagerStreamNetConn) Read(p []byte) (int, error) {
 		_, err := io.ReadFull(c.Stream, status[:])
 
 		c.dlMu.Lock()
-		userDLSet := !c.userReadDeadline.IsZero()
-		if restoreDL {
+		c.statusDone = true
+		_, usedStatusDL := c.effectiveStatusDeadlineLocked()
+		userDLSet := !c.userReadDeadline.IsZero() && !usedStatusDL
+		if useStatusDL || usedStatusDL {
 			_ = c.Stream.SetReadDeadline(c.userReadDeadline)
 		}
 		c.dlMu.Unlock()
@@ -421,8 +456,9 @@ func (c *eagerStreamNetConn) Read(p []byte) (int, error) {
 			c.statusErr = err
 			c.Stream.CancelRead(0)
 			_ = c.Stream.Close()
-			if c.onStatusErr != nil {
-				c.onStatusErr(err, userDLSet)
+			if !c.closed.Load() && c.onStatusErr != nil {
+				connAlive := c.conn != nil && c.conn.Context().Err() == nil
+				c.onStatusErr(err, userDLSet, connAlive)
 			}
 			return
 		}
