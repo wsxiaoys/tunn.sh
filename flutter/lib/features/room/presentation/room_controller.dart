@@ -278,7 +278,13 @@ class RoomController extends ChangeNotifier {
     final outgoingRelay = _relay;
     final onUnpair = _onUnpair;
     if (onUnpair != null) {
-      unawaited(onUnpair(outgoingIdentity, outgoingRelay));
+      try {
+        await onUnpair(outgoingIdentity, outgoingRelay);
+      } catch (_) {
+        // Best-effort: never block regenerating the local identity on an
+        // unpair/push-unregister error, while ensuring any outgoing hardware
+        // key stays alive until unpair signing finishes.
+      }
     }
     _identity = await _repository.createIdentity();
     await _repository.savePaired(false);
@@ -519,21 +525,54 @@ class RoomController extends ChangeNotifier {
     }
   }
 
+  static const int _maxDeviceNameLength = 32;
+
+  static String _sanitizeUpgradeBaseName(String raw) {
+    final normalized = raw
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+        .replaceAll(RegExp(r'^-+|-+$'), '');
+    return normalized.isEmpty ? 'device' : normalized;
+  }
+
+  static String _buildSuffixedDeviceName(String baseName, String suffix) {
+    final maxPrefix = _maxDeviceNameLength - suffix.length;
+    if (maxPrefix <= 0) {
+      final trimmed = suffix.replaceAll(RegExp(r'^-+|-+$'), '');
+      return trimmed.length <= _maxDeviceNameLength
+          ? trimmed
+          : trimmed.substring(0, _maxDeviceNameLength);
+    }
+    var prefix = baseName.length > maxPrefix
+        ? baseName.substring(0, maxPrefix)
+        : baseName;
+    prefix = prefix.replaceAll(RegExp(r'-+$'), '');
+    if (prefix.isEmpty) {
+      prefix = 'device'.length <= maxPrefix
+          ? 'device'
+          : 'device'.substring(0, maxPrefix);
+    }
+    return '$prefix$suffix';
+  }
+
   static String _nextUpgradeDeviceName(
     String baseName,
     Set<String> existingLowerNames,
   ) {
-    final first = '$baseName-hw';
+    final sanitized = _sanitizeUpgradeBaseName(baseName);
+    final first = _buildSuffixedDeviceName(sanitized, '-hw');
     if (!existingLowerNames.contains(first.toLowerCase())) {
       return first;
     }
     for (var i = 2; i < 1000; i++) {
-      final candidate = '$baseName-hw-$i';
+      final candidate = _buildSuffixedDeviceName(sanitized, '-hw-$i');
       if (!existingLowerNames.contains(candidate.toLowerCase())) {
         return candidate;
       }
     }
-    return '$baseName-hw-${DateTime.now().millisecondsSinceEpoch}';
+    final stamp = DateTime.now().millisecondsSinceEpoch.toRadixString(36);
+    return _buildSuffixedDeviceName(sanitized, '-hw-$stamp');
   }
 
   /// Disconnects from the current room and returns to onboarding, keeping the

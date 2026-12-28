@@ -98,7 +98,6 @@ void main() {
             InMemoryRoomRepository(identity: identity, paired: true),
             FakeRoomClient(info: room),
             hardwareKeyService: FakeHardwareKeyService(
-              supported: true,
               backing: entry.backing,
             ),
           );
@@ -199,10 +198,7 @@ void main() {
           fingerprintSha256: testEd25519FingerprintSha256,
         );
         final repo = InMemoryRoomRepository(identity: swIdentity, paired: true);
-        final hw = FakeHardwareKeyService(
-          supported: true,
-          backing: 'secure_enclave',
-        );
+        final hw = FakeHardwareKeyService();
         final roomController = RoomController(
           repo,
           _DynamicRoomClient(
@@ -215,7 +211,6 @@ void main() {
         await roomController.init();
         final mgmt = RoomManagementController(
           service: MockRoomManagementService(
-            roomId: 'calm-otter-42',
             initialNodes: roomController.room!.nodes,
             initialDevices: roomController.room!.devices,
           ),
@@ -264,7 +259,7 @@ void main() {
           fingerprintSha256: testEd25519FingerprintSha256,
         );
         final repo = InMemoryRoomRepository(identity: swIdentity, paired: true);
-        final hw = FakeHardwareKeyService(supported: true);
+        final hw = FakeHardwareKeyService();
         final roomController = RoomController(
           repo,
           _DynamicRoomClient((relay, identity) async {
@@ -279,7 +274,6 @@ void main() {
         await roomController.init();
         final mgmt = RoomManagementController(
           service: MockRoomManagementService(
-            roomId: 'calm-otter-42',
             initialNodes: roomController.room!.nodes,
             initialDevices: roomController.room!.devices,
           ),

@@ -3,6 +3,7 @@ part of 'exit_network_coordinator.dart';
 typedef _SocksProxyTarget = ({
   String relayAddress,
   String identityKey,
+  String keySpec,
   String relayHostKey,
 });
 
@@ -20,8 +21,65 @@ extension ExitNetworkSocksLifecycle on ExitNetworkCoordinator {
     return (
       relayAddress: _formatRelayAddress(room.relay),
       identityKey: room.identity?.publicKeyOpenSsh ?? '',
+      keySpec: room.identity?.libtunnKeySpec ?? '',
       relayHostKey: _effectiveRelayHostKey,
     );
+  }
+
+  bool get _needsVpnTargetRestart {
+    if (_systemVpn == null || !_intent.vpnEnabled || !_observed.isVpnRunning) {
+      return false;
+    }
+    final started = _startedVpnTarget;
+    final current = _currentRoomTarget();
+    if (started == null || current == null || current.identityKey.isEmpty) {
+      return false;
+    }
+    return started != current;
+  }
+
+  void _baselineStartedVpnTargetIfNeeded() {
+    if (_systemVpn == null ||
+        !_observed.isVpnRunning ||
+        _reconciling ||
+        _startedVpnTarget != null) {
+      return;
+    }
+    final target = _currentRoomTarget();
+    if (target != null && target.identityKey.isNotEmpty) {
+      _startedVpnTarget = target;
+    }
+  }
+
+  void _syncSystemVpnTarget() {
+    if (_systemVpn == null ||
+        (!_observed.isVpnRunning && !_intent.vpnEnabled)) {
+      return;
+    }
+    final target = _currentRoomTarget();
+    if (target == null || target.identityKey.isEmpty) {
+      return;
+    }
+    final previous = _startedVpnTarget;
+    if (previous == null) {
+      if (_observed.isVpnRunning && !_reconciling) {
+        _startedVpnTarget = target;
+      }
+      return;
+    }
+    if (previous == target) {
+      return;
+    }
+    if (previous.relayAddress != target.relayAddress &&
+        _intent.exitNode != null) {
+      _cancelIdleHold();
+      proxyState.updateState(
+        intent: _intent.copyWith(exitNode: null, selectedExitHostKey: null),
+      );
+    }
+    if (_intent.vpnEnabled && _observed.isVpnRunning) {
+      unawaited(_scheduleReconcile());
+    }
   }
 
   /// Updates the room controller, SOCKS5 proxy, or relay host-key override
@@ -282,11 +340,15 @@ extension ExitNetworkSocksLifecycle on ExitNetworkCoordinator {
       return;
     }
 
+    _baselineStartedVpnTargetIfNeeded();
+
     final room = roomController.room;
     if (room != null) {
       libraryState.updateNodes(room.nodes);
       onNodesUpdated(room.nodes);
     }
+
+    _syncSystemVpnTarget();
 
     final proxy = _socksProxy;
     if (proxy == null || !proxy.isRunning) {
@@ -375,7 +437,8 @@ extension ExitNetworkSocksLifecycle on ExitNetworkCoordinator {
     final relayOrIdentityChanged =
         previousTarget != null &&
         (previousTarget.relayAddress != nextTarget.relayAddress ||
-            previousTarget.identityKey != nextTarget.identityKey);
+            previousTarget.identityKey != nextTarget.identityKey ||
+            previousTarget.keySpec != nextTarget.keySpec);
     if (relayOrIdentityChanged) {
       clearExitSelection();
       return;
