@@ -2,8 +2,11 @@ package mesh
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1505,4 +1508,215 @@ func TestLocalDirectoryRegistration(t *testing.T) {
 	if reg, ok := d.registration("r", "k"); ok || reg != "" {
 		t.Fatalf("after remove = (%q, %v), want (\"\", false)", reg, ok)
 	}
+}
+
+func newSignerAndKey(t *testing.T) (gossh.Signer, string) {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := gossh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signer, store.KeyString(signer.PublicKey())
+}
+
+func newECDSASignerAndKey(t *testing.T) (gossh.Signer, string) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := gossh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signer, store.KeyString(signer.PublicKey())
+}
+
+func signRotateKey(t *testing.T, signer gossh.Signer, roomID, oldKey, newKey, challenge string) string {
+	t.Helper()
+	tr := proto.RotateKeyTranscript(roomID, oldKey, newKey, challenge)
+	sig, err := signer.Sign(rand.Reader, tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.StdEncoding.EncodeToString(gossh.Marshal(sig))
+}
+
+func recvUntilType(t *testing.T, ctrl *proto.Conn, wantType string) proto.Msg {
+	t.Helper()
+	for range 8 {
+		m, err := ctrl.Recv()
+		if err != nil {
+			t.Fatalf("ctrl.Recv waiting for %s: %v", wantType, err)
+		}
+		if m.Type == wantType {
+			return m
+		}
+	}
+	t.Fatalf("did not receive %s", wantType)
+	return proto.Msg{}
+}
+
+func TestRotateKeyProtocol(t *testing.T) {
+	t.Parallel()
+
+	t.Run("success_node_only_and_peer_key_refresh", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t)
+		// Peer gpu is online so we can observe TypeKeys refresh on rotation.
+		gpu := connectNode(t, f.m, f.gpu)
+		mac := connectNode(t, f.m, f.mac)
+		if mac.w.RotateChallenge == "" {
+			t.Fatal("TypeWelcome missing RotateChallenge")
+		}
+		if mac.w.NodeKey != f.mac {
+			t.Fatalf("TypeWelcome NodeKey = %q, want %q", mac.w.NodeKey, f.mac)
+		}
+
+		// Verify legacy node with HostKey != Key connects cleanly.
+		newSigner, newKey := newSignerAndKey(t)
+		if _, err := f.m.Store.SetNodeHostKey(f.room, f.mac, newKey); err != nil {
+			t.Fatal(err)
+		}
+
+		sig := signRotateKey(t, newSigner, f.room, mac.w.NodeKey, newKey, mac.w.RotateChallenge)
+		if err := mac.ctrl.Send(proto.Msg{
+			Type:      proto.TypeRotateKey,
+			NewKey:    newKey,
+			Challenge: mac.w.RotateChallenge,
+			Sig:       sig,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ack := recvUntilType(t, mac.ctrl, proto.TypeRotateKeyAck)
+		if !ack.OK || ack.Error != "" || ack.IsDevice || ack.Restricted || ack.NodeName != "mac" {
+			t.Fatalf("RotateKeyAck = %+v, want OK=true IsDevice=false Restricted=false NodeName=mac", ack)
+		}
+
+		// Peer gpu immediately receives updated TypeKeys containing newKey and NOT old f.mac.
+		keysMsg := recvUntilType(t, gpu.ctrl, proto.TypeKeys)
+		if !sameKeys(keysMsg.AuthorizedKeys, f.admin, newKey, f.cpu) {
+			t.Fatalf("peer gpu AuthorizedKeys = %v, want [admin, newKey, cpu]", keysMsg.AuthorizedKeys)
+		}
+
+		// Replaying the same challenge on the same connection is rejected.
+		if err := mac.ctrl.Send(proto.Msg{
+			Type:      proto.TypeRotateKey,
+			NewKey:    newKey,
+			Challenge: mac.w.RotateChallenge,
+			Sig:       sig,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		replayAck := recvUntilType(t, mac.ctrl, proto.TypeRotateKeyAck)
+		if replayAck.OK || replayAck.Error == "" {
+			t.Fatalf("replayed RotateKeyAck = %+v, want OK=false with error", replayAck)
+		}
+
+		// Reconnecting with newKey succeeds cleanly (and legacy oldKey is rejected).
+		_ = mac.sess.Close()
+		<-mac.done
+		macNew := connectNode(t, f.m, newKey)
+		if macNew.w.Type != proto.TypeWelcome || macNew.w.Name != "mac" || macNew.w.NodeKey != newKey {
+			t.Fatalf("reconnect with newKey welcome = %+v, want NodeKey=%q", macNew.w, newKey)
+		}
+		if macNew.w.RotateChallenge == "" || macNew.w.RotateChallenge == mac.w.RotateChallenge {
+			t.Fatalf("expected fresh per-connection RotateChallenge, got %q", macNew.w.RotateChallenge)
+		}
+	})
+
+	t.Run("dual_device_restricted_and_ecdsa_algorithm_agnostic", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t)
+		// Enroll admin (Device) also as a Restricted node.
+		if _, err := f.m.EnrollNode(f.room, f.admin, store.EnrollNodeOptions{Name: "macbook", Restricted: true}); err != nil {
+			t.Fatal(err)
+		}
+		gpu := connectNode(t, f.m, f.gpu)
+		devNode := connectNode(t, f.m, f.admin)
+		if devNode.w.NodeKey != f.admin {
+			t.Fatalf("dual TypeWelcome NodeKey = %q, want %q", devNode.w.NodeKey, f.admin)
+		}
+
+		// Rotate to an ECDSA key (non-Ed25519) to verify algorithm-agnostic verification.
+		ecSigner, ecKey := newECDSASignerAndKey(t)
+		sig := signRotateKey(t, ecSigner, f.room, f.admin, ecKey, devNode.w.RotateChallenge)
+		if err := devNode.ctrl.Send(proto.Msg{
+			Type:      proto.TypeRotateKey,
+			NewKey:    ecKey,
+			Challenge: devNode.w.RotateChallenge,
+			Sig:       sig,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ack := recvUntilType(t, devNode.ctrl, proto.TypeRotateKeyAck)
+		if !ack.OK || !ack.IsDevice || !ack.Restricted || ack.NodeName != "macbook" {
+			t.Fatalf("dual RotateKeyAck = %+v, want OK=true IsDevice=true Restricted=true NodeName=macbook", ack)
+		}
+
+		// Peer gpu still authorizes f.admin (it remains a Device) and does NOT add restricted ecKey.
+		keysMsg := recvUntilType(t, gpu.ctrl, proto.TypeKeys)
+		if !sameKeys(keysMsg.AuthorizedKeys, f.admin, f.mac, f.cpu) {
+			t.Fatalf("peer gpu AuthorizedKeys = %v, want [admin, mac, cpu]", keysMsg.AuthorizedKeys)
+		}
+	})
+
+	t.Run("rejects_bad_sig_wrong_challenge_cross_session_replay_and_taken_key", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t)
+		mac := connectNode(t, f.m, f.mac)
+		chal1 := mac.w.RotateChallenge
+
+		newSigner, newKey := newSignerAndKey(t)
+		wrongSigner, _ := newSignerAndKey(t)
+
+		// 1. Wrong challenge.
+		badChalSig := signRotateKey(t, newSigner, f.room, f.mac, newKey, "wrong-challenge")
+		_ = mac.ctrl.Send(proto.Msg{Type: proto.TypeRotateKey, NewKey: newKey, Challenge: "wrong-challenge", Sig: badChalSig})
+		ack := recvUntilType(t, mac.ctrl, proto.TypeRotateKeyAck)
+		if ack.OK || !strings.Contains(ack.Error, "challenge") {
+			t.Fatalf("wrong challenge ack = %+v", ack)
+		}
+
+		// 2. Invalid signature (signed by wrong private key).
+		badSig := signRotateKey(t, wrongSigner, f.room, f.mac, newKey, chal1)
+		_ = mac.ctrl.Send(proto.Msg{Type: proto.TypeRotateKey, NewKey: newKey, Challenge: chal1, Sig: badSig})
+		ack = recvUntilType(t, mac.ctrl, proto.TypeRotateKeyAck)
+		if ack.OK || !strings.Contains(ack.Error, "signature") {
+			t.Fatalf("wrong sig ack = %+v", ack)
+		}
+
+		// 3. Taken key (f.gpu is already a node in the room) — returns clean error without closing session.
+		gpuSigner, gpuKey := newSignerAndKey(t)
+		if _, err := f.m.AddNode(f.room, gpuKey, "taken-peer"); err != nil {
+			t.Fatal(err)
+		}
+		takenSig := signRotateKey(t, gpuSigner, f.room, f.mac, gpuKey, chal1)
+		_ = mac.ctrl.Send(proto.Msg{Type: proto.TypeRotateKey, NewKey: gpuKey, Challenge: chal1, Sig: takenSig})
+		ack = recvUntilType(t, mac.ctrl, proto.TypeRotateKeyAck)
+		if ack.OK || !strings.Contains(ack.Error, store.ErrKeyTaken.Error()) {
+			t.Fatalf("taken key ack = %+v, want ErrKeyTaken", ack)
+		}
+
+		// Session must still be alive after rejected attempts; disconnect and reconnect to test cross-session replay.
+		validSigForSession1 := signRotateKey(t, newSigner, f.room, f.mac, newKey, chal1)
+		_ = mac.sess.Close()
+		<-mac.done
+
+		// 4. Cross-session replay: session 1's challenge+sig fails on session 2.
+		mac2 := connectNode(t, f.m, f.mac)
+		_ = mac2.ctrl.Send(proto.Msg{Type: proto.TypeRotateKey, NewKey: newKey, Challenge: chal1, Sig: validSigForSession1})
+		ack = recvUntilType(t, mac2.ctrl, proto.TypeRotateKeyAck)
+		if ack.OK || !strings.Contains(ack.Error, "challenge") {
+			t.Fatalf("cross-session replay ack = %+v", ack)
+		}
+		// Key was never rotated.
+		if lr, ok, err := f.m.Store.Lookup(f.mac); err != nil || !ok || !lr.IsNode() {
+			t.Fatalf("original key unexpectedly mutated: (%+v, %v, %v)", lr, ok, err)
+		}
+	})
 }

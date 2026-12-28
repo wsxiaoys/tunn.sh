@@ -271,20 +271,38 @@ func bootstrapScript(pub Public, clients *clientSet, dlBaseURL string, opts conn
 	if !ok {
 		return noClientScript
 	}
-	// The bootstrapper execs the foreground verb: `_daemon` when the caller asked
-	// for --foreground (debug/CI), `connect` otherwise (onboard + install).
+	// The bootstrapper execs `connect` when local enrollment is deferred
+	// (--enroll-ticket or --code) or in normal install mode, and `_daemon`
+	// when an already-enrolled node asked for --foreground (debug/CI).
+	deferredEnroll := opts.enrollTicket != "" || opts.code != ""
 	verb := "connect"
-	if opts.foreground {
+	if opts.foreground && !deferredEnroll {
 		verb = "_daemon"
 	}
-	shell := ""
+	var extra strings.Builder
+	if opts.foreground && deferredEnroll {
+		extra.WriteString(" --foreground")
+	}
+	if opts.enrollTicket != "" {
+		extra.WriteString(" --enroll-ticket ")
+		extra.WriteString(shq(opts.enrollTicket))
+	}
+	if opts.code != "" {
+		extra.WriteString(" --code ")
+		extra.WriteString(shq(formatConnectCode(opts.code)))
+	}
+	if deferredEnroll && opts.name != "" {
+		extra.WriteString(" --name ")
+		extra.WriteString(shq(opts.name))
+	}
 	if opts.shell != "" {
-		shell = " --shell " + shq(opts.shell)
+		extra.WriteString(" --shell ")
+		extra.WriteString(shq(opts.shell))
 	}
 	return `#!/bin/sh
 # tunn.sh bootstrapper — pipe me to sh:  ` + pub.SSH() + ` connect | sh
 set -eu
-` + fetch + `TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache exec "$bin" ` + verb + ` --relay ` + shq(pub.Jump()) + shell + "\n"
+` + fetch + `TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache exec "$bin" ` + verb + ` --relay ` + shq(pub.Jump()) + extra.String() + "\n"
 }
 
 // deniedScript tells an unauthorized machine how to get authorized.

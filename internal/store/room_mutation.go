@@ -1,10 +1,13 @@
 package store
 
 import (
+	"fmt"
 	"slices"
 	"sort"
 	"strings"
 	"time"
+
+	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/naming"
 )
@@ -201,6 +204,7 @@ type addNodeInput struct {
 	key           string
 	keyComment    string
 	name          string // "" derives the name (or reuses existing device name)
+	hostKey       string // optional SSH host key stored at enrollment time when Node.HostKey == ""
 	restricted    bool
 	upstream      string
 	suffixOnClash bool
@@ -235,6 +239,7 @@ func prepareEnrollNode(keyLine string, opts EnrollNodeOptions) (addNodeInput, er
 	if err != nil {
 		return addNodeInput{}, err
 	}
+	in.hostKey = strings.TrimSpace(opts.HostKey)
 	in.restricted = opts.Restricted
 	in.upstream = opts.Upstream
 	in.suffixOnClash = opts.SuffixOnClash
@@ -276,7 +281,7 @@ func (r *Room) addNode(in addNodeInput, keyOwner string, now time.Time) (Node, r
 		upstream = upstream + "/" + upstreamName
 	}
 
-	n := Node{Name: name, Key: in.key, Restricted: in.restricted, Upstream: upstream, Added: now}
+	n := Node{Name: name, Key: in.key, HostKey: in.hostKey, Restricted: in.restricted, Upstream: upstream, Added: now}
 	r.Nodes = append(r.Nodes, n)
 	sortNodes(r.Nodes)
 
@@ -288,13 +293,20 @@ func (r *Room) addNode(in addNodeInput, keyOwner string, now time.Time) (Node, r
 }
 
 // enrollNode enrolls in's key as a node of r: idempotent no-op if already a
-// node of r, ErrKeyTaken if in another room.
+// node of r (backfilling HostKey only when currently empty and in.hostKey is
+// non-empty), ErrKeyTaken if in another room.
 func (r *Room) enrollNode(in addNodeInput, keyOwner string, now time.Time) (Node, roomDelta, error) {
 	if keyOwner != "" && keyOwner != r.ID {
 		return Node{}, roomDelta{}, ErrKeyTaken
 	}
 	if keyOwner == r.ID {
-		if n, ok := r.NodeByKey(in.key); ok {
+		if idx := slices.IndexFunc(r.Nodes, func(n Node) bool { return n.Key == in.key }); idx >= 0 {
+			n := r.Nodes[idx]
+			if n.HostKey == "" && in.hostKey != "" {
+				n.HostKey = in.hostKey
+				r.Nodes[idx] = n
+				return n, roomDelta{changed: true}, nil
+			}
 			return n, roomDelta{}, nil
 		}
 	}
@@ -407,6 +419,67 @@ func (r *Room) setNodeHostKey(key, hostKey string) (Node, roomDelta, error) {
 	n.HostKey = hostKey
 	r.Nodes[idx] = n
 	return n, roomDelta{changed: true}, nil
+}
+
+// rotateNodeKeyInput is a validated RotateNodeKey request.
+type rotateNodeKeyInput struct {
+	oldKey          string
+	newKey          string
+	newKeyIsEd25519 bool
+}
+
+// prepareRotateNodeKey normalizes oldKey and newKey (accepting any valid
+// OpenSSH public key algorithm) and records whether newKey is ssh-ed25519.
+func prepareRotateNodeKey(oldKey, newKey string) (rotateNodeKeyInput, error) {
+	normOld, err := NormalizeKey(oldKey)
+	if err != nil {
+		return rotateNodeKeyInput{}, err
+	}
+	pk, _, _, _, err := gossh.ParseAuthorizedKey([]byte(strings.TrimSpace(newKey)))
+	if err != nil {
+		return rotateNodeKeyInput{}, fmt.Errorf("invalid public key: %w", err)
+	}
+	return rotateNodeKeyInput{
+		oldKey:          normOld,
+		newKey:          KeyString(pk),
+		newKeyIsEd25519: pk.Type() == gossh.KeyAlgoED25519,
+	}, nil
+}
+
+// rotateNodeKey replaces the node identified by in.oldKey with in.newKey,
+// preserving Name, HostKey, Restricted, Upstream, and Added and leaving
+// Room.Devices untouched. HostKey is backfilled to in.newKey only when empty
+// and in.newKey is ssh-ed25519.
+func (r *Room) rotateNodeKey(in rotateNodeKeyInput, newKeyOwner string) (Node, roomDelta, error) {
+	idx := slices.IndexFunc(r.Nodes, func(n Node) bool { return n.Key == in.oldKey })
+	if idx < 0 {
+		return Node{}, roomDelta{}, ErrNoMember
+	}
+	n := r.Nodes[idx]
+	if in.oldKey == in.newKey {
+		return n, roomDelta{}, nil
+	}
+	if newKeyOwner != "" && newKeyOwner != r.ID {
+		return Node{}, roomDelta{}, ErrKeyTaken
+	}
+	if _, dup := r.NodeByKey(in.newKey); dup {
+		return Node{}, roomDelta{}, ErrKeyTaken
+	}
+	n.Key = in.newKey
+	if n.HostKey == "" && in.newKeyIsEd25519 {
+		n.HostKey = in.newKey
+	}
+	r.Nodes[idx] = n
+
+	var claim []string
+	if newKeyOwner == "" {
+		claim = []string{in.newKey}
+	}
+	var release []string
+	if !r.HasKey(in.oldKey) {
+		release = []string{in.oldKey}
+	}
+	return n, roomDelta{claim: claim, release: release, changed: true}, nil
 }
 
 // removeNode revokes the node called name.

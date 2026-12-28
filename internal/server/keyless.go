@@ -63,8 +63,16 @@ func (s *Server) writeKeylessHint(sess ssh.Session) {
 func (s *Server) cmdKeylessConnect(sess ssh.Session) int {
 	opts, err := parseConnectArgs(sess.RawCommand())
 	if err != nil {
+		if wantsEnrollOnly(sess.RawCommand()) {
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
+			return 2
+		}
 		fmt.Fprint(sess, connectErrorLine("tunn.sh: "+err.Error(), wantsPS1(sess.RawCommand()), 2))
 		return 2
+	}
+	if opts.enrollOnly {
+		fmt.Fprintln(sess.Stderr(), "tunn.sh: --enroll-only requires an SSH public key")
+		return 1
 	}
 	if strings.ContainsAny(opts.code, "\x00\n\r") || strings.ContainsAny(opts.ticket, "\x00\n\r") {
 		fmt.Fprint(sess, connectErrorLine("tunn.sh: invalid flag value", opts.ps1, 2))

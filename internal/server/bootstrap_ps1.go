@@ -266,10 +266,20 @@ func bootstrapScriptPS1(pub Public, clients *clientSet, dlBaseURL string, opts c
 	if dlBaseURL != "" {
 		progress = "$ProgressPreference = 'SilentlyContinue'\n"
 	}
+	deferredEnroll := opts.enrollTicket != "" || opts.code != ""
 	var args []string
 	args = append(args, "connect", "--relay", psq(pub.Jump()))
 	if opts.foreground {
 		args = append(args, "--foreground")
+	}
+	if opts.enrollTicket != "" {
+		args = append(args, "--enroll-ticket", psq(opts.enrollTicket))
+	}
+	if opts.code != "" {
+		args = append(args, "--code", psq(formatConnectCode(opts.code)))
+	}
+	if deferredEnroll && opts.name != "" {
+		args = append(args, "--name", psq(opts.name))
 	}
 	if opts.shell != "" {
 		args = append(args, "--shell", psq(opts.shell))
