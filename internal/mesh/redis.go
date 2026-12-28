@@ -222,6 +222,15 @@ type redisDirectory struct {
 	// clearPresence on a lost subscription, so from then until the next
 	// resync every holder read falls back to Redis. Guarded by mu.
 	live bool
+	// clearGen increments on every clearPresence so an in-flight async
+	// resyncPresence cannot re-enable live after the subscription dropped.
+	// resyncActive/resyncOnline/resyncForget capture live node.online and
+	// forget events that arrive while readPresence is in flight so they are
+	// merged rather than clobbered when applyPresence commits. Guarded by mu.
+	clearGen     uint64
+	resyncActive int
+	resyncOnline map[string]nodeLease
+	resyncForget map[string]epoch
 
 	// refreshFails is how many lease refreshes have failed in a row, and
 	// refreshSince is when that run began (zero when the leases are healthy).
@@ -293,7 +302,10 @@ func NewRedis(ctx context.Context, st *store.Cache, c *redis.Client, edgeID, edg
 	bus.onRoomChanged = func(roomID string, rev uint64, closed bool) { m.peerRoomChanged(st, roomID, rev, closed) }
 	bus.onKick = dir.kickOlder
 	bus.onNodeOnline = func(key string, l nodeLease) { dir.nodeOnline(key, l) }
-	bus.onNodeOffline = func(key string, e epoch) { dir.forget(key, e) }
+	bus.onNodeOffline = func(key string, e epoch) string {
+		room, _ := dir.forgetRoom(key, e)
+		return room
+	}
 	bus.onLiveChanged = func(roomID, fp string) {
 		if fp != "" {
 			if obs := m.live(); obs != nil {
@@ -303,18 +315,41 @@ func NewRedis(ctx context.Context, st *store.Cache, c *redis.Client, edgeID, edg
 		m.reconcile.schedule(roomID)
 	}
 	bus.onUnsubscribed = func() {
+		bus.subGen.Add(1)
 		st.Unsubscribed()
 		dir.clearPresence()
-		bus.publish()
+		bus.publishAll()
 	}
 	bus.onResync = func() {
-		st.Resync()
-		dir.refresh()
-		dir.resyncPresence()
-		for _, roomID := range dir.rooms() {
-			m.reconcileRoom(roomID)
-		}
-		m.notifyRoomChanged("")
+		gen := bus.subGen.Add(1)
+		m.reconcile.scheduleResync(func() {
+			if bus.subGen.Load() != gen {
+				return
+			}
+			st.Resync()
+			if bus.subGen.Load() != gen {
+				return
+			}
+			dir.refresh()
+			if bus.subGen.Load() != gen {
+				return
+			}
+			dir.resyncPresence()
+			if bus.subGen.Load() != gen {
+				return
+			}
+			for _, roomID := range dir.rooms() {
+				if bus.subGen.Load() != gen {
+					return
+				}
+				m.reconcileRoom(roomID)
+			}
+			if bus.subGen.Load() != gen {
+				return
+			}
+			m.notifyRoomChanged("")
+			bus.publishAll()
+		})
 	}
 	m.nodes, m.events = dir, bus
 	if edgeAddr != "" {

@@ -120,6 +120,14 @@ func (f *staleLeaseFixture) plantStaleLease(t *testing.T, nodeKey string, stream
 		t.Fatalf("restore stale lease: %v", err)
 	}
 	f.mr.SetTTL(leaseKey, time.Minute)
+	var parsed struct {
+		EdgeID string `json:"edge_id"`
+	}
+	if err := json.Unmarshal([]byte(raw), &parsed); err == nil && parsed.EdgeID != "" {
+		edgeKey := "tunn:edge:" + parsed.EdgeID + ":nodes"
+		_, _ = f.mr.SAdd(edgeKey, nodeKey)
+		f.mr.SetTTL(edgeKey, time.Minute)
+	}
 	// Clear the :seen key written by sess.Close(): its floored unix-second
 	// timestamp makes mesh.offline() append " for 1s" once the subtest crosses
 	// a wall-clock second boundary, breaking the exact-equality check against
@@ -416,6 +424,14 @@ func plantStaleLeaseOn(t *testing.T, mr *miniredis.Miniredis, target *Server, no
 		t.Fatalf("restore stale lease: %v", err)
 	}
 	mr.SetTTL(leaseKey, time.Minute)
+	var parsed struct {
+		EdgeID string `json:"edge_id"`
+	}
+	if err := json.Unmarshal([]byte(raw), &parsed); err == nil && parsed.EdgeID != "" {
+		edgeKey := "tunn:edge:" + parsed.EdgeID + ":nodes"
+		_, _ = mr.SAdd(edgeKey, nodeKey)
+		mr.SetTTL(edgeKey, time.Minute)
+	}
 }
 
 func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {

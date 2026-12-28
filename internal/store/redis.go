@@ -705,6 +705,49 @@ func (s *Redis) GetPushEndpoint(fp string) (PushEndpoint, bool, error) {
 	return ep, true, nil
 }
 
+// GetPushEndpoints batch-reads push endpoints for fps in a single Redis MGET
+// round trip. Missing or unreadable entries are omitted from the returned map.
+func (s *Redis) GetPushEndpoints(fps []string) (map[string]PushEndpoint, error) {
+	if len(fps) == 0 {
+		return nil, nil
+	}
+	rkeys := make([]string, len(fps))
+	for i, fp := range fps {
+		rkeys[i] = redisPushKey(fp)
+	}
+	ctx, cancel := redisCtx()
+	defer cancel()
+	var vals []any
+	err := readWithRetry(ctx, func(ctx context.Context) (err error) {
+		vals, err = s.c.MGet(ctx, rkeys...).Result()
+		return err
+	})
+	if err != nil {
+		return nil, unavailable(err)
+	}
+	out := make(map[string]PushEndpoint, len(fps))
+	for i, v := range vals {
+		if v == nil {
+			continue
+		}
+		var raw []byte
+		switch s := v.(type) {
+		case string:
+			raw = []byte(s)
+		case []byte:
+			raw = s
+		default:
+			continue
+		}
+		var ep PushEndpoint
+		if err := json.Unmarshal(raw, &ep); err != nil {
+			continue
+		}
+		out[fps[i]] = ep
+	}
+	return out, nil
+}
+
 // DeletePushEndpoint removes the push endpoint and any in-flight live-start
 // claim for fp. It is idempotent.
 func (s *Redis) DeletePushEndpoint(fp string) error {

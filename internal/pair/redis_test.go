@@ -290,25 +290,28 @@ func TestRedisNodeInvite(t *testing.T) {
 func TestRedisApprovalWakesClaimer(t *testing.T) {
 	t.Parallel()
 	mr := miniredis.RunT(t)
-	changed := make(chan struct{})
+	changed := make(chan struct{}, 1)
 	hook := &firstReadHook{firstRead: make(chan struct{})}
-	// s.watch() is taken before the read (redis.go), so changed is already
-	// captured as the loop's wake. Arming the hook here means the next
-	// completed GET on b is the loop's first read (the CAS GET ran before
-	// arming). Once firstRead closes, the loop either is already parked on wake
-	// or will reach the select with wake already captured — so closing changed
-	// after Approve is never missed, and the first read cannot itself resolve
-	// the claim because Approve has not run yet.
+	// s.watchRoom(rl.Room) is subscribed before the first read (redis.go), so
+	// changed is already captured as the loop's wake. Arming the hook here
+	// means the next completed GET on b is the loop's first read (the CAS GET
+	// ran before arming). Once firstRead closes, the loop either is already
+	// parked on wake or will reach the select with wake already captured — so
+	// sending on changed after Approve is never missed, and the first read
+	// cannot itself resolve the claim because Approve has not run yet.
 	var (
 		watched   = make(chan struct{})
 		watchOnce sync.Once
+		closedCnt atomic.Int32
+		watchedRm atomic.Value
 	)
-	watch := func() <-chan struct{} {
+	watch := func(roomID string) (<-chan struct{}, func()) {
+		watchedRm.Store(roomID)
 		watchOnce.Do(func() {
 			hook.armed.Store(true)
 			close(watched)
 		})
-		return changed
+		return changed, func() { closedCnt.Add(1) }
 	}
 	edge := func(h redis.Hook) *Registry {
 		c := redis.NewClient(&redis.Options{Addr: mr.Addr()})
@@ -339,9 +342,15 @@ func TestRedisApprovalWakesClaimer(t *testing.T) {
 		t.Fatalf("resolved before the room change: %+v", c)
 	case <-time.After(20 * time.Millisecond):
 	}
-	close(changed) // the member added by the approval: room.changed
+	changed <- struct{}{} // the member added by the approval: room.changed
 	if c := recvClaim(t, got); c.err != nil || c.name != "chrome-macos" {
 		t.Fatalf("claim on b: %+v", c)
+	}
+	if gotRoom, _ := watchedRm.Load().(string); gotRoom != "room-1" {
+		t.Fatalf("watchRoom called with %q, want room-1", gotRoom)
+	}
+	if closedCnt.Load() != 1 {
+		t.Fatalf("watchRoom close called %d times, want 1", closedCnt.Load())
 	}
 }
 
@@ -427,5 +436,104 @@ func TestRedisGetAndStateAcrossEdges(t *testing.T) {
 	mr.FastForward(TTL + time.Second)
 	if _, err := b.Get("room-1", el.Secret); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("expired Get = %v, want ErrInvalid", err)
+	}
+}
+
+type getCountHook struct {
+	armed atomic.Bool
+	gets  atomic.Int32
+}
+
+func (h *getCountHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h *getCountHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if h.armed.Load() && strings.EqualFold(cmd.Name(), "get") {
+			h.gets.Add(1)
+		}
+		return next(ctx, cmd)
+	}
+}
+func (h *getCountHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+// Proves pair.claim subscribes strictly to its own room via watchRoom,
+// receives zero wakeups (zero extra Redis GETs) from events in other rooms,
+// and invokes closeWatch cleanly when returning.
+func TestRedisClaimScopedRoomWatcherIgnoresOtherRooms(t *testing.T) {
+	t.Parallel()
+	mr := miniredis.RunT(t)
+
+	var (
+		mu       sync.Mutex
+		watchers = map[string]chan struct{}{}
+		closed   atomic.Int32
+	)
+	watchRoom := func(roomID string) (<-chan struct{}, func()) {
+		ch := make(chan struct{}, 1)
+		mu.Lock()
+		watchers[roomID] = ch
+		mu.Unlock()
+		return ch, func() {
+			mu.Lock()
+			delete(watchers, roomID)
+			mu.Unlock()
+			closed.Add(1)
+		}
+	}
+	notifyRoom := func(roomID string) {
+		mu.Lock()
+		ch := watchers[roomID]
+		mu.Unlock()
+		if ch != nil {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+		}
+	}
+
+	cA := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { cA.Close() })
+	cB := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { cB.Close() })
+	readHook := &firstReadHook{firstRead: make(chan struct{})}
+	cntHook := &getCountHook{}
+	cB.AddHook(readHook)
+	cB.AddHook(cntHook)
+
+	a := NewRedis(cA, nil)
+	b := NewRedis(cB, func(roomID string) (<-chan struct{}, func()) {
+		readHook.armed.Store(true)
+		return watchRoom(roomID)
+	})
+	b.links.(*redisLinks).poll = time.Hour
+
+	l := a.Create("room-alpha", KindDevice)
+	got := claimAsync(context.Background(), b, l.Secret, Claim{Kind: KindDevice, Key: "k"})
+	waitPending(t, l)
+	<-readHook.firstRead
+
+	// Arm GET counter after initial read; fire events in unrelated rooms.
+	cntHook.armed.Store(true)
+	for range 10 {
+		notifyRoom("room-beta")
+		notifyRoom("room-gamma")
+	}
+	time.Sleep(40 * time.Millisecond)
+	if gets := cntHook.gets.Load(); gets != 0 {
+		t.Fatalf("unrelated room notifications triggered %d Redis GETs, want 0", gets)
+	}
+
+	// Now approve and notify room-alpha: claimer resolves via 1 GET and closes watcher.
+	if err := l.Approve(func(Claim) (string, error) { return "approved-dev", nil }); err != nil {
+		t.Fatal(err)
+	}
+	notifyRoom("room-alpha")
+	if c := recvClaim(t, got); c.err != nil || c.room != "room-alpha" || c.name != "approved-dev" {
+		t.Fatalf("claim result = %+v", c)
+	}
+	if closed.Load() != 1 {
+		t.Fatalf("watchRoom close count = %d, want 1", closed.Load())
 	}
 }

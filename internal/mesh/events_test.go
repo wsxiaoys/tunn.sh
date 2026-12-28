@@ -17,7 +17,7 @@ func TestLocalBusWatch(t *testing.T) {
 		t.Fatal("watch channel closed before any change")
 	default:
 	}
-	b.publish()
+	b.publishAll()
 	select {
 	case <-ch:
 	default:

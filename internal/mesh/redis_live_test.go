@@ -170,6 +170,7 @@ func TestRedisDirectoryHolderServesFromRAM(t *testing.T) {
 		Kinds: []string{proto.StreamSSH}, Room: "room-1"}
 	raw, _ := json.Marshal(l)
 	mr.Set(redisNodeKey(key), string(raw))
+	_, _ = mr.SAdd(redisEdgeNodesKey("b"), key)
 
 	d.resyncPresence() // builds the view and marks it live
 	if got, ok := d.holder(key); !ok || got.EdgeID != "b" {

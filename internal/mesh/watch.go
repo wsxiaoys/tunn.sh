@@ -93,12 +93,30 @@ func (m *Mesh) SSHSeen(key string) (connected bool, last time.Time) {
 // Generation is incremented on every membership or presence change.
 func (m *Mesh) Generation() uint64 { return m.events.generation() }
 
-// Watch returns a channel closed at the next change. Take it before reading
-// state, then wait on it: no change is missed.
+// Watch returns a global channel closed at the next change. Prefer WatchRoom
+// or WatchNode for scoped subscriptions.
 func (m *Mesh) Watch() <-chan struct{} { return m.events.watch() }
 
-// bump records a presence change and wakes watchers.
-func (m *Mesh) bump() { m.events.publish() }
+// WatchRoom subscribes to change notifications for roomID matching mask.
+// Subscribe before reading state so no change is missed; call Close when done.
+func (m *Mesh) WatchRoom(roomID string, mask WatchMask) *Watcher {
+	return m.events.watchRoom(roomID, mask)
+}
+
+// WatchNode subscribes to presence change notifications for nodeKey (and
+// fleet-wide resyncs). Subscribe before reading state so no attach is missed;
+// call Close when done.
+func (m *Mesh) WatchNode(nodeKey string) *Watcher {
+	return m.events.watchNode(nodeKey)
+}
+
+// nodeChanged records a presence or note change for nodeKey in roomID and
+// wakes matching room and node watchers.
+func (m *Mesh) nodeChanged(roomID, nodeKey string) { m.events.nodeChanged(roomID, nodeKey) }
+
+// agentsChanged records an agent snapshot change in roomID and wakes room
+// watchers subscribed to WatchAgents.
+func (m *Mesh) agentsChanged(roomID string) { m.events.agentsChanged(roomID) }
 
 // changed records a change to roomID in the store, wakes watchers, and
 // runs the OnRoomChanged hook.

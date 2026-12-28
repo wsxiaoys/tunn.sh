@@ -1138,3 +1138,61 @@ func TestWakeLegacyUpstreamFormat(t *testing.T) {
 		t.Fatalf("touch args = %v, want [touch sb-legacy]", args)
 	}
 }
+
+// Proves waitForNodeAttach wakes only when its target nodeKey attaches, not
+// when unrelated nodes attach or emit agent updates.
+func TestWaitForNodeAttachWakesOnlyForTargetNode(t *testing.T) {
+	t.Parallel()
+	f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	_, otherNodeKey := mintSigner(t)
+	if _, err := f.s.Mesh.AddNode(f.room.ID, otherNodeKey, "other-node"); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- f.s.waitForNodeAttach(ctx, f.room.ID, f.nodeKey, f.nodeName, "", false)
+	}()
+
+	// Attach unrelated node and wait briefly: waitForNodeAttach must stay parked.
+	otherSess, err := connectNodeErr(f.s, otherNodeKey, proto.Msg{
+		Platform: "linux/amd64",
+		HostKey:  fakeNodeHostKey,
+		Streams:  []string{proto.StreamSSH},
+	})
+	if err != nil {
+		t.Fatalf("connect other node: %v", err)
+	}
+	t.Cleanup(func() { _ = otherSess.Close() })
+
+	select {
+	case err := <-done:
+		t.Fatalf("waitForNodeAttach returned early on unrelated node attach: %v", err)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Now attach the target node: waitForNodeAttach must return promptly.
+	targetSess, err := connectNodeErr(f.s, f.nodeKey, proto.Msg{
+		Platform: "linux/amd64",
+		HostKey:  fakeNodeHostKey,
+		Streams:  []string{proto.StreamSSH},
+	})
+	if err != nil {
+		t.Fatalf("connect target node: %v", err)
+	}
+	t.Cleanup(func() { _ = targetSess.Close() })
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("waitForNodeAttach = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waitForNodeAttach did not wake when target node attached")
+	}
+}

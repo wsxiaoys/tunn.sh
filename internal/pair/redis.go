@@ -34,11 +34,15 @@ import (
 // the claiming edge re-reads at once; there is no pairing-specific event. A
 // denial or cancel changes no room, and pub/sub is best-effort, so the poll
 // bounds how late a claimer learns any decision.
+// RoomWatchFunc subscribes to room-change notifications for roomID, returning
+// a buffered-1 wakeup channel and a cleanup function to unregister the watcher.
+type RoomWatchFunc func(roomID string) (<-chan struct{}, func())
+
 type redisLinks struct {
-	c     *redis.Client
-	now   func() time.Time
-	watch func() <-chan struct{} // may be nil: poll only
-	poll  time.Duration
+	c         *redis.Client
+	now       func() time.Time
+	watchRoom RoomWatchFunc // may be nil: poll only
+	poll      time.Duration
 }
 
 const (
@@ -72,13 +76,13 @@ func redisCtx() (context.Context, context.CancelFunc) {
 }
 
 // NewRedis returns a registry whose links live in the Redis behind c, shared
-// with every other edge on it. watch is the edge's change feed (the mesh's
-// Watch: a channel closed at the next change, including another edge's room
-// change); a waiting claimer re-reads its link whenever it fires. With a nil
-// watch, claimers only poll.
-func NewRedis(c *redis.Client, watch func() <-chan struct{}) *Registry {
+// with every other edge on it. watchRoom subscribes to room-scoped change
+// notifications (WatchRoomChanged) for the claimed link's room; a waiting
+// claimer re-reads its link whenever it fires. With a nil watchRoom, claimers
+// only poll.
+func NewRedis(c *redis.Client, watchRoom RoomWatchFunc) *Registry {
 	r := &Registry{now: time.Now}
-	r.links = &redisLinks{c: c, now: func() time.Time { return r.now() }, watch: watch, poll: redisPoll}
+	r.links = &redisLinks{c: c, now: func() time.Time { return r.now() }, watchRoom: watchRoom, poll: redisPoll}
 	return r
 }
 
@@ -235,12 +239,16 @@ func (s *redisLinks) claim(ctx context.Context, secret string, c Claim, onPendin
 	// a read that failed backs off (Min redisPoll, cap redisPollMax), and a run
 	// of failures that lasts the link's life gives up — the link is gone, or
 	// Redis with it.
+	var wake <-chan struct{}
+	if s.watchRoom != nil {
+		var closeWatch func()
+		wake, closeWatch = s.watchRoom(rl.Room) // subscribed before first read, so no change is missed
+		if closeWatch != nil {
+			defer closeWatch()
+		}
+	}
 	bo := redisretry.Policy{Min: s.poll, Max: redisPollMax, Window: time.Until(rl.Expires)}.New()
 	for {
-		var wake <-chan struct{}
-		if s.watch != nil {
-			wake = s.watch() // taken before reading, so no change is missed
-		}
 		rctx, cancel := redisCtx()
 		cur, ok, err := getLink(rctx, s.c, secret)
 		cancel()

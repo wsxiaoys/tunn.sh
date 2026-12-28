@@ -305,7 +305,7 @@ func dialInterEdgeExpose(ctx context.Context, peers *interedge.Pool, remoteEdgeA
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		sess, err := peers.Session(ctx, remoteEdgeAddr)
+		sess, err := peers.DataSession(ctx, remoteEdgeAddr)
 		if err != nil {
 			return nil, err
 		}

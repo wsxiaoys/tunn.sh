@@ -455,7 +455,7 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 		DownloadURL:    downloadURL,
 		SignalStream:   !nd.Restricted && m.getSignalHandler() != nil,
 		AuthorizedKeys: CallerKeys(room, nd),
-		LiveCounts:     m.HasLiveSubscriber(room.ID),
+		LiveCounts:     m.hasLiveSubscriberInRoom(room),
 	}); err != nil {
 		return err
 	}
@@ -533,13 +533,13 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 					n.setNote(note)
 					if m.nodes.updateLease(n) {
 						m.nodes.setLastNote(n.Key, note)
-						m.bump()
+						m.nodeChanged(n.Room, n.Key)
 					}
 				}
 			case proto.TypeAgents:
 				if agentsBlobWithinCap(msg.Blob) && (msg.Counts == nil || msg.Counts.Valid()) {
 					if m.nodes.setAgents(n, msg.Seq, msg.Blob, msg.Counts) {
-						m.bump()
+						m.agentsChanged(n.Room)
 						if obs := m.live(); obs != nil {
 							obs.Schedule(n.Room)
 						}
@@ -800,13 +800,13 @@ func (m *Mesh) register(n *Node) {
 	if old := m.nodes.put(n); old != nil {
 		old.kick("replaced by a newer connection with the same key")
 	}
-	m.bump()
+	m.nodeChanged(n.Room, n.Key)
 }
 
 func (m *Mesh) unregister(n *Node) {
 	m.nodes.remove(n)
 	m.held.Add(-1)
-	m.bump()
+	m.nodeChanged(n.Room, n.Key)
 	if obs := m.live(); obs != nil {
 		obs.Schedule(n.Room)
 	}
@@ -831,7 +831,7 @@ func (m *Mesh) NodeAttachable(roomID, key string) bool {
 	if m.peers == nil {
 		return false
 	}
-	l, ok := m.nodes.holder(key)
+	l, ok := m.nodes.holderCached(key)
 	return ok && l.Room == roomID
 }
 

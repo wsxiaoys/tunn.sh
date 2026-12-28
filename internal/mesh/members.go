@@ -178,19 +178,43 @@ func (m *Mesh) CloseRoom(roomID string) error {
 // HasLiveSubscriber reports whether any device of roomID has opted into Live
 // Activity / Live Status updates.
 func (m *Mesh) HasLiveSubscriber(roomID string) bool {
-	reg, ok := m.Store.(store.PushRegistry)
-	if !ok {
+	if _, ok := m.Store.(store.PushRegistry); !ok {
 		return false
 	}
 	room, ok, err := m.Store.Room(roomID)
 	if err != nil || !ok {
 		return false
 	}
+	return m.hasLiveSubscriberInRoom(room)
+}
+
+func (m *Mesh) hasLiveSubscriberInRoom(room store.Room) bool {
+	reg, ok := m.Store.(store.PushRegistry)
+	if !ok || len(room.Devices) == 0 {
+		return false
+	}
+	fps := make([]string, 0, len(room.Devices))
 	for _, d := range room.Devices {
-		fp := d.Fingerprint()
-		if fp == "" {
-			continue
+		if fp := d.Fingerprint(); fp != "" {
+			fps = append(fps, fp)
 		}
+	}
+	if len(fps) == 0 {
+		return false
+	}
+	if batch, ok := reg.(store.PushBatchReader); ok {
+		eps, err := batch.GetPushEndpoints(fps)
+		if err != nil {
+			return false
+		}
+		for _, ep := range eps {
+			if ep.LiveEnabled {
+				return true
+			}
+		}
+		return false
+	}
+	for _, fp := range fps {
 		ep, found, err := reg.GetPushEndpoint(fp)
 		if err == nil && found && ep.LiveEnabled {
 			return true
@@ -208,12 +232,16 @@ func (m *Mesh) SyncKeys(roomID string) {
 }
 
 func (m *Mesh) syncKeys(roomID string) {
+	nodes := m.nodes.inRoom(roomID)
+	if len(nodes) == 0 {
+		return
+	}
 	room, ok, err := m.Store.Room(roomID)
 	if err != nil || !ok {
 		return
 	}
-	liveCounts := m.HasLiveSubscriber(roomID)
-	for _, n := range m.nodes.inRoom(roomID) {
+	liveCounts := m.hasLiveSubscriberInRoom(room)
+	for _, n := range nodes {
 		nd, ok := room.NodeByKey(n.Key)
 		if !ok {
 			continue // being kicked
