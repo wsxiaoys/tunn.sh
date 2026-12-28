@@ -9,46 +9,75 @@ firewall rule. On a computer, the tools you already use — `ssh`, `scp`,
 ## 1. Create a room and add a node
 
 A **room** groups the SSH public keys you authorize. Your SSH key is your
-identity—there is no separate account or password. Every key in a room is a
-**device**, a **node**, or both:
+identity—there is no separate account or password. Rooms cleanly separate two
+roles:
 
-- **Device (`device`)** — what you use to manage and access the room, whether
-  through SSH on your computer or the paired tunn.sh app.
+- **Device (`device`)** — your interactive human identity (SSH on your computer
+  or the paired tunn.sh app) that manages the room and reaches every node.
+  Hardware/biometric agents (Secretive, YubiKey, 1Password) and
+  passphrase-protected keys work out of the box for Devices.
 - **Node (`node`)** — a machine, container, or sandbox you want to reach,
-  running the `tunn` daemon under a local OS user (optionally restricted to
+  running the unattended `tunn` daemon under a local OS user. Every node uses
+  its own dedicated, unattended `~/.local/share/tunn.sh/host_ed25519` (`0600`)
+  key for both its room identity and SSH host key (optionally restricted to
   inbound-only access).
 
 See [Manage access](#8-manage-access) for what each role can do.
 
-If you don't have an SSH key yet, create one first: `ssh-keygen -t ed25519`. A
-node runs unattended and can't ask for a key passphrase, so press Enter for an
-empty passphrase, or load the key into an `ssh-agent` the node can reach. For
-hardware or biometric device keys (Touch ID, YubiKey, 1Password, or TPM), see
-[Hardware & Biometric SSH Keys](#9-hardware--biometric-ssh-keys).
+If you don't have an SSH key on your computer yet, create one first:
+`ssh-keygen -t ed25519` (a passphrase or hardware/biometric key is fine; for
+Touch ID, YubiKey, 1Password, or TPM setup, see
+[Hardware & Biometric SSH Keys](#9-hardware--biometric-ssh-keys)). Remote
+machines joining as nodes do not need a personal `~/.ssh/id_ed25519` key at
+all—`tunn connect` creates `~/.local/share/tunn.sh/host_ed25519` automatically.
 
 1. On your computer, run `ssh tunn.sh` from a terminal. If the key isn't in a
    room yet, this creates a room and adds your computer as its first device.
-2. In the room UI, select **[1] nodes**, then press **i** for an invite. Copy the
-   generated command and run it **on the machine you want to reach**:
+2. In the room UI, select **[1] nodes**, then press **i** to mint an invite
+   code. Copy the generated command and run it **on the machine you want to
+   reach**:
 
    ```sh
    ssh tunn.sh connect --code <code> | sh
    ```
 
    Pass `--name <name>` (1–32 chars of `a-z`, `0-9`, and interior `-`) to set the
-   node's name instead of deriving it from the SSH key comment, or re-run
+   node's name instead of deriving it from the hostname, or re-run
    `ssh tunn.sh connect --name <name> | sh` on an enrolled node to rename it.
 
-3. Keep the invite dialog open. Check the incoming key fingerprint and approve
-   the request. Each code is single-use and expires after 10 minutes.
+3. Keep the invite dialog open. `tunn connect` generates (or loads)
+   `~/.local/share/tunn.sh/host_ed25519` on the target machine and submits it
+   over an isolated SSH connection, so the approval dialog displays the exact
+   SHA-256 fingerprint of that node's `host_ed25519` key—approving both its
+   room membership and SSH host key in one step. Each code is single-use and
+   expires after 10 minutes.
 4. Back on your computer, run `ssh tunn.sh info` to find the node name and see
    whether it's online.
 
-To make the computer that created the room a node too, no invite is needed:
-just run `ssh tunn.sh connect | sh` on that same computer. A different machine
-still joins with an invite code above, or—if you already have its public key—by
-authorizing it in **[1] nodes → a** and then running `ssh tunn.sh connect | sh`
-on that node. Paste only the public key, never the private key.
+**Making your own Device a node too (Device self-enrollment):** on any computer
+already authorized as a **Device** (such as your MacBook or desktop), no invite
+code is needed—just run `ssh tunn.sh connect | sh`. You authenticate once with
+your Device key; the relay mints a short-lived, single-use enrollment ticket
+and `tunn connect` enrolls that machine's dedicated, unattended
+`~/.local/share/tunn.sh/host_ed25519` key as a **Restricted** node by default
+(so an unattended key on disk cannot laterally SSH into other nodes in the
+room; you can toggle `Restricted` off in **[1] nodes → e** if desired).
+
+Because the background `tunn` daemon connects to `tunn.sh` using isolated SSH
+flags (`-i ~/.local/share/tunn.sh/host_ed25519 -o IdentitiesOnly=yes -o IdentityAgent=none`)
+and Device self-enrollment writes `~/.ssh/config.d/tunn.conf` without
+`IdentityFile`, a MacBook or desktop running `tunn connect` can simultaneously
+use Secretive (Touch ID), YubiKey, 1Password, or a passphrase-protected key in
+`~/.ssh/config` as its interactive Device key without editing
+`~/.ssh/config.d/tunn.conf` and without triggering background biometric or
+passphrase prompts.
+
+Other machines join with an invite code (**[1] nodes → i**), a non-interactive
+enrollment `--ticket` (for containers and automation), or the non-interactive
+`ssh tunn.sh node add` CLI. Existing managed daemons previously enrolled with a
+`~/.ssh/id_*` key automatically migrate their node identity in place to
+`~/.local/share/tunn.sh/host_ed25519` on update with zero downtime, preserving
+their node name and `known_hosts` host key.
 
 `connect` runs a bootstrap script from the relay. It downloads the tunn client,
 sets up the managed SSH config, and installs a user service where available.
@@ -360,11 +389,14 @@ variables to wire `tunn` cleanly into a container image or startup hook:
   starts a detached daemon that survives shell logout, **not** a container
   restart. Put the startup command printed by the installer (or `connect
   --foreground`) in your container entrypoint.
-- **Keep a stable SSH host key across rebuilds:** persist `TUNN_DATA` (default
-  `~/.local/share/tunn.sh`, where `host_ed25519` lives) on a mounted volume so
-  recreated containers don't trigger `known_hosts` warnings.
-- **Dedicated node-only key:** set `TUNN_SSH='ssh -i /path/to/key'` so the
-  bootstrap script and daemon authenticate with a dedicated node-only key:
+- **Keep a stable node identity and host key across rebuilds:** persist
+  `TUNN_DATA` (default `~/.local/share/tunn.sh`, where `host_ed25519` lives) on
+  a mounted volume so recreated containers keep their room enrollment and don't
+  trigger `known_hosts` warnings.
+- **Custom SSH override (optional):** `tunn` uses `$TUNN_DATA/host_ed25519`
+  automatically by default, isolated from `~/.ssh/config`. Only set
+  `TUNN_SSH='ssh -i /path/to/key'` if you explicitly want to authenticate with
+  a different pre-authorized key:
 
   ```sh
   ssh -i /path/to/key tunn.sh connect --foreground --shell bash | TUNN_SSH='ssh -i /path/to/key' sh
@@ -426,15 +458,34 @@ discover room nodes via `ssh tunn.sh info` and work on them over `<node>.tunn`.
 
 ## 8. Manage access
 
-- **Devices** manage the room (open the `ssh tunn.sh` TUI, add or revoke keys,
-  pair apps, manage push registration, or close the room) and can reach every
-  node. Use **[2] devices → a** to add an SSH public key or pair an app. A
-  device key can also be a node—it manages the room and serves as a node, and
-  revoking one side leaves the other.
-- **Nodes** that aren't also devices can't manage the room. They can reach
-  every other node in the room. During `connect`, nodes also receive the
-  `~/.ssh/config.d/tunn.conf` (included from `~/.ssh/config`), so nodes can reach each other directly via
-  `<node>.tunn`.
+- **Devices** manage the room (open the `ssh tunn.sh` TUI, mint node invites,
+  add or revoke keys, pair apps, manage push registration, or close the room)
+  and can reach every node. Use **[2] devices → a** to add an SSH public key
+  (including Secretive, YubiKey, 1Password, or passphrase-protected keys) or
+  pair an app.
+- **Nodes** use their dedicated, unattended `~/.local/share/tunn.sh/host_ed25519`
+  identity and cannot manage the room. Add a node via **[1] nodes → i** (invite
+  code) or by running `ssh tunn.sh connect | sh` on an existing Device; press
+  **e** on a node in **[1] nodes** to rename it or toggle **Restricted**:
+  - **Full access (default for `--code` invites):** can reach peer nodes via
+    `<node>.tunn`; `connect` pins `IdentityFile ~/.local/share/tunn.sh/host_ed25519`
+    (`IdentitiesOnly yes`, `IdentityAgent none`) in `~/.ssh/config.d/tunn.conf`
+    (included from `~/.ssh/config`) so unattended node-to-node SSH and
+    `ssh tunn.sh info` work out of the box.
+  - **Restricted (default for Device self-enrollment and `--ticket`):** accepts
+    inbound connections only and cannot reach other nodes in the room.
+    `connect` omits `IdentityFile` from both `Host tunn.sh` and `Host *.tunn` in
+    `~/.ssh/config.d/tunn.conf`, leaving your `~/.ssh/config` Device key (such
+    as Secretive Touch ID) in charge of both room admin and outbound SSH.
+  - **Remote-controlled Device + Node workstation (e.g. a MacBook with Secretive
+    Touch ID):** uncheck **Restricted** in the TUI or mobile app and the daemon
+    updates `~/.ssh/config.d/tunn.conf` live—`Host tunn.sh` stays free of
+    `IdentityFile` so room admin remains gated by Secretive Touch ID (use the
+    mobile app to manage the room while away), while `Host *.tunn` switches to
+    unattended `~/.local/share/tunn.sh/host_ed25519` (`IdentitiesOnly yes`,
+    `IdentityAgent none`) so remote sessions from a phone or local agents can
+    `ssh <peer>.tunn` without physical Touch ID. Re-enabling **Restricted**
+    strips those directives from `Host *.tunn` automatically.
 
 Remote commands run as the OS user running the tunn daemon, regardless of the
 SSH username.
@@ -553,7 +604,7 @@ reboots never block waiting for a human touch.
 | Missing node or permission denied | Run `ssh -v tunn.sh info` to see which key SSH offers. `ssh tunn.sh info --json` lists the nodes that key can reach. |
 | Invite won't finish | Keep the invite dialog open on the device that created it and approve the claim. Create a fresh code if it expired or was canceled. |
 | Node is listed but offline | On the node, run `tunn status` and `tunn logs -n 100` or `tunn logs -f`. Check whether a container restart stopped a detached daemon. |
-| Node is offline and `tunn status` shows `error:   ssh: exit status 255` | The node's SSH key is encrypted with a passphrase: `tunn` runs unattended and can't ask for it, so the node never reaches the relay. Load the key into an `ssh-agent` the node can reach, or switch the node to a key generated without a passphrase (the key is the node's room identity, so authorize the new one with a fresh `connect`). |
+| Node is offline and `tunn status` shows `error:   ssh: exit status 255` | Usually caused by a legacy node key or custom `TUNN_SSH` override pointing at a passphrase-protected or hardware key (`tunn` runs unattended and cannot prompt for a passphrase or touch). Unset the custom `TUNN_SSH` override or re-enroll with a fresh `connect` so the node uses its dedicated, unattended `~/.local/share/tunn.sh/host_ed25519` key. |
 | Short SSH target doesn't work | Try `ssh -J tunn.sh builder` to separate a dialer or SSH config issue from a room or node issue. Check the effective config with `ssh -G builder.tunn`. |
 | Hardware key / Touch ID / YubiKey not used or unexpected prompts | Run `ssh -G tunn.sh \| grep -i identityagent` (and check `identityfile` / `identitiesonly`) to confirm the resolved agent socket and keys, then verify the key is listed by `ssh-add -L`. For YubiKey `sk-*` keys on `:443` or `tunn up` Exit Node, load the key with `ssh-add ~/.ssh/id_ed25519_sk` and avoid `-O no-touch-required`. Pin one key with `IdentityFile <key>.pub` + `IdentitiesOnly yes`, or clear a stale cached fingerprint by removing `~/.local/state/tunn.sh/caller-keys.json`. |
 | SSH warns that a host key changed | Verify the node's host key with the operator before updating your known-hosts entry. Don't disable host-key checking. |

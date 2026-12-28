@@ -748,3 +748,67 @@ func TestRedisTicketDoorSuffixAndUpstream(t *testing.T) {
 		t.Fatalf("Lookup(k1) = (%+v, ok=%v, err=%v), want name=my-box upstream=now/sb-a1b2", res, ok, err)
 	}
 }
+
+func TestRedisRotateNodeKeyAndIndex(t *testing.T) {
+	t.Parallel()
+	mr, s := newRedis(t)
+	testRotateNodeKey(t, s)
+
+	// Explicit Redis key-index assertions for dual Device+Node vs Node-only rotation,
+	// plus store.Cache live-read consistency.
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	cache := NewCache(NewRedis(client, "edge-1"))
+	cache.Resync()
+
+	devKey := newKey(t)
+	room, err := cache.CreateRoomWithName(devKey, "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache.EnrollNode(room.ID, devKey, EnrollNodeOptions{Name: "laptop", Restricted: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rotate dual Device+Node key -> newKey1: old devKey index MUST be preserved in Redis.
+	newKey1 := newKey(t)
+	if _, err := cache.RotateNodeKey(room.ID, devKey, newKey1); err != nil {
+		t.Fatalf("RotateNodeKey(dual): %v", err)
+	}
+	if got, err := mr.Get(redisKeyKey(devKey)); err != nil || got != room.ID {
+		t.Fatalf("tunn:key:<devKey> = (%q, %v), want %q (must stay indexed for Device)", got, err, room.ID)
+	}
+	if got, err := mr.Get(redisKeyKey(newKey1)); err != nil || got != room.ID {
+		t.Fatalf("tunn:key:<newKey1> = (%q, %v), want %q", got, err, room.ID)
+	}
+	if lr, ok, err := cache.Lookup(devKey); err != nil || !ok || !lr.IsDevice() || lr.IsNode() {
+		t.Fatalf("Cache.Lookup(devKey) = (%+v, %v, %v), want Device-only", lr, ok, err)
+	}
+	if lr, ok, err := cache.Lookup(newKey1); err != nil || !ok || lr.IsDevice() || !lr.IsNode() {
+		t.Fatalf("Cache.Lookup(newKey1) = (%+v, %v, %v), want Node-only", lr, ok, err)
+	}
+
+	// Rotate Node-only key newKey1 -> newKey2: old newKey1 index MUST be deleted from Redis.
+	newKey2 := newECDSAKey(t)
+	if _, err := cache.RotateNodeKey(room.ID, newKey1, newKey2); err != nil {
+		t.Fatalf("RotateNodeKey(node-only): %v", err)
+	}
+	if mr.Exists(redisKeyKey(newKey1)) {
+		t.Fatalf("tunn:key:<newKey1> still exists after node-only rotation")
+	}
+	if got, err := mr.Get(redisKeyKey(newKey2)); err != nil || got != room.ID {
+		t.Fatalf("tunn:key:<newKey2> = (%q, %v), want %q", got, err, room.ID)
+	}
+	if lr, ok, err := cache.Lookup(newKey1); err != nil || ok {
+		t.Fatalf("Cache.Lookup(released newKey1) = (%+v, %v, %v), want miss", lr, ok, err)
+	}
+	if lr, ok, err := cache.Lookup(newKey2); err != nil || !ok || !lr.IsNode() || lr.Node.HostKey != newKey1 {
+		t.Fatalf("Cache.Lookup(newKey2) = (%+v, %v, %v), want HostKey=%q", lr, ok, err, newKey1)
+	}
+}
+
+func TestRedisEnrollNodeHostKey(t *testing.T) {
+	t.Parallel()
+	_, s := newRedis(t)
+	testEnrollNodeHostKey(t, s)
+}

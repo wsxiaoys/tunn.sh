@@ -604,6 +604,24 @@ func (s *Redis) SetNodeHostKey(roomID, key, hostKey string) (Node, error) {
 	}, redisRoomKey(roomID))
 }
 
+// RotateNodeKey atomically replaces a node's auth key from oldKey to newKey
+// and updates the tunn:key:* index in the same MULTI/EXEC transaction.
+func (s *Redis) RotateNodeKey(roomID, oldKey, newKey string) (Node, error) {
+	in, err := prepareRotateNodeKey(oldKey, newKey)
+	if err != nil {
+		return Node{}, err
+	}
+	ctx, cancel := redisCtx()
+	defer cancel()
+	watch := []string{redisRoomKey(roomID), redisKeyKey(in.newKey)}
+	if in.oldKey != in.newKey {
+		watch = append(watch, redisKeyKey(in.oldKey))
+	}
+	return writeRoom(s, ctx, roomID, in.newKey, func(r *Room, keyOwner string) (Node, roomDelta, error) {
+		return r.rotateNodeKey(in, keyOwner)
+	}, watch...)
+}
+
 // RemoveNode revokes the node called name.
 func (s *Redis) RemoveNode(roomID, name string) (Node, error) {
 	ctx, cancel := redisCtx()

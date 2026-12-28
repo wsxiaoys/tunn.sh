@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -76,10 +77,24 @@ func runConnect(args []string, stderr io.Writer) int {
 	peerRelay := fs.Bool("peer-relay", env.Bool("TUNN_PEER_RELAY", true), "serve as an in-room peer relay when reachable")
 	mdnsFlag := fs.Bool("mdns", env.Bool("TUNN_MDNS", true), "advertise and discover LAN peers over mDNS")
 	directPort := fs.Int("direct-port", 0, "fixed UDP port for direct links (1-65535, 0 = random; env TUNN_DIRECT_PORT)")
+	enrollTicket := fs.String("enroll-ticket", "", "self-enrollment ticket from relay (enrolls host_ed25519)")
+	inviteCode := fs.String("code", "", "room invite code (enrolls host_ed25519)")
+	nodeName := fs.String("name", "", "optional node name (used with --enroll-ticket or --code)")
 	systemFlag := fs.Bool("system", false, "install a boot-level scheduled task (Windows, requires Administrator)")
 	sessionFlag := fs.Bool("session", false, "install a session-level logon task even when elevated (Windows)")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
+	}
+	ticketVal := strings.TrimSpace(*enrollTicket)
+	codeVal := strings.TrimSpace(*inviteCode)
+	nameVal := strings.TrimSpace(*nodeName)
+	if ticketVal != "" && codeVal != "" {
+		fmt.Fprintln(stderr, "tunn.sh: --enroll-ticket and --code cannot be used together")
+		return exitUsage
+	}
+	if nameVal != "" && ticketVal == "" && codeVal == "" {
+		fmt.Fprintln(stderr, "tunn.sh: --name requires --enroll-ticket or --code")
+		return exitUsage
 	}
 	if *systemFlag && *sessionFlag {
 		fmt.Fprintln(stderr, "tunn.sh: --system and --session cannot be used together")
@@ -118,24 +133,57 @@ func runConnect(args []string, stderr io.Writer) int {
 		return exitErr
 	}
 
+	var (
+		enrolling bool
+		enrollRes node.EnrollResult
+	)
+	if ticketVal != "" || codeVal != "" {
+		enrolling = true
+		enrollCtx, stopEnroll := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		res, err := appDeps.EnrollNode(enrollCtx, cfg, node.EnrollOptions{
+			Ticket: ticketVal,
+			Code:   codeVal,
+			Name:   nameVal,
+			Stderr: stderr,
+		})
+		stopEnroll()
+		if err != nil {
+			var eerr *node.EnrollError
+			if !errors.As(err, &eerr) || !eerr.AlreadyReported {
+				fmt.Fprintln(stderr, "tunn.sh:", err)
+			}
+			return exitErr
+		}
+		enrollRes = res
+		cfg.UseHostKey = true
+		cfg.NoSSHIdentity = enrollRes.Restricted
+		cfg.HasLocalDevice = ticketVal != ""
+	}
+
 	if foreground {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		supCfg := daemonSupervisorConfig{
-			Mode:               daemonModeForegroundNode,
-			RelayOverride:      cfg.Server,
-			RelaySet:           true,
-			ShellOverride:      cfg.Shell,
-			ShellSet:           true,
-			PeerRelayOverride:  !cfg.NoRelay,
-			PeerRelaySet:       true,
-			MDNSOverride:       !cfg.NoMDNS,
-			MDNSSet:            true,
-			DirectPortOverride: cfg.DirectPort,
-			DirectPortSet:      true,
-			NoPanel:            true,
-			SkipLogFile:        true,
-			ExtraLog:           stderr,
+			Mode:                   daemonModeForegroundNode,
+			RelayOverride:          cfg.Server,
+			RelaySet:               true,
+			ShellOverride:          cfg.Shell,
+			ShellSet:               true,
+			PeerRelayOverride:      !cfg.NoRelay,
+			PeerRelaySet:           true,
+			MDNSOverride:           !cfg.NoMDNS,
+			MDNSSet:                true,
+			DirectPortOverride:     cfg.DirectPort,
+			DirectPortSet:          true,
+			UseHostKeyOverride:     cfg.UseHostKey,
+			UseHostKeySet:          enrolling,
+			NoSSHIdentityOverride:  cfg.NoSSHIdentity,
+			NoSSHIdentitySet:       enrolling,
+			HasLocalDeviceOverride: cfg.HasLocalDevice,
+			HasLocalDeviceSet:      enrolling,
+			NoPanel:                true,
+			SkipLogFile:            true,
+			ExtraLog:               stderr,
 		}
 		return runUnifiedDaemon(ctx, supCfg, stderr)
 	}
@@ -175,7 +223,7 @@ func runConnect(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "tunn.sh: cancelled")
 		return exitErr
 	}
-	if _, err := prefs.Update(cfg.DataDir, func(cur *prefs.Prefs) error {
+	updatedPrefs, err := prefs.Update(cfg.DataDir, func(cur *prefs.Prefs) error {
 		cur.SSHConfig = chosen.SSHConfig
 		cur.Skill = chosen.Skill
 		cur.AutoUpdate = chosen.AutoUpdate
@@ -188,11 +236,22 @@ func runConnect(args []string, stderr io.Writer) int {
 		cur.Node.PeerRelay = !cfg.NoRelay
 		cur.Node.MDNS = !cfg.NoMDNS
 		cur.Node.DirectPort = cfg.DirectPort
+		if enrolling {
+			cur.Node.UseHostKey = true
+			cur.Node.NoSSHIdentity = enrollRes.Restricted
+			if ticketVal != "" {
+				cur.Node.HasLocalDevice = true
+			}
+		}
 		return nil
-	}); err != nil {
+	})
+	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: prefs:", err)
 		return exitErr
 	}
+	cfg.UseHostKey = updatedPrefs.Node.UseHostKey
+	cfg.NoSSHIdentity = updatedPrefs.Node.NoSSHIdentity
+	cfg.HasLocalDevice = updatedPrefs.Node.HasLocalDevice || updatedPrefs.Device.Enabled
 
 	var sshStatus string
 	if chosen.SSHConfig {

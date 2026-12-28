@@ -664,12 +664,9 @@ func replaceClientFile(h *nodeHooks, src, dst string) error {
 }
 
 func downloadCommand(cfg Config) []string {
-	bin := "ssh"
-	if len(cfg.SSH) > 0 {
-		bin = cfg.SSH[0]
-	}
+	sshCmd := effectiveSSH(cfg)
 	fallback := cfg.sshFallback || (cfg.hooks.ssh443Policy(cfg.DataDir) == "always" && ssh443Applies(cfg))
-	return append([]string{bin}, sshDialArgs(cfg, fallback,
+	return append([]string{sshCmd[0]}, sshDialArgs(cfg, fallback,
 		[]string{"-o", "ConnectTimeout=10", "-o", "BatchMode=yes"},
 		[]string{"download", runtime.GOOS + "/" + runtime.GOARCH},
 	)...)

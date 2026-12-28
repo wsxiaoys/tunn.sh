@@ -106,14 +106,81 @@ flowchart LR
     capable devices. Previously paired devices using software `ssh-ed25519`
     keys continue working unchanged; to switch an existing device to a
     hardware-backed key, disconnect and pair it again.
-- **Roles:** Each key in a room is a `device`, a `node`, or both:
-  - `device` — manages the room (opens the room TUI, administers room
-    membership, manages its own push registration), accesses the read-only
-    `skills@` SFTP/SCP surface, and reaches every node. A `device` key may also
-    be a `node`.
+- **Roles:** Each key in a room is a `device` or a `node` (legacy setups may
+  hold both roles on one key):
+  - `device` — your interactive human identity (Secretive, YubiKey, 1Password,
+    `~/.ssh/id_*`, or paired mobile/desktop app). Manages the room (opens the
+    room TUI, administers room membership, manages its own push registration),
+    accesses the read-only `skills@` SFTP/SCP surface, and reaches every node.
   - `node` — a machine running `tunn connect`; can reach other nodes in the room
-    (unless marked restricted) and read `skills@`, but cannot open the room TUI
-    or manage room membership.
+    (unless marked `Restricted`) and read `skills@`, but cannot open the room
+    TUI or manage room membership.
+- **Unified node identity (`$data/host_ed25519`):** Every node persists a
+  dedicated, passphrase-less Ed25519 key at `~/.local/share/tunn.sh/host_ed25519`
+  (`0600`, `$TUNN_DATA/host_ed25519`). During enrollment (`connect --code` or
+  `connect --enroll-ticket` via `--enroll-only`), the node authenticates with
+  this key using isolated SSH flags (`-i $data/host_ed25519 -o IdentitiesOnly=yes -o IdentityAgent=none`),
+  so the relay records **`host_ed25519.pub` as both `Node.Key` and
+  `Node.HostKey` at enrollment time**—eliminating the first-connect
+  node-to-relay `HostKey` TOFU window where `Node.HostKey` was previously
+  learned lazily on the first `TypeHello`. Reusing `host_ed25519` across SSH
+  `USERAUTH`, SSH `KEX` host-key signing, QUIC TLS 1.3 `CertificateVerify`,
+  `tunn-alert-v1` / `AgentsBlob`, and `tunn.sh/node-rotate-key/v1` is
+  domain-separated: every protocol signs mutually disjoint message formats and
+  prefixes, preventing cross-protocol signature confusion. Because the daemon's
+  uplink isolates itself with `IdentityAgent=none`, a Device+Node machine keeps
+  its interactive Device key (e.g., Secretive Touch ID or YubiKey) completely
+  decoupled from the unattended background daemon.
+- **Default `Restricted: true` for Device self-enrolled nodes & split `tunn.conf`
+  live sync:** When an existing `device` runs `ssh tunn.sh connect | sh`, the
+  relay does **not** enroll the interactive Device key as a node. Instead, it
+  mints a short-lived (5-minute), single-use, `Room.Rev`-bound enrollment ticket
+  (`--enroll-ticket`) with `Restricted: true` by default. Local `tunn connect`
+  redeems the ticket with `$data/host_ed25519` and omits `IdentityFile` from
+  both `Host tunn.sh` and `Host *.tunn` in `~/.ssh/config.d/tunn.conf`, so both
+  room admin (`ssh tunn.sh`) and outbound peer SSH (`ssh <peer>.tunn`) continue
+  to require the protected Device key (e.g., Secretive Touch ID) and an attacker
+  who steals `host_ed25519` from disk cannot laterally SSH into other nodes. If
+  an admin explicitly unchecks `Restricted` in the TUI or mobile app for
+  remote-controlled workflows, the relay pushes the updated flag over the
+  control stream and the daemon updates `~/.ssh/config.d/tunn.conf` live:
+  `Host tunn.sh` remains free of `IdentityFile` (room administration stays
+  Touch-ID-gated; use the mobile app while away), while `Host *.tunn` pins
+  `$data/host_ed25519` with `IdentitiesOnly yes` and `IdentityAgent none` so
+  remote sessions can reach peer nodes unattended without exposing room-admin
+  privileges. Re-enabling `Restricted` strips those directives live.
+- **Algorithm-agnostic `RotateKey` protocol (`TypeRotateKey` / `TypeRotateKeyAck`):**
+  Used today to auto-migrate persistent legacy nodes from `~/.ssh/id_*` to
+  `$data/host_ed25519` with zero downtime, and designed to directly support
+  future post-quantum node key rotation (for example, Ed25519 → ML-DSA+Ed25519)
+  without wire-format changes:
+  1. On `TypeWelcome`, the relay issues a fresh 32-byte random per-connection
+     `RotateChallenge`.
+  2. Eligible managed daemons (persistent service enabled, not `--foreground`,
+     no custom `TUNN_SSH` override) sign the canonical domain-separated
+     transcript (`proto.RotateKeyTranscript`):
+     ```text
+     tunn.sh/node-rotate-key/v1\n<roomID>\n<oldKey>\n<newKey>\n<challenge>
+     ```
+     with the new private key and send `TypeRotateKey`.
+  3. The relay verifies the challenge in constant time
+     (`subtle.ConstantTimeCompare`), caps attempts (8 per connection) and
+     signature size (16 KiB), checks proof of possession via algorithm-agnostic
+     `ssh.PublicKey.Verify` (without requiring `newKey == Node.HostKey`),
+     consumes the one-shot challenge, and atomically commits
+     `Store.RotateNodeKey(roomID, oldKey, newKey)`—preserving `Node.Name`,
+     `Node.HostKey` (only backfilling when empty and `newKey` is `ssh-ed25519`),
+     `Node.Restricted`, `Node.Upstream`, `Node.Added`, and leaving
+     `Room.Devices` untouched.
+  4. `TypeRotateKeyAck` returns `IsDevice` and `Restricted` so the daemon
+     persists `HasLocalDevice` / `NoSSHIdentity`, writes the split `tunn.conf`
+     (always omitting `IdentityFile` on `Host tunn.sh` for Device+Node or
+     Restricted nodes, and pinning isolated `host_ed25519` on `Host *.tunn`
+     only when unrestricted), and reconnects immediately with isolated
+     `host_ed25519`. If a crash occurs between server commit and persisting
+     local `UseHostKey=true`, legacy auth rejection triggers a one-shot
+     role-aware recovery fallback to `$data/host_ed25519` (failing safe to no
+     `IdentityFile` in `tunn.conf`).
 - **Immediate revocation:** When a key is removed from a room, the relay pushes
   the updated authorized-key set to online nodes (`setKeys`). Each node:
   1. Immediately closes all active inner SSH connections authenticated by the
@@ -209,8 +276,11 @@ flowchart LR
 
 - **Node invite codes (`KindNode`):** Single-use, 10-minute TTL, 10-character
   Crockford base32 code (50 bits of entropy, formatted `XXXXX-XXXXX`). The
-  joining node submits its public key; an authorized `device` key in the room
-  must explicitly approve or deny the SHA-256 fingerprint in the TUI.
+  joining node runs `tunn connect --code`, which loads or generates
+  `$data/host_ed25519` and submits its public key over an isolated SSH
+  connection; an authorized `device` key in the room must explicitly approve or
+  deny that `host_ed25519` SHA-256 fingerprint in the TUI, binding both
+  `Node.Key` and `Node.HostKey` at approval time.
 - **App/device pairing (`KindDevice`):** Single-use, 5-minute TTL, 128-bit
   random URL-safe secret placed in the URL `#fragment` so browsers never send
   the secret in HTTP requests to the web origin. The app connects to `/v1/pair`
@@ -430,9 +500,13 @@ content:
 
 We prefer to be explicit about where trust still exists today:
 
-1. **First-time host key discovery (TOFU):** On a caller's *first* connection to
-   a node, the node's inner SSH host key (`host_ed25519`) is learned over
-   relay-authenticated signaling (`resolve` / `punch`) and automatically pinned
+1. **Caller-side first-connect host key pinning (TOFU):** For nodes enrolled
+   via `tunn connect --code` or Device self-enrollment (`--enroll-ticket`),
+   node-to-relay `Node.HostKey` TOFU is eliminated—the room binds
+   `Node.HostKey = Node.Key` (`host_ed25519.pub`) at enrollment/approval time
+   rather than learning it lazily on first `TypeHello`. On a *caller's* first
+   connection to a node, however, the caller still learns that host key over
+   relay-authenticated signaling (`resolve` / `punch`) and automatically pins it
    in `~/.local/share/tunn.sh/known_hosts` (for OpenSSH via `tunn dial` and
    `UserKnownHostsFile`) or the app's trusted host-key store. Host keys learned
    over unauthenticated LAN mDNS discovery are marked untrusted
@@ -522,7 +596,8 @@ We prefer to be explicit about where trust still exists today:
 | `:443` WebSocket fallback & signed `X-Tunn-Auth` upgrade | [internal/ssh443/ssh443.go](../internal/ssh443/ssh443.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go) |
 | Desktop hardware-key caller auth (`ssh -G` `IdentityAgent`/`.pub` matching, per-relay caller-key cache, TTY touch hint) & FIDO2 SK User Presence verification (`:22`, `:443`, `tunn-exit/1`) | [internal/ssh443/signers.go](../internal/ssh443/signers.go), [internal/ssh443/sshresolve/resolve.go](../internal/ssh443/sshresolve/resolve.go), [internal/ssh443/caller_key_cache.go](../internal/ssh443/caller_key_cache.go), [internal/ssh443/touch_hint.go](../internal/ssh443/touch_hint.go), [internal/ssh443/proxy.go](../internal/ssh443/proxy.go), [cmd/tunn/exit_signer.go](../cmd/tunn/exit_signer.go), [internal/server/server.go](../internal/server/server.go), [internal/node/sshd.go](../internal/node/sshd.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go), [internal/exit/client.go](../internal/exit/client.go), [internal/exit/server.go](../internal/exit/server.go) |
 | Session resume 1-RTT HMAC-SHA256 reattach & owner revocation | [internal/x/link/internal/resume/proto.go](../internal/x/link/internal/resume/proto.go), [internal/x/link/internal/resume/manager.go](../internal/x/link/internal/resume/manager.go) |
-| Room roles (`device`, `node`, optional `Restricted`) & membership store | [internal/store/store.go](../internal/store/store.go) |
+| Room roles (`device`, `node`, optional `Restricted`), `RotateNodeKey`, & membership store | [internal/store/store.go](../internal/store/store.go), [internal/store/room_mutation.go](../internal/store/room_mutation.go) |
+| Unified `host_ed25519` uplink isolation, Device self-enroll (`Restricted: true` ticket), & algorithm-agnostic `TypeRotateKey` protocol | [internal/node/hostkey.go](../internal/node/hostkey.go), [internal/proto/proto.go](../internal/proto/proto.go), [internal/mesh/mesh.go](../internal/mesh/mesh.go), [internal/server/connect.go](../internal/server/connect.go), [internal/server/ticket.go](../internal/server/ticket.go) |
 | Device pairing (`#fragment` token, challenge signature) & node invite codes | [internal/pair/pair.go](../internal/pair/pair.go), [internal/relayproto/relayproto.go](../internal/relayproto/relayproto.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go) |
 | Hardware-backed mobile/macOS P-256 keys (Secure Enclave, StrongBox/TEE, `libtunn` callbacks, Flutter `SSHCallbackKeyPair`) | [flutter/ios/Shared/HardwareKeyStore.swift](../flutter/ios/Shared/HardwareKeyStore.swift), [flutter/android/app/src/main/kotlin/sh/tunn/app/HardwareKeyStore.kt](../flutter/android/app/src/main/kotlin/sh/tunn/app/HardwareKeyStore.kt), [cmd/libtunn/hwsigner.go](../cmd/libtunn/hwsigner.go), [flutter/lib/core/domain/hardware_key_info.dart](../flutter/lib/core/domain/hardware_key_info.dart), [flutter/lib/core/ssh/ssh_client_factory.dart](../flutter/lib/core/ssh/ssh_client_factory.dart) |
 | E2EE push alert & Room Agents sealing (P-256 ECDH & X25519 + HKDF-SHA256 + ChaCha20-Poly1305 + Ed25519 sig) | [internal/node/alert.go](../internal/node/alert.go), [internal/proto/dek_p256.go](../internal/proto/dek_p256.go), [internal/proto/agents_open.go](../internal/proto/agents_open.go), [cmd/libtunn/agentsapi.go](../cmd/libtunn/agentsapi.go) |

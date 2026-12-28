@@ -1,7 +1,9 @@
 package store
 
 import (
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -23,6 +25,19 @@ func newKey(t *testing.T) string {
 		t.Fatal(err)
 	}
 	pk, err := gossh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return KeyString(pk)
+}
+
+func newECDSAKey(t *testing.T) string {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk, err := gossh.NewPublicKey(&priv.PublicKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1224,5 +1239,198 @@ func TestAtomicMutationsRevAndSemantics(t *testing.T) {
 	gotNode, _ := r.Node("gpu-prod")
 	if r.Rev != 3 || gotNode.Restricted {
 		t.Fatalf("failed EditNode partially mutated room: rev=%d node=%+v", r.Rev, gotNode)
+	}
+}
+
+func TestLocalRotateNodeKey(t *testing.T) {
+	t.Parallel()
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	testRotateNodeKey(t, s)
+}
+
+func TestLocalEnrollNodeHostKey(t *testing.T) {
+	t.Parallel()
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	testEnrollNodeHostKey(t, s)
+}
+
+func testRotateNodeKey(t *testing.T, s Store) {
+	t.Helper()
+	adminKey := newKey(t)
+	room, err := s.CreateRoomWithName(adminKey, "macbook")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRoomKey := newKey(t)
+	otherRoom, err := s.CreateRoom(otherRoomKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = otherRoom
+
+	// 1. Dual Device+Node key rotated to a fresh Ed25519 host key:
+	//    preserves metadata & Devices, keeps oldKey indexed for Device, claims newKey.
+	origNode, err := s.EnrollNode(room.ID, adminKey, EnrollNodeOptions{
+		Name:       "macbook",
+		Restricted: true,
+		Upstream:   "now/sb-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origHostKey := newKey(t)
+	origNode, err = s.SetNodeHostKey(room.ID, adminKey, origHostKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rBefore, _, _ := s.Room(room.ID)
+
+	// No-op rotation (same key with comment/whitespace) does not bump Rev.
+	noop, err := s.RotateNodeKey(room.ID, adminKey+" old@host", " "+adminKey+" same@host\n")
+	if err != nil || noop.Key != adminKey {
+		t.Fatalf("no-op RotateNodeKey = (%+v, %v)", noop, err)
+	}
+	if rNoop, _, _ := s.Room(room.ID); rNoop.Rev != rBefore.Rev {
+		t.Fatalf("no-op RotateNodeKey bumped Rev %d -> %d", rBefore.Rev, rNoop.Rev)
+	}
+
+	// Rotate dual key -> origHostKey (preserving existing HostKey and all fields).
+	rot1, err := s.RotateNodeKey(room.ID, adminKey, origHostKey)
+	if err != nil {
+		t.Fatalf("RotateNodeKey(dual): %v", err)
+	}
+	if rot1.Key != origHostKey || rot1.Name != origNode.Name || rot1.HostKey != origHostKey ||
+		!rot1.Restricted || rot1.Upstream != origNode.Upstream || !rot1.Added.Equal(origNode.Added) {
+		t.Fatalf("rotated dual node = %+v, want preserved fields from %+v", rot1, origNode)
+	}
+	rAfter1, _, _ := s.Room(room.ID)
+	if rAfter1.Rev != rBefore.Rev+1 {
+		t.Fatalf("Rev = %d, want %d", rAfter1.Rev, rBefore.Rev+1)
+	}
+	if len(rAfter1.Devices) != 1 || rAfter1.Devices[0].Key != adminKey || rAfter1.Devices[0].Name != "macbook" {
+		t.Fatalf("Room.Devices mutated: %+v", rAfter1.Devices)
+	}
+	if lr, ok, err := s.Lookup(adminKey); err != nil || !ok || !lr.IsDevice() || lr.IsNode() {
+		t.Fatalf("Lookup(old dual key) = (%+v, %v, %v), want Device-only", lr, ok, err)
+	}
+	if lr, ok, err := s.Lookup(origHostKey); err != nil || !ok || lr.IsDevice() || !lr.IsNode() || lr.Node.Name != "macbook" {
+		t.Fatalf("Lookup(new node key) = (%+v, %v, %v), want Node-only macbook", lr, ok, err)
+	}
+
+	// 2. Non-Ed25519 rotation (e.g. ecdsa-sha2-nistp256, proving algorithm-agnosticism
+	//    and that newKey != HostKey is allowed and never overwrites non-empty HostKey).
+	ecKey := newECDSAKey(t)
+	rotEC, err := s.RotateNodeKey(room.ID, origHostKey, ecKey)
+	if err != nil {
+		t.Fatalf("RotateNodeKey(ecdsa): %v", err)
+	}
+	if rotEC.Key != ecKey || rotEC.HostKey != origHostKey {
+		t.Fatalf("ecdsa rotation = %+v, want Key=%q HostKey=%q", rotEC, ecKey, origHostKey)
+	}
+	// Previous node-only key origHostKey is no longer indexed.
+	if lr, ok, err := s.Lookup(origHostKey); err != nil || ok {
+		t.Fatalf("Lookup(released node key) = (%+v, %v, %v), want not found", lr, ok, err)
+	}
+	if lr, ok, err := s.Lookup(ecKey); err != nil || !ok || !lr.IsNode() || lr.Node.HostKey != origHostKey {
+		t.Fatalf("Lookup(ecdsa key) = (%+v, %v, %v)", lr, ok, err)
+	}
+
+	// 3. Backfill HostKey ONLY when HostKey == "" and newKey is ssh-ed25519.
+	nodeNoHK := newKey(t)
+	if _, err := s.AddNode(room.ID, nodeNoHK, "worker"); err != nil {
+		t.Fatal(err)
+	}
+	// Rotating empty HostKey to ECDSA leaves HostKey empty.
+	ecKey2 := newECDSAKey(t)
+	w1, err := s.RotateNodeKey(room.ID, nodeNoHK, ecKey2)
+	if err != nil || w1.Key != ecKey2 || w1.HostKey != "" {
+		t.Fatalf("RotateNodeKey(empty HostKey -> ecdsa) = (%+v, %v), want empty HostKey", w1, err)
+	}
+	// Rotating empty HostKey to Ed25519 backfills HostKey = newKey.
+	edKey2 := newKey(t)
+	w2, err := s.RotateNodeKey(room.ID, ecKey2, edKey2)
+	if err != nil || w2.Key != edKey2 || w2.HostKey != edKey2 {
+		t.Fatalf("RotateNodeKey(empty HostKey -> ed25519) = (%+v, %v), want HostKey=%q", w2, err, edKey2)
+	}
+	// Rotating non-empty HostKey to another Ed25519 preserves original HostKey.
+	edKey3 := newKey(t)
+	w3, err := s.RotateNodeKey(room.ID, edKey2, edKey3)
+	if err != nil || w3.Key != edKey3 || w3.HostKey != edKey2 {
+		t.Fatalf("RotateNodeKey(non-empty HostKey -> ed25519) = (%+v, %v), want preserved HostKey=%q", w3, err, edKey2)
+	}
+
+	// 4. Error cases: ErrNoRoom, ErrNoMember, ErrKeyTaken (other room / sibling node), invalid keys.
+	if _, err := s.RotateNodeKey("no-such-room", edKey3, newKey(t)); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("missing room: %v, want ErrNoRoom", err)
+	}
+	if _, err := s.RotateNodeKey(room.ID, adminKey, newKey(t)); !errors.Is(err, ErrNoMember) {
+		t.Fatalf("device-only key: %v, want ErrNoMember", err)
+	}
+	if _, err := s.RotateNodeKey(room.ID, newKey(t), newKey(t)); !errors.Is(err, ErrNoMember) {
+		t.Fatalf("unknown old key: %v, want ErrNoMember", err)
+	}
+	if _, err := s.RotateNodeKey(room.ID, edKey3, otherRoomKey); !errors.Is(err, ErrKeyTaken) {
+		t.Fatalf("other room key: %v, want ErrKeyTaken", err)
+	}
+	if _, err := s.RotateNodeKey(room.ID, edKey3, ecKey); !errors.Is(err, ErrKeyTaken) {
+		t.Fatalf("sibling node key: %v, want ErrKeyTaken", err)
+	}
+	if _, err := s.RotateNodeKey(room.ID, "not-a-key", newKey(t)); err == nil {
+		t.Fatal("invalid old key accepted")
+	}
+	if _, err := s.RotateNodeKey(room.ID, edKey3, "not-a-key"); err == nil {
+		t.Fatal("invalid new key accepted")
+	}
+}
+
+func testEnrollNodeHostKey(t *testing.T, s Store) {
+	t.Helper()
+	room, err := s.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	k1 := newKey(t)
+	n1, err := s.EnrollNode(room.ID, k1, EnrollNodeOptions{
+		ExpectedRev: room.Rev,
+		Name:        "host-node",
+		HostKey:     "  " + k1 + "\n",
+		Restricted:  true,
+	})
+	if err != nil || n1.HostKey != k1 || n1.Name != "host-node" || !n1.Restricted {
+		t.Fatalf("EnrollNode(HostKey) = (%+v, %v)", n1, err)
+	}
+	r1, _, _ := s.Room(room.ID)
+	if r1.Rev != room.Rev+1 {
+		t.Fatalf("Rev after EnrollNode(HostKey) = %d, want %d", r1.Rev, room.Rev+1)
+	}
+	// Re-enrolling with a different HostKey must NOT overwrite existing non-empty HostKey or bump Rev.
+	otherHK := newKey(t)
+	n1Again, err := s.EnrollNode(room.ID, k1, EnrollNodeOptions{HostKey: otherHK})
+	if err != nil || n1Again.HostKey != k1 {
+		t.Fatalf("re-enroll overwrote HostKey: (%+v, %v)", n1Again, err)
+	}
+	if r2, _, _ := s.Room(room.ID); r2.Rev != r1.Rev {
+		t.Fatalf("re-enroll no-op bumped Rev %d -> %d", r1.Rev, r2.Rev)
+	}
+
+	// Existing node with empty HostKey gets backfilled on EnrollNode with HostKey.
+	k2 := newKey(t)
+	if n2, err := s.EnrollNode(room.ID, k2, EnrollNodeOptions{Name: "legacy-node"}); err != nil || n2.HostKey != "" {
+		t.Fatalf("EnrollNode(no HostKey) = (%+v, %v)", n2, err)
+	}
+	r3, _, _ := s.Room(room.ID)
+	n2Fill, err := s.EnrollNode(room.ID, k2, EnrollNodeOptions{HostKey: k2})
+	if err != nil || n2Fill.HostKey != k2 {
+		t.Fatalf("EnrollNode(backfill HostKey) = (%+v, %v)", n2Fill, err)
+	}
+	if r4, _, _ := s.Room(room.ID); r4.Rev != r3.Rev+1 {
+		t.Fatalf("backfill Rev = %d, want %d", r4.Rev, r3.Rev+1)
 	}
 }

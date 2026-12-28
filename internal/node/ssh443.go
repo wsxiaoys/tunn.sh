@@ -70,9 +70,16 @@ func ssh443AutoProxyCommand(cfg Config) string {
 	return ssh443.AutoProxyCommand(ssh443Exe(), cfg.Server, ssh443URL(cfg), ssh443Identities(cfg))
 }
 
-// ssh443Identities returns only explicit -i identity flags from the node's ssh
-// command; non-explicit ~/.ssh/config IdentityFile and IdentityAgent entries
-// are resolved inside `_ssh443` using `--relay`.
+// ssh443Identities returns the explicit -i identity flags for the :443 bridge.
+// When the node is using its unified host_ed25519 identity, only that key is
+// passed so `_ssh443` authenticates strictly with host_ed25519 without
+// consulting ssh-agent or ~/.ssh/config. Otherwise, only explicit -i flags
+// from the node's ssh command are passed; non-explicit ~/.ssh/config
+// IdentityFile and IdentityAgent entries are resolved inside `_ssh443` using
+// `--relay`.
 func ssh443Identities(cfg Config) []string {
+	if useHostKeyActive(cfg) {
+		return []string{HostKeyPath(cfg.DataDir)}
+	}
 	return ssh443.IdentityFlags(cfg.SSH)
 }

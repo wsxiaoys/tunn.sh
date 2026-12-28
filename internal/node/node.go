@@ -118,6 +118,30 @@ type Config struct {
 	// self-upgrade re-exec).
 	ExtraDaemonArgs []string
 
+	// UseHostKey forces the isolated <DataDir>/host_ed25519 SSH uplink when
+	// cfg.SSH is default plain "ssh" (even before prefs.json is persisted, e.g.
+	// after --enroll-only or during an in-process key rotation reconnect).
+	UseHostKey bool
+
+	// NoSSHIdentity tells InstallSSHConfig that this node is Restricted (or
+	// should omit IdentityFile from ~/.ssh/config.d/tunn.conf so ~/.ssh/config
+	// and ssh-agent / Secretive handle authentication).
+	NoSSHIdentity bool
+
+	// HasLocalDevice records that this machine is also a room Device (e.g. a
+	// workstation enrolled via --enroll-ticket or rotated from a dual Device+Node
+	// key) so `Host <relay>` stays free of IdentityFile even when Restricted is
+	// off and `Host *.tunn` pins isolated <DataDir>/host_ed25519.
+	HasLocalDevice bool
+
+	// Foreground marks ephemeral foreground runs (`tunn connect -f`), which
+	// must not auto-migrate legacy SSH keys or run crash-recovery probes.
+	Foreground bool
+
+	// crashRecoveryProbe marks an internal one-shot Run probe attempting
+	// <DataDir>/host_ed25519 after a legacy-key auth failure.
+	crashRecoveryProbe bool
+
 	// hooks injects test seams without mutating package-level state. Nil in
 	// production; every accessor on *nodeHooks is nil-safe.
 	hooks *nodeHooks
@@ -316,8 +340,17 @@ func Run(ctx context.Context, cfg Config) error {
 		ctx, stopEventWatch = watchStopEvent(ctx, cfg.StateDir)
 		defer stopEventWatch()
 	}
+	hostKeyExisted := false
+	if strings.TrimSpace(cfg.DataDir) != "" {
+		_, hostKeyStatErr := os.Stat(HostKeyPath(cfg.DataDir))
+		hostKeyExisted = hostKeyStatErr == nil
+	}
+	var checkIdentityErr error
 	if err := CheckIdentity(cfg); err != nil {
-		return &FatalError{Msg: err.Error()}
+		if !canCrashRecoverHostKey(cfg, hostKeyExisted) {
+			return &FatalError{Msg: err.Error()}
+		}
+		checkIdentityErr = err
 	}
 	// Live runtime state: once we hold the lock we own $state/daemon.json and
 	// remove it on a clean exit, so a stopped daemon leaves no stale file for
@@ -432,12 +465,32 @@ func Run(ctx context.Context, cfg Config) error {
 	// genuine netmon change.
 	useFallback, triedFallback := resetSSH443(cfg)
 	lastWorkingFallback := false
+	probingHostKey := false
+	probedHostKey := false
+	if checkIdentityErr != nil {
+		fmt.Fprintf(cfg.Log, "tunn.sh: legacy SSH identity unavailable (%v); probing %s\n",
+			checkIdentityErr, HostKeyPath(cfg.DataDir))
+		probingHostKey = true
+		probedHostKey = true
+	}
 	for {
 		start := time.Now()
 		attemptConnected := false
 		srv.lastConnectedFallback.Store(useFallback)
-		err := cfg.hooks.connect()(ctx, cfg, srv, direct, &attemptConnected, useFallback)
+		attemptCfg := cfg
+		if probingHostKey {
+			attemptCfg.UseHostKey = true
+			attemptCfg.crashRecoveryProbe = true
+		}
+		err := cfg.hooks.connect()(ctx, attemptCfg, srv, direct, &attemptConnected, useFallback)
 		if attemptConnected {
+			if probingHostKey {
+				// Crash recovery probe succeeded: stay on isolated host_ed25519
+				// for all subsequent reconnects.
+				cfg.UseHostKey = true
+				probingHostKey = false
+				checkIdentityErr = nil
+			}
 			everConnected = true
 			lastWorkingFallback = srv.lastConnectedFallback.Load()
 			if lastWorkingFallback {
@@ -447,6 +500,13 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 		if ctx.Err() != nil {
 			return nil
+		}
+		if errors.Is(err, errKeyRotated) {
+			// Server committed RotateNodeKey and local prefs were updated:
+			// reconnect immediately using isolated host_ed25519 without backoff.
+			cfg.UseHostKey = true
+			backoff = initBackoff
+			continue
 		}
 		if errors.Is(err, errTunnelNetChanged) {
 			// watchTunnel tore the relay tunnel down because a netmon event
@@ -460,20 +520,43 @@ func Run(ctx context.Context, cfg Config) error {
 			useFallback, triedFallback = resetSSH443(cfg)
 			continue
 		}
+		if !attemptConnected && !probingHostKey && !probedHostKey &&
+			canCrashRecoverHostKey(cfg, hostKeyExisted) && isAuthFailureError(err) {
+			// Legacy auth failed while <DataDir>/host_ed25519 already exists:
+			// probe connecting with host_ed25519 once in case a previous rotation
+			// committed on the server right before a local crash.
+			fmt.Fprintf(cfg.Log, "tunn.sh: legacy SSH auth failed (%v); probing %s\n",
+				err, HostKeyPath(cfg.DataDir))
+			probingHostKey = true
+			probedHostKey = true
+			if !useFallback {
+				useFallback, triedFallback = resetSSH443(cfg)
+			}
+			continue
+		}
 		var fatal *FatalError
 		if errors.As(err, &fatal) {
+			if probingHostKey && checkIdentityErr != nil {
+				return &FatalError{Msg: checkIdentityErr.Error()}
+			}
 			return err
 		}
 		if !attemptConnected {
 			// Direct :22 failure in auto mode: retry over :443 at once,
 			// without sleeping, whether this is the initial connect or a
 			// reconnect after roaming onto a :22-blocked network.
-			if mode := cfg.hooks.ssh443Policy(cfg.DataDir); mode == "auto" && !triedFallback && ssh443Applies(cfg) {
+			if mode := cfg.hooks.ssh443Policy(cfg.DataDir); mode == "auto" && !triedFallback && ssh443Applies(attemptCfg) {
 				triedFallback = true
 				useFallback = true
 				fmt.Fprintf(cfg.Log, "tunn.sh: could not reach %s over :22 (%v); retrying over :443\n",
 					cfg.Server, errOr(err, "closed"))
 				continue
+			}
+			if probingHostKey {
+				probingHostKey = false
+				if checkIdentityErr != nil {
+					return &FatalError{Msg: checkIdentityErr.Error()}
+				}
 			}
 		}
 		if !everConnected {
@@ -586,6 +669,9 @@ func watchChanges(changes <-chan netmon.Change) <-chan netmon.Change {
 // CheckIdentity verifies that the SSH identity key stock ssh would use for
 // cfg.Server is usable unattended (unencrypted or loaded in ssh-agent).
 func CheckIdentity(cfg Config) error {
+	if useHostKeyActive(cfg) {
+		return nil
+	}
 	host, port := splitServer(cfg.Server)
 	if host == "" {
 		return nil

@@ -1407,3 +1407,103 @@ func TestConnRecvBoundsLine(t *testing.T) {
 		}
 	})
 }
+
+func TestRotateKeyMessagesAndTranscript(t *testing.T) {
+	t.Parallel()
+	// TypeWelcome with NodeKey and RotateChallenge round-trips; empty values are omitted.
+	w := Msg{Type: TypeWelcome, Version: Version, Room: "r1", Name: "n1", NodeKey: "ssh-ed25519 AAAA", RotateChallenge: "nonce123"}
+	b, err := json.Marshal(w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"node_key":"ssh-ed25519 AAAA"`) {
+		t.Fatalf("welcome JSON missing node_key: %s", b)
+	}
+	if !strings.Contains(string(b), `"rotate_challenge":"nonce123"`) {
+		t.Fatalf("welcome JSON missing rotate_challenge: %s", b)
+	}
+	var gotW Msg
+	if err := json.Unmarshal(b, &gotW); err != nil || gotW.NodeKey != w.NodeKey || gotW.RotateChallenge != "nonce123" {
+		t.Fatalf("unmarshal welcome = (%+v, %v)", gotW, err)
+	}
+	bEmpty, err := json.Marshal(Msg{Type: TypeWelcome, Version: Version, Room: "r1", Name: "n1"})
+	if err != nil || strings.Contains(string(bEmpty), "rotate_challenge") || strings.Contains(string(bEmpty), "node_key") {
+		t.Fatalf("empty NodeKey/RotateChallenge must be omitted: %s (%v)", bEmpty, err)
+	}
+
+	// TypeRotateKey & TypeRotateKeyAck round-trip cleanly.
+	req := Msg{Type: TypeRotateKey, NewKey: "ssh-ed25519 AAAA", Sig: "c2ln", Challenge: "nonce123"}
+	bReq, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotReq Msg
+	if err := json.Unmarshal(bReq, &gotReq); err != nil || gotReq.Type != TypeRotateKey ||
+		gotReq.NewKey != req.NewKey || gotReq.Sig != req.Sig || gotReq.Challenge != req.Challenge {
+		t.Fatalf("rotate_key round-trip = (%+v, %v)", gotReq, err)
+	}
+
+	ack := Msg{Type: TypeRotateKeyAck, OK: true, IsDevice: true, Restricted: true, NodeName: "macbook"}
+	bAck, err := json.Marshal(ack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotAck Msg
+	if err := json.Unmarshal(bAck, &gotAck); err != nil || gotAck.Type != TypeRotateKeyAck ||
+		!gotAck.OK || !gotAck.IsDevice || !gotAck.Restricted || gotAck.NodeName != "macbook" || gotAck.Error != "" {
+		t.Fatalf("rotate_key_ack round-trip = (%+v, %v)", gotAck, err)
+	}
+
+	// Transcript is domain-separated and newline-delimited.
+	tr := string(RotateKeyTranscript("room-1", "ssh-ed25519 OLD", "ssh-ed25519 NEW", "chal"))
+	want := "tunn.sh/node-rotate-key/v1\nroom-1\nssh-ed25519 OLD\nssh-ed25519 NEW\nchal"
+	if tr != want {
+		t.Fatalf("RotateKeyTranscript = %q, want %q", tr, want)
+	}
+}
+
+func TestSelfRestrictedAndSelfIsDeviceJSON(t *testing.T) {
+	// Omitted when nil (backward-compatible with old servers/nodes).
+	bNil, err := json.Marshal(Msg{Type: TypeKeys})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(bNil), "self_restricted") || strings.Contains(string(bNil), "self_is_device") {
+		t.Fatalf("nil pointers should be omitted: %s", bNil)
+	}
+	var gotNil Msg
+	if err := json.Unmarshal(bNil, &gotNil); err != nil {
+		t.Fatal(err)
+	}
+	if gotNil.SelfRestricted != nil || gotNil.SelfIsDevice != nil {
+		t.Fatalf("got non-nil pointers from omitted JSON: %+v", gotNil)
+	}
+
+	// Explicit false and true round-trip distinctly from nil.
+	tr, fl := true, false
+	for _, tc := range []struct {
+		typeName string
+		r, d     bool
+	}{
+		{TypeWelcome, true, true},
+		{TypeKeys, false, true},
+		{TypeKeys, false, false},
+	} {
+		rVal, dVal := tc.r, tc.d
+		msg := Msg{Type: tc.typeName, SelfRestricted: &rVal, SelfIsDevice: &dVal}
+		b, err := json.Marshal(msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got Msg
+		if err := json.Unmarshal(b, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.SelfRestricted == nil || *got.SelfRestricted != tc.r ||
+			got.SelfIsDevice == nil || *got.SelfIsDevice != tc.d {
+			t.Fatalf("round-trip %s (%v,%v) got (%v,%v) from %s",
+				tc.typeName, tc.r, tc.d, got.SelfRestricted, got.SelfIsDevice, b)
+		}
+	}
+	_, _ = tr, fl
+}

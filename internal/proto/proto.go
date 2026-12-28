@@ -69,9 +69,28 @@ const (
 	// TypeNote is a node → server live replacement of the node's short
 	// description parsed from ~/.config/tunn.sh/NOTES.md frontmatter (Msg.Note).
 	// An empty Note clears the node's description. An old server ignores it.
-	TypeNote  = "note"
-	TypeError = "error" // server → node, fatal; the server hangs up
+	TypeNote = "note"
+	// TypeRotateKey is a node → server proof-of-possession request to rotate
+	// the node's room-member key to Msg.NewKey (signed over RotateKeyTranscript
+	// using the per-connection RotateChallenge from TypeWelcome).
+	TypeRotateKey = "rotate_key"
+	// TypeRotateKeyAck is the server → node reply to TypeRotateKey carrying
+	// OK / Error plus the node's IsDevice, Restricted, and NodeName metadata.
+	TypeRotateKeyAck = "rotate_key_ack"
+	TypeError        = "error" // server → node, fatal; the server hangs up
 )
+
+// RotateKeyDomain is the domain-separation prefix for TypeRotateKey
+// proof-of-possession signatures.
+const RotateKeyDomain = "tunn.sh/node-rotate-key/v1"
+
+// RotateKeyTranscript returns the canonical domain-separated transcript signed
+// by newKey's private key to prove possession during TypeRotateKey. Both
+// oldKey and newKey must be normalized authorized_keys strings ("type base64",
+// no comment or trailing newline).
+func RotateKeyTranscript(roomID, oldKey, newKey, challenge string) []byte {
+	return []byte(RotateKeyDomain + "\n" + roomID + "\n" + oldKey + "\n" + newKey + "\n" + challenge)
+}
 
 // AgentsBlob is an end-to-end encrypted and host-signed agent snapshot carried
 // in TypeAgents and `info --json`. The edge relays and stores it without
@@ -152,6 +171,11 @@ type Msg struct {
 	// welcome
 	Room string `json:"room,omitempty"`
 	Name string `json:"name,omitempty"`
+	// NodeKey is the normalized authorized_keys public key the node authenticated
+	// with on this connection. Additive and omitempty: an old node ignores it and
+	// an old server omits it. Needed by nodes computing RotateKeyTranscript
+	// without inspecting OpenSSH's negotiated identity.
+	NodeKey string `json:"node_key,omitempty"`
 	// Build is the sha256 of the tunn client the server serves for this
 	// node's platform, so the node can replace itself when the server
 	// publishes a newer build. "" when the server has none for the platform.
@@ -164,6 +188,10 @@ type Msg struct {
 	// StreamSignal yamux streams on this node's tunnel (non-restricted nodes
 	// only). Additive and omitempty: an old server omits it.
 	SignalStream bool `json:"signal_stream,omitempty"`
+	// RotateChallenge is a per-connection random nonce advertised by servers
+	// that support TypeRotateKey proof-of-possession key rotation. Additive
+	// and omitempty: an old node ignores it and an old server omits it.
+	RotateChallenge string `json:"rotate_challenge,omitempty"`
 
 	// welcome, keys: public keys (authorized_keys format) allowed to open an
 	// inner SSH session on this node.
@@ -172,6 +200,14 @@ type Msg struct {
 	// into Live Activity / Live Status summaries, instructing the node to
 	// attach desensitized AgentCounts on TypeAgents.
 	LiveCounts bool `json:"live_counts,omitempty"`
+	// SelfRestricted reports the receiving node's own Restricted state in
+	// TypeWelcome and TypeKeys so persistent host_ed25519 daemons can keep
+	// ~/.ssh/config.d/tunn.conf in sync live when Restricted is toggled.
+	// Pointer so old servers omitting it are distinguishable from explicit false.
+	SelfRestricted *bool `json:"self_restricted,omitempty"`
+	// SelfIsDevice reports whether the receiving node's authenticated key is
+	// also a registered room Device in TypeWelcome and TypeKeys.
+	SelfIsDevice *bool `json:"self_is_device,omitempty"`
 
 	// agents (node → server live sealed agent snapshot and one-shot alerts)
 	Seq     uint64         `json:"seq,omitempty"`
@@ -180,7 +216,18 @@ type Msg struct {
 	Alert   *AlertEnvelope `json:"alert,omitempty"`
 	Dismiss *AlertDismiss  `json:"dismiss,omitempty"`
 
-	// error
+	// rotate_key (node → server)
+	NewKey    string `json:"new_key,omitempty"`
+	Sig       string `json:"sig,omitempty"`
+	Challenge string `json:"challenge,omitempty"`
+
+	// rotate_key_ack (server → node)
+	OK         bool   `json:"ok,omitempty"`
+	IsDevice   bool   `json:"is_device,omitempty"`
+	Restricted bool   `json:"restricted,omitempty"`
+	NodeName   string `json:"node_name,omitempty"`
+
+	// error (and rotate_key_ack failure reason)
 	Error string `json:"error,omitempty"`
 }
 

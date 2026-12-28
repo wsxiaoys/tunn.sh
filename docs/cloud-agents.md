@@ -18,16 +18,21 @@ Connect this environment to my tunn.sh room:
 
 ## 2. Authorize the key in `ssh tunn.sh`
 
-When the agent prints its public key, open `ssh tunn.sh` on your computer and
-add it:
+When the agent prints its public key, authorize it from your computer:
 
-- **Recommended (no room admin):** press **[1] nodes → a** and paste the public
-  key. A node-only key can run `ssh tunn.sh info` and reach every online node
-  in the room via `<node>.tunn`, but **cannot** open the room TUI, add or
-  revoke keys, pair devices, or close the room. (It will show as `offline` in
-  the nodes tab because the sandbox isn't running `tunn connect`.)
+- **Recommended (no room admin):** add the key as a node via the SSH CLI:
+
+  ```sh
+  ssh tunn.sh node add --name <agent-name> --key '<public-key>'
+  ```
+
+  (Or omit `--key` to pipe the public key on stdin.) A node-only key can run
+  `ssh tunn.sh info` and reach every online node in the room via `<node>.tunn`,
+  but **cannot** open the room TUI, add or revoke keys, pair devices, or close
+  the room. (It will show as `offline` in the nodes tab because the sandbox
+  isn't running `tunn connect`.)
 - **Full room access:** if the environment is fully trusted as one of your own
-  devices, add it under **[2] devices → a** instead.
+  devices, open `ssh tunn.sh` and add it under **[2] devices → a** instead.
 
 Reply to the agent once the key is added.
 

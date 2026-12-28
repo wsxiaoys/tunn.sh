@@ -909,3 +909,252 @@ func TestSnippetEdgeCasesCRLFAndUnterminatedAndSymlink(t *testing.T) {
 		t.Fatalf("symlinked ~/.ssh/config was replaced with a regular file")
 	}
 }
+
+func TestIdentityFileOmittedAndSpacedRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	// 1. Routing-only block (empty identity) omits IdentityFile completely and
+	// Refresh keeps it omitted.
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, ".ssh", "config")
+	if _, err := installFor("unix", cfgPath, "tunn.sh", "", "", true, ""); err != nil {
+		t.Fatalf("installFor empty identity: %v", err)
+	}
+	incBytes, err := os.ReadFile(IncludePath(cfgPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(incBytes), "IdentityFile") {
+		t.Fatalf("routing-only tunn.conf must not contain IdentityFile:\n%s", string(incBytes))
+	}
+	if _, err := refreshFor("unix", cfgPath, "tunn.sh", ""); err != nil {
+		t.Fatalf("refreshFor empty identity: %v", err)
+	}
+	incAfter, err := os.ReadFile(IncludePath(cfgPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(incAfter), "IdentityFile") {
+		t.Fatalf("Refresh added IdentityFile to routing-only tunn.conf:\n%s", string(incAfter))
+	}
+
+	// 2. Spaced Windows path is normalized to forward slashes, double-quoted,
+	// and round-trips through Refresh with changed == false (no double-quoting).
+	winDir := t.TempDir()
+	winCfg := filepath.Join(winDir, ".ssh", "config")
+	winKey := `C:\Users\Alice Smith\.local\share\tunn.sh\host_ed25519`
+	winBin := `C:\Users\Alice Smith\.cache\tunn.sh\tunn.exe`
+	if _, err := installFor("windows", winCfg, "tunn.sh", "", winKey, true, winBin); err != nil {
+		t.Fatalf("installFor windows spaced identity: %v", err)
+	}
+	winInc, err := os.ReadFile(IncludePath(winCfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLine := `  IdentityFile "C:/Users/Alice Smith/.local/share/tunn.sh/host_ed25519"` + "\n"
+	if strings.Count(string(winInc), wantLine) != 2 {
+		t.Fatalf("expected 2 occurrences of %q in windows tunn.conf:\n%s", wantLine, string(winInc))
+	}
+	changed, err := refreshFor("windows", winCfg, "tunn.sh", winBin)
+	if err != nil {
+		t.Fatalf("refreshFor windows spaced identity: %v", err)
+	}
+	if changed {
+		after, _ := os.ReadFile(IncludePath(winCfg))
+		t.Fatalf("Refresh unexpectedly changed spaced identity tunn.conf:\nbefore:\n%s\nafter:\n%s", string(winInc), string(after))
+	}
+}
+
+func TestInstalledIdentity(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, ".ssh", "config")
+
+	if id, ok := InstalledIdentity(cfgPath); ok || id != "" {
+		t.Fatalf("InstalledIdentity(missing) = (%q, %v), want (\"\", false)", id, ok)
+	}
+
+	if _, err := installFor("unix", cfgPath, "tunn.sh", "", "", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if id, ok := InstalledIdentity(cfgPath); !ok || id != "" {
+		t.Fatalf("InstalledIdentity(routing-only) = (%q, %v), want (\"\", true)", id, ok)
+	}
+
+	spaced := `C:/Users/Alice Smith/.local/share/tunn.sh/host_ed25519`
+	if _, err := installFor("windows", cfgPath, "tunn.sh", "", spaced, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if id, ok := InstalledIdentity(cfgPath); !ok || id != spaced {
+		t.Fatalf("InstalledIdentity(spaced) = (%q, %v), want (%q, true)", id, ok, spaced)
+	}
+}
+
+func TestDialBlockSplitCombinations(t *testing.T) {
+	t.Parallel()
+
+	hostKey := "/home/dev/.local/share/tunn.sh/host_ed25519"
+	iso := IsolatedIdentity(hostKey)
+	if empty := IsolatedIdentity("   "); empty != (HostIdentity{}) {
+		t.Fatalf("IsolatedIdentity(blank) = %+v, want zero value", empty)
+	}
+
+	splitStanzas := func(t *testing.T, blk string) (relayStanza, targetStanza string) {
+		t.Helper()
+		i := strings.Index(blk, "Host *.tunn\n")
+		if i < 0 {
+			t.Fatalf("missing Host *.tunn stanza:\n%s", blk)
+		}
+		return blk[:i], blk[i:]
+	}
+
+	cases := []struct {
+		name       string
+		relayID    HostIdentity
+		targetID   HostIdentity
+		wantRelay  bool
+		wantTarget bool
+	}{
+		{
+			name:       "neither_pinned",
+			relayID:    HostIdentity{},
+			targetID:   HostIdentity{},
+			wantRelay:  false,
+			wantTarget: false,
+		},
+		{
+			name:       "target_only_pinned_device_unrestricted",
+			relayID:    HostIdentity{},
+			targetID:   iso,
+			wantRelay:  false,
+			wantTarget: true,
+		},
+		{
+			name:       "both_pinned_headless_unrestricted",
+			relayID:    iso,
+			targetID:   iso,
+			wantRelay:  true,
+			wantTarget: true,
+		},
+		{
+			name:       "relay_only_pinned",
+			relayID:    iso,
+			targetID:   HostIdentity{},
+			wantRelay:  true,
+			wantTarget: false,
+		},
+		{
+			name:       "blank_file_omits_orphan_isolated_flags",
+			relayID:    HostIdentity{File: " ", IdentitiesOnly: true, IdentityAgent: "none"},
+			targetID:   HostIdentity{File: "", IdentitiesOnly: true, IdentityAgent: "none"},
+			wantRelay:  false,
+			wantTarget: false,
+		},
+	}
+
+	wantLines := "  IdentityFile " + hostKey + "\n  IdentitiesOnly yes\n  IdentityAgent none\n"
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			blk := DialBlockSplit("tunn.sh", "", tc.relayID, tc.targetID)
+			relayPart, targetPart := splitStanzas(t, blk)
+
+			if tc.wantRelay {
+				if !strings.Contains(relayPart, wantLines) {
+					t.Errorf("Host tunn.sh missing isolated identity lines:\n%s", relayPart)
+				}
+			} else {
+				for _, forbid := range []string{"IdentityFile", "IdentitiesOnly", "IdentityAgent"} {
+					if strings.Contains(relayPart, forbid) {
+						t.Errorf("Host tunn.sh unexpectedly contains %q:\n%s", forbid, relayPart)
+					}
+				}
+			}
+
+			if tc.wantTarget {
+				if !strings.Contains(targetPart, wantLines) {
+					t.Errorf("Host *.tunn missing isolated identity lines:\n%s", targetPart)
+				}
+			} else {
+				for _, forbid := range []string{"IdentityFile", "IdentitiesOnly", "IdentityAgent"} {
+					if strings.Contains(targetPart, forbid) {
+						t.Errorf("Host *.tunn unexpectedly contains %q:\n%s", forbid, targetPart)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestRefreshPreservesSplitIdentitiesAndWindowsSpaces(t *testing.T) {
+	t.Parallel()
+
+	// 1. Unix split block: Host tunn.sh routing-only, Host *.tunn isolated host_ed25519.
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, ".ssh", "config")
+	hostKey := "/Users/alice/.local/share/tunn.sh/host_ed25519"
+	if changed, err := installSplitFor("unix", cfgPath, "tunn.sh", "", HostIdentity{}, IsolatedIdentity(hostKey), true, ""); err != nil || !changed {
+		t.Fatalf("installSplitFor unix: changed=%v err=%v", changed, err)
+	}
+	before, err := os.ReadFile(IncludePath(cfgPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Refresh must be an idempotent no-op and must NOT copy IdentityFile into Host tunn.sh.
+	if changed, err := refreshFor("unix", cfgPath, "tunn.sh", ""); err != nil || changed {
+		after, _ := os.ReadFile(IncludePath(cfgPath))
+		t.Fatalf("refreshFor unix split: changed=%v err=%v\nbefore:\n%s\nafter:\n%s", changed, err, before, after)
+	}
+	idx := strings.Index(string(before), "Host *.tunn\n")
+	if idx < 0 {
+		t.Fatalf("missing Host *.tunn:\n%s", before)
+	}
+	relayPart, targetPart := string(before)[:idx], string(before)[idx:]
+	if strings.Contains(relayPart, "IdentityFile") || strings.Contains(relayPart, "IdentitiesOnly") || strings.Contains(relayPart, "IdentityAgent") {
+		t.Fatalf("Host tunn.sh leaked identity directives:\n%s", relayPart)
+	}
+	wantTarget := "  IdentityFile " + hostKey + "\n  IdentitiesOnly yes\n  IdentityAgent none\n"
+	if !strings.Contains(targetPart, wantTarget) {
+		t.Fatalf("Host *.tunn missing isolated identity directives:\n%s", targetPart)
+	}
+
+	// 2. Non-default port with split block preserves Port + split identities.
+	portDir := t.TempDir()
+	portCfg := filepath.Join(portDir, ".ssh", "config")
+	if _, err := installSplitFor("unix", portCfg, "tunn.sh", "2222", HostIdentity{}, IsolatedIdentity(hostKey), true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := refreshFor("unix", portCfg, "tunn.sh", ""); err != nil || changed {
+		t.Fatalf("refreshFor custom port split: changed=%v err=%v", changed, err)
+	}
+	portInc, _ := os.ReadFile(IncludePath(portCfg))
+	if !strings.Contains(string(portInc), "  Port 2222\n") || !strings.Contains(string(portInc), wantTarget) {
+		t.Fatalf("custom port split block unexpected:\n%s", portInc)
+	}
+
+	// 3. Windows split block with spaces in both host_ed25519 and tunn.exe paths.
+	winDir := t.TempDir()
+	winCfg := filepath.Join(winDir, ".ssh", "config")
+	winKey := `C:\Users\Alice Smith\.local\share\tunn.sh\host_ed25519`
+	winBin := `C:\Users\Alice Smith\.cache\tunn.sh\tunn.exe`
+	if changed, err := installSplitFor("windows", winCfg, "tunn.sh", "", HostIdentity{}, IsolatedIdentity(winKey), true, winBin); err != nil || !changed {
+		t.Fatalf("installSplitFor windows: changed=%v err=%v", changed, err)
+	}
+	winInc, err := os.ReadFile(IncludePath(winCfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantWinTarget := `  IdentityFile "C:/Users/Alice Smith/.local/share/tunn.sh/host_ed25519"` + "\n  IdentitiesOnly yes\n  IdentityAgent none\n"
+	wIdx := strings.Index(string(winInc), "Host *.tunn\n")
+	if wIdx < 0 {
+		t.Fatalf("windows split missing Host *.tunn:\n%s", winInc)
+	}
+	if strings.Contains(string(winInc)[:wIdx], "IdentityFile") {
+		t.Fatalf("windows Host tunn.sh unexpectedly contains IdentityFile:\n%s", string(winInc)[:wIdx])
+	}
+	if !strings.Contains(string(winInc)[wIdx:], wantWinTarget) {
+		t.Fatalf("windows Host *.tunn missing quoted isolated identity:\n%s", string(winInc)[wIdx:])
+	}
+	if changed, err := refreshFor("windows", winCfg, "tunn.sh", winBin); err != nil || changed {
+		after, _ := os.ReadFile(IncludePath(winCfg))
+		t.Fatalf("refreshFor windows split: changed=%v err=%v\nbefore:\n%s\nafter:\n%s", changed, err, winInc, after)
+	}
+}

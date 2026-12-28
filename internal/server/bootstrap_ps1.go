@@ -266,10 +266,20 @@ func bootstrapScriptPS1(pub Public, clients *clientSet, dlBaseURL string, opts c
 	if dlBaseURL != "" {
 		progress = "$ProgressPreference = 'SilentlyContinue'\n"
 	}
+	deferredEnroll := opts.enrollTicket != "" || opts.code != ""
 	var args []string
 	args = append(args, "connect", "--relay", psq(pub.Jump()))
 	if opts.foreground {
 		args = append(args, "--foreground")
+	}
+	if opts.enrollTicket != "" {
+		args = append(args, "--enroll-ticket", psq(opts.enrollTicket))
+	}
+	if opts.code != "" {
+		args = append(args, "--code", psq(formatConnectCode(opts.code)))
+	}
+	if deferredEnroll && opts.name != "" {
+		args = append(args, "--name", psq(opts.name))
 	}
 	if opts.shell != "" {
 		args = append(args, "--shell", psq(opts.shell))
@@ -304,11 +314,9 @@ try {
 `
 }
 
-func deniedScriptPS1(pub Public, key string) string {
+func deniedScriptPS1(pub Public, _ string) string {
 	msg := "tunn.sh: this machine's SSH key is not authorized as a node.\n" +
-		"Authorize it from the room's TUI (a device key, " + pub.SSH() + ", [1] nodes -> a):\n\n" +
-		"  " + key + "\n\n" +
-		"Or join with an invite code minted there ([1] nodes -> i):\n\n" +
+		"Mint an invite code in the room's TUI (a device key, " + pub.SSH() + ", [1] nodes -> i), then run:\n\n" +
 		"  " + pub.SSH() + " connect --ps1 --code <code> | Out-String | iex\n"
 	return "& {\n[Console]::Error.WriteLine(" + psq(msg) + ")\nexit 1\n}\n"
 }

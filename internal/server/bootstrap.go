@@ -271,32 +271,46 @@ func bootstrapScript(pub Public, clients *clientSet, dlBaseURL string, opts conn
 	if !ok {
 		return noClientScript
 	}
-	// The bootstrapper execs the foreground verb: `_daemon` when the caller asked
-	// for --foreground (debug/CI), `connect` otherwise (onboard + install).
+	// The bootstrapper execs `connect` when local enrollment is deferred
+	// (--enroll-ticket or --code) or in normal install mode, and `_daemon`
+	// when an already-enrolled node asked for --foreground (debug/CI).
+	deferredEnroll := opts.enrollTicket != "" || opts.code != ""
 	verb := "connect"
-	if opts.foreground {
+	if opts.foreground && !deferredEnroll {
 		verb = "_daemon"
 	}
-	shell := ""
+	var extra strings.Builder
+	if opts.foreground && deferredEnroll {
+		extra.WriteString(" --foreground")
+	}
+	if opts.enrollTicket != "" {
+		extra.WriteString(" --enroll-ticket ")
+		extra.WriteString(shq(opts.enrollTicket))
+	}
+	if opts.code != "" {
+		extra.WriteString(" --code ")
+		extra.WriteString(shq(formatConnectCode(opts.code)))
+	}
+	if deferredEnroll && opts.name != "" {
+		extra.WriteString(" --name ")
+		extra.WriteString(shq(opts.name))
+	}
 	if opts.shell != "" {
-		shell = " --shell " + shq(opts.shell)
+		extra.WriteString(" --shell ")
+		extra.WriteString(shq(opts.shell))
 	}
 	return `#!/bin/sh
 # tunn.sh bootstrapper — pipe me to sh:  ` + pub.SSH() + ` connect | sh
 set -eu
-` + fetch + `TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache exec "$bin" ` + verb + ` --relay ` + shq(pub.Jump()) + shell + "\n"
+` + fetch + `TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache exec "$bin" ` + verb + ` --relay ` + shq(pub.Jump()) + extra.String() + "\n"
 }
 
-// deniedScript tells an unauthorized machine how to get authorized.
-func deniedScript(pub Public, key string) string {
+// deniedScript tells an unauthorized machine how to join with an invite code.
+func deniedScript(pub Public, _ string) string {
 	return `#!/bin/sh
 cat >&2 <<'EOF'
 tunn.sh: this machine's SSH key is not authorized as a node.
-Authorize it from the room's TUI (a device key, ` + pub.SSH() + `, [1] nodes → a):
-
-  ` + key + `
-
-Or join with an invite code minted there ([1] nodes → i):
+Mint an invite code in the room's TUI (a device key, ` + pub.SSH() + `, [1] nodes → i), then run:
 
   ` + pub.SSH() + ` connect --code <code> | sh
 

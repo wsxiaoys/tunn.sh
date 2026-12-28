@@ -81,7 +81,7 @@ func (s *Server) handleSession(sess ssh.Session) {
 	case "info":
 		code = s.cmdInfoWithLookup(sess, args[1:], res, ok)
 	case "download":
-		code = s.cmdDownloadWithLookup(sess, args[1:], ok)
+		code = s.cmdDownload(sess, args[1:])
 	case "install":
 		code = s.cmdInstall(sess, args[1:])
 	case "sync":

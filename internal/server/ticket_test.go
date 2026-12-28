@@ -56,6 +56,23 @@ func TestTicketMintVerify(t *testing.T) {
 		t.Fatalf("verifyTicket(rev=0 at exp) = (%+v, %v)", claims, err)
 	}
 
+	if !claims.isRestricted() {
+		t.Fatalf("default ticketClaims.isRestricted() = false, want true")
+	}
+	// Explicit Restricted: false and Restricted: true round-trip cleanly.
+	for _, wantRes := range []bool{false, true} {
+		v := wantRes
+		c := ticketClaims{RoomID: "amber-otter-123456", Exp: now.Add(5 * time.Minute).Unix(), Restricted: &v}
+		b, err := json.Marshal(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got ticketClaims
+		if err := json.Unmarshal(b, &got); err != nil || got.Restricted == nil || got.isRestricted() != wantRes {
+			t.Fatalf("Restricted=%v round-trip = (%+v, %v)", wantRes, got, err)
+		}
+	}
+
 	if _, err := s1.verifyTicket(tok, now.Add(5*time.Minute+time.Second)); !errors.Is(err, errTicketExpired) {
 		t.Fatalf("expired = %v, want errTicketExpired", err)
 	}
