@@ -2,8 +2,8 @@ import 'dart:async';
 import 'dart:isolate';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/native/tunn_ffi_isolate_ops.dart';
 import 'package:tunn_app/core/native/tunn_ffi_worker.dart';
-import 'package:tunn_app/core/native/tunn_native_library.dart';
 
 import '../../support/native_test_helpers.dart';
 

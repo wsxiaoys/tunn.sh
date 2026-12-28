@@ -5,7 +5,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
-import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';

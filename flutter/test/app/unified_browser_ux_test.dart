@@ -221,7 +221,6 @@ void main() {
           theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
           home: BrowserPage(
             workspace: workspace,
-            roomController: room,
             palette: palette,
           ),
         ),

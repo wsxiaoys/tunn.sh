@@ -18,10 +18,6 @@ import 'package:tunn_app/features/room/domain/room_repository.dart';
 /// `forwardLocal`) drives the two-hop connection unchanged.
 const String roomRelayHostId = 'tunn.room.relay';
 
-/// The `RoomTarget.id` a node is addressed by, so an already-open session is
-/// reused when the same node is tapped twice.
-String roomNodeHostId(String nodeName) => 'tunn.room.node.$nodeName';
-
 enum RoomStatus { loading, needsSetup, connecting, ready, error }
 
 /// Where a pairing-link onboarding stands.

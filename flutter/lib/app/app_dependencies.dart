@@ -14,6 +14,7 @@ import 'package:tunn_app/core/domain/browser_view_pool.dart';
 import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/domain/terminal_event.dart';
+import 'package:tunn_app/core/native/tunn_ffi_isolate_ops.dart';
 import 'package:tunn_app/core/native/tunn_native_library.dart';
 import 'package:tunn_app/core/platform/share_handoff_service.dart';
 import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
@@ -46,7 +47,9 @@ import 'package:tunn_app/features/room/data/pairing_client.dart';
 import 'package:tunn_app/features/room/data/ping_probe.dart';
 import 'package:tunn_app/features/room/data/room_agents_codec.dart';
 import 'package:tunn_app/features/room/data/secure_room_repository.dart';
+import 'package:tunn_app/features/room/data/tunn_dial_probe.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
+import 'package:tunn_app/features/room/domain/dial_probe.dart';
 import 'package:tunn_app/features/room/domain/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
 import 'package:tunn_app/features/room/domain/netcheck_result.dart';
@@ -57,9 +60,12 @@ import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/domain/room_management.dart';
 import 'package:tunn_app/features/room/domain/room_watch_source.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/features/room/presentation/room_management_controller.dart';
 import 'package:tunn_app/features/sftp/data/dart_ssh_sftp_repository.dart';
+import 'package:tunn_app/features/sftp/data/demo_sftp_repository.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
 import 'package:tunn_app/features/terminal/data/dart_ssh_terminal_repository.dart';
+import 'package:tunn_app/features/terminal/data/demo_ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/data/kv_compose_draft_repository.dart';
 import 'package:tunn_app/features/terminal/data/native_network_connectivity.dart';
 import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
@@ -77,6 +83,13 @@ typedef TerminalOpenCall = ({
   String? previewSnippet,
   String? previewTimestamp,
   AgentState? previewAlertState,
+});
+
+/// Bundle of local, network-free repositories and target for the in-app demo.
+typedef DemoSessionRepositories = ({
+  SshTerminalRepository terminalRepository,
+  SftpRepository sftpRepository,
+  RoomTarget target,
 });
 
 void _logDiagEvent(TerminalEvent event) {
@@ -107,6 +120,8 @@ class AppDependencies {
     required this.shareHandoffService,
     required this.netcheckProbe,
     required this.pingProbe,
+    required this.dialProbe,
+    required this.createDemoRepositories,
     required this.clock,
     required this.relayHostKey,
     required this.inboxRepository,
@@ -116,6 +131,7 @@ class AppDependencies {
     required this.dialLibrary,
     required this.roomWatch,
     required this.roomManagementService,
+    required this.roomManagementController,
     required this.pushController,
     required this.liveActivityController,
     required this.latencyTracker,
@@ -203,7 +219,9 @@ class AppDependencies {
     disposers.add(roomController.dispose);
 
     final roomManagementService = NativeRoomManagementService(
-      roomController: roomController,
+      readRoom: () => roomController.room,
+      readIdentity: () => roomController.identity,
+      readRelay: () => roomController.relay,
       repository: roomRepository,
     );
     final pushService = PigeonPushService();
@@ -248,8 +266,12 @@ class AppDependencies {
         ? null
         : () => resetRelayOffUiThread(dialLibrary);
 
+    final sftpRepository = DartSshSftpRepository(
+      resolveBastionHost: resolveBastionHost,
+    );
     final terminalRepository = DartSshTerminalRepository(
       resolveBastionHost: resolveBastionHost,
+      openSharedSftp: sftpRepository.openShared,
       eventSink: diagEventSink,
     );
     final workspaceController = TerminalWorkspaceController(
@@ -259,10 +281,6 @@ class AppDependencies {
       resetRelay: resetRelay,
     );
     disposers.add(workspaceController.dispose);
-
-    final sftpRepository = DartSshSftpRepository(
-      resolveBastionHost: resolveBastionHost,
-    );
     final BrowserStorage browserStorage = BrowserStorageRepository(kvStore);
     final InboxRepository inboxRepository = KvInboxRepository(kvStore);
 
@@ -333,6 +351,8 @@ class AppDependencies {
     ShareHandoffService? shareHandoffService,
     NetcheckProbe? netcheckProbe,
     PingProbe? pingProbe,
+    DialProbe? dialProbe,
+    DemoSessionRepositories Function()? createDemoRepositories,
     InboxRepository? inboxRepository,
     BrowserSocksProxy? socksProxy,
     SystemVpnService? systemVpn,
@@ -341,6 +361,7 @@ class AppDependencies {
     Future<void> Function()? resetRelay,
     RoomWatchSource? roomWatch,
     RoomManagementService? roomManagementService,
+    RoomManagementController? roomManagementController,
     PushController? pushController,
     LiveActivityController? liveActivityController,
     ResumeLatencyTracker? latencyTracker,
@@ -432,6 +453,39 @@ class AppDependencies {
           return created;
         })();
 
+    final resolvedDialProbe =
+        dialProbe ??
+        (dialLibrary == null
+            ? null
+            : TunnDialProbe(NativeTunnDial(dialLibrary)));
+
+    final resolvedDemoFactory =
+        createDemoRepositories ??
+        () {
+          const demoSftp = DemoSftpRepository();
+          return (
+            terminalRepository: DemoSshTerminalRepository(
+              fallback: terminalRepository,
+              sftpRepository: demoSftp,
+            ),
+            sftpRepository: demoSftp,
+            target: demoRoomTarget,
+          );
+        };
+
+    final resolvedRoomManagement =
+        roomManagementController ??
+        (roomManagementService == null
+            ? null
+            : (() {
+                final created = RoomManagementController(
+                  service: roomManagementService,
+                  clock: clock,
+                );
+                disposers.add(created.dispose);
+                return created;
+              })());
+
     return AppDependencies._(
       themeController: themeController,
       roomController: roomController,
@@ -449,6 +503,8 @@ class AppDependencies {
       shareHandoffService: shareHandoffService ?? PlatformShareHandoffService(),
       netcheckProbe: netcheckProbe ?? const _UnavailableNetcheckProbe(),
       pingProbe: pingProbe ?? const _UnavailablePingProbe(),
+      dialProbe: resolvedDialProbe,
+      createDemoRepositories: resolvedDemoFactory,
       clock: clock,
       relayHostKey: relayHostKey,
       inboxRepository: inboxRepository,
@@ -458,6 +514,7 @@ class AppDependencies {
       dialLibrary: dialLibrary,
       roomWatch: roomWatch,
       roomManagementService: roomManagementService,
+      roomManagementController: resolvedRoomManagement,
       pushController: pushController,
       liveActivityController: liveActivityController,
       latencyTracker: latencyTracker,
@@ -483,6 +540,8 @@ class AppDependencies {
   final ShareHandoffService shareHandoffService;
   final NetcheckProbe netcheckProbe;
   final PingProbe pingProbe;
+  final DialProbe? dialProbe;
+  final DemoSessionRepositories Function() createDemoRepositories;
   final DateTime Function() clock;
   final String relayHostKey;
 
@@ -493,6 +552,7 @@ class AppDependencies {
   final TunnDialBackend? dialLibrary;
   final RoomWatchSource? roomWatch;
   final RoomManagementService? roomManagementService;
+  final RoomManagementController? roomManagementController;
   final PushController? pushController;
   final LiveActivityController? liveActivityController;
   final ResumeLatencyTracker? latencyTracker;

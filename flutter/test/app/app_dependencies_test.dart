@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_dependencies.dart';
 import 'package:tunn_app/app/app_route_state.dart';
+import 'package:tunn_app/core/demo_mode.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/core/vpn/system_vpn_service.dart';
@@ -17,6 +18,7 @@ import 'package:tunn_app/features/terminal/domain/network_connectivity.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 import '../support/core_doubles.dart';
+import '../support/mock_room_management_service.dart';
 import '../support/room_doubles.dart';
 import '../support/sftp_doubles.dart';
 import '../support/terminal_doubles.dart';
@@ -207,6 +209,58 @@ void main() {
         expect(deps.browserWorkspace.isDisposed, isTrue);
         expect(socksProxy.isRunning, isFalse);
         expect(deps.dispose, returnsNormally);
+      },
+    );
+
+    test(
+      'owns RoomManagementController lifecycle, creates DialProbe from dialLibrary, and supplies demo repositories',
+      () async {
+        final roomController = RoomController(
+          InMemoryRoomRepository(paired: true),
+          FakeRoomClient(
+            info: const RoomInfo(room: 'ab12', self: 'dev', nodes: []),
+          ),
+        );
+        await roomController.init();
+        addTearDown(roomController.dispose);
+
+        final terminalRepo = FakeTerminalRepository.noNetwork();
+        final workspace = TerminalWorkspaceController(terminalRepo);
+        addTearDown(workspace.dispose);
+        final theme = ThemeController(InMemoryThemePreferences());
+        addTearDown(theme.dispose);
+
+        final mgmtService = MockRoomManagementService();
+        final deps = AppDependencies.create(
+          themeController: theme,
+          roomController: roomController,
+          terminalRepository: terminalRepo,
+          workspaceController: workspace,
+          sftpRepository: NoNetworkSftpRepository(),
+          browserStorage: BrowserStorageRepository(MemoryKvStore()),
+          dialLibrary: FakeTunnDialBackend('{}'),
+          roomManagementService: mgmtService,
+        );
+
+        expect(deps.dialProbe, isNotNull);
+        expect(deps.roomManagementController, isNotNull);
+
+        final demo = deps.createDemoRepositories();
+        expect(demo.target, demoRoomTarget);
+        final demoSession = await demo.terminalRepository.connect(
+          demo.target,
+          columns: 80,
+          rows: 24,
+        );
+        await demoSession.close();
+
+        // Disposing AppDependencies disposes the owned RoomManagementController.
+        final mgmt = deps.roomManagementController!;
+        deps.dispose();
+        expect(
+          () => mgmt.addListener(() {}),
+          throwsFlutterError,
+        );
       },
     );
   });

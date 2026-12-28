@@ -21,7 +21,7 @@ import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/core/domain/inline_comment.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_compose_draft_binder.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_file_path_resolver.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
+import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/core/presentation/inline_comments/inline_comments_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page_deps.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_prompt_delivery.dart';

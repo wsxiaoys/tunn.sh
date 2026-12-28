@@ -57,7 +57,9 @@ class _ControlPlaneHarness {
     );
     roomController = RoomController(repository, roomClient);
     service = NativeRoomManagementService(
-      roomController: roomController,
+      readRoom: () => roomController.room,
+      readIdentity: () => roomController.identity,
+      readRelay: () => roomController.relay,
       repository: repository,
       clock: () => _fixedNow,
       invoke: _invoke,

@@ -5,13 +5,13 @@ import 'package:tunn_app/core/presentation/agent_harness_icon.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
+import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_folder_browser_view.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_new_tab_view.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_list_items.dart';
 
-export 'package:tunn_app/features/terminal/domain/agent_display.dart'
+export 'package:tunn_app/core/domain/agent_display.dart'
     show agentStatusLabel, agentStatusSubtitle;
 export 'package:tunn_app/features/terminal/presentation/widgets/terminal_folder_browser_view.dart'
     show

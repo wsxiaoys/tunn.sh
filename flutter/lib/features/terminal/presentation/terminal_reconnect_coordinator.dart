@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_connection_status.dart';
 
 /// Owns the terminal's automatic reconnect state machine, exponential backoff,
 /// and foreground/background lifecycle transitions.

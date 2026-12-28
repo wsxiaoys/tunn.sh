@@ -32,6 +32,13 @@ final RegExp _domainLayerPattern = RegExp(r'^(?:features/[^/]+|core)/domain/');
 final RegExp _featurePresentationPattern = RegExp(
   r'^features/[^/]+/presentation/',
 );
+final RegExp _featureDataPattern = RegExp(r'^features/([^/]+)/data/');
+final RegExp _strictDataLayerPattern = RegExp(
+  r'^(?:features/[^/]+|core)/data/',
+);
+final RegExp _strictPresentationLayerPattern = RegExp(
+  r'^(?:features/[^/]+|core)/presentation/',
+);
 final RegExp _dataLayerPattern = RegExp(r'(?:^|/)data/');
 final RegExp _presentationLayerPattern = RegExp(r'(?:^|/)presentation/');
 final RegExp _featureNamePattern = RegExp(r'^features/([^/]+)/');
@@ -214,6 +221,123 @@ void main() {
         );
       },
     );
+
+    test(
+      'data/ (features/*/data/ and core/data/) never depends on presentation/ (features/*/presentation/ or core/presentation/)',
+      () {
+        final violations = <String>[];
+
+        for (final file in libFiles) {
+          if (!_strictDataLayerPattern.hasMatch(file)) continue;
+          for (final directive in directivesByFile[file]!) {
+            final target = directive.internalPath;
+            if (target == null) continue;
+            if (_strictPresentationLayerPattern.hasMatch(target)) {
+              violations.add(
+                '  $file -> $target (${directive.kind} \'${directive.rawUri}\')',
+              );
+            }
+          }
+        }
+
+        expect(
+          violations,
+          isEmpty,
+          reason:
+              'data/ must never depend on presentation/:\n'
+              '${violations.join('\n')}',
+        );
+      },
+    );
+
+    test(
+      'app/ (outside app_dependencies.dart) never directly imports features/*/data/ or core/ssh/',
+      () {
+        final violations = <String>[];
+
+        for (final file in libFiles) {
+          if (!file.startsWith('app/') || file == 'app/app_dependencies.dart') {
+            continue;
+          }
+          for (final directive in directivesByFile[file]!) {
+            final target = directive.internalPath;
+            if (target == null) continue;
+            if (_featureDataPattern.hasMatch(target) ||
+                target.startsWith('core/ssh/')) {
+              violations.add(
+                '  $file -> $target (${directive.kind} \'${directive.rawUri}\')',
+              );
+            }
+          }
+        }
+
+        expect(
+          violations,
+          isEmpty,
+          reason:
+              'Only app/app_dependencies.dart (composition root) may import '
+              'features/*/data/ or core/ssh/:\n'
+              '${violations.join('\n')}',
+        );
+      },
+    );
+
+    test(
+      'features/*/data/ never directly imports another feature\'s data/',
+      () {
+        final violations = <String>[];
+
+        for (final file in libFiles) {
+          final srcMatch = _featureDataPattern.firstMatch(file);
+          if (srcMatch == null) continue;
+          final srcFeature = srcMatch.group(1)!;
+          for (final directive in directivesByFile[file]!) {
+            final target = directive.internalPath;
+            if (target == null) continue;
+            final dstMatch = _featureDataPattern.firstMatch(target);
+            if (dstMatch != null && dstMatch.group(1) != srcFeature) {
+              violations.add(
+                '  $file -> $target (${directive.kind} \'${directive.rawUri}\')',
+              );
+            }
+          }
+        }
+
+        expect(
+          violations,
+          isEmpty,
+          reason:
+              'features/*/data/ must not import another feature\'s data/ '
+              'directly (decouple via domain interfaces or compose in '
+              'app_dependencies.dart):\n'
+              '${violations.join('\n')}',
+        );
+      },
+    );
+
+    test('file-level import/export graph in flutter/lib/ is strictly acyclic', () {
+      final fileGraph = <String, Set<String>>{};
+      for (final file in libFiles) {
+        final targets = fileGraph.putIfAbsent(file, () => <String>{});
+        for (final directive in directivesByFile[file]!) {
+          final target = directive.internalPath;
+          if (target == null || target == file) continue;
+          targets.add(target);
+          fileGraph.putIfAbsent(target, () => <String>{});
+        }
+      }
+
+      final cycles = _findCycles(fileGraph);
+      if (cycles.isNotEmpty) {
+        final report = StringBuffer(
+          'File-level Dart import cycle(s) detected in flutter/lib/:\n',
+        );
+        for (final path in cycles) {
+          report.writeln('  Cycle: ${path.join(' -> ')}');
+        }
+        fail(report.toString());
+      }
+    });
 
     test('features/ never reverse-depends on app/', () {
       final violations = <String>[];

@@ -9,10 +9,7 @@ import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_surface_state.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
-import 'package:tunn_app/features/room/domain/room_info.dart';
-import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
-import '../../support/room_doubles.dart';
 import 'browser_test_support.dart';
 
 void main() {
@@ -107,20 +104,6 @@ void main() {
   });
 
   group('BrowserPage loading unification', () {
-    Future<RoomController> readyRoom() async {
-      final room = RoomController(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(
-          info: const RoomInfo(
-            room: 'ab12',
-            self: 'dev',
-            nodes: [RoomNode(name: 'workstation-a', status: NodeStatus.online)],
-          ),
-        ),
-      );
-      await room.init();
-      return room;
-    }
 
     testWidgets(
       'first load suppresses AppBar LinearProgressIndicator while _ConnectingOverlay is shown',
@@ -135,7 +118,6 @@ void main() {
           },
         );
         addTearDown(workspace.dispose);
-        final room = await readyRoom();
         await workspace.ensureProxy();
         await workspace.openUrl('http://workstation-a.tunn:3000/');
 
@@ -143,7 +125,6 @@ void main() {
           MaterialApp(
             home: BrowserPage(
               workspace: workspace,
-              roomController: room,
               palette: AppPalette.tunn,
             ),
           ),
@@ -178,7 +159,6 @@ void main() {
           },
         );
         addTearDown(workspace.dispose);
-        final room = await readyRoom();
         await workspace.ensureProxy();
         await workspace.openUrl('http://workstation-a.tunn:3000/');
 
@@ -186,7 +166,6 @@ void main() {
           MaterialApp(
             home: BrowserPage(
               workspace: workspace,
-              roomController: room,
               palette: AppPalette.tunn,
             ),
           ),
@@ -234,14 +213,12 @@ void main() {
           createDriver: FakeBrowserWebViewDriver.new,
         );
         addTearDown(workspace.dispose);
-        final room = await readyRoom();
         unawaited(workspace.openUrl('http://workstation-a.tunn:3000/'));
 
         await tester.pumpWidget(
           MaterialApp(
             home: BrowserPage(
               workspace: workspace,
-              roomController: room,
               palette: AppPalette.tunn,
             ),
           ),
@@ -271,7 +248,6 @@ void main() {
           },
         );
         addTearDown(workspace.dispose);
-        final room = await readyRoom();
         await workspace.ensureProxy();
         await workspace.openUrl('http://workstation-a.tunn:3000/');
 
@@ -279,7 +255,6 @@ void main() {
           MaterialApp(
             home: BrowserPage(
               workspace: workspace,
-              roomController: room,
               palette: AppPalette.tunn,
             ),
           ),

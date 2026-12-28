@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
+import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/features/alerts/domain/agent_alert_event.dart';
 import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.dart';
 import 'package:tunn_app/features/push/domain/push_models.dart';

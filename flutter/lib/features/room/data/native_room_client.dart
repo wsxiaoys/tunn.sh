@@ -2,16 +2,10 @@ import 'dart:convert';
 
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/native/tunn_ffi_worker.dart';
+import 'package:tunn_app/core/native/tunn_relay_exec.dart';
 import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
-
-/// The relay's SSH username. tunn.sh authenticates callers by public key and
-/// ignores the username, but the client wants a non-empty one. It matches the
-/// username [NativeTunnDial] passes to `tunn_dial_start`, so the room refresh and
-/// the terminal open authenticate as the same principal and share the engine's
-/// pooled relay connection.
-const _relayUsername = 'tunn.sh';
 
 /// Runs `tunn_room_info` and resolves its raw JSON reply, or null when the
 /// embedded engine (or those symbols) is unavailable. It is a seam so a test can
@@ -62,7 +56,7 @@ class NativeRoomClient implements RoomClient {
         : _relayHostKey;
     final raw = await _invoke(
       relay: relay.endpoint,
-      user: _relayUsername,
+      user: defaultRelayUsername,
       keyPem: identity.privateKeyPem,
       relayHostKey: effectiveHostKey,
     );

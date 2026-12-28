@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
@@ -13,6 +14,7 @@ import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_connection_status.dart';
 import 'package:tunn_app/features/terminal/presentation/remote_git_branch_resolver.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_ctrl_coordinator.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_ctrl_polling_policy.dart';
@@ -25,18 +27,12 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_transpo
 import 'package:tunn_app/features/terminal/presentation/terminal_tunnel_route_tracker.dart';
 import 'package:vt/vt.dart';
 
+export 'package:tunn_app/features/terminal/domain/terminal_connection_status.dart'
+    show TerminalConnectionStatus;
 export 'package:tunn_app/features/terminal/presentation/terminal_ctrl_polling_policy.dart'
     show TerminalCtrlPollingPolicy;
 export 'package:tunn_app/features/terminal/presentation/terminal_session_io_bridge.dart'
     show defaultLockedTerminalColumns;
-
-enum TerminalConnectionStatus {
-  idle,
-  connecting,
-  connected,
-  disconnected,
-  failed,
-}
 
 class TerminalSessionController extends ChangeNotifier {
   static const Duration defaultLinkResumeHardTimeout = Duration(seconds: 8);

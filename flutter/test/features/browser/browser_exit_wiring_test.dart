@@ -1836,7 +1836,7 @@ void main() {
     );
 
     testWidgets(
-      'BrowserPage._syncNodes skips empty update when room is null during loading/error, but propagates on needsSetup or host key rotation',
+      'BrowserWorkspaceController.syncRoom skips empty update when room is null during loading/error, propagates once on room update or host key rotation, and tears down on needsSetup',
       (tester) async {
         final vpn = _FakeSystemVpnService()
           ..currentState = const SystemVpnSnapshot(
@@ -1847,21 +1847,24 @@ void main() {
           );
         addTearDown(vpn.close);
 
-        final workspace = BrowserWorkspaceController(
-          startProxy: () async => testSocksEndpoint,
-          systemVpn: vpn,
-        );
-        addTearDown(workspace.dispose);
-        await tester.pump();
-        expect(workspace.isSystemVpnActive, isTrue);
-        expect(workspace.exitNodeName, 'tokyo-vps');
-
         final fetchCompleter = Completer<RoomInfo>();
         final roomController = RoomController(
           InMemoryRoomRepository(paired: true),
           _DeferredRoomClient(() => fetchCompleter.future),
         );
         addTearDown(roomController.dispose);
+
+        final workspace = BrowserWorkspaceController(
+          roomController: roomController,
+          startProxy: () async => testSocksEndpoint,
+          systemVpn: vpn,
+        );
+        addTearDown(workspace.dispose);
+        roomController.addListener(workspace.syncRoom);
+        addTearDown(() => roomController.removeListener(workspace.syncRoom));
+        await tester.pump();
+        expect(workspace.isSystemVpnActive, isTrue);
+        expect(workspace.exitNodeName, 'tokyo-vps');
 
         await tester.pumpWidget(
           MaterialApp(
@@ -1871,12 +1874,12 @@ void main() {
             ),
             home: BrowserPage(
               workspace: workspace,
-              roomController: roomController,
               palette: AppPalette.tunn,
               tabBodyBuilder: (_, _) => const SizedBox.shrink(),
             ),
           ),
         );
+        workspace.syncRoom();
         await tester.pump();
 
         // Status is loading with room == null -> must NOT call updateNodes([])
@@ -1901,7 +1904,7 @@ void main() {
         expect(vpn.updateNodesCalls, isEmpty);
         expect(workspace.exitNodeName, 'tokyo-vps');
 
-        // Apply a loaded room with tokyo-vps -> propagated and exit kept.
+        // Apply a loaded room with tokyo-vps -> propagated exactly once and exit kept.
         roomController.applyWatchedRoom(
           const RoomInfo(
             room: 'r1',
@@ -1924,7 +1927,7 @@ void main() {
         ]);
         expect(workspace.exitNodeName, 'tokyo-vps');
 
-        // Rotate host key -> propagated and exit cleared.
+        // Rotate host key -> propagated once and exit cleared.
         roomController.applyWatchedRoom(
           const RoomInfo(
             room: 'r1',
@@ -1940,16 +1943,17 @@ void main() {
           ),
         );
         await tester.pump();
+        expect(vpn.updateNodesCalls, hasLength(2));
         expect(vpn.updateNodesCalls.last, [
           {'name': 'tokyo-vps', 'host_key': 'ssh-ed25519 KEY2'},
         ]);
         expect(workspace.exitNodeName, isNull);
 
-        // Disconnect (needsSetup) -> propagates empty list.
+        // Disconnect (needsSetup) -> tears down VPN and clears nodes.
         await roomController.disconnect();
         await tester.pump();
         expect(roomController.status, RoomStatus.needsSetup);
-        expect(vpn.updateNodesCalls.last, isEmpty);
+        expect(vpn.stopCalls, greaterThanOrEqualTo(1));
         expect(workspace.nodes, isEmpty);
       },
     );
