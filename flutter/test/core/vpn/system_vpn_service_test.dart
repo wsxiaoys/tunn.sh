@@ -196,7 +196,6 @@ void main() {
     test('SystemVpnStartConfig.toBridge encodes all fields', () {
       const config = SystemVpnStartConfig(
         relay: 'tunn.sh',
-        user: 'tunn.sh',
         keyPem: 'KEY',
         relayHostKey: 'ssh-ed25519 AAAA',
         nodes: [
@@ -208,7 +207,6 @@ void main() {
       );
       final bridge = config.toBridge();
       expect(bridge.relay, 'tunn.sh');
-      expect(bridge.user, 'tunn.sh');
       expect(bridge.keyPem, 'KEY');
       expect(bridge.hostKeyLine, 'ssh-ed25519 AAAA');
       expect(bridge.nodes.length, 1);
@@ -243,7 +241,6 @@ void main() {
         service.start(
           const SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'k',
             relayHostKey: '',
             nodes: [],
@@ -287,7 +284,6 @@ void main() {
         final started = await service.start(
           const SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'PEM',
             relayHostKey: 'HK',
             nodes: [

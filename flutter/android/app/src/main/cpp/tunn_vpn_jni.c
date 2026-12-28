@@ -18,7 +18,7 @@ static JavaVM *g_jvm = NULL;
 static pthread_mutex_t g_lib_mu = PTHREAD_MUTEX_INITIALIZER;
 static void *g_lib_handle = NULL;
 static bool g_lib_resolved = false;
-static tunn_ffi_bindings_t g_ffi;
+static tunn_tun_ffi_bindings_t g_ffi;
 
 static pthread_mutex_t g_protect_mu = PTHREAD_MUTEX_INITIALIZER;
 static jobject g_vpn_service = NULL;
@@ -46,8 +46,8 @@ static bool resolve_libtunn_locked(void) {
         }
     }
 
-    if (!tunn_ffi_resolve_all(g_lib_handle, &g_ffi)) {
-        LOGE("dlsym failed while resolving tunn_* symbols from libtunn.so");
+    if (!tunn_ffi_resolve_tun(g_lib_handle, &g_ffi)) {
+        LOGE("dlsym failed while resolving tunn_tun_* / tunn_dial_free symbols from libtunn.so");
         return false;
     }
 
@@ -380,7 +380,6 @@ Java_sh_tunn_app_TunnVpnNative_nativeStart(
     jint fd,
     jint mtu,
     jstring j_relay,
-    jstring j_user,
     jstring j_key_pem,
     jstring j_host_key_line,
     jstring j_nodes_json,
@@ -396,7 +395,6 @@ Java_sh_tunn_app_TunnVpnNative_nativeStart(
     }
 
     const char *relay = borrow_utf(env, j_relay);
-    const char *user = borrow_utf(env, j_user);
     const char *key_pem = borrow_utf(env, j_key_pem);
     const char *host_key_line = borrow_utf(env, j_host_key_line);
     const char *nodes_json = borrow_utf(env, j_nodes_json);
@@ -408,7 +406,6 @@ Java_sh_tunn_app_TunnVpnNative_nativeStart(
         (int)fd,
         (int)mtu,
         relay,
-        user,
         key_pem,
         host_key_line,
         nodes_json,
@@ -417,7 +414,6 @@ Java_sh_tunn_app_TunnVpnNative_nativeStart(
         upstream_dns);
 
     release_utf(env, j_relay, relay);
-    release_utf(env, j_user, user);
     release_utf(env, j_key_pem, key_pem);
     release_utf(env, j_host_key_line, host_key_line);
     release_utf(env, j_nodes_json, nodes_json);
@@ -509,6 +505,18 @@ Java_sh_tunn_app_TunnVpnNative_nativeSetRewriteHosts(
     char *raw = g_ffi.tunn_tun_set_rewrite_hosts(id, origins_json);
     release_utf(env, j_id, id);
     release_utf(env, j_origins_json, origins_json);
+    return take_go_json(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_sh_tunn_app_TunnVpnNative_nativeNotifyNetworkChange(JNIEnv *env, jobject thiz, jstring j_id) {
+    (void)thiz;
+    if (!ensure_libtunn()) {
+        return (*env)->NewStringUTF(env, "{\"error\":\"libtunn.so unavailable\"}");
+    }
+    const char *id = borrow_utf(env, j_id);
+    char *raw = g_ffi.tunn_tun_notify_network_change(id);
+    release_utf(env, j_id, id);
     return take_go_json(env, raw);
 }
 

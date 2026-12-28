@@ -7,7 +7,6 @@ abstract interface class PingProbe {
   Future<PingResult> run({
     required String relay,
     required String target,
-    required String user,
     required String keyPem,
     required String relayHostKey,
   });

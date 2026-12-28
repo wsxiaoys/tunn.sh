@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:collection';
 
 import 'package:flutter/material.dart';
-import 'package:tunn_app/core/native/tunn_relay_exec.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
@@ -212,7 +211,6 @@ class _NetworkDiagnosticsPageState extends State<NetworkDiagnosticsPage> {
       final result = await widget.pingProbe.run(
         relay: _controller.relay.endpoint,
         target: ping.node.name,
-        user: defaultRelayUsername,
         keyPem: identity?.privateKeyPem ?? '',
         relayHostKey: relayHostKey,
       );

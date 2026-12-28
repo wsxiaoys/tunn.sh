@@ -177,7 +177,6 @@ class BridgeVpnNode {
 class BridgeVpnStartConfig {
   BridgeVpnStartConfig({
     required this.relay,
-    required this.user,
     required this.keyPem,
     required this.hostKeyLine,
     required this.nodes,
@@ -187,8 +186,6 @@ class BridgeVpnStartConfig {
   });
 
   String relay;
-
-  String user;
 
   String keyPem;
 
@@ -205,7 +202,6 @@ class BridgeVpnStartConfig {
   List<Object?> _toList() {
     return <Object?>[
       relay,
-      user,
       keyPem,
       hostKeyLine,
       nodes,
@@ -222,13 +218,12 @@ class BridgeVpnStartConfig {
     result as List<Object?>;
     return BridgeVpnStartConfig(
       relay: result[0]! as String,
-      user: result[1]! as String,
-      keyPem: result[2]! as String,
-      hostKeyLine: result[3]! as String,
-      nodes: (result[4]! as List<Object?>).cast<BridgeVpnNode>(),
-      exitNode: result[5]! as String,
-      routePolicy: result[6]! as String,
-      rewriteHosts: (result[7]! as List<Object?>).cast<String>(),
+      keyPem: result[1]! as String,
+      hostKeyLine: result[2]! as String,
+      nodes: (result[3]! as List<Object?>).cast<BridgeVpnNode>(),
+      exitNode: result[4]! as String,
+      routePolicy: result[5]! as String,
+      rewriteHosts: (result[6]! as List<Object?>).cast<String>(),
     );
   }
 
@@ -241,7 +236,7 @@ class BridgeVpnStartConfig {
     if (identical(this, other)) {
       return true;
     }
-    return _deepEquals(relay, other.relay) && _deepEquals(user, other.user) && _deepEquals(keyPem, other.keyPem) && _deepEquals(hostKeyLine, other.hostKeyLine) && _deepEquals(nodes, other.nodes) && _deepEquals(exitNode, other.exitNode) && _deepEquals(routePolicy, other.routePolicy) && _deepEquals(rewriteHosts, other.rewriteHosts);
+    return _deepEquals(relay, other.relay) && _deepEquals(keyPem, other.keyPem) && _deepEquals(hostKeyLine, other.hostKeyLine) && _deepEquals(nodes, other.nodes) && _deepEquals(exitNode, other.exitNode) && _deepEquals(routePolicy, other.routePolicy) && _deepEquals(rewriteHosts, other.rewriteHosts);
   }
 
   @override
@@ -250,7 +245,7 @@ class BridgeVpnStartConfig {
 
   @override
   String toString() {
-    return 'BridgeVpnStartConfig(relay: $relay, user: $user, keyPem: $keyPem, hostKeyLine: $hostKeyLine, nodes: $nodes, exitNode: $exitNode, routePolicy: $routePolicy, rewriteHosts: $rewriteHosts)';
+    return 'BridgeVpnStartConfig(relay: $relay, keyPem: $keyPem, hostKeyLine: $hostKeyLine, nodes: $nodes, exitNode: $exitNode, routePolicy: $routePolicy, rewriteHosts: $rewriteHosts)';
   }
 }
 

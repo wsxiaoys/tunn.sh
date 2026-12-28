@@ -114,6 +114,60 @@ class TunnBrowserWebViewTest {
     }
 
     @Test
+    fun dispatchOpenNewTabEnforcesSchemePolicyForLongPressLinks() {
+        val openedTabs = mutableListOf<String>()
+        val openedExternal = mutableListOf<Uri>()
+
+        fun parseFake(url: String): Uri {
+            val uri = mock(Uri::class.java)
+            val scheme = url.substringBefore(":", missingDelimiterValue = "")
+            whenever(uri.scheme).thenReturn(scheme.ifEmpty { null })
+            whenever(uri.toString()).thenReturn(url)
+            return uri
+        }
+
+        assertEquals(
+            BrowserSchemeDecision.ALLOW_IN_WEBVIEW,
+            TunnBrowserWebView.dispatchOpenNewTab(
+                url = "https://workstation-a.tunn:8080/dashboard",
+                parseUri = ::parseFake,
+                openNewTab = openedTabs::add,
+                openExternal = openedExternal::add,
+            ),
+        )
+        assertEquals(listOf("https://workstation-a.tunn:8080/dashboard"), openedTabs)
+        assertTrue(openedExternal.isEmpty())
+
+        for (extUrl in listOf("mailto:dev@example.com", "tel:+15551234567", "sms:+15551234567")) {
+            assertEquals(
+                BrowserSchemeDecision.OPEN_EXTERNALLY,
+                TunnBrowserWebView.dispatchOpenNewTab(
+                    url = extUrl,
+                    parseUri = ::parseFake,
+                    openNewTab = openedTabs::add,
+                    openExternal = openedExternal::add,
+                ),
+            )
+        }
+        assertEquals(1, openedTabs.size)
+        assertEquals(3, openedExternal.size)
+
+        for (blockedUrl in listOf("file:///etc/passwd", "tunn://pair/abc", "intent://scan/#Intent;end")) {
+            assertEquals(
+                BrowserSchemeDecision.BLOCK,
+                TunnBrowserWebView.dispatchOpenNewTab(
+                    url = blockedUrl,
+                    parseUri = ::parseFake,
+                    openNewTab = openedTabs::add,
+                    openExternal = openedExternal::add,
+                ),
+            )
+        }
+        assertEquals(1, openedTabs.size)
+        assertEquals(3, openedExternal.size)
+    }
+
+    @Test
     fun pooledReuseDecisionReloadsNeverLoadedEntryWhenTargetUrlExists() {
         val decision = pooledReuseDecision(
             hasLoadedOnce = false,

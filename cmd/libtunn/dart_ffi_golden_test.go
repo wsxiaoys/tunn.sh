@@ -282,7 +282,7 @@ func buildLibtunnDartFFIContract(t *testing.T) libtunnDartFFIContractDoc {
 				Name:        "error_empty_command",
 				Description: "tunn_relay_exec rejected empty command with ok:false envelope",
 				ExpectOK:    false,
-				Wire:        rawFromJSONString(t, relayExec("tunn.sh:22", "tunn.sh", "", "", "   ")),
+				Wire:        rawFromJSONString(t, relayExec("tunn.sh:22", "", "", "   ")),
 			},
 			{
 				Name:        "error_remote_failure",

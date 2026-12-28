@@ -184,6 +184,7 @@ internal object TunnBrowserViewPool : TunnBrowserViewPoolHostApi {
         webView.setOnLongClickListener(null)
         webView.setFindListener(null)
         webView.setOnScrollChangeListener(null)
+        webView.setOnTouchListener(null)
     }
 
     fun teardownWebView(webView: WebView) {

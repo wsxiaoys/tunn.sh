@@ -43,7 +43,6 @@ class BridgeVpnNode {
 class BridgeVpnStartConfig {
   const BridgeVpnStartConfig({
     required this.relay,
-    required this.user,
     required this.keyPem,
     required this.hostKeyLine,
     required this.nodes,
@@ -53,7 +52,6 @@ class BridgeVpnStartConfig {
   });
 
   final String relay;
-  final String user;
   final String keyPem;
   final String hostKeyLine;
   final List<BridgeVpnNode> nodes;

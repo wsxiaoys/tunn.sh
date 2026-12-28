@@ -85,7 +85,6 @@ NativePushRelayClient _relayClient({
   invoke:
       ({
         required String relay,
-        required String user,
         required String keyPem,
         required String relayHostKey,
         required String cmd,

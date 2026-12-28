@@ -57,7 +57,6 @@ void main() {
         invoke:
             ({
               required String relay,
-              required String user,
               required String keyPem,
               required String relayHostKey,
               required String cmd,
@@ -153,7 +152,6 @@ void main() {
         invoke:
             ({
               required String relay,
-              required String user,
               required String keyPem,
               required String relayHostKey,
               required String cmd,
@@ -259,7 +257,6 @@ void main() {
         invoke:
             ({
               required String relay,
-              required String user,
               required String keyPem,
               required String relayHostKey,
               required String cmd,

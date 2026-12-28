@@ -444,7 +444,6 @@ void main() {
         systemVpn: vpn,
         buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
           relayHostKey: 'HK',
           nodes: const [],
@@ -488,7 +487,6 @@ void main() {
         systemVpn: vpn,
         buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
           relayHostKey: 'HK',
           nodes: const [],
@@ -717,7 +715,6 @@ void main() {
       );
       final endpoint = proxy.start(
         relay: 'tunn.sh',
-        user: 'tunn',
         keyPem: 'KEY',
       );
 
@@ -740,7 +737,7 @@ void main() {
     test('idle OS disconnected VPN snapshot does not wipe active SOCKS5 exit node', () async {
       final backend = FakeSocksBackend();
       final proxy = TunnSocksProxy(backend);
-      final endpoint = proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'KEY');
+      final endpoint = proxy.start(relay: 'tunn.sh', keyPem: 'KEY');
       final vpn = _TestVpnService();
       addTearDown(vpn.close);
 
@@ -793,7 +790,6 @@ void main() {
         createDriver: driverFactory.call,
         buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
           relayHostKey: 'HK',
           nodes: const [],
@@ -836,7 +832,6 @@ void main() {
         systemVpn: vpnA,
         buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
           relayHostKey: 'HK',
           nodes: const [],
@@ -890,7 +885,6 @@ void main() {
         createDriver: driverFactory.call,
         buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
           relayHostKey: 'HK',
           nodes: const [],
@@ -937,7 +931,6 @@ void main() {
         systemVpn: vpn,
         buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
           relayHostKey: 'HK',
           nodes: const [],
@@ -966,7 +959,6 @@ void main() {
         systemVpn: vpn,
         buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
           relayHostKey: 'HK',
           nodes: const [],
@@ -998,7 +990,7 @@ void main() {
         backend,
         setExitInvoker: (_, _) => socksCompleter.future,
       );
-      final endpoint = proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'K');
+      final endpoint = proxy.start(relay: 'tunn.sh', keyPem: 'K');
       final wsSocks = BrowserWorkspaceController(
         startProxy: () async => endpoint,
         socksProxy: proxy,
@@ -1022,7 +1014,6 @@ void main() {
         systemVpn: vpn,
         buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
           relayHostKey: 'HK',
           nodes: const [],
@@ -1096,7 +1087,6 @@ void main() {
         createDriver: driverFactory.call,
         buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
           relayHostKey: 'HK',
           nodes: const [],
@@ -1154,7 +1144,6 @@ void main() {
         createDriver: driverFactory.call,
         buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
           relayHostKey: 'HK',
           nodes: const [],

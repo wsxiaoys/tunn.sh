@@ -154,7 +154,6 @@ class TunnVpnBridgeTest {
         val params = TunnVpnStartParams.fromBridge(
             BridgeVpnStartConfig(
                 relay = "tunn.sh:22",
-                user = "",
                 keyPem = "KEY",
                 hostKeyLine = "ssh-ed25519 AAAA",
                 nodes = listOf(
@@ -166,7 +165,6 @@ class TunnVpnBridgeTest {
             ),
         )
         assertEquals("tunn.sh:22", params.relay)
-        assertEquals("tunn.sh", params.user)
         assertEquals("KEY", params.keyPEM)
         assertEquals("ssh-ed25519 AAAA", params.hostKeyLine)
         assertEquals("tokyo", params.exitNode)
@@ -219,6 +217,9 @@ class TunnVpnBridgeTest {
         val statusEmptyPolicy = TunnVpnJson.parseStatus("""{"ok":true,"node":"london","status":"peer-relay","policy":""}""")
         assertTrue(statusEmptyPolicy.ok)
         assertEquals("", statusEmptyPolicy.policy)
+
+        val statusMissingOk = TunnVpnJson.parseStatus("""{"node":"london","status":"peer-relay"}""")
+        assertFalse(statusMissingOk.ok)
 
         val badJson = TunnVpnJson.parseOk("not-json")
         assertFalse(badJson.ok)
@@ -282,7 +283,6 @@ class TunnVpnBridgeTest {
             bridge.start(
                 BridgeVpnStartConfig(
                     relay = "tunn.sh:22",
-                    user = "tunn.sh",
                     keyPem = "PEM",
                     hostKeyLine = "",
                     nodes = emptyList(),
@@ -301,7 +301,6 @@ class TunnVpnBridgeTest {
         val startSnap = bridge.start(
             BridgeVpnStartConfig(
                 relay = "tunn.sh:22",
-                user = "tunn.sh",
                 keyPem = "PEM",
                 hostKeyLine = "ssh-ed25519 AAAA",
                 nodes = listOf(BridgeVpnNode(name = "tokyo", hostKey = "ssh-ed25519 BBBB")),
@@ -382,7 +381,6 @@ class TunnVpnBridgeTest {
             bridge.start(
                 BridgeVpnStartConfig(
                     relay = "tunn.sh:22",
-                    user = "tunn.sh",
                     keyPem = "PEM",
                     hostKeyLine = "",
                     nodes = emptyList(),
@@ -416,7 +414,6 @@ class TunnVpnBridgeTest {
                     fd: Int,
                     mtu: Int,
                     relay: String,
-                    user: String,
                     keyPEM: String,
                     hostKeyLine: String,
                     nodesJSON: String,
@@ -457,7 +454,6 @@ class TunnVpnBridgeTest {
 
             val params = TunnVpnStartParams(
                 relay = "tunn.sh:22",
-                user = "tunn.sh",
                 keyPEM = "KEY",
                 hostKeyLine = "ssh-ed25519 AAAA",
                 nodesJSON = "[]",
@@ -526,7 +522,6 @@ class TunnVpnBridgeTest {
                     fd: Int,
                     mtu: Int,
                     relay: String,
-                    user: String,
                     keyPEM: String,
                     hostKeyLine: String,
                     nodesJSON: String,
@@ -559,7 +554,6 @@ class TunnVpnBridgeTest {
 
             val params = TunnVpnStartParams(
                 relay = "tunn.sh:22",
-                user = "tunn.sh",
                 keyPEM = "KEY",
                 hostKeyLine = "ssh-ed25519 AAAA",
                 nodesJSON = "[]",
@@ -611,7 +605,6 @@ class TunnVpnBridgeTest {
                     fd: Int,
                     mtu: Int,
                     relay: String,
-                    user: String,
                     keyPEM: String,
                     hostKeyLine: String,
                     nodesJSON: String,
@@ -651,7 +644,6 @@ class TunnVpnBridgeTest {
 
             val params = TunnVpnStartParams(
                 relay = "tunn.sh:22",
-                user = "tunn.sh",
                 keyPEM = "KEY",
                 hostKeyLine = "ssh-ed25519 AAAA",
                 nodesJSON = "[]",
@@ -714,7 +706,6 @@ class TunnVpnBridgeTest {
                     fd: Int,
                     mtu: Int,
                     relay: String,
-                    user: String,
                     keyPEM: String,
                     hostKeyLine: String,
                     nodesJSON: String,
@@ -751,7 +742,6 @@ class TunnVpnBridgeTest {
 
             val params = TunnVpnStartParams(
                 relay = "tunn.sh:22",
-                user = "tunn.sh",
                 keyPEM = "KEY",
                 hostKeyLine = "ssh-ed25519 AAAA",
                 nodesJSON = "[]",
@@ -816,7 +806,6 @@ class TunnVpnBridgeTest {
                 bridge.start(
                     BridgeVpnStartConfig(
                         relay = "tunn.sh:22",
-                        user = "tunn.sh",
                         keyPem = badKey,
                         hostKeyLine = "",
                         nodes = emptyList(),
@@ -848,7 +837,6 @@ class TunnVpnBridgeTest {
                     fd: Int,
                     mtu: Int,
                     relay: String,
-                    user: String,
                     keyPEM: String,
                     hostKeyLine: String,
                     nodesJSON: String,
@@ -879,7 +867,6 @@ class TunnVpnBridgeTest {
 
             val params = TunnVpnStartParams(
                 relay = "tunn.sh:22",
-                user = "tunn.sh",
                 keyPEM = "KEY",
                 hostKeyLine = "ssh-ed25519 AAAA",
                 nodesJSON = "[]",
@@ -922,7 +909,6 @@ class TunnVpnBridgeTest {
                     fd: Int,
                     mtu: Int,
                     relay: String,
-                    user: String,
                     keyPEM: String,
                     hostKeyLine: String,
                     nodesJSON: String,
@@ -956,7 +942,6 @@ class TunnVpnBridgeTest {
 
             val params = TunnVpnStartParams(
                 relay = "tunn.sh:22",
-                user = "tunn.sh",
                 keyPEM = "KEY",
                 hostKeyLine = "ssh-ed25519 AAAA",
                 nodesJSON = "[]",
@@ -1014,7 +999,6 @@ class TunnVpnBridgeTest {
                     fd: Int,
                     mtu: Int,
                     relay: String,
-                    user: String,
                     keyPEM: String,
                     hostKeyLine: String,
                     nodesJSON: String,
@@ -1050,7 +1034,6 @@ class TunnVpnBridgeTest {
 
             val params = TunnVpnStartParams(
                 relay = "tunn.sh:22",
-                user = "tunn.sh",
                 keyPEM = "KEY",
                 hostKeyLine = "ssh-ed25519 AAAA",
                 nodesJSON = "[]",
@@ -1182,6 +1165,32 @@ class TunnVpnBridgeTest {
                 assertNull(parsed.error)
             } else {
                 assertEquals(wire.getString("error"), parsed.error)
+            }
+        }
+
+        val nodesRows = doc.getJSONArray("nodes_json")
+        assertTrue(nodesRows.length() >= 2)
+        for (i in 0 until nodesRows.length()) {
+            val row = nodesRows.getJSONObject(i)
+            val name = row.getString("name")
+            val rawNodes = row.getJSONArray("nodes")
+            val expectedWire = row.getJSONArray("wire")
+            val bridgeNodes = (0 until rawNodes.length()).map { idx ->
+                val item = rawNodes.getJSONObject(idx)
+                BridgeVpnNode(
+                    name = item.getString("name"),
+                    hostKey = item.getString("host_key"),
+                )
+            }
+            val encoded = TunnVpnStartParams.encodeNodesJson(bridgeNodes)
+            val gotArr = JSONArray(encoded)
+            assertEquals("nodes_json/$name length", expectedWire.length(), gotArr.length())
+            for (idx in 0 until expectedWire.length()) {
+                val gotObj = gotArr.getJSONObject(idx)
+                val wantObj = expectedWire.getJSONObject(idx)
+                assertEquals("nodes_json/$name[$idx] key count", 2, gotObj.length())
+                assertEquals("nodes_json/$name[$idx] name", wantObj.getString("name"), gotObj.getString("name"))
+                assertEquals("nodes_json/$name[$idx] host_key", wantObj.getString("host_key"), gotObj.getString("host_key"))
             }
         }
 

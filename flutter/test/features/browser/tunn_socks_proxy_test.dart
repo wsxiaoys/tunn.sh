@@ -139,7 +139,6 @@ void main() {
 
       final endpoint = proxy.start(
         relay: 'tunn.sh:2222',
-        user: 'tunn.sh',
         keyPem: 'KEY',
         relayHostKey: 'ssh-ed25519 RELAY',
         nodes: const [SocksNode(name: 'laptop', hostKey: 'ssh-ed25519 L')],
@@ -149,7 +148,6 @@ void main() {
       expect(proxy.isRunning, isTrue);
       expect(proxy.endpoint, endpoint);
       expect(backend.starts.single['relay'], 'tunn.sh:2222');
-      expect(backend.starts.single['user'], 'tunn.sh');
       expect(backend.starts.single['keyPem'], 'KEY');
       expect(backend.starts.single['relayHostKey'], 'ssh-ed25519 RELAY');
       expect(backend.starts.single['nodesJson'], '[{"name":"laptop","host_key":"ssh-ed25519 L"}]');
@@ -160,7 +158,7 @@ void main() {
       final proxy = TunnSocksProxy(backend);
 
       expect(
-        () => proxy.start(relay: 'tunn.sh', user: 'tunn.sh', keyPem: ''),
+        () => proxy.start(relay: 'tunn.sh', keyPem: ''),
         throwsA(isA<AppFailure>()),
       );
       expect(proxy.isRunning, isFalse);
@@ -169,7 +167,7 @@ void main() {
 
     test('updates the node list of the running proxy', () {
       final backend = FakeSocksBackend(startReply: _endpointReply);
-      final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
+      final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', keyPem: 'K');
 
       proxy.updateNodes(const [SocksNode(name: 'gpu', hostKey: 'ssh-ed25519 G')]);
 
@@ -182,7 +180,7 @@ void main() {
         startReply: _endpointReply,
         updateReply: '{"error":"unknown socks proxy"}',
       );
-      final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
+      final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', keyPem: 'K');
 
       expect(
         () => proxy.updateNodes(const []),
@@ -205,7 +203,7 @@ void main() {
     test('setRewriteHosts encodes JSON array and passes running addr', () {
       final backend = FakeSocksBackend(startReply: _endpointReply);
       final proxy = TunnSocksProxy(backend)
-        ..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
+        ..start(relay: 'tunn.sh', keyPem: 'K');
 
       proxy.setRewriteHosts(const ['laptop.tunn:5173', 'dev.tunn:3000']);
 
@@ -222,7 +220,7 @@ void main() {
         setRewriteHostsReply: '{"error":"unknown socks proxy"}',
       );
       final proxy = TunnSocksProxy(backend)
-        ..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
+        ..start(relay: 'tunn.sh', keyPem: 'K');
 
       expect(
         () => proxy.setRewriteHosts(const ['laptop.tunn:5173']),
@@ -236,7 +234,7 @@ void main() {
 
       expect(() => proxy.setExitRoute('bypass:86'), throwsA(isA<AppFailure>()));
 
-      proxy.start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
+      proxy.start(relay: 'tunn.sh', keyPem: 'K');
       proxy.setExitRoute('bypass:86');
       expect(backend.exitRouteCalls.single, {
         'addr': '127.0.0.1:54321',
@@ -249,7 +247,7 @@ void main() {
 
     test('resets the proxy keeping its listener', () {
       final backend = FakeSocksBackend(startReply: _endpointReply);
-      final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
+      final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', keyPem: 'K');
 
       final endpoint = proxy.reset();
 
@@ -263,7 +261,7 @@ void main() {
         startReply: _endpointReply,
         resetReply: '{"ok":true,"addr":"127.0.0.1:60000"}',
       );
-      final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
+      final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', keyPem: 'K');
 
       final endpoint = proxy.reset();
 
@@ -278,7 +276,7 @@ void main() {
         startReply: _endpointReply,
         resetReply: '{"ok":true,"addr":"127.0.0.1:54321"}',
       );
-      final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
+      final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', keyPem: 'K');
       final before = proxy.endpoint;
 
       final endpoint = proxy.reset();
@@ -292,7 +290,7 @@ void main() {
         startReply: _endpointReply,
         resetReply: '{"error":"unknown socks proxy"}',
       );
-      final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
+      final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', keyPem: 'K');
 
       expect(proxy.reset, throwsA(isA<AppFailure>()));
     });
@@ -307,7 +305,7 @@ void main() {
           calls.add(addr);
           return gate.future;
         },
-      )..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
+      )..start(relay: 'tunn.sh', keyPem: 'K');
 
       final pending = proxy.resetAsync();
       expect(calls, ['127.0.0.1:54321']);
@@ -325,7 +323,7 @@ void main() {
       final proxy = TunnSocksProxy(
         backend,
         resetInvoker: (_) => gate.future,
-      )..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
+      )..start(relay: 'tunn.sh', keyPem: 'K');
 
       final pending = proxy.resetAsync();
       proxy.stop();
@@ -343,7 +341,7 @@ void main() {
         resetReply: '{"ok":true,"addr":"127.0.0.1:60123"}',
       );
       final proxy = TunnSocksProxy(backend)
-        ..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
+        ..start(relay: 'tunn.sh', keyPem: 'K');
 
       final updated = await proxy.resetAsync();
       expect(backend.resets, ['127.0.0.1:54321']);
@@ -365,7 +363,7 @@ void main() {
       proxy.stop();
       expect(backend.stoppedAddrs, isEmpty);
 
-      proxy.start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
+      proxy.start(relay: 'tunn.sh', keyPem: 'K');
       proxy.stop();
       expect(backend.stoppedAddrs, ['127.0.0.1:54321']);
       expect(proxy.isRunning, isFalse);

@@ -578,7 +578,6 @@ void main() {
                       if (!socksProxy.isRunning) {
                         socksProxy.start(
                           relay: 'tunn.sh',
-                          user: 'tunn',
                           keyPem: 'KEY',
                         );
                       }
@@ -597,7 +596,6 @@ void main() {
               },
               buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
                 relay: 'tunn.sh',
-                user: 'tunn',
                 keyPem: 'KEY',
                 relayHostKey: 'HK',
                 nodes: [
@@ -1025,7 +1023,6 @@ void main() {
         systemVpn: vpn,
         buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
           relayHostKey: 'HK',
           nodes: const [],

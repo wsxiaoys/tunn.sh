@@ -13,13 +13,13 @@ func TestCGoStringAndExportsAcceptNil(t *testing.T) {
 	}
 	for name, call := range map[string]func() string{
 		"tunn_dial_start": func() string {
-			p := tunn_dial_start(nil, nil, nil, nil, nil, nil, nil, 0, nil)
+			p := tunn_dial_start(nil, nil, nil, nil, nil, nil, 0, nil)
 			defer tunn_dial_free(p)
 			return cGoString(p)
 		},
-		"tunn_ping": func() string { p := tunn_ping(nil, nil, nil, nil, nil); defer tunn_dial_free(p); return cGoString(p) },
+		"tunn_ping": func() string { p := tunn_ping(nil, nil, nil, nil); defer tunn_dial_free(p); return cGoString(p) },
 		"tunn_socks_start": func() string {
-			p := tunn_socks_start(nil, nil, nil, nil, nil)
+			p := tunn_socks_start(nil, nil, nil, nil)
 			defer tunn_dial_free(p)
 			return cGoString(p)
 		},
@@ -35,9 +35,9 @@ func TestCGoStringAndExportsAcceptNil(t *testing.T) {
 			return cGoString(p)
 		},
 		"tunn_socks_reset": func() string { p := tunn_socks_reset(nil); defer tunn_dial_free(p); return cGoString(p) },
-		"tunn_room_info":   func() string { p := tunn_room_info(nil, nil, nil, nil); defer tunn_dial_free(p); return cGoString(p) },
+		"tunn_room_info":   func() string { p := tunn_room_info(nil, nil, nil); defer tunn_dial_free(p); return cGoString(p) },
 		"tunn_room_watch_start": func() string {
-			p := tunn_room_watch_start(nil, nil, nil, nil, 0, nil)
+			p := tunn_room_watch_start(nil, nil, nil, 0, nil)
 			defer tunn_dial_free(p)
 			return cGoString(p)
 		},
@@ -47,7 +47,7 @@ func TestCGoStringAndExportsAcceptNil(t *testing.T) {
 			return cGoString(p)
 		},
 		"tunn_relay_exec": func() string {
-			p := tunn_relay_exec(nil, nil, nil, nil, nil)
+			p := tunn_relay_exec(nil, nil, nil, nil)
 			defer tunn_dial_free(p)
 			return cGoString(p)
 		},
@@ -67,7 +67,7 @@ func TestCGoStringAndExportsAcceptNil(t *testing.T) {
 			return cGoString(p)
 		},
 		"tunn_tun_start": func() string {
-			p := tunn_tun_start(0, 0, nil, nil, nil, nil, nil, nil, nil, nil)
+			p := tunn_tun_start(0, 0, nil, nil, nil, nil, nil, nil, nil)
 			defer tunn_dial_free(p)
 			return cGoString(p)
 		},
@@ -98,6 +98,11 @@ func TestCGoStringAndExportsAcceptNil(t *testing.T) {
 		},
 		"tunn_tun_set_default_interface": func() string {
 			p := tunn_tun_set_default_interface(nil, 0)
+			defer tunn_dial_free(p)
+			return cGoString(p)
+		},
+		"tunn_tun_notify_network_change": func() string {
+			p := tunn_tun_notify_network_change(nil)
 			defer tunn_dial_free(p)
 			return cGoString(p)
 		},

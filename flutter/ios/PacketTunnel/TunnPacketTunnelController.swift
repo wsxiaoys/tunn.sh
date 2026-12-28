@@ -117,23 +117,43 @@ final class TunnPacketTunnelController {
       return TunnVpnIpcResponse(ok: true)
     }
 
-    let dict = Self.parseJSONDict(rawJSON)
+    return Self.decodeEngineResponse(rawJSON)
+  }
+
+  /// Decodes a JSON response from `tunn_tun_*` FFI calls, failing closed
+  /// (`ok: false`) whenever the payload is empty, malformed, not a JSON object,
+  /// carries a non-empty `error`, or omits explicit `ok == true`.
+  static func decodeEngineResponse(_ raw: String) -> TunnVpnIpcResponse {
+    guard let dict = parseJSONDict(raw) else {
+      return TunnVpnIpcResponse(
+        ok: false,
+        error: "Invalid JSON response from tunnel engine."
+      )
+    }
     if let errMsg = dict["error"] as? String, !errMsg.isEmpty {
       return TunnVpnIpcResponse(ok: false, error: errMsg)
     }
+    guard let ok = dict["ok"] as? Bool, ok else {
+      return TunnVpnIpcResponse(
+        ok: false,
+        error: "Tunnel engine did not confirm success."
+      )
+    }
     return TunnVpnIpcResponse(
-      ok: (dict["ok"] as? Bool) ?? true,
+      ok: true,
       node: dict["node"] as? String,
       status: dict["status"] as? String,
       policy: dict["policy"] as? String
     )
   }
 
-  static func parseJSONDict(_ raw: String) -> [String: Any] {
-    guard let data = raw.data(using: .utf8),
+  static func parseJSONDict(_ raw: String) -> [String: Any]? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty,
+          let data = trimmed.data(using: .utf8),
           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     else {
-      return [:]
+      return nil
     }
     return obj
   }

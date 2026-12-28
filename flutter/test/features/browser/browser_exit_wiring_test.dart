@@ -168,7 +168,7 @@ void main() {
         throwsA(isA<AppFailure>()),
       );
 
-      proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'k');
+      proxy.start(relay: 'tunn.sh', keyPem: 'k');
 
       backend.setExitReply =
           '{"ok":true,"node":"tokyo-vps","status":"direct-wan"}';
@@ -204,7 +204,7 @@ void main() {
           return '{"ok":true,"node":"$node","status":"direct"}';
         },
       );
-      proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'k');
+      proxy.start(relay: 'tunn.sh', keyPem: 'k');
 
       expect(await proxy.setExitAsync('frankfurt-01'), 'direct');
       expect(calls, [(backend.addr, 'frankfurt-01')]);
@@ -234,7 +234,6 @@ void main() {
         );
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'k',
         );
 
@@ -296,7 +295,6 @@ void main() {
         );
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'k',
         );
 
@@ -358,7 +356,6 @@ void main() {
         );
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'k',
         );
 
@@ -396,7 +393,7 @@ void main() {
 
         final workspace = BrowserWorkspaceController(
           startProxy: () async =>
-              proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'k'),
+              proxy.start(relay: 'tunn.sh', keyPem: 'k'),
           socksProxy: proxy,
         );
         addTearDown(workspace.dispose);
@@ -439,7 +436,7 @@ void main() {
     test('updateNodes clears selected exit node when removed from room', () async {
       final backend = FakeSocksBackend();
       final proxy = TunnSocksProxy(backend);
-      final endpoint = proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'k');
+      final endpoint = proxy.start(relay: 'tunn.sh', keyPem: 'k');
 
       final workspace = BrowserWorkspaceController(
         startProxy: () async => endpoint,
@@ -476,7 +473,6 @@ void main() {
         final proxy = TunnSocksProxy(backend);
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'k',
         );
 
@@ -544,7 +540,7 @@ void main() {
 
         final workspace = BrowserWorkspaceController(
           startProxy: () async =>
-              proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'k'),
+              proxy.start(relay: 'tunn.sh', keyPem: 'k'),
           socksProxy: proxy,
           storage: storage,
         );
@@ -591,7 +587,6 @@ void main() {
         final proxy = TunnSocksProxy(backend);
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
         );
         final vpn = _FakeSystemVpnService();
@@ -605,7 +600,6 @@ void main() {
           systemVpn: vpn,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'KEY',
             relayHostKey: 'HK',
             nodes: const [
@@ -714,7 +708,6 @@ void main() {
         final proxy = TunnSocksProxy(backend);
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
         );
         final vpn = _FakeSystemVpnService();
@@ -729,7 +722,6 @@ void main() {
           storage: storage,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'KEY',
             relayHostKey: 'HK',
             nodes: const [
@@ -780,7 +772,6 @@ void main() {
         final proxy = TunnSocksProxy(backend);
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
         );
         final vpn = _FakeSystemVpnService();
@@ -794,7 +785,6 @@ void main() {
           systemVpn: vpn,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'KEY',
             relayHostKey: 'HK',
             nodes: const [
@@ -837,7 +827,6 @@ void main() {
         final proxy = TunnSocksProxy(backend);
         final initialEndpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
         );
         final vpn = _FakeSystemVpnService();
@@ -851,7 +840,6 @@ void main() {
           systemVpn: vpn,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'KEY',
             relayHostKey: 'HK',
             nodes: const [
@@ -896,7 +884,6 @@ void main() {
         final proxy = TunnSocksProxy(backend);
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
         );
         final vpn = _FakeSystemVpnService();
@@ -910,7 +897,6 @@ void main() {
           systemVpn: vpn,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'KEY',
             relayHostKey: 'HK',
             nodes: const [
@@ -982,12 +968,11 @@ void main() {
 
         final workspace = BrowserWorkspaceController(
           startProxy: () async =>
-              proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'k'),
+              proxy.start(relay: 'tunn.sh', keyPem: 'k'),
           socksProxy: proxy,
           systemVpn: vpn,
           buildVpnStartConfig: (node) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn',
             keyPem: 'KEY',
             relayHostKey: 'ssh-ed25519 RELAY',
             nodes: const <Map<String, String>>[],
@@ -1047,7 +1032,6 @@ void main() {
         // Complete proxy startup: selectExitNode must await it and succeed.
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'k',
         );
         startCompleter.complete(endpoint);
@@ -1073,13 +1057,12 @@ void main() {
 
         final workspace = BrowserWorkspaceController(
           startProxy: () async =>
-              proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'k'),
+              proxy.start(relay: 'tunn.sh', keyPem: 'k'),
           socksProxy: proxy,
           systemVpn: vpn,
           createDriver: driverFactory.call,
           buildVpnStartConfig: (node) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn',
             keyPem: 'KEY',
             relayHostKey: 'ssh-ed25519 RELAY',
             nodes: const <Map<String, String>>[],
@@ -1232,7 +1215,6 @@ void main() {
           createDriver: FakeBrowserWebViewDriver.new,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'PEM',
             relayHostKey: 'HK',
             nodes: const [],
@@ -1288,7 +1270,6 @@ void main() {
           createDriver: FakeBrowserWebViewDriver.new,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'PEM',
             relayHostKey: 'HK',
             nodes: const [],
@@ -1362,7 +1343,6 @@ void main() {
         );
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'k',
         );
 
@@ -1389,7 +1369,6 @@ void main() {
           systemVpn: vpn,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'PEM',
             relayHostKey: 'HK',
             nodes: const [],
@@ -1420,7 +1399,6 @@ void main() {
         final proxy = TunnSocksProxy(backend);
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
         );
         final vpn = _FakeSystemVpnService();
@@ -1436,7 +1414,6 @@ void main() {
           createDriver: driverFactory.call,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'KEY',
             relayHostKey: 'HK',
             nodes: const [
@@ -1490,7 +1467,6 @@ void main() {
         final proxy = TunnSocksProxy(backend);
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
         );
         final vpn = _FakeSystemVpnService();
@@ -1505,7 +1481,6 @@ void main() {
           createDriver: driverFactory.call,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'KEY',
             relayHostKey: 'HK',
             nodes: const [
@@ -1550,7 +1525,6 @@ void main() {
           createDriver: driverFactory.call,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'KEY',
             relayHostKey: 'HK',
             nodes: const [
@@ -1618,7 +1592,6 @@ void main() {
         final proxy = TunnSocksProxy(backend);
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
         );
         final vpn = _FakeSystemVpnService()
@@ -1638,7 +1611,6 @@ void main() {
           createDriver: driverFactory.call,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'KEY',
             relayHostKey: 'HK',
             nodes: const [],
@@ -1740,7 +1712,6 @@ void main() {
         final proxy = TunnSocksProxy(backend);
         final endpoint = proxy.start(
           relay: 'tunn.sh',
-          user: 'tunn',
           keyPem: 'KEY',
         );
         final vpn = _FakeSystemVpnService()
@@ -1760,7 +1731,6 @@ void main() {
           createDriver: driverFactory.call,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'KEY',
             relayHostKey: 'HK',
             nodes: const [
@@ -1803,7 +1773,6 @@ void main() {
           systemVpn: vpn,
           buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
             relay: 'tunn.sh',
-            user: 'tunn.sh',
             keyPem: 'KEY',
             relayHostKey: 'HK',
             nodes: const [

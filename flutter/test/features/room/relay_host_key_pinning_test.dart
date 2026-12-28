@@ -90,7 +90,6 @@ void main() {
       final nativeClient = NativeRoomClient(
         invoke: ({
           required String relay,
-          required String user,
           required String keyPem,
           required String relayHostKey,
         }) async {
@@ -218,7 +217,6 @@ void main() {
       final nativeClient = NativeRoomClient(
         invoke: ({
           required String relay,
-          required String user,
           required String keyPem,
           required String relayHostKey,
         }) async {

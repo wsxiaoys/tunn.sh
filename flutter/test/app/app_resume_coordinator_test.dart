@@ -59,7 +59,7 @@ void main() {
             socksResetCalls += 1;
             return socksGate.future;
           },
-        )..start(relay: 'tunn.sh', user: 'tunn.sh', keyPem: 'KEY');
+        )..start(relay: 'tunn.sh', keyPem: 'KEY');
 
         final relayGate = Completer<void>();
         var relayResetCalls = 0;
@@ -141,7 +141,7 @@ void main() {
           socksResetCalls += 1;
           return '{"ok":true,"addr":"127.0.0.1:61235"}';
         },
-      )..start(relay: 'tunn.sh', user: 'tunn.sh', keyPem: 'KEY');
+      )..start(relay: 'tunn.sh', keyPem: 'KEY');
 
       final connectivity = _FakeConnectivity();
       addTearDown(connectivity.close);
@@ -195,7 +195,7 @@ void main() {
         final socksProxy = TunnSocksProxy(
           FakeSocksBackend(),
           resetInvoker: (_) => socksGate.future,
-        )..start(relay: 'tunn.sh', user: 'tunn.sh', keyPem: 'KEY');
+        )..start(relay: 'tunn.sh', keyPem: 'KEY');
 
         final connectivity = _FakeConnectivity();
         addTearDown(connectivity.close);

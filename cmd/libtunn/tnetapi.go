@@ -56,7 +56,7 @@ func libtunnClient(relay, keyPEM, hostKeyLine string) (*tnet.Client, error) {
 	normalizedRelay := normalizeRelay(relay)
 	trimmedHostKeyLine := strings.TrimSpace(hostKeyLine)
 
-	cfg, err := relayConfig(normalizedRelay, "tunn", keyPEM, trimmedHostKeyLine)
+	cfg, err := relayConfig(normalizedRelay, keyPEM, trimmedHostKeyLine)
 	if err != nil {
 		return nil, err
 	}

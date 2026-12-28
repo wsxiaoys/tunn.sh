@@ -12,7 +12,6 @@ abstract interface class TunnSocksBackend {
   /// `{"error":"..."}` otherwise.
   String start({
     required String relay,
-    required String user,
     required String keyPem,
     required String relayHostKey,
     required String nodesJson,
@@ -130,19 +129,17 @@ class TunnSocksLibrary implements TunnSocksBackend {
   @override
   String start({
     required String relay,
-    required String user,
     required String keyPem,
     required String relayHostKey,
     required String nodesJson,
   }) {
     return using((Arena arena) {
       final relayC = relay.toNativeUtf8(allocator: arena);
-      final userC = user.toNativeUtf8(allocator: arena);
       final keyC = keyPem.toNativeUtf8(allocator: arena);
       final hostKeyC = relayHostKey.toNativeUtf8(allocator: arena);
       final nodesC = nodesJson.toNativeUtf8(allocator: arena);
       return consumeNativeUtf8(
-        _start(relayC, userC, keyC, hostKeyC, nodesC),
+        _start(relayC, keyC, hostKeyC, nodesC),
         _free,
         emptyError: _emptySocksReplyError,
       );

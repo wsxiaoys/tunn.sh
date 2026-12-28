@@ -138,7 +138,6 @@ class NativePushRelayClient implements PushRelayClient {
         : _relayHostKey;
     final raw = await _invoke(
       relay: relay.endpoint,
-      user: defaultRelayUsername,
       keyPem: identity.privateKeyPem,
       relayHostKey: effectiveHostKey,
       cmd: cmd,

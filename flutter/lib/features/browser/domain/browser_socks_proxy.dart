@@ -61,7 +61,6 @@ abstract interface class BrowserSocksProxy {
   /// Starts the proxy for one room and returns its loopback endpoint.
   TunnSocksEndpoint start({
     required String relay,
-    required String user,
     required String keyPem,
     String relayHostKey = '',
     List<SocksNode> nodes = const [],

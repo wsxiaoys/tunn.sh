@@ -50,13 +50,9 @@ var _ Client = (*tnet.Client)(nil)
 
 // Config configures a managed TUN VPN session.
 type Config struct {
-	Device wgtun.Device
-	MTU    int
-	Relay  string
-	// User is retained for caller compatibility; tnet dials the relay as its
-	// default SSH user because the relay authorizes by key, so User is not
-	// forwarded.
-	User           string
+	Device         wgtun.Device
+	MTU            int
+	Relay          string
 	Signer         ssh.Signer
 	HostKeyPin     string
 	Nodes          []exitdial.NodeEntry
@@ -428,29 +424,42 @@ func (s *Session) SetRewriteHosts(origins []string) {
 	}
 }
 
+// NotifyNetworkChange refreshes direct-host bypass IPs, notifies the tnet
+// client of an underlying physical network change (resetting its scoped relay
+// and node pools without blocking), and resets the active exit transport
+// (keeping the selected exit node intact).
+func (s *Session) NotifyNetworkChange() {
+	sessionLogf(s.logw, "tun: notify network change")
+	if eng := s.engine.Load(); eng != nil {
+		eng.RefreshDirectHosts()
+	}
+	if s.client != nil {
+		s.client.NotifyNetworkChange()
+	}
+	if s.exitClient != nil {
+		s.exitClient.Reset()
+	}
+}
+
 // SetDefaultInterface updates the Darwin InterfaceBinder physical interface
 // index (IP_BOUND_IF / IPV6_BOUND_IF). On an actual interface switch
-// (Wi-Fi <-> Cellular), it notifies the tnet client of the network change
-// (resetting its scoped relay and node pools without blocking) and resets the
-// active exit transport (keeping the selected exit node intact).
+// (Wi-Fi <-> Cellular), it delegates to NotifyNetworkChange to refresh direct
+// host IPs, reset scoped relay/node pools, and reset the active exit transport
+// (keeping the selected exit node intact).
 func (s *Session) SetDefaultInterface(ifIndex uint32) {
 	prev := s.binder.InterfaceIndex()
 	s.binder.SetInterfaceIndex(ifIndex)
 	willReset := prev != 0 && prev != ifIndex
 	sessionLogf(s.logw, "tun: default interface %d -> %d reset=%t", prev, ifIndex, willReset)
+	if willReset {
+		s.NotifyNetworkChange()
+		return
+	}
 	if ifIndex != 0 && prev != ifIndex {
 		if eng := s.engine.Load(); eng != nil {
 			// Re-seed direct STUN host IPs once a physical interface is bound
-			// (both on initial Darwin startup and after Wi-Fi <-> Cellular roam).
+			// on initial Darwin startup before any previous interface existed.
 			eng.RefreshDirectHosts()
-		}
-	}
-	if willReset {
-		if s.client != nil {
-			s.client.NotifyNetworkChange()
-		}
-		if s.exitClient != nil {
-			s.exitClient.Reset()
 		}
 	}
 }

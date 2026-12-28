@@ -170,7 +170,6 @@ void main() {
           relay: '127.0.0.1:1',
           target: 'gpu.tunn',
           port: '22',
-          user: 'tunn',
           keyPem: 'bad-key',
           relayHostKey: '',
           dartPort: 0,

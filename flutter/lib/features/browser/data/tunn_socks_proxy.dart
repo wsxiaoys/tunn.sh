@@ -150,14 +150,12 @@ class TunnSocksProxy implements BrowserSocksProxy {
   @override
   TunnSocksEndpoint start({
     required String relay,
-    required String user,
     required String keyPem,
     String relayHostKey = '',
     List<SocksNode> nodes = const [],
   }) {
     final reply = _backend.start(
       relay: relay,
-      user: user,
       keyPem: keyPem,
       relayHostKey: relayHostKey,
       nodesJson: encodeSocksNodes(nodes),

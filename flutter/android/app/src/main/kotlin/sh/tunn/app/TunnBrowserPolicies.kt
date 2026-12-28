@@ -2,6 +2,7 @@ package sh.tunn.app
 
 import java.net.URI
 import java.util.Locale
+import kotlin.math.abs
 import org.json.JSONTokener
 
 internal enum class BrowserSchemeDecision {
@@ -31,6 +32,170 @@ internal data class RenderReloadDecision(
     val nextConsecutiveReloads: Int,
     val nextLastReloadElapsedMs: Long,
 )
+
+/**
+ * Tracks directional scroll distance (scaled to density-independent pixels) and
+ * emits `chromeCollapsed` transitions matching iOS `BrowserScrollChromeTracker`:
+ * collapses once downward user scrolling exceeds [COLLAPSE_THRESHOLD_DP] (28dp),
+ * expands once upward user scrolling exceeds [EXPAND_THRESHOLD_DP] (16dp) or
+ * reaches the top (`scrollY <= 0`), resets accumulation on direction reversal,
+ * and ignores programmatic scrolls (page load, find-in-page, JS `scrollTo`).
+ */
+internal class BrowserScrollChromeTracker(
+    private val density: Float = 1f,
+    private val touchSlopPx: Float = 0f,
+    private val flingContinuationWindowMs: Long = DEFAULT_FLING_CONTINUATION_WINDOW_MS,
+    chromeCollapsed: Boolean = false,
+    var lastScrollY: Int = 0,
+) {
+    companion object {
+        const val COLLAPSE_THRESHOLD_DP = 28f
+        const val EXPAND_THRESHOLD_DP = 16f
+        const val DEFAULT_FLING_CONTINUATION_WINDOW_MS = 250L
+    }
+
+    var chromeCollapsed: Boolean = chromeCollapsed
+        private set
+
+    var scrollAccumulatorPx: Float = 0f
+        private set
+
+    private var isTouching: Boolean = false
+    private var touchDownY: Float = 0f
+    private var hasDragged: Boolean = false
+    private var inUserScrollGesture: Boolean = false
+    private var lastUserScrollEventMs: Long = Long.MIN_VALUE
+
+    private val effectiveDensity: Float
+        get() = if (density.isFinite() && density > 0f) density else 1f
+
+    private val collapseThresholdPx: Float
+        get() = COLLAPSE_THRESHOLD_DP * effectiveDensity
+
+    private val expandThresholdPx: Float
+        get() = EXPAND_THRESHOLD_DP * effectiveDensity
+
+    fun reset(scrollY: Int = 0, collapsed: Boolean = false) {
+        lastScrollY = scrollY
+        chromeCollapsed = collapsed
+        scrollAccumulatorPx = 0f
+        isTouching = false
+        hasDragged = false
+        inUserScrollGesture = false
+        lastUserScrollEventMs = Long.MIN_VALUE
+    }
+
+    fun onTouchDown(y: Float) {
+        isTouching = true
+        touchDownY = y
+        hasDragged = false
+        inUserScrollGesture = false
+    }
+
+    fun onTouchMove(y: Float, nowElapsedMs: Long) {
+        isTouching = true
+        if (!hasDragged && abs(y - touchDownY) >= touchSlopPx) {
+            hasDragged = true
+            inUserScrollGesture = true
+            lastUserScrollEventMs = nowElapsedMs
+        }
+    }
+
+    fun onTouchUp(nowElapsedMs: Long) {
+        isTouching = false
+        if (hasDragged) {
+            inUserScrollGesture = true
+            lastUserScrollEventMs = nowElapsedMs
+        } else {
+            inUserScrollGesture = false
+        }
+        hasDragged = false
+    }
+
+    fun onTouchCancel() {
+        isTouching = false
+        hasDragged = false
+        inUserScrollGesture = false
+    }
+
+    fun onProgrammaticNavigation() {
+        scrollAccumulatorPx = 0f
+        isTouching = false
+        hasDragged = false
+        inUserScrollGesture = false
+        lastUserScrollEventMs = Long.MIN_VALUE
+    }
+
+    /**
+     * Handles a WebView `onScrollChange` callback using tracked touch/fling
+     * state to distinguish user scrolls from programmatic scrolls.
+     */
+    fun onScrollChanged(scrollY: Int, nowElapsedMs: Long): Boolean? {
+        val isUserScroll = when {
+            isTouching -> {
+                hasDragged = true
+                inUserScrollGesture = true
+                lastUserScrollEventMs = nowElapsedMs
+                true
+            }
+            inUserScrollGesture &&
+                lastUserScrollEventMs != Long.MIN_VALUE &&
+                (nowElapsedMs - lastUserScrollEventMs) in 0L..flingContinuationWindowMs -> {
+                lastUserScrollEventMs = nowElapsedMs
+                true
+            }
+            else -> {
+                inUserScrollGesture = false
+                false
+            }
+        }
+        return handleScroll(scrollY = scrollY, isUserScroll = isUserScroll)
+    }
+
+    /**
+     * Pure scroll step mirroring iOS `BrowserScrollChromeTracker.handleScroll`.
+     * Returns the new `chromeCollapsed` state only when a transition occurred.
+     */
+    fun handleScroll(scrollY: Int, isUserScroll: Boolean): Boolean? {
+        if (!isUserScroll) {
+            lastScrollY = scrollY
+            scrollAccumulatorPx = 0f
+            return null
+        }
+        val delta = (scrollY - lastScrollY).toFloat()
+        lastScrollY = scrollY
+
+        if (scrollY <= 0) {
+            scrollAccumulatorPx = 0f
+            return transition(false)
+        }
+
+        if ((delta > 0f && scrollAccumulatorPx < 0f) ||
+            (delta < 0f && scrollAccumulatorPx > 0f)
+        ) {
+            scrollAccumulatorPx = 0f
+        }
+        scrollAccumulatorPx += delta
+
+        return when {
+            scrollAccumulatorPx > collapseThresholdPx -> {
+                scrollAccumulatorPx = 0f
+                transition(true)
+            }
+            scrollAccumulatorPx < -expandThresholdPx -> {
+                scrollAccumulatorPx = 0f
+                transition(false)
+            }
+            else -> null
+        }
+    }
+
+    private fun transition(collapsed: Boolean): Boolean? {
+        if (chromeCollapsed == collapsed) return null
+        chromeCollapsed = collapsed
+        return collapsed
+    }
+}
 
 /**
  * Pure, JVM-testable policies and data transformations for the Android
@@ -75,6 +240,29 @@ internal object TunnBrowserPolicies {
         return true
     }
 
+    /**
+     * Trims and validates [proxy] for `TunnBrowserHostApi.updateProxy`.
+     *
+     * - An empty (or whitespace-only) host paired with port `0` is the explicit
+     *   clear-proxy sentinel used when System VPN mode takes over routing.
+     * - Any non-empty host without interior whitespace paired with a port in
+     *   `1..65535` returns the normalized config with trimmed host.
+     * - All other inputs return `null` so callers reject them with `bad-proxy`.
+     */
+    fun validateProxyConfig(proxy: BridgeBrowserProxyConfig): BridgeBrowserProxyConfig? {
+        val trimmedHost = proxy.host.trim()
+        if (trimmedHost.isEmpty() && proxy.port == 0L) {
+            return BridgeBrowserProxyConfig(host = "", port = 0L)
+        }
+        if (trimmedHost.isEmpty() || trimmedHost.any { it.isWhitespace() }) {
+            return null
+        }
+        if (proxy.port !in 1L..65535L) {
+            return null
+        }
+        return BridgeBrowserProxyConfig(host = trimmedHost, port = proxy.port)
+    }
+
     fun evaluateRenderProcessReload(
         nowElapsedMs: Long,
         lastReloadElapsedMs: Long,
@@ -96,20 +284,6 @@ internal object TunnBrowserPolicies {
                 nextConsecutiveReloads = baseline,
                 nextLastReloadElapsedMs = lastReloadElapsedMs,
             )
-        }
-    }
-
-    fun nextChromeCollapsed(
-        scrollY: Int,
-        lastScrollY: Int,
-        currentlyCollapsed: Boolean,
-    ): Boolean {
-        val dy = scrollY - lastScrollY
-        return when {
-            scrollY <= 16 -> false
-            dy > 24 -> true
-            dy < -16 -> false
-            else -> currentlyCollapsed
         }
     }
 

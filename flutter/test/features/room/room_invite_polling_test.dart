@@ -304,7 +304,6 @@ void main() {
           clock: () => now,
           invoke: ({
             required relay,
-            required user,
             required keyPem,
             required relayHostKey,
             required cmd,

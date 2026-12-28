@@ -5,7 +5,6 @@ import 'dart:isolate';
 
 import 'package:flutter/foundation.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
-import 'package:tunn_app/core/native/tunn_relay_exec.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_watch_source.dart';
 
@@ -44,7 +43,6 @@ class NativeRoomWatch implements RoomWatchSource {
     try {
       reply = _backend.roomWatchStart(
         relay: relay.endpoint,
-        user: defaultRelayUsername,
         keyPem: identity.privateKeyPem,
         relayHostKey: relayHostKey,
         port: receivePort.sendPort.nativePort,

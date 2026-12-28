@@ -501,7 +501,6 @@ enum TunnVpnKeychainStore {
 struct TunnVpnStartConfig: Codable, Equatable {
   let launchID: String
   let relay: String
-  let user: String
   let hostKeyLine: String
   let nodesJSON: String
   let exitNode: String
@@ -511,7 +510,6 @@ struct TunnVpnStartConfig: Codable, Equatable {
   init(
     launchID: String = "",
     relay: String,
-    user: String,
     hostKeyLine: String,
     nodesJSON: String,
     exitNode: String,
@@ -520,7 +518,6 @@ struct TunnVpnStartConfig: Codable, Equatable {
   ) {
     self.launchID = launchID
     self.relay = relay
-    self.user = user
     self.hostKeyLine = hostKeyLine
     self.nodesJSON = nodesJSON
     self.exitNode = exitNode
@@ -532,7 +529,6 @@ struct TunnVpnStartConfig: Codable, Equatable {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     self.launchID = try container.decodeIfPresent(String.self, forKey: .launchID) ?? ""
     self.relay = try container.decode(String.self, forKey: .relay)
-    self.user = try container.decode(String.self, forKey: .user)
     self.hostKeyLine = try container.decode(String.self, forKey: .hostKeyLine)
     self.nodesJSON = try container.decode(String.self, forKey: .nodesJSON)
     self.exitNode = try container.decode(String.self, forKey: .exitNode)

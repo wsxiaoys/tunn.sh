@@ -72,8 +72,7 @@ type socksResetReply struct {
 // nodesJSON is the room's nodes, each with the host key it must present:
 //
 //	[{"name":"laptop","host_key":"ssh-ed25519 AAAA..."}]
-func socksStart(relay, user, keyPEM, hostKeyLine, nodesJSON string) string {
-	_ = user // relay and node sshd authorize by key; tnet defaults SSH user to "tunn"
+func socksStart(relay, keyPEM, hostKeyLine, nodesJSON string) string {
 	nodes, err := parseNodes(nodesJSON)
 	if err != nil {
 		return errorJSON(err)

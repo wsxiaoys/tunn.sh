@@ -62,20 +62,113 @@ class TunnBrowserPoliciesTest {
     }
 
     @Test
-    fun nextChromeCollapsedAppliesScrollHysteresis() {
-        // Near top always expands chrome regardless of delta.
-        assertFalse(TunnBrowserPolicies.nextChromeCollapsed(scrollY = 16, lastScrollY = 0, currentlyCollapsed = true))
-        assertFalse(TunnBrowserPolicies.nextChromeCollapsed(scrollY = 0, lastScrollY = 0, currentlyCollapsed = true))
+    fun scrollChromeTrackerScalesThresholdsByDensityAndAccumulatesAcrossEvents() {
+        // At 3x density: collapse > 84px (28dp), expand < -48px (-16dp).
+        val tracker = BrowserScrollChromeTracker(density = 3f)
 
-        // Scrolling down past +24 collapses.
-        assertTrue(TunnBrowserPolicies.nextChromeCollapsed(scrollY = 100, lastScrollY = 75, currentlyCollapsed = false))
-        // Exactly +24 stays unchanged.
-        assertFalse(TunnBrowserPolicies.nextChromeCollapsed(scrollY = 100, lastScrollY = 76, currentlyCollapsed = false))
+        // Programmatic scroll is ignored and updates lastScrollY without collapsing.
+        assertNull(tracker.handleScroll(scrollY = 400, isUserScroll = false))
+        assertFalse(tracker.chromeCollapsed)
+        assertEquals(400, tracker.lastScrollY)
 
-        // Scrolling up past -16 expands.
-        assertFalse(TunnBrowserPolicies.nextChromeCollapsed(scrollY = 83, lastScrollY = 100, currentlyCollapsed = true))
-        // Exactly -16 stays collapsed.
-        assertTrue(TunnBrowserPolicies.nextChromeCollapsed(scrollY = 84, lastScrollY = 100, currentlyCollapsed = true))
+        // Gradual small user scroll events accumulate (30 + 30 + 24 = 84px, not strictly > 84).
+        assertNull(tracker.handleScroll(scrollY = 430, isUserScroll = true))
+        assertNull(tracker.handleScroll(scrollY = 460, isUserScroll = true))
+        assertNull(tracker.handleScroll(scrollY = 484, isUserScroll = true))
+        assertFalse(tracker.chromeCollapsed)
+
+        // 1px more (total 85px > 84px) collapses chrome.
+        assertEquals(true, tracker.handleScroll(scrollY = 485, isUserScroll = true))
+        assertTrue(tracker.chromeCollapsed)
+        // Further downward scroll does not re-emit true.
+        assertNull(tracker.handleScroll(scrollY = 600, isUserScroll = true))
+
+        // Upward scroll of exactly 48px (-16dp) does not expand yet.
+        assertNull(tracker.handleScroll(scrollY = 576, isUserScroll = true))
+        assertNull(tracker.handleScroll(scrollY = 552, isUserScroll = true))
+        assertTrue(tracker.chromeCollapsed)
+
+        // 1px more up (-49px < -48px) expands chrome.
+        assertEquals(false, tracker.handleScroll(scrollY = 551, isUserScroll = true))
+        assertFalse(tracker.chromeCollapsed)
+    }
+
+    @Test
+    fun scrollChromeTrackerResetsOnDirectionReversalAndExpandsAtTop() {
+        val tracker = BrowserScrollChromeTracker(density = 2f)
+        // Collapse threshold = 56px.
+        assertNull(tracker.handleScroll(scrollY = 40, isUserScroll = true))
+        // Reverse upward by 10px -> resets accumulator to -10.
+        assertNull(tracker.handleScroll(scrollY = 30, isUserScroll = true))
+        // Scroll down by 40px -> resets accumulator to +40 (<= 56, stays expanded).
+        assertNull(tracker.handleScroll(scrollY = 70, isUserScroll = true))
+        assertFalse(tracker.chromeCollapsed)
+        // 20px more (+60 > 56) -> collapses.
+        assertEquals(true, tracker.handleScroll(scrollY = 90, isUserScroll = true))
+
+        // Reaching top (scrollY <= 0) expands immediately regardless of small delta.
+        val nearTop = BrowserScrollChromeTracker(density = 2f, chromeCollapsed = true, lastScrollY = 10)
+        assertEquals(false, nearTop.handleScroll(scrollY = 0, isUserScroll = true))
+        assertFalse(nearTop.chromeCollapsed)
+    }
+
+    @Test
+    fun scrollChromeTrackerDistinguishesTouchFlingFromProgrammaticScrolls() {
+        val tracker = BrowserScrollChromeTracker(density = 1f, touchSlopPx = 8f, flingContinuationWindowMs = 200L)
+
+        // Programmatic scroll before any touch is ignored.
+        assertNull(tracker.onScrollChanged(scrollY = 200, nowElapsedMs = 100L))
+        assertFalse(tracker.chromeCollapsed)
+
+        // Plain tap (no drag >= touchSlop) followed by JS window.scrollTo is ignored.
+        tracker.onTouchDown(y = 100f)
+        tracker.onTouchUp(nowElapsedMs = 150L)
+        assertNull(tracker.onScrollChanged(scrollY = 500, nowElapsedMs = 180L))
+        assertFalse(tracker.chromeCollapsed)
+
+        // Touch drag + fling deceleration after finger lift collapses chrome.
+        tracker.onTouchDown(y = 400f)
+        tracker.onTouchMove(y = 380f, nowElapsedMs = 1000L)
+        assertNull(tracker.onScrollChanged(scrollY = 520, nowElapsedMs = 1016L))
+        tracker.onTouchUp(nowElapsedMs = 1030L)
+        // Fling frame within continuation window (1046 - 1030 = 16ms <= 200ms) pushes total past 28dp.
+        assertEquals(true, tracker.onScrollChanged(scrollY = 535, nowElapsedMs = 1046L))
+        assertTrue(tracker.chromeCollapsed)
+
+        // After fling window expires (>200ms gap), programmatic scroll back up does NOT expand chrome.
+        assertNull(tracker.onScrollChanged(scrollY = 400, nowElapsedMs = 1400L))
+        assertTrue(tracker.chromeCollapsed)
+    }
+
+    @Test
+    fun validateProxyConfigTrimsAllowsClearSentinelAndRejectsInvalidInputs() {
+        // Explicit clear-proxy sentinel ("", 0) and ("   ", 0).
+        assertEquals(
+            BridgeBrowserProxyConfig(host = "", port = 0L),
+            TunnBrowserPolicies.validateProxyConfig(BridgeBrowserProxyConfig(host = "", port = 0L)),
+        )
+        assertEquals(
+            BridgeBrowserProxyConfig(host = "", port = 0L),
+            TunnBrowserPolicies.validateProxyConfig(BridgeBrowserProxyConfig(host = "   ", port = 0L)),
+        )
+
+        // Valid host & port are trimmed.
+        assertEquals(
+            BridgeBrowserProxyConfig(host = "127.0.0.1", port = 1080L),
+            TunnBrowserPolicies.validateProxyConfig(BridgeBrowserProxyConfig(host = "  127.0.0.1  ", port = 1080L)),
+        )
+        assertEquals(
+            BridgeBrowserProxyConfig(host = "::1", port = 65535L),
+            TunnBrowserPolicies.validateProxyConfig(BridgeBrowserProxyConfig(host = "::1", port = 65535L)),
+        )
+
+        // Invalid combinations return null.
+        assertNull(TunnBrowserPolicies.validateProxyConfig(BridgeBrowserProxyConfig(host = "", port = 1080L)))
+        assertNull(TunnBrowserPolicies.validateProxyConfig(BridgeBrowserProxyConfig(host = "   ", port = 80L)))
+        assertNull(TunnBrowserPolicies.validateProxyConfig(BridgeBrowserProxyConfig(host = "127.0.0.1", port = 0L)))
+        assertNull(TunnBrowserPolicies.validateProxyConfig(BridgeBrowserProxyConfig(host = "127.0.0.1", port = -1L)))
+        assertNull(TunnBrowserPolicies.validateProxyConfig(BridgeBrowserProxyConfig(host = "127.0.0.1", port = 65536L)))
+        assertNull(TunnBrowserPolicies.validateProxyConfig(BridgeBrowserProxyConfig(host = "bad host", port = 1080L)))
     }
 
     @Test

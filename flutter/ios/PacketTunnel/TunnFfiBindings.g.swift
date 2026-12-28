@@ -33,7 +33,6 @@ func c_tunn_dial_start(
   _ cRelay: UnsafePointer<CChar>?,
   _ cTarget: UnsafePointer<CChar>?,
   _ cPort: UnsafePointer<CChar>?,
-  _ cUser: UnsafePointer<CChar>?,
   _ cKey: UnsafePointer<CChar>?,
   _ cHostKey: UnsafePointer<CChar>?,
   _ cRoom: UnsafePointer<CChar>?,
@@ -80,7 +79,6 @@ func c_tunn_pair_stop(_ cID: UnsafePointer<CChar>?)
 func c_tunn_ping(
   _ cRelay: UnsafePointer<CChar>?,
   _ cTarget: UnsafePointer<CChar>?,
-  _ cUser: UnsafePointer<CChar>?,
   _ cKey: UnsafePointer<CChar>?,
   _ cHostKey: UnsafePointer<CChar>?
 ) -> UnsafeMutablePointer<CChar>?
@@ -88,7 +86,6 @@ func c_tunn_ping(
 @_silgen_name("tunn_relay_exec")
 func c_tunn_relay_exec(
   _ cRelay: UnsafePointer<CChar>?,
-  _ cUser: UnsafePointer<CChar>?,
   _ cKey: UnsafePointer<CChar>?,
   _ cHostKey: UnsafePointer<CChar>?,
   _ cCmd: UnsafePointer<CChar>?
@@ -100,7 +97,6 @@ func c_tunn_relay_reset() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("tunn_room_info")
 func c_tunn_room_info(
   _ cRelay: UnsafePointer<CChar>?,
-  _ cUser: UnsafePointer<CChar>?,
   _ cKey: UnsafePointer<CChar>?,
   _ cHostKey: UnsafePointer<CChar>?
 ) -> UnsafeMutablePointer<CChar>?
@@ -108,7 +104,6 @@ func c_tunn_room_info(
 @_silgen_name("tunn_room_watch_start")
 func c_tunn_room_watch_start(
   _ cRelay: UnsafePointer<CChar>?,
-  _ cUser: UnsafePointer<CChar>?,
   _ cKey: UnsafePointer<CChar>?,
   _ cHostKey: UnsafePointer<CChar>?,
   _ port: Int64,
@@ -142,7 +137,6 @@ func c_tunn_socks_set_rewrite_hosts(
 @_silgen_name("tunn_socks_start")
 func c_tunn_socks_start(
   _ cRelay: UnsafePointer<CChar>?,
-  _ cUser: UnsafePointer<CChar>?,
   _ cKey: UnsafePointer<CChar>?,
   _ cHostKey: UnsafePointer<CChar>?,
   _ cNodesJSON: UnsafePointer<CChar>?
@@ -156,6 +150,9 @@ func c_tunn_socks_update_nodes(
   _ cAddr: UnsafePointer<CChar>?,
   _ cNodesJSON: UnsafePointer<CChar>?
 ) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_tun_notify_network_change")
+func c_tunn_tun_notify_network_change(_ id: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
 
 @_silgen_name("tunn_tun_set_default_interface")
 func c_tunn_tun_set_default_interface(
@@ -192,7 +189,6 @@ func c_tunn_tun_start(
   _ fd: Int32,
   _ mtu: Int32,
   _ relay: UnsafePointer<CChar>?,
-  _ user: UnsafePointer<CChar>?,
   _ keyPEM: UnsafePointer<CChar>?,
   _ hostKeyLine: UnsafePointer<CChar>?,
   _ nodesJSON: UnsafePointer<CChar>?,

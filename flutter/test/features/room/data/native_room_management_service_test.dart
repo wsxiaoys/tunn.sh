@@ -50,7 +50,6 @@ void main() {
 
       final commands = <String>[];
       final relays = <String>[];
-      final users = <String>[];
       final hostKeys = <String>[];
       final responses = <String>[
         _okEnvelope({'room': 'new-room-99', 'self': 'phone-1', 'rev': 1}),
@@ -122,13 +121,11 @@ void main() {
         clock: () => _now,
         invoke: ({
           required relay,
-          required user,
           required keyPem,
           required relayHostKey,
           required cmd,
         }) async {
           relays.add(relay);
-          users.add(user);
           hostKeys.add(relayHostKey);
           commands.add(cmd);
           return responses[idx++];
@@ -229,7 +226,6 @@ void main() {
         'room close --confirm calm-otter-42 --json',
       ]);
       expect(relays.every((r) => r == 'relay.test:22'), isTrue);
-      expect(users.every((u) => u == 'tunn.sh'), isTrue);
       expect(hostKeys.every((k) => k == 'ssh-ed25519 AAAA pin'), isTrue);
     });
 
@@ -245,7 +241,6 @@ void main() {
         clock: () => _now,
         invoke: ({
           required relay,
-          required user,
           required keyPem,
           required relayHostKey,
           required cmd,
@@ -297,7 +292,6 @@ void main() {
         clock: () => _now,
         invoke: ({
           required relay,
-          required user,
           required keyPem,
           required relayHostKey,
           required cmd,
@@ -360,7 +354,6 @@ void main() {
         clock: () => _now,
         invoke: ({
           required relay,
-          required user,
           required keyPem,
           required relayHostKey,
           required cmd,
@@ -420,7 +413,6 @@ void main() {
         clock: () => _now,
         invoke: ({
           required relay,
-          required user,
           required keyPem,
           required relayHostKey,
           required cmd,
@@ -459,7 +451,6 @@ void main() {
         clock: () => now,
         invoke: ({
           required relay,
-          required user,
           required keyPem,
           required relayHostKey,
           required cmd,

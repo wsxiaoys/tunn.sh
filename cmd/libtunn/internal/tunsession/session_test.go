@@ -689,6 +689,45 @@ func TestSessionSetDefaultInterfaceNotifyNetworkChange(t *testing.T) {
 	}
 }
 
+func TestSessionNotifyNetworkChangeResetsClientAndExitKeepingSelection(t *testing.T) {
+	fc := &fakeClient{
+		dialExitFn: func(context.Context, exit.ExitNode) (exit.DialResult, error) {
+			return exit.DialResult{Session: stubExitSession{}, PathKind: "direct-wan"}, nil
+		},
+	}
+	hk := testAuthorizedKey(t)
+	sess, err := Start(Config{
+		Device:         newMockDevice(),
+		MTU:            1360,
+		MemLogInterval: -1,
+		Nodes:          []exitdial.NodeEntry{{Name: "tokyo-vps", HostKey: hk}},
+		OpenClient:     func(tnet.Config) (Client, error) { return fc, nil },
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer sess.Close()
+
+	node, st, err := sess.SetExit(context.Background(), "tokyo-vps")
+	if err != nil || node != "tokyo-vps" || st != exit.StatusDirectWAN {
+		t.Fatalf("SetExit(tokyo-vps) = (%q, %q, %v), want (tokyo-vps, direct-wan, nil)", node, st, err)
+	}
+
+	sess.NotifyNetworkChange()
+	if got := fc.notifyCount.Load(); got != 1 {
+		t.Fatalf("after NotifyNetworkChange: notifyCount=%d, want 1", got)
+	}
+	if sess.SelectedExitNode() != "tokyo-vps" || sess.ExitStatus() != exit.StatusIdle {
+		t.Fatalf("after NotifyNetworkChange: node=%q status=%q, want tokyo-vps/idle", sess.SelectedExitNode(), sess.ExitStatus())
+	}
+
+	// Second NotifyNetworkChange invokes client.NotifyNetworkChange again.
+	sess.NotifyNetworkChange()
+	if got := fc.notifyCount.Load(); got != 2 {
+		t.Fatalf("after second NotifyNetworkChange: notifyCount=%d, want 2", got)
+	}
+}
+
 func TestSessionCloseCallsClientCloseOnce(t *testing.T) {
 	fc := &fakeClient{}
 	sess, err := Start(Config{

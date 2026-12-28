@@ -63,17 +63,16 @@ var (
 // (`{"event":"status",...}`) and stream termination (`{"event":"closed",...}`)
 // are delivered via postString.
 func dialStart(
-	relay, target, port, user, keyPEM, hostKeyLine, room string,
+	relay, target, port, keyPEM, hostKeyLine, room string,
 	postBytes func([]byte) bool,
 	postString func(string) bool,
 ) string {
-	_ = user // relay and node sshd authorize by key; tnet defaults SSH user to "tunn"
 	normalizedRelay := normalizeRelay(relay)
 	client, err := libtunnClient(normalizedRelay, keyPEM, hostKeyLine)
 	if err != nil {
 		return errorJSON(err)
 	}
-	cfg, err := relayConfig(normalizedRelay, "tunn", keyPEM, hostKeyLine)
+	cfg, err := relayConfig(normalizedRelay, keyPEM, hostKeyLine)
 	if err != nil {
 		return errorJSON(err)
 	}

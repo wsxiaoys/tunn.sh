@@ -207,7 +207,6 @@ final class TunnVpnBridgeTests: XCTestCase {
   ) -> BridgeVpnStartConfig {
     BridgeVpnStartConfig(
       relay: "tunn.sh:22",
-      user: "",
       keyPem: keyPem,
       hostKeyLine: "ssh-ed25519 AAAA",
       nodes: [BridgeVpnNode(name: "tokyo", hostKey: "ssh-ed25519 BBBB")],
@@ -304,7 +303,6 @@ final class TunnVpnBridgeTests: XCTestCase {
 
     let persisted = try XCTUnwrap(TunnVpnShared.readStartConfig())
     XCTAssertEqual(persisted.launchID, writtenKeys[0].1)
-    XCTAssertEqual(persisted.user, "tunn.sh")
     XCTAssertEqual(persisted.exitNode, "tokyo")
     XCTAssertEqual(persisted.rewriteHosts, ["laptop.tunn:22879"])
   }
@@ -1831,6 +1829,69 @@ final class TunnVpnBridgeTests: XCTestCase {
     }
   }
 
+  func testPacketTunnelControllerFailsClosedOnEmptyMalformedOrUnconfirmedEngineReplies() throws {
+    let engine = FakePacketTunnelEngine()
+    let controller = TunnPacketTunnelController(engine: engine)
+    controller.activateTunnel(id: "tun-fail-closed", initialInterfaceIndex: nil)
+
+    let badReplies = [
+      "",
+      "   ",
+      "not-json",
+      "{bad",
+      "[]",
+      "null",
+      "true",
+      "{}",
+      #"{"ok":false}"#,
+      #"{"ok":"true"}"#,
+      #"{"node":"tokyo","status":"direct-wan"}"#,
+    ]
+
+    for bad in badReplies {
+      XCTAssertEqual(
+        TunnPacketTunnelController.decodeEngineResponse(bad).ok,
+        false,
+        "decodeEngineResponse must fail closed for \(bad)"
+      )
+      XCTAssertNotNil(
+        TunnPacketTunnelController.decodeEngineResponse(bad).error,
+        "decodeEngineResponse must include error for \(bad)"
+      )
+
+      engine.statusReply = bad
+      engine.setExitReply = bad
+      engine.setRoutePolicyReply = bad
+      engine.setRewriteHostsReply = bad
+      engine.updateNodesReply = bad
+
+      for cmd in [
+        TunnVpnIpcCommandType.status,
+        .setExit,
+        .setRoutePolicy,
+        .setRewriteHosts,
+        .updateNodes,
+      ] {
+        let req = TunnVpnIpcRequest(
+          cmd: cmd,
+          node: "tokyo",
+          policy: "all",
+          nodesJSON: "[]",
+          rewriteHostsJSON: "[]"
+        )
+        let resp = controller.handleAppMessageData(try JSONEncoder().encode(req))
+        XCTAssertFalse(resp.ok, "cmd=\(cmd.rawValue) must fail closed for reply \(bad)")
+        XCTAssertFalse((resp.error ?? "").isEmpty, "cmd=\(cmd.rawValue) must report error for reply \(bad)")
+      }
+    }
+
+    // parseJSONDict returns nil for empty/malformed/non-object JSON.
+    XCTAssertNil(TunnPacketTunnelController.parseJSONDict(""))
+    XCTAssertNil(TunnPacketTunnelController.parseJSONDict("{bad"))
+    XCTAssertNil(TunnPacketTunnelController.parseJSONDict("[]"))
+    XCTAssertNotNil(TunnPacketTunnelController.parseJSONDict(#"{"ok":true}"#))
+  }
+
   // MARK: - Go FFI Golden Contract (testdata/contracts/tun_ffi.json)
 
   private func tunFFIContractURL() -> URL {
@@ -1872,7 +1933,7 @@ final class TunnVpnBridgeTests: XCTestCase {
       let name = row["name"] as? String ?? ""
       let expectOK = try XCTUnwrap(row["expect_ok"] as? Bool)
       let (wireStr, wireObj) = try wireJSONString(row)
-      let parsed = TunnPacketTunnelController.parseJSONDict(wireStr)
+      let parsed = try XCTUnwrap(TunnPacketTunnelController.parseJSONDict(wireStr), "start/\(name)")
       if expectOK {
         XCTAssertNil(parsed["error"], "start/\(name)")
         XCTAssertEqual(parsed["id"] as? String, wireObj["id"] as? String, "start/\(name)")
@@ -1882,6 +1943,28 @@ final class TunnVpnBridgeTests: XCTestCase {
         XCTAssertTrue(validStatuses.contains(status), "start/\(name) status \(status)")
       } else {
         XCTAssertEqual(parsed["error"] as? String, wireObj["error"] as? String, "start/\(name)")
+      }
+    }
+
+    // 1b. nodes_json input contract (encoded by TunnVpnBridgeState.encodeNodesJSON)
+    let nodesRows = try XCTUnwrap(doc["nodes_json"] as? [[String: Any]])
+    XCTAssertGreaterThanOrEqual(nodesRows.count, 2)
+    for row in nodesRows {
+      let name = row["name"] as? String ?? ""
+      let rawNodes = try XCTUnwrap(row["nodes"] as? [[String: String]], "nodes_json/\(name)")
+      let expectedWire = try XCTUnwrap(row["wire"] as? [[String: String]], "nodes_json/\(name)")
+      let bridgeNodes = rawNodes.map { item in
+        BridgeVpnNode(name: item["name"] ?? "", hostKey: item["host_key"] ?? "")
+      }
+      let encoded = TunnVpnBridgeState.encodeNodesJSON(bridgeNodes)
+      let decoded = try XCTUnwrap(
+        JSONSerialization.jsonObject(with: Data(encoded.utf8)) as? [[String: String]],
+        "nodes_json/\(name) encoded output must be JSON array of objects"
+      )
+      XCTAssertEqual(decoded.count, expectedWire.count, "nodes_json/\(name)")
+      for (idx, gotObj) in decoded.enumerated() {
+        XCTAssertEqual(Set(gotObj.keys), Set(["name", "host_key"]), "nodes_json/\(name)[\(idx)] keys")
+        XCTAssertEqual(gotObj, expectedWire[idx], "nodes_json/\(name)[\(idx)]")
       }
     }
 
