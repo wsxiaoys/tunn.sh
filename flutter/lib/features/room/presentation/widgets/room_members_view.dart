@@ -9,6 +9,7 @@ import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/domain/room_management.dart';
 import 'package:tunn_app/features/room/presentation/room_management_controller.dart';
 import 'package:tunn_app/features/room/presentation/widgets/invite_sheet.dart';
+import 'package:tunn_app/features/room/presentation/widgets/room_node_group_card.dart';
 
 /// Active section displayed by [RoomMembersView].
 enum RoomMembersTab { nodes, devices }
@@ -304,8 +305,7 @@ class _MemberNodeRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+    final scheme = Theme.of(context).colorScheme;
     final dotColor = switch (node.status) {
       NodeStatus.online => _online,
       NodeStatus.sleeping => _sleeping,
@@ -343,20 +343,13 @@ class _MemberNodeRow extends StatelessWidget {
         ),
       ),
       title: node.name,
-      subtitle: subtitleParts.join(' · '),
-      subtitleMaxLines: 2,
-      accessory: node.restricted
-          ? Text(
-              'Restricted',
+      titleTrailing: node.restricted
+          ? RoomNodeRestrictedIndicator(
               key: ValueKey('member-node-restricted:${node.name}'),
-              maxLines: 1,
-              softWrap: false,
-              overflow: TextOverflow.visible,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: scheme.onSurfaceVariant,
-              ),
             )
           : null,
+      subtitle: subtitleParts.join(' · '),
+      subtitleMaxLines: 2,
       trailing: [
         PopupMenuButton<_NodeMenuAction>(
           key: ValueKey('member-node-menu:${node.name}'),

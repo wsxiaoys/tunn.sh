@@ -278,6 +278,7 @@ class TunnListRow extends StatelessWidget {
   const TunnListRow({
     required this.leading,
     required this.title,
+    this.titleTrailing,
     this.subtitle,
     this.subtitleWidget,
     this.subtitleMaxLines = 1,
@@ -291,6 +292,11 @@ class TunnListRow extends StatelessWidget {
 
   final Widget leading;
   final String title;
+
+  /// Optional compact widget rendered inline immediately after [title] while
+  /// [title] ellipsizes cleanly inside a [Flexible].
+  final Widget? titleTrailing;
+
   final String? subtitle;
 
   /// Rich subtitle widget rendered in place of [subtitle] when provided.
@@ -349,12 +355,28 @@ class TunnListRow extends StatelessWidget {
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: titleStyle ?? titleStyleOf(context),
-                      ),
+                      if (titleTrailing != null)
+                        Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: titleStyle ?? titleStyleOf(context),
+                              ),
+                            ),
+                            const SizedBox(width: 5),
+                            titleTrailing!,
+                          ],
+                        )
+                      else
+                        Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: titleStyle ?? titleStyleOf(context),
+                        ),
                       if (subtitleWidget != null) ...[
                         const SizedBox(height: 3),
                         subtitleWidget,
