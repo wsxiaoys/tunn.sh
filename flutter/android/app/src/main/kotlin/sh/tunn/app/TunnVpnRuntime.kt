@@ -442,6 +442,9 @@ internal object TunnVpnRuntime {
                 nativeApi.registerStatusCallback { tunId, node, exitStatus ->
                     onTunStatusChanged(tunId, node, exitStatus)
                 }
+                if (!TunnHardwareLibtunnCallbacks.register(nativeApi)) {
+                    Log.w(TAG, "Failed to register Android hardware key callbacks with libtunn")
+                }
 
                 // Capture physical-network handle and DNS servers BEFORE establishing
                 // the VPN interface so we read Wi-Fi/Cellular resolvers (including

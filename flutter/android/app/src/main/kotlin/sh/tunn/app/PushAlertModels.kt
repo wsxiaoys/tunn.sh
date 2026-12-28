@@ -18,27 +18,36 @@ import java.util.TimeZone
  * vectors in `testdata/envelopes/vectors.json` and iOS `SharedPushKeychain`.
  *
  * - `x25519_priv`: unclamped 32-byte X25519 private scalar derived as
- *   `SHA512(ed25519_seed)[0..<32]`. BouncyCastle's `X25519` clamps internally,
+ *   `SHA512(ed25519_seed)[0..<32]` (for legacy software Ed25519 rooms; empty
+ *   for hardware-key-only rooms). BouncyCastle's `X25519` clamps internally,
  *   matching Go's `curve25519.X25519` and Apple CryptoKit.
+ * - `hw_key_id`: optional Android Keystore (StrongBox/TEE) P-256 key identifier
+ *   stored in [HardwareKeyStore] (for hardware-backed rooms decrypting 125-byte
+ *   P-256 ECDH wrapped DEKs).
  * - `room_id`: the paired room identifier; alerts for any other room are
  *   rejected.
  * - `nodes`: map of `nodeName -> 32-byte Ed25519 host public key (lowercase hex)`.
  */
 data class SharedPushKeychain(
-    val x25519Priv: String,
+    val x25519Priv: String = "",
     val roomId: String,
     val nodes: Map<String, String>,
+    val hwKeyId: String? = null,
 ) {
     fun encode(): String {
         val nodesObj = JSONObject()
         for ((k, v) in nodes) {
             nodesObj.put(k, v)
         }
-        return JSONObject()
+        val obj = JSONObject()
             .put("x25519_priv", x25519Priv)
             .put("room_id", roomId)
             .put("nodes", nodesObj)
-            .toString()
+        val normalizedHwKeyId = hwKeyId?.takeIf { it.isNotEmpty() }
+        if (normalizedHwKeyId != null) {
+            obj.put("hw_key_id", normalizedHwKeyId)
+        }
+        return obj.toString()
     }
 
     fun encodeBytes(): ByteArray = encode().toByteArray(Charsets.UTF_8)
@@ -47,7 +56,9 @@ data class SharedPushKeychain(
         fun decode(json: String): SharedPushKeychain? {
             if (json.isBlank()) return null
             val obj = runCatching { JSONObject(json) }.getOrNull() ?: return null
-            val x25519Priv = obj.optNonNullString("x25519_priv") ?: return null
+            val x25519Priv = obj.optNonNullString("x25519_priv") ?: ""
+            val hwKeyId = obj.optNonNullString("hw_key_id")?.takeIf { it.isNotEmpty() }
+            if (x25519Priv.isEmpty() && hwKeyId == null) return null
             val roomId = obj.optNonNullString("room_id") ?: return null
             val nodesObj = obj.optJSONObject("nodes") ?: return null
             val nodes = LinkedHashMap<String, String>()
@@ -61,6 +72,7 @@ data class SharedPushKeychain(
                 x25519Priv = x25519Priv,
                 roomId = roomId,
                 nodes = nodes,
+                hwKeyId = hwKeyId,
             )
         }
 
