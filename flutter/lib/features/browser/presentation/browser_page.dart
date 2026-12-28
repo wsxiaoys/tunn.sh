@@ -22,7 +22,6 @@ import 'package:tunn_app/features/browser/presentation/widgets/browser_tab_switc
 import 'package:tunn_app/features/browser/presentation/widgets/browser_toolbar.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/network_sheet.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
-import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/core/domain/inline_comment.dart';
 import 'package:tunn_app/core/presentation/inline_comments/inline_comments_controller.dart';
 import 'package:tunn_app/core/presentation/inline_comments/inline_comments_widgets.dart';
@@ -50,7 +49,6 @@ part 'browser_page_comments.dart';
 class BrowserPage extends StatefulWidget {
   const BrowserPage({
     required this.workspace,
-    required this.roomController,
     required this.palette,
     this.initialUrl,
     this.quickPorts = defaultBrowserPorts,
@@ -98,10 +96,6 @@ class BrowserPage extends StatefulWidget {
 
   /// The tabs, recents, and proxy lifecycle, owned by the room shell.
   final BrowserWorkspaceController workspace;
-
-  /// The room, read live so the address bar's node auto-qualification and error
-  /// node picker stay in step with node refreshes.
-  final RoomController roomController;
 
   /// The active palette, so the backdrop matches the rest of the app.
   final AppPalette palette;
@@ -304,15 +298,10 @@ class _BrowserPageState extends State<BrowserPage>
     }
     widget.workspace.proxyState.addListener(_onProxyChanged);
     widget.workspace.tabState.addListener(_onTabsChanged);
-    widget.roomController.addListener(_syncNodes);
     _addressFocus.addListener(_onAddressFocusChanged);
     _addressController.addListener(_onAddressTextChanged);
-    // Seed the node list after the first frame: notifying the workspace from
-    // initState (which runs inside a build) would mark ancestors dirty while
-    // they are still building.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      _syncNodes();
       _openInitialTarget();
     });
   }
@@ -368,15 +357,9 @@ class _BrowserPageState extends State<BrowserPage>
         }
       }
     }
-    if (oldWidget.roomController != widget.roomController) {
-      oldWidget.roomController.removeListener(_syncNodes);
-      widget.roomController.addListener(_syncNodes);
-    }
-    if (oldWidget.workspace != widget.workspace ||
-        oldWidget.roomController != widget.roomController) {
+    if (oldWidget.workspace != widget.workspace) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
-        _syncNodes();
         _syncChrome();
       });
     }
@@ -409,7 +392,6 @@ class _BrowserPageState extends State<BrowserPage>
     }
     widget.workspace.proxyState.removeListener(_onProxyChanged);
     widget.workspace.tabState.removeListener(_onTabsChanged);
-    widget.roomController.removeListener(_syncNodes);
     _addressFocus.removeListener(_onAddressFocusChanged);
     _addressController.removeListener(_onAddressTextChanged);
     _addressController.dispose();
@@ -422,19 +404,6 @@ class _BrowserPageState extends State<BrowserPage>
     if (widget.disposeWorkspace) {
       widget.workspace.dispose();
     }
-  }
-
-  /// Pushes the room's live node list into the workspace, so the address bar's
-  /// node auto-qualification and error node picker are never stale.
-  void _syncNodes() {
-    final room = widget.roomController.room;
-    if (room == null) {
-      if (widget.roomController.status == RoomStatus.needsSetup) {
-        widget.workspace.updateNodes(const <RoomNode>[]);
-      }
-      return;
-    }
-    widget.workspace.updateNodes(room.nodes);
   }
 
   /// Enters the address bar's editable form: shows the full URL (the blurred bar

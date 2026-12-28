@@ -4,7 +4,7 @@ import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/git_changes.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
+import 'package:tunn_app/core/paths/posix_paths.dart';
 
 /// A folder listing kept for [TerminalFilesCache.browseTtl].
 class CachedEntries {

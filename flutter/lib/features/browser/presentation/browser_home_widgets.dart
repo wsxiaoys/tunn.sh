@@ -142,38 +142,6 @@ class BrowserRemoveBackground extends StatelessWidget {
   }
 }
 
-/// One online node in the browser home/hub: tapping it opens the port picker.
-class BrowserNodeLaunchTile extends StatelessWidget {
-  const BrowserNodeLaunchTile({
-    required this.node,
-    required this.onTap,
-    super.key,
-  });
-
-  final RoomNode node;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return TunnListRow(
-      onTap: onTap,
-      leading: TunnIconWell.icon(Icons.computer_rounded),
-      title: node.name,
-      subtitle: '${node.name}.tunn:<port>',
-      trailing: [
-        SizedBox.square(
-          key: ValueKey('node-trailing-${node.name}'),
-          dimension: tunnRowActionExtent,
-          child: Icon(
-            Icons.chevron_right_rounded,
-            color: Theme.of(context).colorScheme.onSurfaceVariant,
-          ),
-        ),
-      ],
-    );
-  }
-}
-
 /// One pinned bookmark in the browser home/hub: its icon (the captured favicon
 /// or a tonal monogram), its name over the display URL, and a quiet fullscreen
 /// mark when it opens fullscreen. Tap to open, the pencil to edit (name / URL /

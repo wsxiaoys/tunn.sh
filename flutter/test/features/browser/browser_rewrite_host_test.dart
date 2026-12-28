@@ -244,6 +244,7 @@ void main() {
           ),
         );
         await roomController.init();
+        workspace.updateNodes(roomController.room!.nodes);
 
         await tester.pumpWidget(
           MaterialApp(
@@ -253,7 +254,6 @@ void main() {
             ),
             home: BrowserPage(
               workspace: workspace,
-              roomController: roomController,
               palette: AppPalette.tunn,
             ),
           ),

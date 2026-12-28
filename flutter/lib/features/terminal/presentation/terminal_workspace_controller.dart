@@ -6,7 +6,6 @@ import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/domain/terminal_event.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
-import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_floating_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';

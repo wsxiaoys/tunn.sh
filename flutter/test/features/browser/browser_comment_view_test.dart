@@ -295,7 +295,6 @@ void main() {
             theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
             home: BrowserPage(
               workspace: h.workspace,
-              roomController: h.room,
               palette: palette,
               enableCommentMode: true,
               onFloatToTerminal: () {},
@@ -418,7 +417,6 @@ void main() {
             theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
             home: BrowserPage(
               workspace: h.workspace,
-              roomController: h.room,
               palette: palette,
               enableCommentMode: true,
               onSendComments: (_, _, {summary}) => true,
@@ -506,7 +504,6 @@ void main() {
             theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
             home: BrowserPage(
               workspace: h.workspace,
-              roomController: h.room,
               palette: palette,
               enableCommentMode: true,
               onSendComments: (_, comments, {summary}) {
@@ -593,7 +590,6 @@ void main() {
             theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
             home: BrowserPage(
               workspace: h.workspace,
-              roomController: h.room,
               palette: palette,
             ),
           ),
@@ -616,7 +612,6 @@ void main() {
             theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
             home: BrowserPage(
               workspace: h.workspace,
-              roomController: h.room,
               palette: palette,
             ),
           ),
@@ -705,7 +700,6 @@ void main() {
             theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
             home: BrowserPage(
               workspace: workspace,
-              roomController: room,
               palette: palette,
             ),
           ),
@@ -754,7 +748,6 @@ void main() {
             theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
             home: BrowserPage(
               workspace: workspace,
-              roomController: room,
               palette: palette,
             ),
           ),
@@ -806,7 +799,6 @@ void main() {
             theme: AppTheme.build(brightness: Brightness.dark, palette: palette),
             home: BrowserPage(
               workspace: h.workspace,
-              roomController: h.room,
               palette: palette,
               enableCommentMode: true,
               onSendComments: (_, _, {summary}) => true,

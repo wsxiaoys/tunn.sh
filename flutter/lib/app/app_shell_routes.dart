@@ -217,15 +217,14 @@ extension _AppShellRoutes on _AppShellState {
     final ran = await _routeState.runPage(AppShellPage.demo, () async {
       _alertController.dismiss();
       _watchCoordinator.sync();
+      final demo = widget.deps.createDemoRepositories();
       await Navigator.of(context).push(
         MaterialPageRoute<void>(
           builder: (_) => DemoTerminalPage(
             themeController: _themeController,
-            terminalRepository: DemoSshTerminalRepository(
-              fallback: _terminalRepository,
-            ),
-            sftpRepository: const DemoSftpRepository(),
-            target: demoRoomTarget,
+            terminalRepository: demo.terminalRepository,
+            sftpRepository: demo.sftpRepository,
+            target: demo.target,
           ),
         ),
       );
@@ -285,7 +284,6 @@ extension _AppShellRoutes on _AppShellState {
         Widget buildBrowserPage(BuildContext _) => BrowserPage(
           workspace: pageWorkspace,
           disposeWorkspace: scopedWorkspace != null,
-          roomController: _roomController,
           palette: _themeController.palette,
           onExitToHub: _navigationCoordinator.exitBrowserToHub,
           onLastTabClosed: floatNodeId == null
@@ -370,9 +368,7 @@ extension _AppShellRoutes on _AppShellState {
               netcheckProbe: widget.deps.netcheckProbe,
               pingProbe: widget.deps.pingProbe,
               debugLogStore: _debugLogStore,
-              dialProbe: widget.deps.dialLibrary != null
-                  ? TunnDialProbe(NativeTunnDial(widget.deps.dialLibrary!))
-                  : null,
+              dialProbe: widget.deps.dialProbe,
               onSubmitDialRecorderFeedback: _submitDialRecorderFeedback,
               relayHostKey: _effectiveRelayHostKey,
             ),
@@ -433,9 +429,7 @@ extension _AppShellRoutes on _AppShellState {
             palette: _themeController.palette,
             netcheckProbe: widget.deps.netcheckProbe,
             pingProbe: widget.deps.pingProbe,
-            dialProbe: widget.deps.dialLibrary != null
-                ? TunnDialProbe(NativeTunnDial(widget.deps.dialLibrary!))
-                : null,
+            dialProbe: widget.deps.dialProbe,
             debugLogStore: _debugLogStore,
             onSubmitFeedback: _submitDialRecorderFeedback,
             relayHostKey: _effectiveRelayHostKey,

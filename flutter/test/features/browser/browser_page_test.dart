@@ -14,9 +14,7 @@ import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
-import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
-import '../../support/room_doubles.dart';
 import 'browser_test_support.dart';
 
 void main() {
@@ -38,20 +36,9 @@ void main() {
     return controller;
   }
 
-  Future<RoomController> room(List<RoomNode> nodes) async {
-    final controller = RoomController(
-      InMemoryRoomRepository(paired: true),
-      FakeRoomClient(
-        info: RoomInfo(room: 'ab12', self: 'meng', nodes: nodes),
-      ),
-    );
-    await controller.init();
-    return controller;
-  }
 
   Widget wrap(
-    BrowserWorkspaceController browserWorkspace,
-    RoomController roomController, {
+    BrowserWorkspaceController browserWorkspace, {
     String? initialUrl,
     void Function({bool focusAddress})? onExitToHub,
     VoidCallback? onLastTabClosed,
@@ -64,7 +51,6 @@ void main() {
       ),
       home: BrowserPage(
         workspace: browserWorkspace,
-        roomController: roomController,
         palette: AppPalette.catppuccin,
         initialUrl: initialUrl,
         onExitToHub: onExitToHub,
@@ -95,14 +81,13 @@ void main() {
       await browserWorkspace.loadPersisted();
     }
     await browserWorkspace.ensureProxy();
-    final roomController = await room(nodes);
+    browserWorkspace.updateNodes(nodes);
     if (url != null) {
       browserWorkspace.newTab(url: url);
     }
     await tester.pumpWidget(
       wrap(
         browserWorkspace,
-        roomController,
         initialUrl: initialUrl,
         onExitToHub: onExitToHub,
         onLastTabClosed: onLastTabClosed,
@@ -243,9 +228,7 @@ void main() {
         () => testSocksEndpoint,
       ),
     );
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpWidget(wrap(browserWorkspace));
     await tester.pump();
 
     expect(find.byType(CircularProgressIndicator), findsOneWidget);
@@ -1598,7 +1581,7 @@ void main() {
     (tester) async {
       final browserWorkspace = workspace();
       await browserWorkspace.ensureProxy();
-      final roomController = await room(const [
+      browserWorkspace.updateNodes(const [
         RoomNode(name: 'gpu', status: NodeStatus.online),
       ]);
       final first = browserWorkspace.newTab(url: 'http://gpu.tunn:3000');
@@ -1616,7 +1599,6 @@ void main() {
           ),
           home: BrowserPage(
             workspace: browserWorkspace,
-            roomController: roomController,
             palette: AppPalette.catppuccin,
             tabBodyBuilder: (context, tab) {
               tabBodyBuilds += 1;
@@ -1699,53 +1681,42 @@ void main() {
   );
 
   testWidgets(
-    'didUpdateWidget rebinds workspace and roomController listeners',
+    'didUpdateWidget rebinds workspace listeners cleanly',
     (tester) async {
       final workspaceA = workspace();
       final workspaceB = workspace();
       await workspaceA.ensureProxy();
       await workspaceB.ensureProxy();
+      workspaceA.updateNodes(const [
+        RoomNode(name: 'alpha', status: NodeStatus.online),
+      ]);
+      workspaceB.updateNodes(const [
+        RoomNode(name: 'beta', status: NodeStatus.online),
+      ]);
       workspaceA.newTab(url: 'http://alpha.tunn:3000');
       workspaceB.newTab(url: 'http://beta.tunn:8080');
 
-      final roomA = await room(const [RoomNode(name: 'alpha', status: NodeStatus.online)]);
-      addTearDown(roomA.dispose);
-      final roomB = await room(const [RoomNode(name: 'beta', status: NodeStatus.online)]);
-      addTearDown(roomB.dispose);
-
-      await tester.pumpWidget(wrap(workspaceA, roomA));
+      await tester.pumpWidget(wrap(workspaceA));
       await tester.pumpAndSettle();
       expect(addressText(tester), 'alpha.tunn:3000');
       expect(workspaceA.nodes.map((n) => n.name), ['alpha']);
 
-      // Swap both workspace and roomController on the existing State.
-      await tester.pumpWidget(wrap(workspaceB, roomB));
+      // Swap workspace on the existing State.
+      await tester.pumpWidget(wrap(workspaceB));
       await tester.pumpAndSettle();
       expect(addressText(tester), 'beta.tunn:8080');
       expect(workspaceB.nodes.map((n) => n.name), ['beta']);
 
-      // Mutations on the old roomController/workspace must NOT update the page
-      // or workspaceB.
-      roomA.applyWatchedRoom(
-        const RoomInfo(
-          room: 'ab12',
-          self: 'meng',
-          nodes: [RoomNode(name: 'stale', status: NodeStatus.online)],
-        ),
-      );
+      // Mutations on the old workspace must NOT update the page.
       workspaceA.newTab(url: 'http://stale.tunn:9000');
       await tester.pump();
       expect(addressText(tester), 'beta.tunn:8080');
       expect(workspaceB.nodes.map((n) => n.name), ['beta']);
 
-      // Mutations on the new roomController/workspace DO update the page.
-      roomB.applyWatchedRoom(
-        const RoomInfo(
-          room: 'ab12',
-          self: 'meng',
-          nodes: [RoomNode(name: 'gamma', status: NodeStatus.online)],
-        ),
-      );
+      // Mutations on the new workspace DO update the page.
+      workspaceB.updateNodes(const [
+        RoomNode(name: 'gamma', status: NodeStatus.online),
+      ]);
       workspaceB.newTab(url: 'http://gamma.tunn:5173');
       await tester.pump();
       expect(addressText(tester), 'gamma.tunn:5173');

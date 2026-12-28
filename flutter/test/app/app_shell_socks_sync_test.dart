@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
+import 'package:tunn_app/core/vpn/system_vpn_service.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
@@ -263,4 +266,133 @@ void main() {
       expect(browserPage.workspace.endpoint?.addr, '127.0.0.1:57002');
     },
   );
+
+  testWidgets(
+    'room updates while BrowserPage is mounted fire systemVpn.updateNodes and socks updateNodes exactly once',
+    (tester) async {
+      final backend = _SequentialSocksBackend(basePort: 58000);
+      final proxy = TunnSocksProxy(backend);
+      final vpn = _RecordingSystemVpnService();
+      addTearDown(vpn.close);
+
+      final client = FakeRoomClient(
+        info: const RoomInfo(
+          room: 'ab12',
+          self: 'phone-1',
+          nodes: [
+            RoomNode(
+              name: 'laptop',
+              status: NodeStatus.online,
+              relay: true,
+              hostKey: 'ssh-ed25519 LAPTOP-1',
+            ),
+          ],
+        ),
+      );
+      final roomController = await readyRoomController(client: client);
+      addTearDown(roomController.dispose);
+
+      await mountAppShell(
+        tester,
+        roomController: roomController,
+        socksProxy: proxy,
+        systemVpn: vpn,
+      );
+
+      // Open BrowserPage while System VPN is active.
+      await openBrowser(tester);
+      expect(find.byType(BrowserPage), findsOneWidget);
+
+      vpn.updateNodesCalls.clear();
+      backend.updatedNodes.clear();
+
+      // Emit a single room update with an updated node list.
+      roomController.applyWatchedRoom(
+        const RoomInfo(
+          room: 'ab12',
+          self: 'phone-1',
+          nodes: [
+            RoomNode(
+              name: 'laptop',
+              status: NodeStatus.online,
+              relay: true,
+              hostKey: 'ssh-ed25519 LAPTOP-1',
+            ),
+            RoomNode(
+              name: 'gpu-box',
+              status: NodeStatus.online,
+              hostKey: 'ssh-ed25519 GPU-1',
+            ),
+          ],
+        ),
+      );
+      await settleAppShell(tester, frames: 5);
+
+      expect(
+        vpn.updateNodesCalls,
+        hasLength(1),
+        reason: 'BrowserPage must not duplicate systemVpn.updateNodes IPC',
+      );
+      expect(vpn.updateNodesCalls.single, [
+        {'name': 'laptop', 'host_key': 'ssh-ed25519 LAPTOP-1'},
+        {'name': 'gpu-box', 'host_key': 'ssh-ed25519 GPU-1'},
+      ]);
+      expect(
+        backend.updatedNodes,
+        hasLength(1),
+        reason: 'BrowserPage must not duplicate SOCKS updateNodes calls',
+      );
+    },
+  );
+}
+
+class _RecordingSystemVpnService implements SystemVpnService {
+  final StreamController<SystemVpnSnapshot> _controller =
+      StreamController<SystemVpnSnapshot>.broadcast();
+  final List<List<Map<String, String>>> updateNodesCalls = [];
+
+  Future<void> close() => _controller.close();
+
+  @override
+  Future<SystemVpnSnapshot> getState() async => const SystemVpnSnapshot(
+    status: SystemVpnStatus.connected,
+    profileInstalled: true,
+    exitNodeName: 'laptop',
+    exitStatus: 'direct-wan',
+  );
+
+  @override
+  Future<SystemVpnInstallResult> installProfile() async =>
+      SystemVpnInstallResult.installed;
+
+  @override
+  Future<SystemVpnSnapshot> start(SystemVpnStartConfig config) async =>
+      getState();
+
+  @override
+  Future<void> stop() async {}
+
+  @override
+  Future<void> updateNodes(List<Map<String, String>> nodes) async {
+    updateNodesCalls.add(nodes);
+  }
+
+  @override
+  Future<SystemVpnSnapshot> setExit(String nodeName) async => getState();
+
+  @override
+  Future<void> setRoutePolicy(String policy) async {}
+
+  @override
+  Future<void> setRewriteHosts(List<String> origins) async {}
+
+  @override
+  Future<String?> configureTunnelDebugLog({required bool enabled}) async =>
+      null;
+
+  @override
+  Future<void> clearTunnelDebugLog() async {}
+
+  @override
+  Stream<SystemVpnSnapshot> get stateStream => _controller.stream;
 }

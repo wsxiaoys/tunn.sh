@@ -1,10 +1,6 @@
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
 
-// Transitional re-export so terminal widgets keep compiling unchanged; new
-// code outside terminal should import `core/domain/agent_status.dart` directly.
-export 'package:tunn_app/core/domain/agent_status.dart';
-
 /// One attach unit of the multiplexer the active shell is attached to: a zellij
 /// tab, or one herdr pane. A herdr unit is a pane (the node attaches one
 /// terminal per unit, so a split tab is two units); zellij attaches a whole

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/app/inbox_coordinator.dart';
 import 'package:tunn_app/core/domain/alert_id.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';

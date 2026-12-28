@@ -39,6 +39,14 @@ class DartSshSftpRepository implements SftpRepository {
       );
     }
   }
+
+  /// Opens an SFTP subsystem channel on an existing [SSHClient] without taking
+  /// ownership of [client]'s lifecycle (closing the returned session leaves
+  /// [client] connected).
+  Future<SftpSession> openShared(SSHClient client) async {
+    final sftp = await client.sftp();
+    return DartSshSftpSession(client: client, sftp: sftp, closeClient: false);
+  }
 }
 
 class DartSshSftpSession implements SftpSession {

@@ -1040,7 +1040,6 @@ void main() {
           theme: _darkTheme(),
           home: BrowserPage(
             workspace: workspace,
-            roomController: roomController,
             palette: AppPalette.tunn,
             tabBodyBuilder: (context, tab) => const ColoredBox(
               color: Color(0xFF101216),

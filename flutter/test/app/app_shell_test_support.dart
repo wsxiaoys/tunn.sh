@@ -16,6 +16,7 @@ import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 import 'package:tunn_app/features/push/presentation/push_controller.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
+import 'package:tunn_app/features/room/domain/dial_probe.dart';
 import 'package:tunn_app/features/room/domain/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
 import 'package:tunn_app/features/room/domain/ping_probe.dart';
@@ -25,6 +26,7 @@ import 'package:tunn_app/features/room/domain/room_management.dart';
 import 'package:tunn_app/features/room/domain/room_repository.dart';
 import 'package:tunn_app/features/room/domain/room_watch_source.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/features/room/presentation/room_management_controller.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
 import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
 import 'package:tunn_app/features/terminal/domain/network_connectivity.dart';
@@ -86,11 +88,13 @@ AppDependencies buildTestAppDependencies({
   Future<void> Function()? resetRelay,
   RoomWatchSource? roomWatch,
   RoomManagementService? roomManagementService,
+  RoomManagementController? roomManagementController,
   PushController? pushController,
   LiveActivityController? liveActivityController,
   ResumeLatencyTracker? latencyTracker,
   NetcheckProbe? netcheckProbe,
   PingProbe? pingProbe,
+  DialProbe? dialProbe,
   FeedbackService? feedbackService,
   ScreenshotSignal? screenshotSignal,
   ShareHandoffService? shareHandoffService,
@@ -135,11 +139,13 @@ AppDependencies buildTestAppDependencies({
     resetRelay: resetRelay,
     roomWatch: roomWatch,
     roomManagementService: roomManagementService,
+    roomManagementController: roomManagementController,
     pushController: pushController,
     liveActivityController: liveActivityController,
     latencyTracker: latencyTracker,
     netcheckProbe: netcheckProbe,
     pingProbe: pingProbe,
+    dialProbe: dialProbe,
     feedbackService: feedbackService,
     screenshotSignal: screenshotSignal,
     shareHandoffService: shareHandoffService,
@@ -179,11 +185,13 @@ Widget buildAppShell({
   Future<void> Function()? resetRelay,
   RoomWatchSource? roomWatch,
   RoomManagementService? roomManagementService,
+  RoomManagementController? roomManagementController,
   PushController? pushController,
   LiveActivityController? liveActivityController,
   ResumeLatencyTracker? latencyTracker,
   NetcheckProbe? netcheckProbe,
   PingProbe? pingProbe,
+  DialProbe? dialProbe,
   FeedbackService? feedbackService,
   ScreenshotSignal? screenshotSignal,
   ShareHandoffService? shareHandoffService,
@@ -215,11 +223,13 @@ Widget buildAppShell({
         resetRelay: resetRelay,
         roomWatch: roomWatch,
         roomManagementService: roomManagementService,
+        roomManagementController: roomManagementController,
         pushController: pushController,
         liveActivityController: liveActivityController,
         latencyTracker: latencyTracker,
         netcheckProbe: netcheckProbe,
         pingProbe: pingProbe,
+        dialProbe: dialProbe,
         feedbackService: feedbackService,
         screenshotSignal: screenshotSignal,
         shareHandoffService: shareHandoffService,
@@ -257,11 +267,13 @@ Future<void> mountAppShell(
   Future<void> Function()? resetRelay,
   RoomWatchSource? roomWatch,
   RoomManagementService? roomManagementService,
+  RoomManagementController? roomManagementController,
   PushController? pushController,
   LiveActivityController? liveActivityController,
   ResumeLatencyTracker? latencyTracker,
   NetcheckProbe? netcheckProbe,
   PingProbe? pingProbe,
+  DialProbe? dialProbe,
   FeedbackService? feedbackService,
   ScreenshotSignal? screenshotSignal,
   ShareHandoffService? shareHandoffService,
@@ -295,11 +307,13 @@ Future<void> mountAppShell(
       resetRelay: resetRelay,
       roomWatch: roomWatch,
       roomManagementService: roomManagementService,
+      roomManagementController: roomManagementController,
       pushController: pushController,
       liveActivityController: liveActivityController,
       latencyTracker: latencyTracker,
       netcheckProbe: netcheckProbe,
       pingProbe: pingProbe,
+      dialProbe: dialProbe,
       feedbackService: feedbackService,
       screenshotSignal: screenshotSignal,
       shareHandoffService: shareHandoffService,

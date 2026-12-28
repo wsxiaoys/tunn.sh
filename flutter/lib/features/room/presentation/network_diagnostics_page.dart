@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/native/tunn_relay_exec.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
@@ -20,10 +21,6 @@ import 'package:tunn_app/features/room/presentation/widgets/debug_log_card.dart'
 import 'package:tunn_app/features/room/presentation/widgets/netcheck_card.dart';
 import 'package:tunn_app/features/room/presentation/widgets/node_ping_card.dart';
 import 'package:tunn_app/features/room/presentation/widgets/relay_host_key_card.dart';
-
-/// The relay's SSH username for the ping, matching the one the room refresh
-/// and terminal opens use so the ping rides the same pooled relay connection.
-const _relayUsername = 'tunn.sh';
 
 /// The default cap on concurrent node pings. Each ping holds a relay session
 /// and sprays UDP for its hole punch for up to ~25s; three in flight lets a
@@ -215,7 +212,7 @@ class _NetworkDiagnosticsPageState extends State<NetworkDiagnosticsPage> {
       final result = await widget.pingProbe.run(
         relay: _controller.relay.endpoint,
         target: ping.node.name,
-        user: _relayUsername,
+        user: defaultRelayUsername,
         keyPem: identity?.privateKeyPem ?? '',
         relayHostKey: relayHostKey,
       );

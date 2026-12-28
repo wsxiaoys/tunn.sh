@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
+import 'package:tunn_app/core/native/tunn_relay_exec.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
 
 /// The embedded-transport [TunnDial]: it starts an in-process Go dial session
@@ -19,7 +20,7 @@ import 'package:tunn_app/core/ssh/tunn_dial.dart';
 class NativeTunnDial implements TunnDial {
   NativeTunnDial(
     this._backend, {
-    this.user = 'tunn.sh',
+    this.user = defaultRelayUsername,
     Pointer<Void>? dartApi,
     @visibleForTesting this._createRoute,
     @visibleForTesting ReceivePort Function()? createReceivePort,

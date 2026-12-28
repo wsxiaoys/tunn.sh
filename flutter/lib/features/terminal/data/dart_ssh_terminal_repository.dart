@@ -11,7 +11,6 @@ import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
 import 'package:tunn_app/core/ssh/ssh_client_factory.dart';
 import 'package:tunn_app/core/ssh/ssh_error_formatter.dart';
-import 'package:tunn_app/features/sftp/data/dart_ssh_sftp_repository.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/data/tunn_ctrl_client.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
@@ -21,14 +20,20 @@ import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 
+/// Opens a shared [SftpSession] on an already-connected [SSHClient] without
+/// taking ownership of [client].
+typedef SharedSftpOpener = Future<SftpSession> Function(SSHClient client);
+
 class DartSshTerminalRepository implements SshTerminalRepository {
   const DartSshTerminalRepository({
     this.resolveBastionHost,
+    this.openSharedSftp,
     this.eventSink,
     @visibleForTesting this.connectClient,
   });
 
   final BastionHostResolver? resolveBastionHost;
+  final SharedSftpOpener? openSharedSftp;
   final TerminalEventSink? eventSink;
   final Future<SSHClient> Function(RoomTarget host)? connectClient;
   SshClientFactory get _clientFactory => SshClientFactory(
@@ -118,6 +123,7 @@ class DartSshTerminalRepository implements SshTerminalRepository {
       return DartSshTerminalSession(
         client: client,
         shell: shell,
+        openSharedSftp: openSharedSftp,
         tunnelRoute: socket is TunnDialSocket ? socket.route : null,
         onRehome: socket is TunnDialSocket ? socket.probe : null,
         eventSink: eventSink,
@@ -142,6 +148,7 @@ class DartSshTerminalSession
   DartSshTerminalSession({
     required this.client,
     required this.shell,
+    this._openSharedSftp,
     this.tunnelRoute,
     this._onRehome,
     this.eventSink,
@@ -157,6 +164,7 @@ class DartSshTerminalSession
 
   final SSHClient client;
   final SSHSession shell;
+  final SharedSftpOpener? _openSharedSftp;
 
   @override
   final ValueListenable<TunnelRoute?>? tunnelRoute;
@@ -303,10 +311,11 @@ class DartSshTerminalSession
       throw const AppFailure('The SSH session is closed.');
     }
 
-    final sftp = await client.sftp();
-    // Shared with the terminal: closing it must not tear down the terminal's
-    // own SSH connection.
-    return DartSshSftpSession(client: client, sftp: sftp, closeClient: false);
+    final openShared = _openSharedSftp;
+    if (openShared == null) {
+      throw const AppFailure('Shared SFTP is not configured for this session.');
+    }
+    return openShared(client);
   }
 
   @override

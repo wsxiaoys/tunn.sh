@@ -297,7 +297,9 @@ void main() {
 
         final commands = <String>[];
         final nativeService = NativeRoomManagementService(
-          roomController: roomController,
+          readRoom: () => roomController.room,
+          readIdentity: () => roomController.identity,
+          readRelay: () => roomController.relay,
           repository: repo,
           clock: () => now,
           invoke: ({

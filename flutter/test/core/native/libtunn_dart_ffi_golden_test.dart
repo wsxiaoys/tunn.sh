@@ -6,11 +6,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
+import 'package:tunn_app/core/native/tunn_relay_exec.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
-import 'package:tunn_app/features/push/data/native_push_relay_client.dart';
 import 'package:tunn_app/features/room/data/native_room_client.dart';
-import 'package:tunn_app/features/room/data/native_room_management_service.dart';
 import 'package:tunn_app/features/room/data/native_room_watch.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 
@@ -287,18 +286,12 @@ void main() {
         final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
         final raw = jsonEncode(wire);
         if (expectOk) {
-          expect(parseRoomRelayExec(raw), wire['stdout'], reason: 'room/relay_exec/$name');
-          expect(parseTunnRelayExec(raw), wire['stdout'], reason: 'push/relay_exec/$name');
+          expect(parseTunnRelayExec(raw), wire['stdout'], reason: 'relay_exec/$name');
         } else {
-          expect(
-            () => parseRoomRelayExec(raw),
-            throwsA(isA<AppFailure>().having((e) => e.cause, 'cause', wire['error'])),
-            reason: 'room/relay_exec/$name',
-          );
           expect(
             () => parseTunnRelayExec(raw),
             throwsA(isA<AppFailure>().having((e) => e.cause, 'cause', wire['error'])),
-            reason: 'push/relay_exec/$name',
+            reason: 'relay_exec/$name',
           );
         }
       }

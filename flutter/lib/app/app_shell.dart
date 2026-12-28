@@ -17,7 +17,6 @@ import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/presentation/theme_sheet.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
-import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/alerts/presentation/in_app_alert_banner.dart';
 import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.dart';
@@ -29,7 +28,6 @@ import 'package:tunn_app/features/demo/presentation/demo_terminal_page.dart';
 import 'package:tunn_app/features/feedback/presentation/feedback_screenshot_host.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_section.dart';
-import 'package:tunn_app/features/room/data/tunn_dial_probe.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
 import 'package:tunn_app/features/room/domain/dial_recorder.dart';
 import 'package:tunn_app/features/room/domain/inbox.dart';
@@ -43,12 +41,9 @@ import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_info_page.dart';
 import 'package:tunn_app/features/room/presentation/room_management_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_page.dart';
-import 'package:tunn_app/features/sftp/data/demo_sftp_repository.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
-import 'package:tunn_app/features/terminal/data/demo_ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/blocked_agent_target.dart';
 import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
@@ -121,8 +116,6 @@ class _AppShellState extends State<AppShell> {
   final AppRouteState _routeState = AppRouteState();
 
   RoomController get _roomController => widget.deps.roomController;
-  SshTerminalRepository get _terminalRepository =>
-      widget.deps.terminalRepository;
   TerminalWorkspaceController get _workspaceController =>
       widget.deps.workspaceController;
   ThemeController get _themeController => widget.deps.themeController;
@@ -133,6 +126,8 @@ class _AppShellState extends State<AppShell> {
   BrowserWorkspaceController get _browserWorkspace =>
       widget.deps.browserWorkspace;
   AppResumeCoordinator get _resumeCoordinator => widget.deps.resumeCoordinator;
+  RoomManagementController? get _managementController =>
+      widget.deps.roomManagementController;
 
   late RoomStatus _lastRoomStatus;
   String? _lastRoomName;
@@ -144,7 +139,6 @@ class _AppShellState extends State<AppShell> {
   late final ShellNavigationCoordinator _navigationCoordinator;
   late final ShareToAgentCoordinator _shareCoordinator;
   late final FloatingBrowserCoordinator _floatingBrowserCoordinator;
-  RoomManagementController? _managementController;
   final ValueNotifier<List<BlockedAgentTarget>> _blockedTargets =
       ValueNotifier<List<BlockedAgentTarget>>(const <BlockedAgentTarget>[]);
   final ValueNotifier<String> _terminalBackTooltip = ValueNotifier<String>(
@@ -246,7 +240,7 @@ class _AppShellState extends State<AppShell> {
       clock: widget.deps.clock,
     );
 
-    _rebuildManagementController();
+    unawaited(_managementController?.restore());
 
     _browserWorkspace.syncRoom();
     _syncTerminalSnapshots();
@@ -286,20 +280,6 @@ class _AppShellState extends State<AppShell> {
     _syncBlockedTargets();
     _syncTerminalBackTooltip();
     _watchCoordinator.sync();
-  }
-
-  void _rebuildManagementController() {
-    _managementController?.dispose();
-    final mgmtService = widget.deps.roomManagementService;
-    if (mgmtService != null) {
-      _managementController = RoomManagementController(
-        service: mgmtService,
-        clock: widget.deps.clock,
-      );
-      unawaited(_managementController!.restore());
-    } else {
-      _managementController = null;
-    }
   }
 
   @override
@@ -369,8 +349,8 @@ class _AppShellState extends State<AppShell> {
       unawaited(newDeps.liveActivityController?.load());
     }
 
-    if (oldDeps.roomManagementService != newDeps.roomManagementService) {
-      _rebuildManagementController();
+    if (oldDeps.roomManagementController != newDeps.roomManagementController) {
+      unawaited(_managementController?.restore());
     }
 
     _browserWorkspace.updateNetworkConfig(
@@ -437,8 +417,6 @@ class _AppShellState extends State<AppShell> {
   @override
   void dispose() {
     _shareCoordinator.dispose();
-    _managementController?.dispose();
-    _managementController = null;
     _navigationCoordinator.removeListener(_syncTerminalBackTooltip);
     _navigationCoordinator.dispose();
     _watchCoordinator.dispose();
