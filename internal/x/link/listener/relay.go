@@ -14,6 +14,7 @@ import (
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/internal/cand"
 	"tunn.sh/internal/x/link/internal/geneve"
+	"tunn.sh/internal/x/netiface"
 )
 
 const (
@@ -510,31 +511,67 @@ func (l *Listener) bindRelayCtx(parent context.Context, ctrl link.RelayControl) 
 		}
 	}()
 
-	cands = cand.FilterRoutableLocal(cand.SynthesizeNAT64(ctx, cands))
-	if len(cands) == 0 {
+	// Launch native IPv6 / already-routable relay binds immediately without
+	// blocking on an uncached ipv4only.arpa NAT64 probe.
+	rawCands := cands
+	initialCands := rawCands
+	needAsyncNAT64 := false
+	if pfx, ok := netiface.NAT64Cached(); ok {
+		initialCands = cand.SynthesizeNAT64WithPrefix(rawCands, pfx)
+	} else if cand.HasPublicIPv4(rawCands) && !netiface.HasIPv4Route() {
+		needAsyncNAT64 = true
+	}
+	initialCands = cand.FilterRoutableLocal(initialCands)
+	if len(initialCands) == 0 && !needAsyncNAT64 {
 		return
 	}
 
 	win := make(chan struct{}, 1)
-	var wg sync.WaitGroup
-	for _, c := range cands {
-		addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port)))
-		if err != nil {
-			continue
-		}
-		wg.Add(1)
-		go func(addr *net.UDPAddr) {
-			defer wg.Done()
-			if err := l.geneveBinder.Bind(ctx, addr, ctrl.VNI, ctrl.Token, true); err == nil {
-				select {
-				case win <- struct{}{}:
-					if ap, ok := geneve.UDPAddrPort(addr); ok {
-						l.targetBinds.put(geneve.NewAddr(ap, ctrl.VNI), ctrl.Token)
-					}
-				default:
-				}
+	var (
+		wg       sync.WaitGroup
+		seenMu   sync.Mutex
+		seenAddr = make(map[string]struct{}, len(initialCands))
+	)
+	launchCands := func(list []link.Candidate) {
+		for _, c := range list {
+			addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port)))
+			if err != nil {
+				continue
 			}
-		}(addr)
+			k := addr.String()
+			seenMu.Lock()
+			if _, dup := seenAddr[k]; dup {
+				seenMu.Unlock()
+				continue
+			}
+			seenAddr[k] = struct{}{}
+			seenMu.Unlock()
+			wg.Add(1)
+			go func(addr *net.UDPAddr) {
+				defer wg.Done()
+				if err := l.geneveBinder.Bind(ctx, addr, ctrl.VNI, ctrl.Token, true); err == nil {
+					select {
+					case win <- struct{}{}:
+						if ap, ok := geneve.UDPAddrPort(addr); ok {
+							l.targetBinds.put(geneve.NewAddr(ap, ctrl.VNI), ctrl.Token)
+						}
+					default:
+					}
+				}
+			}(addr)
+		}
+	}
+	launchCands(initialCands)
+	if needAsyncNAT64 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			pfx, ok := netiface.NAT64(ctx)
+			if !ok || ctx.Err() != nil {
+				return
+			}
+			launchCands(cand.FilterRoutableLocal(cand.SynthesizeNAT64WithPrefix(rawCands, pfx)))
+		}()
 	}
 
 	done := make(chan struct{})

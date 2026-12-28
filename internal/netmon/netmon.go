@@ -86,7 +86,10 @@ type Watcher struct {
 	snapFn func() string
 	// osMonFn opens an optional OS-native network event monitor. Nil disables
 	// OS event watching (used by deterministic unit tests with custom clocks).
-	osMonFn     func() (osMonitor, error)
+	osMonFn func() (osMonitor, error)
+	// warmNAT64Fn kicks off async NAT64 discovery on startup and invalidation.
+	// Nil disables background NAT64 warming (used by deterministic unit tests).
+	warmNAT64Fn func()
 	debounce    time.Duration
 	debounceMax time.Duration
 
@@ -116,6 +119,14 @@ func defaultOSMonitor() (osMonitor, error) {
 	return newOSMonitor()
 }
 
+func defaultWarmNAT64() {
+	if time.Now().UTC().Year() == 2000 {
+		// Avoid spawning background OS DNS probes inside a testing/synctest bubble.
+		return
+	}
+	netiface.WarmNAT64()
+}
+
 // New returns a Watcher with the given config (zero fields defaulted).
 func New(cfg Config) *Watcher {
 	if cfg.Interval <= 0 {
@@ -129,6 +140,7 @@ func New(cfg Config) *Watcher {
 		wakeThreshold: cfg.WakeThreshold,
 		snapFn:        Fingerprint,
 		osMonFn:       defaultOSMonitor,
+		warmNAT64Fn:   defaultWarmNAT64,
 		debounce:      defaultOSDebounce,
 		debounceMax:   defaultOSMaxWait,
 		changes:       make(chan Change, 1),
@@ -145,6 +157,7 @@ func New(cfg Config) *Watcher {
 func newWatcher(cfg Config, nowFn func() (wall, mono int64), snapFn func() string) *Watcher {
 	w := New(cfg)
 	w.osMonFn = nil
+	w.warmNAT64Fn = nil
 	if nowFn != nil {
 		w.nowFn = nowFn
 	}
@@ -332,6 +345,9 @@ func (w *Watcher) loop(ctx context.Context) {
 
 	prevWall, prevMono := w.now()
 	prev := w.snapFn()
+	if w.warmNAT64Fn != nil {
+		w.warmNAT64Fn()
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -404,6 +420,9 @@ func deliverLatest(ch chan Change, c Change) {
 // Changes channel and every Subscribe stream without ever blocking the loop.
 func (w *Watcher) emit(c Change) {
 	netiface.InvalidateNAT64()
+	if w.warmNAT64Fn != nil {
+		w.warmNAT64Fn()
+	}
 	deliverLatest(w.changes, c)
 	w.subsMu.Lock()
 	for ch := range w.subs {

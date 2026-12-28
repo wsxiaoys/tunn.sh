@@ -143,6 +143,7 @@ class TunnVpnRuntimePbtTest {
                 nodesJSON: String,
                 exitNode: String,
                 routePolicy: String,
+                upstreamDNS: String,
             ): String {
                 consumedFds.add(fd)
                 if (nextStartThrows) {
@@ -485,6 +486,7 @@ class TunnVpnRuntimePbtTest {
                     nodesJSON: String,
                     exitNode: String,
                     routePolicy: String,
+                    upstreamDNS: String,
                 ): String {
                     liveTunIds.add("tun-1")
                     return """{"id":"tun-1","node":"$exitNode","status":"direct-wan"}"""
@@ -611,6 +613,7 @@ class TunnVpnRuntimePbtTest {
                     nodesJSON: String,
                     exitNode: String,
                     routePolicy: String,
+                    upstreamDNS: String,
                 ): String {
                     throw RuntimeException("JNI nativeStart failed")
                 }
@@ -708,6 +711,7 @@ class TunnVpnRuntimePbtTest {
                     nodesJSON: String,
                     exitNode: String,
                     routePolicy: String,
+                    upstreamDNS: String,
                 ): String {
                     liveTunIds.add("tun-rpc")
                     return """{"id":"tun-rpc","node":"$exitNode","status":"direct-wan"}"""

@@ -31,6 +31,7 @@ internal object TunnVpnRuntime {
     internal var executorOverride: ((Runnable) -> Unit)? = null
     internal var startForegroundServiceOverride: ((Context, Intent) -> Unit)? = null
     internal var isProfileInstalledOverride: ((Context) -> Boolean)? = null
+    internal var detectUpstreamDnsOverride: ((Context) -> String)? = null
 
     private val lock = Any()
     private val defaultExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
@@ -68,6 +69,7 @@ internal object TunnVpnRuntime {
         executorOverride = null
         startForegroundServiceOverride = null
         isProfileInstalledOverride = null
+        detectUpstreamDnsOverride = null
     }
 
     fun addListener(listener: (TunnVpnSnapshot) -> Unit) {
@@ -439,6 +441,14 @@ internal object TunnVpnRuntime {
                     onTunStatusChanged(tunId, node, exitStatus)
                 }
 
+                // Capture physical-network DNS servers BEFORE establishing the
+                // VPN interface so we read Wi-Fi/Cellular resolvers (including
+                // IPv6 DNS64) and never pick up our own virtual DNS IP.
+                val upstreamDNS = runCatching {
+                    detectUpstreamDnsOverride?.invoke(service)
+                        ?: TunnVpnService.detectSystemUpstreamDNS(service)
+                }.getOrDefault("")
+
                 val pfd = try {
                     service.establishTun()
                 } catch (e: Exception) {
@@ -469,6 +479,7 @@ internal object TunnVpnRuntime {
                     nodesJSON = params.nodesJSON,
                     exitNode = params.exitNode,
                     routePolicy = params.routePolicy,
+                    upstreamDNS = upstreamDNS,
                 )
                 TunnVpnJson.parseStart(rawResult)
             } catch (t: Throwable) {

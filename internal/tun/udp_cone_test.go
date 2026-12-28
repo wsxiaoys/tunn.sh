@@ -1057,9 +1057,10 @@ func TestHandleTCPDNSRespectsDNSSemaphore(t *testing.T) {
 		Router: exitroute.New(exitroute.Policy{Mode: exitroute.ModeBypass}),
 	})
 
-	// Saturate e.dnsSem completely to verify TCP/53 does not bypass the cap.
-	for i := 0; i < cap(h.engine.dnsSem); i++ {
-		h.engine.dnsSem <- struct{}{}
+	// Saturate e.dnsTCPSem completely to verify TCP/53 still enforces a
+	// connection cap (independent of the upstream forwarding dnsSem).
+	for i := 0; i < cap(h.engine.dnsTCPSem); i++ {
+		h.engine.dnsTCPSem <- struct{}{}
 	}
 	released := false
 	releaseAll := func() {
@@ -1067,8 +1068,8 @@ func TestHandleTCPDNSRespectsDNSSemaphore(t *testing.T) {
 			return
 		}
 		released = true
-		for i := 0; i < cap(h.engine.dnsSem); i++ {
-			<-h.engine.dnsSem
+		for i := 0; i < cap(h.engine.dnsTCPSem); i++ {
+			<-h.engine.dnsTCPSem
 		}
 	}
 	defer releaseAll()
@@ -1078,14 +1079,14 @@ func TestHandleTCPDNSRespectsDNSSemaphore(t *testing.T) {
 	conn, err := h.dialTCP(ctx, DefaultDNSAddr, 53)
 	if err == nil {
 		_ = conn.Close()
-		t.Fatal("TCP/53 dial succeeded while dnsSem was saturated; expected RST/rejection")
+		t.Fatal("TCP/53 dial succeeded while dnsTCPSem was saturated; expected RST/rejection")
 	}
 
-	// Once dnsSem drains, TCP/53 must accept connections again.
+	// Once dnsTCPSem drains, TCP/53 must accept connections again.
 	releaseAll()
 	conn, err = h.dialTCP(ctx, DefaultDNSAddr, 53)
 	if err != nil {
-		t.Fatalf("TCP/53 dial after dnsSem release failed: %v", err)
+		t.Fatalf("TCP/53 dial after dnsTCPSem release failed: %v", err)
 	}
 	_ = conn.Close()
 }

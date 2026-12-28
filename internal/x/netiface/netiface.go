@@ -108,13 +108,15 @@ func platformSnapshot() ([]rawIface, string, bool) {
 // first. It never returns an address a peer could not dial (see Usable).
 func List() []Addr {
 	if raw, def, ok := platformSnapshot(); ok {
-		return build(raw, def)
+		r := platformDefaultRoute(raw, def)
+		return build(raw, r.Iface4, r.Iface6)
 	}
 	raw := enumerateRaw()
 	if raw == nil {
 		return nil
 	}
-	return build(raw, defaultIfaceName(raw))
+	def4, def6 := defaultIfaceNames(raw)
+	return build(raw, def4, def6)
 }
 
 // ListMonitor returns the machine's local unicast addresses for network-change
@@ -124,13 +126,15 @@ func List() []Addr {
 // link-local, unspecified, and multicast addresses are still excluded.
 func ListMonitor() []Addr {
 	if raw, def, ok := platformSnapshot(); ok {
-		return buildMonitor(raw, def)
+		r := platformDefaultRoute(raw, def)
+		return buildMonitor(raw, r.Iface4, r.Iface6)
 	}
 	raw := enumerateRaw()
 	if raw == nil {
 		return nil
 	}
-	return buildMonitor(raw, defaultIfaceName(raw))
+	def4, def6 := defaultIfaceNames(raw)
+	return buildMonitor(raw, def4, def6)
 }
 
 func enumerateRaw() []rawIface {
@@ -258,11 +262,15 @@ func hasPublicIPv6(addrs []Addr) bool {
 }
 
 // HasRoutedPublicIPv6 reports whether a globally routable public unicast IPv6
-// address is one the host can actually route to: it must sit on the
-// default-route interface (Priority prioDefault), i.e. IPv6 has a default route.
-// When no address carries the default-route priority (the host could not report
-// a default route) it falls back to hasPublicIPv6, so a platform that cannot
-// name its default route is not blanket-filtered.
+// address is one the host can actually route to: it must sit on the IPv6
+// default-route interface (Priority prioDefault, assigned per address family
+// from defaultV6). On split-route hosts where defaultV4 is an IPv4-only VPN
+// and defaultV6 is a physical interface with native public IPv6, the physical
+// interface's public IPv6 carries prioDefault and this returns true; conversely
+// a public IPv6 address on defaultV4 without an IPv6 default route does not
+// carry prioDefault and this returns false. When no address carries
+// prioDefault (e.g. a platform that could not report any default route), it
+// falls back to hasPublicIPv6 so such platforms are not blanket-filtered.
 func HasRoutedPublicIPv6(addrs []Addr) bool {
 	haveDefault := false
 	for _, a := range addrs {
@@ -370,8 +378,8 @@ type rawIface struct {
 const maxGlobalIPv6PerPrefix = 2
 
 // build filters and orders raw interfaces into the candidate list. It is pure.
-func build(ifaces []rawIface, defaultName string) []Addr {
-	return capGlobalIPv6PerPrefix(buildWithFilter(ifaces, defaultName, false), maxGlobalIPv6PerPrefix)
+func build(ifaces []rawIface, defaultV4, defaultV6 string) []Addr {
+	return capGlobalIPv6PerPrefix(buildWithFilter(ifaces, defaultV4, defaultV6, false), maxGlobalIPv6PerPrefix)
 }
 
 func capGlobalIPv6PerPrefix(addrs []Addr, max int) []Addr {
@@ -402,11 +410,11 @@ func capGlobalIPv6PerPrefix(addrs []Addr, max int) []Addr {
 
 // buildMonitor filters and orders raw interfaces for network-change monitoring,
 // retaining CGNAT (100.64.0.0/10) unicast addresses. It is pure.
-func buildMonitor(ifaces []rawIface, defaultName string) []Addr {
-	return buildWithFilter(ifaces, defaultName, true)
+func buildMonitor(ifaces []rawIface, defaultV4, defaultV6 string) []Addr {
+	return buildWithFilter(ifaces, defaultV4, defaultV6, true)
 }
 
-func buildWithFilter(ifaces []rawIface, defaultName string, allowCGNAT bool) []Addr {
+func buildWithFilter(ifaces []rawIface, defaultV4, defaultV6 string, allowCGNAT bool) []Addr {
 	var out []Addr
 	for _, ifc := range ifaces {
 		if !ifc.Up {
@@ -417,11 +425,15 @@ func buildWithFilter(ifaces []rawIface, defaultName string, allowCGNAT bool) []A
 			if !usableAddr(ip, allowCGNAT) {
 				continue
 			}
+			defName := defaultV4
+			if ip.Is6() {
+				defName = defaultV6
+			}
 			out = append(out, Addr{
 				IP:       ip,
 				Prefix:   p.Masked(),
 				Iface:    ifc.Name,
-				Priority: priority(ifc.Name, defaultName, ifc.PointToPoint),
+				Priority: priority(ifc.Name, defName, ifc.PointToPoint),
 			})
 		}
 	}
@@ -596,25 +608,21 @@ func matchRawIface(raw []rawIface, want netip.Addr) string {
 	return ""
 }
 
-// defaultIfaceName is the interface the kernel would use for the default route.
-// A UDP "dial" only runs a route lookup — it sends nothing — so this works with
-// no network access as long as a default route exists. It checks IPv4 first and
-// falls back to IPv6 so IPv6-only hosts still prioritize their default
-// interface, matching against the already-enumerated raw interface list so
-// net.Interfaces() is only called once. "" when it cannot be determined.
-func defaultIfaceName(raw []rawIface) string {
+// defaultIfaceNames resolves the interfaces the kernel would use for IPv4 and
+// IPv6 default routes independently. A UDP "dial" only runs a route lookup — it
+// sends nothing — so this works with no network access as long as a default
+// route exists, matching against the already-enumerated raw interface list so
+// net.Interfaces() is only called once. Each family returns "" when it has no
+// default route or cannot be matched.
+func defaultIfaceNames(raw []rawIface) (defaultV4, defaultV6 string) {
 	if len(raw) == 0 {
-		return ""
+		return "", ""
 	}
 	if want, ok := udpRouteLocalIP("8.8.8.8:53"); ok {
-		if name := matchRawIface(raw, want); name != "" {
-			return name
-		}
+		defaultV4 = matchRawIface(raw, want)
 	}
 	if want, ok := udpRouteLocalIP("[2001:4860:4860::8888]:53"); ok {
-		if name := matchRawIface(raw, want); name != "" {
-			return name
-		}
+		defaultV6 = matchRawIface(raw, want)
 	}
-	return ""
+	return defaultV4, defaultV6
 }
