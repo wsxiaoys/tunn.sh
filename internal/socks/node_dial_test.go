@@ -131,7 +131,9 @@ func TestNodeDialIsBounded(t *testing.T) {
 
 // TestNodeDialConcurrentRequestNotWedged verifies that a second concurrent
 // request for the same node is neither wedged indefinitely behind a black-holed
-// dial nor allowed to start a second overlapping dial for that node.
+// dial nor allowed to start a second overlapping dial for that node; instead it
+// coalesces onto the single in-flight dial and receives the same
+// repHostUnreachable failure within the same bound (no second dial).
 func TestNodeDialConcurrentRequestNotWedged(t *testing.T) {
 	const bound = 200 * time.Millisecond
 	withShortNodeDialTimeout(t, bound)
@@ -180,8 +182,8 @@ func TestNodeDialConcurrentRequestNotWedged(t *testing.T) {
 	}
 
 	calls, maxInFlight, _ := bd.stats()
-	if calls != 2 {
-		t.Fatalf("dial calls = %d, want 2", calls)
+	if calls != 1 {
+		t.Fatalf("dial calls = %d, want 1", calls)
 	}
 	if maxInFlight != 1 {
 		t.Fatalf("max concurrent dials for same node = %d, want 1", maxInFlight)
