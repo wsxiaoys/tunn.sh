@@ -15,6 +15,7 @@ import (
 	"golang.org/x/crypto/ssh/agent"
 
 	"tunn.sh/internal/exit"
+	"tunn.sh/internal/x/link"
 )
 
 type sshGIdentityConfig struct {
@@ -32,7 +33,7 @@ func (d exitSignerDeps) buildSSHGArgs(relay string) (string, []string) {
 	if len(sshCmd) == 0 {
 		sshCmd = []string{"ssh"}
 	}
-	host, port := splitRelayHostPort(relay)
+	host, port := link.SplitRelayHostPort(relay)
 	args := append([]string(nil), sshCmd[1:]...)
 	args = append(args, "-G")
 	if port != "" && port != "22" {

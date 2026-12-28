@@ -339,19 +339,3 @@ func ensureDaemon(cfg node.Config, bin string) (res node.InstallResult, alreadyR
 	res, err = appDeps.InstallDaemon(cfg, bin)
 	return res, false, err
 }
-
-// waitDaemonSocketReady polls daemon.sock until GET /v1/status answers 200 or
-// timeout elapses.
-func waitDaemonSocketReady(sockPath string, timeout time.Duration) error {
-	dc := newDaemonClient(sockPath)
-	deadline := time.Now().Add(timeout)
-	for {
-		if dc.probe() {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("daemon control socket at %s did not come up", sockPath)
-		}
-		time.Sleep(upReadyPoll)
-	}
-}

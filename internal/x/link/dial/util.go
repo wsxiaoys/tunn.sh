@@ -11,7 +11,6 @@ import (
 	"encoding/hex"
 	"errors"
 	randv2 "math/rand/v2"
-	"net"
 	"net/netip"
 	"sort"
 	"strconv"
@@ -21,14 +20,6 @@ import (
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 )
-
-// splitRelay splits an ssh host ("tunn.sh") from an optional port.
-func splitRelay(s string) (host, port string) {
-	if h, p, err := net.SplitHostPort(s); err == nil {
-		return h, p
-	}
-	return s, ""
-}
 
 // ── TLS pinning ─────────────────────────────────────────────────────────────
 
@@ -193,17 +184,6 @@ func newToken() string {
 }
 
 // ── candidate helpers ───────────────────────────────────────────────────────
-
-// candidatesOfType returns the candidates of one ICE type, in input order.
-func candidatesOfType(cands []link.Candidate, typ string) []link.Candidate {
-	var out []link.Candidate
-	for _, c := range cands {
-		if c.Type == typ {
-			out = append(out, c)
-		}
-	}
-	return out
-}
 
 func hasCandidateType(cands []link.Candidate, typ string) bool {
 	for _, c := range cands {

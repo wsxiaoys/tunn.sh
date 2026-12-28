@@ -17,6 +17,7 @@ import (
 	"github.com/hashicorp/yamux"
 	gossh "golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/netwin/yamuxcfg"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 	"tunn.sh/internal/x/link"
@@ -1299,7 +1300,7 @@ func TestServeHandshakeTimeout(t *testing.T) {
 		defer c2.Close()
 
 		// Client establishes yamux but never opens a control stream.
-		cliSess, err := yamux.Client(c1, yamuxConfig())
+		cliSess, err := yamux.Client(c1, yamuxcfg.Config())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1325,7 +1326,7 @@ func TestServeHandshakeTimeout(t *testing.T) {
 		defer c1.Close()
 		defer c2.Close()
 
-		cliSess, err := yamux.Client(c1, yamuxConfig())
+		cliSess, err := yamux.Client(c1, yamuxcfg.Config())
 		if err != nil {
 			t.Fatal(err)
 		}

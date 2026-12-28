@@ -283,7 +283,7 @@ func (d *redisDirectory) leaseJSON(n *Node, e epoch) []byte {
 // edgeAddr is its inter-edge dial address ("" = none: no listener, nothing
 // advertised, and a node another edge holds is offline here); with one, the
 // mesh dials the edges holding other nodes through a pool (Peers), and the
-// server serves ServeSplice on its listener. region is this edge's region
+// server serves ServeSpliceOpen on its listener. region is this edge's region
 // ("" = none), carried with edgeID in its leases and on the nodes it holds
 // (NodeInfo). Lease refresh and the event subscription run until ctx is
 // done.

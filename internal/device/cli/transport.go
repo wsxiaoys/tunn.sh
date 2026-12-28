@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"tunn.sh/internal/device"
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/proto"
@@ -241,14 +242,7 @@ func (p *signalRelayPunch) Exchange(req link.PunchReq) (link.PunchResp, error) {
 	if err != nil {
 		return link.PunchResp{}, err
 	}
-	if !resp.OK {
-		return link.PunchResp{}, link.NewSignalError(resp.Code, resp.Error)
-	}
-	var out link.PunchResp
-	if err := json.Unmarshal(resp.Payload, &out); err != nil {
-		return out, err
-	}
-	return out, nil
+	return device.DecodePunchResp(resp)
 }
 
 func (p *signalRelayPunch) Close() error {
@@ -265,62 +259,16 @@ func (p *signalRelayPunch) Close() error {
 func (t *Transport) RelayStream(ctx context.Context, req link.RelayReq, onOffer func(link.RelayOffer) bool) (link.RelayResp, error) {
 	ctx, cancel := context.WithTimeout(ctx, link.RelaySignalTimeout)
 	defer cancel()
-	var (
-		term    link.RelayResp
-		appErr  error
-		stopped bool
-	)
-	err := t.signal.requestStream(ctx, t.relay, proto.SignalOpRelay, t.target, req, func(resp proto.SignalResp) bool {
-		if !resp.OK {
-			appErr = link.NewSignalError(resp.Code, resp.Error)
-			return false
-		}
-		var frame link.RelayResp
-		if err := json.Unmarshal(resp.Payload, &frame); err != nil {
-			appErr = fmt.Errorf("relay: %w", err)
-			return false
-		}
-		if len(frame.Relays) > 0 && onOffer != nil {
-			for _, off := range frame.Relays {
-				if !onOffer(off) {
-					stopped = true
-					return false
-				}
-			}
-		}
-		if !resp.More {
-			term = frame
-		}
-		return true
-	})
-	if appErr != nil {
-		return link.RelayResp{}, appErr
-	}
-	if err != nil {
-		return link.RelayResp{}, err
-	}
-	if stopped {
-		return link.RelayResp{OK: true}, nil
-	}
-	return term, nil
+	term, _, err := device.RelayStream(func(onFrame func(proto.SignalResp) bool) error {
+		return t.signal.requestStream(ctx, t.relay, proto.SignalOpRelay, t.target, req, onFrame)
+	}, onOffer)
+	return term, err
 }
 
 // Relay runs peer-relay / AMP signaling over the warm `_signal` proxy,
 // aggregating all streamed offers until the terminal response.
 func (t *Transport) Relay(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
-	var offers []link.RelayOffer
-	term, err := t.RelayStream(ctx, req, func(off link.RelayOffer) bool {
-		offers = append(offers, off)
-		return true
-	})
-	if err != nil {
-		return link.RelayResp{}, err
-	}
-	if len(offers) > 0 {
-		term.OK = true
-		term.Relays = offers
-	}
-	return term, nil
+	return device.AggregateRelayOffers(ctx, req, t.RelayStream)
 }
 
 // DialRelay starts the relay fallback (`ssh -W`) and blocks until the path is

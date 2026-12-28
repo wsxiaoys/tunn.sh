@@ -20,6 +20,8 @@ import (
 
 	"github.com/hashicorp/yamux"
 
+	"tunn.sh/internal/netwin/yamuxcfg"
+
 	"tunn.sh/internal/buildinfo"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
@@ -182,12 +184,12 @@ func TestHandshakePropagatesFallbackToUpgrade(t *testing.T) {
 	defer c1.Close()
 	defer c2.Close()
 
-	clientSess, err := yamux.Client(c1, yamuxConfig())
+	clientSess, err := yamux.Client(c1, yamuxcfg.Config())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer clientSess.Close()
-	serverSess, err := yamux.Server(c2, yamuxConfig())
+	serverSess, err := yamux.Server(c2, yamuxcfg.Config())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,12 +296,12 @@ func TestHandshakeHelloCarriesClientBuild(t *testing.T) {
 			defer c1.Close()
 			defer c2.Close()
 
-			clientSess, err := yamux.Client(c1, yamuxConfig())
+			clientSess, err := yamux.Client(c1, yamuxcfg.Config())
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer clientSess.Close()
-			serverSess, err := yamux.Server(c2, yamuxConfig())
+			serverSess, err := yamux.Server(c2, yamuxcfg.Config())
 			if err != nil {
 				t.Fatal(err)
 			}

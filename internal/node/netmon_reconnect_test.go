@@ -13,6 +13,8 @@ import (
 
 	"github.com/hashicorp/yamux"
 
+	"tunn.sh/internal/netwin/yamuxcfg"
+
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/x/link/listener"
 )
@@ -189,12 +191,12 @@ func TestWatchTunnelKeepsHealthySession(t *testing.T) {
 	t.Parallel()
 
 	client, peer := net.Pipe()
-	sess, err := yamux.Client(client, yamuxConfig())
+	sess, err := yamux.Client(client, yamuxcfg.Config())
 	if err != nil {
 		t.Fatalf("yamux.Client: %v", err)
 	}
 	defer sess.Close()
-	psess, err := yamux.Server(peer, yamuxConfig())
+	psess, err := yamux.Server(peer, yamuxcfg.Config())
 	if err != nil {
 		t.Fatalf("yamux.Server: %v", err)
 	}
@@ -243,7 +245,7 @@ func TestWatchTunnelTearsDownHungSession(t *testing.T) {
 	t.Parallel()
 
 	bc := newBlackhole()
-	sess, err := yamux.Client(bc, yamuxConfig())
+	sess, err := yamux.Client(bc, yamuxcfg.Config())
 	if err != nil {
 		t.Fatalf("yamux.Client: %v", err)
 	}
@@ -309,7 +311,7 @@ func TestRunReconnectsImmediatelyAfterTunnelTeardown(t *testing.T) {
 				return ctx.Err()
 			}
 			bc := newBlackhole()
-			sess, err := yamux.Client(bc, yamuxConfig())
+			sess, err := yamux.Client(bc, yamuxcfg.Config())
 			if err != nil {
 				return err
 			}

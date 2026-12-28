@@ -24,6 +24,7 @@ import (
 
 	"tunn.sh/internal/naming"
 	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/proxyutil"
 )
 
 // DefaultPort is the loopback port the device panel / PAC endpoint listens on by default.
@@ -167,18 +168,10 @@ func normalizeAddr(addr string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("webproxy: invalid Addr %q: %w", addr, err)
 	}
-	if !isLoopbackHost(host) {
+	if !proxyutil.IsLoopbackHost(host) {
 		return "", fmt.Errorf("webproxy: Addr %q must be loopback", addr)
 	}
 	return addr, nil
-}
-
-func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }
 
 // ServeHTTP serves origin-form PACPath requests and delegates everything else

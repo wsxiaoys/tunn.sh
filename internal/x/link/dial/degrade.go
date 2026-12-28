@@ -200,14 +200,6 @@ func (r *runner) directDegradeStale(gen, roamEpoch uint64) bool {
 	return r.directHealthGen() != gen || r.pathCtrl.currentRoamEpoch() != roamEpoch
 }
 
-func (r *runner) markDirectDegraded(info directDegradeInfo) {
-	r.pathCtrl.markDirectDegraded(info, r.clockNow())
-}
-
-func (r *runner) clearDirectDegraded() {
-	r.pathCtrl.clearDirectDegraded()
-}
-
 func (r *runner) directDegradedState() (directDegradeInfo, bool) {
 	return r.pathCtrl.directDegradedState()
 }
@@ -751,60 +743,6 @@ func (r *runner) currentDirectRemoteAddr() (netip.AddrPort, bool) {
 		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
 	}
 	return netip.AddrPort{}, false
-}
-
-// tryAltDirect probes alternate direct candidates (different remote IP:port
-// from the currently degraded direct connection, e.g. IPv4 when IPv6 is
-// degraded) before falling back to peer-relay or central relay downgrade.
-func (r *runner) tryAltDirect(ctx context.Context, cl *resume.Client, info directDegradeInfo) bool {
-	if ctx.Err() != nil || r.currentTier() != pathDirect || !cl.Connected() || r.directDegradeStale(info.healthGen, info.roamEpoch) {
-		return false
-	}
-	skipAddr, ok := r.currentDirectRemoteAddr()
-	if !ok {
-		return false
-	}
-	curKind := r.currentRouteKind()
-	if curKind == "" {
-		curKind = "direct"
-	}
-	acceptDirect := func(w *winner) bool {
-		if r.directDegradeStale(info.healthGen, info.roamEpoch) {
-			return false
-		}
-		if w.isHandshakeLossy() {
-			return false
-		}
-		return shouldSwitch(
-			pathSnapshot{Tier: pathDirect, Kind: curKind, RTT: info.rtt, LossDeg: info.lossDegraded},
-			pathSnapshot{Tier: pathDirect, Kind: w.kind, RTT: w.rtt},
-			switchOpts{IgnoreDwell: true},
-		)
-	}
-	w := r.probeAltDirectGuarded(ctx, info.healthGen, info.roamEpoch, skipAddr, acceptDirect)
-	return r.trySwapAltDirect(ctx, cl, w, info, curKind)
-}
-
-func (r *runner) probeAltDirectGuarded(ctx context.Context, gen, roamEpoch uint64, skipAddr netip.AddrPort, acceptDirect func(*winner) bool) *winner {
-	w, _ := r.runIsolatedProbe(ctx, isolatedProbeOpts{
-		stillValid: func() bool {
-			return r.currentTier() == pathDirect && !r.directDegradeStale(gen, roamEpoch)
-		},
-		allowDialFnOnUDPErr:             true,
-		allowCachedPeerWithoutTransport: true,
-		filterPeer: func(p peer) bool {
-			return len(filterSkipDirectAddr(p.cands, skipAddr)) > 0
-		},
-		buildRaceOpts: func() raceOpts {
-			return raceOpts{
-				allowRelay:     false,
-				allowPeerRelay: false,
-				acceptDirect:   acceptDirect,
-				skipDirectAddr: skipAddr,
-			}
-		},
-	})
-	return w
 }
 
 func (r *runner) trySwapAltDirect(ctx context.Context, cl *resume.Client, w *winner, info directDegradeInfo, curKind string) bool {
@@ -1434,49 +1372,6 @@ func waitRaceWinner(ctx context.Context, ch <-chan *winner, timerC <-chan time.T
 	default:
 		return nil
 	}
-}
-
-func (r *runner) probeDowngradePeerRelay(ctx context.Context) *winner {
-	return r.probeDowngradePeerRelayGuarded(ctx, 0, 0, false)
-}
-
-func (r *runner) probeDowngradePeerRelayGuarded(ctx context.Context, gen, roamEpoch uint64, checkStale bool) *winner {
-	var stillValid func() bool
-	if checkStale {
-		stillValid = func() bool {
-			return r.currentTier() == pathDirect && !r.directDegradeStale(gen, roamEpoch)
-		}
-	}
-	w, _ := r.runIsolatedProbe(ctx, isolatedProbeOpts{
-		stillValid:          stillValid,
-		allowDialFnOnUDPErr: true,
-		skipLearn:           true,
-		customRun: func(rctx context.Context, pr *runner) (*winner, error) {
-			run := pr.newRace()
-			run.skipPeerRelays = r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow())
-			run.allowBlindPeerRelaySRFLX = true
-			cnt := newCounter()
-			ch := make(chan *winner, 4)
-			prStream := pr.startPeerRelayStream(rctx, pr.callerCandidates(pr.srflx, pr.srflx6), run.excludedPeerRelays())
-			cnt.launch()
-			go func() {
-				defer cnt.finish()
-				// signalTimeout=0 bounds trickle signaling by rctx (UpgradeWindow)
-				// rather than cold-start peerRelayWindow, while cnt.done still exits
-				// early once the stream finishes and all offered candidates fail.
-				pr.peerRelayStage(rctx, prStream, nil, 0, false, ch, cnt, run)
-			}()
-			cnt.relayStarted()
-			w := waitRaceWinner(rctx, ch, nil, cnt.done)
-			run.abortLosers(w)
-			return w, nil
-		},
-	})
-	return w
-}
-
-func (r *runner) probeDowngradeRelay(ctx context.Context) *winner {
-	return r.probeDowngradeRelayGuarded(ctx, 0, 0, false)
 }
 
 func (r *runner) probeDowngradeRelayGuarded(ctx context.Context, gen, roamEpoch uint64, checkStale bool) *winner {

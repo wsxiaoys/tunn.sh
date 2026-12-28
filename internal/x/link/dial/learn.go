@@ -1082,7 +1082,7 @@ func (r *runner) gatherStunClass(ctx context.Context) (*link.Candidate, *link.Ca
 	if r.onStunGather != nil {
 		r.onStunGather(ctx)
 	}
-	relayHost, _ := splitRelay(r.cfg.Relay)
+	relayHost, _ := link.SplitRelayHostPort(r.cfg.Relay)
 	primary, secondaries := stun.ResolveLegs(stun.LegsConfig{
 		Primary:   r.cfg.StunPrimary,
 		Secondary: r.cfg.StunSecondary,

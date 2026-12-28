@@ -202,33 +202,11 @@ func formatRemoteIP(ip netip.Addr) string {
 	return ip.String()
 }
 
-// SetIdleTimeout updates the idle timeout used by the reaper. Safe to call
-// concurrently with traffic.
-func (c *Client) SetIdleTimeout(d time.Duration) {
-	if d <= 0 {
-		d = DefaultIdleTimeout
-	}
-	c.mu.Lock()
-	c.idleTimeout = d
-	c.mu.Unlock()
-}
-
 // Status returns the current transport status.
 func (c *Client) Status() Status {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.status
-}
-
-// SetStatus explicitly updates the reported status (e.g. StatusUDPBlocked)
-// while the client is open.
-func (c *Client) SetStatus(st Status) {
-	c.mu.Lock()
-	if !c.closed {
-		c.status = st
-	}
-	c.mu.Unlock()
-	c.drainNotify()
 }
 
 // SelectedNode returns the currently selected exit node (zero value if none).
@@ -535,39 +513,6 @@ func (c *Client) commitDial(res DialResult, dialErr error, opts dialCommitOpts) 
 
 	c.logf("exit: %s node=%s path=%s remote=%s", opts.logDone, opts.node.Name, st, formatRemoteIP(remoteIP))
 	return dialCommitResult{ms: ms, st: st}
-}
-
-// EvictSession proactively evicts sess if it is currently the active session,
-// resetting status to StatusIdle so the next DialTCP/OpenUDP call lazily
-// redials immediately instead of failing on a dead transport. Returns true if
-// sess was the active session and was evicted.
-func (c *Client) EvictSession(sess ExitSession, err error) bool {
-	if c == nil || sess == nil {
-		return false
-	}
-	var (
-		nodeName string
-		evicted  bool
-	)
-	c.mu.Lock()
-	if !c.closed && c.sess != nil && c.sess.sess == sess {
-		c.gen++
-		c.cancelProbeLocked()
-		nodeName = c.node.Name
-		c.sess = nil
-		c.relayName = ""
-		c.switchedAt = time.Time{}
-		c.status = StatusIdle
-		c.lastErr = err
-		evicted = true
-	}
-	c.mu.Unlock()
-	if evicted {
-		c.logf("exit: session evicted node=%s err=%v", nodeName, err)
-		_ = sess.Close()
-		c.drainNotify()
-	}
-	return evicted
 }
 
 // Clear clears the exit node selection, closes any active transport, and resets

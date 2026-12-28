@@ -79,7 +79,7 @@ func TestDirectDegradeTriesAltDirectBeforeRelay(t *testing.T) {
 	r.resumeMode = true
 	r.setPathTier(pathDirect)
 	r.setRouteKind("direct")
-	r.portHops.Store(maxPortHops) // exhaust port-hop budget so tryAltDirect runs
+	r.portHops.Store(maxPortHops) // exhaust port-hop budget so recoverDirectDegrade runs
 	r.observeDirectRTT(550 * time.Millisecond)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

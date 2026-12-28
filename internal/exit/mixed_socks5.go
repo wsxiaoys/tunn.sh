@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -138,16 +137,6 @@ func (s *MixedServer) handleSOCKS5(conn net.Conn, br *bufio.Reader) {
 }
 
 func (s *MixedServer) negotiateSOCKS5Auth(conn net.Conn, br *bufio.Reader, methods []byte) bool {
-	if s.requiresAuth() {
-		if !bytes.Contains(methods, []byte{socks5MethodUserPass}) {
-			_, _ = conn.Write([]byte{socks5Ver, socks5MethodNone})
-			return false
-		}
-		if _, err := conn.Write([]byte{socks5Ver, socks5MethodUserPass}); err != nil {
-			return false
-		}
-		return s.handleSOCKS5UserPass(conn, br, false)
-	}
 	if s.cfg.AcceptAnyAuth {
 		switch {
 		case bytes.Contains(methods, []byte{socks5MethodNoAuth}):
@@ -157,7 +146,7 @@ func (s *MixedServer) negotiateSOCKS5Auth(conn net.Conn, br *bufio.Reader, metho
 			if _, err := conn.Write([]byte{socks5Ver, socks5MethodUserPass}); err != nil {
 				return false
 			}
-			return s.handleSOCKS5UserPass(conn, br, true)
+			return s.handleSOCKS5UserPass(conn, br)
 		default:
 			_, _ = conn.Write([]byte{socks5Ver, socks5MethodNone})
 			return false
@@ -171,7 +160,7 @@ func (s *MixedServer) negotiateSOCKS5Auth(conn net.Conn, br *bufio.Reader, metho
 	return err == nil
 }
 
-func (s *MixedServer) handleSOCKS5UserPass(conn net.Conn, br *bufio.Reader, acceptAny bool) bool {
+func (s *MixedServer) handleSOCKS5UserPass(conn net.Conn, br *bufio.Reader) bool {
 	var head [2]byte
 	if _, err := io.ReadFull(br, head[:]); err != nil {
 		return false
@@ -191,19 +180,8 @@ func (s *MixedServer) handleSOCKS5UserPass(conn net.Conn, br *bufio.Reader, acce
 	if _, err := io.ReadFull(br, pass); err != nil {
 		return false
 	}
-	ok := acceptAny
-	if !ok {
-		ok = subtle.ConstantTimeCompare(uname, []byte(s.cfg.Username)) == 1 &&
-			subtle.ConstantTimeCompare(pass, []byte(s.cfg.Password)) == 1
-	}
-	status := byte(0x01)
-	if ok {
-		status = 0x00
-	}
-	if _, err := conn.Write([]byte{socks5AuthVer, status}); err != nil {
-		return false
-	}
-	return ok
+	_, err := conn.Write([]byte{socks5AuthVer, 0x00})
+	return err == nil
 }
 
 func socks5ReplyForErr(err error) byte {

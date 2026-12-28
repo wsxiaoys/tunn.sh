@@ -544,21 +544,6 @@ func (r *Registry) Count() int {
 	return len(r.local)
 }
 
-// RoutesByRoom returns a snapshot of all active local routes belonging to
-// roomID (case-insensitive).
-func (r *Registry) RoutesByRoom(roomID string) []*Route {
-	norm := strings.ToLower(roomID)
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var out []*Route
-	for _, rt := range r.local {
-		if rt.RoomID == norm {
-			out = append(out, rt)
-		}
-	}
-	return out
-}
-
 // Recheck verifies every active local expose route in roomID (or all rooms
 // when roomID == "") against the room store. Any route whose owning member key
 // was removed from the room, became a restricted node (without device status),

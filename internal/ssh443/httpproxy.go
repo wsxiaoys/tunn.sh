@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"tunn.sh/internal/proxyutil"
 )
 
 // ExcludeProxyEnv is a comma-separated list of proxy host:port addresses (for
@@ -137,16 +139,6 @@ func proxyHostPort(u *url.URL) (host, port string, ok bool) {
 	return host, port, true
 }
 
-func isLoopbackHost(host string) bool {
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		return true
-	}
-	if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" {
-		return ip.Unmap().IsLoopback()
-	}
-	return false
-}
-
 func proxyMatchesExcluded(u *url.URL, excluded string) bool {
 	pHost, pPort, ok := proxyHostPort(u)
 	if !ok {
@@ -163,7 +155,7 @@ func proxyMatchesExcluded(u *url.URL, excluded string) bool {
 	if eHost == "" {
 		return false
 	}
-	if isLoopbackHost(eHost) && isLoopbackHost(pHost) {
+	if proxyutil.IsLoopbackHost(eHost) && proxyutil.IsLoopbackHost(pHost) {
 		return true
 	}
 	if pIP, err := netip.ParseAddr(pHost); err == nil && pIP.Zone() == "" {

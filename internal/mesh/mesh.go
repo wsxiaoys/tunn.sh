@@ -27,7 +27,7 @@ import (
 
 	"tunn.sh/internal/interedge"
 	"tunn.sh/internal/metrics"
-	"tunn.sh/internal/netwin"
+	"tunn.sh/internal/netwin/yamuxcfg"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/push"
 	"tunn.sh/internal/store"
@@ -293,19 +293,6 @@ func New(st store.Store) *Mesh {
 	}
 }
 
-// yamuxConfig is the edge's node tunnel yamux configuration: the defaults plus
-// the raised stream window, so the node<->edge tunnel is not throttled to
-// window/RTT on a high-BDP link (see netwin). The node's dial-out client uses
-// the same window.
-func yamuxConfig() *yamux.Config {
-	cfg := yamux.DefaultConfig()
-	cfg.LogOutput = io.Discard
-	cfg.EnableKeepAlive = true
-	cfg.KeepAliveInterval = netwin.SessionKeepAlive
-	cfg.MaxStreamWindowSize = netwin.SessionStreamWindow
-	return cfg
-}
-
 // SignalHandler serves a client-initiated StreamSignal yamux stream for a
 // non-restricted node authenticated with key and observed source publicIP.
 type SignalHandler func(ctx context.Context, key, ip string, stream io.ReadWriteCloser)
@@ -364,7 +351,7 @@ const maxNodeSignalStreams = 4
 // edge ("" when unknown); it is recorded on the node and its lease so a
 // peer-relay pick can detect co-located nodes. It returns when the tunnel ends.
 func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
-	sess, err := yamux.Server(conn, yamuxConfig())
+	sess, err := yamux.Server(conn, yamuxcfg.Config())
 	if err != nil {
 		return err
 	}

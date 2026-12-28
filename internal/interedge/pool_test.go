@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/hashicorp/yamux"
+
+	"tunn.sh/internal/netwin/yamuxcfg"
 )
 
 // A peer whose very first dial fails must still be prunable: Session records
@@ -253,7 +255,7 @@ func TestPoolCloseRacesWithRunDialDoesNotLeakSession(t *testing.T) {
 					_ = c.Close()
 					return
 				}
-				sess, err := yamux.Server(bufConn{Conn: c, r: r}, yamuxConfig())
+				sess, err := yamux.Server(bufConn{Conn: c, r: r}, yamuxcfg.Config())
 				if err != nil {
 					_ = c.Close()
 					return

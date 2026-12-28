@@ -1,10 +1,9 @@
 package exit
 
 import (
+	"cmp"
 	"context"
-	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"tunn.sh/internal/x/link/pathscore"
@@ -26,23 +25,14 @@ func normalizeRelayName(name string) string {
 // exit.Client, exitdial.Dialer, and roam/auto-migrate callbacks so all mark,
 // query, and clear paths operate on one source of truth.
 type DegradedRelayTracker struct {
-	ttl time.Duration
-
-	mu      sync.Mutex
-	now     func() time.Time
-	entries map[string]map[string]time.Time
+	tr TTLTracker[string]
 }
 
 // NewDegradedRelayTracker constructs a DegradedRelayTracker with the given TTL
 // (defaults to DefaultDegradedRelayTTL when ttl <= 0).
 func NewDegradedRelayTracker(ttl time.Duration) *DegradedRelayTracker {
-	if ttl <= 0 {
-		ttl = DefaultDegradedRelayTTL
-	}
 	return &DegradedRelayTracker{
-		ttl:     ttl,
-		now:     time.Now,
-		entries: make(map[string]map[string]time.Time),
+		tr: NewTTLTracker(ttl, DefaultDegradedRelayTTL, cmp.Compare[string]),
 	}
 }
 
@@ -52,19 +42,7 @@ func (t *DegradedRelayTracker) SetNow(fn func() time.Time) {
 	if t == nil {
 		return
 	}
-	if fn == nil {
-		fn = time.Now
-	}
-	t.mu.Lock()
-	t.now = fn
-	t.mu.Unlock()
-}
-
-func (t *DegradedRelayTracker) nowTimeLocked() time.Time {
-	if t != nil && t.now != nil {
-		return t.now()
-	}
-	return time.Now()
+	t.tr.SetNow(fn)
 }
 
 // Mark records relayName as degraded for target until TTL elapses. Target and
@@ -78,21 +56,7 @@ func (t *DegradedRelayTracker) Mark(target, relayName string) {
 	if key == "" || name == "" {
 		return
 	}
-	ttl := t.ttl
-	if ttl <= 0 {
-		ttl = DefaultDegradedRelayTTL
-	}
-	t.mu.Lock()
-	if t.entries == nil {
-		t.entries = make(map[string]map[string]time.Time)
-	}
-	relays := t.entries[key]
-	if relays == nil {
-		relays = make(map[string]time.Time)
-		t.entries[key] = relays
-	}
-	relays[name] = t.nowTimeLocked().Add(ttl)
-	t.mu.Unlock()
+	t.tr.Mark(key, name, DefaultDegradedRelayTTL)
 }
 
 // Excluded returns all currently active (non-expired) degraded relay names for
@@ -102,31 +66,7 @@ func (t *DegradedRelayTracker) Excluded(target string) []string {
 	if t == nil {
 		return nil
 	}
-	key := normalizeNodeKey(target)
-	if key == "" {
-		return nil
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	now := t.nowTimeLocked()
-	relays := t.entries[key]
-	if len(relays) == 0 {
-		return nil
-	}
-	var out []string
-	for name, exp := range relays {
-		if !now.Before(exp) {
-			delete(relays, name)
-			continue
-		}
-		out = append(out, name)
-	}
-	if len(relays) == 0 {
-		delete(t.entries, key)
-		return nil
-	}
-	sort.Strings(out)
-	return out
+	return t.tr.Active(normalizeNodeKey(target), cmp.Compare[string])
 }
 
 // Clear drops all tracked degraded peer relays across all targets.
@@ -134,9 +74,7 @@ func (t *DegradedRelayTracker) Clear() {
 	if t == nil {
 		return
 	}
-	t.mu.Lock()
-	clear(t.entries)
-	t.mu.Unlock()
+	t.tr.Clear()
 }
 
 // ClearTarget drops all tracked degraded peer relays for target.
@@ -144,13 +82,7 @@ func (t *DegradedRelayTracker) ClearTarget(target string) {
 	if t == nil {
 		return
 	}
-	key := normalizeNodeKey(target)
-	if key == "" {
-		return
-	}
-	t.mu.Lock()
-	delete(t.entries, key)
-	t.mu.Unlock()
+	t.tr.ClearTarget(normalizeNodeKey(target))
 }
 
 // DegradedRelays returns the degraded-relay tracker used by this Client.
@@ -212,17 +144,6 @@ func newSessionStatsTracker(initialRTT time.Duration) *sessionStatsTracker {
 	}
 }
 
-func connStatsFromSession(st SessionStats) pathscore.ConnStats {
-	return pathscore.ConnStats{
-		SmoothedRTT:     st.SmoothedRTT,
-		LatestRTT:       st.LatestRTT,
-		MinRTT:          st.MinRTT,
-		PacketsSent:     st.PacketsSent,
-		PacketsLost:     st.PacketsLost,
-		PacketsReceived: st.PacketsReceived,
-	}
-}
-
 // liveSnapshot refreshes live RTT and returns the latest confirmed loss rate
 // without advancing the packet-loss/silent-blackhole evaluation window. Used on
 // off-cadence probe gates (probeDue / acceptProbeOutcome) so a sub-RTT burst
@@ -236,7 +157,7 @@ func (t *sessionStatsTracker) liveSnapshot(sess ExitSession) (curRTT time.Durati
 	if !ok {
 		return t.initialRTT, 0
 	}
-	return t.tr.LiveSnapshot(connStatsFromSession(st))
+	return t.tr.LiveSnapshot(st)
 }
 
 func (t *sessionStatsTracker) sample(sess ExitSession) (curRTT time.Duration, lossRate float64, degradedTrigger bool, healthyWindow bool) {
@@ -248,6 +169,6 @@ func (t *sessionStatsTracker) sample(sess ExitSession) (curRTT time.Duration, lo
 	if !ok {
 		return t.initialRTT, 0, false, false
 	}
-	ev := t.tr.Sample(connStatsFromSession(st))
+	ev := t.tr.Sample(st)
 	return ev.RTT, ev.LossRate, ev.Trigger, ev.Healthy
 }

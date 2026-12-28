@@ -145,7 +145,7 @@ func TestOrderCandidates(t *testing.T) {
 // relay; secondaries fall back to DefaultSecondaries.
 func TestStunLegs(t *testing.T) {
 	t.Parallel()
-	host, _ := splitRelay("tunn.sh")
+	host, _ := link.SplitRelayHostPort("tunn.sh")
 	p, secs := stun.ResolveLegs(stun.LegsConfig{RelayHost: host})
 	if p != "tunn.sh:3478" {
 		t.Errorf("relay-derived primary = %q", p)
@@ -157,7 +157,7 @@ func TestStunLegs(t *testing.T) {
 	if p != "1.2.3.4:3478" {
 		t.Errorf("explicit primary = %q", p)
 	}
-	loopHost, _ := splitRelay("127.0.0.1:2222")
+	loopHost, _ := link.SplitRelayHostPort("127.0.0.1:2222")
 	p, _ = stun.ResolveLegs(stun.LegsConfig{RelayHost: loopHost})
 	if p != "off" {
 		t.Errorf("loopback primary = %q, want off", p)

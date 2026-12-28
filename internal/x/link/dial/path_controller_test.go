@@ -741,3 +741,52 @@ func TestPathControllerPeerRelayNameNormalization(t *testing.T) {
 		t.Fatalf("skippedPeerRelays = %v, want both relay-alpha and relay-beta", skip)
 	}
 }
+
+func (pc *pathController) isPeerRelayRejected(name string, now time.Time) bool {
+	name = normalizePeerRelayName(name)
+	if name == "" {
+		return false
+	}
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	until, ok := pc.rejectedPeerRelays[name]
+	if !ok {
+		return false
+	}
+	if !now.Before(until) {
+		delete(pc.rejectedPeerRelays, name)
+		return false
+	}
+	return true
+}
+
+func (pc *pathController) isPeerRelayDegraded(name string, hold time.Duration, now time.Time) bool {
+	name = normalizePeerRelayName(name)
+	if name == "" {
+		return false
+	}
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	at, ok := pc.degradedPeerRelays[name]
+	if !ok {
+		return false
+	}
+	if hold > 0 && now.Sub(at) >= hold {
+		delete(pc.degradedPeerRelays, name)
+		return false
+	}
+	return true
+}
+
+func (pc *pathController) markDirectDegraded(info directDegradeInfo, now time.Time) {
+	pc.mu.Lock()
+	pc.directDegraded = true
+	pc.degradedAt = now
+	pc.degradedRTT = info.rtt
+	pc.degradedLoss = info.lossDegraded
+	pc.mu.Unlock()
+}
+
+func (r *runner) markDirectDegraded(info directDegradeInfo) {
+	r.pathCtrl.markDirectDegraded(info, r.clockNow())
+}

@@ -13,21 +13,100 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"strconv"
+	"strings"
+
 	"tunn.sh/e2e/sim/simutil"
+	"tunn.sh/internal/device/exitdial"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/exitroute"
-	"tunn.sh/internal/socks"
 	"tunn.sh/internal/tun"
 	"tunn.sh/internal/x/testing/natlab"
 )
 
-// rejectNodeDialer is a socks.Dialer that always rejects room-node dials so
-// parity tests can verify unknown/invalid .tunn hosts never leak to Exit.
+// rejectNodeDialer is an exitdial.NodeDialer that always rejects room-node
+// dials so parity tests can verify unknown/invalid .tunn hosts never leak to Exit.
 type rejectNodeDialer struct{}
 
 func (rejectNodeDialer) Dial(_ context.Context, node string, _ ssh.PublicKey) (*ssh.Client, func(), error) {
 	return nil, nil, fmt.Errorf("test: room node %q unavailable", node)
 }
+
+// proxyModeServer mirrors internal/tnet.Proxy's exit.MixedServer +
+// exitdial.NodePool + exit.Client wiring (DirectWhenNoExit, DisableUDP,
+// AcceptAnyAuth) against the natlab simulator's exitdial.Dialer.
+type proxyModeServer struct {
+	nodePool   *exitdial.NodePool
+	exitClient *exit.Client
+	mixed      *exit.MixedServer
+	serveDone  chan struct{}
+}
+
+func startProxyModeServer(t *testing.T, nodes []exitdial.NodeEntry, exitCfg exit.ClientConfig) *proxyModeServer {
+	t.Helper()
+	s := &proxyModeServer{
+		nodePool: exitdial.NewNodePool(exitdial.NodePoolConfig{
+			Dialer: rejectNodeDialer{},
+		}),
+		exitClient: exit.NewClient(exitCfg),
+		serveDone:  make(chan struct{}),
+	}
+	s.nodePool.UpdateNodes(nodes)
+	mixed, err := exit.NewMixedServer(exit.MixedConfig{
+		Addr:             "127.0.0.1:0",
+		Client:           s.exitClient,
+		DirectWhenNoExit: true,
+		DisableUDP:       true,
+		AcceptAnyAuth:    true,
+		DialTunn: func(ctx context.Context, node string, port uint16) (net.Conn, error) {
+			conn, err := s.nodePool.DialNode(ctx, node, strconv.Itoa(int(port)))
+			if err != nil {
+				return nil, &exit.SOCKS5ReplyError{Code: exit.SOCKS5RepHostUnreachable, Err: err}
+			}
+			return conn, nil
+		},
+		Log: exitCfg.Log,
+	})
+	if err != nil {
+		s.nodePool.Close()
+		_ = s.exitClient.Close()
+		t.Fatalf("startProxyModeServer NewMixedServer: %v", err)
+	}
+	ln, err := mixed.Listen()
+	if err != nil {
+		_ = mixed.Close()
+		s.nodePool.Close()
+		_ = s.exitClient.Close()
+		t.Fatalf("startProxyModeServer Listen: %v", err)
+	}
+	s.mixed = mixed
+	go func() {
+		defer close(s.serveDone)
+		_ = mixed.Serve(ln)
+	}()
+	t.Cleanup(func() {
+		_ = s.mixed.Close()
+		<-s.serveDone
+		s.nodePool.Close()
+		_ = s.exitClient.Close()
+	})
+	return s
+}
+
+func (s *proxyModeServer) Addr() string { return s.mixed.Addr().String() }
+func (s *proxyModeServer) SetExit(ctx context.Context, node string) (exit.Status, error) {
+	trimmed := strings.TrimSpace(node)
+	if trimmed == "" {
+		return s.exitClient.Select(ctx, exit.ExitNode{})
+	}
+	entry, _, ok := s.nodePool.Lookup(trimmed)
+	if !ok {
+		return s.exitClient.Status(), fmt.Errorf("unknown exit node %q", trimmed)
+	}
+	return s.exitClient.SelectOrClear(ctx, exit.ExitNode{Name: entry.Name, HostKey: entry.HostKey})
+}
+func (s *proxyModeServer) SetExitRoute(raw string) (string, error) { return s.mixed.SetExitRoute(raw) }
+func (s *proxyModeServer) ResetExit()                              { s.exitClient.Reset() }
 
 // TestTunSimThreeEntrypointParity verifies routing and bypass parity across
 // all 3 local traffic entrypoints wired against the same natlab Exit nodes
@@ -89,21 +168,11 @@ func TestTunSimThreeEntrypointParity(t *testing.T) {
 	sim.extraBypassCB = mixedSrv.AddBypassIP
 	sim.mu.Unlock()
 
-	// Wire socks.Server against the SAME natlab Exit nodes and exitdial.Dialer.
-	socksSrv, err := socks.Start(socks.Config{
-		NoAuth: true,
-		Nodes: []socks.NodeEntry{
-			{Name: "exit-a", HostKey: sim.exitA.HostKeyLine},
-			{Name: "exit-b", HostKey: sim.exitB.HostKeyLine},
-		},
-		Dialer:           rejectNodeDialer{},
-		ExitClientConfig: sim.dialer.ExitClientConfig(&sim.logBuf, nil),
-		Log:              &sim.logBuf,
-	})
-	if err != nil {
-		t.Fatalf("socks.Start: %v", err)
-	}
-	t.Cleanup(func() { _ = socksSrv.Close() })
+	// Wire proxyModeServer (tnet.Proxy mode) against the SAME natlab Exit nodes and exitdial.Dialer.
+	socksSrv := startProxyModeServer(t, []exitdial.NodeEntry{
+		{Name: "exit-a", HostKey: sim.exitA.HostKeyLine},
+		{Name: "exit-b", HostKey: sim.exitB.HostKeyLine},
+	}, sim.dialer.ExitClientConfig(&sim.logBuf, nil))
 	socksAddr := socksSrv.Addr()
 
 	// Select exit-a on both shared sim.client (tun + mixed) and socksSrv.

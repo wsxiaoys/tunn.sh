@@ -1,6 +1,6 @@
 // Package httprewrite provides shared HTTP Host, Origin, Referer, and Location
 // header rewriting and canonical <node>.tunn:<port> origin normalization for
-// the mobile SOCKS/HTTP proxy (internal/socks), the system VPN TUN engine
+// the mobile SOCKS/HTTP proxy (internal/tnet), the system VPN TUN engine
 // (internal/tun), and the desktop browser proxy (internal/webproxy).
 package httprewrite
 

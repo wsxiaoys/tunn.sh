@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/hashicorp/yamux"
+
+	"tunn.sh/internal/netwin/yamuxcfg"
 )
 
 // listen starts edge id's listener on a free loopback port.
@@ -424,7 +426,7 @@ func TestListenerCloseRefusesInFlightDial(t *testing.T) {
 		return
 	}
 	// The listener answered the hello, so the session it implied must stay up.
-	sess, err := yamux.Client(bufConn{Conn: cli, r: r}, yamuxConfig())
+	sess, err := yamux.Client(bufConn{Conn: cli, r: r}, yamuxcfg.Config())
 	if err != nil {
 		t.Fatalf("session after answered hello: %v", err)
 	}

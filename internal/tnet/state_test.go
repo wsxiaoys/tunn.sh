@@ -179,7 +179,7 @@ func TestOpenUnpairedClient(t *testing.T) {
 	if _, err := c.DialContext(context.Background(), "tcp", "box.tunn:80"); !errors.Is(err, ErrNotPaired) {
 		t.Fatalf("DialContext unpaired = %v, want ErrNotPaired", err)
 	}
-	if _, err := c.DialExit(context.Background(), exit.ExitNode{Name: "box"}); !errors.Is(err, ErrNotPaired) {
+	if _, err := c.ExitClientConfig(nil, nil).Dial(context.Background(), exit.ExitNode{Name: "box"}); !errors.Is(err, ErrNotPaired) {
 		t.Fatalf("DialExit unpaired = %v, want ErrNotPaired", err)
 	}
 	if _, err := c.Nodes(context.Background()); !errors.Is(err, ErrNotPaired) {

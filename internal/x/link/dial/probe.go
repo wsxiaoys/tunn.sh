@@ -132,7 +132,7 @@ func (p *Prober) natFingerprint() string {
 }
 
 func (p *Prober) resolveStunLegs() (primary string, secondaries []string) {
-	relayHost, _ := splitRelay(p.cfg.Relay)
+	relayHost, _ := link.SplitRelayHostPort(p.cfg.Relay)
 	return stun.ResolveLegs(stun.LegsConfig{
 		Primary:   p.cfg.StunPrimary,
 		Secondary: p.cfg.StunSecondary,

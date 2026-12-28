@@ -22,6 +22,7 @@ import (
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/winconsole"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
 )
 
@@ -120,7 +121,7 @@ func fetchRoomNodesArgsFor(goos, relay string) []string {
 	if strings.TrimSpace(relay) == "" {
 		relay = upDefaultRelay
 	}
-	host, _ := splitRelayHostPort(relay)
+	host, _ := link.SplitRelayHostPort(relay)
 	return append(cli.ControlMasterArgsFor(goos, relay), host, "info", "--json")
 }
 

@@ -7,6 +7,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"tunn.sh/internal/proxyutil"
 )
 
 // ClientDownload describes a downloadable tunn client binary, either as a
@@ -143,23 +145,11 @@ func requestScheme(r *http.Request, host string) string {
 	if r.TLS != nil {
 		return "https"
 	}
-	if isLoopbackHost(host) {
+	if sh, _, err := net.SplitHostPort(host); err == nil {
+		host = sh
+	}
+	if proxyutil.IsLoopbackHost(host) {
 		return "http"
 	}
 	return "https"
-}
-
-func isLoopbackHost(host string) bool {
-	h := host
-	if sh, _, err := net.SplitHostPort(host); err == nil {
-		h = sh
-	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
-		h = host[1 : len(host)-1]
-	}
-	h = strings.TrimSuffix(strings.ToLower(h), ".")
-	if h == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(h)
-	return ip != nil && ip.IsLoopback()
 }

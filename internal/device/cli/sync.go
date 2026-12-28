@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,6 +8,7 @@ import (
 	"strings"
 
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/x/link"
 )
 
 // runtimeDir is the per-user runtime directory for ephemeral sockets and locks
@@ -44,13 +44,6 @@ func ControlSocketPath() string {
 	return filepath.Join(dir, "%C")
 }
 
-func splitRelayHostPort(relay string) (host, port string) {
-	if h, p, err := net.SplitHostPort(relay); err == nil {
-		return h, p
-	}
-	return relay, ""
-}
-
 // ControlMasterArgs returns OpenSSH base arguments for running a
 // non-interactive command against relay over the shared warm ControlMaster on
 // Unix (-T, ConnectTimeout=5, ControlMaster=auto, ControlPath=ControlSocketPath(),
@@ -76,7 +69,7 @@ func ControlMasterArgsFor(goos, relay string) []string {
 		)
 	}
 	args = append(args, "-o", "BatchMode=yes")
-	if _, port := splitRelayHostPort(relay); port != "" && port != "22" {
+	if _, port := link.SplitRelayHostPort(relay); port != "" && port != "22" {
 		args = append(args, "-p", port)
 	}
 	return args

@@ -16,7 +16,7 @@ import (
 
 	"tunn.sh/internal/buildinfo"
 	"tunn.sh/internal/netmon"
-	"tunn.sh/internal/netwin"
+	"tunn.sh/internal/netwin/yamuxcfg"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/ssh443"
@@ -172,18 +172,6 @@ func (p *pipeConn) Close() error {
 	return nil
 }
 
-// yamuxConfig is the node's dial-out yamux session configuration: the defaults
-// plus the raised stream window, so the node<->edge tunnel is not throttled to
-// window/RTT on a high-BDP link (see netwin). The edge's Mesh.Serve uses the
-// same window.
-func yamuxConfig() *yamux.Config {
-	cfg := yamux.DefaultConfig()
-	cfg.LogOutput = io.Discard
-	cfg.KeepAliveInterval = netwin.SessionKeepAlive
-	cfg.MaxStreamWindowSize = netwin.SessionStreamWindow
-	return cfg
-}
-
 func newRelayCmd(ctx context.Context, cfg Config, fallback bool) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, cfg.SSH[0], sshArgs(cfg, fallback)...)
 	winconsole.HideWindow(cmd)
@@ -222,7 +210,7 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener
 	}()
 	conn := &pipeConn{Reader: stdout, WriteCloser: stdin, cmd: cmd}
 
-	sess, err := yamux.Client(conn, yamuxConfig())
+	sess, err := yamux.Client(conn, yamuxcfg.Config())
 	if err != nil {
 		conn.Close()
 		return err

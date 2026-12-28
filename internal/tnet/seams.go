@@ -38,9 +38,7 @@ func (c *Client) RelayTransport(target, port string) link.RelayTransport {
 	return newRelayClient(c.relayClientConfig(target, port))
 }
 
-// DialExit establishes an authenticated QUIC exit session to node using this
-// client's scoped dialer and relay pool.
-func (c *Client) DialExit(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
+func (c *Client) dialExitWith(ctx context.Context, node exit.ExitNode, pick func() func(context.Context, exit.ExitNode) (exit.DialResult, error)) (exit.DialResult, error) {
 	c.mu.RLock()
 	if c.closed || c.ctx.Err() != nil {
 		c.mu.RUnlock()
@@ -50,29 +48,7 @@ func (c *Client) DialExit(ctx context.Context, node exit.ExitNode) (exit.DialRes
 		c.mu.RUnlock()
 		return exit.DialResult{}, ErrNotPaired
 	}
-	dialExitFn := c.dialExitFn
-	c.mu.RUnlock()
-
-	dialCtx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(c.ctx, cancel)
-	defer stop()
-	defer cancel()
-	return dialExitFn(dialCtx, node)
-}
-
-// DialExitPeerRelay establishes a peer-relay-only QUIC exit session to node
-// using this client's scoped dialer and relay pool.
-func (c *Client) DialExitPeerRelay(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
-	c.mu.RLock()
-	if c.closed || c.ctx.Err() != nil {
-		c.mu.RUnlock()
-		return exit.DialResult{}, ErrClosed
-	}
-	if !c.paired {
-		c.mu.RUnlock()
-		return exit.DialResult{}, ErrNotPaired
-	}
-	dialFn := c.dialExitPeerRelayFn
+	dialFn := pick()
 	c.mu.RUnlock()
 
 	dialCtx, cancel := context.WithCancel(ctx)
@@ -82,35 +58,22 @@ func (c *Client) DialExitPeerRelay(ctx context.Context, node exit.ExitNode) (exi
 	return dialFn(dialCtx, node)
 }
 
-// DialExitDirect establishes a direct-only QUIC exit session to node using
-// this client's scoped dialer and relay pool.
-func (c *Client) DialExitDirect(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
-	c.mu.RLock()
-	if c.closed || c.ctx.Err() != nil {
-		c.mu.RUnlock()
-		return exit.DialResult{}, ErrClosed
-	}
-	if !c.paired {
-		c.mu.RUnlock()
-		return exit.DialResult{}, ErrNotPaired
-	}
-	dialFn := c.dialExitDirectFn
-	c.mu.RUnlock()
-
-	dialCtx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(c.ctx, cancel)
-	defer stop()
-	defer cancel()
-	return dialFn(dialCtx, node)
+func (c *Client) dialExit(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
+	return c.dialExitWith(ctx, node, func() func(context.Context, exit.ExitNode) (exit.DialResult, error) {
+		return c.dialExitFn
+	})
 }
 
-// ExitDegradedRelays returns the shared degraded-relay tracker used by this
-// client's exit dialer so exit.Client instances operate on the same ledger.
-func (c *Client) ExitDegradedRelays() *exit.DegradedRelayTracker {
-	if c == nil {
-		return nil
-	}
-	return c.degradedRelays
+func (c *Client) dialExitPeerRelay(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
+	return c.dialExitWith(ctx, node, func() func(context.Context, exit.ExitNode) (exit.DialResult, error) {
+		return c.dialExitPeerRelayFn
+	})
+}
+
+func (c *Client) dialExitDirect(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
+	return c.dialExitWith(ctx, node, func() func(context.Context, exit.ExitNode) (exit.DialResult, error) {
+		return c.dialExitDirectFn
+	})
 }
 
 // ExitClientConfig builds an exit.ClientConfig wired to this client's 3-mode
@@ -121,9 +84,9 @@ func (c *Client) ExitClientConfig(logw io.Writer, onStatusChange func(exit.ExitN
 		logw = c.logOut
 	}
 	return exit.ClientConfig{
-		Dial:           c.DialExit,
-		PeerRelayDial:  c.DialExitPeerRelay,
-		DirectDial:     c.DialExitDirect,
+		Dial:           c.dialExit,
+		PeerRelayDial:  c.dialExitPeerRelay,
+		DirectDial:     c.dialExitDirect,
 		DegradedRelays: c.degradedRelays,
 		OnStatusChange: onStatusChange,
 		OnReset:        c.ClearExitDegraded,

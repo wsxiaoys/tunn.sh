@@ -280,8 +280,6 @@ func TestMixedProxyHTTPPlainKeepAlive(t *testing.T) {
 		ms, err := NewMixedServer(MixedConfig{
 			Addr:             "127.0.0.1:0",
 			DirectWhenNoExit: true,
-			Username:         "u",
-			Password:         "p",
 			DirectDial: func(ctx context.Context, network, target string) (net.Conn, error) {
 				var d net.Dialer
 				switch target {
@@ -2523,110 +2521,6 @@ func TestMixedProxyAuthAndNoAuth(t *testing.T) {
 		return string(body)
 	}
 
-	t.Run("mandatory_auth", func(t *testing.T) {
-		addr := startMixed(t, MixedConfig{Username: "alice", Password: "secret"})
-		authHdr := "Basic " + base64.StdEncoding.EncodeToString([]byte("alice:secret"))
-
-		// SOCKS5 rejects no-auth with 0xff and closes connection.
-		c, err := net.Dial("tcp", addr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
-		_, _ = c.Write([]byte{socks5Ver, 1, socks5MethodNoAuth})
-		var m [2]byte
-		if _, err := io.ReadFull(c, m[:]); err != nil || m != [2]byte{socks5Ver, 0xff} {
-			t.Fatalf("no-auth reply = %x, err=%v, want [05 ff]", m, err)
-		}
-		if _, err := c.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
-			t.Fatalf("expected EOF after refused greeting, got %v", err)
-		}
-		_ = c.Close()
-
-		// SOCKS5 rejects wrong password and wrong user with 0x01.
-		for _, bad := range [][2]string{{"alice", "wrong"}, {"wrong", "secret"}} {
-			c, err := net.Dial("tcp", addr)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_ = c.SetDeadline(time.Now().Add(3 * time.Second))
-			_, _ = c.Write([]byte{socks5Ver, 1, socks5MethodUserPass})
-			if _, err := io.ReadFull(c, m[:]); err != nil || m != [2]byte{socks5Ver, socks5MethodUserPass} {
-				t.Fatalf("method reply = %x, err=%v", m, err)
-			}
-			msg := append([]byte{0x01, byte(len(bad[0]))}, bad[0]...)
-			msg = append(msg, byte(len(bad[1])))
-			msg = append(msg, bad[1]...)
-			_, _ = c.Write(msg)
-			var ar [2]byte
-			if _, err := io.ReadFull(c, ar[:]); err != nil || ar != [2]byte{0x01, 0x01} {
-				t.Fatalf("bad creds %v auth reply = %x, err=%v", bad, ar, err)
-			}
-			_ = c.Close()
-		}
-
-		// SOCKS5 accepts valid credentials.
-		c, err = net.Dial("tcp", addr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer c.Close()
-		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
-		_, _ = c.Write([]byte{socks5Ver, 1, socks5MethodUserPass})
-		if _, err := io.ReadFull(c, m[:]); err != nil || m != [2]byte{socks5Ver, socks5MethodUserPass} {
-			t.Fatalf("method reply = %x, err=%v", m, err)
-		}
-		_, _ = c.Write([]byte{0x01, 5, 'a', 'l', 'i', 'c', 'e', 6, 's', 'e', 'c', 'r', 'e', 't'})
-		var ar [2]byte
-		if _, err := io.ReadFull(c, ar[:]); err != nil || ar != [2]byte{0x01, 0x00} {
-			t.Fatalf("valid auth reply = %x, err=%v", ar, err)
-		}
-		if got := socksGet(t, c, "/socks-authed"); got != "ok /socks-authed" {
-			t.Fatalf("body = %q", got)
-		}
-
-		// HTTP GET & CONNECT without Proxy-Authorization return 407.
-		for _, raw := range []string{
-			"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
-			"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
-		} {
-			hc, err := net.Dial("tcp", addr)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_ = hc.SetDeadline(time.Now().Add(3 * time.Second))
-			_, _ = io.WriteString(hc, raw)
-			resp, err := http.ReadResponse(bufio.NewReader(hc), nil)
-			if err != nil {
-				_ = hc.Close()
-				t.Fatal(err)
-			}
-			_ = resp.Body.Close()
-			_ = hc.Close()
-			if resp.StatusCode != http.StatusProxyAuthRequired {
-				t.Fatalf("unauthed HTTP status = %d, want 407", resp.StatusCode)
-			}
-		}
-
-		// HTTP GET with valid Basic Proxy-Authorization succeeds and strips header.
-		hc, err := net.Dial("tcp", addr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer hc.Close()
-		_ = hc.SetDeadline(time.Now().Add(3 * time.Second))
-		_, _ = fmt.Fprintf(hc, "GET %s/http-authed HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\nConnection: close\r\n\r\n", backend.URL, backendAddr, authHdr)
-		resp, err := http.ReadResponse(bufio.NewReader(hc), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		body, _ := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK || string(body) != "ok /http-authed" {
-			t.Fatalf("authed HTTP = (%d, %q)", resp.StatusCode, string(body))
-		}
-	})
-
 	t.Run("accept_any_auth", func(t *testing.T) {
 		addr := startMixed(t, MixedConfig{AcceptAnyAuth: true})
 
@@ -2807,8 +2701,6 @@ func TestMixedProxyHTTPPlainWebSocketUpgrade(t *testing.T) {
 	srv, err := NewMixedServer(MixedConfig{
 		Addr:             "127.0.0.1:0",
 		DirectWhenNoExit: true,
-		Username:         "u",
-		Password:         "p",
 		DialTunn: func(ctx context.Context, node string, port uint16) (net.Conn, error) {
 			return net.Dial("tcp", wsLn.Addr().String())
 		},

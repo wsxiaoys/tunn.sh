@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/hashicorp/yamux"
+
+	"tunn.sh/internal/netwin/yamuxcfg"
 )
 
 const (
@@ -326,7 +328,7 @@ func (p *Pool) dial(ctx context.Context, addr string) (*Session, error) {
 		return nil, fmt.Errorf("inter-edge: %s: %w", addr, ctx.Err())
 	}
 	_ = c.SetDeadline(time.Time{})
-	sess, err := yamux.Client(bufConn{Conn: c, r: r}, yamuxConfig())
+	sess, err := yamux.Client(bufConn{Conn: c, r: r}, yamuxcfg.Config())
 	if err != nil {
 		_ = c.Close()
 		return nil, fmt.Errorf("inter-edge: %s: %w", addr, err)

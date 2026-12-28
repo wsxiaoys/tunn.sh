@@ -456,7 +456,7 @@ func TestDialExitDelegates(t *testing.T) {
 		return exit.DialResult{}, wantErr
 	}
 
-	_, err = c.DialExit(context.Background(), wantNode)
+	_, err = c.ExitClientConfig(nil, nil).Dial(context.Background(), wantNode)
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("DialExit err = %v, want %v", err, wantErr)
 	}
@@ -619,7 +619,7 @@ func TestCloseIdempotentAndNoGoroutineLeak(t *testing.T) {
 	if _, err := c.Nodes(context.Background()); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Nodes after Close = %v, want ErrClosed", err)
 	}
-	if _, err := c.DialExit(context.Background(), exit.ExitNode{Name: "n1"}); !errors.Is(err, ErrClosed) {
+	if _, err := c.ExitClientConfig(nil, nil).Dial(context.Background(), exit.ExitNode{Name: "n1"}); !errors.Is(err, ErrClosed) {
 		t.Fatalf("DialExit after Close = %v, want ErrClosed", err)
 	}
 
@@ -823,7 +823,7 @@ func TestDialExitCanceledByClose(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		_, err := c.DialExit(context.Background(), exit.ExitNode{Name: "exit-1"})
+		_, err := c.ExitClientConfig(nil, nil).Dial(context.Background(), exit.ExitNode{Name: "exit-1"})
 		errCh <- err
 	}()
 

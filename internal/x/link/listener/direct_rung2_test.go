@@ -319,10 +319,10 @@ func TestCandidatesRefresh(t *testing.T) {
 	}
 
 	srflx := &link.Candidate{Type: "srflx", Host: "203.0.113.7", Port: 40000}
-	if !dl.setSrflx(srflx) {
+	if _, changed := dl.stun.commitRefresh(dl.stun.currentGen(), "", srflx, nil); !changed {
 		t.Fatal("first srflx should count as a change")
 	}
-	if dl.setSrflx(&link.Candidate{Type: "srflx", Host: "203.0.113.7", Port: 40000}) {
+	if _, changed := dl.stun.commitRefresh(dl.stun.currentGen(), "", &link.Candidate{Type: "srflx", Host: "203.0.113.7", Port: 40000}, nil); changed {
 		t.Fatal("an identical srflx should not count as a change")
 	}
 	if !containsCandidate(dl.Candidates(), *srflx) {
@@ -361,10 +361,10 @@ func TestNATClass(t *testing.T) {
 	if got := dl.NATClass(); got != stun.NATDisabled {
 		t.Fatalf("disabled listener NATClass = %q, want %q", got, stun.NATDisabled)
 	}
-	if dl.setNAT(stun.NATDisabled) {
+	if _, changed := dl.stun.commitRefresh(dl.stun.currentGen(), stun.NATDisabled, nil, nil); changed {
 		t.Fatal("setting the same class should not count as a change")
 	}
-	if !dl.setNAT(stun.NATCone) {
+	if _, changed := dl.stun.commitRefresh(dl.stun.currentGen(), stun.NATCone, nil, nil); !changed {
 		t.Fatal("changing the class should count as a change")
 	}
 	if got := dl.NATClass(); got != stun.NATCone {
@@ -645,7 +645,7 @@ func TestDirectCandidatesAdvertiseOverride(t *testing.T) {
 			Advertise:   " 127.0.0.1:41234 ",
 			DisableMDNS: true,
 		})
-		dl.setSrflx(srflx)
+		dl.stun.commitRefresh(dl.stun.currentGen(), "", srflx, nil)
 		got := dl.Candidates()
 		want := []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: 41234}}
 		if len(got) != 1 || got[0] != want[0] {
@@ -721,7 +721,7 @@ func TestDirectCandidatesAdvertiseOverride(t *testing.T) {
 				Advertise:   bad,
 				DisableMDNS: true,
 			})
-			dl.setSrflx(srflx)
+			dl.stun.commitRefresh(dl.stun.currentGen(), "", srflx, nil)
 			got := dl.Candidates()
 			if !containsCandidate(got, *srflx) {
 				t.Fatalf("invalid override %q did not fall back to normal candidates: %+v", bad, got)
