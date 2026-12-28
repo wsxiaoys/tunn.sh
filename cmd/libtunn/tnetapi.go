@@ -19,6 +19,7 @@ import (
 type tnetClientKey struct {
 	relay      string
 	signerFP   string
+	hwKeyID    string
 	hostKeyPin string
 }
 
@@ -63,6 +64,7 @@ func libtunnClient(relay, keyPEM, hostKeyLine string) (*tnet.Client, error) {
 	key := tnetClientKey{
 		relay:      normalizedRelay,
 		signerFP:   ssh.FingerprintSHA256(cfg.Signer.PublicKey()),
+		hwKeyID:    signerHardwareKeyID(cfg.Signer),
 		hostKeyPin: cfg.HostKeyPin,
 	}
 

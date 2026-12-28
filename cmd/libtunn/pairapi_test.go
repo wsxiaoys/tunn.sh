@@ -24,9 +24,9 @@ import (
 	"tunn.sh/internal/tnet"
 )
 
-func testECDSAKeyPEM(t *testing.T) string {
+func testECDSAP384KeyPEM(t *testing.T) string {
 	t.Helper()
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,16 +40,16 @@ func testECDSAKeyPEM(t *testing.T) string {
 func TestPairStartValidationErrors(t *testing.T) {
 	t.Parallel()
 	key, _ := testKeyPEM(t)
-	ecdsaKey := testECDSAKeyPEM(t)
+	ecdsaP384Key := testECDSAP384KeyPEM(t)
 
 	cases := map[string]struct {
 		link string
 		key  string
 	}{
-		"empty link":      {link: "", key: key},
-		"whitespace link": {link: "   ", key: key},
-		"bad key pem":     {link: "https://app.tunn.sh/#t=abc", key: "not-a-key"},
-		"non-ed25519 key": {link: "https://app.tunn.sh/#t=abc", key: ecdsaKey},
+		"empty link":                 {link: "", key: key},
+		"whitespace link":            {link: "   ", key: key},
+		"bad key pem":                {link: "https://app.tunn.sh/#t=abc", key: "not-a-key"},
+		"unsupported ecdsa-p384 key": {link: "https://app.tunn.sh/#t=abc", key: ecdsaP384Key},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

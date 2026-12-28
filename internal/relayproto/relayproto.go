@@ -57,7 +57,12 @@ type Msg struct {
 	Nonce []byte `json:"nonce,omitempty"` // base64 in JSON
 
 	// hello: Key is the device's public key in authorized_keys form
-	// ("ssh-ed25519 AAAA…"); Sig signs SignInMessage(nonce, origin).
+	// ("ssh-ed25519 AAAA…" or "ecdsa-sha2-nistp256 AAAA…"); Sig signs
+	// SignInMessage(nonce, origin, host). For ssh-ed25519, Sig is the raw
+	// 64-byte Ed25519 signature (ssh.Signature.Blob). For ecdsa-sha2-nistp256,
+	// Sig is the RFC 5656 SSH signature blob (mpint r || mpint s, i.e.
+	// ssh.Signature.Blob from ssh.Signer.Sign); a full SSH wire-encoded
+	// ssh.Signature matching the key algorithm is also accepted.
 	Key   string `json:"key,omitempty"`
 	Sig   []byte `json:"sig,omitempty"`
 	Token string `json:"token,omitempty"` // pairing secret from the link's #fragment

@@ -12,6 +12,9 @@ internal class FakeTunnVpnNativeApi : TunnVpnNativeApi {
     var registeredStatusCallback: TunnVpnStatusCallback? = null
     var clearProtectCalls: Int = 0
     var clearStatusCalls: Int = 0
+    var registeredHardwareCallback: TunnHardwareKeyCallback? = null
+    var hardwareCallbackRegisterCalls: Int = 0
+    var clearHardwareCallbackCalls: Int = 0
     val stoppedIds = mutableListOf<String>()
     val notifiedNetworkChangeIds = mutableListOf<String>()
 
@@ -57,6 +60,17 @@ internal class FakeTunnVpnNativeApi : TunnVpnNativeApi {
         clearStatusCalls += 1
         registeredStatusCallback = null
         onClearStatusCallback()
+    }
+
+    override fun registerHardwareCallbacks(callback: TunnHardwareKeyCallback): Boolean {
+        hardwareCallbackRegisterCalls += 1
+        registeredHardwareCallback = callback
+        return true
+    }
+
+    override fun clearHardwareCallbacks() {
+        clearHardwareCallbackCalls += 1
+        registeredHardwareCallback = null
     }
 
     override fun start(

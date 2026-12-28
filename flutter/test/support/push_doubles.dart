@@ -124,9 +124,11 @@ class FakePushService implements PushService {
     required String x25519PrivHex,
     required String roomId,
     required Map<String, String> nodes,
+    String? hwKeyId,
   }) async {
     keychainSyncs.add({
       'x25519_priv': x25519PrivHex,
+      if (hwKeyId != null && hwKeyId.isNotEmpty) 'hw_key_id': hwKeyId,
       'room_id': roomId,
       'nodes': Map<String, String>.from(nodes),
     });

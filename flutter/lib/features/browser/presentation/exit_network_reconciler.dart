@@ -164,10 +164,14 @@ NetworkReconcileAction planNextNetworkAction({
   required bool hasSystemVpn,
   required bool hasSocksProxy,
   required bool isSocksRunning,
+  bool needsVpnRestart = false,
 }) {
   if (intent.vpnEnabled && hasSystemVpn) {
     if (!observed.vpnProfileInstalled) {
       return const InstallVpnProfileAction();
+    }
+    if (needsVpnRestart && observed.isVpnRunning) {
+      return const StopSystemVpnAction();
     }
     if (!observed.isVpnRunning) {
       return StartSystemVpnAction(

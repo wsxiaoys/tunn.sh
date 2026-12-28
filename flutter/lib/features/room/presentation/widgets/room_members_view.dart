@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/domain/room_management.dart';
 import 'package:tunn_app/features/room/presentation/room_management_controller.dart';
@@ -45,11 +46,13 @@ class RoomMembersView extends StatelessWidget {
   const RoomMembersView({
     required this.controller,
     this.activeTab = RoomMembersTab.nodes,
+    this.identity,
     super.key,
   });
 
   final RoomManagementController controller;
   final RoomMembersTab activeTab;
+  final RoomIdentity? identity;
 
   @override
   Widget build(BuildContext context) {
@@ -90,6 +93,10 @@ class RoomMembersView extends StatelessWidget {
                   const SizedBox(height: TunnSpace.sm),
                 ],
             ] else ...[
+              if (identity != null) ...[
+                _DeviceKeySecurityCard(identity: identity!),
+                const SizedBox(height: TunnSpace.xl),
+              ],
               TunnSectionHeader(
                 label: const TunnSectionLabel('Devices'),
                 action: _SectionAddButton(
@@ -579,6 +586,80 @@ class _MemberDeviceRow extends StatelessWidget {
           ],
         ),
       ],
+    );
+  }
+}
+
+class _DeviceKeySecurityCard extends StatelessWidget {
+  const _DeviceKeySecurityCard({required this.identity});
+
+  final RoomIdentity identity;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isHardware = identity.isHardwareBacked;
+    final badgeColor = isHardware ? scheme.primary : scheme.onSurfaceVariant;
+    final description = isHardware
+        ? 'Private key stays inside device hardware and cannot be exported.'
+        : 'Stored in the platform software keychain.';
+
+    return Card(
+      key: const ValueKey('device-key-security-card'),
+      elevation: 0,
+      margin: EdgeInsets.zero,
+      color: scheme.surfaceContainerHighest,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(TunnRadius.tile),
+        side: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.4)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(TunnSpace.md),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                TunnIconWell.icon(
+                  isHardware
+                      ? Icons.verified_user_rounded
+                      : Icons.key_rounded,
+                  tint: isHardware ? scheme.primary : null,
+                ),
+                const SizedBox(width: TunnSpace.md),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Device key protection',
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      TunnStatusPill(
+                        key: const ValueKey('device-key-backing-badge'),
+                        label: identity.keyBackingLabel,
+                        color: badgeColor,
+                        compact: true,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: TunnSpace.sm),
+            Text(
+              description,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

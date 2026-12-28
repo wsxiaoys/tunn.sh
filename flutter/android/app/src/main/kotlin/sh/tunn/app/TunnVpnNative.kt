@@ -15,6 +15,23 @@ fun interface TunnVpnStatusCallback {
 }
 
 /**
+ * Callback invoked synchronously from JNI (on arbitrary Go OS threads) when
+ * `libtunn.so` needs a NIST P-256 ECDSA signature (canonical ASN.1 DER X9.62)
+ * or a 32-byte raw P-256 ECDH shared secret from Android Keystore.
+ *
+ * Returning `null` signals an error to the C trampoline without relying on
+ * JNI exception propagation.
+ */
+@Keep
+interface TunnHardwareKeyCallback {
+    @Keep
+    fun sign(keyId: String, payload: ByteArray): ByteArray?
+
+    @Keep
+    fun ecdh(keyId: String, peerUncompressedPub65: ByteArray): ByteArray?
+}
+
+/**
  * Abstraction over the JNI calls into `libtunn_vpn_jni.so` / `libtunn.so` so
  * JVM unit tests can substitute a fake without loading native shared libraries.
  */
@@ -23,6 +40,8 @@ internal interface TunnVpnNativeApi {
     fun clearProtect()
     fun registerStatusCallback(callback: TunnVpnStatusCallback): Boolean
     fun clearStatusCallback()
+    fun registerHardwareCallbacks(callback: TunnHardwareKeyCallback): Boolean = true
+    fun clearHardwareCallbacks() {}
     fun start(
         fd: Int,
         mtu: Int,
@@ -46,7 +65,7 @@ internal interface TunnVpnNativeApi {
 
 /**
  * Production JNI bridge to `libtunn_vpn_jni.so`, which dynamically resolves
- * `tunn_tun_*` symbols from `libtunn.so`.
+ * `tunn_tun_*` and `tunn_set_hardware_*` symbols from `libtunn.so`.
  */
 object TunnVpnNative : TunnVpnNativeApi {
     private const val TAG = "TunnVpnNative"
@@ -91,6 +110,16 @@ object TunnVpnNative : TunnVpnNativeApi {
     override fun clearStatusCallback() {
         if (!librariesLoaded) return
         nativeClearStatusCallback()
+    }
+
+    override fun registerHardwareCallbacks(callback: TunnHardwareKeyCallback): Boolean {
+        if (!ensureLoaded()) return false
+        return nativeRegisterHardwareCallbacks(callback)
+    }
+
+    override fun clearHardwareCallbacks() {
+        if (!librariesLoaded) return
+        nativeClearHardwareCallbacks()
     }
 
     override fun start(
@@ -162,6 +191,8 @@ object TunnVpnNative : TunnVpnNativeApi {
     private external fun nativeClearProtect()
     private external fun nativeRegisterStatusCallback(callback: TunnVpnStatusCallback): Boolean
     private external fun nativeClearStatusCallback()
+    private external fun nativeRegisterHardwareCallbacks(callback: TunnHardwareKeyCallback): Boolean
+    private external fun nativeClearHardwareCallbacks()
     private external fun nativeStart(
         fd: Int,
         mtu: Int,

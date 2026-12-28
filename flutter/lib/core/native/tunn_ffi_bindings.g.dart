@@ -143,6 +143,22 @@ typedef TunnRoomWatchStartDart =
     );
 typedef TunnRoomWatchStopNative = Void Function(Pointer<Utf8>);
 typedef TunnRoomWatchStopDart = void Function(Pointer<Utf8>);
+typedef TunnSetHardwareEcdhCallbackNative =
+    Void Function(
+      Pointer<NativeFunction<Int Function(Pointer<Utf8>, Pointer<Uint8>, Size, Pointer<Uint8>, Size, Pointer<Size>)>>,
+    );
+typedef TunnSetHardwareEcdhCallbackDart =
+    void Function(
+      Pointer<NativeFunction<Int Function(Pointer<Utf8>, Pointer<Uint8>, Size, Pointer<Uint8>, Size, Pointer<Size>)>>,
+    );
+typedef TunnSetHardwareSignerCallbackNative =
+    Void Function(
+      Pointer<NativeFunction<Int Function(Pointer<Utf8>, Pointer<Uint8>, Size, Pointer<Uint8>, Size, Pointer<Size>)>>,
+    );
+typedef TunnSetHardwareSignerCallbackDart =
+    void Function(
+      Pointer<NativeFunction<Int Function(Pointer<Utf8>, Pointer<Uint8>, Size, Pointer<Uint8>, Size, Pointer<Size>)>>,
+    );
 typedef TunnSocksResetNative = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef TunnSocksResetDart = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef TunnSocksSetExitNative =
@@ -400,6 +416,16 @@ class TunnFfiBindings {
       _lib.lookupFunction<TunnRoomWatchStopNative, TunnRoomWatchStopDart>('tunn_room_watch_stop');
 
   TunnRoomWatchStopDart? tryLookupTunnRoomWatchStop() => _tryLookup(lookupTunnRoomWatchStop);
+
+  TunnSetHardwareEcdhCallbackDart lookupTunnSetHardwareEcdhCallback() =>
+      _lib.lookupFunction<TunnSetHardwareEcdhCallbackNative, TunnSetHardwareEcdhCallbackDart>('tunn_set_hardware_ecdh_callback');
+
+  TunnSetHardwareEcdhCallbackDart? tryLookupTunnSetHardwareEcdhCallback() => _tryLookup(lookupTunnSetHardwareEcdhCallback);
+
+  TunnSetHardwareSignerCallbackDart lookupTunnSetHardwareSignerCallback() =>
+      _lib.lookupFunction<TunnSetHardwareSignerCallbackNative, TunnSetHardwareSignerCallbackDart>('tunn_set_hardware_signer_callback');
+
+  TunnSetHardwareSignerCallbackDart? tryLookupTunnSetHardwareSignerCallback() => _tryLookup(lookupTunnSetHardwareSignerCallback);
 
   TunnSocksResetDart lookupTunnSocksReset() =>
       _lib.lookupFunction<TunnSocksResetNative, TunnSocksResetDart>('tunn_socks_reset');

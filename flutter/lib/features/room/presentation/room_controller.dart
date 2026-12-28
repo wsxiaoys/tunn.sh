@@ -123,15 +123,21 @@ class RoomController extends ChangeNotifier {
       isRelayHostKeyMismatchError(_errorMessage);
 
   /// The bastion every node session hops through.
-  RoomTarget get relayHost => RoomTarget(
-    id: roomRelayHostId,
-    name: _relay.host.trim(),
-    host: _relay.host.trim(),
-    port: _relay.port,
-    privateKey: _identity?.privateKeyPem ?? '',
-    hostKey: _relay.hostKey,
-    roomId: _room?.room ?? '',
-  );
+  RoomTarget get relayHost {
+    final identity = _identity;
+    final isHw = identity?.isHardwareBacked ?? false;
+    return RoomTarget(
+      id: roomRelayHostId,
+      name: _relay.host.trim(),
+      host: _relay.host.trim(),
+      port: _relay.port,
+      privateKey: isHw ? '' : (identity?.privateKeyPem ?? ''),
+      hardwareKeyId: isHw ? identity!.hardwareKeyId!.trim() : '',
+      hardwarePublicKeyOpenSsh: isHw ? identity!.publicKeyOpenSsh.trim() : '',
+      hostKey: _relay.hostKey,
+      roomId: _room?.room ?? '',
+    );
+  }
 
   bool isRelayHost(String id) => id == roomRelayHostId;
 
@@ -142,18 +148,24 @@ class RoomController extends ChangeNotifier {
   /// The SSH username is intentionally left empty (reserved for future use);
   /// tunn.sh authenticates by public key and addresses nodes as
   /// `<node>.tunn`, not `<node>@<node>.tunn`.
-  RoomTarget hostFor(RoomNode node) => RoomTarget(
-    id: roomNodeHostId(node.name),
-    name: node.name,
-    host: '${node.name}.tunn',
-    port: 22,
-    privateKey: _identity?.privateKeyPem ?? '',
-    bastionHostId: roomRelayHostId,
-    shell: node.shell,
-    platform: node.platform,
-    hostKey: node.hostKey,
-    roomId: _room?.room ?? '',
-  );
+  RoomTarget hostFor(RoomNode node) {
+    final identity = _identity;
+    final isHw = identity?.isHardwareBacked ?? false;
+    return RoomTarget(
+      id: roomNodeHostId(node.name),
+      name: node.name,
+      host: '${node.name}.tunn',
+      port: 22,
+      privateKey: isHw ? '' : (identity?.privateKeyPem ?? ''),
+      hardwareKeyId: isHw ? identity!.hardwareKeyId!.trim() : '',
+      hardwarePublicKeyOpenSsh: isHw ? identity!.publicKeyOpenSsh.trim() : '',
+      bastionHostId: roomRelayHostId,
+      shell: node.shell,
+      platform: node.platform,
+      hostKey: node.hostKey,
+      roomId: _room?.room ?? '',
+    );
+  }
 
   /// Loads the persisted identity and relay, generating a keypair on the very
   /// first launch, then either opens the room (already enrolled) or shows
@@ -209,7 +221,13 @@ class RoomController extends ChangeNotifier {
     final outgoingRelay = _relay;
     final onUnpair = _onUnpair;
     if (onUnpair != null) {
-      unawaited(onUnpair(outgoingIdentity, outgoingRelay));
+      try {
+        await onUnpair(outgoingIdentity, outgoingRelay);
+      } catch (_) {
+        // Best-effort: never block regenerating the local identity on an
+        // unpair/push-unregister error, while ensuring any outgoing hardware
+        // key stays alive until unpair signing finishes.
+      }
     }
     _identity = await _repository.createIdentity();
     await _repository.savePaired(false);

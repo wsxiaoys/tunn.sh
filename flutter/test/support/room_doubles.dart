@@ -76,6 +76,11 @@ class InMemoryRoomRepository implements RoomRepository {
   }
 
   @override
+  Future<void> saveIdentity(RoomIdentity nextIdentity) async {
+    identity = nextIdentity;
+  }
+
+  @override
   Future<void> clearIdentity() async {
     identity = null;
     paired = false;
@@ -208,7 +213,7 @@ Map<String, Object?> fakeAgentsBlobJson({
 /// Pure-Dart [RoomAgentsDecoder] test double for unit/widget tests that do not
 /// load `libtunn.so`.
 class FakeRoomAgentsDecoder implements RoomAgentsDecoder {
-  const FakeRoomAgentsDecoder({this.onOpen});
+  const FakeRoomAgentsDecoder({this.onOpen, this.onOpenHardware});
 
   final List<RoomAgent>? Function({
     required RoomAgentsBlob blob,
@@ -217,6 +222,14 @@ class FakeRoomAgentsDecoder implements RoomAgentsDecoder {
     required Uint8List recipientSeed,
   })?
   onOpen;
+
+  final List<RoomAgent>? Function({
+    required RoomAgentsBlob blob,
+    required String roomId,
+    required String hostKey,
+    required String hardwareKeySpec,
+  })?
+  onOpenHardware;
 
   @override
   Uint8List? identitySeed32(RoomIdentity identity) =>
@@ -292,6 +305,62 @@ class FakeRoomAgentsDecoder implements RoomAgentsDecoder {
         );
       }
       return List<RoomAgent>.unmodifiable(agents);
+    } catch (_) {
+      return null;
+    }
+  }
+
+
+  @override
+  List<RoomAgent>? tryOpenRoomAgentsBlobWithHardwareKey({
+    required RoomAgentsBlob blob,
+    required String roomId,
+    required String hostKey,
+    required String hardwareKeySpec,
+  }) {
+    final handler = onOpenHardware;
+    if (handler != null) {
+      return handler(
+        blob: blob,
+        roomId: roomId,
+        hostKey: hostKey,
+        hardwareKeySpec: hardwareKeySpec,
+      );
+    }
+    if (roomId.isEmpty ||
+        hardwareKeySpec.trim().isEmpty ||
+        blob.ct.isEmpty ||
+        blob.sig != 'fake-sig:$roomId' ||
+        blob.keys.length != 1) {
+      return null;
+    }
+    try {
+      final decoded = jsonDecode(utf8.decode(base64Decode(blob.ct)));
+      if (decoded is! Map) return null;
+      final rawAgents = decoded['agents'];
+      if (rawAgents is! List) return null;
+      return [
+        for (final item in rawAgents)
+          if (item is Map)
+            RoomAgent(
+              tab: item['tab'] as String? ?? '',
+              status: AgentStatus(
+                state:
+                    AgentState.fromWire(item['state']) ?? AgentState.working,
+                kind: item['kind'] is String
+                    ? AgentBlockedKind.fromWire(item['kind'])
+                    : null,
+                msg: item['msg'] as String? ?? '',
+                since: item['since'] as String? ?? '',
+              ),
+              title: item['title'] as String? ?? '',
+              app: item['app'] as String? ?? '',
+              cwd: item['cwd'] as String? ?? '',
+              cwdLabel: item['cwd_label'] as String? ?? '',
+              since: item['since'] as String? ?? '',
+              snippet: item['snippet'] as String? ?? '',
+            ),
+      ];
     } catch (_) {
       return null;
     }

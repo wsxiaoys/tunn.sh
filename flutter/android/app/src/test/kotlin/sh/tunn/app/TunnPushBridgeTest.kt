@@ -254,4 +254,50 @@ class TunnPushBridgeTest {
         )
         assertTrue(notifier.shown)
     }
+
+
+    @Test
+    fun syncSharedPushKeychainAcceptsHardwareKeyOnlyAndPersistsHwKeyId() {
+        val store = inMemoryPushKeyStore()
+        val bridge = makeBridge(store = store)
+
+        val ok = bridge.syncSharedPushKeychain(
+            BridgeSharedPushKeychain(
+                x25519Priv = "",
+                roomId = "hazy-gecko-59",
+                nodes = mapOf("workstation-a" to "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8"),
+                hwKeyId = "device-hw-key",
+            ),
+        )
+
+        assertTrue(ok)
+        val stored = store.readKeychain()
+        assertEquals(
+            SharedPushKeychain(
+                x25519Priv = "",
+                roomId = "hazy-gecko-59",
+                nodes = mapOf("workstation-a" to "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8"),
+                hwKeyId = "device-hw-key",
+            ),
+            stored,
+        )
+    }
+
+    @Test
+    fun syncSharedPushKeychainRejectsEmptyX25519AndMissingHwKeyId() {
+        val bridge = makeBridge()
+        try {
+            bridge.syncSharedPushKeychain(
+                BridgeSharedPushKeychain(
+                    x25519Priv = "",
+                    roomId = "hazy-gecko-59",
+                    nodes = emptyMap(),
+                    hwKeyId = null,
+                ),
+            )
+            org.junit.Assert.fail("Expected PushBridgeError for missing x25519Priv and hwKeyId")
+        } catch (e: PushBridgeError) {
+            assertEquals("invalid_arguments", e.code)
+        }
+    }
 }

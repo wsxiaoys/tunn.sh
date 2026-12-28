@@ -568,6 +568,7 @@ struct BridgeSharedPushKeychain: Hashable, CustomStringConvertible {
   var x25519Priv: String
   var roomId: String
   var nodes: [String: String]
+  var hwKeyId: String? = nil
 
 
   // swift-format-ignore: AlwaysUseLowerCamelCase
@@ -575,11 +576,13 @@ struct BridgeSharedPushKeychain: Hashable, CustomStringConvertible {
     let x25519Priv = pigeonVar_list[0] as! String
     let roomId = pigeonVar_list[1] as! String
     let nodes = pigeonVar_list[2] as! [String: String]
+    let hwKeyId: String? = nilOrValue(pigeonVar_list[3])
 
     return BridgeSharedPushKeychain(
       x25519Priv: x25519Priv,
       roomId: roomId,
-      nodes: nodes
+      nodes: nodes,
+      hwKeyId: hwKeyId
     )
   }
   func toList() -> [Any?] {
@@ -587,13 +590,14 @@ struct BridgeSharedPushKeychain: Hashable, CustomStringConvertible {
       x25519Priv,
       roomId,
       nodes,
+      hwKeyId,
     ]
   }
   static func == (lhs: BridgeSharedPushKeychain, rhs: BridgeSharedPushKeychain) -> Bool {
     if Swift.type(of: lhs) != Swift.type(of: rhs) {
       return false
     }
-    return PushBridgePigeonInternal.deepEquals(lhs.x25519Priv, rhs.x25519Priv) && PushBridgePigeonInternal.deepEquals(lhs.roomId, rhs.roomId) && PushBridgePigeonInternal.deepEquals(lhs.nodes, rhs.nodes)
+    return PushBridgePigeonInternal.deepEquals(lhs.x25519Priv, rhs.x25519Priv) && PushBridgePigeonInternal.deepEquals(lhs.roomId, rhs.roomId) && PushBridgePigeonInternal.deepEquals(lhs.nodes, rhs.nodes) && PushBridgePigeonInternal.deepEquals(lhs.hwKeyId, rhs.hwKeyId)
   }
 
   func hash(into hasher: inout Hasher) {
@@ -601,10 +605,11 @@ struct BridgeSharedPushKeychain: Hashable, CustomStringConvertible {
     PushBridgePigeonInternal.deepHash(value: x25519Priv, hasher: &hasher)
     PushBridgePigeonInternal.deepHash(value: roomId, hasher: &hasher)
     PushBridgePigeonInternal.deepHash(value: nodes, hasher: &hasher)
+    PushBridgePigeonInternal.deepHash(value: hwKeyId, hasher: &hasher)
   }
 
   public var description: String {
-    return "BridgeSharedPushKeychain(x25519Priv: \(String(describing: x25519Priv)), roomId: \(String(describing: roomId)), nodes: \(String(describing: nodes)))"
+    return "BridgeSharedPushKeychain(x25519Priv: \(String(describing: x25519Priv)), roomId: \(String(describing: roomId)), nodes: \(String(describing: nodes)), hwKeyId: \(String(describing: hwKeyId)))"
   }
 }
 

@@ -286,25 +286,25 @@ func TestOpenRejectsCorruptPersistedState(t *testing.T) {
 		{"invalid json", "{not-json"},
 		{"missing key", `{"room":"r1"}`},
 		{"bad pem", `{"private_key_pem":"not-a-key"}`},
-		{"non-ed25519 pem", ""}, // filled below with valid ECDSA OpenSSH PEM
+		{"unsupported ecdsa-p384 pem", ""}, // filled below with valid P-384 OpenSSH PEM
 		{"bad host key pin", ""},
 	}
 
-	ecdsaPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	p384Priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ecdsaBlock, err := ssh.MarshalPrivateKey(ecdsaPriv, "")
+	p384Block, err := ssh.MarshalPrivateKey(p384Priv, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ecdsaData, err := marshalPersistedState(persistedState{
-		PrivateKeyPEM: string(pem.EncodeToMemory(ecdsaBlock)),
+	p384Data, err := marshalPersistedState(persistedState{
+		PrivateKeyPEM: string(pem.EncodeToMemory(p384Block)),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	cases[3].raw = string(ecdsaData)
+	cases[3].raw = string(p384Data)
 
 	_, validPEM := newEd25519PEM(t)
 	badPinData, err := marshalPersistedState(persistedState{
@@ -496,5 +496,42 @@ func TestTOFUHostKeyPinPersistence(t *testing.T) {
 	}
 	if !strings.HasPrefix(c2.hostKeyLine, "ssh-ed25519 ") {
 		t.Fatalf("reopened hostKeyLine = %q, want ssh-ed25519 ...", c2.hostKeyLine)
+	}
+}
+
+func TestOpenHydratesPersistedECDSAP256State(t *testing.T) {
+	t.Parallel()
+	p256Priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSigner, err := ssh.NewSignerFromKey(p256Priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := ssh.MarshalPrivateKey(p256Priv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := marshalPersistedState(persistedState{
+		PrivateKeyPEM: string(pem.EncodeToMemory(block)),
+		Relay:         "relay.example",
+		Room:          "p256-room",
+		DeviceName:    "iphone",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &memStateStore{data: data, exists: true}
+	c, err := Open(context.Background(), Config{Store: store})
+	if err != nil {
+		t.Fatalf("Open(persisted P-256) failed: %v", err)
+	}
+	defer c.Close()
+	if !c.Paired() {
+		t.Fatal("Paired() = false, want true")
+	}
+	if got := ssh.FingerprintSHA256(c.signer.PublicKey()); got != ssh.FingerprintSHA256(wantSigner.PublicKey()) {
+		t.Fatalf("hydrated P-256 fp = %q, want %q", got, ssh.FingerprintSHA256(wantSigner.PublicKey()))
 	}
 }

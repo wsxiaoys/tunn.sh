@@ -11,8 +11,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"golang.org/x/crypto/ssh"
-
 	"tunn.sh/internal/tnet"
 )
 
@@ -58,7 +56,7 @@ func pairStart(rawLink, keyPEM, label string, post func(string) bool) string {
 	if rawLink == "" {
 		return errorJSON(errors.New("pair: empty pairing link"))
 	}
-	signer, err := ssh.ParsePrivateKey([]byte(keyPEM))
+	signer, err := parseSigner(keyPEM)
 	if err != nil {
 		return errorJSON(err)
 	}

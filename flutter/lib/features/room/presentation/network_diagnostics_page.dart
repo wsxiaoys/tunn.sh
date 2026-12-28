@@ -211,7 +211,7 @@ class _NetworkDiagnosticsPageState extends State<NetworkDiagnosticsPage> {
       final result = await widget.pingProbe.run(
         relay: _controller.relay.endpoint,
         target: ping.node.name,
-        keyPem: identity?.privateKeyPem ?? '',
+        keyPem: identity?.libtunnKeySpec ?? '',
         relayHostKey: relayHostKey,
       );
       if (ping.token == token && _isCurrent(ping)) {

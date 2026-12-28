@@ -86,6 +86,26 @@ flowchart LR
   last-matched public-key SHA-256 fingerprint per relay in
   `~/.local/state/tunn.sh/caller-keys.json` (mode `0600`; private key material
   never leaves the hardware token or agent).
+- **Hardware-backed mobile & macOS device keys (Secure Enclave & StrongBox):**
+  On capable devices (Apple Secure Enclave on iOS/macOS, Android StrongBox with
+  hardware TEE Keystore fallback on Android API 31+), the native app generates a
+  non-exportable NIST P-256 (`ecdsa-sha2-nistp256`) device key inside the
+  hardware security module during onboarding. Zero private key bytes are ever
+  written to `FlutterSecureStorage`, Dart memory, or Go memory:
+  - Inner SSH terminal and SFTP connections authenticate via an async
+    `SSHCallbackKeyPair` delegating SHA-256 + ECDSA-P256 signing across Pigeon
+    `KeyBridge` to `HardwareKeyStore`.
+  - Embedded `libtunn` transport, room control-plane, pairing, SOCKS5, and
+    System VPN connections accept a structured JSON hardware key specifier
+    (`{"hw_key_id":…,"hw_public_key_openssh":…}`) and invoke the registered
+    native C signing callback (`tunn_set_hardware_signer_callback`), converting
+    canonical ASN.1 DER signatures to OpenSSH `ecdsa-sha2-nistp256` wire format.
+  - Unsupported environments (iOS Simulator, Android API < 31, unsigned macOS
+    dev builds) fall back seamlessly to software `ssh-ed25519` keys.
+  - Hardware-backed keys are selected automatically on initial pairing on
+    capable devices. Previously paired devices using software `ssh-ed25519`
+    keys continue working unchanged; to switch an existing device to a
+    hardware-backed key, disconnect and pair it again.
 - **Roles:** Each key in a room is a `device`, a `node`, or both:
   - `device` — manages the room (opens the room TUI, administers room
     membership, manages its own push registration), accesses the read-only
@@ -212,12 +232,23 @@ content:
    (agent metadata + optional cleaned terminal snippet) and encrypts it with a
    fresh random 32-byte **ChaCha20-Poly1305** DEK and 12-byte random nonce using
    AAD `tunn-alert-v1:<room>:<id>`.
-2. **Per-recipient DEK wrapping:** For each authorized Ed25519 recipient key in
-   the room, the node converts the Ed25519 public key to X25519, generates an
-   ephemeral X25519 key pair (`ephPriv`, `ephPub`), computes the X25519 shared
-   secret, derives a 32-byte wrap key with **HKDF-SHA256**
-   (`salt = ephPub || recipXPub`, `info = "tunn-alert-dek-v1"`), and wraps the
-   DEK with **ChaCha20-Poly1305** (`ephPub || wrapNonce || wrappedDEK || tag`).
+2. **Per-recipient DEK wrapping (X25519 & NIST P-256 ECDH):** For each
+   authorized recipient device key in the room, the node wraps the DEK according
+   to the recipient's key algorithm:
+   - **Hardware-backed NIST P-256 (`ecdsa-sha2-nistp256`):** The node generates
+     an ephemeral NIST P-256 key pair (`ephPub` = 65-byte uncompressed SEC1
+     `0x04 || X || Y`), computes the 32-byte P-256 ECDH shared secret with the
+     recipient's public key, derives a 32-byte wrap key with **HKDF-SHA256**
+     (`salt = ephPub || recipPub`, `info = "tunn-alert-dek-p256-v1"`), and wraps
+     the DEK with **ChaCha20-Poly1305** producing a 125-byte entry
+     (`ephPub(65) || wrapNonce(12) || wrappedDEK(32) || tag(16)`). The same
+     P-256 ECDH wrapping seals live Room Agents snapshots (`AgentsBlob`).
+   - **Legacy software Ed25519 (`ssh-ed25519`):** The node converts the Ed25519
+     public key to X25519, generates an ephemeral X25519 key pair
+     (`ephPriv`, `ephPub`), computes the X25519 shared secret, derives a 32-byte
+     wrap key with **HKDF-SHA256** (`salt = ephPub || recipXPub`,
+     `info = "tunn-alert-dek-v1"`), and wraps the DEK with **ChaCha20-Poly1305**
+     producing a 92-byte entry (`ephPub(32) || wrapNonce(12) || wrappedDEK(32) || tag(16)`).
 3. **Host authentication:** The node signs `tunn-alert-v1:<room>:<id>:<ct>` with
    its persistent **Ed25519 host key** (and signs silent alert dismissals over
    `tunn-alert-dismiss-v1:<room>:<id>`).
@@ -226,10 +257,18 @@ content:
    `mutable-content: 1`) or FCM (data-only message).
 5. **On-device verification & decryption:** The iOS `UNNotificationServiceExtension`
    and Android `PushAlertCrypto` verify the node's Ed25519 signature against the
-   pinned host key stored in the shared keychain/keystore, derive the device's
-   X25519 private scalar (`SHA-512(ed25519_seed)[0:32]`), unwrap the DEK, and
-   decrypt the payload locally. Any signature, room, or decryption mismatch
-   fails closed to a generic notification.
+   pinned host key stored in the shared keychain/keystore, then unwrap the DEK
+   locally:
+   - For hardware-backed devices, the shared push keychain stores only
+     `hw_key_id` (zero raw private key bytes); native code performs NIST P-256
+     ECDH directly inside Secure Enclave / StrongBox / TEE via
+     `HardwareKeyStore` to unwrap the 125-byte DEK. Live sealed Room Agents
+     blobs use the identical hardware ECDH path via `cmd/libtunn`'s
+     `tunn_set_hardware_ecdh_callback`.
+   - For software Ed25519 devices, native code uses the device's derived X25519
+     private scalar (`SHA-512(ed25519_seed)[0:32]`) to unwrap the 92-byte DEK.
+   Any signature, room, or decryption mismatch fails closed to a generic
+   notification.
 
 ### Port Forwarding, Exit Node & Unified Proxy Boundaries
 
@@ -485,7 +524,8 @@ We prefer to be explicit about where trust still exists today:
 | Session resume 1-RTT HMAC-SHA256 reattach & owner revocation | [internal/x/link/internal/resume/proto.go](../internal/x/link/internal/resume/proto.go), [internal/x/link/internal/resume/manager.go](../internal/x/link/internal/resume/manager.go) |
 | Room roles (`device`, `node`, optional `Restricted`) & membership store | [internal/store/store.go](../internal/store/store.go) |
 | Device pairing (`#fragment` token, challenge signature) & node invite codes | [internal/pair/pair.go](../internal/pair/pair.go), [internal/relayproto/relayproto.go](../internal/relayproto/relayproto.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go) |
-| E2EE push alert sealing (X25519 + HKDF-SHA256 + ChaCha20-Poly1305 + Ed25519 sig) | [internal/node/alert.go](../internal/node/alert.go) |
+| Hardware-backed mobile/macOS P-256 keys (Secure Enclave, StrongBox/TEE, `libtunn` callbacks, Flutter `SSHCallbackKeyPair`) | [flutter/ios/Shared/HardwareKeyStore.swift](../flutter/ios/Shared/HardwareKeyStore.swift), [flutter/android/app/src/main/kotlin/sh/tunn/app/HardwareKeyStore.kt](../flutter/android/app/src/main/kotlin/sh/tunn/app/HardwareKeyStore.kt), [cmd/libtunn/hwsigner.go](../cmd/libtunn/hwsigner.go), [flutter/lib/core/domain/hardware_key_info.dart](../flutter/lib/core/domain/hardware_key_info.dart), [flutter/lib/core/ssh/ssh_client_factory.dart](../flutter/lib/core/ssh/ssh_client_factory.dart) |
+| E2EE push alert & Room Agents sealing (P-256 ECDH & X25519 + HKDF-SHA256 + ChaCha20-Poly1305 + Ed25519 sig) | [internal/node/alert.go](../internal/node/alert.go), [internal/proto/dek_p256.go](../internal/proto/dek_p256.go), [internal/proto/agents_open.go](../internal/proto/agents_open.go), [cmd/libtunn/agentsapi.go](../cmd/libtunn/agentsapi.go) |
 | Relay push dispatch (APNs/FCM) & opt-in desensitized Live Summary | [internal/push/router.go](../internal/push/router.go), [internal/push/apns.go](../internal/push/apns.go), [internal/push/fcm.go](../internal/push/fcm.go), [internal/push/live.go](../internal/push/live.go), [internal/server/push.go](../internal/server/push.go) |
 | Mobile E2EE push decryption (iOS NSE & Android) | [flutter/ios/Shared/PushAlertCrypto.swift](../flutter/ios/Shared/PushAlertCrypto.swift), [flutter/ios/NotificationService/NotificationService.swift](../flutter/ios/NotificationService/NotificationService.swift), [flutter/android/app/src/main/kotlin/sh/tunn/app/PushAlertCrypto.kt](../flutter/android/app/src/main/kotlin/sh/tunn/app/PushAlertCrypto.kt), [flutter/lib/features/push/domain/push_keychain_material.dart](../flutter/lib/features/push/domain/push_keychain_material.dart) |
 | `tunn up` loopback binding, `*.tunn` PAC scope, `BatchMode=yes` host-key enforcement | [internal/webproxy/proxy.go](../internal/webproxy/proxy.go), [internal/webproxy/pac.go](../internal/webproxy/pac.go), [internal/webproxy/pool.go](../internal/webproxy/pool.go) |

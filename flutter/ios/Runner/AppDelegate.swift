@@ -19,6 +19,7 @@ import UserNotifications
   private let feedbackBridge = TunnFeedbackBridge()
   private let shareBridge = TunnShareBridge()
   private let vpnBridge = TunnVpnBridge()
+  private let keyBridge = TunnKeyBridge()
   private lazy var backgroundGraceTask = BackgroundGraceTask(
     name: "sh.tunn.backgroundGrace",
     duration: backgroundGraceSeconds
@@ -33,6 +34,7 @@ import UserNotifications
     // FlutterImplicitEngineDelegate.
     UNUserNotificationCenter.current().delegate = pushBridge
     pushBridge.startLiveActivityObservers()
+    TunnHardwareLibtunnCallbacks.register()
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
@@ -119,6 +121,7 @@ import UserNotifications
     feedbackBridge.register(with: engineBridge.pluginRegistry)
     shareBridge.register(with: engineBridge.pluginRegistry)
     vpnBridge.register(with: engineBridge.pluginRegistry)
+    keyBridge.register(with: engineBridge.pluginRegistry)
   }
 
   /// Registers Pigeon's `TunnExternalUrlHostApi` (`lib/core/platform/external_url_opener.dart`):

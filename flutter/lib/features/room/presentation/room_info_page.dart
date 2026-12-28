@@ -150,6 +150,7 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
                     RoomMembersView(
                       controller: mgmt,
                       activeTab: _tab,
+                      identity: widget.roomController.identity,
                     ),
                   ],
                 ),

@@ -551,6 +551,26 @@ func mapCgoType(expr ast.Expr) (cgoType, error) {
 						CParam:      "tunn_tun_status_cb_fn",
 						CReturn:     "tunn_tun_status_cb_fn",
 					}, nil
+				case "tunn_hardware_sign_fn":
+					return cgoType{
+						Kind:        "fn(char*,uint8_t*,size_t,uint8_t*,size_t,size_t*)->int",
+						Native:      "Pointer<NativeFunction<Int Function(Pointer<Utf8>, Pointer<Uint8>, Size, Pointer<Uint8>, Size, Pointer<Size>)>>",
+						Dart:        "Pointer<NativeFunction<Int Function(Pointer<Utf8>, Pointer<Uint8>, Size, Pointer<Uint8>, Size, Pointer<Size>)>>",
+						SwiftParam:  "TunnHardwareSignCallback?",
+						SwiftReturn: "TunnHardwareSignCallback?",
+						CParam:      "tunn_hardware_sign_fn",
+						CReturn:     "tunn_hardware_sign_fn",
+					}, nil
+				case "tunn_hardware_ecdh_fn":
+					return cgoType{
+						Kind:        "fn(char*,uint8_t*,size_t,uint8_t*,size_t,size_t*)->int",
+						Native:      "Pointer<NativeFunction<Int Function(Pointer<Utf8>, Pointer<Uint8>, Size, Pointer<Uint8>, Size, Pointer<Size>)>>",
+						Dart:        "Pointer<NativeFunction<Int Function(Pointer<Utf8>, Pointer<Uint8>, Size, Pointer<Uint8>, Size, Pointer<Size>)>>",
+						SwiftParam:  "TunnHardwareECDHCallback?",
+						SwiftReturn: "TunnHardwareECDHCallback?",
+						CParam:      "tunn_hardware_ecdh_fn",
+						CReturn:     "tunn_hardware_ecdh_fn",
+					}, nil
 				}
 			case "unsafe":
 				if sel == "Pointer" {
@@ -801,7 +821,23 @@ func renderSwiftBindings(exports []exportedFunc) []byte {
 	b.WriteString("  UnsafePointer<CChar>?,\n")
 	b.WriteString("  UnsafePointer<CChar>?,\n")
 	b.WriteString("  UnsafePointer<CChar>?\n")
-	b.WriteString(") -> Void\n")
+	b.WriteString(") -> Void\n\n")
+	b.WriteString("typealias TunnHardwareSignCallback = @convention(c) (\n")
+	b.WriteString("  UnsafePointer<CChar>?,\n")
+	b.WriteString("  UnsafePointer<UInt8>?,\n")
+	b.WriteString("  size_t,\n")
+	b.WriteString("  UnsafeMutablePointer<UInt8>?,\n")
+	b.WriteString("  size_t,\n")
+	b.WriteString("  UnsafeMutablePointer<size_t>?\n")
+	b.WriteString(") -> Int32\n\n")
+	b.WriteString("typealias TunnHardwareECDHCallback = @convention(c) (\n")
+	b.WriteString("  UnsafePointer<CChar>?,\n")
+	b.WriteString("  UnsafePointer<UInt8>?,\n")
+	b.WriteString("  size_t,\n")
+	b.WriteString("  UnsafeMutablePointer<UInt8>?,\n")
+	b.WriteString("  size_t,\n")
+	b.WriteString("  UnsafeMutablePointer<size_t>?\n")
+	b.WriteString(") -> Int32\n")
 
 	for _, exp := range exports {
 		b.WriteByte('\n')
@@ -865,7 +901,21 @@ func renderCBindingsHeader(exports []exportedFunc) []byte {
 	b.WriteString("#include <stddef.h>\n")
 	b.WriteString("#include <stdint.h>\n\n")
 	b.WriteString("typedef int (*tunn_protect_fd_fn)(int fd);\n")
-	b.WriteString("typedef void (*tunn_tun_status_cb_fn)(const char *id, const char *node, const char *status);\n\n")
+	b.WriteString("typedef void (*tunn_tun_status_cb_fn)(const char *id, const char *node, const char *status);\n")
+	b.WriteString("typedef int (*tunn_hardware_sign_fn)(\n")
+	b.WriteString("    const char *key_id,\n")
+	b.WriteString("    const uint8_t *payload,\n")
+	b.WriteString("    size_t payload_len,\n")
+	b.WriteString("    uint8_t *out_sig,\n")
+	b.WriteString("    size_t out_sig_cap,\n")
+	b.WriteString("    size_t *out_sig_len);\n")
+	b.WriteString("typedef int (*tunn_hardware_ecdh_fn)(\n")
+	b.WriteString("    const char *key_id,\n")
+	b.WriteString("    const uint8_t *peer_pub,\n")
+	b.WriteString("    size_t peer_pub_len,\n")
+	b.WriteString("    uint8_t *out_secret,\n")
+	b.WriteString("    size_t out_secret_cap,\n")
+	b.WriteString("    size_t *out_secret_len);\n\n")
 
 	for _, exp := range exports {
 		retPrefix := formatCReturnPrefix(exp.Return)
@@ -918,7 +968,10 @@ func renderCBindingsHeader(exports []exportedFunc) []byte {
 
 	var tunExports []exportedFunc
 	for _, exp := range exports {
-		if exp.Name == "tunn_dial_free" || strings.HasPrefix(exp.Name, "tunn_tun_") {
+		if exp.Name == "tunn_dial_free" ||
+			exp.Name == "tunn_set_hardware_signer_callback" ||
+			exp.Name == "tunn_set_hardware_ecdh_callback" ||
+			strings.HasPrefix(exp.Name, "tunn_tun_") {
 			tunExports = append(tunExports, exp)
 		}
 	}

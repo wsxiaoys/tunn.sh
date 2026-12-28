@@ -354,17 +354,19 @@ final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate, TunnPush
   }
 
   func syncSharedPushKeychain(keychain: BridgeSharedPushKeychain) throws -> Bool {
-    guard !keychain.x25519Priv.isEmpty, !keychain.roomId.isEmpty else {
+    let hwKeyID = (keychain.hwKeyId?.isEmpty == false) ? keychain.hwKeyId : nil
+    guard (!keychain.x25519Priv.isEmpty || hwKeyID != nil), !keychain.roomId.isEmpty else {
       throw PushBridgeError(
         code: "invalid_arguments",
-        message: "Expected non-empty x25519Priv and roomId in shared push keychain",
+        message: "Expected non-empty roomId and either x25519Priv or hwKeyId in shared push keychain",
         details: nil
       )
     }
     let model = SharedPushKeychain(
       x25519Priv: keychain.x25519Priv,
       roomID: keychain.roomId,
-      nodes: keychain.nodes
+      nodes: keychain.nodes,
+      hwKeyID: hwKeyID
     )
     guard let payloadData = model.encode(), !payloadData.isEmpty else {
       throw PushBridgeError(

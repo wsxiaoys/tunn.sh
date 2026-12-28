@@ -43,7 +43,7 @@ class NativeRoomWatch implements RoomWatchSource {
     try {
       reply = _backend.roomWatchStart(
         relay: relay.endpoint,
-        keyPem: identity.privateKeyPem,
+        keyPem: identity.libtunnKeySpec,
         relayHostKey: relayHostKey,
         port: receivePort.sendPort.nativePort,
         dartApi: _dartApi,

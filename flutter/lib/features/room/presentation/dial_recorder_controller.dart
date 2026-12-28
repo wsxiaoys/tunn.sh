@@ -159,7 +159,7 @@ class DialRecorderController extends ChangeNotifier {
 
       final identity = roomController.identity;
       final relay = roomController.relay;
-      final keyPem = identity?.privateKeyPem ?? '';
+      final keyPem = identity?.libtunnKeySpec ?? '';
       final effectiveRelayHostKey = relayHostKey.isNotEmpty
           ? relayHostKey
           : relay.hostKey;

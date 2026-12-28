@@ -2,17 +2,23 @@ import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/domain/room_management.dart';
 
-/// Persistence for the room client's identity and relay address, both held in
-/// the device's secure storage.
+/// Persists the app's single room identity (in the Keychain/Keystore) and
+/// relay configuration (in local storage).
 abstract interface class RoomRepository {
-  /// Loads the stored identity, or null before the first launch has generated
-  /// one.
+  /// Returns the persisted identity, or null before the first launch has
+  /// generated one.
   Future<RoomIdentity?> loadIdentity();
 
-  /// Generates an Ed25519 keypair, persists it, and returns it.
+  /// Generates a fresh device keypair (hardware-backed NIST P-256 when
+  /// supported, otherwise software Ed25519), persists it, and returns it.
   Future<RoomIdentity> createIdentity();
 
-  /// Forgets the identity (re-onboarding starts a fresh key).
+  /// Atomically persists [identity], replacing any previously stored identity
+  /// without generating a new keypair.
+  Future<void> saveIdentity(RoomIdentity identity);
+
+  /// Forgets the identity (deleting any associated hardware key so
+  /// re-onboarding starts fresh).
   Future<void> clearIdentity();
 
   Future<RelayConfig> loadRelay();
