@@ -103,7 +103,7 @@ void main() {
     'cold start with running System VPN does not push empty nodes while room is loading or errored',
     (tester) async {
       final vpn = FakeSystemVpnService(
-        currentState:         const SystemVpnSnapshot(
+        currentState: const SystemVpnSnapshot(
           status: SystemVpnStatus.connected,
           profileInstalled: true,
           exitNodeName: 'tokyo-vps',
@@ -209,7 +209,7 @@ void main() {
     'disconnecting room (needsSetup) clears browser nodes and stops System VPN',
     (tester) async {
       final vpn = FakeSystemVpnService(
-        currentState:         const SystemVpnSnapshot(
+        currentState: const SystemVpnSnapshot(
           status: SystemVpnStatus.connected,
           profileInstalled: true,
           exitNodeName: 'tokyo-vps',

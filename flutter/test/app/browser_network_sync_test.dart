@@ -256,7 +256,7 @@ void main() {
 
       final proxy = FakeSocksProxy();
       final vpn = FakeSystemVpnService(
-        currentState:         const SystemVpnSnapshot(
+        currentState: const SystemVpnSnapshot(
           status: SystemVpnStatus.connected,
           profileInstalled: true,
           exitNodeName: 'tokyo',

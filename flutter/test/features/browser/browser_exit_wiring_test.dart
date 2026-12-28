@@ -1156,6 +1156,76 @@ void main() {
     );
 
     test(
+      'toggling System VPN ON with no exit node starts Direct global VPN, clears tab proxy, and persists',
+      () async {
+        final kv = MemoryKvStore();
+        final storage = BrowserStorageRepository(kv);
+        final backend = FakeSocksBackend();
+        final proxy = TunnSocksProxy(backend);
+        final endpoint = proxy.start(
+          relay: 'tunn.sh',
+          keyPem: 'KEY',
+        );
+        final vpn = FakeSystemVpnService();
+        addTearDown(vpn.close);
+        final driverFactory = FakeBrowserDriverFactory();
+        addTearDown(driverFactory.disposeAll);
+
+        final workspace = BrowserWorkspaceController(
+          startProxy: () async => endpoint,
+          socksProxy: proxy,
+          systemVpn: vpn,
+          storage: storage,
+          createDriver: driverFactory.call,
+          buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
+            relay: 'tunn.sh',
+            keyPem: 'KEY',
+            relayHostKey: 'HK',
+            nodes: const [
+              {'name': 'tokyo-vps', 'host_key': 'ssh-ed25519 AAAA'},
+            ],
+            exitNode: exitNode,
+          ),
+        );
+        addTearDown(workspace.dispose);
+        await workspace.ensureProxy();
+        await workspace.openUrl('https://example.com');
+
+        expect(workspace.exitNodeName, isNull);
+        expect(workspace.isSystemVpnActive, isFalse);
+
+        // Toggle System VPN ON with no exit node -> starts VPN with exitNode: ''.
+        expect(await workspace.toggleVpnMode(true), isNull);
+        expect(vpn.startCalls, hasLength(1));
+        expect(vpn.startCalls.single.exitNode, '');
+        expect(workspace.vpnModeEnabled, isTrue);
+        expect(workspace.vpnStatus, SystemVpnStatus.connected);
+        expect(workspace.isSystemVpnActive, isTrue);
+        expect(workspace.exitNodeName, isNull);
+        expect(workspace.exitStatus, BrowserExitStatus.off);
+        expect(driverFactory.last.proxyUpdates.last, ('', 0));
+        expect(await storage.loadVpnModeEnabled(), isTrue);
+
+        // Switching from Direct System VPN to an exit node calls vpn.setExit (NOT vpn.start).
+        expect(await workspace.selectExitNode('tokyo-vps'), isNull);
+        expect(vpn.startCalls, hasLength(1));
+        expect(vpn.setExitCalls, ['tokyo-vps']);
+        expect(workspace.exitNodeName, 'tokyo-vps');
+        expect(workspace.exitStatus, BrowserExitStatus.direct);
+        expect(workspace.isSystemVpnActive, isTrue);
+
+        // Switching back to Direct (Off) calls vpn.setExit('') without calling vpn.stop().
+        expect(await workspace.selectExitNode(null), isNull);
+        expect(vpn.stopCalls, 0);
+        expect(vpn.setExitCalls, ['tokyo-vps', '']);
+        expect(workspace.exitNodeName, isNull);
+        expect(workspace.exitStatus, BrowserExitStatus.off);
+        expect(workspace.isSystemVpnActive, isTrue);
+        expect(driverFactory.last.proxyUpdates.last, ('', 0));
+      },
+    );
+
+    test(
       'failed vpn.setExit while System VPN is running keeps VPN active in Direct mode without restoring SOCKS',
       () async {
         final backend = FakeSocksBackend();
@@ -1203,6 +1273,45 @@ void main() {
         expect(workspace.exitStatus, BrowserExitStatus.off);
         expect(vpn.stopCalls, 0);
         expect(driverFactory.last.proxyUpdates.length, proxyUpdatesBefore);
+      },
+    );
+
+    test(
+      'cold-launch _hydrateVpnState when OS VPN is already running in Direct mode clears proxy on already-open tabs',
+      () async {
+        final getStateCompleter = Completer<SystemVpnSnapshot>();
+        final vpn = FakeSystemVpnService()..pendingGetState = getStateCompleter;
+        addTearDown(vpn.close);
+        final driverFactory = FakeBrowserDriverFactory();
+        addTearDown(driverFactory.disposeAll);
+
+        final workspace = BrowserWorkspaceController(
+          startProxy: () async => testSocksEndpoint,
+          systemVpn: vpn,
+          createDriver: driverFactory.call,
+        );
+        addTearDown(workspace.dispose);
+
+        // Open a tab before vpn.getState() finishes resolving.
+        await workspace.ensureProxy();
+        await workspace.openUrl('https://example.com');
+        expect(driverFactory.last.proxyUpdates, isEmpty);
+
+        // OS reports System VPN is already connected in Direct mode (no exit node).
+        getStateCompleter.complete(
+          const SystemVpnSnapshot(
+            status: SystemVpnStatus.connected,
+            profileInstalled: true,
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+
+        expect(workspace.vpnModeEnabled, isTrue);
+        expect(workspace.vpnStatus, SystemVpnStatus.connected);
+        expect(workspace.isSystemVpnActive, isTrue);
+        expect(workspace.exitNodeName, isNull);
+        expect(workspace.exitStatus, BrowserExitStatus.off);
+        expect(driverFactory.last.proxyUpdates.last, ('', 0));
       },
     );
 

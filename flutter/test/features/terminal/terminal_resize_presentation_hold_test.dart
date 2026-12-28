@@ -19,6 +19,16 @@ const _damageChunk =
     '\x1b[?25l\x1b[0 q\r\x1b[19A\x1b[J\x1b[A'
     '\x1b[90m? for shortcuts\x1b[m';
 
+String _buildFullRepaint(int lineCount, {String prefix = 'REPAINTED'}) {
+  final buf = StringBuffer();
+  for (var i = 0; i < lineCount; i++) {
+    buf.write('$prefix row ${i.toString().padLeft(2, '0')} '
+        '========================================\r\n');
+  }
+  buf.write('\x1b[?25h');
+  return buf.toString();
+}
+
 String _buildInitialScreen(int lineCount, {String prefix = 'INITIAL'}) {
   final buf = StringBuffer();
   for (var i = 0; i < lineCount; i++) {
@@ -214,6 +224,60 @@ void main() {
       boundaryKey: boundaryKey,
     );
   }
+
+  testWidgets(
+    'app bridge _sendResize notifies resizeHold so healthy repaint releases after 60ms settle (before 500ms awaitingSend cap)',
+    (tester) async {
+      final env = await mountConnectedSurface(tester);
+      final bg = AppPalette.catppuccin.terminalBackgroundFor(Brightness.dark);
+
+      env.session.emitStdout(_buildInitialScreen(24));
+      await tester.pump();
+      await tester.pump();
+
+      final before = await _captureBoundary(tester, env.boundaryKey);
+      expect(_bodyInkPixels(before, background: bg), greaterThan(500));
+
+      final resizesBefore = env.session.resizes.length;
+
+      // Resize enters awaitingSend hold during the 250ms app-bridge debounce.
+      env.sizeNotifier.value = const Size(620, 520);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(env.session.resizes.length, resizesBefore);
+      final duringDebounce = await _captureBoundary(tester, env.boundaryKey);
+      expect(_sharedCropMatchRatio(before, duringDebounce), greaterThan(0.99));
+
+      // Cross the 250ms debounce so TerminalSessionIoBridge._sendResize runs
+      // and calls resizeHold.notifyRemoteResizeSent().
+      await tester.pump(const Duration(milliseconds: 160));
+      expect(env.session.resizes.length, greaterThan(resizesBefore));
+
+      // Damage holds the pre-resize frame; a healthy repaint then releases
+      // after the 60ms settle gap (far before the 500ms awaitingSend cap,
+      // proving notifyRemoteResizeSent() transitioned the hold state).
+      env.session.emitStdout(_damageChunk);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 20));
+      final duringErase = await _captureBoundary(tester, env.boundaryKey);
+      expect(_sharedCropMatchRatio(before, duringErase), greaterThan(0.99));
+
+      env.session.emitStdout(_buildFullRepaint(30));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 30));
+      final beforeSettle = await _captureBoundary(tester, env.boundaryKey);
+      expect(_sharedCropMatchRatio(before, beforeSettle), greaterThan(0.99));
+
+      await tester.pump(const Duration(milliseconds: 40));
+      final afterRepaint = await _captureBoundary(tester, env.boundaryKey);
+      expect(_bodyInkPixels(afterRepaint, background: bg), greaterThan(500));
+      expect(
+        _sharedCropMatchRatio(before, afterRepaint),
+        lessThan(0.95),
+        reason: 'released frame must paint the repainted live buffer',
+      );
+    },
+  );
 
   testWidgets(
     'user input via app bridge (readOnly TerminalView) releases hold immediately, while DA query reply does not',

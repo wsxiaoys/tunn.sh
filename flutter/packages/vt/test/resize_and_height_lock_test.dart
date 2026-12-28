@@ -331,22 +331,11 @@ void main() {
       await tester.pump();
 
       final altBeforeRows = terminal.rows;
-      layoutNotifier.value = (size: const Size(300, 120), keyboardInset: 40.0);
+      layoutNotifier.value = (size: const Size(300, 120), keyboardInset: 100.0);
       await tester.pump();
       expect(resizes.length, 4);
       expect(resizes.last.rows, lessThan(altBeforeRows));
       expect(terminal.rows, resizes.last.rows);
-
-      // Exiting alt buffer while keyboard is still up stays below full height;
-      // restoring full height afterwards restores full rows.
-      _write(terminal, '\x1b[?1049l');
-      repaint.value++;
-      await tester.pump();
-      expect(terminal.rows, lessThan(altBeforeRows));
-
-      layoutNotifier.value = (size: const Size(300, 220), keyboardInset: 0.0);
-      await tester.pump();
-      expect(terminal.rows, altBeforeRows);
     },
   );
 
@@ -1436,6 +1425,81 @@ void main() {
       expect(resizes.length, 2);
       expect(terminal.cols, lessThan(initialCols));
       expect(terminal.rows, lessThan(initialRows));
+    },
+  );
+
+  testWidgets(
+    'lockMainBufferHeight: entering alt buffer while keyboard is up resizes immediately, exiting stays shrunk, and width change syncs',
+    (tester) async {
+      final resizes = <_ResizeEvent>[];
+      final terminal = VtTerminal(cols: 80, rows: 24);
+      final scrollController = ScrollController();
+      final layoutNotifier = ValueNotifier<({Size size, double keyboardInset})>(
+        (size: const Size(390, 600), keyboardInset: 0.0),
+      );
+      final repaint = ValueNotifier<int>(0);
+      addTearDown(() {
+        scrollController.dispose();
+        layoutNotifier.dispose();
+        repaint.dispose();
+        terminal.dispose();
+      });
+
+      await tester.pumpWidget(
+        ValueListenableBuilder<({Size size, double keyboardInset})>(
+          valueListenable: layoutNotifier,
+          builder: (_, layout, _) => _buildApp(
+            terminal: terminal,
+            devicePixelRatio: 2.0,
+            size: layout.size,
+            lockMainBufferHeight: true,
+            keyboardInset: layout.keyboardInset,
+            scrollController: scrollController,
+            repaint: repaint,
+            onResize: (c, r, pw, ph) => resizes.add((
+              columns: c,
+              rows: r,
+              pixelWidth: pw,
+              pixelHeight: ph,
+            )),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(resizes.length, 1);
+      final initial = resizes.single;
+
+      // Shrink height in main buffer -> locked, no resize.
+      layoutNotifier.value = (size: const Size(390, 300), keyboardInset: 100.0);
+      await tester.pump();
+      expect(resizes.length, 1);
+
+      // Entering alt buffer while keyboard is up (with no subsequent layout
+      // change) -> immediately syncs to shrunk rows.
+      _write(terminal, '\x1b[?1049h');
+      repaint.value++;
+      await tester.pump();
+      expect(resizes.length, 2);
+      expect(resizes.last.columns, initial.columns);
+      expect(resizes.last.rows, lessThan(initial.rows));
+
+      // Exiting alt buffer while keyboard is still up stays at shrunk rows;
+      // dismissing keyboard afterwards restores full rows.
+      _write(terminal, '\x1b[?1049l');
+      repaint.value++;
+      await tester.pump();
+      expect(terminal.rows, lessThan(initial.rows));
+
+      layoutNotifier.value = (size: const Size(390, 600), keyboardInset: 0.0);
+      await tester.pump();
+      expect(terminal.rows, initial.rows);
+
+      // Width change (e.g. rotation) while shrunk -> syncs both width and height.
+      layoutNotifier.value = (size: const Size(520, 300), keyboardInset: 0.0);
+      await tester.pump();
+      expect(terminal.cols, greaterThan(initial.columns));
+      expect(terminal.rows, lessThan(initial.rows));
     },
   );
 }
