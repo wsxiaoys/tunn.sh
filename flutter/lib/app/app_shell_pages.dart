@@ -139,7 +139,15 @@ extension _AppShellPages on _AppShellState {
     final isOverlay =
         layoutClass == ShellLayoutClass.tabletOverlay && hasVisibleTerminal;
     final inlineSidebar = isOverlay ? false : _sidebarVisible;
-    final showWorkspaceNavCluster = !inlineSidebar;
+    // A 56dp slim rail (node switching, Inbox, search and appearance one tap
+    // away) instead of an empty edge: on a docked iPad while the sidebar is
+    // collapsed, and in portrait overlay whenever a terminal is visible. The
+    // overlay sidebar slides over the rail, which stays put behind it so
+    // opening it never shifts the terminal.
+    final showRail =
+        isOverlay ||
+        (layoutClass == ShellLayoutClass.tabletDocked && !inlineSidebar);
+    final showWorkspaceNavCluster = !inlineSidebar && !showRail;
     final hasBlockedAgent = roomHasBlockedAgent(controller.room);
     final overlayWidth = math.min(
       _AppShellState._tabletOverlaySidebarMaxWidth,
@@ -223,24 +231,64 @@ extension _AppShellPages on _AppShellState {
               _closeOverlaySidebar();
               unawaited(_openWebHub());
             },
-            onOpenNodeWeb: (node) {
-              _closeOverlaySidebar();
-              unawaited(_openNodeWeb(node));
-            },
             clock: widget.deps.clock,
           );
         },
       );
     }
 
+    Widget buildRail() {
+      return ListenableBuilder(
+        listenable: Listenable.merge([
+          controller,
+          widget.workspaceController,
+          _browserWorkspace.tabState,
+        ]),
+        builder: (context, _) => WideSidebarRail(
+          controller: controller,
+          palette: palette,
+          brightness: brightness,
+          inboxCount: inboxCount,
+          hasBlockedAgent: hasBlockedAgent,
+          activeSession: widget.workspaceController.activeSession,
+          onToggleSidebar: _toggleSidebarForLayout,
+          onOpenInbox: () {
+            _closeOverlaySidebar();
+            unawaited(_openInboxDrawer(controller));
+          },
+          onOpenQuickSwitch: () {
+            _closeOverlaySidebar();
+            unawaited(_openQuickSwitcher());
+          },
+          onOpenAppearance: () {
+            _closeOverlaySidebar();
+            unawaited(_openAppearance());
+          },
+          onOpenTerminal: (node, tabId) {
+            _closeOverlaySidebar();
+            unawaited(_openTerminal(node, initialTabId: tabId));
+          },
+          onToggleTheme: () => unawaited(
+            widget.themeController.setThemeMode(
+              brightness == Brightness.dark ? ThemeMode.light : ThemeMode.dark,
+            ),
+          ),
+        ),
+      );
+    }
+
     final Widget content;
     if (hasVisibleTerminal) {
+      final activeOnlineNode = _onlineNodeOf(controller, active);
       content = _buildTerminalPage(
         key: _embeddedTerminalKey,
         embedded: true,
         onCloseEmbedded: _closeEmbeddedTerminal,
         embeddedWorkspaceNav: showWorkspaceNavCluster ? workspaceNav : null,
         onRevealTabInSidebar: _revealActiveTabInSidebar,
+        onOpenNodeWeb: activeOnlineNode == null
+            ? null
+            : () => unawaited(_openNodeWeb(activeOnlineNode)),
       );
     } else {
       content = WideEmptyWorkspace(
@@ -268,6 +316,12 @@ extension _AppShellPages on _AppShellState {
                   key: const ValueKey('wide-sidebar-pane'),
                   width: _sidebarWidth,
                   child: buildSidebar(),
+                )
+              else if (showRail)
+                SizedBox(
+                  key: const ValueKey('wide-sidebar-rail-pane'),
+                  width: WideSidebarRail.width,
+                  child: buildRail(),
                 ),
               Expanded(
                 key: const ValueKey('shell-workspace-content'),
@@ -310,6 +364,21 @@ extension _AppShellPages on _AppShellState {
         ],
       ),
     );
+  }
+
+  /// The online room node hosting [session], or null when the node is offline,
+  /// sleeping or no longer in the room. The shell rebuilds on room changes, so
+  /// the header's web action follows the node's live status.
+  RoomNode? _onlineNodeOf(
+    RoomController controller,
+    TerminalSessionController session,
+  ) {
+    for (final node in controller.room?.nodes ?? const <RoomNode>[]) {
+      if (node.online && controller.hostFor(node).id == session.host.id) {
+        return node;
+      }
+    }
+    return null;
   }
 
   void _openFeedback() {

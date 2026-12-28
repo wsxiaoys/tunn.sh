@@ -1,17 +1,20 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/app/shell_bottom_nav_bar.dart';
 import 'package:tunn_app/app/wide_workspace_sidebar.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/presentation/adaptive_modal_sheet.dart';
 import 'package:tunn_app/core/presentation/shell_layout_class.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
+import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart';
 import 'package:tunn_app/features/push/data/kv_live_activity_preferences.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
@@ -21,11 +24,13 @@ import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:vt/vt.dart';
 
 import '../support/core_doubles.dart';
 import '../support/push_doubles.dart';
+import '../support/room_doubles.dart';
 import '../support/terminal_doubles.dart';
 import 'app_shell_test_support.dart';
 
@@ -79,6 +84,7 @@ void main() {
 
   Future<ThemeController> ipadThemeController({
     bool showKeyboardBar = true,
+    bool autoResize = false,
   }) async {
     final controller = ThemeController(
       InMemoryThemePreferences(
@@ -86,6 +92,7 @@ void main() {
           themeMode: ThemeMode.system,
           palette: AppPalette.tunn,
           terminalInputLineMode: true,
+          terminalAutoResize: autoResize,
           terminalShowKeyboardBar: showKeyboardBar,
         ),
       ),
@@ -200,9 +207,14 @@ void main() {
       final session = ws.workspace.activeSession!;
       final ptyCols = session.terminal.cols;
       final ptyRows = session.terminal.rows;
+      // The slim rail takes the leading 56dp; the terminal gets the rest.
+      expect(
+        find.byKey(const ValueKey('wide-sidebar-rail-pane')),
+        findsOneWidget,
+      );
       expect(
         tester.getSize(find.byType(TerminalPage)).width,
-        ipadPortrait.width,
+        ipadPortrait.width - WideSidebarRail.width,
       );
 
       // Opening the overlay does not resize the terminal or PTY.
@@ -212,8 +224,8 @@ void main() {
         find.byKey(const ValueKey('tablet-sidebar-overlay')),
         findsOneWidget,
       );
-      // The overlay toggle has its own key so the terminal header's nav
-      // cluster does not expose a duplicate `wide-sidebar-toggle` key.
+      // The overlay toggle has its own key so the rail behind it does not
+      // expose a duplicate `wide-sidebar-toggle` key.
       expect(find.byKey(const ValueKey('wide-sidebar-toggle')), findsOneWidget);
       expect(
         find.byKey(const ValueKey('wide-sidebar-overlay-toggle')),
@@ -222,11 +234,17 @@ void main() {
       expect(tester.state(find.byType(TerminalPage)), same(terminalState));
       expect(
         tester.getSize(find.byType(TerminalPage)).width,
-        ipadPortrait.width,
+        ipadPortrait.width - WideSidebarRail.width,
       );
       expect(session.terminal.cols, ptyCols);
       expect(session.terminal.rows, ptyRows);
-      expect(session.autoResize, isTrue);
+      // iPad exposes the same Fit Width toggle as phones instead of forcing
+      // auto-resize on, so the default preference stays OFF.
+      expect(session.autoResize, isFalse);
+      expect(
+        find.byKey(const Key('terminal_header_resize_toggle')),
+        findsOneWidget,
+      );
 
       // Leaf rows in touch mode are >= 44dp and selecting one closes the overlay.
       final leafFinder = find.byKey(
@@ -288,10 +306,9 @@ void main() {
       addTearDown(roomController.dispose);
       final ws = makeWorkspace();
       addTearDown(ws.workspace.dispose);
-      final themeController = await ipadThemeController();
+      final themeController = await ipadThemeController(autoResize: true);
 
-      // Mirror TunnApp's initial preference sync: it seeds a false default
-      // before any terminal exists, then TerminalPage forces Fit Width on.
+      // Mirror TunnApp's initial preference sync before any terminal exists.
       ws.workspace.setAutoResize(false);
 
       await mountAppShell(
@@ -310,8 +327,8 @@ void main() {
       expect(session.autoResize, isTrue);
       expect(ws.auxSession.releaseSizeCount, 0);
 
-      // A late theme notification must not flip an embedded iPad terminal out
-      // of Fit Width (and release hc size ownership).
+      // A late theme notification must keep the explicit Fit Width preference
+      // and not release hc size ownership.
       await themeController.setThemeMode(ThemeMode.dark);
       await settleAppShell(tester, frames: 10);
       expect(session.autoResize, isTrue);
@@ -340,7 +357,7 @@ void main() {
   );
 
   testWidgets(
-    'iPad keyboard bar: hides the herdr [N] selector but keeps Tab, exposes Input line Upload menu, and the Header keyboard icon toggles the bar temporarily',
+    'iPad keyboard bar is always visible: hides the herdr [N] selector but keeps Tab, has no header toggle, and keeps the Input line upload menu off the iPad',
     (tester) async {
       useIosPlatform();
       tester.view.physicalSize = ipadPortrait;
@@ -368,55 +385,21 @@ void main() {
       // Tab key stays available for shell completion / TUI focus.
       expect(find.byKey(const Key('terminalTabCountButton')), findsNothing);
       expect(find.byKey(keyboardBarTabKey), findsOneWidget);
-
-      // Upload lives in the Input line trailing actions with photo/file menu.
-      await tester.tap(
+      // No header keyboard-bar toggle and no Input line upload menu on iPad.
+      expect(
+        find.byKey(const Key('terminal_header_keyboard_bar_toggle')),
+        findsNothing,
+      );
+      expect(
         find.byKey(const ValueKey('terminal_compose_upload_button')),
+        findsNothing,
       );
-      await settleAppShell(tester, frames: 10);
-      expect(
-        find.byKey(const ValueKey('terminal_compose_upload_photo')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey('terminal_compose_upload_file')),
-        findsOneWidget,
-      );
-      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-      await settleAppShell(tester, frames: 10);
-
-      // Header keyboard icon temporarily hides/shows the bar without changing
-      // the persisted Appearance preference.
-      final toggle = find.byKey(
-        const Key('terminal_header_keyboard_bar_toggle'),
-      );
-      expect(toggle, findsOneWidget);
-      await tester.tap(toggle);
-      await settleAppShell(tester, frames: 10);
-      expect(find.byType(TerminalKeyboardBar), findsNothing);
-      expect(themeController.terminalShowKeyboardBar, isTrue);
-
-      // Upload remains reachable from Input line with the bar hidden.
-      await tester.tap(
-        find.byKey(const ValueKey('terminal_compose_upload_button')),
-      );
-      await settleAppShell(tester, frames: 10);
-      expect(
-        find.byKey(const ValueKey('terminal_compose_upload_file')),
-        findsOneWidget,
-      );
-      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-      await settleAppShell(tester, frames: 10);
-
-      await tester.tap(toggle);
-      await settleAppShell(tester, frames: 10);
-      expect(find.byType(TerminalKeyboardBar), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );
 
   testWidgets(
-    'iPad blocked keypad surfaces with the keyboard-bar preference OFF, hides per prompt, and returns for the next blocked tab',
+    'iPad blocked keypad surfaces beside the always-visible keyboard bar for every blocked tab',
     (tester) async {
       useIosPlatform();
       tester.view.physicalSize = ipadLandscape;
@@ -471,21 +454,15 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('wide-node-row-mac-studio')));
       await settleAppShell(tester, frames: 20);
 
-      // Normal tab with the preference OFF has no keyboard bar. Toggling the
-      // header icon ON then OFF normalizes back to the default (no override).
-      expect(find.byType(TerminalKeyboardBar), findsNothing);
-      final headerToggle = find.byKey(
-        const Key('terminal_header_keyboard_bar_toggle'),
-      );
-      expect(headerToggle, findsOneWidget);
-      await tester.tap(headerToggle);
-      await settleAppShell(tester, frames: 10);
+      // The keyboard bar stays visible regardless of the stored preference;
+      // the blocked keypad only appears while a blocked tab is active.
       expect(find.byType(TerminalKeyboardBar), findsOneWidget);
-      await tester.tap(headerToggle);
-      await settleAppShell(tester, frames: 10);
-      expect(find.byType(TerminalKeyboardBar), findsNothing);
+      expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+      expect(
+        find.byKey(const Key('terminal_header_keyboard_bar_toggle')),
+        findsNothing,
+      );
 
-      // Switching to a blocked tab still surfaces the blocked keypad.
       await tester.tap(
         find.byKey(const ValueKey('wide-agent-row-mac-studio-t-2')),
       );
@@ -493,13 +470,6 @@ void main() {
       expect(workspace.activeSession?.effectiveActiveTabId, 't-2');
       expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
 
-      // The header icon hides the blocked keypad for this prompt only.
-      await tester.tap(headerToggle);
-      await settleAppShell(tester, frames: 10);
-      expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
-      expect(find.byType(TerminalKeyboardBar), findsNothing);
-
-      // Another blocked tab (new scope) surfaces its own blocked keypad.
       await tester.tap(
         find.byKey(const ValueKey('wide-agent-row-mac-studio-t-3')),
       );
@@ -507,17 +477,12 @@ void main() {
       expect(workspace.activeSession?.effectiveActiveTabId, 't-3');
       expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
 
-      // Unblocking and returning to an earlier blocked tab also restores it.
       await tester.tap(
         find.byKey(const ValueKey('wide-tab-row-mac-studio-t-1')),
       );
       await settleAppShell(tester, frames: 20);
-      expect(find.byType(TerminalKeyboardBar), findsNothing);
-      await tester.tap(
-        find.byKey(const ValueKey('wide-agent-row-mac-studio-t-2')),
-      );
-      await settleAppShell(tester, frames: 20);
-      expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+      expect(find.byType(TerminalKeyboardBar), findsOneWidget);
+      expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
       expect(tester.takeException(), isNull);
     },
   );
@@ -638,10 +603,14 @@ void main() {
         findsNothing,
       );
 
-      // Open terminal, then Inbox from the header nav cluster: right drawer.
+      // Open terminal, then Inbox from the slim rail: right drawer.
       await tester.tap(find.byKey(const ValueKey('wide-node-row-mac-studio')));
       await settleAppShell(tester, frames: 15);
-      await tester.tap(find.byKey(const ValueKey('workspace-inbox-button')));
+      expect(
+        find.byKey(const ValueKey('workspace-inbox-button')),
+        findsNothing,
+      );
+      await tester.tap(find.byKey(const ValueKey('wide-rail-inbox')));
       await settleAppShell(tester, frames: 25);
       final drawerFinder = find.byKey(const ValueKey('wide-inbox-drawer'));
       expect(drawerFinder, findsOneWidget);
@@ -802,14 +771,13 @@ void main() {
       expect(find.byType(TerminalPage), findsOneWidget);
       expect(find.byType(WideWorkspaceSidebar), findsNothing);
       expect(ws.workspace.activeSession, same(session));
-      // Compact phone-style Input line keeps its original interaction: no
-      // upload menu. The embedded iPad Input line gets it back on grow.
+      // Neither the compact Input line nor the embedded iPad one carries the
+      // upload menu.
       expect(
         find.byKey(const ValueKey('terminal_compose_upload_button')),
         findsNothing,
       );
-      // Leaving the embedded workspace hands Fit Width back to the compact
-      // theme preference instead of leaving it forced on.
+      // Fit Width follows the theme preference (OFF by default) on both.
       expect(ws.workspace.activeSession!.autoResize, isFalse);
 
       // Grow back to tablet landscape: route is removed and terminal is embedded again.
@@ -820,14 +788,14 @@ void main() {
       expect(find.byType(WideWorkspaceSidebar), findsOneWidget);
       expect(
         find.byKey(const ValueKey('terminal_compose_upload_button')),
-        findsOneWidget,
+        findsNothing,
       );
       expect(
         ModalRoute.of(tester.element(find.byType(TerminalPage)))?.isFirst,
         isTrue,
       );
       expect(ws.workspace.activeSession, same(session));
-      expect(ws.workspace.activeSession!.autoResize, isTrue);
+      expect(ws.workspace.activeSession!.autoResize, isFalse);
     },
   );
 
@@ -1120,6 +1088,658 @@ void main() {
 
       expect(find.byKey(const ValueKey('wide-inbox-drawer')), findsNothing);
       expect(find.byType(TerminalPage), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'iPad header attention pill jumps to the next blocked tab; the header has no search or close-pane action and the sidebar search opens the Quick Switcher',
+    (tester) async {
+      useIosPlatform();
+      tester.view.physicalSize = ipadLandscape;
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final roomController = await readyRoomController(info: sampleRoom);
+      addTearDown(roomController.dispose);
+      final aux = ControllableAuxSession(
+        state: const TermState(
+          muxer: 'herdr',
+          cwd: '/home/dev/app',
+          tabs: [
+            TerminalTab(id: 't-1', title: 'shell', active: true),
+            TerminalTab(
+              id: 't-2',
+              title: 'approve-deploy',
+              app: 'codex',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+                msg: 'Run terraform apply?',
+              ),
+            ),
+          ],
+        ),
+      );
+      final workspace = TerminalWorkspaceController(
+        FakeTerminalRepository.immediate(aux),
+      );
+      addTearDown(workspace.dispose);
+      final themeController = await ipadThemeController();
+
+      await mountAppShell(
+        tester,
+        roomController: roomController,
+        terminalRepository: FakeTerminalRepository.immediate(aux),
+        workspaceController: workspace,
+        themeController: themeController,
+      );
+      await tester.tap(find.byKey(const ValueKey('wide-node-row-mac-studio')));
+      await settleAppShell(tester, frames: 20);
+
+      final attention = find.byKey(const Key('terminal_header_attention'));
+      expect(attention, findsOneWidget);
+      expect(
+        find.descendant(of: attention, matching: find.text('1 attention')),
+        findsOneWidget,
+      );
+      await tester.tap(attention);
+      await settleAppShell(tester, frames: 20);
+      expect(workspace.activeSession?.effectiveActiveTabId, 't-2');
+
+      expect(
+        find.byKey(const Key('terminal_header_quick_switch')),
+        findsNothing,
+      );
+      expect(find.byKey(const Key('terminal_header_close_pane')), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byType(TerminalHeader),
+          matching: find.byIcon(Icons.search_rounded),
+        ),
+        findsNothing,
+      );
+      final search = find.byKey(const ValueKey('wide-sidebar-quick-switch'));
+      expect(search, findsOneWidget);
+      await tester.tap(search);
+      await settleAppShell(tester, frames: 20);
+      expect(
+        find.byKey(const ValueKey('wide-quick-switcher-dialog')),
+        findsOneWidget,
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await settleAppShell(tester, frames: 10);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'iPad portrait header keeps two rows without overflow at 600, 744 and 834 beside the rail: the `node / tab` breadcrumb and the full route latency always show, 744 and 834 keep every action on the title row, and the 600 header folds Fit width, Input line and Files into an overflow menu',
+    (tester) async {
+      useIosPlatform();
+      tester.view.physicalSize = const Size(600, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final roomController = await readyRoomController(info: sampleRoom);
+      addTearDown(roomController.dispose);
+      final route = ValueNotifier<TunnelRoute?>(
+        const TunnelRoute(
+          kind: TunnelRouteKind.direct,
+          rtt: Duration(milliseconds: 8),
+          link: TunnelLink.up,
+        ),
+      );
+      addTearDown(route.dispose);
+      final aux = ControllableAuxSession(
+        route: route,
+        state: const TermState(
+          muxer: 'herdr',
+          cwd: '/home/dev/app',
+          tabs: [
+            TerminalTab(id: 't-1', title: 'shell', active: true),
+            TerminalTab(
+              id: 't-2',
+              title: 'approve-deploy',
+              app: 'codex',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+              ),
+            ),
+          ],
+        ),
+      );
+      final workspace = TerminalWorkspaceController(
+        FakeTerminalRepository.immediate(aux),
+      );
+      addTearDown(workspace.dispose);
+      final themeController = await ipadThemeController();
+
+      await mountAppShell(
+        tester,
+        roomController: roomController,
+        terminalRepository: FakeTerminalRepository.immediate(aux),
+        workspaceController: workspace,
+        themeController: themeController,
+      );
+      await tester.tap(find.byKey(const ValueKey('wide-node-row-mac-studio')));
+      await settleAppShell(tester, frames: 20);
+
+      expect(find.byType(TerminalPage), findsOneWidget);
+      final header = find.byType(TerminalHeader);
+      final attention = find.byKey(const Key('terminal_header_attention'));
+      final tabChip = find.byKey(const Key('terminal_header_tab_chip'));
+      final title = find.byKey(const Key('terminal_header_title'));
+      final overflow = find.byKey(const Key('terminal_header_overflow'));
+      final routeBadge = find.descendant(
+        of: header,
+        matching: find.byType(TunnelRouteChip),
+      );
+
+      for (final (size, label) in const [
+        (Size(600, 900), 'Direct · 8ms'),
+        (Size(744, 1133), 'Direct · 8ms'),
+        (Size(834, 1194), 'Direct · 8ms'),
+        (Size(600, 900), 'Peer relay · 24ms'),
+        (Size(834, 1194), 'Peer relay · 24ms'),
+      ]) {
+        route.value = label.startsWith('Direct')
+            ? const TunnelRoute(
+                kind: TunnelRouteKind.direct,
+                rtt: Duration(milliseconds: 8),
+                link: TunnelLink.up,
+              )
+            : const TunnelRoute(
+                kind: TunnelRouteKind.peerRelay,
+                rtt: Duration(milliseconds: 24),
+                link: TunnelLink.up,
+              );
+        tester.view.physicalSize = size;
+        await settleAppShell(tester, frames: 20);
+        final reason = '$size $label';
+        expect(tester.takeException(), isNull, reason: reason);
+        expect(
+          find.byKey(const ValueKey('wide-sidebar-rail-pane')),
+          findsOneWidget,
+          reason: reason,
+        );
+        expect(
+          tester.getSize(header).width,
+          size.width - WideSidebarRail.width,
+          reason: reason,
+        );
+        // Two rows: the 48dp title row and the 18dp meta row.
+        expect(tester.getSize(header).height, lessThanOrEqualTo(67.0));
+        // The breadcrumb and the full route label (with its latency) are
+        // never dropped to make room.
+        expect(tabChip, findsOneWidget, reason: reason);
+        expect(tester.widget<Text>(title).data, 'mac-studio');
+        // The tab chip names the tab without a count badge.
+        expect(
+          find.byKey(const Key('terminal_header_tab_chip_count')),
+          findsNothing,
+          reason: reason,
+        );
+        expect(
+          find.byKey(const Key('terminal_header_tab_chip_label')),
+          findsOneWidget,
+          reason: reason,
+        );
+        expect(
+          find.descendant(of: routeBadge, matching: find.text(label)),
+          findsOneWidget,
+          reason: reason,
+        );
+        expect(attention, findsOneWidget, reason: reason);
+        expect(tester.getSize(attention).width, greaterThanOrEqualTo(44.0));
+        expect(
+          find.byKey(const Key('terminal_header_node_web')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const Key('terminal_header_new_tab')),
+          findsOneWidget,
+        );
+        // Search and close pane are not header actions.
+        expect(
+          find.byKey(const Key('terminal_header_quick_switch')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const Key('terminal_header_close_pane')),
+          findsNothing,
+        );
+        // The route badge sits after the tab chip and before the actions.
+        expect(
+          tester.getRect(routeBadge).left,
+          greaterThanOrEqualTo(tester.getRect(tabChip).right),
+          reason: reason,
+        );
+        // The title cluster, attention pill and actions keep clear gaps, and
+        // the last action stays off the window edge.
+        expect(
+          tester.getRect(attention).left,
+          greaterThanOrEqualTo(tester.getRect(routeBadge).right + 12),
+          reason: reason,
+        );
+        expect(
+          tester.getRect(find.byKey(const Key('terminal_header_new_tab'))).left,
+          greaterThanOrEqualTo(tester.getRect(attention).right + 8),
+          reason: reason,
+        );
+        expect(
+          tester.getRect(header).right -
+              tester
+                  .getRect(find.byKey(const Key('terminal_header_node_web')))
+                  .right,
+          greaterThanOrEqualTo(8.0),
+          reason: reason,
+        );
+        if (size.width == 834) {
+          expect(
+            find.descendant(of: attention, matching: find.text('1 attention')),
+            findsOneWidget,
+          );
+        } else {
+          // Narrower portrait windows show the count-only attention pill.
+          expect(
+            find.descendant(of: attention, matching: find.text('1')),
+            findsOneWidget,
+          );
+        }
+        if (size.width != 600) {
+          // 744 and 834 portrait keep every action on the title row.
+          expect(overflow, findsNothing, reason: reason);
+          expect(
+            find.byKey(const Key('terminal_header_resize_toggle')),
+            findsOneWidget,
+          );
+          expect(find.byTooltip('Files'), findsOneWidget);
+        } else {
+          // 600 portrait folds the secondary actions into the overflow menu.
+          expect(overflow, findsOneWidget, reason: reason);
+          expect(tester.getSize(overflow), const Size(44, 44));
+          expect(
+            find.byKey(const Key('terminal_header_resize_toggle')),
+            findsNothing,
+          );
+          expect(find.byTooltip('Files'), findsNothing);
+        }
+      }
+
+      // The 600 overflow menu exposes Fit width (with its state), Input line
+      // and Files; picking Fit width toggles the preference.
+      route.value = const TunnelRoute(
+        kind: TunnelRouteKind.direct,
+        rtt: Duration(milliseconds: 8),
+        link: TunnelLink.up,
+      );
+      tester.view.physicalSize = const Size(600, 900);
+      await settleAppShell(tester, frames: 20);
+      final session = workspace.activeSession!;
+      expect(session.autoResize, isFalse);
+      await tester.tap(overflow);
+      await settleAppShell(tester, frames: 20);
+      expect(find.text('Fit width: OFF (pan)'), findsOneWidget);
+      expect(find.text('Hide input line'), findsOneWidget);
+      expect(find.text('Files'), findsOneWidget);
+      await tester.tap(
+        find.byKey(const Key('terminal_header_overflow_fit_width')),
+      );
+      await settleAppShell(tester, frames: 20);
+      expect(session.autoResize, isTrue);
+      expect(tester.takeException(), isNull);
+
+      // Docked landscape, sidebar expanded or collapsed to the rail, keeps
+      // every action visible beside the breadcrumb and the route latency.
+      tester.view.physicalSize = ipadLandscape;
+      await settleAppShell(tester, frames: 20);
+      expect(tester.takeException(), isNull);
+      expect(find.byType(WideWorkspaceSidebar), findsOneWidget);
+      expect(tabChip, findsOneWidget);
+      expect(overflow, findsNothing);
+      expect(
+        find.descendant(of: routeBadge, matching: find.text('Direct · 8ms')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('wide-sidebar-toggle')));
+      await settleAppShell(tester, frames: 20);
+      expect(tester.takeException(), isNull);
+      expect(
+        find.byKey(const ValueKey('wide-sidebar-rail-pane')),
+        findsOneWidget,
+      );
+      expect(tabChip, findsOneWidget);
+      expect(overflow, findsNothing);
+      expect(
+        find.descendant(of: routeBadge, matching: find.text('Direct · 8ms')),
+        findsOneWidget,
+      );
+    },
+  );
+  testWidgets(
+    'collapsed docked iPad sidebar becomes a 56dp rail with a trailing hairline, node tiles, attention badge, inbox, quick switch, appearance and theme toggle',
+    (tester) async {
+      useIosPlatform();
+      tester.view.physicalSize = ipadLandscape;
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final roomController = await readyRoomController(info: sampleRoom);
+      addTearDown(roomController.dispose);
+      final ws = makeWorkspace();
+      addTearDown(ws.workspace.dispose);
+      final themeController = await ipadThemeController();
+
+      await mountAppShell(
+        tester,
+        roomController: roomController,
+        terminalRepository: FakeTerminalRepository.immediate(ws.auxSession),
+        workspaceController: ws.workspace,
+        themeController: themeController,
+      );
+      await tester.tap(find.byKey(const ValueKey('wide-sidebar-toggle')));
+      await settleAppShell(tester, frames: 12);
+
+      final rail = find.byKey(const ValueKey('wide-sidebar-rail-pane'));
+      expect(rail, findsOneWidget);
+      expect(tester.getSize(rail).width, 56.0);
+      expect(find.byType(WideWorkspaceSidebar), findsNothing);
+      // A 1px trailing hairline separates the rail from the terminal.
+      final railDivider = tester.widget<Container>(
+        find.byKey(const ValueKey('wide-rail-divider')),
+      );
+      final railBorder =
+          (railDivider.decoration! as BoxDecoration).border! as Border;
+      expect(railBorder.right.width, 1.0);
+      expect(
+        railBorder.right.color,
+        AppPalette.tunn.hairlineFor(Brightness.light),
+      );
+      // Node tiles show two-letter initials, status, and attention count.
+      expect(
+        find.byKey(const ValueKey('wide-rail-node-mac-studio')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('wide-rail-node-linux-box')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: rail, matching: find.text('MA')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('wide-rail-node-attention-mac-studio')),
+        findsOneWidget,
+      );
+
+      // Tapping a node tile opens its terminal.
+      await tester.tap(find.byKey(const ValueKey('wide-rail-node-linux-box')));
+      await settleAppShell(tester, frames: 20);
+      expect(ws.workspace.activeSession?.host.name, 'linux-box');
+      expect(find.byType(TerminalPage), findsOneWidget);
+
+      // Rail inbox opens the right drawer.
+      await tester.tap(find.byKey(const ValueKey('wide-rail-inbox')));
+      await settleAppShell(tester, frames: 20);
+      expect(find.byKey(const ValueKey('wide-inbox-drawer')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('wide-inbox-drawer-close')));
+      await settleAppShell(tester, frames: 20);
+
+      // Rail search opens the Quick Switcher.
+      await tester.tap(find.byKey(const ValueKey('wide-rail-quick-switch')));
+      await settleAppShell(tester, frames: 20);
+      expect(
+        find.byKey(const ValueKey('wide-quick-switcher-dialog')),
+        findsOneWidget,
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await settleAppShell(tester, frames: 10);
+
+      // Rail appearance opens the wide Appearance dialog.
+      await tester.tap(find.byKey(const ValueKey('wide-rail-appearance')));
+      await settleAppShell(tester, frames: 20);
+      expect(
+        find.byKey(const ValueKey('appearance-wide-dialog')),
+        findsOneWidget,
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await settleAppShell(tester, frames: 10);
+
+      // The quick theme toggle writes the opposite ThemeMode.
+      await tester.tap(find.byKey(const ValueKey('wide-rail-theme-toggle')));
+      await settleAppShell(tester, frames: 10);
+      expect(themeController.themeMode, ThemeMode.dark);
+
+      // Tapping the rail toggle expands the full sidebar again.
+      await tester.tap(
+        find.descendant(
+          of: rail,
+          matching: find.byKey(const ValueKey('wide-sidebar-toggle')),
+        ),
+      );
+      await settleAppShell(tester, frames: 12);
+      expect(find.byType(WideWorkspaceSidebar), findsOneWidget);
+      expect(rail, findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'iPad terminal header carries the active node web action (not the sidebar node rows), opens its port chooser, and drops it when the node goes offline',
+    (tester) async {
+      useIosPlatform();
+      tester.view.physicalSize = ipadLandscape;
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final client = FakeRoomClient(info: sampleRoom);
+      final roomController = await readyRoomController(client: client);
+      addTearDown(roomController.dispose);
+      final ws = makeWorkspace();
+      addTearDown(ws.workspace.dispose);
+      final themeController = await ipadThemeController();
+
+      await mountAppShell(
+        tester,
+        roomController: roomController,
+        terminalRepository: FakeTerminalRepository.immediate(ws.auxSession),
+        workspaceController: ws.workspace,
+        themeController: themeController,
+      );
+      await tester.tap(find.byKey(const ValueKey('wide-node-row-mac-studio')));
+      await settleAppShell(tester, frames: 20);
+
+      // Sidebar node rows carry no web action.
+      for (final name in const ['mac-studio', 'linux-box']) {
+        expect(find.byKey(ValueKey('wide-node-web-$name')), findsNothing);
+        expect(
+          find.descendant(
+            of: find.byKey(ValueKey('wide-node-row-$name')),
+            matching: find.byIcon(Icons.public_rounded),
+          ),
+          findsNothing,
+        );
+      }
+
+      final web = find.byKey(const Key('terminal_header_node_web'));
+      expect(
+        find.descendant(of: find.byType(TerminalHeader), matching: web),
+        findsOneWidget,
+      );
+      expect(
+        tester
+            .widget<IconButton>(
+              find.descendant(of: web, matching: find.byType(IconButton)),
+            )
+            .tooltip,
+        'Open web service on mac-studio',
+      );
+
+      // The header action runs the real node web flow: the port chooser.
+      await tester.tap(web);
+      await settleAppShell(tester, frames: 20);
+      expect(find.byType(BrowserPortSheet), findsOneWidget);
+      expect(
+        tester
+            .widget<BrowserPortSheet>(find.byType(BrowserPortSheet))
+            .node
+            .name,
+        'mac-studio',
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await settleAppShell(tester, frames: 20);
+      expect(find.byType(BrowserPortSheet), findsNothing);
+
+      // The slim rail (docked collapsed) keeps the header web action.
+      await tester.tap(find.byKey(const ValueKey('wide-sidebar-toggle')));
+      await settleAppShell(tester, frames: 12);
+      expect(
+        find.byKey(const ValueKey('wide-sidebar-rail-pane')),
+        findsOneWidget,
+      );
+      expect(web, findsOneWidget);
+
+      // The active node going offline removes the header web action.
+      client.info = const RoomInfo(
+        room: 'dev-room',
+        self: 'jue',
+        nodes: [
+          RoomNode(
+            name: 'mac-studio',
+            status: NodeStatus.offline,
+            platform: 'darwin/arm64',
+          ),
+          RoomNode(
+            name: 'linux-box',
+            status: NodeStatus.online,
+            platform: 'linux/amd64',
+          ),
+        ],
+      );
+      await roomController.refresh();
+      await settleAppShell(tester, frames: 20);
+      expect(find.byType(TerminalPage), findsOneWidget);
+      expect(web, findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'iPad portrait overlay keeps a stable slim rail: its toggle opens the overlay over it, its node tiles switch nodes, and Inbox, Quick Switch, Appearance and the theme toggle work',
+    (tester) async {
+      useIosPlatform();
+      tester.view.physicalSize = ipadPortrait;
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final roomController = await readyRoomController(info: sampleRoom);
+      addTearDown(roomController.dispose);
+      final ws = makeWorkspace();
+      addTearDown(ws.workspace.dispose);
+      final themeController = await ipadThemeController();
+
+      await mountAppShell(
+        tester,
+        roomController: roomController,
+        terminalRepository: FakeTerminalRepository.immediate(ws.auxSession),
+        workspaceController: ws.workspace,
+        themeController: themeController,
+      );
+      // No terminal yet: the portrait sidebar is inline and there is no rail.
+      final rail = find.byKey(const ValueKey('wide-sidebar-rail-pane'));
+      expect(rail, findsNothing);
+      await tester.tap(find.byKey(const ValueKey('wide-node-row-mac-studio')));
+      await settleAppShell(tester, frames: 20);
+
+      expect(
+        find.byKey(const ValueKey('shell-layout-tabletOverlay')),
+        findsOneWidget,
+      );
+      expect(rail, findsOneWidget);
+      expect(tester.getSize(rail).width, WideSidebarRail.width);
+      // The rail supplies the sidebar toggle and Inbox: no header nav cluster.
+      expect(
+        find.byKey(const ValueKey('workspace-inbox-button')),
+        findsNothing,
+      );
+      expect(
+        find.descendant(
+          of: find.byType(TerminalHeader),
+          matching: find.byKey(const ValueKey('wide-sidebar-toggle')),
+        ),
+        findsNothing,
+      );
+      expect(find.byKey(const Key('terminal_header_node_web')), findsOneWidget);
+      expect(
+        tester
+            .renderObject<RenderParagraph>(
+              find.byKey(const Key('terminal_header_title')),
+            )
+            .didExceedMaxLines,
+        isFalse,
+      );
+
+      // The rail toggle opens the overlay over the rail without moving it or
+      // the terminal; the scrim closes it again.
+      final railRect = tester.getRect(rail);
+      final terminalRect = tester.getRect(find.byType(TerminalPage));
+      await tester.tap(
+        find.descendant(
+          of: rail,
+          matching: find.byKey(const ValueKey('wide-sidebar-toggle')),
+        ),
+      );
+      await settleAppShell(tester, frames: 15);
+      final overlay = find.byKey(const ValueKey('tablet-sidebar-overlay'));
+      expect(overlay, findsOneWidget);
+      expect(tester.getRect(rail), railRect);
+      expect(tester.getRect(find.byType(TerminalPage)), terminalRect);
+      expect(tester.getRect(overlay).left, 0);
+      await tester.tap(find.byKey(const ValueKey('tablet-sidebar-scrim')));
+      await settleAppShell(tester, frames: 15);
+      expect(overlay, findsNothing);
+
+      // Rail node tiles switch the active node.
+      await tester.tap(find.byKey(const ValueKey('wide-rail-node-linux-box')));
+      await settleAppShell(tester, frames: 20);
+      expect(ws.workspace.activeSession?.host.name, 'linux-box');
+      expect(rail, findsOneWidget);
+      expect(overlay, findsNothing);
+
+      // Rail Inbox opens the right drawer.
+      await tester.tap(find.byKey(const ValueKey('wide-rail-inbox')));
+      await settleAppShell(tester, frames: 20);
+      expect(find.byKey(const ValueKey('wide-inbox-drawer')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('wide-inbox-drawer-close')));
+      await settleAppShell(tester, frames: 20);
+
+      // Rail search opens the Quick Switcher.
+      await tester.tap(find.byKey(const ValueKey('wide-rail-quick-switch')));
+      await settleAppShell(tester, frames: 20);
+      expect(
+        find.byKey(const ValueKey('wide-quick-switcher-dialog')),
+        findsOneWidget,
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await settleAppShell(tester, frames: 10);
+
+      // Rail appearance opens the wide Appearance dialog.
+      await tester.tap(find.byKey(const ValueKey('wide-rail-appearance')));
+      await settleAppShell(tester, frames: 20);
+      expect(
+        find.byKey(const ValueKey('appearance-wide-dialog')),
+        findsOneWidget,
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await settleAppShell(tester, frames: 10);
+
+      // The quick theme toggle writes the opposite ThemeMode.
+      await tester.tap(find.byKey(const ValueKey('wide-rail-theme-toggle')));
+      await settleAppShell(tester, frames: 10);
+      expect(themeController.themeMode, ThemeMode.dark);
       expect(tester.takeException(), isNull);
     },
   );

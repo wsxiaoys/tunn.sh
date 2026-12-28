@@ -1,6 +1,10 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
+import 'package:tunn_app/core/presentation/agent_status_dot.dart';
 import 'package:tunn_app/core/presentation/shell_layout_class.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -18,7 +22,6 @@ class TerminalHeader extends StatelessWidget {
     required this.onBack,
     this.showBackButton = true,
     this.leadingWorkspaceNav,
-    this.onClosePane,
     this.onOpenFiles,
     this.onOpenTabs,
     this.onRevealTabInSidebar,
@@ -30,6 +33,9 @@ class TerminalHeader extends StatelessWidget {
     this.onToggleKeyboardCompose,
     this.keyboardBarVisible = false,
     this.onToggleKeyboardBar,
+    this.onOpenNodeWeb,
+    this.attentionCount = 0,
+    this.onTapAttention,
     super.key,
   });
 
@@ -46,10 +52,6 @@ class TerminalHeader extends StatelessWidget {
   /// shown while the sidebar is not inline. Null on pushed mobile routes.
   final Widget? leadingWorkspaceNav;
 
-  /// Optional trailing close-pane button shown when embedded in the wide
-  /// widescreen layout.
-  final VoidCallback? onClosePane;
-
   /// Opens the in-terminal files panel; null hides the button (an older node
   /// without the files capability).
   final VoidCallback? onOpenFiles;
@@ -60,9 +62,10 @@ class TerminalHeader extends StatelessWidget {
   /// disables the swipe.
   final VoidCallback? onOpenTabs;
 
-  /// Reveals the sidebar focused on the current tab. Non-null only on iPad
-  /// while the sidebar is not inline (hidden or floating); it then shows the
-  /// current-tab chip, which never closes the tab or opens All tabs.
+  /// Reveals the sidebar focused on the current tab. Non-null only on iPad,
+  /// where it shows the `node / tab` breadcrumb's current-tab chip (docked
+  /// expanded or collapsed, and the overlay); the chip never closes the tab or
+  /// opens All tabs.
   final VoidCallback? onRevealTabInSidebar;
 
   /// Opens the new-tab flow from a 44x44 `+` action (iPad only, where the
@@ -97,6 +100,59 @@ class TerminalHeader extends StatelessWidget {
   /// Null hides the button.
   final VoidCallback? onToggleKeyboardBar;
 
+  /// Opens the web-service port chooser for the session's node from the iPad
+  /// header's globe action. Shown only on iPad; null (the node is offline)
+  /// hides the button.
+  final VoidCallback? onOpenNodeWeb;
+
+  /// Numbers on the iPad header's attention pill: the blocked agents the user
+  /// can jump to (`resolveBlockedAgentTargets`; errors are not counted). Zero
+  /// hides the pill.
+  final int attentionCount;
+
+  /// Jumps to the next blocked agent. Null hides the attention pill.
+  final VoidCallback? onTapAttention;
+
+  /// Below this header width the iPad attention pill drops its `attention`
+  /// label and shows only the icon and count.
+  static const double _compactAttentionMaxWidth = 720;
+
+  /// Below this title-row width (the header minus its 12dp iPad horizontal
+  /// padding: Split View and 600 portrait beside the rail, not 744 / 768 /
+  /// 820 / 834 portrait) the iPad header moves its secondary actions (Fit
+  /// width, Input line, keyboard bar, Files) into the
+  /// `terminal_header_overflow` menu, so the `node / tab` breadcrumb and the
+  /// full route badge (with its latency) keep their room. New tab and web
+  /// stay visible.
+  static const double _overflowActionsMaxWidth = 640;
+
+  /// The iPad header's trailing inset, so the last 44dp action does not run
+  /// to the window edge.
+  static const double _tabletTrailingPadding = 8;
+
+  /// The minimum space between the iPad title cluster (breadcrumb and route
+  /// badge) and the trailing group (attention pill or first action).
+  static const double _tabletClusterGap = 12;
+
+  /// The space between the iPad attention pill and the first action.
+  static const double _tabletAttentionGap = 8;
+
+  /// The space between adjacent 44dp iPad header actions.
+  static const double _tabletActionGap = 4;
+
+  /// The share of the breadcrumb room (the title region minus the route
+  /// badge) the node title may take; the current-tab chip takes the rest.
+  static const double _breadcrumbTitleMaxFraction = 0.5;
+
+  /// The breadcrumb room the node title always leaves for the `/` separator
+  /// and the current-tab chip, so a long node name never squeezes the chip
+  /// away.
+  static const double _breadcrumbTabChipReserve = 64;
+
+  /// The breadcrumb's current-tab chip is capped to this width, so a long tab
+  /// label ellipsizes instead of crowding the node title.
+  static const double _breadcrumbTabChipMaxWidth = 200;
+
   @override
   Widget build(BuildContext context) {
     final foreground = palette.foregroundFor(brightness);
@@ -104,10 +160,29 @@ class TerminalHeader extends StatelessWidget {
     final touchDimension = isTablet ? 44.0 : 40.0;
     final route = session.tunnelRoute;
     final onOpenTabs = this.onOpenTabs;
+    final hasBreadcrumb =
+        isTablet && onRevealTabInSidebar != null && session.tabs.isNotEmpty;
+    final title = Text(
+      session.title,
+      key: const Key('terminal_header_title'),
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(
+        color: foreground,
+        fontWeight: FontWeight.w800,
+        fontSize: 15,
+        letterSpacing: -0.1,
+      ),
+    );
     final header = Container(
       // Web parity: no vertical padding — the 48px primary row and the 24px
       // meta row carry their own breathing room, so the header stays 72px tall.
-      padding: const EdgeInsets.fromLTRB(4, 0, 6, 0),
+      padding: EdgeInsets.fromLTRB(
+        4,
+        0,
+        isTablet ? _tabletTrailingPadding : 6,
+        0,
+      ),
       decoration: BoxDecoration(
         color: palette.canvasFor(brightness),
         border: Border(
@@ -120,69 +195,25 @@ class TerminalHeader extends StatelessWidget {
           // Phone/compact keeps the original 40px row (59px header with the
           // 18px meta row). iPad centers its 44x44 controls in a 48px row so
           // their hover backgrounds get vertical breathing room.
-          SizedBox(
-            height: isTablet ? 48 : 40,
-            child: Row(
-              children: [
-                if (showBackButton)
-                  _HeaderButton(
-                    tooltip: 'Room',
-                    icon: Icons.arrow_back_rounded,
-                    color: foreground,
-                    dimension: touchDimension,
-                    onPressed: onBack,
-                  )
-                else if (leadingWorkspaceNav != null) ...[
-                  leadingWorkspaceNav!,
-                  const SizedBox(width: 8),
-                ] else
-                  const SizedBox(width: 8),
-                Expanded(
-                  child: Row(
-                    children: [
-                      Flexible(
-                        child: Text(
-                          session.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: foreground,
-                            fontWeight: FontWeight.w800,
-                            fontSize: 15,
-                            letterSpacing: -0.1,
-                          ),
-                        ),
-                      ),
-                      if (route != null) ...[
-                        SizedBox(
-                          width: isTablet ? TerminalHeaderBadge.titleGap : 8,
-                        ),
-                        TunnelRouteChip(
-                          route: route,
-                          palette: palette,
-                          brightness: brightness,
-                          onTap: route.linkDown ? onTapResuming : null,
-                        ),
-                      ],
-                      if (onRevealTabInSidebar != null &&
-                          session.tabs.isNotEmpty) ...[
-                        SizedBox(
-                          width: route != null
-                              ? TerminalHeaderBadge.gap
-                              : TerminalHeaderBadge.titleGap,
-                        ),
-                        Flexible(
-                          child: TerminalCurrentTabChip(
-                            session: session,
-                            palette: palette,
-                            brightness: brightness,
-                            onPressed: onRevealTabInSidebar!,
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
+          LayoutBuilder(
+            builder: (context, rowConstraints) {
+              // Narrow iPad windows shrink the attention pill to its icon and
+              // count so the title / breadcrumb keep their room.
+              final compactAttention =
+                  rowConstraints.maxWidth < _compactAttentionMaxWidth;
+              // Narrow iPad windows (iPad mini portrait, Split View) fold the
+              // secondary actions into an overflow menu instead of hiding the
+              // breadcrumb or the route latency.
+              final overflowActions =
+                  isTablet &&
+                  rowConstraints.maxWidth < _overflowActionsMaxWidth &&
+                  (onToggleAutoResize != null ||
+                      onToggleKeyboardCompose != null ||
+                      onToggleKeyboardBar != null ||
+                      onOpenFiles != null);
+              final showAttention =
+                  isTablet && onTapAttention != null && attentionCount > 0;
+              final actions = <Widget>[
                 if (onNewTab != null)
                   _HeaderButton(
                     key: const Key('terminal_header_new_tab'),
@@ -192,7 +223,7 @@ class TerminalHeader extends StatelessWidget {
                     dimension: touchDimension,
                     onPressed: onNewTab,
                   ),
-                if (onToggleAutoResize != null)
+                if (onToggleAutoResize != null && !overflowActions)
                   _HeaderButton(
                     key: const Key('terminal_header_resize_toggle'),
                     tooltip: autoResize
@@ -205,7 +236,7 @@ class TerminalHeader extends StatelessWidget {
                     dimension: touchDimension,
                     onPressed: onToggleAutoResize,
                   ),
-                if (onToggleKeyboardCompose != null)
+                if (onToggleKeyboardCompose != null && !overflowActions)
                   _HeaderButton(
                     tooltip: inputLineActive ? 'Hide input line' : 'Input line',
                     icon: Icons.edit_note_rounded,
@@ -215,7 +246,7 @@ class TerminalHeader extends StatelessWidget {
                     dimension: touchDimension,
                     onPressed: onToggleKeyboardCompose,
                   ),
-                if (onToggleKeyboardBar != null)
+                if (onToggleKeyboardBar != null && !overflowActions)
                   _HeaderButton(
                     key: const Key('terminal_header_keyboard_bar_toggle'),
                     tooltip: keyboardBarVisible
@@ -228,7 +259,7 @@ class TerminalHeader extends StatelessWidget {
                     dimension: touchDimension,
                     onPressed: onToggleKeyboardBar,
                   ),
-                if (onOpenFiles != null)
+                if (onOpenFiles != null && !overflowActions)
                   _HeaderButton(
                     tooltip: 'Files',
                     icon: Icons.folder_open_rounded,
@@ -236,17 +267,110 @@ class TerminalHeader extends StatelessWidget {
                     dimension: touchDimension,
                     onPressed: onOpenFiles,
                   ),
-                if (onClosePane != null)
+                if (isTablet && onOpenNodeWeb != null)
                   _HeaderButton(
-                    key: const Key('terminal_header_close_pane'),
-                    tooltip: 'Close pane',
-                    icon: Icons.close_rounded,
-                    color: palette.mutedForegroundFor(brightness),
+                    key: const Key('terminal_header_node_web'),
+                    tooltip: 'Open web service on ${session.host.name}',
+                    icon: Icons.public_rounded,
+                    color: foreground,
                     dimension: touchDimension,
-                    onPressed: onClosePane,
+                    onPressed: onOpenNodeWeb,
                   ),
-              ],
-            ),
+                if (overflowActions)
+                  _HeaderOverflowMenu(
+                    color: foreground,
+                    accent: palette.accentFor(brightness),
+                    dimension: touchDimension,
+                    autoResize: autoResize,
+                    onToggleAutoResize: onToggleAutoResize,
+                    inputLineActive: inputLineActive,
+                    onToggleKeyboardCompose: onToggleKeyboardCompose,
+                    keyboardBarVisible: keyboardBarVisible,
+                    onToggleKeyboardBar: onToggleKeyboardBar,
+                    onOpenFiles: onOpenFiles,
+                  ),
+              ];
+              return SizedBox(
+                height: isTablet ? 48 : 40,
+                child: Row(
+                  children: [
+                    if (showBackButton)
+                      _HeaderButton(
+                        tooltip: 'Room',
+                        icon: Icons.arrow_back_rounded,
+                        color: foreground,
+                        dimension: touchDimension,
+                        onPressed: onBack,
+                      )
+                    else if (leadingWorkspaceNav != null) ...[
+                      leadingWorkspaceNav!,
+                      const SizedBox(width: 8),
+                    ] else
+                      const SizedBox(width: 8),
+                    Expanded(
+                      child: Row(
+                        children: [
+                          // The iPad breadcrumb (`node / tab`) shows whenever
+                          // the terminal has tabs. It takes the title region
+                          // left of the route badge, which keeps its natural
+                          // width so its latency is never dropped; the node
+                          // title and tab chip ellipsize instead.
+                          if (hasBreadcrumb)
+                            Flexible(
+                              child: LayoutBuilder(
+                                builder: (context, crumbConstraints) =>
+                                    _breadcrumb(
+                                      title: title,
+                                      maxWidth: crumbConstraints.maxWidth,
+                                      hasRoute: route != null,
+                                    ),
+                              ),
+                            )
+                          else
+                            Flexible(child: title),
+                          if (route != null) ...[
+                            SizedBox(
+                              width: !isTablet
+                                  ? 8
+                                  : hasBreadcrumb
+                                  ? TerminalHeaderBadge.gap
+                                  : TerminalHeaderBadge.titleGap,
+                            ),
+                            TunnelRouteChip(
+                              route: route,
+                              palette: palette,
+                              brightness: brightness,
+                              onTap: route.linkDown ? onTapResuming : null,
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    if (showAttention) ...[
+                      if (isTablet) const SizedBox(width: _tabletClusterGap),
+                      _HeaderAttentionPill(
+                        count: attentionCount,
+                        compact: compactAttention,
+                        palette: palette,
+                        brightness: brightness,
+                        onTap: onTapAttention!,
+                      ),
+                    ],
+                    if (actions.isNotEmpty && isTablet)
+                      SizedBox(
+                        width: showAttention
+                            ? _tabletAttentionGap
+                            : _tabletClusterGap,
+                      ),
+                    for (var i = 0; i < actions.length; i++) ...[
+                      if (i > 0 && isTablet)
+                        const SizedBox(width: _tabletActionGap),
+                      actions[i],
+                    ],
+                  ],
+                ),
+              );
+            },
           ),
           // The slim second row (web's `termmeta`): where the shell is and what
           // the machine is doing. It shares this header's single bottom hairline
@@ -263,6 +387,180 @@ class TerminalHeader extends StatelessWidget {
       return header;
     }
     return TerminalTabSwipeDetector(session: session, child: header);
+  }
+
+  /// The iPad `node / tab` breadcrumb within [maxWidth]: the node title keeps
+  /// its natural width up to [_breadcrumbTitleMaxFraction] of the room (and
+  /// leaves [_breadcrumbTabChipReserve]) and the current-tab chip takes the
+  /// rest (up to [_breadcrumbTabChipMaxWidth]), both ellipsizing rather than
+  /// overflowing.
+  Widget _breadcrumb({
+    required Widget title,
+    required double maxWidth,
+    required bool hasRoute,
+  }) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: math.max(
+              0,
+              math.min(
+                maxWidth * _breadcrumbTitleMaxFraction,
+                maxWidth - _breadcrumbTabChipReserve,
+              ),
+            ),
+          ),
+          child: title,
+        ),
+        const SizedBox(width: 7),
+        Text(
+          '/',
+          style: TextStyle(
+            color: palette.mutedForegroundFor(brightness),
+            fontSize: 14,
+            fontWeight: FontWeight.w500,
+            height: 1.1,
+          ),
+        ),
+        SizedBox(
+          width: hasRoute
+              ? TerminalHeaderBadge.gap
+              : TerminalHeaderBadge.titleGap - 3,
+        ),
+        Flexible(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(
+              maxWidth: _breadcrumbTabChipMaxWidth,
+            ),
+            child: TerminalCurrentTabChip(
+              session: session,
+              palette: palette,
+              brightness: brightness,
+              onPressed: onRevealTabInSidebar!,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// The secondary actions the iPad header folds into its overflow menu on
+/// narrow windows.
+enum _HeaderOverflowAction { fitWidth, inputLine, keyboardBar, files }
+
+/// The narrow iPad header's 44dp `more` menu: Fit width, Input line, keyboard
+/// bar and Files, each labelled with its current state and tinted with the
+/// accent while active, so no action is lost when they leave the title row.
+class _HeaderOverflowMenu extends StatelessWidget {
+  const _HeaderOverflowMenu({
+    required this.color,
+    required this.accent,
+    required this.dimension,
+    required this.autoResize,
+    required this.onToggleAutoResize,
+    required this.inputLineActive,
+    required this.onToggleKeyboardCompose,
+    required this.keyboardBarVisible,
+    required this.onToggleKeyboardBar,
+    required this.onOpenFiles,
+  });
+
+  final Color color;
+  final Color accent;
+  final double dimension;
+  final bool autoResize;
+  final VoidCallback? onToggleAutoResize;
+  final bool inputLineActive;
+  final VoidCallback? onToggleKeyboardCompose;
+  final bool keyboardBarVisible;
+  final VoidCallback? onToggleKeyboardBar;
+  final VoidCallback? onOpenFiles;
+
+  PopupMenuItem<_HeaderOverflowAction> _item({
+    required _HeaderOverflowAction value,
+    required String key,
+    required IconData icon,
+    required String label,
+    required bool active,
+  }) {
+    return PopupMenuItem<_HeaderOverflowAction>(
+      key: Key(key),
+      value: value,
+      height: 44,
+      child: Row(
+        children: [
+          Icon(icon, size: 20, color: active ? accent : color),
+          const SizedBox(width: 12),
+          Flexible(
+            child: Text(label, style: TextStyle(color: active ? accent : null)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return PopupMenuButton<_HeaderOverflowAction>(
+      key: const Key('terminal_header_overflow'),
+      tooltip: 'More actions',
+      icon: Icon(Icons.more_horiz_rounded, color: color),
+      iconSize: 22,
+      padding: EdgeInsets.zero,
+      style: IconButton.styleFrom(
+        minimumSize: Size.square(dimension),
+        padding: EdgeInsets.zero,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      ),
+      onSelected: (action) {
+        final callback = switch (action) {
+          _HeaderOverflowAction.fitWidth => onToggleAutoResize,
+          _HeaderOverflowAction.inputLine => onToggleKeyboardCompose,
+          _HeaderOverflowAction.keyboardBar => onToggleKeyboardBar,
+          _HeaderOverflowAction.files => onOpenFiles,
+        };
+        callback?.call();
+      },
+      itemBuilder: (context) => [
+        if (onToggleAutoResize != null)
+          _item(
+            value: _HeaderOverflowAction.fitWidth,
+            key: 'terminal_header_overflow_fit_width',
+            icon: Icons.fit_screen_rounded,
+            label: autoResize ? 'Fit width: ON' : 'Fit width: OFF (pan)',
+            active: autoResize,
+          ),
+        if (onToggleKeyboardCompose != null)
+          _item(
+            value: _HeaderOverflowAction.inputLine,
+            key: 'terminal_header_overflow_input_line',
+            icon: Icons.edit_note_rounded,
+            label: inputLineActive ? 'Hide input line' : 'Input line',
+            active: inputLineActive,
+          ),
+        if (onToggleKeyboardBar != null)
+          _item(
+            value: _HeaderOverflowAction.keyboardBar,
+            key: 'terminal_header_overflow_keyboard_bar',
+            icon: Icons.keyboard_alt_outlined,
+            label: keyboardBarVisible
+                ? 'Hide keyboard bar'
+                : 'Show keyboard bar',
+            active: keyboardBarVisible,
+          ),
+        if (onOpenFiles != null)
+          _item(
+            value: _HeaderOverflowAction.files,
+            key: 'terminal_header_overflow_files',
+            icon: Icons.folder_open_rounded,
+            label: 'Files',
+            active: false,
+          ),
+      ],
+    );
   }
 }
 
@@ -561,6 +859,81 @@ class _StatChip extends StatelessWidget {
         ],
       ),
       style: textStyle,
+    );
+  }
+}
+
+/// The iPad header's warm attention pill counting the blocked agents the user
+/// can jump to (not errors): one tap jumps to the next blocked tab, mirroring
+/// the Inbox triage entry in the wide layout.
+class _HeaderAttentionPill extends StatelessWidget {
+  const _HeaderAttentionPill({
+    required this.count,
+    required this.compact,
+    required this.palette,
+    required this.brightness,
+    required this.onTap,
+  });
+
+  final int count;
+
+  /// Shows only the icon and count (narrow iPad windows).
+  final bool compact;
+  final AppPalette palette;
+  final Brightness brightness;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final color =
+        agentStatusColor(AgentState.blocked, palette, brightness) ??
+        palette.warningFor(brightness);
+    final label = compact ? '$count' : '$count attention';
+    return Semantics(
+      button: true,
+      label:
+          '$count blocked ${count == 1 ? 'agent needs' : 'agents need'} input',
+      excludeSemantics: true,
+      child: Tooltip(
+        message: 'Jump to next blocked agent',
+        child: Material(
+          type: MaterialType.transparency,
+          child: InkWell(
+            key: const Key('terminal_header_attention'),
+            onTap: onTap,
+            borderRadius: BorderRadius.circular(8),
+            child: ConstrainedBox(
+              // Keeps a 44dp tap target even for the compact count-only pill.
+              constraints: const BoxConstraints(
+                minWidth: 44,
+                minHeight: 44,
+                maxHeight: 44,
+              ),
+              child: Center(
+                child: TerminalHeaderBadge(
+                  palette: palette,
+                  brightness: brightness,
+                  tint: color,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.north_east_rounded, size: 13, color: color),
+                      const SizedBox(width: 4),
+                      Text(
+                        label,
+                        maxLines: 1,
+                        softWrap: false,
+                        style: TerminalHeaderBadge.labelStyle(color),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

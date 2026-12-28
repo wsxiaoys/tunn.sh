@@ -18,6 +18,7 @@ import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_tab_display.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
@@ -144,7 +145,7 @@ void main() {
     VoidCallback? onOpenRoomInfo,
     VoidCallback? onOpenWebHub,
     int activeWebTabCount = 0,
-    ValueChanged<RoomNode>? onOpenNodeWeb,
+    ValueChanged<RoomNode>? onNewTabForNode,
     double height = 800,
     double width = 320,
     Brightness brightness = Brightness.light,
@@ -177,7 +178,7 @@ void main() {
                 activeSession: session,
                 onNewTab: onNewTab,
                 onDismissRequested: onDismissRequested,
-                onOpenNodeWeb: onOpenNodeWeb,
+                onNewTabForNode: onNewTabForNode,
               ),
             ),
           ),
@@ -193,7 +194,7 @@ void main() {
 
   group('iPad header and shell', () {
     testWidgets(
-      'docked iPad has no phone tab bar or All tabs entry; the current-tab chip shows only while the sidebar is hidden and re-docks it on the active leaf',
+      'docked iPad has no phone tab bar or All tabs entry; the header keeps its current-tab breadcrumb chip with the sidebar docked or hidden and the chip re-docks it on the active leaf',
       (tester) async {
         final aux = plainTabsAux();
         await mountIpadShell(tester, size: ipadLandscape, auxSession: aux);
@@ -204,14 +205,18 @@ void main() {
           tester.getSize(find.byKey(const ValueKey('wide-sidebar-pane'))).width,
           320.0,
         );
-        // The inline sidebar already shows the current tab: no chip.
-        expect(find.byKey(const Key('terminal_header_tab_chip')), findsNothing);
+        // The docked expanded sidebar keeps the header's `node / tab`
+        // breadcrumb.
+        expect(
+          find.byKey(const Key('terminal_header_tab_chip')),
+          findsOneWidget,
+        );
         expect(
           find.byKey(const Key('terminal_header_new_tab')),
           findsOneWidget,
         );
 
-        // Hide the sidebar: the header gains the chip naming the current tab.
+        // Hide the sidebar: the chip still names the current tab.
         await tester.tap(find.byKey(const ValueKey('wide-sidebar-toggle')));
         await settleAppShell(tester, frames: 12);
         expect(find.byType(WideWorkspaceSidebar), findsNothing);
@@ -226,7 +231,7 @@ void main() {
             of: chip,
             matching: find.byKey(const Key('terminal_header_tab_chip_count')),
           ),
-          findsOneWidget,
+          findsNothing,
         );
         expect(tester.getSize(chip).height, greaterThanOrEqualTo(44.0));
         // The chip never offers an inline close.
@@ -241,7 +246,10 @@ void main() {
         await settleAppShell(tester, frames: 15);
         expect(find.byType(WideWorkspaceSidebar), findsOneWidget);
         expect(find.byKey(terminalTabSelectorKey), findsNothing);
-        expect(find.byKey(const Key('terminal_header_tab_chip')), findsNothing);
+        expect(
+          find.byKey(const Key('terminal_header_tab_chip')),
+          findsOneWidget,
+        );
         final semantics = tester.ensureSemantics();
         expect(
           tester.getSemantics(
@@ -319,7 +327,7 @@ void main() {
     );
 
     testWidgets(
-      'the chip ellipsizes a long tab name instead of overflowing a 600dp portrait header',
+      'the chip ellipsizes a long tab name instead of overflowing a 600dp portrait header, keeping a readable label and no count badge',
       (tester) async {
         final aux = ControllableAuxSession(
           state: const TermState(
@@ -353,6 +361,21 @@ void main() {
             matching: find.byKey(const Key('terminal_header_tab_chip_status')),
           ),
           findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: chip,
+            matching: find.byKey(const Key('terminal_header_tab_chip_count')),
+          ),
+          findsNothing,
+        );
+        // The label keeps a readable width instead of collapsing to an
+        // ellipsis beside the icon and dot.
+        expect(
+          tester
+              .getSize(find.byKey(const Key('terminal_header_tab_chip_label')))
+              .width,
+          greaterThanOrEqualTo(48.0),
         );
         expect(
           tester.getRect(chip).right,
@@ -462,7 +485,7 @@ void main() {
             of: tabChip,
             matching: find.byKey(const Key('terminal_header_tab_chip_count')),
           ),
-          findsOneWidget,
+          findsNothing,
         );
 
         final routePill = tester.getRect(
@@ -478,17 +501,25 @@ void main() {
           ),
         );
         final title = tester.getRect(find.text('device-1776'));
+        final slash = tester.getRect(
+          find.descendant(
+            of: find.byType(TerminalHeader),
+            matching: find.text('/'),
+          ),
+        );
         expect(routePill.height, TerminalHeaderBadge.height);
         expect(tabPill.height, TerminalHeaderBadge.height);
         expect(tabPill.center.dy, closeTo(routePill.center.dy, 0.01));
         expect(routePill.center.dy, closeTo(title.center.dy, 0.5));
+        // iPad breadcrumb: node / current tab [route pill].
+        expect(slash.left - title.right, closeTo(7, 0.5));
         expect(
-          routePill.left - title.right,
-          closeTo(TerminalHeaderBadge.titleGap, 0.01),
+          tabPill.left - slash.right,
+          closeTo(TerminalHeaderBadge.gap, 0.5),
         );
         expect(
-          tabPill.left - routePill.right,
-          closeTo(TerminalHeaderBadge.gap, 0.01),
+          routePill.left - tabPill.right,
+          closeTo(TerminalHeaderBadge.gap, 0.5),
         );
         expect(tester.getSize(tabChip).height, greaterThanOrEqualTo(44.0));
         expect(
@@ -506,6 +537,323 @@ void main() {
       },
     );
 
+    testWidgets(
+      'the iPad header node web action shows only with a callback on iPad, names the node in its tooltip and opens the web flow',
+      (tester) async {
+        final aux = plainTabsAux();
+        final session = await connectedSession(aux);
+        useIosPlatform();
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+        Future<void> pumpHeader(Size size, VoidCallback? onOpenNodeWeb) async {
+          tester.view.physicalSize = size;
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Scaffold(
+                body: TerminalHeader(
+                  session: session,
+                  palette: AppPalette.tunn,
+                  brightness: Brightness.light,
+                  onBack: () {},
+                  showBackButton: false,
+                  onOpenNodeWeb: onOpenNodeWeb,
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+        }
+
+        final web = find.byKey(const Key('terminal_header_node_web'));
+        var opened = 0;
+        await pumpHeader(ipadLandscape, () => opened++);
+        expect(web, findsOneWidget);
+        expect(
+          tester
+              .widget<IconButton>(
+                find.descendant(of: web, matching: find.byType(IconButton)),
+              )
+              .tooltip,
+          'Open web service on mac-studio',
+        );
+        expect(tester.getSize(web).width, greaterThanOrEqualTo(44.0));
+        expect(tester.getSize(web).height, greaterThanOrEqualTo(44.0));
+        await tester.tap(web);
+        await tester.pump();
+        expect(opened, 1);
+
+        // No callback (the node is offline): no button.
+        await pumpHeader(ipadLandscape, null);
+        expect(web, findsNothing);
+
+        // Phones keep the node web action on the Room page, not the header.
+        await pumpHeader(const Size(390, 844), () => opened++);
+        expect(web, findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'the iPad header always shows the `node / tab` breadcrumb and the full route latency from 1366 landscape down to 600 portrait, ellipsizing a long node name and tab label, with no search, close-pane or count badge, and folding secondary actions into an overflow menu only below a 640dp title row (600 portrait)',
+      (tester) async {
+        final route = ValueNotifier<TunnelRoute?>(null);
+        addTearDown(route.dispose);
+        final aux = ControllableAuxSession(
+          route: route,
+          state: const TermState(
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(
+                id: 't-1',
+                title: 'refactor-the-terminal-header-breadcrumb-layout',
+                app: 'claude',
+                active: true,
+                status: AgentStatus(state: AgentState.working),
+              ),
+              TerminalTab(id: 't-2', title: 'logs'),
+            ],
+          ),
+        );
+        final session = await connectedSession(aux, node: 'mbp');
+        useIosPlatform();
+        tester.view.physicalSize = ipadLandscape;
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final tabChip = find.byKey(const Key('terminal_header_tab_chip'));
+        final title = find.byKey(const Key('terminal_header_title'));
+        final routeChip = find.byType(TunnelRouteChip);
+        final overflow = find.byKey(const Key('terminal_header_overflow'));
+        const direct = TunnelRoute(
+          kind: TunnelRouteKind.direct,
+          rtt: Duration(milliseconds: 8),
+          link: TunnelLink.up,
+        );
+        const peerRelay = TunnelRoute(
+          kind: TunnelRouteKind.peerRelay,
+          rtt: Duration(milliseconds: 24),
+          link: TunnelLink.up,
+        );
+        // Header widths: 1194 landscape beside the expanded 320dp sidebar
+        // (874) and the 56dp rail (1138), 1366 landscape beside the rail
+        // (1310), then 834 / 820 / 768 / 744 / 600 portrait beside the rail.
+        for (final width in const [
+          1310.0,
+          1138.0,
+          874.0,
+          778.0,
+          764.0,
+          712.0,
+          688.0,
+          544.0,
+        ]) {
+          for (final attentionCount in const [0, 1]) {
+            for (final (tunnelRoute, label) in const [
+              (direct, 'Direct · 8ms'),
+              (peerRelay, 'Peer relay · 24ms'),
+            ]) {
+              route.value = tunnelRoute;
+              await tester.pumpWidget(
+                MaterialApp(
+                  home: Scaffold(
+                    body: Align(
+                      alignment: Alignment.topLeft,
+                      child: SizedBox(
+                        width: width,
+                        child: ListenableBuilder(
+                          listenable: session,
+                          builder: (context, _) => TerminalHeader(
+                            session: session,
+                            palette: AppPalette.tunn,
+                            brightness: Brightness.light,
+                            onBack: () {},
+                            showBackButton: false,
+                            onRevealTabInSidebar: () {},
+                            onNewTab: () {},
+                            onToggleAutoResize: () {},
+                            onToggleKeyboardCompose: () {},
+                            onOpenFiles: () {},
+                            onOpenNodeWeb: () {},
+                            attentionCount: attentionCount,
+                            onTapAttention: () {},
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              );
+              await tester.pump();
+              final reason = 'width $width, attention $attentionCount, $label';
+              expect(tester.takeException(), isNull, reason: reason);
+              // The breadcrumb and the full route label are never dropped.
+              expect(tabChip, findsOneWidget, reason: reason);
+              expect(title, findsOneWidget, reason: reason);
+              final routeText = find.descendant(
+                of: routeChip,
+                matching: find.text(label),
+              );
+              expect(routeText, findsOneWidget, reason: reason);
+              // The route label keeps its natural width (never clipped).
+              final routeParagraph = tester.renderObject<RenderParagraph>(
+                routeText,
+              );
+              expect(
+                routeParagraph.size.width,
+                greaterThanOrEqualTo(
+                  routeParagraph.getMaxIntrinsicWidth(double.infinity) - 0.01,
+                ),
+                reason: reason,
+              );
+              expect(
+                tester.getSize(tabChip).width,
+                lessThanOrEqualTo(200.0),
+                reason: reason,
+              );
+              // New tab and web stay on the title row at every width; the
+              // 600 portrait header folds the rest into the menu. Search and
+              // close pane are not header actions.
+              for (final key in const [
+                'terminal_header_new_tab',
+                'terminal_header_node_web',
+              ]) {
+                expect(find.byKey(Key(key)), findsOneWidget, reason: reason);
+                expect(
+                  tester.getSize(find.byKey(Key(key))),
+                  const Size(44, 44),
+                );
+              }
+              for (final key in const [
+                'terminal_header_quick_switch',
+                'terminal_header_close_pane',
+                'terminal_header_tab_chip_count',
+              ]) {
+                expect(find.byKey(Key(key)), findsNothing, reason: reason);
+              }
+              if (width < 600) {
+                expect(overflow, findsOneWidget, reason: reason);
+                expect(tester.getSize(overflow), const Size(44, 44));
+                expect(
+                  find.byKey(const Key('terminal_header_resize_toggle')),
+                  findsNothing,
+                );
+                expect(find.byTooltip('Files'), findsNothing);
+                expect(find.byTooltip('Input line'), findsNothing);
+              } else {
+                expect(overflow, findsNothing, reason: reason);
+                expect(
+                  find.byKey(const Key('terminal_header_resize_toggle')),
+                  findsOneWidget,
+                );
+                expect(find.byTooltip('Files'), findsOneWidget);
+                expect(find.byTooltip('Input line'), findsOneWidget);
+              }
+              // Title, tab chip, route badge and the trailing actions never
+              // overlap.
+              expect(
+                tester.getRect(tabChip).left,
+                greaterThanOrEqualTo(tester.getRect(title).right),
+                reason: reason,
+              );
+              expect(
+                tester.getRect(routeChip).left,
+                greaterThanOrEqualTo(tester.getRect(tabChip).right),
+                reason: reason,
+              );
+              final firstAction = attentionCount > 0
+                  ? find.byKey(const Key('terminal_header_attention'))
+                  : find.byKey(const Key('terminal_header_new_tab'));
+              expect(
+                tester.getRect(firstAction).left,
+                greaterThanOrEqualTo(tester.getRect(routeChip).right),
+                reason: reason,
+              );
+              if (width >= 1138) {
+                // Roomy headers keep the long tab label readable, ellipsized
+                // at the chip cap beside its status dot.
+                expect(
+                  tester
+                      .renderObject<RenderParagraph>(
+                        find.byKey(const Key('terminal_header_tab_chip_label')),
+                      )
+                      .didExceedMaxLines,
+                  isTrue,
+                  reason: reason,
+                );
+                expect(
+                  find.byKey(const Key('terminal_header_tab_chip_status')),
+                  findsOneWidget,
+                  reason: reason,
+                );
+                expect(
+                  tester.renderObject<RenderParagraph>(title).didExceedMaxLines,
+                  isFalse,
+                  reason: reason,
+                );
+              }
+            }
+          }
+        }
+
+        // The narrow overflow menu keeps Fit width, Input line and Files
+        // reachable, labelled with their current state.
+        var fitWidthToggles = 0;
+        var inputLineToggles = 0;
+        var filesOpened = 0;
+        route.value = direct;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Align(
+                alignment: Alignment.topLeft,
+                child: SizedBox(
+                  width: 544,
+                  child: TerminalHeader(
+                    session: session,
+                    palette: AppPalette.tunn,
+                    brightness: Brightness.light,
+                    onBack: () {},
+                    showBackButton: false,
+                    onRevealTabInSidebar: () {},
+                    onNewTab: () {},
+                    autoResize: true,
+                    onToggleAutoResize: () => fitWidthToggles++,
+                    inputLineActive: true,
+                    onToggleKeyboardCompose: () => inputLineToggles++,
+                    onOpenFiles: () => filesOpened++,
+                    onOpenNodeWeb: () {},
+                    attentionCount: 1,
+                    onTapAttention: () {},
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        for (final (itemKey, itemLabel) in const [
+          ('terminal_header_overflow_fit_width', 'Fit width: ON'),
+          ('terminal_header_overflow_input_line', 'Hide input line'),
+          ('terminal_header_overflow_files', 'Files'),
+        ]) {
+          await tester.tap(overflow);
+          await tester.pumpAndSettle();
+          final item = find.byKey(Key(itemKey));
+          expect(item, findsOneWidget);
+          expect(
+            find.descendant(of: item, matching: find.text(itemLabel)),
+            findsOneWidget,
+          );
+          expect(tester.getSize(item).height, greaterThanOrEqualTo(44.0));
+          await tester.tap(item);
+          await tester.pumpAndSettle();
+        }
+        expect(fitWidthToggles, 1);
+        expect(inputLineToggles, 1);
+        expect(filesOpened, 1);
+        expect(tester.takeException(), isNull);
+      },
+    );
     testWidgets(
       'a Resuming route badge keeps the shared pill height inside a 44dp tap target',
       (tester) async {
@@ -1058,8 +1406,9 @@ void main() {
         final scroller = find.byKey(
           const ValueKey('wide-node-tabs-scroll-mac-studio'),
         );
-        // The touch active node's list gets a little more room than 220dp.
-        expect(tester.getSize(scroller).height, closeTo(252.0, 0.5));
+        // The touch active node's list gets about 5.5 50dp rows, a little
+        // more room than the 250dp default.
+        expect(tester.getSize(scroller).height, closeTo(275.0, 0.5));
         final nodeRow = find.byKey(const ValueKey('wide-node-row-mac-studio'));
         final plus = find.byKey(const ValueKey('wide-node-new-tab-mac-studio'));
         expect(plus, findsOneWidget);
@@ -1158,10 +1507,14 @@ void main() {
           dot('t-1').color,
           agentStatusDotColor(AgentState.working, palette, brightness),
         );
-        expect(dot('t-3').outlined, isFalse);
+        // Blocked agents draw the labelled blocked pill instead of a bare dot.
+        final blockedPill = tester.widget<TunnStatusPill>(
+          find.byKey(const ValueKey('wide-leaf-status-mac-studio-t-3')),
+        );
+        expect(blockedPill.label, 'Blocked');
         expect(
-          dot('t-3').color,
-          agentStatusDotColor(AgentState.blocked, palette, brightness),
+          blockedPill.color,
+          agentStatusColor(AgentState.blocked, palette, brightness),
         );
         expect(dot('t-4').outlined, isFalse);
         expect(
@@ -1196,24 +1549,58 @@ void main() {
     );
 
     testWidgets(
-      'same-named tabs are disambiguated by location, then by #N, alike in the sidebar, the header chip and All tabs',
+      'a generic `Pi` tab with a status message reads the phone tab title in the sidebar, the header chip and the tablet and phone tab selectors, with no `Pi ·` prefix or `#N` ordinal',
       (tester) async {
         useIosPlatform();
-        final roomController = await readyRoomController(info: plainRoom);
+        const room = RoomInfo(
+          room: 'dev-room',
+          self: 'jue',
+          nodes: [
+            RoomNode(
+              name: 'mac-studio',
+              status: NodeStatus.online,
+              platform: 'darwin/arm64',
+              agents: [
+                RoomAgent(
+                  tab: 'p-4',
+                  title: 'Pi',
+                  app: 'pi',
+                  cwd: '~/coding/tunn',
+                  cwdLabel: 'tunn',
+                  status: AgentStatus(state: AgentState.working),
+                ),
+              ],
+            ),
+          ],
+        );
+        final roomController = await readyRoomController(info: room);
         addTearDown(roomController.dispose);
         final aux = ControllableAuxSession(
           state: const TermState(
             muxer: 'herdr',
             tabs: [
               TerminalTab(id: 'z-1', title: 'zsh', cwdLabel: 'api'),
+              TerminalTab(id: 'z-2', title: 'zsh', cwdLabel: 'web'),
               TerminalTab(
-                id: 'z-2',
-                title: 'zsh',
+                id: 'p-3',
+                title: 'Pi',
+                app: 'pi',
+                cwd: '~/coding/web',
                 cwdLabel: 'web',
-                active: true,
+                status: AgentStatus(state: AgentState.done),
               ),
-              TerminalTab(id: 'z-3', title: 'zsh'),
-              TerminalTab(id: 'u-1', title: 'unique', cwdLabel: 'api'),
+              TerminalTab(
+                id: 'p-4',
+                title: 'Pi',
+                app: 'pi',
+                cwd: '~/coding/tunn',
+                cwdLabel: 'tunn',
+                active: true,
+                status: AgentStatus(
+                  state: AgentState.working,
+                  msg: 'pi title 扩展安装',
+                ),
+              ),
             ],
           ),
         );
@@ -1223,18 +1610,23 @@ void main() {
           roomController: roomController,
           session: session,
         );
-        void expectLeaf(String id, String text) => expect(
+        void expectLeaf(String key, String text) => expect(
           find.descendant(
-            of: find.byKey(ValueKey('wide-tab-row-mac-studio-$id')),
+            of: find.byKey(ValueKey(key)),
             matching: find.text(text),
           ),
           findsOneWidget,
         );
-        expectLeaf('z-1', 'zsh · api');
-        expectLeaf('z-2', 'zsh · web');
-        expectLeaf('z-3', 'zsh #3');
-        // A unique name keeps its location as the muted secondary text.
-        expectLeaf('u-1', 'unique  api');
+        expectLeaf('wide-agent-row-mac-studio-p-4', 'pi title 扩展安装');
+        // No message: the generic title falls back to the folder.
+        expectLeaf('wide-agent-row-mac-studio-p-3', 'web');
+        // Same-named shell tabs keep their own title and location line.
+        expectLeaf('wide-tab-row-mac-studio-z-1', 'zsh');
+        expectLeaf('wide-tab-row-mac-studio-z-1', 'api');
+        expectLeaf('wide-tab-row-mac-studio-z-2', 'zsh');
+        expect(find.textContaining('Pi ·'), findsNothing);
+        expect(find.textContaining('#'), findsNothing);
+        expect(find.textContaining(' · api'), findsNothing);
 
         await tester.pumpWidget(
           MaterialApp(
@@ -1254,45 +1646,159 @@ void main() {
           ),
         );
         expect(
-          find.descendant(
-            of: find.byKey(const Key('terminal_header_tab_chip')),
-            matching: find.text('zsh · web'),
+          tester
+              .widget<Text>(
+                find.byKey(const Key('terminal_header_tab_chip_label')),
+              )
+              .data,
+          'pi title 扩展安装',
+        );
+        expect(find.textContaining('Pi #'), findsNothing);
+
+        Future<void> expectTabSelectorRows(Size window) async {
+          tester.view.physicalSize = window;
+          await tester.pumpWidget(
+            MaterialApp(
+              // A fresh navigator per window, so the previous sheet is gone.
+              key: ValueKey(window),
+              home: Scaffold(
+                body: Builder(
+                  builder: (context) => TextButton(
+                    onPressed: () => showTerminalTabSelector(
+                      context: context,
+                      session: session,
+                      palette: AppPalette.tunn,
+                      brightness: Brightness.light,
+                    ),
+                    child: const Text('Tabs'),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.tap(find.text('Tabs'));
+          await tester.pumpAndSettle();
+          for (final (id, text) in [
+            ('p-4', 'pi title 扩展安装'),
+            ('p-3', 'web'),
+            ('z-1', 'zsh'),
+            ('z-2', 'zsh'),
+          ]) {
+            expect(
+              find.descendant(
+                of: find.byKey(terminalTabRowKey(id)),
+                matching: find.text(text),
+              ),
+              findsOneWidget,
+              reason: '$id on $window',
+            );
+          }
+          expect(find.textContaining('Pi ·'), findsNothing);
+          expect(find.textContaining('#'), findsNothing);
+          expect(find.textContaining('zsh · '), findsNothing);
+        }
+
+        // iPad (tablet window) and iPhone (compact window) alike.
+        await expectTabSelectorRows(const Size(1194, 834));
+        await expectTabSelectorRows(const Size(390, 844));
+      },
+    );
+
+    testWidgets(
+      'a live tab with no status of its own reads its own fields in the sidebar like the header chip, never the room agent status, message or age',
+      (tester) async {
+        useIosPlatform();
+        const room = RoomInfo(
+          room: 'dev-room',
+          self: 'jue',
+          nodes: [
+            RoomNode(
+              name: 'mac-studio',
+              status: NodeStatus.online,
+              platform: 'darwin/arm64',
+              agents: [
+                RoomAgent(
+                  tab: 'p-4',
+                  title: 'Pi',
+                  app: 'pi',
+                  cwd: '~/coding/tunn',
+                  cwdLabel: 'tunn',
+                  status: AgentStatus(
+                    state: AgentState.blocked,
+                    kind: AgentBlockedKind.permission,
+                    msg: 'room agent message',
+                    since: '2020-01-01T00:00:00Z',
+                  ),
+                ),
+              ],
+            ),
+          ],
+        );
+        final roomController = await readyRoomController(info: room);
+        addTearDown(roomController.dispose);
+        final aux = ControllableAuxSession(
+          state: const TermState(
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(
+                id: 'p-4',
+                title: 'Pi',
+                app: 'pi',
+                cwd: '~/coding/tunn',
+                cwdLabel: 'tunn',
+                active: true,
+              ),
+            ],
           ),
+        );
+        final session = await connectedSession(aux);
+        await pumpTouchSidebar(
+          tester,
+          roomController: roomController,
+          session: session,
+        );
+        final expectedTitle = resolveTerminalTabDisplay(
+          session.tabs.single,
+        ).primaryText;
+        expect(expectedTitle, 'tunn');
+        final leaf = find.byKey(
+          const ValueKey('wide-agent-row-mac-studio-p-4'),
+        );
+        expect(
+          find.descendant(of: leaf, matching: find.text(expectedTitle)),
           findsOneWidget,
         );
+        expect(find.textContaining('room agent message'), findsNothing);
+        expect(
+          find.byKey(const ValueKey('wide-leaf-status-mac-studio-p-4')),
+          findsNothing,
+        );
+        expect(find.textContaining('Blocked'), findsNothing);
 
         await tester.pumpWidget(
           MaterialApp(
             home: Scaffold(
-              body: Builder(
-                builder: (context) => TextButton(
-                  onPressed: () => showTerminalTabSelector(
-                    context: context,
-                    session: session,
-                    palette: AppPalette.tunn,
-                    brightness: Brightness.light,
-                  ),
-                  child: const Text('Tabs'),
+              body: ListenableBuilder(
+                listenable: session,
+                builder: (context, _) => TerminalHeader(
+                  session: session,
+                  palette: AppPalette.tunn,
+                  brightness: Brightness.light,
+                  onBack: () {},
+                  showBackButton: false,
+                  onRevealTabInSidebar: () {},
                 ),
               ),
             ),
           ),
         );
-        await tester.tap(find.text('Tabs'));
-        await tester.pumpAndSettle();
         expect(
-          find.descendant(
-            of: find.byKey(terminalTabRowKey('z-3')),
-            matching: find.text('zsh #3'),
-          ),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(
-            of: find.byKey(terminalTabRowKey('z-1')),
-            matching: find.text('zsh · api'),
-          ),
-          findsOneWidget,
+          tester
+              .widget<Text>(
+                find.byKey(const Key('terminal_header_tab_chip_label')),
+              )
+              .data,
+          expectedTitle,
         );
       },
     );
@@ -1333,7 +1839,6 @@ void main() {
             session: session,
             width: sidebarWidth,
             onNewTab: () {},
-            onOpenNodeWeb: (_) {},
           );
           final nodeRow = find.byKey(
             const ValueKey('wide-node-row-mac-studio'),
@@ -1362,26 +1867,22 @@ void main() {
           expect(groupRect.left, closeTo(nodeRect.left, 0.5));
           expect(groupRect.right, closeTo(nodeRect.right, 0.5));
 
-          // Touch node rows keep the 44x44 globe web button, then the inline
-          // + and the 44x48 disclosure target at the trailing edge.
+          // Touch node rows end in the inline + and the 44x48 disclosure
+          // target; the node web action lives in the terminal header.
           final toggle = find.byKey(
             const ValueKey('wide-node-toggle-mac-studio'),
           );
           expect(tester.getSize(toggle).width, greaterThanOrEqualTo(44.0));
           expect(tester.getSize(toggle).height, greaterThanOrEqualTo(44.0));
           expect(tester.getRect(toggle).right, closeTo(nodeRect.right, 0.5));
-          final web = find.byKey(const ValueKey('wide-node-web-mac-studio'));
-          expect(web, findsOneWidget);
-          expect(tester.getSize(web).width, greaterThanOrEqualTo(44.0));
-          expect(tester.getSize(web).height, greaterThanOrEqualTo(44.0));
+          expect(
+            find.byKey(const ValueKey('wide-node-web-mac-studio')),
+            findsNothing,
+          );
           expect(plus, findsOneWidget);
           expect(find.descendant(of: nodeRow, matching: plus), findsOneWidget);
           expect(tester.getSize(plus).width, greaterThanOrEqualTo(44.0));
           expect(tester.getSize(plus).height, greaterThanOrEqualTo(44.0));
-          expect(
-            tester.getRect(web).right,
-            lessThanOrEqualTo(tester.getRect(plus).left),
-          );
           expect(
             tester.getRect(plus).right,
             closeTo(tester.getRect(toggle).left, 0.5),
@@ -1510,9 +2011,7 @@ void main() {
           bottomPadding: 24,
         );
 
-        final sidebarRect = tester.getRect(
-          find.byType(WideWorkspaceSidebar),
-        );
+        final sidebarRect = tester.getRect(find.byType(WideWorkspaceSidebar));
         final dockRect = tester.getRect(
           find.byKey(const ValueKey('wide-sidebar-footer-dock')),
         );
@@ -1776,9 +2275,7 @@ void main() {
           expect(size.height, greaterThanOrEqualTo(44.0));
         }
         expect(tester.getSize(roomSubtitle).width, greaterThanOrEqualTo(120.0));
-        final webHubButton = find.byKey(
-          const ValueKey('wide-sidebar-web-hub'),
-        );
+        final webHubButton = find.byKey(const ValueKey('wide-sidebar-web-hub'));
         final webHubBadge = find.byKey(
           const ValueKey('wide-sidebar-web-hub-badge'),
         );
@@ -1896,17 +2393,19 @@ void main() {
           expect(timeRects[0].right, closeTo(timeRects[1].right, 0.5));
           expect(timeRects[0].right, closeTo(timeRects[2].right, 0.5));
 
-          final dotRects = [
+          final statusRects = [
             for (final id in ['t-1', 't-2', 't-3'])
               tester.getRect(
                 find.byKey(ValueKey('wide-leaf-status-mac-studio-$id')),
               ),
           ];
-          for (final rect in dotRects) {
-            expect(rect.right, lessThan(timeRects[0].left));
+          // Working/done dots and the blocked pill all end at the same gap
+          // before the right-aligned time column.
+          for (final rect in statusRects) {
+            expect(timeRects[0].left - rect.right, closeTo(6.0, 0.5));
           }
-          expect(dotRects[0].center.dx, closeTo(dotRects[1].center.dx, 0.5));
-          expect(dotRects[0].center.dx, closeTo(dotRects[2].center.dx, 0.5));
+          expect(statusRects[0].right, closeTo(statusRects[1].right, 0.5));
+          expect(statusRects[0].right, closeTo(statusRects[2].right, 0.5));
 
           // The active row has no inline close button; a plain shell row has
           // no time/status slot and no dismissible-less close icon.
@@ -1924,29 +2423,35 @@ void main() {
     );
 
     testWidgets(
-      'touch node rows keep the inline 44x44 globe web button beside the 44x48 disclosure target',
+      'touch node rows carry no web button or reserved web slot: only the inline + beside the 44x48 disclosure target',
       (tester) async {
         final roomController = await readyRoomController(info: plainRoom);
         addTearDown(roomController.dispose);
         final aux = plainTabsAux();
         final session = await connectedSession(aux);
-        final opened = <String>[];
         await pumpTouchSidebar(
           tester,
           roomController: roomController,
           session: session,
           onNewTab: () {},
-          onOpenNodeWeb: (node) => opened.add(node.name),
         );
 
         final nodeRow = find.byKey(const ValueKey('wide-node-row-mac-studio'));
-        final web = find.byKey(const ValueKey('wide-node-web-mac-studio'));
-        expect(web, findsOneWidget);
-        expect(tester.getSize(web).width, greaterThanOrEqualTo(44.0));
-        expect(tester.getSize(web).height, greaterThanOrEqualTo(44.0));
+        expect(
+          find.byKey(const ValueKey('wide-node-web-mac-studio')),
+          findsNothing,
+        );
+        expect(
+          find.descendant(
+            of: nodeRow,
+            matching: find.byIcon(Icons.public_rounded),
+          ),
+          findsNothing,
+        );
         final toggle = find.byKey(
           const ValueKey('wide-node-toggle-mac-studio'),
         );
+        final plus = find.byKey(const ValueKey('wide-node-new-tab-mac-studio'));
         expect(tester.getSize(toggle).width, greaterThanOrEqualTo(44.0));
         expect(tester.getSize(toggle).height, greaterThanOrEqualTo(44.0));
         expect(
@@ -1954,18 +2459,15 @@ void main() {
           closeTo(tester.getRect(nodeRow).right, 0.5),
         );
         expect(
-          find.byKey(const ValueKey('wide-node-action-web-mac-studio')),
-          findsNothing,
+          tester.getRect(plus).right,
+          closeTo(tester.getRect(toggle).left, 0.5),
         );
-
-        await tester.tap(web);
-        await tester.pumpAndSettle();
-        expect(opened, ['mac-studio']);
+        expect(tester.takeException(), isNull);
       },
     );
 
     testWidgets(
-      'a childless node keeps an empty disclosure slot so node-row web buttons align',
+      'a childless node keeps an empty disclosure slot so node-row + buttons align',
       (tester) async {
         const room = RoomInfo(
           room: 'dev-room',
@@ -1987,22 +2489,23 @@ void main() {
         addTearDown(roomController.dispose);
         final aux = plainTabsAux();
         final session = await connectedSession(aux);
+        final newTabNodes = <String>[];
         await pumpTouchSidebar(
           tester,
           roomController: roomController,
           session: session,
           onNewTab: () {},
-          onOpenNodeWeb: (_) {},
+          onNewTabForNode: (node) => newTabNodes.add(node.name),
         );
 
-        final parentWeb = find.byKey(
-          const ValueKey('wide-node-web-mac-studio'),
+        final parentPlus = find.byKey(
+          const ValueKey('wide-node-new-tab-mac-studio'),
         );
-        final childlessWeb = find.byKey(
-          const ValueKey('wide-node-web-solobox'),
+        final childlessPlus = find.byKey(
+          const ValueKey('wide-node-new-tab-solobox'),
         );
-        expect(parentWeb, findsOneWidget);
-        expect(childlessWeb, findsOneWidget);
+        expect(parentPlus, findsOneWidget);
+        expect(childlessPlus, findsOneWidget);
         expect(
           find.byKey(const ValueKey('wide-node-toggle-solobox')),
           findsNothing,
@@ -2012,19 +2515,17 @@ void main() {
           findsOneWidget,
         );
         expect(
-          tester.getRect(childlessWeb).right,
-          closeTo(tester.getRect(parentWeb).right, 0.5),
+          tester.getRect(childlessPlus).right,
+          closeTo(tester.getRect(parentPlus).right, 0.5),
         );
-        // Without `onNewTabForNode`, only the active node gets a `+`; the
-        // other row reserves its slot so the globes above still line up.
-        expect(
-          find.byKey(const ValueKey('wide-node-new-tab-mac-studio')),
-          findsOneWidget,
-        );
-        expect(
-          find.byKey(const ValueKey('wide-node-new-tab-solobox')),
-          findsNothing,
-        );
+        for (final name in const ['mac-studio', 'solobox']) {
+          expect(find.byKey(ValueKey('wide-node-web-$name')), findsNothing);
+        }
+
+        await tester.tap(childlessPlus);
+        await tester.pump();
+        expect(newTabNodes, ['solobox']);
+        expect(tester.takeException(), isNull);
       },
     );
 
@@ -2063,7 +2564,7 @@ void main() {
     );
 
     testWidgets(
-      'generic Pi tabs disambiguated by folder do not repeat the qualifier as `Pi · coding · coding`',
+      'generic Pi tabs without a status message read their folder like the phone tab row, never `Pi · coding`',
       (tester) async {
         const room = RoomInfo(
           room: 'dev-room',
@@ -2134,19 +2635,407 @@ void main() {
         expect(
           find.descendant(
             of: find.byKey(const ValueKey('wide-agent-row-mac-studio-p-1')),
-            matching: find.text('Pi · coding'),
+            matching: find.text('coding'),
           ),
           findsOneWidget,
         );
         expect(
           find.descendant(
             of: find.byKey(const ValueKey('wide-agent-row-mac-studio-p-2')),
-            matching: find.text('Pi · ~'),
+            matching: find.text('~'),
           ),
           findsOneWidget,
         );
+        expect(find.textContaining('Pi ·'), findsNothing);
         expect(find.textContaining('coding · coding'), findsNothing);
         expect(find.textContaining('~ · ~'), findsNothing);
+      },
+    );
+  });
+
+  group('sidebar triage filter and rich leaf rows', () {
+    testWidgets(
+      'All / Active / Attention filters the node tree and leaves annotate status pills with their location',
+      (tester) async {
+        const room = RoomInfo(
+          room: 'dev-room',
+          self: 'jue',
+          nodes: [
+            RoomNode(
+              name: 'mac-studio',
+              status: NodeStatus.online,
+              platform: 'darwin/arm64',
+              agents: [
+                RoomAgent(
+                  tab: 't-3',
+                  title: 'deploy',
+                  app: 'codex',
+                  cwdLabel: '~/builds/api',
+                  status: AgentStatus(
+                    state: AgentState.blocked,
+                    kind: AgentBlockedKind.permission,
+                  ),
+                ),
+              ],
+            ),
+            RoomNode(
+              name: 'linux-box',
+              status: NodeStatus.online,
+              platform: 'linux/amd64',
+              agents: [
+                RoomAgent(
+                  tab: 'l-1',
+                  title: 'tests',
+                  app: 'claude',
+                  cwdLabel: '~/builds/runner',
+                  status: AgentStatus(state: AgentState.working, progress: 64),
+                ),
+              ],
+            ),
+            RoomNode(
+              name: 'gpu-box',
+              status: NodeStatus.sleeping,
+              platform: 'linux/amd64',
+            ),
+            RoomNode(
+              name: 'dev-laptop',
+              status: NodeStatus.offline,
+              platform: 'darwin/arm64',
+            ),
+          ],
+        );
+        final roomController = await readyRoomController(info: room);
+        addTearDown(roomController.dispose);
+        final aux = ControllableAuxSession(
+          state: const TermState(
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(
+                id: 't-1',
+                title: 'shell',
+                cwdLabel: '~/tunn.sh',
+                active: true,
+              ),
+              TerminalTab(
+                id: 't-3',
+                title: 'deploy',
+                app: 'codex',
+                cwdLabel: '~/builds/api',
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                ),
+              ),
+            ],
+          ),
+        );
+        final session = await connectedSession(aux);
+        await pumpTouchSidebar(
+          tester,
+          roomController: roomController,
+          session: session,
+        );
+
+        // Blocked leaf shows a labelled status pill and the location line.
+        final blockedRow = find.byKey(
+          const ValueKey('wide-agent-row-mac-studio-t-3'),
+        );
+        expect(
+          find.descendant(of: blockedRow, matching: find.text('Blocked')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: blockedRow, matching: find.text('~/builds/api')),
+          findsOneWidget,
+        );
+        // Working leaf shows its progress next to the ring dot.
+        final workingRow = find.byKey(
+          const ValueKey('wide-agent-row-linux-box-l-1'),
+        );
+        expect(
+          find.descendant(of: workingRow, matching: find.text('64%')),
+          findsOneWidget,
+        );
+
+        // Filter strip exists and defaults to All (every node visible).
+        expect(
+          find.byKey(const ValueKey('wide-sidebar-node-filter')),
+          findsOneWidget,
+        );
+        for (final name in [
+          'mac-studio',
+          'linux-box',
+          'gpu-box',
+          'dev-laptop',
+        ]) {
+          expect(find.byKey(ValueKey('wide-node-row-$name')), findsOneWidget);
+        }
+
+        // Active keeps only online nodes.
+        await tester.tap(
+          find.byKey(const ValueKey('wide-sidebar-filter-active')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('wide-node-row-mac-studio')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('wide-node-row-linux-box')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('wide-node-row-gpu-box')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('wide-node-row-dev-laptop')),
+          findsNothing,
+        );
+
+        // Attention keeps only nodes with blocked / error agents.
+        await tester.tap(
+          find.byKey(const ValueKey('wide-sidebar-filter-attention')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('wide-node-row-mac-studio')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('wide-node-row-linux-box')),
+          findsNothing,
+        );
+
+        // Back to All restores every node.
+        await tester.tap(find.byKey(const ValueKey('wide-sidebar-filter-all')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('wide-node-row-dev-laptop')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('wide-sidebar-filter-empty')),
+          findsNothing,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'an Attention filter with no matching node surfaces the empty state, All restores the tree, and each 36dp segment is a selectable button',
+      (tester) async {
+        final roomController = await readyRoomController(info: plainRoom);
+        addTearDown(roomController.dispose);
+        final session = await connectedSession(plainTabsAux());
+        await pumpTouchSidebar(
+          tester,
+          roomController: roomController,
+          session: session,
+        );
+        final semantics = tester.ensureSemantics();
+
+        final strip = find.byKey(const ValueKey('wide-sidebar-node-filter'));
+        expect(tester.getSize(strip).height, 44.0);
+        final attention = find.byKey(
+          const ValueKey('wide-sidebar-filter-attention'),
+        );
+        expect(tester.getSize(attention).height, 36.0);
+        expect(
+          tester.getSemantics(
+            find.byKey(const ValueKey('wide-sidebar-filter-all')),
+          ),
+          containsSemantics(isButton: true, isSelected: true, label: 'All'),
+        );
+        expect(
+          tester.getSemantics(attention),
+          containsSemantics(
+            isButton: true,
+            isSelected: false,
+            label: 'Attention',
+          ),
+        );
+
+        // No blocked / error agent anywhere: Attention empties the tree.
+        await tester.tap(attention);
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('wide-sidebar-filter-empty')),
+          findsOneWidget,
+        );
+        expect(find.text('No agents need attention.'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('wide-node-row-mac-studio')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('wide-node-row-linux-box')),
+          findsNothing,
+        );
+        expect(
+          tester.getSemantics(attention),
+          containsSemantics(isButton: true, isSelected: true),
+        );
+
+        await tester.tap(find.byKey(const ValueKey('wide-sidebar-filter-all')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('wide-sidebar-filter-empty')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('wide-node-row-mac-studio')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('wide-node-row-linux-box')),
+          findsOneWidget,
+        );
+        semantics.dispose();
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'blocked and error leaves keep the folder on line 2 beside a generic Blocked / Error pill whose tooltip carries the agent message',
+      (tester) async {
+        final roomController = await readyRoomController(info: plainRoom);
+        addTearDown(roomController.dispose);
+        final aux = ControllableAuxSession(
+          state: const TermState(
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(id: 't-1', title: 'shell', active: true),
+              TerminalTab(
+                id: 't-2',
+                title: 'deploy',
+                app: 'codex',
+                cwdLabel: '~/infra',
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.question,
+                  msg: 'Apply the plan to prod?',
+                ),
+              ),
+              TerminalTab(
+                id: 't-3',
+                title: 'migrate',
+                app: 'claude',
+                cwdLabel: '~/db',
+                status: AgentStatus(state: AgentState.error, msg: 'exit 1'),
+              ),
+            ],
+          ),
+        );
+        final session = await connectedSession(aux);
+        await pumpTouchSidebar(
+          tester,
+          roomController: roomController,
+          session: session,
+        );
+
+        String pillTooltip(String tabId) => tester
+            .widget<Tooltip>(
+              find.ancestor(
+                of: find.byKey(ValueKey('wide-leaf-status-mac-studio-$tabId')),
+                matching: find.byType(Tooltip),
+              ),
+            )
+            .message!;
+
+        final blockedRow = find.byKey(
+          const ValueKey('wide-agent-row-mac-studio-t-2'),
+        );
+        expect(
+          find.descendant(of: blockedRow, matching: find.text('Blocked')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: blockedRow, matching: find.text('~/infra')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: blockedRow,
+            matching: find.text('Apply the plan to prod?'),
+          ),
+          findsNothing,
+        );
+        expect(pillTooltip('t-2'), 'Answer: Apply the plan to prod?');
+
+        final errorRow = find.byKey(
+          const ValueKey('wide-agent-row-mac-studio-t-3'),
+        );
+        expect(
+          find.descendant(of: errorRow, matching: find.text('Error')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: errorRow, matching: find.text('~/db')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: errorRow, matching: find.text('exit 1')),
+          findsNothing,
+        );
+        expect(pillTooltip('t-3'), 'Error: exit 1');
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'the active node row reads Resuming instead of its stale route while the link is down',
+      (tester) async {
+        final roomController = await readyRoomController(info: plainRoom);
+        addTearDown(roomController.dispose);
+        final route = ValueNotifier<TunnelRoute?>(
+          const TunnelRoute(
+            kind: TunnelRouteKind.peerRelay,
+            rtt: Duration(milliseconds: 24),
+            link: TunnelLink.up,
+          ),
+        );
+        addTearDown(route.dispose);
+        final aux = ControllableAuxSession(
+          route: route,
+          state: const TermState(
+            muxer: 'herdr',
+            tabs: [TerminalTab(id: 't-1', title: 'shell', active: true)],
+          ),
+        );
+        final session = await connectedSession(aux);
+        await pumpTouchSidebar(
+          tester,
+          roomController: roomController,
+          session: session,
+        );
+        final nodeRow = find.byKey(const ValueKey('wide-node-row-mac-studio'));
+        expect(
+          find.descendant(
+            of: nodeRow,
+            matching: find.text('Peer relay · 24ms'),
+          ),
+          findsOneWidget,
+        );
+
+        route.value = const TunnelRoute(
+          kind: TunnelRouteKind.peerRelay,
+          rtt: Duration(milliseconds: 24),
+          link: TunnelLink.down,
+        );
+        await tester.pump();
+        expect(
+          find.descendant(of: nodeRow, matching: find.text('Resuming')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: nodeRow,
+            matching: find.text('Peer relay · 24ms'),
+          ),
+          findsNothing,
+        );
+        expect(tester.takeException(), isNull);
       },
     );
   });

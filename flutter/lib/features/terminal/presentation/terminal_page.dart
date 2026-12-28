@@ -99,6 +99,7 @@ class TerminalPage extends StatefulWidget {
     this.onCloseEmbedded,
     this.embeddedWorkspaceNav,
     this.onRevealTabInSidebar,
+    this.onOpenNodeWeb,
     super.key,
   });
 
@@ -111,9 +112,9 @@ class TerminalPage extends StatefulWidget {
   /// rather than pushed as a standalone route.
   final bool embedded;
 
-  /// Invoked when the user closes the embedded terminal pane (the header
-  /// close-pane button). Closing the last tab is handled separately so the
-  /// session is only disconnected once the close RPC confirms.
+  /// Invoked when the embedded terminal pane closes (the empty state's back
+  /// action). Closing the last tab is handled separately so the session is
+  /// only disconnected once the close RPC confirms.
   final VoidCallback? onCloseEmbedded;
 
   /// Leading workspace nav cluster (sidebar toggle + Inbox button) rendered in
@@ -121,9 +122,15 @@ class TerminalPage extends StatefulWidget {
   final Widget? embeddedWorkspaceNav;
 
   /// Opens (docked) or floats (overlay) the shell sidebar focused on the
-  /// current tab. Drives the iPad header's current-tab chip, which is shown
-  /// only while [embeddedWorkspaceNav] is (the sidebar is not inline).
+  /// current tab. Drives the iPad header's `node / tab` breadcrumb chip, shown
+  /// whenever the iPad terminal has tabs (docked expanded or collapsed, and
+  /// the overlay).
   final VoidCallback? onRevealTabInSidebar;
+
+  /// Opens the web-service port chooser for the active session's node. The
+  /// shell passes it only while that node is online; the embedded iPad header
+  /// shows its globe action only when it is non-null.
+  final VoidCallback? onOpenNodeWeb;
 
   static const Key tuiCommentPopoverKey = Key(
     'terminal_tui_inline_comment_popover',
@@ -172,9 +179,6 @@ class _TerminalPageState extends State<TerminalPage>
   Uint8List? _recentScreenshotBytes;
   bool _capturingScreenshot = false;
   bool _uploadingPastedText = false;
-  bool? _keyboardBarOverride;
-  String? _blockedBarHiddenScopeKey;
-  bool? _lastThemeKeyboardBar;
   TerminalSessionController? _focusedSession;
   String? _lastScopeKey;
   TerminalSessionController? _lastSnapSession;
@@ -235,9 +239,9 @@ class _TerminalPageState extends State<TerminalPage>
     ]);
   }
 
-  /// Fit Width is always on in the wide embedded iPad workspace, where the
-  /// terminal pane expands with the sidebar.
-  bool get _forceFitWidth => widget.embedded;
+  /// iPad exposes the same Fit Width toggle as phones rather than forcing
+  /// auto-resize on.
+  bool get _forceFitWidth => false;
 
   bool _autoResizeSyncScheduled = false;
   Orientation? _lastOrientation;
@@ -265,46 +269,9 @@ class _TerminalPageState extends State<TerminalPage>
 
   void _handleThemeControllerChanged() {
     _syncAutoResize();
-    final current = widget.themeController.terminalShowKeyboardBar;
-    if (_lastThemeKeyboardBar != null &&
-        _lastThemeKeyboardBar != current &&
-        (_keyboardBarOverride != null || _blockedBarHiddenScopeKey != null) &&
-        mounted) {
-      setState(() {
-        _keyboardBarOverride = null;
-        _blockedBarHiddenScopeKey = null;
-      });
-    }
-    _lastThemeKeyboardBar = current;
   }
 
   bool get _isIosTabletShell => shellLayoutClassOf(context).isTablet;
-
-  /// Only iPad tablet windows honor the keyboard-bar preference; compact
-  /// phones and iPad Slide Over always keep the bar (master behavior).
-  bool get _effectiveKeyboardBarVisible {
-    if (!_isIosTabletShell) {
-      return true;
-    }
-    return _keyboardBarOverride ??
-        widget.themeController.terminalShowKeyboardBar;
-  }
-
-  void _handleToggleKeyboardBar() {
-    final active = widget.workspace.activeSession;
-    if (active != null && active.isActiveTabBlocked) {
-      final scopeKey = TerminalComposeDraftBinder.scopeKeyOf(active);
-      setState(() {
-        _blockedBarHiddenScopeKey = _blockedBarHiddenScopeKey == scopeKey
-            ? null
-            : scopeKey;
-      });
-      return;
-    }
-    final pref = widget.themeController.terminalShowKeyboardBar;
-    final next = !_effectiveKeyboardBarVisible;
-    setState(() => _keyboardBarOverride = next == pref ? null : next);
-  }
 
   @override
   void initState() {
@@ -322,7 +289,6 @@ class _TerminalPageState extends State<TerminalPage>
     _composeController.addListener(_handleComposeControllerChanged);
     widget.workspace.addListener(_handleWorkspaceChanged);
     widget.themeController.addListener(_handleThemeControllerChanged);
-    _lastThemeKeyboardBar = widget.themeController.terminalShowKeyboardBar;
     widget.deps.blockedTargets?.addListener(_handleBlockedTargetsChanged);
     final initialActive = widget.workspace.activeSession;
     _wasActiveTabBlocked = initialActive?.isActiveTabBlocked ?? false;
@@ -397,9 +363,6 @@ class _TerminalPageState extends State<TerminalPage>
     if (oldWidget.themeController != widget.themeController) {
       oldWidget.themeController.removeListener(_handleThemeControllerChanged);
       widget.themeController.addListener(_handleThemeControllerChanged);
-      _lastThemeKeyboardBar = widget.themeController.terminalShowKeyboardBar;
-      _keyboardBarOverride = null;
-      _blockedBarHiddenScopeKey = null;
       _syncAutoResize();
     }
     if (oldWidget.deps.blockedTargets != widget.deps.blockedTargets) {
@@ -581,7 +544,6 @@ class _TerminalPageState extends State<TerminalPage>
       _allowInputLineWhileBlocked = false;
       _blockedScopeKey = null;
       _dismissedWhileBlockedScopeKey = null;
-      _blockedBarHiddenScopeKey = null;
       _dismissNextBlockedPill();
       _wasActiveTabBlocked = false;
       _tuiCommentsController.dismissTransientUi(notify: notifyComments);
@@ -671,9 +633,6 @@ class _TerminalPageState extends State<TerminalPage>
       _showPostUnblockPill();
     }
     final snapRequested = _takePendingSnapToBottom(active);
-    if (!blocked || scopeChanged || sessionChanged || snapRequested) {
-      _blockedBarHiddenScopeKey = null;
-    }
     if (blocked && snapRequested && _allowInputLineWhileBlocked) {
       _allowInputLineWhileBlocked = false;
       _blockedScopeKey = null;
@@ -959,22 +918,11 @@ class _TerminalPageState extends State<TerminalPage>
                 final effectiveAutoResize = _forceFitWidth
                     ? true
                     : widget.themeController.terminalAutoResize;
-                // Only iPad tablet windows honor the keyboard-bar preference
-                // and expose a temporary header toggle; compact phones and iPad
-                // Slide Over always keep the bar (master behavior).
                 final iosTablet = _isIosTabletShell;
                 final activeScopeKey = TerminalComposeDraftBinder.scopeKeyOf(
                   activeSession,
                 );
-                final effectiveKeyboardBarVisible =
-                    _effectiveKeyboardBarVisible;
-                // Blocked tabs keep the blocked keypad reachable even with the
-                // bar OFF; on iPad the header toggle hides only that prompt.
-                final blockedBarHidden =
-                    iosTablet && _blockedBarHiddenScopeKey == activeScopeKey;
-                final keyboardBarVisible = activeSession.isActiveTabBlocked
-                    ? !blockedBarHidden
-                    : effectiveKeyboardBarVisible;
+                const keyboardBarVisible = true;
                 final hasTabs =
                     activeSession.hasMuxer || activeSession.tabs.isNotEmpty;
                 // iPad manages tabs from the sidebar: no wide tab bar (nor
@@ -1014,17 +962,27 @@ class _TerminalPageState extends State<TerminalPage>
                             brightness: brightness,
                             showBackButton: !widget.embedded,
                             leadingWorkspaceNav: embeddedWorkspaceNav,
-                            onClosePane: widget.embedded
-                                ? widget.onCloseEmbedded
-                                : null,
                             onBack: () => Navigator.of(context).pop(),
                             onOpenFiles: () =>
                                 unawaited(_openFilesPanel(activeSession)),
                             onOpenTabs: () =>
                                 unawaited(_openTabSelector(activeSession)),
-                            onRevealTabInSidebar:
-                                iosTablet && embeddedWorkspaceNav != null
+                            onRevealTabInSidebar: iosTablet
                                 ? widget.onRevealTabInSidebar
+                                : null,
+                            onOpenNodeWeb: iosTablet && widget.embedded
+                                ? widget.onOpenNodeWeb
+                                : null,
+                            attentionCount: iosTablet
+                                ? blockedTargets.length
+                                : 0,
+                            onTapAttention:
+                                iosTablet &&
+                                    blockedTargets.isNotEmpty &&
+                                    widget.deps.onSelectBlockedTarget != null
+                                ? () => _handleSelectBlockedTarget(
+                                    blockedTargets.first,
+                                  )
                                 : null,
                             onNewTab: iosTablet && hasTabs
                                 ? () =>
@@ -1044,9 +1002,6 @@ class _TerminalPageState extends State<TerminalPage>
                             onToggleKeyboardCompose:
                                 _handleKeyboardComposeToggle,
                             keyboardBarVisible: keyboardBarVisible,
-                            onToggleKeyboardBar: _isIosTabletShell
-                                ? _handleToggleKeyboardBar
-                                : null,
                           ),
                           Expanded(
                             child: TerminalPane(
@@ -1087,7 +1042,6 @@ class _TerminalPageState extends State<TerminalPage>
                                 hasRecentScreenshot:
                                     _recentScreenshotBytes != null,
                                 queuedCommentCount: activeTuiComments.length,
-                                showComposeUpload: widget.embedded,
                               ),
                               callbacks: TerminalPaneCallbacks(
                                 onTapTerminal: () {

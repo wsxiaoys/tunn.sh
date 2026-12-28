@@ -394,19 +394,6 @@ class _TerminalAppearanceControls extends StatelessWidget {
                   value: controller.terminalInputLineMode,
                   onChanged: controller.setTerminalInputLineMode,
                 ),
-                Divider(height: 1, color: colorScheme.outlineVariant),
-                SwitchListTile(
-                  secondary: const Icon(Icons.keyboard_alt_outlined),
-                  title: const Text('Show virtual keyboard bar'),
-                  subtitle: Text(
-                    'Display the on-screen shortcut key strip below the terminal.',
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                  value: controller.terminalShowKeyboardBar,
-                  onChanged: controller.setTerminalShowKeyboardBar,
-                ),
               ],
             ),
           ),

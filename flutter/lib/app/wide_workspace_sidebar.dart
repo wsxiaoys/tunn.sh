@@ -16,9 +16,11 @@ import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/relay_host_key_dialog.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_tab_labels.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_tab_display.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart'
+    show tunnelRouteLabel;
 
 /// Whether any online node in [room] currently has a blocked agent. Shared by
 /// the sidebar footer and the workspace toolbar Inbox button so their badges
@@ -40,21 +42,37 @@ typedef WideOpenTerminalCallback = void Function(RoomNode node, String? tabId);
 
 enum _WideSidebarMenuAction { roomInfo, network, feedback, disconnect }
 
+/// The node-tree triage filter under `NODES`: all nodes, online/active nodes,
+/// or nodes with an agent needing attention (blocked / error).
+enum _WideNodeFilter { all, active, attention }
+
 const Color _onlineDotColor = Color(0xFF22C55E);
 const Color _sleepingDotColor = Color(0xFFF59E0B);
 
-/// The ` · ` / ` / ` joints [resolveAgentLocationLabel] places between a path
-/// and a workspace label.
-final RegExp _locationSeparatorPattern = RegExp(r'\s+[·/]\s+');
+/// The sidebar background used by both the expanded tree and its slim rail,
+/// so collapsing the sidebar does not change the surface tone beside the
+/// terminal.
+Color wideSidebarBackground(AppPalette palette, Brightness brightness) =>
+    brightness == Brightness.dark
+    ? Color.lerp(
+        palette.canvasFor(brightness),
+        palette.panelFor(brightness),
+        0.85,
+      )!
+    : Color.lerp(
+        palette.canvasFor(brightness),
+        palette.hairlineFor(brightness),
+        0.22,
+      )!;
 
 /// Dedicated standalone tree sidebar for the wide iPad workspace.
 ///
 /// Renders a brand row (with the sidebar toggle), a `ROOM` section with a
-/// transparent room summary block, a collapsible `NODES → tabs` tree whose
-/// active leaf follows the active session's tab, and a bottom utility dock
-/// with the Inbox drawer trigger above Appearance. `ROOM` and `NODES` are
-/// separated by generous spacing only (no hairline); the dock keeps its 1px
-/// top hairline.
+/// transparent room summary block, a collapsible `NODES → tabs` tree (with an
+/// All / Active / Attention triage filter) whose active leaf follows the active
+/// session's tab, and a bottom utility dock with the Inbox drawer trigger above
+/// Appearance. `ROOM` and `NODES` are separated by generous spacing only (no
+/// hairline); the dock keeps its 1px top hairline.
 ///
 /// The tree is the iPad's primary tab manager: every live leaf swipes left
 /// (or long-presses) to close, and every online node row carries an inline `+`
@@ -76,7 +94,6 @@ class WideWorkspaceSidebar extends StatefulWidget {
     this.onSendFeedback,
     this.activeWebTabCount = 0,
     this.onOpenWebHub,
-    this.onOpenNodeWeb,
     this.onToggleSidebar,
     this.onDismissRequested,
     this.presentedAsOverlay = false,
@@ -109,7 +126,6 @@ class WideWorkspaceSidebar extends StatefulWidget {
   final VoidCallback? onSendFeedback;
   final int activeWebTabCount;
   final VoidCallback? onOpenWebHub;
-  final ValueChanged<RoomNode>? onOpenNodeWeb;
 
   /// Hides the sidebar; shown as the `sidebar.left` button on the brand row.
   final VoidCallback? onToggleSidebar;
@@ -160,7 +176,7 @@ class _WideLeaf {
     required this.tabId,
     required this.primaryText,
     this.secondaryText = '',
-    this.secondaryIsUrgent = false,
+    this.statusDetail = '',
     this.harness = '',
     this.status,
     this.relativeTime = '',
@@ -170,8 +186,14 @@ class _WideLeaf {
 
   final String tabId;
   final String primaryText;
+
+  /// The muted location line (cwd / workspace); every leaf state, including
+  /// blocked and error, keeps it on line 2.
   final String secondaryText;
-  final bool secondaryIsUrgent;
+
+  /// The agent's own status message (a blocked agent's question, an error),
+  /// surfaced in the status pill's tooltip instead of the location line.
+  final String statusDetail;
 
   /// Harness id for [AgentHarnessIcon]; empty for a plain shell tab.
   final String harness;
@@ -193,6 +215,7 @@ class _WideLeaf {
 
 class _WideWorkspaceSidebarState extends State<WideWorkspaceSidebar> {
   final Set<String> _collapsedNodes = <String>{};
+  _WideNodeFilter _nodeFilter = _WideNodeFilter.all;
   late Listenable _listenable;
 
   @override
@@ -240,17 +263,23 @@ class _WideWorkspaceSidebarState extends State<WideWorkspaceSidebar> {
   }
 
   Color _sidebarBackground(Brightness brightness) =>
-      brightness == Brightness.dark
-      ? Color.lerp(
-          widget.palette.canvasFor(brightness),
-          widget.palette.panelFor(brightness),
-          0.85,
-        )!
-      : Color.lerp(
-          widget.palette.canvasFor(brightness),
-          widget.palette.hairlineFor(brightness),
-          0.22,
-        )!;
+      wideSidebarBackground(widget.palette, brightness);
+
+  bool _nodeNeedsAttention(
+    RoomNode node,
+    TerminalSessionController? session,
+    DateTime now,
+  ) {
+    final leaves = _leavesFor(
+      node,
+      _isSessionNode(node, session) ? session : null,
+      now,
+    );
+    return leaves.any(
+      (leaf) =>
+          leaf.state == AgentState.blocked || leaf.state == AgentState.error,
+    );
+  }
 
   Future<void> _handleDisconnect() async {
     if (widget.hasOpenWork()) {
@@ -396,6 +425,17 @@ class _WideWorkspaceSidebarState extends State<WideWorkspaceSidebar> {
     ];
     final now = widget.clock();
     final session = _visibleSession;
+    final visibleNodes = switch (_nodeFilter) {
+      _WideNodeFilter.all => orderedNodes,
+      _WideNodeFilter.active => [
+        for (final node in orderedNodes)
+          if (node.online) node,
+      ],
+      _WideNodeFilter.attention => [
+        for (final node in orderedNodes)
+          if (_nodeNeedsAttention(node, session, now)) node,
+      ],
+    };
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(10, 12, 10, 12),
@@ -407,6 +447,15 @@ class _WideWorkspaceSidebarState extends State<WideWorkspaceSidebar> {
           brightness: brightness,
           padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
         ),
+        if (orderedNodes.isNotEmpty) ...[
+          _WideNodeFilterStrip(
+            selected: _nodeFilter,
+            palette: palette,
+            brightness: brightness,
+            onChanged: (filter) => setState(() => _nodeFilter = filter),
+          ),
+          const SizedBox(height: 8),
+        ],
         if (orderedNodes.isEmpty)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
@@ -416,8 +465,19 @@ class _WideWorkspaceSidebarState extends State<WideWorkspaceSidebar> {
               style: TextStyle(color: muted, fontSize: 12.5, height: 1.4),
             ),
           )
+        else if (visibleNodes.isEmpty)
+          Padding(
+            key: const ValueKey('wide-sidebar-filter-empty'),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+            child: Text(
+              _nodeFilter == _WideNodeFilter.attention
+                  ? 'No agents need attention.'
+                  : 'No active nodes right now.',
+              style: TextStyle(color: muted, fontSize: 12.5, height: 1.4),
+            ),
+          )
         else
-          for (final node in orderedNodes)
+          for (final node in visibleNodes)
             _buildNodeBranch(
               node: node,
               session: _isSessionNode(node, session) ? session : null,
@@ -463,11 +523,9 @@ class _WideWorkspaceSidebarState extends State<WideWorkspaceSidebar> {
     }
     final agentsByTab = {for (final agent in node.agents) agent.tab: agent};
     if (session != null && session.hasMuxer && session.tabs.isNotEmpty) {
-      final tabs = session.tabs;
-      final labels = terminalTabLabels(tabs);
       return [
-        for (var i = 0; i < tabs.length; i++)
-          _leafForTab(tabs[i], labels[i], agentsByTab[tabs[i].id], now),
+        for (final tab in session.tabs)
+          _leafForTab(tab, agentsByTab[tab.id], now),
       ];
     }
     final cachedTabs =
@@ -475,16 +533,9 @@ class _WideWorkspaceSidebarState extends State<WideWorkspaceSidebar> {
         const <TerminalTab>[];
     if (cachedTabs.isNotEmpty) {
       final cachedTabIds = {for (final tab in cachedTabs) tab.id};
-      final labels = terminalTabLabels(cachedTabs);
       return [
-        for (var i = 0; i < cachedTabs.length; i++)
-          _leafForTab(
-            cachedTabs[i],
-            labels[i],
-            agentsByTab[cachedTabs[i].id],
-            now,
-            cached: true,
-          ),
+        for (final tab in cachedTabs)
+          _leafForTab(tab, agentsByTab[tab.id], now, cached: true),
         for (final agent in node.agents)
           if (!cachedTabIds.contains(agent.tab)) _roomAgentLeaf(agent, now),
       ];
@@ -504,43 +555,34 @@ class _WideWorkspaceSidebarState extends State<WideWorkspaceSidebar> {
     now: now,
   );
 
-  /// A leaf for muxer [tab], named by its shared [tabLabel]
-  /// ([terminalTabLabels]). A live tab ([cached] false) is selected in place
-  /// on the active session; a [cached] tab of a non-active node reopens that
-  /// node on the tab and prefers the room [agent]'s fresher status and age.
+  /// A leaf for muxer [tab], titled like the tab selector row and the header
+  /// chip ([resolveTerminalTabDisplay]). A live tab ([cached] false) is
+  /// selected in place on the active session and reads only its own fields,
+  /// so its title, status and age match the header chip and the phone tab
+  /// selector exactly. A [cached] tab of a non-active node reopens that node
+  /// on the tab and prefers the room [agent]'s fresher status and age.
   _WideLeaf _leafForTab(
     TerminalTab tab,
-    TerminalTabLabel tabLabel,
     RoomAgent? agent,
     DateTime now, {
     bool cached = false,
   }) {
     final pending = TerminalSessionController.isPendingTabId(tab.id);
-    if (agent != null) {
-      // The live tab carries the freshest status and location (the room poll
-      // can lag behind a `cd`); the room agent fills in the friendlier title
-      // and any location field the live tab omits. A cached tab is a frozen
-      // snapshot, so the polled room agent wins there.
-      String location(String tabValue, String agentValue) {
-        if (!cached && tabValue.trim().isNotEmpty) {
-          return tabValue;
-        }
-        return agentValue.isNotEmpty ? agentValue : tabValue;
-      }
+    if (cached && agent != null) {
+      // A cached tab is a frozen snapshot, so the polled room agent wins.
+      String field(String tabValue, String agentValue) =>
+          agentValue.isNotEmpty ? agentValue : tabValue;
 
-      final status = cached ? agent.status : (tab.status ?? agent.status);
-      final tabSince = tab.status?.since ?? '';
       return _agentLeaf(
         tabId: tab.id,
-        title: agent.title.isNotEmpty ? agent.title : tab.title,
-        app: agent.app.isNotEmpty ? agent.app : tab.app,
-        status: status,
-        cwd: location(tab.cwd, agent.cwd),
-        cwdLabel: location(tab.cwdLabel, agent.cwdLabel),
-        workspaceLabel: location(tab.workspaceLabel, agent.workspaceLabel),
-        since: !cached && tabSince.isNotEmpty ? tabSince : agent.effectiveSince,
-        tabLabel: tabLabel,
-        liveTab: !cached,
+        title: field(tab.title, agent.title),
+        app: field(tab.app, agent.app),
+        status: agent.status,
+        cwd: field(tab.cwd, agent.cwd),
+        cwdLabel: field(tab.cwdLabel, agent.cwdLabel),
+        workspaceLabel: field(tab.workspaceLabel, agent.workspaceLabel),
+        since: agent.effectiveSince,
+        liveTab: false,
         pending: pending,
         now: now,
       );
@@ -555,33 +597,27 @@ class _WideWorkspaceSidebarState extends State<WideWorkspaceSidebar> {
         cwdLabel: tab.cwdLabel,
         workspaceLabel: tab.workspaceLabel,
         since: tab.status?.since ?? '',
-        tabLabel: tabLabel,
         liveTab: !cached,
         pending: pending,
         now: now,
       );
     }
+    final primaryText = resolveTerminalTabDisplay(tab).primaryText;
     final location = tab.cwdLabel.trim();
     return _WideLeaf(
       tabId: tab.id,
-      primaryText: tabLabel.text,
-      secondaryText: location == tabLabel.base || location == tabLabel.qualifier
-          ? ''
-          : location,
+      primaryText: primaryText,
+      secondaryText: location == primaryText ? '' : location,
       liveTab: !cached,
       pending: pending,
     );
   }
 
-  /// Builds an agent leaf. A [tabLabel] (the tab's shared label) prefixes the
-  /// agent's display title as `label · title` whenever they differ, so the
-  /// leaf names the same tab as the iPad header chip;
-  /// a disambiguated label also appends its qualifier (`· api` / `#2`).
+  /// Builds an agent leaf titled by [resolveAgentRowDisplay]'s primary text,
+  /// the same title the phone tab selector row shows.
   ///
-  /// The inline location is dropped when it only repeats the title (`work`
-  /// beside `~/c/work`), and a home-directory title (`~`) whose location just
-  /// adds the workspace (`~ · work`) is named by that workspace instead, so a
-  /// leaf never reads `2 · ~  ~ · work`.
+  /// The location line is dropped when it only repeats the title (`work`
+  /// beside `~/c/work`).
   _WideLeaf _agentLeaf({
     required String tabId,
     required String title,
@@ -592,7 +628,6 @@ class _WideWorkspaceSidebarState extends State<WideWorkspaceSidebar> {
     required String workspaceLabel,
     required String since,
     required DateTime now,
-    TerminalTabLabel? tabLabel,
     bool liveTab = false,
     bool pending = false,
   }) {
@@ -605,57 +640,31 @@ class _WideWorkspaceSidebarState extends State<WideWorkspaceSidebar> {
       cwdLabel: cwdLabel,
       workspaceLabel: workspaceLabel,
     );
-    var name = display.primaryText;
+    final name = display.primaryText;
     var location = resolveAgentLocationLabel(
       workspaceLabel: workspaceLabel,
       cwd: cwd,
       cwdLabel: cwdLabel,
       primaryText: name,
     );
-    if (name == '~' && location.contains('~')) {
-      final workspaceParts = location
-          .split(_locationSeparatorPattern)
-          .map((part) => part.trim())
-          .where((part) => part.isNotEmpty && part != '~')
-          .toList();
-      if (workspaceParts.isNotEmpty) {
-        name = workspaceParts.join(' · ');
-      }
-      location = '';
-    } else if (location == name || location.endsWith('/$name')) {
+    if (location == name || location.endsWith('/$name')) {
       location = '';
     }
-    // A blocked agent's explicit question beats its location on the one line.
-    final showBlockedMsg =
-        (status?.isBlocked ?? false) &&
-        display.secondaryMsg != null &&
-        !display.secondaryIsBlockedFallback &&
-        !display.secondaryIsPrevMsg;
-    final trimmedTabLabel = tabLabel?.base.trim() ?? '';
-    final namedText = trimmedTabLabel.isEmpty || trimmedTabLabel == name
-        ? name
-        : '$trimmedTabLabel · $name';
-    // A generic harness title like `Pi` resolves its display `name` to the
-    // folder (`coding`), which is also the disambiguating qualifier. That
-    // already puts the qualifier in `namedText`; decorating it again would
-    // read `Pi · coding · coding`.
-    final qualifier = tabLabel?.qualifier ?? '';
-    final alreadyQualified =
-        qualifier.isNotEmpty &&
-        (name == qualifier ||
-            namedText == qualifier ||
-            namedText.endsWith(' · $qualifier'));
-    final primaryText = alreadyQualified
-        ? namedText
-        : (tabLabel?.decorate(namedText) ?? namedText);
-    if (tabLabel != null && location == qualifier) {
-      location = '';
-    }
+    // Line 2 always keeps the location; a blocked / error agent's own message
+    // moves to the status pill's tooltip.
+    final statusDetail =
+        (status?.state == AgentState.blocked ||
+                status?.state == AgentState.error) &&
+            display.secondaryMsg != null &&
+            !display.secondaryIsBlockedFallback &&
+            !display.secondaryIsPrevMsg
+        ? display.secondaryMsg!
+        : '';
     return _WideLeaf(
       tabId: tabId,
-      primaryText: primaryText,
-      secondaryText: showBlockedMsg ? display.secondaryMsg! : location,
-      secondaryIsUrgent: showBlockedMsg,
+      primaryText: name,
+      secondaryText: location,
+      statusDetail: statusDetail,
       harness: app,
       status: status,
       relativeTime: since.isEmpty
@@ -870,6 +879,13 @@ class _WideWorkspaceSidebarState extends State<WideWorkspaceSidebar> {
     // separate row below the leaves, so switching/collapsing nodes never
     // inserts or removes height in the tree.
     final newTabAction = _newTabActionFor(node, session);
+    final route = session?.tunnelRoute;
+    // A detached transport reads `Resuming` like the header's route badge.
+    final routeLabel = route == null
+        ? null
+        : route.linkDown
+        ? 'Resuming'
+        : tunnelRouteLabel(route);
 
     final isDark = brightness == Brightness.dark;
     final groupTint = widget.palette
@@ -895,14 +911,12 @@ class _WideWorkspaceSidebarState extends State<WideWorkspaceSidebar> {
           expanded: isExpanded,
           attentionState: attentionState,
           blockedCount: blockedCount,
+          routeLabel: routeLabel,
           onToggleExpanded: hasLeaves
               ? () => _toggleNodeExpanded(node.name)
               : null,
           onOpenTerminal: (node.online || node.sleeping)
               ? () => widget.onOpenTerminal(node, null)
-              : null,
-          onOpenNodeWeb: node.online && widget.onOpenNodeWeb != null
-              ? () => widget.onOpenNodeWeb!(node)
               : null,
           onNewTab: newTabAction,
         ),
@@ -1014,7 +1028,92 @@ class _WideSectionHeader extends StatelessWidget {
   }
 }
 
-/// Caps a node's child leaves at [maxHeight] (about six rows) and scrolls them
+/// The All / Active / Attention triage strip under `NODES`, styled as one
+/// compact segmented control so many nodes can be narrowed in a single tap.
+/// Each 36dp segment is exposed to assistive tech as a selectable button.
+class _WideNodeFilterStrip extends StatelessWidget {
+  const _WideNodeFilterStrip({
+    required this.selected,
+    required this.palette,
+    required this.brightness,
+    required this.onChanged,
+  });
+
+  final _WideNodeFilter selected;
+  final AppPalette palette;
+  final Brightness brightness;
+  final ValueChanged<_WideNodeFilter> onChanged;
+
+  /// The strip's total height: 36dp segments inside a 1dp border and a 3dp
+  /// inset.
+  static const double height = 44;
+
+  @override
+  Widget build(BuildContext context) {
+    final foreground = palette.foregroundFor(brightness);
+    final muted = palette.mutedForegroundFor(brightness);
+    final accent = palette.accentFor(brightness);
+    final isDark = brightness == Brightness.dark;
+    final labels = const {
+      _WideNodeFilter.all: 'All',
+      _WideNodeFilter.active: 'Active',
+      _WideNodeFilter.attention: 'Attention',
+    };
+    return Container(
+      key: const ValueKey('wide-sidebar-node-filter'),
+      height: height,
+      decoration: BoxDecoration(
+        color: foreground.withValues(alpha: isDark ? 0.045 : 0.035),
+        borderRadius: BorderRadius.circular(9),
+        border: Border.all(color: palette.hairlineFor(brightness)),
+      ),
+      padding: const EdgeInsets.all(3),
+      child: Row(
+        children: [
+          for (final filter in _WideNodeFilter.values)
+            Expanded(
+              child: Semantics(
+                button: true,
+                selected: selected == filter,
+                child: Material(
+                  type: MaterialType.transparency,
+                  borderRadius: BorderRadius.circular(7),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    key: ValueKey('wide-sidebar-filter-${filter.name}'),
+                    onTap: () => onChanged(filter),
+                    child: ColoredBox(
+                      color: selected == filter
+                          ? accent.withValues(alpha: isDark ? 0.18 : 0.13)
+                          : Colors.transparent,
+                      child: Center(
+                        child: Text(
+                          labels[filter]!,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: selected == filter ? accent : muted,
+                            fontSize: 12,
+                            fontWeight: selected == filter
+                                ? FontWeight.w700
+                                : FontWeight.w500,
+                            letterSpacing: -0.1,
+                            height: 1.1,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Caps a node's child leaves at [maxHeight] (about five rows) and scrolls them
 /// independently, so one busy node never pushes the other nodes off the
 /// sidebar.
 class _WideNodeLeavesScroller extends StatefulWidget {
@@ -1027,10 +1126,12 @@ class _WideNodeLeavesScroller extends StatefulWidget {
   final List<Widget> children;
   final double maxHeight;
 
-  static const double defaultMaxHeight = 220;
+  /// About five of the 50dp leaf rows ([_WideLeafRow.touchHeight] plus its
+  /// [_WideLeafRow.verticalGap] above and below).
+  static const double defaultMaxHeight = 250;
 
-  /// The touch sidebar's active node: about 5.5 of its 46dp leaves.
-  static const double touchActiveMaxHeight = 252;
+  /// The touch sidebar's active node: about 5.5 of its 50dp leaf rows.
+  static const double touchActiveMaxHeight = 275;
 
   @override
   State<_WideNodeLeavesScroller> createState() =>
@@ -1622,9 +1723,9 @@ class _WideNodeRow extends StatefulWidget {
     required this.expanded,
     this.attentionState,
     this.blockedCount = 0,
+    this.routeLabel,
     this.onToggleExpanded,
     this.onOpenTerminal,
-    this.onOpenNodeWeb,
     this.onNewTab,
     super.key,
   });
@@ -1649,15 +1750,18 @@ class _WideNodeRow extends StatefulWidget {
   /// Blocked leaves under the node; a touch node shows the count beside its
   /// attention dot (even while expanded).
   final int blockedCount;
+
+  /// Live route hint for the active node (`Direct · 8ms`, `Peer relay · 24ms`,
+  /// or `Resuming` while the link is down), shown in place of the platform
+  /// when the node hosts the active session.
+  final String? routeLabel;
   final VoidCallback? onToggleExpanded;
   final VoidCallback? onOpenTerminal;
-  final VoidCallback? onOpenNodeWeb;
 
   /// Touch only: opens the new-tab flow on this online node.
   final VoidCallback? onNewTab;
 
-  /// Touch width of the trailing `+` slot; reserved even when the node has no
-  /// `+` so the web globes beside it line up across node rows.
+  /// Touch width of the trailing `+` button.
   static const double touchNewTabSlotWidth = 44;
 
   /// Node row height; leaves are deliberately slimmer ([_WideLeafRow.height]).
@@ -1768,7 +1872,7 @@ class _WideNodeRowState extends State<_WideNodeRow> {
                   )
                 else
                   // Keep the disclosure slot empty for childless nodes so
-                  // trailing web buttons line up across all node rows.
+                  // the trailing `+` buttons line up across all node rows.
                   SizedBox(
                     width: _WideNodeRow.chevronSlotWidth,
                     height: _WideNodeRow.height,
@@ -1870,7 +1974,8 @@ class _WideNodeRowState extends State<_WideNodeRow> {
                 Text(
                   switch (node.status) {
                     NodeStatus.online =>
-                      node.platform.isEmpty ? 'online' : node.platform,
+                      widget.routeLabel ??
+                          (node.platform.isEmpty ? 'online' : node.platform),
                     NodeStatus.sleeping => 'sleeps · wakes on connect',
                     NodeStatus.offline => 'offline',
                   },
@@ -1900,28 +2005,7 @@ class _WideNodeRowState extends State<_WideNodeRow> {
                     ),
             ),
           ],
-          // Trailing actions read `[web] [+]`, with `+` nearest the
-          // disclosure chevron.
-          if (online && widget.onOpenNodeWeb != null) ...[
-            IconButton(
-              key: ValueKey('wide-node-web-${node.name}'),
-              tooltip: 'Open web service on ${node.name}',
-              onPressed: widget.onOpenNodeWeb,
-              padding: EdgeInsets.zero,
-              style: IconButton.styleFrom(
-                minimumSize: const Size.square(44),
-                fixedSize: const Size.square(44),
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                hoverColor: foreground.withValues(alpha: 0.08),
-              ),
-              icon: Icon(Icons.public_rounded, size: 16, color: muted),
-            ),
-            if (widget.onNewTab == null)
-              const SizedBox(width: _WideNodeRow.touchNewTabSlotWidth),
-          ],
+          // The `+` sits nearest the disclosure chevron.
           if (widget.onNewTab != null)
             Semantics(
               button: true,
@@ -1999,8 +2083,9 @@ class _WideLeafRow extends StatefulWidget {
   /// Gap above and below each leaf pill.
   static const double verticalGap = 1;
 
-  /// Leaf pill height: a >= 44dp tap target.
-  static const double touchHeight = 44;
+  /// Leaf pill height: a >= 44dp tap target with a title line and an
+  /// optional muted location line.
+  static const double touchHeight = 48;
 
   /// Left and right inset of a leaf pill inside the expanded node group card:
   /// the same 8dp as the node icon well's leading edge and the header
@@ -2160,7 +2245,6 @@ class _WideLeafRowState extends State<_WideLeafRow> {
         ? null
         : agentStatusDotColor(state, palette, brightness);
     final enabled = widget.onTap != null;
-    final hasTrailingMeta = leaf.relativeTime.isNotEmpty || dotColor != null;
     final hasTime = leaf.relativeTime.isNotEmpty;
 
     final bgColor = widget.active
@@ -2176,6 +2260,54 @@ class _WideLeafRowState extends State<_WideLeafRow> {
         : foreground.withValues(alpha: 0.88);
     final radius = BorderRadius.circular(_WideLeafRow.pillRadius);
     final keySuffix = '${widget.nodeName}-${leaf.tabId}';
+
+    Widget? statusWidget;
+    if (state != null) {
+      if (urgentColor != null) {
+        final pillLabel = agentStatusPillLabel(leaf.status!);
+        statusWidget = Tooltip(
+          message: leaf.statusDetail.isEmpty
+              ? pillLabel
+              : '$pillLabel: ${leaf.statusDetail}',
+          child: TunnStatusPill(
+            key: ValueKey('wide-leaf-status-$keySuffix'),
+            label: state == AgentState.blocked ? 'Blocked' : 'Error',
+            color: urgentColor,
+            compact: true,
+          ),
+        );
+      } else if (dotColor != null) {
+        final progress = leaf.status?.progress;
+        final showProgress = state == AgentState.working && progress != null;
+        statusWidget = Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (showProgress) ...[
+              Text(
+                '$progress%',
+                style: TextStyle(
+                  color: muted,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w500,
+                  height: 1.15,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+              const SizedBox(width: 4),
+            ],
+            Tooltip(
+              message: agentStatusPillLabel(leaf.status!),
+              child: AgentStatusDot(
+                key: ValueKey('wide-leaf-status-$keySuffix'),
+                color: dotColor,
+                size: 7,
+                outlined: agentStatusDotIsRing(state),
+              ),
+            ),
+          ],
+        );
+      }
+    }
 
     Widget pill = MouseRegion(
       cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
@@ -2215,72 +2347,76 @@ class _WideLeafRowState extends State<_WideLeafRow> {
                       ),
                     const SizedBox(width: _WideLeafRow.iconGap),
                     Expanded(
-                      child: Text.rich(
-                        TextSpan(
-                          text: leaf.primaryText,
-                          children: [
-                            if (leaf.secondaryText.isNotEmpty)
-                              TextSpan(
-                                text: '  ${leaf.secondaryText}',
-                                style: TextStyle(
-                                  color:
-                                      leaf.secondaryIsUrgent &&
-                                          urgentColor != null
-                                      ? urgentColor
-                                      : muted,
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w400,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  leaf.primaryText,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: labelColor,
+                                    fontSize: 13,
+                                    fontWeight: widget.active
+                                        ? FontWeight.w600
+                                        : FontWeight.w500,
+                                    letterSpacing: -0.1,
+                                    height: 1.2,
+                                  ),
                                 ),
                               ),
+                              if (statusWidget != null) ...[
+                                const SizedBox(width: 6),
+                                statusWidget,
+                              ],
+                              if (hasTime) ...[
+                                const SizedBox(
+                                  width: _WideLeafRow.timeStatusGap,
+                                ),
+                                ConstrainedBox(
+                                  constraints: const BoxConstraints(
+                                    minWidth: _WideLeafRow.timeMinWidth,
+                                  ),
+                                  child: Text(
+                                    leaf.relativeTime,
+                                    key: ValueKey('wide-leaf-time-$keySuffix'),
+                                    textAlign: TextAlign.right,
+                                    maxLines: 1,
+                                    style: TextStyle(
+                                      color: muted,
+                                      fontSize: 11,
+                                      height: 1.15,
+                                      fontFeatures: const [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                          if (leaf.secondaryText.isNotEmpty) ...[
+                            const SizedBox(height: 1),
+                            Text(
+                              leaf.secondaryText,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: muted,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w400,
+                                height: 1.15,
+                              ),
+                            ),
                           ],
-                        ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: labelColor,
-                          fontSize: 13,
-                          fontWeight: widget.active
-                              ? FontWeight.w600
-                              : FontWeight.w500,
-                          letterSpacing: -0.1,
-                        ),
+                        ],
                       ),
                     ),
-                    if (hasTrailingMeta) ...[
-                      if (dotColor != null) ...[
-                        const SizedBox(width: 6),
-                        Tooltip(
-                          message: agentStatusPillLabel(leaf.status!),
-                          child: AgentStatusDot(
-                            key: ValueKey('wide-leaf-status-$keySuffix'),
-                            color: dotColor,
-                            size: 7,
-                            outlined: agentStatusDotIsRing(state!),
-                          ),
-                        ),
-                      ],
-                      if (hasTime) ...[
-                        const SizedBox(width: _WideLeafRow.timeStatusGap),
-                        ConstrainedBox(
-                          constraints: const BoxConstraints(
-                            minWidth: _WideLeafRow.timeMinWidth,
-                          ),
-                          child: Text(
-                            leaf.relativeTime,
-                            key: ValueKey('wide-leaf-time-$keySuffix'),
-                            textAlign: TextAlign.right,
-                            maxLines: 1,
-                            style: TextStyle(
-                              color: muted,
-                              fontSize: 11,
-                              fontFeatures: const [
-                                FontFeature.tabularFigures(),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
-                    ],
                   ],
                 ),
               ),
@@ -2456,6 +2592,381 @@ class _WideSidebarFooter extends StatelessWidget {
               onTap: onOpenAppearance,
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// The 56dp sidebar rail for the iPad workspace (docked with the sidebar
+/// collapsed, and portrait overlay behind the slide-over sidebar): keeps the
+/// sidebar toggle, Inbox badge, one-tap node tiles (initials + status dot +
+/// attention badge), Quick Switcher, Appearance and the light/dark toggle
+/// reachable while the terminal gets the rest of the width.
+class WideSidebarRail extends StatelessWidget {
+  const WideSidebarRail({
+    required this.controller,
+    required this.palette,
+    required this.brightness,
+    required this.inboxCount,
+    required this.hasBlockedAgent,
+    required this.onToggleSidebar,
+    required this.onOpenInbox,
+    required this.onOpenAppearance,
+    this.activeSession,
+    this.onOpenQuickSwitch,
+    this.onOpenTerminal,
+    this.onToggleTheme,
+    this.toggleKey = const ValueKey('wide-sidebar-toggle'),
+    super.key,
+  });
+
+  /// The rail's fixed width.
+  static const double width = 56;
+
+  final RoomController controller;
+  final AppPalette palette;
+  final Brightness brightness;
+  final int inboxCount;
+  final bool hasBlockedAgent;
+  final TerminalSessionController? activeSession;
+  final VoidCallback onToggleSidebar;
+  final VoidCallback onOpenInbox;
+  final VoidCallback onOpenAppearance;
+  final VoidCallback? onOpenQuickSwitch;
+  final WideOpenTerminalCallback? onOpenTerminal;
+  final VoidCallback? onToggleTheme;
+  final Key toggleKey;
+
+  bool _isSessionNode(RoomNode node, TerminalSessionController? session) {
+    if (session == null || session.lastTabClosed) return false;
+    final hostId = session.host.id;
+    return hostId == node.name || hostId == roomNodeHostId(node.name);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final session = activeSession;
+    final listenable = session == null
+        ? controller
+        : Listenable.merge([controller, session]);
+    final sidebarBg = wideSidebarBackground(palette, brightness);
+    return Material(
+      color: sidebarBg,
+      // A 1px trailing hairline separates the rail from the terminal (the
+      // surfaces are close in tone, especially in dark mode).
+      child: Container(
+        key: const ValueKey('wide-rail-divider'),
+        width: width,
+        decoration: BoxDecoration(
+          border: Border(
+            right: BorderSide(color: palette.hairlineFor(brightness)),
+          ),
+        ),
+        child: ListenableBuilder(
+          listenable: listenable,
+          builder: (context, _) {
+            final room = controller.room;
+            final muted = palette.mutedForegroundFor(brightness);
+            final foreground = palette.foregroundFor(brightness);
+            final accent = palette.accentFor(brightness);
+            final blockedColor =
+                agentStatusColor(AgentState.blocked, palette, brightness) ??
+                palette.warningFor(brightness);
+            final hasUnread = inboxCount > 0;
+            final badgeColor = hasBlockedAgent ? blockedColor : accent;
+            final orderedNodes = <RoomNode>[
+              for (final node in room?.nodes ?? const <RoomNode>[])
+                if (node.online) node,
+              for (final node in room?.nodes ?? const <RoomNode>[])
+                if (!node.online) node,
+            ];
+            final railButtonStyle = IconButton.styleFrom(
+              minimumSize: const Size.square(44),
+              fixedSize: const Size.square(44),
+              padding: EdgeInsets.zero,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+              ),
+              hoverColor: foreground.withValues(alpha: 0.07),
+            );
+            return SafeArea(
+              right: false,
+              bottom: false,
+              child: Column(
+                children: [
+                  const SizedBox(height: 6),
+                  WideSidebarToggleButton(
+                    key: toggleKey,
+                    sidebarVisible: false,
+                    palette: palette,
+                    brightness: brightness,
+                    dimension: 44,
+                    onPressed: onToggleSidebar,
+                  ),
+                  const SizedBox(height: 2),
+                  IconButton(
+                    key: const ValueKey('wide-rail-inbox'),
+                    tooltip: 'Inbox',
+                    onPressed: onOpenInbox,
+                    style: railButtonStyle,
+                    icon: Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        Icon(
+                          hasUnread
+                              ? Icons.inbox_rounded
+                              : Icons.inbox_outlined,
+                          size: 20,
+                          color: hasUnread ? badgeColor : muted,
+                        ),
+                        if (hasUnread)
+                          Positioned(
+                            right: -10,
+                            top: -7,
+                            child: InboxUnreadPill(
+                              key: const ValueKey('wide-rail-inbox-badge'),
+                              count: inboxCount,
+                              color: badgeColor,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 8,
+                    ),
+                    child: Container(
+                      height: 1,
+                      color: palette.hairlineFor(brightness),
+                    ),
+                  ),
+                  Expanded(
+                    child: ListView(
+                      padding: const EdgeInsets.symmetric(vertical: 4),
+                      children: [
+                        for (final node in orderedNodes) ...[
+                          // Centered at 44dp so tiles line up with the rail's
+                          // icon buttons instead of stretching edge to edge.
+                          Center(
+                            child: _WideRailNodeTile(
+                              node: node,
+                              palette: palette,
+                              brightness: brightness,
+                              railBackground: sidebarBg,
+                              selected: _isSessionNode(node, session),
+                              session: _isSessionNode(node, session)
+                                  ? session
+                                  : null,
+                              onTap:
+                                  (node.online || node.sleeping) &&
+                                      onOpenTerminal != null
+                                  ? () => onOpenTerminal!(node, null)
+                                  : null,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                        ],
+                      ],
+                    ),
+                  ),
+                  if (onOpenQuickSwitch != null)
+                    IconButton(
+                      key: const ValueKey('wide-rail-quick-switch'),
+                      tooltip: 'Switch node or agent',
+                      onPressed: onOpenQuickSwitch,
+                      style: railButtonStyle,
+                      icon: Icon(Icons.search_rounded, size: 20, color: muted),
+                    ),
+                  IconButton(
+                    key: const ValueKey('wide-rail-appearance'),
+                    tooltip: 'Appearance',
+                    onPressed: onOpenAppearance,
+                    style: railButtonStyle,
+                    icon: Icon(Icons.palette_outlined, size: 20, color: muted),
+                  ),
+                  if (onToggleTheme != null)
+                    IconButton(
+                      key: const ValueKey('wide-rail-theme-toggle'),
+                      tooltip: brightness == Brightness.dark
+                          ? 'Switch to light theme'
+                          : 'Switch to dark theme',
+                      onPressed: onToggleTheme,
+                      style: railButtonStyle,
+                      icon: Icon(
+                        brightness == Brightness.dark
+                            ? Icons.light_mode_outlined
+                            : Icons.dark_mode_outlined,
+                        size: 20,
+                        color: muted,
+                      ),
+                    ),
+                  const SizedBox(height: 6),
+                ],
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+/// Two-letter node initial for the collapsed rail (`workstation-a` → `WO`),
+/// ASCII-alphanumeric only so punctuation never becomes a tile label.
+String wideRailNodeInitials(String name) {
+  final cleaned = name.replaceAll(RegExp(r'[^A-Za-z0-9]'), '');
+  if (cleaned.isEmpty) {
+    return name.isEmpty ? '?' : name.substring(0, 1).toUpperCase();
+  }
+  return cleaned.substring(0, cleaned.length >= 2 ? 2 : 1).toUpperCase();
+}
+
+class _WideRailNodeTile extends StatelessWidget {
+  const _WideRailNodeTile({
+    required this.node,
+    required this.palette,
+    required this.brightness,
+    required this.railBackground,
+    required this.selected,
+    required this.session,
+    required this.onTap,
+  });
+
+  final RoomNode node;
+  final AppPalette palette;
+  final Brightness brightness;
+  final Color railBackground;
+  final bool selected;
+  final TerminalSessionController? session;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = brightness == Brightness.dark;
+    final foreground = palette.foregroundFor(brightness);
+    final accent = palette.accentFor(brightness);
+    final muted = palette.mutedForegroundFor(brightness);
+    var blocked = 0;
+    var errors = 0;
+    final statuses = session != null && session!.tabs.isNotEmpty
+        ? session!.tabs.map((tab) => tab.status)
+        : node.agents.map((agent) => agent.status);
+    for (final status in statuses) {
+      if (status?.state == AgentState.blocked) blocked++;
+      if (status?.state == AgentState.error) errors++;
+    }
+    final attentionCount = blocked + errors;
+    final attentionColor =
+        agentStatusColor(
+          blocked > 0 ? AgentState.blocked : AgentState.error,
+          palette,
+          brightness,
+        ) ??
+        palette.dangerFor(brightness);
+    final interactive = onTap != null;
+    final radius = BorderRadius.circular(10);
+    return Opacity(
+      opacity: interactive ? 1 : 0.45,
+      child: Tooltip(
+        message: node.name,
+        child: Semantics(
+          button: interactive,
+          selected: selected,
+          label: attentionCount > 0
+              ? '${node.name}, $attentionCount need attention'
+              : node.name,
+          excludeSemantics: true,
+          child: SizedBox(
+            width: 44,
+            height: 44,
+            child: Stack(
+              clipBehavior: Clip.none,
+              alignment: Alignment.center,
+              children: [
+                Material(
+                  key: ValueKey('wide-rail-node-${node.name}'),
+                  color: selected
+                      ? accent.withValues(alpha: isDark ? 0.20 : 0.13)
+                      : foreground.withValues(alpha: isDark ? 0.06 : 0.045),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: radius,
+                    side: BorderSide(
+                      color: selected
+                          ? accent.withValues(alpha: 0.38)
+                          : Colors.transparent,
+                    ),
+                  ),
+                  child: InkWell(
+                    onTap: onTap,
+                    borderRadius: radius,
+                    child: Center(
+                      child: Text(
+                        wideRailNodeInitials(node.name),
+                        style: TextStyle(
+                          color: selected
+                              ? accent
+                              : foreground.withValues(alpha: 0.78),
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.2,
+                          height: 1.1,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                Positioned(
+                  right: -1,
+                  bottom: -1,
+                  child: Container(
+                    key: ValueKey('wide-rail-node-status-${node.name}'),
+                    width: 9,
+                    height: 9,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: switch (node.status) {
+                        NodeStatus.online => _onlineDotColor,
+                        NodeStatus.sleeping => _sleepingDotColor,
+                        NodeStatus.offline => muted,
+                      },
+                      border: Border.all(color: railBackground, width: 1.5),
+                    ),
+                  ),
+                ),
+                if (attentionCount > 0)
+                  Positioned(
+                    right: -3,
+                    top: -3,
+                    child: Container(
+                      key: ValueKey('wide-rail-node-attention-${node.name}'),
+                      constraints: const BoxConstraints(minWidth: 16),
+                      height: 16,
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: attentionColor,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: railBackground, width: 1.5),
+                      ),
+                      child: Text(
+                        attentionCount > 9 ? '9+' : '$attentionCount',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w700,
+                          height: 1.1,
+                          fontFeatures: [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
         ),
       ),
     );

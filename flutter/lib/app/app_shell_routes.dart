@@ -201,6 +201,7 @@ extension _AppShellRoutes on _AppShellState {
     VoidCallback? onCloseEmbedded,
     Widget? embeddedWorkspaceNav,
     VoidCallback? onRevealTabInSidebar,
+    VoidCallback? onOpenNodeWeb,
   }) {
     return TerminalPage(
       key: key,
@@ -211,6 +212,7 @@ extension _AppShellRoutes on _AppShellState {
       onCloseEmbedded: onCloseEmbedded,
       embeddedWorkspaceNav: embeddedWorkspaceNav,
       onRevealTabInSidebar: onRevealTabInSidebar,
+      onOpenNodeWeb: onOpenNodeWeb,
       deps: TerminalPageDeps(
         draftStore: _composeDraftStore,
         onOpenBrowserUrl: _openTerminalUrl,

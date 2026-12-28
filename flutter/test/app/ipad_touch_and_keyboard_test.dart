@@ -154,8 +154,8 @@ void main() {
       final session = workspace.activeSession!;
       expect(session.host.name, 'mac-studio');
       // iPad has no wide tab bar: the docked sidebar's leaf switches tabs,
-      // and the inline sidebar makes the header's current-tab chip redundant.
-      expect(find.byKey(const Key('terminal_header_tab_chip')), findsNothing);
+      // while the header keeps its `node / tab` breadcrumb chip.
+      expect(find.byKey(const Key('terminal_header_tab_chip')), findsOneWidget);
       await tester.tap(
         find.byKey(const ValueKey('wide-agent-row-mac-studio-t-2')),
       );
@@ -166,7 +166,9 @@ void main() {
       final terminalState = tester.state(find.byType(TerminalPage));
 
       // Rotate to portrait (tabletOverlay): the sidebar becomes an overlay and
-      // closes while the terminal stays embedded and full width; no bottom nav.
+      // closes while the terminal stays embedded beside the 56dp slim rail,
+      // which carries the sidebar toggle and Inbox instead of the header;
+      // no bottom nav.
       tester.view.physicalSize = ipadPortrait;
       await settleAppShell(tester, frames: 25);
 
@@ -175,23 +177,37 @@ void main() {
       expect(find.byType(WideWorkspaceSidebar), findsNothing);
       expect(find.byType(TerminalPage), findsOneWidget);
       expect(tester.state(find.byType(TerminalPage)), same(terminalState));
+      final rail = find.byKey(const ValueKey('wide-sidebar-rail-pane'));
+      expect(rail, findsOneWidget);
+      expect(tester.getSize(rail).width, WideSidebarRail.width);
       expect(
         tester.getSize(find.byType(TerminalPage)).width,
-        ipadPortrait.width,
+        ipadPortrait.width - WideSidebarRail.width,
       );
       expect(
         find.descendant(
-          of: find.byType(TerminalHeader),
+          of: rail,
           matching: find.byKey(const ValueKey('wide-sidebar-toggle')),
         ),
         findsOneWidget,
       );
       expect(
         find.descendant(
-          of: find.byType(TerminalHeader),
-          matching: find.byKey(const ValueKey('workspace-inbox-button')),
+          of: rail,
+          matching: find.byKey(const ValueKey('wide-rail-inbox')),
         ),
         findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byType(TerminalHeader),
+          matching: find.byKey(const ValueKey('wide-sidebar-toggle')),
+        ),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('workspace-inbox-button')),
+        findsNothing,
       );
       // The active session, tab, and room survive the layout swap.
       expect(workspace.activeSession, same(session));
@@ -202,8 +218,10 @@ void main() {
       // With the sidebar floating, the header names the current tab.
       expect(find.byKey(const Key('terminal_header_tab_chip')), findsOneWidget);
 
-      // Tap the toggle to open the sidebar overlay; the terminal does not
-      // reflow and selecting a cached leaf closes the overlay.
+      // Tap the rail toggle to open the sidebar overlay; it slides over the
+      // rail, which stays put, so the terminal does not reflow.
+      final railRect = tester.getRect(rail);
+      final terminalRect = tester.getRect(find.byType(TerminalPage));
       await tester.tap(find.byKey(const ValueKey('wide-sidebar-toggle')));
       await settleAppShell(tester, frames: 15);
       expect(
@@ -211,6 +229,8 @@ void main() {
         findsOneWidget,
       );
       expect(tester.state(find.byType(TerminalPage)), same(terminalState));
+      expect(tester.getRect(rail), railRect);
+      expect(tester.getRect(find.byType(TerminalPage)), terminalRect);
 
       // Rotate back to landscape (tabletDocked): the sidebar returns inline and
       // the embedded terminal keeps the same State object.
@@ -224,7 +244,7 @@ void main() {
       expect(tester.state(find.byType(TerminalPage)), same(terminalState));
       expect(workspace.activeSession, same(session));
       expect(workspace.activeSession!.effectiveActiveTabId, 't-2');
-      expect(find.byKey(const Key('terminal_header_tab_chip')), findsNothing);
+      expect(find.byKey(const Key('terminal_header_tab_chip')), findsOneWidget);
       expect(
         find.byKey(const ValueKey('wide-agent-row-mac-studio-t-2')),
         findsOneWidget,
@@ -319,28 +339,27 @@ void main() {
       await tester.tap(toggleFinder);
       await settleAppShell(tester, frames: 12);
       expect(find.byType(WideWorkspaceSidebar), findsNothing);
-      expect(toggleFinder, findsOneWidget);
+      // Docked collapse leaves a 56dp slim rail holding the toggle, Inbox
+      // badge and one-tap node tiles; the header gains the current-tab chip
+      // instead of a duplicate nav cluster.
+      final rail = find.byKey(const ValueKey('wide-sidebar-rail-pane'));
+      expect(rail, findsOneWidget);
+      expect(tester.getSize(rail).width, 56.0);
+      expect(find.descendant(of: rail, matching: toggleFinder), findsOneWidget);
+      expect(find.byKey(const Key('terminal_header_tab_chip')), findsOneWidget);
       expect(
-        find.descendant(
-          of: find.byType(TerminalHeader),
-          matching: toggleFinder,
-        ),
+        find.byKey(const ValueKey('wide-rail-inbox-badge')),
         findsOneWidget,
       );
-      // Sample room has a blocked agent, so Inbox > 0 and the workspace nav
-      // cluster shows the Inbox button with a count pill while collapsed.
       expect(
         find.byKey(const ValueKey('workspace-inbox-button')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey('workspace-inbox-button-badge')),
-        findsOneWidget,
+        findsNothing,
       );
 
-      await tester.tap(toggleFinder);
+      await tester.tap(find.descendant(of: rail, matching: toggleFinder));
       await settleAppShell(tester, frames: 12);
       expect(find.byType(WideWorkspaceSidebar), findsOneWidget);
+      expect(rail, findsNothing);
       expect(
         find.byKey(const ValueKey('workspace-inbox-button')),
         findsNothing,

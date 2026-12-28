@@ -7,7 +7,7 @@ import 'package:tunn_app/core/presentation/shell_layout_class.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/domain/agent_display.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_tab_labels.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_tab_display.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
@@ -74,16 +74,6 @@ class TerminalTabListView extends StatelessWidget {
     final groups = groupTerminalTabs(tabs);
     final grouped = groups.length > 1 || groups.first.workspace.isNotEmpty;
     final actionError = session.tabActionFailure;
-    final isTablet = shellLayoutClassOf(context).isTablet;
-    final Map<String, TerminalTabLabel> labelsById;
-    if (isTablet) {
-      final labels = terminalTabLabels(tabs);
-      labelsById = {
-        for (var i = 0; i < tabs.length; i++) tabs[i].id: labels[i],
-      };
-    } else {
-      labelsById = const {};
-    }
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -178,7 +168,6 @@ class TerminalTabListView extends StatelessWidget {
                           palette: palette,
                           brightness: brightness,
                           now: now,
-                          label: labelsById[tab.id],
                           groupLabel: grouped
                               ? (group.label.isNotEmpty
                                     ? group.label
@@ -365,7 +354,6 @@ class TerminalTabRow extends StatelessWidget {
     required this.confirmCloseBeforeDismiss,
     required this.onSelect,
     required this.onClose,
-    this.label,
     super.key,
   });
 
@@ -378,11 +366,6 @@ class TerminalTabRow extends StatelessWidget {
   final VoidCallback onSelect;
   final Future<bool> Function() onClose;
 
-  /// The tab's shared label ([terminalTabLabels]); when it is disambiguated
-  /// (another tab has the same name) its qualifier is appended to the primary
-  /// text so same-named rows read like the sidebar and the header chip.
-  final TerminalTabLabel? label;
-
   @override
   Widget build(BuildContext context) {
     final foreground = palette.foregroundFor(brightness);
@@ -391,15 +374,7 @@ class TerminalTabRow extends StatelessWidget {
     final dotColor = status == null
         ? null
         : agentStatusDotColor(status.state, palette, brightness);
-    final display = resolveAgentRowDisplay(
-      title: tab.title,
-      app: tab.app,
-      status: status,
-      fallbackId: tab.id,
-      cwd: tab.cwd,
-      cwdLabel: tab.cwdLabel,
-      workspaceLabel: tab.workspaceLabel,
-    );
+    final display = resolveTerminalTabDisplay(tab);
     final trimmedCwd = tab.cwd.trim();
     final rawCwdLabel = trimmedCwd.isNotEmpty
         ? fishShortenPath(trimmedCwd)
@@ -489,9 +464,7 @@ class TerminalTabRow extends StatelessWidget {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            label == null || display.primaryIsPrevMsg
-                                ? display.primaryText
-                                : label!.decorate(display.primaryText),
+                            display.primaryText,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
