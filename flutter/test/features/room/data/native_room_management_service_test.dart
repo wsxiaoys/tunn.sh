@@ -84,6 +84,18 @@ void main() {
           'fingerprint': 'SHA256:nodefp2',
         }),
         _okEnvelope({
+          'secret': 'sec-node-3',
+          'kind': 'node',
+          'code': 'Z9YX8-7WV6U',
+          'command': 'ssh tunn.sh connect --code Z9YX8-7WV6U | sh',
+          'expires_at': '2026-12-20T12:10:00Z',
+        }),
+        _okEnvelope({
+          'kind': 'node',
+          'name': 'workstation-open',
+          'fingerprint': 'SHA256:nodefp3',
+        }),
+        _okEnvelope({
           'secret': 'sec-dev-1',
           'kind': 'device',
           'link': 'https://app.tunn.sh/#t=dev-token-1',
@@ -97,6 +109,17 @@ void main() {
           'expires_at': '2026-12-20T12:05:00Z',
         }),
         _okEnvelope({'secret': 'sec-dev-2', 'state': 'canceled'}),
+        _okEnvelope({
+          'secret': 'sec-dev-3',
+          'kind': 'device',
+          'link': 'https://app.tunn.sh/#t=dev-token-3',
+          'expires_at': '2026-12-20T12:05:00Z',
+        }),
+        _okEnvelope({
+          'kind': 'device',
+          'name': 'tablet-1',
+          'fingerprint': 'SHA256:devfp3',
+        }),
         _okEnvelope({'name': 'workstation-a', 'restricted': true}),
         _okEnvelope({'name': 'workstation-a', 'restricted': false}),
         _okEnvelope({'name': 'workstation-b'}),
@@ -160,9 +183,13 @@ void main() {
       await service.approveInvite(name: '', restricted: true);
       expect(repo.activeInvite, isNull);
 
-      // second node invite + approve with name
+      // second node invite + approve with default restricted (true)
       await service.startInvite(InviteKind.node);
       await service.approveInvite(name: 'workstation-a');
+
+      // third node invite + approve with explicit restricted: false
+      await service.startInvite(InviteKind.node);
+      await service.approveInvite(name: 'workstation-open', restricted: false);
 
       // device invite + deny
       final devInvite1 = await service.startInvite(InviteKind.device);
@@ -176,6 +203,11 @@ void main() {
       // device invite + cancel
       await service.startInvite(InviteKind.device);
       await service.cancelInvite();
+      expect(repo.activeInvite, isNull);
+
+      // device invite + approve (must omit --restricted even with default true)
+      await service.startInvite(InviteKind.device);
+      await service.approveInvite(name: 'tablet-1');
       expect(repo.activeInvite, isNull);
 
       // node edits & revoke
@@ -209,13 +241,17 @@ void main() {
         'room create --json',
         'invite create --kind node --json',
         'invite status sec-node-1 --json',
-        'invite approve sec-node-1 --restricted --json',
+        'invite approve sec-node-1 --restricted=true --json',
         'invite create --kind node --json',
-        'invite approve sec-node-2 --name workstation-a --json',
+        'invite approve sec-node-2 --name workstation-a --restricted=true --json',
+        'invite create --kind node --json',
+        'invite approve sec-node-3 --name workstation-open --restricted=false --json',
         'invite create --kind device --json',
         'invite deny sec-dev-1 --json',
         'invite create --kind device --json',
         'invite cancel sec-dev-2 --json',
+        'invite create --kind device --json',
+        'invite approve sec-dev-3 --name tablet-1 --json',
         'node edit workstation-a --restricted=true --json',
         'node edit workstation-a --restricted=false --json',
         'node edit workstation-a --name workstation-b --json',

@@ -23,7 +23,7 @@ When the agent prints its public key, authorize it from your computer:
 - **Recommended (no room admin):** add the key as a node via the SSH CLI:
 
   ```sh
-  ssh tunn.sh node add --name <agent-name> --key '<public-key>'
+  ssh tunn.sh node add --name <agent-name> --restricted=false --key '<public-key>'
   ```
 
   (Or omit `--key` to pipe the public key on stdin.) A node-only key can run

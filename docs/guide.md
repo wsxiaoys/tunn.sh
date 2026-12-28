@@ -19,8 +19,9 @@ roles:
 - **Node (`node`)** — a machine, container, or sandbox you want to reach,
   running the unattended `tunn` daemon under a local OS user. Every node uses
   its own dedicated, unattended `~/.local/share/tunn.sh/host_ed25519` (`0600`)
-  key for both its room identity and SSH host key (optionally restricted to
-  inbound-only access).
+  key for both its room identity and SSH host key, and joins as **Restricted**
+  by default (inbound-only access until explicitly granted full node-to-node
+  access).
 
 See [Manage access](#8-manage-access) for what each role can do.
 
@@ -49,8 +50,11 @@ all—`tunn connect` creates `~/.local/share/tunn.sh/host_ed25519` automatically
    `~/.local/share/tunn.sh/host_ed25519` on the target machine and submits it
    over an isolated SSH connection, so the approval dialog displays the exact
    SHA-256 fingerprint of that node's `host_ed25519` key—approving both its
-   room membership and SSH host key in one step. Each code is single-use and
-   expires after 10 minutes.
+   room membership and SSH host key in one step. New nodes default to
+   **Restricted** (`[x] Restricted`, zero lateral SSH access to other nodes in
+   the room); press `space` / `r` before approving (or edit later via **e** in
+   the TUI / node settings in the app) if you want that node to reach peer
+   nodes. Each code is single-use and expires after 10 minutes.
 4. Back on your computer, run `ssh tunn.sh info` to find the node name and see
    whether it's online.
 
@@ -467,16 +471,19 @@ discover room nodes via `ssh tunn.sh info` and work on them over `<node>.tunn`.
   identity and cannot manage the room. Add a node via **[1] nodes → i** (invite
   code) or by running `ssh tunn.sh connect | sh` on an existing Device; press
   **e** on a node in **[1] nodes** to rename it or toggle **Restricted**:
-  - **Full access (default for `--code` invites):** can reach peer nodes via
-    `<node>.tunn`; `connect` pins `IdentityFile ~/.local/share/tunn.sh/host_ed25519`
-    (`IdentitiesOnly yes`, `IdentityAgent none`) in `~/.ssh/config.d/tunn.conf`
-    (included from `~/.ssh/config`) so unattended node-to-node SSH and
-    `ssh tunn.sh info` work out of the box.
-  - **Restricted (default for Device self-enrollment and `--ticket`):** accepts
-    inbound connections only and cannot reach other nodes in the room.
+  - **Restricted (default for all new nodes — `--code` invites, Device
+    self-enrollment, `--ticket`, and `node add`):** accepts inbound connections
+    only and cannot reach other nodes in the room (zero lateral movement).
     `connect` omits `IdentityFile` from both `Host tunn.sh` and `Host *.tunn` in
     `~/.ssh/config.d/tunn.conf`, leaving your `~/.ssh/config` Device key (such
     as Secretive Touch ID) in charge of both room admin and outbound SSH.
+  - **Full access (opt-in — uncheck `Restricted` during invite approval, pass
+    `--restricted=false` to `invite approve` / `node add`, or toggle off later
+    via `e` in the TUI / node settings in the app):** can reach peer nodes via
+    `<node>.tunn`; the daemon live-updates `~/.ssh/config.d/tunn.conf`
+    (included from `~/.ssh/config`) to pin `IdentityFile ~/.local/share/tunn.sh/host_ed25519`
+    (`IdentitiesOnly yes`, `IdentityAgent none`) so unattended node-to-node SSH
+    works out of the box.
   - **Remote-controlled Device + Node workstation (e.g. a MacBook with Secretive
     Touch ID):** uncheck **Restricted** in the TUI or mobile app and the daemon
     updates `~/.ssh/config.d/tunn.conf` live—`Host tunn.sh` stays free of

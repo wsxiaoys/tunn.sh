@@ -80,7 +80,7 @@ class AddComputerSheet extends StatefulWidget {
 class _AddComputerSheetState extends State<AddComputerSheet> {
   final TextEditingController _nameController = TextEditingController();
   String? _lastClaimFingerprint;
-  bool _restricted = false;
+  bool _restricted = true;
   bool _closingFromAction = false;
   bool _cancelFailed = false;
 
@@ -140,12 +140,13 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
   void _syncClaimName(InviteClaim? claim) {
     if (claim == null) {
       _lastClaimFingerprint = null;
+      _restricted = true;
       return;
     }
     if (claim.fingerprint != _lastClaimFingerprint) {
       _lastClaimFingerprint = claim.fingerprint;
       _nameController.text = claim.suggestedName;
-      _restricted = false;
+      _restricted = true;
     }
   }
 

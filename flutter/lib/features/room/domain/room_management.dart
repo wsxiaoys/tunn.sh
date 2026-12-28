@@ -230,7 +230,7 @@ abstract interface class RoomManagementService {
   Future<ActiveInvite> startInvite(InviteKind kind);
   Future<ActiveInvite?> restoreActiveInvite();
   Future<InviteStatus> pollInviteStatus(String secret);
-  Future<void> approveInvite({required String name, bool restricted = false});
+  Future<void> approveInvite({required String name, bool restricted = true});
   Future<void> denyInvite();
   Future<void> cancelInvite();
 

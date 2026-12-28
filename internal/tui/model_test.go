@@ -951,8 +951,8 @@ func TestInviteNode(t *testing.T) {
 	if name == "" || strings.HasPrefix(name, "this ") {
 		t.Fatalf("machine got %q", name)
 	}
-	if mem := member(t, ms, m.roomID, name); !mem.Node || mem.Kind != "" {
-		t.Fatalf("enrolled = %+v", mem)
+	if mem := member(t, ms, m.roomID, name); !mem.Node || mem.Kind != "" || !mem.Restricted {
+		t.Fatalf("enrolled = %+v, want Restricted=true by default", mem)
 	}
 	if m.tab != tabNodes || m.mode != modeNormal {
 		t.Fatalf("after approve: tab=%v mode=%v", m.tab, m.mode)
@@ -1005,9 +1005,124 @@ func TestInviteNodeWithLabel(t *testing.T) {
 	if name != "rig-451b92" {
 		t.Fatalf("approved name = %q, want rig-451b92", name)
 	}
-	if mem := member(t, ms, m.roomID, "rig-451b92"); !mem.Node || mem.Kind != "" {
-		t.Fatalf("enrolled = %+v, want node rig-451b92", mem)
+	if mem := member(t, ms, m.roomID, "rig-451b92"); !mem.Node || mem.Kind != "" || !mem.Restricted {
+		t.Fatalf("enrolled = %+v, want restricted node rig-451b92", mem)
 	}
+}
+
+// Node invite dialog defaults Restricted to checked ([x]), allows toggling with
+// space/r before approving, resets to checked on reopen, and does not appear on
+// the device pairing dialog.
+func TestInviteNodeRestrictedToggle(t *testing.T) {
+	t.Parallel()
+	m, ms := newTestModel(t, 100, 40)
+	reg := pair.New()
+	m = m.WithPairing(reg, func(s string) string { return "https://app.example/app#t=" + s }).WithBrowser(true)
+
+	// 1. Default checked while waiting & pending; approve enrolls Restricted: true.
+	m = send(m, keyPress("i"))
+	if !m.inviteRestricted {
+		t.Fatal("openInvite should default inviteRestricted to true")
+	}
+	if v := plain(m); !strings.Contains(v, "[x] Restricted") {
+		t.Fatalf("waiting invite view missing [x] Restricted:\n%s", v)
+	}
+
+	clim := func(code, label, fp string) chan string {
+		result := make(chan string, 1)
+		pending := make(chan struct{})
+		go func() {
+			_, name, err := reg.Claim(context.Background(), pair.GroupCode(code),
+				pair.Claim{Kind: pair.KindNode, Key: newKey(t, ""), Label: label, Fingerprint: fp},
+				func(string) { close(pending) })
+			if err != nil {
+				name = err.Error()
+			}
+			result <- name
+		}()
+		select {
+		case <-pending:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for pending claim %s", label)
+		}
+		return result
+	}
+
+	res1 := clim(m.link.Secret, "restricted-box", "SHA256:r1")
+	if v := plain(m); !strings.Contains(v, "[x] Restricted") {
+		t.Fatalf("pending invite view missing [x] Restricted:\n%s", v)
+	}
+	m = send(m, keyPress("y"))
+	if got := <-res1; got != "restricted-box" {
+		t.Fatalf("approved = %q, want restricted-box", got)
+	}
+	if mem := member(t, ms, m.roomID, "restricted-box"); !mem.Restricted {
+		t.Fatalf("restricted-box Restricted = false, want true")
+	}
+
+	// 2. Toggle off via space (and verify r toggles too) before approving -> Restricted: false.
+	m = send(m, keyPress("i"))
+	if !m.inviteRestricted {
+		t.Fatal("reopened invite should reset inviteRestricted to true")
+	}
+	m = send(m, keyPress(" "))
+	if m.inviteRestricted {
+		t.Fatal("space should toggle inviteRestricted off")
+	}
+	if v := plain(m); !strings.Contains(v, "[ ] Restricted") {
+		t.Fatalf("toggled invite view missing [ ] Restricted:\n%s", v)
+	}
+	// r toggles back on, then off again while invite is active (does not mint a new code).
+	origSecret := m.link.Secret
+	m = send(m, keyPress("r"))
+	if !m.inviteRestricted || m.link.Secret != origSecret {
+		t.Fatalf("r while active should toggle restricted without replacing link: restricted=%v", m.inviteRestricted)
+	}
+	res2 := clim(m.link.Secret, "open-box", "SHA256:r2")
+	m = send(m, keyPress("r"))
+	if m.inviteRestricted {
+		t.Fatal("r while pending should toggle inviteRestricted off")
+	}
+	if v := plain(m); !strings.Contains(v, "[ ] Restricted") {
+		t.Fatalf("pending toggled view missing [ ] Restricted:\n%s", v)
+	}
+	m = send(m, keyPress("y"))
+	if got := <-res2; got != "open-box" {
+		t.Fatalf("approved = %q, want open-box", got)
+	}
+	if mem := member(t, ms, m.roomID, "open-box"); mem.Restricted {
+		t.Fatalf("open-box Restricted = true, want false")
+	}
+
+	// 3. Device pairing dialog does not show a Restricted toggle.
+	m = send(m, keyPress("2"), keyPress("a"), keyPress("2"))
+	if m.mode != modePair || m.link == nil || m.link.Kind != pair.KindDevice {
+		t.Fatalf("expected device pairing dialog: mode=%v link=%+v", m.mode, m.link)
+	}
+	if v := plain(m); strings.Contains(v, "Restricted") {
+		t.Fatalf("device pairing dialog should not show Restricted:\n%s", v)
+	}
+	devRes := make(chan string, 1)
+	devPend := make(chan struct{})
+	go func() {
+		_, name, err := reg.Claim(context.Background(), m.link.Secret,
+			pair.Claim{Kind: pair.KindDevice, Key: newKey(t, ""), Fingerprint: "SHA256:devr", Label: "phone-x"},
+			func(string) { close(devPend) })
+		if err != nil {
+			name = err.Error()
+		}
+		devRes <- name
+	}()
+	select {
+	case <-devPend:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for device claim")
+	}
+	if v := plain(m); strings.Contains(v, "Restricted") {
+		t.Fatalf("device pending approval dialog should not show Restricted:\n%s", v)
+	}
+	m = send(m, keyPress("esc"))
+	<-devRes
 }
 
 // i without a pairing registry (no web) is a no-op.

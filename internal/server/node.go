@@ -86,9 +86,13 @@ func (s *Server) cmdNodeAdd(sess ssh.Session, res store.LookupResult, ok bool) i
 	}
 
 	roomID := res.Room.ID
+	restricted := true
+	if opts.has("--restricted") {
+		restricted = opts.flag("--restricted")
+	}
 	addOpts := store.AddNodeOptions{
 		Name:       opts.str("--name"),
-		Restricted: opts.flag("--restricted"),
+		Restricted: restricted,
 	}
 	nd, err := s.Mesh.AddNodeWithOptions(roomID, key, addOpts)
 	if err != nil {
@@ -229,7 +233,7 @@ func (s *Server) writeNodeHelp(w io.Writer) {
 	fmt.Fprintln(w)
 	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
 	lines := [][2]string{
-		{"add [--key <pubkey>] [--name <name>] [--restricted] [--json]", "authorize a node key"},
+		{"add [--key <pubkey>] [--name <name>] [--restricted=<bool>] [--json]", "authorize a node key"},
 		{"edit <name> [--name <new>] [--restricted=<bool>] [--json]", "rename or restrict a node"},
 		{"revoke <name> [--json]", "revoke a node (disconnects if online)"},
 	}
@@ -241,13 +245,13 @@ func (s *Server) writeNodeHelp(w io.Writer) {
 
 func (s *Server) writeNodeAddHelp(w io.Writer) {
 	c := s.Public.SSH()
-	fmt.Fprintln(w, "usage: "+c+" node add [--key <pubkey>] [--name <name>] [--restricted] [--json]")
+	fmt.Fprintln(w, "usage: "+c+" node add [--key <pubkey>] [--name <name>] [--restricted=<bool>] [--json]")
 	fmt.Fprintln(w)
 	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
 	lines := [][2]string{
 		{"--key <pubkey>", "authorized_keys public key (reads one line from stdin if omitted)"},
 		{"--name <name>", "node name (derived from key comment if omitted)"},
-		{"--restricted", "restrict the node from reaching other nodes"},
+		{"--restricted=<bool>", "restrict the node from reaching other nodes (default true)"},
 		{"--json", "print result as JSON"},
 	}
 	for _, l := range lines {

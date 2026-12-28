@@ -141,10 +141,11 @@ type Model struct {
 	// The pairing/invite registry (WithPairing) and whether device pairing
 	// is available (WithBrowser: the web relay, --web-addr). Node invites
 	// never need the relay.
-	pairReg  *pair.Registry
-	pairLink func(secret string) string
-	browser  bool
-	link     *pair.Link // the open dialog's link
+	pairReg          *pair.Registry
+	pairLink         func(secret string) string
+	browser          bool
+	link             *pair.Link // the open dialog's link
+	inviteRestricted bool       // node invite dialog: Restricted checkbox (default true)
 
 	room     store.Room
 	online   map[string]mesh.NodeInfo

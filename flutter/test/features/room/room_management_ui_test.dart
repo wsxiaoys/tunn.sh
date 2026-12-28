@@ -188,10 +188,12 @@ class _ControlPlaneHarness {
       );
     }
     if (cmd.startsWith('invite approve ')) {
-      final restricted = cmd.contains('--restricted');
       final m = RegExp(r'--name\s+("([^"]+)"|(\S+))').firstMatch(cmd);
       final name = m?.group(2) ?? m?.group(3) ?? 'auto-node';
       if (cmd.contains('sec-node-')) {
+        final restricted = cmd.contains('--restricted=false')
+            ? false
+            : true;
         nodes.add(
           RoomNode(
             name: name,
@@ -201,6 +203,9 @@ class _ControlPlaneHarness {
           ),
         );
       } else {
+        if (cmd.contains('--restricted')) {
+          return _err('tunn.sh: --restricted is only valid for node invites');
+        }
         devices.add(
           RoomDevice(
             name: name,
@@ -467,19 +472,68 @@ void main() {
         await tester.pump(const Duration(milliseconds: 250));
         await tester.pump();
 
+        // Restricted defaults to ON (true) for new node invites.
+        final restrictedSwitch = tester.widget<SwitchListTile>(
+          find.byKey(const ValueKey('invite-approval-restricted')),
+        );
+        expect(restrictedSwitch.value, isTrue);
+
         await tester.enterText(
           find.byKey(const ValueKey('invite-approval-name-input')),
           'gpu-runner',
         );
-        await tester.tap(find.byKey(const ValueKey('invite-approval-restricted')));
         await tester.tap(find.byKey(const ValueKey('invite-approval-approve')));
         await _pumpAnim(tester);
         expect(find.byType(AddComputerSheet), findsNothing);
         expect(
           h.commands,
-          contains('invite approve sec-node-1 --name gpu-runner --restricted --json'),
+          contains('invite approve sec-node-1 --name gpu-runner --restricted=true --json'),
         );
-        expect(h.managementController.nodes.map((n) => n.name), contains('gpu-runner'));
+        final gpuRunner = h.managementController.nodes.firstWhere(
+          (n) => n.name == 'gpu-runner',
+        );
+        expect(gpuRunner.restricted, isTrue);
+
+        // Re-open, toggle Restricted OFF, and approve -> sends --restricted=false.
+        await tester.tap(find.text('OpenComputer'));
+        await _pumpAnim(tester);
+        h.nextInviteStatus = {
+          'secret': 'sec-node-1',
+          'kind': 'node',
+          'state': 'pending',
+          'claim': {'fingerprint': 'SHA256:fp-open', 'label': 'open-runner'},
+        };
+        await tester.pump(const Duration(milliseconds: 250));
+        await tester.pump();
+        expect(
+          tester
+              .widget<SwitchListTile>(
+                find.byKey(const ValueKey('invite-approval-restricted')),
+              )
+              .value,
+          isTrue,
+        );
+        await tester.tap(find.byKey(const ValueKey('invite-approval-restricted')));
+        await tester.pump();
+        expect(
+          tester
+              .widget<SwitchListTile>(
+                find.byKey(const ValueKey('invite-approval-restricted')),
+              )
+              .value,
+          isFalse,
+        );
+        await tester.tap(find.byKey(const ValueKey('invite-approval-approve')));
+        await _pumpAnim(tester);
+        expect(find.byType(AddComputerSheet), findsNothing);
+        expect(
+          h.commands,
+          contains('invite approve sec-node-1 --name open-runner --restricted=false --json'),
+        );
+        final openRunner = h.managementController.nodes.firstWhere(
+          (n) => n.name == 'open-runner',
+        );
+        expect(openRunner.restricted, isFalse);
 
         // Re-open with onShare -> Share button visible, then deny pending claim.
         shareHandler = shared.add;

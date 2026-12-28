@@ -141,9 +141,10 @@ class NativeRoomManagementService implements RoomManagementService {
   @override
   Future<void> approveInvite({
     required String name,
-    bool restricted = false,
+    bool restricted = true,
   }) async {
-    final secret = _activeInvite?.secret ?? '';
+    final active = _activeInvite;
+    final secret = active?.secret ?? '';
     if (secret.isEmpty) {
       throw const AppFailure('No active invite to approve.');
     }
@@ -152,8 +153,8 @@ class NativeRoomManagementService implements RoomManagementService {
     if (trimmedName.isNotEmpty) {
       parts.addAll(['--name', _arg(trimmedName)]);
     }
-    if (restricted) {
-      parts.add('--restricted');
+    if (active!.kind == InviteKind.node) {
+      parts.add('--restricted=${restricted ? 'true' : 'false'}');
     }
     parts.add('--json');
     await _execJson(parts.join(' '));

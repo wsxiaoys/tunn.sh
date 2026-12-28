@@ -282,8 +282,35 @@ func TestInviteCommands(t *testing.T) {
 	if _, _, code := runSSH(t, c, "invite status "+altSecret); code != 1 {
 		t.Fatalf("wrong-case device secret status = %d, want 1", code)
 	}
-	if _, _, code := runSSH(t, c, "invite approve "+devInv.Secret+" --restricted"); code != 2 {
-		t.Fatalf("device invite --restricted = %d, want 2", code)
+	// Node invite approve defaults to Restricted: true when omitted,
+	// supports --restricted=true, and allows --restricted=false to opt out.
+	for _, tc := range []struct {
+		name           string
+		flags          string
+		wantRestricted bool
+	}{
+		{"default-box", "", true},
+		{"explicit-true-box", " --restricted=true", true},
+		{"explicit-false-box", " --restricted=false", false},
+	} {
+		l := s.Pair.Create(room.ID, pair.KindNode)
+		done := startClaimAsync(t, s, l.Secret, pair.Claim{
+			Kind: pair.KindNode, Key: testKey(t), Fingerprint: "SHA256:" + tc.name, Label: tc.name,
+		})
+		mustRunSSH(t, c, "invite approve "+l.Secret+tc.flags+" --json")
+		if err := <-done; err != nil {
+			t.Fatalf("claim %s err = %v", tc.name, err)
+		}
+		r, _, _ = s.Mesh.Store.Room(room.ID)
+		if nd, ok := r.Node(tc.name); !ok || nd.Restricted != tc.wantRestricted {
+			t.Fatalf("node %s = (%+v, %v), want Restricted=%v", tc.name, nd, ok, tc.wantRestricted)
+		}
+	}
+
+	for _, flag := range []string{"--restricted", "--restricted=true", "--restricted=false"} {
+		if _, _, code := runSSH(t, c, "invite approve "+devInv.Secret+" "+flag); code != 2 {
+			t.Fatalf("device invite %s = %d, want 2", flag, code)
+		}
 	}
 
 	devDone := startClaimAsync(t, s, devInv.Secret, pair.Claim{
@@ -524,8 +551,18 @@ func TestNodeAddEditRevokeAndAuthGates(t *testing.T) {
 		t.Fatalf("node add stdin = (%d, %q, %q)", code, out, stderr)
 	}
 	var added2 nodeJSON
-	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &added2); err != nil || added2.Name != "stdinbox" || added2.Restricted {
-		t.Fatalf("stdin node = (%+v, %v)", added2, err)
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &added2); err != nil || added2.Name != "stdinbox" || !added2.Restricted || !mustNode("stdinbox").Restricted {
+		t.Fatalf("stdin node (default restricted) = (%+v, %v)", added2, err)
+	}
+
+	addedTrue := mustRunSSHJSON[nodeJSON](t, c, "node add --key "+testKey(t)+" --name explicit-true --restricted=true --json")
+	if addedTrue.Name != "explicit-true" || !addedTrue.Restricted || !mustNode("explicit-true").Restricted {
+		t.Fatalf("node add --restricted=true = %+v", addedTrue)
+	}
+
+	addedFalse := mustRunSSHJSON[nodeJSON](t, c, "node add --key "+testKey(t)+" --name explicit-false --restricted=false --json")
+	if addedFalse.Name != "explicit-false" || addedFalse.Restricted || mustNode("explicit-false").Restricted {
+		t.Fatalf("node add --restricted=false = %+v", addedFalse)
 	}
 
 	edited := mustRunSSHJSON[nodeJSON](t, c, "node edit gpu1 --name gpu2 --restricted=false --json")
