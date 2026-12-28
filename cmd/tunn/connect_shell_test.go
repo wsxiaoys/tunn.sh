@@ -63,31 +63,31 @@ func TestConnectRejectsUninstalledMuxerFlagsAndEnv(t *testing.T) {
 			t.Setenv("SHELL", "/bin/zsh")
 			t.Setenv("TUNN_SHELL", tc.envShell)
 
-			origShell, origSetup, origDaemon, origRunNode, origLookPath := chooseShell, chooseSetup, installDaemon, runNode, lookPath
+			origShell, origSetup, origDaemon, origRunNode, origLookPath := appDeps.ChooseShell, appDeps.ChooseSetup, appDeps.InstallDaemon, appDeps.Daemon.RunNode, appDeps.LookPath
 			t.Cleanup(func() {
-				chooseShell, chooseSetup, installDaemon, runNode, lookPath = origShell, origSetup, origDaemon, origRunNode, origLookPath
+				appDeps.ChooseShell, appDeps.ChooseSetup, appDeps.InstallDaemon, appDeps.Daemon.RunNode, appDeps.LookPath = origShell, origSetup, origDaemon, origRunNode, origLookPath
 			})
 
 			var looked []string
-			lookPath = func(file string) (string, error) {
+			appDeps.LookPath = func(file string) (string, error) {
 				looked = append(looked, file)
 				return "", errors.New("not found")
 			}
 
 			shellCalls, setupCalls, daemonCalls, runCalls := 0, 0, 0, 0
-			chooseShell = func(string) (string, bool, error) {
+			appDeps.ChooseShell = func(string) (string, bool, error) {
 				shellCalls++
 				return "", true, nil
 			}
-			chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+			appDeps.ChooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 				setupCalls++
 				return initial, true, false, nil
 			}
-			installDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
+			appDeps.InstallDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
 				daemonCalls++
 				return node.InstallResult{Path: "/tmp/tunn.plist"}, nil
 			}
-			runNode = func(_ context.Context, _ node.Config) error {
+			appDeps.Daemon.RunNode = func(_ context.Context, _ node.Config) error {
 				runCalls++
 				return nil
 			}
@@ -127,27 +127,27 @@ func TestConnectAllowsInstalledMuxer(t *testing.T) {
 	statusEnv(t)
 	t.Setenv("TUNN_SHELL", "")
 
-	origShell, origSetup, origDaemon, origLookPath := chooseShell, chooseSetup, installDaemon, lookPath
+	origShell, origSetup, origDaemon, origLookPath := appDeps.ChooseShell, appDeps.ChooseSetup, appDeps.InstallDaemon, appDeps.LookPath
 	t.Cleanup(func() {
-		chooseShell, chooseSetup, installDaemon, lookPath = origShell, origSetup, origDaemon, origLookPath
+		appDeps.ChooseShell, appDeps.ChooseSetup, appDeps.InstallDaemon, appDeps.LookPath = origShell, origSetup, origDaemon, origLookPath
 	})
 
-	lookPath = func(file string) (string, error) {
+	appDeps.LookPath = func(file string) (string, error) {
 		if file == "herdr" {
 			return "/usr/local/bin/herdr", nil
 		}
 		return "", errors.New("not found")
 	}
-	chooseShell = func(string) (string, bool, error) {
+	appDeps.ChooseShell = func(string) (string, bool, error) {
 		return "", true, nil
 	}
-	chooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+	appDeps.ChooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		p.SSHConfig = false
 		p.Skill = false
 		return p, false, false, nil
 	}
 	daemonCalls := 0
-	installDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
+	appDeps.InstallDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
 		daemonCalls++
 		return node.InstallResult{Path: "/tmp/tunn.plist"}, nil
 	}
@@ -168,23 +168,23 @@ func TestConnectRejectsUninstalledMuxerFromChooseShell(t *testing.T) {
 	t.Setenv("TUNN_SHELL", "")
 	t.Setenv("SHELL", "/bin/zsh")
 
-	origShell, origSetup, origDaemon, origLookPath := chooseShell, chooseSetup, installDaemon, lookPath
+	origShell, origSetup, origDaemon, origLookPath := appDeps.ChooseShell, appDeps.ChooseSetup, appDeps.InstallDaemon, appDeps.LookPath
 	t.Cleanup(func() {
-		chooseShell, chooseSetup, installDaemon, lookPath = origShell, origSetup, origDaemon, origLookPath
+		appDeps.ChooseShell, appDeps.ChooseSetup, appDeps.InstallDaemon, appDeps.LookPath = origShell, origSetup, origDaemon, origLookPath
 	})
 
-	lookPath = func(string) (string, error) {
+	appDeps.LookPath = func(string) (string, error) {
 		return "", errors.New("not found")
 	}
-	chooseShell = func(string) (string, bool, error) {
+	appDeps.ChooseShell = func(string) (string, bool, error) {
 		return "herdr", true, nil
 	}
 	setupCalls, daemonCalls := 0, 0
-	chooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+	appDeps.ChooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		setupCalls++
 		return p, false, false, nil
 	}
-	installDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
+	appDeps.InstallDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
 		daemonCalls++
 		return node.InstallResult{Path: "/tmp/tunn.plist"}, nil
 	}
@@ -211,24 +211,24 @@ func TestConnectDoesNotRejectNonMuxerShell(t *testing.T) {
 	statusEnv(t)
 	t.Setenv("TUNN_SHELL", "")
 
-	origShell, origSetup, origDaemon, origLookPath := chooseShell, chooseSetup, installDaemon, lookPath
+	origShell, origSetup, origDaemon, origLookPath := appDeps.ChooseShell, appDeps.ChooseSetup, appDeps.InstallDaemon, appDeps.LookPath
 	t.Cleanup(func() {
-		chooseShell, chooseSetup, installDaemon, lookPath = origShell, origSetup, origDaemon, origLookPath
+		appDeps.ChooseShell, appDeps.ChooseSetup, appDeps.InstallDaemon, appDeps.LookPath = origShell, origSetup, origDaemon, origLookPath
 	})
 
-	lookPath = func(string) (string, error) {
+	appDeps.LookPath = func(string) (string, error) {
 		return "", errors.New("not found")
 	}
-	chooseShell = func(string) (string, bool, error) {
+	appDeps.ChooseShell = func(string) (string, bool, error) {
 		return "", true, nil
 	}
-	chooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+	appDeps.ChooseSetup = func(p prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		p.SSHConfig = false
 		p.Skill = false
 		return p, false, false, nil
 	}
 	daemonCalls := 0
-	installDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
+	appDeps.InstallDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
 		daemonCalls++
 		return node.InstallResult{Path: "/tmp/tunn.plist"}, nil
 	}

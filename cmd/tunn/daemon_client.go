@@ -301,7 +301,7 @@ func resolveDaemonBinary(cacheDir, goos string) string {
 	if _, err := os.Stat(bin); err == nil {
 		return bin
 	}
-	if exe, err := upExecutable(); err == nil && exe != "" {
+	if exe, err := appDeps.Executable(); err == nil && exe != "" {
 		return exe
 	}
 	if exe, err := os.Executable(); err == nil && exe != "" {
@@ -322,10 +322,10 @@ func ensureDaemon(cfg node.Config, bin string) (res node.InstallResult, alreadyR
 	cleanupLegacyUpService(cfg.Log)
 	dc := newDaemonClient(daemonSockPath())
 	if dc.probe() {
-		if connectGOOS == "windows" {
+		if appDeps.GOOS == "windows" {
 			isSys := node.IsSystemTask(cfg.StateDir)
 			if (cfg.Persist == node.PersistSystem && !isSys) || (cfg.Persist == node.PersistSession && isSys) {
-				res, err = installDaemon(cfg, bin)
+				res, err = appDeps.InstallDaemon(cfg, bin)
 				return res, false, err
 			}
 		}
@@ -336,7 +336,7 @@ func ensureDaemon(cfg node.Config, bin string) (res node.InstallResult, alreadyR
 			System:   node.IsSystemTask(cfg.StateDir),
 		}, true, nil
 	}
-	res, err = installDaemon(cfg, bin)
+	res, err = appDeps.InstallDaemon(cfg, bin)
 	return res, false, err
 }
 

@@ -36,46 +36,31 @@ import (
 	"tunn.sh/internal/x/link"
 )
 
-// saveUpSeams restores every up test seam on cleanup, so a test can swap the
-// side-effecting ones freely.
-func saveUpSeams(t *testing.T) {
-	t.Helper()
-	snap := currentUpSeams()
-	t.Cleanup(func() { applyUpSeams(snap) })
-}
-
 func stubUpOS(t *testing.T, goos string) *[]node.Config {
 	t.Helper()
-	saveUpSeams(t)
-	origInstall := installDaemon
-	origConnectGOOS := connectGOOS
-	t.Cleanup(func() {
-		installDaemon = origInstall
-		connectGOOS = origConnectGOOS
-	})
+	deps := withAppDeps(t)
 
 	installed := &[]node.Config{}
-	upGOOS = goos
-	connectGOOS = goos
+	deps.GOOS = goos
 	switch goos {
 	case "linux":
-		upExecutable = func() (string, error) { return "/opt/tunn", nil }
+		deps.Executable = func() (string, error) { return "/opt/tunn", nil }
 	case "darwin":
-		upExecutable = func() (string, error) { return "/usr/local/bin/tunn", nil }
+		deps.Executable = func() (string, error) { return "/usr/local/bin/tunn", nil }
 	case "windows":
-		upExecutable = func() (string, error) { return `C:\Users\u\.cache\tunn.sh\tunn.exe`, nil }
+		deps.Executable = func() (string, error) { return `C:\Users\u\.cache\tunn.sh\tunn.exe`, nil }
 	default:
 		t.Fatalf("stubUpOS: unsupported goos %q", goos)
 	}
-	installDaemon = func(cfg node.Config, _ string) (node.InstallResult, error) {
+	deps.InstallDaemon = func(cfg node.Config, _ string) (node.InstallResult, error) {
 		*installed = append(*installed, cfg)
 		return node.InstallResult{Path: "/tmp/tunn.service"}, nil
 	}
-	upWaitReady = func(string, time.Duration) error { return nil }
-	upProbe = func(string) bool { return false }
-	upFetchStatus = func(string) ([]byte, bool) { return nil, false }
-	upIsHeadless = func() bool { return true }
-	upOpenBrowser = func(string) error { return nil }
+	deps.WaitUpReady = func(string, time.Duration) error { return nil }
+	deps.ProbeUp = func(string) bool { return false }
+	deps.FetchUpStatus = func(string) ([]byte, bool) { return nil, false }
+	deps.IsHeadless = func() bool { return true }
+	deps.OpenBrowser = func(string) error { return nil }
 	return installed
 }
 
@@ -132,8 +117,8 @@ func TestUpInstallsUnifiedDaemon(t *testing.T) {
 	installed := stubUpOS(t, "linux")
 
 	var opened []string
-	upIsHeadless = func() bool { return false }
-	upOpenBrowser = func(u string) error {
+	appDeps.IsHeadless = func() bool { return false }
+	appDeps.OpenBrowser = func(u string) error {
 		opened = append(opened, u)
 		return nil
 	}
@@ -181,7 +166,7 @@ func TestDownRestoresPACOffline(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	upRestorePAC = func(path string) ([]string, []string, error) {
+	appDeps.Daemon.RestorePAC = func(path string) ([]string, []string, error) {
 		if filepath.Base(path) != "web-pac.json" {
 			t.Errorf("restore path = %q, want basename web-pac.json", path)
 		}
@@ -207,7 +192,7 @@ func TestDownRestoresPACOffline(t *testing.T) {
 func TestDownIdempotent(t *testing.T) {
 	statusEnv(t)
 	stubUpOS(t, "linux")
-	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
+	appDeps.Daemon.RestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
 	var errb strings.Builder
 	if code := runDown(nil, &errb); code != 0 {
 		t.Fatalf("down exit = %d, want 0", code)
@@ -223,14 +208,14 @@ func TestDownIdempotent(t *testing.T) {
 func startTestUpServer(t *testing.T, _ bool, onShutdown ...func()) (addr string, cancel context.CancelFunc, done <-chan int, signalStarts *atomic.Int32) {
 	t.Helper()
 	signalStarts = &atomic.Int32{}
-	upRunSignal = func(ctx context.Context, cfg cli.SignalProxyConfig) error {
+	appDeps.Daemon.RunSignal = func(ctx context.Context, cfg cli.SignalProxyConfig) error {
 		signalStarts.Add(1)
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
-	if upFetchRoomInfo == nil {
-		upFetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
+	appDeps.Daemon.ExitListenAddr = func(int) string { return "127.0.0.1:0" }
+	if appDeps.Daemon.FetchRoomInfo == nil {
+		appDeps.Daemon.FetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
 	}
 
 	var shutdownFn func()
@@ -276,24 +261,24 @@ func startTestUpServer(t *testing.T, _ bool, onShutdown ...func()) (addr string,
 // is never restarted, and PAC restore happens on shutdown.
 func TestUpForegroundLifecycleAndToggle(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
+	withAppDeps(t)
 	// Snapshot a nonexistent ssh binary before serveUp constructs webproxy.NewHandler,
 	// so *.tunn requests fail fast and return the webproxy 502 page.
 	t.Setenv("TUNN_SSH", "/nonexistent-ssh-for-test")
 
 	var applied, restored atomic.Int32
-	upApplyPAC = func(pacURL, statePath string) (sysproxy.ApplyResult, error) {
+	appDeps.Daemon.ApplyPAC = func(pacURL, statePath string) (sysproxy.ApplyResult, error) {
 		applied.Add(1)
 		if filepath.Base(statePath) != "web-pac.json" {
 			t.Errorf("statePath = %q, want web-pac.json", statePath)
 		}
 		return sysproxy.ApplyResult{Applied: []string{"Wi-Fi"}}, nil
 	}
-	upRestorePAC = func(statePath string) ([]string, []string, error) {
+	appDeps.Daemon.RestorePAC = func(statePath string) ([]string, []string, error) {
 		restored.Add(1)
 		return []string{"Wi-Fi"}, nil, nil
 	}
-	upLoadPACState = func(string) (sysproxy.State, bool, error) {
+	appDeps.Daemon.LoadPACState = func(string) (sysproxy.State, bool, error) {
 		return sysproxy.State{}, false, nil
 	}
 
@@ -508,15 +493,15 @@ func TestUpForegroundLifecycleAndToggle(t *testing.T) {
 // both POST /v1/web and GET /v1/status.
 func TestUpConflictReportsConflicts(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
-	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) {
+	withAppDeps(t)
+	appDeps.Daemon.ApplyPAC = func(string, string) (sysproxy.ApplyResult, error) {
 		return sysproxy.ApplyResult{
 			Conflicts: []sysproxy.Conflict{
 				{Target: "Wi-Fi", Kind: "http", Detail: "HTTP proxy already enabled (127.0.0.1:7890)"},
 			},
 		}, nil
 	}
-	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
+	appDeps.Daemon.RestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
 
 	addr, _, _, _ := startTestUpServer(t, true)
 	baseURL := "http://" + addr
@@ -553,20 +538,20 @@ func TestUpConflictReportsConflicts(t *testing.T) {
 // proxy state, rt.webEnabled, or up.json.
 func TestUpWebTogglePACErrorKeepsStateCoherent(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
+	withAppDeps(t)
 	// Snapshot a nonexistent ssh binary before serveUp constructs webproxy.NewHandler,
 	// so *.tunn requests fail fast and return the webproxy 502 page.
 	t.Setenv("TUNN_SSH", "/nonexistent-ssh-for-test")
 
 	var applyErr error
 	var restoreErr error
-	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) {
+	appDeps.Daemon.ApplyPAC = func(string, string) (sysproxy.ApplyResult, error) {
 		if applyErr != nil {
 			return sysproxy.ApplyResult{}, applyErr
 		}
 		return sysproxy.ApplyResult{Applied: []string{"Wi-Fi"}}, nil
 	}
-	upRestorePAC = func(string) ([]string, []string, error) {
+	appDeps.Daemon.RestorePAC = func(string) ([]string, []string, error) {
 		if restoreErr != nil {
 			return nil, nil, restoreErr
 		}
@@ -694,14 +679,14 @@ func TestUpWebTogglePACErrorKeepsStateCoherent(t *testing.T) {
 // enable re-applying the PAC after restore.
 func TestUpTeardownDrainsInFlightWebToggleBeforeRestorePAC(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
+	withAppDeps(t)
 
 	var mu sync.Mutex
 	var events []string
 	applyEntered := make(chan struct{})
 	applyRelease := make(chan struct{})
 
-	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) {
+	appDeps.Daemon.ApplyPAC = func(string, string) (sysproxy.ApplyResult, error) {
 		close(applyEntered)
 		<-applyRelease
 		mu.Lock()
@@ -709,7 +694,7 @@ func TestUpTeardownDrainsInFlightWebToggleBeforeRestorePAC(t *testing.T) {
 		mu.Unlock()
 		return sysproxy.ApplyResult{Applied: []string{"Wi-Fi"}}, nil
 	}
-	upRestorePAC = func(string) ([]string, []string, error) {
+	appDeps.Daemon.RestorePAC = func(string) ([]string, []string, error) {
 		mu.Lock()
 		events = append(events, "restore")
 		mu.Unlock()
@@ -786,19 +771,19 @@ func TestUpRestoresPACOnSIGINTAndSIGTERM(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			statusEnv(t)
-			saveUpSeams(t)
+			withAppDeps(t)
 
 			var restored atomic.Int32
-			upRestorePAC = func(string) ([]string, []string, error) {
+			appDeps.Daemon.RestorePAC = func(string) ([]string, []string, error) {
 				restored.Add(1)
 				return []string{"Wi-Fi"}, nil, nil
 			}
-			upRunSignal = func(ctx context.Context, cfg cli.SignalProxyConfig) error {
+			appDeps.Daemon.RunSignal = func(ctx context.Context, cfg cli.SignalProxyConfig) error {
 				<-ctx.Done()
 				return ctx.Err()
 			}
-			upIsHeadless = func() bool { return true }
-			upFetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
+			appDeps.IsHeadless = func() bool { return true }
+			appDeps.Daemon.FetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
 
 			// Launch `tunn up -f` on a collision-resilient port pair, retrying if
 			// another process grabs the panel or exit (port+1) port before bind.
@@ -869,9 +854,9 @@ func TestUpRestoresPACOnSIGINTAndSIGTERM(t *testing.T) {
 // LocalAPI security: 403 on foreign Host and on cross-site POST /v1/*.
 func TestLocalAPISecurityHostAndCSRF(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
-	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) { return sysproxy.ApplyResult{}, nil }
-	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
+	withAppDeps(t)
+	appDeps.Daemon.ApplyPAC = func(string, string) (sysproxy.ApplyResult, error) { return sysproxy.ApplyResult{}, nil }
+	appDeps.Daemon.RestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
 
 	addr, _, _, _ := startTestUpServer(t, true)
 	_, portStr, _ := net.SplitHostPort(addr)
@@ -944,9 +929,9 @@ func TestLocalAPISecurityHostAndCSRF(t *testing.T) {
 // GET /v1/logs snapshot and follow=1 SSE streaming.
 func TestLocalAPILogsSnapshotAndSSE(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
-	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) { return sysproxy.ApplyResult{}, nil }
-	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
+	withAppDeps(t)
+	appDeps.Daemon.ApplyPAC = func(string, string) (sysproxy.ApplyResult, error) { return sysproxy.ApplyResult{}, nil }
+	appDeps.Daemon.RestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
 
 	addr, _, _, _ := startTestUpServer(t, true)
 	baseURL := "http://" + addr
@@ -1050,9 +1035,9 @@ func TestUpDaemonServesSignalAndFallbackAfterDown(t *testing.T) {
 
 	const relay = "127.0.0.1:9"
 
-	saveUpSeams(t)
-	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
-	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
+	withAppDeps(t)
+	appDeps.Daemon.RestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
+	appDeps.Daemon.ExitListenAddr = func(int) string { return "127.0.0.1:0" }
 	// upRunSignal stays the real cli.RunSignalProxyPersistent.
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1231,11 +1216,11 @@ func runDaemonRetryBind(t *testing.T, logPath string) (int, string, []byte) {
 
 func TestUpDaemonLogFlag(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
-	origRunNode := runNode
-	t.Cleanup(func() { runNode = origRunNode })
+	withAppDeps(t)
+	origRunNode := appDeps.Daemon.RunNode
+	t.Cleanup(func() { appDeps.Daemon.RunNode = origRunNode })
 
-	runNode = func(context.Context, node.Config) error {
+	appDeps.Daemon.RunNode = func(context.Context, node.Config) error {
 		return nil // clean exit triggers immediate return from runDaemon when device is off
 	}
 
@@ -1249,7 +1234,7 @@ func TestUpDaemonLogFlag(t *testing.T) {
 	}
 
 	// Verify that a node error is also captured in the log file.
-	runNode = func(context.Context, node.Config) error {
+	appDeps.Daemon.RunNode = func(context.Context, node.Config) error {
 		return errors.New("boom")
 	}
 	code, _, data = runDaemonRetryBind(t, logPath)
@@ -1263,13 +1248,13 @@ func TestUpDaemonLogFlag(t *testing.T) {
 
 func TestUpRewriteAPIAndPersistence(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
+	withAppDeps(t)
 
-	upApplyPAC = func(pacURL, statePath string) (sysproxy.ApplyResult, error) {
+	appDeps.Daemon.ApplyPAC = func(pacURL, statePath string) (sysproxy.ApplyResult, error) {
 		return sysproxy.ApplyResult{Applied: []string{"Wi-Fi"}}, nil
 	}
-	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
-	upLoadPACState = func(string) (sysproxy.State, bool, error) { return sysproxy.State{}, false, nil }
+	appDeps.Daemon.RestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
+	appDeps.Daemon.LoadPACState = func(string) (sysproxy.State, bool, error) { return sysproxy.State{}, false, nil }
 
 	// Seed non-web prefs to ensure /v1/web and /v1/web/rewrite preserve them.
 	seed := prefs.Prefs{

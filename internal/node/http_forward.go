@@ -3,7 +3,6 @@ package node
 import (
 	"bufio"
 	"context"
-	"errors"
 	"io"
 	"log"
 	"net"
@@ -16,196 +15,22 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/httprewrite"
 )
-
-// http1MethodPrefixes are the HTTP/1.x request method prefixes intercepted by
-// direct-tcpip identity forwarding. CONNECT is intentionally omitted so HTTP
-// tunnel proxies on loopback fall through to transparent L4 forwarding.
-var http1MethodPrefixes = []string{
-	"GET ",
-	"POST ",
-	"PUT ",
-	"DELETE ",
-	"PATCH ",
-	"HEAD ",
-	"OPTIONS ",
-}
-
-// hasHTTP1MethodPrefix peeks without consuming from br to decide whether the
-// caller's opening bytes match an HTTP/1.x request method followed by a space.
-// It handles fragmented reads incrementally up to the longest prefix (8 bytes
-// for "OPTIONS ") and returns false as soon as an early byte rules out every
-// method, so non-HTTP protocols (TLS 0x16, Redis, Postgres, binary protocols)
-// never wait for extra bytes.
-func hasHTTP1MethodPrefix(br *bufio.Reader) bool {
-	const maxMethodPrefix = 8 // len("OPTIONS ")
-	for n := 1; n <= maxMethodPrefix; n++ {
-		if b := br.Buffered(); b > n {
-			n = min(b, maxMethodPrefix)
-		}
-		buf, err := br.Peek(n)
-		if len(buf) == 0 {
-			return false
-		}
-		s := string(buf)
-		couldMatch := false
-		for _, m := range http1MethodPrefixes {
-			if strings.HasPrefix(s, m) {
-				return true
-			}
-			if len(s) < len(m) && strings.HasPrefix(m, s) {
-				couldMatch = true
-			}
-		}
-		if !couldMatch || err != nil {
-			return false
-		}
-	}
-	return false
-}
-
-type backendFirstRead struct {
-	data []byte
-	err  error
-}
 
 // forwardConn routes an accepted direct-tcpip loopback stream either to the
 // identity-injecting HTTP/1.x reverse proxy (when the client speaks first with
-// an HTTP/1.x method) or directly to transparent L4 TCP splicing.
-//
-// Client and backend initial readability are raced so server-speaks-first
-// protocols (SSH, SMTP, MySQL, FTP, etc.) fall through to L4 splicing with
-// zero artificial delay.
+// an HTTP/1.x method) or directly to transparent L4 TCP splicing via
+// httprewrite.SniffAndDispatch.
 func (s *innerServer) forwardConn(ch ssh.Channel, c net.Conn, host string, port int, fp string) {
-	br := bufio.NewReader(ch)
-	clientCh := make(chan error, 1)
-	backendCh := make(chan backendFirstRead, 1)
-
-	go func() {
-		_, err := br.Peek(1)
-		clientCh <- err
-	}()
-	go func() {
-		var buf [1]byte
-		n, err := c.Read(buf[:])
-		var data []byte
-		if n > 0 {
-			data = append([]byte(nil), buf[:n]...)
-		}
-		backendCh <- backendFirstRead{data: data, err: err}
-	}()
-
-	select {
-	case clientErr := <-clientCh:
-		// Client spoke first (or closed/errored). Interrupt the backend probe
-		// and wait for its goroutine to exit before handing c onward.
-		_ = c.SetReadDeadline(time.Now())
-		bRes := <-backendCh
-		_ = c.SetReadDeadline(time.Time{})
-
-		if clientErr != nil || len(bRes.data) > 0 || (bRes.err != nil && !isTimeoutErr(bRes.err)) {
-			// Either the client closed without writing, or the backend already
-			// spoke/closed before seeing client bytes -> transparent L4 splice.
-			spliceL4(ch, br, c, newBackendPrefixReader(c, bRes))
-			return
-		}
-		if hasHTTP1MethodPrefix(br) {
+	httprewrite.SniffAndDispatch(ch, nil, c, httprewrite.SniffConfig{
+		Methods:               httprewrite.ForwardingHTTP1Methods,
+		CloseClientOnFallback: true,
+		OnHTTP: func(br *bufio.Reader, _ io.ReadWriteCloser) {
 			s.serveHTTPForward(ch, br, c, host, port, fp)
-			return
-		}
-		spliceL4(ch, br, c, c)
-
-	case bRes := <-backendCh:
-		// Backend spoke first (or closed/errored) -> server-speaks-first
-		// protocol. Fall through immediately to L4 splicing without waiting
-		// for client bytes.
-		clientReader := &deferredBufReader{br: br, firstCh: clientCh}
-		spliceL4(ch, clientReader, c, newBackendPrefixReader(c, bRes))
-	}
-}
-
-func isTimeoutErr(err error) bool {
-	if errors.Is(err, os.ErrDeadlineExceeded) {
-		return true
-	}
-	var ne net.Error
-	return errors.As(err, &ne) && ne.Timeout()
-}
-
-// deferredBufReader waits for the initial br.Peek(1) goroutine to finish before
-// reading from br, guaranteeing exclusive ownership of br without races.
-type deferredBufReader struct {
-	br      *bufio.Reader
-	firstCh <-chan error
-	ready   bool
-	err     error
-}
-
-func (d *deferredBufReader) Read(p []byte) (int, error) {
-	if !d.ready {
-		d.err = <-d.firstCh
-		d.ready = true
-	}
-	if d.br.Buffered() > 0 {
-		return d.br.Read(p)
-	}
-	if d.err != nil {
-		err := d.err
-		d.err = nil
-		return 0, err
-	}
-	return d.br.Read(p)
-}
-
-// backendPrefixReader replays the 0-or-1-byte initial probe result from c
-// before delegating subsequent reads to c.
-type backendPrefixReader struct {
-	c    net.Conn
-	data []byte
-	err  error
-}
-
-func newBackendPrefixReader(c net.Conn, res backendFirstRead) io.Reader {
-	err := res.err
-	if isTimeoutErr(err) {
-		err = nil
-	}
-	if len(res.data) == 0 && err == nil {
-		return c
-	}
-	return &backendPrefixReader{c: c, data: res.data, err: err}
-}
-
-func (r *backendPrefixReader) Read(p []byte) (int, error) {
-	if len(r.data) > 0 {
-		n := copy(p, r.data)
-		r.data = r.data[n:]
-		return n, nil
-	}
-	if r.err != nil {
-		err := r.err
-		r.err = nil
-		return 0, err
-	}
-	return r.c.Read(p)
-}
-
-// spliceL4 performs raw bidirectional TCP forwarding between ch and c while
-// preserving TCP/SSH half-close semantics.
-func spliceL4(ch ssh.Channel, clientReader io.Reader, c net.Conn, backendReader io.Reader) {
-	done := make(chan struct{})
-	go func() {
-		_, _ = io.Copy(c, clientReader)
-		if tc, ok := c.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		}
-		close(done)
-	}()
-	_, _ = io.Copy(ch, backendReader)
-	_ = ch.CloseWrite()
-	<-done
-	_ = ch.Close()
-	_ = c.Close()
+		},
+	})
 }
 
 // serveHTTPForward proxies HTTP/1.x traffic arriving on ch (with peeked bytes

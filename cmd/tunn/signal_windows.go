@@ -20,5 +20,5 @@ func (*resumeGraceSignal) Stop() {}
 // inherited console window so a Windows Task Scheduler task does not leave a
 // visible console window on the desktop.
 func detachDaemonConsole() {
-	upDetachConsole()
+	appDeps.DetachConsole()
 }

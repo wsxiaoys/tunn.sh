@@ -9,7 +9,6 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -115,37 +114,19 @@ func newUpExitClientConfig(
 	})
 }
 
-// fetchRoomNodesArgsFor builds the OpenSSH arguments for `ssh <relay> info --json`.
-// On Unix it reuses cli.ControlSocketPath() with ControlMaster=auto and
-// ControlPersist=300 so room discovery rides the warm relay ControlMaster
-// alongside `tunn dial` and `tunn _sync`. On Windows, Win32-OpenSSH does not
-// support ControlMaster, so those flags are omitted.
+// fetchRoomNodesArgsFor builds the OpenSSH arguments for `ssh <relay> info --json`,
+// reusing the shared cli.ControlMasterArgsFor builder.
 func fetchRoomNodesArgsFor(goos, relay string) []string {
 	if strings.TrimSpace(relay) == "" {
 		relay = upDefaultRelay
 	}
-	host, port := splitRelayHostPort(relay)
-	args := []string{
-		"-T",
-		"-o", "ConnectTimeout=5",
-	}
-	if goos != "windows" {
-		args = append(args,
-			"-o", "ControlMaster=auto",
-			"-o", "ControlPath="+cli.ControlSocketPath(),
-			"-o", "ControlPersist=300",
-		)
-	}
-	args = append(args, "-o", "BatchMode=yes")
-	if port != "" && port != "22" {
-		args = append(args, "-p", port)
-	}
-	args = append(args, host, "info", "--json")
-	return args
+	host, _ := splitRelayHostPort(relay)
+	return append(cli.ControlMasterArgsFor(goos, relay), host, "info", "--json")
 }
 
-// runRoomInfoJSON runs `ssh <relay> info --json` and returns its stdout bytes.
-func runRoomInfoJSON(ctx context.Context, relay string) ([]byte, error) {
+// runRoomInfoJSONFor runs `ssh <relay> info --json` for target goos and returns
+// its stdout bytes.
+func runRoomInfoJSONFor(ctx context.Context, goos, relay string) ([]byte, error) {
 	if strings.TrimSpace(relay) == "" {
 		relay = upDefaultRelay
 	}
@@ -156,7 +137,7 @@ func runRoomInfoJSON(ctx context.Context, relay string) ([]byte, error) {
 	if len(sshCmd) == 0 {
 		sshCmd = []string{"ssh"}
 	}
-	args := fetchRoomNodesArgsFor(runtime.GOOS, relay)
+	args := fetchRoomNodesArgsFor(goos, relay)
 
 	cmd := exec.CommandContext(fetchCtx, sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)
 	cmd.Env = env.SubprocessEnv()
@@ -217,10 +198,10 @@ func parseRoomInfo(raw []byte) (roomInfo, error) {
 	}, nil
 }
 
-// fetchRoomInfo fetches both caller room roles and room nodes in a single
-// `ssh <relay> info --json` call.
-func fetchRoomInfo(ctx context.Context, relay string) (roomInfo, error) {
-	out, err := runRoomInfoJSON(ctx, relay)
+// fetchRoomInfoFor fetches both caller room roles and room nodes in a single
+// `ssh <relay> info --json` call for target goos.
+func fetchRoomInfoFor(ctx context.Context, goos, relay string) (roomInfo, error) {
+	out, err := runRoomInfoJSONFor(ctx, goos, relay)
 	if err != nil {
 		return roomInfo{}, err
 	}
@@ -251,13 +232,6 @@ func sortExitNodes(nodes []exitNodeInfo) {
 	})
 }
 
-func localNodeName() string {
-	if upLocalNodeName == nil {
-		return ""
-	}
-	return strings.ToLower(strings.TrimSpace(upLocalNodeName()))
-}
-
 func filterLocalExitNode(nodes []exitNodeInfo, local string) []exitNodeInfo {
 	if local == "" {
 		return append([]exitNodeInfo(nil), nodes...)
@@ -272,8 +246,8 @@ func filterLocalExitNode(nodes []exitNodeInfo, local string) []exitNodeInfo {
 	return out
 }
 
-func defaultExitNode(nodes []exitNodeInfo) (exitNodeInfo, bool) {
-	local := localNodeName()
+func defaultExitNode(nodes []exitNodeInfo, local string) (exitNodeInfo, bool) {
+	local = strings.ToLower(strings.TrimSpace(local))
 	var best exitNodeInfo
 	bestRank := 3
 	found := false
@@ -343,16 +317,12 @@ func (c *roomInfoCache) startFetchLocked(ctx context.Context, relay string) *roo
 
 	fetchFn := c.fetchFn
 	if fetchFn == nil {
-		if upFetchRoomInfo != nil {
-			fetchFn = upFetchRoomInfo
-		} else {
-			fetchFn = fetchRoomInfo
+		goos := appDeps.GOOS
+		fetchFn = func(ctx context.Context, relay string) (roomInfo, error) {
+			return fetchRoomInfoFor(ctx, goos, relay)
 		}
 	}
 	localFn := c.localNameFn
-	if localFn == nil {
-		localFn = upLocalNodeName
-	}
 	shutdownCh := c.shutdownCh
 	currentRelay := c.currentRelay
 
@@ -514,7 +484,8 @@ func (c *roomInfoCache) cachedNodes(relay string) ([]exitNodeInfo, string) {
 func (rt *upRuntime) roomInfo() *roomInfoCache {
 	rt.exitMu.Lock()
 	if rt.roomCache == nil {
-		rt.roomCache = newRoomInfoCache(rt.shutdownCh, nil, rt.deps.FetchRoomInfo, rt.deps.LocalNodeName)
+		deps := rt.deps.resolve()
+		rt.roomCache = newRoomInfoCache(rt.shutdownCh, nil, deps.FetchRoomInfo, deps.LocalNodeName)
 	}
 	c := rt.roomCache
 	rt.exitMu.Unlock()

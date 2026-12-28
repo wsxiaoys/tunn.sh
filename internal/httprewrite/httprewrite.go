@@ -6,10 +6,12 @@ package httprewrite
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -120,6 +122,112 @@ func IsUpgrade(h http.Header) bool {
 	return false
 }
 
+// StandardHTTP1Methods are the HTTP/1.x request method prefixes matched by
+// HTTP/1.x Host-header rewriting (including CONNECT and TRACE).
+var StandardHTTP1Methods = []string{
+	"GET ",
+	"HEAD ",
+	"POST ",
+	"PUT ",
+	"DELETE ",
+	"CONNECT ",
+	"OPTIONS ",
+	"TRACE ",
+	"PATCH ",
+}
+
+// ForwardingHTTP1Methods are the HTTP/1.x request method prefixes intercepted
+// by direct-tcpip identity forwarding. CONNECT and TRACE are intentionally
+// omitted so HTTP tunnel proxies on loopback fall through to transparent L4
+// forwarding.
+var ForwardingHTTP1Methods = []string{
+	"GET ",
+	"POST ",
+	"PUT ",
+	"DELETE ",
+	"PATCH ",
+	"HEAD ",
+	"OPTIONS ",
+}
+
+// HasHTTP1MethodPrefix peeks without consuming from br to decide whether the
+// caller's opening bytes match one of prefixes (each an HTTP/1.x method
+// followed by a space; defaults to StandardHTTP1Methods when empty). It
+// handles fragmented reads incrementally up to the longest prefix and returns
+// false as soon as an early byte rules out every method, so non-HTTP protocols
+// (TLS 0x16, SSH, Redis, Postgres, binary protocols) never wait for extra bytes.
+func HasHTTP1MethodPrefix(br *bufio.Reader, prefixes []string) bool {
+	if len(prefixes) == 0 {
+		prefixes = StandardHTTP1Methods
+	}
+	maxPrefix := 0
+	for _, m := range prefixes {
+		if len(m) > maxPrefix {
+			maxPrefix = len(m)
+		}
+	}
+	for n := 1; n <= maxPrefix; n++ {
+		if b := br.Buffered(); b > n {
+			n = min(b, maxPrefix)
+		}
+		buf, err := br.Peek(n)
+		if len(buf) == 0 {
+			return false
+		}
+		s := string(buf)
+		couldMatch := false
+		for _, m := range prefixes {
+			if strings.HasPrefix(s, m) {
+				return true
+			}
+			if len(s) < len(m) && strings.HasPrefix(m, s) {
+				couldMatch = true
+			}
+		}
+		if !couldMatch || err != nil {
+			return false
+		}
+	}
+	return false
+}
+
+// SpliceStreams copies bytes both ways between client and remote using optional
+// pre-buffered readers (nil reads directly from the corresponding endpoint),
+// half-closing each direction as its source ends so request/response protocols
+// see a clean EOF in both directions.
+//
+// When clientIdle > 0 and client supports SetReadDeadline, once remote->client
+// ends and client's write side is half-closed, SpliceStreams sets a read
+// deadline of clientIdle on client so a peer that never half-closes cannot pin
+// the splice (or any pooled backend slot) forever. remote is always closed on
+// exit; client is closed when closeClient is true.
+func SpliceStreams(client io.ReadWriteCloser, clientReader io.Reader, remote io.ReadWriteCloser, remoteReader io.Reader, clientIdle time.Duration, closeClient bool) {
+	if clientReader == nil {
+		clientReader = client
+	}
+	if remoteReader == nil {
+		remoteReader = remote
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = io.Copy(remote, clientReader)
+		closeWrite(remote)
+	}()
+	_, _ = io.Copy(client, remoteReader)
+	closeWrite(client)
+	if clientIdle > 0 {
+		if rd, ok := client.(interface{ SetReadDeadline(time.Time) error }); ok {
+			_ = rd.SetReadDeadline(time.Now().Add(clientIdle))
+		}
+	}
+	<-done
+	if closeClient {
+		_ = client.Close()
+	}
+	_ = remote.Close()
+}
+
 // Splice copies bytes both ways between client and remote, half-closing
 // each direction as its source ends so a request/response protocol sees a
 // clean EOF in both directions. clientReader is the reader for the
@@ -132,22 +240,118 @@ func IsUpgrade(h http.Header) bool {
 // pooled backend slot) forever. When clientIdle <= 0, Splice waits
 // indefinitely for client->remote to finish.
 func Splice(client net.Conn, clientReader io.Reader, remote io.ReadWriteCloser, clientIdle time.Duration) {
-	if clientReader == nil {
-		clientReader = client
+	SpliceStreams(client, clientReader, remote, nil, clientIdle, false)
+}
+
+// SniffConfig configures SniffAndDispatch.
+type SniffConfig struct {
+	// Methods lists the HTTP/1.x method prefixes (including trailing space)
+	// that dispatch to OnHTTP. Defaults to StandardHTTP1Methods when empty.
+	Methods []string
+
+	// ClientIdle is passed to SpliceStreams on L4 fallback.
+	ClientIdle time.Duration
+
+	// CloseClientOnFallback controls whether client is closed when an L4
+	// fallback splice finishes (remote is always closed).
+	CloseClientOnFallback bool
+
+	// OnHTTP handles streams where the client spoke first with a matching
+	// HTTP/1.x method prefix. clientReader holds any peeked client bytes;
+	// remote is ready to read the server's response (the original remote when
+	// remote supports SetReadDeadline, or a replay wrapper otherwise).
+	OnHTTP func(clientReader *bufio.Reader, remote io.ReadWriteCloser)
+}
+
+// SniffAndDispatch races initial readability on client vs remote so
+// server-speaks-first protocols (SSH, SMTP, MySQL, FTP, etc.) fall through
+// immediately to bidirectional L4 splicing with zero artificial delay. When the
+// client speaks first with a method matching cfg.Methods and cfg.OnHTTP is
+// non-nil, it invokes cfg.OnHTTP with the buffered client reader and remote;
+// otherwise it splices both directions transparently with all buffered/probed
+// bytes preserved.
+//
+// Neither endpoint is required to support SetReadDeadline; whichever side
+// implements SetReadDeadline is interrupted cleanly when the other speaks first.
+func SniffAndDispatch(client io.ReadWriteCloser, br *bufio.Reader, remote io.ReadWriteCloser, cfg SniffConfig) {
+	if br == nil {
+		br = bufio.NewReader(client)
 	}
-	done := make(chan struct{})
+
+	clientCh := make(chan error, 1)
+	remoteCh := make(chan remoteFirstRead, 1)
+
 	go func() {
-		defer close(done)
-		_, _ = io.Copy(remote, clientReader)
-		closeWrite(remote)
+		_, err := br.Peek(1)
+		clientCh <- err
 	}()
-	_, _ = io.Copy(client, remote)
-	closeWrite(client)
-	if clientIdle > 0 {
-		_ = client.SetReadDeadline(time.Now().Add(clientIdle))
+	go func() {
+		var buf [1]byte
+		n, err := remote.Read(buf[:])
+		remoteCh <- remoteFirstRead{b: buf[0], has: n == 1, err: err}
+	}()
+
+	select {
+	case clientErr := <-clientCh:
+		if rd, ok := remote.(interface{ SetReadDeadline(time.Time) error }); ok && rd.SetReadDeadline(time.Now()) == nil {
+			rRes := <-remoteCh
+			_ = rd.SetReadDeadline(time.Time{})
+
+			err := rRes.err
+			if isTimeoutErr(err) {
+				err = nil
+			}
+			if clientErr != nil || rRes.has || err != nil {
+				var remoteReader io.Reader = remote
+				if rRes.has || err != nil {
+					remoteReader = &preReadRWC{
+						ReadWriteCloser: remote,
+						done:            true,
+						b:               rRes.b,
+						has:             rRes.has,
+						err:             err,
+					}
+				}
+				SpliceStreams(client, br, remote, remoteReader, cfg.ClientIdle, cfg.CloseClientOnFallback)
+				return
+			}
+			if cfg.OnHTTP != nil && HasHTTP1MethodPrefix(br, cfg.Methods) {
+				cfg.OnHTTP(br, remote)
+				return
+			}
+			SpliceStreams(client, br, remote, remote, cfg.ClientIdle, cfg.CloseClientOnFallback)
+			return
+		}
+
+		wrappedRemote := &preReadRWC{ReadWriteCloser: remote, ch: remoteCh}
+		if clientErr != nil {
+			SpliceStreams(client, br, wrappedRemote, wrappedRemote, cfg.ClientIdle, cfg.CloseClientOnFallback)
+			return
+		}
+		if cfg.OnHTTP != nil && HasHTTP1MethodPrefix(br, cfg.Methods) {
+			cfg.OnHTTP(br, wrappedRemote)
+			return
+		}
+		SpliceStreams(client, br, wrappedRemote, wrappedRemote, cfg.ClientIdle, cfg.CloseClientOnFallback)
+
+	case rRes := <-remoteCh:
+		var clientReader io.Reader
+		if cd, ok := client.(interface{ SetReadDeadline(time.Time) error }); ok && cd.SetReadDeadline(time.Now()) == nil {
+			<-clientCh
+			_ = cd.SetReadDeadline(time.Time{})
+			clientReader = br
+		} else {
+			clientReader = &deferredBufReader{br: br, firstCh: clientCh}
+		}
+		remoteReader := &preReadRWC{
+			ReadWriteCloser: remote,
+			done:            true,
+			b:               rRes.b,
+			has:             rRes.has,
+			err:             rRes.err,
+		}
+		SpliceStreams(client, clientReader, remote, remoteReader, cfg.ClientIdle, cfg.CloseClientOnFallback)
 	}
-	<-done
-	_ = remote.Close()
 }
 
 // SpliceOrRewriteHTTP peeks the initial traffic of a tunnelled stream: non-HTTP
@@ -164,20 +368,16 @@ func SpliceOrRewriteHTTP(c net.Conn, br *bufio.Reader, remote io.ReadWriteCloser
 // SpliceOrRewriteHTTPWithIdle is like SpliceOrRewriteHTTP but passes clientIdle
 // to Splice for non-HTTP fallbacks and WebSocket upgrades (see Splice).
 func SpliceOrRewriteHTTPWithIdle(c net.Conn, br *bufio.Reader, remote io.ReadWriteCloser, origHost, port string, clientIdle time.Duration) {
-	if br == nil {
-		br = bufio.NewReader(c)
-	}
+	SniffAndDispatch(c, br, remote, SniffConfig{
+		Methods:    StandardHTTP1Methods,
+		ClientIdle: clientIdle,
+		OnHTTP: func(clientReader *bufio.Reader, wrappedRemote io.ReadWriteCloser) {
+			rewriteHTTPStream(c, clientReader, wrappedRemote, origHost, port, clientIdle)
+		},
+	})
+}
 
-	wrappedRemote, clientFirst, ok := waitFirstSpeaker(c, br, remote)
-	if !ok {
-		_ = remote.Close()
-		return
-	}
-	if !clientFirst || !hasHTTP1MethodPrefix(br) {
-		Splice(&BufConn{Conn: c, R: br}, nil, wrappedRemote, clientIdle)
-		return
-	}
-
+func rewriteHTTPStream(c net.Conn, br *bufio.Reader, wrappedRemote io.ReadWriteCloser, origHost, port string, clientIdle time.Duration) {
 	rbr := bufio.NewReader(wrappedRemote)
 	for {
 		req, err := http.ReadRequest(br)
@@ -237,6 +437,40 @@ func SpliceOrRewriteHTTPWithIdle(c net.Conn, br *bufio.Reader, remote io.ReadWri
 	_ = c.Close()
 }
 
+func isTimeoutErr(err error) bool {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// deferredBufReader waits for the initial br.Peek(1) goroutine to finish before
+// reading from br, guaranteeing exclusive ownership of br without races when
+// client does not implement SetReadDeadline (e.g. ssh.Channel).
+type deferredBufReader struct {
+	br      *bufio.Reader
+	firstCh <-chan error
+	ready   bool
+	err     error
+}
+
+func (d *deferredBufReader) Read(p []byte) (int, error) {
+	if !d.ready {
+		d.err = <-d.firstCh
+		d.ready = true
+	}
+	if d.br.Buffered() > 0 {
+		return d.br.Read(p)
+	}
+	if d.err != nil {
+		err := d.err
+		d.err = nil
+		return 0, err
+	}
+	return d.br.Read(p)
+}
+
 type remoteFirstRead struct {
 	b   byte
 	has bool
@@ -285,87 +519,6 @@ func (p *preReadRWC) CloseWrite() error {
 		return hc.CloseWrite()
 	}
 	return p.ReadWriteCloser.Close()
-}
-
-// waitFirstSpeaker races initial readability on client (br) vs remote so
-// server-speaks-first protocols (SSH/SMTP/MySQL/etc.) do not deadlock waiting
-// for client bytes. It does not require remote to support SetReadDeadline.
-func waitFirstSpeaker(c net.Conn, br *bufio.Reader, remote io.ReadWriteCloser) (wrapped io.ReadWriteCloser, clientFirst bool, ok bool) {
-	clientCh := make(chan error, 1)
-	remoteCh := make(chan remoteFirstRead, 1)
-
-	go func() {
-		_, err := br.Peek(1)
-		clientCh <- err
-	}()
-	go func() {
-		var buf [1]byte
-		n, err := remote.Read(buf[:])
-		remoteCh <- remoteFirstRead{b: buf[0], has: n == 1, err: err}
-	}()
-
-	select {
-	case err := <-clientCh:
-		if err != nil {
-			return nil, false, false
-		}
-		return &preReadRWC{ReadWriteCloser: remote, ch: remoteCh}, true, true
-
-	case res := <-remoteCh:
-		_ = c.SetReadDeadline(time.Now())
-		<-clientCh
-		_ = c.SetReadDeadline(time.Time{})
-		return &preReadRWC{
-			ReadWriteCloser: remote,
-			done:            true,
-			b:               res.b,
-			has:             res.has,
-			err:             res.err,
-		}, false, true
-	}
-}
-
-var http1MethodPrefixes = []string{
-	"GET ",
-	"HEAD ",
-	"POST ",
-	"PUT ",
-	"DELETE ",
-	"CONNECT ",
-	"OPTIONS ",
-	"TRACE ",
-	"PATCH ",
-}
-
-// hasHTTP1MethodPrefix peeks without consuming from br to verify the client's
-// first bytes start with a standard HTTP/1.x method followed by a space. Any
-// non-matching protocol (TLS 0x16, SSH "SSH-2.0-", Redis "PING", etc.) returns
-// false immediately so Splice can replay all buffered bytes untouched.
-func hasHTTP1MethodPrefix(br *bufio.Reader) bool {
-	const maxMethodPrefix = 8 // len("OPTIONS ") == len("CONNECT ") == 8
-	for n := 1; n <= maxMethodPrefix; n++ {
-		if b := br.Buffered(); b > n {
-			n = min(b, maxMethodPrefix)
-		}
-		buf, err := br.Peek(n)
-		if len(buf) == 0 {
-			return false
-		}
-		s := string(buf)
-		couldMatch := false
-		for _, m := range http1MethodPrefixes {
-			if strings.HasPrefix(s, m) {
-				return true
-			}
-			if len(s) < len(m) && strings.HasPrefix(m, s) {
-				couldMatch = true
-			}
-		}
-		if !couldMatch || err != nil {
-			return false
-		}
-	}
-	return false
 }
 
 // BufConn pairs a net.Conn with a bufio.Reader that has already peeked or

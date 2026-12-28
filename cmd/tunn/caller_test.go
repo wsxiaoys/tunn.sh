@@ -93,19 +93,19 @@ func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {
 	cfg := filepath.Join(home, ".ssh", "config")
 	skillFile := filepath.Join(home, ".agents", "skills", "tunn", "SKILL.md")
 
-	origChoose, origFetch, origWarm := chooseSetup, fetchRoom, warmSignal
+	origChoose, origFetch, origWarm := appDeps.ChooseSetup, appDeps.FetchRoom, appDeps.WarmSignal
 	t.Cleanup(func() {
-		chooseSetup, fetchRoom, warmSignal = origChoose, origFetch, origWarm
+		appDeps.ChooseSetup, appDeps.FetchRoom, appDeps.WarmSignal = origChoose, origFetch, origWarm
 	})
 
 	warmed := ""
-	warmSignal = func(_ context.Context, relay string) error { warmed = relay; return nil }
-	fetchRoom = func(_ context.Context, _ []string, _ string) (string, error) {
+	appDeps.WarmSignal = func(_ context.Context, relay string) error { warmed = relay; return nil }
+	appDeps.FetchRoom = func(_ context.Context, _ []string, _ string) (string, error) {
 		return "hazy-gecko-59", nil
 	}
 
 	// First run: all enabled.
-	chooseSetup = func(initial prefs.Prefs, ctx setupContext) (prefs.Prefs, bool, bool, error) {
+	appDeps.ChooseSetup = func(initial prefs.Prefs, ctx setupContext) (prefs.Prefs, bool, bool, error) {
 		if ctx.Relay != "example.com" || ctx.Port != "2222" {
 			t.Errorf("setupContext = %+v, want Relay=example.com Port=2222", ctx)
 		}
@@ -157,7 +157,7 @@ func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {
 	}
 
 	// Second run: uncheck everything -> removes ssh config & skill, saves all false.
-	chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+	appDeps.ChooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		if !reflect.DeepEqual(initial, prefs.Default()) {
 			t.Errorf("re-run initial = %+v, want Default()", initial)
 		}
@@ -195,7 +195,7 @@ func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {
 	}
 
 	// Third run: still all false -> shows "off" instead of "removed".
-	chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+	appDeps.ChooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		return initial, true, false, nil
 	}
 	errb.Reset()
@@ -218,19 +218,19 @@ func TestInstallCmdCancelDoesNotModifyAnything(t *testing.T) {
 	dataDir := filepath.Join(home, "data")
 	cfg := filepath.Join(home, ".ssh", "config")
 
-	origChoose, origFetch, origWarm := chooseSetup, fetchRoom, warmSignal
+	origChoose, origFetch, origWarm := appDeps.ChooseSetup, appDeps.FetchRoom, appDeps.WarmSignal
 	t.Cleanup(func() {
-		chooseSetup, fetchRoom, warmSignal = origChoose, origFetch, origWarm
+		appDeps.ChooseSetup, appDeps.FetchRoom, appDeps.WarmSignal = origChoose, origFetch, origWarm
 	})
 
-	chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+	appDeps.ChooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		return initial, true, true, nil
 	}
-	fetchRoom = func(_ context.Context, _ []string, _ string) (string, error) {
+	appDeps.FetchRoom = func(_ context.Context, _ []string, _ string) (string, error) {
 		t.Error("fetchRoom must not be called when cancelled")
 		return "", nil
 	}
-	warmSignal = func(context.Context, string) error {
+	appDeps.WarmSignal = func(context.Context, string) error {
 		t.Error("warmSignal must not be called when cancelled")
 		return nil
 	}
@@ -252,18 +252,18 @@ func TestInstallCmdCancelDoesNotModifyAnything(t *testing.T) {
 
 func TestInstallCmdSkillFetchWarningIsNonFatal(t *testing.T) {
 	statusEnv(t)
-	origChoose, origFetch, origWarm := chooseSetup, fetchRoom, warmSignal
+	origChoose, origFetch, origWarm := appDeps.ChooseSetup, appDeps.FetchRoom, appDeps.WarmSignal
 	t.Cleanup(func() {
-		chooseSetup, fetchRoom, warmSignal = origChoose, origFetch, origWarm
+		appDeps.ChooseSetup, appDeps.FetchRoom, appDeps.WarmSignal = origChoose, origFetch, origWarm
 	})
 
-	chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+	appDeps.ChooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		return initial, false, false, nil
 	}
-	fetchRoom = func(_ context.Context, _ []string, _ string) (string, error) {
+	appDeps.FetchRoom = func(_ context.Context, _ []string, _ string) (string, error) {
 		return "", errors.New("not in a room")
 	}
-	warmSignal = func(context.Context, string) error { return nil }
+	appDeps.WarmSignal = func(context.Context, string) error { return nil }
 
 	var out, errb strings.Builder
 	if code := run([]string{"install"}, &out, &errb); code != 0 {
@@ -281,18 +281,18 @@ func TestInstallCmdPersistsSSH443FromEnv(t *testing.T) {
 	home, _ := statusEnv(t)
 	dataDir := filepath.Join(home, "data")
 
-	origChoose, origFetch, origWarm := chooseSetup, fetchRoom, warmSignal
+	origChoose, origFetch, origWarm := appDeps.ChooseSetup, appDeps.FetchRoom, appDeps.WarmSignal
 	t.Cleanup(func() {
-		chooseSetup, fetchRoom, warmSignal = origChoose, origFetch, origWarm
+		appDeps.ChooseSetup, appDeps.FetchRoom, appDeps.WarmSignal = origChoose, origFetch, origWarm
 	})
 
-	chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+	appDeps.ChooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		return initial, false, false, nil
 	}
-	fetchRoom = func(_ context.Context, _ []string, _ string) (string, error) {
+	appDeps.FetchRoom = func(_ context.Context, _ []string, _ string) (string, error) {
 		return "hazy-gecko-59", nil
 	}
-	warmSignal = func(context.Context, string) error { return nil }
+	appDeps.WarmSignal = func(context.Context, string) error { return nil }
 
 	// 1. TUNN_SSH_443=always persists SSH443=true and reports it in the summary.
 	t.Setenv("TUNN_SSH_443", "always")

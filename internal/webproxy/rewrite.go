@@ -4,22 +4,16 @@ import (
 	"maps"
 	"net"
 	"strconv"
-	"strings"
 	"time"
 
 	"tunn.sh/internal/httprewrite"
 	"tunn.sh/internal/naming"
+	"tunn.sh/internal/prefs"
 )
 
-const (
-	// rewriteWildcard matches any HTTP <node>.tunn:<port> origin without an
-	// explicit per-origin rule.
-	rewriteWildcard = "*"
-
-	// maxRecentOrigins bounds the in-memory LRU of recently seen HTTP .tunn
-	// origins exposed to the Device Panel.
-	maxRecentOrigins = 20
-)
+// maxRecentOrigins bounds the in-memory LRU of recently seen HTTP .tunn
+// origins exposed to the Device Panel.
+const maxRecentOrigins = 20
 
 // RecentOrigin records a recently visited HTTP <node>.tunn:<port> origin.
 type RecentOrigin struct {
@@ -32,33 +26,11 @@ type RecentOrigin struct {
 // appears to have rejected the .tunn Host header.
 type HostRejection = httprewrite.HostRejection
 
-// normalizeRewriteRules keeps "*" and valid normalized <node>.tunn:<port> keys,
-// dropping invalid entries.
-func normalizeRewriteRules(rules map[string]bool) map[string]bool {
-	if len(rules) == 0 {
-		return nil
-	}
-	out := make(map[string]bool, len(rules))
-	for k, v := range rules {
-		if strings.TrimSpace(k) == rewriteWildcard {
-			out[rewriteWildcard] = v
-			continue
-		}
-		if norm := httprewrite.NormalizeOrigin(k); norm != "" {
-			out[norm] = v
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
-}
-
 // SetRewriteRules atomically replaces the Host-header rewrite policy map.
 // Keys may be "*" (global default) or canonical <node>.tunn:<port> origins;
 // invalid keys are dropped.
 func (h *Handler) SetRewriteRules(rules map[string]bool) {
-	norm := normalizeRewriteRules(rules)
+	norm := prefs.NormalizeRewrite(rules)
 	h.rewriteMu.Lock()
 	h.rewriteRules = norm
 	h.rewriteMu.Unlock()
@@ -92,16 +64,9 @@ func (h *Handler) ShouldRewriteHost(host string, port int) bool {
 // shouldRewrite reports whether Host-header rewriting is enabled for origHost:port
 // and whether an explicit per-origin rule matched (as opposed to "*" or default false).
 func (h *Handler) shouldRewrite(origHost string, port int) (enabled bool, explicit bool) {
-	key := origHost + ":" + strconv.Itoa(port)
 	h.rewriteMu.RLock()
 	defer h.rewriteMu.RUnlock()
-	if v, ok := h.rewriteRules[key]; ok {
-		return v, true
-	}
-	if v, ok := h.rewriteRules[rewriteWildcard]; ok {
-		return v, false
-	}
-	return false, false
+	return prefs.WebPrefs{Rewrite: h.rewriteRules}.RewriteFor(origHost + ":" + strconv.Itoa(port))
 }
 
 // HandleHostRejection forwards a dev-server Host-header rejection to

@@ -20,16 +20,16 @@ import (
 
 func saveLegacyUpSeams(t *testing.T) {
 	t.Helper()
-	saveUpSeams(t)
+	withAppDeps(t)
 	origHome := upUserHome
 	origRun := upRunService
-	origInstall := installDaemon
-	origConnectGOOS := connectGOOS
+	origInstall := appDeps.InstallDaemon
+	origConnectGOOS := appDeps.GOOS
 	t.Cleanup(func() {
 		upUserHome = origHome
 		upRunService = origRun
-		installDaemon = origInstall
-		connectGOOS = origConnectGOOS
+		appDeps.InstallDaemon = origInstall
+		appDeps.GOOS = origConnectGOOS
 	})
 }
 
@@ -38,7 +38,7 @@ func TestCleanupLegacyUpServiceNoOp(t *testing.T) {
 		t.Run(goos, func(t *testing.T) {
 			home, _ := statusEnv(t)
 			saveLegacyUpSeams(t)
-			upGOOS = goos
+			appDeps.GOOS = goos
 			upUserHome = func() (string, error) { return home, nil }
 
 			runCalls := 0
@@ -67,7 +67,7 @@ func TestCleanupLegacyUpServiceNoOp(t *testing.T) {
 func TestCleanupLegacyUpServiceLinux(t *testing.T) {
 	home, state := statusEnv(t)
 	saveLegacyUpSeams(t)
-	upGOOS = "linux"
+	appDeps.GOOS = "linux"
 	upUserHome = func() (string, error) { return home, nil }
 
 	unitPath := usersvc.UnitPath(home, legacyUpUnitName)
@@ -164,7 +164,7 @@ func TestCleanupLegacyUpServiceLinux(t *testing.T) {
 func TestCleanupLegacyUpServicePreservesExistingPanelPort(t *testing.T) {
 	home, state := statusEnv(t)
 	saveLegacyUpSeams(t)
-	upGOOS = "linux"
+	appDeps.GOOS = "linux"
 	upUserHome = func() (string, error) { return home, nil }
 	upRunService = func(string, ...string) ([]byte, error) { return nil, nil }
 
@@ -206,7 +206,7 @@ func TestCleanupLegacyUpServicePreservesExistingPanelPort(t *testing.T) {
 func TestCleanupLegacyUpServiceDarwin(t *testing.T) {
 	home, _ := statusEnv(t)
 	saveLegacyUpSeams(t)
-	upGOOS = "darwin"
+	appDeps.GOOS = "darwin"
 	upUserHome = func() (string, error) { return home, nil }
 
 	plistPath := usersvc.PlistPath(home, legacyUpLaunchLabel)
@@ -253,7 +253,7 @@ func TestCleanupLegacyUpServiceDarwin(t *testing.T) {
 func TestCleanupLegacyUpServiceUninstallErrorStillOneShot(t *testing.T) {
 	home, _ := statusEnv(t)
 	saveLegacyUpSeams(t)
-	upGOOS = "darwin"
+	appDeps.GOOS = "darwin"
 	upUserHome = func() (string, error) { return home, nil }
 
 	plistPath := usersvc.PlistPath(home, legacyUpLaunchLabel)
@@ -308,7 +308,7 @@ func TestCleanupLegacyUpServiceWindows(t *testing.T) {
 	t.Run("session task enables device", func(t *testing.T) {
 		_, state := statusEnv(t)
 		saveLegacyUpSeams(t)
-		upGOOS = "windows"
+		appDeps.GOOS = "windows"
 
 		if err := os.MkdirAll(state, 0o755); err != nil {
 			t.Fatal(err)
@@ -352,7 +352,7 @@ func TestCleanupLegacyUpServiceWindows(t *testing.T) {
 	t.Run("system S4U task does not enable device", func(t *testing.T) {
 		_, state := statusEnv(t)
 		saveLegacyUpSeams(t)
-		upGOOS = "windows"
+		appDeps.GOOS = "windows"
 
 		// Mark the unified node task as a Windows --system (BootTrigger/S4U) task.
 		if err := os.MkdirAll(state, 0o755); err != nil {
@@ -395,11 +395,10 @@ func TestMigrateLegacyUpOnSync(t *testing.T) {
 	t.Run("pure device machine installs unified daemon", func(t *testing.T) {
 		home, _ := statusEnv(t)
 		saveLegacyUpSeams(t)
-		upGOOS = "linux"
-		connectGOOS = "linux"
+		appDeps.GOOS = "linux"
 		upUserHome = func() (string, error) { return home, nil }
 		upRunService = func(string, ...string) ([]byte, error) { return nil, nil }
-		upExecutable = func() (string, error) { return "/opt/tunn", nil }
+		appDeps.Executable = func() (string, error) { return "/opt/tunn", nil }
 
 		unitPath := usersvc.UnitPath(home, legacyUpUnitName)
 		if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {
@@ -410,7 +409,7 @@ func TestMigrateLegacyUpOnSync(t *testing.T) {
 		}
 
 		var installed []node.Config
-		installDaemon = func(cfg node.Config, _ string) (node.InstallResult, error) {
+		appDeps.InstallDaemon = func(cfg node.Config, _ string) (node.InstallResult, error) {
 			installed = append(installed, cfg)
 			return node.InstallResult{Path: "/tmp/tunn.service"}, nil
 		}
@@ -436,8 +435,7 @@ func TestMigrateLegacyUpOnSync(t *testing.T) {
 	t.Run("already running unified daemon is not reinstalled", func(t *testing.T) {
 		home, _ := statusEnv(t)
 		saveLegacyUpSeams(t)
-		upGOOS = "linux"
-		connectGOOS = "linux"
+		appDeps.GOOS = "linux"
 		upUserHome = func() (string, error) { return home, nil }
 		upRunService = func(string, ...string) ([]byte, error) { return nil, nil }
 
@@ -475,7 +473,7 @@ func TestMigrateLegacyUpOnSync(t *testing.T) {
 		})
 
 		installCalls := 0
-		installDaemon = func(cfg node.Config, _ string) (node.InstallResult, error) {
+		appDeps.InstallDaemon = func(cfg node.Config, _ string) (node.InstallResult, error) {
 			installCalls++
 			return node.InstallResult{}, nil
 		}
@@ -503,8 +501,7 @@ func TestMigrateLegacyUpOnSync(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				home, _ := statusEnv(t)
 				saveLegacyUpSeams(t)
-				upGOOS = "linux"
-				connectGOOS = "linux"
+				appDeps.GOOS = "linux"
 				upUserHome = func() (string, error) { return home, nil }
 
 				unitPath := usersvc.UnitPath(home, legacyUpUnitName)
@@ -521,7 +518,7 @@ func TestMigrateLegacyUpOnSync(t *testing.T) {
 					return nil, nil
 				}
 				installCalls := 0
-				installDaemon = func(node.Config, string) (node.InstallResult, error) {
+				appDeps.InstallDaemon = func(node.Config, string) (node.InstallResult, error) {
 					installCalls++
 					return node.InstallResult{}, nil
 				}

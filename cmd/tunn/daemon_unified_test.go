@@ -67,33 +67,33 @@ func startTestUnifiedDaemon(
 	nodeFn func(context.Context, node.Config) error,
 ) (panelAddr, sockPath string, cancel context.CancelFunc, done <-chan int) {
 	t.Helper()
-	saveUpSeams(t)
-	origRunNode := runNode
-	t.Cleanup(func() { runNode = origRunNode })
+	withAppDeps(t)
+	origRunNode := appDeps.Daemon.RunNode
+	t.Cleanup(func() { appDeps.Daemon.RunNode = origRunNode })
 	if nodeFn != nil {
-		runNode = nodeFn
+		appDeps.Daemon.RunNode = nodeFn
 	} else {
-		runNode = func(ctx context.Context, cfg node.Config) error {
+		appDeps.Daemon.RunNode = func(ctx context.Context, cfg node.Config) error {
 			fmt.Fprintln(cfg.Log, "stub node started")
 			<-ctx.Done()
 			return nil
 		}
 	}
-	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
-	if upFetchRoomInfo == nil && supCfg.Deps.FetchRoomInfo == nil {
+	appDeps.Daemon.ExitListenAddr = func(int) string { return "127.0.0.1:0" }
+	if appDeps.Daemon.FetchRoomInfo == nil && supCfg.Deps.FetchRoomInfo == nil {
 		supCfg.Deps.FetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
 	}
-	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) {
+	appDeps.Daemon.ApplyPAC = func(string, string) (sysproxy.ApplyResult, error) {
 		return sysproxy.ApplyResult{Applied: []string{"Wi-Fi"}}, nil
 	}
-	upRestorePAC = func(string) ([]string, []string, error) {
+	appDeps.Daemon.RestorePAC = func(string) ([]string, []string, error) {
 		return []string{"Wi-Fi"}, nil, nil
 	}
-	upLoadPACState = func(string) (sysproxy.State, bool, error) {
+	appDeps.Daemon.LoadPACState = func(string) (sysproxy.State, bool, error) {
 		return sysproxy.State{}, false, nil
 	}
-	if upRunSignal == nil {
-		upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	if appDeps.Daemon.RunSignal == nil {
+		appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 			<-ctx.Done()
 			return ctx.Err()
 		}
@@ -110,7 +110,7 @@ func startTestUnifiedDaemon(
 	}
 	var lastErr string
 	for range maxAttempts {
-		upDefaultPort = freeTestPanelPort(t)
+		appDeps.DefaultPort = freeTestPanelPort(t)
 		cfg := supCfg
 		readyCh := make(chan readyInfo, 1)
 		cfg.OnReady = func(p, s string) {
@@ -191,8 +191,8 @@ func TestUnifiedDaemonSubsystemHotLifecycle(t *testing.T) {
 	var nodeStarts atomic.Int32
 	nodeStartedCh := make(chan string, 4)
 
-	saveUpSeams(t)
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	withAppDeps(t)
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -316,8 +316,8 @@ func TestUnifiedDaemonSubsystemHotLifecycle(t *testing.T) {
 //   - --no-panel disables TCP while keeping daemon.sock and `tunn status --json` working
 func TestUnifiedDaemonSocketPermsNoPanelAndTCPShutdown403(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	withAppDeps(t)
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -385,8 +385,8 @@ func TestUnifiedDaemonSocketPermsNoPanelAndTCPShutdown403(t *testing.T) {
 // daemon down cleanly.
 func TestUnifiedDaemonDisconnectAndDownKeepServiceAlive(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	withAppDeps(t)
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -451,8 +451,8 @@ func TestUnifiedDaemonDisconnectAndDownKeepServiceAlive(t *testing.T) {
 // (`source=all|node|device`) over daemon.sock, SSE streaming, and `tunn logs --node` / `--device`.
 func TestUnifiedDaemonLogsSourceFiltering(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	withAppDeps(t)
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -544,7 +544,7 @@ func TestUnifiedDaemonLogsSourceFiltering(t *testing.T) {
 // no Node uplink.
 func TestUnifiedDaemonSignalMuxLifecycle(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
+	withAppDeps(t)
 
 	type sigEvent struct {
 		allowSSH bool
@@ -552,7 +552,7 @@ func TestUnifiedDaemonSignalMuxLifecycle(t *testing.T) {
 	sigStarted := make(chan sigEvent, 4)
 	sigStopped := make(chan struct{}, 4)
 
-	upRunSignal = func(ctx context.Context, cfg cli.SignalProxyConfig) error {
+	appDeps.Daemon.RunSignal = func(ctx context.Context, cfg cli.SignalProxyConfig) error {
 		sigStarted <- sigEvent{allowSSH: cfg.AllowSSHFallback}
 		<-ctx.Done()
 		sigStopped <- struct{}{}
@@ -602,12 +602,11 @@ func TestUnifiedDaemonSignalMuxLifecycle(t *testing.T) {
 // under a Windows --system (S4U) scheduled task is rejected with a clear error.
 func TestUnifiedDaemonWindowsSystemDisallowsDevice(t *testing.T) {
 	_, state := statusEnv(t)
-	saveUpSeams(t)
-	origConnectGOOS := connectGOOS
-	t.Cleanup(func() { connectGOOS = origConnectGOOS })
+	withAppDeps(t)
+	origConnectGOOS := appDeps.GOOS
+	t.Cleanup(func() { appDeps.GOOS = origConnectGOOS })
 
-	upGOOS = "windows"
-	connectGOOS = "windows"
+	appDeps.GOOS = "windows"
 	taskXML := usersvc.TaskXMLPath(state, "tunn-node")
 	if err := os.MkdirAll(filepath.Dir(taskXML), 0o755); err != nil {
 		t.Fatal(err)
@@ -626,7 +625,7 @@ func TestUnifiedDaemonWindowsSystemDisallowsDevice(t *testing.T) {
 	}
 
 	// And POST /v1/device/start returns 409 Conflict.
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -647,8 +646,8 @@ func TestUnifiedDaemonWindowsSystemDisallowsDevice(t *testing.T) {
 // returns 409 Conflict when the daemon was started with --no-panel.
 func TestUnifiedDaemonNoPanelRejectsDeviceStart(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	withAppDeps(t)
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -670,12 +669,12 @@ func TestUnifiedDaemonNoPanelRejectsDeviceStart(t *testing.T) {
 // against the unified daemon under -race to verify pingRT.relay synchronization.
 func TestUnifiedDaemonConcurrentPingRace(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	withAppDeps(t)
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	upPingRun = func(_ context.Context, _ string, target string, _ io.Writer) (ping.PingResult, error) {
+	appDeps.Daemon.PingRun = func(_ context.Context, _ string, target string, _ io.Writer) (ping.PingResult, error) {
 		return ping.PingResult{Target: target}, nil
 	}
 
@@ -711,10 +710,10 @@ func TestUnifiedDaemonConcurrentPingRace(t *testing.T) {
 // never races or leaks a goroutine after shutdown begins.
 func TestUnifiedDaemonRapidSignalMuxToggleAndShutdownRace(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
+	withAppDeps(t)
 
 	var activeSignals atomic.Int32
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		activeSignals.Add(1)
 		defer activeSignals.Add(-1)
 		<-ctx.Done()
@@ -755,15 +754,15 @@ func TestUnifiedDaemonRapidSignalMuxToggleAndShutdownRace(t *testing.T) {
 // --system -> --session downgrades when the daemon is already running.
 func TestEnsureDaemonWindowsPersistSwitch(t *testing.T) {
 	_, state := statusEnv(t)
-	saveUpSeams(t)
-	origConnectGOOS := connectGOOS
-	origInstall := installDaemon
+	withAppDeps(t)
+	origConnectGOOS := appDeps.GOOS
+	origInstall := appDeps.InstallDaemon
 	t.Cleanup(func() {
-		connectGOOS = origConnectGOOS
-		installDaemon = origInstall
+		appDeps.GOOS = origConnectGOOS
+		appDeps.InstallDaemon = origInstall
 	})
 
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -771,15 +770,14 @@ func TestEnsureDaemonWindowsPersistSwitch(t *testing.T) {
 	// Start a live daemon so daemon.sock answers probe().
 	_, _, _, _ = startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
 
-	connectGOOS = "windows"
-	upGOOS = "windows"
+	appDeps.GOOS = "windows"
 	taskXML := usersvc.TaskXMLPath(state, "tunn-node")
 	if err := os.MkdirAll(filepath.Dir(taskXML), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
 	var installs []node.PersistMode
-	installDaemon = func(cfg node.Config, _ string) (node.InstallResult, error) {
+	appDeps.InstallDaemon = func(cfg node.Config, _ string) (node.InstallResult, error) {
 		installs = append(installs, cfg.Persist)
 		return node.InstallResult{Path: taskXML, System: cfg.Persist == node.PersistSystem}, nil
 	}
@@ -830,8 +828,8 @@ func TestEnsureDaemonWindowsPersistSwitch(t *testing.T) {
 //   - POST /v1/exit returns 409 Conflict when Device is stopped
 func TestUnifiedDaemonRoleTogglePersistsPrefsAndIdleExit(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	withAppDeps(t)
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -954,9 +952,9 @@ func TestUnifiedDaemonRoleTogglePersistsPrefsAndIdleExit(t *testing.T) {
 // struct with device.running=false when the daemon is not running.
 func TestStatusJSONByteEqualToLocalAPI(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
-	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	withAppDeps(t)
+	appDeps.Daemon.RestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -1023,8 +1021,8 @@ func TestStatusJSONByteEqualToLocalAPI(t *testing.T) {
 // runs Node normally, and rejects POST /v1/device/start with 409 Conflict.
 func TestUnifiedDaemonPanelPortOccupiedFallback(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
-	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+	withAppDeps(t)
+	appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -1103,14 +1101,14 @@ func TestUnifiedDaemonPanelPortOccupiedFailsWhenExplicitOrDevice(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			statusEnv(t)
-			saveUpSeams(t)
-			origRunNode := runNode
-			t.Cleanup(func() { runNode = origRunNode })
-			runNode = func(ctx context.Context, _ node.Config) error {
+			withAppDeps(t)
+			origRunNode := appDeps.Daemon.RunNode
+			t.Cleanup(func() { appDeps.Daemon.RunNode = origRunNode })
+			appDeps.Daemon.RunNode = func(ctx context.Context, _ node.Config) error {
 				<-ctx.Done()
 				return nil
 			}
-			upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+			appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 				<-ctx.Done()
 				return ctx.Err()
 			}
@@ -1222,14 +1220,14 @@ func TestParseRoomRoles(t *testing.T) {
 func TestUnifiedDaemonStatusRoomRoles(t *testing.T) {
 	t.Run("cached_roles_exposed", func(t *testing.T) {
 		statusEnv(t)
-		saveUpSeams(t)
-		upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+		withAppDeps(t)
+		appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 			<-ctx.Done()
 			return ctx.Err()
 		}
 
 		fetched := make(chan struct{}, 1)
-		upFetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
+		appDeps.Daemon.FetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
 			select {
 			case fetched <- struct{}{}:
 			default:
@@ -1272,14 +1270,14 @@ func TestUnifiedDaemonStatusRoomRoles(t *testing.T) {
 
 	t.Run("omitted_when_fetch_fails", func(t *testing.T) {
 		statusEnv(t)
-		saveUpSeams(t)
-		upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+		withAppDeps(t)
+		appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 			<-ctx.Done()
 			return ctx.Err()
 		}
 
 		fetched := make(chan struct{}, 1)
-		upFetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
+		appDeps.Daemon.FetchRoomInfo = func(_ context.Context, _ string) (roomInfo, error) {
 			select {
 			case fetched <- struct{}{}:
 			default:
@@ -1317,7 +1315,7 @@ func TestUnifiedDaemonStatusRoomRoles(t *testing.T) {
 // does not overwrite daemon-persisted prefs with a stale snapshot.
 func TestUnifiedDaemonPrefsSerializationAndRunDown(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
+	withAppDeps(t)
 	if err := prefs.Save(env.DataDir(), prefs.Prefs{
 		Relay:  "tunn.sh",
 		Node:   prefs.NodePrefs{Enabled: true},
@@ -1531,12 +1529,12 @@ func TestUnifiedDaemonNodeConfigFlagsAndBusyCheck(t *testing.T) {
 // is stopped on a pure-Node host), and invalidates both on relay change.
 func TestUnifiedDaemonSharedRoomInfoCache(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
-	upLocalNodeName = func() string { return "self-node" }
+	withAppDeps(t)
+	appDeps.Daemon.LocalNodeName = func() string { return "self-node" }
 
 	var fetchCalls atomic.Int32
 	fetchedRelays := make(chan string, 4)
-	upFetchRoomInfo = func(_ context.Context, relay string) (roomInfo, error) {
+	appDeps.Daemon.FetchRoomInfo = func(_ context.Context, relay string) (roomInfo, error) {
 		fetchCalls.Add(1)
 		select {
 		case fetchedRelays <- relay:

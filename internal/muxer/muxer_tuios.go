@@ -322,44 +322,20 @@ func tuiosAgentStatusMeta(ctx context.Context, session, window string) (*AgentSt
 	if json.Unmarshal(out, &resp) != nil {
 		return nil, "", ""
 	}
-	var acc *AgentStatus
-	app := strings.TrimSpace(resp.HarnessID)
-	statusTitle := ""
+	var acc statusAccumulator
 	for _, rec := range resp.ProgramStatus {
-		recApp := strings.TrimSpace(rec.App)
-		recTitle := strings.TrimSpace(rec.Title)
-		if st := rec.status(); st != nil {
+		st := rec.status()
+		if st != nil {
 			st.Progress = normalizeProgress(rec.Progress)
-			next := higherStatus(acc, st)
-			if next != acc {
-				if recApp != "" && app == "" {
-					app = recApp
-				}
-				if recTitle != "" {
-					statusTitle = recTitle
-				}
-			} else {
-				if app == "" && recApp != "" {
-					app = recApp
-				}
-				if statusTitle == "" && recTitle != "" {
-					statusTitle = recTitle
-				}
-			}
-			acc = next
-		} else {
-			if app == "" && recApp != "" {
-				app = recApp
-			}
-			if statusTitle == "" && recTitle != "" {
-				statusTitle = recTitle
-			}
 		}
+		acc.add(st, rec.App, rec.Title)
 	}
+	var collapsed *AgentStatus
 	if st, ok := newAgentStatus(tuiosState(resp.State), tuiosKind(resp.BlockedBy), resp.Message); ok {
-		acc = higherStatus(acc, &st)
+		collapsed = &st
 	}
-	return acc, app, statusTitle
+	acc.add(collapsed, resp.HarnessID, "")
+	return acc.status, acc.app, acc.title
 }
 
 // tuiosState maps a tuios agent state to the OSC 7501 vocabulary the node

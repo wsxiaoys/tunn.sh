@@ -545,7 +545,7 @@ func TestLocalAPIGoldenContracts(t *testing.T) {
 // Relay directly into DaemonStatus.Relay without shadowing.
 func TestForegroundDeviceStatusAndRelayRoundTrip(t *testing.T) {
 	statusEnv(t)
-	saveUpSeams(t)
+	withAppDeps(t)
 
 	readyCh := make(chan string, 1)
 	ctx, cancel := context.WithCancel(context.Background())

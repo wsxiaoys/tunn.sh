@@ -81,3 +81,59 @@ func TestHigherStatus(t *testing.T) {
 		t.Errorf("higherStatus(nil, nil) = %+v", got)
 	}
 }
+
+func TestStatusAccumulator(t *testing.T) {
+	t.Parallel()
+
+	t.Run("higher priority overwrites app and title", func(t *testing.T) {
+		var acc statusAccumulator
+		acc.add(&AgentStatus{State: "working", Msg: "building"}, " aider ", " Build ")
+		acc.add(&AgentStatus{State: "blocked", Kind: "permission", Msg: "allow?"}, " claude ", " Approve ")
+		if acc.status == nil || acc.status.State != "blocked" || acc.status.Kind != "permission" {
+			t.Fatalf("status = %+v, want blocked/permission", acc.status)
+		}
+		if acc.app != "claude" || acc.title != "Approve" {
+			t.Fatalf("meta = (%q, %q), want (claude, Approve)", acc.app, acc.title)
+		}
+	})
+
+	t.Run("higher priority with empty metadata preserves prior metadata", func(t *testing.T) {
+		var acc statusAccumulator
+		acc.add(&AgentStatus{State: "working"}, "aider", "Work")
+		acc.add(&AgentStatus{State: "error", Msg: "boom"}, "", "  ")
+		if acc.status == nil || acc.status.State != "error" {
+			t.Fatalf("status = %+v, want error", acc.status)
+		}
+		if acc.app != "aider" || acc.title != "Work" {
+			t.Fatalf("meta = (%q, %q), want (aider, Work)", acc.app, acc.title)
+		}
+	})
+
+	t.Run("tie or lower priority does not overwrite existing metadata but fills blanks", func(t *testing.T) {
+		var acc statusAccumulator
+		acc.add(&AgentStatus{State: "blocked", Kind: "question", Msg: "first"}, "", "FirstTitle")
+		// Tie: keeps first status and title, fills empty app.
+		acc.add(&AgentStatus{State: "blocked", Kind: "auth", Msg: "second"}, "codex", "SecondTitle")
+		// Lower priority: cannot overwrite either app or title.
+		acc.add(&AgentStatus{State: "working", Msg: "third"}, "aider", "ThirdTitle")
+		if acc.status == nil || acc.status.Msg != "first" || acc.status.Kind != "question" {
+			t.Fatalf("status = %+v, want first blocked/question", acc.status)
+		}
+		if acc.app != "codex" || acc.title != "FirstTitle" {
+			t.Fatalf("meta = (%q, %q), want (codex, FirstTitle)", acc.app, acc.title)
+		}
+	})
+
+	t.Run("nil status still provides fallback metadata and is overwritten by first valid status", func(t *testing.T) {
+		var acc statusAccumulator
+		acc.add(nil, "fallback-app", "fallback-title")
+		acc.add(nil, "ignored-app", "ignored-title")
+		if acc.status != nil || acc.app != "fallback-app" || acc.title != "fallback-title" {
+			t.Fatalf("after nil adds: status=%+v app=%q title=%q", acc.status, acc.app, acc.title)
+		}
+		acc.add(&AgentStatus{State: "idle"}, "real-app", "")
+		if acc.status == nil || acc.status.State != "idle" || acc.app != "real-app" || acc.title != "fallback-title" {
+			t.Fatalf("after valid add: status=%+v app=%q title=%q", acc.status, acc.app, acc.title)
+		}
+	})
+}

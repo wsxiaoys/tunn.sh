@@ -24,10 +24,8 @@ import (
 	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
-	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
-	"tunn.sh/internal/sysproxy"
 	"tunn.sh/internal/webproxy"
 	"tunn.sh/internal/x/link/listener"
 )
@@ -74,69 +72,6 @@ const (
 	// ~/.ssh/config only when prefs.json already exists.
 	daemonModeForegroundNode
 )
-
-// daemonDeps holds optional dependency overrides for daemonSupervisor. Nil
-// fields fall back to active test seams / production defaults via resolve().
-type daemonDeps struct {
-	RunNode         func(ctx context.Context, cfg node.Config) error
-	RunSignal       func(ctx context.Context, cfg cli.SignalProxyConfig) error
-	NewProxyHandler func(cfg webproxy.Config, next http.Handler) (*webproxy.Handler, error)
-	NewExitServer   func(cfg exit.MixedConfig) (*exit.MixedServer, error)
-	ExitListenAddr  func(port int) string
-	ExitDial        func(relay string, logw io.Writer) exit.DialFunc
-	FetchRoomInfo   func(ctx context.Context, relay string) (roomInfo, error)
-	LocalNodeName   func() string
-	ApplyPAC        func(pacURL, statePath string) (sysproxy.ApplyResult, error)
-	RestorePAC      func(statePath string) ([]string, []string, error)
-	LoadPACState    func(statePath string) (sysproxy.State, bool, error)
-	PingRun         func(ctx context.Context, relay, target string, logw io.Writer) (ping.PingResult, error)
-	ExposeStart     exposeStarter
-	ExposeNetmon    func(ctx context.Context) (<-chan netmon.Change, func())
-}
-
-func (d daemonDeps) resolve() daemonDeps {
-	if d.RunNode == nil {
-		d.RunNode = runNode
-	}
-	if d.RunSignal == nil {
-		d.RunSignal = upRunSignal
-	}
-	if d.NewProxyHandler == nil {
-		d.NewProxyHandler = upNewProxyHandler
-	}
-	if d.NewExitServer == nil {
-		d.NewExitServer = upNewExitServer
-	}
-	if d.ExitListenAddr == nil {
-		d.ExitListenAddr = upExitListenAddr
-	}
-	if d.ExitDial == nil {
-		d.ExitDial = upExitDial
-	}
-	if d.FetchRoomInfo == nil {
-		if upFetchRoomInfo != nil {
-			d.FetchRoomInfo = upFetchRoomInfo
-		} else {
-			d.FetchRoomInfo = fetchRoomInfo
-		}
-	}
-	if d.LocalNodeName == nil {
-		d.LocalNodeName = upLocalNodeName
-	}
-	if d.ApplyPAC == nil {
-		d.ApplyPAC = upApplyPAC
-	}
-	if d.RestorePAC == nil {
-		d.RestorePAC = upRestorePAC
-	}
-	if d.LoadPACState == nil {
-		d.LoadPACState = upLoadPACState
-	}
-	if d.PingRun == nil {
-		d.PingRun = upPingRun
-	}
-	return d
-}
 
 // daemonSupervisorConfig configures the unified `tunn _daemon` supervisor and
 // its foreground single-role modes (`tunn up -f`, `tunn connect -f`).
@@ -235,10 +170,6 @@ type daemonSupervisor struct {
 	exitCodeMu sync.Mutex
 	exitCode   int
 	hasExit    bool
-}
-
-func isWindowsSystemDaemon() bool {
-	return (upGOOS == "windows" || connectGOOS == "windows") && node.IsSystemTask(env.StateDir())
 }
 
 // runUnifiedDaemon runs the unified `tunn _daemon` supervisor hosting:
@@ -629,8 +560,8 @@ func (d *daemonSupervisor) effectivePanelPort() int {
 	if p.PanelPort >= 1 && p.PanelPort <= 65534 {
 		return p.PanelPort
 	}
-	if upDefaultPort >= 1 && upDefaultPort <= 65534 {
-		return upDefaultPort
+	if d.deps.DefaultPort >= 1 && d.deps.DefaultPort <= 65534 {
+		return d.deps.DefaultPort
 	}
 	return prefs.DefaultPanelPort
 }
@@ -861,7 +792,7 @@ func (d *daemonSupervisor) isDeviceBusy() bool {
 }
 
 func (d *daemonSupervisor) startDevice() error {
-	if isWindowsSystemDaemon() {
+	if d.deps.isWindowsSystemDaemon() {
 		return errors.New(windowsSystemDeviceErr)
 	}
 	if d.cfg.NoPanel {
@@ -925,7 +856,6 @@ func (d *daemonSupervisor) startDevice() error {
 		d.devMu.Unlock()
 		return fmt.Errorf("proxy handler: %w", err)
 	}
-	proxyHandler.SetEnabled(true)
 	rt.proxy = proxyHandler
 
 	exitSrv, exitLn, err := setupUpExitServer(exitPort, exitClient, proxyHandler, d.deps, d.deviceLog, d.stderr)
