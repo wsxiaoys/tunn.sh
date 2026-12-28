@@ -8,8 +8,12 @@ import Foundation
 /// vectors in `testdata/envelopes/vectors.json`.
 ///
 /// - `x25519_priv`: unclamped 32-byte X25519 private scalar derived as
-///   `SHA512(ed25519_seed)[0..<32]`. CryptoKit clamps internally, matching Go's
+///   `SHA512(ed25519_seed)[0..<32]` (for legacy software Ed25519 rooms; empty
+///   for hardware-key-only rooms). CryptoKit clamps internally, matching Go's
 ///   `curve25519.X25519`.
+/// - `hw_key_id`: optional Apple Secure Enclave P-256 key identifier stored in
+///   `HardwareKeyStore` (for hardware-backed rooms decrypting 125-byte P-256
+///   ECDH wrapped DEKs).
 /// - `room_id`: the paired room identifier; alerts for any other room are
 ///   rejected.
 /// - `nodes`: map of `nodeName -> 32-byte Ed25519 host public key (lowercase hex)`.
@@ -17,17 +21,42 @@ struct SharedPushKeychain: Codable, Equatable {
   let x25519Priv: String
   let roomID: String
   let nodes: [String: String]
+  let hwKeyID: String?
 
   enum CodingKeys: String, CodingKey {
     case x25519Priv = "x25519_priv"
     case roomID = "room_id"
     case nodes
+    case hwKeyID = "hw_key_id"
   }
 
-  init(x25519Priv: String, roomID: String, nodes: [String: String]) {
+  init(
+    x25519Priv: String = "",
+    roomID: String,
+    nodes: [String: String],
+    hwKeyID: String? = nil
+  ) {
     self.x25519Priv = x25519Priv
     self.roomID = roomID
     self.nodes = nodes
+    self.hwKeyID = (hwKeyID?.isEmpty == false) ? hwKeyID : nil
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    x25519Priv = try container.decodeIfPresent(String.self, forKey: .x25519Priv) ?? ""
+    roomID = try container.decode(String.self, forKey: .roomID)
+    nodes = try container.decode([String: String].self, forKey: .nodes)
+    let rawHwKeyID = try container.decodeIfPresent(String.self, forKey: .hwKeyID)
+    hwKeyID = (rawHwKeyID?.isEmpty == false) ? rawHwKeyID : nil
+    guard !x25519Priv.isEmpty || hwKeyID != nil else {
+      throw DecodingError.dataCorrupted(
+        DecodingError.Context(
+          codingPath: container.codingPath,
+          debugDescription: "SharedPushKeychain requires either x25519_priv or hw_key_id"
+        )
+      )
+    }
   }
 
   static func decode(from data: Data) -> SharedPushKeychain? {

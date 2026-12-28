@@ -233,6 +233,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return
           }
 
+          // Register Apple Secure Enclave callbacks before tunn_tun_start
+          // parses any hardware key specifier.
+          TunnHardwareLibtunnCallbacks.register()
+
           // Start the engine with exitNode="" first so we can bind Darwin's
           // physical interface (IP_BOUND_IF) BEFORE dialing the initial exit node
           // over QUIC.

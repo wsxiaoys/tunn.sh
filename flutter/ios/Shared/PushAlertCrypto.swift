@@ -5,7 +5,92 @@ private let alertDomainPrefix = "tunn-alert-v1:"
 private let alertDismissDomainPrefix = "tunn-alert-dismiss-v1:"
 private let maxAlertIDBytes = 64
 private let alertDEKInfo = Data("tunn-alert-dek-v1".utf8)
-private let wrappedDEKByteLength = 32 + 12 + 32 + 16 // ephPub(32) || nonce(12) || dek(32) || tag(16)
+private let alertDEKP256Info = Data("tunn-alert-dek-p256-v1".utf8)
+private let wrappedDEKByteLength = 32 + 12 + 32 + 16 // 92 bytes: ephPub(32) || nonce(12) || dek(32) || tag(16)
+private let p256WrappedDEKByteLength = 65 + 12 + 32 + 16 // 125 bytes: ephPub(65) || nonce(12) || dek(32) || tag(16)
+
+/// Abstraction over a recipient NIST P-256 ECDH decryptor (Secure Enclave in
+/// production, or deterministic software P-256 key in golden-vector tests).
+struct P256AlertDecryptor {
+  /// Recipient's 65-byte uncompressed SEC1 P-256 public key (`0x04 || X || Y`).
+  let recipientPublicKeyUncompressed: Data
+  /// Computes the 32-byte raw P-256 ECDH shared secret (X coordinate) against a
+  /// validated 65-byte uncompressed ephemeral public key.
+  let ecdh: (Data) throws -> Data
+}
+
+/// Default production P-256 decryptor backed by Apple Secure Enclave via
+/// `HardwareKeyStore`.
+func hardwareP256AlertDecryptor(keyID: String) -> P256AlertDecryptor? {
+  guard let record = try? HardwareKeyStore.getHardwarePublicKey(keyId: keyID) else {
+    return nil
+  }
+  return P256AlertDecryptor(
+    recipientPublicKeyUncompressed: record.publicKeyUncompressed,
+    ecdh: { ephPub in
+      try HardwareKeyStore.ecdhHardwareKey(
+        keyId: keyID,
+        peerUncompressedPub65: ephPub
+      )
+    }
+  )
+}
+
+/// Unwraps a 125-byte P-256 ECDH wrapped DEK matching `T-123`'s wire format:
+/// `ephPubUncompressed(65, 0x04||X||Y) || nonce(12) || ct(32) || tag(16)` with
+/// `HKDF-SHA256(ikm: sharedSecret(32), salt: ephPub || recipPub, info: "tunn-alert-dek-p256-v1")`
+/// and ChaCha20-Poly1305.
+///
+/// Validates both public keys on NIST P-256 before invoking `ecdh`, failing
+/// closed on any invalid point, ECDH failure, or AEAD tag mismatch.
+func unwrapDEKP256(
+  wrapped: Data,
+  recipientPublicKeyUncompressed: Data,
+  ecdh: (Data) throws -> Data
+) -> SymmetricKey? {
+  guard wrapped.count == p256WrappedDEKByteLength,
+        wrapped.first == 0x04,
+        (try? HardwareKeyStore.validateUncompressedP256PublicKey(recipientPublicKeyUncompressed)) != nil
+  else {
+    return nil
+  }
+
+  let ephPubBytes = Data(wrapped.prefix(HardwareKeyStore.p256UncompressedPublicKeyByteLength))
+  guard (try? HardwareKeyStore.validateUncompressedP256PublicKey(ephPubBytes)) != nil else {
+    return nil
+  }
+
+  guard var sharedBytes = try? ecdh(ephPubBytes) else {
+    return nil
+  }
+  defer {
+    if !sharedBytes.isEmpty {
+      sharedBytes.resetBytes(in: 0..<sharedBytes.count)
+    }
+  }
+  guard sharedBytes.count == HardwareKeyStore.p256SharedSecretByteLength else {
+    return nil
+  }
+
+  var salt = Data(capacity: 2 * HardwareKeyStore.p256UncompressedPublicKeyByteLength)
+  salt.append(ephPubBytes)
+  salt.append(recipientPublicKeyUncompressed)
+  let wrapKey = HKDF<SHA256>.deriveKey(
+    inputKeyMaterial: SymmetricKey(data: sharedBytes),
+    salt: salt,
+    info: alertDEKP256Info,
+    outputByteCount: 32
+  )
+
+  let wrapCombined = Data(wrapped.dropFirst(HardwareKeyStore.p256UncompressedPublicKeyByteLength))
+  guard let wrapBox = try? ChaChaPoly.SealedBox(combined: wrapCombined),
+        let dekBytes = try? ChaChaPoly.open(wrapBox, using: wrapKey),
+        dekBytes.count == 32
+  else {
+    return nil
+  }
+  return SymmetricKey(data: dekBytes)
+}
 
 /// Verifies a host-signed silent alert dismissal against the paired room and
 /// pinned node Ed25519 public key stored in `keychain`.
@@ -149,7 +234,8 @@ func desiredBadgeCountAfterRemoval(
 /// original generic notification content whenever this returns `nil`.
 func openAlert(
   envelope: PushAlertEnvelope,
-  keychain: SharedPushKeychain
+  keychain: SharedPushKeychain,
+  p256DecryptorProvider: (String) -> P256AlertDecryptor? = hardwareP256AlertDecryptor
 ) -> PushAlertPresentation? {
   guard (envelope.v == nil || envelope.v == 1),
         !envelope.room.isEmpty,
@@ -181,46 +267,63 @@ func openAlert(
     return nil
   }
 
-  // 3. Load this device's unclamped X25519 private scalar and derive its public key.
-  guard let scalarBytes = hexDecode(keychain.x25519Priv, expectedBytes: 32),
-        let devicePriv = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: scalarBytes)
-  else {
-    return nil
-  }
-  let recipXPub = devicePriv.publicKey.rawRepresentation
-
-  // 4. Unwrap the 32-byte DEK from whichever recipient entry matches this device.
+  // 3 & 4. Unwrap the 32-byte DEK from whichever recipient entry matches this device.
+  // Supports both 125-byte P-256 ECDH hardware-key wraps (when `keychain.hwKeyID`
+  // is present) and legacy 92-byte X25519 wraps (when `keychain.x25519Priv` is present).
+  let decodedWrappedDEKs = envelope.keys.values.compactMap { Data(base64Encoded: $0) }
   var unwrappedDEK: SymmetricKey?
-  for wrappedB64 in envelope.keys.values {
-    guard let wrapped = Data(base64Encoded: wrappedB64),
-          wrapped.count == wrappedDEKByteLength
-    else {
-      continue
+
+  if let hwKeyID = keychain.hwKeyID, !hwKeyID.isEmpty {
+    let p256Candidates = decodedWrappedDEKs.filter { $0.count == p256WrappedDEKByteLength }
+    if !p256Candidates.isEmpty, let decryptor = p256DecryptorProvider(hwKeyID) {
+      for wrapped in p256Candidates {
+        if let dek = unwrapDEKP256(
+          wrapped: wrapped,
+          recipientPublicKeyUncompressed: decryptor.recipientPublicKeyUncompressed,
+          ecdh: decryptor.ecdh
+        ) {
+          unwrappedDEK = dek
+          break
+        }
+      }
     }
-    let ephPubBytes = Data(wrapped.prefix(32))
-    guard let ephPub = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: ephPubBytes),
-          let shared = try? devicePriv.sharedSecretFromKeyAgreement(with: ephPub)
-    else {
-      continue
+  }
+
+  if unwrappedDEK == nil,
+     !keychain.x25519Priv.isEmpty,
+     let scalarBytes = hexDecode(keychain.x25519Priv, expectedBytes: 32),
+     let devicePriv = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: scalarBytes)
+  {
+    let recipXPub = devicePriv.publicKey.rawRepresentation
+    for wrapped in decodedWrappedDEKs {
+      guard wrapped.count == wrappedDEKByteLength else {
+        continue
+      }
+      let ephPubBytes = Data(wrapped.prefix(32))
+      guard let ephPub = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: ephPubBytes),
+            let shared = try? devicePriv.sharedSecretFromKeyAgreement(with: ephPub)
+      else {
+        continue
+      }
+      var salt = Data(capacity: 64)
+      salt.append(ephPubBytes)
+      salt.append(recipXPub)
+      let wrapKey = shared.hkdfDerivedSymmetricKey(
+        using: SHA256.self,
+        salt: salt,
+        sharedInfo: alertDEKInfo,
+        outputByteCount: 32
+      )
+      let wrapCombined = Data(wrapped.dropFirst(32))
+      guard let wrapBox = try? ChaChaPoly.SealedBox(combined: wrapCombined),
+            let dekBytes = try? ChaChaPoly.open(wrapBox, using: wrapKey),
+            dekBytes.count == 32
+      else {
+        continue
+      }
+      unwrappedDEK = SymmetricKey(data: dekBytes)
+      break
     }
-    var salt = Data(capacity: 64)
-    salt.append(ephPubBytes)
-    salt.append(recipXPub)
-    let wrapKey = shared.hkdfDerivedSymmetricKey(
-      using: SHA256.self,
-      salt: salt,
-      sharedInfo: alertDEKInfo,
-      outputByteCount: 32
-    )
-    let wrapCombined = Data(wrapped.dropFirst(32))
-    guard let wrapBox = try? ChaChaPoly.SealedBox(combined: wrapCombined),
-          let dekBytes = try? ChaChaPoly.open(wrapBox, using: wrapKey),
-          dekBytes.count == 32
-    else {
-      continue
-    }
-    unwrappedDEK = SymmetricKey(data: dekBytes)
-    break
   }
   guard let dek = unwrappedDEK else {
     return nil

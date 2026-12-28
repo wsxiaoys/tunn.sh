@@ -141,11 +141,13 @@ class BridgeSharedPushKeychain {
     required this.x25519Priv,
     required this.roomId,
     required this.nodes,
+    this.hwKeyId,
   });
 
   final String x25519Priv;
   final String roomId;
   final Map<String, String> nodes;
+  final String? hwKeyId;
 }
 
 class BridgeLiveActivityCounts {
