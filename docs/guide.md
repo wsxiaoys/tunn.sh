@@ -22,7 +22,9 @@ See [Manage access](#8-manage-access) for what each role can do.
 
 If you don't have an SSH key yet, create one first: `ssh-keygen -t ed25519`. A
 node runs unattended and can't ask for a key passphrase, so press Enter for an
-empty passphrase, or load the key into an `ssh-agent` the node can reach.
+empty passphrase, or load the key into an `ssh-agent` the node can reach. For
+hardware or biometric device keys (Touch ID, YubiKey, 1Password, or TPM), see
+[Hardware & Biometric SSH Keys](#9-hardware--biometric-ssh-keys).
 
 1. On your computer, run `ssh tunn.sh` from a terminal. If the key isn't in a
    room yet, this creates a room and adds your computer as its first device.
@@ -453,6 +455,97 @@ flags):
 - `ssh tunn.sh device add|edit|revoke` — authorize, rename, or revoke a device key
 - `ssh tunn.sh invite create|status|approve|deny|cancel` — create a node invite code or device pairing link, inspect its state, and approve, deny, or cancel it
 
+## 9. Hardware & Biometric SSH Keys
+
+You can back your desktop **device** identity with a hardware or biometric SSH
+key—such as MacBook Touch ID (Secretive), a YubiKey / FIDO2 security key,
+1Password SSH Agent, Linux TPM 2.0 (`ssh-tpm-agent`), or Windows Hello—so the
+private key never leaves secure hardware.
+
+### MacBook Touch ID (Secretive)
+
+Configure `IdentityAgent` in `~/.ssh/config` for `tunn.sh` and `*.tunn` (the
+managed `~/.ssh/config.d/tunn.conf` does not set `IdentityAgent` or
+`IdentitiesOnly`, so your block applies cleanly alongside it):
+
+```sshconfig
+Host tunn.sh *.tunn
+  IdentityAgent ~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh
+  # Optional: pin one exported Secretive public key so only that key is offered
+  IdentityFile ~/.ssh/secretive-tunn.pub
+  IdentitiesOnly yes
+```
+
+`tunn` reads `IdentityAgent`, `IdentityFile`, and `IdentitiesOnly` automatically
+via `ssh -G` across `:22`, `:443` WebSocket fallback, and `tunn up` Exit Node
+connections. Once a key succeeds, `tunn` caches its SHA-256 fingerprint per
+relay in `~/.local/state/tunn.sh/caller-keys.json` and tries that key first
+(trying one key at a time on Exit Node), so unrelated keys in your agent do not
+trigger spurious Touch ID prompts.
+
+### YubiKey / FIDO2 (`sk-ssh-ed25519` / `sk-ecdsa-sha2-nistp256`)
+
+Generate a FIDO2 hardware key and load it into `ssh-agent` (loading into
+`ssh-agent` is required for `:443` fallback and `tunn up` Exit Node; `-i` or
+`IdentityFile` still pins the exact key via its `.pub` file):
+
+```sh
+ssh-keygen -t ed25519-sk -f ~/.ssh/id_ed25519_sk
+# For older FIDO2 keys without Ed25519 support, use: ssh-keygen -t ecdsa-sk -f ~/.ssh/id_ecdsa_sk
+ssh-add ~/.ssh/id_ed25519_sk
+
+# Authenticate explicitly with the hardware key (or set IdentityFile + IdentitiesOnly yes):
+ssh -i ~/.ssh/id_ed25519_sk tunn.sh
+```
+
+- **Physical touch enforced:** `tunn.sh` requires FIDO2 **User Presence**
+  (`flags & 0x01`) on `sk-*` signatures across `:22`, `:443`, and Exit Node
+  (`tunn-exit/1`). Keys created with `-O no-touch-required` are rejected.
+- **Interactive touch prompt:** When `tunn` (`tunn dial` / `:443`) is attached
+  to an interactive terminal and waiting on a hardware key or biometric
+  confirmation, it prints `tunn.sh: confirm on your security key / Touch ID...`
+  to `stderr` (immediately for `sk-*` keys, or after 400 ms if another
+  `ssh-agent` key blocks; never written to `stdout` or daemon log files).
+- **Touch once per session (`ControlMaster`):** Add SSH connection multiplexing
+  under `Host tunn.sh *.tunn` so repeated `ssh`, `scp`, and `rsync` commands
+  reuse the authenticated connection without re-prompting:
+
+  ```sshconfig
+  Host tunn.sh *.tunn
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%C
+    ControlPersist 10m
+  ```
+
+### 1Password SSH Agent, Linux TPM 2.0 & Windows Hello
+
+Any standard SSH agent works out of the box via `IdentityAgent` or
+`SSH_AUTH_SOCK` (or the default `\\.\pipe\openssh-ssh-agent` named pipe on
+Windows):
+
+- **1Password SSH Agent:** Set `IdentityAgent` under `Host tunn.sh *.tunn` to
+  `"~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"` on macOS
+  or `~/.1password/agent.sock` on Linux. On Windows, 1Password exposes the
+  standard `\\.\pipe\openssh-ssh-agent` named pipe, which `tunn.exe` dials
+  automatically when `IdentityAgent` and `SSH_AUTH_SOCK` are unset.
+- **Linux TPM 2.0 (`ssh-tpm-agent`):** Create a TPM-sealed key with
+  `ssh-tpm-keygen` and point `IdentityAgent` (or `SSH_AUTH_SOCK`) at the
+  `ssh-tpm-agent` socket (for example `$XDG_RUNTIME_DIR/ssh-tpm-agent.sock`
+  when running the systemd user socket unit).
+- **Windows Hello / Win32-OpenSSH:** Load your hardware- or Windows
+  Hello-backed key into `openssh-ssh-agent` (or another agent exposing
+  `\\.\pipe\openssh-ssh-agent` or a configured `IdentityAgent` pipe/socket);
+  `tunn.exe` supports both Windows named pipes and Unix domain sockets.
+
+### Device vs. Node boundary
+
+Touch-required and biometric hardware keys (Touch ID, YubiKey FIDO2, 1Password
+approval prompts) are intended for **Device** (interactive caller) keys.
+Unattended 24/7 **Node** daemons (`tunn connect`) should continue using an
+unattended key—either a dedicated unencrypted node-only key or a non-touch
+Linux TPM 2.0 key via a reachable `ssh-tpm-agent`—so background reconnects and
+reboots never block waiting for a human touch.
+
 ## Troubleshoot in this order
 
 | Symptom | What to check |
@@ -462,6 +555,7 @@ flags):
 | Node is listed but offline | On the node, run `tunn status` and `tunn logs -n 100` or `tunn logs -f`. Check whether a container restart stopped a detached daemon. |
 | Node is offline and `tunn status` shows `error:   ssh: exit status 255` | The node's SSH key is encrypted with a passphrase: `tunn` runs unattended and can't ask for it, so the node never reaches the relay. Load the key into an `ssh-agent` the node can reach, or switch the node to a key generated without a passphrase (the key is the node's room identity, so authorize the new one with a fresh `connect`). |
 | Short SSH target doesn't work | Try `ssh -J tunn.sh builder` to separate a dialer or SSH config issue from a room or node issue. Check the effective config with `ssh -G builder.tunn`. |
+| Hardware key / Touch ID / YubiKey not used or unexpected prompts | Run `ssh -G tunn.sh \| grep -i identityagent` (and check `identityfile` / `identitiesonly`) to confirm the resolved agent socket and keys, then verify the key is listed by `ssh-add -L`. For YubiKey `sk-*` keys on `:443` or `tunn up` Exit Node, load the key with `ssh-add ~/.ssh/id_ed25519_sk` and avoid `-O no-touch-required`. Pin one key with `IdentityFile <key>.pub` + `IdentitiesOnly yes`, or clear a stale cached fingerprint by removing `~/.local/state/tunn.sh/caller-keys.json`. |
 | SSH warns that a host key changed | Verify the node's host key with the operator before updating your known-hosts entry. Don't disable host-key checking. |
 | Connection works but isn't direct | On your computer, run `tunn netcheck` and `tunn ping builder` to compare routes. `tunn ping --bw builder` also measures throughput. Symmetric NAT can rule out a direct WAN path; using a relay is expected in that case. |
 | Network blocks outbound TCP `:22` | `tunn` probes `:22` and automatically falls back to SSH over WebSocket on `:443`. Set `TUNN_SSH_443=always` to force `:443` without probing, or `TUNN_SSH_443=off` to disable the fallback. |
