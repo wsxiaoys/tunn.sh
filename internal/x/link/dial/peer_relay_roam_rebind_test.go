@@ -162,7 +162,9 @@ func (h *peerRelayNatlabHarness) start(t *testing.T, upgradeWindow time.Duration
 			Port:            "22",
 			StunPrimary:     "off",
 			Log:             &h.logBuf,
+			Debug:           true,
 			HeadStart:       20 * time.Millisecond,
+			LANDialTimeout:  3 * time.Second,
 			PeerRelayWindow: 1500 * time.Millisecond,
 			UpgradeDelay:    10 * time.Second, // stay idle until roam kicks it
 			UpgradeWindow:   upgradeWindow,
@@ -226,14 +228,18 @@ func (h *peerRelayNatlabHarness) stop() {
 func TestPeerRelayRoamProbesOnFreshSocket(t *testing.T) {
 	t.Parallel()
 	h := newPeerRelayNatlabHarness(t, 9471)
-	slowRelayEP := h.addRelayEndpoint(t, "slow-relay", "tok-slow", 120*time.Millisecond)
+	// 180ms one-way (~360ms RTT, safely below DirectDegradeHardRTT=500ms)
+	// leaves generous lateral-hysteresis and assertion headroom over fastRelayEP
+	// even on loaded Windows CI runners where 0ms loopback QUIC RTT can spike
+	// >50-100ms.
+	slowRelayEP := h.addRelayEndpoint(t, "slow-relay", "tok-slow", 180*time.Millisecond)
 	fastRelayEP := h.addRelayEndpoint(t, "fast-relay", "tok-fast", 0)
 	fastDst := fastRelayEP.PublicAddr().String()
 
 	var fastProbes []string
 	var roamed atomic.Bool
 	var relayCalls atomic.Int32
-	h.start(t, 1500*time.Millisecond, func(localAddr, dstAddr string) {
+	h.start(t, 3*time.Second, func(localAddr, dstAddr string) {
 		if dstAddr == fastDst {
 			h.sockMu.Lock()
 			fastProbes = append(fastProbes, localAddr)
@@ -299,11 +305,13 @@ func TestPeerRelayRoamProbesOnFreshSocket(t *testing.T) {
 	h.triggerIfaceRoam(t, "post-roam")
 
 	// 3. Post-roam upgrade race must probe fastRelayEP on a fresh socket and swap.
-	deadline := time.After(4 * time.Second)
+	deadline := time.After(6 * time.Second)
+	var seenRoutes []link.Route
 	for {
 		select {
 		case rt := <-h.routes:
-			if rt.Kind == "peer-relay" && rt.RTT > 0 && rt.RTT < 50*time.Millisecond {
+			seenRoutes = append(seenRoutes, rt)
+			if rt.Kind == "peer-relay" && rt.RTT > 0 && rt.RTT < liveRTT/2 {
 				goto gotUpgrade
 			}
 		case <-deadline:
@@ -311,8 +319,8 @@ func TestPeerRelayRoamProbesOnFreshSocket(t *testing.T) {
 			numSocks := len(h.sockets)
 			probesCopy := append([]string(nil), fastProbes...)
 			h.sockMu.Unlock()
-			t.Fatalf("post-roam upgrade to fast peer-relay did NOT land: socketsBound=%d preRoamAddr=%s fastRelayProbedFrom=%v relayCalls=%d\nlogs:\n%s",
-				numSocks, preRoamAddr, probesCopy, relayCalls.Load(), h.logBuf.String())
+			t.Fatalf("post-roam upgrade to fast peer-relay did NOT land: socketsBound=%d preRoamAddr=%s liveRTT=%s seenRoutes=%+v fastRelayProbedFrom=%v relayCalls=%d\nlogs:\n%s",
+				numSocks, preRoamAddr, liveRTT, seenRoutes, probesCopy, relayCalls.Load(), h.logBuf.String())
 		}
 	}
 

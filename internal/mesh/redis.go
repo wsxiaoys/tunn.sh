@@ -246,8 +246,11 @@ type redisDirectory struct {
 	agentsWakeDelay  time.Duration
 
 	// beforeRefreshTx is an optional test hook invoked in refresh() after
-	// snapshotting d.held and before executing TxPipelined.
+	// snapshotting d.held and before executing the refresh pipeline.
 	beforeRefreshTx func()
+	// beforeUpdateLease is an optional test hook invoked in updateLease() after
+	// snapshotting d.held[n.Key] and before executing refreshLeaseScript.
+	beforeUpdateLease func()
 }
 
 // agentsWakeDebounce bounds how often a holding edge publishes a payload-less

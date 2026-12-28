@@ -3417,4 +3417,101 @@ func TestRelaySignalMuxPingBlackholeIdleAndColdWake(t *testing.T) {
 			t.Fatal("relay did not receive SignalOpCancel")
 		}
 	})
+
+	t.Run("client_cancel_during_write_phase_sends_signal_op_cancel", func(t *testing.T) {
+		t.Parallel()
+		// Deterministically exercise the write-phase cancel race in doStream:
+		// WriteSignalReq writes the request to stdin and the caller cancels
+		// parentCtx BEFORE WriteSignalReq returns, guaranteeing that doStream
+		// takes case <-opCtx.Done() in the write-phase select. SignalOpCancel
+		// must still be sent once the in-flight request write finishes.
+		r, w := io.Pipe()
+		defer r.Close()
+		defer w.Close()
+
+		reqCtx, reqCancel := context.WithCancel(t.Context())
+		defer reqCancel()
+
+		doReturned := make(chan error, 1)
+		wrap := &cancelOnFirstWrite{
+			w: w,
+			onFirstWritten: func() {
+				reqCancel()
+				// Hold writeMu briefly (well under sendCancelIf's 50ms budget)
+				// so doStream's write-phase select observes opCtx.Done() before
+				// Write returns and closes writeDone; returning then releases
+				// writeMu so sendCancelIf can emit SignalOpCancel.
+				time.Sleep(15 * time.Millisecond)
+			},
+		}
+
+		reqSeen := make(chan uint64, 1)
+		cancelSeen := make(chan uint64, 1)
+		go func() {
+			br := bufio.NewReader(r)
+			for {
+				var req proto.SignalReq
+				if err := proto.ReadSignalReq(br, &req); err != nil {
+					return
+				}
+				switch req.Op {
+				case proto.SignalOpResolve:
+					reqSeen <- req.ID
+				case proto.SignalOpCancel:
+					cancelSeen <- req.ID
+				}
+			}
+		}()
+
+		m := &relaySignalMux{
+			stdin:   wrap,
+			pending: map[uint64]*signalWaiter{},
+		}
+
+		go func() {
+			opCtx, opCancel := context.WithTimeout(reqCtx, 5*time.Second)
+			defer opCancel()
+			_, err := m.do(reqCtx, opCtx, proto.SignalOpResolve, "gpu", nil)
+			doReturned <- err
+		}()
+
+		var reqID uint64
+		select {
+		case reqID = <-reqSeen:
+		case <-time.After(2 * time.Second):
+			t.Fatal("reader never received Resolve")
+		}
+		select {
+		case err := <-doReturned:
+			if !errors.Is(err, errSessionAbandoned) {
+				t.Fatalf("do err = %v, want errSessionAbandoned", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("canceled do did not return")
+		}
+		select {
+		case got := <-cancelSeen:
+			if got != reqID {
+				t.Fatalf("received cancel for ID %d, want %d", got, reqID)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("relay did not receive SignalOpCancel after write-phase cancel")
+		}
+	})
 }
+
+type cancelOnFirstWrite struct {
+	w              io.WriteCloser
+	first          atomic.Bool
+	onFirstWritten func()
+}
+
+func (c *cancelOnFirstWrite) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	if err == nil && c.first.CompareAndSwap(false, true) && c.onFirstWritten != nil {
+		c.onFirstWritten()
+	}
+	return n, err
+}
+
+func (c *cancelOnFirstWrite) Close() error { return c.w.Close() }

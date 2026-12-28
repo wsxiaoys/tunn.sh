@@ -44,6 +44,12 @@ func (m *directMesh) runClientEnv(ctx context.Context, rt, home, name string, ar
 		"TUNN_CACHE=",
 		"TUNN_STUN=off",
 		"TUNN_STUN_SECONDARY=off",
+		// Keep the loopback relay mapping isolated from public tunn.sh:22/:443
+		// probing (matching direct_test.go's sshEnv) and disable local mDNS so
+		// same-host discovery cannot pre-empt StartPunch and bypass spawning
+		// the warm `tunn _signal` proxy under test.
+		"TUNN_SSH_443=off",
+		"TUNN_MDNS=0",
 		"XDG_RUNTIME_DIR="+rt,
 		"TUNN_SIGNAL_IDLE=60s",
 	)

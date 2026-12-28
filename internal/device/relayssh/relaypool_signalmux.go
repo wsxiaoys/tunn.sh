@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -295,6 +296,13 @@ func (m *relaySignalMux) runPing(call *signalPingCall, id uint64, w *signalWaite
 // sendCancel sends a best-effort SignalOpCancel frame for id without blocking
 // indefinitely if the SSH channel is stalled on flow control.
 func (m *relaySignalMux) sendCancel(id uint64) {
+	m.sendCancelIf(id, nil)
+}
+
+// sendCancelIf sends a best-effort SignalOpCancel frame for id, optionally
+// checking shouldSend while holding m.writeMu so a write-phase cancel emits
+// SignalOpCancel iff the corresponding request was actually written to m.stdin.
+func (m *relaySignalMux) sendCancelIf(id uint64, shouldSend func() bool) {
 	if id == 0 {
 		return
 	}
@@ -309,6 +317,9 @@ func (m *relaySignalMux) sendCancel(id uint64) {
 		defer close(done)
 		m.writeMu.Lock()
 		defer m.writeMu.Unlock()
+		if shouldSend != nil && !shouldSend() {
+			return
+		}
 		m.mu.Lock()
 		isDead := m.dead != nil
 		m.mu.Unlock()
@@ -384,6 +395,7 @@ func (m *relaySignalMux) doStream(parentCtx, opCtx context.Context, op, target s
 	}()
 
 	req := proto.SignalReq{ID: id, Op: op, Target: target, Payload: raw}
+	var wrote atomic.Bool
 	writeDone := make(chan error, 1)
 	go func() {
 		m.writeMu.Lock()
@@ -392,6 +404,7 @@ func (m *relaySignalMux) doStream(parentCtx, opCtx context.Context, op, target s
 			writeDone <- opCtx.Err()
 			return
 		}
+		wrote.Store(true)
 		writeDone <- proto.WriteSignalReq(m.stdin, req)
 	}()
 	select {
@@ -420,6 +433,7 @@ func (m *relaySignalMux) doStream(parentCtx, opCtx context.Context, op, target s
 		if derr != nil && errors.Is(derr, errRelayConnStalled) {
 			return derr
 		}
+		m.sendCancelIf(id, wrote.Load)
 		if perr := parentCtx.Err(); perr != nil {
 			if errors.Is(perr, context.DeadlineExceeded) {
 				m.probeLiveness()

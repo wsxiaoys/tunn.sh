@@ -314,6 +314,9 @@ func (d *redisDirectory) updateLease(n *Node) bool {
 	if !current {
 		return false
 	}
+	if d.beforeUpdateLease != nil {
+		d.beforeUpdateLease()
+	}
 	ttl := int(leaseTTL / time.Second)
 	noteTTL := int(noteCacheTTL / time.Second)
 	ctx, cancel := redisCtx()
@@ -327,6 +330,17 @@ func (d *redisDirectory) updateLease(n *Node) bool {
 		return false
 	}
 	if res == 0 {
+		return false
+	}
+	d.mu.Lock()
+	cur, ok := d.held[n.Key]
+	stillCurrent := ok && cur == h
+	d.mu.Unlock()
+	if !stillCurrent {
+		seenTTL := int(lastSeenTTL / time.Second)
+		now := time.Now().Unix()
+		_ = deleteLeaseSeenScript.Eval(ctx, d.c, []string{redisNodeKey(n.Key), redisNodeSeenKey(n.Key)},
+			string(h.epoch), now, seenTTL).Err()
 		return false
 	}
 	b, _ := json.Marshal(meshEvent{Type: eventNodeOnline, Edge: d.edgeID, Room: n.Room, Key: n.Key, Epoch: h.epoch, Lease: &l})
@@ -550,14 +564,45 @@ func (d *redisDirectory) refresh() bool {
 		d.noteRefresh(false)
 		return false
 	}
+	var (
+		kicks   []*Node
+		removed []heldNode
+	)
+	d.mu.Lock()
 	for i, h := range held {
-		if n, _ := renews[i].Int(); n == 0 {
-			d.mu.Lock()
-			current := d.held[h.n.Key] == h
-			d.mu.Unlock()
-			if current {
-				h.n.kick("replaced by a newer connection with the same key")
+		cur, ok := d.held[h.n.Key]
+		if !ok || cur != h {
+			if n, _ := renews[i].Int(); n != 0 {
+				removed = append(removed, h)
 			}
+			continue
+		}
+		if n, _ := renews[i].Int(); n == 0 {
+			kicks = append(kicks, h.n)
+		}
+	}
+	d.mu.Unlock()
+	for _, n := range kicks {
+		n.kick("replaced by a newer connection with the same key")
+	}
+	if len(removed) > 0 {
+		// A node may have disconnected via remove() between our d.held snapshot
+		// and the refresh pipeline above, causing refreshLeaseScript (which
+		// creates missing keys so Redis restarts recover) to resurrect its
+		// lease. Roll back any resurrected lease for that exact epoch before
+		// pruneStaleEdgeNodes cleans edgeNodesKey; epoch guards guarantee a
+		// newer registration is never touched.
+		seenTTL := int(lastSeenTTL / time.Second)
+		now := time.Now().Unix()
+		if _, rerr := d.c.Pipelined(ctx, func(p redis.Pipeliner) error {
+			for _, h := range removed {
+				deleteLeaseSeenScript.Eval(ctx, p, []string{redisNodeKey(h.n.Key), redisNodeSeenKey(h.n.Key)},
+					string(h.epoch), now, seenTTL)
+				deleteLeaseScript.Eval(ctx, p, []string{redisNodeAgentsKey(h.n.Key)}, string(h.epoch))
+			}
+			return nil
+		}); rerr != nil {
+			slog.Warn("mesh redis rollback removed node leases failed", "count", len(removed), "err", rerr)
 		}
 	}
 	d.pruneStaleEdgeNodes(ctx, edgeNodesKey)

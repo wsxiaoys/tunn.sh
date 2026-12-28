@@ -802,11 +802,20 @@ func TestUpgradeLoopPeerRelayLateral(t *testing.T) {
 		tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{peerRelayOffer("r2", "tok", prNode)}}, 0)
 
 		routes := make(chan link.Route, 8)
+		var logBuf bufWriter
+		t.Cleanup(func() {
+			if t.Failed() {
+				t.Logf("dial debug log:\n%s", logBuf.String())
+			}
+		})
 		r := newPeerRelayRunner(t, Config{
 			Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 2 * time.Second,
-			UpgradeDelay: 10 * time.Millisecond, UpgradeWindow: 2 * time.Second,
+			LANDialTimeout: 3 * time.Second,
+			UpgradeDelay:   10 * time.Millisecond, UpgradeWindow: 3 * time.Second,
 			UpgradeCooldown: 20 * time.Millisecond,
 			UpgradeBackoff:  []time.Duration{20 * time.Millisecond},
+			Log:             &logBuf,
+			Debug:           true,
 			OnRoute:         func(rt link.Route) { routes <- rt },
 		}, tr)
 		r.cfg.learnPeer = func(context.Context) (peer, error) { return peer{}, nil }
@@ -854,7 +863,12 @@ func TestUpgradeLoopPeerRelayLateral(t *testing.T) {
 
 	t.Run("materially-faster-swaps", func(t *testing.T) {
 		t.Parallel()
-		run(t, 50*time.Millisecond, true)
+		// Use 180ms per-read/write delay (~360ms live RTT, safely below
+		// DirectDegradeHardRTT=500ms) so the lateral hysteresis comparator
+		// keeps ample headroom even on loaded Windows CI runners where
+		// loopback QUIC RTT can briefly spike >100ms (which would otherwise
+		// reject and 3-minute-ban r2 on the first probe).
+		run(t, 180*time.Millisecond, true)
 	})
 	t.Run("within-margin-stays", func(t *testing.T) {
 		t.Parallel()
