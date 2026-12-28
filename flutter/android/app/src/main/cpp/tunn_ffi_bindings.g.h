@@ -13,6 +13,20 @@
 
 typedef int (*tunn_protect_fd_fn)(int fd);
 typedef void (*tunn_tun_status_cb_fn)(const char *id, const char *node, const char *status);
+typedef int (*tunn_hardware_sign_fn)(
+    const char *key_id,
+    const uint8_t *payload,
+    size_t payload_len,
+    uint8_t *out_sig,
+    size_t out_sig_cap,
+    size_t *out_sig_len);
+typedef int (*tunn_hardware_ecdh_fn)(
+    const char *key_id,
+    const uint8_t *peer_pub,
+    size_t peer_pub_len,
+    uint8_t *out_secret,
+    size_t out_secret_cap,
+    size_t *out_secret_len);
 
 typedef char *(*tunn_debug_log_clear_fn)(void);
 typedef char *(*tunn_debug_log_configure_fn)(const char *dir, int32_t enabled);
@@ -63,6 +77,8 @@ typedef char *(*tunn_room_watch_start_fn)(
     int64_t port,
     void *dartAPI);
 typedef void (*tunn_room_watch_stop_fn)(const char *cID);
+typedef void (*tunn_set_hardware_ecdh_callback_fn)(tunn_hardware_ecdh_fn fn);
+typedef void (*tunn_set_hardware_signer_callback_fn)(tunn_hardware_sign_fn fn);
 typedef char *(*tunn_socks_reset_fn)(const char *cAddr);
 typedef char *(*tunn_socks_set_exit_fn)(const char *cAddr, const char *cNode);
 typedef char *(*tunn_socks_set_exit_route_fn)(const char *cAddr, const char *cRoute);
@@ -115,6 +131,8 @@ typedef struct {
     tunn_room_info_fn tunn_room_info;
     tunn_room_watch_start_fn tunn_room_watch_start;
     tunn_room_watch_stop_fn tunn_room_watch_stop;
+    tunn_set_hardware_ecdh_callback_fn tunn_set_hardware_ecdh_callback;
+    tunn_set_hardware_signer_callback_fn tunn_set_hardware_signer_callback;
     tunn_socks_reset_fn tunn_socks_reset;
     tunn_socks_set_exit_fn tunn_socks_set_exit;
     tunn_socks_set_exit_route_fn tunn_socks_set_exit_route;
@@ -158,6 +176,8 @@ static inline bool tunn_ffi_resolve_all(void *handle, tunn_ffi_bindings_t *out) 
     out->tunn_room_info = (tunn_room_info_fn)dlsym(handle, "tunn_room_info");
     out->tunn_room_watch_start = (tunn_room_watch_start_fn)dlsym(handle, "tunn_room_watch_start");
     out->tunn_room_watch_stop = (tunn_room_watch_stop_fn)dlsym(handle, "tunn_room_watch_stop");
+    out->tunn_set_hardware_ecdh_callback = (tunn_set_hardware_ecdh_callback_fn)dlsym(handle, "tunn_set_hardware_ecdh_callback");
+    out->tunn_set_hardware_signer_callback = (tunn_set_hardware_signer_callback_fn)dlsym(handle, "tunn_set_hardware_signer_callback");
     out->tunn_socks_reset = (tunn_socks_reset_fn)dlsym(handle, "tunn_socks_reset");
     out->tunn_socks_set_exit = (tunn_socks_set_exit_fn)dlsym(handle, "tunn_socks_set_exit");
     out->tunn_socks_set_exit_route = (tunn_socks_set_exit_route_fn)dlsym(handle, "tunn_socks_set_exit_route");
@@ -196,6 +216,8 @@ static inline bool tunn_ffi_resolve_all(void *handle, tunn_ffi_bindings_t *out) 
         out->tunn_room_info != NULL &&
         out->tunn_room_watch_start != NULL &&
         out->tunn_room_watch_stop != NULL &&
+        out->tunn_set_hardware_ecdh_callback != NULL &&
+        out->tunn_set_hardware_signer_callback != NULL &&
         out->tunn_socks_reset != NULL &&
         out->tunn_socks_set_exit != NULL &&
         out->tunn_socks_set_exit_route != NULL &&
@@ -218,6 +240,7 @@ static inline bool tunn_ffi_resolve_all(void *handle, tunn_ffi_bindings_t *out) 
 
 typedef struct {
     tunn_dial_free_fn tunn_dial_free;
+    tunn_set_hardware_signer_callback_fn tunn_set_hardware_signer_callback;
     tunn_tun_notify_network_change_fn tunn_tun_notify_network_change;
     tunn_tun_set_default_interface_fn tunn_tun_set_default_interface;
     tunn_tun_set_exit_fn tunn_tun_set_exit;
@@ -236,6 +259,7 @@ static inline bool tunn_ffi_resolve_tun(void *handle, tunn_tun_ffi_bindings_t *o
         return false;
     }
     out->tunn_dial_free = (tunn_dial_free_fn)dlsym(handle, "tunn_dial_free");
+    out->tunn_set_hardware_signer_callback = (tunn_set_hardware_signer_callback_fn)dlsym(handle, "tunn_set_hardware_signer_callback");
     out->tunn_tun_notify_network_change = (tunn_tun_notify_network_change_fn)dlsym(handle, "tunn_tun_notify_network_change");
     out->tunn_tun_set_default_interface = (tunn_tun_set_default_interface_fn)dlsym(handle, "tunn_tun_set_default_interface");
     out->tunn_tun_set_exit = (tunn_tun_set_exit_fn)dlsym(handle, "tunn_tun_set_exit");
@@ -249,6 +273,7 @@ static inline bool tunn_ffi_resolve_tun(void *handle, tunn_tun_ffi_bindings_t *o
     out->tunn_tun_update_nodes = (tunn_tun_update_nodes_fn)dlsym(handle, "tunn_tun_update_nodes");
     return
         out->tunn_dial_free != NULL &&
+        out->tunn_set_hardware_signer_callback != NULL &&
         out->tunn_tun_notify_network_change != NULL &&
         out->tunn_tun_set_default_interface != NULL &&
         out->tunn_tun_set_exit != NULL &&
