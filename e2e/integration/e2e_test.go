@@ -1037,7 +1037,7 @@ func TestLoopbackForward(t *testing.T) {
 	m.connect("gpu")
 	m.connect("mac")
 
-	probe := "GET / HTTP/1.0\r\n\r\n"
+	probe := "hello\n"
 	for _, c := range []struct {
 		id, dest string
 		ok       bool
