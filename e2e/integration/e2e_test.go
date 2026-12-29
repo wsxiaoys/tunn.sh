@@ -116,6 +116,16 @@ func freePort(t *testing.T) int {
 	return testport.FreeTCPPort(t)
 }
 
+// writeExecFile writes an executable script while holding syscall.ForkLock so
+// no concurrent exec.Command fork in a sibling t.Parallel test can inherit the
+// open write-fd and trigger Linux ETXTBSY ("text file busy", golang/go#22315)
+// when the script is immediately executed.
+func writeExecFile(path string, data []byte) error {
+	syscall.ForkLock.Lock()
+	defer syscall.ForkLock.Unlock()
+	return os.WriteFile(path, data, 0o755)
+}
+
 // startServer runs the server binary with args (and any extra env), capturing
 // its log, and waits until it accepts connections on port. It is stopped with
 // the test.
@@ -290,7 +300,7 @@ Host *
 				t.Fatal(err)
 			}
 			wrapper := "#!/bin/sh\nexec " + real + " -F '" + cfg + "' \"$@\"\n"
-			if err := os.WriteFile(filepath.Join(bindir, tool), []byte(wrapper), 0o755); err != nil {
+			if err := writeExecFile(filepath.Join(bindir, tool), []byte(wrapper)); err != nil {
 				t.Fatal(err)
 			}
 		}
