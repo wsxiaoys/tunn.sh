@@ -32,16 +32,15 @@ const (
 //     isDevice || restricted (keeping room admin `ssh tunn.sh` gated by
 //     ~/.ssh/config / Secretive Touch ID on workstations), and pins isolated
 //     host_ed25519 on headless unrestricted nodes.
-//   - Host *.tunn: omits identity directives when restricted, and pins isolated
-//     host_ed25519 (`IdentityFile`, `IdentitiesOnly yes`, `IdentityAgent none`)
-//     when !restricted — even when isDevice is true so remote sessions on an
-//     explicitly unrestricted Device+Node can `ssh <peer>.tunn` unattended.
+//   - Host *.tunn: always pins isolated host_ed25519 (`IdentityFile`,
+//     `IdentitiesOnly yes`, `IdentityAgent none`) regardless of restricted, so
+//     outbound `*.tunn` traffic on a `tunn connect` node never silently falls
+//     back to the user's interactive Device key / ssh-agent (triggering Touch
+//     ID popups). When restricted is true, outbound `*.tunn` fails cleanly
+//     with permission denied instead.
 func hostKeySplitIdentities(hostKeyPath string, isDevice, restricted bool) (relayID, targetID sshconfig.HostIdentity) {
-	if restricted {
-		return sshconfig.HostIdentity{}, sshconfig.HostIdentity{}
-	}
 	isolated := sshconfig.IsolatedIdentity(hostKeyPath)
-	if isDevice {
+	if isDevice || restricted {
 		return sshconfig.HostIdentity{}, isolated
 	}
 	return isolated, isolated
@@ -82,8 +81,9 @@ func InstallSSHConfigSplit(cfg Config, relayID, targetID sshconfig.HostIdentity)
 //   - Otherwise ~/.ssh/config is updated to include it while preserving the
 //     identities already recorded in tunn.conf.
 //   - If ~/.ssh/config.d/tunn.conf does not exist (or has no managed block):
-//   - Installs a fail-safe routing-only tunn.conf (no IdentityFile on
-//     Host <relay> or Host *.tunn) until TypeWelcome syncs the live role.
+//   - Installs a fail-safe tunn.conf with Host <relay> free of IdentityFile
+//     and Host *.tunn pinned to isolated host_ed25519 (when host_ed25519 is
+//     active) until TypeWelcome syncs the live role.
 func EnsureSSHConfigForHostKey(cfg Config) (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
@@ -113,7 +113,11 @@ func EnsureSSHConfigForHostKey(cfg Config) (string, error) {
 			return cfgPath, nil
 		}
 	}
-	return InstallSSHConfigSplit(cfg, sshconfig.HostIdentity{}, sshconfig.HostIdentity{})
+	var targetID sshconfig.HostIdentity
+	if useHostKeyActive(cfg) {
+		targetID = sshconfig.IsolatedIdentity(HostKeyPath(cfg.DataDir))
+	}
+	return InstallSSHConfigSplit(cfg, sshconfig.HostIdentity{}, targetID)
 }
 
 func resolvedSSHConfigIdentities(cfg Config, jump, port string) (relayID, targetID sshconfig.HostIdentity) {

@@ -173,7 +173,6 @@ type exitSignerDeps struct {
 	DialAgent func(ctx context.Context, addr string) (io.ReadWriteCloser, error)
 	UserHome  func() (string, error)
 	Getenv    func(string) string
-	StateDir  string
 }
 
 func defaultExitSignerDeps() exitSignerDeps {

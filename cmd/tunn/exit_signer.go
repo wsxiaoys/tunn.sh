@@ -13,10 +13,9 @@ import (
 )
 
 // newDesktopExitSignerSource returns an exit.SignerSource that discovers SSH
-// signers for relay via the unified caller signer resolver (ssh443 +
+// signers for `Host *.tunn` via the unified caller signer resolver (ssh443 +
 // sshresolve): honors `ssh -G` IdentityAgent, IdentityFile, IdentitiesOnly,
-// FIDO2 SK `.pub`-to-agent matching, cached caller fingerprint prioritization,
-// and non-matched `sk-*` keys ordered last.
+// FIDO2 SK `.pub`-to-agent matching, and non-matched `sk-*` keys ordered last.
 func newDesktopExitSignerSource(relay string) exit.SignerSource {
 	return newDesktopExitSignerSourceWithDeps(relay, appDeps.ExitSigner)
 }
@@ -30,17 +29,17 @@ func newDesktopExitSignerSourceWithDeps(relay string, deps exitSignerDeps) exit.
 		runSSHG := sshresolve.RunSSHG
 		if deps.RunSSHG != nil {
 			fn := deps.RunSSHG
-			runSSHG = func(ctx context.Context, _ []string, relay string) ([]byte, error) {
-				return fn(ctx, relay)
+			runSSHG = func(ctx context.Context, _ []string, host string) ([]byte, error) {
+				return fn(ctx, host)
 			}
 		}
 		signers, cleanup, err := ssh443.ResolveCallerSigners(ctx, ssh443.CallerSignerOptions{
-			Relay:     relay,
-			StateDir:  deps.StateDir,
-			RunSSHG:   runSSHG,
-			DialAgent: deps.DialAgent,
-			UserHome:  deps.UserHome,
-			Getenv:    deps.Getenv,
+			Relay:      relay,
+			ConfigHost: sshresolve.DefaultTargetProbeHost,
+			RunSSHG:    runSSHG,
+			DialAgent:  deps.DialAgent,
+			UserHome:   deps.UserHome,
+			Getenv:     deps.Getenv,
 		})
 		if err != nil {
 			return nil, func() {}, errors.New("exit: no usable SSH signers found")

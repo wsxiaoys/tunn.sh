@@ -25,6 +25,54 @@ func IdentityFlags(sshCmd []string) []string {
 	return out
 }
 
+// HasExplicitIdentityArgs reports whether sshCmd already carries explicit
+// OpenSSH identity overrides (-i / -identity, or -o IdentityFile /
+// IdentityAgent / IdentitiesOnly), so callers respect explicit TUNN_SSH
+// overrides.
+func HasExplicitIdentityArgs(sshCmd []string) bool {
+	for i := 0; i < len(sshCmd); i++ {
+		arg := sshCmd[i]
+		switch {
+		case arg == "-i" || arg == "-identity":
+			if i+1 < len(sshCmd) && strings.TrimSpace(sshCmd[i+1]) != "" {
+				return true
+			}
+		case strings.HasPrefix(arg, "-i") && len(arg) > 2:
+			return true
+		case arg == "-o":
+			if i+1 < len(sshCmd) {
+				if isExplicitIdentityOption(sshCmd[i+1]) {
+					return true
+				}
+				i++
+			}
+		case strings.HasPrefix(arg, "-o") && len(arg) > 2:
+			if isExplicitIdentityOption(arg[2:]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isExplicitIdentityOption(opt string) bool {
+	opt = strings.TrimSpace(opt)
+	if opt == "" {
+		return false
+	}
+	idx := strings.IndexAny(opt, "= 	")
+	key := opt
+	if idx >= 0 {
+		key = opt[:idx]
+	}
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "identityfile", "identityagent", "identitiesonly":
+		return true
+	default:
+		return false
+	}
+}
+
 // ProxyCommand renders the ssh ProxyCommand value that tunnels an ssh
 // connection through the :443 endpoint: `<exe> _ssh443 [-i <id>]… <url>`, with
 // every argument quoted for the platform's OpenSSH ProxyCommand runner.
@@ -36,14 +84,21 @@ func ProxyCommand(exe, url string, identities []string) string {
 // connection directly through the :443 endpoint with an explicit relay target:
 // `<exe> _ssh443 --relay <relay> [-i <id>]… <url>`. Passing --relay lets
 // `_ssh443` resolve `ssh -G <relay>` (IdentityAgent, IdentityFile,
-// IdentitiesOnly, and cached caller fingerprint) without locking into strict
+// and IdentitiesOnly) without locking into strict
 // `-i` mode for non-explicit identities.
 func ProxyCommandWithRelay(exe, relay, url string, identities []string) string {
-	return proxyCommandWithRelayFor(runtime.GOOS, exe, "", "", relay, url, identities)
+	return proxyCommandWithRelayFor(runtime.GOOS, exe, "", "", relay, "", url, identities)
+}
+
+// ProxyCommandWithRelayForHost is like ProxyCommandWithRelay with an explicit
+// --ssh-host for `ssh -G` identity discovery (e.g. "gpu.tunn" or "probe.tunn")
+// so `Host *.tunn` callers never fall back to `Host <relay>`.
+func ProxyCommandWithRelayForHost(exe, relay, configHost, url string, identities []string) string {
+	return proxyCommandWithRelayFor(runtime.GOOS, exe, "", "", relay, configHost, url, identities)
 }
 
 func proxyCommandFor(goos, exe, url string, identities []string) string {
-	return proxyCommandWithRelayFor(goos, exe, "", "", "", url, identities)
+	return proxyCommandWithRelayFor(goos, exe, "", "", "", "", url, identities)
 }
 
 // AutoProxyCommand renders the ssh ProxyCommand value for CLI auto Happy
@@ -52,14 +107,21 @@ func proxyCommandFor(goos, exe, url string, identities []string) string {
 // can race direct TCP against the :443 WebSocket concurrently with zero
 // throwaway TCP probes and zero `ssh -G` overhead on the direct :22 fast path.
 func AutoProxyCommand(exe, relay, url string, identities []string) string {
-	return autoProxyCommandFor(runtime.GOOS, exe, relay, url, identities)
+	return autoProxyCommandFor(runtime.GOOS, exe, relay, "", url, identities)
 }
 
-func autoProxyCommandFor(goos, exe, relay, url string, identities []string) string {
-	return proxyCommandWithRelayFor(goos, exe, "%h", "%p", relay, url, identities)
+// AutoProxyCommandForHost is like AutoProxyCommand with an explicit --ssh-host
+// for `ssh -G` identity discovery (e.g. "gpu.tunn" or "probe.tunn") so
+// `Host *.tunn` callers never fall back to `Host <relay>`.
+func AutoProxyCommandForHost(exe, relay, configHost, url string, identities []string) string {
+	return autoProxyCommandFor(runtime.GOOS, exe, relay, configHost, url, identities)
 }
 
-func proxyCommandWithRelayFor(goos, exe, tcpHost, tcpPort, relay, url string, identities []string) string {
+func autoProxyCommandFor(goos, exe, relay, configHost, url string, identities []string) string {
+	return proxyCommandWithRelayFor(goos, exe, "%h", "%p", relay, configHost, url, identities)
+}
+
+func proxyCommandWithRelayFor(goos, exe, tcpHost, tcpPort, relay, configHost, url string, identities []string) string {
 	if goos == "windows" {
 		parts := []string{winQuoteExe(strings.ReplaceAll(exe, `\`, "/")), "_ssh443"}
 		if tcpHost != "" && tcpPort != "" {
@@ -67,6 +129,9 @@ func proxyCommandWithRelayFor(goos, exe, tcpHost, tcpPort, relay, url string, id
 		}
 		if relay != "" {
 			parts = append(parts, "--relay", winQuote(relay))
+		}
+		if configHost != "" {
+			parts = append(parts, "--ssh-host", winQuote(configHost))
 		}
 		for _, id := range identities {
 			parts = append(parts, "-i", winQuote(strings.ReplaceAll(id, `\`, "/")))
@@ -80,6 +145,9 @@ func proxyCommandWithRelayFor(goos, exe, tcpHost, tcpPort, relay, url string, id
 	}
 	if relay != "" {
 		parts = append(parts, "--relay", shellQuote(relay))
+	}
+	if configHost != "" {
+		parts = append(parts, "--ssh-host", shellQuote(configHost))
 	}
 	for _, id := range identities {
 		parts = append(parts, "-i", shellQuote(id))

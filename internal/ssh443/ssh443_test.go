@@ -185,13 +185,19 @@ func TestProxyCommandForOS(t *testing.T) {
 
 func TestAutoProxyCommandForOS(t *testing.T) {
 	t.Parallel()
-	unixGot := autoProxyCommandFor("linux", "/opt/my dir/tunn", "tunn.sh", "wss://tunn.sh:443", []string{"/home/u/my key/id_ed25519"})
+	unixGot := autoProxyCommandFor("linux", "/opt/my dir/tunn", "tunn.sh", "", "wss://tunn.sh:443", []string{"/home/u/my key/id_ed25519"})
 	unixWant := `'/opt/my dir/tunn' _ssh443 --tcp-host %h --tcp-port %p --relay tunn.sh -i '/home/u/my key/id_ed25519' wss://tunn.sh:443`
 	if unixGot != unixWant {
 		t.Errorf("linux autoProxyCommandFor =\n%s\nwant\n%s", unixGot, unixWant)
 	}
 
-	winGot := autoProxyCommandFor("windows", `C:\Users\dev user\.cache\tunn.sh\tunn.exe`, "tunn.sh", "wss://tunn.sh:443", []string{`C:\Users\dev user\.ssh\id_ed25519`})
+	unixHostGot := autoProxyCommandFor("linux", "/opt/my dir/tunn", "tunn.sh", "gpu.tunn", "wss://tunn.sh:443", []string{"/home/u/host_ed25519"})
+	unixHostWant := `'/opt/my dir/tunn' _ssh443 --tcp-host %h --tcp-port %p --relay tunn.sh --ssh-host gpu.tunn -i /home/u/host_ed25519 wss://tunn.sh:443`
+	if unixHostGot != unixHostWant {
+		t.Errorf("linux autoProxyCommandFor(configHost) =\n%s\nwant\n%s", unixHostGot, unixHostWant)
+	}
+
+	winGot := autoProxyCommandFor("windows", `C:\Users\dev user\.cache\tunn.sh\tunn.exe`, "tunn.sh", "", "wss://tunn.sh:443", []string{`C:\Users\dev user\.ssh\id_ed25519`})
 	winWant := `"C:/Users/dev user/.cache/tunn.sh/tunn.exe" _ssh443 --tcp-host "%h" --tcp-port "%p" --relay tunn.sh -i "C:/Users/dev user/.ssh/id_ed25519" wss://tunn.sh:443`
 	if winGot != winWant {
 		t.Errorf("windows autoProxyCommandFor =\n%s\nwant\n%s", winGot, winWant)
@@ -200,15 +206,25 @@ func TestAutoProxyCommandForOS(t *testing.T) {
 		t.Errorf("windows autoProxyCommandFor must not use single quotes: %s", winGot)
 	}
 
-	relayUnix := proxyCommandWithRelayFor("linux", "/opt/my dir/tunn", "", "", "tunn.sh", "wss://tunn.sh:443", nil)
+	relayUnix := proxyCommandWithRelayFor("linux", "/opt/my dir/tunn", "", "", "tunn.sh", "", "wss://tunn.sh:443", nil)
 	relayUnixWant := `'/opt/my dir/tunn' _ssh443 --relay tunn.sh wss://tunn.sh:443`
 	if relayUnix != relayUnixWant {
 		t.Errorf("linux proxyCommandWithRelayFor =\n%s\nwant\n%s", relayUnix, relayUnixWant)
 	}
-	relayWin := proxyCommandWithRelayFor("windows", `C:\Users\dev user\.cache\tunn.sh\tunn.exe`, "", "", "tunn.sh", "wss://tunn.sh:443", nil)
+	relayHostUnix := proxyCommandWithRelayFor("linux", "/opt/my dir/tunn", "", "", "tunn.sh", "probe.tunn", "wss://tunn.sh:443", nil)
+	relayHostUnixWant := `'/opt/my dir/tunn' _ssh443 --relay tunn.sh --ssh-host probe.tunn wss://tunn.sh:443`
+	if relayHostUnix != relayHostUnixWant {
+		t.Errorf("linux proxyCommandWithRelayFor(configHost) =\n%s\nwant\n%s", relayHostUnix, relayHostUnixWant)
+	}
+	relayWin := proxyCommandWithRelayFor("windows", `C:\Users\dev user\.cache\tunn.sh\tunn.exe`, "", "", "tunn.sh", "", "wss://tunn.sh:443", nil)
 	relayWinWant := `"C:/Users/dev user/.cache/tunn.sh/tunn.exe" _ssh443 --relay tunn.sh wss://tunn.sh:443`
 	if relayWin != relayWinWant {
 		t.Errorf("windows proxyCommandWithRelayFor =\n%s\nwant\n%s", relayWin, relayWinWant)
+	}
+	relayHostWin := proxyCommandWithRelayFor("windows", `C:\Users\dev user\.cache\tunn.sh\tunn.exe`, "", "", "tunn.sh", "probe.tunn", "wss://tunn.sh:443", nil)
+	relayHostWinWant := `"C:/Users/dev user/.cache/tunn.sh/tunn.exe" _ssh443 --relay tunn.sh --ssh-host probe.tunn wss://tunn.sh:443`
+	if relayHostWin != relayHostWinWant {
+		t.Errorf("windows proxyCommandWithRelayFor(configHost) =\n%s\nwant\n%s", relayHostWin, relayHostWinWant)
 	}
 }
 

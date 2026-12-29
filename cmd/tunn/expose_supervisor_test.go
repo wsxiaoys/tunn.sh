@@ -812,3 +812,58 @@ func TestExposeSupervisorExponentialBackoffAndReset(t *testing.T) {
 		}
 	})
 }
+
+func TestExposeUsesHostTunnIdentityAndSSH443ConfigHost(t *testing.T) {
+	var gotSpec exposeRunSpec
+	started := make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sup := newExposeSupervisor(ctx, exposeSupervisorConfig{
+		Relay: func() string { return "tunn.sh" },
+		SSH:   func() []string { return []string{"ssh"} },
+		ResolveSSH: func(_ context.Context, _ []string) []string {
+			return []string{"ssh", "-i", "/data/host_ed25519", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none"}
+		},
+		SSH443Policy: func(string) string { return "always" },
+		SSH443URL:    func(string) (string, bool) { return "wss://tunn.sh:443", true },
+		Executable:   func() (string, error) { return "/usr/local/bin/tunn", nil },
+		Netmon: func(ctx context.Context) (<-chan netmon.Change, func()) {
+			ch := make(chan netmon.Change)
+			return ch, func() {}
+		},
+		Start: func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
+			gotSpec = spec
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			p := newFakeExposeProc()
+			go func() {
+				<-ctx.Done()
+				p.finish(ctx.Err())
+			}()
+			return p, nil
+		},
+	})
+	defer sup.Remove("web")
+
+	sup.Upsert(prefs.ExposeRule{Name: "web", Target: "127.0.0.1:3000"})
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expose worker did not start")
+	}
+
+	joined := strings.Join(gotSpec.Args, " ")
+	for _, want := range []string{
+		"-i /data/host_ed25519",
+		"-o IdentitiesOnly=yes",
+		"-o IdentityAgent=none",
+		"--ssh-host probe.tunn",
+		"expose@tunn.sh",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expose argv = %q, missing %q", joined, want)
+		}
+	}
+}

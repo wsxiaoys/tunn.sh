@@ -117,10 +117,18 @@ func deriveHostKeyMaterial(ikm []byte, execSigner ed25519.PrivateKey) (hostKeyMa
 }
 
 func (s *Server) mintTicket(roomID string, expectedRev uint64, upstream string, ttl time.Duration) (string, error) {
-	return s.mintTicketAt(roomID, expectedRev, upstream, time.Now(), ttl)
+	return s.mintTicketAtWithRestricted(roomID, expectedRev, upstream, nil, time.Now(), ttl)
+}
+
+func (s *Server) mintTicketWithRestricted(roomID string, expectedRev uint64, upstream string, restricted bool, ttl time.Duration) (string, error) {
+	return s.mintTicketAtWithRestricted(roomID, expectedRev, upstream, &restricted, time.Now(), ttl)
 }
 
 func (s *Server) mintTicketAt(roomID string, expectedRev uint64, upstream string, now time.Time, ttl time.Duration) (string, error) {
+	return s.mintTicketAtWithRestricted(roomID, expectedRev, upstream, nil, now, ttl)
+}
+
+func (s *Server) mintTicketAtWithRestricted(roomID string, expectedRev uint64, upstream string, restricted *bool, now time.Time, ttl time.Duration) (string, error) {
 	if len(s.ticketKey) == 0 {
 		return "", errors.New("ticket signing key not initialized")
 	}
@@ -135,6 +143,7 @@ func (s *Server) mintTicketAt(roomID string, expectedRev uint64, upstream string
 		Exp:         now.Add(ttl).Unix(),
 		ExpectedRev: expectedRev,
 		Upstream:    upstream,
+		Restricted:  restricted,
 	}
 	rawJSON, err := json.Marshal(claims)
 	if err != nil {

@@ -663,8 +663,8 @@ func TestConnectEnrollTicketDeviceSelfEnroll(t *testing.T) {
 	t.Setenv("SSH_AUTH_SOCK", "")
 
 	// Place a passphrase-protected default key in ~/.ssh/id_ed25519 to verify
-	// Device self-enroll (isolated host_ed25519) does not trip CheckIdentity and
-	// does not write IdentityFile into tunn.conf.
+	// Device self-enroll (isolated host_ed25519) does not trip CheckIdentity,
+	// keeps Host tunn.sh free of IdentityFile, and pins Host *.tunn to host_ed25519.
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -736,16 +736,25 @@ func TestConnectEnrollTicketDeviceSelfEnroll(t *testing.T) {
 		t.Fatalf("prefs.json must not persist retired host-key/role flags:\n%s", string(rawPrefs))
 	}
 
-	// tunn.conf must have routing directives ONLY and NO IdentityFile.
+	// tunn.conf must omit IdentityFile on Host tunn.sh and pin isolated host_ed25519 on Host *.tunn.
 	incBytes, err := os.ReadFile(sshconfig.IncludePath(cfgPath))
 	if err != nil {
 		t.Fatalf("read tunn.conf: %v", err)
 	}
-	if strings.Contains(string(incBytes), "IdentityFile") {
-		t.Fatalf("Device self-enroll tunn.conf must omit IdentityFile:\n%s", string(incBytes))
+	incStr := string(incBytes)
+	idx := strings.Index(incStr, "Host *.tunn\n")
+	if idx < 0 {
+		t.Fatalf("Device self-enroll tunn.conf missing Host *.tunn:\n%s", incStr)
 	}
-	if !strings.Contains(string(incBytes), "ProxyCommand ") || !strings.Contains(string(incBytes), "ServerAliveInterval 0") {
-		t.Fatalf("Device self-enroll tunn.conf missing routing directives:\n%s", string(incBytes))
+	if strings.Contains(incStr[:idx], "IdentityFile") {
+		t.Fatalf("Device self-enroll Host tunn.sh must omit IdentityFile:\n%s", incStr[:idx])
+	}
+	wantTarget := "  IdentityFile " + strings.ReplaceAll(node.HostKeyPath(dataDir), `\`, "/") + "\n  IdentitiesOnly yes\n  IdentityAgent none\n"
+	if !strings.Contains(incStr[idx:], wantTarget) {
+		t.Fatalf("Device self-enroll Host *.tunn missing isolated host_ed25519:\n%s", incStr[idx:])
+	}
+	if !strings.Contains(incStr, "ProxyCommand ") || !strings.Contains(incStr, "ServerAliveInterval 0") {
+		t.Fatalf("Device self-enroll tunn.conf missing routing directives:\n%s", incStr)
 	}
 }
 
@@ -805,14 +814,22 @@ func TestConnectEnrollCodeHeadlessAndRestricted(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read tunn.conf: %v", err)
 			}
+			incStr := string(incBytes)
+			idx := strings.Index(incStr, "Host *.tunn\n")
+			if idx < 0 {
+				t.Fatalf("tunn.conf missing Host *.tunn:\n%s", incStr)
+			}
+			wantID := "  IdentityFile " + strings.ReplaceAll(node.HostKeyPath(dataDir), `\`, "/") + "\n  IdentitiesOnly yes\n  IdentityAgent none\n"
+			if !strings.Contains(incStr[idx:], wantID) {
+				t.Fatalf("Host *.tunn missing isolated host_ed25519:\n%s", incStr[idx:])
+			}
 			if tc.restricted {
-				if strings.Contains(string(incBytes), "IdentityFile") {
-					t.Fatalf("restricted tunn.conf must omit IdentityFile:\n%s", string(incBytes))
+				if strings.Contains(incStr[:idx], "IdentityFile") {
+					t.Fatalf("restricted Host tunn.sh must omit IdentityFile:\n%s", incStr[:idx])
 				}
 			} else {
-				wantID := "IdentityFile " + node.HostKeyPath(dataDir)
-				if !strings.Contains(string(incBytes), wantID) {
-					t.Fatalf("headless tunn.conf missing %q:\n%s", wantID, string(incBytes))
+				if !strings.Contains(incStr[:idx], wantID) {
+					t.Fatalf("headless Host tunn.sh missing isolated host_ed25519:\n%s", incStr[:idx])
 				}
 			}
 		})
@@ -936,8 +953,17 @@ func TestConnectForegroundEnrollAndSupervisorPreservesNoSSHIdentity(t *testing.T
 			if err != nil {
 				t.Fatalf("read tunn.conf: %v", err)
 			}
-			if strings.Contains(string(incBytes), "IdentityFile") {
-				t.Fatalf("%v wrote IdentityFile into tunn.conf:\n%s", fgCase.args, string(incBytes))
+			incStr := string(incBytes)
+			idx := strings.Index(incStr, "Host *.tunn\n")
+			if idx < 0 {
+				t.Fatalf("%v missing Host *.tunn in tunn.conf:\n%s", fgCase.args, incStr)
+			}
+			if strings.Contains(incStr[:idx], "IdentityFile") {
+				t.Fatalf("%v wrote IdentityFile into Host tunn.sh:\n%s", fgCase.args, incStr[:idx])
+			}
+			wantTarget := "  IdentityFile " + strings.ReplaceAll(node.HostKeyPath(dataDir), `\`, "/") + "\n  IdentitiesOnly yes\n  IdentityAgent none\n"
+			if !strings.Contains(incStr[idx:], wantTarget) {
+				t.Fatalf("%v missing isolated host_ed25519 on Host *.tunn:\n%s", fgCase.args, incStr[idx:])
 			}
 		})
 	}
@@ -978,6 +1004,9 @@ func TestConnectForegroundEnrollAndSupervisorPreservesNoSSHIdentity(t *testing.T
 	// 2. When unified daemon restarts a node (with no cached
 	// NoSSHIdentity/HasLocalDevice in prefs.json), startNodeLocked preserves
 	// an existing routing-only tunn.conf untouched until TypeWelcome arrives.
+	if _, err := sshconfig.Install(cfgPath, "tunn.sh", "", "", true, ""); err != nil {
+		t.Fatal(err)
+	}
 	saved := prefs.Default()
 	saved.SSHConfig = true
 	saved.Node.Enabled = true
@@ -1024,8 +1053,9 @@ func TestConnectForegroundEnrollAndSupervisorPreservesNoSSHIdentity(t *testing.T
 	}
 
 	// 4. When unified daemon starts and tunn.conf does not exist yet,
-	// startNodeLocked installs a fail-safe routing-only tunn.conf
-	// (no IdentityFile on either stanza) until TypeWelcome syncs the live role.
+	// startNodeLocked installs a fail-safe tunn.conf with Host tunn.sh free of
+	// IdentityFile and Host *.tunn pinned to isolated host_ed25519 until
+	// TypeWelcome syncs the live role.
 	if err := os.Remove(sshconfig.IncludePath(cfgPath)); err != nil {
 		t.Fatal(err)
 	}
@@ -1037,8 +1067,15 @@ func TestConnectForegroundEnrollAndSupervisorPreservesNoSSHIdentity(t *testing.T
 	if err != nil {
 		t.Fatalf("read fail-safe tunn.conf: %v", err)
 	}
-	if strings.Contains(string(incBytes), "IdentityFile") {
-		t.Fatalf("fail-safe startup tunn.conf must omit IdentityFile:\n%s", string(incBytes))
+	if j := strings.Index(string(incBytes), "Host *.tunn\n"); j < 0 {
+		t.Fatalf("fail-safe startup tunn.conf missing Host *.tunn:\n%s", string(incBytes))
+	} else {
+		if strings.Contains(string(incBytes)[:j], "IdentityFile") {
+			t.Fatalf("fail-safe startup Host tunn.sh must omit IdentityFile:\n%s", string(incBytes)[:j])
+		}
+		if !strings.Contains(string(incBytes)[j:], wantTarget) {
+			t.Fatalf("fail-safe startup Host *.tunn missing isolated host_ed25519:\n%s", string(incBytes)[j:])
+		}
 	}
 	if !strings.Contains(string(incBytes), "ProxyCommand ") || !strings.Contains(string(incBytes), "ServerAliveInterval 0") {
 		t.Fatalf("fail-safe startup tunn.conf missing routing directives:\n%s", string(incBytes))

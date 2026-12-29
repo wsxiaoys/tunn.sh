@@ -20,7 +20,6 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 
-	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/ssh443/sshresolve"
 )
 
@@ -198,7 +197,6 @@ func TestDesktopExitSignerSourceAgentFirstAndCleanup(t *testing.T) {
 
 	var dialedAddr string
 	src := newDesktopExitSignerSourceWithDeps("tunn.sh", exitSignerDeps{
-		StateDir: t.TempDir(),
 		UserHome: func() (string, error) { return home, nil },
 		Getenv: func(k string) string {
 			if k == "MY_AGENT_SOCK" {
@@ -206,9 +204,9 @@ func TestDesktopExitSignerSourceAgentFirstAndCleanup(t *testing.T) {
 			}
 			return ""
 		},
-		RunSSHG: func(ctx context.Context, relay string) ([]byte, error) {
-			if relay != "tunn.sh" {
-				t.Errorf("relay = %q, want tunn.sh", relay)
+		RunSSHG: func(ctx context.Context, host string) ([]byte, error) {
+			if host != sshresolve.DefaultTargetProbeHost {
+				t.Errorf("host = %q, want %q", host, sshresolve.DefaultTargetProbeHost)
 			}
 			return []byte("IdentityAgent ${MY_AGENT_SOCK}\n" +
 				"identityfile ~/.ssh/id_encrypted\n" +
@@ -255,7 +253,6 @@ func TestDesktopExitSignerSourceIdentityAgentNone(t *testing.T) {
 
 	agentDialed := false
 	src := newDesktopExitSignerSourceWithDeps("tunn.sh", exitSignerDeps{
-		StateDir: t.TempDir(),
 		UserHome: func() (string, error) { return home, nil },
 		Getenv: func(k string) string {
 			if k == "SSH_AUTH_SOCK" {
@@ -295,7 +292,6 @@ func TestDesktopExitSignerSourceSSHAuthSockAndTildeExpansion(t *testing.T) {
 
 		var dialed string
 		signers, cleanup, err := newDesktopExitSignerSourceWithDeps("tunn.sh", exitSignerDeps{
-			StateDir: t.TempDir(),
 			UserHome: func() (string, error) { return home, nil },
 			Getenv: func(k string) string {
 				if k == "SSH_AUTH_SOCK" {
@@ -326,7 +322,6 @@ func TestDesktopExitSignerSourceSSHAuthSockAndTildeExpansion(t *testing.T) {
 
 		var dialed string
 		signers, cleanup, err := newDesktopExitSignerSourceWithDeps("tunn.sh", exitSignerDeps{
-			StateDir: t.TempDir(),
 			UserHome: func() (string, error) { return home, nil },
 			Getenv:   func(string) string { return "" },
 			RunSSHG: func(ctx context.Context, relay string) ([]byte, error) {
@@ -358,7 +353,6 @@ func TestDesktopExitSignerSourceEmptyAgentClosesImmediately(t *testing.T) {
 	defer stopAgent()
 
 	signers, cleanup, err := newDesktopExitSignerSourceWithDeps("tunn.sh", exitSignerDeps{
-		StateDir: t.TempDir(),
 		UserHome: func() (string, error) { return home, nil },
 		Getenv: func(k string) string {
 			if k == "SSH_AUTH_SOCK" {
@@ -392,7 +386,6 @@ func TestDesktopExitSignerSourceNoSignersError(t *testing.T) {
 	writeTestOpenSSHKey(t, filepath.Join(home, ".ssh", "id_ed25519"), encPriv, []byte("locked"))
 
 	signers, cleanup, err := newDesktopExitSignerSourceWithDeps("tunn.sh", exitSignerDeps{
-		StateDir: t.TempDir(),
 		UserHome: func() (string, error) { return home, nil },
 		Getenv:   func(string) string { return "" },
 		RunSSHG: func(ctx context.Context, relay string) ([]byte, error) {
@@ -410,9 +403,8 @@ func TestDesktopExitSignerSourceNoSignersError(t *testing.T) {
 	}
 }
 
-func TestDesktopExitSignerSourceIdentitiesOnlyAndCachedFPAndSKOrder(t *testing.T) {
+func TestDesktopExitSignerSourceIdentitiesOnlyAndSKOrder(t *testing.T) {
 	home := t.TempDir()
-	stateDir := t.TempDir()
 
 	softPriv, softPub := generateTestEd25519Key(t)
 	softSigner, err := ssh.NewSignerFromKey(softPriv)
@@ -428,7 +420,6 @@ func TestDesktopExitSignerSourceIdentitiesOnlyAndCachedFPAndSKOrder(t *testing.T
 		defer stopAgent()
 
 		signers, cleanup, err := newDesktopExitSignerSourceWithDeps("tunn.sh", exitSignerDeps{
-			StateDir: stateDir,
 			UserHome: func() (string, error) { return home, nil },
 			Getenv:   func(string) string { return "" },
 			RunSSHG: func(ctx context.Context, relay string) ([]byte, error) {
@@ -453,35 +444,7 @@ func TestDesktopExitSignerSourceIdentitiesOnlyAndCachedFPAndSKOrder(t *testing.T
 		}
 	}
 
-	// 2. Cached caller fingerprint hoists skSigner to index 0.
-	if err := ssh443.SaveCachedCallerFP(stateDir, "tunn.sh", ssh.FingerprintSHA256(skSigner.PublicKey())); err != nil {
-		t.Fatalf("SaveCachedCallerFP: %v", err)
-	}
-	{
-		fakeConn, stopAgent := newFakeSignerAgentPipe(t, softSigner, skSigner)
-		defer stopAgent()
-
-		signers, cleanup, err := newDesktopExitSignerSourceWithDeps("tunn.sh", exitSignerDeps{
-			StateDir: stateDir,
-			UserHome: func() (string, error) { return home, nil },
-			Getenv:   func(string) string { return "" },
-			RunSSHG: func(ctx context.Context, relay string) ([]byte, error) {
-				return []byte("identityagent /tmp/agent.sock\n"), nil
-			},
-			DialAgent: func(ctx context.Context, addr string) (io.ReadWriteCloser, error) {
-				return fakeConn, nil
-			},
-		})(context.Background())
-		if err != nil {
-			t.Fatalf("SignerSource(cached): %v", err)
-		}
-		defer cleanup()
-		if len(signers) != 2 || !bytes.Equal(signers[0].PublicKey().Marshal(), skSigner.PublicKey().Marshal()) {
-			t.Fatalf("expected cached skSigner at index 0, got len=%d type0=%s", len(signers), signers[0].PublicKey().Type())
-		}
-	}
-
-	// 3. IdentitiesOnly yes excludes unrelated agent keys and matches SK .pub.
+	// 2. IdentitiesOnly yes excludes unrelated agent keys and matches SK .pub.
 	skStub := filepath.Join(home, ".ssh", "id_ed25519_sk")
 	if err := os.MkdirAll(filepath.Dir(skStub), 0o700); err != nil {
 		t.Fatal(err)
@@ -497,7 +460,6 @@ func TestDesktopExitSignerSourceIdentitiesOnlyAndCachedFPAndSKOrder(t *testing.T
 		defer stopAgent()
 
 		signers, cleanup, err := newDesktopExitSignerSourceWithDeps("tunn.sh", exitSignerDeps{
-			StateDir: t.TempDir(),
 			UserHome: func() (string, error) { return home, nil },
 			Getenv:   func(string) string { return "" },
 			RunSSHG: func(ctx context.Context, relay string) ([]byte, error) {
@@ -562,5 +524,49 @@ func TestBuildSSHGArgsMultiTokenAndRelayPort(t *testing.T) {
 				t.Fatalf("BuildSSHGArgs(%q, %q) = (%q, %v), want (%q, %v)", tc.tunnSSH, tc.relay, gotBin, gotArgs, tc.wantBin, tc.wantArgs)
 			}
 		})
+	}
+}
+
+func TestDesktopExitSignerSourceUsesHostTunnNotRelay(t *testing.T) {
+	home := t.TempDir()
+	hostPriv, hostPub := generateTestEd25519Key(t)
+	hostKeyPath := filepath.Join(home, "host_ed25519")
+	writeTestOpenSSHKey(t, hostKeyPath, hostPriv, nil)
+
+	touchPriv, _ := generateTestEd25519Key(t)
+	fakeConn, stopAgent := newFakeAgentPipe(t, touchPriv)
+	defer stopAgent()
+
+	var queriedHost string
+	agentDialed := false
+	src := newDesktopExitSignerSourceWithDeps("tunn.sh", exitSignerDeps{
+		UserHome: func() (string, error) { return home, nil },
+		Getenv:   func(string) string { return "/tmp/touchid.sock" },
+		RunSSHG: func(_ context.Context, host string) ([]byte, error) {
+			queriedHost = host
+			if host == "tunn.sh" {
+				return []byte("identityagent /tmp/touchid.sock\n"), nil
+			}
+			return []byte("identityfile " + hostKeyPath + "\nidentitiesonly yes\nidentityagent none\n"), nil
+		},
+		DialAgent: func(context.Context, string) (io.ReadWriteCloser, error) {
+			agentDialed = true
+			return fakeConn, nil
+		},
+	})
+	signers, cleanup, err := src(context.Background())
+	if err != nil {
+		t.Fatalf("SignerSource: %v", err)
+	}
+	defer cleanup()
+
+	if queriedHost != sshresolve.DefaultTargetProbeHost {
+		t.Fatalf("queriedHost = %q, want %q", queriedHost, sshresolve.DefaultTargetProbeHost)
+	}
+	if agentDialed {
+		t.Fatal("unexpectedly dialed Touch ID agent despite Host *.tunn IdentityAgent none")
+	}
+	if len(signers) != 1 || !bytes.Equal(signers[0].PublicKey().Marshal(), hostPub.Marshal()) {
+		t.Fatalf("signers len=%d, want only host_ed25519", len(signers))
 	}
 }

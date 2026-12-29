@@ -790,3 +790,30 @@ func TestSpliceStdioNonResumeNoCloseWriteClosesOnStdinEOF(t *testing.T) {
 		t.Fatal("expected conn.Close() to be called on stdin EOF")
 	}
 }
+
+func TestDialDeniedHostKeyHint(t *testing.T) {
+	dataDir := t.TempDir()
+	hostKey := filepath.Join(dataDir, "host_ed25519")
+	hostSSH := []string{"ssh", "-i", hostKey, "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none"}
+	otherSSH := []string{"ssh", "-i", filepath.Join(dataDir, "other_key")}
+
+	deniedCodeErr := link.NewSignalError(link.ErrCodeDenied, "tunn.sh: node is restricted")
+	deniedTextErr := errors.New("tunn.sh: " + link.ErrDenied)
+	offlineErr := link.NewSignalError(link.ErrCodeOffline, "tunn.sh: offline")
+
+	if got := dialDeniedHostKeyHint(deniedCodeErr, hostSSH, dataDir); !strings.Contains(got, "host_ed25519") || !strings.Contains(got, "Restricted") {
+		t.Fatalf("hint(deniedCode, hostSSH) = %q, want Restricted host_ed25519 hint", got)
+	}
+	if got := dialDeniedHostKeyHint(deniedTextErr, hostSSH, dataDir); got == "" {
+		t.Fatal("hint(deniedText, hostSSH) = empty, want hint")
+	}
+	if got := dialDeniedHostKeyHint(offlineErr, hostSSH, dataDir); got != "" {
+		t.Fatalf("hint(offline, hostSSH) = %q, want empty", got)
+	}
+	if got := dialDeniedHostKeyHint(deniedCodeErr, otherSSH, dataDir); got != "" {
+		t.Fatalf("hint(denied, otherSSH) = %q, want empty", got)
+	}
+	if got := dialDeniedHostKeyHint(nil, hostSSH, dataDir); got != "" {
+		t.Fatalf("hint(nil, hostSSH) = %q, want empty", got)
+	}
+}

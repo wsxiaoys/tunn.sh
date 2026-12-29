@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1157,5 +1159,52 @@ func TestUpExitClientConfigWiresThreeModeExitDial(t *testing.T) {
 	_, _ = customCfg.Dial(context.Background(), exit.ExitNode{Name: "exit-a"})
 	if !customCalled {
 		t.Fatal("customDial was not invoked")
+	}
+}
+
+func TestRunRoomInfoJSONUsesHostTunnIdentity(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script fake ssh")
+	}
+	dir := t.TempDir()
+	argLog := filepath.Join(dir, "argv.log")
+	fakeSSH := filepath.Join(dir, "fake-ssh.sh")
+	script := "#!/bin/sh\n" +
+		"printf '%s\n' \"$*\" >> " + argLog + "\n" +
+		"for a in \"$@\"; do\n" +
+		"  if [ \"$a\" = \"-G\" ]; then\n" +
+		"    printf 'identityfile /data/host_ed25519\\nidentitiesonly yes\\nidentityagent none\\n'\n" +
+		"    exit 0\n" +
+		"  fi\n" +
+		"done\n" +
+		"printf '{\"self\":\"workstation\",\"nodes\":[{\"name\":\"gpu\",\"status\":\"online\",\"relay\":true}]}\n'\n"
+	if err := os.WriteFile(fakeSSH, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TUNN_SSH", fakeSSH)
+
+	out, err := runRoomInfoJSONFor(context.Background(), "linux", "tunn.sh")
+	if err != nil {
+		t.Fatalf("runRoomInfoJSONFor: %v", err)
+	}
+	info, err := parseRoomInfo(out)
+	if err != nil || len(info.Nodes) != 1 || info.Nodes[0].Name != "gpu" {
+		t.Fatalf("parseRoomInfo = (%+v, %v)", info, err)
+	}
+	rawLog, err := os.ReadFile(argLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawLog)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 ssh invocations (-G probe.tunn + info --json), got %d:\n%s", len(lines), string(rawLog))
+	}
+	if !strings.Contains(lines[0], "-G probe.tunn") {
+		t.Errorf("first invocation = %q, want -G probe.tunn", lines[0])
+	}
+	for _, want := range []string{"-i /data/host_ed25519", "-o IdentitiesOnly=yes", "-o IdentityAgent=none", "tunn.sh info --json"} {
+		if !strings.Contains(lines[1], want) {
+			t.Errorf("info --json invocation = %q, missing %q", lines[1], want)
+		}
 	}
 }

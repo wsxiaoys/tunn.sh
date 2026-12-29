@@ -17,6 +17,7 @@ import (
 	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/ssh443"
+	"tunn.sh/internal/ssh443/sshresolve"
 	"tunn.sh/internal/sshconfig"
 )
 
@@ -28,14 +29,20 @@ func runSync(args []string, stderr io.Writer) int {
 	relay := fs.String("relay", "tunn.sh", "tunn.sh relay address (host or host:port)")
 	cache := fs.String("cache", env.CacheDir(), "cache directory")
 	state := fs.String("state", env.StateDir(), "state directory")
+	var sshArgs repeatedFlag
+	fs.Var(&sshArgs, "ssh-arg", "SSH argv token (repeatable; overrides TUNN_SSH)")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
+	}
+	sshCmd := []string(sshArgs)
+	if len(sshCmd) == 0 {
+		sshCmd = sshresolve.ResolveTargetSSH(context.Background(), strings.Fields(os.Getenv("TUNN_SSH")), "")
 	}
 	if err := clientsync.Run(context.Background(), clientsync.Config{
 		Relay:    *relay,
 		CacheDir: *cache,
 		StateDir: *state,
-		SSH:      strings.Fields(os.Getenv("TUNN_SSH")),
+		SSH:      sshCmd,
 		Log:      os.Stderr,
 	}); err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: _sync:", err)
@@ -76,6 +83,7 @@ func runSSH443Bridge(args []string, stderr io.Writer) int {
 	tcpHost := fs.String("tcp-host", "", "direct TCP host to race against :443 (Happy Eyeballs)")
 	tcpPort := fs.String("tcp-port", "", "direct TCP port to race against :443 (Happy Eyeballs)")
 	relay := fs.String("relay", "", "relay host[:port] for lazy SSH identity lookup on :443")
+	sshHost := fs.String("ssh-host", "", "SSH config host for identity resolution (defaults to --relay)")
 	var ids repeatedFlag
 	fs.Var(&ids, "i", "SSH identity file (repeatable; default: ssh-agent or ~/.ssh/id_ed25519)")
 	if code := parseFlags(fs, args); code >= 0 {
@@ -98,6 +106,7 @@ func runSSH443Bridge(args []string, stderr io.Writer) int {
 		if *relay != "" {
 			err = cli.ProxySSH443Auto(ctx, cli.SSH443AutoConfig{
 				Relay:      *relay,
+				ConfigHost: *sshHost,
 				Target:     *tcpHost,
 				Port:       port,
 				WSURL:      rest[0],
@@ -109,6 +118,7 @@ func runSSH443Bridge(args []string, stderr io.Writer) int {
 			})
 		} else {
 			err = ssh443.ProxyAutoWithOptions(ctx, net.JoinHostPort(*tcpHost, port), rest[0], ssh443.DialOptions{
+				ConfigHost: *sshHost,
 				Identities: ids,
 				TouchHint:  touchHint,
 			}, os.Stdin, os.Stdout)
@@ -116,6 +126,7 @@ func runSSH443Bridge(args []string, stderr io.Writer) int {
 	} else {
 		err = ssh443.ProxyWithOptions(ctx, rest[0], ssh443.DialOptions{
 			Relay:      *relay,
+			ConfigHost: *sshHost,
 			Identities: ids,
 			SSH:        strings.Fields(os.Getenv("TUNN_SSH")),
 			TouchHint:  touchHint,
@@ -139,6 +150,8 @@ func runSignal(args []string, stderr io.Writer) int {
 	sock := fs.String("sock", "", "Unix socket path (default: the relay's runtime socket)")
 	idle := fs.Duration("idle", 0, "idle timeout before the proxy exits (default 4h; TUNN_SIGNAL_IDLE overrides)")
 	warm := fs.Bool("warm", false, "only ensure the detached proxy is running, then return")
+	var sshArgs repeatedFlag
+	fs.Var(&sshArgs, "ssh-arg", "SSH argv token (repeatable; overrides TUNN_SSH)")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
 	}
@@ -158,11 +171,15 @@ func runSignal(args []string, stderr io.Writer) int {
 	if idleDur == 0 {
 		idleDur = signalIdleDefault()
 	}
+	sshCmd := []string(sshArgs)
+	if len(sshCmd) == 0 {
+		sshCmd = sshresolve.ResolveTargetSSH(ctx, strings.Fields(os.Getenv("TUNN_SSH")), "")
+	}
 	if err := cli.RunSignalProxy(ctx, cli.SignalProxyConfig{
 		Relay: *relay,
 		Sock:  *sock,
 		Idle:  idleDur,
-		SSH:   strings.Fields(os.Getenv("TUNN_SSH")),
+		SSH:   sshCmd,
 	}); err != nil {
 		// An idle exit, a network-change teardown, a retire/denied self-heal,
 		// and a signal-driven shutdown are all clean, not errors.

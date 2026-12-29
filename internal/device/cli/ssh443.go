@@ -40,6 +40,7 @@ type RelayHostConfig struct {
 // SSH443AutoConfig configures ProxySSH443Auto (`tunn _ssh443 --tcp-host ... --relay ...`).
 type SSH443AutoConfig struct {
 	Relay      string
+	ConfigHost string
 	Target     string
 	Port       string
 	WSURL      string
@@ -65,9 +66,13 @@ type SSH443AutoConfig struct {
 //     winning socket directly to OpenSSH.
 //   - "always": returns `tunn _ssh443 --relay <relay> [-i ...] <url>` targeting
 //     :443 directly, passing only explicit -i flags so `_ssh443` resolves
-//     `ssh -G` (IdentityAgent, IdentityFile, IdentitiesOnly, cached caller FP)
+//     `ssh -G` (IdentityAgent, IdentityFile, IdentitiesOnly)
 //     through the unified ResolveCallerSigners pipeline.
-func ssh443Proxy(_ context.Context, relay string, sshCmd []string) (string, bool) {
+func ssh443Proxy(ctx context.Context, relay string, sshCmd []string) (string, bool) {
+	return ssh443ProxyForHost(ctx, relay, "", sshCmd)
+}
+
+func ssh443ProxyForHost(_ context.Context, relay, configHost string, sshCmd []string) (string, bool) {
 	mode := ssh443.SSH443Mode()
 	if mode == "off" {
 		return "", false
@@ -86,9 +91,9 @@ func ssh443Proxy(_ context.Context, relay string, sshCmd []string) (string, bool
 	}
 	ids := ssh443.IdentityFlags(sshCmd)
 	if mode == "auto" {
-		return ssh443.AutoProxyCommand(exe, relay, url, ids), true
+		return ssh443.AutoProxyCommandForHost(exe, relay, configHost, url, ids), true
 	}
-	return ssh443.ProxyCommandWithRelay(exe, relay, url, ids), true
+	return ssh443.ProxyCommandWithRelayForHost(exe, relay, configHost, url, ids), true
 }
 
 // resolveSSHIdentity resolves the ssh IdentityFile for a relay host/port. It
@@ -115,9 +120,14 @@ func ProxySSH443Auto(ctx context.Context, cfg SSH443AutoConfig) error {
 	if targetPort == "" {
 		targetPort = "22"
 	}
-	idHost := relayHost
+	idHost := strings.TrimSpace(cfg.ConfigHost)
+	idPort := ""
 	if idHost == "" {
-		idHost = targetHost
+		idHost = relayHost
+		if idHost == "" {
+			idHost = targetHost
+		}
+		idPort = targetPort
 	}
 	addr := net.JoinHostPort(targetHost, targetPort)
 	dialTCP := func(dctx context.Context) (net.Conn, error) {
@@ -135,8 +145,10 @@ func ProxySSH443Auto(ctx context.Context, cfg SSH443AutoConfig) error {
 			}
 		}
 		var hintIDs []string
-		if id := resolveSSHIdentity(cfg.SSH, idHost, targetPort); id != "" && !slices.Contains(explicitIDs, id) {
-			hintIDs = append(hintIDs, id)
+		if len(explicitIDs) == 0 {
+			if id := resolveSSHIdentity(cfg.SSH, idHost, idPort); id != "" {
+				hintIDs = append(hintIDs, id)
+			}
 		}
 		if cfg.dialWS != nil {
 			ids := append(append([]string(nil), explicitIDs...), hintIDs...)
@@ -144,6 +156,7 @@ func ProxySSH443Auto(ctx context.Context, cfg SSH443AutoConfig) error {
 		}
 		return ssh443.DialWithOptions(dctx, cfg.WSURL, ssh443.DialOptions{
 			Relay:          cfg.Relay,
+			ConfigHost:     cfg.ConfigHost,
 			SSH:            cfg.SSH,
 			Identities:     explicitIDs,
 			HintIdentities: hintIDs,

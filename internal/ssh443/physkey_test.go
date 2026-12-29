@@ -17,11 +17,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
@@ -340,7 +338,6 @@ func TestResolveCallerSignersIdentityAgentFromSSHG(t *testing.T) {
 
 	signers, cleanup, err := ResolveCallerSigners(context.Background(), CallerSignerOptions{
 		Relay:    "tunn.sh",
-		StateDir: t.TempDir(),
 		UserHome: func() (string, error) { return home, nil },
 		Getenv:   func(string) string { return "" },
 		RunSSHG: func(_ context.Context, _ []string, relay string) ([]byte, error) {
@@ -403,7 +400,6 @@ func TestResolveCallerSignersExplicitSKIdentity(t *testing.T) {
 			signers, cleanup, err := ResolveCallerSigners(context.Background(), CallerSignerOptions{
 				Relay:      "tunn.sh",
 				Identities: []string{tc.path},
-				StateDir:   t.TempDir(),
 				UserHome:   func() (string, error) { return home, nil },
 				Getenv:     func(string) string { return "" },
 				RunSSHG: func(_ context.Context, _ []string, _ string) ([]byte, error) {
@@ -425,7 +421,6 @@ func TestResolveCallerSignersExplicitSKIdentity(t *testing.T) {
 			addr, _ := startRelay(t, tc.want)
 			conn, err := DialWithOptions(context.Background(), "ws://"+addr, DialOptions{
 				Identities: []string{tc.path},
-				StateDir:   t.TempDir(),
 				SignerOptions: &CallerSignerOptions{
 					UserHome: func() (string, error) { return home, nil },
 					Getenv:   func(string) string { return "" },
@@ -465,7 +460,6 @@ func TestResolveCallerSignersIdentitiesOnly(t *testing.T) {
 
 	signers, cleanup, err := ResolveCallerSigners(context.Background(), CallerSignerOptions{
 		Relay:    "tunn.sh",
-		StateDir: t.TempDir(),
 		UserHome: func() (string, error) { return home, nil },
 		Getenv:   func(string) string { return "" },
 		RunSSHG: func(_ context.Context, _ []string, _ string) ([]byte, error) {
@@ -494,14 +488,12 @@ func TestResolveCallerSignersIdentitiesOnly(t *testing.T) {
 	}
 }
 
-// TestResolveCallerSignersOrderingAndCache verifies all 4 ordering tiers:
-//  1. Cached caller fingerprint for relay (first, even if sk-*)
-//  2. ssh -G IdentityFile .pub matches (non-sk-* before sk-*)
-//  3. Remaining non-sk-* signers (agent before unencrypted files)
-//  4. Remaining sk-* agent signers last
-func TestResolveCallerSignersOrderingAndCache(t *testing.T) {
+// TestResolveCallerSignersOrdering verifies all 3 ordering tiers:
+//  1. ssh -G IdentityFile .pub matches (non-sk-* before sk-*)
+//  2. Remaining non-sk-* signers (agent before unencrypted files)
+//  3. Remaining sk-* agent signers last
+func TestResolveCallerSignersOrdering(t *testing.T) {
 	home := t.TempDir()
-	stateDir := t.TempDir()
 
 	idNonSK := testSigner(t)
 	idSK := newSyntheticSKEd25519Signer(t, 0x01, 1)
@@ -529,7 +521,6 @@ func TestResolveCallerSignersOrderingAndCache(t *testing.T) {
 
 	opts := CallerSignerOptions{
 		Relay:    "tunn.sh",
-		StateDir: stateDir,
 		UserHome: func() (string, error) { return home, nil },
 		Getenv:   func(string) string { return "" },
 		RunSSHG: func(_ context.Context, _ []string, _ string) ([]byte, error) {
@@ -542,41 +533,18 @@ func TestResolveCallerSignersOrderingAndCache(t *testing.T) {
 		},
 	}
 
-	// Without cache: [idNonSK, idSK, remAgentNonSK, fileSigner, remAgentSK]
 	signers, cleanup, err := ResolveCallerSigners(context.Background(), opts)
 	if err != nil {
-		t.Fatalf("ResolveCallerSigners(uncached): %v", err)
-	}
-	wantUncached := []ssh.Signer{idNonSK, idSK, remAgentNonSK, fileSigner, remAgentSK}
-	if len(signers) != len(wantUncached) {
-		cleanup()
-		t.Fatalf("len(signers) = %d, want %d", len(signers), len(wantUncached))
-	}
-	for i, w := range wantUncached {
-		if !bytes.Equal(signers[i].PublicKey().Marshal(), w.PublicKey().Marshal()) {
-			cleanup()
-			t.Fatalf("uncached signers[%d] mismatch (got %s, want %s)", i, signers[i].PublicKey().Type(), w.PublicKey().Type())
-		}
-	}
-	cleanup()
-
-	// Save remAgentSK as cached caller fingerprint for tunn.sh: it must hoist to index 0!
-	if err := SaveCachedCallerFP(stateDir, "tunn.sh", ssh.FingerprintSHA256(remAgentSK.PublicKey())); err != nil {
-		t.Fatalf("SaveCachedCallerFP: %v", err)
-	}
-	signers, cleanup, err = ResolveCallerSigners(context.Background(), opts)
-	if err != nil {
-		t.Fatalf("ResolveCallerSigners(cached): %v", err)
+		t.Fatalf("ResolveCallerSigners: %v", err)
 	}
 	defer cleanup()
-
-	wantCached := []ssh.Signer{remAgentSK, idNonSK, idSK, remAgentNonSK, fileSigner}
-	if len(signers) != len(wantCached) {
-		t.Fatalf("len(signers) = %d, want %d", len(signers), len(wantCached))
+	want := []ssh.Signer{idNonSK, idSK, remAgentNonSK, fileSigner, remAgentSK}
+	if len(signers) != len(want) {
+		t.Fatalf("len(signers) = %d, want %d", len(signers), len(want))
 	}
-	for i, w := range wantCached {
+	for i, w := range want {
 		if !bytes.Equal(signers[i].PublicKey().Marshal(), w.PublicKey().Marshal()) {
-			t.Fatalf("cached signers[%d] mismatch (got %s, want %s)", i, signers[i].PublicKey().Type(), w.PublicKey().Type())
+			t.Fatalf("signers[%d] mismatch (got %s, want %s)", i, signers[i].PublicKey().Type(), w.PublicKey().Type())
 		}
 	}
 }
@@ -597,7 +565,6 @@ func TestResolveCallerSignersDefaultFallback(t *testing.T) {
 
 	signers, cleanup, err := ResolveCallerSigners(context.Background(), CallerSignerOptions{
 		Relay:    "tunn.sh",
-		StateDir: t.TempDir(),
 		UserHome: func() (string, error) { return home, nil },
 		Getenv: func(k string) string {
 			if k == "SSH_AUTH_SOCK" {
@@ -622,194 +589,6 @@ func TestResolveCallerSignersDefaultFallback(t *testing.T) {
 	for i, w := range want {
 		if !bytes.Equal(signers[i].PublicKey().Marshal(), w.PublicKey().Marshal()) {
 			t.Fatalf("fallback signers[%d] mismatch", i)
-		}
-	}
-}
-
-// TestDialWithOptionsCallerKeyCacheLifecycle verifies that DialWithOptions:
-//  1. Records the winning signer's SHA-256 fingerprint (mode 0600) on success;
-//  2. Tries the cached signer first on subsequent dials (1 attempt instead of 2);
-//  3. Advances the cache when the cached key is rejected and another key succeeds;
-//  4. Clears the cache when the cached key and all other keys are rejected.
-func TestDialWithOptionsCallerKeyCacheLifecycle(t *testing.T) {
-	home := t.TempDir()
-	stateDir := t.TempDir()
-	key1 := testSigner(t)
-	key2 := newSyntheticSKEd25519Signer(t, 0x01, 5)
-	sock := startMockSignerAgent(t, key1, key2)
-
-	// Start a server backed by a mutable store so we can rotate the enrolled key.
-	st, err := store.Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	room, err := st.CreateRoom(store.KeyString(key2.PublicKey()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var attempts atomic.Int32
-	eh := edgehttp.New(edgehttp.Config{
-		Mesh:      mesh.New(st),
-		HandleSSH: func(c net.Conn) { _ = c.Close() },
-	}).Handler()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		attempts.Add(1)
-		eh.ServeHTTP(w, r)
-	}))
-	t.Cleanup(srv.Close)
-	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
-
-	dialOpts := DialOptions{
-		Relay:    "tunn.sh",
-		StateDir: stateDir,
-		SignerOptions: &CallerSignerOptions{
-			UserHome: func() (string, error) { return home, nil },
-			Getenv:   func(string) string { return "" },
-			RunSSHG: func(_ context.Context, _ []string, _ string) ([]byte, error) {
-				return []byte("identityagent " + sock + "\n"), nil
-			},
-		},
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	// 1. First dial: key1 (non-sk) tried first and rejected, key2 (sk) wins (2 attempts).
-	conn, err := DialWithOptions(ctx, wsURL, dialOpts)
-	if err != nil {
-		t.Fatalf("first DialWithOptions: %v", err)
-	}
-	_ = conn.Close()
-	if got := attempts.Load(); got != 2 {
-		t.Fatalf("first dial attempts = %d, want 2", got)
-	}
-	fp2 := ssh.FingerprintSHA256(key2.PublicKey())
-	if got := LoadCachedCallerFP(stateDir, "tunn.sh"); got != fp2 {
-		t.Fatalf("cached FP = %q, want %q", got, fp2)
-	}
-	if runtime.GOOS != "windows" {
-		info, err := os.Stat(filepath.Join(stateDir, callerKeyCacheFile))
-		if err != nil {
-			t.Fatalf("stat cache file: %v", err)
-		}
-		if perm := info.Mode().Perm(); perm != 0o600 {
-			t.Fatalf("cache file perm = %#o, want 0600", perm)
-		}
-	}
-
-	// 2. Second dial: key2 is cached -> succeeds on attempt 1!
-	attempts.Store(0)
-	conn, err = DialWithOptions(ctx, wsURL, dialOpts)
-	if err != nil {
-		t.Fatalf("second DialWithOptions: %v", err)
-	}
-	_ = conn.Close()
-	if got := attempts.Load(); got != 1 {
-		t.Fatalf("second dial attempts = %d, want 1 (cached key first)", got)
-	}
-
-	// 3. Rotate room key: replace key2 with key1 -> key2 fails, key1 wins, cache advances.
-	st2, err := store.Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st2.CreateRoom(store.KeyString(key1.PublicKey())); err != nil {
-		t.Fatal(err)
-	}
-	_ = room
-	eh2 := edgehttp.New(edgehttp.Config{
-		Mesh:      mesh.New(st2),
-		HandleSSH: func(c net.Conn) { _ = c.Close() },
-	}).Handler()
-	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		attempts.Add(1)
-		eh2.ServeHTTP(w, r)
-	}))
-	t.Cleanup(srv2.Close)
-	wsURL2 := "ws" + strings.TrimPrefix(srv2.URL, "http")
-
-	attempts.Store(0)
-	conn, err = DialWithOptions(ctx, wsURL2, dialOpts)
-	if err != nil {
-		t.Fatalf("rotated DialWithOptions: %v", err)
-	}
-	_ = conn.Close()
-	if got := attempts.Load(); got != 2 {
-		t.Fatalf("rotated dial attempts = %d, want 2 (cached key2 rejected, key1 accepted)", got)
-	}
-	fp1 := ssh.FingerprintSHA256(key1.PublicKey())
-	if got := LoadCachedCallerFP(stateDir, "tunn.sh"); got != fp1 {
-		t.Fatalf("advanced cached FP = %q, want %q", got, fp1)
-	}
-
-	// 4. All keys rejected: clears stale cached FP.
-	srvReject := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-	}))
-	t.Cleanup(srvReject.Close)
-	wsURLReject := "ws" + strings.TrimPrefix(srvReject.URL, "http")
-
-	if _, err := DialWithOptions(ctx, wsURLReject, dialOpts); !errors.Is(err, errUnauthorized) {
-		t.Fatalf("reject DialWithOptions err = %v, want errUnauthorized", err)
-	}
-	if got := LoadCachedCallerFP(stateDir, "tunn.sh"); got != "" {
-		t.Fatalf("cached FP after full rejection = %q, want empty", got)
-	}
-
-	// 5. Cached key rejected (401) followed by non-auth transport error (503) on
-	//    next key still clears the stale cached fingerprint immediately.
-	if err := SaveCachedCallerFP(stateDir, "tunn.sh", fp1); err != nil {
-		t.Fatalf("SaveCachedCallerFP: %v", err)
-	}
-	var seq atomic.Int32
-	srvMixed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		if seq.Add(1) == 1 {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		http.Error(w, "unavailable", http.StatusServiceUnavailable)
-	}))
-	t.Cleanup(srvMixed.Close)
-	wsURLMixed := "ws" + strings.TrimPrefix(srvMixed.URL, "http")
-	if _, err := DialWithOptions(ctx, wsURLMixed, dialOpts); err == nil || errors.Is(err, errUnauthorized) {
-		t.Fatalf("mixed DialWithOptions err = %v, want non-auth 503 error", err)
-	}
-	if got := LoadCachedCallerFP(stateDir, "tunn.sh"); got != "" {
-		t.Fatalf("cached FP after cached-401 + next-503 = %q, want empty", got)
-	}
-}
-
-func TestCanonicalRelayKeyAndWSURL(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		in   string
-		want string
-	}{
-		{"", "tunn.sh:22"},
-		{"tunn.sh", "tunn.sh:22"},
-		{"TUNN.SH.", "tunn.sh:22"},
-		{"tunn.sh:22", "tunn.sh:22"},
-		{"relay.example.com:2222", "relay.example.com:2222"},
-		{"[::1]", "[::1]:22"},
-		{"[::1]:2202", "[::1]:2202"},
-	} {
-		if got := CanonicalRelayKey(tc.in); got != tc.want {
-			t.Errorf("CanonicalRelayKey(%q) = %q, want %q", tc.in, got, tc.want)
-		}
-	}
-
-	for _, tc := range []struct {
-		url  string
-		want string
-	}{
-		{"wss://tunn.sh:443", "tunn.sh:22"},
-		{"wss://tunn.sh", "tunn.sh:22"},
-		{"ws://tunn.sh:80", "tunn.sh:22"},
-		{"ws://127.0.0.1:18080", "127.0.0.1:18080"},
-		{"wss://relay.example.com:8443", "relay.example.com:8443"},
-	} {
-		if got := RelayKeyFromWSURL(tc.url); got != tc.want {
-			t.Errorf("RelayKeyFromWSURL(%q) = %q, want %q", tc.url, got, tc.want)
 		}
 	}
 }
@@ -969,7 +748,6 @@ func TestSSH443HardwareKeyE2EAndDecoyAssertions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := context.Background()
-			stateDir := t.TempDir()
 			home := t.TempDir()
 
 			authKey := tc.makeAuthKey(t)
@@ -977,12 +755,11 @@ func TestSSH443HardwareKeyE2EAndDecoyAssertions(t *testing.T) {
 			_, decoyECDSA := newTestECDSASigner(t)
 			decoySK := newSyntheticSKEd25519Signer(t, 0x01, 99)
 
-			// Place decoys FIRST in the agent to ensure ordering + cache do real work.
+			// Place decoys FIRST in the agent.
 			sock, ag := startCountingMockAgent(t, decoySK, decoyECDSA, authKey, rotKey)
 
 			dialOpts := DialOptions{
-				Relay:    "tunn.sh",
-				StateDir: stateDir,
+				Relay: "tunn.sh",
 				SignerOptions: &CallerSignerOptions{
 					UserHome: func() (string, error) { return home, nil },
 					Getenv:   func(string) string { return "" },
@@ -994,26 +771,42 @@ func TestSSH443HardwareKeyE2EAndDecoyAssertions(t *testing.T) {
 
 			wsURL1 := startEdgeHTTPAuthServer(t, authKey.PublicKey())
 
-			// 1. First dial succeeds and caches authKey fingerprint.
+			// 1. Multi-key agent dial succeeds with authKey.
 			conn, err := DialWithOptions(ctx, wsURL1, dialOpts)
 			if err != nil {
 				t.Fatalf("first DialWithOptions: %v", err)
 			}
 			_ = conn.Close()
-			authFP := ssh.FingerprintSHA256(authKey.PublicKey())
-			if got := LoadCachedCallerFP(stateDir, "tunn.sh"); got != authFP {
-				t.Fatalf("cached FP after dial 1 = %q, want %q", got, authFP)
+			if got := ag.SignCount(authKey); got != 1 {
+				t.Fatalf("first dial authKey Sign() = %d, want 1", got)
 			}
 
-			// 2. Subsequent dial hits cached authKey directly: 0 Sign() calls on ALL decoys!
+			// 2. Pinning authKey.pub + IdentitiesOnly yes avoids signing ANY decoys.
+			authPubPath := filepath.Join(home, ".ssh", "auth.pub")
+			if err := os.MkdirAll(filepath.Dir(authPubPath), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(authPubPath, ssh.MarshalAuthorizedKey(authKey.PublicKey()), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			pinnedOpts := DialOptions{
+				Relay: "tunn.sh",
+				SignerOptions: &CallerSignerOptions{
+					UserHome: func() (string, error) { return home, nil },
+					Getenv:   func(string) string { return "" },
+					RunSSHG: func(_ context.Context, _ []string, _ string) ([]byte, error) {
+						return []byte("identityagent " + sock + "\nidentitiesonly yes\nidentityfile " + authPubPath + "\n"), nil
+					},
+				},
+			}
 			ag.ResetCounts()
-			conn, err = DialWithOptions(ctx, wsURL1, dialOpts)
+			conn, err = DialWithOptions(ctx, wsURL1, pinnedOpts)
 			if err != nil {
-				t.Fatalf("cached DialWithOptions: %v", err)
+				t.Fatalf("pinned DialWithOptions: %v", err)
 			}
 			_ = conn.Close()
 			if got := ag.SignCount(authKey); got != 1 {
-				t.Fatalf("cached dial authKey Sign() = %d, want 1", got)
+				t.Fatalf("pinned dial authKey Sign() = %d, want 1", got)
 			}
 			for label, decoy := range map[string]ssh.Signer{
 				"decoyECDSA": decoyECDSA,
@@ -1021,11 +814,11 @@ func TestSSH443HardwareKeyE2EAndDecoyAssertions(t *testing.T) {
 				"rotKey":     rotKey,
 			} {
 				if got := ag.SignCount(decoy); got != 0 {
-					t.Fatalf("cached dial %s Sign() = %d, want 0", label, got)
+					t.Fatalf("pinned dial %s Sign() = %d, want 0", label, got)
 				}
 			}
 
-			// 3. Server revokes/rotates authKey -> rotKey: dial recovers cleanly and updates cache.
+			// 3. Server revokes/rotates authKey -> rotKey: unpinned dial recovers cleanly.
 			wsURL2 := startEdgeHTTPAuthServer(t, rotKey.PublicKey())
 			ag.ResetCounts()
 			conn, err = DialWithOptions(ctx, wsURL2, dialOpts)
@@ -1033,30 +826,75 @@ func TestSSH443HardwareKeyE2EAndDecoyAssertions(t *testing.T) {
 				t.Fatalf("rotated DialWithOptions: %v", err)
 			}
 			_ = conn.Close()
-			rotFP := ssh.FingerprintSHA256(rotKey.PublicKey())
-			if got := LoadCachedCallerFP(stateDir, "tunn.sh"); got != rotFP {
-				t.Fatalf("cached FP after rotation = %q, want %q", got, rotFP)
-			}
-
-			// 4. Subsequent dial after rotation calls Sign() 0 times on revoked authKey and all decoys.
-			ag.ResetCounts()
-			conn, err = DialWithOptions(ctx, wsURL2, dialOpts)
-			if err != nil {
-				t.Fatalf("post-rotation cached DialWithOptions: %v", err)
-			}
-			_ = conn.Close()
 			if got := ag.SignCount(rotKey); got != 1 {
-				t.Fatalf("post-rotation cached dial rotKey Sign() = %d, want 1", got)
-			}
-			for label, decoy := range map[string]ssh.Signer{
-				"revokedAuthKey": authKey,
-				"decoyECDSA":     decoyECDSA,
-				"decoySK":        decoySK,
-			} {
-				if got := ag.SignCount(decoy); got != 0 {
-					t.Fatalf("post-rotation cached dial %s Sign() = %d, want 0", label, got)
-				}
+				t.Fatalf("rotated dial rotKey Sign() = %d, want 1", got)
 			}
 		})
+	}
+}
+
+func TestHasExplicitIdentityArgs(t *testing.T) {
+	for _, tc := range []struct {
+		cmd  []string
+		want bool
+	}{
+		{nil, false},
+		{[]string{"ssh"}, false},
+		{[]string{"ssh", "-F", "/tmp/ssh_config", "-o", "LogLevel=ERROR"}, false},
+		{[]string{"ssh", "-i", "/tmp/id_ed25519"}, true},
+		{[]string{"ssh", "-i/tmp/id_ed25519"}, true},
+		{[]string{"ssh", "-o", "IdentityFile=/tmp/id_ed25519"}, true},
+		{[]string{"ssh", "-o", "IdentityAgent=none"}, true},
+		{[]string{"ssh", "-oIdentitiesOnly=yes"}, true},
+	} {
+		if got := HasExplicitIdentityArgs(tc.cmd); got != tc.want {
+			t.Errorf("HasExplicitIdentityArgs(%v) = %v, want %v", tc.cmd, got, tc.want)
+		}
+	}
+}
+
+func TestResolveCallerSignersConfigHostSeparatesTargetFromRelay(t *testing.T) {
+	home := t.TempDir()
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSigner, err := ssh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostKeyPath := filepath.Join(home, "host_ed25519")
+	writeTestOpenSSHKeyAt(t, hostKeyPath, hostPriv, nil)
+
+	touchKey := testSigner(t)
+	sock, ag := startCountingMockAgent(t, touchKey)
+
+	var queriedHost string
+	signers, cleanup, err := ResolveCallerSigners(context.Background(), CallerSignerOptions{
+		Relay:      "tunn.sh",
+		ConfigHost: "gpu.tunn",
+		UserHome:   func() (string, error) { return home, nil },
+		Getenv:     func(string) string { return sock },
+		RunSSHG: func(_ context.Context, _ []string, host string) ([]byte, error) {
+			queriedHost = host
+			if host == "tunn.sh" {
+				return []byte("identityagent " + sock + "\n"), nil
+			}
+			return []byte("identityfile " + hostKeyPath + "\nidentitiesonly yes\nidentityagent none\n"), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("ResolveCallerSigners: %v", err)
+	}
+	defer cleanup()
+
+	if queriedHost != "gpu.tunn" {
+		t.Fatalf("ssh -G queried %q, want gpu.tunn", queriedHost)
+	}
+	if len(signers) != 1 || !bytes.Equal(signers[0].PublicKey().Marshal(), hostSigner.PublicKey().Marshal()) {
+		t.Fatalf("resolved signers len=%d, want only host_ed25519", len(signers))
+	}
+	if got := ag.SignCount(touchKey); got != 0 {
+		t.Fatalf("touchKey SignCount = %d, want 0", got)
 	}
 }

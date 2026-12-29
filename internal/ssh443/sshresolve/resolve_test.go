@@ -112,3 +112,163 @@ func TestRunSSHGConfigFile(t *testing.T) {
 		t.Fatalf("IdentityFiles = %v, want [/tmp/id_ed25519_sk ...]", cfg.IdentityFiles)
 	}
 }
+
+func TestTargetIdentityHost(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"", DefaultTargetProbeHost},
+		{"  ", DefaultTargetProbeHost},
+		{"gpu.tunn", "gpu.tunn"},
+		{"gpu.tunn.", "gpu.tunn"},
+		{"GPU.TUNN", "GPU.TUNN"},
+		{"gpu", "gpu.tunn"},
+		{"tunn.sh", DefaultTargetProbeHost},
+		{"tunn.sh:22", DefaultTargetProbeHost},
+		{"127.0.0.1", DefaultTargetProbeHost},
+	} {
+		if got := TargetIdentityHost(tc.in); got != tc.want {
+			t.Errorf("TargetIdentityHost(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestFormatSSHIdentityArgsForOS(t *testing.T) {
+	cases := []struct {
+		name string
+		goos string
+		cfg  ssh443.SSHGConfig
+		want []string
+	}{
+		{
+			name: "default OpenSSH files omitted",
+			goos: "linux",
+			cfg: ssh443.SSHGConfig{
+				IdentityFiles: []string{
+					"~/.ssh/id_rsa",
+					"~/.ssh/id_ecdsa",
+					"~/.ssh/id_ecdsa_sk",
+					"~/.ssh/id_ed25519",
+					"~/.ssh/id_ed25519_sk",
+					"~/.ssh/id_xmss",
+					"~/.ssh/id_dsa",
+				},
+			},
+			want: nil,
+		},
+		{
+			name: "tunn connect isolated host_ed25519",
+			goos: "darwin",
+			cfg: ssh443.SSHGConfig{
+				IdentityFiles:    []string{"/Users/dev/.local/share/tunn.sh/host_ed25519"},
+				IdentitiesOnly:   true,
+				IdentityAgentSet: true,
+				IdentityAgent:    "none",
+			},
+			want: []string{
+				"-i", "/Users/dev/.local/share/tunn.sh/host_ed25519",
+				"-o", "IdentitiesOnly=yes",
+				"-o", "IdentityAgent=none",
+			},
+		},
+		{
+			name: "pure caller pinned pub with spaced agent socket",
+			goos: "darwin",
+			cfg: ssh443.SSHGConfig{
+				IdentityFiles:    []string{"~/.ssh/silent.pub"},
+				IdentitiesOnly:   true,
+				IdentityAgentSet: true,
+				IdentityAgent:    "/Users/dev/Library/Group Containers/agent.sock",
+			},
+			want: []string{
+				"-i", "~/.ssh/silent.pub",
+				"-o", "IdentitiesOnly=yes",
+				"-o", `IdentityAgent="/Users/dev/Library/Group Containers/agent.sock"`,
+			},
+		},
+		{
+			name: "unix explicit IdentityFile without IdentityAgent sets SSH_AUTH_SOCK",
+			goos: "linux",
+			cfg: ssh443.SSHGConfig{
+				IdentityFiles:  []string{"~/.ssh/silent_ed25519"},
+				IdentitiesOnly: true,
+			},
+			want: []string{
+				"-i", "~/.ssh/silent_ed25519",
+				"-o", "IdentitiesOnly=yes",
+				"-o", "IdentityAgent=SSH_AUTH_SOCK",
+			},
+		},
+		{
+			name: "windows explicit IdentityFile without IdentityAgent omits SSH_AUTH_SOCK",
+			goos: "windows",
+			cfg: ssh443.SSHGConfig{
+				IdentityFiles:  []string{"~/.ssh/silent_ed25519"},
+				IdentitiesOnly: true,
+			},
+			want: []string{
+				"-i", "~/.ssh/silent_ed25519",
+				"-o", "IdentitiesOnly=yes",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := formatSSHIdentityArgsFor(tc.goos, tc.cfg)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("formatSSHIdentityArgsFor(%q) = %#v, want %#v", tc.goos, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolveTargetSSH(t *testing.T) {
+	t.Run("propagates Host *.tunn identity", func(t *testing.T) {
+		var gotHost string
+		got := resolveTargetSSHWith(context.Background(), nil, "gpu.tunn", func(_ context.Context, _ []string, host string) ([]byte, error) {
+			gotHost = host
+			return []byte("identityfile /data/host_ed25519\nidentitiesonly yes\nidentityagent none\n"), nil
+		})
+		if gotHost != "gpu.tunn" {
+			t.Fatalf("ssh -G host = %q, want gpu.tunn", gotHost)
+		}
+		want := []string{"ssh", "-i", "/data/host_ed25519", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none"}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("ResolveTargetSSH = %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("empty target probes DefaultTargetProbeHost", func(t *testing.T) {
+		var gotHost string
+		_ = resolveTargetSSHWith(context.Background(), []string{"ssh", "-F", "/tmp/cfg"}, "", func(_ context.Context, _ []string, host string) ([]byte, error) {
+			gotHost = host
+			return []byte("identityfile ~/.ssh/silent.pub\nidentitiesonly yes\nidentityagent /tmp/agent.sock\n"), nil
+		})
+		if gotHost != DefaultTargetProbeHost {
+			t.Fatalf("ssh -G host = %q, want %q", gotHost, DefaultTargetProbeHost)
+		}
+	})
+
+	t.Run("respects explicit TUNN_SSH identity overrides", func(t *testing.T) {
+		for _, base := range [][]string{
+			{"ssh", "-i", "/custom/key"},
+			{"ssh", "-i/custom/key"},
+			{"ssh", "-o", "IdentityFile=/custom/key"},
+			{"ssh", "-o", "IdentityAgent=/custom/agent.sock"},
+			{"ssh", "-oIdentitiesOnly=yes"},
+		} {
+			called := false
+			got := resolveTargetSSHWith(context.Background(), base, "gpu.tunn", func(_ context.Context, _ []string, _ string) ([]byte, error) {
+				called = true
+				return nil, nil
+			})
+			if called {
+				t.Errorf("base=%v invoked ssh -G despite explicit identity override", base)
+			}
+			if !reflect.DeepEqual(got, base) {
+				t.Errorf("ResolveTargetSSH(%v) = %v, want unchanged", base, got)
+			}
+		}
+	})
+}

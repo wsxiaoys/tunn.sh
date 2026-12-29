@@ -129,9 +129,13 @@ func getDefaultSSHG() SSHGRunner {
 
 // CallerSignerOptions configures unified desktop caller SSH signer resolution.
 type CallerSignerOptions struct {
-	// Relay is the target relay host[:port] used for `ssh -G` and cached
-	// caller fingerprint prioritization (defaults to "tunn.sh").
+	// Relay is the target relay host[:port] used as the default `ssh -G` host
+	// when ConfigHost is empty (defaults to "tunn.sh").
 	Relay string
+	// ConfigHost, when non-empty, overrides the host passed to `ssh -G` for
+	// identity lookup (e.g. "gpu.tunn" or "probe.tunn" to resolve `Host *.tunn`
+	// instead of `Host <relay>`).
+	ConfigHost string
 	// SSH is an optional ssh command prefix (e.g. from TUNN_SSH). When empty,
 	// Getenv("TUNN_SSH") is parsed if non-empty.
 	SSH []string
@@ -142,8 +146,6 @@ type CallerSignerOptions struct {
 	// HintIdentities lists optional non-strict IdentityFile paths appended to
 	// `ssh -G` IdentityFile candidates without enabling strict filtering.
 	HintIdentities []string
-	// StateDir overrides env.StateDir() for cached caller fingerprint lookups.
-	StateDir string
 
 	// Optional OS/process overrides for deterministic testing.
 	RunSSHG   SSHGRunner
@@ -346,23 +348,6 @@ func resolveIdentityFile(path string, ag *agentPool) (resolvedSigner, error) {
 	return resolvedSigner{}, perr
 }
 
-func prioritizeCachedFP(items []resolvedSigner, cachedFP string) {
-	if cachedFP == "" || len(items) <= 1 {
-		return
-	}
-	for i, item := range items {
-		if ssh.FingerprintSHA256(item.signer.PublicKey()) == cachedFP {
-			if i == 0 {
-				return
-			}
-			chosen := item
-			copy(items[1:i+1], items[0:i])
-			items[0] = chosen
-			return
-		}
-	}
-}
-
 func orderNonSKBeforeSK(items []resolvedSigner) []resolvedSigner {
 	if len(items) <= 1 {
 		return items
@@ -399,17 +384,16 @@ func extractSigners(items []resolvedSigner) []ssh.Signer {
 //     public-key matching in the resolved `ssh-agent`, without leaking unrelated
 //     agent keys.
 //   - Orders discovered signers when not constrained to a single explicit `-i`:
-//     1. Cached last-matched caller key fingerprint for the relay
-//     2. `ssh -G` `IdentityFile` `.pub` matches (non-`sk-*` before `sk-*`)
-//     3. Remaining non-`sk-*` signers (agent, then unencrypted files)
-//     4. Remaining `sk-*` agent signers last
+//     1. `ssh -G` `IdentityFile` `.pub` matches (non-`sk-*` before `sk-*`)
+//     2. Remaining non-`sk-*` signers (agent, then unencrypted files)
+//     3. Remaining `sk-*` agent signers last
 //
 // The returned cleanup function closes any retained ssh-agent connection once
 // and is safe to call multiple times.
 func ResolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]ssh.Signer, func(), error) {
 	items, cleanup, err := resolveCallerSigners(ctx, opts)
 	if err != nil {
-		return nil, cleanup, err
+		return nil, func() {}, err
 	}
 	return extractSigners(items), cleanup, nil
 }
@@ -439,6 +423,10 @@ func resolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]reso
 	if relay == "" {
 		relay = "tunn.sh"
 	}
+	sshgHost := strings.TrimSpace(opts.ConfigHost)
+	if sshgHost == "" {
+		sshgHost = relay
+	}
 	sshCmd := opts.SSH
 	if len(sshCmd) == 0 {
 		sshCmd = strings.Fields(getenv("TUNN_SSH"))
@@ -452,7 +440,7 @@ func resolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]reso
 	var cfg SSHGConfig
 	sshgOK := false
 	if runSSHG != nil {
-		if out, err := runSSHG(ctx, sshCmd, relay); err == nil && len(out) > 0 {
+		if out, err := runSSHG(ctx, sshCmd, sshgHost); err == nil && len(out) > 0 {
 			cfg = ParseSSHGOutput(string(out))
 			sshgOK = true
 		}
@@ -464,8 +452,6 @@ func resolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]reso
 		addr: agentPath,
 		dial: dialAgent,
 	}
-
-	cachedFP := LoadCachedCallerFP(opts.StateDir, relay)
 
 	// Determine explicit -i identities (opts.Identities or -i flags in TUNN_SSH).
 	explicitIDs := opts.Identities
@@ -522,7 +508,6 @@ func resolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]reso
 		}
 		if len(kept) > 1 {
 			kept = orderNonSKBeforeSK(kept)
-			prioritizeCachedFP(kept, cachedFP)
 		}
 		cleanup := ag.finalizeCleanup(kept)
 		return kept, cleanup, nil
@@ -575,16 +560,14 @@ func resolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]reso
 			return nil, func() {}, errors.New("ssh443: no SSH identity matching IdentitiesOnly configuration")
 		}
 		kept = orderNonSKBeforeSK(kept)
-		prioritizeCachedFP(kept, cachedFP)
 		cleanup := ag.finalizeCleanup(kept)
 		return kept, cleanup, nil
 	}
 
 	// Mode 3: Normal discovery with tiered ordering:
-	//   1. Cached caller fingerprint match (hoisted to front below)
-	//   2. ssh -G IdentityFile .pub matches in agent (non-sk-* before sk-*)
-	//   3. Remaining non-sk-* signers (agent, then unencrypted files)
-	//   4. Remaining sk-* agent signers last
+	//   1. ssh -G IdentityFile .pub matches in agent (non-sk-* before sk-*)
+	//   2. Remaining non-sk-* signers (agent, then unencrypted files)
+	//   3. Remaining sk-* agent signers last
 	seenPub := make(map[string]struct{})
 	var (
 		tier2NonSK   []resolvedSigner
@@ -696,7 +679,6 @@ func resolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]reso
 		return nil, func() {}, errors.New("ssh443: no SSH identity (ssh-agent, -i, or ~/.ssh/id_ed25519)")
 	}
 
-	prioritizeCachedFP(combined, cachedFP)
 	cleanup := ag.finalizeCleanup(combined)
 	return combined, cleanup, nil
 }

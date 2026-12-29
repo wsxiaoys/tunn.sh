@@ -22,6 +22,7 @@ import (
 	"tunn.sh/internal/naming"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/ssh443/sshresolve"
 	"tunn.sh/internal/sysproxy"
 )
 
@@ -658,10 +659,7 @@ func runInProcessPing(ctx context.Context, relay, target string, logw io.Writer)
 	if strings.TrimSpace(relay) == "" {
 		relay = upDefaultRelay
 	}
-	sshCmd := strings.Fields(os.Getenv("TUNN_SSH"))
-	if len(sshCmd) == 0 {
-		sshCmd = []string{"ssh"}
-	}
+	sshCmd := sshresolve.ResolveTargetSSH(ctx, strings.Fields(os.Getenv("TUNN_SSH")), target)
 	return ping.Ping(ctx, ping.PingConfig{
 		Relay:  relay,
 		Target: target,
