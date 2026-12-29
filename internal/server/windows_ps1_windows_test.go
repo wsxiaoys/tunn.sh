@@ -897,15 +897,33 @@ func setWindowsUserPath(t *testing.T, val string) {
 }
 
 func stopExeProcesses(exePath string) {
-	// Resolve 8.3 short names (e.g. RUNNER~1 -> runneradmin) so the path
-	// matches Get-Process.Path, then stop and wait so Windows releases the lock
-	// before t.TempDir() cleanup runs RemoveAll.
-	if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
-		exePath = resolved
+	// Match both the raw path (which may retain 8.3 short names like RUNNER~1
+	// when CreateProcessW was invoked via %TEMP%) and the resolved long path
+	// (e.g. runneradmin), since Get-Process.Path reports whichever form started
+	// the image. Wait for exit so Windows releases the binary lock before
+	// t.TempDir() cleanup runs RemoveAll.
+	rawPath := filepath.Clean(exePath)
+	resolvedPath := rawPath
+	if resolved, err := filepath.EvalSymlinks(rawPath); err == nil {
+		resolvedPath = resolved
 	}
 	cmd := exec.Command("pwsh.exe", "-NoProfile", "-NonInteractive", "-Command",
-		`Get-Process -Name tunn -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $env:TUNN_KILL_EXE } | ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue; try { $_.WaitForExit(5000) | Out-Null } catch {} }`)
-	cmd.Env = append(os.Environ(), "TUNN_KILL_EXE="+exePath)
+		`Get-Process -Name tunn -ErrorAction SilentlyContinue | Where-Object {
+			$p = $_.Path
+			if (-not $p) { return $false }
+			if ($p -ieq $env:TUNN_KILL_EXE_RAW -or $p -ieq $env:TUNN_KILL_EXE_RESOLVED) { return $true }
+			try {
+				$rp = (Get-Item -LiteralPath $p -ErrorAction Stop).FullName
+				return ($rp -ieq $env:TUNN_KILL_EXE_RAW -or $rp -ieq $env:TUNN_KILL_EXE_RESOLVED)
+			} catch { return $false }
+		} | ForEach-Object {
+			Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+			try { $_.WaitForExit(5000) | Out-Null } catch {}
+		}`)
+	cmd.Env = append(os.Environ(),
+		"TUNN_KILL_EXE_RAW="+rawPath,
+		"TUNN_KILL_EXE_RESOLVED="+resolvedPath,
+	)
 	_ = cmd.Run()
 }
 
