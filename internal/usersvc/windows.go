@@ -151,7 +151,7 @@ func InstallSchtasks(stateDir, userID string, spec Spec, opt Options) (string, e
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", err
 	}
-	if opt.KeepUnchanged && !changed {
+	if opt.KeepUnchanged && !changed && !opt.ForceRestart {
 		fmt.Fprintln(opt.log(), "tunn.sh: unit unchanged; not restarting")
 		return path, nil
 	}

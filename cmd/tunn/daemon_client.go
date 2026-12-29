@@ -89,6 +89,18 @@ func (c *daemonClient) probe() bool {
 	return ok
 }
 
+// matchesBinary reports whether a daemon is answering on daemon.sock AND its
+// startup binary SHA-256 matches bin on disk.
+func (c *daemonClient) matchesBinary(bin string) bool {
+	raw, ok := c.fetchStatus()
+	if !ok {
+		return false
+	}
+	var rep statusReport
+	_ = json.Unmarshal(raw, &rep)
+	return !daemonBinaryStale(rep.BinarySHA256, bin)
+}
+
 func (c *daemonClient) post(ctx context.Context, path string, reqBody any, respOut any) error {
 	return c.postTimeout(ctx, path, reqBody, respOut, 15*time.Second)
 }
@@ -310,24 +322,87 @@ func resolveDaemonBinary(cacheDir, goos string) string {
 	return bin
 }
 
-// ensureDaemon ensures the single unified OS service (`tunn` / `sh.tunn.client`
-// / `tunn-node`, or detached fallback) is installed and running.
+// currentExecutableSHA256 returns the hex-encoded SHA-256 digest of the
+// running executable at startup, or "" if it cannot be resolved or read.
+func currentExecutableSHA256(execFn func() (string, error)) string {
+	if execFn == nil {
+		execFn = os.Executable
+	}
+	exe, err := execFn()
+	if err != nil || exe == "" {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != "" {
+		exe = resolved
+	}
+	sum, err := selfupdate.FileSHA256(exe)
+	if err != nil {
+		return ""
+	}
+	return sum
+}
+
+// daemonBinaryStale reports whether a running daemon reporting runningHash on
+// GET /v1/status must be restarted onto bin.
 //
-// If the daemon is already answering on daemon.sock, it returns
-// alreadyRunning=true without restarting the process (except on Windows when
-// --system is explicitly requested over an existing session task, or --session
-// is explicitly requested over an existing system task, in which case it
-// replaces the scheduled task).
+// An empty runningHash always forces a restart so pre-fix daemons that do not
+// report binary_sha256 are upgraded onto bin. When runningHash is non-empty,
+// bin is hashed on disk; if bin cannot be read, we conservatively keep the
+// running daemon rather than restarting into an unreadable path.
+func daemonBinaryStale(runningHash, bin string) bool {
+	runningHash = strings.TrimSpace(runningHash)
+	if runningHash == "" {
+		return true
+	}
+	diskHash, err := selfupdate.FileSHA256(bin)
+	if err != nil {
+		return false
+	}
+	return !strings.EqualFold(runningHash, diskHash)
+}
+
+// ensureDaemon ensures the single unified OS service (`tunn` / `sh.tunn.client`
+// / `tunn-node`, or detached fallback) is installed and running on bin.
+//
+// If the daemon is already answering on daemon.sock AND its reported startup
+// binary SHA-256 matches bin on disk, it returns alreadyRunning=true without
+// restarting the process (except on Windows when --system is explicitly
+// requested over an existing session task, or --session is explicitly
+// requested over an existing system task, in which case it replaces the
+// scheduled task).
+//
+// If the running daemon reports a different binary SHA-256 or an empty hash
+// (legacy pre-fix daemon), ensureDaemon restarts/re-installs the daemon onto
+// bin and returns alreadyRunning=false.
 func ensureDaemon(cfg node.Config, bin string) (res node.InstallResult, alreadyRunning bool, err error) {
 	cleanupLegacyUpService(cfg.Log)
 	dc := newDaemonClient(daemonSockPath())
-	if dc.probe() {
+	if raw, ok := dc.fetchStatus(); ok {
 		if appDeps.GOOS == "windows" {
 			isSys := node.IsSystemTask(cfg.StateDir)
 			if (cfg.Persist == node.PersistSystem && !isSys) || (cfg.Persist == node.PersistSession && isSys) {
+				cfg.ForceRestart = true
 				res, err = appDeps.InstallDaemon(cfg, bin)
 				return res, false, err
 			}
+		}
+		var rep statusReport
+		_ = json.Unmarshal(raw, &rep)
+		if daemonBinaryStale(rep.BinarySHA256, bin) {
+			if cfg.Log != nil {
+				if strings.TrimSpace(rep.BinarySHA256) == "" {
+					fmt.Fprintln(cfg.Log, "tunn.sh: running daemon predates binary version tracking; restarting daemon")
+				} else {
+					fmt.Fprintln(cfg.Log, "tunn.sh: on-disk binary changed; restarting daemon")
+				}
+			}
+			st := node.Status(cfg)
+			if (st.Mode == "detached" || st.Mode == "none") && (st.PID == 0 || st.PID == os.Getpid()) {
+				dc.shutdownAndWait(context.Background())
+			}
+			cfg.ForceRestart = true
+			res, err = appDeps.InstallDaemon(cfg, bin)
+			return res, false, err
 		}
 		st := node.Status(cfg)
 		return node.InstallResult{

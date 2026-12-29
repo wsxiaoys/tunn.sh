@@ -84,6 +84,13 @@ type Options struct {
 	// re-running it is meant to rewrite the unit and re-assert the service
 	// state.
 	KeepUnchanged bool
+	// ForceRestart overrides KeepUnchanged and restarts an already-installed
+	// service even when the rendered unit file is byte-identical on disk (for
+	// example, when the on-disk binary was replaced in place at the same path).
+	// When Detach is set and a unit already existed, the restart runs through
+	// the detached restart script (with Warn and RestartDelay) so it does not
+	// sever a session served by the running daemon.
+	ForceRestart bool
 	// Detach, when set, takes over a *changed* install that already existed. The
 	// service manager's own restart verb — never a signal, which an
 	// on-failure unit reads as a clean exit and refuses to revive — has to run

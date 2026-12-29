@@ -26,6 +26,7 @@ import (
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/sysproxy"
 	"tunn.sh/internal/testport"
 	"tunn.sh/internal/usersvc"
@@ -1472,4 +1473,267 @@ func TestParseRoomInfoFailOpenRolesWithNodes(t *testing.T) {
 	if len(info.Nodes) != 1 || info.Nodes[0].Name != "peer-a" {
 		t.Fatalf("Nodes = %+v, want [peer-a]", info.Nodes)
 	}
+}
+
+// startFakeDaemonSockServer starts a minimal HTTP server on daemon.sock
+// returning statusJSON on GET /v1/status and recording POST /v1/node/reload
+// and POST /v1/daemon/shutdown calls.
+func startFakeDaemonSockServer(t *testing.T, statusJSON string) (reloadCalls, shutdownCalls *atomic.Int32) {
+	t.Helper()
+	sockPath := daemonSockPath()
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(sockPath)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen fake daemon.sock: %v", err)
+	}
+	reloadCalls = &atomic.Int32{}
+	shutdownCalls = &atomic.Int32{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, statusJSON)
+	})
+	mux.HandleFunc("/v1/node/reload", func(w http.ResponseWriter, r *http.Request) {
+		reloadCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"running":true}`)
+	})
+	mux.HandleFunc("/v1/daemon/shutdown", func(w http.ResponseWriter, r *http.Request) {
+		shutdownCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"shutting_down":true}`)
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = os.Remove(sockPath)
+	})
+	return reloadCalls, shutdownCalls
+}
+
+// TestUnifiedDaemonReportsStartupBinarySHA256 verifies that the unified daemon
+// computes its executable SHA-256 once at startup, exposes it on GET /v1/status
+// over daemon.sock, and keeps reporting the startup hash even after the on-disk
+// binary is replaced.
+func TestUnifiedDaemonReportsStartupBinarySHA256(t *testing.T) {
+	statusEnv(t)
+	withAppDeps(t)
+
+	binPath := filepath.Join(t.TempDir(), "tunn")
+	if err := os.WriteFile(binPath, []byte("binary-v1-content"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantV1, err := selfupdate.FileSHA256(binPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{
+		Deps: daemonDeps{
+			Executable: func() (string, error) { return binPath, nil },
+		},
+	}, nil)
+
+	dc := newDaemonClient(sockPath)
+	rep := fetchDaemonStatus(t, dc)
+	if rep.BinarySHA256 != wantV1 {
+		t.Fatalf("startup BinarySHA256 = %q, want %q", rep.BinarySHA256, wantV1)
+	}
+
+	// Replace the binary on disk; running daemon must still report its startup hash.
+	if err := os.WriteFile(binPath, []byte("binary-v2-content-updated"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repAfter := fetchDaemonStatus(t, dc)
+	if repAfter.BinarySHA256 != wantV1 {
+		t.Fatalf("after on-disk replace BinarySHA256 = %q, want original startup hash %q", repAfter.BinarySHA256, wantV1)
+	}
+}
+
+// TestEnsureDaemonBinaryHashCheck covers matching, mismatched, and empty/legacy
+// daemon binary hashes in ensureDaemon across managed and detached modes.
+func TestEnsureDaemonBinaryHashCheck(t *testing.T) {
+	t.Run("matching_hash_keeps_running_daemon", func(t *testing.T) {
+		statusEnv(t)
+		withAppDeps(t)
+
+		binPath := filepath.Join(t.TempDir(), "tunn")
+		if err := os.WriteFile(binPath, []byte("same-binary-bytes"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		_, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{
+			Deps: daemonDeps{
+				Executable: func() (string, error) { return binPath, nil },
+			},
+		}, nil)
+
+		installCalls := 0
+		appDeps.InstallDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
+			installCalls++
+			return node.InstallResult{Path: "/tmp/tunn.service"}, nil
+		}
+
+		_, already, err := ensureDaemon(statusConfig(), binPath)
+		if err != nil {
+			t.Fatalf("ensureDaemon: %v", err)
+		}
+		if !already {
+			t.Fatalf("alreadyRunning = false, want true when hashes match")
+		}
+		if installCalls != 0 {
+			t.Fatalf("InstallDaemon calls = %d, want 0", installCalls)
+		}
+		if !newDaemonClient(sockPath).probe() {
+			t.Fatal("matching daemon was unexpectedly stopped")
+		}
+	})
+
+	t.Run("mismatched_hash_restarts_detached_inproc_daemon", func(t *testing.T) {
+		statusEnv(t)
+		withAppDeps(t)
+
+		binPath := filepath.Join(t.TempDir(), "tunn")
+		if err := os.WriteFile(binPath, []byte("old-binary-v1"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		_, _, _, done := startTestUnifiedDaemon(t, daemonSupervisorConfig{
+			Deps: daemonDeps{
+				Executable: func() (string, error) { return binPath, nil },
+			},
+		}, nil)
+
+		// Overwrite bin on disk to simulate an upgrade downloaded by connect.
+		if err := os.WriteFile(binPath, []byte("new-binary-v2"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		var gotCfg node.Config
+		var gotBin string
+		installCalls := 0
+		appDeps.InstallDaemon = func(cfg node.Config, bin string) (node.InstallResult, error) {
+			installCalls++
+			gotCfg = cfg
+			gotBin = bin
+			return node.InstallResult{Path: "/tmp/daemon.pid", Fallback: true}, nil
+		}
+
+		cfg := statusConfig()
+		var logBuf bytes.Buffer
+		cfg.Log = &logBuf
+		res, already, err := ensureDaemon(cfg, binPath)
+		if err != nil {
+			t.Fatalf("ensureDaemon: %v", err)
+		}
+		if already {
+			t.Fatalf("alreadyRunning = true, want false on mismatched hash")
+		}
+		if installCalls != 1 || !gotCfg.ForceRestart || gotBin != binPath || !res.Fallback {
+			t.Fatalf("InstallDaemon = (calls=%d ForceRestart=%v bin=%q res=%+v), want (1, true, %q, Fallback=true)",
+				installCalls, gotCfg.ForceRestart, gotBin, res, binPath)
+		}
+		// Old in-process detached daemon should have been gracefully stopped over IPC.
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("stale in-process detached daemon was not shut down before reinstall")
+		}
+	})
+
+	t.Run("empty_legacy_hash_restarts_managed_daemon_without_ipc_shutdown", func(t *testing.T) {
+		home, _ := statusEnv(t)
+		withAppDeps(t)
+
+		// Place a launchd plist so node.Status reports mode="launchd".
+		plistPath := usersvc.PlistPath(home, "sh.tunn.client")
+		if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(plistPath, []byte("<plist/>"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate a legacy pre-fix daemon whose /v1/status omits binary_sha256.
+		_, shutdownCalls := startFakeDaemonSockServer(t, `{"running":true,"pid":4242,"mode":"launchd"}`)
+
+		binPath := filepath.Join(t.TempDir(), "tunn")
+		if err := os.WriteFile(binPath, []byte("new-binary-v2"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		var gotCfg node.Config
+		installCalls := 0
+		appDeps.InstallDaemon = func(cfg node.Config, _ string) (node.InstallResult, error) {
+			installCalls++
+			gotCfg = cfg
+			return node.InstallResult{Path: plistPath}, nil
+		}
+
+		cfg := statusConfig()
+		var logBuf bytes.Buffer
+		cfg.Log = &logBuf
+		res, already, err := ensureDaemon(cfg, binPath)
+		if err != nil {
+			t.Fatalf("ensureDaemon: %v", err)
+		}
+		if already {
+			t.Fatalf("alreadyRunning = true, want false on legacy empty hash")
+		}
+		if installCalls != 1 || !gotCfg.ForceRestart || res.Path != plistPath {
+			t.Fatalf("InstallDaemon = (calls=%d ForceRestart=%v res=%+v), want (1, true, %q)",
+				installCalls, gotCfg.ForceRestart, res, plistPath)
+		}
+		// Managed service mode must defer restart to InstallDaemon (detached
+		// launchctl kickstart / systemctl restart) rather than shutting down
+		// inline over IPC before InstallDaemon runs.
+		if got := shutdownCalls.Load(); got != 0 {
+			t.Fatalf("managed launchd restart called IPC shutdown %d times, want 0", got)
+		}
+	})
+
+	t.Run("mismatched_hash_managed_systemd_restarts_without_ipc_shutdown", func(t *testing.T) {
+		home, _ := statusEnv(t)
+		withAppDeps(t)
+
+		unitPath := usersvc.UnitPath(home, "tunn")
+		if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(unitPath, []byte("[Unit]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		_, shutdownCalls := startFakeDaemonSockServer(t, `{"running":true,"pid":4242,"mode":"systemd","binary_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}`)
+
+		binPath := filepath.Join(t.TempDir(), "tunn")
+		if err := os.WriteFile(binPath, []byte("new-binary-v2"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		var gotCfg node.Config
+		installCalls := 0
+		appDeps.InstallDaemon = func(cfg node.Config, _ string) (node.InstallResult, error) {
+			installCalls++
+			gotCfg = cfg
+			return node.InstallResult{Path: unitPath}, nil
+		}
+
+		cfg := statusConfig()
+		cfg.Log = io.Discard
+		_, already, err := ensureDaemon(cfg, binPath)
+		if err != nil || already {
+			t.Fatalf("ensureDaemon = (already=%v err=%v), want (false, nil)", already, err)
+		}
+		if installCalls != 1 || !gotCfg.ForceRestart {
+			t.Fatalf("InstallDaemon = (calls=%d ForceRestart=%v), want (1, true)", installCalls, gotCfg.ForceRestart)
+		}
+		if got := shutdownCalls.Load(); got != 0 {
+			t.Fatalf("managed systemd restart called IPC shutdown %d times, want 0", got)
+		}
+	})
 }

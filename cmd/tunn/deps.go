@@ -30,6 +30,7 @@ func upExitPort(port int) int { return port + 1 }
 type daemonDeps struct {
 	GOOS            string
 	DefaultPort     int
+	Executable      func() (string, error)
 	RunNode         func(ctx context.Context, cfg node.Config) error
 	RunSignal       func(ctx context.Context, cfg cli.SignalProxyConfig) error
 	NewProxyHandler func(cfg webproxy.Config, next http.Handler) (*webproxy.Handler, error)
@@ -64,6 +65,15 @@ func (d daemonDeps) resolve() daemonDeps {
 			d.DefaultPort = appDeps.DefaultPort
 		} else {
 			d.DefaultPort = webproxy.DefaultPort
+		}
+	}
+	if d.Executable == nil {
+		if def.Executable != nil {
+			d.Executable = def.Executable
+		} else if appDeps.Executable != nil {
+			d.Executable = appDeps.Executable
+		} else {
+			d.Executable = os.Executable
 		}
 	}
 	if d.RunNode == nil {

@@ -69,14 +69,14 @@ func InstallLaunchd(home string, spec Spec, opt Options) (string, error) {
 	prev, rerr := os.ReadFile(path)
 	existed := rerr == nil
 	changed := !existed || string(prev) != want
-	if opt.KeepUnchanged && !changed {
+	if opt.KeepUnchanged && !changed && !opt.ForceRestart {
 		fmt.Fprintln(opt.log(), "tunn.sh: unit unchanged; not restarting")
 		return path, nil
 	}
 	if err := os.WriteFile(path, []byte(want), 0o644); err != nil {
 		return "", err
 	}
-	if existed && changed && opt.Detach != nil {
+	if existed && (changed || opt.ForceRestart) && opt.Detach != nil {
 		if opt.Warn != nil {
 			opt.Warn()
 		}

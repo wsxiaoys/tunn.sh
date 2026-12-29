@@ -29,6 +29,7 @@ type roomRoles struct {
 type statusReport struct {
 	node.DaemonStatus
 	PanelPort     int            `json:"panel_port,omitempty"`
+	BinarySHA256  string         `json:"binary_sha256,omitempty"`
 	NodeEnabled   bool           `json:"node_enabled"`
 	DeviceEnabled bool           `json:"device_enabled"`
 	RoomRoles     *roomRoles     `json:"room_roles,omitempty"`

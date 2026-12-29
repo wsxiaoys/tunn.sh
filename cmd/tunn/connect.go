@@ -17,7 +17,6 @@ import (
 	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
-	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/skill"
 	"tunn.sh/internal/sshconfig"
 	"tunn.sh/internal/x/link"
@@ -297,12 +296,7 @@ func runConnect(args []string, stderr io.Writer) int {
 		return exitErr
 	}
 
-	bin := filepath.Join(cfg.CacheDir, selfupdate.BinaryNameFor(appDeps.GOOS))
-	if _, err := os.Stat(bin); err != nil {
-		if exe, err := os.Executable(); err == nil {
-			bin = exe
-		}
-	}
+	bin := resolveDaemonBinary(cfg.CacheDir, appDeps.GOOS)
 	res, alreadyRunning, err := ensureDaemon(cfg, bin)
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: daemon:", err)

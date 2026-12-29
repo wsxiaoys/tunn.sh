@@ -19,6 +19,7 @@ import (
 
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/skill"
 	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/sshconfig"
@@ -1046,4 +1047,101 @@ func TestConnectForegroundEnrollAndSupervisorPreservesNoSSHIdentity(t *testing.T
 	if !strings.Contains(string(incBytes)[i:], wantTarget) {
 		t.Fatalf("split Host *.tunn missing isolated host_ed25519:\n%s", string(incBytes)[i:])
 	}
+}
+
+func TestConnectDaemonBinaryHashReloadVsRestart(t *testing.T) {
+	seedCachedBin := func(t *testing.T, home string, content string) (string, string) {
+		t.Helper()
+		binPath := filepath.Join(home, "cache", "tunn")
+		if err := os.MkdirAll(filepath.Dir(binPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(binPath, []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sum, err := selfupdate.FileSHA256(binPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return binPath, sum
+	}
+
+	t.Run("matching_hash_uses_node_reload_without_restart", func(t *testing.T) {
+		home, _ := statusEnv(t)
+		_, sum := seedCachedBin(t, home, "current-tunn-binary")
+		reloadCalls, shutdownCalls := startFakeDaemonSockServer(t, `{"running":true,"mode":"launchd","binary_sha256":"`+sum+`"}`)
+
+		daemonCalls := stubConnectNoop(t)
+		var out, errb strings.Builder
+		if code := run([]string{"connect", "--shell", "zsh"}, &out, &errb); code != 0 {
+			t.Fatalf("connect exit = %d, want 0 (stderr=%q)", code, errb.String())
+		}
+		if *daemonCalls != 0 {
+			t.Fatalf("InstallDaemon calls = %d, want 0 on matching hash", *daemonCalls)
+		}
+		if got := reloadCalls.Load(); got != 1 {
+			t.Fatalf("POST /v1/node/reload calls = %d, want 1", got)
+		}
+		if got := shutdownCalls.Load(); got != 0 {
+			t.Fatalf("POST /v1/daemon/shutdown calls = %d, want 0", got)
+		}
+	})
+
+	t.Run("mismatched_hash_restarts_daemon_instead_of_node_reload", func(t *testing.T) {
+		home, _ := statusEnv(t)
+		binPath, _ := seedCachedBin(t, home, "new-tunn-binary-v2")
+		reloadCalls, _ := startFakeDaemonSockServer(t, `{"running":true,"mode":"launchd","binary_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`)
+
+		_ = stubConnectNoop(t)
+		var gotCfg node.Config
+		var gotBin string
+		installCalls := 0
+		appDeps.InstallDaemon = func(cfg node.Config, bin string) (node.InstallResult, error) {
+			installCalls++
+			gotCfg = cfg
+			gotBin = bin
+			return node.InstallResult{Path: "/tmp/sh.tunn.client.plist"}, nil
+		}
+
+		var out, errb strings.Builder
+		if code := run([]string{"connect", "--shell", "zsh"}, &out, &errb); code != 0 {
+			t.Fatalf("connect exit = %d, want 0 (stderr=%q)", code, errb.String())
+		}
+		if installCalls != 1 || !gotCfg.ForceRestart || gotBin != binPath {
+			t.Fatalf("InstallDaemon = (calls=%d ForceRestart=%v bin=%q), want (1, true, %q)",
+				installCalls, gotCfg.ForceRestart, gotBin, binPath)
+		}
+		if got := reloadCalls.Load(); got != 0 {
+			t.Fatalf("POST /v1/node/reload calls = %d, want 0 when restarting stale daemon", got)
+		}
+	})
+
+	t.Run("empty_legacy_hash_restarts_daemon_instead_of_node_reload", func(t *testing.T) {
+		home, _ := statusEnv(t)
+		binPath, _ := seedCachedBin(t, home, "new-tunn-binary-v2")
+		reloadCalls, _ := startFakeDaemonSockServer(t, `{"running":true,"mode":"launchd"}`)
+
+		_ = stubConnectNoop(t)
+		var gotCfg node.Config
+		var gotBin string
+		installCalls := 0
+		appDeps.InstallDaemon = func(cfg node.Config, bin string) (node.InstallResult, error) {
+			installCalls++
+			gotCfg = cfg
+			gotBin = bin
+			return node.InstallResult{Path: "/tmp/sh.tunn.client.plist"}, nil
+		}
+
+		var out, errb strings.Builder
+		if code := run([]string{"connect", "--shell", "zsh"}, &out, &errb); code != 0 {
+			t.Fatalf("connect exit = %d, want 0 (stderr=%q)", code, errb.String())
+		}
+		if installCalls != 1 || !gotCfg.ForceRestart || gotBin != binPath {
+			t.Fatalf("InstallDaemon = (calls=%d ForceRestart=%v bin=%q), want (1, true, %q)",
+				installCalls, gotCfg.ForceRestart, gotBin, binPath)
+		}
+		if got := reloadCalls.Load(); got != 0 {
+			t.Fatalf("POST /v1/node/reload calls = %d, want 0 when restarting legacy daemon", got)
+		}
+	})
 }
