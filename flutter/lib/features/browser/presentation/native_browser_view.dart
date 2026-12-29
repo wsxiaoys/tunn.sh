@@ -217,7 +217,11 @@ class NativeBrowserController implements BrowserWebViewDriver {
   TunnBrowserHostApi? _hostApi;
   int? _viewId;
   bool _hasAttached = false;
+  bool _disposed = false;
   String? _pendingLoadUrl;
+
+  /// Whether this controller has been disposed.
+  bool get isDisposed => _disposed;
 
   /// Minimum and maximum page zoom bounds enforced across iOS and Android.
   static const double minPageZoom = 0.5;
@@ -271,6 +275,9 @@ class NativeBrowserController implements BrowserWebViewDriver {
   /// view detaches the previous channel first. Any navigation queued while
   /// detached is flushed onto the newly attached channel.
   void attach(int viewId) {
+    if (_disposed) {
+      return;
+    }
     if (_viewId != null) {
       detachChannel();
       navigation.value = null;
@@ -306,6 +313,9 @@ class NativeBrowserController implements BrowserWebViewDriver {
   /// When [expectedViewId] is provided, only detaches if currently bound to
   /// that view id.
   void detachChannel({int? expectedViewId}) {
+    if (_disposed) {
+      return;
+    }
     final currentViewId = _viewId;
     if (currentViewId == null) {
       return;
@@ -325,6 +335,9 @@ class NativeBrowserController implements BrowserWebViewDriver {
   /// Unbinds the controller from its view and clears the last navigation state.
   /// Safe to call when nothing is attached.
   void detach() {
+    if (_disposed) {
+      return;
+    }
     _pendingLoadUrl = null;
     detachChannel();
     navigation.value = null;
@@ -340,6 +353,9 @@ class NativeBrowserController implements BrowserWebViewDriver {
   /// so a recovered navigation does not leave the banner over a working page.
   @override
   Future<void> loadUrl(String url) async {
+    if (_disposed) {
+      return;
+    }
     error.value = null;
     // A new navigation starts from a clean slate: the previous page's icon
     // must not be pinned onto the next page.
@@ -390,7 +406,12 @@ class NativeBrowserController implements BrowserWebViewDriver {
 
   /// Clears the last load failure.
   @override
-  void clearError() => error.value = null;
+  void clearError() {
+    if (_disposed) {
+      return;
+    }
+    error.value = null;
+  }
 
   /// Highlights every [query] match, scrolls the active one into view, and
   /// reports it. A no-op returning [BrowserFindResult.none] before [attach].
@@ -482,7 +503,11 @@ class NativeBrowserController implements BrowserWebViewDriver {
 
   /// Releases the channel, the notifiers, and the new-tab event stream.
   void dispose() {
+    if (_disposed) {
+      return;
+    }
     detach();
+    _disposed = true;
     unawaited(_openNewTab.close());
     unawaited(_chromeCollapsed.close());
     navigation.dispose();
@@ -491,6 +516,9 @@ class NativeBrowserController implements BrowserWebViewDriver {
   }
 
   void _handleNavigationState(BridgeBrowserNavigationState raw) {
+    if (_disposed) {
+      return;
+    }
     final state = BrowserNavigationState(
       url: raw.url,
       title: raw.title,
@@ -503,12 +531,15 @@ class NativeBrowserController implements BrowserWebViewDriver {
     // A committed or finished navigation means the previous failure no longer
     // applies; drop the stale error so the banner does not stick over a page
     // that has since loaded.
-    if (!state.isLoading && state.url.isNotEmpty) {
+    if (!_disposed && !state.isLoading && state.url.isNotEmpty) {
       error.value = null;
     }
   }
 
   void _handleLoadError(BridgeBrowserLoadError raw) {
+    if (_disposed) {
+      return;
+    }
     error.value = BrowserLoadError(
       url: raw.url,
       code: raw.code,
@@ -517,18 +548,27 @@ class NativeBrowserController implements BrowserWebViewDriver {
   }
 
   void _handleOpenNewTab(String url) {
+    if (_disposed) {
+      return;
+    }
     if (url.isNotEmpty && !_openNewTab.isClosed) {
       _openNewTab.add(url);
     }
   }
 
   void _handleChromeCollapsed(bool collapsed) {
+    if (_disposed) {
+      return;
+    }
     if (!_chromeCollapsed.isClosed) {
       _chromeCollapsed.add(collapsed);
     }
   }
 
   void _handleFavicon(String? iconDataUrl) {
+    if (_disposed) {
+      return;
+    }
     favicon.value = faviconDataUrl(iconDataUrl);
   }
 
@@ -616,6 +656,9 @@ class _NativeBrowserViewState extends State<NativeBrowserView> {
   int? _attachedViewId;
 
   void _handlePlatformViewCreated(int viewId) {
+    if (!mounted || widget.controller.isDisposed) {
+      return;
+    }
     _attachedViewId = viewId;
     widget.controller.attach(viewId);
   }
