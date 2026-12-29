@@ -91,7 +91,6 @@ enum HardwareKeyStore {
   static let p256CoordinateByteLength = 32
   static let p256UncompressedPublicKeyByteLength = 65
   static let p256SharedSecretByteLength = 32
-  static let p256RawSignatureByteLength = 64
   static let p256MaxDERSignatureByteLength = 128
 
   private static let sshKeyTypeECDSAP256 = "ecdsa-sha2-nistp256"
@@ -478,29 +477,6 @@ enum HardwareKeyStore {
   /// Validates and canonicalizes an ASN.1 DER X9.62 ECDSA-P256 signature.
   static func canonicalizeECDSAP256SignatureDER(_ der: Data) throws -> Data {
     let (r, s) = try parseECDSAP256SignatureDER(der)
-    return try encodeECDSAP256SignatureDER(r: r, s: s)
-  }
-
-  /// Converts an ASN.1 DER X9.62 ECDSA-P256 signature into raw 64-byte
-  /// big-endian `r(32) || s(32)` format.
-  static func derSignatureToRawRS(_ der: Data) throws -> Data {
-    let (r, s) = try parseECDSAP256SignatureDER(der)
-    var raw = Data(capacity: p256RawSignatureByteLength)
-    raw.append(r)
-    raw.append(s)
-    return raw
-  }
-
-  /// Converts a raw 64-byte big-endian `r(32) || s(32)` ECDSA-P256 signature
-  /// into canonical ASN.1 DER X9.62 (`SEQUENCE { INTEGER r, INTEGER s }`).
-  static func rawRSToDERSignature(_ raw: Data) throws -> Data {
-    guard raw.count == p256RawSignatureByteLength else {
-      throw HardwareKeyStoreError.invalidSignature(
-        "Expected 64-byte raw ECDSA-P256 signature (r || s), got \(raw.count) bytes."
-      )
-    }
-    let r = Data(raw.prefix(p256CoordinateByteLength))
-    let s = Data(raw.suffix(p256CoordinateByteLength))
     return try encodeECDSAP256SignatureDER(r: r, s: s)
   }
 

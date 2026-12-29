@@ -182,7 +182,6 @@ object HardwareKeyStore : HardwareKeyStoreApi {
     const val P256_COORDINATE_BYTE_LENGTH = 32
     const val P256_UNCOMPRESSED_PUBLIC_KEY_BYTE_LENGTH = 65
     const val P256_SHARED_SECRET_BYTE_LENGTH = 32
-    const val P256_RAW_SIGNATURE_BYTE_LENGTH = 64
     const val P256_MAX_DER_SIGNATURE_BYTE_LENGTH = 128
 
     // Security level constants matching android.security.keystore.KeyProperties
@@ -666,33 +665,6 @@ object HardwareKeyStore : HardwareKeyStoreApi {
      */
     fun canonicalizeECDSAP256SignatureDER(der: ByteArray): ByteArray {
         val (r, s) = parseECDSAP256SignatureDER(der)
-        return encodeECDSAP256SignatureDER(r, s)
-    }
-
-    /**
-     * Converts an ASN.1 DER X9.62 ECDSA-P256 signature into raw 64-byte
-     * big-endian `r(32) || s(32)` format.
-     */
-    fun derSignatureToRawRS(der: ByteArray): ByteArray {
-        val (r, s) = parseECDSAP256SignatureDER(der)
-        val raw = ByteArray(P256_RAW_SIGNATURE_BYTE_LENGTH)
-        System.arraycopy(r, 0, raw, 0, P256_COORDINATE_BYTE_LENGTH)
-        System.arraycopy(s, 0, raw, P256_COORDINATE_BYTE_LENGTH, P256_COORDINATE_BYTE_LENGTH)
-        return raw
-    }
-
-    /**
-     * Converts a raw 64-byte big-endian `r(32) || s(32)` ECDSA-P256 signature
-     * into canonical ASN.1 DER X9.62 (`SEQUENCE { INTEGER r, INTEGER s }`).
-     */
-    fun rawRSToDERSignature(raw: ByteArray): ByteArray {
-        if (raw.size != P256_RAW_SIGNATURE_BYTE_LENGTH) {
-            throw HardwareKeyStoreException.invalidSignature(
-                "Expected 64-byte raw ECDSA-P256 signature (r || s), got ${raw.size} bytes.",
-            )
-        }
-        val r = raw.copyOfRange(0, P256_COORDINATE_BYTE_LENGTH)
-        val s = raw.copyOfRange(P256_COORDINATE_BYTE_LENGTH, P256_RAW_SIGNATURE_BYTE_LENGTH)
         return encodeECDSAP256SignatureDER(r, s)
     }
 

@@ -187,10 +187,10 @@ class HardwareKeyStoreTest {
         }
     }
 
-    // MARK: - ASN.1 DER ECDSA Signature Conversion & Validation
+    // MARK: - ASN.1 DER ECDSA Signature Encoding & Validation
 
     @Test
-    fun derSignatureEncodeParseAndRawRSRoundTrip() {
+    fun derSignatureEncodeParseAndCanonicalizeRoundTrip() {
         // High-bit set (needs 0x00 DER prefix) + leading zeros (trimmed in DER).
         val r = ByteArray(32) { 0x11 }.apply { this[0] = 0x80.toByte() }
         val s = ByteArray(32).apply {
@@ -205,14 +205,6 @@ class HardwareKeyStoreTest {
 
         val canonical = HardwareKeyStore.canonicalizeECDSAP256SignatureDER(der)
         assertArrayEquals(der, canonical)
-
-        val rawRS = HardwareKeyStore.derSignatureToRawRS(der)
-        assertEquals(64, rawRS.size)
-        assertArrayEquals(r, rawRS.copyOfRange(0, 32))
-        assertArrayEquals(s, rawRS.copyOfRange(32, 64))
-
-        val reEncodedDer = HardwareKeyStore.rawRSToDERSignature(rawRS)
-        assertArrayEquals(der, reEncodedDer)
     }
 
     @Test

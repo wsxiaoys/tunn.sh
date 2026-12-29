@@ -1,4 +1,3 @@
-import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart';
 import 'package:tunn_app/core/domain/hardware_key_info.dart';
 import 'package:tunn_app/core/platform/key_bridge.g.dart';
@@ -82,10 +81,4 @@ HardwareKeyService defaultHardwareKeyService() =>
 /// Replaces the process-wide default [HardwareKeyService].
 void configureDefaultHardwareKeyService(HardwareKeyService? service) {
   _defaultHardwareKeyService = service;
-}
-
-/// Replaces the process-wide default [HardwareKeyService] in tests.
-@visibleForTesting
-void setDefaultHardwareKeyServiceForTesting(HardwareKeyService? service) {
-  configureDefaultHardwareKeyService(service);
 }

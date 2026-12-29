@@ -128,7 +128,6 @@ void main() {
             ],
           ),
         ]);
-        await controller.resetTerminalKeyboardRows();
         await controller.setTerminalMouseInput(false);
         await controller.setTerminalAutoResize(true);
         await controller.setTerminalInputLineMode(true);
@@ -137,7 +136,7 @@ void main() {
         await controller.recordTerminalRecentFolder('node-a', '/home/dev/app');
 
         expect(appThemeNotifications, 0);
-        expect(allNotifications, 10);
+        expect(allNotifications, 9);
       },
     );
 

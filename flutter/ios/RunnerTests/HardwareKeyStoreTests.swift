@@ -197,10 +197,10 @@ final class HardwareKeyStoreTests: XCTestCase {
     )
   }
 
-  // MARK: - ECDSA P-256 DER Canonicalization & Raw r||s Conversion
+  // MARK: - ECDSA P-256 DER Canonicalization & Validation
 
-  func testECDSASignatureDERCanonicalizationAndRawRSRoundTrip() throws {
-    // 1. Real CryptoKit signatures verify after DER canonicalization and DER <-> raw r||s round-trip.
+  func testECDSASignatureDERCanonicalizationAndRoundTrip() throws {
+    // 1. Real CryptoKit signatures verify after DER canonicalization.
     let key = P256.Signing.PrivateKey()
     let message = Data("tunn-hardware-key-sign-test".utf8)
     for _ in 0..<8 {
@@ -209,14 +209,7 @@ final class HardwareKeyStoreTests: XCTestCase {
       let canonical = try HardwareKeyStore.canonicalizeECDSAP256SignatureDER(der)
       XCTAssertEqual(canonical, der)
 
-      let rawRS = try HardwareKeyStore.derSignatureToRawRS(canonical)
-      XCTAssertEqual(rawRS.count, 64)
-      XCTAssertEqual(rawRS, sig.rawRepresentation)
-
-      let backToDER = try HardwareKeyStore.rawRSToDERSignature(rawRS)
-      XCTAssertEqual(backToDER, canonical)
-
-      let parsedSig = try P256.Signing.ECDSASignature(derRepresentation: backToDER)
+      let parsedSig = try P256.Signing.ECDSASignature(derRepresentation: canonical)
       XCTAssertTrue(key.publicKey.isValidSignature(parsedSig, for: message))
     }
 
@@ -236,8 +229,6 @@ final class HardwareKeyStoreTests: XCTestCase {
     let (parsedR, parsedS) = try HardwareKeyStore.parseECDSAP256SignatureDER(derEdge)
     XCTAssertEqual(parsedR, Data(highBitR))
     XCTAssertEqual(parsedS, Data(leadingZeroS))
-    XCTAssertEqual(try HardwareKeyStore.derSignatureToRawRS(derEdge), Data(highBitR + leadingZeroS))
-    XCTAssertEqual(try HardwareKeyStore.rawRSToDERSignature(Data(highBitR + leadingZeroS)), derEdge)
   }
 
   func testECDSASignatureDERRejectsMalformedAndOutOfRangeInputs() {
@@ -257,8 +248,6 @@ final class HardwareKeyStoreTests: XCTestCase {
     let oneData = Data([UInt8](repeating: 0, count: 31) + [1])
     XCTAssertThrowsError(try HardwareKeyStore.encodeECDSAP256SignatureDER(r: orderData, s: oneData))
     XCTAssertThrowsError(try HardwareKeyStore.encodeECDSAP256SignatureDER(r: oneData, s: orderData))
-    // Wrong raw r||s length.
-    XCTAssertThrowsError(try HardwareKeyStore.rawRSToDERSignature(Data(repeating: 1, count: 63)))
   }
 
   // MARK: - Key ID Validation & Fail-Closed Entitlements
