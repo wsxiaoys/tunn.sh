@@ -15,9 +15,45 @@ import (
 // same connection can report that shell's state and drive its muxer's tabs.
 // At most one login is tracked: a second shell replaces the first.
 type connState struct {
-	mu    sync.Mutex
-	shell *session
-	fp    string // authenticated caller key fingerprint (SHA256:...); immutable after creation
+	mu               sync.Mutex
+	shell            *session
+	fp               string // authenticated caller key fingerprint (SHA256:...); immutable after creation
+	transportTracked bool
+	transportUp      bool
+	sftps            map[*sftpDisconnectWatch]struct{}
+}
+
+func newConnState(fp string) *connState {
+	return &connState{fp: fp, transportUp: true}
+}
+
+func (c *connState) setTransport(up bool) {
+	c.mu.Lock()
+	c.transportTracked = true
+	c.transportUp = up
+	for w := range c.sftps {
+		w.onTransport(up)
+	}
+	c.mu.Unlock()
+}
+
+func (c *connState) registerSFTP(w *sftpDisconnectWatch) {
+	c.mu.Lock()
+	if c.sftps == nil {
+		c.sftps = map[*sftpDisconnectWatch]struct{}{}
+	}
+	c.sftps[w] = struct{}{}
+	if c.transportTracked && !c.transportUp {
+		w.onTransport(false)
+	}
+	c.mu.Unlock()
+}
+
+func (c *connState) unregisterSFTP(w *sftpDisconnectWatch) {
+	c.mu.Lock()
+	delete(c.sftps, w)
+	w.stop()
+	c.mu.Unlock()
 }
 
 func (c *connState) setShell(s *session) {

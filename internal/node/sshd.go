@@ -203,6 +203,15 @@ type innerServer struct {
 	// handshakeTimeout overrides sshHandshakeTimeout when > 0 (test seam).
 	handshakeTimeout time.Duration
 
+	// sftpDisconnectGrace overrides defaultSFTPDisconnectGrace when > 0 (test seam).
+	sftpDisconnectGrace time.Duration
+
+	// sftpHome overrides userHomeDir() for SFTP sessions when non-empty (test seam).
+	sftpHome string
+
+	// activeSFTP counts currently serving SFTP subsystem channels.
+	activeSFTP atomic.Int64
+
 	// quietWatch is set while the quiet-watch goroutine runs, so an armed build
 	// starts at most one.
 	quietWatch bool
@@ -835,7 +844,16 @@ func (s *innerServer) serveConn(c net.Conn) {
 	if sc.Permissions != nil {
 		fp = sc.Permissions.Extensions["fp"]
 	}
-	cs := &connState{fp: fp} // Bind the resumed session (if this conn is one) to the caller's key
+	cs := newConnState(fp)
+	if obs := findTransportObserver(c); obs != nil {
+		// Start pessimistic before registering: VirtualConn.OnTransport calls
+		// back synchronously with true if a transport is already up, so we
+		// cannot miss a detach between NewServerConn and registration.
+		cs.setTransport(false)
+		obs.OnTransport(cs.setTransport)
+		defer obs.OnTransport(nil)
+	}
+	// Bind the resumed session (if this conn is one) to the caller's key
 	// fingerprint, so setKeys can revoke it — active or detached — when the
 	// key is removed. A bare (non-resume) conn has no VirtualConn to bind.
 	s.bindSSHResumeOwner(c, sc)
@@ -854,6 +872,24 @@ func (s *innerServer) serveConn(c net.Conn) {
 			_ = nc.Reject(ssh.Prohibited, "tunn: unsupported channel type")
 		}
 	}
+}
+
+type transportObserver interface {
+	OnTransport(func(up bool))
+}
+
+func findTransportObserver(c net.Conn) transportObserver {
+	for c != nil {
+		if obs, ok := c.(transportObserver); ok {
+			return obs
+		}
+		if u, ok := c.(interface{ Unwrap() net.Conn }); ok {
+			c = u.Unwrap()
+			continue
+		}
+		break
+	}
+	return nil
 }
 
 // handleGlobalRequests answers the connection's global requests. OpenSSH
