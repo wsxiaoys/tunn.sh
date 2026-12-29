@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
+	tunndial "tunn.sh/internal/x/link/dial"
 	"tunn.sh/internal/x/link/linktest"
 	"tunn.sh/internal/x/link/listener"
 )
@@ -386,4 +388,106 @@ func armPeerRelayPair(t *testing.T, r *innerServer, dlR *listener.Listener, b *i
 	}); !resp.OK {
 		t.Fatalf("arm target: %+v", resp)
 	}
+}
+
+type resumeTestTransport struct {
+	*linktest.StubRelayTransport
+	srv     *innerServer
+	mu      sync.Mutex
+	offline bool
+	last    net.Conn
+	dials   int
+	fails   int
+}
+
+type pipeDuplex struct{ net.Conn }
+
+func (pipeDuplex) CloseWrite() error { return nil }
+
+func newResumeTestTransport(srv *innerServer) *resumeTestTransport {
+	u := &resumeTestTransport{srv: srv}
+	u.StubRelayTransport = &linktest.StubRelayTransport{
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+			hostKey := u.srv.hostKeyString()
+			return &linktest.PunchFunc{
+				ExchangeFn: func(link.PunchReq) (link.PunchResp, error) {
+					return link.PunchResp{OK: true, Resume: true, HostKey: hostKey}, nil
+				},
+			}, nil
+		},
+		DialRelayFn: func(context.Context) (link.Duplex, error) {
+			u.mu.Lock()
+			off := u.offline
+			if off {
+				u.fails++
+				u.mu.Unlock()
+				return nil, errors.New("offline")
+			}
+			u.mu.Unlock()
+
+			cc, sc := net.Pipe()
+			go u.srv.serveStream(sc)
+			if err := proto.WriteStreamHeader(cc, proto.StreamSSHResume); err != nil {
+				_ = cc.Close()
+				return nil, err
+			}
+			u.mu.Lock()
+			u.last = cc
+			u.dials++
+			u.mu.Unlock()
+			return pipeDuplex{cc}, nil
+		},
+	}
+	return u
+}
+
+func (u *resumeTestTransport) setOffline(v bool) {
+	u.mu.Lock()
+	u.offline = v
+	u.mu.Unlock()
+}
+
+func (u *resumeTestTransport) cut() {
+	u.mu.Lock()
+	c := u.last
+	u.mu.Unlock()
+	if c != nil {
+		_ = c.Close()
+	}
+}
+
+func (u *resumeTestTransport) counts() (dials, fails int) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.dials, u.fails
+}
+
+func dialSSHOverResume(t *testing.T, srv *innerServer, tr *resumeTestTransport, k ssh.Signer, probeCh <-chan struct{}) *ssh.Client {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	conn, err := tunndial.Dial(ctx, tunndial.Config{
+		Relay:          "127.0.0.1:2222",
+		Target:         "node.tunn",
+		StunPrimary:    "off",
+		DisableMDNS:    true,
+		Log:            io.Discard,
+		RelayTransport: tr,
+		Probe:          probeCh,
+	})
+	if err != nil {
+		t.Fatalf("dial.Dial(resume): %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	sc, chans, reqs, err := ssh.NewClientConn(conn, "tunn.sh", &ssh.ClientConfig{
+		User:            "x",
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(k)},
+		HostKeyCallback: ssh.FixedHostKey(srv.hostKey.PublicKey()),
+	})
+	if err != nil {
+		t.Fatalf("inner ssh over resume: %v", err)
+	}
+	cl := ssh.NewClient(sc, chans, reqs)
+	t.Cleanup(func() { _ = cl.Close() })
+	return cl
 }

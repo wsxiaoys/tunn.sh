@@ -263,9 +263,9 @@ func TestWindowsSFTPDisconnectReleasesNTFSFileLock(t *testing.T) {
 	srv.sftpDisconnectGrace = 500 * time.Millisecond
 	startNodeListener(t, srv)
 
-	tr := newSFTPResumeTransport(srv)
+	tr := newResumeTestTransport(srv)
 	probeCh := make(chan struct{}, 1)
-	cl := dialSSHOverSFTPResume(t, srv, tr, k, probeCh)
+	cl := dialSSHOverResume(t, srv, tr, k, probeCh)
 
 	sc, err := sftp.NewClient(cl)
 	if err != nil {

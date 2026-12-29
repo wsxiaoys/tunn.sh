@@ -104,7 +104,7 @@ func TestSSHHandshakeTimeout(t *testing.T) {
 			}
 		})
 
-		tr := newUpgradeResumeTransport(srv)
+		tr := newResumeTestTransport(srv)
 		dialCtx, dialCancel := context.WithCancel(context.Background())
 		t.Cleanup(dialCancel)
 		clientConn, err := tunndial.Dial(dialCtx, tunndial.Config{
