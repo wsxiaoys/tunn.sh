@@ -24,6 +24,7 @@ type connectOpts struct {
 	shell        string
 	code         string // invite code; forwarded to local `tunn connect --code` unless --enroll-only
 	ticket       string // stateless enrollment ticket; consumed server-side
+	oidc         string // OIDC JWT enrollment token; forwarded to local `tunn connect --oidc` unless --enroll-only
 	enrollTicket string // server-minted self-enroll ticket forwarded as --enroll-ticket
 	name         string // node name
 	enrollOnly   bool   // perform enrollment only and emit JSON status (no bootstrap script)
@@ -56,12 +57,13 @@ func parseConnectArgs(raw string) (connectOpts, error) {
 	}
 	isFlag := func(w string) bool {
 		switch w {
-		case "--foreground", "-foreground", "--shell", "-shell", "--code", "-code", "--ticket", "-ticket", "--name", "-name", "--enroll-only", "-enroll-only", "--ps1", "-ps1", "--system", "-system", "--session", "-session":
+		case "--foreground", "-foreground", "--shell", "-shell", "--code", "-code", "--ticket", "-ticket", "--oidc", "-oidc", "--name", "-name", "--enroll-only", "-enroll-only", "--ps1", "-ps1", "--system", "-system", "--session", "-session":
 			return true
 		}
 		return strings.HasPrefix(w, "--shell=") || strings.HasPrefix(w, "-shell=") ||
 			strings.HasPrefix(w, "--code=") || strings.HasPrefix(w, "-code=") ||
 			strings.HasPrefix(w, "--ticket=") || strings.HasPrefix(w, "-ticket=") ||
+			strings.HasPrefix(w, "--oidc=") || strings.HasPrefix(w, "-oidc=") ||
 			strings.HasPrefix(w, "--name=") || strings.HasPrefix(w, "-name=")
 	}
 	// isShellBoundary reports whether words[j] starts a new connect flag rather
@@ -132,6 +134,20 @@ func parseConnectArgs(raw string) (connectOpts, error) {
 			}
 			o.ticket = words[i+1].s
 			i++
+		case strings.HasPrefix(w, "--oidc=") || strings.HasPrefix(w, "-oidc="):
+			_, o.oidc, _ = strings.Cut(w, "=")
+			if strings.TrimSpace(o.oidc) == "" {
+				return o, errors.New("--oidc needs a JWT token")
+			}
+		case w == "--oidc" || w == "-oidc":
+			if i+1 >= len(words) {
+				return o, errors.New("--oidc needs a JWT token")
+			}
+			o.oidc = words[i+1].s
+			if strings.TrimSpace(o.oidc) == "" {
+				return o, errors.New("--oidc needs a JWT token")
+			}
+			i++
 		case strings.HasPrefix(w, "--name=") || strings.HasPrefix(w, "-name="):
 			_, rawName, _ := strings.Cut(w, "=")
 			rawName = strings.TrimSpace(rawName)
@@ -171,14 +187,28 @@ func parseConnectArgs(raw string) (connectOpts, error) {
 	}
 	o.code = pair.NormalizeCode(o.code)
 	o.ticket = strings.TrimSpace(o.ticket)
-	if o.code != "" && o.ticket != "" {
-		return o, errors.New("--code and --ticket cannot be used together")
+	o.oidc = strings.TrimSpace(o.oidc)
+	joinCount := 0
+	if o.code != "" {
+		joinCount++
+	}
+	if o.ticket != "" {
+		joinCount++
+	}
+	if o.oidc != "" {
+		joinCount++
+	}
+	if joinCount > 1 {
+		if o.code != "" && o.ticket != "" && o.oidc == "" {
+			return o, errors.New("--code and --ticket cannot be used together")
+		}
+		return o, errors.New("--code, --ticket, and --oidc cannot be used together")
 	}
 	if o.system && o.session {
 		return o, errors.New("--system and --session cannot be used together")
 	}
-	if o.enrollOnly && o.code == "" && o.ticket == "" {
-		return o, errors.New("--enroll-only requires --code or --ticket")
+	if o.enrollOnly && joinCount == 0 {
+		return o, errors.New("--enroll-only requires --code, --ticket, or --oidc")
 	}
 	return o, nil
 }
@@ -251,7 +281,7 @@ func (s *Server) cmdConnect(sess ssh.Session, res store.LookupResult, ok bool) i
 		return 2
 	}
 	key := sessionKey(sess)
-	hasJoin := opts.code != "" || opts.ticket != ""
+	hasJoin := opts.code != "" || opts.ticket != "" || opts.oidc != ""
 	switch {
 	case ok && res.IsNode() && !hasJoin:
 		// Already a node: rename if --name requests a different name, then
@@ -264,11 +294,11 @@ func (s *Server) cmdConnect(sess ssh.Session, res store.LookupResult, ok bool) i
 		}
 		fmt.Fprint(sess, connectScript(s.Public, s.clients, s.DownloadBaseURL, opts))
 		return 0
-	case ok && res.IsNode() && hasJoin && !(opts.enrollOnly && opts.ticket != ""):
-		// Already a node in a room: refuse --code/--ticket without consuming it.
-		// Same-room --enroll-only --ticket is allowed through to cmdTicket so
-		// Device self-enroll re-runs stay idempotent (while cross-room tickets
-		// still fail with ErrKeyTaken inside cmdTicket).
+	case ok && res.IsNode() && hasJoin && !(opts.enrollOnly && (opts.ticket != "" || opts.oidc != "")):
+		// Already a node in a room: refuse --code/--ticket/--oidc without
+		// consuming it. Same-room --enroll-only --ticket/--oidc is allowed
+		// through so re-runs stay idempotent (while cross-room tokens still
+		// fail with ErrKeyTaken).
 		if opts.enrollOnly {
 			fmt.Fprintf(sess.Stderr(), "tunn.sh: this machine's SSH key is already enrolled as node %s in room %s\n", res.Node.Name, res.Room.ID)
 			return 1
@@ -303,11 +333,196 @@ func (s *Server) cmdConnect(sess ssh.Session, res store.LookupResult, ok bool) i
 		return 0
 	case opts.ticket != "":
 		return s.cmdTicket(sess, key, opts, res, ok)
+	case opts.oidc != "":
+		return s.cmdOIDC(sess, key, opts, res, ok)
 	}
 	// An unknown key without a code: the plain denial. (A device without a
 	// code mints a self-enroll ticket above.)
 	fmt.Fprint(sess, connectDeniedScript(s.Public, key, opts.ps1))
 	return 0
+}
+
+// cmdOIDC implements the two-door OIDC enrollment flow:
+//   - Door 1 (`connect --oidc <jwt>` without `--enroll-only`): verifies the JWT
+//     and Room.OIDC rule WITHOUT claiming jti, then emits the bootstrap script
+//     forwarding `--oidc <jwt>` (and `--name` if set) to local `tunn connect`.
+//   - Door 2 (`connect --enroll-only --oidc <jwt>`): verifies the JWT and
+//     Room.OIDC rule, atomically claims jti across edges, enrolls key as a
+//     restricted node (always Restricted: true) with Upstream set to the
+//     issuer's upstream name, releases jti on transient storage failures, and
+//     emits JSON enrollResult.
+func (s *Server) cmdOIDC(sess ssh.Session, key string, opts connectOpts, existing store.LookupResult, hasExisting bool) int {
+	fail := func(reason string) int {
+		if opts.enrollOnly {
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: %s\n", reason)
+			return 1
+		}
+		fmt.Fprint(sess, connectInviteErrorScript(s.Public, reason, opts.ps1))
+		return 0
+	}
+	if s.oidcLimiter != nil {
+		if allowed, scope := s.oidcLimiter.allow(sess.RemoteAddr()); !allowed {
+			s.metrics.IncPairAttempt("rate_limited_" + scope)
+			slog.Warn("oidc enrollment rate limited", "scope", scope, "ip", clientIP(sess.RemoteAddr()), "fp", fingerprint(sess.PublicKey()))
+			return fail("too many OIDC enrollment attempts; please try again later")
+		}
+	}
+	now := time.Now()
+	verified, err := s.verifyOIDCToken(sess.Context(), opts.oidc, now)
+	if err != nil {
+		s.metrics.IncPairAttempt(oidcErrorResult(err))
+		return fail(oidcReason(err, ""))
+	}
+	room, found, err := s.Mesh.Store.Room(verified.RoomID)
+	if err != nil {
+		s.metrics.IncPairAttempt(oidcErrorResult(err))
+		return fail(oidcReason(err, ""))
+	}
+	if !found {
+		s.metrics.IncPairAttempt(oidcErrorResult(store.ErrNoRoom))
+		return fail(oidcReason(store.ErrNoRoom, ""))
+	}
+	if _, matched := matchOIDCRule(room.OIDC, verified.Issuer.issuer, verified.Claims); !matched {
+		s.metrics.IncPairAttempt(oidcErrorResult(errOIDCRuleMismatch))
+		return fail(oidcReason(errOIDCRuleMismatch, ""))
+	}
+	if !opts.enrollOnly {
+		fmt.Fprint(sess, connectScript(s.Public, s.clients, s.DownloadBaseURL, opts))
+		return 0
+	}
+	ttl := verified.Exp.Sub(now) + oidcClockSkew
+	if ttl < oidcClockSkew {
+		ttl = oidcClockSkew
+	}
+	claimed, err := s.Mesh.ClaimOIDCJTI(verified.JTI, ttl)
+	if err != nil {
+		s.metrics.IncPairAttempt(oidcErrorResult(err))
+		return fail(oidcReason(err, ""))
+	}
+	if !claimed {
+		s.metrics.IncPairAttempt(oidcErrorResult(errOIDCReplay))
+		return fail(oidcReason(errOIDCReplay, ""))
+	}
+	hostKey := ""
+	if isEd25519PublicKey(sess.PublicKey()) {
+		hostKey = key
+	}
+	nd, err := s.Mesh.EnrollNode(verified.RoomID, key, store.EnrollNodeOptions{
+		Name:                  opts.name,
+		HostKey:               hostKey,
+		Restricted:            true,
+		Upstream:              verified.Issuer.upstream,
+		SuffixOnClash:         true,
+		RotateMatchingHostKey: hostKey != "",
+	})
+	if err != nil {
+		if isTransientOIDCEnrollError(err) {
+			if rerr := s.Mesh.ReleaseOIDCJTI(verified.JTI); rerr != nil {
+				slog.Warn("oidc jti release failed after transient enroll error", "room", verified.RoomID, "err", rerr)
+			}
+		}
+		s.metrics.IncPairAttempt(oidcErrorResult(err))
+		roomID := s.inviteRoomID(err, key)
+		return fail(oidcReason(err, roomID))
+	}
+	if hasExisting && existing.IsNode() && existing.Room.ID == verified.RoomID && opts.name != "" && opts.name != nd.Name {
+		updated, uerr := s.Mesh.UpdateNode(verified.RoomID, nd.Name, opts.name)
+		if uerr != nil {
+			s.metrics.IncPairAttempt(oidcErrorResult(uerr))
+			return fail(oidcReason(uerr, ""))
+		}
+		nd = updated
+	}
+	s.metrics.IncPairAttempt("ok")
+	return writeJSON(sess, enrollResult{
+		Name:       nd.Name,
+		Room:       verified.RoomID,
+		Restricted: nd.Restricted,
+	})
+}
+
+func isTransientOIDCEnrollError(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch {
+	case errors.Is(err, store.ErrNoRoom),
+		errors.Is(err, store.ErrKeyTaken),
+		errors.Is(err, store.ErrNameTaken),
+		errors.Is(err, store.ErrBadName),
+		errors.Is(err, store.ErrAmbiguousHostKey):
+		return false
+	default:
+		return true
+	}
+}
+
+func oidcErrorResult(err error) string {
+	switch {
+	case errors.Is(err, errOIDCExpired):
+		return "expired"
+	case errors.Is(err, errOIDCNotYetValid):
+		return "not_yet_valid"
+	case errors.Is(err, errOIDCUnknownIssuer):
+		return "unknown_issuer"
+	case errors.Is(err, errOIDCBadAudience):
+		return "bad_audience"
+	case errors.Is(err, errOIDCReplay):
+		return "replay"
+	case errors.Is(err, errOIDCRuleMismatch):
+		return "rule_mismatch"
+	case errors.Is(err, errOIDCJWKSUnavailable):
+		return "jwks_unavailable"
+	case errors.Is(err, errOIDCInvalid):
+		return "invalid"
+	case errors.Is(err, store.ErrNoRoom):
+		return "no_room"
+	case errors.Is(err, store.ErrKeyTaken):
+		return "key_taken"
+	case errors.Is(err, store.ErrNameTaken):
+		return "name_taken"
+	case errors.Is(err, store.ErrAmbiguousHostKey):
+		return "ambiguous_host_key"
+	case errors.Is(err, store.ErrUnavailable):
+		return "unavailable"
+	default:
+		return "error"
+	}
+}
+
+func oidcReason(err error, roomID string) string {
+	switch {
+	case errors.Is(err, errOIDCExpired):
+		return "this OIDC token has expired"
+	case errors.Is(err, errOIDCNotYetValid):
+		return "this OIDC token is not yet valid"
+	case errors.Is(err, errOIDCUnknownIssuer):
+		return "this OIDC token issuer is not trusted"
+	case errors.Is(err, errOIDCBadAudience):
+		return "this OIDC token audience is invalid"
+	case errors.Is(err, errOIDCReplay):
+		return "this OIDC token has already been used"
+	case errors.Is(err, errOIDCRuleMismatch):
+		return "this OIDC token does not match any room trust rule"
+	case errors.Is(err, errOIDCJWKSUnavailable):
+		return "OIDC signing keys are temporarily unavailable; try again shortly"
+	case errors.Is(err, errOIDCInvalid):
+		return "this OIDC token is invalid"
+	case errors.Is(err, store.ErrNoRoom):
+		return "this OIDC token's room no longer exists"
+	case errors.Is(err, store.ErrKeyTaken):
+		if roomID != "" {
+			return "this machine's key already belongs to room " + roomID + "; close that room in its TUI (x) to release the key"
+		}
+		return "this machine's key already belongs to another room"
+	case errors.Is(err, store.ErrNameTaken):
+		return "that node name is already used in this room"
+	case errors.Is(err, store.ErrAmbiguousHostKey):
+		return "multiple nodes in this room share this machine's host key; remove duplicate nodes before re-enrolling"
+	case errors.Is(err, store.ErrUnavailable):
+		return store.ErrUnavailable.Error()
+	}
+	return err.Error()
 }
 
 // cmdTicket verifies a stateless enrollment ticket and atomically enrolls key

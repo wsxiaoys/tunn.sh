@@ -1,7 +1,9 @@
 package store
 
 import (
+	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -32,6 +34,58 @@ func sortDevices(ds []Device) {
 
 func sortNodes(ns []Node) {
 	sort.Slice(ns, func(i, j int) bool { return ns[i].Name < ns[j].Name })
+}
+
+func sortOIDCRules(rules []OIDCRule) {
+	sort.Slice(rules, func(i, j int) bool { return rules[i].Name < rules[j].Name })
+}
+
+func prepareOIDCRule(rule OIDCRule, now time.Time) (OIDCRule, error) {
+	rule.Name = strings.TrimSpace(rule.Name)
+	rule.Issuer = strings.TrimSpace(rule.Issuer)
+	if rule.Name == "" {
+		return OIDCRule{}, errors.New("store: oidc rule name is required")
+	}
+	if rule.Issuer == "" {
+		return OIDCRule{}, errors.New("store: oidc rule issuer is required")
+	}
+	if len(rule.Claims) == 0 {
+		rule.Claims = nil
+	} else {
+		rule.Claims = maps.Clone(rule.Claims)
+	}
+	if rule.Added.IsZero() {
+		rule.Added = now
+	}
+	return rule, nil
+}
+
+// ensureOIDCRule idempotently ensures rule exists in r.OIDC. If a rule with
+// the same Name already has identical Issuer and Claims, or another rule
+// already has identical Issuer and Claims, it returns changed=false without
+// advancing Room.Rev.
+func (r *Room) ensureOIDCRule(rule OIDCRule) (roomDelta, error) {
+	for i, existing := range r.OIDC {
+		if existing.Name == rule.Name {
+			if existing.Issuer == rule.Issuer && maps.Equal(existing.Claims, rule.Claims) {
+				return roomDelta{}, nil
+			}
+			updated := rule
+			updated.Claims = maps.Clone(rule.Claims)
+			r.OIDC[i] = updated
+			return roomDelta{changed: true}, nil
+		}
+	}
+	for _, existing := range r.OIDC {
+		if existing.Issuer == rule.Issuer && maps.Equal(existing.Claims, rule.Claims) {
+			return roomDelta{}, nil
+		}
+	}
+	added := rule
+	added.Claims = maps.Clone(rule.Claims)
+	r.OIDC = append(r.OIDC, added)
+	sortOIDCRules(r.OIDC)
+	return roomDelta{changed: true}, nil
 }
 
 func validateName(name string) error {

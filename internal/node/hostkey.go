@@ -84,6 +84,7 @@ func effectiveSSH(cfg Config) []string {
 type EnrollOptions struct {
 	Ticket string    // self-enrollment ticket (--enroll-ticket, sent as --ticket)
 	Code   string    // room invite code (--code)
+	OIDC   string    // OIDC JWT enrollment token (--oidc)
 	Name   string    // optional node name (--name)
 	Stderr io.Writer // live progress / error output stream from the relay
 }
@@ -122,9 +123,20 @@ func (e *EnrollError) Unwrap() error { return e.Err }
 func Enroll(ctx context.Context, cfg Config, opts EnrollOptions) (EnrollResult, error) {
 	ticket := strings.TrimSpace(opts.Ticket)
 	code := strings.TrimSpace(opts.Code)
+	oidc := strings.TrimSpace(opts.OIDC)
 	name := strings.TrimSpace(opts.Name)
-	if (ticket == "") == (code == "") {
-		return EnrollResult{}, errors.New("enroll: exactly one of --enroll-ticket or --code is required")
+	methods := 0
+	if ticket != "" {
+		methods++
+	}
+	if code != "" {
+		methods++
+	}
+	if oidc != "" {
+		methods++
+	}
+	if methods != 1 {
+		return EnrollResult{}, errors.New("enroll: exactly one of --enroll-ticket, --code, or --oidc is required")
 	}
 	if strings.TrimSpace(cfg.DataDir) == "" {
 		return EnrollResult{}, errors.New("enroll: no data dir ($TUNN_DATA, $XDG_DATA_HOME and $HOME all unset)")
@@ -134,7 +146,7 @@ func Enroll(ctx context.Context, cfg Config, opts EnrollOptions) (EnrollResult, 
 		return EnrollResult{}, fmt.Errorf("enroll host key: %w", err)
 	}
 
-	remote := enrollRemoteArgs(ticket, code, name)
+	remote := enrollRemoteArgs(ticket, code, oidc, name)
 	policy := cfg.hooks.ssh443Policy(cfg.DataDir)
 	can443 := ssh443Applies(cfg)
 
@@ -185,13 +197,16 @@ func Enroll(ctx context.Context, cfg Config, opts EnrollOptions) (EnrollResult, 
 	return res, nil
 }
 
-func enrollRemoteArgs(ticket, code, name string) []string {
+func enrollRemoteArgs(ticket, code, oidc, name string) []string {
 	remote := []string{"connect", "--enroll-only"}
 	if ticket != "" {
 		remote = append(remote, "--ticket", shQuoteSafeToken(ticket))
 	}
 	if code != "" {
 		remote = append(remote, "--code", shQuoteSafeToken(code))
+	}
+	if oidc != "" {
+		remote = append(remote, "--oidc", shQuoteSafeToken(oidc))
 	}
 	if name != "" {
 		remote = append(remote, "--name", shQuoteSafeToken(name))

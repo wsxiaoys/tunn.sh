@@ -717,7 +717,7 @@ func TestConnectEnrollOnlyEdgeCases(t *testing.T) {
 	// 1. Missing --code/--ticket returns exit 2 on stderr (empty stdout).
 	unkSigner, _ := mintSigner(t)
 	uc := dialSSH(t, h.addr, unkSigner)
-	if out, stderr, code := runSSH(t, uc, "connect --enroll-only"); code != 2 || out != "" || !strings.Contains(stderr, "--enroll-only requires --code or --ticket") {
+	if out, stderr, code := runSSH(t, uc, "connect --enroll-only"); code != 2 || out != "" || !strings.Contains(stderr, "--enroll-only requires --code, --ticket, or --oidc") {
 		t.Fatalf("enroll-only without join = (%d, out=%q, err=%q)", code, out, stderr)
 	}
 

@@ -160,7 +160,7 @@ func TestExposeDisabledAndUserGate(t *testing.T) {
 		if s.Expose.Count() != 0 {
 			t.Fatalf("Expose.Count() = %d, want 0", s.Expose.Count())
 		}
-		if _, err := parseExecUpstreams(map[string]ExecUpstreamSpec{"expose": {URL: "http://127.0.0.1:9999"}}); err == nil {
+		if _, _, err := parseExecUpstreams(map[string]ExecUpstreamSpec{"expose": {URL: "http://127.0.0.1:9999"}}, Public{}); err == nil {
 			t.Fatal("expected parseExecUpstreams to reject reserved username expose")
 		}
 	})

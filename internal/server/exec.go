@@ -123,6 +123,27 @@ func (s *Server) cmdExec(sess ssh.Session, user string, upstream *ExecUpstream, 
 		return 1
 	}
 
+	if upstream.hasCap(ExecCapOIDC) && upstream.Issuer != "" {
+		hasRule := false
+		for _, r := range res.Room.OIDC {
+			if r.Issuer == upstream.Issuer && len(r.Claims) == 0 {
+				hasRule = true
+				break
+			}
+		}
+		if !hasRule {
+			if err := s.Mesh.EnsureOIDCRule(res.Room.ID, store.OIDCRule{
+				Name:   user,
+				Issuer: upstream.Issuer,
+				Added:  time.Now().UTC(),
+			}); err != nil {
+				slog.Warn("exec oidc auto-bind failed", "user", user, "room", res.Room.ID, "issuer", upstream.Issuer, "err", err)
+				fmt.Fprintf(sess.Stderr(), "tunn.sh: failed to bind %s OIDC trust rule\n", user)
+				return 1
+			}
+		}
+	}
+
 	if args == nil {
 		args = []string{}
 	}

@@ -7,7 +7,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 	"unicode"
@@ -78,7 +77,7 @@ func (s *Server) wakeIfOffline(ctx context.Context, callerKey, host string, offl
 
 	sfKey := res.Room.ID + "\x00" + nd.Name
 	ch := s.wakeGroup.DoChan(sfKey, func() (any, error) {
-		return nil, s.runWake(res.Room.ID, res.Room.Rev, nd.Key, nd.Name, upstreamKey, upstreamTarget, upstream.URL, baseline, hasBaseline)
+		return nil, s.runWake(res.Room.ID, res.Room.Rev, nd.Key, nd.Name, upstreamKey, upstreamTarget, upstream, baseline, hasBaseline)
 	})
 	select {
 	case <-ctx.Done():
@@ -111,7 +110,7 @@ func (s *Server) wakeOffline(ctx context.Context, callerKey, host string) (*mesh
 	return s.Mesh.Resolve(callerKey, host)
 }
 
-func (s *Server) runWake(roomID string, roomRev uint64, nodeKey, nodeName, upstreamKey, upstreamTarget string, upstreamURL *url.URL, baseline string, hasBaseline bool) error {
+func (s *Server) runWake(roomID string, roomRev uint64, nodeKey, nodeName, upstreamKey, upstreamTarget string, upstream *ExecUpstream, baseline string, hasBaseline bool) error {
 	baseCtx := s.lifecycleContext()
 	if err := baseCtx.Err(); err != nil {
 		return err
@@ -122,14 +121,18 @@ func (s *Server) runWake(roomID string, roomRev uint64, nodeKey, nodeName, upstr
 	if s.nodeAttachedSince(roomID, nodeKey, baseline, hasBaseline) {
 		return nil
 	}
-	ticket, err := s.mintTicket(roomID, roomRev, "", execTicketTTL)
-	if err != nil {
-		slog.Warn("wake ticket mint failed", "upstream", upstreamKey, "room", roomID, "node", nodeName, "err", err)
-		return &wakeError{msg: fmt.Sprintf("tunn.sh: failed to mint enrollment ticket for %s", nodeName)}
+	var ticket string
+	if upstream.Ticket {
+		var err error
+		ticket, err = s.mintTicket(roomID, roomRev, "", execTicketTTL)
+		if err != nil {
+			slog.Warn("wake ticket mint failed", "upstream", upstreamKey, "room", roomID, "node", nodeName, "err", err)
+			return &wakeError{msg: fmt.Sprintf("tunn.sh: failed to mint enrollment ticket for %s", nodeName)}
+		}
 	}
 	reqCtx, reqCancel := context.WithTimeout(baseCtx, wakeHTTPRequestTimeout)
 	defer reqCancel()
-	req, err := s.buildExecRequest(reqCtx, upstreamURL, execPath, execRequest{
+	req, err := s.buildExecRequest(reqCtx, upstream.URL, execPath, execRequest{
 		User:   upstreamKey,
 		RoomID: roomID,
 		Ticket: ticket,

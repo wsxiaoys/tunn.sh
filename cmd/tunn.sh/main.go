@@ -368,6 +368,7 @@ func parseExecUpstreams(raw string) (map[string]server.ExecUpstreamSpec, error) 
 				URL    string   `json:"url"`
 				Ticket bool     `json:"ticket"`
 				Caps   []string `json:"caps"`
+				Issuer string   `json:"issuer"`
 			}
 			dec := json.NewDecoder(bytes.NewReader(val))
 			dec.DisallowUnknownFields()
@@ -380,13 +381,14 @@ func parseExecUpstreams(raw string) (map[string]server.ExecUpstreamSpec, error) 
 			if obj.URL == "" {
 				return nil, fmt.Errorf("--exec-upstreams: %q: url is required", user)
 			}
+			var seen map[string]bool
 			if len(obj.Caps) == 0 {
 				obj.Caps = nil
 			} else {
-				seen := make(map[string]bool, len(obj.Caps))
+				seen = make(map[string]bool, len(obj.Caps))
 				for _, c := range obj.Caps {
 					switch c {
-					case server.ExecCapTouch, server.ExecCapAmp:
+					case server.ExecCapTouch, server.ExecCapAmp, server.ExecCapOIDC:
 					default:
 						return nil, fmt.Errorf("--exec-upstreams: %q: unknown cap %q", user, c)
 					}
@@ -395,14 +397,26 @@ func parseExecUpstreams(raw string) (map[string]server.ExecUpstreamSpec, error) 
 					}
 					seen[c] = true
 				}
-				if !obj.Ticket && (len(seen) > 1 || !seen[server.ExecCapAmp]) {
-					return nil, fmt.Errorf("--exec-upstreams: %q: caps require ticket: true", user)
+				if seen[server.ExecCapTouch] && !obj.Ticket && !seen[server.ExecCapOIDC] {
+					return nil, fmt.Errorf("--exec-upstreams: %q: caps require ticket: true or cap %q", user, server.ExecCapOIDC)
+				}
+			}
+			var issuer string
+			if strings.TrimSpace(obj.Issuer) != "" {
+				if !seen[server.ExecCapOIDC] {
+					return nil, fmt.Errorf("--exec-upstreams: %q: issuer requires cap %q", user, server.ExecCapOIDC)
+				}
+				var err error
+				issuer, err = server.ValidateOIDCIssuer(obj.Issuer)
+				if err != nil {
+					return nil, fmt.Errorf("--exec-upstreams: %q: %w", user, err)
 				}
 			}
 			out[user] = server.ExecUpstreamSpec{
 				URL:    obj.URL,
 				Ticket: obj.Ticket,
 				Caps:   obj.Caps,
+				Issuer: issuer,
 			}
 		default:
 			return nil, fmt.Errorf("--exec-upstreams: %q: expected URL string or object", user)

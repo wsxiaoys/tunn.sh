@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -115,14 +116,24 @@ func KeyFingerprint(key string) string {
 // TUI, and it is capped at MaxNote runes.
 func NormalizeNote(s string) string { return proto.NormalizeNote(s) }
 
-// Room is a membership and access boundary. Devices and Nodes are kept sorted
-// by Name at all times.
+// OIDCRule authorizes workload JWTs from Issuer (matching every Claims entry)
+// to enroll restricted nodes into a room.
+type OIDCRule struct {
+	Name   string            `json:"name"`
+	Issuer string            `json:"issuer"`
+	Claims map[string]string `json:"claims,omitempty"`
+	Added  time.Time         `json:"added"`
+}
+
+// Room is a membership and access boundary. Devices, Nodes, and OIDC rules are
+// kept sorted by Name at all times.
 type Room struct {
 	ID       string     `json:"id"`
 	Created  time.Time  `json:"created"`
 	ClosedAt *time.Time `json:"closed_at,omitempty"`
 	Devices  []Device   `json:"devices"`
 	Nodes    []Node     `json:"nodes"`
+	OIDC     []OIDCRule `json:"oidc,omitempty"`
 	// Rev is the room's revision: every committed change advances it by one,
 	// so a new room is at 1. A room stored without one reads as 0.
 	Rev uint64 `json:"rev"`
@@ -182,6 +193,13 @@ func (r Room) clone() Room {
 	c := r
 	c.Devices = slices.Clone(r.Devices)
 	c.Nodes = slices.Clone(r.Nodes)
+	if r.OIDC != nil {
+		c.OIDC = make([]OIDCRule, len(r.OIDC))
+		for i, rule := range r.OIDC {
+			rule.Claims = maps.Clone(rule.Claims)
+			c.OIDC[i] = rule
+		}
+	}
 	if r.ClosedAt != nil {
 		t := *r.ClosedAt
 		c.ClosedAt = &t
@@ -268,6 +286,11 @@ type Store interface {
 	RotateNodeKey(roomID, oldKey, newKey string) (Node, error)
 	RemoveNode(roomID, name string) (Node, error)
 	EnrollNode(roomID, keyLine string, opts EnrollNodeOptions) (EnrollNodeResult, error)
+
+	// OIDC trust rules and cross-edge single-use JTI replay protection.
+	EnsureOIDCRule(roomID string, rule OIDCRule) error
+	ClaimOIDCJTI(jti string, ttl time.Duration) (bool, error)
+	ReleaseOIDCJTI(jti string) error
 
 	CloseRoom(roomID string) (Room, error)
 	// Warnings found while loading (skipped entries, device-less rooms).
@@ -378,13 +401,16 @@ type LiveStartClaimer interface {
 // Local is the Store's default implementation: one JSON file per room (the
 // `--rooms DIR` path, <dir>/room-<id>.json). An empty dir keeps state in
 // memory only.
+const localMaxOIDCJTIs = 10000
+
 type Local struct {
 	dir string
 
-	mu     sync.Mutex
-	rooms  map[string]*Room
-	closed map[string]struct{} // tombstoned room IDs; never reused
-	byKey  map[string]string   // normalized key → room id
+	mu       sync.Mutex
+	rooms    map[string]*Room
+	closed   map[string]struct{}  // tombstoned room IDs; never reused
+	byKey    map[string]string    // normalized key → room id
+	oidcJTIs map[string]time.Time // claimed OIDC jtis -> expiry
 
 	// roomIDGen overrides randomRoomID in tests.
 	roomIDGen func() string
@@ -400,10 +426,11 @@ func RoomFile(id string) string { return "room-" + id + ".json" }
 // Open loads every room-<id>.json in dir, creating dir if needed.
 func Open(dir string) (Store, error) {
 	s := &Local{
-		dir:    dir,
-		rooms:  map[string]*Room{},
-		closed: map[string]struct{}{},
-		byKey:  map[string]string{},
+		dir:      dir,
+		rooms:    map[string]*Room{},
+		closed:   map[string]struct{}{},
+		byKey:    map[string]string{},
+		oidcJTIs: map[string]time.Time{},
 	}
 	if dir == "" {
 		return s, nil
@@ -463,6 +490,7 @@ func Open(dir string) (Store, error) {
 		}
 		sortNodes(nodes)
 		r.Nodes = nodes
+		sortOIDCRules(r.OIDC)
 
 		if len(r.Devices) == 0 {
 			s.warnings = append(s.warnings, fmt.Sprintf(
@@ -752,6 +780,72 @@ func (s *Local) EnrollNode(roomID, keyLine string, opts EnrollNodeOptions) (Enro
 	return mutateLocal(s, roomID, in.key, func(r *Room, keyOwner string) (EnrollNodeResult, roomDelta, error) {
 		return r.enrollNodeAtRev(in, opts.ExpectedRev, keyOwner, time.Now().UTC())
 	})
+}
+
+// EnsureOIDCRule idempotently ensures rule exists in roomID's OIDC trust rules.
+// If an identical rule (same Issuer and Claims) is already present, it is a
+// no-op and does not advance Room.Rev.
+func (s *Local) EnsureOIDCRule(roomID string, rule OIDCRule) error {
+	in, err := prepareOIDCRule(rule, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	_, err = mutateLocal(s, roomID, "", func(r *Room, _ string) (struct{}, roomDelta, error) {
+		delta, err := r.ensureOIDCRule(in)
+		return struct{}{}, delta, err
+	})
+	return err
+}
+
+// ClaimOIDCJTI atomically claims jti for ttl to enforce single-use OIDC JWTs.
+// Returns true if this caller won the claim, false if jti is already active.
+func (s *Local) ClaimOIDCJTI(jti string, ttl time.Duration) (bool, error) {
+	if jti == "" || ttl <= 0 {
+		return false, errors.New("store: invalid oidc jti claim")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.oidcJTIs == nil {
+		s.oidcJTIs = map[string]time.Time{}
+	}
+	now := time.Now()
+	if exp, ok := s.oidcJTIs[jti]; ok && now.Before(exp) {
+		return false, nil
+	}
+	if len(s.oidcJTIs) >= localMaxOIDCJTIs {
+		for k, exp := range s.oidcJTIs {
+			if !now.Before(exp) {
+				delete(s.oidcJTIs, k)
+			}
+		}
+		if len(s.oidcJTIs) >= localMaxOIDCJTIs {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, exp := range s.oidcJTIs {
+				if oldestKey == "" || exp.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = exp
+				}
+			}
+			if oldestKey != "" {
+				delete(s.oidcJTIs, oldestKey)
+			}
+		}
+	}
+	s.oidcJTIs[jti] = now.Add(ttl)
+	return true, nil
+}
+
+// ReleaseOIDCJTI releases an active jti claim so a caller may retry after a
+// transient enrollment failure.
+func (s *Local) ReleaseOIDCJTI(jti string) error {
+	if jti == "" {
+		return nil
+	}
+	s.mu.Lock()
+	delete(s.oidcJTIs, jti)
+	s.mu.Unlock()
+	return nil
 }
 
 // CloseRoom tombstones a room and frees all of its keys; the closed room is

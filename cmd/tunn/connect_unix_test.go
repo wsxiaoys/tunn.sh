@@ -866,10 +866,16 @@ func TestConnectEnrollFailureDoesNotMutateLocalState(t *testing.T) {
 		t.Fatalf("failed enroll created ~/.ssh/config")
 	}
 
-	// Mutually exclusive --enroll-ticket and --code returns exitUsage.
-	errb.Reset()
-	if code := run([]string{"connect", "--enroll-ticket", "tk", "--code", "ABCD-EFGH"}, &out, &errb); code != exitUsage {
-		t.Fatalf("both flags exit = %d, want %d", code, exitUsage)
+	// Mutually exclusive --enroll-ticket, --code, and --oidc return exitUsage.
+	for _, badArgs := range [][]string{
+		{"connect", "--enroll-ticket", "tk", "--code", "ABCD-EFGH"},
+		{"connect", "--oidc", "eyJ.a.b", "--code", "ABCD-EFGH"},
+		{"connect", "--oidc", "eyJ.a.b", "--enroll-ticket", "tk"},
+	} {
+		errb.Reset()
+		if code := run(badArgs, &out, &errb); code != exitUsage {
+			t.Fatalf("%v exit = %d, want %d", badArgs, code, exitUsage)
+		}
 	}
 	// --name without --enroll-ticket or --code returns exitUsage.
 	errb.Reset()
@@ -919,6 +925,7 @@ func TestConnectForegroundEnrollAndSupervisorPreservesNoSSHIdentity(t *testing.T
 	}{
 		{"enroll_ticket_foreground", []string{"connect", "--enroll-ticket", "tk.fg", "-f"}},
 		{"restricted_code_foreground", []string{"connect", "--code", "ABCD-EFGH", "-f"}},
+		{"oidc_foreground", []string{"connect", "--oidc", "eyJ.oidc.fg", "--name", "sb-fg", "-f"}},
 	} {
 		t.Run(fgCase.name, func(t *testing.T) {
 			pre := prefs.Default()
@@ -1177,4 +1184,37 @@ func TestConnectDaemonBinaryHashReloadVsRestart(t *testing.T) {
 			t.Fatalf("POST /v1/node/reload calls = %d, want 0 when restarting legacy daemon", got)
 		}
 	})
+}
+
+func TestConnectOIDCFlagForwardsTokenAndSetsRestrictedNode(t *testing.T) {
+	home, _ := statusEnv(t)
+	_ = home
+	withAppDeps(t)
+
+	var gotOpts node.EnrollOptions
+	var gotCfg node.Config
+	appDeps.EnrollNode = func(_ context.Context, cfg node.Config, opts node.EnrollOptions) (node.EnrollResult, error) {
+		gotOpts = opts
+		if _, _, _, err := node.EnsureHostKey(cfg.DataDir); err != nil {
+			return node.EnrollResult{}, err
+		}
+		return node.EnrollResult{Name: "sb-1", Room: "amber-fox-42", Restricted: true}, nil
+	}
+	appDeps.Daemon.RunNode = func(_ context.Context, cfg node.Config) error {
+		gotCfg = cfg
+		return nil
+	}
+
+	const jwt = "eyJhbGciOiJFZERTQSJ9.eyJpc3MiOiJodHRwczovL25vdy50dW5uLnNoIn0.sig"
+	var out, errb strings.Builder
+	if code := run([]string{"connect", "--oidc", jwt, "--name", "sb-1", "-f"}, &out, &errb); code != 0 {
+		t.Fatalf("connect --oidc -f exit = %d, want 0 (stderr=%q)", code, errb.String())
+	}
+	if gotOpts.OIDC != jwt || gotOpts.Name != "sb-1" || gotOpts.Code != "" || gotOpts.Ticket != "" {
+		t.Fatalf("EnrollNode opts = %+v, want OIDC=%q Name=sb-1", gotOpts, jwt)
+	}
+	if !gotCfg.NoSSHIdentity || gotCfg.HasLocalDevice || !gotCfg.Foreground {
+		t.Fatalf("RunNode cfg = {NoSSHIdentity:%v HasLocalDevice:%v Foreground:%v}, want {true false true}",
+			gotCfg.NoSSHIdentity, gotCfg.HasLocalDevice, gotCfg.Foreground)
+	}
 }

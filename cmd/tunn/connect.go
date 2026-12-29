@@ -78,7 +78,8 @@ func runConnect(args []string, stderr io.Writer) int {
 	directPort := fs.Int("direct-port", 0, "fixed UDP port for direct links (1-65535, 0 = random; env TUNN_DIRECT_PORT)")
 	enrollTicket := fs.String("enroll-ticket", "", "self-enrollment ticket from relay (enrolls host_ed25519)")
 	inviteCode := fs.String("code", "", "room invite code (enrolls host_ed25519)")
-	nodeName := fs.String("name", "", "optional node name (used with --enroll-ticket or --code)")
+	oidcToken := fs.String("oidc", "", "OIDC JWT enrollment token (enrolls host_ed25519)")
+	nodeName := fs.String("name", "", "optional node name (used with --enroll-ticket, --code, or --oidc)")
 	systemFlag := fs.Bool("system", false, "install a boot-level scheduled task (Windows, requires Administrator)")
 	sessionFlag := fs.Bool("session", false, "install a session-level logon task even when elevated (Windows)")
 	if code := parseFlags(fs, args); code >= 0 {
@@ -86,13 +87,24 @@ func runConnect(args []string, stderr io.Writer) int {
 	}
 	ticketVal := strings.TrimSpace(*enrollTicket)
 	codeVal := strings.TrimSpace(*inviteCode)
+	oidcVal := strings.TrimSpace(*oidcToken)
 	nameVal := strings.TrimSpace(*nodeName)
-	if ticketVal != "" && codeVal != "" {
-		fmt.Fprintln(stderr, "tunn.sh: --enroll-ticket and --code cannot be used together")
+	joinCount := 0
+	if ticketVal != "" {
+		joinCount++
+	}
+	if codeVal != "" {
+		joinCount++
+	}
+	if oidcVal != "" {
+		joinCount++
+	}
+	if joinCount > 1 {
+		fmt.Fprintln(stderr, "tunn.sh: --enroll-ticket, --code, and --oidc cannot be used together")
 		return exitUsage
 	}
-	if nameVal != "" && ticketVal == "" && codeVal == "" {
-		fmt.Fprintln(stderr, "tunn.sh: --name requires --enroll-ticket or --code")
+	if nameVal != "" && joinCount == 0 {
+		fmt.Fprintln(stderr, "tunn.sh: --name requires --enroll-ticket, --code, or --oidc")
 		return exitUsage
 	}
 	if *systemFlag && *sessionFlag {
@@ -136,12 +148,13 @@ func runConnect(args []string, stderr io.Writer) int {
 		enrolling bool
 		enrollRes node.EnrollResult
 	)
-	if ticketVal != "" || codeVal != "" {
+	if ticketVal != "" || codeVal != "" || oidcVal != "" {
 		enrolling = true
 		enrollCtx, stopEnroll := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		res, err := appDeps.EnrollNode(enrollCtx, cfg, node.EnrollOptions{
 			Ticket: ticketVal,
 			Code:   codeVal,
+			OIDC:   oidcVal,
 			Name:   nameVal,
 			Stderr: stderr,
 		})

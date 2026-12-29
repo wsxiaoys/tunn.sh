@@ -650,6 +650,58 @@ echo '{"name":"macbook","room":"amber-fox-42","restricted":true}'
 	}
 }
 
+func TestEnrollOIDCArgsAndValidation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX sh fake ssh script")
+	}
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "ssh-args.txt")
+	fakeSSH := writeFakeSSHScript(t, dir, "fake-ssh-oidc.sh", `#!/bin/sh
+printf '%s\n' "$@" > `+shQuote(argsFile)+`
+echo '{"name":"sb-1","room":"amber-fox-42","restricted":true}'
+`)
+	dataDir := filepath.Join(dir, "data")
+	t.Setenv(ssh443Env, "off")
+
+	const jwt = "eyJhbGciOiJFZERTQSJ9.eyJpc3MiOiJodHRwczovL25vdy50dW5uLnNoIn0.sig_123-abc"
+	res, err := Enroll(context.Background(), Config{
+		Server:  "tunn.sh",
+		SSH:     []string{fakeSSH},
+		DataDir: dataDir,
+	}, EnrollOptions{
+		OIDC: jwt,
+		Name: "sb-1",
+	})
+	if err != nil {
+		t.Fatalf("Enroll(--oidc): %v", err)
+	}
+	if res.Name != "sb-1" || res.Room != "amber-fox-42" || !res.Restricted {
+		t.Fatalf("Enroll(--oidc) res = %+v", res)
+	}
+	rawArgs, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotArgs := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+	hostKeyPath := HostKeyPath(dataDir)
+	for _, want := range []string{"-i", hostKeyPath, "IdentitiesOnly=yes", "IdentityAgent=none", "connect", "--enroll-only", "--oidc", jwt, "--name", "sb-1"} {
+		if !slices.Contains(gotArgs, want) {
+			t.Errorf("enroll ssh args missing %q: %#v", want, gotArgs)
+		}
+	}
+
+	// Mutual exclusion check.
+	for _, bad := range []EnrollOptions{
+		{},
+		{OIDC: jwt, Code: "ABCD-EFGH"},
+		{OIDC: jwt, Ticket: "tk_abc"},
+	} {
+		if _, err := Enroll(context.Background(), Config{Server: "tunn.sh", SSH: []string{fakeSSH}, DataDir: dataDir}, bad); err == nil {
+			t.Errorf("Enroll(%+v) unexpectedly succeeded", bad)
+		}
+	}
+}
+
 func TestEnrollServerAnsweredIgnoresSSH443ProxyDiagnostics(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
