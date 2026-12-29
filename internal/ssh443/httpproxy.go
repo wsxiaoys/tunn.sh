@@ -270,17 +270,33 @@ func dialViaHTTPProxy(ctx context.Context, d *net.Dialer, proxyURL *url.URL, tar
 	}
 	proxyAddr := net.JoinHostPort(proxyHost, proxyPort)
 
-	conn, err := d.DialContext(ctx, "tcp", proxyAddr)
-	if err != nil {
-		return nil, fmt.Errorf("ssh443: proxy dial %s: %w", proxyAddr, err)
-	}
+	var (
+		conn net.Conn
+		err  error
+	)
 	if strings.EqualFold(proxyURL.Scheme, "https") {
-		tc := tls.Client(conn, proxyTLSConfig(proxyHost))
-		if err := tc.HandshakeContext(ctx); err != nil {
-			_ = conn.Close()
-			return nil, fmt.Errorf("ssh443: proxy tls %s: %w", proxyAddr, err)
+		dialProxyRaw := func(dctx context.Context) (net.Conn, error) {
+			c, derr := d.DialContext(dctx, "tcp", proxyAddr)
+			if derr != nil {
+				return nil, fmt.Errorf("ssh443: proxy dial %s: %w", proxyAddr, derr)
+			}
+			return c, nil
 		}
-		conn = tc
+		cfg := proxyTLSConfig(proxyHost)
+		if cfg == nil {
+			cfg = &tls.Config{ServerName: proxyHost, MinVersion: tls.VersionTLS12}
+		} else {
+			cfg = cfg.Clone()
+		}
+		conn, err = dialTLSWithFallback(ctx, dialProxyRaw, cfg, fmt.Sprintf("ssh443: proxy tls %s", proxyAddr))
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		conn, err = d.DialContext(ctx, "tcp", proxyAddr)
+		if err != nil {
+			return nil, fmt.Errorf("ssh443: proxy dial %s: %w", proxyAddr, err)
+		}
 	}
 
 	deadline := time.Now().Add(handshakeTimeout)
