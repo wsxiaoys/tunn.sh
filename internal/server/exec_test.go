@@ -111,7 +111,7 @@ func TestExecConfigValidation(t *testing.T) {
 		}
 	}
 	shorthand := func(u string) ExecUpstreamSpec {
-		return ExecUpstreamSpec{URL: u, Ticket: true, Caps: []string{ExecCapTouch}}
+		return ExecUpstreamSpec{URL: u, Caps: []string{ExecCapOIDC, ExecCapTouch}}
 	}
 
 	t.Run("non_ed25519_host_key", func(t *testing.T) {
@@ -174,11 +174,11 @@ func TestExecConfigValidation(t *testing.T) {
 		spec ExecUpstreamSpec
 		want string
 	}{
-		{"unknown_cap", ExecUpstreamSpec{URL: "https://ops.example", Ticket: true, Caps: []string{"bogus"}}, "unknown cap"},
-		{"removed_relays_cap", ExecUpstreamSpec{URL: "https://ops.example", Ticket: true, Caps: []string{"relays"}}, "unknown cap"},
-		{"duplicate_cap", ExecUpstreamSpec{URL: "https://ops.example", Ticket: true, Caps: []string{ExecCapTouch, ExecCapTouch}}, "duplicate cap"},
-		{"caps_without_ticket", ExecUpstreamSpec{URL: "https://ops.example", Ticket: false, Caps: []string{ExecCapTouch}}, "caps require ticket"},
-		{"touch_and_amp_without_ticket", ExecUpstreamSpec{URL: "https://ops.example", Ticket: false, Caps: []string{ExecCapTouch, ExecCapAmp}}, "caps require ticket"},
+		{"unknown_cap", ExecUpstreamSpec{URL: "https://ops.example", Caps: []string{"bogus"}}, "unknown cap"},
+		{"removed_relays_cap", ExecUpstreamSpec{URL: "https://ops.example", Caps: []string{"relays"}}, "unknown cap"},
+		{"duplicate_cap", ExecUpstreamSpec{URL: "https://ops.example", Caps: []string{ExecCapOIDC, ExecCapOIDC}}, "duplicate cap"},
+		{"touch_without_oidc", ExecUpstreamSpec{URL: "https://ops.example", Caps: []string{ExecCapTouch}}, `cap "touch" requires cap "oidc"`},
+		{"touch_and_amp_without_oidc", ExecUpstreamSpec{URL: "https://ops.example", Caps: []string{ExecCapTouch, ExecCapAmp}}, `cap "touch" requires cap "oidc"`},
 	} {
 		t.Run("bad_spec_"+tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -193,9 +193,9 @@ func TestExecConfigValidation(t *testing.T) {
 		t.Parallel()
 		s, err := New(newCfg(map[string]ExecUpstreamSpec{
 			"alpha":   shorthand("https://alpha.example"),
-			"beta_2":  {URL: "http://127.0.0.1:8090", Ticket: false},
-			"0-gamma": {URL: "https://gamma.example:8443", Ticket: true, Caps: []string{ExecCapTouch}},
-			"amp":     {URL: "https://amp.example", Ticket: false, Caps: []string{ExecCapAmp}},
+			"beta_2":  {URL: "http://127.0.0.1:8090"},
+			"0-gamma": {URL: "https://gamma.example:8443", Caps: []string{ExecCapOIDC, ExecCapTouch}},
+			"amp":     {URL: "https://amp.example", Caps: []string{ExecCapAmp}},
 		}))
 		if err != nil {
 			t.Fatalf("New(valid exec config) unexpected err: %v", err)
@@ -254,8 +254,8 @@ func TestExecSSHMultiUpstream(t *testing.T) {
 
 	s := newSSHTestServer(t, Config{
 		ExecUpstreams: map[string]ExecUpstreamSpec{
-			"alpha": {URL: alphaSrv.URL, Ticket: true, Caps: []string{ExecCapTouch}},
-			"beta":  {URL: betaSrv.URL, Ticket: true, Caps: []string{ExecCapTouch}},
+			"alpha": {URL: alphaSrv.URL, Caps: []string{ExecCapOIDC, ExecCapTouch}},
+			"beta":  {URL: betaSrv.URL, Caps: []string{ExecCapOIDC, ExecCapTouch}},
 		},
 	})
 	hostPub := sshHostEd25519PublicKey(t, s)
@@ -288,8 +288,8 @@ func TestExecSSHMultiUpstream(t *testing.T) {
 		if err := json.Unmarshal(got.body, &payload); err != nil {
 			t.Fatal(err)
 		}
-		if payload.User != tc.user || payload.RoomID != room.ID || !strings.HasPrefix(payload.Ticket, "tk_") {
-			t.Errorf("%s payload = %+v, want user=%s room=%s ticket=tk_...", tc.user, payload, tc.user, room.ID)
+		if payload.User != tc.user || payload.RoomID != room.ID {
+			t.Errorf("%s payload = %+v, want user=%s room=%s", tc.user, payload, tc.user, room.ID)
 		}
 	}
 
@@ -389,7 +389,7 @@ func TestExecSSHConfigured(t *testing.T) {
 
 	s := newSSHTestServer(t, Config{
 		ExecUpstreams: map[string]ExecUpstreamSpec{
-			testUser: {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}},
+			testUser: {URL: upstream.URL, Caps: []string{ExecCapOIDC, ExecCapTouch}},
 		},
 	})
 	hostPub := sshHostEd25519PublicKey(t, s)
@@ -451,11 +451,11 @@ func TestExecSSHConfigured(t *testing.T) {
 	if err := json.Unmarshal(req.body, &payload); err != nil {
 		t.Fatalf("unmarshal body %q: %v", string(req.body), err)
 	}
-	if len(payload) != 4 || payload["user"] != testUser || payload["room_id"] != room.ID {
-		t.Errorf("payload = %v, want exact keys user=%q room_id=%q ticket args", payload, testUser, room.ID)
+	if len(payload) != 3 || payload["user"] != testUser || payload["room_id"] != room.ID {
+		t.Errorf("payload = %v, want exact keys user=%q room_id=%q args", payload, testUser, room.ID)
 	}
-	if tk, _ := payload["ticket"].(string); !strings.HasPrefix(tk, "tk_") {
-		t.Errorf("ticket = %q, want tk_ prefix", tk)
+	if _, hasTicket := payload["ticket"]; hasTicket {
+		t.Errorf("payload unexpectedly contained ticket key: %v", payload)
 	}
 	if req.xff != "127.0.0.1" {
 		t.Errorf("X-Forwarded-For = %q, want 127.0.0.1", req.xff)
@@ -541,7 +541,7 @@ func TestExecSSHConfigured(t *testing.T) {
 	mode.Store("ok")
 	sSlash := newSSHTestServer(t, Config{
 		ExecUpstreams: map[string]ExecUpstreamSpec{
-			testUser: {URL: upstream.URL + "/", Ticket: true, Caps: []string{ExecCapTouch}},
+			testUser: {URL: upstream.URL + "/", Caps: []string{ExecCapOIDC, ExecCapTouch}},
 		},
 	})
 	slashPub := sshHostEd25519PublicKey(t, sSlash)
@@ -560,7 +560,7 @@ func TestExecSSHConfigured(t *testing.T) {
 	// Missing execSigner fails closed without contacting upstream.
 	sNoKey := newSSHTestServer(t, Config{
 		ExecUpstreams: map[string]ExecUpstreamSpec{
-			testUser: {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}},
+			testUser: {URL: upstream.URL, Caps: []string{ExecCapOIDC, ExecCapTouch}},
 		},
 	})
 	sNoKey.execSigner = nil
@@ -584,7 +584,7 @@ func TestExecSSHTransportError(t *testing.T) {
 
 	s := newSSHTestServer(t, Config{
 		ExecUpstreams: map[string]ExecUpstreamSpec{
-			"ops": {URL: deadURL, Ticket: true, Caps: []string{ExecCapTouch}},
+			"ops": {URL: deadURL, Caps: []string{ExecCapOIDC, ExecCapTouch}},
 		},
 	})
 	addr := listenSSHTest(t, s, false).Addr().String()
@@ -597,54 +597,6 @@ func TestExecSSHTransportError(t *testing.T) {
 	}
 	if strings.Contains(errOut, deadURL) {
 		t.Errorf("stderr leaked upstream URL: %q", errOut)
-	}
-}
-
-func TestExecSSHTicketPermission(t *testing.T) {
-	t.Parallel()
-
-	upstream, _, lastCapture := newCaptureExecUpstream(t, "ok\n")
-
-	for _, tc := range []struct {
-		name           string
-		user           string
-		ticket         bool
-		clearTicketKey bool
-	}{
-		{"ticket_false_skips_mint_and_sends_empty", "cmd", false, true},
-		{"ticket_true_mints_non_empty_ticket", "ops", true, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := newSSHTestServer(t, Config{
-				ExecUpstreams: map[string]ExecUpstreamSpec{
-					tc.user: {URL: upstream.URL, Ticket: tc.ticket},
-				},
-			})
-			if tc.clearTicketKey {
-				s.ticketKey = nil
-			}
-			addr := listenSSHTest(t, s, false).Addr().String()
-			sshSigner, sshKey := mintSigner(t)
-			room := mustCreateRoom(t, s, sshKey)
-			if out, errOut, code := runSSH(t, dialSSHAs(t, addr, tc.user, sshSigner), "status"); code != 0 || out != "ok\n" || errOut != "" {
-				t.Fatalf("%s status = (%d, %q, %q), want (0, %q, \"\")", tc.user, code, out, errOut, "ok\n")
-			}
-			raw := lastCapture().body
-			var req execRequest
-			if err := json.Unmarshal(raw, &req); err != nil {
-				t.Fatal(err)
-			}
-			if tc.ticket {
-				if !strings.HasPrefix(req.Ticket, "tk_") {
-					t.Errorf("Ticket = %q, want tk_ prefix", req.Ticket)
-				}
-			} else if req.Ticket != "" {
-				t.Errorf("Ticket = %q, want empty (raw body: %s)", req.Ticket, string(raw))
-			}
-			if req.User != tc.user || req.RoomID != room.ID {
-				t.Errorf("req = %+v, want User=%s RoomID=%s", req, tc.user, room.ID)
-			}
-		})
 	}
 }
 

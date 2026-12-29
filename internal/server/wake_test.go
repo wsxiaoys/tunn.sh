@@ -163,10 +163,10 @@ type wakeFixture struct {
 
 func newWakeFixture(t *testing.T, handler http.HandlerFunc) *wakeFixture {
 	t.Helper()
-	return newWakeFixtureWithCaps(t, true, []string{ExecCapTouch}, handler)
+	return newWakeFixtureWithCaps(t, []string{ExecCapOIDC, ExecCapTouch}, handler)
 }
 
-func newWakeFixtureWithCaps(t *testing.T, ticket bool, caps []string, handler http.HandlerFunc) *wakeFixture {
+func newWakeFixtureWithCaps(t *testing.T, caps []string, handler http.HandlerFunc) *wakeFixture {
 	t.Helper()
 	upstream := httptest.NewServer(handler)
 	t.Cleanup(upstream.Close)
@@ -176,7 +176,7 @@ func newWakeFixtureWithCaps(t *testing.T, ticket bool, caps []string, handler ht
 		HostKeyPath: filepath.Join(dir, "host_ed25519"),
 		RoomsDir:    filepath.Join(dir, "rooms"),
 		ExecUpstreams: map[string]ExecUpstreamSpec{
-			"now": {URL: upstream.URL, Ticket: ticket, Caps: caps},
+			"now": {URL: upstream.URL, Caps: caps},
 		},
 	})
 	addr := listenSSHTest(t, s, false).Addr().String()
@@ -223,7 +223,7 @@ func TestWakeHappyPathDirectTCPIP(t *testing.T) {
 		t.Fatalf("capture = (attachErr=%v calls=%d %s %s)", cap.attachErr, cap.calls, cap.method, cap.path)
 	}
 	verifyExecEd25519Signature(t, sshHostEd25519PublicKey(t, f.s), cap.method, cap.path, cap.ts, cap.body, cap.sig)
-	if cap.req.User != "now" || cap.req.RoomID != f.room.ID || !strings.HasPrefix(cap.req.Ticket, ticketPrefix) ||
+	if cap.req.User != "now" || cap.req.RoomID != f.room.ID ||
 		len(cap.req.Args) != 2 || cap.req.Args[0] != "touch" || cap.req.Args[1] != f.nodeName {
 		t.Fatalf("execRequest = %+v", cap.req)
 	}
@@ -591,7 +591,7 @@ func TestWakeAbortsOnServerClose(t *testing.T) {
 			f.s.wakeTimeout = 30 * time.Second
 			done := make(chan error, 1)
 			go func() {
-				done <- f.s.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.nodeName, f.s.execUpstreams["now"], "", false)
+				done <- f.s.runWake(f.room.ID, f.nodeKey, f.nodeName, "now", f.nodeName, f.s.execUpstreams["now"], "", false)
 			}()
 			<-hit
 			if err := f.s.Close(); err != nil {
@@ -614,17 +614,16 @@ func TestWakeCapGatingRenamedAndLegacyUpstream(t *testing.T) {
 
 	for _, tc := range []struct {
 		name     string
-		ticket   bool
 		caps     []string
 		wakeable bool
 	}{
-		{"no_touch_cap", false, []string{ExecCapAmp}, false},
-		{"with_touch_cap", true, []string{ExecCapTouch}, true},
+		{"no_touch_cap", []string{ExecCapAmp}, false},
+		{"with_touch_cap", []string{ExecCapOIDC, ExecCapTouch}, true},
 	} {
 		t.Run("cap_"+tc.name, func(t *testing.T) {
 			t.Parallel()
 			var hits atomic.Int32
-			f := newWakeFixtureWithCaps(t, tc.ticket, tc.caps, func(w http.ResponseWriter, r *http.Request) {
+			f := newWakeFixtureWithCaps(t, tc.caps, func(w http.ResponseWriter, r *http.Request) {
 				hits.Add(1)
 				w.WriteHeader(http.StatusOK)
 			})
@@ -752,7 +751,7 @@ func TestWakeCapGatingRenamedAndLegacyUpstream(t *testing.T) {
 		s = newSSHTestServer(t, Config{
 			HostKeyPath:   filepath.Join(dir, "host_ed25519"),
 			RoomsDir:      roomsDir,
-			ExecUpstreams: map[string]ExecUpstreamSpec{"now": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}}},
+			ExecUpstreams: map[string]ExecUpstreamSpec{"now": {URL: upstream.URL, Caps: []string{ExecCapOIDC, ExecCapTouch}}},
 		})
 		if err := s.wakeIfOffline(t.Context(), adminKey, "sb-legacy", errors.New("offline"), "", false); err != nil {
 			t.Fatalf("wakeIfOffline(sb-legacy) = %v", err)
@@ -838,7 +837,7 @@ func newStaleLeaseFixture(t *testing.T, upstreamName string, handler http.Handle
 	if handler != nil {
 		upstream := httptest.NewServer(handler)
 		t.Cleanup(upstream.Close)
-		execUpstreams = map[string]ExecUpstreamSpec{"now": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}}}
+		execUpstreams = map[string]ExecUpstreamSpec{"now": {URL: upstream.URL, Caps: []string{ExecCapOIDC, ExecCapTouch}}}
 	}
 	a := newSSHTestServer(t, Config{RedisURL: "redis://" + mr.Addr(), EdgeAddr: freeEdgeAddr(t), ExecUpstreams: execUpstreams})
 	b := newSSHTestServer(t, Config{RedisURL: "redis://" + mr.Addr(), EdgeAddr: freeEdgeAddr(t)})
@@ -1100,7 +1099,7 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 		c := newSSHTestServer(t, Config{
 			RedisURL:      "redis://" + f.mr.Addr(),
 			EdgeAddr:      freeEdgeAddr(t),
-			ExecUpstreams: map[string]ExecUpstreamSpec{"now": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}}},
+			ExecUpstreams: map[string]ExecUpstreamSpec{"now": {URL: upstream.URL, Caps: []string{ExecCapOIDC, ExecCapTouch}}},
 		})
 		waitFor(t, "waker presence view loads stale lease", func() bool {
 			return serverHasOnlineNode(c, f.room.ID, f.nodeKey)
@@ -1135,7 +1134,7 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 
 			wakeDone := make(chan error, 1)
 			go func() {
-				wakeDone <- c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.nodeName, c.execUpstreams["now"], staleReg, true)
+				wakeDone <- c.runWake(f.room.ID, f.nodeKey, f.nodeName, "now", f.nodeName, c.execUpstreams["now"], staleReg, true)
 			}()
 			select {
 			case <-postSeen:
@@ -1181,7 +1180,7 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 		})
 		c.wakeTimeout = 200 * time.Millisecond
 		want := "tunn.sh: " + f.nodeName + " did not wake in time"
-		if err := c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.nodeName, c.execUpstreams["now"], staleReg, true); err == nil || err.Error() != want || calls.Load() != 1 {
+		if err := c.runWake(f.room.ID, f.nodeKey, f.nodeName, "now", f.nodeName, c.execUpstreams["now"], staleReg, true); err == nil || err.Error() != want || calls.Load() != 1 {
 			t.Fatalf("runWake = (%v, calls=%d), want (%q, 1)", err, calls.Load(), want)
 		}
 	})
@@ -1198,7 +1197,7 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 			t.Fatal("NodeAttachable for self-naming stale lease = true, want false")
 		}
 		want := "tunn.sh: " + f.nodeName + " did not wake in time"
-		if err := f.a.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.nodeName, f.a.execUpstreams["now"], "", false); err == nil || err.Error() != want || calls.Load() != 1 {
+		if err := f.a.runWake(f.room.ID, f.nodeKey, f.nodeName, "now", f.nodeName, f.a.execUpstreams["now"], "", false); err == nil || err.Error() != want || calls.Load() != 1 {
 			t.Fatalf("runWake = (%v, calls=%d), want (%q, 1)", err, calls.Load(), want)
 		}
 	})
@@ -1220,7 +1219,7 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 			return ok && f.a.Mesh.NodeAttachable(f.room.ID, f.nodeKey)
 		})
 		start := time.Now()
-		if err := f.a.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.nodeName, f.a.execUpstreams["now"], "", false); err != nil || time.Since(start) > 500*time.Millisecond || calls.Load() != 0 {
+		if err := f.a.runWake(f.room.ID, f.nodeKey, f.nodeName, "now", f.nodeName, f.a.execUpstreams["now"], "", false); err != nil || time.Since(start) > 500*time.Millisecond || calls.Load() != 0 {
 			t.Fatalf("runWake = (err=%v elapsed=%v calls=%d)", err, time.Since(start), calls.Load())
 		}
 	})

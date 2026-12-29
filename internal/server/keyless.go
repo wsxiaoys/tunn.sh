@@ -13,7 +13,7 @@ const crockfordAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
 // handleKeylessSession handles SSH connections that fell back to zero-prompt
 // keyboard-interactive auth (sess.PublicKey() == nil). It never touches the
-// room store, pairing registry, enrollment tickets, exec upstreams, callers, or
+// room store, pairing registry, OIDC enrollment, exec upstreams, callers, or
 // binary downloads.
 func (s *Server) handleKeylessSession(sess ssh.Session) {
 	if sess.User() == skillsUser || sess.User() == exposeUser {
@@ -74,7 +74,7 @@ func (s *Server) cmdKeylessConnect(sess ssh.Session) int {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: --enroll-only requires an SSH public key")
 		return 1
 	}
-	if strings.ContainsAny(opts.code, "\x00\n\r") || strings.ContainsAny(opts.ticket, "\x00\n\r") || strings.ContainsAny(opts.oidc, "\x00\n\r") {
+	if strings.ContainsAny(opts.code, "\x00\n\r") || strings.ContainsAny(opts.oidc, "\x00\n\r") {
 		fmt.Fprint(sess, connectErrorLine("tunn.sh: invalid flag value", opts.ps1, 2))
 		return 2
 	}
@@ -166,9 +166,6 @@ func buildConnectRemoteCmd(opts connectOpts) string {
 	}
 	if opts.code != "" {
 		parts = append(parts, "--code", remoteWord(formatConnectCode(opts.code)))
-	}
-	if opts.ticket != "" {
-		parts = append(parts, "--ticket", remoteWord(opts.ticket))
 	}
 	if opts.oidc != "" {
 		parts = append(parts, "--oidc", remoteWord(opts.oidc))

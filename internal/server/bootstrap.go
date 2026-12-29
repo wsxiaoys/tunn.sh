@@ -257,9 +257,10 @@ func clientInstallScriptHTTP(clients *clientSet, dlBaseURL, reqBaseURL string) s
 
 // bootstrapScript is the POSIX sh printed by `ssh tunn.sh connect`. It
 // detects the node's OS/arch, fetches the matching `tunn` client over ssh
-// itself (no curl needed), verifies its checksum, and execs the client:
-// `tunn connect` (onboard + install the autostart unit), or `tunn _daemon`
-// (foreground loop) when the caller passed --foreground.
+// itself (no curl needed), verifies its checksum, and execs `tunn connect`
+// (forwarding --foreground, --code, --oidc, --name, and --shell so local
+// `tunn connect` handles host_ed25519 probe / `node add` self-enrollment as
+// well as invite / OIDC enrollment).
 // The client lives at a single stable path, `$cache/tunn`, so an upgrade
 // replaces it in place (see the install block for why).
 //
@@ -271,21 +272,9 @@ func bootstrapScript(pub Public, clients *clientSet, dlBaseURL string, opts conn
 	if !ok {
 		return noClientScript
 	}
-	// The bootstrapper execs `connect` when local enrollment is deferred
-	// (--enroll-ticket or --code) or in normal install mode, and `_daemon`
-	// when an already-enrolled node asked for --foreground (debug/CI).
-	deferredEnroll := opts.enrollTicket != "" || opts.code != "" || opts.oidc != ""
-	verb := "connect"
-	if opts.foreground && !deferredEnroll {
-		verb = "_daemon"
-	}
 	var extra strings.Builder
-	if opts.foreground && deferredEnroll {
+	if opts.foreground {
 		extra.WriteString(" --foreground")
-	}
-	if opts.enrollTicket != "" {
-		extra.WriteString(" --enroll-ticket ")
-		extra.WriteString(shq(opts.enrollTicket))
 	}
 	if opts.code != "" {
 		extra.WriteString(" --code ")
@@ -295,7 +284,7 @@ func bootstrapScript(pub Public, clients *clientSet, dlBaseURL string, opts conn
 		extra.WriteString(" --oidc ")
 		extra.WriteString(shq(opts.oidc))
 	}
-	if deferredEnroll && opts.name != "" {
+	if opts.name != "" {
 		extra.WriteString(" --name ")
 		extra.WriteString(shq(opts.name))
 	}
@@ -306,7 +295,7 @@ func bootstrapScript(pub Public, clients *clientSet, dlBaseURL string, opts conn
 	return `#!/bin/sh
 # tunn.sh bootstrapper — pipe me to sh:  ` + pub.SSH() + ` connect | sh
 set -eu
-` + fetch + `TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache exec "$bin" ` + verb + ` --relay ` + shq(pub.Jump()) + extra.String() + "\n"
+` + fetch + `TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache exec "$bin" connect --relay ` + shq(pub.Jump()) + extra.String() + "\n"
 }
 
 // deniedScript tells an unauthorized machine how to join with an invite code.

@@ -192,6 +192,7 @@ type cliDeps struct {
 	InstallDaemon     func(cfg node.Config, bin string) (node.InstallResult, error)
 	DisconnectNode    func(cfg node.Config) ([]string, error)
 	EnrollNode        func(ctx context.Context, cfg node.Config, opts node.EnrollOptions) (node.EnrollResult, error)
+	SelfEnrollNode    func(ctx context.Context, cfg node.Config, opts node.SelfEnrollOptions) (node.EnrollResult, bool, error)
 	FetchRoom         func(ctx context.Context, sshCmd []string, relay string) (string, error)
 	WarmSignal        func(ctx context.Context, relay string) error
 	RunJournalctl     func(ctx context.Context, args []string, stdout, stderr io.Writer) error
@@ -228,6 +229,7 @@ func defaultCLIDeps() cliDeps {
 		InstallDaemon:             node.InstallDaemon,
 		DisconnectNode:            node.Disconnect,
 		EnrollNode:                node.Enroll,
+		SelfEnrollNode:            node.SelfEnroll,
 		FetchRoom:                 fetchRoomID,
 		WarmSignal:                cli.WarmSignal,
 		RunJournalctl:             defaultRunJournalctl,

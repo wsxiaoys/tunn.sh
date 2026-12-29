@@ -689,7 +689,7 @@ func TestRedisEnrollNodeAtRevRestricted(t *testing.T) {
 	}
 }
 
-func TestRedisTicketDoorSuffixAndUpstream(t *testing.T) {
+func TestRedisEnrollDoorSuffixAndUpstream(t *testing.T) {
 	t.Parallel()
 	mr := miniredis.RunT(t)
 	s, err := OpenRedis("redis://" + mr.Addr())
@@ -734,7 +734,7 @@ func TestRedisTicketDoorSuffixAndUpstream(t *testing.T) {
 		t.Fatalf("re-enroll k1 = (%+v, %v), want preserved name=sb-a1b2 upstream=now/sb-a1b2", n1Again, err)
 	}
 
-	// Non-ticket door still rejects with ErrNameTaken.
+	// Strict door still rejects with ErrNameTaken.
 	if _, err := s.EnrollNode(room.ID, newKey(t), EnrollNodeOptions{Name: "sb-a1b2"}); !errors.Is(err, ErrNameTaken) {
 		t.Fatalf("EnrollNode(taken) = %v, want ErrNameTaken", err)
 	}
