@@ -119,50 +119,44 @@ class PigeonPushService implements PushService {
     }
   }
 
-  @override
-  Future<PushPermissionResult> requestPermission() async {
+  Future<T> _guard<T>(Future<T> Function() op, T fallback) async {
     try {
+      return await op();
+    } on MissingPluginException {
+      return fallback;
+    } on PlatformException {
+      return fallback;
+    }
+  }
+
+  Future<void> _guardVoid(Future<void> Function() op) => _guard<void>(op, null);
+
+  @override
+  Future<PushPermissionResult> requestPermission() => _guard(
+    () async {
       final raw = await _hostApi.requestPermission();
       return PushPermissionResult(
         granted: raw.granted,
         status: mapPushAuthorizationStatus(raw.status),
       );
-    } on MissingPluginException {
-      return const PushPermissionResult(
-        granted: false,
-        status: PushAuthorizationStatus.unknown,
-      );
-    } on PlatformException {
-      return const PushPermissionResult(
-        granted: false,
-        status: PushAuthorizationStatus.unknown,
-      );
-    }
-  }
+    },
+    const PushPermissionResult(
+      granted: false,
+      status: PushAuthorizationStatus.unknown,
+    ),
+  );
 
   @override
-  Future<PushStatus> getStatus() async {
-    try {
-      final raw = await _hostApi.getStatus();
-      return mapPushStatus(raw);
-    } on MissingPluginException {
-      return const PushStatus(status: PushAuthorizationStatus.unknown);
-    } on PlatformException {
-      return const PushStatus(status: PushAuthorizationStatus.unknown);
-    }
-  }
+  Future<PushStatus> getStatus() => _guard(
+    () async => mapPushStatus(await _hostApi.getStatus()),
+    const PushStatus(status: PushAuthorizationStatus.unknown),
+  );
 
   @override
-  Future<PushTapPayload?> getInitialNotification() async {
-    try {
-      final raw = await _hostApi.getInitialNotification();
-      return raw == null ? null : mapPushTapPayload(raw);
-    } on MissingPluginException {
-      return null;
-    } on PlatformException {
-      return null;
-    }
-  }
+  Future<PushTapPayload?> getInitialNotification() => _guard(() async {
+    final raw = await _hostApi.getInitialNotification();
+    return raw == null ? null : mapPushTapPayload(raw);
+  }, null);
 
   @override
   Future<bool> syncSharedPushKeychain({
@@ -170,108 +164,57 @@ class PigeonPushService implements PushService {
     required String roomId,
     required Map<String, String> nodes,
     String? hwKeyId,
-  }) async {
-    try {
-      return await _hostApi.syncSharedPushKeychain(
-        BridgeSharedPushKeychain(
-          x25519Priv: x25519PrivHex,
-          roomId: roomId,
-          nodes: nodes,
-          hwKeyId: hwKeyId,
-        ),
-      );
-    } on MissingPluginException {
-      return false;
-    } on PlatformException {
-      return false;
-    }
-  }
+  }) => _guard(
+    () => _hostApi.syncSharedPushKeychain(
+      BridgeSharedPushKeychain(
+        x25519Priv: x25519PrivHex,
+        roomId: roomId,
+        nodes: nodes,
+        hwKeyId: hwKeyId,
+      ),
+    ),
+    false,
+  );
 
   @override
-  Future<bool> clearSharedPushKeychain() async {
-    try {
-      return await _hostApi.clearSharedPushKeychain();
-    } on MissingPluginException {
-      return false;
-    } on PlatformException {
-      return false;
-    }
-  }
+  Future<bool> clearSharedPushKeychain() =>
+      _guard(_hostApi.clearSharedPushKeychain, false);
 
   @override
-  Future<void> clearDeliveredNotifications({String? node, String? tab}) async {
+  Future<void> clearDeliveredNotifications({String? node, String? tab}) {
     final normalizedNode = node != null && node.isNotEmpty ? node : null;
     final normalizedTab = tab != null && tab.isNotEmpty ? tab : null;
-    try {
-      await _hostApi.clearDeliveredNotifications(normalizedNode, normalizedTab);
-    } on MissingPluginException {
-      // No-op on non-mobile platforms.
-    } on PlatformException {
-      // Non-fatal.
-    }
+    return _guardVoid(
+      () => _hostApi.clearDeliveredNotifications(normalizedNode, normalizedTab),
+    );
   }
 
   @override
-  Future<void> clearBadge() async {
-    try {
-      await _hostApi.clearBadge();
-    } on MissingPluginException {
-      // No-op on non-mobile platforms.
-    } on PlatformException {
-      // Non-fatal.
-    }
-  }
+  Future<void> clearBadge() => _guardVoid(_hostApi.clearBadge);
 
   @override
-  Future<bool> openSystemSettings() async {
-    try {
-      return await _hostApi.openSettings();
-    } on MissingPluginException {
-      return false;
-    } on PlatformException {
-      return false;
-    }
-  }
+  Future<bool> openSystemSettings() => _guard(_hostApi.openSettings, false);
 
   @override
-  Future<List<DeliveredPushAlert>> drainDeliveredAlerts() async {
-    try {
-      final raw = await _hostApi.drainDeliveredAlerts();
-      if (raw.isEmpty) return const <DeliveredPushAlert>[];
-      final alerts = <DeliveredPushAlert>[];
-      for (final item in raw) {
-        final parsed = mapDeliveredPushAlert(item);
-        if (parsed != null) {
-          alerts.add(parsed);
-        }
-      }
-      return alerts;
-    } on MissingPluginException {
-      return const <DeliveredPushAlert>[];
-    } on PlatformException {
-      return const <DeliveredPushAlert>[];
-    }
-  }
+  Future<List<DeliveredPushAlert>> drainDeliveredAlerts() => _guard(() async {
+    final raw = await _hostApi.drainDeliveredAlerts();
+    if (raw.isEmpty) return const <DeliveredPushAlert>[];
+    return raw
+        .map(mapDeliveredPushAlert)
+        .whereType<DeliveredPushAlert>()
+        .toList();
+  }, const <DeliveredPushAlert>[]);
 
   @override
-  Future<List<PushAlertDismissEvent>> drainDismissedAlerts() async {
-    try {
-      final raw = await _hostApi.drainDismissedAlerts();
-      if (raw.isEmpty) return const <PushAlertDismissEvent>[];
-      final events = <PushAlertDismissEvent>[];
-      for (final item in raw) {
-        final parsed = mapPushAlertDismissEvent(item);
-        if (parsed != null) {
-          events.add(parsed);
-        }
-      }
-      return events;
-    } on MissingPluginException {
-      return const <PushAlertDismissEvent>[];
-    } on PlatformException {
-      return const <PushAlertDismissEvent>[];
-    }
-  }
+  Future<List<PushAlertDismissEvent>> drainDismissedAlerts() =>
+      _guard(() async {
+        final raw = await _hostApi.drainDismissedAlerts();
+        if (raw.isEmpty) return const <PushAlertDismissEvent>[];
+        return raw
+            .map(mapPushAlertDismissEvent)
+            .whereType<PushAlertDismissEvent>()
+            .toList();
+      }, const <PushAlertDismissEvent>[]);
 
   @override
   Future<void> reconcileDeliveredNotifications({
@@ -282,82 +225,44 @@ class PigeonPushService implements PushService {
     if (roomId.isEmpty || onlineNodes.isEmpty) return;
     final sortedNodes = onlineNodes.toList()..sort();
     final sortedAlerts = activeAlertIds.toList()..sort();
-    try {
-      await _hostApi.reconcileDeliveredNotifications(
+    await _guardVoid(
+      () => _hostApi.reconcileDeliveredNotifications(
         roomId,
         sortedNodes,
         sortedAlerts,
-      );
-    } on MissingPluginException {
-      // No-op on non-mobile platforms.
-    } on PlatformException {
-      // Non-fatal.
-    }
+      ),
+    );
   }
 
   @override
-  Future<bool> isLiveActivitySupported() async {
-    try {
-      return await _hostApi.isLiveActivitySupported();
-    } on MissingPluginException {
-      return false;
-    } on PlatformException {
-      return false;
-    }
-  }
+  Future<bool> isLiveActivitySupported() =>
+      _guard(_hostApi.isLiveActivitySupported, false);
 
   @override
-  Future<void> setLiveActivityEnabled(bool enabled) async {
-    try {
-      await _hostApi.setLiveActivityEnabled(enabled);
-    } on MissingPluginException {
-      // No-op on unsupported platforms.
-    } on PlatformException {
-      // Non-fatal.
-    }
-  }
+  Future<void> setLiveActivityEnabled(bool enabled) =>
+      _guardVoid(() => _hostApi.setLiveActivityEnabled(enabled));
 
   @override
-  Future<void> syncLiveActivity(LiveActivityCounts counts) async {
-    try {
-      await _hostApi.syncLiveActivity(
-        BridgeLiveActivityCounts(
-          working: counts.working,
-          blocked: counts.blocked,
-          error: counts.error,
-          done: counts.done,
-        ),
-      );
-    } on MissingPluginException {
-      // No-op on unsupported platforms.
-    } on PlatformException {
-      // Non-fatal.
-    }
-  }
+  Future<void> syncLiveActivity(LiveActivityCounts counts) => _guardVoid(
+    () => _hostApi.syncLiveActivity(
+      BridgeLiveActivityCounts(
+        working: counts.working,
+        blocked: counts.blocked,
+        error: counts.error,
+        done: counts.done,
+      ),
+    ),
+  );
 
   @override
-  Future<void> endLiveActivity({bool dismissImmediately = false}) async {
-    try {
-      await _hostApi.endLiveActivity(dismissImmediately);
-    } on MissingPluginException {
-      // No-op on unsupported platforms.
-    } on PlatformException {
-      // Non-fatal.
-    }
-  }
+  Future<void> endLiveActivity({bool dismissImmediately = false}) =>
+      _guardVoid(() => _hostApi.endLiveActivity(dismissImmediately));
 
   @override
-  Future<String?> getInitialDeepLink() async {
-    try {
-      final raw = await _hostApi.getInitialDeepLink();
-      final trimmed = raw?.trim();
-      return trimmed != null && trimmed.isNotEmpty ? trimmed : null;
-    } on MissingPluginException {
-      return null;
-    } on PlatformException {
-      return null;
-    }
-  }
+  Future<String?> getInitialDeepLink() => _guard(() async {
+    final trimmed = (await _hostApi.getInitialDeepLink())?.trim();
+    return trimmed != null && trimmed.isNotEmpty ? trimmed : null;
+  }, null);
 
   @override
   void dispose() {

@@ -243,19 +243,50 @@ class PigeonSystemVpnService implements SystemVpnService {
     _stateController.add(SystemVpnSnapshot.fromBridge(snapshot));
   }
 
-  @override
-  Future<SystemVpnSnapshot> getState() async {
+  static const _unavailableFailure = AppFailure(
+    'System VPN is not available on this platform.',
+  );
+
+  Future<T> _guard<T>(Future<T> Function() op, T fallback) async {
     try {
-      final result = await _hostApi.getState();
-      return SystemVpnSnapshot.fromBridge(result);
+      return await op();
     } on MissingPluginException {
-      return SystemVpnSnapshot.unavailable;
+      return fallback;
     } on UnsupportedError {
-      return SystemVpnSnapshot.unavailable;
+      return fallback;
     } on PlatformException {
-      return SystemVpnSnapshot.unavailable;
+      return fallback;
     }
   }
+
+  Future<void> _guardVoid(Future<void> Function() op) => _guard<void>(op, null);
+
+  Future<T> _guardOrThrow<T>(
+    Future<T> Function() op, {
+    required String fallbackMessage,
+  }) async {
+    try {
+      return await op();
+    } on MissingPluginException {
+      throw _unavailableFailure;
+    } on UnsupportedError {
+      throw _unavailableFailure;
+    } on PlatformException catch (error) {
+      if (error.code == 'channel-error') {
+        throw _unavailableFailure;
+      }
+      throw AppFailure(
+        error.message ?? fallbackMessage,
+        error.message ?? error.code,
+      );
+    }
+  }
+
+  @override
+  Future<SystemVpnSnapshot> getState() => _guard(
+    () async => SystemVpnSnapshot.fromBridge(await _hostApi.getState()),
+    SystemVpnSnapshot.unavailable,
+  );
 
   @override
   Future<SystemVpnInstallResult> installProfile() async {
@@ -282,132 +313,51 @@ class PigeonSystemVpnService implements SystemVpnService {
   }
 
   @override
-  Future<SystemVpnSnapshot> start(SystemVpnStartConfig config) async {
-    try {
-      final result = await _hostApi.start(config.toBridge());
-      return SystemVpnSnapshot.fromBridge(result);
-    } on MissingPluginException {
-      throw const AppFailure('System VPN is not available on this platform.');
-    } on UnsupportedError {
-      throw const AppFailure('System VPN is not available on this platform.');
-    } on PlatformException catch (error) {
-      if (error.code == 'channel-error') {
-        throw const AppFailure('System VPN is not available on this platform.');
-      }
-      throw AppFailure(
-        error.message ?? 'System VPN failed to start.',
-        error.message ?? error.code,
-      );
-    }
-  }
+  Future<SystemVpnSnapshot> start(SystemVpnStartConfig config) => _guardOrThrow(
+    () async =>
+        SystemVpnSnapshot.fromBridge(await _hostApi.start(config.toBridge())),
+    fallbackMessage: 'System VPN failed to start.',
+  );
 
   @override
-  Future<void> stop() async {
-    try {
-      await _hostApi.stop();
-    } on MissingPluginException {
-      // Unsupported platform; no-op.
-    } on UnsupportedError {
-      // Unsupported platform; no-op.
-    } on PlatformException {
-      // Best-effort stop.
-    }
-  }
+  Future<void> stop() => _guardVoid(_hostApi.stop);
 
   @override
-  Future<void> updateNodes(List<Map<String, String>> nodes) async {
-    try {
-      final bridgeNodes = nodes
-          .map(
-            (node) => BridgeVpnNode(
-              name: node['name'] ?? '',
-              hostKey: node['host_key'] ?? '',
-            ),
-          )
-          .toList(growable: false);
-      await _hostApi.updateNodes(bridgeNodes);
-    } on MissingPluginException {
-      // Unsupported platform; no-op.
-    } on UnsupportedError {
-      // Unsupported platform; no-op.
-    } on PlatformException {
-      // Best-effort update.
-    }
-  }
+  Future<void> updateNodes(List<Map<String, String>> nodes) => _guardVoid(() {
+    final bridgeNodes = nodes
+        .map(
+          (node) => BridgeVpnNode(
+            name: node['name'] ?? '',
+            hostKey: node['host_key'] ?? '',
+          ),
+        )
+        .toList(growable: false);
+    return _hostApi.updateNodes(bridgeNodes);
+  });
 
   @override
-  Future<SystemVpnSnapshot> setExit(String nodeName) async {
-    try {
-      final result = await _hostApi.setExit(nodeName);
-      return SystemVpnSnapshot.fromBridge(result);
-    } on MissingPluginException {
-      throw const AppFailure('System VPN is not available on this platform.');
-    } on UnsupportedError {
-      throw const AppFailure('System VPN is not available on this platform.');
-    } on PlatformException catch (error) {
-      if (error.code == 'channel-error') {
-        throw const AppFailure('System VPN is not available on this platform.');
-      }
-      throw AppFailure(
-        error.message ?? 'System VPN exit switch failed.',
-        error.message ?? error.code,
-      );
-    }
-  }
+  Future<SystemVpnSnapshot> setExit(String nodeName) => _guardOrThrow(
+    () async => SystemVpnSnapshot.fromBridge(await _hostApi.setExit(nodeName)),
+    fallbackMessage: 'System VPN exit switch failed.',
+  );
 
   @override
-  Future<void> setRoutePolicy(String policy) async {
-    try {
-      await _hostApi.setRoutePolicy(policy);
-    } on MissingPluginException {
-      // Unsupported platform; no-op.
-    } on UnsupportedError {
-      // Unsupported platform; no-op.
-    } on PlatformException {
-      // Best-effort policy update.
-    }
-  }
+  Future<void> setRoutePolicy(String policy) =>
+      _guardVoid(() => _hostApi.setRoutePolicy(policy));
 
   @override
-  Future<String?> configureTunnelDebugLog({required bool enabled}) async {
-    try {
-      final path = await _hostApi.configureDebugLog(enabled);
-      final trimmed = path?.trim();
-      return (trimmed == null || trimmed.isEmpty) ? null : trimmed;
-    } on MissingPluginException {
-      return null;
-    } on UnsupportedError {
-      return null;
-    } on PlatformException {
-      return null;
-    }
-  }
+  Future<String?> configureTunnelDebugLog({required bool enabled}) =>
+      _guard(() async {
+        final trimmed = (await _hostApi.configureDebugLog(enabled))?.trim();
+        return (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+      }, null);
 
   @override
-  Future<void> clearTunnelDebugLog() async {
-    try {
-      await _hostApi.clearDebugLog();
-    } on MissingPluginException {
-      // Unsupported platform; no-op.
-    } on UnsupportedError {
-      // Unsupported platform; no-op.
-    } on PlatformException {
-      // Best-effort clear.
-    }
-  }
+  Future<void> clearTunnelDebugLog() => _guardVoid(_hostApi.clearDebugLog);
 
   @override
-  Future<void> setRewriteHosts(List<String> origins) async {
-    try {
-      await _hostApi.setRewriteHosts(origins);
-    } on MissingPluginException {
-      // Unsupported platform; no-op.
-    } on UnsupportedError {
-      // Unsupported platform; no-op.
-    } on PlatformException {
-      // Best-effort rewrite-hosts update.
-    }
-  }
+  Future<void> setRewriteHosts(List<String> origins) =>
+      _guardVoid(() => _hostApi.setRewriteHosts(origins));
 
   @override
   Stream<SystemVpnSnapshot> get stateStream => _stateController.stream;
