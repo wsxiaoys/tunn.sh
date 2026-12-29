@@ -16,21 +16,59 @@ import (
 	"tunn.sh/internal/testport"
 )
 
+// assertAddrReleased verifies that addr is no longer bound. It polls briefly on
+// EADDRINUSE because parallel tests in this package spawn subprocesses
+// (exec.Command): on Unix, a forked child transiently inherits O_CLOEXEC socket
+// descriptors until execve completes, so a listener closed in this goroutine
+// can return EADDRINUSE for a few milliseconds after Close returns.
 func assertAddrReleased(t *testing.T, network, addr, label string) {
 	t.Helper()
-	if network == "tcp" {
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			t.Fatalf("%s (%s) still bound: %v", label, addr, err)
+	tryBind := func() error {
+		if network == "tcp" {
+			ln, err := net.Listen("tcp", addr)
+			if err != nil {
+				return err
+			}
+			_ = ln.Close()
+			return nil
 		}
-		_ = ln.Close()
+		pc, err := net.ListenPacket("udp", addr)
+		if err != nil {
+			return err
+		}
+		_ = pc.Close()
+		return nil
+	}
+	lastErr := tryBind()
+	if lastErr == nil {
 		return
 	}
-	pc, err := net.ListenPacket("udp", addr)
-	if err != nil {
-		t.Fatalf("%s (%s) still bound: %v", label, addr, err)
+	if !testport.IsAddrInUse(lastErr) {
+		t.Fatalf("%s (%s) still bound: %v", label, addr, lastErr)
 	}
-	_ = pc.Close()
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			lastErr = tryBind()
+			if lastErr == nil {
+				return
+			}
+			if !testport.IsAddrInUse(lastErr) {
+				t.Fatalf("%s (%s) still bound: %v", label, addr, lastErr)
+			}
+		case <-timer.C:
+			if err := tryBind(); err == nil {
+				return
+			} else {
+				lastErr = err
+			}
+			t.Fatalf("%s (%s) still bound: %v", label, addr, lastErr)
+		}
+	}
 }
 
 // TestNewRollbackOnPartialInitError verifies that if New fails after openLive
@@ -60,22 +98,33 @@ func TestNewRollbackOnPartialInitError(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			mr := miniredis.RunT(t)
-			edgeAddr := freeEdgeAddr(t)
-			cfg := Config{
-				Addr:        "127.0.0.1:0",
-				RedisURL:    "redis://" + mr.Addr(),
-				EdgeAddr:    edgeAddr,
-				HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"),
-				Public:      "tunn.sh",
+			var edgeAddr, stunAddr string
+			var newErr error
+			for range 8 {
+				edgeAddr = freeEdgeAddr(t)
+				cfg := Config{
+					Addr:        "127.0.0.1:0",
+					RedisURL:    "redis://" + mr.Addr(),
+					EdgeAddr:    edgeAddr,
+					HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"),
+					Public:      "tunn.sh",
+				}
+				stunAddr = ""
+				if tc.withSTUN {
+					stunAddr = freeUDPAddr(t)
+					cfg.STUNAddr = stunAddr
+				}
+				tc.mutate(t, &cfg)
+				_, newErr = New(cfg)
+				if newErr == nil {
+					t.Fatalf("New(%s): err = nil, want error", tc.name)
+				}
+				if !testport.IsAddrInUse(newErr) {
+					break
+				}
 			}
-			var stunAddr string
-			if tc.withSTUN {
-				stunAddr = freeUDPAddr(t)
-				cfg.STUNAddr = stunAddr
-			}
-			tc.mutate(t, &cfg)
-			if _, err := New(cfg); err == nil {
-				t.Fatalf("New(%s): err = nil, want error", tc.name)
+			if testport.IsAddrInUse(newErr) {
+				t.Fatalf("New(%s) collided on bind after retries: %v", tc.name, newErr)
 			}
 			assertAddrReleased(t, "tcp", edgeAddr, "edgeAddr after failed New")
 			if stunAddr != "" {
@@ -101,18 +150,18 @@ func TestServerShutdownStopsBackground(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mr := miniredis.RunT(t)
-			edgeAddr, stunAddr := freeEdgeAddr(t), freeUDPAddr(t)
-			s, err := New(Config{
-				Addr:        "127.0.0.1:0",
-				RedisURL:    "redis://" + mr.Addr(),
-				EdgeAddr:    edgeAddr,
-				STUNAddr:    stunAddr,
-				HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"),
-				Public:      "tunn.sh",
+			var edgeAddr, stunAddr string
+			s := testport.RetryBind(t, 8, func() (*Server, error) {
+				edgeAddr, stunAddr = freeEdgeAddr(t), freeUDPAddr(t)
+				return New(Config{
+					Addr:        "127.0.0.1:0",
+					RedisURL:    "redis://" + mr.Addr(),
+					EdgeAddr:    edgeAddr,
+					STUNAddr:    stunAddr,
+					HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"),
+					Public:      "tunn.sh",
+				})
 			})
-			if err != nil {
-				t.Fatalf("New: %v", err)
-			}
 			waitFor(t, "redis pubsub subscriber active", func() bool {
 				return mr.PubSubNumSub("tunn:events")["tunn:events"] == 1
 			})
@@ -239,10 +288,17 @@ func TestSSHStopAcceptingClosesListenerKeepsLiveConn(t *testing.T) {
 		t.Fatal("timed out waiting for SSH Serve loop to exit after stopAccepting")
 	}
 
-	if conn, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+	// Poll briefly: parallel exec.Command tests in this package can transiently
+	// retain the O_CLOEXEC listening socket between fork() and execve(), letting
+	// an immediate dial complete the TCP handshake until the child execs.
+	waitFor(t, "dial after stopAccepting to be refused", func() bool {
+		conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+		if err != nil {
+			return true
+		}
 		_ = conn.Close()
-		t.Fatal("expected dial after stopAccepting to fail, but it succeeded")
-	}
+		return false
+	})
 	if _, _, err := c1.SendRequest("keepalive@openssh.com", true, nil); err != nil {
 		t.Fatalf("live SSH connection closed during stopAccepting: %v", err)
 	}
