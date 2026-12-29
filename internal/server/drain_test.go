@@ -1,7 +1,9 @@
 package server
 
 import (
+	"io"
 	"net"
+	"net/http"
 	"path/filepath"
 	"runtime"
 	"sync"
@@ -13,6 +15,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	gossh "golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/proto"
 	"tunn.sh/internal/testport"
 )
 
@@ -308,4 +311,144 @@ func TestSSHStopAcceptingClosesListenerKeepsLiveConn(t *testing.T) {
 		_, _, err := c1.SendRequest("keepalive@openssh.com", true, nil)
 		return err != nil
 	})
+}
+
+// TestDrainClosesExposeImmediately verifies that Drain closes s.Expose inside
+// stopAccepting() alongside s.Web and s.InterEdge so Redis expose leases are
+// deleted and expose@ tunnels disconnect immediately instead of blackholing
+// behind a closed inter-edge listener for up to drainTimeout while unrelated
+// SSH streams finish.
+func TestDrainClosesExposeImmediately(t *testing.T) {
+	t.Parallel()
+	mr := miniredis.RunT(t)
+	sharedKeyPEM, _ := mintHostKeyPEM(t)
+
+	startEdge := func() (*Server, string, string) {
+		srv := testport.RetryBind(t, 8, func() (*Server, error) {
+			return New(Config{
+				HostKeyPEM:        sharedKeyPEM,
+				RedisURL:          "redis://" + mr.Addr(),
+				EdgeAddr:          freeEdgeAddr(t),
+				WebAddr:           "127.0.0.1:0",
+				Public:            "tunn.sh",
+				ExposeDomain:      testExposeDomain,
+				exposeGraceWindow: 20 * time.Millisecond,
+			})
+		})
+		t.Cleanup(func() { _ = srv.Close() })
+		sshAddr := listenSSHTest(t, srv, true).Addr().String()
+		webLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen web: %v", err)
+		}
+		go func() { _ = srv.Web.Serve(webLn) }()
+		t.Cleanup(func() {
+			_ = webLn.Close()
+			_ = srv.Web.Close()
+		})
+		return srv, sshAddr, webLn.Addr().String()
+	}
+
+	edgeA, sshAddrA, _ := startEdge()
+	edgeB, sshAddrB, webAddrB := startEdge()
+
+	devSigner, devKey := mintSigner(t)
+	room := mustCreateRoom(t, edgeA, devKey)
+	nodeSigner, nodeKey := mintSigner(t)
+	mustAddNode(t, edgeA, room.ID, nodeKey, "gpu")
+
+	// Connect a node over SSH to edgeA and open an active direct-tcpip stream
+	// so edgeA.Drain() blocks inside its wait loop.
+	nodeSSH := dialSSH(t, sshAddrA, nodeSigner)
+	nodeSess, _ := connectSSHNodeTunnel(t, nodeSSH, proto.Msg{
+		Platform: "linux/amd64",
+		HostKey:  fakeNodeHostKey,
+		Streams:  []string{proto.StreamSSH},
+	})
+	echoNode(nodeSess)
+	waitFor(t, "gpu online on edgeA", func() bool {
+		return edgeA.Mesh.HeldNodes() == 1 && len(edgeA.Mesh.Online(room.ID)) == 1
+	})
+
+	callerSSH := dialSSH(t, sshAddrA, devSigner)
+	streamConn := directTCPIP(t, callerSSH, "gpu")
+	waitFor(t, "edgeA has active SSH stream", func() bool {
+		return edgeA.Mesh.LiveStreams().Total() == 1
+	})
+
+	// Open an active expose@ tunnel on edgeA backed by a Redis lease.
+	exposeA, _ := openExposeTunnel(t, sshAddrA, devSigner, "app:80", "", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "edgeA-backend")
+	}))
+	label := mustExposeLabel(t, edgeA, room.ID, "app")
+	host := label + "." + testExposeDomain
+	leaseKey := "tunn:expose:" + label
+	waitForRouteActive(t, edgeA, label)
+	if !mr.Exists(leaseKey) {
+		t.Fatalf("expected Redis expose lease %q to exist before Drain", leaseKey)
+	}
+	mustExposeGet(t, webAddrB, host, "/", 200, "edgeA-backend")
+
+	// Start Drain() on edgeA; it must stay in its wait loop for streamConn
+	// while immediately releasing expose leases and closing expose@ tunnels.
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		edgeA.Drain()
+	}()
+	t.Cleanup(func() {
+		_ = streamConn.Close()
+		_ = callerSSH.Close()
+		_ = nodeSSH.Close()
+		<-drainDone
+	})
+
+	waitForTimeout(t, "expose Redis lease deleted on stopAccepting", 2*time.Second, func() bool {
+		return !mr.Exists(leaseKey)
+	})
+	waitForTimeout(t, "edgeA expose routes cleared on stopAccepting", 2*time.Second, func() bool {
+		return edgeA.Expose.Count() == 0
+	})
+	waitSSHClosed(t, exposeA, "expose@ connection closed on stopAccepting")
+	mustExposeGet(t, webAddrB, host, "/", 404, "")
+
+	select {
+	case <-drainDone:
+		t.Fatal("Drain() returned before active SSH stream closed")
+	default:
+	}
+
+	// Verify the unrelated SSH stream is still live during Drain().
+	if _, err := streamConn.Write([]byte("live\n")); err != nil {
+		t.Fatalf("write active SSH stream during Drain: %v", err)
+	}
+	buf := make([]byte, 5)
+	_ = streamConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.ReadFull(streamConn, buf); err != nil || string(buf) != "live\n" {
+		t.Fatalf("active SSH stream echo during Drain = (%q, %v), want live", buf, err)
+	}
+
+	// Client immediately reconnects expose@ to healthy edgeB without waiting 8s.
+	openExposeTunnel(t, sshAddrB, devSigner, "app:80", "", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "edgeB-backend")
+	}))
+	waitForRouteActive(t, edgeB, label)
+	mustExposeGet(t, webAddrB, host, "/", 200, "edgeB-backend")
+
+	select {
+	case <-drainDone:
+		t.Fatal("Drain() returned while active SSH stream still open")
+	default:
+	}
+
+	// Closing the unrelated SSH stream allows Drain() to finish cleanly and
+	// idempotently without disturbing edgeB's newly acquired expose lease.
+	_ = streamConn.Close()
+	select {
+	case <-drainDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Drain() to complete after stream closed")
+	}
+	_ = edgeA.Close()
+	mustExposeGet(t, webAddrB, host, "/", 200, "edgeB-backend")
 }

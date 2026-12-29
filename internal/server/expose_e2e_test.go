@@ -867,3 +867,209 @@ func TestExposeE2ESlowRedisPipelinedSessionRace(t *testing.T) {
 	}
 	mustExposeGet(t, webAddr, label+"."+testExposeDomain, "/", 200, "cross-region-ok")
 }
+
+// 9. Multi-route expose@ single-route takeover preserves healthy sibling routes
+// and only closes sshConn once zero forwards remain.
+func TestExposeE2EMultiRouteSingleRouteTakeover(t *testing.T) {
+	t.Parallel()
+
+	t.Run("same_edge_takeover_then_second_takeover", func(t *testing.T) {
+		t.Parallel()
+		srv, sshAddr, webAddr := startExposeE2EServer(t, Config{MetricsAddr: "127.0.0.1:0"})
+		devSigner, devKey := mintSigner(t)
+		room := mustCreateRoom(t, srv, devKey)
+
+		c1 := dialSSHAs(t, sshAddr, "expose", devSigner)
+		lnWeb1, err := c1.Listen("tcp", "web:80")
+		if err != nil {
+			t.Fatalf("c1 Listen web: %v", err)
+		}
+		t.Cleanup(func() { _ = lnWeb1.Close() })
+		startForwardedHTTPServer(t, lnWeb1, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "c1-web")
+		}))
+
+		lnAPI1, err := c1.Listen("tcp", "api:80")
+		if err != nil {
+			t.Fatalf("c1 Listen api: %v", err)
+		}
+		t.Cleanup(func() { _ = lnAPI1.Close() })
+		startForwardedHTTPServer(t, lnAPI1, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "c1-api")
+		}))
+
+		sess1, err := c1.NewSession()
+		if err != nil {
+			t.Fatalf("c1 NewSession: %v", err)
+		}
+		t.Cleanup(func() { _ = sess1.Close() })
+		stdout1, err := sess1.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sess1.Start(""); err != nil {
+			t.Fatalf("sess1.Start: %v", err)
+		}
+		readExposeBanner(t, stdout1, 2*time.Second)
+
+		webLabel := mustExposeLabel(t, srv, room.ID, "web")
+		apiLabel := mustExposeLabel(t, srv, room.ID, "api")
+		webHost := webLabel + "." + testExposeDomain
+		apiHost := apiLabel + "." + testExposeDomain
+		waitForRouteActive(t, srv, webLabel)
+		waitForRouteActive(t, srv, apiLabel)
+		mustExposeGet(t, webAddr, webHost, "/", 200, "c1-web")
+		mustExposeGet(t, webAddr, apiHost, "/", 200, "c1-api")
+
+		// A second connection takes over only "web"; "api" on c1 must remain healthy.
+		c2, _ := openExposeTunnel(t, sshAddr, devSigner, "web:80", "", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "c2-web")
+		}))
+		waitForRouteActive(t, srv, webLabel)
+		mustExposeGet(t, webAddr, webHost, "/", 200, "c2-web")
+
+		if _, _, err := c1.SendRequest("keepalive@openssh.com", true, nil); err != nil {
+			t.Fatalf("c1 closed after single-route takeover while sibling api remained active: %v", err)
+		}
+		if srv.Expose.Count() != 2 {
+			t.Fatalf("Expose.Count() = %d, want 2", srv.Expose.Count())
+		}
+		mustExposeGet(t, webAddr, apiHost, "/", 200, "c1-api")
+		mustExposeGet(t, webAddr, apiHost, "/second", 200, "c1-api")
+
+		// Taking over the last remaining route ("api") must close c1 cleanly.
+		c3, _ := openExposeTunnel(t, sshAddr, devSigner, "api:80", "", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "c3-api")
+		}))
+		waitSSHClosed(t, c1, "last remaining route taken over")
+		waitForRouteActive(t, srv, apiLabel)
+		mustExposeGet(t, webAddr, webHost, "/", 200, "c2-web")
+		mustExposeGet(t, webAddr, apiHost, "/", 200, "c3-api")
+		if srv.Expose.Count() != 2 {
+			t.Fatalf("Expose.Count() = %d, want 2", srv.Expose.Count())
+		}
+		if _, _, err := c2.SendRequest("keepalive@openssh.com", true, nil); err != nil {
+			t.Fatalf("c2 unexpectedly closed: %v", err)
+		}
+		if _, _, err := c3.SendRequest("keepalive@openssh.com", true, nil); err != nil {
+			t.Fatalf("c3 unexpectedly closed: %v", err)
+		}
+	})
+
+	t.Run("same_edge_takeover_then_member_revocation", func(t *testing.T) {
+		t.Parallel()
+		srv, sshAddr, webAddr := startExposeE2EServer(t, Config{})
+		room := mustCreateRoom(t, srv, testKey(t))
+		nodeSigner, nodeKey := mintSigner(t)
+		mustAddNode(t, srv, room.ID, nodeKey, "worker-multi")
+
+		c1 := dialSSHAs(t, sshAddr, "expose", nodeSigner)
+		lnWeb1, err := c1.Listen("tcp", "web:80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = lnWeb1.Close() })
+		startForwardedHTTPServer(t, lnWeb1, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "c1-web")
+		}))
+		lnAPI1, err := c1.Listen("tcp", "api:80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = lnAPI1.Close() })
+		startForwardedHTTPServer(t, lnAPI1, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "c1-api")
+		}))
+
+		webLabel := mustExposeLabel(t, srv, room.ID, "web")
+		apiLabel := mustExposeLabel(t, srv, room.ID, "api")
+		webHost := webLabel + "." + testExposeDomain
+		apiHost := apiLabel + "." + testExposeDomain
+		waitForRouteActive(t, srv, webLabel)
+		waitForRouteActive(t, srv, apiLabel)
+
+		c2, _ := openExposeTunnel(t, sshAddr, nodeSigner, "web:80", "", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "c2-web")
+		}))
+		waitForRouteActive(t, srv, webLabel)
+		mustExposeGet(t, webAddr, webHost, "/", 200, "c2-web")
+		mustExposeGet(t, webAddr, apiHost, "/", 200, "c1-api")
+		if _, _, err := c1.SendRequest("keepalive@openssh.com", true, nil); err != nil {
+			t.Fatalf("c1 closed prematurely: %v", err)
+		}
+
+		// Revoking the member tears down all remaining routes and closes both connections.
+		if err := srv.Mesh.RemoveNode(room.ID, "worker-multi"); err != nil {
+			t.Fatal(err)
+		}
+		waitForTimeout(t, "all routes revoked", 3*time.Second, func() bool { return srv.Expose.Count() == 0 })
+		waitSSHClosed(t, c1, "member revocation closes c1")
+		waitSSHClosed(t, c2, "member revocation closes c2")
+		mustExposeGet(t, webAddr, webHost, "/", 404, "")
+		mustExposeGet(t, webAddr, apiHost, "/", 404, "")
+	})
+
+	t.Run("cross_edge_takeover_preserves_sibling", func(t *testing.T) {
+		t.Parallel()
+		p := startCrossEdgeExposePair(t)
+		signer, key := mintSigner(t)
+		room := mustCreateRoom(t, p.edgeA, key)
+
+		c1 := dialSSHAs(t, p.sshAddrA, "expose", signer)
+		lnWeb1, err := c1.Listen("tcp", "web:80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = lnWeb1.Close() })
+		startForwardedHTTPServer(t, lnWeb1, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "edgeA-web")
+		}))
+		lnAPI1, err := c1.Listen("tcp", "api:80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = lnAPI1.Close() })
+		startForwardedHTTPServer(t, lnAPI1, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "edgeA-api")
+		}))
+
+		webLabel := mustExposeLabel(t, p.edgeA, room.ID, "web")
+		apiLabel := mustExposeLabel(t, p.edgeA, room.ID, "api")
+		webHost := webLabel + "." + testExposeDomain
+		apiHost := apiLabel + "." + testExposeDomain
+		waitForRouteActive(t, p.edgeA, webLabel)
+		waitForRouteActive(t, p.edgeA, apiLabel)
+
+		// Take over only "web" on edgeB; evicting "web" on edgeA must keep c1 and "api" alive.
+		openExposeTunnel(t, p.sshAddrB, signer, "web:80", "", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "edgeB-web")
+		}))
+		waitForRouteActive(t, p.edgeB, webLabel)
+		if !p.edgeA.Expose.RefreshLeases() {
+			t.Fatal("edgeA.Expose.RefreshLeases() = false")
+		}
+		if p.edgeA.Expose.Count() != 1 || p.edgeB.Expose.Count() != 1 {
+			t.Fatalf("counts = (A=%d B=%d), want (1, 1)", p.edgeA.Expose.Count(), p.edgeB.Expose.Count())
+		}
+		if _, _, err := c1.SendRequest("keepalive@openssh.com", true, nil); err != nil {
+			t.Fatalf("c1 closed on cross-edge single-route eviction: %v", err)
+		}
+		mustExposeGet(t, p.webAddrA, webHost, "/", 200, "edgeB-web")
+		mustExposeGet(t, p.webAddrA, apiHost, "/", 200, "edgeA-api")
+		mustExposeGet(t, p.webAddrB, apiHost, "/", 200, "edgeA-api")
+
+		// Taking over "api" on edgeB as well must close c1 once edgeA evicts it.
+		openExposeTunnel(t, p.sshAddrB, signer, "api:80", "", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "edgeB-api")
+		}))
+		waitForRouteActive(t, p.edgeB, apiLabel)
+		if !p.edgeA.Expose.RefreshLeases() {
+			t.Fatal("edgeA.Expose.RefreshLeases() = false")
+		}
+		waitSSHClosed(t, c1, "cross-edge last route evicted")
+		if p.edgeA.Expose.Count() != 0 || p.edgeB.Expose.Count() != 2 {
+			t.Fatalf("counts = (A=%d B=%d), want (0, 2)", p.edgeA.Expose.Count(), p.edgeB.Expose.Count())
+		}
+		mustExposeGet(t, p.webAddrA, apiHost, "/", 200, "edgeB-api")
+	})
+}

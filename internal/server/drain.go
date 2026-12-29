@@ -71,15 +71,18 @@ func (s *Server) Close() error {
 	return nil
 }
 
-// stopAccepting closes the listeners only. For SSH, we close the recorded
-// listeners directly instead of calling s.SSH.Shutdown(now): charm.land/ssh's
-// Shutdown always spawns a goroutine calling connWg.Wait() even with an
-// already-canceled context, which races with trackConn's connWg.Add(1) for
-// connections finishing auth at the same moment. Live SSH connections stay
-// open until closeAll() calls s.SSH.Close(). For Web and Metrics, an already
-// canceled context makes http.Server.Shutdown close the listeners and return
-// without waiting (the relay's WebSockets are hijacked, so http.Server does
-// not track them at all).
+// stopAccepting closes the listeners and releases public expose routes. For
+// SSH, we close the recorded listeners directly instead of calling
+// s.SSH.Shutdown(now): charm.land/ssh's Shutdown always spawns a goroutine
+// calling connWg.Wait() even with an already-canceled context, which races
+// with trackConn's connWg.Add(1) for connections finishing auth at the same
+// moment. Live SSH connections stay open until closeAll() calls s.SSH.Close(),
+// except expose@ tunnels torn down by s.Expose.Close() so their Redis leases
+// are removed immediately alongside closing s.Web and s.InterEdge instead of
+// blackholing behind the closed inter-edge listener during drainTimeout. For
+// Web and Metrics, an already canceled context makes http.Server.Shutdown
+// close the listeners and return without waiting (the relay's WebSockets are
+// hijacked, so http.Server does not track them at all).
 func (s *Server) stopAccepting() {
 	s.sshListenersMu.Lock()
 	sshListeners := s.sshListeners
@@ -98,6 +101,9 @@ func (s *Server) stopAccepting() {
 	}
 	if s.InterEdge != nil {
 		_ = s.InterEdge.Close()
+	}
+	if s.Expose != nil {
+		s.Expose.Close()
 	}
 	if s.stunPC != nil {
 		if s.stunStop != nil {
