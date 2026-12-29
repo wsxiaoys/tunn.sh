@@ -138,6 +138,11 @@ type Config struct {
 	// must not auto-migrate legacy SSH keys or run crash-recovery probes.
 	Foreground bool
 
+	// ForceRestart instructs InstallDaemon to restart an existing installed
+	// service even when the rendered unit/plist/task XML is byte-identical on
+	// disk (e.g. when the cached binary was replaced in place at the same path).
+	ForceRestart bool
+
 	// crashRecoveryProbe marks an internal one-shot Run probe attempting
 	// <DataDir>/host_ed25519 after a legacy-key auth failure.
 	crashRecoveryProbe bool

@@ -136,11 +136,14 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 		return exitErr
 	}
 
-	// When the unified daemon is already live on daemon.sock, dc.deviceStart()
-	// owns persisting device.enabled=true under its flock-backed update, so only
-	// flush explicit --relay / --port overrides here. When starting/installing
-	// fresh, persist device.enabled=true first so the new daemon boots Device.
-	if newDaemonClient(daemonSockPath()).probe() {
+	bin := resolveDaemonBinary(env.CacheDir(), appDeps.GOOS)
+
+	// When the unified daemon is already live on daemon.sock with a matching
+	// binary, dc.deviceStart() owns persisting device.enabled=true under its
+	// flock-backed update, so only flush explicit --relay / --port overrides
+	// here. When starting fresh or restarting a stale daemon, persist
+	// device.enabled=true first so the new daemon boots Device.
+	if newDaemonClient(daemonSockPath()).matchesBinary(bin) {
 		if relaySet || portSet {
 			updated, err := prefs.Update(dataDir, func(cur *prefs.Prefs) error {
 				if relaySet {
@@ -176,7 +179,6 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 	}
 
 	cfg := nodeConfig(effRelay, p.Node.Shell, !p.Node.PeerRelay, !p.Node.MDNS, p.Node.DirectPort)
-	bin := resolveDaemonBinary(cfg.CacheDir, appDeps.GOOS)
 	res, alreadyRunning, err := ensureDaemon(cfg, bin)
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: up:", err)

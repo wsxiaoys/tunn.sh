@@ -377,3 +377,47 @@ func TestStopEventName(t *testing.T) {
 		t.Errorf("distinct state dirs collided: %q", a)
 	}
 }
+
+func TestInstallDaemonWindowsForceRestartUnchangedTask(t *testing.T) {
+	calls, _, _ := stubWindowsDaemonSeams(t)
+	var log bytes.Buffer
+	cfg := newWinTestConfig(t, PersistSession, &log)
+	bin := filepath.Join(cfg.CacheDir, "tunn.exe")
+
+	// First install writes the task XML and runs schtasks.
+	if _, err := InstallDaemon(cfg, bin); err != nil {
+		t.Fatalf("initial InstallDaemon: %v", err)
+	}
+	*calls = nil
+	log.Reset()
+
+	// Re-install with ForceRestart=false leaves unchanged XML alone.
+	if _, err := InstallDaemon(cfg, bin); err != nil {
+		t.Fatalf("unchanged InstallDaemon: %v", err)
+	}
+	if !strings.Contains(log.String(), "unit unchanged") {
+		t.Fatalf("expected unchanged log, got %q", log.String())
+	}
+	for _, c := range *calls {
+		if strings.Contains(c, "/Run") || strings.Contains(c, "/Create") {
+			t.Fatalf("unchanged install should not recreate/run task: %v", *calls)
+		}
+	}
+
+	// Re-install with ForceRestart=true restarts even with identical XML.
+	*calls = nil
+	log.Reset()
+	cfg.ForceRestart = true
+	if _, err := InstallDaemon(cfg, bin); err != nil {
+		t.Fatalf("ForceRestart InstallDaemon: %v", err)
+	}
+	if strings.Contains(log.String(), "unit unchanged") {
+		t.Fatalf("ForceRestart must not skip unchanged task: %q", log.String())
+	}
+	joined := strings.Join(*calls, "\n")
+	for _, want := range []string{"schtasks /End /TN tunn-node", "schtasks /Create /TN tunn-node", "schtasks /Run /TN tunn-node"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("ForceRestart calls missing %q:\n%s", want, joined)
+		}
+	}
+}

@@ -1164,3 +1164,161 @@ func TestEnsureLinger(t *testing.T) {
 		}
 	})
 }
+
+func TestForceRestartUnchangedUnits(t *testing.T) {
+	t.Parallel()
+
+	t.Run("systemd_detached", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		run := &fakeRun{}
+		if _, err := InstallSystemd(home, nodeSpec(), Options{Run: run.run, KeepUnchanged: true}); err != nil {
+			t.Fatal(err)
+		}
+		run.calls = nil
+
+		var log strings.Builder
+		var detached []string
+		warned := 0
+		opt := Options{
+			Run:           run.run,
+			Log:           &log,
+			KeepUnchanged: true,
+			ForceRestart:  true,
+			Detach:        func(s string) error { detached = append(detached, s); return nil },
+			RestartDelay:  2,
+			Warn:          func() { warned++ },
+		}
+		if _, err := InstallSystemd(home, nodeSpec(), opt); err != nil {
+			t.Fatalf("InstallSystemd(ForceRestart): %v", err)
+		}
+		if want := []string{"systemctl --user daemon-reload"}; !reflect.DeepEqual(run.calls, want) {
+			t.Errorf("calls = %v, want %v", run.calls, want)
+		}
+		if warned != 1 {
+			t.Errorf("warned = %d, want 1", warned)
+		}
+		if len(detached) != 1 || detached[0] != "sleep 2; 'systemctl' '--user' 'restart' 'tunn'" {
+			t.Errorf("detached = %v, want restart script", detached)
+		}
+		if strings.Contains(log.String(), "unit unchanged") {
+			t.Errorf("unexpected unchanged log: %q", log.String())
+		}
+	})
+
+	t.Run("systemd_sync", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		run := &fakeRun{}
+		if _, err := InstallSystemd(home, nodeSpec(), Options{Run: run.run, KeepUnchanged: true}); err != nil {
+			t.Fatal(err)
+		}
+		run.calls = nil
+
+		opt := Options{Run: run.run, KeepUnchanged: true, ForceRestart: true}
+		if _, err := InstallSystemd(home, nodeSpec(), opt); err != nil {
+			t.Fatalf("InstallSystemd(ForceRestart sync): %v", err)
+		}
+		want := []string{
+			"systemctl --user daemon-reload",
+			"systemctl --user enable tunn",
+			"systemctl --user restart tunn",
+		}
+		if !reflect.DeepEqual(run.calls, want) {
+			t.Errorf("calls = %v, want %v", run.calls, want)
+		}
+	})
+
+	t.Run("launchd_detached", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		run := &fakeRun{}
+		if _, err := InstallLaunchd(home, nodeSpec(), Options{Run: run.run, KeepUnchanged: true}); err != nil {
+			t.Fatal(err)
+		}
+		run.calls = nil
+
+		var log strings.Builder
+		var detached []string
+		warned := 0
+		opt := Options{
+			Run:           run.run,
+			Log:           &log,
+			KeepUnchanged: true,
+			ForceRestart:  true,
+			Detach:        func(s string) error { detached = append(detached, s); return nil },
+			RestartDelay:  2,
+			Warn:          func() { warned++ },
+		}
+		if _, err := InstallLaunchd(home, nodeSpec(), opt); err != nil {
+			t.Fatalf("InstallLaunchd(ForceRestart): %v", err)
+		}
+		if len(run.calls) != 0 {
+			t.Errorf("expected no sync launchctl calls, got %v", run.calls)
+		}
+		if warned != 1 {
+			t.Errorf("warned = %d, want 1", warned)
+		}
+		if len(detached) != 1 {
+			t.Fatalf("detached = %v, want 1 script", detached)
+		}
+		for _, want := range []string{"sleep 2", "launchctl bootout", "launchctl bootstrap", "launchctl kickstart -k"} {
+			if !strings.Contains(detached[0], want) {
+				t.Errorf("launchd script missing %q:\n%s", want, detached[0])
+			}
+		}
+		if strings.Contains(log.String(), "unit unchanged") {
+			t.Errorf("unexpected unchanged log: %q", log.String())
+		}
+	})
+
+	t.Run("launchd_sync", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		run := &fakeRun{}
+		if _, err := InstallLaunchd(home, nodeSpec(), Options{Run: run.run, KeepUnchanged: true}); err != nil {
+			t.Fatal(err)
+		}
+		run.calls = nil
+
+		opt := Options{Run: run.run, KeepUnchanged: true, ForceRestart: true}
+		if _, err := InstallLaunchd(home, nodeSpec(), opt); err != nil {
+			t.Fatalf("InstallLaunchd(ForceRestart sync): %v", err)
+		}
+		joined := strings.Join(run.calls, "\n")
+		if !strings.Contains(joined, "launchctl bootout") || !strings.Contains(joined, "launchctl bootstrap") {
+			t.Errorf("expected bootout+bootstrap, got %v", run.calls)
+		}
+	})
+
+	t.Run("schtasks_unchanged", func(t *testing.T) {
+		origWait := schtasksStopWait
+		schtasksStopWait = 0
+		t.Cleanup(func() { schtasksStopWait = origWait })
+
+		stateDir := t.TempDir()
+		run := &fakeRun{}
+		if _, err := InstallSchtasks(stateDir, "S-1-5-21-100-200-300-1001", nodeSpec(), Options{Run: run.run, KeepUnchanged: true}); err != nil {
+			t.Fatal(err)
+		}
+		run.calls = nil
+
+		var log strings.Builder
+		opt := Options{Run: run.run, Log: &log, KeepUnchanged: true, ForceRestart: true}
+		if _, err := InstallSchtasks(stateDir, "S-1-5-21-100-200-300-1001", nodeSpec(), opt); err != nil {
+			t.Fatalf("InstallSchtasks(ForceRestart): %v", err)
+		}
+		xmlPath := TaskXMLPath(stateDir, "tunn")
+		want := []string{
+			"schtasks /End /TN tunn",
+			"schtasks /Create /TN tunn /XML " + xmlPath + " /F",
+			"schtasks /Run /TN tunn",
+		}
+		if !reflect.DeepEqual(run.calls, want) {
+			t.Errorf("calls = %v, want %v", run.calls, want)
+		}
+		if strings.Contains(log.String(), "unit unchanged") {
+			t.Errorf("unexpected unchanged log: %q", log.String())
+		}
+	})
+}

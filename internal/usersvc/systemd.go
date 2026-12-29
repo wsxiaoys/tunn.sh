@@ -71,7 +71,7 @@ func InstallSystemd(home string, spec Spec, opt Options) (string, error) {
 	prev, rerr := os.ReadFile(path)
 	existed := rerr == nil
 	changed := !existed || string(prev) != want
-	if opt.KeepUnchanged && !changed {
+	if opt.KeepUnchanged && !changed && !opt.ForceRestart {
 		fmt.Fprintln(opt.log(), "tunn.sh: unit unchanged; not restarting")
 		return path, nil
 	}
@@ -81,11 +81,17 @@ func InstallSystemd(home string, spec Spec, opt Options) (string, error) {
 	if err := verb(opt.Run, "systemctl", "--user", "daemon-reload"); err != nil {
 		return path, err
 	}
-	if existed && changed && opt.Detach != nil {
+	if existed && (changed || opt.ForceRestart) && opt.Detach != nil {
 		if opt.Warn != nil {
 			opt.Warn()
 		}
 		return path, opt.Detach(restartSystemdScript(spec.UnitName, opt.RestartDelay))
+	}
+	if existed && opt.ForceRestart {
+		if err := verb(opt.Run, "systemctl", "--user", "enable", spec.UnitName); err != nil {
+			return path, err
+		}
+		return path, verb(opt.Run, "systemctl", "--user", "restart", spec.UnitName)
 	}
 	return path, verb(opt.Run, "systemctl", "--user", "enable", "--now", spec.UnitName)
 }

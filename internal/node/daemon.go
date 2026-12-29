@@ -173,10 +173,13 @@ func InstallDaemon(cfg Config, bin string) (InstallResult, error) {
 		return InstallResult{}, err
 	}
 	spec := daemonSpec(cfg, bin)
-	opt := daemonInstallOptions(log)
+	opt := daemonInstallOptions(log, cfg.ForceRestart)
 	switch goos {
 	case "linux":
 		if usersvc.SystemdReachable(runService) {
+			if cfg.ForceRestart && !usersvc.FileExists(usersvc.UnitPath(home, spec.UnitName)) {
+				stopDetachedForUpgrade(cfg.StateDir)
+			}
 			if path, err := usersvc.InstallSystemd(home, spec, opt); err == nil {
 				st := usersvc.EnsureLinger(runService, log, currentUsername())
 				return InstallResult{
@@ -192,6 +195,9 @@ func InstallDaemon(cfg Config, bin string) (InstallResult, error) {
 		}
 	case "darwin":
 		if usersvc.LaunchdReachable(runService) {
+			if cfg.ForceRestart && !usersvc.FileExists(usersvc.PlistPath(home, spec.LaunchLabel)) {
+				stopDetachedForUpgrade(cfg.StateDir)
+			}
 			if path, err := usersvc.InstallLaunchd(home, spec, opt); err == nil {
 				return InstallResult{Path: path}, nil
 			} else {
@@ -249,6 +255,18 @@ func installWindowsDaemon(cfg Config, spec usersvc.Spec, opt usersvc.Options, lo
 	}
 
 	winSpec := windowsDaemonSpec(spec, systemTask)
+	if cfg.ForceRestart {
+		if !usersvc.FileExists(usersvc.TaskXMLPath(cfg.StateDir, windowsTaskName)) {
+			stopDetachedForUpgrade(cfg.StateDir)
+		} else if daemonRunning(cfg.StateDir) {
+			if pid := readPID(pidFilePath(cfg.StateDir)); pid > 0 && pid != os.Getpid() && signalStopEvent(cfg.StateDir) {
+				deadline := time.Now().Add(disconnectWait)
+				for pidAlive(pid) && time.Now().Before(deadline) {
+					time.Sleep(disconnectPoll)
+				}
+			}
+		}
+	}
 	path, err := usersvc.InstallSchtasks(cfg.StateDir, userID, winSpec, opt)
 	if err != nil {
 		if cfg.Persist == PersistSystem {
@@ -346,14 +364,43 @@ func daemonSpec(cfg Config, bin string) usersvc.Spec {
 // and a changed one is restarted by a detached child after restartDelaySeconds
 // — warned about first, since that child outlives the session `connect` runs in,
 // which is the session the node it restarts serves.
-func daemonInstallOptions(log io.Writer) usersvc.Options {
+func daemonInstallOptions(log io.Writer, forceRestart bool) usersvc.Options {
 	return usersvc.Options{
 		Run:           runService,
 		Log:           log,
 		KeepUnchanged: true,
+		ForceRestart:  forceRestart,
 		Detach:        startDetached,
 		RestartDelay:  restartDelaySeconds,
 		Warn:          func() { warnRestart(log) },
+	}
+}
+
+// stopDetachedForUpgrade gracefully stops an unmanaged detached daemon before a
+// first-time OS service install so the newly registered service can acquire
+// $state/daemon.pid cleanly.
+func stopDetachedForUpgrade(stateDir string) {
+	if stateDir == "" || !daemonRunning(stateDir) {
+		return
+	}
+	pid := readPID(pidFilePath(stateDir))
+	if pid <= 0 || pid == os.Getpid() {
+		return
+	}
+	if signalStopEvent(stateDir) {
+		deadline := time.Now().Add(disconnectWait)
+		for pidAlive(pid) && time.Now().Before(deadline) {
+			time.Sleep(disconnectPoll)
+		}
+		if !pidAlive(pid) {
+			return
+		}
+	}
+	if err := killPID(pid); err == nil {
+		deadline := time.Now().Add(disconnectWait)
+		for pidAlive(pid) && time.Now().Before(deadline) {
+			time.Sleep(disconnectPoll)
+		}
 	}
 }
 

@@ -120,9 +120,10 @@ type daemonSupervisor struct {
 	panelLog  io.Writer
 	exposeLog io.Writer
 
-	panelAddr string
-	panelPort int
-	sockPath  string
+	panelAddr    string
+	panelPort    int
+	sockPath     string
+	binarySHA256 string
 
 	// Diagnostic ping handler (available even when Device is stopped).
 	pingRT *upRuntime
@@ -253,6 +254,8 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		sockPath = daemonSockPath()
 	}
 
+	binarySHA256 := currentExecutableSHA256(deps.Executable)
+
 	d := &daemonSupervisor{
 		cfg:          cfg,
 		deps:         deps,
@@ -267,6 +270,7 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		panelLog:     ring.TaggedWriter(logSourcePanel, fileOut),
 		exposeLog:    ring.TaggedWriter(logSourceExpose, fileOut),
 		sockPath:     sockPath,
+		binarySHA256: binarySHA256,
 		signalOpener: node.NewSignalOpener(),
 		sigGrace:     newResumeGraceSignal(stderr),
 	}
@@ -1241,6 +1245,7 @@ func (d *daemonSupervisor) buildStatusReport() statusReport {
 	return statusReport{
 		DaemonStatus:  st,
 		PanelPort:     d.panelPort,
+		BinarySHA256:  d.binarySHA256,
 		NodeEnabled:   nodeRunning,
 		DeviceEnabled: d.isDeviceRunning(),
 		RoomRoles:     d.cachedRoomRoles(),
