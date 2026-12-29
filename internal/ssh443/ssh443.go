@@ -112,16 +112,13 @@ func dial(ctx context.Context, scheme, addr string, signer ssh.Signer, tlsCfg *t
 	if err != nil {
 		return nil, err
 	}
-	var raw net.Conn
-	if proxyURL != nil {
-		raw, err = dialViaHTTPProxy(ctx, &d, proxyURL, targetAddr)
-	} else {
-		raw, err = d.DialContext(ctx, "tcp", targetAddr)
+	dialRaw := func(dctx context.Context) (net.Conn, error) {
+		if proxyURL != nil {
+			return dialViaHTTPProxy(dctx, &d, proxyURL, targetAddr)
+		}
+		return d.DialContext(dctx, "tcp", targetAddr)
 	}
-	if err != nil {
-		return nil, err
-	}
-	conn := raw
+	var conn net.Conn
 	if scheme == "wss" {
 		var cfg *tls.Config
 		if tlsCfg == nil {
@@ -140,12 +137,17 @@ func dial(ctx context.Context, scheme, addr string, signer ssh.Signer, tlsCfg *t
 				cfg.ClientSessionCache = clientSessionCache
 			}
 		}
-		tc := tls.Client(raw, cfg)
-		if err := tc.HandshakeContext(ctx); err != nil {
-			_ = raw.Close()
-			return nil, fmt.Errorf("ssh443: tls: %w", err)
+		tc, err := dialTLSWithFallback(ctx, dialRaw, cfg, "ssh443: tls")
+		if err != nil {
+			return nil, err
 		}
 		conn = tc
+	} else {
+		raw, err := dialRaw(ctx)
+		if err != nil {
+			return nil, err
+		}
+		conn = raw
 	}
 	br, err := upgrade(ctx, conn, upgradeHost(scheme, host, port), signer)
 	if err != nil {
