@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/pem"
 	"fmt"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"unicode/utf16"
 
 	gossh "golang.org/x/crypto/ssh"
 
@@ -933,4 +935,184 @@ func replaceEnv(base []string, overrides map[string]string) []string {
 		}
 	}
 	return out
+}
+
+// TestWindowsPS1BlockInstallerBOMAndReadOnlyCRLF exercises sshconfig.SnippetPS1
+// (BlockInstallerPS1) directly under real Windows PowerShell 5.1 and PowerShell 7+
+// against UTF-8 BOM, UTF-16LE BOM, UTF-16BE BOM, read-only CRLF, non-ASCII
+// USERPROFILE, and embedded-comment marker configs.
+func TestWindowsPS1BlockInstallerBOMAndReadOnlyCRLF(t *testing.T) {
+	t.Parallel()
+	var shells []struct {
+		name string
+		exe  string
+	}
+	for _, cand := range []struct{ name, bin string }{
+		{"powershell-5.1", "powershell.exe"},
+		{"pwsh-7", "pwsh.exe"},
+	} {
+		if p, err := exec.LookPath(cand.bin); err == nil {
+			shells = append(shells, struct{ name, exe string }{cand.name, p})
+		}
+	}
+	if len(shells) == 0 {
+		t.Fatal("neither powershell.exe nor pwsh.exe found on PATH")
+	}
+
+	encodeUTF16 := func(s string, le bool) []byte {
+		u16 := utf16.Encode([]rune(s))
+		out := make([]byte, 2+len(u16)*2)
+		var order binary.ByteOrder = binary.LittleEndian
+		if le {
+			out[0], out[1] = 0xFF, 0xFE
+		} else {
+			out[0], out[1] = 0xFE, 0xFF
+			order = binary.BigEndian
+		}
+		for i, v := range u16 {
+			order.PutUint16(out[2+i*2:2+i*2+2], v)
+		}
+		return out
+	}
+
+	script := sshconfig.SnippetPS1("tunn.sh", "22", "")
+	runSnippet := func(t *testing.T, psExe, home string) {
+		t.Helper()
+		scriptPath := filepath.Join(t.TempDir(), "install.ps1")
+		if err := os.WriteFile(scriptPath, []byte(script), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		env := replaceEnv(os.Environ(), map[string]string{
+			"USERPROFILE": home,
+			"HOME":        home,
+		})
+		runPS(t, psExe, env, "& "+psq(scriptPath))
+	}
+
+	for _, sh := range shells {
+		sh := sh
+		t.Run(sh.name, func(t *testing.T) {
+			// 1. UTF-8 BOM, UTF-16LE BOM, UTF-16BE BOM configs are rewritten to BOM-less UTF-8.
+			for _, tc := range []struct {
+				name string
+				raw  []byte
+			}{
+				{
+					name: "utf8_bom_with_include",
+					raw:  append([]byte{0xEF, 0xBB, 0xBF}, []byte(sshconfig.IncludeLine+"\r\n\r\nHost mybox\r\n  HostName 10.0.0.1\r\n")...),
+				},
+				{
+					name: "utf16le_bom",
+					raw:  encodeUTF16("Host mybox\r\n  HostName 10.0.0.1\r\n", true),
+				},
+				{
+					name: "utf16be_bom_with_include",
+					raw:  encodeUTF16(sshconfig.IncludeLine+"\r\n\r\nHost mybox\r\n  HostName 10.0.0.1\r\n", false),
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					home := t.TempDir()
+					cfgPath := filepath.Join(home, ".ssh", "config")
+					if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(cfgPath, tc.raw, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					runSnippet(t, sh.exe, home)
+					got, err := os.ReadFile(cfgPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if bytes.HasPrefix(got, []byte{0xEF, 0xBB, 0xBF}) ||
+						bytes.HasPrefix(got, []byte{0xFF, 0xFE}) ||
+						bytes.HasPrefix(got, []byte{0xFE, 0xFF}) {
+						t.Fatalf("%s: BOM still present in %q", tc.name, got)
+					}
+					if !strings.Contains(string(got), sshconfig.IncludeLine) || !strings.Contains(string(got), "Host mybox") {
+						t.Fatalf("%s: unexpected config:\n%s", tc.name, got)
+					}
+				})
+			}
+
+			// 2. Untouched read-only CRLF config is preserved with zero errors.
+			t.Run("readonly_crlf_preserved", func(t *testing.T) {
+				home := t.TempDir()
+				cfgPath := filepath.Join(home, ".ssh", "config")
+				if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				orig := sshconfig.IncludeLine + "\r\n\r\nHost mybox\r\n  HostName 10.0.0.1\r\n"
+				if err := os.WriteFile(cfgPath, []byte(orig), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(cfgPath, 0o444); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(cfgPath, 0o600) })
+
+				runSnippet(t, sh.exe, home)
+				got, err := os.ReadFile(cfgPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(got) != orig {
+					t.Fatalf("read-only CRLF config modified:\ngot:  %q\nwant: %q", string(got), orig)
+				}
+			})
+
+			// 3. Non-ASCII USERPROFILE emits quoted absolute Include and parses in Win32-OpenSSH.
+			t.Run("non_ascii_userprofile", func(t *testing.T) {
+				home := filepath.Join(t.TempDir(), "用户张三")
+				if err := os.MkdirAll(home, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				runSnippet(t, sh.exe, home)
+				cfgPath := filepath.Join(home, ".ssh", "config")
+				got, err := os.ReadFile(cfgPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantInc := `Include "` + strings.ReplaceAll(sshconfig.IncludePath(cfgPath), `\`, "/") + `"`
+				if !strings.Contains(string(got), wantInc) {
+					t.Fatalf("non-ASCII config missing %q:\n%s", wantInc, got)
+				}
+				if sshExe, err := exec.LookPath("ssh"); err == nil {
+					sshG := exec.Command(sshExe, "-F", cfgPath, "-G", "demo.tunn")
+					sshG.Env = replaceEnv(os.Environ(), map[string]string{
+						"USERPROFILE": home,
+						"HOME":        home,
+					})
+					out, err := sshG.CombinedOutput()
+					if err != nil {
+						t.Fatalf("ssh -F non-ASCII config -G demo.tunn failed: %v\n%s", err, out)
+					}
+					if !strings.Contains(strings.ToLower(string(out)), "proxyjump tunn.sh") {
+						t.Fatalf("ssh -G output missing proxyjump tunn.sh:\n%s", out)
+					}
+				}
+			})
+
+			// 4. Non-anchored marker text inside comment does not delete user Host block.
+			t.Run("embedded_marker_preserves_user_host", func(t *testing.T) {
+				home := t.TempDir()
+				cfgPath := filepath.Join(home, ".ssh", "config")
+				if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				orig := "# note: " + sshconfig.BlockStart + "\r\nHost keep\r\n  HostName 10.0.0.5\r\n# end: " + sshconfig.BlockEnd + "\r\n"
+				if err := os.WriteFile(cfgPath, []byte(orig), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				runSnippet(t, sh.exe, home)
+				got, err := os.ReadFile(cfgPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(string(got), "Host keep") || !strings.Contains(string(got), "HostName 10.0.0.5") {
+					t.Fatalf("embedded comment marker ate user Host stanza:\n%s", got)
+				}
+			})
+		})
+	}
 }

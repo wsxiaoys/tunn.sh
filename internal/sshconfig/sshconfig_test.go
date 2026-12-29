@@ -1,12 +1,15 @@
 package sshconfig
 
 import (
+	"bytes"
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"unicode/utf16"
 )
 
 func TestBlockVariants(t *testing.T) {
@@ -569,11 +572,18 @@ func TestSnippetPS1(t *testing.T) {
 		"[Text.UTF8Encoding]::new($false)",
 		"[IO.File]::WriteAllText(",
 		"Move-Item -LiteralPath $tmp -Destination $cfg -Force",
+		"$bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE",
+		"$bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF",
+		"$line.Trim() -eq $start",
+		"if ($cfgExists -and $hasInc -and -not $stripped -and -not $hasBOM)",
 		"\n'@\n",
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("SnippetPS1 missing %q:\n%s", want, s)
 		}
+	}
+	if strings.Contains(s, `$rawOrig.Contains("`+"`r`n"+`")`) {
+		t.Errorf("SnippetPS1 must not reject untouched CRLF files:\n%s", s)
 	}
 	if !strings.HasSuffix(s, "\n}\n") {
 		t.Errorf("SnippetPS1 must end with closing scriptblock:\n%s", s)
@@ -738,12 +748,12 @@ func TestIncludeDirective(t *testing.T) {
 	// Switching between relative and absolute Include replaces in place (no duplicate).
 	incPath := "/tmp/sandbox/.ssh/config.d/tunn.conf"
 	absLine := "Include " + incPath
-	switched := ensureIncludeForPath(IncludeLine+"\n\nHost a\n  HostName b\n", absLine, incPath)
+	switched, _ := ensureIncludeForPath("linux", IncludeLine+"\n\nHost a\n  HostName b\n", absLine, incPath)
 	wantSwitched := absLine + "\n\nHost a\n  HostName b\n"
 	if switched != wantSwitched {
 		t.Errorf("relative->absolute switch:\ngot:  %q\nwant: %q", switched, wantSwitched)
 	}
-	switchedBack := ensureIncludeForPath(switched, IncludeLine, incPath)
+	switchedBack, _ := ensureIncludeForPath("linux", switched, IncludeLine, incPath)
 	wantBack := IncludeLine + "\n\nHost a\n  HostName b\n"
 	if switchedBack != wantBack {
 		t.Errorf("absolute->relative switch:\ngot:  %q\nwant: %q", switchedBack, wantBack)
@@ -1156,5 +1166,525 @@ func TestRefreshPreservesSplitIdentitiesAndWindowsSpaces(t *testing.T) {
 	if changed, err := refreshFor("windows", winCfg, "tunn.sh", winBin); err != nil || changed {
 		after, _ := os.ReadFile(IncludePath(winCfg))
 		t.Fatalf("refreshFor windows split: changed=%v err=%v\nbefore:\n%s\nafter:\n%s", changed, err, winInc, after)
+	}
+}
+
+func encodeUTF16(s string, le bool) []byte {
+	u16 := utf16.Encode([]rune(s))
+	out := make([]byte, 2+len(u16)*2)
+	var order binary.ByteOrder = binary.LittleEndian
+	if le {
+		out[0], out[1] = 0xFF, 0xFE
+	} else {
+		out[0], out[1] = 0xFE, 0xFF
+		order = binary.BigEndian
+	}
+	for i, v := range u16 {
+		order.PutUint16(out[2+i*2:2+i*2+2], v)
+	}
+	return out
+}
+
+func TestIncludeDirectiveNonASCIIWindows(t *testing.T) {
+	t.Parallel()
+	// Windows non-ASCII profile path emits quoted absolute Include.
+	got := includeDirectiveFor("windows", `C:\Users\张三\.ssh\config`, `C:\Users\张三\.ssh`)
+	want := `Include "C:/Users/张三/.ssh/config.d/tunn.conf"`
+	if got != want {
+		t.Errorf("windows non-ASCII Include = %q, want %q", got, want)
+	}
+	// Windows non-ASCII mismatched dir also quotes.
+	gotMismatch := includeDirectiveFor("windows", `D:\测试\.ssh\config`, `C:\Users\Alice\.ssh`)
+	wantMismatch := `Include "D:/测试/.ssh/config.d/tunn.conf"`
+	if gotMismatch != wantMismatch {
+		t.Errorf("windows non-ASCII mismatch = %q, want %q", gotMismatch, wantMismatch)
+	}
+	// Windows ASCII profile paths (including spaces) keep relative IncludeLine.
+	if got := includeDirectiveFor("windows", `C:\Users\Alice\.ssh\config`, `c:\users\alice\.ssh`); got != IncludeLine {
+		t.Errorf("windows ASCII Include = %q, want %q", got, IncludeLine)
+	}
+	if got := includeDirectiveFor("windows", `C:\Users\Alice Smith\.ssh\config`, `C:\Users\Alice Smith\.ssh`); got != IncludeLine {
+		t.Errorf("windows ASCII spaced Include = %q, want %q", got, IncludeLine)
+	}
+	// Unix non-ASCII matching home keeps relative IncludeLine.
+	if got := includeDirectiveFor("linux", "/home/张三/.ssh/config", "/home/张三/.ssh"); got != IncludeLine {
+		t.Errorf("linux non-ASCII Include = %q, want %q", got, IncludeLine)
+	}
+}
+
+func TestPercentEscapingSSHConfig(t *testing.T) {
+	t.Parallel()
+	bin := `C:\Users\100%dev\.cache\tunn.sh\tunn.exe`
+	idFile := `C:\Users\100%dev\.local\share\tunn.sh\host_ed25519`
+	agentSock := `C:\Users\100% dev\agent.sock`
+	khLine := formatKnownHostsLine(`C:\Users\100% dev\.local\share\tunn.sh\known_hosts`)
+	if wantKH := `UserKnownHostsFile "C:/Users/100%% dev/.local/share/tunn.sh/known_hosts"`; khLine != wantKH {
+		t.Errorf("formatKnownHostsLine = %q, want %q", khLine, wantKH)
+	}
+	if gotNoSpace := formatKnownHostsLine(`C:\Users\100%dev\.local\share\tunn.sh\known_hosts`); gotNoSpace != `UserKnownHostsFile C:/Users/100%%dev/.local/share/tunn.sh/known_hosts` {
+		t.Errorf("formatKnownHostsLine(no space) = %q", gotNoSpace)
+	}
+
+	id := HostIdentity{File: idFile, IdentitiesOnly: true, IdentityAgent: agentSock}
+	blk := dialBlockSplitFor("windows", "tunn.sh", "", HostIdentity{}, id, bin, khLine)
+	for _, want := range []string{
+		`  ProxyCommand "C:/Users/100%%dev/.cache/tunn.sh/tunn.exe" dial -- %h %p` + "\n",
+		`  IdentityFile C:/Users/100%%dev/.local/share/tunn.sh/host_ed25519` + "\n",
+		`  IdentityAgent "C:/Users/100%% dev/agent.sock"` + "\n",
+		`  UserKnownHostsFile "C:/Users/100%% dev/.local/share/tunn.sh/known_hosts"` + "\n",
+	} {
+		if !strings.Contains(blk, want) {
+			t.Errorf("dialBlockSplitFor missing %q:\n%s", want, blk)
+		}
+	}
+	if strings.Contains(blk, "%%h") || strings.Contains(blk, "%%p") {
+		t.Errorf("dialBlockSplitFor must preserve %%h and %%p verbatim:\n%s", blk)
+	}
+
+	// Round-trip through installSplitFor -> InstalledIdentity -> refreshFor:
+	// must unescape on read and avoid double-escaping to %%%%.
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, ".ssh", "config")
+	spacedID := HostIdentity{
+		File:           `C:\Users\100% dev\.local\share\tunn.sh\host_ed25519`,
+		IdentitiesOnly: true,
+		IdentityAgent:  "none",
+	}
+	if changed, err := installSplitFor("windows", cfg, "tunn.sh", "", HostIdentity{}, spacedID, true, bin); err != nil || !changed {
+		t.Fatalf("installSplitFor: changed=%v err=%v", changed, err)
+	}
+	gotID, ok := InstalledIdentity(cfg)
+	if !ok || gotID != "C:/Users/100% dev/.local/share/tunn.sh/host_ed25519" {
+		t.Fatalf("InstalledIdentity = (%q, %v), want unescaped path", gotID, ok)
+	}
+	if changed, err := refreshFor("windows", cfg, "tunn.sh", bin); err != nil || changed {
+		ib, _ := os.ReadFile(IncludePath(cfg))
+		t.Fatalf("refreshFor after installSplitFor: changed=%v err=%v\ntunn.conf:\n%s", changed, err, ib)
+	}
+	ib, _ := os.ReadFile(IncludePath(cfg))
+	if strings.Contains(string(ib), "%%%%") {
+		t.Fatalf("double-escaped percent in tunn.conf:\n%s", ib)
+	}
+}
+
+func TestDecodeConfigBytes(t *testing.T) {
+	t.Parallel()
+	const sample = "Host mybox\r\n  # 张三 🚀\r\n  HostName 10.0.0.1\r\n"
+
+	t.Run("empty", func(t *testing.T) {
+		got, tr, err := decodeConfigBytes(nil)
+		if err != nil || tr || got != "" {
+			t.Fatalf("decodeConfigBytes(nil) = (%q, %v, %v)", got, tr, err)
+		}
+	})
+	t.Run("plain_utf8", func(t *testing.T) {
+		got, tr, err := decodeConfigBytes([]byte(sample))
+		if err != nil || tr || got != sample {
+			t.Fatalf("plain = (%q, %v, %v)", got, tr, err)
+		}
+	})
+	t.Run("utf8_bom", func(t *testing.T) {
+		raw := append([]byte{0xEF, 0xBB, 0xBF}, []byte(sample)...)
+		got, tr, err := decodeConfigBytes(raw)
+		if err != nil || tr || got != sample {
+			t.Fatalf("utf8_bom = (%q, %v, %v)", got, tr, err)
+		}
+	})
+	t.Run("utf16le_bom", func(t *testing.T) {
+		got, tr, err := decodeConfigBytes(encodeUTF16(sample, true))
+		if err != nil || !tr || got != sample {
+			t.Fatalf("utf16le = (%q, %v, %v)", got, tr, err)
+		}
+	})
+	t.Run("utf16be_bom", func(t *testing.T) {
+		got, tr, err := decodeConfigBytes(encodeUTF16(sample, false))
+		if err != nil || !tr || got != sample {
+			t.Fatalf("utf16be = (%q, %v, %v)", got, tr, err)
+		}
+	})
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"odd_utf16le", []byte{0xFF, 0xFE, 'H'}},
+		{"odd_utf16be", []byte{0xFE, 0xFF, 0x00, 'H', 0x00}},
+		{"utf32le_nul_unit", []byte{0xFF, 0xFE, 0x00, 0x00, 'H', 0x00, 0x00, 0x00}},
+		{"bomless_nul", []byte{'H', 0x00, 'o', 0x00}},
+		{"utf8_bom_nul", []byte{0xEF, 0xBB, 0xBF, 'H', 0x00}},
+	} {
+		t.Run("fail_closed_"+tc.name, func(t *testing.T) {
+			if _, _, err := decodeConfigBytes(tc.raw); err == nil {
+				t.Fatalf("decodeConfigBytes(%s) = nil, want error", tc.name)
+			}
+		})
+	}
+}
+
+func TestUTF16AndBOMInstallRefreshRemove(t *testing.T) {
+	t.Parallel()
+	encoders := []struct {
+		name   string
+		encode func(string) []byte
+	}{
+		{"utf8_bom", func(s string) []byte { return append([]byte{0xEF, 0xBB, 0xBF}, []byte(s)...) }},
+		{"utf16le_bom", func(s string) []byte { return encodeUTF16(s, true) }},
+		{"utf16be_bom", func(s string) []byte { return encodeUTF16(s, false) }},
+	}
+	userBlock := "# 张三的SSH配置\r\nHost mybox\r\n  HostName 10.0.0.1\r\n"
+	wantUserLF := "# 张三的SSH配置\nHost mybox\n  HostName 10.0.0.1\n"
+
+	for _, enc := range encoders {
+		enc := enc
+		t.Run(enc.name, func(t *testing.T) {
+			t.Parallel()
+			// 1. Install on BOM/UTF-16 config.
+			dir := t.TempDir()
+			cfg := filepath.Join(dir, ".ssh", "config")
+			if err := os.MkdirAll(filepath.Dir(cfg), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(cfg, enc.encode(userBlock), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if changed, err := installFor("windows", cfg, "tunn.sh", "22", "", true, `C:\tunn.exe`); err != nil || !changed {
+				t.Fatalf("installFor(%s): changed=%v err=%v", enc.name, changed, err)
+			}
+			gotBytes, err := os.ReadFile(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if hasBOM(gotBytes) || bytes.Contains(gotBytes, []byte("\r\n")) {
+				t.Fatalf("installFor(%s) left BOM or CRLF: %q", enc.name, gotBytes)
+			}
+			wantInc := includeDirectiveFor("windows", cfg, defaultSSHDir("windows"))
+			if string(gotBytes) != wantInc+"\n\n"+wantUserLF {
+				t.Fatalf("installFor(%s) mismatch:\ngot:  %q\nwant: %q", enc.name, string(gotBytes), wantInc+"\n\n"+wantUserLF)
+			}
+
+			// 2. Refresh migrating legacy inline block from BOM/UTF-16 config.
+			dirRef := t.TempDir()
+			cfgRef := filepath.Join(dirRef, ".ssh", "config")
+			if err := os.MkdirAll(filepath.Dir(cfgRef), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			legacy := userBlock + "\r\n" + strings.ReplaceAll(Block("tunn.sh", "2222", ""), "\n", "\r\n")
+			if err := os.WriteFile(cfgRef, enc.encode(legacy), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if changed, err := refreshFor("windows", cfgRef, "tunn.sh", `C:\tunn.exe`); err != nil || !changed {
+				t.Fatalf("refreshFor(%s): changed=%v err=%v", enc.name, changed, err)
+			}
+			refBytes, _ := os.ReadFile(cfgRef)
+			if hasBOM(refBytes) || bytes.Contains(refBytes, []byte("\r\n")) {
+				t.Fatalf("refreshFor(%s) left BOM or CRLF: %q", enc.name, refBytes)
+			}
+			wantRefInc := includeDirectiveFor("windows", cfgRef, defaultSSHDir("windows"))
+			if string(refBytes) != wantRefInc+"\n\n"+wantUserLF {
+				t.Fatalf("refreshFor(%s) mismatch:\ngot:  %q\nwant: %q", enc.name, string(refBytes), wantRefInc+"\n\n"+wantUserLF)
+			}
+
+			// 3. Remove from BOM/UTF-16 config containing Include.
+			if err := os.WriteFile(cfgRef, enc.encode(wantRefInc+"\r\n\r\n"+userBlock), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if removed, err := removeFor("windows", cfgRef); err != nil || !removed {
+				t.Fatalf("removeFor(%s): removed=%v err=%v", enc.name, removed, err)
+			}
+			remBytes, _ := os.ReadFile(cfgRef)
+			if hasBOM(remBytes) || string(remBytes) != wantUserLF {
+				t.Fatalf("removeFor(%s) mismatch:\ngot:  %q\nwant: %q", enc.name, string(remBytes), wantUserLF)
+			}
+		})
+	}
+
+	// Fail-closed: odd-length UTF-16 and BOM-less NUL bytes must fail without modifying disk.
+	badInputs := []struct {
+		name string
+		raw  []byte
+	}{
+		{"odd_utf16le", []byte{0xFF, 0xFE, 'H'}},
+		{"odd_utf16be", []byte{0xFE, 0xFF, 0x00, 'H', 0x00}},
+		{"bomless_nul", []byte{'H', 0x00, 'o', 0x00, 's', 0x00, 't', 0x00}},
+	}
+	for _, tc := range badInputs {
+		tc := tc
+		t.Run("fail_closed_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			cfg := filepath.Join(dir, ".ssh", "config")
+			inc := IncludePath(cfg)
+			if err := os.MkdirAll(filepath.Dir(inc), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(cfg, tc.raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			// Install must fail and NOT create tunn.conf or touch config.
+			if _, err := installFor("windows", cfg, "tunn.sh", "22", "", true, `C:\tunn.exe`); err == nil {
+				t.Fatalf("installFor(%s) succeeded, want error", tc.name)
+			}
+			if _, err := os.Stat(inc); !os.IsNotExist(err) {
+				t.Fatalf("installFor(%s) created tunn.conf on error", tc.name)
+			}
+			if got, _ := os.ReadFile(cfg); !bytes.Equal(got, tc.raw) {
+				t.Fatalf("installFor(%s) modified config on error", tc.name)
+			}
+
+			// Seed an existing tunn.conf; Refresh and Remove must both fail
+			// WITHOUT modifying or deleting tunn.conf or config.
+			origInc := []byte(DialBlockFor("windows", "tunn.sh", "22", "", `C:\old.exe`))
+			if err := os.WriteFile(inc, origInc, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := refreshFor("windows", cfg, "tunn.sh", `C:\new.exe`); err == nil {
+				t.Fatalf("refreshFor(%s) succeeded, want error", tc.name)
+			}
+			if got, _ := os.ReadFile(inc); !bytes.Equal(got, origInc) {
+				t.Fatalf("refreshFor(%s) modified tunn.conf on error", tc.name)
+			}
+			if got, _ := os.ReadFile(cfg); !bytes.Equal(got, tc.raw) {
+				t.Fatalf("refreshFor(%s) modified config on error", tc.name)
+			}
+
+			if _, err := removeFor("windows", cfg); err == nil {
+				t.Fatalf("removeFor(%s) succeeded, want error", tc.name)
+			}
+			if got, err := os.ReadFile(inc); err != nil || !bytes.Equal(got, origInc) {
+				t.Fatalf("removeFor(%s) deleted or modified tunn.conf on error: err=%v", tc.name, err)
+			}
+			if got, _ := os.ReadFile(cfg); !bytes.Equal(got, tc.raw) {
+				t.Fatalf("removeFor(%s) modified config on error", tc.name)
+			}
+		})
+	}
+}
+
+func TestUntouchedReadOnlyCRLFAndSymlinkPreserved(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, ".ssh", "config")
+	if err := os.MkdirAll(filepath.Dir(cfg), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	incLine := IncludeDirective(cfg)
+	crlfCfg := incLine + "\r\n\r\nHost mybox\r\n  HostName 10.0.0.1\r\n"
+	if err := os.WriteFile(cfg, []byte(crlfCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cfg, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(cfg, 0o600) })
+
+	// First Install writes tunn.conf only and leaves read-only CRLF config untouched.
+	changed, err := Install(cfg, "tunn.sh", "22", "", true, "")
+	if err != nil || !changed {
+		t.Fatalf("first Install with read-only CRLF config: changed=%v err=%v", changed, err)
+	}
+	got, err := os.ReadFile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != crlfCfg {
+		t.Fatalf("read-only CRLF config was modified:\ngot:  %q\nwant: %q", string(got), crlfCfg)
+	}
+
+	// Second Install and Refresh are complete no-ops (changed == false, err == nil).
+	if changed, err := Install(cfg, "tunn.sh", "22", "", true, ""); err != nil || changed {
+		t.Fatalf("second Install: changed=%v err=%v, want false nil", changed, err)
+	}
+	if changed, err := Refresh(cfg, "tunn.sh"); err != nil || changed {
+		t.Fatalf("Refresh: changed=%v err=%v, want false nil", changed, err)
+	}
+	if got2, _ := os.ReadFile(cfg); string(got2) != crlfCfg {
+		t.Fatalf("read-only CRLF config changed after Refresh:\ngot:  %q\nwant: %q", string(got2), crlfCfg)
+	}
+
+	// Symlinked CRLF config is also preserved on Unix.
+	if runtime.GOOS != "windows" {
+		symDir := t.TempDir()
+		symCfg := filepath.Join(symDir, ".ssh", "config")
+		if err := os.MkdirAll(filepath.Dir(symCfg), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(symDir, "dotfiles_config")
+		symInc := IncludeDirective(symCfg)
+		symBody := symInc + "\r\n\r\nHost dot\r\n  HostName 10.0.0.2\r\n"
+		if err := os.WriteFile(target, []byte(symBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, symCfg); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Install(symCfg, "tunn.sh", "22", "", true, ""); err != nil {
+			t.Fatalf("Install symlinked CRLF config: %v", err)
+		}
+		fi, err := os.Lstat(symCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatal("symlinked ~/.ssh/config was replaced with a regular file")
+		}
+		if b, _ := os.ReadFile(target); string(b) != symBody {
+			t.Fatalf("symlink target modified:\ngot:  %q\nwant: %q", string(b), symBody)
+		}
+	}
+}
+
+func TestStripBlockLineAnchored(t *testing.T) {
+	t.Parallel()
+	// 1. Marker embedded inside a user comment must NOT truncate user Host stanzas.
+	embedded := strings.Join([]string{
+		"# Note: do not edit " + BlockStart,
+		"Host prod",
+		"  HostName prod.example.com",
+		"# end reminder " + BlockEnd,
+		"",
+	}, "\n")
+	if got, stripped := stripBlock(embedded); stripped || got != embedded {
+		t.Fatalf("embedded comment markers should not match:\nstripped=%v\ngot:\n%s", stripped, got)
+	}
+
+	// 2. Marker with trailing text on the same line must NOT match.
+	trailing := strings.Join([]string{
+		BlockStart + " extra note",
+		"Host prod",
+		"  HostName prod.example.com",
+		BlockEnd,
+		"",
+	}, "\n")
+	if got, stripped := stripBlock(trailing); stripped || got != trailing {
+		t.Fatalf("non-anchored start line should not match:\nstripped=%v\ngot:\n%s", stripped, got)
+	}
+
+	// 3. Marker inside a directive value must NOT match.
+	inValue := strings.Join([]string{
+		"Host prod",
+		`  SetEnv NOTE="` + BlockStart + `"`,
+		"  HostName prod.example.com",
+		`  SetEnv DONE="` + BlockEnd + `"`,
+		"",
+	}, "\n")
+	if got, stripped := stripBlock(inValue); stripped || got != inValue {
+		t.Fatalf("directive-embedded markers should not match:\nstripped=%v\ngot:\n%s", stripped, got)
+	}
+
+	// 4. Orphan BlockStart followed by a user Host stanza and then a valid
+	//    managed block must strip ONLY the valid managed block.
+	orphanStart := strings.Join([]string{
+		BlockStart,
+		"Host keepme",
+		"  HostName 10.0.0.9",
+		"",
+		BlockStart,
+		"Host *.tunn",
+		"  ProxyJump tunn.sh",
+		BlockEnd,
+		"",
+	}, "\n")
+	gotOrphan, stripped := stripAllBlocks(orphanStart)
+	if !stripped {
+		t.Fatalf("expected valid block after orphan BlockStart to be stripped")
+	}
+	if !strings.Contains(gotOrphan, "Host keepme\n  HostName 10.0.0.9\n") {
+		t.Fatalf("orphan BlockStart ate user Host stanza:\n%s", gotOrphan)
+	}
+	if strings.Contains(gotOrphan, "ProxyJump tunn.sh") {
+		t.Fatalf("valid managed block was not stripped:\n%s", gotOrphan)
+	}
+}
+
+func TestStripIncludeLinesWindowsVariants(t *testing.T) {
+	t.Parallel()
+	incPath := `C:\Users\My Name\.ssh\config.d\tunn.conf`
+	cases := []struct {
+		name        string
+		goos        string
+		in          string
+		want        string
+		wantRemoved bool
+	}{
+		{
+			name:        "windows_backslash_relative",
+			goos:        "windows",
+			in:          "Include config.d\\tunn.conf\n\nHost a\n  HostName b\n",
+			want:        "Host a\n  HostName b\n",
+			wantRemoved: true,
+		},
+		{
+			name:        "windows_case_insensitive_keyword_and_path",
+			goos:        "windows",
+			in:          "include CONFIG.D\\TUNN.CONF\n\nHost a\n",
+			want:        "Host a\n",
+			wantRemoved: true,
+		},
+		{
+			name:        "windows_equals_separator_and_comment",
+			goos:        "windows",
+			in:          "INCLUDE=\"c:\\users\\my name\\.ssh\\config.d\\tunn.conf\" # managed by tunn\n\nHost a\n",
+			want:        "Host a\n",
+			wantRemoved: true,
+		},
+		{
+			name:        "windows_space_equals_separator",
+			goos:        "windows",
+			in:          "Include = config.d/tunn.conf\n",
+			want:        "",
+			wantRemoved: true,
+		},
+		{
+			name:        "windows_multi_pattern_preserves_user_spelling_and_quotes",
+			goos:        "windows",
+			in:          "Include \"C:\\Users\\My Name\\.ssh\\config.d\\tunn.conf\" \"C:\\Users\\other.conf\"\n\nHost a\n",
+			want:        "Include \"C:\\Users\\other.conf\"\n\nHost a\n",
+			wantRemoved: true,
+		},
+		{
+			name:        "windows_multi_pattern_middle_and_hash_in_quotes",
+			goos:        "windows",
+			in:          "  Include \"C:\\Users\\first.conf\" config.d\\tunn.conf \"C:\\Users\\a#b\\other.conf\" # trailing\nHost a\n",
+			want:        "  Include \"C:\\Users\\first.conf\" \"C:\\Users\\a#b\\other.conf\"\nHost a\n",
+			wantRemoved: true,
+		},
+		{
+			name:        "unrelated_and_prefix_collision_untouched",
+			goos:        "windows",
+			in:          "Include config.d/tunn.conf.bak\nInclude other.conf\n",
+			want:        "Include config.d/tunn.conf.bak\nInclude other.conf\n",
+			wantRemoved: false,
+		},
+		{
+			name:        "unix_case_sensitive",
+			goos:        "linux",
+			in:          "Include CONFIG.D/TUNN.CONF\n",
+			want:        "Include CONFIG.D/TUNN.CONF\n",
+			wantRemoved: false,
+		},
+		{
+			name:        "unix_equals_and_multi_pattern",
+			goos:        "linux",
+			in:          "include=config.d/tunn.conf ~/.ssh/work.conf # note\nHost a\n",
+			want:        "Include ~/.ssh/work.conf\nHost a\n",
+			wantRemoved: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, removed := stripIncludeLinesFor(tc.goos, tc.in, incPath)
+			if removed != tc.wantRemoved || got != tc.want {
+				t.Errorf("stripIncludeLinesFor(%s):\ngot:  (%q, %v)\nwant: (%q, %v)", tc.name, got, removed, tc.want, tc.wantRemoved)
+			}
+		})
+	}
+
+	// Ensure ensureIncludeForPath never drops sibling user patterns on a multi-pattern line.
+	multi := "Include \"C:\\Users\\My Name\\.ssh\\config.d\\tunn.conf\" \"C:\\Users\\other.conf\"\n\nHost a\n"
+	gotEnsure, changed := ensureIncludeForPath("windows", multi, IncludeLine, incPath)
+	wantEnsure := "Include config.d/tunn.conf \"C:\\Users\\other.conf\"\n\nHost a\n"
+	if !changed || gotEnsure != wantEnsure {
+		t.Errorf("ensureIncludeForPath(multi) = (%q, %v), want (%q, true)", gotEnsure, changed, wantEnsure)
 	}
 }

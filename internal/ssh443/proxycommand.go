@@ -123,37 +123,44 @@ func autoProxyCommandFor(goos, exe, relay, configHost, url string, identities []
 
 func proxyCommandWithRelayFor(goos, exe, tcpHost, tcpPort, relay, configHost, url string, identities []string) string {
 	if goos == "windows" {
-		parts := []string{winQuoteExe(strings.ReplaceAll(exe, `\`, "/")), "_ssh443"}
+		parts := []string{winQuoteExe(escapeSSHTokens(strings.ReplaceAll(exe, `\`, "/"))), "_ssh443"}
 		if tcpHost != "" && tcpPort != "" {
 			parts = append(parts, "--tcp-host", winQuote(tcpHost), "--tcp-port", winQuote(tcpPort))
 		}
 		if relay != "" {
-			parts = append(parts, "--relay", winQuote(relay))
+			parts = append(parts, "--relay", winQuote(escapeSSHTokens(relay)))
 		}
 		if configHost != "" {
-			parts = append(parts, "--ssh-host", winQuote(configHost))
+			parts = append(parts, "--ssh-host", winQuote(escapeSSHTokens(configHost)))
 		}
 		for _, id := range identities {
-			parts = append(parts, "-i", winQuote(strings.ReplaceAll(id, `\`, "/")))
+			parts = append(parts, "-i", winQuote(escapeSSHTokens(strings.ReplaceAll(id, `\`, "/"))))
 		}
-		parts = append(parts, winQuote(url))
+		parts = append(parts, winQuote(escapeSSHTokens(url)))
 		return strings.Join(parts, " ")
 	}
-	parts := []string{shellQuote(exe), "_ssh443"}
+	parts := []string{shellQuote(escapeSSHTokens(exe)), "_ssh443"}
 	if tcpHost != "" && tcpPort != "" {
 		parts = append(parts, "--tcp-host", shellQuote(tcpHost), "--tcp-port", shellQuote(tcpPort))
 	}
 	if relay != "" {
-		parts = append(parts, "--relay", shellQuote(relay))
+		parts = append(parts, "--relay", shellQuote(escapeSSHTokens(relay)))
 	}
 	if configHost != "" {
-		parts = append(parts, "--ssh-host", shellQuote(configHost))
+		parts = append(parts, "--ssh-host", shellQuote(escapeSSHTokens(configHost)))
 	}
 	for _, id := range identities {
-		parts = append(parts, "-i", shellQuote(id))
+		parts = append(parts, "-i", shellQuote(escapeSSHTokens(id)))
 	}
-	parts = append(parts, shellQuote(url))
+	parts = append(parts, shellQuote(escapeSSHTokens(url)))
 	return strings.Join(parts, " ")
+}
+
+// escapeSSHTokens doubles literal "%" characters so OpenSSH ProxyCommand token
+// expansion (ssh_config(5)) passes them through literally while leaving
+// OpenSSH tokens such as %h and %p untouched where intended.
+func escapeSSHTokens(s string) string {
+	return strings.ReplaceAll(s, "%", "%%")
 }
 
 // shellQuote quotes s for /bin/sh when it contains anything that would
