@@ -3,7 +3,6 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
-import 'package:tunn_app/core/native/tunn_dial_library.dart';
 import 'package:tunn_app/core/platform/network_bridge.g.dart';
 import 'package:tunn_app/features/terminal/domain/network_connectivity.dart';
 import 'package:tunn_app/features/terminal/domain/network_path_fingerprint.dart';
@@ -33,7 +32,7 @@ class NativeNetworkConnectivity implements NetworkConnectivity {
        _interfacesStreamFactory =
            interfacesStreamFactory ?? networkInterfacesEvents,
        _filter = filter ?? NetworkPathChangeFilter(),
-       _onInterfacesChanged = onInterfacesChanged ?? _defaultPushInterfaces,
+       _onInterfacesChanged = onInterfacesChanged,
        _supportsInterfaceSync =
            supportsInterfaceSync ??
            (interfacesStreamFactory != null ||
@@ -43,7 +42,7 @@ class NativeNetworkConnectivity implements NetworkConnectivity {
   final Stream<BridgeNetworkInterfacesSnapshot> Function()
   _interfacesStreamFactory;
   final NetworkPathChangeFilter _filter;
-  final void Function(String interfacesJson) _onInterfacesChanged;
+  final void Function(String interfacesJson)? _onInterfacesChanged;
   final bool _supportsInterfaceSync;
   StreamController<void>? _controller;
   StreamSubscription<BridgeNetworkPathSnapshot>? _nativeSubscription;
@@ -51,10 +50,6 @@ class NativeNetworkConnectivity implements NetworkConnectivity {
   bool _hasBaseline = false;
   String? _lastCanonical;
   bool _disposed = false;
-
-  static void _defaultPushInterfaces(String interfacesJson) {
-    TunnDialLibrary.tryLoad()?.setNetworkInterfaces(interfacesJson);
-  }
 
   /// Encodes a typed [BridgeNetworkInterfacesSnapshot] into the JSON array
   /// schema expected by Go's `tunn_netiface_set`.
@@ -89,7 +84,7 @@ class NativeNetworkConnectivity implements NetworkConnectivity {
         )
         .listen(
           (BridgeNetworkInterfacesSnapshot snapshot) {
-            _onInterfacesChanged(encodeInterfacesSnapshot(snapshot));
+            _onInterfacesChanged?.call(encodeInterfacesSnapshot(snapshot));
           },
           onError: (Object _) {},
         );
@@ -135,7 +130,7 @@ class NativeNetworkConnectivity implements NetworkConnectivity {
   void _handleSnapshot(BridgeNetworkPathSnapshot snapshot) {
     final ifSnapshot = snapshot.interfacesSnapshot;
     if (ifSnapshot != null) {
-      _onInterfacesChanged(encodeInterfacesSnapshot(ifSnapshot));
+      _onInterfacesChanged?.call(encodeInterfacesSnapshot(ifSnapshot));
     }
 
     final canonical = canonicalNetworkPathSnapshot(

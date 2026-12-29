@@ -2,6 +2,10 @@
 //
 // Generated from cmd/libtunn/export.go by `make ffi-exports`
 // (`go generate ./cmd/libtunn`).
+//
+// Hardware callback bindings (`tunn_set_hardware_*_callback`) are emitted in
+// `flutter/shared/TunnHardwareFfiBindings.g.swift` so iOS `Runner`,
+// `PacketTunnel`, and macOS `Runner` share a single generated declaration.
 
 import Darwin
 
@@ -12,24 +16,6 @@ typealias TunnTunStatusCallback = @convention(c) (
   UnsafePointer<CChar>?,
   UnsafePointer<CChar>?
 ) -> Void
-
-typealias TunnHardwareSignCallback = @convention(c) (
-  UnsafePointer<CChar>?,
-  UnsafePointer<UInt8>?,
-  size_t,
-  UnsafeMutablePointer<UInt8>?,
-  size_t,
-  UnsafeMutablePointer<size_t>?
-) -> Int32
-
-typealias TunnHardwareECDHCallback = @convention(c) (
-  UnsafePointer<CChar>?,
-  UnsafePointer<UInt8>?,
-  size_t,
-  UnsafeMutablePointer<UInt8>?,
-  size_t,
-  UnsafeMutablePointer<size_t>?
-) -> Int32
 
 @_silgen_name("tunn_debug_log_clear")
 func c_tunn_debug_log_clear() -> UnsafeMutablePointer<CChar>?
@@ -130,12 +116,6 @@ func c_tunn_room_watch_start(
 
 @_silgen_name("tunn_room_watch_stop")
 func c_tunn_room_watch_stop(_ cID: UnsafePointer<CChar>?)
-
-@_silgen_name("tunn_set_hardware_ecdh_callback")
-func c_tunn_set_hardware_ecdh_callback(_ fn: TunnHardwareECDHCallback?)
-
-@_silgen_name("tunn_set_hardware_signer_callback")
-func c_tunn_set_hardware_signer_callback(_ fn: TunnHardwareSignCallback?)
 
 @_silgen_name("tunn_socks_reset")
 func c_tunn_socks_reset(_ cAddr: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?

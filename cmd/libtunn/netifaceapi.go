@@ -21,15 +21,14 @@ type netifaceEntryJSON struct {
 // snapshot in internal/x/netiface (used on Android 11+ where Go's
 // net.Interfaces() fails with SELinux EACCES). An empty string or "null" clears
 // the snapshot back to OS enumeration. Returns {"ok":true} or {"error":"..."}.
-func netifaceSet(rawJSON string) string {
+func parseNetifaceSnapshot(rawJSON string) ([]netiface.PlatformInterface, error) {
 	trimmed := strings.TrimSpace(rawJSON)
 	if trimmed == "" || trimmed == "null" {
-		netiface.SetPlatformInterfaces(nil)
-		return jsonString(map[string]any{"ok": true})
+		return nil, nil
 	}
 	var entries []netifaceEntryJSON
 	if err := json.Unmarshal([]byte(trimmed), &entries); err != nil {
-		return jsonString(map[string]any{"error": "invalid interfaces json: " + err.Error()})
+		return nil, err
 	}
 	ifaces := make([]netiface.PlatformInterface, 0, len(entries))
 	for _, e := range entries {
@@ -74,6 +73,14 @@ func netifaceSet(rawJSON string) string {
 			IsLoopback:     e.IsLoopback,
 			IsPointToPoint: e.IsPointToPoint,
 		})
+	}
+	return ifaces, nil
+}
+
+func netifaceSet(rawJSON string) string {
+	ifaces, err := parseNetifaceSnapshot(rawJSON)
+	if err != nil {
+		return jsonString(map[string]any{"error": "invalid interfaces json: " + err.Error()})
 	}
 	netiface.SetPlatformInterfaces(ifaces)
 	return jsonString(map[string]any{"ok": true})

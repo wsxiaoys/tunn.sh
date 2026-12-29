@@ -259,9 +259,11 @@ struct HardwareKeyStoreTests {
     ) -> UnsafeMutablePointer<CChar>?
     typealias DialFreeFn = @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
 
-    let handle = try #require(dlopen(dylibURL.path, RTLD_NOW | RTLD_LOCAL))
-    let openSym = try #require(dlsym(handle, "tunn_open_room_agents_blob"))
-    let freeSym = try #require(dlsym(handle, "tunn_dial_free"))
+    // register() opens libtunn.dylib with RTLD_GLOBAL so RTLD_DEFAULT resolves
+    // the exact same loaded image without loading a second copy.
+    let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+    let openSym = try #require(dlsym(rtldDefault, "tunn_open_room_agents_blob"))
+    let freeSym = try #require(dlsym(rtldDefault, "tunn_dial_free"))
     let openFn = unsafeBitCast(openSym, to: OpenAgentsBlobFn.self)
     let freeFn = unsafeBitCast(freeSym, to: DialFreeFn.self)
 
@@ -306,22 +308,44 @@ struct HardwareKeyStoreTests {
     #expect(ecdhCalls == 1)
   }
 
-  @Test func macOSDylibCandidatesPrioritizeTunnDialLibEnv() {
+  @Test func macOSDylibCandidatesMatchDartDylibLoaderOrder() {
     let customPath = "/tmp/custom/libtunn.dylib"
+    let execURL = URL(fileURLWithPath: "/Applications/tunn.sh.app/Contents/MacOS/tunn.sh")
+    let frameworksURL = URL(fileURLWithPath: "/Applications/tunn.sh.app/Contents/Frameworks")
+    let cwd = "/tmp/workspace/flutter"
+
+    // Order must match flutter/lib/core/native/tunn_dylib_loader.dart:
+    // TUNN_DIAL_LIB -> @rpath/libtunn.dylib -> ../Frameworks/libtunn.dylib -> cwd/macos/Frameworks/libtunn.dylib
     let withEnv = TunnHardwareLibtunnCallbacks.candidateMacOSDylibPaths(
-      environment: ["TUNN_DIAL_LIB": customPath]
+      environment: ["TUNN_DIAL_LIB": customPath],
+      executableURL: execURL,
+      privateFrameworksURL: frameworksURL,
+      currentDirectoryPath: cwd
     )
-    #expect(withEnv.first == customPath)
-    #expect(withEnv.contains("@rpath/libtunn.dylib"))
+    #expect(withEnv == [
+      customPath,
+      "@rpath/libtunn.dylib",
+      "/Applications/tunn.sh.app/Contents/Frameworks/libtunn.dylib",
+      "/tmp/workspace/flutter/macos/Frameworks/libtunn.dylib",
+    ])
 
     let withEmptyEnv = TunnHardwareLibtunnCallbacks.candidateMacOSDylibPaths(
-      environment: ["TUNN_DIAL_LIB": ""]
+      environment: ["TUNN_DIAL_LIB": ""],
+      executableURL: execURL,
+      privateFrameworksURL: frameworksURL,
+      currentDirectoryPath: cwd
     )
-    #expect(!withEmptyEnv.contains(""))
-    #expect(withEmptyEnv.first != customPath)
+    #expect(withEmptyEnv == [
+      "@rpath/libtunn.dylib",
+      "/Applications/tunn.sh.app/Contents/Frameworks/libtunn.dylib",
+      "/tmp/workspace/flutter/macos/Frameworks/libtunn.dylib",
+    ])
 
     let withDuplicateEnv = TunnHardwareLibtunnCallbacks.candidateMacOSDylibPaths(
-      environment: ["TUNN_DIAL_LIB": "@rpath/libtunn.dylib"]
+      environment: ["TUNN_DIAL_LIB": "@rpath/libtunn.dylib"],
+      executableURL: execURL,
+      privateFrameworksURL: frameworksURL,
+      currentDirectoryPath: cwd
     )
     #expect(withDuplicateEnv.first == "@rpath/libtunn.dylib")
     #expect(withDuplicateEnv.filter { $0 == "@rpath/libtunn.dylib" }.count == 1)

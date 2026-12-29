@@ -15,6 +15,8 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
+import 'package:tunn_app/core/native/tunn_dial_library.dart';
+import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
 import 'package:tunn_app/features/room/data/native_room_client.dart';
 import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
@@ -36,9 +38,6 @@ class _LiveRoomRepository implements RoomRepository {
 
   @override
   Future<RoomIdentity> createIdentity() async => identity;
-
-  @override
-  Future<void> saveIdentity(RoomIdentity identity) async {}
 
   @override
   Future<void> clearIdentity() async {}
@@ -152,8 +151,10 @@ void main() {
   });
 
   test('opens a two-hop terminal session and runs a command', () async {
+    final dialLib = TunnDialLibrary.tryLoad();
     final repository = DartSshTerminalRepository(
       resolveBastionHost: resolve,
+      tunnDial: dialLib == null ? null : NativeTunnDial(dialLib),
     );
     final marker = 'TUNN_E2E_OK_${DateTime.now().millisecondsSinceEpoch}';
     final session = await repository.connect(nodeHost, columns: 80, rows: 24);
@@ -177,8 +178,10 @@ void main() {
   });
 
   test('opens an SFTP session and lists the home directory', () async {
+    final dialLib = TunnDialLibrary.tryLoad();
     final repository = DartSshSftpRepository(
       resolveBastionHost: resolve,
+      tunnDial: dialLib == null ? null : NativeTunnDial(dialLib),
     );
     final session = await repository.connect(nodeHost);
     try {

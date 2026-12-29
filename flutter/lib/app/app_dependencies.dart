@@ -36,6 +36,7 @@ import 'package:tunn_app/features/feedback/presentation/feedback_screenshot_host
 import 'package:tunn_app/features/push/data/kv_live_activity_preferences.dart';
 import 'package:tunn_app/features/push/data/native_push_relay_client.dart';
 import 'package:tunn_app/features/push/data/pigeon_push_service.dart';
+import 'package:tunn_app/features/push/domain/push_service.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 import 'package:tunn_app/features/push/presentation/push_controller.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
@@ -142,6 +143,7 @@ class AppDependencies {
     required this.onTerminalOpenObserved,
     required this._disposers,
     this.browserViewPoolChannel,
+    this.pushService,
   });
 
   /// Production composition root used by `main()`.
@@ -191,9 +193,7 @@ class AppDependencies {
 
     // The embedded Go engine (`libtunn`), probed once so the dial bridge,
     // SOCKS5 bridge, room-watch bridge, and RoomAgentsBlob decoder all share
-    // the same loaded library handle. Seed the default SSH dialer here so
-    // SshClientFactory does not probe `libtunn` a second time on the main
-    // isolate.
+    // the same loaded library handle and are wired explicitly via DI.
     final nativeLibrary = TunnNativeLibrary.tryLoad();
     final socksLibrary = nativeLibrary?.socks;
     final BrowserSocksProxy? socksProxy = socksLibrary == null
@@ -203,7 +203,6 @@ class AppDependencies {
     final agentsDecoder = CryptoRoomAgentsDecoder(backend: dialLibrary);
 
     final hardwareKeyService = PigeonHardwareKeyService();
-    configureDefaultHardwareKeyService(hardwareKeyService);
 
     final roomRepository = SecureRoomRepository(
       secureStorage,
@@ -233,6 +232,7 @@ class AppDependencies {
       repository: roomRepository,
     );
     final pushService = PigeonPushService();
+    disposers.add(pushService.dispose);
     final pushRelayClient = NativePushRelayClient();
     pushController = PushController(
       pushService: pushService,
@@ -255,9 +255,7 @@ class AppDependencies {
     RoomTarget? resolveBastionHost(String id) =>
         roomController.isRelayHost(id) ? roomController.relayHost : null;
 
-    configureDefaultTunnDial(
-      dialLibrary == null ? null : NativeTunnDial(dialLibrary),
-    );
+    final tunnDial = dialLibrary == null ? null : NativeTunnDial(dialLibrary);
     final RoomWatchSource? roomWatch = dialLibrary == null
         ? null
         : NativeRoomWatch(dialLibrary);
@@ -274,13 +272,16 @@ class AppDependencies {
         ? null
         : () => resetRelayOffUiThread(dialLibrary);
 
-    final sftpRepository = DartSshSftpRepository(
+    final sshClientFactory = SshClientFactory(
       resolveBastionHost: resolveBastionHost,
+      tunnDial: tunnDial,
       hardwareKeyService: hardwareKeyService,
     );
+    final sftpRepository = DartSshSftpRepository(
+      clientFactory: sshClientFactory,
+    );
     final terminalRepository = DartSshTerminalRepository(
-      resolveBastionHost: resolveBastionHost,
-      hardwareKeyService: hardwareKeyService,
+      clientFactory: sshClientFactory,
       openSharedSftp: sftpRepository.openShared,
       eventSink: diagEventSink,
     );
@@ -331,6 +332,7 @@ class AppDependencies {
       resetRelay: resetRelay,
       roomWatch: roomWatch,
       roomManagementService: roomManagementService,
+      pushService: pushService,
       pushController: pushController,
       liveActivityController: liveActivityController,
       latencyTracker: latencyTracker,
@@ -377,6 +379,7 @@ class AppDependencies {
     RoomWatchSource? roomWatch,
     RoomManagementService? roomManagementService,
     RoomManagementController? roomManagementController,
+    PushService? pushService,
     PushController? pushController,
     LiveActivityController? liveActivityController,
     ResumeLatencyTracker? latencyTracker,
@@ -537,6 +540,7 @@ class AppDependencies {
       onTerminalOpenObserved: onTerminalOpenObserved,
       disposers: disposers,
       browserViewPoolChannel: ownedPoolChannel,
+      pushService: pushService,
     );
   }
 
@@ -578,6 +582,10 @@ class AppDependencies {
   /// [browserWorkspace] was created by this composition root.
   @visibleForTesting
   final BrowserViewPoolChannel? browserViewPoolChannel;
+
+  /// The [PushService] owned and disposed by [AppDependencies.production].
+  @visibleForTesting
+  final PushService? pushService;
 
   /// Test-only observer invoked at the top of `_openTerminal` with the explicit
   /// arguments the caller passed.

@@ -68,19 +68,9 @@ abstract interface class HardwareKeyService {
   /// Generates a fresh non-exportable NIST P-256 hardware key tagged by [keyId].
   Future<HardwareKeyMetadata> generateHardwareKey(String keyId);
 
-  /// Looks up an existing hardware key by [keyId], or null when absent.
-  Future<HardwareKeyMetadata?> getHardwarePublicKey(String keyId);
-
   /// Hashes [payload] with SHA-256 and signs it with [keyId], returning a
   /// canonical ASN.1 DER X9.62 signature (`SEQUENCE { INTEGER r, INTEGER s }`).
   Future<Uint8List> signHardwareKey(String keyId, Uint8List payload);
-
-  /// Performs NIST P-256 ECDH with [keyId] and [peerUncompressedPub65]
-  /// (`0x04 || X(32) || Y(32)`), returning the raw 32-byte shared secret.
-  Future<Uint8List> ecdhHardwareKey(
-    String keyId,
-    Uint8List peerUncompressedPub65,
-  );
 
   /// Deletes the hardware key tagged by [keyId] (idempotent when absent).
   Future<void> deleteHardwareKey(String keyId);

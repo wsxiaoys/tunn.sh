@@ -286,18 +286,13 @@ private open class KeyBridgePigeonCodec : StandardMessageCodec() {
  * - [signHardwareKey] hashes `payload` with SHA-256 and signs with NIST P-256
  *   ECDSA, returning a canonical ASN.1 DER X9.62 signature
  *   (`SEQUENCE { INTEGER r, INTEGER s }`).
- * - [ecdhHardwareKey] accepts a 65-byte uncompressed SEC1 NIST P-256 peer
- *   public key (`0x04 || X(32) || Y(32)`) and returns the 32-byte raw ECDH
- *   shared secret (X coordinate).
  *
  * Generated interface from Pigeon that represents a handler of messages from Flutter.
  */
 interface KeyBridge {
   suspend fun isHardwareKeySupported(): Boolean
   suspend fun generateHardwareKey(keyId: String): HardwareKeyInfo
-  suspend fun getHardwarePublicKey(keyId: String): HardwareKeyInfo?
   suspend fun signHardwareKey(keyId: String, payload: ByteArray): ByteArray
-  suspend fun ecdhHardwareKey(keyId: String, peerUncompressedPub65: ByteArray): ByteArray
   suspend fun deleteHardwareKey(keyId: String)
 
   companion object {
@@ -346,25 +341,6 @@ interface KeyBridge {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.KeyBridge.getHardwarePublicKey$separatedMessageChannelSuffix", codec)
-        if (api != null) {
-          channel.setMessageHandler { message, reply ->
-            val args = message as List<Any?>
-            val keyIdArg = args[0] as String
-            CoroutineScope(Dispatchers.Main).launch {
-              val wrapped: List<Any?> = try {
-                listOf(api.getHardwarePublicKey(keyIdArg))
-              } catch (exception: Throwable) {
-                KeyBridgePigeonUtils.wrapError(exception)
-              }
-              reply.reply(wrapped)
-            }
-          }
-        } else {
-          channel.setMessageHandler(null)
-        }
-      }
-      run {
         val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.KeyBridge.signHardwareKey$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { message, reply ->
@@ -374,26 +350,6 @@ interface KeyBridge {
             CoroutineScope(Dispatchers.Main).launch {
               val wrapped: List<Any?> = try {
                 listOf(api.signHardwareKey(keyIdArg, payloadArg))
-              } catch (exception: Throwable) {
-                KeyBridgePigeonUtils.wrapError(exception)
-              }
-              reply.reply(wrapped)
-            }
-          }
-        } else {
-          channel.setMessageHandler(null)
-        }
-      }
-      run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.KeyBridge.ecdhHardwareKey$separatedMessageChannelSuffix", codec)
-        if (api != null) {
-          channel.setMessageHandler { message, reply ->
-            val args = message as List<Any?>
-            val keyIdArg = args[0] as String
-            val peerUncompressedPub65Arg = args[1] as ByteArray
-            CoroutineScope(Dispatchers.Main).launch {
-              val wrapped: List<Any?> = try {
-                listOf(api.ecdhHardwareKey(keyIdArg, peerUncompressedPub65Arg))
               } catch (exception: Throwable) {
                 KeyBridgePigeonUtils.wrapError(exception)
               }

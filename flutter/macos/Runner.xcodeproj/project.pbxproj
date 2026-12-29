@@ -25,6 +25,7 @@
 		78FC00212EC4000100C636F1 /* KeyBridge.g.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78FC00022EC4000100C636F1 /* KeyBridge.g.swift */; };
 		78FC00312EC4000100C636F1 /* TunnKeyBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78FC00032EC4000100C636F1 /* TunnKeyBridge.swift */; };
 		78FC00412EC4000100C636F1 /* TunnHardwareLibtunnCallbacks.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78FC00042EC4000100C636F1 /* TunnHardwareLibtunnCallbacks.swift */; };
+		78FC00612EC4000100C636F1 /* TunnHardwareFfiBindings.g.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78FC00062EC4000100C636F1 /* TunnHardwareFfiBindings.g.swift */; };
 		78FC00512EC4000100C636F1 /* HardwareKeyStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78FC00052EC4000100C636F1 /* HardwareKeyStoreTests.swift */; };
 		286CC5DB71BAF91B884BA3A7 /* Pods_RunnerTests.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A1AEEEE28D390AD44E4DE07D /* Pods_RunnerTests.framework */; };
 		331C80D8294CF71000263BE5 /* RunnerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 331C80D7294CF71000263BE5 /* RunnerTests.swift */; };
@@ -75,6 +76,7 @@
 		78FC00022EC4000100C636F1 /* KeyBridge.g.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = KeyBridge.g.swift; path = "../shared/KeyBridge.g.swift"; sourceTree = SOURCE_ROOT; };
 		78FC00032EC4000100C636F1 /* TunnKeyBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = TunnKeyBridge.swift; path = "../shared/TunnKeyBridge.swift"; sourceTree = SOURCE_ROOT; };
 		78FC00042EC4000100C636F1 /* TunnHardwareLibtunnCallbacks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = TunnHardwareLibtunnCallbacks.swift; path = "../shared/TunnHardwareLibtunnCallbacks.swift"; sourceTree = SOURCE_ROOT; };
+		78FC00062EC4000100C636F1 /* TunnHardwareFfiBindings.g.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = TunnHardwareFfiBindings.g.swift; path = "../shared/TunnHardwareFfiBindings.g.swift"; sourceTree = SOURCE_ROOT; };
 		78FC00052EC4000100C636F1 /* HardwareKeyStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HardwareKeyStoreTests.swift; sourceTree = "<group>"; };
 		244C64716715A4641AC987C5 /* Pods-Runner.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-Runner.debug.xcconfig"; path = "Target Support Files/Pods-Runner/Pods-Runner.debug.xcconfig"; sourceTree = "<group>"; };
 		26801665C3F3FA60736B3BE2 /* Pods-RunnerTests.release.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-RunnerTests.release.xcconfig"; path = "Target Support Files/Pods-RunnerTests/Pods-RunnerTests.release.xcconfig"; sourceTree = "<group>"; };
@@ -200,6 +202,7 @@
 				78FC00022EC4000100C636F1 /* KeyBridge.g.swift */,
 				78FC00032EC4000100C636F1 /* TunnKeyBridge.swift */,
 				78FC00042EC4000100C636F1 /* TunnHardwareLibtunnCallbacks.swift */,
+				78FC00062EC4000100C636F1 /* TunnHardwareFfiBindings.g.swift */,
 				33CC10F02044A3C60003C045 /* AppDelegate.swift */,
 				33CC11122044BFA00003C045 /* MainFlutterWindow.swift */,
 				33CC11142044BFA00003C046 /* TunnNetworkPathMonitor.swift */,
@@ -478,6 +481,7 @@
 				78FC00212EC4000100C636F1 /* KeyBridge.g.swift in Sources */,
 				78FC00312EC4000100C636F1 /* TunnKeyBridge.swift in Sources */,
 				78FC00412EC4000100C636F1 /* TunnHardwareLibtunnCallbacks.swift in Sources */,
+				78FC00612EC4000100C636F1 /* TunnHardwareFfiBindings.g.swift in Sources */,
 				33CC11132044BFA00003C045 /* MainFlutterWindow.swift in Sources */,
 				33CC11152044BFA00003C047 /* TunnNetworkPathMonitor.swift in Sources */,
 				33CC11172044BFA00003C047 /* ExternalUrlBridge.g.swift in Sources */,

@@ -40,9 +40,10 @@ String consumeNativeUtf8(
 ///    ([DynamicLibrary.process] by default), because the Go engine is statically
 ///    linked into `Runner.app`.
 /// 3. On Android (`isAndroid ?? Platform.isAndroid`): `libtunn.so`.
-/// 4. On other platforms: `@rpath/libtunn.dylib`,
-///    `${Directory.current.path}/macos/Frameworks/libtunn.dylib`, and
-///    `${File(Platform.resolvedExecutable).parent.path}/../Frameworks/libtunn.dylib`.
+/// 4. On other platforms (matching `TunnHardwareLibtunnCallbacks.candidateMacOSDylibPaths`):
+///    `@rpath/libtunn.dylib`,
+///    `${File(Platform.resolvedExecutable).parent.path}/../Frameworks/libtunn.dylib`, and
+///    `${Directory.current.path}/macos/Frameworks/libtunn.dylib`.
 ///
 /// Errors opening a candidate or resolving symbols are caught and logged (via
 /// [onLog], or [developer.log] by default) so one bad candidate does not abort
@@ -139,7 +140,7 @@ Iterable<String> _dylibCandidates({required bool isAndroid}) sync* {
     return;
   }
   yield '@rpath/libtunn.dylib';
-  yield '${Directory.current.path}/macos/Frameworks/libtunn.dylib';
   final executable = File(Platform.resolvedExecutable).parent;
   yield '${executable.path}/../Frameworks/libtunn.dylib';
+  yield '${Directory.current.path}/macos/Frameworks/libtunn.dylib';
 }

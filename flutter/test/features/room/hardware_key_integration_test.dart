@@ -436,10 +436,6 @@ void main() {
       expect(material!.isHardwareBacked, isTrue);
       expect(material.x25519PrivHex, isEmpty);
       expect(material.hwKeyId, 'tunn-device-push-1');
-      expect(
-        material.p256PublicKeyUncompressedHex,
-        testP256PublicKeyUncompressedHex,
-      );
 
       // Digest distinguishes software vs hardware key material.
       final swDigest = sharedPushKeychainDigest(

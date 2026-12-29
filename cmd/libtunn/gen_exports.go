@@ -6,6 +6,7 @@
 //   - flutter/ios/Flutter/TunnExports.xcconfig
 //   - flutter/lib/core/native/tunn_ffi_bindings.g.dart
 //   - flutter/ios/PacketTunnel/TunnFfiBindings.g.swift
+//   - flutter/shared/TunnHardwareFfiBindings.g.swift
 //   - flutter/android/app/src/main/cpp/tunn_ffi_bindings.g.h
 //
 // Run via `make ffi-exports` or `go generate ./cmd/libtunn`.
@@ -121,6 +122,10 @@ func main() {
 		{
 			path: filepath.Join(repoRoot, "flutter", "ios", "PacketTunnel", "TunnFfiBindings.g.swift"),
 			want: renderSwiftBindings(exports),
+		},
+		{
+			path: filepath.Join(repoRoot, "flutter", "shared", "TunnHardwareFfiBindings.g.swift"),
+			want: renderSharedHardwareSwiftBindings(exports),
 		},
 		{
 			path: filepath.Join(repoRoot, "flutter", "android", "app", "src", "main", "cpp", "tunn_ffi_bindings.g.h"),
@@ -809,19 +814,80 @@ func swiftParamType(fnName string, p exportedParam) string {
 	return p.Type.SwiftParam
 }
 
+func isHardwareCallbackExport(name string) bool {
+	return name == "tunn_set_hardware_signer_callback" ||
+		name == "tunn_set_hardware_ecdh_callback"
+}
+
+func writeSwiftSilgenDecl(b *bytes.Buffer, exp exportedFunc, indent string) {
+	fmt.Fprintf(b, "%s@_silgen_name(%q)\n", indent, exp.Name)
+	retSuffix := ""
+	if exp.Return.SwiftReturn != "" {
+		retSuffix = " -> " + exp.Return.SwiftReturn
+	}
+	paramDecls := make([]string, len(exp.Params))
+	for i, p := range exp.Params {
+		paramDecls[i] = fmt.Sprintf("_ %s: %s", p.Name, swiftParamType(exp.Name, p))
+	}
+	singleLine := fmt.Sprintf("%sfunc c_%s(%s)%s", indent, exp.Name, strings.Join(paramDecls, ", "), retSuffix)
+	if len(singleLine) <= 100 || len(paramDecls) <= 1 {
+		b.WriteString(singleLine)
+		b.WriteByte('\n')
+		return
+	}
+	fmt.Fprintf(b, "%sfunc c_%s(\n", indent, exp.Name)
+	for i, decl := range paramDecls {
+		comma := ","
+		if i == len(paramDecls)-1 {
+			comma = ""
+		}
+		fmt.Fprintf(b, "%s  %s%s\n", indent, decl, comma)
+	}
+	fmt.Fprintf(b, "%s)%s\n", indent, retSuffix)
+}
+
 func renderSwiftBindings(exports []exportedFunc) []byte {
 	var b bytes.Buffer
 	b.WriteString("// GENERATED CODE - DO NOT MODIFY BY HAND\n")
 	b.WriteString("//\n")
 	b.WriteString("// Generated from cmd/libtunn/export.go by `make ffi-exports`\n")
-	b.WriteString("// (`go generate ./cmd/libtunn`).\n\n")
+	b.WriteString("// (`go generate ./cmd/libtunn`).\n")
+	b.WriteString("//\n")
+	b.WriteString("// Hardware callback bindings (`tunn_set_hardware_*_callback`) are emitted in\n")
+	b.WriteString("// `flutter/shared/TunnHardwareFfiBindings.g.swift` so iOS `Runner`,\n")
+	b.WriteString("// `PacketTunnel`, and macOS `Runner` share a single generated declaration.\n\n")
 	b.WriteString("import Darwin\n\n")
 	b.WriteString("typealias TunnProtectFdCallback = @convention(c) (Int32) -> Int32\n\n")
 	b.WriteString("typealias TunnTunStatusCallback = @convention(c) (\n")
 	b.WriteString("  UnsafePointer<CChar>?,\n")
 	b.WriteString("  UnsafePointer<CChar>?,\n")
 	b.WriteString("  UnsafePointer<CChar>?\n")
-	b.WriteString(") -> Void\n\n")
+	b.WriteString(") -> Void\n")
+
+	for _, exp := range exports {
+		if isHardwareCallbackExport(exp.Name) {
+			continue
+		}
+		b.WriteByte('\n')
+		writeSwiftSilgenDecl(&b, exp, "")
+	}
+	return b.Bytes()
+}
+
+func renderSharedHardwareSwiftBindings(exports []exportedFunc) []byte {
+	var hwExports []exportedFunc
+	for _, exp := range exports {
+		if isHardwareCallbackExport(exp.Name) {
+			hwExports = append(hwExports, exp)
+		}
+	}
+
+	var b bytes.Buffer
+	b.WriteString("// GENERATED CODE - DO NOT MODIFY BY HAND\n")
+	b.WriteString("//\n")
+	b.WriteString("// Generated from cmd/libtunn/export.go by `make ffi-exports`\n")
+	b.WriteString("// (`go generate ./cmd/libtunn`).\n\n")
+	b.WriteString("import Darwin\n\n")
 	b.WriteString("typealias TunnHardwareSignCallback = @convention(c) (\n")
 	b.WriteString("  UnsafePointer<CChar>?,\n")
 	b.WriteString("  UnsafePointer<UInt8>?,\n")
@@ -837,35 +903,33 @@ func renderSwiftBindings(exports []exportedFunc) []byte {
 	b.WriteString("  UnsafeMutablePointer<UInt8>?,\n")
 	b.WriteString("  size_t,\n")
 	b.WriteString("  UnsafeMutablePointer<size_t>?\n")
-	b.WriteString(") -> Int32\n")
-
-	for _, exp := range exports {
-		b.WriteByte('\n')
-		fmt.Fprintf(&b, "@_silgen_name(%q)\n", exp.Name)
-		retSuffix := ""
-		if exp.Return.SwiftReturn != "" {
-			retSuffix = " -> " + exp.Return.SwiftReturn
-		}
-		paramDecls := make([]string, len(exp.Params))
-		for i, p := range exp.Params {
-			paramDecls[i] = fmt.Sprintf("_ %s: %s", p.Name, swiftParamType(exp.Name, p))
-		}
-		singleLine := fmt.Sprintf("func c_%s(%s)%s", exp.Name, strings.Join(paramDecls, ", "), retSuffix)
-		if len(singleLine) <= 100 || len(paramDecls) <= 1 {
-			b.WriteString(singleLine)
+	b.WriteString(") -> Int32\n\n")
+	b.WriteString("#if os(iOS)\n")
+	for i, exp := range hwExports {
+		if i > 0 {
 			b.WriteByte('\n')
-			continue
 		}
-		fmt.Fprintf(&b, "func c_%s(\n", exp.Name)
-		for i, decl := range paramDecls {
-			comma := ","
-			if i == len(paramDecls)-1 {
-				comma = ""
-			}
-			fmt.Fprintf(&b, "  %s%s\n", decl, comma)
-		}
-		fmt.Fprintf(&b, ")%s\n", retSuffix)
+		writeSwiftSilgenDecl(&b, exp, "  ")
 	}
+	b.WriteString("#elseif os(macOS)\n")
+	for i, exp := range hwExports {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		pascal := snakeToPascal(exp.Name)
+		camel := strings.ToLower(pascal[:1]) + pascal[1:]
+		retType := "Void"
+		if exp.Return.SwiftReturn != "" {
+			retType = exp.Return.SwiftReturn
+		}
+		paramTypes := make([]string, len(exp.Params))
+		for j, p := range exp.Params {
+			paramTypes[j] = swiftParamType(exp.Name, p)
+		}
+		fmt.Fprintf(&b, "  let %sSymbol = %q\n", camel, exp.Name)
+		fmt.Fprintf(&b, "  typealias %sFn = @convention(c) (%s) -> %s\n", pascal, strings.Join(paramTypes, ", "), retType)
+	}
+	b.WriteString("#endif\n")
 	return b.Bytes()
 }
 

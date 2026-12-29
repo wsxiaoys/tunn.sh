@@ -239,6 +239,28 @@ void main() {
       },
     );
 
+    test('fails closed when hardwareKeyService is not injected for a hardware target', () {
+      final factory = SshClientFactory();
+      const target = RoomTarget(
+        id: 'tunn.room.node.a',
+        name: 'a',
+        host: 'a.tunn',
+        port: 22,
+        hardwareKeyId: 'hw-1',
+        hardwarePublicKeyOpenSsh: testP256PublicKeyOpenSsh,
+      );
+      expect(
+        () => factory.identitiesForTesting(target),
+        throwsA(
+          isA<AppFailure>().having(
+            (e) => e.message,
+            'message',
+            'Hardware key signing is not configured for this SSH connection.',
+          ),
+        ),
+      );
+    });
+
     test('rejects invalid hardware public key fail-closed', () {
       final factory = SshClientFactory(
         hardwareKeyService: FakeHardwareKeyService(),

@@ -8,26 +8,29 @@ import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/core/ssh/ssh_client_factory.dart';
 import 'package:tunn_app/core/ssh/ssh_error_formatter.dart';
+import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 
 class DartSshSftpRepository implements SftpRepository {
-  const DartSshSftpRepository({
+  DartSshSftpRepository({
     this.resolveBastionHost,
+    this.tunnDial,
     this.hardwareKeyService,
     SshClientFactory? clientFactory,
-  }) : _injectedClientFactory = clientFactory;
+  }) : _clientFactory =
+           clientFactory ??
+           SshClientFactory(
+             resolveBastionHost: resolveBastionHost,
+             tunnDial: tunnDial,
+             hardwareKeyService: hardwareKeyService,
+           );
 
   final BastionHostResolver? resolveBastionHost;
+  final TunnDial? tunnDial;
   final HardwareKeyService? hardwareKeyService;
-  final SshClientFactory? _injectedClientFactory;
-  SshClientFactory get _clientFactory =>
-      _injectedClientFactory ??
-      SshClientFactory(
-        resolveBastionHost: resolveBastionHost,
-        hardwareKeyService: hardwareKeyService,
-      );
+  final SshClientFactory _clientFactory;
 
   @override
   Future<SftpSession> connect(RoomTarget host) async {

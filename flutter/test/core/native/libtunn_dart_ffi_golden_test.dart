@@ -1,18 +1,30 @@
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/core/domain/hardware_key_info.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
 import 'package:tunn_app/core/native/tunn_relay_exec.dart';
+import 'package:tunn_app/core/platform/network_bridge.g.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/room/data/native_room_client.dart';
 import 'package:tunn_app/features/room/data/native_room_watch.dart';
+import 'package:tunn_app/features/room/data/native_ssh_key_service.dart';
+import 'package:tunn_app/features/room/data/pairing_client.dart';
+import 'package:tunn_app/features/room/data/room_agents_codec.dart';
+import 'package:tunn_app/features/room/domain/pairing_client.dart';
+import 'package:tunn_app/features/room/domain/pairing_link.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/terminal/data/native_network_connectivity.dart';
 
+import '../../support/core_doubles.dart';
 import '../../support/golden_vectors.dart';
 
 class _WatchStartFakeBackend implements TunnDialBackend {
@@ -33,6 +45,30 @@ class _WatchStartFakeBackend implements TunnDialBackend {
   @override
   void roomWatchStop(String id) {
     stoppedWatchId = id;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _PairStartFakeBackend implements TunnDialBackend {
+  _PairStartFakeBackend(this.startReply);
+
+  final String startReply;
+  String? stoppedPairId;
+
+  @override
+  String pairStart({
+    required String link,
+    required String keyPem,
+    required String label,
+    required int port,
+    required Pointer<Void> dartApi,
+  }) => startReply;
+
+  @override
+  void pairStop(String id) {
+    stoppedPairId = id;
   }
 
   @override
@@ -300,6 +336,277 @@ void main() {
       final resetWire = (resetRows.first['wire']! as Map<Object?, Object?>)
           .cast<String, Object?>();
       expect(resetWire['ok'], isTrue);
+    });
+
+    test('hardware_key_spec matches encodeHardwareKeySpec and P-256 validator', () {
+      final rows = _rows(doc, 'hardware_key_spec');
+      expect(rows.length, greaterThanOrEqualTo(4));
+      for (final row in rows) {
+        final name = row['name']! as String;
+        final expectOk = row['expect_ok']! as bool;
+        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
+        if (expectOk) {
+          final keyId = wire['hw_key_id']! as String;
+          final pub = wire['hw_public_key_openssh']! as String;
+          expect(
+            jsonDecode(
+              encodeHardwareKeySpec(keyId: keyId, publicKeyOpenSsh: pub),
+            ),
+            wire,
+            reason: 'hardware_key_spec/$name',
+          );
+          expect(
+            parseP256OpenSshPublicKeyUncompressed(pub),
+            isNotNull,
+            reason: 'hardware_key_spec/$name',
+          );
+        } else if (name == 'error_unknown_field') {
+          expect(wire.keys, isNot(unorderedEquals(['hw_key_id', 'hw_public_key_openssh'])));
+        } else if (name == 'error_non_p256_key') {
+          expect(
+            parseP256OpenSshPublicKeyUncompressed(
+              wire['hw_public_key_openssh']! as String,
+            ),
+            isNull,
+            reason: 'hardware_key_spec/$name',
+          );
+        } else if (name == 'error_empty_key_id') {
+          expect((wire['hw_key_id']! as String).trim(), isEmpty);
+        }
+      }
+    });
+
+    test('pair_start and pair_events match NativePairingClient', () async {
+      const identity = RoomIdentity(
+        privateKeyPem: 'TEST-KEY',
+        publicKeyOpenSsh: 'ssh-ed25519 AAAA',
+        fingerprintSha256: 'SHA256:test',
+      );
+      final link = PairingLink.parse('https://app.tunn.sh/#t=abc123');
+
+      for (final row in _rows(doc, 'pair_start')) {
+        final name = row['name']! as String;
+        final expectOk = row['expect_ok']! as bool;
+        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
+        final backend = _PairStartFakeBackend(jsonEncode(wire));
+        final client = NativePairingClient(
+          backend,
+          dartApi: Pointer<Void>.fromAddress(1),
+        );
+        final session = client.start(link: link, identity: identity);
+        if (expectOk) {
+          session.cancel();
+          await expectLater(
+            session.result,
+            throwsA(isA<PairingFailure>().having((e) => e.cancelled, 'cancelled', isTrue)),
+            reason: 'pair_start/$name',
+          );
+          expect(backend.stoppedPairId, wire['id'], reason: 'pair_start/$name');
+        } else {
+          await expectLater(
+            session.result,
+            throwsA(
+              isA<PairingFailure>()
+                  .having((e) => e.cancelled, 'cancelled', isFalse)
+                  .having(
+                    (e) => e.message.toLowerCase(),
+                    'message',
+                    (wire['error']! as String).toLowerCase(),
+                  ),
+            ),
+            reason: 'pair_start/$name',
+          );
+        }
+      }
+
+      for (final row in _rows(doc, 'pair_events')) {
+        final name = row['name']! as String;
+        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
+        final port = ReceivePort();
+        final backend = _PairStartFakeBackend('{"id":"p1"}');
+        final client = NativePairingClient(
+          backend,
+          dartApi: Pointer<Void>.fromAddress(1),
+          createReceivePort: () => port,
+        );
+        String? pendingFp;
+        final session = client.start(
+          link: link,
+          identity: identity,
+          onPending: (fp) => pendingFp = fp,
+        );
+        port.sendPort.send(jsonEncode(wire));
+
+        switch (name) {
+          case 'pending':
+            await Future<void>.delayed(Duration.zero);
+            expect(pendingFp, wire['fingerprint'], reason: 'pair_events/$name');
+            session.cancel();
+            await expectLater(session.result, throwsA(isA<PairingFailure>()));
+          case 'welcome_with_jump':
+            final welcome = await session.result;
+            expect(welcome.room, 'calm-otter-42');
+            expect(welcome.name, 'iphone');
+            expect(welcome.jump, 'relay.example.com:2222');
+          case 'welcome_without_jump':
+            final welcome = await session.result;
+            expect(welcome.room, 'calm-otter-42');
+            expect(welcome.name, 'iphone');
+            expect(welcome.jump, isNull);
+          case 'error_with_code':
+            await expectLater(
+              session.result,
+              throwsA(
+                isA<PairingFailure>()
+                    .having((e) => e.code, 'code', 'expired')
+                    .having((e) => e.cancelled, 'cancelled', isFalse)
+                    .having((e) => e.message, 'message', 'Token expired'),
+              ),
+            );
+          case 'error_plain':
+            await expectLater(
+              session.result,
+              throwsA(
+                isA<PairingFailure>()
+                    .having((e) => e.code, 'code', isNull)
+                    .having((e) => e.cancelled, 'cancelled', isFalse)
+                    .having((e) => e.message, 'message', 'Dial failed'),
+              ),
+            );
+          case 'error_cancelled':
+            await expectLater(
+              session.result,
+              throwsA(
+                isA<PairingFailure>()
+                    .having((e) => e.cancelled, 'cancelled', isTrue)
+                    .having((e) => e.message, 'message', 'Pairing cancelled.'),
+              ),
+            );
+          default:
+            fail('unhandled pair_events case: $name');
+        }
+      }
+    });
+
+    test('ed25519_generate request and replies match NativeSshKeyService', () {
+      final wantReq = (doc['ed25519_generate_request']! as Map<Object?, Object?>)
+          .cast<String, Object?>();
+      for (final row in _rows(doc, 'ed25519_generate')) {
+        final name = row['name']! as String;
+        final expectOk = row['expect_ok']! as bool;
+        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
+        String? sentRequest;
+        final service = NativeSshKeyService((req) {
+          sentRequest = req;
+          return jsonEncode(wire);
+        });
+        if (expectOk) {
+          final generated = service.generateEd25519(
+            comment: wantReq['comment']! as String,
+            passphrase: wantReq['passphrase']! as String,
+          );
+          expect(jsonDecode(sentRequest!), wantReq, reason: 'ed25519_generate/$name');
+          expect(generated.privateKeyPem, wire['private_key_pem']);
+          expect(generated.details.publicKeyOpenSsh, wire['public_key_openssh']);
+          expect(generated.details.fingerprintSha256, wire['fingerprint_sha256']);
+        } else {
+          expect(
+            () => service.generateEd25519(comment: 'tunn-ios'),
+            throwsA(isA<AppFailure>().having((e) => e.cause, 'cause', wire['error'])),
+            reason: 'ed25519_generate/$name',
+          );
+        }
+      }
+    });
+
+    test('netiface_inputs and netiface_set match NativeNetworkConnectivity encoding', () {
+      final wantInputs = (doc['netiface_inputs']! as List<Object?>)
+          .map((e) => (e! as Map<Object?, Object?>).cast<String, Object?>())
+          .toList();
+      final snapshot = BridgeNetworkInterfacesSnapshot(
+        interfaces: [
+          for (final item in wantInputs)
+            BridgeNetworkInterface(
+              name: item['name']! as String,
+              addrs: (item['addrs']! as List<Object?>).cast<String>(),
+              isDefault: item['is_default']! as bool,
+              isUp: item['is_up']! as bool,
+              isLoopback: item['is_loopback']! as bool,
+              isPointToPoint: item['is_point_to_point']! as bool,
+            ),
+        ],
+      );
+      expect(
+        jsonDecode(NativeNetworkConnectivity.encodeInterfacesSnapshot(snapshot)),
+        wantInputs,
+      );
+
+      final rows = _rows(doc, 'netiface_set');
+      expect(rows, hasLength(2));
+      for (final row in rows) {
+        final expectOk = row['expect_ok']! as bool;
+        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
+        if (expectOk) {
+          expect(wire['ok'], isTrue);
+        } else {
+          expect(wire['error'], isA<String>());
+          expect(wire['error']! as String, isNotEmpty);
+        }
+      }
+    });
+
+    test('open_room_agents_blob replies match CryptoRoomAgentsDecoder', () {
+      const blob = RoomAgentsBlob(
+        ct: 'dGVzdA==',
+        sig: 'c2ln',
+        keys: {'SHA256:test': 'a2V5'},
+      );
+      final seed = Uint8List(32);
+
+      for (final row in _rows(doc, 'open_room_agents_blob')) {
+        final name = row['name']! as String;
+        final expectOk = row['expect_ok']! as bool;
+        final wire = (row['wire']! as Map<Object?, Object?>).cast<String, Object?>();
+        final decoder = CryptoRoomAgentsDecoder(
+          backend: FakeTunnDialBackend(
+            '{}',
+            openRoomAgentsBlobReply: jsonEncode(wire),
+          ),
+        );
+        final agents = decoder.tryOpenRoomAgentsBlob(
+          blob: blob,
+          roomId: 'calm-otter-42',
+          hostKey: 'ssh-ed25519 AAAA',
+          recipientSeed: seed,
+        );
+        if (!expectOk) {
+          expect(agents, isNull, reason: 'open_room_agents_blob/$name');
+          continue;
+        }
+        expect(agents, isNotNull, reason: 'open_room_agents_blob/$name');
+        if (name == 'ok_empty') {
+          expect(agents, isEmpty);
+        } else if (name == 'ok_with_agent') {
+          expect(agents, hasLength(1));
+          final a = agents!.single;
+          expect(a.tab, 't-1');
+          expect(a.title, 'Claude');
+          expect(a.app, 'claude');
+          expect(a.workspace, '/home/dev/app');
+          expect(a.workspaceLabel, 'app');
+          expect(a.cwd, '~/Projects/app');
+          expect(a.cwdLabel, 'app');
+          expect(a.state, AgentState.blocked);
+          expect(a.kind, AgentBlockedKind.permission);
+          expect(a.status.msg, 'Allow command?');
+          expect(a.status.prevMsg, isTrue);
+          expect(a.status.progress, 45);
+          expect(a.since, '2026-12-06T08:01:00Z');
+          expect(a.snippet, 'line 1\nline 2');
+        } else {
+          fail('unhandled open_room_agents_blob case: $name');
+        }
+      }
     });
   });
 }

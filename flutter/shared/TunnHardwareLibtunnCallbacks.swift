@@ -1,36 +1,6 @@
 import Darwin
 import Foundation
 
-/// C callback function pointer matching `cmd/libtunn/export.go`
-/// `tunn_hardware_sign_fn`.
-typealias TunnHardwareSignCFunction = @convention(c) (
-  UnsafePointer<CChar>?,
-  UnsafePointer<UInt8>?,
-  size_t,
-  UnsafeMutablePointer<UInt8>?,
-  size_t,
-  UnsafeMutablePointer<size_t>?
-) -> Int32
-
-/// C callback function pointer matching `cmd/libtunn/export.go`
-/// `tunn_hardware_ecdh_fn`.
-typealias TunnHardwareECDHCFunction = @convention(c) (
-  UnsafePointer<CChar>?,
-  UnsafePointer<UInt8>?,
-  size_t,
-  UnsafeMutablePointer<UInt8>?,
-  size_t,
-  UnsafeMutablePointer<size_t>?
-) -> Int32
-
-#if os(iOS)
-  @_silgen_name("tunn_set_hardware_signer_callback")
-  private func _tunn_set_hardware_signer_callback(_ fn: TunnHardwareSignCFunction?)
-
-  @_silgen_name("tunn_set_hardware_ecdh_callback")
-  private func _tunn_set_hardware_ecdh_callback(_ fn: TunnHardwareECDHCFunction?)
-#endif
-
 /// Registers Swift `@convention(c)` hardware signing and P-256 ECDH callbacks
 /// with `libtunn` (`tunn_set_hardware_signer_callback` /
 /// `tunn_set_hardware_ecdh_callback` from T-124) across iOS (`Runner`,
@@ -97,7 +67,7 @@ enum TunnHardwareLibtunnCallbacks {
 
   /// `@convention(c)` trampoline passed to `tunn_set_hardware_signer_callback`.
   /// Invoked synchronously from arbitrary Go OS threads.
-  static let signTrampoline: TunnHardwareSignCFunction = {
+  static let signTrampoline: TunnHardwareSignCallback = {
     keyIDPtr, payloadPtr, payloadLen, outSigPtr, outSigCap, outSigLenPtr in
     outSigLenPtr?.pointee = 0
     guard let keyIDPtr = keyIDPtr,
@@ -143,7 +113,7 @@ enum TunnHardwareLibtunnCallbacks {
 
   /// `@convention(c)` trampoline passed to `tunn_set_hardware_ecdh_callback`.
   /// Invoked synchronously from arbitrary Go OS threads.
-  static let ecdhTrampoline: TunnHardwareECDHCFunction = {
+  static let ecdhTrampoline: TunnHardwareECDHCallback = {
     keyIDPtr, peerPubPtr, peerPubLen, outSecretPtr, outSecretCap, outSecretLenPtr in
     outSecretLenPtr?.pointee = 0
     guard let keyIDPtr = keyIDPtr,
@@ -186,9 +156,6 @@ enum TunnHardwareLibtunnCallbacks {
   }
 
   #if os(macOS)
-    private typealias SetSignerCallbackFn = @convention(c) (TunnHardwareSignCFunction?) -> Void
-    private typealias SetECDHCallbackFn = @convention(c) (TunnHardwareECDHCFunction?) -> Void
-
     private static let dylibLock = NSLock()
     /// Retained handle to `libtunn.dylib` (Go c-shared runtimes must never be `dlclose`d).
     private static var loadedDylibHandle: UnsafeMutableRawPointer?
@@ -203,8 +170,8 @@ enum TunnHardwareLibtunnCallbacks {
   static func register(dylibPath: String? = nil) -> Bool {
     #if os(iOS)
       _ = dylibPath
-      _tunn_set_hardware_signer_callback(signTrampoline)
-      _tunn_set_hardware_ecdh_callback(ecdhTrampoline)
+      c_tunn_set_hardware_signer_callback(signTrampoline)
+      c_tunn_set_hardware_ecdh_callback(ecdhTrampoline)
       return true
     #elseif os(macOS)
       return applyMacOSCallbacks(
@@ -222,8 +189,8 @@ enum TunnHardwareLibtunnCallbacks {
   static func unregister(dylibPath: String? = nil) -> Bool {
     #if os(iOS)
       _ = dylibPath
-      _tunn_set_hardware_signer_callback(nil)
-      _tunn_set_hardware_ecdh_callback(nil)
+      c_tunn_set_hardware_signer_callback(nil)
+      c_tunn_set_hardware_ecdh_callback(nil)
       return true
     #elseif os(macOS)
       return applyMacOSCallbacks(
@@ -238,8 +205,8 @@ enum TunnHardwareLibtunnCallbacks {
 
   #if os(macOS)
     private static func applyMacOSCallbacks(
-      signer: TunnHardwareSignCFunction?,
-      ecdh: TunnHardwareECDHCFunction?,
+      signer: TunnHardwareSignCallback?,
+      ecdh: TunnHardwareECDHCallback?,
       explicitPath: String?
     ) -> Bool {
       guard let (setSigner, setECDH) = resolveMacOSCallbackSetters(explicitPath: explicitPath) else {
@@ -252,12 +219,12 @@ enum TunnHardwareLibtunnCallbacks {
 
     private static func resolveMacOSCallbackSetters(
       explicitPath: String?
-    ) -> (SetSignerCallbackFn, SetECDHCallbackFn)? {
+    ) -> (TunnSetHardwareSignerCallbackFn, TunnSetHardwareEcdhCallbackFn)? {
       dylibLock.lock()
       defer { dylibLock.unlock() }
 
       if let explicit = explicitPath, !explicit.isEmpty {
-        if let handle = dlopen(explicit, RTLD_NOW | RTLD_LOCAL),
+        if let handle = dlopen(explicit, RTLD_NOW | RTLD_GLOBAL),
            let pair = lookupSetters(in: handle)
         {
           if loadedDylibHandle == nil {
@@ -278,7 +245,8 @@ enum TunnHardwareLibtunnCallbacks {
       }
 
       for path in candidateMacOSDylibPaths() {
-        if let handle = dlopen(path, RTLD_NOW | RTLD_LOCAL) {
+        // Open with RTLD_GLOBAL so Swift and Dart share one loaded image via RTLD_DEFAULT.
+        if let handle = dlopen(path, RTLD_NOW | RTLD_GLOBAL) {
           if let pair = lookupSetters(in: handle) {
             loadedDylibHandle = handle
             return pair
@@ -290,49 +258,59 @@ enum TunnHardwareLibtunnCallbacks {
 
     private static func lookupSetters(
       in handle: UnsafeMutableRawPointer?
-    ) -> (SetSignerCallbackFn, SetECDHCallbackFn)? {
-      guard let signerSym = dlsym(handle, "tunn_set_hardware_signer_callback"),
-            let ecdhSym = dlsym(handle, "tunn_set_hardware_ecdh_callback")
+    ) -> (TunnSetHardwareSignerCallbackFn, TunnSetHardwareEcdhCallbackFn)? {
+      guard let signerSym = dlsym(handle, tunnSetHardwareSignerCallbackSymbol),
+            let ecdhSym = dlsym(handle, tunnSetHardwareEcdhCallbackSymbol)
       else {
         return nil
       }
-      let setSigner = unsafeBitCast(signerSym, to: SetSignerCallbackFn.self)
-      let setECDH = unsafeBitCast(ecdhSym, to: SetECDHCallbackFn.self)
+      let setSigner = unsafeBitCast(signerSym, to: TunnSetHardwareSignerCallbackFn.self)
+      let setECDH = unsafeBitCast(ecdhSym, to: TunnSetHardwareEcdhCallbackFn.self)
       return (setSigner, setECDH)
     }
 
+    /// Candidate `libtunn.dylib` locations on macOS, matching the priority order
+    /// in `flutter/lib/core/native/tunn_dylib_loader.dart`:
+    /// 1. `TUNN_DIAL_LIB` environment override (when non-empty)
+    /// 2. `@rpath/libtunn.dylib`
+    /// 3. `<executable_dir>/../Frameworks/libtunn.dylib` (and `privateFrameworksURL` if distinct)
+    /// 4. `<cwd>/macos/Frameworks/libtunn.dylib`
     static func candidateMacOSDylibPaths(
-      environment: [String: String] = ProcessInfo.processInfo.environment
+      environment: [String: String] = ProcessInfo.processInfo.environment,
+      executableURL: URL? = Bundle.main.executableURL,
+      privateFrameworksURL: URL? = Bundle.main.privateFrameworksURL,
+      currentDirectoryPath: String = FileManager.default.currentDirectoryPath
     ) -> [String] {
       var paths: [String] = []
-      if let envPath = environment["TUNN_DIAL_LIB"], !envPath.isEmpty {
-        paths.append(envPath)
-      }
-      if let frameworksURL = Bundle.main.privateFrameworksURL {
-        let frameworksPath = frameworksURL.appendingPathComponent("libtunn.dylib").path
-        if !paths.contains(frameworksPath) {
-          paths.append(frameworksPath)
+      func appendUnique(_ path: String) {
+        if !path.isEmpty && !paths.contains(path) {
+          paths.append(path)
         }
       }
-      if let execURL = Bundle.main.executableURL {
+      if let envPath = environment["TUNN_DIAL_LIB"], !envPath.isEmpty {
+        appendUnique(envPath)
+      }
+      appendUnique("@rpath/libtunn.dylib")
+      if let execURL = executableURL {
         let rel = execURL
           .deletingLastPathComponent()
           .appendingPathComponent("../Frameworks/libtunn.dylib")
           .standardizedFileURL
           .path
-        if !paths.contains(rel) {
-          paths.append(rel)
-        }
+        appendUnique(rel)
       }
-      if !paths.contains("@rpath/libtunn.dylib") {
-        paths.append("@rpath/libtunn.dylib")
+      if let frameworksURL = privateFrameworksURL {
+        let frameworksPath = frameworksURL
+          .appendingPathComponent("libtunn.dylib")
+          .standardizedFileURL
+          .path
+        appendUnique(frameworksPath)
       }
-      let cwdPath = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+      let cwdPath = URL(fileURLWithPath: currentDirectoryPath)
         .appendingPathComponent("macos/Frameworks/libtunn.dylib")
+        .standardizedFileURL
         .path
-      if !paths.contains(cwdPath) {
-        paths.append(cwdPath)
-      }
+      appendUnique(cwdPath)
       return paths
     }
   #endif

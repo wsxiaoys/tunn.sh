@@ -44,9 +44,6 @@ class HardwareKeyInfo {
 /// - [signHardwareKey] hashes `payload` with SHA-256 and signs with NIST P-256
 ///   ECDSA, returning a canonical ASN.1 DER X9.62 signature
 ///   (`SEQUENCE { INTEGER r, INTEGER s }`).
-/// - [ecdhHardwareKey] accepts a 65-byte uncompressed SEC1 NIST P-256 peer
-///   public key (`0x04 || X(32) || Y(32)`) and returns the 32-byte raw ECDH
-///   shared secret (X coordinate).
 @HostApi()
 abstract class KeyBridge {
   @async
@@ -56,13 +53,7 @@ abstract class KeyBridge {
   HardwareKeyInfo generateHardwareKey(String keyId);
 
   @async
-  HardwareKeyInfo? getHardwarePublicKey(String keyId);
-
-  @async
   Uint8List signHardwareKey(String keyId, Uint8List payload);
-
-  @async
-  Uint8List ecdhHardwareKey(String keyId, Uint8List peerUncompressedPub65);
 
   @async
   void deleteHardwareKey(String keyId);

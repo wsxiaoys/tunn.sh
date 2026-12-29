@@ -18,16 +18,10 @@ class SharedPushKeychainMaterial {
   const SharedPushKeychainMaterial({
     required this.x25519PrivHex,
     this.hwKeyId,
-    this.p256PublicKeyUncompressedHex,
   });
 
   final String x25519PrivHex;
   final String? hwKeyId;
-
-  /// 65-byte uncompressed SEC1 NIST P-256 public key (`04...`, 130 lowercase
-  /// hex chars) validated from the hardware identity's OpenSSH public key, or
-  /// null for software Ed25519 identities.
-  final String? p256PublicKeyUncompressedHex;
 
   bool get isHardwareBacked => hwKeyId != null && hwKeyId!.isNotEmpty;
 }
@@ -49,7 +43,6 @@ SharedPushKeychainMaterial? buildSharedPushKeychainMaterial(
     return SharedPushKeychainMaterial(
       x25519PrivHex: '',
       hwKeyId: hwKeyId,
-      p256PublicKeyUncompressedHex: _bytesToLowerHex(uncompressedPub),
     );
   }
   if (decoder == null) {

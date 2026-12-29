@@ -197,9 +197,6 @@ class _PigeonCodec extends StandardMessageCodec {
 /// - [signHardwareKey] hashes `payload` with SHA-256 and signs with NIST P-256
 ///   ECDSA, returning a canonical ASN.1 DER X9.62 signature
 ///   (`SEQUENCE { INTEGER r, INTEGER s }`).
-/// - [ecdhHardwareKey] accepts a 65-byte uncompressed SEC1 NIST P-256 peer
-///   public key (`0x04 || X(32) || Y(32)`) and returns the 32-byte raw ECDH
-///   shared secret (X coordinate).
 class KeyBridge {
   /// Constructor for [KeyBridge]. The [binaryMessenger] named argument is
   /// available for dependency injection. If it is left null, the default
@@ -253,24 +250,6 @@ class KeyBridge {
     return pigeonVar_replyValue! as HardwareKeyInfo;
   }
 
-  Future<HardwareKeyInfo?> getHardwarePublicKey(String keyId) async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.KeyBridge.getHardwarePublicKey$pigeonVar_messageChannelSuffix';
-    final pigeonVar_channel = BasicMessageChannel<Object?>(
-      pigeonVar_channelName,
-      pigeonChannelCodec,
-      binaryMessenger: pigeonVar_binaryMessenger,
-    );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[keyId]);
-    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
-    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
-        pigeonVar_replyList,
-        pigeonVar_channelName,
-        isNullValid: true,
-    )
-    ;
-    return pigeonVar_replyValue as HardwareKeyInfo?;
-  }
-
   Future<Uint8List> signHardwareKey(String keyId, Uint8List payload) async {
     final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.KeyBridge.signHardwareKey$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
@@ -279,24 +258,6 @@ class KeyBridge {
       binaryMessenger: pigeonVar_binaryMessenger,
     );
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[keyId, payload]);
-    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
-    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
-        pigeonVar_replyList,
-        pigeonVar_channelName,
-        isNullValid: false,
-    )
-    ;
-    return pigeonVar_replyValue! as Uint8List;
-  }
-
-  Future<Uint8List> ecdhHardwareKey(String keyId, Uint8List peerUncompressedPub65) async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.KeyBridge.ecdhHardwareKey$pigeonVar_messageChannelSuffix';
-    final pigeonVar_channel = BasicMessageChannel<Object?>(
-      pigeonVar_channelName,
-      pigeonChannelCodec,
-      binaryMessenger: pigeonVar_binaryMessenger,
-    );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[keyId, peerUncompressedPub65]);
     final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
     final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
         pigeonVar_replyList,

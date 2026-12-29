@@ -231,17 +231,21 @@ void main() {
       expect(agents, isEmpty);
     });
 
-    test('fails closed to null when backend is unavailable', () {
-      final decoder = CryptoRoomAgentsDecoder(backendProvider: () => null);
-      expect(
-        decoder.tryOpenRoomAgentsBlob(
-          blob: sampleBlob,
-          roomId: roomId,
-          hostKey: hostKeyLine,
-          recipientSeed: recipientSeed,
-        ),
-        isNull,
-      );
+    test('fails closed to null when backend is unavailable or omitted', () {
+      for (final decoder in [
+        const CryptoRoomAgentsDecoder(),
+        CryptoRoomAgentsDecoder(backendProvider: () => null),
+      ]) {
+        expect(
+          decoder.tryOpenRoomAgentsBlob(
+            blob: sampleBlob,
+            roomId: roomId,
+            hostKey: hostKeyLine,
+            recipientSeed: recipientSeed,
+          ),
+          isNull,
+        );
+      }
     });
 
     test('fails closed without calling backend on invalid preconditions', () {

@@ -165,19 +165,6 @@ void main() {
     });
   });
 
-  group('defaultTunnDial configuration', () {
-    tearDown(() => setDefaultTunnDialForTesting(null));
-
-    test('caches injected dial and null without re-probing', () {
-      final fakeDial = FakeTunnDial();
-      configureDefaultTunnDial(fakeDial);
-      expect(defaultTunnDial(), same(fakeDial));
-
-      setDefaultTunnDialForTesting(null);
-      expect(defaultTunnDial(), isNull);
-    });
-  });
-
   group('SshClientFactory bastion profile resolution', () {
     const relay = RoomTarget(
       id: 'relay-1',
@@ -286,10 +273,7 @@ void main() {
       hostKey: testEd25519PublicKeyOpenSsh,
     );
 
-    tearDown(() => setDefaultTunnDialForTesting(null));
-
-    test('returns null when defaultTunnDial is null', () async {
-      setDefaultTunnDialForTesting(null);
+    test('returns null when tunnDial is null', () async {
       final factory = SshClientFactory(
         resolveBastionHost: (id) => id == 'relay-1' ? relay : null,
       );
@@ -335,7 +319,6 @@ void main() {
   });
 
   group('SshClientFactory.connect', () {
-    tearDown(() => setDefaultTunnDialForTesting(null));
 
     test(
       'direct TCP connect trims host/username, passes timeout, loads key, and wires host-key verification',

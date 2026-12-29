@@ -84,7 +84,7 @@ class SecureRoomRepository implements RoomRepository {
         hardwareBacking: generated.backing,
       );
       try {
-        await saveIdentity(identity);
+        await _saveIdentity(identity);
       } catch (_) {
         try {
           await hwService.deleteHardwareKey(generated.keyId);
@@ -99,7 +99,7 @@ class SecureRoomRepository implements RoomRepository {
         fingerprintSha256: generated.details.fingerprintSha256,
         comment: generated.details.comment,
       );
-      await saveIdentity(identity);
+      await _saveIdentity(identity);
     }
 
     final prevHwId = previous?.hardwareKeyId?.trim();
@@ -115,8 +115,7 @@ class SecureRoomRepository implements RoomRepository {
     return identity;
   }
 
-  @override
-  Future<void> saveIdentity(RoomIdentity identity) async {
+  Future<void> _saveIdentity(RoomIdentity identity) async {
     await _secureStorage.write(
       key: _identityKey,
       value: jsonEncode(identity.toJson()),

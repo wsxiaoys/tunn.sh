@@ -12,6 +12,7 @@ import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
 import 'package:tunn_app/core/ssh/ssh_client_factory.dart';
 import 'package:tunn_app/core/ssh/ssh_error_formatter.dart';
+import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/data/tunn_ctrl_client.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
@@ -26,23 +27,29 @@ import 'package:tunn_app/features/terminal/domain/term_state.dart';
 typedef SharedSftpOpener = Future<SftpSession> Function(SSHClient client);
 
 class DartSshTerminalRepository implements SshTerminalRepository {
-  const DartSshTerminalRepository({
+  DartSshTerminalRepository({
     this.resolveBastionHost,
+    this.tunnDial,
     this.hardwareKeyService,
+    SshClientFactory? clientFactory,
     this.openSharedSftp,
     this.eventSink,
     @visibleForTesting this.connectClient,
-  });
+  }) : _clientFactory =
+           clientFactory ??
+           SshClientFactory(
+             resolveBastionHost: resolveBastionHost,
+             tunnDial: tunnDial,
+             hardwareKeyService: hardwareKeyService,
+           );
 
   final BastionHostResolver? resolveBastionHost;
+  final TunnDial? tunnDial;
   final HardwareKeyService? hardwareKeyService;
+  final SshClientFactory _clientFactory;
   final SharedSftpOpener? openSharedSftp;
   final TerminalEventSink? eventSink;
   final Future<SSHClient> Function(RoomTarget host)? connectClient;
-  SshClientFactory get _clientFactory => SshClientFactory(
-    resolveBastionHost: resolveBastionHost,
-    hardwareKeyService: hardwareKeyService,
-  );
 
   @override
   Future<SshTerminalSession> connect(
