@@ -129,9 +129,11 @@ type daemonSupervisor struct {
 	pingRT *upRuntime
 
 	// Serializes prefs.json read-modify-write operations across LocalAPI handlers.
+	// Leaf lock: never acquire subsystem locks (nodeOpMu/nodeMu/devOpMu/devMu/
+	// exposeOpMu/exposeSup.mu) while holding prefsMu.
 	prefsMu sync.Mutex
 
-	// Node subsystem state.
+	// Node subsystem state. Lock order: nodeOpMu -> nodeMu / prefsMu.
 	nodeOpMu     sync.Mutex
 	nodeMu       sync.Mutex
 	nodeRunning  bool
@@ -140,7 +142,8 @@ type daemonSupervisor struct {
 	signalOpener *node.SignalOpener
 	sigGrace     *resumeGraceSignal
 
-	// Device subsystem state.
+	// Device subsystem state. Lock order: devOpMu -> devMu -> prefsMu.
+	devOpMu           sync.Mutex
 	devMu             sync.Mutex
 	devRunning        bool
 	devRT             *upRuntime
@@ -151,7 +154,9 @@ type daemonSupervisor struct {
 	devExitErrDone    chan struct{}
 
 	// Expose subsystem state (daemon-managed `ssh -R` reverse tunnels).
-	exposeSup *exposeSupervisor
+	// Lock order: exposeOpMu -> exposeSup.mu / prefsMu.
+	exposeOpMu sync.Mutex
+	exposeSup  *exposeSupervisor
 
 	// Built-in SignalMux state.
 	sigOpMu     sync.Mutex
@@ -492,7 +497,7 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 	}
 
 	if wantDevice {
-		if err := d.startDevice(); err != nil {
+		if _, err := d.startDevice(false); err != nil {
 			fmt.Fprintf(d.deviceLog, "startup device failed: %v\n", err)
 			fmt.Fprintf(stderr, "tunn.sh: _daemon: device: %v\n", err)
 			if !wantNode && len(initExpose) == 0 {
@@ -609,9 +614,7 @@ func (d *daemonSupervisor) shutdown(unixSrv, tcpSrv *http.Server, restorePAC boo
 	}
 
 	// Stop Expose reverse tunnels cleanly so the server unregisters routes promptly.
-	if d.exposeSup != nil {
-		d.exposeSup.StopAll()
-	}
+	d.stopExpose()
 
 	// Stop SignalMux so callers fail fast.
 	d.stopSignalMux()
@@ -623,7 +626,7 @@ func (d *daemonSupervisor) shutdown(unixSrv, tcpSrv *http.Server, restorePAC boo
 	// - Foreground `tunn up -f` restores OS PAC on SIGINT/SIGTERM.
 	// - Background unified service exit preserves PAC so prefs.Web.Enabled=true
 	//   re-applies on restart/upgrade (`POST /v1/device/stop` already restored PAC).
-	_, _, _ = d.stopDevice(restorePAC)
+	_, _, _ = d.stopDevice(restorePAC, false)
 }
 
 func (d *daemonSupervisor) effectiveRelay() string {
@@ -894,21 +897,33 @@ func (d *daemonSupervisor) isDeviceBusy() bool {
 	return false
 }
 
-func (d *daemonSupervisor) startDevice() error {
+func (d *daemonSupervisor) startDevice(persist bool) (string, error) {
 	if d.deps.isWindowsSystemDaemon() {
-		return errors.New(windowsSystemDeviceErr)
+		return "", errors.New(windowsSystemDeviceErr)
 	}
 	if d.cfg.NoPanel {
-		return errors.New(noPanelDeviceErr)
+		return "", errors.New(noPanelDeviceErr)
 	}
 	if d.panelPort == 0 {
-		return errors.New(panelUnavailableErr)
+		return "", errors.New(panelUnavailableErr)
 	}
+
+	d.devOpMu.Lock()
+	defer d.devOpMu.Unlock()
 
 	d.devMu.Lock()
 	if d.devRunning {
+		if persist {
+			if err := d.persistPrefs(func(p *prefs.Prefs) { p.Device.Enabled = true }); err != nil {
+				fmt.Fprintf(d.deviceLog, "save prefs on device start failed: %v\n", err)
+			}
+		}
+		var exitAddr string
+		if d.devRT != nil {
+			exitAddr = d.devRT.exitAddr
+		}
 		d.devMu.Unlock()
-		return nil
+		return exitAddr, nil
 	}
 
 	initialPrefs, _ := prefs.Load(env.DataDir())
@@ -957,7 +972,7 @@ func (d *daemonSupervisor) startDevice() error {
 	if err != nil {
 		_ = exitClient.Close()
 		d.devMu.Unlock()
-		return fmt.Errorf("proxy handler: %w", err)
+		return "", fmt.Errorf("proxy handler: %w", err)
 	}
 	rt.proxy = proxyHandler
 
@@ -966,7 +981,7 @@ func (d *daemonSupervisor) startDevice() error {
 		_ = proxyHandler.Close()
 		_ = exitClient.Close()
 		d.devMu.Unlock()
-		return err
+		return "", err
 	}
 	exitSrvPtr.Store(exitSrv)
 	rt.exitSrv = exitSrv
@@ -1003,18 +1018,31 @@ func (d *daemonSupervisor) startDevice() error {
 	d.devProxy = proxyHandler
 	d.devRestoreExclude = restoreExclude
 	d.devExitErrDone = exitErrDone
+	if persist {
+		if err := d.persistPrefs(func(p *prefs.Prefs) { p.Device.Enabled = true }); err != nil {
+			fmt.Fprintf(d.deviceLog, "save prefs on device start failed: %v\n", err)
+		}
+	}
 	d.devMu.Unlock()
 
 	fmt.Fprintf(d.deviceLog, "tunn up: listening on http://%s (pac %s, exit %s, web=%v, relay=%s)\n",
 		actualAddr, rt.pacURL(), actualExitAddr, initialPrefs.Web.Enabled, relay)
 
 	d.syncSignalMux()
-	return nil
+	return actualExitAddr, nil
 }
 
-func (d *daemonSupervisor) stopDevice(restorePAC bool) (restored, skipped []string, err error) {
+func (d *daemonSupervisor) stopDevice(restorePAC, persist bool) (restored, skipped []string, err error) {
+	d.devOpMu.Lock()
+	defer d.devOpMu.Unlock()
+
 	d.devMu.Lock()
 	if !d.devRunning {
+		if persist {
+			if perr := d.persistPrefs(func(p *prefs.Prefs) { p.Device.Enabled = false }); perr != nil {
+				fmt.Fprintf(d.deviceLog, "save prefs on device stop failed: %v\n", perr)
+			}
+		}
 		d.devMu.Unlock()
 		if restorePAC {
 			return d.deps.RestorePAC(upPACStatePath())
@@ -1035,6 +1063,11 @@ func (d *daemonSupervisor) stopDevice(restorePAC bool) (restored, skipped []stri
 	d.devProxy = nil
 	d.devRestoreExclude = nil
 	d.devExitErrDone = nil
+	if persist {
+		if perr := d.persistPrefs(func(p *prefs.Prefs) { p.Device.Enabled = false }); perr != nil {
+			fmt.Fprintf(d.deviceLog, "save prefs on device stop failed: %v\n", perr)
+		}
+	}
 	d.devMu.Unlock()
 
 	close(rt.shutdownCh)
@@ -1477,10 +1510,12 @@ func (d *daemonSupervisor) handleNodeStart(w http.ResponseWriter, r *http.Reques
 		writeJSONError(w, http.StatusForbidden, "forbidden: node lifecycle is only allowed over daemon.sock")
 		return
 	}
+	d.nodeOpMu.Lock()
 	if err := d.persistPrefs(func(p *prefs.Prefs) { p.Node.Enabled = true }); err != nil {
 		fmt.Fprintf(d.nodeLog, "save prefs on node start failed: %v\n", err)
 	}
-	d.startNode(false)
+	d.startNodeLocked(false)
+	d.nodeOpMu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
@@ -1497,10 +1532,12 @@ func (d *daemonSupervisor) handleNodeStop(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusForbidden, "forbidden: node lifecycle is only allowed over daemon.sock")
 		return
 	}
+	d.nodeOpMu.Lock()
 	if err := d.persistPrefs(func(p *prefs.Prefs) { p.Node.Enabled = false }); err != nil {
 		fmt.Fprintf(d.nodeLog, "save prefs on node stop failed: %v\n", err)
 	}
-	d.stopNode()
+	d.stopNodeLocked()
+	d.nodeOpMu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
@@ -1534,20 +1571,14 @@ func (d *daemonSupervisor) handleDeviceStart(w http.ResponseWriter, r *http.Requ
 		writeJSONError(w, http.StatusForbidden, "forbidden: device lifecycle is only allowed over daemon.sock")
 		return
 	}
-	if err := d.startDevice(); err != nil {
+	exitAddr, err := d.startDevice(true)
+	if err != nil {
 		code := http.StatusInternalServerError
 		if err.Error() == windowsSystemDeviceErr || err.Error() == noPanelDeviceErr || err.Error() == panelUnavailableErr {
 			code = http.StatusConflict
 		}
 		writeJSONError(w, code, err.Error())
 		return
-	}
-	if err := d.persistPrefs(func(p *prefs.Prefs) { p.Device.Enabled = true }); err != nil {
-		fmt.Fprintf(d.deviceLog, "save prefs on device start failed: %v\n", err)
-	}
-	var exitAddr string
-	if rt := d.activeDeviceRuntime(); rt != nil {
-		exitAddr = rt.exitAddr
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
@@ -1569,13 +1600,10 @@ func (d *daemonSupervisor) handleDeviceStop(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusForbidden, "forbidden: device lifecycle is only allowed over daemon.sock")
 		return
 	}
-	restored, skipped, err := d.stopDevice(true)
+	restored, skipped, err := d.stopDevice(true, true)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
-	}
-	if err := d.persistPrefs(func(p *prefs.Prefs) { p.Device.Enabled = false }); err != nil {
-		fmt.Fprintf(d.deviceLog, "save prefs on device stop failed: %v\n", err)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
@@ -1616,6 +1644,15 @@ func (d *daemonSupervisor) exposeList() []exposeStatus {
 		return nil
 	}
 	return d.exposeSup.List()
+}
+
+func (d *daemonSupervisor) stopExpose() {
+	if d.exposeSup == nil {
+		return
+	}
+	d.exposeOpMu.Lock()
+	d.exposeSup.StopAll()
+	d.exposeOpMu.Unlock()
 }
 
 type exposeAddReq struct {
@@ -1685,8 +1722,36 @@ func (d *daemonSupervisor) handleExposeAdd(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	d.exposeOpMu.Lock()
+	if d.ctx.Err() != nil || d.exposeSup.isClosed() {
+		d.exposeOpMu.Unlock()
+		writeJSONError(w, http.StatusServiceUnavailable, "daemon is shutting down")
+		return
+	}
+	prevWorkerRule, hadPrevWorker := d.exposeSup.ruleByName(rule.Name)
+	wkr := d.exposeSup.Upsert(rule)
+	if wkr == nil {
+		d.exposeOpMu.Unlock()
+		writeJSONError(w, http.StatusServiceUnavailable, "daemon is shutting down")
+		return
+	}
+	if d.ctx.Err() != nil || d.exposeSup.isClosed() {
+		d.exposeSup.Remove(rule.Name)
+		d.exposeOpMu.Unlock()
+		writeJSONError(w, http.StatusServiceUnavailable, "daemon is shutting down")
+		return
+	}
+	var prevPrefRule prefs.ExposeRule
+	var hadPrevPref bool
 	d.prefsMu.Lock()
 	_, persistErr := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
+		for _, existing := range p.Expose {
+			if strings.EqualFold(existing.Name, rule.Name) {
+				prevPrefRule = existing
+				hadPrevPref = true
+				break
+			}
+		}
 		updated, _, uerr := prefs.UpsertExposeRule(p.Expose, rule)
 		if uerr != nil {
 			return uerr
@@ -1696,15 +1761,36 @@ func (d *daemonSupervisor) handleExposeAdd(w http.ResponseWriter, r *http.Reques
 	})
 	d.prefsMu.Unlock()
 	if persistErr != nil {
+		if hadPrevWorker {
+			d.exposeSup.Upsert(prevWorkerRule)
+		} else {
+			d.exposeSup.Remove(rule.Name)
+		}
+		d.exposeOpMu.Unlock()
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("save prefs: %v", persistErr))
 		return
 	}
-
-	wkr := d.exposeSup.Upsert(rule)
-	if wkr == nil {
+	if d.ctx.Err() != nil || d.exposeSup.isClosed() {
+		d.prefsMu.Lock()
+		_, _ = prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
+			if hadPrevPref {
+				updated, _, uerr := prefs.UpsertExposeRule(p.Expose, prevPrefRule)
+				if uerr != nil {
+					return uerr
+				}
+				p.Expose = updated
+				return nil
+			}
+			p.Expose, _ = prefs.RemoveExposeRule(p.Expose, rule.Name)
+			return nil
+		})
+		d.prefsMu.Unlock()
+		d.exposeSup.Remove(rule.Name)
+		d.exposeOpMu.Unlock()
 		writeJSONError(w, http.StatusServiceUnavailable, "daemon is shutting down")
 		return
 	}
+	d.exposeOpMu.Unlock()
 
 	waitDur := 5 * time.Second
 	if req.WaitMs < 0 {
@@ -1744,6 +1830,7 @@ func (d *daemonSupervisor) handleExposeRemove(w http.ResponseWriter, r *http.Req
 
 	var removed int
 	if req.All {
+		d.exposeOpMu.Lock()
 		d.prefsMu.Lock()
 		var had int
 		_, persistErr := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
@@ -1753,10 +1840,12 @@ func (d *daemonSupervisor) handleExposeRemove(w http.ResponseWriter, r *http.Req
 		})
 		d.prefsMu.Unlock()
 		if persistErr != nil {
+			d.exposeOpMu.Unlock()
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("save prefs: %v", persistErr))
 			return
 		}
 		stopped := d.exposeSup.RemoveAll()
+		d.exposeOpMu.Unlock()
 		removed = max(had, stopped)
 	} else {
 		normName, err := prefs.NormalizeExposeName(req.Name)
@@ -1765,6 +1854,7 @@ func (d *daemonSupervisor) handleExposeRemove(w http.ResponseWriter, r *http.Req
 			return
 		}
 		var removedPref bool
+		d.exposeOpMu.Lock()
 		d.prefsMu.Lock()
 		_, persistErr := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
 			p.Expose, removedPref = prefs.RemoveExposeRule(p.Expose, normName)
@@ -1772,10 +1862,12 @@ func (d *daemonSupervisor) handleExposeRemove(w http.ResponseWriter, r *http.Req
 		})
 		d.prefsMu.Unlock()
 		if persistErr != nil {
+			d.exposeOpMu.Unlock()
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("save prefs: %v", persistErr))
 			return
 		}
 		removedWorker := d.exposeSup.Remove(normName)
+		d.exposeOpMu.Unlock()
 		if removedPref || removedWorker {
 			removed = 1
 		}

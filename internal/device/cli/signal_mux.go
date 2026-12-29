@@ -30,20 +30,178 @@ const (
 	// persistent eager-SSH mode (openUp == nil) for the supervisor loop to
 	// attach a freshly built upstream across startup, retire, or reconnect gaps.
 	defaultSignalUpstreamWait = 3 * time.Second
+	// defaultSignalClientWriteTimeout bounds how long a local caller connection's
+	// writer goroutine may block writing one SignalResp before evicting that
+	// stalled local client.
+	defaultSignalClientWriteTimeout = 2 * time.Second
+	// defaultSignalClientQueueCap bounds the per-client outbound response queue
+	// so a stalled/SIGSTOP'd local caller cannot grow memory unboundedly or
+	// head-of-line block signalMux.readLoop for sibling callers.
+	defaultSignalClientQueueCap = 64
+	// defaultSignalClientCloseDrain bounds how long graceful shutdown waits for
+	// local clients to drain already-enqueued final responses before aborting
+	// any stalled sockets.
+	defaultSignalClientCloseDrain = 250 * time.Millisecond
 )
 
-// signalClientConn is one accepted caller connection plus its write lock, so
-// concurrent responses for different requests on the same connection never
-// interleave bytes.
+// signalClientConn wraps one accepted caller connection with a bounded outbound
+// queue and dedicated writer goroutine so a slow or stalled local caller can
+// never head-of-line block readLoop, sibling callers, upstream pings,
+// dropUpstream, or stop.
 type signalClientConn struct {
 	net.Conn
-	wmu sync.Mutex
+
+	writeTimeout time.Duration
+	queueCap     int
+	closeDrain   time.Duration
+
+	mu        sync.Mutex
+	queue     []proto.SignalResp
+	closing   bool
+	closed    bool
+	notify    chan struct{}
+	writeDone chan struct{}
+	closeOnce sync.Once
 }
 
-func (c *signalClientConn) writeResp(resp proto.SignalResp) error {
-	c.wmu.Lock()
-	defer c.wmu.Unlock()
-	return proto.WriteSignalResp(c.Conn, resp)
+func newSignalClientConn(conn net.Conn, writeTimeout time.Duration, queueCap int, closeDrain time.Duration) *signalClientConn {
+	if writeTimeout <= 0 {
+		writeTimeout = defaultSignalClientWriteTimeout
+	}
+	if queueCap <= 0 {
+		queueCap = defaultSignalClientQueueCap
+	}
+	if closeDrain <= 0 {
+		closeDrain = defaultSignalClientCloseDrain
+		if writeTimeout < closeDrain {
+			closeDrain = writeTimeout
+		}
+	}
+	c := &signalClientConn{
+		Conn:         conn,
+		writeTimeout: writeTimeout,
+		queueCap:     queueCap,
+		closeDrain:   closeDrain,
+		notify:       make(chan struct{}, 1),
+		writeDone:    make(chan struct{}),
+	}
+	go c.writeLoop()
+	return c
+}
+
+func (c *signalClientConn) wake() {
+	select {
+	case c.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (c *signalClientConn) closeConn() {
+	c.closeOnce.Do(func() {
+		_ = c.Conn.Close()
+	})
+}
+
+func (c *signalClientConn) writeLoop() {
+	defer func() {
+		c.mu.Lock()
+		c.closed = true
+		c.queue = nil
+		c.mu.Unlock()
+		c.closeConn()
+		close(c.writeDone)
+	}()
+	for {
+		c.mu.Lock()
+		for len(c.queue) == 0 && !c.closed && !c.closing {
+			c.mu.Unlock()
+			<-c.notify
+			c.mu.Lock()
+		}
+		if c.closed || (len(c.queue) == 0 && c.closing) {
+			c.mu.Unlock()
+			return
+		}
+		resp := c.queue[0]
+		c.queue[0] = proto.SignalResp{}
+		c.queue = c.queue[1:]
+		if len(c.queue) == 0 {
+			c.queue = nil
+		}
+		c.mu.Unlock()
+
+		_ = c.Conn.SetWriteDeadline(time.Now().Add(c.writeTimeout))
+		if err := proto.WriteSignalResp(c.Conn, resp); err != nil {
+			return
+		}
+	}
+}
+
+// enqueue appends resp to the client's bounded outbound queue without blocking.
+// If the connection is already closed/closing or the queue is full, it aborts
+// the slow client immediately and returns false.
+func (c *signalClientConn) enqueue(resp proto.SignalResp) bool {
+	c.mu.Lock()
+	if c.closed || c.closing {
+		c.mu.Unlock()
+		return false
+	}
+	if len(c.queue) >= c.queueCap {
+		c.closed = true
+		c.queue = nil
+		c.mu.Unlock()
+		c.closeConn()
+		c.wake()
+		return false
+	}
+	c.queue = append(c.queue, resp)
+	c.mu.Unlock()
+	c.wake()
+	return true
+}
+
+// abort forcefully closes the client connection and discards unsent frames.
+func (c *signalClientConn) abort() {
+	c.mu.Lock()
+	c.closed = true
+	c.queue = nil
+	c.mu.Unlock()
+	c.closeConn()
+	c.wake()
+}
+
+// Close forcefully aborts the writer and closes the underlying connection.
+func (c *signalClientConn) Close() error {
+	c.abort()
+	return nil
+}
+
+// beginDrain stops accepting new responses so writeLoop flushes already-queued
+// frames and then closes the underlying connection.
+func (c *signalClientConn) beginDrain() {
+	c.mu.Lock()
+	c.closing = true
+	c.mu.Unlock()
+	c.wake()
+}
+
+// flushAndClose drains queued frames up to c.closeDrain, then aborts if the
+// client is still blocked, waiting for writeLoop to exit before returning.
+func (c *signalClientConn) flushAndClose() {
+	c.beginDrain()
+	select {
+	case <-c.writeDone:
+		return
+	default:
+	}
+	timer := time.NewTimer(c.closeDrain)
+	defer timer.Stop()
+	select {
+	case <-c.writeDone:
+	case <-timer.C:
+		c.abort()
+		<-c.writeDone
+	}
 }
 
 // pendingSignal is one in-flight request: the caller connection to answer,
@@ -62,32 +220,38 @@ type pendingSignal struct {
 type signalUpstreamOpener func(ctx context.Context) (signalUpstream, func(), error)
 
 type signalMuxOptions struct {
-	persistent        bool
-	pingThreshold     time.Duration // 0 = defaultSignalPingThreshold; < 0 disables
-	idlePingThreshold time.Duration // 0 = defaultSignalIdlePingThreshold; < 0 disables
-	pingTimeout       time.Duration // 0 = defaultSignalPingTimeout
-	upstreamWait      time.Duration // 0 = defaultSignalUpstreamWait
-	now               func() time.Time
-	onUpstreamEnded   func(err error)
-	onRetireWake      func()
+	persistent         bool
+	pingThreshold      time.Duration // 0 = defaultSignalPingThreshold; < 0 disables
+	idlePingThreshold  time.Duration // 0 = defaultSignalIdlePingThreshold; < 0 disables
+	pingTimeout        time.Duration // 0 = defaultSignalPingTimeout
+	upstreamWait       time.Duration // 0 = defaultSignalUpstreamWait
+	clientWriteTimeout time.Duration // 0 = defaultSignalClientWriteTimeout
+	clientQueueCap     int           // 0 = defaultSignalClientQueueCap
+	clientCloseDrain   time.Duration // 0 = min(defaultSignalClientCloseDrain, clientWriteTimeout)
+	now                func() time.Time
+	onUpstreamEnded    func(err error)
+	onRetireWake       func()
 }
 
 // signalMux multiplexes local caller connections onto one upstream stream.
 type signalMux struct {
-	ln                net.Listener
-	openUp            signalUpstreamOpener
-	idle              time.Duration
-	started           time.Time
-	muxCtx            context.Context
-	muxCancel         context.CancelFunc
-	persistent        bool
-	pingThreshold     time.Duration
-	idlePingThreshold time.Duration
-	pingTimeout       time.Duration
-	upstreamWait      time.Duration
-	nowFn             func() time.Time
-	onUpstreamEnded   func(err error)
-	onRetireWake      func()
+	ln                 net.Listener
+	openUp             signalUpstreamOpener
+	idle               time.Duration
+	started            time.Time
+	muxCtx             context.Context
+	muxCancel          context.CancelFunc
+	persistent         bool
+	pingThreshold      time.Duration
+	idlePingThreshold  time.Duration
+	pingTimeout        time.Duration
+	upstreamWait       time.Duration
+	clientWriteTimeout time.Duration
+	clientQueueCap     int
+	clientCloseDrain   time.Duration
+	nowFn              func() time.Time
+	onUpstreamEnded    func(err error)
+	onRetireWake       func()
 
 	mu            sync.Mutex
 	stopped       bool
@@ -156,6 +320,35 @@ func (p *signalMux) effectiveUpstreamWait() time.Duration {
 	return defaultSignalUpstreamWait
 }
 
+func (p *signalMux) effectiveClientWriteTimeout() time.Duration {
+	if p.clientWriteTimeout > 0 {
+		return p.clientWriteTimeout
+	}
+	return defaultSignalClientWriteTimeout
+}
+
+func (p *signalMux) effectiveClientQueueCap() int {
+	if p.clientQueueCap > 0 {
+		return p.clientQueueCap
+	}
+	return defaultSignalClientQueueCap
+}
+
+func (p *signalMux) effectiveClientCloseDrain() time.Duration {
+	if p.clientCloseDrain > 0 {
+		return p.clientCloseDrain
+	}
+	drain := defaultSignalClientCloseDrain
+	if wt := p.effectiveClientWriteTimeout(); wt < drain {
+		drain = wt
+	}
+	return drain
+}
+
+func (p *signalMux) newClientConn(c net.Conn) *signalClientConn {
+	return newSignalClientConn(c, p.effectiveClientWriteTimeout(), p.effectiveClientQueueCap(), p.effectiveClientCloseDrain())
+}
+
 // serveSignalMux serves ln, multiplexing each accepted connection's requests
 // onto up, until the upstream ends, ctx is done, the idle timer fires, or a
 // netmon event arrives on changes (a host wake or an interface switch). A nil
@@ -171,24 +364,27 @@ func newSignalMux(ctx context.Context, ln net.Listener, up signalUpstream, openU
 	}
 	muxCtx, muxCancel := context.WithCancel(ctx)
 	p := &signalMux{
-		ln:                ln,
-		openUp:            openUp,
-		idle:              idle,
-		muxCtx:            muxCtx,
-		muxCancel:         muxCancel,
-		persistent:        opts.persistent,
-		pingThreshold:     opts.pingThreshold,
-		idlePingThreshold: opts.idlePingThreshold,
-		pingTimeout:       opts.pingTimeout,
-		upstreamWait:      opts.upstreamWait,
-		nowFn:             opts.now,
-		onUpstreamEnded:   opts.onUpstreamEnded,
-		onRetireWake:      opts.onRetireWake,
-		upChanged:         make(chan struct{}),
-		conns:             map[*signalClientConn]struct{}{},
-		pending:           map[uint64]*pendingSignal{},
-		internalPings:     map[uint64]chan bool{},
-		done:              make(chan struct{}),
+		ln:                 ln,
+		openUp:             openUp,
+		idle:               idle,
+		muxCtx:             muxCtx,
+		muxCancel:          muxCancel,
+		persistent:         opts.persistent,
+		pingThreshold:      opts.pingThreshold,
+		idlePingThreshold:  opts.idlePingThreshold,
+		pingTimeout:        opts.pingTimeout,
+		upstreamWait:       opts.upstreamWait,
+		clientWriteTimeout: opts.clientWriteTimeout,
+		clientQueueCap:     opts.clientQueueCap,
+		clientCloseDrain:   opts.clientCloseDrain,
+		nowFn:              opts.now,
+		onUpstreamEnded:    opts.onUpstreamEnded,
+		onRetireWake:       opts.onRetireWake,
+		upChanged:          make(chan struct{}),
+		conns:              map[*signalClientConn]struct{}{},
+		pending:            map[uint64]*pendingSignal{},
+		internalPings:      map[uint64]chan bool{},
+		done:               make(chan struct{}),
 	}
 	p.started = p.clockNow()
 	if idle > 0 {
@@ -295,7 +491,7 @@ func (p *signalMux) dropUpstream(target signalUpstream, err error) bool {
 		onUpClose()
 	}
 	for _, pr := range pend {
-		_ = pr.conn.writeResp(proto.SignalResp{ID: pr.id, Error: proto.SignalUnavailable})
+		pr.conn.enqueue(proto.SignalResp{ID: pr.id, Error: proto.SignalUnavailable})
 	}
 	if p.onUpstreamEnded != nil {
 		p.onUpstreamEnded(err)
@@ -524,10 +720,29 @@ func (p *signalMux) stop(err error) error {
 		}
 		_ = p.ln.Close()
 		for _, pr := range pend {
-			_ = pr.conn.writeResp(proto.SignalResp{ID: pr.id, Error: proto.SignalUnavailable})
+			pr.conn.enqueue(proto.SignalResp{ID: pr.id, Error: proto.SignalUnavailable})
 		}
 		for _, c := range conns {
-			_ = c.Close()
+			c.beginDrain()
+		}
+		if len(conns) > 0 {
+			drainTimer := time.NewTimer(p.effectiveClientCloseDrain())
+			timedOut := false
+			for _, c := range conns {
+				if timedOut {
+					c.abort()
+					<-c.writeDone
+					continue
+				}
+				select {
+				case <-c.writeDone:
+				case <-drainTimer.C:
+					timedOut = true
+					c.abort()
+					<-c.writeDone
+				}
+			}
+			drainTimer.Stop()
 		}
 		close(p.done)
 	})
@@ -687,13 +902,13 @@ func (p *signalMux) dispatch(up signalUpstream, resp proto.SignalResp) {
 			p.mu.Unlock()
 			_ = p.ln.Close()
 		}
-		_ = pr.conn.writeResp(resp)
+		pr.conn.enqueue(resp)
 		if !p.persistent {
 			p.stop(ErrSignalDenied)
 		}
 		return
 	}
-	if err := pr.conn.writeResp(resp); err != nil {
+	if !pr.conn.enqueue(resp) {
 		if resp.More {
 			p.mu.Lock()
 			delete(p.pending, upID)
@@ -701,9 +916,8 @@ func (p *signalMux) dispatch(up signalUpstream, resp proto.SignalResp) {
 				p.stopSilenceLocked()
 			}
 			p.mu.Unlock()
-			p.sendCancelUpstream(up, upID)
+			go p.sendCancelUpstream(up, upID)
 		}
-		_ = pr.conn.Close()
 		return
 	}
 	p.touch()
@@ -715,21 +929,21 @@ func (p *signalMux) acceptLoop() {
 		c, err := p.ln.Accept()
 		if err != nil {
 			p.mu.Lock()
-			retiring := p.retiring
+			done := p.retiring || p.stopped
 			p.mu.Unlock()
-			if retiring {
+			if done {
 				return
 			}
 			p.stop(fmt.Errorf("signal: accept: %w", err))
 			return
 		}
-		sc := &signalClientConn{Conn: c}
 		p.mu.Lock()
 		if p.stopped {
 			p.mu.Unlock()
 			_ = c.Close()
 			return
 		}
+		sc := p.newClientConn(c)
 		p.conns[sc] = struct{}{}
 		p.mu.Unlock()
 		go p.serveConn(sc)
@@ -767,7 +981,7 @@ func (p *signalMux) serveConn(c *signalClientConn) {
 		if unanswered && up != nil {
 			p.probeUpstream(up)
 		}
-		_ = c.Close()
+		c.flushAndClose()
 	}()
 	br := bufio.NewReader(c)
 	for {
@@ -782,7 +996,7 @@ func (p *signalMux) serveConn(c *signalClientConn) {
 			}
 			if rreq.Shutdown {
 				payload, _ := json.Marshal(signalRetireResp{Retired: true})
-				_ = c.writeResp(proto.SignalResp{ID: req.ID, OK: true, Payload: payload})
+				c.enqueue(proto.SignalResp{ID: req.ID, OK: true, Payload: payload})
 				p.stop(ErrSignalRetired)
 				return
 			}
@@ -799,12 +1013,14 @@ func (p *signalMux) serveConn(c *signalClientConn) {
 					p.onRetireWake()
 				}
 				payload, _ := json.Marshal(signalRetireResp{Retired: stale, Persistent: true})
-				_ = c.writeResp(proto.SignalResp{ID: req.ID, OK: true, Payload: payload})
+				if !c.enqueue(proto.SignalResp{ID: req.ID, OK: true, Payload: payload}) {
+					return
+				}
 				continue
 			}
 			stale := p.started.IsZero() || rreq.Before.IsZero() || p.started.Before(rreq.Before)
 			payload, _ := json.Marshal(signalRetireResp{Retired: stale})
-			_ = c.writeResp(proto.SignalResp{ID: req.ID, OK: true, Payload: payload})
+			c.enqueue(proto.SignalResp{ID: req.ID, OK: true, Payload: payload})
 			if stale {
 				p.stop(ErrSignalRetired)
 				return
@@ -843,7 +1059,7 @@ func (p *signalMux) serveConn(c *signalClientConn) {
 			local := req.ID
 			up, err := p.ensureUpstream()
 			if err != nil {
-				_ = c.writeResp(proto.SignalResp{ID: local, Error: proto.SignalUnavailable})
+				c.enqueue(proto.SignalResp{ID: local, Error: proto.SignalUnavailable})
 				if !p.persistent {
 					p.stop(fmt.Errorf("signal: open upstream: %w", err))
 				}
@@ -854,18 +1070,18 @@ func (p *signalMux) serveConn(c *signalClientConn) {
 			// SignalOpCancel while the upstream probe is in flight.
 			go func(local uint64, up signalUpstream) {
 				if p.probeUpstreamWait(up) {
-					_ = c.writeResp(proto.SignalResp{ID: local, OK: true})
+					c.enqueue(proto.SignalResp{ID: local, OK: true})
 					p.touch()
 					return
 				}
-				_ = c.writeResp(proto.SignalResp{ID: local, Error: proto.SignalUnavailable})
+				c.enqueue(proto.SignalResp{ID: local, Error: proto.SignalUnavailable})
 			}(local, up)
 			continue
 		}
 		local := req.ID
 		up, err := p.ensureUpstream()
 		if err != nil {
-			_ = c.writeResp(proto.SignalResp{ID: local, Error: proto.SignalUnavailable})
+			c.enqueue(proto.SignalResp{ID: local, Error: proto.SignalUnavailable})
 			if !p.persistent {
 				p.stop(fmt.Errorf("signal: open upstream: %w", err))
 			}
@@ -874,7 +1090,7 @@ func (p *signalMux) serveConn(c *signalClientConn) {
 		p.mu.Lock()
 		if p.stopped || p.up != up {
 			p.mu.Unlock()
-			_ = c.writeResp(proto.SignalResp{ID: local, Error: proto.SignalUnavailable})
+			c.enqueue(proto.SignalResp{ID: local, Error: proto.SignalUnavailable})
 			return
 		}
 		now := p.clockNow()
