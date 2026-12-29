@@ -32,14 +32,6 @@ func ProxyCommand(exe, url string, identities []string) string {
 	return proxyCommandFor(runtime.GOOS, exe, url, identities)
 }
 
-// ProxyCommandAuto renders the ssh ProxyCommand value that runs a Happy
-// Eyeballs race between direct TCP (tcpHost:tcpPort, typically OpenSSH's %h
-// and %p tokens so HostName/Port from ~/.ssh/config are honored) and the :443
-// endpoint (url): `<exe> _ssh443 --tcp-host <host> --tcp-port <port> [-i <id>]… <url>`.
-func ProxyCommandAuto(exe, tcpHost, tcpPort, url string, identities []string) string {
-	return proxyCommandAutoFor(runtime.GOOS, exe, tcpHost, tcpPort, url, identities)
-}
-
 // ProxyCommandWithRelay renders the ssh ProxyCommand value that tunnels an ssh
 // connection directly through the :443 endpoint with an explicit relay target:
 // `<exe> _ssh443 --relay <relay> [-i <id>]… <url>`. Passing --relay lets
@@ -52,10 +44,6 @@ func ProxyCommandWithRelay(exe, relay, url string, identities []string) string {
 
 func proxyCommandFor(goos, exe, url string, identities []string) string {
 	return proxyCommandWithRelayFor(goos, exe, "", "", "", url, identities)
-}
-
-func proxyCommandAutoFor(goos, exe, tcpHost, tcpPort, url string, identities []string) string {
-	return proxyCommandWithRelayFor(goos, exe, tcpHost, tcpPort, "", url, identities)
 }
 
 // AutoProxyCommand renders the ssh ProxyCommand value for CLI auto Happy

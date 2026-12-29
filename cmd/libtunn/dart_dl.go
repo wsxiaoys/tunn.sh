@@ -215,11 +215,6 @@ func dartCObjectLayout() dartCObjectABI {
 	}
 }
 
-// dartCObjectValueSize returns sizeof(tunn_dart_cobject_t.value) for tests.
-func dartCObjectValueSize() int {
-	return int(C.tunn_dart_cobject_value_size())
-}
-
 // dartAPIReady reports whether initDartAPI has succeeded.
 func dartAPIReady() bool {
 	return dartAPIInit.Load()

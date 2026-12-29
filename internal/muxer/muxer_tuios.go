@@ -235,14 +235,6 @@ func tuiosWindowLabelInput(win tuiosWindow, shell, agent, statusTitle string) ta
 	}
 }
 
-// tuiosWindowTitle names one tuios window through the shared label pipeline:
-// explicit custom name first, then cleaned OSC 7501 status title, then cleaned
-// meaningful terminal title, then canonical agent or shell name, and last the
-// window ID.
-func tuiosWindowTitle(win tuiosWindow, shell, agent string) string {
-	return resolveTabTitle(tuiosWindowLabelInput(win, shell, agent, ""))
-}
-
 // tuiosWindowStatus reads one window's agent status. `list-windows` carries
 // only the collapsed state and message, so the cheap path builds from those; a
 // blocked window — the only state whose `kind` matters — forks

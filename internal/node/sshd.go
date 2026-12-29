@@ -450,14 +450,10 @@ func parseRecipientKey(pk ssh.PublicKey) (proto.RecipientKey, bool) {
 	}
 }
 
-// authExitConn checks whether pubKeyWire / fp is currently authorized and, if
-// so, registers conn in s.exitRegistry while still holding s.mu. Re-checking
-// under s.mu eliminates the setKeys revocation TOCTOU window (mirroring
-// trackConn for inner SSH connections).
-func (s *innerServer) authExitConn(pubKeyWire []byte, fp string, conn *quic.Conn, onRevoke func()) bool {
-	return s.authExitConnWithRoute(pubKeyWire, fp, conn, "", onRevoke)
-}
-
+// authExitConnWithRoute checks whether pubKeyWire / fp is currently authorized
+// and, if so, registers conn in s.exitRegistry while still holding s.mu.
+// Re-checking under s.mu eliminates the setKeys revocation TOCTOU window
+// (mirroring trackConn for inner SSH connections).
 func (s *innerServer) authExitConnWithRoute(pubKeyWire []byte, fp string, conn *quic.Conn, route string, onRevoke func()) bool {
 	now := s.nowUTC()
 	s.mu.Lock()
@@ -674,8 +670,8 @@ func (s *innerServer) publishCandidates() {
 	}
 }
 
-// exitHandler returns a listener.ExitHandler wiring exit.Server, authExitConn,
-// and exitRegistry.
+// exitHandler returns a listener.ExitHandler wiring exit.Server,
+// authExitConnWithRoute, and exitRegistry.
 func (s *innerServer) exitHandler(exitSrv *exit.Server) listener.ExitHandler {
 	return listener.ExitHandlerFunc(func(ctx context.Context, conn *quic.Conn, stream0 *quic.Stream, pathKind string, onAuthSuccess func()) {
 		hostPub, _ := s.hostPriv.Public().(ed25519.PublicKey)

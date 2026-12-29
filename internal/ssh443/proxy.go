@@ -11,13 +11,13 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// TransportReportEnv names an optional file path where ProxyAuto records which
+// TransportReportEnv names an optional file path where ProxyAutoWithOptions records which
 // transport won ("443" or "22") before splicing, so a parent process (such as
 // the node daemon) can preserve the working transport across reconnects and
 // report accurate transport status.
 const TransportReportEnv = "TUNN_SSH443_TRANSPORT_FILE"
 
-// dialTCPAuto is the direct TCP dialer used by DialAutoWithIdentities. Exposed
+// dialTCPAuto is the direct TCP dialer used by DialAutoWithOptions. Exposed
 // as a package var so tests can simulate a silently blackholed :22.
 var dialTCPAuto = func(ctx context.Context, addr string) (net.Conn, error) {
 	var d net.Dialer
@@ -111,23 +111,10 @@ func DialWithOptions(ctx context.Context, raw string, opts DialOptions) (net.Con
 	return nil, lastErr
 }
 
-// DialWithIdentities dials the ws:// or wss:// URL and authenticates with
-// identities (each a `-i` private-key path); when none is given it uses the
-// unified caller signer resolver (`ssh -G` IdentityAgent/IdentityFile,
-// ssh-agent, and default keys). The first identity the relay accepts wins and
-// its live net.Conn is returned.
-func DialWithIdentities(ctx context.Context, raw string, identities []string) (net.Conn, error) {
-	return DialWithOptions(ctx, raw, DialOptions{Identities: identities})
-}
-
-// DialAutoWithIdentities runs a Happy Eyeballs staggered race (DialSSH443AutoResult)
-// between direct TCP (tcpAddr) and the :443 WebSocket endpoint (wsURL), returning
-// the winning connection and whether :443 WebSocket won.
-func DialAutoWithIdentities(ctx context.Context, tcpAddr, wsURL string, identities []string) (net.Conn, bool, error) {
-	return DialAutoWithOptions(ctx, tcpAddr, wsURL, DialOptions{Identities: identities})
-}
-
-// DialAutoWithOptions is DialAutoWithIdentities with explicit DialOptions.
+// DialAutoWithOptions runs a Happy Eyeballs staggered race (DialSSH443AutoResult)
+// between direct TCP (tcpAddr) and the :443 WebSocket endpoint (wsURL) with
+// explicit DialOptions, returning the winning connection and whether :443
+// WebSocket won.
 func DialAutoWithOptions(ctx context.Context, tcpAddr, wsURL string, opts DialOptions) (net.Conn, bool, error) {
 	ctx, cancel := withHandshakeTimeout(ctx)
 	defer cancel()
@@ -163,14 +150,9 @@ func ProxyWithOptions(ctx context.Context, raw string, opts DialOptions, stdin i
 	return splice(conn, stdin, stdout)
 }
 
-// ProxyAuto runs a Happy Eyeballs race between direct TCP (tcpAddr) and the
-// :443 WebSocket endpoint (wsURL) via DialAutoWithIdentities, then splices the
-// winning socket between stdin and stdout for use as an SSH ProxyCommand.
-func ProxyAuto(ctx context.Context, tcpAddr, wsURL string, identities []string, stdin io.Reader, stdout io.Writer) error {
-	return ProxyAutoWithOptions(ctx, tcpAddr, wsURL, DialOptions{Identities: identities}, stdin, stdout)
-}
-
-// ProxyAutoWithOptions is ProxyAuto with explicit DialOptions.
+// ProxyAutoWithOptions runs a Happy Eyeballs race between direct TCP (tcpAddr)
+// and the :443 WebSocket endpoint (wsURL) via DialAutoWithOptions, then splices
+// the winning socket between stdin and stdout for use as an SSH ProxyCommand.
 func ProxyAutoWithOptions(ctx context.Context, tcpAddr, wsURL string, opts DialOptions, stdin io.Reader, stdout io.Writer) error {
 	conn, usedWS, err := DialAutoWithOptions(ctx, tcpAddr, wsURL, opts)
 	if err != nil {

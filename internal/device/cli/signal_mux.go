@@ -163,12 +163,6 @@ func serveSignalMux(ctx context.Context, ln net.Listener, up signalUpstream, idl
 	return serveSignalMuxWithOpts(ctx, ln, up, nil, idle, changes, signalMuxOptions{})
 }
 
-// serveSignalMuxLazy serves ln without opening an upstream stream until the
-// first caller request arrives (zero idle streams and zero idle read goroutines).
-func serveSignalMuxLazy(ctx context.Context, ln net.Listener, openUp signalUpstreamOpener, idle time.Duration, changes <-chan netmon.Change) error {
-	return serveSignalMuxWithOpts(ctx, ln, nil, openUp, idle, changes, signalMuxOptions{})
-}
-
 func newSignalMux(ctx context.Context, ln net.Listener, up signalUpstream, openUp signalUpstreamOpener, idle time.Duration, opts signalMuxOptions) *signalMux {
 	if idle == 0 {
 		idle = SignalIdleDefault

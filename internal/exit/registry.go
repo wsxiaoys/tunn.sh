@@ -10,7 +10,7 @@ import (
 // SSH key SHA256 fingerprint so setKeys revocation can immediately terminate
 // all live exit sessions belonging to a revoked key.
 //
-// Lock ordering: callers (such as innerServer.authExitConn) may call Register
+// Lock ordering: callers (such as innerServer.authExitConnWithRoute) may call Register
 // while holding their own lock (e.g. innerServer.mu). Registry never invokes
 // callbacks or closes connections while holding its internal mutex, so lock
 // inversion / deadlock is impossible.

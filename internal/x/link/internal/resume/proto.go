@@ -120,15 +120,6 @@ var (
 	errFrameSize  = errors.New("resume: frame too large")
 )
 
-// writeMagic writes the fixed prefix (magic + version).
-func writeMagic(w io.Writer) error {
-	var b [magicLen]byte
-	copy(b[:8], Magic[:])
-	b[8] = Version
-	_, err := w.Write(b[:])
-	return err
-}
-
 // readMagic consumes and validates the fixed prefix.
 func readMagic(r io.Reader) error {
 	var b [magicLen]byte

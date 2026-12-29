@@ -222,12 +222,6 @@ var lookupNetIP = func(ctx context.Context, network, host string) ([]netip.Addr,
 	return net.DefaultResolver.LookupNetIP(ctx, network, host)
 }
 
-// DiscoverNAT64 performs an RFC 7050 NAT64 prefix lookup by querying
-// ipv4only.arpa for AAAA records. It does not read or write the process cache.
-func DiscoverNAT64(ctx context.Context) (NAT64Prefix, bool) {
-	return discoverNAT64WithLookup(ctx, lookupNetIP)
-}
-
 func discoverNAT64WithLookup(ctx context.Context, lookup func(context.Context, string, string) ([]netip.Addr, error)) (NAT64Prefix, bool) {
 	if ctx == nil {
 		ctx = context.Background()

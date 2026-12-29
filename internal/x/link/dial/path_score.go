@@ -8,7 +8,7 @@ import (
 
 const (
 	// DirectSoftLossRate is the live QUIC packet-loss ratio (3%) at or above
-	// which effectiveCost adds a proportional soft-loss penalty and upgradeLoop
+	// which pathscore.EffectiveCost adds a proportional soft-loss penalty and upgradeLoop
 	// probes peer-relay/amp alternatives from a direct-wan path.
 	DirectSoftLossRate = pathscore.SoftLossRate
 
@@ -41,10 +41,6 @@ type (
 	pathSnapshot = pathscore.Snapshot
 	switchOpts   = pathscore.SwitchOpts
 )
-
-func effectiveCost(p pathSnapshot) time.Duration {
-	return pathscore.EffectiveCost(p)
-}
 
 func shouldSwitch(cur, cand pathSnapshot, opts switchOpts) bool {
 	return pathscore.ShouldSwitch(cur, cand, opts)

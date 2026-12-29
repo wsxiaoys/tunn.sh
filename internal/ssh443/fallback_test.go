@@ -66,24 +66,24 @@ func TestSSH443ModePrefs(t *testing.T) {
 
 func TestProxyCommandAutoForOS(t *testing.T) {
 	t.Parallel()
-	unixGot := proxyCommandAutoFor("linux", "/opt/my dir/tunn", "%h", "%p", "wss://tunn.sh:443", []string{"/home/u/my key/id_ed25519"})
+	unixGot := proxyCommandWithRelayFor("linux", "/opt/my dir/tunn", "%h", "%p", "", "wss://tunn.sh:443", []string{"/home/u/my key/id_ed25519"})
 	unixWant := `'/opt/my dir/tunn' _ssh443 --tcp-host %h --tcp-port %p -i '/home/u/my key/id_ed25519' wss://tunn.sh:443`
 	if unixGot != unixWant {
-		t.Errorf("linux proxyCommandAutoFor =\n%s\nwant\n%s", unixGot, unixWant)
+		t.Errorf("linux proxyCommandWithRelayFor =\n%s\nwant\n%s", unixGot, unixWant)
 	}
 
-	winGot := proxyCommandAutoFor("windows", `C:\Users\dev user\.cache\tunn.sh\tunn.exe`, "%h", "%p", "wss://tunn.sh:443", []string{`C:\Users\dev user\.ssh\id_ed25519`})
+	winGot := proxyCommandWithRelayFor("windows", `C:\Users\dev user\.cache\tunn.sh\tunn.exe`, "%h", "%p", "", "wss://tunn.sh:443", []string{`C:\Users\dev user\.ssh\id_ed25519`})
 	winWant := `"C:/Users/dev user/.cache/tunn.sh/tunn.exe" _ssh443 --tcp-host "%h" --tcp-port "%p" -i "C:/Users/dev user/.ssh/id_ed25519" wss://tunn.sh:443`
 	if winGot != winWant {
-		t.Errorf("windows proxyCommandAutoFor =\n%s\nwant\n%s", winGot, winWant)
+		t.Errorf("windows proxyCommandWithRelayFor =\n%s\nwant\n%s", winGot, winWant)
 	}
 }
 
-// TestDialAutoWithIdentitiesBlackhole22Reaches443Promptly verifies that when
-// :22 silently blackholes (blocks until ctx.Done), DialAutoWithIdentities
+// TestDialAutoWithOptionsBlackhole22Reaches443Promptly verifies that when
+// :22 silently blackholes (blocks until ctx.Done), DialAutoWithOptions
 // races :443 after the 250ms head start, connects within ~500ms, cancels :22,
 // and reports usedWS=true.
-func TestDialAutoWithIdentitiesBlackhole22Reaches443Promptly(t *testing.T) {
+func TestDialAutoWithOptionsBlackhole22Reaches443Promptly(t *testing.T) {
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -126,10 +126,10 @@ func TestDialAutoWithIdentitiesBlackhole22Reaches443Promptly(t *testing.T) {
 	t.Cleanup(func() { dialTCPAuto = origDialTCP })
 
 	start := time.Now()
-	conn, usedWS, err := DialAutoWithIdentities(context.Background(), "203.0.113.1:22", wsURL, []string{keyPath})
+	conn, usedWS, err := DialAutoWithOptions(context.Background(), "203.0.113.1:22", wsURL, DialOptions{Identities: []string{keyPath}})
 	elapsed := time.Since(start)
 	if err != nil {
-		t.Fatalf("DialAutoWithIdentities: %v", err)
+		t.Fatalf("DialAutoWithOptions: %v", err)
 	}
 	defer conn.Close()
 	if !usedWS {
@@ -152,9 +152,9 @@ func TestDialAutoWithIdentitiesBlackhole22Reaches443Promptly(t *testing.T) {
 	}
 }
 
-// TestDialAutoWithIdentitiesPrefers22WhenPrompt verifies that when direct TCP
+// TestDialAutoWithOptionsPrefers22WhenPrompt verifies that when direct TCP
 // :22 connects promptly, :22 wins and :443 WebSocket is never dialed.
-func TestDialAutoWithIdentitiesPrefers22WhenPrompt(t *testing.T) {
+func TestDialAutoWithOptionsPrefers22WhenPrompt(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -177,9 +177,9 @@ func TestDialAutoWithIdentitiesPrefers22WhenPrompt(t *testing.T) {
 	defer srv.Close()
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
 
-	conn, usedWS, err := DialAutoWithIdentities(context.Background(), ln.Addr().String(), wsURL, nil)
+	conn, usedWS, err := DialAutoWithOptions(context.Background(), ln.Addr().String(), wsURL, DialOptions{})
 	if err != nil {
-		t.Fatalf("DialAutoWithIdentities: %v", err)
+		t.Fatalf("DialAutoWithOptions: %v", err)
 	}
 	defer conn.Close()
 	if usedWS {
@@ -195,10 +195,10 @@ func TestDialAutoWithIdentitiesPrefers22WhenPrompt(t *testing.T) {
 	}
 }
 
-// TestProxyAutoReportsTransportAndSplices verifies that ProxyAuto records "443"
-// in TransportReportEnv when :443 wins over a blackholed :22 and splices the
-// SSH byte stream through stdin/stdout.
-func TestProxyAutoReportsTransportAndSplices(t *testing.T) {
+// TestProxyAutoWithOptionsReportsTransportAndSplices verifies that
+// ProxyAutoWithOptions records "443" in TransportReportEnv when :443 wins over
+// a blackholed :22 and splices the SSH byte stream through stdin/stdout.
+func TestProxyAutoWithOptionsReportsTransportAndSplices(t *testing.T) {
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -242,11 +242,11 @@ func TestProxyAutoReportsTransportAndSplices(t *testing.T) {
 	defer pw.Close()
 	var stdout bytes.Buffer
 	start := time.Now()
-	if err := ProxyAuto(context.Background(), "203.0.113.1:22", wsURL, []string{keyPath}, pr, &stdout); err != nil {
-		t.Fatalf("ProxyAuto: %v", err)
+	if err := ProxyAutoWithOptions(context.Background(), "203.0.113.1:22", wsURL, DialOptions{Identities: []string{keyPath}}, pr, &stdout); err != nil {
+		t.Fatalf("ProxyAutoWithOptions: %v", err)
 	}
 	if elapsed := time.Since(start); elapsed >= 800*time.Millisecond {
-		t.Fatalf("ProxyAuto blackhole fallback took %v, want <800ms", elapsed)
+		t.Fatalf("ProxyAutoWithOptions blackhole fallback took %v, want <800ms", elapsed)
 	}
 	if got := stdout.String(); got != "SSH-2.0-spliced\r\n" {
 		t.Fatalf("stdout = %q, want SSH-2.0-spliced", got)

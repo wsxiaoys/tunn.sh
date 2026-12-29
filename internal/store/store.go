@@ -176,15 +176,6 @@ func (r Room) HasKey(key string) bool {
 	return isNode
 }
 
-// DeviceKeys returns the keys of the room's devices.
-func (r Room) DeviceKeys() []string {
-	var out []string
-	for _, d := range r.Devices {
-		out = append(out, d.Key)
-	}
-	return out
-}
-
 func (r Room) clone() Room {
 	c := r
 	c.Devices = slices.Clone(r.Devices)

@@ -55,14 +55,6 @@ func InstallSSHConfig(cfg Config) (string, error) {
 	return InstallSSHConfigSplit(cfg, relayID, targetID)
 }
 
-// InstallSSHConfigWithIdentity writes ~/.ssh/config.d/tunn.conf with the same
-// explicit identity operand for both `Host <relay>` and `Host *.tunn` (""
-// writes routing directives only) and ensures ~/.ssh/config includes it.
-func InstallSSHConfigWithIdentity(cfg Config, identity string) (string, error) {
-	id := sshconfig.HostIdentity{File: identity}
-	return InstallSSHConfigSplit(cfg, id, id)
-}
-
 // InstallSSHConfigSplit writes ~/.ssh/config.d/tunn.conf with independent
 // HostIdentity settings for `Host <relay>` and `Host *.tunn`, and ensures
 // ~/.ssh/config includes it without rewriting ~/.ssh/config if already included.
@@ -150,15 +142,10 @@ func identityFile(sshCmd []string, host, port string) string {
 	return sshresolve.ResolveIdentityRaw(sshCmd, host, port)
 }
 
-// writeManagedBlock installs the managed config at ~/.ssh/config.d/tunn.conf
+// writeManagedBlockSplit installs the managed config at ~/.ssh/config.d/tunn.conf
 // and ensures path (~/.ssh/config) includes it, creating files if needed, and
 // reports whether anything changed. The first change to path backs the
 // original up to path+".tunn.bak".
-func writeManagedBlock(path, jump, port, identity string) (bool, error) {
-	id := sshconfig.HostIdentity{File: identity}
-	return writeManagedBlockSplit(path, jump, port, id, id)
-}
-
 func writeManagedBlockSplit(path, jump, port string, relayID, targetID sshconfig.HostIdentity) (bool, error) {
 	old, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -176,10 +163,4 @@ func writeManagedBlockSplit(path, jump, port string, relayID, targetID sshconfig
 		}
 	}
 	return sshconfig.InstallSplit(path, jump, port, relayID, targetID, true, "")
-}
-
-// managedBlock renders the node's managed block: the outer hop pins the
-// identity, the `*.tunn` host gives the caller the short form.
-func managedBlock(jump, port, identity string) string {
-	return sshconfig.DialBlock(jump, port, identity)
 }

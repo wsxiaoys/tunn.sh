@@ -184,14 +184,10 @@ func signalRoundTrip(ctx context.Context, sock string, req proto.SignalReq) (pro
 	return last, nil
 }
 
-// signalRoundTripStream dials the proxy socket, writes req, and reads
+// roundTripStream dials the proxy socket, writes req, and reads
 // SignalResp frames until a terminal frame (More == false) arrives, onResp
 // returns false, or the connection fails / ctx is canceled. It returns whether
 // at least one frame was delivered to onResp.
-func signalRoundTripStream(ctx context.Context, sock string, req proto.SignalReq, onResp func(proto.SignalResp) bool) (bool, error) {
-	return (signalClient{}).roundTripStream(ctx, sock, req, onResp)
-}
-
 func (c signalClient) roundTripStream(ctx context.Context, sock string, req proto.SignalReq, onResp func(proto.SignalResp) bool) (bool, error) {
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unix", sock)

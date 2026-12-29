@@ -149,18 +149,6 @@ func hcTerminalLabelInput(t *hcTerminal, statusTitle, statusApp string) tabLabel
 	}
 }
 
-// hcTerminalTitle chooses a human-readable tab title for an hc terminal via
-// the shared label pipeline: explicit user name, cleaned OSC 7501 status title,
-// cleaned meaningful OSC title, canonical agent or foreground/argv[0] process
-// name, and finally the terminal address.
-func hcTerminalTitle(t *hcTerminal) string {
-	if t == nil {
-		return ""
-	}
-	_, statusTitle, statusApp := hcTerminalStatusDetails(t)
-	return resolveTabTitle(hcTerminalLabelInput(t, statusTitle, statusApp))
-}
-
 // hcTerminalCwd prefers the live foreground process cwd over the initial cwd.
 func hcTerminalCwd(t *hcTerminal) string {
 	if t == nil {
@@ -207,14 +195,6 @@ func hcTerminalStatusDetails(t *hcTerminal) (*AgentStatus, string, string) {
 		acc.status.Since = time.UnixMilli(int64(*t.StatusMs)).UTC().Format(time.RFC3339)
 	}
 	return acc.status, acc.title, acc.app
-}
-
-// hcTerminalAgentStatus folds both the root OSC 7501 status and all keyed
-// records via higherStatus, preserving full state, kind, msg, progress, and
-// native StatusMs timestamp.
-func hcTerminalAgentStatus(t *hcTerminal) *AgentStatus {
-	best, _, _ := hcTerminalStatusDetails(t)
-	return best
 }
 
 type hcNotification struct {
