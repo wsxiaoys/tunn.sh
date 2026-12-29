@@ -188,24 +188,32 @@ func (c *Client) sessionMonitorLoop(
 			activeProbeCancel = nil
 		}
 	}
-	newProbeContext := func() context.Context {
+	defer cancelActiveProbe()
+
+	startProbeBatch := func(emergency bool, snap pathscore.Snapshot, opts pathscore.SwitchOpts) context.Context {
 		cancelActiveProbe()
 		pctx, cancel := context.WithCancel(ctx)
 		activeProbeCancel = cancel
+		probeSeq++
+		probePending = 0
+		probeEmergency = emergency
+		probeTryRelayAfter = false
+		probeSnap = snap
+		probeOpts = opts
 		return pctx
 	}
-	defer cancelActiveProbe()
 
-	launchProbe := func(
-		seq uint64,
-		pctx context.Context,
-		probeFn DialFunc,
-		wantPeerRelay bool,
-		emergency bool,
-		exclude []string,
-		curSnap pathscore.Snapshot,
-		opts pathscore.SwitchOpts,
-	) {
+	degradedSnap := func() pathscore.Snapshot {
+		return pathscore.Snapshot{
+			Kind:     string(curStatus),
+			RTT:      curRTT,
+			LossRate: curLoss,
+			LossDeg:  pathscore.IsLossDegraded(curLoss, curRTT),
+		}
+	}
+
+	launchProbe := func(pctx context.Context, probeFn DialFunc, wantPeerRelay bool, exclude []string) {
+		seq, emergency, curSnap, opts := probeSeq, probeEmergency, probeSnap, probeOpts
 		probePending++
 		c.monitorWG.Add(1)
 		go func() {
@@ -316,10 +324,8 @@ func (c *Client) sessionMonitorLoop(
 		if !out.emergency && probeTryRelayAfter {
 			probeTryRelayAfter = false
 			if c.peerRelayDialFn != nil && curRelayName != "" {
-				probeSeq++
-				pctx := newProbeContext()
-				exclude := c.excludedRelaysFor(node.Name, curRelayName)
-				launchProbe(probeSeq, pctx, c.peerRelayDialFn, true, false, exclude, probeSnap, probeOpts)
+				pctx := startProbeBatch(false, probeSnap, probeOpts)
+				launchProbe(pctx, c.peerRelayDialFn, true, c.excludedRelaysFor(node.Name, curRelayName))
 				return false
 			}
 		}
@@ -347,44 +353,33 @@ func (c *Client) sessionMonitorLoop(
 			nextWake = nextProbeAt
 		}
 
+		var (
+			timer   *time.Timer
+			timerCh <-chan time.Time
+		)
 		if nextWake.IsZero() {
 			if closedCh == nil && probePending == 0 {
 				return
 			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-closedCh:
-				handleClosed()
-				return
-			case out := <-probeCh:
-				if handleProbeOutcome(out) {
-					return
-				}
-				continue
-			}
+		} else {
+			timer = time.NewTimer(max(0, nextWake.Sub(now)))
+			timerCh = timer.C
 		}
-
-		wait := nextWake.Sub(now)
-		if wait < 0 {
-			wait = 0
-		}
-		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
+			stopTimer(timer)
 			return
 		case <-closedCh:
-			timer.Stop()
+			stopTimer(timer)
 			handleClosed()
 			return
 		case out := <-probeCh:
-			timer.Stop()
+			stopTimer(timer)
 			if handleProbeOutcome(out) {
 				return
 			}
 			continue
-		case <-timer.C:
+		case <-timerCh:
 		}
 		if ctx.Err() != nil {
 			return
@@ -421,20 +416,8 @@ func (c *Client) sessionMonitorLoop(
 					(nextDegradeProbeAt.IsZero() || !now.Before(nextDegradeProbeAt)) {
 					c.logf("exit: direct-wan degraded node=%s rtt=%s loss=%.0f%%",
 						node.Name, curRTT.Round(time.Millisecond), curLoss*100)
-					degradedCur := pathscore.Snapshot{
-						Kind:     string(StatusDirectWAN),
-						RTT:      curRTT,
-						LossRate: curLoss,
-						LossDeg:  pathscore.IsLossDegraded(curLoss, curRTT),
-					}
-					opts := makeSwitchOpts(now, true)
-					probeSeq++
-					probePending = 0
-					probeEmergency = true
-					probeTryRelayAfter = false
-					pctx := newProbeContext()
-					exclude := c.excludedRelaysFor(node.Name, "")
-					launchProbe(probeSeq, pctx, c.peerRelayDialFn, true, true, exclude, degradedCur, opts)
+					pctx := startProbeBatch(true, degradedSnap(), makeSwitchOpts(now, true))
+					launchProbe(pctx, c.peerRelayDialFn, true, c.excludedRelaysFor(node.Name, ""))
 					continue
 				}
 			}
@@ -466,13 +449,6 @@ func (c *Client) sessionMonitorLoop(
 				c.logf("exit: peer-relay degraded node=%s relay=%s rtt=%s loss=%.0f%%",
 					node.Name, curRelayName, curRTT.Round(time.Millisecond), curLoss*100)
 
-				degradedCur := pathscore.Snapshot{
-					Kind:     string(StatusPeerRelay),
-					RTT:      curRTT,
-					LossRate: curLoss,
-					LossDeg:  pathscore.IsLossDegraded(curLoss, curRTT),
-				}
-				opts := makeSwitchOpts(now, true)
 				if c.directDialFn == nil && c.peerRelayDialFn == nil {
 					cancelActiveProbe()
 					c.evictActiveSession(myGen, curMS, errPeerRelayDegraded)
@@ -480,17 +456,12 @@ func (c *Client) sessionMonitorLoop(
 				}
 				// Supersede any slow normal probe and race direct + alternate AMP
 				// in parallel so a blocked direct path cannot stall AMP failover.
-				probeSeq++
-				probePending = 0
-				probeEmergency = true
-				probeTryRelayAfter = false
-				pctx := newProbeContext()
+				pctx := startProbeBatch(true, degradedSnap(), makeSwitchOpts(now, true))
 				if c.directDialFn != nil {
-					launchProbe(probeSeq, pctx, c.directDialFn, false, true, nil, degradedCur, opts)
+					launchProbe(pctx, c.directDialFn, false, nil)
 				}
 				if c.peerRelayDialFn != nil {
-					exclude := c.excludedRelaysFor(node.Name, curRelayName)
-					launchProbe(probeSeq, pctx, c.peerRelayDialFn, true, true, exclude, degradedCur, opts)
+					launchProbe(pctx, c.peerRelayDialFn, true, c.excludedRelaysFor(node.Name, curRelayName))
 				}
 				continue
 			}
@@ -525,28 +496,19 @@ func (c *Client) sessionMonitorLoop(
 			}
 		}
 
-		opts := makeSwitchOpts(now, emergency)
-		probeSeq++
-		probePending = 0
-		probeEmergency = false
-		probeTryRelayAfter = false
-		probeSnap = curSnap
-		probeOpts = opts
-		pctx := newProbeContext()
+		pctx := startProbeBatch(false, curSnap, makeSwitchOpts(now, emergency))
 
 		switch curStatus {
 		case StatusDirectWAN:
 			if c.peerRelayDialFn != nil {
-				exclude := c.excludedRelaysFor(node.Name, "")
-				launchProbe(probeSeq, pctx, c.peerRelayDialFn, true, false, exclude, curSnap, opts)
+				launchProbe(pctx, c.peerRelayDialFn, true, c.excludedRelaysFor(node.Name, ""))
 			}
 		case StatusPeerRelay:
 			if c.directDialFn != nil {
 				probeTryRelayAfter = c.peerRelayDialFn != nil && curRelayName != ""
-				launchProbe(probeSeq, pctx, c.directDialFn, false, false, nil, curSnap, opts)
+				launchProbe(pctx, c.directDialFn, false, nil)
 			} else if c.peerRelayDialFn != nil && curRelayName != "" {
-				exclude := c.excludedRelaysFor(node.Name, curRelayName)
-				launchProbe(probeSeq, pctx, c.peerRelayDialFn, true, false, exclude, curSnap, opts)
+				launchProbe(pctx, c.peerRelayDialFn, true, c.excludedRelaysFor(node.Name, curRelayName))
 			}
 		}
 		if probePending == 0 {
@@ -554,6 +516,12 @@ func (c *Client) sessionMonitorLoop(
 			probeAttempt++
 			nextProbeAt = c.now().Add(c.probeBackoffFor(probeAttempt - 1))
 		}
+	}
+}
+
+func stopTimer(t *time.Timer) {
+	if t != nil {
+		t.Stop()
 	}
 }
 
@@ -606,7 +574,6 @@ func (c *Client) swapSessionWithClose(
 	remoteIP := c.remoteIP
 	relayName := c.relayName
 	if oldMS != nil {
-		oldMS.retiring = true
 		if oldMS.active == 0 || forceCloseOld {
 			closeOld = oldMS.sess
 		} else {
