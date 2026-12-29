@@ -75,7 +75,7 @@ Host *.tunn
 		t.Fatal(err)
 	}
 	wrapper := "#!/bin/sh\nexec " + realSSH + " -F '" + cfgPath + "' \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(home, "bin", "ssh"), []byte(wrapper), 0o755); err != nil {
+	if err := writeExecFile(filepath.Join(home, "bin", "ssh"), []byte(wrapper)); err != nil {
 		t.Fatal(err)
 	}
 

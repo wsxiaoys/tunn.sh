@@ -68,7 +68,7 @@ func writeSignalShimSSH(t *testing.T, home string, spec signalShimSpec, pidFile 
 		"done\n" +
 		pidLine +
 		"exec " + shQuote(realSSH) + " -F " + shQuote(cfgPath) + " \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(home, "bin", "ssh"), []byte(shim), 0o755); err != nil {
+	if err := writeExecFile(filepath.Join(home, "bin", "ssh"), []byte(shim)); err != nil {
 		t.Fatal(err)
 	}
 }
