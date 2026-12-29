@@ -221,14 +221,6 @@ void main() {
         expect(doc.cropRect, customCrop);
         expect(doc.quarterTurns, 1);
 
-        // resetCropAndRotation preserves strokes.
-        doc.resetCropAndRotation();
-        expect(doc.cropRect, ImageMarkupCropRect.full);
-        expect(doc.quarterTurns, 0);
-        expect(doc.hasCropOrRotation, isFalse);
-        expect(doc.strokes, hasLength(1));
-        expect(doc.canReset, isTrue);
-
         // Global reset clears strokes, redo stack, crop, and rotation.
         doc.setCropAndRotation(cropRect: customCrop, quarterTurns: 3);
         doc.undo();

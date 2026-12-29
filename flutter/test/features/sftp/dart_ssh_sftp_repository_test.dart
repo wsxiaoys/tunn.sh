@@ -140,7 +140,6 @@ void main() {
       expect(beta.path, '/home/dev/Beta');
       expect(beta.kind, SftpEntryKind.directory);
       expect(beta.permissions, 0x1ED);
-      expect(beta.permissionString, 'rwxr-xr-x');
       expect(
         beta.modifiedAt,
         DateTime.fromMillisecondsSinceEpoch(1700000100 * 1000),
@@ -164,7 +163,6 @@ void main() {
       expect(zeta.kind, SftpEntryKind.file);
       expect(zeta.size, 120);
       expect(zeta.permissions, 0x1A4);
-      expect(zeta.permissionString, 'rw-r--r--');
     });
 
     test('joins root directory paths without double leading slash', () async {

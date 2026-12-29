@@ -293,11 +293,6 @@ class ImageMarkupDocument {
     _quarterTurns = quarterTurns % 4;
   }
 
-  void resetCropAndRotation() {
-    _cropRect = ImageMarkupCropRect.full;
-    _quarterTurns = 0;
-  }
-
   double strokeWidthRatioFor(ImageMarkupTool tool) {
     return tool == ImageMarkupTool.mosaic
         ? _mosaicWidthRatio

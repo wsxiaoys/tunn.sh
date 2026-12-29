@@ -176,10 +176,6 @@ class ThemeController extends ChangeNotifier {
     await _save();
   }
 
-  Future<void> resetTerminalKeyboardRows() {
-    return setTerminalKeyboardRows(defaultTerminalKeyboardRows);
-  }
-
   Future<void> setTerminalMouseInput(bool enabled) async {
     if (_disposed || _terminalMouseInput == enabled) {
       return;

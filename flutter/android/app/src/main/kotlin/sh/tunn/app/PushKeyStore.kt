@@ -402,12 +402,6 @@ class PushKeyStore internal constructor(
         }
     }
 
-    fun clearInbox(): Boolean {
-        synchronized(lock) {
-            return inboxQueue.clearLocked()
-        }
-    }
-
     fun enqueueDismissed(
         record: DismissedPushAlert,
         maxItems: Int = DEFAULT_MAX_ITEMS,
@@ -464,12 +458,6 @@ class PushKeyStore internal constructor(
     fun drainAllDismissed(): List<DismissedPushAlert> {
         synchronized(lock) {
             return dismissedQueue.drainAllLocked()
-        }
-    }
-
-    fun clearDismissed(): Boolean {
-        synchronized(lock) {
-            return dismissedQueue.clearLocked()
         }
     }
 
@@ -602,12 +590,6 @@ class PushKeyStore internal constructor(
                 // and delete the corrupted entry rather than leaving garbage behind.
             }
             return store.remove(listOf(prefKey))
-        }
-
-        fun clearLocked(): Boolean {
-            val keys = store.allKeys().filter { it.startsWith(prefix) }
-            if (keys.isEmpty()) return true
-            return store.remove(keys)
         }
 
         private fun pruneExcessLocked(maxItems: Int) {

@@ -115,7 +115,7 @@ struct HardwareKeyStoreTests {
     }
   }
 
-  @Test func derSignatureCanonicalizationAndRawRSRoundTrip() throws {
+  @Test func derSignatureCanonicalizationAndRoundTrip() throws {
     let key = P256.Signing.PrivateKey()
     let message = Data("macos-hwkey-sign-test".utf8)
     for _ in 0..<8 {
@@ -123,12 +123,7 @@ struct HardwareKeyStoreTests {
       let canonical = try HardwareKeyStore.canonicalizeECDSAP256SignatureDER(sig.derRepresentation)
       #expect(canonical == sig.derRepresentation)
 
-      let rawRS = try HardwareKeyStore.derSignatureToRawRS(canonical)
-      #expect(rawRS == sig.rawRepresentation)
-
-      let back = try HardwareKeyStore.rawRSToDERSignature(rawRS)
-      #expect(back == canonical)
-      let verified = try P256.Signing.ECDSASignature(derRepresentation: back)
+      let verified = try P256.Signing.ECDSASignature(derRepresentation: canonical)
       #expect(key.publicKey.isValidSignature(verified, for: message))
     }
 
