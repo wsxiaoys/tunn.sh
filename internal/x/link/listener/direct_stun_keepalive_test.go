@@ -82,17 +82,13 @@ func (s *controllableSTUN) setDrop(drop bool) {
 	s.mu.Unlock()
 }
 
-func TestStunKeepaliveSteadyStateLightweight(t *testing.T) {
-	t.Parallel()
-	mapped := netip.MustParseAddrPort("198.51.100.10:41000")
-	primary := startControllableSTUN(t, mapped)
-	secondary := startControllableSTUN(t, mapped)
-
+func newStunTestListener(t *testing.T, primary string, secondaries ...string) (*Listener, context.Context) {
+	t.Helper()
 	dl, err := New(Config{
 		HostKey: hostKey(t),
 		Stun: StunConfig{
-			Primary:     primary.addr,
-			Secondaries: []string{secondary.addr},
+			Primary:     primary,
+			Secondaries: secondaries,
 		},
 		DisableMDNS: true,
 		Log:         io.Discard,
@@ -100,11 +96,42 @@ func TestStunKeepaliveSteadyStateLightweight(t *testing.T) {
 	if err != nil || dl == nil {
 		t.Fatalf("New returned (%v, %v)", dl, err)
 	}
-	defer dl.Close()
-
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go dl.readNonQUIC(ctx)
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		dl.readNonQUIC(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = dl.Close()
+		<-readDone
+	})
+	return dl, ctx
+}
+
+func startKeepaliveLoop(t *testing.T, ctx context.Context, dl *Listener) func() {
+	t.Helper()
+	lctx, lcancel := context.WithCancel(ctx)
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		dl.keepaliveLoop(lctx)
+	}()
+	stop := sync.OnceFunc(func() {
+		lcancel()
+		<-loopDone
+	})
+	t.Cleanup(stop)
+	return stop
+}
+
+func TestStunKeepaliveSteadyStateLightweight(t *testing.T) {
+	t.Parallel()
+	mapped := netip.MustParseAddrPort("198.51.100.10:41000")
+	primary := startControllableSTUN(t, mapped)
+	secondary := startControllableSTUN(t, mapped)
+	dl, ctx := newStunTestListener(t, primary.addr, secondary.addr)
 
 	// Drive the gather synchronously instead of through keepaliveLoop's
 	// ticker: use an exchange that only has to answer a few loopback packets,
@@ -140,24 +167,7 @@ func TestStunKeepaliveMappingChangeTriggersFullRefresh(t *testing.T) {
 	mapped2 := netip.MustParseAddrPort("198.51.100.11:41002")
 	primary := startControllableSTUN(t, mapped1)
 	secondary := startControllableSTUN(t, mapped1)
-
-	dl, err := New(Config{
-		HostKey: hostKey(t),
-		Stun: StunConfig{
-			Primary:     primary.addr,
-			Secondaries: []string{secondary.addr},
-		},
-		DisableMDNS: true,
-		Log:         io.Discard,
-	})
-	if err != nil || dl == nil {
-		t.Fatalf("New returned (%v, %v)", dl, err)
-	}
-	defer dl.Close()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go dl.readNonQUIC(ctx)
+	dl, ctx := newStunTestListener(t, primary.addr, secondary.addr)
 
 	dl.refreshStun(ctx, true)
 	if got := dl.stun.refreshCount.Load(); got != 1 {
@@ -190,24 +200,7 @@ func TestStunKeepaliveConsecutiveFailuresTriggersFullRefresh(t *testing.T) {
 	mapped := netip.MustParseAddrPort("198.51.100.12:41003")
 	primary := startControllableSTUN(t, mapped)
 	secondary := startControllableSTUN(t, mapped)
-
-	dl, err := New(Config{
-		HostKey: hostKey(t),
-		Stun: StunConfig{
-			Primary:     primary.addr,
-			Secondaries: []string{secondary.addr},
-		},
-		DisableMDNS: true,
-		Log:         io.Discard,
-	})
-	if err != nil || dl == nil {
-		t.Fatalf("New returned (%v, %v)", dl, err)
-	}
-	defer dl.Close()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go dl.readNonQUIC(ctx)
+	dl, ctx := newStunTestListener(t, primary.addr, secondary.addr)
 
 	dl.refreshStun(ctx, true)
 	if got := dl.stun.refreshCount.Load(); got != 1 {
@@ -247,35 +240,14 @@ func TestStunKeepaliveNetmonChangeTriggersFullRefresh(t *testing.T) {
 	mapped := netip.MustParseAddrPort("198.51.100.13:41004")
 	primary := startControllableSTUN(t, mapped)
 	secondary := startControllableSTUN(t, mapped)
-
-	dl, err := New(Config{
-		HostKey: hostKey(t),
-		Stun: StunConfig{
-			Primary:     primary.addr,
-			Secondaries: []string{secondary.addr},
-		},
-		DisableMDNS: true,
-		Log:         io.Discard,
-	})
-	if err != nil || dl == nil {
-		t.Fatalf("New returned (%v, %v)", dl, err)
-	}
-	defer dl.Close()
+	dl, ctx := newStunTestListener(t, primary.addr, secondary.addr)
 
 	dl.stun.keepaliveInterval = time.Hour // prevent timer ticks from interfering
 	changes := make(chan link.NetChange, 1)
 	dl.stun.subscribeNetmon = func(context.Context) (<-chan link.NetChange, func()) {
 		return changes, func() {}
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go dl.readNonQUIC(ctx)
-	loopDone := make(chan struct{})
-	go func() {
-		defer close(loopDone)
-		dl.keepaliveLoop(ctx)
-	}()
+	stop := startKeepaliveLoop(t, ctx, dl)
 
 	// Wait for initial refreshStun.
 	eventually(t, 2*time.Second, "initial refreshStun", func() bool {
@@ -288,8 +260,7 @@ func TestStunKeepaliveNetmonChangeTriggersFullRefresh(t *testing.T) {
 	eventually(t, 2*time.Second, "netmon full refreshStun", func() bool {
 		return dl.stun.refreshCount.Load() >= 2
 	})
-	cancel()
-	<-loopDone
+	stop()
 
 	if got := dl.stun.refreshCount.Load(); got != 2 {
 		t.Fatalf("stunRefreshCount after netmon change = %d, want 2", got)
@@ -305,24 +276,7 @@ func TestNetworkChangedPublishesImmediatelyAndRefreshesStunAsync(t *testing.T) {
 	mapped2 := netip.MustParseAddrPort("198.51.100.21:42002")
 	primary := startControllableSTUN(t, mapped1)
 	secondary := startControllableSTUN(t, mapped1)
-
-	dl, err := New(Config{
-		HostKey: hostKey(t),
-		Stun: StunConfig{
-			Primary:     primary.addr,
-			Secondaries: []string{secondary.addr},
-		},
-		DisableMDNS: true,
-		Log:         io.Discard,
-	})
-	if err != nil || dl == nil {
-		t.Fatalf("New returned (%v, %v)", dl, err)
-	}
-	defer dl.Close()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go dl.readNonQUIC(ctx)
+	dl, ctx := newStunTestListener(t, primary.addr, secondary.addr)
 
 	published := make(chan publishedSnap, 16)
 	dl.onUpdate = func() {
@@ -403,20 +357,7 @@ func TestNetworkChangedRapidEventsCancelPriorStunRefresh(t *testing.T) {
 	mappedNew := netip.MustParseAddrPort("198.51.100.31:43002")
 	primary := startControllableSTUN(t, mappedOld)
 	secondary := startControllableSTUN(t, mappedOld)
-
-	dl, err := New(Config{
-		HostKey: hostKey(t),
-		Stun: StunConfig{
-			Primary:     primary.addr,
-			Secondaries: []string{secondary.addr},
-		},
-		DisableMDNS: true,
-		Log:         io.Discard,
-	})
-	if err != nil || dl == nil {
-		t.Fatalf("New returned (%v, %v)", dl, err)
-	}
-	defer dl.Close()
+	dl, ctx := newStunTestListener(t, primary.addr, secondary.addr)
 
 	dl.stun.keepaliveInterval = time.Hour
 	changes := make(chan link.NetChange, 16)
@@ -443,15 +384,7 @@ func TestNetworkChangedRapidEventsCancelPriorStunRefresh(t *testing.T) {
 			}
 		}
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go dl.readNonQUIC(ctx)
-	loopDone := make(chan struct{})
-	go func() {
-		defer close(loopDone)
-		dl.keepaliveLoop(ctx)
-	}()
+	stop := startKeepaliveLoop(t, ctx, dl)
 
 	// Wait for initial gather.
 	eventually(t, 2*time.Second, "initial gather", func() bool {
@@ -480,8 +413,7 @@ func TestNetworkChangedRapidEventsCancelPriorStunRefresh(t *testing.T) {
 		t.Fatal("timed out waiting for final mappedNew srflx publish")
 	}
 
-	cancel()
-	<-loopDone
+	stop()
 
 	mu.Lock()
 	final := lastSnap
@@ -500,24 +432,7 @@ func TestStunKeepaliveSilentPrimaryFallsBackToConsensusSecondary(t *testing.T) {
 	primary.setDrop(true)
 	sec1 := startControllableSTUN(t, mapped)
 	sec2 := startControllableSTUN(t, mapped)
-
-	dl, err := New(Config{
-		HostKey: hostKey(t),
-		Stun: StunConfig{
-			Primary:     primary.addr,
-			Secondaries: []string{sec1.addr, sec2.addr},
-		},
-		DisableMDNS: true,
-		Log:         io.Discard,
-	})
-	if err != nil || dl == nil {
-		t.Fatalf("New returned (%v, %v)", dl, err)
-	}
-	defer dl.Close()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go dl.readNonQUIC(ctx)
+	dl, ctx := newStunTestListener(t, primary.addr, sec1.addr, sec2.addr)
 
 	dl.refreshStun(ctx, true)
 	if got := dl.stun.refreshCount.Load(); got != 1 {
@@ -572,20 +487,7 @@ func TestKeepaliveLoopProcessesRoamImmediatelyDuringBlackholedKeepalive(t *testi
 	mapped2 := netip.MustParseAddrPort("198.51.100.51:45002")
 	primary := startControllableSTUN(t, mapped1)
 	secondary := startControllableSTUN(t, mapped1)
-
-	dl, err := New(Config{
-		HostKey: hostKey(t),
-		Stun: StunConfig{
-			Primary:     primary.addr,
-			Secondaries: []string{secondary.addr},
-		},
-		DisableMDNS: true,
-		Log:         io.Discard,
-	})
-	if err != nil || dl == nil {
-		t.Fatalf("New returned (%v, %v)", dl, err)
-	}
-	defer dl.Close()
+	dl, ctx := newStunTestListener(t, primary.addr, secondary.addr)
 
 	dl.stun.keepaliveInterval = 40 * time.Millisecond
 	changes := make(chan link.NetChange, 4)
@@ -597,15 +499,7 @@ func TestKeepaliveLoopProcessesRoamImmediatelyDuringBlackholedKeepalive(t *testi
 	dl.onUpdate = func() {
 		published <- publishedSnap{cands: dl.Candidates(), nat: dl.NATClass()}
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go dl.readNonQUIC(ctx)
-	loopDone := make(chan struct{})
-	go func() {
-		defer close(loopDone)
-		dl.keepaliveLoop(ctx)
-	}()
+	stop := startKeepaliveLoop(t, ctx, dl)
 
 	// Wait for initial STUN gather and its publish.
 	select {
@@ -658,8 +552,7 @@ func TestKeepaliveLoopProcessesRoamImmediatelyDuringBlackholedKeepalive(t *testi
 		return s4 != nil && s4.Host == "198.51.100.51" && s4.Port == 45002
 	})
 
-	cancel()
-	<-loopDone
+	stop()
 }
 
 // TestKeepaliveStunConcurrentV4V6 verifies that when both IPv4 and IPv6
@@ -705,20 +598,7 @@ func TestKeepaliveStunConcurrentV4V6(t *testing.T) {
 	serveDelayed(v4pc, mappedV4, 80*time.Millisecond)
 	serveDelayed(v6pc, mappedV6, 80*time.Millisecond)
 
-	dl, err := New(Config{
-		HostKey:     hostKey(t),
-		Stun:        StunConfig{Primary: v4pc.LocalAddr().String()},
-		DisableMDNS: true,
-		Log:         io.Discard,
-	})
-	if err != nil || dl == nil {
-		t.Fatalf("New returned (%v, %v)", dl, err)
-	}
-	defer dl.Close()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go dl.readNonQUIC(ctx)
+	dl, ctx := newStunTestListener(t, v4pc.LocalAddr().String())
 
 	// Seed steady-state cached v4 + v6 keepalive state.
 	dl.stun.stateMu.Lock()

@@ -15,6 +15,78 @@ import (
 	"tunn.sh/internal/x/link/internal/geneve"
 )
 
+type sentPkt struct {
+	data []byte
+	dst  net.Addr
+}
+
+type relayTableHarness struct {
+	t    *testing.T
+	tt   *relayTable
+	vni  uint32
+	mu   sync.Mutex
+	sent []sentPkt
+}
+
+func newRelayTableHarness(t *testing.T, tt *relayTable, vni uint32) *relayTableHarness {
+	t.Helper()
+	return &relayTableHarness{t: t, tt: tt, vni: vni}
+}
+
+func (h *relayTableHarness) writeTo(p []byte, a net.Addr) (int, error) {
+	h.mu.Lock()
+	h.sent = append(h.sent, sentPkt{data: append([]byte(nil), p...), dst: a})
+	h.mu.Unlock()
+	return len(p), nil
+}
+
+func (h *relayTableHarness) popSent() []sentPkt {
+	h.mu.Lock()
+	out := h.sent
+	h.sent = nil
+	h.mu.Unlock()
+	return out
+}
+
+func (h *relayTableHarness) makeQUICPkt(payload string) []byte {
+	b := make([]byte, link.GeneveHeaderLen+len(payload))
+	link.WriteGeneveHeader(b, link.GeneveProtoQUIC, h.vni)
+	copy(b[link.GeneveHeaderLen:], payload)
+	return b
+}
+
+func (h *relayTableHarness) sendBindReq(addr *net.UDPAddr, tok string) [link.GeneveNonceLen]byte {
+	h.t.Helper()
+	req := link.EncodeGeneveBindReq(h.vni, tok)
+	if req == nil {
+		h.t.Fatalf("EncodeGeneveBindReq(%d-char) returned nil", len(tok))
+	}
+	h.tt.handleControl(h.vni, addr, req[link.GeneveHeaderLen:], h.writeTo)
+	pkts := h.popSent()
+	if len(pkts) != 1 {
+		h.t.Fatalf("BindReq from %s drew %d responses, want 1", addr, len(pkts))
+	}
+	nonce, ok := link.DecodeGeneveBindChallenge(pkts[0].data[link.GeneveHeaderLen:])
+	if !ok {
+		h.t.Fatalf("response to %s was not BindChallenge", addr)
+	}
+	return nonce
+}
+
+func (h *relayTableHarness) sendBindAns(addr *net.UDPAddr, nonce [link.GeneveNonceLen]byte, tok string) []sentPkt {
+	ans := link.EncodeGeneveBindAnswer(h.vni, nonce, tok)
+	h.tt.handleControl(h.vni, addr, ans[link.GeneveHeaderLen:], h.writeTo)
+	return h.popSent()
+}
+
+func (h *relayTableHarness) bindPeer(addr *net.UDPAddr, tok string) {
+	h.t.Helper()
+	nonce := h.sendBindReq(addr, tok)
+	if acks := h.sendBindAns(addr, nonce, tok); len(acks) != 1 || !link.IsGeneveBindAck(acks[0].data[link.GeneveHeaderLen:]) {
+		h.t.Fatalf("BindAnswer from %s did not draw BindAck: %+v", addr, acks)
+	}
+}
+
 // Anti-amplification & in-place forwarding on relayTable:
 //   - Unbound peers and spoofed source addresses are dropped.
 //   - BindChallenge is strictly smaller than BindReq (with 32-byte token), and
@@ -35,59 +107,31 @@ func TestRelayTableAntiAmplificationForwardAndRebind(t *testing.T) {
 		t.Fatal("install failed")
 	}
 
-	type sentPkt struct {
-		data []byte
-		dst  net.Addr
-	}
-	var (
-		mu   sync.Mutex
-		sent []sentPkt
-	)
-	writeTo := func(p []byte, a net.Addr) (int, error) {
-		mu.Lock()
-		sent = append(sent, sentPkt{data: append([]byte(nil), p...), dst: a})
-		mu.Unlock()
-		return len(p), nil
-	}
-	popSent := func() []sentPkt {
-		mu.Lock()
-		out := sent
-		sent = nil
-		mu.Unlock()
-		return out
-	}
-
+	h := newRelayTableHarness(t, tt, vni)
 	addrA := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 1), Port: 40001}
 	addrB := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 2), Port: 40002}
 	spoof := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 99), Port: 55555}
 
-	makeQUICPkt := func(payload string) []byte {
-		b := make([]byte, link.GeneveHeaderLen+len(payload))
-		link.WriteGeneveHeader(b, link.GeneveProtoQUIC, vni)
-		copy(b[link.GeneveHeaderLen:], payload)
-		return b
-	}
-
 	// Unbound QUIC packet must be dropped (zero forwarded packets).
-	if !tt.forward(vni, addrA, makeQUICPkt("early"), writeTo) {
+	if !tt.forward(vni, addrA, h.makeQUICPkt("early"), h.writeTo) {
 		t.Fatal("forward did not recognize armed VNI")
 	}
-	if pkts := popSent(); len(pkts) != 0 {
+	if pkts := h.popSent(); len(pkts) != 0 {
 		t.Fatalf("unbound packet was forwarded: %d", len(pkts))
 	}
 
 	// Wrong token BindReq must produce no response.
 	badReq := link.EncodeGeneveBindReq(vni, "wrong-token")
-	tt.handleControl(vni, addrA, badReq[link.GeneveHeaderLen:], writeTo)
-	if pkts := popSent(); len(pkts) != 0 {
+	tt.handleControl(vni, addrA, badReq[link.GeneveHeaderLen:], h.writeTo)
+	if pkts := h.popSent(); len(pkts) != 0 {
 		t.Fatalf("wrong-token BindReq drew %d response(s)", len(pkts))
 	}
 
 	bindPeer := func(addr *net.UDPAddr, tok string) {
 		t.Helper()
 		req := link.EncodeGeneveBindReq(vni, tok)
-		tt.handleControl(vni, addr, req[link.GeneveHeaderLen:], writeTo)
-		pkts := popSent()
+		tt.handleControl(vni, addr, req[link.GeneveHeaderLen:], h.writeTo)
+		pkts := h.popSent()
 		if len(pkts) != 1 {
 			t.Fatalf("BindReq drew %d responses; want 1", len(pkts))
 		}
@@ -99,12 +143,12 @@ func TestRelayTableAntiAmplificationForwardAndRebind(t *testing.T) {
 			t.Fatalf("response was not BindChallenge")
 		}
 		ans := link.EncodeGeneveBindAnswer(vni, nonce, tok)
-		tt.handleControl(vni, spoof, ans[link.GeneveHeaderLen:], writeTo)
-		if len(popSent()) != 0 {
+		tt.handleControl(vni, spoof, ans[link.GeneveHeaderLen:], h.writeTo)
+		if len(h.popSent()) != 0 {
 			t.Fatal("spoofed BindAnswer was accepted")
 		}
-		tt.handleControl(vni, addr, ans[link.GeneveHeaderLen:], writeTo)
-		acks := popSent()
+		tt.handleControl(vni, addr, ans[link.GeneveHeaderLen:], h.writeTo)
+		acks := h.popSent()
 		if len(acks) != 1 || !link.IsGeneveBindAck(acks[0].data[link.GeneveHeaderLen:]) {
 			t.Fatalf("BindAnswer did not draw BindAck: %+v", acks)
 		}
@@ -114,43 +158,43 @@ func TestRelayTableAntiAmplificationForwardAndRebind(t *testing.T) {
 	}
 
 	bindPeer(addrA, tokA)
-	tt.forward(vni, addrA, makeQUICPkt("only-a"), writeTo)
-	if len(popSent()) != 0 {
+	tt.forward(vni, addrA, h.makeQUICPkt("only-a"), h.writeTo)
+	if len(h.popSent()) != 0 {
 		t.Fatal("forwarded before partner B bound")
 	}
 
 	bindPeer(addrB, tokB)
-	pktAB := makeQUICPkt("from-A-to-B")
-	tt.forward(vni, addrA, pktAB, writeTo)
-	if pkts := popSent(); len(pkts) != 1 || !bytes.Equal(pkts[0].data, pktAB) || pkts[0].dst.String() != addrB.String() {
+	pktAB := h.makeQUICPkt("from-A-to-B")
+	tt.forward(vni, addrA, pktAB, h.writeTo)
+	if pkts := h.popSent(); len(pkts) != 1 || !bytes.Equal(pkts[0].data, pktAB) || pkts[0].dst.String() != addrB.String() {
 		t.Fatalf("A->B forward = %+v; want exact packet to %s", pkts, addrB)
 	}
 
-	pktBA := makeQUICPkt("from-B-to-A")
-	tt.forward(vni, addrB, pktBA, writeTo)
-	if pkts := popSent(); len(pkts) != 1 || !bytes.Equal(pkts[0].data, pktBA) || pkts[0].dst.String() != addrA.String() {
+	pktBA := h.makeQUICPkt("from-B-to-A")
+	tt.forward(vni, addrB, pktBA, h.writeTo)
+	if pkts := h.popSent(); len(pkts) != 1 || !bytes.Equal(pkts[0].data, pktBA) || pkts[0].dst.String() != addrA.String() {
 		t.Fatalf("B->A forward = %+v; want exact packet to %s", pkts, addrA)
 	}
 
-	tt.forward(vni, spoof, makeQUICPkt("spoofed"), writeTo)
-	if len(popSent()) != 0 {
+	tt.forward(vni, spoof, h.makeQUICPkt("spoofed"), h.writeTo)
+	if len(h.popSent()) != 0 {
 		t.Fatal("spoofed QUIC packet was forwarded")
 	}
 
 	addrA2 := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 1), Port: 50001}
 	bindPeer(addrA2, tokA)
 
-	tt.forward(vni, addrA, makeQUICPkt("old-A"), writeTo)
-	if len(popSent()) != 0 {
+	tt.forward(vni, addrA, h.makeQUICPkt("old-A"), h.writeTo)
+	if len(h.popSent()) != 0 {
 		t.Fatal("old address of A was still forwarded after rebind")
 	}
-	pktA2B := makeQUICPkt("from-A2-to-B")
-	tt.forward(vni, addrA2, pktA2B, writeTo)
-	if pkts := popSent(); len(pkts) != 1 || !bytes.Equal(pkts[0].data, pktA2B) || pkts[0].dst.String() != addrB.String() {
+	pktA2B := h.makeQUICPkt("from-A2-to-B")
+	tt.forward(vni, addrA2, pktA2B, h.writeTo)
+	if pkts := h.popSent(); len(pkts) != 1 || !bytes.Equal(pkts[0].data, pktA2B) || pkts[0].dst.String() != addrB.String() {
 		t.Fatalf("A2->B forward = %+v", pkts)
 	}
-	tt.forward(vni, addrB, pktBA, writeTo)
-	if pkts := popSent(); len(pkts) != 1 || pkts[0].dst.String() != addrA2.String() {
+	tt.forward(vni, addrB, pktBA, h.writeTo)
+	if pkts := h.popSent(); len(pkts) != 1 || pkts[0].dst.String() != addrA2.String() {
 		t.Fatalf("B->A2 forward dst = %+v; want %s", pkts, addrA2)
 	}
 }
@@ -434,104 +478,55 @@ func TestRelayTableRejectsStaleCandidateRaceAndAllowsRoaming(t *testing.T) {
 		t.Fatal("install failed")
 	}
 
-	type sentPkt struct {
-		data []byte
-		dst  net.Addr
-	}
-	var (
-		mu   sync.Mutex
-		sent []sentPkt
-	)
-	writeTo := func(p []byte, a net.Addr) (int, error) {
-		mu.Lock()
-		sent = append(sent, sentPkt{data: append([]byte(nil), p...), dst: a})
-		mu.Unlock()
-		return len(p), nil
-	}
-	popSent := func() []sentPkt {
-		mu.Lock()
-		out := sent
-		sent = nil
-		mu.Unlock()
-		return out
-	}
-	makeQUICPkt := func(payload string) []byte {
-		b := make([]byte, link.GeneveHeaderLen+len(payload))
-		link.WriteGeneveHeader(b, link.GeneveProtoQUIC, vni)
-		copy(b[link.GeneveHeaderLen:], payload)
-		return b
-	}
-	sendBindReq := func(addr *net.UDPAddr, tok string) [link.GeneveNonceLen]byte {
-		t.Helper()
-		req := link.EncodeGeneveBindReq(vni, tok)
-		tt.handleControl(vni, addr, req[link.GeneveHeaderLen:], writeTo)
-		pkts := popSent()
-		if len(pkts) != 1 {
-			t.Fatalf("BindReq from %s drew %d responses, want 1", addr, len(pkts))
-		}
-		nonce, ok := link.DecodeGeneveBindChallenge(pkts[0].data[link.GeneveHeaderLen:])
-		if !ok {
-			t.Fatalf("response to %s was not BindChallenge", addr)
-		}
-		return nonce
-	}
-	sendBindAns := func(addr *net.UDPAddr, nonce [link.GeneveNonceLen]byte, tok string) []sentPkt {
-		ans := link.EncodeGeneveBindAnswer(vni, nonce, tok)
-		tt.handleControl(vni, addr, ans[link.GeneveHeaderLen:], writeTo)
-		return popSent()
-	}
-
+	h := newRelayTableHarness(t, tt, vni)
 	cand1 := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 10), Port: 41001}
 	cand2 := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 10), Port: 41002}
 	roamA := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 10), Port: 41003}
 	addrB := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 20), Port: 42001}
 
-	nonceB := sendBindReq(addrB, tokB)
-	if acks := sendBindAns(addrB, nonceB, tokB); len(acks) != 1 || !link.IsGeneveBindAck(acks[0].data[link.GeneveHeaderLen:]) {
-		t.Fatalf("B bind failed: %+v", acks)
-	}
+	h.bindPeer(addrB, tokB)
 
-	nonce1 := sendBindReq(cand1, tokA)
-	nonce2 := sendBindReq(cand2, tokA)
+	nonce1 := h.sendBindReq(cand1, tokA)
+	nonce2 := h.sendBindReq(cand2, tokA)
 
-	if acks := sendBindAns(cand1, nonce1, tokA); len(acks) != 1 || !link.IsGeneveBindAck(acks[0].data[link.GeneveHeaderLen:]) {
+	if acks := h.sendBindAns(cand1, nonce1, tokA); len(acks) != 1 || !link.IsGeneveBindAck(acks[0].data[link.GeneveHeaderLen:]) {
 		t.Fatalf("cand1 bind failed: %+v", acks)
 	}
-	if acks := sendBindAns(cand2, nonce2, tokA); len(acks) != 0 {
+	if acks := h.sendBindAns(cand2, nonce2, tokA); len(acks) != 0 {
 		t.Fatalf("stale race BindAnswer from cand2 drew %d packet(s), want 0", len(acks))
 	}
-	pkt1 := makeQUICPkt("cand1-live")
-	tt.forward(vni, cand1, pkt1, writeTo)
-	if pkts := popSent(); len(pkts) != 1 || pkts[0].dst.String() != addrB.String() {
+	pkt1 := h.makeQUICPkt("cand1-live")
+	tt.forward(vni, cand1, pkt1, h.writeTo)
+	if pkts := h.popSent(); len(pkts) != 1 || pkts[0].dst.String() != addrB.String() {
 		t.Fatalf("cand1->B forward failed after stale cand2 answer: %+v", pkts)
 	}
-	pktB := makeQUICPkt("b-to-cand1")
-	tt.forward(vni, addrB, pktB, writeTo)
-	if pkts := popSent(); len(pkts) != 1 || pkts[0].dst.String() != cand1.String() {
+	pktB := h.makeQUICPkt("b-to-cand1")
+	tt.forward(vni, addrB, pktB, h.writeTo)
+	if pkts := h.popSent(); len(pkts) != 1 || pkts[0].dst.String() != cand1.String() {
 		t.Fatalf("B->cand1 forward went to %+v, want %s", pkts, cand1)
 	}
 
-	nonce2Late := sendBindReq(cand2, tokA)
-	tt.forward(vni, cand1, makeQUICPkt("cand1-active-quic"), writeTo)
-	_ = popSent()
-	if acks := sendBindAns(cand2, nonce2Late, tokA); len(acks) != 0 {
+	nonce2Late := h.sendBindReq(cand2, tokA)
+	tt.forward(vni, cand1, h.makeQUICPkt("cand1-active-quic"), h.writeTo)
+	_ = h.popSent()
+	if acks := h.sendBindAns(cand2, nonce2Late, tokA); len(acks) != 0 {
 		t.Fatalf("BindAnswer from cand2 while cand1 actively forwarding drew %d packet(s), want 0", len(acks))
 	}
-	tt.forward(vni, addrB, makeQUICPkt("b-still-cand1"), writeTo)
-	if pkts := popSent(); len(pkts) != 1 || pkts[0].dst.String() != cand1.String() {
+	tt.forward(vni, addrB, h.makeQUICPkt("b-still-cand1"), h.writeTo)
+	if pkts := h.popSent(); len(pkts) != 1 || pkts[0].dst.String() != cand1.String() {
 		t.Fatalf("B->A after active-data rejection went to %+v, want %s", pkts, cand1)
 	}
 
-	nonceRoam := sendBindReq(roamA, tokA)
-	if acks := sendBindAns(roamA, nonceRoam, tokA); len(acks) != 1 || !link.IsGeneveBindAck(acks[0].data[link.GeneveHeaderLen:]) {
+	nonceRoam := h.sendBindReq(roamA, tokA)
+	if acks := h.sendBindAns(roamA, nonceRoam, tokA); len(acks) != 1 || !link.IsGeneveBindAck(acks[0].data[link.GeneveHeaderLen:]) {
 		t.Fatalf("legitimate roaming rebind failed: %+v", acks)
 	}
-	tt.forward(vni, addrB, makeQUICPkt("b-to-roamA"), writeTo)
-	if pkts := popSent(); len(pkts) != 1 || pkts[0].dst.String() != roamA.String() {
+	tt.forward(vni, addrB, h.makeQUICPkt("b-to-roamA"), h.writeTo)
+	if pkts := h.popSent(); len(pkts) != 1 || pkts[0].dst.String() != roamA.String() {
 		t.Fatalf("B->roamA forward went to %+v, want %s", pkts, roamA)
 	}
-	tt.forward(vni, cand1, makeQUICPkt("old-cand1"), writeTo)
-	if pkts := popSent(); len(pkts) != 0 {
+	tt.forward(vni, cand1, h.makeQUICPkt("old-cand1"), h.writeTo)
+	if pkts := h.popSent(); len(pkts) != 0 {
 		t.Fatalf("old cand1 was still forwarded after roaming rebind: %+v", pkts)
 	}
 }
@@ -558,54 +553,9 @@ func TestRelayTableInstallAndBindLongTokens(t *testing.T) {
 		t.Fatal("install with 108-char tokens failed")
 	}
 
-	var (
-		mu   sync.Mutex
-		sent [][]byte
-	)
-	writeTo := func(p []byte, _ net.Addr) (int, error) {
-		mu.Lock()
-		sent = append(sent, append([]byte(nil), p...))
-		mu.Unlock()
-		return len(p), nil
-	}
-	popSent := func() [][]byte {
-		mu.Lock()
-		out := sent
-		sent = nil
-		mu.Unlock()
-		return out
-	}
-
-	addrA := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 10), Port: 41001}
-	addrB := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 20), Port: 41002}
-
-	for _, peer := range []struct {
-		addr *net.UDPAddr
-		tok  string
-	}{
-		{addrA, tokA},
-		{addrB, tokB},
-	} {
-		req := link.EncodeGeneveBindReq(vni, peer.tok)
-		if req == nil {
-			t.Fatalf("EncodeGeneveBindReq(%d-char) returned nil", len(peer.tok))
-		}
-		tt.handleControl(vni, peer.addr, req[link.GeneveHeaderLen:], writeTo)
-		pkts := popSent()
-		if len(pkts) != 1 {
-			t.Fatalf("BindReq drew %d responses; want 1", len(pkts))
-		}
-		nonce, ok := link.DecodeGeneveBindChallenge(pkts[0][link.GeneveHeaderLen:])
-		if !ok {
-			t.Fatal("response was not BindChallenge")
-		}
-		ans := link.EncodeGeneveBindAnswer(vni, nonce, peer.tok)
-		tt.handleControl(vni, peer.addr, ans[link.GeneveHeaderLen:], writeTo)
-		acks := popSent()
-		if len(acks) != 1 || !link.IsGeneveBindAck(acks[0][link.GeneveHeaderLen:]) {
-			t.Fatalf("BindAnswer did not draw BindAck: %d packet(s)", len(acks))
-		}
-	}
+	h := newRelayTableHarness(t, tt, vni)
+	h.bindPeer(&net.UDPAddr{IP: net.IPv4(198, 51, 100, 10), Port: 41001}, tokA)
+	h.bindPeer(&net.UDPAddr{IP: net.IPv4(203, 0, 113, 20), Port: 41002}, tokB)
 }
 
 func TestRelayTableGeneveUnbindFreesSlotImmediately(t *testing.T) {
@@ -620,42 +570,27 @@ func TestRelayTableGeneveUnbindFreesSlotImmediately(t *testing.T) {
 		t.Fatal("install failed")
 	}
 
-	var sent [][]byte
-	writeTo := func(p []byte, _ net.Addr) (int, error) {
-		sent = append(sent, append([]byte(nil), p...))
-		return len(p), nil
-	}
+	h := newRelayTableHarness(t, tt, vni)
 	addrA := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 1), Port: 41001}
 	addrB := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 2), Port: 41002}
 	stranger := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 9), Port: 49999}
 
-	for _, peer := range []struct {
-		addr *net.UDPAddr
-		tok  string
-	}{{addrA, tokA}, {addrB, tokB}} {
-		sent = nil
-		req := link.EncodeGeneveBindReq(vni, peer.tok)
-		tt.handleControl(vni, peer.addr, req[link.GeneveHeaderLen:], writeTo)
-		nonce, _ := link.DecodeGeneveBindChallenge(sent[0][link.GeneveHeaderLen:])
-		sent = nil
-		ans := link.EncodeGeneveBindAnswer(vni, nonce, peer.tok)
-		tt.handleControl(vni, peer.addr, ans[link.GeneveHeaderLen:], writeTo)
-	}
+	h.bindPeer(addrA, tokA)
+	h.bindPeer(addrB, tokB)
 	if tt.activeCount() != 1 {
 		t.Fatalf("activeCount = %d, want 1", tt.activeCount())
 	}
 
 	// Wrong token or wrong source address must NOT remove the slot.
-	sent = nil
-	tt.handleControl(vni, stranger, link.EncodeGeneveUnbind(vni, tokA)[link.GeneveHeaderLen:], writeTo)
-	tt.handleControl(vni, addrA, link.EncodeGeneveUnbind(vni, tokB)[link.GeneveHeaderLen:], writeTo)
-	if tt.activeCount() != 1 || len(sent) != 0 {
+	tt.handleControl(vni, stranger, link.EncodeGeneveUnbind(vni, tokA)[link.GeneveHeaderLen:], h.writeTo)
+	tt.handleControl(vni, addrA, link.EncodeGeneveUnbind(vni, tokB)[link.GeneveHeaderLen:], h.writeTo)
+	if sent := h.popSent(); tt.activeCount() != 1 || len(sent) != 0 {
 		t.Fatalf("invalid unbind altered table: active=%d sent=%d", tt.activeCount(), len(sent))
 	}
 
 	// Valid unbind from bound peerA frees the slot immediately with zero response.
-	tt.handleControl(vni, addrA, link.EncodeGeneveUnbind(vni, tokA)[link.GeneveHeaderLen:], writeTo)
-	if tt.activeCount() != 0 || len(sent) != 0 {
+	tt.handleControl(vni, addrA, link.EncodeGeneveUnbind(vni, tokA)[link.GeneveHeaderLen:], h.writeTo)
+	if sent := h.popSent(); tt.activeCount() != 0 || len(sent) != 0 {
 		t.Fatalf("after valid unbind: active=%d sent=%d, want 0, 0", tt.activeCount(), len(sent))
 	}
 }
@@ -680,10 +615,7 @@ func TestBindRelayCancelsStalledLoserOnWin(t *testing.T) {
 	}
 
 	// Blackhole UDP port: never responds to BindReq.
-	bh, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
+	bh := loopbackPacketConn(t)
 	t.Cleanup(func() { _ = bh.Close() })
 
 	ctrl := link.RelayControl{
@@ -753,16 +685,10 @@ func TestBindRelayWaitsLifetimeWithoutLiveWinner(t *testing.T) {
 	t.Parallel()
 	dlB := startListener(t, hostKey(t), StunConfig{Primary: "off"})
 
-	bh1, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
+	bh1 := loopbackPacketConn(t)
 	t.Cleanup(func() { _ = bh1.Close() })
 
-	bh2, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
+	bh2 := loopbackPacketConn(t)
 	t.Cleanup(func() { _ = bh2.Close() })
 
 	const lifetime = 1500 * time.Millisecond
@@ -808,10 +734,7 @@ func TestBindRelayShutdownAbortsInFlight(t *testing.T) {
 	t.Parallel()
 	dlB := startListener(t, hostKey(t), StunConfig{Primary: "off"})
 
-	bh, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
+	bh := loopbackPacketConn(t)
 	t.Cleanup(func() { _ = bh.Close() })
 
 	ctrl := link.RelayControl{
@@ -859,10 +782,7 @@ func TestBindRelayCtxMultiCandidateDoesNotSelfUnbind(t *testing.T) {
 	copy(fixedNonce[:], []byte("fedcba9876543210"))
 
 	startFakeRelay := func() int {
-		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		if err != nil {
-			t.Fatal(err)
-		}
+		pc := loopbackPacketConn(t)
 		t.Cleanup(func() { _ = pc.Close() })
 		go func() {
 			buf := make([]byte, 2048)
