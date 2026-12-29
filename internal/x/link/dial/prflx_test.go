@@ -150,9 +150,9 @@ func TestRaceModePrflxAndPunchPong(t *testing.T) {
 	// node.Sim's real port as the prflx source address.
 	go sendPingUntilCancel(ctx, node.Sim, pingTarget, tok)
 
-	w, err := r.raceMode(ctx, p, false, false, false)
+	w, _, err := r.runRace(ctx, p, raceOpts{allowRelay: false, allowPeerRelay: false, eagerPeerRelay: false})
 	if err != nil {
-		t.Fatalf("raceMode failed to learn prflx candidate: %v", err)
+		t.Fatalf("runRace failed to learn prflx candidate: %v", err)
 	}
 	defer w.rw.Close()
 	if w.kind != "direct-wan" {

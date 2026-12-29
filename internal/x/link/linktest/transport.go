@@ -26,11 +26,6 @@ type HalfClosePipe struct {
 	W *io.PipeWriter
 }
 
-// NewHalfClosePipe returns a HalfClosePipe reading from r and writing to w.
-func NewHalfClosePipe(r *io.PipeReader, w *io.PipeWriter) *HalfClosePipe {
-	return &HalfClosePipe{R: r, W: w}
-}
-
 func (p *HalfClosePipe) Read(b []byte) (int, error)  { return p.R.Read(b) }
 func (p *HalfClosePipe) Write(b []byte) (int, error) { return p.W.Write(b) }
 func (p *HalfClosePipe) CloseWrite() error           { return p.W.Close() }

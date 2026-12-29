@@ -96,10 +96,6 @@ func TestNAT64ExtractAndSynthesizeAllPrefixLengths(t *testing.T) {
 			if gotV6 != wantV6 {
 				t.Fatalf("Synthesize(%s) = %s, want %s", tc.synthV4, gotV6, wantV6)
 			}
-			ap, ok := pfx.SynthesizeAddrPort(netip.MustParseAddrPort(tc.synthV4 + ":3478"))
-			if !ok || ap.Addr() != wantV6 || ap.Port() != 3478 {
-				t.Fatalf("SynthesizeAddrPort = (%v, %v), want (%s:3478, true)", ap, ok, wantV6)
-			}
 		})
 	}
 }

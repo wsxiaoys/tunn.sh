@@ -275,9 +275,13 @@ func TestAttachCommandTuiosZeroWindows(t *testing.T) {
 		}
 		return nil, nil
 	})
-	got := attachCommand(context.Background(), "tuios attach")
+	s := &session{srv: &innerServer{shell: "tuios attach"}}
+	m, got := s.shellAttach()
+	if m == nil || m.Name() != "tuios" {
+		t.Fatalf("shellAttach muxer = %v, want tuios", m)
+	}
 	if got != "tuios attach" {
-		t.Errorf("attachCommand = %q, want %q", got, "tuios attach")
+		t.Errorf("shellAttach cmd = %q, want %q", got, "tuios attach")
 	}
 	want := []string{"tuios list-windows --json", "tuios new-window"}
 	if strings.Join(*calls, ", ") != strings.Join(want, ", ") {

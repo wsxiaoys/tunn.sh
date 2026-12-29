@@ -1327,10 +1327,6 @@ func (r *runner) steadyDirectLossRate() float64 {
 	return rate
 }
 
-func (r *runner) probePeerRelayOnly(ctx context.Context) (*winner, error) {
-	return r.probePeerRelayOnlyOpts(ctx, nil)
-}
-
 func (r *runner) probePeerRelayOnlyOpts(ctx context.Context, acceptDirect func(*winner) bool) (*winner, error) {
 	return r.runIsolatedProbe(ctx, isolatedProbeOpts{
 		stillValid: func() bool {

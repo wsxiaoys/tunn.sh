@@ -497,14 +497,10 @@ func removedKey(prevFps, fps map[string]bool) bool {
 	return false
 }
 
-// trackConn registers an active inner SSH connection with the server (keyed by
-// the caller's key fingerprint) and reports whether the key is still authorized.
-// Re-checking under s.mu closes the TOCTOU window if setKeys revoked the key
-// between PublicKeyCallback and trackConn.
-func (s *innerServer) trackConn(sc *ssh.ServerConn) bool {
-	return s.trackConnWithRoute(sc, "")
-}
-
+// trackConnWithRoute registers an active inner SSH connection with the server
+// (keyed by the caller's key fingerprint) and reports whether the key is still
+// authorized. Re-checking under s.mu closes the TOCTOU window if setKeys
+// revoked the key between PublicKeyCallback and trackConnWithRoute.
 func (s *innerServer) trackConnWithRoute(sc *ssh.ServerConn, route string) bool {
 	fp := ""
 	if sc.Permissions != nil {

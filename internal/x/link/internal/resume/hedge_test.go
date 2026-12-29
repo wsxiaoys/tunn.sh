@@ -367,11 +367,11 @@ func TestHandoffHedgedLockedDiscardsStaleGenAfterReconnect(t *testing.T) {
 			t.Fatalf("expected gen > %d after reconnect, got %d", snap1.gen, gen2)
 		}
 
-		// Case 1: trySwapOrHandoff for stale gen 1 while gen 2 is connected.
+		// Case 1: trySwapOrHandoffCtx for stale gen 1 while gen 2 is connected.
 		stale1Raw, stale1Peer := net.Pipe()
 		stale1Closed := make(chan struct{})
 		h.track(stale1Raw, stale1Peer)
-		h.cl.trySwapOrHandoff(snap1.gen, start, snap1.recvSeq, time.Second, hedgedResult{
+		h.cl.trySwapOrHandoffCtx(nil, snap1.gen, start, snap1.recvSeq, time.Second, hedgedResult{
 			tr: closeNotify(stale1Raw, stale1Closed),
 		})
 		select {

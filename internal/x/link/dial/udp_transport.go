@@ -513,15 +513,11 @@ func (u *udpTransport) filterRoutableCandidates(cands []link.Candidate) []link.C
 
 func disabledStun(s string) bool { return s == "" || s == "off" }
 
-// detectSTUNDual resolves primary/secondaries (plus optional IPv6 when the host
-// has a global IPv6 address) and runs a bounded dual-stack STUN probe on the
-// transport's STUN ChanConn. It returns the raw DualNATResult along with the
-// derived IPv4 and IPv6 srflx candidates, and retains any symmetric secondary
-// mapping on u so callerCandidates can advertise the stride pair.
-func (u *udpTransport) detectSTUNDual(ctx context.Context, primary string, secondaries []string, timeout, v6Grace time.Duration) (stun.DualNATResult, *link.Candidate, *link.Candidate, error) {
-	return u.detectSTUNDualWithV6(ctx, primary, secondaries, u.hasRoutedPublicIPv6(), timeout, v6Grace)
-}
-
+// detectSTUNDualWithV6 resolves primary/secondaries (plus optional IPv6 when
+// wantV6 is true) and runs a bounded dual-stack STUN probe on the transport's
+// STUN ChanConn. It returns the raw DualNATResult along with the derived IPv4
+// and IPv6 srflx candidates, and retains any symmetric secondary mapping on u
+// so callerCandidates can advertise the stride pair.
 func (u *udpTransport) detectSTUNDualWithV6(ctx context.Context, primary string, secondaries []string, wantV6 bool, timeout, v6Grace time.Duration) (stun.DualNATResult, *link.Candidate, *link.Candidate, error) {
 	u.setSrflxAlt(nil)
 	stunPC := u.stunChanConn()

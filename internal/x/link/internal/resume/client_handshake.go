@@ -153,16 +153,6 @@ func (c *Client) open(tr net.Conn) (*bufio.Reader, uint64, time.Time, error) {
 	return br, gen, start, nil
 }
 
-// reattach performs a 1-RTT tunnres! REATTACH on tr and, on success, installs
-// tr as the session's transport (bumping the generation and scheduling the
-// previous transport's close). It never disturbs the currently active transport
-// until the peer has authenticated us: every failure closes only tr. Caller
-// must hold swapMu. It is used by the reconnect loop.
-func (c *Client) reattach(tr net.Conn) (*bufio.Reader, error) {
-	br, _, _, err := c.reattachLocked(context.Background(), tr, nil, 0, true)
-	return br, err
-}
-
 // probeRTT sends magic + framePing on tr and waits for framePong, measuring
 // the 1-RTT end-to-end round trip to the peer without freezing or touching the
 // live session. It is bounded by timeout (falling back to HandshakeTimeout when

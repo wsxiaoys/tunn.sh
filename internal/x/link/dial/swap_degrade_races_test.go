@@ -343,9 +343,9 @@ func TestB11DirectDegradeAbortsOnConcurrentRoamOrMigration(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		res := r.handleDirectHealth(ctx, cl)
+		res := r.handlePathHealth(ctx, cl, pathDirect)
 		if res != directHealthOK {
-			t.Fatalf("handleDirectHealth = %v, want directHealthOK (stale degrade must abort)", res)
+			t.Fatalf("handlePathHealth(pathDirect) = %v, want directHealthOK (stale degrade must abort)", res)
 		}
 		if got := relayDials.Load(); got != 0 {
 			t.Fatalf("relayDials = %d, want 0 (stale degrade must not probe relay)", got)

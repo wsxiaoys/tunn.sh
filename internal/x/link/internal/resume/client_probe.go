@@ -299,15 +299,11 @@ func (c *Client) startHedgedDial(gen uint64, start time.Time, recvSeq uint64, ti
 	}()
 }
 
-// trySwapOrHandoff installs a speculatively dialed transport via live
+// trySwapOrHandoffCtx installs a speculatively dialed transport via live
 // REATTACH if gen is still connected and unresolved, hands it off to Run() if
 // gen has already detached, or discards it if the session already recovered or
 // closed. When swapping, it runs probeRTT BEFORE acquiring swapMu or freezing
 // the live session so a stalled hedged candidate cannot block swapMu or freeze.
-func (c *Client) trySwapOrHandoff(gen uint64, start time.Time, recvSeq uint64, timeout time.Duration, hr hedgedResult) {
-	c.trySwapOrHandoffCtx(nil, gen, start, recvSeq, timeout, hr)
-}
-
 func (c *Client) trySwapOrHandoffCtx(parentCtx context.Context, gen uint64, start time.Time, recvSeq uint64, timeout time.Duration, hr hedgedResult) {
 	if parentCtx != nil && parentCtx.Err() != nil {
 		_ = hr.tr.Close()
