@@ -317,11 +317,17 @@ func TestUpgradeLoopIdlesOnDirect(t *testing.T) {
 func TestUpgradeLoopReArmsAfterRelayFallback(t *testing.T) {
 	t.Parallel()
 	key := testHostKey(t)
-	cl, mgr := loopbackResumeClient(t)
+	cl, mgr := loopbackResumeClientDelayed(t, 15*time.Millisecond)
 	node := startTestNode(t, key, "", func(c net.Conn) { _ = mgr.Serve(c) })
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
 
 	routes := make(chan link.Route, 8)
+	var logBuf bufWriter
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("dial debug log:\n%s", logBuf.String())
+		}
+	})
 	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 50 * time.Millisecond,
@@ -329,11 +335,18 @@ func TestUpgradeLoopReArmsAfterRelayFallback(t *testing.T) {
 		UpgradeCooldown:      20 * time.Millisecond,
 		UpgradeBackoff:       []time.Duration{20 * time.Millisecond},
 		DegradeCheckInterval: 20 * time.Millisecond,
+		Log:                  &logBuf,
+		Debug:                true,
 		OnRoute:              func(rt link.Route) { routes <- rt },
 	}, tr)
 	r.now = clock.Now
 	r.newTimer = clock.NewTimer
+	probed := make(chan struct{}, 1)
 	r.cfg.learnPeer = func(context.Context) (peer, error) {
+		select {
+		case probed <- struct{}{}:
+		default:
+		}
 		return peer{
 			hostPub: key.Public().(ed25519.PublicKey),
 			cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},
@@ -370,7 +383,24 @@ func TestUpgradeLoopReArmsAfterRelayFallback(t *testing.T) {
 	r.setPathTier(pathRelay)
 	r.kickUpgrade()
 
-	deadline := time.After(6 * time.Second)
+	// Wall-clock assumption: SampleRTT (up to UpgradeWindow) + probe
+	// (up to UpgradeWindow) + SwapTransport run on the real clock and can
+	// approach 2*UpgradeWindow+ under -race on a 2-vCPU runner.
+	// Confirm kickUpgrade woke a probe before advancing the fake clock so a
+	// broken kickUpgrade cannot be masked by the retry ticker below.
+	deadline := time.After(3 * r.cfg.UpgradeWindow)
+	select {
+	case <-probed:
+	case <-deadline:
+		t.Fatal("upgradeLoop never re-armed after the relay fallback: kickUpgrade did not wake a probe")
+	}
+
+	// If the first probe is transiently rejected or backs off under CPU load,
+	// upgradeLoop re-arms a fake timer (UpgradeCooldown / UpgradeBackoff = 20ms).
+	// Advancing the fake clock periodically here unblocks retries instead of
+	// deadlocking on the un-advanced FakeClock.
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
 	for {
 		select {
 		case rt := <-routes:
@@ -384,6 +414,8 @@ func TestUpgradeLoopReArmsAfterRelayFallback(t *testing.T) {
 				t.Fatalf("tier after the re-arm swap = %v, want direct", got)
 			}
 			return
+		case <-tick.C:
+			clock.Advance(20 * time.Millisecond)
 		case <-deadline:
 			t.Fatal("upgradeLoop never re-armed after the relay fallback: the session stayed pinned on the relay")
 		}
