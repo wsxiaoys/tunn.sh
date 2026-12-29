@@ -3070,6 +3070,8 @@ func TestMixedProxySOCKS5UDPAssociateRejections(t *testing.T) {
 		{"fe80::1", 53},
 		{"fc00::1", 53},
 		{"localhost", 53},
+		{"printer.local", 53},
+		{"[127.0.0.1]", 53},
 	}
 	for _, tc := range badTargets {
 		conn, rep, _ := socks5UDPAssociate(t, addr, tc.host, tc.port)
@@ -3077,6 +3079,11 @@ func TestMixedProxySOCKS5UDPAssociateRejections(t *testing.T) {
 		if rep != socks5RepConnectionNotAllowed {
 			t.Errorf("UDP ASSOCIATE(%s:%d) rep = 0x%02x, want 0x02", tc.host, tc.port, rep)
 		}
+	}
+	cEmpty, repEmpty, _ := socks5UDPAssociate(t, addr, "   ", 53)
+	_ = cEmpty.Close()
+	if repEmpty != socks5RepAddrNotSupported {
+		t.Errorf("UDP ASSOCIATE(whitespace domain) rep = 0x%02x, want 0x%02x", repEmpty, socks5RepAddrNotSupported)
 	}
 }
 
