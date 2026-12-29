@@ -929,7 +929,7 @@ func TestSignalMuxPostStopInvariants(t *testing.T) {
 			client, server := net.Pipe()
 			defer client.Close()
 			serveDone := make(chan struct{})
-			go func() { defer close(serveDone); p.serveConn(&signalClientConn{Conn: server}) }()
+			go func() { defer close(serveDone); p.serveConn(p.newClientConn(server)) }()
 
 			if resp := roundTripConn(t, client, proto.SignalReq{ID: 42, Op: proto.SignalOpResolve}); resp.ID != 42 || resp.Error != proto.SignalUnavailable {
 				t.Fatalf("resp = %+v, want id 42 with SignalUnavailable", resp)
@@ -2041,5 +2041,358 @@ func TestSignalProxyRetiresOnErrCodeDenied(t *testing.T) {
 		if got := spawns.Load(); got != 1 {
 			t.Fatalf("spawns = %d, want 1", got)
 		}
+	})
+}
+
+// TestSignalMuxSlowClientIsolation proves that a slow/stalled local caller
+// (e.g. a SIGSTOP'd CLI process whose socket buffer is full) cannot head-of-line
+// block signalMux.readLoop for healthy sibling callers or upstream internalPings,
+// is evicted without leaking goroutines, and never blocks dropUpstream or stop.
+func TestSignalMuxSlowClientIsolation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("stalled_client_isolated_from_siblings_and_internal_pings", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			ln := newPipeListener()
+			defer ln.Close()
+			upLocal, upRemote := net.Pipe()
+			defer upRemote.Close()
+
+			var upDrops atomic.Int32
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			p := newSignalMux(ctx, ln, upLocal, nil, PersistentSignalIdle, signalMuxOptions{
+				persistent:         true,
+				pingThreshold:      40 * time.Millisecond,
+				idlePingThreshold:  -1,
+				pingTimeout:        80 * time.Millisecond,
+				clientWriteTimeout: 250 * time.Millisecond,
+				clientQueueCap:     4,
+				clientCloseDrain:   60 * time.Millisecond,
+				onUpstreamEnded: func(error) {
+					upDrops.Add(1)
+				},
+			})
+			defer func() {
+				p.stop(context.Canceled)
+				<-p.done
+			}()
+
+			stalledSent := make(chan struct{})
+			holdSeen := make(chan struct{})
+			releaseHold := make(chan struct{})
+			var pings atomic.Int32
+			go serveFakeSignalUpstream(upRemote, func(r proto.SignalReq, write func(proto.SignalResp)) {
+				switch r.Op {
+				case proto.SignalOpPing:
+					pings.Add(1)
+					write(proto.SignalResp{ID: r.ID, OK: true})
+				case proto.SignalOpResolve:
+					switch r.Target {
+					case "stalled":
+						write(proto.SignalResp{ID: r.ID, OK: true, Payload: json.RawMessage(`{"name":"stalled"}`)})
+						close(stalledSent)
+					case "hold":
+						close(holdSeen)
+						go func(id uint64) {
+							<-releaseHold
+							write(proto.SignalResp{ID: id, OK: true, Payload: json.RawMessage(`{"name":"released"}`)})
+						}(r.ID)
+					case "healthy":
+						write(proto.SignalResp{ID: r.ID, OK: true, Payload: json.RawMessage(`{"name":"healthy-ok"}`)})
+					}
+				}
+			})
+
+			// Client A sends a request and never reads its response (net.Pipe
+			// blocks client A's writer goroutine immediately on frame 1).
+			clientA, err := ln.dial()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer clientA.Close()
+			if err := proto.WriteSignalReq(clientA, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "stalled"}); err != nil {
+				t.Fatal(err)
+			}
+			<-stalledSent
+			synctest.Wait()
+
+			// Client C keeps one pending RPC in flight so the silence watchdog
+			// fires internalPings while Client A is actively stalled in writeLoop.
+			clientC, err := ln.dial()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer clientC.Close()
+			if err := proto.WriteSignalReq(clientC, proto.SignalReq{ID: 9, Op: proto.SignalOpResolve, Target: "hold"}); err != nil {
+				t.Fatal(err)
+			}
+			<-holdSeen
+
+			// Healthy Client B completes multiple RPCs promptly with zero stall.
+			clientB, err := ln.dial()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer clientB.Close()
+			for i := uint64(1); i <= 3; i++ {
+				start := time.Now()
+				resp := roundTripConn(t, clientB, proto.SignalReq{ID: i, Op: proto.SignalOpResolve, Target: "healthy"})
+				if !resp.OK || resp.ID != i || !strings.Contains(string(resp.Payload), "healthy-ok") {
+					t.Fatalf("healthy client B resp %d = %+v, want OK healthy-ok", i, resp)
+				}
+				if d := time.Since(start); d >= 50*time.Millisecond {
+					t.Fatalf("healthy client B stalled for %v while client A was blocked", d)
+				}
+			}
+
+			// Advance past pingThreshold + pingTimeout (still below clientWriteTimeout)
+			// so internalPings run while Client A is still blocked in writeLoop.
+			time.Sleep(150 * time.Millisecond)
+			synctest.Wait()
+			if got := pings.Load(); got < 1 {
+				t.Fatalf("internal upstream pings = %d while client A stalled, want >= 1", got)
+			}
+			if got := upDrops.Load(); got != 0 {
+				t.Fatalf("healthy upstream dropped %d times while client A stalled, want 0", got)
+			}
+
+			// Release Client C's held request and verify it succeeds cleanly.
+			close(releaseHold)
+			var holdResp proto.SignalResp
+			if err := proto.ReadSignalResp(clientC, &holdResp); err != nil {
+				t.Fatalf("read held client C resp: %v", err)
+			}
+			if !holdResp.OK || holdResp.ID != 9 || !strings.Contains(string(holdResp.Payload), "released") {
+				t.Fatalf("held client C resp = %+v, want OK released", holdResp)
+			}
+
+			// Advance past Client A's clientWriteTimeout so Client A is evicted.
+			time.Sleep(150 * time.Millisecond)
+			synctest.Wait()
+
+			p.mu.Lock()
+			connCount := len(p.conns)
+			p.mu.Unlock()
+			if connCount != 2 {
+				t.Fatalf("len(p.conns) = %d after client A eviction, want 2 (client B + client C)", connCount)
+			}
+			var probeBuf [1]byte
+			if _, err := clientA.Read(probeBuf[:]); err == nil {
+				t.Fatal("stalled client A Read succeeded after eviction, want closed error")
+			}
+
+			// Healthy Client B still works on the same unbroken upstream.
+			resp := roundTripConn(t, clientB, proto.SignalReq{ID: 99, Op: proto.SignalOpResolve, Target: "healthy"})
+			if !resp.OK || resp.ID != 99 {
+				t.Fatalf("post-eviction client B resp = %+v, want OK id 99", resp)
+			}
+			if got := upDrops.Load(); got != 0 {
+				t.Fatalf("healthy upstream dropped %d times total, want 0", got)
+			}
+		})
+	})
+
+	t.Run("queue_overflow_evicts_stalled_streaming_client_and_cancels_upstream", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			ln := newPipeListener()
+			defer ln.Close()
+			upLocal, upRemote := net.Pipe()
+			defer upRemote.Close()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			p := newSignalMux(ctx, ln, upLocal, nil, PersistentSignalIdle, signalMuxOptions{
+				persistent:         true,
+				pingThreshold:      -1,
+				idlePingThreshold:  -1,
+				clientWriteTimeout: 5 * time.Second, // long; eviction must be via queue cap
+				clientQueueCap:     4,
+				clientCloseDrain:   50 * time.Millisecond,
+			})
+			defer func() {
+				p.stop(context.Canceled)
+				<-p.done
+			}()
+
+			cancelSeen := make(chan uint64, 1)
+			var streamUpID atomic.Uint64
+			go serveFakeSignalUpstream(upRemote, func(r proto.SignalReq, write func(proto.SignalResp)) {
+				switch r.Op {
+				case proto.SignalOpRelay:
+					streamUpID.Store(r.ID)
+					go func(id uint64) {
+						// Frame 1 blocks writeLoop; frames 2..5 fill queueCap=4;
+						// frame 6 overflows and triggers immediate eviction.
+						for i := 0; i < 6; i++ {
+							write(proto.SignalResp{ID: id, OK: true, More: true, Payload: json.RawMessage(`{"ok":true}`)})
+						}
+					}(r.ID)
+				case proto.SignalOpCancel:
+					select {
+					case cancelSeen <- r.ID:
+					default:
+					}
+				case proto.SignalOpResolve:
+					write(proto.SignalResp{ID: r.ID, OK: true, Payload: json.RawMessage(`{"name":"ok"}`)})
+				}
+			})
+
+			clientA, err := ln.dial()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer clientA.Close()
+			start := time.Now()
+			if err := proto.WriteSignalReq(clientA, proto.SignalReq{ID: 7, Op: proto.SignalOpRelay, Target: "gpu"}); err != nil {
+				t.Fatal(err)
+			}
+
+			// Upstream must receive SignalOpCancel promptly (not after 5s writeTimeout).
+			select {
+			case gotCancelID := <-cancelSeen:
+				if want := streamUpID.Load(); gotCancelID != want {
+					t.Fatalf("cancel ID = %d, want %d", gotCancelID, want)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("upstream did not receive SignalOpCancel after stalled client queue overflow")
+			}
+			if d := time.Since(start); d >= time.Second {
+				t.Fatalf("queue overflow eviction took %v, want immediate (< 1s)", d)
+			}
+
+			synctest.Wait()
+			p.mu.Lock()
+			nPending, nConns := len(p.pending), len(p.conns)
+			p.mu.Unlock()
+			if nPending != 0 || nConns != 0 {
+				t.Fatalf("after overflow eviction: pending=%d conns=%d, want 0/0", nPending, nConns)
+			}
+
+			// Sibling client still completes RPCs cleanly.
+			clientB, err := ln.dial()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer clientB.Close()
+			if resp := roundTripConn(t, clientB, proto.SignalReq{ID: 2, Op: proto.SignalOpResolve, Target: "gpu"}); !resp.OK || resp.ID != 2 {
+				t.Fatalf("sibling resp after overflow = %+v, want OK id 2", resp)
+			}
+		})
+	})
+
+	t.Run("drop_upstream_and_stop_prompt_with_stalled_client", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			ln := newPipeListener()
+			defer ln.Close()
+			up1Local, up1Remote := net.Pipe()
+			defer up1Remote.Close()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			p := newSignalMux(ctx, ln, up1Local, nil, PersistentSignalIdle, signalMuxOptions{
+				persistent:         true,
+				pingThreshold:      -1,
+				idlePingThreshold:  -1,
+				clientWriteTimeout: 5 * time.Second,
+				clientQueueCap:     4,
+				clientCloseDrain:   60 * time.Millisecond,
+			})
+
+			stalledSent := make(chan struct{})
+			holdSeen := make(chan struct{}, 2)
+			go serveFakeSignalUpstream(up1Remote, func(r proto.SignalReq, write func(proto.SignalResp)) {
+				switch r.Target {
+				case "stalled":
+					write(proto.SignalResp{ID: r.ID, OK: true, Payload: json.RawMessage(`{"name":"s"}`)})
+					close(stalledSent)
+				case "hold":
+					holdSeen <- struct{}{}
+				}
+			})
+
+			// Client A stalls on its first response, then leaves another pending.
+			clientA, err := ln.dial()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer clientA.Close()
+			if err := proto.WriteSignalReq(clientA, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "stalled"}); err != nil {
+				t.Fatal(err)
+			}
+			<-stalledSent
+			synctest.Wait()
+
+			// Healthy Client B has a pending RPC when dropUpstream runs.
+			clientB, err := ln.dial()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer clientB.Close()
+			if err := proto.WriteSignalReq(clientB, proto.SignalReq{ID: 11, Op: proto.SignalOpResolve, Target: "hold"}); err != nil {
+				t.Fatal(err)
+			}
+			<-holdSeen
+
+			dropStart := time.Now()
+			if !p.dropUpstream(nil, errors.New("upstream dropped")) {
+				t.Fatal("dropUpstream returned false, want true")
+			}
+			if d := time.Since(dropStart); d >= 100*time.Millisecond {
+				t.Fatalf("dropUpstream blocked for %v on stalled client, want immediate", d)
+			}
+
+			var bResp proto.SignalResp
+			if err := proto.ReadSignalResp(clientB, &bResp); err != nil {
+				t.Fatalf("client B read after dropUpstream: %v", err)
+			}
+			if bResp.ID != 11 || bResp.Error != proto.SignalUnavailable {
+				t.Fatalf("client B resp after dropUpstream = %+v, want id 11 SignalUnavailable", bResp)
+			}
+
+			// Re-attach a fresh upstream and verify stop() completes within
+			// clientCloseDrain (60ms) while still delivering SignalUnavailable
+			// to healthy Client B before closing.
+			up2Local, up2Remote := net.Pipe()
+			defer up2Remote.Close()
+			hold2Seen := make(chan struct{}, 1)
+			go serveFakeSignalUpstream(up2Remote, func(r proto.SignalReq, _ func(proto.SignalResp)) {
+				if r.Target == "hold2" {
+					hold2Seen <- struct{}{}
+				}
+			})
+			if !p.setUpstream(up2Local, nil) {
+				t.Fatal("setUpstream returned false")
+			}
+			if err := proto.WriteSignalReq(clientB, proto.SignalReq{ID: 12, Op: proto.SignalOpResolve, Target: "hold2"}); err != nil {
+				t.Fatal(err)
+			}
+			<-hold2Seen
+
+			bReadDone := make(chan proto.SignalResp, 1)
+			go func() {
+				var r proto.SignalResp
+				_ = proto.ReadSignalResp(clientB, &r)
+				bReadDone <- r
+			}()
+
+			stopStart := time.Now()
+			p.stop(errors.New("shutdown"))
+			<-p.done
+			if d := time.Since(stopStart); d >= 500*time.Millisecond {
+				t.Fatalf("stop() blocked for %v on stalled client, want bounded by closeDrain (~60ms)", d)
+			}
+			gotB := <-bReadDone
+			if gotB.ID != 12 || gotB.Error != proto.SignalUnavailable {
+				t.Fatalf("client B resp on stop = %+v, want id 12 SignalUnavailable", gotB)
+			}
+			var probeBuf [1]byte
+			if _, err := clientA.Read(probeBuf[:]); err == nil {
+				t.Fatal("stalled client A Read succeeded after stop, want closed error")
+			}
+		})
 	})
 }

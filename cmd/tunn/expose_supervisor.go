@@ -269,7 +269,7 @@ func (s *exposeSupervisor) Sync(rules []prefs.ExposeRule) {
 	curRelay := strings.TrimSpace(s.cfg.Relay())
 	var toStop []*exposeWorker
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || s.ctx.Err() != nil {
 		s.mu.Unlock()
 		return
 	}
@@ -301,7 +301,7 @@ func (s *exposeSupervisor) Upsert(rule prefs.ExposeRule) *exposeWorker {
 	curRelay := strings.TrimSpace(s.cfg.Relay())
 	var old *exposeWorker
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || s.ctx.Err() != nil {
 		s.mu.Unlock()
 		return nil
 	}
@@ -322,7 +322,7 @@ func (s *exposeSupervisor) Upsert(rule prefs.ExposeRule) *exposeWorker {
 
 	curRelay = strings.TrimSpace(s.cfg.Relay())
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || s.ctx.Err() != nil {
 		s.mu.Unlock()
 		return nil
 	}
@@ -339,7 +339,7 @@ func (s *exposeSupervisor) Upsert(rule prefs.ExposeRule) *exposeWorker {
 		s.stopWorkers([]*exposeWorker{old})
 		curRelay = strings.TrimSpace(s.cfg.Relay())
 		s.mu.Lock()
-		if s.closed {
+		if s.closed || s.ctx.Err() != nil {
 			s.mu.Unlock()
 			return nil
 		}
@@ -420,6 +420,23 @@ func (s *exposeSupervisor) stopWorkers(workers []*exposeWorker) {
 			return
 		}
 	}
+}
+
+func (s *exposeSupervisor) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed || s.ctx.Err() != nil
+}
+
+func (s *exposeSupervisor) ruleByName(name string) (prefs.ExposeRule, bool) {
+	key := strings.ToLower(strings.TrimSpace(name))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w, ok := s.workers[key]
+	if !ok {
+		return prefs.ExposeRule{}, false
+	}
+	return w.rule, true
 }
 
 // Count returns the number of active managed expose rules.

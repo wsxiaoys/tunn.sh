@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -24,6 +25,7 @@ import (
 	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/selfupdate"
@@ -1925,6 +1927,237 @@ func TestUnifiedDaemonBackfillsPreUnifiedNodePrefs(t *testing.T) {
 		}
 		if string(rawAfter) != preUnifiedJSON {
 			t.Fatalf("foreground up mutated prefs.json:\ngot:  %q\nwant: %q", string(rawAfter), preUnifiedJSON)
+		}
+	})
+}
+
+// TestUnifiedDaemonPersistPrefsSerializedUnderConcurrentStartStop verifies that
+// concurrent POST /v1/node/start|stop and POST /v1/device/start|stop serialize
+// prefs.json persistence with live subsystem transitions under nodeOpMu / devMu
+// so prefs.json never ends up inverted relative to live state and no lock-order
+// deadlock can occur.
+func TestUnifiedDaemonPersistPrefsSerializedUnderConcurrentStartStop(t *testing.T) {
+	statusEnv(t)
+
+	p := prefs.Default()
+	p.Node.Enabled = false
+	p.Device.Enabled = false
+	saveTestPrefs(t, p)
+
+	_, sockPath, cancel, done := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	dc := newDaemonClient(sockPath)
+
+	// Run multiple concurrent waves mixing node start/stop, device start/stop,
+	// and live status reads; after every wave settles, prefs.json MUST agree
+	// with live running state for both Node and Device.
+	for wave := range 4 {
+		var wg sync.WaitGroup
+		for worker := range 4 {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				ctx := context.Background()
+				for i := range 6 {
+					if (id+i+wave)%2 == 0 {
+						if err := dc.nodeStart(ctx); err != nil {
+							t.Errorf("wave %d nodeStart: %v", wave, err)
+						}
+					} else {
+						if err := dc.nodeStop(ctx); err != nil {
+							t.Errorf("wave %d nodeStop: %v", wave, err)
+						}
+					}
+					if (id+i)%2 == 0 {
+						if _, err := dc.deviceStart(ctx); err != nil {
+							t.Errorf("wave %d deviceStart: %v", wave, err)
+						}
+					} else {
+						if _, err := dc.deviceStop(ctx); err != nil {
+							t.Errorf("wave %d deviceStop: %v", wave, err)
+						}
+					}
+				}
+			}(worker)
+		}
+		// Concurrent status reader exercises nodeMu/devMu alongside mutations.
+		stopStatus := make(chan struct{})
+		statusDone := make(chan struct{})
+		go func() {
+			defer close(statusDone)
+			for {
+				select {
+				case <-stopStatus:
+					return
+				default:
+					_, _ = dc.fetchStatus()
+				}
+			}
+		}()
+
+		wg.Wait()
+		close(stopStatus)
+		<-statusDone
+
+		rep := fetchDaemonStatus(t, dc)
+		saved, err := prefs.Load(env.DataDir())
+		if err != nil {
+			t.Fatalf("wave %d prefs.Load: %v", wave, err)
+		}
+		if saved.Node.Enabled != rep.NodeEnabled || saved.Node.Enabled != rep.Running {
+			t.Fatalf("wave %d node state diverged: prefs.Node.Enabled=%v live=(NodeEnabled=%v Running=%v)",
+				wave, saved.Node.Enabled, rep.NodeEnabled, rep.Running)
+		}
+		if saved.Device.Enabled != rep.DeviceEnabled || saved.Device.Enabled != rep.Device.Running {
+			t.Fatalf("wave %d device state diverged: prefs.Device.Enabled=%v live=(DeviceEnabled=%v Device.Running=%v)",
+				wave, saved.Device.Enabled, rep.DeviceEnabled, rep.Device.Running)
+		}
+	}
+}
+
+// TestUnifiedDaemonExposeAddShutdownNoPhantomPrefs verifies that handleExposeAdd
+// never persists a phantom expose route into prefs.json when the supervisor or
+// exposeSupervisor is shutting down / rejects Upsert.
+func TestUnifiedDaemonExposeAddShutdownNoPhantomPrefs(t *testing.T) {
+	newBareSupervisor := func(t *testing.T) *daemonSupervisor {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		sup := newExposeSupervisor(ctx, exposeSupervisorConfig{
+			Relay:   func() string { return "tunn.sh" },
+			DataDir: env.DataDir,
+			Log:     io.Discard,
+			Start: func(wctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
+				p := newFakeExposeProc()
+				go func() {
+					p.writeStdout(fmt.Sprintf("tunn.sh expose active:\n  https://%s-room.expose.example.com\n", spec.Rule.Name))
+					<-wctx.Done()
+					p.finish(wctx.Err())
+				}()
+				return p, nil
+			},
+			Netmon: func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
+		})
+		t.Cleanup(sup.StopAll)
+		return &daemonSupervisor{
+			ctx:        ctx,
+			cancel:     cancel,
+			shutdownCh: make(chan struct{}),
+			exposeLog:  io.Discard,
+			exposeSup:  sup,
+		}
+	}
+
+	callExposeAdd := func(d *daemonSupervisor, name, target string) int {
+		body := fmt.Sprintf(`{"name":%q,"target":%q,"wait_ms":-1}`, name, target)
+		req := httptest.NewRequest(http.MethodPost, "/v1/expose/add", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		withUnixSocketContext(http.HandlerFunc(d.handleExposeAdd)).ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	t.Run("rejects_after_expose_stop_all_without_writing_prefs", func(t *testing.T) {
+		statusEnv(t)
+		saveTestPrefs(t, prefs.Default())
+
+		d := newBareSupervisor(t)
+		d.exposeSup.StopAll()
+
+		if code := callExposeAdd(d, "phantom", "3000"); code != http.StatusServiceUnavailable {
+			t.Fatalf("handleExposeAdd after StopAll status = %d, want 503", code)
+		}
+		saved, err := prefs.Load(env.DataDir())
+		if err != nil {
+			t.Fatalf("prefs.Load: %v", err)
+		}
+		if len(saved.Expose) != 0 {
+			t.Fatalf("prefs.Expose = %+v after rejected add during shutdown, want empty", saved.Expose)
+		}
+	})
+
+	t.Run("rejects_after_supervisor_ctx_cancel_without_writing_prefs", func(t *testing.T) {
+		statusEnv(t)
+		saveTestPrefs(t, prefs.Default())
+
+		d := newBareSupervisor(t)
+		d.cancel()
+
+		if code := callExposeAdd(d, "phantom-ctx", "3000"); code != http.StatusServiceUnavailable {
+			t.Fatalf("handleExposeAdd after ctx cancel status = %d, want 503", code)
+		}
+		saved, err := prefs.Load(env.DataDir())
+		if err != nil {
+			t.Fatalf("prefs.Load: %v", err)
+		}
+		if len(saved.Expose) != 0 {
+			t.Fatalf("prefs.Expose = %+v after rejected add on canceled ctx, want empty", saved.Expose)
+		}
+	})
+
+	t.Run("concurrent_add_and_shutdown_never_persists_rejected_routes", func(t *testing.T) {
+		for iter := range 12 {
+			statusEnv(t)
+			p := prefs.Default()
+			p.Expose = []prefs.ExposeRule{{Name: "keep", Target: "127.0.0.1:8080"}}
+			saveTestPrefs(t, p)
+
+			d := newBareSupervisor(t)
+			d.exposeSup.Upsert(p.Expose[0])
+
+			const nRoutes = 4
+			codes := make([]int, nRoutes)
+			startGate := make(chan struct{})
+			var wg sync.WaitGroup
+			for i := range nRoutes {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					<-startGate
+					name := fmt.Sprintf("route-%d", idx)
+					codes[idx] = callExposeAdd(d, name, fmt.Sprintf("%d", 3000+idx))
+				}(i)
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-startGate
+				d.cancel()
+				d.stopExpose()
+			}()
+
+			close(startGate)
+			wg.Wait()
+
+			saved, err := prefs.Load(env.DataDir())
+			if err != nil {
+				t.Fatalf("iter %d prefs.Load: %v", iter, err)
+			}
+			persisted := make(map[string]bool, len(saved.Expose))
+			for _, r := range saved.Expose {
+				persisted[r.Name] = true
+			}
+			if !persisted["keep"] {
+				t.Fatalf("iter %d lost pre-existing rule keep: %+v", iter, saved.Expose)
+			}
+			for i, code := range codes {
+				name := fmt.Sprintf("route-%d", i)
+				switch code {
+				case http.StatusServiceUnavailable:
+					if persisted[name] {
+						t.Fatalf("iter %d route %q returned 503 on shutdown but leaked into prefs.json: %+v", iter, name, saved.Expose)
+					}
+				case http.StatusOK:
+					if !persisted[name] {
+						t.Fatalf("iter %d route %q returned 200 OK but missing from prefs.json: %+v", iter, name, saved.Expose)
+					}
+				default:
+					t.Fatalf("iter %d route %q unexpected HTTP status %d", iter, name, code)
+				}
+			}
 		}
 	})
 }
