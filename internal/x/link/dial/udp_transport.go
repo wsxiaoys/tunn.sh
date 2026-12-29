@@ -288,6 +288,16 @@ func (u *udpTransport) initUDP(ctx context.Context, waiter *punchWaiter) error {
 	}
 	b := wireUDP(ctx, pc, nil)
 
+	// Arm quic.Transport's non-QUIC packet queue synchronously before
+	// publishing the bundle and returning. quic-go's handleNonQUICPacket drops
+	// non-QUIC datagrams arriving before the first ReadNonQUICPacket call
+	// allocates nonQUICPackets and sets readingNonQUICPackets=true, so
+	// starting readNonQUIC asynchronously races with immediate STUN replies,
+	// Geneve bind responses, and reverse PunchPing probes.
+	armCtx, armCancel := context.WithCancel(context.Background())
+	armCancel()
+	_, _, _ = b.tr.ReadNonQUICPacket(armCtx, nil)
+
 	u.udpMu.Lock()
 	if u.udpShutdown {
 		u.udpMu.Unlock()
