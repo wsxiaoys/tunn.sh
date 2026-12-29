@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 
 class TcpSshSocket implements SSHSocket {
   TcpSshSocket._(this._socket);
@@ -13,6 +14,12 @@ class TcpSshSocket implements SSHSocket {
     Duration? timeout,
   }) async {
     final socket = await Socket.connect(host, port, timeout: timeout);
+    try {
+      socket.setOption(SocketOption.tcpNoDelay, true);
+    } catch (_) {
+      socket.destroy();
+      rethrow;
+    }
     return TcpSshSocket._(socket);
   }
 
@@ -25,6 +32,10 @@ class TcpSshSocket implements SSHSocket {
       return null;
     }
   }
+
+  @visibleForTesting
+  Uint8List getRawOptionForTesting(RawSocketOption option) =>
+      _socket.getRawOption(option);
 
   @override
   Stream<Uint8List> get stream => _socket;
