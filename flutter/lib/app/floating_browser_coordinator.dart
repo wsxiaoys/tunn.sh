@@ -14,6 +14,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_prompt_delivery
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_upload_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:vt/vt.dart' show VtKey;
 
 /// Result of preparing a floating-browser launch or restore target.
 typedef FloatingBrowserLaunchTarget = ({
@@ -55,6 +56,9 @@ class FloatingBrowserCoordinator {
 
   bool _sendingComments = false;
   bool _disposed = false;
+  Timer? _pendingEnterTimer;
+  TerminalSessionController? _pendingEnterSession;
+  TerminalUploadController? _activeUploader;
 
   void _attach() {
     _browserWorkspace.rootTabState.addFloatingTabChangedListener(
@@ -285,7 +289,13 @@ class FloatingBrowserCoordinator {
     String? summary,
     required Future<void> Function() floatToTerminal,
   }) async {
-    if (_sendingComments || comments.isEmpty) {
+    if (_disposed ||
+        _sendingComments ||
+        comments.isEmpty ||
+        _browserWorkspace.isDisposed ||
+        tab.isDisposed ||
+        !_isMounted() ||
+        _browserWorkspace.rootTabState.floatingTabById(tab.id) != tab) {
       return false;
     }
     final session = _terminalSessionForNode(nodeId);
@@ -295,7 +305,13 @@ class FloatingBrowserCoordinator {
     _sendingComments = true;
     try {
       final uploadedPaths = await _uploadCommentScreenshots(session, comments);
-      if (uploadedPaths == null || !_isMounted()) {
+      if (uploadedPaths == null ||
+          _disposed ||
+          _browserWorkspace.isDisposed ||
+          tab.isDisposed ||
+          !_isMounted() ||
+          _browserWorkspace.rootTabState.floatingTabById(tab.id) != tab ||
+          !_workspaceController.sessions.contains(session)) {
         return false;
       }
       final prompt = formatWebPageCommentsPrompt(
@@ -306,7 +322,9 @@ class FloatingBrowserCoordinator {
       );
       tab.setComments(const <TerminalInlineComment>[]);
       await floatToTerminal();
-      if (!_isMounted()) {
+      if (_disposed ||
+          !_isMounted() ||
+          !_workspaceController.sessions.contains(session)) {
         return false;
       }
       _deliverCommentsToTerminal(session, prompt, comments.length);
@@ -320,6 +338,9 @@ class FloatingBrowserCoordinator {
     TerminalSessionController session,
     List<TerminalInlineComment> comments,
   ) async {
+    if (_disposed) {
+      return null;
+    }
     final screenshotComments = comments
         .where(
           (item) =>
@@ -342,10 +363,14 @@ class FloatingBrowserCoordinator {
       repository: _sftpRepository,
       openSftp: session.openSftp,
     );
+    _activeUploader = uploader;
     final uploadedPaths = <String, String>{};
     try {
       uploader.prepare(uploadFiles);
       await uploader.uploadAll();
+      if (_disposed || uploader.phase == TerminalUploadPhase.cancelled) {
+        return null;
+      }
       for (var i = 0; i < screenshotComments.length; i++) {
         final uploaded = uploader.items[i];
         final remotePath = uploaded.remotePath;
@@ -355,7 +380,7 @@ class FloatingBrowserCoordinator {
       }
       if (uploader.phase == TerminalUploadPhase.failed ||
           uploadedPaths.length != screenshotComments.length) {
-        if (_isMounted()) {
+        if (!_disposed && _isMounted()) {
           _showToast(
             uploader.error ?? 'Failed to upload annotated screenshot',
           );
@@ -364,7 +389,32 @@ class FloatingBrowserCoordinator {
       }
       return uploadedPaths;
     } finally {
+      if (identical(_activeUploader, uploader)) {
+        _activeUploader = null;
+      }
       uploader.dispose();
+    }
+  }
+
+  void _cancelPendingEnter() {
+    _pendingEnterTimer?.cancel();
+    _pendingEnterTimer = null;
+    _pendingEnterSession = null;
+  }
+
+  void _flushPendingEnterIfMatching(TerminalSessionController session) {
+    final wasActive = _pendingEnterTimer?.isActive ?? false;
+    final priorSession = _pendingEnterSession;
+    _cancelPendingEnter();
+    if (!wasActive) {
+      return;
+    }
+    if (!_disposed &&
+        _isMounted() &&
+        identical(priorSession, session) &&
+        _workspaceController.sessions.contains(session) &&
+        session.isConnected) {
+      session.sendKey(VtKey.enter);
     }
   }
 
@@ -377,12 +427,21 @@ class FloatingBrowserCoordinator {
     if (sender != null && sender(session, prompt, commentCount)) {
       return;
     }
-    sendTerminalLineWithDelayedEnter(
+    _flushPendingEnterIfMatching(session);
+    _pendingEnterSession = session;
+    _pendingEnterTimer = sendTerminalLineWithDelayedEnter(
       session,
       prompt,
-      shouldSubmitEnter: _isMounted,
+      shouldSubmitEnter: () =>
+          !_disposed &&
+          _isMounted() &&
+          _workspaceController.sessions.contains(session),
+      onEnterTimerFired: () {
+        _pendingEnterTimer = null;
+        _pendingEnterSession = null;
+      },
     );
-    if (_isMounted()) {
+    if (!_disposed && _isMounted()) {
       _showToast(
         'Sent $commentCount comment${commentCount == 1 ? '' : 's'} to agent',
       );
@@ -546,6 +605,12 @@ class FloatingBrowserCoordinator {
       return;
     }
     _disposed = true;
+    _cancelPendingEnter();
+    final uploader = _activeUploader;
+    _activeUploader = null;
+    if (uploader != null) {
+      unawaited(uploader.cancel());
+    }
     commentSender = null;
     _detach();
   }

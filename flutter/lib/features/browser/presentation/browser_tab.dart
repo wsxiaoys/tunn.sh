@@ -64,6 +64,10 @@ class BrowserTab extends ChangeNotifier {
 
   StreamSubscription<String>? _newTabSubscription;
   StreamSubscription<bool>? _chromeSubscription;
+  bool _disposed = false;
+
+  /// Whether [dispose] has been called on this tab.
+  bool get isDisposed => _disposed;
 
   /// Called with each `target="_blank"` URL this tab's web view asked to open
   /// in a new tab. Set by the owning workspace.
@@ -91,6 +95,9 @@ class BrowserTab extends ChangeNotifier {
   /// Binds this tab to [url]'s normalized bookmark slot, or clears ownership
   /// when null/empty.
   void setBookmarkUrl(String? url) {
+    if (_disposed) {
+      return;
+    }
     final next = _normalizeSlot(url);
     if (_bookmarkUrl == next) {
       return;
@@ -193,7 +200,7 @@ class BrowserTab extends ChangeNotifier {
 
   /// Navigates this tab to an already-resolved [url]. A blank URL is a no-op.
   Future<void> navigate(String url) {
-    if (url.isEmpty) {
+    if (_disposed || url.isEmpty) {
       return Future<void>.value();
     }
     if (url != _address) {
@@ -222,7 +229,7 @@ class BrowserTab extends ChangeNotifier {
   /// Expands this tab's chrome again (used when the page forces the bars back,
   /// e.g. on a tab switch).
   void expandChrome() {
-    if (!_chromeCollapsed) {
+    if (_disposed || !_chromeCollapsed) {
       return;
     }
     _chromeCollapsed = false;
@@ -241,7 +248,7 @@ class BrowserTab extends ChangeNotifier {
   /// Enters or leaves this tab's fullscreen (standalone) mode. A no-op (and no
   /// notify) when [value] already matches, so a repeated toggle is cheap.
   void setStandalone(bool value) {
-    if (_standalone == value) {
+    if (_disposed || _standalone == value) {
       return;
     }
     _standalone = value;
@@ -257,7 +264,7 @@ class BrowserTab extends ChangeNotifier {
 
   /// Toggles Comment mode for this tab while preserving any queued [comments].
   void setCommentModeEnabled(bool value) {
-    if (_commentModeEnabled == value) {
+    if (_disposed || _commentModeEnabled == value) {
       return;
     }
     _commentModeEnabled = value;
@@ -276,6 +283,9 @@ class BrowserTab extends ChangeNotifier {
   /// Replaces the queued inline comments for this tab and notifies listeners
   /// when the list changed.
   void setComments(List<TerminalInlineComment> comments) {
+    if (_disposed) {
+      return;
+    }
     final next = List<TerminalInlineComment>.unmodifiable(comments);
     if (listEquals(_comments, next)) {
       return;
@@ -308,6 +318,9 @@ class BrowserTab extends ChangeNotifier {
   /// the value (and notifies, so the menu reflects it at once) before the web
   /// view applies it. A no-op when the clamped zoom already matches.
   Future<void> setPageZoom(double zoom) {
+    if (_disposed) {
+      return Future<void>.value();
+    }
     final clamped = zoom.clamp(minPageZoom, maxPageZoom);
     if (_pageZoom == clamped) {
       return Future<void>.value();
@@ -361,6 +374,9 @@ class BrowserTab extends ChangeNotifier {
   /// Clears the last load error and re-navigates to the failed URL (or the
   /// current one), so the Retry button recovers a transient failure.
   Future<void> retry() {
+    if (_disposed) {
+      return Future<void>.value();
+    }
     final failure = lastError;
     driver.clearError();
     final target = (failure != null && failure.url.isNotEmpty)
@@ -376,6 +392,9 @@ class BrowserTab extends ChangeNotifier {
   }
 
   void _onDriverChanged() {
+    if (_disposed) {
+      return;
+    }
     final navigation = _navigation;
     final error = driver.error.value;
     if (navigation != null && navigation.url.isNotEmpty) {
@@ -417,10 +436,15 @@ class BrowserTab extends ChangeNotifier {
     notifyListeners();
   }
 
-  void _onOpenNewTab(String url) => onOpenNewTab?.call(url);
+  void _onOpenNewTab(String url) {
+    if (_disposed) {
+      return;
+    }
+    onOpenNewTab?.call(url);
+  }
 
   void _onChromeCollapsed(bool collapsed) {
-    if (_chromeCollapsed == collapsed) {
+    if (_disposed || _chromeCollapsed == collapsed) {
       return;
     }
     _chromeCollapsed = collapsed;
@@ -429,8 +453,15 @@ class BrowserTab extends ChangeNotifier {
 
   @override
   void dispose() {
+    if (_disposed) {
+      return;
+    }
+    _disposed = true;
+    onOpenNewTab = null;
     unawaited(_newTabSubscription?.cancel());
+    _newTabSubscription = null;
     unawaited(_chromeSubscription?.cancel());
+    _chromeSubscription = null;
     driver.navigation.removeListener(_onDriverChanged);
     driver.error.removeListener(_onDriverChanged);
     _progress.dispose();
