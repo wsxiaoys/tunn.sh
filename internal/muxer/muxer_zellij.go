@@ -76,28 +76,6 @@ func zellijArgs(shell string, actionArgs ...string) []string {
 	return append([]string{"action"}, actionArgs...)
 }
 
-// Cwd asks zellij for the focused non-plugin pane's working directory.
-func (zellijMuxer) Cwd(ctx context.Context, q Query) string {
-	out, err := runContext(ctx, "zellij", zellijArgs(q.Shell, "list-panes", "--json")...)
-	if err != nil {
-		return ""
-	}
-	return zellijPaneCwd(out)
-}
-
-func zellijPaneCwd(out []byte) string {
-	for _, p := range zellijPanes(out) {
-		if p.IsPlugin || !p.Focused {
-			continue
-		}
-		if d := dir(p.Cwd); d != "" {
-			return d
-		}
-		return dir(p.CwdAlt)
-	}
-	return ""
-}
-
 // zellijProgramStatus is one entry of Zellij 0.46+'s `program_status` array on
 // `zellij action list-panes --json` (e.g.
 // {"id": null, "state": "Blocked", "kind": "Permission", "app": "claude", "msg": "Allow git push?"}).
@@ -185,13 +163,6 @@ func zellijCommandLabel(cmd string) string {
 		return ""
 	}
 	return normalizeTabLabel(prog)
-}
-
-// zellijPanes reads `zellij action list-panes --json`. Recent zellij prints a
-// bare array; older builds wrap it in {"panes":[…]}.
-func zellijPanes(out []byte) []zellijPane {
-	panes, _ := zellijPanesErr(out)
-	return panes
 }
 
 // zellijPanesErr reads `zellij action list-panes --json`, distinguishing a

@@ -109,9 +109,6 @@ func TestRexProviderRegistry(t *testing.T) {
 	if got := found.ChildEnv(); got != nil {
 		t.Errorf("rex ChildEnv = %v, want nil", got)
 	}
-	if got := found.Cwd(context.Background(), Query{}); got != "" {
-		t.Errorf("rex Cwd = %q, want empty", got)
-	}
 	for _, k := range []string{"REX_SERVER", "REX_BLOCK", "REX_ANYTHING"} {
 		if !found.StripEnv(k) || !NestingEnv(k) {
 			t.Errorf("NestingEnv/StripEnv(%q) = false, want true", k)

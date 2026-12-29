@@ -203,9 +203,9 @@ func TestTuiosWindowStatusNoForkForNonBlocked(t *testing.T) {
 		{"none", "", nil},
 		{"bogus", "", nil},
 	} {
-		got := tuiosWindowStatus(ctx, "work", tuiosWindow{WindowID: "w", AgentState: tc.agentState, AgentMessage: tc.msg})
+		got, _, _ := tuiosWindowStatusMeta(ctx, "work", tuiosWindow{WindowID: "w", AgentState: tc.agentState, AgentMessage: tc.msg})
 		if (got == nil) != (tc.want == nil) || (got != nil && *got != *tc.want) {
-			t.Errorf("tuiosWindowStatus(%q) = %+v, want %+v", tc.agentState, got, tc.want)
+			t.Errorf("tuiosWindowStatusMeta(%q) = %+v, want %+v", tc.agentState, got, tc.want)
 		}
 	}
 	if len(ran) != 0 {
@@ -217,7 +217,7 @@ func TestTuiosWindowStatusNoForkForNonBlocked(t *testing.T) {
 		ran = append(ran, strings.TrimSpace(name+" "+strings.Join(args, " ")))
 		return []byte(`{"state":"needs_input","blocked_by":"question","message":"Which branch?","program_status":[]}`), nil
 	})
-	got := tuiosWindowStatus(ctx, "work", tuiosWindow{WindowID: "w", AgentState: "needs_input", AgentMessage: "stale"})
+	got, _, _ := tuiosWindowStatusMeta(ctx, "work", tuiosWindow{WindowID: "w", AgentState: "needs_input", AgentMessage: "stale"})
 	want := AgentStatus{State: "blocked", Kind: "question", Msg: "Which branch?"}
 	if got == nil || *got != want {
 		t.Errorf("blocked status = %+v, want %+v", got, want)
@@ -227,7 +227,7 @@ func TestTuiosWindowStatusNoForkForNonBlocked(t *testing.T) {
 	withRun(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
 		return []byte(`{"state":"working","message":"Compiling","program_status":[{"state":"working","msg":"Compiling"}]}`), nil
 	})
-	got = tuiosWindowStatus(ctx, "work", tuiosWindow{WindowID: "w", AgentState: "needs_input", AgentMessage: "Approve?"})
+	got, _, _ = tuiosWindowStatusMeta(ctx, "work", tuiosWindow{WindowID: "w", AgentState: "needs_input", AgentMessage: "Approve?"})
 	want = AgentStatus{State: "blocked", Msg: "Approve?"}
 	if got == nil || *got != want {
 		t.Errorf("blocked status with non-blocked full = %+v, want %+v", got, want)
@@ -245,10 +245,10 @@ func TestTuiosAgentStatusFoldsProgramStatus(t *testing.T) {
 			{"state":"blocked","kind":"permission","app":"build","msg":"Allow rm -rf?"}
 		]}`), nil
 	})
-	got := tuiosAgentStatus(context.Background(), "work", "w")
+	got, _, _ := tuiosAgentStatusMeta(context.Background(), "work", "w")
 	want := AgentStatus{State: "blocked", Kind: "permission", Msg: "Allow rm -rf?"}
 	if got == nil || *got != want {
-		t.Fatalf("tuiosAgentStatus = %+v, want %+v", got, want)
+		t.Fatalf("tuiosAgentStatusMeta = %+v, want %+v", got, want)
 	}
 
 	// Older working program_status must not beat a hook-sourced needs_input.
@@ -257,19 +257,19 @@ func TestTuiosAgentStatusFoldsProgramStatus(t *testing.T) {
 			{"state":"working","app":"build","msg":"Compiling"}
 		]}`), nil
 	})
-	got = tuiosAgentStatus(context.Background(), "work", "w")
+	got, _, _ = tuiosAgentStatusMeta(context.Background(), "work", "w")
 	want = AgentStatus{State: "blocked", Kind: "permission", Msg: "Allow push?"}
 	if got == nil || *got != want {
-		t.Fatalf("tuiosAgentStatus (working program_status + hook blocked) = %+v, want %+v", got, want)
+		t.Fatalf("tuiosAgentStatusMeta (working program_status + hook blocked) = %+v, want %+v", got, want)
 	}
 
 	withRun(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
 		return []byte(`{"state":"needs_input","blocked_by":"auth","message":"Sign in","program_status":[]}`), nil
 	})
-	got = tuiosAgentStatus(context.Background(), "work", "w")
+	got, _, _ = tuiosAgentStatusMeta(context.Background(), "work", "w")
 	want = AgentStatus{State: "blocked", Kind: "auth", Msg: "Sign in"}
 	if got == nil || *got != want {
-		t.Fatalf("tuiosAgentStatus (hook) = %+v, want %+v", got, want)
+		t.Fatalf("tuiosAgentStatusMeta (hook) = %+v, want %+v", got, want)
 	}
 
 	// Higher-priority program_status must overwrite a lower-priority record'''s app
@@ -291,8 +291,8 @@ func TestTuiosAgentStatusFoldsProgramStatus(t *testing.T) {
 	withRun(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
 		return noneBytes, nil
 	})
-	if got := tuiosAgentStatus(context.Background(), "work", "w"); got != nil {
-		t.Fatalf("tuiosAgentStatus(none fixture) = %+v, want nil", got)
+	if got, _, _ := tuiosAgentStatusMeta(context.Background(), "work", "w"); got != nil {
+		t.Fatalf("tuiosAgentStatusMeta(none fixture) = %+v, want nil", got)
 	}
 }
 
@@ -352,88 +352,6 @@ func TestTuiosSessionFlag(t *testing.T) {
 		if got := tuiosSessionFlag(in); got != want {
 			t.Errorf("tuiosSessionFlag(%q) = %q, want %q", in, got, want)
 		}
-	}
-}
-
-// TestTuiosFocusedCwd verifies tuiosFocusedCwd reads the focused window's
-// directory, passes -s when a session is given, and returns "" on errors or
-// when no window is focused.
-func TestTuiosFocusedCwd(t *testing.T) {
-	listBytes := readTuiosFixture(t, "tuios_list_windows.json")
-	d1 := t.TempDir()
-	d2 := t.TempDir()
-	distinctBytes, err := json.Marshal(struct {
-		Windows []tuiosWindow `json:"windows"`
-	}{
-		Windows: []tuiosWindow{
-			{WindowID: "w1", Focused: false, Cwd: d1},
-			{WindowID: "w2", Focused: true, Cwd: d2},
-		},
-	})
-	if err != nil {
-		t.Fatalf("marshal distinct: %v", err)
-	}
-
-	for _, tc := range []struct {
-		name     string
-		session  string
-		out      []byte
-		runErr   error
-		wantCall string
-		wantCwd  string
-	}{
-		{
-			name:     "fixture with session",
-			session:  "work",
-			out:      listBytes,
-			wantCall: "tuios list-windows -s work --json",
-			wantCwd:  "/tmp",
-		},
-		{
-			name:     "focused window dir without session",
-			session:  "",
-			out:      distinctBytes,
-			wantCall: "tuios list-windows --json",
-			wantCwd:  d2,
-		},
-		{
-			name:     "no focused window",
-			session:  "work",
-			out:      []byte(`{"windows":[{"window_id":"w1","focused":false,"cwd":"/tmp"}]}`),
-			wantCall: "tuios list-windows -s work --json",
-			wantCwd:  "",
-		},
-		{
-			name:     "malformed json",
-			session:  "work",
-			out:      []byte(`{not json`),
-			wantCall: "tuios list-windows -s work --json",
-			wantCwd:  "",
-		},
-		{
-			name:     "command error",
-			session:  "work",
-			runErr:   errors.New("daemon down"),
-			wantCall: "tuios list-windows -s work --json",
-			wantCwd:  "",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if tc.name == "fixture with session" && runtime.GOOS == "windows" {
-				t.Skip("fixture uses POSIX /tmp cwd")
-			}
-			var gotCall string
-			withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
-				gotCall = strings.TrimSpace(name + " " + strings.Join(args, " "))
-				return tc.out, tc.runErr
-			})
-			if got := tuiosFocusedCwd(context.Background(), tc.session); got != tc.wantCwd {
-				t.Errorf("tuiosFocusedCwd = %q, want %q", got, tc.wantCwd)
-			}
-			if gotCall != tc.wantCall {
-				t.Errorf("command = %q, want %q", gotCall, tc.wantCall)
-			}
-		})
 	}
 }
 

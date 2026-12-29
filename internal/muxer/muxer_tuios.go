@@ -150,11 +150,6 @@ func (tuiosMuxer) ChildEnv() []string {
 	return nil
 }
 
-// Cwd asks tuios for the focused window's folder via `tuios list-windows`.
-func (tuiosMuxer) Cwd(ctx context.Context, q Query) string {
-	return tuiosFocusedCwd(ctx, tuiosSessionFlag(q.Shell))
-}
-
 // tuiosWindow is one entry of `tuios list-windows --json`. `agent_state` is the
 // collapsed pane state in tuios's own vocabulary (idle / working / done /
 // needs_input / errored / none), not OSC 7501's; `agent_message` is its
@@ -235,16 +230,12 @@ func tuiosWindowLabelInput(win tuiosWindow, shell, agent, statusTitle string) ta
 	}
 }
 
-// tuiosWindowStatus reads one window's agent status. `list-windows` carries
+// tuiosWindowStatusMeta reads one window's agent status along with any
+// agent app and status title from `get-agent-state`. `list-windows` carries
 // only the collapsed state and message, so the cheap path builds from those; a
 // blocked window — the only state whose `kind` matters — forks
 // `tuios get-agent-state --json`, whose program_status records are read
 // through rawStatus so the kind (permission / question / auth) survives.
-func tuiosWindowStatus(ctx context.Context, session string, win tuiosWindow) *AgentStatus {
-	st, _, _ := tuiosWindowStatusMeta(ctx, session, win)
-	return st
-}
-
 func tuiosWindowStatusMeta(ctx context.Context, session string, win tuiosWindow) (*AgentStatus, string, string) {
 	state := tuiosState(win.AgentState)
 	if state == "" {
@@ -290,16 +281,12 @@ type tuiosAgentState struct {
 	ProgramStatus []tuiosProgramStatus `json:"program_status"`
 }
 
-// tuiosAgentStatus reads one window's full agent state. The program_status
-// records (raw OSC 7501 reports) and the collapsed state/blocked_by (e.g.
-// harness hook) are folded together by priority, so a blocked report from
-// either source is never hidden behind a working one. Returns nil when nothing
-// names a state on either path.
-func tuiosAgentStatus(ctx context.Context, session, window string) *AgentStatus {
-	st, _, _ := tuiosAgentStatusMeta(ctx, session, window)
-	return st
-}
-
+// tuiosAgentStatusMeta reads one window's full agent state along with the
+// winning app and status title. The program_status records (raw OSC 7501
+// reports) and the collapsed state/blocked_by (e.g. harness hook) are folded
+// together by priority, so a blocked report from either source is never hidden
+// behind a working one. Returns nil status when nothing names a state on
+// either path.
 func tuiosAgentStatusMeta(ctx context.Context, session, window string) (*AgentStatus, string, string) {
 	args := []string{"get-agent-state", "-w", window}
 	if session != "" {
@@ -353,31 +340,6 @@ func tuiosKind(blockedBy string) string {
 		return "permission"
 	case "question", "auth":
 		return blockedBy
-	}
-	return ""
-}
-
-// tuiosFocusedCwd reads the focused window's folder from `tuios list-windows`.
-func tuiosFocusedCwd(ctx context.Context, session string) string {
-	args := []string{"list-windows"}
-	if session != "" {
-		args = append(args, "-s", session)
-	}
-	args = append(args, "--json")
-	out, err := runContext(ctx, "tuios", args...)
-	if err != nil {
-		return ""
-	}
-	var got struct {
-		Windows []tuiosWindow `json:"windows"`
-	}
-	if json.Unmarshal(out, &got) != nil {
-		return ""
-	}
-	for _, win := range got.Windows {
-		if win.Focused {
-			return dir(win.Cwd)
-		}
 	}
 	return ""
 }

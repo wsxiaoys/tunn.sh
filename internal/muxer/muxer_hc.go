@@ -43,10 +43,6 @@ func (hcMuxer) StripEnv(key string) bool {
 
 func (hcMuxer) ChildEnv() []string { return nil }
 
-// Cwd returns "" because hc has no focused pane to query; the picked unit's
-// own cwd comes back from Tabs, and termState falls back to procTermCwd.
-func (hcMuxer) Cwd(context.Context, Query) string { return "" }
-
 // Tabs lists hc's live terminals as flat units (empty Workspace) via the
 // persistent framed hcHub. Because hc has no shared focus, Active simply
 // follows the session's remembered pick (q.Unit).

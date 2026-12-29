@@ -127,8 +127,7 @@ type NewTabOpts struct {
 //     attachment).
 //   - ChildEnv: returns any environment variables a child session running this
 //     muxer needs re-exported after StripEnv has scrubbed the parent's env.
-//   - Cwd: asks the muxer for the focused pane's folder, or "" when unknown.
-//   - Tabs: lists the session's tabs and (when q.needCwd is true) the focused
+//   - Tabs: lists the session's tabs and (when q.NeedCwd is true) the focused
 //     tab's folder.
 //   - SelectTab / NewTab / CloseTab: drive the muxer's tabs from a client,
 //     returning the next remembered unit selection for the session.
@@ -137,7 +136,6 @@ type Muxer interface {
 	AttachCmd() string
 	StripEnv(key string) bool
 	ChildEnv() []string
-	Cwd(ctx context.Context, q Query) string
 	Tabs(ctx context.Context, q Query) ([]Tab, string, error)
 	SelectTab(ctx context.Context, q Query, id string) (nextUnit string, err error)
 	NewTab(ctx context.Context, q Query, opts NewTabOpts) (nextUnit string, err error)
@@ -631,15 +629,6 @@ func (s *tabStatusMemoryStore) apply(muxerName string, tabs []Tab) {
 			delete(s.entries, k)
 		}
 	}
-}
-
-// muxerCwd asks the muxer this terminal runs, if any, for its focused pane.
-func muxerCwd(ctx context.Context, q Query) string {
-	q.NeedCwd = true
-	if m := Active(ctx, q); m != nil {
-		return m.Cwd(ctx, q)
-	}
-	return ""
 }
 
 // DoTabAction runs one tab action ("select", "new", "close") on the muxer

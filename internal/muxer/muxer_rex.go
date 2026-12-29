@@ -55,10 +55,6 @@ func (rexMuxer) StripEnv(key string) bool {
 
 func (rexMuxer) ChildEnv() []string { return nil }
 
-// Cwd returns "" because rex has no focused-pane query; the picked unit's
-// own cwd comes back from Tabs, and termState falls back to procTermCwd.
-func (rexMuxer) Cwd(context.Context, Query) string { return "" }
-
 // rexSessionRow is one session entry from session.list / session.attach_all.
 type rexSessionRow struct {
 	SessionID string `json:"session_id"`

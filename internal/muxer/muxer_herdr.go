@@ -34,10 +34,6 @@ func (herdrMuxer) ChildEnv() []string {
 	return nil
 }
 
-func (herdrMuxer) Cwd(ctx context.Context, _ Query) string {
-	return herdrCwd(ctx)
-}
-
 // Tabs lists herdr's attach units — one per pane — and (when q.NeedCwd is
 // true) the folder the selected unit is in. A herdr unit is a pane, not a tab:
 // `herdr terminal attach` binds one terminal, so a split tab is two units.
@@ -545,21 +541,9 @@ func activeUnitCwd(units []Tab) string {
 	return ""
 }
 
-// herdrTabsParse reads `herdr tab list`: result.tabs, each with the tab's
+// herdrTabsParseErr reads `herdr tab list`: result.tabs, each with the tab's
 // opaque id, its workspace, its label, whether it is focused, and its OSC 7501
 // status — its own, folded together with any pane status it carries.
-func herdrTabsParse(out []byte) []Tab {
-	parsed, _ := herdrTabsParseErr(out)
-	if len(parsed) == 0 {
-		return nil
-	}
-	tabs := make([]Tab, len(parsed))
-	for i, p := range parsed {
-		tabs[i] = p.tab
-	}
-	return tabs
-}
-
 func herdrTabsParseErr(out []byte) ([]herdrParsedTab, error) {
 	var got struct {
 		Result struct {
