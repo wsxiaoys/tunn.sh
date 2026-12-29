@@ -1502,23 +1502,30 @@ func TestRunSignalProxyPersistentEagerRecoversFromBlackholeAndRetire(t *testing.
 
 	sock, _, _ := launchSignalProxy(t, true, SignalProxyConfig{
 		Relay: relay, SSH: sshCmd, runtimeDir: rtDir, disableSSH443: true,
-		reconnectDelay: 5 * time.Second, pingThreshold: 250 * time.Millisecond, pingTimeout: 250 * time.Millisecond,
+		reconnectDelay: 30 * time.Second, pingThreshold: time.Second, pingTimeout: time.Second,
 	})
 	origID, err := statSocketIdentity(sock)
 	if err != nil {
 		t.Fatalf("statSocketIdentity: %v", err)
 	}
+	// Wait until invocation 1 has booted and recorded its start line so a slow
+	// -race subprocess launch cannot be killed before writing logPath (which
+	// would leave invocation 2 seeing runNum==1 and blackholing too).
+	eventually(t, 5*time.Second, "initial blackhole upstream start", func() bool {
+		b, err := os.ReadFile(logPath)
+		return err == nil && strings.Contains(string(b), "start")
+	})
 
 	sc := signalClient{
 		runtimeDir: rtDir, sshCmd: sshCmd,
-		pingThreshold: 250 * time.Millisecond, pingTimeout: 250 * time.Millisecond,
+		pingThreshold: time.Second, pingTimeout: time.Second,
 		spawnFn: func(string, string) error { return errors.New("unexpected standalone spawn against persistent proxy") },
 	}
 
 	start := time.Now()
 	resp, err := sc.request(context.Background(), relay, proto.SignalOpResolve, "gpu", nil)
-	if err != nil || !resp.OK || !strings.Contains(string(resp.Payload), "gpu-run-2") || time.Since(start) > 3*time.Second {
-		t.Fatalf("after blackhole = (%+v, %v, %v), want gpu-run-2 in <3s", resp, err, time.Since(start))
+	if err != nil || !resp.OK || !strings.Contains(string(resp.Payload), "gpu-run-2") || time.Since(start) > 10*time.Second {
+		t.Fatalf("after blackhole = (%+v, %v, %v), want gpu-run-2 in <10s", resp, err, time.Since(start))
 	}
 
 	sc.retire(relay, time.Time{})

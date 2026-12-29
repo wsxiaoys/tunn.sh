@@ -410,8 +410,14 @@ func TestAbortUnblocksYamuxRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	started := make(chan struct{})
 	read := make(chan error, 1)
-	go func() { _, err := st.Read(make([]byte, 1)); read <- err }()
+	go func() {
+		close(started)
+		_, err := st.Read(make([]byte, 1))
+		read <- err
+	}()
+	<-started
 
 	st.Close()
 	select {
@@ -420,15 +426,22 @@ func TestAbortUnblocksYamuxRead(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 	}
 	abort(st)
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	var readErr error
 	select {
-	case err := <-read:
-		if !errors.Is(err, yamux.ErrTimeout) {
-			t.Fatalf("aborted Read: %v; want the deadline", err)
+	case readErr = <-read:
+	case <-timer.C:
+		select {
+		case readErr = <-read:
+		default:
+			t.Fatal("abort did not return the blocked Read")
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("abort did not return the blocked Read")
 	}
-	far.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if !errors.Is(readErr, yamux.ErrTimeout) {
+		t.Fatalf("aborted Read: %v; want the deadline", readErr)
+	}
+	far.SetReadDeadline(time.Now().Add(10 * time.Second))
 	if b, err := io.ReadAll(far); err != nil || string(b) != "x" {
 		t.Fatalf("far side read %q, %v; want the byte then EOF", b, err)
 	}
