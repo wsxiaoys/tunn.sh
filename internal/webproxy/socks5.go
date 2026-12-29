@@ -67,31 +67,24 @@ func socks5Dial(ctx context.Context, proxyAddr, host string, port int) (net.Conn
 	if err != nil {
 		return nil, fmt.Errorf("socks5: dial proxy %s: %w", proxyAddr, err)
 	}
-	deadline := time.Now().Add(socks5HandshakeTimeout)
-	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
-		deadline = dl
-	}
-	if err := conn.SetDeadline(deadline); err != nil {
+	if err := conn.SetDeadline(time.Now().Add(socks5HandshakeTimeout)); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("socks5: set handshake deadline: %w", err)
 	}
-	// Abort the handshake the instant ctx is cancelled, so a request the
-	// browser abandoned does not pin conn until the deadline.
-	abort := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.Close()
-		case <-abort:
-		}
-	}()
+	// Abort the handshake the instant ctx is cancelled or its deadline expires.
+	// Keeping conn's deadline at socks5HandshakeTimeout avoids racing netpoll's
+	// deadline timer against ctx's timer (which could otherwise surface
+	// os.ErrDeadlineExceeded before ctx.Err() becomes non-nil).
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
 	err = socks5Handshake(conn, host, port)
-	close(abort)
+	if !stop() {
+		_ = conn.Close()
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		_ = conn.Close()
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
 		return nil, err
 	}
 	// Clear the handshake deadline: the tunnel itself may idle for a long time.

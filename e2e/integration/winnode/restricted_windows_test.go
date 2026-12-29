@@ -169,12 +169,19 @@ func runReplaceHelper() error {
 	if !bytes.Equal(got, want) {
 		return fmt.Errorf("dst mismatch: got %q, want %q", got, want)
 	}
-	bak := dst + ".old." + strconv.Itoa(os.Getpid())
-	if _, err := os.Stat(bak); err != nil {
-		return fmt.Errorf("expected %s backup while locked: %w", bak, err)
+	pidPrefix := dst + ".old." + strconv.Itoa(os.Getpid()) + "."
+	baks, err := filepath.Glob(pidPrefix + "*")
+	if err != nil {
+		return fmt.Errorf("glob backups %s*: %w", pidPrefix, err)
+	}
+	if len(baks) != 1 {
+		return fmt.Errorf("expected 1 unique %s<hex> backup while locked, got %v", pidPrefix, baks)
 	}
 	if _, err := os.Stat(dst + ".old"); !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("unexpected fixed .old backup after replace: %v", err)
+	}
+	if _, err := os.Stat(dst + ".old." + strconv.Itoa(os.Getpid())); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("unexpected bare .old.<pid> backup after replace: %v", err)
 	}
 	return nil
 }
@@ -953,7 +960,7 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 		})
 	})
 
-	// 6. Self-upgrade binary swap (.old.<pid> rename) strictly under tunn_lowpriv.
+	// 6. Self-upgrade binary swap (.old.<pid>.<hex> rename) strictly under tunn_lowpriv.
 	t.Run("SelfUpgradeBinarySwapLowPriv", func(t *testing.T) {
 		selfExe, err := os.Executable()
 		if err != nil {

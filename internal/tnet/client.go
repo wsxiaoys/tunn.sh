@@ -101,6 +101,7 @@ type Client struct {
 	resolveDirect      func(ctx context.Context, host string) (netip.Addr, error)
 	onBypassIP         func(ip netip.Addr)
 	store              StateStore
+	explicitRelay      bool
 	explicitHostKeyPin bool
 
 	pool      *relayssh.RelayPool
@@ -187,6 +188,7 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 		privateKeyPEM string
 		paired        bool
 		relay         = strings.TrimSpace(cfg.Relay)
+		explicitRelay = relay != ""
 		room          = cfg.Room
 		deviceName    = cfg.DeviceName
 	)
@@ -282,6 +284,7 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 		resolveDirect:      cfg.ResolveDirect,
 		onBypassIP:         cfg.OnBypassIP,
 		store:              store,
+		explicitRelay:      explicitRelay,
 		explicitHostKeyPin: explicitHostKeyPin,
 		pool:               pool,
 		cache:              cache,
