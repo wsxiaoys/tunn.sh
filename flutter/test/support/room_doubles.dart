@@ -76,11 +76,6 @@ class InMemoryRoomRepository implements RoomRepository {
   }
 
   @override
-  Future<void> saveIdentity(RoomIdentity nextIdentity) async {
-    identity = nextIdentity;
-  }
-
-  @override
   Future<void> clearIdentity() async {
     identity = null;
     paired = false;

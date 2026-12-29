@@ -8,30 +8,40 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"tunn.sh/internal/exit"
+	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
 )
 
 const libtunnDartFFIContractPath = "../../testdata/contracts/libtunn_dart_ffi.json"
 
 type libtunnDartFFIContractDoc struct {
-	Version        int                  `json:"version"`
-	Contract       string               `json:"contract"`
-	DialStart      []dartFFIContractRow `json:"dial_start"`
-	DialEvents     []dartFFIContractRow `json:"dial_events"`
-	SocksInputs    socksInputContract   `json:"socks_inputs"`
-	SocksStart     []dartFFIContractRow `json:"socks_start"`
-	SocksAck       []dartFFIContractRow `json:"socks_ack"`
-	SocksSetExit   []dartFFIContractRow `json:"socks_set_exit"`
-	SocksSetRoute  []dartFFIContractRow `json:"socks_set_exit_route"`
-	SocksReset     []dartFFIContractRow `json:"socks_reset"`
-	RoomInfoReply  []dartFFIContractRow `json:"room_info_reply"`
-	RoomWatchStart []dartFFIContractRow `json:"room_watch_start"`
-	RelayExec      []dartFFIContractRow `json:"relay_exec"`
-	RelayReset     []dartFFIContractRow `json:"relay_reset"`
+	Version                int                  `json:"version"`
+	Contract               string               `json:"contract"`
+	DialStart              []dartFFIContractRow `json:"dial_start"`
+	DialEvents             []dartFFIContractRow `json:"dial_events"`
+	SocksInputs            socksInputContract   `json:"socks_inputs"`
+	SocksStart             []dartFFIContractRow `json:"socks_start"`
+	SocksAck               []dartFFIContractRow `json:"socks_ack"`
+	SocksSetExit           []dartFFIContractRow `json:"socks_set_exit"`
+	SocksSetRoute          []dartFFIContractRow `json:"socks_set_exit_route"`
+	SocksReset             []dartFFIContractRow `json:"socks_reset"`
+	RoomInfoReply          []dartFFIContractRow `json:"room_info_reply"`
+	RoomWatchStart         []dartFFIContractRow `json:"room_watch_start"`
+	RelayExec              []dartFFIContractRow `json:"relay_exec"`
+	RelayReset             []dartFFIContractRow `json:"relay_reset"`
+	HardwareKeySpec        []dartFFIContractRow `json:"hardware_key_spec"`
+	PairStart              []dartFFIContractRow `json:"pair_start"`
+	PairEvents             []dartFFIContractRow `json:"pair_events"`
+	Ed25519GenerateRequest json.RawMessage      `json:"ed25519_generate_request"`
+	Ed25519Generate        []dartFFIContractRow `json:"ed25519_generate"`
+	NetifaceInputs         json.RawMessage      `json:"netiface_inputs"`
+	NetifaceSet            []dartFFIContractRow `json:"netiface_set"`
+	OpenRoomAgentsBlob     []dartFFIContractRow `json:"open_room_agents_blob"`
 }
 
 type socksInputContract struct {
@@ -58,7 +68,18 @@ func buildLibtunnDartFFIContract(t *testing.T) libtunnDartFFIContractDoc {
 	t.Helper()
 
 	const sampleHostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+	const sampleP256PubKey = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBAx/zDIcdxGSA9vnmGSQfk8KAZF3id6i1HMVMaUqIuK6wXZtIeRhfXL7vvh9bt8tj4C1JpVuPCwXAfFrfzEVAMY="
+	const sampleP256Fingerprint = "SHA256:cu/nYeeXTacpwdWMjZQeswzfAQtE7Z5+nPtuCVCEH/o"
+	const sampleEd25519Fingerprint = "SHA256:2iD8f2P6g6q2d3G0jL4mN9pQ1rS5tU7vW9xY1zA3bC5"
+	const sampleEd25519PrivateKeyPEM = "-----BEGIN OPENSSH PRIVATE KEY-----\n" +
+		"b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n" +
+		"QyNTUxOQAAACAprLrhQbzK8LJeGrTTTgvHN45SbQ/+EsiXlLyTJppt1wAAAJA0M2M0NDM0\n" +
+		"NAAAAAtzc2gtZWQyNTUxOQAAACAprLrhQbzK8LJeGrTTTgvHN45SbQ/+EsiXlLyTJppt1w\n" +
+		"AAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACprLrhQbzK8LJeGrTTTgvH\n" +
+		"N45SbQ/+EsiXlLyTJppt1wAAAAh0dW5uLWlvcwECAwQF\n" +
+		"-----END OPENSSH PRIVATE KEY-----\n"
 	const sampleRoomJSON = `{"room":"calm-otter-42","self":"dev","nodes":[{"name":"workstation-a","status":"online","note":""}]}`
+	progress45 := uint8(45)
 
 	return libtunnDartFFIContractDoc{
 		Version:  1,
@@ -299,6 +320,198 @@ func buildLibtunnDartFFIContract(t *testing.T) libtunnDartFFIContractDoc {
 				Wire:        rawFromJSONString(t, relayReset()),
 			},
 		},
+		HardwareKeySpec: []dartFFIContractRow{
+			{
+				Name:        "valid",
+				Description: "Valid hardware NIST P-256 key specifier accepted by parseHardwareKeySpec",
+				ExpectOK:    true,
+				Wire: rawFromJSONString(t, jsonString(hardwareKeySpec{
+					KeyID:            "tunn-device-01",
+					PublicKeyOpenSSH: sampleP256PubKey,
+				})),
+			},
+			{
+				Name:        "error_unknown_field",
+				Description: "Hardware key specifier with an unknown field is rejected fail-closed",
+				ExpectOK:    false,
+				Wire: rawFromJSONString(t, jsonString(map[string]string{
+					"hw_key_id":             "tunn-device-01",
+					"hw_public_key_openssh": sampleP256PubKey,
+					"unexpected_field":      "reject-me",
+				})),
+			},
+			{
+				Name:        "error_empty_key_id",
+				Description: "Hardware key specifier with empty hw_key_id is rejected",
+				ExpectOK:    false,
+				Wire: rawFromJSONString(t, jsonString(hardwareKeySpec{
+					KeyID:            "",
+					PublicKeyOpenSSH: sampleP256PubKey,
+				})),
+			},
+			{
+				Name:        "error_non_p256_key",
+				Description: "Hardware key specifier with non-P-256 Ed25519 key is rejected",
+				ExpectOK:    false,
+				Wire: rawFromJSONString(t, jsonString(hardwareKeySpec{
+					KeyID:            "tunn-device-01",
+					PublicKeyOpenSSH: sampleHostKey,
+				})),
+			},
+		},
+		PairStart: []dartFFIContractRow{
+			{
+				Name:        "ok",
+				Description: "tunn_pair_start started background pairing session with string id",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, jsonString(map[string]string{"id": "p1"})),
+			},
+			{
+				Name:        "error_empty_link",
+				Description: "tunn_pair_start rejected empty pairing link",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, pairStart("", "", "", nil)),
+			},
+			{
+				Name:        "error_invalid_key",
+				Description: "tunn_pair_start rejected unparseable SSH private key",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, pairStart("https://tunn.sh/pair#abc", "bad-key", "iphone", nil)),
+			},
+		},
+		PairEvents: []dartFFIContractRow{
+			{
+				Name:        "pending",
+				Description: "Async pairing pending event carrying client key SHA-256 fingerprint",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, pairPendingEventJSON(sampleP256Fingerprint)),
+			},
+			{
+				Name:        "welcome_with_jump",
+				Description: "Async pairing welcome event with custom relay jump host",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, pairWelcomeEventJSON("calm-otter-42", "iphone", "relay.example.com:2222")),
+			},
+			{
+				Name:        "welcome_without_jump",
+				Description: "Async pairing welcome event omitting jump when relay uses default host",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, pairWelcomeEventJSON("calm-otter-42", "iphone", pairNoJumpSentinel)),
+			},
+			{
+				Name:        "error_with_code",
+				Description: "Async pairing error event with structured relay error code",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, pairErrorEventJSON("token expired", "expired", false)),
+			},
+			{
+				Name:        "error_plain",
+				Description: "Async pairing error event without error code",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, pairErrorEventJSON("dial failed", "", false)),
+			},
+			{
+				Name:        "error_cancelled",
+				Description: "Async pairing cancellation event with cancelled=true",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, pairErrorEventJSON("Pairing cancelled.", "", true)),
+			},
+		},
+		Ed25519GenerateRequest: mustRawJSON(t, ed25519GenerateRequest{
+			Comment:    "tunn-ios",
+			Passphrase: "",
+		}),
+		Ed25519Generate: []dartFFIContractRow{
+			{
+				Name:        "ok",
+				Description: "tunn_ed25519_generate returned PEM private key, OpenSSH public key, and SHA-256 fingerprint",
+				ExpectOK:    true,
+				Wire: rawFromJSONString(t, jsonString(ed25519GenerateReply{
+					PrivateKeyPEM:     sampleEd25519PrivateKeyPEM,
+					PublicKeyOpenSSH:  sampleHostKey + " tunn-ios",
+					FingerprintSHA256: sampleEd25519Fingerprint,
+				})),
+			},
+			{
+				Name:        "error_bad_request",
+				Description: "tunn_ed25519_generate rejected malformed JSON request",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, ed25519Generate("{bad")),
+			},
+		},
+		NetifaceInputs: mustRawJSON(t, []netifaceEntryJSON{
+			{
+				Name:           "wlan0",
+				Addrs:          []string{"192.168.1.42/24", "fe80::1/64"},
+				IsDefault:      true,
+				IsUp:           true,
+				IsLoopback:     false,
+				IsPointToPoint: false,
+			},
+		}),
+		NetifaceSet: []dartFFIContractRow{
+			{
+				Name:        "ok",
+				Description: "tunn_netiface_set accepted interface snapshot",
+				ExpectOK:    true,
+				Wire:        rawFromJSONString(t, okJSON()),
+			},
+			{
+				Name:        "error_invalid_json",
+				Description: "tunn_netiface_set rejected malformed JSON input",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, netifaceSet("{not-an-array")),
+			},
+		},
+		OpenRoomAgentsBlob: []dartFFIContractRow{
+			{
+				Name:        "ok_with_agent",
+				Description: "tunn_open_room_agents_blob decrypted and returned validated agent snapshot",
+				ExpectOK:    true,
+				Wire: rawFromJSONString(t, jsonString(struct {
+					OK     bool          `json:"ok"`
+					Agents []proto.Agent `json:"agents"`
+				}{
+					OK: true,
+					Agents: []proto.Agent{
+						{
+							Tab:            "t-1",
+							Title:          "Claude",
+							App:            "claude",
+							Workspace:      "/home/dev/app",
+							WorkspaceLabel: "app",
+							Cwd:            "~/Projects/app",
+							CwdLabel:       "app",
+							State:          "blocked",
+							Kind:           "permission",
+							Msg:            "Allow command?",
+							PrevMsg:        true,
+							Progress:       &progress45,
+							Since:          "2026-12-06T08:01:00Z",
+							Snippet:        "line 1\nline 2",
+						},
+					},
+				})),
+			},
+			{
+				Name:        "ok_empty",
+				Description: "tunn_open_room_agents_blob decrypted verified empty agent list",
+				ExpectOK:    true,
+				Wire: rawFromJSONString(t, jsonString(struct {
+					OK     bool          `json:"ok"`
+					Agents []proto.Agent `json:"agents"`
+				}{
+					OK:     true,
+					Agents: []proto.Agent{},
+				})),
+			},
+			{
+				Name:        "fail_closed",
+				Description: "tunn_open_room_agents_blob returns ok:false on malformed or unverified input",
+				ExpectOK:    false,
+				Wire:        rawFromJSONString(t, openRoomAgentsBlob("{bad", "calm-otter-42", "", "")),
+			},
+		},
 	}
 }
 
@@ -345,5 +558,43 @@ func TestLibtunnDartFFIContractGolden(t *testing.T) {
 	wantOrigins := []string{"workstation-a.tunn:5173", "build-box.tunn:8080"}
 	if !reflect.DeepEqual(origins, wantOrigins) {
 		t.Fatalf("parseOrigins(contract) = %v, want %v", origins, wantOrigins)
+	}
+
+	// Verify hardware_key_spec vectors against parseHardwareKeySpec (strict unknown-field rejection).
+	for _, row := range doc.HardwareKeySpec {
+		hw, err := parseHardwareKeySpec(string(row.Wire))
+		if row.ExpectOK {
+			if err != nil {
+				t.Fatalf("parseHardwareKeySpec(%s): unexpected error: %v", row.Name, err)
+			}
+			if hw.keyID != "tunn-device-01" || !strings.HasPrefix(hw.fp, "SHA256:") {
+				t.Fatalf("parseHardwareKeySpec(%s) = %+v", row.Name, hw)
+			}
+		} else {
+			if err == nil {
+				t.Fatalf("parseHardwareKeySpec(%s): expected error, got %+v", row.Name, hw)
+			}
+			if row.Name == "error_unknown_field" && !strings.Contains(err.Error(), "unknown field") {
+				t.Fatalf("parseHardwareKeySpec(%s): err = %q, want unknown field rejection", row.Name, err.Error())
+			}
+		}
+	}
+
+	// Verify ed25519_generate_request unmarshals cleanly into ed25519GenerateRequest.
+	var genReq ed25519GenerateRequest
+	if err := json.Unmarshal(doc.Ed25519GenerateRequest, &genReq); err != nil {
+		t.Fatalf("unmarshal ed25519_generate_request: %v", err)
+	}
+	if genReq.Comment != "tunn-ios" || genReq.Passphrase != "" {
+		t.Fatalf("ed25519_generate_request = %+v", genReq)
+	}
+
+	// Verify netiface_inputs parses cleanly via parseNetifaceSnapshot.
+	ifaces, err := parseNetifaceSnapshot(string(doc.NetifaceInputs))
+	if err != nil {
+		t.Fatalf("parseNetifaceSnapshot(contract): %v", err)
+	}
+	if len(ifaces) != 1 || ifaces[0].Name != "wlan0" || !ifaces[0].IsDefault || !ifaces[0].IsUp || len(ifaces[0].Addrs) != 2 {
+		t.Fatalf("parseNetifaceSnapshot(contract) = %+v", ifaces)
 	}
 }

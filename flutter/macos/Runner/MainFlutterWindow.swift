@@ -19,7 +19,6 @@ class MainFlutterWindow: NSWindow {
       api: externalUrlBridge
     )
     keyBridge.register(binaryMessenger: flutterViewController.engine.binaryMessenger)
-    TunnHardwareLibtunnCallbacks.register()
 
     super.awakeFromNib()
   }

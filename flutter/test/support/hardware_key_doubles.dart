@@ -82,8 +82,6 @@ class FakeHardwareKeyService implements HardwareKeyService {
   final List<String> deletedKeyIds = <String>[];
   final List<({String keyId, Uint8List payload})> signCalls =
       <({String keyId, Uint8List payload})>[];
-  final List<({String keyId, Uint8List peerPub})> ecdhCalls =
-      <({String keyId, Uint8List peerPub})>[];
 
   static final BigInt defaultR = BigInt.parse(
     '8b1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcd',
@@ -117,10 +115,6 @@ class FakeHardwareKeyService implements HardwareKeyService {
   }
 
   @override
-  Future<HardwareKeyMetadata?> getHardwarePublicKey(String keyId) async =>
-      keys[keyId];
-
-  @override
   Future<Uint8List> signHardwareKey(String keyId, Uint8List payload) async {
     signCalls.add((keyId: keyId, payload: Uint8List.fromList(payload)));
     final custom = onSign;
@@ -128,18 +122,6 @@ class FakeHardwareKeyService implements HardwareKeyService {
       return custom(keyId, payload);
     }
     return encodeEcdsaSignatureDer(defaultR, defaultS);
-  }
-
-  @override
-  Future<Uint8List> ecdhHardwareKey(
-    String keyId,
-    Uint8List peerUncompressedPub65,
-  ) async {
-    ecdhCalls.add((
-      keyId: keyId,
-      peerPub: Uint8List.fromList(peerUncompressedPub65),
-    ));
-    return Uint8List(32);
   }
 
   @override

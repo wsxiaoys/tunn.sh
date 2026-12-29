@@ -45,15 +45,6 @@ final class TunnKeyBridge: KeyBridge {
     }
   }
 
-  func getHardwarePublicKey(keyId: String) async throws -> HardwareKeyInfo? {
-    try await runThrowing {
-      guard let record = try HardwareKeyStore.getHardwarePublicKey(keyId: keyId) else {
-        return nil
-      }
-      return Self.toBridgeInfo(record)
-    }
-  }
-
   func signHardwareKey(
     keyId: String,
     payload: FlutterStandardTypedData
@@ -63,20 +54,6 @@ final class TunnKeyBridge: KeyBridge {
       try HardwareKeyStore.signHardwareKey(keyId: keyId, payload: payloadData)
     }
     return FlutterStandardTypedData(bytes: sig)
-  }
-
-  func ecdhHardwareKey(
-    keyId: String,
-    peerUncompressedPub65: FlutterStandardTypedData
-  ) async throws -> FlutterStandardTypedData {
-    let peerData = peerUncompressedPub65.data
-    let secret = try await runThrowing {
-      try HardwareKeyStore.ecdhHardwareKey(
-        keyId: keyId,
-        peerUncompressedPub65: peerData
-      )
-    }
-    return FlutterStandardTypedData(bytes: secret)
   }
 
   func deleteHardwareKey(keyId: String) async throws {

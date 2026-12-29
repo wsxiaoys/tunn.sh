@@ -31,26 +31,8 @@ class PigeonHardwareKeyService implements HardwareKeyService {
   }
 
   @override
-  Future<HardwareKeyMetadata?> getHardwarePublicKey(String keyId) async {
-    try {
-      final info = await _bridge.getHardwarePublicKey(keyId);
-      return info == null ? null : _mapInfo(info);
-    } on MissingPluginException {
-      return null;
-    }
-  }
-
-  @override
   Future<Uint8List> signHardwareKey(String keyId, Uint8List payload) {
     return _bridge.signHardwareKey(keyId, payload);
-  }
-
-  @override
-  Future<Uint8List> ecdhHardwareKey(
-    String keyId,
-    Uint8List peerUncompressedPub65,
-  ) {
-    return _bridge.ecdhHardwareKey(keyId, peerUncompressedPub65);
   }
 
   @override
@@ -69,16 +51,4 @@ class PigeonHardwareKeyService implements HardwareKeyService {
         fingerprintSha256: info.fingerprintSha256,
         backing: info.backing,
       );
-}
-
-HardwareKeyService? _defaultHardwareKeyService;
-
-/// Process-wide default [HardwareKeyService] used when callers (such as
-/// `SshClientFactory`) do not inject one explicitly.
-HardwareKeyService defaultHardwareKeyService() =>
-    _defaultHardwareKeyService ??= PigeonHardwareKeyService();
-
-/// Replaces the process-wide default [HardwareKeyService].
-void configureDefaultHardwareKeyService(HardwareKeyService? service) {
-  _defaultHardwareKeyService = service;
 }

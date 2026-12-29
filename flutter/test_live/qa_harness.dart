@@ -14,6 +14,7 @@ import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/domain/terminal_event.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
+import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
 import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -140,9 +141,6 @@ class QaRoomRepository implements RoomRepository {
 
   @override
   Future<RoomIdentity> createIdentity() async => identity;
-
-  @override
-  Future<void> saveIdentity(RoomIdentity identity) async {}
 
   @override
   Future<void> clearIdentity() async {}
@@ -531,6 +529,7 @@ class QaSessionHarness {
 
     final repository = DartSshTerminalRepository(
       resolveBastionHost: resolve,
+      tunnDial: NativeTunnDial(dialLib!),
       eventSink: log.recordTerminalEvent,
     );
     final session = TerminalSessionController(

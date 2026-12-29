@@ -1162,6 +1162,7 @@ func TestGenExportsDriftDetection(t *testing.T) {
 		filepath.Join("flutter", "ios", "Flutter", "TunnExports.xcconfig"),
 		filepath.Join("flutter", "lib", "core", "native", "tunn_ffi_bindings.g.dart"),
 		filepath.Join("flutter", "ios", "PacketTunnel", "TunnFfiBindings.g.swift"),
+		filepath.Join("flutter", "shared", "TunnHardwareFfiBindings.g.swift"),
 		filepath.Join("flutter", "android", "app", "src", "main", "cpp", "tunn_ffi_bindings.g.h"),
 	}
 	for _, rel := range relTargets {
@@ -1357,6 +1358,18 @@ func TestFFIExportsSSOT(t *testing.T) {
 		if !strings.Contains(src, `TunnFfiBindings.g.swift`) {
 			t.Errorf("%s: missing TunnFfiBindings.g.swift reference in PacketTunnel target", path)
 		}
+		if !strings.Contains(src, `TunnHardwareFfiBindings.g.swift`) {
+			t.Errorf("%s: missing TunnHardwareFfiBindings.g.swift reference in iOS project", path)
+		}
+
+		macPath := filepath.Join(repoRoot, "flutter", "macos", "Runner.xcodeproj", "project.pbxproj")
+		macData, err := os.ReadFile(macPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", macPath, err)
+		}
+		if !strings.Contains(string(macData), `TunnHardwareFfiBindings.g.swift`) {
+			t.Errorf("%s: missing TunnHardwareFfiBindings.g.swift reference in macOS Runner target", macPath)
+		}
 	})
 
 	t.Run("generated_bindings", func(t *testing.T) {
@@ -1385,13 +1398,38 @@ func TestFFIExportsSSOT(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v (run `make ffi-exports`)", swiftPath, err)
 		}
-		reSwift := regexp.MustCompile(`@_silgen_name\("(tunn_[a-zA-Z0-9_]+)"\)`)
-		var gotSwift []string
-		for _, m := range reSwift.FindAllStringSubmatch(string(swiftData), -1) {
-			gotSwift = append(gotSwift, m[1])
+		sharedHwSwiftPath := filepath.Join(repoRoot, "flutter", "shared", "TunnHardwareFfiBindings.g.swift")
+		sharedHwSwiftData, err := os.ReadFile(sharedHwSwiftPath)
+		if err != nil {
+			t.Fatalf("read %s: %v (run `make ffi-exports`)", sharedHwSwiftPath, err)
 		}
+		reSwift := regexp.MustCompile(`@_silgen_name\("(tunn_[a-zA-Z0-9_]+)"\)`)
+		var gotPacketTunnelSwift, gotSharedHwSwift []string
+		for _, m := range reSwift.FindAllStringSubmatch(string(swiftData), -1) {
+			gotPacketTunnelSwift = append(gotPacketTunnelSwift, m[1])
+		}
+		for _, m := range reSwift.FindAllStringSubmatch(string(sharedHwSwiftData), -1) {
+			gotSharedHwSwift = append(gotSharedHwSwift, m[1])
+		}
+		wantSharedHwSwift := []string{
+			"tunn_set_hardware_ecdh_callback",
+			"tunn_set_hardware_signer_callback",
+		}
+		if !slices.Equal(wantSharedHwSwift, gotSharedHwSwift) {
+			t.Fatalf("%s drifted from export.go (run `make ffi-exports`):\n got: %v\nwant: %v", sharedHwSwiftPath, gotSharedHwSwift, wantSharedHwSwift)
+		}
+		gotSwift := append(append([]string{}, gotPacketTunnelSwift...), gotSharedHwSwift...)
+		slices.Sort(gotSwift)
 		if !slices.Equal(goSyms, gotSwift) {
-			t.Fatalf("%s drifted from export.go (run `make ffi-exports`):\n got: %v\nwant: %v", swiftPath, gotSwift, goSyms)
+			t.Fatalf("%s + %s drifted from export.go (run `make ffi-exports`):\n got: %v\nwant: %v", swiftPath, sharedHwSwiftPath, gotSwift, goSyms)
+		}
+		callbacksSwiftPath := filepath.Join(repoRoot, "flutter", "shared", "TunnHardwareLibtunnCallbacks.swift")
+		callbacksSwiftData, err := os.ReadFile(callbacksSwiftPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", callbacksSwiftPath, err)
+		}
+		if strings.Contains(string(callbacksSwiftData), "@_silgen_name") {
+			t.Fatalf("%s must not declare manual @_silgen_name bindings; use generated TunnHardwareFfiBindings.g.swift", callbacksSwiftPath)
 		}
 
 		cHeaderPath := filepath.Join(repoRoot, "flutter", "android", "app", "src", "main", "cpp", "tunn_ffi_bindings.g.h")

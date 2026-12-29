@@ -13,10 +13,6 @@ abstract interface class RoomRepository {
   /// supported, otherwise software Ed25519), persists it, and returns it.
   Future<RoomIdentity> createIdentity();
 
-  /// Atomically persists [identity], replacing any previously stored identity
-  /// without generating a new keypair.
-  Future<void> saveIdentity(RoomIdentity identity);
-
   /// Forgets the identity (deleting any associated hardware key so
   /// re-onboarding starts fresh).
   Future<void> clearIdentity();

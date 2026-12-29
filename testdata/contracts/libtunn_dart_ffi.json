@@ -332,5 +332,231 @@
         "ok": true
       }
     }
+  ],
+  "hardware_key_spec": [
+    {
+      "name": "valid",
+      "description": "Valid hardware NIST P-256 key specifier accepted by parseHardwareKeySpec",
+      "expect_ok": true,
+      "wire": {
+        "hw_key_id": "tunn-device-01",
+        "hw_public_key_openssh": "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBAx/zDIcdxGSA9vnmGSQfk8KAZF3id6i1HMVMaUqIuK6wXZtIeRhfXL7vvh9bt8tj4C1JpVuPCwXAfFrfzEVAMY="
+      }
+    },
+    {
+      "name": "error_unknown_field",
+      "description": "Hardware key specifier with an unknown field is rejected fail-closed",
+      "expect_ok": false,
+      "wire": {
+        "hw_key_id": "tunn-device-01",
+        "hw_public_key_openssh": "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBAx/zDIcdxGSA9vnmGSQfk8KAZF3id6i1HMVMaUqIuK6wXZtIeRhfXL7vvh9bt8tj4C1JpVuPCwXAfFrfzEVAMY=",
+        "unexpected_field": "reject-me"
+      }
+    },
+    {
+      "name": "error_empty_key_id",
+      "description": "Hardware key specifier with empty hw_key_id is rejected",
+      "expect_ok": false,
+      "wire": {
+        "hw_key_id": "",
+        "hw_public_key_openssh": "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBAx/zDIcdxGSA9vnmGSQfk8KAZF3id6i1HMVMaUqIuK6wXZtIeRhfXL7vvh9bt8tj4C1JpVuPCwXAfFrfzEVAMY="
+      }
+    },
+    {
+      "name": "error_non_p256_key",
+      "description": "Hardware key specifier with non-P-256 Ed25519 key is rejected",
+      "expect_ok": false,
+      "wire": {
+        "hw_key_id": "tunn-device-01",
+        "hw_public_key_openssh": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+      }
+    }
+  ],
+  "pair_start": [
+    {
+      "name": "ok",
+      "description": "tunn_pair_start started background pairing session with string id",
+      "expect_ok": true,
+      "wire": {
+        "id": "p1"
+      }
+    },
+    {
+      "name": "error_empty_link",
+      "description": "tunn_pair_start rejected empty pairing link",
+      "expect_ok": false,
+      "wire": {
+        "error": "pair: empty pairing link"
+      }
+    },
+    {
+      "name": "error_invalid_key",
+      "description": "tunn_pair_start rejected unparseable SSH private key",
+      "expect_ok": false,
+      "wire": {
+        "error": "ssh: no key found"
+      }
+    }
+  ],
+  "pair_events": [
+    {
+      "name": "pending",
+      "description": "Async pairing pending event carrying client key SHA-256 fingerprint",
+      "expect_ok": true,
+      "wire": {
+        "fingerprint": "SHA256:cu/nYeeXTacpwdWMjZQeswzfAQtE7Z5+nPtuCVCEH/o",
+        "type": "pending"
+      }
+    },
+    {
+      "name": "welcome_with_jump",
+      "description": "Async pairing welcome event with custom relay jump host",
+      "expect_ok": true,
+      "wire": {
+        "jump": "relay.example.com:2222",
+        "name": "iphone",
+        "room": "calm-otter-42",
+        "type": "welcome"
+      }
+    },
+    {
+      "name": "welcome_without_jump",
+      "description": "Async pairing welcome event omitting jump when relay uses default host",
+      "expect_ok": true,
+      "wire": {
+        "name": "iphone",
+        "room": "calm-otter-42",
+        "type": "welcome"
+      }
+    },
+    {
+      "name": "error_with_code",
+      "description": "Async pairing error event with structured relay error code",
+      "expect_ok": false,
+      "wire": {
+        "code": "expired",
+        "error": "token expired",
+        "type": "error"
+      }
+    },
+    {
+      "name": "error_plain",
+      "description": "Async pairing error event without error code",
+      "expect_ok": false,
+      "wire": {
+        "error": "dial failed",
+        "type": "error"
+      }
+    },
+    {
+      "name": "error_cancelled",
+      "description": "Async pairing cancellation event with cancelled=true",
+      "expect_ok": false,
+      "wire": {
+        "cancelled": true,
+        "error": "Pairing cancelled.",
+        "type": "error"
+      }
+    }
+  ],
+  "ed25519_generate_request": {
+    "comment": "tunn-ios",
+    "passphrase": ""
+  },
+  "ed25519_generate": [
+    {
+      "name": "ok",
+      "description": "tunn_ed25519_generate returned PEM private key, OpenSSH public key, and SHA-256 fingerprint",
+      "expect_ok": true,
+      "wire": {
+        "private_key_pem": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\nQyNTUxOQAAACAprLrhQbzK8LJeGrTTTgvHN45SbQ/+EsiXlLyTJppt1wAAAJA0M2M0NDM0\nNAAAAAtzc2gtZWQyNTUxOQAAACAprLrhQbzK8LJeGrTTTgvHN45SbQ/+EsiXlLyTJppt1w\nAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACprLrhQbzK8LJeGrTTTgvH\nN45SbQ/+EsiXlLyTJppt1wAAAAh0dW5uLWlvcwECAwQF\n-----END OPENSSH PRIVATE KEY-----\n",
+        "public_key_openssh": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X tunn-ios",
+        "fingerprint_sha256": "SHA256:2iD8f2P6g6q2d3G0jL4mN9pQ1rS5tU7vW9xY1zA3bC5"
+      }
+    },
+    {
+      "name": "error_bad_request",
+      "description": "tunn_ed25519_generate rejected malformed JSON request",
+      "expect_ok": false,
+      "wire": {
+        "error": "ed25519 generate request: invalid character 'b' looking for beginning of object key string"
+      }
+    }
+  ],
+  "netiface_inputs": [
+    {
+      "name": "wlan0",
+      "addrs": [
+        "192.168.1.42/24",
+        "fe80::1/64"
+      ],
+      "is_default": true,
+      "is_up": true,
+      "is_loopback": false,
+      "is_point_to_point": false
+    }
+  ],
+  "netiface_set": [
+    {
+      "name": "ok",
+      "description": "tunn_netiface_set accepted interface snapshot",
+      "expect_ok": true,
+      "wire": {
+        "ok": true
+      }
+    },
+    {
+      "name": "error_invalid_json",
+      "description": "tunn_netiface_set rejected malformed JSON input",
+      "expect_ok": false,
+      "wire": {
+        "error": "invalid interfaces json: invalid character 'n' looking for beginning of object key string"
+      }
+    }
+  ],
+  "open_room_agents_blob": [
+    {
+      "name": "ok_with_agent",
+      "description": "tunn_open_room_agents_blob decrypted and returned validated agent snapshot",
+      "expect_ok": true,
+      "wire": {
+        "ok": true,
+        "agents": [
+          {
+            "tab": "t-1",
+            "title": "Claude",
+            "app": "claude",
+            "workspace": "/home/dev/app",
+            "workspace_label": "app",
+            "cwd": "~/Projects/app",
+            "cwd_label": "app",
+            "state": "blocked",
+            "kind": "permission",
+            "msg": "Allow command?",
+            "prev_msg": true,
+            "progress": 45,
+            "since": "2026-12-06T08:01:00Z",
+            "snippet": "line 1\nline 2"
+          }
+        ]
+      }
+    },
+    {
+      "name": "ok_empty",
+      "description": "tunn_open_room_agents_blob decrypted verified empty agent list",
+      "expect_ok": true,
+      "wire": {
+        "ok": true,
+        "agents": []
+      }
+    },
+    {
+      "name": "fail_closed",
+      "description": "tunn_open_room_agents_blob returns ok:false on malformed or unverified input",
+      "expect_ok": false,
+      "wire": {
+        "ok": false
+      }
+    }
   ]
 }

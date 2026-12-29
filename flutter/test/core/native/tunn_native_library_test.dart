@@ -1,25 +1,15 @@
 import 'dart:ffi';
+import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:dartssh2/dartssh2.dart';
 import 'package:ffi/ffi.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/native/tunn_native_library.dart';
 import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
-import 'package:tunn_app/core/ssh/ssh_client_factory.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
 
 import '../../support/native_test_helpers.dart';
 import '../../support/test_ssh_key.dart';
-
-class _StubTunnDial implements TunnDial {
-  @override
-  Future<SSHSocket> connect(
-    TunnDialTarget target, {
-    required String keyPem,
-    required Duration timeout,
-  }) => throw UnimplementedError();
-}
 
 void main() {
   group('consumeNativeUtf8', () {
@@ -354,18 +344,30 @@ void main() {
       expect(logs[1], contains('cannot open /bad/env.dylib'));
       expect(logs[2], contains('DynamicLibrary.process'));
     });
-  });
 
-  group('configureDefaultTunnDial', () {
-    test('seeds the process-wide default dialer without lazy re-probing', () {
-      addTearDown(() => setDefaultTunnDialForTesting(null));
-
-      final stub = _StubTunnDial();
-      configureDefaultTunnDial(stub);
-      expect(defaultTunnDial(), same(stub));
-
-      configureDefaultTunnDial(null);
-      expect(defaultTunnDial(), isNull);
-    });
+    test(
+      'macOS probes TUNN_DIAL_LIB, @rpath, ../Frameworks, then cwd/macos/Frameworks (matching Swift)',
+      () {
+        final attempted = <String>[];
+        final result = openTunnDylib<Object>(
+          (lib, free) => Object(),
+          environment: const {'TUNN_DIAL_LIB': '/env/libtunn.dylib'},
+          isIOS: false,
+          isAndroid: false,
+          openLibrary: (path) {
+            attempted.add(path);
+            throw ArgumentError('missing: $path');
+          },
+        );
+        final execDir = File(Platform.resolvedExecutable).parent.path;
+        expect(result, isNull);
+        expect(attempted, [
+          '/env/libtunn.dylib',
+          '@rpath/libtunn.dylib',
+          '$execDir/../Frameworks/libtunn.dylib',
+          '${Directory.current.path}/macos/Frameworks/libtunn.dylib',
+        ]);
+      },
+    );
   });
 }

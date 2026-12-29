@@ -360,14 +360,14 @@ class HardwareKeyStoreTest {
         val info = bridge.generateHardwareKey("bridge-key")
         assertEquals("bridge-key", info.keyId)
         assertEquals(HardwareKeyStore.BACKING_STRONGBOX, info.backing)
-        assertEquals(info, bridge.getHardwarePublicKey("bridge-key"))
+        assertEquals(info.publicKeyOpenSSH, HardwareKeyStore.getHardwarePublicKey("bridge-key")?.publicKeyOpenSSH)
 
         val sig = bridge.signHardwareKey("bridge-key", "hello".toByteArray())
         assertTrue(sig.isNotEmpty())
         HardwareKeyStore.parseECDSAP256SignatureDER(sig)
 
         bridge.deleteHardwareKey("bridge-key")
-        assertNull(bridge.getHardwarePublicKey("bridge-key"))
+        assertNull(HardwareKeyStore.getHardwarePublicKey("bridge-key"))
 
         try {
             bridge.signHardwareKey("bridge-key", "hello".toByteArray())

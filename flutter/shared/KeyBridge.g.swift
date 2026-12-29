@@ -285,17 +285,12 @@ class KeyBridgePigeonCodec: FlutterStandardMessageCodec, @unchecked Sendable {
 /// - [signHardwareKey] hashes `payload` with SHA-256 and signs with NIST P-256
 ///   ECDSA, returning a canonical ASN.1 DER X9.62 signature
 ///   (`SEQUENCE { INTEGER r, INTEGER s }`).
-/// - [ecdhHardwareKey] accepts a 65-byte uncompressed SEC1 NIST P-256 peer
-///   public key (`0x04 || X(32) || Y(32)`) and returns the 32-byte raw ECDH
-///   shared secret (X coordinate).
 ///
 /// Generated protocol from Pigeon that represents a handler of messages from Flutter.
 protocol KeyBridge {
   func isHardwareKeySupported() async throws -> Bool
   func generateHardwareKey(keyId: String) async throws -> HardwareKeyInfo
-  func getHardwarePublicKey(keyId: String) async throws -> HardwareKeyInfo?
   func signHardwareKey(keyId: String, payload: FlutterStandardTypedData) async throws -> FlutterStandardTypedData
-  func ecdhHardwareKey(keyId: String, peerUncompressedPub65: FlutterStandardTypedData) async throws -> FlutterStandardTypedData
   func deleteHardwareKey(keyId: String) async throws
 }
 
@@ -337,23 +332,6 @@ class KeyBridgeSetup {
     } else {
       generateHardwareKeyChannel.setMessageHandler(nil)
     }
-    let getHardwarePublicKeyChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.KeyBridge.getHardwarePublicKey\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
-    if let api = api {
-      getHardwarePublicKeyChannel.setMessageHandler { message, reply in
-        let args = message as! [Any?]
-        let keyIdArg = args[0] as! String
-        Task { @MainActor in
-          do {
-            let result = try await api.getHardwarePublicKey(keyId: keyIdArg)
-            reply(wrapResult(result))
-          } catch {
-            reply(wrapError(error))
-          }
-        }
-      }
-    } else {
-      getHardwarePublicKeyChannel.setMessageHandler(nil)
-    }
     let signHardwareKeyChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.KeyBridge.signHardwareKey\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       signHardwareKeyChannel.setMessageHandler { message, reply in
@@ -371,24 +349,6 @@ class KeyBridgeSetup {
       }
     } else {
       signHardwareKeyChannel.setMessageHandler(nil)
-    }
-    let ecdhHardwareKeyChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.KeyBridge.ecdhHardwareKey\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
-    if let api = api {
-      ecdhHardwareKeyChannel.setMessageHandler { message, reply in
-        let args = message as! [Any?]
-        let keyIdArg = args[0] as! String
-        let peerUncompressedPub65Arg = args[1] as! FlutterStandardTypedData
-        Task { @MainActor in
-          do {
-            let result = try await api.ecdhHardwareKey(keyId: keyIdArg, peerUncompressedPub65: peerUncompressedPub65Arg)
-            reply(wrapResult(result))
-          } catch {
-            reply(wrapError(error))
-          }
-        }
-      }
-    } else {
-      ecdhHardwareKeyChannel.setMessageHandler(nil)
     }
     let deleteHardwareKeyChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.KeyBridge.deleteHardwareKey\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {

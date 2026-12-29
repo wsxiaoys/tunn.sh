@@ -8,10 +8,7 @@ import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/hardware_key_info.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
-import 'package:tunn_app/core/native/tunn_dial_library.dart';
-import 'package:tunn_app/core/platform/pigeon_hardware_key_service.dart';
 import 'package:tunn_app/core/ssh/bastion_ssh_socket.dart';
-import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
 import 'package:tunn_app/core/ssh/tcp_ssh_socket.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
 
@@ -33,7 +30,7 @@ class SshClientFactory {
     this.hardwareKeyService,
     @visibleForTesting TcpSshSocketConnector? tcpConnect,
     @visibleForTesting void Function(String message)? log,
-  }) : _tunnDial = tunnDial ?? defaultTunnDial(),
+  }) : _tunnDial = tunnDial,
        _tcpConnect = tcpConnect ?? TcpSshSocket.connect,
        _log = log ?? debugPrint;
 
@@ -42,9 +39,6 @@ class SshClientFactory {
   final HardwareKeyService? hardwareKeyService;
   final TcpSshSocketConnector _tcpConnect;
   final void Function(String message) _log;
-
-  HardwareKeyService get _resolvedHardwareKeyService =>
-      hardwareKeyService ?? defaultHardwareKeyService();
 
   Future<SSHClient> connect(RoomTarget host) async {
     SSHSocket? socket;
@@ -225,7 +219,12 @@ class SshClientFactory {
       throw const AppFailure('Hardware public key could not be loaded.');
     }
     final keyId = host.hardwareKeyId.trim();
-    final signerService = _resolvedHardwareKeyService;
+    final signerService = hardwareKeyService;
+    if (signerService == null) {
+      throw const AppFailure(
+        'Hardware key signing is not configured for this SSH connection.',
+      );
+    }
     final publicKey = _HardwareEcdsaP256PublicKey(uncompressedPub);
     return SSHCallbackKeyPair(
       name: 'ecdsa-sha2-nistp256',
@@ -238,36 +237,6 @@ class SshClientFactory {
       },
     );
   }
-}
-
-TunnDial? _cachedDefaultTunnDial;
-bool _defaultTunnDialResolved = false;
-
-/// The process-wide embedded dial bridge, loaded once from `libtunn.dylib`.
-/// Null when the dylib is absent (dev/CI), so tunn nodes fall back to the relay
-/// bastion and the app still runs.
-TunnDial? defaultTunnDial() {
-  if (!_defaultTunnDialResolved) {
-    _defaultTunnDialResolved = true;
-    final library = TunnDialLibrary.tryLoad();
-    _cachedDefaultTunnDial = library == null ? null : NativeTunnDial(library);
-  }
-  return _cachedDefaultTunnDial;
-}
-
-/// Seeds the process-wide embedded dial bridge from an already-loaded
-/// `TunnNativeLibrary` so the main isolate probes `libtunn` only once (passing
-/// `null` records that the engine is absent without re-probing).
-void configureDefaultTunnDial(TunnDial? dial) {
-  _defaultTunnDialResolved = true;
-  _cachedDefaultTunnDial = dial;
-}
-
-/// Replaces the cached bridge. A test injects a fake, or `null` to force the
-/// bastion path.
-@visibleForTesting
-void setDefaultTunnDialForTesting(TunnDial? dial) {
-  configureDefaultTunnDial(dial);
 }
 
 /// Verifies a server's presented SSH host key ([presentedType] and the 16-byte

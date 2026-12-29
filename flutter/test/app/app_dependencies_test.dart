@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_dependencies.dart';
 import 'package:tunn_app/app/app_route_state.dart';
@@ -210,6 +212,65 @@ void main() {
           () => mgmt.addListener(() {}),
           throwsFlutterError,
         );
+      },
+    );
+
+    test(
+      'AppDependencies.production disposes PigeonPushService cleanly and tears down its Pigeon channel and streams',
+      () async {
+        final tempDir = Directory.systemTemp.createTempSync('tunn_deps_test_');
+        addTearDown(() {
+          if (tempDir.existsSync()) {
+            tempDir.deleteSync(recursive: true);
+          }
+        });
+
+        final deps = AppDependencies.production(appSupportDir: tempDir);
+        final pushService = deps.pushService;
+        expect(pushService, isNotNull);
+
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        const channel =
+            'dev.flutter.pigeon.tunn_app.TunnPushFlutterApi.onDeliveredAlert';
+
+        // Before dispose, TunnPushFlutterApi is registered and responds to messages.
+        var deliveredEvents = 0;
+        final sub = pushService!.onDeliveredAlert.listen((_) {
+          deliveredEvents += 1;
+        });
+        addTearDown(sub.cancel);
+
+        ByteData? beforeReply;
+        await messenger.handlePlatformMessage(channel, null, (ByteData? data) {
+          beforeReply = data;
+        });
+        expect(beforeReply, isNotNull);
+        expect(deliveredEvents, 1);
+
+        // Track completion of all 6 broadcast streams exposed by PigeonPushService.
+        final doneFutures = <Future<void>>[
+          pushService.onToken.drain<void>(),
+          pushService.onNotificationTap.drain<void>(),
+          pushService.onAlertDismiss.drain<void>(),
+          pushService.onDeliveredAlert.drain<void>(),
+          pushService.onLiveActivityToken.drain<void>(),
+          pushService.onDeepLink.drain<void>(),
+        ];
+
+        deps.dispose();
+        expect(deps.isDisposed, isTrue);
+
+        // All 6 broadcast StreamControllers must be closed.
+        await Future.wait(doneFutures).timeout(const Duration(seconds: 2));
+
+        // After dispose, TunnPushFlutterApi handler must be unregistered (null reply).
+        ByteData? afterReply = ByteData(1);
+        await messenger.handlePlatformMessage(channel, null, (ByteData? data) {
+          afterReply = data;
+        });
+        expect(afterReply, isNull);
+        expect(deps.dispose, returnsNormally);
       },
     );
   });

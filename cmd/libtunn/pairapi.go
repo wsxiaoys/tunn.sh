@@ -37,6 +37,39 @@ var (
 // `jump: "tunn.sh"`.
 const pairNoJumpSentinel = "\x00no-jump"
 
+func pairPendingEventJSON(fingerprint string) string {
+	return jsonString(map[string]any{
+		"type":        "pending",
+		"fingerprint": fingerprint,
+	})
+}
+
+func pairWelcomeEventJSON(room, name, jump string) string {
+	reply := map[string]any{
+		"type": "welcome",
+		"room": room,
+		"name": name,
+	}
+	if jump != "" && jump != pairNoJumpSentinel {
+		reply["jump"] = jump
+	}
+	return jsonString(reply)
+}
+
+func pairErrorEventJSON(errMsg, code string, cancelled bool) string {
+	reply := map[string]any{
+		"type":  "error",
+		"error": errMsg,
+	}
+	if code != "" {
+		reply["code"] = code
+	}
+	if cancelled {
+		reply["cancelled"] = true
+	}
+	return jsonString(reply)
+}
+
 // pairStart starts a background `/v1/pair` WebSocket pairing handshake backed
 // by a short-lived tnet.Client (leaving the shared libtunnClient untouched)
 // and delivers JSON event messages to post:
@@ -92,10 +125,7 @@ func pairStart(rawLink, keyPEM, label string, post func(string) bool) string {
 			Link:  rawLink,
 			Label: label,
 			OnPending: func(fp string) {
-				if post != nil && !post(jsonString(map[string]any{
-					"type":        "pending",
-					"fingerprint": fp,
-				})) {
+				if post != nil && !post(pairPendingEventJSON(fp)) {
 					cancel()
 				}
 			},
@@ -105,48 +135,22 @@ func pairStart(rawLink, keyPEM, label string, post func(string) bool) string {
 		}
 		if err != nil {
 			if entry.stopped.Load() || errors.Is(err, context.Canceled) {
-				post(jsonString(map[string]any{
-					"type":      "error",
-					"error":     "Pairing cancelled.",
-					"cancelled": true,
-				}))
+				post(pairErrorEventJSON("Pairing cancelled.", "", true))
 				return
 			}
 			var pe *tnet.PairError
 			if errors.As(err, &pe) {
-				reply := map[string]any{
-					"type":  "error",
-					"error": pe.Message,
-				}
-				if pe.Code != "" {
-					reply["code"] = pe.Code
-				}
-				post(jsonString(reply))
+				post(pairErrorEventJSON(pe.Message, pe.Code, false))
 				return
 			}
-			post(jsonString(map[string]any{
-				"type":  "error",
-				"error": err.Error(),
-			}))
+			post(pairErrorEventJSON(err.Error(), "", false))
 			return
 		}
 		if entry.stopped.Load() {
-			post(jsonString(map[string]any{
-				"type":      "error",
-				"error":     "Pairing cancelled.",
-				"cancelled": true,
-			}))
+			post(pairErrorEventJSON("Pairing cancelled.", "", true))
 			return
 		}
-		reply := map[string]any{
-			"type": "welcome",
-			"room": status.Room,
-			"name": status.Self,
-		}
-		if status.Relay != "" && status.Relay != pairNoJumpSentinel {
-			reply["jump"] = status.Relay
-		}
-		post(jsonString(reply))
+		post(pairWelcomeEventJSON(status.Room, status.Self, status.Relay))
 	}()
 
 	return jsonString(map[string]string{"id": id})

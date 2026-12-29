@@ -11,17 +11,6 @@ import 'package:tunn_app/features/room/domain/room_info.dart';
 export 'package:tunn_app/features/room/domain/room_agents_decoder.dart'
     show RoomAgentsDecoder, RoomInfoAgentsDecoding, parseEd25519HostKey;
 
-TunnDialBackend? _cachedDefaultBackend;
-bool _defaultBackendLoaded = false;
-
-TunnDialBackend? _defaultDialBackend() {
-  if (!_defaultBackendLoaded) {
-    _defaultBackendLoaded = true;
-    _cachedDefaultBackend = TunnDialLibrary.tryLoad();
-  }
-  return _cachedDefaultBackend;
-}
-
 /// Concrete [RoomAgentsDecoder] backed by `dartssh2` (seed extraction) and
 /// `cmd/libtunn` (`tunn_open_room_agents_blob` -> `internal/proto.OpenAgentsBlob`).
 class CryptoRoomAgentsDecoder implements RoomAgentsDecoder {
@@ -34,12 +23,7 @@ class CryptoRoomAgentsDecoder implements RoomAgentsDecoder {
   final TunnDialBackend? _backend;
   final TunnDialBackend? Function()? _backendProvider;
 
-  TunnDialBackend? _resolveBackend() {
-    if (_backend != null) return _backend;
-    final provider = _backendProvider;
-    if (provider != null) return provider();
-    return _defaultDialBackend();
-  }
+  TunnDialBackend? _resolveBackend() => _backend ?? _backendProvider?.call();
 
   @override
   Uint8List? identitySeed32(RoomIdentity identity) =>
@@ -52,37 +36,15 @@ class CryptoRoomAgentsDecoder implements RoomAgentsDecoder {
     required String hostKey,
     required Uint8List recipientSeed,
   }) {
-    if (roomId.isEmpty ||
-        recipientSeed.length != 32 ||
-        blob.ct.isEmpty ||
-        blob.sig.isEmpty ||
-        blob.keys.length != 1) {
+    if (recipientSeed.length != 32) {
       return null;
     }
-
-    final backend = _resolveBackend();
-    if (backend == null) {
-      return null;
-    }
-
-    final blobJson = jsonEncode({
-      'ct': blob.ct,
-      'sig': blob.sig,
-      'keys': blob.keys,
-    });
-    final String reply;
-    try {
-      reply = backend.openRoomAgentsBlob(
-        blobJson: blobJson,
-        roomId: roomId,
-        hostKey: hostKey,
-        recipientSeedB64: base64Encode(recipientSeed),
-      );
-    } catch (_) {
-      return null;
-    }
-
-    return _decodeNativeReply(reply);
+    return _openBlob(
+      blob: blob,
+      roomId: roomId,
+      hostKey: hostKey,
+      recipientKeySpec: base64Encode(recipientSeed),
+    );
   }
 
   @override
@@ -92,8 +54,24 @@ class CryptoRoomAgentsDecoder implements RoomAgentsDecoder {
     required String hostKey,
     required String hardwareKeySpec,
   }) {
+    if (hardwareKeySpec.trim().isEmpty) {
+      return null;
+    }
+    return _openBlob(
+      blob: blob,
+      roomId: roomId,
+      hostKey: hostKey,
+      recipientKeySpec: hardwareKeySpec,
+    );
+  }
+
+  List<RoomAgent>? _openBlob({
+    required RoomAgentsBlob blob,
+    required String roomId,
+    required String hostKey,
+    required String recipientKeySpec,
+  }) {
     if (roomId.isEmpty ||
-        hardwareKeySpec.trim().isEmpty ||
         blob.ct.isEmpty ||
         blob.sig.isEmpty ||
         blob.keys.length != 1) {
@@ -116,7 +94,7 @@ class CryptoRoomAgentsDecoder implements RoomAgentsDecoder {
         blobJson: blobJson,
         roomId: roomId,
         hostKey: hostKey,
-        recipientSeedB64: hardwareKeySpec,
+        recipientSeedB64: recipientKeySpec,
       );
     } catch (_) {
       return null;
