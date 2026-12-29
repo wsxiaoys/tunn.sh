@@ -426,11 +426,25 @@ func (s *MixedServer) acceptLoop(ln net.Listener, gen uint64) error {
 	}
 }
 
+// resetFallbackAddrs returns the ordered ephemeral loopback fallback addresses
+// for MixedServer.Reset when prevAddr cannot be reused. IPv6 loopback listeners
+// try "[::1]:0" first before falling back to "127.0.0.1:0" (e.g. if IPv6 became
+// unavailable).
+func resetFallbackAddrs(prevAddr string) []string {
+	if host, _, err := net.SplitHostPort(prevAddr); err == nil {
+		if ip, err := netip.ParseAddr(host); err == nil && ip.Is6() && !ip.Is4In6() && ip.IsLoopback() {
+			return []string{"[::1]:0", "127.0.0.1:0"}
+		}
+	}
+	return []string{"127.0.0.1:0"}
+}
+
 // Reset drops every active loopback connection and UDP association, closes the
 // old listener, and re-binds on the previous loopback address (falling back to
-// 127.0.0.1:0 if the old port cannot be reused). A mobile app calls Reset on
-// foreground resume after the OS reclaims listening sockets. Returns
-// ErrMixedServerClosed if the server is already closed.
+// [::1]:0 for IPv6 loopback listeners, or 127.0.0.1:0 if the old port cannot
+// be reused). A mobile app calls Reset on foreground resume after the OS
+// reclaims listening sockets. Returns ErrMixedServerClosed if the server is
+// already closed.
 func (s *MixedServer) Reset() (string, error) {
 	s.resetMu.Lock()
 	defer s.resetMu.Unlock()
@@ -470,26 +484,24 @@ func (s *MixedServer) Reset() (string, error) {
 		_ = oldUDP.Close()
 	}
 
-	var (
-		newLn  net.Listener
-		newUDP *net.UDPConn
-		err    error
-	)
-	if s.cfg.DisableUDP {
-		newLn, err = net.Listen("tcp", prevAddr)
-		if err != nil {
-			newLn, err = net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				return "", err
+	bind := func(addr string) (net.Listener, *net.UDPConn, error) {
+		if s.cfg.DisableUDP {
+			ln, err := net.Listen("tcp", addr)
+			return ln, nil, err
+		}
+		return listenLoopbackTCPAndUDP(addr)
+	}
+
+	newLn, newUDP, err := bind(prevAddr)
+	if err != nil {
+		for _, fallback := range resetFallbackAddrs(prevAddr) {
+			newLn, newUDP, err = bind(fallback)
+			if err == nil {
+				break
 			}
 		}
-	} else {
-		newLn, newUDP, err = listenLoopbackTCPAndUDP(prevAddr)
 		if err != nil {
-			newLn, newUDP, err = listenLoopbackTCPAndUDP("127.0.0.1:0")
-			if err != nil {
-				return "", err
-			}
+			return "", err
 		}
 	}
 

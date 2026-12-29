@@ -8,6 +8,8 @@ import (
 	"net"
 	"os"
 	"syscall"
+
+	"tunn.sh/internal/env"
 )
 
 // socketIdentity captures an eager, handle-based file identity snapshot on
@@ -97,6 +99,9 @@ func (id socketIdentity) String() string {
 // file index with MFT sequence number + creation time), so delete+recreate
 // already produces a distinct identity.
 func listenAndPlaceSignalSocket(sock string) (net.Listener, error) {
+	if err := env.CheckUnixSocketPath(sock, "TUNN_RUNTIME"); err != nil {
+		return nil, err
+	}
 	_ = os.Remove(sock)
 	ln, err := net.Listen("unix", sock)
 	if err != nil {

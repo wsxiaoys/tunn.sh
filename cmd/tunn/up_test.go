@@ -1136,7 +1136,7 @@ func TestUpDaemonServesSignalAndFallbackAfterDown(t *testing.T) {
 	if probeUp(addr) {
 		t.Error("LocalAPI still serving after teardown")
 	}
-	sockGlob := filepath.Join(dir, "signal-*.sock")
+	sockGlob := filepath.Join(dir, "s-????????????")
 	if matches, _ := filepath.Glob(sockGlob); len(matches) != 0 {
 		t.Errorf("signal socket not removed after teardown: %v", matches)
 	}
@@ -1156,11 +1156,11 @@ func TestUpDaemonServesSignalAndFallbackAfterDown(t *testing.T) {
 	}
 }
 
-// waitForUpSignalSocket polls until a persistent signal-*.sock in dir is bound
-// and accepts a Unix connection, without invoking cli.WarmSignal.
+// waitForUpSignalSocket polls until a persistent s-<12hex> socket in dir is
+// bound and accepts a Unix connection, without invoking cli.WarmSignal.
 func waitForUpSignalSocket(t *testing.T, dir string, logBuf *syncBuffer) {
 	t.Helper()
-	glob := filepath.Join(dir, "signal-*.sock")
+	glob := filepath.Join(dir, "s-????????????")
 	dialable := func() bool {
 		matches, err := filepath.Glob(glob)
 		if err != nil {
@@ -1677,6 +1677,90 @@ func TestLocalSecurityMiddlewareSelfTunnHost(t *testing.T) {
 			secFetchSite: "same-origin",
 			wantStatus:   http.StatusOK,
 		},
+		{
+			name:       "GET /v1/status allows IPv6 [::1] loopback Host",
+			selfNode:   func() string { return "buildbox" },
+			method:     http.MethodGet,
+			path:       "/v1/status",
+			host:       "[::1]:22879",
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:         "POST /v1/exit allows same-origin IPv6 [::1]",
+			selfNode:     func() string { return "buildbox" },
+			method:       http.MethodPost,
+			path:         "/v1/exit",
+			host:         "[::1]:22879",
+			origin:       "http://[::1]:22879",
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusOK,
+		},
+		{
+			name:         "POST /v1/exit allows [::1] Origin on 127.0.0.1 Host",
+			selfNode:     func() string { return "buildbox" },
+			method:       http.MethodPost,
+			path:         "/v1/exit",
+			host:         "127.0.0.1:22879",
+			origin:       "http://[::1]:22879",
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusOK,
+		},
+		{
+			name:         "POST /v1/exit allows 127.0.0.1 Origin on [::1] Host",
+			selfNode:     func() string { return "buildbox" },
+			method:       http.MethodPost,
+			path:         "/v1/exit",
+			host:         "[::1]:22879",
+			origin:       "http://127.0.0.1:22879",
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusOK,
+		},
+		{
+			name:         "POST /v1/exit rejects [::1] Origin on self.tunn Host",
+			selfNode:     func() string { return "buildbox" },
+			method:       http.MethodPost,
+			path:         "/v1/exit",
+			host:         "buildbox.tunn:22879",
+			origin:       "http://[::1]:22879",
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusForbidden,
+		},
+		{
+			name:       "GET /v1/status rejects non-loopback IPv6 Host",
+			selfNode:   func() string { return "buildbox" },
+			method:     http.MethodGet,
+			path:       "/v1/status",
+			host:       "[::2]:22879",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "GET /v1/status rejects IPv6 [::1] with wrong port",
+			selfNode:   func() string { return "buildbox" },
+			method:     http.MethodGet,
+			path:       "/v1/status",
+			host:       "[::1]:9999",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:         "POST /v1/exit rejects non-loopback IPv6 Origin on [::1] Host",
+			selfNode:     func() string { return "buildbox" },
+			method:       http.MethodPost,
+			path:         "/v1/exit",
+			host:         "[::1]:22879",
+			origin:       "http://[::2]:22879",
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusForbidden,
+		},
+		{
+			name:         "POST /v1/exit rejects cross-site Sec-Fetch-Site on [::1] Host",
+			selfNode:     func() string { return "buildbox" },
+			method:       http.MethodPost,
+			path:         "/v1/exit",
+			host:         "[::1]:22879",
+			origin:       "http://[::1]:22879",
+			secFetchSite: "cross-site",
+			wantStatus:   http.StatusForbidden,
+		},
 	}
 
 	for _, tc := range cases {
@@ -1947,4 +2031,240 @@ func TestStatusReportIncludesNotesPathAndSessions(t *testing.T) {
 	if len(rep.Device.Sessions) != 1 || rep.Device.Sessions[0].Target != "workstation-a" {
 		t.Fatalf("Device.Sessions = %+v, want [workstation-a]", rep.Device.Sessions)
 	}
+}
+
+func TestDaemonSockOverLimitPathError(t *testing.T) {
+	dir := t.TempDir()
+	deepState := dir
+	limit := env.UnixSocketPathLimit()
+	for len(filepath.Join(deepState, "daemon.sock")) <= limit {
+		deepState = filepath.Join(deepState, "state-subdir-padding-0123456789")
+	}
+	t.Setenv("TUNN_STATE", deepState)
+	t.Setenv("TUNN_DATA", dir)
+	t.Setenv("TUNN_CACHE", dir)
+	t.Setenv("TUNN_RUNTIME", shortStateDir(t, dir))
+
+	var errb bytes.Buffer
+	code := runUnifiedDaemon(context.Background(), daemonSupervisorConfig{
+		Mode:        daemonModeUnified,
+		NoPanel:     true,
+		SkipLogFile: true,
+		Deps: daemonDeps{
+			RunNode: func(ctx context.Context, _ node.Config) error {
+				<-ctx.Done()
+				return nil
+			},
+		},
+	}, &errb)
+	if code == 0 {
+		t.Fatalf("runUnifiedDaemon succeeded with %d-byte daemon.sock path, want non-zero exit", len(filepath.Join(deepState, "daemon.sock")))
+	}
+	msg := errb.String()
+	if !strings.Contains(msg, "TUNN_STATE") || !strings.Contains(msg, "sun_path") {
+		t.Fatalf("stderr = %q, want actionable TUNN_STATE sun_path error", msg)
+	}
+}
+
+func TestPanelIPv6CompanionListenerAndShutdown(t *testing.T) {
+	// Skip only on hosts where IPv6 loopback is disabled.
+	probe, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		if isIPv6DisabledErr(err) {
+			t.Skipf("IPv6 loopback unavailable: %v", err)
+		}
+		t.Fatalf("probe [::1]:0 failed: %v", err)
+	}
+	_ = probe.Close()
+
+	setupEnv := func(t *testing.T) string {
+		t.Helper()
+		base := t.TempDir()
+		stateDir := shortStateDir(t, base)
+		t.Setenv("TUNN_STATE", stateDir)
+		t.Setenv("TUNN_DATA", base)
+		t.Setenv("TUNN_CACHE", base)
+		t.Setenv("TUNN_RUNTIME", stateDir)
+		return stateDir
+	}
+
+	findDualStackFreePort := func(t *testing.T) int {
+		t.Helper()
+		for range 32 {
+			ln4, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen tcp4: %v", err)
+			}
+			port := ln4.Addr().(*net.TCPAddr).Port
+			ln6, err := net.Listen("tcp6", net.JoinHostPort("::1", fmt.Sprintf("%d", port)))
+			_ = ln4.Close()
+			if err == nil {
+				_ = ln6.Close()
+				return port
+			}
+		}
+		t.Fatal("failed to find a port free on both 127.0.0.1 and [::1]")
+		return 0
+	}
+
+	t.Run("serves_ipv6_and_closes_both_on_shutdown", func(t *testing.T) {
+		setupEnv(t)
+		var logBuf syncBuffer
+		readyCh := make(chan string, 1)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan int, 1)
+
+		go func() {
+			done <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
+				Mode:            daemonModeUnified,
+				PanelListenAddr: "127.0.0.1:0",
+				SkipLogFile:     true,
+				ExtraLog:        &logBuf,
+				OnReady: func(panelAddr, _ string) {
+					readyCh <- panelAddr
+				},
+				Deps: daemonDeps{
+					RunNode: func(nctx context.Context, _ node.Config) error {
+						<-nctx.Done()
+						return nil
+					},
+					FetchRoomInfo: func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil },
+					LocalNodeName: func() string { return "selfbox" },
+				},
+			}, io.Discard)
+		}()
+
+		var panelAddr string
+		select {
+		case panelAddr = <-readyCh:
+		case code := <-done:
+			t.Fatalf("daemon exited early (code %d)\nlog:\n%s", code, logBuf.String())
+		case <-time.After(10 * time.Second):
+			cancel()
+			t.Fatalf("timed out waiting for daemon ready\nlog:\n%s", logBuf.String())
+		}
+
+		_, portStr, err := net.SplitHostPort(panelAddr)
+		if err != nil {
+			cancel()
+			<-done
+			t.Fatalf("SplitHostPort(%q): %v", panelAddr, err)
+		}
+		ipv6Addr := net.JoinHostPort("::1", portStr)
+
+		client := &http.Client{Timeout: 3 * time.Second}
+		defer client.CloseIdleConnections()
+
+		// GET http://[::1]:<port>/v1/status returns 200.
+		resp6, err := client.Get("http://" + ipv6Addr + "/v1/status")
+		if err != nil {
+			cancel()
+			<-done
+			t.Fatalf("GET http://%s/v1/status failed: %v\nlog:\n%s", ipv6Addr, err, logBuf.String())
+		}
+		_ = resp6.Body.Close()
+		if resp6.StatusCode != http.StatusOK {
+			cancel()
+			<-done
+			t.Fatalf("GET http://%s/v1/status = %d, want 200", ipv6Addr, resp6.StatusCode)
+		}
+
+		// Non-loopback Host header over [::1] listener still returns 403.
+		badReq, _ := http.NewRequest(http.MethodGet, "http://"+ipv6Addr+"/v1/status", nil)
+		badReq.Host = "evil.example:" + portStr
+		badResp, err := client.Do(badReq)
+		if err != nil {
+			cancel()
+			<-done
+			t.Fatalf("bad Host request over [::1]: %v", err)
+		}
+		_ = badResp.Body.Close()
+		if badResp.StatusCode != http.StatusForbidden {
+			cancel()
+			<-done
+			t.Fatalf("non-loopback Host over [::1] status = %d, want 403", badResp.StatusCode)
+		}
+
+		// Graceful shutdown closes BOTH IPv4 and IPv6 listeners cleanly.
+		cancel()
+		select {
+		case code := <-done:
+			if code != 0 {
+				t.Fatalf("daemon exit code = %d, want 0", code)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("daemon did not shut down cleanly")
+		}
+
+		if c4, err := net.DialTimeout("tcp4", panelAddr, 200*time.Millisecond); err == nil {
+			_ = c4.Close()
+			t.Fatalf("IPv4 panel listener %s still accepting after shutdown", panelAddr)
+		}
+		if c6, err := net.DialTimeout("tcp6", ipv6Addr, 200*time.Millisecond); err == nil {
+			_ = c6.Close()
+			t.Fatalf("IPv6 panel listener %s still accepting after shutdown", ipv6Addr)
+		}
+	})
+
+	t.Run("addr_in_use_logs_warning_and_keeps_ipv4", func(t *testing.T) {
+		setupEnv(t)
+		port := findDualStackFreePort(t)
+		blocker6, err := net.Listen("tcp6", net.JoinHostPort("::1", fmt.Sprintf("%d", port)))
+		if err != nil {
+			t.Fatalf("pre-bind [::1]:%d: %v", port, err)
+		}
+		defer blocker6.Close()
+
+		var logBuf syncBuffer
+		readyCh := make(chan string, 1)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan int, 1)
+
+		go func() {
+			done <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
+				Mode:            daemonModeUnified,
+				PanelListenAddr: fmt.Sprintf("127.0.0.1:%d", port),
+				SkipLogFile:     true,
+				ExtraLog:        &logBuf,
+				OnReady: func(panelAddr, _ string) {
+					readyCh <- panelAddr
+				},
+				Deps: daemonDeps{
+					RunNode: func(nctx context.Context, _ node.Config) error {
+						<-nctx.Done()
+						return nil
+					},
+					FetchRoomInfo: func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil },
+					LocalNodeName: func() string { return "selfbox" },
+				},
+			}, io.Discard)
+		}()
+
+		var panelAddr string
+		select {
+		case panelAddr = <-readyCh:
+		case code := <-done:
+			t.Fatalf("daemon exited early (code %d)\nlog:\n%s", code, logBuf.String())
+		case <-time.After(10 * time.Second):
+			cancel()
+			t.Fatalf("timed out waiting for daemon ready\nlog:\n%s", logBuf.String())
+		}
+		defer func() {
+			cancel()
+			<-done
+		}()
+
+		resp, err := (&http.Client{Timeout: 3 * time.Second}).Get("http://" + panelAddr + "/v1/status")
+		if err != nil {
+			t.Fatalf("GET http://%s/v1/status: %v", panelAddr, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("IPv4 panel status = %d, want 200", resp.StatusCode)
+		}
+		logs := logBuf.String()
+		if !strings.Contains(logs, "warning: IPv6 panel companion listen") || !strings.Contains(logs, "already in use") {
+			t.Fatalf("expected IPv6 EADDRINUSE warning in log, got:\n%s", logs)
+		}
+	})
 }

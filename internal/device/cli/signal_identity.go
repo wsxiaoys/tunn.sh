@@ -240,26 +240,30 @@ func (c signalClient) identity(relay string) string {
 	return formatSignalIdentity(relay, sshCmd, home, agent)
 }
 
-// key returns the stable 16-hex-character key of the authenticated principal a
-// relay's warm signal proxy serves, used to name its socket and lock file. Two
-// clients of one uid that differ in ssh identity — a second $HOME, a second key
-// via TUNN_SSH, a different agent — therefore get different sockets and never
-// share one authenticated upstream; the same identity across processes gets the
-// same key, so the warm proxy is still reused.
+// key returns the stable 12-hex-character (48-bit SHA-256 prefix) key of the
+// authenticated principal a relay's warm signal proxy serves, used to name its
+// socket and lock file. Two clients of one uid that differ in ssh identity — a
+// second $HOME, a second key via TUNN_SSH, a different agent — therefore get
+// different sockets and never share one authenticated upstream; the same
+// identity across processes gets the same key, so the warm proxy is still
+// reused.
 func (c signalClient) key(relay string) string {
 	sum := sha256.Sum256([]byte(c.identity(relay)))
-	return hex.EncodeToString(sum[:8])
+	return hex.EncodeToString(sum[:6])
 }
 
 // socketPath returns the Unix socket a relay's signal proxy listens on for one
-// authenticated principal, inside runtimeDir().
+// authenticated principal, inside runtimeDir(). The compact suffixless
+// `s-<12hex>` filename (14 bytes, matching the sibling `%C` ControlMaster
+// convention) keeps paths well inside macOS (103-byte) and Windows (107-byte)
+// sun_path limits.
 func (c signalClient) socketPath(relay string) string {
-	return filepath.Join(c.dir(), "signal-"+c.key(relay)+".sock")
+	return filepath.Join(c.dir(), "s-"+c.key(relay))
 }
 
 // lockPath returns the spawn lock guarding one authenticated principal's signal
 // proxy (keyed exactly as the socket, so two identities never serialize on one
 // lock).
 func (c signalClient) lockPath(relay string) string {
-	return filepath.Join(c.dir(), "signal-"+c.key(relay)+".lock")
+	return filepath.Join(c.dir(), "s-"+c.key(relay)+".l")
 }
