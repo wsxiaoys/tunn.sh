@@ -60,7 +60,11 @@ func newLimiterWithCap(n int, window time.Duration, maxEntries int, now func() t
 // non-IP inputs fall back to the trimmed raw string.
 func normalizeRateLimitKey(raw string) string {
 	s := strings.TrimSpace(raw)
-	addr, err := netip.ParseAddr(s)
+	cand := s
+	if strings.HasPrefix(cand, "[") && strings.HasSuffix(cand, "]") {
+		cand = cand[1 : len(cand)-1]
+	}
+	addr, err := netip.ParseAddr(cand)
 	if err != nil {
 		ap, apErr := netip.ParseAddrPort(s)
 		if apErr != nil {
