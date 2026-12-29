@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -405,8 +406,8 @@ func TestExpandSSHPathMatrix(t *testing.T) {
 		{"~/keys/my$KEYS/id_${HOME}", filepath.Join(home, "keys", "my$KEYS", "id_${HOME}")},
 	}
 	for _, tc := range idCases {
-		if got := expandSSHPath(tc.raw, home); got != tc.want {
-			t.Errorf("expandSSHPath(%q) = %q, want %q", tc.raw, got, tc.want)
+		if got := ExpandSSHPath(tc.raw, home); got != tc.want {
+			t.Errorf("ExpandSSHPath(%q) = %q, want %q", tc.raw, got, tc.want)
 		}
 	}
 
@@ -428,4 +429,202 @@ func TestExpandSSHPathMatrix(t *testing.T) {
 			t.Errorf("expandIdentityAgentPath(%q) = %q, want %q", tc.raw, got, tc.want)
 		}
 	}
+}
+func TestResolveIdentityAgentPathSSHAuthSockFallback(t *testing.T) {
+	t.Parallel()
+	const winPipe = `\\.\pipe\openssh-ssh-agent`
+	home := filepath.Join(string(filepath.Separator), "home", "alice")
+	defaultWin := func() string { return winPipe }
+	emptyEnv := func(string) string { return "" }
+	customEnv := func(k string) string {
+		switch k {
+		case "SSH_AUTH_SOCK":
+			return "/tmp/env-agent.sock"
+		case "CUSTOM_DIR":
+			return "/run/user/1000"
+		default:
+			return ""
+		}
+	}
+
+	cases := []struct {
+		name   string
+		cfg    SSHGConfig
+		getenv func(string) string
+		want   string
+	}{
+		{
+			name:   "SSH_AUTH_SOCK_empty_falls_back_to_default_agent",
+			cfg:    SSHGConfig{IdentityAgentSet: true, IdentityAgent: "SSH_AUTH_SOCK"},
+			getenv: emptyEnv,
+			want:   winPipe,
+		},
+		{
+			name:   "SSH_AUTH_SOCK_set_uses_env",
+			cfg:    SSHGConfig{IdentityAgentSet: true, IdentityAgent: "SSH_AUTH_SOCK"},
+			getenv: customEnv,
+			want:   "/tmp/env-agent.sock",
+		},
+		{
+			name:   "none_disables_agent_even_with_default_and_env",
+			cfg:    SSHGConfig{IdentityAgentSet: true, IdentityAgent: "none"},
+			getenv: customEnv,
+			want:   "",
+		},
+		{
+			name:   "NONE_uppercase_disables_agent",
+			cfg:    SSHGConfig{IdentityAgentSet: true, IdentityAgent: "NONE"},
+			getenv: emptyEnv,
+			want:   "",
+		},
+		{
+			name:   "explicit_braced_env_custom_path",
+			cfg:    SSHGConfig{IdentityAgentSet: true, IdentityAgent: "${CUSTOM_DIR}/1p.sock"},
+			getenv: customEnv,
+			want:   "/run/user/1000/1p.sock",
+		},
+		{
+			name:   "explicit_windows_named_pipe",
+			cfg:    SSHGConfig{IdentityAgentSet: true, IdentityAgent: `\\.\pipe\custom-agent`},
+			getenv: emptyEnv,
+			want:   `\\.\pipe\custom-agent`,
+		},
+		{
+			name:   "unset_identityagent_uses_default_when_env_empty",
+			cfg:    SSHGConfig{},
+			getenv: emptyEnv,
+			want:   winPipe,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveIdentityAgentPathWithDefault(tc.cfg, home, tc.getenv, defaultWin)
+			if got != tc.want {
+				t.Errorf("resolveIdentityAgentPathWithDefault(%+v) = %q, want %q", tc.cfg, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestExpandSSHPathInExplicitIdentityAndCheckIdentity(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSigner, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(home, ".ssh", "key%1")
+	writeTestOpenSSHKeyAt(t, keyPath, priv, nil)
+
+	signers, cleanup, err := ResolveCallerSigners(context.Background(), CallerSignerOptions{
+		Identities: []string{"%d/.ssh/key%%1"},
+		UserHome:   func() (string, error) { return home, nil },
+		Getenv:     func(string) string { return "" },
+		RunSSHG:    func(context.Context, []string, string) ([]byte, error) { return nil, errors.New("unused") },
+	})
+	if err != nil {
+		t.Fatalf("ResolveCallerSigners(%%d/.ssh/key%%%%1): %v", err)
+	}
+	defer cleanup()
+	if len(signers) != 1 || !bytes.Equal(signers[0].PublicKey().Marshal(), wantSigner.PublicKey().Marshal()) {
+		t.Fatalf("signers len=%d, want matching key", len(signers))
+	}
+
+	encPath := filepath.Join(home, ".ssh", "enc%1")
+	writeTestOpenSSHKeyAt(t, encPath, priv, []byte("passphrase"))
+	err = CheckIdentityWithOptions(context.Background(), "%d/.ssh/enc%%1", CallerSignerOptions{
+		UserHome: func() (string, error) { return home, nil },
+		Getenv:   func(string) string { return "" },
+		RunSSHG:  func(context.Context, []string, string) ([]byte, error) { return nil, errors.New("unused") },
+	})
+	var perr *PassphraseProtectedError
+	if !errors.As(err, &perr) {
+		t.Fatalf("CheckIdentityWithOptions(%%d/.ssh/enc%%%%1) = %v, want *PassphraseProtectedError", err)
+	}
+}
+
+func TestDiscoverCallerPublicKeys(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+
+	// 1. Key referenced via %d and %% in ssh -G IdentityFile (encrypted, with .pub).
+	_, filePriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	filePub, err := ssh.NewPublicKey(filePriv.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileKeyPath := filepath.Join(home, ".ssh", "work%1")
+	writeTestOpenSSHKeyAt(t, fileKeyPath, filePriv, []byte("secret"))
+	if err := os.WriteFile(fileKeyPath+".pub", ssh.MarshalAuthorizedKey(filePub), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Key served only by a custom agent (e.g. Windows named pipe path via DialAgent).
+	agentSigner := testSigner(t)
+	var dialedAddrs []string
+	var closedCount atomic.Int32
+	customPipe := `\\.\pipe\custom-agent$LITERAL`
+
+	keys, err := DiscoverCallerPublicKeys(context.Background(), CallerSignerOptions{
+		Relay:    "tunn.sh",
+		UserHome: func() (string, error) { return home, nil },
+		Getenv: func(k string) string {
+			if k == "PIPE_DIR" {
+				return `\\.\pipe`
+			}
+			if k == "LITERAL" {
+				return "MUST_NOT_EXPAND"
+			}
+			return ""
+		},
+		RunSSHG: func(_ context.Context, _ []string, _ string) ([]byte, error) {
+			return []byte("identityfile %d/.ssh/work%%1\nidentityagent ${PIPE_DIR}\\custom-agent$LITERAL\n"), nil
+		},
+		DialAgent: func(_ context.Context, addr string) (io.ReadWriteCloser, error) {
+			dialedAddrs = append(dialedAddrs, addr)
+			c1, c2 := net.Pipe()
+			go func() {
+				defer c2.Close()
+				_ = agent.ServeAgent(&stallingAgent{signers: []ssh.Signer{agentSigner}}, c2)
+			}()
+			return &trackingCloser{Conn: c1, closed: &closedCount}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("DiscoverCallerPublicKeys: %v", err)
+	}
+	if len(dialedAddrs) == 0 || dialedAddrs[0] != customPipe {
+		t.Fatalf("dialedAddrs = %v, want first %q", dialedAddrs, customPipe)
+	}
+	if closedCount.Load() == 0 {
+		t.Fatal("DiscoverCallerPublicKeys leaked agent connection")
+	}
+
+	have := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		have[string(k.Marshal())] = true
+	}
+	if !have[string(filePub.Marshal())] {
+		t.Fatalf("missing IdentityFile key discovered via %%d/%%%% expansion")
+	}
+	if !have[string(agentSigner.PublicKey().Marshal())] {
+		t.Fatal("missing agent key discovered via braced ${ENV} + literal $ path")
+	}
+}
+
+type trackingCloser struct {
+	net.Conn
+	closed *atomic.Int32
+}
+
+func (c *trackingCloser) Close() error {
+	c.closed.Add(1)
+	return c.Conn.Close()
 }

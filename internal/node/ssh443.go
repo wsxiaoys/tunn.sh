@@ -1,9 +1,6 @@
 package node
 
 import (
-	"os"
-	"runtime"
-
 	"tunn.sh/internal/ssh443"
 )
 
@@ -43,23 +40,18 @@ func ssh443URL(cfg Config) string {
 	return "wss://" + host + ":443"
 }
 
-func ssh443Exe() string {
-	exe, err := os.Executable()
-	if err != nil || exe == "" {
-		if runtime.GOOS == "windows" {
-			return "tunn.exe"
-		}
-		return "tunn"
-	}
-	return exe
-}
-
 // ssh443ProxyCommand builds the ProxyCommand that tunnels this node's ssh
 // over :443, reusing the running binary's own bridge subcommand with --relay
 // and any explicit -i flags so `_ssh443` resolves IdentityAgent, IdentityFile,
 // IdentitiesOnly, and cached caller fingerprints via ResolveCallerSigners.
 func ssh443ProxyCommand(cfg Config) string {
-	return ssh443.ProxyCommandWithRelay(ssh443Exe(), cfg.Server, ssh443URL(cfg), ssh443Identities(cfg))
+	pc, _ := ssh443.ResolveProxyCommand(ssh443.ProxyCommandOptions{
+		Mode:       "always",
+		Relay:      cfg.Server,
+		Identities: ssh443Identities(cfg),
+		ForceURL:   true,
+	})
+	return pc
 }
 
 // ssh443AutoProxyCommand builds the Happy Eyeballs ProxyCommand for auto mode,
@@ -67,7 +59,13 @@ func ssh443ProxyCommand(cfg Config) string {
 // HostName/Port overrides are honored) with a 250ms head start against the
 // :443 WebSocket fallback via `tunn _ssh443 --tcp-host %h --tcp-port %p --relay <server>`.
 func ssh443AutoProxyCommand(cfg Config) string {
-	return ssh443.AutoProxyCommand(ssh443Exe(), cfg.Server, ssh443URL(cfg), ssh443Identities(cfg))
+	pc, _ := ssh443.ResolveProxyCommand(ssh443.ProxyCommandOptions{
+		Mode:       "auto",
+		Relay:      cfg.Server,
+		Identities: ssh443Identities(cfg),
+		ForceURL:   true,
+	})
+	return pc
 }
 
 // ssh443Identities returns the explicit -i identity flags for the :443 bridge.

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,7 +16,6 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
-	"golang.org/x/crypto/ssh/agent"
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/proto"
@@ -242,7 +240,14 @@ func enrollDialArgs(cfg Config, hostKeyPath string, use443 bool, wsIdentities, r
 	args := append([]string(nil), prefix[1:]...)
 	args = append(args, "-T", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3")
 	if use443 {
-		args = append(args, "-o", "ProxyCommand="+ssh443.ProxyCommand(ssh443Exe(), ssh443URL(cfg), wsIdentities))
+		pc, _ := ssh443.ResolveProxyCommand(ssh443.ProxyCommandOptions{
+			Mode:       "always",
+			Relay:      cfg.Server,
+			Identities: wsIdentities,
+			OmitRelay:  true,
+			ForceURL:   true,
+		})
+		args = append(args, "-o", "ProxyCommand="+pc)
 	} else {
 		args = append(args, "-o", "ProxyCommand=none")
 	}
@@ -280,7 +285,7 @@ func enrollFallbackWSIdentities(cfg Config, hostKeyPath string) []string {
 		addIfUsable(id)
 	}
 	if len(ids) == 0 {
-		// Empty slice (non-nil) tells _ssh443 to use SignersFromEnv (ssh-agent / default keys).
+		// Empty slice (non-nil) tells _ssh443 to use ResolveCallerSigners (ssh-agent / default keys).
 		return []string{}
 	}
 	return ids
@@ -367,6 +372,13 @@ func lastNonEmptyLine(s string) string {
 // in authorizedKeys (entries explicitly annotated as peer nodes without a
 // device role — `node=...` without `device=...` — are skipped).
 func localDeviceKeyMatchesAuthorizedKeys(cfg Config, authorizedKeys []string, hostPub ssh.PublicKey) bool {
+	if hostPub == nil && strings.TrimSpace(cfg.DataDir) != "" {
+		if b, err := os.ReadFile(HostKeyPath(cfg.DataDir)); err == nil {
+			if sg, err := ssh.ParsePrivateKey(b); err == nil {
+				hostPub = sg.PublicKey()
+			}
+		}
+	}
 	var hostMarshal string
 	if hostPub != nil {
 		hostMarshal = string(hostPub.Marshal())
@@ -391,116 +403,21 @@ func localDeviceKeyMatchesAuthorizedKeys(cfg Config, authorizedKeys []string, ho
 		return false
 	}
 
-	home, _ := os.UserHomeDir()
-	var candidatePaths []string
-	var agentAddrs []string
-
-	sshgCtx, cancelSSHG := context.WithTimeout(context.Background(), 2*time.Second)
-	if out, err := sshresolve.RunSSHG(sshgCtx, cfg.SSH, cfg.Server); err == nil {
-		sshgCfg := ssh443.ParseSSHGOutput(string(out))
-		candidatePaths = append(candidatePaths, sshgCfg.IdentityFiles...)
-		if sshgCfg.IdentityAgentSet {
-			val := strings.TrimSpace(sshgCfg.IdentityAgent)
-			if val != "" && !strings.EqualFold(val, "none") {
-				if val == "SSH_AUTH_SOCK" {
-					if sock := strings.TrimSpace(os.Getenv("SSH_AUTH_SOCK")); sock != "" {
-						agentAddrs = append(agentAddrs, sock)
-					}
-				} else if p := expandHomeForKey(os.ExpandEnv(val), home); p != "" {
-					agentAddrs = append(agentAddrs, p)
-				}
-			}
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	pubKeys, err := ssh443.DiscoverCallerPublicKeys(ctx, ssh443.CallerSignerOptions{
+		Relay: cfg.Server,
+		SSH:   cfg.SSH,
+	})
+	if err != nil {
+		return false
 	}
-	cancelSSHG()
-
-	if home != "" {
-		for _, name := range []string{"id_ed25519", "id_rsa", "id_ecdsa", "id_ed25519_sk", "id_ecdsa_sk"} {
-			candidatePaths = append(candidatePaths, filepath.Join(home, ".ssh", name))
-		}
-	}
-
-	cleanHostKey := filepath.Clean(HostKeyPath(cfg.DataDir))
-	seenPaths := make(map[string]bool, len(candidatePaths))
-	for _, raw := range candidatePaths {
-		p := expandHomeForKey(raw, home)
-		if p == "" {
-			continue
-		}
-		clean := filepath.Clean(p)
-		if clean == cleanHostKey || seenPaths[clean] {
-			continue
-		}
-		seenPaths[clean] = true
-		if pub := publicKeyFromIdentityFile(clean); pub != nil {
-			if authKeys[string(pub.Marshal())] {
-				return true
-			}
-		}
-	}
-
-	if sock := strings.TrimSpace(os.Getenv("SSH_AUTH_SOCK")); sock != "" {
-		agentAddrs = append(agentAddrs, sock)
-	}
-	seenAgents := make(map[string]bool, len(agentAddrs))
-	for _, sock := range agentAddrs {
-		if sock == "" || seenAgents[sock] {
-			continue
-		}
-		seenAgents[sock] = true
-		if conn, err := net.DialTimeout("unix", sock, 500*time.Millisecond); err == nil {
-			_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
-			signers, serr := agent.NewClient(conn).Signers()
-			_ = conn.Close()
-			if serr == nil {
-				for _, sg := range signers {
-					if authKeys[string(sg.PublicKey().Marshal())] {
-						return true
-					}
-				}
-			}
+	for _, pub := range pubKeys {
+		if authKeys[string(pub.Marshal())] {
+			return true
 		}
 	}
 	return false
-}
-
-func expandHomeForKey(p, home string) string {
-	p = strings.TrimSpace(p)
-	if p == "" {
-		return ""
-	}
-	if p == "~" {
-		return home
-	}
-	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
-		if home == "" {
-			return ""
-		}
-		rest := strings.ReplaceAll(p[2:], `\`, "/")
-		return filepath.Join(home, filepath.FromSlash(rest))
-	}
-	return filepath.FromSlash(p)
-}
-
-func publicKeyFromIdentityFile(path string) ssh.PublicKey {
-	if b, err := os.ReadFile(path + ".pub"); err == nil {
-		if pk, _, _, _, err := ssh.ParseAuthorizedKey(b); err == nil {
-			return pk
-		}
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil
-	}
-	sg, err := ssh.ParsePrivateKey(b)
-	if err == nil {
-		return sg.PublicKey()
-	}
-	var perr *ssh.PassphraseMissingError
-	if errors.As(err, &perr) && perr.PublicKey != nil {
-		return perr.PublicKey
-	}
-	return nil
 }
 
 // stderrTailWriter forwards writes to dst while retaining the last maxBytes

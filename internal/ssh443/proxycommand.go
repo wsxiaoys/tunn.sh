@@ -1,6 +1,7 @@
 package ssh443
 
 import (
+	"os"
 	"runtime"
 	"strings"
 )
@@ -187,4 +188,105 @@ func winQuote(s string) string {
 		return s
 	}
 	return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
+}
+
+// ProxyCommandOptions configures ResolveProxyCommand.
+type ProxyCommandOptions struct {
+	// Mode selects the :443 policy: "off", "auto" (Happy Eyeballs with
+	// --tcp-host %h --tcp-port %p), or "always" (direct :443). When empty,
+	// SSH443ModeForDir(DataDir) (or SSH443Mode() when DataDir is empty) is
+	// used.
+	Mode string
+	// DataDir selects prefs.json when Mode is empty (empty uses env.DataDir()).
+	DataDir string
+	// Relay is the relay host[:port] passed as --relay unless OmitRelay is set.
+	Relay string
+	// ConfigHost, when non-empty, is passed as --ssh-host for `ssh -G`
+	// identity lookup (e.g. "gpu.tunn" or "probe.tunn").
+	ConfigHost string
+	// SSH is an optional ssh argv prefix; when Identities is nil, explicit -i
+	// flags are extracted via IdentityFlags(SSH).
+	SSH []string
+	// Identities overrides explicit -i flags when non-nil (pass []string{} to
+	// suppress -i flags even when SSH contains -i).
+	Identities []string
+	// OmitRelay omits the --relay flag (used by direct-identity callers such
+	// as node hostkey enrollment).
+	OmitRelay bool
+	// ForceURL synthesizes "wss://<relay host>:443" when URLFn/SSH443URL
+	// returns ok=false.
+	ForceURL bool
+
+	// Optional overrides for testing / custom wiring.
+	URLFn func(relay string) (string, bool)
+	ExeFn func() (string, error)
+	GOOS  string
+}
+
+// DefaultExecutable resolves the tunn binary path via exeFn (or os.Executable
+// when nil), falling back to "tunn.exe" on Windows or "tunn" elsewhere.
+func DefaultExecutable(exeFn func() (string, error)) string {
+	return defaultExecutableFor(runtime.GOOS, exeFn)
+}
+
+func defaultExecutableFor(goos string, exeFn func() (string, error)) string {
+	if exeFn == nil {
+		exeFn = os.Executable
+	}
+	if exe, err := exeFn(); err == nil && exe != "" {
+		return exe
+	}
+	if goos == "windows" {
+		return "tunn.exe"
+	}
+	return "tunn"
+}
+
+// ResolveProxyCommand builds the OpenSSH ProxyCommand string for :443
+// tunneling and reports whether :443 proxying is active for opts.
+//
+//   - Mode "off" or no applicable :443 URL (unless ForceURL is set): "", false.
+//   - Mode "auto": `<exe> _ssh443 --tcp-host %h --tcp-port %p [--relay ...] [--ssh-host ...] [-i ...] <url>`, true.
+//   - Mode "always": `<exe> _ssh443 [--relay ...] [--ssh-host ...] [-i ...] <url>`, true.
+func ResolveProxyCommand(opts ProxyCommandOptions) (string, bool) {
+	goos := opts.GOOS
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	mode := strings.ToLower(strings.TrimSpace(opts.Mode))
+	if mode == "" {
+		if opts.DataDir != "" {
+			mode = SSH443ModeForDir(opts.DataDir)
+		} else {
+			mode = SSH443Mode()
+		}
+	}
+	if mode == "off" {
+		return "", false
+	}
+	urlFn := opts.URLFn
+	if urlFn == nil {
+		urlFn = SSH443URL
+	}
+	u, ok := urlFn(opts.Relay)
+	if !ok || u == "" {
+		if !opts.ForceURL {
+			return "", false
+		}
+		host, _ := SplitRelay(opts.Relay)
+		u = "wss://" + host + ":443"
+	}
+	exe := defaultExecutableFor(goos, opts.ExeFn)
+	ids := opts.Identities
+	if ids == nil && len(opts.SSH) > 0 {
+		ids = IdentityFlags(opts.SSH)
+	}
+	relay := opts.Relay
+	if opts.OmitRelay {
+		relay = ""
+	}
+	if mode == "auto" {
+		return autoProxyCommandFor(goos, exe, relay, opts.ConfigHost, u, ids), true
+	}
+	return proxyCommandWithRelayFor(goos, exe, "", "", relay, opts.ConfigHost, u, ids), true
 }

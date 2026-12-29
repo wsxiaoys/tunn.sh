@@ -312,9 +312,10 @@ func TestCheckIdentity(t *testing.T) {
 		if !strings.Contains(err.Error(), "passphrase-protected; tunn cannot unlock it unattended") {
 			t.Errorf("error = %q, missing actionable phrase", err.Error())
 		}
-		// Explicit-identity SignersFromEnv routes through the same typed error.
-		if _, serr := SignersFromEnv(encPath); !errors.As(serr, &perr) {
-			t.Fatalf("SignersFromEnv(encrypted) = %v, want *PassphraseProtectedError", serr)
+		// Explicit-identity ResolveCallerSigners routes through the same typed error.
+		if _, cleanup, serr := ResolveCallerSigners(context.Background(), CallerSignerOptions{Identities: []string{encPath}}); !errors.As(serr, &perr) {
+			cleanup()
+			t.Fatalf("ResolveCallerSigners(encrypted) = %v, want *PassphraseProtectedError", serr)
 		}
 	})
 
@@ -331,10 +332,12 @@ func TestCheckIdentity(t *testing.T) {
 		if err := CheckIdentity(encPath); err != nil {
 			t.Fatalf("CheckIdentity(encrypted + agent) = %v, want nil", err)
 		}
-		signers, err := SignersFromEnv(encPath)
+		signers, cleanup, err := ResolveCallerSigners(context.Background(), CallerSignerOptions{Identities: []string{encPath}})
 		if err != nil || len(signers) != 1 {
-			t.Fatalf("SignersFromEnv(encrypted + agent) = (%d signers, %v), want (1, nil)", len(signers), err)
+			cleanup()
+			t.Fatalf("ResolveCallerSigners(encrypted + agent) = (%d signers, %v), want (1, nil)", len(signers), err)
 		}
+		cleanup()
 	})
 
 	t.Run("encrypted with different key in agent", func(t *testing.T) {
@@ -635,4 +638,72 @@ func TestProxyCommandPercentEscaping(t *testing.T) {
 	if gotUnixAuto != wantUnixAuto {
 		t.Errorf("linux autoProxyCommandFor(%%) =\n%s\nwant\n%s", gotUnixAuto, wantUnixAuto)
 	}
+}
+
+func TestResolveProxyCommand(t *testing.T) {
+	t.Setenv(SSH443URLEnv, "")
+
+	exeLinux := func() (string, error) { return "/opt/my dir/tunn", nil }
+	exeWin := func() (string, error) { return `C:\Users\dev user\tunn.exe`, nil }
+
+	t.Run("off_returns_false", func(t *testing.T) {
+		if pc, ok := ResolveProxyCommand(ProxyCommandOptions{
+			Mode:  "off",
+			Relay: "tunn.sh",
+			ExeFn: exeLinux,
+			GOOS:  "linux",
+		}); ok || pc != "" {
+			t.Fatalf("ResolveProxyCommand(off) = (%q, %v), want (\"\", false)", pc, ok)
+		}
+	})
+
+	t.Run("custom_port_without_url_returns_false_unless_force", func(t *testing.T) {
+		if pc, ok := ResolveProxyCommand(ProxyCommandOptions{
+			Mode:  "auto",
+			Relay: "127.0.0.1:2222",
+			ExeFn: exeLinux,
+			GOOS:  "linux",
+		}); ok || pc != "" {
+			t.Fatalf("ResolveProxyCommand(custom port) = (%q, %v), want (\"\", false)", pc, ok)
+		}
+		pc, ok := ResolveProxyCommand(ProxyCommandOptions{
+			Mode:     "always",
+			Relay:    "relay.example:2222",
+			ForceURL: true,
+			ExeFn:    exeLinux,
+			GOOS:     "linux",
+		})
+		want := `'/opt/my dir/tunn' _ssh443 --relay relay.example:2222 wss://relay.example:443`
+		if !ok || pc != want {
+			t.Fatalf("ResolveProxyCommand(ForceURL) = (%q, %v), want (%q, true)", pc, ok, want)
+		}
+	})
+
+	t.Run("auto_and_always_with_config_host_and_windows_quoting", func(t *testing.T) {
+		autoWin, ok := ResolveProxyCommand(ProxyCommandOptions{
+			Mode:       "auto",
+			Relay:      "tunn.sh",
+			ConfigHost: "probe.tunn",
+			SSH:        []string{"ssh", "-i", `C:\Users\dev user\.ssh\id_ed25519`},
+			ExeFn:      exeWin,
+			GOOS:       "windows",
+		})
+		wantAutoWin := `"C:/Users/dev user/tunn.exe" _ssh443 --tcp-host "%h" --tcp-port "%p" --relay tunn.sh --ssh-host probe.tunn -i "C:/Users/dev user/.ssh/id_ed25519" wss://tunn.sh:443`
+		if !ok || autoWin != wantAutoWin {
+			t.Fatalf("ResolveProxyCommand(win auto) =\n%s\nwant\n%s", autoWin, wantAutoWin)
+		}
+
+		alwaysOmitRelay, ok := ResolveProxyCommand(ProxyCommandOptions{
+			Mode:       "always",
+			Relay:      "tunn.sh",
+			Identities: []string{"/data/host_ed25519"},
+			OmitRelay:  true,
+			ExeFn:      exeLinux,
+			GOOS:       "linux",
+		})
+		wantOmit := `'/opt/my dir/tunn' _ssh443 -i /data/host_ed25519 wss://tunn.sh:443`
+		if !ok || alwaysOmitRelay != wantOmit {
+			t.Fatalf("ResolveProxyCommand(OmitRelay) =\n%s\nwant\n%s", alwaysOmitRelay, wantOmit)
+		}
+	})
 }

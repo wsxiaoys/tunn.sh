@@ -5,7 +5,6 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -255,16 +254,6 @@ func ResolveIdentityRaw(sshCmd []string, host, port string) string {
 }
 
 func expandHome(p string) string {
-	if p != "~" && !strings.HasPrefix(p, "~/") && !strings.HasPrefix(p, `~\`) {
-		return p
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return p
-	}
-	if p == "~" {
-		return home
-	}
-	rest := strings.ReplaceAll(p[2:], `\`, "/")
-	return filepath.Join(home, filepath.FromSlash(rest))
+	home, _ := os.UserHomeDir()
+	return ssh443.ExpandSSHPath(p, home)
 }

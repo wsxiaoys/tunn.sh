@@ -1,7 +1,6 @@
 package node
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -77,9 +76,10 @@ func InstallSSHConfigSplit(cfg Config, relayID, targetID sshconfig.HostIdentity)
 // authoritative role.
 //
 //   - If ~/.ssh/config.d/tunn.conf already contains a managed block:
-//   - If ~/.ssh/config already includes it cleanly, neither file is touched.
-//   - Otherwise ~/.ssh/config is updated to include it while preserving the
-//     identities already recorded in tunn.conf.
+//   - If both files are clean UTF-8 and ~/.ssh/config already includes it,
+//     neither file is touched.
+//   - Otherwise ~/.ssh/config (and any UTF-16/BOM tunn.conf) is updated while
+//     preserving the identities already recorded in tunn.conf.
 //   - If ~/.ssh/config.d/tunn.conf does not exist (or has no managed block):
 //   - Installs a fail-safe tunn.conf with Host <relay> free of IdentityFile
 //     and Host *.tunn pinned to isolated host_ed25519 (when host_ed25519 is
@@ -90,34 +90,15 @@ func EnsureSSHConfigForHostKey(cfg Config) (string, error) {
 		return "", err
 	}
 	cfgPath := filepath.Join(home, ".ssh", "config")
-	incPath := sshconfig.IncludePath(cfgPath)
-	if incBytes, incErr := os.ReadFile(incPath); incErr == nil {
-		s := string(incBytes)
-		if strings.Contains(s, sshBlockStart) && strings.Contains(s, sshBlockEnd) {
-			incLine := sshconfig.IncludeDirective(cfgPath)
-			if cfgBytes, cfgErr := os.ReadFile(cfgPath); cfgErr == nil {
-				raw := string(cfgBytes)
-				if sshconfig.EnsureIncludeFor(raw, incLine) == raw {
-					return cfgPath, nil
-				}
-				if len(cfgBytes) > 0 {
-					if err := backupSSHConfigOnce(cfgPath, cfgBytes); err != nil {
-						return "", err
-					}
-				}
-			}
-			jump, _ := splitServer(cfg.Server)
-			if _, err := sshconfig.Refresh(cfgPath, jump); err != nil {
-				return "", err
-			}
-			return cfgPath, nil
-		}
-	}
+	jump, port := splitServer(cfg.Server)
 	var targetID sshconfig.HostIdentity
 	if useHostKeyActive(cfg) {
 		targetID = sshconfig.IsolatedIdentity(HostKeyPath(cfg.DataDir))
 	}
-	return InstallSSHConfigSplit(cfg, sshconfig.HostIdentity{}, targetID)
+	if _, err := sshconfig.EnsureSplitWithBackup(cfgPath, jump, port, sshconfig.HostIdentity{}, targetID, true, ""); err != nil {
+		return "", err
+	}
+	return cfgPath, nil
 }
 
 func resolvedSSHConfigIdentities(cfg Config, jump, port string) (relayID, targetID sshconfig.HostIdentity) {
@@ -181,27 +162,5 @@ func identityFile(sshCmd []string, host, port string) string {
 // reports whether anything changed. The first change to path backs the
 // original up to path+".tunn.bak".
 func writeManagedBlockSplit(path, jump, port string, relayID, targetID sshconfig.HostIdentity) (bool, error) {
-	old, err := os.ReadFile(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false, err
-	}
-	if len(old) > 0 && sshconfig.EnsureIncludeFor(string(old), sshconfig.IncludeDirective(path)) != string(old) {
-		if err := backupSSHConfigOnce(path, old); err != nil {
-			return false, err
-		}
-	}
-	return sshconfig.InstallSplit(path, jump, port, relayID, targetID, true, "")
-}
-
-func backupSSHConfigOnce(path string, old []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	bak := path + ".tunn.bak"
-	if _, err := os.Stat(bak); errors.Is(err, os.ErrNotExist) {
-		if err := os.WriteFile(bak, old, 0o600); err != nil {
-			return err
-		}
-	}
-	return nil
+	return sshconfig.InstallSplitWithBackup(path, jump, port, relayID, targetID, true, "")
 }

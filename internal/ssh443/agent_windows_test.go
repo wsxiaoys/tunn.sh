@@ -330,3 +330,78 @@ func TestResolveCallerSignersWindowsNamedPipeWedgedAgentCancel(t *testing.T) {
 		}
 	})
 }
+func TestResolveIdentityAgentPathWindowsDefaultPipe(t *testing.T) {
+	t.Parallel()
+	empty := func(string) string { return "" }
+	got := resolveIdentityAgentPath(SSHGConfig{
+		IdentityAgentSet: true,
+		IdentityAgent:    "SSH_AUTH_SOCK",
+	}, `C:\Users\dev`, empty)
+	if got != windowsDefaultAgentPipe {
+		t.Fatalf("resolveIdentityAgentPath(SSH_AUTH_SOCK, empty env) = %q, want %q", got, windowsDefaultAgentPipe)
+	}
+	if gotNone := resolveIdentityAgentPath(SSHGConfig{
+		IdentityAgentSet: true,
+		IdentityAgent:    "none",
+	}, `C:\Users\dev`, empty); gotNone != "" {
+		t.Fatalf("resolveIdentityAgentPath(none) = %q, want empty", gotNone)
+	}
+}
+
+func TestDiscoverCallerPublicKeysWindowsNamedPipe(t *testing.T) {
+	pipeName := testWindowsPipeName(t, "discover-pub")
+	h := createTestNamedPipe(t, pipeName, 1)
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		_ = windows.CloseHandle(h)
+		t.Fatal(err)
+	}
+	wantPub, err := ssh.NewPublicKey(priv.Public())
+	if err != nil {
+		_ = windows.CloseHandle(h)
+		t.Fatal(err)
+	}
+	kr := agent.NewKeyring()
+	if err := kr.Add(agent.AddedKey{PrivateKey: priv}); err != nil {
+		_ = windows.CloseHandle(h)
+		t.Fatal(err)
+	}
+
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		if err := connectTestNamedPipe(h, 5000); err != nil {
+			_ = windows.CloseHandle(h)
+			return
+		}
+		f := os.NewFile(uintptr(h), pipeName)
+		defer f.Close()
+		_ = agent.ServeAgent(kr, f)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	keys, err := DiscoverCallerPublicKeys(ctx, CallerSignerOptions{
+		Relay:    "tunn.sh",
+		UserHome: func() (string, error) { return t.TempDir(), nil },
+		Getenv:   func(string) string { return "" },
+		RunSSHG: func(_ context.Context, _ []string, _ string) ([]byte, error) {
+			return []byte("identityagent " + pipeName + "\n"), nil
+		},
+	})
+	<-srvDone
+	if err != nil {
+		t.Fatalf("DiscoverCallerPublicKeys(windows pipe): %v", err)
+	}
+	found := false
+	for _, k := range keys {
+		if bytes.Equal(k.Marshal(), wantPub.Marshal()) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("DiscoverCallerPublicKeys did not return key from Windows named pipe %s (got %d keys)", pipeName, len(keys))
+	}
+}

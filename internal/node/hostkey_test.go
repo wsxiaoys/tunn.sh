@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/hashicorp/yamux"
 	"golang.org/x/crypto/ssh"
@@ -24,6 +26,7 @@ import (
 	"tunn.sh/internal/netwin/yamuxcfg"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/sshconfig"
 	"tunn.sh/internal/x/link/listener"
 )
@@ -1212,5 +1215,185 @@ func TestHostKeySplitIdentities(t *testing.T) {
 				t.Errorf("targetID = %+v, want %+v", gotTarget, tc.wantTarget)
 			}
 		})
+	}
+}
+func encodeTestUTF16(s string, le bool) []byte {
+	u16 := utf16.Encode([]rune(s))
+	out := make([]byte, 2+2*len(u16))
+	if le {
+		out[0], out[1] = 0xFF, 0xFE
+		for i, v := range u16 {
+			binary.LittleEndian.PutUint16(out[2+i*2:], v)
+		}
+	} else {
+		out[0], out[1] = 0xFE, 0xFF
+		for i, v := range u16 {
+			binary.BigEndian.PutUint16(out[2+i*2:], v)
+		}
+	}
+	return out
+}
+
+func TestEnsureAndInstallSSHConfigUTF16AndBOM(t *testing.T) {
+	encoders := []struct {
+		name   string
+		encode func(string) []byte
+	}{
+		{"utf8_bom", func(s string) []byte { return append([]byte{0xEF, 0xBB, 0xBF}, []byte(s)...) }},
+		{"utf16le_bom", func(s string) []byte { return encodeTestUTF16(s, true) }},
+		{"utf16be_bom", func(s string) []byte { return encodeTestUTF16(s, false) }},
+	}
+
+	for _, enc := range encoders {
+		t.Run("InstallSSHConfigSplit_"+enc.name, func(t *testing.T) {
+			env := newHostKeyTestEnv(t, func(p *prefs.Prefs) {
+				p.SSHConfig = true
+			})
+			if err := os.MkdirAll(filepath.Dir(env.cfgPath), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			origText := "# ユーザー\r\nHost devbox\r\n  User dev\r\n"
+			origBytes := enc.encode(origText)
+			if err := os.WriteFile(env.cfgPath, origBytes, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			cfg := Config{Server: "tunn.sh", SSH: []string{"ssh"}, DataDir: env.dataDir}
+			relayID, targetID := hostKeySplitIdentities(env.hostKeyPath, false, false)
+			if _, err := InstallSSHConfigSplit(cfg, relayID, targetID); err != nil {
+				t.Fatalf("InstallSSHConfigSplit(%s): %v", enc.name, err)
+			}
+
+			// Original raw bytes backed up once.
+			bak, err := os.ReadFile(env.cfgPath + ".tunn.bak")
+			if err != nil || !bytes.Equal(bak, origBytes) {
+				t.Fatalf("backup mismatch for %s (err=%v)", enc.name, err)
+			}
+			gotCfg, err := os.ReadFile(env.cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(gotCfg), "Include ") || !strings.Contains(string(gotCfg), "Host devbox") {
+				t.Fatalf("config missing Include or user host:\n%s", string(gotCfg))
+			}
+			if bytes.HasPrefix(gotCfg, []byte{0xEF, 0xBB, 0xBF}) || bytes.HasPrefix(gotCfg, []byte{0xFF, 0xFE}) || bytes.HasPrefix(gotCfg, []byte{0xFE, 0xFF}) {
+				t.Fatalf("config still has BOM after InstallSSHConfigSplit(%s)", enc.name)
+			}
+		})
+
+		t.Run("EnsureSSHConfigForHostKey_preserves_encoded_tunn_conf_"+enc.name, func(t *testing.T) {
+			env := newHostKeyTestEnv(t, func(p *prefs.Prefs) {
+				p.SSHConfig = true
+			})
+			cfg := Config{Server: "tunn.sh", SSH: []string{"ssh"}, DataDir: env.dataDir}
+			relayID, targetID := hostKeySplitIdentities(env.hostKeyPath, false, false)
+			if _, err := InstallSSHConfigSplit(cfg, relayID, targetID); err != nil {
+				t.Fatal(err)
+			}
+			// Re-encode both tunn.conf and ~/.ssh/config in UTF-16/BOM (including existing Include).
+			plainInc, err := os.ReadFile(env.incPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plainCfg, err := os.ReadFile(env.cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			encodedCfg := enc.encode(string(plainCfg) + "\r\nHost extra\r\n  User bob\r\n")
+			if err := os.WriteFile(env.incPath, enc.encode(string(plainInc)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(env.cfgPath, encodedCfg, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_ = os.Remove(env.cfgPath + ".tunn.bak")
+
+			if _, err := EnsureSSHConfigForHostKey(cfg); err != nil {
+				t.Fatalf("EnsureSSHConfigForHostKey(%s): %v", enc.name, err)
+			}
+			// Both Host tunn.sh and Host *.tunn must keep isolated host_ed25519
+			// (must NOT be clobbered to fail-safe empty Host tunn.sh).
+			gotInc, err := os.ReadFile(env.incPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, tg := splitTunnConfStanzas(t, string(gotInc))
+			assertStanzaIdentity(t, "preserved Host tunn.sh ("+enc.name+")", r, env.hostKeyPath, true)
+			assertStanzaIdentity(t, "preserved Host *.tunn ("+enc.name+")", tg, env.hostKeyPath, true)
+
+			gotCfg, err := os.ReadFile(env.cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(gotCfg), "Include ") || !strings.Contains(string(gotCfg), "Host extra") {
+				t.Fatalf("config corrupted after EnsureSSHConfigForHostKey(%s): %q", enc.name, string(gotCfg))
+			}
+			bak, err := os.ReadFile(env.cfgPath + ".tunn.bak")
+			if err != nil || !bytes.Equal(bak, encodedCfg) {
+				t.Fatalf("missing or mismatched .tunn.bak for %s (err=%v)", enc.name, err)
+			}
+		})
+	}
+
+	t.Run("fail_closed_on_truncated_utf16_without_backup", func(t *testing.T) {
+		env := newHostKeyTestEnv(t, func(p *prefs.Prefs) {
+			p.SSHConfig = true
+		})
+		if err := os.MkdirAll(filepath.Dir(env.cfgPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		bad := []byte{0xFF, 0xFE, 'H'}
+		if err := os.WriteFile(env.cfgPath, bad, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg := Config{Server: "tunn.sh", SSH: []string{"ssh"}, DataDir: env.dataDir}
+		if _, err := EnsureSSHConfigForHostKey(cfg); err == nil {
+			t.Fatal("EnsureSSHConfigForHostKey succeeded on truncated UTF-16 config")
+		}
+		if _, err := os.Stat(env.cfgPath + ".tunn.bak"); !os.IsNotExist(err) {
+			t.Fatal("EnsureSSHConfigForHostKey created .tunn.bak on corrupt config")
+		}
+	})
+}
+
+func TestLocalDeviceKeyMatchesAuthorizedKeysViaDiscoverCallerPublicKeys(t *testing.T) {
+	t.Setenv("SSH_AUTH_SOCK", "")
+	env := newHostKeyTestEnv(t, nil)
+
+	_, _, devKeyStr := newTestEd25519Key(t)
+	keyPath := filepath.Join(env.home, ".ssh", "dev%1")
+	if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath+".pub", []byte(devKeyStr+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stub ssh -G via ssh443.RegisterSSHG returning %d/%% tokens + host_ed25519.
+	restore := ssh443.RegisterSSHG(func(context.Context, []string, string) ([]byte, error) {
+		return []byte("identityfile %d/.ssh/dev%%1\nidentityfile " + env.hostKeyPath + "\n"), nil
+	})
+	t.Cleanup(restore)
+
+	cfg := Config{Server: "tunn.sh", SSH: []string{"ssh"}, DataDir: env.dataDir}
+
+	// 1. Matches device=... entry discovered via %d/%% IdentityFile.
+	if !localDeviceKeyMatchesAuthorizedKeys(cfg, []string{devKeyStr + " device=laptop"}, env.hostPub) {
+		t.Fatalf("expected match for device= key discovered via %%d/%%%% IdentityFile")
+	}
+
+	// 2. Excludes host_ed25519 even when host_ed25519 has a device= annotation.
+	if localDeviceKeyMatchesAuthorizedKeys(cfg, []string{env.hostKeyStr + " device=self"}, env.hostPub) {
+		t.Fatal("host_ed25519 must be excluded from localDeviceKeyMatchesAuthorizedKeys")
+	}
+
+	// 3. Skips node=-only entries without device=.
+	if localDeviceKeyMatchesAuthorizedKeys(cfg, []string{devKeyStr + " node=peer-only"}, env.hostPub) {
+		t.Fatal("node=-only entry (without device=) must be skipped")
+	}
+
+	// 4. Matches combined node=... device=... entries.
+	if !localDeviceKeyMatchesAuthorizedKeys(cfg, []string{devKeyStr + " node=box&device=laptop"}, env.hostPub) {
+		t.Fatal("expected match for combined node=... device=... entry")
 	}
 }

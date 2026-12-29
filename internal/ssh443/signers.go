@@ -163,20 +163,6 @@ var defaultFallbackIdentityFiles = []string{
 	"~/.ssh/id_ecdsa_sk",
 }
 
-func expandHomePath(raw, home string) string {
-	if raw == "" {
-		return ""
-	}
-	if raw == "~" && home != "" {
-		return home
-	}
-	if (strings.HasPrefix(raw, "~/") || strings.HasPrefix(raw, `~\`)) && home != "" {
-		rest := strings.ReplaceAll(raw[2:], `\`, "/")
-		return filepath.Join(home, filepath.FromSlash(rest))
-	}
-	return raw
-}
-
 func replacePercentPercent(s string) string {
 	if !strings.Contains(s, "%%") {
 		return s
@@ -203,10 +189,10 @@ func expandBracedEnv(s string, getenv func(string) string) string {
 	return b.String()
 }
 
-// expandSSHPath expands OpenSSH IdentityFile path tokens: leading ~, leading
+// ExpandSSHPath expands OpenSSH IdentityFile path tokens: leading ~, leading
 // %d / %d/ / %d\, and %% -> %. It intentionally does NOT expand $VAR or
 // ${ENV}, preserving literal $ characters in Windows/Unix paths.
-func expandSSHPath(raw, home string) string {
+func ExpandSSHPath(raw, home string) string {
 	if raw == "" {
 		return ""
 	}
@@ -243,24 +229,37 @@ func expandIdentityAgentPath(raw, home string, getenv func(string) string) strin
 	if expanded == "" {
 		return ""
 	}
-	return expandSSHPath(expanded, home)
+	return ExpandSSHPath(expanded, home)
 }
 
 func resolveIdentityAgentPath(cfg SSHGConfig, home string, getenv func(string) string) string {
+	return resolveIdentityAgentPathWithDefault(cfg, home, getenv, defaultSSHAgentAddr)
+}
+
+func resolveIdentityAgentPathWithDefault(cfg SSHGConfig, home string, getenv func(string) string, defaultAddr func() string) string {
 	if cfg.IdentityAgentSet {
 		val := strings.TrimSpace(cfg.IdentityAgent)
 		if strings.EqualFold(val, "none") {
 			return ""
 		}
 		if val == "SSH_AUTH_SOCK" {
-			return strings.TrimSpace(getenv("SSH_AUTH_SOCK"))
+			if sock := strings.TrimSpace(getenv("SSH_AUTH_SOCK")); sock != "" {
+				return sock
+			}
+			if defaultAddr != nil {
+				return defaultAddr()
+			}
+			return ""
 		}
 		return expandIdentityAgentPath(val, home, getenv)
 	}
 	if sock := strings.TrimSpace(getenv("SSH_AUTH_SOCK")); sock != "" {
 		return sock
 	}
-	return defaultSSHAgentAddr()
+	if defaultAddr != nil {
+		return defaultAddr()
+	}
+	return ""
 }
 
 func isSKKey(pub ssh.PublicKey) bool {
@@ -596,7 +595,7 @@ func resolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]reso
 			passError error
 		)
 		for _, raw := range explicitIDs {
-			p := expandHomePath(strings.TrimSpace(raw), home)
+			p := ExpandSSHPath(strings.TrimSpace(raw), home)
 			if p == "" {
 				continue
 			}
@@ -656,7 +655,7 @@ func resolveCallerSigners(ctx context.Context, opts CallerSignerOptions) ([]reso
 	seenPaths := make(map[string]struct{}, len(rawIdentityFiles))
 	var identityPaths []string
 	for _, raw := range rawIdentityFiles {
-		p := expandSSHPath(strings.TrimSpace(raw), home)
+		p := ExpandSSHPath(strings.TrimSpace(raw), home)
 		if p == "" {
 			continue
 		}
@@ -858,7 +857,7 @@ func CheckIdentityWithOptions(ctx context.Context, identity string, opts CallerS
 	}
 
 	home, _ := userHome()
-	path := expandHomePath(identity, home)
+	path := ExpandSSHPath(identity, home)
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil
@@ -908,20 +907,156 @@ func CheckIdentityWithOptions(ctx context.Context, identity string, opts CallerS
 	}
 }
 
-// SignersFromEnv returns the SSH identities a caller can authenticate the :443
-// upgrade with via ResolveCallerSigners.
-//
-// Note: any ssh-agent connection opened by SignersFromEnv stays open for the
-// lifetime of the returned agent signers. Callers performing a single dial
-// should use DialWithOptions / ResolveCallerSigners so
-// the agent connection is closed once authentication completes.
-func SignersFromEnv(identity string) ([]ssh.Signer, error) {
-	var ids []string
-	if identity != "" {
-		ids = []string{identity}
+func publicKeyFromIdentityFile(path string) ssh.PublicKey {
+	if pub := readAuthorizedPublicKey(path + ".pub"); pub != nil {
+		return pub
 	}
-	signers, _, err := ResolveCallerSigners(context.Background(), CallerSignerOptions{
-		Identities: ids,
-	})
-	return signers, err
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	if pub, _, _, _, aerr := ssh.ParseAuthorizedKey(b); aerr == nil {
+		return pub
+	}
+	if s, perr := ssh.ParsePrivateKey(b); perr == nil {
+		return s.PublicKey()
+	} else {
+		var passErr *ssh.PassphraseMissingError
+		if errors.As(perr, &passErr) && passErr.PublicKey != nil {
+			return passErr.PublicKey
+		}
+	}
+	return nil
+}
+
+// DiscoverCallerPublicKeys discovers all local SSH public keys available to
+// the caller across `ssh -G` IdentityFile entries, explicit/hint identities,
+// standard ~/.ssh/id_* files, and any reachable SSH agent (from `ssh -G`
+// IdentityAgent, SSH_AUTH_SOCK, or the platform default agent such as Windows
+// `\\.\pipe\openssh-ssh-agent`).
+//
+// Unlike ResolveCallerSigners, it never decrypts passphrase-protected keys,
+// never triggers hardware signing prompts, and closes every agent connection
+// before returning.
+func DiscoverCallerPublicKeys(ctx context.Context, opts CallerSignerOptions) ([]ssh.PublicKey, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	getenv := opts.Getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	userHome := opts.UserHome
+	if userHome == nil {
+		userHome = os.UserHomeDir
+	}
+	dialAgent := opts.DialAgent
+	if dialAgent == nil {
+		dialAgent = dialSSHAgent
+	}
+	runSSHG := opts.RunSSHG
+	if runSSHG == nil {
+		runSSHG = getDefaultSSHG()
+	}
+
+	relay := strings.TrimSpace(opts.Relay)
+	if relay == "" {
+		relay = "tunn.sh"
+	}
+	sshgHost := strings.TrimSpace(opts.ConfigHost)
+	if sshgHost == "" {
+		sshgHost = relay
+	}
+	sshCmd := opts.SSH
+	if len(sshCmd) == 0 {
+		sshCmd = strings.Fields(getenv("TUNN_SSH"))
+	}
+	if len(sshCmd) == 0 {
+		sshCmd = []string{"ssh"}
+	}
+
+	home, _ := userHome()
+
+	var cfg SSHGConfig
+	if runSSHG != nil {
+		if out, err := runSSHG(ctx, sshCmd, sshgHost); err == nil && len(out) > 0 {
+			cfg = ParseSSHGOutput(string(out))
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	var (
+		out     []ssh.PublicKey
+		seenPub = make(map[string]struct{})
+	)
+	addPub := func(pub ssh.PublicKey) {
+		if pub == nil {
+			return
+		}
+		blob := string(pub.Marshal())
+		if _, dup := seenPub[blob]; dup {
+			return
+		}
+		seenPub[blob] = struct{}{}
+		out = append(out, pub)
+	}
+
+	rawPaths := make([]string, 0, len(opts.Identities)+len(cfg.IdentityFiles)+len(opts.HintIdentities)+len(defaultFallbackIdentityFiles))
+	rawPaths = append(rawPaths, opts.Identities...)
+	rawPaths = append(rawPaths, IdentityFlags(sshCmd)...)
+	rawPaths = append(rawPaths, cfg.IdentityFiles...)
+	rawPaths = append(rawPaths, opts.HintIdentities...)
+	rawPaths = append(rawPaths, defaultFallbackIdentityFiles...)
+
+	seenPaths := make(map[string]struct{}, len(rawPaths))
+	for _, raw := range rawPaths {
+		p := ExpandSSHPath(strings.TrimSpace(raw), home)
+		if p == "" {
+			continue
+		}
+		clean := filepath.Clean(p)
+		if _, dup := seenPaths[clean]; dup {
+			continue
+		}
+		seenPaths[clean] = struct{}{}
+		addPub(publicKeyFromIdentityFile(clean))
+	}
+
+	var agentAddrs []string
+	addAgent := func(addr string) {
+		addr = strings.TrimSpace(addr)
+		if addr == "" {
+			return
+		}
+		for _, existing := range agentAddrs {
+			if existing == addr {
+				return
+			}
+		}
+		agentAddrs = append(agentAddrs, addr)
+	}
+	addAgent(resolveIdentityAgentPath(cfg, home, getenv))
+	addAgent(getenv("SSH_AUTH_SOCK"))
+	addAgent(defaultSSHAgentAddr())
+
+	for _, addr := range agentAddrs {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
+		ag := &agentPool{
+			ctx:  ctx,
+			addr: addr,
+			dial: dialAgent,
+		}
+		for _, sg := range ag.load() {
+			addPub(sg.PublicKey())
+		}
+		ag.closeNow()
+	}
+	return out, nil
 }

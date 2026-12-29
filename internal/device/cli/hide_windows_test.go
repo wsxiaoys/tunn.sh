@@ -36,11 +36,6 @@ func assertNotHiddenWindow(t *testing.T, cmd *exec.Cmd) {
 	}
 }
 
-func TestResolveSSHHostnameCmdHidesWindow(t *testing.T) {
-	cmd := resolveSSHHostnameCmd([]string{"ssh.exe"}, "tunn.sh")
-	assertHiddenWindow(t, cmd)
-}
-
 func TestDialDiagCmdHidesWindow(t *testing.T) {
 	tr := NewTransport(TransportConfig{
 		Relay:  "tunn.sh",

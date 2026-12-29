@@ -73,6 +73,11 @@ func runRefreshSSHConfig(args []string, stderr io.Writer) int {
 	return 0
 }
 
+var (
+	ssh443ProxyAutoFn   = ssh443.ProxyAutoWithOptions
+	ssh443ProxyDirectFn = ssh443.ProxyWithOptions
+)
+
 // runSSH443Bridge is the hidden `tunn _ssh443` stdio proxy: it dials the
 // relay's SSH-over-HTTPS endpoint and splices the byte stream between stdio and
 // the WebSocket, so stock ssh can use it as a ProxyCommand. Like a
@@ -96,41 +101,22 @@ func runSSH443Bridge(args []string, stderr io.Writer) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	touchHint := ssh443.TouchHintWriter(stderr)
+	opts := ssh443.DialOptions{
+		Relay:      *relay,
+		ConfigHost: *sshHost,
+		Identities: ids,
+		SSH:        strings.Fields(os.Getenv("TUNN_SSH")),
+		TouchHint:  ssh443.TouchHintWriter(stderr),
+	}
 	var err error
 	if *tcpHost != "" {
 		port := *tcpPort
 		if port == "" {
 			port = "22"
 		}
-		if *relay != "" {
-			err = cli.ProxySSH443Auto(ctx, cli.SSH443AutoConfig{
-				Relay:      *relay,
-				ConfigHost: *sshHost,
-				Target:     *tcpHost,
-				Port:       port,
-				WSURL:      rest[0],
-				Identities: ids,
-				SSH:        strings.Fields(os.Getenv("TUNN_SSH")),
-				Stdin:      os.Stdin,
-				Stdout:     os.Stdout,
-				TouchHint:  touchHint,
-			})
-		} else {
-			err = ssh443.ProxyAutoWithOptions(ctx, net.JoinHostPort(*tcpHost, port), rest[0], ssh443.DialOptions{
-				ConfigHost: *sshHost,
-				Identities: ids,
-				TouchHint:  touchHint,
-			}, os.Stdin, os.Stdout)
-		}
+		err = ssh443ProxyAutoFn(ctx, net.JoinHostPort(*tcpHost, port), rest[0], opts, os.Stdin, os.Stdout)
 	} else {
-		err = ssh443.ProxyWithOptions(ctx, rest[0], ssh443.DialOptions{
-			Relay:      *relay,
-			ConfigHost: *sshHost,
-			Identities: ids,
-			SSH:        strings.Fields(os.Getenv("TUNN_SSH")),
-			TouchHint:  touchHint,
-		}, os.Stdin, os.Stdout)
+		err = ssh443ProxyDirectFn(ctx, rest[0], opts, os.Stdin, os.Stdout)
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: ssh443:", err)
