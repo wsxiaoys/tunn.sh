@@ -320,7 +320,7 @@ gotWelcome:
 	_ = wsConn.Close(websocket.StatusNormalClosure, "")
 
 	newRelay := strings.TrimSpace(welcome.Jump)
-	if newRelay == "" && link.explicitRelayHost != "" {
+	if newRelay == "" && !c.explicitRelay && link.explicitRelayHost != "" {
 		newRelay = link.explicitRelayHost
 	}
 	if newRelay == "" {

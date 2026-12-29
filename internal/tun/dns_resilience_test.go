@@ -362,10 +362,10 @@ func TestForwardUpstreamUDPFallsBackToIPv6Secondary(t *testing.T) {
 	t.Parallel()
 
 	wantIP := [4]byte{203, 0, 113, 99}
-	v6Addr, v6Hits := startLossyMockUpstreamDNS(t, "udp6", "[::1]:0", 0, wantIP)
 
 	t.Run("immediate_failover_on_ipv4_enetunreach", func(t *testing.T) {
 		t.Parallel()
+		v6Addr, v6Hits := startLossyMockUpstreamDNS(t, "udp6", "[::1]:0", 0, wantIP)
 		h := &dnsHandler{
 			upstreamDNS: "192.0.2.1:53," + v6Addr,
 			listenDirectUDPFn: func(ctx context.Context, network string, protectFD func(int) error) (net.PacketConn, error) {
@@ -392,10 +392,14 @@ func TestForwardUpstreamUDPFallsBackToIPv6Secondary(t *testing.T) {
 		if len(msg.Answers) != 1 || msg.Answers[0].Body.(*dnsmessage.AResource).A != wantIP {
 			t.Fatalf("unexpected answer: %+v", msg.Answers)
 		}
+		if v6Hits.Load() < 1 {
+			t.Fatalf("expected IPv6 mock upstream to serve query, hits=%d", v6Hits.Load())
+		}
 	})
 
 	t.Run("hedged_failover_on_blackholed_ipv4", func(t *testing.T) {
 		t.Parallel()
+		v6Addr, v6Hits := startLossyMockUpstreamDNS(t, "udp6", "[::1]:0", 0, wantIP)
 		blackholeV4, _ := startBlackholeUDP(t)
 		h := &dnsHandler{
 			upstreamDNS: blackholeV4 + "," + v6Addr,
@@ -419,8 +423,8 @@ func TestForwardUpstreamUDPFallsBackToIPv6Secondary(t *testing.T) {
 		if len(msg.Answers) != 1 || msg.Answers[0].Body.(*dnsmessage.AResource).A != wantIP {
 			t.Fatalf("unexpected answer: %+v", msg.Answers)
 		}
-		if v6Hits.Load() < 2 {
-			t.Fatalf("expected IPv6 mock upstream to serve both subtests, hits=%d", v6Hits.Load())
+		if v6Hits.Load() < 1 {
+			t.Fatalf("expected IPv6 mock upstream to serve query, hits=%d", v6Hits.Load())
 		}
 	})
 }

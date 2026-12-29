@@ -1028,6 +1028,56 @@ func TestPairCustomRelayFallbackWhenWelcomeJumpEmpty(t *testing.T) {
 	}
 }
 
+func TestPairPreservesExplicitConfigRelayWhenWelcomeJumpEmpty(t *testing.T) {
+	t.Parallel()
+	f := newEdgePairFixture(t, "")
+	dir := t.TempDir()
+
+	c, err := tnet.Open(context.Background(), tnet.Config{
+		Relay: "pinned.example:2222",
+		Dir:   dir,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer c.Close()
+
+	link := f.reg.Create(f.room, pair.KindDevice)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	pendingCh := make(chan struct{}, 1)
+	type pairRes struct {
+		st  tnet.Status
+		err error
+	}
+	resCh := make(chan pairRes, 1)
+	go func() {
+		st, err := c.Pair(ctx, tnet.PairOptions{
+			Link:      f.pairingLink(link.Secret),
+			Label:     "pinned-dev",
+			OnPending: func(string) { pendingCh <- struct{}{} },
+		})
+		resCh <- pairRes{st: st, err: err}
+	}()
+
+	<-pendingCh
+	if err := link.Approve(func(cl pair.Claim) (string, error) {
+		dev, err := f.mesh.EnrollDevice(f.room, cl.Key, cl.Label)
+		return dev.Name, err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	res := <-resCh
+	if res.err != nil {
+		t.Fatalf("Pair: %v", res.err)
+	}
+	if res.st.Relay != "pinned.example:2222" {
+		t.Fatalf("Pair with explicit Config.Relay and empty welcome.Jump got Relay=%q, want %q", res.st.Relay, "pinned.example:2222")
+	}
+}
+
 func TestWatchNodesPinsAndPersistsTOFUHostKey(t *testing.T) {
 	t.Parallel()
 	srv, err := server.New(server.Config{
