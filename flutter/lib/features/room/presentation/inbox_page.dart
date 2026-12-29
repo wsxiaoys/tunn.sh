@@ -21,8 +21,9 @@ import 'package:tunn_app/features/room/presentation/widgets/room_error_state.dar
 export 'package:tunn_app/features/room/presentation/inbox_page_params.dart';
 
 /// Single-stream agent reminder inbox across all nodes in the room:
-/// 1. `Needs Action` pinned at the top for live `blocked` / `error` items.
-/// 2. `Recent` chronological activity feed below so resolved/read entries stay
+/// 1. `Needs attention` at the top for unread items and still-live `blocked`
+///    alerts (matching the Inbox nav badge 1:1).
+/// 2. `Recent` chronological activity feed below so read/resolved entries stay
 ///    scannable instead of vanishing into a blank screen.
 class InboxPage extends StatelessWidget {
   const InboxPage({
@@ -189,7 +190,7 @@ class InboxPage extends StatelessWidget {
       );
     }
 
-    final needsAction = projection.needsActionItems;
+    final needsAttention = projection.needsAttentionItems;
     final recent = projection.recentItems;
 
     return RefreshIndicator(
@@ -208,18 +209,17 @@ class InboxPage extends StatelessWidget {
             deniedHint,
             const SizedBox(height: TunnSpace.md),
           ],
-          if (needsAction.isNotEmpty) ...[
+          if (needsAttention.isNotEmpty) ...[
             TunnSectionHeader(
-              key: const ValueKey('inbox-section-needs-action'),
+              key: const ValueKey('inbox-section-needs-attention'),
               label: TunnSectionLabel(
-                'Needs action · ${needsAction.length}',
+                'Needs attention · ${needsAttention.length}',
               ),
             ),
             const SizedBox(height: TunnSpace.sm),
-            for (final item in needsAction) ...[
+            for (final item in needsAttention) ...[
               _InboxEntryRow(
                 item: item,
-                isNeedsActionSection: true,
                 palette: palette,
                 now: now,
                 onTap: () => actions.onOpenItem(item),
@@ -239,7 +239,6 @@ class InboxPage extends StatelessWidget {
             for (final item in recent) ...[
               _InboxEntryRow(
                 item: item,
-                isNeedsActionSection: false,
                 palette: palette,
                 now: now,
                 onTap: () => actions.onOpenItem(item),
@@ -273,7 +272,6 @@ class InboxPage extends StatelessWidget {
 class _InboxEntryRow extends StatelessWidget {
   const _InboxEntryRow({
     required this.item,
-    required this.isNeedsActionSection,
     required this.palette,
     required this.now,
     required this.onTap,
@@ -282,7 +280,6 @@ class _InboxEntryRow extends StatelessWidget {
   });
 
   final InboxProjectionItem item;
-  final bool isNeedsActionSection;
   final AppPalette palette;
   final DateTime now;
   final VoidCallback onTap;
@@ -297,7 +294,7 @@ class _InboxEntryRow extends StatelessWidget {
     final needsAttention = item.needsAttention;
     final isUnread = entry.status == InboxItemStatus.unread;
     final isLive = item.isLiveAlert;
-    final isHighEmphasis = isNeedsActionSection || needsAttention;
+    final isHighEmphasis = needsAttention;
     final agent = isLive && item.liveAgent != null
         ? item.liveAgent!
         : entry.toSnapshotAgent();
@@ -309,6 +306,7 @@ class _InboxEntryRow extends StatelessWidget {
     );
     final isLiveUrgent =
         isLive &&
+        needsAttention &&
         (entry.alertState == AgentState.blocked ||
             entry.alertState == AgentState.error);
     final isLiveDone = isLive && needsAttention && entry.alertState == AgentState.done;
@@ -513,7 +511,7 @@ class _InboxEntryRow extends StatelessWidget {
     final cardColor = isHighEmphasis
         ? scheme.surfaceContainerHighest
         : scheme.surfaceContainer;
-    final cardBorderColor = isNeedsActionSection && alertColor != null
+    final cardBorderColor = isLiveUrgent && alertColor != null
         ? alertColor.withValues(alpha: 0.42)
         : scheme.outlineVariant;
 

@@ -166,7 +166,7 @@ void main() {
 
   group('reconcileInboxWithRoom & projectInbox', () {
     test(
-      'adds online alerts, ignores offline/working/idle, orders Unread by urgency and Recent newest-first',
+      'adds online alerts, ignores offline/working/idle, orders Needs attention by urgency and Recent newest-first',
       () {
         final room = _room(
           nodes: [
@@ -227,10 +227,13 @@ void main() {
 
         expect(proj.workingCount, 1);
         expect(proj.idleCount, 2);
-        expect(proj.unreadItems.first.canMarkRead, isFalse);
-        expect(proj.unreadItems.first.isLiveBlocked, isTrue);
+        expect(proj.badgeCount, proj.needsAttentionItems.length);
+        expect(proj.needsAttentionItems.first.canMarkRead, isFalse);
+        expect(proj.needsAttentionItems.first.isLiveBlocked, isTrue);
         expect(
-          proj.unreadItems.map((e) => '${e.entry.nodeName}:${e.entry.tab}').toList(),
+          proj.needsAttentionItems
+              .map((e) => '${e.entry.nodeName}:${e.entry.tab}')
+              .toList(),
           [
             'alpha:b-oldest',
             'alpha:b-tie',
@@ -245,8 +248,23 @@ void main() {
             'devbox:r-old',
           ],
         );
+        expect(proj.recentItems, isEmpty);
+
+        // Marking non-blocked items read moves them into Recent sorted
+        // chronologically newest-first, while live blocked stays in Needs attention.
+        final liveBlockedIds = {
+          for (final item in proj.needsAttentionItems)
+            if (item.isLiveBlocked) item.entry.id,
+        };
+        final afterMarkAll = markAllInboxRead(
+          entries,
+          now: baseNow,
+          skipIds: liveBlockedIds,
+        );
+        final projAfter = projectInbox(room, afterMarkAll);
+        expect(projAfter.badgeCount, projAfter.needsAttentionItems.length);
         expect(
-          proj.needsActionItems
+          projAfter.needsAttentionItems
               .map((e) => '${e.entry.nodeName}:${e.entry.tab}')
               .toList(),
           [
@@ -254,17 +272,17 @@ void main() {
             'alpha:b-tie',
             'zebra:b-tie',
             'zebra:b-new',
-            'zebra:e-new',
-            'zebra:e-old',
           ],
         );
         expect(
-          proj.recentItems
+          projAfter.recentItems
               .map((e) => '${e.entry.nodeName}:${e.entry.tab}')
               .toList(),
           [
             'alpha:d-empty',
+            'zebra:e-new',
             'zebra:d-new',
+            'zebra:e-old',
             'zebra:d-old',
             'devbox:r-new',
             'devbox:r-old',
@@ -297,8 +315,37 @@ void main() {
         );
 
         final projRead = projectInbox(initialRoom, entries);
-        expect(projRead.unreadItems.map((i) => i.entry.tab), ['t-blk', 't-err']);
+        expect(
+          projRead.needsAttentionItems.map((i) => i.entry.tab),
+          ['t-blk', 't-err'],
+        );
+        expect(projRead.recentItems.map((i) => i.entry.tab), ['t-done']);
         expect(projRead.badgeCount, 2);
+
+        // Marking live error read moves it to Recent; marking done unread moves
+        // it back to Needs attention.
+        final errId = entries.firstWhere((e) => e.tab == 't-err').id;
+        final doneId = entries.firstWhere((e) => e.tab == 't-done').id;
+        final entriesErrRead = markInboxEntryRead(entries, errId, now: baseNow);
+        final projErrRead = projectInbox(initialRoom, entriesErrRead);
+        expect(
+          projErrRead.needsAttentionItems.map((i) => i.entry.tab),
+          ['t-blk'],
+        );
+        expect(
+          projErrRead.recentItems.map((i) => i.entry.tab),
+          ['t-done', 't-err'],
+        );
+        expect(projErrRead.badgeCount, 1);
+
+        final entriesDoneUnread = markInboxEntryUnread(entriesErrRead, doneId);
+        final projDoneUnread = projectInbox(initialRoom, entriesDoneUnread);
+        expect(
+          projDoneUnread.needsAttentionItems.map((i) => i.entry.tab),
+          ['t-blk', 't-done'],
+        );
+        expect(projDoneUnread.recentItems.map((i) => i.entry.tab), ['t-err']);
+        expect(projDoneUnread.badgeCount, 2);
 
         // Online resolution: t-blk -> working, t-err -> idle, t-done -> closed.
         final t1 = baseNow.add(const Duration(minutes: 1));
@@ -310,7 +357,8 @@ void main() {
         );
         entries = reconcileInboxWithRoom(entries, resolvedRoom, now: t1);
         final proj = projectInbox(resolvedRoom, entries);
-        expect(proj.unreadItems, isEmpty);
+        expect(proj.needsAttentionItems, isEmpty);
+        expect(proj.recentItems, hasLength(3));
         expect(proj.badgeCount, 0);
         expect(
           entries.every((e) => e.status == InboxItemStatus.read && e.resolvedAt == t1),
@@ -339,7 +387,7 @@ void main() {
           now: baseNow.add(const Duration(minutes: 1)),
         );
         expect(
-          projectInbox(offlineRoom, entries).unreadItems.every((i) => i.canMarkRead),
+          projectInbox(offlineRoom, entries).needsAttentionItems.every((i) => i.canMarkRead),
           isTrue,
         );
         entries = reconcileInboxWithRoom(
@@ -516,11 +564,18 @@ void main() {
 
         // Resolved empty-since entry is not falsely projected as live.
         final room = _room(agents: [_agent('t-1', AgentState.blocked)]);
-        final oldRes = _entry('t-1', id: 'workstation-a:t-1:blocked:push:old', state: AgentState.blocked, resolvedAt: DateTime.utc(2026, 12, 5, 11));
+        final oldRes = _entry(
+          't-1',
+          id: 'workstation-a:t-1:blocked:push:old',
+          state: AgentState.blocked,
+          status: InboxItemStatus.read,
+          readAt: DateTime.utc(2026, 12, 5, 11),
+          resolvedAt: DateTime.utc(2026, 12, 5, 11),
+        );
         final live = _entry('t-1', state: AgentState.blocked);
         final proj = projectInbox(room, [oldRes, live]);
         expect(proj.recentItems.single.isLiveAlert, isFalse);
-        expect(proj.needsActionItems.single.isLiveAlert, isTrue);
+        expect(proj.needsAttentionItems.single.isLiveAlert, isTrue);
       },
     );
   });

@@ -311,7 +311,7 @@ void main() {
         await settleAppShell(tester);
 
         expect(
-          find.byKey(const ValueKey('inbox-section-needs-action')),
+          find.byKey(const ValueKey('inbox-section-needs-attention')),
           findsNothing,
         );
         expect(

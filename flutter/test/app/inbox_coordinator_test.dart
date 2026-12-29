@@ -283,17 +283,19 @@ void main() {
         );
 
         final proj = c.project(room);
-        final blkItem = proj.needsActionItems.firstWhere(
+        expect(proj.needsAttentionItems.length, c.badgeCount);
+        final blkItem = proj.needsAttentionItems.firstWhere(
           (i) => i.entry.tab == 'tab-blk',
         );
-        final errItem = proj.needsActionItems.firstWhere(
+        final errItem = proj.needsAttentionItems.firstWhere(
           (i) => i.entry.tab == 'tab-err',
         );
         final oldItem = proj.recentItems.firstWhere(
           (i) => i.entry.tab == 'tab-old',
         );
 
-        // markRead refuses live blocked; markAllRead skips live blocked.
+        // markRead refuses live blocked; markAllRead skips live blocked and
+        // moves non-blocked unread items down to Recent.
         c.markRead(blkItem);
         expect(
           c.entries.firstWhere((e) => e.tab == 'tab-blk').status,
@@ -302,23 +304,44 @@ void main() {
         c.markAllRead();
         expect(c.badgeCount, 1);
         expect(
+          c.project(room).needsAttentionItems.map((i) => i.entry.tab),
+          ['tab-blk'],
+        );
+        expect(
+          c.project(room).recentItems.map((i) => i.entry.tab),
+          contains('tab-err'),
+        );
+        expect(
           c.entries.firstWhere((e) => e.tab == 'tab-err').status,
           InboxItemStatus.read,
         );
 
-        // markUnread, markTabRead, markOpened.
+        // markUnread moves items back to Needs attention; markTabRead and
+        // markOpened move non-blocked items back to Recent while live blocked
+        // stays pinned in Needs attention.
         c.markUnread(oldItem);
         c.markUnread(errItem);
         expect(c.badgeCount, 3);
+        expect(c.project(room).needsAttentionItems, hasLength(3));
         c.markTabRead(nodeName: 'workstation-a', tab: 'tab-err');
         expect(c.badgeCount, 2);
+        expect(
+          c.project(room).recentItems.any((i) => i.entry.tab == 'tab-err'),
+          isTrue,
+        );
+        c.markOpened(oldItem);
+        expect(c.badgeCount, 1);
+        expect(
+          c.project(room).recentItems.any((i) => i.entry.tab == 'tab-old'),
+          isTrue,
+        );
         c.markOpened(blkItem);
         expect(
           c.entries.firstWhere((e) => e.tab == 'tab-blk').status,
           InboxItemStatus.read,
         );
         expect(
-          c.project(room).unreadItems.any((i) => i.entry.tab == 'tab-blk'),
+          c.project(room).needsAttentionItems.any((i) => i.entry.tab == 'tab-blk'),
           isTrue,
         );
 
@@ -785,6 +808,16 @@ void main() {
           h.coordinator.entries.firstWhere((e) => e.tab == 'tab-other').status,
           InboxItemStatus.unread,
         );
+        final afterProj = h.coordinator.project(h.roomController.room!);
+        expect(
+          afterProj.needsAttentionItems.map((i) => i.entry.tab),
+          ['tab-other'],
+        );
+        expect(
+          afterProj.recentItems.map((i) => i.entry.tab),
+          ['tab-done'],
+        );
+        expect(afterProj.badgeCount, 1);
       },
     );
 
@@ -1056,7 +1089,7 @@ void main() {
         final p1 = c.project(activeRoom);
         expect(identical(p1, c.project(activeRoom)), isTrue);
 
-        c.markRead(p1.unreadItems.first);
+        c.markRead(p1.needsAttentionItems.first);
         final p2 = c.project(activeRoom);
         expect(identical(p1, p2), isFalse);
 

@@ -77,7 +77,7 @@ void main() {
   );
 
   testWidgets(
-    'renders Needs Action & Recent sections, hides filter bar, hides Mark all read when only live blocked remain, and shows read/resolved rows cleanly',
+    'renders Needs attention & Recent sections, hides filter bar, hides Mark all read when only live blocked remain, and shows read/resolved rows cleanly',
     (tester) async {
       final controller = await createReadyRoomController(
         room: 'room-1',
@@ -170,9 +170,10 @@ void main() {
       expect(find.byKey(const ValueKey('inbox-filter-bar')), findsNothing);
       expect(find.byKey(const ValueKey('inbox-mark-all-read')), findsNothing);
       expect(
-        find.byKey(const ValueKey('inbox-section-needs-action')),
+        find.byKey(const ValueKey('inbox-section-needs-attention')),
         findsOneWidget,
       );
+      expect(find.text('NEEDS ATTENTION · 1'), findsOneWidget);
       expect(
         find.byKey(const ValueKey('inbox-section-recent')),
         findsOneWidget,
@@ -194,9 +195,11 @@ void main() {
       expect(blkPill.compact, isTrue);
       expect(find.descendant(of: blkRow, matching: find.text('12m')), findsOneWidget);
 
-      // Recent rows have no chromatic status pill or tinted icon well.
+      // Recent rows (including read live error) have no chromatic status pill
+      // or tinted icon well, and use subtle outlineVariant borders.
       for (final key in const [
         'inbox-item:workstation-a:p-done-read',
+        'inbox-item:workstation-a:p-err-read',
         'inbox-item:workstation-a:p-resolved',
         'inbox-item:workstation-b:p-offline',
       ]) {
@@ -332,16 +335,47 @@ void main() {
         ),
       );
 
-      // Swipe-left on done toggles read -> unread -> read while keeping row visible.
+      // Initially both live blocked and unread live done live in Needs attention.
+      expect(find.text('NEEDS ATTENTION · 2'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('inbox-section-recent')),
+        findsNothing,
+      );
+
+      // Unread live done keeps high-emphasis surface and subtle outlineVariant
+      // border (no loud alert-colored border).
       final doneRow = find.byKey(
         const ValueKey('inbox-item:workstation-a:p-done'),
       );
+      final doneScheme = Theme.of(tester.element(doneRow)).colorScheme;
+      final doneCard = tester.widget<Card>(doneRow);
+      expect(doneCard.color, doneScheme.surfaceContainerHighest);
+      expect(
+        (doneCard.shape! as RoundedRectangleBorder).side.color,
+        doneScheme.outlineVariant,
+      );
+
+      // Swipe-left on done moves it Needs attention -> Recent -> Needs attention -> Recent.
       await tester.drag(doneRow, const Offset(-500, 0));
       await tester.pumpAndSettle();
+      expect(find.text('NEEDS ATTENTION · 1'), findsOneWidget);
+      final recentHeader = find.byKey(const ValueKey('inbox-section-recent'));
+      expect(recentHeader, findsOneWidget);
+      expect(
+        tester.getTopLeft(doneRow).dy,
+        greaterThan(tester.getTopLeft(recentHeader).dy),
+      );
+      expect(tester.widget<Card>(doneRow).color, doneScheme.surfaceContainer);
+
       await tester.drag(doneRow, const Offset(-500, 0));
       await tester.pumpAndSettle();
+      expect(find.text('NEEDS ATTENTION · 2'), findsOneWidget);
+      expect(recentHeader, findsNothing);
+
       await tester.drag(doneRow, const Offset(-500, 0));
       await tester.pumpAndSettle();
+      expect(find.text('NEEDS ATTENTION · 1'), findsOneWidget);
+      expect(recentHeader, findsOneWidget);
       expect(markedRead, ['p-done', 'p-done']);
       expect(markedUnread, ['p-done']);
       expect(doneRow, findsOneWidget);
@@ -635,6 +669,144 @@ void main() {
         ),
         findsNothing,
       );
+    },
+  );
+
+  testWidgets(
+    'orders live blocked, unread live error, and unread live done in Needs attention with calm border on done, and Mark all read moves error and done to Recent',
+    (tester) async {
+      final controller = await createReadyRoomController(
+        room: 'room-1',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            status: NodeStatus.online,
+            agents: [
+              testRoomAgent(
+                'p-blk',
+                AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+                title: 'approve-deploy',
+                since: '2026-12-05T11:48:00Z',
+              ),
+              testRoomAgent(
+                'p-err',
+                AgentState.error,
+                title: 'failing-tests',
+                since: '2026-12-05T11:52:00Z',
+              ),
+              testRoomAgent(
+                'p-done',
+                AgentState.done,
+                title: 'finished-docs',
+                since: '2026-12-05T11:55:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+
+      var entries = [
+        entry(
+          'p-done',
+          title: 'finished-docs',
+          since: '2026-12-05T11:55:00Z',
+        ),
+        entry(
+          'p-err',
+          state: AgentState.error,
+          title: 'failing-tests',
+          since: '2026-12-05T11:52:00Z',
+        ),
+        entry(
+          'p-blk',
+          state: AgentState.blocked,
+          kind: AgentBlockedKind.permission,
+          title: 'approve-deploy',
+          since: '2026-12-05T11:48:00Z',
+        ),
+      ];
+
+      late StateSetter rebuild;
+      await tester.pumpWidget(
+        StatefulBuilder(
+          builder: (context, setState) {
+            rebuild = setState;
+            return wrap(
+              controller,
+              entries: entries,
+              onMarkAllRead: () {
+                final proj = projectInbox(controller.room!, entries);
+                final liveBlockedIds = {
+                  for (final item in proj.needsAttentionItems)
+                    if (item.isLiveBlocked) item.entry.id,
+                };
+                rebuild(
+                  () => entries = markAllInboxRead(
+                    entries,
+                    now: fixedNow,
+                    skipIds: liveBlockedIds,
+                  ),
+                );
+              },
+            );
+          },
+        ),
+      );
+      await tester.pump();
+
+      expect(find.text('NEEDS ATTENTION · 3'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('inbox-section-recent')),
+        findsNothing,
+      );
+
+      final blkRow = find.byKey(const ValueKey('inbox-item:workstation-a:p-blk'));
+      final errRow = find.byKey(const ValueKey('inbox-item:workstation-a:p-err'));
+      final doneRow = find.byKey(const ValueKey('inbox-item:workstation-a:p-done'));
+      expect(tester.getTopLeft(blkRow).dy, lessThan(tester.getTopLeft(errRow).dy));
+      expect(tester.getTopLeft(errRow).dy, lessThan(tester.getTopLeft(doneRow).dy));
+
+      final theme = Theme.of(tester.element(blkRow));
+      final scheme = theme.colorScheme;
+      final blkBorder =
+          (tester.widget<Card>(blkRow).shape! as RoundedRectangleBorder).side.color;
+      final errBorder =
+          (tester.widget<Card>(errRow).shape! as RoundedRectangleBorder).side.color;
+      final doneBorder =
+          (tester.widget<Card>(doneRow).shape! as RoundedRectangleBorder).side.color;
+      expect(blkBorder, isNot(scheme.outlineVariant));
+      expect(errBorder, isNot(scheme.outlineVariant));
+      expect(doneBorder, scheme.outlineVariant);
+
+      // Mark all read moves error & done into Recent while live blocked stays.
+      await tester.tap(find.byKey(const ValueKey('inbox-mark-all-read')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('NEEDS ATTENTION · 1'), findsOneWidget);
+      final recentHeader = find.byKey(const ValueKey('inbox-section-recent'));
+      expect(recentHeader, findsOneWidget);
+      expect(
+        tester.getTopLeft(blkRow).dy,
+        lessThan(tester.getTopLeft(recentHeader).dy),
+      );
+      expect(
+        tester.getTopLeft(doneRow).dy,
+        greaterThan(tester.getTopLeft(recentHeader).dy),
+      );
+      expect(
+        tester.getTopLeft(errRow).dy,
+        greaterThan(tester.getTopLeft(recentHeader).dy),
+      );
+      expect(
+        (tester.widget<Card>(errRow).shape! as RoundedRectangleBorder).side.color,
+        scheme.outlineVariant,
+      );
+      expect(
+        find.descendant(of: errRow, matching: find.byType(TunnStatusPill)),
+        findsNothing,
+      );
+      expect(find.byKey(const ValueKey('inbox-mark-all-read')), findsNothing);
     },
   );
 }
