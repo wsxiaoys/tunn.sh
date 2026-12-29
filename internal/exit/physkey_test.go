@@ -50,6 +50,22 @@ func newTestECDSAExitSigner(t *testing.T) ssh.Signer {
 	return s
 }
 
+func newTestECDSAP384ExitSigner(t *testing.T) ssh.Signer {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.PublicKey().Type(); got != ssh.KeyAlgoECDSA384 {
+		t.Fatalf("signer key type = %q, want %q", got, ssh.KeyAlgoECDSA384)
+	}
+	return s
+}
+
 type syntheticExitSKSigner struct {
 	pub     ssh.PublicKey
 	edPriv  ed25519.PrivateKey
@@ -167,6 +183,7 @@ func TestStream0HardwareKeyTypesAndSKFlags(t *testing.T) {
 	t.Parallel()
 
 	ecSigner := newTestECDSAExitSigner(t)
+	ecP384Signer := newTestECDSAP384ExitSigner(t)
 	skEdUP := newSyntheticExitSKEd25519(t, 0x01, 10)
 	skEdNoUP := *skEdUP
 	skEdNoUP.flags = 0x00
@@ -180,6 +197,7 @@ func TestStream0HardwareKeyTypesAndSKFlags(t *testing.T) {
 		wantOK bool
 	}{
 		{"ecdsa-sha2-nistp256", ecSigner, true},
+		{"ecdsa-sha2-nistp384", ecP384Signer, true},
 		{"sk-ssh-ed25519_flags_0x01", skEdUP, true},
 		{"sk-ssh-ed25519_flags_0x00_rejected", &skEdNoUP, false},
 		{"sk-ecdsa-sha2-nistp256_flags_0x01", skECUP, true},
@@ -412,5 +430,29 @@ func TestClientOnAuthSuccessCallback(t *testing.T) {
 	}
 	if got, _ := gotFP.Load().(string); got != wantFP {
 		t.Fatalf("OnAuthSuccess fp = %q, want %q", got, wantFP)
+	}
+}
+
+func TestStream0ECDSAP384UnauthorizedRejected(t *testing.T) {
+	t.Parallel()
+	enrolled := newTestECDSAP384ExitSigner(t)
+	unauthorized := newTestECDSAP384ExitSigner(t)
+	wantWire := enrolled.PublicKey().Marshal()
+	wantFP := ssh.FingerprintSHA256(enrolled.PublicKey())
+
+	cc, hostPub, cleanup := testQUICPair(t, &Server{}, func(ed25519.PublicKey) ServeOptions {
+		return ServeOptions{
+			PrefaceTimeout: 5 * time.Second,
+			AuthAndRegister: func(pubKeyWire []byte, fp string, _ *quic.Conn, _ func()) bool {
+				return bytes.Equal(pubKeyWire, wantWire) && fp == wantFP
+			},
+		}
+	})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := DialSession(ctx, cc, hostPub, staticSigners(unauthorized)); !errors.Is(err, ErrAuth) {
+		t.Fatalf("DialSession(unauthorized P-384) = %v, want ErrAuth", err)
 	}
 }
