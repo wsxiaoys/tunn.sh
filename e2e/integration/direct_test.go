@@ -199,8 +199,15 @@ func (m *directMesh) startEdge(t *testing.T, cfg server.Config) (*server.Server,
 	if err != nil {
 		t.Fatal(err)
 	}
-	go func() { _ = srv.SSH.ListenAndServe() }()
-	t.Cleanup(func() { _ = srv.SSH.Close() })
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = srv.SSH.ListenAndServe()
+	}()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-serveDone
+	})
 	waitDial(t, "127.0.0.1", port)
 	return srv, port
 }

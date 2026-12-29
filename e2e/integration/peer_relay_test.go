@@ -216,9 +216,9 @@ func TestPeerRelayFailoverToRelay(t *testing.T) {
 	waitCond(t, 15*time.Second, "session to open over the peer relay", func() bool {
 		return strings.Contains(run.out.String(), "A") && strings.Contains(run.errb.String(), "peer-relay link")
 	})
-	waitCond(t, 15*time.Second, "no central relay leg before the kill", func() bool {
-		return pidCount(t, pidFile) == 0
-	})
+	if n := pidCount(t, pidFile); n != 0 {
+		t.Fatalf("expected no central relay leg before the kill, got %d ssh -W child(ren); dial stderr:\n%s", n, run.errb.String())
+	}
 
 	m.stopRoomNode(t, rn)
 
