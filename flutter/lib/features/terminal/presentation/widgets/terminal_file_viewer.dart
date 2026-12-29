@@ -181,6 +181,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
   bool _copied = false;
   Timer? _copyResetTimer;
   String _selectedText = '';
+  double? _pendingScrollOffset;
 
   TerminalFileKind get _kind => terminalFileKind(widget.file.name);
 
@@ -195,18 +196,16 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
     }
   }
 
-  @override
-  void initState() {
-    super.initState();
+  void _seedFromSnapshotAndLoad() {
     final snapshot = widget.initialSnapshot;
     _showSource = snapshot?.showSource ?? false;
-    _commentsController = TerminalInlineCommentsController(
-      initialComments: snapshot?.comments ?? const <TerminalInlineComment>[],
-      initialTrayOpen: widget.comments.initialTrayOpen,
-      onCommentsChanged: (comments) =>
-          widget.comments.onCommentsChanged?.call(comments),
-    );
-    _commentsController.addListener(_handleCommentsControllerChanged);
+    _phase = _ViewerPhase.loading;
+    _error = null;
+    _imageBytes = null;
+    _text = null;
+    _truncated = false;
+    _size = 0;
+    _pendingScrollOffset = snapshot?.scrollOffset ?? 0;
 
     if (_kind == TerminalFileKind.video &&
         snapshot?.cachedVideoPath != null &&
@@ -234,6 +233,22 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
     } else if (widget.sftp != null) {
       unawaited(_load(silent: false));
     }
+
+    _syncScrollPostFrame();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    final snapshot = widget.initialSnapshot;
+    _commentsController = TerminalInlineCommentsController(
+      initialComments: snapshot?.comments ?? const <TerminalInlineComment>[],
+      initialTrayOpen: widget.comments.initialTrayOpen,
+      onCommentsChanged: (comments) =>
+          widget.comments.onCommentsChanged?.call(comments),
+    );
+    _commentsController.addListener(_handleCommentsControllerChanged);
+    _seedFromSnapshotAndLoad();
   }
 
   @override
@@ -254,19 +269,13 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
       _copyResetTimer?.cancel();
       _copyResetTimer = null;
       _copied = false;
-      _showSource = snapshot?.showSource ?? false;
       _selectedText = '';
       _commentsController.reset(
         initialComments: snapshot?.comments ?? const <TerminalInlineComment>[],
         initialTrayOpen: widget.comments.initialTrayOpen,
         notify: false,
       );
-      if (_scrollController.hasClients) {
-        _scrollController.jumpTo(0);
-      }
-      if (widget.sftp != null) {
-        unawaited(_load(silent: false));
-      }
+      _seedFromSnapshotAndLoad();
     } else if (oldWidget.sftp != widget.sftp && widget.sftp != null) {
       if (_phase == _ViewerPhase.video) {
         return;
@@ -314,7 +323,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
     }
   }
 
-  void _clampScrollAfterRefresh() {
+  void _syncScrollPostFrame() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_scrollController.hasClients) {
         return;
@@ -323,7 +332,13 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
       if (!position.hasContentDimensions) {
         return;
       }
-      if (position.pixels > position.maxScrollExtent) {
+      final pending = _pendingScrollOffset;
+      if (pending != null) {
+        _pendingScrollOffset = null;
+        _scrollController.jumpTo(
+          pending.clamp(0.0, position.maxScrollExtent),
+        );
+      } else if (position.pixels > position.maxScrollExtent) {
         _scrollController.jumpTo(position.maxScrollExtent);
       }
     });
@@ -421,8 +436,8 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
           _truncated = false;
           _size = data.length;
         });
-        if (silent) {
-          _clampScrollAfterRefresh();
+        if (silent || _pendingScrollOffset != null) {
+          _syncScrollPostFrame();
         }
         return;
       }
@@ -448,8 +463,8 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
         _truncated = cut;
         _size = data.length;
       });
-      if (silent) {
-        _clampScrollAfterRefresh();
+      if (silent || _pendingScrollOffset != null) {
+        _syncScrollPostFrame();
       }
     } catch (error) {
       if (!mounted ||

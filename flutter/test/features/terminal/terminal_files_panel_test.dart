@@ -575,6 +575,156 @@ void main() {
         await pumpTerminalApp(tester, const SizedBox.shrink(), scaffold: false);
       },
     );
+
+    testWidgets(
+      'file.path swap while sftp is null clears stale body/error, seeds new cachedText, and resets scroll',
+      (tester) async {
+        String longText(String prefix) =>
+            List.generate(80, (i) => '${prefix}_line_${i + 1}').join('\n');
+
+        ScrollController codeListController() =>
+            tester.widget<ListView>(
+              find.descendant(
+                of: find.byType(TerminalFileViewer),
+                matching: find.byType(ListView),
+              ),
+            ).controller!;
+
+        final failingSftp = FakeSftpSession(
+          throwOnMissingFile: true,
+          home: '/f',
+          tree: const {'/f': []},
+        );
+
+        final props = ValueNotifier<
+          ({
+            SftpSession? sftp,
+            TerminalFileViewerTarget file,
+            TerminalFileViewerSnapshot? snapshot,
+          })
+        >((
+          sftp: null,
+          file: const TerminalFileViewerTarget(
+            path: '/f/a.txt',
+            name: 'a.txt',
+            subtitle: '/f',
+          ),
+          snapshot: TerminalFileViewerSnapshot(
+            cachedText: longText('alpha'),
+            scrollOffset: 0,
+          ),
+        ));
+        addTearDown(props.dispose);
+
+        await pumpTerminalApp(
+          tester,
+          ValueListenableBuilder(
+            valueListenable: props,
+            builder: (context, p, _) => TerminalFileViewer(
+              sftp: p.sftp,
+              file: p.file,
+              initialSnapshot: p.snapshot,
+              palette: AppPalette.catppuccin,
+              brightness: Brightness.dark,
+              actions: TerminalFileViewerActions(onBack: () {}, onInsert: (_) {}),
+            ),
+          ),
+          boxSize: const Size(400, 400),
+        );
+        await pumpTransition(tester);
+
+        expect(find.text('a.txt'), findsOneWidget);
+        expect(find.text('alpha_line_1'), findsOneWidget);
+        codeListController().jumpTo(160);
+        await tester.pump();
+        expect(codeListController().offset, 160);
+
+        // Swap to File B with sftp == null and no snapshot: File A body must clear.
+        props.value = (
+          sftp: null,
+          file: const TerminalFileViewerTarget(
+            path: '/f/b.txt',
+            name: 'b.txt',
+            subtitle: '/f',
+          ),
+          snapshot: null,
+        );
+        await tester.pump();
+        expect(find.text('b.txt'), findsOneWidget);
+        expect(find.textContaining('alpha_line_'), findsNothing);
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+
+        // Load a missing file to enter error phase, then swap with sftp == null:
+        // stale error must clear rather than render under File D header.
+        props.value = (
+          sftp: failingSftp,
+          file: const TerminalFileViewerTarget(
+            path: '/f/missing.txt',
+            name: 'missing.txt',
+            subtitle: '/f',
+          ),
+          snapshot: null,
+        );
+        await pumpTransition(tester);
+        expect(find.text('missing.txt'), findsOneWidget);
+        expect(find.textContaining('missing.txt'), findsWidgets);
+
+        props.value = (
+          sftp: null,
+          file: const TerminalFileViewerTarget(
+            path: '/f/d.txt',
+            name: 'd.txt',
+            subtitle: '/f',
+          ),
+          snapshot: null,
+        );
+        await tester.pump();
+        expect(find.text('d.txt'), findsOneWidget);
+        expect(find.textContaining('missing.txt'), findsNothing);
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+
+        // Swap to File E with sftp == null and cachedText + scrollOffset: renders
+        // immediately and applies the snapshot scroll offset.
+        props.value = (
+          sftp: null,
+          file: const TerminalFileViewerTarget(
+            path: '/f/e.txt',
+            name: 'e.txt',
+            subtitle: '/f',
+          ),
+          snapshot: TerminalFileViewerSnapshot(
+            cachedText: longText('echo'),
+            scrollOffset: 90,
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(find.text('e.txt'), findsOneWidget);
+        expect(find.textContaining('echo_line_'), findsWidgets);
+        expect(codeListController().offset, 90);
+
+        // Swap to File F with cachedText and scrollOffset 0: replaces File E and
+        // resets scroll back to 0.
+        props.value = (
+          sftp: null,
+          file: const TerminalFileViewerTarget(
+            path: '/f/f.txt',
+            name: 'f.txt',
+            subtitle: '/f',
+          ),
+          snapshot: TerminalFileViewerSnapshot(
+            cachedText: longText('foxtrot'),
+            scrollOffset: 0,
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(find.text('f.txt'), findsOneWidget);
+        expect(find.text('foxtrot_line_1'), findsOneWidget);
+        expect(find.textContaining('echo_line_'), findsNothing);
+        expect(codeListController().offset, 0);
+      },
+    );
   });
 
   testWidgets('the header shows a Files button that opens the panel', (tester) async {
