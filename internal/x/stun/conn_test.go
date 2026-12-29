@@ -7,7 +7,10 @@ import (
 	"net/netip"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"tunn.sh/internal/x/netiface"
 )
 
 // localAddrPort is the netip.AddrPort the socket is bound to.
@@ -761,33 +764,79 @@ func TestResolveV6Fallback(t *testing.T) {
 	}
 }
 
+// Not parallel: installs SetNAT64ForTest so NAT64 lookup stays purely in-memory
+// inside the synctest bubble.
 func TestGatherDualUnresolvableSecondary(t *testing.T) {
-	t.Parallel()
-	a := netip.MustParseAddrPort("203.0.113.5:50000")
-	primary := startResponder(t, fixedReply(a, false))
-	secondary := startResponder(t, fixedReply(a, false))
+	t.Cleanup(netiface.SetNAT64ForTest(netiface.NAT64Prefix{}))
 
-	pc := clientSocket(t)
-	cl := testClient()
-	cl.res = resolver{resolveUDPAddr: func(ctx context.Context, network, addr string) (*net.UDPAddr, error) {
-		if addr == "nonexistent.invalid:3478" {
-			return nil, errors.New("no such host")
+	synctest.Test(t, func(t *testing.T) {
+		a := netip.MustParseAddrPort("203.0.113.5:50000")
+		primary := "127.0.0.1:34781"
+		secondary := "127.0.0.1:34782"
+
+		inCh := make(chan Datagram, 4)
+		reply := fixedReply(a, false)
+		pc := NewChanConn(
+			func(p []byte, addr net.Addr) (int, error) {
+				for _, resp := range reply(p) {
+					inCh <- Datagram{Data: resp, Addr: addr}
+				}
+				return len(p), nil
+			},
+			func() net.Addr { return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 40000} },
+			inCh,
+			nil,
+		)
+
+		// Gate leg 2 behind synctest.Wait so leg 1's DNS failure is observed by
+		// bindLegs before leg 0 and leg 2 trigger NATCone consensus early exit
+		// (which otherwise intentionally cancels unfinished legs with ErrNoResponse).
+		releaseSecondary := make(chan struct{})
+		cl := testClient()
+		cl.res = resolver{resolveUDPAddr: func(ctx context.Context, network, addr string) (*net.UDPAddr, error) {
+			switch addr {
+			case "nonexistent.invalid:3478":
+				return nil, errors.New("no such host")
+			case secondary:
+				select {
+				case <-releaseSecondary:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return resolveUDPAddrCtx(ctx, network, addr)
+		}}
+
+		type gatherOut struct {
+			res DualNATResult
+			err error
 		}
-		return resolveUDPAddrCtx(ctx, network, addr)
-	}}
-	res, err := cl.gatherDual(t.Context(), pc, primary.String(), []string{"nonexistent.invalid:3478", secondary.String()}, false, 0)
-	if err != nil {
-		t.Fatalf("gatherDual: %v", err)
-	}
-	if res.V4.Class != NATCone {
-		t.Errorf("class = %q, want %q", res.V4.Class, NATCone)
-	}
-	if len(res.V4.Legs) != 3 {
-		t.Fatalf("len(res.V4.Legs) = %d, want 3", len(res.V4.Legs))
-	}
-	if res.V4.Legs[1].Server != "nonexistent.invalid:3478" || !errors.Is(res.V4.Legs[1].Err, ErrResolve) {
-		t.Errorf("res.V4.Legs[1] = %+v, want Server=nonexistent.invalid:3478 with ErrResolve", res.V4.Legs[1])
-	}
+		done := make(chan gatherOut, 1)
+		go func() {
+			res, err := cl.gatherDual(t.Context(), pc, primary, []string{"nonexistent.invalid:3478", secondary}, false, 0)
+			done <- gatherOut{res: res, err: err}
+		}()
+
+		// Wait until leg 0 has answered, leg 1's ErrResolve has been applied,
+		// and leg 2 is durably blocked on releaseSecondary.
+		synctest.Wait()
+		close(releaseSecondary)
+
+		out := <-done
+		if out.err != nil {
+			t.Fatalf("gatherDual: %v", out.err)
+		}
+		res := out.res
+		if res.V4.Class != NATCone {
+			t.Errorf("class = %q, want %q", res.V4.Class, NATCone)
+		}
+		if len(res.V4.Legs) != 3 {
+			t.Fatalf("len(res.V4.Legs) = %d, want 3", len(res.V4.Legs))
+		}
+		if res.V4.Legs[1].Server != "nonexistent.invalid:3478" || !errors.Is(res.V4.Legs[1].Err, ErrResolve) {
+			t.Errorf("res.V4.Legs[1] = %+v, want Server=nonexistent.invalid:3478 with ErrResolve", res.V4.Legs[1])
+		}
+	})
 }
 
 func TestResolveV6Cancel(t *testing.T) {
