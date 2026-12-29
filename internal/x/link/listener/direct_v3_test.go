@@ -6,11 +6,13 @@ import (
 	"crypto/tls"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/quic-go/quic-go"
 
 	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/testing/natlab"
 )
 
 // ── rung-3 (tunn-direct/3) direct handshake auth ─────────────────────────────
@@ -161,90 +163,71 @@ func TestDirectV3RejectsV2Caller(t *testing.T) {
 	}
 }
 
-// delayConn wraps a PacketConn and delays each outgoing datagram by d, so a link
-// with one-way latency d shows up as 2*d of round-trip time when both ends are
-// wrapped. Reads delegate straight to the socket.
-type delayConn struct {
-	net.PacketConn
-	d    time.Duration
-	done chan struct{}
-}
-
-func newDelayConn(pc net.PacketConn, d time.Duration) *delayConn {
-	return &delayConn{PacketConn: pc, d: d, done: make(chan struct{})}
-}
-
-func (c *delayConn) WriteTo(b []byte, addr net.Addr) (int, error) {
-	cp := append([]byte(nil), b...)
-	time.AfterFunc(c.d, func() {
-		select {
-		case <-c.done:
-		default:
-			_, _ = c.PacketConn.WriteTo(cp, addr)
-		}
-	})
-	return len(b), nil
-}
-
-func (c *delayConn) Close() error {
-	select {
-	case <-c.done:
-	default:
-		close(c.done)
-	}
-	return c.PacketConn.Close()
-}
-
 // TestDirectV3ConnectsInOneRTT proves the rung-3 handshake auth removes a round
 // trip: over a link with RTT = 2*d, a rung-3 connect (handshake + local stream
 // open, no preface) lands in about one RTT, while a rung-2 connect pays the
 // handshake PLUS the preface round trip (about two RTTs). If the node stops
 // offering tunn-direct/3, the rung-3 dial negotiates tunn-direct/2 and pays the
 // preface, pushing it over the one-RTT bound.
+//
+// Runs inside testing/synctest over in-memory natlab endpoints so RTT timing
+// uses the deterministic virtual clock instead of wall-clock UDP + OS timers.
 func TestDirectV3ConnectsInOneRTT(t *testing.T) {
 	t.Parallel()
-	const d = 120 * time.Millisecond
-	rtt := 2 * d
-	bound := time.Duration(1.6 * float64(rtt))
+	synctest.Test(t, func(t *testing.T) {
+		const d = 120 * time.Millisecond
+		rtt := 2 * d
+		bound := time.Duration(1.6 * float64(rtt))
 
-	priv := hostKey(t)
-	dl := startListenerOn(t, priv, newDelayConn(loopbackPacketConn(t), d))
-	for _, tok := range []string{"rtt-v3", "rtt-v2"} {
-		if r := dl.HandlePunch(t.Context(), link.PunchReq{Token: tok}); !r.OK {
-			t.Fatalf("punch refused: %+v", r)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		w := natlab.New(1)
+		serverEP := w.Add("server", natlab.Public)
+		clientEP := w.Add("client", natlab.Public)
+		defer serverEP.Close()
+		defer clientEP.Close()
+		serverEP.SetImpairment(natlab.Impairment{Latency: d})
+		clientEP.SetImpairment(natlab.Impairment{Latency: d})
+
+		priv := hostKey(t)
+		dl := newNatlabDirectLink(t, ctx, priv, serverEP)
+		for _, tok := range []string{"rtt-v3", "rtt-v2"} {
+			if r := dl.HandlePunch(ctx, link.PunchReq{Token: tok}); !r.OK {
+				t.Fatalf("punch refused: %+v", r)
+			}
 		}
-	}
 
-	pc := newDelayConn(loopbackPacketConn(t), d)
-	tr := &quic.Transport{Conn: pc}
-	t.Cleanup(func() { _ = tr.Close(); _ = pc.Close() })
-	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}
+		tr := &quic.Transport{Conn: clientEP}
+		defer tr.Close()
+		addr := net.UDPAddrFromAddrPort(serverEP.PublicAddr())
 
-	// Rung 3: handshake (2*d) + a local stream open (0-RTT) = ~1 RTT.
-	dctx, dcancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer dcancel()
-	t3 := time.Now()
-	conn3, err := tr.Dial(dctx, addr, clientTLS3(t, priv, "rtt-v3", 0), testQUICConfig())
-	if err != nil {
-		t.Fatalf("rung-3 dial: %v", err)
-	}
-	defer conn3.CloseWithError(0, "")
-	if got := conn3.ConnectionState().TLS.NegotiatedProtocol; got != link.DirectALPN3 {
-		t.Fatalf("negotiated ALPN = %q; want %q", got, link.DirectALPN3)
-	}
-	sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
-	st3, err := conn3.OpenStreamSync(sctx)
-	scancel()
-	if err != nil {
-		t.Fatalf("open stream: %v", err)
-	}
-	defer st3.Close()
-	connect3 := time.Since(t3)
+		// Rung 3: handshake (2*d) + a local stream open (0-RTT) = ~1 RTT.
+		dctx, dcancel := context.WithTimeout(ctx, 10*time.Second)
+		defer dcancel()
+		t3 := time.Now()
+		conn3, err := tr.Dial(dctx, addr, clientTLS3(t, priv, "rtt-v3", 0), testQUICConfig())
+		if err != nil {
+			t.Fatalf("rung-3 dial: %v", err)
+		}
+		defer conn3.CloseWithError(0, "")
+		if got := conn3.ConnectionState().TLS.NegotiatedProtocol; got != link.DirectALPN3 {
+			t.Fatalf("negotiated ALPN = %q; want %q", got, link.DirectALPN3)
+		}
+		sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
+		st3, err := conn3.OpenStreamSync(sctx)
+		scancel()
+		if err != nil {
+			t.Fatalf("open stream: %v", err)
+		}
+		defer st3.Close()
+		connect3 := time.Since(t3)
 
-	if connect3 > bound {
-		t.Fatalf("rung-3 connect = %v; want < 1.6×RTT (%v) — the preface RTT was not saved", connect3, bound)
-	}
-	t.Logf("rtt=%v rung3=%v", rtt, connect3)
+		if connect3 > bound {
+			t.Fatalf("rung-3 connect = %v; want < 1.6×RTT (%v) — the preface RTT was not saved", connect3, bound)
+		}
+		t.Logf("rtt=%v rung3=%v", rtt, connect3)
+	})
 }
 
 // TestDirectV30RTT proves the node's direct listener supports QUIC 0-RTT: after
@@ -253,75 +236,87 @@ func TestDirectV3ConnectsInOneRTT(t *testing.T) {
 // the whole dial + first echo fits in about one RTT where a 1-RTT connect plus
 // echo costs two. It fails if the listener stops calling ListenEarly / Allow0RTT
 // or if the session-ticket key is not stable across connections.
+//
+// Runs inside testing/synctest over in-memory natlab endpoints so RTT timing
+// uses the deterministic virtual clock instead of wall-clock UDP + OS timers.
 func TestDirectV30RTT(t *testing.T) {
 	t.Parallel()
-	const d = 60 * time.Millisecond
-	rtt := 2 * d
-	bound := time.Duration(1.5 * float64(rtt))
+	synctest.Test(t, func(t *testing.T) {
+		const d = 60 * time.Millisecond
+		rtt := 2 * d
+		bound := time.Duration(1.5 * float64(rtt))
 
-	priv := hostKey(t)
-	dl := startListenerOn(t, priv, newDelayConn(loopbackPacketConn(t), d))
-	tokens := []string{"v3-0rtt-a", "v3-0rtt-b"}
-	for _, tok := range tokens {
-		if r := dl.HandlePunch(t.Context(), link.PunchReq{Token: tok}); !r.OK {
-			t.Fatalf("punch refused: %+v", r)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		w := natlab.New(2)
+		serverEP := w.Add("server", natlab.Public)
+		clientEP := w.Add("client", natlab.Public)
+		defer serverEP.Close()
+		defer clientEP.Close()
+		serverEP.SetImpairment(natlab.Impairment{Latency: d})
+		clientEP.SetImpairment(natlab.Impairment{Latency: d})
+
+		priv := hostKey(t)
+		dl := newNatlabDirectLink(t, ctx, priv, serverEP)
+		tokens := []string{"v3-0rtt-a", "v3-0rtt-b"}
+		for _, tok := range tokens {
+			if r := dl.HandlePunch(ctx, link.PunchReq{Token: tok}); !r.OK {
+				t.Fatalf("punch refused: %+v", r)
+			}
 		}
-	}
 
-	pc := newDelayConn(loopbackPacketConn(t), d)
-	tr := &quic.Transport{Conn: pc}
-	t.Cleanup(func() {
-		_ = tr.Close()
-		_ = pc.Close()
+		tr := &quic.Transport{Conn: clientEP}
+		defer tr.Close()
+		addr := net.UDPAddrFromAddrPort(serverEP.PublicAddr())
+		cache := &constSessionCache{}
+
+		dctx, dcancel := context.WithTimeout(ctx, 15*time.Second)
+		defer dcancel()
+
+		// Warm: a plain 1-RTT rung-3 connect that receives the session ticket.
+		warmTLS := clientTLS3(t, priv, tokens[0], link.DirectFlagDiag)
+		warmTLS.ClientSessionCache = cache
+		warm, err := tr.Dial(dctx, addr, warmTLS, testQUICConfig())
+		if err != nil {
+			t.Fatalf("warm dial: %v", err)
+		}
+		if warm.ConnectionState().Used0RTT {
+			t.Fatal("the warm dial used 0-RTT (a ticket cannot exist yet)")
+		}
+		eventually(t, 3*time.Second, "the listener to issue a session ticket", cache.loaded)
+		_ = warm.CloseWithError(0, "")
+
+		// 0-RTT: a NEW punch token (new SNI) resumed from the cached ticket.
+		earlyTLS := clientTLS3(t, priv, tokens[1], link.DirectFlagDiag)
+		earlyTLS.ClientSessionCache = cache
+		t0 := time.Now()
+		conn, err := tr.DialEarly(dctx, addr, earlyTLS, testQUICConfig())
+		if err != nil {
+			t.Fatalf("0-RTT dial: %v", err)
+		}
+		defer conn.CloseWithError(0, "")
+		st, err := conn.OpenStreamSync(dctx)
+		if err != nil {
+			t.Fatalf("open stream: %v", err)
+		}
+		if err := echoPing(&quicStreamConn{Stream: st, conn: conn}, []byte("0rtt")); err != nil {
+			t.Fatalf("0-RTT ping: %v", err)
+		}
+		elapsed := time.Since(t0)
+		select {
+		case <-conn.HandshakeComplete():
+		case <-time.After(5 * time.Second):
+			t.Fatal("the 0-RTT handshake never completed")
+		}
+		if !conn.ConnectionState().Used0RTT {
+			t.Fatal("the node did not accept 0-RTT (Allow0RTT / ListenEarly missing?)")
+		}
+		if elapsed > bound {
+			t.Fatalf("0-RTT dial + first echo = %v; want < 1.5×RTT (%v)", elapsed, bound)
+		}
+		t.Logf("rtt=%v 0-RTT dial+echo=%v", rtt, elapsed)
 	})
-	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}
-	cache := &constSessionCache{}
-
-	dctx, dcancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer dcancel()
-
-	// Warm: a plain 1-RTT rung-3 connect that receives the session ticket.
-	warmTLS := clientTLS3(t, priv, tokens[0], link.DirectFlagDiag)
-	warmTLS.ClientSessionCache = cache
-	warm, err := tr.Dial(dctx, addr, warmTLS, testQUICConfig())
-	if err != nil {
-		t.Fatalf("warm dial: %v", err)
-	}
-	if warm.ConnectionState().Used0RTT {
-		t.Fatal("the warm dial used 0-RTT (a ticket cannot exist yet)")
-	}
-	eventually(t, 3*time.Second, "the listener to issue a session ticket", cache.loaded)
-	_ = warm.CloseWithError(0, "")
-
-	// 0-RTT: a NEW punch token (new SNI) resumed from the cached ticket.
-	earlyTLS := clientTLS3(t, priv, tokens[1], link.DirectFlagDiag)
-	earlyTLS.ClientSessionCache = cache
-	t0 := time.Now()
-	conn, err := tr.DialEarly(dctx, addr, earlyTLS, testQUICConfig())
-	if err != nil {
-		t.Fatalf("0-RTT dial: %v", err)
-	}
-	defer conn.CloseWithError(0, "")
-	st, err := conn.OpenStreamSync(dctx)
-	if err != nil {
-		t.Fatalf("open stream: %v", err)
-	}
-	if err := echoPing(&quicStreamConn{Stream: st, conn: conn}, []byte("0rtt")); err != nil {
-		t.Fatalf("0-RTT ping: %v", err)
-	}
-	elapsed := time.Since(t0)
-	select {
-	case <-conn.HandshakeComplete():
-	case <-time.After(5 * time.Second):
-		t.Fatal("the 0-RTT handshake never completed")
-	}
-	if !conn.ConnectionState().Used0RTT {
-		t.Fatal("the node did not accept 0-RTT (Allow0RTT / ListenEarly missing?)")
-	}
-	if elapsed > bound {
-		t.Fatalf("0-RTT dial + first echo = %v; want < 1.5×RTT (%v)", elapsed, bound)
-	}
-	t.Logf("rtt=%v 0-RTT dial+echo=%v", rtt, elapsed)
 }
 
 // ── ticket-only (warm LAN) resumption ────────────────────────────────────────

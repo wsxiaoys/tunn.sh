@@ -249,7 +249,7 @@ func startListenerCfg(t *testing.T, cfg Config) *Listener {
 }
 
 // startListenerOn builds a Listener directly on a caller-supplied PacketConn
-// (e.g. a delayConn or loopback socket) and starts its loops.
+// (e.g. a loopback socket) and starts its loops.
 func startListenerOn(t *testing.T, key ed25519.PrivateKey, pc net.PacketConn) *Listener {
 	t.Helper()
 	l := &Listener{
