@@ -47,6 +47,18 @@ build: webui
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o bin/tunn.sh ./cmd/tunn.sh
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o bin/tunn ./cmd/tunn
 
+DIST_CLIENT_SPECS := \
+	linux:amd64:tunn-linux-amd64:./cmd/tunn \
+	linux:arm64:tunn-linux-arm64:./cmd/tunn \
+	darwin:arm64:tunn-darwin-arm64:./cmd/tunn \
+	windows:amd64:tunn-windows-amd64.exe:./cmd/tunn \
+	windows:arm64:tunn-windows-arm64.exe:./cmd/tunn
+
+DIST_SERVER_SPECS := \
+	linux:amd64:tunn.sh-linux-amd64:./cmd/tunn.sh
+
+DIST_FILES := tunn.sh-linux-amd64 tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64 tunn-windows-amd64.exe tunn-windows-arm64.exe
+
 ## dist-clients: build the tunn clients into dist/ (linux/amd64 + linux/arm64 + darwin/arm64 + windows/amd64 + windows/arm64, static)
 .PHONY: dist-clients
 dist-clients: webui
@@ -54,37 +66,31 @@ dist-clients: webui
 	mkdir -p $(DIST)
 	@set -eu; \
 	rc=0; pids=""; \
-	for spec in \
-		linux:amd64:tunn-linux-amd64 \
-		linux:arm64:tunn-linux-arm64 \
-		darwin:arm64:tunn-darwin-arm64 \
-		windows:amd64:tunn-windows-amd64.exe \
-		windows:arm64:tunn-windows-arm64.exe; do \
-		os=$${spec%%:*}; rest=$${spec#*:}; arch=$${rest%%:*}; out=$${rest#*:}; \
-		echo "CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/$$out ./cmd/tunn"; \
-		CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o "$(DIST)/$$out" ./cmd/tunn & \
+	for spec in $(DIST_CLIENT_SPECS); do \
+		os=$${spec%%:*}; rest=$${spec#*:}; arch=$${rest%%:*}; rest=$${rest#*:}; out=$${rest%%:*}; pkg=$${rest#*:}; \
+		echo "CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/$$out $$pkg"; \
+		CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o "$(DIST)/$$out" "$$pkg" & \
 		pids="$$pids $$!"; \
 	done; \
 	for pid in $$pids; do wait "$$pid" || rc=1; done; \
 	exit $$rc
 
-## dist: build all release binaries into dist/ (the clients from `dist-clients`, plus the server)
+## dist: build all release binaries into dist/ (the 5 clients + linux/amd64 server) in one parallel wave
 .PHONY: dist
-dist: dist-clients
+dist: webui
+	rm -rf $(DIST)
+	mkdir -p $(DIST)
 	@set -eu; \
 	rc=0; pids=""; \
-	for spec in \
-		linux:amd64:tunn.sh-linux-amd64 \
-		linux:arm64:tunn.sh-linux-arm64 \
-		darwin:arm64:tunn.sh-darwin-arm64; do \
-		os=$${spec%%:*}; rest=$${spec#*:}; arch=$${rest%%:*}; out=$${rest#*:}; \
-		echo "CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/$$out ./cmd/tunn.sh"; \
-		CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o "$(DIST)/$$out" ./cmd/tunn.sh & \
+	for spec in $(DIST_CLIENT_SPECS) $(DIST_SERVER_SPECS); do \
+		os=$${spec%%:*}; rest=$${spec#*:}; arch=$${rest%%:*}; rest=$${rest#*:}; out=$${rest%%:*}; pkg=$${rest#*:}; \
+		echo "CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/$$out $$pkg"; \
+		CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o "$(DIST)/$$out" "$$pkg" & \
 		pids="$$pids $$!"; \
 	done; \
 	for pid in $$pids; do wait "$$pid" || rc=1; done; \
 	exit $$rc
-	@cd $(DIST) && { if command -v sha256sum >/dev/null 2>&1; then sha256sum tunn.sh-linux-amd64 tunn.sh-linux-arm64 tunn.sh-darwin-arm64 tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64 tunn-windows-amd64.exe tunn-windows-arm64.exe > SHA256SUMS; else shasum -a 256 tunn.sh-linux-amd64 tunn.sh-linux-arm64 tunn.sh-darwin-arm64 tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64 tunn-windows-amd64.exe tunn-windows-arm64.exe > SHA256SUMS; fi; }
+	@cd $(DIST) && { if command -v sha256sum >/dev/null 2>&1; then sha256sum $(DIST_FILES) > SHA256SUMS; else shasum -a 256 $(DIST_FILES) > SHA256SUMS; fi; }
 	@ls -lh $(DIST)
 
 ## sign-clients: Developer ID-sign the macOS client in dist/ (no-op without CODESIGN_P12)

@@ -1,16 +1,16 @@
 name: release
 
 # Rolling releases off master, gated on the `build` workflow passing on master
-# (or triggered manually via workflow_dispatch). The `build` job builds and
-# signs the dist/ binaries ONCE; two consumers take that same artifact — a
-# `latest` GitHub Release carrying the five Go tunn clients, and the container
-# image pushed to GHCR as `:latest` (which ships the server binary plus
-# SHA256SUMS, and runs after `clients` so release assets are live before the
-# image referencing their checksums is pushed). (The sideloadable Android APK
-# is built by android.yml alongside the Play bundle and uploaded as a workflow
-# artifact (`tunn-android.apk`), not published here.) The image packages the
-# built artifacts (the Dockerfile is
-# package-only); it does not rebuild them.
+# (or triggered manually via workflow_dispatch). After `guard`, the single
+# `release` job builds and signs the dist/ binaries once, uploads the `dist`
+# workflow artifact, publishes the `latest` GitHub Release carrying the five Go
+# tunn clients, and then builds and pushes the container image to GHCR as
+# `:latest` (which ships the linux/amd64 server binary plus the 5-client
+# SHA256SUMS, strictly after release assets are live). (The sideloadable Android
+# APK is built by android.yml alongside the Play bundle and uploaded as a
+# workflow artifact (`tunn-android.apk`), not published here.) The image
+# packages the built artifacts (the Dockerfile is package-only); it does not
+# rebuild them.
 on:
   workflow_run:
     workflows: ["build"]
@@ -27,12 +27,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Every publishing job hangs off this gate: prevent rolling `latest`
+  # The publishing job hangs off this gate: prevent rolling `latest`
   # backwards or publishing a commit no longer on `origin/master`, while still
   # publishing a valid green build even if newer commits (including
   # paths-ignored doc edits or a later commit whose build fails) landed after
   # `build` completed. A stale `workflow_run` skips here (green) before
-  # spending ~9m in `build + sign dist`.
+  # spending build time in `release`.
   guard:
     name: guard (prevent rollback)
     if: >-
@@ -93,8 +93,8 @@ jobs:
 
           echo "should_release=true" >> "$GITHUB_OUTPUT"
 
-  build:
-    name: build + sign dist
+  release:
+    name: release (dist, clients, image)
     needs: guard
     if: needs.guard.outputs.should_release == 'true'
     runs-on: ubuntu-latest
@@ -134,6 +134,7 @@ jobs:
           : "${CODESIGN_P12_PASS_FILE_BASE64:?CODESIGN_P12_PASS_FILE_BASE64 secret is not set}"
           p12="$RUNNER_TEMP/codesign.p12"
           pass="$RUNNER_TEMP/codesign.pass"
+          trap 'rm -f "$p12" "$pass"' EXIT
           printf '%s' "$CODESIGN_P12_BASE64" | base64 -d > "$p12"
           printf '%s' "$CODESIGN_P12_PASS_FILE_BASE64" | base64 -d > "$pass"
           CODESIGN_P12="$p12" CODESIGN_P12_PASS_FILE="$pass" \
@@ -157,34 +158,11 @@ jobs:
           echo "$info" | grep -q 'identifier: sh.tunn.client'
           echo "$info" | grep -qE 'signature_verifies: true'
 
-      # sign-clients.sh refreshed dist/SHA256SUMS (all eight binaries were
-      # present). This exact dist/ is what both consumers below take.
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist
-          path: dist
-          retention-days: 7
-
-  clients:
-    name: publish rolling `latest` (clients)
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-          fetch-depth: 0
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist
-          path: dist
-
-      # The release carries the five Go client binaries, not the server (the
-      # sideloadable Android APK is built by android.yml and uploaded as a
-      # workflow artifact), so pin a checksum file over exactly those five
-      # assets instead of the eight-binary one.
+      # The release and container image carry checksums for the five Go client
+      # binaries (the sideloadable Android APK is built by android.yml and
+      # uploaded as a workflow artifact), so replace the six-binary manifest
+      # from `make dist` with the five-client manifest before uploading `dist`
+      # and publishing.
       - name: checksum the client assets
         run: |
           cd dist
@@ -192,11 +170,11 @@ jobs:
             tunn-windows-amd64.exe tunn-windows-arm64.exe > SHA256SUMS
           cat SHA256SUMS
 
-      - name: upload client checksums
+      - name: upload dist artifact
         uses: actions/upload-artifact@v4
         with:
-          name: client-checksums
-          path: dist/SHA256SUMS
+          name: dist
+          path: dist
           if-no-files-found: error
           retention-days: 7
 
@@ -205,7 +183,7 @@ jobs:
       # ahead mid-build with a workflow edit, GitHub refuses pushing the tag
       # with GITHUB_TOKEN (`workflows` permission); keep going so the already
       # built-and-signed release assets and notes still ship in lockstep with
-      # `image`, and the next tip run catches the git tag back up.
+      # the container image, and the next tip run catches the git tag back up.
       - name: publish the rolling `latest` release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -239,31 +217,10 @@ jobs:
               --latest $files
           fi
 
-  image:
-    name: build + push image (ghcr :latest)
-    needs: [build, clients]
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-
-      # The Dockerfile is package-only: it COPYs the server binary and
-      # SHA256SUMS from dist/ (not the 5 client binaries, which `clients`
-      # already published to GitHub Releases).
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist
-          path: dist
-
-      # Replace the 8-binary dist/SHA256SUMS with the 5-client manifest
-      # generated by `clients` so the image matches Dockerfile.
-      - uses: actions/download-artifact@v4
-        with:
-          name: client-checksums
-          path: dist
-
+      # The Dockerfile is package-only: it COPYs the linux/amd64 server binary
+      # and the 5-client SHA256SUMS from dist/. This runs strictly after the
+      # GitHub Release publish step succeeds so release assets are live before
+      # the image referencing their checksums is pushed.
       - uses: docker/setup-buildx-action@v3
 
       - uses: docker/login-action@v3
