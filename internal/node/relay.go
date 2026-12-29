@@ -162,13 +162,13 @@ func setEnvVar(env []string, key, val string) []string {
 type pipeConn struct {
 	io.Reader
 	io.WriteCloser
-	cmd *exec.Cmd
+	kill func() error
 }
 
 func (p *pipeConn) Close() error {
 	_ = p.WriteCloser.Close()
-	if p.cmd.Process != nil {
-		_ = p.cmd.Process.Kill()
+	if p.kill != nil {
+		_ = p.kill()
 	}
 	return nil
 }
@@ -176,12 +176,14 @@ func (p *pipeConn) Close() error {
 func newRelayCmd(ctx context.Context, cfg Config, fallback bool) *exec.Cmd {
 	sshCmd := effectiveSSH(cfg)
 	cmd := exec.CommandContext(ctx, sshCmd[0], sshArgs(cfg, fallback)...)
+	configureRelayCmd(cmd, cfg.hooks.waitDelay())
 	winconsole.HideWindow(cmd)
 	return cmd
 }
 
 func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener.Listener, connected *bool, fallback bool) error {
 	cmd := newRelayCmd(ctx, cfg, fallback)
+	rp := prepareRelayProc(cmd)
 	if sshArgsMode(cfg, fallback) == sshProxyAuto {
 		if tf, err := os.CreateTemp("", "tunn-transport-*"); err == nil {
 			path := tf.Name()
@@ -204,18 +206,21 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start ssh: %w", err)
 	}
+	rp.Attach()
 	trackChild(cmd)
 	waitErr := make(chan error, 1)
 	go func() {
 		err := cmd.Wait()
+		rp.Finish()
 		untrackChild(cmd)
 		waitErr <- err
 	}()
-	conn := &pipeConn{Reader: stdout, WriteCloser: stdin, cmd: cmd}
+	conn := &pipeConn{Reader: stdout, WriteCloser: stdin, kill: rp.Kill}
 
 	sess, err := yamux.Client(conn, yamuxcfg.Config())
 	if err != nil {
 		conn.Close()
+		<-waitErr
 		return err
 	}
 	defer sess.Close()
@@ -295,7 +300,10 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener
 			return err
 		case <-grace.C:
 			sess.Close()
-			<-waitErr
+			werr := <-waitErr
+			if werr != nil && stderrTail.summary() != "" {
+				return formatWaitErr(werr)
+			}
 			return err
 		}
 	case err := <-waitErr:

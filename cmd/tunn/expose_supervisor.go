@@ -75,35 +75,40 @@ type exposeRunSpec struct {
 type exposeStarter func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error)
 
 type osExposeProcess struct {
-	cmd    *exec.Cmd
 	stdout io.ReadCloser
 	stderr io.ReadCloser
+	waitCh chan error
 }
 
 func (p *osExposeProcess) Stdout() io.Reader { return p.stdout }
 func (p *osExposeProcess) Stderr() io.Reader { return p.stderr }
-func (p *osExposeProcess) Wait() error       { return p.cmd.Wait() }
+func (p *osExposeProcess) Wait() error       { return <-p.waitCh }
 
 func startOSExposeProcess(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
 	cmd := exec.CommandContext(ctx, spec.SSHBin, spec.Args...)
-	winconsole.HideWindow(cmd)
 	setExposeCmdCancel(cmd)
+	winconsole.HideWindow(cmd)
 	cmd.Stdin = nil
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		_ = stdout.Close()
-		return nil, err
-	}
+	stdoutR, stdoutW := io.Pipe()
+	stderrR, stderrW := io.Pipe()
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
 	if err := cmd.Start(); err != nil {
-		_ = stdout.Close()
-		_ = stderr.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
 		return nil, err
 	}
-	return &osExposeProcess{cmd: cmd, stdout: stdout, stderr: stderr}, nil
+	waitCh := make(chan error, 1)
+	go func() {
+		err := cmd.Wait()
+		_ = killExposeProcessGroup(cmd)
+		_ = stdoutW.Close()
+		_ = stderrW.Close()
+		waitCh <- err
+	}()
+	return &osExposeProcess{stdout: stdoutR, stderr: stderrR, waitCh: waitCh}, nil
 }
 
 // exposeSupervisorConfig configures an exposeSupervisor. Zero/nil fields take
@@ -766,6 +771,9 @@ func (w *exposeWorker) runAttempt(spec exposeRunSpec) exposeAttemptResult {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			if c, ok := stdout.(io.Closer); ok {
+				defer c.Close()
+			}
 			sc := bufio.NewScanner(stdout)
 			sc.Buffer(make([]byte, 0, 16*1024), 256*1024)
 			for sc.Scan() {
@@ -796,6 +804,9 @@ func (w *exposeWorker) runAttempt(spec exposeRunSpec) exposeAttemptResult {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			if c, ok := stderr.(io.Closer); ok {
+				defer c.Close()
+			}
 			sc := bufio.NewScanner(stderr)
 			sc.Buffer(make([]byte, 0, 16*1024), 256*1024)
 			for sc.Scan() {

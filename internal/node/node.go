@@ -174,6 +174,11 @@ const (
 	// defaultNetmonPingTimeout bounds the liveness probe a network change
 	// triggers on the live relay tunnel.
 	defaultNetmonPingTimeout = 2 * time.Second
+
+	// defaultRelayWaitDelay bounds how long cmd.Wait waits for stdout/stderr
+	// pipe copy goroutines after the relay ssh child exits (e.g. if an
+	// orphaned ProxyCommand grandchild still holds stderr open).
+	defaultRelayWaitDelay = 2 * time.Second
 )
 
 // nodeHooks holds optional test seams injected through Config.hooks. A nil
@@ -184,6 +189,7 @@ type nodeHooks struct {
 	connectOnce       func(context.Context, Config, *innerServer, *listener.Listener, *bool, bool) error
 	subscribeNetmon   func(context.Context) (<-chan netmon.Change, func())
 	netmonPingTimeout time.Duration
+	relayWaitDelay    time.Duration
 	ssh443Mode        func() string
 	selfBuild         func() string
 	execPath          func() (string, error)
@@ -221,6 +227,13 @@ func (h *nodeHooks) pingTimeout() time.Duration {
 		return h.netmonPingTimeout
 	}
 	return defaultNetmonPingTimeout
+}
+
+func (h *nodeHooks) waitDelay() time.Duration {
+	if h != nil && h.relayWaitDelay > 0 {
+		return h.relayWaitDelay
+	}
+	return defaultRelayWaitDelay
 }
 
 func (h *nodeHooks) ssh443Policy(dataDir string) string {

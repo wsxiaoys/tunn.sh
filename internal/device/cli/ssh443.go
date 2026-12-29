@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"tunn.sh/internal/env"
@@ -276,20 +277,29 @@ func DialRelayHost(ctx context.Context, cfg RelayHostConfig) error {
 }
 
 func spliceRelayConn(ctx context.Context, conn net.Conn, stdin io.Reader, stdout io.Writer) error {
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
+	var localClose atomic.Bool
+	if ctx != nil {
+		stop := context.AfterFunc(ctx, func() {
+			localClose.Store(true)
+			_ = conn.Close()
+		})
+		defer stop()
+	}
 
 	go func() {
-		_, _ = io.Copy(conn, stdin)
-		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		} else {
-			_ = conn.Close()
+		_, copyErr := io.Copy(conn, stdin)
+		// ssh closed our stdin (the session is over): close the transport so
+		// the stdout copy unblocks immediately instead of stalling in
+		// FIN-WAIT-1 via CloseWrite on a blackholed TCP socket.
+		if copyErr == nil {
+			localClose.Store(true)
 		}
+		_ = conn.Close()
 	}()
 	_, err := io.Copy(stdout, conn)
+	localClosed := localClose.Load()
 	_ = conn.Close()
-	if err != nil && errors.Is(err, net.ErrClosed) {
+	if err != nil && (localClosed || errors.Is(err, net.ErrClosed)) {
 		err = nil
 	}
 	return err

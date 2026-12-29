@@ -658,3 +658,135 @@ func TestReadLiveDialSessionsPrunesDeadAndSorts(t *testing.T) {
 		t.Fatalf("expected 999.json to be removed, stat err = %v", err)
 	}
 }
+
+// fakeBlackholeHalfCloseConn implements CloseWrite() as a no-op that never
+// unblocks Read, simulating a non-resume transport whose peer silently dropped.
+type fakeBlackholeHalfCloseConn struct {
+	mu          sync.Mutex
+	written     bytes.Buffer
+	closeOrder  []string
+	closed      atomic.Bool
+	closedCh    chan struct{}
+	readEntered chan struct{}
+	enterOnce   sync.Once
+}
+
+func newFakeBlackholeHalfCloseConn() *fakeBlackholeHalfCloseConn {
+	return &fakeBlackholeHalfCloseConn{
+		closedCh:    make(chan struct{}),
+		readEntered: make(chan struct{}),
+	}
+}
+
+func (c *fakeBlackholeHalfCloseConn) Read([]byte) (int, error) {
+	c.enterOnce.Do(func() { close(c.readEntered) })
+	<-c.closedCh
+	return 0, net.ErrClosed
+}
+
+func (c *fakeBlackholeHalfCloseConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	return c.written.Write(p)
+}
+
+func (c *fakeBlackholeHalfCloseConn) CloseWrite() error {
+	c.mu.Lock()
+	c.closeOrder = append(c.closeOrder, "CloseWrite")
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *fakeBlackholeHalfCloseConn) Close() error {
+	if c.closed.CompareAndSwap(false, true) {
+		c.mu.Lock()
+		c.closeOrder = append(c.closeOrder, "Close")
+		c.mu.Unlock()
+		close(c.closedCh)
+	}
+	return nil
+}
+
+func (c *fakeBlackholeHalfCloseConn) LocalAddr() net.Addr              { return fakeDialAddr{} }
+func (c *fakeBlackholeHalfCloseConn) RemoteAddr() net.Addr             { return fakeDialAddr{} }
+func (c *fakeBlackholeHalfCloseConn) SetDeadline(time.Time) error      { return nil }
+func (c *fakeBlackholeHalfCloseConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *fakeBlackholeHalfCloseConn) SetWriteDeadline(time.Time) error { return nil }
+
+// fakeNoCloseWriteConn is a plain net.Conn without CloseWrite().
+type fakeNoCloseWriteConn struct {
+	closed   atomic.Bool
+	closedCh chan struct{}
+}
+
+func (c *fakeNoCloseWriteConn) Read([]byte) (int, error) {
+	<-c.closedCh
+	return 0, net.ErrClosed
+}
+func (c *fakeNoCloseWriteConn) Write(p []byte) (int, error) { return len(p), nil }
+func (c *fakeNoCloseWriteConn) Close() error {
+	if c.closed.CompareAndSwap(false, true) {
+		close(c.closedCh)
+	}
+	return nil
+}
+func (c *fakeNoCloseWriteConn) LocalAddr() net.Addr              { return fakeDialAddr{} }
+func (c *fakeNoCloseWriteConn) RemoteAddr() net.Addr             { return fakeDialAddr{} }
+func (c *fakeNoCloseWriteConn) SetDeadline(time.Time) error      { return nil }
+func (c *fakeNoCloseWriteConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *fakeNoCloseWriteConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestSpliceStdioNonResumeBlackholeClosesAfterDrainTimeout(t *testing.T) {
+	t.Parallel()
+	conn := newFakeBlackholeHalfCloseConn()
+	var stdout bytes.Buffer
+
+	done := make(chan error, 1)
+	go func() {
+		done <- spliceStdioWithDrain(context.Background(), conn, strings.NewReader("req"), &stdout, 50*time.Millisecond)
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("spliceStdioWithDrain returned %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		_ = conn.Close()
+		t.Fatal("spliceStdioWithDrain hung after stdin EOF on blackholed non-resume conn")
+	}
+
+	conn.mu.Lock()
+	order := append([]string(nil), conn.closeOrder...)
+	conn.mu.Unlock()
+	if len(order) != 2 || order[0] != "CloseWrite" || order[1] != "Close" {
+		t.Fatalf("close order = %v, want [CloseWrite Close]", order)
+	}
+}
+
+func TestSpliceStdioNonResumeNoCloseWriteClosesOnStdinEOF(t *testing.T) {
+	t.Parallel()
+	conn := &fakeNoCloseWriteConn{closedCh: make(chan struct{})}
+	var stdout bytes.Buffer
+
+	done := make(chan error, 1)
+	go func() {
+		done <- spliceStdio(context.Background(), conn, strings.NewReader("req"), &stdout)
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("spliceStdio returned %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		_ = conn.Close()
+		t.Fatal("spliceStdio hung after stdin EOF on conn without CloseWrite")
+	}
+	if !conn.closed.Load() {
+		t.Fatal("expected conn.Close() to be called on stdin EOF")
+	}
+}

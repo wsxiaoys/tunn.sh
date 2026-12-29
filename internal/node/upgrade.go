@@ -576,9 +576,7 @@ func reapChildren(timeout time.Duration) {
 	live := append([]*trackedChild(nil), children.list...)
 	children.mu.Unlock()
 	for _, tc := range live {
-		if p := tc.cmd.Process; p != nil {
-			_ = p.Kill()
-		}
+		_ = killRelayProcessGroup(tc.cmd)
 		select {
 		case <-tc.done:
 		case <-time.After(timeout):
