@@ -960,8 +960,8 @@ func (c *manualDeadlineContext) Value(key any) any { return c.parent.Value(key) 
 // leg errors into context.Canceled (which would discard a valid IPv6 mapping).
 func TestDetectNATDualPreservesV6OnV4DeadlineCancelRace(t *testing.T) {
 	t.Parallel()
-	v4Primary := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 1), Port: 3478}
-	v4Secondary := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 2), Port: 3478}
+	v4Primary := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 34781}
+	v4Secondary := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 34782}
 	v6Server := &net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Port: 3478}
 	wantV6 := netip.MustParseAddrPort("[2001:db8::99]:54321")
 	replyV6 := fixedReply(wantV6, false)
