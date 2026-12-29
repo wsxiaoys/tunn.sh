@@ -37,7 +37,6 @@ func TestDaemonStartupCleansStaleSelfupdateBackups(t *testing.T) {
 			RunNode: func(context.Context, node.Config) error {
 				return nil
 			},
-			Executable: os.Executable,
 		},
 	}
 	if code := runUnifiedDaemon(context.Background(), cfg, io.Discard); code != 0 {

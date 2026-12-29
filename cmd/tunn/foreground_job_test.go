@@ -23,18 +23,11 @@ func TestForegroundCommandsBindJobObject(t *testing.T) {
 		var bound atomic.Int32
 		deps.BindForegroundJob = func() { bound.Add(1) }
 
-		prevStart := exposeForegroundStart
-		prevSig := exposeForegroundSignalCtx
-		t.Cleanup(func() {
-			exposeForegroundStart = prevStart
-			exposeForegroundSignalCtx = prevSig
-		})
-
 		ctx, cancel := context.WithCancel(context.Background())
-		exposeForegroundSignalCtx = func() (context.Context, context.CancelFunc) {
+		deps.ExposeForegroundSignalCtx = func() (context.Context, context.CancelFunc) {
 			return ctx, cancel
 		}
-		exposeForegroundStart = func(sctx context.Context, _ exposeRunSpec) (exposeProcess, error) {
+		deps.ExposeForegroundStart = func(sctx context.Context, _ exposeRunSpec) (exposeProcess, error) {
 			cancel()
 			<-sctx.Done()
 			return nil, sctx.Err()

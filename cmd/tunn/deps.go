@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"runtime"
+	"syscall"
 	"time"
 
 	"tunn.sh/internal/device/cli"
@@ -28,9 +30,6 @@ func upExitPort(port int) int { return port + 1 }
 // upRuntime. Nil/zero fields fall back to appDeps (and production defaults)
 // via resolve().
 type daemonDeps struct {
-	GOOS            string
-	DefaultPort     int
-	Executable      func() (string, error)
 	RunNode         func(ctx context.Context, cfg node.Config) error
 	RunSignal       func(ctx context.Context, cfg cli.SignalProxyConfig) error
 	NewProxyHandler func(cfg webproxy.Config, next http.Handler) (*webproxy.Handler, error)
@@ -45,37 +44,11 @@ type daemonDeps struct {
 	PingRun         func(ctx context.Context, relay, target string, logw io.Writer) (ping.PingResult, error)
 	ExposeStart     exposeStarter
 	ExposeNetmon    func(ctx context.Context) (<-chan netmon.Change, func())
+	NodeStopTimeout time.Duration
 }
 
 func (d daemonDeps) resolve() daemonDeps {
 	def := appDeps.Daemon
-	if d.GOOS == "" {
-		if def.GOOS != "" {
-			d.GOOS = def.GOOS
-		} else if appDeps.GOOS != "" {
-			d.GOOS = appDeps.GOOS
-		} else {
-			d.GOOS = runtime.GOOS
-		}
-	}
-	if d.DefaultPort == 0 {
-		if def.DefaultPort != 0 {
-			d.DefaultPort = def.DefaultPort
-		} else if appDeps.DefaultPort != 0 {
-			d.DefaultPort = appDeps.DefaultPort
-		} else {
-			d.DefaultPort = webproxy.DefaultPort
-		}
-	}
-	if d.Executable == nil {
-		if def.Executable != nil {
-			d.Executable = def.Executable
-		} else if appDeps.Executable != nil {
-			d.Executable = appDeps.Executable
-		} else {
-			d.Executable = os.Executable
-		}
-	}
 	if d.RunNode == nil {
 		if def.RunNode != nil {
 			d.RunNode = def.RunNode
@@ -118,7 +91,7 @@ func (d daemonDeps) resolve() daemonDeps {
 		if def.FetchRoomInfo != nil {
 			d.FetchRoomInfo = def.FetchRoomInfo
 		} else {
-			goos := d.GOOS
+			goos := appDeps.effectiveGOOS()
 			d.FetchRoomInfo = func(ctx context.Context, relay string) (roomInfo, error) {
 				return fetchRoomInfoFor(ctx, goos, relay)
 			}
@@ -159,11 +132,20 @@ func (d daemonDeps) resolve() daemonDeps {
 			d.PingRun = runInProcessPing
 		}
 	}
+	if d.ExposeStart == nil {
+		d.ExposeStart = def.ExposeStart
+	}
+	if d.ExposeNetmon == nil {
+		d.ExposeNetmon = def.ExposeNetmon
+	}
+	if d.NodeStopTimeout <= 0 {
+		if def.NodeStopTimeout > 0 {
+			d.NodeStopTimeout = def.NodeStopTimeout
+		} else {
+			d.NodeStopTimeout = 5 * time.Second
+		}
+	}
 	return d
-}
-
-func (d daemonDeps) isWindowsSystemDaemon() bool {
-	return d.GOOS == "windows" && node.IsSystemTask(env.StateDir())
 }
 
 // exitSignerDeps holds OS/process dependencies for desktop SSH exit-signer
@@ -208,6 +190,7 @@ type cliDeps struct {
 	ChooseShell       func(current string) (string, bool, error)
 	ChooseSetup       func(initial prefs.Prefs, ctx setupContext) (prefs.Prefs, bool, bool, error)
 	InstallDaemon     func(cfg node.Config, bin string) (node.InstallResult, error)
+	DisconnectNode    func(cfg node.Config) ([]string, error)
 	EnrollNode        func(ctx context.Context, cfg node.Config, opts node.EnrollOptions) (node.EnrollResult, error)
 	FetchRoom         func(ctx context.Context, sshCmd []string, relay string) (string, error)
 	WarmSignal        func(ctx context.Context, relay string) error
@@ -219,31 +202,42 @@ type cliDeps struct {
 	IsHeadless        func() bool
 	InWindowsUserPath func(dir string) bool
 
+	ExposeInitialWait         time.Duration
+	ExposeForegroundStart     exposeStarter
+	ExposeForegroundSignalCtx func() (context.Context, context.CancelFunc)
+
 	Daemon     daemonDeps
 	ExitSigner exitSignerDeps
 }
 
+func defaultExposeForegroundSignalCtx() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+}
+
 func defaultCLIDeps() cliDeps {
 	return cliDeps{
-		GOOS:              runtime.GOOS,
-		DefaultPort:       webproxy.DefaultPort,
-		Executable:        os.Executable,
-		DetachConsole:     detachUpConsole,
-		BindForegroundJob: bindForegroundJobObject,
-		LookPath:          exec.LookPath,
-		ChooseShell:       ChooseShell,
-		ChooseSetup:       ChooseSetup,
-		InstallDaemon:     node.InstallDaemon,
-		EnrollNode:        node.Enroll,
-		FetchRoom:         fetchRoomID,
-		WarmSignal:        cli.WarmSignal,
-		RunJournalctl:     defaultRunJournalctl,
-		ProbeUp:           probeUp,
-		WaitUpReady:       waitUpReady,
-		FetchUpStatus:     fetchUpStatus,
-		OpenBrowser:       openBrowser,
-		IsHeadless:        isHeadlessEnv,
-		InWindowsUserPath: inWindowsUserPath,
+		GOOS:                      runtime.GOOS,
+		DefaultPort:               webproxy.DefaultPort,
+		Executable:                os.Executable,
+		DetachConsole:             detachUpConsole,
+		BindForegroundJob:         bindForegroundJobObject,
+		LookPath:                  exec.LookPath,
+		ChooseShell:               ChooseShell,
+		ChooseSetup:               ChooseSetup,
+		InstallDaemon:             node.InstallDaemon,
+		DisconnectNode:            node.Disconnect,
+		EnrollNode:                node.Enroll,
+		FetchRoom:                 fetchRoomID,
+		WarmSignal:                cli.WarmSignal,
+		RunJournalctl:             defaultRunJournalctl,
+		ProbeUp:                   probeUp,
+		WaitUpReady:               waitUpReady,
+		FetchUpStatus:             fetchUpStatus,
+		OpenBrowser:               openBrowser,
+		IsHeadless:                isHeadlessEnv,
+		InWindowsUserPath:         inWindowsUserPath,
+		ExposeInitialWait:         5 * time.Second,
+		ExposeForegroundSignalCtx: defaultExposeForegroundSignalCtx,
 		Daemon: daemonDeps{
 			RunNode:         node.Run,
 			RunSignal:       cli.RunSignalProxyPersistent,
@@ -255,13 +249,42 @@ func defaultCLIDeps() cliDeps {
 			RestorePAC:      sysproxy.RestorePAC,
 			LoadPACState:    sysproxy.LoadState,
 			PingRun:         runInProcessPing,
+			NodeStopTimeout: 5 * time.Second,
 		},
 		ExitSigner: defaultExitSignerDeps(),
 	}
 }
 
+func (c cliDeps) effectiveGOOS() string {
+	if c.GOOS != "" {
+		return c.GOOS
+	}
+	return runtime.GOOS
+}
+
+func (c cliDeps) effectiveDefaultPort() int {
+	if c.DefaultPort != 0 {
+		return c.DefaultPort
+	}
+	return webproxy.DefaultPort
+}
+
+func (c cliDeps) effectiveExecutable() func() (string, error) {
+	if c.Executable != nil {
+		return c.Executable
+	}
+	return os.Executable
+}
+
+func (c cliDeps) effectiveDisconnectNode() func(node.Config) ([]string, error) {
+	if c.DisconnectNode != nil {
+		return c.DisconnectNode
+	}
+	return node.Disconnect
+}
+
 func (c cliDeps) isWindowsSystemDaemon() bool {
-	return c.GOOS == "windows" && node.IsSystemTask(env.StateDir())
+	return c.effectiveGOOS() == "windows" && node.IsSystemTask(env.StateDir())
 }
 
 // appDeps is the single process-wide dependency bundle for cmd/tunn.

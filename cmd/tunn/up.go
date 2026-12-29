@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -139,16 +138,20 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 		return exitErr
 	}
 
-	bin := resolveDaemonBinary(env.CacheDir(), appDeps.GOOS)
-
 	// When the unified daemon is already live on daemon.sock with a matching
 	// binary, dc.deviceStart() owns persisting device.enabled=true under its
 	// flock-backed update, so only flush explicit --relay / --port overrides
 	// here. When starting fresh or restarting a stale daemon, persist
 	// device.enabled=true first so the new daemon boots Device.
-	if newDaemonClient(daemonSockPath()).matchesBinary(bin) {
-		if relaySet || portSet {
+	ready, err := ensureDaemonReady(daemonReadyOpts{
+		PreparePrefs: func(matched bool) error {
+			if matched && !relaySet && !portSet {
+				return nil
+			}
 			updated, err := prefs.Update(dataDir, func(cur *prefs.Prefs) error {
+				if !matched {
+					cur.Device.Enabled = true
+				}
 				if relaySet {
 					cur.Relay = effRelay
 				}
@@ -158,39 +161,30 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 				return nil
 			})
 			if err != nil {
-				fmt.Fprintln(stderr, "tunn.sh: up: prefs:", err)
-				return exitErr
+				return fmt.Errorf("prefs: %w", err)
 			}
 			p = updated
-		}
-	} else {
-		updated, err := prefs.Update(dataDir, func(cur *prefs.Prefs) error {
-			cur.Device.Enabled = true
-			if relaySet {
-				cur.Relay = effRelay
-			}
-			if portSet {
-				cur.PanelPort = effPort
+			return nil
+		},
+		Config: func() node.Config {
+			return nodeConfig(effRelay, p.Node.Shell, !p.Node.PeerRelay, !p.Node.MDNS, p.Node.DirectPort)
+		},
+		WaitReady: func(res node.InstallResult) error {
+			if err := appDeps.WaitUpReady(addr, upReadyTimeout); err != nil {
+				return fmt.Errorf("installed daemon (%s) but http://%s/v1/status is not answering: %w",
+					res.Path, addr, err)
 			}
 			return nil
-		})
-		if err != nil {
-			fmt.Fprintln(stderr, "tunn.sh: up: prefs:", err)
-			return exitErr
-		}
-		p = updated
-	}
-
-	cfg := nodeConfig(effRelay, p.Node.Shell, !p.Node.PeerRelay, !p.Node.MDNS, p.Node.DirectPort)
-	res, alreadyRunning, err := ensureDaemon(cfg, bin)
+		},
+	})
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: up:", err)
 		return exitErr
 	}
 
-	if alreadyRunning {
-		dc := newDaemonClient(daemonSockPath())
-		startResp, err := dc.deviceStart(context.Background())
+	cfg, res := ready.Config, ready.Install
+	if ready.AlreadyRunning {
+		startResp, err := ready.Client.deviceStart(context.Background())
 		if err != nil {
 			fmt.Fprintln(stderr, "tunn.sh: up:", err)
 			return exitErr
@@ -200,12 +194,6 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 		}
 		if startResp.ExitListen != "" {
 			exitAddr = startResp.ExitListen
-		}
-	} else {
-		if err := appDeps.WaitUpReady(addr, upReadyTimeout); err != nil {
-			fmt.Fprintf(stderr, "tunn.sh: up: installed daemon (%s) but http://%s/v1/status is not answering: %v\n",
-				res.Path, addr, err)
-			return exitErr
 		}
 	}
 
@@ -251,87 +239,61 @@ func runDown(args []string, stderr io.Writer) int {
 	p, _ := prefs.Load(dataDir)
 	_, prefsExistsErr := os.Stat(prefs.Path(dataDir))
 	hadDevicePref := p.Device.Enabled
-
-	dc := newDaemonClient(daemonSockPath())
 	var restored, skipped []string
-	daemonLive := false
-	nodeActive := p.Node.Enabled
-	exposeActive := len(p.Expose) > 0
 
-	if raw, ok := dc.fetchStatus(); ok {
-		daemonLive = true
-		var rep statusReport
-		if json.Unmarshal(raw, &rep) == nil {
-			if rep.Running || rep.NodeEnabled {
-				nodeActive = true
+	res, err := stopDaemonSubsystem(context.Background(), daemonStopOpts{
+		StopOnline: func(ctx context.Context, dc *daemonClient) (subsystemSummary, error) {
+			stopResp, err := dc.deviceStop(ctx)
+			if err != nil {
+				return subsystemSummary{}, err
 			}
-			if len(rep.Expose) > 0 {
-				exposeActive = true
+			restored = stopResp.Restored
+			skipped = stopResp.Skipped
+			return stopResp.subsystemSummary, nil
+		},
+		StopOffline: func() (subsystemSummary, error) {
+			var err error
+			restored, skipped, err = appDeps.Daemon.RestorePAC(upPACStatePath())
+			if err != nil {
+				return subsystemSummary{}, fmt.Errorf("system PAC: %w", err)
 			}
-		}
-		stopResp, err := dc.deviceStop(context.Background())
-		if err != nil {
-			fmt.Fprintln(stderr, "tunn.sh: down:", err)
-			return exitErr
-		}
-		restored = stopResp.Restored
-		skipped = stopResp.Skipped
-	} else {
-		var err error
-		restored, skipped, err = appDeps.Daemon.RestorePAC(upPACStatePath())
-		if err != nil {
-			fmt.Fprintln(stderr, "tunn.sh: down: system PAC:", err)
-			return exitErr
-		}
-	}
-
-	for _, s := range restored {
-		fmt.Fprintln(stderr, "tunn.sh: restored system PAC on "+s)
-	}
-	for _, s := range skipped {
-		fmt.Fprintln(stderr, "tunn.sh: left "+s+" alone (changed since tunn applied it)")
-	}
-
-	// When the daemon was live, dc.deviceStop() already persisted
-	// Device.Enabled = false under the daemon's prefs mutex. Only persist
-	// locally on the offline fallback path, reloading fresh prefs first so we
-	// never clobber concurrent edits with a stale snapshot.
-	if !daemonLive && (hadDevicePref || prefsExistsErr == nil) {
-		if _, err := prefs.Update(dataDir, func(cur *prefs.Prefs) error {
-			cur.Device.Enabled = false
-			return nil
-		}); err != nil {
-			fmt.Fprintln(stderr, "tunn.sh: down: prefs:", err)
-			return exitErr
-		}
-	}
-
-	if nodeActive || exposeActive {
-		switch {
-		case nodeActive && exposeActive:
-			fmt.Fprintln(stderr, "tunn.sh: device stopped (daemon kept running for node and expose; run `tunn disconnect` and `tunn expose rm --all` to stop them too)")
-		case nodeActive:
-			fmt.Fprintln(stderr, "tunn.sh: device stopped (daemon kept running for node; run `tunn disconnect` to stop node too)")
-		default:
-			fmt.Fprintln(stderr, "tunn.sh: device stopped (daemon kept running for expose; run `tunn expose rm --all` to stop expose too)")
-		}
-		return 0
-	}
-
-	if daemonLive {
-		dc.shutdownAndWait(context.Background())
-	}
-
-	actions, err := node.Disconnect(statusConfig())
+			cur := p
+			if hadDevicePref || prefsExistsErr == nil {
+				updated, err := prefs.Update(dataDir, func(pr *prefs.Prefs) error {
+					pr.Device.Enabled = false
+					return nil
+				})
+				if err != nil {
+					return subsystemSummary{}, fmt.Errorf("prefs: %w", err)
+				}
+				cur = updated
+			}
+			return subsystemSummaryFromPrefs(cur), nil
+		},
+		AfterStop: func(bool) {
+			for _, s := range restored {
+				fmt.Fprintln(stderr, "tunn.sh: restored system PAC on "+s)
+			}
+			for _, s := range skipped {
+				fmt.Fprintln(stderr, "tunn.sh: left "+s+" alone (changed since tunn applied it)")
+			}
+		},
+	})
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: down:", err)
 		return exitErr
 	}
-	if len(actions) == 0 && len(restored) == 0 && len(skipped) == 0 && !daemonLive && !hadDevicePref {
+
+	if res.KeptAlive {
+		fmt.Fprintf(stderr, "tunn.sh: device stopped (%s)\n", formatRemainingSubsystems(res.Summary))
+		return 0
+	}
+
+	if len(res.Actions) == 0 && len(restored) == 0 && len(skipped) == 0 && !res.DaemonLive && !hadDevicePref {
 		fmt.Fprintln(stderr, "tunn.sh: nothing installed or running; already down")
 		return 0
 	}
-	for _, a := range actions {
+	for _, a := range res.Actions {
 		fmt.Fprintln(stderr, "tunn.sh: "+a)
 	}
 	fmt.Fprintln(stderr, "tunn.sh: tunn down")

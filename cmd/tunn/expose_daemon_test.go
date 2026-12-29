@@ -28,6 +28,7 @@ import (
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/server"
 )
 
@@ -167,8 +168,9 @@ func TestDisconnectAndDownKeepDaemonRunningForExpose(t *testing.T) {
 		Expose:    []prefs.ExposeRule{{Name: "api", Target: "8080"}},
 	}, nil)
 
-	// Isolate XDG_RUNTIME_DIR so node.Disconnect never talks to a host systemd bus.
+	// Isolate XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS so node.Disconnect never talks to a host systemd bus.
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
 
 	dc := newDaemonClient(sockPath)
 	waitForCond(t, 3*time.Second, "expose rule api connected", func() bool {
@@ -309,6 +311,7 @@ func TestDisconnectAndDownKeepDaemonRunningForExpose(t *testing.T) {
 func TestExposeRmAllKeepsDaemonAliveWhenNodeRunning(t *testing.T) {
 	statusEnv(t)
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
 	_, sockPath, _ := startExposeTestDaemon(t, prefs.Prefs{
 		SSHConfig: true,
 		Node:      prefs.NodePrefs{Enabled: true, PeerRelay: true, MDNS: true},
@@ -541,4 +544,359 @@ func TestExposeSupervisorRealOpenSSHIntegration(t *testing.T) {
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("post-remove status = %d, want 404", resp.StatusCode)
 	}
+}
+
+// TestExposeRestartsStaleDaemonOnBinaryMismatch verifies that `tunn expose`
+// checks binary_sha256 against the current binary via ensureDaemonReady,
+// reusing a matching daemon without restart and replacing a stale daemon while
+// persisting the rule before boot so Node mode is not force-enabled.
+func TestExposeRestartsStaleDaemonOnBinaryMismatch(t *testing.T) {
+	t.Run("matching_hash_reuses_running_daemon", func(t *testing.T) {
+		statusEnv(t)
+		withAppDeps(t)
+
+		binPath := filepath.Join(env.CacheDir(), selfupdate.BinaryNameFor(appDeps.effectiveGOOS()))
+		if err := os.MkdirAll(filepath.Dir(binPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(binPath, []byte("current-expose-binary"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		appDeps.Executable = func() (string, error) { return binPath, nil }
+
+		_, _, _ = startExposeTestDaemon(t, prefs.Prefs{
+			SSHConfig: true,
+			Node:      prefs.NodePrefs{Enabled: false, PeerRelay: true, MDNS: true},
+			Expose:    []prefs.ExposeRule{{Name: "existing", Target: "8080"}},
+		}, nil)
+
+		installCalls := 0
+		appDeps.InstallDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
+			installCalls++
+			return node.InstallResult{Path: "/tmp/tunn.service"}, nil
+		}
+
+		var out, errb strings.Builder
+		if code := run([]string{"expose", "3000", "--name", "web"}, &out, &errb); code != 0 {
+			t.Fatalf("tunn expose exit = %d, want 0 (out=%q err=%q)", code, out.String(), errb.String())
+		}
+		if installCalls != 0 {
+			t.Fatalf("InstallDaemon calls = %d, want 0 when binary hash matches", installCalls)
+		}
+		if !strings.Contains(out.String(), "https://web-room.expose.example.com") {
+			t.Fatalf("tunn expose stdout missing URL:\n%s", out.String())
+		}
+	})
+
+	t.Run("mismatched_hash_restarts_daemon_and_persists_rule_without_enabling_node", func(t *testing.T) {
+		statusEnv(t)
+		withAppDeps(t)
+
+		binPath := filepath.Join(env.CacheDir(), selfupdate.BinaryNameFor(appDeps.effectiveGOOS()))
+		if err := os.MkdirAll(filepath.Dir(binPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(binPath, []byte("old-binary-v1"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		appDeps.Executable = func() (string, error) { return binPath, nil }
+
+		var nodeStarts atomic.Int32
+		nodeFn := func(ctx context.Context, _ node.Config) error {
+			nodeStarts.Add(1)
+			<-ctx.Done()
+			return nil
+		}
+
+		_, _, oldDone := startExposeTestDaemon(t, prefs.Prefs{
+			SSHConfig: true,
+			Node:      prefs.NodePrefs{Enabled: false, PeerRelay: true, MDNS: true},
+			Expose:    []prefs.ExposeRule{{Name: "api", Target: "8080"}},
+		}, nodeFn)
+
+		// Simulate binary upgrade on disk while old daemon is still running.
+		if err := os.WriteFile(binPath, []byte("new-binary-v2"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		var (
+			installCalls int
+			gotCfg       node.Config
+			gotBin       string
+			preBootPrefs prefs.Prefs
+		)
+		replacementCtx, replacementCancel := context.WithCancel(context.Background())
+		replacementDone := make(chan int, 1)
+		t.Cleanup(func() {
+			replacementCancel()
+			if installCalls > 0 {
+				select {
+				case <-replacementDone:
+				case <-time.After(5 * time.Second):
+				}
+			}
+		})
+
+		appDeps.InstallDaemon = func(cfg node.Config, bin string) (node.InstallResult, error) {
+			installCalls++
+			gotCfg = cfg
+			gotBin = bin
+			preBootPrefs, _ = prefs.Load(env.DataDir())
+
+			// Old detached in-process daemon must have exited before replacement starts.
+			select {
+			case <-oldDone:
+			case <-time.After(3 * time.Second):
+				return node.InstallResult{}, fmt.Errorf("stale daemon did not exit before InstallDaemon")
+			}
+
+			go func() {
+				replacementDone <- runUnifiedDaemon(replacementCtx, daemonSupervisorConfig{
+					Mode:            daemonModeUnified,
+					PanelListenAddr: "127.0.0.1:0",
+					SkipLogFile:     true,
+					Deps: daemonDeps{
+						RunNode:      nodeFn,
+						ExposeStart:  fakeDaemonExposeStarter("https://%s-v2.expose.example.com"),
+						ExposeNetmon: func(context.Context) (<-chan netmon.Change, func()) { return nil, nil },
+					},
+				}, io.Discard)
+			}()
+			return node.InstallResult{Fallback: true}, nil
+		}
+
+		var out, errb strings.Builder
+		if code := run([]string{"expose", "3000", "--name", "web"}, &out, &errb); code != 0 {
+			t.Fatalf("tunn expose exit = %d, want 0 (out=%q err=%q)", code, out.String(), errb.String())
+		}
+		if installCalls != 1 || !gotCfg.ForceRestart || gotBin != binPath {
+			t.Fatalf("InstallDaemon = (calls=%d ForceRestart=%v bin=%q), want (1, true, %q)",
+				installCalls, gotCfg.ForceRestart, gotBin, binPath)
+		}
+		// Rule must have been persisted before booting the replacement daemon,
+		// and Node must remain disabled.
+		foundWeb := false
+		for _, r := range preBootPrefs.Expose {
+			if r.Name == "web" && r.Target == "127.0.0.1:3000" {
+				foundWeb = true
+			}
+		}
+		if !foundWeb || preBootPrefs.Node.Enabled {
+			t.Fatalf("pre-boot prefs = %+v, want web rule persisted and Node.Enabled=false", preBootPrefs)
+		}
+		if !strings.Contains(out.String(), "https://web-v2.expose.example.com") {
+			t.Fatalf("tunn expose stdout missing v2 daemon URL:\n%s", out.String())
+		}
+		if n := nodeStarts.Load(); n != 0 {
+			t.Fatalf("node started %d times across expose stale-binary restart, want 0", n)
+		}
+		// Replacement daemon must now report the updated binary SHA-256.
+		wantV2, err := selfupdate.FileSHA256(binPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rep := fetchDaemonStatus(t, newDaemonClient(daemonSockPath()))
+		if rep.BinarySHA256 != wantV2 {
+			t.Fatalf("replacement daemon BinarySHA256 = %q, want %q", rep.BinarySHA256, wantV2)
+		}
+	})
+}
+
+// TestStopEndpointsReturnPostStopSubsystemSummary verifies that
+// POST /v1/node/stop, POST /v1/device/stop, and POST /v1/expose/remove all
+// return accurate post-stop subsystemSummary fields.
+func TestStopEndpointsReturnPostStopSubsystemSummary(t *testing.T) {
+	statusEnv(t)
+
+	_, sockPath, _ := startExposeTestDaemon(t, prefs.Prefs{
+		SSHConfig: true,
+		Node:      prefs.NodePrefs{Enabled: true, PeerRelay: true, MDNS: true},
+		Device:    prefs.DevicePrefs{Enabled: true},
+		Expose: []prefs.ExposeRule{
+			{Name: "web", Target: "3000"},
+			{Name: "api", Target: "8080"},
+		},
+	}, nil)
+
+	dc := newDaemonClient(sockPath)
+	waitForCond(t, 3*time.Second, "2 expose routes connected", func() bool {
+		l, err := dc.exposeList(context.Background())
+		return err == nil && len(l.Rules) == 2
+	})
+
+	// 1. Remove one expose route -> 1 expose + node + device still active.
+	expRes, err := dc.exposeRemove(context.Background(), exposeRemoveReq{Name: "web"})
+	if err != nil {
+		t.Fatalf("POST /v1/expose/remove(web): %v", err)
+	}
+	if expRes.Removed != 1 || expRes.RemainingExpose != 1 || !expRes.NodeRunning || !expRes.DeviceRunning || !expRes.AnyActive {
+		t.Fatalf("exposeRemove(web) = %+v, want Removed=1 RemainingExpose=1 NodeRunning=true DeviceRunning=true AnyActive=true", expRes)
+	}
+
+	// 2. Stop node -> device + 1 expose remain active.
+	nodeRes, err := dc.nodeStop(context.Background())
+	if err != nil {
+		t.Fatalf("POST /v1/node/stop: %v", err)
+	}
+	if nodeRes.Running || nodeRes.NodeRunning || !nodeRes.DeviceRunning || nodeRes.RemainingExpose != 1 || !nodeRes.AnyActive {
+		t.Fatalf("nodeStop = %+v, want Running=false NodeRunning=false DeviceRunning=true RemainingExpose=1 AnyActive=true", nodeRes)
+	}
+
+	// 3. Stop device -> 1 expose remains active (plus PAC restored).
+	devRes, err := dc.deviceStop(context.Background())
+	if err != nil {
+		t.Fatalf("POST /v1/device/stop: %v", err)
+	}
+	if devRes.Running || len(devRes.Restored) != 1 || devRes.Restored[0] != "Wi-Fi" ||
+		devRes.NodeRunning || devRes.DeviceRunning || devRes.RemainingExpose != 1 || !devRes.AnyActive {
+		t.Fatalf("deviceStop = %+v, want Running=false Restored=[Wi-Fi] RemainingExpose=1 AnyActive=true", devRes)
+	}
+
+	// 4. Remove last expose route -> nothing active.
+	expLast, err := dc.exposeRemove(context.Background(), exposeRemoveReq{Name: "api"})
+	if err != nil {
+		t.Fatalf("POST /v1/expose/remove(api): %v", err)
+	}
+	if expLast.Removed != 1 || expLast.RemainingExpose != 0 || expLast.NodeRunning || expLast.DeviceRunning || expLast.AnyActive {
+		t.Fatalf("exposeRemove(api) = %+v, want Removed=1 AnyActive=false", expLast)
+	}
+
+	// 5. Start node alone, then stop -> AnyActive=false.
+	if err := dc.nodeStart(context.Background()); err != nil {
+		t.Fatalf("nodeStart: %v", err)
+	}
+	nodeLast, err := dc.nodeStop(context.Background())
+	if err != nil {
+		t.Fatalf("nodeStop (last): %v", err)
+	}
+	if nodeLast.Running || nodeLast.AnyActive || nodeLast.NodeRunning || nodeLast.DeviceRunning || nodeLast.RemainingExpose != 0 {
+		t.Fatalf("nodeStop (last) = %+v, want all false/0", nodeLast)
+	}
+
+	// 6. Start device alone, then stop -> AnyActive=false.
+	if _, err := dc.deviceStart(context.Background()); err != nil {
+		t.Fatalf("deviceStart: %v", err)
+	}
+	devLast, err := dc.deviceStop(context.Background())
+	if err != nil {
+		t.Fatalf("deviceStop (last): %v", err)
+	}
+	if devLast.Running || devLast.AnyActive || devLast.NodeRunning || devLast.DeviceRunning || devLast.RemainingExpose != 0 {
+		t.Fatalf("deviceStop (last) = %+v, want all false/0", devLast)
+	}
+}
+
+// TestStopCLIOfflineFallbackKeepsOrCleansService verifies the offline
+// (no running daemon) prefs.Update fallback across `tunn disconnect`,
+// `tunn down`, and `tunn expose rm`: DisconnectNode is NOT called while any
+// other subsystem remains enabled in prefs.json, and IS called once the last
+// subsystem is disabled.
+func TestStopCLIOfflineFallbackKeepsOrCleansService(t *testing.T) {
+	t.Run("disconnect_down_then_expose_rm_last", func(t *testing.T) {
+		statusEnv(t)
+		t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+		t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+		deps := withAppDeps(t)
+		deps.Daemon.RestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
+
+		disconnectCalls := 0
+		deps.DisconnectNode = func(node.Config) ([]string, error) {
+			disconnectCalls++
+			return []string{"removed test service"}, nil
+		}
+
+		saveTestPrefs(t, prefs.Prefs{
+			SSHConfig: true,
+			Node:      prefs.NodePrefs{Enabled: true, PeerRelay: true, MDNS: true},
+			Device:    prefs.DevicePrefs{Enabled: true},
+			Expose:    []prefs.ExposeRule{{Name: "web", Target: "3000"}},
+		})
+
+		// 1. Offline disconnect keeps service because Device and Expose remain enabled.
+		var errb strings.Builder
+		if code := disconnectCmd(nil, &errb); code != 0 {
+			t.Fatalf("offline disconnect exit = %d, want 0 (stderr=%q)", code, errb.String())
+		}
+		if !strings.Contains(errb.String(), "daemon kept running for device and expose") {
+			t.Fatalf("offline disconnect stderr = %q, want device and expose notice", errb.String())
+		}
+		if disconnectCalls != 0 {
+			t.Fatalf("DisconnectNode called %d times on offline disconnect, want 0", disconnectCalls)
+		}
+		p, _ := prefs.Load(env.DataDir())
+		if p.Node.Enabled || !p.Device.Enabled || len(p.Expose) != 1 {
+			t.Fatalf("prefs after offline disconnect = %+v", p)
+		}
+
+		// 2. Offline down keeps service because Expose remains enabled.
+		errb.Reset()
+		if code := runDown(nil, &errb); code != 0 {
+			t.Fatalf("offline down exit = %d, want 0 (stderr=%q)", code, errb.String())
+		}
+		if !strings.Contains(errb.String(), "daemon kept running for expose") {
+			t.Fatalf("offline down stderr = %q, want expose notice", errb.String())
+		}
+		if disconnectCalls != 0 {
+			t.Fatalf("DisconnectNode called %d times on offline down, want 0", disconnectCalls)
+		}
+		p, _ = prefs.Load(env.DataDir())
+		if p.Device.Enabled || len(p.Expose) != 1 {
+			t.Fatalf("prefs after offline down = %+v", p)
+		}
+
+		// 3. Offline expose rm removes last subsystem and uninstalls the service.
+		var out strings.Builder
+		errb.Reset()
+		if code := run([]string{"expose", "rm", "web"}, &out, &errb); code != 0 {
+			t.Fatalf("offline expose rm exit = %d, want 0 (stderr=%q)", code, errb.String())
+		}
+		if disconnectCalls != 1 {
+			t.Fatalf("DisconnectNode called %d times after last offline expose rm, want 1", disconnectCalls)
+		}
+		if !strings.Contains(errb.String(), "tunn.sh: removed test service") {
+			t.Fatalf("offline expose rm stderr = %q, want disconnect action output", errb.String())
+		}
+		p, _ = prefs.Load(env.DataDir())
+		if len(p.Expose) != 0 {
+			t.Fatalf("prefs.Expose after offline expose rm = %+v, want empty", p.Expose)
+		}
+	})
+
+	t.Run("expose_rm_offline_keeps_service_when_node_enabled_then_disconnect_cleans", func(t *testing.T) {
+		statusEnv(t)
+		t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+		t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+		deps := withAppDeps(t)
+
+		disconnectCalls := 0
+		deps.DisconnectNode = func(node.Config) ([]string, error) {
+			disconnectCalls++
+			return []string{"removed test service"}, nil
+		}
+
+		saveTestPrefs(t, prefs.Prefs{
+			SSHConfig: true,
+			Node:      prefs.NodePrefs{Enabled: true, PeerRelay: true, MDNS: true},
+			Expose:    []prefs.ExposeRule{{Name: "web", Target: "3000"}},
+		})
+
+		var out, errb strings.Builder
+		if code := run([]string{"expose", "rm", "--all"}, &out, &errb); code != 0 {
+			t.Fatalf("offline expose rm --all exit = %d, want 0 (stderr=%q)", code, errb.String())
+		}
+		if disconnectCalls != 0 {
+			t.Fatalf("DisconnectNode called %d times despite Node still enabled, want 0", disconnectCalls)
+		}
+
+		errb.Reset()
+		if code := disconnectCmd(nil, &errb); code != 0 {
+			t.Fatalf("offline disconnect (last) exit = %d, want 0 (stderr=%q)", code, errb.String())
+		}
+		if disconnectCalls != 1 {
+			t.Fatalf("DisconnectNode called %d times after last offline disconnect, want 1", disconnectCalls)
+		}
+		if !strings.Contains(errb.String(), "tunn.sh: removed test service") {
+			t.Fatalf("offline disconnect stderr = %q, want disconnect action output", errb.String())
+		}
+	})
 }

@@ -65,6 +65,7 @@ func statusEnv(t *testing.T) (home, state string) {
 	t.Setenv("XDG_CACHE_HOME", "")
 	t.Setenv("XDG_DATA_HOME", "")
 	t.Setenv("TUNN_SSH_443", "")
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
 	return home, state
 }
 
@@ -432,50 +433,55 @@ func TestDaemonDepsResolveAndSingleGOOS(t *testing.T) {
 	deps.GOOS = "windows"
 	deps.DefaultPort = 23456
 	deps.Daemon.LocalNodeName = func() string { return "  Self-Box  " }
+	deps.Daemon.NodeStopTimeout = 123 * time.Millisecond
 
 	resolved := (daemonDeps{}).resolve()
-	if resolved.GOOS != "windows" {
-		t.Fatalf("resolved.GOOS = %q, want windows", resolved.GOOS)
+	if appDeps.effectiveGOOS() != "windows" {
+		t.Fatalf("effectiveGOOS = %q, want windows", appDeps.effectiveGOOS())
 	}
-	if resolved.DefaultPort != 23456 {
-		t.Fatalf("resolved.DefaultPort = %d, want 23456", resolved.DefaultPort)
+	if appDeps.effectiveDefaultPort() != 23456 {
+		t.Fatalf("effectiveDefaultPort = %d, want 23456", appDeps.effectiveDefaultPort())
 	}
 	if got := resolved.LocalNodeName(); got != "  Self-Box  " {
 		t.Fatalf("resolved.LocalNodeName() = %q", got)
+	}
+	if resolved.NodeStopTimeout != 123*time.Millisecond {
+		t.Fatalf("resolved.NodeStopTimeout = %v, want 123ms", resolved.NodeStopTimeout)
 	}
 	if resolved.ApplyPAC == nil || resolved.RestorePAC == nil || resolved.LoadPACState == nil || resolved.PingRun == nil {
 		t.Fatal("resolved daemonDeps left production defaults nil")
 	}
 
-	// Explicit daemonDeps overrides beat appDeps.
+	// Explicit daemonDeps overrides beat appDeps.Daemon.
 	custom := (daemonDeps{
-		GOOS:        "linux",
-		DefaultPort: 24567,
 		LocalNodeName: func() string {
 			return "override-box"
 		},
 		PingRun: func(context.Context, string, string, io.Writer) (ping.PingResult, error) {
 			return ping.PingResult{Target: "custom"}, nil
 		},
+		NodeStopTimeout: 77 * time.Millisecond,
 	}).resolve()
-	if custom.GOOS != "linux" || custom.DefaultPort != 24567 || custom.LocalNodeName() != "override-box" {
+	if custom.LocalNodeName() != "override-box" || custom.NodeStopTimeout != 77*time.Millisecond {
 		t.Fatalf("explicit daemonDeps override lost: %+v", custom)
 	}
 	if res, _ := custom.PingRun(context.Background(), "", "", nil); res.Target != "custom" {
 		t.Fatalf("custom.PingRun = %+v, want Target=custom", res)
 	}
 
-	// Single canonical GOOS drives isWindowsSystemDaemon for both CLI and daemonDeps.
+	// Single canonical GOOS drives isWindowsSystemDaemon for CLI and daemonSupervisor.
 	stateDir := t.TempDir()
 	t.Setenv("TUNN_STATE", stateDir)
 	if err := os.WriteFile(usersvc.TaskXMLPath(stateDir, "tunn-node"), []byte("<Task><Triggers><BootTrigger></BootTrigger></Triggers></Task>"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if !appDeps.isWindowsSystemDaemon() || !resolved.isWindowsSystemDaemon() {
+	supWin := &daemonSupervisor{goos: appDeps.effectiveGOOS()}
+	if !appDeps.isWindowsSystemDaemon() || !supWin.isWindowsSystemDaemon() {
 		t.Fatal("expected isWindowsSystemDaemon=true for windows + S4U task")
 	}
-	if custom.isWindowsSystemDaemon() {
-		t.Fatal("expected isWindowsSystemDaemon=false when daemonDeps.GOOS=linux")
+	supLinux := &daemonSupervisor{goos: "linux"}
+	if supLinux.isWindowsSystemDaemon() {
+		t.Fatal("expected isWindowsSystemDaemon=false when daemonSupervisor.goos=linux")
 	}
 }
 
@@ -655,4 +661,60 @@ func TestConnectPersistFlags(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestFormatRemainingSubsystems(t *testing.T) {
+	cases := []struct {
+		name string
+		sum  subsystemSummary
+		want string
+	}{
+		{
+			name: "none",
+			sum:  subsystemSummary{},
+			want: "",
+		},
+		{
+			name: "node_only",
+			sum:  subsystemSummary{NodeRunning: true, AnyActive: true},
+			want: "daemon kept running for node; run `tunn disconnect` to stop node too",
+		},
+		{
+			name: "device_only",
+			sum:  subsystemSummary{DeviceRunning: true, AnyActive: true},
+			want: "daemon kept running for device; run `tunn down` to stop device too",
+		},
+		{
+			name: "expose_only",
+			sum:  subsystemSummary{RemainingExpose: 2, AnyActive: true},
+			want: "daemon kept running for expose; run `tunn expose rm --all` to stop expose too",
+		},
+		{
+			name: "node_and_device",
+			sum:  subsystemSummary{NodeRunning: true, DeviceRunning: true, AnyActive: true},
+			want: "daemon kept running for node and device; run `tunn disconnect` and `tunn down` to stop them too",
+		},
+		{
+			name: "node_and_expose",
+			sum:  subsystemSummary{NodeRunning: true, RemainingExpose: 1, AnyActive: true},
+			want: "daemon kept running for node and expose; run `tunn disconnect` and `tunn expose rm --all` to stop them too",
+		},
+		{
+			name: "device_and_expose",
+			sum:  subsystemSummary{DeviceRunning: true, RemainingExpose: 1, AnyActive: true},
+			want: "daemon kept running for device and expose; run `tunn down` and `tunn expose rm --all` to stop them too",
+		},
+		{
+			name: "all_three",
+			sum:  subsystemSummary{NodeRunning: true, DeviceRunning: true, RemainingExpose: 3, AnyActive: true},
+			want: "daemon kept running for node, device, and expose; run `tunn disconnect`, `tunn down`, and `tunn expose rm --all` to stop them too",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formatRemainingSubsystems(tc.sum); got != tc.want {
+				t.Fatalf("formatRemainingSubsystems(%+v) = %q, want %q", tc.sum, got, tc.want)
+			}
+		})
+	}
 }

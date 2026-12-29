@@ -298,14 +298,16 @@ func runConnect(args []string, stderr io.Writer) int {
 		return exitErr
 	}
 
-	bin := resolveDaemonBinary(cfg.CacheDir, appDeps.GOOS)
-	res, alreadyRunning, err := ensureDaemon(cfg, bin)
+	ready, err := ensureDaemonReady(daemonReadyOpts{
+		Config: func() node.Config { return cfg },
+	})
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: daemon:", err)
 		return exitErr
 	}
+	res, alreadyRunning := ready.Install, ready.AlreadyRunning
 	if alreadyRunning {
-		if err := newDaemonClient(daemonSockPath()).nodeReload(context.Background()); err != nil {
+		if err := ready.Client.nodeReload(context.Background()); err != nil {
 			fmt.Fprintln(stderr, "tunn.sh: reload node:", err)
 			return exitErr
 		}

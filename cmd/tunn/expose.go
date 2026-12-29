@@ -6,10 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
-	"os/signal"
 	"strings"
-	"syscall"
 	"time"
 
 	"tunn.sh/internal/env"
@@ -21,15 +18,6 @@ const (
 	usageExpose     = "tunn expose [-f] <port|host:port> --name <name> [--preserve-host] [--auth user:pass] [--relay <host[:port]>]"
 	usageExposeList = "tunn expose ls [--json]"
 	usageExposeRm   = "tunn expose rm (<name> | --all)"
-)
-
-// Test seams for cmd/tunn expose CLI tests.
-var (
-	exposeInitialWait         = 5 * time.Second
-	exposeForegroundStart     exposeStarter
-	exposeForegroundSignalCtx = func() (context.Context, context.CancelFunc) {
-		return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	}
 )
 
 func runExpose(args []string, stdout, stderr io.Writer) int {
@@ -109,55 +97,57 @@ func runExposeAdd(args []string, stdout, stderr io.Writer) int {
 		return runExposeForeground(rule, effRelay, stdout, stderr)
 	}
 
-	dc := newDaemonClient(daemonSockPath())
-	if dc.probe() {
-		if relaySet {
-			if _, err := prefs.Update(dataDir, func(cur *prefs.Prefs) error {
-				cur.Relay = effRelay
+	ready, err := ensureDaemonReady(daemonReadyOpts{
+		PreparePrefs: func(matched bool) error {
+			if matched {
+				if !relaySet {
+					return nil
+				}
+				updated, err := prefs.Update(dataDir, func(cur *prefs.Prefs) error {
+					cur.Relay = effRelay
+					return nil
+				})
+				if err != nil {
+					return fmt.Errorf("prefs: %w", err)
+				}
+				p = updated
 				return nil
-			}); err != nil {
-				fmt.Fprintln(stderr, "tunn.sh: expose: prefs:", err)
-				return exitErr
 			}
-		}
-	} else {
-		// Persist the rule before booting a fresh unified daemon so daemon boot
-		// sees len(p.Expose) > 0 and does NOT force-enable Node mode.
-		updated, err := prefs.Update(dataDir, func(cur *prefs.Prefs) error {
-			next, _, uerr := prefs.UpsertExposeRule(cur.Expose, rule)
-			if uerr != nil {
-				return uerr
+			// Persist the rule before booting or restarting the unified daemon so
+			// daemon boot sees len(p.Expose) > 0 and does NOT force-enable Node mode.
+			updated, err := prefs.Update(dataDir, func(cur *prefs.Prefs) error {
+				next, _, uerr := prefs.UpsertExposeRule(cur.Expose, rule)
+				if uerr != nil {
+					return uerr
+				}
+				cur.Expose = next
+				if relaySet {
+					cur.Relay = effRelay
+				}
+				return nil
+			})
+			if err != nil {
+				return fmt.Errorf("prefs: %w", err)
 			}
-			cur.Expose = next
-			if relaySet {
-				cur.Relay = effRelay
-			}
+			p = updated
 			return nil
-		})
-		if err != nil {
-			fmt.Fprintln(stderr, "tunn.sh: expose: prefs:", err)
-			return exitErr
-		}
-		p = updated
-
-		cfg := nodeConfig(effRelay, p.Node.Shell, !p.Node.PeerRelay, !p.Node.MDNS, p.Node.DirectPort)
-		bin := resolveDaemonBinary(cfg.CacheDir, appDeps.GOOS)
-		if _, _, err := ensureDaemon(cfg, bin); err != nil {
-			fmt.Fprintln(stderr, "tunn.sh: expose:", err)
-			return exitErr
-		}
-		if err := waitDaemonSockReady(dc, upReadyTimeout); err != nil {
-			fmt.Fprintln(stderr, "tunn.sh: expose:", err)
-			return exitErr
-		}
+		},
+		Config: func() node.Config {
+			return nodeConfig(effRelay, p.Node.Shell, !p.Node.PeerRelay, !p.Node.MDNS, p.Node.DirectPort)
+		},
+		WaitSock: true,
+	})
+	if err != nil {
+		fmt.Fprintln(stderr, "tunn.sh: expose:", err)
+		return exitErr
 	}
 
-	st, err := dc.exposeAdd(context.Background(), exposeAddReq{
+	st, err := ready.Client.exposeAdd(context.Background(), exposeAddReq{
 		Name:         rule.Name,
 		Target:       rule.Target,
 		PreserveHost: rule.PreserveHost,
 		Auth:         rule.Auth,
-		WaitMs:       int(exposeInitialWait / time.Millisecond),
+		WaitMs:       int(appDeps.ExposeInitialWait / time.Millisecond),
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: expose:", err)
@@ -171,7 +161,11 @@ func runExposeForeground(rule prefs.ExposeRule, relay string, stdout, stderr io.
 	if appDeps.BindForegroundJob != nil {
 		appDeps.BindForegroundJob()
 	}
-	ctx, stop := exposeForegroundSignalCtx()
+	sigCtxFn := appDeps.ExposeForegroundSignalCtx
+	if sigCtxFn == nil {
+		sigCtxFn = defaultExposeForegroundSignalCtx
+	}
+	ctx, stop := sigCtxFn()
 	defer stop()
 
 	sup := newExposeSupervisor(ctx, exposeSupervisorConfig{
@@ -181,7 +175,7 @@ func runExposeForeground(rule prefs.ExposeRule, relay string, stdout, stderr io.
 		Foreground:    true,
 		ForegroundOut: stdout,
 		ForegroundErr: stderr,
-		Start:         exposeForegroundStart,
+		Start:         appDeps.ExposeForegroundStart,
 	})
 	defer sup.StopAll()
 
@@ -201,19 +195,6 @@ func runExposeForeground(rule prefs.ExposeRule, relay string, stdout, stderr io.
 	case <-ctx.Done():
 		sup.StopAll()
 		return 0
-	}
-}
-
-func waitDaemonSockReady(dc *daemonClient, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for {
-		if dc.probe() {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("daemon control socket %s did not become ready", dc.sockPath)
-		}
-		time.Sleep(upReadyPoll)
 	}
 }
 
@@ -357,92 +338,66 @@ func runExposeRemove(args []string, stdout, stderr io.Writer) int {
 	}
 
 	dataDir := env.DataDir()
-	dc := newDaemonClient(daemonSockPath())
-	if dc.probe() {
-		resp, err := dc.exposeRemove(context.Background(), exposeRemoveReq{
-			Name: name,
-			All:  *all,
-		})
-		if err != nil {
-			fmt.Fprintln(stderr, "tunn.sh: expose rm:", err)
-			return exitErr
-		}
-		if resp.Removed == 0 {
-			if *all {
-				fmt.Fprintln(stderr, "tunn.sh: expose: no routes configured")
-			} else {
-				fmt.Fprintf(stderr, "tunn.sh: expose: route %q not found\n", name)
+	var removed int
+
+	res, err := stopDaemonSubsystem(context.Background(), daemonStopOpts{
+		StopOnline: func(ctx context.Context, dc *daemonClient) (subsystemSummary, error) {
+			resp, err := dc.exposeRemove(ctx, exposeRemoveReq{
+				Name: name,
+				All:  *all,
+			})
+			if err != nil {
+				return subsystemSummary{}, err
 			}
-		} else {
-			if *all {
-				fmt.Fprintf(stdout, "✔ removed %d expose route(s)\n", resp.Removed)
+			removed = resp.Removed
+			return resp.subsystemSummary, nil
+		},
+		StopOffline: func() (subsystemSummary, error) {
+			updated, err := prefs.Update(dataDir, func(p *prefs.Prefs) error {
+				if *all {
+					removed = len(p.Expose)
+					p.Expose = nil
+					return nil
+				}
+				var ok bool
+				p.Expose, ok = prefs.RemoveExposeRule(p.Expose, name)
+				if ok {
+					removed = 1
+				}
+				return nil
+			})
+			if err != nil {
+				return subsystemSummary{}, fmt.Errorf("prefs: %w", err)
+			}
+			return subsystemSummaryFromPrefs(updated), nil
+		},
+		AfterStop: func(bool) {
+			if removed == 0 {
+				if *all {
+					fmt.Fprintln(stderr, "tunn.sh: expose: no routes configured")
+				} else {
+					fmt.Fprintf(stderr, "tunn.sh: expose: route %q not found\n", name)
+				}
+			} else if *all {
+				fmt.Fprintf(stdout, "✔ removed %d expose route(s)\n", removed)
 			} else {
 				fmt.Fprintf(stdout, "✔ removed expose route %s\n", name)
 			}
-		}
-
-		if !resp.AnyActive {
-			dc.shutdownAndWait(context.Background())
-			actions, err := node.Disconnect(statusConfig())
-			if err != nil {
-				fmt.Fprintln(stderr, "tunn.sh: expose rm: stop daemon:", err)
-				return exitErr
-			}
-			for _, a := range actions {
-				fmt.Fprintln(stderr, "tunn.sh: "+a)
-			}
-			fmt.Fprintln(stderr, "tunn.sh: daemon stopped (no active subsystems)")
-		}
-		return 0
-	}
-
-	// Daemon is not running: update prefs.json directly.
-	var removed int
-	var remaining int
-	var nodeEnabled, deviceEnabled bool
-	_, err := prefs.Update(dataDir, func(p *prefs.Prefs) error {
-		nodeEnabled = p.Node.Enabled
-		deviceEnabled = p.Device.Enabled
-		if *all {
-			removed = len(p.Expose)
-			p.Expose = nil
-			remaining = 0
-			return nil
-		}
-		var ok bool
-		p.Expose, ok = prefs.RemoveExposeRule(p.Expose, name)
-		if ok {
-			removed = 1
-		}
-		remaining = len(p.Expose)
-		return nil
+		},
+		DisconnectErrPrefix: "stop daemon",
 	})
 	if err != nil {
-		fmt.Fprintln(stderr, "tunn.sh: expose rm: prefs:", err)
+		fmt.Fprintln(stderr, "tunn.sh: expose rm:", err)
 		return exitErr
 	}
-
-	if removed == 0 {
-		if *all {
-			fmt.Fprintln(stderr, "tunn.sh: expose: no routes configured")
-		} else {
-			fmt.Fprintf(stderr, "tunn.sh: expose: route %q not found\n", name)
-		}
-	} else if *all {
-		fmt.Fprintf(stdout, "✔ removed %d expose route(s)\n", removed)
-	} else {
-		fmt.Fprintf(stdout, "✔ removed expose route %s\n", name)
+	if res.KeptAlive {
+		return 0
 	}
-
-	if remaining == 0 && !nodeEnabled && !deviceEnabled {
-		actions, err := node.Disconnect(statusConfig())
-		if err != nil {
-			fmt.Fprintln(stderr, "tunn.sh: expose rm: stop daemon:", err)
-			return exitErr
-		}
-		for _, a := range actions {
-			fmt.Fprintln(stderr, "tunn.sh: "+a)
-		}
+	for _, a := range res.Actions {
+		fmt.Fprintln(stderr, "tunn.sh: "+a)
+	}
+	if res.DaemonLive {
+		fmt.Fprintln(stderr, "tunn.sh: daemon stopped (no active subsystems)")
 	}
 	return 0
 }
