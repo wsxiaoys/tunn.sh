@@ -434,8 +434,14 @@ func (r *runner) launchPeerRelayOpts(ctx context.Context, off link.RelayOffer, c
 	defer guard.doneAttempt()
 	launched := false
 	allowBlindSRFLX := off.Amp || (run != nil && run.allowBlindPeerRelaySRFLX)
+	var callerSrflx *link.Candidate
+	if run != nil {
+		callerSrflx = run.callerSrflx
+	} else {
+		callerSrflx = r.srflx
+	}
 	for _, c := range orderCandidates(offerCands) {
-		timeout, ok := peerRelayTargetTimeoutOpts(r.srflx, offerCands, c, allowBlindSRFLX, r.lanDialTimeout())
+		timeout, ok := peerRelayTargetTimeoutOpts(callerSrflx, offerCands, c, allowBlindSRFLX, r.lanDialTimeout())
 		if !ok {
 			r.dbg("peer-relay %s: skipping unreachable %s candidate %s", off.Name, c.Type, c.Host)
 			continue

@@ -492,9 +492,11 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 
 	// The punch exchange runs in its own goroutine so a cached-candidate win can
 	// pre-empt the relay round trip.
+	tok := r.token
+	callerCands := r.callerCandidates(srflx, srflx6)
 	ech := make(chan punchResult, 1)
 	go func() {
-		resp, err := pch.Exchange(link.PunchReq{Token: r.token, Candidates: r.callerCandidates(srflx, srflx6)})
+		resp, err := pch.Exchange(link.PunchReq{Token: tok, Candidates: callerCands})
 		ech <- punchResult{resp: resp, err: err}
 	}()
 
@@ -683,10 +685,10 @@ func (r *runner) startWarmDirect(ctx context.Context, cands []link.Candidate, pu
 	if !tc.hasTicket() {
 		return warmStart{}
 	}
+	var flags byte
 	if resume && !r.cfg.DisableResume {
-		r.resumeMode = true
+		flags = link.DirectFlagResume
 	}
-	flags := r.directFlags()
 	var (
 		wctx    context.Context
 		wcancel context.CancelFunc
@@ -864,8 +866,9 @@ func (r *runner) startColdEarlyRace(ctx context.Context, cached peer, punchCh <-
 	earlyCh := make(chan *winner, 1)
 	ectx, ecancel := context.WithCancel(ctx)
 	earlyFlags := r.directFlags()
+	tok := r.token
 	go func() {
-		earlyCh <- r.earlyDirectRaceFlags(ectx, cached.cands, cached.hostPub, r.token, earlyFlags, punchCh)
+		earlyCh <- r.earlyDirectRaceFlags(ectx, cached.cands, cached.hostPub, tok, earlyFlags, punchCh)
 	}()
 	return earlyCh, ecancel
 }
