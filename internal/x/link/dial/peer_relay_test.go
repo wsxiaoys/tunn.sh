@@ -343,8 +343,19 @@ func TestPeerRelayTargetTimeoutFastFail(t *testing.T) {
 	callerSrflx := &link.Candidate{Type: "srflx", Host: "203.0.113.1", Port: 1}
 	pubR := []link.Candidate{far, {Type: "host", Host: "198.51.100.7", Port: 9}}
 
-	if d, ok := peerRelayTargetTimeout(nil, coneR, link.Candidate{Type: "host", Host: "10.0.0.9", Port: 22}); !ok || d != lanDialTimeout {
+	privHost := link.Candidate{Type: "host", Host: "10.0.0.9", Port: 22}
+	pubHost := link.Candidate{Type: "host", Host: "198.51.100.7", Port: 9}
+	if d, ok := peerRelayTargetTimeout(nil, coneR, privHost); !ok || d != lanDialTimeout {
 		t.Fatalf("host target timeout = %v ok=%v; want %v, true", d, ok, lanDialTimeout)
+	}
+	if d, ok := peerRelayTargetTimeoutOpts(nil, coneR, privHost, false, (&runner{cfg: Config{LANDialTimeout: 5 * time.Second}}).lanDialTimeout()); !ok || d != 5*time.Second {
+		t.Fatalf("custom LAN host target timeout = %v ok=%v; want %v, true", d, ok, 5*time.Second)
+	}
+	if d, ok := peerRelayTargetTimeoutOpts(nil, coneR, privHost, false, 0); !ok || d != lanDialTimeout {
+		t.Fatalf("zero LAN host target timeout = %v ok=%v; want %v, true", d, ok, lanDialTimeout)
+	}
+	if d, ok := peerRelayTargetTimeoutOpts(nil, pubR, pubHost, false, 5*time.Second); !ok || d != candidateDialTimeout {
+		t.Fatalf("public host target timeout = %v ok=%v; want %v, true", d, ok, candidateDialTimeout)
 	}
 	if _, ok := peerRelayTargetTimeout(nil, coneR, far); ok {
 		t.Fatal("a blind srflx dial to a non-public cone-NAT R was attempted; want it skipped")

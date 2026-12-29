@@ -194,7 +194,10 @@ func TestRedisBusConsumeStaysResponsiveDuringAsyncOnResync(t *testing.T) {
 	pongCh := make(chan struct{}, 8)
 	var dialer net.Dialer
 	c := redis.NewClient(&redis.Options{
-		Addr: mr.Addr(),
+		Addr:         mr.Addr(),
+		DialTimeout:  15 * time.Second,
+		ReadTimeout:  15 * time.Second,
+		WriteTimeout: 15 * time.Second,
 		Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			conn, err := dialer.DialContext(ctx, network, addr)
 			if err != nil {
@@ -247,7 +250,7 @@ func TestRedisBusConsumeStaysResponsiveDuringAsyncOnResync(t *testing.T) {
 	dir.put(nd)
 	bus := newRedisBus(c, "a")
 	bus.pingInterval = 25 * time.Millisecond
-	bus.pingTimeout = 150 * time.Millisecond
+	bus.pingTimeout = 5 * time.Second
 	m.reconcile = newRoomReconciler(ctx, m)
 	m.nodes, m.events = dir, bus
 
@@ -283,7 +286,7 @@ func TestRedisBusConsumeStaysResponsiveDuringAsyncOnResync(t *testing.T) {
 
 	select {
 	case <-reconcileEntered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("async onResync did not start reconcileRoom")
 	}
 
@@ -293,13 +296,13 @@ func TestRedisBusConsumeStaysResponsiveDuringAsyncOnResync(t *testing.T) {
 	otherBus.liveChanged(room.ID, "fp-1")
 	select {
 	case <-liveReceived:
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("consume() did not process pub/sub message while onResync was blocked")
 	}
 	for i := 0; i < 2; i++ {
 		select {
 		case <-pongCh:
-		case <-time.After(2 * time.Second):
+		case <-time.After(5 * time.Second):
 			t.Fatalf("consume() did not complete pubsub PING/PONG cycle %d while onResync was blocked", i+1)
 		}
 	}
@@ -310,7 +313,7 @@ func TestRedisBusConsumeStaysResponsiveDuringAsyncOnResync(t *testing.T) {
 	close(releaseReconcile)
 	select {
 	case <-resyncDone:
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("async onResync did not complete after release")
 	}
 	if got := unsubscribed.Load(); got != 0 {

@@ -435,7 +435,7 @@ func (r *runner) launchPeerRelayOpts(ctx context.Context, off link.RelayOffer, c
 	launched := false
 	allowBlindSRFLX := off.Amp || (run != nil && run.allowBlindPeerRelaySRFLX)
 	for _, c := range orderCandidates(offerCands) {
-		timeout, ok := peerRelayTargetTimeoutOpts(r.srflx, offerCands, c, allowBlindSRFLX)
+		timeout, ok := peerRelayTargetTimeoutOpts(r.srflx, offerCands, c, allowBlindSRFLX, r.lanDialTimeout())
 		if !ok {
 			r.dbg("peer-relay %s: skipping unreachable %s candidate %s", off.Name, c.Type, c.Host)
 			continue
@@ -722,16 +722,19 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, isAm
 // its srflx IPs) — an unreachable cone-NAT relay then fails fast instead of
 // stalling ~4.4s. Everything else keeps the standard candidate timeout.
 func peerRelayTargetTimeout(callerSrflx *link.Candidate, offerCands []link.Candidate, c link.Candidate) (time.Duration, bool) {
-	return peerRelayTargetTimeoutOpts(callerSrflx, offerCands, c, false)
+	return peerRelayTargetTimeoutOpts(callerSrflx, offerCands, c, false, lanDialTimeout)
 }
 
-func peerRelayTargetTimeoutOpts(callerSrflx *link.Candidate, offerCands []link.Candidate, c link.Candidate, allowBlindSRFLX bool) (time.Duration, bool) {
+func peerRelayTargetTimeoutOpts(callerSrflx *link.Candidate, offerCands []link.Candidate, c link.Candidate, allowBlindSRFLX bool, lanTimeout time.Duration) (time.Duration, bool) {
 	switch c.Type {
 	case "host":
 		if isPublicCandidate(c) {
 			return candidateDialTimeout, true
 		}
-		return lanDialTimeout, true
+		if lanTimeout <= 0 {
+			lanTimeout = lanDialTimeout
+		}
+		return lanTimeout, true
 	case "srflx":
 		if allowBlindSRFLX || isIPv6Candidate(c) {
 			return candidateDialTimeout, true
