@@ -617,11 +617,53 @@ func TestShouldFallbackToClassicTLSClassification(t *testing.T) {
 		{"hostname mismatch", bg, x509.HostnameError{Host: "a.test"}, probeStateWaiting, false},
 		{"tls alert", bg, tls.AlertError(40), probeStateWaiting, false},
 		{"record header error", bg, tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}, probeStateWaiting, false},
+		{"probe timeout with unknown authority", bg, &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}, probeStateTimedOut, false},
+		{"probe timeout with hostname mismatch", bg, x509.HostnameError{Host: "a.test"}, probeStateTimedOut, false},
+		{"probe timeout with tls alert", bg, tls.AlertError(40), probeStateTimedOut, false},
+		{"probe timeout with record header error", bg, tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}, probeStateTimedOut, false},
 		{"canceled ctx with eof", canceled, io.EOF, probeStateWaiting, false},
 	}
 	for _, tc := range cases {
 		if got := shouldFallbackToClassicTLS(tc.ctx, tc.err, tc.probeState); got != tc.want {
 			t.Errorf("%s: shouldFallbackToClassicTLS = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestDialTLSTightDeadlineCapsProbeBudget(t *testing.T) {
+	clearProxyEnv(t)
+	// Keep the default tlsMLKEMProbeTimeout (4s) unchanged and verify that a
+	// tighter caller deadline caps the initial probe to remaining/2 so the
+	// classic fallback completes well before the caller deadline expires.
+	key := testSigner(t)
+	backend, hostKey, roots, states := startRelayTLSObserving(t, key, "budget.test")
+	mbAddr, attempts := startMiddleboxProxy(t, backend, middleboxStall, 1400)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	conn, err := DialTLS(ctx, mbAddr, key, &tls.Config{
+		ServerName: "budget.test",
+		RootCAs:    roots,
+		MinVersion: tls.VersionTLS12,
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("DialTLS with tight deadline against stalling middlebox: %v (elapsed %v)", err, elapsed)
+	}
+	defer conn.Close()
+	assertSSHExec(t, conn, mbAddr, key, hostKey)
+
+	if elapsed >= 2*time.Second {
+		t.Fatalf("tight-deadline fallback took %v, want < 2s (probe budget should be capped at remaining/2)", elapsed)
+	}
+	sizes := attempts()
+	if len(sizes) != 2 || sizes[0] <= 1400 || sizes[1] >= 1200 {
+		t.Fatalf("middlebox ClientHello sizes = %v, want [>1400, <1200]", sizes)
+	}
+	st := states()
+	if len(st) != 1 || st[0].CurveID != tls.X25519 {
+		t.Fatalf("backend states = %+v, want 1 handshake with X25519", st)
 	}
 }

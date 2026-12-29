@@ -10,7 +10,6 @@ import (
 	"net"
 	"slices"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -82,12 +81,6 @@ func shouldFallbackToClassicTLS(ctx context.Context, err error, probeState uint3
 	if err == nil || ctx.Err() != nil {
 		return false
 	}
-	if probeState == probeStateTimedOut {
-		return true
-	}
-	if probeState == probeStateServer {
-		return false
-	}
 	var certErr *tls.CertificateVerificationError
 	if errors.As(err, &certErr) {
 		return false
@@ -116,11 +109,15 @@ func shouldFallbackToClassicTLS(ctx context.Context, err error, probeState uint3
 		errors.As(err, &sysRootsErr) {
 		return false
 	}
+	if probeState == probeStateTimedOut {
+		return true
+	}
+	if probeState == probeStateServer {
+		return false
+	}
 	if errors.Is(err, io.EOF) ||
 		errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, syscall.EPIPE) ||
-		errors.Is(err, syscall.ECONNABORTED) {
+		isTransportResetErr(err) {
 		return true
 	}
 	var netErr net.Error
