@@ -393,15 +393,19 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 	onClose := func() {
 		revoked.Store(true)
 		tr.CloseIdleConnections()
+		var shouldClose bool
 		st.mu.Lock()
 		if cur, exists := st.forwards[fwdKey]; exists && cur.transport == tr {
 			delete(st.forwards, fwdKey)
 			st.removeOrderLocked(fwdKey)
+			shouldClose = len(st.forwards) == 0 && len(st.pendingLabels) == 0
 		}
 		st.mu.Unlock()
-		// Close the SSH connection off the notifying goroutine so revocation
-		// or lease eviction never stalls on a slow peer.
-		go func() { _ = sshConn.Close() }()
+		if shouldClose {
+			// Close the SSH connection off the notifying goroutine so revocation
+			// or lease eviction never stalls on a slow peer.
+			go func() { _ = sshConn.Close() }()
+		}
 	}
 
 	if fn := s.getExposeBeforeRegisterHook(); fn != nil {
@@ -433,9 +437,13 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 	delete(st.pendingLabels, targetLabel)
 	pendingLabelCleared = true
 	if st.closed || revoked.Load() {
+		shouldClose := !st.closed && revoked.Load() && len(st.forwards) == 0 && len(st.pendingLabels) == 0
 		st.mu.Unlock()
 		s.Expose.UnregisterRoute(rt)
 		tr.CloseIdleConnections()
+		if shouldClose {
+			go func() { _ = sshConn.Close() }()
+		}
 		return false, nil
 	}
 	// If the session activated concurrently while Register was acquiring a
