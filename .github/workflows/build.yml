@@ -90,14 +90,39 @@ jobs:
           changed_dirs=$(printf '%s\n' "$files" | awk -F/ 'NF>1 { sub(/\/[^\/]+$/, ""); print } NF==1 { print "." }' | sort -u)
 
           # Returns 0 if any changed file lives in a local module package linked by <pkg>
-          # (or if go.mod/go.sum changed), derived directly from `go list -deps`.
+          # across any requested target GOOS[/GOARCH] pair (or if go.mod/go.sum changed),
+          # derived directly from `go list -deps`.
           go_deps_changed() {
             local pkg="$1"
+            shift
             if grep -qE '^(go\.mod|go\.sum)$' <<< "$files"; then
               return 0
             fi
-            local dep_dirs
-            dep_dirs=$(CGO_ENABLED=1 go list -f '{{if and .Module .Module.Main}}{{.Dir}}{{end}}' -deps "$pkg" | sed "s|^$root_dir/||; s|^$root_dir$|.|" | sort -u)
+            local target goos goarch raw_dirs dep_dirs=""
+            for target in "$@"; do
+              goos="${target%%/*}"
+              goarch=""
+              if [[ "$target" == */* ]]; then
+                goarch="${target#*/}"
+              fi
+              if [ -n "$goarch" ]; then
+                if ! raw_dirs=$(CGO_ENABLED=1 GOOS="$goos" GOARCH="$goarch" go list -f '{{if and .Module .Module.Main}}{{.Dir}}{{end}}' -deps "$pkg"); then
+                  echo "warning: go list -deps failed for $pkg ($target); failing open" >&2
+                  return 0
+                fi
+              else
+                if ! raw_dirs=$(CGO_ENABLED=1 GOOS="$goos" go list -f '{{if and .Module .Module.Main}}{{.Dir}}{{end}}' -deps "$pkg"); then
+                  echo "warning: go list -deps failed for $pkg ($target); failing open" >&2
+                  return 0
+                fi
+              fi
+              if [ -z "$raw_dirs" ]; then
+                echo "warning: empty go list -deps for $pkg ($target); failing open" >&2
+                return 0
+              fi
+              dep_dirs+="${raw_dirs}"$'\n'
+            done
+            dep_dirs=$(printf '%s' "$dep_dirs" | sed '/^$/d' | sed "s|^$root_dir/||; s|^$root_dir$|.|" | sort -u)
             if [ -z "$dep_dirs" ]; then
               echo "warning: empty go list -deps for $pkg; failing open" >&2
               return 0
@@ -120,11 +145,11 @@ jobs:
           web_ui_changed=false
 
           libtunn_deps_changed=false
-          if go_deps_changed ./cmd/libtunn; then
+          if go_deps_changed ./cmd/libtunn linux darwin ios/arm64 android/arm64; then
             libtunn_deps_changed=true
           fi
           tunn_deps_changed=false
-          if go_deps_changed ./cmd/tunn; then
+          if go_deps_changed ./cmd/tunn linux windows; then
             tunn_deps_changed=true
           fi
 
@@ -146,7 +171,7 @@ jobs:
           if [ "$libtunn_deps_changed" = "true" ] || grep -qE '^(Makefile$|flutter/(macos/|shared/|pigeons/|pubspec\.(yaml|lock)$|\.fvmrc$|tool/build_tunn_dial\.sh$)|scripts/list-ffi-exports\.sh$|testdata/(envelopes|contracts)/|\.github/workflows/build\.yml$)' <<< "$files"; then
             macos_test_changed=true
           fi
-          if grep -qE '^(scripts/release-ios\.sh|scripts/list-ffi-exports\.sh|flutter/tool/test_release_ios\.sh|flutter/pubspec\.yaml|flutter/ios/ExportOptions\.plist|flutter/ios/Runner\.xcodeproj/project\.pbxproj|flutter/ios/Flutter/.*\.xcconfig(\.example)?|flutter/ios/Runner/tunn-exports\.txt|cmd/libtunn/export\.go|\.github/workflows/(build|ios)\.yml)$' <<< "$files"; then
+          if grep -qE '^(scripts/release-ios\.sh|scripts/list-ffi-exports\.sh|flutter/tool/test_release_ios\.sh|flutter/pubspec\.yaml|flutter/ios/ExportOptions\.plist|flutter/ios/Runner/Info\.plist|flutter/ios/Runner\.xcodeproj/project\.pbxproj|flutter/ios/Flutter/.*\.xcconfig(\.example)?|flutter/ios/Runner/tunn-exports\.txt|cmd/libtunn/(export|gen_exports)\.go|\.github/workflows/(build|ios)\.yml)$' <<< "$files"; then
             release_ios_changed=true
           fi
           if grep -qE '^(scripts/play-upload\.sh|scripts/test_play_upload\.sh|\.github/workflows/(build|android)\.yml)$' <<< "$files"; then
@@ -370,7 +395,39 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: live PowerShell 5.1 + 7 & Win32-OpenSSH test
         shell: pwsh
-        run: go test -v -count=1 ./internal/server -run 'TestWindowsPS1|TestConnectPS1|TestParseClientName|TestDialSnippetPS1|TestCmdInstallPS1|TestSkills'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $patterns = @(
+            '^TestWindowsPS1'
+            '^TestConnectPS1'
+            '^TestInstallSnippetPS1AndUpgradeStructure$'
+            '^TestCmdInstall$'
+            '^TestLoadClientSetAndSHA256SUMS$'
+            '^TestHTTPInstallEndpointsAndE2E$'
+            '^TestHTTPInstallFallbackSanitizeAndDownloadBaseURL$'
+            '^TestKeylessConnectAndInstallScripts$'
+            '^TestWinArgQuote$'
+            '^TestSkills'
+          )
+          $allTests = @(go test -list . ./internal/server | Where-Object { $_ -match '^Test' })
+          if ($LASTEXITCODE -ne 0 -or $allTests.Count -eq 0) {
+            throw "failed to list ./internal/server tests"
+          }
+          $missing = @()
+          foreach ($p in $patterns) {
+            $matched = @($allTests | Where-Object { $_ -match $p })
+            if ($matched.Count -eq 0) {
+              $missing += $p
+            }
+          }
+          if ($missing.Count -gt 0) {
+            throw "Windows ./internal/server -run filter matched 0 tests for pattern(s): $($missing -join ', ')"
+          }
+          $filter = ($patterns -join '|')
+          $matchedTests = @($allTests | Where-Object { $_ -match $filter })
+          Write-Host "Running $($matchedTests.Count) Windows ./internal/server tests: $($matchedTests -join ' ')"
+          go test -v -count=1 ./internal/server -run $filter
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: provision restricted non-admin user & firewall for Windows node E2E
         shell: pwsh
         run: |
@@ -576,6 +633,10 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
       - name: release-ios script tests
         run: sh flutter/tool/test_release_ios.sh
 
