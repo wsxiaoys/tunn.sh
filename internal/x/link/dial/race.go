@@ -789,14 +789,6 @@ func (r *runner) parkRoute(w *winner) {
 	r.pathCtrl.parkRoute(w)
 }
 
-// reportOrPark publishes a settled route immediately when the link is up, or
-// parks it (deferring Config.OnRoute) while the link is down.
-func (r *runner) reportOrPark(w *winner) {
-	if p := r.pathCtrl.reportOrPark(w); p != nil {
-		r.emitRoute(p)
-	}
-}
-
 // flushParkedRoute publishes any route parked by a resume redial or hedge
 // fallback. A no-op when nothing is parked.
 func (r *runner) flushParkedRoute() {
