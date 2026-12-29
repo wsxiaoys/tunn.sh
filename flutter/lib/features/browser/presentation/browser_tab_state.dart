@@ -230,7 +230,7 @@ class BrowserTabState extends BrowserTabScope {
 
   @override
   bool registerDefaultRewriteOrigin(String url) {
-    if (!isRewriteHostSupportedUrl(url)) {
+    if (_disposed || !isRewriteHostSupportedUrl(url)) {
       return false;
     }
     final key = rewriteHostOriginKey(url)!;
@@ -238,7 +238,7 @@ class BrowserTabState extends BrowserTabScope {
     if (override != null) {
       return override;
     }
-    if (_defaultRewriteOrigins.add(key) && !_disposed) {
+    if (_defaultRewriteOrigins.add(key)) {
       notifyListeners();
       _notifyAllFloatingScopes();
     }
@@ -247,17 +247,15 @@ class BrowserTabState extends BrowserTabScope {
 
   @override
   bool? setRewriteHostForUrl(String url, bool enabled) {
-    if (!isRewriteHostSupportedUrl(url)) {
+    if (_disposed || !isRewriteHostSupportedUrl(url)) {
       return null;
     }
     final key = rewriteHostOriginKey(url)!;
     _defaultRewriteOrigins.remove(key);
     _rewriteHostOverrides.remove(key);
     _rewriteHostOverrides[key] = enabled;
-    if (!_disposed) {
-      notifyListeners();
-      _notifyAllFloatingScopes();
-    }
+    notifyListeners();
+    _notifyAllFloatingScopes();
     return enabled;
   }
 
@@ -287,19 +285,24 @@ class BrowserTabState extends BrowserTabScope {
     }
   }
 
-  /// Re-points every live Room/Inbox and floating tab at [endpoint]. A tab
-  /// whose view cannot re-point keeps its old configuration (the address is
-  /// applied when the tab is recreated).
-  Future<void> updateProxyOnTabs(TunnSocksEndpoint endpoint) async {
+  Future<void> _forEachLiveTab(
+    Future<void> Function(BrowserTab tab) action,
+  ) async {
+    if (_disposed) {
+      return;
+    }
     final tabs = List<BrowserTab>.of(_tabs);
     for (final tab in tabs) {
       if (_disposed) break;
       if (!_tabs.contains(tab)) continue;
       try {
-        await tab.updateProxy(endpoint);
+        await action(tab);
       } catch (_) {
-        // The tab keeps dialing the old address; nothing else to do.
+        // Best-effort update; skip tabs that fail or are torn down mid-flight.
       }
+    }
+    if (_disposed) {
+      return;
     }
     final floatingTabs = <BrowserTab>[
       for (final list in _floatingTabsByNode.values) ...list,
@@ -308,39 +311,23 @@ class BrowserTabState extends BrowserTabScope {
       if (_disposed) break;
       if (floatingTabById(tab.id) != tab) continue;
       try {
-        await tab.updateProxy(endpoint);
+        await action(tab);
       } catch (_) {
-        // The tab keeps dialing the old address; nothing else to do.
+        // Best-effort update; skip tabs that fail or are torn down mid-flight.
       }
     }
   }
 
+  /// Re-points every live Room/Inbox and floating tab at [endpoint]. A tab
+  /// whose view cannot re-point keeps its old configuration (the address is
+  /// applied when the tab is recreated).
+  Future<void> updateProxyOnTabs(TunnSocksEndpoint endpoint) =>
+      _forEachLiveTab((tab) => tab.updateProxy(endpoint));
+
   /// Clears the SOCKS5 proxy on every live Room/Inbox and floating tab so
   /// built-in browser traffic bypasses SOCKS when System VPN is active.
-  Future<void> clearProxyOnTabs() async {
-    final tabs = List<BrowserTab>.of(_tabs);
-    for (final tab in tabs) {
-      if (_disposed) break;
-      if (!_tabs.contains(tab)) continue;
-      try {
-        await tab.clearProxy();
-      } catch (_) {
-        // Best-effort clear.
-      }
-    }
-    final floatingTabs = <BrowserTab>[
-      for (final list in _floatingTabsByNode.values) ...list,
-    ];
-    for (final tab in floatingTabs) {
-      if (_disposed) break;
-      if (floatingTabById(tab.id) != tab) continue;
-      try {
-        await tab.clearProxy();
-      } catch (_) {
-        // Best-effort clear.
-      }
-    }
-  }
+  Future<void> clearProxyOnTabs() =>
+      _forEachLiveTab((tab) => tab.clearProxy());
 
   /// Opens a new isolated TUI floating tab for [nodeId]. Never appears in
   /// [tabs], [tabCount], or persisted [BrowserTabSession] storage.
@@ -398,6 +385,9 @@ class BrowserTabState extends BrowserTabScope {
   /// Moves [nodeId]'s active floating tab [delta] positions, clamped to
   /// [nodeId]'s isolated tab list.
   bool switchAdjacentFloatingTab(String nodeId, int delta) {
+    if (_disposed) {
+      return false;
+    }
     final list = _floatingTabsByNode[nodeId];
     if (list == null || list.length < 2) {
       return false;
@@ -415,6 +405,9 @@ class BrowserTabState extends BrowserTabScope {
   /// Closes and disposes the isolated floating tab with [id] and releases its
   /// pooled native view. An unknown id is a no-op.
   Future<void> closeFloatingTab(String id) async {
+    if (_disposed) {
+      return;
+    }
     String? ownerNodeId;
     int index = -1;
     for (final entry in _floatingTabsByNode.entries) {
@@ -544,6 +537,9 @@ class BrowserTabState extends BrowserTabScope {
   /// Clears bookmark-slot ownership on any live tab bound to [bookmarkUrl],
   /// demoting it back to an unbound temporary tab without closing its WebView.
   bool unbindBookmarkSlot(String bookmarkUrl) {
+    if (_disposed) {
+      return false;
+    }
     final slotKey = normalizeBrowserSlotUrl(bookmarkUrl);
     if (slotKey.isEmpty) {
       return false;
@@ -564,6 +560,9 @@ class BrowserTabState extends BrowserTabScope {
   /// Rebinds any live tab owned by [oldUrl]'s slot to [newUrl]'s normalized
   /// slot key.
   bool rebindBookmarkSlot(String oldUrl, String newUrl) {
+    if (_disposed) {
+      return false;
+    }
     final oldKey = normalizeBrowserSlotUrl(oldUrl);
     final newKey = normalizeBrowserSlotUrl(newUrl);
     if (oldKey.isEmpty || newKey.isEmpty || oldKey == newKey) {
@@ -585,11 +584,17 @@ class BrowserTabState extends BrowserTabScope {
   /// Closes every unbound temporary Room/Web tab (`bookmarkUrl == null`),
   /// leaving active bookmark slots and isolated TUI floating tabs untouched.
   Future<void> closeTemporaryTabs() async {
+    if (_disposed) {
+      return;
+    }
     final toClose = <String>[
       for (final tab in _tabs)
         if (tab.bookmarkUrl == null) tab.id,
     ];
     for (final id in toClose) {
+      if (_disposed) {
+        return;
+      }
       await closeTab(id);
     }
   }
@@ -660,7 +665,7 @@ class BrowserTabState extends BrowserTabScope {
 
   @override
   bool switchAdjacentTab(int delta) {
-    if (_tabs.length < 2) {
+    if (_disposed || _tabs.length < 2) {
       return false;
     }
     final target = _activeIndex + delta;
@@ -676,6 +681,9 @@ class BrowserTabState extends BrowserTabScope {
 
   @override
   Future<void> closeTab(String id) async {
+    if (_disposed) {
+      return;
+    }
     final index = _tabs.indexWhere((tab) => tab.id == id);
     if (index == -1) {
       return;
@@ -703,6 +711,9 @@ class BrowserTabState extends BrowserTabScope {
   /// isolated TUI floating tabs and their parked WebViews remain untouched.
   @override
   Future<void> closeAllTabs({bool includeFloating = false}) async {
+    if (_disposed) {
+      return;
+    }
     final tabs = List<BrowserTab>.of(_tabs);
     _tabs.clear();
     _activeIndex = 0;
@@ -747,14 +758,14 @@ class BrowserTabState extends BrowserTabScope {
   }
 
   void _openInNewTab(String url) {
-    if (url.trim().isEmpty) {
+    if (_disposed || url.trim().isEmpty) {
       return;
     }
     newTab(url: url);
   }
 
   void _openInNewFloatingTab(String nodeId, String url) {
-    if (url.trim().isEmpty) {
+    if (_disposed || url.trim().isEmpty) {
       return;
     }
     openFloatingTab(nodeId: nodeId, url: url);
@@ -874,6 +885,9 @@ class BrowserTabState extends BrowserTabScope {
   /// tick with an unchanged URL yields the same session, so it does not rewrite
   /// the store.
   void persistTabsIfChanged() {
+    if (_disposed) {
+      return;
+    }
     final storage = _storage;
     if (storage == null) {
       return;
@@ -889,6 +903,9 @@ class BrowserTabState extends BrowserTabScope {
 
   @override
   void dispose() {
+    if (_disposed) {
+      return;
+    }
     _disposed = true;
     for (final tab in _tabs) {
       tab.removeListener(_onTabChanged);

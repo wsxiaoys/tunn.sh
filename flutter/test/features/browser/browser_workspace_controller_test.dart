@@ -1815,4 +1815,200 @@ void main() {
       },
     );
   });
+
+  group('post-dispose persistence and mutation guards', () {
+    for (final entryPoint in <String>[
+      'openUrl',
+      'openBookmark',
+      'openSmartUrl',
+      'resetBookmarkSlot',
+    ]) {
+      test(
+        'disposing workspace while $entryPoint awaits slow driver.loadUrl does not wipe saved tab session',
+        () async {
+          final store = CountingKvStore();
+          final storage = BrowserStorageRepository(store);
+          final drivers = <_GatedBrowserWebViewDriver>[];
+          Completer<void>? nextLoadGate;
+
+          workspace = BrowserWorkspaceController(
+            startProxy: () async => testSocksEndpoint,
+            storage: storage,
+            createDriver: () {
+              final driver = _GatedBrowserWebViewDriver();
+              if (nextLoadGate != null) {
+                driver.loadGate = nextLoadGate!.future;
+                nextLoadGate = null;
+              }
+              drivers.add(driver);
+              return driver;
+            },
+          );
+          addTearDown(() {
+            for (final driver in drivers) {
+              driver.dispose();
+            }
+          });
+
+          const savedUrl = 'http://saved.tunn:8080';
+          final bookmark = BrowserBookmark(
+            url: 'http://bookmarked.tunn:3000',
+            title: 'Bookmarked',
+            createdAt: DateTime.utc(2026, 12, 29),
+          );
+
+          await workspace.openUrl(savedUrl);
+          if (entryPoint == 'resetBookmarkSlot') {
+            await workspace.openBookmark(bookmark, inNewTab: true);
+          }
+          await pumpEventQueue();
+          expect(await storage.loadTabSession(), isNot(BrowserTabSession.empty));
+
+          final gate = Completer<void>();
+          if (entryPoint == 'resetBookmarkSlot') {
+            drivers.last.loadGate = gate.future;
+          } else {
+            nextLoadGate = gate;
+          }
+
+          final Future<void> pending;
+          switch (entryPoint) {
+            case 'openUrl':
+              pending = workspace.openUrl(
+                'http://slow-open.tunn:3000',
+                inNewTab: true,
+              );
+            case 'openBookmark':
+              pending = workspace.openBookmark(bookmark, inNewTab: true);
+            case 'openSmartUrl':
+              pending = workspace.openSmartUrl('http://slow-smart.tunn:4000');
+            case 'resetBookmarkSlot':
+              pending = workspace.resetBookmarkSlot(bookmark);
+            default:
+              throw StateError('Unexpected entry point: $entryPoint');
+          }
+          await pumpEventQueue();
+
+          final sessionBeforeDispose = await storage.loadTabSession();
+          final writesBeforeDispose = store.writesFor(
+            BrowserStorageRepository.tabsKey,
+          );
+          expect(sessionBeforeDispose.urls, isNotEmpty);
+
+          workspace.dispose();
+          gate.complete();
+          await pending;
+          await pumpEventQueue();
+
+          expect(
+            store.writesFor(BrowserStorageRepository.tabsKey),
+            writesBeforeDispose,
+          );
+          final sessionAfterDispose = await storage.loadTabSession();
+          expect(sessionAfterDispose, sessionBeforeDispose);
+          expect(sessionAfterDispose, isNot(BrowserTabSession.empty));
+        },
+      );
+    }
+
+    test(
+      'closeAllTabs and BrowserLibraryState mutations after dispose perform zero storage writes and do not throw',
+      () async {
+        final store = CountingKvStore();
+        final storage = BrowserStorageRepository(store);
+        final controller = build(storage: storage);
+
+        await controller.openUrl('http://a.tunn:3000');
+        await controller.toggleBookmark(
+          url: 'http://bm.tunn:8080',
+          title: 'Pinned',
+        );
+        controller.libraryState.remember('http://recent.tunn:4000');
+        await pumpEventQueue();
+
+        final tabsWrites = store.writesFor(BrowserStorageRepository.tabsKey);
+        final bookmarksWrites = store.writesFor(
+          BrowserStorageRepository.bookmarksKey,
+        );
+        final recentsWrites = store.writesFor(
+          BrowserStorageRepository.recentsKey,
+        );
+        final rewriteWrites = store.writesFor(
+          BrowserStorageRepository.rewriteHostsKey,
+        );
+        final savedTabs = await storage.loadTabSession();
+        final savedBookmarks = await storage.loadBookmarks();
+        final savedRecents = await storage.loadRecents();
+
+        controller.dispose();
+
+        await controller.closeAllTabs();
+        await controller.closeAllTabs(includeFloating: true);
+        await controller.closeTemporaryTabs();
+        await controller.openUrl('http://after.tunn:3000');
+        await controller.toggleBookmark(
+          url: 'http://after-bm.tunn:3000',
+          title: 'After',
+        );
+        await controller.removeBookmark('http://bm.tunn:8080');
+        await controller.updateBookmark(
+          'http://bm.tunn:8080',
+          title: 'Edited',
+          newUrl: 'http://edited.tunn:8080',
+          standalone: true,
+        );
+        expect(
+          controller.setRewriteHostForUrl('http://a.tunn:3000', false),
+          isNull,
+        );
+        expect(controller.toggleRewriteHostForActivePage(), isNull);
+
+        await controller.libraryState.toggleBookmark(
+          url: 'http://direct-bm.tunn:3000',
+          title: 'Direct',
+        );
+        await controller.libraryState.removeBookmark('http://bm.tunn:8080');
+        await controller.libraryState.updateBookmark(
+          'http://bm.tunn:8080',
+          title: 'Direct Edit',
+          newUrl: 'http://direct-edit.tunn:8080',
+          standalone: true,
+        );
+        controller.libraryState.remember('http://direct-recent.tunn:3000');
+        await controller.libraryState.removeRecent('http://recent.tunn:4000');
+        await controller.libraryState.clearRecents();
+        await pumpEventQueue();
+
+        expect(store.writesFor(BrowserStorageRepository.tabsKey), tabsWrites);
+        expect(
+          store.writesFor(BrowserStorageRepository.bookmarksKey),
+          bookmarksWrites,
+        );
+        expect(
+          store.writesFor(BrowserStorageRepository.recentsKey),
+          recentsWrites,
+        );
+        expect(
+          store.writesFor(BrowserStorageRepository.rewriteHostsKey),
+          rewriteWrites,
+        );
+        expect(await storage.loadTabSession(), savedTabs);
+        expect(await storage.loadBookmarks(), savedBookmarks);
+        expect(await storage.loadRecents(), savedRecents);
+      },
+    );
+  });
+}
+
+class _GatedBrowserWebViewDriver extends FakeBrowserWebViewDriver {
+  Future<void>? loadGate;
+
+  @override
+  Future<void> loadUrl(String url) async {
+    final gate = loadGate;
+    if (gate != null) {
+      await gate;
+    }
+    await super.loadUrl(url);
+  }
 }
