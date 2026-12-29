@@ -307,6 +307,26 @@ class _BrowserPageState extends State<BrowserPage>
     });
   }
 
+  /// Detaches native channels and parks visible pooled views for mounted tabs
+  /// on [workspace], then clears local tab-mount tracking.
+  void _detachAndParkMountedTabs(BrowserWorkspaceController workspace) {
+    if (!workspace.isDisposed) {
+      for (final id in _mountedTabIds) {
+        workspace.tabById(id)?.nativeController?.detachChannel();
+      }
+      final pool = workspace.tabState.browserViews;
+      if (pool != null) {
+        for (final id in _visiblePoolTabIds) {
+          if (workspace.tabById(id) != null) {
+            unawaited(pool.markHidden(id));
+          }
+        }
+      }
+    }
+    _mountedTabIds.clear();
+    _visiblePoolTabIds.clear();
+  }
+
   @override
   void didUpdateWidget(covariant BrowserPage oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -315,21 +335,9 @@ class _BrowserPageState extends State<BrowserPage>
       oldWidget.workspace.tabState.removeListener(_onTabsChanged);
       widget.workspace.proxyState.addListener(_onProxyChanged);
       widget.workspace.tabState.addListener(_onTabsChanged);
-      if (!oldWidget.workspace.isDisposed) {
-        for (final id in _mountedTabIds) {
-          oldWidget.workspace.tabById(id)?.nativeController?.detachChannel();
-        }
-        final oldPool = oldWidget.workspace.tabState.browserViews;
-        if (oldPool != null) {
-          for (final id in _visiblePoolTabIds) {
-            if (oldWidget.workspace.tabById(id) != null) {
-              unawaited(oldPool.markHidden(id));
-            }
-          }
-        }
-      }
+      _detachAndParkMountedTabs(oldWidget.workspace);
       _disableElementPicker(notify: false);
-      _commentsController.dismissTransientUi();
+      _commentsController.dismissTransientUi(notify: false);
       _commentsController.clearScopes();
       _commentTab = widget.workspace.activeTab;
       _commentTabUrl = _commentTab?.url ?? '';
@@ -337,8 +345,6 @@ class _BrowserPageState extends State<BrowserPage>
         _hydrateCommentsForTab(_commentTab!);
       }
       _hadTabs = widget.workspace.hasTabs;
-      _mountedTabIds.clear();
-      _visiblePoolTabIds.clear();
       _chromeTab = null;
       if (!_addressEditing) {
         final display = formatBrowserDisplayUrl(widget.workspace.url);
@@ -357,8 +363,9 @@ class _BrowserPageState extends State<BrowserPage>
           unawaited(tab.clearFindInPage().catchError((Object _) {}));
         }
       }
-    }
-    if (oldWidget.workspace != widget.workspace) {
+      if (oldWidget.disposeWorkspace && !oldWidget.workspace.isDisposed) {
+        oldWidget.workspace.dispose();
+      }
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         _syncChrome();
@@ -369,21 +376,7 @@ class _BrowserPageState extends State<BrowserPage>
   @override
   void dispose() {
     _disableElementPicker(notify: false);
-    if (!widget.workspace.isDisposed) {
-      for (final id in _mountedTabIds) {
-        widget.workspace.tabById(id)?.nativeController?.detachChannel();
-      }
-      final pool = widget.workspace.tabState.browserViews;
-      if (pool != null) {
-        for (final id in _visiblePoolTabIds) {
-          if (widget.workspace.tabById(id) != null) {
-            unawaited(pool.markHidden(id));
-          }
-        }
-      }
-    }
-    _mountedTabIds.clear();
-    _visiblePoolTabIds.clear();
+    _detachAndParkMountedTabs(widget.workspace);
     _findGeneration += 1;
     final findTab = _findTab;
     _findTab = null;
@@ -402,7 +395,7 @@ class _BrowserPageState extends State<BrowserPage>
     _commentsController.dispose();
     _chromeController.dispose();
     super.dispose();
-    if (widget.disposeWorkspace) {
+    if (widget.disposeWorkspace && !widget.workspace.isDisposed) {
       widget.workspace.dispose();
     }
   }
