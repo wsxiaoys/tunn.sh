@@ -1747,10 +1747,20 @@ func TestSignalProxyRetiresOnErrCodeDenied(t *testing.T) {
 		if err != nil {
 			t.Fatalf("listen legacy sock: %v", err)
 		}
-		// Backdate socket mtime so signalClient.retire(relay, before) treats it
-		// as pre-existing even on coarse filesystem clocks.
+		// Ensure socket mtime strictly predates the request's `before := time.Now()`.
+		// os.Chtimes succeeds immediately on Unix, but fails on Windows AF_UNIX
+		// reparse points; always verify via os.Stat and wait past fi.ModTime() if
+		// needed (matching TestSignalClientRetireNonStaleReturnsPromptly).
 		past := time.Now().Add(-time.Minute)
 		_ = os.Chtimes(sock, past, past)
+		fi, err := os.Stat(sock)
+		if err != nil {
+			t.Fatalf("stat legacy sock: %v", err)
+		}
+		target := fi.ModTime().Add(time.Millisecond)
+		for !time.Now().After(target) {
+			time.Sleep(time.Millisecond)
+		}
 		retired := make(chan struct{})
 		var retireOnce sync.Once
 		t.Cleanup(func() { _ = ln.Close() })
