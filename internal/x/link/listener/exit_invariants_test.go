@@ -4,8 +4,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
-	"crypto/x509"
-	"errors"
 	"io"
 	"net"
 	"sync/atomic"
@@ -49,46 +47,9 @@ func (h *recordingExitHandler) ServeExit(_ context.Context, _ *quic.Conn, stream
 // DirectALPNExit ("tunn-exit/1") QUIC handshake to the relayed listener.
 func dialRelayedExit(t *testing.T, ctx context.Context, relayAddr *net.UDPAddr, vni uint32, bindTok string, targetPub ed25519.PublicKey, punchTok string) (*quic.Conn, func()) {
 	t.Helper()
-	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	stop := make(chan struct{})
-	gpc := geneve.NewPacketConn(pc.WriteTo, pc.LocalAddr, stop)
-	binder := geneve.NewBinder(pc.WriteTo, stop)
-	tr := &quic.Transport{Conn: gpc}
+	cl, cleanup := newGeneveTestClient(t, context.Background(), nil)
 
-	go func() {
-		buf := make([]byte, 65535)
-		for {
-			n, from, err := pc.ReadFrom(buf)
-			if err != nil {
-				return
-			}
-			raw := buf[:n]
-			et, pktVNI, ok := link.ParseGeneveHeader(raw)
-			if !ok {
-				continue
-			}
-			switch et {
-			case link.GeneveProtoControl:
-				binder.HandleControl(pktVNI, from, raw[link.GeneveHeaderLen:])
-			case link.GeneveProtoQUIC:
-				if ap, ok := geneve.UDPAddrPort(from); ok {
-					gpc.Deliver(pktVNI, ap, raw[link.GeneveHeaderLen:])
-				}
-			}
-		}
-	}()
-
-	cleanup := func() {
-		close(stop)
-		_ = tr.Close()
-		_ = gpc.Close()
-		_ = pc.Close()
-	}
-
-	if err := binder.Bind(ctx, relayAddr, vni, bindTok, true); err != nil {
+	if err := cl.binder.Bind(ctx, relayAddr, vni, bindTok, true); err != nil {
 		cleanup()
 		t.Fatalf("geneve bind: %v", err)
 	}
@@ -103,22 +64,12 @@ func dialRelayedExit(t *testing.T, ctx context.Context, relayAddr *net.UDPAddr, 
 		NextProtos:             []string{link.DirectALPNExit},
 		MinVersion:             tls.VersionTLS13,
 		SessionTicketsDisabled: true,
-		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
-			c, err := x509.ParseCertificate(raw[0])
-			if err != nil {
-				return err
-			}
-			pub, ok := c.PublicKey.(ed25519.PublicKey)
-			if !ok || !pub.Equal(targetPub) {
-				return errors.New("cert mismatch")
-			}
-			return nil
-		},
+		VerifyPeerCertificate:  pinHostKeyVerifier(targetPub),
 	}
 	if punchTok != "" {
 		tlsConf.ServerName = link.EncodeDirectSNI(punchTok, 0)
 	}
-	qconn, err := tr.Dial(ctx, geneve.NewAddr(ap, vni), tlsConf, &quic.Config{
+	qconn, err := cl.relayTr.Dial(ctx, geneve.NewAddr(ap, vni), tlsConf, &quic.Config{
 		EnableDatagrams:         true,
 		DisablePathMTUDiscovery: true,
 		InitialPacketSize:       1200,

@@ -3,14 +3,11 @@ package listener
 import (
 	"context"
 	"crypto/ed25519"
-	"io"
 	"net"
 	"net/netip"
 	"testing"
 	"testing/synctest"
 	"time"
-
-	"github.com/quic-go/quic-go"
 
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/internal/geneve"
@@ -18,83 +15,8 @@ import (
 	"tunn.sh/internal/x/testing/natlab"
 )
 
-func echoPing(st io.ReadWriter, payload []byte) error {
-	if _, err := st.Write(payload); err != nil {
-		return err
-	}
-	got := make([]byte, len(payload))
-	_, err := io.ReadFull(st, got)
-	return err
-}
-
-func newNatlabDirectLink(t *testing.T, ctx context.Context, priv ed25519.PrivateKey, ep *natlab.Endpoint) *Listener {
-	t.Helper()
-	dl := &Listener{
-		hostPriv:       priv,
-		hostKeyLine:    formatSSHAuthorizedEd25519(priv),
-		log:            io.Discard,
-		pc:             ep,
-		port:           int(ep.PrivateAddr().Port()),
-		tokens:         newTokenTable(punchTokenTTL, punchTokenMax),
-		relays:         newRelayTable(relayBindLifetime, relaySteadyStateLifetime, relayMaxPairs),
-		prefaceTimeout: directPrefaceTimeout,
-		onStream:       echoStream,
-		onDiagStream:   echoStream,
-		closed:         make(chan struct{}),
-	}
-	dl.stun.init(StunConfig{Primary: "off"})
-	dl.stun.subscribeNetmon = func(context.Context) (<-chan link.NetChange, func()) {
-		return make(chan link.NetChange), func() {}
-	}
-	if err := dl.startQUIC(ep); err != nil {
-		t.Fatalf("startQUIC: %v", err)
-	}
-	dl.stun.pc = stun.NewChanConn(dl.quicTr.WriteTo, dl.quicTr.Conn.LocalAddr, dl.stun.ch, dl.closed)
-	go dl.Start(ctx)
-	t.Cleanup(func() { _ = dl.Close() })
-	return dl
-}
-
-func newNatlabGeneveCaller(ctx context.Context, ep *natlab.Endpoint) (*quic.Transport, *geneve.PacketConn, *geneve.Binder, *quic.Transport, func()) {
-	closed := make(chan struct{})
-	tr := &quic.Transport{Conn: ep}
-	gpc := geneve.NewPacketConn(tr.WriteTo, ep.LocalAddr, closed)
-	binder := geneve.NewBinder(tr.WriteTo, closed)
-	relayTr := &quic.Transport{Conn: gpc}
-	rctx, rcancel := context.WithCancel(ctx)
-	go func() {
-		buf := make([]byte, 65535)
-		for {
-			n, addr, err := tr.ReadNonQUICPacket(rctx, buf)
-			if err != nil {
-				return
-			}
-			raw := buf[:n]
-			et, vni, ok := link.ParseGeneveHeader(raw)
-			if !ok {
-				continue
-			}
-			switch et {
-			case link.GeneveProtoControl:
-				binder.HandleControl(vni, addr, raw[link.GeneveHeaderLen:])
-			case link.GeneveProtoQUIC:
-				if ap, ok := geneve.UDPAddrPort(addr); ok {
-					gpc.Deliver(vni, ap, raw[link.GeneveHeaderLen:])
-				}
-			}
-		}
-	}()
-	cleanup := func() {
-		rcancel()
-		close(closed)
-		_ = relayTr.Close()
-		_ = gpc.Close()
-		_ = tr.Close()
-	}
-	return tr, gpc, binder, relayTr, cleanup
-}
-
 func TestPeerRelaySymmetricNatlab(t *testing.T) {
+	t.Parallel()
 	t.Run("baseline_realistic_latency", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
@@ -166,7 +88,8 @@ func TestPeerRelaySymmetricNatlab(t *testing.T) {
 				BindLifetimeMs: 15000,
 			})
 
-			_, _, binder, relayTr, cleanup := newNatlabGeneveCaller(ctx, callerEP)
+			cl, cleanup := newGeneveTestClient(t, ctx, callerEP)
+			binder, relayTr := cl.binder, cl.relayTr
 			defer cleanup()
 
 			rAddr := net.UDPAddrFromAddrPort(relayEP.PublicAddr())
@@ -246,7 +169,8 @@ func TestPeerRelaySymmetricNatlab(t *testing.T) {
 			}
 			rAddr := net.UDPAddrFromAddrPort(relayEP.PublicAddr())
 
-			_, _, binder, relayTr, cleanup := newNatlabGeneveCaller(ctx, callerEP)
+			cl, cleanup := newGeneveTestClient(t, ctx, callerEP)
+			binder, relayTr := cl.binder, cl.relayTr
 			defer cleanup()
 			cache := &constSessionCache{}
 
@@ -321,7 +245,8 @@ func TestPeerRelaySymmetricNatlab(t *testing.T) {
 			roamEP.SetImpairment(natlab.Impairment{Latency: 30 * time.Millisecond})
 			// Open R's cone pinhole toward roamEP's IP (as a public R or pinhole spray would).
 			_, _ = relayEP.WriteTo([]byte{0}, net.UDPAddrFromAddrPort(roamEP.PublicAddr()))
-			_, _, roamBinder, _, roamCleanup := newNatlabGeneveCaller(ctx, roamEP)
+			roamCl, roamCleanup := newGeneveTestClient(t, ctx, roamEP)
+			roamBinder := roamCl.binder
 			defer roamCleanup()
 			if err := roamBinder.Bind(dctx, rAddr, vni2, "fastA", true); err != nil {
 				t.Fatalf("roam re-bind on vni2 failed: %v", err)

@@ -14,6 +14,8 @@ import (
 	"tunn.sh/internal/x/netiface"
 )
 
+// Keep sequential: mutates process-global netiface platform snapshot read by
+// t.Parallel() tests calling netiface.List() (e.g. mDNS/candidate tests).
 func TestUsableCandidatesSkipsUnroutableIPv6BeforeCap(t *testing.T) {
 	t.Cleanup(func() { netiface.SetPlatformInterfaces(nil) })
 

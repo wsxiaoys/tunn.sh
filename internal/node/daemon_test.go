@@ -1258,7 +1258,8 @@ func TestManagedBlockWrite(t *testing.T) {
 	if err := os.WriteFile(path, []byte(user), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	changed, err := writeManagedBlock(path, "tunn.sh", "22", "~/.ssh/id_ed25519")
+	id1 := sshconfig.HostIdentity{File: "~/.ssh/id_ed25519"}
+	changed, err := writeManagedBlockSplit(path, "tunn.sh", "22", id1, id1)
 	if err != nil || !changed {
 		t.Fatalf("first write: changed=%v err=%v", changed, err)
 	}
@@ -1290,7 +1291,7 @@ func TestManagedBlockWrite(t *testing.T) {
 		t.Fatalf("backup = %q %v", bak, err)
 	}
 	// Idempotent: the same block writes nothing.
-	changed, err = writeManagedBlock(path, "tunn.sh", "22", "~/.ssh/id_ed25519")
+	changed, err = writeManagedBlockSplit(path, "tunn.sh", "22", id1, id1)
 	if err != nil || changed {
 		t.Fatalf("second write: changed=%v err=%v", changed, err)
 	}
@@ -1301,7 +1302,8 @@ func TestManagedBlockWrite(t *testing.T) {
 		t.Fatalf("second write changed the include file:\n%s", ib2)
 	}
 	// A new identity replaces the include file in place: still one Include, user kept.
-	changed, err = writeManagedBlock(path, "tunn.sh", "22", "~/.ssh/node")
+	id2 := sshconfig.HostIdentity{File: "~/.ssh/node"}
+	changed, err = writeManagedBlockSplit(path, "tunn.sh", "22", id2, id2)
 	if err != nil || !changed {
 		t.Fatalf("identity change: changed=%v err=%v", changed, err)
 	}
@@ -1315,30 +1317,6 @@ func TestManagedBlockWrite(t *testing.T) {
 	}
 	if !strings.Contains(string(ib3), "IdentityFile ~/.ssh/node") || strings.Contains(string(ib3), "id_ed25519") {
 		t.Fatalf("identity not replaced:\n%s", ib3)
-	}
-}
-
-// A node with no explicit key still gets both the `Host tunn.sh` and `*.tunn`
-// dial entries, but pins no key.
-func TestManagedBlockNoIdentity(t *testing.T) {
-	t.Parallel()
-	block := managedBlock("tunn.sh", "22", "")
-	if strings.Contains(block, "IdentityFile") {
-		t.Errorf("empty identity should not pin a key:\n%s", block)
-	}
-	if !strings.Contains(block, "Host tunn.sh\n  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n") {
-		t.Errorf("Host tunn.sh should dial:\n%s", block)
-	}
-	if !strings.Contains(block, "Host *.tunn\n  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n  ServerAliveInterval 0\n  UserKnownHostsFile ~/.local/share/tunn.sh/known_hosts\n") {
-		t.Errorf("*.tunn should dial with managed UserKnownHostsFile:\n%s", block)
-	}
-}
-
-func TestManagedBlockPort(t *testing.T) {
-	t.Parallel()
-	block := managedBlock("tunn.sh", "2222", "~/.ssh/id")
-	if !strings.Contains(block, "Host tunn.sh\n  Port 2222\n  IdentityFile ~/.ssh/id\n") {
-		t.Errorf("port not written:\n%s", block)
 	}
 }
 

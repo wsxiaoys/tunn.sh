@@ -241,6 +241,7 @@ func (bridgeFakeResumePunch) Close() error { return nil }
 // buffered non-blocking writes -> REATTACH -> OnLink(true) with zero OnClose,
 // ordered replay of buffered writes, and clean teardown on Close.
 func TestBridgeSessionSurvivesRemoteTransportDropAndReattaches(t *testing.T) {
+	t.Parallel()
 	mgr, hostKeyLine := newBridgeResumeEchoManager(t)
 
 	redialGate := make(chan struct{})
@@ -366,6 +367,7 @@ func TestBridgeSessionSurvivesRemoteTransportDropAndReattaches(t *testing.T) {
 // transport to detach within ProbeTimeout (~2s) and reattach well under
 // DeadTimeout (15s).
 func TestBridgeSessionProbeRecoversBlackholedTransport(t *testing.T) {
+	t.Parallel()
 	mgr, hostKeyLine := newBridgeResumeEchoManager(t)
 
 	tr := newBridgeFakeResumeTransport(hostKeyLine, mgr, nil, true)
