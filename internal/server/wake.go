@@ -34,14 +34,6 @@ type wakeError struct {
 
 func (e *wakeError) Error() string { return e.msg }
 
-func formatServerErr(err error) string {
-	var we *wakeError
-	if errors.As(err, &we) {
-		return we.msg
-	}
-	return "tunn.sh: " + err.Error()
-}
-
 func (s *Server) wakeWaitTimeout() time.Duration {
 	if s.wakeTimeout > 0 {
 		return s.wakeTimeout

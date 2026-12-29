@@ -437,7 +437,7 @@ func TestAgentSocketClosedAfterCheckIdentityAndDial(t *testing.T) {
 		waitClosed(t, closedCh, "CheckIdentity(mismatch)")
 	})
 
-	t.Run("DialWithIdentities closes agent socket", func(t *testing.T) {
+	t.Run("DialWithOptions closes agent socket", func(t *testing.T) {
 		sock, closedCh := startTrackedAgent(t, priv)
 		t.Setenv("SSH_AUTH_SOCK", sock)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -448,15 +448,15 @@ func TestAgentSocketClosedAfterCheckIdentityAndDial(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		if _, err := DialWithIdentities(ctx, wsURL, []string{encPath}); err == nil {
-			t.Fatal("DialWithIdentities(401) = nil, want error")
+		if _, err := DialWithOptions(ctx, wsURL, DialOptions{Identities: []string{encPath}}); err == nil {
+			t.Fatal("DialWithOptions(401) = nil, want error")
 		}
-		waitClosed(t, closedCh, "DialWithIdentities(explicit)")
+		waitClosed(t, closedCh, "DialWithOptions(explicit)")
 
-		if _, err := DialWithIdentities(ctx, wsURL, nil); err == nil {
-			t.Fatal("DialWithIdentities(default env, 401) = nil, want error")
+		if _, err := DialWithOptions(ctx, wsURL, DialOptions{}); err == nil {
+			t.Fatal("DialWithOptions(default env, 401) = nil, want error")
 		}
-		waitClosed(t, closedCh, "DialWithIdentities(env)")
+		waitClosed(t, closedCh, "DialWithOptions(env)")
 	})
 }
 
@@ -517,7 +517,7 @@ func TestUpgradeAbortsPromptlyOnCtxCancel(t *testing.T) {
 
 // TestUpgradeNonAuthStatusNotUnauthorized verifies that only HTTP 401 and 403
 // are classified as errUnauthorized; server/proxy/captive-portal statuses
-// (503, 502, 504, 429, 200, 302) stop DialWithIdentities after attempt 1
+// (503, 502, 504, 429, 200, 302) stop DialWithOptions after attempt 1
 // instead of looping through every key in ssh-agent.
 func TestUpgradeNonAuthStatusNotUnauthorized(t *testing.T) {
 	var keys []any
@@ -557,9 +557,9 @@ func TestUpgradeNonAuthStatusNotUnauthorized(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			_, err := DialWithIdentities(ctx, wsURL, nil)
+			_, err := DialWithOptions(ctx, wsURL, DialOptions{})
 			if err == nil {
-				t.Fatalf("status %d: DialWithIdentities succeeded, want error", code)
+				t.Fatalf("status %d: DialWithOptions succeeded, want error", code)
 			}
 			if errors.Is(err, errUnauthorized) {
 				t.Fatalf("status %d: err = %v must NOT wrap errUnauthorized", code, err)
@@ -583,7 +583,7 @@ func TestUpgradeNonAuthStatusNotUnauthorized(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			_, err := DialWithIdentities(ctx, wsURL, nil)
+			_, err := DialWithOptions(ctx, wsURL, DialOptions{})
 			if !errors.Is(err, errUnauthorized) {
 				t.Fatalf("status %d: err = %v, want errUnauthorized", code, err)
 			}

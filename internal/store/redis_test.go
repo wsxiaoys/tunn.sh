@@ -194,7 +194,7 @@ func TestRedisDevices(t *testing.T) {
 		t.Fatalf("rename: %+v %v", d, err)
 	}
 	r, _, _ := s.Room(room.ID)
-	if len(r.Devices) != 4 || len(r.Nodes) != 0 || len(r.DeviceKeys()) != 4 {
+	if len(r.Devices) != 4 || len(r.Nodes) != 0 {
 		t.Fatalf("room: %+v", r)
 	}
 	s2 := openRedis(t, mr)

@@ -407,7 +407,7 @@ func TestProxySSH443AutoHappyEyeballs(t *testing.T) {
 		},
 		dialWS: func(ctx context.Context, url string, ids []string) (net.Conn, error) {
 			wsDials.Add(1)
-			return ssh443.DialWithIdentities(ctx, url, ids)
+			return ssh443.DialWithOptions(ctx, url, ssh443.DialOptions{Identities: ids})
 		},
 	})
 	if err != nil || out != "direct:fast22\n" || tcpDials.Load() != 1 || wsDials.Load() != 0 || idLookups.Load() != 0 {

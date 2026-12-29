@@ -175,17 +175,14 @@ func (r *runner) upgradeBackoff(idx int) time.Duration {
 	return d
 }
 
-// startUpgrade launches the background path-upgrade loop for a resumed session.
-// It runs unconditionally — the loop decides what to do from the live path tier
-// — and TUNN_UPGRADE=false disables it.
-func (r *runner) startUpgrade(ctx context.Context, cl *resume.Client) {
-	r.startUpgradeWithCarry(ctx, cl, nil)
-}
-
 func (r *runner) rejectedPeerRelayCooldown() time.Duration {
 	return DefaultRejectedPeerRelayCooldown
 }
 
+// startUpgradeWithCarry launches the background path-upgrade loop for a resumed
+// session (optionally promoting a Relay-First carryover winner first). It runs
+// unconditionally — the loop decides what to do from the live path tier — and
+// TUNN_UPGRADE=false disables it.
 func (r *runner) startUpgradeWithCarry(ctx context.Context, cl *resume.Client, carry <-chan *winner) <-chan struct{} {
 	done := make(chan struct{})
 	if r.cfg.DisableUpgrade {

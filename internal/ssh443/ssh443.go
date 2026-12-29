@@ -249,7 +249,7 @@ func upgrade(ctx context.Context, conn net.Conn, host string, signer ssh.Signer)
 }
 
 // isAuthRejectedStatus reports whether a non-101 upgrade response indicates
-// that the relay rejected the X-Tunn-Auth credential (so DialWithIdentities
+// that the relay rejected the X-Tunn-Auth credential (so DialWithOptions
 // should try the next key), rather than a proxy/server/captive-portal error
 // (502/503/504/429/302/captive-portal 200).
 //

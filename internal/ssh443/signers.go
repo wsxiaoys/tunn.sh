@@ -792,7 +792,7 @@ func CheckIdentityWithOptions(ctx context.Context, identity string, opts CallerS
 //
 // Note: any ssh-agent connection opened by SignersFromEnv stays open for the
 // lifetime of the returned agent signers. Callers performing a single dial
-// should use DialWithIdentities / DialWithOptions / ResolveCallerSigners so
+// should use DialWithOptions / ResolveCallerSigners so
 // the agent connection is closed once authentication completes.
 func SignersFromEnv(identity string) ([]ssh.Signer, error) {
 	var ids []string

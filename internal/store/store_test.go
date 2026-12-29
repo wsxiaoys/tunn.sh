@@ -315,8 +315,11 @@ func testNodes(t *testing.T, s Store) {
 	s.AddDevice(room.ID, a, "alpha")
 	s.AddNode(room.ID, a, "alpha")
 	room, _, _ = s.Room(room.ID)
-	if got := room.DeviceKeys(); len(got) != 2 {
-		t.Fatalf("DeviceKeys = %v", got)
+	if _, okOwner := room.DeviceByKey(owner); len(room.Devices) != 2 || !okOwner {
+		t.Fatalf("Devices = %+v", room.Devices)
+	}
+	if _, okA := room.DeviceByKey(a); !okA {
+		t.Fatalf("Devices = %+v, missing %s", room.Devices, a)
 	}
 	if n := room.Nodes; len(n) != 2 || n[0].Name != "alpha" || n[1].Name != "zeta" {
 		t.Fatalf("Nodes = %+v", n)
@@ -464,7 +467,7 @@ func TestDevices(t *testing.T) {
 		t.Fatalf("rename: %+v %v", d, err)
 	}
 	r, _, _ := s.Room(room.ID)
-	if len(r.Devices) != 4 || len(r.Nodes) != 1 || len(r.DeviceKeys()) != 4 {
+	if len(r.Devices) != 4 || len(r.Nodes) != 1 {
 		t.Fatalf("room: %+v", r)
 	}
 	s2, err := Open(dir)
