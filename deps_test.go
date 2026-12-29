@@ -196,6 +196,7 @@ var embedClientBadDeps = []string{
 	"tunn.sh/internal/sshconfig",
 	"tunn.sh/internal/knownhosts",
 	"tunn.sh/internal/winconsole",
+	"tunn.sh/internal/winjob",
 	"github.com/redis/go-redis",
 	"github.com/prometheus/client_golang",
 	"charm.land/",
@@ -290,6 +291,7 @@ func TestProtoStdlibOnly(t *testing.T) {
 		"./internal/netwin",
 		"./internal/sysproxy",
 		"./internal/winconsole",
+		"./internal/winjob",
 	}
 	allowed := []string{
 		"tunn.sh/internal/buildinfo",
@@ -312,6 +314,7 @@ func TestProtoStdlibOnly(t *testing.T) {
 		"tunn.sh/internal/netwin",
 		"tunn.sh/internal/sysproxy",
 		"tunn.sh/internal/winconsole",
+		"tunn.sh/internal/winjob",
 	}
 	// netmon is the one package in this set whose job is OS-specific: it waits
 	// on a route socket (AF_NETLINK on Linux, PF_ROUTE on Darwin), which the
@@ -339,6 +342,7 @@ func TestProtoStdlibOnly(t *testing.T) {
 		"./internal/netwin":     {"golang.org/x/sys"},
 		"./internal/sysproxy":   {"golang.org/x/sys"},
 		"./internal/winconsole": {"golang.org/x/sys"},
+		"./internal/winjob":     {"golang.org/x/sys"},
 	}
 	for _, pkg := range pkgs {
 		for _, d := range deps(t, pkg) {

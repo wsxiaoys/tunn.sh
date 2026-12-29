@@ -17,6 +17,7 @@ import (
 	"tunn.sh/internal/naming"
 	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/ssh443/sshresolve"
+	"tunn.sh/internal/winconsole"
 )
 
 const (
@@ -219,9 +220,7 @@ func IsRelayTarget(relay, target string, sshCmd []string) bool {
 	return false
 }
 
-// resolveSSHHostname returns the resolved `hostname` from `ssh -G <host>`
-// (no network I/O), or "" on error.
-func resolveSSHHostname(sshCmd []string, host string) string {
+func resolveSSHHostnameCmd(sshCmd []string, host string) *exec.Cmd {
 	prog := "ssh"
 	var args []string
 	if len(sshCmd) > 0 {
@@ -231,7 +230,14 @@ func resolveSSHHostname(sshCmd []string, host string) string {
 	args = append(args, "-G", host)
 	cmd := exec.Command(prog, args...)
 	cmd.Env = env.SubprocessEnv()
-	out, err := cmd.Output()
+	winconsole.HideWindow(cmd)
+	return cmd
+}
+
+// resolveSSHHostname returns the resolved `hostname` from `ssh -G <host>`
+// (no network I/O), or "" on error.
+func resolveSSHHostname(sshCmd []string, host string) string {
+	out, err := resolveSSHHostnameCmd(sshCmd, host).Output()
 	if err != nil {
 		return ""
 	}

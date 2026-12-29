@@ -107,6 +107,9 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 	exitAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(upExitPort(effPort)))
 
 	if foreground {
+		if appDeps.BindForegroundJob != nil {
+			appDeps.BindForegroundJob()
+		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		supCfg := daemonSupervisorConfig{

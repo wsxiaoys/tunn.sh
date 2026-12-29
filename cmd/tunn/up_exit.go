@@ -97,10 +97,11 @@ func newUpExitClientConfig(
 				Log:            logw,
 				OnPeerEndpoint: onBypassIP,
 				RelayTransport: cli.NewTransport(cli.TransportConfig{
-					Relay:  relay,
-					Target: target,
-					Port:   "22",
-					SSH:    sshCmd,
+					Relay:      relay,
+					Target:     target,
+					Port:       "22",
+					SSH:        sshCmd,
+					HideWindow: true,
 				}),
 			}
 			device.ApplyDialEnv(&dcfg, env.CacheDir(), env.StateDir())

@@ -3,18 +3,21 @@
 package main
 
 import (
-	"unsafe"
+	"sync"
 
 	"golang.org/x/sys/windows"
+
+	"tunn.sh/internal/winjob"
 )
 
 var (
 	upKernel32DLL = windows.NewLazySystemDLL("kernel32.dll")
 	upFreeConsole = upKernel32DLL.NewProc("FreeConsole")
 
-	// upJobHandle holds the Job Object handle for the process lifetime so
-	// Windows closes it only when `tunn.exe _daemon` exits.
-	upJobHandle windows.Handle
+	// upJob holds the process-lifetime Job Object so Windows closes it only
+	// when this process exits, atomically reaping any surviving child tree.
+	upJobMu sync.Mutex
+	upJob   *winjob.Job
 )
 
 // detachUpConsole detaches from any inherited console window so a Windows
@@ -29,28 +32,24 @@ func detachUpConsole() {
 	bindUpJobObject()
 }
 
+// bindForegroundJobObject binds a foreground `-f` command (`tunn up -f`,
+// `tunn expose -f`, `tunn connect -f`) to a kill-on-close Job Object without
+// calling FreeConsole() or setting JOB_OBJECT_LIMIT_BREAKAWAY_OK, preserving
+// Ctrl-C/Ctrl-Break handling while guaranteeing child ssh/expose tunnels exit
+// immediately if the terminal/IDE tab is closed or the process is killed.
+func bindForegroundJobObject() {
+	bindUpJobObject()
+}
+
 func bindUpJobObject() {
-	job, err := windows.CreateJobObject(nil, nil)
+	upJobMu.Lock()
+	defer upJobMu.Unlock()
+	if upJob != nil {
+		return
+	}
+	job, err := winjob.AttachCurrentProcess()
 	if err != nil {
 		return
 	}
-	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{
-		BasicLimitInformation: windows.JOBOBJECT_BASIC_LIMIT_INFORMATION{
-			LimitFlags: windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-		},
-	}
-	if _, err := windows.SetInformationJobObject(
-		job,
-		windows.JobObjectExtendedLimitInformation,
-		uintptr(unsafe.Pointer(&info)),
-		uint32(unsafe.Sizeof(info)),
-	); err != nil {
-		_ = windows.CloseHandle(job)
-		return
-	}
-	if err := windows.AssignProcessToJobObject(job, windows.CurrentProcess()); err != nil {
-		_ = windows.CloseHandle(job)
-		return
-	}
-	upJobHandle = job
+	upJob = job
 }

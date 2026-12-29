@@ -168,6 +168,9 @@ func runExposeAdd(args []string, stdout, stderr io.Writer) int {
 }
 
 func runExposeForeground(rule prefs.ExposeRule, relay string, stdout, stderr io.Writer) int {
+	if appDeps.BindForegroundJob != nil {
+		appDeps.BindForegroundJob()
+	}
 	ctx, stop := exposeForegroundSignalCtx()
 	defer stop()
 

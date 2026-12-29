@@ -16,6 +16,7 @@ import (
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/usersvc"
+	"tunn.sh/internal/winconsole"
 )
 
 const (
@@ -23,11 +24,17 @@ const (
 	legacyUpLaunchLabel = "sh.tunn.up"
 )
 
+func legacyUpServiceCmd(name string, args ...string) *exec.Cmd {
+	cmd := exec.Command(name, args...)
+	winconsole.HideWindow(cmd)
+	return cmd
+}
+
 // Test seams for legacy tunn-up cleanup (isolated from host home/service manager).
 var (
 	upUserHome   = os.UserHomeDir
 	upRunService = func(name string, args ...string) ([]byte, error) {
-		return exec.Command(name, args...).CombinedOutput()
+		return legacyUpServiceCmd(name, args...).CombinedOutput()
 	}
 )
 

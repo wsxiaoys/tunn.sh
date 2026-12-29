@@ -87,7 +87,7 @@ func (p *osExposeProcess) Wait() error       { return <-p.waitCh }
 
 func startOSExposeProcess(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
 	cmd := exec.CommandContext(ctx, spec.SSHBin, spec.Args...)
-	setExposeCmdCancel(cmd)
+	ep := prepareExposeProc(cmd)
 	winconsole.HideWindow(cmd)
 	cmd.Stdin = nil
 	stdoutR, stdoutW := io.Pipe()
@@ -101,10 +101,11 @@ func startOSExposeProcess(ctx context.Context, spec exposeRunSpec) (exposeProces
 		_ = stderrW.Close()
 		return nil, err
 	}
+	ep.Attach()
 	waitCh := make(chan error, 1)
 	go func() {
 		err := cmd.Wait()
-		_ = killExposeProcessGroup(cmd)
+		ep.Finish()
 		_ = stdoutW.Close()
 		_ = stderrW.Close()
 		waitCh <- err

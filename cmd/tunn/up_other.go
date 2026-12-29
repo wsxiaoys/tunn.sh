@@ -2,4 +2,5 @@
 
 package main
 
-func detachUpConsole() {}
+func detachUpConsole()         {}
+func bindForegroundJobObject() {}
