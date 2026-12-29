@@ -23,9 +23,9 @@ import (
 // lives in signal_proxy.go and signal_mux.go).
 //
 // Transport.Resolve / StartPunch / Relay use signalClient.request to dial
-// $runtimeDir/signal-<identity-hash>.sock and, when no proxy is warm, spawn a
-// detached `tunn _signal` under $runtimeDir/signal-<identity-hash>.lock, then
-// issue one NDJSON SignalReq and read its SignalResp.
+// $runtimeDir/s-<12hex> and, when no proxy is warm, spawn a detached
+// `tunn _signal` under $runtimeDir/s-<12hex>.l, then issue one NDJSON
+// SignalReq and read its SignalResp.
 
 const (
 	// signalSpawnWait bounds how long a caller waits for a freshly spawned
@@ -464,6 +464,9 @@ func (c signalClient) warm(ctx context.Context, relay string) error {
 // the child in its own session with stdio on /dev/null.
 func (c signalClient) spawn(ctx context.Context, relay, sock string) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := env.CheckUnixSocketPath(sock, "TUNN_RUNTIME"); err != nil {
 		return err
 	}
 	if _, err := c.ensureDir(); err != nil {

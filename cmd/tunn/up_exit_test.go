@@ -310,8 +310,8 @@ func TestUpExitLocalAPIAndMixedProxy(t *testing.T) {
 		t.Fatalf("non-relay node status = %d, want 400", r.StatusCode)
 	}
 
-	// 6. Select "gpu": dials immediately and reports direct-wan.
-	r, b := postExit(`{"enabled":true,"node":"gpu"}`, map[string]string{"Sec-Fetch-Site": "same-origin"})
+	// 6. Select "GPU" (case-insensitive match for "gpu"): dials immediately and reports direct-wan.
+	r, b := postExit(`{"enabled":true,"node":"GPU"}`, map[string]string{"Sec-Fetch-Site": "same-origin"})
 	if r.StatusCode != http.StatusOK {
 		t.Fatalf("select gpu status = %d: %s", r.StatusCode, b)
 	}

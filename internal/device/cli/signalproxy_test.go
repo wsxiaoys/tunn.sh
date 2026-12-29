@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/diag"
+	"tunn.sh/internal/env"
 	"tunn.sh/internal/flock"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
@@ -77,9 +78,96 @@ func TestRuntimeDir(t *testing.T) {
 	if filepath.Dir(sock) != filepath.Join(abs, "tunn.sh") || filepath.Dir(lock) != filepath.Join(abs, "tunn.sh") {
 		t.Fatalf("signal paths not under runtimeDir(): %q %q", sock, lock)
 	}
-	if !strings.HasSuffix(sock, ".sock") || !strings.HasSuffix(lock, ".lock") || sc.key("tunn.sh") == sc.key("other") {
-		t.Fatalf("signal paths malformed: %q %q", sock, lock)
+	key := sc.key("tunn.sh")
+	if len(key) != 12 {
+		t.Fatalf("signal key %q len = %d, want 12", key, len(key))
 	}
+	if got, want := filepath.Base(sock), "s-"+key; got != want || len(got) != 14 {
+		t.Fatalf("signal socket basename = %q (len %d), want %q (len 14)", got, len(got), want)
+	}
+	if got, want := filepath.Base(lock), "s-"+key+".l"; got != want || len(got) != 16 {
+		t.Fatalf("signal lock basename = %q (len %d), want %q (len 16)", got, len(got), want)
+	}
+	if key == sc.key("other") {
+		t.Fatalf("signal keys collided for distinct relays: %q", key)
+	}
+}
+
+func TestSignalSocketShortNameBindDialAndOverLimitError(t *testing.T) {
+	t.Parallel()
+
+	t.Run("bind_and_dial_short_name", func(t *testing.T) {
+		t.Parallel()
+		rtDir := shortTempDir(t, "sigrt")
+		cfg := SignalProxyConfig{
+			Relay:      "tunn.sh",
+			SSH:        []string{"ssh"},
+			runtimeDir: rtDir,
+		}
+		if err := normalizeSignalProxyConfig(&cfg, SignalIdleDefault); err != nil {
+			t.Fatalf("normalizeSignalProxyConfig: %v", err)
+		}
+		if base := filepath.Base(cfg.Sock); !strings.HasPrefix(base, "s-") || len(base) != 14 {
+			t.Fatalf("socket basename = %q (len %d), want s-<12hex> (len 14)", base, len(base))
+		}
+		ln, cleanup, err := bindSignalListener(context.Background(), cfg, true)
+		if err != nil {
+			t.Fatalf("bindSignalListener(%q): %v", cfg.Sock, err)
+		}
+		defer cleanup()
+
+		accepted := make(chan struct{}, 1)
+		go func() {
+			c, err := ln.Accept()
+			if err == nil {
+				_ = c.Close()
+				accepted <- struct{}{}
+			}
+		}()
+		conn, err := net.DialTimeout("unix", cfg.Sock, 2*time.Second)
+		if err != nil {
+			t.Fatalf("Dial(%q): %v", cfg.Sock, err)
+		}
+		_ = conn.Close()
+		select {
+		case <-accepted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("listener did not accept connection on short signal socket")
+		}
+	})
+
+	t.Run("over_limit_returns_actionable_error", func(t *testing.T) {
+		t.Parallel()
+		limit := env.UnixSocketPathLimit()
+		// Build a nested runtimeDir whose s-<12hex> path exceeds limit.
+		base := t.TempDir()
+		deep := base
+		for len(filepath.Join(deep, "s-0123456789ab")) <= limit {
+			deep = filepath.Join(deep, "subdir-padding-0123456789")
+		}
+
+		cfg := SignalProxyConfig{
+			Relay:      "tunn.sh",
+			SSH:        []string{"ssh"},
+			runtimeDir: deep,
+		}
+		if err := normalizeSignalProxyConfig(&cfg, SignalIdleDefault); err != nil {
+			t.Fatalf("normalizeSignalProxyConfig: %v", err)
+		}
+		if _, _, err := bindSignalListener(context.Background(), cfg, true); err == nil {
+			t.Fatalf("bindSignalListener(%q, len=%d) succeeded, want sun_path error", cfg.Sock, len(cfg.Sock))
+		} else if !strings.Contains(err.Error(), "TUNN_RUNTIME") || !strings.Contains(err.Error(), "sun_path") {
+			t.Fatalf("bindSignalListener error = %q, want actionable TUNN_RUNTIME sun_path guidance", err)
+		}
+
+		sc := signalClient{runtimeDir: deep, sshCmd: []string{"ssh"}}
+		sock := sc.socketPath("tunn.sh")
+		if err := sc.spawn(context.Background(), "tunn.sh", sock); err == nil {
+			t.Fatalf("signalClient.spawn(%q, len=%d) succeeded, want sun_path error", sock, len(sock))
+		} else if !strings.Contains(err.Error(), "TUNN_RUNTIME") || !strings.Contains(err.Error(), "sun_path") {
+			t.Fatalf("signalClient.spawn error = %q, want actionable TUNN_RUNTIME sun_path guidance", err)
+		}
+	})
 }
 
 // TestServeSignalMuxConcurrent proves two concurrent requests over one upstream

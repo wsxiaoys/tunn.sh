@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"tunn.sh/internal/env"
 )
 
 // socketIdentity captures an eager file-identity snapshot for a bound Unix
@@ -55,7 +57,10 @@ func (id socketIdentity) String() string {
 // proxy's cleanup to unlink the live replacement socket), eliminates any
 // transient ENOENT gap during takeover, and closes the post-bind chmod window.
 func listenAndPlaceSignalSocket(sock string) (net.Listener, error) {
-	var rnd [6]byte
+	if err := env.CheckUnixSocketPath(sock, "TUNN_RUNTIME"); err != nil {
+		return nil, err
+	}
+	var rnd [5]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
 		return nil, err
 	}

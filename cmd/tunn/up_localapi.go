@@ -69,22 +69,25 @@ func newWebUIHandler(sub fs.FS) http.Handler {
 
 // localSecurityMiddleware enforces:
 //   - 403 for any request whose Host is not 127.0.0.1:<port>, localhost:<port>,
-//     or <self>.tunn:<port> (case-insensitive, when selfNode returns a valid
-//     single-label node name)
+//     [::1]:<port>, or <self>.tunn:<port> (case-insensitive, when selfNode
+//     returns a valid single-label node name)
 //   - 403 for a mutating POST /v1/* without same-origin evidence
 //     (Sec-Fetch-Site: same-origin, matching Origin, or a non-browser client
-//     sending neither Origin nor Sec-Fetch-Site). Loopback Hosts accept either
-//     loopback Origin; <self>.tunn:<port> requires Origin == "http://"+host.
+//     sending neither Origin nor Sec-Fetch-Site). Loopback Hosts accept any
+//     loopback Origin (127.0.0.1, localhost, or [::1]); <self>.tunn:<port>
+//     requires Origin == "http://"+host.
 func localSecurityMiddleware(port int, next http.Handler, selfNode func() string) http.Handler {
 	portStr := strconv.Itoa(port)
 	allowedHost1 := "127.0.0.1:" + portStr
 	allowedHost2 := "localhost:" + portStr
+	allowedHost3 := "[::1]:" + portStr
 	allowedOrigin1 := "http://" + allowedHost1
 	allowedOrigin2 := "http://" + allowedHost2
+	allowedOrigin3 := "http://" + allowedHost3
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := strings.ToLower(strings.TrimSpace(r.Host))
-		isLoopback := host == allowedHost1 || host == allowedHost2
+		isLoopback := host == allowedHost1 || host == allowedHost2 || host == allowedHost3
 		isSelfTunn := false
 		if !isLoopback && selfNode != nil {
 			name := strings.ToLower(strings.TrimSpace(selfNode()))
@@ -105,7 +108,7 @@ func localSecurityMiddleware(port int, next http.Handler, selfNode func() string
 			}
 			if origin != "" {
 				if isLoopback {
-					if origin != allowedOrigin1 && origin != allowedOrigin2 {
+					if origin != allowedOrigin1 && origin != allowedOrigin2 && origin != allowedOrigin3 {
 						http.Error(w, "forbidden: cross-origin request", http.StatusForbidden)
 						return
 					}
@@ -416,7 +419,7 @@ func (rt *upRuntime) handleExit(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			for _, n := range nodes {
-				if n.Name == targetName {
+				if strings.EqualFold(n.Name, targetName) {
 					target = n
 					found = true
 					break

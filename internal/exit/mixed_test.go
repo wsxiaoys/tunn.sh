@@ -2017,7 +2017,87 @@ func TestMixedServerReset(t *testing.T) {
 				}
 				checkProxy(t, got, "/after-fallback")
 			})
+
+			t.Run("occupied_ipv6_port_preserves_ipv6_on_fallback", func(t *testing.T) {
+				t.Parallel()
+				probe, err := net.Listen("tcp6", "[::1]:0")
+				if err != nil {
+					t.Skipf("IPv6 loopback unavailable: %v", err)
+				}
+				_ = probe.Close()
+
+				srv, err := NewMixedServer(MixedConfig{
+					Addr:             "[::1]:0",
+					DirectWhenNoExit: true,
+					DisableUDP:       disableUDP,
+					DirectDial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+						return (&net.Dialer{}).DialContext(ctx, network, echoAddr)
+					},
+				})
+				if err != nil {
+					t.Fatalf("NewMixedServer([::1]:0): %v", err)
+				}
+				ln, err := srv.Listen()
+				if err != nil {
+					t.Fatalf("Listen([::1]:0): %v", err)
+				}
+				defer closePromptly(t, srv)
+				serveErr := make(chan error, 1)
+				go func() { serveErr <- srv.Serve(ln) }()
+
+				origAddr := ln.Addr().String()
+				if !strings.HasPrefix(origAddr, "[::1]:") {
+					t.Fatalf("initial addr = %q, want [::1]:<port>", origAddr)
+				}
+				checkProxy(t, origAddr, "/before-ipv6-fallback")
+
+				_ = ln.Close()
+				recvWithin(t, serveErr, 2*time.Second, "Serve exit after external close")
+				blocker, err := net.Listen("tcp6", origAddr)
+				if err != nil {
+					t.Fatalf("occupy %s: %v", origAddr, err)
+				}
+				defer blocker.Close()
+
+				got, err := srv.Reset()
+				if err != nil || got == origAddr || !strings.HasPrefix(got, "[::1]:") || srv.Addr().String() != got {
+					t.Fatalf("Reset IPv6 fallback = (%q, %v) srv.Addr=%q, want fresh [::1] port != %q", got, err, srv.Addr(), origAddr)
+				}
+				if !disableUDP {
+					udpAddr := srv.UDPAddr()
+					if udpAddr == nil || udpAddr.String() != got {
+						t.Fatalf("UDPAddr = %v, want %q", udpAddr, got)
+					}
+				}
+				checkProxy(t, got, "/after-ipv6-fallback")
+			})
 		})
+	}
+}
+
+func TestResetFallbackAddrs(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		prev string
+		want []string
+	}{
+		{"[::1]:22880", []string{"[::1]:0", "127.0.0.1:0"}},
+		{"[::1]:0", []string{"[::1]:0", "127.0.0.1:0"}},
+		{"[0:0:0:0:0:0:0:1]:22880", []string{"[::1]:0", "127.0.0.1:0"}},
+		{"127.0.0.1:22880", []string{"127.0.0.1:0"}},
+		{"localhost:22880", []string{"127.0.0.1:0"}},
+		{"[::ffff:127.0.0.1]:22880", []string{"127.0.0.1:0"}},
+	}
+	for _, tc := range cases {
+		got := resetFallbackAddrs(tc.prev)
+		if len(got) != len(tc.want) {
+			t.Fatalf("resetFallbackAddrs(%q) = %v, want %v", tc.prev, got, tc.want)
+		}
+		for i := range got {
+			if got[i] != tc.want[i] {
+				t.Fatalf("resetFallbackAddrs(%q) = %v, want %v", tc.prev, got, tc.want)
+			}
+		}
 	}
 }
 

@@ -1,6 +1,6 @@
 // The persistent multiplexed signal stream end-to-end: the real `tunn` client
 // spawns the detached `tunn _signal` proxy and consecutive `tunn ping` / `ssh`
-// calls reuse the same warm signal-*.sock instead of forking a fresh ssh per
+// calls reuse the same warm s-<12hex> socket instead of forking a fresh ssh per
 // resolve/punch/relay call.
 package integration
 
@@ -18,13 +18,13 @@ import (
 )
 
 // signalSock finds the warm signal proxy's socket a client left in its runtime
-// dir rt. The socket is named signal-<identity-key>.sock, where the key is the
+// dir rt. The socket is named s-<12hex>, where the key is a 48-bit hash of the
 // relay plus the caller's ssh identity ($HOME, ssh command prefix, agent). The
 // harness must NOT re-derive that key — it locates the socket the client
 // actually made, so it does not encode an assumption about the naming.
 func signalSock(t *testing.T, rt string) string {
 	t.Helper()
-	matches, err := filepath.Glob(filepath.Join(rt, "tunn.sh", "signal-*.sock"))
+	matches, err := filepath.Glob(filepath.Join(rt, "tunn.sh", "s-????????????"))
 	if err != nil {
 		t.Fatal(err)
 	}

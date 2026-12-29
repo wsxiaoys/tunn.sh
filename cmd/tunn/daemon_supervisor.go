@@ -311,6 +311,11 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 	// Bind Unix control socket ($TUNN_STATE/daemon.sock, mode 0600) in unified mode.
 	var unixLn net.Listener
 	if cfg.Mode == daemonModeUnified {
+		if err := env.CheckUnixSocketPath(d.sockPath, "TUNN_STATE"); err != nil {
+			fmt.Fprintf(stderr, "tunn.sh: _daemon: %v\n", err)
+			fmt.Fprintf(d.panelLog, "%v\n", err)
+			return exitErr
+		}
 		if err := os.MkdirAll(filepath.Dir(d.sockPath), 0o755); err != nil {
 			fmt.Fprintf(stderr, "tunn.sh: _daemon: socket dir: %v\n", err)
 			return exitErr
@@ -396,6 +401,16 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		}
 	}
 
+	// When the panel binds 127.0.0.1:<actualPort>, best-effort bind a companion
+	// IPv6 loopback listener on [::1]:<actualPort> sharing the same http.Server
+	// so http://localhost:<port> works even when browsers resolve localhost to ::1.
+	var tcpLn6 net.Listener
+	if tcpLn != nil {
+		if tcpAddr, ok := tcpLn.Addr().(*net.TCPAddr); ok && tcpAddr.IP != nil && tcpAddr.IP.Equal(net.IPv4(127, 0, 0, 1)) {
+			tcpLn6 = listenPanelIPv6Companion(net.Listen, d.panelPort, d.panelAddr, d.panelLog)
+		}
+	}
+
 	var onShutdownOnce sync.Once
 	triggerOnShutdown := func() {
 		if cfg.OnShutdown != nil {
@@ -444,18 +459,34 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		}
 	}
 
-	srvErr := make(chan error, 2)
+	var serveWG sync.WaitGroup
+	srvErr := make(chan error, 3)
 	if unixSrv != nil && unixLn != nil {
+		serveWG.Add(1)
 		go func() {
+			defer serveWG.Done()
 			if err := unixSrv.Serve(unixLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				srvErr <- err
 			}
 		}()
 	}
 	if tcpSrv != nil && tcpLn != nil {
+		serveWG.Add(1)
 		go func() {
+			defer serveWG.Done()
 			if err := tcpSrv.Serve(tcpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				srvErr <- err
+			}
+		}()
+	}
+	if tcpSrv != nil && tcpLn6 != nil {
+		serveWG.Add(1)
+		go func() {
+			defer serveWG.Done()
+			if err := tcpSrv.Serve(tcpLn6); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				if d.ctx.Err() == nil {
+					fmt.Fprintf(d.panelLog, "warning: IPv6 panel companion listener stopped: %v\n", err)
+				}
 			}
 		}()
 	}
@@ -465,7 +496,7 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 			fmt.Fprintf(d.deviceLog, "startup device failed: %v\n", err)
 			fmt.Fprintf(stderr, "tunn.sh: _daemon: device: %v\n", err)
 			if !wantNode && len(initExpose) == 0 {
-				d.shutdown(unixSrv, tcpSrv, false)
+				d.shutdown(unixSrv, tcpSrv, false, &serveWG, unixLn, tcpLn, tcpLn6)
 				return exitErr
 			}
 		}
@@ -507,11 +538,39 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		}
 	}
 
-	d.shutdown(unixSrv, tcpSrv, cfg.Mode == daemonModeForegroundDevice)
+	d.shutdown(unixSrv, tcpSrv, cfg.Mode == daemonModeForegroundDevice, &serveWG, unixLn, tcpLn, tcpLn6)
 	return exitCode
 }
 
-func (d *daemonSupervisor) shutdown(unixSrv, tcpSrv *http.Server, restorePAC bool) {
+func listenPanelIPv6Companion(
+	listenFn func(network, addr string) (net.Listener, error),
+	port int,
+	panelAddr string,
+	logw io.Writer,
+) net.Listener {
+	if listenFn == nil {
+		listenFn = net.Listen
+	}
+	if logw == nil {
+		logw = io.Discard
+	}
+	listenAddr6 := net.JoinHostPort("::1", strconv.Itoa(port))
+	ln6, err := listenFn("tcp6", listenAddr6)
+	if err == nil {
+		return ln6
+	}
+	if isIPv6DisabledErr(err) {
+		return nil
+	}
+	if isAddrInUseErr(err) {
+		fmt.Fprintf(logw, "warning: IPv6 panel companion listen %s already in use (%v); continuing on %s\n", listenAddr6, err, panelAddr)
+		return nil
+	}
+	fmt.Fprintf(logw, "warning: IPv6 panel companion listen %s failed (%v); continuing on %s\n", listenAddr6, err, panelAddr)
+	return nil
+}
+
+func (d *daemonSupervisor) shutdown(unixSrv, tcpSrv *http.Server, restorePAC bool, serveWG *sync.WaitGroup, listeners ...net.Listener) {
 	d.cancel()
 	close(d.shutdownCh)
 
@@ -540,6 +599,14 @@ func (d *daemonSupervisor) shutdown(unixSrv, tcpSrv *http.Server, restorePAC boo
 	}
 	httpWG.Wait()
 	shutCancel()
+	for _, ln := range listeners {
+		if ln != nil {
+			_ = ln.Close()
+		}
+	}
+	if serveWG != nil {
+		serveWG.Wait()
+	}
 
 	// Stop Expose reverse tunnels cleanly so the server unregisters routes promptly.
 	if d.exposeSup != nil {
