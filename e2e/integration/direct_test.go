@@ -242,7 +242,9 @@ func (m *directMesh) startNode() {
 	}
 	m.nodeCache = filepath.Join(m.dir, "cache-node")
 	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
 	m.nodeCancel = cancel
+	m.nodeDone = done
 	go func() {
 		_ = node.Run(ctx, node.Config{
 			Server:   fmt.Sprintf("127.0.0.1:%d", m.holderPort),
@@ -253,8 +255,15 @@ func (m *directMesh) startNode() {
 			Shell:    m.nodeShell,
 			Log:      os.Stderr,
 		})
-		close(m.nodeDone)
+		close(done)
 	}()
+	m.t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
+	})
 	m.waitOnline(true)
 }
 

@@ -75,17 +75,15 @@ func (m *directMesh) startRoomNode(t *testing.T, rn *roomNode) {
 		})
 		close(rn.done)
 	}()
-	m.waitNode(t, rn.name, true)
+	done := rn.done
 	t.Cleanup(func() {
-		if rn.cancel == nil {
-			return
-		}
-		rn.cancel()
+		cancel()
 		select {
-		case <-rn.done:
+		case <-done:
 		case <-time.After(5 * time.Second):
 		}
 	})
+	m.waitNode(t, rn.name, true)
 }
 
 // stopRoomNode stops the node and waits until the edge sees it offline.
@@ -153,7 +151,12 @@ func waitCond(t *testing.T, d time.Duration, msg string, cond func() bool) {
 // central relay's `ssh -W` leg is never opened, and the relay data plane carries
 // no session bytes.
 func TestPeerRelaySymmetricNAT(t *testing.T) {
-	t.Parallel()
+	// Keep serial: this drives the real `tunn dial` binary in sequential
+	// TUNN_RELAY_FIRST=0 mode against its fixed 600ms DefaultPeerRelayWindow.
+	// Running in parallel with 20+ other -race OpenSSH/QUIC integration tests
+	// on a 3-CPU macOS CI runner starves the target node's concurrent Geneve
+	// bind past QUIC's 200ms initial PTO and pushes the 2nd PTO to 600ms,
+	// causing runRace to fall back to the loopback central relay.
 	m := newDirectMesh(t, server.Config{})
 	rn := m.addRoomNode(t, "relay1")
 	m.startNode()          // the target B ("gpu")
@@ -193,7 +196,9 @@ func TestPeerRelaySymmetricNAT(t *testing.T) {
 // the SAME session over the central relay: the command runs to completion with
 // both markers and a clean exit, and a relay `ssh -W` leg was opened.
 func TestPeerRelayFailoverToRelay(t *testing.T) {
-	t.Parallel()
+	// Keep serial for the same reason as TestPeerRelaySymmetricNAT: initial
+	// session establishment relies on winning within the real binary's fixed
+	// 600ms DefaultPeerRelayWindow under TUNN_RELAY_FIRST=0.
 	m := newDirectMesh(t, server.Config{})
 	rn := m.addRoomNode(t, "relay1")
 	m.startNode()
