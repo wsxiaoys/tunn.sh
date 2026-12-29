@@ -604,6 +604,9 @@ func TestExposeE2EMetrics(t *testing.T) {
 		t.Fatalf("POST status = %d, want 200", resp.StatusCode)
 	}
 
+	// serveLocalExpose records request and byte counters in a defer after
+	// ReverseProxy (FlushInterval: -1) flushes the response body to the client,
+	// so the server handler's defer may complete slightly after doExposeReq returns.
 	for _, tc := range []struct {
 		metric string
 		labels map[string]string
@@ -616,11 +619,11 @@ func TestExposeE2EMetrics(t *testing.T) {
 		{"tunn_expose_rejected_total", map[string]string{"reason": "conflict"}, 1},
 		{"tunn_expose_rejected_total", map[string]string{"reason": "invalid_name"}, 2},
 	} {
-		if got := gatherMetricValue(t, srv, tc.metric, tc.labels); got != tc.want {
+		if got := waitMetric(t, srv, tc.metric, tc.labels, 3*time.Second, func(v float64) bool { return v >= tc.want }); got != tc.want {
 			t.Errorf("%s%v = %v, want %v", tc.metric, tc.labels, got, tc.want)
 		}
 	}
-	if got := gatherMetricValue(t, srv, "tunn_expose_bytes_total", nil); got < 768 {
+	if got := waitMetric(t, srv, "tunn_expose_bytes_total", nil, 3*time.Second, func(v float64) bool { return v >= 768 }); got < 768 {
 		t.Errorf("tunn_expose_bytes_total = %v, want >= 768", got)
 	}
 
