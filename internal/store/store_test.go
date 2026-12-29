@@ -903,8 +903,8 @@ func TestLocalEnrollNodeAtRevRestricted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnrollNode(restricted=true): %v", err)
 	}
-	if !nd.Restricted {
-		t.Fatalf("returned node Restricted = false, want true")
+	if !nd.Node.Restricted || nd.RotatedFrom != "" {
+		t.Fatalf("returned EnrollNodeResult = %+v, want Restricted=true RotatedFrom=\"\"", nd)
 	}
 	if res, ok, err := s.Lookup(kRestricted); err != nil || !ok || !res.IsNode() || !res.Node.Restricted {
 		t.Fatalf("Lookup(kRestricted) = (%+v, ok=%v, err=%v), want Restricted=true", res, ok, err)
@@ -916,7 +916,7 @@ func TestLocalEnrollNodeAtRevRestricted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("re-enroll kRestricted(false): %v", err)
 	}
-	if !nd2.Restricted {
+	if !nd2.Node.Restricted {
 		t.Fatalf("re-enroll kRestricted(false) changed Restricted to false, want preserved true")
 	}
 	rAfter, _, _ := s.Room(room.ID)
@@ -930,7 +930,7 @@ func TestLocalEnrollNodeAtRevRestricted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnrollNode: %v", err)
 	}
-	if un.Restricted {
+	if un.Node.Restricted {
 		t.Fatalf("EnrollNode Restricted = true, want false")
 	}
 	rBefore, _, _ = s.Room(room.ID)
@@ -938,7 +938,7 @@ func TestLocalEnrollNodeAtRevRestricted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("re-enroll kUnrestricted(true): %v", err)
 	}
-	if un2.Restricted {
+	if un2.Node.Restricted {
 		t.Fatalf("re-enroll kUnrestricted(true) changed Restricted to true, want preserved false")
 	}
 	rAfter, _, _ = s.Room(room.ID)
@@ -963,7 +963,7 @@ func TestLocalEnrollNodeNamed(t *testing.T) {
 
 	k1 := newKey(t)
 	n1, err := s.EnrollNode(room.ID, k1, EnrollNodeOptions{ExpectedRev: room.Rev, Name: "rig-1"})
-	if err != nil || n1.Name != "rig-1" {
+	if err != nil || n1.Node.Name != "rig-1" {
 		t.Fatalf("EnrollNode(named) = (%+v, %v), want rig-1", n1, err)
 	}
 
@@ -983,7 +983,7 @@ func TestLocalEnrollNodeNamed(t *testing.T) {
 
 	// Re-enrolling an already-enrolled key is an idempotent no-op (does not rename).
 	n1Again, err := s.EnrollNode(room.ID, k1, EnrollNodeOptions{Name: "rig-other"})
-	if err != nil || n1Again.Name != "rig-1" {
+	if err != nil || n1Again.Node.Name != "rig-1" {
 		t.Fatalf("re-enroll existing node = (%+v, %v), want idempotent rig-1", n1Again, err)
 	}
 }
@@ -1011,7 +1011,7 @@ func TestLocalTicketDoorSuffixAndUpstream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first ticket enroll: %v", err)
 	}
-	if n1.Name != "sb-a1b2" || !n1.Restricted || n1.Upstream != "now/sb-a1b2" {
+	if n1.Node.Name != "sb-a1b2" || !n1.Node.Restricted || n1.Node.Upstream != "now/sb-a1b2" {
 		t.Fatalf("n1 = %+v, want name=sb-a1b2 restricted=true upstream=now/sb-a1b2", n1)
 	}
 
@@ -1027,7 +1027,7 @@ func TestLocalTicketDoorSuffixAndUpstream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second ticket enroll: %v", err)
 	}
-	if n2.Name != "sb-a1b2-1" || !n2.Restricted || n2.Upstream != "now/sb-a1b2" {
+	if n2.Node.Name != "sb-a1b2-1" || !n2.Node.Restricted || n2.Node.Upstream != "now/sb-a1b2" {
 		t.Fatalf("n2 = %+v, want name=sb-a1b2-1 restricted=true upstream=now/sb-a1b2", n2)
 	}
 
@@ -1040,8 +1040,8 @@ func TestLocalTicketDoorSuffixAndUpstream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("derived-name enroll: %v", err)
 	}
-	if wantUp := "now/" + n3.Name; n3.Upstream != wantUp {
-		t.Fatalf("n3.Upstream = %q, want %q", n3.Upstream, wantUp)
+	if wantUp := "now/" + n3.Node.Name; n3.Node.Upstream != wantUp {
+		t.Fatalf("n3.Node.Upstream = %q, want %q", n3.Node.Upstream, wantUp)
 	}
 
 	// Pre-formatted Upstream containing "/" is kept as-is.
@@ -1053,8 +1053,8 @@ func TestLocalTicketDoorSuffixAndUpstream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pre-formatted upstream enroll: %v", err)
 	}
-	if n4.Upstream != "now/custom-handle" {
-		t.Fatalf("n4.Upstream = %q, want %q", n4.Upstream, "now/custom-handle")
+	if n4.Node.Upstream != "now/custom-handle" {
+		t.Fatalf("n4.Node.Upstream = %q, want %q", n4.Node.Upstream, "now/custom-handle")
 	}
 
 	// Reconnect of existing key is an idempotent no-op and preserves name & upstream.
@@ -1067,7 +1067,7 @@ func TestLocalTicketDoorSuffixAndUpstream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("re-enroll k1: %v", err)
 	}
-	if n1Again.Name != "sb-a1b2" || n1Again.Upstream != "now/sb-a1b2" {
+	if n1Again.Node.Name != "sb-a1b2" || n1Again.Node.Upstream != "now/sb-a1b2" {
 		t.Fatalf("re-enroll k1 = %+v, want preserved name=sb-a1b2 upstream=now/sb-a1b2", n1Again)
 	}
 
@@ -1279,7 +1279,7 @@ func testRotateNodeKey(t *testing.T, s Store) {
 
 	// 1. Dual Device+Node key rotated to a fresh Ed25519 host key:
 	//    preserves metadata & Devices, keeps oldKey indexed for Device, claims newKey.
-	origNode, err := s.EnrollNode(room.ID, adminKey, EnrollNodeOptions{
+	origRes, err := s.EnrollNode(room.ID, adminKey, EnrollNodeOptions{
 		Name:       "macbook",
 		Restricted: true,
 		Upstream:   "now/sb-1",
@@ -1288,7 +1288,8 @@ func testRotateNodeKey(t *testing.T, s Store) {
 		t.Fatal(err)
 	}
 	origHostKey := newKey(t)
-	origNode, err = s.SetNodeHostKey(room.ID, adminKey, origHostKey)
+	origNode, err := s.SetNodeHostKey(room.ID, adminKey, origHostKey)
+	_ = origRes
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1406,7 +1407,7 @@ func testEnrollNodeHostKey(t *testing.T, s Store) {
 		HostKey:     "  " + k1 + "\n",
 		Restricted:  true,
 	})
-	if err != nil || n1.HostKey != k1 || n1.Name != "host-node" || !n1.Restricted {
+	if err != nil || n1.Node.HostKey != k1 || n1.Node.Name != "host-node" || !n1.Node.Restricted || n1.RotatedFrom != "" {
 		t.Fatalf("EnrollNode(HostKey) = (%+v, %v)", n1, err)
 	}
 	r1, _, _ := s.Room(room.ID)
@@ -1416,7 +1417,7 @@ func testEnrollNodeHostKey(t *testing.T, s Store) {
 	// Re-enrolling with a different HostKey must NOT overwrite existing non-empty HostKey or bump Rev.
 	otherHK := newKey(t)
 	n1Again, err := s.EnrollNode(room.ID, k1, EnrollNodeOptions{HostKey: otherHK})
-	if err != nil || n1Again.HostKey != k1 {
+	if err != nil || n1Again.Node.HostKey != k1 || n1Again.RotatedFrom != "" {
 		t.Fatalf("re-enroll overwrote HostKey: (%+v, %v)", n1Again, err)
 	}
 	if r2, _, _ := s.Room(room.ID); r2.Rev != r1.Rev {
@@ -1425,15 +1426,244 @@ func testEnrollNodeHostKey(t *testing.T, s Store) {
 
 	// Existing node with empty HostKey gets backfilled on EnrollNode with HostKey.
 	k2 := newKey(t)
-	if n2, err := s.EnrollNode(room.ID, k2, EnrollNodeOptions{Name: "legacy-node"}); err != nil || n2.HostKey != "" {
+	if n2, err := s.EnrollNode(room.ID, k2, EnrollNodeOptions{Name: "legacy-node"}); err != nil || n2.Node.HostKey != "" {
 		t.Fatalf("EnrollNode(no HostKey) = (%+v, %v)", n2, err)
 	}
 	r3, _, _ := s.Room(room.ID)
 	n2Fill, err := s.EnrollNode(room.ID, k2, EnrollNodeOptions{HostKey: k2})
-	if err != nil || n2Fill.HostKey != k2 {
+	if err != nil || n2Fill.Node.HostKey != k2 || n2Fill.RotatedFrom != "" {
 		t.Fatalf("EnrollNode(backfill HostKey) = (%+v, %v)", n2Fill, err)
 	}
 	if r4, _, _ := s.Room(room.ID); r4.Rev != r3.Rev+1 {
 		t.Fatalf("backfill Rev = %d, want %d", r4.Rev, r3.Rev+1)
+	}
+}
+
+func TestLocalEnrollNodeRotateMatchingHostKey(t *testing.T) {
+	t.Parallel()
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	testEnrollNodeRotateMatchingHostKey(t, s)
+}
+
+func testEnrollNodeRotateMatchingHostKey(t *testing.T, s Store) {
+	t.Helper()
+	adminKey := newKey(t)
+	room, err := s.CreateRoomWithName(adminKey, "admin-dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRoomAdmin := newKey(t)
+	otherRoom, err := s.CreateRoomWithName(otherRoomAdmin, "other-dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Node-only legacy node with HostKey == hostKeyA rotated in-place:
+	//    preserves Name, HostKey, Restricted=false, Upstream, Added; releases oldKey.
+	oldNodeKey := newKey(t)
+	hostKeyA := newKey(t)
+	origRes, err := s.EnrollNode(room.ID, oldNodeKey, EnrollNodeOptions{
+		Name:       "workstation-a",
+		HostKey:    hostKeyA,
+		Restricted: false,
+		Upstream:   "now/ws-a",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origNode := origRes.Node
+	rBefore, _, _ := s.Room(room.ID)
+
+	// Stale ExpectedRev fails before matching/rotating.
+	if _, err := s.EnrollNode(room.ID, hostKeyA, EnrollNodeOptions{
+		ExpectedRev:           rBefore.Rev - 1,
+		HostKey:               hostKeyA,
+		Restricted:            true,
+		RotateMatchingHostKey: true,
+	}); !errors.Is(err, ErrRevMismatch) {
+		t.Fatalf("stale ExpectedRev = %v, want ErrRevMismatch", err)
+	}
+
+	// Rotate in-place (passing Restricted: true must preserve existing Restricted: false).
+	rotRes, err := s.EnrollNode(room.ID, hostKeyA, EnrollNodeOptions{
+		ExpectedRev:           rBefore.Rev,
+		HostKey:               "  " + hostKeyA + " host@workstation-a\n",
+		Restricted:            true,
+		SuffixOnClash:         true,
+		RotateMatchingHostKey: true,
+	})
+	if err != nil {
+		t.Fatalf("EnrollNode(rotate node-only): %v", err)
+	}
+	if rotRes.RotatedFrom != oldNodeKey {
+		t.Fatalf("RotatedFrom = %q, want %q", rotRes.RotatedFrom, oldNodeKey)
+	}
+	if rotRes.Node.Key != hostKeyA || rotRes.Node.Name != "workstation-a" || rotRes.Node.HostKey != hostKeyA ||
+		rotRes.Node.Restricted || rotRes.Node.Upstream != "now/ws-a" || !rotRes.Node.Added.Equal(origNode.Added) {
+		t.Fatalf("rotated node = %+v, want preserved fields from %+v", rotRes.Node, origNode)
+	}
+	rAfter, _, _ := s.Room(room.ID)
+	if rAfter.Rev != rBefore.Rev+1 || len(rAfter.Nodes) != 1 {
+		t.Fatalf("after rotate: rev=%d (want %d) nodes=%d (want 1)", rAfter.Rev, rBefore.Rev+1, len(rAfter.Nodes))
+	}
+	if lr, ok, err := s.Lookup(oldNodeKey); err != nil || ok {
+		t.Fatalf("Lookup(old node-only key) = (%+v, %v, %v), want miss", lr, ok, err)
+	}
+	if lr, ok, err := s.Lookup(hostKeyA); err != nil || !ok || !lr.IsNode() || lr.Node.Name != "workstation-a" {
+		t.Fatalf("Lookup(rotated hostKeyA) = (%+v, %v, %v)", lr, ok, err)
+	}
+
+	// 2. Dual Device+Node legacy node rotated in-place with explicit Name rename:
+	//    preserves Device entry & old dual key index, renames atomically, rejects taken name atomically.
+	dualKey := newKey(t)
+	if _, err := s.AddDevice(room.ID, dualKey, "workstation-b"); err != nil {
+		t.Fatal(err)
+	}
+	hostKeyB := newKey(t)
+	if _, err := s.EnrollNode(room.ID, dualKey, EnrollNodeOptions{
+		Name:       "workstation-b",
+		HostKey:    hostKeyB,
+		Restricted: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rBeforeDual, _, _ := s.Room(room.ID)
+
+	// Conflicting --name fails with ErrNameTaken without rotating or bumping Rev.
+	if _, err := s.EnrollNode(room.ID, hostKeyB, EnrollNodeOptions{
+		ExpectedRev:           rBeforeDual.Rev,
+		Name:                  "workstation-a",
+		HostKey:               hostKeyB,
+		Restricted:            false,
+		SuffixOnClash:         true,
+		RotateMatchingHostKey: true,
+	}); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("rotate with clashing name = %v, want ErrNameTaken", err)
+	}
+	if rUnchanged, _, _ := s.Room(room.ID); rUnchanged.Rev != rBeforeDual.Rev {
+		t.Fatalf("clashing rename bumped Rev %d -> %d", rBeforeDual.Rev, rUnchanged.Rev)
+	}
+	if lr, ok, _ := s.Lookup(hostKeyB); ok {
+		t.Fatalf("clashing rename rotated hostKeyB unexpectedly: %+v", lr)
+	}
+
+	// Valid --name atomically rotates & renames in a single Rev bump while preserving Device entry.
+	rotDual, err := s.EnrollNode(room.ID, hostKeyB, EnrollNodeOptions{
+		ExpectedRev:           rBeforeDual.Rev,
+		Name:                  "workstation-b-new",
+		HostKey:               hostKeyB,
+		Restricted:            false, // must preserve existing Restricted: true
+		SuffixOnClash:         true,
+		RotateMatchingHostKey: true,
+	})
+	if err != nil {
+		t.Fatalf("EnrollNode(rotate dual + rename): %v", err)
+	}
+	if rotDual.RotatedFrom != dualKey || rotDual.Node.Name != "workstation-b-new" || !rotDual.Node.Restricted || rotDual.Node.HostKey != hostKeyB {
+		t.Fatalf("rotDual = %+v, want RotatedFrom=dualKey Name=workstation-b-new Restricted=true", rotDual)
+	}
+	rAfterDual, _, _ := s.Room(room.ID)
+	if rAfterDual.Rev != rBeforeDual.Rev+1 {
+		t.Fatalf("dual rotate+rename Rev = %d, want %d", rAfterDual.Rev, rBeforeDual.Rev+1)
+	}
+	if lr, ok, err := s.Lookup(dualKey); err != nil || !ok || !lr.IsDevice() || lr.IsNode() || lr.Device.Name != "workstation-b" {
+		t.Fatalf("Lookup(dualKey) = (%+v, %v, %v), want Device-only workstation-b", lr, ok, err)
+	}
+	if lr, ok, err := s.Lookup(hostKeyB); err != nil || !ok || lr.IsDevice() || !lr.IsNode() || lr.Node.Name != "workstation-b-new" {
+		t.Fatalf("Lookup(hostKeyB) = (%+v, %v, %v), want Node-only workstation-b-new", lr, ok, err)
+	}
+
+	// 3. Multiple historical nodes sharing the same HostKey:
+	//    returns ErrAmbiguousHostKey deterministically without mutating or bumping Rev.
+	sharedHK := newKey(t)
+	dupKey1, dupKey2 := newKey(t), newKey(t)
+	if _, err := s.EnrollNode(room.ID, dupKey1, EnrollNodeOptions{Name: "dup-1", HostKey: sharedHK}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnrollNode(room.ID, dupKey2, EnrollNodeOptions{Name: "dup-2", HostKey: sharedHK}); err != nil {
+		t.Fatal(err)
+	}
+	rBeforeAmb, _, _ := s.Room(room.ID)
+	if _, err := s.EnrollNode(room.ID, sharedHK, EnrollNodeOptions{
+		ExpectedRev:           rBeforeAmb.Rev,
+		HostKey:               sharedHK,
+		Restricted:            true,
+		RotateMatchingHostKey: true,
+	}); !errors.Is(err, ErrAmbiguousHostKey) {
+		t.Fatalf("ambiguous HostKey = %v, want ErrAmbiguousHostKey", err)
+	}
+	if rAfterAmb, _, _ := s.Room(room.ID); rAfterAmb.Rev != rBeforeAmb.Rev || len(rAfterAmb.Nodes) != len(rBeforeAmb.Nodes) {
+		t.Fatalf("ambiguous HostKey mutated room: rev %d->%d nodes %d->%d", rBeforeAmb.Rev, rAfterAmb.Rev, len(rBeforeAmb.Nodes), len(rAfterAmb.Nodes))
+	}
+
+	// If one of the duplicate-HostKey nodes ALREADY uses sharedHK as its auth key,
+	// exact Node.Key idempotent lookup takes precedence over HostKey ambiguity.
+	if _, err := s.EnrollNode(room.ID, sharedHK, EnrollNodeOptions{Name: "dup-live", HostKey: sharedHK}); err != nil {
+		t.Fatal(err)
+	}
+	idemRes, err := s.EnrollNode(room.ID, sharedHK, EnrollNodeOptions{
+		HostKey:               sharedHK,
+		Restricted:            true,
+		RotateMatchingHostKey: true,
+	})
+	if err != nil || idemRes.Node.Name != "dup-live" || idemRes.RotatedFrom != "" {
+		t.Fatalf("exact Node.Key precedence = (%+v, %v), want dup-live RotatedFrom=\"\"", idemRes, err)
+	}
+
+	// 4. Cross-room isolation & ErrKeyTaken:
+	//    (a) HostKey matching a node in otherRoom must NOT rotate or affect otherRoom.
+	otherLegacyKey := newKey(t)
+	crossHK := newKey(t)
+	if _, err := s.EnrollNode(otherRoom.ID, otherLegacyKey, EnrollNodeOptions{Name: "other-box", HostKey: crossHK}); err != nil {
+		t.Fatal(err)
+	}
+	freshCross, err := s.EnrollNode(room.ID, crossHK, EnrollNodeOptions{
+		Name:                  "fresh-box",
+		HostKey:               crossHK,
+		Restricted:            true,
+		RotateMatchingHostKey: true,
+	})
+	if err != nil || freshCross.RotatedFrom != "" || freshCross.Node.Name != "fresh-box" || !freshCross.Node.Restricted {
+		t.Fatalf("cross-room fresh enroll = (%+v, %v)", freshCross, err)
+	}
+	if lr, ok, err := s.Lookup(otherLegacyKey); err != nil || !ok || lr.Room.ID != otherRoom.ID || lr.Node.Name != "other-box" {
+		t.Fatalf("otherRoom node unexpectedly mutated: (%+v, %v, %v)", lr, ok, err)
+	}
+
+	//    (b) Key already belonging to otherRoom fails with ErrKeyTaken even if room has a node with matching HostKey.
+	takenKey := newKey(t)
+	if _, err := s.EnrollNode(otherRoom.ID, takenKey, EnrollNodeOptions{Name: "taken-elsewhere"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnrollNode(room.ID, newKey(t), EnrollNodeOptions{Name: "same-hk-here", HostKey: takenKey}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnrollNode(room.ID, takenKey, EnrollNodeOptions{
+		HostKey:               takenKey,
+		Restricted:            true,
+		RotateMatchingHostKey: true,
+	}); !errors.Is(err, ErrKeyTaken) {
+		t.Fatalf("other-room key with matching HostKey = %v, want ErrKeyTaken", err)
+	}
+
+	// 5. Default RotateMatchingHostKey=false does NOT rotate an existing HostKey node.
+	noRotLegacy := newKey(t)
+	noRotHK := newKey(t)
+	if _, err := s.EnrollNode(room.ID, noRotLegacy, EnrollNodeOptions{Name: "keep-separate", HostKey: noRotHK}); err != nil {
+		t.Fatal(err)
+	}
+	sepRes, err := s.EnrollNode(room.ID, noRotHK, EnrollNodeOptions{
+		Name:       "new-separate",
+		HostKey:    noRotHK,
+		Restricted: true,
+	})
+	if err != nil || sepRes.RotatedFrom != "" || sepRes.Node.Name != "new-separate" {
+		t.Fatalf("RotateMatchingHostKey=false = (%+v, %v)", sepRes, err)
+	}
+	if lr, ok, err := s.Lookup(noRotLegacy); err != nil || !ok || !lr.IsNode() || lr.Node.Name != "keep-separate" {
+		t.Fatalf("legacy node unexpectedly rotated when flag=false: (%+v, %v, %v)", lr, ok, err)
 	}
 }

@@ -349,12 +349,13 @@ func (s *Server) cmdTicket(sess ssh.Session, key string, opts connectOpts, exist
 		hostKey = key
 	}
 	nd, err := s.Mesh.EnrollNode(claims.RoomID, key, store.EnrollNodeOptions{
-		ExpectedRev:   claims.ExpectedRev,
-		Name:          opts.name,
-		HostKey:       hostKey,
-		Restricted:    claims.isRestricted(),
-		Upstream:      upstream,
-		SuffixOnClash: true,
+		ExpectedRev:           claims.ExpectedRev,
+		Name:                  opts.name,
+		HostKey:               hostKey,
+		Restricted:            claims.isRestricted(),
+		Upstream:              upstream,
+		SuffixOnClash:         true,
+		RotateMatchingHostKey: opts.enrollOnly && hostKey != "",
 	})
 	if err != nil {
 		s.metrics.IncPairAttempt(ticketErrorResult(err))
@@ -406,6 +407,8 @@ func ticketErrorResult(err error) string {
 		return "key_taken"
 	case errors.Is(err, store.ErrNameTaken):
 		return "name_taken"
+	case errors.Is(err, store.ErrAmbiguousHostKey):
+		return "ambiguous_host_key"
 	case errors.Is(err, store.ErrUnavailable):
 		return "unavailable"
 	default:
@@ -430,6 +433,8 @@ func ticketReason(err error, roomID string) string {
 		return "this machine's key already belongs to another room"
 	case errors.Is(err, store.ErrNameTaken):
 		return "that node name is already used in this room"
+	case errors.Is(err, store.ErrAmbiguousHostKey):
+		return "multiple nodes in this room share this machine's host key; remove duplicate nodes before re-enrolling"
 	case errors.Is(err, store.ErrUnavailable):
 		return store.ErrUnavailable.Error()
 	}
