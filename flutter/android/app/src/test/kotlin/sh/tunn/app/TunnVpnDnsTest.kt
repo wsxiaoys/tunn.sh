@@ -8,6 +8,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.ArgumentMatchers.any
+import org.mockito.ArgumentMatchers.anyBoolean
 import org.mockito.ArgumentMatchers.anyInt
 import org.mockito.ArgumentMatchers.anyString
 import org.mockito.Mockito.mock
@@ -155,6 +156,54 @@ class TunnVpnDnsTest {
         verify(builder32, never()).addRoute("0.0.0.0", 0)
         verify(builder32, times(expectedSplit.size)).addRoute(anyString(), anyInt())
         verify(builder32, never()).excludeRoute(any(IpPrefix::class.java))
+    }
+
+    @Test
+    fun configureMeteredSetsUnmeteredOnApi29PlusAndSkipsBelowApi29() {
+        for (sdkInt in listOf(Build.VERSION_CODES.Q, Build.VERSION_CODES.TIRAMISU, 35)) {
+            val builder = mock(VpnService.Builder::class.java)
+            TunnVpnService.configureMetered(builder, sdkInt = sdkInt)
+            verify(builder, times(1)).setMetered(false)
+            verify(builder, never()).setMetered(true)
+        }
+
+        for (sdkInt in listOf(Build.VERSION_CODES.N, Build.VERSION_CODES.P)) {
+            val builder = mock(VpnService.Builder::class.java)
+            TunnVpnService.configureMetered(builder, sdkInt = sdkInt)
+            verify(builder, never()).setMetered(anyBoolean())
+        }
+    }
+
+    @Test
+    fun configureTunBuilderConfiguresMeteredAndPreservesAppRoutingInvariants() {
+        for (sdkInt in listOf(Build.VERSION_CODES.Q, Build.VERSION_CODES.TIRAMISU, 35)) {
+            val builder = mock(VpnService.Builder::class.java)
+            TunnVpnService.configureTunBuilder(builder, sdkInt = sdkInt)
+
+            verify(builder).setSession("tunn.sh")
+            verify(builder).setMtu(TunnVpnService.VPN_MTU)
+            verify(builder).addAddress(TunnVpnService.VPN_ADDRESS, TunnVpnService.VPN_PREFIX_LENGTH)
+            verify(builder).addDnsServer(TunnVpnService.VPN_DNS)
+            verify(builder).setBlocking(false)
+            verify(builder, times(1)).setMetered(false)
+            verify(builder, never()).setMetered(true)
+            verify(builder, never()).addDisallowedApplication(anyString())
+            verify(builder, never()).setUnderlyingNetworks(any())
+        }
+
+        for (sdkInt in listOf(Build.VERSION_CODES.N, Build.VERSION_CODES.P)) {
+            val builder = mock(VpnService.Builder::class.java)
+            TunnVpnService.configureTunBuilder(builder, sdkInt = sdkInt)
+
+            verify(builder).setSession("tunn.sh")
+            verify(builder).setMtu(TunnVpnService.VPN_MTU)
+            verify(builder).addAddress(TunnVpnService.VPN_ADDRESS, TunnVpnService.VPN_PREFIX_LENGTH)
+            verify(builder).addDnsServer(TunnVpnService.VPN_DNS)
+            verify(builder).setBlocking(false)
+            verify(builder, never()).setMetered(anyBoolean())
+            verify(builder, never()).addDisallowedApplication(anyString())
+            verify(builder, never()).setUnderlyingNetworks(any())
+        }
     }
 
     @Test

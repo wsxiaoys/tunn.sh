@@ -292,6 +292,48 @@ class TunnVpnService : VpnService() {
         }
 
         /**
+         * Marks the VPN interface as unmetered on Android 10+ (API 29+) so the
+         * OS dynamically inherits meteredness from the underlying physical
+         * network (unmetered on Wi-Fi, metered on cellular) instead of
+         * defaulting to metered for all traffic.
+         *
+         * Skipped on API 24-28 where [VpnService.Builder.setMetered] does not
+         * exist.
+         */
+        internal fun configureMetered(
+            builder: Builder,
+            sdkInt: Int = Build.VERSION.SDK_INT,
+        ) {
+            if (sdkInt >= Build.VERSION_CODES.Q) {
+                builder.setMetered(false)
+            }
+        }
+
+        /**
+         * Applies TUN interface parameters, routes, and meteredness settings to
+         * [builder] before [Builder.establish].
+         *
+         * Intentionally leaves `setUnderlyingNetworks` unset (default `null`)
+         * so Android inherits meteredness from the active physical network, and
+         * never calls `addDisallowedApplication` because the in-app WebView
+         * must route through the VPN for `*.tunn` and Exit Nodes while
+         * `libtunn` outbound sockets already bypass TUN via [VpnService.protect].
+         */
+        internal fun configureTunBuilder(
+            builder: Builder,
+            sdkInt: Int = Build.VERSION.SDK_INT,
+        ): Builder {
+            builder.setSession("tunn.sh")
+            builder.setMtu(VPN_MTU)
+            builder.addAddress(VPN_ADDRESS, VPN_PREFIX_LENGTH)
+            builder.addDnsServer(VPN_DNS)
+            builder.setBlocking(false)
+            configureRoutes(builder, sdkInt)
+            configureMetered(builder, sdkInt)
+            return builder
+        }
+
+        /**
          * Computes the minimal, sorted, non-overlapping list of IPv4 CIDRs
          * covering `0.0.0.0/0` minus [excluded].
          */
@@ -511,13 +553,7 @@ class TunnVpnService : VpnService() {
     }
 
     internal fun establishTun(): ParcelFileDescriptor? {
-        val builder = Builder()
-            .setSession("tunn.sh")
-            .setMtu(VPN_MTU)
-            .addAddress(VPN_ADDRESS, VPN_PREFIX_LENGTH)
-            .addDnsServer(VPN_DNS)
-            .setBlocking(false)
-        configureRoutes(builder)
+        val builder = configureTunBuilder(Builder())
         return builder.establish()
     }
 
