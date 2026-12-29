@@ -38,13 +38,17 @@ func dial(t *testing.T, srv *innerServer, key ssh.Signer) (*ssh.Client, error) {
 		t.Fatal(err)
 	}
 	defer l.Close()
+	served := make(chan struct{})
 	go func() {
+		defer close(served)
 		if a, err := l.Accept(); err == nil {
 			srv.serveConn(a)
 		}
 	}()
 	b, err := net.Dial("tcp", l.Addr().String())
 	if err != nil {
+		_ = l.Close()
+		<-served
 		t.Fatal(err)
 	}
 	c, chans, reqs, err := ssh.NewClientConn(b, "test", &ssh.ClientConfig{
@@ -53,11 +57,16 @@ func dial(t *testing.T, srv *innerServer, key ssh.Signer) (*ssh.Client, error) {
 		HostKeyCallback: ssh.FixedHostKey(srv.hostKey.PublicKey()),
 	})
 	if err != nil {
-		b.Close()
+		_ = b.Close()
+		_ = l.Close()
+		<-served
 		return nil, err
 	}
 	cl := ssh.NewClient(c, chans, reqs)
-	t.Cleanup(func() { cl.Close() })
+	t.Cleanup(func() {
+		_ = cl.Close()
+		<-served
+	})
 	return cl, nil
 }
 

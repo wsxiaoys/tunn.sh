@@ -220,6 +220,7 @@ func TestSampleMuxerTabsSkipsHerdrPaneCurrent(t *testing.T) {
 func TestTermStateWorkspaceAndCwd(t *testing.T) {
 	dirA := t.TempDir()
 	dirB := t.TempDir()
+	wantA, wantB := tildeCollapsed(dirA), tildeCollapsed(dirB)
 
 	t.Run("hc keeps workspace empty and populates cwd/cwd_label", func(t *testing.T) {
 		srv := muxertest.StartFakeHCServer(t,
@@ -232,11 +233,11 @@ func TestTermStateWorkspaceAndCwd(t *testing.T) {
 		if len(st.Tabs) != 2 {
 			t.Fatalf("len(st.Tabs) = %d, want 2", len(st.Tabs))
 		}
-		if st.Tabs[0].Workspace != "" || st.Tabs[0].WorkspaceLabel != "" || st.Tabs[0].Cwd != dirA || st.Tabs[0].CwdLabel != filepath.Base(dirA) {
-			t.Errorf("tab[0] = (ws=%q wsLbl=%q cwd=%q cwdLbl=%q), want empty ws and cwd=(%q, %q)", st.Tabs[0].Workspace, st.Tabs[0].WorkspaceLabel, st.Tabs[0].Cwd, st.Tabs[0].CwdLabel, dirA, filepath.Base(dirA))
+		if st.Tabs[0].Workspace != "" || st.Tabs[0].WorkspaceLabel != "" || st.Tabs[0].Cwd != wantA || st.Tabs[0].CwdLabel != filepath.Base(dirA) {
+			t.Errorf("tab[0] = (ws=%q wsLbl=%q cwd=%q cwdLbl=%q), want empty ws and cwd=(%q, %q)", st.Tabs[0].Workspace, st.Tabs[0].WorkspaceLabel, st.Tabs[0].Cwd, st.Tabs[0].CwdLabel, wantA, filepath.Base(dirA))
 		}
-		if st.Tabs[1].Workspace != "" || st.Tabs[1].WorkspaceLabel != "" || st.Tabs[1].Cwd != dirB || st.Tabs[1].CwdLabel != filepath.Base(dirB) {
-			t.Errorf("tab[1] = (ws=%q wsLbl=%q cwd=%q cwdLbl=%q), want empty ws and cwd=(%q, %q)", st.Tabs[1].Workspace, st.Tabs[1].WorkspaceLabel, st.Tabs[1].Cwd, st.Tabs[1].CwdLabel, dirB, filepath.Base(dirB))
+		if st.Tabs[1].Workspace != "" || st.Tabs[1].WorkspaceLabel != "" || st.Tabs[1].Cwd != wantB || st.Tabs[1].CwdLabel != filepath.Base(dirB) {
+			t.Errorf("tab[1] = (ws=%q wsLbl=%q cwd=%q cwdLbl=%q), want empty ws and cwd=(%q, %q)", st.Tabs[1].Workspace, st.Tabs[1].WorkspaceLabel, st.Tabs[1].Cwd, st.Tabs[1].CwdLabel, wantB, filepath.Base(dirB))
 		}
 	})
 
