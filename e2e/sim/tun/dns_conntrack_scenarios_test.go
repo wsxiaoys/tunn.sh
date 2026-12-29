@@ -5,7 +5,10 @@ package tunsim
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"fmt"
+	"io"
+	"net"
 	"net/netip"
 	"strings"
 	"sync"
@@ -370,4 +373,271 @@ func TestTunSimLongLivedStreamsAcrossSwitchAndClose(t *testing.T) {
 			st.ActiveUDP == 0 &&
 			st.ActiveTCP == 0
 	})
+}
+
+// TestTunSimBypassDNSChaosFaultModes exercises bypass DNS fault modes
+// end-to-end through tunSim:
+//  1. SERVFAIL/REFUSED failover from primary to IPv6 literal backup upstream
+//     while Fake-IP TypeA/TypeAAAA/TypeHTTPS NODATA isolation stays intact;
+//  2. Blackholed TCP/53 upstream failing over to healthy IPv6 backup TCP upstream;
+//  3. Reflected QR=1 response packets sent to virtual DNS dropped silently.
+func TestTunSimBypassDNSChaosFaultModes(t *testing.T) {
+	t.Parallel()
+
+	backupV6 := startMockUpstreamDNSV6(t, [4]byte{127, 0, 0, 1})
+
+	opts := defaultTunSimOptions(605)
+	primary := startMockUpstreamDNS(t, 605, [4]byte{127, 0, 0, 1}, netip.MustParseAddr("::1").As16())
+	opts.upstreamDNS = primary.addr + "," + backupV6.addr
+
+	sim := newTunSim(t, opts)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	sim.withAMPsDisabled(func() {
+		if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.HostKeyLine}); err != nil {
+			t.Fatalf("Select(exit-a): %v", err)
+		}
+	})
+
+	// Primary SERVFAIL and REFUSED must fail over to IPv6 literal backup upstream.
+	for _, tc := range []struct {
+		name  string
+		fault dnsFaultMode
+	}{
+		{"SERVFAIL", dnsFaultSERVFAIL},
+		{"REFUSED", dnsFaultREFUSED},
+	} {
+		primary.SetFault(tc.fault)
+		ip, rcode, err := sim.clientStack.QueryDNSAWithRCode(ctx, directTestHost)
+		if err != nil || rcode != dnsmessage.RCodeSuccess || ip != netip.MustParseAddr("127.0.0.1") {
+			t.Fatalf("%s failover: ip=%v rcode=%v err=%v, want 127.0.0.1 NOERROR", tc.name, ip, rcode, err)
+		}
+		// Fake-IP TypeA + TypeAAAA/TypeHTTPS NODATA remain intact.
+		fakeIP, fakeRCode, err := sim.clientStack.QueryDNSAWithRCode(ctx, publicEchoHost)
+		if err != nil || fakeRCode != dnsmessage.RCodeSuccess || !tun.DefaultFakeIPPrefix.Contains(fakeIP) {
+			t.Fatalf("%s Fake-IP TypeA: ip=%v rcode=%v err=%v", tc.name, fakeIP, fakeRCode, err)
+		}
+		for _, qtype := range []dnsmessage.Type{dnsmessage.TypeAAAA, dnsmessage.Type(65)} {
+			msg, err := sim.clientStack.QueryDNSRaw(ctx, publicEchoHost, qtype)
+			if err != nil || msg.RCode != dnsmessage.RCodeSuccess || len(msg.Answers) != 0 {
+				t.Fatalf("%s Fake-IP qtype=%d NODATA: rcode=%v answers=%d err=%v", tc.name, qtype, msg.RCode, len(msg.Answers), err)
+			}
+		}
+	}
+	primary.SetFault(dnsFaultNone)
+
+	// Reflected QR=1 packet sent to 198.18.0.1:53 must be silently dropped.
+	beforeDirectQ := len(primary.Queries()) + len(backupV6.Queries())
+	beforeFakeAllocs := sim.eng.Stats().FakeIPAlloc
+	for _, dom := range []string{directTestHost, "qr1-exit-chaos.example"} {
+		b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+			ID:       0x7171,
+			Response: true,
+			RCode:    dnsmessage.RCodeSuccess,
+		})
+		_ = b.StartQuestions()
+		_ = b.Question(dnsmessage.Question{
+			Name:  dnsmessage.MustNewName(dom + "."),
+			Type:  dnsmessage.TypeA,
+			Class: dnsmessage.ClassINET,
+		})
+		rawQR1, err := b.Finish()
+		if err != nil {
+			t.Fatal(err)
+		}
+		uconn, err := sim.clientStack.DialUDP(tun.DefaultDNSAddr, 53)
+		if err != nil {
+			t.Fatalf("DialUDP DNS: %v", err)
+		}
+		_ = uconn.SetDeadline(time.Now().Add(200 * time.Millisecond))
+		if _, err := uconn.Write(rawQR1); err != nil {
+			_ = uconn.Close()
+			t.Fatalf("Write QR=1: %v", err)
+		}
+		buf := make([]byte, 512)
+		if n, rerr := uconn.Read(buf); rerr == nil && n > 0 {
+			_ = uconn.Close()
+			t.Fatalf("reflected QR=1 packet for %s received %d-byte reply, want silent drop", dom, n)
+		}
+		_ = uconn.Close()
+	}
+	if got := len(primary.Queries()) + len(backupV6.Queries()); got != beforeDirectQ {
+		t.Fatalf("QR=1 packet forwarded upstream: before=%d after=%d", beforeDirectQ, got)
+	}
+	if got := sim.eng.Stats().FakeIPAlloc; got != beforeFakeAllocs {
+		t.Fatalf("QR=1 packet allocated Fake-IP: before=%d after=%d", beforeFakeAllocs, got)
+	}
+
+	// Blackholed TCP/53 primary must fail over to healthy backup TCP/53 upstream.
+	blackholeTCP, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = blackholeTCP.Close() })
+	go func() {
+		for {
+			c, err := blackholeTCP.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				<-ctx.Done()
+			}(c)
+		}
+	}()
+
+	healthyTCP, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = healthyTCP.Close() })
+	go func() {
+		for {
+			c, err := healthyTCP.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				var lb [2]byte
+				if _, err := io.ReadFull(conn, lb[:]); err != nil {
+					return
+				}
+				n := int(binary.BigEndian.Uint16(lb[:]))
+				req := make([]byte, n)
+				if _, err := io.ReadFull(conn, req); err != nil {
+					return
+				}
+				var p dnsmessage.Parser
+				hdr, err := p.Start(req)
+				if err != nil {
+					return
+				}
+				q, err := p.Question()
+				if err != nil {
+					return
+				}
+				b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+					ID:                 hdr.ID,
+					Response:           true,
+					RecursionDesired:   hdr.RecursionDesired,
+					RecursionAvailable: true,
+					RCode:              dnsmessage.RCodeSuccess,
+				})
+				_ = b.StartQuestions()
+				_ = b.Question(q)
+				_ = b.StartAnswers()
+				_ = b.AResource(dnsmessage.ResourceHeader{
+					Name:  q.Name,
+					Type:  dnsmessage.TypeA,
+					Class: dnsmessage.ClassINET,
+					TTL:   60,
+				}, dnsmessage.AResource{A: [4]byte{127, 0, 0, 1}})
+				resp, err := b.Finish()
+				if err != nil {
+					return
+				}
+				var out [2]byte
+				binary.BigEndian.PutUint16(out[:], uint16(len(resp)))
+				_, _ = conn.Write(append(out[:], resp...))
+			}(c)
+		}
+	}()
+
+	optsTCP := defaultTunSimOptions(606)
+	optsTCP.upstreamDNS = blackholeTCP.Addr().String() + "," + healthyTCP.Addr().String()
+	simTCP := newTunSim(t, optsTCP)
+
+	tconn, err := simTCP.clientStack.DialTCP(ctx, tun.DefaultDNSAddr, 53)
+	if err != nil {
+		t.Fatalf("DialTCP/53: %v", err)
+	}
+	defer tconn.Close()
+	_ = tconn.SetDeadline(time.Now().Add(6 * time.Second))
+	qb := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x3131, RecursionDesired: true})
+	_ = qb.StartQuestions()
+	_ = qb.Question(dnsmessage.Question{
+		Name:  dnsmessage.MustNewName(directTestHost + "."),
+		Type:  dnsmessage.TypeA,
+		Class: dnsmessage.ClassINET,
+	})
+	rawQ, err := qb.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var qlen [2]byte
+	binary.BigEndian.PutUint16(qlen[:], uint16(len(rawQ)))
+	if _, err := tconn.Write(append(qlen[:], rawQ...)); err != nil {
+		t.Fatalf("write TCP DNS query: %v", err)
+	}
+	var rlen [2]byte
+	if _, err := io.ReadFull(tconn, rlen[:]); err != nil {
+		t.Fatalf("read TCP DNS len: %v", err)
+	}
+	rbuf := make([]byte, int(binary.BigEndian.Uint16(rlen[:])))
+	if _, err := io.ReadFull(tconn, rbuf); err != nil {
+		t.Fatalf("read TCP DNS body: %v", err)
+	}
+	var tmsg dnsmessage.Message
+	if err := tmsg.Unpack(rbuf); err != nil {
+		t.Fatalf("Unpack TCP DNS resp: %v", err)
+	}
+	if tmsg.RCode != dnsmessage.RCodeSuccess || len(tmsg.Answers) != 1 || tmsg.Answers[0].Body.(*dnsmessage.AResource).A != [4]byte{127, 0, 0, 1} {
+		t.Fatalf("TCP DNS blackhole failover: rcode=%v answers=%+v, want 127.0.0.1 NOERROR", tmsg.RCode, tmsg.Answers)
+	}
+
+	sim.osRouter.AssertNoLoops(t, "bypass-dns-chaos")
+	simTCP.osRouter.AssertNoLoops(t, "bypass-dns-tcp-chaos")
+	closeSimPromptly(t, simTCP, 5*time.Second)
+	closeSimPromptly(t, sim, 5*time.Second)
+}
+
+func startMockUpstreamDNSV6(t *testing.T, answerV4 [4]byte) *mockUpstreamDNS {
+	t.Helper()
+	pc, err := net.ListenPacket("udp6", "[::1]:0")
+	if err != nil {
+		t.Fatalf("listen mock upstream DNS v6: %v", err)
+	}
+	m := &mockUpstreamDNS{
+		addr:         pc.LocalAddr().String(),
+		pc:           pc,
+		answerV4:     answerV4,
+		answerV6:     netip.MustParseAddr("::1").As16(),
+		closed:       make(chan struct{}),
+		domainFaults: make(map[string]dnsFaultMode),
+		records:      make(map[string][]netip.Addr),
+	}
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		buf := make([]byte, 4096)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			var p dnsmessage.Parser
+			hdr, err := p.Start(buf[:n])
+			if err != nil {
+				continue
+			}
+			q, err := p.Question()
+			if err != nil {
+				continue
+			}
+			qname := strings.ToLower(strings.TrimSuffix(q.Name.String(), "."))
+			m.mu.Lock()
+			m.queries = append(m.queries, qname)
+			m.mu.Unlock()
+			resp, ok := m.buildResponse(hdr, q, qname, dnsFaultNone, nil)
+			if !ok {
+				continue
+			}
+			_, _ = pc.WriteTo(resp, addr)
+		}
+	}()
+	t.Cleanup(func() { m.Close() })
+	return m
 }

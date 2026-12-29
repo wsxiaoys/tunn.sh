@@ -275,6 +275,18 @@ func startPooledSession(ctx context.Context, pool *RelayPool, rc *relayConn, ses
 // nil, and retries once if the pooled connection was already dead before any
 // line arrived.
 func RoomWatch(ctx context.Context, cfg RelayClientConfig, onLine func(line []byte)) error {
+	return RoomWatchWithHostKey(ctx, cfg, func(line []byte, _ string) {
+		if onLine != nil {
+			onLine(line)
+		}
+	})
+}
+
+// RoomWatchWithHostKey opens `info --json --watch` on the pooled relay
+// connection for cfg and delivers each newline-delimited JSON snapshot line
+// along with the relay server's observed (or verified) SSH host key in OpenSSH
+// authorized_keys form.
+func RoomWatchWithHostKey(ctx context.Context, cfg RelayClientConfig, onLine func(line []byte, hostKey string)) error {
 	cfg, key, unkeyed, err := preparePooledCfg(cfg)
 	if err != nil {
 		return err
@@ -385,7 +397,7 @@ func RoomWatch(ctx context.Context, cfg RelayClientConfig, onLine func(line []by
 				gotLine = true
 				rc.touch()
 				if onLine != nil {
-					onLine(line)
+					onLine(line, rc.hostKey)
 				}
 			case <-ctx.Done():
 				go func() { _ = sess.Close() }()

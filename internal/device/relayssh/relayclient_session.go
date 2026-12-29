@@ -58,7 +58,7 @@ func relayConnDead(err error) bool {
 	if errors.Is(err, errSessionAbandoned) {
 		return false
 	}
-	if errors.Is(err, errRelayConnStalled) {
+	if errors.Is(err, errRelayConnStalled) || errors.Is(err, errSignalMuxDead) {
 		return true
 	}
 	// The relay answered and refused the channel: the connection is fine.
@@ -195,7 +195,7 @@ func withRelay[T any](c *RelayClient, ctx context.Context, fn func(rc *relayConn
 	if err == nil || ctx.Err() != nil || !relayConnDead(err) {
 		return v, wrapRelayRefusal(err)
 	}
-	if errors.Is(err, errRelayConnStalled) {
+	if errors.Is(err, errRelayConnStalled) || errors.Is(err, errSignalMuxDead) {
 		c.cfg.Pool.retire(rc)
 	} else {
 		c.cfg.Pool.drop(rc)

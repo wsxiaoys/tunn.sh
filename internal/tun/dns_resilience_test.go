@@ -515,3 +515,455 @@ func TestEffectiveUpstreamDNSServersDualStackAndLoopFilter(t *testing.T) {
 	// Guard against unused errors import check.
 	_ = errors.New
 }
+
+func startRCodeMockUpstreamDNS(t *testing.T, network, listenAddr string, rcode dnsmessage.RCode, answerIP [4]byte) (string, *atomic.Int32) {
+	t.Helper()
+	pc, err := net.ListenPacket(network, listenAddr)
+	if err != nil {
+		t.Fatalf("listen %s %s: %v", network, listenAddr, err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	var hits atomic.Int32
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, raddr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			hits.Add(1)
+			var p dnsmessage.Parser
+			hdr, err := p.Start(buf[:n])
+			if err != nil {
+				continue
+			}
+			q, err := p.Question()
+			if err != nil {
+				continue
+			}
+			var resp []byte
+			if rcode == dnsmessage.RCodeSuccess && q.Type == dnsmessage.TypeA {
+				resp, err = buildAResponse(hdr, q, answerIP, 60)
+			} else {
+				resp, err = buildEmptyDNSResponse(hdr, q, true, rcode)
+			}
+			if err != nil {
+				continue
+			}
+			_, _ = pc.WriteTo(resp, raddr)
+		}
+	}()
+	return pc.LocalAddr().String(), &hits
+}
+
+func startMockTCPUpstreamDNS(t *testing.T, network, listenAddr string, rcode dnsmessage.RCode, answerIP [4]byte) (string, *atomic.Int32) {
+	t.Helper()
+	ln, err := net.Listen(network, listenAddr)
+	if err != nil {
+		t.Fatalf("listen tcp %s %s: %v", network, listenAddr, err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	var hits atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			hits.Add(1)
+			go func(conn net.Conn) {
+				defer conn.Close()
+				req, err := readDNSMessageTCP(conn)
+				if err != nil {
+					return
+				}
+				var p dnsmessage.Parser
+				hdr, err := p.Start(req)
+				if err != nil {
+					return
+				}
+				q, err := p.Question()
+				if err != nil {
+					return
+				}
+				var resp []byte
+				if rcode == dnsmessage.RCodeSuccess && q.Type == dnsmessage.TypeA {
+					resp, err = buildAResponse(hdr, q, answerIP, 60)
+				} else {
+					resp, err = buildEmptyDNSResponse(hdr, q, true, rcode)
+				}
+				if err != nil {
+					return
+				}
+				_ = writeDNSMessageTCP(conn, resp)
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), &hits
+}
+
+type spoofInjectPacketConn struct {
+	net.PacketConn
+	spoofPC  net.PacketConn
+	spoofIP  [4]byte
+	injected atomic.Bool
+}
+
+func (c *spoofInjectPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	n, err := c.PacketConn.WriteTo(p, addr)
+	if err == nil && c.injected.CompareAndSwap(false, true) {
+		var parser dnsmessage.Parser
+		if hdr, perr := parser.Start(p); perr == nil {
+			if q, qerr := parser.Question(); qerr == nil {
+				if spoofResp, berr := buildAResponse(hdr, q, c.spoofIP, 60); berr == nil {
+					_, _ = c.spoofPC.WriteTo(spoofResp, c.PacketConn.LocalAddr())
+				}
+			}
+		}
+	}
+	return n, err
+}
+
+func TestBypassDNSRejectsSpoofedSourceAndReflectedPackets(t *testing.T) {
+	t.Parallel()
+
+	t.Run("spoofed_udp_source_port_rejected", func(t *testing.T) {
+		t.Parallel()
+		wantIP := [4]byte{203, 0, 113, 55}
+		spoofIP := [4]byte{192, 0, 2, 99}
+
+		realPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen real udp4: %v", err)
+		}
+		t.Cleanup(func() { _ = realPC.Close() })
+		go func() {
+			buf := make([]byte, 4096)
+			for {
+				n, raddr, err := realPC.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				var p dnsmessage.Parser
+				hdr, err := p.Start(buf[:n])
+				if err != nil {
+					continue
+				}
+				q, err := p.Question()
+				if err != nil {
+					continue
+				}
+				resp, err := buildAResponse(hdr, q, wantIP, 60)
+				if err != nil {
+					continue
+				}
+				time.Sleep(60 * time.Millisecond)
+				_, _ = realPC.WriteTo(resp, raddr)
+			}
+		}()
+
+		spoofPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen spoof udp4: %v", err)
+		}
+		t.Cleanup(func() { _ = spoofPC.Close() })
+
+		h := &dnsHandler{
+			upstreamDNS: realPC.LocalAddr().String(),
+			listenDirectUDPFn: func(ctx context.Context, network string, protectFD func(int) error) (net.PacketConn, error) {
+				pc, err := listenDirectUDP(ctx, network, protectFD)
+				if err != nil {
+					return nil, err
+				}
+				return &spoofInjectPacketConn{
+					PacketConn: pc,
+					spoofPC:    spoofPC,
+					spoofIP:    spoofIP,
+				}, nil
+			},
+		}
+
+		raw := buildRawDNSQuery(t, 0x1234, "spoof-check.example", dnsmessage.TypeA)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		resp, err := h.forwardUpstreamUDP(ctx, raw)
+		if err != nil {
+			t.Fatalf("forwardUpstreamUDP: %v", err)
+		}
+		var msg dnsmessage.Message
+		if err := msg.Unpack(resp); err != nil {
+			t.Fatalf("Unpack: %v", err)
+		}
+		if len(msg.Answers) != 1 || msg.Answers[0].Body.(*dnsmessage.AResource).A != wantIP {
+			t.Fatalf("got answer %+v, want real upstream %v (spoof %v must be rejected)", msg.Answers, wantIP, spoofIP)
+		}
+	})
+
+	t.Run("reflected_qr1_dropped_by_handler", func(t *testing.T) {
+		t.Parallel()
+		upstreamAddr, hits := startRCodeMockUpstreamDNS(t, "udp4", "127.0.0.1:0", dnsmessage.RCodeSuccess, [4]byte{198, 51, 100, 1})
+		router := exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll})
+		router.SetDirectHosts([]string{"direct-reflect.example"})
+		pool, err := newFakeIPPool(DefaultFakeIPPrefix, DefaultDNSAddr, DefaultLocalAddr, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fakeAllocs atomic.Uint64
+		h := &dnsHandler{
+			router:      router,
+			fakeIPs:     pool,
+			upstreamDNS: upstreamAddr,
+			fakeAllocs:  &fakeAllocs,
+		}
+
+		buildQR1 := func(domain string) []byte {
+			b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+				ID:       0x4242,
+				Response: true,
+				RCode:    dnsmessage.RCodeSuccess,
+			})
+			_ = b.StartQuestions()
+			_ = b.Question(dnsmessage.Question{
+				Name:  dnsmessage.MustNewName(domain + "."),
+				Type:  dnsmessage.TypeA,
+				Class: dnsmessage.ClassINET,
+			})
+			raw, err := b.Finish()
+			if err != nil {
+				t.Fatal(err)
+			}
+			return raw
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		for _, domain := range []string{"exit-reflect.example", "direct-reflect.example"} {
+			for _, overTCP := range []bool{false, true} {
+				resp, err := h.HandleQuery(ctx, buildQR1(domain), overTCP)
+				if err != nil || len(resp) != 0 {
+					t.Fatalf("QR=1 packet (%s overTCP=%v) was not dropped: len(resp)=%d err=%v", domain, overTCP, len(resp), err)
+				}
+			}
+		}
+		if got := hits.Load(); got != 0 {
+			t.Fatalf("upstream received %d reflected QR=1 packets, want 0", got)
+		}
+		if got := fakeAllocs.Load(); got != 0 {
+			t.Fatalf("fakeAllocs = %d for QR=1 packets, want 0", got)
+		}
+	})
+
+	t.Run("reflected_qr0_from_upstream_ignored", func(t *testing.T) {
+		t.Parallel()
+		wantIP := [4]byte{203, 0, 113, 66}
+		pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = pc.Close() })
+		go func() {
+			buf := make([]byte, 4096)
+			for {
+				n, raddr, err := pc.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				_, _ = pc.WriteTo(buf[:n], raddr)
+				var p dnsmessage.Parser
+				hdr, err := p.Start(buf[:n])
+				if err != nil {
+					continue
+				}
+				q, err := p.Question()
+				if err != nil {
+					continue
+				}
+				resp, err := buildAResponse(hdr, q, wantIP, 60)
+				if err != nil {
+					continue
+				}
+				time.Sleep(20 * time.Millisecond)
+				_, _ = pc.WriteTo(resp, raddr)
+			}
+		}()
+
+		h := &dnsHandler{upstreamDNS: pc.LocalAddr().String()}
+		raw := buildRawDNSQuery(t, 0x5678, "qr0-reflect.example", dnsmessage.TypeA)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		resp, err := h.forwardUpstreamUDP(ctx, raw)
+		if err != nil {
+			t.Fatalf("forwardUpstreamUDP: %v", err)
+		}
+		var msg dnsmessage.Message
+		if err := msg.Unpack(resp); err != nil {
+			t.Fatalf("Unpack: %v", err)
+		}
+		if !msg.Response || len(msg.Answers) != 1 || msg.Answers[0].Body.(*dnsmessage.AResource).A != wantIP {
+			t.Fatalf("got Response=%v answers=%+v, want Response=true and %v", msg.Response, msg.Answers, wantIP)
+		}
+	})
+}
+
+func TestBypassDNSFailoverOnSERVFAILAndREFUSED(t *testing.T) {
+	t.Parallel()
+	wantIP := [4]byte{198, 51, 100, 77}
+
+	for _, tc := range []struct {
+		name  string
+		rcode dnsmessage.RCode
+	}{
+		{"SERVFAIL", dnsmessage.RCodeServerFailure},
+		{"REFUSED", dnsmessage.RCodeRefused},
+	} {
+		t.Run("udp_"+tc.name+"_fails_over_to_backup", func(t *testing.T) {
+			t.Parallel()
+			primary, pHits := startRCodeMockUpstreamDNS(t, "udp4", "127.0.0.1:0", tc.rcode, [4]byte{})
+			backup, bHits := startRCodeMockUpstreamDNS(t, "udp4", "127.0.0.1:0", dnsmessage.RCodeSuccess, wantIP)
+			h := &dnsHandler{upstreamDNS: primary + "," + backup}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			resp, err := h.forwardUpstreamUDP(ctx, buildRawDNSQuery(t, 0x1111, "failover.example", dnsmessage.TypeA))
+			if err != nil {
+				t.Fatalf("forwardUpstreamUDP: %v", err)
+			}
+			var msg dnsmessage.Message
+			if err := msg.Unpack(resp); err != nil {
+				t.Fatalf("Unpack: %v", err)
+			}
+			if msg.RCode != dnsmessage.RCodeSuccess || len(msg.Answers) != 1 || msg.Answers[0].Body.(*dnsmessage.AResource).A != wantIP {
+				t.Fatalf("got rcode=%v answers=%+v (pHits=%d bHits=%d), want backup %v", msg.RCode, msg.Answers, pHits.Load(), bHits.Load(), wantIP)
+			}
+		})
+
+		t.Run("tcp_"+tc.name+"_fails_over_to_backup", func(t *testing.T) {
+			t.Parallel()
+			primary, pHits := startMockTCPUpstreamDNS(t, "tcp4", "127.0.0.1:0", tc.rcode, [4]byte{})
+			backup, bHits := startMockTCPUpstreamDNS(t, "tcp4", "127.0.0.1:0", dnsmessage.RCodeSuccess, wantIP)
+			h := &dnsHandler{upstreamDNS: primary + "," + backup}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			resp, err := h.forwardUpstreamTCP(ctx, buildRawDNSQuery(t, 0x1112, "failover-tcp.example", dnsmessage.TypeA))
+			if err != nil {
+				t.Fatalf("forwardUpstreamTCP: %v", err)
+			}
+			var msg dnsmessage.Message
+			if err := msg.Unpack(resp); err != nil {
+				t.Fatalf("Unpack: %v", err)
+			}
+			if msg.RCode != dnsmessage.RCodeSuccess || len(msg.Answers) != 1 || msg.Answers[0].Body.(*dnsmessage.AResource).A != wantIP {
+				t.Fatalf("got rcode=%v answers=%+v (pHits=%d bHits=%d), want backup %v", msg.RCode, msg.Answers, pHits.Load(), bHits.Load(), wantIP)
+			}
+		})
+	}
+
+	t.Run("single_upstream_REFUSED_preserved_and_NXDOMAIN_no_failover", func(t *testing.T) {
+		t.Parallel()
+		refusedUDP, _ := startRCodeMockUpstreamDNS(t, "udp4", "127.0.0.1:0", dnsmessage.RCodeRefused, [4]byte{})
+		hRef := &dnsHandler{upstreamDNS: refusedUDP}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		resp, err := hRef.forwardUpstreamUDP(ctx, buildRawDNSQuery(t, 0x1113, "refused.example", dnsmessage.TypeA))
+		if err != nil {
+			t.Fatalf("single REFUSED err=%v", err)
+		}
+		var msg dnsmessage.Message
+		if err := msg.Unpack(resp); err != nil {
+			t.Fatalf("Unpack: %v", err)
+		}
+		if msg.RCode != dnsmessage.RCodeRefused {
+			t.Fatalf("single REFUSED rcode=%v, want REFUSED", msg.RCode)
+		}
+
+		nxUDP, _ := startRCodeMockUpstreamDNS(t, "udp4", "127.0.0.1:0", dnsmessage.RCodeNameError, [4]byte{})
+		backupUDP, bHits := startRCodeMockUpstreamDNS(t, "udp4", "127.0.0.1:0", dnsmessage.RCodeSuccess, wantIP)
+		hNX := &dnsHandler{upstreamDNS: nxUDP + "," + backupUDP}
+		resp, err = hNX.forwardUpstreamUDP(ctx, buildRawDNSQuery(t, 0x1114, "nx.example", dnsmessage.TypeA))
+		if err != nil {
+			t.Fatalf("NXDOMAIN err=%v", err)
+		}
+		msg = dnsmessage.Message{}
+		if err := msg.Unpack(resp); err != nil {
+			t.Fatalf("Unpack: %v", err)
+		}
+		if msg.RCode != dnsmessage.RCodeNameError || bHits.Load() != 0 {
+			t.Fatalf("NXDOMAIN rcode=%v backupHits=%d, want NXDOMAIN and 0", msg.RCode, bHits.Load())
+		}
+	})
+}
+
+func TestBypassDNSTCPBlackholePrimaryFailsOverToBackup(t *testing.T) {
+	t.Parallel()
+	wantIP := [4]byte{198, 51, 100, 89}
+
+	t.Run("accept_and_stall_primary", func(t *testing.T) {
+		t.Parallel()
+		blackholeAddr, bHits := startBlackholeTCP(t)
+		healthyAddr, hHits := startMockTCPUpstreamDNS(t, "tcp4", "127.0.0.1:0", dnsmessage.RCodeSuccess, wantIP)
+		h := &dnsHandler{upstreamDNS: blackholeAddr + "," + healthyAddr}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		resp, err := h.forwardUpstreamTCP(ctx, buildRawDNSQuery(t, 0x2221, "tcp-blackhole.example", dnsmessage.TypeA))
+		if err != nil {
+			t.Fatalf("forwardUpstreamTCP failed instead of failing over (blackholeHits=%d healthyHits=%d): %v", bHits.Load(), hHits.Load(), err)
+		}
+		var msg dnsmessage.Message
+		if err := msg.Unpack(resp); err != nil {
+			t.Fatalf("Unpack: %v", err)
+		}
+		if len(msg.Answers) != 1 || msg.Answers[0].Body.(*dnsmessage.AResource).A != wantIP {
+			t.Fatalf("answers=%+v, want %v", msg.Answers, wantIP)
+		}
+	})
+
+	t.Run("dial_blackhole_primary", func(t *testing.T) {
+		t.Parallel()
+		healthyAddr, _ := startMockTCPUpstreamDNS(t, "tcp4", "127.0.0.1:0", dnsmessage.RCodeSuccess, wantIP)
+		h := &dnsHandler{
+			upstreamDNS: "192.0.2.1:53," + healthyAddr,
+			dialDirectTCPFn: func(ctx context.Context, addr string, protectFD func(int) error) (net.Conn, error) {
+				if addr == "192.0.2.1:53" {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return dialDirectTCP(ctx, addr, protectFD)
+			},
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		resp, err := h.forwardUpstreamTCP(ctx, buildRawDNSQuery(t, 0x2222, "tcp-dial-blackhole.example", dnsmessage.TypeA))
+		if err != nil {
+			t.Fatalf("forwardUpstreamTCP dial-blackhole failover failed: %v", err)
+		}
+		var msg dnsmessage.Message
+		if err := msg.Unpack(resp); err != nil {
+			t.Fatalf("Unpack: %v", err)
+		}
+		if len(msg.Answers) != 1 || msg.Answers[0].Body.(*dnsmessage.AResource).A != wantIP {
+			t.Fatalf("answers=%+v, want %v", msg.Answers, wantIP)
+		}
+	})
+}
+
+func TestBypassDNSIPv6LiteralUpstreamFormatting(t *testing.T) {
+	t.Parallel()
+	h := &dnsHandler{
+		dnsAddr:     DefaultDNSAddr,
+		localAddr:   DefaultLocalAddr,
+		upstreamDNS: "[2606:4700:4700::1111], [2001:4860:4860::8888]:, 2400:3200::1, [::1]:5353, [::], [::ffff:198.18.0.1]",
+	}
+	got := h.effectiveUpstreamDNSServers()
+	want := []string{
+		"[2606:4700:4700::1111]:53",
+		"[2001:4860:4860::8888]:53",
+		"[2400:3200::1]:53",
+		"[::1]:5353",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("effectiveUpstreamDNSServers() = %v, want %v", got, want)
+	}
+}

@@ -48,9 +48,12 @@ type writeResult struct {
 	err error
 }
 
+const defaultChannelPipeCloseWriteTimeout = 250 * time.Millisecond
+
 type writeReq struct {
-	data []byte
-	res  chan writeResult
+	data       []byte
+	closeWrite bool
+	res        chan writeResult
 }
 
 // channelPipe adapts an ssh.Channel (which has a half-close) to duplex and
@@ -70,8 +73,9 @@ type channelPipe struct {
 	onClose   func()
 
 	// Optional clock test seams (default time.Now / time.AfterFunc).
-	now       func() time.Time
-	afterFunc func(time.Duration, func()) func() bool
+	now               func() time.Time
+	afterFunc         func(time.Duration, func()) func() bool
+	closeWriteTimeout time.Duration
 
 	dlMu       sync.Mutex
 	dlStop     func() bool
@@ -264,6 +268,11 @@ func (p *channelPipe) writeLoop() {
 		case <-p.closedCh:
 			return
 		case req := <-p.writeCh:
+			if req.closeWrite {
+				err := p.ch.CloseWrite()
+				req.res <- writeResult{err: err}
+				continue
+			}
 			n, err := p.ch.Write(req.data)
 			req.res <- writeResult{n: n, err: err}
 			if err != nil {
@@ -336,13 +345,70 @@ func (p *channelPipe) Write(b []byte) (int, error) {
 	}
 }
 
+func (p *channelPipe) effectiveCloseWriteTimeout() time.Duration {
+	if p.closeWriteTimeout > 0 {
+		return p.closeWriteTimeout
+	}
+	return defaultChannelPipeCloseWriteTimeout
+}
+
 func (p *channelPipe) CloseWrite() error {
 	select {
 	case <-p.closedCh:
 		return p.closeErr()
 	default:
 	}
-	return p.ch.CloseWrite()
+
+	p.writeOnce.Do(func() { go p.writeLoop() })
+
+	timedOut := make(chan struct{})
+	stopTimer := p.clockAfterFunc(p.effectiveCloseWriteTimeout(), func() {
+		close(timedOut)
+	})
+	defer stopTimer()
+
+	res := make(chan writeResult, 1)
+	req := writeReq{closeWrite: true, res: res}
+
+	select {
+	case <-p.closedCh:
+		return p.closeErr()
+	case <-p.writeDone:
+		return p.writeClosedErr()
+	case <-timedOut:
+		return os.ErrDeadlineExceeded
+	case p.writeCh <- req:
+	}
+
+	select {
+	case <-p.closedCh:
+		return p.closeErr()
+	case r := <-res:
+		if r.err != nil {
+			select {
+			case <-p.closedCh:
+				return p.closeErr()
+			default:
+			}
+		}
+		return r.err
+	case <-p.writeDone:
+		select {
+		case r := <-res:
+			if r.err != nil {
+				select {
+				case <-p.closedCh:
+					return p.closeErr()
+				default:
+				}
+			}
+			return r.err
+		default:
+			return p.writeClosedErr()
+		}
+	case <-timedOut:
+		return os.ErrDeadlineExceeded
+	}
 }
 
 func (p *channelPipe) Close() error {

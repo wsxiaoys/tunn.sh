@@ -337,6 +337,7 @@ type tunSimOptions struct {
 	udpIdleTimeout time.Duration
 	fakeIPPoolSize int
 	maxUDPSessions int
+	upstreamDNS    string
 }
 
 func defaultTunSimOptions(seed int64) tunSimOptions {
@@ -537,7 +538,12 @@ func newTunSim(t *testing.T, opts tunSimOptions) *tunSim {
 		MTU:            tun.DefaultMTU,
 		FakeIPPoolSize: opts.fakeIPPoolSize,
 		MaxInFlightUDP: opts.maxUDPSessions,
-		UpstreamDNS:    s.upstreamDNS.addr,
+		UpstreamDNS: func() string {
+			if opts.upstreamDNS != "" {
+				return opts.upstreamDNS
+			}
+			return s.upstreamDNS.addr
+		}(),
 		ProtectFD:      s.osRouter.ProtectFD,
 		Router:         s.routeRouter,
 		Exit:           s.client,

@@ -123,6 +123,7 @@ type Client struct {
 	closed         bool
 	paired         bool
 	authGen        uint64
+	activePair     *pairOp
 	pairCtx        context.Context
 	pairCancel     context.CancelFunc
 	proxies        map[*Proxy]struct{}
@@ -141,7 +142,7 @@ type Client struct {
 
 	// Unexported test seams; production defaults are wired in Open.
 	roomInfoFn          func(ctx context.Context, cfg relayssh.RelayClientConfig) ([]byte, string, error)
-	roomWatchFn         func(ctx context.Context, cfg relayssh.RelayClientConfig, onLine func([]byte)) error
+	roomWatchFn         func(ctx context.Context, cfg relayssh.RelayClientConfig, onLine func([]byte, string)) error
 	nodeDialer          exitdial.NodeDialer
 	dialExitFn          func(ctx context.Context, node exit.ExitNode) (exit.DialResult, error)
 	dialExitPeerRelayFn func(ctx context.Context, node exit.ExitNode) (exit.DialResult, error)
@@ -306,7 +307,7 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 			Self:  deviceName,
 		},
 		roomInfoFn:  relayssh.RoomInfoWithHostKey,
-		roomWatchFn: relayssh.RoomWatch,
+		roomWatchFn: relayssh.RoomWatchWithHostKey,
 		nowFn:       time.Now,
 	}
 	dialer := c.newDialer(relay, signer, hostKey, hostKeyPin)
@@ -316,7 +317,7 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 	c.dialExitPeerRelayFn = dialer.DialExitPeerRelay
 	c.dialExitDirectFn = dialer.DialExitDirect
 	c.nodePool = exitdial.NewNodePool(exitdial.NodePoolConfig{
-		Dialer: dialer,
+		Dialer: &clientNodeDialer{c: c},
 	})
 	return c, nil
 }
@@ -448,12 +449,17 @@ func (c *Client) Nodes(ctx context.Context) ([]Node, error) {
 		return nil, ErrNotPaired
 	}
 	gen := c.authGen
+	pairCtx := c.pairCtx
 	roomInfoFn := c.roomInfoFn
 	c.mu.RUnlock()
 
 	reqCtx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(c.ctx, cancel)
 	defer stop()
+	if pairCtx != nil {
+		stopPair := context.AfterFunc(pairCtx, cancel)
+		defer stopPair()
+	}
 	defer cancel()
 
 	out, observedHostKey, err := roomInfoFn(reqCtx, c.relayClientConfig("", ""))
@@ -498,27 +504,48 @@ func (c *Client) WatchNodes(ctx context.Context, fn func([]byte)) error {
 		return ErrNotPaired
 	}
 	gen := c.authGen
+	pairCtx := c.pairCtx
 	roomWatchFn := c.roomWatchFn
 	c.mu.RUnlock()
 
 	watchCtx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(c.ctx, cancel)
 	defer stop()
+	if pairCtx != nil {
+		stopPair := context.AfterFunc(pairCtx, cancel)
+		defer stopPair()
+	}
 	defer cancel()
 
-	err := roomWatchFn(watchCtx, c.relayClientConfig("", ""), func(line []byte) {
+	err := roomWatchFn(watchCtx, c.relayClientConfig("", ""), func(line []byte, observedHostKey string) {
+		if pairCtx != nil && pairCtx.Err() != nil {
+			return
+		}
 		if payload, parseErr := parseRoomInfo(line); parseErr == nil {
-			c.applyRoomInfo(watchCtx, gen, payload, "")
+			c.applyRoomInfo(watchCtx, gen, payload, observedHostKey)
+		} else if strings.TrimSpace(observedHostKey) != "" {
+			c.observeRelayHostKey(watchCtx, gen, observedHostKey)
 		}
 		if fn != nil {
+			if pairCtx != nil && pairCtx.Err() != nil {
+				return
+			}
 			fn(line)
 		}
 	})
 	if ctx.Err() != nil {
 		return nil
 	}
-	if err != nil && c.ctx.Err() != nil {
+	if c.ctx.Err() != nil {
 		return ErrClosed
+	}
+	if pairCtx != nil && pairCtx.Err() != nil {
+		c.mu.RLock()
+		paired := c.paired
+		c.mu.RUnlock()
+		if !paired {
+			return ErrNotPaired
+		}
 	}
 	return err
 }
@@ -577,12 +604,20 @@ func (c *Client) Close() error {
 		c.mu.Lock()
 		c.closed = true
 		c.cancel()
+		var activePairCancel context.CancelFunc
+		if c.activePair != nil {
+			activePairCancel = c.activePair.cancel
+			c.activePair = nil
+		}
 		pairCancel := c.pairCancel
 		c.pairCancel = nil
 		c.pairCtx = nil
 		proxies := c.takeProxiesLocked()
 		np := c.nodePool
 		c.mu.Unlock()
+		if activePairCancel != nil {
+			activePairCancel()
+		}
 		if pairCancel != nil {
 			pairCancel()
 		}
@@ -617,7 +652,7 @@ func (c *Client) applyRoomInfo(ctx context.Context, gen uint64, payload roomInfo
 	now := c.nowFn()
 
 	var (
-		oldNodePool  *exitdial.NodePool
+		resetPool    *exitdial.NodePool
 		needTOFUSave bool
 	)
 
@@ -637,26 +672,7 @@ func (c *Client) applyRoomInfo(ctx context.Context, gen uint64, payload roomInfo
 		c.status.RelayHostKey = observedHostKey
 	}
 
-	if c.store != nil && !c.explicitHostKeyPin && c.hostKey == nil && strings.TrimSpace(observedHostKey) != "" {
-		if cb, fp, line, err := parseHostKeyPin(observedHostKey); err == nil && cb != nil {
-			c.hostKey = cb
-			c.hostKeyPin = fp
-			c.hostKeyLine = line
-
-			d := c.newDialer(c.relay, c.signer, c.hostKey, c.hostKeyPin)
-			c.dialer = d
-			c.nodeDialer = d
-			c.dialExitFn = d.DialExit
-			c.dialExitPeerRelayFn = d.DialExitPeerRelay
-			c.dialExitDirectFn = d.DialExitDirect
-			oldNodePool = c.nodePool
-			c.nodePool = exitdial.NewNodePool(exitdial.NodePoolConfig{Dialer: d})
-
-			if c.privateKeyPEM != "" {
-				needTOFUSave = true
-			}
-		}
-	}
+	resetPool, needTOFUSave = c.pinTOFUHostKeyLocked(observedHostKey)
 
 	c.nodePool.UpdateNodes(entries)
 	c.nodes = slices.Clone(payload.Nodes)
@@ -664,12 +680,60 @@ func (c *Client) applyRoomInfo(ctx context.Context, gen uint64, payload roomInfo
 	c.status.LastSync = now
 	c.mu.Unlock()
 
-	if oldNodePool != nil {
-		oldNodePool.Close()
+	if resetPool != nil {
+		resetPool.Reset()
 	}
 	if needTOFUSave {
 		c.persistTOFUState(ctx, gen)
 	}
+}
+
+func (c *Client) observeRelayHostKey(ctx context.Context, gen uint64, observedHostKey string) {
+	trimmed := strings.TrimSpace(observedHostKey)
+	if trimmed == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.closed || !c.paired || c.authGen != gen {
+		c.mu.Unlock()
+		return
+	}
+	c.status.RelayHostKey = observedHostKey
+	resetPool, needTOFUSave := c.pinTOFUHostKeyLocked(observedHostKey)
+	c.mu.Unlock()
+
+	if resetPool != nil {
+		resetPool.Reset()
+	}
+	if needTOFUSave {
+		c.persistTOFUState(ctx, gen)
+	}
+}
+
+func (c *Client) pinTOFUHostKeyLocked(observedHostKey string) (resetPool *exitdial.NodePool, needTOFUSave bool) {
+	if c.explicitHostKeyPin || c.hostKey != nil || strings.TrimSpace(observedHostKey) == "" {
+		return nil, false
+	}
+	cb, fp, line, err := parseHostKeyPin(observedHostKey)
+	if err != nil || cb == nil {
+		return nil, false
+	}
+	c.hostKey = cb
+	c.hostKeyPin = fp
+	c.hostKeyLine = line
+
+	d := c.newDialer(c.relay, c.signer, c.hostKey, c.hostKeyPin)
+	c.dialer = d
+	c.nodeDialer = d
+	c.dialExitFn = d.DialExit
+	c.dialExitPeerRelayFn = d.DialExitPeerRelay
+	c.dialExitDirectFn = d.DialExitDirect
+	resetPool = c.nodePool
+
+	if c.store != nil && c.privateKeyPEM != "" {
+		needTOFUSave = true
+	}
+	return resetPool, needTOFUSave
 }
 
 func (c *Client) persistTOFUState(ctx context.Context, gen uint64) {

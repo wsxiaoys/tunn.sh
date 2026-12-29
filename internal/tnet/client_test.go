@@ -421,12 +421,12 @@ func TestWatchNodes(t *testing.T) {
 
 	// 1) Lines forwarded verbatim, valid JSON updates table/Status, ctx cancel returns nil.
 	var received []string
-	c.roomWatchFn = func(ctx context.Context, cfg relayssh.RelayClientConfig, onLine func([]byte)) error {
+	c.roomWatchFn = func(ctx context.Context, cfg relayssh.RelayClientConfig, onLine func([]byte, string)) error {
 		if cfg.Pool != c.RelayPool() {
 			t.Error("WatchNodes did not pass client's scoped RelayPool")
 		}
-		onLine([]byte(garbageLine))
-		onLine([]byte(validLine))
+		onLine([]byte(garbageLine), "")
+		onLine([]byte(validLine), "")
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -459,7 +459,7 @@ func TestWatchNodes(t *testing.T) {
 
 	// 2) Stream error is returned when ctx is not canceled.
 	streamErr := errors.New("stream broken")
-	c.roomWatchFn = func(_ context.Context, _ relayssh.RelayClientConfig, _ func([]byte)) error {
+	c.roomWatchFn = func(_ context.Context, _ relayssh.RelayClientConfig, _ func([]byte, string)) error {
 		return streamErr
 	}
 	if err := c.WatchNodes(context.Background(), nil); !errors.Is(err, streamErr) {
@@ -643,8 +643,8 @@ func TestCloseIdempotentAndNoGoroutineLeak(t *testing.T) {
 		t.Fatalf("Nodes: %v", err)
 	}
 
-	c.roomWatchFn = func(ctx context.Context, _ relayssh.RelayClientConfig, onLine func([]byte)) error {
-		onLine([]byte(`{"room":"r","self":"s","nodes":[]}`))
+	c.roomWatchFn = func(ctx context.Context, _ relayssh.RelayClientConfig, onLine func([]byte, string)) error {
+		onLine([]byte(`{"room":"r","self":"s","nodes":[]}`), "")
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -776,10 +776,10 @@ func TestWatchNodesIgnoresNonRoomJSON(t *testing.T) {
 	errObj := `{"error":"permission denied"}`
 
 	var received []string
-	c.roomWatchFn = func(ctx context.Context, _ relayssh.RelayClientConfig, onLine func([]byte)) error {
-		onLine([]byte(validLine))
-		onLine([]byte(emptyObj))
-		onLine([]byte(errObj))
+	c.roomWatchFn = func(ctx context.Context, _ relayssh.RelayClientConfig, onLine func([]byte, string)) error {
+		onLine([]byte(validLine), "")
+		onLine([]byte(emptyObj), "")
+		onLine([]byte(errObj), "")
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -921,5 +921,81 @@ func TestSetNodesAndApplyRoomInfoRaceWithClose(t *testing.T) {
 	// After Close, nodePool must not have been repopulated.
 	if _, _, ok := c.nodePool.Lookup("box"); ok {
 		t.Fatal("nodePool was repopulated after Close")
+	}
+}
+
+func TestWatchNodesStopsOnLogout(t *testing.T) {
+	t.Parallel()
+	signer, _ := newEd25519Signer(t)
+	c, err := Open(context.Background(), Config{Signer: signer})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer c.Close()
+
+	started := make(chan struct{})
+	c.roomWatchFn = func(ctx context.Context, _ relayssh.RelayClientConfig, onLine func([]byte, string)) error {
+		onLine([]byte(`{"room":"r1","self":"dev","nodes":[]}`), "")
+		close(started)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- c.WatchNodes(context.Background(), nil)
+	}()
+
+	<-started
+	if err := c.Logout(context.Background()); err != nil {
+		t.Fatalf("Logout: %v", err)
+	}
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, ErrNotPaired) {
+			t.Fatalf("WatchNodes after Logout = %v, want ErrNotPaired", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("WatchNodes ignored Logout and did not exit promptly")
+	}
+}
+
+func TestInitialNodesWithoutStorePinsTOFUInMemory(t *testing.T) {
+	t.Parallel()
+	signer, _ := newEd25519Signer(t)
+	_, relayKeyLine1 := newEd25519Signer(t)
+	pub1, _, _, _, err := ssh.ParseAuthorizedKey([]byte(relayKeyLine1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFP := ssh.FingerprintSHA256(pub1)
+
+	c, err := Open(context.Background(), Config{Signer: signer, Relay: "relay.example"})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer c.Close()
+
+	c.roomInfoFn = func(_ context.Context, _ relayssh.RelayClientConfig) ([]byte, string, error) {
+		return []byte(`{"room":"r1","self":"dev","nodes":[]}`), relayKeyLine1, nil
+	}
+	if _, err := c.Nodes(context.Background()); err != nil {
+		t.Fatalf("Nodes 1: %v", err)
+	}
+	if c.hostKey == nil || c.hostKeyPin != wantFP {
+		t.Fatalf("initial Nodes without Store did not pin TOFU in memory: hostKey=%v pin=%q want=%q", c.hostKey, c.hostKeyPin, wantFP)
+	}
+
+	var seenPin string
+	c.roomInfoFn = func(_ context.Context, cfg relayssh.RelayClientConfig) ([]byte, string, error) {
+		seenPin = cfg.HostKeyPin
+		return []byte(`{"room":"r1","self":"dev","nodes":[]}`), relayKeyLine1, nil
+	}
+	if _, err := c.Nodes(context.Background()); err != nil {
+		t.Fatalf("Nodes 2: %v", err)
+	}
+	if seenPin != wantFP {
+		t.Fatalf("second Nodes got HostKeyPin=%q, want %q", seenPin, wantFP)
 	}
 }

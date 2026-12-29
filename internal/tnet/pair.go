@@ -68,11 +68,17 @@ type PairOptions struct {
 	OnPending func(fingerprint string)
 }
 
+type pairOp struct {
+	cancel context.CancelFunc
+	gen    uint64
+}
+
 type parsedPairingLink struct {
-	secret    string
-	origin    string
-	pairURL   string
-	relayHost string
+	secret            string
+	origin            string
+	pairURL           string
+	relayHost         string
+	explicitRelayHost string
 }
 
 func parsePairingLink(raw string) (parsedPairingLink, error) {
@@ -100,19 +106,25 @@ func parsePairingLink(raw string) (parsedPairingLink, error) {
 	}
 
 	relayRaw := strings.TrimSpace(frag.Get("relay"))
-	if relayRaw == "" {
+	explicitRelay := relayRaw != ""
+	if !explicitRelay {
 		relayRaw = defaultPairingRelay
 	}
-	pairURL, relayHost, err := parsePairRelayURL(relayRaw)
+	pairURL, relayHost, relayHostname, err := parsePairRelayURL(relayRaw)
 	if err != nil {
 		return parsedPairingLink{}, err
 	}
+	var explicitRelayHost string
+	if explicitRelay {
+		explicitRelayHost = relayHostname
+	}
 
 	return parsedPairingLink{
-		secret:    secret,
-		origin:    pairingOrigin(u),
-		pairURL:   pairURL,
-		relayHost: relayHost,
+		secret:            secret,
+		origin:            pairingOrigin(u),
+		pairURL:           pairURL,
+		relayHost:         relayHost,
+		explicitRelayHost: explicitRelayHost,
 	}, nil
 }
 
@@ -128,20 +140,20 @@ func pairingOrigin(u *url.URL) string {
 	return "https://" + host
 }
 
-func parsePairRelayURL(relay string) (pairURL, relayHost string, err error) {
+func parsePairRelayURL(relay string) (pairURL, relayHost, relayHostname string, err error) {
 	ru, err := url.Parse(relay)
 	if err != nil || (ru.Scheme != "ws" && ru.Scheme != "wss") || ru.Hostname() == "" {
-		return "", "", errors.New("tnet: pairing link names an invalid relay (expected ws:// or wss://)")
+		return "", "", "", errors.New("tnet: pairing link names an invalid relay (expected ws:// or wss://)")
 	}
 	base := strings.TrimRight(relay, "/")
 	full := base + relayproto.PathPair
 	pu, err := url.Parse(full)
 	if err != nil {
-		return "", "", fmt.Errorf("tnet: invalid pairing relay URL: %w", err)
+		return "", "", "", fmt.Errorf("tnet: invalid pairing relay URL: %w", err)
 	}
 	relayHost = wsHostHeader(pu)
 	pu.Host = relayHost
-	return pu.String(), relayHost, nil
+	return pu.String(), relayHost, pu.Hostname(), nil
 }
 
 func wsHostHeader(u *url.URL) string {
@@ -194,16 +206,31 @@ func (c *Client) Pair(ctx context.Context, opts PairOptions) (Status, error) {
 	defer stop()
 	defer cancel()
 
-	c.mu.RLock()
-	if c.closed {
-		c.mu.RUnlock()
+	c.mu.Lock()
+	if c.closed || c.ctx.Err() != nil {
+		c.mu.Unlock()
 		return Status{}, ErrClosed
 	}
+	if c.activePair != nil {
+		c.mu.Unlock()
+		return Status{}, errors.New("tnet: pairing already in progress")
+	}
+	startGen := c.authGen
 	signer := c.signer
 	privPEM := c.privateKeyPEM
 	defaultLabel := c.status.Self
 	existingRelay := c.relay
-	c.mu.RUnlock()
+	op := &pairOp{cancel: cancel, gen: startGen}
+	c.activePair = op
+	c.mu.Unlock()
+
+	defer func() {
+		c.mu.Lock()
+		if c.activePair == op {
+			c.activePair = nil
+		}
+		c.mu.Unlock()
+	}()
 
 	if signer == nil {
 		_, priv, err := ed25519.GenerateKey(rand.Reader)
@@ -293,6 +320,9 @@ gotWelcome:
 	_ = wsConn.Close(websocket.StatusNormalClosure, "")
 
 	newRelay := strings.TrimSpace(welcome.Jump)
+	if newRelay == "" && link.explicitRelayHost != "" {
+		newRelay = link.explicitRelayHost
+	}
 	if newRelay == "" {
 		newRelay = existingRelay
 	}
@@ -307,6 +337,11 @@ gotWelcome:
 		c.mu.RUnlock()
 		c.storeMu.Unlock()
 		return Status{}, ErrClosed
+	}
+	if c.authGen != startGen || pairCtx.Err() != nil {
+		c.mu.RUnlock()
+		c.storeMu.Unlock()
+		return Status{}, c.pairErr(ctx, context.Canceled)
 	}
 	newHostKey := c.hostKey
 	newHostKeyPin := c.hostKeyPin
@@ -342,6 +377,11 @@ gotWelcome:
 		c.storeMu.Unlock()
 		return Status{}, ErrClosed
 	}
+	if c.authGen != startGen {
+		c.mu.Unlock()
+		c.storeMu.Unlock()
+		return Status{}, c.pairErr(ctx, context.Canceled)
+	}
 	c.signer = signer
 	c.privateKeyPEM = privPEM
 	c.relay = newRelay
@@ -357,7 +397,7 @@ gotWelcome:
 	c.dialExitPeerRelayFn = d.DialExitPeerRelay
 	c.dialExitDirectFn = d.DialExitDirect
 	oldNodePool := c.nodePool
-	c.nodePool = exitdial.NewNodePool(exitdial.NodePoolConfig{Dialer: d})
+	c.nodePool = exitdial.NewNodePool(exitdial.NodePoolConfig{Dialer: &clientNodeDialer{c: c}})
 	c.nodes = nil
 	c.status = Status{
 		Relay: newRelay,
@@ -366,6 +406,9 @@ gotWelcome:
 	}
 	c.paired = true
 	c.authGen++
+	if c.activePair == op {
+		c.activePair = nil
+	}
 	oldPairCancel := c.pairCancel
 	c.pairCtx, c.pairCancel = context.WithCancel(c.ctx)
 	oldProxies := c.takeProxiesLocked()
@@ -442,9 +485,14 @@ func (c *Client) Logout(ctx context.Context) error {
 	c.dialExitPeerRelayFn = d.DialExitPeerRelay
 	c.dialExitDirectFn = d.DialExitDirect
 	oldNodePool := c.nodePool
-	c.nodePool = exitdial.NewNodePool(exitdial.NodePoolConfig{Dialer: d})
+	c.nodePool = exitdial.NewNodePool(exitdial.NodePoolConfig{Dialer: &clientNodeDialer{c: c}})
 	c.paired = false
 	c.authGen++
+	var oldActivePairCancel context.CancelFunc
+	if c.activePair != nil {
+		oldActivePairCancel = c.activePair.cancel
+		c.activePair = nil
+	}
 	oldPairCancel := c.pairCancel
 	c.pairCancel = nil
 	c.pairCtx = nil
@@ -457,6 +505,9 @@ func (c *Client) Logout(ctx context.Context) error {
 
 	c.storeMu.Unlock()
 
+	if oldActivePairCancel != nil {
+		oldActivePairCancel()
+	}
 	if oldPairCancel != nil {
 		oldPairCancel()
 	}
@@ -476,6 +527,9 @@ func (c *Client) pairErr(callerCtx context.Context, err error) error {
 	}
 	if c.ctx.Err() != nil {
 		return ErrClosed
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
 	}
 	return err
 }
