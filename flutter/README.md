@@ -20,8 +20,10 @@ lives in the tunn.sh monorepo under `./flutter` so its protocol changes
   `VpnService` on Android).
 - End-to-end encrypted **Push notifications** and opt-in **Live Activities /
   Live Status** for coding-agent alerts.
-- On-device Ed25519 key identity stored in the platform Keychain/Keystore
-  (create a room directly or pair with an existing room via QR code / link).
+- Hardware-backed on-device NIST P-256 key identity (Apple Secure Enclave on
+  iOS/macOS, Android StrongBox/TEE on Android 12+ / API 31+) with automatic
+  software Ed25519 fallback in the platform Keychain/Keystore (create a room
+  directly or pair with an existing room via QR code / link).
 - Trusted host-key management with explicit fingerprint review.
 - Built-in terminal themes, font sizing, palette choices, and on-screen key row.
 
