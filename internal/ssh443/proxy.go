@@ -66,6 +66,11 @@ func relayHostPortFromWSURL(rawURL string) string {
 // unified caller signer resolver (ResolveCallerSigners). The first identity
 // the relay accepts wins and its live net.Conn is returned.
 func DialWithOptions(ctx context.Context, raw string, opts DialOptions) (net.Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := withHandshakeTimeout(ctx)
+	defer cancel()
 	var resolverOpts CallerSignerOptions
 	if opts.SignerOptions != nil {
 		resolverOpts = *opts.SignerOptions

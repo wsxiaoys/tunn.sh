@@ -2,6 +2,7 @@ package relayssh
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -60,15 +61,19 @@ func newSSH443RelayHarness(t *testing.T, mode, relayAddr string, dialTCP func(co
 // preferring :22 when prompt). Kept serial because subtests call t.Setenv.
 func TestRelayClientSSH443(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		mode        string
-		dead22      bool
-		blackhole22 bool
-		wantWS      bool
-		maxElapsed  time.Duration
+		name          string
+		mode          string
+		dead22        bool
+		blackhole22   bool
+		l7Blackhole22 bool
+		captivePortal bool
+		wantWS        bool
+		maxElapsed    time.Duration
 	}{
 		{name: "always_fallback_when_22_dead", mode: "always", dead22: true, wantWS: true},
 		{name: "auto_fallback_when_22_blackholed", mode: "auto", blackhole22: true, wantWS: true, maxElapsed: 2 * time.Second},
+		{name: "auto_fallback_when_22_l7_blackholed", mode: "auto", l7Blackhole22: true, wantWS: true, maxElapsed: 2 * time.Second},
+		{name: "auto_fallback_when_22_http_captive_portal", mode: "auto", captivePortal: true, wantWS: true, maxElapsed: 2 * time.Second},
 		{name: "auto_prefers_22_when_prompt", mode: "auto"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -86,6 +91,32 @@ func TestRelayClientSSH443(t *testing.T) {
 					tcpCancelled.Store(true)
 					return nil, ctx.Err()
 				}
+			}
+			if tc.l7Blackhole22 || tc.captivePortal {
+				ln, err := net.Listen("tcp", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = ln.Close() })
+				release := make(chan struct{})
+				t.Cleanup(func() { close(release) })
+				go func() {
+					for {
+						c, err := ln.Accept()
+						if err != nil {
+							return
+						}
+						go func(c net.Conn) {
+							defer c.Close()
+							if tc.captivePortal {
+								_, _ = io.WriteString(c, "HTTP/1.1 302 Found\r\nLocation: http://portal.local/\r\n\r\n")
+								return
+							}
+							<-release
+						}(c)
+					}
+				}()
+				relayAddr = ln.Addr().String()
 			}
 
 			fr, wsHits, c := newSSH443RelayHarness(t, tc.mode, relayAddr, dialTCP)

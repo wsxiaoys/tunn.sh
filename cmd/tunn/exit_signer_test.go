@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
@@ -569,4 +570,159 @@ func TestDesktopExitSignerSourceUsesHostTunnNotRelay(t *testing.T) {
 	if len(signers) != 1 || !bytes.Equal(signers[0].PublicKey().Marshal(), hostPub.Marshal()) {
 		t.Fatalf("signers len=%d, want only host_ed25519", len(signers))
 	}
+}
+
+type wedgedExitAgent struct {
+	signers   []ssh.Signer
+	stallList bool
+	stallSign bool
+	unblock   chan struct{}
+}
+
+func (a *wedgedExitAgent) List() ([]*agent.Key, error) {
+	if a.stallList {
+		<-a.unblock
+		return nil, errors.New("aborted")
+	}
+	out := make([]*agent.Key, 0, len(a.signers))
+	for _, s := range a.signers {
+		pub := s.PublicKey()
+		out = append(out, &agent.Key{Format: pub.Type(), Blob: pub.Marshal()})
+	}
+	return out, nil
+}
+func (a *wedgedExitAgent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
+	return a.SignWithFlags(key, data, 0)
+}
+func (a *wedgedExitAgent) SignWithFlags(key ssh.PublicKey, data []byte, _ agent.SignatureFlags) (*ssh.Signature, error) {
+	if a.stallSign {
+		<-a.unblock
+		return nil, errors.New("aborted")
+	}
+	for _, s := range a.signers {
+		if bytes.Equal(s.PublicKey().Marshal(), key.Marshal()) {
+			return s.Sign(rand.Reader, data)
+		}
+	}
+	return nil, errors.New("not found")
+}
+func (a *wedgedExitAgent) Add(agent.AddedKey) error       { return errors.New("unsupported") }
+func (a *wedgedExitAgent) Remove(ssh.PublicKey) error     { return errors.New("unsupported") }
+func (a *wedgedExitAgent) RemoveAll() error               { return errors.New("unsupported") }
+func (a *wedgedExitAgent) Lock([]byte) error              { return errors.New("unsupported") }
+func (a *wedgedExitAgent) Unlock([]byte) error            { return errors.New("unsupported") }
+func (a *wedgedExitAgent) Signers() ([]ssh.Signer, error) { return a.signers, nil }
+
+func newWedgedExitAgentPipe(t *testing.T, ag *wedgedExitAgent) *trackingConn {
+	t.Helper()
+	clientConn, serverConn := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = agent.ServeAgent(ag, serverConn)
+		_ = serverConn.Close()
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-ag.unblock:
+		default:
+			close(ag.unblock)
+		}
+		_ = serverConn.Close()
+		_ = clientConn.Close()
+		<-done
+	})
+	return &trackingConn{Conn: clientConn}
+}
+
+func TestDesktopExitSignerSourceWedgedAgentListAndSign(t *testing.T) {
+	t.Run("wedged_list_falls_back_to_identityfile_within_budget", func(t *testing.T) {
+		home := t.TempDir()
+		filePriv, filePub := generateTestEd25519Key(t)
+		writeTestOpenSSHKey(t, filepath.Join(home, ".ssh", "id_ed25519"), filePriv, nil)
+
+		ag := &wedgedExitAgent{stallList: true, unblock: make(chan struct{})}
+		fakeConn := newWedgedExitAgentPipe(t, ag)
+
+		src := newDesktopExitSignerSourceWithDeps("tunn.sh", exitSignerDeps{
+			UserHome: func() (string, error) { return home, nil },
+			Getenv:   func(string) string { return "" },
+			RunSSHG: func(_ context.Context, _ string) ([]byte, error) {
+				return []byte("identityagent /tmp/wedged.sock\nidentityfile ~/.ssh/id_ed25519\n"), nil
+			},
+			DialAgent: func(_ context.Context, _ string) (io.ReadWriteCloser, error) {
+				return fakeConn, nil
+			},
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+		defer cancel()
+		signers, cleanup, err := src(ctx)
+		if err != nil {
+			t.Fatalf("SignerSource: %v", err)
+		}
+		defer cleanup()
+		if ctx.Err() != nil {
+			t.Fatalf("ctx expired (%v) before fallback signer could authenticate", ctx.Err())
+		}
+		if len(signers) != 1 || !bytes.Equal(signers[0].PublicKey().Marshal(), filePub.Marshal()) {
+			t.Fatalf("signers len=%d, want on-disk id_ed25519", len(signers))
+		}
+		if fakeConn.closed.Load() != 1 {
+			t.Fatalf("wedged agent conn close count = %d, want 1", fakeConn.closed.Load())
+		}
+	})
+
+	t.Run("wedged_sign_unblocks_on_ctx_cancel", func(t *testing.T) {
+		home := t.TempDir()
+		priv, _ := generateTestEd25519Key(t)
+		signer, err := ssh.NewSignerFromKey(priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ag := &wedgedExitAgent{signers: []ssh.Signer{signer}, stallSign: true, unblock: make(chan struct{})}
+		fakeConn := newWedgedExitAgentPipe(t, ag)
+
+		src := newDesktopExitSignerSourceWithDeps("tunn.sh", exitSignerDeps{
+			UserHome: func() (string, error) { return home, nil },
+			Getenv:   func(string) string { return "" },
+			RunSSHG: func(_ context.Context, _ string) ([]byte, error) {
+				return []byte("identityagent /tmp/wedged-sign.sock\n"), nil
+			},
+			DialAgent: func(_ context.Context, _ string) (io.ReadWriteCloser, error) {
+				return fakeConn, nil
+			},
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		signers, cleanup, err := src(ctx)
+		if err != nil {
+			t.Fatalf("SignerSource: %v", err)
+		}
+		defer cleanup()
+		if len(signers) != 1 {
+			t.Fatalf("len(signers) = %d, want 1", len(signers))
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := signers[0].Sign(rand.Reader, []byte("exit-auth-payload"))
+			done <- err
+		}()
+
+		time.AfterFunc(80*time.Millisecond, cancel)
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("Sign() unexpectedly succeeded after ctx cancel")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Sign() deadlocked despite ctx cancellation")
+		}
+		cleanup()
+		if got := fakeConn.closed.Load(); got != 1 {
+			t.Fatalf("agent conn close count = %d, want 1", got)
+		}
+	})
 }

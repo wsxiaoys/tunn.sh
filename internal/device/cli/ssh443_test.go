@@ -177,6 +177,34 @@ func TestIsRelayTarget(t *testing.T) {
 	}
 }
 
+// startSSHEchoTCP listens on loopback, emits an RFC 4253 SSH-2.0 server banner
+// upon accept, then echoes prefix+first read and closes.
+func startSSHEchoTCP(t *testing.T, prefix string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.WriteString(c, "SSH-2.0-test\r\n")
+				var buf [128]byte
+				if n, err := c.Read(buf[:]); err == nil || n > 0 {
+					_, _ = io.WriteString(c, prefix+string(buf[:n]))
+				}
+			}(c)
+		}
+	}()
+	return ln.Addr().String()
+}
+
 // startEchoTCP listens on loopback, echoes prefix+first read, and closes.
 func startEchoTCP(t *testing.T, prefix string) string {
 	t.Helper()
@@ -262,17 +290,38 @@ func startTestSSH443Server(t *testing.T, backAddr string) (wsURL, keyPath string
 }
 
 func TestDialRelayHost(t *testing.T) {
-	directAddr := startEchoTCP(t, "direct:")
+	directAddr := startSSHEchoTCP(t, "direct:")
 	directHost, directPort, _ := net.SplitHostPort(directAddr)
 	wsURL, keyPath := startTestSSH443Server(t, startEchoTCP(t, "ws443:"))
 	deadAddr := deadPort(t)
 	deadHost, deadPortNum, _ := net.SplitHostPort(deadAddr)
 
+	// Middlebox TCP server that completes SYN-ACK and emits HTTP 302 (no SSH- banner).
+	portalLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = portalLn.Close() })
+	go func() {
+		for {
+			c, err := portalLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.WriteString(c, "HTTP/1.1 302 Found\r\nLocation: http://portal/\r\n\r\n")
+			}(c)
+		}
+	}()
+	portalHost, portalPort, _ := net.SplitHostPort(portalLn.Addr().String())
+
 	for _, tc := range []struct {
 		name, mode, url, relay, target, port, msg, wantOut string
 		blackhole, wantErr                                 bool
 	}{
-		{"auto_reachable_tcp", "auto", wsURL, directAddr, directHost, directPort, "hello-direct\n", "direct:hello-direct\n", false, false},
+		{"auto_reachable_tcp", "auto", wsURL, directAddr, directHost, directPort, "hello-direct\n", "SSH-2.0-test\r\ndirect:hello-direct\n", false, false},
+		{"auto_captive_portal_tcp", "auto", wsURL, portalLn.Addr().String(), portalHost, portalPort, "hello-portal\n", "ws443:hello-portal\n", false, false},
 		{"auto_unreachable_tcp", "auto", wsURL, deadAddr, deadHost, deadPortNum, "hello-fallback\n", "ws443:hello-fallback\n", false, false},
 		{"always_skips_tcp", "always", wsURL, directAddr, directHost, directPort, "hello-always\n", "ws443:hello-always\n", false, false},
 		{"off_unreachable_tcp", "off", wsURL, deadAddr, deadHost, deadPortNum, "hello-off\n", "", false, true},
@@ -385,7 +434,7 @@ func TestNewSSHCLILazyResolution(t *testing.T) {
 // fast :22 (single dial, zero WS/identity), slow :22 (>250ms wins & cancels :443),
 // blackholed :22 (falls back at ~250ms, lazy identity, cancels :22), and fast-fail :22.
 func TestProxySSH443AutoHappyEyeballs(t *testing.T) {
-	directAddr := startEchoTCP(t, "direct:")
+	directAddr := startSSHEchoTCP(t, "direct:")
 	directHost, directPort, _ := net.SplitHostPort(directAddr)
 	wsURL, keyPath := startTestSSH443Server(t, startEchoTCP(t, "ws443:"))
 	idLookups := stubResolveSSHIdentity(t, keyPath)
@@ -412,8 +461,8 @@ func TestProxySSH443AutoHappyEyeballs(t *testing.T) {
 			return ssh443.DialWithOptions(ctx, url, ssh443.DialOptions{Identities: ids})
 		},
 	})
-	if err != nil || out != "direct:fast22\n" || tcpDials.Load() != 1 || wsDials.Load() != 0 || idLookups.Load() != 0 {
-		t.Fatalf("fast :22 = (%q, %v) counts=%d/%d/%d, want direct:fast22\\n 1/0/0", out, err, tcpDials.Load(), wsDials.Load(), idLookups.Load())
+	if err != nil || out != "SSH-2.0-test\r\ndirect:fast22\n" || tcpDials.Load() != 1 || wsDials.Load() != 0 || idLookups.Load() != 0 {
+		t.Fatalf("fast :22 = (%q, %v) counts=%d/%d/%d, want SSH-2.0-test\\r\\ndirect:fast22\\n 1/0/0", out, err, tcpDials.Load(), wsDials.Load(), idLookups.Load())
 	}
 
 	// 2. Slow :22 (320ms > 250ms head start) vs blocked :443: :22 wins and cancels :443.
@@ -437,8 +486,8 @@ func TestProxySSH443AutoHappyEyeballs(t *testing.T) {
 			return nil, ctx.Err()
 		},
 	})
-	if err != nil || out != "direct:slow22\n" || tcpDials.Load() != 1 {
-		t.Fatalf("slow :22 = (%q, %v) tcpDials=%d, want direct:slow22\\n 1", out, err, tcpDials.Load())
+	if err != nil || out != "SSH-2.0-test\r\ndirect:slow22\n" || tcpDials.Load() != 1 {
+		t.Fatalf("slow :22 = (%q, %v) tcpDials=%d, want SSH-2.0-test\\r\\ndirect:slow22\\n 1", out, err, tcpDials.Load())
 	}
 	waitChan(t, wsStarted, 0, "expected :443 to have started concurrently after 250ms head start")
 	waitChan(t, wsCanceled, time.Second, ":443 dial was not canceled after slow :22 won")
