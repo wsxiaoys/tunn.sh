@@ -82,6 +82,7 @@ class LiveActivityController extends ChangeNotifier {
   bool _pendingClearUpdateTokenOnResume = false;
   LiveActivityCounts? _lastSyncedCounts;
   String? _lastRelaySyncKey;
+  Future<void> _relayRpcTail = Future<void>.value();
   Future<void>? _syncRelayInFlight;
   bool _syncRelayPending = false;
   bool _syncRelayPendingForce = false;
@@ -245,15 +246,12 @@ class LiveActivityController extends ChangeNotifier {
       final identity = _roomController.identity;
       final relay = _roomController.relay;
       if (identity != null && relay.isValid) {
-        try {
-          await _relayClient.registerLiveActivity(
-            identity: identity,
-            relay: relay,
-            enabled: false,
-          );
-        } catch (error) {
-          debugPrint('live_activity: disable on relay failed: $error');
-        }
+        await _disableOnRelay(
+          identity,
+          relay,
+          logContext: 'disable on relay',
+          expectedEpoch: epoch,
+        );
       }
     } else {
       await _refreshPlatformStatus();
@@ -385,15 +383,12 @@ class LiveActivityController extends ChangeNotifier {
       debugPrint('live_activity: setLiveActivityEnabled(false) on unpair failed: $error');
     }
     if (identity != null && relay.isValid) {
-      try {
-        await _relayClient.registerLiveActivity(
-          identity: identity,
-          relay: relay,
-          enabled: false,
-        );
-      } catch (error) {
-        debugPrint('live_activity: relay disable on unpair failed: $error');
-      }
+      await _disableOnRelay(
+        identity,
+        relay,
+        logContext: 'relay disable on unpair',
+        expectedEpoch: null,
+      );
     }
   }
 
@@ -623,6 +618,41 @@ class LiveActivityController extends ChangeNotifier {
     }
   }
 
+  Future<void> _enqueueRelayRpc(Future<void> Function() op) {
+    final next = _relayRpcTail.then((_) async {
+      try {
+        await op();
+      } catch (error) {
+        debugPrint('live_activity: relay RPC failed: $error');
+      }
+    });
+    _relayRpcTail = next;
+    return next;
+  }
+
+  Future<void> _disableOnRelay(
+    RoomIdentity identity,
+    RelayConfig relay, {
+    required String logContext,
+    required int? expectedEpoch,
+  }) {
+    return _enqueueRelayRpc(() async {
+      if (expectedEpoch != null &&
+          (_disposed || expectedEpoch != _mutationEpoch)) {
+        return;
+      }
+      try {
+        await _relayClient.registerLiveActivity(
+          identity: identity,
+          relay: relay,
+          enabled: false,
+        );
+      } catch (error) {
+        debugPrint('live_activity: $logContext failed: $error');
+      }
+    });
+  }
+
   Future<void> _performSyncRelay({
     required bool force,
     bool clearUpdateToken = false,
@@ -632,34 +662,46 @@ class LiveActivityController extends ChangeNotifier {
     final relay = _roomController.relay;
     if (identity == null || !relay.isValid) return;
 
-    final startToken = _platform == 'ios' ? _startToken : null;
-    final updateToken = _platform == 'ios' && !clearUpdateToken
+    final platform = _platform;
+    final env = _env;
+    final startToken = platform == 'ios' ? _startToken : null;
+    final updateToken = platform == 'ios' && !clearUpdateToken
         ? _updateToken
         : null;
-    final armed = _platform == 'ios' ? _pushToStartArmed : false;
+    final armed = platform == 'ios' ? _pushToStartArmed : false;
     final key =
-        '${relay.endpoint}|${identity.fingerprintSha256}|$_platform|$_env|'
+        '${relay.endpoint}|${identity.fingerprintSha256}|$platform|$env|'
         '${startToken ?? ''}|${updateToken ?? ''}|$clearUpdateToken|$armed';
     if (!force && _lastRelaySyncKey == key) return;
 
-    try {
-      await _relayClient.registerLiveActivity(
-        identity: identity,
-        relay: relay,
-        enabled: true,
-        platform: _platform,
-        env: _env,
-        startToken: startToken,
-        updateToken: updateToken,
-        clearUpdateToken: clearUpdateToken,
-        armed: armed,
-      );
-      if (!_disposed) {
-        _lastRelaySyncKey = key;
+    final syncEpoch = _mutationEpoch;
+    await _enqueueRelayRpc(() async {
+      if (_disposed || !_enabled || !_isPaired || syncEpoch != _mutationEpoch) {
+        return;
       }
-    } catch (error) {
-      debugPrint('live_activity: registerLiveActivity failed: $error');
-    }
+      if (!force && _lastRelaySyncKey == key) return;
+      try {
+        await _relayClient.registerLiveActivity(
+          identity: identity,
+          relay: relay,
+          enabled: true,
+          platform: platform,
+          env: env,
+          startToken: startToken,
+          updateToken: updateToken,
+          clearUpdateToken: clearUpdateToken,
+          armed: armed,
+        );
+        if (!_disposed &&
+            _enabled &&
+            _isPaired &&
+            syncEpoch == _mutationEpoch) {
+          _lastRelaySyncKey = key;
+        }
+      } catch (error) {
+        debugPrint('live_activity: registerLiveActivity failed: $error');
+      }
+    });
   }
 
   void _notify() {
