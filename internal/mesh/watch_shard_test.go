@@ -377,13 +377,21 @@ func (h *cmdCountHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis
 // GET calls) regardless of device count in the room.
 func TestHasLiveSubscriberUsesSingleBatchedMGet(t *testing.T) {
 	t.Parallel()
-	_, c := newMiniredisClient(t)
+	mr, c := newMiniredisClient(t)
 	hook := &cmdCountHook{}
 	c.AddHook(hook)
 
 	st := store.NewCache(store.NewRedis(c, "a"))
 	m := NewRedis(t.Context(), st, c, "a", "a.internal:7443", "")
 	t.Cleanup(m.Close)
+
+	// Wait for the Redis pubsub subscription + initial onResync to finish BEFORE
+	// any local room mutations (AddDevice itself bumps m.Generation()), so
+	// store.Cache is guaranteed live (serving Room from RAM rather than falling
+	// back to GET).
+	waitFor(t, "mesh subscribed and cache live", func() bool {
+		return m.Generation() > 0 && mr.PubSubNumSub(redisEvents)[redisEvents] == 1
+	})
 
 	admin := newKey(t)
 	room, err := st.CreateRoom(admin)
@@ -398,12 +406,6 @@ func TestHasLiveSubscriberUsesSingleBatchedMGet(t *testing.T) {
 		}
 		lastDev = d
 	}
-	// Wait for the Redis pubsub subscription + initial onResync to finish so
-	// store.Cache is live (serving Room from RAM rather than falling back to GET),
-	// then warm room.ID in the live cache before resetting the hook.
-	waitFor(t, "mesh subscribed and cache live", func() bool {
-		return m.Generation() > 0
-	})
 	waitFor(t, "room cached", func() bool {
 		_, ok, err := st.Room(room.ID)
 		return err == nil && ok

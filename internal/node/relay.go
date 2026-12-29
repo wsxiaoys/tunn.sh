@@ -486,6 +486,10 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 			}
 		}
 	}()
+	defer func() {
+		_ = sess.Close()
+		<-ctrlDone
+	}()
 
 	var crashRecoveryDone chan struct{}
 	if cfg.crashRecoveryProbe {
