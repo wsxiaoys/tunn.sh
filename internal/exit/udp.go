@@ -88,13 +88,7 @@ func InitialMaxDatagramSize(_ string) int {
 // domain name) and port. Zoned IP literals are preserved as AtypDomain so the
 // server's egress guard rejects them rather than silently stripping the zone.
 func TargetAddrFromHostPort(host string, port uint16) (TargetAddr, error) {
-	if ip, err := netip.ParseAddr(host); err == nil {
-		if ip.Zone() != "" {
-			if len(host) > maxDomainLen {
-				return TargetAddr{}, fmt.Errorf("exit: invalid domain length %d", len(host))
-			}
-			return TargetAddr{ATYP: AtypDomain, Domain: host, Port: port}, nil
-		}
+	if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" {
 		if ip.Is4() {
 			return TargetAddr{ATYP: AtypIPv4, IP: ip, Port: port}, nil
 		}
@@ -104,6 +98,14 @@ func TargetAddrFromHostPort(host string, port uint16) (TargetAddr, error) {
 		return TargetAddr{}, fmt.Errorf("exit: invalid domain length %d", len(host))
 	}
 	return TargetAddr{ATYP: AtypDomain, Domain: host, Port: port}, nil
+}
+
+func targetAddrFromAddrPort(ap netip.AddrPort) TargetAddr {
+	ip := ap.Addr().Unmap()
+	if ip.Is4() {
+		return TargetAddr{ATYP: AtypIPv4, IP: ip, Port: ap.Port()}
+	}
+	return TargetAddr{ATYP: AtypIPv6, IP: ip, Port: ap.Port()}
 }
 
 // TargetAddrFromUDPAddr converts a *net.UDPAddr to a TargetAddr, unmapping
@@ -116,11 +118,7 @@ func TargetAddrFromUDPAddr(ua *net.UDPAddr) (TargetAddr, error) {
 	if !ok {
 		return TargetAddr{}, ErrInvalidUDPFrame
 	}
-	ip = ip.Unmap()
-	if ip.Is4() {
-		return TargetAddr{ATYP: AtypIPv4, IP: ip, Port: uint16(ua.Port)}, nil
-	}
-	return TargetAddr{ATYP: AtypIPv6, IP: ip, Port: uint16(ua.Port)}, nil
+	return targetAddrFromAddrPort(netip.AddrPortFrom(ip, uint16(ua.Port))), nil
 }
 
 // encodeTargetAddr encodes [ATYP 1B][Addr var][Port 2B].
