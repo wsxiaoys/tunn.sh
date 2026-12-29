@@ -154,13 +154,14 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
 
   late final List<Uint8List> _screenshots;
   bool _includeDiagnostics = true;
-  bool _showDiagnosticsPreview = false;
   bool _includeDebugLog = true;
-  bool _showDebugLogPreview = false;
   bool _pickingImages = false;
   bool _editingImage = false;
+  bool _hasMessageText = false;
   bool _submitting = false;
   String? _errorMessage;
+  String? _diagnosticsPreviewCache;
+  String? _debugLogPreviewCache;
 
   @override
   void initState() {
@@ -173,6 +174,18 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
   }
 
   @override
+  void didUpdateWidget(covariant FeedbackSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.deviceInfo != widget.deviceInfo ||
+        oldWidget.diagnostics != widget.diagnostics) {
+      _diagnosticsPreviewCache = null;
+    }
+    if (oldWidget.debugLogAttachment != widget.debugLogAttachment) {
+      _debugLogPreviewCache = null;
+    }
+  }
+
+  @override
   void dispose() {
     _messageController.removeListener(_onMessageChanged);
     _messageController.dispose();
@@ -181,16 +194,29 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
   }
 
   void _onMessageChanged() {
-    if (_errorMessage != null) {
-      setState(() => _errorMessage = null);
-    } else {
-      setState(() {});
+    final hasText = _messageController.text.trim().isNotEmpty;
+    if (_errorMessage != null || hasText != _hasMessageText) {
+      setState(() {
+        _hasMessageText = hasText;
+        _errorMessage = null;
+      });
     }
   }
 
   bool get _canSubmit =>
-      !_submitting &&
-      (_messageController.text.trim().isNotEmpty || _screenshots.isNotEmpty);
+      !_submitting && (_hasMessageText || _screenshots.isNotEmpty);
+
+  String get _diagnosticsPreview => _diagnosticsPreviewCache ??= widget
+      .deviceInfo
+      .formatDiagnosticsPreview(diagnostics: widget.diagnostics);
+
+  String get _debugLogPreview {
+    final attachment = widget.debugLogAttachment;
+    if (attachment == null) return '';
+    return _debugLogPreviewCache ??= redactFeedbackText(
+      attachment.tailPreview(),
+    );
+  }
 
   Future<void> _openImageEditor(int index) async {
     if (_submitting ||
@@ -346,27 +372,59 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
     }
   }
 
+  InputDecoration _fieldDecoration(
+    Brightness b, {
+    required String labelText,
+    required String hintText,
+    bool? alignLabelWithHint,
+    String? counterText,
+  }) {
+    final outline = OutlineInputBorder(
+      borderRadius: BorderRadius.circular(12),
+      borderSide: BorderSide(color: widget.palette.borderFor(b)),
+    );
+    return InputDecoration(
+      labelText: labelText,
+      hintText: hintText,
+      alignLabelWithHint: alignLabelWithHint,
+      counterText: counterText,
+      filled: true,
+      fillColor: widget.palette.panelElevatedFor(b),
+      border: outline,
+      enabledBorder: outline,
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: BorderSide(color: widget.palette.accentFor(b), width: 1.5),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final b = theme.brightness;
     final palette = widget.palette;
-    final panel = palette.panelFor(b);
-    final panelElevated = palette.panelElevatedFor(b);
     final border = palette.borderFor(b);
     final fg = palette.foregroundFor(b);
     final muted = palette.mutedForegroundFor(b);
     final accent = palette.accentFor(b);
     final onAccent = palette.onAccentFor(b);
     final danger = palette.dangerFor(b);
-    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final cardTitleStyle = theme.textTheme.bodyMedium?.copyWith(
+      color: fg,
+      fontWeight: FontWeight.w500,
+    );
+    final monoSmall = theme.textTheme.bodySmall?.copyWith(
+      fontFamily: kMonospaceFontFamily,
+      fontFamilyFallback: kMonospaceFontFallback,
+    );
 
     return Padding(
-      padding: EdgeInsets.only(bottom: bottomInset),
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
       child: Container(
         key: const ValueKey('feedback-sheet-panel'),
         decoration: BoxDecoration(
-          color: panel,
+          color: palette.panelFor(b),
           borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
           border: Border(top: BorderSide(color: border)),
         ),
@@ -420,11 +478,7 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
                 const SizedBox(height: 14),
                 _ScreenshotStrip(
                   screenshots: _screenshots,
-                  panelElevated: panelElevated,
-                  border: border,
-                  fg: fg,
-                  muted: muted,
-                  accent: accent,
+                  palette: palette,
                   disabled: _submitting || _pickingImages || _editingImage,
                   onTapEdit: _openImageEditor,
                   onRemove: (index) => setState(() {
@@ -449,27 +503,13 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
                   minLines: 3,
                   maxLength: 4000,
                   textInputAction: TextInputAction.newline,
-                  onTapOutside: (PointerDownEvent event) =>
-                      FocusScope.of(context).unfocus(),
+                  onTapOutside: (_) => FocusScope.of(context).unfocus(),
                   style: theme.textTheme.bodyMedium?.copyWith(color: fg),
-                  decoration: InputDecoration(
+                  decoration: _fieldDecoration(
+                    b,
                     labelText: 'Feedback',
                     hintText: 'What happened or what could be better?',
                     alignLabelWithHint: true,
-                    filled: true,
-                    fillColor: panelElevated,
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: BorderSide(color: border),
-                    ),
-                    enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: BorderSide(color: border),
-                    ),
-                    focusedBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: BorderSide(color: accent, width: 1.5),
-                    ),
                   ),
                 ),
                 const SizedBox(height: 10),
@@ -479,188 +519,82 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
                   enabled: !_submitting,
                   maxLength: 200,
                   textInputAction: TextInputAction.done,
-                  onTapOutside: (PointerDownEvent event) =>
-                      FocusScope.of(context).unfocus(),
+                  onTapOutside: (_) => FocusScope.of(context).unfocus(),
                   style: theme.textTheme.bodyMedium?.copyWith(color: fg),
-                  decoration: InputDecoration(
+                  decoration: _fieldDecoration(
+                    b,
                     labelText: 'Contact (optional)',
                     hintText: 'Email, GitHub, or Discord handle',
                     counterText: '',
-                    filled: true,
-                    fillColor: panelElevated,
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: BorderSide(color: border),
-                    ),
-                    enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: BorderSide(color: border),
-                    ),
-                    focusedBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: BorderSide(color: accent, width: 1.5),
-                    ),
                   ),
                 ),
                 const SizedBox(height: 12),
-                Material(
-                  color: panelElevated,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    side: BorderSide(color: border),
+                _ExpandableAttachmentCard(
+                  checkboxKey: const ValueKey('feedback-diagnostics-switch'),
+                  expandKey: const ValueKey('feedback-diagnostics-expand'),
+                  previewKey: const ValueKey('feedback-diagnostics-preview'),
+                  label: Text(
+                    'Include diagnostics',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: cardTitleStyle,
                   ),
-                  clipBehavior: Clip.antiAlias,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 4,
+                  labelPadding: const EdgeInsets.symmetric(vertical: 8),
+                  checked: _includeDiagnostics,
+                  disabled: _submitting,
+                  palette: palette,
+                  onChanged: (value) =>
+                      setState(() => _includeDiagnostics = value),
+                  previewBuilder: (_) => SelectableText(
+                    _diagnosticsPreview,
+                    style: monoSmall?.copyWith(color: fg),
+                  ),
+                ),
+                if (widget.debugLogAttachment case final attachment?) ...[
+                  const SizedBox(height: 8),
+                  _ExpandableAttachmentCard(
+                    cardKey: const ValueKey<String>('feedback-debug-log-card'),
+                    checkboxKey: const ValueKey('feedback-debug-log-switch'),
+                    expandKey: const ValueKey('feedback-debug-log-expand'),
+                    previewKey: const ValueKey('feedback-debug-log-preview'),
+                    label: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          'Attach recent debug log',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: cardTitleStyle,
                         ),
-                        child: Row(
-                          children: [
-                            Checkbox(
-                              key: const ValueKey('feedback-diagnostics-switch'),
-                              value: _includeDiagnostics,
-                              onChanged: _submitting
-                                  ? null
-                                  : (value) => setState(() {
-                                      _includeDiagnostics = value ?? false;
-                                      if (!_includeDiagnostics) {
-                                        _showDiagnosticsPreview = false;
-                                      }
-                                    }),
-                              visualDensity: VisualDensity.compact,
-                              materialTapTargetSize:
-                                  MaterialTapTargetSize.shrinkWrap,
-                            ),
-                            const SizedBox(width: 4),
-                            Expanded(
-                              child: GestureDetector(
-                                behavior: HitTestBehavior.opaque,
-                                onTap: _submitting
-                                    ? null
-                                    : () => setState(() {
-                                        _includeDiagnostics =
-                                            !_includeDiagnostics;
-                                        if (!_includeDiagnostics) {
-                                          _showDiagnosticsPreview = false;
-                                        }
-                                      }),
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                    vertical: 8,
-                                  ),
-                                  child: Text(
-                                    'Include diagnostics',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: theme.textTheme.bodyMedium?.copyWith(
-                                      color: fg,
-                                      fontWeight: FontWeight.w500,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                            if (_includeDiagnostics)
-                              TextButton(
-                                key: const ValueKey(
-                                  'feedback-diagnostics-expand',
-                                ),
-                                onPressed: () => setState(
-                                  () => _showDiagnosticsPreview =
-                                      !_showDiagnosticsPreview,
-                                ),
-                                style: TextButton.styleFrom(
-                                  foregroundColor: accent,
-                                  visualDensity: VisualDensity.compact,
-                                  minimumSize: Size.zero,
-                                  tapTargetSize:
-                                      MaterialTapTargetSize.shrinkWrap,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                    vertical: 6,
-                                  ),
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Text(
-                                      _showDiagnosticsPreview
-                                          ? 'Hide'
-                                          : 'Preview',
-                                      style: theme.textTheme.labelMedium
-                                          ?.copyWith(color: accent),
-                                    ),
-                                    const SizedBox(width: 2),
-                                    Icon(
-                                      _showDiagnosticsPreview
-                                          ? Icons.expand_less_rounded
-                                          : Icons.expand_more_rounded,
-                                      size: 16,
-                                      color: accent,
-                                    ),
-                                  ],
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-                      if (_includeDiagnostics && _showDiagnosticsPreview) ...[
-                        Divider(height: 1, color: border),
-                        Padding(
-                          padding: const EdgeInsets.all(10),
-                          child: Container(
-                            key: const ValueKey(
-                              'feedback-diagnostics-preview',
-                            ),
-                            padding: const EdgeInsets.all(10),
-                            decoration: BoxDecoration(
-                              color: palette.canvasFor(b),
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(color: border),
-                            ),
-                            child: SelectableText(
-                              widget.deviceInfo.formatDiagnosticsPreview(
-                                diagnostics: widget.diagnostics,
-                              ),
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                fontFamily: kMonospaceFontFamily,
-                                fontFamilyFallback: kMonospaceFontFallback,
-                                color: fg,
-                              ),
-                            ),
+                        Text(
+                          '${attachment.fileName} · ${formatDebugLogSize(attachment.sizeBytes)}',
+                          key: const ValueKey('feedback-debug-log-subtitle'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: monoSmall?.copyWith(
+                            color: muted,
+                            fontSize: 11.5,
                           ),
                         ),
                       ],
-                    ],
-                  ),
-                ),
-                if (widget.debugLogAttachment != null) ...[
-                  const SizedBox(height: 8),
-                  _DebugLogAttachmentCard(
-                    attachment: widget.debugLogAttachment!,
+                    ),
+                    labelPadding: const EdgeInsets.symmetric(vertical: 6),
                     checked: _includeDebugLog,
-                    showPreview: _showDebugLogPreview,
-                    submitting: _submitting,
+                    disabled: _submitting,
                     palette: palette,
-                    brightness: b,
-                    onToggleChecked: () => setState(() {
-                      _includeDebugLog = !_includeDebugLog;
-                      if (!_includeDebugLog) {
-                        _showDebugLogPreview = false;
-                      }
-                    }),
-                    onSetChecked: (value) => setState(() {
-                      _includeDebugLog = value;
-                      if (!_includeDebugLog) {
-                        _showDebugLogPreview = false;
-                      }
-                    }),
-                    onTogglePreview: () => setState(
-                      () => _showDebugLogPreview = !_showDebugLogPreview,
+                    onChanged: (value) =>
+                        setState(() => _includeDebugLog = value),
+                    previewConstraints: const BoxConstraints(maxHeight: 160),
+                    previewBuilder: (_) => SingleChildScrollView(
+                      child: SelectableText(
+                        _debugLogPreview,
+                        style: monoSmall?.copyWith(
+                          fontSize: 11,
+                          height: 1.4,
+                          color: fg,
+                        ),
+                      ),
                     ),
                   ),
                 ],
@@ -729,11 +663,7 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
 class _ScreenshotStrip extends StatelessWidget {
   const _ScreenshotStrip({
     required this.screenshots,
-    required this.panelElevated,
-    required this.border,
-    required this.fg,
-    required this.muted,
-    required this.accent,
+    required this.palette,
     required this.disabled,
     required this.onTapEdit,
     required this.onRemove,
@@ -741,11 +671,7 @@ class _ScreenshotStrip extends StatelessWidget {
   });
 
   final List<Uint8List> screenshots;
-  final Color panelElevated;
-  final Color border;
-  final Color fg;
-  final Color muted;
-  final Color accent;
+  final AppPalette palette;
   final bool disabled;
   final ValueChanged<int> onTapEdit;
   final ValueChanged<int> onRemove;
@@ -757,6 +683,9 @@ class _ScreenshotStrip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final b = theme.brightness;
+    final border = palette.borderFor(b);
+    final muted = palette.mutedForegroundFor(b);
     final canAddMore = screenshots.length < maxFeedbackScreenshots;
     final itemCount = screenshots.length + (canAddMore ? 1 : 0);
 
@@ -769,67 +698,30 @@ class _ScreenshotStrip extends StatelessWidget {
         separatorBuilder: (_, _) => const SizedBox(width: 10),
         itemBuilder: (context, index) {
           if (index < screenshots.length) {
-            return _ScreenshotTile(
-              key: ValueKey('feedback-screenshot-tile-$index'),
-              index: index,
-              bytes: screenshots[index],
-              width: _tileWidth,
-              height: _stripHeight,
-              border: border,
-              muted: muted,
-              disabled: disabled,
-              onTap: () => onTapEdit(index),
-              onRemove: () => onRemove(index),
-            );
+            return _buildScreenshotTile(index, border: border, muted: muted);
           }
-          return _AddScreenshotTile(
-            width: 96,
-            height: _stripHeight,
-            panelElevated: panelElevated,
-            border: border,
-            fg: fg,
-            muted: muted,
-            accent: accent,
-            disabled: disabled,
-            countLabel: '${screenshots.length}/$maxFeedbackScreenshots',
+          return _buildAddTile(
             theme: theme,
-            onTap: onAdd,
+            panelElevated: palette.panelElevatedFor(b),
+            border: border,
+            fg: palette.foregroundFor(b),
+            muted: muted,
+            accent: palette.accentFor(b),
           );
         },
       ),
     );
   }
-}
 
-class _ScreenshotTile extends StatelessWidget {
-  const _ScreenshotTile({
-    required this.index,
-    required this.bytes,
-    required this.width,
-    required this.height,
-    required this.border,
-    required this.muted,
-    required this.disabled,
-    required this.onTap,
-    required this.onRemove,
-    super.key,
-  });
-
-  final int index;
-  final Uint8List bytes;
-  final double width;
-  final double height;
-  final Color border;
-  final Color muted;
-  final bool disabled;
-  final VoidCallback onTap;
-  final VoidCallback onRemove;
-
-  @override
-  Widget build(BuildContext context) {
+  Widget _buildScreenshotTile(
+    int index, {
+    required Color border,
+    required Color muted,
+  }) {
     return Container(
-      width: width,
-      height: height,
+      key: ValueKey('feedback-screenshot-tile-$index'),
+      width: _tileWidth,
+      height: _stripHeight,
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: border),
@@ -844,9 +736,9 @@ class _ScreenshotTile extends StatelessWidget {
               button: true,
               enabled: !disabled,
               child: GestureDetector(
-                onTap: disabled ? null : onTap,
+                onTap: disabled ? null : () => onTapEdit(index),
                 child: Image.memory(
-                  bytes,
+                  screenshots[index],
                   fit: BoxFit.cover,
                   gaplessPlayback: true,
                   errorBuilder: (_, _, _) => Container(
@@ -869,7 +761,7 @@ class _ScreenshotTile extends StatelessWidget {
                   clipBehavior: Clip.antiAlias,
                   child: InkWell(
                     key: ValueKey('feedback-remove-screenshot-$index'),
-                    onTap: disabled ? null : onRemove,
+                    onTap: disabled ? null : () => onRemove(index),
                     child: const Padding(
                       padding: EdgeInsets.all(4),
                       child: Icon(
@@ -887,37 +779,15 @@ class _ScreenshotTile extends StatelessWidget {
       ),
     );
   }
-}
 
-class _AddScreenshotTile extends StatelessWidget {
-  const _AddScreenshotTile({
-    required this.width,
-    required this.height,
-    required this.panelElevated,
-    required this.border,
-    required this.fg,
-    required this.muted,
-    required this.accent,
-    required this.disabled,
-    required this.countLabel,
-    required this.theme,
-    required this.onTap,
-  });
-
-  final double width;
-  final double height;
-  final Color panelElevated;
-  final Color border;
-  final Color fg;
-  final Color muted;
-  final Color accent;
-  final bool disabled;
-  final String countLabel;
-  final ThemeData theme;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
+  Widget _buildAddTile({
+    required ThemeData theme,
+    required Color panelElevated,
+    required Color border,
+    required Color fg,
+    required Color muted,
+    required Color accent,
+  }) {
     return Material(
       key: const ValueKey('feedback-add-screenshot'),
       color: panelElevated,
@@ -927,10 +797,10 @@ class _AddScreenshotTile extends StatelessWidget {
       ),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
-        onTap: disabled ? null : onTap,
+        onTap: disabled ? null : onAdd,
         child: SizedBox(
-          width: width,
-          height: height,
+          width: 96,
+          height: _stripHeight,
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
@@ -945,7 +815,7 @@ class _AddScreenshotTile extends StatelessWidget {
               ),
               const SizedBox(height: 2),
               Text(
-                countLabel,
+                '${screenshots.length}/$maxFeedbackScreenshots',
                 style: theme.textTheme.labelSmall?.copyWith(color: muted),
               ),
             ],
@@ -956,43 +826,61 @@ class _AddScreenshotTile extends StatelessWidget {
   }
 }
 
-class _DebugLogAttachmentCard extends StatelessWidget {
-  const _DebugLogAttachmentCard({
-    required this.attachment,
+class _ExpandableAttachmentCard extends StatefulWidget {
+  const _ExpandableAttachmentCard({
+    this.cardKey,
+    required this.checkboxKey,
+    required this.expandKey,
+    required this.previewKey,
+    required this.label,
+    required this.labelPadding,
     required this.checked,
-    required this.showPreview,
-    required this.submitting,
+    required this.disabled,
     required this.palette,
-    required this.brightness,
-    required this.onToggleChecked,
-    required this.onSetChecked,
-    required this.onTogglePreview,
+    required this.onChanged,
+    this.previewConstraints,
+    required this.previewBuilder,
   });
 
-  final DebugLogAttachment attachment;
+  final Key? cardKey;
+  final Key checkboxKey;
+  final Key expandKey;
+  final Key previewKey;
+  final Widget label;
+  final EdgeInsetsGeometry labelPadding;
   final bool checked;
-  final bool showPreview;
-  final bool submitting;
+  final bool disabled;
   final AppPalette palette;
-  final Brightness brightness;
-  final VoidCallback onToggleChecked;
-  final ValueChanged<bool> onSetChecked;
-  final VoidCallback onTogglePreview;
+  final ValueChanged<bool> onChanged;
+  final BoxConstraints? previewConstraints;
+  final WidgetBuilder previewBuilder;
+
+  @override
+  State<_ExpandableAttachmentCard> createState() =>
+      _ExpandableAttachmentCardState();
+}
+
+class _ExpandableAttachmentCardState extends State<_ExpandableAttachmentCard> {
+  bool _showPreview = false;
+
+  @override
+  void didUpdateWidget(covariant _ExpandableAttachmentCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.checked && _showPreview) {
+      _showPreview = false;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final panelElevated = palette.panelElevatedFor(brightness);
-    final border = palette.borderFor(brightness);
-    final fg = palette.foregroundFor(brightness);
-    final muted = palette.mutedForegroundFor(brightness);
-    final accent = palette.accentFor(brightness);
-    final subtitle =
-        '${attachment.fileName} · ${formatDebugLogSize(attachment.sizeBytes)}';
+    final b = theme.brightness;
+    final border = widget.palette.borderFor(b);
+    final accent = widget.palette.accentFor(b);
 
     return Material(
-      key: const ValueKey('feedback-debug-log-card'),
-      color: panelElevated,
+      key: widget.cardKey,
+      color: widget.palette.panelElevatedFor(b),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(12),
         side: BorderSide(color: border),
@@ -1006,11 +894,11 @@ class _DebugLogAttachmentCard extends StatelessWidget {
             child: Row(
               children: [
                 Checkbox(
-                  key: const ValueKey('feedback-debug-log-switch'),
-                  value: checked,
-                  onChanged: submitting
+                  key: widget.checkboxKey,
+                  value: widget.checked,
+                  onChanged: widget.disabled
                       ? null
-                      : (value) => onSetChecked(value ?? false),
+                      : (value) => widget.onChanged(value ?? false),
                   visualDensity: VisualDensity.compact,
                   materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 ),
@@ -1018,43 +906,20 @@ class _DebugLogAttachmentCard extends StatelessWidget {
                 Expanded(
                   child: GestureDetector(
                     behavior: HitTestBehavior.opaque,
-                    onTap: submitting ? null : onToggleChecked,
+                    onTap: widget.disabled
+                        ? null
+                        : () => widget.onChanged(!widget.checked),
                     child: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 6),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            'Attach recent debug log',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.bodyMedium?.copyWith(
-                              color: fg,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                          Text(
-                            subtitle,
-                            key: const ValueKey('feedback-debug-log-subtitle'),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              color: muted,
-                              fontFamily: kMonospaceFontFamily,
-                              fontFamilyFallback: kMonospaceFontFallback,
-                              fontSize: 11.5,
-                            ),
-                          ),
-                        ],
-                      ),
+                      padding: widget.labelPadding,
+                      child: widget.label,
                     ),
                   ),
                 ),
-                if (checked)
+                if (widget.checked)
                   TextButton(
-                    key: const ValueKey('feedback-debug-log-expand'),
-                    onPressed: onTogglePreview,
+                    key: widget.expandKey,
+                    onPressed: () =>
+                        setState(() => _showPreview = !_showPreview),
                     style: TextButton.styleFrom(
                       foregroundColor: accent,
                       visualDensity: VisualDensity.compact,
@@ -1069,14 +934,14 @@ class _DebugLogAttachmentCard extends StatelessWidget {
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Text(
-                          showPreview ? 'Hide' : 'Preview',
+                          _showPreview ? 'Hide' : 'Preview',
                           style: theme.textTheme.labelMedium?.copyWith(
                             color: accent,
                           ),
                         ),
                         const SizedBox(width: 2),
                         Icon(
-                          showPreview
+                          _showPreview
                               ? Icons.expand_less_rounded
                               : Icons.expand_more_rounded,
                           size: 16,
@@ -1088,31 +953,20 @@ class _DebugLogAttachmentCard extends StatelessWidget {
               ],
             ),
           ),
-          if (checked && showPreview) ...[
+          if (widget.checked && _showPreview) ...[
             Divider(height: 1, color: border),
             Padding(
               padding: const EdgeInsets.all(10),
               child: Container(
-                key: const ValueKey('feedback-debug-log-preview'),
-                constraints: const BoxConstraints(maxHeight: 160),
+                key: widget.previewKey,
+                constraints: widget.previewConstraints,
                 padding: const EdgeInsets.all(10),
                 decoration: BoxDecoration(
-                  color: palette.canvasFor(brightness),
+                  color: widget.palette.canvasFor(b),
                   borderRadius: BorderRadius.circular(8),
                   border: Border.all(color: border),
                 ),
-                child: SingleChildScrollView(
-                  child: SelectableText(
-                    redactFeedbackText(attachment.tailPreview()),
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      fontFamily: kMonospaceFontFamily,
-                      fontFamilyFallback: kMonospaceFontFallback,
-                      fontSize: 11,
-                      height: 1.4,
-                      color: fg,
-                    ),
-                  ),
-                ),
+                child: widget.previewBuilder(context),
               ),
             ),
           ],
