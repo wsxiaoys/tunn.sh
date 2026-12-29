@@ -3,8 +3,10 @@ package dial
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -440,5 +442,78 @@ func TestProbeUpgradeLearnNoEarlyWatchPunchAndPrflx(t *testing.T) {
 	}
 	if w.kind != "direct-wan" {
 		t.Fatalf("upgrade winner kind = %q, want direct-wan", w.kind)
+	}
+}
+
+// TestInitUDPArmsNonQUICReaderBeforeReturn proves initUDP arms quic.Transport's
+// non-QUIC packet queue before returning. Without synchronous arming, an
+// immediate WriteTo (STUN/spray/Geneve) or early peer PunchPing races with the
+// async readNonQUIC goroutine: quic-go's handleNonQUICPacket silently drops
+// non-QUIC datagrams arriving before ReadNonQUICPacket initializes its queue.
+func TestInitUDPArmsNonQUICReaderBeforeReturn(t *testing.T) {
+	t.Parallel()
+	const (
+		workers    = 4
+		iterations = 25
+	)
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				peer, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				if err != nil {
+					errCh <- fmt.Errorf("listen peer: %w", err)
+					return
+				}
+				local, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				if err != nil {
+					_ = peer.Close()
+					errCh <- fmt.Errorf("listen local: %w", err)
+					return
+				}
+				u := &udpTransport{
+					newSocket: func() (net.PacketConn, error) { return local, nil },
+				}
+				var waiter punchWaiter
+				ctx, cancel := context.WithCancel(context.Background())
+				if err := u.initUDP(ctx, &waiter); err != nil {
+					cancel()
+					_ = local.Close()
+					_ = peer.Close()
+					errCh <- fmt.Errorf("initUDP: %w", err)
+					return
+				}
+				tok := fmt.Sprintf("arm-%d-%d", w, i)
+				seen, unwatch := waiter.watchPunchCleanup(tok)
+				pkt := link.EncodePunchProbe(link.PunchKindPing, tok)
+				// Immediately exercise WriteTo (like GatherNAT/Spray/bindGeneve)
+				// and send a single reverse PunchPing from peer.
+				_, _ = u.quicTransport().WriteTo(pkt, peer.LocalAddr().(*net.UDPAddr))
+				_, _ = peer.WriteToUDP(pkt, local.LocalAddr().(*net.UDPAddr))
+				timer := time.NewTimer(2 * time.Second)
+				var got net.Addr
+				select {
+				case got = <-seen:
+				case <-timer.C:
+				}
+				timer.Stop()
+				unwatch()
+				cancel()
+				u.shutdownUDP()
+				_ = peer.Close()
+				if got == nil {
+					errCh <- fmt.Errorf("iteration %d: reverse PunchPing dropped before ReadNonQUICPacket armed", i)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }
