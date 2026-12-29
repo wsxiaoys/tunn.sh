@@ -332,7 +332,7 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 	}
 
 	// Determine initial subsystems for the active role mode.
-	var wantNode, wantDevice bool
+	var wantNode, wantDevice, backfillNodePrefs bool
 	var initExpose []prefs.ExposeRule
 	switch cfg.Mode {
 	case daemonModeForegroundDevice:
@@ -346,6 +346,7 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		initExpose = p.Expose
 		if !wantNode && !wantDevice && len(initExpose) == 0 {
 			wantNode = true
+			backfillNodePrefs = true
 		}
 	}
 
@@ -463,6 +464,9 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		}
 	}
 	if wantNode {
+		if backfillNodePrefs {
+			d.backfillLegacyNodePrefs()
+		}
 		d.startNode(true)
 	}
 	if len(initExpose) > 0 && d.exposeSup != nil {
@@ -1353,6 +1357,44 @@ func (d *daemonSupervisor) persistPrefs(mutate func(*prefs.Prefs)) error {
 		return nil
 	})
 	return err
+}
+
+// backfillLegacyNodePrefs persists Node.Enabled=true (and any legacy CLI node
+// flags) into prefs.json when a persistent unified daemon starts via the
+// pre-unified fallback (neither Node, Device, nor Expose enabled in prefs yet).
+func (d *daemonSupervisor) backfillLegacyNodePrefs() {
+	dataDir := env.DataDir()
+	if dataDir == "" {
+		return
+	}
+	errNoChange := errors.New("no change")
+	d.prefsMu.Lock()
+	_, err := prefs.Update(dataDir, func(p *prefs.Prefs) error {
+		if p.Node.Enabled || p.Device.Enabled || len(p.Expose) > 0 {
+			return errNoChange
+		}
+		p.Node.Enabled = true
+		if d.cfg.ShellSet && strings.TrimSpace(p.Node.Shell) == "" && strings.TrimSpace(d.cfg.ShellOverride) != "" {
+			p.Node.Shell = strings.TrimSpace(d.cfg.ShellOverride)
+		}
+		if d.cfg.RelaySet && strings.TrimSpace(p.Relay) == "" && strings.TrimSpace(d.cfg.RelayOverride) != "" && strings.TrimSpace(d.cfg.RelayOverride) != prefs.DefaultRelay {
+			p.Relay = strings.TrimSpace(d.cfg.RelayOverride)
+		}
+		if d.cfg.PeerRelaySet {
+			p.Node.PeerRelay = d.cfg.PeerRelayOverride
+		}
+		if d.cfg.MDNSSet {
+			p.Node.MDNS = d.cfg.MDNSOverride
+		}
+		if d.cfg.DirectPortSet && p.Node.DirectPort == 0 && d.cfg.DirectPortOverride > 0 {
+			p.Node.DirectPort = d.cfg.DirectPortOverride
+		}
+		return nil
+	})
+	d.prefsMu.Unlock()
+	if err != nil && !errors.Is(err, errNoChange) {
+		fmt.Fprintf(d.nodeLog, "backfill node prefs failed: %v\n", err)
+	}
 }
 
 func (d *daemonSupervisor) handleNodeStart(w http.ResponseWriter, r *http.Request) {
