@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/domain/inline_comment.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
@@ -1741,6 +1742,76 @@ void main() {
           'http://box.tunn:3000',
           'http://dev-1.tunn:5173',
         ]);
+      },
+    );
+  });
+
+  group('BrowserTab disposal guards', () {
+    test(
+      'dispose is idempotent and post-dispose mutators and late driver notifications are safe no-ops',
+      () async {
+        final controller = build();
+        final tab = controller.newTab(url: 'http://node-a.tunn:8080/start');
+        final driver = factory.last;
+
+        var notifications = 0;
+        tab.addListener(() => notifications += 1);
+        final openedTabs = <String>[];
+        tab.onOpenNewTab = openedTabs.add;
+
+        expect(tab.isDisposed, isFalse);
+        tab.dispose();
+        expect(tab.isDisposed, isTrue);
+        // Second dispose must be a safe no-op.
+        expect(tab.dispose, returnsNormally);
+
+        final notificationsAtDispose = notifications;
+        final loadsAtDispose = driver.loads.length;
+        final zoomsAtDispose = driver.pageZooms.length;
+        final clearsAtDispose = driver.clears;
+
+        tab.setComments(const <TerminalInlineComment>[
+          TerminalInlineComment(
+            id: 'c-1',
+            kind: TerminalInlineCommentKind.text,
+            targetLabel: 'Header',
+            anchor: 'h1',
+            comment: 'Late comment',
+          ),
+        ]);
+        await tab.navigate('http://node-a.tunn:8080/after-dispose');
+        tab.setStandalone(true);
+        await tab.setPageZoom(1.5);
+        tab.setBookmarkUrl('http://node-a.tunn:8080/bookmark');
+        tab.setCommentModeEnabled(true);
+        tab.expandChrome();
+        await tab.retry();
+
+        // Late driver events after dispose must not throw or notify.
+        driver.navigation.value = navigationState(
+          url: 'http://node-a.tunn:8080/late-nav',
+          title: 'Late Nav',
+        );
+        driver.error.value = const BrowserLoadError(
+          url: 'http://node-a.tunn:8080/late-err',
+          code: -1004,
+          message: 'Late error',
+        );
+        driver.emitOpenNewTab('http://node-a.tunn:8080/popup');
+        driver.emitChromeCollapsed(true);
+        await pumpEventQueue();
+
+        expect(notifications, notificationsAtDispose);
+        expect(openedTabs, isEmpty);
+        expect(tab.comments, isEmpty);
+        expect(tab.standalone, isFalse);
+        expect(tab.pageZoom, BrowserTab.defaultPageZoom);
+        expect(tab.bookmarkUrl, isNull);
+        expect(tab.commentModeEnabled, isFalse);
+        expect(tab.chromeCollapsed, isFalse);
+        expect(driver.loads.length, loadsAtDispose);
+        expect(driver.pageZooms.length, zoomsAtDispose);
+        expect(driver.clears, clearsAtDispose);
       },
     );
   });
