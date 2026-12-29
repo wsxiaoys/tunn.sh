@@ -152,3 +152,57 @@ func TestFileStorePerms(t *testing.T) {
 		}
 	}
 }
+
+func TestFileStoreUpdateDoesNotWipeOnReadOrLockError(t *testing.T) {
+	t.Parallel()
+
+	t.Run("read_error_does_not_invoke_fn", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		// Place a directory at peers.json so ReadFile returns a non-NotExist error.
+		if err := os.Mkdir(filepath.Join(dir, "peers.json"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		s := NewFileStore(dir)
+		called := false
+		err := s.Update("peers", func(cur []byte) ([]byte, error) {
+			called = true
+			return []byte(`{"wiped":true}`), nil
+		})
+		if err == nil {
+			t.Fatal("Update succeeded on unreadable cache path, want error")
+		}
+		if called {
+			t.Fatal("Update invoked fn with cur=nil after non-NotExist read error")
+		}
+	})
+
+	t.Run("lock_error_propagates_without_modifying_cache", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		seed := []byte(`{"existing":"keep"}`)
+		if err := os.WriteFile(filepath.Join(dir, "peers.json"), seed, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Place a directory at peers.json.lock so flock.Lock fails.
+		if err := os.Mkdir(filepath.Join(dir, "peers.json.lock"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		s := NewFileStore(dir)
+		called := false
+		err := s.Update("peers", func(cur []byte) ([]byte, error) {
+			called = true
+			return []byte(`{"overwrite":true}`), nil
+		})
+		if err == nil {
+			t.Fatal("Update succeeded despite flock.Lock failure, want error")
+		}
+		if called {
+			t.Fatal("Update invoked fn despite flock.Lock failure")
+		}
+		got, err := s.Load("peers")
+		if err != nil || !bytes.Equal(got, seed) {
+			t.Fatalf("cache modified after lock error: got %q, err=%v", got, err)
+		}
+	})
+}

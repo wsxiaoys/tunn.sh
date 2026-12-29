@@ -5,6 +5,7 @@
 package device
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -45,9 +46,9 @@ func (s *FileStore) Load(namespace string) ([]byte, error) {
 	if s == nil {
 		return nil, nil
 	}
-	b, err := os.ReadFile(s.pathFor(namespace))
+	b, err := atomicfile.ReadFile(s.pathFor(namespace))
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
 		return nil, err
@@ -66,18 +67,23 @@ func (s *FileStore) Update(namespace string, fn func(cur []byte) ([]byte, error)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	if guard, err := flock.Lock(path+".lock", 0o600); err == nil {
-		defer guard.Release()
+	guard, err := flock.Lock(path+".lock", 0o600)
+	if err != nil {
+		return err
 	}
-	cur, err := os.ReadFile(path)
-	if err != nil && !os.IsNotExist(err) {
+	defer guard.Release()
+	cur, err := atomicfile.ReadFile(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 		cur = nil
 	}
 	next, err := fn(cur)
 	if err != nil || next == nil {
 		return err
 	}
-	return atomicfile.Write(path, namespace+"-*.tmp", next, 0o600)
+	return atomicfile.WriteManaged(path, namespace+"-*.tmp", next, 0o600)
 }
 
 // MemStore is a concurrency-safe in-memory link.CacheStore for embedded

@@ -7,7 +7,17 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
+
+func mustParseTime(t *testing.T, v string) time.Time {
+	t.Helper()
+	ts, err := time.Parse(time.RFC3339, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ts
+}
 
 func TestMarkdown(t *testing.T) {
 	t.Parallel()
@@ -262,5 +272,127 @@ func TestInstallRoom(t *testing.T) {
 				t.Errorf("InstallRoom(%q) created .agents dir: %v", bad, err)
 			}
 		})
+	}
+}
+
+func TestInstallCopyFallbackInPlaceNoRemoveAllAndReadOnly(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	origSymlink := symlinkFn
+	symlinkAttempts := 0
+	symlinkFn = func(oldname, newname string) error {
+		symlinkAttempts++
+		return os.ErrPermission
+	}
+	t.Cleanup(func() { symlinkFn = origSymlink })
+
+	first := Markdown("hazy-gecko-59")
+	if err := Install(first); err != nil {
+		t.Fatalf("first Install (copy fallback): %v", err)
+	}
+	if symlinkAttempts != 1 {
+		t.Fatalf("symlinkAttempts after first Install = %d, want 1", symlinkAttempts)
+	}
+
+	claudeDir := filepath.Join(home, ".claude", "skills", "tunn")
+	claudeSkill := filepath.Join(claudeDir, "SKILL.md")
+	mainSkill := filepath.Join(home, ".agents", "skills", "tunn", "SKILL.md")
+
+	// Place a sentinel file inside claudeDir to prove subsequent Installs never
+	// call os.RemoveAll(claudeDir).
+	sentinel := filepath.Join(claudeDir, ".keep")
+	if err := os.WriteFile(sentinel, []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mark both SKILL.md files with an older mtime to verify unchanged Install
+	// skips rewriting them completely.
+	oldTime := os.FileInfo(nil)
+	past := mustParseTime(t, "2020-01-01T00:00:00Z")
+	if err := os.Chtimes(mainSkill, past, past); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(claudeSkill, past, past); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Install(first); err != nil {
+		t.Fatalf("second Install (unchanged): %v", err)
+	}
+	if symlinkAttempts != 1 {
+		t.Fatalf("second Install re-attempted os.Symlink on copy dir (attempts=%d)", symlinkAttempts)
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("sentinel removed; Install ran os.RemoveAll on copy dir: %v", err)
+	}
+	for _, p := range []string{mainSkill, claudeSkill} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldTime = fi
+		if !oldTime.ModTime().Equal(past) {
+			t.Errorf("%s was rewritten despite identical content (mtime=%v, want %v)", p, oldTime.ModTime(), past)
+		}
+	}
+
+	// Mark both SKILL.md files read-only (0o444) and verify updated content
+	// replaces both cleanly without removing claudeDir.
+	for _, p := range []string{mainSkill, claudeSkill} {
+		if err := os.Chmod(p, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		p := p
+		t.Cleanup(func() { _ = os.Chmod(p, 0o644) })
+	}
+	second := Markdown("sunny-otter-01")
+	if err := Install(second); err != nil {
+		t.Fatalf("third Install (changed over 0444): %v", err)
+	}
+	if symlinkAttempts != 1 {
+		t.Fatalf("third Install re-attempted os.Symlink on copy dir (attempts=%d)", symlinkAttempts)
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("sentinel removed on content update: %v", err)
+	}
+	for _, p := range []string{mainSkill, claudeSkill} {
+		got, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != second {
+			t.Errorf("%s content did not update to sunny-otter-01", p)
+		}
+	}
+}
+
+func TestInstallReplacesBrokenSymlink(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	claudeSkills := filepath.Join(home, ".claude", "skills")
+	if err := os.MkdirAll(claudeSkills, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(claudeSkills, "tunn")
+	if err := os.Symlink(filepath.Join(home, "nonexistent-target"), link); err != nil {
+		t.Skipf("os.Symlink unavailable: %v", err)
+	}
+
+	want := Markdown("hazy-gecko-59")
+	if err := Install(want); err != nil {
+		t.Fatalf("Install over broken symlink: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(link, "SKILL.md"))
+	if err != nil {
+		t.Fatalf("read SKILL.md through repaired link: %v", err)
+	}
+	if string(got) != want {
+		t.Errorf("SKILL.md mismatch after repairing broken symlink")
 	}
 }

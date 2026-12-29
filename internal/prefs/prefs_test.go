@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestLoadMissingReturnsDefault(t *testing.T) {
@@ -829,5 +830,125 @@ func TestNodePrefsLegacyFieldsIgnoredAndDropped(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "use_host_key") || strings.Contains(string(raw), "no_ssh_identity") || strings.Contains(string(raw), "has_local_device") {
 		t.Fatalf("Save should drop retired legacy fields:\n%s", string(raw))
+	}
+}
+
+func TestLoadAndUpdateUTF8BOM(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	raw := append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{"ssh_config":false,"skill":false,"auto_update":false,"relay":"custom.example:2222"}`)...)
+	if err := os.WriteFile(Path(dir), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load UTF-8 BOM prefs.json: %v", err)
+	}
+	if got.SSHConfig || got.Skill || got.AutoUpdate || got.Relay != "custom.example:2222" {
+		t.Fatalf("BOM prefs reset fields: got %+v", got)
+	}
+
+	// Update preserves all opt-outs and writes clean BOM-free JSON.
+	updated, err := Update(dir, func(p *Prefs) error {
+		p.SSH443 = true
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Update over UTF-8 BOM prefs.json: %v", err)
+	}
+	if updated.SSHConfig || updated.Skill || updated.AutoUpdate || !updated.SSH443 || updated.Relay != "custom.example:2222" {
+		t.Fatalf("Update over BOM prefs lost fields: %+v", updated)
+	}
+	matches, _ := filepath.Glob(filepath.Join(dir, "prefs.json.corrupt.*"))
+	if len(matches) != 0 {
+		t.Fatalf("BOM prefs unexpectedly quarantined: %v", matches)
+	}
+}
+
+func TestUpdateQuarantinesCorruptJSONAndRecovers(t *testing.T) {
+	// Not parallel: swaps warnWriter and nowFunc seams.
+	dir := t.TempDir()
+	badContent := `{"ssh_config": false, "truncated`
+	if err := os.WriteFile(Path(dir), []byte(badContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var warnBuf strings.Builder
+	origWarn, origNow := warnWriter, nowFunc
+	warnWriter = &warnBuf
+	nowFunc = func() time.Time { return time.Unix(1700000123, 0) }
+	t.Cleanup(func() {
+		warnWriter = origWarn
+		nowFunc = origNow
+	})
+
+	updated, err := Update(dir, func(p *Prefs) error {
+		p.Relay = "recovered.example:2222"
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Update over corrupt JSON: %v", err)
+	}
+	if updated.Relay != "recovered.example:2222" || !updated.SSHConfig || !updated.Skill || !updated.AutoUpdate {
+		t.Fatalf("unexpected recovered prefs: %+v", updated)
+	}
+
+	qPath := filepath.Join(dir, "prefs.json.corrupt.1700000123")
+	qBytes, err := os.ReadFile(qPath)
+	if err != nil {
+		t.Fatalf("expected quarantine file %s: %v", qPath, err)
+	}
+	if string(qBytes) != badContent {
+		t.Fatalf("quarantine content = %q, want %q", qBytes, badContent)
+	}
+
+	warn := warnBuf.String()
+	for _, wantSub := range []string{"WARNING", "prefs.json.corrupt.1700000123", "ssh_config/skill/auto_update"} {
+		if !strings.Contains(warn, wantSub) {
+			t.Errorf("warning = %q, want substring %q", warn, wantSub)
+		}
+	}
+
+	// Subsequent reads and updates succeed cleanly.
+	loaded, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load after recovery: %v", err)
+	}
+	if loaded.Relay != "recovered.example:2222" {
+		t.Fatalf("loaded Relay = %q, want recovered.example:2222", loaded.Relay)
+	}
+}
+
+func TestUpdateDoesNotQuarantineOnReadIOError(t *testing.T) {
+	// Not parallel: swaps warnWriter seam.
+	dir := t.TempDir()
+	// Place a directory at prefs.json so ReadFile returns a non-JSON I/O error.
+	if err := os.Mkdir(Path(dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	var warnBuf strings.Builder
+	origWarn := warnWriter
+	warnWriter = &warnBuf
+	t.Cleanup(func() { warnWriter = origWarn })
+
+	called := false
+	_, err := Update(dir, func(p *Prefs) error {
+		called = true
+		return nil
+	})
+	if err == nil {
+		t.Fatal("Update succeeded on unreadable prefs.json directory, want error")
+	}
+	if called {
+		t.Fatal("Update invoked fn despite read I/O error")
+	}
+	if warnBuf.Len() != 0 {
+		t.Fatalf("unexpected quarantine warning on read I/O error: %q", warnBuf.String())
+	}
+	matches, _ := filepath.Glob(filepath.Join(dir, "prefs.json.corrupt.*"))
+	if len(matches) != 0 {
+		t.Fatalf("read I/O error triggered quarantine: %v", matches)
 	}
 }

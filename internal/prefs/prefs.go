@@ -5,15 +5,18 @@
 package prefs
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"tunn.sh/internal/atomicfile"
 	"tunn.sh/internal/flock"
@@ -397,24 +400,44 @@ func Path(dataDir string) string {
 	return filepath.Join(dataDir, FileName)
 }
 
-// Load reads <dataDir>/prefs.json. When the file does not exist (or dataDir is
-// empty), it returns Default(), nil. When the file exists, it unmarshals onto
-// Default() so omitted fields default to true while explicit false values are
-// preserved.
+var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
+
+// Test seams for quarantine timestamp and warning output.
+var (
+	warnWriter io.Writer = os.Stderr
+	nowFunc              = time.Now
+)
+
+// corruptPrefsError distinguishes genuine json.Unmarshal syntax/EOF/type
+// corruption from os.ReadFile I/O or Windows sharing errors so Update only
+// quarantines genuinely corrupt files.
+type corruptPrefsError struct {
+	err error
+}
+
+func (e *corruptPrefsError) Error() string { return e.err.Error() }
+func (e *corruptPrefsError) Unwrap() error { return e.err }
+
+// Load reads <dataDir>/prefs.json (retrying transient Windows sharing locks
+// and stripping any leading UTF-8 BOM). When the file does not exist (or
+// dataDir is empty), it returns Default(), nil. When the file exists, it
+// unmarshals onto Default() so omitted fields default to true while explicit
+// false values are preserved.
 func Load(dataDir string) (Prefs, error) {
 	p := Default()
 	if dataDir == "" {
 		return p, nil
 	}
-	b, err := os.ReadFile(Path(dataDir))
+	b, err := atomicfile.ReadFile(Path(dataDir))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return p, nil
 		}
 		return p, err
 	}
+	b = bytes.TrimPrefix(b, utf8BOM)
 	if err := json.Unmarshal(b, &p); err != nil {
-		return Default(), err
+		return Default(), &corruptPrefsError{err: err}
 	}
 	p.Web.Rewrite = NormalizeRewrite(p.Web.Rewrite)
 	p.Expose = sanitizeExposeRulesForLoad(p.Expose)
@@ -442,16 +465,48 @@ func Save(dataDir string, p Prefs) error {
 		return err
 	}
 	b = append(b, '\n')
-	if err := atomicfile.Write(Path(dataDir), FileName+".*.tmp", b, 0o600); err != nil {
+	if err := atomicfile.WriteManaged(Path(dataDir), FileName+".*.tmp", b, 0o600); err != nil {
 		return fmt.Errorf("prefs: write: %w", err)
 	}
 	return nil
 }
 
+func quarantineCorruptPrefs(dataDir string, parseErr error) {
+	src := Path(dataDir)
+	base := filepath.Join(dataDir, fmt.Sprintf("%s.corrupt.%d", FileName, nowFunc().Unix()))
+	dst := base
+	if _, err := os.Lstat(dst); err == nil {
+		for i := 1; i < 100; i++ {
+			cand := fmt.Sprintf("%s.%d", base, i)
+			if _, err := os.Lstat(cand); os.IsNotExist(err) {
+				dst = cand
+				break
+			}
+		}
+	}
+	w := warnWriter
+	if w == nil {
+		w = io.Discard
+	}
+	if err := atomicfile.Rename(src, dst); err != nil {
+		fmt.Fprintf(w, "tunn.sh: WARNING: %s was corrupt (%v); failed to quarantine to %s (%v) and resetting to defaults (ssh_config/skill/auto_update enabled — re-apply any opt-outs)\n",
+			src, parseErr, filepath.Base(dst), err)
+		return
+	}
+	fmt.Fprintf(w, "tunn.sh: WARNING: %s was corrupt (%v); quarantined to %s and reset to defaults (ssh_config/skill/auto_update enabled — re-apply any opt-outs)\n",
+		src, parseErr, filepath.Base(dst))
+}
+
 // Update acquires an exclusive cross-process advisory lock (<dataDir>/prefs.lock),
 // loads fresh prefs.json, invokes fn to mutate only the caller's owned fields,
-// and atomically saves the result back to prefs.json. If fn returns a non-nil
-// error, prefs.json is not written and that error is returned unchanged.
+// and atomically saves the result back to prefs.json.
+//
+// If prefs.json contains genuinely corrupt JSON (syntax/EOF/type error), Update
+// quarantines the broken file to prefs.json.corrupt.<unix> with a warning and
+// resets to Default() before applying fn so writes are never permanently
+// bricked. Read/IO or Windows sharing errors are propagated without
+// quarantining or overwriting prefs.json. If fn returns a non-nil error,
+// prefs.json is not written and that error is returned unchanged.
 func Update(dataDir string, fn func(*Prefs) error) (Prefs, error) {
 	if dataDir == "" {
 		return Prefs{}, errors.New("prefs: empty data dir")
@@ -470,7 +525,12 @@ func Update(dataDir string, fn func(*Prefs) error) (Prefs, error) {
 
 	p, err := Load(dataDir)
 	if err != nil {
-		return Prefs{}, err
+		var corrupt *corruptPrefsError
+		if !errors.As(err, &corrupt) {
+			return Prefs{}, err
+		}
+		quarantineCorruptPrefs(dataDir, corrupt.err)
+		p = Default()
 	}
 	if err := fn(&p); err != nil {
 		return Prefs{}, err

@@ -7,6 +7,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"tunn.sh/internal/atomicfile"
 )
 
 // InboundSession describes one active inbound SSH or Exit session currently
@@ -144,24 +146,7 @@ func (w *statusWriter) writeLocked() {
 	if err != nil {
 		return
 	}
-	f, err := os.CreateTemp(w.dir, "daemon.json.tmp.*")
-	if err != nil {
-		return
-	}
-	tmp := f.Name()
-	if _, err := f.Write(b); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return
-	}
-	_ = os.Chmod(tmp, 0o644)
-	if err := os.Rename(tmp, statusFilePath(w.dir)); err != nil {
-		os.Remove(tmp)
-	}
+	_ = atomicfile.WriteManaged(statusFilePath(w.dir), "daemon.json.tmp.*", b, 0o644)
 }
 
 // remove deletes daemon.json, so a cleanly stopped daemon leaves no stale file
@@ -177,7 +162,7 @@ func (w *statusWriter) remove() {
 // file is absent or unreadable/malformed (an older daemon or a just-started
 // one), so the caller falls back to the plain running summary.
 func readLiveStatus(state string) (liveStatus, bool) {
-	b, err := os.ReadFile(statusFilePath(state))
+	b, err := atomicfile.ReadFile(statusFilePath(state))
 	if err != nil {
 		return liveStatus{}, false
 	}
