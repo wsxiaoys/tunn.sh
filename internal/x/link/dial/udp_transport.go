@@ -69,7 +69,9 @@ func newTransportBundle(tr *quic.Transport, pc net.PacketConn) *udpBundle {
 // view, virtual Geneve relay transport + binder, and reader context.
 //
 // The raw UDP socket goes straight to quic.Transport — never wrapped — so
-// quic-go keeps its native UDP fast path (GSO/GRO, ECN, DPLPMTUD) and owns
+// quic-go keeps its native UDP fast path (GSO/GRO on non-Android Linux,
+// recvmmsg/IP_PKTINFO/ECN/DPLPMTUD; Android disables only UDP_SEGMENT GSO
+// via gso_android.go) and owns
 // every read, decoding QUIC packets natively and handing non-QUIC packets back
 // through ReadNonQUICPacket. On close, close the transports first (unblocking
 // readers) and then the socket.
