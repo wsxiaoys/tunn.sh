@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
+
+	"tunn.sh/internal/winjob"
 )
 
 func configureRelayCmd(cmd *exec.Cmd, waitDelay time.Duration) {
@@ -25,7 +27,7 @@ func configureRelayCmd(cmd *exec.Cmd, waitDelay time.Duration) {
 type relayProc struct {
 	cmd    *exec.Cmd
 	mu     sync.Mutex
-	job    *winJob
+	job    *winjob.Job
 	killed bool
 	done   bool
 }
@@ -43,18 +45,8 @@ func (p *relayProc) Attach() {
 	if p.cmd == nil || p.cmd.Process == nil {
 		return
 	}
-	j, err := newKillOnCloseJob()
+	j, err := winjob.AttachPID(p.cmd.Process.Pid)
 	if err != nil {
-		return
-	}
-	h, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(p.cmd.Process.Pid))
-	if err != nil {
-		_ = j.Close()
-		return
-	}
-	defer windows.CloseHandle(h)
-	if err := j.Assign(h); err != nil {
-		_ = j.Close()
 		return
 	}
 	p.mu.Lock()
