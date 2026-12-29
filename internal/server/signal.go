@@ -141,13 +141,24 @@ func (s *Server) serveSignalStream(ctx context.Context, key, ip, roomID string, 
 		nextSeq    uint64
 	)
 	emit := func(resp proto.SignalResp) error {
-		wmu.Lock()
-		err := proto.WriteSignalResp(rw, resp)
-		wmu.Unlock()
+		b, err := proto.MarshalSignalRespLine(resp)
 		if err != nil {
+			// Marshal or line-cap error is a per-request payload defect, not a
+			// transport write failure: emit a compact error frame without
+			// closing rw.
+			fallback := proto.SignalResp{ID: resp.ID, Error: err.Error()}
+			b, err = proto.MarshalSignalRespLine(fallback)
+			if err != nil {
+				return err
+			}
+		}
+		wmu.Lock()
+		_, werr := rw.Write(b)
+		wmu.Unlock()
+		if werr != nil {
 			_ = rw.Close()
 		}
-		return err
+		return werr
 	}
 	br := bufio.NewReader(rw)
 	for {
@@ -177,31 +188,42 @@ func (s *Server) serveSignalStream(ctx context.Context, key, ip, roomID string, 
 		if streamCtx.Err() != nil {
 			break
 		}
-		// Never block the reader loop on sem: acquire a bounded queue slot
+		// Reject duplicate active request IDs cleanly without overwriting the
+		// live cancel handle or tearing down the multiplexed stream. Never
+		// block the reader loop on sem: acquire a bounded queue slot
 		// non-blockingly and wait for sem asynchronously inside the handler
 		// goroutine so SignalOpPing and SignalOpCancel stay responsive even
 		// when >maxSignalInflight requests are submitted.
+		inflightMu.Lock()
+		if _, dup := inflight[req.ID]; dup {
+			inflightMu.Unlock()
+			_ = emit(proto.SignalResp{ID: req.ID, Error: "signal: duplicate request id"})
+			continue
+		}
 		select {
 		case queueSem <- struct{}{}:
 		default:
+			inflightMu.Unlock()
 			_ = emit(proto.SignalResp{ID: req.ID, Error: proto.SignalUnavailable})
 			continue
 		}
 		reqCtx, reqCancel := context.WithCancel(streamCtx)
 		nextSeq++
 		seq := nextSeq
-		inflightMu.Lock()
 		inflight[req.ID] = inflightSignal{cancel: reqCancel, seq: seq}
 		inflightMu.Unlock()
 		wg.Add(1)
 		go func(req proto.SignalReq, reqCtx context.Context, reqCancel context.CancelFunc, seq uint64) {
-			defer func() {
-				reqCancel()
+			releaseInflight := func() {
 				inflightMu.Lock()
 				if cur, ok := inflight[req.ID]; ok && cur.seq == seq {
 					delete(inflight, req.ID)
 				}
 				inflightMu.Unlock()
+			}
+			defer func() {
+				reqCancel()
+				releaseInflight()
 				<-queueSem
 				wg.Done()
 			}()
@@ -214,7 +236,16 @@ func (s *Server) serveSignalStream(ctx context.Context, key, ip, roomID string, 
 			if reqCtx.Err() != nil {
 				return
 			}
-			s.handleSignal(reqCtx, key, ip, req, emit)
+			reqEmit := func(resp proto.SignalResp) error {
+				if !resp.More {
+					// Release the active ID before writing the terminal frame so
+					// a client that immediately reuses req.ID after reading it
+					// never races with handler teardown.
+					releaseInflight()
+				}
+				return emit(resp)
+			}
+			s.handleSignal(reqCtx, key, ip, req, reqEmit)
 		}(req, reqCtx, reqCancel, seq)
 	}
 	wg.Wait()
@@ -272,7 +303,15 @@ func (s *Server) handleSignal(ctx context.Context, key, ip string, req proto.Sig
 			_ = emit(resp)
 			return
 		}
+		if len(line) == 0 || !json.Valid(line) {
+			resp.Error = "punch: invalid response from node"
+			_ = emit(resp)
+			return
+		}
 		resp.OK, resp.Payload = true, line
+		if _, err := proto.MarshalSignalRespLine(resp); err != nil {
+			resp = proto.SignalResp{ID: req.ID, Error: "punch: response too large"}
+		}
 		_ = emit(resp)
 
 	case proto.SignalOpRelay:

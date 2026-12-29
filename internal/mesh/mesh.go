@@ -90,14 +90,15 @@ type Node struct {
 	// NOTES.md, from its hello and refreshed on a "note" control message.
 	note    atomic.Pointer[string]
 	Since   time.Time
-	roomRev uint64 // room revision that admitted this node (0 when unversioned)
+	roomRev atomic.Uint64 // room revision that admitted this node (0 when unversioned)
 
 	sess *yamux.Session
 	ctrl *proto.Conn
 
 	ctrlMu   sync.Mutex
 	welcomed bool
-	pending  []proto.Msg
+	keysRev  uint64 // highest room rev pushed via TypeWelcome/TypeKeys (0 when unversioned)
+	pending  []pendingCtrlMsg
 
 	bytesIn     atomic.Int64 // caller → node
 	bytesOut    atomic.Int64 // node → caller
@@ -181,17 +182,33 @@ func (n *Node) Candidates() []link.Candidate {
 // setCandidates replaces the node's candidates with the sanitized set c.
 func (n *Node) setCandidates(c []link.Candidate) { n.cands.Store(&c) }
 
+type pendingCtrlMsg struct {
+	msg proto.Msg
+	rev uint64
+}
+
 // pushWelcome sends the initial TypeWelcome message and flushes any control
 // messages queued while the node was registered before its welcome went out.
-func (n *Node) pushWelcome(m proto.Msg) error {
+// rev is the room revision snapshot used to build m (0 when unversioned);
+// queued TypeKeys messages from strictly older revisions are skipped.
+func (n *Node) pushWelcome(m proto.Msg, rev uint64) error {
 	n.ctrlMu.Lock()
 	defer n.ctrlMu.Unlock()
+	if rev > n.keysRev {
+		n.keysRev = rev
+	}
 	if err := n.ctrl.Send(m); err != nil {
 		return err
 	}
 	n.welcomed = true
 	for _, p := range n.pending {
-		_ = n.ctrl.Send(p)
+		if p.msg.Type == proto.TypeKeys && p.rev > 0 && p.rev < n.keysRev {
+			continue
+		}
+		if p.msg.Type == proto.TypeKeys && p.rev > n.keysRev {
+			n.keysRev = p.rev
+		}
+		_ = n.ctrl.Send(p.msg)
 	}
 	n.pending = nil
 	return nil
@@ -200,9 +217,23 @@ func (n *Node) pushWelcome(m proto.Msg) error {
 // control sends a control message to the node, queuing it behind TypeWelcome
 // if the welcome has not yet been written.
 func (n *Node) control(m proto.Msg) {
+	n.controlRev(m, 0)
+}
+
+// controlRev sends a control message tagged with room revision rev. For
+// TypeKeys messages, strictly older revisions than already sent/queued are
+// dropped so a delayed syncKeys cannot overwrite fresher authorized keys.
+func (n *Node) controlRev(m proto.Msg, rev uint64) {
 	n.ctrlMu.Lock()
+	if m.Type == proto.TypeKeys && rev > 0 {
+		if rev < n.keysRev {
+			n.ctrlMu.Unlock()
+			return
+		}
+		n.keysRev = rev
+	}
 	if !n.welcomed {
-		n.pending = append(n.pending, m)
+		n.pending = append(n.pending, pendingCtrlMsg{msg: m, rev: rev})
 		n.ctrlMu.Unlock()
 		return
 	}
@@ -324,6 +355,17 @@ func (m *Mesh) getSignalHandler() SignalHandler {
 	return nil
 }
 
+type authoritativeLookuper interface {
+	LookupAuthoritative(string) (store.LookupResult, bool, error)
+}
+
+func (m *Mesh) lookupAuthoritative(key string) (store.LookupResult, bool, error) {
+	if auth, ok := m.Store.(authoritativeLookuper); ok {
+		return auth.LookupAuthoritative(key)
+	}
+	return m.Store.Lookup(key)
+}
+
 func (m *Mesh) nodeRestricted(roomID, key string) bool {
 	room, ok, err := m.Store.Room(roomID)
 	if err != nil || !ok {
@@ -429,9 +471,9 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 		Kinds:    cleanStreams(hello.Streams),
 		PublicIP: cleanPublicIP(publicIP),
 		Since:    time.Now(),
-		roomRev:  room.Rev,
 		sess:     sess, ctrl: ctrl,
 	}
+	n.roomRev.Store(room.Rev)
 	n.setCandidates(cleanCandidates(hello.Candidates))
 	n.setNAT(cleanNAT(hello.NAT))
 	n.setNote(proto.NormalizeNote(hello.Note))
@@ -443,6 +485,31 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 	// welcome is already reachable on this edge.
 	m.register(n)
 	defer m.unregister(n)
+
+	// Authoritatively re-check membership after registration to close the
+	// Lookup -> register TOCTOU window: any revocation, restriction change,
+	// or node/room deletion committed before register (and thus unseen by
+	// syncKeys/kick) is observed here, while changes committed after register
+	// see n in m.nodes and queue behind TypeWelcome.
+	postRes, postOK, postErr := m.lookupAuthoritative(key)
+	if postErr != nil {
+		return postErr
+	}
+	if !postOK {
+		if _, exists, rerr := m.Store.Room(room.ID); rerr == nil && !exists {
+			return fail(ErrRoomClosed)
+		}
+		return fail(ErrMemberRevoke)
+	}
+	if !postRes.IsNode() {
+		return fail(ErrNoLongerNode)
+	}
+	if postRes.Room.ID != room.ID {
+		return errors.New("node room changed during registration")
+	}
+	room, nd = postRes.Room, *postRes.Node
+	n.roomRev.Store(room.Rev)
+
 	_, isDevice := room.DeviceByKey(nd.Key)
 	selfRestricted := nd.Restricted
 	selfIsDevice := isDevice
@@ -457,7 +524,7 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 		LiveCounts:      m.hasLiveSubscriberInRoom(room),
 		SelfRestricted:  &selfRestricted,
 		SelfIsDevice:    &selfIsDevice,
-	}); err != nil {
+	}, room.Rev); err != nil {
 		return err
 	}
 

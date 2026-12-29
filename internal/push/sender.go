@@ -1,6 +1,7 @@
 package push
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"log/slog"
@@ -66,8 +67,60 @@ type sendJob struct {
 }
 
 type tokenLimiter struct {
-	lim  *rate.Limiter
-	last time.Time
+	token string
+	lim   *rate.Limiter
+	last  time.Time
+}
+
+// tokenLimiterLRU tracks per-token rate limiters in a bounded O(1) LRU cache
+// capped at cap entries (limiterSweepThreshold).
+type tokenLimiterLRU struct {
+	cap     int
+	entries map[string]*list.Element
+	lru     *list.List // front = most recently used, back = least recently used
+}
+
+func newTokenLimiterLRU(capacity int) *tokenLimiterLRU {
+	if capacity <= 0 {
+		capacity = limiterSweepThreshold
+	}
+	return &tokenLimiterLRU{
+		cap:     capacity,
+		entries: make(map[string]*list.Element),
+		lru:     list.New(),
+	}
+}
+
+func (c *tokenLimiterLRU) allow(now time.Time, rLim rate.Limit, burst int, token string) bool {
+	if el, ok := c.entries[token]; ok {
+		tl := el.Value.(*tokenLimiter)
+		tl.last = now
+		c.lru.MoveToFront(el)
+		return tl.lim.AllowN(now, 1)
+	}
+	// Opportunistically evict stale entries from the tail, then enforce cap.
+	for back := c.lru.Back(); back != nil; back = c.lru.Back() {
+		tl := back.Value.(*tokenLimiter)
+		if c.lru.Len() < c.cap && now.Sub(tl.last) <= limiterStaleAge {
+			break
+		}
+		c.lru.Remove(back)
+		delete(c.entries, tl.token)
+	}
+	tl := &tokenLimiter{
+		token: token,
+		lim:   rate.NewLimiter(rLim, burst),
+		last:  now,
+	}
+	c.entries[token] = c.lru.PushFront(tl)
+	return tl.lim.AllowN(now, 1)
+}
+
+func (c *tokenLimiterLRU) len() int { return len(c.entries) }
+
+func (c *tokenLimiterLRU) has(token string) bool {
+	_, ok := c.entries[token]
+	return ok
 }
 
 // Sender wraps a Provider with a bounded worker pool, per-device-token rate
@@ -91,9 +144,9 @@ type Sender struct {
 	wg     sync.WaitGroup
 
 	mu              sync.Mutex
-	limiters        map[string]*tokenLimiter
-	dismissLimiters map[string]*tokenLimiter
-	liveLimiters    map[string]*tokenLimiter
+	limiters        *tokenLimiterLRU
+	dismissLimiters *tokenLimiterLRU
+	liveLimiters    *tokenLimiterLRU
 	logLim          *rate.Limiter
 
 	queueDropped atomic.Int64
@@ -163,9 +216,9 @@ func NewSender(provider Provider, reg store.PushRegistry, opts SenderOptions) *S
 		queue:            make(chan sendJob, qSize),
 		ctx:              ctx,
 		cancel:           cancel,
-		limiters:         map[string]*tokenLimiter{},
-		dismissLimiters:  map[string]*tokenLimiter{},
-		liveLimiters:     map[string]*tokenLimiter{},
+		limiters:         newTokenLimiterLRU(limiterSweepThreshold),
+		dismissLimiters:  newTokenLimiterLRU(limiterSweepThreshold),
+		liveLimiters:     newTokenLimiterLRU(limiterSweepThreshold),
 		logLim:           rate.NewLimiter(rate.Every(10*time.Second), 1),
 	}
 	for range workers {
@@ -279,25 +332,10 @@ func (s *Sender) allowLiveToken(token string) bool {
 	return s.allowTokenWith(s.liveLimiters, s.liveRateLimit, s.liveBurst, token)
 }
 
-func (s *Sender) allowTokenWith(limiters map[string]*tokenLimiter, rLim rate.Limit, burst int, token string) bool {
+func (s *Sender) allowTokenWith(limiters *tokenLimiterLRU, rLim rate.Limit, burst int, token string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	now := s.now()
-	tl, ok := limiters[token]
-	if !ok {
-		if len(limiters) >= limiterSweepThreshold {
-			for k, v := range limiters {
-				if now.Sub(v.last) > limiterStaleAge {
-					delete(limiters, k)
-				}
-			}
-		}
-		tl = &tokenLimiter{lim: rate.NewLimiter(rLim, burst)}
-		limiters[token] = tl
-	}
-	tl.last = now
-	return tl.lim.AllowN(now, 1)
+	return limiters.allow(s.now(), rLim, burst, token)
 }
 
 func (s *Sender) logDrops() {

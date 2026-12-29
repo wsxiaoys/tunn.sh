@@ -1,14 +1,25 @@
 package serversim
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"math/rand"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
+
 	"tunn.sh/e2e/sim/simutil"
+	"tunn.sh/internal/expose"
+	"tunn.sh/internal/server"
 	"tunn.sh/internal/x/testing/natlab"
 )
 
@@ -241,5 +252,180 @@ func runInterEdgeChaosSeed(t *testing.T, seed int64, steps int) {
 	}
 	if err := finalDrv.IntegrityErr(); err != nil {
 		failf("final cross-edge integrity error: %v", err)
+	}
+}
+
+type simRewriteTransport struct {
+	base string
+	rt   http.RoundTripper
+}
+
+func (t *simRewriteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	clone := r.Clone(r.Context())
+	clone.URL.Scheme = "http"
+	clone.URL.Host = strings.TrimPrefix(t.base, "http://")
+	return t.rt.RoundTrip(clone)
+}
+
+// TestInterEdgeSimExposeWebSocketBackendCloseNoLeak stands up two real
+// internal/server.Server edges sharing miniredis with ExposeDomain enabled,
+// registers a WebSocket backend on edge-b that closes first immediately after
+// sending a frame, proxies cross-edge WebSocket upgrades through edge-a's
+// public HTTP handler -> inter-edge yamux -> edge-b's ServeInterEdgeExpose,
+// and asserts zero leaked reverse-proxy copier goroutines and zero lingering
+// inter-edge streams.
+func TestInterEdgeSimExposeWebSocketBackendCloseNoLeak(t *testing.T) {
+	mr := miniredis.RunT(t)
+	redisURL := "redis://" + mr.Addr()
+	dir := t.TempDir()
+
+	startExposeEdge := func(name string) *server.Server {
+		t.Helper()
+		var srv *server.Server
+		var err error
+		simutil.WaitUntil(t, 5*time.Second, "server.New("+name+")", func() bool {
+			srv, err = server.New(server.Config{
+				RedisURL:     redisURL,
+				EdgeAddr:     allocLoopbackAddr(t),
+				HostKeyPath:  filepath.Join(dir, name+"_host_ed25519"),
+				Public:       "tunn.sh",
+				WebAddr:      "127.0.0.1:0",
+				ExposeDomain: "expose.example.com",
+			})
+			return err == nil
+		})
+		t.Cleanup(func() { _ = srv.Close() })
+		return srv
+	}
+
+	edgeA := startExposeEdge("edge-a")
+	edgeB := startExposeEdge("edge-b")
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "no hijack", http.StatusInternalServerError)
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nws-ok\n")
+		_ = rw.Flush()
+	}))
+	t.Cleanup(backend.Close)
+
+	_, adminPub := mintSSHSigner(t)
+	room, err := edgeB.Mesh.Store.CreateRoom(adminPub)
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+	rt, err := edgeB.Expose.Register(expose.RegisterParams{
+		RoomID:    room.ID,
+		Name:      "demo",
+		MemberKey: adminPub,
+		Transport: &simRewriteTransport{base: backend.URL, rt: backend.Client().Transport},
+	})
+	if err != nil {
+		t.Fatalf("edgeB.Expose.Register: %v", err)
+	}
+	t.Cleanup(func() { edgeB.Expose.UnregisterRoute(rt) })
+
+	// Serve edge-a's public HTTP front door.
+	frontA := httptest.NewServer(edgeA.Web.Handler)
+	t.Cleanup(frontA.Close)
+	frontAddr := strings.TrimPrefix(frontA.URL, "http://")
+	publicHost := rt.HostLabel + ".expose.example.com"
+
+	doUpgrade := func(keepOpen bool) net.Conn {
+		t.Helper()
+		conn, err := net.DialTimeout("tcp", frontAddr, 3*time.Second)
+		if err != nil {
+			t.Fatalf("dial edge-a front door: %v", err)
+		}
+		req := "GET /ws HTTP/1.1\r\nHost: " + publicHost + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+		if _, err := io.WriteString(conn, req); err != nil {
+			_ = conn.Close()
+			t.Fatalf("write upgrade: %v", err)
+		}
+		br := bufio.NewReader(conn)
+		status, err := br.ReadString('\n')
+		if err != nil || !strings.Contains(status, "101") {
+			_ = conn.Close()
+			t.Fatalf("upgrade status = (%q, %v)", status, err)
+		}
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				_ = conn.Close()
+				t.Fatalf("upgrade header: %v", err)
+			}
+			if line == "\r\n" {
+				break
+			}
+		}
+		msg, err := br.ReadString('\n')
+		if err != nil || msg != "ws-ok\n" {
+			_ = conn.Close()
+			t.Fatalf("ws payload = (%q, %v)", msg, err)
+		}
+		if _, err := br.Read(make([]byte, 1)); err != io.EOF {
+			_ = conn.Close()
+			t.Fatalf("expected EOF on backend close, got %v", err)
+		}
+		if !keepOpen {
+			_ = conn.Close()
+			return nil
+		}
+		return conn
+	}
+
+	// Warm up inter-edge data stripes first so baseline goroutines include pool sessions.
+	for range 6 {
+		doUpgrade(false)
+	}
+	if got := edgeB.InterEdge.Streams(); got < 6 {
+		t.Fatalf("warmup inter-edge streams = %d, want >= 6", got)
+	}
+	beforeStreams := edgeB.InterEdge.Streams()
+	time.Sleep(80 * time.Millisecond)
+	runtime.GC()
+	baseG := runtime.NumGoroutine()
+
+	// Run 10 cross-edge WebSockets where backend closes first while client holds
+	// its TCP socket open (simulating a half-open/slow client).
+	var held []net.Conn
+	defer func() {
+		for _, c := range held {
+			_ = c.Close()
+		}
+	}()
+	for range 10 {
+		held = append(held, doUpgrade(true))
+	}
+
+	if got := edgeB.InterEdge.Streams(); got != beforeStreams+10 {
+		t.Fatalf("inter-edge streams = %d, want %d", got, beforeStreams+10)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	var afterG int
+	for time.Now().Before(deadline) {
+		runtime.GC()
+		afterG = runtime.NumGoroutine()
+		if afterG <= baseG+4 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	buf := make([]byte, 1<<20)
+	stacks := string(buf[:runtime.Stack(buf, true)])
+	if strings.Contains(stacks, "copyToBackend") || strings.Contains(stacks, "copyFromBackend") || strings.Contains(stacks, "ServeInterEdgeExpose") {
+		t.Fatalf("leaked cross-edge WebSocket goroutine (before=%d after=%d)", baseG, afterG)
+	}
+	if afterG > baseG+4 {
+		t.Fatalf("goroutine leak after 10 cross-edge expose WebSockets: before=%d after=%d (+%d)", baseG, afterG, afterG-baseG)
 	}
 }

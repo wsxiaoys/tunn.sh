@@ -2,6 +2,7 @@ package pair
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 )
@@ -34,6 +35,9 @@ func (s *localLinks) gcLocked() {
 			}
 			continue
 		}
+		if l.approving {
+			continue
+		}
 		if now.After(l.Expires) && l.claim == nil {
 			l.done = true
 			delete(s.links, secret)
@@ -49,7 +53,7 @@ func (s *localLinks) get(roomID, secret string) (*Link, error) {
 	if !ok || l.Room != roomID {
 		return nil, ErrInvalid
 	}
-	if !l.done && s.now().After(l.Expires) {
+	if !l.done && !l.approving && s.now().After(l.Expires) {
 		return nil, ErrInvalid
 	}
 	return l, nil
@@ -76,10 +80,47 @@ func (s *localLinks) claim(ctx context.Context, secret string, c Claim, onPendin
 	case res := <-ch:
 		return l.Room, res.Name, res.Err
 	case <-expire.C:
-		s.finish(l, Result{Err: ErrInvalid})
+		s.mu.Lock()
+		if l.done {
+			res := l.res
+			s.mu.Unlock()
+			return l.Room, res.Name, res.Err
+		}
+		if l.approving {
+			waitApprove := l.approveDone
+			s.mu.Unlock()
+			select {
+			case res := <-ch:
+				return l.Room, res.Name, res.Err
+			case <-waitApprove:
+				s.mu.Lock()
+				if l.done {
+					res := l.res
+					s.mu.Unlock()
+					return l.Room, res.Name, res.Err
+				}
+				s.finishLocked(l, Result{Err: ErrInvalid})
+				s.mu.Unlock()
+				return "", "", ErrInvalid
+			case <-ctx.Done():
+				s.finish(l, Result{Err: ctx.Err()})
+				return "", "", ctx.Err()
+			}
+		}
+		s.finishLocked(l, Result{Err: ErrInvalid})
+		s.mu.Unlock()
 		return "", "", ErrInvalid
 	case <-ctx.Done():
-		s.finish(l, Result{Err: ctx.Err()})
+		s.mu.Lock()
+		if l.done {
+			res := l.res
+			s.mu.Unlock()
+			return l.Room, res.Name, res.Err
+		}
+		if !l.approving {
+			s.finishLocked(l, Result{Err: ctx.Err()})
+		}
+		s.mu.Unlock()
 		return "", "", ctx.Err()
 	}
 }
@@ -87,7 +128,7 @@ func (s *localLinks) claim(ctx context.Context, secret string, c Claim, onPendin
 func (s *localLinks) pending(l *Link) (Claim, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if l.claim == nil || l.done {
+	if l.claim == nil || l.done || (!l.approving && s.now().After(l.Expires)) {
 		return Claim{}, false
 	}
 	return *l.claim, true
@@ -96,7 +137,13 @@ func (s *localLinks) pending(l *Link) (Claim, bool) {
 func (s *localLinks) done(l *Link) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return l.done || (l.claim == nil && s.now().After(l.Expires))
+	if l.done {
+		return true
+	}
+	if l.approving {
+		return false
+	}
+	return l.claim == nil && s.now().After(l.Expires)
 }
 
 func (s *localLinks) state(l *Link) (string, Claim, bool, string) {
@@ -108,7 +155,7 @@ func (s *localLinks) state(l *Link) (string, Claim, bool, string) {
 		}
 		return StateExpired, Claim{}, false, ""
 	}
-	if s.now().After(l.Expires) {
+	if !l.approving && s.now().After(l.Expires) {
 		return StateExpired, Claim{}, false, ""
 	}
 	if l.claim != nil {
@@ -117,9 +164,72 @@ func (s *localLinks) state(l *Link) (string, Claim, bool, string) {
 	return StateWaiting, Claim{}, false, ""
 }
 
+func (s *localLinks) approve(l *Link, add func(Claim) (string, error)) error {
+	s.mu.Lock()
+	if l.done {
+		s.mu.Unlock()
+		return errors.New("nothing is waiting")
+	}
+	if !l.approving && s.now().After(l.Expires) {
+		s.finishLocked(l, Result{Err: ErrInvalid})
+		s.mu.Unlock()
+		return ErrInvalid
+	}
+	if l.claim == nil {
+		s.mu.Unlock()
+		return errors.New("nothing is waiting")
+	}
+	if l.approving {
+		s.mu.Unlock()
+		return ErrApprovalInProgress
+	}
+	l.approving = true
+	l.approveDone = make(chan struct{})
+	c := *l.claim
+	s.mu.Unlock()
+
+	committed := false
+	defer func() {
+		if !committed {
+			s.mu.Lock()
+			l.approving = false
+			ch := l.approveDone
+			l.approveDone = nil
+			if ch != nil {
+				close(ch)
+			}
+			s.mu.Unlock()
+		}
+	}()
+
+	name, err := add(c)
+	if err != nil && isRecoverableApproveErr(err) {
+		return err
+	}
+
+	s.mu.Lock()
+	committed = true
+	l.approving = false
+	ch := l.approveDone
+	l.approveDone = nil
+	s.finishLocked(l, Result{Name: name, Err: err})
+	if ch != nil {
+		close(ch)
+	}
+	s.mu.Unlock()
+	return err
+}
+
 func (s *localLinks) finish(l *Link, res Result) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if l.done || l.approving {
+		return
+	}
+	s.finishLocked(l, res)
+}
+
+func (s *localLinks) finishLocked(l *Link, res Result) {
 	if l.done {
 		return
 	}

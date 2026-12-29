@@ -401,7 +401,7 @@ func (m *Mesh) reconcileRoom(roomID string) {
 			n.kick(ErrRoomClosed.Error())
 			continue
 		}
-		if n.roomRev > 0 && room.Rev < n.roomRev {
+		if rev := n.roomRev.Load(); rev > 0 && room.Rev < rev {
 			continue // snapshot predates the node's own admission; a newer reconcile is in flight
 		}
 		if _, found := room.NodeByKey(n.Key); !found {

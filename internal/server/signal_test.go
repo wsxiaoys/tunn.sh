@@ -1219,3 +1219,178 @@ func TestServeSignalStreamPingCancelAndQueueCap(t *testing.T) {
 		t.Fatalf("ping at queue cap = %+v, want ID=901 OK", r)
 	}
 }
+
+// TestServeSignalStreamMalformedAndOversizedPunchAndDuplicateID verifies that
+// invalid JSON, empty, or oversized (>8192B serialized) punch responses from a
+// misbehaving or restricted node emit a single per-request error frame without
+// closing the shared multiplexed signal stream, and that duplicate active
+// request IDs return an error frame without overwriting the live cancel handle.
+func TestServeSignalStreamMalformedAndOversizedPunchAndDuplicateID(t *testing.T) {
+	t.Parallel()
+	s, room, _, adminKey := newLocalMeshServer(t)
+
+	badKey := testKey(t)
+	if _, err := s.Mesh.AddNodeWithOptions(room, badKey, store.AddNodeOptions{Name: "badnode", Restricted: true}); err != nil {
+		t.Fatal(err)
+	}
+	badSess, _ := connectNodeTunnel(t, s, badKey, proto.Msg{
+		Platform: "linux/amd64", Streams: []string{proto.StreamSSH, proto.StreamPunch}, HostKey: fakeNodeHostKey,
+	})
+
+	goodKey := testKey(t)
+	mustAddNode(t, s, room, goodKey, "goodnode")
+	goodSess, _ := connectNodeTunnel(t, s, goodKey, proto.Msg{
+		Platform: "linux/amd64", Streams: []string{proto.StreamSSH, proto.StreamPunch}, HostKey: fakeNodeHostKey,
+	})
+	waitFor(t, "both nodes online", func() bool { return len(s.Mesh.Online(room)) == 2 })
+
+	go func() {
+		for {
+			st, err := badSess.AcceptStream()
+			if err != nil {
+				return
+			}
+			go func(st net.Conn) {
+				defer st.Close()
+				h, err := proto.ReadStreamHeader(st)
+				if err != nil || h.Kind != proto.StreamPunch {
+					return
+				}
+				var req link.PunchReq
+				if err := proto.ReadPunchLine(st, &req); err != nil {
+					return
+				}
+				switch req.Token {
+				case "invalid-json":
+					_, _ = io.WriteString(st, "not-valid-json\n")
+				case "empty-line":
+					_, _ = io.WriteString(st, "\n")
+				case "oversized-wrapped":
+					// Valid JSON under 8192 bytes raw, but >8192 once wrapped in SignalResp.
+					_, _ = io.WriteString(st, `{"pad":"`+strings.Repeat("x", 8170)+`"}`+"\n")
+				case "oversized-raw":
+					_, _ = io.WriteString(st, `{"pad":"`+strings.Repeat("y", 8250)+`"}`+"\n")
+				}
+			}(st)
+		}
+	}()
+
+	goodGate := make(chan struct{})
+	goodStarted := make(chan struct{}, 4)
+	goodCanceled := make(chan struct{}, 4)
+	go func() {
+		for {
+			st, err := goodSess.AcceptStream()
+			if err != nil {
+				return
+			}
+			go func(st net.Conn) {
+				defer st.Close()
+				h, err := proto.ReadStreamHeader(st)
+				if err != nil || h.Kind != proto.StreamPunch {
+					return
+				}
+				var req link.PunchReq
+				if err := proto.ReadPunchLine(st, &req); err != nil {
+					return
+				}
+				goodStarted <- struct{}{}
+				if req.Token == "wait-cancel" {
+					_, _ = io.Copy(io.Discard, st)
+					goodCanceled <- struct{}{}
+					return
+				}
+				<-goodGate
+				_, _ = io.WriteString(st, `{"ok":true}`+"\n")
+			}(st)
+		}
+	}()
+
+	clientSide, serverSide := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.ServeSignalStream(ctx, adminKey, "127.0.0.1", serverSide)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = clientSide.Close()
+		_ = serverSide.Close()
+		<-done
+	})
+
+	writeReq := func(req proto.SignalReq) {
+		t.Helper()
+		if err := proto.WriteSignalReq(clientSide, req); err != nil {
+			t.Fatalf("WriteSignalReq(%+v): %v", req, err)
+		}
+	}
+	readResp := func() proto.SignalResp {
+		t.Helper()
+		_ = clientSide.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var resp proto.SignalResp
+		if err := proto.ReadSignalResp(clientSide, &resp); err != nil {
+			t.Fatalf("ReadSignalResp: %v", err)
+		}
+		return resp
+	}
+
+	// Start a healthy concurrent punch on goodnode (id=1).
+	pGood, _ := json.Marshal(link.PunchReq{Token: "ok", Version: 1})
+	writeReq(proto.SignalReq{ID: 1, Op: proto.SignalOpPunch, Target: "goodnode", Payload: pGood})
+	select {
+	case <-goodStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("goodnode punch did not start")
+	}
+
+	// Faulty punch responses from badnode must each return a single error frame without closing rw.
+	for i, tok := range []string{"invalid-json", "empty-line", "oversized-wrapped", "oversized-raw"} {
+		id := uint64(10 + i)
+		pBad, _ := json.Marshal(link.PunchReq{Token: tok, Version: 1})
+		writeReq(proto.SignalReq{ID: id, Op: proto.SignalOpPunch, Target: "badnode", Payload: pBad})
+		r := readResp()
+		if r.ID != id || r.OK || r.Error == "" {
+			t.Fatalf("case %s: resp = %+v, want ID=%d error frame", tok, r, id)
+		}
+	}
+
+	// Duplicate active req.ID=1 must return an error frame without breaking req 1.
+	writeReq(proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "goodnode"})
+	if rDup := readResp(); rDup.ID != 1 || rDup.OK || !strings.Contains(rDup.Error, "duplicate") {
+		t.Fatalf("duplicate ID resp = %+v, want duplicate error frame", rDup)
+	}
+
+	// Release goodnode punch (id=1): must still complete cleanly.
+	close(goodGate)
+	if r1 := readResp(); r1.ID != 1 || !r1.OK {
+		t.Fatalf("goodnode resp = %+v, want ID=1 OK", r1)
+	}
+
+	// Reusing ID=1 after completion succeeds, and duplicate active ID does not break SignalOpCancel.
+	pWait, _ := json.Marshal(link.PunchReq{Token: "wait-cancel", Version: 1})
+	writeReq(proto.SignalReq{ID: 1, Op: proto.SignalOpPunch, Target: "goodnode", Payload: pWait})
+	select {
+	case <-goodStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("reused ID=1 punch did not start")
+	}
+	writeReq(proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "goodnode"})
+	if rDup := readResp(); rDup.ID != 1 || rDup.OK || !strings.Contains(rDup.Error, "duplicate") {
+		t.Fatalf("second duplicate ID resp = %+v", rDup)
+	}
+	writeReq(proto.SignalReq{ID: 1, Op: proto.SignalOpCancel})
+	select {
+	case <-goodCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SignalOpCancel failed to cancel active ID=1 after duplicate rejection")
+	}
+
+	// Stream remains alive for subsequent requests.
+	writeReq(proto.SignalReq{ID: 99, Op: proto.SignalOpResolve, Target: "goodnode"})
+	if r99 := readResp(); r99.ID != 99 || !r99.OK {
+		t.Fatalf("post-fault resolve = %+v, want ID=99 OK", r99)
+	}
+}

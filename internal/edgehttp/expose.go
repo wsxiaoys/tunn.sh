@@ -294,6 +294,33 @@ func abortInterEdgeStream(c net.Conn) {
 	_ = c.SetDeadline(time.Now())
 }
 
+// abortOnCloseConn wraps an inter-edge stream so Close aborts both read and
+// write directions immediately (waking any goroutine blocked in yamux
+// Stream.Read, such as httputil.ReverseProxy's WebSocket splice copiers) and
+// closes the closed channel once torn down.
+type abortOnCloseConn struct {
+	net.Conn
+	closeOnce sync.Once
+	closed    chan struct{}
+}
+
+func newAbortOnCloseConn(c net.Conn) *abortOnCloseConn {
+	return &abortOnCloseConn{
+		Conn:   c,
+		closed: make(chan struct{}),
+	}
+}
+
+func (c *abortOnCloseConn) Close() error {
+	var err error
+	c.closeOnce.Do(func() {
+		err = c.Conn.Close()
+		_ = c.Conn.SetDeadline(time.Now())
+		close(c.closed)
+	})
+	return err
+}
+
 func dialInterEdgeExpose(ctx context.Context, peers *interedge.Pool, remoteEdgeAddr string, lease expose.Lease, label string) (net.Conn, error) {
 	if peers == nil {
 		return nil, errors.New("inter-edge pool unavailable")
@@ -380,7 +407,7 @@ func dialInterEdgeExpose(ctx context.Context, peers *interedge.Pool, remoteEdgeA
 			return nil, fmt.Errorf("inter-edge expose rejected: %s", result)
 		}
 		_ = st.SetDeadline(time.Time{})
-		return st, nil
+		return newAbortOnCloseConn(st), nil
 	}
 	return nil, errors.New("inter-edge expose dial failed")
 }
@@ -404,7 +431,8 @@ func ServeInterEdgeExpose(ctx context.Context, st net.Conn, hostLabel string, re
 	}
 	_ = st.SetDeadline(time.Time{})
 
-	ln := newSingleConnListener(st)
+	ac := newAbortOnCloseConn(st)
+	ln := newSingleConnListener(ac)
 	srv := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			serveLocalExpose(w, r, rt, m, log, true, false)
@@ -427,16 +455,26 @@ func ServeInterEdgeExpose(ctx context.Context, st net.Conn, hostLabel string, re
 	if ctx != nil {
 		stop := context.AfterFunc(ctx, func() {
 			_ = ln.Close()
-			abortInterEdgeStream(st)
+			_ = ac.Close()
 		})
 		defer stop()
 	}
 	_ = srv.Serve(ln)
+	if ln.wasAccepted() {
+		// For hijacked connections (WebSockets), srv.Serve returns as soon as
+		// http.StateHijacked closes ln while httputil.ReverseProxy is still
+		// splicing ac. Wait until ac is actually closed so ctx cancellation
+		// stays armed and both directions tear down cleanly.
+		<-ac.closed
+	} else {
+		_ = ac.Close()
+	}
 }
 
 type singleConnListener struct {
 	conn      net.Conn
 	acceptOne sync.Once
+	accepted  atomic.Bool
 	closeOnce sync.Once
 	closed    chan struct{}
 }
@@ -450,13 +488,18 @@ func newSingleConnListener(c net.Conn) *singleConnListener {
 
 func (l *singleConnListener) Accept() (net.Conn, error) {
 	var c net.Conn
-	l.acceptOne.Do(func() { c = l.conn })
+	l.acceptOne.Do(func() {
+		l.accepted.Store(true)
+		c = l.conn
+	})
 	if c != nil {
 		return c, nil
 	}
 	<-l.closed
 	return nil, net.ErrClosed
 }
+
+func (l *singleConnListener) wasAccepted() bool { return l.accepted.Load() }
 
 func (l *singleConnListener) Close() error {
 	l.closeOnce.Do(func() { close(l.closed) })

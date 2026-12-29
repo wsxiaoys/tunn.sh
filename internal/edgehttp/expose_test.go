@@ -1,12 +1,14 @@
 package edgehttp
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -464,4 +466,154 @@ func TestDialInterEdgeExposeCancelAndTimeoutIsolation(t *testing.T) {
 		}
 		assertSessionPreserved(t, "after-stream-timeout")
 	})
+}
+
+func TestInterEdgeExposeWebSocketBackendClosesFirstNoLeak(t *testing.T) {
+	hostKey := []byte("0123456789abcdef0123456789abcdef")
+	regB := expose.New(context.Background(), expose.Options{HostKey: hostKey})
+	t.Cleanup(regB.Close)
+
+	idleRelease := make(chan struct{})
+	t.Cleanup(func() { close(idleRelease) })
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "no hijack", 500)
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nhello-from-backend\n")
+		_ = rw.Flush()
+		if r.URL.Path == "/idle" {
+			_, _ = io.Copy(io.Discard, rw)
+		}
+	}))
+	t.Cleanup(backend.Close)
+
+	rt, err := regB.Register(expose.RegisterParams{
+		RoomID:    "room-ws",
+		Name:      "wsapp",
+		MemberKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestWSKey",
+		Transport: &rewriteBaseTransport{base: backend.URL, rt: backend.Client().Transport},
+	})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	edgeCtx, edgeCancel := context.WithCancel(context.Background())
+	t.Cleanup(edgeCancel)
+
+	lnB, addrB := listenInterEdgeTest(t, "edge-b", func(st *yamux.Stream, _ string) {
+		open, err := interedge.ReadOpen(st)
+		if err != nil {
+			abortInterEdgeStream(st)
+			return
+		}
+		ServeInterEdgeExpose(edgeCtx, st, open.Target, regB, metrics.New(""), nil)
+	})
+	t.Cleanup(func() {
+		lnB.CloseSessions()
+		_ = lnB.Close()
+	})
+
+	peersA := interedge.NewPool("edge-a")
+	t.Cleanup(peersA.Close)
+
+	// Warm up every pooled data stripe so baseline goroutines include all yamux sessions.
+	for i := 0; i < interedge.DefaultDataStripes; i++ {
+		c, err := dialInterEdgeExpose(context.Background(), peersA, addrB, expose.Lease{RoomID: "room-ws", EdgeID: "edge-b"}, rt.HostLabel)
+		if err != nil {
+			t.Fatalf("warmup stripe %d: %v", i, err)
+		}
+		_ = c.Close()
+	}
+	time.Sleep(80 * time.Millisecond)
+	runtime.GC()
+	baseG := runtime.NumGoroutine()
+
+	upgradeOverInterEdge := func(path string) (net.Conn, *bufio.Reader) {
+		t.Helper()
+		c, err := dialInterEdgeExpose(context.Background(), peersA, addrB, expose.Lease{RoomID: "room-ws", EdgeID: "edge-b"}, rt.HostLabel)
+		if err != nil {
+			t.Fatalf("dialInterEdgeExpose(%s): %v", path, err)
+		}
+		req := "GET " + path + " HTTP/1.1\r\nHost: " + rt.HostLabel + ".expose.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+		if _, err := io.WriteString(c, req); err != nil {
+			t.Fatalf("write upgrade(%s): %v", path, err)
+		}
+		br := bufio.NewReader(c)
+		statusLine, err := br.ReadString('\n')
+		if err != nil || !strings.Contains(statusLine, "101") {
+			t.Fatalf("upgrade(%s) status = (%q, %v)", path, statusLine, err)
+		}
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				t.Fatalf("upgrade(%s) header: %v", path, err)
+			}
+			if line == "\r\n" {
+				break
+			}
+		}
+		msg, err := br.ReadString('\n')
+		if err != nil || msg != "hello-from-backend\n" {
+			t.Fatalf("upgrade(%s) msg = (%q, %v)", path, msg, err)
+		}
+		return c, br
+	}
+
+	// 1. Backend closes first while client keeps its half-open stream around:
+	// edge-b copyToBackend goroutines must exit immediately without leaking.
+	var clientConns []net.Conn
+	defer func() {
+		for _, c := range clientConns {
+			_ = c.Close()
+		}
+	}()
+	for i := 0; i < 10; i++ {
+		c, br := upgradeOverInterEdge("/close-first")
+		clientConns = append(clientConns, c)
+		buf := make([]byte, 1)
+		if _, err := br.Read(buf); err != io.EOF {
+			t.Fatalf("iter %d expected EOF after backend close, got %v", i, err)
+		}
+	}
+
+	assertNoLeak := func(stage string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		var afterG int
+		for time.Now().Before(deadline) {
+			runtime.GC()
+			afterG = runtime.NumGoroutine()
+			if afterG <= baseG+3 {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		buf := make([]byte, 1<<20)
+		stacks := string(buf[:runtime.Stack(buf, true)])
+		if strings.Contains(stacks, "copyToBackend") || strings.Contains(stacks, "copyFromBackend") {
+			t.Fatalf("%s: leaked reverse-proxy WebSocket copier goroutine (before=%d after=%d)", stage, baseG, afterG)
+		}
+		if afterG > baseG+3 {
+			t.Fatalf("%s: goroutine count did not return to baseline: before=%d after=%d (+%d)", stage, baseG, afterG, afterG-baseG)
+		}
+	}
+	assertNoLeak("backend-closes-first")
+
+	// 2. Context cancellation while an idle hijacked WebSocket is open must still
+	// fire (not disarmed by http.StateHijacked) and tear down cleanly with 0 leaks.
+	idleConn, idleBR := upgradeOverInterEdge("/idle")
+	clientConns = append(clientConns, idleConn)
+	edgeCancel()
+	_ = idleConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := idleBR.Read(make([]byte, 1)); err == nil {
+		t.Fatal("idle WebSocket stayed open after edge ctx cancel")
+	}
+	assertNoLeak("ctx-cancel-while-hijacked")
 }
