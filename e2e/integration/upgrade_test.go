@@ -26,7 +26,13 @@ import (
 // upgrade, the session carries on over the direct leg, and the command runs to
 // completion with intact output.
 func TestUpgradeRelayToDirect(t *testing.T) {
-	t.Parallel()
+	// Keep serial: this drives the real `tunn dial` binary against its fixed
+	// production timers (DefaultUpgradeDelay=2s, DefaultUpgradeBackoff[0]=30s
+	// ±25%) and pathscore.ShouldSwitch's 50ms direct-over-relay headroom.
+	// Running in parallel with 20+ other -race OpenSSH/QUIC integration tests
+	// on a loaded CI runner can starve the node/handshake past that headroom or
+	// delay startup past the first probe, pushing the retry into the ~30s
+	// backoff window.
 	m := newDirectMesh(t, server.Config{})
 	m.startNode()
 
@@ -38,22 +44,32 @@ func TestUpgradeRelayToDirect(t *testing.T) {
 	run := m.startInteractiveSSH(home, "gpu.tunn", "sh -c 'echo A; cat'", []string{
 		"TUNN_DEBUG=1",
 	})
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("ssh stdout:\n%s\nssh stderr:\n%s", run.out.String(), run.errb.String())
+		}
+	})
 
 	// The session must open on the relay first: the punch answers with an
 	// unreachable candidate, so a `ssh -W` relay child is spawned.
 	waitPID(t, pidFile, 15*time.Second)
 
-	// Wait until the session is open on the relay (marker A arrived), then let
-	// the dialer's punch become real so the background upgrade can find the
-	// direct path.
-	waitCond(t, 15*time.Second, "session open on relay (marker A)", func() bool {
-		return strings.Contains(run.out.String(), "A")
-	})
+	// Once the `ssh -W` relay child exists, the initial fake punch has already
+	// completed. Flip the shim before waiting for marker A so the first
+	// background upgrade probe (at DefaultUpgradeDelay=2s) cannot race ahead of
+	// switchFile under CI load and fall into DefaultUpgradeBackoff[0] (~30s).
 	if err := os.WriteFile(switchFile, []byte("1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	waitCond(t, 25*time.Second, "background upgrade relay → direct", func() bool {
+	// Wait until the session is open (marker A arrived) and the background
+	// upgrade swaps the live session onto the direct path. The 45s budget also
+	// covers one DefaultUpgradeBackoff[0] retry (30s ± 25%) if a transient CI
+	// scheduling pause ever causes the first probe to be rejected.
+	waitCond(t, 15*time.Second, "session open on relay (marker A)", func() bool {
+		return strings.Contains(run.out.String(), "A")
+	})
+	waitCond(t, 45*time.Second, "background upgrade relay → direct", func() bool {
 		return strings.Contains(run.errb.String(), "upgraded relay → direct")
 	})
 
