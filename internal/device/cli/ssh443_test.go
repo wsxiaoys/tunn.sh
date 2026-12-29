@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -618,4 +619,145 @@ func TestSSH443AlwaysModeUsesIdentityAgentWithoutStrictIdentityFile(t *testing.T
 	if got := string(buf[:n]); got != "ws443:hello-agent\n" {
 		t.Fatalf("output = %q, want %q", got, "ws443:hello-agent\n")
 	}
+}
+
+// blackholeCloseWriteConn simulates a *net.TCPConn on a silently blackholed
+// path: CloseWrite() returns nil (TCP FIN-WAIT-1) without unblocking Read,
+// whereas Close() immediately unblocks Read with net.ErrClosed.
+type blackholeCloseWriteConn struct {
+	mu          sync.Mutex
+	written     bytes.Buffer
+	closeWrites atomic.Int32
+	closed      atomic.Bool
+	closedCh    chan struct{}
+	readEntered chan struct{}
+	enterOnce   sync.Once
+}
+
+func newBlackholeCloseWriteConn() *blackholeCloseWriteConn {
+	return &blackholeCloseWriteConn{
+		closedCh:    make(chan struct{}),
+		readEntered: make(chan struct{}),
+	}
+}
+
+func (c *blackholeCloseWriteConn) Read([]byte) (int, error) {
+	c.enterOnce.Do(func() { close(c.readEntered) })
+	<-c.closedCh
+	return 0, net.ErrClosed
+}
+
+func (c *blackholeCloseWriteConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	return c.written.Write(p)
+}
+
+func (c *blackholeCloseWriteConn) CloseWrite() error {
+	c.closeWrites.Add(1)
+	return nil
+}
+
+func (c *blackholeCloseWriteConn) Close() error {
+	if c.closed.CompareAndSwap(false, true) {
+		close(c.closedCh)
+	}
+	return nil
+}
+
+func (c *blackholeCloseWriteConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (c *blackholeCloseWriteConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (c *blackholeCloseWriteConn) SetDeadline(time.Time) error      { return nil }
+func (c *blackholeCloseWriteConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *blackholeCloseWriteConn) SetWriteDeadline(time.Time) error { return nil }
+
+// TestSpliceRelayConnBlackholeExitsOnStdinEOF verifies that spliceRelayConn
+// closes the underlying transport immediately on stdin EOF instead of calling
+// CloseWrite(), preventing `_ssh443` from hanging in FIN-WAIT-1 on a blackholed
+// TCP socket after OpenSSH exits.
+func TestSpliceRelayConnBlackholeExitsOnStdinEOF(t *testing.T) {
+	t.Parallel()
+
+	t.Run("fake_blackhole_with_CloseWrite", func(t *testing.T) {
+		t.Parallel()
+		conn := newBlackholeCloseWriteConn()
+		var stdout bytes.Buffer
+
+		done := make(chan error, 1)
+		go func() {
+			done <- spliceRelayConn(context.Background(), conn, strings.NewReader("ssh-disconnect"), &stdout)
+		}()
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("spliceRelayConn returned %v, want nil", err)
+			}
+		case <-time.After(2 * time.Second):
+			_ = conn.Close()
+			t.Fatal("spliceRelayConn hung after stdin EOF on blackholed conn")
+		}
+		if !conn.closed.Load() {
+			t.Fatal("expected conn.Close() to be called on stdin EOF")
+		}
+		if got := conn.closeWrites.Load(); got != 0 {
+			t.Fatalf("CloseWrite() called %d times, want 0", got)
+		}
+		conn.mu.Lock()
+		written := conn.written.String()
+		conn.mu.Unlock()
+		if written != "ssh-disconnect" {
+			t.Fatalf("written = %q, want %q", written, "ssh-disconnect")
+		}
+	})
+
+	t.Run("real_tcp_silent_peer", func(t *testing.T) {
+		t.Parallel()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+
+		// Accept and hold the peer socket open silently (never writing or
+		// closing) so CloseWrite() alone would leave io.Copy(stdout, conn)
+		// blocked indefinitely.
+		peerAccepted := make(chan net.Conn, 1)
+		go func() {
+			if c, err := ln.Accept(); err == nil {
+				peerAccepted <- c
+			}
+		}()
+
+		client, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = client.Close() })
+		peer := <-peerAccepted
+		t.Cleanup(func() { _ = peer.Close() })
+
+		stdinR, stdinW := io.Pipe()
+		var stdout bytes.Buffer
+		done := make(chan error, 1)
+		go func() {
+			done <- spliceRelayConn(context.Background(), client, stdinR, &stdout)
+		}()
+
+		// Simulate OpenSSH closing ProxyCommand stdin after keepalive timeout.
+		_ = stdinW.Close()
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("spliceRelayConn on silent TCP peer returned %v, want nil", err)
+			}
+		case <-time.After(2 * time.Second):
+			_ = client.Close()
+			t.Fatal("spliceRelayConn hung after stdin EOF on silent *net.TCPConn")
+		}
+	})
 }

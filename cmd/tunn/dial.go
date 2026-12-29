@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"tunn.sh/internal/device"
 	"tunn.sh/internal/device/cli"
@@ -122,15 +123,23 @@ func runDialSession(
 	return 0
 }
 
+const defaultHalfCloseDrainTimeout = 2 * time.Second
+
 // spliceStdio copies OpenSSH's stdin/stdout to conn until the remote side
 // closes, ctx is cancelled by a termination signal, or stdin reaches EOF on a
 // resume connection. On stdin EOF for non-resume connections it half-closes
-// conn (via CloseWrite when supported) so stdout can finish draining. On resume
-// connections, CloseWrite is a no-op so stdin EOF closes conn instead (flushing
-// frameClose via CloseWithFlush). It does NOT wait for the stdin copy goroutine
-// after remote EOF: on an abrupt disconnect (e.g. revocation), OpenSSH will not
-// close stdin until the ProxyCommand exits and closes stdout.
+// conn (via CloseWrite when supported) and gives stdout a bounded drain window
+// before closing conn so a blackholed transport cannot strand the ProxyCommand
+// indefinitely after ssh exits. On resume connections, CloseWrite is a no-op so
+// stdin EOF closes conn immediately (flushing frameClose via CloseWithFlush).
+// It does NOT wait for the stdin copy goroutine after remote EOF: on an abrupt
+// disconnect (e.g. revocation), OpenSSH will not close stdin until the
+// ProxyCommand exits and closes stdout.
 func spliceStdio(ctx context.Context, conn net.Conn, stdin io.Reader, stdout io.Writer) error {
+	return spliceStdioWithDrain(ctx, conn, stdin, stdout, defaultHalfCloseDrainTimeout)
+}
+
+func spliceStdioWithDrain(ctx context.Context, conn net.Conn, stdin io.Reader, stdout io.Writer, drainTimeout time.Duration) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -158,6 +167,9 @@ func spliceStdio(ctx context.Context, conn net.Conn, stdin io.Reader, stdout io.
 	})
 	defer stopCancel()
 
+	readDone := make(chan struct{})
+	defer close(readDone)
+
 	isResume := dial.IsResumeConn(conn)
 	go func() {
 		_, copyErr := io.Copy(conn, stdin)
@@ -170,6 +182,27 @@ func spliceStdio(ctx context.Context, conn net.Conn, stdin io.Reader, stdout io.
 		}
 		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
+			if copyErr != nil {
+				return
+			}
+			if drainTimeout > 0 {
+				timer := time.NewTimer(drainTimeout)
+				defer timer.Stop()
+				select {
+				case <-readDone:
+					return
+				case <-ctx.Done():
+					return
+				case <-timer.C:
+				}
+			}
+			localClose.Store(true)
+			closeConn()
+			return
+		}
+		if copyErr == nil {
+			localClose.Store(true)
+			closeConn()
 		}
 	}()
 
