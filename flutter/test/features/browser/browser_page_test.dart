@@ -1773,6 +1773,151 @@ void main() {
       );
     });
   });
+
+  group('BrowserPage unmounted async action guards', () {
+    testWidgets(
+      'unmounting BrowserPage while node picker sheet is open avoids unmounted BuildContext error',
+      (tester) async {
+        final browserWorkspace = workspace();
+        await browserWorkspace.ensureProxy();
+        browserWorkspace.updateNodes(const [
+          RoomNode(name: 'laptop', status: NodeStatus.online),
+        ]);
+        browserWorkspace.newTab(url: 'http://example.com:9999');
+
+        final showBrowser = ValueNotifier<bool>(true);
+        addTearDown(showBrowser.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: testBrowserTheme(),
+            home: ValueListenableBuilder<bool>(
+              valueListenable: showBrowser,
+              builder: (context, visible, _) => visible
+                  ? BrowserPage(
+                      workspace: browserWorkspace,
+                      palette: AppPalette.catppuccin,
+                    )
+                  : const SizedBox.shrink(),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        factory.last.error.value = const BrowserLoadError(
+          url: 'http://example.com:9999',
+          code: browserCannotConnectToHostErrorCode,
+          message: 'Could not connect to the server.',
+        );
+        await tester.pump();
+
+        await tester.tap(find.byKey(const ValueKey('load-error-nodes')));
+        await tester.pumpAndSettle();
+        expect(find.text('laptop'), findsOneWidget);
+
+        showBrowser.value = false;
+        await tester.pump();
+
+        await tester.tap(find.text('laptop'));
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.text('Custom port'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'unmounting BrowserPage while port sheet is open avoids unmounted BuildContext error',
+      (tester) async {
+        final browserWorkspace = workspace();
+        await browserWorkspace.ensureProxy();
+        browserWorkspace.updateNodes(const [
+          RoomNode(name: 'laptop', status: NodeStatus.online),
+        ]);
+
+        final showBrowser = ValueNotifier<bool>(true);
+        addTearDown(showBrowser.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: testBrowserTheme(),
+            home: ValueListenableBuilder<bool>(
+              valueListenable: showBrowser,
+              builder: (context, visible, _) => visible
+                  ? BrowserPage(
+                      workspace: browserWorkspace,
+                      palette: AppPalette.catppuccin,
+                      disposeWorkspace: true,
+                    )
+                  : const SizedBox.shrink(),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        await focusAddress(tester);
+        await tester.tap(
+          find.byKey(const ValueKey('suggestion-node-http://laptop.tunn')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Custom port'), findsOneWidget);
+        expect(find.text('3000'), findsOneWidget);
+
+        showBrowser.value = false;
+        await tester.pump();
+        expect(browserWorkspace.isDisposed, isTrue);
+
+        await tester.tap(find.text('3000'));
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(factory.drivers, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'unmounting BrowserPage while copyUrl clipboard write is awaiting avoids unmounted BuildContext error',
+      (tester) async {
+        String? copiedUrl;
+        final clipboardCalled = Completer<void>();
+        final clipboardCompleter = Completer<void>();
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          (call) async {
+            if (call.method == 'Clipboard.setData') {
+              copiedUrl = (call.arguments as Map)['text'] as String?;
+              if (!clipboardCalled.isCompleted) {
+                clipboardCalled.complete();
+              }
+              await clipboardCompleter.future;
+            }
+            return null;
+          },
+        );
+        addTearDown(
+          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            SystemChannels.platform,
+            null,
+          ),
+        );
+
+        await pumpLoadedPage(tester);
+        await tester.tap(find.byTooltip('More'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Copy URL'));
+        await tester.pump();
+        await clipboardCalled.future;
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        clipboardCompleter.complete();
+        await tester.pump();
+
+        expect(tester.takeException(), isNull);
+        expect(copiedUrl, 'http://box.tunn:3000');
+        expect(find.text('URL copied'), findsNothing);
+      },
+    );
+  });
 }
 
 /// A valid 1×1 PNG as a `data:` URI, standing in for a captured favicon.

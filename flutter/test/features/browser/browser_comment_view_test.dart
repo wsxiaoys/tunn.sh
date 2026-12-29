@@ -8,6 +8,7 @@ import 'package:tunn_app/core/domain/browser_view_pool.dart';
 import 'package:tunn_app/core/domain/inline_comment.dart';
 import 'package:tunn_app/core/platform/browser_bridge.g.dart';
 import 'package:tunn_app/core/presentation/image_markup/image_markup_page.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/browser/presentation/browser_comment_js.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
@@ -630,6 +631,135 @@ void main() {
         expect(pool.isVisible(tab.id), isTrue);
         expect(loadUrls1, isEmpty);
         expect(loadUrls2, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'swapping BrowserPage workspace while inline comment draft is open dismisses draft without mid-build error and disposes owned workspace',
+      (tester) async {
+        final drivers = FakeBrowserDriverFactory();
+        addTearDown(drivers.disposeAll);
+
+        final oldWorkspace = BrowserWorkspaceController(
+          startProxy: () async => testSocksEndpoint,
+          createDriver: drivers.call,
+        );
+        addTearDown(oldWorkspace.dispose);
+        await oldWorkspace.ensureProxy();
+        oldWorkspace.newTab(
+          url: 'http://workstation-a.tunn:5173/page-a',
+          commentModeEnabled: true,
+        );
+
+        final newWorkspace = BrowserWorkspaceController(
+          startProxy: () async => testSocksEndpoint,
+          createDriver: drivers.call,
+        );
+        addTearDown(newWorkspace.dispose);
+        await newWorkspace.ensureProxy();
+        newWorkspace.newTab(
+          url: 'http://workstation-a.tunn:5173/page-b',
+          commentModeEnabled: true,
+        );
+
+        Widget buildApp(BrowserWorkspaceController ws) => MaterialApp(
+          theme: testBrowserTheme(),
+          home: BrowserPage(
+            workspace: ws,
+            palette: AppPalette.catppuccin,
+            enableCommentMode: true,
+            disposeWorkspace: true,
+            onSendComments: (_, _, {summary}) => true,
+          ),
+        );
+
+        await tester.pumpWidget(buildApp(oldWorkspace));
+        drivers.drivers.first.navigation.value = navigationState(
+          url: 'http://workstation-a.tunn:5173/page-a',
+          title: 'Page A',
+        );
+        await tester.pump();
+
+        await tester.tap(find.byKey(BrowserPage.addCommentButtonKey));
+        await tester.pump();
+        expect(find.byKey(BrowserPage.inlineCommentPopoverKey), findsOneWidget);
+
+        await tester.pumpWidget(buildApp(newWorkspace));
+        expect(tester.takeException(), isNull);
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(find.byKey(BrowserPage.inlineCommentPopoverKey), findsNothing);
+        expect(oldWorkspace.isDisposed, isTrue);
+        expect(newWorkspace.isDisposed, isFalse);
+      },
+    );
+
+    testWidgets(
+      'swapping BrowserPage workspace while comment review tray is open dismisses tray without mid-build error and disposes owned workspace',
+      (tester) async {
+        final drivers = FakeBrowserDriverFactory();
+        addTearDown(drivers.disposeAll);
+
+        final oldWorkspace = BrowserWorkspaceController(
+          startProxy: () async => testSocksEndpoint,
+          createDriver: drivers.call,
+        );
+        addTearDown(oldWorkspace.dispose);
+        await oldWorkspace.ensureProxy();
+        oldWorkspace.newTab(
+          url: 'http://workstation-a.tunn:5173/page-a',
+          commentModeEnabled: true,
+        );
+
+        final newWorkspace = BrowserWorkspaceController(
+          startProxy: () async => testSocksEndpoint,
+          createDriver: drivers.call,
+        );
+        addTearDown(newWorkspace.dispose);
+        await newWorkspace.ensureProxy();
+        newWorkspace.newTab(
+          url: 'http://workstation-a.tunn:5173/page-b',
+          commentModeEnabled: true,
+        );
+
+        Widget buildApp(BrowserWorkspaceController ws) => MaterialApp(
+          theme: testBrowserTheme(),
+          home: BrowserPage(
+            workspace: ws,
+            palette: AppPalette.catppuccin,
+            enableCommentMode: true,
+            disposeWorkspace: true,
+            onSendComments: (_, _, {summary}) => true,
+          ),
+        );
+
+        await tester.pumpWidget(buildApp(oldWorkspace));
+        drivers.drivers.first.navigation.value = navigationState(
+          url: 'http://workstation-a.tunn:5173/page-a',
+          title: 'Page A',
+        );
+        await tester.pump();
+
+        await tester.tap(find.byKey(BrowserPage.addCommentButtonKey));
+        await tester.pump();
+        await tester.enterText(
+          find.byKey(BrowserPage.inlineCommentInputKey),
+          'Fix header contrast',
+        );
+        await tester.tap(find.byKey(BrowserPage.inlineCommentSubmitKey));
+        await tester.pump();
+
+        await tester.tap(find.byKey(BrowserPage.commentsTrayTriggerKey));
+        await tester.pump();
+        expect(find.byKey(BrowserPage.commentsTrayKey), findsOneWidget);
+
+        await tester.pumpWidget(buildApp(newWorkspace));
+        expect(tester.takeException(), isNull);
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(find.byKey(BrowserPage.commentsTrayKey), findsNothing);
+        expect(oldWorkspace.isDisposed, isTrue);
+        expect(newWorkspace.isDisposed, isFalse);
       },
     );
   });
