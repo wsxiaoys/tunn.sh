@@ -2,6 +2,7 @@ package exit
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -222,6 +223,19 @@ func allowAllServeOpts(ed25519.PublicKey) ServeOptions {
 	}
 }
 
+func allowSingleKeyServeOpts(pub ssh.PublicKey) func(ed25519.PublicKey) ServeOptions {
+	wantWire := pub.Marshal()
+	wantFP := ssh.FingerprintSHA256(pub)
+	return func(ed25519.PublicKey) ServeOptions {
+		return ServeOptions{
+			PrefaceTimeout: 5 * time.Second,
+			AuthAndRegister: func(pubKeyWire []byte, fp string, _ *quic.Conn, _ func()) bool {
+				return bytes.Equal(pubKeyWire, wantWire) && fp == wantFP
+			},
+		}
+	}
+}
+
 func dialTestSession(t *testing.T, srv *Server, optsFn ...func(ed25519.PublicKey) ServeOptions) (*Session, func()) {
 	t.Helper()
 	fn := allowAllServeOpts
@@ -338,29 +352,31 @@ func socks5Handshake(t *testing.T, proxyAddr string) net.Conn {
 	return conn
 }
 
+func writeSOCKS5Request(t *testing.T, conn net.Conn, cmd byte, host string, port uint16) {
+	t.Helper()
+	target, err := TargetAddrFromHostPort(host, port)
+	if err != nil {
+		_ = conn.Close()
+		t.Fatalf("TargetAddrFromHostPort(%q, %d): %v", host, port, err)
+	}
+	encoded, err := encodeTargetAddr(target)
+	if err != nil {
+		_ = conn.Close()
+		t.Fatalf("encodeTargetAddr(%q, %d): %v", host, port, err)
+	}
+	req := make([]byte, 0, 3+len(encoded))
+	req = append(req, socks5Ver, cmd, 0x00)
+	req = append(req, encoded...)
+	if _, err := conn.Write(req); err != nil {
+		_ = conn.Close()
+		t.Fatalf("write SOCKS5 req (cmd=0x%02x): %v", cmd, err)
+	}
+}
+
 func socks5Connect(t *testing.T, proxyAddr string, cmd byte, host string, port uint16) (net.Conn, byte) {
 	t.Helper()
 	conn := socks5Handshake(t, proxyAddr)
-	req := []byte{socks5Ver, cmd, 0x00}
-	if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" {
-		if ip.Is4() {
-			a4 := ip.As4()
-			req = append(req, AtypIPv4)
-			req = append(req, a4[:]...)
-		} else {
-			a16 := ip.As16()
-			req = append(req, AtypIPv6)
-			req = append(req, a16[:]...)
-		}
-	} else {
-		req = append(req, AtypDomain, byte(len(host)))
-		req = append(req, host...)
-	}
-	req = binary.BigEndian.AppendUint16(req, port)
-	if _, err := conn.Write(req); err != nil {
-		_ = conn.Close()
-		t.Fatalf("write req: %v", err)
-	}
+	writeSOCKS5Request(t, conn, cmd, host, port)
 	var hdr [4]byte
 	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
 		_ = conn.Close()
@@ -389,26 +405,7 @@ func socks5Connect(t *testing.T, proxyAddr string, cmd byte, host string, port u
 func socks5UDPAssociate(t *testing.T, proxyAddr string, dstHost string, dstPort uint16) (net.Conn, byte, netip.AddrPort) {
 	t.Helper()
 	conn := socks5Handshake(t, proxyAddr)
-	req := []byte{socks5Ver, socks5CmdUDPAssociate, 0x00}
-	if ip, err := netip.ParseAddr(dstHost); err == nil && ip.Zone() == "" {
-		if ip.Is4() {
-			a4 := ip.As4()
-			req = append(req, AtypIPv4)
-			req = append(req, a4[:]...)
-		} else {
-			a16 := ip.As16()
-			req = append(req, AtypIPv6)
-			req = append(req, a16[:]...)
-		}
-	} else {
-		req = append(req, AtypDomain, byte(len(dstHost)))
-		req = append(req, dstHost...)
-	}
-	req = binary.BigEndian.AppendUint16(req, dstPort)
-	if _, err := conn.Write(req); err != nil {
-		_ = conn.Close()
-		t.Fatalf("write UDP ASSOCIATE req: %v", err)
-	}
+	writeSOCKS5Request(t, conn, socks5CmdUDPAssociate, dstHost, dstPort)
 	var hdr [4]byte
 	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
 		_ = conn.Close()

@@ -8,7 +8,6 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -22,7 +21,6 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
-	"tunn.sh/internal/x/link"
 )
 
 func staticSigners(signers ...ssh.Signer) SignerSource {
@@ -35,23 +33,8 @@ func TestStream0AuthAndTCPEcho(t *testing.T) {
 	t.Parallel()
 
 	// Start a local echo server that supports half-close (echoes until client EOF, then closes).
-	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer echoLn.Close()
-	go func() {
-		for {
-			c, err := echoLn.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				_, _ = io.Copy(c, c)
-			}(c)
-		}
-	}()
+	echoAddr, stopEcho := startLocalTCPEcho(t)
+	defer stopEcho()
 
 	wrongKey := newTestSigner(t)
 	goodKey := newTestSigner(t)
@@ -64,7 +47,7 @@ func TestStream0AuthAndTCPEcho(t *testing.T) {
 		DialTCP: func(ctx context.Context, ap netip.AddrPort) (net.Conn, error) {
 			// Guard has already validated ap as public; redirect to our local echo server.
 			var d net.Dialer
-			return d.DialContext(ctx, "tcp", echoLn.Addr().String())
+			return d.DialContext(ctx, "tcp", echoAddr)
 		},
 	}
 
@@ -205,29 +188,14 @@ func TestStream0AuthFailures(t *testing.T) {
 
 	t.Run("concurrent_stream1_waits_for_stream0_auth", func(t *testing.T) {
 		t.Parallel()
-		echoLn, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer echoLn.Close()
-		go func() {
-			for {
-				c, err := echoLn.Accept()
-				if err != nil {
-					return
-				}
-				go func(c net.Conn) {
-					defer c.Close()
-					_, _ = io.Copy(c, c)
-				}(c)
-			}
-		}()
+		echoAddr, stopEcho := startLocalTCPEcho(t)
+		defer stopEcho()
 
 		key := newTestSigner(t)
 		srv := &Server{
 			DialTCP: func(ctx context.Context, _ netip.AddrPort) (net.Conn, error) {
 				var d net.Dialer
-				return d.DialContext(ctx, "tcp", echoLn.Addr().String())
+				return d.DialContext(ctx, "tcp", echoAddr)
 			},
 		}
 		cc, hostPub, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
@@ -361,23 +329,8 @@ func TestDialTCPEagerPipeliningAndNonOKStatus(t *testing.T) {
 
 	t.Run("pipelines_initial_bytes_before_status_ok", func(t *testing.T) {
 		t.Parallel()
-		echoLn, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer echoLn.Close()
-		go func() {
-			for {
-				c, err := echoLn.Accept()
-				if err != nil {
-					return
-				}
-				go func(c net.Conn) {
-					defer c.Close()
-					_, _ = io.Copy(c, c)
-				}(c)
-			}
-		}()
+		echoAddr, stopEcho := startLocalTCPEcho(t)
+		defer stopEcho()
 
 		dialStarted := make(chan struct{})
 		releaseDial := make(chan struct{})
@@ -390,25 +343,15 @@ func TestDialTCPEagerPipeliningAndNonOKStatus(t *testing.T) {
 					return nil, ctx.Err()
 				}
 				var d net.Dialer
-				return d.DialContext(ctx, "tcp", echoLn.Addr().String())
+				return d.DialContext(ctx, "tcp", echoAddr)
 			},
 		}
 
-		cc, hostPub, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
-			return ServeOptions{
-				PrefaceTimeout:  5 * time.Second,
-				AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool { return true },
-			}
-		})
+		sess, cleanup := dialTestSession(t, srv)
 		defer cleanup()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		sess, err := DialSession(ctx, cc, hostPub, staticSigners(newTestSigner(t)))
-		if err != nil {
-			t.Fatalf("DialSession: %v", err)
-		}
-		defer sess.Close()
 
 		// DialTCPEager must return immediately while server's DialTCP is still blocked.
 		c, err := sess.DialTCPEager(ctx, "93.184.216.34", 443)
@@ -450,21 +393,11 @@ func TestDialTCPEagerPipeliningAndNonOKStatus(t *testing.T) {
 				return nil, errors.New("connection refused")
 			},
 		}
-		cc, hostPub, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
-			return ServeOptions{
-				PrefaceTimeout:  5 * time.Second,
-				AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool { return true },
-			}
-		})
+		sess, cleanup := dialTestSession(t, srv)
 		defer cleanup()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		sess, err := DialSession(ctx, cc, hostPub, staticSigners(newTestSigner(t)))
-		if err != nil {
-			t.Fatalf("DialSession: %v", err)
-		}
-		defer sess.Close()
 
 		c, err := sess.DialTCPEager(ctx, "93.184.216.34", 443)
 		if err != nil {
@@ -654,7 +587,6 @@ func TestMaxTCPStreamsCap(t *testing.T) {
 		}
 	}()
 
-	key := newTestSigner(t)
 	srv := &Server{
 		MaxStreams: 2,
 		DialTCP: func(ctx context.Context, ap netip.AddrPort) (net.Conn, error) {
@@ -663,24 +595,11 @@ func TestMaxTCPStreamsCap(t *testing.T) {
 		},
 	}
 
-	cc, hostPub, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
-		return ServeOptions{
-			PrefaceTimeout: 5 * time.Second,
-			AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool {
-				return true
-			},
-		}
-	})
+	sess, cleanup := dialTestSession(t, srv)
 	defer cleanup()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
-	sess, err := DialSession(ctx, cc, hostPub, staticSigners(key))
-	if err != nil {
-		t.Fatalf("DialSession: %v", err)
-	}
-	defer sess.Close()
 
 	c1, err := sess.DialTCP(ctx, "93.184.216.34", 80)
 	if err != nil {
@@ -747,17 +666,7 @@ func TestStream0AuthNonEd25519Keys(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			wantWire := tc.signer.PublicKey().Marshal()
-			wantFP := ssh.FingerprintSHA256(tc.signer.PublicKey())
-
-			cc, hostPub, cleanup := testQUICPair(t, &Server{}, func(ed25519.PublicKey) ServeOptions {
-				return ServeOptions{
-					PrefaceTimeout: 5 * time.Second,
-					AuthAndRegister: func(pubKeyWire []byte, fp string, _ *quic.Conn, _ func()) bool {
-						return bytes.Equal(pubKeyWire, wantWire) && fp == wantFP
-					},
-				}
-			})
+			cc, hostPub, cleanup := testQUICPair(t, &Server{}, allowSingleKeyServeOpts(tc.signer.PublicKey()))
 			defer cleanup()
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -941,21 +850,8 @@ func (h *realQUICExitHarness) LastSession() *Session {
 
 func newRealQUICExitHarness(t *testing.T, dialTCPFn func(ctx context.Context, ap netip.AddrPort) (net.Conn, error)) *realQUICExitHarness {
 	t.Helper()
-	cert, hostPub := selfSignedEd25519Cert(t)
+	srvTLS, cliTLS, hostPub := testQUICTLSConfigs(t)
 	key := newTestSigner(t)
-
-	srvTLS := &tls.Config{
-		Certificates:           []tls.Certificate{cert},
-		NextProtos:             []string{link.DirectALPNExit},
-		MinVersion:             tls.VersionTLS13,
-		SessionTicketsDisabled: true,
-	}
-	cliTLS := &tls.Config{
-		InsecureSkipVerify:     true,
-		NextProtos:             []string{link.DirectALPNExit},
-		MinVersion:             tls.VersionTLS13,
-		SessionTicketsDisabled: true,
-	}
 
 	spc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {

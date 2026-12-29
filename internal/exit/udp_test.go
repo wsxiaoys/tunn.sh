@@ -676,25 +676,11 @@ func TestUDPNATEchoFragmentationCtrlCloseAndGuard(t *testing.T) {
 		},
 	}
 
-	key := newTestSigner(t)
-	cc, hostPub, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
-		return ServeOptions{
-			PrefaceTimeout: 5 * time.Second,
-			AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool {
-				return true
-			},
-		}
-	})
+	sess, cleanup := dialTestSession(t, srv)
 	defer cleanup()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
-	sess, err := DialSession(ctx, cc, hostPub, staticSigners(key))
-	if err != nil {
-		t.Fatalf("DialSession: %v", err)
-	}
-	defer sess.Close()
 
 	// 1. Disallowed destinations must be dropped silently BEFORE creating any NAT socket.
 	uGuard, err := sess.OpenUDP()
@@ -905,25 +891,11 @@ func TestUDPDNSCacheAndIPv4Preference(t *testing.T) {
 		},
 	}
 
-	key := newTestSigner(t)
-	cc, hostPub, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
-		return ServeOptions{
-			PrefaceTimeout: 5 * time.Second,
-			AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool {
-				return true
-			},
-		}
-	})
+	sess, cleanup := dialTestSession(t, srv)
 	defer cleanup()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
-	sess, err := DialSession(ctx, cc, hostPub, staticSigners(key))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sess.Close()
 
 	u, _ := sess.OpenUDP()
 	defer u.Close()
@@ -1171,25 +1143,11 @@ func TestUDPNATManagerNonBlockingDNS(t *testing.T) {
 		ListenUDP: newRedirectListenUDP(echoAddr, nil, nil, nil),
 	}
 
-	key := newTestSigner(t)
-	cc, hostPub, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
-		return ServeOptions{
-			PrefaceTimeout: 5 * time.Second,
-			AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool {
-				return true
-			},
-		}
-	})
+	sess, cleanup := dialTestSession(t, srv)
 	defer cleanup()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
-	sess, err := DialSession(ctx, cc, hostPub, staticSigners(key))
-	if err != nil {
-		t.Fatalf("DialSession: %v", err)
-	}
-	defer sess.Close()
 
 	// Warm the DNS cache for cached.example before starting the blocked lookup.
 	uCached, err := sess.OpenUDP()

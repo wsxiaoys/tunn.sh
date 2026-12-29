@@ -240,8 +240,7 @@ func TestMixedProxyHTTPPlainKeepAlive(t *testing.T) {
 		}))
 		defer srv2.Close()
 
-		ms, err := NewMixedServer(MixedConfig{
-			Addr:             "127.0.0.1:0",
+		_, proxyAddr := startMixedServer(t, MixedConfig{
 			DirectWhenNoExit: true,
 			DirectDial: func(ctx context.Context, network, target string) (net.Conn, error) {
 				var d net.Dialer
@@ -255,21 +254,8 @@ func TestMixedProxyHTTPPlainKeepAlive(t *testing.T) {
 				}
 			},
 		})
-		if err != nil {
-			t.Fatalf("NewMixedServer: %v", err)
-		}
-		ln, err := ms.Listen()
-		if err != nil {
-			t.Fatalf("Listen: %v", err)
-		}
-		done := make(chan error, 1)
-		go func() { done <- ms.Serve(ln) }()
-		t.Cleanup(func() {
-			_ = ms.Close()
-			<-done
-		})
 
-		pc, err := net.Dial("tcp", ln.Addr().String())
+		pc, err := net.Dial("tcp", proxyAddr)
 		if err != nil {
 			t.Fatalf("Dial proxy: %v", err)
 		}
@@ -1559,8 +1545,7 @@ func TestMixedProxyRewritesTunnTunnelHTTP(t *testing.T) {
 	var rewriteEnabled atomic.Bool
 	rewriteEnabled.Store(true)
 
-	srv, err := NewMixedServer(MixedConfig{
-		Addr:   "127.0.0.1:0",
+	srv, proxyAddr := startMixedServer(t, MixedConfig{
 		Client: c,
 		DialTunn: func(ctx context.Context, node string, port uint16) (net.Conn, error) {
 			if node != "hel1" && node != "other" {
@@ -1572,20 +1557,6 @@ func TestMixedProxyRewritesTunnTunnelHTTP(t *testing.T) {
 			return rewriteEnabled.Load() && host == "hel1.tunn"
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewMixedServer: %v", err)
-	}
-	ln, err := srv.Listen()
-	if err != nil {
-		t.Fatalf("Listen: %v", err)
-	}
-	serveDone := make(chan error, 1)
-	go func() { serveDone <- srv.Serve(ln) }()
-	t.Cleanup(func() {
-		_ = srv.Close()
-		<-serveDone
-	})
-	proxyAddr := ln.Addr().String()
 
 	openHTTPConnect := func(t *testing.T, target string) (net.Conn, *bufio.Reader) {
 		t.Helper()
@@ -2141,27 +2112,6 @@ func TestMixedProxyAuthAndNoAuth(t *testing.T) {
 	var bPort uint16
 	_, _ = fmt.Sscanf(bPortStr, "%d", &bPort)
 
-	startMixed := func(t *testing.T, cfg MixedConfig) string {
-		t.Helper()
-		cfg.Addr = "127.0.0.1:0"
-		cfg.DirectWhenNoExit = true
-		srv, err := NewMixedServer(cfg)
-		if err != nil {
-			t.Fatalf("NewMixedServer: %v", err)
-		}
-		ln, err := srv.Listen()
-		if err != nil {
-			t.Fatalf("Listen: %v", err)
-		}
-		done := make(chan error, 1)
-		go func() { done <- srv.Serve(ln) }()
-		t.Cleanup(func() {
-			_ = srv.Close()
-			<-done
-		})
-		return ln.Addr().String()
-	}
-
 	socksGet := func(t *testing.T, c net.Conn, path string) string {
 		t.Helper()
 		req := []byte{socks5Ver, socks5CmdConnect, 0x00, AtypDomain, byte(len(bHost))}
@@ -2185,7 +2135,7 @@ func TestMixedProxyAuthAndNoAuth(t *testing.T) {
 	}
 
 	t.Run("accept_any_auth", func(t *testing.T) {
-		addr := startMixed(t, MixedConfig{AcceptAnyAuth: true})
+		_, addr := startMixedServer(t, MixedConfig{DirectWhenNoExit: true, AcceptAnyAuth: true})
 
 		// Offer {0x02, 0x00} prefers 0x00.
 		c, err := net.Dial("tcp", addr)
@@ -2265,44 +2215,12 @@ func TestMixedProxyAuthAndNoAuth(t *testing.T) {
 
 func TestMixedProxyHTTPConnectPipelinedBytes(t *testing.T) {
 	t.Parallel()
-	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer echoLn.Close()
-	go func() {
-		for {
-			c, err := echoLn.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				_, _ = io.Copy(c, c)
-			}(c)
-		}
-	}()
-	echoAddr := echoLn.Addr().String()
+	echoAddr, stopEcho := startLocalTCPEcho(t)
+	defer stopEcho()
 
-	srv, err := NewMixedServer(MixedConfig{
-		Addr:             "127.0.0.1:0",
-		DirectWhenNoExit: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln, err := srv.Listen()
-	if err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- srv.Serve(ln) }()
-	t.Cleanup(func() {
-		_ = srv.Close()
-		<-done
-	})
+	_, proxyAddr := startMixedServer(t, MixedConfig{DirectWhenNoExit: true})
 
-	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	conn, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2363,29 +2281,15 @@ func TestMixedProxyHTTPPlainWebSocketUpgrade(t *testing.T) {
 		_, _ = io.Copy(c, br)
 	}()
 
-	srv, err := NewMixedServer(MixedConfig{
-		Addr:             "127.0.0.1:0",
+	_, proxyAddr := startMixedServer(t, MixedConfig{
 		DirectWhenNoExit: true,
 		DialTunn: func(ctx context.Context, node string, port uint16) (net.Conn, error) {
 			return net.Dial("tcp", wsLn.Addr().String())
 		},
 		ShouldRewriteTunn: func(host string, port uint16) bool { return true },
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln, err := srv.Listen()
-	if err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- srv.Serve(ln) }()
-	t.Cleanup(func() {
-		_ = srv.Close()
-		<-done
-	})
 
-	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	conn, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2410,20 +2314,7 @@ func TestMixedProxyHTTPPlainWebSocketUpgrade(t *testing.T) {
 
 func TestMixedProxySOCKS5EmptyDomainAndUnsupportedATYP(t *testing.T) {
 	t.Parallel()
-	srv, err := NewMixedServer(MixedConfig{Addr: "127.0.0.1:0", DirectWhenNoExit: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln, err := srv.Listen()
-	if err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- srv.Serve(ln) }()
-	t.Cleanup(func() {
-		_ = srv.Close()
-		<-done
-	})
+	_, proxyAddr := startMixedServer(t, MixedConfig{DirectWhenNoExit: true})
 
 	for _, tc := range []struct {
 		name string
@@ -2433,7 +2324,7 @@ func TestMixedProxySOCKS5EmptyDomainAndUnsupportedATYP(t *testing.T) {
 		{"unsupported_atyp", []byte{socks5Ver, socks5CmdConnect, 0x00, 0x09, 0x00, 80}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c, err := net.Dial("tcp", ln.Addr().String())
+			c, err := net.Dial("tcp", proxyAddr)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2490,8 +2381,7 @@ func TestMixedProxySetExitRouteAndErrNoExitNodeFallback(t *testing.T) {
 		t.Fatalf("Select: %v", err)
 	}
 
-	srv, err := NewMixedServer(MixedConfig{
-		Addr:             "127.0.0.1:0",
+	srv, proxyAddr := startMixedServer(t, MixedConfig{
 		Client:           c,
 		DirectWhenNoExit: true,
 		DirectDial: func(_ context.Context, _, addr string) (net.Conn, error) {
@@ -2506,19 +2396,6 @@ func TestMixedProxySetExitRouteAndErrNoExitNodeFallback(t *testing.T) {
 			return c1, nil
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln, err := srv.Listen()
-	if err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- srv.Serve(ln) }()
-	t.Cleanup(func() {
-		_ = srv.Close()
-		<-done
-	})
 
 	if got, err := srv.SetExitRoute("bypass:86"); err != nil || got != "bypass:86" || srv.ExitRoute() != "bypass:86" {
 		t.Fatalf("SetExitRoute(bypass:86) = (%q, %v), ExitRoute=%q", got, err, srv.ExitRoute())
@@ -2529,7 +2406,7 @@ func TestMixedProxySetExitRouteAndErrNoExitNodeFallback(t *testing.T) {
 
 	dialSOCKS := func(host string, port uint16) {
 		t.Helper()
-		conn, rep := socks5Connect(t, ln.Addr().String(), socks5CmdConnect, host, port)
+		conn, rep := socks5Connect(t, proxyAddr, socks5CmdConnect, host, port)
 		if rep != socks5RepSuccess {
 			t.Fatalf("CONNECT %s:%d rep = %#x", host, port, rep)
 		}
