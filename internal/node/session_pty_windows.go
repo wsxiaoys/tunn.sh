@@ -22,8 +22,13 @@ import (
 type ptyHandle = *winConPTY
 
 type sessionPlatform struct {
-	winJob      *winJob
-	winProcDone <-chan struct{}
+	winJob         *winJob
+	winProcDone    <-chan struct{}
+	winProcPID     uint32
+	winProcCreated windows.Filetime
+	winSweepTree   bool
+	winTermSig     string
+	winTermCode    uint32
 }
 
 type exitCodeError int
@@ -32,7 +37,17 @@ func (e exitCodeError) Error() string {
 	return fmt.Sprintf("exit status %d", int(e))
 }
 
+type exitSignalError string
+
+func (e exitSignalError) Error() string {
+	return fmt.Sprintf("signal: %s", string(e))
+}
+
 func exitStatus(err error) (code int, sig string, coreDump bool, isExit bool) {
+	var es exitSignalError
+	if errors.As(err, &es) {
+		return 0, strings.TrimPrefix(string(es), "SIG"), false, true
+	}
 	var ec exitCodeError
 	if errors.As(err, &ec) {
 		return int(ec), "", false, true
@@ -42,6 +57,23 @@ func exitStatus(err error) (code int, sig string, coreDump bool, isExit bool) {
 		return ee.ExitCode(), "", false, true
 	}
 	return 0, "", false, false
+}
+
+func winSignalExitCode(name string) uint32 {
+	switch name {
+	case "HUP":
+		return 129
+	case "INT":
+		return 130
+	case "QUIT":
+		return 131
+	case "KILL":
+		return 137
+	case "TERM":
+		return 143
+	default:
+		return 1
+	}
 }
 
 var (
@@ -97,6 +129,19 @@ func (j *winJob) Assign(proc windows.Handle) error {
 		return os.ErrClosed
 	}
 	return windows.AssignProcessToJobObject(j.h, proc)
+}
+
+// Terminate forcefully terminates every active process in the job with
+// exitCode. Calling Terminate with a non-zero exitCode before Close ensures
+// killed processes never report exit-status 0 (which KILL_ON_JOB_CLOSE alone
+// produces when the last job handle closes).
+func (j *winJob) Terminate(exitCode uint32) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.h == 0 {
+		return os.ErrClosed
+	}
+	return windows.TerminateJobObject(j.h, exitCode)
 }
 
 func (j *winJob) Close() error {
@@ -238,10 +283,12 @@ func resizePty(ptmx ptyHandle, cols, rows, _, _ uint32) {
 }
 
 type winProcess struct {
-	pid    int
-	handle windows.Handle
-	job    *winJob
-	done   chan struct{}
+	pid       uint32
+	created   windows.Filetime
+	sweepTree bool
+	handle    windows.Handle
+	job       *winJob
+	done      chan struct{}
 }
 
 func (p *winProcess) waitExitCode() (uint32, error) {
@@ -264,28 +311,164 @@ func (p *winProcess) closeHandle() {
 	}
 }
 
-// buildWinEnvBlock encodes env as a sorted, double-NUL-terminated UTF-16
-// environment block suitable for CreateProcessW with CREATE_UNICODE_ENVIRONMENT.
+func filetimeToUint64(ft windows.Filetime) uint64 {
+	return uint64(ft.HighDateTime)<<32 | uint64(ft.LowDateTime)
+}
+
+func processCreationTime(pid uint32) (windows.Filetime, bool) {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return windows.Filetime{}, false
+	}
+	defer windows.CloseHandle(h)
+	var creation, exit, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(h, &creation, &exit, &kernel, &user); err != nil {
+		return windows.Filetime{}, false
+	}
+	return creation, true
+}
+
+// sweepWinDescendants terminates any surviving descendants of rootPID using a
+// Toolhelp32 process snapshot, verifying ParentProcessID and process creation
+// timestamps at each hop to guard against PID reuse. This supplements Job
+// Object teardown when MSIX/Store pwsh.exe spawns children outside the job.
+func sweepWinDescendants(rootPID uint32, rootCreated windows.Filetime, exitCode uint32) {
+	rootTime := filetimeToUint64(rootCreated)
+	if rootPID == 0 || rootTime == 0 {
+		return
+	}
+	if exitCode == 0 {
+		exitCode = 1
+	}
+	selfPID := uint32(os.Getpid())
+
+	type procNode struct {
+		pid     uint32
+		created uint64
+	}
+
+	for pass := 0; pass < 2; pass++ {
+		snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+		if err != nil {
+			return
+		}
+		byPPID := make(map[uint32][]uint32)
+		inSnap := make(map[uint32]bool)
+		var pe windows.ProcessEntry32
+		pe.Size = uint32(unsafe.Sizeof(pe))
+		if err := windows.Process32First(snap, &pe); err == nil {
+			for {
+				inSnap[pe.ProcessID] = true
+				byPPID[pe.ParentProcessID] = append(byPPID[pe.ParentProcessID], pe.ProcessID)
+				pe.Size = uint32(unsafe.Sizeof(pe))
+				if err := windows.Process32Next(snap, &pe); err != nil {
+					break
+				}
+			}
+		}
+		_ = windows.CloseHandle(snap)
+
+		visited := map[uint32]bool{rootPID: true}
+		queue := []procNode{{pid: rootPID, created: rootTime}}
+		killed := 0
+
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+
+			// If cur.pid is currently alive with a different creation time, the
+			// OS has recycled that PID; ignore any children created at or after
+			// the new process's start time.
+			var reusedAt uint64
+			if inSnap[cur.pid] {
+				if actual, ok := processCreationTime(cur.pid); ok {
+					if actualTime := filetimeToUint64(actual); actualTime != 0 && actualTime != cur.created {
+						reusedAt = actualTime
+					}
+				}
+			}
+
+			for _, childPID := range byPPID[cur.pid] {
+				if childPID == 0 || childPID == selfPID || visited[childPID] {
+					continue
+				}
+				canTerm := true
+				h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE, false, childPID)
+				if err != nil {
+					canTerm = false
+					h, err = windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, childPID)
+					if err != nil {
+						continue
+					}
+				}
+				var creation, exit, kernel, user windows.Filetime
+				err = windows.GetProcessTimes(h, &creation, &exit, &kernel, &user)
+				if err != nil {
+					_ = windows.CloseHandle(h)
+					continue
+				}
+				childTime := filetimeToUint64(creation)
+				if childTime == 0 || childTime < cur.created || (reusedAt != 0 && childTime >= reusedAt) {
+					_ = windows.CloseHandle(h)
+					continue
+				}
+				visited[childPID] = true
+				queue = append(queue, procNode{pid: childPID, created: childTime})
+				if canTerm {
+					if windows.TerminateProcess(h, exitCode) == nil {
+						killed++
+					}
+				}
+				_ = windows.CloseHandle(h)
+			}
+		}
+		if killed == 0 {
+			break
+		}
+	}
+}
+
+// winEnvKey returns the uppercased environment variable name for kv, preserving
+// Windows' hidden per-drive CWD entries (e.g. "=C:=C:\dir") as distinct keys.
+func winEnvKey(kv string) string {
+	if strings.HasPrefix(kv, "=") {
+		if idx := strings.IndexByte(kv[1:], '='); idx >= 0 {
+			return strings.ToUpper(kv[:idx+2])
+		}
+		return strings.ToUpper(kv)
+	}
+	k, _, _ := strings.Cut(kv, "=")
+	return strings.ToUpper(k)
+}
+
+// buildWinEnvBlock deduplicates env case-insensitively (last-wins) and encodes
+// it as a sorted, double-NUL-terminated UTF-16 environment block suitable for
+// CreateProcessW with CREATE_UNICODE_ENVIRONMENT.
 func buildWinEnvBlock(env []string) []uint16 {
 	if env == nil {
 		env = os.Environ()
 	}
-	sorted := make([]string, 0, len(env))
+	index := make(map[string]int, len(env))
+	dedup := make([]string, 0, len(env))
 	for _, kv := range env {
-		if kv == "" {
+		clean := strings.ReplaceAll(kv, "\x00", "")
+		if clean == "" {
 			continue
 		}
-		sorted = append(sorted, kv)
+		key := winEnvKey(clean)
+		if idx, ok := index[key]; ok {
+			dedup[idx] = clean
+		} else {
+			index[key] = len(dedup)
+			dedup = append(dedup, clean)
+		}
 	}
-	sort.SliceStable(sorted, func(i, j int) bool {
-		ki, _, _ := strings.Cut(sorted[i], "=")
-		kj, _, _ := strings.Cut(sorted[j], "=")
-		return strings.ToUpper(ki) < strings.ToUpper(kj)
+	sort.SliceStable(dedup, func(i, j int) bool {
+		return winEnvKey(dedup[i]) < winEnvKey(dedup[j])
 	})
 	var block []uint16
-	for _, kv := range sorted {
-		clean := strings.ReplaceAll(kv, "\x00", "")
-		block = append(block, utf16.Encode([]rune(clean))...)
+	for _, kv := range dedup {
+		block = append(block, utf16.Encode([]rune(kv))...)
 		block = append(block, 0)
 	}
 	if len(block) == 0 {
@@ -421,6 +604,9 @@ func startWinProcess(cmd *exec.Cmd, hpc windows.Handle, stdIn, stdOut, stdErr wi
 		return nil, fmt.Errorf("CreateProcess(%s): %w", appPath, err)
 	}
 
+	var creation, exitFT, kernelFT, userFT windows.Filetime
+	_ = windows.GetProcessTimes(pi.Process, &creation, &exitFT, &kernelFT, &userFT)
+
 	if err := job.Assign(pi.Process); err != nil {
 		_ = windows.TerminateProcess(pi.Process, 1)
 		_ = windows.CloseHandle(pi.Thread)
@@ -443,60 +629,146 @@ func startWinProcess(cmd *exec.Cmd, hpc windows.Handle, stdIn, stdOut, stdErr wi
 	trackChild(cmd)
 
 	return &winProcess{
-		pid:    int(pi.ProcessId),
-		handle: pi.Process,
-		job:    job,
-		done:   make(chan struct{}),
+		pid:       pi.ProcessId,
+		created:   creation,
+		sweepTree: isMSIXShellPath(appPath) || isPwshPath(appPath),
+		handle:    pi.Process,
+		job:       job,
+		done:      make(chan struct{}),
 	}, nil
 }
 
-// stopWinChild cleanly shuts down a Windows child process tree: close the
-// ConPTY handle first (delivering CTRL_CLOSE_EVENT), wait briefly for graceful
-// exit, then close the Job Object to terminate any remaining processes.
-func stopWinChild(ptmx *winConPTY, job *winJob, procDone <-chan struct{}) {
+// stopWinChild cleanly shuts down a Windows child process tree: when backed by
+// a ConPTY, close the ConPTY handle first (delivering CTRL_CLOSE_EVENT) and
+// wait briefly for graceful exit; for non-PTY processes skip the sleep and
+// terminate the Job Object immediately with a non-zero exit code before
+// closing the handle. When sweepTree is set (MSIX / pwsh), supplement with a
+// Toolhelp32 descendant sweep to catch processes that escaped the Job Object.
+func stopWinChild(ptmx *winConPTY, job *winJob, procDone <-chan struct{}, exitCode uint32, pid uint32, created windows.Filetime, sweepTree bool) {
+	if exitCode == 0 {
+		exitCode = 1
+	}
 	if ptmx != nil {
 		ptmx.closeConsole()
-	}
-	if procDone != nil {
-		select {
-		case <-procDone:
-		case <-time.After(200 * time.Millisecond):
+		if procDone != nil {
+			select {
+			case <-procDone:
+			case <-time.After(200 * time.Millisecond):
+			}
 		}
 	}
 	if job != nil {
+		_ = job.Terminate(exitCode)
 		_ = job.Close()
+	}
+	if sweepTree && pid != 0 {
+		sweepWinDescendants(pid, created, exitCode)
 	}
 }
 
-func (s *session) runPipes(cmd *exec.Cmd, readInput bool) error {
-	var inRead, inWrite, outRead, outWrite, errRead, errWrite windows.Handle
-	if err := windows.CreatePipe(&inRead, &inWrite, nil, 0); err != nil {
-		return err
+func (s *session) logf(format string, args ...any) {
+	if s.srv != nil {
+		s.srv.logf(format, args...)
 	}
-	if err := windows.CreatePipe(&outRead, &outWrite, nil, 0); err != nil {
-		_ = windows.CloseHandle(inRead)
-		_ = windows.CloseHandle(inWrite)
-		return err
-	}
-	if err := windows.CreatePipe(&errRead, &errWrite, nil, 0); err != nil {
-		_ = windows.CloseHandle(inRead)
-		_ = windows.CloseHandle(inWrite)
-		_ = windows.CloseHandle(outRead)
-		_ = windows.CloseHandle(outWrite)
-		return err
+}
+
+// winFallbackCmds returns the ordered list of *exec.Cmd attempts for starting
+// a Windows session command. Only default exec and default login shells fall
+// back across windowsShellCandidates() when CreateProcess fails; an explicit
+// --shell configuration is never overridden.
+func (s *session) winFallbackCmds(primary *exec.Cmd, hasPty bool) []*exec.Cmd {
+	cmds := []*exec.Cmd{primary}
+
+	s.mu.Lock()
+	kind := s.kind
+	arg := s.arg
+	s.mu.Unlock()
+
+	explicitShell := s.srv != nil && strings.TrimSpace(s.srv.shell) != ""
+
+	var build func(winShellCandidate) *exec.Cmd
+	switch {
+	case kind == "exec":
+		build = func(cand winShellCandidate) *exec.Cmd {
+			return shellCommandForCandidate(cand, arg)
+		}
+	case kind == "shell" && !(hasPty && explicitShell):
+		build = loginShellForCandidate
+	default:
+		return cmds
 	}
 
-	proc, err := startWinProcess(cmd, 0, inRead, outWrite, errWrite)
-	// Always close child pipe ends in the parent so EOF propagates when the
-	// child exits.
-	_ = windows.CloseHandle(inRead)
-	_ = windows.CloseHandle(outWrite)
-	_ = windows.CloseHandle(errWrite)
-	if err != nil {
-		_ = windows.CloseHandle(inWrite)
-		_ = windows.CloseHandle(outRead)
-		_ = windows.CloseHandle(errRead)
-		return err
+	for _, cand := range windowsShellCandidates() {
+		if sameWinPath(cand.path, primary.Path) {
+			continue
+		}
+		alt := build(cand)
+		alt.Env = primary.Env
+		alt.Dir = primary.Dir
+		cmds = append(cmds, alt)
+	}
+	return cmds
+}
+
+func (s *session) explicitPwshShell() bool {
+	return s.srv != nil && strings.Contains(strings.ToLower(s.srv.shell), "pwsh")
+}
+
+func (s *session) runPipes(cmd *exec.Cmd, readInput bool) error {
+	candidates := s.winFallbackCmds(cmd, false)
+
+	var (
+		proc                      *winProcess
+		activeCmd                 *exec.Cmd
+		inWrite, outRead, errRead windows.Handle
+		firstErr, lastErr         error
+	)
+	for i, candCmd := range candidates {
+		var inRead, iW, oR, outWrite, eR, errWrite windows.Handle
+		if err := windows.CreatePipe(&inRead, &iW, nil, 0); err != nil {
+			return err
+		}
+		if err := windows.CreatePipe(&oR, &outWrite, nil, 0); err != nil {
+			_ = windows.CloseHandle(inRead)
+			_ = windows.CloseHandle(iW)
+			return err
+		}
+		if err := windows.CreatePipe(&eR, &errWrite, nil, 0); err != nil {
+			_ = windows.CloseHandle(inRead)
+			_ = windows.CloseHandle(iW)
+			_ = windows.CloseHandle(oR)
+			_ = windows.CloseHandle(outWrite)
+			return err
+		}
+
+		p, err := startWinProcess(candCmd, 0, inRead, outWrite, errWrite)
+		// Always close child pipe ends in the parent so EOF propagates when the
+		// child exits.
+		_ = windows.CloseHandle(inRead)
+		_ = windows.CloseHandle(outWrite)
+		_ = windows.CloseHandle(errWrite)
+		if err == nil {
+			if i > 0 {
+				s.logf("windows shell %q failed to start (%v); fell back to %q", candidates[0].Path, firstErr, candCmd.Path)
+			}
+			proc = p
+			activeCmd = candCmd
+			inWrite, outRead, errRead = iW, oR, eR
+			break
+		}
+		_ = windows.CloseHandle(iW)
+		_ = windows.CloseHandle(oR)
+		_ = windows.CloseHandle(eR)
+		if i == 0 {
+			firstErr = err
+		}
+		lastErr = err
+	}
+	if proc == nil {
+		return lastErr
+	}
+	if s.explicitPwshShell() {
+		proc.sweepTree = true
 	}
 
 	stdinFile := os.NewFile(uintptr(inWrite), "pipe-in")
@@ -507,7 +779,7 @@ func (s *session) runPipes(cmd *exec.Cmd, readInput bool) error {
 	if !readInput {
 		attachIn = stdinFile
 	}
-	s.recordCmd(cmd, nil, attachIn, proc.job, proc.done)
+	s.recordCmd(activeCmd, nil, attachIn, proc)
 
 	if readInput {
 		go func() {
@@ -527,11 +799,16 @@ func (s *session) runPipes(cmd *exec.Cmd, readInput bool) error {
 	}()
 
 	exitCode, waitErr := proc.waitExitCode()
-	untrackChild(cmd)
+	untrackChild(activeCmd)
 
-	// Close the Job Object before draining stdout/stderr so any lingering
-	// grandchild that inherited the pipe handles is terminated immediately.
+	// Terminate and close the Job Object before draining stdout/stderr so any
+	// lingering grandchild that inherited the pipe handles is terminated
+	// immediately with a non-zero exit code.
+	_ = proc.job.Terminate(1)
 	_ = proc.job.Close()
+	if proc.sweepTree {
+		sweepWinDescendants(proc.pid, proc.created, 1)
+	}
 
 	drainDeadline := time.NewTimer(2 * time.Second)
 	defer drainDeadline.Stop()
@@ -545,9 +822,16 @@ func (s *session) runPipes(cmd *exec.Cmd, readInput bool) error {
 	}
 
 	s.mu.Lock()
+	termSig := s.winTermSig
+	termCode := s.winTermCode
 	s.cmd = nil
 	s.winJob = nil
 	s.winProcDone = nil
+	s.winProcPID = 0
+	s.winProcCreated = windows.Filetime{}
+	s.winSweepTree = false
+	s.winTermSig = ""
+	s.winTermCode = 0
 	if !readInput && s.attachIn == stdinFile {
 		s.attachIn = nil
 	}
@@ -557,36 +841,65 @@ func (s *session) runPipes(cmd *exec.Cmd, readInput bool) error {
 	_ = stdoutFile.Close()
 	_ = stderrFile.Close()
 	proc.closeHandle()
-	if cmd.Process != nil {
-		_ = cmd.Process.Release()
+	if activeCmd.Process != nil {
+		_ = activeCmd.Process.Release()
 	}
 
 	if waitErr != nil {
 		return waitErr
 	}
 	if exitCode != 0 {
+		if termSig != "" && (termCode == 0 || exitCode == termCode) {
+			return exitSignalError(termSig)
+		}
 		return exitCodeError(exitCode)
 	}
 	return nil
 }
 
 func (s *session) runPty(cmd *exec.Cmd, p *ptyRequest, readInput bool) error {
-	ptmx, err := openConPTY(uint16(p.Cols), uint16(p.Rows))
-	if err != nil {
-		return err
+	candidates := s.winFallbackCmds(cmd, true)
+
+	var (
+		ptmx              *winConPTY
+		proc              *winProcess
+		activeCmd         *exec.Cmd
+		firstErr, lastErr error
+	)
+	for i, candCmd := range candidates {
+		ptyH, err := openConPTY(uint16(p.Cols), uint16(p.Rows))
+		if err != nil {
+			return err
+		}
+		wp, err := startWinProcess(candCmd, ptyH.handle(), 0, 0, 0)
+		if err == nil {
+			if i > 0 {
+				s.logf("windows shell %q failed to start (%v); fell back to %q", candidates[0].Path, firstErr, candCmd.Path)
+			}
+			ptmx = ptyH
+			proc = wp
+			activeCmd = candCmd
+			break
+		}
+		ptyH.closeConsole()
+		ptyH.closePipes()
+		if i == 0 {
+			firstErr = err
+		}
+		lastErr = err
 	}
-	proc, err := startWinProcess(cmd, ptmx.handle(), 0, 0, 0)
-	if err != nil {
-		ptmx.closeConsole()
-		ptmx.closePipes()
-		return err
+	if proc == nil {
+		return lastErr
+	}
+	if s.explicitPwshShell() {
+		proc.sweepTree = true
 	}
 
 	var attachIn io.WriteCloser
 	if !readInput {
 		attachIn = ptmx.in
 	}
-	s.recordCmd(cmd, ptmx, attachIn, proc.job, proc.done)
+	s.recordCmd(activeCmd, ptmx, attachIn, proc)
 
 	if readInput {
 		go func() { _, _ = io.Copy(ptmx.in, s.ch) }()
@@ -601,7 +914,7 @@ func (s *session) runPty(cmd *exec.Cmd, p *ptyRequest, readInput bool) error {
 	}()
 
 	exitCode, waitErr := proc.waitExitCode()
-	untrackChild(cmd)
+	untrackChild(activeCmd)
 
 	// Close ConPTY while the output goroutine is still draining so final
 	// terminal bytes flush to s.ch and the output pipe reaches EOF.
@@ -613,26 +926,40 @@ func (s *session) runPty(cmd *exec.Cmd, p *ptyRequest, readInput bool) error {
 
 	s.ptmxMu.Lock()
 	s.mu.Lock()
+	termSig := s.winTermSig
 	s.ptmx = nil
 	s.cmd = nil
 	s.winJob = nil
 	s.winProcDone = nil
+	s.winProcPID = 0
+	s.winProcCreated = windows.Filetime{}
+	s.winSweepTree = false
+	s.winTermSig = ""
+	s.winTermCode = 0
 	if !readInput && s.attachIn == ptmx.in {
 		s.attachIn = nil
 	}
 	s.mu.Unlock()
 	ptmx.closePipes()
-	_ = proc.job.Close()
-	proc.closeHandle()
-	if cmd.Process != nil {
-		_ = cmd.Process.Release()
-	}
 	s.ptmxMu.Unlock()
+
+	_ = proc.job.Terminate(1)
+	_ = proc.job.Close()
+	if proc.sweepTree {
+		sweepWinDescendants(proc.pid, proc.created, 1)
+	}
+	proc.closeHandle()
+	if activeCmd.Process != nil {
+		_ = activeCmd.Process.Release()
+	}
 
 	if waitErr != nil {
 		return waitErr
 	}
 	if exitCode != 0 {
+		if termSig != "" {
+			return exitSignalError(termSig)
+		}
 		return exitCodeError(exitCode)
 	}
 	return nil
@@ -640,32 +967,66 @@ func (s *session) runPty(cmd *exec.Cmd, p *ptyRequest, readInput bool) error {
 
 // signal delivers an SSH signal request to the Windows child: INT writes Ctrl-C
 // (\x03) to ConPTY (or terminates a non-PTY job), while TERM/KILL/HUP/QUIT
-// close the ConPTY and Job Object to tear down the process tree.
+// tear down the process tree with a non-zero exit code and record the signal
+// for RFC 4254 exit-signal reporting when termination fires before procDone.
 func (s *session) signal(name string) {
+	switch name {
+	case "INT", "TERM", "KILL", "HUP", "QUIT":
+	default:
+		return
+	}
+
 	s.mu.Lock()
 	ptmx := s.ptmx
 	job := s.winJob
 	procDone := s.winProcDone
+	pid := s.winProcPID
+	created := s.winProcCreated
+	sweepTree := s.winSweepTree
+
+	if name == "INT" && ptmx != nil && ptmx.in != nil {
+		in := ptmx.in
+		s.mu.Unlock()
+		_, _ = in.Write([]byte{0x03})
+		return
+	}
+
+	if procDone == nil {
+		s.mu.Unlock()
+		return
+	}
+	select {
+	case <-procDone:
+		// Process already exited; do not record a signal or race with exit 0.
+		s.mu.Unlock()
+		return
+	default:
+	}
+
+	exitCode := winSignalExitCode(name)
+	if s.winTermSig == "" {
+		s.winTermSig = name
+		s.winTermCode = exitCode
+	}
 	s.mu.Unlock()
 
-	switch name {
-	case "INT":
-		if ptmx != nil && ptmx.in != nil {
-			_, _ = ptmx.in.Write([]byte{0x03})
-			return
-		}
-		if job != nil {
-			_ = job.Close()
-		}
-	case "TERM", "KILL", "HUP", "QUIT":
-		go stopWinChild(ptmx, job, procDone)
+	if ptmx == nil {
+		stopWinChild(nil, job, procDone, exitCode, pid, created, sweepTree)
+		return
 	}
+	go stopWinChild(ptmx, job, procDone, exitCode, pid, created, sweepTree)
 }
 
-func (s *session) recordCmd(cmd *exec.Cmd, ptmx ptyHandle, attachIn io.WriteCloser, job *winJob, procDone <-chan struct{}) {
+func (s *session) recordCmd(cmd *exec.Cmd, ptmx ptyHandle, attachIn io.WriteCloser, proc *winProcess) {
 	s.mu.Lock()
 	s.cmd, s.ptmx = cmd, ptmx
-	s.winJob, s.winProcDone = job, procDone
+	s.winJob = proc.job
+	s.winProcDone = proc.done
+	s.winProcPID = proc.pid
+	s.winProcCreated = proc.created
+	s.winSweepTree = proc.sweepTree
+	s.winTermSig = ""
+	s.winTermCode = 0
 	if attachIn != nil {
 		s.attachIn = attachIn
 	}
@@ -675,7 +1036,7 @@ func (s *session) recordCmd(cmd *exec.Cmd, ptmx ptyHandle, attachIn io.WriteClos
 	}
 	s.mu.Unlock()
 	if pending {
-		go stopWinChild(ptmx, job, procDone)
+		go stopWinChild(ptmx, proc.job, proc.done, 1, proc.pid, proc.created, proc.sweepTree)
 	}
 }
 
@@ -683,11 +1044,14 @@ func (s *session) prepareChildHangupLocked() func() {
 	ptmx := s.ptmx
 	job := s.winJob
 	procDone := s.winProcDone
+	pid := s.winProcPID
+	created := s.winProcCreated
+	sweepTree := s.winSweepTree
 	if ptmx == nil && job == nil {
 		return nil
 	}
 	return func() {
-		stopWinChild(ptmx, job, procDone)
+		stopWinChild(ptmx, job, procDone, 1, pid, created, sweepTree)
 	}
 }
 

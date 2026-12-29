@@ -3,6 +3,7 @@ package node
 import (
 	"net"
 	"os"
+	"runtime"
 	"strings"
 
 	"tunn.sh/internal/muxer"
@@ -113,17 +114,21 @@ func buildEnv(extra []string, p *ptyRequest, agentSock string, conn addrConn) []
 	var env []string
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
+		matchKey := k
+		if runtime.GOOS == "windows" {
+			matchKey = strings.ToUpper(k)
+		}
 		// SSH_TTY is set per-session: startPty adds it when a PTY is
 		// allocated, and a non-PTY exec must not inherit the node's own
 		// (as with OpenSSH). SSH_CLIENT/SSH_CONNECTION are likewise
 		// re-derived below: a daemon started from an SSH shell must never
 		// leak its own parent's endpoints into a child session.
-		if k == "SSH_TTY" || k == "SSH_CLIENT" || k == "SSH_CONNECTION" || muxer.NestingEnv(k) {
+		if matchKey == "SSH_TTY" || matchKey == "SSH_CLIENT" || matchKey == "SSH_CONNECTION" || muxer.NestingEnv(matchKey) {
 			continue
 		}
 		// ssh -A: the forwarded socket must be the only SSH_AUTH_SOCK the
 		// child sees, so the node's own agent never shadows it.
-		if k == "SSH_AUTH_SOCK" && agentSock != "" {
+		if matchKey == "SSH_AUTH_SOCK" && agentSock != "" {
 			continue
 		}
 		env = append(env, kv)
