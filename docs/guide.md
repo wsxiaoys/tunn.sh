@@ -28,7 +28,7 @@ See [Manage access](#8-manage-access) for what each role can do.
 If you don't have an SSH key on your computer yet, create one first:
 `ssh-keygen -t ed25519` (a passphrase or hardware/biometric key is fine; for
 Touch ID, YubiKey, 1Password, or TPM setup, see
-[Hardware & Biometric SSH Keys](#9-hardware--biometric-ssh-keys)). Remote
+[Hardware & Biometric SSH Keys](hardware-keys.md)). Remote
 machines joining as nodes do not need a personal `~/.ssh/id_ed25519` key at
 all—`tunn connect` creates `~/.local/share/tunn.sh/host_ed25519` automatically.
 
@@ -516,113 +516,12 @@ flags):
 ## 9. Hardware & Biometric SSH Keys
 
 You can back your desktop **device** identity with a hardware or biometric SSH
-key—such as MacBook Touch ID (Secretive), a YubiKey / FIDO2 security key,
-1Password SSH Agent, Linux TPM 2.0 (`ssh-tpm-agent`), or Windows Hello—so the
-private key never leaves secure hardware.
+key—such as MacBook Secure Enclave (Secretive), a YubiKey / FIDO2 security key,
+Linux TPM 2.0 (`ssh-tpm-agent`), or Windows Hello—while keeping peer and
+background traffic (`Host *.tunn`) silent.
 
-### MacBook Touch ID (Secretive)
-
-`tunn.sh` separates room administration (`Host tunn.sh`) from peer and
-background data-plane traffic (`Host *.tunn`, used by `ssh <peer>.tunn`,
-`tunn dial`, `tunn up`, and `tunn expose`):
-
-- **Workstation enrolled with `tunn connect`:** `ssh tunn.sh connect | sh`
-  enrolls your machine's dedicated `~/.local/share/tunn.sh/host_ed25519` node key
-  (unrestricted by default) and pins `Host *.tunn` to it with `IdentitiesOnly yes`
-  and `IdentityAgent none`, while leaving `Host tunn.sh` free of `IdentityFile`.
-  Put your Touch ID Secretive key under `Host tunn.sh` so room administration
-  requires Touch ID while peer SSH, `tunn up`, and `tunn expose` run silently:
-
-  ```sshconfig
-  Host tunn.sh
-    IdentityAgent ~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh
-    IdentityFile ~/.ssh/secretive-touchid.pub
-    IdentitiesOnly yes
-  ```
-
-- **Pure caller machine (`ssh tunn.sh install | sh`, without `tunn connect`):**
-  `~/.ssh/config.d/tunn.conf` leaves `Host *.tunn` free of `IdentityFile`, so
-  you can pin a Touch ID key on `Host tunn.sh` and a silent key (such as an
-  exported silent Secretive `.pub`) on `Host *.tunn`:
-
-  ```sshconfig
-  Host tunn.sh
-    IdentityAgent ~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh
-    IdentityFile ~/.ssh/secretive-touchid.pub
-    IdentitiesOnly yes
-
-  Host *.tunn
-    IdentityAgent ~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh
-    IdentityFile ~/.ssh/secretive-silent.pub
-    IdentitiesOnly yes
-  ```
-
-`tunn` reads `IdentityAgent`, `IdentityFile`, and `IdentitiesOnly` automatically
-via `ssh -G` across `:22`, `:443` WebSocket fallback, `tunn up` Exit Node, and
-`tunn expose`.
-
-### YubiKey / FIDO2 (`sk-ssh-ed25519` / `sk-ecdsa-sha2-nistp256`)
-
-Generate a FIDO2 hardware key and load it into `ssh-agent` (loading into
-`ssh-agent` is required for `:443` fallback and `tunn up` Exit Node; `-i` or
-`IdentityFile` still pins the exact key via its `.pub` file):
-
-```sh
-ssh-keygen -t ed25519-sk -f ~/.ssh/id_ed25519_sk
-# For older FIDO2 keys without Ed25519 support, use: ssh-keygen -t ecdsa-sk -f ~/.ssh/id_ecdsa_sk
-ssh-add ~/.ssh/id_ed25519_sk
-
-# Authenticate explicitly with the hardware key (or set IdentityFile + IdentitiesOnly yes):
-ssh -i ~/.ssh/id_ed25519_sk tunn.sh
-```
-
-- **Physical touch enforced:** `tunn.sh` requires FIDO2 **User Presence**
-  (`flags & 0x01`) on `sk-*` signatures across `:22`, `:443`, and Exit Node
-  (`tunn-exit/1`). Keys created with `-O no-touch-required` are rejected.
-- **Interactive touch prompt:** When `tunn` (`tunn dial` / `:443`) is attached
-  to an interactive terminal and waiting on a hardware key or biometric
-  confirmation, it prints `tunn.sh: confirm on your security key / Touch ID...`
-  to `stderr` (immediately for `sk-*` keys, or after 400 ms if another
-  `ssh-agent` key blocks; never written to `stdout` or daemon log files).
-- **Touch once per session (`ControlMaster`):** Add SSH connection multiplexing
-  under `Host tunn.sh *.tunn` so repeated `ssh`, `scp`, and `rsync` commands
-  reuse the authenticated connection without re-prompting:
-
-  ```sshconfig
-  Host tunn.sh *.tunn
-    ControlMaster auto
-    ControlPath ~/.ssh/cm-%C
-    ControlPersist 10m
-  ```
-
-### 1Password SSH Agent, Linux TPM 2.0 & Windows Hello
-
-Any standard SSH agent works out of the box via `IdentityAgent` or
-`SSH_AUTH_SOCK` (or the default `\\.\pipe\openssh-ssh-agent` named pipe on
-Windows):
-
-- **1Password SSH Agent:** Set `IdentityAgent` under `Host tunn.sh *.tunn` to
-  `"~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"` on macOS
-  or `~/.1password/agent.sock` on Linux. On Windows, 1Password exposes the
-  standard `\\.\pipe\openssh-ssh-agent` named pipe, which `tunn.exe` dials
-  automatically when `IdentityAgent` and `SSH_AUTH_SOCK` are unset.
-- **Linux TPM 2.0 (`ssh-tpm-agent`):** Create a TPM-sealed key with
-  `ssh-tpm-keygen` and point `IdentityAgent` (or `SSH_AUTH_SOCK`) at the
-  `ssh-tpm-agent` socket (for example `$XDG_RUNTIME_DIR/ssh-tpm-agent.sock`
-  when running the systemd user socket unit).
-- **Windows Hello / Win32-OpenSSH:** Load your hardware- or Windows
-  Hello-backed key into `openssh-ssh-agent` (or another agent exposing
-  `\\.\pipe\openssh-ssh-agent` or a configured `IdentityAgent` pipe/socket);
-  `tunn.exe` supports both Windows named pipes and Unix domain sockets.
-
-### Device vs. Node boundary
-
-Touch-required and biometric hardware keys (Touch ID, YubiKey FIDO2, 1Password
-approval prompts) are intended for **Device** (interactive caller) keys.
-Unattended 24/7 **Node** daemons (`tunn connect`) should continue using an
-unattended key—either a dedicated unencrypted node-only key or a non-touch
-Linux TPM 2.0 key via a reachable `ssh-tpm-agent`—so background reconnects and
-reboots never block waiting for a human touch.
+See [Hardware & Biometric SSH Keys](hardware-keys.md) for recommended setups
+and platform details.
 
 ## Troubleshoot in this order
 
