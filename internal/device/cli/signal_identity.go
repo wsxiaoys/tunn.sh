@@ -95,6 +95,127 @@ func (c signalClient) ensureDir() (string, error) {
 	return dir, nil
 }
 
+// sshCmdUsesAmbientAuthSock reports whether an upstream ssh invocation with
+// sshCmd can consult the ambient SSH_AUTH_SOCK environment variable.
+//
+// OpenSSH evaluates -o options first-match-wins. When sshCmd carries an
+// explicit IdentityAgent override that does not reference SSH_AUTH_SOCK (such
+// as IdentityAgent=none or a literal socket/pipe path), OpenSSH ignores
+// $SSH_AUTH_SOCK completely, so varying per-tab SSH_AUTH_SOCK values do not
+// change the authenticated upstream principal and should share one warm proxy.
+func sshCmdUsesAmbientAuthSock(sshCmd []string) bool {
+	val, ok := firstExplicitIdentityAgent(sshCmd)
+	if !ok {
+		return true
+	}
+	return identityAgentUsesAuthSock(val)
+}
+
+// firstExplicitIdentityAgent scans sshCmd[1:] using OpenSSH getopt rules and
+// returns the first explicit -o IdentityAgent value (first-match-wins). It
+// stops at "--", at the first positional argument, or at any unknown option
+// (failing closed so ambient SSH_AUTH_SOCK stays part of the identity key).
+func firstExplicitIdentityAgent(sshCmd []string) (string, bool) {
+	for i := 1; i < len(sshCmd); i++ {
+		arg := sshCmd[i]
+		if arg == "--" || len(arg) < 2 || arg[0] != '-' {
+			break
+		}
+		if strings.HasPrefix(arg, "--") {
+			break
+		}
+		if arg == "-identity" {
+			i++
+			continue
+		}
+		for j := 1; j < len(arg); j++ {
+			ch := arg[j]
+			if ch == 'o' {
+				var opt string
+				if j+1 < len(arg) {
+					opt = arg[j+1:]
+				} else if i+1 < len(sshCmd) {
+					i++
+					opt = sshCmd[i]
+				} else {
+					return "", false
+				}
+				if val, matched := parseIdentityAgentOption(opt); matched {
+					if val == "" {
+						return "", false
+					}
+					return val, true
+				}
+				break
+			}
+			if sshOptionTakesArg(ch) {
+				if j+1 == len(arg) {
+					i++
+				}
+				break
+			}
+			if !sshBoolOption(ch) {
+				return "", false
+			}
+		}
+	}
+	return "", false
+}
+
+// sshOptionTakesArg reports whether OpenSSH short option ch consumes an argument.
+func sshOptionTakesArg(ch byte) bool {
+	return strings.IndexByte("BbcDEeFIiJLlmOoPpQRSWw", ch) >= 0
+}
+
+// sshBoolOption reports whether OpenSSH short option ch is a boolean flag.
+func sshBoolOption(ch byte) bool {
+	return strings.IndexByte("1246AaCfGgKkMNnqsTtVvXxYy", ch) >= 0
+}
+
+// parseIdentityAgentOption parses an OpenSSH -o option string and reports
+// whether it names IdentityAgent, returning its unquoted value when present.
+func parseIdentityAgentOption(opt string) (val string, matched bool) {
+	opt = strings.TrimSpace(opt)
+	if opt == "" {
+		return "", false
+	}
+	idx := strings.IndexAny(opt, "= \t")
+	if idx < 0 {
+		if strings.EqualFold(opt, "identityagent") {
+			return "", true
+		}
+		return "", false
+	}
+	if !strings.EqualFold(opt[:idx], "identityagent") {
+		return "", false
+	}
+	rest := strings.TrimLeft(opt[idx:], " \t")
+	if strings.HasPrefix(rest, "=") {
+		rest = strings.TrimLeft(rest[1:], " \t")
+	}
+	val = trimMatchingIdentityQuotes(strings.TrimSpace(rest))
+	return val, true
+}
+
+func trimMatchingIdentityQuotes(s string) string {
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
+// identityAgentUsesAuthSock reports whether an explicit OpenSSH IdentityAgent
+// value consults the ambient SSH_AUTH_SOCK environment variable.
+func identityAgentUsesAuthSock(val string) bool {
+	if strings.EqualFold(val, "none") {
+		return false
+	}
+	if val == "SSH_AUTH_SOCK" || val == "$SSH_AUTH_SOCK" {
+		return true
+	}
+	return strings.Contains(val, "${SSH_AUTH_SOCK}")
+}
+
 func (c signalClient) identity(relay string) string {
 	sshCmd := c.sshCmd
 	if len(sshCmd) == 0 {
@@ -104,15 +225,19 @@ func (c signalClient) identity(relay string) string {
 	if !c.hasHome {
 		home = envHome()
 	}
-	agent := c.agentSock
-	if !c.hasAgent {
-		agent = os.Getenv("SSH_AUTH_SOCK")
+	agent := ""
+	if sshCmdUsesAmbientAuthSock(sshCmd) {
+		agent = c.agentSock
+		if !c.hasAgent {
+			agent = os.Getenv("SSH_AUTH_SOCK")
+		}
+		goos := c.goos
+		if goos == "" {
+			goos = runtime.GOOS
+		}
+		agent = normalizeAgentSock(goos, agent)
 	}
-	goos := c.goos
-	if goos == "" {
-		goos = runtime.GOOS
-	}
-	return formatSignalIdentity(relay, sshCmd, home, normalizeAgentSock(goos, agent))
+	return formatSignalIdentity(relay, sshCmd, home, agent)
 }
 
 // key returns the stable 16-hex-character key of the authenticated principal a
