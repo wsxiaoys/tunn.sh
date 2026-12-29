@@ -91,7 +91,7 @@ P12_PASS_FILE=${CODESIGN_P12_PASS_FILE:-${CODESIGN_P12_PASS:-}}
 
 # The binaries `make dist` writes, in its order — mirrored from the Makefile
 # so a refreshed SHA256SUMS keeps the same shape.
-DIST_FILES="tunn.sh-linux-amd64 tunn.sh-linux-arm64 tunn.sh-darwin-arm64 tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64 tunn-windows-amd64.exe tunn-windows-arm64.exe"
+DIST_FILES="tunn.sh-linux-amd64 tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64 tunn-windows-amd64.exe tunn-windows-arm64.exe"
 
 if [ -z "${CODESIGN_P12:-}" ]; then
 	echo "sign-clients: CODESIGN_P12 is not set; leaving the macOS client ad-hoc signed."
