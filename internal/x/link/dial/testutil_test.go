@@ -754,6 +754,21 @@ func startToggleStun(t *testing.T, initialDrop bool) (*net.UDPAddr, *atomic.Bool
 	return cs.addr, drop
 }
 
+// countStunWrites wraps r's active STUN ChanConn write path so tests can assert
+// synchronous outbound STUN write counts without racing a remote UDP server's
+// asynchronous ReadFromUDP goroutine. Must be called before starting any STUN
+// probe on r.
+func countStunWrites(r *runner) *atomic.Int64 {
+	var sent atomic.Int64
+	b := r.currentBundle()
+	orig := b.stunPC
+	b.stunPC = stun.NewChanConn(func(p []byte, addr net.Addr) (int, error) {
+		sent.Add(1)
+		return orig.WriteTo(p, addr)
+	}, orig.LocalAddr, b.stunCh, b.closed)
+	return &sent
+}
+
 // newCacheRunner builds a runner with an explicit NAT CacheStore and a bound
 // loopback UDP socket with readNonQUIC warmed up.
 func newCacheRunner(t *testing.T, store link.CacheStore, primary, secondary string) *runner {

@@ -133,6 +133,7 @@ func TestGatherStunClass(t *testing.T) {
 		addr := silent.addr.String()
 		r := newCacheRunner(t, store, addr, addr)
 		r.cfg.NetMonitor = staticNetMonitor{fp: "test-fp-timeout"}
+		sent := countStunWrites(r)
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -154,13 +155,18 @@ func TestGatherStunClass(t *testing.T) {
 			t.Fatal("natCacheStunTimeout did not expire at natCacheStunTimeoutTTL")
 		}
 		// A repeat gather within TTL skips IPv4 STUN and still returns NATStunTimeout.
-		reqsBefore := silent.reqs.Load()
+		// Count synchronous outbound writes rather than silent.reqs so an in-flight
+		// UDP retry datagram from the timed-out first gather cannot race the check.
+		sentBefore := sent.Load()
+		if sentBefore == 0 {
+			t.Fatal("initial gatherStunClass sent 0 STUN requests, want >0")
+		}
 		s4, _, class = r.gatherStunClass(ctx)
 		if s4 != nil || class != stun.NATStunTimeout || !AllowBlindWAN(class) {
 			t.Fatalf("cached gatherStunClass = (%v, _, %q), want (nil, _, %q)", s4, class, stun.NATStunTimeout)
 		}
-		if got := silent.reqs.Load(); got != reqsBefore {
-			t.Fatalf("silent STUN received %d extra requests on natCacheStunTimeout hit, want 0", got-reqsBefore)
+		if got := sent.Load(); got != sentBefore {
+			t.Fatalf("cached gatherStunClass sent %d extra STUN requests on natCacheStunTimeout hit, want 0", got-sentBefore)
 		}
 	})
 
@@ -308,6 +314,7 @@ func TestLearnPeerOptsCapsStunWaitAheadOfPunchReq(t *testing.T) {
 	r.cfg.NetMonitor = staticNetMonitor{fp: "fp-cap-stun"}
 	r.transport = tr
 	r.token = newToken()
+	sent := countStunWrites(r)
 
 	start := time.Now()
 	p, err := r.learnPeerOpts(context.Background(), false)
@@ -334,7 +341,10 @@ func TestLearnPeerOptsCapsStunWaitAheadOfPunchReq(t *testing.T) {
 
 	// Next dial on the same network hits natCacheStunTimeout and sends PunchReq
 	// immediately (<50ms) with zero additional STUN packets.
-	reqsBefore := silent.reqs.Load()
+	sentBefore := sent.Load()
+	if sentBefore == 0 {
+		t.Fatal("initial learnPeerOpts sent 0 STUN requests, want >0")
+	}
 	start2 := time.Now()
 	p2, err := r.learnPeerOpts(context.Background(), false)
 	if err != nil {
@@ -347,8 +357,8 @@ func TestLearnPeerOptsCapsStunWaitAheadOfPunchReq(t *testing.T) {
 	if exWait2 > 50*time.Millisecond {
 		t.Fatalf("cached learnPeerOpts delayed PunchReq by %v, want <50ms", exWait2)
 	}
-	if got := silent.reqs.Load(); got != reqsBefore {
-		t.Fatalf("cached learnPeerOpts sent %d STUN requests, want 0", got-reqsBefore)
+	if got := sent.Load(); got != sentBefore {
+		t.Fatalf("cached learnPeerOpts sent %d STUN requests, want 0", got-sentBefore)
 	}
 }
 
