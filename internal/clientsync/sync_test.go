@@ -124,6 +124,34 @@ func runSyncTestHelper(mode string, args []string) int {
 		default:
 			return 1
 		}
+	case "sync-record":
+		// params: [argLogPath, syncRespPath, downloadBinPath]
+		if len(params) < 3 {
+			return 2
+		}
+		f, err := os.OpenFile(params[0], os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+		_, _ = fmt.Fprintln(f, strings.Join(sshArgs, " "))
+		_ = f.Close()
+		var path string
+		switch {
+		case hasArg(sshArgs, "sync"):
+			path = params[1]
+		case hasArg(sshArgs, "download"):
+			path = params[2]
+		default:
+			return 1
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+		_, _ = os.Stdout.Write(b)
+		return 0
 	default:
 		_, _ = fmt.Fprintf(os.Stderr, "unknown sync test helper mode: %q\n", mode)
 		return 2
@@ -493,5 +521,202 @@ func TestRunAppliesWithDownloadURL(t *testing.T) {
 	}
 	if string(got) != string(body) {
 		t.Errorf("<cache>/tunn = %q, want %q", got, body)
+	}
+}
+
+func TestSyncBaseArgsProxyCommandModes(t *testing.T) {
+	sshCmd := []string{"ssh", "-i", "/data/host_ed25519", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none"}
+	t.Setenv("TUNN_SSH_443_URL", "")
+
+	cases := []struct {
+		name       string
+		mode       string
+		relay      string
+		wantSubstr []string
+		banSubstr  []string
+	}{
+		{
+			name:  "auto mode uses probe.tunn Happy Eyeballs ProxyCommand",
+			mode:  "auto",
+			relay: "tunn.sh",
+			wantSubstr: []string{
+				"-o ProxyCommand=",
+				"_ssh443",
+				"--tcp-host",
+				"--relay tunn.sh",
+				"--ssh-host probe.tunn",
+				"-i /data/host_ed25519",
+			},
+			banSubstr: []string{"ProxyCommand=none"},
+		},
+		{
+			name:  "always mode uses probe.tunn direct :443 ProxyCommand",
+			mode:  "always",
+			relay: "tunn.sh",
+			wantSubstr: []string{
+				"-o ProxyCommand=",
+				"_ssh443",
+				"--relay tunn.sh",
+				"--ssh-host probe.tunn",
+				"-i /data/host_ed25519",
+			},
+			banSubstr: []string{"--tcp-host", "ProxyCommand=none"},
+		},
+		{
+			name:       "off mode sets ProxyCommand=none",
+			mode:       "off",
+			relay:      "tunn.sh",
+			wantSubstr: []string{"-o ProxyCommand=none"},
+			banSubstr:  []string{"_ssh443"},
+		},
+		{
+			name:       "non-22 relay without :443 URL sets ProxyCommand=none",
+			mode:       "auto",
+			relay:      "relay.example:2222",
+			wantSubstr: []string{"-o ProxyCommand=none", "-p 2222"},
+			banSubstr:  []string{"_ssh443"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TUNN_SSH_443", tc.mode)
+			got := strings.Join(syncBaseArgs(context.Background(), tc.relay, sshCmd), " ")
+			for _, want := range tc.wantSubstr {
+				if !strings.Contains(got, want) {
+					t.Errorf("syncBaseArgs = %q, missing %q", got, want)
+				}
+			}
+			for _, ban := range tc.banSubstr {
+				if strings.Contains(got, ban) {
+					t.Errorf("syncBaseArgs = %q, unexpectedly contains %q", got, ban)
+				}
+			}
+		})
+	}
+}
+
+func TestRunAndDownloadBinaryPassTargetProxyCommand(t *testing.T) {
+	oldPrefix := selfupdate.AllowedURLPrefix
+	selfupdate.AllowedURLPrefix = ""
+	t.Cleanup(func() { selfupdate.AllowedURLPrefix = oldPrefix })
+
+	oldPreflight := preflightCheck
+	preflightCheck = func(context.Context, string) error { return nil }
+	t.Cleanup(func() { preflightCheck = oldPreflight })
+
+	t.Setenv("TUNN_SYNC", "")
+	t.Setenv("TUNN_SSH_443_URL", "")
+
+	cases := []struct {
+		name       string
+		mode       string
+		relay      string
+		wantSubstr []string
+		banSubstr  []string
+	}{
+		{
+			name:  "auto mode",
+			mode:  "auto",
+			relay: "tunn.sh",
+			wantSubstr: []string{
+				"-o ProxyCommand=",
+				"--ssh-host probe.tunn",
+				"--tcp-host",
+			},
+			banSubstr: []string{"ProxyCommand=none"},
+		},
+		{
+			name:  "always mode",
+			mode:  "always",
+			relay: "tunn.sh",
+			wantSubstr: []string{
+				"-o ProxyCommand=",
+				"--ssh-host probe.tunn",
+			},
+			banSubstr: []string{"--tcp-host", "ProxyCommand=none"},
+		},
+		{
+			name:       "off mode",
+			mode:       "off",
+			relay:      "tunn.sh",
+			wantSubstr: []string{"-o ProxyCommand=none"},
+			banSubstr:  []string{"_ssh443"},
+		},
+		{
+			name:       "non-22 relay without :443 URL",
+			mode:       "auto",
+			relay:      "relay.example:2222",
+			wantSubstr: []string{"-o ProxyCommand=none", "-p 2222"},
+			banSubstr:  []string{"_ssh443"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("TUNN_SSH_443", tc.mode)
+
+			dir := evalTempDir(t)
+			bin := filepath.Join(dir, selfupdate.BinaryName())
+			if err := os.WriteFile(bin, []byte("OLD"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			newBody := []byte("#!/bin/sh\nexit 0\n")
+			dlPath := filepath.Join(dir, "new-bin")
+			if err := os.WriteFile(dlPath, newBody, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			respBytes, _ := json.Marshal(struct {
+				Build string `json:"build"`
+				Room  string `json:"room"`
+			}{Build: shaOf(newBody)})
+			respPath := filepath.Join(dir, "sync-resp.json")
+			if err := os.WriteFile(respPath, respBytes, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			argLog := filepath.Join(dir, "ssh-args.log")
+
+			oldExec := execPath
+			execPath = func() (string, error) { return bin, nil }
+			t.Cleanup(func() { execPath = oldExec })
+
+			ssh := []string{testExe(t), syncTestHelperArg + "sync-record", argLog, respPath, dlPath, "--"}
+			if err := Run(context.Background(), Config{
+				Relay:    tc.relay,
+				CacheDir: dir,
+				StateDir: dir,
+				DataDir:  dir,
+				SSH:      ssh,
+			}); err != nil {
+				t.Fatalf("Run(%s) = %v", tc.name, err)
+			}
+			raw, err := os.ReadFile(argLog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+			if len(lines) != 2 {
+				t.Fatalf("expected 2 ssh invocations (sync + download), got %d:\n%s", len(lines), string(raw))
+			}
+			for i, kind := range []string{"sync", "download"} {
+				line := lines[i]
+				if !strings.Contains(line, kind) {
+					t.Errorf("invocation %d = %q, want %s command", i, line, kind)
+				}
+				for _, want := range tc.wantSubstr {
+					if !strings.Contains(line, want) {
+						t.Errorf("%s invocation = %q, missing %q", kind, line, want)
+					}
+				}
+				for _, ban := range tc.banSubstr {
+					if strings.Contains(line, ban) {
+						t.Errorf("%s invocation = %q, unexpectedly contains %q", kind, line, ban)
+					}
+				}
+			}
+		})
 	}
 }

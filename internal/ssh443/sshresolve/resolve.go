@@ -87,7 +87,7 @@ func resolveTargetSSHWith(ctx context.Context, sshCmd []string, target string, r
 }
 
 // FormatSSHIdentityArgs converts identity directives parsed from `ssh -G` into
-// OpenSSH CLI flags (`-i`, `-o IdentitiesOnly=yes`, `-o IdentityAgent=...`).
+// OpenSSH CLI flags (`-i`, `-o IdentitiesOnly=yes|no`, `-o IdentityAgent=...`).
 // OpenSSH's built-in default IdentityFile list (emitted when no IdentityFile
 // directive was configured) is omitted so callers without custom `Host *.tunn`
 // identity settings keep a clean argv.
@@ -111,15 +111,24 @@ func formatSSHIdentityArgsFor(goos string, cfg ssh443.SSHGConfig) []string {
 			args = append(args, "-i", f)
 		}
 	}
+	agent := ""
+	if cfg.IdentityAgentSet {
+		agent = strings.TrimSpace(cfg.IdentityAgent)
+	}
+	if len(args) == 0 && !cfg.IdentitiesOnly && agent == "" {
+		return nil
+	}
 	if cfg.IdentitiesOnly {
 		args = append(args, "-o", "IdentitiesOnly=yes")
+	} else {
+		// Explicitly clear IdentitiesOnly whenever Host *.tunn emits identity
+		// overrides without IdentitiesOnly yes (e.g. an agent-only config), so
+		// a Host <relay> block's `IdentitiesOnly yes` cannot leak in.
+		args = append(args, "-o", "IdentitiesOnly=no")
 	}
-	if cfg.IdentityAgentSet {
-		agent := strings.TrimSpace(cfg.IdentityAgent)
-		if agent != "" {
-			args = append(args, "-o", "IdentityAgent="+quoteSSHOptionValue(agent))
-		}
-	} else if len(args) > 0 && goos != "windows" {
+	if agent != "" {
+		args = append(args, "-o", "IdentityAgent="+quoteSSHOptionValue(agent))
+	} else if goos != "windows" {
 		// Host *.tunn pinned IdentityFile/IdentitiesOnly without setting an
 		// explicit IdentityAgent (so it uses default SSH_AUTH_SOCK). Pass
 		// IdentityAgent=SSH_AUTH_SOCK explicitly on Unix so connecting to

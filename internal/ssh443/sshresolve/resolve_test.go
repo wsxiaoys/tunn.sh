@@ -212,6 +212,49 @@ func TestFormatSSHIdentityArgsForOS(t *testing.T) {
 				"-o", "IdentitiesOnly=yes",
 			},
 		},
+		{
+			name: "agent-only Host *.tunn emits IdentitiesOnly=no",
+			goos: "darwin",
+			cfg: ssh443.SSHGConfig{
+				IdentityFiles: []string{
+					"~/.ssh/id_rsa",
+					"~/.ssh/id_ecdsa",
+					"~/.ssh/id_ed25519",
+				},
+				IdentitiesOnly:   false,
+				IdentityAgentSet: true,
+				IdentityAgent:    "/tmp/silent.sock",
+			},
+			want: []string{
+				"-o", "IdentitiesOnly=no",
+				"-o", "IdentityAgent=/tmp/silent.sock",
+			},
+		},
+		{
+			name: "unix explicit IdentityFile without IdentitiesOnly emits IdentitiesOnly=no and SSH_AUTH_SOCK",
+			goos: "linux",
+			cfg: ssh443.SSHGConfig{
+				IdentityFiles:  []string{"~/.ssh/silent_ed25519"},
+				IdentitiesOnly: false,
+			},
+			want: []string{
+				"-i", "~/.ssh/silent_ed25519",
+				"-o", "IdentitiesOnly=no",
+				"-o", "IdentityAgent=SSH_AUTH_SOCK",
+			},
+		},
+		{
+			name: "windows explicit IdentityFile without IdentitiesOnly emits IdentitiesOnly=no only",
+			goos: "windows",
+			cfg: ssh443.SSHGConfig{
+				IdentityFiles:  []string{"~/.ssh/silent_ed25519"},
+				IdentitiesOnly: false,
+			},
+			want: []string{
+				"-i", "~/.ssh/silent_ed25519",
+				"-o", "IdentitiesOnly=no",
+			},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -269,6 +312,75 @@ func TestResolveTargetSSH(t *testing.T) {
 			if !reflect.DeepEqual(got, base) {
 				t.Errorf("ResolveTargetSSH(%v) = %v, want unchanged", base, got)
 			}
+		}
+	})
+}
+
+func TestResolveTargetSSHDoesNotLeakRelayIdentitiesOnly(t *testing.T) {
+	if _, err := exec.LookPath("ssh"); err != nil {
+		t.Skip("ssh binary not on PATH")
+	}
+
+	t.Run("agent-only Host *.tunn overrides Host tunn.sh IdentitiesOnly yes", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "ssh_config")
+		content := "Host tunn.sh\n" +
+			"  IdentityAgent /tmp/touchid.sock\n" +
+			"  IdentityFile /tmp/touchid.pub\n" +
+			"  IdentitiesOnly yes\n\n" +
+			"Host *.tunn\n" +
+			"  IdentityAgent /tmp/silent.sock\n"
+		if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		resolved := ResolveTargetSSH(context.Background(), []string{"ssh", "-F", cfgPath}, "")
+		out, err := RunSSHG(context.Background(), resolved, "tunn.sh")
+		if err != nil {
+			t.Fatalf("RunSSHG(%v, tunn.sh): %v", resolved, err)
+		}
+		got := ssh443.ParseSSHGOutput(string(out))
+		if got.IdentitiesOnly {
+			t.Fatalf("resolved tunn.sh IdentitiesOnly = true (leaked from Host tunn.sh); resolved=%v", resolved)
+		}
+		if !got.IdentityAgentSet || got.IdentityAgent != "/tmp/silent.sock" {
+			t.Fatalf("resolved tunn.sh IdentityAgent = (%q, %v), want (/tmp/silent.sock, true); resolved=%v",
+				got.IdentityAgent, got.IdentityAgentSet, resolved)
+		}
+	})
+
+	t.Run("IdentityFile without IdentitiesOnly overrides Host tunn.sh IdentitiesOnly yes", func(t *testing.T) {
+		dir := t.TempDir()
+		silentKey := filepath.Join(dir, "silent_ed25519")
+		if err := os.WriteFile(silentKey, []byte("placeholder"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := filepath.Join(dir, "ssh_config")
+		content := "Host tunn.sh\n" +
+			"  IdentityAgent /tmp/touchid.sock\n" +
+			"  IdentityFile /tmp/touchid.pub\n" +
+			"  IdentitiesOnly yes\n\n" +
+			"Host *.tunn\n" +
+			"  IdentityFile " + silentKey + "\n"
+		if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		resolved := ResolveTargetSSH(context.Background(), []string{"ssh", "-F", cfgPath}, "gpu.tunn")
+		out, err := RunSSHG(context.Background(), resolved, "tunn.sh")
+		if err != nil {
+			t.Fatalf("RunSSHG(%v, tunn.sh): %v", resolved, err)
+		}
+		got := ssh443.ParseSSHGOutput(string(out))
+		if got.IdentitiesOnly {
+			t.Fatalf("resolved tunn.sh IdentitiesOnly = true (leaked from Host tunn.sh); resolved=%v", resolved)
+		}
+		if len(got.IdentityFiles) == 0 || got.IdentityFiles[0] != silentKey {
+			t.Fatalf("resolved tunn.sh IdentityFiles = %v, want %s first; resolved=%v",
+				got.IdentityFiles, silentKey, resolved)
+		}
+		if got.IdentityAgent == "/tmp/touchid.sock" {
+			t.Fatalf("resolved tunn.sh IdentityAgent leaked Host tunn.sh agent: %q; resolved=%v",
+				got.IdentityAgent, resolved)
 		}
 	})
 }

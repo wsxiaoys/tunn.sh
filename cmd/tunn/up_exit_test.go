@@ -710,8 +710,13 @@ func TestFetchRoomNodesArgsFor(t *testing.T) {
 		return false
 	}
 
+	t.Setenv("TUNN_SSH_443", "auto")
+	t.Setenv("TUNN_SSH_443_URL", "")
+	ctx := context.Background()
+	sshCmd := []string{"ssh", "-i", "/data/host_ed25519"}
+
 	for _, goos := range []string{"darwin", "linux"} {
-		args := fetchRoomNodesArgsFor(goos, "tunn.sh")
+		args := fetchRoomNodesArgsFor(ctx, goos, "tunn.sh", sshCmd)
 		if len(args) < 3 || args[len(args)-3] != "tunn.sh" || args[len(args)-2] != "info" || args[len(args)-1] != "--json" {
 			t.Fatalf("%s args tail = %v, want [..., tunn.sh, info, --json]", goos, args)
 		}
@@ -726,31 +731,37 @@ func TestFetchRoomNodesArgsFor(t *testing.T) {
 				t.Errorf("%s args missing -o %s: %v", goos, opt, args)
 			}
 		}
-		if hasSubstr(args, "-p") {
+		if !hasSubstr(args, "ProxyCommand=") || !hasSubstr(args, "--ssh-host probe.tunn") {
+			t.Errorf("%s args missing Host *.tunn ProxyCommand: %v", goos, args)
+		}
+		if hasPair(args, "-p", "22") {
 			t.Errorf("%s args for default port should omit -p: %v", goos, args)
 		}
 
-		args22 := fetchRoomNodesArgsFor(goos, "tunn.sh:22")
-		if hasSubstr(args22, "-p") {
+		args22 := fetchRoomNodesArgsFor(ctx, goos, "tunn.sh:22", sshCmd)
+		if hasPair(args22, "-p", "22") {
 			t.Errorf("%s args for port 22 should omit -p: %v", goos, args22)
 		}
 
-		argsPort := fetchRoomNodesArgsFor(goos, "relay.example:2222")
+		argsPort := fetchRoomNodesArgsFor(ctx, goos, "relay.example:2222", sshCmd)
 		if !hasPair(argsPort, "-p", "2222") {
 			t.Errorf("%s args for non-22 port missing -p 2222: %v", goos, argsPort)
+		}
+		if !hasPair(argsPort, "-o", "ProxyCommand=none") {
+			t.Errorf("%s args for non-22 port missing -o ProxyCommand=none: %v", goos, argsPort)
 		}
 		if argsPort[len(argsPort)-3] != "relay.example" {
 			t.Errorf("%s args host = %q, want relay.example (%v)", goos, argsPort[len(argsPort)-3], argsPort)
 		}
 	}
 
-	winArgs := fetchRoomNodesArgsFor("windows", "relay.example:2222")
+	winArgs := fetchRoomNodesArgsFor(ctx, "windows", "relay.example:2222", sshCmd)
 	for _, forbidden := range []string{"ControlMaster", "ControlPath", "ControlPersist"} {
 		if hasSubstr(winArgs, forbidden) {
 			t.Errorf("windows args unexpectedly contain %s: %v", forbidden, winArgs)
 		}
 	}
-	for _, opt := range []string{"ConnectTimeout=5", "BatchMode=yes"} {
+	for _, opt := range []string{"ConnectTimeout=5", "BatchMode=yes", "ProxyCommand=none"} {
 		if !hasPair(winArgs, "-o", opt) {
 			t.Errorf("windows args missing -o %s: %v", opt, winArgs)
 		}
@@ -1206,5 +1217,107 @@ func TestRunRoomInfoJSONUsesHostTunnIdentity(t *testing.T) {
 		if !strings.Contains(lines[1], want) {
 			t.Errorf("info --json invocation = %q, missing %q", lines[1], want)
 		}
+	}
+}
+
+func TestRunRoomInfoJSONProxyCommandModes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script fake ssh")
+	}
+	dir := t.TempDir()
+	argLog := filepath.Join(dir, "argv.log")
+	fakeSSH := filepath.Join(dir, "fake-ssh.sh")
+	script := "#!/bin/sh\n" +
+		"printf '%s\n' \"$*\" >> " + argLog + "\n" +
+		"for a in \"$@\"; do\n" +
+		"  if [ \"$a\" = \"-G\" ]; then\n" +
+		"    printf 'identityfile /data/host_ed25519\\nidentitiesonly yes\\nidentityagent none\\n'\n" +
+		"    exit 0\n" +
+		"  fi\n" +
+		"done\n" +
+		"printf '{\"self\":\"workstation\",\"nodes\":[]}\n'\n"
+	if err := os.WriteFile(fakeSSH, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TUNN_SSH", fakeSSH)
+	t.Setenv("TUNN_SSH_443_URL", "")
+
+	cases := []struct {
+		name       string
+		mode       string
+		relay      string
+		wantSubstr []string
+		banSubstr  []string
+	}{
+		{
+			name:  "auto mode sets _ssh443 Happy Eyeballs with probe.tunn",
+			mode:  "auto",
+			relay: "tunn.sh",
+			wantSubstr: []string{
+				"-o ProxyCommand=",
+				"_ssh443",
+				"--tcp-host",
+				"--relay tunn.sh",
+				"--ssh-host probe.tunn",
+				"-i /data/host_ed25519",
+			},
+			banSubstr: []string{"ProxyCommand=none"},
+		},
+		{
+			name:  "always mode sets direct _ssh443 with probe.tunn",
+			mode:  "always",
+			relay: "tunn.sh",
+			wantSubstr: []string{
+				"-o ProxyCommand=",
+				"_ssh443",
+				"--relay tunn.sh",
+				"--ssh-host probe.tunn",
+				"-i /data/host_ed25519",
+			},
+			banSubstr: []string{"--tcp-host", "ProxyCommand=none"},
+		},
+		{
+			name:       "off mode sets ProxyCommand=none",
+			mode:       "off",
+			relay:      "tunn.sh",
+			wantSubstr: []string{"-o ProxyCommand=none"},
+			banSubstr:  []string{"_ssh443"},
+		},
+		{
+			name:       "non-22 relay without :443 URL sets ProxyCommand=none",
+			mode:       "auto",
+			relay:      "relay.example:2222",
+			wantSubstr: []string{"-o ProxyCommand=none", "-p 2222"},
+			banSubstr:  []string{"_ssh443"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_ = os.Remove(argLog)
+			t.Setenv("TUNN_SSH_443", tc.mode)
+			if _, err := runRoomInfoJSONFor(context.Background(), "linux", tc.relay); err != nil {
+				t.Fatalf("runRoomInfoJSONFor(%s): %v", tc.mode, err)
+			}
+			rawLog, err := os.ReadFile(argLog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := strings.Split(strings.TrimSpace(string(rawLog)), "\n")
+			if len(lines) != 2 {
+				t.Fatalf("expected 2 ssh invocations, got %d:\n%s", len(lines), string(rawLog))
+			}
+			infoLine := lines[1]
+			for _, want := range tc.wantSubstr {
+				if !strings.Contains(infoLine, want) {
+					t.Errorf("info invocation = %q, missing %q", infoLine, want)
+				}
+			}
+			for _, ban := range tc.banSubstr {
+				if strings.Contains(infoLine, ban) {
+					t.Errorf("info invocation = %q, unexpectedly contains %q", infoLine, ban)
+				}
+			}
+		})
 	}
 }

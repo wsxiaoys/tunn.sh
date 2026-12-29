@@ -111,7 +111,7 @@ func Run(ctx context.Context, cfg Config) error {
 	platform := runtime.GOOS + "/" + runtime.GOARCH
 
 	// Query the relay over the dial agent's warm ControlMaster.
-	out, err := runSSH(ctx, sshCmd, append(syncBaseArgs(cfg.Relay), host, "sync", platform))
+	out, err := runSSH(ctx, sshCmd, append(syncBaseArgs(ctx, cfg.Relay, sshCmd), host, "sync", platform))
 	if err != nil {
 		return fail(fmt.Errorf("sync: %w", err))
 	}
@@ -239,10 +239,13 @@ func eligible(cache string) bool {
 // syncBaseArgs matches the dial agent's ControlMaster options on Unix so the
 // sync ssh reuses the warm master: -T, a short connect timeout,
 // ControlMaster=auto on the same control path with ControlPersist=300,
-// BatchMode, and -p for a non-22 relay port. On Windows, Win32-OpenSSH does not
+// BatchMode, -p for a non-22 relay port, and an explicit ProxyCommand scoped
+// to `Host *.tunn` (`probe.tunn`) so OpenSSH never inherits `Host <relay>`'s
+// managed `ProxyCommand tunn dial %h %p`. On Windows, Win32-OpenSSH does not
 // support ControlMaster, so those flags are omitted.
-func syncBaseArgs(relay string) []string {
-	return cli.ControlMasterArgs(relay)
+func syncBaseArgs(ctx context.Context, relay string, sshCmd []string) []string {
+	args := cli.ControlMasterArgs(relay)
+	return append(args, cli.TargetProxyCommandArgs(ctx, relay, sshCmd)...)
 }
 
 // runSSH runs the ssh command with args and returns its stdout.
@@ -282,7 +285,7 @@ func downloadBinary(ctx context.Context, sshCmd []string, relay, platform, dir, 
 	} else {
 		host, _ := link.SplitRelayHostPort(relay)
 		cmd := append([]string(nil), sshCmd...)
-		cmd = append(cmd, syncBaseArgs(relay)...)
+		cmd = append(cmd, syncBaseArgs(ctx, relay, sshCmd)...)
 		cmd = append(cmd, host, "download", platform)
 		dlCfg.Command = cmd
 	}

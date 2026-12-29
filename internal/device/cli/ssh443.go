@@ -96,6 +96,24 @@ func ssh443ProxyForHost(_ context.Context, relay, configHost string, sshCmd []st
 	return ssh443.ProxyCommandWithRelayForHost(exe, relay, configHost, url, ids), true
 }
 
+// TargetProxyCommandArgs returns the OpenSSH `-o ProxyCommand=...` option pair
+// for an outbound relay SSH command running on behalf of `Host *.tunn`
+// (`sshresolve.DefaultTargetProbeHost`):
+//
+//   - When SSH-over-HTTPS :443 is active ("auto" or "always" with a :443 URL),
+//     returns `["-o", "ProxyCommand=<tunn _ssh443 ... --ssh-host probe.tunn ...>"]`.
+//   - Otherwise ("off" or no applicable :443 URL), returns `["-o", "ProxyCommand=none"]`.
+//
+// Passing this explicitly prevents OpenSSH from inheriting `Host <relay>`'s
+// managed `ProxyCommand tunn dial %h %p`, which would resolve :443 auth against
+// `Host <relay>` instead of `Host *.tunn`.
+func TargetProxyCommandArgs(ctx context.Context, relay string, sshCmd []string) []string {
+	if pc, ok := ssh443ProxyForHost(ctx, relay, sshresolve.DefaultTargetProbeHost, sshCmd); ok && pc != "" {
+		return []string{"-o", "ProxyCommand=" + pc}
+	}
+	return []string{"-o", "ProxyCommand=none"}
+}
+
 // resolveSSHIdentity resolves the ssh IdentityFile for a relay host/port. It
 // is a var so tests can stub identity lookup without spawning `ssh -G`.
 var resolveSSHIdentity = sshresolve.ResolveIdentity

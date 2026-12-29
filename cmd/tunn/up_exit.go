@@ -114,13 +114,17 @@ func newUpExitClientConfig(
 }
 
 // fetchRoomNodesArgsFor builds the OpenSSH arguments for `ssh <relay> info --json`,
-// reusing the shared cli.ControlMasterArgsFor builder.
-func fetchRoomNodesArgsFor(goos, relay string) []string {
+// reusing the shared cli.ControlMasterArgsFor builder and explicitly setting
+// ProxyCommand for `Host *.tunn` so OpenSSH never inherits `Host <relay>`'s
+// managed `ProxyCommand tunn dial %h %p`.
+func fetchRoomNodesArgsFor(ctx context.Context, goos, relay string, sshCmd []string) []string {
 	if strings.TrimSpace(relay) == "" {
 		relay = upDefaultRelay
 	}
 	host, _ := link.SplitRelayHostPort(relay)
-	return append(cli.ControlMasterArgsFor(goos, relay), host, "info", "--json")
+	args := cli.ControlMasterArgsFor(goos, relay)
+	args = append(args, cli.TargetProxyCommandArgs(ctx, relay, sshCmd)...)
+	return append(args, host, "info", "--json")
 }
 
 // runRoomInfoJSONFor runs `ssh <relay> info --json` for target goos using
@@ -133,7 +137,7 @@ func runRoomInfoJSONFor(ctx context.Context, goos, relay string) ([]byte, error)
 	defer cancel()
 
 	sshCmd := sshresolve.ResolveTargetSSH(fetchCtx, strings.Fields(os.Getenv("TUNN_SSH")), "")
-	args := fetchRoomNodesArgsFor(goos, relay)
+	args := fetchRoomNodesArgsFor(fetchCtx, goos, relay, sshCmd)
 
 	cmd := exec.CommandContext(fetchCtx, sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)
 	cmd.Env = env.SubprocessEnv()
