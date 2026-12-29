@@ -148,6 +148,8 @@ type Server struct {
 	clients           *clientSet
 	callers           *callerSessions // the live ssh -J sessions this edge granted
 	tea               ssh.Handler
+	ptySnapshots      sync.Map     // ssh.Session -> ptySnapshot (charmbracelet/ssh#58 mitigation)
+	ptySnapshotCount  atomic.Int64 // pending entries in ptySnapshots
 	proxyProtocol     bool
 	sshLimiter        *sshConnLimiter
 	roomCreateLimiter *roomCreateLimiter
@@ -449,6 +451,7 @@ func (s *Server) initSSH(cfg Config) error {
 		"tcpip-forward":        s.handleExposeTCPIPForward,
 		"cancel-tcpip-forward": s.handleExposeCancelTCPIPForward,
 	}
+	srv.SessionRequestCallback = s.snapshotSessionPty
 	srv.LocalPortForwardingCallback = nil
 	srv.ReversePortForwardingCallback = nil
 	srv.HandshakeTimeout = defaultSSHHandshakeTimeout
@@ -703,6 +706,59 @@ func (s *Server) HandleConn(conn net.Conn) {
 		entry:       ent,
 		activeLabel: "ws443",
 	})
+}
+
+type ptySnapshot struct {
+	pty   ssh.Pty
+	winch <-chan ssh.Window
+	ok    bool
+}
+
+type ptySnapshotSession struct {
+	ssh.Session
+	snap ptySnapshot
+}
+
+func (s *ptySnapshotSession) Pty() (ssh.Pty, <-chan ssh.Window, bool) {
+	return s.snap.pty, s.snap.winch, s.snap.ok
+}
+
+// snapshotSessionPty captures sess.Pty() synchronously on charm.land/ssh's
+// single-goroutine handleRequests loop before the session/subsystem handler
+// goroutine starts. This mitigates charmbracelet/ssh#58, where a concurrent
+// window-change request mutates sess.pty.Window without synchronization while
+// sess.Pty() copies *sess.pty on the handler goroutine.
+func (s *Server) snapshotSessionPty(sess ssh.Session, requestType string) bool {
+	switch requestType {
+	case "shell", "exec":
+		// Always dispatched to s.handleSession.
+	case "subsystem":
+		// Only registered subsystems that inspect Pty() pop the snapshot;
+		// unknown subsystems are rejected by charm/ssh without running a handler.
+		if sess.Subsystem() != "sftp" {
+			return true
+		}
+	default:
+		return true
+	}
+	pty, winch, isPty := sess.Pty()
+	s.ptySnapshots.Store(sess, ptySnapshot{pty: pty, winch: winch, ok: isPty})
+	s.ptySnapshotCount.Add(1)
+	return true
+}
+
+// wrapSessionPty wraps sess so subsequent sess.Pty() calls (including inside
+// wish/v2/bubbletea) return the race-free snapshot captured in
+// snapshotSessionPty while preserving the live window-change channel.
+func (s *Server) wrapSessionPty(sess ssh.Session) ssh.Session {
+	if s == nil || s.ptySnapshotCount.Load() == 0 {
+		return sess
+	}
+	if v, ok := s.ptySnapshots.LoadAndDelete(sess); ok {
+		s.ptySnapshotCount.Add(-1)
+		return &ptySnapshotSession{Session: sess, snap: v.(ptySnapshot)}
+	}
+	return sess
 }
 
 // lifecycleContext returns the server's lifecycle context, which is canceled

@@ -1,6 +1,7 @@
 package mesh
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -313,24 +314,21 @@ func (m *Mesh) openNode(ctx context.Context, n *Node, kind string, payload []byt
 	if data && !n.acquireDataStream(MaxNodeDataStreams) {
 		return nil, ErrTooManyStreams
 	}
-	st, err := n.sess.OpenStream()
-	if err != nil {
-		if data {
-			n.releaseDataStream()
+	// Bound OpenStream + stream-header + pipelined payload write so
+	// hashicorp/yamux#192 (waitForSendErr ignoring SetWriteDeadline while
+	// sendWindow > 0) cannot stall openNode past nodeOpenTimeout or ctx.
+	payloadCopy := bytes.Clone(payload)
+	st, err := interedge.OpenAndWriteBounded(ctx, n.sess, time.Now().Add(nodeOpenTimeout), func(st *yamux.Stream) error {
+		if err := proto.WriteStreamHeader(st, kind); err != nil {
+			return err
 		}
-		return nil, errNodeGone
-	}
-	deadline := time.Now().Add(nodeOpenTimeout)
-	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
-		deadline = dl
-	}
-	_ = st.SetWriteDeadline(deadline)
-	stopCancel := context.AfterFunc(ctx, func() {
-		_ = st.SetWriteDeadline(time.Now())
+		if len(payloadCopy) > 0 {
+			_, err := st.Write(payloadCopy)
+			return err
+		}
+		return nil
 	})
-	if err := proto.WriteStreamHeader(st, kind); err != nil {
-		stopCancel()
-		abort(st)
+	if err != nil {
 		if data {
 			n.releaseDataStream()
 		}
@@ -339,27 +337,6 @@ func (m *Mesh) openNode(ctx context.Context, n *Node, kind string, payload []byt
 		}
 		return nil, errNodeGone
 	}
-	if len(payload) > 0 {
-		if _, err := st.Write(payload); err != nil {
-			stopCancel()
-			abort(st)
-			if data {
-				n.releaseDataStream()
-			}
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, errNodeGone
-		}
-	}
-	if !stopCancel() {
-		abort(st)
-		if data {
-			n.releaseDataStream()
-		}
-		return nil, ctx.Err()
-	}
-	_ = st.SetWriteDeadline(time.Time{})
 	if !data {
 		return st, nil
 	}
@@ -380,6 +357,7 @@ func isSpliceSessionError(sess *yamux.Session, err error) bool {
 		return true
 	}
 	return errors.Is(err, yamux.ErrSessionShutdown) ||
+		errors.Is(err, yamux.ErrRemoteGoAway) ||
 		errors.Is(err, yamux.ErrConnectionReset) ||
 		errors.Is(err, yamux.ErrStreamsExhausted) ||
 		errors.Is(err, net.ErrClosed)
@@ -424,26 +402,20 @@ func (m *Mesh) splice(ctx context.Context, l nodeLease, t *Target, kind string, 
 			}
 			return nil, "", fmt.Errorf("inter-edge peer mismatch at %s: got %s, want %s", l.EdgeAddr, sess.Edge, l.EdgeID)
 		}
-		st, err := sess.OpenStream()
-		if err != nil {
-			_ = sess.Close()
-			if attempt == 0 {
-				continue
-			}
-			return nil, "", err
-		}
 		deadline := time.Now().Add(interedge.OpenTimeout)
-		if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
-			deadline = dl
-		}
-		_ = st.SetDeadline(deadline)
-		stopCancel := context.AfterFunc(ctx, func() {
-			abort(st)
-		})
 		open := interedge.Open{Room: t.room, Target: t.key, Kind: kind, Caller: t.caller}
-		if err := interedge.WriteOpen(st, open); err != nil {
-			stopCancel()
-			abort(st)
+		payloadCopy := bytes.Clone(payload)
+		st, err := interedge.OpenAndWriteBounded(ctx, sess.Session, deadline, func(st *yamux.Stream) error {
+			if err := interedge.WriteOpen(st, open); err != nil {
+				return err
+			}
+			if len(payloadCopy) > 0 {
+				_, err := st.Write(payloadCopy)
+				return err
+			}
+			return nil
+		})
+		if err != nil {
 			if ctx.Err() != nil {
 				return nil, "", ctx.Err()
 			}
@@ -455,26 +427,17 @@ func (m *Mesh) splice(ctx context.Context, l nodeLease, t *Target, kind string, 
 			}
 			return nil, "", err
 		}
-		if len(payload) > 0 {
-			if _, err := st.Write(payload); err != nil {
-				stopCancel()
-				abort(st)
-				if ctx.Err() != nil {
-					return nil, "", ctx.Err()
-				}
-				if !isSpliceTimeoutError(err) && isSpliceSessionError(sess.Session, err) {
-					_ = sess.Close()
-					if attempt == 0 {
-						continue
-					}
-				}
-				return nil, "", err
-			}
-		}
+		_ = st.SetReadDeadline(deadline)
+		stopCancel := context.AfterFunc(ctx, func() {
+			abort(st)
+		})
 		result, err := interedge.ReadResult(st)
 		if err != nil {
-			stopCancel()
-			abort(st)
+			if stopCancel() {
+				abort(st)
+			} else {
+				_ = st.SetDeadline(time.Now())
+			}
 			if ctx.Err() != nil {
 				return nil, "", ctx.Err()
 			}
@@ -487,7 +450,7 @@ func (m *Mesh) splice(ctx context.Context, l nodeLease, t *Target, kind string, 
 			return nil, "", err
 		}
 		if !stopCancel() {
-			abort(st)
+			_ = st.SetDeadline(time.Now())
 			return nil, "", ctx.Err()
 		}
 		slog.Info("inter-edge splice out", "edge", sess.Edge, "kind", kind, "node", t.host, "result", result)
@@ -663,8 +626,13 @@ func abort(c io.Closer) {
 		s.cancel()
 		c = s.st
 	}
-	_ = c.Close()
-	if d, ok := c.(interface{ SetReadDeadline(time.Time) error }); ok {
+	// Expire deadlines BEFORE Close so a stalled yamux sendClose (which waits
+	// on ConnectionWriteTimeout under hashicorp/yamux#192) cannot delay waking
+	// a goroutine blocked in Read.
+	if d, ok := c.(interface{ SetDeadline(time.Time) error }); ok {
+		_ = d.SetDeadline(time.Now())
+	} else if d, ok := c.(interface{ SetReadDeadline(time.Time) error }); ok {
 		_ = d.SetReadDeadline(time.Now())
 	}
+	_ = c.Close()
 }

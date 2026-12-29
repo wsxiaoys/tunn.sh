@@ -49,6 +49,7 @@ func (s *Server) refusedAtDoor(sess ssh.Session) (res store.LookupResult, ok, re
 }
 
 func (s *Server) handleSession(sess ssh.Session) {
+	sess = s.wrapSessionPty(sess)
 	if sess.PublicKey() == nil {
 		s.handleKeylessSession(sess)
 		return

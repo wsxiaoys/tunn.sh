@@ -1,11 +1,15 @@
 package interedge
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"sync/atomic"
 	"time"
+
+	"github.com/hashicorp/yamux"
 )
 
 // A splice is one yamux stream on an inter-edge session. The
@@ -46,6 +50,108 @@ const OpenTimeout = 10 * time.Second
 // maxLine bounds an Open or Result line. Member keys are authorized_keys
 // lines, so an RSA caller and target take most of it.
 const maxLine = 8192
+
+// OpenAndWriteBounded opens a yamux stream on sess and runs writeFn(st) while
+// enforcing both ctx cancellation and deadline even when hashicorp/yamux#192
+// causes Session.OpenStream (sendWindowUpdate) or Stream.Write to block inside
+// Session.waitForSendErr (which ignores SetWriteDeadline while sendWindow > 0
+// and stalls up to ConnectionWriteTimeout).
+//
+// On error, OpenAndWriteBounded cleans up any opened stream (asynchronously if
+// the yamux call is still blocked in waitForSendErr, so the caller never stalls
+// another ConnectionWriteTimeout in Stream.Close). On success, st's write
+// deadline is cleared before returning.
+func OpenAndWriteBounded(ctx context.Context, sess *yamux.Session, deadline time.Time, writeFn func(st *yamux.Stream) error) (*yamux.Stream, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	if !deadline.IsZero() {
+		delay := time.Until(deadline)
+		if delay <= 0 {
+			return nil, yamux.ErrTimeout
+		}
+		timer = time.NewTimer(delay)
+		defer timer.Stop()
+		timerC = timer.C
+	}
+
+	type result struct {
+		st  *yamux.Stream
+		err error
+	}
+	var (
+		curStream atomic.Pointer[yamux.Stream]
+		aborted   atomic.Bool
+	)
+	done := make(chan result, 1)
+	go func() {
+		st, err := sess.OpenStream()
+		if err != nil {
+			done <- result{err: err}
+			return
+		}
+		_ = st.SetWriteDeadline(deadline)
+		curStream.Store(st)
+		if aborted.Load() {
+			done <- result{st: st, err: yamux.ErrTimeout}
+			return
+		}
+		if writeFn != nil {
+			if err := writeFn(st); err != nil {
+				done <- result{st: st, err: err}
+				return
+			}
+		}
+		done <- result{st: st}
+	}()
+
+	abortAsync := func() {
+		aborted.Store(true)
+		if st := curStream.Load(); st != nil {
+			_ = st.SetDeadline(time.Now())
+		}
+		go func() {
+			res := <-done
+			if res.st != nil {
+				_ = res.st.SetDeadline(time.Now())
+				_ = res.st.Close()
+			}
+		}()
+	}
+
+	select {
+	case res := <-done:
+		if res.err != nil {
+			if res.st != nil {
+				_ = res.st.SetDeadline(time.Now())
+				if errors.Is(res.err, yamux.ErrConnectionWriteTimeout) {
+					go func() { _ = res.st.Close() }()
+				} else {
+					_ = res.st.Close()
+				}
+			}
+			return nil, res.err
+		}
+		if err := ctx.Err(); err != nil {
+			_ = res.st.SetDeadline(time.Now())
+			_ = res.st.Close()
+			return nil, err
+		}
+		_ = res.st.SetWriteDeadline(time.Time{})
+		return res.st, nil
+	case <-ctx.Done():
+		abortAsync()
+		return nil, ctx.Err()
+	case <-timerC:
+		abortAsync()
+		return nil, yamux.ErrTimeout
+	}
+}
 
 // WriteOpen writes o as one line.
 func WriteOpen(w io.Writer, o Open) error {

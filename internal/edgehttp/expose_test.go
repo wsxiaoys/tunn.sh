@@ -617,3 +617,92 @@ func TestInterEdgeExposeWebSocketBackendClosesFirstNoLeak(t *testing.T) {
 	}
 	assertNoLeak("ctx-cancel-while-hijacked")
 }
+
+type stallEdgeWriteConn struct {
+	net.Conn
+	mu      sync.Mutex
+	block   bool
+	release chan struct{}
+}
+
+func (c *stallEdgeWriteConn) startStalling() {
+	c.mu.Lock()
+	c.block = true
+	c.mu.Unlock()
+}
+
+func (c *stallEdgeWriteConn) Write(b []byte) (int, error) {
+	c.mu.Lock()
+	block := c.block
+	c.mu.Unlock()
+	if block {
+		<-c.release
+		return 0, io.ErrClosedPipe
+	}
+	return c.Conn.Write(b)
+}
+
+// TestAbortInterEdgeStreamWakesReadWhenWriteStalled verifies that
+// abortInterEdgeStream expires deadlines before calling Close so a stalled
+// yamux sendClose (hashicorp/yamux#192) cannot delay waking a blocked Read.
+func TestAbortInterEdgeStreamWakesReadWhenWriteStalled(t *testing.T) {
+	t.Parallel()
+	c1, c2 := net.Pipe()
+	release := make(chan struct{})
+	var relOnce sync.Once
+	unblock := func() { relOnce.Do(func() { close(release) }) }
+
+	stalled := &stallEdgeWriteConn{Conn: c1, release: release}
+	cfg := yamux.DefaultConfig()
+	cfg.LogOutput = io.Discard
+	cfg.EnableKeepAlive = false
+	cliSess, err := yamux.Client(stalled, cfg)
+	if err != nil {
+		t.Fatalf("yamux.Client: %v", err)
+	}
+	srvSess, err := yamux.Server(c2, cfg)
+	if err != nil {
+		t.Fatalf("yamux.Server: %v", err)
+	}
+	defer func() {
+		unblock()
+		_ = srvSess.Close()
+		_ = cliSess.Close()
+	}()
+
+	accepted := make(chan *yamux.Stream, 1)
+	go func() {
+		st, err := srvSess.AcceptStream()
+		if err == nil {
+			accepted <- st
+		}
+	}()
+	st, err := cliSess.OpenStream()
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	far := <-accepted
+	defer far.Close()
+
+	stalled.startStalling()
+
+	readDone := make(chan error, 1)
+	readStarted := make(chan struct{})
+	go func() {
+		close(readStarted)
+		_, rerr := st.Read(make([]byte, 16))
+		readDone <- rerr
+	}()
+	<-readStarted
+
+	go abortInterEdgeStream(st)
+
+	select {
+	case rerr := <-readDone:
+		if !errors.Is(rerr, yamux.ErrTimeout) {
+			t.Fatalf("Read after abortInterEdgeStream = %v, want yamux.ErrTimeout", rerr)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("abortInterEdgeStream did not wake blocked Read while transport write was stalled")
+	}
+}
