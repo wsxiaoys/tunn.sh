@@ -206,8 +206,14 @@ func TestPreAuthGraceTTLExpiry(t *testing.T) {
 func TestBidirectionalFullBacklogReplayNoDeadlock(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
+		// Keep maxBackup >= maxInbuf (matching ClientDefaults/ServerDefaults):
+		// under v3 inflight gating (sentOffset - peerAckedOffset <= MaxBackup),
+		// reaching mutual MaxInbuf backpressure while both consumers are paused
+		// requires each side to fill the peer's MaxInbuf within a single
+		// unacknowledged window; otherwise whichever readLoop parks first
+		// blocks the reverse frameAck needed to fill the other side's MaxInbuf.
 		const (
-			maxBackup     = 8 << 10   // 8 KiB
+			maxBackup     = 16 << 10  // 16 KiB
 			disconnectBuf = 64 << 10  // 64 KiB
 			maxInbuf      = 16 << 10  // 16 KiB (< disconnectBuf so replay hits peer backpressure)
 			total         = 192 << 10 // 192 KiB (3x disconnectBuf) per direction
