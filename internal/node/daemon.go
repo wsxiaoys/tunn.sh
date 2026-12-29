@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf16"
 
@@ -50,8 +51,16 @@ var (
 	// startDetached runs a shell line detached from the current session and
 	// returns without waiting for it. On Unix, Setsid keeps the child alive
 	// when the node serving `connect` dies; on Windows, CREATE_NEW_PROCESS_GROUP
-	// | DETACHED_PROCESS detaches it.
+	// | CREATE_NO_WINDOW keeps helper shell commands headless.
 	startDetached = defaultStartDetached
+
+	// startDetachedDirect spawns the daemon binary directly on Windows without
+	// a PowerShell or cmd.exe wrapper. Seamable for unit tests.
+	startDetachedDirect = defaultStartDetachedDirect
+
+	// isDaemonRunning reports whether a daemon currently holds the flock on
+	// $state/daemon.pid. Seamable for tests.
+	isDaemonRunning = daemonRunning
 
 	// pidAlive reports whether pid names a live process. A seam so tests can
 	// drive the pid-replacement path deterministically.
@@ -63,8 +72,10 @@ var (
 	daemonLockRetry = time.Second
 	daemonLockTries = 3
 
-	// killPID stops a daemon pid (Disconnect's detached path). A seam so a test
-	// never signals a real process.
+	// killPID stops a daemon pid (Disconnect's detached path and Windows
+	// detached replacement fallback). On Windows, expectedBin is verified
+	// against QueryFullProcessImageName before TerminateProcess. A seam so a
+	// test never signals a real process.
 	killPID = defaultKillPID
 
 	// disconnectWait bounds how long Disconnect waits for a SIGTERM'd daemon to
@@ -72,6 +83,19 @@ var (
 	// have to sit through the real ~2s.
 	disconnectWait = 2 * time.Second
 	disconnectPoll = 50 * time.Millisecond
+
+	// detachedStartupWait / detachedStartupPoll bound how long Windows
+	// installDetached polls for daemon.pid lock acquisition after spawning
+	// tunn.exe directly. Seams so tests stay fast.
+	detachedStartupWait = 5 * time.Second
+	detachedStartupPoll = 50 * time.Millisecond
+
+	// schtasksStartupWait / schtasksStartupPoll bound how long Windows
+	// Task Scheduler installs and self-upgrades poll for daemon.pid lock
+	// acquisition after `schtasks /Run` returns 0 asynchronously. Seams so
+	// tests stay fast.
+	schtasksStartupWait = 4 * time.Second
+	schtasksStartupPoll = 100 * time.Millisecond
 
 	// isElevated reports whether the current process has an elevated token
 	// (Administrator on Windows). Seamable for tests.
@@ -91,10 +115,28 @@ var (
 	signalStopEvent = defaultSignalStopEvent
 )
 
+// detachedProcess tracks a directly spawned detached daemon process during
+// startup liveness verification.
+type detachedProcess interface {
+	PID() int
+	Exited() (bool, error)
+	Release()
+}
+
 func serviceCmd(name string, args ...string) *exec.Cmd {
 	cmd := exec.Command(name, args...)
 	winconsole.HideWindow(cmd)
 	return cmd
+}
+
+func expectedDaemonBinary(cacheDir, bin string) string {
+	if bin != "" {
+		return bin
+	}
+	if cacheDir != "" {
+		return filepath.Join(cacheDir, selfupdate.BinaryNameFor(goos))
+	}
+	return ""
 }
 
 func defaultCurrentUserID() (string, error) {
@@ -130,9 +172,10 @@ func stopEventName(stateDir string) string {
 // to place in a container entrypoint or startup hook so the node also survives
 // a restart.
 type InstallResult struct {
-	Path     string
-	Fallback bool
-	System   bool
+	Path           string
+	Fallback       bool
+	FallbackReason string
+	System         bool
 	// Linger reports that systemd user lingering is confirmed enabled (Linux
 	// systemd --user installs only; false on other platforms and fallback).
 	Linger bool
@@ -178,7 +221,7 @@ func InstallDaemon(cfg Config, bin string) (InstallResult, error) {
 	case "linux":
 		if usersvc.SystemdReachable(runService) {
 			if cfg.ForceRestart && !usersvc.FileExists(usersvc.UnitPath(home, spec.UnitName)) {
-				stopDetachedForUpgrade(cfg.StateDir)
+				stopDetachedForUpgrade(cfg.StateDir, bin)
 			}
 			if path, err := usersvc.InstallSystemd(home, spec, opt); err == nil {
 				st := usersvc.EnsureLinger(runService, log, currentUsername())
@@ -196,7 +239,7 @@ func InstallDaemon(cfg Config, bin string) (InstallResult, error) {
 	case "darwin":
 		if usersvc.LaunchdReachable(runService) {
 			if cfg.ForceRestart && !usersvc.FileExists(usersvc.PlistPath(home, spec.LaunchLabel)) {
-				stopDetachedForUpgrade(cfg.StateDir)
+				stopDetachedForUpgrade(cfg.StateDir, bin)
 			}
 			if path, err := usersvc.InstallLaunchd(home, spec, opt); err == nil {
 				return InstallResult{Path: path}, nil
@@ -207,10 +250,15 @@ func InstallDaemon(cfg Config, bin string) (InstallResult, error) {
 			fmt.Fprintln(log, "tunn.sh: launchd is not reachable here; using a background node")
 		}
 	case "windows":
-		res, handled, err := installWindowsDaemon(cfg, spec, opt, log)
+		res, handled, err := installWindowsDaemon(cfg, bin, spec, opt, log)
 		if handled {
 			return res, err
 		}
+		fbRes, fbErr := installDetached(cfg, bin, log)
+		if fbErr == nil && res.FallbackReason != "" {
+			fbRes.FallbackReason = res.FallbackReason
+		}
+		return fbRes, fbErr
 	default:
 		fmt.Fprintf(log, "tunn.sh: no user service manager on %s; using a background node\n", goos)
 	}
@@ -221,7 +269,7 @@ func InstallDaemon(cfg Config, bin string) (InstallResult, error) {
 // --session) and attempts to register a Windows Task Scheduler task. It returns
 // handled=true on success or on a hard --system error (never silently
 // downgrading --system); handled=false falls through to installDetached.
-func installWindowsDaemon(cfg Config, spec usersvc.Spec, opt usersvc.Options, log io.Writer) (InstallResult, bool, error) {
+func installWindowsDaemon(cfg Config, bin string, spec usersvc.Spec, opt usersvc.Options, log io.Writer) (InstallResult, bool, error) {
 	var systemTask bool
 	switch cfg.Persist {
 	case PersistSystem:
@@ -255,10 +303,15 @@ func installWindowsDaemon(cfg Config, spec usersvc.Spec, opt usersvc.Options, lo
 	}
 
 	winSpec := windowsDaemonSpec(spec, systemTask)
+	taskExisted := usersvc.FileExists(usersvc.TaskXMLPath(cfg.StateDir, windowsTaskName))
+	prevPID := 0
+	if isDaemonRunning(cfg.StateDir) {
+		prevPID = readPID(pidFilePath(cfg.StateDir))
+	}
 	if cfg.ForceRestart {
-		if !usersvc.FileExists(usersvc.TaskXMLPath(cfg.StateDir, windowsTaskName)) {
-			stopDetachedForUpgrade(cfg.StateDir)
-		} else if daemonRunning(cfg.StateDir) {
+		if !taskExisted {
+			stopDetachedForUpgrade(cfg.StateDir, expectedDaemonBinary(cfg.CacheDir, bin))
+		} else if isDaemonRunning(cfg.StateDir) {
 			if pid := readPID(pidFilePath(cfg.StateDir)); pid > 0 && pid != os.Getpid() && signalStopEvent(cfg.StateDir) {
 				deadline := time.Now().Add(disconnectWait)
 				for pidAlive(pid) && time.Now().Before(deadline) {
@@ -266,11 +319,37 @@ func installWindowsDaemon(cfg Config, spec usersvc.Spec, opt usersvc.Options, lo
 				}
 			}
 		}
+	} else if !taskExisted && prevPID > 0 {
+		stopDetachedForUpgrade(cfg.StateDir, expectedDaemonBinary(cfg.CacheDir, bin))
 	}
-	path, err := usersvc.InstallSchtasks(cfg.StateDir, userID, winSpec, opt)
+
+	winOpt := opt
+	winOpt.Ready = func() bool {
+		if !isDaemonRunning(cfg.StateDir) {
+			return false
+		}
+		if prevPID > 0 {
+			if p := readPID(pidFilePath(cfg.StateDir)); p == prevPID && pidAlive(prevPID) {
+				return false
+			}
+		}
+		return true
+	}
+	winOpt.ReadyTimeout = schtasksStartupWait
+	winOpt.ReadyPoll = schtasksStartupPoll
+
+	path, err := usersvc.InstallSchtasks(cfg.StateDir, userID, winSpec, winOpt)
 	if err != nil {
 		if cfg.Persist == PersistSystem {
 			return InstallResult{}, true, fmt.Errorf("installing boot-level scheduled task: %w", err)
+		}
+		if errors.Is(err, usersvc.ErrTaskDidNotStart) {
+			if isElevated() {
+				fmt.Fprintln(log, "tunn.sh: Windows scheduled task did not start (no interactive desktop session); removed task and using a background node (re-run with --system for a boot-level task)")
+			} else {
+				fmt.Fprintln(log, "tunn.sh: Windows scheduled task did not start (no interactive desktop session); removed task and using a background node (re-run from an elevated PowerShell with --system for a boot-level task)")
+			}
+			return InstallResult{FallbackReason: "Windows Task Scheduler could not start a session task here"}, false, nil
 		}
 		fmt.Fprintf(log, "tunn.sh: Task Scheduler install failed (%v); using a background node\n", err)
 		return InstallResult{}, false, nil
@@ -379,8 +458,8 @@ func daemonInstallOptions(log io.Writer, forceRestart bool) usersvc.Options {
 // stopDetachedForUpgrade gracefully stops an unmanaged detached daemon before a
 // first-time OS service install so the newly registered service can acquire
 // $state/daemon.pid cleanly.
-func stopDetachedForUpgrade(stateDir string) {
-	if stateDir == "" || !daemonRunning(stateDir) {
+func stopDetachedForUpgrade(stateDir, expectedBin string) {
+	if stateDir == "" || !isDaemonRunning(stateDir) {
 		return
 	}
 	pid := readPID(pidFilePath(stateDir))
@@ -389,16 +468,16 @@ func stopDetachedForUpgrade(stateDir string) {
 	}
 	if signalStopEvent(stateDir) {
 		deadline := time.Now().Add(disconnectWait)
-		for pidAlive(pid) && time.Now().Before(deadline) {
+		for pidAlive(pid) && isDaemonRunning(stateDir) && time.Now().Before(deadline) {
 			time.Sleep(disconnectPoll)
 		}
-		if !pidAlive(pid) {
+		if !pidAlive(pid) || !isDaemonRunning(stateDir) {
 			return
 		}
 	}
-	if err := killPID(pid); err == nil {
+	if err := killPID(pid, expectedBin); err == nil {
 		deadline := time.Now().Add(disconnectWait)
-		for pidAlive(pid) && time.Now().Before(deadline) {
+		for pidAlive(pid) && isDaemonRunning(stateDir) && time.Now().Before(deadline) {
 			time.Sleep(disconnectPoll)
 		}
 	}
@@ -492,13 +571,16 @@ func installDetached(cfg Config, bin string, log io.Writer) (InstallResult, erro
 	if err := RotateLogIfNeeded(logPath, maxLogBytes); err != nil {
 		fmt.Fprintf(log, "tunn.sh: rotating %s: %v\n", logPath, err)
 	}
-	// No install-time flock here: a running daemon holds the flock on this very
-	// file for its whole life (Run → lockDaemon), so taking it again would
-	// always fail against a live node and `connect` could never replace one.
-	// Single-instance is the daemon's lock, not this launcher's.
+	// Guard reading daemon.pid with the flock liveness check so a stale pid
+	// file whose PID was reused by an unrelated process is never signalled.
 	old := 0
-	if p := readPID(pidPath); p > 0 && p != os.Getpid() && pidAlive(p) {
-		old = p
+	if isDaemonRunning(cfg.StateDir) {
+		if p := readPID(pidPath); p > 0 && p != os.Getpid() && pidAlive(p) {
+			old = p
+		}
+	}
+	if goos == "windows" {
+		return installDetachedWindows(cfg, bin, old, log)
 	}
 	if err := startDetached(detachedScript(cfg, bin, old)); err != nil {
 		return InstallResult{}, err
@@ -509,7 +591,66 @@ func installDetached(cfg Config, bin string, log io.Writer) (InstallResult, erro
 	return InstallResult{Path: pidPath, Fallback: true, Command: persistCommand(cfg, bin)}, nil
 }
 
-// detachedScript is the /bin/sh line the detached launcher runs: stop a
+// installDetachedWindows spawns `tunn.exe _daemon ...` directly via Go's
+// exec.Command (no PowerShell or cmd.exe wrapper), coordinates replacement of
+// an existing running daemon via the stateDir-scoped stop Event and verified
+// killPID, and confirms startup liveness before returning success.
+func installDetachedWindows(cfg Config, bin string, old int, log io.Writer) (InstallResult, error) {
+	pidPath := pidFilePath(cfg.StateDir)
+	logPath := daemonLogPath(cfg.StateDir)
+	oldStopped := true
+	if old > 0 {
+		warnRestart(log)
+		if signalStopEvent(cfg.StateDir) {
+			deadline := time.Now().Add(disconnectWait)
+			for pidAlive(old) && isDaemonRunning(cfg.StateDir) && time.Now().Before(deadline) {
+				time.Sleep(disconnectPoll)
+			}
+		}
+		if pidAlive(old) && isDaemonRunning(cfg.StateDir) {
+			if err := killPID(old, expectedDaemonBinary(cfg.CacheDir, bin)); err != nil && !isNoSuchProcess(err) {
+				return InstallResult{}, fmt.Errorf("stopping previous daemon (pid %d): %w", old, err)
+			}
+			deadline := time.Now().Add(disconnectWait)
+			for pidAlive(old) && isDaemonRunning(cfg.StateDir) && time.Now().Before(deadline) {
+				time.Sleep(disconnectPoll)
+			}
+		}
+		oldStopped = !pidAlive(old) || !isDaemonRunning(cfg.StateDir)
+	}
+
+	argv := daemonArgs(cfg, bin)
+	if !hasArgFlag(argv, "--log") {
+		argv = append(argv, "--log", logPath)
+	}
+	envv := upgradeEnv(os.Environ(), cfg.DirectPort)
+	proc, err := startDetachedDirect(argv[0], argv[1:], envv)
+	if err != nil {
+		return InstallResult{}, fmt.Errorf("starting detached daemon: %w", err)
+	}
+	defer proc.Release()
+
+	deadline := time.Now().Add(detachedStartupWait)
+	for {
+		if exited, exitErr := proc.Exited(); exited {
+			if exitErr != nil {
+				return InstallResult{}, fmt.Errorf("detached daemon exited immediately (%v); check %s", exitErr, logPath)
+			}
+			return InstallResult{}, fmt.Errorf("detached daemon exited immediately (exit 0); check %s", logPath)
+		}
+		if isDaemonRunning(cfg.StateDir) {
+			if oldStopped || readPID(pidPath) != old {
+				return InstallResult{Path: pidPath, Fallback: true, Command: persistCommand(cfg, bin)}, nil
+			}
+		}
+		if !time.Now().Before(deadline) {
+			return InstallResult{}, fmt.Errorf("detached daemon (pid %d) did not become ready within %s; check %s", proc.PID(), detachedStartupWait, logPath)
+		}
+		time.Sleep(detachedStartupPoll)
+	}
+}
+
+// detachedScript is the /bin/sh line the detached launcher runs on Unix: stop a
 // previous instance (after a short delay, so `connect` — which runs inside the
 // session that node serves — prints its ✔ and exits before the node goes away),
 // then start a fresh `tunn _daemon` with its stdio bound to /dev/null and
@@ -517,9 +658,6 @@ func installDetached(cfg Config, bin string, log io.Writer) (InstallResult, erro
 // pid once it holds the lock, so a refused start leaves the running node's pid
 // (and thus the next replace) intact.
 func detachedScript(cfg Config, bin string, oldPID int) string {
-	if goos == "windows" {
-		return detachedScriptWindows(cfg, bin, oldPID)
-	}
 	var b strings.Builder
 	if oldPID > 0 {
 		fmt.Fprintf(&b, "sleep %d\n", restartDelaySeconds)
@@ -538,29 +676,6 @@ func detachedScript(cfg Config, bin string, oldPID int) string {
 	}
 	fmt.Fprintf(&b, "%s </dev/null >>%s 2>&1 &\n", strings.Join(q, " "), shQuote(logPath))
 	return b.String()
-}
-
-func detachedScriptWindows(cfg Config, bin string, oldPID int) string {
-	var b strings.Builder
-	if oldPID > 0 {
-		fmt.Fprintf(&b, "Start-Sleep -Seconds %d; ", restartDelaySeconds)
-		fmt.Fprintf(&b, "Stop-Process -Id %d -Force -ErrorAction SilentlyContinue; ", oldPID)
-	}
-	if cfg.DirectPort > 0 {
-		fmt.Fprintf(&b, "$env:TUNN_DIRECT_PORT = '%d'; ", cfg.DirectPort)
-	} else if os.Getenv("TUNN_DIRECT_PORT") != "" {
-		b.WriteString("Remove-Item Env:TUNN_DIRECT_PORT -ErrorAction SilentlyContinue; ")
-	}
-	words := append(daemonArgs(cfg, bin), "--log", daemonLogPath(cfg.StateDir))
-	fmt.Fprintf(&b, "& %s", psQuote(words[0]))
-	for _, w := range words[1:] {
-		fmt.Fprintf(&b, " %s", psQuote(w))
-	}
-	return b.String()
-}
-
-func psQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
 // IsSystemTask reports whether an existing Windows Task Scheduler XML for the
@@ -608,12 +723,95 @@ func WatchStopEvent(ctx context.Context, stateDir string) (context.Context, func
 // dir, so it is not deleted with the cache; the name says whose lock it is.
 func pidFilePath(state string) string { return filepath.Join(state, "daemon.pid") }
 
+var (
+	heldLocksMu sync.Mutex
+	heldLocks   = map[string]*daemonLock{}
+)
+
 // daemonLock is a held single-instance lock: the open pid file carrying the
 // exclusive flock. Keep it for the process lifetime.
-type daemonLock struct{ g *flock.Guard }
+type daemonLock struct {
+	state string
+	g     *flock.Guard
+}
 
 func (l *daemonLock) release() {
-	_ = l.g.Release()
+	heldLocksMu.Lock()
+	g := l.g
+	l.g = nil
+	if l.state != "" && heldLocks[l.state] == l {
+		delete(heldLocks, l.state)
+	}
+	heldLocksMu.Unlock()
+	if g != nil {
+		_ = g.Release()
+	}
+}
+
+// releaseHeldDaemonLock releases the current process's daemon.pid flock for
+// stateDir (if held) so a replacement process started during Windows
+// self-upgrade can acquire it immediately without waiting for this process to
+// exit. Returns the detached daemonLock handle for reacquireHeldDaemonLock.
+func releaseHeldDaemonLock(stateDir string) *daemonLock {
+	if stateDir == "" {
+		return nil
+	}
+	key := filepath.Clean(stateDir)
+	heldLocksMu.Lock()
+	l := heldLocks[key]
+	var g *flock.Guard
+	if l != nil {
+		g = l.g
+		l.g = nil
+		delete(heldLocks, key)
+	}
+	heldLocksMu.Unlock()
+	if g != nil {
+		_ = g.Release()
+	}
+	return l
+}
+
+// reacquireHeldDaemonLock best-effort re-acquires the daemon.pid flock on a
+// previously released daemonLock if self-upgrade fallback fails to spawn.
+func reacquireHeldDaemonLock(l *daemonLock) {
+	if l == nil || l.state == "" {
+		return
+	}
+	newLock, err := lockDaemon(l.state)
+	if err != nil {
+		return
+	}
+	heldLocksMu.Lock()
+	l.g = newLock.g
+	newLock.g = nil
+	heldLocks[l.state] = l
+	heldLocksMu.Unlock()
+}
+
+// waitForDaemonStart polls isDaemonRunning(stateDir) until it becomes true or
+// timeout elapses. When ignoreSelfPID is true, a lock whose pid file still
+// names os.Getpid() is ignored so a self-upgrading daemon does not mistake
+// itself for its replacement.
+func waitForDaemonStart(stateDir string, timeout, poll time.Duration, ignoreSelfPID bool) bool {
+	if timeout <= 0 {
+		timeout = schtasksStartupWait
+	}
+	if poll <= 0 {
+		poll = schtasksStartupPoll
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		if isDaemonRunning(stateDir) {
+			if !ignoreSelfPID || readPID(pidFilePath(stateDir)) != os.Getpid() {
+				return true
+			}
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(poll)
+	}
 }
 
 // lockDaemon takes the daemon's single-instance lock and records our pid in it.
@@ -657,7 +855,12 @@ func lockDaemon(state string) (*daemonLock, error) {
 				_ = g.Release()
 				return nil, werr
 			}
-			return &daemonLock{g: g}, nil
+			key := filepath.Clean(state)
+			l := &daemonLock{state: key, g: g}
+			heldLocksMu.Lock()
+			heldLocks[key] = l
+			heldLocksMu.Unlock()
+			return l, nil
 		}
 		if !errors.Is(err, flock.ErrWouldBlock) {
 			return nil, fmt.Errorf("lock %s: %w", path, err)
@@ -849,7 +1052,7 @@ func Disconnect(cfg Config) ([]string, error) {
 		// On Windows, signal the named graceful-stop Event before `schtasks /End`
 		// so a Task Scheduler-managed daemon can flush lease removal cleanly
 		// rather than being hard-terminated immediately. No-op on Unix.
-		if daemonRunning(cfg.StateDir) {
+		if isDaemonRunning(cfg.StateDir) {
 			if pid := readPID(pidFilePath(cfg.StateDir)); pid > 0 && signalStopEvent(cfg.StateDir) {
 				deadline := time.Now().Add(disconnectWait)
 				for pidAlive(pid) && time.Now().Before(deadline) {
@@ -868,11 +1071,11 @@ func Disconnect(cfg Config) ([]string, error) {
 	}
 
 	// Detached / still-running daemon: it holds no unit (or survived supervisor
-	// teardown), so stop it directly. daemonRunning guards against signalling a
+	// teardown), so stop it directly. isDaemonRunning guards against signalling a
 	// stale pid that has since been reused by an unrelated process.
-	if daemonRunning(cfg.StateDir) {
+	if isDaemonRunning(cfg.StateDir) {
 		if pid := readPID(pidFilePath(cfg.StateDir)); pid > 0 {
-			if err := killPID(pid); err != nil && !isNoSuchProcess(err) {
+			if err := killPID(pid, expectedDaemonBinary(cfg.CacheDir, "")); err != nil && !isNoSuchProcess(err) {
 				return actions, err
 			}
 			actions = append(actions, fmt.Sprintf("stopped the node daemon (pid %d)", pid))

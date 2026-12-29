@@ -3,11 +3,13 @@ package usersvc
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf16"
 )
 
@@ -1319,6 +1321,79 @@ func TestForceRestartUnchangedUnits(t *testing.T) {
 		}
 		if strings.Contains(log.String(), "unit unchanged") {
 			t.Errorf("unexpected unchanged log: %q", log.String())
+		}
+	})
+}
+
+func TestInstallSchtasksReadyPolling(t *testing.T) {
+	prevWait := schtasksStopWait
+	schtasksStopWait = 0
+	t.Cleanup(func() { schtasksStopWait = prevWait })
+
+	t.Run("ready after retries keeps task", func(t *testing.T) {
+		stateDir := t.TempDir()
+		run := &fakeRun{}
+		polls := 0
+		path, err := InstallSchtasks(stateDir, "S-1-5-21-1", nodeSpec(), Options{
+			Run:          run.run,
+			ReadyTimeout: 200 * time.Millisecond,
+			ReadyPoll:    5 * time.Millisecond,
+			Ready: func() bool {
+				polls++
+				return polls >= 3
+			},
+		})
+		if err != nil {
+			t.Fatalf("InstallSchtasks: %v", err)
+		}
+		if polls != 3 {
+			t.Errorf("polls = %d, want 3", polls)
+		}
+		if !FileExists(path) {
+			t.Errorf("task XML %s removed unexpectedly", path)
+		}
+	})
+
+	t.Run("ready timeout removes non-starting task and returns ErrTaskDidNotStart", func(t *testing.T) {
+		stateDir := t.TempDir()
+		run := &fakeRun{}
+		xmlPath := TaskXMLPath(stateDir, "tunn")
+		path, err := InstallSchtasks(stateDir, "S-1-5-21-1", nodeSpec(), Options{
+			Run:          run.run,
+			ReadyTimeout: 30 * time.Millisecond,
+			ReadyPoll:    5 * time.Millisecond,
+			Ready:        func() bool { return false },
+		})
+		if !errors.Is(err, ErrTaskDidNotStart) {
+			t.Fatalf("err = %v, want ErrTaskDidNotStart", err)
+		}
+		if path != "" {
+			t.Errorf("path = %q, want empty on cleanup", path)
+		}
+		if FileExists(xmlPath) {
+			t.Errorf("non-starting task XML still exists at %s", xmlPath)
+		}
+		joined := strings.Join(run.calls, "\n")
+		if !strings.Contains(joined, "schtasks /Delete /TN tunn /F") {
+			t.Errorf("expected task deletion on timeout, calls:\n%s", joined)
+		}
+	})
+
+	t.Run("first install removes task and XML when Run fails", func(t *testing.T) {
+		stateDir := t.TempDir()
+		xmlPath := TaskXMLPath(stateDir, "tunn")
+		run := &fakeRun{fail: map[string]error{
+			"schtasks /Run /TN tunn": os.ErrPermission,
+		}}
+		if _, err := InstallSchtasks(stateDir, "S-1-5-21-1", nodeSpec(), Options{Run: run.run}); err == nil {
+			t.Fatal("expected error when schtasks /Run fails")
+		}
+		if FileExists(xmlPath) {
+			t.Errorf("failed /Run left stale XML at %s", xmlPath)
+		}
+		joined := strings.Join(run.calls, "\n")
+		if !strings.Contains(joined, "schtasks /Delete /TN tunn /F") {
+			t.Errorf("expected task deletion on /Run failure, calls:\n%s", joined)
 		}
 	})
 }

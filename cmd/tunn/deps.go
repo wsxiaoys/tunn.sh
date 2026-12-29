@@ -205,18 +205,19 @@ type cliDeps struct {
 	BindForegroundJob func()
 	LookPath          func(file string) (string, error)
 
-	ChooseShell   func(current string) (string, bool, error)
-	ChooseSetup   func(initial prefs.Prefs, ctx setupContext) (prefs.Prefs, bool, bool, error)
-	InstallDaemon func(cfg node.Config, bin string) (node.InstallResult, error)
-	EnrollNode    func(ctx context.Context, cfg node.Config, opts node.EnrollOptions) (node.EnrollResult, error)
-	FetchRoom     func(ctx context.Context, sshCmd []string, relay string) (string, error)
-	WarmSignal    func(ctx context.Context, relay string) error
-	RunJournalctl func(ctx context.Context, args []string, stdout, stderr io.Writer) error
-	ProbeUp       func(addr string) bool
-	WaitUpReady   func(addr string, timeout time.Duration) error
-	FetchUpStatus func(addr string) ([]byte, bool)
-	OpenBrowser   func(rawURL string) error
-	IsHeadless    func() bool
+	ChooseShell       func(current string) (string, bool, error)
+	ChooseSetup       func(initial prefs.Prefs, ctx setupContext) (prefs.Prefs, bool, bool, error)
+	InstallDaemon     func(cfg node.Config, bin string) (node.InstallResult, error)
+	EnrollNode        func(ctx context.Context, cfg node.Config, opts node.EnrollOptions) (node.EnrollResult, error)
+	FetchRoom         func(ctx context.Context, sshCmd []string, relay string) (string, error)
+	WarmSignal        func(ctx context.Context, relay string) error
+	RunJournalctl     func(ctx context.Context, args []string, stdout, stderr io.Writer) error
+	ProbeUp           func(addr string) bool
+	WaitUpReady       func(addr string, timeout time.Duration) error
+	FetchUpStatus     func(addr string) ([]byte, bool)
+	OpenBrowser       func(rawURL string) error
+	IsHeadless        func() bool
+	InWindowsUserPath func(dir string) bool
 
 	Daemon     daemonDeps
 	ExitSigner exitSignerDeps
@@ -242,6 +243,7 @@ func defaultCLIDeps() cliDeps {
 		FetchUpStatus:     fetchUpStatus,
 		OpenBrowser:       openBrowser,
 		IsHeadless:        isHeadlessEnv,
+		InWindowsUserPath: inWindowsUserPath,
 		Daemon: daemonDeps{
 			RunNode:         node.Run,
 			RunSignal:       cli.RunSignalProxyPersistent,

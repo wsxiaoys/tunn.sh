@@ -3,6 +3,7 @@ package usersvc
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"html"
 	"os"
@@ -12,10 +13,25 @@ import (
 	"unicode/utf16"
 )
 
+// ErrTaskDidNotStart is returned by InstallSchtasks when `schtasks /Run`
+// returned exit 0 asynchronously but opt.Ready never became true within the
+// bounded poll window (e.g. an InteractiveToken task in Session-0 / headless
+// SSH). The non-starting task and its XML file are removed before returning
+// this error.
+var ErrTaskDidNotStart = errors.New("scheduled task did not start")
+
 // schtasksStopWait is how long InstallSchtasks waits after `schtasks /End`
 // succeeds so the previous instance can exit and release its TCP port before
 // the replacement task starts. A var so tests do not sleep.
 var schtasksStopWait = 250 * time.Millisecond
+
+// schtasksStartWait and schtasksStartPoll are the default bounded liveness poll
+// window and interval used by InstallSchtasks when opt.Ready is set and
+// ReadyTimeout / ReadyPoll are zero. Vars so tests can override them.
+var (
+	schtasksStartWait = 4 * time.Second
+	schtasksStartPoll = 100 * time.Millisecond
+)
 
 // TaskXMLPath is the Task Scheduler XML file persisted in stateDir for
 // taskName. Its presence lets `tunn web off` and status checks detect an
@@ -171,7 +187,36 @@ func InstallSchtasks(stateDir, userID string, spec Spec, opt Options) (string, e
 		return path, err
 	}
 	if err := verb(opt.Run, "schtasks", "/Run", "/TN", spec.UnitName); err != nil {
+		if !existed {
+			_, _ = UninstallSchtasks(stateDir, spec.UnitName, opt.Run)
+		}
 		return path, err
+	}
+	if opt.Ready != nil {
+		timeout := opt.ReadyTimeout
+		if timeout <= 0 {
+			timeout = schtasksStartWait
+		}
+		poll := opt.ReadyPoll
+		if poll <= 0 {
+			poll = schtasksStartPoll
+		}
+		deadline := time.Now().Add(timeout)
+		ready := false
+		for {
+			if opt.Ready() {
+				ready = true
+				break
+			}
+			if !time.Now().Before(deadline) {
+				break
+			}
+			time.Sleep(poll)
+		}
+		if !ready {
+			_, _ = UninstallSchtasks(stateDir, spec.UnitName, opt.Run)
+			return "", ErrTaskDidNotStart
+		}
 	}
 	return path, nil
 }

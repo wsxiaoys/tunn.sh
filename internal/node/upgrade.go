@@ -644,7 +644,7 @@ func upgradeEnv(base []string, directPort int) []string {
 	env := make([]string, 0, len(base)+1)
 	for _, kv := range base {
 		k, _, _ := strings.Cut(kv, "=")
-		if k == "TUNN_DIRECT_PORT" {
+		if strings.EqualFold(k, "TUNN_DIRECT_PORT") {
 			continue
 		}
 		env = append(env, kv)

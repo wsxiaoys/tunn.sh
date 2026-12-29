@@ -6,13 +6,9 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-	"syscall"
-
-	"golang.org/x/sys/windows"
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/usersvc"
-	"tunn.sh/internal/winconsole"
 )
 
 // winExecExit is the exit hook used after spawning the replacement process or
@@ -27,22 +23,30 @@ var winExecStart = func(cmd *exec.Cmd) error { return cmd.Start() }
 // defaultExecSelf replaces the running Windows daemon after selfupdate has
 // swapped tunn.exe via .old rename (Windows has no in-place exec(2)):
 //   - If managed by Windows Task Scheduler (tunn-node.task.xml present),
-//     triggers `schtasks /Run /TN tunn-node` and exits cleanly so Task
-//     Scheduler launches the new binary.
-//   - Otherwise (detached / foreground / Task Scheduler unreachable), spawns
-//     the replacement tunn.exe detached (CREATE_NEW_PROCESS_GROUP |
-//     DETACHED_PROCESS) with the same args and environment (ensuring --log
-//     points to daemon.log when stateDir is set) and exits cleanly so the
-//     replacement acquires the daemon.pid lock on its retry cadence.
+//     releases our daemon.pid lock, triggers `schtasks /Run /TN tunn-node`,
+//     and polls isDaemonRunning for a bounded window. If the scheduled task
+//     actually starts (S4U or logged-in desktop), exits cleanly. If it does
+//     not come up (e.g. InteractiveToken task while logged out / Session-0),
+//     falls through to detached spawn so an online upgrade never orphans or
+//     kills the node.
+//   - Otherwise (detached / foreground / Task Scheduler unreachable / non-starting
+//     task), spawns the replacement tunn.exe detached
+//     (CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS) with the same args and
+//     environment (ensuring --log points to daemon.log when stateDir is set)
+//     and exits cleanly so the replacement acquires the daemon.pid lock.
 func defaultExecSelf(argv0 string, argv []string, envv []string) error {
 	stateDir := envLookup(envv, "TUNN_STATE")
 	if stateDir == "" {
 		stateDir = env.StateDir()
 	}
+	var releasedLock *daemonLock
 	if stateDir != "" && usersvc.FileExists(usersvc.TaskXMLPath(stateDir, windowsTaskName)) {
+		releasedLock = releaseHeldDaemonLock(stateDir)
 		if _, err := runService("schtasks", "/Run", "/TN", windowsTaskName); err == nil {
-			winExecExit(0)
-			return nil
+			if waitForDaemonStart(stateDir, schtasksStartupWait, schtasksStartupPoll, true) {
+				winExecExit(0)
+				return nil
+			}
 		}
 	}
 
@@ -53,13 +57,9 @@ func defaultExecSelf(argv0 string, argv []string, envv []string) error {
 	if stateDir != "" && !hasLogFlag(args) {
 		args = append(args, "--log", daemonLogPath(stateDir))
 	}
-	cmd := exec.Command(argv0, args...)
-	cmd.Env = envv
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS,
-	}
-	winconsole.HideWindow(cmd)
+	cmd := detachedDaemonCmd(argv0, args, envv)
 	if err := winExecStart(cmd); err != nil {
+		reacquireHeldDaemonLock(releasedLock)
 		return err
 	}
 	winExecExit(0)
