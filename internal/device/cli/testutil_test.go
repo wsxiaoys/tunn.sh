@@ -143,6 +143,11 @@ func runDialCLIArgHelper(mode string, args []string) int {
 				return 0
 			}
 		}
+		// Signal DialRelay's stderrSeen test seam with a blank line after
+		// logging argv so slow helper startup cannot race startTimeout, while
+		// strings.TrimSpace(errb) stays empty and DialRelay still returns
+		// context.DeadlineExceeded.
+		_, _ = os.Stderr.WriteString("\n")
 		time.Sleep(30 * time.Second)
 		return 0
 	case "sleep":
