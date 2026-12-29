@@ -140,16 +140,22 @@ func TestRunOnceLingeringGrandchildHoldingStderr(t *testing.T) {
 
 		dir := t.TempDir()
 		pidFile := filepath.Join(dir, "escaped.pid")
+		readyFifo := filepath.Join(dir, "escaped.ready")
+		if err := syscall.Mkfifo(readyFifo, 0o600); err != nil {
+			t.Fatalf("mkfifo %s: %v", readyFifo, err)
+		}
 		scriptPath := filepath.Join(dir, "fake-ssh-setsid.sh")
 
 		const wantDiag = "keepalive timeout on blackholed relay"
 		// Place the grandchild in its own session (setsid) so process-group
 		// kill cannot reach it: only cmd.WaitDelay can unblock cmd.Wait().
+		// Synchronize via readyFifo from inside the setsid child so fake-ssh
+		// cannot exit (triggering yamux EOF -> killRelayProcessGroup) before
+		// setsid(2) has moved the grandchild into its new session/pgid.
+		childCmd := `printf '%d\n' "$$" > "$1.tmp" && mv "$1.tmp" "$1" && printf 'ok\n' > "$2" && exec sleep 30`
 		script := "#!/bin/sh\n" +
-			shQuote(setsidPath) + " sleep 30 </dev/null >/dev/null &\n" +
-			"gpid=$!\n" +
-			"printf '%d\\n' \"$gpid\" > " + shQuote(pidFile+".tmp") + "\n" +
-			"mv " + shQuote(pidFile+".tmp") + " " + shQuote(pidFile) + "\n" +
+			"(" + shQuote(setsidPath) + " /bin/sh -c " + shQuote(childCmd) + " _ " + shQuote(pidFile) + " " + shQuote(readyFifo) + " || printf 'fail\\n' > " + shQuote(readyFifo) + ") </dev/null >/dev/null &\n" +
+			"read -r _ < " + shQuote(readyFifo) + "\n" +
 			"printf '%s\\n' " + shQuote(wantDiag) + " >&2\n" +
 			"exit 255\n"
 		if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {

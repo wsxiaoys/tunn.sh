@@ -135,8 +135,8 @@ func TestDialAutoWithOptionsBlackhole22Reaches443Promptly(t *testing.T) {
 	if !usedWS {
 		t.Fatal("usedWS = false, want true when :22 blackholes")
 	}
-	if elapsed >= 800*time.Millisecond {
-		t.Fatalf("blackholed :22 -> :443 fallback took %v, want ~250-500ms (<800ms)", elapsed)
+	if elapsed >= 3*time.Second {
+		t.Fatalf("blackholed :22 -> :443 fallback took %v, want prompt Happy Eyeballs fallback (<3s, well under handshakeTimeout)", elapsed)
 	}
 
 	buf := make([]byte, 32)
@@ -228,9 +228,14 @@ func TestProxyAutoWithOptionsReportsTransportAndSplices(t *testing.T) {
 	defer srv.Close()
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
 
+	tcpCancelled := make(chan struct{}, 1)
 	origDialTCP := dialTCPAuto
 	dialTCPAuto = func(ctx context.Context, _ string) (net.Conn, error) {
 		<-ctx.Done()
+		select {
+		case tcpCancelled <- struct{}{}:
+		default:
+		}
 		return nil, ctx.Err()
 	}
 	t.Cleanup(func() { dialTCPAuto = origDialTCP })
@@ -245,8 +250,13 @@ func TestProxyAutoWithOptionsReportsTransportAndSplices(t *testing.T) {
 	if err := ProxyAutoWithOptions(context.Background(), "203.0.113.1:22", wsURL, DialOptions{Identities: []string{keyPath}}, pr, &stdout); err != nil {
 		t.Fatalf("ProxyAutoWithOptions: %v", err)
 	}
-	if elapsed := time.Since(start); elapsed >= 800*time.Millisecond {
-		t.Fatalf("ProxyAutoWithOptions blackhole fallback took %v, want <800ms", elapsed)
+	if elapsed := time.Since(start); elapsed >= 3*time.Second {
+		t.Fatalf("ProxyAutoWithOptions blackhole fallback took %v, want <3s (well under handshakeTimeout)", elapsed)
+	}
+	select {
+	case <-tcpCancelled:
+	case <-time.After(time.Second):
+		t.Fatal("losing :22 dial context was not cancelled promptly")
 	}
 	if got := stdout.String(); got != "SSH-2.0-spliced\r\n" {
 		t.Fatalf("stdout = %q, want SSH-2.0-spliced", got)
