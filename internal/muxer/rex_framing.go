@@ -272,15 +272,15 @@ func (a *rexAPCStripper) Feed(in []byte) []byte {
 		case 2: // inside APC body
 			if b == 0x1b {
 				a.state = 3
+			} else if len(a.buf) >= rexAPCMaxBytes {
+				// Exceeded metadata limit: pass through and return to normal.
+				out = append(out, 0x1b, '_')
+				out = append(out, a.buf...)
+				out = append(out, b)
+				a.buf = a.buf[:0]
+				a.state = 0
 			} else {
 				a.buf = append(a.buf, b)
-				if len(a.buf) > rexAPCMaxBytes {
-					// Exceeded metadata limit: pass through and return to normal.
-					out = append(out, 0x1b, '_')
-					out = append(out, a.buf...)
-					a.buf = a.buf[:0]
-					a.state = 0
-				}
 			}
 		case 3: // saw ESC inside APC body
 			if b == '\\' {
@@ -298,11 +298,29 @@ func (a *rexAPCStripper) Feed(in []byte) []byte {
 				a.buf = a.buf[:0]
 				a.state = 0
 			} else if b == 0x1b {
-				a.buf = append(a.buf, 0x1b)
-				// stay in state 3
+				if len(a.buf) >= rexAPCMaxBytes {
+					// Exceeded metadata limit: pass through both ESC bytes and return to normal.
+					out = append(out, 0x1b, '_')
+					out = append(out, a.buf...)
+					out = append(out, 0x1b, 0x1b)
+					a.buf = a.buf[:0]
+					a.state = 0
+				} else {
+					a.buf = append(a.buf, 0x1b)
+					// stay in state 3
+				}
 			} else {
-				a.buf = append(a.buf, 0x1b, b)
-				a.state = 2
+				if len(a.buf)+2 > rexAPCMaxBytes {
+					// Exceeded metadata limit: pass through and return to normal.
+					out = append(out, 0x1b, '_')
+					out = append(out, a.buf...)
+					out = append(out, 0x1b, b)
+					a.buf = a.buf[:0]
+					a.state = 0
+				} else {
+					a.buf = append(a.buf, 0x1b, b)
+					a.state = 2
+				}
 			}
 		}
 	}
