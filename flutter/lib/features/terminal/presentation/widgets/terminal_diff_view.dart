@@ -142,6 +142,7 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
   double _maxBaseContentWidth = 0.0;
   List<DiffHighlightedLine>? _highlightedLines;
   int _highlightGeneration = 0;
+  double? _pendingScrollOffset;
 
   String get _displayPath {
     final override = widget.displayPath;
@@ -232,31 +233,50 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
     _rebuildDiffHighlights();
   }
 
+  void _schedulePostFrameScrollSync() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scrollController.hasClients) {
+        return;
+      }
+      final position = _scrollController.position;
+      if (!position.hasContentDimensions) {
+        return;
+      }
+      final pending = _pendingScrollOffset;
+      if (pending != null) {
+        _pendingScrollOffset = null;
+        _scrollController.jumpTo(
+          pending.clamp(0.0, position.maxScrollExtent),
+        );
+      } else if (position.pixels > position.maxScrollExtent) {
+        _scrollController.jumpTo(position.maxScrollExtent);
+      }
+    });
+  }
+
   @override
   void didUpdateWidget(TerminalDiffView oldWidget) {
     super.didUpdateWidget(oldWidget);
     final textChanged = oldWidget.text != widget.text;
-    final identityChanged =
-        oldWidget.name != widget.name || oldWidget.path != widget.path;
+    final targetChanged =
+        oldWidget.path != widget.path || oldWidget.staged != widget.staged;
+    final identityChanged = targetChanged || oldWidget.name != widget.name;
+    if (targetChanged) {
+      _commentsController.reset(
+        initialComments: widget.initialComments,
+        initialTrayOpen: widget.initialCommentsTrayOpen,
+        notify: false,
+      );
+      _pendingScrollOffset = widget.initialScrollOffset;
+    }
     if (textChanged) {
       _recomputeParsedDiff();
       _rebuildDiffHighlights();
-      if (widget.text != null) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!mounted || !_scrollController.hasClients) {
-            return;
-          }
-          final position = _scrollController.position;
-          if (!position.hasContentDimensions) {
-            return;
-          }
-          if (position.pixels > position.maxScrollExtent) {
-            _scrollController.jumpTo(position.maxScrollExtent);
-          }
-        });
-      }
     } else if (identityChanged) {
       _rebuildDiffHighlights();
+    }
+    if ((targetChanged || textChanged) && widget.text != null) {
+      _schedulePostFrameScrollSync();
     }
   }
 

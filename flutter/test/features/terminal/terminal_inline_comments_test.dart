@@ -450,6 +450,337 @@ void main() {
       expect(sentPrompt, contains('3. [Hunk @@ -10,4 +10,5 @@ class App {]: Split config fields'));
       expect(find.byKey(TerminalDiffView.commentsTrayTriggerKey), findsNothing);
     });
+
+    String longDiff(String filePath, {String prefix = 'line', int lines = 80}) {
+      final buf = StringBuffer()
+        ..writeln('diff --git a/$filePath b/$filePath')
+        ..writeln('index 1111111..2222222 100644')
+        ..writeln('--- a/$filePath')
+        ..writeln('+++ b/$filePath')
+        ..writeln('@@ -1,2 +1,${lines + 2} @@');
+      for (var i = 1; i <= lines; i++) {
+        buf.writeln('+  final ${prefix}_$i = $i;');
+      }
+      return buf.toString();
+    }
+
+    ScrollController diffListController(WidgetTester tester) =>
+        tester.widget<ListView>(
+          find.descendant(
+            of: find.descendant(
+              of: find.byType(TerminalDiffView),
+              matching: find.byType(SingleChildScrollView),
+            ),
+            matching: find.byType(ListView),
+          ),
+        ).controller!;
+
+    testWidgets(
+      'path swap clears comments, open draft/tray, badges, and resets scroll across text:null loading',
+      (tester) async {
+        final diffA = longDiff('lib/a.dart', prefix: 'alpha');
+        final diffB = longDiff('lib/b.dart', prefix: 'beta');
+        final diffC = longDiff('lib/c.dart', prefix: 'gamma');
+        final addedA = parseUnifiedDiffLines(
+          diffA,
+        ).firstWhere((l) => l.kind == DiffLineKind.added);
+        final addedB = parseUnifiedDiffLines(
+          diffB,
+        ).where((l) => l.kind == DiffLineKind.added).elementAt(10);
+        final addedC = parseUnifiedDiffLines(
+          diffC,
+        ).firstWhere((l) => l.kind == DiffLineKind.added);
+
+        final changedCounts = <int>[];
+        final props = ValueNotifier<
+          ({
+            String path,
+            String name,
+            bool staged,
+            String? text,
+            double initialScrollOffset,
+            List<TerminalInlineComment> initialComments,
+            bool initialTrayOpen,
+          })
+        >((
+          path: '/repo/lib/a.dart',
+          name: 'a.dart',
+          staged: false,
+          text: diffA,
+          initialScrollOffset: 0,
+          initialComments: const [],
+          initialTrayOpen: false,
+        ));
+        addTearDown(props.dispose);
+
+        await pumpTerminalApp(
+          tester,
+          ValueListenableBuilder(
+            valueListenable: props,
+            builder: (context, p, _) => TerminalDiffView(
+              path: p.path,
+              displayPath: p.name,
+              name: p.name,
+              subtitle: 'Diff · ~/repo/lib',
+              staged: p.staged,
+              text: p.text,
+              palette: _palette,
+              brightness: Brightness.dark,
+              initialScrollOffset: p.initialScrollOffset,
+              initialComments: p.initialComments,
+              initialCommentsTrayOpen: p.initialTrayOpen,
+              onBack: () {},
+              onInsert: (_) {},
+              onCommentsChanged: (comments) => changedCounts.add(comments.length),
+            ),
+          ),
+          scaffold: false,
+          viewportSize: const Size(390, 400),
+        );
+        await pumpTransition(tester);
+
+        // Queue a comment, open the review tray, and scroll down on File A.
+        await _addDiffComment(tester, addedA.rawIndex, 'File A comment');
+        expect(
+          find.byKey(TerminalDiffView.diffLineCommentIndicatorKeyFor(addedA.rawIndex)),
+          findsOneWidget,
+        );
+        await _tapT(tester, find.byKey(TerminalDiffView.commentsTrayTriggerKey));
+        expect(find.byKey(TerminalDiffView.commentsTrayKey), findsOneWidget);
+        diffListController(tester).jumpTo(220);
+        await tester.pump();
+        expect(diffListController(tester).offset, 220);
+        final callbacksBeforeSwap = changedCounts.length;
+
+        // Swap to File B in loading state (text: null) with target scroll offset 120.
+        props.value = (
+          path: '/repo/lib/b.dart',
+          name: 'b.dart',
+          staged: false,
+          text: null,
+          initialScrollOffset: 120,
+          initialComments: const [],
+          initialTrayOpen: false,
+        );
+        await tester.pump();
+        expect(find.byKey(const ValueKey('terminal-diff-loading')), findsOneWidget);
+        expect(find.byKey(TerminalDiffView.commentsTrayKey), findsNothing);
+        expect(find.byKey(TerminalDiffView.commentsTrayTriggerKey), findsNothing);
+        expect(changedCounts.length, callbacksBeforeSwap);
+
+        // Deliver File B diff text after loading and verify pending scroll applies
+        // and no stale badges from File A bleed over.
+        props.value = (
+          path: '/repo/lib/b.dart',
+          name: 'b.dart',
+          staged: false,
+          text: diffB,
+          initialScrollOffset: 120,
+          initialComments: const [],
+          initialTrayOpen: false,
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(
+          find.byWidgetPredicate(
+            (w) =>
+                w.key is ValueKey<String> &&
+                (w.key! as ValueKey<String>).value.startsWith(
+                  'terminal_diff_viewer_line_indicator_',
+                ),
+          ),
+          findsNothing,
+        );
+        expect(
+          find.byKey(TerminalDiffView.diffLineCommentIndicatorKeyFor(addedA.rawIndex)),
+          findsNothing,
+        );
+        expect(find.byKey(TerminalDiffView.commentsTrayTriggerKey), findsNothing);
+        expect(diffListController(tester).offset, 120);
+
+        // Open a draft popover on File B and scroll further down.
+        await _tapT(tester, find.byKey(TerminalDiffView.diffLineKeyFor(addedB.rawIndex)));
+        expect(find.byKey(TerminalDiffView.inlineCommentPopoverKey), findsOneWidget);
+        await tester.enterText(
+          find.byKey(TerminalDiffView.inlineCommentInputKey),
+          'Unsaved draft on B',
+        );
+        diffListController(tester).jumpTo(260);
+        await tester.pump();
+        expect(diffListController(tester).offset, 260);
+
+        // Swap to File C with seeded initialComments, tray open, and scroll offset 40.
+        final seededC = TerminalInlineComment(
+          id: 'comment-9',
+          kind: TerminalInlineCommentKind.line,
+          targetLabel: 'c.dart:L1',
+          anchor: 'c.dart:L1',
+          lineNumber: 1,
+          diffLineIndex: addedC.rawIndex,
+          comment: 'Seeded C comment',
+        );
+        props.value = (
+          path: '/repo/lib/c.dart',
+          name: 'c.dart',
+          staged: false,
+          text: diffC,
+          initialScrollOffset: 40,
+          initialComments: [seededC],
+          initialTrayOpen: true,
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(find.byKey(TerminalDiffView.inlineCommentPopoverKey), findsNothing);
+        expect(find.byKey(TerminalDiffView.commentsTrayKey), findsOneWidget);
+        expect(find.text('Seeded C comment'), findsOneWidget);
+        expect(find.text('File A comment'), findsNothing);
+        expect(
+          find.byKey(TerminalDiffView.diffLineCommentIndicatorKeyFor(addedC.rawIndex)),
+          findsOneWidget,
+        );
+        expect(diffListController(tester).offset, 40);
+        expect(changedCounts.length, callbacksBeforeSwap);
+      },
+    );
+
+    testWidgets(
+      'staged toggle resets comments, open draft, line badges, and scroll to initialScrollOffset',
+      (tester) async {
+        final unstagedDiff = longDiff('lib/app.dart', prefix: 'unstaged');
+        final stagedDiff = longDiff('lib/app.dart', prefix: 'staged');
+        final addedLines = parseUnifiedDiffLines(
+          unstagedDiff,
+        ).where((l) => l.kind == DiffLineKind.added).toList();
+
+        final changedCounts = <int>[];
+        final props = ValueNotifier<({bool staged, String? text, double offset})>((
+          staged: false,
+          text: unstagedDiff,
+          offset: 0,
+        ));
+        addTearDown(props.dispose);
+
+        await pumpTerminalApp(
+          tester,
+          ValueListenableBuilder(
+            valueListenable: props,
+            builder: (context, p, _) => TerminalDiffView(
+              path: '/repo/lib/app.dart',
+              displayPath: 'lib/app.dart',
+              name: 'app.dart',
+              subtitle: 'Diff · ~/repo/lib',
+              staged: p.staged,
+              text: p.text,
+              palette: _palette,
+              brightness: Brightness.dark,
+              initialScrollOffset: p.offset,
+              onBack: () {},
+              onInsert: (_) {},
+              onCommentsChanged: (comments) => changedCounts.add(comments.length),
+            ),
+          ),
+          scaffold: false,
+          viewportSize: const Size(390, 400),
+        );
+        await pumpTransition(tester);
+
+        await _addDiffComment(tester, addedLines[0].rawIndex, 'Unstaged note');
+        expect(
+          find.byKey(
+            TerminalDiffView.diffLineCommentIndicatorKeyFor(addedLines[0].rawIndex),
+          ),
+          findsOneWidget,
+        );
+        await _tapT(
+          tester,
+          find.byKey(TerminalDiffView.diffLineKeyFor(addedLines[1].rawIndex)),
+        );
+        expect(find.byKey(TerminalDiffView.inlineCommentPopoverKey), findsOneWidget);
+        diffListController(tester).jumpTo(200);
+        await tester.pump();
+        expect(diffListController(tester).offset, 200);
+        final callbacksBeforeToggle = changedCounts.length;
+
+        props.value = (staged: true, text: stagedDiff, offset: 0);
+        await tester.pump();
+        await tester.pump();
+
+        expect(find.byKey(TerminalDiffView.inlineCommentPopoverKey), findsNothing);
+        expect(find.byKey(TerminalDiffView.commentsTrayTriggerKey), findsNothing);
+        expect(find.byKey(TerminalDiffView.commentsTrayKey), findsNothing);
+        expect(
+          find.byKey(
+            TerminalDiffView.diffLineCommentIndicatorKeyFor(addedLines[0].rawIndex),
+          ),
+          findsNothing,
+        );
+        expect(diffListController(tester).offset, 0);
+        expect(changedCounts.length, callbacksBeforeToggle);
+      },
+    );
+
+    testWidgets(
+      'same-target text refresh preserves queued comments and reading scroll position',
+      (tester) async {
+        final diffV1 = longDiff('lib/app.dart', prefix: 'v1');
+        final diffV2 = longDiff('lib/app.dart', prefix: 'v2');
+        final shortDiff = longDiff('lib/app.dart', prefix: 'short', lines: 3);
+        final addedLine = parseUnifiedDiffLines(
+          diffV1,
+        ).firstWhere((l) => l.kind == DiffLineKind.added);
+
+        final diffText = ValueNotifier<String>(diffV1);
+        addTearDown(diffText.dispose);
+
+        await pumpTerminalApp(
+          tester,
+          ValueListenableBuilder<String>(
+            valueListenable: diffText,
+            builder: (context, text, _) => TerminalDiffView(
+              path: '/repo/lib/app.dart',
+              displayPath: 'lib/app.dart',
+              name: 'app.dart',
+              subtitle: 'Diff · ~/repo/lib',
+              text: text,
+              palette: _palette,
+              brightness: Brightness.dark,
+              onBack: () {},
+              onInsert: (_) {},
+            ),
+          ),
+          scaffold: false,
+          viewportSize: const Size(390, 400),
+        );
+        await pumpTransition(tester);
+
+        await _addDiffComment(tester, addedLine.rawIndex, 'Keep on refresh');
+        diffListController(tester).jumpTo(180);
+        await tester.pump();
+        expect(diffListController(tester).offset, 180);
+
+        // Same path + same staged value: preserve comments and scroll offset.
+        diffText.value = diffV2;
+        await tester.pump();
+        await tester.pump();
+        expect(find.byKey(TerminalDiffView.commentsTrayTriggerKey), findsOneWidget);
+        expect(find.text('1 comment'), findsOneWidget);
+        expect(diffListController(tester).offset, 180);
+
+        // Shorter refresh still preserves comments while clamping scroll extent.
+        diffText.value = shortDiff;
+        await tester.pump();
+        await tester.pump();
+        expect(find.byKey(TerminalDiffView.commentsTrayTriggerKey), findsOneWidget);
+        expect(
+          find.byKey(TerminalDiffView.diffLineCommentIndicatorKeyFor(addedLine.rawIndex)),
+          findsOneWidget,
+        );
+        expect(
+          diffListController(tester).offset,
+          lessThanOrEqualTo(diffListController(tester).position.maxScrollExtent),
+        );
+      },
+    );
   });
 
   group('TerminalFileViewer inline comments (Code & Markdown)', () {
