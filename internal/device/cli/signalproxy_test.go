@@ -367,7 +367,7 @@ func TestRunSignalProxyNetChangeCleanExit(t *testing.T) {
 	})
 
 	fw.fire(netmon.ReasonWake)
-	if err := waitSignalErr(t, done, 3*time.Second); !errors.Is(err, ErrSignalNetChanged) {
+	if err := waitSignalErr(t, done, signalSubprocessBudget); !errors.Is(err, ErrSignalNetChanged) {
 		t.Fatalf("RunSignalProxy returned %v, want ErrSignalNetChanged", err)
 	}
 	if _, err := os.Stat(sock); !os.IsNotExist(err) {
@@ -581,68 +581,170 @@ func signalStarts(t *testing.T, path string) int {
 	return strings.Count(string(b), "\n")
 }
 
-const signalRetireBudget = 10 * time.Second
+const signalSubprocessBudget = 10 * time.Second
+
+func openFakeResolveUplink(t *testing.T, replyName string, closed *atomic.Bool) io.ReadWriteCloser {
+	t.Helper()
+	local, remote := net.Pipe()
+	t.Cleanup(func() { _ = remote.Close() })
+	go func() {
+		defer func() {
+			_ = remote.Close()
+			if closed != nil {
+				closed.Store(true)
+			}
+		}()
+		serveFakeSignalUpstream(remote, func(r proto.SignalReq, write func(proto.SignalResp)) {
+			payload, _ := json.Marshal(proto.ResolveInfo{Name: replyName, Candidates: []link.Candidate{}})
+			write(proto.SignalResp{ID: r.ID, OK: true, Payload: payload})
+		})
+	}()
+	return local
+}
 
 // TestRunSignalProxyPersistentImmediateRebuild proves RunSignalProxyPersistent
 // rebuilds immediately (without waiting reconnectDelay) on both ErrSignalNetChanged
 // and ErrSignalRetired.
 func TestRunSignalProxyPersistentImmediateRebuild(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		name           string
-		reconnectDelay time.Duration
-		budget         time.Duration
-		trigger        func(fw *fakeNetWatch, cfg SignalProxyConfig)
-	}{
-		{"net_change", 10 * time.Second, 2 * time.Second, func(fw *fakeNetWatch, _ SignalProxyConfig) { fw.fire(netmon.ReasonWake) }},
-		{"retire", 60 * time.Second, signalRetireBudget, func(_ *fakeNetWatch, cfg SignalProxyConfig) {
-			cfg.client().retire(cfg.Relay, time.Now().Add(time.Second))
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			logPath := filepath.Join(t.TempDir(), "starts")
-			fw := newFakeSignalNetWatch()
-			cfg := SignalProxyConfig{
-				Relay: "127.0.0.1:9", SSH: signalStub(t, logPath, "30s"),
-				runtimeDir: shortTempDir(t, "sigrt"), reconnectDelay: tc.reconnectDelay,
-				subscribeNetmon: fw.subscribe, disableSSH443: true,
-			}
-			_, cancel, done := launchSignalProxy(t, true, cfg)
 
-			eventually(t, 3*time.Second, "first upstream start", func() bool { return signalStarts(t, logPath) >= 1 })
-			start := time.Now()
-			tc.trigger(fw, cfg)
-			eventually(t, tc.budget, "second upstream start within immediate-rebuild budget", func() bool {
-				return signalStarts(t, logPath) >= 2
-			})
-			if d := time.Since(start); d > tc.budget {
-				t.Fatalf("second upstream started after %v, want <= %s", d, tc.budget)
-			}
+	t.Run("net_change", func(t *testing.T) {
+		t.Parallel()
+		fw := newFakeSignalNetWatch()
+		var opens atomic.Int32
+		var firstClosed atomic.Bool
+		cfg := SignalProxyConfig{
+			Relay:            "127.0.0.1:9",
+			runtimeDir:       shortTempDir(t, "sigrt"),
+			reconnectDelay:   10 * time.Second,
+			subscribeNetmon:  fw.subscribe,
+			disableSSH443:    true,
+			UplinkReady:      func() bool { return true },
+			AllowSSHFallback: false,
+			OpenUplink: func(context.Context) (io.ReadWriteCloser, error) {
+				n := opens.Add(1)
+				if n == 2 {
+					return nil, errors.New("transient uplink error")
+				}
+				var closed *atomic.Bool
+				if n == 1 {
+					closed = &firstClosed
+				}
+				return openFakeResolveUplink(t, "gpu-run-"+strconv.Itoa(int(n)), closed), nil
+			},
+		}
+		sock, cancel, done := launchSignalProxy(t, true, cfg)
 
-			cancel()
-			if err := waitSignalErr(t, done, 5*time.Second); !errors.Is(err, context.Canceled) {
-				t.Fatalf("RunSignalProxyPersistent returned %v, want context.Canceled", err)
-			}
+		// 1. Active uplink is dropped immediately on net_change.
+		resp1, err := signalRoundTrip(context.Background(), sock, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "gpu"})
+		if err != nil || !resp1.OK || !strings.Contains(string(resp1.Payload), "gpu-run-1") {
+			t.Fatalf("first request = (%+v, %v), want OK gpu-run-1", resp1, err)
+		}
+		fw.fire(netmon.ReasonWake)
+		eventually(t, 2*time.Second, "first uplink closed on net_change", firstClosed.Load)
+
+		// 2. A failed open enters 10s reconnectDelay backoff; net_change resets
+		// backoff immediately so the next request rebuilds well under 10s.
+		if resp2, err := signalRoundTrip(context.Background(), sock, proto.SignalReq{ID: 2, Op: proto.SignalOpResolve, Target: "gpu"}); err == nil && resp2.OK {
+			t.Fatalf("second request unexpectedly succeeded: %+v", resp2)
+		}
+		if got := opens.Load(); got != 2 {
+			t.Fatalf("opens after failed attempt = %d, want 2", got)
+		}
+		// Confirm backoff is active before firing net_change.
+		if respBlocked, err := signalRoundTrip(context.Background(), sock, proto.SignalReq{ID: 3, Op: proto.SignalOpResolve, Target: "gpu"}); err == nil && respBlocked.OK {
+			t.Fatalf("request during backoff unexpectedly succeeded: %+v", respBlocked)
+		}
+		if got := opens.Load(); got != 2 {
+			t.Fatalf("opens during backoff = %d, want 2", got)
+		}
+
+		start := time.Now()
+		fw.fire(netmon.ReasonWake)
+		eventually(t, 2*time.Second, "net_change resets backoff and rebuilds uplink", func() bool {
+			resp, err := signalRoundTrip(context.Background(), sock, proto.SignalReq{ID: 4, Op: proto.SignalOpResolve, Target: "gpu"})
+			return err == nil && resp.OK && strings.Contains(string(resp.Payload), "gpu-run-3")
 		})
-	}
+		if d := time.Since(start); d > 2*time.Second {
+			t.Fatalf("uplink rebuild after net_change took %v, want <= 2s", d)
+		}
+
+		cancel()
+		if err := waitSignalErr(t, done, 5*time.Second); !errors.Is(err, context.Canceled) {
+			t.Fatalf("RunSignalProxyPersistent returned %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("retire", func(t *testing.T) {
+		t.Parallel()
+		logPath := filepath.Join(t.TempDir(), "starts")
+		fw := newFakeSignalNetWatch()
+		cfg := SignalProxyConfig{
+			Relay: "127.0.0.1:9", SSH: signalStub(t, logPath, "30s"),
+			runtimeDir: shortTempDir(t, "sigrt"), reconnectDelay: 60 * time.Second,
+			subscribeNetmon: fw.subscribe, disableSSH443: true,
+		}
+		_, cancel, done := launchSignalProxy(t, true, cfg)
+
+		eventually(t, signalSubprocessBudget, "first upstream start", func() bool { return signalStarts(t, logPath) >= 1 })
+		start := time.Now()
+		cfg.client().retire(cfg.Relay, time.Now().Add(time.Second))
+		eventually(t, signalSubprocessBudget, "second upstream start within immediate-rebuild budget", func() bool {
+			return signalStarts(t, logPath) >= 2
+		})
+		if d := time.Since(start); d > signalSubprocessBudget {
+			t.Fatalf("second upstream started after %v, want <= %s", d, signalSubprocessBudget)
+		}
+
+		cancel()
+		if err := waitSignalErr(t, done, signalSubprocessBudget); !errors.Is(err, context.Canceled) {
+			t.Fatalf("RunSignalProxyPersistent returned %v, want context.Canceled", err)
+		}
+	})
 }
 
 // TestRunSignalProxyPersistentWaitsAfterRealFailure proves reconnectDelay is
 // honored for genuine upstream failures so an unreachable relay cannot spin-loop.
 func TestRunSignalProxyPersistentWaitsAfterRealFailure(t *testing.T) {
 	t.Parallel()
-	logPath := filepath.Join(t.TempDir(), "starts")
-	const delay = 700 * time.Millisecond
+	const delay = 500 * time.Millisecond
+	var opens atomic.Int32
 
 	sock, cancel, done := launchSignalProxy(t, true, SignalProxyConfig{
-		Relay: "127.0.0.1:9", SSH: signalStub(t, logPath, "50ms"),
-		runtimeDir: shortTempDir(t, "sigrt"), reconnectDelay: delay, disableSSH443: true,
+		Relay:            "127.0.0.1:9",
+		runtimeDir:       shortTempDir(t, "sigrt"),
+		reconnectDelay:   delay,
+		disableSSH443:    true,
+		UplinkReady:      func() bool { return true },
+		AllowSSHFallback: false,
+		OpenUplink: func(context.Context) (io.ReadWriteCloser, error) {
+			if opens.Add(1) == 1 {
+				return nil, errors.New("upstream unreachable")
+			}
+			return openFakeResolveUplink(t, "gpu-recovered", nil), nil
+		},
 	})
 
-	eventually(t, 3*time.Second, "first upstream start", func() bool { return signalStarts(t, logPath) >= 1 })
+	if resp, err := signalRoundTrip(context.Background(), sock, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "gpu"}); err == nil && resp.OK {
+		t.Fatalf("first request unexpectedly succeeded: %+v", resp)
+	}
+	if got := opens.Load(); got != 1 {
+		t.Fatalf("opens after first failure = %d, want 1", got)
+	}
 	first := time.Now()
-	eventually(t, 3*time.Second, "second upstream start after reconnectDelay", func() bool { return signalStarts(t, logPath) >= 2 })
+
+	// Immediate retry must be suppressed by reconnectDelay without calling OpenUplink.
+	if resp, err := signalRoundTrip(context.Background(), sock, proto.SignalReq{ID: 2, Op: proto.SignalOpResolve, Target: "gpu"}); err == nil && resp.OK {
+		t.Fatalf("request during reconnectDelay unexpectedly succeeded: %+v", resp)
+	}
+	if got := opens.Load(); got != 1 {
+		t.Fatalf("opens during reconnectDelay = %d, want 1", got)
+	}
+
+	eventually(t, 3*time.Second, "second upstream start after reconnectDelay", func() bool {
+		resp, err := signalRoundTrip(context.Background(), sock, proto.SignalReq{ID: 3, Op: proto.SignalOpResolve, Target: "gpu"})
+		return err == nil && resp.OK && strings.Contains(string(resp.Payload), "gpu-recovered")
+	})
 	if d := time.Since(first); d < delay*3/4 {
 		t.Fatalf("second upstream started %v after the first, want >= ~%v", d, delay)
 	}
@@ -1021,7 +1123,7 @@ func TestRetireStalePoolRetiresSignalProxyAndRespawns(t *testing.T) {
 
 	// 3. Cutoff AFTER proxy-1 creation: retires proxy-1 without spawning.
 	tr.RetireStalePool(time.Now().Add(time.Second))
-	if err := waitSignalErr(t, proxy1Done, signalRetireBudget); !errors.Is(err, ErrSignalRetired) {
+	if err := waitSignalErr(t, proxy1Done, signalSubprocessBudget); !errors.Is(err, ErrSignalRetired) {
 		t.Fatalf("proxy-1 exited with %v, want ErrSignalRetired", err)
 	}
 	if n := getSpawned(); n != 0 {
@@ -1038,7 +1140,7 @@ func TestRetireStalePoolRetiresSignalProxyAndRespawns(t *testing.T) {
 	p2Done := proxy2Done
 	mu.Unlock()
 	tr.RetireStalePool(time.Time{})
-	if err := waitSignalErr(t, p2Done, signalRetireBudget); !errors.Is(err, ErrSignalRetired) {
+	if err := waitSignalErr(t, p2Done, signalSubprocessBudget); !errors.Is(err, ErrSignalRetired) {
 		t.Fatalf("proxy-2 exited with %v, want ErrSignalRetired", err)
 	}
 }
@@ -1278,11 +1380,11 @@ func TestRunSignalProxyUplinkFallbackToSSH(t *testing.T) {
 	if openCalls.Load() < 1 {
 		t.Fatal("OpenUplink was never attempted before SSH fallback")
 	}
-	eventually(t, 2*time.Second, "SSH fallback spawned after OpenUplink failure", func() bool {
+	eventually(t, signalSubprocessBudget, "SSH fallback spawned after OpenUplink failure", func() bool {
 		return signalStarts(t, sshLog) >= 1
 	})
 	cancel()
-	_ = waitSignalErr(t, done, 5*time.Second)
+	_ = waitSignalErr(t, done, signalSubprocessBudget)
 }
 
 // TestRunSignalProxyNoUpstreamDoesNotBindSocket verifies ErrSignalNoUpstream
@@ -1307,10 +1409,20 @@ func TestRunSignalProxyNoUpstreamDoesNotBindSocket(t *testing.T) {
 // exponential backoff, and wakes immediately on Wake.
 func TestRunSignalProxyPersistentKeepsSocketBoundAndWakesOnBackoff(t *testing.T) {
 	t.Parallel()
-	logPath := filepath.Join(t.TempDir(), "starts")
+	var opens atomic.Int32
 	sock, cancel, done := launchSignalProxy(t, true, SignalProxyConfig{
-		Relay: "127.0.0.1:9", SSH: signalStub(t, logPath, "30ms"),
-		runtimeDir: shortTempDir(t, "sigkeep"), disableSSH443: true, Wake: make(chan struct{}, 1),
+		Relay:            "127.0.0.1:9",
+		runtimeDir:       shortTempDir(t, "sigkeep"),
+		disableSSH443:    true,
+		Wake:             make(chan struct{}, 1),
+		UplinkReady:      func() bool { return true },
+		AllowSSHFallback: false,
+		OpenUplink: func(context.Context) (io.ReadWriteCloser, error) {
+			if opens.Add(1) < 3 {
+				return nil, errors.New("transient uplink error")
+			}
+			return openFakeResolveUplink(t, "gpu-3", nil), nil
+		},
 	})
 	origID, err := statSocketIdentity(sock)
 	if err != nil {
@@ -1319,7 +1431,8 @@ func TestRunSignalProxyPersistentKeepsSocketBoundAndWakesOnBackoff(t *testing.T)
 
 	start := time.Now()
 	eventually(t, 4*time.Second, "3 upstream starts under short exponential backoff", func() bool {
-		return signalStarts(t, logPath) >= 3
+		resp, err := signalRoundTrip(context.Background(), sock, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "gpu"})
+		return err == nil && resp.OK && strings.Contains(string(resp.Payload), "gpu-3") && opens.Load() >= 3
 	})
 	if d := time.Since(start); d > 4*time.Second {
 		t.Fatalf("3 starts took %v, want short exponential backoff", d)
@@ -1331,17 +1444,42 @@ func TestRunSignalProxyPersistentKeepsSocketBoundAndWakesOnBackoff(t *testing.T)
 	cancel()
 	<-done
 
-	logPath2 := filepath.Join(t.TempDir(), "starts2")
+	var opens2 atomic.Int32
 	wakeCh2 := make(chan struct{}, 1)
-	_, cancel2, done2 := launchSignalProxy(t, true, SignalProxyConfig{
-		Relay: "127.0.0.1:9", SSH: signalStub(t, logPath2, "30ms"),
-		runtimeDir: shortTempDir(t, "sigwake"), disableSSH443: true, reconnectDelay: 10 * time.Second, Wake: wakeCh2,
+	sock2, cancel2, done2 := launchSignalProxy(t, true, SignalProxyConfig{
+		Relay:            "127.0.0.1:9",
+		runtimeDir:       shortTempDir(t, "sigwake"),
+		disableSSH443:    true,
+		reconnectDelay:   10 * time.Second,
+		Wake:             wakeCh2,
+		UplinkReady:      func() bool { return true },
+		AllowSSHFallback: false,
+		OpenUplink: func(context.Context) (io.ReadWriteCloser, error) {
+			if opens2.Add(1) == 1 {
+				return nil, errors.New("initial uplink failure")
+			}
+			return openFakeResolveUplink(t, "gpu-woke", nil), nil
+		},
 	})
-	eventually(t, 3*time.Second, "first upstream start", func() bool { return signalStarts(t, logPath2) >= 1 })
-	time.Sleep(150 * time.Millisecond)
+	if resp, err := signalRoundTrip(context.Background(), sock2, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "gpu"}); err == nil && resp.OK {
+		t.Fatalf("first request unexpectedly succeeded: %+v", resp)
+	}
+	if got := opens2.Load(); got != 1 {
+		t.Fatalf("opens2 after first attempt = %d, want 1", got)
+	}
+	// Synchronously verify backoff is active before sending Wake (no raw sleep).
+	if resp, err := signalRoundTrip(context.Background(), sock2, proto.SignalReq{ID: 2, Op: proto.SignalOpResolve, Target: "gpu"}); err == nil && resp.OK {
+		t.Fatalf("request during backoff unexpectedly succeeded: %+v", resp)
+	}
+	if got := opens2.Load(); got != 1 {
+		t.Fatalf("opens2 during backoff = %d, want 1", got)
+	}
 	wakeStart := time.Now()
 	wakeCh2 <- struct{}{}
-	eventually(t, 2*time.Second, "Wake breaks backoff sleep", func() bool { return signalStarts(t, logPath2) >= 2 })
+	eventually(t, 2*time.Second, "Wake breaks backoff sleep", func() bool {
+		resp, err := signalRoundTrip(context.Background(), sock2, proto.SignalReq{ID: 3, Op: proto.SignalOpResolve, Target: "gpu"})
+		return err == nil && resp.OK && strings.Contains(string(resp.Payload), "gpu-woke") && opens2.Load() >= 2
+	})
 	if d := time.Since(wakeStart); d > 2*time.Second {
 		t.Fatalf("Wake rebuild took %v, want immediate (< 2s)", d)
 	}
@@ -1387,15 +1525,15 @@ func TestRunSignalProxyPersistentLockSafeTakeoverRetiresStandalone(t *testing.T)
 	}
 	_ = guard.Release()
 
-	if err := waitSignalErr(t, standaloneDone, 3*time.Second); !errors.Is(err, ErrSignalRetired) {
+	if err := waitSignalErr(t, standaloneDone, signalSubprocessBudget); !errors.Is(err, ErrSignalRetired) {
 		t.Fatalf("standalone proxy exited with %v, want ErrSignalRetired", err)
 	}
-	eventually(t, 3*time.Second, "persistent proxy bound fresh socket", func() bool {
+	eventually(t, signalSubprocessBudget, "persistent proxy bound fresh socket", func() bool {
 		curID, err := statSocketIdentity(sock)
 		return err == nil && !oldID.same(curID) && signalDialable(sock)
 	})
 	persistCancel()
-	_ = waitSignalErr(t, persistDone, 5*time.Second)
+	_ = waitSignalErr(t, persistDone, signalSubprocessBudget)
 }
 
 // TestBindSignalListenerReplacementPreventsInodeReuseCleanupRace verifies that
@@ -1454,7 +1592,7 @@ func TestCLISignalPingBlackholeAndColdWake(t *testing.T) {
 		t.Parallel()
 		const relay = "tunn.sh"
 		var proxyNum atomic.Int32
-		opts := &signalMuxOptions{pingThreshold: 80 * time.Millisecond, idlePingThreshold: 150 * time.Millisecond, pingTimeout: 80 * time.Millisecond}
+		opts := &signalMuxOptions{pingThreshold: 250 * time.Millisecond, idlePingThreshold: 500 * time.Millisecond, pingTimeout: 250 * time.Millisecond}
 		startProxy := func(sock string, blackhole bool) {
 			upRemote, _, _ := startMuxOnSock(t, sock, time.Minute, nil, opts)
 			go serveFakeSignalUpstream(upRemote, func(req proto.SignalReq, write func(proto.SignalResp)) {
@@ -1475,7 +1613,7 @@ func TestCLISignalPingBlackholeAndColdWake(t *testing.T) {
 			startProxy(sock, proxyNum.Add(1) == 1)
 			return nil
 		})
-		sc.pingThreshold, sc.pingTimeout = 100*time.Millisecond, 100*time.Millisecond
+		sc.pingThreshold, sc.pingTimeout = 350*time.Millisecond, 350*time.Millisecond
 		proxyNum.Add(1)
 		startProxy(sc.socketPath(relay), true)
 
@@ -1485,8 +1623,8 @@ func TestCLISignalPingBlackholeAndColdWake(t *testing.T) {
 		if err != nil || !resp.OK || !strings.Contains(string(resp.Payload), "gpu-fresh") {
 			t.Fatalf("request after blackhole = (%+v, %v), want gpu-fresh", resp, err)
 		}
-		if elapsed > 2*time.Second || proxyNum.Load() != 2 {
-			t.Fatalf("recovery elapsed=%v proxyNum=%d, want <2s and 2", elapsed, proxyNum.Load())
+		if elapsed > 6*time.Second || proxyNum.Load() != 2 {
+			t.Fatalf("recovery elapsed=%v proxyNum=%d, want <6s and 2", elapsed, proxyNum.Load())
 		}
 	})
 
@@ -1496,9 +1634,9 @@ func TestCLISignalPingBlackholeAndColdWake(t *testing.T) {
 		sc := newTestSignalClient(t, shortTempDir(t, "sigwakeok"), func(string, string) error {
 			return errors.New("unexpected respawn")
 		})
-		sc.pingThreshold, sc.pingTimeout = 60*time.Millisecond, 60*time.Millisecond
+		sc.pingThreshold, sc.pingTimeout = 200*time.Millisecond, 2*time.Second
 		upRemote, _, _ := startMuxOnSock(t, sc.socketPath(relay), time.Minute, nil, &signalMuxOptions{
-			pingThreshold: 60 * time.Millisecond, idlePingThreshold: 120 * time.Millisecond, pingTimeout: 60 * time.Millisecond,
+			pingThreshold: 150 * time.Millisecond, idlePingThreshold: 300 * time.Millisecond, pingTimeout: 2 * time.Second,
 		})
 
 		var pings atomic.Int32
@@ -1599,7 +1737,7 @@ func TestRunSignalProxyPersistentEagerRecoversFromBlackholeAndRetire(t *testing.
 	// Wait until invocation 1 has booted and recorded its start line so a slow
 	// -race subprocess launch cannot be killed before writing logPath (which
 	// would leave invocation 2 seeing runNum==1 and blackholing too).
-	eventually(t, 5*time.Second, "initial blackhole upstream start", func() bool {
+	eventually(t, signalSubprocessBudget, "initial blackhole upstream start", func() bool {
 		b, err := os.ReadFile(logPath)
 		return err == nil && strings.Contains(string(b), "start")
 	})
@@ -1612,8 +1750,8 @@ func TestRunSignalProxyPersistentEagerRecoversFromBlackholeAndRetire(t *testing.
 
 	start := time.Now()
 	resp, err := sc.request(context.Background(), relay, proto.SignalOpResolve, "gpu", nil)
-	if err != nil || !resp.OK || !strings.Contains(string(resp.Payload), "gpu-run-2") || time.Since(start) > 10*time.Second {
-		t.Fatalf("after blackhole = (%+v, %v, %v), want gpu-run-2 in <10s", resp, err, time.Since(start))
+	if err != nil || !resp.OK || !strings.Contains(string(resp.Payload), "gpu-run-2") || time.Since(start) > signalSubprocessBudget {
+		t.Fatalf("after blackhole = (%+v, %v, %v), want gpu-run-2 in <%s", resp, err, time.Since(start), signalSubprocessBudget)
 	}
 
 	sc.retire(relay, time.Time{})
@@ -1684,7 +1822,7 @@ func TestSignalProxyRetiresOnErrCodeDenied(t *testing.T) {
 		if got := spawns.Load(); got != 0 {
 			t.Fatalf("spawns during denied warm request = %d, want 0", got)
 		}
-		if err := waitSignalErr(t, proxy1Done, 2*time.Second); !errors.Is(err, ErrSignalDenied) {
+		if err := waitSignalErr(t, proxy1Done, signalSubprocessBudget); !errors.Is(err, ErrSignalDenied) {
 			t.Fatalf("proxy-1 exited with %v, want ErrSignalDenied", err)
 		}
 
@@ -1751,8 +1889,8 @@ func TestSignalProxyRetiresOnErrCodeDenied(t *testing.T) {
 		// upstream-2, and succeeds with the same bound socket identity.
 		start := time.Now()
 		resp2, err := sc.request(context.Background(), relay, proto.SignalOpResolve, "gpu", nil)
-		if err != nil || !resp2.OK || !strings.Contains(string(resp2.Payload), "gpu-run-2") || time.Since(start) > 3*time.Second {
-			t.Fatalf("second request = (%+v, %v, %v), want OK gpu-run-2 in <3s", resp2, err, time.Since(start))
+		if err != nil || !resp2.OK || !strings.Contains(string(resp2.Payload), "gpu-run-2") || time.Since(start) > signalSubprocessBudget {
+			t.Fatalf("second request = (%+v, %v, %v), want OK gpu-run-2 in <%s", resp2, err, time.Since(start), signalSubprocessBudget)
 		}
 		curID, err := statSocketIdentity(sock)
 		if err != nil || !origID.same(curID) {

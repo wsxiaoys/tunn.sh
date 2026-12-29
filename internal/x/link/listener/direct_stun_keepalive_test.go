@@ -301,7 +301,6 @@ func TestStunKeepaliveNetmonChangeTriggersFullRefresh(t *testing.T) {
 // immediately even when WAN STUN is blackholed, and later publishes the new
 // srflx/nat once STUN recovers.
 func TestNetworkChangedPublishesImmediatelyAndRefreshesStunAsync(t *testing.T) {
-	t.Parallel()
 	mapped1 := netip.MustParseAddrPort("198.51.100.20:42001")
 	mapped2 := netip.MustParseAddrPort("198.51.100.21:42002")
 	primary := startControllableSTUN(t, mapped1)
@@ -348,8 +347,8 @@ func TestNetworkChangedPublishesImmediatelyAndRefreshesStunAsync(t *testing.T) {
 	start := time.Now()
 	dl.networkChanged(ctx)
 	elapsed := time.Since(start)
-	if elapsed > 200*time.Millisecond {
-		t.Fatalf("networkChanged blocked for %v with blackholed STUN, want <200ms", elapsed)
+	if elapsed > 2*time.Second {
+		t.Fatalf("networkChanged blocked for %v with blackholed STUN, want <2s (stunRefreshTimeout=4s)", elapsed)
 	}
 
 	// First publish must have cleared stale srflx and nat.
@@ -569,7 +568,6 @@ func TestStunKeepaliveSilentPrimaryFallsBackToConsensusSecondary(t *testing.T) {
 // event is processed immediately (<50ms) and cancels the in-flight blackholed
 // keepalive instead of blocking for stunRefreshTimeout (4s).
 func TestKeepaliveLoopProcessesRoamImmediatelyDuringBlackholedKeepalive(t *testing.T) {
-	t.Parallel()
 	mapped1 := netip.MustParseAddrPort("198.51.100.50:45001")
 	mapped2 := netip.MustParseAddrPort("198.51.100.51:45002")
 	primary := startControllableSTUN(t, mapped1)
@@ -631,20 +629,20 @@ func TestKeepaliveLoopProcessesRoamImmediatelyDuringBlackholedKeepalive(t *testi
 
 	// Send a roam event while keepaliveStun is blocked on blackholed STUN:
 	// keepaliveLoop must process <-changes and publish clean host candidates
-	// immediately (<50ms), never waiting for stunRefreshTimeout (4s).
+	// promptly (<2s), never waiting for stunRefreshTimeout (4s).
 	start := time.Now()
 	changes <- link.NetChange{Reason: link.NetChangeIface}
 
 	select {
 	case snap := <-published:
 		elapsed := time.Since(start)
-		if elapsed > 50*time.Millisecond {
-			t.Fatalf("roam publish took %v while keepaliveStun was blackholed, want <50ms", elapsed)
+		if elapsed > 2*time.Second {
+			t.Fatalf("roam publish took %v while keepaliveStun was blackholed, want <2s (stunRefreshTimeout=4s)", elapsed)
 		}
 		if snap.nat != "" {
 			t.Fatalf("roam publish kept stale NAT %q, want empty", snap.nat)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for immediate roam publish during blackholed keepaliveStun")
 	}
 

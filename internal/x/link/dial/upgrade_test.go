@@ -322,23 +322,15 @@ func TestUpgradeLoopReArmsAfterRelayFallback(t *testing.T) {
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
 
 	routes := make(chan link.Route, 8)
-	var logBuf bufWriter
-	t.Cleanup(func() {
-		if t.Failed() {
-			t.Logf("dial debug log:\n%s", logBuf.String())
-		}
-	})
 	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
-	r := newPeerRelayRunner(t, Config{
+	r := newPeerRelayRunner(t, newUpgradeTestConfig(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 50 * time.Millisecond,
-		UpgradeDelay: 10 * time.Millisecond, UpgradeWindow: 2 * time.Second,
+		UpgradeDelay:         10 * time.Millisecond,
 		UpgradeCooldown:      20 * time.Millisecond,
 		UpgradeBackoff:       []time.Duration{20 * time.Millisecond},
 		DegradeCheckInterval: 20 * time.Millisecond,
-		Log:                  &logBuf,
-		Debug:                true,
 		OnRoute:              func(rt link.Route) { routes <- rt },
-	}, tr)
+	}), tr)
 	r.now = clock.Now
 	r.newTimer = clock.NewTimer
 	probed := make(chan struct{}, 1)
@@ -395,30 +387,14 @@ func TestUpgradeLoopReArmsAfterRelayFallback(t *testing.T) {
 		t.Fatal("upgradeLoop never re-armed after the relay fallback: kickUpgrade did not wake a probe")
 	}
 
-	// If the first probe is transiently rejected or backs off under CPU load,
-	// upgradeLoop re-arms a fake timer (UpgradeCooldown / UpgradeBackoff = 20ms).
-	// Advancing the fake clock periodically here unblocks retries instead of
-	// deadlocking on the un-advanced FakeClock.
-	tick := time.NewTicker(20 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		select {
-		case rt := <-routes:
-			if rt.Kind != "direct" {
-				continue
-			}
-			if rt.RTT <= 0 {
-				t.Fatalf("upgraded route RTT = %s, want a positive measurement", rt.RTT)
-			}
-			if got := r.currentTier(); got != pathDirect {
-				t.Fatalf("tier after the re-arm swap = %v, want direct", got)
-			}
-			return
-		case <-tick.C:
-			clock.Advance(20 * time.Millisecond)
-		case <-deadline:
-			t.Fatal("upgradeLoop never re-armed after the relay fallback: the session stayed pinned on the relay")
-		}
+	rt := awaitRouteWithFakeClock(t, routes, clock, 20*time.Millisecond, 3*r.cfg.UpgradeWindow, func(rt link.Route) bool {
+		return rt.Kind == "direct"
+	})
+	if rt.RTT <= 0 {
+		t.Fatalf("upgraded route RTT = %s, want a positive measurement", rt.RTT)
+	}
+	if got := r.currentTier(); got != pathDirect {
+		t.Fatalf("tier after the re-arm swap = %v, want direct", got)
 	}
 }
 
@@ -447,14 +423,15 @@ func TestUpgradeLoopPeerRelayToDirect(t *testing.T) {
 	tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}, 0)
 
 	routes := make(chan link.Route, 8)
-	r := newPeerRelayRunner(t, Config{
-		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 2 * time.Second,
-		UpgradeDelay: 10 * time.Millisecond, UpgradeWindow: 2 * time.Second,
+	r := newPeerRelayRunner(t, newUpgradeTestConfig(t, Config{
+		Target:               "x",
+		HeadStart:            20 * time.Millisecond,
+		UpgradeDelay:         10 * time.Millisecond,
 		UpgradeCooldown:      20 * time.Millisecond,
 		UpgradeBackoff:       []time.Duration{20 * time.Millisecond},
 		DegradeCheckInterval: 20 * time.Millisecond,
 		OnRoute:              func(rt link.Route) { routes <- rt },
-	}, tr)
+	}), tr)
 	r.now = clock.Now
 	r.newTimer = clock.NewTimer
 
@@ -475,45 +452,24 @@ func TestUpgradeLoopPeerRelayToDirect(t *testing.T) {
 	clock.WaitForDuration(t, 10*time.Millisecond)
 	clock.Advance(10 * time.Millisecond)
 
-	// Wall-clock assumption: SampleRTT (up to UpgradeWindow) + probe
-	// (up to UpgradeWindow) + SwapTransport run on the real clock and can
-	// approach 2*UpgradeWindow+ under -race on a 2-vCPU runner.
-	deadline := time.After(3 * r.cfg.UpgradeWindow)
-	// If the first probe fails or backs off, upgradeLoop re-arms a fake timer
-	// (e.g. UpgradeCooldown / UpgradeBackoff = 20ms). Advancing the fake clock
-	// periodically from this same select loop unblocks any retry without racing
-	// with the post-direct WaitForDuration/Advance check below.
-	tick := time.NewTicker(20 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		select {
-		case rt := <-routes:
-			if rt.Kind != "direct" || rt.RTT <= 0 {
-				continue
-			}
-			tick.Stop()
-			if got := r.currentTier(); got != pathDirect {
-				t.Fatalf("tier = %v, want direct", got)
-			}
-			// Now on direct: the loop must idle, sending no further probes.
-			// Because tick was stopped synchronously in this goroutine before
-			// entering the idle check, no background advancer can consume or
-			// race with the 20ms FakeClock timers below.
-			before := probes.Load()
-			for range 3 {
-				clock.WaitForDuration(t, 20*time.Millisecond)
-				clock.Advance(20 * time.Millisecond)
-			}
-			clock.WaitForDuration(t, 20*time.Millisecond)
-			if n := probes.Load(); n != before {
-				t.Fatalf("loop kept probing after reaching direct: %d → %d", before, n)
-			}
-			return
-		case <-tick.C:
-			clock.Advance(20 * time.Millisecond)
-		case <-deadline:
-			t.Fatal("upgradeLoop never upgraded peer-relay → direct")
-		}
+	// awaitRouteWithFakeClock stops its retry ticker synchronously before
+	// returning, so no background advancer can race with the post-direct
+	// WaitForDuration/Advance idle check below.
+	awaitRouteWithFakeClock(t, routes, clock, 20*time.Millisecond, 3*r.cfg.UpgradeWindow, func(rt link.Route) bool {
+		return rt.Kind == "direct" && rt.RTT > 0
+	})
+	if got := r.currentTier(); got != pathDirect {
+		t.Fatalf("tier = %v, want direct", got)
+	}
+	// Now on direct: the loop must idle, sending no further probes.
+	before := probes.Load()
+	for range 3 {
+		clock.WaitForDuration(t, 20*time.Millisecond)
+		clock.Advance(20 * time.Millisecond)
+	}
+	clock.WaitForDuration(t, 20*time.Millisecond)
+	if n := probes.Load(); n != before {
+		t.Fatalf("loop kept probing after reaching direct: %d → %d", before, n)
 	}
 }
 
@@ -1404,17 +1360,16 @@ func TestUpgradeLoopDirectRecoverHoldDownAndAntiOscillation(t *testing.T) {
 	var probes atomic.Int32
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
 	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
-	r := newPeerRelayRunner(t, Config{
+	r := newPeerRelayRunner(t, newUpgradeTestConfig(t, Config{
 		Target:           "x",
 		DisablePeerRelay: true,
 		HeadStart:        20 * time.Millisecond,
 		PeerRelayWindow:  50 * time.Millisecond,
 		UpgradeDelay:     10 * time.Millisecond,
-		UpgradeWindow:    2 * time.Second,
 		UpgradeCooldown:  200 * time.Millisecond,
 		UpgradeBackoff:   []time.Duration{75 * time.Millisecond},
 		OnRoute:          func(rt link.Route) { routes <- rt },
-	}, tr)
+	}), tr)
 	r.now = clock.Now
 	r.newTimer = clock.NewTimer
 	r.cfg.learnPeer = func(context.Context) (peer, error) {
@@ -1470,19 +1425,15 @@ func TestUpgradeLoopDirectRecoverHoldDownAndAntiOscillation(t *testing.T) {
 	// must succeed and clear directDegraded.
 	impaired.Store(false)
 	clock.Advance(75 * time.Millisecond)
-	select {
-	case rt := <-routes:
-		if rt.Kind != "direct" {
-			t.Fatalf("recovered route = %q, want direct", rt.Kind)
-		}
-		if got := r.currentTier(); got != pathDirect {
-			t.Fatalf("tier = %v, want direct", got)
-		}
-		if _, deg := r.directDegradedState(); deg {
-			t.Fatal("directDegraded remained set after clean recovery")
-		}
-	case <-time.After(6 * time.Second):
-		t.Fatal("upgradeLoop did not recover to direct after impairment cleared")
+	rt := awaitRouteWithFakeClock(t, routes, clock, 75*time.Millisecond, 3*r.cfg.UpgradeWindow, nil)
+	if rt.Kind != "direct" {
+		t.Fatalf("recovered route = %q, want direct", rt.Kind)
+	}
+	if got := r.currentTier(); got != pathDirect {
+		t.Fatalf("tier = %v, want direct", got)
+	}
+	if _, deg := r.directDegradedState(); deg {
+		t.Fatal("directDegraded remained set after clean recovery")
 	}
 }
 
@@ -1658,18 +1609,22 @@ func TestUpgradeLoopPlainDirectRTTGate(t *testing.T) {
 				upgradeBackoff       = 50 * time.Millisecond
 				degradeCheckInterval = 15 * time.Millisecond
 			)
-			r := newPeerRelayRunner(t, Config{
+			t.Cleanup(func() {
+				if t.Failed() {
+					t.Logf("dial debug log:\n%s", logBuf.String())
+				}
+			})
+			r := newPeerRelayRunner(t, newUpgradeTestConfig(t, Config{
 				Target:               "x",
 				Log:                  &logBuf,
 				HeadStart:            20 * time.Millisecond,
 				PeerRelayWindow:      50 * time.Millisecond,
 				UpgradeDelay:         upgradeDelay,
-				UpgradeWindow:        2 * time.Second,
 				UpgradeCooldown:      upgradeCooldown,
 				UpgradeBackoff:       []time.Duration{upgradeBackoff},
 				DegradeCheckInterval: degradeCheckInterval,
 				OnRoute:              func(rt link.Route) { routes <- rt },
-			}, tr)
+			}), tr)
 			r.now = clock.Now
 			r.newTimer = clock.NewTimer
 			r.cfg.learnPeer = func(context.Context) (peer, error) {
@@ -1707,16 +1662,12 @@ func TestUpgradeLoopPlainDirectRTTGate(t *testing.T) {
 				return
 			}
 
-			select {
-			case rt := <-routes:
-				if rt.Kind != "direct" {
-					t.Fatalf("upgraded route = %q, want direct", rt.Kind)
-				}
-				if got := r.currentTier(); got != pathDirect {
-					t.Fatalf("tier = %v, want direct", got)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatalf("upgradeLoop did not upgrade to faster direct; logs:\n%s", logBuf.String())
+			rt := awaitRouteWithFakeClock(t, routes, clock, upgradeBackoff, 3*r.cfg.UpgradeWindow, nil)
+			if rt.Kind != "direct" {
+				t.Fatalf("upgraded route = %q, want direct", rt.Kind)
+			}
+			if got := r.currentTier(); got != pathDirect {
+				t.Fatalf("tier = %v, want direct", got)
 			}
 			// After landing on direct, the loop must re-arm at DegradeCheckInterval
 			// (15ms) rather than UpgradeCooldown (200ms).
@@ -1874,12 +1825,12 @@ func TestUpgradeLoopDirectOwnsProbeBundle(t *testing.T) {
 	}
 
 	upgraded := make(chan string, 4)
-	r := newPeerRelayRunner(t, Config{
+	r := newPeerRelayRunner(t, newUpgradeTestConfig(t, Config{
 		Target:          "x",
 		HeadStart:       500 * time.Millisecond,
 		UpgradeDelay:    10 * time.Millisecond,
-		UpgradeWindow:   2 * time.Second,
 		UpgradeCooldown: 30 * time.Second,
+		UpgradeBackoff:  []time.Duration{50 * time.Millisecond},
 		newSocket:       newSocket,
 		learnPeer:       resumePeerSeam(key, node.Port, true),
 		OnRoute: func(rt link.Route) {
@@ -1888,7 +1839,7 @@ func TestUpgradeLoopDirectOwnsProbeBundle(t *testing.T) {
 			default:
 			}
 		},
-	}, &stubRelayTransport{})
+	}), &stubRelayTransport{})
 	r.resumeMode = true
 	r.udpTransport.newSocket = newSocket
 
@@ -1922,7 +1873,7 @@ func TestUpgradeLoopDirectOwnsProbeBundle(t *testing.T) {
 		if kind != "direct" {
 			t.Fatalf("upgraded to %q, want direct", kind)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(3 * r.cfg.UpgradeWindow):
 		t.Fatal("timed out waiting for direct upgrade")
 	}
 
@@ -1964,17 +1915,17 @@ func TestUpgradeLoopDirectHoldAllowsPeerRelayUpgrade(t *testing.T) {
 	var directLearnCalls atomic.Int32
 	routes := make(chan link.Route, 8)
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
-	r := newPeerRelayRunner(t, Config{
+	r := newPeerRelayRunner(t, newUpgradeTestConfig(t, Config{
 		Target:          "x",
 		UpgradeDelay:    10 * time.Millisecond,
-		UpgradeWindow:   2 * time.Second,
 		UpgradeCooldown: 30 * time.Second,
+		UpgradeBackoff:  []time.Duration{50 * time.Millisecond},
 		OnRoute:         func(rt link.Route) { routes <- rt },
 		learnPeer: func(context.Context) (peer, error) {
 			directLearnCalls.Add(1)
 			return peer{}, errors.New("must not dial direct during directHoldRemaining")
 		},
-	}, tr)
+	}), tr)
 	r.now = clock.Now
 	r.newTimer = clock.NewTimer
 	r.resumeMode = true
@@ -1995,13 +1946,9 @@ func TestUpgradeLoopDirectHoldAllowsPeerRelayUpgrade(t *testing.T) {
 	clock.WaitForDuration(t, 10*time.Millisecond)
 	clock.Advance(10 * time.Millisecond)
 
-	select {
-	case rt := <-routes:
-		if rt.Kind != "peer-relay" {
-			t.Fatalf("upgraded to %q, want peer-relay during directHoldRemaining", rt.Kind)
-		}
-	case <-time.After(4 * time.Second):
-		t.Fatal("upgradeLoop stalled on central relay during directHoldRemaining instead of upgrading to peer-relay")
+	rt := awaitRouteWithFakeClock(t, routes, clock, 50*time.Millisecond, 3*r.cfg.UpgradeWindow, nil)
+	if rt.Kind != "peer-relay" {
+		t.Fatalf("upgraded to %q, want peer-relay during directHoldRemaining", rt.Kind)
 	}
 	if r.currentTier() != pathPeerRelay {
 		t.Fatalf("tier = %v, want pathPeerRelay", r.currentTier())

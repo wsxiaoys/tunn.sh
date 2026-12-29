@@ -730,17 +730,15 @@ func TestTargetMetadataLocalAndRemote(t *testing.T) {
 //     are neither capped nor rate-shaped even when all 48 data slots are full
 //     and the node's rate bucket is empty.
 func TestNodeDataStreamCapAndExemptions(t *testing.T) {
-	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		rate  int
 		burst int
 	}{
-		{name: "shaped", rate: 100_000, burst: 8_000},
+		{name: "shaped", rate: 10_000, burst: 8_000},
 		{name: "unshaped", rate: 0, burst: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
 			f := newFixture(t)
 			m, admin, key := f.m, f.admin, f.gpu
 			m.NodeRate, m.NodeBurst = tc.rate, tc.burst
@@ -802,7 +800,7 @@ func TestNodeDataStreamCapAndExemptions(t *testing.T) {
 
 			// Signaling and diagnostic streams still open and transfer unshaped
 			// while all 16 data stream slots are full and the bucket is empty.
-			const probeSize = 32_000 // > 4× burst; would take >300ms if shaped
+			const probeSize = 32_000 // > 4× burst; would take >6s round-trip if shaped at 10 KB/s
 			for _, kind := range []string{proto.StreamPunch, proto.StreamRelay, proto.StreamDiag} {
 				start := time.Now()
 				s, err := m.Open(context.Background(), tg, kind)
@@ -818,8 +816,8 @@ func TestNodeDataStreamCapAndExemptions(t *testing.T) {
 				if err != nil || len(got) != probeSize {
 					t.Fatalf("%s echo: got %d bytes, %v; want %d", kind, len(got), err, probeSize)
 				}
-				if d := time.Since(start); d > 200*time.Millisecond {
-					t.Fatalf("%s transfer of %d bytes took %s; want unshaped (<200ms)", kind, probeSize, d)
+				if d := time.Since(start); d > 2*time.Second {
+					t.Fatalf("%s transfer of %d bytes took %s; want unshaped (<2s)", kind, probeSize, d)
 				}
 			}
 

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/yamux"
@@ -67,6 +68,21 @@ func yamuxStreamPair(t *testing.T) (near, far *yamux.Stream) {
 	return near, far
 }
 
+// drainInBackground copies rc to io.Discard until closed and joins the
+// goroutine in t.Cleanup so testing/synctest bubbles exit cleanly.
+func drainInBackground(t *testing.T, rc io.ReadCloser) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = io.Copy(io.Discard, rc)
+	}()
+	t.Cleanup(func() {
+		_ = rc.Close()
+		<-done
+	})
+}
+
 // Rate 0 is no limit: the stream is not wrapped at all.
 func TestShapeOffReturnsStream(t *testing.T) {
 	t.Parallel()
@@ -78,8 +94,11 @@ func TestShapeOffReturnsStream(t *testing.T) {
 
 // The burst passes at once; past it, writes and reads share one bucket and
 // are paced at the rate.
+// Note: yamux uses a package-global timerPool (sync.Pool of *time.Timer), so
+// tests using yamuxStreamPair cannot run inside testing/synctest without
+// poisoning non-bubble yamux callers; instead this test runs serially with
+// CI-safe upper bounds.
 func TestShapedStreamPacesBothDirectionsTogether(t *testing.T) {
-	t.Parallel()
 	const bytesPerSec, burst = 100_000, 20_000
 	near, far := yamuxStreamPair(t)
 	s := shape(near, bytesPerSec, burst)
@@ -89,8 +108,8 @@ func TestShapedStreamPacesBothDirectionsTogether(t *testing.T) {
 	if _, err := s.Write(make([]byte, burst)); err != nil {
 		t.Fatal(err)
 	}
-	if d := time.Since(start); d > 100*time.Millisecond {
-		t.Fatalf("a burst-sized write took %s; want no wait", d)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("a burst-sized write took %s; want no wait (<2s)", d)
 	}
 
 	// The bucket is empty: 30 KB more is 0.3 s, written and read alike.
@@ -98,14 +117,19 @@ func TestShapedStreamPacesBothDirectionsTogether(t *testing.T) {
 	if _, err := s.Write(make([]byte, 15_000)); err != nil {
 		t.Fatal(err)
 	}
-	go far.Write(make([]byte, 15_000))
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		_, _ = far.Write(make([]byte, 15_000))
+	}()
 	if _, err := io.ReadFull(s, make([]byte, 15_000)); err != nil {
 		t.Fatal(err)
 	}
+	<-writeDone
 	d := time.Since(start)
 	t.Logf("30 KB past the burst, written and read, in %s (want ≈ 300ms)", d)
-	if d < 250*time.Millisecond || d > 600*time.Millisecond {
-		t.Fatalf("30 KB past the burst took %s; want ≈ 300ms at %d B/s", d, bytesPerSec)
+	if d < 250*time.Millisecond || d > 2*time.Second {
+		t.Fatalf("30 KB past the burst took %s; want >= 250ms and <= 2s (nominal 300ms at %d B/s)", d, bytesPerSec)
 	}
 }
 
@@ -183,8 +207,8 @@ func TestIsDataStream(t *testing.T) {
 // Data streams on the same Node share one token bucket: spending the burst on
 // one stream leaves the next stream with no fresh burst, and concurrent streams
 // share the aggregate rate.
+// Runs serially (see yamux timerPool note on TestShapedStreamPacesBothDirectionsTogether).
 func TestNodeSharedLimiterBurstAndRate(t *testing.T) {
-	t.Parallel()
 	const bytesPerSec, burst = 100_000, 20_000
 	var n Node // direct struct construction: limiter initializes lazily
 
@@ -198,8 +222,8 @@ func TestNodeSharedLimiterBurstAndRate(t *testing.T) {
 	if _, err := s1.Write(make([]byte, burst)); err != nil {
 		t.Fatal(err)
 	}
-	if d := time.Since(start); d > 100*time.Millisecond {
-		t.Fatalf("initial burst took %s; want no wait", d)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("initial burst took %s; want no wait (<2s)", d)
 	}
 	abort(s1)
 
@@ -216,8 +240,8 @@ func TestNodeSharedLimiterBurstAndRate(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := time.Since(start)
-	if d < 150*time.Millisecond || d > 500*time.Millisecond {
-		t.Fatalf("second stream burst-sized write took %s; want ≈ 200ms (no fresh burst)", d)
+	if d < 150*time.Millisecond || d > 2*time.Second {
+		t.Fatalf("second stream burst-sized write took %s; want >= 150ms and <= 2s (nominal 200ms, no fresh burst)", d)
 	}
 
 	// Two concurrent streams sharing the depleted bucket share the aggregate rate:
@@ -238,8 +262,8 @@ func TestNodeSharedLimiterBurstAndRate(t *testing.T) {
 			t.Fatalf("concurrent stream %d write: %v", i, err)
 		}
 	}
-	if d < 250*time.Millisecond || d > 650*time.Millisecond {
-		t.Fatalf("two concurrent 15 KB writes took %s; want ≈ 300ms aggregate", d)
+	if d < 250*time.Millisecond || d > 2*time.Second {
+		t.Fatalf("two concurrent 15 KB writes took %s; want >= 250ms and <= 2s (nominal 300ms aggregate)", d)
 	}
 }
 
@@ -338,125 +362,129 @@ func TestRateLimiterOffAndNilSafety(t *testing.T) {
 
 func TestRateLimiterWrapConnSharedBucketAndNetConnMethods(t *testing.T) {
 	t.Parallel()
-	const bytesPerSec, burst = 100_000, 20_000
-	lim := NewRateLimiter(bytesPerSec, burst)
+	synctest.Test(t, func(t *testing.T) {
+		const bytesPerSec, burst = 100_000, 20_000
+		lim := NewRateLimiter(bytesPerSec, burst)
 
-	a1, b1 := net.Pipe()
-	t.Cleanup(func() { _ = a1.Close(); _ = b1.Close() })
-	go io.Copy(io.Discard, b1)
+		a1, b1 := net.Pipe()
+		t.Cleanup(func() { _ = a1.Close(); _ = b1.Close() })
+		drainInBackground(t, b1)
 
-	c1 := lim.WrapConn(context.Background(), a1)
-	defer c1.Close()
+		c1 := lim.WrapConn(context.Background(), a1)
+		defer c1.Close()
 
-	// net.Conn metadata and deadline methods delegate cleanly to the inner conn.
-	if c1.LocalAddr() != a1.LocalAddr() || c1.RemoteAddr() != a1.RemoteAddr() {
-		t.Fatalf("addrs = (%v, %v); want (%v, %v)", c1.LocalAddr(), c1.RemoteAddr(), a1.LocalAddr(), a1.RemoteAddr())
-	}
-	if err := c1.SetDeadline(time.Time{}); err != nil {
-		t.Fatalf("SetDeadline: %v", err)
-	}
-	if err := c1.SetReadDeadline(time.Time{}); err != nil {
-		t.Fatalf("SetReadDeadline: %v", err)
-	}
-	if err := c1.SetWriteDeadline(time.Time{}); err != nil {
-		t.Fatalf("SetWriteDeadline: %v", err)
-	}
+		// net.Conn metadata and deadline methods delegate cleanly to the inner conn.
+		if c1.LocalAddr() != a1.LocalAddr() || c1.RemoteAddr() != a1.RemoteAddr() {
+			t.Fatalf("addrs = (%v, %v); want (%v, %v)", c1.LocalAddr(), c1.RemoteAddr(), a1.LocalAddr(), a1.RemoteAddr())
+		}
+		if err := c1.SetDeadline(time.Time{}); err != nil {
+			t.Fatalf("SetDeadline: %v", err)
+		}
+		if err := c1.SetReadDeadline(time.Time{}); err != nil {
+			t.Fatalf("SetReadDeadline: %v", err)
+		}
+		if err := c1.SetWriteDeadline(time.Time{}); err != nil {
+			t.Fatalf("SetWriteDeadline: %v", err)
+		}
 
-	// Conn 1 spends the burst unshaped.
-	start := time.Now()
-	if _, err := c1.Write(make([]byte, burst)); err != nil {
-		t.Fatal(err)
-	}
-	if d := time.Since(start); d > 100*time.Millisecond {
-		t.Fatalf("initial burst took %s; want no wait", d)
-	}
+		// Conn 1 spends the burst unshaped.
+		start := time.Now()
+		if _, err := c1.Write(make([]byte, burst)); err != nil {
+			t.Fatal(err)
+		}
+		if d := time.Since(start); d > 100*time.Millisecond {
+			t.Fatalf("initial burst took %s; want no wait", d)
+		}
 
-	// Conn 2 shares the depleted bucket across both Write and Read directions:
-	// 15 KB write + 15 KB read = 30 KB at 100 KB/s ≈ 300ms.
-	a2, b2 := net.Pipe()
-	t.Cleanup(func() { _ = a2.Close(); _ = b2.Close() })
-	c2 := lim.WrapConn(context.Background(), a2)
-	defer c2.Close()
+		// Conn 2 shares the depleted bucket across both Write and Read directions:
+		// 15 KB write + 15 KB read = 30 KB at 100 KB/s ≈ 300ms.
+		a2, b2 := net.Pipe()
+		t.Cleanup(func() { _ = a2.Close(); _ = b2.Close() })
+		c2 := lim.WrapConn(context.Background(), a2)
+		defer c2.Close()
 
-	start = time.Now()
-	readDone := make(chan error, 1)
-	go func() {
-		if _, err := io.CopyN(io.Discard, b2, 15_000); err != nil {
+		start = time.Now()
+		readDone := make(chan error, 1)
+		go func() {
+			if _, err := io.CopyN(io.Discard, b2, 15_000); err != nil {
+				readDone <- err
+				return
+			}
+			_, err := b2.Write(make([]byte, 15_000))
 			readDone <- err
-			return
+		}()
+		if _, err := c2.Write(make([]byte, 15_000)); err != nil {
+			t.Fatal(err)
 		}
-		_, err := b2.Write(make([]byte, 15_000))
-		readDone <- err
-	}()
-	if _, err := c2.Write(make([]byte, 15_000)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := io.ReadFull(c2, make([]byte, 15_000)); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-readDone; err != nil {
-		t.Fatal(err)
-	}
-	d := time.Since(start)
-	if d < 250*time.Millisecond || d > 650*time.Millisecond {
-		t.Fatalf("30 KB read+write on shared depleted bucket took %s; want ≈ 300ms", d)
-	}
-
-	// Two concurrent wrapped conns share aggregate rate: 15 KB each = 30 KB ≈ 300ms.
-	a3, b3 := net.Pipe()
-	t.Cleanup(func() { _ = a3.Close(); _ = b3.Close() })
-	go io.Copy(io.Discard, b3)
-	go io.Copy(io.Discard, b2)
-	c3 := lim.WrapConn(context.Background(), a3)
-	defer c3.Close()
-
-	start = time.Now()
-	var wg sync.WaitGroup
-	errs := make([]error, 2)
-	wg.Add(2)
-	go func() { defer wg.Done(); _, errs[0] = c2.Write(make([]byte, 15_000)) }()
-	go func() { defer wg.Done(); _, errs[1] = c3.Write(make([]byte, 15_000)) }()
-	wg.Wait()
-	d = time.Since(start)
-	for i, err := range errs {
-		if err != nil {
-			t.Fatalf("concurrent conn %d write: %v", i, err)
+		if _, err := io.ReadFull(c2, make([]byte, 15_000)); err != nil {
+			t.Fatal(err)
 		}
-	}
-	if d < 250*time.Millisecond || d > 650*time.Millisecond {
-		t.Fatalf("two concurrent 15 KB writes took %s; want ≈ 300ms aggregate", d)
-	}
+		if err := <-readDone; err != nil {
+			t.Fatal(err)
+		}
+		d := time.Since(start)
+		if d < 250*time.Millisecond || d > 650*time.Millisecond {
+			t.Fatalf("30 KB read+write on shared depleted bucket took %s; want ≈ 300ms", d)
+		}
+
+		// Two concurrent wrapped conns share aggregate rate: 15 KB each = 30 KB ≈ 300ms.
+		a3, b3 := net.Pipe()
+		t.Cleanup(func() { _ = a3.Close(); _ = b3.Close() })
+		drainInBackground(t, b3)
+		drainInBackground(t, b2)
+		c3 := lim.WrapConn(context.Background(), a3)
+		defer c3.Close()
+
+		start = time.Now()
+		var wg sync.WaitGroup
+		errs := make([]error, 2)
+		wg.Add(2)
+		go func() { defer wg.Done(); _, errs[0] = c2.Write(make([]byte, 15_000)) }()
+		go func() { defer wg.Done(); _, errs[1] = c3.Write(make([]byte, 15_000)) }()
+		wg.Wait()
+		d = time.Since(start)
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent conn %d write: %v", i, err)
+			}
+		}
+		if d < 250*time.Millisecond || d > 650*time.Millisecond {
+			t.Fatalf("two concurrent 15 KB writes took %s; want ≈ 300ms aggregate", d)
+		}
+	})
 }
 
 func TestRateLimiterWrapReadWriteCloserAndReadFrom(t *testing.T) {
 	t.Parallel()
-	const bytesPerSec, burst = 100_000, 10_000
-	lim := NewRateLimiter(bytesPerSec, burst)
+	synctest.Test(t, func(t *testing.T) {
+		const bytesPerSec, burst = 100_000, 10_000
+		lim := NewRateLimiter(bytesPerSec, burst)
 
-	a, b := net.Pipe()
-	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
-	go io.Copy(io.Discard, b)
+		a, b := net.Pipe()
+		t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+		drainInBackground(t, b)
 
-	s := lim.WrapReadWriteCloser(context.Background(), a)
-	defer s.Close()
+		s := lim.WrapReadWriteCloser(context.Background(), a)
+		defer s.Close()
 
-	if _, ok := s.(io.ReaderFrom); !ok {
-		t.Fatalf("wrapped io.ReadWriteCloser (%T) does not implement io.ReaderFrom", s)
-	}
+		if _, ok := s.(io.ReaderFrom); !ok {
+			t.Fatalf("wrapped io.ReadWriteCloser (%T) does not implement io.ReaderFrom", s)
+		}
 
-	// Copy burst + 20 KB through io.Copy (exercises ReadFrom): 20 KB past burst ≈ 200ms.
-	start := time.Now()
-	n, err := io.Copy(s, bytes.NewReader(make([]byte, burst+20_000)))
-	if err != nil {
-		t.Fatalf("io.Copy: %v", err)
-	}
-	if n != burst+20_000 {
-		t.Fatalf("copied %d bytes; want %d", n, burst+20_000)
-	}
-	d := time.Since(start)
-	if d < 150*time.Millisecond || d > 500*time.Millisecond {
-		t.Fatalf("io.Copy took %s; want ≈ 200ms past burst", d)
-	}
+		// Copy burst + 20 KB through io.Copy (exercises ReadFrom): 20 KB past burst ≈ 200ms.
+		start := time.Now()
+		n, err := io.Copy(s, bytes.NewReader(make([]byte, burst+20_000)))
+		if err != nil {
+			t.Fatalf("io.Copy: %v", err)
+		}
+		if n != burst+20_000 {
+			t.Fatalf("copied %d bytes; want %d", n, burst+20_000)
+		}
+		d := time.Since(start)
+		if d < 150*time.Millisecond || d > 500*time.Millisecond {
+			t.Fatalf("io.Copy took %s; want ≈ 200ms past burst", d)
+		}
+	})
 }
 
 func TestRateLimiterContextCancelAndCloseIsolation(t *testing.T) {

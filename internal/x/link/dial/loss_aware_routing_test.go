@@ -60,12 +60,11 @@ func TestPeerRelayRuntimeDegradeToDirectAndCooldown(t *testing.T) {
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
 	routes := make(chan link.Route, 8)
 	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
-	r := newPeerRelayRunner(t, Config{
+	r := newPeerRelayRunner(t, newUpgradeTestConfig(t, Config{
 		Target:               "x",
 		HeadStart:            20 * time.Millisecond,
 		PeerRelayWindow:      50 * time.Millisecond,
 		UpgradeDelay:         10 * time.Millisecond,
-		UpgradeWindow:        2 * time.Second,
 		UpgradeCooldown:      30 * time.Second,
 		UpgradeBackoff:       []time.Duration{10 * time.Second},
 		DegradeCheckInterval: 25 * time.Millisecond,
@@ -78,7 +77,7 @@ func TestPeerRelayRuntimeDegradeToDirectAndCooldown(t *testing.T) {
 				cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},
 			}, nil
 		},
-	}, tr)
+	}), tr)
 	r.now = clock.Now
 	r.newTimer = clock.NewTimer
 	r.resumeMode = true
@@ -114,13 +113,9 @@ func TestPeerRelayRuntimeDegradeToDirectAndCooldown(t *testing.T) {
 	// the degrade path during a long upgrade backoff, we verify degradeWake
 	// directly in the next subtest; here verify peer-relay -> direct lands and
 	// never triggers portHops.
-	select {
-	case rt := <-routes:
-		if rt.Kind != "direct" {
-			t.Fatalf("route = %q, want direct", rt.Kind)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for peer-relay -> direct switch")
+	rt := awaitRouteWithFakeClock(t, routes, clock, 25*time.Millisecond, 3*r.cfg.UpgradeWindow, nil)
+	if rt.Kind != "direct" {
+		t.Fatalf("route = %q, want direct", rt.Kind)
 	}
 	if r.portHops.Load() != 0 {
 		t.Fatalf("portHops = %d, want 0 (tryPortHop is direct-only)", r.portHops.Load())

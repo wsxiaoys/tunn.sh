@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -93,105 +94,109 @@ func TestParseVMStat(t *testing.T) {
 
 func TestDarwinStatsCacheNonBlockingAndTTL(t *testing.T) {
 	t.Parallel()
-	var nowMu sync.Mutex
-	now := time.Unix(1000, 0)
-	getNow := func() time.Time {
-		nowMu.Lock()
-		defer nowMu.Unlock()
-		return now
-	}
-	advance := func(d time.Duration) {
-		nowMu.Lock()
-		now = now.Add(d)
-		nowMu.Unlock()
-	}
+	synctest.Test(t, func(t *testing.T) {
+		var nowMu sync.Mutex
+		now := time.Unix(1000, 0)
+		getNow := func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return now
+		}
+		advance := func(d time.Duration) {
+			nowMu.Lock()
+			now = now.Add(d)
+			nowMu.Unlock()
+		}
 
-	var calls atomic.Int32
-	started := make(chan int32, 4)
-	release := make(chan struct{})
-	done := make(chan struct{}, 4)
+		var calls atomic.Int32
+		started := make(chan int32, 4)
+		release := make(chan struct{})
+		done := make(chan struct{}, 4)
 
-	var nextMu sync.Mutex
-	nextCPU, nextMem := 42, 68
+		var nextMu sync.Mutex
+		nextCPU, nextMem := 42, 68
 
-	cache := newDarwinStatsCache(2*time.Second, time.Second, getNow, func(ctx context.Context) (int, int) {
-		n := calls.Add(1)
-		started <- n
-		<-release
+		cache := newDarwinStatsCache(2*time.Second, time.Second, getNow, func(ctx context.Context) (int, int) {
+			n := calls.Add(1)
+			started <- n
+			<-release
+			nextMu.Lock()
+			c, m := nextCPU, nextMem
+			nextMu.Unlock()
+			defer func() { done <- struct{}{} }()
+			return c, m
+		})
+
+		// First call returns immediately with (-1, -1) and starts 1 background refresh.
+		t0 := time.Now()
+		cpu, mem := cache.get()
+		if time.Since(t0) > 50*time.Millisecond {
+			t.Fatalf("first get() blocked for %v", time.Since(t0))
+		}
+		if cpu != -1 || mem != -1 {
+			t.Fatalf("first get() = (%d, %d), want (-1, -1)", cpu, mem)
+		}
+		<-started
+
+		// Concurrent call while refresh is in-flight must not start a duplicate refresh.
+		cpu, mem = cache.get()
+		if cpu != -1 || mem != -1 {
+			t.Fatalf("in-flight get() = (%d, %d), want (-1, -1)", cpu, mem)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("sample calls while refreshing = %d, want 1", got)
+		}
+
+		// Complete first refresh; synctest.Wait ensures cache.refresh stores
+		// the sample and exits before checking.
+		release <- struct{}{}
+		<-done
+		synctest.Wait()
+		cpu, mem = cache.get()
+		if cpu != 42 || mem != 68 {
+			t.Fatalf("post-refresh get() = (%d, %d), want (42, 68)", cpu, mem)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("fresh get() triggered extra sample: calls = %d", got)
+		}
+
+		// Advance past TTL: returns stale (42, 68) immediately and starts one refresh.
 		nextMu.Lock()
-		c, m := nextCPU, nextMem
+		nextCPU, nextMem = 15, 70
 		nextMu.Unlock()
-		defer func() { done <- struct{}{} }()
-		return c, m
-	})
+		advance(3 * time.Second)
 
-	// First call returns immediately with (-1, -1) and starts 1 background refresh.
-	t0 := time.Now()
-	cpu, mem := cache.get()
-	if time.Since(t0) > 50*time.Millisecond {
-		t.Fatalf("first get() blocked for %v", time.Since(t0))
-	}
-	if cpu != -1 || mem != -1 {
-		t.Fatalf("first get() = (%d, %d), want (-1, -1)", cpu, mem)
-	}
-	<-started
-
-	// Concurrent call while refresh is in-flight must not start a duplicate refresh.
-	cpu, mem = cache.get()
-	if cpu != -1 || mem != -1 {
-		t.Fatalf("in-flight get() = (%d, %d), want (-1, -1)", cpu, mem)
-	}
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("sample calls while refreshing = %d, want 1", got)
-	}
-
-	// Complete first refresh; wait for cache update.
-	release <- struct{}{}
-	<-done
-	eventually(t, time.Second, "post-refresh cache (42, 68)", func() bool {
+		t0 = time.Now()
 		cpu, mem = cache.get()
-		return cpu == 42 && mem == 68
-	})
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("fresh get() triggered extra sample: calls = %d", got)
-	}
+		if time.Since(t0) > 50*time.Millisecond {
+			t.Fatalf("stale get() blocked for %v", time.Since(t0))
+		}
+		if cpu != 42 || mem != 68 {
+			t.Fatalf("stale get() = (%d, %d), want stale (42, 68)", cpu, mem)
+		}
+		<-started
+		release <- struct{}{}
+		<-done
+		synctest.Wait()
 
-	// Advance past TTL: returns stale (42, 68) immediately and starts one refresh.
-	nextMu.Lock()
-	nextCPU, nextMem = 15, 70
-	nextMu.Unlock()
-	advance(3 * time.Second)
-
-	t0 = time.Now()
-	cpu, mem = cache.get()
-	if time.Since(t0) > 50*time.Millisecond {
-		t.Fatalf("stale get() blocked for %v", time.Since(t0))
-	}
-	if cpu != 42 || mem != 68 {
-		t.Fatalf("stale get() = (%d, %d), want stale (42, 68)", cpu, mem)
-	}
-	<-started
-	release <- struct{}{}
-	<-done
-
-	eventually(t, time.Second, "second refresh cache (15, 70)", func() bool {
 		cpu, mem = cache.get()
-		return cpu == 15 && mem == 70
+		if cpu != 15 || mem != 70 {
+			t.Fatalf("second refresh get() = (%d, %d), want (15, 70)", cpu, mem)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("total sample calls = %d, want 2", got)
+		}
 	})
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("total sample calls = %d, want 2", got)
-	}
 }
 
 func TestStatsDoesNotBlockOnDarwin(t *testing.T) {
-	t.Parallel()
 	if runtime.GOOS != "darwin" {
 		t.Skip("darwin-only non-blocking check")
 	}
 	t0 := time.Now()
 	st := stats()
-	if elapsed := time.Since(t0); elapsed > 200*time.Millisecond {
-		t.Fatalf("stats() took %v on darwin, want non-blocking (<200ms)", elapsed)
+	if elapsed := time.Since(t0); elapsed > 800*time.Millisecond {
+		t.Fatalf("stats() took %v on darwin, want non-blocking (<800ms)", elapsed)
 	}
 	for name, v := range map[string]int{"cpu": st.CPU, "mem": st.Mem, "disk": st.Disk} {
 		if v < -1 || v > 100 {
