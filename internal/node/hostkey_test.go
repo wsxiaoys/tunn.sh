@@ -31,6 +31,285 @@ import (
 	"tunn.sh/internal/x/link/listener"
 )
 
+// hostKeyTestEnv holds isolated HOME/TUNN_DATA paths and an initialized
+// host_ed25519 keypair shared across hostkey E2E tests.
+type hostKeyTestEnv struct {
+	home        string
+	dataDir     string
+	cfgPath     string
+	incPath     string
+	hostKeyPath string
+	hostPub     ssh.PublicKey
+	hostKeyStr  string
+}
+
+func newHostKeyTestEnv(t *testing.T, savePrefs func(*prefs.Prefs)) *hostKeyTestEnv {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	dataDir := filepath.Join(home, ".local", "share", "tunn.sh")
+	t.Setenv("TUNN_DATA", dataDir)
+	hostKeyPath, _, hostPub, err := EnsureHostKey(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(home, ".ssh", "config")
+	env := &hostKeyTestEnv{
+		home:        home,
+		dataDir:     dataDir,
+		cfgPath:     cfgPath,
+		incPath:     sshconfig.IncludePath(cfgPath),
+		hostKeyPath: hostKeyPath,
+		hostPub:     hostPub,
+		hostKeyStr:  strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostPub))),
+	}
+	if savePrefs != nil {
+		p := prefs.Default()
+		p.SSHConfig = false
+		p.Skill = false
+		p.AutoUpdate = false
+		p.Node.Enabled = true
+		p.Node.UseHostKey = false
+		savePrefs(&p)
+		if err := prefs.Save(dataDir, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return env
+}
+
+type connectOnceFn = func(context.Context, Config, *innerServer, *listener.Listener, *bool, bool) error
+
+func (e *hostKeyTestEnv) runConfig(t *testing.T, connectOnce connectOnceFn) (Config, *lockedBuf) {
+	t.Helper()
+	logBuf := &lockedBuf{}
+	return Config{
+		Server:        "tunn.sh",
+		SSH:           []string{"ssh"},
+		StateDir:      t.TempDir(),
+		DataDir:       e.dataDir,
+		CacheDir:      t.TempDir(),
+		StunPrimary:   "off",
+		StunSecondary: "off",
+		Log:           logBuf,
+		hooks: &nodeHooks{
+			initialBackoff: time.Millisecond,
+			ssh443Mode:     func() string { return "off" },
+			connectOnce:    connectOnce,
+		},
+	}, logBuf
+}
+
+func newTestEd25519Key(t *testing.T) (ed25519.PrivateKey, ssh.PublicKey, string) {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := ssh.NewPublicKey(priv.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return priv, pub, strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub)))
+}
+
+func writeEncryptedTestKey(t *testing.T, path, passphrase string) {
+	t.Helper()
+	priv, _, _ := newTestEd25519Key(t)
+	encBlock, err := ssh.MarshalPrivateKeyWithPassphrase(priv, "", []byte(passphrase))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, pem.EncodeToMemory(encBlock), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeFakeSSHScript(t *testing.T, dir, name, script string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// waitUntil polls cond with a ticker until it returns true, ctx cancels, or
+// timeout elapses. Safe to call from helper goroutines (does not call t.Fatal).
+func waitUntil(ctx context.Context, timeout time.Duration, cond func() bool) bool {
+	if cond() {
+		return true
+	}
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return cond()
+		case <-ticker.C:
+			if cond() {
+				return true
+			}
+		case <-timer.C:
+			return cond()
+		}
+	}
+}
+
+func waitForUseHostKey(t *testing.T, dataDir string, timeout time.Duration) {
+	t.Helper()
+	eventually(t, timeout, "prefs.Node.UseHostKey=true", func() bool {
+		gp, err := prefs.Load(dataDir)
+		return err == nil && gp.Node.UseHostKey
+	})
+}
+
+func waitForTunnConf(t *testing.T, incPath string, check func(string) bool) string {
+	t.Helper()
+	var last string
+	eventually(t, 5*time.Second, "tunn.conf condition", func() bool {
+		b, err := os.ReadFile(incPath)
+		if err != nil {
+			return false
+		}
+		last = string(b)
+		return check(last)
+	})
+	return last
+}
+
+// waitHandshakeReady performs a synchronous yamux stream round-trip against
+// handshake()'s AcceptStream/serveStream loop. Because handshake() executes
+// TypeWelcome handling and shouldAutoRotateKey/sendRotateKey strictly before
+// entering AcceptStream(), receiving EOF on this unknown-kind barrier stream
+// proves all post-welcome startup actions have already executed (and any
+// TypeRotateKey written to ctrl is already buffered on the server's ctrl
+// stream).
+func waitHandshakeReady(sess *yamux.Session) error {
+	st, err := sess.OpenStream()
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if err := proto.WriteStreamHeader(st, "sync-barrier"); err != nil {
+		return err
+	}
+	_, err = io.Copy(io.Discard, st)
+	return err
+}
+
+// waitCtrlKeysBarrier sends a sentinel TypeKeys message (with SelfRestricted
+// nil so syncSSHConfigFromControl is a no-op) and waits until the node's
+// single-threaded ctrl-recv loop applies the sentinel key to srv.fps, proving
+// all earlier TypeWelcome/TypeKeys messages have finished processing.
+func waitCtrlKeysBarrier(ctx context.Context, ctrl *proto.Conn, srv *innerServer, barrierKeyStr, barrierFP string) bool {
+	if err := ctrl.Send(proto.Msg{
+		Type:           proto.TypeKeys,
+		AuthorizedKeys: []string{barrierKeyStr},
+	}); err != nil {
+		return false
+	}
+	return waitUntil(ctx, 5*time.Second, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return srv.fps[barrierFP]
+	})
+}
+
+type relayMockConn struct {
+	attempt int
+	cfg     Config
+	ctrl    *proto.Conn
+	sess    *yamux.Session
+	srv     *innerServer
+}
+
+// runRelayMock connects handshake() directly over an in-memory yamux pair to
+// serveFn, letting tests assert exact protocol messages and key rotation flows
+// deterministically without spawning OpenSSH.
+func runRelayMock(serveFn func(relayMockConn)) connectOnceFn {
+	var seq atomic.Int32
+	return func(ctx context.Context, cfg Config, srv *innerServer, direct *listener.Listener, connected *bool, fallback bool) error {
+		attempt := int(seq.Add(1))
+		c1, c2 := net.Pipe()
+		clientSess, err := yamux.Client(c1, yamuxcfg.Config())
+		if err != nil {
+			_ = c1.Close()
+			_ = c2.Close()
+			return err
+		}
+		serverSess, err := yamux.Server(c2, yamuxcfg.Config())
+		if err != nil {
+			_ = clientSess.Close()
+			_ = c2.Close()
+			return err
+		}
+		go func() {
+			<-ctx.Done()
+			_ = clientSess.Close()
+			_ = serverSess.Close()
+		}()
+		srvDone := make(chan struct{})
+		go func() {
+			defer close(srvDone)
+			defer serverSess.Close()
+			st, err := serverSess.AcceptStream()
+			if err != nil {
+				return
+			}
+			ctrl := proto.NewConn(st)
+			serveFn(relayMockConn{
+				attempt: attempt,
+				cfg:     cfg,
+				ctrl:    ctrl,
+				sess:    serverSess,
+				srv:     srv,
+			})
+		}()
+		err = handshake(clientSess, cfg, srv, direct, connected, fallback)
+		_ = clientSess.Close()
+		_ = serverSess.Close()
+		<-srvDone
+		return err
+	}
+}
+
+func splitTunnConfStanzas(t *testing.T, content string) (relayStanza, targetStanza string) {
+	t.Helper()
+	i := strings.Index(content, "Host *.tunn\n")
+	if i < 0 {
+		t.Fatalf("tunn.conf missing Host *.tunn stanza:\n%s", content)
+	}
+	return content[:i], content[i:]
+}
+
+func assertStanzaIdentity(t *testing.T, label, stanza, hostKeyPath string, wantPinned bool) {
+	t.Helper()
+	if !wantPinned {
+		for _, forbid := range []string{"IdentityFile", "IdentitiesOnly", "IdentityAgent"} {
+			if strings.Contains(stanza, forbid) {
+				t.Errorf("%s must omit %s:\n%s", label, forbid, stanza)
+			}
+		}
+		return
+	}
+	norm := strings.ReplaceAll(hostKeyPath, `\`, "/")
+	if strings.ContainsAny(norm, " \t") {
+		norm = `"` + norm + `"`
+	}
+	want := "  IdentityFile " + norm + "\n  IdentitiesOnly yes\n  IdentityAgent none\n"
+	if !strings.Contains(stanza, want) {
+		t.Errorf("%s missing isolated host_ed25519 directives %q:\n%s", label, want, stanza)
+	}
+}
+
 func TestEnsureHostKeyAndIsolatedSSHArgs(t *testing.T) {
 	t.Parallel()
 
@@ -104,21 +383,8 @@ func TestIsolatedUplinkAndSSH443IgnoreUserSSHConfig(t *testing.T) {
 
 	// Write a ~/.ssh/config with an IdentityAgent and a passphrase-protected key.
 	sshDir := filepath.Join(home, ".ssh")
-	if err := os.MkdirAll(sshDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	encBlock, err := ssh.MarshalPrivateKeyWithPassphrase(priv, "", []byte("secret"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	encKey := filepath.Join(sshDir, "id_ed25519")
-	if err := os.WriteFile(encKey, pem.EncodeToMemory(encBlock), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeEncryptedTestKey(t, encKey, "secret")
 	userCfg := "Host *\n  IdentityAgent /tmp/secretive.sock\n  IdentityFile " + encKey + "\n"
 	if err := os.WriteFile(filepath.Join(sshDir, "config"), []byte(userCfg), 0o600); err != nil {
 		t.Fatal(err)
@@ -186,52 +452,14 @@ func TestIsolatedUplinkAndSSH443IgnoreUserSSHConfig(t *testing.T) {
 	}
 }
 
-func splitTunnConfStanzas(t *testing.T, content string) (relayStanza, targetStanza string) {
-	t.Helper()
-	i := strings.Index(content, "Host *.tunn\n")
-	if i < 0 {
-		t.Fatalf("tunn.conf missing Host *.tunn stanza:\n%s", content)
-	}
-	return content[:i], content[i:]
-}
-
-func assertStanzaIdentity(t *testing.T, label, stanza, hostKeyPath string, wantPinned bool) {
-	t.Helper()
-	if !wantPinned {
-		for _, forbid := range []string{"IdentityFile", "IdentitiesOnly", "IdentityAgent"} {
-			if strings.Contains(stanza, forbid) {
-				t.Errorf("%s must omit %s:\n%s", label, forbid, stanza)
-			}
-		}
-		return
-	}
-	norm := strings.ReplaceAll(hostKeyPath, `\`, "/")
-	if strings.ContainsAny(norm, " \t") {
-		norm = `"` + norm + `"`
-	}
-	want := "  IdentityFile " + norm + "\n  IdentitiesOnly yes\n  IdentityAgent none\n"
-	if !strings.Contains(stanza, want) {
-		t.Errorf("%s missing isolated host_ed25519 directives %q:\n%s", label, want, stanza)
-	}
-}
-
 func TestInstallSSHConfigRoleAware(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-
-	dataDir := filepath.Join(home, ".local", "share", "tunn.sh")
-	t.Setenv("TUNN_DATA", dataDir)
-	hostKeyPath, _, _, err := EnsureHostKey(dataDir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	env := newHostKeyTestEnv(t, nil)
 
 	// 1. Restricted Device node: both Host tunn.sh and Host *.tunn omit identity directives.
 	cfgDeviceRestricted := Config{
 		Server:         "tunn.sh",
 		SSH:            []string{"ssh"},
-		DataDir:        dataDir,
+		DataDir:        env.dataDir,
 		UseHostKey:     true,
 		HasLocalDevice: true,
 		NoSSHIdentity:  true,
@@ -245,8 +473,8 @@ func TestInstallSSHConfigRoleAware(t *testing.T) {
 		t.Fatal(err)
 	}
 	relayPart, targetPart := splitTunnConfStanzas(t, string(incBytes))
-	assertStanzaIdentity(t, "device_restricted Host tunn.sh", relayPart, hostKeyPath, false)
-	assertStanzaIdentity(t, "device_restricted Host *.tunn", targetPart, hostKeyPath, false)
+	assertStanzaIdentity(t, "device_restricted Host tunn.sh", relayPart, env.hostKeyPath, false)
+	assertStanzaIdentity(t, "device_restricted Host *.tunn", targetPart, env.hostKeyPath, false)
 	if !strings.Contains(string(incBytes), "ProxyCommand ") || !strings.Contains(string(incBytes), "ServerAliveInterval 0") {
 		t.Fatalf("Device/Restricted tunn.conf missing routing directives:\n%s", string(incBytes))
 	}
@@ -256,7 +484,7 @@ func TestInstallSSHConfigRoleAware(t *testing.T) {
 	cfgDeviceUnrestricted := Config{
 		Server:         "tunn.sh",
 		SSH:            []string{"ssh"},
-		DataDir:        dataDir,
+		DataDir:        env.dataDir,
 		UseHostKey:     true,
 		HasLocalDevice: true,
 		NoSSHIdentity:  false,
@@ -269,14 +497,14 @@ func TestInstallSSHConfigRoleAware(t *testing.T) {
 		t.Fatal(err)
 	}
 	relayPart, targetPart = splitTunnConfStanzas(t, string(incBytes))
-	assertStanzaIdentity(t, "device_unrestricted Host tunn.sh", relayPart, hostKeyPath, false)
-	assertStanzaIdentity(t, "device_unrestricted Host *.tunn", targetPart, hostKeyPath, true)
+	assertStanzaIdentity(t, "device_unrestricted Host tunn.sh", relayPart, env.hostKeyPath, false)
+	assertStanzaIdentity(t, "device_unrestricted Host *.tunn", targetPart, env.hostKeyPath, true)
 
 	// 3. Non-restricted headless node: both Host tunn.sh and Host *.tunn pin isolated host_ed25519.
 	cfgHeadless := Config{
 		Server:        "tunn.sh",
 		SSH:           []string{"ssh"},
-		DataDir:       dataDir,
+		DataDir:       env.dataDir,
 		UseHostKey:    true,
 		NoSSHIdentity: false,
 	}
@@ -288,52 +516,8 @@ func TestInstallSSHConfigRoleAware(t *testing.T) {
 		t.Fatal(err)
 	}
 	relayPart, targetPart = splitTunnConfStanzas(t, string(incBytes))
-	assertStanzaIdentity(t, "headless Host tunn.sh", relayPart, hostKeyPath, true)
-	assertStanzaIdentity(t, "headless Host *.tunn", targetPart, hostKeyPath, true)
-}
-
-// runRelayMock connects handshake() directly over an in-memory yamux pair to
-// serveFn, letting tests assert exact protocol messages and key rotation flows
-// deterministically without spawning OpenSSH.
-func runRelayMock(serveFn func(t *testing.T, attempt int, cfg Config, ctrl *proto.Conn, sess *yamux.Session)) func(context.Context, Config, *innerServer, *listener.Listener, *bool, bool) error {
-	var seq atomic.Int32
-	return func(ctx context.Context, cfg Config, srv *innerServer, direct *listener.Listener, connected *bool, fallback bool) error {
-		attempt := int(seq.Add(1))
-		c1, c2 := net.Pipe()
-		clientSess, err := yamux.Client(c1, yamuxcfg.Config())
-		if err != nil {
-			_ = c1.Close()
-			_ = c2.Close()
-			return err
-		}
-		serverSess, err := yamux.Server(c2, yamuxcfg.Config())
-		if err != nil {
-			_ = clientSess.Close()
-			_ = c2.Close()
-			return err
-		}
-		go func() {
-			<-ctx.Done()
-			_ = clientSess.Close()
-			_ = serverSess.Close()
-		}()
-		srvDone := make(chan struct{})
-		go func() {
-			defer close(srvDone)
-			defer serverSess.Close()
-			st, err := serverSess.AcceptStream()
-			if err != nil {
-				return
-			}
-			ctrl := proto.NewConn(st)
-			serveFn(nil, attempt, cfg, ctrl, serverSess)
-		}()
-		err = handshake(clientSess, cfg, srv, direct, connected, fallback)
-		_ = clientSess.Close()
-		_ = serverSess.Close()
-		<-srvDone
-		return err
-	}
+	assertStanzaIdentity(t, "headless Host tunn.sh", relayPart, env.hostKeyPath, true)
+	assertStanzaIdentity(t, "headless Host *.tunn", targetPart, env.hostKeyPath, true)
 }
 
 func TestLegacyAutoMigrationE2E(t *testing.T) {
@@ -399,44 +583,14 @@ func TestLegacyAutoMigrationE2E(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			home := t.TempDir()
-			t.Setenv("HOME", home)
-			t.Setenv("USERPROFILE", home)
-
-			dataDir := filepath.Join(home, ".local", "share", "tunn.sh")
-			t.Setenv("TUNN_DATA", dataDir)
-			hostKeyPath, _, hostPub, err := EnsureHostKey(dataDir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			hostKeyStr := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostPub)))
-
-			// Legacy user key (different from host_ed25519).
-			_, legacyPriv, err := ed25519.GenerateKey(rand.Reader)
-			if err != nil {
-				t.Fatal(err)
-			}
-			legacyPub, err := ssh.NewPublicKey(legacyPriv.Public())
-			if err != nil {
-				t.Fatal(err)
-			}
-			legacyKeyStr := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(legacyPub)))
-
-			// Seed legacy prefs: Node.Enabled=true, UseHostKey=false.
-			p := prefs.Default()
-			p.SSHConfig = tc.sshConfigEnabled
-			p.Skill = false
-			p.AutoUpdate = false
-			p.Node.Enabled = true
-			p.Node.UseHostKey = false
-			if err := prefs.Save(dataDir, p); err != nil {
-				t.Fatal(err)
-			}
+			env := newHostKeyTestEnv(t, func(p *prefs.Prefs) {
+				p.SSHConfig = tc.sshConfigEnabled
+			})
+			_, _, legacyKeyStr := newTestEd25519Key(t)
 
 			// Seed legacy tunn.conf with legacy IdentityFile when ssh_config is enabled.
-			cfgPath := filepath.Join(home, ".ssh", "config")
 			if tc.sshConfigEnabled {
-				if _, err := sshconfig.Install(cfgPath, "tunn.sh", "", "~/.ssh/id_ed25519", true, ""); err != nil {
+				if _, err := sshconfig.Install(env.cfgPath, "tunn.sh", "", "~/.ssh/id_ed25519", true, ""); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -457,23 +611,23 @@ func TestLegacyAutoMigrationE2E(t *testing.T) {
 			)
 			reconnectedCh := make(chan struct{}, 1)
 
-			connectOnce := runRelayMock(func(_ *testing.T, attempt int, cfg Config, ctrl *proto.Conn, sess *yamux.Session) {
-				hello, err := ctrl.Recv()
+			connectOnce := runRelayMock(func(mc relayMockConn) {
+				hello, err := mc.ctrl.Recv()
 				if err != nil || hello.Type != proto.TypeHello {
 					return
 				}
 				mu.Lock()
-				attempts = attempt
-				if attempt == 1 {
-					attempt1UseHostKey = useHostKeyActive(cfg)
-				} else if attempt == 2 {
-					attempt2UseHostKey = useHostKeyActive(cfg)
-					attempt2Effective = effectiveSSH(cfg)
+				attempts = mc.attempt
+				if mc.attempt == 1 {
+					attempt1UseHostKey = useHostKeyActive(mc.cfg)
+				} else if mc.attempt == 2 {
+					attempt2UseHostKey = useHostKeyActive(mc.cfg)
+					attempt2Effective = effectiveSSH(mc.cfg)
 				}
 				mu.Unlock()
 
-				if attempt == 1 {
-					_ = ctrl.Send(proto.Msg{
+				if mc.attempt == 1 {
+					_ = mc.ctrl.Send(proto.Msg{
 						Type:            proto.TypeWelcome,
 						Version:         proto.Version,
 						Room:            roomID,
@@ -483,7 +637,7 @@ func TestLegacyAutoMigrationE2E(t *testing.T) {
 					})
 					var msg proto.Msg
 					for {
-						m, rerr := ctrl.Recv()
+						m, rerr := mc.ctrl.Recv()
 						if rerr != nil {
 							return
 						}
@@ -496,15 +650,15 @@ func TestLegacyAutoMigrationE2E(t *testing.T) {
 					rawSig, decErr := base64.StdEncoding.DecodeString(msg.Sig)
 					var sig ssh.Signature
 					unmErr := ssh.Unmarshal(rawSig, &sig)
-					transcript := proto.RotateKeyTranscript(roomID, legacyKeyStr, hostKeyStr, challenge)
+					transcript := proto.RotateKeyTranscript(roomID, legacyKeyStr, env.hostKeyStr, challenge)
 					if decErr == nil && unmErr == nil &&
 						msg.Challenge == challenge &&
-						msg.NewKey == hostKeyStr &&
-						hostPub.Verify(transcript, &sig) == nil {
+						msg.NewKey == env.hostKeyStr &&
+						env.hostPub.Verify(transcript, &sig) == nil {
 						mu.Lock()
 						rotateVerified = true
 						mu.Unlock()
-						_ = ctrl.Send(proto.Msg{
+						_ = mc.ctrl.Send(proto.Msg{
 							Type:       proto.TypeRotateKeyAck,
 							OK:         true,
 							IsDevice:   tc.isDevice,
@@ -514,18 +668,18 @@ func TestLegacyAutoMigrationE2E(t *testing.T) {
 					}
 					select {
 					case <-ctx.Done():
-					case <-sess.CloseChan():
+					case <-mc.sess.CloseChan():
 					}
 					return
 				}
 
 				// Attempt 2: connected on rotated host_ed25519.
-				_ = ctrl.Send(proto.Msg{
+				_ = mc.ctrl.Send(proto.Msg{
 					Type:            proto.TypeWelcome,
 					Version:         proto.Version,
 					Room:            roomID,
 					Name:            "workstation-a",
-					NodeKey:         hostKeyStr,
+					NodeKey:         env.hostKeyStr,
 					RotateChallenge: "chal-2",
 				})
 				select {
@@ -535,22 +689,7 @@ func TestLegacyAutoMigrationE2E(t *testing.T) {
 				<-ctx.Done()
 			})
 
-			logBuf := &lockedBuf{}
-			cfg := Config{
-				Server:        "tunn.sh",
-				SSH:           []string{"ssh"},
-				StateDir:      t.TempDir(),
-				DataDir:       dataDir,
-				CacheDir:      t.TempDir(),
-				StunPrimary:   "off",
-				StunSecondary: "off",
-				Log:           logBuf,
-				hooks: &nodeHooks{
-					initialBackoff: time.Millisecond,
-					ssh443Mode:     func() string { return "off" },
-					connectOnce:    connectOnce,
-				},
-			}
+			cfg, logBuf := env.runConfig(t, connectOnce)
 
 			done := make(chan error, 1)
 			go func() { done <- Run(ctx, cfg) }()
@@ -576,12 +715,12 @@ func TestLegacyAutoMigrationE2E(t *testing.T) {
 			if !attempt2UseHostKey {
 				t.Error("attempt 2 did not reconnect with useHostKeyActive=true")
 			}
-			wantEff := HostKeySSHArgs("ssh", hostKeyPath)
+			wantEff := HostKeySSHArgs("ssh", env.hostKeyPath)
 			if !slices.Equal(attempt2Effective, wantEff) {
 				t.Errorf("attempt 2 effectiveSSH = %#v, want %#v", attempt2Effective, wantEff)
 			}
 
-			gotPrefs, err := prefs.Load(dataDir)
+			gotPrefs, err := prefs.Load(env.dataDir)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -595,13 +734,12 @@ func TestLegacyAutoMigrationE2E(t *testing.T) {
 				t.Errorf("prefs.Node.HasLocalDevice = %v, want %v", gotPrefs.Node.HasLocalDevice, tc.wantHasLocalDevice)
 			}
 
-			incPath := sshconfig.IncludePath(cfgPath)
 			if !tc.sshConfigEnabled {
-				if _, err := os.Stat(incPath); !os.IsNotExist(err) {
+				if _, err := os.Stat(env.incPath); !os.IsNotExist(err) {
 					t.Errorf("tunn.conf should not be created when prefs.SSHConfig=false")
 				}
 			} else {
-				incBytes, err := os.ReadFile(incPath)
+				incBytes, err := os.ReadFile(env.incPath)
 				if err != nil {
 					t.Fatalf("read tunn.conf: %v", err)
 				}
@@ -609,55 +747,32 @@ func TestLegacyAutoMigrationE2E(t *testing.T) {
 					t.Errorf("tunn.conf still contains legacy id_ed25519:\n%s", string(incBytes))
 				}
 				relayPart, targetPart := splitTunnConfStanzas(t, string(incBytes))
-				assertStanzaIdentity(t, tc.name+" Host tunn.sh", relayPart, hostKeyPath, tc.wantRelayPinned)
-				assertStanzaIdentity(t, tc.name+" Host *.tunn", targetPart, hostKeyPath, tc.wantTargetPinned)
+				assertStanzaIdentity(t, tc.name+" Host tunn.sh", relayPart, env.hostKeyPath, tc.wantRelayPinned)
+				assertStanzaIdentity(t, tc.name+" Host *.tunn", targetPart, env.hostKeyPath, tc.wantTargetPinned)
 			}
 		})
 	}
 }
 
 func TestLegacyAutoMigrationDeclinedDoesNotLoop(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-
-	dataDir := filepath.Join(home, ".local", "share", "tunn.sh")
-	t.Setenv("TUNN_DATA", dataDir)
-	if _, _, _, err := EnsureHostKey(dataDir); err != nil {
-		t.Fatal(err)
-	}
-	p := prefs.Default()
-	p.SSHConfig = false
-	p.Skill = false
-	p.AutoUpdate = false
-	p.Node.Enabled = true
-	p.Node.UseHostKey = false
-	if err := prefs.Save(dataDir, p); err != nil {
-		t.Fatal(err)
-	}
-
-	_, legacyPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacyPub, err := ssh.NewPublicKey(legacyPriv.Public())
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacyKeyStr := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(legacyPub)))
+	env := newHostKeyTestEnv(t, func(*prefs.Prefs) {})
+	_, _, legacyKeyStr := newTestEd25519Key(t)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	var rotateCount atomic.Int32
-	secondWelcome := make(chan struct{}, 1)
+	var (
+		rotateCount   atomic.Int32
+		secondWelcome = make(chan struct{}, 1)
+		logBuf        *lockedBuf
+	)
 
-	connectOnce := runRelayMock(func(_ *testing.T, attempt int, _ Config, ctrl *proto.Conn, sess *yamux.Session) {
-		hello, err := ctrl.Recv()
+	connectOnce := runRelayMock(func(mc relayMockConn) {
+		hello, err := mc.ctrl.Recv()
 		if err != nil || hello.Type != proto.TypeHello {
 			return
 		}
-		_ = ctrl.Send(proto.Msg{
+		_ = mc.ctrl.Send(proto.Msg{
 			Type:            proto.TypeWelcome,
 			Version:         proto.Version,
 			Room:            "calm-otter-42",
@@ -665,15 +780,15 @@ func TestLegacyAutoMigrationDeclinedDoesNotLoop(t *testing.T) {
 			NodeKey:         legacyKeyStr,
 			RotateChallenge: "chal-declined",
 		})
-		if attempt == 1 {
+		if mc.attempt == 1 {
 			for {
-				msg, rerr := ctrl.Recv()
+				msg, rerr := mc.ctrl.Recv()
 				if rerr != nil {
 					return
 				}
 				if msg.Type == proto.TypeRotateKey {
 					rotateCount.Add(1)
-					_ = ctrl.Send(proto.Msg{
+					_ = mc.ctrl.Send(proto.Msg{
 						Type:  proto.TypeRotateKeyAck,
 						OK:    false,
 						Error: "key already registered",
@@ -681,16 +796,21 @@ func TestLegacyAutoMigrationDeclinedDoesNotLoop(t *testing.T) {
 					break
 				}
 			}
-			// Keep session open briefly, then simulate a network blip to verify
-			// reconnect within the same process does NOT retry TypeRotateKey.
-			time.Sleep(80 * time.Millisecond)
-			_ = sess.Close()
+			// Wait until handleRotateKeyAck has processed the declined ack and
+			// logged it, then close the session to simulate a reconnect blip.
+			waitUntil(ctx, 5*time.Second, func() bool {
+				return strings.Contains(logBuf.String(), "declined (key already registered)")
+			})
+			_ = mc.sess.Close()
 			return
 		}
-		// Attempt 2: listen for any unexpected second TypeRotateKey.
+		// Attempt 2: listen for any unexpected second TypeRotateKey, synchronize
+		// past handshake()'s post-welcome auto-rotate check, and drain ctrl on exit.
+		ctrlDone := make(chan struct{})
 		go func() {
+			defer close(ctrlDone)
 			for {
-				msg, rerr := ctrl.Recv()
+				msg, rerr := mc.ctrl.Recv()
 				if rerr != nil {
 					return
 				}
@@ -699,30 +819,20 @@ func TestLegacyAutoMigrationDeclinedDoesNotLoop(t *testing.T) {
 				}
 			}
 		}()
-		time.Sleep(80 * time.Millisecond)
-		select {
-		case secondWelcome <- struct{}{}:
-		default:
+		if err := waitHandshakeReady(mc.sess); err == nil {
+			select {
+			case secondWelcome <- struct{}{}:
+			default:
+			}
 		}
 		<-ctx.Done()
+		_ = mc.sess.Close()
+		<-ctrlDone
 	})
 
-	logBuf := &lockedBuf{}
-	cfg := Config{
-		Server:        "tunn.sh",
-		SSH:           []string{"ssh"},
-		StateDir:      t.TempDir(),
-		DataDir:       dataDir,
-		CacheDir:      t.TempDir(),
-		StunPrimary:   "off",
-		StunSecondary: "off",
-		Log:           logBuf,
-		hooks: &nodeHooks{
-			initialBackoff: 5 * time.Millisecond,
-			ssh443Mode:     func() string { return "off" },
-			connectOnce:    connectOnce,
-		},
-	}
+	var cfg Config
+	cfg, logBuf = env.runConfig(t, connectOnce)
+	cfg.hooks.initialBackoff = 5 * time.Millisecond
 
 	done := make(chan error, 1)
 	go func() { done <- Run(ctx, cfg) }()
@@ -742,7 +852,7 @@ func TestLegacyAutoMigrationDeclinedDoesNotLoop(t *testing.T) {
 	if !strings.Contains(logBuf.String(), "declined (key already registered)") {
 		t.Fatalf("expected declined warning in log:\n%s", logBuf.String())
 	}
-	gotPrefs, _ := prefs.Load(dataDir)
+	gotPrefs, _ := prefs.Load(env.dataDir)
 	if gotPrefs.Node.UseHostKey {
 		t.Fatal("prefs.Node.UseHostKey must remain false when rotation is declined")
 	}
@@ -769,30 +879,11 @@ func TestCrashRecoveryE2E(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			home := t.TempDir()
-			t.Setenv("HOME", home)
-			t.Setenv("USERPROFILE", home)
-
-			dataDir := filepath.Join(home, ".local", "share", "tunn.sh")
-			t.Setenv("TUNN_DATA", dataDir)
-			hostKeyPath, _, hostPub, err := EnsureHostKey(dataDir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			hostKeyStr := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostPub)))
-
 			// Local prefs still have UseHostKey=false (simulating crash right after server RotateNodeKey).
-			p := prefs.Default()
-			p.SSHConfig = true
-			p.Skill = false
-			p.AutoUpdate = false
-			p.Node.Enabled = true
-			p.Node.UseHostKey = false
-			if err := prefs.Save(dataDir, p); err != nil {
-				t.Fatal(err)
-			}
-			cfgPath := filepath.Join(home, ".ssh", "config")
-			if _, err := sshconfig.Install(cfgPath, "tunn.sh", "", "~/.ssh/id_ed25519", true, ""); err != nil {
+			env := newHostKeyTestEnv(t, func(p *prefs.Prefs) {
+				p.SSHConfig = true
+			})
+			if _, err := sshconfig.Install(env.cfgPath, "tunn.sh", "", "~/.ssh/id_ed25519", true, ""); err != nil {
 				t.Fatal(err)
 			}
 
@@ -803,17 +894,17 @@ func TestCrashRecoveryE2E(t *testing.T) {
 			var attempts atomic.Int32
 			var probeUsedHostKey atomic.Bool
 
-			relayMock := runRelayMock(func(_ *testing.T, _ int, _ Config, ctrl *proto.Conn, _ *yamux.Session) {
-				hello, err := ctrl.Recv()
+			relayMock := runRelayMock(func(mc relayMockConn) {
+				hello, err := mc.ctrl.Recv()
 				if err != nil || hello.Type != proto.TypeHello {
 					return
 				}
-				_ = ctrl.Send(proto.Msg{
+				_ = mc.ctrl.Send(proto.Msg{
 					Type:            proto.TypeWelcome,
 					Version:         proto.Version,
 					Room:            "calm-otter-42",
 					Name:            "box",
-					NodeKey:         hostKeyStr,
+					NodeKey:         env.hostKeyStr,
 					SignalStream:    true,
 					RotateChallenge: "chal-after-crash",
 				})
@@ -836,22 +927,7 @@ func TestCrashRecoveryE2E(t *testing.T) {
 				return relayMock(ctx, cfg, srv, direct, connected, fallback)
 			}
 
-			logBuf := &lockedBuf{}
-			cfg := Config{
-				Server:        "tunn.sh",
-				SSH:           []string{"ssh"},
-				StateDir:      t.TempDir(),
-				DataDir:       dataDir,
-				CacheDir:      t.TempDir(),
-				StunPrimary:   "off",
-				StunSecondary: "off",
-				Log:           logBuf,
-				hooks: &nodeHooks{
-					initialBackoff: time.Millisecond,
-					ssh443Mode:     func() string { return "off" },
-					connectOnce:    connectOnce,
-				},
-			}
+			cfg, logBuf := env.runConfig(t, connectOnce)
 
 			done := make(chan error, 1)
 			go func() { done <- Run(ctx, cfg) }()
@@ -861,14 +937,7 @@ func TestCrashRecoveryE2E(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatalf("crash recovery did not succeed:\n%s", logBuf.String())
 			}
-			// Wait briefly for completeCrashRecovery to finish persisting prefs.
-			deadline := time.Now().Add(2 * time.Second)
-			for time.Now().Before(deadline) {
-				if gp, err := prefs.Load(dataDir); err == nil && gp.Node.UseHostKey {
-					break
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
+			waitForUseHostKey(t, env.dataDir, 2*time.Second)
 			cancel()
 			if err := <-done; err != nil {
 				t.Fatalf("Run returned %v, want nil", err)
@@ -877,18 +946,18 @@ func TestCrashRecoveryE2E(t *testing.T) {
 			if !probeUsedHostKey.Load() {
 				t.Fatal("probe attempt did not activate useHostKeyActive")
 			}
-			gotPrefs, err := prefs.Load(dataDir)
+			gotPrefs, err := prefs.Load(env.dataDir)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if !gotPrefs.Node.UseHostKey {
 				t.Fatalf("prefs.Node.UseHostKey = false after crash recovery, want true")
 			}
-			incBytes, err := os.ReadFile(sshconfig.IncludePath(cfgPath))
+			incBytes, err := os.ReadFile(env.incPath)
 			if err != nil {
 				t.Fatal(err)
 			}
-			wantID := "IdentityFile " + strings.ReplaceAll(hostKeyPath, `\`, "/")
+			wantID := "IdentityFile " + strings.ReplaceAll(env.hostKeyPath, `\`, "/")
 			if !strings.Contains(string(incBytes), wantID) {
 				t.Fatalf("crash recovery did not refresh tunn.conf to %q:\n%s", wantID, string(incBytes))
 			}
@@ -897,41 +966,13 @@ func TestCrashRecoveryE2E(t *testing.T) {
 }
 
 func TestCrashRecoveryRevokedNodeExitsCleanly(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-
-	dataDir := filepath.Join(home, ".local", "share", "tunn.sh")
-	t.Setenv("TUNN_DATA", dataDir)
-	if _, _, _, err := EnsureHostKey(dataDir); err != nil {
-		t.Fatal(err)
-	}
-	p := prefs.Default()
-	p.Node.Enabled = true
-	p.Node.UseHostKey = false
-	if err := prefs.Save(dataDir, p); err != nil {
-		t.Fatal(err)
-	}
+	env := newHostKeyTestEnv(t, func(*prefs.Prefs) {})
 
 	var attempts atomic.Int32
-	cfg := Config{
-		Server:        "tunn.sh",
-		SSH:           []string{"ssh"},
-		StateDir:      t.TempDir(),
-		DataDir:       dataDir,
-		CacheDir:      t.TempDir(),
-		StunPrimary:   "off",
-		StunSecondary: "off",
-		Log:           &lockedBuf{},
-		hooks: &nodeHooks{
-			initialBackoff: time.Millisecond,
-			ssh443Mode:     func() string { return "off" },
-			connectOnce: func(_ context.Context, _ Config, _ *innerServer, _ *listener.Listener, _ *bool, _ bool) error {
-				attempts.Add(1)
-				return &FatalError{Msg: "this key is not authorized as a node"}
-			},
-		},
-	}
+	cfg, _ := env.runConfig(t, func(_ context.Context, _ Config, _ *innerServer, _ *listener.Listener, _ *bool, _ bool) error {
+		attempts.Add(1)
+		return &FatalError{Msg: "this key is not authorized as a node"}
+	})
 
 	err := Run(context.Background(), cfg)
 	var fatal *FatalError
@@ -983,31 +1024,10 @@ func TestAutoRotateGuardsForegroundAndCustomSSH(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			home := t.TempDir()
-			t.Setenv("HOME", home)
-			t.Setenv("USERPROFILE", home)
-
-			dataDir := filepath.Join(home, ".local", "share", "tunn.sh")
-			t.Setenv("TUNN_DATA", dataDir)
-			if _, _, _, err := EnsureHostKey(dataDir); err != nil {
-				t.Fatal(err)
-			}
-			p := prefs.Default()
-			p.SSHConfig = false
-			p.Skill = false
-			p.AutoUpdate = false
-			p.Node.Enabled = tc.enabled
-			p.Node.UseHostKey = false
-			if err := prefs.Save(dataDir, p); err != nil {
-				t.Fatal(err)
-			}
-
-			_, legacyPriv, err := ed25519.GenerateKey(rand.Reader)
-			if err != nil {
-				t.Fatal(err)
-			}
-			legacyPub, _ := ssh.NewPublicKey(legacyPriv.Public())
-			legacyKeyStr := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(legacyPub)))
+			env := newHostKeyTestEnv(t, func(p *prefs.Prefs) {
+				p.Node.Enabled = tc.enabled
+			})
+			_, _, legacyKeyStr := newTestEd25519Key(t)
 
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -1015,12 +1035,12 @@ func TestAutoRotateGuardsForegroundAndCustomSSH(t *testing.T) {
 			var gotRotate atomic.Bool
 			welcomed := make(chan struct{}, 1)
 
-			connectOnce := runRelayMock(func(_ *testing.T, _ int, _ Config, ctrl *proto.Conn, _ *yamux.Session) {
-				hello, err := ctrl.Recv()
+			connectOnce := runRelayMock(func(mc relayMockConn) {
+				hello, err := mc.ctrl.Recv()
 				if err != nil || hello.Type != proto.TypeHello {
 					return
 				}
-				_ = ctrl.Send(proto.Msg{
+				_ = mc.ctrl.Send(proto.Msg{
 					Type:            proto.TypeWelcome,
 					Version:         proto.Version,
 					Room:            "calm-otter-42",
@@ -1028,9 +1048,11 @@ func TestAutoRotateGuardsForegroundAndCustomSSH(t *testing.T) {
 					NodeKey:         legacyKeyStr,
 					RotateChallenge: tc.challenge,
 				})
+				ctrlDone := make(chan struct{})
 				go func() {
+					defer close(ctrlDone)
 					for {
-						m, rerr := ctrl.Recv()
+						m, rerr := mc.ctrl.Recv()
 						if rerr != nil {
 							return
 						}
@@ -1039,30 +1061,20 @@ func TestAutoRotateGuardsForegroundAndCustomSSH(t *testing.T) {
 						}
 					}
 				}()
-				time.Sleep(80 * time.Millisecond)
-				select {
-				case welcomed <- struct{}{}:
-				default:
+				if err := waitHandshakeReady(mc.sess); err == nil {
+					select {
+					case welcomed <- struct{}{}:
+					default:
+					}
 				}
 				<-ctx.Done()
+				_ = mc.sess.Close()
+				<-ctrlDone
 			})
 
-			cfg := Config{
-				Server:        "tunn.sh",
-				SSH:           tc.sshCmd,
-				Foreground:    tc.foreground,
-				StateDir:      t.TempDir(),
-				DataDir:       dataDir,
-				CacheDir:      t.TempDir(),
-				StunPrimary:   "off",
-				StunSecondary: "off",
-				Log:           &lockedBuf{},
-				hooks: &nodeHooks{
-					initialBackoff: time.Millisecond,
-					ssh443Mode:     func() string { return "off" },
-					connectOnce:    connectOnce,
-				},
-			}
+			cfg, _ := env.runConfig(t, connectOnce)
+			cfg.SSH = tc.sshCmd
+			cfg.Foreground = tc.foreground
 
 			done := make(chan error, 1)
 			go func() { done <- Run(ctx, cfg) }()
@@ -1074,12 +1086,12 @@ func TestAutoRotateGuardsForegroundAndCustomSSH(t *testing.T) {
 			}
 			cancel()
 			if err := <-done; err != nil {
-				t.Fatalf("Run returned %v", err)
+				t.Fatalf("Run returned %v, want nil", err)
 			}
 			if gotRotate.Load() {
 				t.Fatalf("%s unexpectedly sent TypeRotateKey", tc.name)
 			}
-			gotPrefs, _ := prefs.Load(dataDir)
+			gotPrefs, _ := prefs.Load(env.dataDir)
 			if gotPrefs.Node.UseHostKey {
 				t.Fatalf("%s unexpectedly set prefs.Node.UseHostKey=true", tc.name)
 			}
@@ -1094,9 +1106,8 @@ func TestEnrollAndStderrStreamingUnix(t *testing.T) {
 
 	dir := t.TempDir()
 	argsFile := filepath.Join(dir, "ssh.args")
-	fakeSSH := filepath.Join(dir, "fake-ssh")
-	script := `#!/bin/sh
-printf '%s\n' "$@" > ` + shQuote(argsFile) + `
+	fakeSSH := writeFakeSSHScript(t, dir, "fake-ssh", `#!/bin/sh
+printf '%s\n' "$@" > `+shQuote(argsFile)+`
 mode="${FAKE_SSH_MODE:-ok}"
 if [ "$mode" = "wait_code" ]; then
   echo "tunn.sh: waiting for approval in room amber-fox-42 (key SHA256:testfp)..." >&2
@@ -1137,10 +1148,7 @@ if [ "$mode" = "fallback443_reject_hostkey" ]; then
   exit 255
 fi
 echo '{"name":"macbook","room":"amber-fox-42","restricted":true}'
-`
-	if err := os.WriteFile(fakeSSH, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+`)
 
 	dataDir := filepath.Join(dir, "data with spaces")
 
@@ -1300,10 +1308,7 @@ func TestRunOnceCapturesPermissionDeniedStderr(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			fakeSSH := filepath.Join(dir, "fake-ssh")
-			if err := os.WriteFile(fakeSSH, []byte(tc.script), 0o755); err != nil {
-				t.Fatal(err)
-			}
+			fakeSSH := writeFakeSSHScript(t, dir, "fake-ssh", tc.script)
 			hk, err := loadOrCreateHostKey(dir)
 			if err != nil {
 				t.Fatal(err)
@@ -1334,19 +1339,6 @@ func TestRunOnceCapturesPermissionDeniedStderr(t *testing.T) {
 }
 
 func TestCrashRecoveryRoleDetectionE2E(t *testing.T) {
-	newTestKey := func(t *testing.T) (ed25519.PrivateKey, string) {
-		t.Helper()
-		_, priv, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		pub, err := ssh.NewPublicKey(priv.Public())
-		if err != nil {
-			t.Fatal(err)
-		}
-		return priv, strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub)))
-	}
-
 	type testCase struct {
 		name              string
 		setupLocal        func(t *testing.T, home, cfgPath, dataDir string) (authorizedKeys []string)
@@ -1361,7 +1353,7 @@ func TestCrashRecoveryRoleDetectionE2E(t *testing.T) {
 		{
 			name: "device_workstation_file_key_in_authorized_keys",
 			setupLocal: func(t *testing.T, home, cfgPath, _ string) []string {
-				_, devKeyStr := newTestKey(t)
+				_, _, devKeyStr := newTestEd25519Key(t)
 				sshDir := filepath.Join(home, ".ssh")
 				if err := os.MkdirAll(sshDir, 0o700); err != nil {
 					t.Fatal(err)
@@ -1386,7 +1378,7 @@ func TestCrashRecoveryRoleDetectionE2E(t *testing.T) {
 				if runtime.GOOS == "windows" {
 					t.Skip("uses Unix ssh-agent socket")
 				}
-				devPriv, devKeyStr := newTestKey(t)
+				devPriv, _, devKeyStr := newTestEd25519Key(t)
 				if _, err := sshconfig.Install(cfgPath, "tunn.sh", "", "~/.ssh/nonexistent", true, ""); err != nil {
 					t.Fatal(err)
 				}
@@ -1427,7 +1419,7 @@ func TestCrashRecoveryRoleDetectionE2E(t *testing.T) {
 		{
 			name: "restricted_node_detected_via_noop_rotate",
 			setupLocal: func(t *testing.T, home, cfgPath, _ string) []string {
-				_, otherDevKey := newTestKey(t)
+				_, _, otherDevKey := newTestEd25519Key(t)
 				if _, err := sshconfig.Install(cfgPath, "tunn.sh", "", "~/.ssh/id_ed25519", true, ""); err != nil {
 					t.Fatal(err)
 				}
@@ -1442,7 +1434,7 @@ func TestCrashRecoveryRoleDetectionE2E(t *testing.T) {
 		{
 			name: "headless_non_restricted_detected_via_noop_rotate",
 			setupLocal: func(t *testing.T, home, cfgPath, _ string) []string {
-				_, otherDevKey := newTestKey(t)
+				_, _, otherDevKey := newTestEd25519Key(t)
 				if _, err := sshconfig.Install(cfgPath, "tunn.sh", "", "~/.ssh/id_ed25519", true, ""); err != nil {
 					t.Fatal(err)
 				}
@@ -1482,35 +1474,15 @@ func TestCrashRecoveryRoleDetectionE2E(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			home := t.TempDir()
-			t.Setenv("HOME", home)
-			t.Setenv("USERPROFILE", home)
 			t.Setenv("SSH_AUTH_SOCK", "")
-
-			dataDir := filepath.Join(home, ".local", "share", "tunn.sh")
-			t.Setenv("TUNN_DATA", dataDir)
-			hostKeyPath, _, hostPub, err := EnsureHostKey(dataDir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			hostKeyStr := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostPub)))
-
-			cfgPath := filepath.Join(home, ".ssh", "config")
-			authKeys := tc.setupLocal(t, home, cfgPath, dataDir)
-
 			// prefs.Device.Enabled is explicitly false (common for workstations without
 			// local proxy daemon) and UseHostKey is still false (pre-crash state).
-			p := prefs.Default()
-			p.SSHConfig = true
-			p.Skill = false
-			p.AutoUpdate = false
-			p.Device.Enabled = false
-			p.Node.Enabled = true
-			p.Node.UseHostKey = false
-			p.Node.NoSSHIdentity = false
-			if err := prefs.Save(dataDir, p); err != nil {
-				t.Fatal(err)
-			}
+			env := newHostKeyTestEnv(t, func(p *prefs.Prefs) {
+				p.SSHConfig = true
+				p.Device.Enabled = false
+				p.Node.NoSSHIdentity = false
+			})
+			authKeys := tc.setupLocal(t, env.home, env.cfgPath, env.dataDir)
 
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -1518,33 +1490,33 @@ func TestCrashRecoveryRoleDetectionE2E(t *testing.T) {
 			var attempts atomic.Int32
 			var noopRotateSeen atomic.Bool
 
-			relayMock := runRelayMock(func(_ *testing.T, _ int, _ Config, ctrl *proto.Conn, _ *yamux.Session) {
-				hello, err := ctrl.Recv()
+			relayMock := runRelayMock(func(mc relayMockConn) {
+				hello, err := mc.ctrl.Recv()
 				if err != nil || hello.Type != proto.TypeHello {
 					return
 				}
-				_ = ctrl.Send(proto.Msg{
+				_ = mc.ctrl.Send(proto.Msg{
 					Type:            proto.TypeWelcome,
 					Version:         proto.Version,
 					Room:            "calm-otter-42",
 					Name:            "node-1",
-					NodeKey:         hostKeyStr,
+					NodeKey:         env.hostKeyStr,
 					SignalStream:    tc.signalStream,
 					RotateChallenge: tc.rotateChallenge,
 					AuthorizedKeys:  authKeys,
 				})
 				if tc.replyNoopRotate {
 					for {
-						msg, rerr := ctrl.Recv()
+						msg, rerr := mc.ctrl.Recv()
 						if rerr != nil {
 							return
 						}
 						if msg.Type == proto.TypeRotateKey {
-							if msg.NewKey != hostKeyStr {
-								t.Errorf("no-op rotate NewKey = %q, want %q", msg.NewKey, hostKeyStr)
+							if msg.NewKey != env.hostKeyStr {
+								t.Errorf("no-op rotate NewKey = %q, want %q", msg.NewKey, env.hostKeyStr)
 							}
 							noopRotateSeen.Store(true)
-							_ = ctrl.Send(proto.Msg{
+							_ = mc.ctrl.Send(proto.Msg{
 								Type:       proto.TypeRotateKeyAck,
 								OK:         true,
 								IsDevice:   false,
@@ -1565,33 +1537,12 @@ func TestCrashRecoveryRoleDetectionE2E(t *testing.T) {
 				return relayMock(ctx, cfg, srv, direct, connected, fallback)
 			}
 
-			logBuf := &lockedBuf{}
-			cfg := Config{
-				Server:        "tunn.sh",
-				SSH:           []string{"ssh"},
-				StateDir:      t.TempDir(),
-				DataDir:       dataDir,
-				CacheDir:      t.TempDir(),
-				StunPrimary:   "off",
-				StunSecondary: "off",
-				Log:           logBuf,
-				hooks: &nodeHooks{
-					initialBackoff: time.Millisecond,
-					ssh443Mode:     func() string { return "off" },
-					connectOnce:    connectOnce,
-				},
-			}
+			cfg, logBuf := env.runConfig(t, connectOnce)
 
 			done := make(chan error, 1)
 			go func() { done <- Run(ctx, cfg) }()
 
-			deadline := time.Now().Add(5 * time.Second)
-			for time.Now().Before(deadline) {
-				if gp, err := prefs.Load(dataDir); err == nil && gp.Node.UseHostKey {
-					break
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
+			waitForUseHostKey(t, env.dataDir, 5*time.Second)
 			cancel()
 			if err := <-done; err != nil {
 				t.Fatalf("Run returned %v, want nil\n%s", err, logBuf.String())
@@ -1605,7 +1556,7 @@ func TestCrashRecoveryRoleDetectionE2E(t *testing.T) {
 				t.Fatalf("connect attempts = %d, want 2 (1 failed legacy + 1 recovered probe)", got)
 			}
 
-			gotPrefs, err := prefs.Load(dataDir)
+			gotPrefs, err := prefs.Load(env.dataDir)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1616,7 +1567,7 @@ func TestCrashRecoveryRoleDetectionE2E(t *testing.T) {
 				t.Fatalf("prefs.Node.NoSSHIdentity = %v, want %v", gotPrefs.Node.NoSSHIdentity, tc.wantNoSSHIdentity)
 			}
 
-			incBytes, err := os.ReadFile(sshconfig.IncludePath(cfgPath))
+			incBytes, err := os.ReadFile(env.incPath)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1625,7 +1576,7 @@ func TestCrashRecoveryRoleDetectionE2E(t *testing.T) {
 					t.Fatalf("expected routing-only tunn.conf (no IdentityFile), got:\n%s", string(incBytes))
 				}
 			} else {
-				wantID := "IdentityFile " + strings.ReplaceAll(hostKeyPath, `\`, "/")
+				wantID := "IdentityFile " + strings.ReplaceAll(env.hostKeyPath, `\`, "/")
 				if !strings.Contains(string(incBytes), wantID) {
 					t.Fatalf("expected %q in headless tunn.conf, got:\n%s", wantID, string(incBytes))
 				}
@@ -1639,114 +1590,54 @@ func TestCrashRecoveryPassphraseProtectedLegacyKey(t *testing.T) {
 		t.Skip("uses POSIX sh fake ssh in PATH for ssh -G")
 	}
 
-	setup := func(t *testing.T) (dataDir, encKeyPath string) {
+	setup := func(t *testing.T) (*hostKeyTestEnv, string) {
 		t.Helper()
-		home := t.TempDir()
-		t.Setenv("HOME", home)
-		t.Setenv("USERPROFILE", home)
 		t.Setenv("SSH_AUTH_SOCK", "")
+		env := newHostKeyTestEnv(t, func(*prefs.Prefs) {})
 
-		dataDir = filepath.Join(home, ".local", "share", "tunn.sh")
-		t.Setenv("TUNN_DATA", dataDir)
-		if _, _, _, err := EnsureHostKey(dataDir); err != nil {
-			t.Fatal(err)
-		}
-
-		_, legacyPriv, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		encBlock, err := ssh.MarshalPrivateKeyWithPassphrase(legacyPriv, "", []byte("secret"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		encKeyPath = filepath.Join(home, ".ssh", "id_ed25519")
-		if err := os.MkdirAll(filepath.Dir(encKeyPath), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(encKeyPath, pem.EncodeToMemory(encBlock), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		encKeyPath := filepath.Join(env.home, ".ssh", "id_ed25519")
+		writeEncryptedTestKey(t, encKeyPath, "secret")
 
 		// Shadow `ssh` in PATH so `ssh -G tunn.sh` resolves directly to encKeyPath
 		// while cfg.SSH remains default ["ssh"] (so IsDefaultSSH is true).
 		binDir := t.TempDir()
-		fakeSSH := filepath.Join(binDir, "ssh")
-		script := "#!/bin/sh\necho \"identityfile " + encKeyPath + "\"\n"
-		if err := os.WriteFile(fakeSSH, []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		writeFakeSSHScript(t, binDir, "ssh", "#!/bin/sh\necho \"identityfile "+encKeyPath+"\"\n")
 		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-		p := prefs.Default()
-		p.SSHConfig = false
-		p.Skill = false
-		p.AutoUpdate = false
-		p.Node.Enabled = true
-		p.Node.UseHostKey = false
-		if err := prefs.Save(dataDir, p); err != nil {
-			t.Fatal(err)
-		}
-		return dataDir, encKeyPath
+		return env, encKeyPath
 	}
 
 	t.Run("probe_succeeds", func(t *testing.T) {
-		dataDir, _ := setup(t)
-		_, _, hostPub, err := EnsureHostKey(dataDir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		hostKeyStr := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostPub)))
+		env, _ := setup(t)
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
 		var probeUsedHostKey atomic.Bool
-		relayMock := runRelayMock(func(_ *testing.T, _ int, _ Config, ctrl *proto.Conn, _ *yamux.Session) {
-			hello, err := ctrl.Recv()
+		relayMock := runRelayMock(func(mc relayMockConn) {
+			hello, err := mc.ctrl.Recv()
 			if err != nil || hello.Type != proto.TypeHello {
 				return
 			}
-			_ = ctrl.Send(proto.Msg{
+			_ = mc.ctrl.Send(proto.Msg{
 				Type:         proto.TypeWelcome,
 				Version:      proto.Version,
 				Room:         "calm-otter-42",
 				Name:         "box",
-				NodeKey:      hostKeyStr,
+				NodeKey:      env.hostKeyStr,
 				SignalStream: true,
 			})
 			<-ctx.Done()
 		})
 
-		cfg := Config{
-			Server:        "tunn.sh",
-			SSH:           []string{"ssh"},
-			StateDir:      t.TempDir(),
-			DataDir:       dataDir,
-			CacheDir:      t.TempDir(),
-			StunPrimary:   "off",
-			StunSecondary: "off",
-			Log:           &lockedBuf{},
-			hooks: &nodeHooks{
-				initialBackoff: time.Millisecond,
-				ssh443Mode:     func() string { return "off" },
-				connectOnce: func(ctx context.Context, cfg Config, srv *innerServer, direct *listener.Listener, connected *bool, fallback bool) error {
-					probeUsedHostKey.Store(useHostKeyActive(cfg))
-					return relayMock(ctx, cfg, srv, direct, connected, fallback)
-				},
-			},
-		}
+		cfg, _ := env.runConfig(t, func(ctx context.Context, cfg Config, srv *innerServer, direct *listener.Listener, connected *bool, fallback bool) error {
+			probeUsedHostKey.Store(useHostKeyActive(cfg))
+			return relayMock(ctx, cfg, srv, direct, connected, fallback)
+		})
 
 		done := make(chan error, 1)
 		go func() { done <- Run(ctx, cfg) }()
 
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			if gp, err := prefs.Load(dataDir); err == nil && gp.Node.UseHostKey {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
+		waitForUseHostKey(t, env.dataDir, 5*time.Second)
 		cancel()
 		if err := <-done; err != nil {
 			t.Fatalf("Run returned %v, want nil", err)
@@ -1754,33 +1645,19 @@ func TestCrashRecoveryPassphraseProtectedLegacyKey(t *testing.T) {
 		if !probeUsedHostKey.Load() {
 			t.Fatal("expected initial probe to activate useHostKeyActive")
 		}
-		gotPrefs, _ := prefs.Load(dataDir)
+		gotPrefs, _ := prefs.Load(env.dataDir)
 		if !gotPrefs.Node.UseHostKey {
 			t.Fatal("expected prefs.Node.UseHostKey=true after recovery")
 		}
 	})
 
 	t.Run("probe_fails_returns_original_check_identity_fatal", func(t *testing.T) {
-		dataDir, encKeyPath := setup(t)
+		env, encKeyPath := setup(t)
 		var attempts atomic.Int32
-		cfg := Config{
-			Server:        "tunn.sh",
-			SSH:           []string{"ssh"},
-			StateDir:      t.TempDir(),
-			DataDir:       dataDir,
-			CacheDir:      t.TempDir(),
-			StunPrimary:   "off",
-			StunSecondary: "off",
-			Log:           &lockedBuf{},
-			hooks: &nodeHooks{
-				initialBackoff: time.Millisecond,
-				ssh443Mode:     func() string { return "off" },
-				connectOnce: func(_ context.Context, _ Config, _ *innerServer, _ *listener.Listener, _ *bool, _ bool) error {
-					attempts.Add(1)
-					return &FatalError{Msg: "this key is not authorized as a node"}
-				},
-			},
-		}
+		cfg, _ := env.runConfig(t, func(_ context.Context, _ Config, _ *innerServer, _ *listener.Listener, _ *bool, _ bool) error {
+			attempts.Add(1)
+			return &FatalError{Msg: "this key is not authorized as a node"}
+		})
 		err := Run(context.Background(), cfg)
 		var fatal *FatalError
 		if !errors.As(err, &fatal) {
@@ -1798,53 +1675,36 @@ func TestCrashRecoveryPassphraseProtectedLegacyKey(t *testing.T) {
 func TestLiveSSHConfigSyncOnRestrictedToggle(t *testing.T) {
 	boolPtr := func(v bool) *bool { return &v }
 
-	waitTunnConf := func(t *testing.T, incPath string, check func(string) bool) string {
-		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
-		var last string
-		for time.Now().Before(deadline) {
-			if b, err := os.ReadFile(incPath); err == nil {
-				last = string(b)
-				if check(last) {
-					return last
+	newLivePushMock := func(ctx context.Context, welcome proto.Msg, pushCh <-chan proto.Msg) connectOnceFn {
+		return runRelayMock(func(mc relayMockConn) {
+			hello, err := mc.ctrl.Recv()
+			if err != nil || hello.Type != proto.TypeHello {
+				return
+			}
+			_ = mc.ctrl.Send(welcome)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case m := <-pushCh:
+					_ = mc.ctrl.Send(m)
 				}
 			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		t.Fatalf("timed out waiting for tunn.conf condition; last content:\n%s", last)
-		return ""
+		})
 	}
 
 	t.Run("device_node_toggles_restricted_live_preserving_clean_relay_host", func(t *testing.T) {
-		home := t.TempDir()
-		t.Setenv("HOME", home)
-		t.Setenv("USERPROFILE", home)
-		dataDir := filepath.Join(home, ".local", "share", "tunn.sh")
-		t.Setenv("TUNN_DATA", dataDir)
+		env := newHostKeyTestEnv(t, func(p *prefs.Prefs) {
+			p.SSHConfig = true
+			p.Node.UseHostKey = true
+			p.Node.HasLocalDevice = true
+			p.Node.NoSSHIdentity = true
+		})
 
-		hostKeyPath, _, _, err := EnsureHostKey(dataDir)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		p := prefs.Default()
-		p.SSHConfig = true
-		p.Skill = false
-		p.AutoUpdate = false
-		p.Node.Enabled = true
-		p.Node.UseHostKey = true
-		p.Node.HasLocalDevice = true
-		p.Node.NoSSHIdentity = true
-		if err := prefs.Save(dataDir, p); err != nil {
-			t.Fatal(err)
-		}
-
-		cfgPath := filepath.Join(home, ".ssh", "config")
-		incPath := sshconfig.IncludePath(cfgPath)
 		if _, err := InstallSSHConfig(Config{
 			Server:         "tunn.sh",
 			SSH:            []string{"ssh"},
-			DataDir:        dataDir,
+			DataDir:        env.dataDir,
 			UseHostKey:     true,
 			HasLocalDevice: true,
 			NoSSHIdentity:  true,
@@ -1853,7 +1713,7 @@ func TestLiveSSHConfigSyncOnRestrictedToggle(t *testing.T) {
 		}
 		// Record ~/.ssh/config mtime to verify live sync never rewrites it when Include exists.
 		past := time.Now().Add(-time.Minute).Truncate(time.Second)
-		if err := os.Chtimes(cfgPath, past, past); err != nil {
+		if err := os.Chtimes(env.cfgPath, past, past); err != nil {
 			t.Fatal(err)
 		}
 
@@ -1861,58 +1721,31 @@ func TestLiveSSHConfigSyncOnRestrictedToggle(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		relayMock := runRelayMock(func(_ *testing.T, _ int, _ Config, ctrl *proto.Conn, _ *yamux.Session) {
-			hello, err := ctrl.Recv()
-			if err != nil || hello.Type != proto.TypeHello {
-				return
-			}
-			// Server sees Node.Key (host_ed25519) != Device.Key (Secretive), so SelfIsDevice is false.
-			_ = ctrl.Send(proto.Msg{
-				Type:           proto.TypeWelcome,
-				Version:        proto.Version,
-				Room:           "calm-otter-42",
-				Name:           "macbook",
-				SelfRestricted: boolPtr(true),
-				SelfIsDevice:   boolPtr(false),
-			})
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case m := <-pushCh:
-					_ = ctrl.Send(m)
-				}
-			}
-		})
+		// Server sees Node.Key (host_ed25519) != Device.Key (Secretive), so SelfIsDevice is false.
+		relayMock := newLivePushMock(ctx, proto.Msg{
+			Type:           proto.TypeWelcome,
+			Version:        proto.Version,
+			Room:           "calm-otter-42",
+			Name:           "macbook",
+			SelfRestricted: boolPtr(true),
+			SelfIsDevice:   boolPtr(false),
+		}, pushCh)
 
-		cfg := Config{
-			Server:         "tunn.sh",
-			SSH:            []string{"ssh"},
-			StateDir:       t.TempDir(),
-			DataDir:        dataDir,
-			CacheDir:       t.TempDir(),
-			StunPrimary:    "off",
-			StunSecondary:  "off",
-			UseHostKey:     true,
-			HasLocalDevice: true,
-			NoSSHIdentity:  true,
-			Log:            &lockedBuf{},
-			hooks: &nodeHooks{
-				initialBackoff: time.Millisecond,
-				ssh443Mode:     func() string { return "off" },
-				connectOnce:    relayMock,
-			},
-		}
+		cfg, _ := env.runConfig(t, relayMock)
+		cfg.UseHostKey = true
+		cfg.HasLocalDevice = true
+		cfg.NoSSHIdentity = true
+
 		done := make(chan error, 1)
 		go func() { done <- Run(ctx, cfg) }()
 
 		// 1. Starts Restricted=true: neither stanza has IdentityFile.
-		initial := waitTunnConf(t, incPath, func(s string) bool {
+		initial := waitForTunnConf(t, env.incPath, func(s string) bool {
 			return strings.Contains(s, "Host *.tunn") && !strings.Contains(s, "IdentityFile")
 		})
 		r0, t0 := splitTunnConfStanzas(t, initial)
-		assertStanzaIdentity(t, "initial Host tunn.sh", r0, hostKeyPath, false)
-		assertStanzaIdentity(t, "initial Host *.tunn", t0, hostKeyPath, false)
+		assertStanzaIdentity(t, "initial Host tunn.sh", r0, env.hostKeyPath, false)
+		assertStanzaIdentity(t, "initial Host *.tunn", t0, env.hostKeyPath, false)
 
 		// 2. Admin toggles Restricted -> false: Host tunn.sh stays clean, Host *.tunn pins isolated host_ed25519.
 		pushCh <- proto.Msg{
@@ -1920,13 +1753,13 @@ func TestLiveSSHConfigSyncOnRestrictedToggle(t *testing.T) {
 			SelfRestricted: boolPtr(false),
 			SelfIsDevice:   boolPtr(false),
 		}
-		unrestricted := waitTunnConf(t, incPath, func(s string) bool {
+		unrestricted := waitForTunnConf(t, env.incPath, func(s string) bool {
 			return strings.Contains(s, "IdentityAgent none")
 		})
 		r1, t1 := splitTunnConfStanzas(t, unrestricted)
-		assertStanzaIdentity(t, "unrestricted Host tunn.sh", r1, hostKeyPath, false)
-		assertStanzaIdentity(t, "unrestricted Host *.tunn", t1, hostKeyPath, true)
-		if gp, err := prefs.Load(dataDir); err != nil || gp.Node.NoSSHIdentity || !gp.Node.HasLocalDevice {
+		assertStanzaIdentity(t, "unrestricted Host tunn.sh", r1, env.hostKeyPath, false)
+		assertStanzaIdentity(t, "unrestricted Host *.tunn", t1, env.hostKeyPath, true)
+		if gp, err := prefs.Load(env.dataDir); err != nil || gp.Node.NoSSHIdentity || !gp.Node.HasLocalDevice {
 			t.Fatalf("prefs after unrestrict = %+v (err=%v), want NoSSHIdentity=false HasLocalDevice=true", gp.Node, err)
 		}
 
@@ -1936,18 +1769,18 @@ func TestLiveSSHConfigSyncOnRestrictedToggle(t *testing.T) {
 			SelfRestricted: boolPtr(true),
 			SelfIsDevice:   boolPtr(false),
 		}
-		restrictedAgain := waitTunnConf(t, incPath, func(s string) bool {
+		restrictedAgain := waitForTunnConf(t, env.incPath, func(s string) bool {
 			return !strings.Contains(s, "IdentityFile")
 		})
 		r2, t2 := splitTunnConfStanzas(t, restrictedAgain)
-		assertStanzaIdentity(t, "re-restricted Host tunn.sh", r2, hostKeyPath, false)
-		assertStanzaIdentity(t, "re-restricted Host *.tunn", t2, hostKeyPath, false)
-		if gp, err := prefs.Load(dataDir); err != nil || !gp.Node.NoSSHIdentity || !gp.Node.HasLocalDevice {
+		assertStanzaIdentity(t, "re-restricted Host tunn.sh", r2, env.hostKeyPath, false)
+		assertStanzaIdentity(t, "re-restricted Host *.tunn", t2, env.hostKeyPath, false)
+		if gp, err := prefs.Load(env.dataDir); err != nil || !gp.Node.NoSSHIdentity || !gp.Node.HasLocalDevice {
 			t.Fatalf("prefs after re-restrict = %+v (err=%v), want NoSSHIdentity=true HasLocalDevice=true", gp.Node, err)
 		}
 
 		// ~/.ssh/config must not have been rewritten when Include was already present.
-		if fi, err := os.Stat(cfgPath); err != nil || !fi.ModTime().Equal(past) {
+		if fi, err := os.Stat(env.cfgPath); err != nil || !fi.ModTime().Equal(past) {
 			t.Fatalf("~/.ssh/config was unexpectedly rewritten (mtime=%v, want %v)", fi.ModTime(), past)
 		}
 
@@ -1958,85 +1791,39 @@ func TestLiveSSHConfigSyncOnRestrictedToggle(t *testing.T) {
 	})
 
 	t.Run("headless_node_toggles_both_blocks_live", func(t *testing.T) {
-		home := t.TempDir()
-		t.Setenv("HOME", home)
-		t.Setenv("USERPROFILE", home)
-		dataDir := filepath.Join(home, ".local", "share", "tunn.sh")
-		t.Setenv("TUNN_DATA", dataDir)
-
-		hostKeyPath, _, _, err := EnsureHostKey(dataDir)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		p := prefs.Default()
-		p.SSHConfig = true
-		p.Skill = false
-		p.AutoUpdate = false
-		p.Node.Enabled = true
-		p.Node.UseHostKey = true
-		p.Node.HasLocalDevice = false
-		p.Node.NoSSHIdentity = false
-		if err := prefs.Save(dataDir, p); err != nil {
-			t.Fatal(err)
-		}
-
-		cfgPath := filepath.Join(home, ".ssh", "config")
-		incPath := sshconfig.IncludePath(cfgPath)
+		env := newHostKeyTestEnv(t, func(p *prefs.Prefs) {
+			p.SSHConfig = true
+			p.Node.UseHostKey = true
+			p.Node.HasLocalDevice = false
+			p.Node.NoSSHIdentity = false
+		})
 
 		pushCh := make(chan proto.Msg, 4)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		relayMock := runRelayMock(func(_ *testing.T, _ int, _ Config, ctrl *proto.Conn, _ *yamux.Session) {
-			hello, err := ctrl.Recv()
-			if err != nil || hello.Type != proto.TypeHello {
-				return
-			}
-			_ = ctrl.Send(proto.Msg{
-				Type:           proto.TypeWelcome,
-				Version:        proto.Version,
-				Room:           "calm-otter-42",
-				Name:           "builder",
-				SelfRestricted: boolPtr(false),
-				SelfIsDevice:   boolPtr(false),
-			})
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case m := <-pushCh:
-					_ = ctrl.Send(m)
-				}
-			}
-		})
+		relayMock := newLivePushMock(ctx, proto.Msg{
+			Type:           proto.TypeWelcome,
+			Version:        proto.Version,
+			Room:           "calm-otter-42",
+			Name:           "builder",
+			SelfRestricted: boolPtr(false),
+			SelfIsDevice:   boolPtr(false),
+		}, pushCh)
 
-		cfg := Config{
-			Server:        "tunn.sh",
-			SSH:           []string{"ssh"},
-			StateDir:      t.TempDir(),
-			DataDir:       dataDir,
-			CacheDir:      t.TempDir(),
-			StunPrimary:   "off",
-			StunSecondary: "off",
-			UseHostKey:    true,
-			Log:           &lockedBuf{},
-			hooks: &nodeHooks{
-				initialBackoff: time.Millisecond,
-				ssh443Mode:     func() string { return "off" },
-				connectOnce:    relayMock,
-			},
-		}
+		cfg, _ := env.runConfig(t, relayMock)
+		cfg.UseHostKey = true
+
 		done := make(chan error, 1)
 		go func() { done <- Run(ctx, cfg) }()
 
 		// 1. Unrestricted headless: both blocks get isolated host_ed25519 on TypeWelcome.
-		bothPinned := waitTunnConf(t, incPath, func(s string) bool {
+		bothPinned := waitForTunnConf(t, env.incPath, func(s string) bool {
 			return strings.Count(s, "IdentityAgent none") == 2
 		})
 		r0, t0 := splitTunnConfStanzas(t, bothPinned)
-		assertStanzaIdentity(t, "headless initial Host tunn.sh", r0, hostKeyPath, true)
-		assertStanzaIdentity(t, "headless initial Host *.tunn", t0, hostKeyPath, true)
+		assertStanzaIdentity(t, "headless initial Host tunn.sh", r0, env.hostKeyPath, true)
+		assertStanzaIdentity(t, "headless initial Host *.tunn", t0, env.hostKeyPath, true)
 
 		// 2. Toggle Restricted -> true: both blocks strip identity directives.
 		pushCh <- proto.Msg{
@@ -2044,12 +1831,12 @@ func TestLiveSSHConfigSyncOnRestrictedToggle(t *testing.T) {
 			SelfRestricted: boolPtr(true),
 			SelfIsDevice:   boolPtr(false),
 		}
-		stripped := waitTunnConf(t, incPath, func(s string) bool {
+		stripped := waitForTunnConf(t, env.incPath, func(s string) bool {
 			return !strings.Contains(s, "IdentityFile")
 		})
 		r1, t1 := splitTunnConfStanzas(t, stripped)
-		assertStanzaIdentity(t, "headless restricted Host tunn.sh", r1, hostKeyPath, false)
-		assertStanzaIdentity(t, "headless restricted Host *.tunn", t1, hostKeyPath, false)
+		assertStanzaIdentity(t, "headless restricted Host tunn.sh", r1, env.hostKeyPath, false)
+		assertStanzaIdentity(t, "headless restricted Host *.tunn", t1, env.hostKeyPath, false)
 
 		// 3. Toggle Restricted -> false: both blocks restore isolated host_ed25519.
 		pushCh <- proto.Msg{
@@ -2057,12 +1844,12 @@ func TestLiveSSHConfigSyncOnRestrictedToggle(t *testing.T) {
 			SelfRestricted: boolPtr(false),
 			SelfIsDevice:   boolPtr(false),
 		}
-		restored := waitTunnConf(t, incPath, func(s string) bool {
+		restored := waitForTunnConf(t, env.incPath, func(s string) bool {
 			return strings.Count(s, "IdentityAgent none") == 2
 		})
 		r2, t2 := splitTunnConfStanzas(t, restored)
-		assertStanzaIdentity(t, "headless restored Host tunn.sh", r2, hostKeyPath, true)
-		assertStanzaIdentity(t, "headless restored Host *.tunn", t2, hostKeyPath, true)
+		assertStanzaIdentity(t, "headless restored Host tunn.sh", r2, env.hostKeyPath, true)
+		assertStanzaIdentity(t, "headless restored Host *.tunn", t2, env.hostKeyPath, true)
 
 		cancel()
 		if err := <-done; err != nil {
@@ -2080,36 +1867,23 @@ func TestLiveSSHConfigSyncOnRestrictedToggle(t *testing.T) {
 			{"ssh_config_disabled_does_not_touch_tunn_conf", false, false},
 		} {
 			t.Run(gc.name, func(t *testing.T) {
-				home := t.TempDir()
-				t.Setenv("HOME", home)
-				t.Setenv("USERPROFILE", home)
-				dataDir := filepath.Join(home, ".local", "share", "tunn.sh")
-				t.Setenv("TUNN_DATA", dataDir)
-				if _, _, _, err := EnsureHostKey(dataDir); err != nil {
-					t.Fatal(err)
-				}
-				p := prefs.Default()
-				p.SSHConfig = gc.sshConfig
-				p.Skill = false
-				p.AutoUpdate = false
-				p.Node.Enabled = true
-				p.Node.UseHostKey = true
-				if err := prefs.Save(dataDir, p); err != nil {
-					t.Fatal(err)
-				}
-				cfgPath := filepath.Join(home, ".ssh", "config")
-				incPath := sshconfig.IncludePath(cfgPath)
+				env := newHostKeyTestEnv(t, func(p *prefs.Prefs) {
+					p.SSHConfig = gc.sshConfig
+					p.Node.UseHostKey = true
+				})
+				_, barrierPub, barrierKeyStr := newTestEd25519Key(t)
+				barrierFP := ssh.FingerprintSHA256(barrierPub)
 
 				keysProcessed := make(chan struct{}, 1)
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
 
-				relayMock := runRelayMock(func(_ *testing.T, _ int, _ Config, ctrl *proto.Conn, _ *yamux.Session) {
-					hello, err := ctrl.Recv()
+				relayMock := runRelayMock(func(mc relayMockConn) {
+					hello, err := mc.ctrl.Recv()
 					if err != nil || hello.Type != proto.TypeHello {
 						return
 					}
-					_ = ctrl.Send(proto.Msg{
+					_ = mc.ctrl.Send(proto.Msg{
 						Type:           proto.TypeWelcome,
 						Version:        proto.Version,
 						Room:           "calm-otter-42",
@@ -2117,45 +1891,37 @@ func TestLiveSSHConfigSyncOnRestrictedToggle(t *testing.T) {
 						SelfRestricted: boolPtr(false),
 						SelfIsDevice:   boolPtr(false),
 					})
-					_ = ctrl.Send(proto.Msg{
+					_ = mc.ctrl.Send(proto.Msg{
 						Type:           proto.TypeKeys,
 						SelfRestricted: boolPtr(false),
 						SelfIsDevice:   boolPtr(false),
 					})
-					time.Sleep(80 * time.Millisecond)
-					select {
-					case keysProcessed <- struct{}{}:
-					default:
+					if waitCtrlKeysBarrier(ctx, mc.ctrl, mc.srv, barrierKeyStr, barrierFP) {
+						select {
+						case keysProcessed <- struct{}{}:
+						default:
+						}
 					}
 					<-ctx.Done()
 				})
 
-				cfg := Config{
-					Server:        "tunn.sh",
-					SSH:           []string{"ssh"},
-					StateDir:      t.TempDir(),
-					DataDir:       dataDir,
-					CacheDir:      t.TempDir(),
-					StunPrimary:   "off",
-					StunSecondary: "off",
-					Foreground:    gc.foreground,
-					UseHostKey:    true,
-					Log:           &lockedBuf{},
-					hooks: &nodeHooks{
-						initialBackoff: time.Millisecond,
-						ssh443Mode:     func() string { return "off" },
-						connectOnce:    relayMock,
-					},
-				}
+				cfg, _ := env.runConfig(t, relayMock)
+				cfg.Foreground = gc.foreground
+				cfg.UseHostKey = true
+
 				done := make(chan error, 1)
 				go func() { done <- Run(ctx, cfg) }()
 
-				<-keysProcessed
+				select {
+				case <-keysProcessed:
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for TypeKeys barrier")
+				}
 				cancel()
 				if err := <-done; err != nil {
 					t.Fatalf("Run returned %v", err)
 				}
-				if _, err := os.Stat(incPath); !os.IsNotExist(err) {
+				if _, err := os.Stat(env.incPath); !os.IsNotExist(err) {
 					t.Fatalf("%s unexpectedly created tunn.conf", gc.name)
 				}
 			})
