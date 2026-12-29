@@ -200,3 +200,48 @@ func TestValidateNameAndNormalizeHostLabel(t *testing.T) {
 		t.Fatalf("NormalizeHostLabel(bad.label) err = %v, want ErrInvalidName", err)
 	}
 }
+
+func TestExtractNameAndConflictError(t *testing.T) {
+	t.Parallel()
+
+	const roomID = "amber-otter-3k9m2a"
+	for _, name := range []string{"a", "0", "web", "api-v2", strings.Repeat("a", expose.MaxNameLen)} {
+		label, err := expose.BuildHostLabel(testHostKey, roomID, name)
+		if err != nil {
+			t.Fatalf("BuildHostLabel(%q): %v", name, err)
+		}
+		got, ok := expose.ExtractName(label)
+		if !ok || got != name {
+			t.Fatalf("ExtractName(%q) = (%q, %v), want (%q, true)", label, got, ok, name)
+		}
+		gotUpper, ok := expose.ExtractName(strings.ToUpper(label))
+		if !ok || gotUpper != name {
+			t.Fatalf("ExtractName(upper %q) = (%q, %v), want (%q, true)", label, gotUpper, ok, name)
+		}
+	}
+
+	for _, bad := range []string{
+		"",
+		"web",
+		"-abcdefgh",
+		"web-12345678", // base32 suffix forbids 1 and 8
+		"web-abcdefg",  // 7-char suffix
+		"web_1-abcdefgh",
+		"-web-abcdefgh",
+		"web--abcdefgh", // trailing hyphen in name
+		strings.Repeat("a", expose.MaxNameLen+1) + "-abcdefgh",
+	} {
+		if got, ok := expose.ExtractName(bad); ok {
+			t.Errorf("ExtractName(%q) = (%q, true), want false", bad, got)
+		}
+	}
+
+	ce := &expose.ConflictError{HostLabel: "web-abcdefgh", Name: "web", MemberKey: "ssh-ed25519 AAAA"}
+	if !errors.Is(ce, expose.ErrConflict) {
+		t.Fatal("ConflictError must unwrap to ErrConflict")
+	}
+	var target *expose.ConflictError
+	if !errors.As(ce, &target) || target.HostLabel != "web-abcdefgh" || target.Name != "web" || target.MemberKey != "ssh-ed25519 AAAA" {
+		t.Fatalf("errors.As(ConflictError) = %+v", target)
+	}
+}

@@ -37,6 +37,27 @@ var (
 	ErrClosed         = errors.New("expose: registry is closed")
 )
 
+// ConflictError is returned when Register fails because another member already
+// holds the route name. It unwraps to ErrConflict so errors.Is(err, ErrConflict)
+// continues to match.
+type ConflictError struct {
+	HostLabel string
+	Name      string
+	MemberKey string
+}
+
+func (e *ConflictError) Error() string {
+	if e == nil {
+		return ErrConflict.Error()
+	}
+	if e.Name != "" {
+		return fmt.Sprintf("expose: route %q is already registered", e.Name)
+	}
+	return ErrConflict.Error()
+}
+
+func (e *ConflictError) Unwrap() error { return ErrConflict }
+
 // ValidateName normalizes a required bind name to lowercase and checks that it
 // is a valid DNS label of 1..MaxNameLen (54) chars ([a-z0-9-], no leading or
 // trailing -).
@@ -86,6 +107,32 @@ func BuildHostLabel(hostKey []byte, roomID, name string) (string, error) {
 	mac.Sum(sum[:0])
 	suffix := hostSuffixEncoding.EncodeToString(sum[:5])
 	return normName + "-" + suffix, nil
+}
+
+// ExtractName extracts the route name from a full host label of the form
+// "<name>-<8-char-base32-hmac>". Returns ("", false) when hostLabel is not a
+// well-formed expose host label.
+func ExtractName(hostLabel string) (string, bool) {
+	norm := strings.ToLower(strings.TrimSpace(hostLabel))
+	if len(norm) < 1+1+HostSuffixLen || len(norm) > MaxLabelLen {
+		return "", false
+	}
+	sep := len(norm) - 1 - HostSuffixLen
+	if norm[sep] != '-' {
+		return "", false
+	}
+	suffix := norm[sep+1:]
+	for i := 0; i < len(suffix); i++ {
+		c := suffix[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '2' && c <= '7')) {
+			return "", false
+		}
+	}
+	name, err := ValidateName(norm[:sep])
+	if err != nil {
+		return "", false
+	}
+	return name, true
 }
 
 // MemberAllowed reports whether a room lookup result authorizes exposing routes

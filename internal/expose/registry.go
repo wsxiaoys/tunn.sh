@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -64,6 +65,23 @@ func (c RouteConfig) HasBasicAuth() bool {
 	return c.BasicAuthUser != "" && c.BasicAuthPass != ""
 }
 
+// CloseReason describes why a Route's OnClose callback was invoked.
+type CloseReason struct {
+	// Revoked is true when the route was explicitly revoked via Registry.Revoke
+	// (locally or via cross-edge expose.revoke).
+	Revoked bool
+	// RevokedBy identifies the room member who revoked the route (e.g.
+	// `node "devbox"` or `device "laptop"`), when known.
+	RevokedBy string
+}
+
+// RoomRoute is an active expose route snapshot returned by ListByRoom.
+type RoomRoute struct {
+	HostLabel string
+	Name      string
+	Lease     Lease
+}
+
 // Route represents one registered public expose route on this edge.
 // HostLabel, RoomID, MemberKey, EdgeAddr, and CreatedAt are immutable after
 // Register returns.
@@ -82,7 +100,7 @@ type Route struct {
 	// OnClose tears down the backing SSH connection or route resources when
 	// invoked by revocation, lease loss, or registry shutdown. Invoked at most
 	// once.
-	OnClose func()
+	OnClose func(CloseReason)
 
 	edgeID     string
 	ownerToken string
@@ -133,10 +151,10 @@ func (rt *Route) Lease() Lease {
 	}
 }
 
-func (rt *Route) invokeClose() {
+func (rt *Route) invokeClose(reason CloseReason) {
 	rt.closeOnce.Do(func() {
 		if rt.OnClose != nil {
-			rt.OnClose()
+			rt.OnClose(reason)
 		}
 	})
 }
@@ -148,7 +166,7 @@ type RegisterParams struct {
 	MemberKey string
 	Handler   http.Handler
 	Transport http.RoundTripper
-	OnClose   func()
+	OnClose   func(CloseReason)
 	// Pending reserves the hostname locally and in Redis without making it
 	// visible to Lookup until Activate is called.
 	Pending bool
@@ -170,6 +188,19 @@ type LookupResult struct {
 // channel.
 type RoomChangeNotifier interface {
 	OnRoomChanged(fn func(roomID string))
+}
+
+// ExposeRevokeBus is satisfied by *mesh.Mesh so Registry can publish and
+// receive cross-edge expose.revoke events on tunn:events without creating a
+// second pub/sub connection.
+type ExposeRevokeBus interface {
+	OnExposeRevoke(fn func(hostLabel, ownerToken, by string))
+	PublishExposeRevoke(hostLabel, ownerToken, by string)
+}
+
+type pendingRegistration struct {
+	roomID    string
+	memberKey string
 }
 
 // Options configures a Registry.
@@ -219,8 +250,9 @@ type Registry struct {
 	mu         sync.Mutex
 	closed     bool
 	recheckGen uint64
-	local      map[string]*Route   // normalized hostLabel -> active local route
-	pending    map[string]struct{} // hostLabels currently acquiring a Redis lease
+	local      map[string]*Route              // normalized hostLabel -> active local route
+	pending    map[string]pendingRegistration // hostLabels currently acquiring a Redis lease
+	revokeBus  ExposeRevokeBus
 }
 
 // New constructs a Registry and starts its background lease refresh and
@@ -266,7 +298,7 @@ func New(ctx context.Context, opts Options) *Registry {
 		sweepInterval: sweep,
 		cancel:        cancel,
 		local:         make(map[string]*Route),
-		pending:       make(map[string]struct{}),
+		pending:       make(map[string]pendingRegistration),
 	}
 	if r.redis != nil {
 		r.wg.Add(1)
@@ -285,6 +317,45 @@ func (r *Registry) WatchRoomChanges(n RoomChangeNotifier) {
 		return
 	}
 	n.OnRoomChanged(r.Recheck)
+}
+
+// WatchExposeRevokes hooks cross-edge expose.revoke publishing and eviction
+// into bus (satisfied by *mesh.Mesh).
+func (r *Registry) WatchExposeRevokes(bus ExposeRevokeBus) {
+	if r == nil || bus == nil {
+		return
+	}
+	r.mu.Lock()
+	r.revokeBus = bus
+	r.mu.Unlock()
+	bus.OnExposeRevoke(r.HandleRemoteRevoke)
+}
+
+// HandleRemoteRevoke evicts a locally held route when another edge revokes it
+// via expose.revoke. When ownerToken is non-empty, only a route with the
+// matching owner token is evicted so a delayed event cannot drop a newer
+// registration.
+func (r *Registry) HandleRemoteRevoke(hostLabel, ownerToken, by string) {
+	if r == nil {
+		return
+	}
+	label, err := NormalizeHostLabel(hostLabel)
+	if err != nil {
+		return
+	}
+	r.mu.Lock()
+	rt, ok := r.local[label]
+	if ok && (ownerToken == "" || rt.ownerToken == ownerToken) {
+		delete(r.local, label)
+	} else {
+		ok = false
+	}
+	r.mu.Unlock()
+	if !ok {
+		return
+	}
+	slog.Info("expose route evicted by cross-edge revoke", "host", label, "room", rt.RoomID, "by", by)
+	rt.invokeClose(CloseReason{Revoked: true, RevokedBy: by})
 }
 
 // Register validates the room-scoped hostname, reserves it locally and in
@@ -311,6 +382,7 @@ func (r *Registry) RegisterContext(ctx context.Context, params RegisterParams) (
 	if err != nil {
 		return nil, err
 	}
+	normName, _ := ValidateName(params.Name)
 	if params.MemberKey == "" {
 		return nil, ErrInvalidMember
 	}
@@ -337,17 +409,25 @@ func (r *Registry) RegisterContext(ctx context.Context, params RegisterParams) (
 		r.mu.Unlock()
 		return nil, ErrClosed
 	}
-	if _, busy := r.pending[label]; busy {
+	if p, busy := r.pending[label]; busy {
+		ce := &ConflictError{HostLabel: label, Name: normName}
+		if p.roomID == rt.RoomID {
+			ce.MemberKey = p.memberKey
+		}
 		r.mu.Unlock()
-		return nil, ErrConflict
+		return nil, ce
 	}
 	if cur, exists := r.local[label]; exists {
 		if cur.RoomID != rt.RoomID || cur.MemberKey != rt.MemberKey {
+			ce := &ConflictError{HostLabel: label, Name: normName}
+			if cur.RoomID == rt.RoomID {
+				ce.MemberKey = cur.MemberKey
+			}
 			r.mu.Unlock()
-			return nil, ErrConflict
+			return nil, ce
 		}
 	}
-	r.pending[label] = struct{}{}
+	r.pending[label] = pendingRegistration{roomID: rt.RoomID, memberKey: rt.MemberKey}
 	genBefore := r.recheckGen
 	r.mu.Unlock()
 
@@ -363,7 +443,7 @@ func (r *Registry) RegisterContext(ctx context.Context, params RegisterParams) (
 	var redisTookOver bool
 	if r.redis != nil {
 		var err error
-		redisTookOver, err = r.acquireLease(ctx, label, rt.Lease())
+		redisTookOver, err = r.acquireLease(ctx, label, normName, rt.Lease())
 		if err != nil {
 			return nil, err
 		}
@@ -376,7 +456,7 @@ func (r *Registry) RegisterContext(ctx context.Context, params RegisterParams) (
 		r.mu.Unlock()
 		if r.redis != nil {
 			dctx, dcancel := redisCtx()
-			r.deleteLease(dctx, label, token)
+			r.deleteLease(dctx, rt.RoomID, label, token)
 			dcancel()
 		}
 		return nil, ErrClosed
@@ -390,7 +470,7 @@ func (r *Registry) RegisterContext(ctx context.Context, params RegisterParams) (
 		slog.Info("expose route taken over by reconnecting member", "host", label, "room", rt.RoomID)
 	}
 	if replaced != nil {
-		replaced.invokeClose()
+		replaced.invokeClose(CloseReason{})
 	}
 	if needRecheck {
 		r.Recheck(rt.RoomID)
@@ -416,7 +496,7 @@ func (r *Registry) Unregister(hostLabel string) bool {
 	}
 	if r.redis != nil {
 		ctx, cancel := redisCtx()
-		r.deleteLease(ctx, label, rt.ownerToken)
+		r.deleteLease(ctx, rt.RoomID, label, rt.ownerToken)
 		cancel()
 	}
 	return true
@@ -441,7 +521,7 @@ func (r *Registry) UnregisterRoute(rt *Route) bool {
 	}
 	if r.redis != nil {
 		ctx, cancel := redisCtx()
-		r.deleteLease(ctx, rt.HostLabel, rt.ownerToken)
+		r.deleteLease(ctx, rt.RoomID, rt.HostLabel, rt.ownerToken)
 		cancel()
 	}
 	return true
@@ -544,6 +624,108 @@ func (r *Registry) Count() int {
 	return len(r.local)
 }
 
+// ListByRoom returns all active expose routes belonging to roomID, sorted by
+// route name. With Redis configured it queries tunn:room:<room-id>:exposes and
+// batch-reads the corresponding leases, pruning expired/stale members. In
+// local-only mode it scans active local routes for roomID.
+func (r *Registry) ListByRoom(ctx context.Context, roomID string) ([]RoomRoute, error) {
+	if r == nil {
+		return nil, nil
+	}
+	normRoom := strings.ToLower(strings.TrimSpace(roomID))
+	if normRoom == "" {
+		return nil, nil
+	}
+	if r.redis != nil {
+		if ctx == nil {
+			var cancel context.CancelFunc
+			ctx, cancel = redisCtx()
+			defer cancel()
+		}
+		return r.listByRoomRedis(ctx, normRoom)
+	}
+	r.mu.Lock()
+	out := make([]RoomRoute, 0)
+	for _, rt := range r.local {
+		if !strings.EqualFold(rt.RoomID, normRoom) || !rt.Active() {
+			continue
+		}
+		name, ok := ExtractName(rt.HostLabel)
+		if !ok {
+			continue
+		}
+		out = append(out, RoomRoute{
+			HostLabel: rt.HostLabel,
+			Name:      name,
+			Lease:     rt.Lease(),
+		})
+	}
+	r.mu.Unlock()
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].HostLabel < out[j].HostLabel
+	})
+	return out, nil
+}
+
+// Revoke removes an active expose route named name in roomID (locally and in
+// Redis), invokes the local route's OnClose callback with Revoked=true and
+// RevokedBy=by, and publishes an expose.revoke event on tunn:events when the
+// route is held by a remote edge. Reports whether a matching route existed.
+func (r *Registry) Revoke(ctx context.Context, roomID, name, by string) (bool, error) {
+	if r == nil {
+		return false, ErrClosed
+	}
+	label, err := r.BuildHostLabel(roomID, name)
+	if err != nil {
+		return false, err
+	}
+	normRoom := strings.ToLower(roomID)
+
+	var (
+		redisDeleted bool
+		redisOwner   string
+	)
+	if r.redis != nil {
+		if ctx == nil {
+			var cancel context.CancelFunc
+			ctx, cancel = redisCtx()
+			defer cancel()
+		}
+		redisDeleted, redisOwner, err = r.revokeLease(ctx, normRoom, label)
+		if err != nil {
+			return false, err
+		}
+	}
+
+	r.mu.Lock()
+	var localRt *Route
+	if cur, ok := r.local[label]; ok && cur.RoomID == normRoom {
+		if !redisDeleted || redisOwner == "" || cur.ownerToken == redisOwner {
+			delete(r.local, label)
+			localRt = cur
+		}
+	}
+	bus := r.revokeBus
+	r.mu.Unlock()
+
+	if localRt != nil {
+		slog.Info("expose route revoked by member", "host", label, "room", normRoom, "by", by)
+		localRt.invokeClose(CloseReason{Revoked: true, RevokedBy: by})
+		return true, nil
+	}
+	if redisDeleted {
+		slog.Info("expose route revoked cross-edge", "host", label, "room", normRoom, "by", by)
+		if bus != nil {
+			bus.PublishExposeRevoke(label, redisOwner, by)
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
 // Recheck verifies every active local expose route in roomID (or all rooms
 // when roomID == "") against the room store. Any route whose owning member key
 // was removed from the room, became a restricted node (without device status),
@@ -615,7 +797,7 @@ func (r *Registry) Recheck(roomID string) {
 	}
 	for _, rt := range removed {
 		slog.Info("expose route revoked", "host", rt.HostLabel, "room", rt.RoomID)
-		rt.invokeClose()
+		rt.invokeClose(CloseReason{})
 	}
 }
 
@@ -665,7 +847,7 @@ func (r *Registry) Close() {
 		cancel()
 	}
 	for _, rt := range routes {
-		rt.invokeClose()
+		rt.invokeClose(CloseReason{})
 	}
 }
 

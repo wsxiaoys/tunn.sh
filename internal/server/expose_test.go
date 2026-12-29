@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -436,11 +437,18 @@ func TestExposeInvalidSessionFlagsNoForwardAndHelp(t *testing.T) {
 		t.Fatal("expected tcpip-forward after failed expose session rejected")
 	}
 
-	// 3. No -R forwards waits ~exposeSessionForwardWait then prints usage and never launches TUI.
+	// 3a. Bare `ssh expose@tunn.sh` with no -R forwards waits ~exposeSessionForwardWait then lists room routes (exit 0).
 	c3 := dialSSHAs(t, addr, "expose", signer)
 	start := time.Now()
-	if _, stderr, code := runSSH(t, c3, ""); code != 1 || !strings.Contains(stderr, "no forwarded ports") || !strings.Contains(stderr, "Usage:") || time.Since(start) < 40*time.Millisecond {
-		t.Fatalf("no-forward = (%d, %q, %v)", code, stderr, time.Since(start))
+	if stdout, stderr, code := runSSH(t, c3, ""); code != 0 || !strings.Contains(stdout, "no active expose routes") || stderr != "" || time.Since(start) < 40*time.Millisecond {
+		t.Fatalf("bare no-forward = (%d, out=%q, err=%q, %v)", code, stdout, stderr, time.Since(start))
+	}
+
+	// 3b. Tunnel flags without -R still exit 1 with "no forwarded ports" and usage.
+	c3b := dialSSHAs(t, addr, "expose", signer)
+	start = time.Now()
+	if _, stderr, code := runSSH(t, c3b, "--preserve-host"); code != 1 || !strings.Contains(stderr, "no forwarded ports") || !strings.Contains(stderr, "Usage:") || time.Since(start) < 40*time.Millisecond {
+		t.Fatalf("flags no-forward = (%d, %q, %v)", code, stderr, time.Since(start))
 	}
 
 	// 4. --help and bad flags bypass long forwardWait immediately.
@@ -827,7 +835,7 @@ func TestExposeRejectedForwardExitsSessionPromptly(t *testing.T) {
 		t.Fatal("expected bad_name rejected")
 	}
 	start := time.Now()
-	if _, stderr, code := runSSH(t, c1, ""); code != 1 || !strings.Contains(stderr, "no forwarded ports") || time.Since(start) > time.Second {
+	if _, stderr, code := runSSH(t, c1, ""); code != 1 || !strings.Contains(stderr, "invalid bind name") || time.Since(start) > time.Second {
 		t.Fatalf("rejected-invalid = (%d, %q, %v)", code, stderr, time.Since(start))
 	}
 
@@ -859,8 +867,10 @@ func TestExposeRejectedForwardExitsSessionPromptly(t *testing.T) {
 	}
 	select {
 	case res := <-sessDone:
-		if res.code != 1 || !strings.Contains(res.stderr, "no forwarded ports") || time.Since(start) > time.Second {
-			t.Fatalf("conflict session = (%+v, %v)", res, time.Since(start))
+		wantLabel := mustExposeLabel(t, s, room.ID, "taken")
+		wantURL := "https://" + wantLabel + ".expose.example.com"
+		if res.code != 1 || !strings.Contains(res.stderr, `expose "taken" failed: already exposed by device`) || !strings.Contains(res.stderr, wantURL) || time.Since(start) > time.Second {
+			t.Fatalf("conflict session = (%+v, %v), want conflict owner + %s", res, time.Since(start), wantURL)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for session exit after conflict")
@@ -1131,4 +1141,175 @@ func TestExposeSessionCancelWhileWaitingForBlockedForward(t *testing.T) {
 		}
 		waitFor(t, "0 expose routes after disconnect", func() bool { return s.Expose.Count() == 0 })
 	})
+}
+
+func TestExposeRoomListSubcommandsLiveRenameAndRestrictedGate(t *testing.T) {
+	t.Parallel()
+	// Use a long forwardWait to prove explicit `ls`, `ls --json`, `--json`, and `rm` skip it.
+	s, addr := startExposeTestServer(t, Config{
+		exposeGraceWindow:        20 * time.Millisecond,
+		exposeSessionForwardWait: 3 * time.Second,
+	})
+	devSigner, devKey := mintSigner(t)
+	room := mustCreateRoom(t, s, devKey)
+	nodeSigner, nodeKey := mintSigner(t)
+	mustAddNode(t, s, room.ID, nodeKey, "alpha")
+	restrictedSigner, restrictedKey := mintSigner(t)
+	mustAddNode(t, s, room.ID, restrictedKey, "locked")
+	if _, err := s.Mesh.SetNodeRestricted(room.ID, "locked", true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Node alpha exposes "fct", device exposes "docs".
+	cNode := dialSSHAs(t, addr, "expose", nodeSigner)
+	lnFct, err := cNode.Listen("tcp", "fct:80")
+	if err != nil {
+		t.Fatalf("Listen fct: %v", err)
+	}
+	defer lnFct.Close()
+	cDev := dialSSHAs(t, addr, "expose", devSigner)
+	lnDocs, err := cDev.Listen("tcp", "docs:80")
+	if err != nil {
+		t.Fatalf("Listen docs: %v", err)
+	}
+	defer lnDocs.Close()
+
+	fctLabel := mustExposeLabel(t, s, room.ID, "fct")
+	docsLabel := mustExposeLabel(t, s, room.ID, "docs")
+	waitFor(t, "both routes active", func() bool {
+		_, ok1, _ := s.Expose.Lookup(fctLabel)
+		_, ok2, _ := s.Expose.Lookup(docsLabel)
+		return ok1 && ok2
+	})
+
+	// Explicit `ls --json` and `--json` return immediately without waiting 3s.
+	for _, cmd := range []string{"ls --json", "--json"} {
+		start := time.Now()
+		stdout, stderr, code := runSSH(t, dialSSHAs(t, addr, "expose", devSigner), cmd)
+		if code != 0 || stderr != "" || time.Since(start) > time.Second {
+			t.Fatalf("%q = (%d, out=%q, err=%q, %v)", cmd, code, stdout, stderr, time.Since(start))
+		}
+		var out exposeRoomListOutput
+		if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+			t.Fatalf("unmarshal %q: %v (raw=%q)", cmd, err, stdout)
+		}
+		if out.Room != room.ID || out.Domain != "expose.example.com" || len(out.Routes) != 2 {
+			t.Fatalf("%q decoded = %+v, want room=%q len=2", cmd, out, room.ID)
+		}
+		if out.Routes[0].Name != "docs" || out.Routes[0].OwnerKind != "device" || out.Routes[0].URL != "https://"+docsLabel+".expose.example.com" || out.Routes[0].Since == "" {
+			t.Fatalf("route[0] = %+v", out.Routes[0])
+		}
+		if out.Routes[1].Name != "fct" || out.Routes[1].Owner != "alpha" || out.Routes[1].OwnerKind != "node" || out.Routes[1].URL != "https://"+fctLabel+".expose.example.com" {
+			t.Fatalf("route[1] = %+v", out.Routes[1])
+		}
+	}
+
+	// Plain `ls` returns immediately with table columns.
+	start := time.Now()
+	stdout, stderr, code := runSSH(t, dialSSHAs(t, addr, "expose", devSigner), "ls")
+	if code != 0 || stderr != "" || time.Since(start) > time.Second {
+		t.Fatalf("ls = (%d, out=%q, err=%q, %v)", code, stdout, stderr, time.Since(start))
+	}
+	assertContainsAll(t, "ls table", stdout, "NAME", "OWNER", "URL", "fct", "alpha (node)", fctLabel, "docs", docsLabel)
+
+	// Renaming node alpha -> alpha-v2 reflects immediately in `ls --json`.
+	newName := "alpha-v2"
+	if _, err := s.Mesh.EditNode(room.ID, "alpha", store.EditNodeOptions{NewName: &newName}); err != nil {
+		t.Fatalf("EditNode rename: %v", err)
+	}
+	stdout, _, code = runSSH(t, dialSSHAs(t, addr, "expose", devSigner), "ls --json")
+	if code != 0 {
+		t.Fatalf("post-rename ls --json code = %d", code)
+	}
+	var renamed exposeRoomListOutput
+	if err := json.Unmarshal([]byte(stdout), &renamed); err != nil {
+		t.Fatal(err)
+	}
+	if len(renamed.Routes) != 2 || renamed.Routes[1].Owner != "alpha-v2" {
+		t.Fatalf("post-rename routes = %+v, want owner=alpha-v2", renamed.Routes)
+	}
+
+	// Restricted node is rejected on bare, ls, ls --json, --json, and rm.
+	for _, cmd := range []string{"", "ls", "ls --json", "--json", "rm fct"} {
+		_, stderr, code := runSSH(t, dialSSHAs(t, addr, "expose", restrictedSigner), cmd)
+		if code != 1 || !strings.Contains(stderr, "restricted") {
+			t.Fatalf("restricted %q = (%d, %q), want exit 1 restricted", cmd, code, stderr)
+		}
+	}
+
+	// Combining -R with `ls` or `rm` is rejected clearly.
+	for _, cmd := range []string{"ls", "rm fct"} {
+		cMix := dialSSHAs(t, addr, "expose", devSigner)
+		lnMix, err := cMix.Listen("tcp", "mix:80")
+		if err != nil {
+			t.Fatalf("Listen mix: %v", err)
+		}
+		_, stderr, code := runSSH(t, cMix, cmd)
+		_ = lnMix.Close()
+		if code != 1 || !strings.Contains(stderr, "cannot be combined with -R") {
+			t.Fatalf("-R + %q = (%d, %q), want exit 1 cannot combine", cmd, code, stderr)
+		}
+	}
+}
+
+func TestExposeRemoteRevokeLocalSessionNotice(t *testing.T) {
+	t.Parallel()
+	s, addr := startExposeTestServer(t, Config{exposeGraceWindow: 5 * time.Second})
+	devSigner, devKey := mintSigner(t)
+	room := mustCreateRoom(t, s, devKey)
+	nodeSigner, nodeKey := mintSigner(t)
+	mustAddNode(t, s, room.ID, nodeKey, "worker-1")
+
+	// worker-1 opens an active expose@ session for "web".
+	cOwner := dialSSHAs(t, addr, "expose", nodeSigner)
+	ln, err := cOwner.Listen("tcp", "web:80")
+	if err != nil {
+		t.Fatalf("Listen web: %v", err)
+	}
+	defer ln.Close()
+	sess, err := cOwner.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	stdout, err := sess.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ownerStderr strings.Builder
+	sess.Stderr = &ownerStderr
+	if err := sess.Shell(); err != nil {
+		t.Fatal(err)
+	}
+	readExposeBanner(t, stdout, 2*time.Second)
+
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- sess.Wait() }()
+
+	// Device revokes "web" remotely.
+	devName := room.Devices[0].Name
+	rmOut, rmErr, rmCode := runSSH(t, dialSSHAs(t, addr, "expose", devSigner), "rm web")
+	if rmCode != 0 || rmErr != "" || !strings.Contains(rmOut, "revoked expose route web") {
+		t.Fatalf("rm web = (%d, out=%q, err=%q)", rmCode, rmOut, rmErr)
+	}
+
+	select {
+	case werr := <-waitDone:
+		if werr == nil {
+			t.Fatal("expected revoked owner session to exit non-zero")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for revoked session to exit")
+	}
+	wantNotice := fmt.Sprintf(`tunn.sh: expose "web" revoked by device %q`, devName)
+	if !strings.Contains(ownerStderr.String(), wantNotice) {
+		t.Fatalf("owner stderr = %q, want %q", ownerStderr.String(), wantNotice)
+	}
+	waitSSHClosed(t, cOwner, "revoked owner ssh conn")
+
+	// Revoking a non-existent route exits 1 with not found.
+	_, rmErr, rmCode = runSSH(t, dialSSHAs(t, addr, "expose", devSigner), "rm web")
+	if rmCode != 1 || !strings.Contains(rmErr, `expose route "web" not found`) {
+		t.Fatalf("rm missing = (%d, %q), want exit 1 not found", rmCode, rmErr)
+	}
 }

@@ -6,8 +6,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/node"
@@ -16,7 +18,7 @@ import (
 
 const (
 	usageExpose     = "tunn expose [-f] <port|host:port> --name <name> [--preserve-host] [--auth user:pass] [--relay <host[:port]>]"
-	usageExposeList = "tunn expose ls [--json]"
+	usageExposeList = "tunn expose ls [--local] [--json]"
 	usageExposeRm   = "tunn expose rm (<name> | --all)"
 )
 
@@ -97,6 +99,16 @@ func runExposeAdd(args []string, stdout, stderr io.Writer) int {
 		return runExposeForeground(rule, effRelay, stdout, stderr)
 	}
 
+	var preBoot bool
+	var preBootPrev *prefs.ExposeRule
+	for _, existing := range p.Expose {
+		if strings.EqualFold(existing.Name, rule.Name) {
+			cp := existing
+			preBootPrev = &cp
+			break
+		}
+	}
+
 	ready, err := ensureDaemonReady(daemonReadyOpts{
 		PreparePrefs: func(matched bool) error {
 			if matched {
@@ -113,6 +125,7 @@ func runExposeAdd(args []string, stdout, stderr io.Writer) int {
 				p = updated
 				return nil
 			}
+			preBoot = true
 			// Persist the rule before booting or restarting the unified daemon so
 			// daemon boot sees len(p.Expose) > 0 and does NOT force-enable Node mode.
 			updated, err := prefs.Update(dataDir, func(cur *prefs.Prefs) error {
@@ -148,10 +161,19 @@ func runExposeAdd(args []string, stdout, stderr io.Writer) int {
 		PreserveHost: rule.PreserveHost,
 		Auth:         rule.Auth,
 		WaitMs:       int(appDeps.ExposeInitialWait / time.Millisecond),
+		PreBoot:      preBoot,
+		PreBootPrev:  preBootPrev,
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: expose:", err)
 		return exitErr
+	}
+
+	if st.State == exposeStateError && isDeterministicExposeError(st.ErrorCode) && !ready.AlreadyRunning {
+		curPrefs, _ := prefs.Load(dataDir)
+		if !curPrefs.Node.Enabled && !curPrefs.Device.Enabled && len(curPrefs.Expose) == 0 {
+			ready.Client.shutdownAndWait(context.Background())
+		}
 	}
 
 	return writeExposeAddSummary(st, stdout, stderr)
@@ -220,7 +242,11 @@ func writeExposeAddSummary(st exposeStatus, stdout, stderr io.Writer) int {
 		return 0
 	case st.State == exposeStateError:
 		fmt.Fprintf(stderr, "tunn.sh: expose (%s -> %s): %s\n", st.Name, st.Target, st.LastError)
-		fmt.Fprintln(stderr, "  hint: run `tunn expose ls` or `tunn logs --expose` for details")
+		if st.ErrorCode == exposeErrConflict {
+			fmt.Fprintf(stderr, "  hint: run `tunn expose ls` to inspect active room routes, or `ssh expose@tunn.sh rm %s` to revoke\n", st.Name)
+		} else {
+			fmt.Fprintln(stderr, "  hint: run `tunn expose ls` or `tunn logs --expose` for details")
+		}
 		return exitErr
 	default:
 		fmt.Fprintf(stdout, "tunn expose (%s)\n", st.State)
@@ -239,6 +265,7 @@ func writeExposeAddSummary(st exposeStatus, stdout, stderr io.Writer) int {
 
 func runExposeList(args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("expose ls", usageExposeList, stderr)
+	localOnly := fs.Bool("local", false, "show only local routes without querying the room")
 	jsonOut := fs.Bool("json", false, "print expose routes as JSON")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
@@ -248,6 +275,7 @@ func runExposeList(args []string, stdout, stderr io.Writer) int {
 		return exitUsage
 	}
 
+	p, _ := prefs.Load(env.DataDir())
 	var resp exposeListResp
 	dc := newDaemonClient(daemonSockPath())
 	if dc.probe() {
@@ -258,7 +286,6 @@ func runExposeList(args []string, stdout, stderr io.Writer) int {
 			return exitErr
 		}
 	} else {
-		p, _ := prefs.Load(env.DataDir())
 		resp.Rules = make([]exposeStatus, 0, len(p.Expose))
 		for _, r := range p.Expose {
 			resp.Rules = append(resp.Rules, exposeStatus{
@@ -274,6 +301,19 @@ func runExposeList(args []string, stdout, stderr io.Writer) int {
 		resp.Rules = []exposeStatus{}
 	}
 
+	if !*localOnly {
+		fetchFn := appDeps.FetchRoomExposes
+		if fetchFn == nil {
+			fetchFn = defaultFetchRoomExposes
+		}
+		roomRoutes, err := fetchFn(context.Background(), p.EffectiveRelay())
+		if err != nil {
+			fmt.Fprintf(stderr, "tunn.sh: expose ls: room routes unavailable (%v); showing local routes only\n", err)
+		} else if len(roomRoutes) > 0 {
+			resp.RoomRoutes = roomRoutes
+		}
+	}
+
 	if *jsonOut {
 		if err := json.NewEncoder(stdout).Encode(resp); err != nil {
 			fmt.Fprintln(stderr, "tunn.sh: expose ls:", err)
@@ -282,12 +322,38 @@ func runExposeList(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	if len(resp.Rules) == 0 {
-		fmt.Fprintln(stdout, "no expose routes configured")
-		return 0
+	selfName := ""
+	if appDeps.Daemon.LocalNodeName != nil {
+		selfName = strings.TrimSpace(appDeps.Daemon.LocalNodeName())
+	} else {
+		selfName = strings.TrimSpace(defaultLocalNodeName())
 	}
+	roomByName := make(map[string]exposeRoomRoute, len(resp.RoomRoutes))
+	for _, rr := range resp.RoomRoutes {
+		roomByName[strings.ToLower(rr.Name)] = rr
+	}
+
+	type listRow struct {
+		name   string
+		node   string
+		target string
+		state  string
+		url    string
+		extras []string
+		errMsg string
+		local  bool
+	}
+	rows := make([]listRow, 0, len(resp.Rules)+len(resp.RoomRoutes))
+	connectedLocal := make(map[string]bool, len(resp.Rules))
+
 	for _, r := range resp.Rules {
-		name := r.Name
+		lowName := strings.ToLower(r.Name)
+		nodeCol := "local"
+		if selfName != "" {
+			nodeCol = selfName + " (local)"
+		} else if rr, ok := roomByName[lowName]; ok && r.State == exposeStateConnected && rr.Owner != "" {
+			nodeCol = rr.Owner + " (local)"
+		}
 		urlCol := r.URL
 		if urlCol == "" {
 			urlCol = "-"
@@ -299,12 +365,83 @@ func runExposeList(args []string, stdout, stderr io.Writer) int {
 		if r.HasAuth {
 			extras = append(extras, "basic-auth")
 		}
-		line := fmt.Sprintf("%-12s %-22s %-13s %s", name, r.Target, r.State, urlCol)
-		if len(extras) > 0 {
-			line += "  [" + strings.Join(extras, ", ") + "]"
+		if r.State == exposeStateConnected {
+			connectedLocal[lowName] = true
 		}
-		if r.LastError != "" {
-			line += "  (" + r.LastError + ")"
+		rows = append(rows, listRow{
+			name:   r.Name,
+			node:   nodeCol,
+			target: r.Target,
+			state:  r.State,
+			url:    urlCol,
+			extras: extras,
+			errMsg: r.LastError,
+			local:  true,
+		})
+	}
+
+	for _, rr := range resp.RoomRoutes {
+		if connectedLocal[strings.ToLower(rr.Name)] {
+			continue
+		}
+		nodeCol := rr.Owner
+		if nodeCol == "" {
+			nodeCol = "-"
+		}
+		urlCol := rr.URL
+		if urlCol == "" {
+			urlCol = "-"
+		}
+		rows = append(rows, listRow{
+			name:   rr.Name,
+			node:   nodeCol,
+			target: "-",
+			state:  exposeStateConnected,
+			url:    urlCol,
+		})
+	}
+
+	if len(rows) == 0 {
+		fmt.Fprintln(stdout, "no expose routes configured")
+		return 0
+	}
+
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].name != rows[j].name {
+			return rows[i].name < rows[j].name
+		}
+		if rows[i].local != rows[j].local {
+			return rows[i].local
+		}
+		return rows[i].node < rows[j].node
+	})
+
+	nameW := len("NAME")
+	nodeW := len("NODE")
+	targetW := len("TARGET")
+	stateW := len("STATE")
+	for _, r := range rows {
+		nameW = max(nameW, utf8.RuneCountInString(r.name))
+		nodeW = max(nodeW, utf8.RuneCountInString(r.node))
+		targetW = max(targetW, utf8.RuneCountInString(r.target))
+		stateW = max(stateW, utf8.RuneCountInString(r.state))
+	}
+	pad := func(s string, w int) string {
+		if d := w - utf8.RuneCountInString(s); d > 0 {
+			return s + strings.Repeat(" ", d)
+		}
+		return s
+	}
+	fmt.Fprintf(stdout, "%s  %s  %s  %s  %s\n",
+		pad("NAME", nameW), pad("NODE", nodeW), pad("TARGET", targetW), pad("STATE", stateW), "URL")
+	for _, r := range rows {
+		line := fmt.Sprintf("%s  %s  %s  %s  %s",
+			pad(r.name, nameW), pad(r.node, nodeW), pad(r.target, targetW), pad(r.state, stateW), r.url)
+		if len(r.extras) > 0 {
+			line += "  [" + strings.Join(r.extras, ", ") + "]"
+		}
+		if r.errMsg != "" {
+			line += "  (" + r.errMsg + ")"
 		}
 		fmt.Fprintln(stdout, line)
 	}
@@ -376,7 +513,8 @@ func runExposeRemove(args []string, stdout, stderr io.Writer) int {
 				if *all {
 					fmt.Fprintln(stderr, "tunn.sh: expose: no routes configured")
 				} else {
-					fmt.Fprintf(stderr, "tunn.sh: expose: route %q not found\n", name)
+					fmt.Fprintf(stderr, "tunn.sh: expose: route %q not found locally\n", name)
+					fmt.Fprintf(stderr, "  hint: to revoke a route held by another node, run `ssh expose@tunn.sh rm %s`\n", name)
 				}
 			} else if *all {
 				fmt.Fprintf(stdout, "✔ removed %d expose route(s)\n", removed)

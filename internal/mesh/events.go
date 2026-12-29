@@ -72,6 +72,9 @@ type eventBus interface {
 	// fingerprint whose cached live-dispatch state peer edges should clear
 	// before re-syncing TypeKeys{LiveCounts}.
 	liveChanged(roomID, fp string)
+	// exposeRevoke announces that an expose route was revoked so a peer edge
+	// holding that hostLabel evicts and closes its SSH session immediately.
+	exposeRevoke(hostLabel, ownerToken, by string)
 }
 
 type watchSub struct {
@@ -223,6 +226,8 @@ func (b *localBus) agentsChanged(roomID string) {
 }
 
 func (b *localBus) liveChanged(string, string) {}
+
+func (b *localBus) exposeRevoke(string, string, string) {}
 
 func (b *localBus) publishAll() {
 	b.gen.Add(1)

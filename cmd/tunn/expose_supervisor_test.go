@@ -92,7 +92,6 @@ func TestBuildExposeSSHSpecAndRedaction(t *testing.T) {
 	for _, want := range []string{
 		"-i /tmp/id_ed25519",
 		"-T",
-		"-o ExitOnForwardFailure=yes",
 		"-o BatchMode=yes",
 		"-o ServerAliveInterval=15",
 		"-o ServerAliveCountMax=3",
@@ -105,6 +104,9 @@ func TestBuildExposeSSHSpecAndRedaction(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Errorf("direct spec missing %q in:\n%s", want, joined)
 		}
+	}
+	if strings.Contains(joined, "ExitOnForwardFailure") {
+		t.Errorf("direct spec must not pass ExitOnForwardFailure so server diagnostics reach stderr:\n%s", joined)
 	}
 
 	// Password redaction in args and free text.
@@ -722,6 +724,7 @@ func TestExposeCLIParsingAndForegroundMode(t *testing.T) {
 	}
 
 	// Offline `tunn expose ls --json` returns empty rules array cleanly.
+	deps.FetchRoomExposes = func(context.Context, string) ([]exposeRoomRoute, error) { return nil, nil }
 	out.Reset()
 	errb.Reset()
 	if code := run([]string{"expose", "ls", "--json"}, &out, &errb); code != 0 {
@@ -859,5 +862,158 @@ func TestExposeUsesHostTunnIdentityAndSSH443ConfigHost(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Errorf("expose argv = %q, missing %q", joined, want)
 		}
+	}
+}
+
+func TestClassifyExposeErrorStructuredCodesAndLegacyFallback(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		stderr       []string
+		waitErr      error
+		wantCode     string
+		wantOwner    string
+		wantNonRetry bool
+		wantSubstr   string
+	}{
+		{
+			name: "conflict with node owner beats OpenSSH warning",
+			stderr: []string{
+				"Warning: remote port forwarding failed for listen port 80",
+				`tunn.sh: expose "web" failed: already exposed by node "workstation-a" (https://web-abcdefgh.expose.example.com)`,
+			},
+			wantCode:     exposeErrConflict,
+			wantOwner:    "workstation-a",
+			wantNonRetry: true,
+			wantSubstr:   `already exposed by node "workstation-a"`,
+		},
+		{
+			name: "conflict with device owner",
+			stderr: []string{
+				`tunn.sh: expose "api" failed: already exposed by device "laptop-1" (https://api-abcdefgh.expose.example.com)`,
+			},
+			wantCode:     exposeErrConflict,
+			wantOwner:    "laptop-1",
+			wantNonRetry: true,
+			wantSubstr:   `already exposed by device "laptop-1"`,
+		},
+		{
+			name:         "conflict without owner",
+			stderr:       []string{`tunn.sh: expose "api" failed: route name already in use (https://api-abcdefgh.expose.example.com)`},
+			wantCode:     exposeErrConflict,
+			wantNonRetry: true,
+			wantSubstr:   "route name already in use",
+		},
+		{
+			name:         "revoked by member",
+			stderr:       []string{`tunn.sh: expose "web" revoked by device "laptop-1"`},
+			wantCode:     exposeErrRevoked,
+			wantNonRetry: true,
+			wantSubstr:   `revoked by device "laptop-1"`,
+		},
+		{
+			name:         "restricted node",
+			stderr:       []string{"Warning: remote port forwarding failed for listen port 80", "tunn.sh: permission denied (restricted nodes cannot expose public routes)"},
+			wantCode:     exposeErrRestricted,
+			wantNonRetry: true,
+			wantSubstr:   "restricted nodes",
+		},
+		{
+			name:         "disabled on server",
+			stderr:       []string{"Warning: remote port forwarding failed for listen port 80", "tunn.sh: public expose is disabled on this server"},
+			wantCode:     exposeErrDisabled,
+			wantNonRetry: true,
+			wantSubstr:   "public expose is disabled",
+		},
+		{
+			name:         "invalid bind name",
+			stderr:       []string{"Warning: remote port forwarding failed for listen port 80", `tunn.sh: expose "bad_name" failed: invalid bind name (must be 1..54 chars)`},
+			wantCode:     exposeErrInvalidName,
+			wantNonRetry: true,
+			wantSubstr:   "invalid bind name",
+		},
+		{
+			name: "legacy server fallback",
+			stderr: []string{
+				"Warning: remote port forwarding failed for listen port 80",
+				"tunn.sh: no forwarded ports; pass -R <name>:80:127.0.0.1:<port>",
+			},
+			wantCode:     exposeErrConflict,
+			wantNonRetry: true,
+			wantSubstr:   "remote port forwarding failed",
+		},
+		{
+			name:         "transient network error",
+			stderr:       []string{"ssh: connect to host tunn.sh port 22: Connection timed out"},
+			wantCode:     exposeErrNetwork,
+			wantNonRetry: false,
+			wantSubstr:   "Connection timed out",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, msg, owner, nonRetry := classifyExposeError(tc.stderr, tc.waitErr, "")
+			if code != tc.wantCode || owner != tc.wantOwner || nonRetry != tc.wantNonRetry || !strings.Contains(msg, tc.wantSubstr) {
+				t.Fatalf("classifyExposeError = (code=%q, owner=%q, nonRetry=%v, msg=%q), want (code=%q, owner=%q, nonRetry=%v, substr=%q)",
+					code, owner, nonRetry, msg, tc.wantCode, tc.wantOwner, tc.wantNonRetry, tc.wantSubstr)
+			}
+		})
+	}
+}
+
+func TestExposeSupervisorRevokedStopsReconnectAndFiresCallback(t *testing.T) {
+	t.Parallel()
+
+	var attempts atomic.Int32
+	revokedCh := make(chan string, 1)
+	procCh := make(chan *fakeExposeProc, 2)
+
+	sup := newTestExposeSupervisor(t, exposeSupervisorConfig{
+		InitialBackoff: 20 * time.Millisecond,
+		MaxBackoff:     50 * time.Millisecond,
+		OnRevoked: func(name string) {
+			revokedCh <- name
+		},
+		Start: func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
+			attempts.Add(1)
+			p := newFakeExposeProc()
+			procCh <- p
+			return p, nil
+		},
+	})
+
+	w := sup.Upsert(prefs.ExposeRule{Name: "web", Target: "127.0.0.1:3000"})
+	p1 := <-procCh
+	p1.writeStdout("tunn.sh expose active:\n  https://web-abcdefgh.expose.example.com\nPress Ctrl-C to stop.\n")
+	if st, ok := sup.WaitInitial(context.Background(), "web", 2*time.Second); !ok || st.State != exposeStateConnected {
+		t.Fatalf("WaitInitial = (%+v, %v), want connected", st, ok)
+	}
+
+	// Server sends revoke notice and exits process.
+	p1.writeStderr(`tunn.sh: expose "web" revoked by node "workstation-b"` + "\n")
+	p1.finish(errors.New("exit status 1"))
+
+	select {
+	case gotName := <-revokedCh:
+		if gotName != "web" {
+			t.Fatalf("OnRevoked(%q), want web", gotName)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnRevoked callback")
+	}
+	select {
+	case <-w.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("revoked worker did not terminate")
+	}
+	// Ensure no reconnect happens after backoff window.
+	time.Sleep(80 * time.Millisecond)
+	if attempts.Load() != 1 {
+		t.Fatalf("attempts = %d after revoke, want 1 (must not reconnect)", attempts.Load())
+	}
+	if sup.Count() != 0 {
+		t.Fatalf("sup.Count() = %d after revoke, want 0", sup.Count())
 	}
 }

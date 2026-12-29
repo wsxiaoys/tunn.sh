@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -128,6 +129,24 @@ type exposeSessionOpts struct {
 	ttl          time.Duration
 }
 
+const maxExposeRejectedLog = 16
+
+type exposeRejectedForward struct {
+	code      string // "conflict" | "restricted" | "disabled" | "invalid_name" | "auth"
+	bindAddr  string
+	bindName  string
+	hostLabel string
+	ownerKind string
+	ownerName string
+	url       string
+}
+
+type exposeRevokeNotice struct {
+	name  string
+	by    string
+	close bool
+}
+
 type exposeForwardEntry struct {
 	key       exposeForwardKey
 	bindAddr  string // original BindAddr from tcpip-forward (verbatim for forwarded-tcpip)
@@ -159,9 +178,75 @@ type exposeConnState struct {
 	ttlTimer           *time.Timer
 	logCh              chan expose.AccessLogEntry
 	dynamicCh          chan string
+	revokeCh           chan exposeRevokeNotice
+	pendingRevokes     []exposeRevokeNotice
+	rejected           []exposeRejectedForward
 	forwards           map[exposeForwardKey]*exposeForwardEntry
 	pendingLabels      map[string]struct{}
 	order              []exposeForwardKey
+}
+
+func (st *exposeConnState) recordRejectedLocked(rej exposeRejectedForward) {
+	if len(st.rejected) < maxExposeRejectedLog {
+		st.rejected = append(st.rejected, rej)
+	}
+}
+
+func resolveExposeMember(room store.Room, memberKey string) (kind, name string) {
+	if memberKey == "" {
+		return "", ""
+	}
+	if nd, ok := room.NodeByKey(memberKey); ok {
+		return "node", nd.Name
+	}
+	if dev, ok := room.DeviceByKey(memberKey); ok {
+		return "device", dev.Name
+	}
+	return "", ""
+}
+
+func formatExposeActor(kind, name string) string {
+	if kind != "" && name != "" {
+		return fmt.Sprintf("%s %q", kind, name)
+	}
+	if name != "" {
+		return fmt.Sprintf("%q", name)
+	}
+	return ""
+}
+
+func formatExposeRejected(rej exposeRejectedForward) string {
+	switch rej.code {
+	case "conflict":
+		name := rej.bindName
+		if name == "" {
+			name = rej.bindAddr
+		}
+		actor := formatExposeActor(rej.ownerKind, rej.ownerName)
+		switch {
+		case actor != "" && rej.url != "":
+			return fmt.Sprintf("tunn.sh: expose %q failed: already exposed by %s (%s)", name, actor, rej.url)
+		case actor != "":
+			return fmt.Sprintf("tunn.sh: expose %q failed: already exposed by %s", name, actor)
+		case rej.url != "":
+			return fmt.Sprintf("tunn.sh: expose %q failed: route name already in use (%s)", name, rej.url)
+		default:
+			return fmt.Sprintf("tunn.sh: expose %q failed: route name already in use", name)
+		}
+	case "invalid_name":
+		if rej.bindName == "" {
+			return fmt.Sprintf("tunn.sh: expose failed: invalid bind name %q (must be 1..54 chars of lowercase a-z, 0-9, -, no leading/trailing -)", rej.bindAddr)
+		}
+		return fmt.Sprintf("tunn.sh: expose %q failed: invalid bind name (must be 1..54 chars of lowercase a-z, 0-9, -, no leading/trailing -)", rej.bindName)
+	case "restricted":
+		return "tunn.sh: permission denied (restricted nodes cannot expose public routes)"
+	case "disabled":
+		return "tunn.sh: public expose is disabled on this server"
+	case "auth":
+		return "tunn.sh: permission denied (this key is not in a room)"
+	default:
+		return "tunn.sh: expose failed"
+	}
 }
 
 // stateChanLocked returns the current broadcast channel for exposeConnState
@@ -316,10 +401,16 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 	}
 	if !ok {
 		s.metrics.IncExposeRejected("auth")
+		st.mu.Lock()
+		st.recordRejectedLocked(exposeRejectedForward{code: "auth"})
+		st.mu.Unlock()
 		return false, nil
 	}
 	if !expose.MemberAllowed(res, ok, res.Room.ID) {
 		s.metrics.IncExposeRejected("restricted")
+		st.mu.Lock()
+		st.recordRejectedLocked(exposeRejectedForward{code: "restricted"})
+		st.mu.Unlock()
 		return false, nil
 	}
 
@@ -330,6 +421,13 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 	}
 	if reqPayload.BindPort > 65535 {
 		s.metrics.IncExposeRejected("invalid_name")
+		st.mu.Lock()
+		st.recordRejectedLocked(exposeRejectedForward{
+			code:     "invalid_name",
+			bindAddr: reqPayload.BindAddr,
+			bindName: exposeBindName(reqPayload.BindAddr),
+		})
+		st.mu.Unlock()
 		return false, nil
 	}
 	replyPort := reqPayload.BindPort
@@ -338,7 +436,13 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 	}
 	fwdKey := exposeForwardKey{bindAddr: reqPayload.BindAddr, bindPort: replyPort}
 	bindName := exposeBindName(reqPayload.BindAddr)
+	normBindName, _ := expose.ValidateName(bindName)
 	targetLabel, labelErr := s.Expose.BuildHostLabel(res.Room.ID, bindName)
+	selfKind, selfName := resolveExposeMember(res.Room, key)
+	selfURL := ""
+	if targetLabel != "" && s.ExposeDomain != "" {
+		selfURL = "https://" + targetLabel + "." + s.ExposeDomain
+	}
 
 	st.mu.Lock()
 	if st.closed {
@@ -346,6 +450,11 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 		return false, nil
 	}
 	if labelErr != nil {
+		st.recordRejectedLocked(exposeRejectedForward{
+			code:     "invalid_name",
+			bindAddr: reqPayload.BindAddr,
+			bindName: bindName,
+		})
 		st.mu.Unlock()
 		switch {
 		case errors.Is(labelErr, expose.ErrInvalidName), errors.Is(labelErr, expose.ErrInvalidRoomID):
@@ -354,25 +463,33 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 		slog.Info("expose tcpip-forward rejected", "room", res.Room.ID, "bind", reqPayload.BindAddr, "err", labelErr)
 		return false, nil
 	}
+	sameConnConflict := false
 	if _, dup := st.forwards[fwdKey]; dup {
-		st.mu.Unlock()
-		s.metrics.IncExposeRejected("conflict")
-		slog.Info("expose tcpip-forward rejected", "room", res.Room.ID, "bind", reqPayload.BindAddr, "err", expose.ErrConflict)
-		return false, nil
-	}
-	if _, busy := st.pendingLabels[targetLabel]; busy {
-		st.mu.Unlock()
-		s.metrics.IncExposeRejected("conflict")
-		slog.Info("expose tcpip-forward rejected", "room", res.Room.ID, "bind", reqPayload.BindAddr, "err", expose.ErrConflict)
-		return false, nil
-	}
-	for _, entry := range st.forwards {
-		if entry.route != nil && entry.route.HostLabel == targetLabel {
-			st.mu.Unlock()
-			s.metrics.IncExposeRejected("conflict")
-			slog.Info("expose tcpip-forward rejected", "room", res.Room.ID, "bind", reqPayload.BindAddr, "err", expose.ErrConflict)
-			return false, nil
+		sameConnConflict = true
+	} else if _, busy := st.pendingLabels[targetLabel]; busy {
+		sameConnConflict = true
+	} else {
+		for _, entry := range st.forwards {
+			if entry.route != nil && entry.route.HostLabel == targetLabel {
+				sameConnConflict = true
+				break
+			}
 		}
+	}
+	if sameConnConflict {
+		st.recordRejectedLocked(exposeRejectedForward{
+			code:      "conflict",
+			bindAddr:  reqPayload.BindAddr,
+			bindName:  normBindName,
+			hostLabel: targetLabel,
+			ownerKind: selfKind,
+			ownerName: selfName,
+			url:       selfURL,
+		})
+		st.mu.Unlock()
+		s.metrics.IncExposeRejected("conflict")
+		slog.Info("expose tcpip-forward rejected", "room", res.Room.ID, "bind", reqPayload.BindAddr, "err", expose.ErrConflict)
+		return false, nil
 	}
 	st.pendingLabels[targetLabel] = struct{}{}
 	alreadyActivated := st.activated
@@ -390,21 +507,46 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 
 	tr := s.newExposeTransport(ctx, sshConn, st.limiter, reqPayload.BindAddr, replyPort)
 	var revoked atomic.Bool
-	onClose := func() {
+	onClose := func(reason expose.CloseReason) {
 		revoked.Store(true)
 		tr.CloseIdleConnections()
-		var shouldClose bool
+		var (
+			shouldClose bool
+			notified    bool
+		)
 		st.mu.Lock()
 		if cur, exists := st.forwards[fwdKey]; exists && cur.transport == tr {
 			delete(st.forwards, fwdKey)
 			st.removeOrderLocked(fwdKey)
 			shouldClose = len(st.forwards) == 0 && len(st.pendingLabels) == 0
 		}
+		if reason.Revoked {
+			notice := exposeRevokeNotice{
+				name:  normBindName,
+				by:    reason.RevokedBy,
+				close: shouldClose,
+			}
+			if st.sessionAttached && st.revokeCh != nil {
+				select {
+				case st.revokeCh <- notice:
+					notified = true
+				default:
+				}
+			} else {
+				st.pendingRevokes = append(st.pendingRevokes, notice)
+			}
+		}
 		st.mu.Unlock()
 		if shouldClose {
 			// Close the SSH connection off the notifying goroutine so revocation
-			// or lease eviction never stalls on a slow peer.
-			go func() { _ = sshConn.Close() }()
+			// or lease eviction never stalls on a slow peer. When a session is
+			// attached and notified, allow a brief window for the stderr notice
+			// and exit status to flush cleanly before force-closing.
+			if notified {
+				time.AfterFunc(250*time.Millisecond, func() { _ = sshConn.Close() })
+			} else {
+				go func() { _ = sshConn.Close() }()
+			}
 		}
 	}
 
@@ -423,11 +565,54 @@ func (s *Server) handleExposeTCPIPForward(ctx ssh.Context, _ *ssh.Server, req *g
 	})
 	if err != nil {
 		tr.CloseIdleConnections()
+		var rej *exposeRejectedForward
+		var ce *expose.ConflictError
 		switch {
+		case errors.As(err, &ce):
+			s.metrics.IncExposeRejected("conflict")
+			ownerKind, ownerName := resolveExposeMember(res.Room, ce.MemberKey)
+			label := ce.HostLabel
+			if label == "" {
+				label = targetLabel
+			}
+			routeURL := ""
+			if label != "" && s.ExposeDomain != "" {
+				routeURL = "https://" + label + "." + s.ExposeDomain
+			}
+			name := ce.Name
+			if name == "" {
+				name = normBindName
+			}
+			rej = &exposeRejectedForward{
+				code:      "conflict",
+				bindAddr:  reqPayload.BindAddr,
+				bindName:  name,
+				hostLabel: label,
+				ownerKind: ownerKind,
+				ownerName: ownerName,
+				url:       routeURL,
+			}
 		case errors.Is(err, expose.ErrConflict):
 			s.metrics.IncExposeRejected("conflict")
+			rej = &exposeRejectedForward{
+				code:      "conflict",
+				bindAddr:  reqPayload.BindAddr,
+				bindName:  normBindName,
+				hostLabel: targetLabel,
+				url:       selfURL,
+			}
 		case errors.Is(err, expose.ErrInvalidName), errors.Is(err, expose.ErrInvalidRoomID):
 			s.metrics.IncExposeRejected("invalid_name")
+			rej = &exposeRejectedForward{
+				code:     "invalid_name",
+				bindAddr: reqPayload.BindAddr,
+				bindName: bindName,
+			}
+		}
+		if rej != nil {
+			st.mu.Lock()
+			st.recordRejectedLocked(*rej)
+			st.mu.Unlock()
 		}
 		slog.Info("expose tcpip-forward rejected", "room", res.Room.ID, "bind", reqPayload.BindAddr, "err", err)
 		return false, nil
@@ -715,6 +900,9 @@ func (s *Server) writeExposeUsage(w io.Writer, nl string) {
 		"tunn.sh — expose a local HTTP service over ssh -R.",
 		"",
 		"Usage:",
+		"  ssh " + target + "                          list active room expose routes",
+		"  ssh " + target + " ls [--json]              list active room expose routes",
+		"  ssh " + target + " rm <name>                revoke an active room expose route",
 		"  ssh -R <name>:80:127.0.0.1:<port> " + target + " [-- <flags>]",
 		"  ssh -N -R <name>:80:127.0.0.1:<port> " + target,
 		"",
@@ -729,6 +917,155 @@ func (s *Server) writeExposeUsage(w io.Writer, nl string) {
 	for _, line := range lines {
 		fmt.Fprintf(w, "%s%s", line, nl)
 	}
+}
+
+type exposeCmdMode int
+
+const (
+	exposeCmdBare exposeCmdMode = iota
+	exposeCmdTunnel
+	exposeCmdList
+	exposeCmdRevoke
+	exposeCmdHelp
+)
+
+type exposeParsedCmd struct {
+	mode       exposeCmdMode
+	opts       exposeSessionOpts
+	jsonOut    bool
+	revokeName string
+}
+
+func parseExposeCommand(args []string) (exposeParsedCmd, error) {
+	if len(args) == 0 {
+		return exposeParsedCmd{mode: exposeCmdBare}, nil
+	}
+	switch args[0] {
+	case "help", "-h", "--help":
+		return exposeParsedCmd{mode: exposeCmdHelp}, nil
+	case "--json":
+		if len(args) > 1 {
+			return exposeParsedCmd{}, fmt.Errorf("unknown argument %q", args[1])
+		}
+		return exposeParsedCmd{mode: exposeCmdList, jsonOut: true}, nil
+	case "ls", "list":
+		var jsonOut bool
+		for _, a := range args[1:] {
+			switch a {
+			case "-h", "--help":
+				return exposeParsedCmd{mode: exposeCmdHelp}, nil
+			case "--json":
+				if jsonOut {
+					return exposeParsedCmd{}, errors.New("--json specified more than once")
+				}
+				jsonOut = true
+			default:
+				return exposeParsedCmd{}, fmt.Errorf("unknown argument %q", a)
+			}
+		}
+		return exposeParsedCmd{mode: exposeCmdList, jsonOut: jsonOut}, nil
+	case "rm", "remove":
+		if len(args) == 2 && (args[1] == "-h" || args[1] == "--help") {
+			return exposeParsedCmd{mode: exposeCmdHelp}, nil
+		}
+		if len(args) != 2 {
+			return exposeParsedCmd{}, errors.New("rm requires a single route <name>")
+		}
+		norm, err := expose.ValidateName(args[1])
+		if err != nil {
+			return exposeParsedCmd{}, err
+		}
+		return exposeParsedCmd{mode: exposeCmdRevoke, revokeName: norm}, nil
+	}
+	opts, showHelp, err := parseExposeSessionArgs(args)
+	if err != nil {
+		return exposeParsedCmd{}, err
+	}
+	if showHelp {
+		return exposeParsedCmd{mode: exposeCmdHelp}, nil
+	}
+	return exposeParsedCmd{mode: exposeCmdTunnel, opts: opts}, nil
+}
+
+type exposeRoomListOutput struct {
+	Room   string                `json:"room"`
+	Domain string                `json:"domain"`
+	Routes []exposeRoomRouteJSON `json:"routes"`
+}
+
+type exposeRoomRouteJSON struct {
+	Name      string `json:"name"`
+	URL       string `json:"url"`
+	Owner     string `json:"owner,omitempty"`
+	OwnerKind string `json:"owner_kind,omitempty"`
+	Since     string `json:"since,omitempty"`
+}
+
+func (s *Server) writeExposeRoomList(sess ssh.Session, res store.LookupResult, jsonOut bool, nl string) int {
+	routes, err := s.Expose.ListByRoom(sess.Context(), res.Room.ID)
+	if err != nil {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: list expose routes failed: %v%s", store.ErrUnavailable, nl)
+		return 1
+	}
+	out := exposeRoomListOutput{
+		Room:   res.Room.ID,
+		Domain: s.ExposeDomain,
+		Routes: make([]exposeRoomRouteJSON, 0, len(routes)),
+	}
+	for _, rt := range routes {
+		ownerKind, ownerName := resolveExposeMember(res.Room, rt.Lease.MemberKey)
+		sinceStr := ""
+		if !rt.Lease.CreatedAt.IsZero() {
+			sinceStr = rt.Lease.CreatedAt.UTC().Format(time.RFC3339)
+		}
+		out.Routes = append(out.Routes, exposeRoomRouteJSON{
+			Name:      rt.Name,
+			URL:       "https://" + rt.HostLabel + "." + s.ExposeDomain,
+			Owner:     ownerName,
+			OwnerKind: ownerKind,
+			Since:     sinceStr,
+		})
+	}
+	if jsonOut {
+		b, err := json.Marshal(out)
+		if err != nil {
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v%s", err, nl)
+			return 1
+		}
+		fmt.Fprintf(sess, "%s%s", string(b), nl)
+		return 0
+	}
+	if len(out.Routes) == 0 {
+		fmt.Fprintf(sess, "no active expose routes%s", nl)
+		fmt.Fprintf(sess, "usage: ssh -R <name>:80:127.0.0.1:<port> %s%s", s.exposeTarget(), nl)
+		return 0
+	}
+	nameW, ownerW, urlW := len("NAME"), len("OWNER"), len("URL")
+	type row struct {
+		name, owner, url, up string
+	}
+	rows := make([]row, 0, len(out.Routes))
+	for i, r := range out.Routes {
+		owner := r.Owner
+		if owner == "" {
+			owner = "-"
+		} else if r.OwnerKind != "" {
+			owner = owner + " (" + r.OwnerKind + ")"
+		}
+		up := "-"
+		if !routes[i].Lease.CreatedAt.IsZero() {
+			up = "up " + formatUptime(time.Since(routes[i].Lease.CreatedAt))
+		}
+		rows = append(rows, row{name: r.Name, owner: owner, url: r.URL, up: up})
+		nameW = max(nameW, utf8.RuneCountInString(r.Name))
+		ownerW = max(ownerW, utf8.RuneCountInString(owner))
+		urlW = max(urlW, utf8.RuneCountInString(r.URL))
+	}
+	fmt.Fprintf(sess, "%s   %s   %s   %s%s", padRight("NAME", nameW), padRight("OWNER", ownerW), padRight("URL", urlW), "UP", nl)
+	for _, r := range rows {
+		fmt.Fprintf(sess, "%s   %s   %s   %s%s", padRight(r.name, nameW), padRight(r.owner, ownerW), padRight(r.url, urlW), r.up, nl)
+	}
+	return 0
 }
 
 func parseExposeSessionArgs(args []string) (opts exposeSessionOpts, showHelp bool, err error) {
@@ -931,13 +1268,7 @@ func (s *Server) handleExposeSession(sess ssh.Session, res store.LookupResult, o
 		return
 	}
 
-	opts, showHelp, err := parseExposeSessionArgs(sess.Command())
-	if showHelp {
-		s.cleanupExposeConn(st)
-		s.writeExposeUsage(sess, nl)
-		_ = sess.Exit(0)
-		return
-	}
+	cmd, err := parseExposeCommand(sess.Command())
 	if err != nil {
 		s.cleanupExposeConn(st)
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v%s%s", err, nl, nl)
@@ -945,8 +1276,62 @@ func (s *Server) handleExposeSession(sess ssh.Session, res store.LookupResult, o
 		_ = sess.Exit(2)
 		return
 	}
+	if cmd.mode == exposeCmdHelp {
+		s.cleanupExposeConn(st)
+		s.writeExposeUsage(sess, nl)
+		_ = sess.Exit(0)
+		return
+	}
 
+	// Explicit `ls` / `--json` and `rm <name>` skip waitExposeInitialForwards
+	// for immediate response and reject any -R forwards on the connection.
+	if cmd.mode == exposeCmdList || cmd.mode == exposeCmdRevoke {
+		hasForwards := false
+		if st != nil {
+			st.mu.Lock()
+			hasForwards = len(st.forwards) > 0 || st.inFlightForwards > 0 || st.seenForwardAttempt
+			st.mu.Unlock()
+		}
+		s.cleanupExposeConn(st)
+		if hasForwards {
+			sub := "ls"
+			if cmd.mode == exposeCmdRevoke {
+				sub = "rm"
+			}
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: expose %s cannot be combined with -R port forwards%s", sub, nl)
+			_ = sess.Exit(1)
+			return
+		}
+		if cmd.mode == exposeCmdList {
+			code := s.writeExposeRoomList(sess, res, cmd.jsonOut, nl)
+			_ = sess.Exit(code)
+			return
+		}
+		callerKind, callerName := resolveExposeMember(res.Room, sessionKey(sess))
+		callerDesc := formatExposeActor(callerKind, callerName)
+		found, rerr := s.Expose.Revoke(sess.Context(), res.Room.ID, cmd.revokeName, callerDesc)
+		if rerr != nil {
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: expose rm failed: %v%s", rerr, nl)
+			_ = sess.Exit(1)
+			return
+		}
+		if !found {
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: expose route %q not found%s", cmd.revokeName, nl)
+			_ = sess.Exit(1)
+			return
+		}
+		fmt.Fprintf(sess, "revoked expose route %s%s", cmd.revokeName, nl)
+		_ = sess.Exit(0)
+		return
+	}
+
+	opts := cmd.opts
 	if st == nil {
+		if cmd.mode == exposeCmdBare {
+			code := s.writeExposeRoomList(sess, res, false, nl)
+			_ = sess.Exit(code)
+			return
+		}
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: no forwarded ports; pass -R <name>:80:127.0.0.1:<port>%s%s", nl, nl)
 		s.writeExposeUsage(sess.Stderr(), nl)
 		_ = sess.Exit(1)
@@ -984,19 +1369,50 @@ func (s *Server) handleExposeSession(sess ssh.Session, res store.LookupResult, o
 		return
 	}
 	if len(st.forwards) == 0 {
+		rejected := append([]exposeRejectedForward(nil), st.rejected...)
+		pendingRevokes := append([]exposeRevokeNotice(nil), st.pendingRevokes...)
 		st.mu.Unlock()
 		s.cleanupExposeConn(st)
+		if len(pendingRevokes) > 0 {
+			for _, n := range pendingRevokes {
+				if n.by != "" {
+					fmt.Fprintf(sess.Stderr(), "tunn.sh: expose %q revoked by %s%s", n.name, n.by, nl)
+				} else {
+					fmt.Fprintf(sess.Stderr(), "tunn.sh: expose %q revoked%s", n.name, nl)
+				}
+			}
+			_ = sess.Exit(1)
+			return
+		}
+		if len(rejected) > 0 {
+			for _, rej := range rejected {
+				fmt.Fprintf(sess.Stderr(), "%s%s", formatExposeRejected(rej), nl)
+			}
+			_ = sess.Exit(1)
+			return
+		}
+		if cmd.mode == exposeCmdBare {
+			code := s.writeExposeRoomList(sess, res, false, nl)
+			_ = sess.Exit(code)
+			return
+		}
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: no forwarded ports; pass -R <name>:80:127.0.0.1:<port>%s%s", nl, nl)
 		s.writeExposeUsage(sess.Stderr(), nl)
 		_ = sess.Exit(1)
 		return
 	}
 
+	rejectedWarnings := append([]exposeRejectedForward(nil), st.rejected...)
+	pendingRevokes := append([]exposeRevokeNotice(nil), st.pendingRevokes...)
+	st.pendingRevokes = nil
+
 	logCh := make(chan expose.AccessLogEntry, exposeAccessLogBuffer)
 	dynamicCh := make(chan string, 16)
+	revokeCh := make(chan exposeRevokeNotice, 16)
 	st.opts = opts
 	st.logCh = logCh
 	st.dynamicCh = dynamicCh
+	st.revokeCh = revokeCh
 	st.sessionAttached = true
 	st.activated = true
 	routeCfg := st.routeConfigLocked()
@@ -1022,6 +1438,17 @@ func (s *Server) handleExposeSession(sess ssh.Session, res store.LookupResult, o
 	if len(labels) == 0 {
 		_ = sess.Exit(1)
 		return
+	}
+
+	for _, rej := range rejectedWarnings {
+		fmt.Fprintf(sess.Stderr(), "%s%s", formatExposeRejected(rej), nl)
+	}
+	for _, n := range pendingRevokes {
+		if n.by != "" {
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: expose %q revoked by %s%s", n.name, n.by, nl)
+		} else {
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: expose %q revoked%s", n.name, nl)
+		}
 	}
 
 	// Print assigned HTTPS URL(s) and active options.
@@ -1080,6 +1507,20 @@ func (s *Server) handleExposeSession(sess ssh.Session, res store.LookupResult, o
 		case label := <-dynamicCh:
 			multiRoute = true
 			if _, werr := fmt.Fprintf(sess, "  https://%s.%s%s", label, s.ExposeDomain, nl); werr != nil {
+				return
+			}
+		case notice := <-revokeCh:
+			if notice.by != "" {
+				fmt.Fprintf(sess.Stderr(), "tunn.sh: expose %q revoked by %s%s", notice.name, notice.by, nl)
+			} else {
+				fmt.Fprintf(sess.Stderr(), "tunn.sh: expose %q revoked%s", notice.name, nl)
+			}
+			if notice.close {
+				s.cleanupExposeConn(st)
+				_ = sess.Exit(1)
+				if st.sshConn != nil {
+					go func() { _ = st.sshConn.Close() }()
+				}
 				return
 			}
 		case sig := <-sigCh:

@@ -293,11 +293,12 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 	})
 	if cfg.Mode == daemonModeUnified {
 		d.exposeSup = newExposeSupervisor(ctx, exposeSupervisorConfig{
-			Relay:   d.effectiveRelay,
-			DataDir: env.DataDir,
-			Log:     d.exposeLog,
-			Start:   d.deps.ExposeStart,
-			Netmon:  d.deps.ExposeNetmon,
+			Relay:     d.effectiveRelay,
+			DataDir:   env.DataDir,
+			Log:       d.exposeLog,
+			OnRevoked: d.handleExposeRevoked,
+			Start:     d.deps.ExposeStart,
+			Netmon:    d.deps.ExposeNetmon,
 		})
 	}
 
@@ -1677,12 +1678,42 @@ func (d *daemonSupervisor) stopExpose() {
 	d.exposeOpMu.Unlock()
 }
 
+// handleExposeRevoked cleans a remotely revoked expose rule out of prefs.json
+// without disturbing node or device subsystems.
+func (d *daemonSupervisor) handleExposeRevoked(name string) {
+	normName, err := prefs.NormalizeExposeName(name)
+	if err != nil {
+		return
+	}
+	d.exposeOpMu.Lock()
+	defer d.exposeOpMu.Unlock()
+	if d.ctx.Err() != nil || d.exposeSup == nil || d.exposeSup.isClosed() {
+		return
+	}
+	if _, active := d.exposeSup.ruleByName(normName); active {
+		return
+	}
+	d.prefsMu.Lock()
+	_, perr := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
+		p.Expose, _ = prefs.RemoveExposeRule(p.Expose, normName)
+		return nil
+	})
+	d.prefsMu.Unlock()
+	if perr != nil {
+		fmt.Fprintf(d.exposeLog, "remove revoked rule %q from prefs failed: %v\n", normName, perr)
+		return
+	}
+	fmt.Fprintf(d.exposeLog, "removed revoked rule %q from prefs.json\n", normName)
+}
+
 type exposeAddReq struct {
-	Name         string `json:"name,omitempty"`
-	Target       string `json:"target"`
-	PreserveHost bool   `json:"preserve_host,omitempty"`
-	Auth         string `json:"auth,omitempty"`
-	WaitMs       int    `json:"wait_ms,omitempty"`
+	Name         string            `json:"name,omitempty"`
+	Target       string            `json:"target"`
+	PreserveHost bool              `json:"preserve_host,omitempty"`
+	Auth         string            `json:"auth,omitempty"`
+	WaitMs       int               `json:"wait_ms,omitempty"`
+	PreBoot      bool              `json:"pre_boot,omitempty"`
+	PreBootPrev  *prefs.ExposeRule `json:"pre_boot_prev,omitempty"`
 }
 
 type exposeRemoveReq struct {
@@ -1811,6 +1842,24 @@ func (d *daemonSupervisor) handleExposeAdd(w http.ResponseWriter, r *http.Reques
 	}
 	d.exposeOpMu.Unlock()
 
+	rollbackHadPrev := hadPrevPref
+	rollbackPrevPref := prevPrefRule
+	rollbackHadWorker := hadPrevWorker
+	rollbackPrevWorker := prevWorkerRule
+	if req.PreBoot {
+		if req.PreBootPrev != nil {
+			rollbackHadPrev = true
+			rollbackPrevPref = *req.PreBootPrev
+			rollbackHadWorker = true
+			rollbackPrevWorker = *req.PreBootPrev
+		} else {
+			rollbackHadPrev = false
+			rollbackPrevPref = prefs.ExposeRule{}
+			rollbackHadWorker = false
+			rollbackPrevWorker = prefs.ExposeRule{}
+		}
+	}
+
 	waitDur := 5 * time.Second
 	if req.WaitMs < 0 {
 		waitDur = 0
@@ -1821,6 +1870,31 @@ func (d *daemonSupervisor) handleExposeAdd(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	st := wkr.waitInitial(r.Context(), waitDur)
+	if st.State == exposeStateError && isDeterministicExposeError(st.ErrorCode) {
+		d.exposeOpMu.Lock()
+		if d.ctx.Err() == nil && !d.exposeSup.isClosed() && d.exposeSup.isCurrentWorker(rule.Name, wkr) {
+			d.prefsMu.Lock()
+			_, _ = prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
+				if rollbackHadPrev {
+					updated, _, uerr := prefs.UpsertExposeRule(p.Expose, rollbackPrevPref)
+					if uerr != nil {
+						return uerr
+					}
+					p.Expose = updated
+					return nil
+				}
+				p.Expose, _ = prefs.RemoveExposeRule(p.Expose, rule.Name)
+				return nil
+			})
+			d.prefsMu.Unlock()
+			if rollbackHadWorker {
+				d.exposeSup.Upsert(rollbackPrevWorker)
+			} else {
+				d.exposeSup.removeIfCurrent(rule.Name, wkr)
+			}
+		}
+		d.exposeOpMu.Unlock()
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
