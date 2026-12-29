@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"strconv"
@@ -333,13 +334,69 @@ func writeForwardedHTTPResponse(bw *bufio.Writer, req *http.Request, resp *http.
 	canKeepAlive := reqKeepAlive && (noBody || resp.ContentLength >= 0 || len(resp.TransferEncoding) > 0)
 	resp.Close = !canKeepAlive
 
-	if err := resp.Write(bw); err != nil {
-		return false
+	if isStreamingHTTPResponse(resp, noBody) {
+		outResp := *resp
+		outResp.Body = &flushBeforeReadBody{
+			ReadCloser: resp.Body,
+			bw:         bw,
+		}
+		// Hide (*bufio.Writer).ReadFrom so io.CopyBuffer never passes bw's
+		// internal buffer slice into flushBeforeReadBody.Read while flushing bw.
+		if err := outResp.Write(writerOnly{bw}); err != nil {
+			return false
+		}
+	} else {
+		if err := resp.Write(bw); err != nil {
+			return false
+		}
 	}
 	if err := bw.Flush(); err != nil {
 		return false
 	}
 	return canKeepAlive
+}
+
+func isStreamingHTTPResponse(resp *http.Response, noBody bool) bool {
+	if noBody || resp.Body == nil || resp.Body == http.NoBody || resp.ContentLength == 0 {
+		return false
+	}
+	if resp.ContentLength < 0 || len(resp.TransferEncoding) > 0 {
+		return true
+	}
+	return isEventStreamContentType(resp.Header.Get("Content-Type"))
+}
+
+func isEventStreamContentType(ct string) bool {
+	ct = strings.TrimSpace(ct)
+	if ct == "" {
+		return false
+	}
+	if mt, _, err := mime.ParseMediaType(ct); err == nil {
+		return strings.EqualFold(mt, "text/event-stream")
+	}
+	base, _, _ := strings.Cut(ct, ";")
+	return strings.EqualFold(strings.TrimSpace(base), "text/event-stream")
+}
+
+// writerOnly hides optional interfaces such as io.ReaderFrom on *bufio.Writer.
+type writerOnly struct {
+	io.Writer
+}
+
+// flushBeforeReadBody flushes buffered HTTP headers and each previously written
+// body chunk to the client before blocking on the next Read from upstream.
+type flushBeforeReadBody struct {
+	io.ReadCloser
+	bw *bufio.Writer
+}
+
+func (f *flushBeforeReadBody) Read(p []byte) (int, error) {
+	if f.bw.Buffered() > 0 {
+		if err := f.bw.Flush(); err != nil {
+			return 0, err
+		}
+	}
+	return f.ReadCloser.Read(p)
 }
 
 func splitHostPortDefault(hostport string, defaultPort uint16) (string, uint16, error) {
