@@ -700,18 +700,31 @@ func TestDownloadBaseURLValidation(t *testing.T) {
 
 func TestHTTPInstallEndpointsAndE2E(t *testing.T) {
 	t.Parallel()
-	hostName := "tunn-" + runtime.GOOS + "-" + runtime.GOARCH
-	if runtime.GOOS == "windows" {
-		hostName += ".exe"
-	}
-	hostScript := []byte("#!/bin/sh\necho \"$@\" > \"$TUNN_TEST_OUT\"\necho \"TUNN_CACHE=$TUNN_CACHE\" >> \"$TUNN_TEST_OUT\"\n")
+	linuxBytes := []byte("elf-fake-linux-amd64-binary")
 	winBytes := []byte("MZ-fake-windows-amd64-binary")
 	files := map[string][]byte{
-		"tunn-linux-amd64":       []byte("elf-fake-linux-amd64-binary"),
+		"tunn-linux-amd64":       linuxBytes,
 		"tunn-darwin-arm64":      []byte("macho-fake-darwin-arm64-binary"),
 		"tunn-windows-amd64.exe": winBytes,
 	}
-	files[hostName] = hostScript
+	hostScript := []byte("#!/bin/sh\necho \"$@\" > \"$TUNN_TEST_OUT\"\necho \"TUNN_CACHE=$TUNN_CACHE\" >> \"$TUNN_TEST_OUT\"\n")
+	wantShSum := sha256Hex(linuxBytes)
+	dlCases := []struct {
+		path string
+		want []byte
+	}{
+		{"/dl/windows/amd64", winBytes},
+		{"/dl/linux/amd64", linuxBytes},
+	}
+	if runtime.GOOS != "windows" {
+		hostName := "tunn-" + runtime.GOOS + "-" + runtime.GOARCH
+		files[hostName] = hostScript
+		wantShSum = sha256Hex(hostScript)
+		dlCases[1] = struct {
+			path string
+			want []byte
+		}{"/dl/" + runtime.GOOS + "/" + runtime.GOARCH, hostScript}
+	}
 	clientsDir := writeFakeClients(t, files)
 
 	srv := newSSHTestServer(t, Config{Addr: "127.0.0.1:2222", WebAddr: "127.0.0.1:0", ClientsDir: clientsDir})
@@ -733,13 +746,7 @@ func TestHTTPInstallEndpointsAndE2E(t *testing.T) {
 	}
 
 	// 1. GET /dl/{os}/{arch}
-	for _, tc := range []struct {
-		path string
-		want []byte
-	}{
-		{"/dl/windows/amd64", winBytes},
-		{"/dl/" + runtime.GOOS + "/" + runtime.GOARCH, hostScript},
-	} {
+	for _, tc := range dlCases {
 		code, hdr, got := httpGet(tc.path)
 		if code != http.StatusOK || string(got) != string(tc.want) || hdr.Get("Content-Type") != "application/octet-stream" {
 			t.Fatalf("GET %s = (%d, ct=%q, len=%d)", tc.path, code, hdr.Get("Content-Type"), len(got))
@@ -756,7 +763,7 @@ func TestHTTPInstallEndpointsAndE2E(t *testing.T) {
 	}
 	shScript := string(shBytes)
 	assertContainsAll(t, "/install.sh", shScript,
-		"#!/bin/sh", "curl -fsSL "+ts.URL+"/install.sh | sh", sha256Hex(hostScript),
+		"#!/bin/sh", "curl -fsSL "+ts.URL+"/install.sh | sh", wantShSum,
 		"/dl/$os/$arch", "curl -fsSL", "wget -qO", `exec "$cache/tunn" install --relay 'tunn.sh'`,
 	)
 	if strings.Contains(shScript, "windows/amd64") || strings.Contains(shScript, `download "$platform"`) {

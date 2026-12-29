@@ -626,16 +626,39 @@ fi
 pbxproj=$repo/flutter/ios/Runner.xcodeproj/project.pbxproj
 exports_list=$repo/flutter/ios/Runner/tunn-exports.txt
 exports_xcconfig=$xcconfig_dir/TunnExports.xcconfig
-if [ ! -f "$exports_list" ]; then
-	bad "$exports_list is missing"
+export_go=$repo/cmd/libtunn/export.go
+if [ ! -f "$export_go" ]; then
+	bad "$export_go is missing"
 	expected_symbols=
+elif command -v go >/dev/null 2>&1; then
+	if expected_symbols=$(cd "$repo" && go run ./cmd/libtunn/gen_exports.go -list 2>"$work/gen-exports-list.err"); then
+		ok "extracted exported symbols from cmd/libtunn/export.go via gen_exports.go"
+	else
+		bad "gen_exports.go -list failed: $(cat "$work/gen-exports-list.err")"
+		expected_symbols=
+	fi
+	if (cd "$repo" && go run ./cmd/libtunn/gen_exports.go -check >"$work/gen-exports-check.out" 2>&1); then
+		ok "gen_exports.go -check confirms generated FFI files match cmd/libtunn/export.go"
+	else
+		bad "gen_exports.go -check failed (run make ffi-exports): $(head -n 3 "$work/gen-exports-check.out")"
+	fi
 else
-	expected_symbols=$("$repo/scripts/list-ffi-exports.sh" "$exports_list")
+	expected_symbols=$(awk '/^\/\/export[[:space:]]+tunn_[A-Za-z0-9_]+[[:space:]]*$/ { print $2 }' "$export_go" | LC_ALL=C sort)
 fi
 if [ -n "$expected_symbols" ]; then
-	ok "flutter/ios/Runner/tunn-exports.txt declares exported symbols"
+	ok "cmd/libtunn/export.go declares exported symbols"
 else
-	bad "no exported symbols found in $exports_list"
+	bad "no exported symbols found in $export_go"
+fi
+if [ ! -f "$exports_list" ]; then
+	bad "$exports_list is missing"
+else
+	listed_symbols=$("$repo/scripts/list-ffi-exports.sh" "$exports_list" 2>"$work/list-ffi-exports.err" || true)
+	if [ -n "$expected_symbols" ] && [ "$listed_symbols" = "$expected_symbols" ]; then
+		ok "scripts/list-ffi-exports.sh matches cmd/libtunn/export.go"
+	else
+		bad "scripts/list-ffi-exports.sh does not match cmd/libtunn/export.go (run make ffi-exports)"
+	fi
 fi
 # shellcheck disable=SC2016 # $(PROJECT_DIR) is the Xcode build-setting reference, not shell
 n_engine_configs=$(grep -cF 'exported_symbols_list,$(PROJECT_DIR)/Runner/tunn-exports.txt' "$pbxproj" || true)
@@ -680,14 +703,14 @@ for sym in $expected_symbols; do
 	want_ldflags="$want_ldflags -Wl,-u,_$sym"
 done
 got_ldflags=$(grep -E '^[[:space:]]*TUNN_EXPORT_LDFLAGS[[:space:]]*=' "$exports_xcconfig" 2>/dev/null || true)
-if [ "$got_ldflags" = "$want_ldflags" ]; then
+if [ -n "$expected_symbols" ] && [ "$got_ldflags" = "$want_ldflags" ]; then
 	ok "TunnExports.xcconfig defines TUNN_EXPORT_LDFLAGS matching cmd/libtunn/export.go"
 else
 	bad "TunnExports.xcconfig TUNN_EXPORT_LDFLAGS does not match cmd/libtunn/export.go (run make ffi-exports)"
 fi
 want_exports_lines=$(printf '%s\n' "$expected_symbols" | sed 's/^/_/')
-got_exports_lines=$(grep -v '^[[:space:]]*#' "$exports_list" | grep -v '^[[:space:]]*$' || true)
-if [ "$got_exports_lines" = "$want_exports_lines" ]; then
+got_exports_lines=$(if [ -f "$exports_list" ]; then grep -v '^[[:space:]]*#' "$exports_list" | grep -v '^[[:space:]]*$' || true; fi)
+if [ -n "$expected_symbols" ] && [ "$got_exports_lines" = "$want_exports_lines" ]; then
 	ok "tunn-exports.txt lists the exact sorted set of symbols from cmd/libtunn/export.go"
 else
 	bad "tunn-exports.txt does not match cmd/libtunn/export.go (run make ffi-exports)"
