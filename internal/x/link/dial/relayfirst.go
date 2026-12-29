@@ -212,7 +212,10 @@ func (r *runner) escalateRelayFirst(
 			defer prCancel()
 			prCnt := newCounter()
 			r.peerRelayStageDeliver(prCtx, prStream, nil, signalTimeout, false, ch, prCnt, prRun, func(a *attempt, w *winner) {
-				r.deliverPeerRelayWinner(prCtx, prCancel, a, w, run, prRun, ch, dt.carry, &dt.carryPRSent)
+				if won, carried := r.deliverCarryoverWinner(prCtx, a, w, run, ch, dt.carry, &dt.carryPRSent); won || carried {
+					prRun.abortLosers(w)
+					prCancel()
+				}
 			})
 			prCnt.relayStarted()
 			<-prCnt.done
@@ -222,30 +225,32 @@ func (r *runner) escalateRelayFirst(
 	trackB()
 }
 
-// deliverPeerRelayWinner handles a completed Track C peer-relay/AMP winner in
-// Relay-First mode: if no winner has claimed the session race yet it claims
-// run.chosen on ch; if Track A (central relay) already won, it publishes the
-// peer-relay winner onto carry (without canceling Track B) so carryoverSwap
-// can adopt it after carryoverSwapDelay if direct-wan does not win first.
-func (r *runner) deliverPeerRelayWinner(
-	prCtx context.Context,
-	prCancel context.CancelFunc,
+// deliverCarryoverWinner handles a settled Relay-First carryover track winner
+// (Track B direct-wan/prflx or Track C peer-relay/AMP): if no winner has
+// claimed the session race yet it claims run.chosen on ch (returning won=true);
+// otherwise, when the existing session winner is eligible for carryover from
+// w.kind, it publishes w onto carry (returning carried=true). Any stale,
+// superseded, lossy, duplicate, or canceled winner is closed via w.close().
+func (r *runner) deliverCarryoverWinner(
+	ctx context.Context,
 	a *attempt,
 	w *winner,
 	run *raceRun,
-	prRun *raceRun,
 	ch, carry chan<- *winner,
-	carryPRSent *atomic.Bool,
-) {
+	carrySent *atomic.Bool,
+) (won, carried bool) {
+	// If this race was already aborted without a winner, or superseded by a
+	// later race (e.g. after a session reconnect), refuse to claim run.chosen
+	// or publish a carryover winner onto the session-long carry channel.
 	run.mu.Lock()
 	cur := run.chosen.Load()
 	if r.curRun.Load() != run || (run.aborted && cur == nil) {
 		run.mu.Unlock()
 		w.close()
-		return
+		return false, false
 	}
 	if w.isHandshakeLossy() && cur == nil {
-		if run.lossyNotify != nil && run.lossyFallback == nil && prCtx.Err() == nil {
+		if run.lossyNotify != nil && run.lossyFallback == nil && ctx.Err() == nil {
 			run.lossyFallback = w
 			if a != nil {
 				a.w.Store(w)
@@ -255,14 +260,13 @@ func (r *runner) deliverPeerRelayWinner(
 			case run.lossyNotify <- struct{}{}:
 			default:
 			}
-			return
+			return false, false
 		}
 		run.mu.Unlock()
 		w.close()
-		return
+		return false, false
 	}
-	var won bool
-	if prCtx.Err() == nil {
+	if ctx.Err() == nil {
 		won = run.chosen.CompareAndSwap(nil, w)
 		if won {
 			select {
@@ -278,24 +282,25 @@ func (r *runner) deliverPeerRelayWinner(
 		if a != nil {
 			a.w.Store(w)
 		}
-		prRun.abortLosers(w)
-		prCancel()
-		return
+		return true, false
 	}
-	// Only carry over a clean peer-relay winner when the session landed on the
-	// central relay (not direct or another peer-relay).
-	if cur == nil || cur.kind != "relay" || prCtx.Err() != nil {
+	// Only central-relay wins accept any carryover; peer-relay wins accept
+	// only direct carryover. A direct win or ended ctx means nobody drains carry.
+	canCarry := cur != nil && (cur.kind == "relay" || (cur.kind == "peer-relay" && tierForKind(w.kind) == pathDirect))
+	if !canCarry || ctx.Err() != nil {
 		w.close()
-		return
+		return false, false
 	}
+	// Do not burn carrySent on a candidate that already suffered handshake
+	// packet loss: a clean sibling track under dt may still finish.
 	if w.isHandshakeLossy() {
 		r.dbg("carryover: dropped %s winner (handshakeLost=%d)", w.kind, w.handshakeLost)
 		w.close()
-		return
+		return false, false
 	}
-	if carryPRSent != nil && !carryPRSent.CompareAndSwap(false, true) {
+	if carrySent != nil && !carrySent.CompareAndSwap(false, true) {
 		w.close()
-		return
+		return false, false
 	}
 	if qp, ok := w.rw.(*quicPipe); ok {
 		qp.ownBundle(run.carryBundle.retain())
@@ -305,10 +310,10 @@ func (r *runner) deliverPeerRelayWinner(
 	}
 	select {
 	case carry <- w:
-		prRun.abortLosers(w)
-		prCancel()
-	case <-prCtx.Done():
+		return false, true
+	case <-ctx.Done():
 		w.close()
+		return false, false
 	}
 }
 
@@ -390,81 +395,10 @@ func (r *runner) directTrack(ctx context.Context, cands []link.Candidate, token 
 
 // deliverDirectWinner claims the session race on ch for a settled direct
 // winner or, when a relay or peer-relay already won, publishes it on carry for
-// the carryover swap. Any losing, late, or superseded winner is closed. It
-// returns true only when THIS call actually placed the winner on carry, so the
-// caller can cancel the carryover tracker at the exact moment the winner is
-// buffered — never from a losing or empty sibling track, whose premature cancel
-// could make a winner lose its send to a ready ctx.Done and close carry empty.
+// the carryover swap. It returns true only when THIS call actually placed the
+// winner on carry, so the caller can cancel the carryover tracker without
+// racing a sibling track.
 func (r *runner) deliverDirectWinner(ctx context.Context, first *winner, run *raceRun, ch, carry chan<- *winner, carrySent *atomic.Bool) bool {
-	// If this race was already aborted without a winner, or superseded by a
-	// later race (e.g. after a session reconnect), refuse to claim run.chosen
-	// or publish a carryover winner onto the session-long carry channel.
-	run.mu.Lock()
-	cur := run.chosen.Load()
-	if r.curRun.Load() != run || (run.aborted && cur == nil) {
-		run.mu.Unlock()
-		first.close()
-		return false
-	}
-	if first.isHandshakeLossy() && cur == nil {
-		if run.lossyNotify != nil && run.lossyFallback == nil && ctx.Err() == nil {
-			run.lossyFallback = first
-			run.mu.Unlock()
-			select {
-			case run.lossyNotify <- struct{}{}:
-			default:
-			}
-			return false
-		}
-		run.mu.Unlock()
-		first.close()
-		return false
-	}
-	var won bool
-	if ctx.Err() == nil {
-		won = run.chosen.CompareAndSwap(nil, first)
-		if won {
-			select {
-			case ch <- first:
-			default:
-			}
-		} else {
-			cur = run.chosen.Load()
-		}
-	}
-	run.mu.Unlock()
-	if won {
-		return false
-	}
-	// Only relay / peer-relay wins consume carry; a direct LAN win or ended
-	// ctx means nobody reads carry, so close first.rw instead of leaking it.
-	if cur != nil && cur.kind != "relay" && cur.kind != "peer-relay" || ctx.Err() != nil {
-		first.close()
-		return false
-	}
-	// Do not burn carrySent on a direct-wan candidate that already suffered
-	// handshake packet loss: a clean sibling track under dt may still finish.
-	if first.isHandshakeLossy() {
-		r.dbg("carryover: dropped %s winner (handshakeLost=%d)", first.kind, first.handshakeLost)
-		first.close()
-		return false
-	}
-	// The relay (or a peer-relay) already won: publish the settled winner so the
-	// live session can be handed over to it (at most one winner across tracks).
-	// The CAS-winner is the sole sender, so it alone may signal the tracker
-	// (via the returned true) once the winner is buffered.
-	if carrySent != nil && !carrySent.CompareAndSwap(false, true) {
-		_ = first.rw.Close()
-		return false
-	}
-	if qp, ok := first.rw.(*quicPipe); ok {
-		qp.ownBundle(run.carryBundle.retain())
-	}
-	select {
-	case carry <- first:
-		return true
-	case <-ctx.Done():
-		_ = first.rw.Close()
-		return false
-	}
+	_, carried := r.deliverCarryoverWinner(ctx, nil, first, run, ch, carry, carrySent)
+	return carried
 }
