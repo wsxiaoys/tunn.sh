@@ -147,7 +147,7 @@ func syncSSHConfigFromControl(cfg Config, m proto.Msg, hostPub ssh.PublicKey) {
 		return
 	}
 	p, err := prefs.Load(cfg.DataDir)
-	if err != nil || !p.Node.Enabled || !p.Node.UseHostKey || !p.SSHConfig {
+	if err != nil || !p.Node.UseHostKey || !p.SSHConfig {
 		return
 	}
 	restricted := *m.SelfRestricted

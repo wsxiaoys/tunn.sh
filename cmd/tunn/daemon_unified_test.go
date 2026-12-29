@@ -1737,3 +1737,194 @@ func TestEnsureDaemonBinaryHashCheck(t *testing.T) {
 		}
 	})
 }
+
+// TestUnifiedDaemonBackfillsPreUnifiedNodePrefs verifies that persistent
+// `tunn _daemon` startups with a pre-unified prefs.json (missing the `node`
+// block) backfill `node.enabled = true` (and CLI node overrides when unset in
+// prefs) before starting Node, while foreground modes (`tunn connect -f`,
+// `tunn up -f`) and explicit `tunn disconnect` (Device enabled, Node disabled)
+// never backfill or mutate prefs.json.
+func TestUnifiedDaemonBackfillsPreUnifiedNodePrefs(t *testing.T) {
+	const preUnifiedJSON = `{"ssh_config":true,"skill":true,"auto_update":true}` + "\n"
+
+	writeRawPrefs := func(t *testing.T, raw string) string {
+		t.Helper()
+		p := prefs.Path(env.DataDir())
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	t.Run("persistent_daemon_backfills_node_enabled_and_cli_shell", func(t *testing.T) {
+		statusEnv(t)
+		writeRawPrefs(t, preUnifiedJSON)
+
+		gotPrefsCh := make(chan prefs.Prefs, 1)
+		gotCfgCh := make(chan node.Config, 1)
+		_, _, cancel, done := startTestUnifiedDaemon(t, daemonSupervisorConfig{
+			Mode:               daemonModeUnified,
+			RelayOverride:      "tunn.sh",
+			RelaySet:           true,
+			ShellOverride:      "hc attach",
+			ShellSet:           true,
+			DirectPortOverride: 44123,
+			DirectPortSet:      true,
+		}, func(ctx context.Context, cfg node.Config) error {
+			p, _ := prefs.Load(env.DataDir())
+			select {
+			case gotPrefsCh <- p:
+			default:
+			}
+			select {
+			case gotCfgCh <- cfg:
+			default:
+			}
+			<-ctx.Done()
+			return nil
+		})
+
+		var gotPrefs prefs.Prefs
+		var gotCfg node.Config
+		select {
+		case gotPrefs = <-gotPrefsCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("node did not start")
+		}
+		select {
+		case gotCfg = <-gotCfgCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing node.Config")
+		}
+		cancel()
+		<-done
+
+		if gotCfg.Foreground {
+			t.Fatal("persistent daemon passed Foreground=true to RunNode")
+		}
+		if gotCfg.Shell != "hc attach" || gotCfg.DirectPort != 44123 {
+			t.Fatalf("node.Config = {Shell:%q DirectPort:%d}, want hc attach / 44123", gotCfg.Shell, gotCfg.DirectPort)
+		}
+		if !gotPrefs.Node.Enabled || gotPrefs.Node.Shell != "hc attach" || gotPrefs.Node.DirectPort != 44123 {
+			t.Fatalf("backfilled prefs.Node = %+v, want Enabled=true Shell=%q DirectPort=44123", gotPrefs.Node, "hc attach")
+		}
+		if !gotPrefs.Node.PeerRelay || !gotPrefs.Node.MDNS || !gotPrefs.SSHConfig || !gotPrefs.Skill || !gotPrefs.AutoUpdate {
+			t.Fatalf("backfill clobbered existing/default prefs: %+v", gotPrefs)
+		}
+		if gotPrefs.Relay != "" {
+			t.Fatalf("backfilled default relay should stay empty, got %q", gotPrefs.Relay)
+		}
+	})
+
+	t.Run("persistent_daemon_respects_disconnect_when_device_enabled", func(t *testing.T) {
+		statusEnv(t)
+		p := prefs.Default()
+		p.Node.Enabled = false
+		p.Device.Enabled = true
+		saveTestPrefs(t, p)
+
+		var nodeStarts atomic.Int32
+		_, _, cancel, done := startTestUnifiedDaemon(t, daemonSupervisorConfig{
+			Mode:          daemonModeUnified,
+			ShellOverride: "hc attach",
+			ShellSet:      true,
+		}, func(ctx context.Context, _ node.Config) error {
+			nodeStarts.Add(1)
+			<-ctx.Done()
+			return nil
+		})
+		cancel()
+		<-done
+
+		if nodeStarts.Load() != 0 {
+			t.Fatalf("RunNode called %d times when Node.Enabled=false and Device.Enabled=true, want 0", nodeStarts.Load())
+		}
+		saved, err := prefs.Load(env.DataDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if saved.Node.Enabled || saved.Node.Shell != "" {
+			t.Fatalf("prefs.Node mutated after disconnect: %+v", saved.Node)
+		}
+	})
+
+	t.Run("foreground_connect_does_not_mutate_pre_unified_prefs", func(t *testing.T) {
+		statusEnv(t)
+		withAppDeps(t)
+		prefsFile := writeRawPrefs(t, preUnifiedJSON)
+
+		var gotCfg node.Config
+		appDeps.Daemon.RunNode = func(_ context.Context, cfg node.Config) error {
+			gotCfg = cfg
+			return nil
+		}
+
+		var errb bytes.Buffer
+		code := runUnifiedDaemon(context.Background(), daemonSupervisorConfig{
+			Mode:          daemonModeForegroundNode,
+			RelayOverride: "tunn.sh",
+			RelaySet:      true,
+			ShellOverride: "hc attach",
+			ShellSet:      true,
+			NoPanel:       true,
+			SkipLogFile:   true,
+		}, &errb)
+		if code != 0 {
+			t.Fatalf("foreground node exit = %d, want 0 (stderr=%q)", code, errb.String())
+		}
+		if !gotCfg.Foreground {
+			t.Fatal("foreground connect did not set cfg.Foreground=true")
+		}
+		rawAfter, err := os.ReadFile(prefsFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(rawAfter) != preUnifiedJSON {
+			t.Fatalf("foreground connect mutated prefs.json:\ngot:  %q\nwant: %q", string(rawAfter), preUnifiedJSON)
+		}
+	})
+
+	t.Run("foreground_up_does_not_mutate_pre_unified_prefs", func(t *testing.T) {
+		statusEnv(t)
+		withAppDeps(t)
+		prefsFile := writeRawPrefs(t, preUnifiedJSON)
+		appDeps.Daemon.ExitListenAddr = func(int) string { return "127.0.0.1:0" }
+		appDeps.Daemon.FetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
+		appDeps.Daemon.ApplyPAC = func(string, string) (sysproxy.ApplyResult, error) {
+			return sysproxy.ApplyResult{Applied: []string{"Wi-Fi"}}, nil
+		}
+		appDeps.Daemon.RestorePAC = func(string) ([]string, []string, error) {
+			return []string{"Wi-Fi"}, nil, nil
+		}
+		appDeps.Daemon.LoadPACState = func(string) (sysproxy.State, bool, error) {
+			return sysproxy.State{}, false, nil
+		}
+		appDeps.Daemon.RunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var errb bytes.Buffer
+		code := runUnifiedDaemon(ctx, daemonSupervisorConfig{
+			Mode:            daemonModeForegroundDevice,
+			PanelListenAddr: "127.0.0.1:0",
+			SkipLogFile:     true,
+			OnReady:         func(string, string) { cancel() },
+		}, &errb)
+		if code != 0 {
+			t.Fatalf("foreground device exit = %d, want 0 (stderr=%q)", code, errb.String())
+		}
+		rawAfter, err := os.ReadFile(prefsFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(rawAfter) != preUnifiedJSON {
+			t.Fatalf("foreground up mutated prefs.json:\ngot:  %q\nwant: %q", string(rawAfter), preUnifiedJSON)
+		}
+	})
+}

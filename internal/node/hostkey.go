@@ -381,7 +381,7 @@ func lastNonEmptyLine(s string) string {
 
 // shouldAutoRotateKey enforces the eligibility guard for legacy-node automatic
 // key rotation to <dataDir>/host_ed25519:
-//   - persistent managed daemon (!Foreground, prefs.Node.Enabled == true),
+//   - persistent managed daemon (!Foreground),
 //   - not already using host_ed25519 (!cfg.UseHostKey && !prefs.Node.UseHostKey),
 //   - no custom non-default TUNN_SSH override (IsDefaultSSH(cfg.SSH)),
 //   - server advertised RotateChallenge and NodeKey in TypeWelcome.
@@ -399,7 +399,7 @@ func shouldAutoRotateKey(cfg Config, w proto.Msg) bool {
 	if err != nil {
 		return false
 	}
-	return p.Node.Enabled && !p.Node.UseHostKey
+	return !p.Node.UseHostKey
 }
 
 // sendRotateKey signs the domain-separated RotateKeyTranscript with the node's
@@ -427,6 +427,9 @@ func sendRotateKey(ctrl *proto.Conn, srv *innerServer, w proto.Msg) error {
 // failure it logs a warning and returns false so the node keeps running on its
 // current key.
 func handleRotateKeyAck(cfg Config, m proto.Msg) bool {
+	if cfg.Foreground {
+		return false
+	}
 	if !m.OK {
 		reason := strings.TrimSpace(m.Error)
 		if reason == "" {
@@ -437,6 +440,7 @@ func handleRotateKeyAck(cfg Config, m proto.Msg) bool {
 	}
 
 	updated, err := prefs.Update(cfg.DataDir, func(cur *prefs.Prefs) error {
+		cur.Node.Enabled = true
 		cur.Node.UseHostKey = true
 		return nil
 	})
@@ -470,7 +474,7 @@ func canCrashRecoverHostKey(cfg Config, hostKeyExisted bool) bool {
 	if err != nil {
 		return false
 	}
-	return p.Node.Enabled && !p.Node.UseHostKey
+	return !p.Node.UseHostKey
 }
 
 // isAuthFailureError reports whether err from a legacy-key attempt indicates
@@ -673,7 +677,11 @@ func publicKeyFromIdentityFile(path string) ssh.PublicKey {
 // completeCrashRecovery persists UseHostKey=true and refreshes tunn.conf after
 // a crash-recovery probe succeeds with <DataDir>/host_ed25519.
 func completeCrashRecovery(cfg Config, noSSHIdentity, detectedDevice bool) {
+	if cfg.Foreground {
+		return
+	}
 	updated, err := prefs.Update(cfg.DataDir, func(cur *prefs.Prefs) error {
+		cur.Node.Enabled = true
 		cur.Node.UseHostKey = true
 		return nil
 	})
