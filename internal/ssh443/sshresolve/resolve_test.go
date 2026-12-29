@@ -134,16 +134,14 @@ func TestTargetIdentityHost(t *testing.T) {
 	}
 }
 
-func TestFormatSSHIdentityArgsForOS(t *testing.T) {
+func TestFormatSSHIdentityArgs(t *testing.T) {
 	cases := []struct {
 		name string
-		goos string
 		cfg  ssh443.SSHGConfig
 		want []string
 	}{
 		{
 			name: "default OpenSSH files omitted",
-			goos: "linux",
 			cfg: ssh443.SSHGConfig{
 				IdentityFiles: []string{
 					"~/.ssh/id_rsa",
@@ -159,7 +157,6 @@ func TestFormatSSHIdentityArgsForOS(t *testing.T) {
 		},
 		{
 			name: "tunn connect isolated host_ed25519",
-			goos: "darwin",
 			cfg: ssh443.SSHGConfig{
 				IdentityFiles:    []string{"/Users/dev/.local/share/tunn.sh/host_ed25519"},
 				IdentitiesOnly:   true,
@@ -174,7 +171,6 @@ func TestFormatSSHIdentityArgsForOS(t *testing.T) {
 		},
 		{
 			name: "pure caller pinned pub with spaced agent socket",
-			goos: "darwin",
 			cfg: ssh443.SSHGConfig{
 				IdentityFiles:    []string{"~/.ssh/silent.pub"},
 				IdentitiesOnly:   true,
@@ -188,8 +184,7 @@ func TestFormatSSHIdentityArgsForOS(t *testing.T) {
 			},
 		},
 		{
-			name: "unix explicit IdentityFile without IdentityAgent sets SSH_AUTH_SOCK",
-			goos: "linux",
+			name: "explicit IdentityFile without IdentityAgent sets SSH_AUTH_SOCK",
 			cfg: ssh443.SSHGConfig{
 				IdentityFiles:  []string{"~/.ssh/silent_ed25519"},
 				IdentitiesOnly: true,
@@ -201,20 +196,7 @@ func TestFormatSSHIdentityArgsForOS(t *testing.T) {
 			},
 		},
 		{
-			name: "windows explicit IdentityFile without IdentityAgent omits SSH_AUTH_SOCK",
-			goos: "windows",
-			cfg: ssh443.SSHGConfig{
-				IdentityFiles:  []string{"~/.ssh/silent_ed25519"},
-				IdentitiesOnly: true,
-			},
-			want: []string{
-				"-i", "~/.ssh/silent_ed25519",
-				"-o", "IdentitiesOnly=yes",
-			},
-		},
-		{
 			name: "agent-only Host *.tunn emits IdentitiesOnly=no",
-			goos: "darwin",
 			cfg: ssh443.SSHGConfig{
 				IdentityFiles: []string{
 					"~/.ssh/id_rsa",
@@ -231,8 +213,7 @@ func TestFormatSSHIdentityArgsForOS(t *testing.T) {
 			},
 		},
 		{
-			name: "unix explicit IdentityFile without IdentitiesOnly emits IdentitiesOnly=no and SSH_AUTH_SOCK",
-			goos: "linux",
+			name: "explicit IdentityFile without IdentitiesOnly emits IdentitiesOnly=no and SSH_AUTH_SOCK",
 			cfg: ssh443.SSHGConfig{
 				IdentityFiles:  []string{"~/.ssh/silent_ed25519"},
 				IdentitiesOnly: false,
@@ -243,24 +224,12 @@ func TestFormatSSHIdentityArgsForOS(t *testing.T) {
 				"-o", "IdentityAgent=SSH_AUTH_SOCK",
 			},
 		},
-		{
-			name: "windows explicit IdentityFile without IdentitiesOnly emits IdentitiesOnly=no only",
-			goos: "windows",
-			cfg: ssh443.SSHGConfig{
-				IdentityFiles:  []string{"~/.ssh/silent_ed25519"},
-				IdentitiesOnly: false,
-			},
-			want: []string{
-				"-i", "~/.ssh/silent_ed25519",
-				"-o", "IdentitiesOnly=no",
-			},
-		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := formatSSHIdentityArgsFor(tc.goos, tc.cfg)
+			got := FormatSSHIdentityArgs(tc.cfg)
 			if !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("formatSSHIdentityArgsFor(%q) = %#v, want %#v", tc.goos, got, tc.want)
+				t.Fatalf("FormatSSHIdentityArgs() = %#v, want %#v", got, tc.want)
 			}
 		})
 	}
