@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"golang.org/x/crypto/ssh"
+
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/ssh443/sshresolve"
@@ -69,15 +71,56 @@ func InstallSSHConfigSplit(cfg Config, relayID, targetID sshconfig.HostIdentity)
 	return path, err
 }
 
+// EnsureSSHConfigForHostKey ensures ~/.ssh/config.d/tunn.conf and its Include
+// directive in ~/.ssh/config exist on startup for a host_ed25519 node without
+// overwriting an existing managed tunn.conf before TypeWelcome delivers the
+// authoritative role.
+//
+//   - If ~/.ssh/config.d/tunn.conf already contains a managed block:
+//   - If ~/.ssh/config already includes it cleanly, neither file is touched.
+//   - Otherwise ~/.ssh/config is updated to include it while preserving the
+//     identities already recorded in tunn.conf.
+//   - If ~/.ssh/config.d/tunn.conf does not exist (or has no managed block):
+//   - Installs a fail-safe routing-only tunn.conf (no IdentityFile on
+//     Host <relay> or Host *.tunn) until TypeWelcome syncs the live role.
+func EnsureSSHConfigForHostKey(cfg Config) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "", err
+	}
+	cfgPath := filepath.Join(home, ".ssh", "config")
+	incPath := sshconfig.IncludePath(cfgPath)
+	if incBytes, incErr := os.ReadFile(incPath); incErr == nil {
+		s := string(incBytes)
+		if strings.Contains(s, sshBlockStart) && strings.Contains(s, sshBlockEnd) {
+			incLine := sshconfig.IncludeDirective(cfgPath)
+			if cfgBytes, cfgErr := os.ReadFile(cfgPath); cfgErr == nil {
+				raw := string(cfgBytes)
+				if sshconfig.EnsureIncludeFor(raw, incLine) == raw {
+					return cfgPath, nil
+				}
+				if len(cfgBytes) > 0 {
+					if err := backupSSHConfigOnce(cfgPath, cfgBytes); err != nil {
+						return "", err
+					}
+				}
+			}
+			jump, _ := splitServer(cfg.Server)
+			if _, err := sshconfig.Refresh(cfgPath, jump); err != nil {
+				return "", err
+			}
+			return cfgPath, nil
+		}
+	}
+	return InstallSSHConfigSplit(cfg, sshconfig.HostIdentity{}, sshconfig.HostIdentity{})
+}
+
 func resolvedSSHConfigIdentities(cfg Config, jump, port string) (relayID, targetID sshconfig.HostIdentity) {
 	restricted := cfg.NoSSHIdentity
 	isDevice := cfg.HasLocalDevice
 	if !cfg.Foreground && strings.TrimSpace(cfg.DataDir) != "" {
 		if p, err := prefs.Load(cfg.DataDir); err == nil {
-			if !restricted && p.Node.NoSSHIdentity {
-				restricted = true
-			}
-			if !isDevice && (p.Node.HasLocalDevice || p.Device.Enabled) {
+			if !isDevice && p.Device.Enabled {
 				isDevice = true
 			}
 		}
@@ -92,10 +135,11 @@ func resolvedSSHConfigIdentities(cfg Config, jump, port string) (relayID, target
 	return id, id
 }
 
-// syncSSHConfigFromControl keeps ~/.ssh/config.d/tunn.conf (and persisted
-// prefs.Node role flags) aligned with live server-reported SelfRestricted and
-// SelfIsDevice values delivered in TypeWelcome and TypeKeys.
-func syncSSHConfigFromControl(cfg Config, m proto.Msg) {
+// syncSSHConfigFromControl keeps ~/.ssh/config.d/tunn.conf aligned with live
+// server-reported SelfRestricted and SelfIsDevice values (plus local Device
+// detection) delivered in TypeWelcome and TypeKeys without caching role flags
+// in prefs.json.
+func syncSSHConfigFromControl(cfg Config, m proto.Msg, hostPub ssh.PublicKey) {
 	if m.SelfRestricted == nil || cfg.Foreground {
 		return
 	}
@@ -108,21 +152,9 @@ func syncSSHConfigFromControl(cfg Config, m proto.Msg) {
 	}
 	restricted := *m.SelfRestricted
 	serverIsDevice := m.SelfIsDevice != nil && *m.SelfIsDevice
-	localIsDevice := p.Node.HasLocalDevice || p.Device.Enabled || serverIsDevice
-
-	if p.Node.NoSSHIdentity != restricted || (serverIsDevice && !p.Node.HasLocalDevice) {
-		if _, uerr := prefs.Update(cfg.DataDir, func(cur *prefs.Prefs) error {
-			if !cur.Node.Enabled || !cur.Node.UseHostKey {
-				return nil
-			}
-			cur.Node.NoSSHIdentity = restricted
-			if serverIsDevice {
-				cur.Node.HasLocalDevice = true
-			}
-			return nil
-		}); uerr != nil && cfg.Log != nil {
-			fmt.Fprintf(cfg.Log, "tunn.sh: live ssh config prefs update: %v\n", uerr)
-		}
+	localIsDevice := serverIsDevice || p.Device.Enabled || cfg.HasLocalDevice
+	if !restricted && !localIsDevice {
+		localIsDevice = localKeyMatchesAuthorizedKeys(cfg, m.AuthorizedKeys, hostPub, true)
 	}
 
 	relayID, targetID := hostKeySplitIdentities(HostKeyPath(cfg.DataDir), localIsDevice, restricted)
@@ -152,15 +184,22 @@ func writeManagedBlockSplit(path, jump, port string, relayID, targetID sshconfig
 		return false, err
 	}
 	if len(old) > 0 && sshconfig.EnsureIncludeFor(string(old), sshconfig.IncludeDirective(path)) != string(old) {
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		if err := backupSSHConfigOnce(path, old); err != nil {
 			return false, err
-		}
-		bak := path + ".tunn.bak"
-		if _, err := os.Stat(bak); errors.Is(err, os.ErrNotExist) {
-			if err := os.WriteFile(bak, old, 0o600); err != nil {
-				return false, err
-			}
 		}
 	}
 	return sshconfig.InstallSplit(path, jump, port, relayID, targetID, true, "")
+}
+
+func backupSSHConfigOnce(path string, old []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	bak := path + ".tunn.bak"
+	if _, err := os.Stat(bak); errors.Is(err, os.ErrNotExist) {
+		if err := os.WriteFile(bak, old, 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
 }

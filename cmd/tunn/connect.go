@@ -237,10 +237,6 @@ func runConnect(args []string, stderr io.Writer) int {
 		cur.Node.DirectPort = cfg.DirectPort
 		if enrolling {
 			cur.Node.UseHostKey = true
-			cur.Node.NoSSHIdentity = enrollRes.Restricted
-			if ticketVal != "" {
-				cur.Node.HasLocalDevice = true
-			}
 		}
 		return nil
 	})
@@ -249,15 +245,25 @@ func runConnect(args []string, stderr io.Writer) int {
 		return exitErr
 	}
 	cfg.UseHostKey = updatedPrefs.Node.UseHostKey
-	cfg.NoSSHIdentity = updatedPrefs.Node.NoSSHIdentity
-	cfg.HasLocalDevice = updatedPrefs.Node.HasLocalDevice || updatedPrefs.Device.Enabled
+	if enrolling {
+		cfg.NoSSHIdentity = enrollRes.Restricted
+		cfg.HasLocalDevice = ticketVal != "" || updatedPrefs.Device.Enabled
+	} else {
+		cfg.HasLocalDevice = updatedPrefs.Device.Enabled
+	}
 
 	var sshStatus string
 	if chosen.SSHConfig {
 		// Pin the identity and define `Host *.tunn` in ~/.ssh/config so the
 		// skill's short `ssh <name>.tunn` form works for a tool (M8).
-		if _, err := node.InstallSSHConfig(cfg); err != nil {
-			fmt.Fprintln(stderr, "tunn.sh: ssh config:", err)
+		var sshErr error
+		if !enrolling && cfg.UseHostKey {
+			_, sshErr = node.EnsureSSHConfigForHostKey(cfg)
+		} else {
+			_, sshErr = node.InstallSSHConfig(cfg)
+		}
+		if sshErr != nil {
+			fmt.Fprintln(stderr, "tunn.sh: ssh config:", sshErr)
 		}
 		sshStatus = "~/.ssh/config.d/tunn.conf (Host *.tunn)"
 	} else {

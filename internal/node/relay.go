@@ -380,7 +380,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 	srv.agents.setLiveCounts(w.LiveCounts)
 	srv.setKeys(w.AuthorizedKeys)
 	if !cfg.crashRecoveryProbe {
-		syncSSHConfigFromControl(cfg, w)
+		syncSSHConfigFromControl(cfg, w, srv.hostKey.PublicKey())
 	}
 	srv.agents.setControl(ctrl)
 	defer srv.agents.setControl(nil)
@@ -465,7 +465,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 			case proto.TypeKeys:
 				srv.agents.setLiveCounts(m.LiveCounts)
 				srv.setKeys(m.AuthorizedKeys)
-				syncSSHConfigFromControl(cfg, m)
+				syncSSHConfigFromControl(cfg, m, srv.hostKey.PublicKey())
 			case proto.TypeRotateKeyAck:
 				if cfg.crashRecoveryProbe {
 					select {
@@ -497,7 +497,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 			// Query authoritative Restricted status via a zero-mutation no-op
 			// TypeRotateKey (oldKey == newKey == host_ed25519) before deciding
 			// whether to pin IdentityFile <host_ed25519>. Fail safe to
-			// NoSSHIdentity=true if the server rejects or does not reply.
+			// routing-only tunn.conf if the server rejects or does not reply.
 			if err := sendRotateKey(ctrl, srv, w); err != nil {
 				completeCrashRecovery(cfg, true, false)
 			} else {

@@ -605,8 +605,7 @@ func (d *daemonSupervisor) buildNodeConfig(applyOverrides bool) node.Config {
 	cfg := nodeConfig(relay, shell, noRelay, noMDNS, directPort)
 	cfg.Foreground = d.cfg.Mode == daemonModeForegroundNode
 	cfg.UseHostKey = p.Node.UseHostKey
-	cfg.NoSSHIdentity = p.Node.NoSSHIdentity
-	cfg.HasLocalDevice = p.Node.HasLocalDevice || p.Device.Enabled
+	cfg.HasLocalDevice = p.Device.Enabled
 	if applyOverrides && d.cfg.UseHostKeySet {
 		cfg.UseHostKey = d.cfg.UseHostKeyOverride
 	}
@@ -614,7 +613,7 @@ func (d *daemonSupervisor) buildNodeConfig(applyOverrides bool) node.Config {
 		cfg.NoSSHIdentity = d.cfg.NoSSHIdentityOverride
 	}
 	if applyOverrides && d.cfg.HasLocalDeviceSet {
-		cfg.HasLocalDevice = d.cfg.HasLocalDeviceOverride
+		cfg.HasLocalDevice = d.cfg.HasLocalDeviceOverride || p.Device.Enabled
 	}
 	cfg.SkipDaemonLock = true
 	cfg.SignalOpener = d.signalOpener
@@ -666,8 +665,15 @@ func (d *daemonSupervisor) startNodeLocked(applyOverrides bool) {
 	}
 	if refreshSSH {
 		if p, _ := prefs.Load(env.DataDir()); p.SSHConfig {
-			if _, err := node.InstallSSHConfig(cfg); err != nil {
-				fmt.Fprintf(d.nodeLog, "ssh config: %v\n", err)
+			freshEnroll := applyOverrides && (d.cfg.NoSSHIdentitySet || d.cfg.HasLocalDeviceSet)
+			var sshErr error
+			if cfg.UseHostKey && !freshEnroll {
+				_, sshErr = node.EnsureSSHConfigForHostKey(cfg)
+			} else {
+				_, sshErr = node.InstallSSHConfig(cfg)
+			}
+			if sshErr != nil {
+				fmt.Fprintf(d.nodeLog, "ssh config: %v\n", sshErr)
 			}
 		}
 	}

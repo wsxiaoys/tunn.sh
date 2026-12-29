@@ -727,8 +727,13 @@ func TestConnectEnrollTicketDeviceSelfEnroll(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !saved.Node.Enabled || !saved.Node.UseHostKey || !saved.Node.NoSSHIdentity || !saved.Node.HasLocalDevice {
-		t.Fatalf("saved Node prefs = %+v, want Enabled=true UseHostKey=true NoSSHIdentity=true HasLocalDevice=true", saved.Node)
+	if !saved.Node.Enabled || !saved.Node.UseHostKey {
+		t.Fatalf("saved Node prefs = %+v, want Enabled=true UseHostKey=true", saved.Node)
+	}
+	if rawPrefs, rerr := os.ReadFile(prefs.Path(dataDir)); rerr != nil {
+		t.Fatal(rerr)
+	} else if strings.Contains(string(rawPrefs), "no_ssh_identity") || strings.Contains(string(rawPrefs), "has_local_device") {
+		t.Fatalf("prefs.json must not persist no_ssh_identity or has_local_device:\n%s", string(rawPrefs))
 	}
 
 	// tunn.conf must have routing directives ONLY and NO IdentityFile.
@@ -787,8 +792,13 @@ func TestConnectEnrollCodeHeadlessAndRestricted(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !saved.Node.UseHostKey || saved.Node.NoSSHIdentity != tc.restricted || saved.Node.HasLocalDevice {
-				t.Fatalf("saved Node prefs = %+v, want UseHostKey=true NoSSHIdentity=%v HasLocalDevice=false", saved.Node, tc.restricted)
+			if !saved.Node.UseHostKey {
+				t.Fatalf("saved Node prefs = %+v, want UseHostKey=true", saved.Node)
+			}
+			if rawPrefs, rerr := os.ReadFile(prefs.Path(dataDir)); rerr != nil {
+				t.Fatal(rerr)
+			} else if strings.Contains(string(rawPrefs), "no_ssh_identity") || strings.Contains(string(rawPrefs), "has_local_device") {
+				t.Fatalf("prefs.json must not persist no_ssh_identity or has_local_device:\n%s", string(rawPrefs))
 			}
 
 			incBytes, err := os.ReadFile(sshconfig.IncludePath(cfgPath))
@@ -882,10 +892,10 @@ func TestConnectForegroundEnrollAndSupervisorPreservesNoSSHIdentity(t *testing.T
 		t.Fatalf("connect --code -f must not create prefs.json")
 	}
 
-	// 1b. When prefs.json ALREADY exists with SSHConfig=true and NoSSHIdentity=false
+	// 1b. When prefs.json ALREADY exists with SSHConfig=true
 	// (e.g. a Device machine that previously ran `tunn install` or `tunn up`),
 	// `tunn connect --enroll-ticket ... -f` and restricted `--code ... -f` must
-	// propagate NoSSHIdentity=true and keep tunn.conf free of IdentityFile.
+	// propagate NoSSHIdentity=true in memory and keep tunn.conf free of IdentityFile.
 	for _, fgCase := range []struct {
 		name string
 		args []string
@@ -897,7 +907,6 @@ func TestConnectForegroundEnrollAndSupervisorPreservesNoSSHIdentity(t *testing.T
 			pre := prefs.Default()
 			pre.SSHConfig = true
 			pre.Node.UseHostKey = false
-			pre.Node.NoSSHIdentity = false
 			if err := prefs.Save(dataDir, pre); err != nil {
 				t.Fatal(err)
 			}
@@ -934,103 +943,72 @@ func TestConnectForegroundEnrollAndSupervisorPreservesNoSSHIdentity(t *testing.T
 		})
 	}
 
-	// 2. When unified daemon starts a Device/Restricted node (UseHostKey=true,
-	// NoSSHIdentity=true, SSHConfig=true), startNodeLocked preserves routing-only
-	// tunn.conf (no IdentityFile) across daemon restarts.
+	startDaemonOnce := func(t *testing.T) node.Config {
+		t.Helper()
+		var started node.Config
+		startedCh := make(chan struct{}, 1)
+		appDeps.Daemon.RunNode = func(ctx context.Context, cfg node.Config) error {
+			started = cfg
+			select {
+			case startedCh <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			return nil
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan int, 1)
+		go func() {
+			done <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
+				Mode:        daemonModeUnified,
+				NoPanel:     true,
+				SkipLogFile: true,
+			}, &errb)
+		}()
+		select {
+		case <-startedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("daemon did not start node (stderr %q)", errb.String())
+		}
+		cancel()
+		<-done
+		return started
+	}
+
+	// 2. When unified daemon restarts a UseHostKey=true node (with no cached
+	// NoSSHIdentity/HasLocalDevice in prefs.json), startNodeLocked preserves
+	// an existing routing-only tunn.conf untouched until TypeWelcome arrives.
 	saved := prefs.Default()
 	saved.SSHConfig = true
 	saved.Node.Enabled = true
 	saved.Node.UseHostKey = true
-	saved.Node.NoSSHIdentity = true
 	if err := prefs.Save(dataDir, saved); err != nil {
 		t.Fatal(err)
 	}
-	var startedCfg node.Config
-	startedCh := make(chan struct{}, 1)
-	appDeps.Daemon.RunNode = func(ctx context.Context, cfg node.Config) error {
-		startedCfg = cfg
-		select {
-		case startedCh <- struct{}{}:
-		default:
-		}
-		<-ctx.Done()
-		return nil
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan int, 1)
-	go func() {
-		done <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
-			Mode:        daemonModeUnified,
-			NoPanel:     true,
-			SkipLogFile: true,
-		}, &errb)
-	}()
-
-	select {
-	case <-startedCh:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("daemon did not start node (stderr %q)", errb.String())
-	}
-	cancel()
-	<-done
-
-	if startedCfg.Foreground || !startedCfg.UseHostKey || !startedCfg.NoSSHIdentity {
-		t.Fatalf("daemon node.Config = {Foreground:%v UseHostKey:%v NoSSHIdentity:%v}, want false/true/true",
-			startedCfg.Foreground, startedCfg.UseHostKey, startedCfg.NoSSHIdentity)
+	startedCfg := startDaemonOnce(t)
+	if startedCfg.Foreground || !startedCfg.UseHostKey {
+		t.Fatalf("daemon node.Config = {Foreground:%v UseHostKey:%v}, want false/true",
+			startedCfg.Foreground, startedCfg.UseHostKey)
 	}
 	incBytes, err := os.ReadFile(sshconfig.IncludePath(cfgPath))
 	if err != nil {
 		t.Fatalf("read tunn.conf: %v", err)
 	}
 	if strings.Contains(string(incBytes), "IdentityFile") {
-		t.Fatalf("daemon restart re-introduced IdentityFile into Device tunn.conf:\n%s", string(incBytes))
+		t.Fatalf("daemon restart re-introduced IdentityFile into routing-only tunn.conf:\n%s", string(incBytes))
 	}
 
-	// 3. When unified daemon restarts an Unrestricted Device+Node
-	// (HasLocalDevice=true, NoSSHIdentity=false, UseHostKey=true, SSHConfig=true),
-	// startNodeLocked preserves the split tunn.conf: Host tunn.sh without IdentityFile
-	// and Host *.tunn pinned to isolated host_ed25519.
-	splitSaved := prefs.Default()
-	splitSaved.SSHConfig = true
-	splitSaved.Node.Enabled = true
-	splitSaved.Node.UseHostKey = true
-	splitSaved.Node.HasLocalDevice = true
-	splitSaved.Node.NoSSHIdentity = false
-	if err := prefs.Save(dataDir, splitSaved); err != nil {
+	// 3. When unified daemon restarts an Unrestricted Device+Node (device.enabled=false)
+	// whose tunn.conf is already split (Host tunn.sh clean, Host *.tunn pinned),
+	// startNodeLocked preserves the split tunn.conf before TypeWelcome arrives.
+	iso := sshconfig.IsolatedIdentity(node.HostKeyPath(dataDir))
+	if _, err := sshconfig.InstallSplit(cfgPath, "tunn.sh", "", sshconfig.HostIdentity{}, iso, true, ""); err != nil {
 		t.Fatal(err)
 	}
-	startedCh2 := make(chan struct{}, 1)
-	appDeps.Daemon.RunNode = func(ctx context.Context, cfg node.Config) error {
-		startedCfg = cfg
-		select {
-		case startedCh2 <- struct{}{}:
-		default:
-		}
-		<-ctx.Done()
-		return nil
-	}
-	ctx2, cancel2 := context.WithCancel(context.Background())
-	defer cancel2()
-	done2 := make(chan int, 1)
-	go func() {
-		done2 <- runUnifiedDaemon(ctx2, daemonSupervisorConfig{
-			Mode:        daemonModeUnified,
-			NoPanel:     true,
-			SkipLogFile: true,
-		}, &errb)
-	}()
-	select {
-	case <-startedCh2:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("daemon did not start split node (stderr %q)", errb.String())
-	}
-	cancel2()
-	<-done2
-	if !startedCfg.UseHostKey || !startedCfg.HasLocalDevice || startedCfg.NoSSHIdentity {
-		t.Fatalf("split daemon node.Config = {UseHostKey:%v HasLocalDevice:%v NoSSHIdentity:%v}, want true/true/false",
-			startedCfg.UseHostKey, startedCfg.HasLocalDevice, startedCfg.NoSSHIdentity)
+	startedCfg = startDaemonOnce(t)
+	if !startedCfg.UseHostKey {
+		t.Fatalf("split daemon node.Config.UseHostKey = false, want true")
 	}
 	incBytes, err = os.ReadFile(sshconfig.IncludePath(cfgPath))
 	if err != nil {
@@ -1046,6 +1024,27 @@ func TestConnectForegroundEnrollAndSupervisorPreservesNoSSHIdentity(t *testing.T
 	wantTarget := "  IdentityFile " + strings.ReplaceAll(node.HostKeyPath(dataDir), `\`, "/") + "\n  IdentitiesOnly yes\n  IdentityAgent none\n"
 	if !strings.Contains(string(incBytes)[i:], wantTarget) {
 		t.Fatalf("split Host *.tunn missing isolated host_ed25519:\n%s", string(incBytes)[i:])
+	}
+
+	// 4. When unified daemon starts with UseHostKey=true and tunn.conf does not
+	// exist yet, startNodeLocked installs a fail-safe routing-only tunn.conf
+	// (no IdentityFile on either stanza) until TypeWelcome syncs the live role.
+	if err := os.Remove(sshconfig.IncludePath(cfgPath)); err != nil {
+		t.Fatal(err)
+	}
+	startedCfg = startDaemonOnce(t)
+	if !startedCfg.UseHostKey {
+		t.Fatalf("missing-conf daemon node.Config.UseHostKey = false, want true")
+	}
+	incBytes, err = os.ReadFile(sshconfig.IncludePath(cfgPath))
+	if err != nil {
+		t.Fatalf("read fail-safe tunn.conf: %v", err)
+	}
+	if strings.Contains(string(incBytes), "IdentityFile") {
+		t.Fatalf("fail-safe startup tunn.conf must omit IdentityFile:\n%s", string(incBytes))
+	}
+	if !strings.Contains(string(incBytes), "ProxyCommand ") || !strings.Contains(string(incBytes), "ServerAliveInterval 0") {
+		t.Fatalf("fail-safe startup tunn.conf missing routing directives:\n%s", string(incBytes))
 	}
 }
 

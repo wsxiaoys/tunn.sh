@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
@@ -420,10 +421,11 @@ func sendRotateKey(ctrl *proto.Conn, srv *innerServer, w proto.Msg) error {
 }
 
 // handleRotateKeyAck processes the relay's TypeRotateKeyAck. On OK it persists
-// UseHostKey=true (and role-aware NoSSHIdentity), refreshes ~/.ssh/config.d/tunn.conf
-// when prefs.SSHConfig is enabled, and returns true so the caller triggers a
-// clean immediate reconnect using isolated host_ed25519. On failure it logs a
-// warning and returns false so the node keeps running on its current key.
+// UseHostKey=true, writes ~/.ssh/config.d/tunn.conf directly from m.Restricted
+// and m.IsDevice (when prefs.SSHConfig is enabled), and returns true so the
+// caller triggers a clean immediate reconnect using isolated host_ed25519. On
+// failure it logs a warning and returns false so the node keeps running on its
+// current key.
 func handleRotateKeyAck(cfg Config, m proto.Msg) bool {
 	if !m.OK {
 		reason := strings.TrimSpace(m.Error)
@@ -436,10 +438,6 @@ func handleRotateKeyAck(cfg Config, m proto.Msg) bool {
 
 	updated, err := prefs.Update(cfg.DataDir, func(cur *prefs.Prefs) error {
 		cur.Node.UseHostKey = true
-		if m.IsDevice {
-			cur.Node.HasLocalDevice = true
-		}
-		cur.Node.NoSSHIdentity = m.Restricted
 		return nil
 	})
 	if err != nil {
@@ -447,7 +445,7 @@ func handleRotateKeyAck(cfg Config, m proto.Msg) bool {
 		updated, _ = prefs.Load(cfg.DataDir)
 	}
 	if updated.SSHConfig {
-		isDevice := m.IsDevice || updated.Node.HasLocalDevice || updated.Device.Enabled
+		isDevice := m.IsDevice || updated.Device.Enabled
 		relayID, targetID := hostKeySplitIdentities(HostKeyPath(cfg.DataDir), isDevice, m.Restricted)
 		if _, err := InstallSSHConfigSplit(cfg, relayID, targetID); err != nil {
 			fmt.Fprintf(cfg.Log, "tunn.sh: key migration ssh config refresh: %v\n", err)
@@ -496,22 +494,21 @@ func isAuthFailureError(err error) bool {
 // crashRecoveryImpliesNoSSHIdentity reports whether local state or the relay's
 // TypeWelcome AuthorizedKeys prove that tunn.conf must remain routing-only (no
 // IdentityFile) after crash recovery:
-//   - prefs already has Device.Enabled or Node.NoSSHIdentity,
+//   - prefs already has Device.Enabled,
+//   - w.SelfIsDevice or w.SelfRestricted is true,
 //   - an existing managed tunn.conf already omits IdentityFile, or
 //   - any local legacy SSH key (tunn.conf IdentityFile, ssh -G identity,
 //     default ~/.ssh/id_* keys, or ssh-agent signers, excluding host_ed25519)
 //     appears in w.AuthorizedKeys (which includes every room Device key).
 func crashRecoveryImpliesNoSSHIdentity(cfg Config, w proto.Msg, hostPub ssh.PublicKey) (noSSHIdentity, detectedDevice bool) {
-	if cur, err := prefs.Load(cfg.DataDir); err == nil {
-		if cur.Device.Enabled || cur.Node.HasLocalDevice {
-			return true, true
-		}
-		if cur.Node.NoSSHIdentity {
-			return true, false
-		}
+	if cur, err := prefs.Load(cfg.DataDir); err == nil && cur.Device.Enabled {
+		return true, true
 	}
 	if w.SelfIsDevice != nil && *w.SelfIsDevice {
 		return true, true
+	}
+	if w.SelfRestricted != nil && *w.SelfRestricted {
+		return true, false
 	}
 	home, _ := os.UserHomeDir()
 	var candidatePaths []string
@@ -523,14 +520,25 @@ func crashRecoveryImpliesNoSSHIdentity(cfg Config, w proto.Msg, hostPub ssh.Publ
 			candidatePaths = append(candidatePaths, existingID)
 		}
 	}
+	if localKeyMatchesAuthorizedKeys(cfg, w.AuthorizedKeys, hostPub, false, candidatePaths...) {
+		return true, true
+	}
+	return false, false
+}
 
+// localKeyMatchesAuthorizedKeys reports whether any local SSH identity on this
+// machine (excluding <DataDir>/host_ed25519) matches an entry in
+// authorizedKeys. When devicesOnly is true, entries explicitly annotated as
+// peer nodes without a device role (`node=...` without `device=...`) are
+// skipped so only room Device keys trigger a match.
+func localKeyMatchesAuthorizedKeys(cfg Config, authorizedKeys []string, hostPub ssh.PublicKey, devicesOnly bool, extraCandidates ...string) bool {
 	var hostMarshal string
 	if hostPub != nil {
 		hostMarshal = string(hostPub.Marshal())
 	}
-	authKeys := make(map[string]bool, len(w.AuthorizedKeys))
-	for _, line := range w.AuthorizedKeys {
-		pk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
+	authKeys := make(map[string]bool, len(authorizedKeys))
+	for _, line := range authorizedKeys {
+		pk, comment, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
 		if err != nil {
 			continue
 		}
@@ -538,55 +546,89 @@ func crashRecoveryImpliesNoSSHIdentity(cfg Config, w proto.Msg, hostPub ssh.Publ
 		if m == hostMarshal {
 			continue
 		}
+		if devicesOnly {
+			pid := proto.ParseAuthorizedKeyComment(comment)
+			if pid.Device == "" && pid.Node != "" {
+				continue
+			}
+		}
 		authKeys[m] = true
 	}
 	if len(authKeys) == 0 {
-		return false, false
+		return false
 	}
 
-	host, port := splitServer(cfg.Server)
-	if id := sshresolve.ResolveIdentity(cfg.SSH, host, port); id != "" {
-		candidatePaths = append(candidatePaths, id)
+	home, _ := os.UserHomeDir()
+	candidatePaths := append([]string(nil), extraCandidates...)
+	var agentAddrs []string
+
+	sshgCtx, cancelSSHG := context.WithTimeout(context.Background(), 2*time.Second)
+	if out, err := sshresolve.RunSSHG(sshgCtx, cfg.SSH, cfg.Server); err == nil {
+		sshgCfg := ssh443.ParseSSHGOutput(string(out))
+		candidatePaths = append(candidatePaths, sshgCfg.IdentityFiles...)
+		if sshgCfg.IdentityAgentSet {
+			val := strings.TrimSpace(sshgCfg.IdentityAgent)
+			if val != "" && !strings.EqualFold(val, "none") {
+				if val == "SSH_AUTH_SOCK" {
+					if sock := strings.TrimSpace(os.Getenv("SSH_AUTH_SOCK")); sock != "" {
+						agentAddrs = append(agentAddrs, sock)
+					}
+				} else if p := expandHomeForKey(os.ExpandEnv(val), home); p != "" {
+					agentAddrs = append(agentAddrs, p)
+				}
+			}
+		}
 	}
+	cancelSSHG()
+
 	if home != "" {
-		for _, name := range []string{"id_ed25519", "id_rsa", "id_ecdsa"} {
+		for _, name := range []string{"id_ed25519", "id_rsa", "id_ecdsa", "id_ed25519_sk", "id_ecdsa_sk"} {
 			candidatePaths = append(candidatePaths, filepath.Join(home, ".ssh", name))
 		}
 	}
 
 	cleanHostKey := filepath.Clean(HostKeyPath(cfg.DataDir))
-	seen := make(map[string]bool, len(candidatePaths))
+	seenPaths := make(map[string]bool, len(candidatePaths))
 	for _, raw := range candidatePaths {
 		p := expandHomeForKey(raw, home)
 		if p == "" {
 			continue
 		}
 		clean := filepath.Clean(p)
-		if clean == cleanHostKey || seen[clean] {
+		if clean == cleanHostKey || seenPaths[clean] {
 			continue
 		}
-		seen[clean] = true
+		seenPaths[clean] = true
 		if pub := publicKeyFromIdentityFile(clean); pub != nil {
 			if authKeys[string(pub.Marshal())] {
-				return true, true
+				return true
 			}
 		}
 	}
 
-	if sock := os.Getenv("SSH_AUTH_SOCK"); sock != "" {
-		if conn, err := net.Dial("unix", sock); err == nil {
+	if sock := strings.TrimSpace(os.Getenv("SSH_AUTH_SOCK")); sock != "" {
+		agentAddrs = append(agentAddrs, sock)
+	}
+	seenAgents := make(map[string]bool, len(agentAddrs))
+	for _, sock := range agentAddrs {
+		if sock == "" || seenAgents[sock] {
+			continue
+		}
+		seenAgents[sock] = true
+		if conn, err := net.DialTimeout("unix", sock, 500*time.Millisecond); err == nil {
+			_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
 			signers, serr := agent.NewClient(conn).Signers()
 			_ = conn.Close()
 			if serr == nil {
 				for _, sg := range signers {
 					if authKeys[string(sg.PublicKey().Marshal())] {
-						return true, true
+						return true
 					}
 				}
 			}
 		}
 	}
-	return false, false
+	return false
 }
 
 func expandHomeForKey(p, home string) string {
@@ -628,20 +670,11 @@ func publicKeyFromIdentityFile(path string) ssh.PublicKey {
 	return nil
 }
 
-// completeCrashRecovery persists UseHostKey=true (and role-aware NoSSHIdentity)
-// and refreshes tunn.conf after a crash-recovery probe succeeds with
-// <DataDir>/host_ed25519.
+// completeCrashRecovery persists UseHostKey=true and refreshes tunn.conf after
+// a crash-recovery probe succeeds with <DataDir>/host_ed25519.
 func completeCrashRecovery(cfg Config, noSSHIdentity, detectedDevice bool) {
 	updated, err := prefs.Update(cfg.DataDir, func(cur *prefs.Prefs) error {
 		cur.Node.UseHostKey = true
-		if detectedDevice {
-			cur.Node.HasLocalDevice = true
-		}
-		if noSSHIdentity || cur.Device.Enabled {
-			cur.Node.NoSSHIdentity = true
-		} else {
-			cur.Node.NoSSHIdentity = false
-		}
 		return nil
 	})
 	if err != nil {
@@ -649,8 +682,9 @@ func completeCrashRecovery(cfg Config, noSSHIdentity, detectedDevice bool) {
 		return
 	}
 	if updated.SSHConfig {
-		isDevice := detectedDevice || updated.Node.HasLocalDevice || updated.Device.Enabled
-		relayID, targetID := hostKeySplitIdentities(HostKeyPath(cfg.DataDir), isDevice, updated.Node.NoSSHIdentity)
+		isDevice := detectedDevice || updated.Device.Enabled
+		restricted := noSSHIdentity || updated.Device.Enabled
+		relayID, targetID := hostKeySplitIdentities(HostKeyPath(cfg.DataDir), isDevice, restricted)
 		if _, err := InstallSSHConfigSplit(cfg, relayID, targetID); err != nil {
 			fmt.Fprintf(cfg.Log, "tunn.sh: crash recovery ssh config refresh: %v\n", err)
 		}
