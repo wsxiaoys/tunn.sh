@@ -684,19 +684,13 @@ func TestExposeCLIParsingAndForegroundMode(t *testing.T) {
 	}
 
 	// Foreground mode (-f) with flags AFTER positional target, does NOT touch prefs.json.
-	origStart := exposeForegroundStart
-	origSig := exposeForegroundSignalCtx
-	t.Cleanup(func() {
-		exposeForegroundStart = origStart
-		exposeForegroundSignalCtx = origSig
-	})
-
+	deps := withAppDeps(t)
 	fgCtx, fgCancel := context.WithCancel(context.Background())
-	exposeForegroundSignalCtx = func() (context.Context, context.CancelFunc) {
+	deps.ExposeForegroundSignalCtx = func() (context.Context, context.CancelFunc) {
 		return fgCtx, fgCancel
 	}
 	var gotSpec exposeRunSpec
-	exposeForegroundStart = func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
+	deps.ExposeForegroundStart = func(ctx context.Context, spec exposeRunSpec) (exposeProcess, error) {
 		gotSpec = spec
 		p := newFakeExposeProc()
 		go func() {

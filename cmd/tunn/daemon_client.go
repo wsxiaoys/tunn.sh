@@ -19,6 +19,7 @@ import (
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/node"
+	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/selfupdate"
 )
 
@@ -154,8 +155,34 @@ func (c *daemonClient) nodeStart(ctx context.Context) error {
 	return c.post(ctx, "/v1/node/start", nil, nil)
 }
 
-func (c *daemonClient) nodeStop(ctx context.Context) error {
-	return c.post(ctx, "/v1/node/stop", nil, nil)
+// subsystemSummary reports which unified-daemon subsystems remain active after
+// a stop/remove mutation over daemon.sock.
+type subsystemSummary struct {
+	RemainingExpose int  `json:"remaining_expose"`
+	NodeRunning     bool `json:"node_running"`
+	DeviceRunning   bool `json:"device_running"`
+	AnyActive       bool `json:"any_active"`
+}
+
+func subsystemSummaryFromPrefs(p prefs.Prefs) subsystemSummary {
+	remaining := len(p.Expose)
+	return subsystemSummary{
+		RemainingExpose: remaining,
+		NodeRunning:     p.Node.Enabled,
+		DeviceRunning:   p.Device.Enabled,
+		AnyActive:       remaining > 0 || p.Node.Enabled || p.Device.Enabled,
+	}
+}
+
+type nodeStopResp struct {
+	Running bool `json:"running"`
+	subsystemSummary
+}
+
+func (c *daemonClient) nodeStop(ctx context.Context) (nodeStopResp, error) {
+	var out nodeStopResp
+	err := c.post(ctx, "/v1/node/stop", nil, &out)
+	return out, err
 }
 
 func (c *daemonClient) nodeReload(ctx context.Context) error {
@@ -178,6 +205,7 @@ type deviceStopResp struct {
 	Running  bool     `json:"running"`
 	Restored []string `json:"restored,omitempty"`
 	Skipped  []string `json:"skipped,omitempty"`
+	subsystemSummary
 }
 
 func (c *daemonClient) deviceStop(ctx context.Context) (deviceStopResp, error) {
@@ -313,7 +341,7 @@ func resolveDaemonBinary(cacheDir, goos string) string {
 	if _, err := os.Stat(bin); err == nil {
 		return bin
 	}
-	if exe, err := appDeps.Executable(); err == nil && exe != "" {
+	if exe, err := appDeps.effectiveExecutable()(); err == nil && exe != "" {
 		return exe
 	}
 	if exe, err := os.Executable(); err == nil && exe != "" {
@@ -378,7 +406,7 @@ func ensureDaemon(cfg node.Config, bin string) (res node.InstallResult, alreadyR
 	cleanupLegacyUpService(cfg.Log)
 	dc := newDaemonClient(daemonSockPath())
 	if raw, ok := dc.fetchStatus(); ok {
-		if appDeps.GOOS == "windows" {
+		if appDeps.effectiveGOOS() == "windows" {
 			isSys := node.IsSystemTask(cfg.StateDir)
 			if (cfg.Persist == node.PersistSystem && !isSys) || (cfg.Persist == node.PersistSession && isSys) {
 				cfg.ForceRestart = true
@@ -413,4 +441,189 @@ func ensureDaemon(cfg node.Config, bin string) (res node.InstallResult, alreadyR
 	}
 	res, err = appDeps.InstallDaemon(cfg, bin)
 	return res, false, err
+}
+
+func waitDaemonSockReady(dc *daemonClient, bin string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		ready := false
+		if bin != "" {
+			ready = dc.matchesBinary(bin)
+		} else {
+			ready = dc.probe()
+		}
+		if ready {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("daemon control socket %s did not become ready", dc.sockPath)
+		}
+		time.Sleep(upReadyPoll)
+	}
+}
+
+// daemonReadyOpts configures ensureDaemonReady for CLI start verbs
+// (`tunn connect`, `tunn up`, `tunn expose`).
+type daemonReadyOpts struct {
+	// PreparePrefs, when non-nil, runs before ensureDaemon with matched=true if
+	// a running daemon already answers on daemon.sock with a matching binary
+	// SHA-256, or matched=false when the daemon is stopped or binary-stale.
+	PreparePrefs func(matched bool) error
+
+	// Config builds the node.Config passed to ensureDaemon (invoked after
+	// PreparePrefs so updated prefs are reflected).
+	Config func() node.Config
+
+	// WaitSock, when true and ensureDaemon started or restarted the daemon,
+	// waits for daemon.sock to answer with the current binary.
+	WaitSock bool
+
+	// WaitReady, when non-nil and ensureDaemon started or restarted the daemon,
+	// runs a custom readiness wait instead of WaitSock (e.g. TCP panel ready).
+	WaitReady func(res node.InstallResult) error
+}
+
+type daemonReadyResult struct {
+	Client         *daemonClient
+	Config         node.Config
+	Install        node.InstallResult
+	AlreadyRunning bool
+}
+
+// ensureDaemonReady uniformly checks binary staleness, invokes any caller
+// prefs preparation hook, installs/restarts the unified daemon via
+// ensureDaemon when stopped or binary-stale, and optionally waits for
+// readiness.
+func ensureDaemonReady(opts daemonReadyOpts) (daemonReadyResult, error) {
+	dc := newDaemonClient(daemonSockPath())
+	bin := resolveDaemonBinary(env.CacheDir(), appDeps.effectiveGOOS())
+	if opts.PreparePrefs != nil {
+		if err := opts.PreparePrefs(dc.matchesBinary(bin)); err != nil {
+			return daemonReadyResult{}, err
+		}
+	}
+	cfg := opts.Config()
+	res, alreadyRunning, err := ensureDaemon(cfg, bin)
+	if err != nil {
+		return daemonReadyResult{}, err
+	}
+	if !alreadyRunning {
+		if opts.WaitReady != nil {
+			if err := opts.WaitReady(res); err != nil {
+				return daemonReadyResult{}, err
+			}
+		} else if opts.WaitSock {
+			if err := waitDaemonSockReady(dc, bin, upReadyTimeout); err != nil {
+				return daemonReadyResult{}, err
+			}
+		}
+	}
+	return daemonReadyResult{
+		Client:         dc,
+		Config:         cfg,
+		Install:        res,
+		AlreadyRunning: alreadyRunning,
+	}, nil
+}
+
+// daemonStopOpts configures stopDaemonSubsystem for CLI stop verbs
+// (`tunn disconnect`, `tunn down`, `tunn expose rm`).
+type daemonStopOpts struct {
+	StopOnline          func(ctx context.Context, dc *daemonClient) (subsystemSummary, error)
+	StopOffline         func() (subsystemSummary, error)
+	AfterStop           func(daemonLive bool)
+	DisconnectErrPrefix string
+}
+
+type daemonStopResult struct {
+	DaemonLive bool
+	Summary    subsystemSummary
+	KeptAlive  bool
+	Actions    []string
+}
+
+// stopDaemonSubsystem unifies the probe -> stop (or offline prefs fallback) ->
+// remaining-subsystem check -> shutdownAndWait + node.Disconnect flow shared
+// across `tunn disconnect`, `tunn down`, and `tunn expose rm`.
+func stopDaemonSubsystem(ctx context.Context, opts daemonStopOpts) (daemonStopResult, error) {
+	dc := newDaemonClient(daemonSockPath())
+	var (
+		daemonLive bool
+		summary    subsystemSummary
+		err        error
+	)
+	if dc.probe() {
+		daemonLive = true
+		summary, err = opts.StopOnline(ctx, dc)
+	} else {
+		summary, err = opts.StopOffline()
+	}
+	if err != nil {
+		return daemonStopResult{}, err
+	}
+	if opts.AfterStop != nil {
+		opts.AfterStop(daemonLive)
+	}
+	if summary.AnyActive {
+		return daemonStopResult{
+			DaemonLive: daemonLive,
+			Summary:    summary,
+			KeptAlive:  true,
+		}, nil
+	}
+	if daemonLive {
+		dc.shutdownAndWait(ctx)
+	}
+	actions, err := appDeps.effectiveDisconnectNode()(statusConfig())
+	if err != nil {
+		if opts.DisconnectErrPrefix != "" {
+			return daemonStopResult{}, fmt.Errorf("%s: %w", opts.DisconnectErrPrefix, err)
+		}
+		return daemonStopResult{}, err
+	}
+	return daemonStopResult{
+		DaemonLive: daemonLive,
+		Summary:    summary,
+		Actions:    actions,
+	}, nil
+}
+
+func joinHumanList(items []string) string {
+	switch len(items) {
+	case 0:
+		return ""
+	case 1:
+		return items[0]
+	case 2:
+		return items[0] + " and " + items[1]
+	default:
+		return strings.Join(items[:len(items)-1], ", ") + ", and " + items[len(items)-1]
+	}
+}
+
+// formatRemainingSubsystems formats the user-facing notice explaining which
+// subsystems kept the unified daemon running and how to stop them.
+func formatRemainingSubsystems(s subsystemSummary) string {
+	var names, cmds []string
+	if s.NodeRunning {
+		names = append(names, "node")
+		cmds = append(cmds, "`tunn disconnect`")
+	}
+	if s.DeviceRunning {
+		names = append(names, "device")
+		cmds = append(cmds, "`tunn down`")
+	}
+	if s.RemainingExpose > 0 {
+		names = append(names, "expose")
+		cmds = append(cmds, "`tunn expose rm --all`")
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	pronoun := names[0]
+	if len(names) > 1 {
+		pronoun = "them"
+	}
+	return fmt.Sprintf("daemon kept running for %s; run %s to stop %s too",
+		joinHumanList(names), joinHumanList(cmds), pronoun)
 }

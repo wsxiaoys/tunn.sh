@@ -227,8 +227,12 @@ func TestUnifiedDaemonSubsystemHotLifecycle(t *testing.T) {
 	}
 
 	// 4. Hot-stop Node while Device stays running.
-	if err := dc.nodeStop(context.Background()); err != nil {
+	nodeStopRes, err := dc.nodeStop(context.Background())
+	if err != nil {
 		t.Fatalf("POST /v1/node/stop: %v", err)
+	}
+	if nodeStopRes.Running || nodeStopRes.NodeRunning || !nodeStopRes.DeviceRunning || nodeStopRes.RemainingExpose != 0 || !nodeStopRes.AnyActive {
+		t.Fatalf("nodeStop resp = %+v, want Running=false NodeRunning=false DeviceRunning=true RemainingExpose=0 AnyActive=true", nodeStopRes)
 	}
 	rep = fetchDaemonStatus(t, dc)
 	if rep.Running || rep.NodeEnabled {
@@ -243,8 +247,8 @@ func TestUnifiedDaemonSubsystemHotLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("POST /v1/device/stop: %v", err)
 	}
-	if stopResp.Running || len(stopResp.Restored) != 1 || stopResp.Restored[0] != "Wi-Fi" {
-		t.Fatalf("deviceStop resp = %+v, want Running=false Restored=[Wi-Fi]", stopResp)
+	if stopResp.Running || len(stopResp.Restored) != 1 || stopResp.Restored[0] != "Wi-Fi" || stopResp.AnyActive || stopResp.NodeRunning || stopResp.DeviceRunning || stopResp.RemainingExpose != 0 {
+		t.Fatalf("deviceStop resp = %+v, want Running=false Restored=[Wi-Fi] AnyActive=false", stopResp)
 	}
 }
 
@@ -792,7 +796,7 @@ func TestUnifiedDaemonRoleTogglePersistsPrefsAndIdleExit(t *testing.T) {
 	}
 
 	// POST /v1/node/stop over daemon.sock persists Node.Enabled = false.
-	if err := dc.nodeStop(context.Background()); err != nil {
+	if _, err := dc.nodeStop(context.Background()); err != nil {
 		t.Fatalf("Unix POST /v1/node/stop: %v", err)
 	}
 	saved, _ = prefs.Load(env.DataDir())
@@ -1245,9 +1249,6 @@ func TestUnifiedDaemonPrefsSerializationAndRunDown(t *testing.T) {
 // nodeRunning.
 func TestUnifiedDaemonReloadNodeAfterStopTimeout(t *testing.T) {
 	statusEnv(t)
-	origTimeout := nodeStopTimeout
-	nodeStopTimeout = 40 * time.Millisecond
-	t.Cleanup(func() { nodeStopTimeout = origTimeout })
 
 	var starts atomic.Int32
 	firstStarted := make(chan struct{})
@@ -1270,7 +1271,9 @@ func TestUnifiedDaemonReloadNodeAfterStopTimeout(t *testing.T) {
 		return nil
 	}
 
-	panelAddr, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nodeFn)
+	panelAddr, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{
+		Deps: daemonDeps{NodeStopTimeout: 40 * time.Millisecond},
+	}, nodeFn)
 	defer func() {
 		select {
 		case <-releaseFirst:
@@ -1534,11 +1537,8 @@ func TestUnifiedDaemonReportsStartupBinarySHA256(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{
-		Deps: daemonDeps{
-			Executable: func() (string, error) { return binPath, nil },
-		},
-	}, nil)
+	appDeps.Executable = func() (string, error) { return binPath, nil }
+	_, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
 
 	dc := newDaemonClient(sockPath)
 	rep := fetchDaemonStatus(t, dc)
@@ -1568,11 +1568,8 @@ func TestEnsureDaemonBinaryHashCheck(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		_, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{
-			Deps: daemonDeps{
-				Executable: func() (string, error) { return binPath, nil },
-			},
-		}, nil)
+		appDeps.Executable = func() (string, error) { return binPath, nil }
+		_, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
 
 		installCalls := 0
 		appDeps.InstallDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
@@ -1604,11 +1601,8 @@ func TestEnsureDaemonBinaryHashCheck(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		_, _, _, done := startTestUnifiedDaemon(t, daemonSupervisorConfig{
-			Deps: daemonDeps{
-				Executable: func() (string, error) { return binPath, nil },
-			},
-		}, nil)
+		appDeps.Executable = func() (string, error) { return binPath, nil }
+		_, _, _, done := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
 
 		// Overwrite bin on disk to simulate an upgrade downloaded by connect.
 		if err := os.WriteFile(binPath, []byte("new-binary-v2"), 0o755); err != nil {
@@ -1968,7 +1962,7 @@ func TestUnifiedDaemonPersistPrefsSerializedUnderConcurrentStartStop(t *testing.
 							t.Errorf("wave %d nodeStart: %v", wave, err)
 						}
 					} else {
-						if err := dc.nodeStop(ctx); err != nil {
+						if _, err := dc.nodeStop(ctx); err != nil {
 							t.Errorf("wave %d nodeStop: %v", wave, err)
 						}
 					}

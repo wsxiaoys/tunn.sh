@@ -52,10 +52,6 @@ const (
 	panelUnavailableErr    = "device/PAC cannot be enabled because the panel port was unavailable at daemon startup; restart the daemon with an available --port"
 )
 
-// nodeStopTimeout bounds how long stopNodeLocked waits for the cancelled Node
-// goroutine to exit before proceeding. Var so unit tests can shrink it.
-var nodeStopTimeout = 5 * time.Second
-
 // daemonRoleMode selects which subsystems and control-plane endpoints
 // daemonSupervisor hosts.
 type daemonRoleMode uint8
@@ -106,13 +102,15 @@ type daemonSupervisorConfig struct {
 }
 
 type daemonSupervisor struct {
-	cfg        daemonSupervisorConfig
-	deps       daemonDeps
-	ctx        context.Context
-	cancel     context.CancelFunc
-	shutdownCh chan struct{}
-	stderr     io.Writer
-	logPath    string
+	cfg         daemonSupervisorConfig
+	deps        daemonDeps
+	goos        string
+	defaultPort int
+	ctx         context.Context
+	cancel      context.CancelFunc
+	shutdownCh  chan struct{}
+	stderr      io.Writer
+	logPath     string
 
 	ring      *logRing
 	nodeLog   io.Writer
@@ -260,11 +258,15 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		sockPath = daemonSockPath()
 	}
 
-	binarySHA256 := currentExecutableSHA256(deps.Executable)
+	goos := appDeps.effectiveGOOS()
+	defaultPort := appDeps.effectiveDefaultPort()
+	binarySHA256 := currentExecutableSHA256(appDeps.effectiveExecutable())
 
 	d := &daemonSupervisor{
 		cfg:          cfg,
 		deps:         deps,
+		goos:         goos,
+		defaultPort:  defaultPort,
 		ctx:          ctx,
 		cancel:       cancel,
 		shutdownCh:   make(chan struct{}),
@@ -651,8 +653,8 @@ func (d *daemonSupervisor) effectivePanelPort() int {
 	if p.PanelPort >= 1 && p.PanelPort <= 65534 {
 		return p.PanelPort
 	}
-	if d.deps.DefaultPort >= 1 && d.deps.DefaultPort <= 65534 {
-		return d.deps.DefaultPort
+	if d.defaultPort >= 1 && d.defaultPort <= 65534 {
+		return d.defaultPort
 	}
 	return prefs.DefaultPanelPort
 }
@@ -828,7 +830,7 @@ func (d *daemonSupervisor) stopNodeLocked() {
 		cancel()
 	}
 	if done != nil {
-		timeout := nodeStopTimeout
+		timeout := d.deps.NodeStopTimeout
 		if timeout <= 0 {
 			timeout = 5 * time.Second
 		}
@@ -897,8 +899,24 @@ func (d *daemonSupervisor) isDeviceBusy() bool {
 	return false
 }
 
+func (d *daemonSupervisor) isWindowsSystemDaemon() bool {
+	return d.goos == "windows" && node.IsSystemTask(env.StateDir())
+}
+
+func (d *daemonSupervisor) subsystemSummary() subsystemSummary {
+	remaining := d.exposeCount()
+	nodeRunning := d.isNodeRunning()
+	devRunning := d.isDeviceRunning()
+	return subsystemSummary{
+		RemainingExpose: remaining,
+		NodeRunning:     nodeRunning,
+		DeviceRunning:   devRunning,
+		AnyActive:       remaining > 0 || nodeRunning || devRunning,
+	}
+}
+
 func (d *daemonSupervisor) startDevice(persist bool) (string, error) {
-	if d.deps.isWindowsSystemDaemon() {
+	if d.isWindowsSystemDaemon() {
 		return "", errors.New(windowsSystemDeviceErr)
 	}
 	if d.cfg.NoPanel {
@@ -1541,7 +1559,10 @@ func (d *daemonSupervisor) handleNodeStop(w http.ResponseWriter, r *http.Request
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]bool{"running": false})
+	_ = json.NewEncoder(w).Encode(nodeStopResp{
+		Running:          false,
+		subsystemSummary: d.subsystemSummary(),
+	})
 }
 
 func (d *daemonSupervisor) handleNodeReload(w http.ResponseWriter, r *http.Request) {
@@ -1609,9 +1630,10 @@ func (d *daemonSupervisor) handleDeviceStop(w http.ResponseWriter, r *http.Reque
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(deviceStopResp{
-		Running:  false,
-		Restored: restored,
-		Skipped:  skipped,
+		Running:          false,
+		Restored:         restored,
+		Skipped:          skipped,
+		subsystemSummary: d.subsystemSummary(),
 	})
 }
 
@@ -1669,11 +1691,8 @@ type exposeRemoveReq struct {
 }
 
 type exposeRemoveResp struct {
-	Removed         int  `json:"removed"`
-	RemainingExpose int  `json:"remaining_expose"`
-	NodeRunning     bool `json:"node_running"`
-	DeviceRunning   bool `json:"device_running"`
-	AnyActive       bool `json:"any_active"`
+	Removed int `json:"removed"`
+	subsystemSummary
 }
 
 func (d *daemonSupervisor) handleExposeList(w http.ResponseWriter, r *http.Request) {
@@ -1873,17 +1892,11 @@ func (d *daemonSupervisor) handleExposeRemove(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	remaining := d.exposeCount()
-	nodeRunning := d.isNodeRunning()
-	devRunning := d.isDeviceRunning()
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(exposeRemoveResp{
-		Removed:         removed,
-		RemainingExpose: remaining,
-		NodeRunning:     nodeRunning,
-		DeviceRunning:   devRunning,
-		AnyActive:       remaining > 0 || nodeRunning || devRunning,
+		Removed:          removed,
+		subsystemSummary: d.subsystemSummary(),
 	})
 }
