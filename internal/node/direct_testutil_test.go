@@ -181,13 +181,32 @@ func quicSSH(t *testing.T, conn *quic.Conn, hostPub ssh.PublicKey, key ssh.Signe
 
 // ── minimal test-only Geneve client (uses shared linktest.GenevePacketConn) ──
 
+type geneveChallenge struct {
+	vni   uint32
+	nonce [link.GeneveNonceLen]byte
+}
+
 type nodeGeneveTestClient struct {
 	pc      net.PacketConn
 	tr      *quic.Transport
 	gpc     *linktest.GenevePacketConn
 	relayTr *quic.Transport
-	chalCh  chan [link.GeneveNonceLen]byte
-	ackCh   chan struct{}
+	chalCh  chan geneveChallenge
+	ackCh   chan uint32
+}
+
+func sendLatest[T any](ch chan T, v T) {
+	for {
+		select {
+		case ch <- v:
+			return
+		default:
+			select {
+			case <-ch:
+			default:
+			}
+		}
+	}
 }
 
 func newNodeGeneveTestClient(t *testing.T) *nodeGeneveTestClient {
@@ -204,8 +223,8 @@ func newNodeGeneveTestClient(t *testing.T) *nodeGeneveTestClient {
 		tr:      tr,
 		gpc:     gpc,
 		relayTr: relayTr,
-		chalCh:  make(chan [link.GeneveNonceLen]byte, 8),
-		ackCh:   make(chan struct{}, 8),
+		chalCh:  make(chan geneveChallenge, 8),
+		ackCh:   make(chan uint32, 8),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
@@ -224,15 +243,9 @@ func newNodeGeneveTestClient(t *testing.T) *nodeGeneveTestClient {
 			case link.GeneveProtoControl:
 				payload := raw[link.GeneveHeaderLen:]
 				if nonce, ok := link.DecodeGeneveBindChallenge(payload); ok {
-					select {
-					case cl.chalCh <- nonce:
-					default:
-					}
+					sendLatest(cl.chalCh, geneveChallenge{vni: vni, nonce: nonce})
 				} else if link.IsGeneveBindAck(payload) {
-					select {
-					case cl.ackCh <- struct{}{}:
-					default:
-					}
+					sendLatest(cl.ackCh, vni)
 				}
 			case link.GeneveProtoQUIC:
 				if ua, ok := addr.(*net.UDPAddr); ok {
@@ -254,6 +267,17 @@ func newNodeGeneveTestClient(t *testing.T) *nodeGeneveTestClient {
 }
 
 func (c *nodeGeneveTestClient) bind(ctx context.Context, rAddr *net.UDPAddr, vni uint32, tok string) error {
+	// Drain stale control replies from any prior bind on this client.
+drain:
+	for {
+		select {
+		case <-c.chalCh:
+		case <-c.ackCh:
+		default:
+			break drain
+		}
+	}
+
 	req := link.EncodeGeneveBindReq(vni, tok)
 	tick := time.NewTicker(40 * time.Millisecond)
 	defer tick.Stop()
@@ -262,7 +286,11 @@ func (c *nodeGeneveTestClient) bind(ctx context.Context, rAddr *net.UDPAddr, vni
 waitChal:
 	for {
 		select {
-		case nonce = <-c.chalCh:
+		case ch := <-c.chalCh:
+			if ch.vni != vni {
+				continue
+			}
+			nonce = ch.nonce
 			break waitChal
 		case <-tick.C:
 			_, _ = c.tr.WriteTo(req, rAddr)
@@ -272,12 +300,30 @@ waitChal:
 	}
 	ans := link.EncodeGeneveBindAnswer(vni, nonce, tok)
 	_, _ = c.tr.WriteTo(ans, rAddr)
+	const reqRefreshEvery = 3
+	retries := 0
 	for {
 		select {
-		case <-c.ackCh:
-			return nil
-		case <-tick.C:
+		case ackVNI := <-c.ackCh:
+			if ackVNI == vni {
+				return nil
+			}
+		case ch := <-c.chalCh:
+			if ch.vni != vni {
+				continue
+			}
+			// A retransmitted BindReq replaces the relay's pending challenge
+			// nonce for this peer; answer the newer challenge immediately.
+			nonce = ch.nonce
+			ans = link.EncodeGeneveBindAnswer(vni, nonce, tok)
 			_, _ = c.tr.WriteTo(ans, rAddr)
+		case <-tick.C:
+			retries++
+			if retries%reqRefreshEvery == 0 {
+				_, _ = c.tr.WriteTo(req, rAddr)
+			} else {
+				_, _ = c.tr.WriteTo(ans, rAddr)
+			}
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -315,7 +361,7 @@ func (c *nodeGeneveTestClient) dial(ctx context.Context, rAddr *net.UDPAddr, vni
 	return c.relayTr.Dial(ctx, gaddr, tlsConf, &quic.Config{
 		DisablePathMTUDiscovery: true,
 		InitialPacketSize:       1200,
-		HandshakeIdleTimeout:    15 * time.Second,
+		HandshakeIdleTimeout:    quicHandshakeIdleTimeout,
 	})
 }
 
@@ -344,7 +390,7 @@ func armViaRelay(t *testing.T, srv *innerServer, ctrl link.RelayControl) link.Re
 func dialGeneveSSH(t *testing.T, dlR *listener.Listener, vni uint32, tokA string, b *innerServer, punchTok string, flags byte, key ssh.Signer) (*ssh.Client, error) {
 	t.Helper()
 	cl := newNodeGeneveTestClient(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), quicDialAttemptTimeout)
 	defer cancel()
 	rAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dlR.Port()}
 	conn, err := cl.dial(ctx, rAddr, vni, tokA, b.hostPriv, punchTok, flags, "")

@@ -386,7 +386,7 @@ func TestPeerRelayDiag(t *testing.T) {
 	armPeerRelayPair(t, r, dlR, b, vni, "diagA", "diagB", "diagPunch")
 
 	cl := newNodeGeneveTestClient(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), quicDialAttemptTimeout)
 	defer cancel()
 	rAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dlR.Port()}
 	conn, err := cl.dial(ctx, rAddr, vni, "diagA", b.hostPriv, "diagPunch", link.DirectFlagDiag, "")
@@ -411,5 +411,85 @@ func TestPeerRelayDiag(t *testing.T) {
 	}
 	if res.Bytes <= 0 {
 		t.Fatalf("bw-up Bytes = %d, want > 0", res.Bytes)
+	}
+}
+
+// TestNodeGeneveTestClientBindHandlesSupersededChallenge verifies that
+// nodeGeneveTestClient.bind recovers both when a retransmitted BindReq causes
+// the relay to supersede its pending challenge nonce (matching
+// listener.relayTable.handleControl) and when a challenge is dropped so Phase 2
+// must refresh BindReq.
+func TestNodeGeneveTestClientBindHandlesSupersededChallenge(t *testing.T) {
+	t.Parallel()
+	const (
+		vni = uint32(0x444444)
+		tok = "superseded-tok"
+	)
+	var nonce1, nonce2 [link.GeneveNonceLen]byte
+	nonce1[0] = 1
+	nonce2[0] = 2
+
+	cases := []struct {
+		name           string
+		dropSecondChal bool
+	}{
+		{name: "superseded_challenge", dropSecondChal: false},
+		{name: "dropped_challenge_refreshes_req", dropSecondChal: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = pc.Close() })
+
+			go func() {
+				buf := make([]byte, 2048)
+				var reqCount int
+				activeNonce := nonce1
+				for {
+					n, addr, err := pc.ReadFrom(buf)
+					if err != nil {
+						return
+					}
+					et, gotVNI, ok := link.ParseGeneveHeader(buf[:n])
+					if !ok || et != link.GeneveProtoControl || gotVNI != vni {
+						continue
+					}
+					payload := buf[link.GeneveHeaderLen:n]
+					if len(payload) == 0 {
+						continue
+					}
+					switch payload[0] {
+					case link.GeneveBindReq:
+						reqCount++
+						activeNonce = nonce2
+						if reqCount == 1 {
+							_, _ = pc.WriteTo(link.EncodeGeneveBindChallenge(vni, nonce1), addr)
+							if !tc.dropSecondChal {
+								_, _ = pc.WriteTo(link.EncodeGeneveBindChallenge(vni, nonce2), addr)
+							}
+						} else {
+							_, _ = pc.WriteTo(link.EncodeGeneveBindChallenge(vni, nonce2), addr)
+						}
+					case link.GeneveBindAnswer:
+						gotNonce, gotTok, ok := link.DecodeGeneveBindAnswer(payload)
+						if ok && gotTok == tok && gotNonce == activeNonce {
+							_, _ = pc.WriteTo(link.EncodeGeneveBindAck(vni), addr)
+						}
+					}
+				}
+			}()
+
+			cl := newNodeGeneveTestClient(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := cl.bind(ctx, pc.LocalAddr().(*net.UDPAddr), vni, tok); err != nil {
+				t.Fatalf("bind did not recover: %v", err)
+			}
+		})
 	}
 }
