@@ -1531,3 +1531,272 @@ func TestRunSignalProxyPersistentEagerRecoversFromBlackholeAndRetire(t *testing.
 		t.Fatalf("socket identity changed: err=%v orig=%s cur=%s", err, origID, curID)
 	}
 }
+
+// TestSignalProxyRetiresOnErrCodeDenied proves that a warm `_signal` proxy
+// (standalone, persistent eager-SSH, persistent lazy-uplink, or legacy proxy
+// retired by signalClient) does not stay permanently poisoned after receiving
+// ErrCodeDenied: it delivers the denial to the caller without looping inside a
+// single request, retires its poisoned upstream/proxy, and lets the next
+// request reconnect cleanly.
+func TestSignalProxyRetiresOnErrCodeDenied(t *testing.T) {
+	t.Parallel()
+
+	t.Run("standalone_retires_and_respawns", func(t *testing.T) {
+		t.Parallel()
+		const relay = "127.0.0.1:9"
+		rtDir := shortTempDir(t, "sigdeny")
+		logPath := filepath.Join(t.TempDir(), "starts")
+		sshCmd := []string{testExe(t), dialCLITestHelperArg + "signal-denied-then-ok", logPath, "--"}
+
+		_, _, proxy1Done := launchSignalProxy(t, false, SignalProxyConfig{
+			Relay: relay, SSH: sshCmd, runtimeDir: rtDir, disableSSH443: true,
+		})
+
+		var spawns atomic.Int32
+		var proxy2Done <-chan error
+		var mu sync.Mutex
+		sc := signalClient{
+			runtimeDir: rtDir,
+			sshCmd:     sshCmd,
+			spawnFn: func(_ string, sock string) error {
+				spawns.Add(1)
+				ctx, cancel := context.WithCancel(context.Background())
+				done := make(chan error, 1)
+				exited := make(chan struct{})
+				go func() {
+					defer close(exited)
+					done <- RunSignalProxy(ctx, SignalProxyConfig{
+						Relay: relay, Sock: sock, SSH: sshCmd, runtimeDir: rtDir, disableSSH443: true,
+					})
+				}()
+				t.Cleanup(func() { cancel(); <-exited })
+				mu.Lock()
+				proxy2Done = done
+				mu.Unlock()
+				return nil
+			},
+		}
+
+		// 1. First request hits warm proxy-1, receives ErrCodeDenied, and fails
+		// fast without spawning a replacement inside the same call.
+		resp1, err := sc.request(context.Background(), relay, proto.SignalOpResolve, "gpu", nil)
+		if err != nil {
+			t.Fatalf("first request err = %v", err)
+		}
+		if resp1.OK || resp1.Code != link.ErrCodeDenied {
+			t.Fatalf("first request = %+v, want ErrCodeDenied", resp1)
+		}
+		if got := spawns.Load(); got != 0 {
+			t.Fatalf("spawns during denied warm request = %d, want 0", got)
+		}
+		if err := waitSignalErr(t, proxy1Done, 2*time.Second); !errors.Is(err, ErrSignalDenied) {
+			t.Fatalf("proxy-1 exited with %v, want ErrSignalDenied", err)
+		}
+
+		// 2. Subsequent request spawns a fresh proxy (invocation 2) and succeeds.
+		resp2, err := sc.request(context.Background(), relay, proto.SignalOpResolve, "gpu", nil)
+		if err != nil || !resp2.OK || !strings.Contains(string(resp2.Payload), "gpu-run-2") {
+			t.Fatalf("second request = (%+v, %v), want OK gpu-run-2", resp2, err)
+		}
+		if got := spawns.Load(); got != 1 {
+			t.Fatalf("spawns after recovery = %d, want 1", got)
+		}
+		mu.Lock()
+		d2 := proxy2Done
+		mu.Unlock()
+		select {
+		case err := <-d2:
+			t.Fatalf("healthy proxy-2 exited unexpectedly: %v", err)
+		default:
+		}
+	})
+
+	t.Run("persistent_eager_drops_upstream_and_recovers", func(t *testing.T) {
+		t.Parallel()
+		const relay = "127.0.0.1:9"
+		rtDir := shortTempDir(t, "sigpdeny")
+		logPath := filepath.Join(t.TempDir(), "starts")
+		sshCmd := []string{testExe(t), dialCLITestHelperArg + "signal-denied-then-ok", logPath, "--"}
+
+		sock, _, _ := launchSignalProxy(t, true, SignalProxyConfig{
+			Relay: relay, SSH: sshCmd, runtimeDir: rtDir, disableSSH443: true,
+			reconnectDelay: 5 * time.Second,
+		})
+		origID, err := statSocketIdentity(sock)
+		if err != nil {
+			t.Fatalf("statSocketIdentity: %v", err)
+		}
+
+		sc := signalClient{
+			runtimeDir: rtDir,
+			sshCmd:     sshCmd,
+			spawnFn:    func(string, string) error { return errors.New("unexpected standalone spawn against persistent proxy") },
+		}
+
+		// 1. First request returns ErrCodeDenied and drops poisoned upstream-1
+		// without tight-looping (reconnectDelay is 5s while idle).
+		resp1, err := sc.request(context.Background(), relay, proto.SignalOpResolve, "gpu", nil)
+		if err != nil {
+			t.Fatalf("first request err = %v", err)
+		}
+		if resp1.OK || resp1.Code != link.ErrCodeDenied {
+			t.Fatalf("first request = %+v, want ErrCodeDenied", resp1)
+		}
+
+		// Give the supervisor loop a moment; it must remain in backoff (still
+		// only 1 start) instead of spinning immediately.
+		time.Sleep(100 * time.Millisecond)
+		if b, err := os.ReadFile(logPath); err != nil {
+			t.Fatalf("ReadFile(starts): %v", err)
+		} else if starts := strings.Count(string(b), "start\n"); starts != 1 {
+			t.Fatalf("starts while idle after ErrCodeDenied = %d, want 1 (must backoff)", starts)
+		}
+
+		// 2. Next request wakes the persistent supervisor immediately, builds
+		// upstream-2, and succeeds with the same bound socket identity.
+		start := time.Now()
+		resp2, err := sc.request(context.Background(), relay, proto.SignalOpResolve, "gpu", nil)
+		if err != nil || !resp2.OK || !strings.Contains(string(resp2.Payload), "gpu-run-2") || time.Since(start) > 3*time.Second {
+			t.Fatalf("second request = (%+v, %v, %v), want OK gpu-run-2 in <3s", resp2, err, time.Since(start))
+		}
+		curID, err := statSocketIdentity(sock)
+		if err != nil || !origID.same(curID) {
+			t.Fatalf("socket identity changed: err=%v orig=%s cur=%s", err, origID, curID)
+		}
+	})
+
+	t.Run("persistent_lazy_uplink_drops_and_reopens", func(t *testing.T) {
+		t.Parallel()
+		const relay = "tunn.sh"
+		rtDir := shortTempDir(t, "sigldeny")
+
+		var opens atomic.Int32
+		var firstClosed atomic.Bool
+		launchSignalProxy(t, true, SignalProxyConfig{
+			Relay:      relay,
+			runtimeDir: rtDir,
+			OpenUplink: func(context.Context) (io.ReadWriteCloser, error) {
+				n := opens.Add(1)
+				local, remote := net.Pipe()
+				t.Cleanup(func() { _ = remote.Close() })
+				go func() {
+					serveFakeSignalUpstream(remote, func(r proto.SignalReq, write func(proto.SignalResp)) {
+						if n == 1 {
+							write(proto.SignalResp{ID: r.ID, Error: link.ErrDenied, Code: link.ErrCodeDenied})
+							return
+						}
+						payload, _ := json.Marshal(proto.ResolveInfo{Name: "gpu-fresh", Candidates: []link.Candidate{}})
+						write(proto.SignalResp{ID: r.ID, OK: true, Payload: payload})
+					})
+					if n == 1 {
+						firstClosed.Store(true)
+					}
+				}()
+				return local, nil
+			},
+		})
+
+		sc := signalClient{
+			runtimeDir: rtDir,
+			sshCmd:     signalSSHCmd(),
+			spawnFn:    func(string, string) error { return errors.New("unexpected spawn") },
+		}
+		resp1, err := sc.request(context.Background(), relay, proto.SignalOpResolve, "gpu", nil)
+		if err != nil || resp1.OK || resp1.Code != link.ErrCodeDenied {
+			t.Fatalf("first request = (%+v, %v), want ErrCodeDenied", resp1, err)
+		}
+		eventually(t, 2*time.Second, "first uplink closed", firstClosed.Load)
+		if got := opens.Load(); got != 1 {
+			t.Fatalf("uplink opens after denied = %d, want 1 (lazy must not reopen while idle)", got)
+		}
+
+		resp2, err := sc.request(context.Background(), relay, proto.SignalOpResolve, "gpu", nil)
+		if err != nil || !resp2.OK || !strings.Contains(string(resp2.Payload), "gpu-fresh") {
+			t.Fatalf("second request = (%+v, %v), want OK gpu-fresh", resp2, err)
+		}
+		if got := opens.Load(); got != 2 {
+			t.Fatalf("uplink opens after recovery = %d, want 2", got)
+		}
+	})
+
+	t.Run("client_retires_legacy_warm_proxy_on_denied", func(t *testing.T) {
+		t.Parallel()
+		const relay = "tunn.sh"
+		rtDir := shortTempDir(t, "sigleg")
+		var spawns atomic.Int32
+		sc := newTestSignalClient(t, rtDir, func(_ string, sock string) error {
+			spawns.Add(1)
+			ln, err := net.Listen("unix", sock)
+			if err != nil {
+				return err
+			}
+			upLocal, upRemote := net.Pipe()
+			t.Cleanup(func() { _ = upRemote.Close(); _ = ln.Close() })
+			go serveSignalMux(context.Background(), ln, upLocal, time.Minute, nil)
+			go serveFakeSignalUpstream(upRemote, func(r proto.SignalReq, write func(proto.SignalResp)) {
+				payload, _ := json.Marshal(proto.ResolveInfo{Name: "gpu-recovered", Candidates: []link.Candidate{}})
+				write(proto.SignalResp{ID: r.ID, OK: true, Payload: payload})
+			})
+			return nil
+		})
+
+		// Simulate an older proxy that does NOT self-retire on ErrCodeDenied,
+		// only tearing down when it receives signalOpRetire.
+		sock := sc.socketPath(relay)
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatalf("listen legacy sock: %v", err)
+		}
+		// Backdate socket mtime so signalClient.retire(relay, before) treats it
+		// as pre-existing even on coarse filesystem clocks.
+		past := time.Now().Add(-time.Minute)
+		_ = os.Chtimes(sock, past, past)
+		retired := make(chan struct{})
+		var retireOnce sync.Once
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					var req proto.SignalReq
+					if err := proto.ReadSignalReq(c, &req); err != nil {
+						return
+					}
+					if req.Op == signalOpRetire {
+						payload, _ := json.Marshal(signalRetireResp{Retired: true})
+						_ = proto.WriteSignalResp(c, proto.SignalResp{ID: req.ID, OK: true, Payload: payload})
+						_ = ln.Close()
+						_ = os.Remove(sock)
+						retireOnce.Do(func() { close(retired) })
+						return
+					}
+					_ = proto.WriteSignalResp(c, proto.SignalResp{
+						ID: req.ID, Error: link.ErrDenied, Code: link.ErrCodeDenied,
+					})
+				}(c)
+			}
+		}()
+
+		resp1, err := sc.request(context.Background(), relay, proto.SignalOpResolve, "gpu", nil)
+		if err != nil || resp1.OK || resp1.Code != link.ErrCodeDenied {
+			t.Fatalf("first request = (%+v, %v), want ErrCodeDenied", resp1, err)
+		}
+		select {
+		case <-retired:
+		case <-time.After(2 * time.Second):
+			t.Fatal("signalClient did not retire legacy warm proxy after ErrCodeDenied")
+		}
+
+		resp2, err := sc.request(context.Background(), relay, proto.SignalOpResolve, "gpu", nil)
+		if err != nil || !resp2.OK || !strings.Contains(string(resp2.Payload), "gpu-recovered") {
+			t.Fatalf("second request = (%+v, %v), want OK gpu-recovered", resp2, err)
+		}
+		if got := spawns.Load(); got != 1 {
+			t.Fatalf("spawns = %d, want 1", got)
+		}
+	})
+}

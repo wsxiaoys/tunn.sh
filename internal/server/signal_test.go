@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"charm.land/ssh"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/hashicorp/yamux"
+	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/metrics"
@@ -540,6 +542,35 @@ func TestCmdSignalErrorCodes(t *testing.T) {
 		t.Errorf("req 6 = %+v, want RelayResp.Code=%q", r, link.ErrCodeNoRelay)
 	}
 
+	// A restricted room member stays admitted to `signal` and receives
+	// ErrCodeDenied on disallowed target RPCs.
+	restrictedPK, restrictedKey := sessionKeyPair(t)
+	if _, err := s.Mesh.AddNodeWithOptions(room, restrictedKey, store.AddNodeOptions{Name: "locked", Restricted: true}); err != nil {
+		t.Fatal(err)
+	}
+	restricted := &testSSHSession{pk: restrictedPK}
+	for _, req := range []proto.SignalReq{
+		{ID: 1, Op: proto.SignalOpResolve, Target: "old"},
+		{ID: 2, Op: proto.SignalOpPunch, Target: "old", Payload: punchPayload},
+		{ID: 3, Op: proto.SignalOpRelay, Target: "old", Payload: relayPayload},
+	} {
+		writeSignalReq(t, restricted, req)
+	}
+	if code := s.cmdSignalWith(context.Background(), restricted); code != 0 {
+		t.Fatalf("restricted cmdSignal = %d", code)
+	}
+	restrictedResps := readSignalResps(t, restricted)
+	if len(restrictedResps) != 3 {
+		t.Fatalf("restricted got %d responses, want 3", len(restrictedResps))
+	}
+	for _, r := range restrictedResps {
+		if r.OK || r.Code != link.ErrCodeDenied {
+			t.Errorf("restricted req %d = %+v, want denied", r.ID, r)
+		}
+	}
+
+	// A stranger (key in no room) is rejected immediately at cmdSignal entry
+	// with exit 1 and stderr, without accepting any SignalReqs.
 	strangerPK, _ := sessionKeyPair(t)
 	stranger := &testSSHSession{pk: strangerPK}
 	for _, req := range []proto.SignalReq{
@@ -549,14 +580,224 @@ func TestCmdSignalErrorCodes(t *testing.T) {
 	} {
 		writeSignalReq(t, stranger, req)
 	}
-	if code := s.cmdSignalWith(context.Background(), stranger); code != 0 {
-		t.Fatalf("stranger cmdSignal = %d", code)
+	if code := s.cmdSignalWith(context.Background(), stranger); code != 1 {
+		t.Fatalf("stranger cmdSignal = %d, want 1", code)
 	}
-	for _, r := range readSignalResps(t, stranger) {
-		if r.OK || r.Code != link.ErrCodeDenied {
-			t.Errorf("stranger req %d = %+v, want denied", r.ID, r)
+	if !strings.Contains(stranger.err.String(), "permission denied (this key is not in a room)") {
+		t.Fatalf("stranger stderr = %q, want permission denied (this key is not in a room)", stranger.err.String())
+	}
+	if resps := readSignalResps(t, stranger); len(resps) != 0 {
+		t.Fatalf("stranger received %d responses %+v, want 0 (must reject before loop)", len(resps), resps)
+	}
+}
+
+func TestCmdSignalRejectsUnknownAndUnavailable(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ssh_unknown_key_rejected", func(t *testing.T) {
+		t.Parallel()
+		_, addr := startSSHTestServer(t)
+		unknownSigner, _ := mintSigner(t)
+		cl := dialSSH(t, addr, unknownSigner)
+		sess, err := cl.NewSession()
+		if err != nil {
+			t.Fatalf("NewSession: %v", err)
+		}
+		defer sess.Close()
+		var stderr bytes.Buffer
+		sess.Stderr = &stderr
+		if err := sess.Run("signal"); err == nil {
+			t.Fatal("unknown key `signal` exited 0, want non-zero")
+		}
+		if !strings.Contains(stderr.String(), "permission denied (this key is not in a room)") {
+			t.Fatalf("unknown key stderr = %q, want not in a room", stderr.String())
+		}
+	})
+
+	t.Run("serve_signal_stream_unknown_key_closes_immediately", func(t *testing.T) {
+		t.Parallel()
+		s, _, _, _ := newLocalMeshServer(t)
+		clientSide, serverSide := net.Pipe()
+		defer clientSide.Close()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.ServeSignalStream(context.Background(), testKey(t), "127.0.0.1", serverSide)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("ServeSignalStream did not return immediately for unknown key")
+		}
+		_ = clientSide.SetReadDeadline(time.Now().Add(time.Second))
+		if _, err := clientSide.Read(make([]byte, 1)); err == nil {
+			t.Fatal("expected closed stream for unknown key")
+		}
+	})
+
+	t.Run("store_unavailable_fails_fast", func(t *testing.T) {
+		t.Parallel()
+		s := &Server{Mesh: mesh.New(unavailableStore{}), Public: ParsePublic("tunn.sh")}
+		pk, key := sessionKeyPair(t)
+		sess := &testSSHSession{pk: pk}
+		if code := s.cmdSignalWith(context.Background(), sess); code != 1 {
+			t.Fatalf("cmdSignalWith unavailable = %d, want 1", code)
+		}
+		if !strings.Contains(sess.err.String(), store.ErrUnavailable.Error()) {
+			t.Fatalf("unavailable stderr = %q, want %q", sess.err.String(), store.ErrUnavailable.Error())
+		}
+
+		clientSide, serverSide := net.Pipe()
+		defer clientSide.Close()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.ServeSignalStream(context.Background(), key, "127.0.0.1", serverSide)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("ServeSignalStream did not fail fast on store.ErrUnavailable")
+		}
+	})
+}
+
+func TestCmdSignalClosedOnRevocationAndKeyRotation(t *testing.T) {
+	t.Parallel()
+	s, addr := startSSHTestServer(t)
+
+	adminSigner, adminKey := mintSigner(t)
+	devSigner, devKey := mintSigner(t)
+	nodeSigner, nodeKey := mintSigner(t)
+	rotSigner, rotKey := mintSigner(t)
+	dualSigner, dualKey := mintSigner(t)
+	gpuKey := testKey(t)
+
+	room := mustCreateRoom(t, s, adminKey)
+	mustAddDevice(t, s, room.ID, devKey, "dev")
+	mustAddDevice(t, s, room.ID, dualKey, "dual")
+	mustAddNode(t, s, room.ID, dualKey, "dual-node")
+	mustAddNode(t, s, room.ID, nodeKey, "node-a")
+	mustAddNode(t, s, room.ID, rotKey, "node-rot")
+	mustAddNode(t, s, room.ID, gpuKey, "gpu")
+	connectNodeTunnel(t, s, gpuKey, proto.Msg{
+		Platform: "linux/amd64", Streams: []string{proto.StreamSSH}, HostKey: fakeNodeHostKey,
+	})
+	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room.ID)) == 1 })
+
+	type liveSignal struct {
+		stdin  io.WriteCloser
+		stdout *bufio.Reader
+		done   chan error
+		close  func()
+	}
+	startSignal := func(name string, signer gossh.Signer) *liveSignal {
+		t.Helper()
+		cl := dialSSH(t, addr, signer)
+		sess, err := cl.NewSession()
+		if err != nil {
+			t.Fatalf("%s NewSession: %v", name, err)
+		}
+		stdin, err := sess.StdinPipe()
+		if err != nil {
+			t.Fatalf("%s StdinPipe: %v", name, err)
+		}
+		stdout, err := sess.StdoutPipe()
+		if err != nil {
+			t.Fatalf("%s StdoutPipe: %v", name, err)
+		}
+		if err := sess.Start("signal"); err != nil {
+			t.Fatalf("%s Start(signal): %v", name, err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- sess.Wait() }()
+		ls := &liveSignal{
+			stdin:  stdin,
+			stdout: bufio.NewReader(stdout),
+			done:   done,
+			close:  func() { _ = stdin.Close(); _ = sess.Close() },
+		}
+		t.Cleanup(ls.close)
+		// Verify the stream is live and registered.
+		if err := proto.WriteSignalReq(ls.stdin, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "gpu"}); err != nil {
+			t.Fatalf("%s initial resolve write: %v", name, err)
+		}
+		var resp proto.SignalResp
+		if err := proto.ReadSignalResp(ls.stdout, &resp); err != nil || !resp.OK {
+			t.Fatalf("%s initial resolve = (%+v, %v), want OK", name, resp, err)
+		}
+		return ls
+	}
+	assertAlive := func(name string, ls *liveSignal, id uint64) {
+		t.Helper()
+		if err := proto.WriteSignalReq(ls.stdin, proto.SignalReq{ID: id, Op: proto.SignalOpResolve, Target: "gpu"}); err != nil {
+			t.Fatalf("%s resolve write: %v", name, err)
+		}
+		var resp proto.SignalResp
+		if err := proto.ReadSignalResp(ls.stdout, &resp); err != nil || !resp.OK || resp.ID != id {
+			t.Fatalf("%s resolve %d = (%+v, %v), want OK", name, id, resp, err)
 		}
 	}
+	assertClosed := func(name string, ls *liveSignal) {
+		t.Helper()
+		select {
+		case <-ls.done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s signal session was not closed promptly", name)
+		}
+	}
+
+	adminSig := startSignal("admin", adminSigner)
+	devSig := startSignal("dev", devSigner)
+	nodeSig := startSignal("node-a", nodeSigner)
+	rotSig := startSignal("node-rot", rotSigner)
+	dualSig := startSignal("dual", dualSigner)
+
+	// 1. Unrelated room edits must NOT drop any live signal sessions.
+	mustAddNode(t, s, room.ID, testKey(t), "temp-node")
+	if _, err := s.Mesh.UpdateNode(room.ID, "temp-node", "temp-node-2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Mesh.RemoveNode(room.ID, "temp-node-2"); err != nil {
+		t.Fatal(err)
+	}
+	assertAlive("admin", adminSig, 2)
+	assertAlive("dev", devSig, 2)
+	assertAlive("node-a", nodeSig, 2)
+	assertAlive("node-rot", rotSig, 2)
+	assertAlive("dual", dualSig, 2)
+
+	// 2. Rotating a node-only key immediately closes its live signal session.
+	if _, err := s.Mesh.RotateNodeKey(room.ID, rotKey, testKey(t)); err != nil {
+		t.Fatal(err)
+	}
+	assertClosed("node-rot", rotSig)
+	assertAlive("admin", adminSig, 3)
+
+	// 3. Rotating a dual key's node role keeps its device signal session open.
+	if _, err := s.Mesh.RotateNodeKey(room.ID, dualKey, testKey(t)); err != nil {
+		t.Fatal(err)
+	}
+	assertAlive("dual", dualSig, 3)
+
+	// 4. Revoking a node or device immediately closes its live signal session.
+	if err := s.Mesh.RemoveNode(room.ID, "node-a"); err != nil {
+		t.Fatal(err)
+	}
+	assertClosed("node-a", nodeSig)
+
+	if err := s.Mesh.RemoveDevice(room.ID, "dev"); err != nil {
+		t.Fatal(err)
+	}
+	assertClosed("dev", devSig)
+	assertAlive("admin", adminSig, 4)
+
+	// 5. Closing the room closes all remaining live signal sessions.
+	if err := s.Mesh.CloseRoom(room.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertClosed("admin", adminSig)
+	assertClosed("dual", dualSig)
 }
 
 // ── Node Uplink Signal Streams ─────────────────────────────────────────────

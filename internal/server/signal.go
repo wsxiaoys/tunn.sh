@@ -7,13 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"charm.land/ssh"
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/store"
 	"tunn.sh/internal/x/link"
 )
 
@@ -43,29 +46,85 @@ func (s *Server) cmdSignal(sess ssh.Session) int {
 // cmdSignalWith is cmdSignal with an explicit context, so a test can drive it
 // without a real ssh session context.
 func (s *Server) cmdSignalWith(ctx context.Context, sess ssh.Session) int {
-	s.ServeSignalStream(ctx, sessionKey(sess), clientIP(sess.RemoteAddr()), sess)
+	res, ok, err := s.Mesh.Store.Lookup(sessionKey(sess))
+	if err != nil {
+		slog.Warn("ssh signal lookup failed", "fp", fingerprint(sess.PublicKey()), "err", err)
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
+		return 1
+	}
+	return s.cmdSignalWithLookup(ctx, sess, res, ok)
+}
+
+func (s *Server) cmdSignalWithLookup(ctx context.Context, sess ssh.Session, res store.LookupResult, ok bool) int {
+	if !ok {
+		fmt.Fprintln(sess.Stderr(), "tunn.sh: permission denied (this key is not in a room)")
+		return 1
+	}
+	if s.serveSignalStream(ctx, sessionKey(sess), clientIP(sess.RemoteAddr()), res.Room.ID, sess) {
+		return 1
+	}
 	return 0
 }
 
 // ServeSignalStream serves the persistent, multiplexed NDJSON signaling
-// protocol on rw for caller key and source ip. It reads SignalReq lines until
-// rw hits EOF, an error occurs, or ctx is canceled, runs up to
-// maxSignalInflight requests concurrently, and writes SignalResp lines back
-// serialized by a mutex. It waits for in-flight handlers before returning.
+// protocol on rw for caller key and source ip. It rejects keys that are not in
+// any room (or when the store is unavailable) immediately by closing rw, then
+// reads SignalReq lines until rw hits EOF, an error occurs, ctx is canceled, or
+// the caller key is revoked/rotated out of its room. It runs up to
+// maxSignalInflight requests concurrently, writes SignalResp lines back
+// serialized by a mutex, and waits for in-flight handlers before returning.
 func (s *Server) ServeSignalStream(ctx context.Context, key, ip string, rw io.ReadWriteCloser) {
-	// If ctx is canceled while ReadSignalReq is blocked waiting for the next
-	// request, close rw so the read unblocks cleanly instead of leaking the
-	// goroutine.
+	res, ok, err := s.Mesh.Store.Lookup(key)
+	if err != nil || !ok {
+		if err != nil {
+			slog.Warn("signal stream lookup failed", "fp", store.KeyFingerprint(key), "err", err)
+		}
+		_ = rw.Close()
+		return
+	}
+	s.serveSignalStream(ctx, key, ip, res.Room.ID, rw)
+}
+
+func (s *Server) serveSignalStream(ctx context.Context, key, ip, roomID string, rw io.ReadWriteCloser) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	streamCtx, streamCancel := context.WithCancel(ctx)
+	var exited atomic.Bool
+	defer func() {
+		exited.Store(true)
+		streamCancel()
+	}()
+
+	// If streamCtx is canceled while ReadSignalReq is blocked waiting for the
+	// next request (parent cancel or room-revocation/key-rotation close), close
+	// rw asynchronously so the read unblocks cleanly without leaking the
+	// goroutine or stalling the revocation notifier.
 	done := make(chan struct{})
 	defer close(done)
-	if ctx.Done() != nil {
-		go func() {
-			select {
-			case <-ctx.Done():
+	go func() {
+		select {
+		case <-streamCtx.Done():
+			if !exited.Load() {
 				_ = rw.Close()
-			case <-done:
 			}
-		}()
+		case <-done:
+		}
+	}()
+
+	var revoked atomic.Bool
+	if s.callers != nil && roomID != "" {
+		cs := &callerSession{
+			caller:      key,
+			kind:        "signal",
+			fingerprint: store.KeyFingerprint(key),
+			close: func() {
+				revoked.Store(true)
+				streamCancel()
+			},
+		}
+		remove := s.callers.add(roomID, cs)
+		defer remove()
 	}
 
 	type inflightSignal struct {
@@ -115,7 +174,7 @@ func (s *Server) ServeSignalStream(ctx context.Context, key, ip string, rw io.Re
 			}
 			continue
 		}
-		if ctx.Err() != nil {
+		if streamCtx.Err() != nil {
 			break
 		}
 		// Never block the reader loop on sem: acquire a bounded queue slot
@@ -128,7 +187,7 @@ func (s *Server) ServeSignalStream(ctx context.Context, key, ip string, rw io.Re
 			_ = emit(proto.SignalResp{ID: req.ID, Error: proto.SignalUnavailable})
 			continue
 		}
-		reqCtx, reqCancel := context.WithCancel(ctx)
+		reqCtx, reqCancel := context.WithCancel(streamCtx)
 		nextSeq++
 		seq := nextSeq
 		inflightMu.Lock()
@@ -159,6 +218,7 @@ func (s *Server) ServeSignalStream(ctx context.Context, key, ip string, rw io.Re
 		}(req, reqCtx, reqCancel, seq)
 	}
 	wg.Wait()
+	return revoked.Load()
 }
 
 // handleSignal runs one signal request and emits one or more response frames

@@ -179,6 +179,14 @@ var ErrSignalNetChanged = errors.New("signal: network changed")
 // spawns a fresh proxy and RunSignalProxyPersistent rebuilds immediately.
 var ErrSignalRetired = errors.New("signal: retired")
 
+// ErrSignalDenied is the reason RunSignalProxy returns (or
+// RunSignalProxyPersistent drops its upstream) when the relay answers a signal
+// RPC with link.ErrCodeDenied: the upstream `ssh signal` stream may have
+// authenticated with a stale, rotated, or unintended fallback key, so the proxy
+// retires that upstream after delivering the denial instead of staying
+// poisoned indefinitely.
+var ErrSignalDenied = errors.New("signal: permission denied")
+
 // ErrSignalNoUpstream is returned by RunSignalProxy when OpenUplink is
 // configured, UplinkReady reports false, and AllowSSHFallback is false. The
 // Unix socket is not bound so on-demand `tunn _signal` can take over cleanly.

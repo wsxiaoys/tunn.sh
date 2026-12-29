@@ -424,3 +424,101 @@ func TestCallerSessionsSweepKeepsSessionsOnOutage(t *testing.T) {
 		}
 	})
 }
+
+// Room-scoped caller sessions (node == "", such as `signal`) stay open across
+// unrelated room edits (renames, adding/removing other members, restricting a
+// node, or rotating the node role of a dual device+node key), and close
+// promptly when the caller key is removed, rotated out of the room, or the
+// room is closed.
+func TestCallerSessionsRoomScopedRecheck(t *testing.T) {
+	st, roomID, admin, gpu, peer := setupCallerRoom(t)
+	m := mesh.New(st)
+	c := newCallerSessions(st)
+	m.OnRoomChanged(c.recheck)
+
+	ops, rotatedNode, other := testKey(t), testKey(t), testKey(t)
+	if _, err := st.AddDevice(roomID, ops, "ops"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddNode(roomID, rotatedNode, "rot"); err != nil {
+		t.Fatal(err)
+	}
+	// Make admin a dual key (device + node) to ensure rotating its node key
+	// preserves its room-scoped device session.
+	if _, err := st.AddNode(roomID, admin, "admin-node"); err != nil {
+		t.Fatal(err)
+	}
+	otherRoom, err := st.CreateRoom(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	logCount := captureRevocationLogs(t)
+	addSignal := func(room, caller, fp string) *atomic.Bool {
+		closed := &atomic.Bool{}
+		c.add(room, &callerSession{
+			caller:      caller,
+			kind:        "signal",
+			fingerprint: fp,
+			close:       func() { closed.Store(true) },
+		})
+		return closed
+	}
+
+	sessions := map[string]*atomic.Bool{
+		"admin": addSignal(roomID, admin, "SHA256:admin"),
+		"ops":   addSignal(roomID, ops, "SHA256:ops"),
+		"gpu":   addSignal(roomID, gpu, "SHA256:gpu"),
+		"peer":  addSignal(roomID, peer, "SHA256:peer"),
+		"rot":   addSignal(roomID, rotatedNode, "SHA256:rot"),
+		"other": addSignal(otherRoom.ID, other, "SHA256:other"),
+	}
+	want := func(step string, closed ...string) {
+		t.Helper()
+		for name, s := range sessions {
+			if wantClosed := slices.Contains(closed, name); s.Load() != wantClosed {
+				t.Errorf("%s: %s closed = %v; want %v", step, name, s.Load(), wantClosed)
+			}
+		}
+	}
+
+	// Unrelated room edits and node restriction must not drop signal sessions.
+	if _, err := m.UpdateNode(roomID, "gpu", "gpu-2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.SetNodeRestricted(roomID, "peer", true); err != nil {
+		t.Fatal(err)
+	}
+	want("unrelated edits and restrict")
+
+	// Rotating a dual key's node key leaves the device key in the room.
+	if _, err := m.RotateNodeKey(roomID, admin, testKey(t)); err != nil {
+		t.Fatal(err)
+	}
+	want("dual key node rotation")
+
+	// Rotating a node-only key revokes the old key's signal session.
+	if _, err := m.RotateNodeKey(roomID, rotatedNode, testKey(t)); err != nil {
+		t.Fatal(err)
+	}
+	want("node key rotated", "rot")
+	if n := logCount(`msg="signal caller revoked" fp=SHA256:rot room=` + roomID); n != 1 {
+		t.Fatalf("signal revocation log count = %d, want 1", n)
+	}
+
+	// Removing a node or device revokes only its signal session.
+	if err := m.RemoveNode(roomID, "peer"); err != nil {
+		t.Fatal(err)
+	}
+	want("node removed", "rot", "peer")
+	if err := m.RemoveDevice(roomID, "ops"); err != nil {
+		t.Fatal(err)
+	}
+	want("device removed", "rot", "peer", "ops")
+
+	// Closing the room revokes all remaining sessions in that room only.
+	if err := m.CloseRoom(roomID); err != nil {
+		t.Fatal(err)
+	}
+	want("room closed", "rot", "peer", "ops", "admin", "gpu")
+}
