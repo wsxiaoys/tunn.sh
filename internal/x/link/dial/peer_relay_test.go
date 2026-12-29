@@ -864,10 +864,11 @@ func TestPeerRelayUnbindGuardRefcounting(t *testing.T) {
 }
 
 type mockGeneveRelayCand struct {
-	pc      *net.UDPConn
-	port    int
-	unbinds chan string
-	bound   chan struct{}
+	pc       *net.UDPConn
+	port     int
+	unbinds  chan string
+	bound    chan struct{}
+	quicSeen chan struct{}
 }
 
 // startMockGeneveRelayCand starts a loopback UDP socket speaking the Geneve
@@ -892,16 +893,18 @@ func startMockGeneveRelayCand(t *testing.T, vni uint32, targetPort int) *mockGen
 	}
 
 	m := &mockGeneveRelayCand{
-		pc:      pc,
-		port:    pc.LocalAddr().(*net.UDPAddr).Port,
-		unbinds: make(chan string, 16),
-		bound:   make(chan struct{}),
+		pc:       pc,
+		port:     pc.LocalAddr().(*net.UDPAddr).Port,
+		unbinds:  make(chan string, 16),
+		bound:    make(chan struct{}),
+		quicSeen: make(chan struct{}),
 	}
 
 	var (
 		callerMu   sync.RWMutex
 		callerAddr *net.UDPAddr
 		boundOnce  sync.Once
+		quicOnce   sync.Once
 		fixedNonce [link.GeneveNonceLen]byte
 	)
 	copy(fixedNonce[:], []byte("0123456789abcdef"))
@@ -969,6 +972,7 @@ func startMockGeneveRelayCand(t *testing.T, vni uint32, targetPort int) *mockGen
 					}
 				}
 			case link.GeneveProtoQUIC:
+				quicOnce.Do(func() { close(m.quicSeen) })
 				if targetConn != nil {
 					callerMu.Lock()
 					callerAddr = from
@@ -1102,13 +1106,14 @@ func TestPeerRelayMultiCandidateSharedVNIDoesNotSelfUnbind(t *testing.T) {
 			})
 		}()
 
-		// Wait for both candidates to finish Geneve bind, then cancel the race.
-		for _, ch := range []chan struct{}{cand1.bound, cand2.bound} {
+		// Wait for both candidates to finish Geneve bind and enter dialRelayQUIC
+		// (proving guard.recordBound has run), then cancel the race.
+		for _, ch := range []chan struct{}{cand1.quicSeen, cand2.quicSeen} {
 			select {
 			case <-ch:
 			case <-time.After(2 * time.Second):
 				cancel()
-				t.Fatal("timed out waiting for losing offer candidate to bind")
+				t.Fatal("timed out waiting for losing offer candidate to bind and start QUIC")
 			}
 		}
 		cancel()
