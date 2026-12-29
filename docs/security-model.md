@@ -128,10 +128,14 @@ flowchart LR
   `USERAUTH`, SSH `KEX` host-key signing, QUIC TLS 1.3 `CertificateVerify`,
   `tunn-alert-v1` / `AgentsBlob`, and `tunn.sh/node-rotate-key/v1` is
   domain-separated: every protocol signs mutually disjoint message formats and
-  prefixes, preventing cross-protocol signature confusion. Because the daemon's
-  uplink isolates itself with `IdentityAgent=none`, a Device+Node machine keeps
-  its interactive Device key (e.g., Secretive Touch ID or YubiKey) completely
-  decoupled from the unattended background daemon.
+  prefixes, preventing cross-protocol signature confusion. Because
+  `<DataDir>/host_ed25519` is used unconditionally for all default node uplinks
+  (unless overridden by a custom `TUNN_SSH`) and isolates itself with
+  `IdentityAgent=none`, a Device+Node machine keeps its interactive Device key
+  (e.g., Secretive Touch ID or YubiKey) completely decoupled from the
+  unattended background daemon. On daemon restarts, any existing managed
+  `~/.ssh/config.d/tunn.conf` is preserved (or initialized routing-only if
+  missing) until `TypeWelcome` / `TypeKeys` syncs the authoritative role live.
 - **Zero-trust `Restricted: true` default for all new nodes & split `tunn.conf`
   live sync:** Every node enrollment entry point—TUI `[1] nodes → i`, mobile/macOS
   app `InviteSheet`, CLI `invite approve` and `node add`, Device self-enrollment
@@ -157,19 +161,19 @@ flowchart LR
   remote sessions can reach peer nodes unattended without exposing room-admin
   privileges. Re-enabling `Restricted` strips those directives live.
 - **Algorithm-agnostic `RotateKey` protocol (`TypeRotateKey` / `TypeRotateKeyAck`):**
-  Used today to auto-migrate persistent legacy nodes from `~/.ssh/id_*` to
-  `$data/host_ed25519` with zero downtime, and designed to directly support
-  future post-quantum node key rotation (for example, Ed25519 → ML-DSA+Ed25519)
-  without wire-format changes:
+  The relay retains the algorithm-agnostic proof-of-possession key rotation wire
+  protocol (`internal/proto/proto.go`, `internal/mesh/mesh.go`) so future node
+  key rotations (for example, post-quantum Ed25519 → ML-DSA+Ed25519) can roll
+  out without wire-format changes (the one-time legacy key-migration flag and client auto-migration state
+  machine have been retired now that `$data/host_ed25519` is unconditional):
   1. On `TypeWelcome`, the relay issues a fresh 32-byte random per-connection
      `RotateChallenge`.
-  2. Eligible managed daemons (persistent service enabled, not `--foreground`,
-     no custom `TUNN_SSH` override) sign the canonical domain-separated
-     transcript (`proto.RotateKeyTranscript`):
+  2. A rotating node signs the canonical domain-separated transcript
+     (`proto.RotateKeyTranscript`):
      ```text
      tunn.sh/node-rotate-key/v1\n<roomID>\n<oldKey>\n<newKey>\n<challenge>
      ```
-     with the new private key and send `TypeRotateKey`.
+     with the new private key and sends `TypeRotateKey`.
   3. The relay verifies the challenge in constant time
      (`subtle.ConstantTimeCompare`), caps attempts (8 per connection) and
      signature size (16 KiB), checks proof of possession via algorithm-agnostic
@@ -179,18 +183,9 @@ flowchart LR
      `Node.HostKey` (only backfilling when empty and `newKey` is `ssh-ed25519`),
      `Node.Restricted`, `Node.Upstream`, `Node.Added`, and leaving
      `Room.Devices` untouched.
-  4. `TypeRotateKeyAck` returns `IsDevice` and `Restricted` so the daemon
-     persists `UseHostKey=true`, writes the split `tunn.conf` directly from
-     the live role (without caching `HasLocalDevice` / `NoSSHIdentity` in
-     `prefs.json`; always omitting `IdentityFile` on `Host tunn.sh` for
-     Device+Node or Restricted nodes, and pinning isolated `host_ed25519` on
-     `Host *.tunn` only when unrestricted), and reconnects immediately with
-     isolated `host_ed25519`. On subsequent daemon restarts, existing
-     `tunn.conf` is preserved (or initialized routing-only if missing) until
-     `TypeWelcome` / `TypeKeys` syncs the authoritative role live. If a crash
-     occurs between server commit and persisting local `UseHostKey=true`,
-     legacy auth rejection triggers a one-shot role-aware recovery fallback to
-     `$data/host_ed25519` (failing safe to no `IdentityFile` in `tunn.conf`).
+  4. `TypeRotateKeyAck` returns `OK`, `IsDevice`, `Restricted`, and `NodeName`
+     so a rotating client can confirm server commit and update local state
+     before reconnecting with the new key.
 - **Immediate revocation:** When a key is removed from a room, the relay pushes
   the updated authorized-key set to online nodes (`setKeys`). Each node:
   1. Immediately closes all active inner SSH connections authenticated by the

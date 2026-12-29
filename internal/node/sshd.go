@@ -167,11 +167,6 @@ type innerServer struct {
 	// non-roam reconnects.
 	lastConnectedFallback atomic.Bool
 
-	// rotateAttempted limits automatic legacy-key rotation to at most one
-	// attempt per process lifetime so a server refusal (e.g. ErrKeyTaken)
-	// never causes a retry loop.
-	rotateAttempted atomic.Bool
-
 	mu       sync.RWMutex
 	keys     map[string]bool               // ssh wire-format public keys
 	fps      map[string]bool               // SHA256 fingerprints of authorized keys (for conn tracking)

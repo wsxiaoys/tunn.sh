@@ -50,7 +50,8 @@ func hostKeySplitIdentities(hostKeyPath string, isDevice, restricted bool) (rela
 // InstallSSHConfig writes ~/.ssh/config.d/tunn.conf and includes it from
 // ~/.ssh/config, returning the ~/.ssh/config path ("" when there is no home
 // directory). It is role-aware and decouples `Host <relay>` from `Host *.tunn`
-// when UseHostKey is active; otherwise it preserves legacy ssh -G resolution.
+// when <DataDir>/host_ed25519 is active; when a custom cfg.SSH override is set,
+// it falls back to ssh -G resolution.
 func InstallSSHConfig(cfg Config) (string, error) {
 	jump, port := splitServer(cfg.Server)
 	relayID, targetID := resolvedSSHConfigIdentities(cfg, jump, port)
@@ -140,21 +141,18 @@ func resolvedSSHConfigIdentities(cfg Config, jump, port string) (relayID, target
 // detection) delivered in TypeWelcome and TypeKeys without caching role flags
 // in prefs.json.
 func syncSSHConfigFromControl(cfg Config, m proto.Msg, hostPub ssh.PublicKey) {
-	if m.SelfRestricted == nil || cfg.Foreground {
-		return
-	}
-	if strings.TrimSpace(cfg.DataDir) == "" {
+	if m.SelfRestricted == nil || cfg.Foreground || !useHostKeyActive(cfg) {
 		return
 	}
 	p, err := prefs.Load(cfg.DataDir)
-	if err != nil || !p.Node.UseHostKey || !p.SSHConfig {
+	if err != nil || !p.SSHConfig {
 		return
 	}
 	restricted := *m.SelfRestricted
 	serverIsDevice := m.SelfIsDevice != nil && *m.SelfIsDevice
 	localIsDevice := serverIsDevice || p.Device.Enabled || cfg.HasLocalDevice
 	if !restricted && !localIsDevice {
-		localIsDevice = localKeyMatchesAuthorizedKeys(cfg, m.AuthorizedKeys, hostPub, true)
+		localIsDevice = localDeviceKeyMatchesAuthorizedKeys(cfg, m.AuthorizedKeys, hostPub)
 	}
 
 	relayID, targetID := hostKeySplitIdentities(HostKeyPath(cfg.DataDir), localIsDevice, restricted)

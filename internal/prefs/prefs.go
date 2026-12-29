@@ -51,7 +51,6 @@ type NodePrefs struct {
 	PeerRelay  bool   `json:"peer_relay"`
 	MDNS       bool   `json:"mdns"`
 	DirectPort int    `json:"direct_port,omitempty"`
-	UseHostKey bool   `json:"use_host_key,omitempty"`
 }
 
 // DevicePrefs stores persistent local device (proxy/PAC) settings.

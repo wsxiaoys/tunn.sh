@@ -154,7 +154,6 @@ func runConnect(args []string, stderr io.Writer) int {
 			return exitErr
 		}
 		enrollRes = res
-		cfg.UseHostKey = true
 		cfg.NoSSHIdentity = enrollRes.Restricted
 		cfg.HasLocalDevice = ticketVal != ""
 	}
@@ -174,8 +173,6 @@ func runConnect(args []string, stderr io.Writer) int {
 			MDNSSet:                true,
 			DirectPortOverride:     cfg.DirectPort,
 			DirectPortSet:          true,
-			UseHostKeyOverride:     cfg.UseHostKey,
-			UseHostKeySet:          enrolling,
 			NoSSHIdentityOverride:  cfg.NoSSHIdentity,
 			NoSSHIdentitySet:       enrolling,
 			HasLocalDeviceOverride: cfg.HasLocalDevice,
@@ -235,16 +232,12 @@ func runConnect(args []string, stderr io.Writer) int {
 		cur.Node.PeerRelay = !cfg.NoRelay
 		cur.Node.MDNS = !cfg.NoMDNS
 		cur.Node.DirectPort = cfg.DirectPort
-		if enrolling {
-			cur.Node.UseHostKey = true
-		}
 		return nil
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: prefs:", err)
 		return exitErr
 	}
-	cfg.UseHostKey = updatedPrefs.Node.UseHostKey
 	if enrolling {
 		cfg.NoSSHIdentity = enrollRes.Restricted
 		cfg.HasLocalDevice = ticketVal != "" || updatedPrefs.Device.Enabled
@@ -257,7 +250,7 @@ func runConnect(args []string, stderr io.Writer) int {
 		// Pin the identity and define `Host *.tunn` in ~/.ssh/config so the
 		// skill's short `ssh <name>.tunn` form works for a tool (M8).
 		var sshErr error
-		if !enrolling && cfg.UseHostKey {
+		if !enrolling && node.IsDefaultSSH(cfg.SSH) {
 			_, sshErr = node.EnsureSSHConfigForHostKey(cfg)
 		} else {
 			_, sshErr = node.InstallSSHConfig(cfg)
