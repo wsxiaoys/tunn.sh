@@ -17,12 +17,14 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"tunn.sh/internal/winjob"
 )
 
 type ptyHandle = *winConPTY
 
 type sessionPlatform struct {
-	winJob         *winJob
+	winJob         *winjob.Job
 	winProcDone    <-chan struct{}
 	winProcPID     uint32
 	winProcCreated windows.Filetime
@@ -93,67 +95,6 @@ var conptyAvailable = sync.OnceValue(func() error {
 	}
 	return nil
 })
-
-// winJob wraps an unnamed Windows Job Object configured with
-// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so closing the handle guarantees the
-// spawned child and all of its descendants terminate with zero orphans.
-type winJob struct {
-	mu sync.Mutex
-	h  windows.Handle
-}
-
-func newKillOnCloseJob() (*winJob, error) {
-	h, err := windows.CreateJobObject(nil, nil)
-	if err != nil {
-		return nil, fmt.Errorf("CreateJobObject: %w", err)
-	}
-	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-	_, err = windows.SetInformationJobObject(
-		h,
-		windows.JobObjectExtendedLimitInformation,
-		uintptr(unsafe.Pointer(&info)),
-		uint32(unsafe.Sizeof(info)),
-	)
-	if err != nil {
-		_ = windows.CloseHandle(h)
-		return nil, fmt.Errorf("SetInformationJobObject: %w", err)
-	}
-	return &winJob{h: h}, nil
-}
-
-func (j *winJob) Assign(proc windows.Handle) error {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	if j.h == 0 {
-		return os.ErrClosed
-	}
-	return windows.AssignProcessToJobObject(j.h, proc)
-}
-
-// Terminate forcefully terminates every active process in the job with
-// exitCode. Calling Terminate with a non-zero exitCode before Close ensures
-// killed processes never report exit-status 0 (which KILL_ON_JOB_CLOSE alone
-// produces when the last job handle closes).
-func (j *winJob) Terminate(exitCode uint32) error {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	if j.h == 0 {
-		return os.ErrClosed
-	}
-	return windows.TerminateJobObject(j.h, exitCode)
-}
-
-func (j *winJob) Close() error {
-	j.mu.Lock()
-	h := j.h
-	j.h = 0
-	j.mu.Unlock()
-	if h == 0 {
-		return nil
-	}
-	return windows.CloseHandle(h)
-}
 
 // winConPTY owns a Windows Pseudo Console (HPCON) and its parent-side I/O
 // pipes.
@@ -287,7 +228,7 @@ type winProcess struct {
 	created   windows.Filetime
 	sweepTree bool
 	handle    windows.Handle
-	job       *winJob
+	job       *winjob.Job
 	done      chan struct{}
 }
 
@@ -519,7 +460,7 @@ func startWinProcess(cmd *exec.Cmd, hpc windows.Handle, stdIn, stdOut, stdErr wi
 	}
 	envBlock := buildWinEnvBlock(cmd.Env)
 
-	job, err := newKillOnCloseJob()
+	job, err := winjob.NewKillOnClose()
 	if err != nil {
 		return nil, err
 	}
@@ -607,7 +548,7 @@ func startWinProcess(cmd *exec.Cmd, hpc windows.Handle, stdIn, stdOut, stdErr wi
 	var creation, exitFT, kernelFT, userFT windows.Filetime
 	_ = windows.GetProcessTimes(pi.Process, &creation, &exitFT, &kernelFT, &userFT)
 
-	if err := job.Assign(pi.Process); err != nil {
+	if err := job.AssignProcess(pi.Process); err != nil {
 		_ = windows.TerminateProcess(pi.Process, 1)
 		_ = windows.CloseHandle(pi.Thread)
 		_ = windows.CloseHandle(pi.Process)
@@ -644,7 +585,7 @@ func startWinProcess(cmd *exec.Cmd, hpc windows.Handle, stdIn, stdOut, stdErr wi
 // terminate the Job Object immediately with a non-zero exit code before
 // closing the handle. When sweepTree is set (MSIX / pwsh), supplement with a
 // Toolhelp32 descendant sweep to catch processes that escaped the Job Object.
-func stopWinChild(ptmx *winConPTY, job *winJob, procDone <-chan struct{}, exitCode uint32, pid uint32, created windows.Filetime, sweepTree bool) {
+func stopWinChild(ptmx *winConPTY, job *winjob.Job, procDone <-chan struct{}, exitCode uint32, pid uint32, created windows.Filetime, sweepTree bool) {
 	if exitCode == 0 {
 		exitCode = 1
 	}
@@ -658,8 +599,7 @@ func stopWinChild(ptmx *winConPTY, job *winJob, procDone <-chan struct{}, exitCo
 		}
 	}
 	if job != nil {
-		_ = job.Terminate(exitCode)
-		_ = job.Close()
+		_ = job.TerminateAndClose(exitCode)
 	}
 	if sweepTree && pid != 0 {
 		sweepWinDescendants(pid, created, exitCode)
@@ -804,8 +744,7 @@ func (s *session) runPipes(cmd *exec.Cmd, readInput bool) error {
 	// Terminate and close the Job Object before draining stdout/stderr so any
 	// lingering grandchild that inherited the pipe handles is terminated
 	// immediately with a non-zero exit code.
-	_ = proc.job.Terminate(1)
-	_ = proc.job.Close()
+	_ = proc.job.TerminateAndClose(1)
 	if proc.sweepTree {
 		sweepWinDescendants(proc.pid, proc.created, 1)
 	}
@@ -943,8 +882,7 @@ func (s *session) runPty(cmd *exec.Cmd, p *ptyRequest, readInput bool) error {
 	ptmx.closePipes()
 	s.ptmxMu.Unlock()
 
-	_ = proc.job.Terminate(1)
-	_ = proc.job.Close()
+	_ = proc.job.TerminateAndClose(1)
 	if proc.sweepTree {
 		sweepWinDescendants(proc.pid, proc.created, 1)
 	}
