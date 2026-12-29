@@ -1,7 +1,6 @@
 package exit
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -207,16 +206,8 @@ func TestStream0HardwareKeyTypesAndSKFlags(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			wantWire := tc.signer.PublicKey().Marshal()
 			wantFP := ssh.FingerprintSHA256(tc.signer.PublicKey())
-			cc, hostPub, cleanup := testQUICPair(t, &Server{}, func(ed25519.PublicKey) ServeOptions {
-				return ServeOptions{
-					PrefaceTimeout: 5 * time.Second,
-					AuthAndRegister: func(pubKeyWire []byte, fp string, _ *quic.Conn, _ func()) bool {
-						return bytes.Equal(pubKeyWire, wantWire) && fp == wantFP
-					},
-				}
-			})
+			cc, hostPub, cleanup := testQUICPair(t, &Server{}, allowSingleKeyServeOpts(tc.signer.PublicKey()))
 			defer cleanup()
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -245,17 +236,9 @@ func TestDialSessionSingleKeyFastPathZeroDecoySigns(t *testing.T) {
 	goodKey := wrapCountingSigner(newTestECDSAExitSigner(t))
 	decoyEC := wrapCountingSigner(newTestECDSAExitSigner(t))
 	decoySK := wrapCountingSigner(newSyntheticExitSKEd25519(t, 0x01, 1))
-	goodWire := goodKey.PublicKey().Marshal()
 	goodFP := ssh.FingerprintSHA256(goodKey.PublicKey())
 
-	cc, hostPub, cleanup := testQUICPair(t, &Server{}, func(ed25519.PublicKey) ServeOptions {
-		return ServeOptions{
-			PrefaceTimeout: 5 * time.Second,
-			AuthAndRegister: func(pubKeyWire []byte, fp string, _ *quic.Conn, _ func()) bool {
-				return bytes.Equal(pubKeyWire, goodWire) && fp == goodFP
-			},
-		}
-	})
+	cc, hostPub, cleanup := testQUICPair(t, &Server{}, allowSingleKeyServeOpts(goodKey.PublicKey()))
 	defer cleanup()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -288,17 +271,9 @@ func TestDialSessionFallbackOrdersNonSKBeforeSKAndStopsEarly(t *testing.T) {
 	goodEC := wrapCountingSigner(newTestECDSAExitSigner(t))
 	trailingDecoy := wrapCountingSigner(newTestECDSAExitSigner(t))
 
-	goodWire := goodEC.PublicKey().Marshal()
 	goodFP := ssh.FingerprintSHA256(goodEC.PublicKey())
 
-	cc, hostPub, cleanup := testQUICPair(t, &Server{}, func(ed25519.PublicKey) ServeOptions {
-		return ServeOptions{
-			PrefaceTimeout: 5 * time.Second,
-			AuthAndRegister: func(pubKeyWire []byte, fp string, _ *quic.Conn, _ func()) bool {
-				return bytes.Equal(pubKeyWire, goodWire) && fp == goodFP
-			},
-		}
-	})
+	cc, hostPub, cleanup := testQUICPair(t, &Server{}, allowSingleKeyServeOpts(goodEC.PublicKey()))
 	defer cleanup()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -437,17 +412,7 @@ func TestStream0ECDSAP384UnauthorizedRejected(t *testing.T) {
 	t.Parallel()
 	enrolled := newTestECDSAP384ExitSigner(t)
 	unauthorized := newTestECDSAP384ExitSigner(t)
-	wantWire := enrolled.PublicKey().Marshal()
-	wantFP := ssh.FingerprintSHA256(enrolled.PublicKey())
-
-	cc, hostPub, cleanup := testQUICPair(t, &Server{}, func(ed25519.PublicKey) ServeOptions {
-		return ServeOptions{
-			PrefaceTimeout: 5 * time.Second,
-			AuthAndRegister: func(pubKeyWire []byte, fp string, _ *quic.Conn, _ func()) bool {
-				return bytes.Equal(pubKeyWire, wantWire) && fp == wantFP
-			},
-		}
-	})
+	cc, hostPub, cleanup := testQUICPair(t, &Server{}, allowSingleKeyServeOpts(enrolled.PublicKey()))
 	defer cleanup()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
