@@ -205,172 +205,173 @@ func TestPreAuthGraceTTLExpiry(t *testing.T) {
 // concurrently into peers whose MaxInbuf is smaller than DisconnectBuf.
 func TestBidirectionalFullBacklogReplayNoDeadlock(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			maxBackup     = 8 << 10   // 8 KiB
+			disconnectBuf = 64 << 10  // 64 KiB
+			maxInbuf      = 16 << 10  // 16 KiB (< disconnectBuf so replay hits peer backpressure)
+			total         = 192 << 10 // 192 KiB (3x disconnectBuf) per direction
+		)
 
-	const (
-		maxBackup     = 8 << 10   // 8 KiB
-		disconnectBuf = 64 << 10  // 64 KiB
-		maxInbuf      = 16 << 10  // 16 KiB (< disconnectBuf so replay hits peer backpressure)
-		total         = 192 << 10 // 192 KiB (3x disconnectBuf) per direction
-	)
+		scfg := ServerDefaults()
+		scfg.MaxBackup = maxBackup
+		scfg.DisconnectBuf = disconnectBuf
+		scfg.MaxInbuf = maxInbuf
 
-	scfg := ServerDefaults()
-	scfg.MaxBackup = maxBackup
-	scfg.DisconnectBuf = disconnectBuf
-	scfg.MaxInbuf = maxInbuf
+		ccfg := ClientDefaults()
+		ccfg.MaxBackup = maxBackup
+		ccfg.DisconnectBuf = disconnectBuf
+		ccfg.MaxInbuf = maxInbuf
+		ccfg.Backoff = []time.Duration{20 * time.Millisecond}
+		ccfg.PingInterval = 50 * time.Millisecond
+		ccfg.DeadTimeout = 250 * time.Millisecond
+		ccfg.WriteProbeDelay = 40 * time.Millisecond
+		ccfg.ProbeTimeout = 60 * time.Millisecond
 
-	ccfg := ClientDefaults()
-	ccfg.MaxBackup = maxBackup
-	ccfg.DisconnectBuf = disconnectBuf
-	ccfg.MaxInbuf = maxInbuf
-	ccfg.Backoff = []time.Duration{20 * time.Millisecond}
-	ccfg.PingInterval = 50 * time.Millisecond
-	ccfg.DeadTimeout = 250 * time.Millisecond
-	ccfg.WriteProbeDelay = 40 * time.Millisecond
-	ccfg.ProbeTimeout = 60 * time.Millisecond
+		h, cl, sc, _ := connect(t, scfg, ccfg)
+		cc := cl.Conn()
+		clientGen0 := cl.s.genOf()
+		serverGen0 := sc.s.genOf()
 
-	h, cl, sc, _ := connect(t, scfg, ccfg)
-	cc := cl.Conn()
-	clientGen0 := cl.s.genOf()
-	serverGen0 := sc.s.genOf()
-
-	// Force a disconnect window where reconnect dials fail and both sides are detached.
-	h.setOffline(true)
-	h.cut()
-	if !waitFor(3*time.Second, func() bool {
-		return cl.s.isDetached() && sc.s.isDetached()
-	}) {
-		t.Fatalf("sessions did not detach: clientDetached=%v serverDetached=%v",
-			cl.s.isDetached(), sc.s.isDetached())
-	}
-
-	// Fill both outgoing replay buffers simultaneously past DisconnectBuf so
-	// both writers block at their respective caps.
-	clientPayload := pattern(11, total)
-	serverPayload := pattern(29, total)
-
-	clientWriteDone := make(chan error, 1)
-	serverWriteDone := make(chan error, 1)
-	go func() { _, err := cc.Write(clientPayload); clientWriteDone <- err }()
-	go func() { _, err := sc.Write(serverPayload); serverWriteDone <- err }()
-
-	if !waitFor(3*time.Second, func() bool {
-		return snapSession(cl.s).outSize >= ccfg.DisconnectBuf && snapSession(sc.s).outSize >= scfg.DisconnectBuf
-	}) {
-		t.Fatalf("disconnect buffers did not reach cap: client=%d/%d server=%d/%d",
-			snapSession(cl.s).outSize, ccfg.DisconnectBuf, snapSession(sc.s).outSize, scfg.DisconnectBuf)
-	}
-	select {
-	case err := <-clientWriteDone:
-		t.Fatalf("client writer returned early while detached: %v", err)
-	case err := <-serverWriteDone:
-		t.Fatalf("server writer returned early while detached: %v", err)
-	default:
-	}
-
-	// Clear offline and wait for the single reattach to land on both sides.
-	h.setOffline(false)
-	if !waitFor(3*time.Second, func() bool {
-		return cl.Connected() && cl.s.genOf() > clientGen0 &&
-			sc.s.isConnected() && sc.s.genOf() > serverGen0
-	}) {
-		t.Fatalf("reattach did not complete: clientConnected=%v(gen=%d) serverConnected=%v(gen=%d)",
-			cl.Connected(), cl.s.genOf(), sc.s.isConnected(), sc.s.genOf())
-	}
-	reattachClientGen := cl.s.genOf()
-	reattachServerGen := sc.s.genOf()
-	dialsAtReattach := h.dials.Load()
-
-	// Verify both sides actually hit MaxInbuf backpressure simultaneously on reattach.
-	if !waitFor(3*time.Second, func() bool {
-		return snapSession(cl.s).incLen >= ccfg.MaxInbuf && snapSession(sc.s).incLen >= scfg.MaxInbuf
-	}) {
-		t.Fatalf("mutual incoming backpressure not reached on reattach: clientInc=%d/%d serverInc=%d/%d",
-			snapSession(cl.s).incLen, ccfg.MaxInbuf, snapSession(sc.s).incLen, scfg.MaxInbuf)
-	}
-
-	// Drain both directions concurrently under a bounded deadline.
-	type readRes struct {
-		data []byte
-		err  error
-	}
-	clientReadDone := make(chan readRes, 1)
-	serverReadDone := make(chan readRes, 1)
-	go func() { b, err := readNErr(cc, total); clientReadDone <- readRes{b, err} }()
-	go func() { b, err := readNErr(sc, total); serverReadDone <- readRes{b, err} }()
-
-	deadline := time.NewTimer(5 * time.Second)
-	defer deadline.Stop()
-
-	var gotServer, gotClient []byte
-	for gotServer == nil || gotClient == nil {
-		select {
-		case r := <-clientReadDone:
-			if r.err != nil {
-				t.Fatalf("client read after reattach: %v", r.err)
-			}
-			gotServer = r.data
-		case r := <-serverReadDone:
-			if r.err != nil {
-				t.Fatalf("server read after reattach: %v", r.err)
-			}
-			gotClient = r.data
-		case <-deadline.C:
-			t.Fatalf("deadlock draining bidirectional backlog after reattach (clientReadDone=%v serverReadDone=%v)",
-				gotServer != nil, gotClient != nil)
+		// Force a disconnect window where reconnect dials fail and both sides are detached.
+		h.setOffline(true)
+		h.cut()
+		if !waitFor(3*time.Second, func() bool {
+			return cl.s.isDetached() && sc.s.isDetached()
+		}) {
+			t.Fatalf("sessions did not detach: clientDetached=%v serverDetached=%v",
+				cl.s.isDetached(), sc.s.isDetached())
 		}
-	}
 
-	for cDone, sDone := false, false; !cDone || !sDone; {
+		// Fill both outgoing replay buffers simultaneously past DisconnectBuf so
+		// both writers block at their respective caps.
+		clientPayload := pattern(11, total)
+		serverPayload := pattern(29, total)
+
+		clientWriteDone := make(chan error, 1)
+		serverWriteDone := make(chan error, 1)
+		go func() { _, err := cc.Write(clientPayload); clientWriteDone <- err }()
+		go func() { _, err := sc.Write(serverPayload); serverWriteDone <- err }()
+
+		if !waitFor(3*time.Second, func() bool {
+			return snapSession(cl.s).outSize >= ccfg.DisconnectBuf && snapSession(sc.s).outSize >= scfg.DisconnectBuf
+		}) {
+			t.Fatalf("disconnect buffers did not reach cap: client=%d/%d server=%d/%d",
+				snapSession(cl.s).outSize, ccfg.DisconnectBuf, snapSession(sc.s).outSize, scfg.DisconnectBuf)
+		}
 		select {
 		case err := <-clientWriteDone:
-			if err != nil {
-				t.Fatalf("client write after reattach: %v", err)
-			}
-			cDone = true
+			t.Fatalf("client writer returned early while detached: %v", err)
 		case err := <-serverWriteDone:
-			if err != nil {
-				t.Fatalf("server write after reattach: %v", err)
-			}
-			sDone = true
-		case <-deadline.C:
-			t.Fatalf("blocked writer never finished after reattach (clientDone=%v serverDone=%v)", cDone, sDone)
+			t.Fatalf("server writer returned early while detached: %v", err)
+		default:
 		}
-	}
 
-	if !bytes.Equal(gotClient, clientPayload) {
-		t.Fatal("client->server payload mismatch after bidirectional backlog replay")
-	}
-	if !bytes.Equal(gotServer, serverPayload) {
-		t.Fatal("server->client payload mismatch after bidirectional backlog replay")
-	}
+		// Clear offline and wait for the single reattach to land on both sides.
+		h.setOffline(false)
+		if !waitFor(3*time.Second, func() bool {
+			return cl.Connected() && cl.s.genOf() > clientGen0 &&
+				sc.s.isConnected() && sc.s.genOf() > serverGen0
+		}) {
+			t.Fatalf("reattach did not complete: clientConnected=%v(gen=%d) serverConnected=%v(gen=%d)",
+				cl.Connected(), cl.s.genOf(), sc.s.isConnected(), sc.s.genOf())
+		}
+		reattachClientGen := cl.s.genOf()
+		reattachServerGen := sc.s.genOf()
+		dialsAtReattach := h.dials.Load()
 
-	// Verify no spurious sever occurred during replay/drain.
-	if cl.s.isClosed() || sc.s.isClosed() {
-		t.Fatalf("session closed unexpectedly: client=%v server=%v", cl.s.closeErrOf(), sc.s.closeErrOf())
-	}
-	if !cl.Connected() || !sc.s.isConnected() {
-		t.Fatalf("session detached unexpectedly: clientConnected=%v serverConnected=%v",
-			cl.Connected(), sc.s.isConnected())
-	}
-	if g := cl.s.genOf(); g != reattachClientGen {
-		t.Fatalf("client transport generation changed during replay/drain: %d -> %d", reattachClientGen, g)
-	}
-	if g := sc.s.genOf(); g != reattachServerGen {
-		t.Fatalf("server transport generation changed during replay/drain: %d -> %d", reattachServerGen, g)
-	}
-	if d := h.dials.Load(); d != dialsAtReattach {
-		t.Fatalf("dials changed during replay/drain: %d -> %d (spurious reconnect)", dialsAtReattach, d)
-	}
+		// Verify both sides actually hit MaxInbuf backpressure simultaneously on reattach.
+		if !waitFor(3*time.Second, func() bool {
+			return snapSession(cl.s).incLen >= ccfg.MaxInbuf && snapSession(sc.s).incLen >= scfg.MaxInbuf
+		}) {
+			t.Fatalf("mutual incoming backpressure not reached on reattach: clientInc=%d/%d serverInc=%d/%d",
+				snapSession(cl.s).incLen, ccfg.MaxInbuf, snapSession(sc.s).incLen, scfg.MaxInbuf)
+		}
 
-	// Both outgoing replay buffers must trim back to <= MaxBackup and incoming queues must be empty.
-	if !waitFor(3*time.Second, func() bool {
-		cs, ss := snapSession(cl.s), snapSession(sc.s)
-		return cs.outSize <= ccfg.MaxBackup && ss.outSize <= scfg.MaxBackup && cs.incLen == 0 && ss.incLen == 0
-	}) {
-		cs, ss := snapSession(cl.s), snapSession(sc.s)
-		t.Fatalf("buffers did not settle after drain: client(out=%d,inc=%d) server(out=%d,inc=%d)",
-			cs.outSize, cs.incLen, ss.outSize, ss.incLen)
-	}
+		// Drain both directions concurrently under a bounded deadline.
+		type readRes struct {
+			data []byte
+			err  error
+		}
+		clientReadDone := make(chan readRes, 1)
+		serverReadDone := make(chan readRes, 1)
+		go func() { b, err := readNErr(cc, total); clientReadDone <- readRes{b, err} }()
+		go func() { b, err := readNErr(sc, total); serverReadDone <- readRes{b, err} }()
+
+		deadline := time.NewTimer(5 * time.Second)
+		defer deadline.Stop()
+
+		var gotServer, gotClient []byte
+		for gotServer == nil || gotClient == nil {
+			select {
+			case r := <-clientReadDone:
+				if r.err != nil {
+					t.Fatalf("client read after reattach: %v", r.err)
+				}
+				gotServer = r.data
+			case r := <-serverReadDone:
+				if r.err != nil {
+					t.Fatalf("server read after reattach: %v", r.err)
+				}
+				gotClient = r.data
+			case <-deadline.C:
+				t.Fatalf("deadlock draining bidirectional backlog after reattach (clientReadDone=%v serverReadDone=%v)",
+					gotServer != nil, gotClient != nil)
+			}
+		}
+
+		for cDone, sDone := false, false; !cDone || !sDone; {
+			select {
+			case err := <-clientWriteDone:
+				if err != nil {
+					t.Fatalf("client write after reattach: %v", err)
+				}
+				cDone = true
+			case err := <-serverWriteDone:
+				if err != nil {
+					t.Fatalf("server write after reattach: %v", err)
+				}
+				sDone = true
+			case <-deadline.C:
+				t.Fatalf("blocked writer never finished after reattach (clientDone=%v serverDone=%v)", cDone, sDone)
+			}
+		}
+
+		if !bytes.Equal(gotClient, clientPayload) {
+			t.Fatal("client->server payload mismatch after bidirectional backlog replay")
+		}
+		if !bytes.Equal(gotServer, serverPayload) {
+			t.Fatal("server->client payload mismatch after bidirectional backlog replay")
+		}
+
+		// Verify no spurious sever occurred during replay/drain.
+		if cl.s.isClosed() || sc.s.isClosed() {
+			t.Fatalf("session closed unexpectedly: client=%v server=%v", cl.s.closeErrOf(), sc.s.closeErrOf())
+		}
+		if !cl.Connected() || !sc.s.isConnected() {
+			t.Fatalf("session detached unexpectedly: clientConnected=%v serverConnected=%v",
+				cl.Connected(), sc.s.isConnected())
+		}
+		if g := cl.s.genOf(); g != reattachClientGen {
+			t.Fatalf("client transport generation changed during replay/drain: %d -> %d", reattachClientGen, g)
+		}
+		if g := sc.s.genOf(); g != reattachServerGen {
+			t.Fatalf("server transport generation changed during replay/drain: %d -> %d", reattachServerGen, g)
+		}
+		if d := h.dials.Load(); d != dialsAtReattach {
+			t.Fatalf("dials changed during replay/drain: %d -> %d (spurious reconnect)", dialsAtReattach, d)
+		}
+
+		// Both outgoing replay buffers must trim back to <= MaxBackup and incoming queues must be empty.
+		if !waitFor(3*time.Second, func() bool {
+			cs, ss := snapSession(cl.s), snapSession(sc.s)
+			return cs.outSize <= ccfg.MaxBackup && ss.outSize <= scfg.MaxBackup && cs.incLen == 0 && ss.incLen == 0
+		}) {
+			cs, ss := snapSession(cl.s), snapSession(sc.s)
+			t.Fatalf("buffers did not settle after drain: client(out=%d,inc=%d) server(out=%d,inc=%d)",
+				cs.outSize, cs.incLen, ss.outSize, ss.incLen)
+		}
+	})
 }
 
 // TestReconnectStateDiagnostics verifies OnReconnect phase/attempt/error

@@ -913,7 +913,7 @@ func TestPerturbStaleLeaseEpochMonotonic(t *testing.T) {
 	}
 }
 
-func plantStaleLeaseOn(t *testing.T, mr *miniredis.Miniredis, target *Server, nodeKey string, streams []string, clearSeen bool) {
+func plantStaleLeaseOn(t *testing.T, mr *miniredis.Miniredis, target, observer *Server, roomID, nodeKey string, streams []string, clearSeen bool) {
 	t.Helper()
 	sess, err := connectNodeErr(target, nodeKey, proto.Msg{
 		Platform: "linux/amd64", HostKey: fakeNodeHostKey, Streams: streams,
@@ -924,12 +924,26 @@ func plantStaleLeaseOn(t *testing.T, mr *miniredis.Miniredis, target *Server, no
 	leaseKey := "tunn:node:" + nodeKey
 	var raw string
 	waitFor(t, "initial node lease", func() bool { raw, _ = mr.Get(leaseKey); return raw != "" })
+	if observer != nil {
+		// Wait for the peer edge to observe the temp registration before closing
+		// it, then wait for it to observe the disconnect below so a late
+		// node.online/node.offline from the temp epoch cannot linger in presence
+		// and trigger an extra internal splice retry against the perturbed lease.
+		waitFor(t, "observer sees temp node online", func() bool {
+			return serverHasOnlineNode(observer, roomID, nodeKey)
+		})
+	}
 	if err := sess.Close(); err != nil {
 		t.Fatalf("close temp node session: %v", err)
 	}
 	waitFor(t, "target drops temp node and lease", func() bool {
 		return target.Mesh.HeldNodes() == 0 && !mr.Exists(leaseKey)
 	})
+	if observer != nil {
+		waitFor(t, "observer drops temp node", func() bool {
+			return !serverHasOnlineNode(observer, roomID, nodeKey)
+		})
+	}
 	if err := mr.Set(leaseKey, perturbStaleLeaseEpoch(raw)); err != nil {
 		t.Fatalf("restore stale lease: %v", err)
 	}
@@ -949,7 +963,7 @@ func plantStaleLeaseOn(t *testing.T, mr *miniredis.Miniredis, target *Server, no
 
 func (f *staleLeaseFixture) plantStaleLease(t *testing.T, nodeKey string, streams []string) {
 	t.Helper()
-	plantStaleLeaseOn(t, f.mr, f.b, nodeKey, streams, true)
+	plantStaleLeaseOn(t, f.mr, f.b, f.a, f.room.ID, nodeKey, streams, true)
 }
 
 func serverHasOnlineNode(s *Server, roomID, nodeKey string) bool {
@@ -1178,7 +1192,7 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 			calls.Add(1)
 			w.WriteHeader(http.StatusOK)
 		})
-		plantStaleLeaseOn(t, f.mr, f.a, f.nodeKey, []string{proto.StreamSSH}, false)
+		plantStaleLeaseOn(t, f.mr, f.a, nil, f.room.ID, f.nodeKey, []string{proto.StreamSSH}, false)
 		f.a.wakeTimeout = 200 * time.Millisecond
 		if f.a.Mesh.NodeAttachable(f.room.ID, f.nodeKey) {
 			t.Fatal("NodeAttachable for self-naming stale lease = true, want false")
