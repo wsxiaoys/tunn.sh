@@ -1089,15 +1089,69 @@ func (r *runner) swapCandidate(ctx context.Context, cl *resume.Client, w *winner
 }
 
 type isolatedProbeOpts struct {
-	stillValid                      func() bool
-	logUDPBindErr                   string
-	allowDialFnOnUDPErr             bool
-	skipLearn                       bool
-	allowCachedPeerWithoutTransport bool
-	lastPeerValid                   func(peer) bool
-	filterPeer                      func(peer) bool
-	buildRaceOpts                   func() raceOpts
-	customRun                       func(rctx context.Context, pr *runner) (*winner, error)
+	stillValid    func() bool
+	logUDPBindErr string
+	skipLearn     bool
+	buildRaceOpts func() raceOpts
+}
+
+// learnProbePeer learns fresh peer candidates for pr bounded by r.upgradeWindow()
+// off parentCtx (falling back to r.lastPeer on learn failure) and configures
+// pr's direct TLS state. Callers hold r.raceMu and own defer pr.clearPendingPunch()
+// plus pr.shutdownUDP() when ok is false.
+func (r *runner) learnProbePeer(pr *runner, parentCtx context.Context, stillValid func() bool, allowCachedWithoutTransport bool) (peer, bool, error) {
+	pr.token = newToken()
+	var (
+		p              peer
+		usedCachedPeer bool
+	)
+	if allowCachedWithoutTransport && r.cfg.learnPeer == nil && r.transport == nil {
+		if len(r.lastPeer.cands) == 0 {
+			return peer{}, false, nil
+		}
+		p = r.lastPeer
+		usedCachedPeer = true
+	} else {
+		lctx, lcancel := context.WithTimeout(parentCtx, r.upgradeWindow())
+		var err error
+		p, err = pr.learnNoEarly(lctx)
+		lcancel()
+		if parentCtx.Err() != nil {
+			return peer{}, false, parentCtx.Err()
+		}
+		if stillValid != nil && !stillValid() {
+			return peer{}, false, context.Canceled
+		}
+		if err != nil {
+			if len(r.lastPeer.cands) == 0 {
+				return peer{}, false, err
+			}
+			p = r.lastPeer
+			usedCachedPeer = true
+		} else {
+			r.lastPeer = p
+		}
+	}
+	if p.hostPub != nil {
+		if usedCachedPeer {
+			// No relay-registered punch token was issued for pr.token: use
+			// cached TLS session-ticket SNI (works across LAN, WANDirect,
+			// and srflx with allow0RTT=false -> true 1-RTT measurement)
+			// and/or room LANAuthToken instead of an unregistered random token.
+			pr.configureCachedPeerTLS(p)
+		} else {
+			if p.token != "" {
+				pr.token = p.token
+			}
+			// Deliberately the cache-free config (not runner.directTLS): the probe
+			// needs a true 1-RTT handshake time in winner.rtt for acceptUpgrade to
+			// compare against the live session's PING/PONG sample, and a 0-RTT dial
+			// returns before that is measurable. The extra RTT costs a background
+			// probe nothing, and the resumed session keeps its 0-RTT fast path.
+			pr.tlsx = pinTLSDirect(p.hostPub, pr.token, pr.directFlags())
+		}
+	}
+	return p, true, nil
 }
 
 // runIsolatedProbe runs one background probe over a freshly bound
@@ -1123,96 +1177,42 @@ func (r *runner) runIsolatedProbe(ctx context.Context, opts isolatedProbeOpts) (
 
 	pr := r.newProbeRunner()
 	if err := pr.initUDP(r.sessionCtx(ctx), &pr.waiter); err != nil {
-		if !opts.allowDialFnOnUDPErr || r.dialFn == nil {
-			if opts.logUDPBindErr != "" && !errors.Is(err, errUDPShutdown) {
-				r.dbg(opts.logUDPBindErr, err)
-			}
-			return nil, err
+		if opts.logUDPBindErr != "" && !errors.Is(err, errUDPShutdown) {
+			r.dbg(opts.logUDPBindErr, err)
 		}
+		return nil, err
 	}
 
 	var p peer
 	if !opts.skipLearn {
-		pr.token = newToken()
 		defer pr.clearPendingPunch()
-		lastPeerOK := opts.lastPeerValid
-		if lastPeerOK == nil {
-			lastPeerOK = func(lp peer) bool { return len(lp.cands) > 0 }
-		}
-		usedCachedPeer := false
-		if opts.allowCachedPeerWithoutTransport && r.cfg.learnPeer == nil && r.transport == nil {
-			if !lastPeerOK(r.lastPeer) {
-				pr.shutdownUDP()
-				return nil, nil
-			}
-			p = r.lastPeer
-			usedCachedPeer = true
-		} else {
-			lctx, lcancel := context.WithTimeout(pctx, r.upgradeWindow())
-			var err error
-			p, err = pr.learnNoEarly(lctx)
-			lcancel()
-			if pctx.Err() != nil {
-				pr.shutdownUDP()
-				return nil, pctx.Err()
-			}
-			if opts.stillValid != nil && !opts.stillValid() {
-				pr.shutdownUDP()
-				return nil, context.Canceled
-			}
-			if err != nil {
-				if !lastPeerOK(r.lastPeer) {
-					pr.shutdownUDP()
-					return nil, err
-				}
-				p = r.lastPeer
-				usedCachedPeer = true
-			} else {
-				r.lastPeer = p
-			}
-		}
-		if opts.filterPeer != nil && !opts.filterPeer(p) {
+		var (
+			ok  bool
+			err error
+		)
+		p, ok, err = r.learnProbePeer(pr, pctx, opts.stillValid, false)
+		if !ok {
 			pr.shutdownUDP()
-			return nil, nil
-		}
-		if p.hostPub != nil {
-			if usedCachedPeer {
-				// No relay-registered punch token was issued for pr.token: use
-				// cached TLS session-ticket SNI (works across LAN, WANDirect,
-				// and srflx with allow0RTT=false -> true 1-RTT measurement)
-				// and/or room LANAuthToken instead of an unregistered random token.
-				pr.configureCachedPeerTLS(p)
-			} else {
-				if p.token != "" {
-					pr.token = p.token
-				}
-				// Deliberately the cache-free config (not runner.directTLS): the probe
-				// needs a true 1-RTT handshake time in winner.rtt for acceptUpgrade to
-				// compare against the live session's PING/PONG sample, and a 0-RTT dial
-				// returns before that is measurable. The extra RTT costs a background
-				// probe nothing, and the resumed session keeps its 0-RTT fast path.
-				pr.tlsx = pinTLSDirect(p.hostPub, pr.token, pr.directFlags())
-			}
+			return nil, err
 		}
 	}
 
 	rctx, cancel := context.WithTimeout(pctx, r.upgradeWindow())
 	defer cancel()
-	var (
-		w   *winner
-		err error
-	)
-	if opts.customRun != nil {
-		w, err = opts.customRun(rctx, pr)
-	} else {
-		w, _, err = pr.runRace(rctx, p, opts.buildRaceOpts())
-	}
+	w, _, err := pr.runRace(rctx, p, opts.buildRaceOpts())
 	if err != nil || w == nil {
 		pr.shutdownUDP()
 		return nil, err
 	}
 	pr.attachOrCloseBundle(w)
 	return w, nil
+}
+
+func (r *runner) onUpgradePeerRelayRejected(name string) {
+	if r.pathCtrl.dwellRemaining(r.minDwell(), r.clockNow()) > 0 {
+		return
+	}
+	r.pathCtrl.markPeerRelayRejected(name, r.rejectedPeerRelayCooldown(), r.clockNow())
 }
 
 // probeUpgradeOpts runs one background upgrade race over a freshly bound
@@ -1223,17 +1223,12 @@ func (r *runner) probeUpgradeOpts(ctx context.Context, allowPeerRelay bool, acce
 		logUDPBindErr: "upgrade: probe UDP bind failed (%v)",
 		buildRaceOpts: func() raceOpts {
 			return raceOpts{
-				allowRelay:     false,
-				allowPeerRelay: allowPeerRelay,
-				eagerPeerRelay: r.currentTier() == pathRelay,
-				acceptDirect:   acceptDirect,
-				onPeerRelayRejected: func(name string) {
-					if r.pathCtrl.dwellRemaining(r.minDwell(), r.clockNow()) > 0 {
-						return
-					}
-					r.pathCtrl.markPeerRelayRejected(name, r.rejectedPeerRelayCooldown(), r.clockNow())
-				},
-				skipPeerRelays: r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow()),
+				allowRelay:          false,
+				allowPeerRelay:      allowPeerRelay,
+				eagerPeerRelay:      r.currentTier() == pathRelay,
+				acceptDirect:        acceptDirect,
+				onPeerRelayRejected: r.onUpgradePeerRelayRejected,
+				skipPeerRelays:      r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow()),
 			}
 		},
 	})
@@ -1248,18 +1243,13 @@ func (r *runner) probePeerRelayUpgradeOpts(ctx context.Context, acceptDirect fun
 		skipLearn:     true,
 		buildRaceOpts: func() raceOpts {
 			return raceOpts{
-				allowRelay:     false,
-				allowPeerRelay: true,
-				eagerPeerRelay: true,
-				peerRelayOnly:  true,
-				acceptDirect:   acceptDirect,
-				onPeerRelayRejected: func(name string) {
-					if r.pathCtrl.dwellRemaining(r.minDwell(), r.clockNow()) > 0 {
-						return
-					}
-					r.pathCtrl.markPeerRelayRejected(name, r.rejectedPeerRelayCooldown(), r.clockNow())
-				},
-				skipPeerRelays: r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow()),
+				allowRelay:          false,
+				allowPeerRelay:      true,
+				eagerPeerRelay:      true,
+				peerRelayOnly:       true,
+				acceptDirect:        acceptDirect,
+				onPeerRelayRejected: r.onUpgradePeerRelayRejected,
+				skipPeerRelays:      r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow()),
 			}
 		},
 	})
@@ -1335,18 +1325,13 @@ func (r *runner) probePeerRelayOnlyOpts(ctx context.Context, acceptDirect func(*
 		skipLearn: true,
 		buildRaceOpts: func() raceOpts {
 			return raceOpts{
-				allowRelay:     false,
-				allowPeerRelay: true,
-				eagerPeerRelay: true,
-				peerRelayOnly:  true,
-				acceptDirect:   acceptDirect,
-				onPeerRelayRejected: func(name string) {
-					if r.pathCtrl.dwellRemaining(r.minDwell(), r.clockNow()) > 0 {
-						return
-					}
-					r.pathCtrl.markPeerRelayRejected(name, r.rejectedPeerRelayCooldown(), r.clockNow())
-				},
-				skipPeerRelays: r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow()),
+				allowRelay:          false,
+				allowPeerRelay:      true,
+				eagerPeerRelay:      true,
+				peerRelayOnly:       true,
+				acceptDirect:        acceptDirect,
+				onPeerRelayRejected: r.onUpgradePeerRelayRejected,
+				skipPeerRelays:      r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow()),
 			}
 		},
 	})
