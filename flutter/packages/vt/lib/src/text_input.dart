@@ -93,7 +93,7 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
   String? _lastCommittedDelta;
   int _lastCommittedSentinelLen = 0;
   bool _lastCommittedMovedCursorLeft = false;
-  int? _lastDeletedSentinelLen;
+  TextEditingValue? _lastDeletedValue;
 
   static bool _isKnownAutoPair(String? text) =>
       text != null && _knownAutoPairs.contains(text);
@@ -103,7 +103,11 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
     _lastCommittedDelta = null;
     _lastCommittedSentinelLen = 0;
     _lastCommittedMovedCursorLeft = false;
-    _lastDeletedSentinelLen = null;
+  }
+
+  void _clearPendingInputState() {
+    _clearLastCommitted();
+    _lastDeletedValue = null;
   }
 
   bool get hasInputConnection => _connection != null && _connection!.attached;
@@ -168,7 +172,7 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
         _connection!.updateConfig(_inputConfiguration);
       }
       if (widget.deleteDetection != oldWidget.deleteDetection) {
-        _clearLastCommitted();
+        _clearPendingInputState();
         _currentEditingState = _initEditingState;
         _connection!.setEditingState(_initEditingState);
       }
@@ -216,7 +220,7 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
     if (hasInputConnection) {
       _connection!.show();
     } else {
-      _clearLastCommitted();
+      _clearPendingInputState();
       _currentEditingState = _initEditingState;
       _connection = TextInput.attach(this, _inputConfiguration);
       _connection!.setEditingState(_initEditingState);
@@ -228,7 +232,7 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
     if (_isComposing(_currentEditingState)) {
       widget.onComposing?.call(null);
     }
-    _clearLastCommitted();
+    _clearPendingInputState();
     _currentEditingState = _initEditingState;
   }
 
@@ -275,10 +279,17 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
 
   @override
   void updateEditingValue(TextEditingValue value) {
+    final wasComposing = _isComposing(_currentEditingState);
     _currentEditingState = value;
 
     if (_isComposing(value)) {
       _clearLastCommitted();
+      final sentinel = _initEditingState.text;
+      if (sentinel.isNotEmpty &&
+          value.text.startsWith(sentinel) &&
+          value.composing.start >= sentinel.length) {
+        _lastDeletedValue = null;
+      }
       widget.onComposing?.call(value.composing.textInside(value.text));
       return;
     }
@@ -297,7 +308,7 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
           _isKnownAutoPair(_lastCommittedDelta) &&
           value.selection.isCollapsed &&
           value.selection.baseOffset == _lastCommittedSentinelLen + 1;
-      _clearLastCommitted();
+      _clearPendingInputState();
       if (shouldMoveLeft) {
         widget.onMoveCursorLeft?.call();
       }
@@ -305,8 +316,20 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
       return;
     }
 
-    final lastDeletedSentinelLen = _lastDeletedSentinelLen;
-    _clearLastCommitted();
+    // Suppress stale callbacks on an already-deleted shortened sentinel when
+    // CJK composing was cancelled back to it or only the selection drifted
+    // before the platform applied our reset to _initEditingState.
+    final lastDeleted = _lastDeletedValue;
+    if (lastDeleted != null &&
+        value.text == lastDeleted.text &&
+        (wasComposing || value.selection != lastDeleted.selection)) {
+      _clearPendingInputState();
+      _resetEditingStateIfNeeded();
+      return;
+    }
+
+    final lastDeletedSentinelLen = lastDeleted?.text.length;
+    _clearPendingInputState();
 
     final sentinel = _initEditingState.text;
     if (value.text == sentinel) {
@@ -338,7 +361,7 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
           ? lastDeletedSentinelLen
           : sentinel.length;
       final deletedCount = baselineLen - newLen;
-      _lastDeletedSentinelLen = newLen;
+      _lastDeletedValue = value;
       for (var i = 0; i < deletedCount; i++) {
         widget.onDelete();
       }
