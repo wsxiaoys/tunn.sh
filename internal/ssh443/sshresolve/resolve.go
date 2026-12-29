@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -92,10 +91,6 @@ func resolveTargetSSHWith(ctx context.Context, sshCmd []string, target string, r
 // directive was configured) is omitted so callers without custom `Host *.tunn`
 // identity settings keep a clean argv.
 func FormatSSHIdentityArgs(cfg ssh443.SSHGConfig) []string {
-	return formatSSHIdentityArgsFor(runtime.GOOS, cfg)
-}
-
-func formatSSHIdentityArgsFor(goos string, cfg ssh443.SSHGConfig) []string {
 	var args []string
 	if len(cfg.IdentityFiles) > 0 && !isDefaultOpenSSHIdentityFiles(cfg.IdentityFiles) {
 		seen := make(map[string]struct{}, len(cfg.IdentityFiles))
@@ -128,11 +123,13 @@ func formatSSHIdentityArgsFor(goos string, cfg ssh443.SSHGConfig) []string {
 	}
 	if agent != "" {
 		args = append(args, "-o", "IdentityAgent="+quoteSSHOptionValue(agent))
-	} else if goos != "windows" {
+	} else {
 		// Host *.tunn pinned IdentityFile/IdentitiesOnly without setting an
-		// explicit IdentityAgent (so it uses default SSH_AUTH_SOCK). Pass
-		// IdentityAgent=SSH_AUTH_SOCK explicitly on Unix so connecting to
-		// <relay> never inherits a hardware-key IdentityAgent from Host <relay>.
+		// explicit IdentityAgent. Pass IdentityAgent=SSH_AUTH_SOCK explicitly
+		// on all platforms (Win32-OpenSSH leaves SSH_AUTH_SOCK—defaulting to
+		// \\.\pipe\openssh-ssh-agent—untouched when IdentityAgent=SSH_AUTH_SOCK)
+		// so connecting to <relay> never inherits a hardware-key IdentityAgent
+		// from Host <relay>.
 		args = append(args, "-o", "IdentityAgent=SSH_AUTH_SOCK")
 	}
 	return args

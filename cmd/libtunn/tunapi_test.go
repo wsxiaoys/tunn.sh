@@ -910,7 +910,7 @@ func TestTunSessionDialNodePort22VsDirectTCPIP(t *testing.T) {
 		t.Fatalf("after port 22: rawCalls=%d dialCalls=%d, want 1/0", dialer.rawCalls.Load(), dialer.dialCalls.Load())
 	}
 
-	// Port 8080 must route through pooled Dial + direct-tcpip to 127.0.0.1:8080.
+	// Port 8080 must route through pooled Dial + direct-tcpip to localhost:8080.
 	conn8080, err := sess.DialNode(context.Background(), "workstation-a", 8080)
 	if err != nil {
 		t.Fatalf("Session.DialNode(8080): %v", err)
@@ -920,8 +920,8 @@ func TestTunSessionDialNodePort22VsDirectTCPIP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadAll(port 8080): %v", err)
 	}
-	if string(got8080) != "direct-tcpip:127.0.0.1:8080" {
-		t.Fatalf("port 8080 payload = %q, want %q", string(got8080), "direct-tcpip:127.0.0.1:8080")
+	if string(got8080) != "direct-tcpip:localhost:8080" {
+		t.Fatalf("port 8080 payload = %q, want %q", string(got8080), "direct-tcpip:localhost:8080")
 	}
 	if dialer.rawCalls.Load() != 1 || dialer.dialCalls.Load() != 1 {
 		t.Fatalf("after port 8080: rawCalls=%d dialCalls=%d, want 1/1", dialer.rawCalls.Load(), dialer.dialCalls.Load())
