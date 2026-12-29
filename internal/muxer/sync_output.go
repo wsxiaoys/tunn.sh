@@ -81,12 +81,13 @@ func (s *syncOutputStripper) Feed(data []byte) []byte {
 		for j < len(src) && j-i < syncOutputMaxPending && ((src[j] >= '0' && src[j] <= '9') || src[j] == ';') {
 			j++
 		}
+		if j-i >= syncOutputMaxPending {
+			out = append(out, src[i:j]...)
+			i = j
+			continue
+		}
 		if j == len(src) {
-			if j-i < syncOutputMaxPending {
-				s.pending = append(s.pending[:0], src[i:]...)
-			} else {
-				out = append(out, src[i:]...)
-			}
+			s.pending = append(s.pending[:0], src[i:]...)
 			break
 		}
 		final := src[j]

@@ -297,10 +297,43 @@ func authToken(signer ssh.Signer, host, ts string) (string, error) {
 		base64.RawURLEncoding.EncodeToString(ssh.Marshal(sig)), nil
 }
 
+// maxResponseHeadBytes bounds the total bytes read for the HTTP/1.1 status
+// line and headers during the WebSocket upgrade handshake, preventing a hostile
+// middlebox from exhausting memory while staying generous for corporate
+// Kerberos/SSO/Set-Cookie proxies.
+const maxResponseHeadBytes = 64 << 10 // 64 KiB
+
+// readBoundedLine reads one '\n'-terminated line directly from br (without
+// wrapping br in another bufio.Reader, which would over-read past \r\n\r\n into
+// the first WebSocket frame), decrementing *remaining for every byte consumed.
+func readBoundedLine(br *bufio.Reader, remaining *int) (string, error) {
+	var buf []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(frag) > *remaining {
+			return "", fmt.Errorf("ssh443: HTTP response header exceeds %d bytes", maxResponseHeadBytes)
+		}
+		*remaining -= len(frag)
+		if err == nil {
+			if len(buf) == 0 {
+				return string(frag), nil
+			}
+			buf = append(buf, frag...)
+			return string(buf), nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			buf = append(buf, frag...)
+			continue
+		}
+		return "", err
+	}
+}
+
 // readResponseHead reads an HTTP/1.1 status line and headers, leaving the
 // reader at the first byte after the blank line (the first WebSocket frame).
 func readResponseHead(br *bufio.Reader) (string, headerMap, error) {
-	line, err := br.ReadString('\n')
+	remaining := maxResponseHeadBytes
+	line, err := readBoundedLine(br, &remaining)
 	if err != nil {
 		return "", nil, err
 	}
@@ -310,7 +343,7 @@ func readResponseHead(br *bufio.Reader) (string, headerMap, error) {
 	}
 	h := headerMap{}
 	for {
-		line, err := br.ReadString('\n')
+		line, err := readBoundedLine(br, &remaining)
 		if err != nil {
 			return "", nil, err
 		}

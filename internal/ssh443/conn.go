@@ -283,6 +283,11 @@ func (c *Conn) readFrameHeader() (frame, error) {
 	return f, nil
 }
 
+// initialPayloadAlloc bounds the initial buffer allocated per frame before
+// payload bytes arrive so a truncated or hostile frame header declaring up to
+// maxFramePayload (128 MiB) does not cause an up-front multi-MB allocation.
+const initialPayloadAlloc = 64 << 10 // 64 KiB
+
 func (c *Conn) readPayload(f frame) ([]byte, error) {
 	var mask [4]byte
 	if f.masked {
@@ -293,9 +298,34 @@ func (c *Conn) readPayload(f frame) ([]byte, error) {
 	if f.length == 0 {
 		return nil, nil
 	}
-	p := make([]byte, f.length)
-	if _, err := io.ReadFull(c.br, p); err != nil {
+	// Peek 1 byte before allocating so a truncated header immediately followed
+	// by EOF fails closed with zero payload allocation.
+	if _, err := c.br.Peek(1); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, io.ErrUnexpectedEOF
+		}
 		return nil, err
+	}
+	p := make([]byte, 0, min(f.length, initialPayloadAlloc))
+	for int64(len(p)) < f.length {
+		if len(p) == cap(p) {
+			nextCap := min(int64(cap(p))*2, f.length)
+			grown := make([]byte, len(p), nextCap)
+			copy(grown, p)
+			p = grown
+		}
+		want := min(int64(cap(p)), f.length)
+		n, err := c.br.Read(p[len(p):want])
+		p = p[:len(p)+n]
+		if err != nil {
+			if int64(len(p)) == f.length {
+				break
+			}
+			if errors.Is(err, io.EOF) {
+				return nil, io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
 	}
 	if f.masked {
 		for i := range p {

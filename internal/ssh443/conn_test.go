@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -382,5 +384,53 @@ func TestConnCloseUnDrainedPipeBounded(t *testing.T) {
 	_ = c.Close()
 	if elapsed := time.Since(start); elapsed >= 100*time.Millisecond {
 		t.Fatalf("Close() on un-drained pipe took %v, want <100ms", elapsed)
+	}
+}
+
+type stubNetConn struct{}
+
+func (stubNetConn) Read([]byte) (int, error)         { return 0, io.EOF }
+func (stubNetConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (stubNetConn) Close() error                     { return nil }
+func (stubNetConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (stubNetConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (stubNetConn) SetDeadline(time.Time) error      { return nil }
+func (stubNetConn) SetReadDeadline(time.Time) error  { return nil }
+func (stubNetConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestConnReadPayloadTruncatedLargeFrameBoundedAlloc(t *testing.T) {
+	// Do not run t.Parallel() so runtime.MemStats reflects only this test.
+	// 10-byte WebSocket header declaring maxFramePayload (128 MiB) binary frame.
+	hdr := make([]byte, 10)
+	hdr[0] = 0x80 | opBinary
+	hdr[1] = 127
+	binary.BigEndian.PutUint64(hdr[2:10], maxFramePayload)
+
+	for _, tc := range []struct {
+		name     string
+		trailing []byte
+	}{
+		{"zero_payload_bytes", nil},
+		{"sixteen_payload_bytes", bytes.Repeat([]byte{'x'}, 16)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := append(append([]byte(nil), hdr...), tc.trailing...)
+			c := &Conn{Conn: stubNetConn{}, br: bufio.NewReader(bytes.NewReader(wire))}
+
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			buf := make([]byte, 64)
+			_, err := c.Read(buf)
+			runtime.ReadMemStats(&after)
+
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("Read err = %v, want io.ErrUnexpectedEOF", err)
+			}
+			allocBytes := after.TotalAlloc - before.TotalAlloc
+			const maxAllowedAlloc = 2 << 20 // 2 MiB (buggy code allocates 128 MiB)
+			if allocBytes > maxAllowedAlloc {
+				t.Fatalf("truncated 128 MiB frame allocated %d bytes (> %d)", allocBytes, maxAllowedAlloc)
+			}
+		})
 	}
 }
