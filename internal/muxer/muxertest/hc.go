@@ -480,11 +480,23 @@ func (s *FakeHCServer) handleRPC(cl *fakeHCClient, payload []byte) {
 				}
 			}
 		}
+		var labels map[string]string
+		if rawLabels, ok := params["labels"].(map[string]any); ok {
+			for k, v := range rawLabels {
+				if str, ok := v.(string); ok {
+					if labels == nil {
+						labels = make(map[string]string, len(rawLabels))
+					}
+					labels[k] = str
+				}
+			}
+		}
 		term := &HCTerminal{
 			Address: addr,
 			Argv:    argv,
 			Cwd:     cwd,
 			State:   "live",
+			Labels:  labels,
 			Cols:    80,
 			Rows:    24,
 		}

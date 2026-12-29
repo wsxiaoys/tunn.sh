@@ -459,6 +459,320 @@ func TestHCRichStatusTitleProgressSinceAndApp(t *testing.T) {
 	}
 }
 
+// TestHCWorkspaceLabelMapping verifies labels["workspace"] mapping onto
+// Tab.Workspace/WorkspaceLabel, flat backward compatibility, path-like label
+// rejection, live labels events, NewTab forwarding, and same-workspace
+// CloseTab / FallbackUnit neighbour selection.
+func TestHCWorkspaceLabelMapping(t *testing.T) {
+	t.Run("flat compatibility when no live terminal has a workspace label", func(t *testing.T) {
+		srv := startFakeHCServer(t,
+			muxertest.HCTerminal{
+				Address: "t1",
+				Argv:    []string{"bash"},
+				State:   "live",
+				Labels:  map[string]string{"where": "local"},
+			},
+			muxertest.HCTerminal{
+				Address: "t2",
+				Argv:    []string{"bash"},
+				State:   "live",
+			},
+			muxertest.HCTerminal{
+				Address: "t3",
+				Argv:    []string{"bash"},
+				State:   "finished",
+				Labels:  map[string]string{"workspace": "fct-jobs"},
+			},
+		)
+		withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath})
+		forbidSubprocess(t)
+
+		tabs, _, err := (hcMuxer{}).Tabs(context.Background(), Query{Shell: "hc attach", Unit: "t1"})
+		if err != nil {
+			t.Fatalf("Tabs err = %v", err)
+		}
+		if len(tabs) != 2 {
+			t.Fatalf("len(tabs) = %d, want 2: %+v", len(tabs), tabs)
+		}
+		for i, tab := range tabs {
+			if tab.Workspace != "" || tab.WorkspaceLabel != "" {
+				t.Errorf("tab[%d] (%s) = (ws=%q wsLabel=%q), want empty", i, tab.ID, tab.Workspace, tab.WorkspaceLabel)
+			}
+		}
+	})
+
+	t.Run("mixed labeled and unlabeled terminals default unlabeled to main", func(t *testing.T) {
+		srv := startFakeHCServer(t,
+			muxertest.HCTerminal{Address: "t1", Argv: []string{"bash"}, State: "live"},
+			muxertest.HCTerminal{
+				Address: "t2",
+				Argv:    []string{"bash"},
+				State:   "live",
+				Labels:  map[string]string{"workspace": " fct-jobs "},
+			},
+			muxertest.HCTerminal{
+				Address: "t3",
+				Argv:    []string{"bash"},
+				State:   "live",
+				Labels:  map[string]string{"workspace": "main"},
+			},
+		)
+		withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath})
+		forbidSubprocess(t)
+
+		tabs, _, err := (hcMuxer{}).Tabs(context.Background(), Query{Shell: "hc attach", Unit: "t1"})
+		if err != nil {
+			t.Fatalf("Tabs err = %v", err)
+		}
+		if len(tabs) != 3 {
+			t.Fatalf("len(tabs) = %d, want 3", len(tabs))
+		}
+		want := []struct {
+			id string
+			ws string
+		}{
+			{"t1", "main"},
+			{"t2", "fct-jobs"},
+			{"t3", "main"},
+		}
+		for i, w := range want {
+			if tabs[i].ID != w.id || tabs[i].Workspace != w.ws || tabs[i].WorkspaceLabel != w.ws {
+				t.Errorf("tab[%d] = (id=%q ws=%q wsLabel=%q), want (id=%q ws=%q)", i, tabs[i].ID, tabs[i].Workspace, tabs[i].WorkspaceLabel, w.id, w.ws)
+			}
+		}
+	})
+
+	t.Run("path-like and whitespace workspace labels are rejected", func(t *testing.T) {
+		// Only invalid labels -> flat list (all empty).
+		srvFlat := startFakeHCServer(t,
+			muxertest.HCTerminal{Address: "t1", Argv: []string{"bash"}, State: "live", Labels: map[string]string{"workspace": "/tmp/work"}},
+			muxertest.HCTerminal{Address: "t2", Argv: []string{"bash"}, State: "live", Labels: map[string]string{"workspace": "~"}},
+			muxertest.HCTerminal{Address: "t3", Argv: []string{"bash"}, State: "live", Labels: map[string]string{"workspace": "~/dev"}},
+			muxertest.HCTerminal{Address: "t4", Argv: []string{"bash"}, State: "live", Labels: map[string]string{"workspace": "   "}},
+		)
+		withEnviron(t, []string{"HC_SOCKET=" + srvFlat.SockPath})
+		forbidSubprocess(t)
+
+		tabs, _, err := (hcMuxer{}).Tabs(context.Background(), Query{Shell: "hc attach"})
+		if err != nil {
+			t.Fatalf("Tabs(flat) err = %v", err)
+		}
+		for _, tab := range tabs {
+			if tab.Workspace != "" || tab.WorkspaceLabel != "" {
+				t.Errorf("flat tab %s = (ws=%q wsLabel=%q), want empty", tab.ID, tab.Workspace, tab.WorkspaceLabel)
+			}
+		}
+
+		// With one valid workspace present, invalid labels fall back to "main".
+		srvMixed := startFakeHCServer(t,
+			muxertest.HCTerminal{Address: "t1", Argv: []string{"bash"}, State: "live", Labels: map[string]string{"workspace": "/tmp/work"}},
+			muxertest.HCTerminal{Address: "t2", Argv: []string{"bash"}, State: "live", Labels: map[string]string{"workspace": "~"}},
+			muxertest.HCTerminal{Address: "t3", Argv: []string{"bash"}, State: "live", Labels: map[string]string{"workspace": "~/dev"}},
+			muxertest.HCTerminal{Address: "t4", Argv: []string{"bash"}, State: "live", Labels: map[string]string{"workspace": "   "}},
+			muxertest.HCTerminal{Address: "t5", Argv: []string{"bash"}, State: "live", Labels: map[string]string{"workspace": "ops"}},
+		)
+		withEnviron(t, []string{"HC_SOCKET=" + srvMixed.SockPath})
+
+		tabs, _, err = (hcMuxer{}).Tabs(context.Background(), Query{Shell: "hc attach"})
+		if err != nil {
+			t.Fatalf("Tabs(mixed) err = %v", err)
+		}
+		if len(tabs) != 5 {
+			t.Fatalf("len(tabs) = %d, want 5", len(tabs))
+		}
+		for _, tab := range tabs[:4] {
+			if tab.Workspace != "main" || tab.WorkspaceLabel != "main" {
+				t.Errorf("mixed invalid-label tab %s = (ws=%q wsLabel=%q), want main", tab.ID, tab.Workspace, tab.WorkspaceLabel)
+			}
+		}
+		if tabs[4].Workspace != "ops" || tabs[4].WorkspaceLabel != "ops" {
+			t.Errorf("mixed valid-label tab %s = (ws=%q wsLabel=%q), want ops", tabs[4].ID, tabs[4].Workspace, tabs[4].WorkspaceLabel)
+		}
+	})
+
+	t.Run("live labels event dynamically updates workspace grouping", func(t *testing.T) {
+		srv := startFakeHCServer(t,
+			muxertest.HCTerminal{Address: "t1", Argv: []string{"bash"}, State: "live"},
+			muxertest.HCTerminal{Address: "t2", Argv: []string{"bash"}, State: "live"},
+		)
+		withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath})
+		forbidSubprocess(t)
+
+		ctx := context.Background()
+		q := Query{Shell: "hc attach", Unit: "t1"}
+
+		// Initially flat.
+		tabs, _, err := (hcMuxer{}).Tabs(ctx, q)
+		if err != nil || len(tabs) != 2 || tabs[0].Workspace != "" || tabs[1].Workspace != "" {
+			t.Fatalf("initial Tabs = (%+v, %v), want 2 flat tabs", tabs, err)
+		}
+
+		// Wrapped {"labels": {"workspace": "fct-jobs"}} event activates workspace grouping.
+		srv.BroadcastEvent(1, "labels", "t2", map[string]any{
+			"labels": map[string]string{"workspace": "fct-jobs"},
+		})
+		eventually(t, 2*time.Second, "labels event activates workspace grouping", func() bool {
+			tabs, _, err := (hcMuxer{}).Tabs(ctx, q)
+			return err == nil && len(tabs) == 2 &&
+				tabs[0].Workspace == "main" && tabs[0].WorkspaceLabel == "main" &&
+				tabs[1].Workspace == "fct-jobs" && tabs[1].WorkspaceLabel == "fct-jobs"
+		})
+
+		// Raw map event updates t2 to a different workspace.
+		srv.BroadcastEvent(2, "labels", "t2", map[string]string{"workspace": "review"})
+		eventually(t, 2*time.Second, "raw labels event updates workspace", func() bool {
+			tabs, _, err := (hcMuxer{}).Tabs(ctx, q)
+			return err == nil && len(tabs) == 2 &&
+				tabs[0].Workspace == "main" && tabs[1].Workspace == "review" && tabs[1].WorkspaceLabel == "review"
+		})
+
+		// Clearing labels returns to flat list.
+		srv.BroadcastEvent(3, "labels", "t2", map[string]any{"labels": map[string]string{}})
+		eventually(t, 2*time.Second, "clearing labels restores flat list", func() bool {
+			tabs, _, err := (hcMuxer{}).Tabs(ctx, q)
+			return err == nil && len(tabs) == 2 &&
+				tabs[0].Workspace == "" && tabs[0].WorkspaceLabel == "" &&
+				tabs[1].Workspace == "" && tabs[1].WorkspaceLabel == ""
+		})
+	})
+
+	t.Run("NewTab forwards valid non-main workspace and omits default or invalid", func(t *testing.T) {
+		srv := startFakeHCServer(t,
+			muxertest.HCTerminal{Address: "t1", Argv: []string{"bash"}, State: "live"},
+		)
+		withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath})
+		forbidSubprocess(t)
+
+		ctx := context.Background()
+		q := Query{Shell: "hc attach", Unit: "t1"}
+
+		idWS, err := DoTabAction(ctx, q, TabRequest{Action: "new", Workspace: " fct-jobs "})
+		if err != nil || idWS == "" {
+			t.Fatalf("new(fct-jobs) = (%q, %v)", idWS, err)
+		}
+		idMain, err := DoTabAction(ctx, q, TabRequest{Action: "new", Workspace: "main"})
+		if err != nil || idMain == "" {
+			t.Fatalf("new(main) = (%q, %v)", idMain, err)
+		}
+		idEmpty, err := DoTabAction(ctx, q, TabRequest{Action: "new", Workspace: ""})
+		if err != nil || idEmpty == "" {
+			t.Fatalf("new(empty) = (%q, %v)", idEmpty, err)
+		}
+		idPath, err := DoTabAction(ctx, q, TabRequest{Action: "new", Workspace: "/tmp/work"})
+		if err != nil || idPath == "" {
+			t.Fatalf("new(path) = (%q, %v)", idPath, err)
+		}
+
+		runReqs := srv.RunReqs()
+		if len(runReqs) != 4 {
+			t.Fatalf("len(runReqs) = %d, want 4", len(runReqs))
+		}
+		labels0, ok := runReqs[0]["labels"].(map[string]any)
+		if !ok || labels0["workspace"] != "fct-jobs" || len(labels0) != 1 {
+			t.Errorf("run[0].labels = %#v, want map[workspace:fct-jobs]", runReqs[0]["labels"])
+		}
+		for i := 1; i < 4; i++ {
+			if _, hasLabels := runReqs[i]["labels"]; hasLabels {
+				t.Errorf("run[%d] unexpectedly included labels = %#v", i, runReqs[i]["labels"])
+			}
+		}
+
+		tabs, _, err := (hcMuxer{}).Tabs(ctx, q)
+		if err != nil {
+			t.Fatalf("Tabs err = %v", err)
+		}
+		gotWS := make(map[string]string, len(tabs))
+		for _, tab := range tabs {
+			if tab.Workspace != tab.WorkspaceLabel {
+				t.Errorf("tab %s Workspace=%q != WorkspaceLabel=%q", tab.ID, tab.Workspace, tab.WorkspaceLabel)
+			}
+			gotWS[tab.ID] = tab.Workspace
+		}
+		if gotWS[idWS] != "fct-jobs" {
+			t.Errorf("tab %s Workspace = %q, want fct-jobs", idWS, gotWS[idWS])
+		}
+		for _, id := range []string{"t1", idMain, idEmpty, idPath} {
+			if gotWS[id] != "main" {
+				t.Errorf("tab %s Workspace = %q, want main", id, gotWS[id])
+			}
+		}
+	})
+
+	t.Run("CloseTab prefers same-workspace neighbour before falling back", func(t *testing.T) {
+		srv := startFakeHCServer(t,
+			muxertest.HCTerminal{Address: "t1", Argv: []string{"bash"}, State: "live"},
+			muxertest.HCTerminal{Address: "t2", Argv: []string{"bash"}, State: "live", Labels: map[string]string{"workspace": "fct-jobs"}},
+			muxertest.HCTerminal{Address: "t3", Argv: []string{"bash"}, State: "live"},
+			muxertest.HCTerminal{Address: "t4", Argv: []string{"bash"}, State: "live", Labels: map[string]string{"workspace": "fct-jobs"}},
+		)
+		withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath})
+		forbidSubprocess(t)
+
+		ctx := context.Background()
+
+		// Closing active t2 (fct-jobs) skips adjacent t3 (main) and picks t4 (fct-jobs).
+		next, err := DoTabAction(ctx, Query{Shell: "hc attach", Unit: "t2"}, TabRequest{Action: "close", ID: "t2"})
+		if err != nil || next != "t4" {
+			t.Fatalf("close t2 = (%q, %v), want (t4, nil)", next, err)
+		}
+
+		// Closing active t4 (last fct-jobs terminal) falls back to surviving main neighbour t3.
+		next, err = DoTabAction(ctx, Query{Shell: "hc attach", Unit: "t4"}, TabRequest{Action: "close", ID: "t4"})
+		if err != nil || next != "t3" {
+			t.Fatalf("close t4 = (%q, %v), want (t3, nil)", next, err)
+		}
+	})
+
+	t.Run("FallbackUnit prefers same-workspace neighbour and preserves position", func(t *testing.T) {
+		srv := startFakeHCServer(t,
+			muxertest.HCTerminal{Address: "t1", Argv: []string{"bash"}, State: "live", Labels: map[string]string{"workspace": "fct-jobs"}},
+			muxertest.HCTerminal{Address: "t2", Argv: []string{"bash"}, State: "live"},
+			muxertest.HCTerminal{Address: "t3", Argv: []string{"bash"}, State: "live", Labels: map[string]string{"workspace": "fct-jobs"}},
+			muxertest.HCTerminal{Address: "t4", Argv: []string{"bash"}, State: "live"},
+			muxertest.HCTerminal{Address: "t5", Argv: []string{"bash"}, State: "live", Labels: map[string]string{"workspace": "fct-jobs"}},
+		)
+		withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath})
+		forbidSubprocess(t)
+
+		ctx := context.Background()
+		q := Query{Shell: "hc attach", Unit: "t3"}
+		// Prime hub connection so events arrive before FallbackUnit calls.
+		if _, _, err := (hcMuxer{}).Tabs(ctx, q); err != nil {
+			t.Fatalf("prime Tabs: %v", err)
+		}
+
+		// t3 exits: keeps position among fct-jobs [t1, t3, t5] -> picks t5 (not t1 or adjacent main t4).
+		srv.FinishTerminal("t3")
+		eventually(t, 2*time.Second, "t3 finished", func() bool {
+			tabs, _, err := (hcMuxer{}).Tabs(ctx, q)
+			return err == nil && len(tabs) == 4
+		})
+		if got := (hcMuxer{}).FallbackUnit(ctx, q, "t3"); got != "t5" {
+			t.Fatalf("FallbackUnit(t3) = %q, want t5", got)
+		}
+
+		// t5 exits: picks remaining fct-jobs terminal t1.
+		srv.FinishTerminal("t5")
+		eventually(t, 2*time.Second, "t5 finished", func() bool {
+			tabs, _, err := (hcMuxer{}).Tabs(ctx, q)
+			return err == nil && len(tabs) == 3
+		})
+		if got := (hcMuxer{}).FallbackUnit(ctx, q, "t5"); got != "t1" {
+			t.Fatalf("FallbackUnit(t5) = %q, want t1", got)
+		}
+
+		// t1 (last fct-jobs) exits: falls back to surviving main terminal t2.
+		srv.FinishTerminal("t1")
+		eventually(t, 2*time.Second, "t1 finished", func() bool {
+			tabs, _, err := (hcMuxer{}).Tabs(ctx, q)
+			return err == nil && len(tabs) == 2
+		})
+		if got := (hcMuxer{}).FallbackUnit(ctx, q, "t1"); got != "t2" {
+			t.Fatalf("FallbackUnit(t1) = %q, want t2", got)
+		}
+	})
+}
+
 // ── Live herdr-core integration tests (folded from hc_live_test.go) ──────────
 
 func startDisposableHCServer(t *testing.T) (sockPath string, hcEnv []string) {
