@@ -115,7 +115,6 @@ import UserNotifications
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     TunnBrowserWebView.register(with: engineBridge.pluginRegistry)
-    TunnPasteControl.register(with: engineBridge.pluginRegistry)
     registerExternalUrlChannel(with: engineBridge.pluginRegistry)
     pushBridge.register(with: engineBridge.pluginRegistry)
     networkPathMonitor.register(with: engineBridge.pluginRegistry)
