@@ -1642,31 +1642,34 @@ func TestGatherDualPrimaryDNSFailPreservesSecondaryConsensus(t *testing.T) {
 // concurrently so a hung primary AAAA lookup never blocks a fast secondary.
 func TestResolveV6Concurrent(t *testing.T) {
 	t.Parallel()
-	release := make(chan struct{})
-	exited := make(chan struct{}, 1)
-	t.Cleanup(func() {
-		close(release)
-		<-exited
-	})
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		exited := make(chan struct{}, 1)
+		t.Cleanup(func() {
+			close(release)
+			<-exited
+			synctest.Wait()
+		})
 
-	r := resolver{resolveUDPAddr: func(ctx context.Context, network, addr string) (*net.UDPAddr, error) {
-		if addr == "slow-v6.invalid:3478" {
-			<-release
-			exited <- struct{}{}
-			return nil, errors.New("hung")
+		r := resolver{resolveUDPAddr: func(ctx context.Context, network, addr string) (*net.UDPAddr, error) {
+			if addr == "slow-v6.invalid:3478" {
+				<-release
+				exited <- struct{}{}
+				return nil, errors.New("hung")
+			}
+			return resolveUDPAddrCtx(ctx, network, addr)
+		}}
+
+		start := time.Now()
+		got := r.resolveV6(t.Context(), "slow-v6.invalid:3478", []string{"[2001:db8::99]:3478"})
+		elapsed := time.Since(start)
+		if got == nil || got.String() != "[2001:db8::99]:3478" {
+			t.Fatalf("resolveV6 = %v, want [2001:db8::99]:3478", got)
 		}
-		return resolveUDPAddrCtx(ctx, network, addr)
-	}}
-
-	start := time.Now()
-	got := r.resolveV6(t.Context(), "slow-v6.invalid:3478", []string{"[2001:db8::99]:3478"})
-	elapsed := time.Since(start)
-	if got == nil || got.String() != "[2001:db8::99]:3478" {
-		t.Fatalf("resolveV6 = %v, want [2001:db8::99]:3478", got)
-	}
-	if elapsed > 100*time.Millisecond {
-		t.Fatalf("resolveV6 took %v, want immediate concurrent return", elapsed)
-	}
+		if elapsed > 100*time.Millisecond {
+			t.Fatalf("resolveV6 took %v, want immediate concurrent return", elapsed)
+		}
+	})
 }
 
 // TestGatherDualDuplicateResolvedIPDoesNotFalseCone verifies that two distinct

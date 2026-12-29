@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
@@ -259,28 +260,30 @@ func TestReadWithRetryAttempts(t *testing.T) {
 // that cancels gets its answer at once, with no further attempts.
 func TestReadWithRetryHonoursCallerContext(t *testing.T) {
 	t.Parallel()
-	block := func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+	synctest.Test(t, func(t *testing.T) {
+		block := func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
 
-	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	n := 0
-	err := readWithRetry(ctx, func(ctx context.Context) error { n++; return block(ctx) })
-	if took := time.Since(start); err == nil || took > 1700*time.Millisecond {
-		t.Fatalf("blocked read under a 1.5s caller took %v (%d attempts): %v", took, n, err)
-	}
+		ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		n := 0
+		err := readWithRetry(ctx, func(ctx context.Context) error { n++; return block(ctx) })
+		if took := time.Since(start); err == nil || took > 1700*time.Millisecond {
+			t.Fatalf("blocked read under a 1.5s caller took %v (%d attempts): %v", took, n, err)
+		}
 
-	ctx, cancel = context.WithCancel(t.Context())
-	n = 0
-	start = time.Now()
-	err = readWithRetry(ctx, func(ctx context.Context) error {
-		n++
-		cancel()
-		return block(ctx)
+		ctx, cancel = context.WithCancel(t.Context())
+		n = 0
+		start = time.Now()
+		err = readWithRetry(ctx, func(ctx context.Context) error {
+			n++
+			cancel()
+			return block(ctx)
+		})
+		if took := time.Since(start); !errors.Is(err, context.Canceled) || n != 1 || took > 100*time.Millisecond {
+			t.Fatalf("cancelled read: %d attempts in %v: %v; want 1 attempt, at once", n, took, err)
+		}
 	})
-	if took := time.Since(start); !errors.Is(err, context.Canceled) || n != 1 || took > 100*time.Millisecond {
-		t.Fatalf("cancelled read: %d attempts in %v: %v; want 1 attempt, at once", n, took, err)
-	}
 }
 
 // stallConns listens on loopback in front of the Redis at target. The first

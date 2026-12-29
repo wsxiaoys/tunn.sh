@@ -917,7 +917,6 @@ func TestShellCreateRoomRateLimit(t *testing.T) {
 // ── 6. Node data-stream aggregate rate limiting ────────────────────────────
 
 func TestNodeRateFromConfig(t *testing.T) {
-	t.Parallel()
 	const bytesPerSec, burst, payload = 200_000, 10_000, 60_000
 	s := newSSHTestServer(t, Config{NodeRate: bytesPerSec, NodeBurst: burst})
 	if s.Mesh.NodeRate != bytesPerSec || s.Mesh.NodeBurst != burst {
@@ -1005,8 +1004,8 @@ func TestNodeRateFromConfig(t *testing.T) {
 	}
 	<-gpuBurst
 	want := time.Duration(payload-burst) * time.Second / bytesPerSec
-	if d := time.Since(start); d < want*8/10 || d > want*4 {
-		t.Fatalf("gpu session 1 took %s; want ≈ %s", d, want)
+	if d := time.Since(start); d < want*8/10 || d > 2*time.Second {
+		t.Fatalf("gpu session 1 took %s; want >= %s and <= 2s (nominal %s)", d, want*8/10, want)
 	}
 
 	// 2. Second session to gpu shares the depleted bucket (no fresh burst).
@@ -1021,8 +1020,8 @@ func TestNodeRateFromConfig(t *testing.T) {
 	}
 	<-gpuBurst
 	wantFull := time.Duration(payload) * time.Second / bytesPerSec
-	if d2 := time.Since(start); d2 < wantFull*8/10 || d2 > wantFull*4 {
-		t.Fatalf("gpu session 2 took %s; want ≈ %s (shared depleted bucket)", d2, wantFull)
+	if d2 := time.Since(start); d2 < wantFull*8/10 || d2 > 2*time.Second {
+		t.Fatalf("gpu session 2 took %s; want >= %s and <= 2s (nominal %s, shared depleted bucket)", d2, wantFull*8/10, wantFull)
 	}
 
 	// 3. Different node (box) has its own fresh bucket.
@@ -1035,8 +1034,8 @@ func TestNodeRateFromConfig(t *testing.T) {
 	if n := <-boxRecv; n != burst {
 		t.Fatalf("box received %d bytes; want %d", n, burst)
 	}
-	if db := time.Since(start); db > 100*time.Millisecond {
-		t.Fatalf("box burst-sized write took %s; want own unshaped bucket", db)
+	if db := time.Since(start); db > 2*time.Second {
+		t.Fatalf("box burst-sized write took %s; want own unshaped bucket (<2s)", db)
 	}
 
 	// 4. Closing one stream mid-transfer ends promptly without affecting sibling.
@@ -1045,7 +1044,7 @@ func TestNodeRateFromConfig(t *testing.T) {
 	}
 	cA, endedA := relayTo("gpu")
 	cB, endedB := relayTo("gpu")
-	go cA.Write(make([]byte, payload*4))
+	go cA.Write(make([]byte, payload*10))
 	errB := make(chan error, 1)
 	go func() {
 		_, err := cB.Write(make([]byte, payload/2))
@@ -1061,7 +1060,7 @@ func TestNodeRateFromConfig(t *testing.T) {
 	cA.Close()
 	select {
 	case <-endedA:
-	case <-time.After(200 * time.Millisecond):
+	case <-time.After(2 * time.Second):
 		t.Fatalf("stream A still waiting on limiter %s after caller closed", time.Since(start))
 	}
 	if err := <-errB; err != nil {

@@ -822,3 +822,71 @@ func startRealListener(t *testing.T, key ed25519.PrivateKey, onStream func(conte
 	})
 	return dl, dlCtx
 }
+
+// newUpgradeTestConfig applies CI-safe probe/window defaults to cfg when unset
+// and attaches a debug bufWriter (dumped via t.Cleanup on failure) so hybrid
+// FakeClock + real loopback QUIC tests survive -race CPU contention and emit
+// actionable diagnostics if they ever fail.
+func newUpgradeTestConfig(t *testing.T, cfg Config) Config {
+	t.Helper()
+	if cfg.LANDialTimeout == 0 {
+		cfg.LANDialTimeout = 3 * time.Second
+	}
+	if cfg.UpgradeWindow == 0 {
+		cfg.UpgradeWindow = 3 * time.Second
+	}
+	if cfg.PeerRelayWindow == 0 {
+		cfg.PeerRelayWindow = 2 * time.Second
+	}
+	if cfg.Log == nil {
+		var logBuf bufWriter
+		cfg.Log = &logBuf
+		cfg.Debug = true
+		t.Cleanup(func() {
+			if t.Failed() {
+				t.Logf("dial debug log:\n%s", logBuf.String())
+			}
+		})
+	} else {
+		cfg.Debug = true
+	}
+	return cfg
+}
+
+// awaitRouteWithFakeClock waits for a route on routes matching match (or any
+// route when match is nil) while periodically advancing clock by step so
+// transient real-socket QUIC probe failures or RTT-gate rejections that arm a
+// FakeClock backoff timer retry instead of deadlocking until timeout.
+func awaitRouteWithFakeClock(
+	t *testing.T,
+	routes <-chan link.Route,
+	clock *fakeClock,
+	step, timeout time.Duration,
+	match func(link.Route) bool,
+) link.Route {
+	t.Helper()
+	if step <= 0 {
+		step = 20 * time.Millisecond
+	}
+	poll := step
+	if poll > 50*time.Millisecond {
+		poll = 50 * time.Millisecond
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	tick := time.NewTicker(poll)
+	defer tick.Stop()
+	for {
+		select {
+		case rt := <-routes:
+			if match == nil || match(rt) {
+				return rt
+			}
+		case <-tick.C:
+			clock.Advance(step)
+		case <-timer.C:
+			t.Fatalf("timed out after %s waiting for matching route", timeout)
+			return link.Route{}
+		}
+	}
+}

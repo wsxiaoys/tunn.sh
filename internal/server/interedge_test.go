@@ -33,7 +33,10 @@ func TestTwoServersShareLiveMesh(t *testing.T) {
 	if a.Live == b.Live {
 		t.Fatalf("two edges share an id: %q", a.Live)
 	}
-	waitFor(t, "both edges subscribed", func() bool { return mr.PubSubNumSub("tunn:events")["tunn:events"] == 2 })
+	waitForTimeout(t, "both edges subscribed", 10*time.Second, func() bool {
+		return a.Mesh.Generation() > 0 && b.Mesh.Generation() > 0 &&
+			mr.PubSubNumSub("tunn:events")["tunn:events"] == 2
+	})
 
 	admin := testKey(t)
 	room := mustCreateRoom(t, a, admin)
@@ -187,7 +190,10 @@ func TestCrossEdgeInfoShowsRegion(t *testing.T) {
 	mr := miniredis.RunT(t)
 	a := newRedisServerIn(t, mr, freeEdgeAddr(t), "sjc")
 	b := newRedisServerIn(t, mr, freeEdgeAddr(t), "")
-	waitFor(t, "both edges subscribed", func() bool { return mr.PubSubNumSub("tunn:events")["tunn:events"] == 2 })
+	waitForTimeout(t, "both edges subscribed", 10*time.Second, func() bool {
+		return a.Mesh.Generation() > 0 && b.Mesh.Generation() > 0 &&
+			mr.PubSubNumSub("tunn:events")["tunn:events"] == 2
+	})
 
 	admin, gpu, mac := testKey(t), testKey(t), testKey(t)
 	room := mustCreateRoom(t, a, admin)
