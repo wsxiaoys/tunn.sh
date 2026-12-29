@@ -384,4 +384,190 @@ void main() {
       expect(_pixelMatchRatio(preSyncFrame, postSyncFrame), lessThan(0.98));
     },
   );
+
+  testWidgets(
+    'in-place swap from ?2026h terminal to idle terminal paints new terminal frame immediately',
+    (tester) async {
+      final terminalA = VtTerminal(cols: 60, rows: 16);
+      final terminalB = VtTerminal(cols: 60, rows: 16);
+      final repaint = _RepaintSignal();
+      final boundaryKey = GlobalKey();
+      final viewKey = GlobalKey<VtTerminalViewState>();
+
+      addTearDown(() {
+        repaint.dispose();
+        terminalA.dispose();
+        terminalB.dispose();
+      });
+
+      _writeString(terminalA, 'TERMINAL_A_PRE_SYNC\r\n');
+
+      Widget buildView(VtTerminal terminal) {
+        return Directionality(
+          textDirection: TextDirection.ltr,
+          child: Center(
+            child: SizedBox(
+              width: 480,
+              height: 320,
+              child: RepaintBoundary(
+                key: boundaryKey,
+                child: VtTerminalView(
+                  terminal,
+                  key: viewKey,
+                  theme: _theme,
+                  textStyle: const TerminalStyle(
+                    fontFamily: 'VtSyncHoldMono',
+                    fontSize: 14,
+                  ),
+                  repaint: repaint,
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
+      await tester.pumpWidget(buildView(terminalA));
+      await tester.pump();
+
+      expect(viewKey.currentState!.isHoldingSyncOutput, isFalse);
+      final terminalAFrame = await _captureBoundary(tester, boundaryKey);
+
+      // Put Terminal A into an unclosed ?2026h synchronized-output block.
+      final heldA = StringBuffer('\x1b[?2026h\x1b[2J\x1b[H');
+      for (var i = 0; i < 16; i++) {
+        heldA.write('TERMINAL_A_HELD_$i ####################\r\n');
+      }
+      _writeString(terminalA, heldA.toString());
+      repaint.trigger();
+      await tester.pump();
+
+      expect(viewKey.currentState!.isHoldingSyncOutput, isTrue);
+      final duringHoldA = await _captureBoundary(tester, boundaryKey);
+      expect(_pixelMatchRatio(terminalAFrame, duringHoldA), 1.0);
+
+      // Populate idle Terminal B (not in ?2026h) with distinct content.
+      final bufB = StringBuffer();
+      for (var i = 0; i < 16; i++) {
+        bufB.write('TERMINAL_B_INITIAL_$i ####################\r\n');
+      }
+      _writeString(terminalB, bufB.toString());
+
+      // Swap VtTerminalView in place from Terminal A to idle Terminal B.
+      await tester.pumpWidget(buildView(terminalB));
+      await tester.pump();
+
+      expect(viewKey.currentState!.isHoldingSyncOutput, isFalse);
+      final swappedFrame = await _captureBoundary(tester, boundaryKey);
+      expect(_pixelMatchRatio(terminalAFrame, swappedFrame), lessThan(0.98));
+
+      // An explicit repaint matches what the swap already painted.
+      repaint.trigger();
+      await tester.pump();
+      final afterRepaintFrame = await _captureBoundary(tester, boundaryKey);
+      expect(_pixelMatchRatio(swappedFrame, afterRepaintFrame), 1.0);
+    },
+  );
+
+  testWidgets(
+    'in-place swap from ?2026h terminal to another ?2026h terminal arms a fresh safety timer',
+    (tester) async {
+      const timeout = Duration(milliseconds: 500);
+      final terminalA = VtTerminal(cols: 60, rows: 16);
+      final terminalB = VtTerminal(cols: 60, rows: 16);
+      final repaint = _RepaintSignal();
+      final boundaryKey = GlobalKey();
+      final viewKey = GlobalKey<VtTerminalViewState>();
+
+      addTearDown(() {
+        repaint.dispose();
+        terminalA.dispose();
+        terminalB.dispose();
+      });
+
+      final initA = StringBuffer();
+      for (var i = 0; i < 16; i++) {
+        initA.write('TERMINAL_A_INITIAL_$i ####################\r\n');
+      }
+      _writeString(terminalA, initA.toString());
+
+      Widget buildView(VtTerminal terminal) {
+        return Directionality(
+          textDirection: TextDirection.ltr,
+          child: Center(
+            child: SizedBox(
+              width: 480,
+              height: 320,
+              child: RepaintBoundary(
+                key: boundaryKey,
+                child: VtTerminalView(
+                  terminal,
+                  key: viewKey,
+                  theme: _theme,
+                  textStyle: const TerminalStyle(
+                    fontFamily: 'VtSyncHoldMono',
+                    fontSize: 14,
+                  ),
+                  repaint: repaint,
+                  synchronizedOutputTimeout: timeout,
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
+      await tester.pumpWidget(buildView(terminalA));
+      await tester.pump();
+
+      final terminalAFrame = await _captureBoundary(tester, boundaryKey);
+
+      // Put Terminal A into ?2026h and advance 300ms (more than half the timeout).
+      _writeString(terminalA, '\x1b[?2026h\x1b[2J\x1b[HTERMINAL_A_PENDING\r\n');
+      repaint.trigger();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(viewKey.currentState!.isHoldingSyncOutput, isTrue);
+
+      // Prepare Terminal B already inside an unclosed ?2026h block.
+      _writeString(terminalB, 'TERMINAL_B_PRE_SWAP\r\n\x1b[?2026h');
+
+      // Swap VtTerminalView in place from Terminal A to Terminal B.
+      await tester.pumpWidget(buildView(terminalB));
+      await tester.pump();
+
+      expect(viewKey.currentState!.isHoldingSyncOutput, isTrue);
+      final heldBFrame = await _captureBoundary(tester, boundaryKey);
+      expect(_pixelMatchRatio(terminalAFrame, heldBFrame), lessThan(0.98));
+
+      // Write more content to Terminal B while still inside ?2026h and advance
+      // 300ms (600ms since Terminal A entered ?2026h, but only 300ms of
+      // Terminal B's fresh 500ms timeout).
+      final syncB = StringBuffer('\x1b[2J\x1b[H');
+      for (var i = 0; i < 16; i++) {
+        syncB.write('TERMINAL_B_SYNC_LINE_$i ####################\r\n');
+      }
+      _writeString(terminalB, syncB.toString());
+      repaint.trigger();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(viewKey.currentState!.isHoldingSyncOutput, isTrue);
+      final duringHoldB = await _captureBoundary(tester, boundaryKey);
+      expect(_pixelMatchRatio(heldBFrame, duringHoldB), 1.0);
+
+      // Advance past Terminal B's 500ms safety timeout: hold releases cleanly
+      // and paints Terminal B's pending frame.
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump();
+
+      expect(viewKey.currentState!.isHoldingSyncOutput, isFalse);
+      final releasedBFrame = await _captureBoundary(tester, boundaryKey);
+      expect(_pixelMatchRatio(heldBFrame, releasedBFrame), lessThan(0.98));
+      expect(_pixelMatchRatio(terminalAFrame, releasedBFrame), lessThan(0.98));
+
+      repaint.trigger();
+      await tester.pump();
+      final afterRepaintB = await _captureBoundary(tester, boundaryKey);
+      expect(_pixelMatchRatio(releasedBFrame, afterRepaintB), 1.0);
+    },
+  );
 }
