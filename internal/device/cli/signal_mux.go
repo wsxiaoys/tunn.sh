@@ -698,6 +698,11 @@ func (p *signalMux) stop(err error) error {
 			conns = append(conns, c)
 		}
 		p.conns = map[*signalClientConn]struct{}{}
+		// Close the listener before releasing p.mu and before waking ping
+		// waiters or failing pending callers so any caller that retries
+		// immediately observes !signalDialable(sock) and spawns a fresh proxy
+		// rather than dialing into this dying listener's backlog.
+		_ = p.ln.Close()
 		p.mu.Unlock()
 
 		if upCancel != nil {
@@ -718,7 +723,6 @@ func (p *signalMux) stop(err error) error {
 		if onUpClose != nil {
 			onUpClose()
 		}
-		_ = p.ln.Close()
 		for _, pr := range pend {
 			pr.conn.enqueue(proto.SignalResp{ID: pr.id, Error: proto.SignalUnavailable})
 		}

@@ -1668,6 +1668,77 @@ func TestCLISignalPingBlackholeAndColdWake(t *testing.T) {
 	})
 }
 
+type blockingCloseUpstream struct {
+	net.Conn
+	closeEntered chan struct{}
+	releaseClose <-chan struct{}
+	once         sync.Once
+}
+
+func (u *blockingCloseUpstream) Close() error {
+	u.once.Do(func() { close(u.closeEntered) })
+	<-u.releaseClose
+	return u.Conn.Close()
+}
+
+// TestSignalMuxStopClosesListenerBeforeNotifyingClients verifies that
+// signalMux.stop closes its listener before waking ping waiters or closing the
+// upstream, so a client retrying after a blackhole/stall cannot dial the dying
+// listener and fail with ECONNRESET instead of spawning a fresh proxy.
+func TestSignalMuxStopClosesListenerBeforeNotifyingClients(t *testing.T) {
+	t.Parallel()
+	const relay = "tunn.sh"
+	var spawns atomic.Int32
+	sc := newTestSignalClient(t, shortTempDir(t, "sigstop"), func(_ string, sock string) error {
+		spawns.Add(1)
+		upRemote, _, _ := startMuxOnSock(t, sock, time.Minute, nil, &signalMuxOptions{
+			pingThreshold: 250 * time.Millisecond, pingTimeout: 250 * time.Millisecond,
+		})
+		go serveFakeSignalUpstream(upRemote, func(req proto.SignalReq, write func(proto.SignalResp)) {
+			switch req.Op {
+			case proto.SignalOpPing:
+				write(proto.SignalResp{ID: req.ID, OK: true})
+			case proto.SignalOpResolve:
+				b, _ := json.Marshal(proto.ResolveInfo{Name: "gpu-fresh", Candidates: []link.Candidate{}})
+				write(proto.SignalResp{ID: req.ID, OK: true, Payload: b})
+			}
+		})
+		return nil
+	})
+	sc.pingThreshold, sc.pingTimeout = 40*time.Millisecond, 200*time.Millisecond
+
+	ln, err := net.Listen("unix", sc.socketPath(relay))
+	if err != nil {
+		t.Fatal(err)
+	}
+	upLocal, upRemote := net.Pipe()
+	closeEntered := make(chan struct{})
+	releaseClose := make(chan struct{})
+	up := &blockingCloseUpstream{Conn: upLocal, closeEntered: closeEntered, releaseClose: releaseClose}
+	startMuxOnListener(t, ln, up, upRemote, time.Minute, nil, &signalMuxOptions{
+		pingThreshold: 20 * time.Millisecond, idlePingThreshold: 500 * time.Millisecond, pingTimeout: 80 * time.Millisecond,
+	})
+	// Register releaseClose after startMuxOnListener so LIFO cleanup unblocks
+	// up.Close before startMuxOnListener waits for serveSignalMux to exit.
+	t.Cleanup(func() { close(releaseClose) })
+	go serveFakeSignalUpstream(upRemote, func(proto.SignalReq, func(proto.SignalResp)) {
+		// Blackhole all requests and pings on proxy 1.
+	})
+
+	resp, err := sc.request(t.Context(), relay, proto.SignalOpResolve, "gpu", nil)
+	if err != nil || !resp.OK || !strings.Contains(string(resp.Payload), "gpu-fresh") {
+		t.Fatalf("request after blackhole with slow upstream close = (%+v, %v), want gpu-fresh", resp, err)
+	}
+	if got := spawns.Load(); got != 1 {
+		t.Fatalf("spawns = %d, want 1", got)
+	}
+	select {
+	case <-closeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("proxy 1 did not enter upstream Close")
+	}
+}
+
 // TestCLISignalCancelForwardsUpstream verifies cancelling a client RPC sends
 // SignalOpCancel with the remapped upstream ID.
 func TestCLISignalCancelForwardsUpstream(t *testing.T) {

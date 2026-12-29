@@ -1009,9 +1009,17 @@ drainedV4:
 				// Canceled by consensus early exit before this leg completed.
 				outcomes[i].Err = ErrNoResponse
 			}
-		} else if ctx.Err() == nil && errors.Is(outcomes[i].Err, context.Canceled) {
-			// Canceled by consensus early exit, not parent cancellation.
-			outcomes[i].Err = ErrNoResponse
+		} else if errors.Is(outcomes[i].Err, context.Canceled) {
+			if ctx.Err() != nil {
+				// stopV4()'s v4Cancel() can race ahead of parent ctx deadline
+				// propagation (stdlib context closes parent.Done() before
+				// canceling children), stamping v4Ctx with context.Canceled
+				// even when parent ctx expired with context.DeadlineExceeded.
+				outcomes[i].Err = ctx.Err()
+			} else {
+				// Canceled by consensus early exit, not parent cancellation.
+				outcomes[i].Err = ErrNoResponse
+			}
 		}
 	}
 

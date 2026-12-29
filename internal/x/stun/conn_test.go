@@ -923,6 +923,96 @@ func TestDetectNATDualPreservesV6OnV4Deadline(t *testing.T) {
 	}
 }
 
+type manualDeadlineContext struct {
+	parent context.Context
+	done   chan struct{}
+	mu     sync.Mutex
+	err    error
+}
+
+func newManualDeadlineContext(parent context.Context) *manualDeadlineContext {
+	return &manualDeadlineContext{parent: parent, done: make(chan struct{})}
+}
+
+func (c *manualDeadlineContext) expire() {
+	c.mu.Lock()
+	if c.err == nil {
+		c.err = context.DeadlineExceeded
+		close(c.done)
+	}
+	c.mu.Unlock()
+}
+
+func (c *manualDeadlineContext) Deadline() (time.Time, bool) {
+	return time.Now().Add(time.Minute), true
+}
+func (c *manualDeadlineContext) Done() <-chan struct{} { return c.done }
+func (c *manualDeadlineContext) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+func (c *manualDeadlineContext) Value(key any) any { return c.parent.Value(key) }
+
+// TestDetectNATDualPreservesV6OnV4DeadlineCancelRace verifies that when the
+// parent context expires with context.DeadlineExceeded, stopV4() calling
+// v4Cancel() cannot race ahead of child context propagation and turn the IPv4
+// leg errors into context.Canceled (which would discard a valid IPv6 mapping).
+func TestDetectNATDualPreservesV6OnV4DeadlineCancelRace(t *testing.T) {
+	t.Parallel()
+	v4Primary := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 1), Port: 3478}
+	v4Secondary := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 2), Port: 3478}
+	v6Server := &net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Port: 3478}
+	wantV6 := netip.MustParseAddrPort("[2001:db8::99]:54321")
+	replyV6 := fixedReply(wantV6, false)
+
+	for i := range 50 {
+		synctest.Test(t, func(t *testing.T) {
+			inCh := make(chan Datagram, 4)
+			pc := NewChanConn(
+				func(p []byte, addr net.Addr) (int, error) {
+					if ua, ok := addr.(*net.UDPAddr); ok && ua.IP.Equal(v6Server.IP) {
+						for _, resp := range replyV6(p) {
+							inCh <- Datagram{Data: resp, Addr: addr}
+						}
+					}
+					return len(p), nil
+				},
+				func() net.Addr { return &net.UDPAddr{IP: net.IPv6loopback, Port: 54321} },
+				inCh,
+				nil,
+			)
+			dctx := newManualDeadlineContext(t.Context())
+			type out struct {
+				res DualNATResult
+				err error
+			}
+			done := make(chan out, 1)
+			go func() {
+				c := client{timeout: 500 * time.Millisecond, retries: 3}
+				res, err := c.detectNATDual(dctx, pc, legsOf(v4Primary, v4Secondary), v6Server, 50*time.Millisecond)
+				done <- out{res: res, err: err}
+			}()
+
+			// Wait until IPv6 has answered into v6Ch and both IPv4 probes are
+			// durably blocked waiting for a reply, then expire the parent ctx.
+			synctest.Wait()
+			dctx.expire()
+
+			got := <-done
+			if got.err != nil {
+				t.Fatalf("iter %d: detectNATDual returned error %v, want nil with preserved V6", i, got.err)
+			}
+			if got.res.V6 != wantV6 {
+				t.Fatalf("iter %d: V6 = %v, want %v", i, got.res.V6, wantV6)
+			}
+			if got.res.V4.Class != NATStunTimeout {
+				t.Fatalf("iter %d: V4.Class = %q, want %q", i, got.res.V4.Class, NATStunTimeout)
+			}
+		})
+	}
+}
+
 // TestDetectNATDualV6OnlyRespectsContextDeadline verifies that an IPv6-only
 // gather (v4Primary == nil, e.g. warm natCacheSymmetric hit) honors a context
 // deadline shorter than c.timeout rather than blocking for the full per-attempt
